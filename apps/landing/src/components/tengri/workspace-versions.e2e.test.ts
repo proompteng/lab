@@ -64,6 +64,7 @@ test('checks the assigned guest on demand and drafts a redacted report without s
   await exactButton(settings, 'Versions').click()
   await expect(settings.getByText('New workspaces use a different version')).toBeVisible()
   expect(reads).toEqual([{ action: 'workspace-versions', agentId: readyAgent.id, workspaceUid: readyAgent.uid }])
+  await expect(settings.getByText('Before restarting')).toHaveCount(0)
   await expect(settings.getByText(/A task is running/)).toBeVisible()
   await expect(settings.getByText(/Unsent chat draft/)).toBeVisible()
   const violations = await new AxeBuilder({ page })
@@ -132,6 +133,10 @@ test('bounds stalled reads and cancels an in-flight version check on close', asy
     await draft.press('Control+,')
     await exactButton(settings, 'Versions').click()
     await first.started
+    const recheck = exactButton(settings, 'Check again')
+    await expect(recheck).toBeDisabled()
+    await recheck.evaluate((button: HTMLButtonElement) => button.click())
+    expect(count).toBe(1)
     const timeout = cancelled()
     await page.clock.fastForward(8500)
     await expect(settings.getByText(/version check timed out/)).toBeVisible()
@@ -146,6 +151,33 @@ test('bounds stalled reads and cancels an in-flight version check on close', asy
     first.release()
     second.release()
   }
+})
+
+test.describe('compact version details', () => {
+  test.use({ locale: 'ar-EG', viewport: { width: 320, height: 708 } })
+  test('keeps the time readable and actions reachable with missing build IDs', async ({ page }) => {
+    const { settings, draft } = await desktop(page)
+    await routeTengriAction(page, 'workspace-versions', (_, route) =>
+      replyWithResult(route, {
+        desktopRevision: null,
+        controllerRevision: null,
+        assignedGuestSha256: null,
+        defaultGuestSha256: null,
+        guestReady: null,
+        activeRunPin: null,
+      }),
+    )
+    await draft.press('Control+,')
+    await exactButton(settings, 'Versions').click()
+    await expect(settings.getByText('Some versions are unavailable')).toBeVisible()
+    await expect(settings.locator('time')).toHaveText(/[0-9]{1,2}:[0-9]{2}/)
+    await expect(settings.getByRole('cell', { name: 'Unknown' })).toHaveCount(5)
+    await expect(settings.getByText('Verified')).toHaveCount(0)
+    const panel = settings.getByRole('region', { name: 'Workspace versions' })
+    expect(await panel.evaluate((node) => node.scrollWidth - node.clientWidth)).toBe(0)
+    await exactButton(settings, 'Draft in chat').click()
+    await expect(draft).toHaveValue(/Assigned guest  unknown/)
+  })
 })
 
 test('compact settings expose all sections and a selectable report if clipboard access fails', async ({ page }) => {

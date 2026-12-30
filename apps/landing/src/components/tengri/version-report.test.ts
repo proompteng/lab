@@ -67,8 +67,7 @@ describe('workspace release comparison', () => {
       guest: 'different',
     })
     expect(versionSummary(different).notes).toEqual([
-      'The server may be updating. Check again later.',
-      'Save your work, then reload this tab.',
+      'The server may be updating. Save your work and reload this tab later.',
     ])
     expect(versionReport(different, work)).toContain(different.assignedGuestSha256)
     expect(versionReport(different, work)).toContain(image)

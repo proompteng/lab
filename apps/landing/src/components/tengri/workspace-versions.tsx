@@ -90,6 +90,7 @@ export function WorkspaceVersions({ agentId, workspaceUid, ownerId, recoveredCha
 
   const check = result && 'check' in result ? result.check : undefined
   const summary = check && versionSummary(check)
+  const notes = check && summary ? [...summary.notes, ...workWarnings(check, work)] : []
   const error = result && 'error' in result ? result.error : undefined
   const Icon = !result ? RefreshCw : summary?.match ? CheckCircle2 : summary?.workspaceDiffers ? Info : AlertCircle
   return (
@@ -114,7 +115,7 @@ export function WorkspaceVersions({ agentId, workspaceUid, ownerId, recoveredCha
               <p>
                 {check.sample && 'Local example · '}Checked{' '}
                 <time dateTime={check.checkedAt}>
-                  {new Date(check.checkedAt).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}
+                  {new Date(check.checkedAt).toLocaleTimeString('en', { hour: 'numeric', minute: '2-digit' })}
                 </time>
               </p>
             )}
@@ -168,12 +169,7 @@ export function WorkspaceVersions({ agentId, workspaceUid, ownerId, recoveredCha
               />
             </tbody>
           </table>
-          {summary.notes.map((note) => (
-            <p key={note} className={styles.note}>
-              {note}
-            </p>
-          ))}
-          <WorkStatus check={check} work={work} />
+          {notes.length > 0 && <p className={styles.note}>{notes.join(' ')}</p>}
           <RecoveryCheck
             storageKey={'tengri-recovery-v1:' + JSON.stringify([ownerId, workspaceUid, check.sample])}
             check={check}
@@ -216,17 +212,6 @@ function VersionRow({
         <code title={target || undefined}>{target?.slice(0, 10) || 'Unknown'}</code>
       </td>
     </tr>
-  )
-}
-
-function WorkStatus({ check, work }: { check: VersionCheck; work: LocalWork }) {
-  const warnings = workWarnings(check, work)
-  if (!warnings.length) return null
-  return (
-    <div className={styles.work}>
-      <h3>Before restarting</h3>
-      <p>{warnings.join(' ')}</p>
-    </div>
   )
 }
 

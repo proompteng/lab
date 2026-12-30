@@ -127,12 +127,9 @@
   color: #edbf80;
   font-size: 12px;
 }
-.note,
-.work {
+.note {
   margin-block: 12px;
   font-size: 13px;
-}
-.work p {
   color: #b8b9c1;
 }
 .recovery {

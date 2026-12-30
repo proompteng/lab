@@ -36,8 +36,10 @@ export function versionSummary(check: VersionCheck) {
             ? 'New workspaces use a different version'
             : 'Versions match'
   const notes = []
-  if (controller === 'different') notes.push('The server may be updating. Check again later.')
-  if (tab === 'different') notes.push('Save your work, then reload this tab.')
+  if (controller === 'different' && tab === 'different') {
+    notes.push('The server may be updating. Save your work and reload this tab later.')
+  } else if (controller === 'different') notes.push('The server may be updating. Check again later.')
+  else if (tab === 'different') notes.push('Save your work first.')
   if (!check.guestReady) notes.push('Couldn’t verify the running workspace.')
   return {
     title,
