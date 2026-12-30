@@ -3394,10 +3394,7 @@ describe('V60 observed P2 cost-adjusted cross-role priority and horizon-scaled f
     }
     const expectedHorizonGross = 91 * Math.sqrt(45 / 149)
     const expectedHorizonNet = expectedHorizonGross - 40
-    expect(observedP2CostAdjustedScore(truncatedLeg)).toBeCloseTo(
-      0.4 * (expectedHorizonNet / expectedHorizonGross),
-      12,
-    )
+    expect(observedP2CostAdjustedScore(truncatedLeg)).toBeCloseTo(0.4 * (expectedHorizonNet / expectedHorizonGross), 12)
     expect(observedP2CostAdjustedScore({ ...truncatedLeg, netRet30Bps: 20 })).toBe(0)
   })
 })

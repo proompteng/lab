@@ -1112,9 +1112,14 @@ describe('V60 observed P2 rolling grace economics', () => {
     const selectedSym = coldTarget.selectedSymbols[0]!
     expect(selectedSym).not.toBe('AMD')
     const compiled = Result.getOrThrow(
-      compileJevEntry(coldTarget, fixture.snapshot, buildPricingSnapshot(fixture, selectedSym, closeAt(selectedSym, origin), 2), {
-        featureFlags: OBSERVED_ON_FLAGS,
-      }),
+      compileJevEntry(
+        coldTarget,
+        fixture.snapshot,
+        buildPricingSnapshot(fixture, selectedSym, closeAt(selectedSym, origin), 2),
+        {
+          featureFlags: OBSERVED_ON_FLAGS,
+        },
+      ),
     )
     expect(compiled.decision.selectedSymbols).toEqual([selectedSym])
   })

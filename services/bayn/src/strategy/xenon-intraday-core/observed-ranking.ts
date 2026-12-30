@@ -551,8 +551,13 @@ export const selectObservedP2Candidates = (input: {
     technicalAllAvailable,
     technicalReadyCount,
   } of opportunities) {
-    const { netRet30Bps, volBps, horizonScaledNetRet30Bps, horizonScaledVolNormNetSignal } =
-      computeObservedP2NetSignal(side, retBps, spreadBps, atrBps, horizonScale)
+    const { netRet30Bps, volBps, horizonScaledNetRet30Bps, horizonScaledVolNormNetSignal } = computeObservedP2NetSignal(
+      side,
+      retBps,
+      spreadBps,
+      atrBps,
+      horizonScale,
+    )
     if (!Number.isFinite(horizonScaledNetRet30Bps) || horizonScaledNetRet30Bps < config.minNetSignalBps) continue
     if (!Number.isFinite(horizonScaledVolNormNetSignal) || horizonScaledVolNormNetSignal < config.minVolNormNetSignal)
       continue
@@ -562,7 +567,8 @@ export const selectObservedP2Candidates = (input: {
     if (relativeStrength < 0) continue
     const effFactor = 0.5 + 0.5 * clip(pathEfficiency, 0, 1)
     const liqFactor = clip(Math.log1p(sideTobUsd / policy.minOrderNotionalUsd) / logDenom, 0.35, 1.0)
-    const score = (horizonScaledVolNormNetSignal + 0.5 * ((relativeStrength * horizonScale) / volBps)) * effFactor * liqFactor
+    const score =
+      (horizonScaledVolNormNetSignal + 0.5 * ((relativeStrength * horizonScale) / volBps)) * effFactor * liqFactor
     if (!Number.isFinite(score) || score <= 0) continue
     if (eligibleCandidate !== undefined && eligibleCandidate(sym, orderSide) !== true) continue
 
