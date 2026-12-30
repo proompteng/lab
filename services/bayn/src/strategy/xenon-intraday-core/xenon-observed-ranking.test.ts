@@ -1215,6 +1215,296 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     ])
   })
 
+  test('F3_W1A observed pair selection resolves overlap, single-pair, crossing, and pinned conflicts', () => {
+    const o0 = symbols.map(() => 100)
+    const vm = symbols.map(() => 1_000)
+    const val = symbols.map(() => true)
+    const nonEtf = symbols.filter((s) => s.cluster !== 'BROAD_INDEX')
+    const [A, B, C, D, E, F] = nonEtf.map((s) => s.symbol) as [string, string, string, string, string, string]
+
+    const makeC0 = (prices: Readonly<Record<string, number>>) =>
+      symbols.map((s) => (Object.hasOwn(prices, s.symbol) ? prices[s.symbol]! : 100))
+
+    const runF3 = (options: {
+      readonly c0: readonly number[]
+      readonly quotes: readonly (XenonObservedQuote | null)[]
+      readonly eligible?: (symbol: string, side?: 'LONG' | 'SHORT') => boolean
+      readonly pinnedSymbols?: ReadonlySet<string>
+      readonly pinnedSides?: ReadonlyMap<string, 'LONG' | 'SHORT'>
+      readonly prevClose?: readonly number[]
+    }) => {
+      const planner = makeOpeningPlanner(false)
+      if (options.prevClose !== undefined) {
+        planner.onSessionStart({
+          date: '2026-09-04',
+          equityUsd: 93_005.28,
+          totalMinutes: 390,
+          flattenBeforeCloseMinutes: 5,
+          symbols,
+          hasPrevDay: true,
+          prevDay: { close: [...options.prevClose], rangeBps: symbols.map(() => 200) },
+        })
+      }
+      planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0: options.c0, val0: val })
+      const sc = planner.exportSessionState().bar0Sc!
+      const orders = planner.onBar(1, {
+        totalMinutes: 390,
+        positions: [],
+        o0,
+        c0: options.c0,
+        cm: options.c0,
+        vm,
+        val0: val,
+        valM: val,
+        observedOpeningQuotes: options.quotes,
+        ...(options.eligible === undefined ? {} : { eligibleCandidate: options.eligible }),
+        ...(options.pinnedSymbols === undefined ? {} : { pinnedSymbols: options.pinnedSymbols }),
+        ...(options.pinnedSides === undefined ? {} : { pinnedSides: options.pinnedSides }),
+      })
+      return { orders, sc }
+    }
+
+    const fmt = (orders: ReturnType<typeof runF3>['orders']) =>
+      orders.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.symbol}` : o.tag))
+
+    const dualQuote = makeQuote(100, 1.5, 60_000, 60_000)
+    const longOnlyQuote = makeQuote(100, 1.5, 4_000, 60_000)
+    const shortOnlyQuote = makeQuote(100, 1.5, 60_000, 4_000)
+    const onlyQuotes = (map: Readonly<Record<string, XenonObservedQuote | null>>) =>
+      symbols.map((s) => (Object.hasOwn(map, s.symbol) ? (map[s.symbol] ?? null) : null))
+
+    // 1. Long-first greedy overlap conflict: A and B are dual-eligible, C and D are LONG-only with lower scores.
+    const overlap = runF3({
+      c0: makeC0({ [A]: 101.0, [B]: 100.5, [C]: 99.8, [D]: 99.2 }),
+      quotes: onlyQuotes({ [A]: dualQuote, [B]: dualQuote, [C]: longOnlyQuote, [D]: longOnlyQuote }),
+    })
+    expect(fmt(overlap.orders)).toEqual([`F3_W1A_L:${A}`, `F3_W1A_S:${B}`])
+
+    // 2. Fewer than 4 eligible symbols / only 1 borrow-eligible short -> emit the single valid pair.
+    const singleShort = runF3({
+      c0: makeC0({ [A]: 101.0, [B]: 100.6, [C]: 99.3 }),
+      quotes: onlyQuotes({ [A]: longOnlyQuote, [B]: longOnlyQuote, [C]: shortOnlyQuote }),
+      eligible: (sym, side) => side !== 'SHORT' || sym === C,
+    })
+    expect(fmt(singleShort.orders)).toEqual([`F3_W1A_L:${A}`, `F3_W1A_S:${C}`])
+
+    // 3. Crossed ranking (high-score SHORT-only + low-score LONG-only) -> reject with [].
+    const crossed = runF3({
+      c0: makeC0({ [A]: 101.0, [B]: 100.7, [C]: 99.4, [D]: 99.1 }),
+      quotes: onlyQuotes({ [A]: shortOnlyQuote, [B]: shortOnlyQuote, [C]: longOnlyQuote, [D]: longOnlyQuote }),
+    })
+    expect(crossed.orders).toEqual([])
+
+    // 4. Exact bar0Sc tie between only eligible LONG and SHORT -> reject with [].
+    const tieIdxA = symbols.findIndex((s) => s.symbol === A)
+    const tieIdxB = symbols.findIndex((s) => s.symbol === B)
+    const tiePrevClose = symbols.map((s) => (s.symbol === A ? 99 : s.symbol === B ? 101 : 100))
+    const tieC0 = makeC0({ [A]: 99.9, [B]: 100.1 })
+    const tied = runF3({
+      c0: tieC0,
+      prevClose: tiePrevClose,
+      quotes: onlyQuotes({ [A]: longOnlyQuote, [B]: shortOnlyQuote }),
+    })
+    expect(tied.sc[tieIdxA]).toBe(tied.sc[tieIdxB])
+    expect(tied.orders).toEqual([])
+
+    // 5. Partial crossing: outer pair (A, F) is valid while inner (E, B) crosses -> emit only 1 non-crossed pair.
+    const partialCross = runF3({
+      c0: makeC0({ [A]: 101.2, [B]: 100.8, [E]: 99.5, [F]: 99.0 }),
+      quotes: onlyQuotes({ [A]: longOnlyQuote, [B]: shortOnlyQuote, [E]: longOnlyQuote, [F]: shortOnlyQuote }),
+    })
+    expect(fmt(partialCross.orders)).toEqual([`F3_W1A_L:${A}`, `F3_W1A_S:${F}`])
+
+    // 6. Opposing pinned symbols:
+    // 6a. High-rank B pinned SHORT stays SHORT and pairs with higher-score A (LONG).
+    const pinnedShortHigh = runF3({
+      c0: makeC0({ [A]: 101.0, [B]: 100.6, [C]: 99.5, [D]: 99.0 }),
+      quotes: onlyQuotes({ [A]: longOnlyQuote, [B]: null }),
+      pinnedSymbols: new Set([B]),
+      pinnedSides: new Map([[B, 'SHORT']]),
+    })
+    expect(fmt(pinnedShortHigh.orders)).toEqual([`F3_W1A_L:${A}`, `F3_W1A_S:${B}`])
+
+    // 6b. Valid opposing pinned A(LONG) + B(SHORT) falls back to 1 pair when 2nd unpinned pair would cross.
+    const opposingPinnedFallback = runF3({
+      c0: makeC0({ [A]: 101.0, [B]: 99.0, [C]: 100.5, [D]: 99.5 }),
+      quotes: onlyQuotes({ [A]: null, [B]: null, [C]: shortOnlyQuote, [D]: longOnlyQuote }),
+      pinnedSymbols: new Set([A, B]),
+      pinnedSides: new Map([
+        [A, 'LONG'],
+        [B, 'SHORT'],
+      ]),
+    })
+    expect(fmt(opposingPinnedFallback.orders)).toEqual([`F3_W1A_L:${A}`, `F3_W1A_S:${B}`])
+
+    // 6c. Inverted opposing pinned A(LONG, low) + B(SHORT, high) -> reject with [].
+    const invertedPinned = runF3({
+      c0: makeC0({ [A]: 99.0, [B]: 101.0, [C]: 101.5, [D]: 98.5 }),
+      quotes: onlyQuotes({ [A]: null, [B]: null, [C]: longOnlyQuote, [D]: shortOnlyQuote }),
+      pinnedSymbols: new Set([A, B]),
+      pinnedSides: new Map([
+        [A, 'LONG'],
+        [B, 'SHORT'],
+      ]),
+    })
+    expect(invertedPinned.orders).toEqual([])
+
+    // 6d. Stranded pinned A(LONG) with only 1 eligible short C and no other longs -> pair (A, C).
+    const strandedPinned = runF3({
+      c0: makeC0({ [A]: 101.0, [C]: 99.0 }),
+      quotes: onlyQuotes({ [A]: null, [C]: shortOnlyQuote }),
+      pinnedSymbols: new Set([A]),
+      pinnedSides: new Map([[A, 'LONG']]),
+    })
+    expect(fmt(strandedPinned.orders)).toEqual([`F3_W1A_L:${A}`, `F3_W1A_S:${C}`])
+  })
+
+  test('F3_W1A observed pair selection matches exhaustive brute-force oracle across seeded admissible sets', () => {
+    const o0 = symbols.map(() => 100)
+    const vm = symbols.map(() => 1_000)
+    const val = symbols.map(() => true)
+    const pool = symbols.filter((s) => s.cluster !== 'BROAD_INDEX').slice(0, 7)
+    const dualQuote = makeQuote(100, 1.5, 60_000, 60_000)
+    const longOnlyQuote = makeQuote(100, 1.5, 4_000, 60_000)
+    const shortOnlyQuote = makeQuote(100, 1.5, 60_000, 4_000)
+
+    let state = 0x5f3759df
+    const nextRand = () => {
+      state ^= state << 13
+      state ^= state >>> 17
+      state ^= state << 5
+      return (state >>> 0) / 0x1_0000_0000
+    }
+
+    const subsets = (items: readonly number[], k: number): number[][] => {
+      if (k === 0) return [[]]
+      if (items.length < k) return []
+      const [head, ...rest] = items
+      return [...subsets(rest, k - 1).map((tail) => [head!, ...tail]), ...subsets(rest, k)]
+    }
+
+    for (let trial = 0; trial < 80; trial++) {
+      const c0 = symbols.map((s) => {
+        const idx = pool.findIndex((p) => p.symbol === s.symbol)
+        if (idx < 0) return 100
+        return Number((98.5 + nextRand() * 3.0).toFixed(4))
+      })
+      const quotes: (XenonObservedQuote | null)[] = symbols.map(() => null)
+      const pinnedSymbols = new Set<string>()
+      const pinnedSides = new Map<string, 'LONG' | 'SHORT'>()
+      const allowL = new Map<number, boolean>()
+      const allowS = new Map<number, boolean>()
+      const pinL: number[] = []
+      const pinS: number[] = []
+      for (const meta of pool) {
+        const si = symbols.findIndex((s) => s.symbol === meta.symbol)
+        const r = nextRand()
+        if (r < 0.08 && pinL.length < 2) {
+          pinnedSymbols.add(meta.symbol)
+          pinnedSides.set(meta.symbol, 'LONG')
+          pinL.push(si)
+          allowL.set(si, true)
+          allowS.set(si, false)
+          quotes[si] = null
+        } else if (r < 0.16 && pinS.length < 2) {
+          pinnedSymbols.add(meta.symbol)
+          pinnedSides.set(meta.symbol, 'SHORT')
+          pinS.push(si)
+          allowL.set(si, false)
+          allowS.set(si, true)
+          quotes[si] = null
+        } else if (r < 0.4) {
+          allowL.set(si, true)
+          allowS.set(si, true)
+          quotes[si] = dualQuote
+        } else if (r < 0.6) {
+          allowL.set(si, true)
+          allowS.set(si, false)
+          quotes[si] = longOnlyQuote
+        } else if (r < 0.8) {
+          allowL.set(si, false)
+          allowS.set(si, true)
+          quotes[si] = shortOnlyQuote
+        } else {
+          allowL.set(si, false)
+          allowS.set(si, false)
+          quotes[si] = null
+        }
+      }
+
+      const planner = makeOpeningPlanner(false)
+      planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val })
+      const sc = planner.exportSessionState().bar0Sc!
+      const orders = planner.onBar(1, {
+        totalMinutes: 390,
+        positions: [],
+        o0,
+        c0,
+        cm: c0,
+        vm,
+        val0: val,
+        valM: val,
+        observedOpeningQuotes: quotes,
+        pinnedSymbols,
+        pinnedSides,
+      })
+
+      const poolIdx = pool.map((m) => symbols.findIndex((s) => s.symbol === m.symbol))
+      const lCands = poolIdx.filter((si) => allowL.get(si) === true && !pinS.includes(si))
+      const sCands = poolIdx.filter((si) => allowS.get(si) === true && !pinL.includes(si))
+      const clusterOk = (arr: readonly number[]) => {
+        const counts = new Map<string, number>()
+        for (const si of arr) {
+          const cl = symbols[si]!.cluster
+          const c = (counts.get(cl) ?? 0) + 1
+          if (c > 2) return false
+          counts.set(cl, c)
+        }
+        return true
+      }
+
+      let bestK = 0
+      let bestSpread = Number.NEGATIVE_INFINITY
+      for (const k of [2, 1]) {
+        if (pinL.length > k || pinS.length > k) continue
+        const lOpts = subsets(lCands, k).filter((ls) => pinL.every((p) => ls.includes(p)) && clusterOk(ls))
+        const sOpts = subsets(sCands, k).filter((ss) => pinS.every((p) => ss.includes(p)) && clusterOk(ss))
+        for (const ls of lOpts) {
+          const lSet = new Set(ls)
+          const minL = Math.min(...ls.map((si) => sc[si]!))
+          for (const ss of sOpts) {
+            if (ss.some((si) => lSet.has(si))) continue
+            const maxS = Math.max(...ss.map((si) => sc[si]!))
+            if (!(minL > maxS)) continue
+            const spread = ls.reduce((sum, si) => sum + sc[si]!, 0) - ss.reduce((sum, si) => sum + sc[si]!, 0)
+            if (k > bestK || (k === bestK && spread > bestSpread + 1e-12)) {
+              bestK = k
+              bestSpread = spread
+            }
+          }
+        }
+        if (bestK > 0) break
+      }
+
+      const gotLongs = orders
+        .filter((o) => o.action === 'ENTER' && o.tag === 'F3_W1A_L')
+        .map((o) => symbols.findIndex((s) => s.symbol === o.symbol))
+      const gotShorts = orders
+        .filter((o) => o.action === 'ENTER' && o.tag === 'F3_W1A_S')
+        .map((o) => symbols.findIndex((s) => s.symbol === o.symbol))
+      expect(gotLongs.length).toBe(bestK)
+      expect(gotShorts.length).toBe(bestK)
+      if (bestK > 0) {
+        const gotSpread =
+          gotLongs.reduce((sum, si) => sum + sc[si]!, 0) - gotShorts.reduce((sum, si) => sum + sc[si]!, 0)
+        expect(gotSpread).toBeCloseTo(bestSpread, 12)
+        expect(Math.min(...gotLongs.map((si) => sc[si]!))).toBeGreaterThan(Math.max(...gotShorts.map((si) => sc[si]!)))
+        expect(pinL.every((p) => gotLongs.includes(p))).toBe(true)
+        expect(pinS.every((p) => gotShorts.includes(p))).toBe(true)
+      }
+    }
+  })
+
   test('F3_W1B_ETF at m=29 rotates ETF on execution-side observed quotes with no frozen fallback', () => {
     const o0 = symbols.map(() => 100)
     const c0 = symbols.map(() => 100)

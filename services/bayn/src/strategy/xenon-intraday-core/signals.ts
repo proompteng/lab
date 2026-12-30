@@ -281,6 +281,88 @@ const meanFinite = (values: readonly number[]): number => {
 
 const clip = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x))
 
+const MAX_OBSERVED_F3_PAIRS = 2
+const MAX_OBSERVED_F3_PER_CLUSTER = 2
+
+const selectObservedF3Pairs = (input: {
+  readonly symbols: readonly XenonSymbolMeta[]
+  readonly scores: readonly number[]
+  readonly pinnedLongs: readonly number[]
+  readonly pinnedShorts: readonly number[]
+  readonly longElig: readonly number[]
+  readonly shortElig: readonly number[]
+}): { readonly longs: number[]; readonly shorts: number[] } => {
+  const { symbols, scores, pinnedLongs, pinnedShorts, longElig, shortElig } = input
+  if (pinnedLongs.length > MAX_OBSERVED_F3_PAIRS || pinnedShorts.length > MAX_OBSERVED_F3_PAIRS) {
+    return { longs: [], shorts: [] }
+  }
+  const sortByScDesc = (a: number, b: number) => {
+    const sa = scores[a] ?? 0
+    const sb = scores[b] ?? 0
+    return sb !== sa ? sb - sa : a - b
+  }
+  const sortByScAsc = (a: number, b: number) => {
+    const sa = scores[a] ?? 0
+    const sb = scores[b] ?? 0
+    return sa !== sb ? sa - sb : b - a
+  }
+  const sortedPinnedLongs = [...pinnedLongs].sort(sortByScDesc)
+  const sortedPinnedShorts = [...pinnedShorts].sort(sortByScAsc)
+  const pinnedLongSet = new Set(sortedPinnedLongs)
+  const pinnedShortSet = new Set(sortedPinnedShorts)
+  const sortedLongElig = longElig.filter((si) => !pinnedShortSet.has(si)).sort(sortByScDesc)
+  const sortedShortElig = shortElig.filter((si) => !pinnedLongSet.has(si)).sort(sortByScAsc)
+
+  const pickSide = (pinned: readonly number[], elig: readonly number[], k: number): number[] => {
+    const chosen: number[] = []
+    const seen = new Set<number>()
+    const clusterCounts = new Map<string, number>()
+    for (const pool of [pinned, elig]) {
+      for (const si of pool) {
+        if (chosen.length >= k) return chosen
+        if (seen.has(si)) continue
+        const cl = symbols[si]?.cluster ?? 'OTHER'
+        const cnt = clusterCounts.get(cl) ?? 0
+        if (cnt < MAX_OBSERVED_F3_PER_CLUSTER) {
+          chosen.push(si)
+          seen.add(si)
+          clusterCounts.set(cl, cnt + 1)
+        }
+      }
+    }
+    return chosen
+  }
+
+  const minPairs = Math.max(1, sortedPinnedLongs.length, sortedPinnedShorts.length)
+  for (let k = MAX_OBSERVED_F3_PAIRS; k >= minPairs; k--) {
+    const longs = pickSide(sortedPinnedLongs, sortedLongElig, k)
+    const shorts = pickSide(sortedPinnedShorts, sortedShortElig, k)
+    if (longs.length !== k || shorts.length !== k) continue
+    let minLongSc = Number.POSITIVE_INFINITY
+    let maxShortSc = Number.NEGATIVE_INFINITY
+    for (const si of longs) {
+      const s = scores[si]
+      if (s === undefined || !Number.isFinite(s)) {
+        minLongSc = Number.NaN
+        break
+      }
+      if (s < minLongSc) minLongSc = s
+    }
+    for (const si of shorts) {
+      const s = scores[si]
+      if (s === undefined || !Number.isFinite(s)) {
+        maxShortSc = Number.NaN
+        break
+      }
+      if (s > maxShortSc) maxShortSc = s
+    }
+    if (Number.isFinite(minLongSc) && Number.isFinite(maxShortSc) && minLongSc > maxShortSc) {
+      return { longs, shorts }
+    }
+  }
+  return { longs: [], shorts: [] }
+}
+
 const selectRankedLegs = <T extends { readonly sym: string }>(
   ranked: readonly T[],
   limit: number,
@@ -1180,7 +1262,6 @@ export class XenonIntradayCorePlanner {
           const pinnedShorts: number[] = []
           const longElig: number[] = []
           const shortElig: number[] = []
-          const distinctElig = new Set<number>()
           for (let si = 0; si < nSym; si++) {
             const meta = this.symbols[si]
             const scSi = sc[si]
@@ -1200,90 +1281,60 @@ export class XenonIntradayCorePlanner {
               input.pinnedSymbols?.has(meta.symbol) === true ? input.pinnedSides?.get(meta.symbol) : undefined
             if (pinnedSide === 'LONG') {
               pinnedLongs.push(si)
-              distinctElig.add(si)
               continue
             }
             if (pinnedSide === 'SHORT') {
               pinnedShorts.push(si)
-              distinctElig.add(si)
               continue
             }
             if (atrSi > atrCap) continue
+            const px = cm[si]
+            if (px === undefined || !Number.isFinite(px) || px <= 0) continue
             const longLiq = observedSideLiquidity(obsQuotes[si], 1)
             if (
               longLiq !== null &&
               longLiq.halfSpreadBps <= this.policy.maxF3HalfSpreadBps &&
               longLiq.sideTobUsd >= this.policy.minTobUsd &&
-              (input.eligibleCandidate === undefined || input.eligibleCandidate(meta.symbol, 'LONG'))
+              (input.eligibleCandidate === undefined || input.eligibleCandidate(meta.symbol, 'LONG')) &&
+              this.makeEnterOrder(
+                meta.symbol,
+                1,
+                this.sizing.f3EquityCapUsd,
+                px,
+                this.policy.preNoonHoldMinutes,
+                'F3_W1A_L',
+                this.policy.f3StopBps,
+              ) !== null
             ) {
               longElig.push(si)
-              distinctElig.add(si)
             }
             const shortLiq = observedSideLiquidity(obsQuotes[si], -1)
             if (
               shortLiq !== null &&
               shortLiq.halfSpreadBps <= this.policy.maxF3HalfSpreadBps &&
               shortLiq.sideTobUsd >= this.policy.minTobUsd &&
-              (input.eligibleCandidate === undefined || input.eligibleCandidate(meta.symbol, 'SHORT'))
+              (input.eligibleCandidate === undefined || input.eligibleCandidate(meta.symbol, 'SHORT')) &&
+              this.makeEnterOrder(
+                meta.symbol,
+                -1,
+                this.sizing.f3EquityCapUsd,
+                px,
+                this.policy.preNoonHoldMinutes,
+                'F3_W1A_S',
+                this.policy.f3StopBps,
+              ) !== null
             ) {
               shortElig.push(si)
-              distinctElig.add(si)
             }
           }
-          if (distinctElig.size >= 4) {
-            pinnedLongs.sort(sortByScDesc)
-            pinnedShorts.sort(sortByScDesc)
-            longElig.sort(sortByScDesc)
-            shortElig.sort(sortByScDesc)
-            const pinnedShortSet = new Set(pinnedShorts)
-            const clL = new Map<string, number>()
-            const clS = new Map<string, number>()
-            for (const si of pinnedLongs) {
-              if (longs.length >= 2) break
-              const cl = this.symbols[si]?.cluster ?? 'OTHER'
-              const cnt = clL.get(cl) ?? 0
-              if (cnt < 2) {
-                longs.push(si)
-                clL.set(cl, cnt + 1)
-              }
-            }
-            for (const si of longElig) {
-              if (longs.length >= 2) break
-              if (pinnedShortSet.has(si)) continue
-              const cl = this.symbols[si]?.cluster ?? 'OTHER'
-              const cnt = clL.get(cl) ?? 0
-              if (cnt < 2) {
-                longs.push(si)
-                clL.set(cl, cnt + 1)
-              }
-            }
-            const lset = new Set(longs)
-            const sset = new Set<number>()
-            for (let idx = pinnedShorts.length - 1; idx >= 0; idx--) {
-              const si = pinnedShorts[idx]
-              if (si === undefined || lset.has(si)) continue
-              if (shorts.length >= 2) break
-              const cl = this.symbols[si]?.cluster ?? 'OTHER'
-              const cnt = clS.get(cl) ?? 0
-              if (cnt < 2) {
-                shorts.push(si)
-                sset.add(si)
-                clS.set(cl, cnt + 1)
-              }
-            }
-            for (let idx = shortElig.length - 1; idx >= 0; idx--) {
-              const si = shortElig[idx]
-              if (si === undefined || lset.has(si) || sset.has(si)) continue
-              if (shorts.length >= 2) break
-              const cl = this.symbols[si]?.cluster ?? 'OTHER'
-              const cnt = clS.get(cl) ?? 0
-              if (cnt < 2) {
-                shorts.push(si)
-                sset.add(si)
-                clS.set(cl, cnt + 1)
-              }
-            }
-          }
+          ;({ longs, shorts } = selectObservedF3Pairs({
+            symbols: this.symbols,
+            scores: sc,
+            pinnedLongs,
+            pinnedShorts,
+            longElig,
+            shortElig,
+          }))
         } else {
           const elig: number[] = []
           for (let si = 0; si < nSym; si++) {
@@ -1331,29 +1382,67 @@ export class XenonIntradayCorePlanner {
               if (shorts.length === 2) break
             }
           }
+          if (longs.length !== 2 || shorts.length !== 2) {
+            longs = []
+            shorts = []
+          }
         }
-        if (longs.length === 2 && shorts.length === 2) {
-          const groups: readonly (readonly [1 | -1, readonly number[], XenonOrderTag])[] = [
-            [1, longs, 'F3_W1A_L'],
-            [-1, shorts, 'F3_W1A_S'],
-          ]
-          for (const [sd, arr, tag] of groups) {
-            for (const si of arr) {
-              const sym = this.symbols[si]?.symbol
-              const px = cm[si]
-              const scSi = sc[si]
-              if (sym === undefined || px === undefined || scSi === undefined) continue
-              this.w1aScores.set(sym, scSi)
-              const o = this.makeEnterOrder(
-                sym,
-                sd,
-                this.sizing.f3EquityCapUsd,
-                px,
-                this.policy.preNoonHoldMinutes,
-                tag,
-                this.policy.f3StopBps,
-              )
-              if (o !== null) orders.push(o)
+        if (longs.length > 0 && longs.length === shorts.length) {
+          if (obsQuotes !== undefined) {
+            const builtLongs: XenonPlannedEnterOrder[] = []
+            const builtShorts: XenonPlannedEnterOrder[] = []
+            const groups: readonly (readonly [1 | -1, readonly number[], XenonOrderTag, XenonPlannedEnterOrder[]])[] = [
+              [1, longs, 'F3_W1A_L', builtLongs],
+              [-1, shorts, 'F3_W1A_S', builtShorts],
+            ]
+            for (const [sd, arr, tag, bucket] of groups) {
+              for (const si of arr) {
+                const sym = this.symbols[si]?.symbol
+                const px = cm[si]
+                if (sym === undefined || px === undefined) continue
+                const o = this.makeEnterOrder(
+                  sym,
+                  sd,
+                  this.sizing.f3EquityCapUsd,
+                  px,
+                  this.policy.preNoonHoldMinutes,
+                  tag,
+                  this.policy.f3StopBps,
+                )
+                if (o !== null) bucket.push(o)
+              }
+            }
+            if (builtLongs.length === longs.length && builtShorts.length === shorts.length) {
+              for (const si of [...longs, ...shorts]) {
+                const sym = this.symbols[si]?.symbol
+                const scSi = sc[si]
+                if (sym !== undefined && scSi !== undefined) this.w1aScores.set(sym, scSi)
+              }
+              orders.push(...builtLongs, ...builtShorts)
+            }
+          } else {
+            const groups: readonly (readonly [1 | -1, readonly number[], XenonOrderTag])[] = [
+              [1, longs, 'F3_W1A_L'],
+              [-1, shorts, 'F3_W1A_S'],
+            ]
+            for (const [sd, arr, tag] of groups) {
+              for (const si of arr) {
+                const sym = this.symbols[si]?.symbol
+                const px = cm[si]
+                const scSi = sc[si]
+                if (sym === undefined || px === undefined || scSi === undefined) continue
+                this.w1aScores.set(sym, scSi)
+                const o = this.makeEnterOrder(
+                  sym,
+                  sd,
+                  this.sizing.f3EquityCapUsd,
+                  px,
+                  this.policy.preNoonHoldMinutes,
+                  tag,
+                  this.policy.f3StopBps,
+                )
+                if (o !== null) orders.push(o)
+              }
             }
           }
         }

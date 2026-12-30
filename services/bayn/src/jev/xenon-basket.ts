@@ -468,8 +468,18 @@ export const selectFundedXenonBasket = (
           decisionsBySymbol[b.symbol]!.compositeQualityMicros - decisionsBySymbol[a.symbol]!.compositeQualityMicros,
         )
       })
+      const isF3W1a = fullOriginatingEnters.some((order) => order.tag.startsWith('F3_W1A_'))
+      const f3ObservedContext =
+        isF3W1a && reconciled && options?.featureFlags?.xenonObservedRanking === true
+          ? plan.featureContexts.find((ctx) => ctx.order.tag.startsWith('F3_W1A_'))
+          : undefined
+      const maxF3PendingLegs =
+        f3ObservedContext !== undefined && f3ObservedContext.originatingMinute === 1
+          ? Math.max(0, 3 - (f3ObservedContext.signalMinute - f3ObservedContext.originatingMinute))
+          : undefined
       let fundedLegs: readonly XenonPlannedEnterOrder[] = []
       for (const choice of fundingChoices(ranked)) {
+        if (maxF3PendingLegs !== undefined && choice.length > maxF3PendingLegs) continue
         // Always start from unscaled orders. Recheck the pair and rescale the
         // hedge against the original plan; a prior fill cannot be dropped.
         const candidates = [...held, ...choice]
