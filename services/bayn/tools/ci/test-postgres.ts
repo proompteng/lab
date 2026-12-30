@@ -33,6 +33,7 @@ export const postgresIntegrationFiles: readonly string[] = [
   'src/execution/dispatch-latency.integration.test.ts',
   'src/execution/mutations/expired-entry-cancellation.integration.test.ts',
   'src/db/postgres-backend-tracing.integration.test.ts',
+  'src/db/postgres-migrations.integration.test.ts',
   'src/db/snapshot-rows.integration.test.ts',
   'src/db/broker-observations.integration.test.ts',
   'src/db/broker-protection-binding.integration.test.ts',

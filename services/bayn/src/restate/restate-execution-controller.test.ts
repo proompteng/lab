@@ -3959,6 +3959,100 @@ describe('native Restate execution controller', () => {
     expect(state.lastProtectionRelease).toBeUndefined()
   })
 
+  test('early ProtectionRelease and MarketChanged wakes returning CLOSE_QUOTE_PENDING preserve earlier pending deadline and immediate market eligibility', async () => {
+    const proofId = 'a'.repeat(64)
+    const cycleId = 'b'.repeat(64)
+    const checkedAt = '2026-08-13T18:00:00.250Z'
+    let nowIso = '2026-08-13T18:00:00.000Z'
+    let state: ExecutionControllerState = controllerStateFixture({
+      epoch: 7,
+      initialSequence: 10,
+      nextSequence: 10,
+    })
+    const seenReleases: (unknown | undefined)[] = []
+    const deliveries: Delivery[] = []
+    let pass = 0
+    const context = mutableControllerContext(
+      () => state,
+      (next) => (state = next),
+      {
+        genericSend: (delivery: Delivery) => deliveries.push(delivery),
+        run: async <A>(_name: string, action: () => Promise<A>) => action(),
+        date: { toJSON: async () => nowIso },
+        request: () => ({ id: `early-release-${pass}`, attemptCompletedSignal: new AbortController().signal }),
+      },
+    )
+    const object = controllerFixture(config, {
+      advance: async (command) => {
+        seenReleases.push(command.protectionRelease)
+        pass += 1
+        if (pass === 1) {
+          return {
+            completedAt: nowIso,
+            observation: {
+              result: 'SUCCESS' as const,
+              outcome: 'WAITING' as const,
+              waitReason: 'BROKER_OBSERVATION_PENDING',
+              observedAt: nowIso,
+            },
+            outcome: {
+              _tag: ExecutionControllerOutcome.Waiting,
+              receiptHash: '1'.repeat(64),
+              nextDelayMs: 1_000,
+              nextWakeAt: '2026-08-13T18:00:01.000Z',
+            },
+          }
+        }
+        return {
+          completedAt: nowIso,
+          observation: {
+            result: 'SUCCESS' as const,
+            outcome: 'RECOVERED' as const,
+            recoveryAction: 'WAITING' as const,
+            waitReason: 'CLOSE_QUOTE_PENDING',
+            observedAt: nowIso,
+          },
+          outcome: {
+            _tag: ExecutionControllerOutcome.Waiting,
+            receiptHash: String(pass).repeat(64),
+            nextDelayMs: 5_000,
+            nextWakeAt: new Date(Date.parse(nowIso) + 5_000).toISOString(),
+          },
+        }
+      },
+    })
+
+    await object.tick(context, { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 7, sequence: 10 })
+    const pendingDueAt = state.nextDueAt
+    expect(pendingDueAt).toBe('2026-08-13T18:00:01.000Z')
+    expect(state.marketEligibleAt).toBe('2026-08-13T18:00:01.000Z')
+
+    nowIso = '2026-08-13T18:00:00.250Z'
+    await object.wake(context, {
+      schemaVersion: 'bayn.execution-wakeup.v1',
+      _tag: 'ProtectionRelease',
+      sourceRevision: config.sourceRevision,
+      eventId: proofId,
+      proofId,
+      cycleId,
+      checkedAt,
+    })
+    expect(state.lastProtectionRelease).toEqual({ proofId, cycleId, checkedAt, sequence: 11 })
+    await object.tick(context, { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 7, sequence: 11 })
+    expect(seenReleases[1]).toEqual({ proofId, cycleId, checkedAt })
+    expect(state.lastProtectionRelease).toEqual({ proofId, cycleId, checkedAt, sequence: 11 })
+    expect(state.nextDueAt).toBe(pendingDueAt)
+    expect(state.marketEligibleAt).toBeUndefined()
+
+    nowIso = '2026-08-13T18:00:00.500Z'
+    await object.wake(context, marketChange(1))
+    await object.tick(context, { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 7, sequence: 12 })
+    expect(seenReleases[2]).toEqual({ proofId, cycleId, checkedAt })
+    expect(state.lastProtectionRelease).toEqual({ proofId, cycleId, checkedAt, sequence: 11 })
+    expect(state.nextDueAt).toBe(pendingDueAt)
+    expect(state.marketEligibleAt).toBeUndefined()
+  })
+
   test('pre-open WINDOW_CLOSED pass crossing session open keeps scheduling enabled instead of suppressing wakes', async () => {
     const registration = operationalRegistrationFixture()
     const candidate = registration.policies[0]

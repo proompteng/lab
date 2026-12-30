@@ -297,6 +297,79 @@ describe('execution controller decisions', () => {
     expect(pendingState.marketEligibleAt).toBe(nextWakeAt)
   })
 
+  test('CLOSE_QUOTE_PENDING preserves an earlier future deadline while keeping marketEligibleAt undefined', () => {
+    const completedAt = '2026-12-30T19:59:43.307Z'
+    const earlierDueAt = '2026-12-30T19:59:46.000Z'
+    const laterCandidateAt = '2026-12-30T19:59:48.307Z'
+    const tick = { schemaVersion: 'bayn.execution-controller-tick.v1' as const, epoch: 1, sequence: 0 }
+    const observation = {
+      result: 'SUCCESS' as const,
+      observedAt: completedAt,
+      outcome: 'RECOVERED' as const,
+      recoveryAction: 'WAITING' as const,
+      waitReason: 'CLOSE_QUOTE_PENDING' as const,
+    }
+
+    const earlyWake = Result.getOrThrow(
+      completeExecutionControllerTick(
+        { ...activated(), nextDueAt: earlierDueAt },
+        tick,
+        {
+          completedAt,
+          observation,
+          outcome: {
+            ...completedResult.outcome,
+            _tag: ExecutionControllerOutcome.Waiting,
+            nextWakeAt: laterCandidateAt,
+          },
+        },
+        sourceRevision,
+      ),
+    )
+    expect(earlyWake.nextDueAt).toBe(earlierDueAt)
+    expect(earlyWake.marketEligibleAt).toBeUndefined()
+    expect(decideSharedMarketDataWake(earlyWake, Date.parse(completedAt) + 100)).toEqual({ _tag: 'Forward' })
+
+    const atDeadline = Result.getOrThrow(
+      completeExecutionControllerTick(
+        { ...activated(), nextDueAt: completedAt },
+        tick,
+        {
+          completedAt,
+          observation,
+          outcome: {
+            ...completedResult.outcome,
+            _tag: ExecutionControllerOutcome.Waiting,
+            nextWakeAt: laterCandidateAt,
+          },
+        },
+        sourceRevision,
+      ),
+    )
+    expect(atDeadline.nextDueAt).toBe(laterCandidateAt)
+    expect(atDeadline.marketEligibleAt).toBeUndefined()
+
+    const earlierCandidate = '2026-12-30T19:59:44.500Z'
+    const tighterWake = Result.getOrThrow(
+      completeExecutionControllerTick(
+        { ...activated(), nextDueAt: earlierDueAt },
+        tick,
+        {
+          completedAt,
+          observation,
+          outcome: {
+            ...completedResult.outcome,
+            _tag: ExecutionControllerOutcome.Waiting,
+            nextWakeAt: earlierCandidate,
+          },
+        },
+        sourceRevision,
+      ),
+    )
+    expect(tighterWake.nextDueAt).toBe(earlierCandidate)
+    expect(tighterWake.marketEligibleAt).toBeUndefined()
+  })
+
   test('an expired close window is not awakened by market ticks', () => {
     const observedAt = '2026-11-27T22:00:02.000Z'
     const state = Result.getOrThrow(

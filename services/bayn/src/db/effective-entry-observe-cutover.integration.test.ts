@@ -74,7 +74,7 @@ import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { databaseError } from './database-error'
 import { makeAuthorityPostgres } from './execution-store/authority-shared'
 import { makeObserveAuthorityInterpreter } from './execution-store/observe-authority'
-import { withMigrationDeadline } from './migration-deadline'
+import { withMigrationDeadline, withMigrationRetry } from './migration-deadline'
 import { migrationLoader } from './migrations'
 import { migratePostgresSchemaWhere, resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
 import { prepareClonedPostgres, type PostgresTestTemplate } from '../testing/postgres-template.test-support'
@@ -1395,7 +1395,7 @@ integration('bayn.jev.protocol.v60 migration 271 cutover guards and V8 risk admi
             databaseError({ failure: 'migration', operation: 'migrate', message: 'migration failed', cause }),
           ),
         )
-        const execution = yield* withMigrationDeadline(attempt, 90_000).pipe(
+        const execution = yield* withMigrationDeadline(withMigrationRetry(attempt), 90_000).pipe(
           Effect.result,
           Effect.forkChild({ startImmediately: true }),
         )
