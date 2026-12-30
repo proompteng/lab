@@ -10,6 +10,7 @@ import io.ktor.client.request.header
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.Headers
 import io.ktor.http.HttpHeaders
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
@@ -48,32 +49,42 @@ internal class AlpacaRestClient(
   private var providerBackoffUntilMs = 0L
   private var failureBackoffUntilMs = 0L
   private var consecutiveTransportFailures = 0
+  private var recoveryProbeDone: CompletableDeferred<Unit>? = null
 
   suspend fun get(
     url: String,
     configure: HttpRequestBuilder.() -> Unit,
   ): String =
     inFlight.withPermit {
+      var activeProbe: CompletableDeferred<Unit>? = null
       while (true) {
-        val wait =
-          requests.withLock {
+        var waitMs = 0L
+        var pendingProbe: CompletableDeferred<Unit>? = null
+        requests.withLock {
+          val existingProbe = recoveryProbeDone
+          if (existingProbe != null) {
+            pendingProbe = existingProbe
+          } else {
             val now = nowMs()
             val nextAllowedAtMs = maxOf(pacingUntilMs, providerBackoffUntilMs, failureBackoffUntilMs)
             if (now >= nextAllowedAtMs) {
               pacingUntilMs = now + 500
               if (consecutiveTransportFailures > 0) {
-                // Serialize concurrent channels into a single probe while recovering from an outage.
-                val probeDelayMs =
-                  alpacaRestFailureBackoffMs(consecutiveTransportFailures, baseFailureBackoffMs, maxFailureBackoffMs)
-                failureBackoffUntilMs = maxOf(failureBackoffUntilMs, now + probeDelayMs)
+                // Keep recovery probes exclusive until the request finishes, even if it exceeds the backoff window.
+                activeProbe = CompletableDeferred<Unit>().also { recoveryProbeDone = it }
               }
-              0L
             } else {
-              nextAllowedAtMs - now
+              waitMs = nextAllowedAtMs - now
             }
           }
-        if (wait == 0L) break
-        sleep(wait)
+        }
+        val probeToAwait = pendingProbe
+        if (probeToAwait != null) {
+          probeToAwait.await()
+          continue
+        }
+        if (waitMs == 0L) break
+        sleep(waitMs)
       }
       // Reserve dispatch capacity before HTTP. A slow quote must not hold a completed bar behind its response.
       var dispatched = false
@@ -122,9 +133,16 @@ internal class AlpacaRestClient(
         if (dispatched) recordTransportFailure()
         throw error
       } finally {
-        if (dispatched) {
+        if (dispatched || activeProbe != null) {
           withContext(NonCancellable) {
-            requests.withLock { pacingUntilMs = maxOf(pacingUntilMs, nowMs() + 500) }
+            val completedProbe = activeProbe
+            requests.withLock {
+              if (dispatched) pacingUntilMs = maxOf(pacingUntilMs, nowMs() + 500)
+              if (completedProbe != null && recoveryProbeDone === completedProbe) {
+                recoveryProbeDone = null
+              }
+            }
+            completedProbe?.complete(Unit)
           }
         }
       }

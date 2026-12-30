@@ -922,8 +922,6 @@ class LatestMarketDataTest {
       var attempt = 0
       val probeEntered = CompletableDeferred<Unit>()
       val releaseProbe = CompletableDeferred<Unit>()
-      val siblingWaiting = CompletableDeferred<Unit>()
-      val releaseSibling = CompletableDeferred<Unit>()
       val client =
         HttpClient(
           MockEngine {
@@ -949,12 +947,7 @@ class LatestMarketDataTest {
             nowMs = { now },
             sleep = { ms ->
               sleeps += ms
-              if (probeEntered.isCompleted && !releaseProbe.isCompleted) {
-                siblingWaiting.complete(Unit)
-                releaseSibling.await()
-              } else {
-                now += ms
-              }
+              now += ms
             },
           )
         assertFailsWith<io.ktor.client.plugins.ServerResponseException> {
@@ -967,7 +960,7 @@ class LatestMarketDataTest {
         assertEquals(listOf(1_000L), sleeps)
         sleeps.clear()
 
-        // First probe wakes after 2s; while it is in flight, a sibling caller must wait instead of stampeding.
+        // First probe wakes after 2s; while it stays in flight past the backoff window, a sibling must wait.
         val firstProbe =
           launch {
             assertEquals(
@@ -982,14 +975,15 @@ class LatestMarketDataTest {
               rest.get("https://data.alpaca.markets/v2/stocks/trades/latest") {}
             }
           }
-        withTimeout(5_000) { siblingWaiting.await() }
+        // Advance clock past the 2s failure backoff while the probe is still in flight.
+        now += 4_000L
+        delay(50)
+        assertTrue(sibling.isActive)
         assertEquals(3, attempt)
         releaseProbe.complete(Unit)
         withTimeout(5_000) { firstProbe.join() }
-        now += 500L
-        releaseSibling.complete(Unit)
         withTimeout(5_000) { sibling.join() }
-        assertEquals(listOf(2_000L, 2_000L), sleeps)
+        assertEquals(listOf(2_000L, 500L), sleeps)
         assertEquals(4, attempt)
 
         // Provider 429 Retry-After remains enforced after transport failure backoff resets.
