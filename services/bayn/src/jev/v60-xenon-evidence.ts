@@ -34,6 +34,7 @@ import { computeObservedMarketBarContext, matchesObservedMarket, parseUtcNanos }
 import { usesXenonCompletedOrderFlow } from './protocol-schema'
 import { verifyCompleted5sOrderFlowEvidence } from './xenon-order-flow'
 import { classifyTaSignalsContext, verifyObservedTaSignalEvidence } from './xenon-ta-signals'
+import { classifyWebullTapeContext, verifyObservedWebullTapeEvidence } from './xenon-webull-tape'
 import { tapeContextForCandidate, tapeContextWithOrderFlowFromEvidence } from './xenon-tape-context'
 
 const positive = Schema.Finite.check(Schema.isGreaterThan(0))
@@ -80,6 +81,7 @@ const observedState = Schema.Struct({
     latestTrade: Schema.NullOr(Schema.Struct({ price: positive, size: positive, ageMs: age })),
     completedOrderFlow: Schema.optionalKey(Schema.Unknown),
     taSignalEvidence: Schema.optionalKey(Schema.Unknown),
+    webullTapeEvidence: Schema.optionalKey(Schema.Unknown),
   }),
   macro: MacroContextSchema,
   benchmarkTechnical: Schema.optionalKey(Schema.Unknown),
@@ -345,6 +347,27 @@ export const matchesObservedXenonEvidence = (
       side,
       referencePrice: quote.bid > 0 && quote.ask >= quote.bid ? 0.5 * (quote.bid + quote.ask) : last.close,
     })
+    let webullTapeValid = true
+    if (candidate.webullTapeEvidence === undefined) {
+      webullTapeValid = featureInputs.webullTape === undefined
+    } else {
+      const webullTapeEvidence = verifyObservedWebullTapeEvidence(candidate.webullTapeEvidence, {
+        feed: session.feed,
+        symbol,
+        sessionOpenAt,
+        sessionCloseAt,
+        observedAt,
+        maximumFreshAgeMs: input.protocol.maximumQuoteAgeMs,
+      })
+      if (webullTapeEvidence === undefined) return false
+      const expectedWebullTape = classifyWebullTapeContext({
+        evidence: webullTapeEvidence,
+        side,
+        iexQuote: { bid: quote.bid, ask: quote.ask },
+      })
+      webullTapeValid = isDeepStrictEqual(featureInputs.webullTape, expectedWebullTape)
+    }
+    if (!webullTapeValid) return false
     const tape = tapeContextWithOrderFlowFromEvidence({
       side,
       observedAt,
@@ -373,7 +396,9 @@ export const matchesObservedXenonEvidence = (
     candidate.completedOrderFlow !== undefined ||
     state.benchmarkTechnical !== undefined ||
     candidate.taSignalEvidence !== undefined ||
-    featureInputs.taSignals !== undefined
+    featureInputs.taSignals !== undefined ||
+    candidate.webullTapeEvidence !== undefined ||
+    featureInputs.webullTape !== undefined
   )
     return false
   const market = marketContextForCandidate({

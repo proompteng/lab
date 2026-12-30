@@ -28,6 +28,7 @@ import {
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { PeerContextSchema } from './xenon-peer-context'
 import { TaSignalsContextSchema } from './xenon-ta-signals'
+import { WebullTapeContextSchema } from './xenon-webull-tape'
 import {
   v59XenonJevPolicyHash,
   v60OrderFlowXenonJevPolicyHash,
@@ -65,6 +66,7 @@ export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
     tapeContext: Schema.optionalKey(XenonTapeContextAnySchema),
     peerContext: Schema.optionalKey(PeerContextSchema),
     taSignals: Schema.optionalKey(TaSignalsContextSchema),
+    webullTape: Schema.optionalKey(WebullTapeContextSchema),
     symbol: Schema.NonEmptyString,
     tag: Schema.Literals(V59_XENON_ORDER_TAGS),
     side: Schema.Literals(['LONG', 'SHORT']),
@@ -152,6 +154,9 @@ const extractXenonChartParameters = (
     if (context.featureInputs.taSignals !== undefined && questionSet !== 'v60_order_flow') {
       return yield* Result.fail(new JevContractError({ message: `Xenon ${questionSet} rejects taSignals context` }))
     }
+    if (context.featureInputs.webullTape !== undefined && questionSet !== 'v60_order_flow') {
+      return yield* Result.fail(new JevContractError({ message: `Xenon ${questionSet} rejects webullTape context` }))
+    }
     if (
       context.priorSessionPrices !== undefined &&
       (questionSet !== 'v60_order_flow' ||
@@ -175,7 +180,8 @@ const extractXenonChartParameters = (
       context.featureInputs.marketContext !== undefined ||
       context.featureInputs.tapeContext !== undefined ||
       context.featureInputs.peerContext !== undefined ||
-      context.featureInputs.taSignals !== undefined
+      context.featureInputs.taSignals !== undefined ||
+      context.featureInputs.webullTape !== undefined
     ) {
       if (context.featureInputs.observedMarket === undefined)
         return yield* Result.fail(
