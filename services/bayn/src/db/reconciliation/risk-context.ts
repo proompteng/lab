@@ -220,7 +220,86 @@ export const readFinalExecutionRiskContext = (
       const committedEntryQuery =
         committedEntryIntentId === undefined
           ? sql`SELECT false AS triple_risk, NULL::text AS reference_price_micros, NULL::jsonb AS f1_hedge_held_dir_symbols`
-          : sql`SELECT
+          : sql`WITH entry_scope AS MATERIALIZED (
+                SELECT
+                  intent.intent_id,
+                  intent.symbol,
+                  intent.authority_generation_hash,
+                  intent.decision_hash,
+                  intent.policy_hash,
+                  cycle.cycle_id,
+                  cycle.decision_hash AS cycle_decision_hash
+                FROM intents AS intent
+                JOIN autonomous_cycles AS cycle
+                  ON cycle.cycle_id = intent.cycle_id
+                  AND cycle.account_id = intent.account_id
+                WHERE intent.intent_id = ${committedEntryIntentId}
+                  AND intent.account_id = ${accountId}
+              ), entry_meta AS MATERIALIZED (
+                SELECT
+                  meta.mode,
+                  meta.dispatchable,
+                  meta.account_id,
+                  meta.authority_generation_hash,
+                  meta.strategy_decision_hash,
+                  meta.policy_hash,
+                  meta.ordered_intent_ids,
+                  meta.delta_risk_bindings,
+                  meta.risk_policy_schema_version,
+                  meta.strategy_decision_schema_version,
+                  meta.protocol_schema_version,
+                  meta.strategy_observation_equity_policy_hash,
+                  meta.strategy_feature_flags,
+                  meta.strategy_exit_plans,
+                  meta.strategy_observation_xenon_filled_symbols
+                FROM entry_scope AS scope
+                JOIN execution_shadow_decision_metadata AS meta
+                  ON meta.cycle_id = scope.cycle_id
+                  AND meta.decision_hash = scope.cycle_decision_hash
+                WHERE meta.metadata_version >= 2
+                  AND to_regclass('pg_temp.autonomous_cycle_shadow_decisions') IS NULL
+              )
+              SELECT
+                meta.strategy_feature_flags IN (
+                  ${JSON.stringify({
+                    schemaVersion: entryFeatureFlagsVersion,
+                    xenonTripleRisk: true,
+                    xenonObservedRanking: false,
+                  })}::jsonb,
+                  ${JSON.stringify({
+                    schemaVersion: entryFeatureFlagsVersion,
+                    xenonTripleRisk: true,
+                    xenonObservedRanking: true,
+                  })}::jsonb
+                ) AS triple_risk,
+                leg.risk ->> 'referencePriceMicros' AS reference_price_micros,
+                CASE
+                  WHEN (meta.strategy_exit_plans -> scope.symbol #>> '{levels,source,tag}') = 'F1_MEGA_HEDGE'
+                    AND jsonb_typeof(meta.strategy_observation_xenon_filled_symbols) = 'array'
+                    AND jsonb_array_length(meta.strategy_observation_xenon_filled_symbols) > 0
+                  THEN meta.strategy_observation_xenon_filled_symbols
+                  ELSE NULL::jsonb
+                END AS f1_hedge_held_dir_symbols
+              FROM entry_scope AS scope
+              CROSS JOIN entry_meta AS meta
+              CROSS JOIN LATERAL jsonb_array_elements(meta.delta_risk_bindings)
+                WITH ORDINALITY AS leg(risk, ordinal)
+              WHERE meta.mode = ${legacyExecutionAuthorityToken}
+                AND meta.dispatchable
+                AND meta.account_id = ${accountId}
+                AND scope.authority_generation_hash = meta.authority_generation_hash
+                AND scope.decision_hash = meta.strategy_decision_hash
+                AND scope.policy_hash = meta.policy_hash
+                AND (meta.ordered_intent_ids -> (leg.ordinal::int - 1)) = to_jsonb(scope.intent_id)
+                AND (leg.risk ->> 'decisionIntentId') = scope.intent_id
+                AND (leg.risk ->> 'outcome') = ${RiskOutcome.Approved}
+                AND (leg.risk ->> 'referencePriceMicros') IS NOT NULL
+                AND meta.risk_policy_schema_version = 'bayn.execution-risk-policy.v8'
+                AND meta.strategy_decision_schema_version = 'bayn.jev-entry-target.v7'
+                AND meta.protocol_schema_version = 'bayn.jev.protocol.v60'
+                AND meta.strategy_observation_equity_policy_hash = ANY(${v60EquityPolicyHashes}::text[])
+              UNION ALL
+              SELECT
                 (${jsonbValue('decision.document', DecisionDocumentPaths.strategyFeatureFlags)}) IN (
                   ${JSON.stringify({
                     schemaVersion: entryFeatureFlagsVersion,
@@ -235,31 +314,27 @@ export const readFinalExecutionRiskContext = (
                 ) AS triple_risk,
                 ${jsonbText('leg.risk', DecisionDeltaRiskPaths.referencePriceMicros)} AS reference_price_micros,
                 CASE
-                  WHEN ((${jsonbValue('decision.document', DecisionDocumentPaths.strategyExitPolicy)}) -> 'plans' -> intent.symbol #>> '{levels,source,tag}') = 'F1_MEGA_HEDGE'
+                  WHEN ((${jsonbValue('decision.document', DecisionDocumentPaths.strategyExitPolicy)}) -> 'plans' -> scope.symbol #>> '{levels,source,tag}') = 'F1_MEGA_HEDGE'
                     AND jsonb_typeof(${jsonbValue('decision.document', DecisionDocumentPaths.strategyObservationXenonFilledSymbols)}) = 'array'
                     AND jsonb_array_length(${jsonbValue('decision.document', DecisionDocumentPaths.strategyObservationXenonFilledSymbols)}) > 0
                   THEN ${jsonbValue('decision.document', DecisionDocumentPaths.strategyObservationXenonFilledSymbols)}
                   ELSE NULL::jsonb
                 END AS f1_hedge_held_dir_symbols
-              FROM intents AS intent
-              JOIN autonomous_cycles AS cycle
-                ON cycle.cycle_id = intent.cycle_id
-                AND cycle.account_id = intent.account_id
+              FROM entry_scope AS scope
               JOIN autonomous_cycle_shadow_decisions AS decision
-                ON decision.cycle_id = cycle.cycle_id
-                AND decision.decision_hash = cycle.decision_hash
+                ON decision.cycle_id = scope.cycle_id
+                AND decision.decision_hash = scope.cycle_decision_hash
               CROSS JOIN LATERAL jsonb_array_elements(${jsonbValue('decision.document', DecisionDocumentPaths.deltaRisk)})
                 WITH ORDINALITY AS leg(risk, ordinal)
-              WHERE intent.intent_id = ${committedEntryIntentId}
-                AND intent.account_id = ${accountId}
+              WHERE NOT EXISTS (SELECT 1 FROM entry_meta)
                 AND ${jsonbText('decision.document', DecisionDocumentPaths.mode)} = ${legacyExecutionAuthorityToken}
                 AND (${jsonbValue('decision.document', DecisionDocumentPaths.dispatchable)}) = 'true'::jsonb
                 AND ${jsonbText('decision.document', DecisionDocumentPaths.bindingsAccountId)} = ${accountId}
-                AND intent.authority_generation_hash = ${jsonbText('decision.document', DecisionDocumentPaths.bindingsAuthorityGenerationHash)}
-                AND intent.decision_hash = ${jsonbText('decision.document', DecisionDocumentPaths.bindingsStrategyDecisionHash)}
-                AND intent.policy_hash = ${jsonbText('decision.document', DecisionDocumentPaths.bindingsPolicyHash)}
-                AND (${jsonbValue('decision.document', DecisionDocumentPaths.orderedIntentIds)}) -> (leg.ordinal::int - 1) = to_jsonb(intent.intent_id)
-                AND ${jsonbText('leg.risk', DecisionDeltaRiskPaths.intentId)} = intent.intent_id
+                AND scope.authority_generation_hash = ${jsonbText('decision.document', DecisionDocumentPaths.bindingsAuthorityGenerationHash)}
+                AND scope.decision_hash = ${jsonbText('decision.document', DecisionDocumentPaths.bindingsStrategyDecisionHash)}
+                AND scope.policy_hash = ${jsonbText('decision.document', DecisionDocumentPaths.bindingsPolicyHash)}
+                AND (${jsonbValue('decision.document', DecisionDocumentPaths.orderedIntentIds)}) -> (leg.ordinal::int - 1) = to_jsonb(scope.intent_id)
+                AND ${jsonbText('leg.risk', DecisionDeltaRiskPaths.intentId)} = scope.intent_id
                 AND ${jsonbText('leg.risk', DecisionDeltaRiskPaths.outcome)} = ${RiskOutcome.Approved}
                 AND ${jsonbText('leg.risk', DecisionDeltaRiskPaths.referencePriceMicros)} IS NOT NULL
                 AND ${jsonbText('decision.document', DecisionDocumentPaths.riskPolicySchemaVersion)} = 'bayn.execution-risk-policy.v8'

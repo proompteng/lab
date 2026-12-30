@@ -40,6 +40,7 @@ import { authorizeFinalBrokerSubmit, type ExecutionProgramDependencies } from '.
 import { canonicalHashV1Result } from '../hash'
 import { v59EquityPolicyHash, v60EquityPolicyHash, v60OrderFlowEquityPolicyHash } from '../jev/protocol-schema'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
+import { createUnprojectedCloseMetadata } from './close-metadata.test-support'
 import { postedOpeningCashFees } from './fee-posting'
 import { readFinalExecutionRiskContext, readReconciliationRiskContext } from './reconciliation/risk-context'
 import { firstSessionEquityQuery, peakEquityQuery, sessionDrawdownQuery } from './risk-valuation-query'
@@ -335,6 +336,7 @@ describePostgres('native risk valuation index coverage', () => {
               document jsonb NOT NULL,
               PRIMARY KEY (cycle_id, decision_hash)
             ) ON COMMIT DROP`
+            yield* createUnprojectedCloseMetadata(sql)
             yield* sql`SET LOCAL search_path TO pg_temp, public`
 
             const accountId = 'e6fe16f3-64a4-4921-8928-cadf02f92f98'
