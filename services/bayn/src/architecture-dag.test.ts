@@ -271,6 +271,9 @@ describe('architecture DAG and layering invariants', () => {
       'immutable-evidence.ts',
       'jev/chart-evidence.ts',
       'jev/chart-questions.ts',
+      // Per-store bounded cache of completed-minute history/window snapshots and gap backoff.
+      // Postgres advisory-locked claimRequest remains the durable cooldown and 12-call authority.
+      'jev/exit-consultation.ts',
       'jev/intraday-alpha-filter.ts',
       'jev/intraday-regime-policy.ts',
       'jev/probability-calibration.ts',
