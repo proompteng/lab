@@ -37,12 +37,11 @@ import {
   Authority,
   KillState,
   OrderSide,
-  OrderType,
   RiskOutcome,
-  TimeInForce,
-  type Intent,
+  intentPlanSchemaVersion,
   type Order,
 } from '../../execution/contracts'
+import { makeExecutionIntentFromDecodedPlan } from '../../execution/intents/domain'
 import { readEquityShortEligibility } from '../../execution/equity-short'
 import { legacyAuthorityStateSchemaVersion } from '../../execution/legacy-wire'
 import { validateExecutionBrokerSubmitSnapshot } from '../../execution/mutation-authority'
@@ -82,6 +81,7 @@ import {
 import { jevPricingQuery, loadNativeEntryObservation } from '../../jev/runtime'
 import { makeV59Response, v59SessionFixture } from '../../jev/v59-xenon-cutover.test-support'
 import type { V59XenonJevRequest, V59XenonJevResponse } from '../../jev/v59-xenon-jev-questions'
+import { committedTripleRisk } from '../../jev/xenon-capital'
 import { evaluateXenonPlanWithFullBasket } from '../../jev/xenon-signals'
 import { IntradaySnapshotPurpose, type IntradaySnapshotQuery } from '../../market-data/intraday/model'
 import { XenonHistorySource } from '../../market-data/intraday/xenon-history'
@@ -98,6 +98,7 @@ import {
 } from '../../shadow-decision-contract'
 import { makeJevStrategyRuntime } from '../../strategy'
 import { makeIntradayMomentumTestSnapshot } from '../../strategy/intraday-momentum/test-support'
+import { isProtectedEntryTarget } from '../../strategy/runtime-decision'
 import { provenance } from '../../testing/runtime-fixtures'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../../testing/streaming-market-fixture'
 import { TargetPlanStatus } from '../../target-planner/model'
@@ -761,6 +762,174 @@ const verifyColdReplay = (document: ExecutionDecisionDocument, protocol: JevProt
   expect(Result.isSuccess(decodeExecutionDecisionDocument(wire))).toBe(true)
 }
 
+const requireCommittedTripleRisk = (document: ExecutionDecisionDocument): boolean => {
+  if (!isProtectedEntryTarget(document.strategyDecision)) {
+    throw new Error(`Expected protected entry target, got ${document.strategyDecision?.schemaVersion}`)
+  }
+  return committedTripleRisk(document.strategyDecision)
+}
+
+const verifyShortSubmitGuard = (
+  fixture: ReturnType<typeof makeShortTransportFixture>,
+  policy: Policy,
+  document: ExecutionDecisionDocument,
+  evaluatedAt: string,
+  overrides?: {
+    readonly commitTripleRisk?: boolean | 'omit'
+    readonly regularCloseAtOverride?: string
+    readonly snapshotAtOverride?: string
+    readonly peakEquityMicrosOverride?: string
+  },
+) => {
+  const target = document.targetPlan.intentTargets[0]!
+  const risk = document.deltaRisk[0]!
+  expect(risk.protection).toBeDefined()
+  expect(risk.protection?._tag).toBe('EquityShortBracket')
+  if (risk.protection?._tag !== 'EquityShortBracket') {
+    throw new Error(`Expected EquityShortBracket protection, got ${String(risk.protection?._tag)}`)
+  }
+  const plan = {
+    schemaVersion: intentPlanSchemaVersion,
+    ...target,
+    notionalLimitMicros: risk.notionalLimitMicros,
+    limitPriceMicros: risk.limitPriceMicros,
+    protection: risk.protection,
+    ...(document.replanGenerationHash === undefined ? {} : { replanGenerationHash: document.replanGenerationHash }),
+  } as const
+  const constructedIntent = Result.getOrThrow(
+    makeExecutionIntentFromDecodedPlan(plan, document.bindings.authorityGenerationHash),
+  )
+  const snapshotAt = overrides?.snapshotAtOverride ?? evaluatedAt
+  const intent =
+    overrides?.snapshotAtOverride === undefined
+      ? constructedIntent
+      : { ...constructedIntent, expiresAt: new Date(Date.parse(snapshotAt) + 60_000).toISOString() }
+  const limits: ExecutionCapitalLimits = {
+    maxGrossNotionalMicros: policy.maxGrossExposureMicros,
+    maxOrderNotionalMicros: policy.maxOrderNotionalMicros,
+    maxPositionNotionalMicros: policy.maxSymbolExposureMicros,
+    maxDailyLossMicros: policy.maxDailyLossMicros,
+    maxOpenOrders: policy.maxOpenOrders,
+  }
+  const grant = Result.getOrThrow(
+    makeCapitalGrantRecord({
+      schemaVersion: 'bayn.capital-grant.v2',
+      authorityGenerationHash: document.bindings.authorityGenerationHash,
+      brokerIdentity: Result.getOrThrow(
+        makeBrokerIdentity({
+          schemaVersion: 'bayn.broker-identity.v2',
+          provider: BrokerProvider.Alpaca,
+          environment: BrokerEnvironment.Sandbox,
+          accountId: fixture.accountId,
+        }),
+      ),
+      strategy: {
+        name: 'jev',
+        behaviorHash: '2'.repeat(64),
+        parameterHash: '3'.repeat(64),
+        parameterSchemaVersion: fixture.protocol.schemaVersion,
+      },
+      limits,
+      validFrom: snapshotAt,
+      validUntil: new Date(Date.parse(snapshotAt) + 60_000).toISOString(),
+      issuedAt: snapshotAt,
+      issuedBy: 'v60-short-eligibility-transport-test',
+    }),
+  )
+  const authority = Result.getOrThrow(
+    makeExecutionAuthority({
+      brokerIdentity: grant.brokerIdentity,
+      strategy: grant.strategy,
+      brokerAccess: BrokerAccess.Mutation,
+      capitalAuthority: grantedCapitalAuthority(grant),
+      observedAt: grant.issuedAt,
+    }),
+  )
+  if (authority.brokerAccess !== BrokerAccess.Mutation) {
+    throw new Error('Expected mutation execution authority')
+  }
+  const asset = Result.getOrThrow(
+    normalizeAssetResult(
+      {
+        id: '12345678-1234-4234-8234-123456789abc',
+        symbol: target.symbol,
+        class: AssetClass.UsEquity,
+        exchange: AssetExchange.Nasdaq,
+        status: AssetStatus.Active,
+        tradable: true,
+        fractionable: true,
+        marginable: true,
+        shortable: true,
+        borrow_status: 'easy_to_borrow',
+      },
+      target.symbol,
+      snapshotAt,
+    ),
+  )
+  const config = Result.getOrThrow(
+    normalizeAccountConfigurationResult({ fractional_trading: true, no_shorting: false }, snapshotAt),
+  )
+  const commitTripleRisk = overrides?.commitTripleRisk
+  const tripleRiskContext =
+    commitTripleRisk === 'omit'
+      ? {}
+      : {
+          committedXenonTripleRisk:
+            typeof commitTripleRisk === 'boolean' ? commitTripleRisk : requireCommittedTripleRisk(document),
+        }
+  return validateExecutionBrokerSubmitSnapshot(
+    authority,
+    limits,
+    intent,
+    {
+      asset,
+      shortConfiguration: config,
+      account: {
+        id: fixture.accountId,
+        status: BrokerAccountStatus.Active,
+        currency: 'USD',
+        cashMicros: PAPER_ACCOUNT_EQUITY_MICROS,
+        cashReportingQuantumMicros: '1',
+        equityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
+        lastEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
+        cryptoStatus: null,
+        cryptoFeeTier: null,
+        nonMarginableBuyingPowerMicros: null,
+        buyingPowerMicros: PAPER_ACCOUNT_BP_MICROS,
+        accountBlocked: false,
+        tradingBlocked: false,
+        tradeSuspendedByUser: false,
+        shortingEnabled: true,
+        observedAt: snapshotAt,
+      },
+      positions: [],
+      openOrders: [],
+      accountObservedAt: snapshotAt,
+      positionsObservedAt: snapshotAt,
+      ordersObservedAt: snapshotAt,
+      positionsConfirmedAt: snapshotAt,
+      ordersConfirmedAt: snapshotAt,
+    },
+    snapshotAt,
+    {
+      closeOnly: false,
+      maximumCryptoEntryTakerFeeBps: null,
+      maxBrokerStateAgeMs: policy.maxBrokerStateAgeMs,
+      regularEquityCloseAt:
+        overrides?.regularCloseAtOverride ??
+        regularEquitySessions(fixture.calendar).find((s) => s.date === fixture.sessionDate)!.closeAt,
+      riskPolicySchemaVersion: policy.schemaVersion,
+      maxNetExposureMicros: policy.maxNetExposureMicros,
+      currentDailyTradedNotionalMicros: '0',
+      maxDailyTradedNotionalMicros: policy.maxDailyTradedNotionalMicros,
+      dayStartEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
+      peakEquityMicros: overrides?.peakEquityMicrosOverride ?? PAPER_ACCOUNT_EQUITY_MICROS,
+      maxDrawdownMicros: policy.maxDrawdownMicros,
+      ...tripleRiskContext,
+    },
+  )
+}
+
 describe('V60 short eligibility transport, freshness, and consistency', () => {
   test('fresh affirmative availability admits V60 observed P2 SHORT and passes cold replay and final submit guard', async () => {
     const fixture = makeShortTransportFixture({ minute: 180, decliningP2: true, shortAllowed: true })
@@ -790,147 +959,8 @@ describe('V60 short eligibility transport, freshness, and consistency', () => {
     verifyColdReplay(document, fixture.protocol)
 
     // Verify the final submit guard also approves with fresh affirmative short eligibility.
-    const intent = {
-      schemaVersion: 'bayn.intent.v1' as const,
-      intentId: 'd'.repeat(64),
-      clientOrderId: 'client-short-ok',
-      cycleId: fixture.cycle.identity.cycleId,
-      decisionHash: document.contentHash,
-      authorityGenerationHash: 'b'.repeat(64),
-      strategyName: 'jev',
-      accountId: fixture.accountId,
-      symbol: target.symbol,
-      side: OrderSide.Sell,
-      orderType: OrderType.Limit,
-      timeInForce: TimeInForce.Day,
-      extendedHours: false,
-      quantityAtoms: target.quantityAtoms,
-      notionalLimitMicros: document.deltaRisk[0]!.notionalLimitMicros,
-      limitPriceMicros: document.deltaRisk[0]!.limitPriceMicros,
-      createdAt: facts.evaluatedAt,
-      expiresAt: new Date(Date.parse(facts.evaluatedAt) + 60_000).toISOString(),
-      protection: {
-        _tag: 'EquityShortBracket' as const,
-        stopPriceMicros: '101000000',
-        stopLimitPriceMicros: '101200000',
-        profitLimitPriceMicros: '98000000',
-      },
-    } as unknown as Intent
-    const limits: ExecutionCapitalLimits = {
-      maxGrossNotionalMicros: policy.maxGrossExposureMicros,
-      maxOrderNotionalMicros: policy.maxOrderNotionalMicros,
-      maxPositionNotionalMicros: policy.maxSymbolExposureMicros,
-      maxDailyLossMicros: policy.maxDailyLossMicros,
-      maxOpenOrders: 10,
-    }
-    const grant = Result.getOrThrow(
-      makeCapitalGrantRecord({
-        schemaVersion: 'bayn.capital-grant.v2',
-        authorityGenerationHash: 'b'.repeat(64),
-        brokerIdentity: Result.getOrThrow(
-          makeBrokerIdentity({
-            schemaVersion: 'bayn.broker-identity.v2',
-            provider: BrokerProvider.Alpaca,
-            environment: BrokerEnvironment.Sandbox,
-            accountId: fixture.accountId,
-          }),
-        ),
-        strategy: {
-          name: 'jev',
-          behaviorHash: '2'.repeat(64),
-          parameterHash: '3'.repeat(64),
-          parameterSchemaVersion: fixture.protocol.schemaVersion,
-        },
-        limits,
-        validFrom: facts.evaluatedAt,
-        validUntil: new Date(Date.parse(facts.evaluatedAt) + 60_000).toISOString(),
-        issuedAt: facts.evaluatedAt,
-        issuedBy: 'v60-short-eligibility-transport-test',
-      }),
-    )
-    const authority = Result.getOrThrow(
-      makeExecutionAuthority({
-        brokerIdentity: grant.brokerIdentity,
-        strategy: grant.strategy,
-        brokerAccess: BrokerAccess.Mutation,
-        capitalAuthority: grantedCapitalAuthority(grant),
-        observedAt: grant.issuedAt,
-      }),
-    )
-    if (authority.brokerAccess !== BrokerAccess.Mutation) {
-      throw new Error('Expected mutation execution authority')
-    }
-    const asset = Result.getOrThrow(
-      normalizeAssetResult(
-        {
-          id: '12345678-1234-4234-8234-123456789abc',
-          symbol: target.symbol,
-          class: AssetClass.UsEquity,
-          exchange: AssetExchange.Nasdaq,
-          status: AssetStatus.Active,
-          tradable: true,
-          fractionable: true,
-          marginable: true,
-          shortable: true,
-          borrow_status: 'easy_to_borrow',
-        },
-        target.symbol,
-        facts.evaluatedAt,
-      ),
-    )
-    const config = Result.getOrThrow(
-      normalizeAccountConfigurationResult({ fractional_trading: true, no_shorting: false }, facts.evaluatedAt),
-    )
-    const submitResult = validateExecutionBrokerSubmitSnapshot(
-      authority,
-      limits,
-      intent,
-      {
-        asset,
-        shortConfiguration: config,
-        account: {
-          id: fixture.accountId,
-          status: BrokerAccountStatus.Active,
-          currency: 'USD',
-          cashMicros: PAPER_ACCOUNT_EQUITY_MICROS,
-          cashReportingQuantumMicros: '1',
-          equityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
-          lastEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
-          cryptoStatus: null,
-          cryptoFeeTier: null,
-          nonMarginableBuyingPowerMicros: null,
-          buyingPowerMicros: PAPER_ACCOUNT_BP_MICROS,
-          accountBlocked: false,
-          tradingBlocked: false,
-          tradeSuspendedByUser: false,
-          shortingEnabled: true,
-          observedAt: facts.evaluatedAt,
-        },
-        positions: [],
-        openOrders: [],
-        accountObservedAt: facts.evaluatedAt,
-        positionsObservedAt: facts.evaluatedAt,
-        ordersObservedAt: facts.evaluatedAt,
-        positionsConfirmedAt: facts.evaluatedAt,
-        ordersConfirmedAt: facts.evaluatedAt,
-      },
-      facts.evaluatedAt,
-      {
-        closeOnly: false,
-        maximumCryptoEntryTakerFeeBps: null,
-        maxBrokerStateAgeMs: policy.maxBrokerStateAgeMs,
-        regularEquityCloseAt: regularEquitySessions(fixture.calendar).find((s) => s.date === fixture.sessionDate)!
-          .closeAt,
-        riskPolicySchemaVersion: policy.schemaVersion,
-        maxNetExposureMicros: policy.maxNetExposureMicros,
-        currentDailyTradedNotionalMicros: '0',
-        maxDailyTradedNotionalMicros: policy.maxDailyTradedNotionalMicros,
-        dayStartEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
-        peakEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
-        maxDrawdownMicros: policy.maxDrawdownMicros,
-      },
-    )
-    expect(Result.isSuccess(submitResult)).toBe(true)
+    expect(requireCommittedTripleRisk(document)).toBe(false)
+    expect(Result.isSuccess(verifyShortSubmitGuard(fixture, policy, document, facts.evaluatedAt))).toBe(true)
   })
 
   test('V60 missing equityShortEligibility (undefined) fails closed with zero SHORT Jev requests and zero admitted shorts', async () => {
@@ -1239,150 +1269,14 @@ describe('V60 short eligibility transport, freshness, and consistency', () => {
     })
     expect(Result.isSuccess(regularResult)).toBe(true)
     const { document, facts } = Result.getOrThrow(regularResult)
-    const target = document.targetPlan.intentTargets[0]!
     const regularCloseAt = regularEquitySessions(regularFixture.calendar).find(
       (s) => s.date === regularFixture.sessionDate,
     )!.closeAt
     const afterCloseAt = new Date(Date.parse(regularCloseAt) + 1_000).toISOString()
-    const limits: ExecutionCapitalLimits = {
-      maxGrossNotionalMicros: regularPolicy.maxGrossExposureMicros,
-      maxOrderNotionalMicros: regularPolicy.maxOrderNotionalMicros,
-      maxPositionNotionalMicros: regularPolicy.maxSymbolExposureMicros,
-      maxDailyLossMicros: regularPolicy.maxDailyLossMicros,
-      maxOpenOrders: 10,
-    }
-    const grant = Result.getOrThrow(
-      makeCapitalGrantRecord({
-        schemaVersion: 'bayn.capital-grant.v2',
-        authorityGenerationHash: 'b'.repeat(64),
-        brokerIdentity: Result.getOrThrow(
-          makeBrokerIdentity({
-            schemaVersion: 'bayn.broker-identity.v2',
-            provider: BrokerProvider.Alpaca,
-            environment: BrokerEnvironment.Sandbox,
-            accountId: regularFixture.accountId,
-          }),
-        ),
-        strategy: {
-          name: 'jev',
-          behaviorHash: '2'.repeat(64),
-          parameterHash: '3'.repeat(64),
-          parameterSchemaVersion: regularFixture.protocol.schemaVersion,
-        },
-        limits,
-        validFrom: afterCloseAt,
-        validUntil: new Date(Date.parse(afterCloseAt) + 60_000).toISOString(),
-        issuedAt: afterCloseAt,
-        issuedBy: 'v60-short-eligibility-transport-test',
-      }),
-    )
-    const authority = Result.getOrThrow(
-      makeExecutionAuthority({
-        brokerIdentity: grant.brokerIdentity,
-        strategy: grant.strategy,
-        brokerAccess: BrokerAccess.Mutation,
-        capitalAuthority: grantedCapitalAuthority(grant),
-        observedAt: grant.issuedAt,
-      }),
-    )
-    if (authority.brokerAccess !== BrokerAccess.Mutation) {
-      throw new Error('Expected mutation execution authority')
-    }
-    const intent = {
-      schemaVersion: 'bayn.intent.v1' as const,
-      intentId: 'e'.repeat(64),
-      clientOrderId: 'client-short-post-close',
-      cycleId: regularFixture.cycle.identity.cycleId,
-      decisionHash: document.contentHash,
-      authorityGenerationHash: 'b'.repeat(64),
-      strategyName: 'jev',
-      accountId: regularFixture.accountId,
-      symbol: target.symbol,
-      side: OrderSide.Sell,
-      orderType: OrderType.Limit,
-      timeInForce: TimeInForce.Day,
-      extendedHours: false,
-      quantityAtoms: target.quantityAtoms,
-      notionalLimitMicros: document.deltaRisk[0]!.notionalLimitMicros,
-      limitPriceMicros: document.deltaRisk[0]!.limitPriceMicros,
-      createdAt: facts.evaluatedAt,
-      expiresAt: new Date(Date.parse(afterCloseAt) + 60_000).toISOString(),
-      protection: {
-        _tag: 'EquityShortBracket' as const,
-        stopPriceMicros: '101000000',
-        stopLimitPriceMicros: '101200000',
-        profitLimitPriceMicros: '98000000',
-      },
-    } as unknown as Intent
-    const asset = Result.getOrThrow(
-      normalizeAssetResult(
-        {
-          id: '12345678-1234-4234-8234-123456789abc',
-          symbol: target.symbol,
-          class: AssetClass.UsEquity,
-          exchange: AssetExchange.Nasdaq,
-          status: AssetStatus.Active,
-          tradable: true,
-          fractionable: true,
-          marginable: true,
-          shortable: true,
-          borrow_status: 'easy_to_borrow',
-        },
-        target.symbol,
-        afterCloseAt,
-      ),
-    )
-    const config = Result.getOrThrow(
-      normalizeAccountConfigurationResult({ fractional_trading: true, no_shorting: false }, afterCloseAt),
-    )
-    const submitAfterClose = validateExecutionBrokerSubmitSnapshot(
-      authority,
-      limits,
-      intent,
-      {
-        asset,
-        shortConfiguration: config,
-        account: {
-          id: regularFixture.accountId,
-          status: BrokerAccountStatus.Active,
-          currency: 'USD',
-          cashMicros: PAPER_ACCOUNT_EQUITY_MICROS,
-          cashReportingQuantumMicros: '1',
-          equityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
-          lastEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
-          cryptoStatus: null,
-          cryptoFeeTier: null,
-          nonMarginableBuyingPowerMicros: null,
-          buyingPowerMicros: PAPER_ACCOUNT_BP_MICROS,
-          accountBlocked: false,
-          tradingBlocked: false,
-          tradeSuspendedByUser: false,
-          shortingEnabled: true,
-          observedAt: afterCloseAt,
-        },
-        positions: [],
-        openOrders: [],
-        accountObservedAt: afterCloseAt,
-        positionsObservedAt: afterCloseAt,
-        ordersObservedAt: afterCloseAt,
-        positionsConfirmedAt: afterCloseAt,
-        ordersConfirmedAt: afterCloseAt,
-      },
-      afterCloseAt,
-      {
-        closeOnly: false,
-        maximumCryptoEntryTakerFeeBps: null,
-        maxBrokerStateAgeMs: regularPolicy.maxBrokerStateAgeMs,
-        regularEquityCloseAt: regularCloseAt,
-        riskPolicySchemaVersion: regularPolicy.schemaVersion,
-        maxNetExposureMicros: regularPolicy.maxNetExposureMicros,
-        currentDailyTradedNotionalMicros: '0',
-        maxDailyTradedNotionalMicros: regularPolicy.maxDailyTradedNotionalMicros,
-        dayStartEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
-        peakEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
-        maxDrawdownMicros: regularPolicy.maxDrawdownMicros,
-      },
-    )
+    const submitAfterClose = verifyShortSubmitGuard(regularFixture, regularPolicy, document, facts.evaluatedAt, {
+      snapshotAtOverride: afterCloseAt,
+      regularCloseAtOverride: regularCloseAt,
+    })
     expect(Result.isFailure(submitAfterClose)).toBe(true)
   })
 
@@ -1678,155 +1572,6 @@ const makeAlpacaProjectedBrokerRead = (
   }).pipe(Effect.provideService(HttpClient.HttpClient, alpacaHttpClient), Effect.provide(observationsLayer))
 }
 
-const verifyShortSubmitGuard = (
-  fixture: ReturnType<typeof makeShortTransportFixture>,
-  policy: Policy,
-  document: ExecutionDecisionDocument,
-  evaluatedAt: string,
-) => {
-  const target = document.targetPlan.intentTargets[0]!
-  const limits: ExecutionCapitalLimits = {
-    maxGrossNotionalMicros: policy.maxGrossExposureMicros,
-    maxOrderNotionalMicros: policy.maxOrderNotionalMicros,
-    maxPositionNotionalMicros: policy.maxSymbolExposureMicros,
-    maxDailyLossMicros: policy.maxDailyLossMicros,
-    maxOpenOrders: 10,
-  }
-  const grant = Result.getOrThrow(
-    makeCapitalGrantRecord({
-      schemaVersion: 'bayn.capital-grant.v2',
-      authorityGenerationHash: 'b'.repeat(64),
-      brokerIdentity: Result.getOrThrow(
-        makeBrokerIdentity({
-          schemaVersion: 'bayn.broker-identity.v2',
-          provider: BrokerProvider.Alpaca,
-          environment: BrokerEnvironment.Sandbox,
-          accountId: fixture.accountId,
-        }),
-      ),
-      strategy: {
-        name: 'jev',
-        behaviorHash: '2'.repeat(64),
-        parameterHash: '3'.repeat(64),
-        parameterSchemaVersion: fixture.protocol.schemaVersion,
-      },
-      limits,
-      validFrom: evaluatedAt,
-      validUntil: new Date(Date.parse(evaluatedAt) + 60_000).toISOString(),
-      issuedAt: evaluatedAt,
-      issuedBy: 'v60-tuesday-short-eligibility-test',
-    }),
-  )
-  const authority = Result.getOrThrow(
-    makeExecutionAuthority({
-      brokerIdentity: grant.brokerIdentity,
-      strategy: grant.strategy,
-      brokerAccess: BrokerAccess.Mutation,
-      capitalAuthority: grantedCapitalAuthority(grant),
-      observedAt: grant.issuedAt,
-    }),
-  )
-  if (authority.brokerAccess !== BrokerAccess.Mutation) {
-    throw new Error('Expected mutation execution authority')
-  }
-  const intent = {
-    schemaVersion: 'bayn.intent.v1' as const,
-    intentId: 'f'.repeat(64),
-    clientOrderId: `client-tuesday-${target.symbol}`,
-    cycleId: fixture.cycle.identity.cycleId,
-    decisionHash: document.contentHash,
-    authorityGenerationHash: 'b'.repeat(64),
-    strategyName: 'jev',
-    accountId: fixture.accountId,
-    symbol: target.symbol,
-    side: OrderSide.Sell,
-    orderType: OrderType.Limit,
-    timeInForce: TimeInForce.Day,
-    extendedHours: false,
-    quantityAtoms: target.quantityAtoms,
-    notionalLimitMicros: document.deltaRisk[0]!.notionalLimitMicros,
-    limitPriceMicros: document.deltaRisk[0]!.limitPriceMicros,
-    createdAt: evaluatedAt,
-    expiresAt: new Date(Date.parse(evaluatedAt) + 60_000).toISOString(),
-    protection: {
-      _tag: 'EquityShortBracket' as const,
-      stopPriceMicros: '101000000',
-      stopLimitPriceMicros: '101200000',
-      profitLimitPriceMicros: '98000000',
-    },
-  } as unknown as Intent
-  const asset = Result.getOrThrow(
-    normalizeAssetResult(
-      {
-        id: '12345678-1234-4234-8234-123456789abc',
-        symbol: target.symbol,
-        class: AssetClass.UsEquity,
-        exchange: AssetExchange.Nasdaq,
-        status: AssetStatus.Active,
-        tradable: true,
-        fractionable: true,
-        marginable: true,
-        shortable: true,
-        borrow_status: 'easy_to_borrow',
-      },
-      target.symbol,
-      evaluatedAt,
-    ),
-  )
-  const config = Result.getOrThrow(
-    normalizeAccountConfigurationResult({ fractional_trading: true, no_shorting: false }, evaluatedAt),
-  )
-  return validateExecutionBrokerSubmitSnapshot(
-    authority,
-    limits,
-    intent,
-    {
-      asset,
-      shortConfiguration: config,
-      account: {
-        id: fixture.accountId,
-        status: BrokerAccountStatus.Active,
-        currency: 'USD',
-        cashMicros: PAPER_ACCOUNT_EQUITY_MICROS,
-        cashReportingQuantumMicros: '1',
-        equityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
-        lastEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
-        cryptoStatus: null,
-        cryptoFeeTier: null,
-        nonMarginableBuyingPowerMicros: null,
-        buyingPowerMicros: PAPER_ACCOUNT_BP_MICROS,
-        accountBlocked: false,
-        tradingBlocked: false,
-        tradeSuspendedByUser: false,
-        shortingEnabled: true,
-        observedAt: evaluatedAt,
-      },
-      positions: [],
-      openOrders: [],
-      accountObservedAt: evaluatedAt,
-      positionsObservedAt: evaluatedAt,
-      ordersObservedAt: evaluatedAt,
-      positionsConfirmedAt: evaluatedAt,
-      ordersConfirmedAt: evaluatedAt,
-    },
-    evaluatedAt,
-    {
-      closeOnly: false,
-      maximumCryptoEntryTakerFeeBps: null,
-      maxBrokerStateAgeMs: policy.maxBrokerStateAgeMs,
-      regularEquityCloseAt: regularEquitySessions(fixture.calendar).find((s) => s.date === fixture.sessionDate)!
-        .closeAt,
-      riskPolicySchemaVersion: policy.schemaVersion,
-      maxNetExposureMicros: policy.maxNetExposureMicros,
-      currentDailyTradedNotionalMicros: '0',
-      maxDailyTradedNotionalMicros: policy.maxDailyTradedNotionalMicros,
-      dayStartEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
-      peakEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
-      maxDrawdownMicros: policy.maxDrawdownMicros,
-    },
-  )
-}
-
 describe('Tuesday 10:16–10:18 ET V60 P2 short eligibility (both flags, real transport/cache)', () => {
   test('historical V59 absence control: m=45/46/47 preflight finds benchmarks, alternatives, and strongest shorts while missing records produce zero Jev requests', () => {
     const cases = [
@@ -1948,7 +1693,28 @@ describe('Tuesday 10:16–10:18 ET V60 P2 short eligibility (both flags, real tr
       // At least 2 HTTP reads for the selected short within the same minute: preflight + bypassCache live commit confirmation.
       expect(minuteAssets.filter((sym) => sym === target.symbol).length).toBeGreaterThanOrEqual(2)
       verifyColdReplay(document, fixture.protocol)
+      expect(requireCommittedTripleRisk(document)).toBe(true)
       expect(Result.isSuccess(verifyShortSubmitGuard(fixture, policy, document, facts.evaluatedAt))).toBe(true)
+      // Under a $9,500 drawdown, V8 ($16,867.37 limit) leaves $7,367.37 while V7 ($10,000 limit) leaves $500,
+      // proving missing or false committedXenonTripleRisk fails closed on both origin/main and P7.
+      const elevatedPeakEquityMicros = (BigInt(PAPER_ACCOUNT_EQUITY_MICROS) + 9_500_000_000n).toString()
+      expect(
+        Result.isSuccess(
+          verifyShortSubmitGuard(fixture, policy, document, facts.evaluatedAt, {
+            peakEquityMicrosOverride: elevatedPeakEquityMicros,
+          }),
+        ),
+      ).toBe(true)
+      for (const commitTripleRisk of ['omit', false] as const) {
+        const blocked = verifyShortSubmitGuard(fixture, policy, document, facts.evaluatedAt, {
+          commitTripleRisk,
+          peakEquityMicrosOverride: elevatedPeakEquityMicros,
+        })
+        expect(Result.isFailure(blocked)).toBe(true)
+        if (Result.isFailure(blocked)) {
+          expect(blocked.failure._tag).toBe('ProjectedEntryRiskExceeded')
+        }
+      }
     }
   })
 
