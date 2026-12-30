@@ -2,8 +2,8 @@ import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 import fc from 'fast-check'
 
-import { activeStrategyName, loadActiveStrategyProtocol } from '../../strategy'
-import { checkProperty } from '../../testing/property-test-support'
+import { activeStrategyName, loadActiveStrategyProtocol } from '@/src/strategy'
+import { checkProperty } from '@/src/testing/property-test-support'
 import {
   computeCausalSessionIndicators,
   decodeIntersessionLiquidityReversalPolicy,
@@ -326,7 +326,6 @@ describe('exit mechanics and planner state persistence', () => {
         entryMinute: 1,
         flattenMinute: 3,
         bars: barsLongGap,
-        fallbackPrice: 100,
       }),
     ).toEqual({ exitMinute: 2, exitPrice: 94, reason: 'STOP' })
 
@@ -343,7 +342,6 @@ describe('exit mechanics and planner state persistence', () => {
         entryMinute: 1,
         flattenMinute: 3,
         bars: barsShortGap,
-        fallbackPrice: 100,
       }),
     ).toEqual({ exitMinute: 2, exitPrice: 106, reason: 'STOP' })
 
@@ -360,7 +358,6 @@ describe('exit mechanics and planner state persistence', () => {
         entryMinute: 1,
         flattenMinute: 3,
         bars: barsFlat,
-        fallbackPrice: 100,
       }),
     ).toEqual({ exitMinute: 3, exitPrice: 102.5, reason: 'HARD_FLAT' })
   })
@@ -387,6 +384,18 @@ describe('exit mechanics and planner state persistence', () => {
     const planB = plannerB.planEntries(input)
     expect(planB).toEqual(planA)
     expect(planA.entries).toHaveLength(2)
+
+    // Each session closes once. A missing name cannot inherit an older signal.
+    const final = { ...history.at(-1)!, sessionDate: input.sessionDate }
+    plannerB.onSessionEnd({ NVDA: final })
+    const decision = plannerB.planEntries({ ...input, sessionDate: makeDate(16) })
+    expect(decision.entries.map((e) => e.symbol)).toEqual(['NVDA'])
+    expect(decision.rejected['AAPL']).toBe('INSUFFICIENT_HISTORY')
+    expect(() => plannerB.onSessionEnd({ NVDA: final })).toThrow()
+    expect(() => plannerB.onSessionEnd({ AAPL: final, NVDA: { ...final, sessionDate: makeDate(16) } })).toThrow()
+    expect(plannerB.planEntries({ ...input, sessionDate: makeDate(16) })).toEqual(decision)
+    plannerB.onSessionEnd({})
+    expect(plannerB.exportHistory()).toEqual({})
   })
 })
 
@@ -475,7 +484,7 @@ describe('property-based causality and V7 risk envelope invariants', () => {
               prevClose = close
             }
             historyBySymbol[sym] = rows
-            observations.push(makeObservation(sym, cfg.price, null))
+            observations.push(makeObservation(sym, cfg.price, 50_000_000))
           }
 
           const plan = planIntersessionReversalEntries({
@@ -493,6 +502,13 @@ describe('property-based causality and V7 risk envelope invariants', () => {
           expect(plan.aggregateOpenRiskBps).toBeLessThanOrEqual(375 + 1e-6)
 
           for (const entry of plan.entries) {
+            expect(Number.isSafeInteger(entry.shares)).toBe(true)
+            expect(entry.shares).toBeGreaterThan(0)
+            const loss =
+              (Math.abs(Number(entry.bracketMicros.entryLimitPriceMicros - entry.bracketMicros.stopLimitPriceMicros)) *
+                entry.shares) /
+              1_000_000
+            expect(loss).toBeLessThanOrEqual((equityUsd * 75) / 10_000 + 1e-8)
             expect(entry.targetWeight).toBeLessThanOrEqual(0.5 + 1e-9)
             expect(entry.notionalUsd).toBeGreaterThanOrEqual(1500)
             expect(entry.notionalMicros % 10_000n).toBe(0n)
@@ -511,5 +527,52 @@ describe('property-based causality and V7 risk envelope invariants', () => {
       ),
       80,
     )
+  })
+})
+
+describe('reversal evidence and funded price risk', () => {
+  const plan = (volume: number | null, move = -0.04) =>
+    planIntersessionReversalEntries({
+      policy: defaultIntersessionLiquidityReversalPolicy,
+      sessionDate: makeDate(15),
+      sessionMinutes: 390,
+      equityUsd: 92_905.77,
+      historyBySymbol: { AAPL: makeControlledHistory(move) },
+      observations: [makeObservation('AAPL', 99.97, volume)],
+    })
+
+  test('missing volume and a tight median cannot override current liquidity evidence', () => {
+    for (const volume of [null, 0, -1, Number.NaN]) {
+      expect(plan(volume).entries).toHaveLength(0)
+      expect(plan(volume).rejected['AAPL']).toBe('MISSING_VOLUME')
+    }
+    expect(evaluateObservedSpreadBps({ bidPrice: 99, askPrice: 101, spreadBps: 1 })).toBeCloseTo(200, 6)
+  })
+
+  test('sizes whole shares for the full quantized entry to stop-limit distance on both sides', () => {
+    for (const change of [-0.04, 0.04]) {
+      const result = plan(50_000_000, change)
+      expect(result.entries).toHaveLength(1)
+      const leg = result.entries[0]!
+      const { entryLimitPriceMicros, stopLimitPriceMicros, stopPriceMicros } = leg.bracketMicros
+      const loss = (Math.abs(Number(entryLimitPriceMicros - stopLimitPriceMicros)) * leg.shares) / 1_000_000
+      expect(Number.isSafeInteger(leg.shares)).toBe(true)
+      expect(leg.shares).toBeGreaterThan(0)
+      expect(loss).toBeLessThanOrEqual((92_905.77 * 75) / 10_000)
+      expect(result.aggregateOpenRiskBps).toBeCloseTo((loss * 10_000) / 92_905.77, 8)
+      expect(leg.stopPrice).toBe(Number(stopPriceMicros) / 1_000_000)
+    }
+  })
+
+  test('a missing monitoring bar or scheduled exit cannot manufacture a flat price', () => {
+    const bar = { open: 100, high: 101, low: 99, close: 100 }
+    for (const bars of [
+      [bar, bar],
+      [bar, undefined, bar],
+      [bar, bar, { ...bar, open: 0 }],
+    ]) {
+      const exit = evaluateIntersessionExit({ side: 'LONG', stopPrice: 96, entryMinute: 0, flattenMinute: 2, bars })
+      expect(exit).toMatchObject({ reason: 'UNPRICED', exitPrice: null })
+    }
   })
 })

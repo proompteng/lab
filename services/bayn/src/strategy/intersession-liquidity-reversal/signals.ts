@@ -1,5 +1,5 @@
-import { quantizeInstrumentPriceMicros } from '../../broker/alpaca-price'
-import { compareCodePoint } from '../../compare'
+import { quantizeInstrumentPriceMicros } from '@/src/broker/alpaca-price'
+import { compareCodePoint } from '@/src/compare'
 import type { IntersessionLiquidityReversalPolicy } from './policy'
 
 export type IntersessionOrderSide = 'LONG' | 'SHORT'
@@ -38,6 +38,7 @@ export interface IntersessionPlannedEntry {
   readonly dislocationZ: number
   readonly atr14Ratio: number
   readonly priorIntradayReturn: number
+  readonly shares: number
   readonly targetWeight: number
   readonly notionalUsd: number
   readonly notionalMicros: bigint
@@ -52,6 +53,7 @@ export type IntersessionRejectionReason =
   | 'INSUFFICIENT_HISTORY'
   | 'BELOW_DISLOCATION_THRESHOLD'
   | 'INVALID_REFERENCE_PRICE'
+  | 'MISSING_VOLUME'
   | 'SPREAD_GUARD_REJECTED'
   | 'BELOW_MIN_NOTIONAL'
   | 'INVALID_BRACKET'
@@ -77,11 +79,9 @@ export interface IntersessionMinuteBar {
   readonly close: number
 }
 
-export interface IntersessionExitDecision {
-  readonly exitMinute: number
-  readonly exitPrice: number
-  readonly reason: 'STOP' | 'HARD_FLAT'
-}
+export type IntersessionExitDecision =
+  | { readonly exitMinute: number; readonly exitPrice: number; readonly reason: 'STOP' | 'HARD_FLAT' }
+  | { readonly exitMinute: number; readonly exitPrice: null; readonly reason: 'UNPRICED' }
 
 export interface CausalSessionIndicators {
   readonly atr14Ratio: number
@@ -99,7 +99,7 @@ const clamp = (value: number, lo: number, hi: number): number => Math.min(hi, Ma
 
 const usdToMicros = (priceUsd: number): bigint => {
   const scaled = Math.round(priceUsd * 1_000_000)
-  return BigInt(scaled > 0 ? scaled : 1)
+  return Number.isSafeInteger(scaled) && scaled > 0 ? BigInt(scaled) : 0n
 }
 
 /**
@@ -119,7 +119,13 @@ export const computeCausalSessionIndicators = (
   minimumSessions: number,
   beforeSessionDate?: string,
 ): CausalSessionIndicators | null => {
-  if (lookbackSessions <= 0 || minimumSessions <= 0 || minimumSessions > lookbackSessions) {
+  if (
+    !Number.isInteger(lookbackSessions) ||
+    !Number.isInteger(minimumSessions) ||
+    lookbackSessions <= 0 ||
+    minimumSessions <= 0 ||
+    minimumSessions > lookbackSessions
+  ) {
     return null
   }
   const eligible =
@@ -129,13 +135,16 @@ export const computeCausalSessionIndicators = (
   if (eligible.length < 2) return null
 
   const sorted = [...eligible].sort((a, b) => compareCodePoint(a.sessionDate, b.sessionDate))
+  if (sorted.some((bar, i) => i > 0 && sorted[i - 1]?.sessionDate === bar.sessionDate)) return null
   const latest = sorted.at(-1)
   if (
     latest === undefined ||
     !isPositiveFinite(latest.open) ||
     !isPositiveFinite(latest.high) ||
     !isPositiveFinite(latest.low) ||
-    !isPositiveFinite(latest.close)
+    !isPositiveFinite(latest.close) ||
+    latest.high < Math.max(latest.open, latest.close) ||
+    latest.low > Math.min(latest.open, latest.close)
   ) {
     return null
   }
@@ -186,11 +195,10 @@ export const evaluateObservedSpreadBps = (quote: ObservedEntryQuote | null | und
   }
   if (quote.spreadBps !== undefined) {
     if (!Number.isFinite(quote.spreadBps) || quote.spreadBps < 0) return null
-    return quote.spreadBps
   }
   const mid = 0.5 * (quote.bidPrice + quote.askPrice)
   const computed = ((quote.askPrice - quote.bidPrice) / mid) * 10_000
-  return Number.isFinite(computed) && computed >= 0 ? computed : null
+  return Number.isFinite(computed) && computed >= 0 ? Math.max(computed, quote.spreadBps ?? 0) : null
 }
 
 /**
@@ -226,7 +234,11 @@ export const planIntersessionProtectiveBracket = (input: {
   if (side === 'LONG') {
     const entryCapRaw = (referencePriceMicros * (BPS_BIG + el)) / BPS_BIG
     const entryLimitPriceMicros = quantizeInstrumentPriceMicros(symbol, entryCapRaw, 'DOWN')
-    const stopPriceMicros = quantizeInstrumentPriceMicros(symbol, (referencePriceMicros * (BPS_BIG - sb)) / BPS_BIG, 'DOWN')
+    const stopPriceMicros = quantizeInstrumentPriceMicros(
+      symbol,
+      (referencePriceMicros * (BPS_BIG - sb)) / BPS_BIG,
+      'DOWN',
+    )
     const stopLimitPriceMicros = quantizeInstrumentPriceMicros(
       symbol,
       (stopPriceMicros * (BPS_BIG - sl)) / BPS_BIG,
@@ -259,7 +271,11 @@ export const planIntersessionProtectiveBracket = (input: {
     (stopPriceMicros * (BPS_BIG + sl) + BPS_BIG - 1n) / BPS_BIG,
     'UP',
   )
-  if (entryLimitPriceMicros <= 0n || entryLimitPriceMicros >= stopPriceMicros || stopPriceMicros > stopLimitPriceMicros) {
+  if (
+    entryLimitPriceMicros <= 0n ||
+    entryLimitPriceMicros >= stopPriceMicros ||
+    stopPriceMicros > stopLimitPriceMicros
+  ) {
     return null
   }
   return {
@@ -276,7 +292,9 @@ interface RawCandidateLeg {
   readonly dislocationZ: number
   readonly atr14Ratio: number
   readonly priorIntradayReturn: number
-  readonly referencePrice: number
+  readonly bracketMicros: IntersessionProtectiveBracketMicros
+  readonly budgetPriceMicros: bigint
+  readonly riskRatio: number
   readonly rawWeight: number
   readonly stopDistanceRatio: number
 }
@@ -382,11 +400,33 @@ export const planIntersessionReversalEntries = (input: PlanIntersessionEntriesIn
       policy.maximumStopBps / 10_000,
     )
 
-    let rawWeight = Math.min(policy.riskBudgetPerLegBps / 10_000 / stopDistanceRatio, policy.maxSymbolWeight)
-    if (isPositiveFinite(obs.priorWindowDollarVolumeUsd)) {
-      const volCapWeight = (policy.priorBarVolumeParticipationCap * obs.priorWindowDollarVolumeUsd) / equityUsd
-      rawWeight = Math.min(rawWeight, volCapWeight)
+    if (!isPositiveFinite(obs.priorWindowDollarVolumeUsd)) {
+      rejected[obs.symbol] = 'MISSING_VOLUME'
+      continue
     }
+    const referencePriceMicros = usdToMicros(obs.referencePrice)
+    const bracketMicros = planIntersessionProtectiveBracket({
+      symbol: obs.symbol,
+      side,
+      referencePriceMicros,
+      stopBps: Math.round(stopDistanceRatio * 10_000),
+      stopLimitSlippageBps: policy.protectiveStopLimitSlippageBps,
+      entryLimitSlippageBps: policy.entryLimitSlippageBps,
+    })
+    if (bracketMicros === null) {
+      rejected[obs.symbol] = 'INVALID_BRACKET'
+      continue
+    }
+    const { entryLimitPriceMicros, stopLimitPriceMicros } = bracketMicros
+    // Use the larger of reference and limit to keep a discounted sell from increasing quantity.
+    const reserved = entryLimitPriceMicros > referencePriceMicros ? entryLimitPriceMicros : referencePriceMicros
+    const budgetPriceMicros = ((reserved + CENT_MICROS - 1n) / CENT_MICROS) * CENT_MICROS
+    const riskRatio = Math.abs(Number(entryLimitPriceMicros - stopLimitPriceMicros)) / Number(budgetPriceMicros)
+    const rawWeight = Math.min(
+      policy.riskBudgetPerLegBps / 10_000 / riskRatio,
+      policy.maxSymbolWeight,
+      (policy.priorBarVolumeParticipationCap * obs.priorWindowDollarVolumeUsd) / equityUsd,
+    )
 
     if (!Number.isFinite(rawWeight) || rawWeight * equityUsd < policy.minPreScaleNotionalUsd) {
       rejected[obs.symbol] = 'BELOW_MIN_NOTIONAL'
@@ -399,7 +439,9 @@ export const planIntersessionReversalEntries = (input: PlanIntersessionEntriesIn
       dislocationZ,
       atr14Ratio: indicators.atr14Ratio,
       priorIntradayReturn: indicators.priorIntradayReturn,
-      referencePrice: obs.referencePrice,
+      bracketMicros,
+      budgetPriceMicros,
+      riskRatio,
       rawWeight,
       stopDistanceRatio,
     })
@@ -435,9 +477,10 @@ export const planIntersessionReversalEntries = (input: PlanIntersessionEntriesIn
     preGross += leg.rawWeight
     preSignedNet += sign * leg.rawWeight
     preBuyingPower += leg.rawWeight * bpMult
-    preOpenRiskBps += leg.rawWeight * leg.stopDistanceRatio * 10_000
+    preOpenRiskBps += leg.rawWeight * leg.riskRatio * 10_000
   }
-  const preAbsNet = Math.abs(preSignedNet)
+  // Either side may miss a fill. Bound the larger side before relying on any offset.
+  const preAbsNet = (preGross + Math.abs(preSignedNet)) / 2
 
   const portfolioScale = Math.min(
     1,
@@ -454,41 +497,23 @@ export const planIntersessionReversalEntries = (input: PlanIntersessionEntriesIn
   let aggregateOpenRiskBps = 0
 
   for (const leg of rawLegs) {
-    const scaledUsd = leg.rawWeight * portfolioScale * equityUsd
-    const flooredCents = Math.floor(scaledUsd * 100)
-    const notionalMicros = BigInt(flooredCents > 0 ? flooredCents : 0) * CENT_MICROS
+    const budget = BigInt(Math.floor(leg.rawWeight * portfolioScale * equityUsd * 1_000_000))
+    const shares = budget / leg.budgetPriceMicros
+    const notionalMicros = shares * leg.budgetPriceMicros
     const notionalUsd = Number(notionalMicros) / 1_000_000
-
     if (notionalUsd < policy.minOrderNotionalUsd) {
       rejected[leg.symbol] = 'BELOW_MIN_NOTIONAL'
       continue
     }
-
-    const stopBps = clamp(Math.round(leg.stopDistanceRatio * 10_000), policy.minimumStopBps, policy.maximumStopBps)
-    const bracketMicros = planIntersessionProtectiveBracket({
-      symbol: leg.symbol,
-      side: leg.side,
-      referencePriceMicros: usdToMicros(leg.referencePrice),
-      stopBps,
-      stopLimitSlippageBps: policy.protectiveStopLimitSlippageBps,
-      entryLimitSlippageBps: policy.entryLimitSlippageBps,
-    })
-    if (bracketMicros === null) {
-      rejected[leg.symbol] = 'INVALID_BRACKET'
-      continue
-    }
-
     const sign = leg.side === 'LONG' ? 1 : -1
-    const stopPrice =
-      leg.side === 'LONG'
-        ? leg.referencePrice * (1 - leg.stopDistanceRatio)
-        : leg.referencePrice * (1 + leg.stopDistanceRatio)
+    const { bracketMicros } = leg
+    const stopPrice = Number(bracketMicros.stopPriceMicros) / 1_000_000
     const targetWeight = notionalUsd / equityUsd
 
     grossWeight += targetWeight
     signedNetWeight += sign * targetWeight
     buyingPowerWeight += targetWeight * (leg.side === 'SHORT' ? policy.shortCollateralMultiple : 1)
-    aggregateOpenRiskBps += targetWeight * leg.stopDistanceRatio * 10_000
+    aggregateOpenRiskBps += targetWeight * leg.riskRatio * 10_000
 
     entries.push({
       symbol: leg.symbol,
@@ -497,6 +522,7 @@ export const planIntersessionReversalEntries = (input: PlanIntersessionEntriesIn
       atr14Ratio: leg.atr14Ratio,
       priorIntradayReturn: leg.priorIntradayReturn,
       targetWeight,
+      shares: Number(shares),
       notionalUsd,
       notionalMicros,
       stopDistanceRatio: leg.stopDistanceRatio,
@@ -530,21 +556,29 @@ export const evaluateIntersessionExit = (input: {
   readonly entryMinute: number
   readonly flattenMinute: number
   readonly bars: readonly (IntersessionMinuteBar | null | undefined)[]
-  readonly fallbackPrice: number
 }): IntersessionExitDecision => {
-  const { side, stopPrice, entryMinute, flattenMinute, bars, fallbackPrice } = input
-  const stopEnd = Math.min(flattenMinute, bars.length)
+  const { side, stopPrice, entryMinute, flattenMinute, bars } = input
+  if (
+    !Number.isSafeInteger(entryMinute) ||
+    !Number.isSafeInteger(flattenMinute) ||
+    entryMinute < 0 ||
+    flattenMinute <= entryMinute ||
+    !isPositiveFinite(stopPrice)
+  )
+    throw new Error('Invalid stop monitoring interval')
 
-  for (let m = entryMinute; m < stopEnd; m++) {
+  for (let m = entryMinute; m < flattenMinute; m++) {
     const bar = bars[m]
     if (
       bar === null ||
       bar === undefined ||
       !isPositiveFinite(bar.open) ||
       !isPositiveFinite(bar.high) ||
-      !isPositiveFinite(bar.low)
+      !isPositiveFinite(bar.low) ||
+      bar.low > bar.open ||
+      bar.high < bar.open
     ) {
-      continue
+      return { exitMinute: m, exitPrice: null, reason: 'UNPRICED' }
     }
     if (side === 'LONG' && bar.low <= stopPrice) {
       return {
@@ -571,28 +605,13 @@ export const evaluateIntersessionExit = (input: {
     }
   }
 
-  for (let m = Math.min(flattenMinute - 1, bars.length - 1); m >= 0; m--) {
-    const bar = bars[m]
-    if (bar !== null && bar !== undefined && isPositiveFinite(bar.close)) {
-      return {
-        exitMinute: m,
-        exitPrice: bar.close,
-        reason: 'HARD_FLAT',
-      }
-    }
-  }
-
-  return {
-    exitMinute: flattenMinute,
-    exitPrice: fallbackPrice,
-    reason: 'HARD_FLAT',
-  }
+  return { exitMinute: flattenMinute, exitPrice: null, reason: 'UNPRICED' }
 }
 
 export type IntersessionHistorySnapshot = Readonly<Record<string, readonly CompletedSessionBarSummary[]>>
 
 /**
- * Pure, stateful rolling-history planner wrapper for multi-session offline replay.
+ * One history per symbol for offline replay. Each call to onSessionEnd supplies the full session.
  * Retains at most `atrLookbackSessions + 1` completed sessions per candidate symbol.
  */
 export class IntersessionLiquidityReversalPlanner {
@@ -608,21 +627,20 @@ export class IntersessionLiquidityReversalPlanner {
   }
 
   onSessionEnd(summaries: Readonly<Record<string, CompletedSessionBarSummary>>): void {
-    for (const symbol of Object.keys(summaries).sort(compareCodePoint)) {
-      if (!this.candidateSet.has(symbol)) continue
-      const summary = summaries[symbol]
-      if (summary === undefined) continue
-      const rows = this.history.get(symbol) ?? []
-      const existingIdx = rows.findIndex((r) => r.sessionDate === summary.sessionDate)
-      if (existingIdx >= 0) {
-        rows[existingIdx] = { ...summary }
-      } else {
-        rows.push({ ...summary })
-        rows.sort((a, b) => compareCodePoint(a.sessionDate, b.sessionDate))
+    const next = new Map<string, CompletedSessionBarSummary[]>()
+    let date: string | undefined
+    for (const symbol of this.candidateSet) {
+      const row = summaries[symbol]
+      if (row === undefined) continue
+      const prior = this.history.get(symbol) ?? []
+      date ??= row.sessionDate
+      if (date !== row.sessionDate || date <= (prior.at(-1)?.sessionDate ?? '')) {
+        throw new Error('Expected one strictly later completed session')
       }
-      while (rows.length > this.maxHistoryLength) rows.shift()
-      this.history.set(symbol, rows)
+      next.set(symbol, [...prior, { ...row }].slice(-this.maxHistoryLength))
     }
+    // A gap breaks the series. Carrying an old close across it changes both the signal and true range.
+    this.history = next
   }
 
   planEntries(input: {
@@ -661,13 +679,21 @@ export class IntersessionLiquidityReversalPlanner {
 
   importHistory(snapshot: IntersessionHistorySnapshot): void {
     const next = new Map<string, CompletedSessionBarSummary[]>()
+    let latest: string | undefined
     for (const symbol of Object.keys(snapshot).sort(compareCodePoint)) {
       if (!this.candidateSet.has(symbol)) continue
       const rows = snapshot[symbol]
-      if (rows === undefined) continue
-      const cloned = rows.map((row) => ({ ...row })).sort((a, b) => compareCodePoint(a.sessionDate, b.sessionDate))
-      while (cloned.length > this.maxHistoryLength) cloned.shift()
-      next.set(symbol, cloned)
+      if (rows === undefined || rows.length === 0) continue
+      latest ??= rows.at(-1)?.sessionDate
+      if (
+        latest !== rows.at(-1)?.sessionDate ||
+        rows.some((row, i) => row.sessionDate <= (rows[i - 1]?.sessionDate ?? ''))
+      )
+        throw new Error('History must be chronological and end on one session')
+      next.set(
+        symbol,
+        rows.slice(-this.maxHistoryLength).map((row) => ({ ...row })),
+      )
     }
     this.history = next
   }

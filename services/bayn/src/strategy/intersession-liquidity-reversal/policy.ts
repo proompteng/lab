@@ -1,15 +1,15 @@
 import { Result, Schema } from 'effect'
 
-import { makeStrategyProtocolHashResult } from '../../contracts'
-import { canonicalHashV1Result, sha256 } from '../../hash'
-import { freezeEvidence } from '../../immutable-evidence'
-import { v52EquityMarketProfile } from '../../jev/markets'
-import { v51ProtectiveStopLimitSlippageBps } from '../../jev/v47-equity-policy'
-import { strictParseOptions } from '../../schemas'
+import { makeStrategyProtocolHashResult } from '@/src/contracts'
+import { canonicalHashV1Result, sha256 } from '@/src/hash'
+import { freezeEvidence } from '@/src/immutable-evidence'
+import { v52EquityMarketProfile } from '@/src/jev/markets'
+import { v51ProtectiveStopLimitSlippageBps } from '@/src/jev/v47-equity-policy'
+import { strictParseOptions } from '@/src/schemas'
 
 export const intersessionLiquidityReversalStrategyName = 'intersession-liquidity-reversal' as const
 export const intersessionLiquidityReversalSchemaVersion = 'bayn.intersession-liquidity-reversal-policy.v1' as const
-export const intersessionLiquidityReversalBehaviorHash = sha256('bayn.intersession-liquidity-reversal.behavior.v1')
+export const intersessionLiquidityReversalBehaviorHash = sha256('bayn.intersession-liquidity-reversal.behavior.v2')
 
 const expectedCandidateSymbols = v52EquityMarketProfile.candidateSymbols
 
@@ -49,7 +49,6 @@ const commonRules = {
   maxBuyingPowerWeight: 4.0,
   shortCollateralMultiple: 1.5,
   maxAggregateOpenRiskBps: 375,
-  hardHaltDrawdownBps: 400,
   priorBarVolumeParticipationCap: 0.02,
   minOrderNotionalUsd: 1500,
   minPreScaleNotionalUsd: 2000,
@@ -89,7 +88,6 @@ export const IntersessionLiquidityReversalPolicySchema = Schema.Struct({
   maxBuyingPowerWeight: Schema.Literal(commonRules.maxBuyingPowerWeight),
   shortCollateralMultiple: Schema.Literal(commonRules.shortCollateralMultiple),
   maxAggregateOpenRiskBps: Schema.Literal(commonRules.maxAggregateOpenRiskBps),
-  hardHaltDrawdownBps: Schema.Literal(commonRules.hardHaltDrawdownBps),
   priorBarVolumeParticipationCap: Schema.Literal(commonRules.priorBarVolumeParticipationCap),
   minOrderNotionalUsd: Schema.Literal(commonRules.minOrderNotionalUsd),
   minPreScaleNotionalUsd: Schema.Literal(commonRules.minPreScaleNotionalUsd),

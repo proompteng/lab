@@ -4,18 +4,23 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
-import { countArchiveLines, readGzipLines } from '../../research-lib/s3-archive'
-import { compareCodePoint } from '../../../src/compare'
+import { countArchiveLines, readGzipLines } from '@/tools/research-lib/s3-archive'
+import { cryptoMaximumTakerFeeBps } from '@/src/broker/crypto-fees'
+import { quantityScale } from '@/src/quantity'
+import { calculateSessionFees } from '@/src/strategy/execution-model/fees'
+import { intradayExecutionModel } from '@/src/strategy/intraday-market'
+import { compareCodePoint } from '@/src/compare'
 import {
   defaultIntersessionLiquidityReversalPolicy,
   evaluateIntersessionExit,
   intersessionLiquidityReversalIdentity,
-  planIntersessionReversalEntries,
+  IntersessionLiquidityReversalPlanner,
   type CompletedSessionBarSummary,
   type IntersessionCandidateObservation,
   type IntersessionLiquidityReversalPolicy,
   type IntersessionMinuteBar,
-} from '../../../src/strategy/intersession-liquidity-reversal'
+  type IntersessionPlannedEntry,
+} from '@/src/strategy/intersession-liquidity-reversal'
 import { Result } from 'effect'
 
 export const EQUITY_USD = 92_905.77
@@ -147,27 +152,45 @@ export const parseUtcIsoToEpochSec = (ts: string): number => {
   return Math.floor(Date.parse(ts) / 1000)
 }
 
-/**
- * Effective-dated US equity regulatory fees (SEC Section 31 + FINRA TAF + CAT),
- * aligned with `services/bayn/src/strategy/execution-model/fees.ts`.
- */
-export const computeEffectiveDatedRegulatoryFeeUsd = (
-  sellNotionalUsd: number,
-  sellShares: number,
-  totalShares: number,
-  dateStr: string,
-): number => {
-  let secBps = 0.2062
-  if (dateStr < '2023-02-27') secBps = 0.229
-  else if (dateStr < '2024-05-22') secBps = 0.08
-  else if (dateStr < '2025-05-14') secBps = 0.278
-  else if (dateStr < '2026-07-01') secBps = 0.0
+// Apply the same non-waived Bayn fee model to each isolated round trip.
+// This prices a research scenario and does not reconstruct historical invoices.
+export const feeScenarioDate = '2026-07-01'
 
-  const sec = sellNotionalUsd * secBps * 1e-4
-  const tafRate = dateStr >= '2026-10-01' && dateStr < '2027-01-01' ? 0.0 : 0.000166
-  const taf = Math.min(8.3, sellShares * tafRate)
-  const cat = dateStr >= '2024-01-01' ? totalShares * 0.000035 : 0.0
-  return sec + taf + cat
+export const reversalTradeEconomics = (
+  entry: Pick<IntersessionPlannedEntry, 'symbol' | 'shares' | 'side'>,
+  entryPrice: number,
+  exitPrice: number,
+  stopped: boolean,
+) => {
+  if (!Number.isSafeInteger(entry.shares) || entry.shares <= 0) throw new Error('Expected positive whole shares')
+  const shares = BigInt(entry.shares)
+  const notional = (price: number) => {
+    const micros = Math.round(price * 1_000_000)
+    if (!Number.isSafeInteger(micros) || micros <= 0) throw new Error('Invalid execution price')
+    return shares * BigInt(micros)
+  }
+  const start = notional(entryPrice)
+  const end = notional(exitPrice)
+  const [buy, sell] = entry.side === 'LONG' ? [start, end] : [end, start]
+  const common = { symbol: entry.symbol, quantityAtoms: shares * quantityScale }
+  const fees = Result.getOrThrow(
+    calculateSessionFees(
+      [
+        { ...common, side: 'buy', notionalMicros: buy },
+        { ...common, side: 'sell', notionalMicros: sell },
+      ],
+      intradayExecutionModel,
+      1_000_000n,
+      cryptoMaximumTakerFeeBps,
+      feeScenarioDate,
+    ),
+  )
+  return {
+    pnl: Number(sell - buy) / 1_000_000,
+    turn: Number(start + end) / 1_000_000,
+    stopSlip: stopped ? (Number(end) / 1_000_000) * 5e-4 : 0,
+    fee: Number(fees.totalMicros) / 1_000_000,
+  }
 }
 
 export const sha256File = async (filePath: string): Promise<string> =>
@@ -229,11 +252,6 @@ export const forEachGzipLine = async (
     }),
   )
   if (dev && count !== fiveMinuteTape.rows + 1) throw new Error('Incomplete five-minute tape')
-}
-
-const forEachPlainLine = (file: ManifestFile, hasHeader: boolean, onLine: (line: string) => void) => {
-  const lines = readFileSync(file.path, 'utf8').split(/\r?\n/u)
-  for (const line of lines.slice(hasHeader ? 1 : 0)) if (line.length > 0) onLine(line)
 }
 
 export interface CompactSessionBars {
@@ -411,6 +429,8 @@ const loadIexPanel = async (
 }
 
 interface QuoteObs {
+  readonly lastBid: number
+  readonly lastAsk: number
   readonly bid: number
   readonly ask: number
   readonly medSpreadBps: number
@@ -437,7 +457,7 @@ const loadQuotes1m = async (
     const ask = Number(p[4])
     const medSpreadBps = Number(p[7])
     if (Number.isFinite(bid) && Number.isFinite(ask) && Number.isFinite(medSpreadBps)) {
-      out.set(`${sym}|${date}|${String(mi)}`, { bid, ask, medSpreadBps })
+      out.set(`${sym}|${date}|${String(mi)}`, { bid, ask, lastBid: Number(p[5]), lastAsk: Number(p[6]), medSpreadBps })
     }
   })
   return out
@@ -511,34 +531,38 @@ const loadHft5s = async (
 }
 
 const sessionSummaryFromCompact = (date: string, b: CompactSessionBars): CompletedSessionBarSummary | null => {
-  if (b.valid[0] !== 1) return null
+  if (b.valid[0] !== 1 || b.valid[b.nBars - 1] !== 1) return null
   const open = b.opens[0] ?? Number.NaN
   if (!Number.isFinite(open) || open <= 0) return null
   let high = Number.NEGATIVE_INFINITY
   let low = Number.POSITIVE_INFINITY
   let close = Number.NaN
   for (let i = 0; i < b.nBars; i++) {
-    if (b.valid[i] !== 1) continue
+    if (b.valid[i] !== 1) return null
     const h = b.highs[i] ?? Number.NaN
     const l = b.lows[i] ?? Number.NaN
     const c = b.closes[i] ?? Number.NaN
-    if (Number.isFinite(h) && h > high) high = h
-    if (Number.isFinite(l) && l < low) low = l
-    if (Number.isFinite(c) && c > 0) close = c
+    if (!(Number.isFinite(h) && h >= l && l > 0 && c > 0 && Number.isFinite(c))) return null
+    if (h > high) high = h
+    if (l < low) low = l
+    close = c
   }
   if (!Number.isFinite(close) || !Number.isFinite(high) || !Number.isFinite(low) || high < low) return null
   return { sessionDate: date, open, high, low, close }
 }
 
-const toMinuteBarSlice = (b: CompactSessionBars): IntersessionMinuteBar[] => {
-  const out: IntersessionMinuteBar[] = []
+const toMinuteBarSlice = (b: CompactSessionBars) => {
+  const out: (IntersessionMinuteBar | undefined)[] = []
   for (let i = 0; i < b.nBars; i++) {
-    out[i] = {
-      open: b.opens[i] ?? Number.NaN,
-      high: b.highs[i] ?? Number.NaN,
-      low: b.lows[i] ?? Number.NaN,
-      close: b.closes[i] ?? Number.NaN,
-    }
+    out[i] =
+      b.valid[i] === 1
+        ? {
+            open: b.opens[i] ?? Number.NaN,
+            high: b.highs[i] ?? Number.NaN,
+            low: b.lows[i] ?? Number.NaN,
+            close: b.closes[i] ?? Number.NaN,
+          }
+        : undefined
   }
   return out
 }
@@ -547,16 +571,17 @@ const priorWindowDollarVolume = (b: CompactSessionBars, entryBar: number): numbe
   if (entryBar <= 0) return null
   let sumVol = 0
   for (let i = 0; i < entryBar; i++) {
-    if (b.valid[i] !== 1) continue
+    if (b.valid[i] !== 1) return null
     const v = b.volumes[i] ?? Number.NaN
-    if (Number.isFinite(v) && v > 0) sumVol += v
+    if (!Number.isFinite(v) || v <= 0) return null
+    sumVol += v
   }
   const refClose = b.closes[entryBar - 1] ?? Number.NaN
   if (sumVol <= 0 || !Number.isFinite(refClose) || refClose <= 0) return null
   return sumVol * refClose
 }
 
-// Deterministic xoshiro128**-style Mulberry32 PRNG for reproducible bootstrap
+// Seed the bootstrap for reproducible runs.
 const makeMulberry32 = (seed: number) => {
   let state = seed >>> 0
   return (): number => {
@@ -746,6 +771,8 @@ export interface CostTierStats {
 }
 
 export interface BacktestSummary {
+  readonly coverage: ReturnType<typeof emptyCoverage>
+  readonly scope: 'NO_PRICED_PAIRS' | 'PRICED_PAIRS_ONLY'
   readonly label: string
   readonly sessions: number
   readonly activeDays: number
@@ -794,11 +821,87 @@ export interface RunBacktestOptions {
   readonly universeSymbols?: readonly string[]
   readonly dateMin?: string
   readonly dateMax?: string
+  readonly entryDelayBars?: 0 | 1
   readonly quoteMode?: 'bar' | 'quote_1m_iex' | 'hft_5s_tob' | 'hft_5s_vwap'
   readonly enforceSpreadGuard?: boolean
   readonly quotes1m?: ReadonlyMap<string, QuoteObs>
   readonly hft5sQuotes?: ReadonlyMap<string, Hft5sQuote>
   readonly hft5sTrades?: ReadonlyMap<string, Hft5sTrade>
+}
+
+const emptyCoverage = () => ({
+  planned: 0,
+  missingOpeningWindow: 0,
+  entryUnavailable: 0,
+  entryDepth: 0,
+  limitMissed: 0,
+  invalidBracket: 0,
+  monitoringGap: 0,
+  ambiguousEntryStop: 0,
+  exitUnavailable: 0,
+  exitDepth: 0,
+  priced: 0,
+})
+
+const priceReversalPair = (
+  opts: RunBacktestOptions,
+  date: string,
+  entry: IntersessionPlannedEntry,
+  bars: CompactSessionBars,
+  entryBar: number,
+  flatBar: number,
+) => {
+  const long = entry.side === 'LONG'
+  const sample = (idx: number, buy: boolean) => {
+    const prefix = entry.symbol + '|' + date + '|'
+    const second = String(idx * opts.panel.barMinutes * 60)
+    if (opts.quoteMode === 'quote_1m_iex' || opts.quoteMode === 'hft_5s_tob') {
+      const book =
+        opts.quoteMode === 'quote_1m_iex'
+          ? opts.quotes1m?.get(prefix + String(idx))
+          : opts.hft5sQuotes?.get(prefix + second)
+      if (book === undefined || !(book.bid > 0 && book.ask >= book.bid && Number.isFinite(book.ask))) return null
+      if ('askSz' in book) {
+        const size = buy ? book.askSz : book.bidSz
+        if (!Number.isSafeInteger(size) || size < entry.shares) return 'shallow'
+      }
+      return { price: buy ? book.ask : book.bid, spread: ((book.ask - book.bid) * 20_000) / (book.ask + book.bid) }
+    }
+    const price =
+      opts.quoteMode === 'hft_5s_vwap'
+        ? opts.hft5sTrades?.get(prefix + second)?.vwap
+        : bars.valid[idx] === 1
+          ? bars.opens[idx]
+          : undefined
+    return price !== undefined && Number.isFinite(price) && price > 0 ? { price, spread: null } : null
+  }
+  const first = sample(entryBar, long)
+  if (first === null) return 'entryUnavailable'
+  if (first === 'shallow') return 'entryDepth'
+  const limit = Number(entry.bracketMicros.entryLimitPriceMicros) / 1_000_000
+  if (long ? first.price > limit : first.price < limit) return 'limitMissed'
+  if (long ? first.price <= entry.stopPrice : first.price >= entry.stopPrice) return 'invalidBracket'
+  const exit = evaluateIntersessionExit({
+    side: entry.side,
+    stopPrice: entry.stopPrice,
+    entryMinute: entryBar,
+    flattenMinute: flatBar,
+    bars: toMinuteBarSlice(bars),
+  })
+  if (exit.reason === 'UNPRICED' && exit.exitMinute < flatBar) return 'monitoringGap'
+  const stopped = exit.reason === 'STOP'
+  // A quote or VWAP can follow a stop touch in that same minute. Its order is unknowable from OHLC.
+  if (stopped && exit.exitMinute === entryBar && opts.quoteMode !== undefined && opts.quoteMode !== 'bar')
+    return 'ambiguousEntryStop'
+  const last = exit.reason === 'STOP' ? { price: exit.exitPrice, spread: null } : sample(flatBar, !long)
+  if (last === null) return 'exitUnavailable'
+  if (last === 'shallow') return 'exitDepth'
+  return {
+    ...reversalTradeEconomics(entry, first.price, last.price, stopped),
+    stopped,
+    entrySpread: first.spread,
+    exitSpread: last.spread,
+  }
 }
 
 export const runBacktest = (opts: RunBacktestOptions): BacktestSummary => {
@@ -808,17 +911,19 @@ export const runBacktest = (opts: RunBacktestOptions): BacktestSummary => {
   const quoteMode = opts.quoteMode ?? 'bar'
   const enforceSpread = opts.enforceSpreadGuard === true
 
-  const entryBar = Math.round(policy.entryMinuteFromOpen / panel.barMinutes)
+  const coverage = emptyCoverage()
+  const signalBar = policy.entryMinuteFromOpen / panel.barMinutes
+  if (!Number.isInteger(signalBar) || (quoteMode !== 'bar' && (panel.barMinutes !== 1 || opts.entryDelayBars === 1)))
+    throw new Error('Incompatible execution grid')
+  const entryBar = signalBar + (opts.entryDelayBars ?? 0)
   const flatOffsetBars = Math.round(policy.flattenBeforeCloseMinutes / panel.barMinutes)
-  const rollingHistory = new Map<string, CompletedSessionBarSummary[]>()
-  const maxHistLen = policy.atrLookbackSessions + 1
+  const planner = new IntersessionLiquidityReversalPlanner(policy)
 
   const evalDates: string[] = []
   const dailyGross: number[] = []
   const dailyTurn: number[] = []
   const dailyStopSlip: number[] = []
   const dailyFees: number[] = []
-  const dailyQuoteNet: number[] = []
   const spyIntraday: number[] = []
 
   const symGross = new Map<string, number>()
@@ -848,51 +953,41 @@ export const runBacktest = (opts: RunBacktestOptions): BacktestSummary => {
   for (let di = 0; di < panel.dates.length; di++) {
     const date = panel.dates[di]
     const b = panel.bounds[di]
-    if (date === undefined || b === undefined) continue
+    if (date === undefined || b?.date !== date || date <= (panel.dates[di - 1] ?? ''))
+      throw new Error('Invalid or out-of-order session')
     const inRange =
       (opts.dateMin === undefined || date >= opts.dateMin) && (opts.dateMax === undefined || date <= opts.dateMax)
 
     if (inRange) {
       const flatBar = Math.round(b.sessionMinutes / panel.barMinutes) - flatOffsetBars
       const observations: IntersessionCandidateObservation[] = []
-      const historyObj: Record<string, readonly CompletedSessionBarSummary[]> = {}
 
       for (const sym of policy.candidateSymbols) {
         if (!universeSet.has(sym)) continue
-        const hist = rollingHistory.get(sym)
-        if (hist !== undefined) historyObj[sym] = hist
         const symBars = panel.barsByDaySym.get(barKey(di, sym))
-        if (symBars === undefined || entryBar >= symBars.nBars) continue
-        const refPrice = symBars.opens[entryBar] ?? Number.NaN
-        if (!Number.isFinite(refPrice) || refPrice <= 0) continue
-
-        let observedQuote: IntersessionCandidateObservation['observedQuote'] = null
-        if (enforceSpread) {
-          const q1 = opts.quotes1m?.get(`${sym}|${date}|4`)
-          if (q1 !== undefined) {
-            observedQuote = { bidPrice: q1.bid, askPrice: q1.ask, spreadBps: q1.medSpreadBps }
-          } else {
-            const q5 = opts.hft5sQuotes?.get(`${sym}|${date}|295`) ?? opts.hft5sQuotes?.get(`${sym}|${date}|290`)
-            if (q5 !== undefined) {
-              observedQuote = { bidPrice: q5.bid, askPrice: q5.ask, spreadBps: q5.medSpreadBps }
-            }
-          }
+        const prior = symBars === undefined ? null : priorWindowDollarVolume(symBars, signalBar)
+        if (symBars === undefined || prior === null) {
+          coverage.missingOpeningWindow++
+          continue
         }
-
-        observations.push({
-          symbol: sym,
-          referencePrice: refPrice,
-          priorWindowDollarVolumeUsd: priorWindowDollarVolume(symBars, entryBar),
-          ...(enforceSpread ? { observedQuote } : {}),
-        })
+        const referencePrice = symBars.closes[signalBar - 1]!
+        const prefix = sym + '|' + date + '|'
+        let observedQuote: IntersessionCandidateObservation['observedQuote'] = null
+        if (enforceSpread && quoteMode === 'quote_1m_iex') {
+          const q = opts.quotes1m?.get(prefix + String(policy.entryMinuteFromOpen - 1))
+          if (q !== undefined) observedQuote = { bidPrice: q.lastBid, askPrice: q.lastAsk, spreadBps: q.medSpreadBps }
+        } else if (enforceSpread && quoteMode === 'hft_5s_tob') {
+          const q = opts.hft5sQuotes?.get(prefix + String(policy.entryMinuteFromOpen * 60 - 5))
+          if (q !== undefined && q.bidSz > 0 && q.askSz > 0)
+            observedQuote = { bidPrice: q.bid, askPrice: q.ask, spreadBps: q.medSpreadBps }
+        }
+        observations.push({ symbol: sym, referencePrice, priorWindowDollarVolumeUsd: prior, observedQuote })
       }
 
-      const exactPlan = planIntersessionReversalEntries({
-        policy,
+      const exactPlan = planner.planEntries({
         sessionDate: date,
         sessionMinutes: b.sessionMinutes,
         equityUsd: EQUITY_USD,
-        historyBySymbol: historyObj,
         observations,
         enforceObservedSpreadGuard: enforceSpread,
       })
@@ -905,99 +1000,30 @@ export const runBacktest = (opts: RunBacktestOptions): BacktestSummary => {
       let dayT = 0
       let dayS = 0
       let dayF = 0
-      let dayQNet = 0
       let dayTraded = false
 
       if (exactPlan.entries.length > 0 && flatBar > entryBar) {
         for (const entry of exactPlan.entries) {
+          coverage.planned++
           const symBars = panel.barsByDaySym.get(barKey(di, entry.symbol))
-          if (symBars === undefined) continue
-          const barEpx = symBars.opens[entryBar] ?? Number.NaN
-          if (!Number.isFinite(barEpx) || barEpx <= 0) continue
-
-          let epx = barEpx
-          if (quoteMode === 'quote_1m_iex') {
-            const qIn = opts.quotes1m?.get(`${entry.symbol}|${date}|${String(entryBar)}`)
-            if (qIn === undefined || qIn.bid <= 0 || qIn.ask <= 0) continue
-            epx = entry.side === 'LONG' ? qIn.ask : qIn.bid
-            spreadsIn.push(((qIn.ask - qIn.bid) / (0.5 * (qIn.ask + qIn.bid))) * 10_000)
-          } else if (quoteMode === 'hft_5s_tob') {
-            const q5 =
-              opts.hft5sQuotes?.get(`${entry.symbol}|${date}|300`) ??
-              opts.hft5sQuotes?.get(`${entry.symbol}|${date}|305`)
-            if (q5 === undefined || q5.bid <= 0 || q5.ask <= 0) continue
-            epx = entry.side === 'LONG' ? q5.ask : q5.bid
-            spreadsIn.push(((q5.ask - q5.bid) / (0.5 * (q5.ask + q5.bid))) * 10_000)
-          } else if (quoteMode === 'hft_5s_vwap') {
-            const t5 =
-              opts.hft5sTrades?.get(`${entry.symbol}|${date}|300`) ??
-              opts.hft5sTrades?.get(`${entry.symbol}|${date}|305`)
-            if (t5 === undefined || t5.vwap <= 0) continue
-            epx = t5.vwap
+          if (symBars === undefined) throw new Error('Planned symbol has no input bars')
+          const pair = priceReversalPair(opts, date, entry, symBars, entryBar, flatBar)
+          if (typeof pair === 'string') {
+            coverage[pair]++
+            continue
           }
-
-          const stopPrice =
-            entry.side === 'LONG' ? epx * (1 - entry.stopDistanceRatio) : epx * (1 + entry.stopDistanceRatio)
-          const minuteBars = toMinuteBarSlice(symBars)
-          const exit = evaluateIntersessionExit({
-            side: entry.side,
-            stopPrice,
-            entryMinute: entryBar,
-            flattenMinute: flatBar,
-            bars: minuteBars,
-            fallbackPrice: epx,
-          })
-
-          let xpx = exit.exitPrice
-          if (exit.reason !== 'STOP') {
-            if (quoteMode === 'quote_1m_iex') {
-              const qOut =
-                opts.quotes1m?.get(`${entry.symbol}|${date}|${String(flatBar)}`) ??
-                opts.quotes1m?.get(`${entry.symbol}|${date}|${String(flatBar - 1)}`)
-              if (qOut !== undefined && qOut.bid > 0 && qOut.ask > 0) {
-                xpx = entry.side === 'LONG' ? qOut.bid : qOut.ask
-                spreadsOut.push(((qOut.ask - qOut.bid) / (0.5 * (qOut.ask + qOut.bid))) * 10_000)
-              }
-            } else if (quoteMode === 'hft_5s_tob') {
-              const fsec = flatBar * 60
-              const q5o =
-                opts.hft5sQuotes?.get(`${entry.symbol}|${date}|${String(fsec)}`) ??
-                opts.hft5sQuotes?.get(`${entry.symbol}|${date}|${String(fsec + 5)}`) ??
-                opts.hft5sQuotes?.get(`${entry.symbol}|${date}|${String(fsec - 5)}`)
-              if (q5o !== undefined && q5o.bid > 0 && q5o.ask > 0) {
-                xpx = entry.side === 'LONG' ? q5o.bid : q5o.ask
-                spreadsOut.push(((q5o.ask - q5o.bid) / (0.5 * (q5o.ask + q5o.bid))) * 10_000)
-              }
-            } else if (quoteMode === 'hft_5s_vwap') {
-              const fsec = flatBar * 60
-              const t5o =
-                opts.hft5sTrades?.get(`${entry.symbol}|${date}|${String(fsec)}`) ??
-                opts.hft5sTrades?.get(`${entry.symbol}|${date}|${String(fsec + 5)}`) ??
-                opts.hft5sTrades?.get(`${entry.symbol}|${date}|${String(fsec - 5)}`)
-              if (t5o !== undefined && t5o.vwap > 0) xpx = t5o.vwap
-            }
-          }
-
-          const sign = entry.side === 'LONG' ? 1 : -1
-          const ret = sign * (xpx / epx - 1)
-          const notl = entry.notionalUsd
-          const pnl = notl * ret
-          const turn = notl * (2 + ret)
-          const stopSlip = exit.reason === 'STOP' ? notl * (1 + ret) * 5e-4 : 0
-          const shares = notl / epx
-          const sellNotl = entry.side === 'LONG' ? notl * (1 + ret) : notl
-          const fee = computeEffectiveDatedRegulatoryFeeUsd(sellNotl, shares, 2 * shares, date)
-
+          const { pnl, turn, stopSlip, fee, stopped, entrySpread, exitSpread } = pair
+          if (entrySpread !== null) spreadsIn.push(entrySpread)
+          if (exitSpread !== null) spreadsOut.push(exitSpread)
+          coverage.priced++
           dayG += pnl
           dayT += turn
           dayS += stopSlip
           dayF += fee
-          dayQNet += pnl - fee - stopSlip
           dayTraded = true
-
-          trades += 1
-          if (ret > 0) winTrades += 1
-          if (exit.reason === 'STOP') stopExits += 1
+          trades++
+          if (pnl > 0) winTrades++
+          if (stopped) stopExits++
           if (entry.side === 'LONG') {
             longTrades += 1
             longGross += pnl
@@ -1034,38 +1060,30 @@ export const runBacktest = (opts: RunBacktestOptions): BacktestSummary => {
       dailyTurn.push(dayT)
       dailyStopSlip.push(dayS)
       dailyFees.push(dayF)
-      dailyQuoteNet.push(dayQNet)
     }
 
-    // Update strictly causal rolling history AFTER session completes
-    for (const sym of policy.candidateSymbols) {
+    const completed: Record<string, CompletedSessionBarSummary> = {}
+    for (const sym of universeSet) {
       const symBars = panel.barsByDaySym.get(barKey(di, sym))
       if (symBars === undefined) continue
       const summary = sessionSummaryFromCompact(date, symBars)
-      if (summary === null) continue
-      const list = rollingHistory.get(sym) ?? []
-      list.push(summary)
-      while (list.length > maxHistLen) list.shift()
-      rollingHistory.set(sym, list)
+      if (summary !== null) completed[sym] = summary
     }
+    planner.onSessionEnd(completed)
   }
 
   const D = evalDates.length
   const years = evalDates.map((d) => d.slice(0, 4))
-  const uniqueYears = [...new Set(years)].sort(compareCodePoint)
+  const uniqueYears = trades === 0 ? [] : [...new Set(years)].sort(compareCodePoint)
 
   const netSeriesForBps = (bps: number): number[] => {
-    if (quoteMode === 'quote_1m_iex' || quoteMode === 'hft_5s_tob') {
-      return [...dailyQuoteNet]
-    }
-    if (bps === 0) return [...dailyGross]
     return dailyGross.map(
       (g, i) => g - (dailyTurn[i] ?? 0) * bps * 1e-4 - (dailyFees[i] ?? 0) - (dailyStopSlip[i] ?? 0),
     )
   }
 
   const costGrid: Record<string, CostTierStats> = {}
-  const bpsList = quoteMode === 'quote_1m_iex' || quoteMode === 'hft_5s_tob' ? [0] : [0, 1, 2, 3, 5, 10]
+  const bpsList = trades > 0 ? [0, 1, 2, 3, 5, 10] : []
   for (const bps of bpsList) {
     const net = netSeriesForBps(bps)
     const m = mean(net)
@@ -1080,7 +1098,7 @@ export const runBacktest = (opts: RunBacktestOptions): BacktestSummary => {
       if (ySum > 0) posYrs += 1
     }
     const minDay = net.length > 0 ? Math.min(...net) : 0
-    const key = quoteMode === 'quote_1m_iex' || quoteMode === 'hft_5s_tob' ? 'real_quote' : `${String(bps)}bp`
+    const key = String(bps) + 'bp'
     costGrid[key] = {
       totalUsd: roundTo(
         net.reduce((a, b) => a + b, 0),
@@ -1167,6 +1185,8 @@ export const runBacktest = (opts: RunBacktestOptions): BacktestSummary => {
 
   return {
     label: opts.label,
+    coverage,
+    scope: trades === 0 ? 'NO_PRICED_PAIRS' : 'PRICED_PAIRS_ONLY',
     sessions: D,
     activeDays,
     trades,
@@ -1199,18 +1219,18 @@ export const runBacktest = (opts: RunBacktestOptions): BacktestSummary => {
     peakOpenRiskBps: roundTo(peakOpenRiskBps, 2),
     medianSpreadInBps: median(spreadsIn),
     medianSpreadOutBps: median(spreadsOut),
-    dailyNet2bp: n2,
+    dailyNet2bp: trades === 0 ? [] : n2,
   }
 }
 
-const resample1mTo5m = (panel: LoadedPanel): LoadedPanel => {
+export const resample1mTo5m = (panel: LoadedPanel): LoadedPanel => {
   const out = new Map<string, CompactSessionBars>()
   for (const [k, b1] of panel.barsByDaySym.entries()) {
     const n5 = Math.floor(b1.nBars / 5)
     const b5 = makeCompactSessionBars(n5)
     for (let s = 0; s < n5; s++) {
       const start = s * 5
-      let hasAny = false
+      let complete = true
       let hi = Number.NEGATIVE_INFINITY
       let lo = Number.POSITIVE_INFINITY
       let vol = 0
@@ -1218,8 +1238,10 @@ const resample1mTo5m = (panel: LoadedPanel): LoadedPanel => {
       let lastClose = Number.NaN
       for (let m = 0; m < 5; m++) {
         const idx = start + m
-        if (b1.valid[idx] !== 1) continue
-        hasAny = true
+        if (b1.valid[idx] !== 1 || !(b1.volumes[idx]! > 0)) {
+          complete = false
+          break
+        }
         if (!Number.isFinite(firstOpen)) firstOpen = b1.opens[idx] ?? Number.NaN
         lastClose = b1.closes[idx] ?? lastClose
         const h = b1.highs[idx] ?? Number.NaN
@@ -1229,7 +1251,7 @@ const resample1mTo5m = (panel: LoadedPanel): LoadedPanel => {
         if (Number.isFinite(l) && l < lo) lo = l
         if (Number.isFinite(v)) vol += v
       }
-      if (hasAny && Number.isFinite(firstOpen) && Number.isFinite(lastClose)) {
+      if (complete && Number.isFinite(firstOpen) && Number.isFinite(lastClose)) {
         b5.opens[s] = firstOpen
         b5.highs[s] = hi
         b5.lows[s] = lo
@@ -1243,85 +1265,67 @@ const resample1mTo5m = (panel: LoadedPanel): LoadedPanel => {
   return { dates: panel.dates, bounds: panel.bounds, barMinutes: 5, barsByDaySym: out }
 }
 
-const stripDailySeries = (summary: BacktestSummary): Omit<BacktestSummary, 'dailyNet2bp'> => {
+const stripDailySeries = (summary: BacktestSummary) => {
   const { dailyNet2bp: _omit, ...rest } = summary
-  return rest
+  if (summary.scope === 'PRICED_PAIRS_ONLY') return rest
+  const { label, scope, coverage, sessions, skippedSpread, trades, stopExits, costGrid } = summary
+  return { label, scope, coverage, sessions, skippedSpread, trades, stopExits, costGrid }
 }
 
-const readLivePaperReference = async (compound: Awaited<ReturnType<typeof verifyManifest>>) => {
-  const fillsPath = compound.file('live-pg/fills_live.tsv.gz')
-  const feesPath = compound.file('live-pg/broker_fees_daily.tsv')
-  let fillRows = 0
-  const fillDates = new Set<string>()
-  const fillSymbols = new Map<string, number>()
-  await forEachGzipLine(fillsPath, true, (line) => {
-    const p = line.split('\t')
-    const sym = p[3]
-    const ts = p[8]
-    if (sym === undefined || ts === undefined) return
-    fillRows += 1
-    fillDates.add(ts.slice(0, 10))
-    fillSymbols.set(sym, (fillSymbols.get(sym) ?? 0) + 1)
-  })
-  let totalFeesMicros = 0n
-  let feeDays = 0
-  forEachPlainLine(feesPath, true, (line) => {
-    const p = line.split('\t')
-    if (p[2] !== undefined && p[2].length > 0) {
-      totalFeesMicros += BigInt(p[2])
-      feeDays += 1
-    }
-  })
-  const sortedDates = [...fillDates].sort(compareCodePoint)
-  const ledger = JSON.parse(readFileSync(compound.file('compounding-ledger.json').path, 'utf8')) as {
-    readonly reconciledBaseline: Record<string, unknown>
-  }
-  return {
-    evidenceScope: 'REALIZED_PAPER_REFERENCE_NON_ISLR',
-    islrRealizedPaperFills: 0,
-    fillRows,
-    fillSessions: sortedDates.length,
-    fillDateRange: [sortedDates[0] ?? '', sortedDates.at(-1) ?? ''],
-    postedFeeDays: feeDays,
-    postedBrokerFeesUsd: roundTo(Number(totalFeesMicros) / 1_000_000, 2),
-    reconciledCampaignBaseline: ledger.reconciledBaseline,
-  }
-}
-
-const renderMarkdownReport = (payload: Record<string, unknown>): string => {
-  const tiers = payload['tiers'] as Record<string, ReturnType<typeof stripDailySeries>>
-  const lines: string[] = [
-    '# ISLR-v1 (`intersession-liquidity-reversal`) Multi-Tier Evaluation Report',
+export const renderMarkdownReport = (payload: {
+  readonly tiers: Readonly<Record<string, ReturnType<typeof stripDailySeries>>>
+  readonly identity: { readonly protocolHash: string }
+  readonly minuteVsFiveMinuteCorrelation: number | null
+}): string => {
+  const lines = [
+    '# Intersession reversal replay',
     '',
-    '- **Status:** `OFFLINE_ONLY` (0 realized PAPER fills to date; do not activate until NBBO-anchored shadow/paper validation)',
-    `- **Strategy Identity:** \`${String((payload['identity'] as Record<string, unknown>)['protocolHash'])}\``,
-    `- **Equity Reference:** $${EQUITY_USD.toFixed(2)}`,
-    `- **OOS 1m vs 5m-Resampled Daily Correlation:** ${String(payload['oos1mVs5mDailyCorr'])}`,
+    'This offline study fades the previous session’s open-to-close move when its magnitude reaches one average true range. It sizes whole shares on the completed opening window at 09:35 ET and targets an exit five minutes before the close.',
     '',
-    '## Chronological Discovery Context',
-    '- **H1 (`FGN-v1` Fresh Gap-Aligned Noise-Drift 10:00–13:30 + VWAP grace):** DEV 2016–2023 `+$58.87/d @2bp (SR +1.53)` -> **FALSIFIED** blind OOS 2024–2026 `-$31.95/d @2bp (SR -0.90)`.',
-    '- **H2 (`OGND-v1` Pure 10:00 ET Unchoked Opening Drift):** DEV `+$30.6/d @2bp` -> modest OOS `+$9.5/d` (BAYN17 L/S) / `+$14.1/d` (Tight-9), not a standalone breakthrough.',
-    '- **H3 (`ISLR-v1` Inter-Session Intraday Liquidity-Provision Reversal):** Fades prior-session intraday-only dislocations (`|C[d-1]/O[d-1]-1|/ATR14 >= 1.0`) from `09:35 ET` to `15:55 ET` (`12:55 ET` half-days) with `1.5x ATR14` mandatory protective stops and proportional V7 risk-parity scaling.',
+    'The policy hash is `' +
+      payload.identity.protocolHash +
+      '`. Each session uses $' +
+      EQUITY_USD.toFixed(2) +
+      ' of fixed reference equity.',
     '',
-    '## Evidence Summary by Reality Tier',
-    '',
-    '| Tier | Sessions | Trades (L/S) | Gross bp/RT | Primary Net ($/d) | SR | MaxDD | LOSO min |',
-    '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+    '| Sample | Sessions | Priced / planned | Missing after entry | Stops | $/day at 0 bp | $/day at 2 bp | $/day at 5 bp | Drawdown at 2 bp ($) |',
+    '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
   ]
-  for (const [, t] of Object.entries(tiers)) {
-    const primary = t.costGrid['2bp'] ?? t.costGrid['real_quote']
-    if (primary === undefined) continue
-    const keyLabel = t.costGrid['2bp'] !== undefined ? '@2bp' : 'quote'
+  for (const t of Object.values(payload.tiers)) {
+    const c = t.coverage
+    const missing = c.monitoringGap + c.ambiguousEntryStop + c.exitUnavailable + c.exitDepth
+    const daily = (key: string) => t.costGrid[key]?.dailyMeanUsd.toFixed(2) ?? 'n/a'
     lines.push(
-      `| ${t.label} | ${t.sessions} | ${t.trades} (${t.longTrades}/${t.shortTrades}) | ${t.grossBpsPerRoundTrip.toFixed(1)} | ${primary.dailyMeanUsd >= 0 ? '+' : ''}$${primary.dailyMeanUsd.toFixed(2)} ${keyLabel} | ${primary.sharpeAnnualized.toFixed(2)} | $${primary.maxDrawdownUsd.toFixed(0)} (${primary.maxDrawdownPct.toFixed(1)}%) | $${t.minLosoDailyUsd2bp.toFixed(2)} |`,
+      '| ' +
+        [
+          t.label,
+          t.sessions,
+          c.priced + ' / ' + c.planned,
+          missing,
+          t.stopExits,
+          daily('0bp'),
+          daily('2bp'),
+          daily('5bp'),
+          t.costGrid['2bp']?.maxDrawdownUsd.toFixed(2) ?? 'n/a',
+        ].join(' | ') +
+        ' |',
     )
   }
   lines.push(
     '',
-    '## Limitations',
-    '- Real single-exchange IEX 5s/1m quotes exhibit extreme Phantom/wide spreads at 09:35 ET on thin books (median 26.6 bp across 17 names, up to 1,051 bp on COHR/MRVL). Unfiltered quote crossing loses money; causal `observedSpreadBps <= 15bp` guard or Tight-9 liquidity focus restores positive 1m IEX quote expectancy, and NBBO-anchored limit collars (`±10bp`) are required before live full-universe execution.',
-    '- Bar-only SIP backtests assume immediate opening prints at `09:35 ET` and `15:55 ET` plus `+5bp` extra stop slippage and effective-dated SEC/TAF/CAT fees; they do not model queue position or partial fills.',
-    '- `ISLR-v1` has **0 realized PAPER fills** in `live-pg/fills_live.tsv.gz`. Realized baseline figures in JSON are for campaign context only.',
+    'A missing bar resets that symbol’s session history. The table includes only pairs with both prices. Each daily mean divides their total by all sessions in that row, including warmup and idle days. Gaps after entry leave unknown exposure. The JSON separates those gaps from missed limits, insufficient displayed size and missing opening windows.',
+    '',
+    'Every column deducts the Bayn fee schedule for ' +
+      feeScenarioDate +
+      ' per round trip and 5 bp on stop exits. Each column adds its stated cost on both entry and exit. Stops use the trigger or a worse opening gap. A stop-limit order could remain unfilled.',
+    '',
+    'Bar opens and five-second trade VWAPs are price proxies. The delayed replay keeps the original limit and size. IEX rows cross the first quote of the minute or the last quote of the specified five-second bucket. Only five-second quotes contain displayed size. The spread filter uses the preceding bucket.',
+    '',
+    'The samples overlap and have been inspected during research. These estimates omit order queues, partial fills, short availability, borrow fees and operating costs. They cannot establish executable profit.',
+    '',
+    'For the 2024–2026 consolidated sample, the correlation between the one-minute and resampled five-minute daily series at 2 bp is ' +
+      String(payload.minuteVsFiveMinuteCorrelation ?? 'unavailable') +
+      '.',
     '',
   )
   return lines.join('\n')
@@ -1345,13 +1349,13 @@ const main = async () => {
   const hft = await verifyManifest(hftDir, '28e2d5c81a1f7f890e2db52a13e3552bfa4e51d3931f872e2e0a48ffc6b688ee')
 
   const calDevRaw = JSON.parse(readFileSync(compound.file('sip-multiyear/calendar_2016_2023.json').path, 'utf8'))
-  const calOosRaw = JSON.parse(readFileSync(compound.file('sip-multiyear/calendar_2024_2026.json').path, 'utf8'))
+  const calLaterRaw = JSON.parse(readFileSync(compound.file('sip-multiyear/calendar_2024_2026.json').path, 'utf8'))
   const calDev = parseCalendarFile(calDevRaw).map(parseSessionBounds)
-  const calOosEntries = parseCalendarFile(calOosRaw).filter((e) => e.date <= '2026-11-25')
-  const calOos = calOosEntries.map(parseSessionBounds)
+  const calLaterEntries = parseCalendarFile(calLaterRaw).filter((e) => e.date <= '2026-11-25')
+  const calLater = calLaterEntries.map(parseSessionBounds)
 
   const calMap = new Map<string, ExchangeCalendarEntry>()
-  for (const e of calOosEntries) calMap.set(e.date, e)
+  for (const e of calLaterEntries) calMap.set(e.date, e)
 
   // Tier 1: DEV 2016-2023 (5m SIP)
   const devPanel = await loadSipPanel(
@@ -1365,30 +1369,38 @@ const main = async () => {
     panel: devPanel,
   })
 
-  // Tier 2: Blind OOS 2024-2026 (1m SIP) + 5m-resampled parity + Tight-9
-  const oosPanel1m = await loadSipPanel(
+  // Tier 2: Later sample 2024-2026 (1m SIP) + 5m-resampled + Tight-9
+  const laterPanel1m = await loadSipPanel(
     compound.file('sip-multiyear/alpaca_sip_1m_rth_bayn21_20240102_20261125.tsv.gz'),
     false,
-    calOos,
+    calLater,
     1,
   )
-  const oos17 = runBacktest({
-    label: 'Tier 2 OOS 2024-2026 1m SIP (BAYN17, bar-only)',
-    panel: oosPanel1m,
+  const later17 = runBacktest({
+    label: 'Tier 2 2024-2026 1m SIP (BAYN17, bar-only)',
+    panel: laterPanel1m,
   })
-  const oos9 = runBacktest({
-    label: 'Tier 2 OOS 2024-2026 1m SIP (TIGHT9, bar-only)',
-    panel: oosPanel1m,
+  const delayed = runBacktest({
+    label: '2024–2026 consolidated bars, one-minute delay',
+    panel: laterPanel1m,
+    entryDelayBars: 1,
+  })
+  const later9 = runBacktest({
+    label: 'Tier 2 2024-2026 1m SIP (TIGHT9, bar-only)',
+    panel: laterPanel1m,
     universeSymbols: TIGHT9_SYMBOLS,
   })
-  const oosPanel5m = resample1mTo5m(oosPanel1m)
-  const oos17Resampled5m = runBacktest({
-    label: 'Tier 2 OOS 2024-2026 5m-resampled SIP (BAYN17, parity)',
-    panel: oosPanel5m,
+  const laterPanel5m = resample1mTo5m(laterPanel1m)
+  const later17Resampled5m = runBacktest({
+    label: 'Tier 2 2024-2026 5m-resampled SIP (BAYN17)',
+    panel: laterPanel5m,
   })
-  const oos1mVs5mCorr = roundTo(pearsonCorr(oos17.dailyNet2bp, oos17Resampled5m.dailyNet2bp), 6)
+  const minuteVsFiveMinuteCorrelation =
+    later17.trades > 0 && later17Resampled5m.trades > 0
+      ? roundTo(pearsonCorr(later17.dailyNet2bp, later17Resampled5m.dailyNet2bp), 6)
+      : null
 
-  // Tier 3 & Tier 4: Live IEX 1m bars, 1m quotes, 5s HFT TOB & VWAP
+  // Tier 3 & Tier 4: Archived IEX 1m bars, 1m quotes, 5s HFT TOB & VWAP
   const iexPanel = await loadIexPanel(compound.file('live-ch/iex_1m_bars_20260824_20261218.tsv.gz'), calMap)
   const iexBoundsByDate = new Map<string, SessionBounds>()
   for (const b of iexPanel.bounds) iexBoundsByDate.set(b.date, b)
@@ -1403,19 +1415,20 @@ const main = async () => {
     iexBoundsByDate,
   )
 
-  const iexStart = iexPanel.dates[16] ?? '2026-09-17'
+  const iexStart = iexPanel.dates[16]
+  if (iexStart === undefined) throw new Error('Insufficient IEX history')
   const iexBar17 = runBacktest({
     label: 'Tier 3 IEX 1m bar-only BAYN17 (Sep17-Dec18)',
     panel: iexPanel,
     dateMin: iexStart,
   })
-  const iexBarUnseen17 = runBacktest({
-    label: 'Tier 3 IEX 1m bar-only BAYN17 (Nov26-Dec18 unseen)',
+  const iexBarRecent17 = runBacktest({
+    label: 'Tier 3 IEX 1m bar-only BAYN17 (Nov26-Dec18)',
     panel: iexPanel,
     dateMin: '2026-11-26',
   })
   const iexQuoteUnfiltered17 = runBacktest({
-    label: 'Tier 3 Real 1m IEX Quote BAYN17 unfiltered (Sep17-Nov25)',
+    label: 'Tier 3 1m IEX Quote BAYN17 unfiltered (Sep17-Nov25)',
     panel: iexPanel,
     dateMin: iexStart,
     dateMax: '2026-11-25',
@@ -1423,7 +1436,7 @@ const main = async () => {
     quotes1m,
   })
   const iexQuoteGuarded17 = runBacktest({
-    label: 'Tier 3 Real 1m IEX Quote BAYN17 spr<=15bp (Sep17-Nov25)',
+    label: 'Tier 3 1m IEX Quote BAYN17 spr<=15bp (Sep17-Nov25)',
     panel: iexPanel,
     dateMin: iexStart,
     dateMax: '2026-11-25',
@@ -1433,7 +1446,7 @@ const main = async () => {
     hft5sQuotes: hft5s.quotes,
   })
   const iexQuoteTight9 = runBacktest({
-    label: 'Tier 3 Real 1m IEX Quote TIGHT9 (Sep17-Nov25)',
+    label: 'Tier 3 1m IEX Quote TIGHT9 (Sep17-Nov25)',
     panel: iexPanel,
     dateMin: iexStart,
     dateMax: '2026-11-25',
@@ -1466,11 +1479,11 @@ const main = async () => {
     hft5sQuotes: hft5s.quotes,
   })
 
-  const realizedReference = await readLivePaperReference(compound)
   const identity = Result.getOrThrow(intersessionLiquidityReversalIdentity(defaultIntersessionLiquidityReversalPolicy))
 
   const payload = {
-    schemaVersion: 'bayn.islr-v1-evaluation.v1',
+    schemaVersion: 'bayn.islr-v1-evaluation.v2',
+    feeScenarioDate,
     strategyStatus: 'OFFLINE_ONLY',
     equityUsd: EQUITY_USD,
     identity,
@@ -1478,14 +1491,15 @@ const main = async () => {
       jevCompoundV1: compound.receipt,
       jevHftPackV1: hft.receipt,
     },
-    oos1mVs5mDailyCorr: oos1mVs5mCorr,
+    minuteVsFiveMinuteCorrelation,
     tiers: {
       tier1DevSip5mBayn17: stripDailySeries(dev17),
-      tier2OosSip1mBayn17: stripDailySeries(oos17),
-      tier2OosSip1mTight9: stripDailySeries(oos9),
-      tier2OosSip5mResampledBayn17: stripDailySeries(oos17Resampled5m),
+      tier2DelayedSip1mBayn17: stripDailySeries(delayed),
+      tier2LaterSip1mBayn17: stripDailySeries(later17),
+      tier2LaterSip1mTight9: stripDailySeries(later9),
+      tier2LaterSip5mResampledBayn17: stripDailySeries(later17Resampled5m),
       tier3Iex1mBarBayn17: stripDailySeries(iexBar17),
-      tier3Iex1mBarUnseenBayn17: stripDailySeries(iexBarUnseen17),
+      tier3Iex1mBarRecentBayn17: stripDailySeries(iexBarRecent17),
       tier3Iex1mQuoteUnfilteredBayn17: stripDailySeries(iexQuoteUnfiltered17),
       tier3Iex1mQuoteGuardedBayn17: stripDailySeries(iexQuoteGuarded17),
       tier3Iex1mQuoteTight9: stripDailySeries(iexQuoteTight9),
@@ -1493,20 +1507,23 @@ const main = async () => {
       tier4Hft5sTobGuardedBayn17: stripDailySeries(hft5sTobGuarded17),
       tier4Hft5sTobTight9: stripDailySeries(hft5sTobTight9),
     },
-    realizedPaperReference: realizedReference,
   }
 
   const jsonPath = join(outDir, 'islr-v1-evaluation.json')
   const reportPath = join(outDir, 'islr-v1-report.md')
   const jsonBytes = `${JSON.stringify(payload, null, 2)}\n`
   writeFileSync(jsonPath, jsonBytes, 'utf8')
-  writeFileSync(reportPath, renderMarkdownReport(payload as unknown as Record<string, unknown>), 'utf8')
+  writeFileSync(reportPath, renderMarkdownReport(payload), 'utf8')
 
   const jsonSha = createHash('sha256').update(jsonBytes).digest('hex')
   process.stdout.write(`Wrote ${jsonPath} (sha256=${jsonSha})\n`)
   process.stdout.write(`Wrote ${reportPath}\n`)
   for (const t of Object.values(payload.tiers)) {
-    const p = t.costGrid['2bp'] ?? t.costGrid['real_quote']
+    if (!('grossBpsPerRoundTrip' in t)) {
+      process.stdout.write('  ' + t.label + ' — no priced pairs\n')
+      continue
+    }
+    const p = t.costGrid['2bp']
     process.stdout.write(
       `  ${t.label}: d=${String(t.sessions)} tr=${String(t.trades)} gross=${t.grossBpsPerRoundTrip.toFixed(1)}bp net=${p !== undefined ? `$${p.dailyMeanUsd.toFixed(2)}/d (SR=${p.sharpeAnnualized.toFixed(2)})` : 'n/a'}\n`,
     )

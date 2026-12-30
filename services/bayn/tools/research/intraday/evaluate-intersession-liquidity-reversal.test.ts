@@ -10,16 +10,17 @@ import {
   evaluateIntersessionExit,
   planIntersessionReversalEntries,
   type CompletedSessionBarSummary,
-} from '../../../src/strategy/intersession-liquidity-reversal'
+} from '@/src/strategy/intersession-liquidity-reversal'
 import {
   computeBlockBootstrap,
   computeDeflatedSharpe,
   forEachGzipLine,
-  computeEffectiveDatedRegulatoryFeeUsd,
+  reversalTradeEconomics,
   iexUniversePriority,
   isMaskedSymbolDate,
   parseCalendarFile,
   parseSessionBounds,
+  resample1mTo5m,
   runBacktest,
   shouldReplaceIexBar,
   type CompactSessionBars,
@@ -69,18 +70,12 @@ describe('evaluate-intersession-liquidity-reversal helpers', () => {
     expect(() => parseCalendarFile({ bad: true })).toThrow()
   })
 
-  test('applies effective-dated SEC, TAF, and CAT regulatory fees accurately', () => {
-    // 2022: SEC=0.229bp, TAF=$0.000166/sh, CAT=0
-    const f2022 = computeEffectiveDatedRegulatoryFeeUsd(100_000, 1000, 2000, '2022-05-01')
-    expect(f2022).toBeCloseTo(2.29 + 0.166, 6)
-
-    // 2024-06: SEC=0.278bp, TAF=$0.000166/sh, CAT=$0.000035/sh
-    const f2024 = computeEffectiveDatedRegulatoryFeeUsd(100_000, 1000, 2000, '2024-06-01')
-    expect(f2024).toBeCloseTo(2.78 + 0.166 + 0.07, 6)
-
-    // 2026-11: SEC=0.2062bp, TAF=0 (Q4 2026), CAT=$0.000035/sh
-    const f2026 = computeEffectiveDatedRegulatoryFeeUsd(100_000, 1000, 2000, '2026-11-01')
-    expect(f2026).toBeCloseTo(2.062 + 0 + 0.07, 6)
+  test('marks turnover and slippage from the actual short cover with whole shares', () => {
+    const loss = reversalTradeEconomics({ symbol: 'AAPL', shares: 100, side: 'SHORT' }, 100, 105, true)
+    expect(loss).toEqual({ pnl: -500, turn: 20_500, stopSlip: 5.25, fee: 0.24 })
+    const gain = reversalTradeEconomics({ symbol: 'AAPL', shares: 100, side: 'LONG' }, 100, 105, false)
+    expect(gain).toEqual({ pnl: 500, turn: 20_500, stopSlip: 0, fee: 0.25 })
+    expect(() => reversalTradeEconomics({ symbol: 'AAPL', shares: 1.5, side: 'LONG' }, 100, 105, false)).toThrow()
   })
 
   test('enforces META masking before 2022-06-09 and prefers IEX v3 over v2', () => {
@@ -186,9 +181,85 @@ describe('evaluate-intersession-liquidity-reversal helpers', () => {
         low: d16.lows[i]!,
         close: d16.closes[i]!,
       })),
-      fallbackPrice: entry.stopPrice,
     })
     expect(exit.reason).toBe('HARD_FLAT')
     expect(exit.exitPrice).toBeCloseTo(96 * 1.02, 6)
+
+    const replay = () => runBacktest({ label: 'missing evidence', panel, dateMax: dates[16]! })
+    d16.opens[1] = 102
+    const missed = replay()
+    expect(missed.coverage).toMatchObject({ planned: 1, limitMissed: 1, priced: 0 })
+    expect(missed.scope).toBe('NO_PRICED_PAIRS')
+    expect(missed.costGrid).toEqual({})
+    expect(missed.yearlyAt2bp).toEqual({})
+    expect(missed.dailyNet2bp).toHaveLength(0)
+    d16.opens[1] = 96
+    d16.valid[20] = 0
+    expect(replay().coverage.monitoringGap).toBe(1)
+    d16.valid[20] = 1
+    d16.volumes[0] = 0
+    expect(replay().coverage.planned).toBe(0)
+    d16.volumes[0] = 100_000
+
+    // Repeat each complete five-minute input for a minute grid with an early close.
+    const minuteBars = new Map<string, CompactSessionBars>()
+    const expand = (x: Float64Array) => Float64Array.from({ length: 210 }, (_, i) => x[Math.floor(i / 5)]!)
+    for (const [key, bars] of barsByDaySym) {
+      const closes = expand(bars.closes)
+      closes[209] = bars.closes[77]!
+      minuteBars.set(key, {
+        nBars: 210,
+        opens: expand(bars.opens),
+        closes,
+        highs: expand(bars.highs),
+        lows: expand(bars.lows),
+        volumes: expand(bars.volumes),
+        valid: new Uint8Array(210).fill(1),
+      })
+    }
+    const minutes: LoadedPanel = {
+      dates,
+      bounds: dates.map((date) => parseSessionBounds({ date, open: '09:30', close: '13:00' })),
+      barMinutes: 1,
+      barsByDaySym: minuteBars,
+    }
+    const prefix = 'AAPL|' + dates[16]! + '|'
+    const book = { bid: 95.99, ask: 96.01, lastBid: 95.99, lastAsk: 96.01, medSpreadBps: 2.1 }
+    const quotes1m = new Map([[prefix + '5', book]])
+    const minuteReplay = () =>
+      runBacktest({
+        label: 'minute book',
+        panel: minutes,
+        dateMax: dates[16]!,
+        quoteMode: 'quote_1m_iex',
+        enforceSpreadGuard: true,
+        quotes1m,
+      })
+    expect(minuteReplay().coverage.planned).toBe(0)
+    quotes1m.set(prefix + '4', book)
+    expect(minuteReplay().coverage.exitUnavailable).toBe(1)
+    quotes1m.set(prefix + '205', book)
+    expect(minuteReplay().coverage.priced).toBe(1)
+    const full = { ...book, bidSz: entry.shares, askSz: entry.shares }
+    const hft5sQuotes = new Map([
+      [prefix + '300', full],
+      [prefix + '12300', { ...full, bidSz: entry.shares - 1 }],
+    ])
+    const fiveReplay = () =>
+      runBacktest({
+        label: 'five second book',
+        panel: minutes,
+        dateMax: dates[16]!,
+        quoteMode: 'hft_5s_tob',
+        hft5sQuotes,
+      })
+    expect(fiveReplay().coverage.exitDepth).toBe(1)
+    hft5sQuotes.set(prefix + '300', { ...full, askSz: entry.shares - 1 })
+    expect(fiveReplay().coverage.entryDepth).toBe(1)
+    const opening = minuteBars.get('16|AAPL')!
+    opening.valid[2] = 0
+    expect(
+      runBacktest({ label: 'incomplete bin', panel: resample1mTo5m(minutes), dateMax: dates[16]! }).coverage.planned,
+    ).toBe(0)
   })
 })
