@@ -3,6 +3,7 @@ import { utcInstantFromEpochMillis } from '../time'
 import { jevSignalDueAtMs, jevSignalWindowEndMs } from './observation-query'
 import type { JevProtocol } from './protocol'
 import { isXenonProtocol, usesXenonExecutionParityV2, type usesRollingXenon } from './protocol-features'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { originatingXenonDecisionMinute } from './xenon-signals'
 
 // Range ends are completed bar closes. The decision delay applies after each close.
@@ -20,10 +21,20 @@ export const xenonEntryWindow = (
   const origin = originatingXenonDecisionMinute(minute, grace, protocol, totalMinutes)
   if (origin === null) return null
   const startMs = openMs + (origin + 1) * 60_000
+  let lastRangeEndMs = startMs + grace * 60_000
+  if (isV60PaperXenonProtocol(protocol)) {
+    let lastValidMinute = origin
+    for (let m = origin + 1; m <= origin + grace; m += 1) {
+      if (originatingXenonDecisionMinute(m, grace, protocol, totalMinutes) === origin) {
+        lastValidMinute = m
+      }
+    }
+    lastRangeEndMs = openMs + (lastValidMinute + 1) * 60_000
+  }
   return {
     startAt: utcInstantFromEpochMillis(startMs),
     endAt: rangeEndAt,
-    lastRangeEndAt: utcInstantFromEpochMillis(Math.min(startMs + grace * 60_000, Date.parse(session.closeAt))),
+    lastRangeEndAt: utcInstantFromEpochMillis(Math.min(lastRangeEndMs, Date.parse(session.closeAt))),
   }
 }
 

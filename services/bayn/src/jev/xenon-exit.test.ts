@@ -107,8 +107,29 @@ test('Xenon holds stay bound to each wave, with native close lead and no v55 bre
           ...portfolio,
           exitPolicy: {
             ...portfolio.exitPolicy,
-            plans: { AAPL: { ...plan, levels: { ...plan.levels, maximumHoldingMinutes: hold - 1 } } },
+            plans: { AAPL: { ...plan, levels: { ...plan.levels, maximumHoldingMinutes: hold + 1 } } },
           },
+        }),
+      ),
+    ).toBe(true)
+    const shortenedPortfolio = Result.getOrThrow(
+      decodeJevPortfolio({
+        ...portfolio,
+        exitPolicy: {
+          ...portfolio.exitPolicy,
+          plans: { AAPL: { ...plan, levels: { ...plan.levels, maximumHoldingMinutes: hold - 1 } } },
+        },
+      }),
+    )
+    expect(
+      Result.isFailure(
+        decideJevExit({
+          cycleId: '8189afe6bee48b9ee61f47288f5553523135960914ad149e572a408a6c9e3907',
+          protocol: v58,
+          portfolio: shortenedPortfolio,
+          sessionDate,
+          observedAt: at(start + 5),
+          trigger: { reason: JevExitReason.ProtectionReleased },
         }),
       ),
     ).toBe(true)
