@@ -5,4 +5,4 @@ import { Effect } from 'effect'
  * broker snapshot work so health probes, Restate heartbeats, and timers stay responsive
  * while preserving deterministic TestClock progression.
  */
-export const yieldToEventLoop: Effect.Effect<void> = Effect.yieldNow
+export const yieldToEventLoop: Effect.Effect<void> = Effect.sleep(0)

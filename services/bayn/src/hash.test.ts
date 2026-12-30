@@ -882,6 +882,21 @@ describe('canonical hashing', () => {
     expect(Result.getOrThrow(canonicalHashV1Result(target))).toBe(expectedHash)
   })
 
+  test('large broker order batches yield to pending work before serialization completes', async () => {
+    const orders = Array.from({ length: 600 }, (_, sequence) => ({ sequence }))
+    let heartbeat = false
+    const scheduled = setImmediate(() => {
+      heartbeat = true
+    })
+    try {
+      const serialized = await Effect.runPromise(canonicalJsonWithHashV1Effect({ orders }))
+      expect(heartbeat).toBe(true)
+      expect(serialized.body).toBe(JSON.stringify({ orders }))
+    } finally {
+      clearImmediate(scheduled)
+    }
+  })
+
   test('chunked Effect hash and canonical JSON match sync results across large arrays, surrogate boundaries, and failures', async () => {
     const largeRows = Array.from({ length: 600 }, (_, index) => ({
       z: index,
