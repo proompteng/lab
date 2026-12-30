@@ -31,7 +31,9 @@ import { defaultXenonIntradayCorePolicy, isRollingXenonMinute } from '../strateg
 import { priceXenonEntry } from './xenon-orders'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
-import { tapeContextForCandidate } from './xenon-tape-context'
+import { tapeContextForCandidate, tapeContextWithOrderFlowForCandidate } from './xenon-tape-context'
+import { usesXenonCompletedOrderFlow } from './protocol-schema'
+import { buildCompleted5sOrderFlowEvidence } from './xenon-order-flow'
 import { marketContextForCandidate } from './xenon-market-context'
 import {
   computeObservedMarketBarContext,
@@ -1296,6 +1298,27 @@ const indexedXenonRequest = (
     )
     const candidateState = material.numericalState.candidate
     const { latestIexBar } = built
+    const orderFlowEnabled = usesXenonCompletedOrderFlow(observation.protocol) && latestIexBar !== undefined
+    const regularSession = orderFlowEnabled
+      ? isContinuousMarket(snapshot.manifest.calendar)
+        ? undefined
+        : regularEquitySessions(snapshot.manifest.calendar).find(
+            (entry) => entry.date === snapshot.manifest.sessionDate,
+          )
+      : undefined
+    if (orderFlowEnabled && regularSession === undefined) {
+      return yield* unavailable('Completed 5s order flow requires a regular equity session')
+    }
+    const completedOrderFlow =
+      orderFlowEnabled && regularSession !== undefined
+        ? yield* buildCompleted5sOrderFlowEvidence({
+            symbol,
+            observedAt: snapshot.manifest.observedAt,
+            sessionOpenAt: regularSession.openAt,
+            sessionCloseAt: regularSession.closeAt,
+            buckets: observation.hftOfiBuckets?.[symbol],
+          })
+        : undefined
     const supplemental =
       latestIexBar === undefined
         ? {}
@@ -1311,16 +1334,36 @@ const indexedXenonRequest = (
               webullContext: material.numericalState.webullContext,
               macro: material.numericalState.macro,
             }),
-            tapeContext: tapeContextForCandidate({
-              symbol,
-              observedAt: snapshot.manifest.observedAt,
-              windowEndAt: snapshot.manifest.rangeEndAt,
-              lastBarEventAt: latestIexBar.eventAt,
-              lastClose: latestIexBar.close,
-              maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
-              session: material.numericalState.session,
-              candidate: candidateState,
-            }),
+            tapeContext: orderFlowEnabled
+              ? tapeContextWithOrderFlowForCandidate({
+                  symbol,
+                  side: ctx.order.side,
+                  observedAt: snapshot.manifest.observedAt,
+                  sessionOpenAt: regularSession!.openAt,
+                  windowEndAt: snapshot.manifest.rangeEndAt,
+                  maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
+                  bars: indexedBarsBySymbol(snapshot, index).get(symbol)?.bars ?? [],
+                  quote: snapshot.latestQuotes[symbol],
+                  latestTrade: indexedLatestTrades(snapshot, index).get(symbol),
+                  excluded: index.exclusionsBySymbol.has(symbol),
+                  source: {
+                    feed: snapshot.manifest.feed,
+                    delayClass: snapshot.manifest.delayClass,
+                    universeId: snapshot.manifest.universeId,
+                    universeSymbolHash: snapshot.manifest.universeSymbolHash,
+                  },
+                  completedOrderFlow,
+                })
+              : tapeContextForCandidate({
+                  symbol,
+                  observedAt: snapshot.manifest.observedAt,
+                  windowEndAt: snapshot.manifest.rangeEndAt,
+                  lastBarEventAt: latestIexBar.eventAt,
+                  lastClose: latestIexBar.close,
+                  maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
+                  session: material.numericalState.session,
+                  candidate: candidateState,
+                }),
           }
     return yield* prepareEntryInferenceInput({
       ...material,
@@ -1330,6 +1373,7 @@ const indexedXenonRequest = (
         candidate: {
           ...candidateState,
           bars1m: built.bars,
+          ...(completedOrderFlow === undefined ? {} : { completedOrderFlow }),
           ...(built.context.featureInputs.observedMarket?.technicalAvailability === 'MISSING'
             ? { technicalIndicators: null, technicalAvailability: 'UNAVAILABLE' }
             : {}),
