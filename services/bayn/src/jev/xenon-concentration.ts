@@ -2,11 +2,69 @@ import {
   OBSERVED_P2_RANKING_CONFIG,
   type XenonExposurePreference,
 } from '../strategy/xenon-intraday-core/observed-ranking'
-import type { XenonOrderSide, XenonPlannedEnterOrder } from '../strategy/xenon-intraday-core/signals'
+import {
+  divRoundHalfToEven,
+  type XenonOrderSide,
+  type XenonPlannedEnterOrder,
+} from '../strategy/xenon-intraday-core/signals'
 import { portfolioRiskClusterForSymbol, type PortfolioRiskPolicy } from './portfolio-risk-allocator'
+import { maximumUnverifiedGap, type XenonHistory } from './xenon-history'
 import { matchedPeerCorrelation, PEER_CONTEXT_CONFIG, type PeerContextIndex } from './xenon-peer-context'
 
 type Exposure = Pick<XenonPlannedEnterOrder, 'symbol' | 'side'>
+
+// Compare the marginal change in held-book variance per new dollar. All legs
+// share the same completed closes, so the positive covariance divisor cancels.
+// Never give an unmeasured leg a diversification advantage.
+export const heldCovariance = (
+  history: XenonHistory | undefined,
+  sessionDate: string,
+  positions: ReadonlyMap<string, { readonly quantityAtoms: string; readonly marketValueMicros: string }>,
+  candidates: readonly Exposure[],
+): ReadonlyMap<string, bigint> | undefined => {
+  if (
+    positions.size === 0 ||
+    candidates.length < 2 ||
+    history === undefined ||
+    history.length <= PEER_CONTEXT_CONFIG.minCorrelationSteps
+  )
+    return undefined
+  const returns = new Map<string, bigint[]>()
+  for (const symbol of [...positions.keys(), ...candidates.map((leg) => leg.symbol)]) {
+    const moves: bigint[] = []
+    let prev = 0n
+    for (const [i, day] of history.entries()) {
+      if (day.sessionDate >= sessionDate || (i > 0 && day.sessionDate <= history[i - 1]!.sessionDate)) return undefined
+      const close = day.symbols[symbol]?.close
+      if (close === undefined || close <= 0 || !Number.isSafeInteger(Math.round(close * 1e6))) return undefined
+      const current = BigInt(Math.round(close * 1e6))
+      if (current === 0n) return undefined
+      if (prev > 0n) {
+        if (Math.abs(Number(current - prev)) >= maximumUnverifiedGap * Number(prev)) return undefined
+        moves.push(divRoundHalfToEven((current - prev) * 1_000_000n, prev))
+      }
+      prev = current
+    }
+    if (moves.every((move) => move === moves[0])) return undefined
+    returns.set(symbol, moves)
+  }
+  const book = Array<bigint>(history.length - 1).fill(0n)
+  for (const [symbol, position] of positions) {
+    const qty = BigInt(position.quantityAtoms)
+    const value = BigInt(position.marketValueMicros)
+    if (qty === 0n || value === 0n) return undefined
+    const signed = qty < 0n === value < 0n ? value : -value
+    for (const [i, change] of returns.get(symbol)!.entries()) book[i] = book[i]! + signed * change
+  }
+  const total = book.reduce((sum, value) => sum + value, 0n)
+  const centered = book.map((value) => value * BigInt(book.length) - total)
+  return new Map(
+    candidates.map(({ symbol, side }) => {
+      const cross = returns.get(symbol)!.reduce((sum, move, i) => sum + move * centered[i]!, 0n)
+      return [symbol, side === 'LONG' ? cross : -cross]
+    }),
+  )
+}
 
 const exposureLimit = (
   peers: PeerContextIndex | null,

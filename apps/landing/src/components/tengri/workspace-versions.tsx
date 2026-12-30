@@ -6,6 +6,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Info,
   MessageSquarePlus,
   Monitor,
   RefreshCw,
@@ -50,7 +51,7 @@ export function WorkspaceVersions({ agentId, workspaceUid, ownerId, recoveredCha
     const controller = new AbortController()
     const timer = window.setTimeout(() => {
       controller.abort()
-      setResult({ error: 'The version check timed out. Try again.' })
+      setResult({ error: 'The version check timed out.' })
     }, 8000)
     runTengriAction({ action: 'workspace-versions', agentId, workspaceUid }, controller.signal)
       .then((value) => {
@@ -72,10 +73,12 @@ export function WorkspaceVersions({ agentId, workspaceUid, ownerId, recoveredCha
         setResult({
           error:
             status === 409
-              ? 'This workspace changed. Save your drafts and reopen the desktop.'
-              : status === 401 || status === 403
-                ? 'Check that you’re signed in and have access to this workspace.'
-                : 'Couldn’t read workspace versions. Try again.',
+              ? 'Workspace changed. Save your drafts and reload.'
+              : status === 401
+                ? 'Sign in to check versions.'
+                : status === 403
+                  ? 'You don’t have access to this workspace.'
+                  : 'Couldn’t check versions.',
         })
       })
       .finally(() => window.clearTimeout(timer))
@@ -87,19 +90,33 @@ export function WorkspaceVersions({ agentId, workspaceUid, ownerId, recoveredCha
 
   const check = result && 'check' in result ? result.check : undefined
   const summary = check && versionSummary(check)
+  const notes = check && summary ? [...summary.notes, ...workWarnings(check, work)] : []
   const error = result && 'error' in result ? result.error : undefined
-  const Icon = !result ? RefreshCw : summary?.match ? CheckCircle2 : AlertCircle
+  const Icon = !result ? RefreshCw : summary?.match ? CheckCircle2 : summary?.workspaceDiffers ? Info : AlertCircle
   return (
     <section aria-label="Workspace versions" className={styles.versions}>
       <div className={styles.status}>
         <div role="status">
-          <Icon aria-hidden className={!result ? styles.loading : summary?.match ? styles.match : styles.alert} />
+          <Icon
+            aria-hidden
+            className={
+              !result
+                ? styles.loading
+                : summary?.match
+                  ? styles.match
+                  : summary?.workspaceDiffers
+                    ? styles.info
+                    : styles.alert
+            }
+          />
           <div>
             <h3>{error ?? summary?.title ?? 'Checking versions…'}</h3>
             {check && (
               <p>
                 {check.sample && 'Local example · '}Checked{' '}
-                <time dateTime={check.checkedAt}>{new Date(check.checkedAt).toLocaleTimeString()}</time>
+                <time dateTime={check.checkedAt}>
+                  {new Date(check.checkedAt).toLocaleTimeString('en', { hour: 'numeric', minute: '2-digit' })}
+                </time>
               </p>
             )}
           </div>
@@ -124,8 +141,8 @@ export function WorkspaceVersions({ agentId, workspaceUid, ownerId, recoveredCha
             <thead>
               <tr>
                 <th scope="col">Component</th>
-                <th scope="col">Workspace</th>
-                <th scope="col">Release</th>
+                <th scope="col">Current</th>
+                <th scope="col">Default</th>
               </tr>
             </thead>
             <tbody>
@@ -138,26 +155,21 @@ export function WorkspaceVersions({ agentId, workspaceUid, ownerId, recoveredCha
               />
               <VersionRow
                 icon={Server}
-                name="Controller"
+                name="Server"
                 value={check.controllerRevision}
                 target={check.desktopRevision}
                 state={summary.controller}
               />
               <VersionRow
                 icon={Box}
-                name={check.guestReady ? 'Guest' : 'Assigned guest'}
+                name={check.guestReady ? 'Workspace' : 'Assigned version'}
                 value={check.assignedGuestSha256}
                 target={check.defaultGuestSha256}
                 state={summary.guest}
               />
             </tbody>
           </table>
-          {summary.notes.map((note) => (
-            <p key={note} className={styles.note}>
-              {note}
-            </p>
-          ))}
-          <WorkStatus check={check} work={work} />
+          {notes.length > 0 && <p className={styles.note}>{notes.join(' ')}</p>}
           <RecoveryCheck
             storageKey={'tengri-recovery-v1:' + JSON.stringify([ownerId, workspaceUid, check.sample])}
             check={check}
@@ -203,21 +215,6 @@ function VersionRow({
   )
 }
 
-function WorkStatus({ check, work }: { check: VersionCheck; work: LocalWork }) {
-  const warnings = workWarnings(check, work)
-  return (
-    <div className={styles.work}>
-      <h3>Before a restart</h3>
-      {warnings.map((warning) => (
-        <p key={warning}>{warning}</p>
-      ))}
-      <p className={styles.hint}>
-        Check other sessions and save any remaining work. This check leaves the workspace running.
-      </p>
-    </div>
-  )
-}
-
 function ReportActions({
   check,
   work,
@@ -256,7 +253,7 @@ function ReportActions({
       )}
       {copy === 'failed' && (
         <div role="alert">
-          <p>Copy the report below. Clipboard access is unavailable.</p>
+          <p>Couldn’t copy. Select the report below.</p>
           <textarea
             readOnly
             aria-label="Version report"
@@ -266,7 +263,6 @@ function ReportActions({
           />
         </div>
       )}
-      <p className={styles.hint}>Reports include build IDs and work status. Chat drafts stay unsent.</p>
     </div>
   )
 }

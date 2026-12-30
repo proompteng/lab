@@ -851,7 +851,15 @@ describe('closing market-data fallback boundaries', () => {
               scenario === 'stale' ||
               scenario === 'missing-bid' ||
               scenario === 'missing-ask'
-            ? { _tag: 'Wait', observedAt: checkAt, waitReason: 'intent-nonterminal' }
+            ? {
+                _tag: 'Wait',
+                observedAt: checkAt,
+                waitReason: 'intent-nonterminal',
+                entryExpiryDueAt:
+                  risk.evaluation.decision.expiresAt < document.submissionCutoffAt
+                    ? risk.evaluation.decision.expiresAt
+                    : document.submissionCutoffAt,
+              }
             : {
                 _tag: 'Execute',
                 action: 'CANCEL',

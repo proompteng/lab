@@ -211,6 +211,51 @@ describe('opening F1 pair invariants', () => {
           }),
         ).toEqual({ admitted: true, reason: null })
       }
+
+      // Worst-case exposure checks reject reversal or zeroed/non-positive exposure even when entry notionals look aligned.
+      expect(
+        evaluateFundedF1Pair({
+          hedgeSide,
+          dirSide,
+          hedgeNotionalMicros: 34_000_000_000n,
+          dirNotionalMicros: 35_000_000_000n,
+          hedgeExposureNotionalMicros: 34_800_000_000n,
+          dirExposureNotionalMicros: 34_500_000_000n,
+        }),
+      ).toEqual({ admitted: false, reason: 'HEDGE_REVERSES_OR_ZEROES_NET' })
+
+      expect(
+        evaluateFundedF1Pair({
+          hedgeSide,
+          dirSide,
+          hedgeNotionalMicros: 34_000_000_000n,
+          dirNotionalMicros: 35_000_000_000n,
+          hedgeExposureNotionalMicros: 0n,
+          dirExposureNotionalMicros: 35_000_000_000n,
+        }),
+      ).toEqual({ admitted: false, reason: 'ABSENT_OR_ORPHAN_LEG' })
+
+      expect(
+        evaluateFundedF1Pair({
+          hedgeSide,
+          dirSide,
+          hedgeNotionalMicros: 34_000_000_000n,
+          dirNotionalMicros: 35_000_000_000n,
+          hedgeExposureNotionalMicros: 34_000_000_000n,
+          dirExposureNotionalMicros: 0n,
+        }),
+      ).toEqual({ admitted: false, reason: 'ABSENT_OR_ORPHAN_LEG' })
+
+      expect(
+        evaluateFundedF1Pair({
+          hedgeSide,
+          dirSide,
+          hedgeNotionalMicros: 34_000_000_000n,
+          dirNotionalMicros: 35_000_000_000n,
+          hedgeExposureNotionalMicros: 34_200_000_000n,
+          dirExposureNotionalMicros: 34_600_000_000n,
+        }),
+      ).toEqual({ admitted: true, reason: null })
     }
   })
 

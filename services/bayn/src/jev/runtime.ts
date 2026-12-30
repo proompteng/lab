@@ -1852,6 +1852,7 @@ export const evaluateJevPositionManagement = (input: {
   readonly brokerState: ReconciledBrokerState
   readonly marketData: IntradayMarketDataService
   readonly symbol?: string
+  readonly suppressProtectiveStop?: boolean
 }) =>
   Effect.gen(function* () {
     const store = yield* JevPositionStore
@@ -1941,7 +1942,7 @@ export const evaluateJevPositionManagement = (input: {
 
     type EvaluationOutcome =
       | { readonly kind: 'Exit'; readonly target: JevExitTarget }
-      | { readonly kind: 'Held'; readonly positionHold: JevPositionHold }
+      | { readonly kind: 'Held'; readonly positionHold?: JevPositionHold }
       | { readonly kind: 'SnapshotStale'; readonly readiness: DecisionReadiness }
 
     const evaluation: EvaluationOutcome = yield* Effect.gen(function* () {
@@ -2073,7 +2074,8 @@ export const evaluateJevPositionManagement = (input: {
         return yield* Effect.fail(cause)
       }
       const { pricing, quote, bid } = pricingResult.success
-      const stopped = jevProtectiveStopCrossed(bid, exitPlan.levels, portfolio)
+      const stopped =
+        input.suppressProtectiveStop === true ? false : jevProtectiveStopCrossed(bid, exitPlan.levels, portfolio)
       const reason = stopped
         ? JevExitReason.ProtectiveStop
         : (yield* Effect.fromResult(jevProfitTargetCrossed(portfolio, bid, position.symbol)))
@@ -2085,6 +2087,9 @@ export const evaluateJevPositionManagement = (input: {
         const basketExit = yield* tryBasketExit(true)
         if (basketExit !== undefined) {
           return { kind: 'Exit', target: basketExit } satisfies EvaluationOutcome
+        }
+        if (input.suppressProtectiveStop === true) {
+          return { kind: 'Held' } satisfies EvaluationOutcome
         }
         const positionHold = yield* Effect.fromResult(
           decideJevPositionHold({
@@ -2175,7 +2180,7 @@ export const evaluateJevPositionManagement = (input: {
       case 'Held':
         return positionWaitResult({
           waitReason: 'JEV_POSITION_HELD',
-          positionHold: evaluation.positionHold,
+          ...(evaluation.positionHold === undefined ? {} : { positionHold: evaluation.positionHold }),
           ...timing,
         })
     }

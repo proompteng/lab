@@ -126,7 +126,7 @@ def install(home):
     if not (codex / "AGENTS.md").exists():
         shutil.copyfile(HERE / "agreement.md", codex / "AGENTS.md")
     if not (codex / "config.toml").exists():
-        (codex / "config.toml").write_text("[agents]\nenabled = false\n")
+        (codex / "config.toml").write_text("[agents]\nenabled = true\n")
 
 
 if __name__ == "__main__":

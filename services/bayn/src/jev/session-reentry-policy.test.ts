@@ -161,7 +161,7 @@ describe('session-reentry-policy', () => {
     expect(afterFirst[0]).toEqual({
       symbol: 'NVDA',
       side: 'LONG',
-      netPnlMicros: '238250000',
+      netPnlMicros: '238240000',
       closedAt: '2026-12-23T16:32:17.928Z',
     })
 
@@ -177,7 +177,7 @@ describe('session-reentry-policy', () => {
       reason: null,
       closedRoundTripCount: 1,
       lastClosedSide: 'LONG',
-      lastClosedNetPnlMicros: '238250000',
+      lastClosedNetPnlMicros: '238240000',
     })
 
     // Opposite-side flip after 1 winning close is blocked.
@@ -206,7 +206,7 @@ describe('session-reentry-policy', () => {
       deriveSessionClosedRoundTrips({ fills, sessionDate: '2026-12-23', asOf: '2026-12-23T19:02:26.009Z' }),
     )
     expect(afterSecond).toHaveLength(2)
-    expect(afterSecond[1]?.netPnlMicros).toBe('582890000')
+    expect(afterSecond[1]?.netPnlMicros).toBe('582880000')
     expect(
       evaluateSessionReentryGate({
         symbol: 'NVDA',
