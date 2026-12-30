@@ -118,6 +118,7 @@ import { JevInferenceWorkStore } from './inference-work'
 import {
   adverseQuotePrices,
   executionMarketDataBinding,
+  isPendingSymbolQuoteFailure,
   loadIntradaySnapshot,
 } from '../observe-composition/intraday-market-data'
 import type { EntryQuoteFreshness } from '../risk'
@@ -2039,7 +2040,9 @@ export const evaluateJevPositionManagement = (input: {
               IntradaySnapshotPurpose.Liquidation,
             ),
           )
-          const pricing = yield* loadIntradaySnapshot(input.marketData, pricingQuery)
+          const pricing = yield* loadIntradaySnapshot(input.marketData, pricingQuery, {
+            isPendingError: isPendingSymbolQuoteFailure,
+          })
           const quote = pricing.latestQuotes[position.symbol]
           if (quote === undefined || !jevProtectiveQuoteIsFresh(quote, observedAt, input.protocol.maximumQuoteAgeMs))
             return yield* new JevAwaitingEvidence({

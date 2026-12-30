@@ -6,7 +6,7 @@ import {
 import { Data, Effect, Result, Schema } from 'effect'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
-import type { OperationalError } from '../errors'
+import { OperationalError } from '../errors'
 import {
   guardEquityClosingQuote,
   type ExitPositionSide,
@@ -17,7 +17,11 @@ import { instrumentMarket, MarketKind } from '../instruments'
 import { marketFeatureClockSkewAllowanceMs } from '../market-data/features/feature-core'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
-import { type IntradayMarketDataService, type IntradaySnapshotQuery } from '../market-data/intraday/model'
+import {
+  IntradaySnapshotFailure,
+  type IntradayMarketDataService,
+  type IntradaySnapshotQuery,
+} from '../market-data/intraday/model'
 import { strictParseOptions } from '../schemas'
 import { withObservedStage } from '../telemetry'
 import { ExecutionMarketDataBindingSchema, type ExecutionMarketDataBinding } from '../shadow-decision-contract'
@@ -37,12 +41,27 @@ const failure = (
   cause?: unknown,
 ): IntradayMarketDataFailure => new IntradayMarketDataFailure({ operation, message, cause })
 
+export interface LoadIntradaySnapshotOptions {
+  readonly isPendingError?: (error: unknown) => boolean
+}
+
+export const isPendingSymbolQuoteFailure = (error: unknown): boolean =>
+  error instanceof OperationalError &&
+  error.cause instanceof IntradaySnapshotFailure &&
+  error.cause.reason === 'not-ready' &&
+  typeof error.cause.facts?.['symbol'] === 'string'
+
 export const loadIntradaySnapshot = (
   marketData: IntradayMarketDataService,
   query: IntradaySnapshotQuery,
+  options?: LoadIntradaySnapshotOptions,
 ): Effect.Effect<VerifiedStrategyMarketSnapshot, OperationalError> =>
   Effect.suspend(() => marketData.loadSnapshot(query)).pipe(
-    withObservedStage('bayn.market-data.snapshot', { dependency: 'market-data', operation: query.purpose ?? 'signal' }),
+    withObservedStage('bayn.market-data.snapshot', {
+      dependency: 'market-data',
+      operation: query.purpose ?? 'signal',
+      ...(options?.isPendingError === undefined ? {} : { isPendingError: options.isPendingError }),
+    }),
   )
 
 const decodeExecutionMarketDataBinding = Schema.decodeUnknownResult(

@@ -1,13 +1,14 @@
 import { entryProviderFixture } from './entry-inference.test-support'
 import { entryInferenceFixtureLayer } from './entry-inference.test-support'
 import { describe, expect, test } from 'bun:test'
-import { Clock, Effect, Fiber, Logger, Option, References, Result, Schema, Tracer } from 'effect'
+import { Clock, Effect, Fiber, Logger, Metric, Option, References, Result, Schema, Tracer } from 'effect'
+import { PrometheusMetrics } from 'effect/observability'
 import { TestClock } from 'effect/testing'
 import { NodeServices } from '@effect/platform-node'
 
 import { CycleState, type AutonomousCycle } from '../cycle/model'
-import { retryableOperationalError } from '../errors'
-import { type IntradayMarketDataService } from '../market-data/intraday/model'
+import { retryableOperationalError, type OperationalError } from '../errors'
+import { IntradaySnapshotFailure, type IntradayMarketDataService } from '../market-data/intraday/model'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
@@ -32,7 +33,12 @@ import {
 } from './runtime'
 import { xenonEntryFixture } from './xenon-entry.test-support'
 import { xenonEntryOrdersWithFeatures } from './xenon-signals'
-import { ActiveExecutionStages, type ActiveExecutionStage } from '../telemetry'
+import {
+  ActiveExecutionStages,
+  ExecutionStageTimings,
+  type ActiveExecutionStage,
+  type ExecutionStageTiming,
+} from '../telemetry'
 import { utcInstantFromEpochMillis } from '../time'
 import { reconciledStateHash } from '../reconciliation/broker-model'
 import { candidateJevProtocolV59Document, defaultJevProtocolDocument, retainedJevProtocolV46Document } from './protocol'
@@ -46,6 +52,7 @@ const scenario = (
     readonly symbol?: string
     readonly brokerEvidenceAgeMs?: number
     readonly pricingUnavailable?: boolean
+    readonly pricingFailure?: OperationalError
     readonly stalledPricing?: boolean
     readonly pricingCleanupDelayMs?: number
     readonly advanceMs?: number
@@ -135,6 +142,7 @@ const scenario = (
         if (query.purpose === undefined)
           return yield* Effect.die('Position management must not load signals or call Jev')
         pricing++
+        if (options.pricingFailure !== undefined) return yield* options.pricingFailure
         if (options.pricingUnavailable)
           return yield* retryableOperationalError({
             component: 'market-data',
@@ -186,7 +194,23 @@ const scenario = (
         Effect.provide(NodeServices.layer),
       ),
     )
-  return { run, pricingCalls: () => pricing, interruptions: () => interrupted }
+  const runObserved = async () => {
+    const timings = new Map<string, ExecutionStageTiming>()
+    const out = await Effect.runPromise(
+      TestClock.setTime(Date.parse(fixture.observation.payload.observedAt)).pipe(
+        Effect.andThen(program),
+        Effect.andThen((result) => PrometheusMetrics.format().pipe(Effect.map((metrics) => ({ result, metrics })))),
+        Effect.provide(entryInferenceFixtureLayer),
+        Effect.provide(TestClock.layer()),
+        Effect.provide(NodeServices.layer),
+        Effect.provideService(ExecutionStageTimings, timings),
+        Effect.provideService(Metric.MetricRegistry, new Map()),
+        Effect.provide(Logger.layer([])),
+      ),
+    )
+    return { ...out, timings }
+  }
+  return { run, runObserved, pricingCalls: () => pricing, interruptions: () => interrupted }
 }
 
 describe('entry-bound native position exits', () => {
@@ -254,6 +278,75 @@ describe('entry-bound native position exits', () => {
         readiness: { reason: 'SNAPSHOT_UNAVAILABLE' },
       },
     })
+  })
+  test('held-position quote waits record pending only for per-symbol not-ready quotes', async () => {
+    const symbolQuoteNotReady = retryableOperationalError({
+      component: 'market-data',
+      operation: 'load',
+      message: 'Streaming snapshot verification failed',
+      cause: new IntradaySnapshotFailure({
+        reason: 'not-ready',
+        message: 'intraday snapshot lacks a post-range quote for every symbol',
+        facts: { symbol: 'AAPL' },
+      }),
+    })
+    const pendingCheck = await scenario({ pricingFailure: symbolQuoteNotReady }).runObserved()
+    expect(pendingCheck.result).toMatchObject({
+      _tag: 'Wait',
+      details: { readiness: { reason: 'SNAPSHOT_UNAVAILABLE' } },
+    })
+    expect(pendingCheck.timings.get('bayn.market-data.snapshot:LIQUIDATION')).toMatchObject({
+      count: 1,
+      failures: 0,
+      interruptions: 0,
+    })
+    const pendingCounts = pendingCheck.metrics
+      .split('\n')
+      .filter(
+        (line) =>
+          line.startsWith('bayn_operation_duration_seconds_count{') &&
+          line.includes('stage="bayn.market-data.snapshot"') &&
+          line.includes('operation="LIQUIDATION"'),
+      )
+    expect(pendingCounts).toHaveLength(1)
+    expect(pendingCounts[0]).toMatch(/outcome="pending".*} 1$/)
+
+    const projectionNotReady = retryableOperationalError({
+      component: 'market-data',
+      operation: 'load',
+      message: 'Streaming snapshot verification failed',
+      cause: new IntradaySnapshotFailure({
+        reason: 'not-ready',
+        message: 'Streaming projection has no complete retained cut for this observation',
+      }),
+    })
+    const kafkaUnavailable = retryableOperationalError({
+      component: 'market-data',
+      operation: 'load',
+      message: 'Kafka market projection is not ready',
+    })
+    for (const failure of [projectionNotReady, kafkaUnavailable]) {
+      const failedCheck = await scenario({ pricingFailure: failure }).runObserved()
+      expect(failedCheck.result).toMatchObject({
+        _tag: 'Wait',
+        details: { readiness: { reason: 'SNAPSHOT_UNAVAILABLE' } },
+      })
+      expect(failedCheck.timings.get('bayn.market-data.snapshot:LIQUIDATION')).toMatchObject({
+        count: 1,
+        failures: 1,
+        interruptions: 0,
+      })
+      const failedCounts = failedCheck.metrics
+        .split('\n')
+        .filter(
+          (line) =>
+            line.startsWith('bayn_operation_duration_seconds_count{') &&
+            line.includes('stage="bayn.market-data.snapshot"') &&
+            line.includes('operation="LIQUIDATION"'),
+        )
+      expect(failedCounts).toHaveLength(1)
+      expect(failedCounts[0]).toMatch(/outcome="failed".*} 1$/)
+    }
   })
   test('the maximum hold exits without price history or any model dependency', async () => {
     const check = scenario({ firstFillAt: '2026-09-04T13:45:32.000Z', pricingUnavailable: true })
