@@ -509,6 +509,12 @@ describe('V60 PAPER F3_W1B minute-29 path integrity', () => {
 
     const runWithCompleteCount = (completeCount: number) => {
       const planner = new XenonIntradayCorePlanner(defaultXenonIntradayCorePolicy)
+      planner.importHistory({
+        histCloses: Array.from({ length: 10 }, () => [...o0]),
+        histRanges: Array.from({ length: 10 }, () => symbols.map(() => 200)),
+        histDvols: Array.from({ length: 10 }, () => symbols.map(() => 100_000_000)),
+        lastSymbols: v52CandidateSymbols,
+      })
       planner.onSessionStart({
         date: sessionDate,
         equityUsd: 93_005.28,
