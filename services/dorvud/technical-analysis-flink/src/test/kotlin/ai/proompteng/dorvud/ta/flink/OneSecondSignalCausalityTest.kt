@@ -1,0 +1,427 @@
+package ai.proompteng.dorvud.ta.flink
+
+import ai.proompteng.dorvud.platform.Envelope
+import ai.proompteng.dorvud.ta.stream.MicroBarPayload
+import ai.proompteng.dorvud.ta.stream.QuotePayload
+import ai.proompteng.dorvud.ta.stream.TaSignalsPayload
+import org.apache.flink.api.common.functions.OpenContext
+import org.apache.flink.api.common.state.MapState
+import org.apache.flink.api.common.state.MapStateDescriptor
+import org.apache.flink.api.common.state.ValueState
+import org.apache.flink.api.common.state.ValueStateDescriptor
+import org.apache.flink.api.common.typeinfo.Types
+import org.apache.flink.api.java.functions.KeySelector
+import org.apache.flink.metrics.Counter
+import org.apache.flink.metrics.groups.OperatorMetricGroup
+import org.apache.flink.runtime.metrics.util.InterceptingOperatorMetricGroup
+import org.apache.flink.streaming.api.functions.co.KeyedCoProcessFunction
+import org.apache.flink.streaming.api.operators.co.KeyedCoProcessOperator
+import org.apache.flink.streaming.runtime.streamrecord.StreamRecord
+import org.apache.flink.streaming.util.KeyedTwoInputStreamOperatorTestHarness
+import org.apache.flink.util.Collector
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.ObjectInputStream
+import java.io.ObjectOutputStream
+import java.time.Duration
+import java.time.Instant
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class OneSecondSignalCausalityTest {
+  private val dec29Open = Instant.parse("2026-12-29T13:38:36Z")
+  private val dec29RthStart = Instant.parse("2026-12-29T14:30:01Z")
+  private val dec30Open = Instant.parse("2026-12-30T14:30:01Z")
+
+  private fun oneSecondBar(
+    time: Instant,
+    price: Double,
+    volume: Double = 100.0,
+    count: Long = 1L,
+    seq: Long,
+    ingestTs: Instant = time.plusSeconds(3),
+    symbol: String = "NVDA",
+  ): Envelope<MicroBarPayload> =
+    Envelope(
+      ingestTs = ingestTs,
+      eventTs = time,
+      feed = "ta",
+      channel = "microbars",
+      symbol = symbol,
+      seq = seq,
+      payload = MicroBarPayload(price, price, price, price, volume, price, count, time),
+      isFinal = true,
+      source = "ta",
+      version = 2,
+    )
+
+  private fun harness(metricGroup: InterceptingOperatorMetricGroup = InterceptingOperatorMetricGroup()) =
+    KeyedTwoInputStreamOperatorTestHarness(
+      object : KeyedCoProcessOperator<String, Envelope<MicroBarPayload>, Envelope<QuotePayload>, Envelope<TaSignalsPayload>>(
+        TaSignalsFunction(FlinkTaConfig.fromEnv(), Duration.ofSeconds(1), SignalBarTimestampAnchor.END, false),
+      ) {
+        override fun getMetricGroup(): OperatorMetricGroup = metricGroup
+      },
+      KeySelector<Envelope<MicroBarPayload>, String> { it.symbol },
+      KeySelector<Envelope<QuotePayload>, String> { it.symbol },
+      Types.STRING,
+    )
+
+  private fun lateDroppedCount(metricGroup: InterceptingOperatorMetricGroup): Long =
+    (metricGroup.get("signal_late_bars_dropped_total") as? Counter)?.count ?: 0L
+
+  @Test
+  fun `past one-second cuts cannot be rewritten by late conflicting microbar replays`() {
+    val liveBars = mutableListOf<Envelope<MicroBarPayload>>()
+    var seq = 1_851_394L
+    liveBars += oneSecondBar(dec29Open, 142.07, volume = 100.0, count = 3L, seq = seq++)
+    val boundaryTs = Instant.parse("2026-12-29T13:38:46Z")
+    liveBars += oneSecondBar(boundaryTs, 142.07, volume = 100.0, count = 2L, seq = seq++)
+    liveBars += oneSecondBar(Instant.parse("2026-12-29T14:00:32Z"), 141.96, volume = 233.0, count = 3L, seq = seq++)
+    for (i in 0 until 40) {
+      liveBars += oneSecondBar(dec29RthStart.plusSeconds(i.toLong()), 141.78 - i * 0.01, volume = 120.0, count = 2L, seq = seq++)
+    }
+    liveBars += oneSecondBar(Instant.parse("2026-12-29T18:50:00Z"), 139.67, volume = 50.0, count = 1L, seq = seq++)
+
+    val liveNewBar = oneSecondBar(Instant.parse("2026-12-29T18:55:39Z"), 139.65, volume = 80.0, count = 1L, seq = seq++)
+
+    val oraclePayload =
+      harness().use { oracle ->
+        oracle.open()
+        for (bar in liveBars) {
+          oracle.setProcessingTime(bar.eventTs.plusSeconds(3).toEpochMilli())
+          oracle.processElement1(StreamRecord(bar))
+        }
+        oracle.setProcessingTime(liveNewBar.eventTs.plusSeconds(3).toEpochMilli())
+        oracle.processElement1(StreamRecord(liveNewBar))
+        oracle.extractOutputValues().last().payload
+      }
+
+    val snapshot =
+      harness().use { h ->
+        h.open()
+        for (bar in liveBars) {
+          h.setProcessingTime(bar.eventTs.plusSeconds(3).toEpochMilli())
+          h.processElement1(StreamRecord(bar))
+        }
+        assertEquals(liveBars.size, h.extractOutputValues().size)
+        h.snapshot(1, Instant.parse("2026-12-29T18:55:00Z").toEpochMilli())
+      }
+
+    val metrics = InterceptingOperatorMetricGroup()
+    harness(metrics).use { restored ->
+      restored.initializeState(snapshot)
+      restored.open()
+      val replayTime = Instant.parse("2026-12-29T18:55:38.842Z")
+      restored.setProcessingTime(replayTime.toEpochMilli())
+
+      var replaySeq = 1_885_388L
+      restored.processElement1(
+        StreamRecord(
+          oneSecondBar(
+            time = boundaryTs,
+            price = 142.07,
+            volume = 50.0,
+            count = 1L,
+            seq = replaySeq++,
+            ingestTs = replayTime,
+          ),
+        ),
+      )
+      for (bar in liveBars.drop(2)) {
+        restored.processElement1(StreamRecord(bar.copy(seq = replaySeq++, ingestTs = replayTime)))
+      }
+
+      assertEquals(0, restored.extractOutputValues().size, "replayed past 1s bars must not re-emit")
+      assertEquals(0, restored.numProcessingTimeTimers(), "1s path must never schedule rebuild timers")
+      assertTrue(lateDroppedCount(metrics) > 0L, "late conflicting 1s bars must increment drop metric")
+
+      val newBarEmitTime = liveNewBar.eventTs.plusSeconds(3)
+      restored.setProcessingTime(newBarEmitTime.toEpochMilli())
+      restored.processElement1(StreamRecord(liveNewBar))
+
+      val emitted = restored.extractOutputValues()
+      assertEquals(1, emitted.size)
+      assertEquals(liveNewBar.eventTs, emitted.single().eventTs)
+      assertEquals(newBarEmitTime, emitted.single().ingestTs)
+      assertEquals(oraclePayload, emitted.single().payload)
+    }
+  }
+
+  @Test
+  fun `burst of late conflicting one-second bars interleaved with new live microbars stays timely`() {
+    val seedBars =
+      (0 until 2_000).map { i ->
+        oneSecondBar(dec29RthStart.plusSeconds(i.toLong()), 140.0 + (i % 10) * 0.01, volume = 100.0, seq = i.toLong())
+      }
+    val newLiveBars =
+      (2_000 until 2_020).map { i ->
+        oneSecondBar(dec29RthStart.plusSeconds(i.toLong()), 141.0 + (i - 2_000) * 0.02, volume = 150.0, seq = i.toLong())
+      }
+    val oracleOutputs =
+      harness().use { oracle ->
+        oracle.open()
+        for (bar in seedBars + newLiveBars) {
+          oracle.setProcessingTime(bar.eventTs.plusSeconds(2).toEpochMilli())
+          oracle.processElement1(StreamRecord(bar))
+        }
+        oracle.extractOutputValues().takeLast(newLiveBars.size).map { it.payload }
+      }
+
+    val metrics = InterceptingOperatorMetricGroup()
+    harness(metrics).use { h ->
+      h.open()
+      for (bar in seedBars) {
+        h.setProcessingTime(bar.eventTs.plusSeconds(2).toEpochMilli())
+        h.processElement1(StreamRecord(bar))
+      }
+      assertEquals(seedBars.size, h.extractOutputValues().size)
+      val baselineCount = h.extractOutputValues().size
+
+      val lateStart = dec29RthStart.plusSeconds(2_000)
+      var lateSeq = 10_000L
+      for (i in 0 until 20) {
+        // Interleave multiple late conflicting historical bars before each live bar.
+        repeat(if (i < 10) 3 else 2) { offset ->
+          val barIdx = (i * 2 + offset).coerceAtMost(49)
+          val lateBar =
+            oneSecondBar(
+              time = dec29RthStart.plusSeconds(barIdx.toLong()),
+              price = 99.0 + barIdx * 0.5,
+              volume = 25.0,
+              seq = lateSeq++,
+              ingestTs = lateStart.plusSeconds(i.toLong()),
+            )
+          h.setProcessingTime(lateStart.plusSeconds(i.toLong()).toEpochMilli())
+          h.processElement1(StreamRecord(lateBar))
+        }
+        val live = newLiveBars[i]
+        val emitTime = live.eventTs.plusSeconds(2)
+        h.setProcessingTime(emitTime.toEpochMilli())
+        h.processElement1(StreamRecord(live))
+      }
+
+      val postSeed = h.extractOutputValues().drop(baselineCount)
+      assertEquals(newLiveBars.size, postSeed.size, "only new live bars may emit")
+      assertEquals(0, h.numProcessingTimeTimers(), "no rebuild timer may be queued")
+      assertEquals(50L, lateDroppedCount(metrics))
+      postSeed.zip(newLiveBars).forEach { (actual, expected) ->
+        assertEquals(expected.eventTs, actual.eventTs)
+        assertEquals(expected.eventTs.plusSeconds(2), actual.ingestTs)
+      }
+      assertEquals(oracleOutputs, postSeed.map { it.payload })
+    }
+  }
+
+  @Test
+  fun `out-of-order late one-second bar filling an earlier gap is dropped without rewriting`() {
+    val b1 = oneSecondBar(dec29RthStart, 140.0, seq = 1L)
+    val b2 = oneSecondBar(dec29RthStart.plusSeconds(1), 140.1, seq = 2L)
+    val lateGapFill = oneSecondBar(dec29RthStart.plusSeconds(2), 140.2, seq = 3L, ingestTs = dec29RthStart.plusSeconds(19))
+    val b4 = oneSecondBar(dec29RthStart.plusSeconds(3), 140.3, seq = 4L)
+    val b5 = oneSecondBar(dec29RthStart.plusSeconds(4), 140.4, seq = 5L)
+
+    val oraclePayload =
+      harness().use { oracle ->
+        oracle.open()
+        for (bar in listOf(b1, b2, b4, b5)) {
+          oracle.setProcessingTime(bar.eventTs.plusSeconds(3).toEpochMilli())
+          oracle.processElement1(StreamRecord(bar))
+        }
+        oracle.extractOutputValues().last().payload
+      }
+
+    val metrics = InterceptingOperatorMetricGroup()
+    harness(metrics).use { h ->
+      h.open()
+      for (bar in listOf(b1, b2, b4)) {
+        h.setProcessingTime(bar.eventTs.plusSeconds(3).toEpochMilli())
+        h.processElement1(StreamRecord(bar))
+      }
+      assertEquals(3, h.extractOutputValues().size)
+
+      h.setProcessingTime(dec29RthStart.plusSeconds(19).toEpochMilli())
+      h.processElement1(StreamRecord(lateGapFill))
+
+      assertEquals(3, h.extractOutputValues().size, "late gap-filling 1s bar must not rewrite past cuts")
+      assertEquals(0, h.numProcessingTimeTimers())
+      assertEquals(1L, lateDroppedCount(metrics))
+
+      h.setProcessingTime(b5.eventTs.plusSeconds(3).toEpochMilli())
+      h.processElement1(StreamRecord(b5))
+
+      assertEquals(4, h.extractOutputValues().size)
+      assertEquals(oraclePayload, h.extractOutputValues().last().payload)
+    }
+  }
+
+  @Test
+  fun `restoring a mid-rebuild one-second savepoint retires rebuild and flushes newer unemitted bars`() {
+    val bars =
+      (0..41).map { i ->
+        oneSecondBar(dec29RthStart.plusSeconds(i.toLong()), 140.0 + i * 0.05, volume = 100.0, seq = i.toLong())
+      }
+    val config = FlinkTaConfig.fromEnv()
+    val retainedBars =
+      maxOf(
+        61,
+        signalHistoryLimit(
+          config.vwapWindow,
+          config.realizedVolWindow,
+          Duration.ofSeconds(1),
+        ),
+      )
+    val oracleOutputs =
+      harness().use { oracle ->
+        oracle.open()
+        for (bar in bars) {
+          oracle.setProcessingTime(bar.eventTs.plusSeconds(2).toEpochMilli())
+          oracle.processElement1(StreamRecord(bar))
+        }
+        oracle.extractOutputValues().takeLast(2).map { it.payload }
+      }
+
+    val snapshotTime = dec29RthStart.plusSeconds(42).toEpochMilli()
+    val seeder =
+      object : KeyedCoProcessFunction<String, Envelope<MicroBarPayload>, Envelope<QuotePayload>, Envelope<TaSignalsPayload>>() {
+        private lateinit var canonicalBars: MapState<String, CanonicalSignalBar>
+        private lateinit var inputRevisions: MapState<String, SignalInputRevision>
+        private lateinit var outputRevisions: MapState<String, Long>
+        private lateinit var sessionDate: ValueState<String>
+        private lateinit var accumulator: ValueState<IndicatorAccumulator>
+        private lateinit var pendingRebuild: ValueState<SignalRebuildState>
+        private lateinit var queuedRebuildFrom: ValueState<Instant>
+        private lateinit var rebuildTimer: ValueState<Long>
+
+        override fun open(openContext: OpenContext) {
+          val namespace = "canonical-v3-${signalStateNamespace(Duration.ofSeconds(1), SignalBarTimestampAnchor.END)}"
+          canonicalBars =
+            runtimeContext.getMapState(
+              MapStateDescriptor("$namespace-bars", String::class.java, CanonicalSignalBar::class.java),
+            )
+          inputRevisions =
+            runtimeContext.getMapState(
+              MapStateDescriptor("$namespace-input-revisions", String::class.java, SignalInputRevision::class.java),
+            )
+          outputRevisions =
+            runtimeContext.getMapState(
+              MapStateDescriptor("$namespace-output-revisions", String::class.java, Long::class.java),
+            )
+          sessionDate = runtimeContext.getState(ValueStateDescriptor("$namespace-date", String::class.java))
+          accumulator = runtimeContext.getState(ValueStateDescriptor("$namespace-indicators", IndicatorAccumulator::class.java))
+          pendingRebuild = runtimeContext.getState(ValueStateDescriptor("$namespace-pending-rebuild-v1", SignalRebuildState::class.java))
+          queuedRebuildFrom = runtimeContext.getState(ValueStateDescriptor("$namespace-queued-rebuild-from-v1", Instant::class.java))
+          rebuildTimer = runtimeContext.getState(ValueStateDescriptor("$namespace-rebuild-timer-v1", Long::class.java))
+        }
+
+        override fun processElement1(
+          value: Envelope<MicroBarPayload>,
+          ctx: Context,
+          out: Collector<Envelope<TaSignalsPayload>>,
+        ) {
+          val committed = bars.subList(0, 40)
+          val pendingUnemitted = bars[40]
+          val canonicalList = (committed + pendingUnemitted).map { CanonicalSignalBar(it, null) }
+          var acc = IndicatorAccumulator()
+          for (bar in committed) {
+            acc = advanceIndicators(acc, bar.payload, Duration.ofSeconds(1), retainedBars)
+            canonicalBars.put(bar.payload.t.toString(), CanonicalSignalBar(bar, null))
+            inputRevisions.put(bar.payload.t.toString(), SignalInputRevision(bar.ingestTs, bar.seq))
+            outputRevisions.put(bar.payload.t.toString(), bar.ingestTs.toEpochMilli())
+          }
+          canonicalBars.put(pendingUnemitted.payload.t.toString(), CanonicalSignalBar(pendingUnemitted, null))
+          inputRevisions.put(pendingUnemitted.payload.t.toString(), SignalInputRevision(pendingUnemitted.ingestTs, pendingUnemitted.seq))
+          sessionDate.update("2026-12-29")
+          accumulator.update(acc)
+          pendingRebuild.update(SignalRebuildState("2026-12-29", canonicalList, bars[0].payload.t, index = 10))
+          queuedRebuildFrom.update(pendingUnemitted.payload.t)
+          val scheduledTimer = ctx.timerService().currentProcessingTime() + 1L
+          rebuildTimer.update(scheduledTimer)
+          ctx.timerService().registerProcessingTimeTimer(scheduledTimer)
+        }
+
+        override fun processElement2(
+          value: Envelope<QuotePayload>,
+          ctx: Context,
+          out: Collector<Envelope<TaSignalsPayload>>,
+        ) = Unit
+      }
+
+    val snapshot =
+      KeyedTwoInputStreamOperatorTestHarness(
+        KeyedCoProcessOperator(seeder),
+        KeySelector<Envelope<MicroBarPayload>, String> { it.symbol },
+        KeySelector<Envelope<QuotePayload>, String> { it.symbol },
+        Types.STRING,
+      ).use { h ->
+        h.open()
+        h.setProcessingTime(snapshotTime)
+        h.processElement1(StreamRecord(bars[0]))
+        h.snapshot(1, snapshotTime)
+      }
+
+    harness().use { restored ->
+      restored.initializeState(snapshot)
+      restored.open()
+      restored.setProcessingTime(snapshotTime + 1L)
+      restored.setProcessingTime(bars[41].eventTs.plusSeconds(2).toEpochMilli())
+      restored.processElement1(StreamRecord(bars[41]))
+
+      val actual = restored.extractOutputValues()
+      assertEquals(0, restored.numProcessingTimeTimers(), "saved rebuild timer must be retired")
+      assertEquals(listOf(bars[40].eventTs, bars[41].eventTs), actual.map { it.eventTs })
+      assertEquals(oracleOutputs, actual.map { it.payload })
+    }
+  }
+
+  @Test
+  fun `exact recent duplicate is inert and session rollover rejects prior-session late bars`() {
+    val dec29Bars = (0..5).map { i -> oneSecondBar(dec29RthStart.plusSeconds(i.toLong()), 140.0 + i * 0.1, seq = i.toLong()) }
+    val dec30Bar0 = oneSecondBar(dec30Open, 150.0, seq = 100L)
+    val dec30Bar1 = oneSecondBar(dec30Open.plusSeconds(1), 150.2, seq = 101L)
+
+    val metrics = InterceptingOperatorMetricGroup()
+    harness(metrics).use { h ->
+      h.open()
+      for (bar in dec29Bars) {
+        h.setProcessingTime(bar.eventTs.plusSeconds(2).toEpochMilli())
+        h.processElement1(StreamRecord(bar))
+      }
+      assertEquals(6, h.extractOutputValues().size)
+
+      h.processElement1(StreamRecord(dec29Bars.last()))
+      assertEquals(6, h.extractOutputValues().size, "exact recent duplicate must be inert")
+      assertEquals(0L, lateDroppedCount(metrics), "exact recent duplicate must not count as dropped late bar")
+
+      h.setProcessingTime(dec30Bar0.eventTs.plusSeconds(2).toEpochMilli())
+      h.processElement1(StreamRecord(dec30Bar0))
+      val rolled = h.extractOutputValues().last()
+      assertEquals(7, h.extractOutputValues().size)
+      assertEquals(150.0, assertNotNull(rolled.payload.vwap).session)
+      assertNull(rolled.payload.ema)
+      assertNull(rolled.payload.rsi14)
+      assertNull(rolled.payload.vol_realized)
+
+      h.processElement1(StreamRecord(dec29Bars.last()))
+      assertEquals(7, h.extractOutputValues().size, "prior-session late bar must be ignored")
+      assertEquals(1L, lateDroppedCount(metrics))
+
+      h.setProcessingTime(dec30Bar1.eventTs.plusSeconds(2).toEpochMilli())
+      h.processElement1(StreamRecord(dec30Bar1))
+      val nextOutputs = h.extractOutputValues()
+      assertEquals(8, nextOutputs.size)
+      assertEquals(150.1, assertNotNull(nextOutputs.last().payload.vwap).session)
+    }
+
+    val function = TaSignalsFunction(FlinkTaConfig.fromEnv(), Duration.ofSeconds(1), SignalBarTimestampAnchor.END, false)
+    val bytes =
+      ByteArrayOutputStream()
+        .apply { ObjectOutputStream(this).use { it.writeObject(function) } }
+        .toByteArray()
+    val restored = ObjectInputStream(ByteArrayInputStream(bytes)).use { it.readObject() }
+    assertTrue(restored is TaSignalsFunction)
+  }
+}

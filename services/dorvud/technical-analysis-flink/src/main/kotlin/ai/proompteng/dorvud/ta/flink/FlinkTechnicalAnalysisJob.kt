@@ -1509,7 +1509,10 @@ internal class TaSignalsFunction(
   private lateinit var closedSessionRebuilds: ListState<SignalRebuildState>
   private lateinit var rebuildTimer: ValueState<Long>
   private lateinit var rejected: Counter
+  private lateinit var lateBarsDropped: Counter
   private val retainedBars = maxOf(61, signalHistoryLimit(config.vwapWindow, config.realizedVolWindow, barDuration))
+  private val immutablePastCuts: Boolean
+    get() = isImmutablePastCutCadence(barDuration)
 
   override fun open(openContext: OpenContext) {
     val names = signalStateDescriptorNames(barDuration, timestampAnchor, resetLegacyOneSecondState)
@@ -1529,6 +1532,7 @@ internal class TaSignalsFunction(
       runtimeContext.getListState(ListStateDescriptor("$namespace-closed-session-rebuilds-v1", SignalRebuildState::class.java))
     rebuildTimer = runtimeContext.getState(ValueStateDescriptor("$namespace-rebuild-timer-v1", Long::class.java))
     rejected = runtimeContext.metricGroup.counter("signal_bar_rejections_total")
+    lateBarsDropped = runtimeContext.metricGroup.counter("signal_late_bars_dropped_total")
   }
 
   override fun processElement1(
@@ -1542,6 +1546,10 @@ internal class TaSignalsFunction(
     } catch (error: IllegalArgumentException) {
       rejected.inc()
       LoggerFactory.getLogger("ta-signals").warn("Rejected indicator bar symbol={} reason={}", value.symbol, error.message)
+      return
+    }
+    if (immutablePastCuts) {
+      processOneSecondElement(value, ctx, out)
       return
     }
     val start = signalBarEndTime(value.payload.t, barDuration, timestampAnchor).minus(barDuration)
@@ -1592,6 +1600,94 @@ internal class TaSignalsFunction(
     }
   }
 
+  private fun processOneSecondElement(
+    value: Envelope<MicroBarPayload>,
+    ctx: Context,
+    out: Collector<Envelope<TaSignalsPayload>>,
+  ) {
+    retireOneSecondRebuildState(ctx.timerService(), out)
+    val start = signalBarEndTime(value.payload.t, barDuration, timestampAnchor).minus(barDuration)
+    val date = start.atZone(EQUITY_MARKET_ZONE).toLocalDate().toString()
+    val previousDate = sessionDate.value()
+    if (previousDate != null && date < previousDate) {
+      lateBarsDropped.inc()
+      return
+    }
+    if (date != previousDate) {
+      accumulator.clear()
+      sessionDate.update(date)
+      barsState.clear()
+      sessionState.clear()
+    }
+    val previous = accumulator.value() ?: IndicatorAccumulator()
+    val latest = previous.recent.lastOrNull()
+    if (latest != null && !value.payload.t.isAfter(latest.t)) {
+      val recentMatch = previous.recent.find { it.t == value.payload.t }
+      if (recentMatch == value.payload) return
+      lateBarsDropped.inc()
+      if (recentMatch != null) {
+        LoggerFactory.getLogger("ta-signals").warn(
+          "Dropped conflicting late 1s bar symbol={} barTs={} latestTs={} seq={}",
+          value.symbol,
+          value.payload.t,
+          latest.t,
+          value.seq,
+        )
+      }
+      return
+    }
+    val next = advanceIndicators(previous, value.payload, barDuration, retainedBars)
+    accumulator.update(next)
+    val canonical = CanonicalSignalBar(value, quoteState.value())
+    out.collect(computeSignals(canonical, next, ctx.timerService().currentProcessingTime(), recordOutputRevision = false))
+  }
+
+  private fun retireOneSecondRebuildState(
+    timers: TimerService,
+    out: Collector<Envelope<TaSignalsPayload>>,
+  ) {
+    val scheduled = rebuildTimer.value()
+    if (scheduled != null) {
+      timers.deleteProcessingTimeTimer(scheduled)
+      rebuildTimer.clear()
+    }
+    val hasRebuildState =
+      pendingRebuild.value() != null ||
+        queuedRebuildFrom.value() != null ||
+        closedSessionRebuilds.get().iterator().hasNext()
+    if (hasRebuildState) {
+      var current = accumulator.value() ?: IndicatorAccumulator()
+      val latestCommitted = current.recent.lastOrNull()?.t
+      val currentSession = sessionDate.value()
+      val unemitted =
+        canonicalBars
+          .values()
+          .filter { bar ->
+            val ts = bar.envelope.payload.t
+            if (latestCommitted != null) {
+              ts.isAfter(latestCommitted)
+            } else {
+              val barStart = signalBarEndTime(ts, barDuration, timestampAnchor).minus(barDuration)
+              val barDate = barStart.atZone(EQUITY_MARKET_ZONE).toLocalDate().toString()
+              currentSession == null || barDate == currentSession
+            }
+          }.sortedBy { it.envelope.payload.t }
+      var emittedAny = false
+      for (bar in unemitted) {
+        current = advanceIndicators(current, bar.envelope.payload, barDuration, retainedBars)
+        out.collect(computeSignals(bar, current, timers.currentProcessingTime(), recordOutputRevision = false))
+        emittedAny = true
+      }
+      if (emittedAny) accumulator.update(current)
+      pendingRebuild.clear()
+      queuedRebuildFrom.clear()
+      closedSessionRebuilds.clear()
+    }
+    if (!canonicalBars.isEmpty) canonicalBars.clear()
+    if (!inputRevisions.isEmpty) inputRevisions.clear()
+    if (!outputRevisions.isEmpty) outputRevisions.clear()
+  }
+
   private fun beginRebuild(
     from: Instant,
     timers: TimerService,
@@ -1614,6 +1710,10 @@ internal class TaSignalsFunction(
     ctx: OnTimerContext,
     out: Collector<Envelope<TaSignalsPayload>>,
   ) {
+    if (immutablePastCuts) {
+      retireOneSecondRebuildState(ctx.timerService(), out)
+      return
+    }
     if (rebuildTimer.value() != timestamp) return
     rebuildTimer.clear()
     val pending = checkNotNull(pendingRebuild.value()) { "signal rebuild timer has no pending work" }
@@ -1667,6 +1767,7 @@ internal class TaSignalsFunction(
     canonical: CanonicalSignalBar,
     state: IndicatorAccumulator,
     computedAtMs: Long,
+    recordOutputRevision: Boolean = true,
   ): Envelope<TaSignalsPayload> {
     val envelope = canonical.envelope
     val bars = state.recent
@@ -1725,14 +1826,22 @@ internal class TaSignalsFunction(
       )
 
     val window = envelope.window ?: fallbackSignalWindow(envelope.payload.t, barDuration, timestampAnchor)
-    val key = envelope.payload.t.toString()
-    val revisionMs = maxOf(computedAtMs, outputRevisions.get(key)?.let { Math.incrementExact(it) } ?: computedAtMs)
-    outputRevisions.put(key, revisionMs)
+    val revisionMs =
+      if (recordOutputRevision) {
+        val key = envelope.payload.t.toString()
+        val nextRevisionMs = maxOf(computedAtMs, outputRevisions.get(key)?.let { Math.incrementExact(it) } ?: computedAtMs)
+        outputRevisions.put(key, nextRevisionMs)
+        nextRevisionMs
+      } else {
+        computedAtMs
+      }
     return envelope
       .withPayload(payload, window = window, seqOverride = envelope.seq)
       .copy(source = taSignalOutputSource(envelope.source), ingestTs = Instant.ofEpochMilli(revisionMs), version = 2)
   }
 }
+
+internal fun isImmutablePastCutCadence(barDuration: Duration): Boolean = barDuration == Duration.ofSeconds(1)
 
 internal data class CanonicalSignalBar(
   val envelope: Envelope<MicroBarPayload>,
