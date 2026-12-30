@@ -148,6 +148,8 @@ export const fundObservedOpening = (plan: ObservedOpeningPlan, admitted: Readonl
     let risk = 0n
     let basketHedgeNet = 0n
     let basketDirNet = 0n
+    let basketHedgeExposure = 0n
+    let basketDirExposure = 0n
     let unfilledHedgeNotional: bigint | undefined
     for (const order of final.admittedOrders) {
       const { symbol, side } = order
@@ -156,9 +158,15 @@ export const fundObservedOpening = (plan: ObservedOpeningPlan, admitted: Readonl
         if (position === undefined) return rejectBasket('missing_fill')
         const qty = BigInt(position.quantityAtoms)
         if (qty === 0n || (side === 'SHORT' ? qty > 0n : qty < 0n)) return rejectBasket('wrong_side_fill')
-        const signedMv = abs(BigInt(position.marketValueMicros)) * (side === 'SHORT' ? -1n : 1n)
-        if (symbol === hedge) basketHedgeNet += signedMv
-        else basketDirNet += signedMv
+        const absMv = abs(BigInt(position.marketValueMicros))
+        const signedMv = absMv * (side === 'SHORT' ? -1n : 1n)
+        if (symbol === hedge) {
+          basketHedgeNet += signedMv
+          basketHedgeExposure += absMv
+        } else {
+          basketDirNet += signedMv
+          basketDirExposure += absMv
+        }
         continue
       }
       const context = bySymbol.get(symbol)
@@ -171,6 +179,12 @@ export const fundObservedOpening = (plan: ObservedOpeningPlan, admitted: Readonl
       const shares = BigInt(quantityAtoms) / quantityScale
       const notional = shares * BigInt(entryPriceMicros)
       const signed = side === 'SHORT' ? -notional : notional
+      const legMaxExposure =
+        leg.conservativeEconomics !== undefined && leg.conservativeEconomics.exposureNotionalMicros > notional
+          ? leg.conservativeEconomics.exposureNotionalMicros
+          : notional
+      const touchNotional = leg.touchPriceMicros !== undefined ? shares * leg.touchPriceMicros : notional
+      const legMinExposure = touchNotional < notional ? touchNotional : notional
       net += signed
       gross += notional
       if (notional * 10_000n > capacity.equityMicros * BigInt(portfolioRiskPolicy.maxPerPositionWeightBps))
@@ -189,9 +203,11 @@ export const fundObservedOpening = (plan: ObservedOpeningPlan, admitted: Readonl
       risk += loss > 0n ? loss : 0n
       if (symbol === hedge) {
         basketHedgeNet += signed
+        basketHedgeExposure += legMaxExposure
         unfilledHedgeNotional = notional
       } else {
         basketDirNet += signed
+        basketDirExposure += legMinExposure
       }
       const cluster = portfolioRiskClusterForSymbol(symbol)
       if (cluster === undefined) return rejectBasket('unknown_cluster')
@@ -228,6 +244,8 @@ export const fundObservedOpening = (plan: ObservedOpeningPlan, admitted: Readonl
           dirSide,
           hedgeNotionalMicros: abs(basketHedgeNet),
           dirNotionalMicros: abs(basketDirNet),
+          hedgeExposureNotionalMicros: basketHedgeExposure,
+          dirExposureNotionalMicros: basketDirExposure,
           ...(unfilledHedgeNotional === undefined
             ? {}
             : {
