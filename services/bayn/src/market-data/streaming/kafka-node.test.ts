@@ -74,7 +74,16 @@ test.each(['drain', 'invalidate', 'interrupt'])(
   10_000,
 )
 
-test.each(['late', 'construct', 'closed', 'shutdown', 'payloads', 'coordinator-close', 'coordinator-fatal-close'])(
+test.each([
+  'late',
+  'construct',
+  'closed',
+  'shutdown',
+  'payloads',
+  'ta-signals-base64',
+  'coordinator-close',
+  'coordinator-fatal-close',
+])(
   'Node owns real Kafka streams during %s',
   async (mode) => {
     const process = Bun.spawn(['node', getBuilt('transport'), mode], {

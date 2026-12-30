@@ -14,6 +14,7 @@ import type { RawMarketEvent } from './raw-events'
 import type { TechnicalMarketFeature } from '../features/technical-contract'
 import { incorporateTechnicalRecord, type TechnicalInputRejection } from './technical-projection'
 import { emptyWebullProjection, incorporateWebullRecord, type WebullProjection } from './webull-projection'
+import { emptyTaSignalsProjection, incorporateTaSignalRecord, type TaSignalsProjection } from './ta-signals-projection'
 import {
   emptyHftOfiProjection,
   incorporateStreamingQuote,
@@ -68,6 +69,7 @@ export interface ObservedFeature<A = NativeMarketFeature> extends ObservedMarket
 }
 export interface StreamingProjection {
   readonly webull: WebullProjection
+  readonly taSignals: TaSignalsProjection
   readonly hftOfi: HftOfiProjection
   readonly availabilityMode: 'observed' | 'simulated'
   readonly epoch: string
@@ -110,8 +112,10 @@ export const emptyStreamingProjection = (
   epoch: string,
   technicalTopic?: string,
   webullTopic?: string,
+  taSignalsTopic?: string,
 ): StreamingProjection => ({
   webull: emptyWebullProjection(webullTopic),
+  taSignals: emptyTaSignalsProjection(taSignalsTopic),
   hftOfi: emptyHftOfiProjection(),
   availabilityMode: 'observed',
   epoch,
@@ -424,6 +428,8 @@ const incorporateDecodedRecord = (
     return incorporateWebullRecord(previous, record, universe, availableAtMs)
   if (universe.topics.technicalFeatures !== undefined && record.topic === universe.topics.technicalFeatures)
     return incorporateTechnicalRecord(previous, record, universe, availableAtMs, technicalRecordedAtMs)
+  if (universe.topics.taSignals !== undefined && record.topic === universe.topics.taSignals)
+    return incorporateTaSignalRecord(previous, record, universe, availableAtMs)
   if (
     !Number.isSafeInteger(record.partition) ||
     record.partition < 0 ||

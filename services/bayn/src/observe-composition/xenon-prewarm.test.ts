@@ -103,6 +103,7 @@ const makeSqlFixture = (options?: {
         session_date,
         symbol,
         close: 200.5,
+        first_open: 200,
         range_bps: 120,
         volume: 500_000,
         first_bar_ts: openSec,

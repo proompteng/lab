@@ -5,7 +5,29 @@ import type { KafkaProjectionCut } from './kafka'
 import { selectStreamingInputs } from './inputs'
 import type { ObservedBar, ObservedFeature, ObservedMarketValue } from './projection'
 import { prepareStreamingSnapshotCut, type StreamingFeatureReceipt } from './snapshot'
+import { type ObservedTaSignal, type TaSignalsSnapshotEvidence } from './ta-signals-projection'
 import { selectWebullBars } from './webull-projection'
+
+const selectedTaSignalSymbols = (
+  symbols: ReadonlyMap<
+    string,
+    { readonly pt1s: readonly ObservedTaSignal[]; readonly pt1m: readonly ObservedTaSignal[] }
+  >,
+  evidence: TaSignalsSnapshotEvidence | undefined,
+): ReadonlyMap<string, { readonly pt1s: readonly ObservedTaSignal[]; readonly pt1m: readonly ObservedTaSignal[] }> => {
+  if (evidence === undefined || evidence.records.length === 0) return new Map()
+  const keys = new Set(evidence.records.map((record) => `${record.partition}:${record.offset}:${record.sequence}`))
+  const next = new Map<
+    string,
+    { readonly pt1s: readonly ObservedTaSignal[]; readonly pt1m: readonly ObservedTaSignal[] }
+  >()
+  for (const [symbol, windows] of symbols) {
+    const pt1s = windows.pt1s.filter((entry) => keys.has(`${entry.partition}:${entry.offset}:${entry.sequence}`))
+    const pt1m = windows.pt1m.filter((entry) => keys.has(`${entry.partition}:${entry.offset}:${entry.sequence}`))
+    if (pt1s.length > 0 || pt1m.length > 0) next.set(symbol, { pt1s, pt1m })
+  }
+  return next
+}
 
 const selectedFeatures = <A>(
   histories: ReadonlyMap<string, readonly ObservedFeature<A>[]>,
@@ -45,6 +67,10 @@ export const compactStreamingProjection = (cut: KafkaProjectionCut, query: Intra
       technicalFeatures: selectedFeatures(state.technicalFeatures, selected.technical?.features ?? []),
       featureArrival: null,
       technicalFeatureArrival: null,
+      taSignals: {
+        ...state.taSignals,
+        symbols: selectedTaSignalSymbols(state.taSignals.symbols, selected.taSignals),
+      },
       webull: {
         ...state.webull,
         bars: Map.groupBy(

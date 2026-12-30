@@ -5,10 +5,11 @@ import { StrictNonEmptyStringSchema, SymbolSchema, strictParseOptions } from '..
 import { XENON_ORDER_TAGS, type XenonOrderTag } from '../strategy/xenon-intraday-core/signals'
 import { JevContractError } from './contract'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
-import { MarketContextSchema } from './xenon-market-context'
-import { TapeContextSchema } from './xenon-tape-context'
+import { XenonMarketContextAnySchema } from './xenon-market-context'
+import { XenonTapeContextAnySchema } from './xenon-tape-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
 import { PeerContextSchema } from './xenon-peer-context'
+import { TaSignalsContextSchema } from './xenon-ta-signals'
 import { MEGA_CAP_ADV_TIER_SYMBOLS } from './short-liquidity-gate'
 import {
   SINGLE_STAGE_JEV_MODEL,
@@ -33,6 +34,7 @@ export type XenonSectorCluster = 'SEMICONDUCTORS' | 'MEGACAP_TECH' | 'BROAD_INDE
 export type XenonSleeveFamily =
   | 'OPENING_TREND_BASKET'
   | 'OPENING_MEAN_REVERSION_PAIR'
+  | 'OPENING_MOMENTUM_PAIR'
   | 'MORNING_EFFICIENCY_OVERLAY'
   | 'MIDDAY_CONTINUATION_BASKET'
 export type XenonBasketRole = 'DIRECTIONAL_CORE' | 'INDEX_ANCHOR' | 'COUNTER_HEDGE' | 'NEUTRAL_PAIR_LEG'
@@ -240,9 +242,10 @@ const TAG_SEMANTICS: Readonly<
 
 export interface XenonFeatureInputs {
   readonly observedMarket?: typeof ObservedMarketSchema.Type
-  readonly marketContext?: typeof MarketContextSchema.Type
-  readonly tapeContext?: typeof TapeContextSchema.Type
+  readonly marketContext?: typeof XenonMarketContextAnySchema.Type
+  readonly tapeContext?: typeof XenonTapeContextAnySchema.Type
   readonly peerContext?: typeof PeerContextSchema.Type
+  readonly taSignals?: typeof TaSignalsContextSchema.Type
   readonly symbol: string
   readonly tag: XenonOrderTag
   readonly side: XenonDirection
@@ -258,6 +261,7 @@ export interface XenonFeatureInputs {
 
 export const mapXenonTagToSemantics = (
   tag: string,
+  options?: { readonly openingMomentumPairLabel?: boolean },
 ): Result.Result<
   {
     readonly sleeveFamily: XenonSleeveFamily
@@ -269,7 +273,11 @@ export const mapXenonTagToSemantics = (
   if (!Object.hasOwn(TAG_SEMANTICS, tag)) {
     return Result.fail(new JevContractError({ message: `Unknown Xenon order tag: ${tag}` }))
   }
-  return Result.succeed(TAG_SEMANTICS[tag as XenonOrderTag])
+  const base = TAG_SEMANTICS[tag as XenonOrderTag]
+  if (options?.openingMomentumPairLabel === true && base.sleeveFamily === 'OPENING_MEAN_REVERSION_PAIR') {
+    return Result.succeed({ ...base, sleeveFamily: 'OPENING_MOMENTUM_PAIR' })
+  }
+  return Result.succeed(base)
 }
 
 export const bucketXenonSignalStrength = (
@@ -280,7 +288,7 @@ export const bucketXenonSignalStrength = (
   if (sleeveFamily === 'OPENING_TREND_BASKET') {
     return mag < 20 ? 'MODEST' : mag < 40 ? 'MODERATE' : mag < 80 ? 'STRONG' : 'EXTREME'
   }
-  if (sleeveFamily === 'OPENING_MEAN_REVERSION_PAIR') {
+  if (sleeveFamily === 'OPENING_MEAN_REVERSION_PAIR' || sleeveFamily === 'OPENING_MOMENTUM_PAIR') {
     return mag < 0.35 ? 'MODEST' : mag < 0.6 ? 'MODERATE' : mag < 0.85 ? 'STRONG' : 'EXTREME'
   }
   if (sleeveFamily === 'MORNING_EFFICIENCY_OVERLAY') {
@@ -322,6 +330,7 @@ export const XenonJevCandidateStateSchema = Schema.Struct({
     sleeveFamily: Schema.Literals([
       'OPENING_TREND_BASKET',
       'OPENING_MEAN_REVERSION_PAIR',
+      'OPENING_MOMENTUM_PAIR',
       'MORNING_EFFICIENCY_OVERLAY',
       'MIDDAY_CONTINUATION_BASKET',
     ]),
@@ -333,9 +342,10 @@ export const XenonJevCandidateStateSchema = Schema.Struct({
     spreadCondition: Schema.Literals(['TIGHT', 'NORMAL', 'WIDE_RECOVERED']),
     stopWidthBucket: Schema.Literals(['MODERATE', 'WIDE']),
     observedMarket: Schema.optionalKey(ObservedMarketSchema),
-    marketContext: Schema.optionalKey(MarketContextSchema),
-    tapeContext: Schema.optionalKey(TapeContextSchema),
+    marketContext: Schema.optionalKey(XenonMarketContextAnySchema),
+    tapeContext: Schema.optionalKey(XenonTapeContextAnySchema),
     peerContext: Schema.optionalKey(PeerContextSchema),
+    taSignals: Schema.optionalKey(TaSignalsContextSchema),
   }),
 })
 export type XenonJevCandidateState = typeof XenonJevCandidateStateSchema.Type
@@ -343,6 +353,7 @@ export type XenonJevCandidateState = typeof XenonJevCandidateStateSchema.Type
 export const buildXenonCandidateState = (
   input: XenonFeatureInputs,
   chartAssetKey: string,
+  options?: { readonly openingMomentumPairLabel?: boolean },
 ): Result.Result<XenonJevCandidateState, JevContractError> =>
   Result.gen(function* () {
     if (!V59_CHART_ASSET_KEY_PATTERN.test(chartAssetKey)) {
@@ -369,7 +380,7 @@ export const buildXenonCandidateState = (
         new JevContractError({ message: 'v59 Xenon feature inputs must be finite and within domain bounds' }),
       )
     }
-    const { sleeveFamily, basketRole, sessionWindow } = yield* mapXenonTagToSemantics(input.tag)
+    const { sleeveFamily, basketRole, sessionWindow } = yield* mapXenonTagToSemantics(input.tag, options)
     const sectorCluster: XenonSectorCluster = portfolioRiskClusterForSymbol(input.symbol) ?? 'OTHER'
     const candidateState = {
       symbol: input.symbol,
@@ -390,6 +401,7 @@ export const buildXenonCandidateState = (
         ...(input.marketContext === undefined ? {} : { marketContext: input.marketContext }),
         ...(input.tapeContext === undefined ? {} : { tapeContext: input.tapeContext }),
         ...(input.peerContext === undefined ? {} : { peerContext: input.peerContext }),
+        ...(input.taSignals === undefined ? {} : { taSignals: input.taSignals }),
       },
     }
     return yield* Schema.decodeUnknownResult(
