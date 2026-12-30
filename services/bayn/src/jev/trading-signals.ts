@@ -20,7 +20,6 @@ import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { usesXenonVetoes } from './protocol-schema'
 import { maximumUnverifiedGap, type XenonHistory } from './xenon-history'
 import {
-  effectiveXenonRiskMultiplier,
   originatingXenonDecisionMinute,
   xenonDecisionWindow,
   xenonEntryOrdersWithFeatures,
