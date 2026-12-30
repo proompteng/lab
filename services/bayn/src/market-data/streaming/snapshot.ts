@@ -45,7 +45,12 @@ import {
   type ReadHftOfiBucketsOptions,
 } from './hft-ofi-buckets'
 import type { HftOfiGateCandidate, HftOfiGateDecision, HftOfiGatePolicy } from '../../jev/hft-ofi-gate'
-import type { Trailing5sTradeBucket } from '../../jev/trade-anchored-entry'
+import {
+  TRAILING_5S_TRADE_BUCKET_DURATION_MS,
+  TRAILING_5S_TRADE_BUCKET_MAX_AGE_MS,
+  type TimedTrailing5sTradeBucket,
+  type Trailing5sTradeBucket,
+} from '../../jev/trade-anchored-entry'
 import { InputReadinessReason } from '../intraday/input-readiness'
 import { MarketFeatureDefinition } from '../features/contract'
 import { intradayInstantNanos } from '../intraday/time'
@@ -118,6 +123,9 @@ const streamingSnapshotHftOfiBucketsSlot = createInternalSlot<Readonly<Record<st
 const streamingSnapshotTrailing5sTradeBucketsSlot = createInternalSlot<Readonly<Record<string, Trailing5sTradeBucket>>>(
   'bayn.marketData.streamingSnapshotTrailing5sTradeBuckets',
 )
+const streamingSnapshotTrailing5sEvaluatedSymbolsSlot = createInternalSlot<ReadonlySet<string>>(
+  'bayn.marketData.streamingSnapshotTrailing5sEvaluatedSymbols',
+)
 
 export const isOwnedMarketSnapshot = (snapshot: StrategyMarketSnapshot): snapshot is VerifiedStrategyMarketSnapshot =>
   isFrozenEvidence(snapshot) && ownedSnapshotFlag.has(snapshot)
@@ -136,38 +144,67 @@ export const trailing5sTradeBucketsForSnapshot = (
 ): Readonly<Record<string, Trailing5sTradeBucket>> | undefined =>
   streamingSnapshotTrailing5sTradeBucketsSlot.get(snapshot)
 
+/** Returns true when a live or simulated snapshot already evaluated completed 5s trade range for `symbol`. */
+export const hasEvaluatedTrailing5sTradeBucketForSnapshot = (
+  snapshot: StrategyMarketSnapshot,
+  symbol: string,
+): boolean => streamingSnapshotTrailing5sEvaluatedSymbolsSlot.get(snapshot)?.has(symbol) ?? false
+
 // Replay must not mutate a shared snapshot or grant live snapshot ownership.
 export const replayWithTrailing5sTradeBuckets = (
   snapshot: StrategyMarketSnapshot,
-  buckets: Readonly<Record<string, Trailing5sTradeBucket>>,
+  buckets: Readonly<Record<string, Trailing5sTradeBucket | null>>,
 ): StrategyMarketSnapshot => {
+  const frozen: Record<string, Trailing5sTradeBucket> = {}
+  const evaluated = new Set<string>()
+  let hasAny = false
+  for (const [symbol, bucket] of Object.entries(buckets)) {
+    evaluated.add(symbol)
+    if (bucket !== null) {
+      frozen[symbol] = Object.freeze({ ...bucket })
+      hasAny = true
+    }
+  }
   const replay = { ...snapshot }
-  streamingSnapshotTrailing5sTradeBucketsSlot.attach(replay, buckets)
+  if (hasAny) {
+    streamingSnapshotTrailing5sTradeBucketsSlot.attach(replay, Object.freeze(frozen))
+  }
+  if (evaluated.size > 0) {
+    streamingSnapshotTrailing5sEvaluatedSymbolsSlot.attach(replay, evaluated)
+  }
   return Object.freeze(replay)
 }
 
 const computeTrailing5sTradeBuckets = (
   state: Pick<StreamingProjection, 'hftOfi'>,
   request: IntradaySnapshotQuery,
-): Readonly<Record<string, Trailing5sTradeBucket>> | undefined => {
-  if (request.purpose !== undefined && request.purpose !== IntradaySnapshotPurpose.EntryPricing) return undefined
+): {
+  readonly buckets: Readonly<Record<string, TimedTrailing5sTradeBucket>> | undefined
+  readonly evaluatedSymbols: ReadonlySet<string> | undefined
+} => {
+  if (request.purpose !== undefined && request.purpose !== IntradaySnapshotPurpose.EntryPricing) {
+    return { buckets: undefined, evaluatedSymbols: undefined }
+  }
   const targetSymbols = [...new Set(request.candidateSymbols ?? request.universe)].sort()
-  if (targetSymbols.length === 0) return undefined
+  if (targetSymbols.length === 0) return { buckets: undefined, evaluatedSymbols: undefined }
   const observedAtMs = Date.parse(request.observedAt)
-  const rangeBySymbol: Record<string, Trailing5sTradeBucket> = {}
+  const rangeBySymbol: Record<string, TimedTrailing5sTradeBucket> = {}
   let hasAny = false
   for (const symbol of targetSymbols) {
     const range = selectTrailingCompleted5sTradeRange(state.hftOfi, symbol, request.observedAt, {
       observedAtMs,
-      bucketDurationMs: 5_000,
-      maximumAgeMs: 30_000,
+      bucketDurationMs: TRAILING_5S_TRADE_BUCKET_DURATION_MS,
+      maximumAgeMs: TRAILING_5S_TRADE_BUCKET_MAX_AGE_MS,
     })
     if (range !== undefined) {
       rangeBySymbol[symbol] = Object.freeze(range)
       hasAny = true
     }
   }
-  return hasAny ? Object.freeze(rangeBySymbol) : undefined
+  return {
+    buckets: hasAny ? Object.freeze(rangeBySymbol) : undefined,
+    evaluatedSymbols: new Set(targetSymbols),
+  }
 }
 
 const decodeGeneratedManifest = Schema.decodeUnknownResult(StrategySnapshotManifestSchema)
@@ -178,6 +215,7 @@ const ownSnapshot = <A extends VerifiedStrategyMarketSnapshot>(
   attachments?: {
     readonly hftOfiBuckets?: Readonly<Record<string, HftOfiSymbolBuckets>> | undefined
     readonly trailing5sTradeBuckets?: Readonly<Record<string, Trailing5sTradeBucket>> | undefined
+    readonly trailing5sEvaluatedSymbols?: ReadonlySet<string> | undefined
   },
 ) =>
   Result.gen(function* () {
@@ -197,6 +235,9 @@ const ownSnapshot = <A extends VerifiedStrategyMarketSnapshot>(
     }
     if (attachments?.trailing5sTradeBuckets !== undefined) {
       streamingSnapshotTrailing5sTradeBucketsSlot.attach(snapshot, attachments.trailing5sTradeBuckets)
+    }
+    if (attachments?.trailing5sEvaluatedSymbols !== undefined) {
+      streamingSnapshotTrailing5sEvaluatedSymbolsSlot.attach(snapshot, attachments.trailing5sEvaluatedSymbols)
     }
     return freezeEvidence(snapshot)
   })
@@ -350,10 +391,14 @@ export const constructStreamingSnapshot = (
         hftOfiBuckets = freezeEvidence(bucketsBySymbol)
       }
     }
-    const trailing5sTradeBuckets = computeTrailing5sTradeBuckets(state, request)
+    const trailing5s = computeTrailing5sTradeBuckets(state, request)
     return yield* ownSnapshot(
       { ...snapshot, [StreamingVerifiedSnapshotTypeId]: true as const },
-      { hftOfiBuckets, trailing5sTradeBuckets },
+      {
+        hftOfiBuckets,
+        trailing5sTradeBuckets: trailing5s.buckets,
+        trailing5sEvaluatedSymbols: trailing5s.evaluatedSymbols,
+      },
     )
   })
 
@@ -614,10 +659,13 @@ export const constructSimulatedSnapshot = (
       schemaVersion: 'bayn.simulated-market-snapshot.v2',
       streaming: { schemaVersion: 'bayn.simulated-input-cut.v2', ...structuredClone(provenance) },
     })
-    const trailing5sTradeBuckets = computeTrailing5sTradeBuckets(state, request)
+    const trailing5s = computeTrailing5sTradeBuckets(state, request)
     return yield* ownSnapshot(
       { ...snapshot, [SimulatedVerifiedSnapshotTypeId]: true as const },
-      { trailing5sTradeBuckets },
+      {
+        trailing5sTradeBuckets: trailing5s.buckets,
+        trailing5sEvaluatedSymbols: trailing5s.evaluatedSymbols,
+      },
     )
   })
 
