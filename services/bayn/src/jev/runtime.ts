@@ -19,7 +19,11 @@ import {
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
-import { originatingXenonDecisionMinute, evaluateXenonPlanWithFullBasket } from './xenon-signals'
+import {
+  evaluateObservedP2SubmitEconomics,
+  evaluateXenonPlanWithFullBasket,
+  originatingXenonDecisionMinute,
+} from './xenon-signals'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { defaultXenonFrozenRankingInputs, defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import { xenonEntryWindow } from './xenon-window'
@@ -1649,6 +1653,49 @@ export const compileJevEntry = (
               }),
             )
           }
+        }
+      }
+    }
+    if (
+      !isIntradayAlpha &&
+      isV60PaperXenonProtocol(protocol) &&
+      isXenonPaperParityV2Protocol(protocol) &&
+      featureFlags?.xenonObservedRanking === true
+    ) {
+      for (const symbol of symbols) {
+        const plan = decision.exitPolicy.plans[symbol]
+        if (plan === undefined || !isXenonMiddayContinuationPlan(plan)) continue
+        const quote = pricingSnapshot.latestQuotes[symbol]
+        const maximumAgeMs =
+          quote === undefined
+            ? pricingSnapshot.manifest.maximumQuoteAgeMs
+            : jevEntryQuoteMaximumAgeMs(decision, quote.eventAt, pricingSnapshot.manifest.maximumQuoteAgeMs)
+        const submitEconomics = evaluateObservedP2SubmitEconomics({
+          symbol,
+          side: isShortExitPlan(plan) ? 'SHORT' : 'LONG',
+          protocol,
+          decisionManifest: decisionSnapshot.manifest,
+          decisionBars: decisionSnapshot.bars,
+          pricingManifest: pricingSnapshot.manifest,
+          pricingQuote: quote,
+          maximumQuoteAgeMs: maximumAgeMs,
+          ...(decision.evidence.observation.xenonHistory === undefined
+            ? {}
+            : { xenonHistory: decision.evidence.observation.xenonHistory }),
+        })
+        if (!submitEconomics.admitted) {
+          if (submitEconomics.category === 'contract') {
+            return yield* Result.fail(new JevContractError({ message: submitEconomics.message }))
+          }
+          return yield* Result.fail(
+            new JevAwaitingEvidence({
+              message: submitEconomics.message,
+              readiness:
+                submitEconomics.category === 'stale'
+                  ? DecisionReadinessReason.SnapshotStale
+                  : DecisionReadinessReason.NoEligibleCandidate,
+            }),
+          )
         }
       }
     }
