@@ -23,7 +23,9 @@ import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } f
 import { makeJevObservation, ownJevObservation } from './observation'
 import { decodeJevPortfolio, JevPurpose, type JevManagedPortfolio } from './portfolio'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
+import { isJevProtocolV60 } from './protocol-features'
 import { compileJevEntry, jevPricingQuery } from './runtime'
+import { v8PaperLimits } from '../risk/paper-limits'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { v59SessionFixture } from './v59-xenon-cutover.test-support'
 import { selectFundedXenonBasket } from './xenon-basket'
@@ -68,6 +70,7 @@ interface F3FixtureOptions {
   readonly heldPositions?: readonly HeldPositionSpec[]
   readonly xenonFilledSymbols?: readonly string[]
   readonly stopBps?: number
+  readonly includeEntryRiskBudget?: boolean
 }
 
 const makeF3Fixture = (options: F3FixtureOptions = {}) => {
@@ -211,8 +214,29 @@ const makeF3Fixture = (options: F3FixtureOptions = {}) => {
       reconciledAt: observedAt,
     },
   }
+  const includeEntryRiskBudget = options.includeEntryRiskBudget ?? isJevProtocolV60(document)
   const portfolio = Result.getOrThrow(
-    decodeJevPortfolio({ purpose: JevPurpose.Entry, brokerState, concurrentDisjointPositions: true }),
+    decodeJevPortfolio({
+      purpose: JevPurpose.Entry,
+      brokerState,
+      concurrentDisjointPositions: true,
+      ...(includeEntryRiskBudget
+        ? {
+            entryRiskBudget: {
+              sessionDrawdown: {
+                highWaterEquityMicros: equityMicros,
+                maxDrawdownBpsFloor: 0,
+                priorDenial: false,
+              },
+              dayStartEquityMicros: equityMicros,
+              peakEquityMicros: equityMicros,
+              maxDailyLossMicros: v8PaperLimits.maxDailyLossMicros.toString(),
+              maxDrawdownMicros: v8PaperLimits.maxDrawdownMicros.toString(),
+              lastEquityMicros: equityMicros,
+            },
+          }
+        : {}),
+    }),
   )
   const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, document)
   const perSymbol = <T>(get: (symbol: string) => T) =>
@@ -584,15 +608,43 @@ describe('V60 F3_W1A post-selection pair dollar matching', () => {
     expect(markDown.shares).toBe(196n)
     expect(absBigInt(markDown.touchNotionalMicros! - 19_600_000_000n)).toBeLessThanOrEqual(markDown.touchMicros!)
 
-    // Mark up above $63k planned notional (620 sh @ $110 = $68.2k) must cap partner at planned notional without inflating.
-    const overCapFixture = makeF3Fixture({
+    // Unratcheted 620 sh @ $110 carries ~$8.2k mark-to-stop-limit risk (> $3,720.21 400bp session cap):
+    // pre-Jev entryCapacity rejects cleanly without calling Jev, and legacy sizing without entryRiskBudget
+    // is still rejected by planning's session budget check.
+    const overCapInfeasibleFixture = makeF3Fixture({
       minute: 2,
       heldPositions: [makeHeld(legL, 620n, entryMicros, 110_000_000n)],
+      xenonFilledSymbols: [legL.symbol],
+    })
+    expect(entryCapacity(overCapInfeasibleFixture.owned.verified, { featureFlags: flags })).toBeNull()
+    expect((await executeStep(overCapInfeasibleFixture, flags, veto)).target.selectedSymbols).toEqual([])
+    const overCapLegacyFixture = makeF3Fixture({
+      minute: 2,
+      includeEntryRiskBudget: false,
+      heldPositions: [makeHeld(legL, 620n, entryMicros, 110_000_000n)],
+      xenonFilledSymbols: [legL.symbol],
+    })
+    await expect(executeStep(overCapLegacyFixture, flags, veto)).rejects.toThrow(
+      'Remaining session risk budget is exhausted',
+    )
+
+    // With a trailed protective stop inside the 400bp session budget, 620 sh @ $110 ($68.2k > planned notional)
+    // still caps the SHORT partner at planned notional without inflating.
+    const overCapFixture = makeF3Fixture({
+      minute: 2,
+      heldPositions: [
+        {
+          ...makeHeld(legL, 620n, entryMicros, 110_000_000n),
+          stopPriceMicros: '108500000',
+          stopLimitPriceMicros: '108300000',
+        },
+      ],
       xenonFilledSymbols: [legL.symbol],
     })
     const overCap = await executeStep(overCapFixture, flags, veto)
     expect(overCap.symbol).toBe(legS.symbol)
     expect(overCap.touchNotionalMicros!).toBeLessThanOrEqual(legS.notionalMicros)
+    expect(overCap.doc!.dispatchable).toBe(true)
   })
 
   test('3x SHORT-first partial fill sizes LONG partner to committed marketValueMicros across mark refreshes', async () => {
@@ -801,29 +853,39 @@ describe('V60 F3_W1A post-selection pair dollar matching', () => {
     const [l1, l2] = planned.filter((o) => o.tag === 'F3_W1A_L')
     const [s1, s2] = planned.filter((o) => o.tag === 'F3_W1A_S')
 
-    // Held L1 = 200 sh ($20k), S1 = 600 sh ($60k) -> L2 fills up to its 210bp per-order cap (608 sh)
-    // and S2 matches the exact residual (~208 sh) so total LONG exposure equals total SHORT exposure within <= 0.5 share.
-    const residualFixture = makeF3Fixture({
+    // Original L1 = 200 sh ($20k), S1 = 600 sh ($60k) holds ~$2.57k stop risk; even the smallest balanced
+    // completion (L2 + S2 >= $3k) exceeds the $3,720.21 400bp session ceiling, so pre-Jev fails closed without
+    // submitting an unneutralizable stub leg.
+    const infeasibleResidualFixture = makeF3Fixture({
       minute: 2,
       heldPositions: [makeHeld(l1!, 200n, 100_000_000n), makeHeld(s1!, 600n, 100_000_000n)],
       xenonFilledSymbols: [l1!.symbol, s1!.symbol],
     })
+    expect((await executeStep(infeasibleResidualFixture, flags)).target.selectedSymbols).toEqual([])
+
+    // Feasible 1:3 imbalance inside the 400bp session ceiling: held L1 = 100 sh ($10k), S1 = 300 sh ($30k)
+    // leaves ~$2.44k headroom so L2 neutralizes the $20k residual and reserves room for S2 within <= 1 share.
+    const residualFixture = makeF3Fixture({
+      minute: 2,
+      heldPositions: [makeHeld(l1!, 100n, 100_000_000n), makeHeld(s1!, 300n, 100_000_000n)],
+      xenonFilledSymbols: [l1!.symbol, s1!.symbol],
+    })
     const res1 = await executeStep(residualFixture, flags)
     expect(res1.symbol).toBe(l2!.symbol)
-    expect(res1.shares).toBeGreaterThan(600n)
+    expect(res1.shares).toBeGreaterThan(300n)
     const res2Fixture = makeF3Fixture({
       minute: 2,
       heldPositions: [
-        makeHeld(l1!, 200n, 100_000_000n),
-        makeHeld(s1!, 600n, 100_000_000n),
+        makeHeld(l1!, 100n, 100_000_000n),
+        makeHeld(s1!, 300n, 100_000_000n),
         makeHeld(l2!, res1.shares!, 100_000_000n),
       ],
       xenonFilledSymbols: [l1!.symbol, s1!.symbol, l2!.symbol],
     })
     const res2 = await executeStep(res2Fixture, flags)
     expect(res2.symbol).toBe(s2!.symbol)
-    const totalLongMicros = 20_000_000_000n + res1.shares! * 100_000_000n
-    const totalShortMicros = 60_000_000_000n + res2.touchNotionalMicros!
+    const totalLongMicros = 10_000_000_000n + res1.shares! * 100_000_000n
+    const totalShortMicros = 30_000_000_000n + res2.touchNotionalMicros!
     expect(absBigInt(totalLongMicros - totalShortMicros)).toBeLessThanOrEqual(res2.touchMicros!)
 
     // Wrong side for F3_W1A_L tag is rejected by selectFundedXenonBasket.

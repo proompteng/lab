@@ -1267,13 +1267,13 @@ describe('v60 triple-risk final broker submit fence', () => {
       })
     }
 
-    test('charges held long and short exits once against the shared 1,125bp budget', async () => {
-      const long = makeHeldBracketPair({ symbol: 'NVDA', shares: 700n, stopLimitMicros: 92_000_000n })
+    test('charges held long and short exits once against the 4% session high-water budget without latching a halt', async () => {
+      const long = makeHeldBracketPair({ symbol: 'NVDA', shares: 110n, stopLimitMicros: 92_000_000n }) // ~$880 risk
       const short = makeHeldBracketPair({
         symbol: 'AMD',
         short: true,
-        shares: 600n,
-        stopLimitMicros: 104_980_000n,
+        shares: 225n,
+        stopLimitMicros: 104_980_000n, // ~$1,120.50 risk
         profitLimitMicros: 85_000_000n,
       })
       const submit = (shares: bigint) => {
@@ -1287,15 +1287,14 @@ describe('v60 triple-risk final broker submit fence', () => {
         })
         return runFinalSubmit(defaultSandboxAuth, intent, deps)
       }
-      const fits = await submit(1070n)
+      const fits = await submit(730n)
       expect(fits.posts, failureTag(fits.exit)).toBe(1)
-      const over = await submit(1071n)
+      const over = await submit(745n)
       expect(over.posts).toBe(0)
-      expect(Exit.isFailure(over.exit) && Cause.squash(over.exit.cause)).toEqual({
+      expect(Exit.isFailure(over.exit) && Cause.squash(over.exit.cause)).toMatchObject({
         _tag: 'ProjectedEntryRiskExceeded',
-        budget: 'open',
-        remainingMicros: '10411629750',
-        projectedMicros: '10412255393',
+        budget: 'session',
+        remainingMicros: '3262751199',
       })
     })
 
@@ -1398,8 +1397,8 @@ describe('v60 triple-risk final broker submit fence', () => {
     test('Sandbox v60 + V8 admits elevated 3x submit only when committedXenonTripleRisk=true and passes intentId to DB reader', async () => {
       const held = makeHeldBracketPair({
         symbol: 'NVDA',
-        shares: 1000n,
-        stopLimitMicros: 95_000_000n, // $5,000 open risk = 500bp (> 375bp V7, < 1125bp V8)
+        shares: 760n,
+        stopLimitMicros: 95_000_000n, // $3,800 open risk = 380bp (> 375bp 1x open, < 400bp 3x session)
       })
       const intent = makeBracketIntent({
         quantityAtoms: '1000000000',
@@ -1440,10 +1439,11 @@ describe('v60 triple-risk final broker submit fence', () => {
         notionalLimitMicros: '100000000',
       })
       for (const committedXenonTripleRisk of [true, false]) {
-        for (const [equityMicros, allowed] of [
-          ['96000000001', true],
-          ['96000000000', false],
-          ['95999999999', false],
+        for (const [equityMicros, allowed, expectedFailure] of [
+          ['96010000000', true, undefined],
+          ['96000000001', false, 'ProjectedEntryRiskExceeded'],
+          ['96000000000', false, 'SessionDrawdownHalted'],
+          ['95999999999', false, 'SessionDrawdownHalted'],
         ] as const) {
           const setup = makeEntryRuntimeSetup({
             intent,
@@ -1454,7 +1454,14 @@ describe('v60 triple-risk final broker submit fence', () => {
           })
           const result = await runFinalSubmit(defaultSandboxAuth, intent, setup.deps)
           expect(result.posts).toBe(allowed ? 1 : 0)
-          expect(failureTag(result.exit)).toBe(allowed ? undefined : 'SessionDrawdownHalted')
+          expect(failureTag(result.exit)).toBe(expectedFailure)
+          if (expectedFailure === 'ProjectedEntryRiskExceeded' && Exit.isFailure(result.exit)) {
+            expect(Cause.squash(result.exit.cause)).toMatchObject({
+              _tag: 'ProjectedEntryRiskExceeded',
+              budget: 'session',
+              remainingMicros: '0',
+            })
+          }
         }
       }
     })
@@ -1718,7 +1725,7 @@ describe('v60 triple-risk final broker submit fence', () => {
 
     for (const [flags, longShares, shortShares] of [
       [defaultBaynFeatureFlags, 198, 198],
-      [TRIPLE_RISK_FLAGS, 598, 598],
+      [TRIPLE_RISK_FLAGS, 598, 410],
     ] as const) {
       test(`releases the exact ${flags.xenonTripleRisk ? '3x' : '1x'} F3 pair after a loss, including the filled first leg`, async () => {
         const heldPositions: HeldPositionSpec[] = []

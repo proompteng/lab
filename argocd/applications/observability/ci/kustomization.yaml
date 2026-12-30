@@ -11,7 +11,11 @@ configMapGenerator:
       - verify.py
       - workflows.json
       - postgres-requirements.txt
+  - name: bayn-premarket-dispatch
+    files:
+      - bayn_premarket_dispatch.py
 
 resources:
   - collector.yaml
+  - bayn-premarket-dispatch.yaml
   - ci-audit-writer-db-sealedsecret.yaml

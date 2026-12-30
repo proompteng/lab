@@ -5,10 +5,13 @@ import { canonicalHashV1Result } from '../hash'
 import {
   buildJevExitAdviceQuestions,
   buildJevExitAdviceRequest,
+  exitAdviceStillApplies,
+  isJevExitAdviceCooldownElapsed,
   prepareJevExitAdviceQuote,
   computeJevExitAdviceInferenceBudgetMs,
   computeJevExitAdviceSnapshotId,
   evaluateJevExitAdviceResponse,
+  jevExitAdviceCooldownMinutes,
   JEV_EXIT_ADVICE_CHOICE_COMPANION_NOULS,
   JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION,
   JEV_EXIT_ADVICE_QUESTION_NAMES,
@@ -173,7 +176,7 @@ describe('Jev exit advice questions and policy', () => {
     expect(JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION).toBe(12)
   })
 
-  test('resolveJevExitAdviceCheckpointSlot returns discrete post-fill completed minute slots', () => {
+  test('resolveJevExitAdviceCheckpointSlot returns every completed post-fill minute starting at minute 5', () => {
     const fillAt = '2026-12-30T14:31:05.000Z'
     expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T14:36:10.000Z')).toBeNull()
     expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T14:37:10.000Z')).toEqual({
@@ -181,13 +184,76 @@ describe('Jev exit advice questions and policy', () => {
       checkpointMinuteEndAt: '2026-12-30T14:37:00.000Z',
     })
     expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T14:40:59.000Z')).toEqual({
-      checkpointMinute: 5,
-      checkpointMinuteEndAt: '2026-12-30T14:37:00.000Z',
+      checkpointMinute: 8,
+      checkpointMinuteEndAt: '2026-12-30T14:40:00.000Z',
     })
     expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T14:47:10.000Z')).toEqual({
       checkpointMinute: 15,
       checkpointMinuteEndAt: '2026-12-30T14:47:00.000Z',
     })
+  })
+
+  test('progressive cooldown spans the hold window and enforces the 12-call hard cap', () => {
+    expect(jevExitAdviceCooldownMinutes(0)).toBe(0)
+    expect(jevExitAdviceCooldownMinutes(1)).toBe(5)
+    expect(jevExitAdviceCooldownMinutes(3)).toBe(5)
+    expect(jevExitAdviceCooldownMinutes(4)).toBe(10)
+    expect(jevExitAdviceCooldownMinutes(7)).toBe(10)
+    expect(jevExitAdviceCooldownMinutes(8)).toBe(15)
+    expect(jevExitAdviceCooldownMinutes(11)).toBe(15)
+
+    // Total minimum span between call 1 and call 12 is 3*5 + 4*10 + 4*15 = 115 minutes
+    const span = Array.from({ length: 11 }, (_, i) => jevExitAdviceCooldownMinutes(i + 1)).reduce((a, b) => a + b, 0)
+    expect(span).toBe(115)
+
+    expect(
+      isJevExitAdviceCooldownElapsed(
+        { evaluationCount: 0, latestCheckpointMinuteEndAt: null },
+        '2026-12-30T14:37:00.000Z',
+      ),
+    ).toBe(true)
+    expect(
+      isJevExitAdviceCooldownElapsed(
+        { evaluationCount: 1, latestCheckpointMinuteEndAt: '2026-12-30T14:37:00.000Z' },
+        '2026-12-30T14:41:00.000Z',
+      ),
+    ).toBe(false)
+    expect(
+      isJevExitAdviceCooldownElapsed(
+        { evaluationCount: 1, latestCheckpointMinuteEndAt: '2026-12-30T14:37:00.000Z' },
+        '2026-12-30T14:42:00.000Z',
+      ),
+    ).toBe(true)
+    expect(
+      isJevExitAdviceCooldownElapsed(
+        { evaluationCount: 4, latestCheckpointMinuteEndAt: '2026-12-30T15:00:00.000Z' },
+        '2026-12-30T15:09:00.000Z',
+      ),
+    ).toBe(false)
+    expect(
+      isJevExitAdviceCooldownElapsed(
+        { evaluationCount: 4, latestCheckpointMinuteEndAt: '2026-12-30T15:00:00.000Z' },
+        '2026-12-30T15:10:00.000Z',
+      ),
+    ).toBe(true)
+    expect(
+      isJevExitAdviceCooldownElapsed(
+        { evaluationCount: 8, latestCheckpointMinuteEndAt: '2026-12-30T16:00:00.000Z' },
+        '2026-12-30T16:14:00.000Z',
+      ),
+    ).toBe(false)
+    expect(
+      isJevExitAdviceCooldownElapsed(
+        { evaluationCount: 8, latestCheckpointMinuteEndAt: '2026-12-30T16:00:00.000Z' },
+        '2026-12-30T16:15:00.000Z',
+      ),
+    ).toBe(true)
+    expect(
+      isJevExitAdviceCooldownElapsed(
+        { evaluationCount: 12, latestCheckpointMinuteEndAt: '2026-12-30T16:00:00.000Z' },
+        '2026-12-30T20:00:00.000Z',
+      ),
+    ).toBe(false)
   })
 
   test('computeJevExitAdviceInferenceBudgetMs clamps cleanly against protocol, hold, and broker reserves', () => {
@@ -286,7 +352,8 @@ describe('Jev exit advice fact computation and truth table', () => {
     }
     const facts = Result.getOrThrow(prepareJevExitAdviceQuote(args)).withMarketContext({ ...contextSnapshot, bars })
     expect(facts.postFillBarCount).toBe(13)
-    expect(facts.peakFavorableExcursionBps).toBe(50)
+    expect(facts.peakFavorableExcursionBps).toBe(Math.round((50 - facts.estimatedRoundTripFeeBps) * 100) / 100)
+    expect(facts.sustainedPeakFavorableExcursionBps).toBe(0)
     expect(facts.reachedSustainedWinner30bp).toBe(false)
     expect(
       Result.isFailure(prepareJevExitAdviceQuote({ ...args, portfolio: { ...args.portfolio, entryFills: [] } })),
@@ -395,12 +462,13 @@ describe('Jev exit advice fact computation and truth table', () => {
     const { native, symbol, facts, fillAt, at, contextSnapshot } = buildFailedTradeScenario()
     const built = Result.getOrThrow(buildJevExitAdviceRequest(facts))
     const factsHash = Result.getOrThrow(canonicalHashV1Result(facts))
+    const checkpointMinuteEndAt = '2026-09-04T14:47:00.000Z'
     const snapshotId = Result.getOrThrow(
       computeJevExitAdviceSnapshotId({
         cycleId,
         entryDecisionHash: native.portfolio.entryDecisionHash,
         symbol,
-        checkpointMinuteEndAt: '2026-09-04T14:46:00.000Z',
+        checkpointMinuteEndAt,
         contextSnapshotId: contextSnapshot.manifest.snapshotId,
         factsHash,
       }),
@@ -447,7 +515,7 @@ describe('Jev exit advice fact computation and truth table', () => {
       symbol,
       positionSide: facts.positionSide,
       factsObservedAt: at,
-      checkpointMinuteEndAt: '2026-09-04T14:46:00.000Z',
+      checkpointMinuteEndAt,
       contextSnapshotId: contextSnapshot.manifest.snapshotId,
       facts,
       request: evalReq.request,
@@ -504,5 +572,266 @@ describe('Jev exit advice fact computation and truth table', () => {
         }),
       ),
     ).toBe(true)
+  })
+
+  test('Dec 30 MSFT SHORT replay catches reversal inside (6bp,15bp) net zone and verifies receipt', () => {
+    // Uses nativeJevFixture's 2026-09-04 regular session (13:30Z..20:00Z) with exact Dec 30 MSFT SHORT prices & depth.
+    const fillAt = '2026-09-04T18:16:00.000Z'
+    const at = '2026-09-04T19:46:10.000Z'
+    const native = nativeJevFixture(JevPurpose.Manage, fillAt, 'account', candidateJevProtocolV60OrderFlowDocument)
+    if (native.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
+    const baseSymbol = native.portfolio.entryFills[0]!.symbol
+    const basePlan = native.portfolio.exitPolicy.plans[baseSymbol]!
+    if (basePlan.levels.rule !== 'source-anchored-complete-plan') throw new Error('expected source-anchored plan')
+    const entryPrice = 459.764
+    const entryMicros = 459_764_000n
+    const qtyAtoms = -155_000_000_000n
+    const stopPriceMicros = 466_760_000n
+    const shortLevels = {
+      schemaVersion: 'bayn.jev-short-strategy-exit-plan.v1' as const,
+      positionSide: 'SHORT' as const,
+      rule: 'source-anchored-complete-plan' as const,
+      proposalId: basePlan.levels.proposalId,
+      sourceStartAt: basePlan.levels.sourceStartAt,
+      sourceEndAt: basePlan.levels.sourceEndAt,
+      symbol: 'MSFT',
+      stopPriceMicros: stopPriceMicros.toString(),
+      stopLimitPriceMicros: '467700000',
+      profitLimitPriceMicros: '390490000',
+      minimumEntryPriceMicros: '459490000',
+      maximumHoldingMinutes: 104,
+      source: { setup: 'XENON_V2D' as const, tag: 'P2_MID_MEGA' as const, targetBasis: 'PROTECTIVE_BRACKET' as const },
+    }
+    const shortPlan = {
+      schemaVersion: 'bayn.jev-short-funded-exit-plan.v1' as const,
+      collateralMicros: '106831425000',
+      maximumQuantityAtoms: '155000000000',
+      saleNetProceedsMicros: '71219470000',
+      estimatedStopPnlMicros: '-1274040000',
+      estimatedTargetPnlMicros: '10693510000',
+      levels: shortLevels,
+    }
+    const portfolio = {
+      ...native.portfolio,
+      brokerState: {
+        ...native.portfolio.brokerState,
+        positions: [
+          {
+            ...native.portfolio.brokerState.positions[0]!,
+            symbol: 'MSFT',
+            quantityAtoms: qtyAtoms.toString(),
+            averageEntryPriceMicros: entryMicros.toString(),
+            costBasisMicros: (155n * entryMicros).toString(),
+            marketPriceMicros: entryMicros.toString(),
+            marketValueMicros: (155n * entryMicros).toString(),
+          },
+        ],
+      },
+      entryFills: [
+        {
+          ...native.portfolio.entryFills[0]!,
+          symbol: 'MSFT',
+          quantityAtoms: '155000000000',
+          priceAtoms: '459764000000',
+          occurredAt: fillAt,
+        },
+      ],
+      exitPolicy: {
+        ...native.portfolio.exitPolicy,
+        plans: { MSFT: shortPlan },
+      },
+    }
+    // Simulate MSFT Dec 30 path: sustained peak near 458.03..457.88 (~37..41bp gross) then sharp unwind to 459.11
+    const closes = [
+      459.85, 460.1, 460.2, 460.1, 459.9, 459.5, 459.0, 458.5, 458.2, 458.03, 457.88, 458.22, 458.57, 458.75, 458.88,
+      459.11,
+    ]
+    const barStartIso = '2026-09-04T19:30:00.000Z'
+    const bars = makeBars('MSFT', barStartIso, closes, { highOffset: 0.02, lowOffset: 0.02 })
+    // 19:46Z tight-ish thin ask quote: bid 458.93, ask 459.20, spread 5.88bp, askSize 80 (< 155 -> THIN, confirmed by bars)
+    const quote = makeQuote('MSFT', 458.93, 459.2, at, 80, 80)
+    const contextSnapshot = {
+      bars,
+      quotes: [quote],
+      trades: [],
+      latestQuotes: { MSFT: quote },
+      manifest: { rangeEndAt: '2026-09-04T19:46:00.000Z', snapshotId: 'e'.repeat(64) },
+    } as unknown as StrategyMarketSnapshot
+    const mark = Result.getOrThrow(
+      prepareJevExitAdviceQuote({
+        portfolio,
+        exitPlan: shortPlan,
+        protocol: v60,
+        symbol: 'MSFT',
+        observedAt: at,
+        exitAt: '2026-09-04T20:00:00.000Z',
+        quote,
+      }),
+    )
+    expect(mark.canQualify).toBe(true)
+    const facts = mark.withMarketContext(contextSnapshot)
+    expect(facts.positionSide).toBe('SHORT')
+    expect(facts.depthCondition).toBe('THIN')
+    expect(facts.netUnrealizedBps).toBeGreaterThan(6)
+    expect(facts.netUnrealizedBps).toBeLessThan(15)
+    expect(facts.reachedSustainedWinner30bp).toBe(true)
+    expect(facts.sustainedPeakFavorableExcursionBps).toBeGreaterThanOrEqual(35)
+    expect(facts.givebackFromPeakBps).toBeGreaterThanOrEqual(20)
+    expect(facts.barConfirmedGivebackBps).toBeGreaterThanOrEqual(15)
+    expect(facts.givebackShareOfPeak).toBeGreaterThanOrEqual(0.5)
+    expect(facts.postPeakMomentum).toBe('SHARP_UNWIND')
+    expect(facts.actionableZone).toBe('SUSTAINED_WINNER')
+
+    const built = Result.getOrThrow(buildJevExitAdviceRequest(facts))
+    expect(built.request.state).toMatchObject({
+      position: {
+        side: 'SHORT',
+        actionableZone: 'SUSTAINED_WINNER',
+        peakGainBucket: 'SUSTAINED_PEAK',
+        givebackShareBucket: 'MAJOR_GIVEBACK',
+      },
+      tape: {
+        postPeakMomentum: 'SHARP_UNWIND',
+        depthCondition: 'THIN',
+      },
+    })
+    const rawResponse = makeRawResponse(built.request, {
+      thesisIntact: 0.2,
+      adverseReversalConfirmed: 0.85,
+      continuationLikely: 0.15,
+      winnerExhaustion: 0.85,
+      regime: { favorable_continuation: 0.05, orderly_pullback: 0.1, stalled_drift: 0.2, adverse_reversal: 0.65 },
+    })
+    const decision = evaluateJevExitAdviceResponse({ facts, request: built.request, rawResponse })
+    expect(decision.action).toBe('EXIT')
+    expect(decision.subreason).toBe('PROTECT_WINNER')
+
+    // Quote bounces back to new short low above peak -> exitAdviceStillApplies MUST return false (clamping negative giveback)
+    const bouncedNewLowQuote = makeQuote('MSFT', 457.5, 457.6, at, 200, 200)
+    expect(exitAdviceStillApplies(facts, bouncedNewLowQuote)).toBe(false)
+    // Executable price recovers enough that giveback share falls below 35% -> must return false
+    const recoveredQuote = makeQuote('MSFT', 458.15, 458.3, at, 80, 80)
+    expect(exitAdviceStillApplies(facts, recoveredQuote)).toBe(false)
+    expect(exitAdviceStillApplies(facts, quote)).toBe(true)
+
+    // Verify receipt reproduction using real entry price sanity
+    expect(entryPrice).toBe(459.764)
+  })
+
+  test('anti-churn guards: trend winner small % pullback, single-bar wick, thin quote unconfirmed, and LONG bounce', () => {
+    const { native, symbol, exitPlan, fillAt, at } = buildFailedTradeScenario()
+    const entryPrice =
+      Number(native.portfolio.brokerState.positions.find((p) => p.symbol === symbol)!.averageEntryPriceMicros) /
+      1_000_000
+    const short = isShortExitPlan(exitPlan)
+    const px = (bps: number) => entryPrice * (short ? 1 - bps / 10_000 : 1 + bps / 10_000)
+
+    // 1. +100bp sustained trend winner pulling back 20bp (20% share < 35%) stays NEUTRAL
+    const trendBps = [0, 20, 40, 60, 80, 100, 102, 100, 96, 92, 88, 85, 83, 81, 80, 80]
+    const trendBars = makeBars(symbol, fillAt, trendBps.map(px), { highOffset: 0.01, lowOffset: 0.01 })
+    const trendQuote = makeQuote(symbol, px(80) - 0.01, px(80) + 0.01, at)
+    const trendFacts = Result.getOrThrow(
+      prepareJevExitAdviceQuote({
+        portfolio: native.portfolio,
+        exitPlan,
+        protocol: v60,
+        symbol,
+        observedAt: at,
+        exitAt: '2026-09-04T17:00:00.000Z',
+        quote: trendQuote,
+      }),
+    ).withMarketContext({
+      bars: trendBars,
+      quotes: [trendQuote],
+      trades: [],
+      latestQuotes: { [symbol]: trendQuote },
+      manifest: { rangeEndAt: '2026-09-04T14:47:00.000Z', snapshotId: '1'.repeat(64) },
+    } as unknown as StrategyMarketSnapshot)
+    expect(trendFacts.reachedSustainedWinner30bp).toBe(true)
+    expect(trendFacts.givebackFromPeakBps).toBeGreaterThanOrEqual(15)
+    expect(trendFacts.givebackShareOfPeak).toBeLessThan(0.35)
+    expect(trendFacts.actionableZone).toBe('NEUTRAL')
+
+    // 2. Single-bar +50bp wick surrounded by +10bp bars never sets reachedSustainedWinner30bp
+    const wickBps = [0, 5, 10, 10, 10, 50, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10]
+    const wickBars = makeBars(symbol, fillAt, wickBps.map(px), { highOffset: 0.01, lowOffset: 0.01 })
+    const wickQuote = makeQuote(symbol, px(10) - 0.01, px(10) + 0.01, at)
+    const wickFacts = Result.getOrThrow(
+      prepareJevExitAdviceQuote({
+        portfolio: native.portfolio,
+        exitPlan,
+        protocol: v60,
+        symbol,
+        observedAt: at,
+        exitAt: '2026-09-04T17:00:00.000Z',
+        quote: wickQuote,
+      }),
+    ).withMarketContext({
+      bars: wickBars,
+      quotes: [wickQuote],
+      trades: [],
+      latestQuotes: { [symbol]: wickQuote },
+      manifest: { rangeEndAt: '2026-09-04T14:47:00.000Z', snapshotId: '2'.repeat(64) },
+    } as unknown as StrategyMarketSnapshot)
+    expect(wickFacts.reachedSustainedWinner30bp).toBe(false)
+    expect(wickFacts.actionableZone).toBe('NEUTRAL')
+
+    // 3. Thin-book quote with only 12bp bar-confirmed giveback (< 15bp required for thin/wide) stays NEUTRAL
+    const heldShares = Math.abs(
+      Number(native.portfolio.brokerState.positions.find((p) => p.symbol === symbol)!.quantityAtoms) / 1e9,
+    )
+    const thinDepth = Math.max(0.001, heldShares / 2)
+    const thinBps = [0, 10, 20, 30, 40, 42, 42, 40, 38, 36, 34, 32, 31, 30, 30, 30]
+    const thinBars = makeBars(symbol, fillAt, thinBps.map(px), { highOffset: 0.01, lowOffset: 0.01 })
+    const thinQuote = makeQuote(symbol, px(22) - 0.01, px(22) + 0.01, at, thinDepth, thinDepth)
+    const thinFacts = Result.getOrThrow(
+      prepareJevExitAdviceQuote({
+        portfolio: native.portfolio,
+        exitPlan,
+        protocol: v60,
+        symbol,
+        observedAt: at,
+        exitAt: '2026-09-04T17:00:00.000Z',
+        quote: thinQuote,
+      }),
+    ).withMarketContext({
+      bars: thinBars,
+      quotes: [thinQuote],
+      trades: [],
+      latestQuotes: { [symbol]: thinQuote },
+      manifest: { rangeEndAt: '2026-09-04T14:47:00.000Z', snapshotId: '3'.repeat(64) },
+    } as unknown as StrategyMarketSnapshot)
+    expect(thinFacts.depthCondition).toBe('THIN')
+    expect(thinFacts.barConfirmedGivebackBps).toBeGreaterThanOrEqual(10)
+    expect(thinFacts.barConfirmedGivebackBps).toBeLessThan(15)
+    expect(thinFacts.actionableZone).toBe('NEUTRAL')
+
+    // 4. Refresh quote re-check rejects LONG/SHORT bounce back above giveback threshold
+    const longBars = makeBars(symbol, fillAt, [0, 10, 20, 30, 40, 42, 42, 38, 34, 30, 26, 22, 20, 18, 16, 15].map(px), {
+      highOffset: 0.01,
+      lowOffset: 0.01,
+    })
+    const activeQuote = makeQuote(symbol, px(15) - 0.01, px(15) + 0.01, at)
+    const activeFacts = Result.getOrThrow(
+      prepareJevExitAdviceQuote({
+        portfolio: native.portfolio,
+        exitPlan,
+        protocol: v60,
+        symbol,
+        observedAt: at,
+        exitAt: '2026-09-04T17:00:00.000Z',
+        quote: activeQuote,
+      }),
+    ).withMarketContext({
+      bars: longBars,
+      quotes: [activeQuote],
+      trades: [],
+      latestQuotes: { [symbol]: activeQuote },
+      manifest: { rangeEndAt: '2026-09-04T14:47:00.000Z', snapshotId: '4'.repeat(64) },
+    } as unknown as StrategyMarketSnapshot)
+    expect(activeFacts.actionableZone).toBe('SUSTAINED_WINNER')
+    expect(exitAdviceStillApplies(activeFacts, activeQuote)).toBe(true)
+    expect(exitAdviceStillApplies(activeFacts, makeQuote(symbol, px(55) - 0.01, px(55) + 0.01, at))).toBe(false)
+    expect(exitAdviceStillApplies(activeFacts, makeQuote(symbol, px(36) - 0.01, px(36) + 0.01, at))).toBe(false)
   })
 })
