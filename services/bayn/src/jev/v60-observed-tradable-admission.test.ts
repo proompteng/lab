@@ -906,5 +906,30 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
     })
     const reconciledBatch = prepareBatch(reconciled, OBSERVED_TRIPLE_RISK_FLAGS)
     expect(requestedCandidateSymbols(reconciledBatch.plan)).toEqual(['AMD'])
+
+    // When MSFT stays liquid (2-core <-> 1-core ETF-sizing cycle), resolve to the self-consistent
+    // single-core basket [MSFT] instead of emitting AMD checked against the larger $135,000 ETF cap.
+    const cycleFixture = makeTradableFixture({
+      minute: 181,
+      shortAllowed: true,
+      xenonFilledSymbols: ['QQQ'],
+      held: [
+        {
+          symbol: 'QQQ',
+          quantityAtoms: (-10n * quantityScale).toString(),
+          marketPriceMicros: '99650000',
+          averageEntryPriceMicros: '99650000',
+          stopPriceMicros: '104000000',
+          stopLimitPriceMicros: '104200000',
+          profitLimitPriceMicros: '85000000',
+        },
+      ],
+      priceFor: () => 100,
+      retFor: (s) => -(s === 'AMD' ? 120 : s === 'MSFT' ? 90 : s === 'QQQ' ? 35 : 15),
+      volumeFor: (s) => (s === 'AMD' ? 40 : s === 'QQQ' || s === 'MSFT' ? 50_000 : 1),
+      bidSizeFor: (s) => (s === 'AMD' || s === 'QQQ' || s === 'MSFT' ? 5_000 : 10),
+    })
+    const cycleBatch = prepareBatch(cycleFixture, OBSERVED_TRIPLE_RISK_FLAGS)
+    expect(requestedCandidateSymbols(cycleBatch.plan)).toEqual(['MSFT'])
   })
 })

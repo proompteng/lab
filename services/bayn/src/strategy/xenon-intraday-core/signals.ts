@@ -1709,17 +1709,46 @@ export class XenonIntradayCorePlanner {
 
             // Reconcile pinned ETF planned notional against the actually admitted core usage
             // when unfundable core legs shrink core usage and enlarge the ETF's budget share.
+            // If core admission cycles between ETF notionals, keep the earlier smaller-core
+            // pass and verify each emitted non-pinned leg against its resulting ETF notional.
             let chosenPinned = buildPinnedOrders(initialCoreUsedForEtf)
             let chosenCore = runCorePass(chosenPinned.pinnedOrders)
             if (hasPinnedEtf) {
-              const seenEtfKeys = new Set([chosenPinned.pinnedEtfNotionalKey])
+              const passByEtfKey = new Map([[chosenPinned.pinnedEtfNotionalKey, { pinned: chosenPinned, core: chosenCore }]])
               for (let iter = 0; iter < OBSERVED_P2_RANKING_CONFIG.maxCoreLegs; iter++) {
                 const actualPinned = buildPinnedOrders(chosenCore.passUsed)
                 if (actualPinned.pinnedEtfNotionalKey === chosenPinned.pinnedEtfNotionalKey) break
-                if (seenEtfKeys.has(actualPinned.pinnedEtfNotionalKey)) break
-                seenEtfKeys.add(actualPinned.pinnedEtfNotionalKey)
+                const prior = passByEtfKey.get(actualPinned.pinnedEtfNotionalKey)
+                if (prior !== undefined) {
+                  const stablePinned = buildPinnedOrders(prior.core.passUsed)
+                  const stableOrders: XenonPlannedEnterOrder[] = []
+                  const stableLegs: (typeof selected.rankedCoreCandidates)[number][] = []
+                  const stableTested = new Map(prior.core.passTested)
+                  let stableUsed = 0.0
+                  for (let idx = 0; idx < prior.core.passOrders.length; idx++) {
+                    const leg = prior.core.passCoreLegs[idx]!
+                    const order = prior.core.passOrders[idx]!
+                    if (!leg.pinned) {
+                      const ok = eligibleOrder(order, stablePinned.pinnedOrders)
+                      stableTested.set(leg.sym, ok)
+                      if (!ok) continue
+                    }
+                    stableOrders.push(order)
+                    stableLegs.push(leg)
+                    stableUsed += order.notionalUsd
+                  }
+                  chosenPinned = buildPinnedOrders(stableUsed)
+                  chosenCore = {
+                    passOrders: stableOrders,
+                    passCoreLegs: stableLegs,
+                    passTested: stableTested,
+                    passUsed: stableUsed,
+                  }
+                  break
+                }
                 chosenPinned = actualPinned
                 chosenCore = runCorePass(chosenPinned.pinnedOrders)
+                passByEtfKey.set(chosenPinned.pinnedEtfNotionalKey, { pinned: chosenPinned, core: chosenCore })
               }
             }
 
