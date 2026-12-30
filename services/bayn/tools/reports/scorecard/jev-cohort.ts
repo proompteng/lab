@@ -3,6 +3,7 @@ import { Result } from 'effect'
 import { makeStrategyProtocolHashResult } from '@/src/contracts'
 import { canonicalHashV1Result } from '@/src/hash'
 import {
+  candidateJevProtocolV60Document,
   candidateJevProtocolV60OrderFlowDocument,
   jevBehaviorHash,
   jevDocumentsByVersion,
@@ -150,6 +151,8 @@ const jevProgram = <V extends 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 58 | 
     ),
   }
 }
+export const originalV60 = jevProgram(60, candidateJevProtocolV60Document)
+export const orderFlowV60 = jevProgram(60, candidateJevProtocolV60OrderFlowDocument)
 export const jevPrograms = {
   JEV_V49: jevProgram(49),
   JEV_V50: jevProgram(50),
@@ -162,7 +165,7 @@ export const jevPrograms = {
   JEV_V57: jevProgram(57),
   JEV_V58: jevProgram(58),
   JEV_V59: jevProgram(59),
-  JEV_V60: jevProgram(60),
+  JEV_V60: originalV60,
 }
 export type JevProgram = (typeof jevPrograms)[keyof typeof jevPrograms]
 
@@ -173,8 +176,7 @@ const rollingV59Programs = [
   jevProgram(59, retainedVetoV59Document),
   jevPrograms.JEV_V59,
 ]
-export const orderFlowV60 = jevProgram(60, candidateJevProtocolV60OrderFlowDocument)
-const rollingV60Programs = [jevPrograms.JEV_V60, orderFlowV60]
+const rollingV60Programs = [originalV60, orderFlowV60]
 const rollingPrograms = [...rollingV59Programs, ...rollingV60Programs]
 export const rollingXenonProgram = (hash: string | null) =>
   rollingPrograms.find((program) => program.strategyProtocol === hash)

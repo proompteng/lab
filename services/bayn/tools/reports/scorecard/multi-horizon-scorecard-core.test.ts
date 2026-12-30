@@ -9,7 +9,7 @@ import { ConfigProvider, Effect, Layer, Redacted, Result, Schema } from 'effect'
 
 import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
 import { canonicalHashV1Result } from '@/src/hash'
-import { candidateJevProtocolV60OrderFlowIdentity } from '@/src/jev/protocol'
+import { candidateJevProtocolV60Identity, candidateJevProtocolV60OrderFlowIdentity } from '@/src/jev/protocol'
 import { sipUniverse } from '@/src/market-data/sip/universe'
 import { strictParseOptions } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
@@ -19,6 +19,8 @@ import { isTransientConnectionCause, runScorecard } from '@/tools/reports/scorec
 import {
   jevProgramForHash,
   jevPrograms,
+  orderFlowV60,
+  originalV60,
   rollingXenonProgram,
   xenonStrategyProtocols,
   xenonSystemOneProtocols,
@@ -2037,9 +2039,12 @@ test('Jev does not credit an unpriced fee date or a partially posted charge, inc
 test('keeps JEV_V60 and JEV_V59 Xenon cohorts strictly distinct across protocol lists and scorecards', () => {
   const v58Hash = jevPrograms.JEV_V58.strategyProtocol
   const v59Hash = jevPrograms.JEV_V59.strategyProtocol
-  const v60Hash = jevPrograms.JEV_V60.strategyProtocol
-  const v60OrderFlowHash = candidateJevProtocolV60OrderFlowIdentity.protocolHash
+  const v60Hash = originalV60.strategyProtocol
+  const v60OrderFlowHash = orderFlowV60.strategyProtocol
 
+  expect(v60Hash).toBe(candidateJevProtocolV60Identity.protocolHash)
+  expect(v60OrderFlowHash).toBe(candidateJevProtocolV60OrderFlowIdentity.protocolHash)
+  expect(jevPrograms.JEV_V60.strategyProtocol).toBe(originalV60.strategyProtocol)
   expect(v60OrderFlowHash).not.toBe(v60Hash)
   expect(xenonV59Protocols).toHaveLength(4)
   expect(xenonV59Protocols).toContain(v59Hash)
