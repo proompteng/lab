@@ -1640,7 +1640,9 @@ export class XenonIntradayCorePlanner {
             }
 
             const hasPinnedEtf = selected.rankedEtfCandidates.some((etf) => etf.pinned)
-            const buildPinnedOrders = (coreUsedForEtf: number): {
+            const buildPinnedOrders = (
+              coreUsedForEtf: number,
+            ): {
               readonly pinnedOrders: XenonPlannedEnterOrder[]
               readonly pinnedEtfNotionalKey: string
             } => {
@@ -1741,7 +1743,9 @@ export class XenonIntradayCorePlanner {
             let chosenPinned = buildPinnedOrders(initialCoreUsedForEtf)
             let chosenCore = runCorePass(chosenPinned.pinnedOrders)
             if (hasPinnedEtf) {
-              const passByEtfKey = new Map([[chosenPinned.pinnedEtfNotionalKey, { pinned: chosenPinned, core: chosenCore }]])
+              const passByEtfKey = new Map([
+                [chosenPinned.pinnedEtfNotionalKey, { pinned: chosenPinned, core: chosenCore }],
+              ])
               for (let iter = 0; iter < OBSERVED_P2_RANKING_CONFIG.maxCoreLegs + 1; iter++) {
                 const actualPinned = buildPinnedOrders(chosenCore.passUsed)
                 if (actualPinned.pinnedEtfNotionalKey === chosenPinned.pinnedEtfNotionalKey) break

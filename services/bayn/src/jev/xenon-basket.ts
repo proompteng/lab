@@ -485,7 +485,8 @@ export const selectFundedXenonBasket = (
         let minPpb = 1n
         for (const { order, entryPriceMicros } of entries) {
           if (order.notionalMicros <= 0n || entryPriceMicros <= 0n) continue
-          const minFloor = order.side === 'SHORT' ? entryPriceMicros : maxBigInt(entryPriceMicros, minimumBuyNotionalMicros)
+          const minFloor =
+            order.side === 'SHORT' ? entryPriceMicros : maxBigInt(entryPriceMicros, minimumBuyNotionalMicros)
           const neededNotional = ((minFloor + CENT_MICROS - 1n) / CENT_MICROS) * CENT_MICROS
           const legMinPpb = (neededNotional * BASKET_SCALE_DENOM + order.notionalMicros - 1n) / order.notionalMicros
           if (legMinPpb > minPpb) minPpb = legMinPpb

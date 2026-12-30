@@ -42,7 +42,11 @@ import {
   PAPER_ACCOUNT_EQUITY_MICROS,
 } from './xenon-risk.test-support'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
-import { evaluateXenonPlanWithFullBasket, originatingXenonDecisionMinute, xenonEntryOrdersWithFeatures } from './xenon-signals'
+import {
+  evaluateXenonPlanWithFullBasket,
+  originatingXenonDecisionMinute,
+  xenonEntryOrdersWithFeatures,
+} from './xenon-signals'
 import { requestedCandidateSymbols } from './xenon-observed.test-support'
 
 const HIGH_QUALITY = {
@@ -112,7 +116,8 @@ const makeTradableFixture = (options: TradableFixtureOptions = {}) => {
   const volumeFor = options.volumeFor ?? (() => 50_000)
   const bidSizeFor = options.bidSizeFor ?? (() => 5_000)
   const askSizeFor = options.askSizeFor ?? (() => 5_000)
-  const spreadHalfFor = options.spreadHalfFor ?? ((_symbol, close) => Math.max(0.01, Number((close * 0.0001).toFixed(2))))
+  const spreadHalfFor =
+    options.spreadHalfFor ?? ((_symbol, close) => Math.max(0.01, Number((close * 0.0001).toFixed(2))))
   const held = options.held ?? []
 
   const { calendar, sessionDate } = streamingFixtureRequest()
@@ -373,10 +378,7 @@ const makeTradableFixture = (options: TradableFixtureOptions = {}) => {
   }
 }
 
-const prepareBatch = (
-  fixture: ReturnType<typeof makeTradableFixture>,
-  featureFlags = OBSERVED_TRIPLE_RISK_FLAGS,
-) => {
+const prepareBatch = (fixture: ReturnType<typeof makeTradableFixture>, featureFlags = OBSERVED_TRIPLE_RISK_FLAGS) => {
   const expiresAt = new Date(Date.parse(fixture.observedAt) + fixture.protocol.inferenceValidityMs).toISOString()
   return Result.getOrThrow(
     prepareJevTradingSignalBatch(fixture.owned, expiresAt, JevBatchPlanVersion.V8, { featureFlags }),
@@ -426,8 +428,7 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
         shortAllowed: side === 'SHORT',
         buyingPowerMicros: side === 'SHORT' ? '600000000' : '400000000',
         priceFor: (s) => (s === 'NFLX' ? 950 : s === 'AAPL' ? 180 : s === 'QQQ' ? 520 : s === 'IWM' ? 220 : 100),
-        retFor: (s) =>
-          sign * (s === 'NFLX' ? 120 : s === 'AAPL' ? 95 : s === 'QQQ' ? 40 : s === 'IWM' ? 35 : 15),
+        retFor: (s) => sign * (s === 'NFLX' ? 120 : s === 'AAPL' ? 95 : s === 'QQQ' ? 40 : s === 'IWM' ? 35 : 15),
         bidSizeFor: () => 5_000,
         askSizeFor: () => 5_000,
       })
@@ -454,7 +455,9 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
 
       // Tampering selectedSymbols with excluded NFLX must fail closed
       const tampered = { ...JSON.parse(JSON.stringify(target)), selectedSymbols: ['NFLX'] }
-      expect(Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(tampered))).toBe(true)
+      expect(Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(tampered))).toBe(
+        true,
+      )
     },
   )
 
@@ -615,17 +618,14 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
       retFor: (s) => (s === 'QQQ' ? 35 : s === 'IWM' ? 30 : s === 'AMD' ? 95 : 15),
     })
     const alignedContexts = Result.getOrThrow(
-      xenonEntryOrdersWithFeatures(
-        aligned.owned.verified,
-        {
-          ...Result.getOrThrow(
-            resolveXenonV59LiveSignalOptions(aligned.owned.verified, undefined, {
-              featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
-            }),
-          ),
-          featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
-        },
-      ),
+      xenonEntryOrdersWithFeatures(aligned.owned.verified, {
+        ...Result.getOrThrow(
+          resolveXenonV59LiveSignalOptions(aligned.owned.verified, undefined, {
+            featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+          }),
+        ),
+        featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+      }),
     )
     expect(alignedContexts.map((c) => c.order.symbol)).toContain('IWM')
     expect(alignedContexts.map((c) => c.order.symbol)).not.toContain('QQQ')
@@ -731,9 +731,7 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
       responseFor: (_sym, req) => makeV59Response(req, VETO_QUALITY),
     })
     expect(negBatch.calledSymbols).toEqual(['AAPL'])
-    const negTarget = Result.getOrThrow(
-      decideJevEntry(negBatch.evidence, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS }),
-    )
+    const negTarget = Result.getOrThrow(decideJevEntry(negBatch.evidence, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS }))
     expect(negTarget.selectedSymbols).toEqual([])
     expect(negTarget.entryPlanRejections['AAPL']).toBe('UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS')
 
@@ -741,9 +739,9 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
     const allSemisUnfundable = makeTradableFixture({
       shortAllowed: true,
       priceFor: () => 100,
-      retFor: (s) => -(s === 'AMD' ? 120 : s === 'NVDA' ? 110 : s === 'MSFT' ? 95 : s === 'AAPL' ? 90 : s === 'QQQ' ? 35 : 15),
-      volumeFor: (s) =>
-        ['AMD', 'AVGO', 'COHR', 'INTC', 'MRVL', 'MU', 'NVDA', 'SMH'].includes(s) ? 3 : 50_000,
+      retFor: (s) =>
+        -(s === 'AMD' ? 120 : s === 'NVDA' ? 110 : s === 'MSFT' ? 95 : s === 'AAPL' ? 90 : s === 'QQQ' ? 35 : 15),
+      volumeFor: (s) => (['AMD', 'AVGO', 'COHR', 'INTC', 'MRVL', 'MU', 'NVDA', 'SMH'].includes(s) ? 3 : 50_000),
       bidSizeFor: (s) => (s === 'COHR' ? 0.5 : 5_000),
     })
     const noBackfillBatch = prepareBatch(allSemisUnfundable, OBSERVED_TRIPLE_RISK_FLAGS)

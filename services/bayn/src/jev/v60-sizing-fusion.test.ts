@@ -3,7 +3,11 @@ import { Result } from 'effect'
 
 import { priceBracketEntry } from '../execution/mutation-authority/bracket-risk'
 import { quantityScale } from '../quantity'
-import { planXenonProtectiveBracket, usdToMicros, type XenonPlannedEnterOrder } from '../strategy/xenon-intraday-core/signals'
+import {
+  planXenonProtectiveBracket,
+  usdToMicros,
+  type XenonPlannedEnterOrder,
+} from '../strategy/xenon-intraday-core/signals'
 import { JevBatchPlanVersion } from './batch'
 import { entryCapacity } from './entry-capacity'
 import { candidateJevProtocolV59Document } from './protocol'
@@ -91,9 +95,17 @@ const makeOrder = (
   }
 }
 
-const priceOrder = (obs: ReturnType<typeof obsOf>, order: XenonPlannedEnterOrder, minute: number, originPxUsd: number) => {
+const priceOrder = (
+  obs: ReturnType<typeof obsOf>,
+  order: XenonPlannedEnterOrder,
+  minute: number,
+  originPxUsd: number,
+) => {
   const lastBar = obs.snapshot.bars.findLast(
-    (bar) => bar.symbol === order.symbol && bar.final && Date.parse(bar.eventAt) === Date.parse(obs.snapshot.manifest.rangeEndAt) - 60_000,
+    (bar) =>
+      bar.symbol === order.symbol &&
+      bar.final &&
+      Date.parse(bar.eventAt) === Date.parse(obs.snapshot.manifest.rangeEndAt) - 60_000,
   )!
   const tradePolicy = tradeAnchoredEntryPolicyForProtocol(obs.protocol)
   return Result.getOrThrow(
@@ -268,9 +280,7 @@ describe('V60 unified sizing, collateral economics, and preselection fusion', ()
           }),
         ),
       ).toBe(true)
-      expect(fundLeg(obs, order, exactBpCap, 180, 100.0)?.conservativeEconomics?.quantityAtoms).toBe(
-        econ.quantityAtoms,
-      )
+      expect(fundLeg(obs, order, exactBpCap, 180, 100.0)?.conservativeEconomics?.quantityAtoms).toBe(econ.quantityAtoms)
       expect(fundLeg(obs, order, minusOneBpCap, 180, 100.0)?.conservativeEconomics?.quantityAtoms).toBe(
         (shares - 1n) * quantityScale,
       )
@@ -378,7 +388,9 @@ describe('V60 unified sizing, collateral economics, and preselection fusion', ()
       ...obs,
       snapshot: {
         ...obs.snapshot,
-        trades: obs.snapshot.trades.map((t) => (t.symbol === 'NVDA' ? { ...t, eventAt: staleIso, ingestedAt: staleIso } : t)),
+        trades: obs.snapshot.trades.map((t) =>
+          t.symbol === 'NVDA' ? { ...t, eventAt: staleIso, ingestedAt: staleIso } : t,
+        ),
         latestQuotes: {
           ...obs.snapshot.latestQuotes,
           NVDA: { ...obs.snapshot.latestQuotes['NVDA']!, bidPrice: 99.8, askPrice: 100.2 },
@@ -515,7 +527,9 @@ describe('V60 unified sizing, collateral economics, and preselection fusion', ()
       ],
     })
     expect(entryCapacity(breached.owned.verified, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS })).toBeNull()
-    const expiresAt = new Date(Date.parse(breached.observation.payload.observedAt) + breached.protocol.inferenceValidityMs).toISOString()
+    const expiresAt = new Date(
+      Date.parse(breached.observation.payload.observedAt) + breached.protocol.inferenceValidityMs,
+    ).toISOString()
     const prepared = Result.getOrThrow(
       prepareJevTradingSignalBatch(breached.owned, expiresAt, JevBatchPlanVersion.V8, {
         featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,

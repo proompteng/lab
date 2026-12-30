@@ -637,8 +637,7 @@ const sizeAndValidateV60XenonEntry = (input: {
         !equityShortIsEligible(observation.equityShortEligibility?.[symbol], account.accountId, symbol, observedAt)
       )
         return null
-      const resolvedDisplayedBidQuantityAtoms =
-        displayedBidQuantityAtoms ?? (yield* quantityFromNumber(quote.bidSize))
+      const resolvedDisplayedBidQuantityAtoms = displayedBidQuantityAtoms ?? (yield* quantityFromNumber(quote.bidSize))
       shortLiquidityGateDecision = yield* Result.try({
         try: () =>
           evaluateShortLiquidityGateV2(
@@ -786,7 +785,9 @@ export const canFundV60ObservedOrder = (input: {
       conservativeStopLossMicros <= perOrderRiskBudgetMicros
     )
   }).pipe(
-    Result.mapError((cause) => new JevContractError({ message: 'Could not evaluate V60 observed order funding', cause })),
+    Result.mapError(
+      (cause) => new JevContractError({ message: 'Could not evaluate V60 observed order funding', cause }),
+    ),
   )
 
 /** Bayn's PAPER bracket requires a take-profit leg even for time-based Xenon exits. */
