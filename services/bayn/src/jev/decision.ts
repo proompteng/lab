@@ -61,10 +61,10 @@ import {
   reproducePreparedJevTradingSignalBatchEvidence,
   reproduceJevTradingSignalBatchEvidence,
   resolveXenonV59LiveSignalOptions,
-  signalPriceMicros,
   type JevTradingSignalOptions,
   type PreparedJevBatch,
 } from './trading-signals'
+import { signalPriceMicros } from './signal-window'
 import { JevCandidatePlanStatus, JevEntryExclusion } from './batch'
 import type { EquityShortEligibility } from '../execution/equity-short'
 import type { XenonHistory } from './xenon-history'

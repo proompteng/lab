@@ -25,6 +25,7 @@ import { isLongEntryProposal, type NativeEntryProposal } from './native-entry-pr
 import { makeNativeEntryJudgmentRequest } from './short-entry-questions'
 import {
   compositeEntryContext,
+  matchesEntryObservation,
   prepareEntryInferenceInput,
   type EntryInferenceInput,
   type EntryInferenceMaterial,
@@ -171,6 +172,7 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
       started === undefined ||
       windowEnd === undefined ||
       ![observed, expires, started, windowEnd].every(Number.isSafeInteger) ||
+      !matchesEntryObservation(prepared.input, claim.observedAt) ||
       started < observed ||
       started >= expires ||
       windowEnd > observed ||

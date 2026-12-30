@@ -45,7 +45,7 @@ export interface CycleRunContext<R = never> {
   >
   /** Strategy eligibility and durable consumption bound admission; source arrival is verified by the later decision. */
   readonly nextEntryWindowReadiness: (
-    cycleId: string,
+    cycleId: string | undefined,
     context: EntryWindowContext,
   ) => Effect.Effect<Option.Option<EntryWindowReadiness>, CycleDecisionBuildError, R>
   readonly buildDecision: (
@@ -70,6 +70,7 @@ export type CycleRunResult =
       readonly outcome: 'WINDOW_CLOSED'
       readonly observedAt: string
       readonly closedEntryWindow?: ClosedEntryWindow
+      readonly readiness?: EntryWindowReadiness
     }
   | {
       readonly outcome: 'ALREADY_ACQUIRED'

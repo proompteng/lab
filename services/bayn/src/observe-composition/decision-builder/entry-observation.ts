@@ -14,8 +14,10 @@ import {
 } from '../../execution-session'
 import { readBaynFeatureFlagsSnapshot } from '../../feature-flags/service'
 import { rollingEntryRejection } from '../../jev/rolling-entry-confirmation'
-import { jevSignalDueAtMs, jevSignalIntervalMs } from '../../jev/observation-query'
+import { jevSignalDueAtMs, jevSignalIntervalMs, jevSignalWindowEndMs } from '../../jev/observation-query'
+import { isV60PaperXenonProtocol } from '../../jev/xenon-rolling-flags'
 import { hasPostStopCooldownProtocol, isXenonProtocol } from '../../jev/protocol-features'
+import { nextXenonEntryWindowDueAtMs } from '../../jev/xenon-window'
 import { decodeJevPortfolio, JevPurpose, type JevPortfolio } from '../../jev/portfolio'
 import {
   defaultSessionReentryPolicy,
@@ -38,7 +40,7 @@ import {
 } from '../../jev/runtime'
 import type { IntradaySnapshotQuery } from '../../market-data/intraday/model'
 import { isIntradaySnapshotPending } from '../../market-data/intraday/pending'
-import { continuousMarketHours, type MarketHours } from '../../market-hours'
+import { continuousMarketHours, isContinuousMarket, regularEquitySessions, type MarketHours } from '../../market-hours'
 import type { ReconciliationPassResult } from '../../reconciler'
 import { accountEntryProtectionReasons, entryQuoteExpiresAtMillis, type Policy } from '../../risk'
 import { reconciledStateHash } from '../../reconciliation/broker-model'
@@ -500,13 +502,24 @@ export const compileObserveStrategyDecision = <R>(
     const hasCoHeldPositions =
       supportsConcurrentDisjointPositions(input.strategy) &&
       portfolio.brokerState.positions.some((position) => BigInt(position.quantityAtoms) !== 0n)
+    const nextMinuteDueMs = jevSignalDueAtMs(Date.parse(query.rangeEndAt) + jevSignalIntervalMs, protocol)
     const nextWindowDueMs = isIntradayAlphaRuntime(input.strategy)
       ? undefined
-      : jevSignalDueAtMs(Date.parse(query.rangeEndAt) + jevSignalIntervalMs, protocol)
+      : isXenonProtocol(protocol) && !isContinuousMarket(executionSession.calendar)
+        ? (() => {
+            const regularSession = regularEquitySessions(executionSession.calendar).find(
+              (entry) => entry.date === input.cycle.identity.executionSessionDate,
+            )
+            if (regularSession === undefined) return nextMinuteDueMs
+            const nextDue = nextXenonEntryWindowDueAtMs(regularSession, protocol, nextMinuteDueMs)
+            const closeCutoffMs = Date.parse(regularSession.closeAt) - protocol.entryCutoffMinutesBeforeClose * 60_000
+            return nextDue !== null && nextDue < closeCutoffMs ? nextDue : null
+          })()
+        : nextMinuteDueMs
     const leaseCoversNextWindow =
       !isXenonProtocol(protocol) ||
-      nextWindowDueMs === undefined ||
-      nextWindowDueMs + protocol.inferenceValidityMs <= admissionExpiresAt
+      (nextWindowDueMs !== null &&
+        (nextWindowDueMs === undefined || nextWindowDueMs + protocol.inferenceValidityMs <= admissionExpiresAt))
     // The observation is durable. An empty concurrent attempt can expire without settling another cycle's protection.
     // A flat Xenon attempt whose lease cannot cover the next signal window finalizes as NO_TRADE instead of
     // blocking the next completed-bar boundary until unused-entry expiry.
@@ -519,12 +532,23 @@ export const compileObserveStrategyDecision = <R>(
       // Only gate market wakes on NoEligibleCandidate when this lease cannot cover the next
       // signal window's inference interval; executionAdvanceDeadline already schedules the
       // Expiry timer at admissionExpiresAt, so no eligible signal can be missed.
+      const decidedAtMs = Date.parse(decision.decidedAt)
       const availableAt =
-        nextWindowDueMs !== undefined &&
-        nextWindowDueMs + protocol.inferenceValidityMs > admissionExpiresAt &&
-        admissionExpiresAt > Date.parse(decision.decidedAt)
-          ? utcInstantFromEpochMillis(admissionExpiresAt)
-          : undefined
+        nextWindowDueMs === null
+          ? admissionExpiresAt > decidedAtMs
+            ? utcInstantFromEpochMillis(admissionExpiresAt)
+            : undefined
+          : nextWindowDueMs !== undefined &&
+              nextWindowDueMs + protocol.inferenceValidityMs > admissionExpiresAt &&
+              admissionExpiresAt > decidedAtMs
+            ? utcInstantFromEpochMillis(admissionExpiresAt)
+            : isXenonProtocol(protocol) &&
+                !hasCoHeldPositions &&
+                nextWindowDueMs !== undefined &&
+                nextWindowDueMs > decidedAtMs &&
+                nextWindowDueMs < admissionExpiresAt
+              ? utcInstantFromEpochMillis(nextWindowDueMs)
+              : undefined
       return yield* new JevAwaitingEvidence({
         message: 'Jev entry remains armed for a qualifying fresh signal',
         readiness: DecisionReadinessReason.NoEligibleCandidate,
@@ -618,6 +642,11 @@ export const compileObserveStrategyDecision = <R>(
       requireEntryTurnoverCapacity(input, { reconciliation, evaluatedAt: pricingAt }, requiredAuthority),
     )
     const sourceExpiresAt = protectedEntryExpiresAtMs(decision)
+    const snapshotRangeEndMs = Date.parse(snapshot.manifest.rangeEndAt)
+    const signalWindowRolledAt = (at: number) =>
+      isV60PaperXenonProtocol(protocol) &&
+      decision.selectedSymbols.length > 0 &&
+      jevSignalWindowEndMs(at, protocol) > snapshotRangeEndMs
     const brokerHeadroomExhaustedAt = (at: number) =>
       pricingReconciliation?.freshUntil !== undefined &&
       at + protocol.maximumQuoteAgeMs >= pricingReconciliation.freshUntil
@@ -633,6 +662,12 @@ export const compileObserveStrategyDecision = <R>(
           !brokerHeadroomExhaustedAt(Date.parse(pricingAt))
             ? DecisionReadinessReason.InferenceExpired
             : DecisionReadinessReason.InferenceUnavailable,
+      })
+    if (signalWindowRolledAt(Date.parse(pricingAt)))
+      return yield* new JevAwaitingEvidence({
+        message:
+          'Jev decision snapshot crossed into the next completed signal minute before execution pricing completed',
+        readiness: DecisionReadinessReason.InferenceExpired,
       })
     if (reentryGateActive && decision.selectedSymbols.length > 0) {
       const refreshedHasFilledOrders = hasPositiveFilledBrokerOrders(reconciliation.brokerState.orders)
@@ -716,6 +751,12 @@ export const compileObserveStrategyDecision = <R>(
           !brokerHeadroomExhaustedAt(Date.parse(evaluatedAt))
             ? DecisionReadinessReason.InferenceExpired
             : DecisionReadinessReason.InferenceUnavailable,
+      })
+    if (signalWindowRolledAt(Date.parse(evaluatedAt)))
+      return yield* new JevAwaitingEvidence({
+        message:
+          'Jev decision snapshot crossed into the next completed signal minute before execution pricing completed',
+        readiness: DecisionReadinessReason.InferenceExpired,
       })
     const compiled = yield* Effect.fromResult(compileJevEntry(decision, snapshot, pricingSnapshot, { featureFlags }))
     if (pricingQuery !== undefined) {
