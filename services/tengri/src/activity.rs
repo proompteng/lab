@@ -20,24 +20,9 @@ pub const LAST_ACTIVITY_ANNOTATION: &str = "runtime.proompteng.ai/last-activity-
 pub(crate) const CONTROL_ADMISSION_ANNOTATION: &str = "runtime.proompteng.ai/control-admitted-at";
 pub const RESUME_STARTED_AT_ANNOTATION: &str = "runtime.proompteng.ai/resume-started-at";
 pub const ACTIVE_RUN_ANNOTATION: &str = "runtime.proompteng.ai/active-run";
-// Previous controllers reused the run-pin annotation for an idle stop. A
-// rolling upgrade must discard only that marker, never an actual set of runs.
-pub fn legacy_idle_marker(microvm: &MicroVM) -> bool {
-    microvm
-        .metadata
-        .annotations
-        .as_ref()
-        .and_then(|a| a.get(ACTIVE_RUN_ANNOTATION))
-        .is_some_and(|value| value.starts_with("idle-sleep/"))
-}
 
 pub fn has_active_run_pin(microvm: &MicroVM) -> bool {
-    microvm
-        .metadata
-        .annotations
-        .as_ref()
-        .and_then(|a| a.get(ACTIVE_RUN_ANNOTATION))
-        .is_some_and(|_| !legacy_idle_marker(microvm))
+    microvm.annotations().contains_key(ACTIVE_RUN_ANNOTATION)
 }
 
 pub fn current_ready_at(microvm: &MicroVM) -> Option<&str> {
@@ -101,7 +86,8 @@ impl ActivityTracker {
             lock
         };
         let _admission = admission.lock().await;
-        let agents: Api<MicroVM> = Api::namespaced(self.client.clone(), &self.namespace);
+        let agents: Api<crate::guest::GuestRuntime> =
+            Api::namespaced(self.client.clone(), &self.namespace);
         let retry_deadline = tokio::time::Instant::now() + CONTROL_ADMISSION_RETRY_BUDGET;
         let mut backoff_ms = 10;
         loop {
@@ -112,7 +98,6 @@ impl ActivityTracker {
                 || agent.spec.runtime_epoch != claim.runtime_epoch
                 || agent.metadata.deletion_timestamp.is_some()
                 || agent.spec.desired_state != crate::crd::MicroVMDesiredState::Running
-                || legacy_idle_marker(&agent)
             {
                 return Err(tonic::Status::failed_precondition(
                     "workspace is not available",
@@ -131,7 +116,7 @@ impl ActivityTracker {
             patch["metadata"]["uid"] = json!(claim.microvm_uid);
             patch["metadata"]["resourceVersion"] = json!(version);
             match agents
-                .patch(
+                .patch_metadata(
                     &claim.microvm_id,
                     &PatchParams::default(),
                     &Patch::Merge(patch),
@@ -343,7 +328,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn observer_admission_preserves_user_activity_and_excludes_legacy_transitions() {
+    async fn observer_admission_preserves_user_activity_and_rejects_a_paused_runtime() {
         let now = Utc::now();
         let mut agent = test_microvm(now);
         agent.metadata.uid = Some("11111111-1111-4111-8111-111111111111".into());
@@ -414,16 +399,7 @@ mod tests {
                 .contains_key(LAST_ACTIVITY_ANNOTATION),
             "user work records activity"
         );
-        state
-            .lock()
-            .unwrap()
-            .metadata
-            .annotations
-            .get_or_insert_default()
-            .insert(
-                ACTIVE_RUN_ANNOTATION.into(),
-                format!("idle-sleep/{}", claim.runtime_epoch),
-            );
+        state.lock().unwrap().spec.desired_state = MicroVMDesiredState::Sleeping;
         assert_eq!(
             tracker
                 .admit_control(&claim, ControlActivity::Observation)
@@ -624,7 +600,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn record_stream_activity_coalesces_only_on_success_and_fails_closed_during_migration() {
+    async fn record_stream_activity_coalesces_only_on_success_and_rejects_a_replaced_runtime() {
         let now = Utc::now();
         let mut agent = test_microvm(now);
         agent.metadata.uid = Some("11111111-1111-4111-8111-111111111111".into());
@@ -710,12 +686,8 @@ mod tests {
             .unwrap();
         assert_eq!(state.lock().unwrap().3, patches_after_success);
 
-        // While an old transition is still recorded, activity fails closed.
         last_confirmed = Some(Instant::now() - STREAM_ACTIVITY_INTERVAL);
-        state.lock().unwrap().0.annotations_mut().insert(
-            ACTIVE_RUN_ANNOTATION.into(),
-            format!("idle-sleep/{}", claim.runtime_epoch),
-        );
+        state.lock().unwrap().0.spec.runtime_epoch = uuid::Uuid::new_v4().to_string();
         assert_eq!(
             tracker
                 .record_stream_activity(&claim, &mut last_confirmed)
