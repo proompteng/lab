@@ -58,6 +58,7 @@ def test_causality_invariance_passes_on_synthetic_sessions() -> None:
     sessions = _build_synthetic_sessions(num_days=10)
     res = study.verify_causality_invariance(sessions)
     assert res["ok"] is True
+    assert res["cutoffs"]["5"]["targetDatePrefixEntries"] > 0
     assert res["cutoffs"]["60"]["matched"] is True
     assert res["cutoffs"]["150"]["matched"] is True
 
@@ -120,3 +121,247 @@ def test_double_run_byte_identical_json(tmp_path: Path) -> None:
     out = tmp_path / "metrics.json"
     out.write_text(s0, encoding="utf-8")
     assert out.read_text(encoding="utf-8") == s1
+
+
+def _one_decision(monkeypatch, *, side="LONG", qty_usd=10_000):
+    symbol = "QQQ"
+
+    def order(_self, minute, _market):
+        if minute != 1:
+            return []
+        return [xur.XenonPlannedEnterOrder(symbol, side, qty_usd, 98.5 if side == "LONG" else 101.5, 119, "F1_DIR_ETF")]
+
+    monkeypatch.setattr(xur.XenonIntradayCorePlanner, "on_bar", order)
+    date = "2026-12-24"
+    session = xur.XenonSessionData(
+        date=date, total_minutes=210, bars_by_sym={symbol: {i: _make_bar(100) for i in range(210)}}
+    )
+    start = study.rxe._session_open_utc_ms(date)
+
+    def book(sec, bid=99.99, ask=100, size=500):
+        return study.HftQuoteBucket5s(
+            symbol,
+            start + sec * 1000,
+            round(bid * 1e6),
+            round(ask * 1e6),
+            size,
+            size,
+            1.0,
+            0,
+            first_bid_micros=50_000_000,
+            first_ask_micros=150_000_000,
+        )
+
+    # The only venue evidence is the last completed bucket before each sample.
+    q = {
+        x.bucket_start_ms: x
+        for x in [book(115), book(135), book(7245, 100.5, 100.51), book(205 * 60 + 15, 100.79, 100.80)]
+    }
+    trades = {
+        start + ms: study.HftTradeBucket5s(
+            symbol, start + ms, 100_000_000, 100_000_000, 100_000_000, 100_000_000, 1, 1, 0
+        )
+        for ms in range(0, 210 * 60_000, 5000)
+    }
+
+    def replay():
+        return study.simulate_conversion_arm(
+            [session], study.ARMS[3], panel_name="BOOK", q_panels={(symbol, date): q}, t_panels={(symbol, date): trades}
+        )
+
+    return session, start, q, replay, book, trades
+
+
+def test_quotes_use_both_touch_prices_and_do_not_substitute_bar_exits(monkeypatch):
+    session, start, q, replay, book, _ = _one_decision(monkeypatch)
+    result = replay()
+    assert result.hft_fills == len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.extended and trade.entry_price == 100 and trade.exit_price == 100.79
+    assert trade.exit_minute == 205 and trade.shares == 100
+    flat_key = start + (205 * 60 + 15) * 1000
+    q.pop(flat_key)
+    missing = replay()
+    assert missing.hft_fills == 1 and missing.trades == ()
+    assert missing.coverage["EXIT_QUOTE_MISSING"] == 1
+    row = study.summarize_replay(missing, result)
+    assert row["costs"] == {}
+    assert row["pairedDeltaAt3bp"] is None
+    assert row["unresolvedDates"] == [session.date]
+    report = study.render_markdown_report(
+        {"schemaVersion": study.SCHEMA_VERSION, "equityUsd": 100000, "panels": {"CHRON_HFT_5S_2026": [row]}}
+    )
+    assert "| 0 / 1 | 1 | 0 | n/a |" in report
+    q[flat_key] = book(205 * 60 + 15, 100.79, 100.80, size=99)
+    assert replay().coverage["EXIT_DEPTH"] == 1
+    q[flat_key] = book(205 * 60 + 15, 100.79, 100.80, size=100)
+    # Missing a stop-monitoring bar invalidates the path even with a later exit quote.
+    session.bars_by_sym["QQQ"].pop(90)
+    assert replay().coverage["MONITORING_GAP"] == 1
+    assert not replay().trades
+
+
+def test_quote_window_is_strict_and_quantity_cannot_use_a_favorable_fill(monkeypatch):
+    _, start, q, replay, book, _ = _one_decision(monkeypatch)
+    q[start + 135000] = book(135, 99.0, 99.01, 99)
+    small = replay()
+    assert small.hft_fills == 0 and small.coverage["ENTRY_DEPTH"] >= 1
+    q[start + 135000] = book(135, 99.0, 99.01, 300)
+    assert replay().trades[0].shares == 100
+    q[start + 115000] = book(115, 102, 99)
+    assert not replay().trades
+    q.pop(start + 115000)
+    q[start + 120000] = book(120)
+    assert not replay().trades
+    q[start + 115000] = book(115)
+    q.pop(start + 135000)
+    q[start + 140000] = book(140)
+    assert not replay().trades
+
+
+def test_failed_hold_condition_exits_on_ask_without_reading_the_later_close(monkeypatch):
+    session, start, q, replay, book, _ = _one_decision(monkeypatch, side="SHORT")
+    q[start + 7245000] = book(7245, 99.98, 100.03)
+    q[start + 7265000] = book(7265, 100.03, 100.04)
+    results = replay()
+    trade = results.trades[0]
+    assert not trade.extended and trade.exit_price == 100.04 and trade.exit_minute == 121
+    assert trade.gross_pnl_usd < 0 and trade.entry_price == 99.99
+    session.bars_by_sym["QQQ"][121] = _make_bar(80)
+    assert replay().trades == results.trades
+
+
+def test_missing_quotes_never_relabel_a_panel_as_bar_only(monkeypatch):
+    session, _, _, _, _, _ = _one_decision(monkeypatch)
+    import pytest
+
+    with pytest.raises(ValueError):
+        study.simulate_conversion_arm([session], study.ARMS[0], panel_name="BOOK", q_panels={})
+    with pytest.raises(ValueError):
+        study.simulate_conversion_arm([session, session], study.ARMS[0], panel_name="DUPLICATE")
+    with pytest.raises(ValueError):
+        study.simulate_conversion_arm([session], study.ARMS[0], panel_name="RISK", equity_usd=float("nan"))
+
+
+def test_hold_check_is_decided_before_the_exit_bar(monkeypatch):
+    session, _, _, _, _, _ = _one_decision(monkeypatch)
+    bars = session.bars_by_sym["QQQ"]
+    bars[119] = _make_bar(99.90)
+    bars[120] = _make_bar(105)
+    res = study.simulate_conversion_arm([session], study.ARMS[3], panel_name="TIME")
+    assert res.trades[0].exit_minute == 120
+    assert res.trades[0].exit_reason == "TIME"
+    assert not res.trades[0].extended
+    bars[120] = _make_bar(100, high=103, low=90)
+    assert study.simulate_conversion_arm([session], study.ARMS[3], panel_name="TIME").trades[0].exit_price == 100
+
+
+def test_shortened_session_preserves_rolling_windows_at_the_real_minutes(monkeypatch):
+    sessions = _build_synthetic_sessions(num_days=1, total_minutes=210)
+    actual = []
+
+    def flat(_self, m, inp):
+        if inp.c150 is not None:
+            actual.append(m)
+        return []
+
+    monkeypatch.setattr(xur.XenonIntradayCorePlanner, "on_bar", flat)
+    study.simulate_conversion_arm(sessions, study.ARMS[0], panel_name="HALF")
+    assert actual == list(range(45, 175, 15))
+
+
+def test_unfilled_opening_basket_flattens_the_isolated_leg(monkeypatch):
+    sessions = _build_synthetic_sessions(num_days=1, total_minutes=210)
+
+    def orders(_self, m, _inp):
+        return (
+            [
+                xur.XenonPlannedEnterOrder("QQQ", "LONG", 12000, 88.5, 119, "F1_DIR_ETF"),
+                xur.XenonPlannedEnterOrder("NVDA", "LONG", 100, 88.5, 119, "F1_DIR_SEMI"),
+            ]
+            if m == 1
+            else []
+        )
+
+    monkeypatch.setattr(xur.XenonIntradayCorePlanner, "on_bar", orders)
+    result = study.simulate_conversion_arm(sessions, study.ARMS[3], panel_name="ISOLATED")
+    assert [(t.symbol, t.exit_reason, t.exit_minute) for t in result.trades] == [("QQQ", "UNMATCHED_OPENING", 5)]
+
+
+def test_rolling_grace_requires_the_original_direction_at_the_prior_close(monkeypatch):
+    sessions = _build_synthetic_sessions(num_days=1, total_minutes=210)
+
+    def orders(_self, m, _inp):
+        return (
+            [
+                xur.XenonPlannedEnterOrder("QQQ", "LONG", 12000, 88.5, 149, "P2_MID_ETF"),
+                xur.XenonPlannedEnterOrder("NVDA", "LONG", 12000, 88.5, 149, "P2_MID_SEMI"),
+            ]
+            if m == 45
+            else []
+        )
+
+    monkeypatch.setattr(xur.XenonIntradayCorePlanner, "on_bar", orders)
+    data = sessions[0].bars_by_sym["NVDA"]
+    data[15] = _make_bar(90)
+    data[45] = _make_bar(90.25)
+    data[46] = _make_bar(89.99)
+    data[47] = _make_bar(89.99)
+    x = study.simulate_conversion_arm(sessions, study.ARMS[0], panel_name="GRACE")
+    assert [t.symbol for t in x.trades] == ["QQQ"]
+    assert x.coverage["REVERSED_SIGNAL"] == 2
+    data[46] = _make_bar(90.027)
+    y = study.simulate_conversion_arm(sessions, study.ARMS[0], panel_name="GRACE")
+    assert any(item.symbol == "NVDA" and item.minute == 47 for item in y.entries)
+
+
+def test_verified_archives_are_required_before_any_scoring(monkeypatch, tmp_path):
+    import pytest
+
+    def deny(*_args):
+        raise ValueError("invalid tape")
+
+    monkeypatch.setattr(study.rxe, "verify_vaults", deny)
+    with pytest.raises(ValueError, match="invalid tape"):
+        study.main(
+            [
+                "--out-json",
+                str(tmp_path / "report.json"),
+                "--out-md",
+                str(tmp_path / "report.md"),
+                "--bundle-dir",
+                str(tmp_path),
+            ]
+        )
+    assert not (tmp_path / "report.json").exists()
+
+
+def test_stop_price_needs_the_following_completed_bucket_and_depth(monkeypatch):
+    session, start, q, _, book, ticks = _one_decision(monkeypatch)
+
+    def run():
+        key = ("QQQ", session.date)
+        return study.simulate_conversion_arm(
+            [session], study.ARMS[3], panel_name="STOP", q_panels={key: q}, t_panels={key: ticks}
+        )
+
+    # The entry sample is 140s. A print from 135s must not close this order.
+    for tick in (135, 175):
+        t = start + tick * 1000
+        ticks[t] = study.HftTradeBucket5s("QQQ", t, 100_000_000, 100_000_000, 98_400_000, 98_450_000, 100, 0, 100)
+    q[start + 175000] = book(175, 98.70, 98.72)
+    unknown = run()
+    assert not unknown.trades and unknown.coverage["STOP_QUOTE_MISSING"] == 1
+    q[start + 180000] = book(180, 98.40, 98.42, 99)
+    assert run().coverage["STOP_DEPTH"] == 1
+    q[start + 180000] = book(180, 98.28, 98.30, 100)
+    assert run().coverage["STOP_LIMIT_GAP"] == 1
+    q[start + 180000] = book(180, 98.40, 98.42, 100)
+    result = run()
+    assert [(t.exit_reason, t.exit_minute, t.exit_price) for t in result.trades] == [("STOP", 3, 98.40)]
+
+
+def test_fixed_pair_charges_round_each_type_to_cents():
+    assert study._fee_scenario(100, 100) == 0.24
+    assert study._fee_scenario(100, 105) == 0.25
+    assert study._fee_scenario(1, 100) == 0.03
