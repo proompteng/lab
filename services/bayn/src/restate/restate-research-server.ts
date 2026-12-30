@@ -27,12 +27,16 @@ import { validateResearchApprovalKey } from '../research-inference/approval'
 import { hashResearch, ResearchError, ResearchPolicySchema } from '../research-inference/contract'
 import { makeResearchRunner } from '../research-inference/runner'
 import { makeResearchStore } from '../research-inference/store'
-import { makeConfiguredTelemetryRuntimeLayer, telemetryRuntimeConfig } from '../telemetry'
+import { decodeOtlpMetricsEndpoint, makeConfiguredTelemetryRuntimeLayer, telemetryRuntimeConfig } from '../telemetry'
 import { acquireRestateHttp2Server } from './restate-http2-server'
 import { decodeRestateRequestIdentityKeys } from './restate-identity'
 import { bootstrapJevRehearsal, makeBaynJevRehearsal } from './restate-jev-rehearsal'
 import { makeBaynResearchRun } from './restate-research-run'
-import { acquireRestateTelemetry, currentOpenTelemetryParentSpan } from './restate-telemetry'
+import {
+  acquireRestateTelemetry,
+  createRestateLoggerTransport,
+  currentOpenTelemetryParentSpan,
+} from './restate-telemetry'
 
 export const researchServerConfig = Config.all({
   port: Config.Port('PORT').pipe(Config.withDefault(9080)),
@@ -174,19 +178,30 @@ export const researchServerProgram = Effect.gen(function* () {
       telemetry.hooks,
     )
     yield* acquireRestateHttp2Server(
-      createServer(restate.createEndpointHandler({ services: [workflow, rehearsal], identityKeys: [...identityKeys] })),
+      createServer(
+        restate.createEndpointHandler({
+          services: [workflow, rehearsal],
+          identityKeys: [...identityKeys],
+          logger: createRestateLoggerTransport('bayn-research'),
+        }),
+      ),
       config.port,
     )
     if (probe !== null)
       yield* bootstrapJevRehearsal(config.ingressOrigin, config.sourceRevision).pipe(Effect.forkScoped)
     return yield* Effect.never
   })
+  const configuredMetrics = decodeOtlpMetricsEndpoint(telemetryConfig.metricsEndpoint)
+  const metricsUrl =
+    configuredMetrics._tag === 'Configured'
+      ? configuredMetrics.url
+      : 'http://observability-mimir-gateway.observability.svc.cluster.local/otlp/v1/metrics'
   return yield* serve.pipe(
     // @effect-diagnostics-next-line strictEffectProvide:off -- isolated server owns its HTTP and database resource scopes
     Effect.provide(
       Layer.mergeAll(
         OtlpMetrics.layer({
-          url: 'http://observability-mimir-gateway.observability.svc.cluster.local/otlp/v1/metrics',
+          url: metricsUrl,
           resource: {
             serviceName: 'bayn-research',
             serviceVersion: config.sourceRevision,

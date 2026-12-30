@@ -11,9 +11,17 @@ import { initializeErrorTracking, reportTerminalFailure } from '@/src/error-trac
 import { acquireRestateHttp2Server } from '@/src/restate/restate-http2-server'
 import { decodeRestateRequestIdentityKeys } from '@/src/restate/restate-identity'
 import { InternalHttpOriginSchema } from '@/src/restate/restate-invocation-client'
-import { acquireRestateTelemetry, currentOpenTelemetryParentSpan } from '@/src/restate/restate-telemetry'
+import {
+  acquireRestateTelemetry,
+  createRestateLoggerTransport,
+  currentOpenTelemetryParentSpan,
+} from '@/src/restate/restate-telemetry'
 import { GitSourceRevisionSchema, NonNegativeIntegerSchema, UtcSourceTimestampSchema } from '@/src/schemas'
-import { makeConfiguredTelemetryRuntimeLayer, telemetryRuntimeConfig } from '@/src/telemetry'
+import {
+  makeConfiguredMetricsRuntimeLayer,
+  makeConfiguredTelemetryRuntimeLayer,
+  telemetryRuntimeConfig,
+} from '@/src/telemetry'
 
 import { dailyScorecard } from './paper-results'
 import {
@@ -172,7 +180,13 @@ export const dailySleevesServerProgram = Effect.gen(function* () {
   const runtime = makeLiveDailySleevesRuntime(config.sourceRevision)
   const dailySleeves = makeBaynDailySleeves(runtime, telemetry.hooks)
   yield* acquireRestateHttp2Server(
-    createServer(restate.createEndpointHandler({ services: [dailySleeves], identityKeys: [...identityKeys] })),
+    createServer(
+      restate.createEndpointHandler({
+        services: [dailySleeves],
+        identityKeys: [...identityKeys],
+        logger: createRestateLoggerTransport('bayn-daily-scorecard'),
+      }),
+    ),
     config.port,
   )
   yield* bootstrapSchedule(config.ingressOrigin, config.sourceRevision).pipe(Effect.forkScoped)
@@ -183,7 +197,12 @@ if (import.meta.main) {
   initializeErrorTracking('bayn-daily-scorecard')
   NodeRuntime.runMain(
     Layer.effectDiscard(dailySleevesServerProgram).pipe(
-      Layer.provide(makeConfiguredTelemetryRuntimeLayer('bayn-daily-scorecard')),
+      Layer.provide(
+        Layer.mergeAll(
+          makeConfiguredTelemetryRuntimeLayer('bayn-daily-scorecard'),
+          makeConfiguredMetricsRuntimeLayer('bayn-daily-scorecard'),
+        ),
+      ),
       Layer.launch,
       reportTerminalFailure('bayn-daily-scorecard'),
     ),
