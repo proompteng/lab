@@ -4,6 +4,7 @@ import { Effect, Layer, Logger, Option, Redacted, Result, Schema, Clock } from '
 import { HttpClient, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
 
+import { canonicalHashV1Result } from '../../hash'
 import { BrokerRead, MarketCalendarObservationSchema } from '../../broker/alpaca/model'
 import { BrokerEnvironment } from '../../broker/identity'
 import type { FeatureFlagsRuntimeConfig } from '../../config/model'
@@ -35,7 +36,13 @@ import { JevInferenceWorkStore } from '../../jev/inference-work'
 import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } from '../../jev/native.test-support'
 import { restoreJevObservation } from '../../jev/observation'
 import { JevPurpose } from '../../jev/portfolio'
-import { candidateJevProtocolV59Document, candidateJevProtocolV60Document, type JevProtocol } from '../../jev/protocol'
+import {
+  candidateJevProtocolV59Document,
+  candidateJevProtocolV60Document,
+  candidateJevProtocolV60OrderFlowDocument,
+  v60OrderFlowEquityPolicyHash,
+  type JevProtocol,
+} from '../../jev/protocol'
 import { jevPricingQuery } from '../../jev/runtime'
 import { makeV59Response, v59SessionFixture } from '../../jev/v59-xenon-cutover.test-support'
 import type { V59XenonJevRequest } from '../../jev/v59-xenon-jev-questions'
@@ -168,7 +175,10 @@ const makeControlledFliptTransport = (
 }
 
 const makeAdmissionFixture = (
-  protocolDocument: typeof candidateJevProtocolV59Document | typeof candidateJevProtocolV60Document,
+  protocolDocument:
+    | typeof candidateJevProtocolV59Document
+    | typeof candidateJevProtocolV60Document
+    | typeof candidateJevProtocolV60OrderFlowDocument,
   options?: { readonly equityMicros?: string; readonly buyingPowerMicros?: string },
 ) => {
   const minute = 1
@@ -1050,5 +1060,85 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
       }
       verifyColdReplay(run.document, fixture.protocol)
     }
+  })
+
+  test('two existing flags drive v60 order-flow end-to-end with V8 risk policy while v59 stays read-only on V7', async () => {
+    const flowFixture = makeAdmissionFixture(candidateJevProtocolV60OrderFlowDocument)
+    const flowPolicy = Result.getOrThrow(
+      strategyExecutionRiskPolicy(flowFixture.accountId, flowFixture.strategy, BrokerEnvironment.Sandbox),
+    )
+    expect(flowPolicy.schemaVersion).toBe('bayn.execution-risk-policy.v8')
+    const v7Hash = Result.getOrThrow(
+      canonicalHashV1Result(
+        Result.getOrThrow(makeV7PaperExecutionRiskPolicy(flowFixture.accountId, flowFixture.protocol.candidateSymbols)),
+      ),
+    )
+    expect(
+      Result.isFailure(
+        strategyExecutionRiskPolicy(flowFixture.accountId, flowFixture.strategy, BrokerEnvironment.Sandbox, v7Hash),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(strategyExecutionRiskPolicy(flowFixture.accountId, flowFixture.strategy, BrokerEnvironment.Live)),
+    ).toBe(true)
+
+    const offRun = Result.getOrThrow(
+      await runAdmissionPipeline({
+        fixture: flowFixture,
+        policy: flowPolicy,
+        featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, makeControlledFliptTransport(false, false).transport),
+      }),
+    )
+    const baselineShares = plannedShares(offRun.document)
+    const onFlipt = makeControlledFliptTransport(true, true)
+    const onRun = Result.getOrThrow(
+      await runAdmissionPipeline({
+        fixture: flowFixture,
+        policy: flowPolicy,
+        featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, onFlipt.transport),
+      }),
+    )
+    expect(onFlipt.calls).toHaveLength(2)
+    expect(onRun.compiled.featureFlags).toEqual({
+      xenonTripleRisk: true,
+      xenonObservedRanking: true,
+    })
+    expect(plannedShares(onRun.document)).toBeGreaterThan(baselineShares)
+    expect(onRun.document.riskPolicy.schemaVersion).toBe('bayn.execution-risk-policy.v8')
+    if (onRun.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
+      expect(onRun.document.strategyDecision.featureFlags).toEqual({
+        schemaVersion: entryFeatureFlagsVersion,
+        xenonTripleRisk: true,
+        xenonObservedRanking: true,
+      })
+      const obsProtocol = onRun.document.strategyDecision.evidence.observation.protocol
+      expect(obsProtocol.schemaVersion).toBe('bayn.jev.protocol.v60')
+      expect('equityPolicyHash' in obsProtocol ? obsProtocol.equityPolicyHash : undefined).toBe(
+        v60OrderFlowEquityPolicyHash,
+      )
+    } else {
+      throw new Error('expected bayn.jev-entry-target.v7 decision')
+    }
+    verifyColdReplay(onRun.document, flowFixture.protocol)
+
+    const v59Fixture = makeAdmissionFixture(candidateJevProtocolV59Document)
+    const v59Policy = Result.getOrThrow(
+      strategyExecutionRiskPolicy(v59Fixture.accountId, v59Fixture.strategy, BrokerEnvironment.Sandbox),
+    )
+    expect(v59Policy.schemaVersion).toBe('bayn.execution-risk-policy.v7')
+    const v59BothOn = makeControlledFliptTransport(true, true)
+    const v59Run = Result.getOrThrow(
+      await runAdmissionPipeline({
+        fixture: v59Fixture,
+        policy: v59Policy,
+        featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, v59BothOn.transport),
+      }),
+    )
+    expect(v59BothOn.calls).toHaveLength(2)
+    expect(v59Run.compiled.featureFlags).toEqual(defaultBaynFeatureFlags)
+    if (v59Run.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
+      expect(v59Run.document.strategyDecision.featureFlags).toBeUndefined()
+    }
+    verifyColdReplay(v59Run.document, v59Fixture.protocol)
   })
 })

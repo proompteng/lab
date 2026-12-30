@@ -15,7 +15,7 @@ import {
   type HftOfiQuoteBucket,
   type HftOfiTradeBucket,
 } from './hft-ofi-gate'
-import { makeOwnedJevObservation, reproduceJevCandidateObservation } from './observation'
+import { makeJevObservation, makeOwnedJevObservation, reproduceJevCandidateObservation } from './observation'
 import { hftOfiGatePolicyForProtocol } from './v47-equity-policy'
 import {
   canSelectXenonTripleRisk,
@@ -1438,5 +1438,44 @@ describe('V60 completed 5s order-flow Jev integration', () => {
       completedOrderFlow: undefined,
     })
     expect(nanWindow).toEqual({ ...UNAVAILABLE_TAPE_CONTEXT_WITH_ORDER_FLOW, latestPrintVsQuote: 'AT_ASK' })
+  })
+
+  test('filters unexpected symbols during completed 5s order-flow compaction and fails closed without candidateSymbols', () => {
+    const { baseInput, snapshot, query } = makeRawEntryCutWithFlow()
+    const attached = hftOfiBucketsForSnapshot(snapshot)!
+    const nvda = attached['NVDA']!
+    expect(query.candidateSymbols).toEqual(['NVDA'])
+    expect(nvda.quoteBuckets).toHaveLength(2)
+
+    const mixedBuckets = {
+      ZZZZ: {
+        quoteBuckets: nvda.quoteBuckets.map((b) => ({ ...b, symbol: 'ZZZZ' })),
+        tradeBuckets: nvda.tradeBuckets.map((b) => ({ ...b, symbol: 'ZZZZ' })),
+      },
+      NVDA: nvda,
+    }
+    const created = makeJevObservation({
+      ...baseInput,
+      protocol: candidateJevProtocolV60OrderFlowDocument,
+      hftOfiBuckets: mixedBuckets,
+    })
+    expect(Result.isSuccess(created)).toBe(true)
+    const obs = Result.getOrThrow(created)
+    expect(Object.keys(obs.payload.hftOfiBuckets ?? {})).toEqual(['NVDA'])
+    expect(obs.payload.hftOfiBuckets?.['NVDA']?.quoteBuckets.map((b) => b.bucketStartAt)).toEqual(
+      nvda.quoteBuckets.map((b) => b.bucketStartAt),
+    )
+
+    const { candidateSymbols: _omitted, ...manifestWithoutCandidates } = snapshot.manifest
+    const omitted = makeJevObservation({
+      ...baseInput,
+      protocol: candidateJevProtocolV60OrderFlowDocument,
+      snapshot: { ...snapshot, manifest: manifestWithoutCandidates },
+      hftOfiBuckets: mixedBuckets,
+    })
+    expect(Result.isFailure(omitted)).toBe(true)
+    if (Result.isFailure(omitted)) {
+      expect(omitted.failure.message).toContain('[SNAPSHOT]')
+    }
   })
 })
