@@ -976,6 +976,14 @@ export const evaluateV59ChoiceOrderInvariance = (
     tolerance: 1e-12,
   })
 
+export const matchesXenonQuestionsForDirection = (request: V59XenonJevRequest, side: XenonDirection): boolean => {
+  const evidenceMode = resolveXenonV60EvidenceMode(request.state.candidate)
+  return (
+    isDeepStrictEqual(request.questions, buildV60Questions(side, evidenceMode, false)) ||
+    isDeepStrictEqual(request.questions, buildV59Questions(side, false))
+  )
+}
+
 export const decodeV59JevResponse = (
   request: V59XenonJevRequest,
   input: unknown,
