@@ -525,6 +525,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
           accelerated.success.waitReason === 'CLOSE_QUOTE_PENDING' &&
           releaseCycle !== undefined
         ) {
+          yield* Ref.set(cadence, {})
           const waitResult: CycleRunResult = {
             outcome: 'RECOVERED',
             action: 'WAITING',

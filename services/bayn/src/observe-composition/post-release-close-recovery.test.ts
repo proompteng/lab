@@ -856,10 +856,14 @@ describe('post-release close recovery (2026-12-30 MSFT regression)', () => {
                 sourceRevision,
               ),
             )
-            yield* TestClock.adjust(1_000)
+            // On the final pending wait, advance only 250ms so ProtectionRelease arrives early while the same
+            // post-mutation snapshot has still not arrived and before the 1s pending deadline expires.
+            yield* TestClock.adjust(i === 2 ? 250 : 1_000)
           }
+          const pendingNextDueAt = controllerState.nextDueAt
+          expect(pendingNextDueAt).toBeDefined()
 
-          // Now ProtectionRelease arrives while quote is stale (mirrors 19:59:43.307Z).
+          // Now ProtectionRelease arrives early while quote is stale and the post-mutation snapshot is still missing.
           const releaseCmd = {
             controllerKey,
             epoch: 1,
@@ -876,7 +880,7 @@ describe('post-release close recovery (2026-12-30 MSFT regression)', () => {
             recoveryAction: 'WAITING',
             waitReason: 'CLOSE_QUOTE_PENDING',
           })
-          // Must NOT flip to Blocked / FAILURE / reconcile with stale ObservationPending message.
+          // Must NOT flip from SUCCESS pending to Blocked / FAILURE / reconcile with stale ObservationPending message.
           expect(releasePass.observation.result).toBe('SUCCESS')
           expect(releasePass.nextWakeAt).toBeDefined()
           expect(releasePass.nextWakeAt! < setup.holdDueAt).toBe(true)
@@ -894,12 +898,49 @@ describe('post-release close recovery (2026-12-30 MSFT regression)', () => {
               sourceRevision,
             ),
           )
-          // Market wakes remain immediate (marketEligibleAt is undefined) and nextDueAt is strictly before holdDueAt.
+          // Earlier future pending deadline and immediate market wake eligibility are both preserved.
+          expect(controllerState.nextDueAt).toBe(pendingNextDueAt)
           expect(controllerState.marketEligibleAt).toBeUndefined()
           expect(controllerState.nextDueAt! < setup.holdDueAt).toBe(true)
           expect(decideSharedMarketDataWake(controllerState, Date.parse(yield* currentUtcInstant))).toEqual({
             _tag: 'Forward',
           })
+
+          // A second early wake while the quote is still stale and the post-mutation snapshot is still missing
+          // must stay SUCCESS/CLOSE_QUOTE_PENDING and keep the exact same earlier deadline (no +5s timer reset).
+          yield* TestClock.adjust(250)
+          const repeatedStalePass = yield* advanceExecutionOnce(
+            {
+              controllerKey,
+              epoch: 1,
+              sequence: controllerState.nextSequence,
+              issuedAt: yield* currentUtcInstant,
+              sourceRevision,
+              protectionRelease: releaseRef,
+            },
+            driver,
+          )
+          expect(repeatedStalePass._tag).toBe('Waiting')
+          expect(repeatedStalePass.observation).toMatchObject({
+            result: 'SUCCESS',
+            outcome: 'RECOVERED',
+            recoveryAction: 'WAITING',
+            waitReason: 'CLOSE_QUOTE_PENDING',
+          })
+          controllerState = Result.getOrThrow(
+            completeExecutionControllerTick(
+              controllerState,
+              { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: controllerState.nextSequence },
+              {
+                completedAt: yield* currentUtcInstant,
+                observation: repeatedStalePass.observation,
+                outcome: toTickOutcome(repeatedStalePass),
+              },
+              sourceRevision,
+            ),
+          )
+          expect(controllerState.nextDueAt).toBe(pendingNextDueAt)
+          expect(controllerState.marketEligibleAt).toBeUndefined()
 
           // Recovery path (a) fresh quote arrives before cutoff; (b) canonical BrokerObservation arrives while quote stays stale.
           if (recoveryPath === 'fresh-quote') {
@@ -1329,7 +1370,7 @@ describe('restart recovery, partial fills, and mid-pass NO_ADMISSIBLE_CUT', () =
   const makeBoundHarness = async (options?: {
     readonly initialPositionQty?: string
     readonly initialQuoteMode?: 'fresh' | 'stale'
-    readonly initialBrokerMode?: 'pending' | 'exact' | 'no-admissible-cut'
+    readonly initialBrokerMode?: 'pending' | 'exact' | 'no-admissible-cut' | 'transport'
     readonly initialProtectionRelease?: boolean
     readonly stagedOrStoredClosure?: ExecutionCycleClosure
     readonly extraIntent?: StoredIntent
@@ -1344,7 +1385,7 @@ describe('restart recovery, partial fills, and mid-pass NO_ADMISSIBLE_CUT', () =
     const fillPriceMicros = BigInt(setup.openPosition.averageEntryPriceMicros)
     const notionalMicros = String((BigInt(qtyAtoms) * fillPriceMicros) / 1_000_000_000n)
 
-    let brokerMode: 'pending' | 'exact' | 'no-admissible-cut' = options?.initialBrokerMode ?? 'pending'
+    let brokerMode: 'pending' | 'exact' | 'no-admissible-cut' | 'transport' = options?.initialBrokerMode ?? 'pending'
     let quoteMode: 'fresh' | 'stale' = options?.initialQuoteMode ?? 'stale'
     let releaseAvailable = options?.initialProtectionRelease ?? true
     let controllerState = makeControllerState()
@@ -1620,7 +1661,16 @@ describe('restart recovery, partial fills, and mid-pass NO_ADMISSIBLE_CUT', () =
                 message: 'Broker observation is awaiting a fresh post-mutation cut',
               }),
             )
-          : brokerMode === 'no-admissible-cut'
+          : brokerMode === 'transport'
+            ? Effect.fail(
+                new BrokerReadError({
+                  operation: 'preflight',
+                  kind: BrokerReadErrorKind.Transport,
+                  retryable: true,
+                  message: 'transient pre-release transport error',
+                }),
+              )
+            : brokerMode === 'no-admissible-cut'
             ? Effect.fail(
                 new BrokerReadError({
                   operation: 'preflight',
@@ -1888,7 +1938,7 @@ describe('restart recovery, partial fills, and mid-pass NO_ADMISSIBLE_CUT', () =
       submitted,
       boundClosures,
       replans,
-      setBrokerMode: (next: 'pending' | 'exact' | 'no-admissible-cut') => {
+      setBrokerMode: (next: 'pending' | 'exact' | 'no-admissible-cut' | 'transport') => {
         brokerMode = next
       },
       setQuoteMode: (next: 'fresh' | 'stale') => {
@@ -2167,5 +2217,73 @@ describe('restart recovery, partial fills, and mid-pass NO_ADMISSIBLE_CUT', () =
     expect(h.replans).toHaveLength(1)
     expect(h.submitted).toHaveLength(1)
     expect(h.submitted[0]?.quantityAtoms).toBe(residualQty)
+  })
+
+  test('CLOSE_QUOTE_PENDING clears cached pre-release transport failure so canonical BrokerObservation reconciles immediately', async () => {
+    const h = await makeBoundHarness({ initialBrokerMode: 'transport', initialQuoteMode: 'stale' })
+    await Effect.runPromise(
+      h.withServices(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(h.releaseMs)
+          const driver = yield* h.newDriver()
+          const failedPreflight = yield* advanceExecutionOnce(
+            {
+              controllerKey,
+              epoch: 1,
+              sequence: 0,
+              issuedAt: yield* currentUtcInstant,
+              sourceRevision,
+            },
+            driver,
+          )
+          expect(failedPreflight._tag).toBe('Blocked')
+          expect(failedPreflight.observation).toMatchObject({ result: 'FAILURE', operation: 'reconcile' })
+          expect(failedPreflight.nextDelayMs).toBe(30_000)
+
+          yield* TestClock.adjust(250)
+          const releaseWait = yield* advanceExecutionOnce(
+            {
+              controllerKey,
+              epoch: 1,
+              sequence: 1,
+              issuedAt: yield* currentUtcInstant,
+              sourceRevision,
+              protectionRelease: h.releaseRef,
+            },
+            driver,
+          )
+          expect(releaseWait._tag).toBe('Waiting')
+          expect(releaseWait.observation).toMatchObject({
+            result: 'SUCCESS',
+            recoveryAction: 'WAITING',
+            waitReason: 'CLOSE_QUOTE_PENDING',
+          })
+
+          // Canonical BrokerObservation arrives within 250ms (well inside the 30s transport backoff).
+          // Because CLOSE_QUOTE_PENDING cleared cadence, the fallback pass reconciles EXACT instead of replaying the stale failure.
+          h.setBrokerMode('exact')
+          h.cancelProtectionOrders()
+          yield* TestClock.adjust(250)
+          const fallbackClose = yield* advanceExecutionOnce(
+            {
+              controllerKey,
+              epoch: 1,
+              sequence: 2,
+              issuedAt: yield* currentUtcInstant,
+              sourceRevision,
+            },
+            driver,
+          )
+          expect(fallbackClose._tag).toBe('Waiting')
+          expect(fallbackClose.observation).toMatchObject({
+            result: 'SUCCESS',
+            recoveryAction: 'WAITING',
+            waitReason: 'POST_MUTATION_RECONCILIATION',
+          })
+        }),
+      ),
+    )
+    expect(h.submitted).toHaveLength(1)
+    expect(h.boundClosures).toHaveLength(1)
   })
 })
