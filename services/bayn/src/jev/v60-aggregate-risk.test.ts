@@ -168,9 +168,14 @@ describe('V60 aggregate executable funding', () => {
     const plan = Result.getOrThrow(evaluateXenonPlanWithFullBasket(observation, { graceMinutes: 2, ...options }))
     const ctx = plan.featureContexts.find(({ order }) => order.symbol === 'NVDA')!
     const { snapshot } = fixture
-    const withoutPrint = {
+    const pullbackPrint = {
       ...observation,
-      snapshot: { ...snapshot, trades: snapshot.trades.filter((trade) => trade.symbol !== ctx.order.symbol) },
+      snapshot: {
+        ...snapshot,
+        trades: snapshot.trades.map((trade) =>
+          trade.symbol === ctx.order.symbol ? { ...trade, price: 99.99 } : trade,
+        ),
+      },
     }
     for (const room of [99_950_000_000n, 100_000_000_000n]) {
       // Two protected shorts already occupy all but the tested room under both 300% caps.
@@ -195,7 +200,7 @@ describe('V60 aggregate executable funding', () => {
       expect(constrained.remainingGrossMicros).toBe(room)
       expect(constrained.maxPortfolioNetMicros + constrained.heldNetMicros).toBe(room)
       const funded = Result.getOrThrow(
-        fundV59Order({ ...withoutPrint, portfolio }, constrained, ctx.order, ctx, options),
+        fundV59Order({ ...pullbackPrint, portfolio }, constrained, ctx.order, ctx, options),
       )
       const shares = room / 100_000_000n
       expect(funded?.conservativeEconomics).toMatchObject({
@@ -211,8 +216,8 @@ describe('V60 aggregate executable funding', () => {
     // Reserve collateral and fees together at the bid, but keep the lower proceeds for stop loss.
     const power = 149_402_270_000n
     const size = (buyingPowerMicros: bigint) => {
-      const capacity = { ...entryCapacity(withoutPrint, options)!, buyingPowerMicros }
-      return Result.getOrThrow(fundV59Order(withoutPrint, capacity, ctx.order, ctx, options))?.conservativeEconomics
+      const capacity = { ...entryCapacity(pullbackPrint, options)!, buyingPowerMicros }
+      return Result.getOrThrow(fundV59Order(pullbackPrint, capacity, ctx.order, ctx, options))?.conservativeEconomics
     }
     expect(size(power)).toMatchObject({
       quantityAtoms: 996n * quantityScale,
