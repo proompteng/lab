@@ -476,7 +476,9 @@ export const jevTradeAnchoredQuoteExclusion = (input: {
     const trade = yield* priceNumberToMicros(latestTrade.price, 'trade', 'NEAREST')
     const barClose = yield* priceNumberToMicros(latestBar.close, 'bar close', 'NEAREST')
     const useV2 = policy !== undefined && isTradeAnchoredEntryPolicyV2(policy)
-    const trailing5sTradeBucket = useV2 ? yield* trailing5sTradeBucketForSymbol(snapshot, symbol) : undefined
+    const trailing5sTradeBucket = useV2
+      ? yield* trailing5sTradeBucketForSymbol(snapshot, symbol, { maximumAgeMs: policy.maximumTradeAgeMs })
+      : undefined
     const decision = yield* Result.try({
       try: () =>
         evaluateTradeAnchoredQuoteAnchor({
@@ -868,7 +870,8 @@ const indexedRequestMaterial = (
         : undefined
     const latestQuote = snapshot.latestQuotes[symbol]
     const latestTrade = indexedLatestTrades(snapshot, index).get(symbol)
-    const usesVolume = isTradeAnchoredEntryPolicyV2(tradeAnchoredEntryPolicyForProtocol(native.protocol))
+    const tradeAnchoredPolicy = tradeAnchoredEntryPolicyForProtocol(native.protocol)
+    const usesVolume = isTradeAnchoredEntryPolicyV2(tradeAnchoredPolicy)
     const latestBarForVolume = usesVolume
       ? indexedBarsBySymbol(snapshot, index)
           .get(symbol)
@@ -876,7 +879,9 @@ const indexedRequestMaterial = (
       : undefined
     const trailing5sTradeBucket =
       usesVolume && latestQuote !== undefined && latestTrade !== undefined
-        ? yield* trailing5sTradeBucketForSymbol(snapshot, symbol)
+        ? yield* trailing5sTradeBucketForSymbol(snapshot, symbol, {
+            maximumAgeMs: tradeAnchoredPolicy.maximumTradeAgeMs,
+          })
         : undefined
     const tradeAnchoredContext =
       (usesTimedAlphaFilter(native.protocol) || usesXenonExecutionParityV2(native.protocol)) &&

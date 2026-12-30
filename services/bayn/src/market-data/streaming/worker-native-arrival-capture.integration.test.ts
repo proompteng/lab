@@ -1699,4 +1699,117 @@ describePostgres('projection worker opt-in native arrival capture', () => {
       }).pipe(Effect.scoped),
     )
   }, 15_000)
+
+  test('worker rolling handover with slow native_arrival_chunks append seals STOPPED cleanly within extended finalizer timeout', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fs = yield* FileSystem.FileSystem
+        const path = yield* Path.Path
+        yield* sql`CREATE FUNCTION native_arrival_handover_delay() RETURNS trigger LANGUAGE plpgsql AS $delay$
+          BEGIN
+            IF NEW.ordinal = 0 THEN
+              PERFORM pg_sleep(5.5);
+            END IF;
+            RETURN NEW;
+          END $delay$`
+        yield* sql`CREATE TRIGGER native_arrival_handover_delay BEFORE INSERT ON native_arrival_chunks
+          FOR EACH ROW EXECUTE FUNCTION native_arrival_handover_delay()`
+        const { fixture, factory } = makeFixtureTransport()
+        const observedAtMs = Date.parse(fixture.input.query.observedAt)
+        const channel = new MessageChannel()
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            channel.port1.close()
+            channel.port2.close()
+          }),
+        )
+        const options = projectionWorkerOptions(
+          {
+            brokers: ['unused:9092'],
+            username: 'unused',
+            password: Redacted.make('unused-kafka-secret'),
+            groupPrefix: 'bayn-worker-slow-handover',
+            operationTimeoutMs: 12_000,
+            bootstrapTimeoutMs: 15_000,
+            timestampPolicy: KafkaBootstrapTimestampPolicy.ProducerClock,
+          },
+          fixture.manifest.marketSources,
+          nativeArrivalEpochFixture.build.sourceRevision,
+          {
+            database: {
+              operationTimeoutMs: 12_000,
+              postgres: { url: Redacted.make(database.url), tls: false, caPath: '/unused' },
+            },
+            build: nativeArrivalEpochFixture.build,
+          },
+        )
+        const ready = yield* waitForPortMessage(channel.port1, 'Ready').pipe(Effect.forkChild)
+        const marketReady = yield* waitForMarketReady(channel.port1).pipe(Effect.forkChild)
+        const worker = yield* projectionWorkerProgram(options, channel.port2, factory).pipe(
+          Effect.scoped,
+          Effect.provideService(Clock.Clock, makePinnedWallClock(observedAtMs - 5, observedAtMs)),
+          Effect.forkChild,
+        )
+        yield* Fiber.join(ready)
+        yield* Fiber.join(marketReady)
+
+        // Stop immediately while the 5.5s ordinal=0 insert is in flight (> old hardcoded 5s finalizer timeout).
+        const stopped = yield* waitForPortMessage(channel.port1, 'Stopped', 1).pipe(Effect.forkChild)
+        channel.port1.postMessage({ operation: 'stop', id: 1 } satisfies ProjectionWorkerRequest)
+        yield* Fiber.join(stopped)
+        yield* awaitNoNativeArrivalConnections(sql)
+        yield* Fiber.interrupt(worker)
+
+        const endRows = yield* Schema.decodeUnknownEffect(
+          Schema.Tuple([
+            Schema.Struct({
+              capture_id: Schema.String,
+              status: Schema.String,
+              observed: Schema.Number,
+              durable: Schema.Number,
+              completed: Schema.Boolean,
+              reason: Schema.NullOr(Schema.String),
+            }),
+          ]),
+        )(
+          yield* sql`SELECT capture_id,
+            payload->>'status' AS status,
+            (payload->>'observedConsumerSequence')::int AS observed,
+            (payload->>'durableConsumerSequence')::int AS durable,
+            (payload->'consumerScopeCompleted')::boolean AS completed,
+            payload->>'reason' AS reason
+            FROM native_arrival_ends`,
+        )
+        expect(endRows[0]).toMatchObject({
+          status: 'STOPPED',
+          observed: fixture.events.length,
+          durable: fixture.events.length,
+          completed: false,
+          reason: null,
+        })
+        const ordinalRows = yield* Schema.decodeUnknownEffect(
+          Schema.Tuple([Schema.Struct({ max_ordinal: Schema.Number })]),
+        )(
+          yield* sql`SELECT max(ordinal)::int AS max_ordinal FROM native_arrival_chunks WHERE capture_id = ${endRows[0].capture_id}`,
+        )
+        const exportRoot = yield* fs.makeTempDirectoryScoped()
+        const outputPath = path.join(exportRoot, 'slow-handover-export')
+        yield* runNativeArrivalExportCommand([
+          '--capture-id',
+          endRows[0].capture_id,
+          '--through-ordinal',
+          String(ordinalRows[0].max_ordinal),
+          '--output',
+          outputPath,
+        ]).pipe(
+          Effect.provideService(
+            ConfigProvider.ConfigProvider,
+            ConfigProvider.fromUnknown({ BAYN_POSTGRES_URL: database.url, BAYN_POSTGRES_TLS: 'false' }),
+          ),
+        )
+        yield* assertZeroTradingTableRows(sql)
+      }).pipe(Effect.scoped),
+    )
+  }, 30_000)
 })

@@ -11,6 +11,7 @@ import {
   decodeNativeArrivalChunk,
   makeNativeArrivalChunk,
   nativeArrival,
+  nativeArrivalCaptureId,
   NativeArrivalCaptureError,
   type NativeArrivalChunk,
 } from '../market-data/streaming/native-arrival'
@@ -1342,4 +1343,120 @@ describePostgres('PostgreSQL native arrival retention', () => {
       }),
     )
   }, 15_000)
+
+  test('slow overlapped append across four staggered epochs enforces 64-chunk and 4 MiB caps without deadlocks or duplicates', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* sql`CREATE FUNCTION native_arrival_overlap_delay() RETURNS trigger LANGUAGE plpgsql AS $delay$
+          BEGIN
+            PERFORM pg_sleep(0.001);
+            RETURN NEW;
+          END $delay$`
+        yield* sql`CREATE TRIGGER native_arrival_overlap_delay BEFORE INSERT ON native_arrival_chunks
+          FOR EACH ROW EXECUTE FUNCTION native_arrival_overlap_delay()`
+
+        const epochs = Array.from({ length: 4 }, (_, idx) => {
+          const bootstrap = { ...epoch.bootstrap, epoch: `overlap-epoch-${idx}` }
+          return {
+            ...epoch,
+            bootstrap,
+            captureId: Result.getOrThrow(nativeArrivalCaptureId(epoch.build, bootstrap, epoch.sources)),
+          }
+        })
+        const recordsPerEpoch = 70
+        const batchSizes: number[] = []
+        const batchBytes: number[] = []
+        const appendDurationsMs: number[] = []
+        const baseStore = makeNativeArrivalStore(sql)
+        const wave1Ready = yield* Deferred.make<void>()
+        const releaseWave1First = yield* Deferred.make<void>()
+        const wave2Started = yield* Deferred.make<void>()
+        const store = {
+          ...baseStore,
+          append: (batch: readonly NativeArrivalChunk[]) =>
+            Effect.gen(function* () {
+              const startedAt = performance.now()
+              batchSizes.push(batch.length)
+              batchBytes.push(batch.reduce((sum, chunk) => sum + chunk.compressed.byteLength, 0))
+              if (batch[0]?.header.captureId === epochs[0]!.captureId && batch[0]?.header.ordinal === 0) {
+                yield* Deferred.succeed(wave1Ready, undefined)
+                yield* Deferred.await(releaseWave1First)
+              }
+              yield* baseStore.append(batch)
+              appendDurationsMs.push(performance.now() - startedAt)
+            }),
+        }
+
+        const runEpoch = (item: (typeof epochs)[number], waitBeforeClose?: Effect.Effect<void>) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const capture = yield* makeNativeArrivalJournal(item, store, {
+                chunkBytes: 1,
+                queueBytes: 8 * 1024 * 1024,
+                overflow: 'fail-incomplete',
+                finalizerTimeoutMs: 20_000,
+              })
+              for (let sequence = 1; sequence <= recordsPerEpoch; sequence++) {
+                yield* capture.observe(observation(sequence, sha256(`${item.bootstrap.epoch}-${sequence}`)))
+              }
+              if (waitBeforeClose !== undefined) yield* waitBeforeClose
+            }),
+          )
+
+        // Wave 1 (epochs 0, 1) holds epoch 0's first append until Wave 2 (epochs 2, 3) overlaps it and
+        // >= 65 chunks accumulate so PostgreSQL executes a capped <= 64-chunk transaction.
+        const wave1 = yield* Effect.forkChild(
+          Effect.forEach(
+            [epochs[0]!, epochs[1]!],
+            (item, idx) => runEpoch(item, idx === 0 ? Deferred.await(wave2Started) : undefined),
+            {
+              concurrency: 2,
+            },
+          ),
+        )
+        yield* Deferred.await(wave1Ready)
+        const wave2 = yield* Effect.forkChild(
+          Effect.forEach(
+            [epochs[2]!, epochs[3]!],
+            (item, idx) =>
+              Effect.gen(function* () {
+                if (idx === 0) yield* Deferred.succeed(wave2Started, undefined)
+                yield* runEpoch(item)
+              }),
+            { concurrency: 2 },
+          ),
+        )
+        yield* Deferred.await(wave2Started)
+        yield* Effect.sleep('100 millis')
+        yield* Deferred.succeed(releaseWave1First, undefined)
+        yield* Fiber.await(wave1)
+        yield* Fiber.await(wave2)
+
+        expect(batchSizes.length).toBeGreaterThan(0)
+        expect(Math.max(...batchSizes)).toBeLessThanOrEqual(64)
+        expect(Math.max(...batchBytes)).toBeLessThanOrEqual(4 * 1024 * 1024)
+        expect(appendDurationsMs.length).toBe(batchSizes.length)
+
+        for (const item of epochs) {
+          const retained: NativeArrivalChunk[] = []
+          let afterOrdinal = -1
+          for (;;) {
+            const page = yield* readNativeArrivalChunks(sql, item.captureId, afterOrdinal)
+            if (page.length === 0) break
+            retained.push(...page)
+            afterOrdinal = page.at(-1)!.header.ordinal
+          }
+          const decoded = retained.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk, item)))
+          expect(decoded).toHaveLength(recordsPerEpoch)
+          expect(decoded.map((record) => record.receipt.consumerSequence)).toEqual(
+            Array.from({ length: recordsPerEpoch }, (_, index) => index + 1),
+          )
+        }
+        const ends =
+          yield* sql`SELECT count(*)::int AS count FROM native_arrival_ends WHERE payload->>'status' = 'STOPPED'`
+        expect(ends).toEqual([{ count: 4 }])
+      }),
+    )
+  }, 30_000)
 })

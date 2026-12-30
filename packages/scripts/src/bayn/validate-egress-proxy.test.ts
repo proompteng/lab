@@ -27,6 +27,12 @@ describe('Bayn egress proxy contract', () => {
         'www.federalreserve.gov',
         'www.sec.gov',
       ],
+      timeouts: {
+        connectTimeout: '4 seconds',
+        forwardTimeout: '8 seconds',
+        dnsRetransmitInterval: '1 second',
+        dnsTimeout: '4 seconds',
+      },
     })
   })
 
@@ -39,6 +45,11 @@ describe('Bayn egress proxy contract', () => {
   })
 
   test.each([
+    ['missing connect_timeout', deployedConfig.replace('connect_timeout 4 seconds\n', '')],
+    ['relaxed connect_timeout', deployedConfig.replace('connect_timeout 4 seconds', 'connect_timeout 60 seconds')],
+    ['missing forward_timeout', deployedConfig.replace('forward_timeout 8 seconds\n', '')],
+    ['missing dns_retransmit_interval', deployedConfig.replace('dns_retransmit_interval 1 second\n', '')],
+    ['missing dns_timeout', deployedConfig.replace('dns_timeout 4 seconds\n', '')],
     ['wildcard domain', deployedConfig.replace('api.alpaca.markets', '.alpaca.markets')],
     [
       'shared OpenCode bypass',

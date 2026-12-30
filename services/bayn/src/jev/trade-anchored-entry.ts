@@ -2,7 +2,12 @@ import { Result, Schema } from 'effect'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { canonicalHashV1Result } from '../hash'
-import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
+import {
+  compareIntradayInstants,
+  intradayAgeNanos,
+  intradayInstantNanos,
+  millisecondsAsNanos,
+} from '../market-data/intraday/time'
 import { EquityCutFeed } from '../market-data/sip/provenance'
 import {
   NonNegativeIntegerSchema,
@@ -13,6 +18,7 @@ import {
   SignedMicrosSchema,
   UnsignedMicrosSchema,
   UtcSourceTimestampSchema,
+  isUtcSourceTimestamp,
   strictParseOptions,
 } from '../schemas'
 import { BPS, MICROS } from '../strategy/execution-model/model'
@@ -183,13 +189,105 @@ export const defaultTradeAnchoredEntryPolicyV2: TradeAnchoredEntryPolicyV2 = Obj
   minimumEffectiveStopDistanceBps: 15,
 })
 
+export const TRAILING_5S_TRADE_BUCKET_DURATION_MS = 5_000
+export const TRAILING_5S_TRADE_BUCKET_MAX_AGE_MS = 30_000
+
+const TRAILING_5S_TRADE_BUCKET_DURATION_NANOS = millisecondsAsNanos(TRAILING_5S_TRADE_BUCKET_DURATION_MS)
+
 export const Trailing5sTradeBucketSchema = Schema.Struct({
+  bucketStartAt: Schema.optionalKey(UtcSourceTimestampSchema),
+  bucketEndAt: Schema.optionalKey(UtcSourceTimestampSchema),
   highPriceMicros: PositiveMicrosSchema,
   lowPriceMicros: PositiveMicrosSchema,
   closePriceMicros: PositiveMicrosSchema,
   tradeCount: NonNegativeIntegerSchema,
-})
+}).check(
+  Schema.makeFilter((bucket) => {
+    const hasStart = bucket.bucketStartAt !== undefined
+    const hasEnd = bucket.bucketEndAt !== undefined
+    if (hasStart !== hasEnd) {
+      return [
+        {
+          path: hasStart ? ['bucketEndAt'] : ['bucketStartAt'],
+          issue: 'bucketStartAt and bucketEndAt must both be provided or both omitted',
+        },
+      ]
+    }
+    if (!hasStart || !hasEnd) return []
+    const startNanos = intradayInstantNanos(bucket.bucketStartAt!)
+    const endNanos = intradayInstantNanos(bucket.bucketEndAt!)
+    const issues: Schema.FilterIssue[] = []
+    if (startNanos < 0n || startNanos % TRAILING_5S_TRADE_BUCKET_DURATION_NANOS !== 0n) {
+      issues.push({
+        path: ['bucketStartAt'],
+        issue: 'bucketStartAt must be aligned to a 5-second UTC boundary',
+      })
+    }
+    if (endNanos - startNanos !== TRAILING_5S_TRADE_BUCKET_DURATION_NANOS) {
+      issues.push({
+        path: ['bucketEndAt'],
+        issue: 'bucketEndAt must equal bucketStartAt plus 5 seconds',
+      })
+    }
+    return issues
+  }),
+)
 export type Trailing5sTradeBucket = typeof Trailing5sTradeBucketSchema.Type
+
+export interface TimedTrailing5sTradeBucket extends Trailing5sTradeBucket {
+  readonly bucketStartAt: string
+  readonly bucketEndAt: string
+}
+
+export const isValidTrailing5sTradeBucketValues = (bucket: Trailing5sTradeBucket): boolean => {
+  if (!Number.isSafeInteger(bucket.tradeCount) || bucket.tradeCount < 1) return false
+  const high = BigInt(bucket.highPriceMicros)
+  const low = BigInt(bucket.lowPriceMicros)
+  const close = BigInt(bucket.closePriceMicros)
+  return low > 0n && low <= close && close <= high
+}
+
+export type Trailing5sTradeBucketTimeStatus =
+  | {
+      readonly status: 'FRESH'
+      readonly bucketStartNanos: bigint
+      readonly bucketEndNanos: bigint
+      readonly ageNanos: bigint
+    }
+  | { readonly status: 'UNTIMED' }
+  | { readonly status: 'FUTURE' }
+  | { readonly status: 'STALE'; readonly ageNanos: bigint }
+  | { readonly status: 'INVALID' }
+
+export const evaluateTrailing5sTradeBucketTiming = (
+  bucket: Pick<Trailing5sTradeBucket, 'bucketStartAt' | 'bucketEndAt'>,
+  evaluatedAt: string,
+  maximumAgeMs: number = TRAILING_5S_TRADE_BUCKET_MAX_AGE_MS,
+): Trailing5sTradeBucketTimeStatus => {
+  if (!isUtcSourceTimestamp(evaluatedAt) || !Number.isSafeInteger(maximumAgeMs) || maximumAgeMs < 0) {
+    return { status: 'INVALID' }
+  }
+  const hasStart = bucket.bucketStartAt !== undefined
+  const hasEnd = bucket.bucketEndAt !== undefined
+  if (!hasStart && !hasEnd) return { status: 'UNTIMED' }
+  if (!hasStart || !hasEnd) return { status: 'INVALID' }
+  if (!isUtcSourceTimestamp(bucket.bucketStartAt!) || !isUtcSourceTimestamp(bucket.bucketEndAt!)) {
+    return { status: 'INVALID' }
+  }
+  const startNanos = intradayInstantNanos(bucket.bucketStartAt!)
+  const endNanos = intradayInstantNanos(bucket.bucketEndAt!)
+  if (
+    startNanos < 0n ||
+    startNanos % TRAILING_5S_TRADE_BUCKET_DURATION_NANOS !== 0n ||
+    endNanos - startNanos !== TRAILING_5S_TRADE_BUCKET_DURATION_NANOS
+  ) {
+    return { status: 'INVALID' }
+  }
+  const ageNanos = intradayInstantNanos(evaluatedAt) - endNanos
+  if (ageNanos < 0n) return { status: 'FUTURE' }
+  if (ageNanos > millisecondsAsNanos(maximumAgeMs)) return { status: 'STALE', ageNanos }
+  return { status: 'FRESH', bucketStartNanos: startNanos, bucketEndNanos: endNanos, ageNanos }
+}
 
 export const TradeAnchoredProposalContextSchema = Schema.Struct({
   feed: Schema.String,
@@ -552,12 +650,36 @@ const evaluatePreBracketAnchor = (
     }
     const bucket = observation.trailing5sTradeBucket
     if (bucket !== undefined) {
+      const timing = evaluateTrailing5sTradeBucketTiming(bucket, observation.observedAt, policy.maximumTradeAgeMs)
+      if (timing.status === 'INVALID') {
+        return {
+          admitted: false,
+          rejectionReason: TradeAnchoredEntryRejectionReason.InvalidTradeProvenance,
+          metrics: { displayedIexSpreadBpsMicros, tradeToCloseDriftBpsMicros },
+          baselineStarved: wideIexSpread,
+        }
+      }
+      if (timing.status === 'FUTURE') {
+        return {
+          admitted: false,
+          rejectionReason: TradeAnchoredEntryRejectionReason.FutureTrade,
+          metrics: { displayedIexSpreadBpsMicros, tradeToCloseDriftBpsMicros },
+          baselineStarved: wideIexSpread,
+        }
+      }
+      if (timing.status === 'STALE') {
+        return {
+          admitted: false,
+          rejectionReason: TradeAnchoredEntryRejectionReason.StaleTrade,
+          metrics: { displayedIexSpreadBpsMicros, tradeToCloseDriftBpsMicros },
+          baselineStarved: wideIexSpread,
+        }
+      }
       const bucketHigh = BigInt(bucket.highPriceMicros)
       const bucketLow = BigInt(bucket.lowPriceMicros)
       const bucketClose = BigInt(bucket.closePriceMicros)
       if (
-        bucket.tradeCount < 1 ||
-        bucketHigh < bucketLow ||
+        !isValidTrailing5sTradeBucketValues(bucket) ||
         (bucketHigh - bucketLow) * BPS > BigInt(policy.maximum5sTradeRangeBps) * bucketClose
       ) {
         return {

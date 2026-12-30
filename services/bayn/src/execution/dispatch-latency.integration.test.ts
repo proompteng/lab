@@ -978,7 +978,10 @@ describePostgres('PostgreSQL dispatch latency invariants', () => {
         `
         const plan = explain.map((r) => r['QUERY PLAN']).join('\n')
         expect(plan).toContain("state <> 'TERMINAL'::text")
-        expect(plan).toContain('Rows Removed by Filter: 200')
+        expect(plan).toContain('intents_account_nonterminal_idx')
+        expect(plan).toMatch(
+          /(?:Bitmap Heap Scan on intents intent|Index(?: Only)? Scan[^\n]*intents_account_nonterminal_idx)[^\n]*rows=1(?:\.00)?\b/,
+        )
 
         // Using real makeBrokerObservationStore verifies readForSubmit rejects when another active intent is unresolved
         const store = makeBrokerObservationStore(

@@ -17,6 +17,7 @@ import type { IntradayMarketDataService } from '../../market-data/intraday/model
 import type { ReconciliationPassResult } from '../../reconciler'
 import type { Policy } from '../../risk'
 import { isIntradayAlphaRuntime, strategyTradingProtocol } from '../../strategy'
+import { ConsumedJevAbstentions, makeConsumedJevAbstentionTracker } from '../../jev/runtime'
 import { withObservedStage } from '../../telemetry'
 import { currentUtcInstant } from '../../time'
 import {
@@ -40,6 +41,7 @@ import {
   runRecoveryFirstCyclePass,
   withPassCycleDecisionDocumentRead,
 } from '../execution-cycle'
+import type { ConcurrentEntryDeferral } from '../execution-cycle/concurrent-entry-deferral'
 import {
   executionDecisionFinalizationHeadroomMs,
   type ExecutionCapability,
@@ -126,6 +128,11 @@ export const makeRecoveryFirstCycleDriverEffect = (
     const cancellationContinuation = yield* Ref.make<PostMutationReconciliation | undefined>(undefined)
     // Remember confirmed terminal expired entry orders (orderKey -> cycleId) to avoid repeated isolated lookups while pending.
     const confirmedTerminalExpiredEntries = yield* Ref.make<ReadonlyMap<string, string>>(new Map())
+    const concurrentEntryDeferral = yield* Ref.make<ConcurrentEntryDeferral | undefined>(undefined)
+    const consumedAbstentions = makeConsumedJevAbstentionTracker()
+    const clearEntrySchedulingCaches = Ref.set(concurrentEntryDeferral, undefined).pipe(
+      Effect.tap(() => Effect.sync(() => consumedAbstentions.clear())),
+    )
     const timedExitTracker = yield* makeTimedExitTracker
     // Track whether the current pass was interrupted specifically inside reconciliation preflight.
     const preflightInterrupt = yield* Ref.make<'Idle' | 'Preflight' | 'InterruptedInPreflight'>('Idle')
@@ -157,7 +164,8 @@ export const makeRecoveryFirstCycleDriverEffect = (
     const observeReconciliationFailure = (error: CycleRunnerError, activeBoundCloseAt?: string) => {
       const pending = pendingBrokerReconciliation(error)
       if (pending !== undefined)
-        return currentUtcInstant.pipe(
+        return clearEntrySchedulingCaches.pipe(
+          Effect.andThen(currentUtcInstant),
           Effect.flatMap((observedAt) =>
             timedExitTracker.logObservationMiss(observedAt, 'BROKER_OBSERVATION_PENDING').pipe(
               Effect.andThen(
@@ -178,6 +186,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
           })),
         )
       return Effect.gen(function* () {
+        yield* clearEntrySchedulingCaches
         const observedAt = yield* currentUtcInstant
         yield* timedExitTracker.logObservationMiss(observedAt, reconciliationMissReason(error))
         const closeAt = yield* Ref.get(postExitCloseAt)
@@ -200,17 +209,18 @@ export const makeRecoveryFirstCycleDriverEffect = (
     }
     const observeCycleFailure = (failure: CycleRunnerError, activeBoundCloseAt?: string) => {
       const error = routeDecisionReconciliationFailure(failure)
-      return (
-        capability._tag !== 'RecoveryOnly' && shouldRestrictMutationLoopFailure(error)
-          ? restrictMutationLoopFailure(error).pipe(
-              withObservedStage('bayn.execution.restriction-persistence', {
-                dependency: 'postgresql',
-                slowAfterMs: 1_000,
-                recordCompletion: true,
-              }),
-            )
-          : Effect.void
-      ).pipe(
+      return clearEntrySchedulingCaches.pipe(
+        Effect.andThen(
+          capability._tag !== 'RecoveryOnly' && shouldRestrictMutationLoopFailure(error)
+            ? restrictMutationLoopFailure(error).pipe(
+                withObservedStage('bayn.execution.restriction-persistence', {
+                  dependency: 'postgresql',
+                  slowAfterMs: 1_000,
+                  recordCompletion: true,
+                }),
+              )
+            : Effect.void,
+        ),
         Effect.catch((restrictionError: CycleRunnerError) =>
           currentUtcInstant.pipe(
             Effect.flatMap((observedAt) =>
@@ -283,6 +293,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
         )
         if (!observed) yield* timedExitTracker.observePassResult(result, observedAt)
         if (isPostMutationReconciliation(result)) {
+          yield* clearEntrySchedulingCaches
           yield* Ref.set(
             cancellationContinuation,
             result.cancellationConfirmationIntentId !== undefined ? result : undefined,
@@ -413,11 +424,16 @@ export const makeRecoveryFirstCycleDriverEffect = (
             preflight,
             unfinished,
             (wait) => timedWaits.push(wait),
+            {
+              read: Ref.get(concurrentEntryDeferral),
+              write: (next) => Ref.set(concurrentEntryDeferral, next),
+            },
           ),
           cyclePassTimeoutMs,
         )
         return { result, timedWaits }
       }).pipe(
+        Effect.provideService(ConsumedJevAbstentions, consumedAbstentions),
         Effect.matchEffect({
           onFailure: (failure) => observeCycleFailure(failure, activeBoundCloseAt),
           onSuccess: ({ result, timedWaits }) => completeCycleAdvance(result, timedWaits),
@@ -461,6 +477,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
         yield* Ref.set(cancellationContinuation, undefined)
       }
       if (pending?.cancellationConfirmationIntentId !== undefined) {
+        yield* clearEntrySchedulingCaches
         const confirmation = yield* confirmAcceptedCancellation(pending.cancellationConfirmationIntentId, {
           recover: capability._tag === 'RecoveryOnly' ? recoverMutation : capability.executionProgram.recover,
         }).pipe(Effect.result)
@@ -512,6 +529,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
       }
       const release = yield* ExecutionProtectionRelease
       if (release !== undefined) {
+        yield* clearEntrySchedulingCaches
         const releaseCycle = unfinished?.cycles.find((candidate) => candidate.identity.cycleId === release.cycleId)
         const accelerated = yield* runMutationPassWithinTimeout(
           executeProtectionReleaseClose(input, releaseCycle, policy, capability, release),
@@ -619,7 +637,11 @@ export const makeRecoveryFirstCycleDriverEffect = (
           Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause) && phase === 'Preflight'
             ? 'InterruptedInPreflight'
             : 'Idle',
-        ).pipe(Effect.andThen(Exit.isFailure(exit) ? Ref.set(cadence, {}) : Effect.void)),
+        ).pipe(
+          Effect.andThen(
+            Exit.isFailure(exit) ? Ref.set(cadence, {}).pipe(Effect.andThen(clearEntrySchedulingCaches)) : Effect.void,
+          ),
+        ),
       ),
       withPassCycleDecisionDocumentRead,
       withObservedStage('bayn.execution.cycle-pass'),

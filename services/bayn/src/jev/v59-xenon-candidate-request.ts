@@ -102,11 +102,13 @@ export interface BuiltV59XenonCandidateRequest {
 
 // Pure read-time memoization cache keyed ONLY by already-frozen EntryInferenceMaterial objects.
 const frozenBuiltV59Requests = new WeakMap<object, BuiltV59XenonCandidateRequest>()
+const frozenBuiltRetainedV60Requests = new WeakMap<object, BuiltV59XenonCandidateRequest>()
 
 type XenonEvidenceInput = Pick<EntryInferenceMaterial, 'protocol' | 'chartSource' | 'numericalState' | 'funding'>
 
 const extractXenonChartParameters = (
   input: XenonEvidenceInput,
+  v60Geometry: 'v60_focused' | 'v60' = 'v60_focused',
 ): Result.Result<
   {
     readonly context: XenonV59CandidateNumericalContext
@@ -330,7 +332,7 @@ const extractXenonChartParameters = (
           lookbackStartIndex: prior.length + firstInLookback,
           lookbackEndIndex: prior.length + lastInLookback,
           favorableExcursionPrice,
-          geometry: 'v60',
+          geometry: v60Geometry,
           windowMinutes,
           lookbackStartMinuteBeforeWindowEnd: currentSpan - context.lookbackStartMinute,
           lookbackEndMinuteBeforeWindowEnd: currentSpan - context.lookbackEndMinute,
@@ -410,16 +412,18 @@ export const prewarmV59XenonChartBatch = (inputs: readonly unknown[]) => {
  * Deterministically renders the `XENON_CANDIDATE` 4-bit indexed PNG chart and builds the
  * jaggedness-linted 12-question `jev-1.16.0` System One request from an `EntryInferenceMaterial`.
  */
-export const buildV59XenonJevRequestFromEntryInput = (
+const buildXenonJevRequestFromEntryInputWithGeometry = (
   input: XenonEvidenceInput,
+  v60Geometry: 'v60_focused' | 'v60',
+  cache: WeakMap<object, BuiltV59XenonCandidateRequest>,
 ): Result.Result<BuiltV59XenonCandidateRequest, JevContractError> => {
   const frozen = isFrozenEvidence(input)
   if (frozen) {
-    const cached = frozenBuiltV59Requests.get(input)
+    const cached = cache.get(input)
     if (cached !== undefined) return Result.succeed(cached)
   }
   return Result.gen(function* () {
-    const { context, bars, chartInput, questionSet } = yield* extractXenonChartParameters(input)
+    const { context, bars, chartInput, questionSet } = yield* extractXenonChartParameters(input, v60Geometry)
     const rendered = yield* renderXenonCandidateChart(bars, chartInput)
     const features: XenonFeatureInputs = context.featureInputs
     const prepared = yield* buildV59XenonJevRequestCompact({
@@ -456,8 +460,28 @@ export const buildV59XenonJevRequestFromEntryInput = (
       policyHash,
     })
     if (frozen) {
-      frozenBuiltV59Requests.set(input, result)
+      cache.set(input, result)
     }
     return result
   })
+}
+
+export const buildV59XenonJevRequestFromEntryInput = (
+  input: XenonEvidenceInput,
+): Result.Result<BuiltV59XenonCandidateRequest, JevContractError> =>
+  buildXenonJevRequestFromEntryInputWithGeometry(input, 'v60_focused', frozenBuiltV59Requests)
+
+/**
+ * Verifies retained historical V60 PAPER handoffs signed with the original unified `v60` chart geometry.
+ * Never used for new live V60 requests.
+ */
+export const buildRetainedV60XenonJevRequestFromEntryInput = (
+  input: XenonEvidenceInput,
+): Result.Result<BuiltV59XenonCandidateRequest, JevContractError> => {
+  if (!isV60PaperXenonProtocol(input.protocol)) {
+    return Result.fail(
+      new JevContractError({ message: 'Retained v60 geometry verification requires bayn.jev.protocol.v60 PAPER' }),
+    )
+  }
+  return buildXenonJevRequestFromEntryInputWithGeometry(input, 'v60', frozenBuiltRetainedV60Requests)
 }

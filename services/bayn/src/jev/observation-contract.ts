@@ -27,7 +27,7 @@ export const JevObservationSchema = Schema.Struct({
     Schema.Array(SymbolSchema).check(Schema.isMinLength(1), Schema.isMaxLength(3), Schema.isUnique()),
   ),
   hftOfiBuckets: Schema.optionalKey(Schema.Record(SymbolSchema, JevHftOfiSymbolBucketsSchema)),
-  trailing5sTradeBuckets: Schema.optionalKey(Schema.Record(SymbolSchema, Trailing5sTradeBucketSchema)),
+  trailing5sTradeBuckets: Schema.optionalKey(Schema.Record(SymbolSchema, Schema.NullOr(Trailing5sTradeBucketSchema))),
   manifest: Schema.Record(Schema.String, Schema.Unknown),
   rows: Schema.Struct({
     bars: Schema.Array(Schema.Unknown),
