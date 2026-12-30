@@ -42,6 +42,7 @@ import {
 import { JevContractError } from './contract'
 import type { JevPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
+import { matchesObservedIexSource, type IexSource } from './signal-window'
 import {
   defaultSessionReentryPolicy,
   evaluateResolvedSessionReentryGate,
@@ -60,7 +61,21 @@ const symbols = v52CandidateSymbols.map((symbol) => {
 })
 
 type Bar = Pick<IntradayBar, 'symbol' | 'eventAt' | 'open' | 'close' | 'volume' | 'final'> &
-  Partial<Pick<IntradayBar, 'high' | 'low' | 'vwap' | 'ingestedAt' | 'marketSession'>>
+  Partial<
+    Pick<
+      IntradayBar,
+      | 'high'
+      | 'low'
+      | 'vwap'
+      | 'ingestedAt'
+      | 'marketSession'
+      | 'provider'
+      | 'feed'
+      | 'delayClass'
+      | 'universeId'
+      | 'universeSymbolHash'
+    >
+  >
 type ObservedSnapshotQuote = Pick<IntradayQuote, 'bidPrice' | 'bidSize' | 'askPrice' | 'askSize' | 'eventAt'> &
   Partial<Pick<IntradayQuote, 'symbol' | 'ingestedAt'>>
 
@@ -78,6 +93,10 @@ interface XenonObservation {
       readonly observedAt?: StrategyMarketSnapshot['manifest']['observedAt']
       readonly maximumQuoteAgeMs?: StrategyMarketSnapshot['manifest']['maximumQuoteAgeMs']
       readonly candidateExclusions?: StrategyMarketSnapshot['manifest']['candidateExclusions']
+      readonly feed?: StrategyMarketSnapshot['manifest']['feed']
+      readonly delayClass?: StrategyMarketSnapshot['manifest']['delayClass']
+      readonly universeId?: StrategyMarketSnapshot['manifest']['universeId']
+      readonly universeSymbolHash?: StrategyMarketSnapshot['manifest']['universeSymbolHash']
     }
     readonly bars: readonly Bar[]
     readonly latestQuotes?: Readonly<Record<string, ObservedSnapshotQuote>>
@@ -232,12 +251,65 @@ const parseUtcNanos = (value: string): bigint | null => {
   return intradayInstantNanos(value)
 }
 
+const manifestIexSource = (manifest: XenonObservation['snapshot']['manifest']): IexSource | null =>
+  manifest.feed !== undefined &&
+  manifest.delayClass !== undefined &&
+  manifest.universeId !== undefined &&
+  manifest.universeSymbolHash !== undefined
+    ? {
+        feed: manifest.feed,
+        delayClass: manifest.delayClass,
+        universeId: manifest.universeId,
+        universeSymbolHash: manifest.universeSymbolHash,
+      }
+    : null
+
+const isValidObservedBar = (bar: Bar): boolean => {
+  if (
+    !Number.isFinite(bar.open) ||
+    bar.open <= 0 ||
+    !Number.isFinite(bar.close) ||
+    bar.close <= 0 ||
+    !Number.isFinite(bar.volume) ||
+    bar.volume < 0
+  ) {
+    return false
+  }
+  if (bar.low !== undefined && (!Number.isFinite(bar.low) || bar.low <= 0 || bar.low > Math.min(bar.open, bar.close))) {
+    return false
+  }
+  if (
+    bar.high !== undefined &&
+    (!Number.isFinite(bar.high) ||
+      bar.high <= 0 ||
+      bar.high < Math.max(bar.open, bar.close) ||
+      (bar.low !== undefined && bar.high < bar.low))
+  ) {
+    return false
+  }
+  if (
+    bar.vwap !== undefined &&
+    bar.vwap !== null &&
+    (!Number.isFinite(bar.vwap) ||
+      bar.vwap <= 0 ||
+      (bar.low !== undefined && bar.vwap < bar.low) ||
+      (bar.high !== undefined && bar.vwap > bar.high))
+  ) {
+    return false
+  }
+  return true
+}
+
+const isValidObservedTradedBar = (bar: Bar | undefined): bar is Bar =>
+  bar !== undefined && isValidObservedBar(bar) && bar.volume > 0
+
 const indexXenonBarsBySymbol = (
   bars: readonly Bar[],
   open: number,
   openNanos: bigint,
   minute: number,
   cutoffNanos: bigint | null,
+  iexSource: IexSource | null = null,
 ): Result.Result<ReadonlyMap<string, ReadonlyMap<number, Bar>>, JevContractError> => {
   const bySymbol = new Map<string, Map<number, Bar>>(symbols.map(({ symbol }) => [symbol, new Map()]))
   const eventMinuteByString = new Map<string, number | null>()
@@ -245,7 +317,33 @@ const indexXenonBarsBySymbol = (
   for (const bar of bars) {
     const byMinute = bySymbol.get(bar.symbol)
     if (byMinute === undefined || !bar.final) continue
-    if (cutoffNanos !== null && bar.marketSession !== undefined && bar.marketSession !== 'regular') continue
+    if (cutoffNanos !== null) {
+      if (iexSource !== null) {
+        if (
+          bar.marketSession !== 'regular' ||
+          bar.ingestedAt === undefined ||
+          bar.provider === undefined ||
+          bar.feed === undefined ||
+          bar.delayClass === undefined ||
+          bar.universeId === undefined ||
+          bar.universeSymbolHash === undefined ||
+          !matchesObservedIexSource(
+            {
+              provider: bar.provider,
+              feed: bar.feed,
+              delayClass: bar.delayClass,
+              universeId: bar.universeId,
+              universeSymbolHash: bar.universeSymbolHash,
+            },
+            iexSource,
+          )
+        ) {
+          continue
+        }
+      } else if (bar.marketSession !== undefined && bar.marketSession !== 'regular') {
+        continue
+      }
+    }
     let index = eventMinuteByString.get(bar.eventAt)
     if (index === undefined) {
       const parsedIndex = (Date.parse(bar.eventAt) - open) / 60_000
@@ -350,41 +448,7 @@ const extractObservedWindowStats = (
   for (let t = startMinute; t <= endMinute; t++) {
     const bar = byMinute.get(t)
     if (bar === undefined) continue
-    if (
-      !Number.isFinite(bar.open) ||
-      bar.open <= 0 ||
-      !Number.isFinite(bar.close) ||
-      bar.close <= 0 ||
-      !Number.isFinite(bar.volume) ||
-      bar.volume < 0
-    ) {
-      return null
-    }
-    if (
-      bar.low !== undefined &&
-      (!Number.isFinite(bar.low) || bar.low <= 0 || bar.low > Math.min(bar.open, bar.close))
-    ) {
-      return null
-    }
-    if (
-      bar.high !== undefined &&
-      (!Number.isFinite(bar.high) ||
-        bar.high <= 0 ||
-        bar.high < Math.max(bar.open, bar.close) ||
-        (bar.low !== undefined && bar.high < bar.low))
-    ) {
-      return null
-    }
-    if (
-      bar.vwap !== undefined &&
-      bar.vwap !== null &&
-      (!Number.isFinite(bar.vwap) ||
-        bar.vwap <= 0 ||
-        (bar.low !== undefined && bar.vwap < bar.low) ||
-        (bar.high !== undefined && bar.vwap > bar.high))
-    ) {
-      return null
-    }
+    if (!isValidObservedBar(bar)) return null
     if (bar.volume === 0) {
       if (t === startMinute || t === endMinute) return null
       continue
@@ -699,7 +763,8 @@ export const evaluateXenonPlanWithFullBasket = (
     return invalid('Invalid cutoff timestamp for Xenon observed ranking')
   }
   const openNanos = BigInt(open) * 1_000_000n
-  const indexedBars = indexXenonBarsBySymbol(snapshot.bars, open, openNanos, minute, cutoffNanos)
+  const iexSource = observedRankingEnabled ? manifestIexSource(manifest) : null
+  const indexedBars = indexXenonBarsBySymbol(snapshot.bars, open, openNanos, minute, cutoffNanos, iexSource)
   if (Result.isFailure(indexedBars)) return Result.fail(indexedBars.failure)
   const bySymbol = indexedBars.success
   const rows = [...bySymbol.values()]
@@ -869,7 +934,12 @@ export const evaluateXenonPlanWithFullBasket = (
       c0: closes(0),
       val0: valid(0),
     }
-    planner.onBar(0, { ...opening, totalMinutes, positions: [] })
+    planner.onBar(0, {
+      ...opening,
+      totalMinutes,
+      positions: [],
+      ...(observedOpeningActive ? observedOpeningInput : {}),
+    })
     const first = planner.onBar(1, {
       ...opening,
       ...current(1),
@@ -908,21 +978,70 @@ export const evaluateXenonPlanWithFullBasket = (
         } else if (positions.length === 0 && lastTick) orders = []
       }
     } else {
-      const closes0to29 = rows.map((row) => {
-        let previous: number | null = null
-        return Array.from({ length: 30 }, (_, index) => {
-          previous = row.get(index)?.close ?? previous
-          return previous
-        })
-      })
-      const cur29 = current(29)
+      const closes0to29 = observedOpeningActive
+        ? rows.map((row) =>
+            Array.from({ length: 30 }, (_, index) => {
+              const bar = row.get(index)
+              return isValidObservedTradedBar(bar) ? bar.close : null
+            }),
+          )
+        : rows.map((row) => {
+            let previous: number | null = null
+            return Array.from({ length: 30 }, (_, index) => {
+              previous = row.get(index)?.close ?? previous
+              return previous
+            })
+          })
+      const w1bOpening = observedOpeningActive
+        ? {
+            o0: rows.map((row) => {
+              const bar = row.get(0)
+              return isValidObservedTradedBar(bar) ? bar.open : null
+            }),
+            c0: rows.map((row) => {
+              const bar = row.get(0)
+              return isValidObservedTradedBar(bar) ? bar.close : null
+            }),
+            val0: rows.map((row) => isValidObservedTradedBar(row.get(0))),
+          }
+        : opening
+      const w1bCur29 = observedOpeningActive
+        ? {
+            totalMinutes,
+            cm: rows.map((row) => {
+              const bar = row.get(29)
+              return isValidObservedTradedBar(bar) ? bar.close : null
+            }),
+            vm: rows.map((row) => {
+              const bar = row.get(29)
+              return isValidObservedTradedBar(bar) ? bar.volume : 0
+            }),
+            valM: rows.map((row) => isValidObservedTradedBar(row.get(29))),
+          }
+        : current(29)
+      const w1bEligibleCandidate =
+        observedOpeningActive && minute > originatingMinute
+          ? (symbol: string, side?: XenonOrderSide) => {
+              if (pinnedSymbols?.has(symbol) === true) return true
+              if (!isValidObservedTradedBar(bySymbol.get(symbol)?.get(minute))) return false
+              return eligibleCandidate === undefined ? true : eligibleCandidate(symbol, side)
+            }
+          : eligibleCandidate
+      const w1bExecutionEligibility =
+        w1bEligibleCandidate === eligibleCandidate
+          ? executionEligibility
+          : {
+              ...(w1bEligibleCandidate === undefined ? {} : { eligibleCandidate: w1bEligibleCandidate }),
+              ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
+            }
       if (graceMinutes === 0 && xenonFilledSymbols.length === 0) {
         fullOriginatingOrders = planner.onBar(29, {
-          ...opening,
-          ...cur29,
+          ...w1bOpening,
+          ...w1bCur29,
           positions,
           closes0to29,
-          ...executionEligibility,
+          ...(isV60PaperXenonProtocol(protocol) ? { useBar0ScoresForW1bDrop: true as const } : {}),
+          ...w1bExecutionEligibility,
           ...observedOpeningInput,
         })
         orders = fullOriginatingOrders
@@ -942,11 +1061,12 @@ export const evaluateXenonPlanWithFullBasket = (
             orders = []
           } else {
             const planned = planner.onBar(29, {
-              ...opening,
-              ...cur29,
+              ...w1bOpening,
+              ...w1bCur29,
               positions: preWindowPositions,
               closes0to29,
-              ...executionEligibility,
+              ...(isV60PaperXenonProtocol(protocol) ? { useBar0ScoresForW1bDrop: true as const } : {}),
+              ...w1bExecutionEligibility,
               ...observedOpeningInput,
             })
             const reconciled = filledPositions.every((position) =>

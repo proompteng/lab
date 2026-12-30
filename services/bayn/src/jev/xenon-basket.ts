@@ -117,6 +117,12 @@ export const selectFundedXenonBasket = (
   Result.gen(function* () {
     const { equityMicros, heldSymbols } = capacity
     const entryPlanRejections: Record<string, 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' | 'NO_FUNDED_CANDIDATES'> = {}
+    if (
+      isV60PaperXenonProtocol(observation.protocol) &&
+      plan.fullOriginatingOrders.some((order) => order.action === 'EXIT' && order.tag === 'F3_W1B_DROP')
+    ) {
+      return { entryPlanRejections, selected: [] }
+    }
     const contextBySymbol = new Map(plan.featureContexts.map((ctx) => [ctx.order.symbol, ctx]))
     const filledSet = new Set(observation.xenonFilledSymbols ?? [])
     const heldDirectionBySymbol = new Map<string, 'LONG' | 'SHORT'>()
@@ -552,8 +558,18 @@ export const selectFundedXenonBasket = (
           decisionsBySymbol[b.symbol]!.compositeQualityMicros - decisionsBySymbol[a.symbol]!.compositeQualityMicros,
         )
       })
+      const isF3W1a = fullOriginatingEnters.some((order) => order.tag.startsWith('F3_W1A_'))
+      const f3ObservedContext =
+        isF3W1a && reconciled && options?.featureFlags?.xenonObservedRanking === true
+          ? plan.featureContexts.find((ctx) => ctx.order.tag.startsWith('F3_W1A_'))
+          : undefined
+      const maxF3PendingLegs =
+        f3ObservedContext !== undefined && f3ObservedContext.originatingMinute === 1
+          ? Math.min(2, Math.max(0, 3 - (f3ObservedContext.signalMinute - f3ObservedContext.originatingMinute)))
+          : undefined
       let fundedLegs: readonly XenonPlannedEnterOrder[] = []
       for (const choice of fundingChoices(ranked)) {
+        if (maxF3PendingLegs !== undefined && choice.length > maxF3PendingLegs) continue
         // Always start from unscaled orders. Recheck the pair and rescale the
         // hedge against the original plan; a prior fill cannot be dropped.
         const candidates = [...held, ...choice]

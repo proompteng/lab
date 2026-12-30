@@ -514,6 +514,15 @@ export const loadNativeEntryObservation = <E, R>(
       if (planned !== undefined && Result.isFailure(planned) && usesObservedP2(preflightObservation, signalOptions))
         return yield* planned.failure
       if (planned !== undefined && Result.isSuccess(planned)) {
+        if (
+          isV60PaperXenonProtocol(input.protocol) &&
+          planned.success.orders.some((order) => order.action === 'EXIT' && order.tag === JevExitReason.XenonRebalance)
+        ) {
+          return yield* new JevAwaitingEvidence({
+            message: 'Xenon W1B entry awaits completion of pending F3_W1B_DROP rebalance exit',
+            readiness: DecisionReadinessReason.DecisionPending,
+          })
+        }
         const heldSymbols =
           input.portfolio.concurrentDisjointPositions === true
             ? new Set(
@@ -1851,6 +1860,12 @@ export const evaluateJevPositionManagement = (input: {
         portfolio,
       )
       const regimePolicy = intradayRegimePolicyForProtocol(input.protocol)
+      const isV60Rebalance = checkpoint === JevExitReason.XenonRebalance && isV60PaperXenonProtocol(input.protocol)
+      const positionSideSign = BigInt(position.quantityAtoms) < 0n ? -1 : 1
+      const sameSideHeldCount = portfolio.brokerState.positions.filter((entry) => {
+        const qty = BigInt(entry.quantityAtoms)
+        return qty !== 0n && (qty < 0n ? -1 : 1) === positionSideSign
+      }).length
       const tryBasketExit = (allowRegimeFlip: boolean) =>
         Effect.gen(function* () {
           const allowXenonRebalance = checkpoint === JevExitReason.XenonRebalance
@@ -1859,6 +1874,7 @@ export const evaluateJevPositionManagement = (input: {
             isContinuousMarket(input.calendar)
           )
             return undefined
+          if (isV60Rebalance && sameSideHeldCount < 2) return undefined
           const regularSession = regularEquitySessions(input.calendar).find(
             (entry) => entry.date === input.cycle.identity.executionSessionDate,
           )
@@ -1871,19 +1887,34 @@ export const evaluateJevPositionManagement = (input: {
             observedAt >= regularSession.closeAt
           )
             return undefined
-          const breadthSnapshot = yield* Effect.gen(function* () {
+          const rebalanceRangeEndMs = Date.parse(regularSession.openAt) + 30 * 60_000
+          const requireV60RebalanceEvidence =
+            isV60Rebalance &&
+            sameSideHeldCount >= 2 &&
+            minuteEndMs >= rebalanceRangeEndMs &&
+            portfolio.entryFills.some(
+              (fill) => fill.symbol === position.symbol && Date.parse(fill.occurredAt) < rebalanceRangeEndMs,
+            )
+          const breadthOutcome = yield* Effect.gen(function* () {
             const breadthQuery = yield* Effect.fromResult(
               jevBreadthRegimeQuery(input.cycle, input.protocol, input.calendar, observedAt),
             )
             return yield* loadIntradaySnapshot(input.marketData, breadthQuery)
-          }).pipe(
-            Effect.catch((cause) =>
-              cause instanceof JevAwaitingEvidence || ('cause' in cause && isIntradaySnapshotPending(cause.cause))
-                ? Effect.void
-                : Effect.fail(cause),
-            ),
-          )
-          if (breadthSnapshot === undefined) return undefined
+          }).pipe(Effect.result)
+          if (Result.isFailure(breadthOutcome)) {
+            const cause = breadthOutcome.failure
+            if (cause instanceof JevAwaitingEvidence || ('cause' in cause && isIntradaySnapshotPending(cause.cause))) {
+              if (!allowRegimeFlip || !requireV60RebalanceEvidence) return undefined
+              return yield* cause instanceof JevAwaitingEvidence
+                ? cause
+                : new JevAwaitingEvidence({
+                    message: 'Xenon rebalance awaits completed opening half-hour breadth snapshot',
+                    readiness: DecisionReadinessReason.SnapshotStale,
+                  })
+            }
+            return yield* cause
+          }
+          const breadthSnapshot = breadthOutcome.success
           const basketReason = yield* Effect.fromResult(
             jevBasketExitReason(input.protocol, exitPlan, portfolio, breadthSnapshot),
           )

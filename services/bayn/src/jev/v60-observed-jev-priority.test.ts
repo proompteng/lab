@@ -275,7 +275,7 @@ describe('V60 Jev evidence priority through basket funding', () => {
         makeV59Response(req, symbol === long || symbol === short ? HIGH_QUALITY : BASE_QUALITY)
 
       const batch = await buildCustomBatch(fixture, featureFlags, answers)
-      expect(batch.calledSymbols).toHaveLength(4)
+      expect(batch.calledSymbols).toHaveLength(featureFlags.xenonObservedRanking ? 2 : 4)
       const target = await assertFundedShare(fixture, batch, featureFlags, long, 'LONG')
       expect(target.entryPlanRejections).toEqual(
         Object.fromEntries(
