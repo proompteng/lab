@@ -35,6 +35,7 @@ export function useDesktopPreview({
   const renewalFrame = useRef<HTMLIFrameElement>(null)
   const retry = useRef(() => {})
   const recordActivity = useRef(() => {})
+  const navigateWhenReady = useRef((navigate: () => void) => navigate())
 
   useEffect(() => {
     const controller = new AbortController()
@@ -51,6 +52,7 @@ export function useDesktopPreview({
     let issuedAt = 0
     let lastActivity = 0
     let queuedInteraction = false
+    let pendingNavigation: (() => void) | null = null
     let expiresAtMs = 0
     let renewAtMs = 0
     let reconnect = false
@@ -86,6 +88,7 @@ export function useDesktopPreview({
         schedule(Math.min(30_000, 1000 * 2 ** Math.min(failures++, 5)))
         if (failures < 3) return
       }
+      pendingNavigation = null
       setError(cause instanceof Error ? cause.message : 'Workspace connection failed')
     }
     async function start({
@@ -180,7 +183,9 @@ export function useDesktopPreview({
       const renewalDelay = Math.max(1000, remaining / 2)
       expiresAtMs = now + remaining
       renewAtMs = now + renewalDelay
-      if (acknowledged && (reconnect || leaseId !== message.leaseId)) setConnectionGeneration((value) => value + 1)
+      // An explicit navigation already replaces the frame.
+      if (acknowledged && !pendingNavigation && (reconnect || leaseId !== message.leaseId))
+        setConnectionGeneration((value) => value + 1)
       leaseId = message.leaseId
       reconnect = false
       pendingNonce = null
@@ -190,7 +195,12 @@ export function useDesktopPreview({
       setError('')
       setRenewal(null)
       if (queuedInteraction) void start({ interaction: true })
-      else schedule(renewalDelay)
+      else {
+        schedule(renewalDelay)
+        const navigate = pendingNavigation
+        pendingNavigation = null
+        navigate?.()
+      }
     }
     const catchUp = () => {
       if (disposed || !acknowledged || inFlight || pendingNonce || expiresAtMs === 0) return
@@ -206,6 +216,13 @@ export function useDesktopPreview({
     retry.current = () => {
       failures = 0
       void start({ interaction: true, forceReconnect: true })
+    }
+    navigateWhenReady.current = (navigate) => {
+      if (disposed) return
+      // The previous cookie can expire before the hidden frame installs the new one.
+      // Keep the live app visible and open only the last requested address.
+      if (inFlight || pendingNonce || failures) pendingNavigation = navigate
+      else navigate()
     }
     recordActivity.current = () => {
       if (action !== 'preview-session' || !acknowledged || performance.now() - lastActivity < ACTIVITY_INTERVAL_MS)
@@ -230,6 +247,7 @@ export function useDesktopPreview({
     void start()
     return () => {
       disposed = true
+      pendingNavigation = null
       controller.abort()
       window.clearTimeout(timer)
       window.removeEventListener('message', receive)
@@ -246,6 +264,7 @@ export function useDesktopPreview({
     error,
     retry: () => retry.current(),
     recordActivity: () => recordActivity.current(),
+    navigateWhenReady: (navigate: () => void) => navigateWhenReady.current(navigate),
     connectionGeneration,
     renewalFrame: renewal ? (
       <iframe
