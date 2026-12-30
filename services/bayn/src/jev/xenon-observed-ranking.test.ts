@@ -12,6 +12,7 @@ import { quantityScale } from '../quantity'
 import { JevCandidatePlanStatus, JevEntryExclusion, prepareJevBatchPlan } from './batch'
 import { prepareJevEvaluationRequest } from './evidence'
 import { decideJevEntry } from './decision'
+import { makeJevObservation, ownJevObservation } from './observation'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import {
   candidateJevProtocolV58Document,
@@ -159,7 +160,8 @@ const makeObservation = (options: {
   const omit = new Set(options.omitQuotes ?? [])
   const crossed = new Set(options.crossedQuotes ?? [])
 
-  const barMinutes = new Set<number>([0, 1, 29])
+  const barMinutes = new Set<number>()
+  for (let t = 0; t <= 29; t++) barMinutes.add(t)
   for (let t = Math.max(0, m - 35); t <= m; t++) barMinutes.add(t)
 
   const originEnd = m - (m % 15) >= 45 && m % 15 <= 2 ? m - (m % 15) : m
@@ -1227,7 +1229,7 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
 
     test(`compares the ${side} spread at the actual cent touches, including exactly 25bp`, () => {
       for (const halfSpread of [0.03, 0.04]) {
-        const fixture = makeObservedEntryFixture({
+        const base = makeObservedEntryFixture({
           minute: 45,
           closeAtMinute: (symbol, t) => {
             const elapsed = Math.max(0, t - 15)
@@ -1240,6 +1242,39 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
             return { ...quote, bidPrice: close - half, askPrice: close + half, bidSize: 800, askSize: 900 }
           },
         })
+        const history = base.observation.payload.xenonHistory!.map((day, idx, arr) =>
+          idx === arr.length - 1
+            ? {
+                ...day,
+                symbols: {
+                  ...day.symbols,
+                  AMD: { ...day.symbols['AMD']!, close: 24, closingBars: undefined },
+                },
+              }
+            : day,
+        )
+        const obs = Result.getOrThrow(
+          makeJevObservation({
+            cycleId: base.observation.payload.cycleId,
+            authorityGenerationHash: base.observation.payload.authorityGenerationHash,
+            portfolio: base.portfolio,
+            protocol: base.protocol,
+            snapshot: base.snapshot,
+            xenonHistory: history.map((d) => ({
+              ...d,
+              symbols: Object.fromEntries(
+                Object.entries(d.symbols).map(([s, st]) => {
+                  const { closingBars, ...rest } = st
+                  return [s, s === 'AMD' ? rest : closingBars === undefined ? rest : { ...rest, closingBars }]
+                }),
+              ),
+            })),
+            ...(base.observation.payload.equityShortEligibility === undefined
+              ? {}
+              : { equityShortEligibility: base.observation.payload.equityShortEligibility }),
+          }),
+        )
+        const fixture = { ...base, observation: obs, owned: Result.getOrThrow(ownJevObservation(obs.payload)) }
         expect(prepareObservedBatchRequests(fixture, observedOptions).requestedSymbols).toEqual([
           halfSpread === 0.03 ? 'AMD' : 'MRVL',
           'QQQ',

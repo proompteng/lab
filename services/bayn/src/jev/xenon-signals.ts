@@ -12,8 +12,12 @@ import { quantityScale } from '../quantity'
 import { isUtcSourceTimestamp } from '../schemas'
 import { scaledNumber } from '../strategy/execution-model/fixed-point'
 import {
+  OBSERVED_P2_RANKING_CONFIG,
   computeObservedAtr10Bps,
+  isValidPositiveQuote,
   observedP2ContinuationRejection,
+  resolveObservedSettlementStatus,
+  type XenonObservedSessionPath,
 } from '../strategy/xenon-intraday-core/observed-ranking'
 import {
   defaultXenonFrozenRankingInputs,
@@ -419,6 +423,212 @@ const extractObservedWindowStats = (
   }
 }
 
+const isValidBarOhlcv = (bar: Bar): boolean => {
+  if (
+    !Number.isFinite(bar.open) ||
+    bar.open <= 0 ||
+    !Number.isFinite(bar.close) ||
+    bar.close <= 0 ||
+    !Number.isFinite(bar.volume) ||
+    bar.volume < 0
+  ) {
+    return false
+  }
+  if (
+    bar.low !== undefined &&
+    (!Number.isFinite(bar.low) || bar.low <= 0 || bar.low > Math.min(bar.open, bar.close))
+  ) {
+    return false
+  }
+  if (
+    bar.high !== undefined &&
+    (!Number.isFinite(bar.high) ||
+      bar.high <= 0 ||
+      bar.high < Math.max(bar.open, bar.close) ||
+      (bar.low !== undefined && bar.high < bar.low))
+  ) {
+    return false
+  }
+  if (
+    bar.vwap !== undefined &&
+    bar.vwap !== null &&
+    (!Number.isFinite(bar.vwap) ||
+      bar.vwap <= 0 ||
+      (bar.low !== undefined && bar.vwap < bar.low) ||
+      (bar.high !== undefined && bar.vwap > bar.high))
+  ) {
+    return false
+  }
+  return true
+}
+
+const extractObservedSessionPath = (input: {
+  readonly byMinute: ReadonlyMap<number, Bar>
+  readonly endMinute: number
+  readonly prevSessionDate: string | null | undefined
+  readonly sessionDate: string
+  readonly prevClose: number | null | undefined
+  readonly calendarSessionDates: readonly string[]
+}): XenonObservedSessionPath | null => {
+  const { byMinute, endMinute, prevSessionDate, sessionDate, prevClose, calendarSessionDates } = input
+  if (!Number.isInteger(endMinute) || endMinute < OBSERVED_P2_RANKING_CONFIG.openingPhaseEndMinute) return null
+  const config = OBSERVED_P2_RANKING_CONFIG
+  let sessionOpen: number | null = null
+  for (let t = 0; t <= config.openingBarMaxMinute; t++) {
+    const bar = byMinute.get(t)
+    if (bar === undefined) continue
+    if (!isValidBarOhlcv(bar)) return null
+    if (bar.volume > 0) {
+      sessionOpen = bar.open
+      break
+    }
+  }
+  if (sessionOpen === null || !Number.isFinite(sessionOpen) || sessionOpen <= 0) return null
+
+  let openValidCount = 0
+  const minOpenBars = Math.ceil((config.openingPhaseEndMinute + 1) / 2)
+  for (let t = 0; t <= config.openingPhaseEndMinute; t++) {
+    const bar = byMinute.get(t)
+    if (bar === undefined) continue
+    if (!isValidBarOhlcv(bar)) return null
+    if (bar.volume > 0) openValidCount += 1
+  }
+  if (openValidCount < minOpenBars) return null
+
+  let open30Close: number | null = null
+  for (let t = config.openingPhaseEndMinute; t >= config.openingPhaseMinEndMinute; t--) {
+    const bar = byMinute.get(t)
+    if (bar !== undefined && bar.volume > 0) {
+      open30Close = bar.close
+      break
+    }
+  }
+  if (open30Close === null || !Number.isFinite(open30Close) || open30Close <= 0) return null
+
+  let sessionDollarVolumeUsd = 0
+  for (let t = 0; t <= endMinute; t++) {
+    const bar = byMinute.get(t)
+    if (bar === undefined) continue
+    if (!isValidBarOhlcv(bar)) return null
+    if (bar.volume <= 0) continue
+    sessionDollarVolumeUsd +=
+      bar.vwap !== undefined && bar.vwap !== null ? bar.vwap * bar.volume : bar.close * bar.volume
+    if (!Number.isFinite(sessionDollarVolumeUsd)) return null
+  }
+  if (sessionDollarVolumeUsd <= 0) return null
+
+  const settlementStatus = resolveObservedSettlementStatus({
+    prevSessionDate,
+    sessionDate,
+    prevClose,
+    sessionOpen,
+    calendarSessionDates,
+  })
+  return {
+    sessionOpen,
+    open30Close,
+    sessionDollarVolumeUsd,
+    elapsedMinutes: endMinute + 1,
+    prevClose: prevClose !== undefined && prevClose !== null && Number.isFinite(prevClose) && prevClose > 0 ? prevClose : null,
+    settlementStatus,
+  }
+}
+
+const medianFiniteValues = (values: readonly number[]): number | null => {
+  const finite = values.filter((value) => Number.isFinite(value))
+  if (finite.length === 0) return null
+  finite.sort((a, b) => a - b)
+  const mid = Math.floor(finite.length / 2)
+  const hi = finite[mid]
+  if (hi === undefined) return null
+  if (finite.length % 2 === 1) return hi
+  const lo = finite[mid - 1]
+  return lo === undefined ? hi : 0.5 * (lo + hi)
+}
+
+const resolveObservedGraceBenchmarkContext = (input: {
+  readonly bySymbol: ReadonlyMap<string, ReadonlyMap<number, Bar>>
+  readonly lookbackStartMinute: number
+  readonly endMinute: number
+  readonly prevSessionDate: string | null | undefined
+  readonly sessionDate: string
+  readonly prevDaySymbols: Readonly<Record<string, { readonly close: number }>> | undefined
+  readonly calendarSessionDates: readonly string[]
+  readonly dvolBySymbol: ReadonlyMap<string, number>
+  readonly quotesBySymbol: ReadonlyMap<string, XenonObservedQuote | null>
+}): { readonly benchGapBps: number | null; readonly benchRthRetBps: number | null } => {
+  const {
+    bySymbol,
+    lookbackStartMinute,
+    endMinute,
+    prevSessionDate,
+    sessionDate,
+    prevDaySymbols,
+    calendarSessionDates,
+    dvolBySymbol,
+    quotesBySymbol,
+  } = input
+  const rthReturns: number[] = []
+  const gaps: number[] = []
+  const benchmarks: {
+    readonly si: number
+    readonly spreadBps: number
+    readonly dvolUsd: number
+    readonly windowDollarVolumeUsd: number
+    readonly rthRetBps: number
+    readonly gapBps: number | null
+  }[] = []
+  for (const [si, meta] of symbols.entries()) {
+    const symbolBars = bySymbol.get(meta.symbol)
+    const endClose = symbolBars?.get(endMinute)?.close
+    if (symbolBars === undefined || endClose === undefined || !Number.isFinite(endClose) || endClose <= 0) continue
+    const path = extractObservedSessionPath({
+      byMinute: symbolBars,
+      endMinute,
+      prevSessionDate,
+      sessionDate,
+      prevClose: prevDaySymbols?.[meta.symbol]?.close,
+      calendarSessionDates,
+    })
+    if (path === null || path.settlementStatus === 'UNVERIFIED_SPLIT') continue
+    const rthRetBps = (endClose * 10_000) / path.sessionOpen - 10_000
+    const gapBps =
+      path.settlementStatus === 'VALID' && path.prevClose !== null
+        ? (path.sessionOpen * 10_000) / path.prevClose - 10_000
+        : null
+    if (Number.isFinite(rthRetBps)) rthReturns.push(rthRetBps)
+    if (gapBps !== null && Number.isFinite(gapBps)) gaps.push(gapBps)
+    if (meta.cluster !== 'BROAD_INDEX') continue
+    const quote = quotesBySymbol.get(meta.symbol) ?? null
+    const stats = extractObservedWindowStats(symbolBars, lookbackStartMinute, endMinute)
+    if (!isValidPositiveQuote(quote) || stats === null || !Number.isFinite(rthRetBps)) continue
+    benchmarks.push({
+      si,
+      spreadBps: quote.spreadBps,
+      dvolUsd: dvolBySymbol.get(meta.symbol) ?? 0,
+      windowDollarVolumeUsd: stats.windowDollarVolumeUsd,
+      rthRetBps,
+      gapBps: gapBps !== null && Number.isFinite(gapBps) ? gapBps : null,
+    })
+  }
+  benchmarks.sort(
+    (a, b) =>
+      a.spreadBps - b.spreadBps ||
+      b.dvolUsd - a.dvolUsd ||
+      b.windowDollarVolumeUsd - a.windowDollarVolumeUsd ||
+      a.si - b.si,
+  )
+  const bench = benchmarks[0]
+  const medianRth =
+    rthReturns.length >= OBSERVED_P2_RANKING_CONFIG.minValidUniverseSymbols ? medianFiniteValues(rthReturns) : null
+  const medianGap =
+    gaps.length >= OBSERVED_P2_RANKING_CONFIG.minValidUniverseSymbols ? medianFiniteValues(gaps) : null
+  return {
+    benchGapBps: bench?.gapBps ?? medianGap,
+    benchRthRetBps: bench?.rthRetBps ?? medianRth,
+  }
+}
+
 export const xenonDecisionWindow = (
   manifest: XenonObservation['snapshot']['manifest'],
   protocol: XenonObservation['protocol'],
@@ -478,41 +688,38 @@ export const observedRollingContinuationRejection = (input: {
     return `Xenon target ${symbol} lacks a valid observed cutoff timestamp during grace`
   }
   const openNanos = BigInt(open) * 1_000_000n
-  const byMinute = new Map<number, Bar>()
-  for (const bar of bars) {
-    if (bar.symbol !== symbol || !bar.final) continue
-    if (bar.marketSession !== undefined && bar.marketSession !== 'regular') continue
-    const parsedIndex = (Date.parse(bar.eventAt) - open) / 60_000
-    if (
-      !Number.isInteger(parsedIndex) ||
-      parsedIndex < 0 ||
-      parsedIndex > minute ||
-      parseUtcNanos(bar.eventAt) !== openNanos + BigInt(parsedIndex) * 60_000_000_000n
-    ) {
-      continue
-    }
-    if (bar.ingestedAt !== undefined) {
-      const ingestedNanos = parseUtcNanos(bar.ingestedAt)
-      if (ingestedNanos === null || ingestedNanos > cutoffNanos) continue
-    }
-    if (byMinute.has(parsedIndex)) {
-      return `Xenon target ${symbol} has invalid or duplicate rolling evidence`
-    }
-    byMinute.set(parsedIndex, bar)
+  const indexedBars = indexXenonBarsBySymbol(bars, open, openNanos, minute, cutoffNanos)
+  if (Result.isFailure(indexedBars)) {
+    return `Xenon target ${symbol} has invalid or duplicate rolling evidence`
+  }
+  const bySymbol = indexedBars.success
+  const byMinute = bySymbol.get(symbol)
+  if (byMinute === undefined) {
+    return `Xenon target ${symbol} lacks completed rolling evidence`
   }
   const lookbackStartMinute = originatingMinute - rollingXenonSchedule.lookbackMinutes
-  const excluded = (manifest.candidateExclusions ?? []).some((entry) => entry.symbol === symbol)
+  const excludedSymbols = new Set((manifest.candidateExclusions ?? []).map((entry) => entry.symbol))
   const effectiveMaxQuoteAgeMs = manifest.maximumQuoteAgeMs ?? protocol?.maximumQuoteAgeMs
-  const quote = extractObservedQuote(
-    symbol,
-    latestQuotes?.[symbol],
-    cutoffNanos,
-    openNanos,
-    effectiveMaxQuoteAgeMs,
-    excluded,
-  )
+  const quotesBySymbol = new Map<string, XenonObservedQuote | null>()
+  for (const meta of symbols) {
+    quotesBySymbol.set(
+      meta.symbol,
+      extractObservedQuote(
+        meta.symbol,
+        latestQuotes?.[meta.symbol],
+        cutoffNanos,
+        openNanos,
+        effectiveMaxQuoteAgeMs,
+        excludedSymbols.has(meta.symbol),
+      ),
+    )
+  }
+  const quote = quotesBySymbol.get(symbol) ?? null
   const windowStats = extractObservedWindowStats(byMinute, lookbackStartMinute, minute)
   let atrBps: number | undefined
+  const dvolBySymbol = new Map<string, number>()
+  let prevSessionDate: string | null = null
+  let prevDaySymbols: Readonly<Record<string, { readonly close: number }>> | undefined
   if (validHistory(xenonHistory)) {
     const ranges: number[] = []
     let valid = true
@@ -528,8 +735,47 @@ export const observedRollingContinuationRejection = (input: {
       }
       ranges.push(stats.rangeBps)
     }
-    if (valid) atrBps = computeObservedAtr10Bps(ranges, policy.atrLookbackSessions)
+    if (valid) {
+      atrBps = computeObservedAtr10Bps(ranges, policy.atrLookbackSessions)
+      const prevDay = xenonHistory.at(-1)
+      prevSessionDate = prevDay?.sessionDate ?? null
+      prevDaySymbols = prevDay?.symbols
+      const dvolTail = xenonHistory.slice(-policy.dvolLookbackSessions)
+      for (const meta of symbols) {
+        const dvols: number[] = []
+        for (const day of dvolTail) {
+          const st = day.symbols[meta.symbol]
+          if (st !== undefined && Number.isFinite(st.volume) && Number.isFinite(st.close) && st.volume >= 0 && st.close > 0) {
+            dvols.push(st.volume * st.close)
+          }
+        }
+        const med = medianFiniteValues(dvols)
+        if (med !== null && med > 0) dvolBySymbol.set(meta.symbol, med)
+      }
+    }
   }
+  const calendarSessionDates = isContinuousMarket(manifest.calendar)
+    ? []
+    : regularEquitySessions(manifest.calendar).map((day) => day.date)
+  const sessionPath = extractObservedSessionPath({
+    byMinute,
+    endMinute: minute,
+    prevSessionDate,
+    sessionDate: manifest.sessionDate,
+    prevClose: prevDaySymbols?.[symbol]?.close,
+    calendarSessionDates,
+  })
+  const benchmarkContext = resolveObservedGraceBenchmarkContext({
+    bySymbol,
+    lookbackStartMinute,
+    endMinute: minute,
+    prevSessionDate,
+    sessionDate: manifest.sessionDate,
+    prevDaySymbols,
+    calendarSessionDates,
+    dvolBySymbol,
+    quotesBySymbol,
+  })
   return observedP2ContinuationRejection({
     symbol,
     side,
@@ -538,6 +784,11 @@ export const observedRollingContinuationRejection = (input: {
     quote,
     windowStats,
     atrBps,
+    sessionPath,
+    dvolUsd: dvolBySymbol.get(symbol),
+    isEtf: portfolioRiskClusterForSymbol(symbol) === 'BROAD_INDEX',
+    benchGapBps: benchmarkContext.benchGapBps,
+    benchRthRetBps: benchmarkContext.benchRthRetBps,
   })
 }
 
@@ -746,10 +997,15 @@ export const evaluateXenonPlanWithFullBasket = (
         }
       : {}
   if (phaseTwo) {
+    const prevDay = xenonHistory.at(-1)
+    const calendarSessionDates = isContinuousMarket(manifest.calendar)
+      ? []
+      : regularEquitySessions(manifest.calendar).map((day) => day.date)
     let observedRankingInput:
       | {
           readonly quotes: readonly (XenonObservedQuote | null)[]
           readonly windowStats: readonly (XenonObservedBarWindowStats | null)[]
+          readonly sessionPaths: readonly (XenonObservedSessionPath | null)[]
         }
       | undefined
     if (observedP2Active && observedQuotes !== undefined) {
@@ -759,7 +1015,20 @@ export const evaluateXenonPlanWithFullBasket = (
           ? null
           : extractObservedWindowStats(symbolBars, signalLookbackStartMinute, originatingMinute)
       })
-      observedRankingInput = { quotes: observedQuotes, windowStats }
+      const sessionPaths = symbols.map(({ symbol }) => {
+        const symbolBars = bySymbol.get(symbol)
+        return symbolBars === undefined
+          ? null
+          : extractObservedSessionPath({
+              byMinute: symbolBars,
+              endMinute: originatingMinute,
+              prevSessionDate: prevDay?.sessionDate,
+              sessionDate,
+              prevClose: prevDay?.symbols[symbol]?.close,
+              calendarSessionDates,
+            })
+      })
+      observedRankingInput = { quotes: observedQuotes, windowStats, sessionPaths }
     }
     const p2Current = current(originatingMinute)
     const c150 = closes(signalLookbackStartMinute)
@@ -778,11 +1047,40 @@ export const evaluateXenonPlanWithFullBasket = (
       // Keep the checkpoint and any fills pinned. Only a pending leg needs
       // to confirm again on this completed bar before requesting an answer.
       if (observedP2Active) {
-        const observedAtr10Bps = planner.exportSignalMetrics().atr10Bps
+        const graceMetrics = planner.exportSignalMetrics()
+        const observedAtr10Bps = graceMetrics.atr10Bps
+        const dvolBySymbol = new Map<string, number>()
+        const quotesBySymbol = new Map<string, XenonObservedQuote | null>()
+        for (const [idx, meta] of symbols.entries()) {
+          dvolBySymbol.set(meta.symbol, graceMetrics.dvol10Usd[idx] ?? 0)
+          quotesBySymbol.set(meta.symbol, observedQuotes?.[idx] ?? null)
+        }
+        const benchmarkContext = resolveObservedGraceBenchmarkContext({
+          bySymbol,
+          lookbackStartMinute: signalLookbackStartMinute,
+          endMinute: minute,
+          prevSessionDate: prevDay?.sessionDate,
+          sessionDate,
+          prevDaySymbols: prevDay?.symbols,
+          calendarSessionDates,
+          dvolBySymbol,
+          quotesBySymbol,
+        })
         orders = orders.filter((order) => {
           if (order.action !== 'ENTER') return true
           const bars = bySymbol.get(order.symbol)
           const symbolIndex = symbolIndexByName.get(order.symbol)
+          const sessionPath =
+            bars === undefined
+              ? null
+              : extractObservedSessionPath({
+                  byMinute: bars,
+                  endMinute: minute,
+                  prevSessionDate: prevDay?.sessionDate,
+                  sessionDate,
+                  prevClose: prevDay?.symbols[order.symbol]?.close,
+                  calendarSessionDates,
+                })
           return (
             observedP2ContinuationRejection({
               symbol: order.symbol,
@@ -793,6 +1091,11 @@ export const evaluateXenonPlanWithFullBasket = (
               windowStats:
                 bars === undefined ? null : extractObservedWindowStats(bars, signalLookbackStartMinute, minute),
               atrBps: symbolIndex === undefined ? undefined : observedAtr10Bps[symbolIndex],
+              sessionPath,
+              dvolUsd: dvolBySymbol.get(order.symbol),
+              isEtf: portfolioRiskClusterForSymbol(order.symbol) === 'BROAD_INDEX',
+              benchGapBps: benchmarkContext.benchGapBps,
+              benchRthRetBps: benchmarkContext.benchRthRetBps,
             }) === undefined
           )
         })

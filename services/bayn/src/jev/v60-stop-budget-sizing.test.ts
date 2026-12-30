@@ -1193,12 +1193,13 @@ describe('V60 executable stop-limit risk budget and held risk accounting', () =>
 
   test('frozen executable receipt end-to-end (LONG and SHORT) enforces V60 stop budget, replays identically, and leaves central protocol hashes unchanged', async () => {
     expect(v59EquityPolicyHash).toBe('4434dd22b49c179c597ed344c88618c0d60e03bfb1ae90ed79fb452bcf4e9d89')
-    expect(v60EquityPolicyHash).toBe('1b3ab9317849189b35aaf7ff66c5a233f99fc1585a6fd62b34b45f01146dafab')
+    expect(v60EquityPolicyHash).not.toBe('1b3ab9317849189b35aaf7ff66c5a233f99fc1585a6fd62b34b45f01146dafab')
+    expect(v60EquityPolicyHash).toBe('32968376842bfb2265ac71e6041acfd734688f95e21a689255cd7d571ea1f2d5')
     expect(Result.getOrThrow(portfolioRiskPolicyHash(v60PortfolioRiskPolicy))).toBe(
       '8e76ec33f9bbaae10073c14d85d3b1694c6b5d7c126292da664d0990e63458dd',
     )
     expect(candidateJevProtocolV60Identity.protocolHash).toBe(
-      'bbf18055a5feab8c4529f7dd0a6eebeb5659e5cdc7c4bc67ec427bcb0d5933d9',
+      'b23cae68e54efd00a5abaca2f4937e85a1e54270f3eabbfdafbb2e78570b12ed',
     )
 
     for (const side of ['LONG', 'SHORT'] as const) {

@@ -1527,7 +1527,8 @@ export class XenonIntradayCorePlanner {
       if (input.observedRanking !== undefined) {
         const obsQuotes = this.projectObserved(input.observedRanking.quotes)
         const obsStats = this.projectObserved(input.observedRanking.windowStats)
-        if (obsQuotes.length !== nSym || obsStats.length !== nSym) return orders
+        const obsPaths = this.projectObserved(input.observedRanking.sessionPaths)
+        if (obsQuotes.length !== nSym || obsStats.length !== nSym || obsPaths.length !== nSym) return orders
         const selected = selectObservedP2Candidates({
           policy: this.policy,
           symbols: this.symbols,
@@ -1537,7 +1538,7 @@ export class XenonIntradayCorePlanner {
           val150,
           atr,
           dvol: dv,
-          observed: { quotes: obsQuotes, windowStats: obsStats },
+          observed: { quotes: obsQuotes, windowStats: obsStats, sessionPaths: obsPaths },
           ...(input.eligibleCandidate === undefined ? {} : { eligibleCandidate: input.eligibleCandidate }),
           ...(input.pinnedSymbols === undefined ? {} : { pinnedSymbols: input.pinnedSymbols }),
         })

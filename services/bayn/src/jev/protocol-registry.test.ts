@@ -146,12 +146,13 @@ describe('jevProtocolRegistry', () => {
     expect(candidateJevProtocolV59Identity.protocolHash).toBe(
       'f6b0f64f33020871a350e2e053285d614e4d85f695616bf78362b6578673d452',
     )
-    expect(v60EquityPolicyHash).toBe('1b3ab9317849189b35aaf7ff66c5a233f99fc1585a6fd62b34b45f01146dafab')
+    expect(v60EquityPolicyHash).not.toBe('1b3ab9317849189b35aaf7ff66c5a233f99fc1585a6fd62b34b45f01146dafab')
+    expect(v60EquityPolicyHash).toBe('32968376842bfb2265ac71e6041acfd734688f95e21a689255cd7d571ea1f2d5')
     expect(candidateJevProtocolV60Identity.parameterHash).toBe(
-      'dbb7269897ba243c71cb9e48aac47387448fcd952e89b1b8478a5d70affb43d4',
+      '4885de2c52025c1360fd3d3ed6df2b2735223171cafc581c4269acf3964d30bf',
     )
     expect(candidateJevProtocolV60Identity.protocolHash).toBe(
-      'bbf18055a5feab8c4529f7dd0a6eebeb5659e5cdc7c4bc67ec427bcb0d5933d9',
+      'b23cae68e54efd00a5abaca2f4937e85a1e54270f3eabbfdafbb2e78570b12ed',
     )
   })
 
