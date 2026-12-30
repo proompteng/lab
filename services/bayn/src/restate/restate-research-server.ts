@@ -98,6 +98,21 @@ export const configuredJevRehearsal = (sourceRevision: string) =>
     return makeJevRehearsalProbe(key, proxy)
   })
 
+export const researchMetricsEndpoint = (candidate: string | undefined) => {
+  const endpoint = decodeOtlpMetricsEndpoint(candidate)
+  if (endpoint._tag === 'Invalid') {
+    return Effect.logWarning('Bayn research OTLP metrics are disabled because their endpoint is invalid').pipe(
+      Effect.annotateLogs({ reason: endpoint.reason }),
+      Effect.as(undefined),
+    )
+  }
+  return Effect.succeed(
+    endpoint._tag === 'Configured'
+      ? endpoint.url
+      : 'http://observability-mimir-gateway.observability.svc.cluster.local/otlp/v1/metrics',
+  )
+}
+
 export const researchServerProgram = Effect.gen(function* () {
   const config = yield* researchServerConfig
   yield* Effect.fromResult(validateResearchApprovalKey(config.approvalKey))
@@ -191,27 +206,25 @@ export const researchServerProgram = Effect.gen(function* () {
       yield* bootstrapJevRehearsal(config.ingressOrigin, config.sourceRevision).pipe(Effect.forkScoped)
     return yield* Effect.never
   })
-  const configuredMetrics = decodeOtlpMetricsEndpoint(telemetryConfig.metricsEndpoint)
-  const metricsUrl =
-    configuredMetrics._tag === 'Configured'
-      ? configuredMetrics.url
-      : 'http://observability-mimir-gateway.observability.svc.cluster.local/otlp/v1/metrics'
+  const metricsUrl = yield* researchMetricsEndpoint(telemetryConfig.metricsEndpoint)
   return yield* serve.pipe(
     // @effect-diagnostics-next-line strictEffectProvide:off -- isolated server owns its HTTP and database resource scopes
     Effect.provide(
       Layer.mergeAll(
-        OtlpMetrics.layer({
-          url: metricsUrl,
-          resource: {
-            serviceName: 'bayn-research',
-            serviceVersion: config.sourceRevision,
-            ...(telemetryConfig.instanceId === undefined
-              ? {}
-              : { attributes: { 'service.instance.id': telemetryConfig.instanceId } }),
-          },
-          exportInterval: '30 seconds',
-          shutdownTimeout: '3 seconds',
-        }).pipe(Layer.provide(Layer.mergeAll(NodeHttpClient.layerNodeHttp, OtlpSerialization.layerProtobuf))),
+        metricsUrl === undefined
+          ? Layer.empty
+          : OtlpMetrics.layer({
+              url: metricsUrl,
+              resource: {
+                serviceName: 'bayn-research',
+                serviceVersion: config.sourceRevision,
+                ...(telemetryConfig.instanceId === undefined
+                  ? {}
+                  : { attributes: { 'service.instance.id': telemetryConfig.instanceId } }),
+              },
+              exportInterval: '30 seconds',
+              shutdownTimeout: '3 seconds',
+            }).pipe(Layer.provide(Layer.mergeAll(NodeHttpClient.layerNodeHttp, OtlpSerialization.layerProtobuf))),
         NodeHttpClient.layerNodeHttp,
         NodeServices.layer,
         PostgresClientLive(
