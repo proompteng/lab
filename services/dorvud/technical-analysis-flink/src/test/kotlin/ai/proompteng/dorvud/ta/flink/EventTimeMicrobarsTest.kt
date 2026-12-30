@@ -23,6 +23,8 @@ import org.apache.flink.streaming.api.watermark.Watermark
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord
 import org.apache.flink.streaming.util.KeyedOneInputStreamOperatorTestHarness
 import org.apache.flink.util.Collector
+import org.apache.flink.util.clock.RelativeClock
+import org.apache.flink.util.clock.SystemClock
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.ObjectInputStream
@@ -239,21 +241,29 @@ class EventTimeMicrobarsTest {
   }
 
   @Test fun `savepoint restore quarantines already finalized backfill trades while conserving open and gap windows`() {
+    val initialPublishTime = start.plusSeconds(3)
+    val replayTime = start.plusSeconds(15_938)
     val snapshot =
       harness().use { h ->
         h.open()
+        h.setProcessingTime(initialPublishTime.toEpochMilli())
         h.processElement(StreamRecord(trade(100, 100.0, 1, symbol = "NVDA")))
         h.processElement(StreamRecord(trade(1_100, 101.0, 2, symbol = "NVDA")))
         h.processWatermark(Watermark(start.plusSeconds(2).toEpochMilli()))
-        assertEquals(listOf(1L, 2L), h.extractOutputValues().map { it.seq })
+        val initial: List<Envelope<MicroBarPayload>> = h.extractOutputValues()
+        assertEquals(listOf(1L, 2L), initial.map { it.seq })
+        assertEquals(listOf(initialPublishTime, initialPublishTime), initial.map { it.ingestTs })
         h.processElement(StreamRecord(trade(2_500, 102.0, 10, symbol = "NVDA")))
-        h.snapshot(1, start.plusSeconds(3).toEpochMilli())
+        h.snapshot(1, initialPublishTime.toEpochMilli())
       }
     harness().use { h ->
       h.initializeState(snapshot)
       h.open()
+      h.setProcessingTime(replayTime.toEpochMilli())
+      val identicalReplay = trade(100, 100.0, 1, symbol = "NVDA")
       val backfillFirst = trade(200, 99.0, 20, symbol = "NVDA", source = "rest")
       val backfillSecond = trade(1_200, 98.0, 21, symbol = "NVDA", source = "rest")
+      h.processElement(StreamRecord(identicalReplay))
       h.processElement(StreamRecord(backfillFirst))
       h.processElement(StreamRecord(backfillSecond))
       h.processElement(StreamRecord(trade(2_500, 102.0, 10, symbol = "NVDA")))
@@ -265,7 +275,7 @@ class EventTimeMicrobarsTest {
         h
           .getSideOutput(MicrobarProcessFunction.lateTradeOutput)
           .map { it.value.offset }
-      assertEquals(listOf(20L, 21L), lateOffsets)
+      assertEquals(listOf(1L, 20L, 21L), lateOffsets)
       val emitted: List<Envelope<MicroBarPayload>> = h.extractOutputValues()
       val nvda = emitted.filter { it.symbol == "NVDA" }
       assertEquals(listOf(start.plusSeconds(3), start.plusSeconds(4)), nvda.map { it.eventTs })
@@ -388,9 +398,35 @@ class EventTimeMicrobarsTest {
     val context =
       object : WatermarkGeneratorSupplier.Context, TimestampAssignerSupplier.Context {
         override fun getMetricGroup(): MetricGroup = UnregisteredMetricsGroup()
+
+        override fun getInputActivityClock(): RelativeClock = SystemClock.getInstance()
       }
     assertNotNull(restored.createTimestampAssigner(context))
     assertNotNull(restored.createWatermarkGenerator(context))
+
+    var activityNowMs = 0L
+    val pausableClock =
+      object : RelativeClock {
+        override fun relativeTimeMillis(): Long = activityNowMs
+
+        override fun relativeTimeNanos(): Long = activityNowMs * 1_000_000L
+      }
+    val pausableContext =
+      object : WatermarkGeneratorSupplier.Context {
+        override fun getMetricGroup(): MetricGroup = UnregisteredMetricsGroup()
+
+        override fun getInputActivityClock(): RelativeClock = pausableClock
+      }
+    val output = RecordingWatermarkOutput()
+    val generator = restored.createWatermarkGenerator(pausableContext)
+    generator.onPeriodicEmit(output)
+    assertEquals(0, output.idleCalls)
+    activityNowMs = 29_999L
+    generator.onPeriodicEmit(output)
+    assertEquals(0, output.idleCalls)
+    activityNowMs = 30_000L
+    generator.onPeriodicEmit(output)
+    assertEquals(1, output.idleCalls)
   }
 
   private class RecordingWatermarkOutput : WatermarkOutput {

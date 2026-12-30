@@ -128,11 +128,14 @@ private class PartitionedTradeWatermarkSupplier(
 ) : WatermarkGeneratorSupplier<RecordedTrade> {
   override fun createWatermarkGenerator(
     context: WatermarkGeneratorSupplier.Context,
-  ): WatermarkGenerator<RecordedTrade> =
-    PartitionedTradeWatermarkGenerator(
+  ): WatermarkGenerator<RecordedTrade> {
+    val clock = context.inputActivityClock
+    return PartitionedTradeWatermarkGenerator(
       maxOutOfOrderMs = maxOutOfOrderMs,
       idleTimeoutMs = idleTimeoutMs,
+      nowMillis = clock::relativeTimeMillis,
     )
+  }
 }
 
 internal class PartitionedTradeWatermarkGenerator(
