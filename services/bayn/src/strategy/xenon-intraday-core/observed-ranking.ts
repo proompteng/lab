@@ -2,6 +2,7 @@ import type { XenonIntradayCorePolicy } from './policy'
 import type { XenonCluster, XenonOrderSide, XenonSymbolMeta } from './signals'
 
 export const OBSERVED_P2_RANKING_CONFIG = Object.freeze({
+  returnEndpointPrice: 'bar_vwap',
   minValidUniverseSymbols: 4,
   minBenchmarkReturnBps: 10,
   maxObservedSpreadBps: 25,
@@ -29,6 +30,8 @@ export interface XenonObservedQuote {
 }
 
 export interface XenonObservedBarWindowStats {
+  readonly startVwap: number
+  readonly endVwap: number
   readonly retRecentBps: number | null
   readonly windowVwap: number | null
   readonly windowDollarVolumeUsd: number
@@ -96,10 +99,28 @@ const medianFinite = (values: readonly number[]): number => {
   return lo === undefined ? hi : 0.5 * (lo + hi)
 }
 
+export const observedP2ReturnBps = (
+  stats: Pick<XenonObservedBarWindowStats, 'startVwap' | 'endVwap'> | null | undefined,
+): number | null => {
+  if (
+    stats === null ||
+    stats === undefined ||
+    !Number.isFinite(stats.startVwap) ||
+    stats.startVwap <= 0 ||
+    !Number.isFinite(stats.endVwap) ||
+    stats.endVwap <= 0
+  ) {
+    return null
+  }
+  const retBps = relativeBps(stats.endVwap, stats.startVwap)
+  return Number.isFinite(retBps) ? retBps : null
+}
+
 const isValidObservedWindowStats = (
   stats: XenonObservedBarWindowStats | null | undefined,
 ): stats is XenonObservedBarWindowStats & { readonly pathEfficiency: number } => {
   if (stats === null || stats === undefined) return false
+  if (observedP2ReturnBps(stats) === null) return false
   if (!Number.isFinite(stats.windowDollarVolumeUsd) || stats.windowDollarVolumeUsd <= 0) return false
   if (stats.retRecentBps !== null && !Number.isFinite(stats.retRecentBps)) return false
   if (stats.windowVwap !== null && (!Number.isFinite(stats.windowVwap) || stats.windowVwap <= 0)) return false
@@ -207,10 +228,6 @@ export const observedP2ContinuationRejection = (input: {
   if (!Number.isFinite(startClose) || startClose <= 0 || !Number.isFinite(endClose) || endClose <= 0) {
     return `Xenon target ${symbol} has invalid or duplicate rolling evidence`
   }
-  const retBps = relativeBps(endClose, startClose)
-  if (!Number.isFinite(retBps)) {
-    return `Xenon target ${symbol} has invalid or duplicate rolling evidence`
-  }
   const config = OBSERVED_P2_RANKING_CONFIG
   if (!isValidPositiveQuote(quote)) {
     return `Xenon target ${symbol} lacks a valid observed quote during grace`
@@ -237,6 +254,13 @@ export const observedP2ContinuationRejection = (input: {
   if (atrBps === undefined || !Number.isFinite(atrBps) || atrBps <= 0) {
     return `Xenon target ${symbol} lacks valid volatility evidence during grace`
   }
+  if (!isValidObservedWindowStats(windowStats)) {
+    return `Xenon target ${symbol} lacks valid rolling window evidence during grace`
+  }
+  const retBps = observedP2ReturnBps(windowStats)
+  if (retBps === null) {
+    return `Xenon target ${symbol} lacks valid rolling window evidence during grace`
+  }
   const netRetBps = sideSign * retBps - 2 * quote.spreadBps
   if (!Number.isFinite(netRetBps) || netRetBps < config.minNetSignalBps) {
     return `Xenon target ${symbol} no longer confirms the ${config.minNetSignalBps}bp net rolling signal during grace`
@@ -244,9 +268,6 @@ export const observedP2ContinuationRejection = (input: {
   const volNormNetSignal = netRetBps / Math.max(atrBps, 50)
   if (!Number.isFinite(volNormNetSignal) || volNormNetSignal < config.minVolNormNetSignal) {
     return `Xenon target ${symbol} net signal falls below volatility floor during grace`
-  }
-  if (!isValidObservedWindowStats(windowStats)) {
-    return `Xenon target ${symbol} lacks valid rolling window evidence during grace`
   }
   const reversalLimit = Math.max(config.maxRecentReversalAbsBps, config.maxRecentReversalFraction * Math.abs(retBps))
   if (windowStats.retRecentBps !== null && sideSign * windowStats.retRecentBps < -reversalLimit) {
@@ -321,8 +342,8 @@ export const selectObservedP2Candidates = (input: {
     if (val150[si] !== true || prevPx === undefined || !Number.isFinite(prevPx) || prevPx <= 0) continue
     const stats = observed.windowStats[si]
     if (!isValidObservedWindowStats(stats)) continue
-    const retBps = relativeBps(px, prevPx)
-    if (!Number.isFinite(retBps)) continue
+    const retBps = observedP2ReturnBps(stats)
+    if (retBps === null) continue
 
     const quote = observed.quotes[si]
     if (quote !== null && !isValidPositiveQuote(quote)) continue

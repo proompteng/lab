@@ -194,7 +194,7 @@ const makeObservation = (options: {
           ...(ov?.low === undefined ? {} : { low: ov.low }),
           close,
           volume: volOv?.volume ?? ov?.volume ?? 1_000,
-          ...(ov?.vwap === undefined ? {} : { vwap: ov.vwap }),
+          vwap: ov?.vwap === undefined ? close : ov.vwap,
           ...(ov?.ingestedAt === undefined ? {} : { ingestedAt: ov.ingestedAt }),
           ...(ov?.marketSession === undefined ? {} : { marketSession: ov.marketSession }),
         }
@@ -868,32 +868,42 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     const refLeakObs = makeObservation({
       minute: 180,
       protocol: candidateJevProtocolV60Document,
-      ret30Bps: { QQQ: 30, AMD: 100, NVDA: 80, MSFT: 85 },
+      ret30Bps: { QQQ: 30, AMD: 40, NVDA: 35, MSFT: 45 },
       barOverrides: [
         {
           symbol: 'AMD',
           minute: 150,
-          open: 100,
-          high: 105,
-          low: 100,
-          close: 100,
+          open: 100.28,
+          high: 100.6,
+          low: 100.25,
+          close: 100.3,
           volume: 100_000_000,
-          vwap: 104,
+          vwap: 100.5,
         },
-        ...Array.from({ length: 30 }, (_, i) => {
+        ...Array.from({ length: 29 }, (_, i) => {
           const t = 151 + i
-          const c = closeAt(100, t)
+          const c = 100.3 + (0.1 * (t - 150)) / 30
           return {
             symbol: 'AMD',
             minute: t,
-            open: c * 0.9999,
-            high: c * 1.0005,
-            low: c * 0.9995,
+            open: c - 0.01,
+            high: c + 0.02,
+            low: c - 0.02,
             close: c,
             volume: 1_000,
             vwap: c,
           }
         }),
+        {
+          symbol: 'AMD',
+          minute: 180,
+          open: 100.39,
+          high: 101.1,
+          low: 100.35,
+          close: 100.4,
+          volume: 1_000,
+          vwap: 101.0,
+        },
       ],
     })
     expect(
@@ -914,6 +924,69 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     })
     expect(
       Result.getOrThrow(xenonEntryOrdersWithFeatures(zeroTradingVolObs, { featureFlags: flags })).map(
+        (c) => c.order.symbol,
+      ),
+    ).toEqual(['MSFT', 'NVDA', 'QQQ'])
+  })
+
+  test('computes P2 30m return from endpoint bar VWAPs, keeps close anchor, and fails closed on missing endpoint VWAP', () => {
+    const flags = OBSERVED_ON_FLAGS
+    const ret30Bps = { QQQ: 30, AMD: 15, NVDA: 60, MSFT: 50 }
+    // AMD: noisy final prints (start close 100.50, end close 100.15 -> -35bp) mask strong VWAP move (100.00 -> 100.90 -> +90bp).
+    // NVDA: noisy final prints (start close 99.70, end close 100.60 -> +90bp) inflate weak VWAP move (100.00 -> 100.05 -> +5bp).
+    // AVGO: null vwap at start minute 150 -> excluded (no fallback to close).
+    // INTC: null vwap at end minute 180 -> excluded (no fallback to close).
+    const obs = makeObservation({
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      ret30Bps,
+      barOverrides: [
+        { symbol: 'AMD', minute: 150, open: 100.0, high: 100.6, low: 99.9, close: 100.5, vwap: 100.0 },
+        { symbol: 'AMD', minute: 180, open: 100.2, high: 101.0, low: 100.1, close: 100.15, vwap: 100.9 },
+        { symbol: 'NVDA', minute: 150, open: 100.0, high: 100.1, low: 99.6, close: 99.7, vwap: 100.0 },
+        { symbol: 'NVDA', minute: 180, open: 100.05, high: 100.7, low: 99.95, close: 100.6, vwap: 100.05 },
+        { symbol: 'AVGO', minute: 150, close: 100.0, vwap: null },
+        { symbol: 'INTC', minute: 180, close: 100.5, vwap: null },
+        ...Array.from({ length: 29 }, (_, i) => ({
+          symbol: 'AMD',
+          minute: 151 + i,
+          open: 100.1,
+          high: 100.2,
+          low: 100.05,
+          close: 100.15,
+          vwap: 100.15,
+        })),
+      ],
+    })
+    const contexts = Result.getOrThrow(xenonEntryOrdersWithFeatures(obs, { featureFlags: flags }))
+    expect(contexts.map((c) => c.order.symbol)).toEqual(['AMD', 'MSFT', 'QQQ'])
+    const amd = contexts.find((c) => c.order.symbol === 'AMD')!
+    // Actual order/stop anchor remains originatingBar.close (100.15), not end bar vwap (100.90).
+    expect(amd.originatingBarCloseMicros).toBe(100_150_000n)
+    // Net signal reflects VWAP return (~90bp - 4bp spread = ~86bp).
+    expect(amd.rawSignalValue).toBeCloseTo(86, 1)
+
+    // Missing/null endpoint VWAP strictly excludes the symbol without falling back to bar.close.
+    const missingEndVwap = makeObservation({
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      ret30Bps: { QQQ: 30, AMD: 100, MSFT: 50, NVDA: 40 },
+      barOverrides: [{ symbol: 'AMD', minute: 180, close: 101.0, vwap: null }],
+    })
+    expect(
+      Result.getOrThrow(xenonEntryOrdersWithFeatures(missingEndVwap, { featureFlags: flags })).map(
+        (c) => c.order.symbol,
+      ),
+    ).toEqual(['MSFT', 'NVDA', 'QQQ'])
+
+    const missingStartVwap = makeObservation({
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      ret30Bps: { QQQ: 30, AMD: 100, MSFT: 50, NVDA: 40 },
+      barOverrides: [{ symbol: 'AMD', minute: 150, close: 100.0, vwap: null }],
+    })
+    expect(
+      Result.getOrThrow(xenonEntryOrdersWithFeatures(missingStartVwap, { featureFlags: flags })).map(
         (c) => c.order.symbol,
       ),
     ).toEqual(['MSFT', 'NVDA', 'QQQ'])

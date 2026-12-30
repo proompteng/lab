@@ -235,6 +235,7 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
       selection: OBSERVED_P2_RANKING_CONFIG,
       marketFacts: Object.keys(ObservedMarketSchema.fields).sort(),
     })
+    expect(OBSERVED_P2_RANKING_CONFIG.returnEndpointPrice).toBe('bar_vwap')
   })
 
   test('decodes v60 with exact leveraged Xenon limits and rejects invalid mutations', () => {

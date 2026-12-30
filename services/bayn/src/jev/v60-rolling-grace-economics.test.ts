@@ -623,6 +623,67 @@ describe('V60 observed P2 rolling grace economics', () => {
     }
   })
 
+  test('shares VWAP endpoint movement across selection, grace, and readiness and fails closed on missing grace VWAP', async () => {
+    const minute = 61
+    const openMs = Date.parse('2026-09-04T13:30:00.000Z')
+    const originRet = { QQQ: 35, AMD: 25, MSFT: 40 }
+    const spreadBps = { AMD: 2 }
+    const { fixture, target, closeAt } = await makeTargetForOrigin(
+      'LONG',
+      minute,
+      originRet,
+      spreadBps,
+      OBSERVED_ON_FLAGS,
+      { targetSymbol: 'AMD', plateauFromOffset: 8 },
+    )
+    expect(target.selectedSymbols).toEqual(['AMD'])
+
+    // Single-print downward crossing on grace bar close (100.08 -> +8bp gross, +4bp net < 10bp)
+    // while grace bar vwap stays at 100.25 (+25bp gross, +21bp net).
+    // Drift stays valid because quote mid sits near bar close (100.08), and windowVwap is lowered so close vs windowVwap passes.
+    const noisyCloseSnapshot = {
+      ...fixture.snapshot,
+      bars: fixture.snapshot.bars.map((bar) => {
+        if (bar.symbol !== 'AMD') return bar
+        const t = Math.round((Date.parse(bar.eventAt) - openMs) / MINUTE_MS)
+        if (t === minute) {
+          return { ...bar, open: 100.24, high: 100.3, low: 100.05, close: 100.08, vwap: 100.25 }
+        }
+        if (t >= 31 && t < minute) {
+          return { ...bar, open: 100.05, high: 100.3, low: 100.0, close: 100.08, vwap: 100.08 }
+        }
+        return bar
+      }),
+      latestQuotes: {
+        ...fixture.snapshot.latestQuotes,
+        AMD: {
+          ...fixture.snapshot.latestQuotes['AMD']!,
+          bidPrice: 100.07,
+          askPrice: 100.09,
+        },
+      },
+    }
+    expect(rollingEntryRejection(target, noisyCloseSnapshot)).toBeUndefined()
+
+    // Real VWAP drop on grace bar (vwap 100.05 -> +5bp gross, +1bp net) fails even with optimistic close print 100.25.
+    const droppedVwapSnapshot = withReplacedBar(fixture.snapshot, 'AMD', minute, openMs, (bar) => ({
+      ...bar,
+      open: 100.1,
+      high: 100.3,
+      low: 100.0,
+      close: closeAt('AMD', minute),
+      vwap: 100.05,
+    }))
+    expect(rollingEntryRejection(target, droppedVwapSnapshot)).toContain('10bp')
+
+    // Missing grace bar VWAP fails closed (no fallback to close).
+    const nullVwapSnapshot = withReplacedBar(fixture.snapshot, 'AMD', minute, openMs, (bar) => ({
+      ...bar,
+      vwap: null,
+    }))
+    expect(rollingEntryRejection(target, nullVwapSnapshot)).toContain('window')
+  })
+
   test('preserves legacy 3bp gross rule when xenonObservedRanking is OFF or on V59', async () => {
     const minute = 61
     const origin = 60

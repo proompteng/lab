@@ -321,6 +321,8 @@ const extractObservedWindowStats = (
   let vwapDollarVolumeUsd = 0
   let totalVolume = 0
   let vwapComplete = true
+  let startVwap: number | null = null
+  let endVwap: number | null = null
   const closesInWindow: number[] = []
   for (let t = startMinute; t <= endMinute; t++) {
     const bar = byMinute.get(t)
@@ -363,6 +365,14 @@ const extractObservedWindowStats = (
     if (bar.volume === 0) {
       if (t === startMinute || t === endMinute) return null
       continue
+    }
+    if (t === startMinute) {
+      if (bar.vwap === undefined || bar.vwap === null) return null
+      startVwap = bar.vwap
+    }
+    if (t === endMinute) {
+      if (bar.vwap === undefined || bar.vwap === null) return null
+      endVwap = bar.vwap
     }
     if (t >= volumeStartMinute) {
       totalVolume += bar.volume
@@ -410,8 +420,11 @@ const extractObservedWindowStats = (
       if (Number.isFinite(rawEff)) pathEfficiency = rawEff
     }
   }
+  if (startVwap === null || endVwap === null) return null
   const windowVwap = totalVolume > 0 && vwapComplete ? vwapDollarVolumeUsd / totalVolume : null
   return {
+    startVwap,
+    endVwap,
     retRecentBps,
     windowVwap: windowVwap !== null && Number.isFinite(windowVwap) && windowVwap > 0 ? windowVwap : null,
     windowDollarVolumeUsd: dollarVolumeUsd,

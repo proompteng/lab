@@ -46,6 +46,8 @@ const makeQuote = (
 }
 
 const makeStats = (overrides?: Partial<XenonObservedBarWindowStats>): XenonObservedBarWindowStats => ({
+  startVwap: 100,
+  endVwap: 100.15,
   retRecentBps: 10,
   windowVwap: 100,
   windowDollarVolumeUsd: 2_000_000,
@@ -86,6 +88,8 @@ const baseScenario = (options?: {
     const ret = options?.ret30Bps?.[s.symbol] ?? defaultRet
     const dir = ret >= 0 ? 1 : -1
     return makeStats({
+      startVwap: c150[i]!,
+      endVwap: px,
       retRecentBps: dir * Math.min(Math.abs(ret) * 0.25, 20),
       windowVwap: px * (1 - dir * 0.001),
       windowDollarVolumeUsd: 2_000_000,
@@ -224,8 +228,8 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
         NVDA: makeQuote(100.8 * (1 - 15 / 10_000), 2),
       },
       stats: {
-        AMD: makeStats({ retRecentBps: -25, windowVwap: 100.4, pathEfficiency: 0.7 }),
-        AVGO: makeStats({ retRecentBps: 10, windowVwap: 100.9, pathEfficiency: 0.7 }),
+        AMD: makeStats({ startVwap: 100, endVwap: 100.8, retRecentBps: -25, windowVwap: 100.4, pathEfficiency: 0.7 }),
+        AVGO: makeStats({ startVwap: 100, endVwap: 100.8, retRecentBps: 10, windowVwap: 100.9, pathEfficiency: 0.7 }),
       },
     })
 
@@ -647,18 +651,45 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       ret30Bps: { QQQ: 30, IWM: 25, AMD: 15, NVDA: 80, AVGO: 75, MSFT: 70, AAPL: 65, AMZN: 60 },
       stats: {
         // Higher windowDollarVolumeUsd lets QQQ win tie-break over IWM when both dvols are non-finite
-        QQQ: makeStats({ retRecentBps: 10, windowVwap: 100.2, windowDollarVolumeUsd: 5_000_000, pathEfficiency: 0.75 }),
+        QQQ: makeStats({
+          startVwap: 100,
+          endVwap: 100.3,
+          retRecentBps: 10,
+          windowVwap: 100.2,
+          windowDollarVolumeUsd: 5_000_000,
+          pathEfficiency: 0.75,
+        }),
         IWM: makeStats({
+          startVwap: 100,
+          endVwap: 100.25,
           retRecentBps: 10,
           windowVwap: 100.15,
           windowDollarVolumeUsd: 2_000_000,
           pathEfficiency: 0.75,
         }),
         // Malformed NaN / Infinity pathEfficiency must reject the candidate
-        NVDA: makeStats({ retRecentBps: 10, windowVwap: 100.7, pathEfficiency: Number.NaN }),
-        AVGO: makeStats({ retRecentBps: 10, windowVwap: 100.6, pathEfficiency: Number.POSITIVE_INFINITY }),
+        NVDA: makeStats({
+          startVwap: 100,
+          endVwap: 100.8,
+          retRecentBps: 10,
+          windowVwap: 100.7,
+          pathEfficiency: Number.NaN,
+        }),
+        AVGO: makeStats({
+          startVwap: 100,
+          endVwap: 100.75,
+          retRecentBps: 10,
+          windowVwap: 100.6,
+          pathEfficiency: Number.POSITIVE_INFINITY,
+        }),
         // Tiny float overshoot 1 + 1e-12 clips cleanly to 1
-        MSFT: makeStats({ retRecentBps: 10, windowVwap: 100.6, pathEfficiency: 1 + 1e-12 }),
+        MSFT: makeStats({
+          startVwap: 100,
+          endVwap: 100.7,
+          retRecentBps: 10,
+          windowVwap: 100.6,
+          pathEfficiency: 1 + 1e-12,
+        }),
       },
     })
     const badAtr = [...scenario.atr]
@@ -832,7 +863,12 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       const invalidStats = (stats: Partial<XenonObservedBarWindowStats>) => ({
         observed: {
           quotes: s.quotes,
-          windowStats: s.windowStats.with(qqq, makeStats({ retRecentBps: null, windowVwap: null, ...stats })),
+          windowStats: s.windowStats.with(qqq, {
+            ...s.windowStats[qqq]!,
+            retRecentBps: null,
+            windowVwap: null,
+            ...stats,
+          }),
         },
       })
       for (const override of [
@@ -1259,6 +1295,8 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
 
 describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries', () => {
   const validStats: XenonObservedBarWindowStats = {
+    startVwap: 100,
+    endVwap: 100.2,
     retRecentBps: 0,
     windowVwap: 100.1,
     windowDollarVolumeUsd: 1_000_000,
@@ -1284,7 +1322,7 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         startClose: 100,
         endClose: 100.14,
         quote: exactLongQuote,
-        windowStats: { ...validStats, windowVwap: 100.14 },
+        windowStats: { ...validStats, startVwap: 100, endVwap: 100.14, windowVwap: 100.14 },
         atrBps: 180,
       }),
     ).toBeUndefined()
@@ -1295,7 +1333,7 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         startClose: 100,
         endClose: 100.1399,
         quote: makeQuote(100.1399, 2, 10_000, 5_000),
-        windowStats: { ...validStats, windowVwap: 100.1399 },
+        windowStats: { ...validStats, startVwap: 100, endVwap: 100.1399, windowVwap: 100.1399 },
         atrBps: 180,
       }),
     ).toContain('10bp')
@@ -1309,7 +1347,7 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         startClose: 100,
         endClose: 99.86,
         quote: exactShortQuote,
-        windowStats: { ...validStats, windowVwap: 99.86 },
+        windowStats: { ...validStats, startVwap: 100, endVwap: 99.86, windowVwap: 99.86 },
         atrBps: 180,
       }),
     ).toBeUndefined()
@@ -1320,7 +1358,7 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         startClose: 100,
         endClose: 99.86,
         quote: makeQuote(99.86, 2, 4_999.99, 100_000),
-        windowStats: { ...validStats, windowVwap: 99.86 },
+        windowStats: { ...validStats, startVwap: 100, endVwap: 99.86, windowVwap: 99.86 },
         atrBps: 180,
       }),
     ).toContain('liquidity')
@@ -1333,7 +1371,7 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         startClose: 100,
         endClose: 100.19,
         quote: makeQuote(100.19, 2, 10_000, 10_000),
-        windowStats: { ...validStats, windowVwap: 100.19 },
+        windowStats: { ...validStats, startVwap: 100, endVwap: 100.19, windowVwap: 100.19 },
         atrBps: 300,
       }),
     ).toBeUndefined()
@@ -1344,7 +1382,7 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         startClose: 100,
         endClose: 100.19,
         quote: makeQuote(100.19, 2, 10_000, 10_000),
-        windowStats: { ...validStats, windowVwap: 100.19 },
+        windowStats: { ...validStats, startVwap: 100, endVwap: 100.19, windowVwap: 100.19 },
         atrBps: 301,
       }),
     ).toContain('volatility')
@@ -1365,7 +1403,7 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         startClose: 23.85,
         endClose: 24,
         quote: exactSpreadQuote,
-        windowStats: { ...validStats, windowVwap: 24 },
+        windowStats: { ...validStats, startVwap: 23.85, endVwap: 24, windowVwap: 24 },
         atrBps: 180,
       }),
     ).toBeUndefined()
@@ -1384,7 +1422,7 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         startClose: 23.8,
         endClose: 24,
         quote: overSpreadQuote,
-        windowStats: { ...validStats, windowVwap: 24 },
+        windowStats: { ...validStats, startVwap: 23.8, endVwap: 24, windowVwap: 24 },
         atrBps: 180,
       }),
     ).toContain('spread')
@@ -1397,7 +1435,7 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         startClose: 100,
         endClose: 100.2,
         quote: makeQuote(100.5507, 2, 10_000, 10_000),
-        windowStats: { ...validStats, windowVwap: 100.2 },
+        windowStats: { ...validStats, startVwap: 100, endVwap: 100.2, windowVwap: 100.2 },
         atrBps: 180,
       }),
     ).toBeUndefined()
@@ -1408,7 +1446,7 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         startClose: 100,
         endClose: 100.2,
         quote: makeQuote(100.56, 2, 10_000, 10_000),
-        windowStats: { ...validStats, windowVwap: 100.2 },
+        windowStats: { ...validStats, startVwap: 100, endVwap: 100.2, windowVwap: 100.2 },
         atrBps: 180,
       }),
     ).toContain('drift')
@@ -1419,7 +1457,7 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         startClose: 100,
         endClose: 100.2,
         quote: makeQuote(100.09, 2, 10_000, 10_000),
-        windowStats: { ...validStats, windowVwap: 100.2 },
+        windowStats: { ...validStats, startVwap: 100, endVwap: 100.2, windowVwap: 100.2 },
         atrBps: 180,
       }),
     ).toContain('drift')
@@ -1432,7 +1470,7 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         startClose: 100,
         endClose: 100.2,
         quote: makeQuote(100.2, 2, 10_000, 10_000),
-        windowStats: { ...validStats, retRecentBps: -8.01, windowVwap: 100.2 },
+        windowStats: { ...validStats, startVwap: 100, endVwap: 100.2, retRecentBps: -8.01, windowVwap: 100.2 },
         atrBps: 180,
       }),
     ).toContain('reversal')
@@ -1443,9 +1481,109 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         startClose: 100,
         endClose: 100.2,
         quote: makeQuote(100.2, 2, 10_000, 10_000),
-        windowStats: { ...validStats, windowVwap: 100.26 },
+        windowStats: { ...validStats, startVwap: 100, endVwap: 100.2, windowVwap: 100.26 },
         atrBps: 180,
       }),
     ).toContain('VWAP')
+  })
+
+  test('denoises single-print endpoint spread crossings using startVwap/endVwap while preserving close anchors and guards', () => {
+    // AMD has clean VWAP trend (+80bp: 100.00 -> 100.80) but noisy final prints (startClose 100.50, endClose 100.10 -> -40bp close return).
+    // NVDA has flat VWAP (+5bp: 100.00 -> 100.05) but noisy final prints (startClose 99.60, endClose 100.60 -> +100bp close return).
+    // Under close endpoints, NVDA wins and AMD is flipped negative. Under VWAP endpoints, AMD wins and NVDA fails threshold.
+    const scenario = baseScenario({
+      defaultRet30Bps: 20,
+      ret30Bps: {
+        QQQ: 30,
+        AMD: 10, // noisy endClose = 100.10
+        NVDA: 60, // noisy endClose = 100.60
+        MSFT: 50,
+      },
+      stats: {
+        AMD: {
+          ...makeStats({ retRecentBps: 5, windowVwap: 100.1, pathEfficiency: 0.75 }),
+          startVwap: 100.0,
+          endVwap: 100.8,
+        } as XenonObservedBarWindowStats,
+        NVDA: {
+          ...makeStats({ retRecentBps: 5, windowVwap: 100.55, pathEfficiency: 0.75 }),
+          startVwap: 100.0,
+          endVwap: 100.05,
+        } as XenonObservedBarWindowStats,
+      },
+    })
+    const amdIdx = symbols.findIndex((s) => s.symbol === 'AMD')
+    const nvdaIdx = symbols.findIndex((s) => s.symbol === 'NVDA')
+    const c150 = scenario.c150.with(amdIdx, 100.5).with(nvdaIdx, 99.6)
+    const planner = scenario.makePlanner()
+    const orders = planner.onBar(180, {
+      totalMinutes: 390,
+      positions: [],
+      cm: scenario.cm,
+      vm: scenario.vm,
+      c150,
+      valM: scenario.valM,
+      val150: scenario.val150,
+      observedRanking: { quotes: scenario.quotes, windowStats: scenario.windowStats },
+    })
+    const enters = orders.filter((o) => o.action === 'ENTER')
+    expect(enters.map((o) => o.symbol)).toEqual(['AMD', 'MSFT', 'QQQ'])
+    // Order/stop anchor remains anchored to cm[amdIdx] (100.10), not endVwap (100.80).
+    const amdOrder = enters.find((o) => o.symbol === 'AMD')!
+    expect(amdOrder.stopPrice).toBeCloseTo(100.1 * (1 - 150 / 10_000), 4)
+    // Net signal uses VWAP return (+80bp - 2*2bp = 76bp).
+    expect(planner.exportObservedP2()!.netSignalBpsBySymbol.get('AMD')).toBeCloseTo(76, 4)
+
+    // Continuation guard also uses VWAP return while keeping driftBps/windowVwap anchored to endClose.
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100.5,
+        endClose: 100.1,
+        quote: makeQuote(100.1, 2, 10_000, 10_000),
+        windowStats: {
+          ...validStats,
+          windowVwap: 100.1,
+          startVwap: 100.0,
+          endVwap: 100.2,
+        } as XenonObservedBarWindowStats,
+        atrBps: 180,
+      }),
+    ).toBeUndefined()
+    // Real VWAP drop fails continuation even if noisy close prints suggest +80bp.
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100.0,
+        endClose: 100.8,
+        quote: makeQuote(100.8, 2, 10_000, 10_000),
+        windowStats: {
+          ...validStats,
+          windowVwap: 100.8,
+          startVwap: 100.0,
+          endVwap: 100.05,
+        } as XenonObservedBarWindowStats,
+        atrBps: 180,
+      }),
+    ).toContain('10bp')
+    // Non-finite or non-positive endpoint VWAP fails closed.
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100.0,
+        endClose: 100.8,
+        quote: makeQuote(100.8, 2, 10_000, 10_000),
+        windowStats: {
+          ...validStats,
+          windowVwap: 100.8,
+          startVwap: 0,
+          endVwap: 100.8,
+        } as XenonObservedBarWindowStats,
+        atrBps: 180,
+      }),
+    ).toContain('window')
   })
 })

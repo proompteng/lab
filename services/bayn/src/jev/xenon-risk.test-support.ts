@@ -266,6 +266,7 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
       if (barMinute === minute) close = Number((100.0 + sign * 29 * 0.01).toFixed(4))
     } else {
       close = Date.parse(bar.eventAt) === openMs + (origin - 30) * 60_000 ? 100 : 100.2
+      if (origin >= 45) openPx = close
     }
     if (minute > origin && barMinute === minute) close = options?.graceCloses?.[bar.symbol] ?? close
     const high = Math.max(openPx, close) + 0.05
