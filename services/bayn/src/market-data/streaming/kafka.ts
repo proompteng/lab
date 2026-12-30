@@ -66,6 +66,7 @@ import {
   type StreamingProjection,
 } from './projection'
 import {
+  base64MarketTopics,
   kafkaProducerClockSkewAllowanceMs,
   marketSourceForTopic,
   marketSourceKind,
@@ -78,6 +79,7 @@ import { hasObservedEntryFeature } from './inputs'
 export interface KafkaMarketConfig {
   readonly webullBarsTopic?: string | undefined
   readonly technicalFeaturesTopic?: string | undefined
+  readonly taSignalsTopic?: string | undefined
   readonly brokers: readonly string[]
   readonly username: string
   readonly password: Redacted.Redacted<string>
@@ -146,17 +148,20 @@ export interface KafkaProjectionTransport {
 export type KafkaProjectionClosed =
   | { readonly _tag: 'Closed' }
   | { readonly _tag: 'ClosedAfterCoordinatorFailure'; readonly cause: unknown }
+export type KafkaTransportValueEncoding = 'utf-8' | 'base64'
 export type KafkaProjectionTransportFactory = (
   config: KafkaMarketConfig,
   epoch: string,
   captureRawIdentity?: boolean,
   captureRawValues?: boolean,
+  base64Topics?: ReadonlySet<string>,
 ) => KafkaProjectionTransport
 
 export const decodeKafkaTransportValue = (
   value: Buffer | undefined,
   captureRawIdentity = false,
   captureRawValues = false,
+  encoding: KafkaTransportValueEncoding = 'utf-8',
 ) => {
   if (value === undefined) {
     if (!captureRawIdentity) throw new Error('Kafka market message has no payload')
@@ -172,7 +177,7 @@ export const decodeKafkaTransportValue = (
     rawByteLength: value.byteLength,
     ...(captureRawIdentity ? { rawValueSha256: sha256(value) } : {}),
     ...(captureRawValues ? { rawValue: value } : {}),
-    value: value.toString('utf-8'),
+    value: encoding === 'base64' ? value.toString('base64') : value.toString('utf-8'),
   }
 }
 
@@ -180,7 +185,8 @@ export const kafkaCaptureDisposition = (previous: StreamingProjection, next: Str
   if (
     next.rejections !== previous.rejections ||
     next.technicalRejections !== previous.technicalRejections ||
-    next.webull.rejections !== previous.webull.rejections
+    next.webull.rejections !== previous.webull.rejections ||
+    next.taSignals.rejections !== previous.taSignals.rejections
   )
     return CaptureDisposition.Rejected
   return next.lastUnretainedBarSequence !== previous.lastUnretainedBarSequence ||
@@ -189,7 +195,8 @@ export const kafkaCaptureDisposition = (previous: StreamingProjection, next: Str
     next.trades !== previous.trades ||
     next.features !== previous.features ||
     next.technicalFeatures !== previous.technicalFeatures ||
-    next.webull.bars !== previous.webull.bars
+    next.webull.bars !== previous.webull.bars ||
+    next.taSignals.symbols !== previous.taSignals.symbols
     ? CaptureDisposition.Accepted
     : CaptureDisposition.Ignored
 }
@@ -204,7 +211,10 @@ export const platformaticProjectionTransport: KafkaProjectionTransportFactory = 
   epoch,
   captureRawIdentity = false,
   captureRawValues = false,
+  base64Topics,
 ) => {
+  const binaryTopics =
+    base64Topics ?? (config.taSignalsTopic === undefined ? undefined : new Set([config.taSignalsTopic]))
   const consumer = new Consumer<string, Buffer, string, string>({
     clientId: `bayn-market-${epoch}`,
     groupId: `${config.groupPrefix}-${epoch}`,
@@ -340,7 +350,9 @@ export const platformaticProjectionTransport: KafkaProjectionTransportFactory = 
               }
               pending = true
               const message = result.value
-              const payload = decodeKafkaTransportValue(message.value, captureRawIdentity, captureRawValues)
+              const encoding: KafkaTransportValueEncoding =
+                binaryTopics?.has(message.topic) === true ? 'base64' : 'utf-8'
+              const payload = decodeKafkaTransportValue(message.value, captureRawIdentity, captureRawValues, encoding)
               return {
                 done: false,
                 value: {
@@ -719,11 +731,11 @@ export const makeKafkaMarketProjection = (
         }).pipe(Effect.forkIn(owner))
       }
     }
-    let projection = emptyStreamingProjection(
-      'starting',
-      universe.find((source) => source.topics.technicalFeatures !== undefined)?.topics.technicalFeatures,
-      universe.find((source) => source.topics.webullBars !== undefined)?.topics.webullBars,
-    )
+    const technicalTopic = universe.find((source) => source.topics.technicalFeatures !== undefined)?.topics
+      .technicalFeatures
+    const webullTopic = universe.find((source) => source.topics.webullBars !== undefined)?.topics.webullBars
+    const taSignalsTopic = universe.find((source) => source.topics.taSignals !== undefined)?.topics.taSignals
+    let projection = emptyStreamingProjection('starting', technicalTopic, webullTopic, taSignalsTopic)
     let projectionConsumerSequence = 0
     let deliveredPositions = new Map<string, KafkaPartitionPosition>()
     let bootstrap: KafkaBootstrapEvidence | undefined
@@ -771,11 +783,7 @@ export const makeKafkaMarketProjection = (
             arrivalEnvelope: arrivals.measurement(),
           }),
         )
-        projection = emptyStreamingProjection(
-          epoch,
-          universe.find((source) => source.topics.technicalFeatures !== undefined)?.topics.technicalFeatures,
-          universe.find((source) => source.topics.webullBars !== undefined)?.topics.webullBars,
-        )
+        projection = emptyStreamingProjection(epoch, technicalTopic, webullTopic, taSignalsTopic)
         projectionConsumerSequence = 0
         deliveredPositions = new Map()
         bootstrap = undefined
@@ -812,9 +820,10 @@ export const makeKafkaMarketProjection = (
         ) {
           Queue.offerUnsafe(scheduleWake, undefined)
         }
+        const binaryTopics = base64MarketTopics(universe)
         const transport = yield* Effect.acquireRelease(
           Effect.try({
-            try: () => factory(config, epoch, captureEnabled, captureEnabled),
+            try: () => factory(config, epoch, captureEnabled, captureEnabled, binaryTopics),
             catch: (cause) => failure('connect', 'Kafka client acquisition failed', cause),
           }),
           (resource) =>
@@ -867,7 +876,9 @@ export const makeKafkaMarketProjection = (
           if (equity && topic === source.topics.quotes)
             return observedAtMs - marketQuoteMaximumAgeMs - rawClockPaddingMs
           const lookbackMinutes =
-            topic === source.topics.webullBars || !currentEntryMarketEnabled(marketSourceKind(source))
+            topic === source.topics.webullBars ||
+            topic === source.topics.taSignals ||
+            !currentEntryMarketEnabled(marketSourceKind(source))
               ? 2
               : equity && topic === source.topics.bars
                 ? equitySessionHistoryMinutes
@@ -887,7 +898,12 @@ export const makeKafkaMarketProjection = (
           const unique = new Set(sourceTopics)
           if (
             (marketSourceKind(source) === MarketKind.Equity && unique.size !== sourceTopics.length) ||
-            (marketSourceKind(source) === MarketKind.Crypto && (new Set(raw).size !== 1 || unique.size !== 2))
+            (marketSourceKind(source) === MarketKind.Crypto &&
+              (new Set(raw).size !== 1 ||
+                unique.size !== 2 ||
+                source.topics.technicalFeatures !== undefined ||
+                source.topics.webullBars !== undefined ||
+                source.topics.taSignals !== undefined))
           )
             return yield* failure('bootstrap', 'Market source topics violate their channel contract')
           for (const topic of unique) {
@@ -899,6 +915,8 @@ export const makeKafkaMarketProjection = (
             else group.push(topic)
           }
         }
+        if (universe.filter((source) => source.topics.taSignals !== undefined).length > 1)
+          return yield* failure('bootstrap', 'Market source topics violate their channel contract')
         const lowerTimestampMs = Math.min(...seekGroups.keys())
         const topics = [...owners.keys()]
         const starts = yield* operation('bootstrap', () => transport.offsets(topics, -2n))
@@ -1068,6 +1086,7 @@ export const makeKafkaMarketProjection = (
               if (
                 disposition === CaptureDisposition.Accepted &&
                 projection.lastUnretainedBarSequence === previousProjection.lastUnretainedBarSequence &&
+                projection.taSignals.symbols === previousProjection.taSignals.symbols &&
                 notifications !== undefined
               )
                 yield* notifications.changed(MarketChangeReason.Data)
@@ -1108,6 +1127,14 @@ export const makeKafkaMarketProjection = (
                 offset: record.offset,
               })
               Queue.offerUnsafe(progress, undefined)
+              if (projection.technicalRejections !== previousProjection.technicalRejections)
+                yield* Effect.logWarning('Kafka technical feature withheld', {
+                  epoch,
+                  topic: record.topic,
+                  partition: record.partition,
+                  offset: record.offset,
+                  rejection: projection.technicalRejections.at(-1),
+                })
               if (projection.webull.rejections !== previousProjection.webull.rejections)
                 yield* Effect.logWarning('Kafka Webull context withheld', {
                   epoch,
@@ -1115,6 +1142,14 @@ export const makeKafkaMarketProjection = (
                   partition: record.partition,
                   offset: record.offset,
                   rejection: projection.webull.rejections.at(-1),
+                })
+              if (projection.taSignals.rejections !== previousProjection.taSignals.rejections)
+                yield* Effect.logWarning('Kafka TA signal withheld', {
+                  epoch,
+                  topic: record.topic,
+                  partition: record.partition,
+                  offset: record.offset,
+                  rejection: projection.taSignals.rejections.at(-1),
                 })
               if (projection.webull.bars !== previousProjection.webull.bars) {
                 const arrivals = [...projection.webull.bars.values()].flatMap((bars) => {

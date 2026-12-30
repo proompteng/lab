@@ -34,6 +34,7 @@ let
   sourcePaths = [
     "services/bayn"
     "docs/bayn/jev-migration-acceptance-v2.json"
+    "services/dorvud/technical-analysis/src/main/resources/schemas/ta-signals.avsc"
   ];
   runtimeSource = lib.cleanSourceWith {
     src = repoRoot;

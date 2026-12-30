@@ -279,6 +279,8 @@ test('bayn-runtime-root.nix filters non-shipped research and colab paths while k
   expect(runtimeRootNix).toContain('(!(isUnder "services/bayn/research" rel) || isResearchTypecheckPath rel type)')
 
   const researchAsset = 'services/bayn/research/src/bayn_research/jev/jaggedness.json'
+  const taSchema = 'services/dorvud/technical-analysis/src/main/resources/schemas/ta-signals.avsc'
+  expect(runtimeRootNix).toContain(`"${taSchema}"`)
   const isUnder = (prefix: string, rel: string) => rel === prefix || rel.startsWith(`${prefix}/`)
   const isResearchTypecheckPath = (rel: string, type: 'directory' | 'regular') =>
     rel === researchAsset || (type === 'directory' && researchAsset.startsWith(`${rel}/`))
@@ -289,7 +291,8 @@ test('bayn-runtime-root.nix filters non-shipped research and colab paths while k
     (type === 'directory' ||
       ['package.json', 'bun.lock', 'bunfig.toml', '.npmrc', 'tsconfig.base.json'].includes(rel) ||
       isUnder('services/bayn', rel) ||
-      isUnder('docs/bayn/jev-migration-acceptance-v2.json', rel))
+      isUnder('docs/bayn/jev-migration-acceptance-v2.json', rel) ||
+      rel === taSchema)
 
   for (const ancestor of [
     'services/bayn/research',
@@ -300,6 +303,7 @@ test('bayn-runtime-root.nix filters non-shipped research and colab paths while k
     expect(allow(ancestor, 'directory'), ancestor).toBe(true)
   }
   expect(allow(researchAsset, 'regular')).toBe(true)
+  expect(allow(taSchema, 'regular')).toBe(true)
   expect(allow('services/bayn/src/index.ts', 'regular')).toBe(true)
   expect(allow('services/bayn/tools/ontology/auto-ontology-knowledge.ts', 'regular')).toBe(true)
   expect(allow('services/bayn/gepa/native.py', 'regular')).toBe(true)
