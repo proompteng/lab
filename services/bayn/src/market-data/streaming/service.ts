@@ -3,7 +3,6 @@ import { PgClient } from '@effect/sql-pg'
 
 import { operationalError } from '../../errors'
 import { canonicalJsonEqualV1 } from '../../hash'
-import { isFrozenEvidence } from '../../immutable-evidence'
 import { marketDataOperationError } from '../errors'
 import { IntradayMarketData, type IntradayMarketDataService, type IntradaySnapshotQuery } from '../intraday/model'
 import { persistIntradayRecordRows } from '../intraday/verification'
@@ -18,10 +17,7 @@ import { constructStreamingSnapshot, isOwnedMarketSnapshot } from './snapshot'
 import { snapshotCutMeasurement, snapshotFailureMeasurement } from './telemetry'
 
 const copyReference = (reference: StreamingVerifiedSnapshotReference): StreamingVerifiedSnapshotReference =>
-  Object.freeze({
-    ...reference,
-    manifest: isFrozenEvidence(reference.manifest) ? reference.manifest : structuredClone(reference.manifest),
-  })
+  Object.freeze({ ...reference, manifest: structuredClone(reference.manifest) })
 
 export const StreamingIntradayMarketDataLive = Layer.effect(
   IntradayMarketData,
