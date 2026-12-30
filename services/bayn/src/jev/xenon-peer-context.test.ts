@@ -34,6 +34,7 @@ import { OBSERVED_OFF_FLAGS, OBSERVED_ON_FLAGS } from './xenon-risk.test-support
 import {
   UNAVAILABLE_PEER_CONTEXT,
   buildPeerContextIndex,
+  matchedPeerCorrelation,
   peerContextForCandidate,
   peerContextFromIndex,
   type XenonPeerContext,
@@ -538,6 +539,54 @@ describe('xenon-peer-context request wiring, budget, policy, and hash invariants
 })
 
 describe('xenon-peer-context causal index parity and cache safety', () => {
+  test('pairs only eligible, unambiguous, completed returns through the originating minute', () => {
+    const steps = [0.001, -0.002, 0.002, 0.003, -0.001]
+    const origin = START_MIN + steps.length
+    const left = seriesFromLogSteps('NVDA', [...steps, 0.1])
+    const right = seriesFromLogSteps('QQQ', [...steps, -0.1])
+    const index = (bars: readonly TestBar[], exclude?: string) =>
+      buildPeerContextIndex({
+        sessionOpenAt,
+        windowEndMs: WINDOW_END_MS,
+        observedAt: new Date(OBSERVED_AT_MS).toISOString(),
+        startMinute: START_MIN,
+        endMinute: END_MIN,
+        eligibleSymbols: ELIGIBLE_UNIVERSE,
+        excludedSymbols: new Set(exclude ? [exclude] : []),
+        source: iexSource,
+        bars: toPeerBars([...left, ...bars]),
+      })!
+    const corr = (bars: readonly TestBar[], exclude?: string) =>
+      matchedPeerCorrelation(index(bars, exclude), 'NVDA', 'QQQ', origin)
+
+    expect(corr(right)).toBeCloseTo(1)
+    expect(corr([...right].reverse())).toBeCloseTo(1)
+    expect(corr(right, 'QQQ')).toBeNull()
+    expect(corr([...right, right[1]!])).toBeNull()
+    expect(corr(right.slice(1))).toBeNull()
+    expect(corr(right.map((bar, i) => (i === 2 ? { ...bar, close: Number.MIN_VALUE } : bar)))).toBeNull()
+    for (const invalid of [
+      { provider: 'other' },
+      { feed: 'sip' },
+      { universeSymbolHash: 'b'.repeat(64) },
+      { final: false },
+      { marketSession: 'extended' },
+      { ingestedAt: new Date(OBSERVED_AT_MS + 1).toISOString() },
+      { eventAt: at(START_MIN + 2).replace('.000Z', '.000000001Z') },
+    ]) {
+      expect(corr(right.map((bar, i) => (i === 2 ? { ...bar, ...invalid } : bar)))).toBeNull()
+    }
+    expect(corr(seriesFromLogSteps('QQQ', [0.001, 0, 0, 0, 0]))).toBeNull()
+    const constant = index(
+      seriesFromLogSteps(
+        'QQQ',
+        steps.map(() => 0.001),
+      ),
+    )
+    expect(matchedPeerCorrelation(constant, 'NVDA', 'QQQ', origin)).toBeNull()
+    expect(matchedPeerCorrelation(constant, 'QQQ', 'NVDA', origin)).toBeNull()
+  })
+
   const buildRollingV60Observation = () => {
     const minute = 180
     const retFor = (symbol: string) =>

@@ -518,7 +518,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
           result?.outcome === 'RECOVERED' &&
           result.action === 'WAITING' &&
           result.readiness !== undefined &&
-          [
+          ([
             DecisionReadinessReason.SnapshotUnavailable,
             DecisionReadinessReason.SnapshotCoverage,
             DecisionReadinessReason.SnapshotStale,
@@ -526,7 +526,9 @@ export const makeRecoveryFirstCycleDriverEffect = (
             DecisionReadinessReason.LookbackWarmup,
             DecisionReadinessReason.SignalWindowObserved,
             DecisionReadinessReason.DecisionPending,
-          ].includes(result.readiness.reason) &&
+          ].includes(result.readiness.reason) ||
+            (result.readiness.reason === DecisionReadinessReason.NoEligibleCandidate &&
+              result.entryAbstention === undefined)) &&
           result.cycle.state === CycleState.Active &&
           result.cycle.bindings.snapshotId === undefined &&
           result.cycle.bindings.decisionHash === undefined

@@ -27,6 +27,7 @@ import { evaluateXenonPlanWithFullBasket, xenonEntryOrdersWithFeatures } from '.
 
 const MINUTE_MS = 60_000
 const LOOKBACK = 30
+const staggeredRamp: Readonly<Record<string, number>> = { MSFT: 1, QQQ: -1 }
 
 const setHistoryRangeBps = (
   fixture: ReturnType<typeof makeObservedEntryFixture>,
@@ -70,6 +71,7 @@ const makeGraceBarClose = (input: {
   readonly graceRetBySymbol?: Readonly<Record<string, number>>
   readonly defaultRetBps?: number
   readonly plateauFromOffset?: number
+  readonly rampOffsets?: Readonly<Record<string, number>>
 }) => {
   const { sign, origin, minute, originRetBySymbol, graceRetBySymbol = {}, defaultRetBps = 5 } = input
   const startMin = origin - LOOKBACK
@@ -85,7 +87,11 @@ const makeGraceBarClose = (input: {
       return 100 * (1 + (sign * originRet) / 10_000)
     }
     const endRamp = plateauStart ?? origin
-    const frac = Math.min(1, (t - startMin) / Math.max(1, endRamp - startMin))
+    // Identical ramps and plateaus describe a single exposure. Alternate the other
+    // two legs' moves without changing AMD, the endpoints, or any grace close.
+    const step = t - startMin
+    const offset = (input.rampOffsets ?? staggeredRamp)[symbol] ?? 0
+    const frac = Math.min(1, (step + (step % 2) * offset) / Math.max(1, endRamp - startMin))
     return 100 * (1 + (sign * originRet * frac) / 10_000)
   }
 }
@@ -554,26 +560,27 @@ describe('V60 observed P2 rolling grace economics', () => {
         const originRet = { QQQ: 35, AMD: 22, MSFT: 45, NVDA: 17 }
         const graceRet = { AMD: 14 }
         const spreadBps = { AMD: 4, MSFT: 2, QQQ: 2 }
-        const closeAt = makeGraceBarClose({
+        const ramp = {
           sign,
           origin,
           minute,
           originRetBySymbol: originRet,
           graceRetBySymbol: graceRet,
           plateauFromOffset: 8,
-        })
+        } as const
+        const closeAt = makeGraceBarClose(ramp)
         const amdGraceMid = closeAt('AMD', minute)
-        const fixture = makeObservedEntryFixture({
+        const inputs = {
           minute,
-          closeAtMinute: closeAt,
           transformQuote: makeSpreadQuote({
             spreadBpsBySymbol: spreadBps,
             midOverrideBySymbol: { AMD: amdGraceMid },
           }),
-          tradePrice: (sym) => (sym === 'AMD' ? amdGraceMid : closeAt(sym, origin)),
+          tradePrice: (sym: string) => (sym === 'AMD' ? amdGraceMid : closeAt(sym, origin)),
           xenonFilledSymbols: ['MSFT'],
           heldPosition: { symbol: 'MSFT', side },
-        })
+        }
+        const fixture = makeObservedEntryFixture({ ...inputs, closeAtMinute: closeAt })
         const plan = Result.getOrThrow(
           evaluateXenonPlanWithFullBasket(fixture.owned.verified, { graceMinutes: 2, featureFlags }),
         )
@@ -595,7 +602,17 @@ describe('V60 observed P2 rolling grace economics', () => {
         const pricing = buildPricingSnapshot(fixture, 'QQQ', closeAt('QQQ', origin), 2)
         const compiled = Result.getOrThrow(compileJevEntry(target, fixture.snapshot, pricing, { featureFlags }))
         expect(compiled.decision.selectedSymbols).toEqual(['QQQ'])
-        expect(quantityScale > 0n).toBe(true)
+        expect(BigInt(target.exitPolicy.plans['QQQ']!.maximumQuantityAtoms)).toBeGreaterThanOrEqual(quantityScale)
+
+        const shared = makeObservedEntryFixture({
+          ...inputs,
+          closeAtMinute: makeGraceBarClose({ ...ramp, rampOffsets: {} }),
+        })
+        const duplicate = await buildBatchResultForFixture(shared, featureFlags)
+        expect(duplicate.calledSymbols).toEqual(['QQQ'])
+        const blocked = Result.getOrThrow(decideJevEntry(duplicate.evidence, { featureFlags }))
+        expect(blocked.selectedSymbols).toEqual([])
+        expect(blocked.entryPlanRejections['QQQ']).toBe('NO_FUNDED_CANDIDATES')
       },
     )
   }
