@@ -1456,10 +1456,10 @@ impl ControlPlane {
                 }
                 Ok(_) => return Ok(()),
                 Err(kube::Error::Api(error)) if error.code == 404 => return Ok(()),
-                Err(_) => return Err(Status::unavailable("run sleep fence cleanup unavailable")),
+                Err(_) => return Err(Status::unavailable("run pin cleanup unavailable")),
             }
         }
-        Err(Status::unavailable("run sleep fence cleanup conflicted"))
+        Err(Status::unavailable("run pin cleanup conflicted"))
     }
 
     async fn set_run_pin(
@@ -1477,16 +1477,16 @@ impl ControlPlane {
             .annotations
             .as_ref()
             .and_then(|a| a.get(crate::activity::ACTIVE_RUN_ANNOTATION));
-        if current.is_some_and(|value| crate::activity::is_idle_sleep_claim(value)) {
+        if crate::activity::legacy_idle_marker(agent) {
             return if active {
-                Err(Status::unavailable("workspace is entering idle sleep"))
+                Err(Status::unavailable("workspace transition pending"))
             } else {
                 Ok(())
             };
         }
         let mut pins: BTreeSet<String> = match current {
             Some(value) => serde_json::from_str(value)
-                .map_err(|_| Status::failed_precondition("invalid active run sleep fence"))?,
+                .map_err(|_| Status::failed_precondition("invalid active run pin"))?,
             None => BTreeSet::new(),
         };
         let changed = if active {
@@ -1502,16 +1502,16 @@ impl ControlPlane {
         } else {
             Some(
                 serde_json::to_string(&pins)
-                    .map_err(|_| Status::internal("encode active run sleep fence"))?,
+                    .map_err(|_| Status::internal("encode active run pin"))?,
             )
         };
         let api: Api<crate::crd::MicroVM> = Api::namespaced(self.client.clone(), &self.namespace);
         let version = agent
             .resource_version()
-            .ok_or_else(|| Status::unavailable("run sleep fence has no resource version"))?;
+            .ok_or_else(|| Status::unavailable("run pin has no resource version"))?;
         let uid = agent
             .uid()
-            .ok_or_else(|| Status::unavailable("run sleep fence has no workspace UID"))?;
+            .ok_or_else(|| Status::unavailable("run pin has no workspace UID"))?;
         let mut annotations = serde_json::Map::new();
         annotations.insert(
             crate::activity::ACTIVE_RUN_ANNOTATION.into(),
@@ -1540,9 +1540,9 @@ impl ControlPlane {
         .await
         .map_err(|error| match error {
             kube::Error::Api(response) if response.code == 409 => {
-                Status::aborted("run sleep fence changed concurrently")
+                Status::aborted("run pin changed concurrently")
             }
-            _ => Status::unavailable("run sleep fence could not be recorded"),
+            _ => Status::unavailable("run pin could not be recorded"),
         })?;
         Ok(())
     }
@@ -1633,7 +1633,7 @@ impl ControlPlane {
                 Err(_) => {
                     return State::NeedsReconciliation {
                         turn_id: None,
-                        reason: "dispatch authority, sleep protection or transport is unavailable; a previous attempt may already have reached Codex".into(),
+                        reason: "dispatch authority, run tracking or transport is unavailable; a previous attempt may already have reached Codex".into(),
                     };
                 }
             },
