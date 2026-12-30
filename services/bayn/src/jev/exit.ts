@@ -313,6 +313,15 @@ export const jevBasketExitReason = (
         return undefined
       // Keep current reconciled inventory and replay only the opening half hour, even after recovery.
       const orders = yield* xenonOrders({
+        ...(protocol.schemaVersion !== undefined && isV60PaperXenonProtocol({ schemaVersion: protocol.schemaVersion })
+          ? {
+              protocol: {
+                schemaVersion: protocol.schemaVersion,
+                ...(protocol.equityPolicyHash === undefined ? {} : { equityPolicyHash: protocol.equityPolicyHash }),
+                maximumQuoteAgeMs: protocol.maximumQuoteAgeMs,
+              },
+            }
+          : {}),
         snapshot: {
           manifest: { ...manifest, rangeEndAt },
           bars: snapshot.bars.filter((bar) => bar.eventAt < rangeEndAt),

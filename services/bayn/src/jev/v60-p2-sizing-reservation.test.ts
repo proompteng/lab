@@ -973,19 +973,43 @@ describe('V60 P2 sizing and reservation correctness', () => {
     }
     const f3Lookup = lookupFrom(await buildBatchResultForFixture(f3Fix, TRIPLE_RISK_FLAGS))
     const f3A = makeWideStopOrder(f3LongSym, 'LONG', f3LongBarCloseUsd, 135_000_000_000n, 'F3_W1A_L', 320)
-    const f3B = makeWideStopOrder(f3ShortSym, 'SHORT', 650, 950_000_000n, 'F3_W1A_S', 150)
+    const f3BSubMin = makeWideStopOrder(f3ShortSym, 'SHORT', 650, 950_000_000n, 'F3_W1A_S', 150)
     const f3StandaloneA = fundLeg(f3MixedObs, f3A, capOf(f3Fix), 1, f3LongBarCloseUsd)!
     expect(f3RefLongUsd).toBeGreaterThan(0)
+    expect(sharesOf(f3StandaloneA)).toBeGreaterThan(0n)
+    const f3SubMinRes = Result.getOrThrow(
+      selectFundedXenonBasket(
+        f3MixedObs,
+        capOf(f3Fix),
+        {
+          ...f3Plan,
+          fullOriginatingOrders: [f3A, f3BSubMin],
+          featureContexts: [
+            { ...f3LongCtx, order: f3A },
+            { ...f3ShortCtx, order: f3BSubMin, originatingBarCloseMicros: usdToMicros(650) },
+          ],
+        },
+        f3Lookup,
+        { featureFlags: TRIPLE_RISK_FLAGS },
+      ),
+    )
+    expect(f3SubMinRes.selected).toEqual([])
+    expect(f3SubMinRes.entryPlanRejections).toEqual({
+      [f3LongSym]: 'NO_FUNDED_CANDIDATES',
+      [f3ShortSym]: 'NO_FUNDED_CANDIDATES',
+    })
+
+    const f3BValid = makeWideStopOrder(f3ShortSym, 'SHORT', 650, 6_500_000_000n, 'F3_W1A_S', 150)
     const f3Res = Result.getOrThrow(
       selectFundedXenonBasket(
         f3MixedObs,
         capOf(f3Fix),
         {
           ...f3Plan,
-          fullOriginatingOrders: [f3A, f3B],
+          fullOriginatingOrders: [f3A, f3BValid],
           featureContexts: [
             { ...f3LongCtx, order: f3A },
-            { ...f3ShortCtx, order: f3B, originatingBarCloseMicros: usdToMicros(650) },
+            { ...f3ShortCtx, order: f3BValid, originatingBarCloseMicros: usdToMicros(650) },
           ],
         },
         f3Lookup,
@@ -994,6 +1018,13 @@ describe('V60 P2 sizing and reservation correctness', () => {
     )
     expect(f3Res.entryPlanRejections).toEqual({})
     expect(f3Res.selected).toHaveLength(1)
-    expect(BigInt(f3Res.selected[0]!.exitPlan.maximumQuantityAtoms) / quantityScale).toBe(sharesOf(f3StandaloneA))
+    const f3LongShares = BigInt(f3Res.selected[0]!.exitPlan.maximumQuantityAtoms) / quantityScale
+    const f3LongTouchMicros = usdToMicros(f3RefLongUsd)
+    const f3ShortTouchMicros = 649_980_000n
+    const matchedShortNotional = 10n * f3ShortTouchMicros
+    const longNotional = f3LongShares * f3LongTouchMicros
+    const notionalDiff =
+      longNotional > matchedShortNotional ? longNotional - matchedShortNotional : matchedShortNotional - longNotional
+    expect(notionalDiff).toBeLessThanOrEqual(f3LongTouchMicros)
   }, 20_000)
 })

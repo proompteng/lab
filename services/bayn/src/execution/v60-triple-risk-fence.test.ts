@@ -1398,8 +1398,8 @@ describe('v60 triple-risk final broker submit fence', () => {
     })
 
     for (const [flags, longShares, shortShares] of [
-      [defaultBaynFeatureFlags, 200, 199],
-      [TRIPLE_RISK_FLAGS, 601, 599],
+      [defaultBaynFeatureFlags, 198, 198],
+      [TRIPLE_RISK_FLAGS, 598, 598],
     ] as const) {
       test(`releases the exact ${flags.xenonTripleRisk ? '3x' : '1x'} F3 pair after a loss, including the filled first leg`, async () => {
         const heldPositions: HeldPositionSpec[] = []

@@ -37,6 +37,7 @@ import {
   defaultShortLiquidityGatePolicyV2,
   evaluateShortLiquidityGateV2,
   isMegaCapShortLiquidityTierSymbol,
+  maxShortSharesForAdvCap,
   maxShortSharesForMegaCapLiquidity,
   type ShortLiquidityGateDecision,
   type ShortLiquidityGatePolicyV2,
@@ -64,6 +65,7 @@ import {
   maxExecutableV60Shares,
   type ConservativeXenonEntryEconomics,
 } from './xenon-economics'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { originatingXenonDecisionMinute } from './xenon-signals'
 
 export type XenonExecutionParityMode = 'v58_legacy' | 'v59_bundle_l1_l2t10_l3_g2'
@@ -119,6 +121,7 @@ export type FundedXenonEntry = {
   readonly shortLiquidityGateDecision?: ShortLiquidityGateDecision
   readonly tradeAnchoredEntryDecision?: TradeAnchoredEntryDecision
   readonly perOrderMaxShares?: bigint
+  readonly touchPriceMicros?: bigint
   readonly conservativeEconomics?: ConservativeXenonEntryEconomics
 }
 
@@ -568,7 +571,14 @@ const sizeAndValidateV60XenonEntry = (input: {
       return null
 
     let displayedBidQuantityAtoms: bigint | undefined
-    let perOrderUpperShares = requestedShares < maxSymbolWeightShares ? requestedShares : maxSymbolWeightShares
+    const isF3W1aShort = short && order.tag === 'F3_W1A_S'
+    const effectiveMaxSymbolWeightShares = isF3W1aShort
+      ? exposurePriceMicros > 0n
+        ? (equity * maxSymbolWeightBps) / (10_000n * exposurePriceMicros)
+        : 0n
+      : maxSymbolWeightShares
+    let perOrderUpperShares =
+      requestedShares < effectiveMaxSymbolWeightShares ? requestedShares : effectiveMaxSymbolWeightShares
     if (short && order.tag.startsWith('P2_MID')) {
       let shortLiquidityMaxShares: bigint
       if (isMegaCapShortLiquidityTierSymbol(symbol, shortLiquidityGatePolicy)) {
@@ -583,7 +593,31 @@ const sizeAndValidateV60XenonEntry = (input: {
         shortLiquidityMaxShares = displayedBidQuantityAtoms / quantityScale
       }
       if (shortLiquidityMaxShares < perOrderUpperShares) perOrderUpperShares = shortLiquidityMaxShares
+    } else if (isF3W1aShort) {
+      let shortLiquidityMaxShares: bigint
+      if (isMegaCapShortLiquidityTierSymbol(symbol, shortLiquidityGatePolicy)) {
+        const entryAdvVolCap = maxShortSharesForMegaCapLiquidity({
+          symbol,
+          entryPriceMicros: entry,
+          prior1mVolumeShares,
+          policy: shortLiquidityGatePolicy,
+        })
+        const expAdvCap = maxShortSharesForAdvCap(symbol, exposurePriceMicros, shortLiquidityGatePolicy) ?? 0n
+        shortLiquidityMaxShares = entryAdvVolCap < expAdvCap ? entryAdvVolCap : expAdvCap
+      } else {
+        displayedBidQuantityAtoms = yield* quantityFromNumber(quote.bidSize)
+        shortLiquidityMaxShares = displayedBidQuantityAtoms / quantityScale
+      }
+      if (shortLiquidityMaxShares <= 0n) return null
+      if (shortLiquidityMaxShares < perOrderUpperShares) perOrderUpperShares = shortLiquidityMaxShares
     }
+    const touchPriceMicros = recoveredWideQuote
+      ? entry
+      : short
+        ? exposurePriceMicros
+        : ask > 0n && ask < entry
+          ? ask
+          : entry
     const perOrderFit = yield* maxExecutableV60Shares({
       protocol,
       symbol,
@@ -691,7 +725,15 @@ const sizeAndValidateV60XenonEntry = (input: {
       targetEconomics = { side: 'LONG', profitExit }
     }
 
-    return { shares, quantityAtoms, perOrderMaxShares, finalizedEconomics, shortLiquidityGateDecision, targetEconomics }
+    return {
+      shares,
+      quantityAtoms,
+      perOrderMaxShares,
+      touchPriceMicros,
+      finalizedEconomics,
+      shortLiquidityGateDecision,
+      targetEconomics,
+    }
   })
 
 export const canFundV60ObservedOrder = (input: {
@@ -842,6 +884,7 @@ export const fundXenonEntry = (
     let shortLiquidityGateDecision: ShortLiquidityGateDecision | undefined
     let tradeAnchoredEntryDecision: TradeAnchoredEntryDecision | undefined
     let perOrderMaxShares: bigint | undefined
+    let touchPriceMicros: bigint | undefined
     let finalizedEconomics: ConservativeXenonEntryEconomics | undefined
     let v60TargetEconomics: V60TargetEconomics | undefined
 
@@ -979,6 +1022,7 @@ export const fundXenonEntry = (
         shares = v60.shares
         quantityAtoms = v60.quantityAtoms
         perOrderMaxShares = v60.perOrderMaxShares
+        touchPriceMicros = v60.touchPriceMicros
         finalizedEconomics = v60.finalizedEconomics
         shortLiquidityGateDecision = v60.shortLiquidityGateDecision
         v60TargetEconomics = v60.targetEconomics
@@ -1030,11 +1074,21 @@ export const fundXenonEntry = (
     }
 
     const notionalMicros = shares * entry
+    const f3ShortEconomics =
+      isJevProtocolV60(protocol) && short && order.tag === 'F3_W1A_S' ? finalizedEconomics : undefined
+    const weightTargetMicros = f3ShortEconomics !== undefined ? f3ShortEconomics.exposureNotionalMicros : notionalMicros
+    const weightUnitMicros = f3ShortEconomics !== undefined ? f3ShortEconomics.exposureNotionalMicros / shares : entry
     const weightScale = 1_000_000_000n
-    const ceilBillionths = (notionalMicros * weightScale + equity - 1n) / equity
-    const floorBillionths = (notionalMicros * weightScale) / equity
+    const ceilBillionths = (weightTargetMicros * weightScale + equity - 1n) / equity
+    const floorBillionths = (weightTargetMicros * weightScale) / equity
+    const candidateBillionths =
+      weightUnitMicros > 0n && (equity * ceilBillionths) / weightScale < (shares + 1n) * weightUnitMicros
+        ? ceilBillionths
+        : floorBillionths
     const weightBillionths =
-      (equity * ceilBillionths) / weightScale < (shares + 1n) * entry ? ceilBillionths : floorBillionths
+      f3ShortEconomics !== undefined
+        ? minBigInt(candidateBillionths, BigInt(Math.round(protocol.maximumSymbolWeight * Number(weightScale))))
+        : candidateBillionths
     const weight = Number(weightBillionths) / Number(weightScale)
     const entryFeeMicros =
       finalizedEconomics !== undefined
@@ -1105,6 +1159,7 @@ export const fundXenonEntry = (
         ...(shortLiquidityGateDecision === undefined ? {} : { shortLiquidityGateDecision }),
         ...(tradeAnchoredEntryDecision === undefined ? {} : { tradeAnchoredEntryDecision }),
         ...(perOrderMaxShares === undefined ? {} : { perOrderMaxShares }),
+        ...(touchPriceMicros === undefined ? {} : { touchPriceMicros }),
         ...(finalizedEconomics === undefined ? {} : { conservativeEconomics: finalizedEconomics }),
       }
     }
@@ -1142,6 +1197,7 @@ export const fundXenonEntry = (
       exitPlan,
       ...(tradeAnchoredEntryDecision === undefined ? {} : { tradeAnchoredEntryDecision }),
       ...(perOrderMaxShares === undefined ? {} : { perOrderMaxShares }),
+      ...(touchPriceMicros === undefined ? {} : { touchPriceMicros }),
       ...(finalizedEconomics === undefined ? {} : { conservativeEconomics: finalizedEconomics }),
     }
   }).pipe(

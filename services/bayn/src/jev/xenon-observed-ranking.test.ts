@@ -1829,16 +1829,11 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
       })
     }
     const initial = Result.getOrThrow(xenonEntryOrdersWithFeatures(makeF3Obs(1), { featureFlags: OBSERVED_ON_FLAGS }))
-    expect(initial.map((c) => `${c.order.tag}:${c.order.symbol}`)).toEqual([
-      'F3_W1A_L:COHR',
-      'F3_W1A_L:AAPL',
-      'F3_W1A_S:AMD',
-      'F3_W1A_S:MSFT',
-    ])
+    expect(initial.map((c) => `${c.order.tag}:${c.order.symbol}`)).toEqual(['F3_W1A_L:COHR', 'F3_W1A_S:AMD'])
     const continued = Result.getOrThrow(
       xenonEntryOrdersWithFeatures(makeF3Obs(2, ['COHR']), { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
     )
-    expect(continued.map((c) => `${c.order.tag}:${c.order.symbol}`)).toEqual(['F3_W1A_S:AMD', 'F3_W1A_S:MSFT'])
+    expect(continued.map((c) => `${c.order.tag}:${c.order.symbol}`)).toEqual(['F3_W1A_S:AMD'])
     for (const ctx of continued) {
       expect(ctx.observedRanking).toBe(true)
     }
