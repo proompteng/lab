@@ -11,7 +11,7 @@ import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result, sha256 } from '../../hash'
 import { marketCalendarSchemaVersion, marketCalendarSource } from '../../broker/alpaca/model'
-import { IsoDateSchema } from '../../schemas'
+import { IsoDateSchema, isUtcInstant } from '../../schemas'
 import type {
   IntradayArchiveWatermark,
   IntradayBar,
@@ -40,7 +40,7 @@ import {
 } from './model'
 import type { IntradayArchiveWatermarkRow, IntradayBarRow, IntradayQuoteRow, IntradayTradeRow } from './rows'
 import {
-  decodeGeneratedIntradayBarRows,
+  decodeGeneratedIntradayBarRow,
   decodeIntradayArchiveWatermarkRows,
   decodeIntradayBarRows,
   decodeIntradayQuoteRows,
@@ -51,7 +51,9 @@ import {
   intradayAgeNanos,
   intradayEquityClockSession,
   intradayInstantNanos,
+  intradayInstantRelativeNanos,
   millisecondsAsNanos,
+  parseCanonicalUtcMillis,
 } from './time'
 
 const minuteMs = 60_000
@@ -176,11 +178,42 @@ const failure = (
     ...(cause === undefined ? {} : { cause }),
   })
 
-const epoch = (value: string): number => Date.parse(value)
+const epoch = (value: string): number => {
+  const fast = parseCanonicalUtcMillis(value)
+  return Number.isFinite(fast) ? fast : Date.parse(value)
+}
 const isCanonicalInstant = (value: string): boolean => {
-  const parsed = epoch(value)
+  if (typeof value !== 'string') return false
+  if (isUtcInstant(value)) return true
+  if (value.length === 24) return false
+  const parsed = Date.parse(value)
   return Number.isFinite(parsed) && new Date(parsed).toISOString() === value
 }
+
+const isCanonicalSortedUnique = (values: readonly string[]): boolean => {
+  const length = values.length
+  let previous = ''
+  for (let index = 0; index < length; index++) {
+    const value = values[index]
+    if (typeof value !== 'string' || (index > 0 && previous >= value)) return false
+    previous = value
+  }
+  return true
+}
+
+const isSortedSubset = (subset: readonly string[], superset: readonly string[]): boolean => {
+  let superIndex = 0
+  const superLength = superset.length
+  for (let index = 0; index < subset.length; index++) {
+    const target = subset[index]!
+    while (superIndex < superLength && superset[superIndex]! < target) superIndex++
+    if (superIndex >= superLength || superset[superIndex] !== target) return false
+    superIndex++
+  }
+  return true
+}
+
+const candidateEvidencePolicyValues = new Set<string>(Object.values(IntradayCandidateEvidencePolicy))
 
 const calendarMaterial = (
   calendar: Exclude<IntradaySnapshotQuery['calendar'], { readonly schedule: 'CONTINUOUS' }>,
@@ -193,18 +226,45 @@ const calendarMaterial = (
   providerSessions: calendar.providerSessions,
 })
 
-const validateCalendar = (request: IntradaySnapshotQuery): Result.Result<void, IntradaySnapshotFailure> => {
-  const { calendar } = request
+interface VerifiedCalendarEntry {
+  readonly rangeStart: string
+  readonly rangeEnd: string
+  readonly sessionByDate: ReadonlyMap<string, { readonly openAt: string; readonly closeAt: string }>
+}
+
+const verifiedCalendars = new WeakMap<IntradaySnapshotQuery['calendar'], VerifiedCalendarEntry>()
+const verifiedQueries = new WeakSet<IntradaySnapshotQuery>()
+const verifiedRequests = new WeakSet<IntradaySnapshotRequest>()
+
+const validateCalendar = (
+  request: IntradaySnapshotQuery,
+): Result.Result<IntradaySnapshotQuery['calendar'], IntradaySnapshotFailure> => {
+  let { calendar } = request
   if (isContinuousMarket(calendar)) {
     return request.feed === 'us' &&
       calendar.source === continuousMarketHours.source &&
       calendar.schedule === continuousMarketHours.schedule
-      ? Result.succeed(undefined)
+      ? Result.succeed(Object.freeze({ ...calendar }))
       : Result.fail(
           failure('request', 'continuous market hours require the crypto feed and observation accounting date'),
         )
   }
   if (request.feed === 'us') return Result.fail(failure('request', 'crypto data cannot bind an exchange calendar'))
+  const cached = verifiedCalendars.get(calendar)
+  if (cached !== undefined) {
+    if (cached.rangeStart > request.sessionDate || cached.rangeEnd < request.sessionDate) {
+      return Result.fail(failure('request', 'intraday snapshot must bind a canonical calendar observation range'))
+    }
+    const session = cached.sessionByDate.get(request.sessionDate)
+    const dayOfWeek = new Date(`${request.sessionDate}T00:00:00.000Z`).getUTCDay()
+    if (session === undefined || dayOfWeek === 0 || dayOfWeek === 6) {
+      return Result.fail(failure('request', 'intraday snapshot date is not a finalized exchange session'))
+    }
+    if (request.rangeStartAt < session.openAt || request.rangeEndAt > session.closeAt) {
+      return Result.fail(failure('request', 'intraday range must remain within the bound regular exchange session'))
+    }
+    return Result.succeed(calendar)
+  }
   if (
     calendar.schemaVersion !== marketCalendarSchemaVersion ||
     calendar.source !== marketCalendarSource ||
@@ -222,9 +282,23 @@ const validateCalendar = (request: IntradaySnapshotQuery): Result.Result<void, I
       failure('request', 'intraday calendar observation is not canonically hashable', undefined, expectedHash.failure),
     )
   }
-  if (expectedHash.success !== calendar.normalizedResponseHash || !marketHoursAreCanonical(calendar)) {
+  if (
+    expectedHash.success !== calendar.normalizedResponseHash ||
+    !Array.isArray(calendar.sessions) ||
+    !Array.isArray(calendar.providerSessions)
+  ) {
     return Result.fail(failure('request', 'intraday calendar observation hash does not match its normalized content'))
   }
+  calendar = Object.freeze({
+    ...calendar,
+    requestedRange: Object.freeze({ ...calendar.requestedRange }),
+    sessions: Object.freeze(Array.from(calendar.sessions, (session) => Object.freeze({ ...session }))),
+    providerSessions: Object.freeze(Array.from(calendar.providerSessions, (session) => Object.freeze({ ...session }))),
+  })
+  if (calendar.normalizedResponseHash !== expectedHash.success || !marketHoursAreCanonical(calendar)) {
+    return Result.fail(failure('request', 'intraday calendar observation hash does not match its normalized content'))
+  }
+  const sessionByDate = new Map<string, { readonly openAt: string; readonly closeAt: string }>()
   let previousDate: string | undefined
   for (const session of calendar.sessions) {
     if (
@@ -241,8 +315,14 @@ const validateCalendar = (request: IntradaySnapshotQuery): Result.Result<void, I
       return Result.fail(failure('request', 'intraday calendar sessions must be unique, ordered, and canonical'))
     }
     previousDate = session.date
+    sessionByDate.set(session.date, session)
   }
-  const session = calendar.sessions.find(({ date }) => date === request.sessionDate)
+  verifiedCalendars.set(calendar, {
+    rangeStart: calendar.requestedRange.start,
+    rangeEnd: calendar.requestedRange.end,
+    sessionByDate,
+  })
+  const session = sessionByDate.get(request.sessionDate)
   const dayOfWeek = new Date(`${request.sessionDate}T00:00:00.000Z`).getUTCDay()
   if (session === undefined || dayOfWeek === 0 || dayOfWeek === 6) {
     return Result.fail(failure('request', 'intraday snapshot date is not a finalized exchange session'))
@@ -250,23 +330,21 @@ const validateCalendar = (request: IntradaySnapshotQuery): Result.Result<void, I
   if (request.rangeStartAt < session.openAt || request.rangeEndAt > session.closeAt) {
     return Result.fail(failure('request', 'intraday range must remain within the bound regular exchange session'))
   }
-  return Result.succeed(undefined)
+  return Result.succeed(calendar)
 }
 
-const freezeCalendar = (calendar: IntradaySnapshotQuery['calendar']): IntradaySnapshotQuery['calendar'] =>
-  isContinuousMarket(calendar)
-    ? Object.freeze({ ...calendar })
-    : Object.freeze({
-        ...calendar,
-        requestedRange: Object.freeze({ ...calendar.requestedRange }),
-        sessions: Object.freeze(calendar.sessions.map((session) => Object.freeze({ ...session }))),
-      })
-
-const validateQuery = <T extends IntradaySnapshotQuery>(request: T): Result.Result<T, IntradaySnapshotFailure> => {
+const validateQuery = (
+  request: IntradaySnapshotQuery,
+): Result.Result<IntradaySnapshotQuery['calendar'], IntradaySnapshotFailure> => {
+  if (verifiedQueries.has(request)) return Result.succeed(request.calendar)
   const start = epoch(request.rangeStartAt)
   const end = epoch(request.rangeEndAt)
   const observed = epoch(request.observedAt)
-  if (![request.rangeStartAt, request.rangeEndAt, request.observedAt].every(isCanonicalInstant)) {
+  if (
+    !isCanonicalInstant(request.rangeStartAt) ||
+    !isCanonicalInstant(request.rangeEndAt) ||
+    !isCanonicalInstant(request.observedAt)
+  ) {
     return Result.fail(failure('request', 'intraday snapshot instants must be canonical UTC milliseconds'))
   }
   if (
@@ -283,7 +361,9 @@ const validateQuery = <T extends IntradaySnapshotQuery>(request: T): Result.Resu
       ? marketHistoryMinutes[MarketKind.Crypto]
       : request.purpose === IntradaySnapshotPurpose.ProtectionExcursion
         ? 45
-        : request.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.CompletedBars
+        : request.purpose === IntradaySnapshotPurpose.BreadthRegime ||
+            request.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.CompletedBars ||
+            request.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.OptionalSpyBars
           ? equitySessionHistoryMinutes
           : marketHistoryMinutes[MarketKind.Equity]
   const duration = end - start
@@ -320,12 +400,10 @@ const validateQuery = <T extends IntradaySnapshotQuery>(request: T): Result.Resu
   ) {
     return Result.fail(failure('request', 'maximum quote age must be between one second and five minutes'))
   }
-  const canonicalUniverse = [...new Set(request.universe)].sort()
   if (
-    canonicalUniverse.length === 0 ||
-    canonicalUniverse.length > maximumUniverseSize ||
-    canonicalUniverse.length !== request.universe.length ||
-    canonicalUniverse.some((symbol, index) => symbol !== request.universe[index]) ||
+    request.universe.length === 0 ||
+    request.universe.length > maximumUniverseSize ||
+    !isCanonicalSortedUnique(request.universe) ||
     request.universe.some((symbol) => !isInstrumentSymbol(symbol) || (request.feed === 'us') !== symbol.includes('/'))
   ) {
     return Result.fail(failure('request', 'intraday universe must be non-empty, unique, sorted, and canonical'))
@@ -334,16 +412,14 @@ const validateQuery = <T extends IntradaySnapshotQuery>(request: T): Result.Resu
     return Result.fail(failure('request', 'intraday universe hash does not match its canonical symbols'))
   }
   const requestedSymbols = intradaySnapshotSymbols(request)
-  const canonicalSymbols = [...new Set(requestedSymbols)].sort()
   if (request.purpose !== undefined && !isIntradaySnapshotPurpose(request.purpose)) {
     return Result.fail(failure('request', 'intraday snapshot purpose is not supported'))
   }
   if (
-    canonicalSymbols.length === 0 ||
-    canonicalSymbols.length > canonicalUniverse.length ||
-    canonicalSymbols.length !== requestedSymbols.length ||
-    canonicalSymbols.some((symbol, index) => symbol !== requestedSymbols[index]) ||
-    requestedSymbols.some((symbol) => !canonicalUniverse.includes(symbol))
+    requestedSymbols.length === 0 ||
+    requestedSymbols.length > request.universe.length ||
+    !isCanonicalSortedUnique(requestedSymbols) ||
+    !isSortedSubset(requestedSymbols, request.universe)
   ) {
     return Result.fail(
       failure('request', 'intraday snapshot symbols must be a non-empty canonical subset of the bound universe'),
@@ -364,14 +440,21 @@ const validateQuery = <T extends IntradaySnapshotQuery>(request: T): Result.Resu
     return Result.fail(failure('request', 'sparse excursion bars require a protection excursion query'))
   if (
     request.purpose === IntradaySnapshotPurpose.PositionCheckpoint &&
-    (request.feed !== 'iex' ||
-      requestedSymbols.length !== 1 ||
-      epoch(request.rangeEndAt) - epoch(request.rangeStartAt) !== minuteMs)
+    (request.feed !== 'iex' || requestedSymbols.length !== 1 || end - start !== minuteMs)
   )
     return Result.fail(failure('request', 'position checkpoint requires one completed IEX minute and symbol'))
   if (
+    request.purpose === IntradaySnapshotPurpose.BreadthRegime &&
+    (request.feed !== 'iex' ||
+      requestedSymbols.length === 0 ||
+      observed < end ||
+      request.candidateEvidencePolicy !== undefined ||
+      request.benchmarkEvidencePolicy !== undefined)
+  )
+    return Result.fail(failure('request', 'breadth regime requires completed IEX bars without candidate policies'))
+  if (
     request.candidateEvidencePolicy !== undefined &&
-    (!Object.values(IntradayCandidateEvidencePolicy).includes(request.candidateEvidencePolicy) ||
+    (!candidateEvidencePolicyValues.has(request.candidateEvidencePolicy) ||
       request.candidateSymbols === undefined ||
       request.purpose !== undefined)
   ) {
@@ -383,7 +466,8 @@ const validateQuery = <T extends IntradaySnapshotQuery>(request: T): Result.Resu
       !(
         request.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.OptionalSpyBars &&
         request.feed === 'iex' &&
-        request.benchmarkSymbols?.join() === 'SPY' &&
+        request.benchmarkSymbols?.length === 1 &&
+        request.benchmarkSymbols[0] === 'SPY' &&
         request.candidateSymbols?.includes('SPY') === false
       )) ||
       (request.feed !== 'us' && request.feed !== 'iex') ||
@@ -393,24 +477,21 @@ const validateQuery = <T extends IntradaySnapshotQuery>(request: T): Result.Resu
     return Result.fail(failure('request', 'completed-bar benchmarks require an independent real-time decision query'))
   if (request.benchmarkSymbols !== undefined || request.benchmarkEvidencePolicy !== undefined) {
     const benchmarks = request.benchmarkSymbols ?? []
-    const canonical = [...new Set(benchmarks)].sort()
     if (
       request.benchmarkEvidencePolicy === undefined ||
-      canonical.length === 0 ||
-      canonical.length !== benchmarks.length ||
-      canonical.some((symbol, index) => symbol !== benchmarks[index] || !requestedSymbols.includes(symbol))
+      benchmarks.length === 0 ||
+      !isCanonicalSortedUnique(benchmarks) ||
+      !isSortedSubset(benchmarks, requestedSymbols)
     )
       return Result.fail(failure('request', 'completed-bar benchmarks require an explicit canonical symbol subset'))
   }
   if (request.candidateSymbols !== undefined) {
-    const canonicalCandidates = [...new Set(request.candidateSymbols)].sort()
     if (
       request.purpose !== undefined ||
       request.symbols === undefined ||
-      canonicalCandidates.length === 0 ||
-      canonicalCandidates.length !== request.candidateSymbols.length ||
-      canonicalCandidates.some((symbol, index) => symbol !== request.candidateSymbols?.[index]) ||
-      canonicalCandidates.some((symbol) => !requestedSymbols.includes(symbol))
+      request.candidateSymbols.length === 0 ||
+      !isCanonicalSortedUnique(request.candidateSymbols) ||
+      !isSortedSubset(request.candidateSymbols, requestedSymbols)
     ) {
       return Result.fail(failure('request', 'independent candidates require a canonical decision subset'))
     }
@@ -436,29 +517,29 @@ const validateQuery = <T extends IntradaySnapshotQuery>(request: T): Result.Resu
   if (request.delayClass !== expectedDelayClass) {
     return Result.fail(failure('request', 'intraday feed and delay class do not match'))
   }
-  const calendar = validateCalendar(request)
-  if (Result.isFailure(calendar)) return Result.fail(calendar.failure)
-  return Result.succeed(request)
+  return validateCalendar(request)
 }
 
 export const verifyIntradaySnapshotQuery = (
   query: IntradaySnapshotQuery,
-): Result.Result<IntradaySnapshotQuery, IntradaySnapshotFailure> =>
-  Result.map(validateQuery(query), (verified) =>
-    Object.freeze({
-      ...verified,
-      calendar: freezeCalendar(verified.calendar),
-      universe: Object.freeze([...verified.universe]),
-      ...(verified.symbols === undefined ? {} : { symbols: Object.freeze([...verified.symbols]) }),
-      ...(verified.candidateSymbols === undefined
-        ? {}
-        : { candidateSymbols: Object.freeze([...verified.candidateSymbols]) }),
-      ...(verified.benchmarkSymbols === undefined
-        ? {}
-        : { benchmarkSymbols: Object.freeze([...verified.benchmarkSymbols]) }),
-      sourceTopics: Object.freeze({ ...verified.sourceTopics }),
-    }),
-  )
+): Result.Result<IntradaySnapshotQuery, IntradaySnapshotFailure> => {
+  if (verifiedQueries.has(query)) return Result.succeed(query)
+  return Result.flatMap(validateQuery(query), (calendar) => {
+    const frozen = Object.freeze({
+      ...query,
+      calendar,
+      universe: Object.freeze([...query.universe]),
+      ...(query.symbols === undefined ? {} : { symbols: Object.freeze([...query.symbols]) }),
+      ...(query.candidateSymbols === undefined ? {} : { candidateSymbols: Object.freeze([...query.candidateSymbols]) }),
+      ...(query.benchmarkSymbols === undefined ? {} : { benchmarkSymbols: Object.freeze([...query.benchmarkSymbols]) }),
+      sourceTopics: Object.freeze({ ...query.sourceTopics }),
+    })
+    return Result.map(validateQuery(frozen), () => {
+      verifiedQueries.add(frozen)
+      return frozen
+    })
+  })
+}
 
 const parseNumericField = (value: string | number, positive: boolean): number => {
   const parsed = typeof value === 'number' ? value : numericStringPattern.test(value) ? Number(value) : Number.NaN
@@ -538,13 +619,14 @@ export const verifyIntradayArchiveWatermarks = (
 
 export const verifyIntradaySnapshotRequest = (
   request: IntradaySnapshotRequest,
-): Result.Result<IntradaySnapshotRequest, IntradaySnapshotFailure> =>
-  Result.gen(function* () {
-    yield* validateQuery(request)
+): Result.Result<IntradaySnapshotRequest, IntradaySnapshotFailure> => {
+  if (verifiedRequests.has(request)) return Result.succeed(request)
+  return Result.gen(function* () {
+    const calendar = yield* validateQuery(request)
     yield* validateWatermarks(request, request.archiveWatermarks)
-    return Object.freeze({
+    const frozen = Object.freeze({
       ...request,
-      calendar: freezeCalendar(request.calendar),
+      calendar,
       universe: Object.freeze([...request.universe]),
       ...(request.symbols === undefined ? {} : { symbols: Object.freeze([...request.symbols]) }),
       ...(request.candidateSymbols === undefined
@@ -556,7 +638,12 @@ export const verifyIntradaySnapshotRequest = (
       sourceTopics: Object.freeze({ ...request.sourceTopics }),
       archiveWatermarks: Object.freeze(request.archiveWatermarks.map((watermark) => Object.freeze({ ...watermark }))),
     })
+    yield* validateQuery(frozen)
+    yield* validateWatermarks(frozen, frozen.archiveWatermarks)
+    verifiedRequests.add(frozen)
+    return frozen
   })
+}
 
 const parseRowSourcePartition = (
   row: IntradayBarRow | IntradayQuoteRow | IntradayTradeRow,
@@ -679,6 +766,7 @@ export const normalizeTrade = (row: IntradayTradeRow): Result.Result<IntradayTra
 }
 
 const compareOffsets = (left: string, right: string): number => {
+  if (left === right) return 0
   if (isCanonicalUnsignedInt(left) && isCanonicalUnsignedInt(right)) {
     if (left.length !== right.length) return left.length < right.length ? -1 : 1
     return left < right ? -1 : left > right ? 1 : 0
@@ -688,6 +776,14 @@ const compareOffsets = (left: string, right: string): number => {
   if (leftOffset < rightOffset) return -1
   if (leftOffset > rightOffset) return 1
   return 0
+}
+
+const isOffsetGreater = (left: string, rightText: string, rightBig: bigint): boolean => {
+  if (isCanonicalUnsignedInt(left)) {
+    if (left.length !== rightText.length) return left.length > rightText.length
+    return left > rightText
+  }
+  return BigInt(left) > rightBig
 }
 
 export const compareRecords = (
@@ -709,28 +805,67 @@ export const validateIdentity = (
   clockSkewMs = 0,
 ): Result.Result<void, IntradaySnapshotFailure> => {
   const symbols = new Set(intradaySnapshotSymbols(request))
-  const watermarkByPartition = new Map(
-    (sourceWatermarks ?? []).map((watermark) => [
-      `${watermark.sourceTopic}\u0000${watermark.sourcePartition}`,
-      BigInt(watermark.inclusiveLastOffset),
-    ]),
-  )
-  const start = intradayInstantNanos(request.rangeStartAt)
-  const eventEnd = intradayInstantNanos(eventWindowEndAt)
-  const observed = intradayInstantNanos(request.observedAt)
+  const universeId = request.universeId
+  const universeSymbolHash = request.universeSymbolHash
+  const feed = request.feed
+  const delayClass = request.delayClass
+  const isIex = feed === 'iex'
+  const fixedSession = feed === 'us' ? 'continuous' : 'regular'
+  const hasWatermarks = sourceWatermarks !== undefined
+  let watermarkByTopic: Map<string, Map<number, { readonly text: string; readonly big: bigint }>> | undefined
+  if (hasWatermarks) {
+    watermarkByTopic = new Map()
+    for (let index = 0; index < sourceWatermarks.length; index++) {
+      const watermark = sourceWatermarks[index]!
+      let byPartition = watermarkByTopic.get(watermark.sourceTopic)
+      if (byPartition === undefined) {
+        byPartition = new Map()
+        watermarkByTopic.set(watermark.sourceTopic, byPartition)
+      }
+      const big = BigInt(watermark.inclusiveLastOffset)
+      byPartition.set(watermark.sourcePartition, { text: String(big), big })
+    }
+  }
+  const baseMs = parseCanonicalUtcMillis(request.rangeStartAt)
+  const skewSafe = Number.isSafeInteger(clockSkewMs) && Math.abs(clockSkewMs) <= 86_400_000
+  const eventEndRel = Number.isFinite(baseMs) ? intradayInstantRelativeNanos(eventWindowEndAt, baseMs) : Number.NaN
+  const observedRel = Number.isFinite(baseMs) ? intradayInstantRelativeNanos(request.observedAt, baseMs) : Number.NaN
+  const fastTime = skewSafe && Number.isFinite(baseMs) && Number.isFinite(eventEndRel) && Number.isFinite(observedRel)
+  const skewNanosNum = skewSafe ? clockSkewMs * 1_000_000 : 0
+  let start: bigint | undefined
+  let eventEnd: bigint | undefined
+  let observed: bigint | undefined
   let skew: bigint | undefined
-  for (const record of records) {
+  let lastEventAt = ''
+  let lastEventSession: ReturnType<typeof intradayEquityClockSession> = null
+  let lastEventRel = Number.NaN
+  let lastWatermarkTopic = ''
+  let lastWatermarkPartition = -1
+  let lastWatermarkEntry: { readonly text: string; readonly big: bigint } | undefined
+  const length = records.length
+  for (let index = 0; index < length; index++) {
+    const record = records[index]!
+    const eventAtStr = record.eventAt
+    const sameEvent = eventAtStr === lastEventAt
+    let eventSession: ReturnType<typeof intradayEquityClockSession> | 'continuous'
+    if (isIex) {
+      if (sameEvent) {
+        eventSession = lastEventSession
+      } else {
+        eventSession = intradayEquityClockSession(eventAtStr)
+        lastEventAt = eventAtStr
+        lastEventSession = eventSession
+        lastEventRel = fastTime ? intradayInstantRelativeNanos(eventAtStr, baseMs) : Number.NaN
+      }
+    } else {
+      eventSession = fixedSession
+    }
     if (
-      record.universeId !== request.universeId ||
-      record.universeSymbolHash !== request.universeSymbolHash ||
-      record.feed !== request.feed ||
-      record.marketSession !==
-        (request.feed === 'us'
-          ? 'continuous'
-          : request.feed === 'iex'
-            ? intradayEquityClockSession(record.eventAt)
-            : 'regular') ||
-      record.delayClass !== request.delayClass ||
+      record.universeId !== universeId ||
+      record.universeSymbolHash !== universeSymbolHash ||
+      record.feed !== feed ||
+      record.marketSession !== eventSession ||
+      record.delayClass !== delayClass ||
       !symbols.has(record.symbol)
     ) {
       return Result.fail(
@@ -742,19 +877,70 @@ export const validateIdentity = (
         }),
       )
     }
-    const eventAt = intradayInstantNanos(record.eventAt)
-    const ingestedAt = intradayInstantNanos(record.ingestedAt)
-    const eventAfterWindow = inclusiveEnd ? eventAt > eventEnd : eventAt >= eventEnd
-    const watermark =
-      sourceWatermarks === undefined
-        ? undefined
-        : watermarkByPartition.get(`${record.sourceTopic}\u0000${record.sourcePartition}`)
+    let watermarkEntry: { readonly text: string; readonly big: bigint } | undefined
+    if (hasWatermarks) {
+      const topic = record.sourceTopic
+      const partition = record.sourcePartition
+      if (topic === lastWatermarkTopic && partition === lastWatermarkPartition) {
+        watermarkEntry = lastWatermarkEntry
+      } else {
+        watermarkEntry = watermarkByTopic!.get(topic)?.get(partition)
+        lastWatermarkTopic = topic
+        lastWatermarkPartition = partition
+        lastWatermarkEntry = watermarkEntry
+      }
+    }
+    let outOfBounds: boolean
+    if (fastTime) {
+      let eventRel: number
+      if (isIex && sameEvent) {
+        eventRel = lastEventRel
+      } else if (!isIex && sameEvent) {
+        eventRel = lastEventRel
+      } else {
+        eventRel = intradayInstantRelativeNanos(eventAtStr, baseMs)
+        if (!isIex) {
+          lastEventAt = eventAtStr
+          lastEventRel = eventRel
+        }
+      }
+      const ingestedRel = intradayInstantRelativeNanos(record.ingestedAt, baseMs)
+      if (Number.isFinite(eventRel) && Number.isFinite(ingestedRel)) {
+        outOfBounds =
+          eventRel < 0 ||
+          (inclusiveEnd ? eventRel > eventEndRel : eventRel >= eventEndRel) ||
+          ingestedRel + skewNanosNum < eventRel ||
+          ingestedRel > observedRel + skewNanosNum
+      } else {
+        const eventAt = intradayInstantNanos(eventAtStr)
+        const ingestedAt = intradayInstantNanos(record.ingestedAt)
+        start ??= intradayInstantNanos(request.rangeStartAt)
+        eventEnd ??= intradayInstantNanos(eventWindowEndAt)
+        observed ??= intradayInstantNanos(request.observedAt)
+        skew ??= millisecondsAsNanos(clockSkewMs)
+        outOfBounds =
+          eventAt < start ||
+          (inclusiveEnd ? eventAt > eventEnd : eventAt >= eventEnd) ||
+          ingestedAt + skew < eventAt ||
+          ingestedAt > observed + skew
+      }
+    } else {
+      const eventAt = intradayInstantNanos(eventAtStr)
+      const ingestedAt = intradayInstantNanos(record.ingestedAt)
+      start ??= intradayInstantNanos(request.rangeStartAt)
+      eventEnd ??= intradayInstantNanos(eventWindowEndAt)
+      observed ??= intradayInstantNanos(request.observedAt)
+      skew ??= millisecondsAsNanos(clockSkewMs)
+      outOfBounds =
+        eventAt < start ||
+        (inclusiveEnd ? eventAt > eventEnd : eventAt >= eventEnd) ||
+        ingestedAt + skew < eventAt ||
+        ingestedAt > observed + skew
+    }
     if (
-      eventAt < start ||
-      eventAfterWindow ||
-      ingestedAt + (skew ??= millisecondsAsNanos(clockSkewMs)) < eventAt ||
-      ingestedAt > observed + skew ||
-      (sourceWatermarks !== undefined && (watermark === undefined || BigInt(record.sourceOffset) > watermark))
+      outOfBounds ||
+      (hasWatermarks &&
+        (watermarkEntry === undefined || isOffsetGreater(record.sourceOffset, watermarkEntry.text, watermarkEntry.big)))
     ) {
       return Result.fail(
         failure('ordering', 'intraday row falls outside the event-time and ingestion-time bounds', {
@@ -764,7 +950,7 @@ export const validateIdentity = (
           sourceOffset: record.sourceOffset,
           eventAt: record.eventAt,
           ingestedAt: record.ingestedAt,
-          watermark: watermark === undefined ? null : String(watermark),
+          watermark: watermarkEntry === undefined ? null : watermarkEntry.text,
         }),
       )
     }
@@ -777,15 +963,31 @@ export const validateBarStructure = (
   bars: readonly IntradayBar[],
   clockSkewMs = 0,
 ): Result.Result<void, IntradaySnapshotFailure> => {
-  const rangeStart = intradayInstantNanos(request.rangeStartAt)
-  const minuteNanos = millisecondsAsNanos(minuteMs)
-  const rangeMinutes = (epoch(request.rangeEndAt) - epoch(request.rangeStartAt)) / minuteMs
+  const rangeStartMs = parseCanonicalUtcMillis(request.rangeStartAt)
+  const rangeEndMs = parseCanonicalUtcMillis(request.rangeEndAt)
+  const rangeMinutes =
+    (Number.isFinite(rangeStartMs) && Number.isFinite(rangeEndMs)
+      ? rangeEndMs - rangeStartMs
+      : epoch(request.rangeEndAt) - epoch(request.rangeStartAt)) / minuteMs
   const maximumCount = intradaySnapshotSymbols(request).length * rangeMinutes
-  const minimumAvailabilityDelay = millisecondsAsNanos(
-    (request.delayClass === 'delayed_15m_consolidated' ? 15 * minuteMs : 0) + minuteMs - clockSkewMs,
-  )
-  const observed = new Map<string, Set<bigint>>()
-  for (const bar of bars) {
+  const minDelayMs = (request.delayClass === 'delayed_15m_consolidated' ? 15 * minuteMs : 0) + minuteMs - clockSkewMs
+  const minuteNanosNum = 60_000_000_000
+  const minDelayNanosNum = minDelayMs * 1_000_000
+  const useFastTime =
+    Number.isFinite(rangeStartMs) && Number.isSafeInteger(minDelayMs) && Math.abs(minDelayMs) <= 86_400_000
+  const useGrid = useFastTime && Number.isSafeInteger(rangeMinutes) && rangeMinutes > 0 && rangeMinutes <= 1440
+  const gridBySymbol = useGrid ? new Map<string, Uint8Array>() : undefined
+  let observedFallback: Map<string, Set<bigint>> | undefined
+  let rangeStart: bigint | undefined
+  let minimumAvailabilityDelay: bigint | undefined
+  const minuteNanos = 60_000_000_000n
+  let lastEventAt = ''
+  let lastEventRel = Number.NaN
+  let lastMinuteIndex = -1
+  let lastAligned = false
+  const length = bars.length
+  for (let index = 0; index < length; index++) {
+    const bar = bars[index]!
     if (!bar.final) {
       return Result.fail(
         failure('freshness', 'intraday snapshot contains a non-final bar revision', {
@@ -795,8 +997,77 @@ export const validateBarStructure = (
         }),
       )
     }
+    const eventAtStr = bar.eventAt
+    if (useFastTime) {
+      let eventRel: number
+      let minuteIndex: number
+      let aligned: boolean
+      if (eventAtStr === lastEventAt) {
+        eventRel = lastEventRel
+        minuteIndex = lastMinuteIndex
+        aligned = lastAligned
+      } else {
+        eventRel = intradayInstantRelativeNanos(eventAtStr, rangeStartMs)
+        aligned = Number.isFinite(eventRel) && eventRel % minuteNanosNum === 0
+        minuteIndex = aligned ? eventRel / minuteNanosNum : -1
+        lastEventAt = eventAtStr
+        lastEventRel = eventRel
+        lastMinuteIndex = minuteIndex
+        lastAligned = aligned
+      }
+      const ingestedRel = intradayInstantRelativeNanos(bar.ingestedAt, rangeStartMs)
+      if (Number.isFinite(eventRel) && Number.isFinite(ingestedRel)) {
+        const pubDelayRel = ingestedRel - eventRel
+        if (pubDelayRel < minDelayNanosNum) {
+          minimumAvailabilityDelay ??= millisecondsAsNanos(minDelayMs)
+          return Result.fail(
+            new IntradaySnapshotFailure({
+              reason: 'freshness',
+              message: 'intraday bar does not match its declared feed delay and finalization window',
+              ingestionDelayDirection: IntradayIngestionDelayDirection.BelowMinimum,
+              facts: {
+                symbol: bar.symbol,
+                sourceTopic: bar.sourceTopic,
+                delayClass: request.delayClass,
+                eventAt: bar.eventAt,
+                ingestedAt: bar.ingestedAt,
+                publicationDelayMs: pubDelayRel / 1_000_000,
+                minimumPublicationDelayMs: Number(minimumAvailabilityDelay) / 1_000_000,
+              },
+            }),
+          )
+        }
+        if (!aligned) {
+          return Result.fail(
+            failure('coverage', 'intraday bar is not aligned to the requested one-minute grid', {
+              symbol: bar.symbol,
+              eventAt: bar.eventAt,
+            }),
+          )
+        }
+        if (gridBySymbol !== undefined && minuteIndex >= 0 && minuteIndex < rangeMinutes) {
+          let grid = gridBySymbol.get(bar.symbol)
+          if (grid === undefined) {
+            grid = new Uint8Array(rangeMinutes)
+            gridBySymbol.set(bar.symbol, grid)
+          }
+          if (grid[minuteIndex] !== 0) {
+            return Result.fail(
+              failure('coverage', 'intraday snapshot duplicates a one-minute bar', {
+                symbol: bar.symbol,
+                eventAt: bar.eventAt,
+              }),
+            )
+          }
+          grid[minuteIndex] = 1
+          continue
+        }
+      }
+    }
     const ingestedAt = intradayInstantNanos(bar.ingestedAt)
-    const eventAt = intradayInstantNanos(bar.eventAt)
+    const eventAt = intradayInstantNanos(eventAtStr)
+    rangeStart ??= intradayInstantNanos(request.rangeStartAt)
+    minimumAvailabilityDelay ??= millisecondsAsNanos(minDelayMs)
     const publicationDelay = ingestedAt - eventAt
     if (publicationDelay < minimumAvailabilityDelay) {
       return Result.fail(
@@ -824,10 +1095,11 @@ export const validateBarStructure = (
         }),
       )
     }
-    let observedMinutes = observed.get(bar.symbol)
+    observedFallback ??= new Map()
+    let observedMinutes = observedFallback.get(bar.symbol)
     if (observedMinutes === undefined) {
       observedMinutes = new Set()
-      observed.set(bar.symbol, observedMinutes)
+      observedFallback.set(bar.symbol, observedMinutes)
     }
     if (observedMinutes.has(eventAt)) {
       return Result.fail(
@@ -856,11 +1128,29 @@ export const validateBarCoverage = (
   clockSkewMs = 0,
 ): Result.Result<void, IntradaySnapshotFailure> => {
   const completedSymbols = new Set<string>()
+  const rangeEndMs = parseCanonicalUtcMillis(request.rangeEndAt)
+  const completionMs = Number.isFinite(rangeEndMs) ? rangeEndMs - minuteMs : Number.NaN
   let completionEventAt: bigint | undefined
-  for (const bar of bars) {
+  let lastEventAt = ''
+  let lastEventRel = Number.NaN
+  const length = bars.length
+  for (let index = 0; index < length; index++) {
+    const bar = bars[index]!
     // Historical inputs retain their actual recovery time. Only the current completed
     // minute needs timely publication; executable quote freshness is checked separately.
-    const eventAt = intradayInstantNanos(bar.eventAt)
+    const eventAtStr = bar.eventAt
+    if (Number.isFinite(completionMs)) {
+      let eventRel: number
+      if (eventAtStr === lastEventAt) {
+        eventRel = lastEventRel
+      } else {
+        eventRel = intradayInstantRelativeNanos(eventAtStr, completionMs)
+        lastEventAt = eventAtStr
+        lastEventRel = eventRel
+      }
+      if (Number.isFinite(eventRel) && eventRel < 0) continue
+    }
+    const eventAt = intradayInstantNanos(eventAtStr)
     completionEventAt ??= intradayInstantNanos(request.rangeEndAt) - 60_000_000_000n
     if (eventAt < completionEventAt) continue
     const maximumAvailabilityDelay = millisecondsAsNanos(maximumBarPublicationDelayMs(bar) + clockSkewMs)
@@ -886,8 +1176,9 @@ export const validateBarCoverage = (
     if (eventAt === completionEventAt) completedSymbols.add(bar.symbol)
   }
   if (request.purpose === undefined) {
-    completionEventAt ??= intradayInstantNanos(request.rangeEndAt) - 60_000_000_000n
-    for (const symbol of intradaySnapshotSymbols(request)) {
+    const symbols = intradaySnapshotSymbols(request)
+    for (let index = 0; index < symbols.length; index++) {
+      const symbol = symbols[index]!
       if (!usesOptionalSpyBars(request, symbol) && !completedSymbols.has(symbol)) {
         return Result.fail(
           failure('not-ready', 'intraday snapshot lacks a per-symbol range-completion bar', {
@@ -968,6 +1259,137 @@ const validateArchiveProgress = (
   return Result.succeed(undefined)
 }
 
+const checkSymbolBarCoverage = (
+  request: IntradaySnapshotQuery,
+  symbol: string,
+  symbolBars: readonly IntradayBar[],
+  completionEventAt: bigint,
+  clockSkewMs: number,
+): Result.Result<void, IntradaySnapshotFailure> => {
+  let completed = false
+  for (let index = 0; index < symbolBars.length; index++) {
+    const bar = symbolBars[index]!
+    const eventAt = intradayInstantNanos(bar.eventAt)
+    if (eventAt < completionEventAt) continue
+    const maximumAvailabilityDelay = millisecondsAsNanos(maximumBarPublicationDelayMs(bar) + clockSkewMs)
+    const publicationDelay = intradayInstantNanos(bar.ingestedAt) - eventAt
+    if (publicationDelay > maximumAvailabilityDelay) {
+      return Result.fail(
+        new IntradaySnapshotFailure({
+          reason: 'freshness',
+          message: 'intraday bar does not match its declared feed delay and finalization window',
+          ingestionDelayDirection: IntradayIngestionDelayDirection.AboveMaximum,
+          facts: {
+            symbol: bar.symbol,
+            sourceTopic: bar.sourceTopic,
+            delayClass: request.delayClass,
+            eventAt: bar.eventAt,
+            ingestedAt: bar.ingestedAt,
+            publicationDelayMs: Number(publicationDelay) / 1_000_000,
+            maximumPublicationDelayMs: Number(maximumAvailabilityDelay) / 1_000_000,
+          },
+        }),
+      )
+    }
+    if (eventAt === completionEventAt) completed = true
+  }
+  if (request.purpose === undefined && !usesOptionalSpyBars(request, symbol) && !completed) {
+    return Result.fail(
+      failure('not-ready', 'intraday snapshot lacks a per-symbol range-completion bar', {
+        symbol,
+        eventAt: new Date(epoch(request.rangeEndAt) - minuteMs).toISOString(),
+      }),
+    )
+  }
+  return Result.succeed(undefined)
+}
+
+const checkSymbolQuoteEvidence = (
+  request: IntradaySnapshotQuery,
+  symbol: string,
+  quote: IntradayQuote | undefined,
+  trade: IntradayTrade | undefined,
+  isCandidate: boolean,
+  rangeEndNanos: bigint,
+  maxQuoteAgeNanos: bigint,
+  minimumDelay: bigint,
+  maximumDelay: bigint,
+): Result.Result<void, IntradaySnapshotFailure> => {
+  const windowTrade = usesWindowTradeEvidence(request, symbol)
+  const quoteAge = quote === undefined ? undefined : intradayAgeNanos(request.observedAt, quote.eventAt)
+  const freshPricingQuote =
+    request.purpose !== undefined && quoteAge !== undefined && quoteAge >= 0n && quoteAge <= maxQuoteAgeNanos
+  if (
+    quote === undefined ||
+    (!windowTrade && intradayInstantNanos(quote.eventAt) < rangeEndNanos && !freshPricingQuote)
+  ) {
+    return Result.fail(
+      failure(
+        'not-ready',
+        windowTrade
+          ? 'intraday snapshot lacks a quote for candidate symbol'
+          : 'intraday snapshot lacks a post-range quote for every symbol',
+        {
+          symbol,
+        },
+      ),
+    )
+  }
+  if (quote.bidPrice === 0 || quote.askPrice === 0)
+    return Result.fail(failure('not-ready', 'intraday quote has a withdrawn bid or ask side', { symbol }))
+  if (
+    request.purpose === undefined &&
+    !usesOptionalTradeEvidence(request, symbol) &&
+    (trade === undefined || (!windowTrade && intradayInstantNanos(trade.eventAt) < rangeEndNanos))
+  ) {
+    return Result.fail(
+      failure(
+        'not-ready',
+        windowTrade
+          ? `intraday snapshot lacks a trade for ${isCandidate ? 'candidate' : 'benchmark'} symbol`
+          : 'intraday snapshot lacks a post-range trade for every symbol',
+        { symbol },
+      ),
+    )
+  }
+  if (windowTrade && !isCandidate && quoteAge! > maxQuoteAgeNanos) {
+    return Result.fail(
+      failure('freshness', 'intraday quote exceeds the decision-time freshness bound', {
+        symbol,
+        sourceTopic: quote.sourceTopic,
+        eventAt: quote.eventAt,
+        observedAt: request.observedAt,
+        maximumQuoteAgeMs: request.maximumQuoteAgeMs,
+      }),
+    )
+  }
+  const evidenceCount = request.purpose === undefined && trade !== undefined ? 2 : 1
+  for (let index = 0; index < evidenceCount; index++) {
+    const evidence = index === 0 ? quote : trade!
+    const availabilityDelay = intradayAgeNanos(evidence.ingestedAt, evidence.eventAt)
+    if (availabilityDelay < minimumDelay || availabilityDelay > maximumDelay) {
+      return Result.fail(
+        new IntradaySnapshotFailure({
+          reason: 'freshness',
+          message: 'intraday evidence does not match its declared feed delay',
+          ingestionDelayDirection:
+            availabilityDelay < minimumDelay
+              ? IntradayIngestionDelayDirection.BelowMinimum
+              : IntradayIngestionDelayDirection.AboveMaximum,
+          facts: {
+            symbol,
+            sourceTopic: evidence.sourceTopic,
+            delayClass: request.delayClass,
+            eventAt: evidence.eventAt,
+            ingestedAt: evidence.ingestedAt,
+          },
+        }),
+      )
+    }
+  }
+  return Result.succeed(undefined)
+}
+
 export const latestQuotes = (
   request: IntradaySnapshotQuery,
   quotes: readonly IntradayQuote[],
@@ -976,138 +1398,133 @@ export const latestQuotes = (
 ): Result.Result<Readonly<Record<string, IntradayQuote>>, IntradaySnapshotFailure> => {
   const latest: Record<string, IntradayQuote> = {}
   const latestTrades: Record<string, IntradayTrade> = {}
-  for (const quote of quotes) latest[quote.symbol] = quote
-  for (const trade of trades) latestTrades[trade.symbol] = trade
+  for (let index = 0; index < quotes.length; index++) {
+    const quote = quotes[index]!
+    latest[quote.symbol] = quote
+  }
+  for (let index = 0; index < trades.length; index++) {
+    const trade = trades[index]!
+    latestTrades[trade.symbol] = trade
+  }
   const expectedDelayMs = request.delayClass === 'delayed_15m_consolidated' ? 15 * minuteMs : 0
   const minimumDelay = millisecondsAsNanos(expectedDelayMs) - BigInt(clockSkewMs) * 1_000_000n
   const maximumDelay = millisecondsAsNanos(expectedDelayMs + request.maximumQuoteAgeMs + clockSkewMs)
-  for (const symbol of intradaySnapshotSymbols(request)) {
-    if (usesCompletedBarBenchmark(request, symbol) || usesOptionalSpyBars(request, symbol)) continue
-    const quote = latest[symbol]
-    const trade = latestTrades[symbol]
-    const quoteAge = quote === undefined ? undefined : intradayAgeNanos(request.observedAt, quote.eventAt)
-    const freshPricingQuote =
-      request.purpose !== undefined &&
-      quoteAge !== undefined &&
-      quoteAge >= 0n &&
-      quoteAge <= millisecondsAsNanos(request.maximumQuoteAgeMs)
+  const rangeEndNanos = intradayInstantNanos(request.rangeEndAt)
+  const maxQuoteAgeNanos = millisecondsAsNanos(request.maximumQuoteAgeMs)
+  const candidateSet = request.candidateSymbols === undefined ? undefined : new Set(request.candidateSymbols)
+  const symbols = intradaySnapshotSymbols(request)
+  for (let index = 0; index < symbols.length; index++) {
+    const symbol = symbols[index]!
     if (
-      quote === undefined ||
-      (!usesWindowTradeEvidence(request, symbol) &&
-        intradayInstantNanos(quote.eventAt) < intradayInstantNanos(request.rangeEndAt) &&
-        !freshPricingQuote)
-    ) {
-      return Result.fail(
-        failure(
-          'not-ready',
-          usesWindowTradeEvidence(request, symbol)
-            ? 'intraday snapshot lacks a quote for candidate symbol'
-            : 'intraday snapshot lacks a post-range quote for every symbol',
-          {
-            symbol,
-          },
-        ),
-      )
-    }
-    if (quote !== undefined && (quote.bidPrice === 0 || quote.askPrice === 0))
-      return Result.fail(failure('not-ready', 'intraday quote has a withdrawn bid or ask side', { symbol }))
-    if (
-      request.purpose === undefined &&
-      !usesOptionalTradeEvidence(request, symbol) &&
-      (trade === undefined ||
-        (!usesWindowTradeEvidence(request, symbol) &&
-          intradayInstantNanos(trade.eventAt) < intradayInstantNanos(request.rangeEndAt)))
-    ) {
-      return Result.fail(
-        failure(
-          'not-ready',
-          usesWindowTradeEvidence(request, symbol)
-            ? `intraday snapshot lacks a trade for ${request.candidateSymbols?.includes(symbol) === true ? 'candidate' : 'benchmark'} symbol`
-            : 'intraday snapshot lacks a post-range trade for every symbol',
-          { symbol },
-        ),
-      )
-    }
-    if (
-      usesWindowTradeEvidence(request, symbol) &&
-      request.candidateSymbols?.includes(symbol) !== true &&
-      intradayAgeNanos(request.observedAt, quote.eventAt) > millisecondsAsNanos(request.maximumQuoteAgeMs)
-    ) {
-      return Result.fail(
-        failure('freshness', 'intraday quote exceeds the decision-time freshness bound', {
-          symbol,
-          sourceTopic: quote.sourceTopic,
-          eventAt: quote.eventAt,
-          observedAt: request.observedAt,
-          maximumQuoteAgeMs: request.maximumQuoteAgeMs,
-        }),
-      )
-    }
-    for (const evidence of request.purpose === undefined ? [quote, trade] : [quote]) {
-      if (evidence === undefined) continue
-      const availabilityDelay = intradayAgeNanos(evidence.ingestedAt, evidence.eventAt)
-      if (availabilityDelay < minimumDelay || availabilityDelay > maximumDelay) {
-        return Result.fail(
-          new IntradaySnapshotFailure({
-            reason: 'freshness',
-            message: 'intraday evidence does not match its declared feed delay',
-            ingestionDelayDirection:
-              availabilityDelay < minimumDelay
-                ? IntradayIngestionDelayDirection.BelowMinimum
-                : IntradayIngestionDelayDirection.AboveMaximum,
-            facts: {
-              symbol,
-              sourceTopic: evidence.sourceTopic,
-              delayClass: request.delayClass,
-              eventAt: evidence.eventAt,
-              ingestedAt: evidence.ingestedAt,
-            },
-          }),
-        )
-      }
-    }
+      request.purpose === IntradaySnapshotPurpose.BreadthRegime ||
+      usesCompletedBarBenchmark(request, symbol) ||
+      usesOptionalSpyBars(request, symbol)
+    )
+      continue
+    const check = checkSymbolQuoteEvidence(
+      request,
+      symbol,
+      latest[symbol],
+      latestTrades[symbol],
+      candidateSet?.has(symbol) === true,
+      rangeEndNanos,
+      maxQuoteAgeNanos,
+      minimumDelay,
+      maximumDelay,
+    )
+    if (Result.isFailure(check)) return Result.fail(check.failure)
   }
   return Result.succeed(Object.freeze(latest))
+}
+
+interface LineageGroup {
+  readonly topic: string
+  readonly partition: number
+  readonly seenOffsets: Set<string>
+  firstNum: number
+  lastNum: number
+  firstBig?: bigint
+  lastBig?: bigint
+  count: number
 }
 
 export const lineageOf = (
   records: readonly (IntradayBar | IntradayQuote | IntradayTrade)[],
 ): Result.Result<readonly IntradayLineage[], IntradaySnapshotFailure> => {
-  const groups = new Map<string, { topic: string; partition: number; first: bigint; last: bigint; count: number }>()
-  const seen = new Set<string>()
-  for (const record of records) {
-    const identity = `${record.sourceTopic}\u0000${record.sourcePartition}\u0000${record.sourceOffset}`
-    if (seen.has(identity)) {
+  const groupsByTopic = new Map<string, Map<number, LineageGroup>>()
+  const allGroups: LineageGroup[] = []
+  let lastTopic = ''
+  let lastPartition = -1
+  let lastGroup: LineageGroup | undefined
+  const length = records.length
+  for (let index = 0; index < length; index++) {
+    const record = records[index]!
+    const topic = record.sourceTopic
+    const partition = record.sourcePartition
+    let group: LineageGroup | undefined
+    if (topic === lastTopic && partition === lastPartition) {
+      group = lastGroup
+    } else {
+      let byPartition = groupsByTopic.get(topic)
+      if (byPartition === undefined) {
+        byPartition = new Map()
+        groupsByTopic.set(topic, byPartition)
+      }
+      group = byPartition.get(partition)
+      if (group === undefined) {
+        const offsetStr = record.sourceOffset
+        const fastOffset = isCanonicalUnsignedInt(offsetStr) && offsetStr.length <= 15
+        group = {
+          topic,
+          partition,
+          seenOffsets: new Set([offsetStr]),
+          firstNum: fastOffset ? Number(offsetStr) : 0,
+          lastNum: fastOffset ? Number(offsetStr) : 0,
+          ...(fastOffset ? {} : { firstBig: BigInt(offsetStr), lastBig: BigInt(offsetStr) }),
+          count: 1,
+        }
+        byPartition.set(partition, group)
+        allGroups.push(group)
+        lastTopic = topic
+        lastPartition = partition
+        lastGroup = group
+        continue
+      }
+      lastTopic = topic
+      lastPartition = partition
+      lastGroup = group
+    }
+    const offsetStr = record.sourceOffset
+    if (group!.seenOffsets.has(offsetStr)) {
+      const identity = `${topic}\u0000${partition}\u0000${offsetStr}`
       return Result.fail(failure('lineage', 'intraday snapshot repeats a Kafka record identity', { identity }))
     }
-    seen.add(identity)
-    const key = `${record.sourceTopic}\u0000${record.sourcePartition}`
-    const offset = BigInt(record.sourceOffset)
-    const group = groups.get(key)
-    if (group === undefined) {
-      groups.set(key, {
-        topic: record.sourceTopic,
-        partition: record.sourcePartition,
-        first: offset,
-        last: offset,
-        count: 1,
-      })
+    group!.seenOffsets.add(offsetStr)
+    if (group!.firstBig === undefined && isCanonicalUnsignedInt(offsetStr) && offsetStr.length <= 15) {
+      const offsetNum = Number(offsetStr)
+      if (offsetNum < group!.firstNum) group!.firstNum = offsetNum
+      if (offsetNum > group!.lastNum) group!.lastNum = offsetNum
     } else {
-      if (offset < group.first) group.first = offset
-      if (offset > group.last) group.last = offset
-      group.count++
+      const offsetBig = BigInt(offsetStr)
+      if (group!.firstBig === undefined) {
+        group!.firstBig = BigInt(group!.firstNum)
+        group!.lastBig = BigInt(group!.lastNum)
+      }
+      if (offsetBig < group!.firstBig) group!.firstBig = offsetBig
+      if (offsetBig > group!.lastBig!) group!.lastBig = offsetBig
     }
+    group!.count++
   }
+  allGroups.sort((left, right) => compareCanonicalText(left.topic, right.topic) || left.partition - right.partition)
   const lineage: IntradayLineage[] = []
-  for (const group of [...groups.values()].sort(
-    (left, right) => compareCanonicalText(left.topic, right.topic) || left.partition - right.partition,
-  )) {
+  for (let index = 0; index < allGroups.length; index++) {
+    const group = allGroups[index]!
     lineage.push(
       Object.freeze({
         sourceTopic: group.topic,
         sourcePartition: group.partition,
-        firstOffset: String(group.first),
-        lastOffset: String(group.last),
+        firstOffset: group.firstBig !== undefined ? String(group.firstBig) : String(group.firstNum),
+        lastOffset: group.lastBig !== undefined ? String(group.lastBig) : String(group.lastNum),
         recordCount: group.count,
       }),
     )
@@ -1141,69 +1558,121 @@ export const candidateAvailability = (
     readonly exclusions: readonly IntradayCandidateExclusion[]
   },
   IntradaySnapshotFailure
-> =>
-  Result.gen(function* () {
-    const candidates = new Set(request.candidateSymbols)
-    const barsBySymbol = Map.groupBy(bars, (bar) => bar.symbol)
-    const quotesBySymbol = Map.groupBy(quotes, (quote) => quote.symbol)
-    const tradesBySymbol = Map.groupBy(trades, (trade) => trade.symbol)
-    const exclusions: IntradayCandidateExclusion[] = []
-    const latest: Record<string, IntradayQuote> = {}
-    for (const quote of quotes) latest[quote.symbol] = quote
-    for (const symbol of intradaySnapshotSymbols(request)) {
-      if (usesOptionalSpyBars(request, symbol)) continue
-      const symbolRequest = { ...request, symbols: [symbol] }
-      const symbolQuotes = quotesBySymbol.get(symbol) ?? []
-      const symbolTrades = tradesBySymbol.get(symbol) ?? []
-      const coverage = validateBarCoverage(symbolRequest, barsBySymbol.get(symbol) ?? [], clockSkewMs)
-      if (request.benchmarkSymbols?.includes(symbol) === true && Result.isFailure(coverage))
-        return yield* Result.fail(coverage.failure)
-      const available = Result.flatMap(coverage, () =>
-        latestQuotes(symbolRequest, symbolQuotes, symbolTrades, clockSkewMs),
-      )
-      if (Result.isSuccess(available)) {
-        if (!candidates.has(symbol)) continue
-        const pricingEvidence = usesWindowTradeEvidence(request, symbol)
-          ? [available.success[symbol]]
-          : [available.success[symbol], symbolTrades.at(-1)]
-        const stale = pricingEvidence.find(
-          (evidence) =>
-            evidence !== undefined &&
-            intradayAgeNanos(request.observedAt, evidence.eventAt) > millisecondsAsNanos(request.maximumQuoteAgeMs),
-        )
-        if (stale !== undefined) {
-          const cause = failure(
-            'freshness',
-            usesWindowTradeEvidence(request, symbol)
-              ? 'intraday quote exceeds the decision-time freshness bound'
-              : 'intraday quote or trade exceeds the decision-time freshness bound',
-            {
-              symbol,
-              sourceTopic: stale.sourceTopic,
-              eventAt: stale.eventAt,
-              observedAt: request.observedAt,
-              maximumQuoteAgeMs: request.maximumQuoteAgeMs,
-            },
-          )
-          exclusions.push(Object.freeze({ symbol, reason: 'freshness', message: cause.message }))
-          continue
-        }
+> => {
+  const candidates = new Set(request.candidateSymbols)
+  const benchmarks = request.benchmarkSymbols === undefined ? undefined : new Set(request.benchmarkSymbols)
+  const rangeEndNanos = intradayInstantNanos(request.rangeEndAt)
+  const completionEventAt = rangeEndNanos - 60_000_000_000n
+  const rangeEndMs = parseCanonicalUtcMillis(request.rangeEndAt)
+  const completionMs = Number.isFinite(rangeEndMs) ? rangeEndMs - minuteMs : Number.NaN
+  const tailBarsBySymbol = new Map<string, IntradayBar[]>()
+  let lastEventAt = ''
+  let lastEventRel = Number.NaN
+  for (let index = 0; index < bars.length; index++) {
+    const bar = bars[index]!
+    const eventAtStr = bar.eventAt
+    if (Number.isFinite(completionMs)) {
+      let eventRel: number
+      if (eventAtStr === lastEventAt) {
+        eventRel = lastEventRel
+      } else {
+        eventRel = intradayInstantRelativeNanos(eventAtStr, completionMs)
+        lastEventAt = eventAtStr
+        lastEventRel = eventRel
+      }
+      if (Number.isFinite(eventRel)) {
+        if (eventRel < 0) continue
+      } else if (intradayInstantNanos(eventAtStr) < completionEventAt) {
         continue
       }
-      const cause = available.failure
-      if (
-        candidates.has(symbol) &&
-        (cause.reason === 'not-ready' ||
-          (cause.reason === 'freshness' &&
-            cause.ingestionDelayDirection === IntradayIngestionDelayDirection.AboveMaximum))
-      ) {
-        exclusions.push(Object.freeze({ symbol, reason: cause.reason, message: cause.message }))
-      } else {
-        return yield* Result.fail(cause)
-      }
+    } else if (intradayInstantNanos(eventAtStr) < completionEventAt) {
+      continue
     }
-    return { latest: Object.freeze(latest), exclusions: Object.freeze(exclusions) }
-  })
+    let list = tailBarsBySymbol.get(bar.symbol)
+    if (list === undefined) {
+      list = []
+      tailBarsBySymbol.set(bar.symbol, list)
+    }
+    list.push(bar)
+  }
+  const latest: Record<string, IntradayQuote> = {}
+  const latestTrades: Record<string, IntradayTrade> = {}
+  for (let index = 0; index < quotes.length; index++) {
+    const quote = quotes[index]!
+    latest[quote.symbol] = quote
+  }
+  for (let index = 0; index < trades.length; index++) {
+    const trade = trades[index]!
+    latestTrades[trade.symbol] = trade
+  }
+  const expectedDelayMs = request.delayClass === 'delayed_15m_consolidated' ? 15 * minuteMs : 0
+  const minimumDelay = millisecondsAsNanos(expectedDelayMs) - BigInt(clockSkewMs) * 1_000_000n
+  const maximumDelay = millisecondsAsNanos(expectedDelayMs + request.maximumQuoteAgeMs + clockSkewMs)
+  const maxQuoteAgeNanos = millisecondsAsNanos(request.maximumQuoteAgeMs)
+  const exclusions: IntradayCandidateExclusion[] = []
+  const symbols = intradaySnapshotSymbols(request)
+  for (let index = 0; index < symbols.length; index++) {
+    const symbol = symbols[index]!
+    if (usesOptionalSpyBars(request, symbol)) continue
+    const coverage = checkSymbolBarCoverage(
+      request,
+      symbol,
+      tailBarsBySymbol.get(symbol) ?? [],
+      completionEventAt,
+      clockSkewMs,
+    )
+    if (benchmarks?.has(symbol) === true && Result.isFailure(coverage)) return Result.fail(coverage.failure)
+    let failureCause: IntradaySnapshotFailure | undefined
+    if (Result.isFailure(coverage)) {
+      failureCause = coverage.failure
+    } else if (
+      request.purpose !== IntradaySnapshotPurpose.BreadthRegime &&
+      !usesCompletedBarBenchmark(request, symbol)
+    ) {
+      const check = checkSymbolQuoteEvidence(
+        request,
+        symbol,
+        latest[symbol],
+        latestTrades[symbol],
+        candidates.has(symbol),
+        rangeEndNanos,
+        maxQuoteAgeNanos,
+        minimumDelay,
+        maximumDelay,
+      )
+      if (Result.isFailure(check)) failureCause = check.failure
+    }
+    if (failureCause === undefined) {
+      if (!candidates.has(symbol)) continue
+      const quote = latest[symbol]
+      const trade = usesWindowTradeEvidence(request, symbol) ? undefined : latestTrades[symbol]
+      let stale: IntradayQuote | IntradayTrade | undefined
+      if (quote !== undefined && intradayAgeNanos(request.observedAt, quote.eventAt) > maxQuoteAgeNanos) {
+        stale = quote
+      } else if (trade !== undefined && intradayAgeNanos(request.observedAt, trade.eventAt) > maxQuoteAgeNanos) {
+        stale = trade
+      }
+      if (stale !== undefined) {
+        const message = usesWindowTradeEvidence(request, symbol)
+          ? 'intraday quote exceeds the decision-time freshness bound'
+          : 'intraday quote or trade exceeds the decision-time freshness bound'
+        exclusions.push(Object.freeze({ symbol, reason: 'freshness', message }))
+      }
+      continue
+    }
+    if (
+      candidates.has(symbol) &&
+      (failureCause.reason === 'not-ready' ||
+        (failureCause.reason === 'freshness' &&
+          failureCause.ingestionDelayDirection === IntradayIngestionDelayDirection.AboveMaximum))
+    ) {
+      exclusions.push(Object.freeze({ symbol, reason: failureCause.reason, message: failureCause.message }))
+    } else {
+      return Result.fail(failureCause)
+    }
+  }
+  return Result.succeed({ latest: Object.freeze(latest), exclusions: Object.freeze(exclusions) })
+}
 
 export const verifyIntradaySnapshot = (
   request: IntradaySnapshotRequest,
@@ -1385,40 +1854,43 @@ const replaySnapshotEnvelope = (snapshot: unknown): Result.Result<IntradayMarket
     ),
   )
 
-export const replayedBarRow = (bar: IntradayBar): Result.Result<IntradayBarRow, IntradaySnapshotFailure> =>
-  Result.gen(function* () {
-    const candidate = yield* Result.try({
-      try: (): IntradayBarRow => ({
-        ...archiveIdentityRow(bar),
-        channel: bar.channel,
-        is_final: bar.final ? 1 : 0,
-        open: bar.open,
-        high: bar.high,
-        low: bar.low,
-        close: bar.close,
-        volume: bar.volume,
-        vwap: bar.vwap,
-        trade_count: bar.tradeCount,
-      }),
-      catch: (cause) => failure('rows', 'intraday replayed bar does not match the archive contract', undefined, cause),
-    })
-    const decoded = yield* decodeGeneratedIntradayBarRows([candidate]).pipe(
-      Result.mapError((cause) =>
-        failure('rows', 'intraday replayed bar does not match the archive contract', undefined, cause),
-      ),
-    )
-    const row = decoded[0]
-    return row === undefined
-      ? yield* Result.fail(failure('rows', 'intraday replayed bar does not match the archive contract'))
-      : row
-  })
+export const replayedBarRow = (bar: IntradayBar): Result.Result<IntradayBarRow, IntradaySnapshotFailure> => {
+  let candidate: IntradayBarRow
+  try {
+    candidate = {
+      ...archiveIdentityRow(bar),
+      channel: bar.channel,
+      is_final: bar.final ? 1 : 0,
+      open: bar.open,
+      high: bar.high,
+      low: bar.low,
+      close: bar.close,
+      volume: bar.volume,
+      vwap: bar.vwap,
+      trade_count: bar.tradeCount,
+    }
+  } catch (cause) {
+    return Result.fail(failure('rows', 'intraday replayed bar does not match the archive contract', undefined, cause))
+  }
+  return decodeGeneratedIntradayBarRow(candidate).pipe(
+    Result.mapError((cause) =>
+      failure('rows', 'intraday replayed bar does not match the archive contract', undefined, cause),
+    ),
+  )
+}
 
 export const persistIntradayRecordRows = (
   snapshot: Pick<IntradayMarketSnapshot, 'bars' | 'quotes' | 'trades'>,
 ): Result.Result<PersistedIntradaySnapshotRows, IntradaySnapshotFailure> =>
   Result.gen(function* () {
     const collections = snapshot
-    const bars = yield* Result.all(collections.bars.map(replayedBarRow))
+    const barCount = collections.bars.length
+    const bars: IntradayBarRow[] = []
+    for (let index = 0; index < barCount; index++) {
+      const decoded = replayedBarRow(collections.bars[index]!)
+      if (Result.isFailure(decoded)) return yield* Result.fail(decoded.failure)
+      bars.push(decoded.success)
+    }
     yield* validateReplayCandidates(collections.quotes, 'quote', (quote) => [
       quote.bidPrice,
       quote.bidSize,

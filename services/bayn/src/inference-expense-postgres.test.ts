@@ -1,46 +1,38 @@
 import { expect, test } from 'bun:test'
 import { Effect, Result } from 'effect'
 
-import { canonicalHashV1Result } from './hash'
+import { canonicalHashV1Result, sha256 } from './hash'
 import { makeInferenceExpenseQuote } from './inference-expense'
 import { decodeInferenceExpenseSessionRows } from './inference-expense-postgres'
 import { expenseRateFixture, expenseSourceFixture } from './inference-expense.test-support'
 
 test('retains every valid cost record in a session beyond ten thousand quotes', async () => {
-  const quotes = Array.from({ length: 10_001 }, (_, index) =>
-    Result.getOrThrow(
-      makeInferenceExpenseQuote(
-        expenseSourceFixture({ observedAt: new Date(index).toISOString() }),
-        expenseRateFixture,
-      ),
-    ),
+  const { quoteHash: _, ...template } = Result.getOrThrow(
+    makeInferenceExpenseQuote(expenseSourceFixture(), expenseRateFixture),
   )
-  const captured = await Effect.runPromise(
-    decodeInferenceExpenseSessionRows(
-      quotes.map((quote) => ({
-        quoteHash: quote.quoteHash,
-        payload: quote,
-        verifiedAt: '1970-01-01T00:01:00.001Z',
-      })),
-      quotes[0]!.sessionDate,
-    ),
-  )
-  expect(captured).toHaveLength(quotes.length)
-  expect(captured.every((row, index) => row.quote.quoteHash === quotes[index]?.quoteHash)).toBe(true)
-  const tampered = await Effect.runPromise(
-    Effect.result(
-      decodeInferenceExpenseSessionRows(
-        captured.map((row, index) => ({
-          quoteHash: index === captured.length - 1 ? 'f'.repeat(64) : row.quote.quoteHash,
-          payload: row.quote,
-          verifiedAt: row.verifiedAt,
-        })),
-        quotes[0]!.sessionDate,
-      ),
-    ),
-  )
-  expect(Result.isFailure(tampered)).toBe(true)
-  if (Result.isFailure(tampered)) expect(tampered.failure.message).toContain('identity differs')
+  const rows = Array.from({ length: 10_001 }, (_, index) => {
+    const line = {
+      ...template.line,
+      requestId: sha256(`request-${index}`),
+      receiptHash: sha256(`receipt-${index}`),
+      resolutionHash: sha256(`resolution-${index}`),
+    }
+    const material = { ...template, line }
+    const quoteHash = Result.getOrThrow(canonicalHashV1Result(material))
+    return { quoteHash, payload: { ...material, quoteHash }, verifiedAt: '1970-01-01T00:01:00.001Z' }
+  })
+  const expected = rows.map((row) => row.quoteHash)
+  expect(new Set(expected).size).toBe(10_001)
+  const captured = await Effect.runPromise(decodeInferenceExpenseSessionRows(rows, template.sessionDate))
+  expect(captured.map((row) => row.quote.quoteHash)).toEqual(expected)
+
+  const tampered = captured.map(({ quote, verifiedAt }, index) => ({
+    quoteHash: index === captured.length - 1 ? expected[0]! : quote.quoteHash,
+    payload: quote,
+    verifiedAt,
+  }))
+  const error = await Effect.runPromise(Effect.flip(decodeInferenceExpenseSessionRows(tampered, template.sessionDate)))
+  expect(error.message).toContain('identity differs')
 }, 15_000)
 
 test('repeated session rates do not bypass strict decoding, quote hashes or usage pricing', async () => {

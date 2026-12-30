@@ -197,6 +197,7 @@ describe('enabled app inventory', () => {
   })
 
   it.each([
+    ['aranzal', 'aranzal', 'unpromoted', '.github/workflows/aranzal-ci.yml'],
     ['devbox', 'codex-devbox', 'unpublished', '.github/workflows/codex-devbox.yml'],
     ['ofz', 'ofz', 'unpromoted', '.github/workflows/ofz.yaml'],
   ])(
@@ -231,6 +232,14 @@ describe('enabled app inventory', () => {
       }
     },
   )
+
+  it('resolves the Aranzal Kustomize image to its CI workflow and Kargo stage', () => {
+    expect(entry('aranzal')).toMatchObject({
+      class: 'workflow-image',
+      repoImages: ['registry.ide-newton.ts.net/lab/aranzal:unpromoted'],
+      workflowPaths: ['.github/workflows/aranzal-ci.yml', 'argocd/applications/kargo'],
+    })
+  })
 
   it('classifies Tengri as a Kargo-owned workflow image only with complete ownership evidence', () => {
     const tengri = {
@@ -664,7 +673,7 @@ describe('enabled app inventory', () => {
 
   it('pins Keycloak to the immutable multi-architecture security release', () => {
     expect(keycloakManifest).toContain(
-      'quay.io/keycloak/keycloak:26.8.3@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222',
+      'quay.io/keycloak/keycloak:26.8.4@sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165',
     )
   })
 

@@ -1,51 +1,64 @@
-import { z } from 'zod'
+import { Schema } from 'effect'
 
 import { createKubernetesClient, type KubernetesClient } from '../../kube-types'
 
-const jobSpec = z.object({
-  template: z.object({
-    spec: z.object({
-      volumes: z.array(z.object({ name: z.string(), configMap: z.object({ name: z.string() }).optional() })),
+const jobSpec = Schema.Struct({
+  template: Schema.Struct({
+    spec: Schema.Struct({
+      volumes: Schema.Array(
+        Schema.Struct({ name: Schema.String, configMap: Schema.optionalKey(Schema.Struct({ name: Schema.String })) }),
+      ),
     }),
   }),
 })
-const publisher = z.object({
-  metadata: z.object({ uid: z.string() }),
-  spec: z.object({ jobTemplate: z.object({ spec: jobSpec }), suspend: z.boolean().optional() }),
+const publisher = Schema.Struct({
+  metadata: Schema.Struct({ uid: Schema.String }),
+  spec: Schema.Struct({ jobTemplate: Schema.Struct({ spec: jobSpec }), suspend: Schema.optionalKey(Schema.Boolean) }),
 })
-const publications = z.object({
-  items: z.array(
-    z.object({
-      metadata: z.object({
-        ownerReferences: z.array(z.object({ uid: z.string(), controller: z.boolean().optional() })).optional(),
+const publications = Schema.Struct({
+  items: Schema.Array(
+    Schema.Struct({
+      metadata: Schema.Struct({
+        ownerReferences: Schema.optionalKey(
+          Schema.Array(Schema.Struct({ uid: Schema.String, controller: Schema.optionalKey(Schema.Boolean) })),
+        ),
       }),
       spec: jobSpec,
-      status: z.object({ completionTime: z.coerce.date().nullish() }).optional(),
+      status: Schema.optionalKey(
+        Schema.Struct({
+          completionTime: Schema.optionalKey(Schema.NullOr(Schema.Union([Schema.Date, Schema.DateFromString]))),
+        }),
+      ),
     }),
   ),
 })
-const knowledge = z.object({
-  dataSource: z.literal('agents-db-next'),
-  ruleTag: z.literal('agents canonical rule'),
-  rules: z.array(z.object({ name: z.string().max(120), description: z.string().max(4000) })).max(50),
-  customAnalyses: z.array(z.object({ name: z.string().max(120) })).max(50),
+const shortName = Schema.String.pipe(Schema.check(Schema.isMaxLength(120)))
+const knowledge = Schema.Struct({
+  dataSource: Schema.Literal('agents-db-next'),
+  ruleTag: Schema.Literal('agents canonical rule'),
+  rules: Schema.Array(
+    Schema.Struct({ name: shortName, description: Schema.String.pipe(Schema.check(Schema.isMaxLength(4000))) }),
+  ).pipe(Schema.check(Schema.isMaxLength(50))),
+  customAnalyses: Schema.Array(Schema.Struct({ name: shortName })).pipe(Schema.check(Schema.isMaxLength(50))),
 })
-const bundleName = (spec: z.infer<typeof jobSpec>) =>
+const bundleName = (spec: typeof jobSpec.Type) =>
   spec.template.spec.volumes.find((volume) => volume.name === 'knowledge')?.configMap?.name
 
 export const ontologyKnowledge = async (
   kube: Pick<KubernetesClient, 'get' | 'list'> = createKubernetesClient(),
   fetcher: typeof fetch = fetch,
 ) => {
-  const cron = publisher.parse(await kube.get('cronjob', 'auto-ontology-sync', 'agents'))
+  const cron = Schema.decodeUnknownSync(publisher)(await kube.get('cronjob', 'auto-ontology-sync', 'agents'))
   const name = bundleName(cron.spec.jobTemplate.spec)
   if (!name || !/^agents-auto-ontology-knowledge-[a-z0-9]{10}$/.test(name))
     throw new Error('Missing versioned knowledge bundle')
-  const config = z
-    .object({ data: z.object({ 'agents-knowledge.json': z.string() }) })
-    .parse(await kube.get('configmap', name, 'agents'))
-  const bundle = knowledge.parse(JSON.parse(config.data['agents-knowledge.json']))
-  const jobs = publications.parse(await kube.list('jobs.batch', 'agents', 'app.kubernetes.io/name=auto-ontology-sync'))
+  const config = Schema.decodeUnknownSync(
+    Schema.Struct({ data: Schema.Struct({ 'agents-knowledge.json': Schema.String }) }),
+  )(await kube.get('configmap', name, 'agents'))
+  const bundle = Schema.decodeUnknownSync(knowledge)(JSON.parse(config.data['agents-knowledge.json']))
+  const jobs = Schema.decodeUnknownSync(publications)(
+    await kube.list('jobs.batch', 'agents', 'app.kubernetes.io/name=auto-ontology-sync'),
+  )
   const last = jobs.items
     .filter(
       (job) =>

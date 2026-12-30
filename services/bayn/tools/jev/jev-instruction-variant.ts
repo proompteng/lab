@@ -43,7 +43,7 @@ const gitRead = (root: string, args: readonly string[]) =>
     const child = yield* spawner.spawn(ChildProcess.make('git', args, { cwd: root, stdin: 'ignore', stderr: 'ignore' }))
     const [output, status] = yield* Effect.all(
       [child.stdout.pipe(Stream.decodeText(), Stream.mkString), child.exitCode],
-      { concurrency: 'unbounded' },
+      { concurrency: 2 },
     )
     if (Number(status) !== 0)
       return yield* new VariantBuildError({ message: 'Cannot verify the variant source checkout' })

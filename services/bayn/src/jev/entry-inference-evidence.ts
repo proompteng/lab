@@ -1,4 +1,6 @@
-import { hasBoxChartProtocol } from './protocol-features'
+import { types } from 'node:util'
+import { hasBoxChartProtocol, usesXenonJevSystemOneFilter } from './protocol-features'
+import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import {
   ChartStageInferenceSchema,
   ChartStageUsageSchema,
@@ -7,13 +9,16 @@ import {
 } from './chart-stage-contract'
 import { Result, Schema } from 'effect'
 
-import { canonicalHashV1Result } from '../hash'
+import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
+import { createInternalSlot } from '../internal-brand'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { makeNativeChartEvidence, type NativeChartEvidence } from './chart-evidence'
 import { ChartAssessmentsSchema, type ChartAssessmentsMaterial } from './chart-assessments'
 import {
   decodeJevResponse,
+  isPreparedJevRequestObject,
+  isVerifiedJevResponse,
   JevContractError,
   JevFailure,
   JevInferenceSchema,
@@ -32,7 +37,10 @@ import {
   hasFeasibleEntrySource,
   type EntryHandoffMaterial,
   type EntryInferenceCompletion,
+  type EntryStageTransition,
+  type XenonV59EntryHandoff,
 } from './entry-inference'
+import type { JevEvaluationRequest } from './evidence'
 import {
   isPreparedEntryInferenceSource,
   prepareEntryInferenceInput,
@@ -49,7 +57,7 @@ import {
   stageResponseIdentity,
   type ChartStageCodecs,
   type ChartCheckpointCodecs,
-} from './staged-checkpoint'
+} from './staged-checkpoint-schema'
 import * as chartStages from './staged-chart-questions'
 import { JevProviderDiagnosticsSchema } from './provider-diagnostics'
 
@@ -116,8 +124,28 @@ const RetainedStagedHandoffSchema = Schema.Struct({
   ...makeEntryHandoffSchema('bayn.entry-handoff.v4', ChartAssessmentsSchema).fields,
   baseStart: Schema.suspend(() => BaseStartEvidenceSchema),
 })
+export const XenonV59EntryHandoffSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.entry-handoff.v6'),
+  requestId: Sha256Schema,
+  inputHash: Sha256Schema,
+  visualRequestHash: Sha256Schema,
+  recordedAt: UtcInstantSchema,
+  disposition: Schema.Union([
+    Schema.Struct({ status: Schema.Literal('SOURCE_INFEASIBLE') }),
+    Schema.Struct({
+      status: Schema.Literal('READY'),
+      jevRequest: JevRequestSchema,
+      jevRequestHash: Sha256Schema,
+    }),
+  ]),
+  handoffHash: Sha256Schema,
+})
 export const CurrentEntryHandoffSchema = makeEntryHandoffSchema('bayn.entry-handoff.v5', ChartAssessmentsSchema)
-export const EntryHandoffSchema = Schema.Union([CurrentEntryHandoffSchema, RetainedStagedHandoffSchema])
+export const EntryHandoffSchema = Schema.Union([
+  XenonV59EntryHandoffSchema,
+  CurrentEntryHandoffSchema,
+  RetainedStagedHandoffSchema,
+])
 export const makeEntryInferenceCompletionSchema = <S extends Schema.Top>(handoff: S) =>
   Schema.Struct({
     handoff,
@@ -137,6 +165,7 @@ export const makeEntryInferenceCompletionSchema = <S extends Schema.Top>(handoff
       Schema.Struct({ status: Schema.Literal('OMITTED_BY_POLICY') }),
     ]),
   })
+const EntryInferenceCompletionEnvelopeSchema = makeEntryInferenceCompletionSchema(Schema.Unknown)
 export const EntryInferenceCompletionSchema = makeEntryInferenceCompletionSchema(EntryHandoffSchema)
 
 type EntrySource = {
@@ -150,12 +179,173 @@ const invalid = (message: string) => Result.fail(new JevContractError({ message 
 export const decodeEntryHandoff = (source: EntrySource, input: unknown) =>
   Result.gen(function* () {
     const prepared = yield* prepareEntryInferenceInput(source.input)
+    if (usesXenonJevSystemOneFilter(prepared.input.protocol))
+      return yield* decodeXenonV59EntryHandoff({ ...source, input: prepared.input }, input, prepared.requestHash)
     return yield* decodeBoxEntryHandoff(
       { ...source, input: prepared.input },
       input,
       prepared.requestHash,
       makeEntryJudgmentRequest,
     )
+  })
+
+const XenonV59ReadyHandoffEnvelopeSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.entry-handoff.v6'),
+  requestId: Sha256Schema,
+  inputHash: Sha256Schema,
+  visualRequestHash: Sha256Schema,
+  recordedAt: UtcInstantSchema,
+  disposition: Schema.Struct({
+    status: Schema.Literal('READY'),
+    jevRequest: Schema.Unknown,
+    jevRequestHash: Sha256Schema,
+  }),
+  handoffHash: Sha256Schema,
+})
+const decodeXenonV59ReadyHandoffEnvelope = Schema.decodeUnknownResult(
+  XenonV59ReadyHandoffEnvelopeSchema,
+  strictParseOptions,
+)
+
+type XenonV59HandoffBinding = {
+  readonly requestId: string
+  readonly observedAt: string
+}
+
+const authenticatedXenonV59HandoffSlot = createInternalSlot<
+  XenonV59HandoffBinding & { readonly inputHash: string; readonly handoff: XenonV59EntryHandoff }
+>('bayn.jev.authenticatedXenonV59Handoff')
+
+export const authenticateXenonV59EntryHandoff = (
+  source: XenonV59HandoffBinding,
+  inputHash: string,
+  handoff: XenonV59EntryHandoff,
+): XenonV59EntryHandoff => {
+  if (isAuthenticatedXenonV59EntryHandoff(source, inputHash, handoff)) return handoff
+  const target = Object.isExtensible(handoff) ? handoff : Object.assign({}, handoff)
+  authenticatedXenonV59HandoffSlot.attach(target, {
+    requestId: source.requestId,
+    observedAt: source.observedAt,
+    inputHash,
+    handoff: target,
+  })
+  return freezeEvidence(target)
+}
+
+export const isAuthenticatedXenonV59EntryHandoff = (
+  source: XenonV59HandoffBinding,
+  inputHash: string,
+  value: unknown,
+): value is XenonV59EntryHandoff => {
+  if (!isFrozenEvidence(value)) return false
+  const record = authenticatedXenonV59HandoffSlot.get(value)
+  return (
+    record !== undefined &&
+    record.handoff === value &&
+    record.requestId === source.requestId &&
+    record.observedAt === source.observedAt &&
+    record.inputHash === inputHash &&
+    record.handoff.recordedAt >= source.observedAt
+  )
+}
+
+const transitionVerifiedRequestSlot = createInternalSlot<JevEvaluationRequest>('bayn.jev.transitionVerifiedRequest')
+
+export const attachTransitionVerifiedRequest = (
+  transition: EntryStageTransition,
+  request: JevEvaluationRequest,
+): EntryStageTransition => {
+  const target = Object.isExtensible(transition) ? transition : Object.assign({}, transition)
+  return transitionVerifiedRequestSlot.attach(target, request)
+}
+
+export const readTransitionVerifiedRequest = (transition: unknown): JevEvaluationRequest | undefined =>
+  transitionVerifiedRequestSlot.get(transition)
+
+const decodeXenonV59EntryHandoff = (
+  source: Omit<EntrySource, 'input'> & { readonly input: EntryInferenceMaterial },
+  input: unknown,
+  inputHash: string,
+) =>
+  Result.gen(function* () {
+    if (isAuthenticatedXenonV59EntryHandoff(source, inputHash, input)) return input
+    const built = yield* buildV59XenonJevRequestFromEntryInput(source.input)
+    const maybeReady =
+      typeof input === 'object' &&
+      input !== null &&
+      'disposition' in input &&
+      typeof input.disposition === 'object' &&
+      input.disposition !== null &&
+      'status' in input.disposition &&
+      input.disposition.status === 'READY' &&
+      'jevRequest' in input.disposition &&
+      isPreparedJevRequestObject(input.disposition.jevRequest, built.jevRequestHash)
+    if (maybeReady) {
+      const handoff = yield* decodeXenonV59ReadyHandoffEnvelope(input)
+      const { handoffHash, ...material } = handoff
+      if (
+        handoff.requestId !== source.requestId ||
+        handoff.inputHash !== inputHash ||
+        handoff.visualRequestHash !== built.chartHash ||
+        handoff.recordedAt < source.observedAt ||
+        handoff.disposition.jevRequestHash !== built.jevRequestHash ||
+        !isPreparedJevRequestObject(handoff.disposition.jevRequest, built.jevRequestHash) ||
+        handoffHash !== (yield* canonicalHashV1Result(material))
+      )
+        return yield* invalid('Xenon v59 handoff identity or chart binding does not reproduce')
+      return authenticateXenonV59EntryHandoff(source, inputHash, handoff as typeof XenonV59EntryHandoffSchema.Type)
+    }
+    const isColdReady =
+      typeof input === 'object' &&
+      input !== null &&
+      'disposition' in input &&
+      typeof input.disposition === 'object' &&
+      input.disposition !== null &&
+      'status' in input.disposition &&
+      input.disposition.status === 'READY'
+    if (isColdReady) {
+      const handoff = yield* decodeXenonV59ReadyHandoffEnvelope(input)
+      const { handoffHash, ...material } = handoff
+      if (
+        handoff.requestId !== source.requestId ||
+        handoff.inputHash !== inputHash ||
+        handoff.visualRequestHash !== built.chartHash ||
+        handoff.recordedAt < source.observedAt ||
+        handoff.disposition.jevRequestHash !== built.jevRequestHash ||
+        types.isProxy(handoff.disposition.jevRequest) ||
+        !canonicalJsonEqualV1(handoff.disposition.jevRequest, built.jevRequest)
+      )
+        return yield* invalid('Xenon v59 handoff identity or chart binding does not reproduce')
+      const normalizedMaterial = {
+        ...material,
+        disposition: {
+          status: 'READY' as const,
+          jevRequest: built.jevRequest,
+          jevRequestHash: built.jevRequestHash,
+        },
+      }
+      if (handoffHash !== (yield* canonicalHashV1Result(normalizedMaterial)))
+        return yield* invalid('Xenon v59 handoff identity or chart binding does not reproduce')
+      return authenticateXenonV59EntryHandoff(source, inputHash, { ...normalizedMaterial, handoffHash })
+    }
+    const handoff = yield* Schema.decodeUnknownResult(XenonV59EntryHandoffSchema, strictParseOptions)(input)
+    const { handoffHash, ...material } = handoff
+    if (
+      handoff.requestId !== source.requestId ||
+      handoff.inputHash !== inputHash ||
+      handoff.visualRequestHash !== built.chartHash ||
+      handoff.recordedAt < source.observedAt ||
+      handoffHash !== (yield* canonicalHashV1Result(material))
+    )
+      return yield* invalid('Xenon v59 handoff identity or chart binding does not reproduce')
+    if (handoff.disposition.status === 'READY') {
+      if (
+        handoff.disposition.jevRequestHash !== built.jevRequestHash ||
+        (yield* canonicalHashV1Result(handoff.disposition.jevRequest)) !== built.jevRequestHash
+      )
+        return yield* invalid('Xenon v59 handoff changes the single-stage Jev request')
+    }
+    return authenticateXenonV59EntryHandoff(source, inputHash, handoff)
   })
 
 const decodeBoxEntryHandoff = (
@@ -225,6 +415,8 @@ export const decodeStagedEntryHandoff = (
   stages: ChartCheckpointCodecs & Pick<ChartStageCodecs, 'stagedChartAssessments'>,
 ) =>
   Result.gen(function* () {
+    if (usesXenonJevSystemOneFilter(source.input.protocol))
+      return yield* decodeXenonV59EntryHandoff(source, input, inputHash)
     if (hasBoxChartProtocol(source.input.protocol))
       return yield* decodeBoxEntryHandoff(source, input, inputHash, prepareJudgments)
     if (stages.makeSelectedBaseStartStageRequest === undefined)
@@ -383,7 +575,10 @@ export const decodeEntryHandoffForChart = <H extends EntryHandoffMaterial>({
       (yield* canonicalHashV1Result(material)) !== handoffHash
     )
       return yield* invalid('Entry handoff identity or source input does not reproduce')
-    const disposition = handoff.disposition
+    const handoffMaterial: EntryHandoffMaterial = handoff
+    if (handoffMaterial.schemaVersion === 'bayn.entry-handoff.v6')
+      return yield* invalid('Xenon v59 single-stage handoff does not use chart derivation')
+    const disposition = handoffMaterial.disposition
     if (disposition.status === 'SOURCE_INFEASIBLE') {
       if (sourceFeasible !== false)
         return yield* invalid('Source-infeasible evidence contains a fundable source or retired input')
@@ -437,10 +632,9 @@ type EntryCompletionBinding = {
   readonly inputHash: string
 }
 
-const authenticatedCompletions = new WeakMap<
-  EntryInferenceCompletion,
+const authenticatedCompletionSlot = createInternalSlot<
   EntryCompletionBinding & { readonly completion: EntryInferenceCompletion }
->()
+>('bayn.jev.authenticatedCompletion')
 
 /**
  * Registers a verified in-process completion bound to its exact request identity,
@@ -450,25 +644,24 @@ export const authenticateEntryInferenceCompletion = (
   source: EntryCompletionBinding,
   completion: EntryInferenceCompletion,
 ): EntryInferenceCompletion => {
-  const frozen = freezeEvidence(completion)
-  if (isFrozenEvidence(frozen)) {
-    authenticatedCompletions.set(frozen, {
-      requestId: source.requestId,
-      observedAt: source.observedAt,
-      expiresAt: source.expiresAt,
-      inputHash: source.inputHash,
-      completion: frozen,
-    })
-  }
-  return frozen
+  if (isAuthenticatedEntryInferenceCompletion(source, completion)) return completion
+  const target = Object.isExtensible(completion) ? completion : Object.assign({}, completion)
+  authenticatedCompletionSlot.attach(target, {
+    requestId: source.requestId,
+    observedAt: source.observedAt,
+    expiresAt: source.expiresAt,
+    inputHash: source.inputHash,
+    completion: target,
+  })
+  return freezeEvidence(target)
 }
 
 export const isAuthenticatedEntryInferenceCompletion = (
   source: EntryCompletionBinding,
   value: unknown,
 ): value is EntryInferenceCompletion => {
-  if (typeof value !== 'object' || value === null) return false
-  const record = authenticatedCompletions.get(value as EntryInferenceCompletion)
+  if (!isFrozenEvidence(value)) return false
+  const record = authenticatedCompletionSlot.get(value)
   return (
     record !== undefined &&
     record.completion === value &&
@@ -482,16 +675,18 @@ export const isAuthenticatedEntryInferenceCompletion = (
 const decodeEntryCompletion = (source: EntrySource, input: unknown, prepared?: PreparedEntryInferenceSource) =>
   Result.gen(function* () {
     const { handoff: rawHandoff, ...completion } = yield* Schema.decodeUnknownResult(
-      EntryInferenceCompletionSchema,
+      EntryInferenceCompletionEnvelopeSchema,
       strictParseOptions,
     )(input)
     const request = prepared ?? (yield* prepareEntryInferenceInput(source.input))
-    const handoff = yield* decodeBoxEntryHandoff(
-      { ...source, input: request.input },
-      rawHandoff,
-      request.requestHash,
-      makeEntryJudgmentRequest,
-    )
+    const handoff = usesXenonJevSystemOneFilter(request.input.protocol)
+      ? yield* decodeXenonV59EntryHandoff({ ...source, input: request.input }, rawHandoff, request.requestHash)
+      : yield* decodeBoxEntryHandoff(
+          { ...source, input: request.input },
+          rawHandoff,
+          request.requestHash,
+          makeEntryJudgmentRequest,
+        )
     const verified = yield* verifyEntryCompletion(source, completion, handoff)
     return authenticateEntryInferenceCompletion(
       {
@@ -554,14 +749,15 @@ export const verifyEntryCompletion = <H extends EntryHandoffMaterial>(
     if (outcome.status === 'FAILED') return verified
     const inference = outcome.inference
     const prepared = yield* prepareJevRequest(handoff.disposition.jevRequest)
+    const alreadyVerified = isVerifiedJevResponse(prepared.requestHash, inference.responseHash, inference.response)
     if (
       prepared.requestHash !== handoff.disposition.jevRequestHash ||
       inference.requestHash !== prepared.requestHash ||
       inference.startedAt < handoff.recordedAt ||
       inference.completedAt < inference.startedAt ||
       inference.completedAt > completion.completedAt ||
-      (yield* canonicalHashV1Result(inference.response)) !== inference.responseHash ||
-      Result.isFailure(decodeJevResponse(prepared.request, inference.response))
+      (!alreadyVerified && (yield* canonicalHashV1Result(inference.response)) !== inference.responseHash) ||
+      (!alreadyVerified && Result.isFailure(decodeJevResponse(prepared.request, inference.response)))
     )
       return yield* invalid('Dependent Jev inference differs from the committed request or response')
     return verified

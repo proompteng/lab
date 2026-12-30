@@ -6,7 +6,6 @@ import { PgClient } from '@effect/sql-pg'
 import { Clock, Config, Effect, FileSystem, Layer, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 import { PostgresClientLive } from '../db/postgres-client'
-import { postgresMigrations } from '../db/postgres-migrations'
 import { ExecutionCycleClosureStoreLive } from '../db/execution-cycle-closure-postgres'
 import { PersistedCapitalGrantStoreLive } from '../db/persisted-capital-grant'
 import { WriterFenceLive } from '../execution/writer-fence'
@@ -30,6 +29,7 @@ import { makeReplayExecutionRuntime } from './runtime'
 import { validateReplayDatabaseTargets } from './database-targets'
 import { JevClient } from '../jev/client'
 import { nativeJevInference } from '../jev/native.test-support'
+import { resetAndMigratePostgresSchema } from '../testing/postgres-schema.test-support'
 
 const main = Effect.scoped(
   Effect.gen(function* () {
@@ -79,9 +79,7 @@ const main = Effect.scoped(
       const initialMs = saved === undefined ? Date.parse(fixture.query.observedAt) : Date.parse(saved.value.observedAt)
       yield* TestClock.setTime(initialMs)
       if (mode === 'crash') {
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* postgresMigrations
+        yield* resetAndMigratePostgresSchema
       }
       const source = { ...fixture.source, runId }
       const cursor = {

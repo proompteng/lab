@@ -6,25 +6,25 @@ import {
   type McpRunIdentity,
   type RunnerBindings,
 } from '../server/mcp-run-identity'
-import { openResearchSubject, verifyOpenResearchIdentity } from '../server/openresearch-identity'
+import { verifyDeploymentIdentity, type DeploymentBindings } from '../server/mcp-deployment-identity'
 import { COLAB_AUDIENCE } from './config'
 
-export type ColabIdentity = McpRunIdentity | Awaited<ReturnType<typeof verifyOpenResearchIdentity>>
+export type ColabIdentity = McpRunIdentity | Awaited<ReturnType<typeof verifyDeploymentIdentity>>
 
 export const createColabIdentityVerifier = (
   runnerBindings: RunnerBindings,
-  allowOpenResearch: boolean,
+  deployments: DeploymentBindings,
   kube: Pick<KubernetesClient, 'get'>,
   reviewToken: TokenReviewer = createKubernetesTokenReviewer(),
 ) => {
   const config = { audience: COLAB_AUDIENCE, runnerBindings }
-  if (!allowOpenResearch) return createMcpRunIdentityVerifier(config, kube, reviewToken)
+  if (!deployments.size) return createMcpRunIdentityVerifier(config, kube, reviewToken)
   return async (token: string): Promise<ColabIdentity> => {
     if (!token || token.length > 16_384) throw new McpRunIdentityError(401, 'invalid_token')
     const review = await reviewToken(token, COLAB_AUDIENCE)
-    if (review.username !== openResearchSubject) {
+    if (!deployments.has(review.username ?? '')) {
       return createMcpRunIdentityVerifier(config, kube, async () => review)(token)
     }
-    return verifyOpenResearchIdentity(review, COLAB_AUDIENCE, kube)
+    return verifyDeploymentIdentity(deployments, review, COLAB_AUDIENCE, kube)
   }
 }

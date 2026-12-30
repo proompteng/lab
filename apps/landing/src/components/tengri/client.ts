@@ -1,5 +1,6 @@
 import type { TengriAction, TengriDesktopSnapshot, TengriErrorCode } from '@/lib/tengri/types'
 import { readCodexHistory } from '@/lib/tengri/codex-history'
+import { CODEX_LOGIN_HTTP_TIMEOUT_MS } from '@/lib/tengri/limits'
 import { tengriCreateAgentSchema } from '@/lib/tengri/schemas'
 import { renewWorkspaceConnections } from '@/lib/tengri/connection-client'
 import { z } from 'zod'
@@ -95,6 +96,15 @@ export async function runTengriAction<Result>(
   if (scope.lifecycleBlocks > 0) throw new DOMException('Agent lifecycle transition is in progress', 'AbortError')
 
   const controller = new AbortController()
+  // The gRPC deadline cannot cover a stalled connection to the desktop or a
+  // partially delivered HTTP response. Abort only reads, never a login start.
+  const loginDeadline =
+    action.action === 'codex-account' || action.action === 'codex-login-status'
+      ? setTimeout(
+          () => controller.abort(new TengriRequestError('The Codex login check timed out.', 504)),
+          CODEX_LOGIN_HTTP_TIMEOUT_MS,
+        )
+      : undefined
   const abortFromCaller = () => controller.abort(options?.signal?.reason)
   options?.signal?.addEventListener('abort', abortFromCaller, { once: true })
   scope.active.set(controller, {
@@ -111,7 +121,12 @@ export async function runTengriAction<Result>(
     if (['send-turn', 'steer-turn', 'answer-questions', 'resolve-approval'].includes(action.action))
       await renewWorkspaceConnections(guestAgentId, controller.signal)
     return await postTengriAction<Result>(action, { ...options, signal: controller.signal })
+  } catch (error) {
+    // Decoding an aborted response body can otherwise mask the cancellation.
+    if (loginDeadline !== undefined && controller.signal.aborted) throw controller.signal.reason
+    throw error
   } finally {
+    clearTimeout(loginDeadline)
     options?.signal?.removeEventListener('abort', abortFromCaller)
     scope.active.delete(controller)
     notifyGuestOperationListeners(scope)
@@ -239,7 +254,7 @@ async function prepareLifecycleRequest(action: TengriAction, principalId?: strin
   }
 }
 
-async function sha256Hex(value: string) {
+export async function sha256Hex(value: string) {
   const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)))
   return Array.from(hash, (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
@@ -256,6 +271,7 @@ function guestActionAgentId(action: TengriAction) {
     case 'revoke-preview-session':
     case 'sleep-agent':
     case 'update-power-settings':
+    case 'workspace-versions':
       return null
     default:
       return action.agentId

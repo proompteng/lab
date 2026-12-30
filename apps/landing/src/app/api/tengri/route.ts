@@ -10,6 +10,7 @@ import {
   deleteFile,
   findPreviewApps,
   getAppPublications,
+  getWorkspaceVersions,
   publishApp,
   unpublishApp,
   getCodexAccount,
@@ -128,6 +129,9 @@ async function runAction(request: Request) {
       case 'update-power-settings':
         result = await updatePowerSettings(identity, action.agentId, action.power)
         break
+      case 'workspace-versions':
+        result = await getWorkspaceVersions(identity, action.agentId, action.workspaceUid, request.signal)
+        break
       case 'stat-file':
         result = await statFile(identity, action.agentId, action.path, request.signal)
         break
@@ -207,6 +211,7 @@ async function runAction(request: Request) {
         result = await createCodexThread(identity, action.agentId, {
           model: action.model,
           reasoningEffort: action.reasoningEffort,
+          fastMode: action.fastMode,
         })
         break
       case 'list-threads':
@@ -228,6 +233,7 @@ async function runAction(request: Request) {
           {
             model: action.model,
             reasoningEffort: action.reasoningEffort,
+            fastMode: action.fastMode,
           },
           action.images,
         )

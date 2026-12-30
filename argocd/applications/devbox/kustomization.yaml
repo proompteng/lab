@@ -11,4 +11,4 @@ resources:
 - resource-quota.yaml
 images:
 - name: registry.ide-newton.ts.net/lab/codex-devbox
-  digest: sha256:01876533a2bf6654aa4066f7b713f91d8024b113b214ac243feabb3ccafac937
+  digest: sha256:2ff0a1a906c095274fb5bb89e3415180eb320a36b764d62ecb11e791d7504a08

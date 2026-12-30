@@ -7,6 +7,7 @@ import { utcInstantFromEpochMillis } from '../time'
 import { withObservedStage } from '../telemetry'
 import { projectJevProviderDiagnostics, type JevProviderDiagnostics } from './provider-diagnostics'
 import {
+  authenticateJevResponse,
   decodeJevResponse,
   jevEndpoint,
   prepareJevRequest,
@@ -183,6 +184,12 @@ const pinnedJevClient = (
             const responseHashResult = canonicalHashV1Result(raw)
             const responseHash = Result.isSuccess(responseHashResult) ? responseHashResult.success : undefined
             const decoded = yield* Effect.fromResult(decodeJevResponse(prepared.request, raw)).pipe(
+              Effect.tapError((cause) =>
+                Effect.annotateCurrentSpan({
+                  'jev.contract_error': cause.message,
+                  ...(cause.question === undefined ? {} : { 'jev.contract_error_question': cause.question }),
+                }),
+              ),
               Effect.mapError(
                 (cause) =>
                   new JevError({
@@ -225,7 +232,7 @@ const pinnedJevClient = (
               responseHash,
               startedAt: utcInstantFromEpochMillis(started),
               completedAt: utcInstantFromEpochMillis(completed),
-              response: decoded,
+              response: authenticateJevResponse(requestHash, responseHash, decoded),
             }
           }).pipe(
             Effect.timeout(`${remainingMs} millis`),
@@ -256,6 +263,3 @@ export const JevClientForModelLive = (
 
 export const JevClientLive = (key: Redacted.Redacted<string>, timeoutMs: number) =>
   pinnedJevClient(key, timeoutMs, jevModel)
-
-export const V48ShadowJevClientLive = (key: Redacted.Redacted<string>, timeoutMs: number) =>
-  pinnedJevClient(key, timeoutMs, retainedJevModelV49)

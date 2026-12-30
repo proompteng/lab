@@ -9,7 +9,6 @@ import gzip
 import hashlib
 import io
 import json
-import subprocess
 import zipfile
 from collections.abc import Mapping
 from pathlib import Path
@@ -17,18 +16,15 @@ from pathlib import Path
 import numpy as np
 
 from bayn_research.data.dev_cube import CANONICAL_DEV_CUTOFF
-from bayn_research.experiments.alpha26_eval import STOCK_COUNT, load_panel, score
-from bayn_research.experiments.discovery import discovery_paths
-from bayn_research.experiments.layout import EXPERIMENTS_DIR
-from bayn_research.kernels.xbrl_factor_ops import align_factors, fetch_company_facts, load_company_facts
-from bayn_research.models.xbrl_multifactor_gpu import REBALANCE, TRIAL_NAMES
+from bayn_research.experiments.alpha26_eval import load_panel, score
+from bayn_research.models.xbrl_multifactor_gpu import TRIAL_NAMES
 from bayn_research.playground.colab_runner import (
     MAX_ARCHIVE_BYTES,
     ColabFailure,
     Payload,
     run_workload_on_bridge,
 )
-from bayn_research.playground.dev_pack import ROOT, load_daily, open_pack, sha256_file
+from bayn_research.playground.dev_pack import sha256_file
 
 SOURCE = Path(__file__).resolve().parents[1]
 MODULES = (
@@ -50,56 +46,11 @@ def json_bytes(value: dict) -> bytes:
 
 
 def prepare(pack_path: Path, roster: Mapping[str, list[str]], sec: Path, output: Path) -> dict:
-    pack = open_pack(pack_path, pack_path.name)
-    if pack.manifest["kind"] != "archive":
-        raise ValueError("ALPHA-26 requires the registered SIP development pack, not a fixture")
-    data = load_daily(pack)
-    mask = data["stock_mask"]
-    symbols, dates = data["equity_symbols"][mask], data["equity_dates"]
-    registered = json.loads((EXPERIMENTS_DIR / "studies/alpha18b/sec-nlp-full-scoring-receipt.json").read_bytes())[
-        "universe"
-    ]
-    by_name = {symbol: sector for sector, group in roster.items() for symbol in group}
-    if (
-        symbols.tolist() != registered
-        or len(symbols) != STOCK_COUNT
-        or len(roster) != 11
-        or sum(map(len, roster.values())) != STOCK_COUNT
-        or set(by_name) != set(registered)
-    ):
-        raise ValueError("Sectors and stock columns must match the full reviewed 138-stock SIP roster exactly")
-    fetch_company_facts(registered, sec)
-    hashes = {}
-    factors = []
-    fact_count = 0
-    for symbol in symbols:
-        path = sec / f"{symbol}.json.gz"
-        entities = load_company_facts(path)
-        hashes[str(symbol)] = sha256_file(path)
-        fact_count += sum(map(len, entities.values()))
-        factors.append(align_factors(dates, entities))
-    with output.open("xb") as stream:
-        np.savez_compressed(
-            stream,
-            dates=dates,
-            symbols=symbols,
-            sector=np.asarray([by_name[s] for s in symbols]),
-            bars=data["equity_bars"][:, mask, :4],
-            baseline=data["baseline"],
-            factors=np.stack(factors, axis=1),
-        )
-    digest = sha256_file(output)
-    load_panel(output, digest, CANONICAL_DEV_CUTOFF)
-    return {
-        "pack_sha256": pack.sha256,
-        "panel_sha256": digest,
-        "sector_map_sha256": hashlib.sha256(json_bytes(dict(roster))).hexdigest(),
-        "admitted_vintages": fact_count,
-        "sec_issuer_manifest_sha256": hashlib.sha256(json_bytes(hashes)).hexdigest(),
-        "symbols": len(symbols),
-        "sessions": len(dates),
-        "last_session": str(dates[-1]),
-    }
+    del pack_path, roster, sec, output
+    raise RuntimeError(
+        "ALPHA-26 prepare requires the retired 2-column Macro V3 bayn.playground.dev-pack.v1 archive; "
+        "reproduce from the git revision recorded in its receipt."
+    )
 
 
 def strategy(packet: Path, digest: str) -> dict:
@@ -140,79 +91,11 @@ def recursive_diagnostics(
     pack_path: Path, result: Path, registry: Path, born_at: str, directory: Path, *, cpu_diagnostic: bool = False
 ) -> dict:
     """Run the existing Lean-conformant CLI without feeding it any prospective evidence."""
-    evaluation = json.loads(gzip.decompress(result.read_bytes()))["evaluation"]
-    pack = open_pack(pack_path, pack_path.name)
-    data = load_daily(pack)
-    symbols, dates = data["equity_symbols"][data["stock_mask"]], data["equity_dates"]
-    device = "cpu" if cpu_diagnostic else "cuda"
-    if (
-        evaluation["compute"]["device"] != device
-        or (not cpu_diagnostic and evaluation["runtimes_after_cleanup"] != [])
-        or evaluation["symbols"] != symbols.tolist()
-        or evaluation["dates"] != [str(dates[0]), str(dates[-1])]
-        or evaluation["sealed_looks"] != 0
-    ):
-        raise ValueError("Recursive input must match the scored device and verified US equity tape")
-    (record,) = json.loads(registry.read_bytes())["records"]
-    cohort = record["cohort"]
-    if tuple(cohort["memberIds"]) != TRIAL_NAMES or record["committedAt"] >= born_at:
-        raise ValueError("Recursive evidence requires the full preregistered ALPHA-26 cohort")
-    trials = evaluation["trials"]
-    # Historical ADV is a conservative capacity scenario, not a liquidity promise or order size.
-    bars = data["equity_bars"][:, data["stock_mask"]]
-    dollar_volume = bars[..., 3] * bars[..., 4]
-    reference_adv = float(np.quantile(np.nanmedian(dollar_volume, axis=0), 0.10))
-    baseline = data["baseline"]
-    family = [trials[name]["returns_0bp_after_borrow"] for name in TRIAL_NAMES]
-    turnover = [trials[name]["turnover_0bp"] for name in TRIAL_NAMES]
-    scenario = {"oneWaySlippageBps": 5, "impactCoeffBps": 10, "targetAumUsd": 250_000, "referenceAdvUsd": reference_adv}
-    results = {}
-    for i, name in enumerate(TRIAL_NAMES):
-        request = {
-            "manifest": {
-                "schemaVersion": "bayn.recursive-candidate-manifest.v1",
-                "candidateId": name,
-                "cohortId": cohort["cohortId"],
-                "cohortDigest": record["cohortDigest"],
-                "generation": 1,
-                "family": "fundamental-xbrl",
-                "universe": symbols.tolist(),
-                # The generic discovery manifest requires these fields. Only lookback binds a
-                # research parameter here; the remaining policy fields do not configure this model.
-                "parameters": {
-                    "lookbackSessions": REBALANCE,
-                    "bandMultiplierBps": 10_000,
-                    "rebalanceDeadbandBps": 1,
-                    "stopAtrMultipleBps": 1,
-                    "collarFloorBps": 1,
-                    "collarCapBps": 1,
-                    "volTargetBps": 1,
-                },
-                **scenario,
-                "cohortAlphaNumerator": cohort["alphaNumerator"],
-                "cohortAlphaDenominator": cohort["alphaDenominator"],
-                "bornAt": born_at,
-            },
-            "registeredCohort": cohort,
-            **discovery_paths(family, turnover, i),
-            "incumbentSleeveReturns": baseline.T.tolist(),
-            "incumbentPortfolioReturns": baseline.mean(axis=1).tolist(),
-            "totalTrialsEvaluated": len(family),
-        }
-        path = directory / f"{name}.input.json"
-        with path.open("xb") as stream:
-            stream.write(json_bytes(request))
-        raw = subprocess.check_output(
-            ["bun", "tools/run-recursive-discovery.ts", str(path), "--registry", str(registry)],
-            cwd=ROOT.parent,
-        )
-        results[name] = json.loads(raw)
-    return {
-        "source_device": device,
-        "scenario": scenario,
-        "cohort_digest": record["cohortDigest"],
-        "evaluation": results,
-    }
+    del pack_path, result, registry, born_at, directory, cpu_diagnostic
+    raise RuntimeError(
+        "ALPHA-26 recursive_diagnostics requires the retired 2-column Macro V3 bayn.playground.dev-pack.v1 archive; "
+        "reproduce from the git revision recorded in its receipt."
+    )
 
 
 def _bundle(packet: Path, digest: str) -> Payload:

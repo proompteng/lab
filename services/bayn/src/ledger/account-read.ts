@@ -9,7 +9,10 @@ import {
   type LedgerValidationError,
 } from '../ledger-plan'
 import type { TigerBeetleRequestClient } from '../tigerbeetle-client'
-import { accountReconciliationQueries } from './decisions'
+import { accountReconciliationQueriesForCounts } from './decisions'
+
+const MAX_TIMESTAMP = (1n << 64n) - 1n
+const MAX_VALID_TIMESTAMP = MAX_TIMESTAMP - 1n
 
 export const readLedgerRecords = <A extends { readonly timestamp: bigint }>(
   query: LedgerQueryFilter,
@@ -17,11 +20,12 @@ export const readLedgerRecords = <A extends { readonly timestamp: bigint }>(
   readPage: (filter: LedgerQueryFilter) => Effect.Effect<readonly A[], OperationalError>,
 ): Effect.Effect<readonly A[], OperationalError | LedgerValidationError> =>
   Effect.gen(function* () {
-    const records: A[] = []
+    const pages: (readonly A[])[] = []
+    let totalCount = 0
     let timestamp = 0n
     let shortPageSeen = false
-    while (records.length <= expectedCount) {
-      const limit = Math.min(LEDGER_BATCH_MAX, expectedCount + 1 - records.length)
+    while (totalCount <= expectedCount) {
+      const limit = Math.min(LEDGER_BATCH_MAX, expectedCount + 1 - totalCount)
       const page = yield* readPage({ ...query, timestamp_min: timestamp + 1n, limit })
       if (page.length > limit) {
         return yield* ledgerValidationError({
@@ -31,8 +35,9 @@ export const readLedgerRecords = <A extends { readonly timestamp: bigint }>(
           material: { limit, actualCount: page.length },
         })
       }
-      for (const record of page) {
-        if (record.timestamp <= timestamp || record.timestamp >= (1n << 64n) - 1n) {
+      for (let index = 0; index < page.length; index += 1) {
+        const record = page[index]!
+        if (record.timestamp <= timestamp || record.timestamp >= MAX_TIMESTAMP) {
           return yield* ledgerValidationError({
             operation: 'verify-account',
             reason: 'invalid-query-page',
@@ -49,30 +54,60 @@ export const readLedgerRecords = <A extends { readonly timestamp: bigint }>(
           })
         }
         timestamp = record.timestamp
-        records.push(record)
       }
-      if (page.length === 0 || timestamp === (1n << 64n) - 2n) break
+      if (page.length > 0) {
+        pages.push(page)
+        totalCount += page.length
+      }
+      if (
+        page.length === 0 ||
+        timestamp === MAX_VALID_TIMESTAMP ||
+        (query.timestamp_max !== 0n && timestamp >= query.timestamp_max)
+      ) {
+        break
+      }
       // Within TigerBeetle's reply bound the unfilled +1 slot is the extra-record probe.
       // Keep paging on a full batch, an unexpectedly short prefix or a pinned expense cut.
       if (page.length < limit) {
-        if (!shortPageSeen && records.length === expectedCount && query.timestamp_max === 0n) break
+        if (!shortPageSeen && totalCount === expectedCount && query.timestamp_max === 0n) break
         shortPageSeen = true
+      }
+    }
+    if (pages.length === 0) return []
+    if (pages.length === 1) return pages[0]!
+    const records = Array.from<A>({ length: totalCount })
+    let cursor = 0
+    for (let pageIndex = 0; pageIndex < pages.length; pageIndex += 1) {
+      const page = pages[pageIndex]!
+      for (let recordIndex = 0; recordIndex < page.length; recordIndex += 1) {
+        records[cursor] = page[recordIndex]!
+        cursor += 1
       }
     }
     return records
   })
 
-export const readAccountLedger = (client: TigerBeetleRequestClient, plan: LedgerPlan, ledger: number) => {
-  const queries = accountReconciliationQueries(plan, ledger)
+export const readAccountLedgerCounts = (
+  client: TigerBeetleRequestClient,
+  runKey: bigint,
+  runTag: bigint,
+  accountCount: number,
+  transferCount: number,
+  ledger: number,
+) => {
+  const queries = accountReconciliationQueriesForCounts(runKey, runTag, accountCount, transferCount, ledger)
   return Effect.all(
     {
-      accounts: readLedgerRecords(queries.accounts, plan.accounts.length, (filter) =>
+      accounts: readLedgerRecords(queries.accounts, accountCount, (filter) =>
         client.request('verify-account-accounts', (active) => active.queryAccounts(filter)),
       ),
-      transfers: readLedgerRecords(queries.transfers, plan.transfers.length, (filter) =>
+      transfers: readLedgerRecords(queries.transfers, transferCount, (filter) =>
         client.request('verify-account-transfers', (active) => active.queryTransfers(filter)),
       ),
     },
-    { concurrency: 'unbounded' },
+    { concurrency: 2 },
   )
 }
+
+export const readAccountLedger = (client: TigerBeetleRequestClient, plan: LedgerPlan, ledger: number) =>
+  readAccountLedgerCounts(client, plan.runKey, plan.runTag, plan.accounts.length, plan.transfers.length, ledger)

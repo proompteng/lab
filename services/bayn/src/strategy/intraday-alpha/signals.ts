@@ -17,6 +17,7 @@ import {
 } from './policy'
 
 import type { IntradayAlphaPolicyV21 } from './policy-v2-1'
+import { compareCodePoint } from '../../compare'
 
 type AlphaSignalPolicy = IntradayAlphaPolicyMaterial | IntradayAlphaPolicyV21
 
@@ -269,7 +270,7 @@ const symbolSessionStats = (
       const at = Date.parse(bar.eventAt)
       return at >= sessionOpenMs && at < rangeEndMs
     })
-    .toSorted((left, right) => left.eventAt.localeCompare(right.eventAt))
+    .toSorted((left, right) => compareCodePoint(left.eventAt, right.eventAt))
   const first = ordered[0]
   const latest = ordered.at(-1)
   if (first === undefined || latest === undefined || Date.parse(latest.eventAt) !== expectedLatestEventMs) return null
@@ -339,7 +340,7 @@ export const allocateInverseAtrSideWeights = (
       fractions.push({ index, frac: exact - floored, symbol: valid[index]!.symbol })
     }
     let leftover = remaining - allocated
-    fractions.sort((a, b) => b.frac - a.frac || a.symbol.localeCompare(b.symbol))
+    fractions.sort((a, b) => b.frac - a.frac || compareCodePoint(a.symbol, b.symbol))
     for (const item of fractions) {
       if (leftover <= 0) break
       if (bpsByIndex[item.index]! < maxBps) {
@@ -562,8 +563,8 @@ export const extractIntradayAlphaCandidates = (input: {
       }
 
       if (pureEtf || longPool.length > 0 || shortPool.length > 0) {
-        longPool.sort((a, b) => b.scoreBps - a.scoreBps || a.symbol.localeCompare(b.symbol))
-        shortPool.sort((a, b) => b.scoreBps - a.scoreBps || a.symbol.localeCompare(b.symbol))
+        longPool.sort((a, b) => b.scoreBps - a.scoreBps || compareCodePoint(a.symbol, b.symbol))
+        shortPool.sort((a, b) => b.scoreBps - a.scoreBps || compareCodePoint(a.symbol, b.symbol))
         return { context: initialContext, spyVwapDevBps: spy.vwapDevBps, longPool, shortPool }
       }
 
@@ -691,7 +692,7 @@ export const rankV4ReversionCandidates = (input: {
   }
   const longPool: AlphaRankedCandidate[] = []
   for (const entry of ranked.toSorted(
-    (a, b) => a.compositeExtension - b.compositeExtension || a.stats.symbol.localeCompare(b.stats.symbol),
+    (a, b) => a.compositeExtension - b.compositeExtension || compareCodePoint(a.stats.symbol, b.stats.symbol),
   )) {
     longPool.push({
       symbol: entry.stats.symbol,
@@ -710,7 +711,9 @@ export const rankV4ReversionCandidates = (input: {
   const shortPool: AlphaRankedCandidate[] = []
   for (const entry of ranked
     .filter((item) => item.shortable)
-    .toSorted((a, b) => b.compositeExtension - a.compositeExtension || a.stats.symbol.localeCompare(b.stats.symbol))) {
+    .toSorted(
+      (a, b) => b.compositeExtension - a.compositeExtension || compareCodePoint(a.stats.symbol, b.stats.symbol),
+    )) {
     shortPool.push({
       symbol: entry.stats.symbol,
       setup: IntradayAlphaSetup.MiddayVwapReversionShort,
@@ -807,7 +810,7 @@ export const selectV4ReversionLegs = (input: {
       relVwapDevBps: candidate.relVwapDevBps,
     })
   }
-  return legs.toSorted((a, b) => a.symbol.localeCompare(b.symbol))
+  return legs.toSorted((a, b) => compareCodePoint(a.symbol, b.symbol))
 }
 
 const extractEquityAlphaCandidates = (input: {
@@ -955,8 +958,8 @@ const extractEquityAlphaCandidates = (input: {
         })
       }
     }
-    longPool.sort((a, b) => b.scoreBps - a.scoreBps || a.symbol.localeCompare(b.symbol))
-    shortPool.sort((a, b) => b.scoreBps - a.scoreBps || a.symbol.localeCompare(b.symbol))
+    longPool.sort((a, b) => b.scoreBps - a.scoreBps || compareCodePoint(a.symbol, b.symbol))
+    shortPool.sort((a, b) => b.scoreBps - a.scoreBps || compareCodePoint(a.symbol, b.symbol))
     return Result.succeed({ context, spyVwapDevBps: spy.vwapDevBps, longPool, shortPool })
   }
 
@@ -991,7 +994,7 @@ const extractEquityAlphaCandidates = (input: {
   }
   // Cross-sectional laggards vs SPY -> Long (lowest relVwapDevBps first)
   for (const entry of ranked.toSorted(
-    (a, b) => a.relVwapDevBps - b.relVwapDevBps || a.stats.symbol.localeCompare(b.stats.symbol),
+    (a, b) => a.relVwapDevBps - b.relVwapDevBps || compareCodePoint(a.stats.symbol, b.stats.symbol),
   )) {
     longPool.push({
       symbol: entry.stats.symbol,
@@ -1009,7 +1012,7 @@ const extractEquityAlphaCandidates = (input: {
   // Cross-sectional leaders vs SPY -> Short (highest relVwapDevBps first, borrow-eligible)
   for (const entry of ranked
     .filter((item) => item.shortable)
-    .toSorted((a, b) => b.relVwapDevBps - a.relVwapDevBps || a.stats.symbol.localeCompare(b.stats.symbol))) {
+    .toSorted((a, b) => b.relVwapDevBps - a.relVwapDevBps || compareCodePoint(a.stats.symbol, b.stats.symbol))) {
     shortPool.push({
       symbol: entry.stats.symbol,
       setup: IntradayAlphaSetup.MiddayVwapReversionShort,
@@ -1040,7 +1043,7 @@ export const selectIntradayAlphaLegs = (input: {
   const shorts = input.shortPool.filter((candidate) => !vetoedSymbols.has(candidate.symbol))
 
   if (context.phase === IntradayAlphaPhase.NoiseAreaTrend) {
-    const combined = [...longs, ...shorts].toSorted((a, b) => a.symbol.localeCompare(b.symbol))
+    const combined = [...longs, ...shorts].toSorted((a, b) => compareCodePoint(a.symbol, b.symbol))
     const pureEtf = isPureEtfPolicy(policy)
     const v4 = isIntradayAlphaV4Policy(policy)
     const flattenMinute =
@@ -1077,7 +1080,7 @@ export const selectIntradayAlphaLegs = (input: {
 
   if (context.phase === IntradayAlphaPhase.MorningOrb) {
     const combined = [...longs, ...shorts].toSorted(
-      (a, b) => b.scoreBps - a.scoreBps || a.symbol.localeCompare(b.symbol),
+      (a, b) => b.scoreBps - a.scoreBps || compareCodePoint(a.symbol, b.symbol),
     )
     const entryMinute = context.completedMinuteFromOpen + 1
     const remainingBeforeHardExit = Math.max(1, policy.morningOrb.hardExitMinuteFromOpen - entryMinute)
@@ -1141,7 +1144,7 @@ export const selectIntradayAlphaLegs = (input: {
         scoreBps: candidate.scoreBps,
         relVwapDevBps: candidate.relVwapDevBps,
       }))
-      .toSorted((a, b) => a.symbol.localeCompare(b.symbol))
+      .toSorted((a, b) => compareCodePoint(a.symbol, b.symbol))
   }
 
   // Anti-starvation fallback if one side has no sign-gated or borrow-eligible candidates.

@@ -213,6 +213,16 @@ The authenticated `agents-shell` endpoint and its tunnel expose `create_agent_ru
 `get_agent_run`, `get_agent_run_logs`, and `cancel_agent_run`. These tools use the
 same schemas, validation, and Agents API handlers as this MCP endpoint.
 
+ChatGPT through the tunnel, Gemini Connected Apps over HTTPS and private workers all
+use the same authenticated Shell tool. Select an agent with `payload.agentRef.name`
+and use `dryRun: true` to check submission without starting a job. No provider token
+belongs in a prompt or tool argument.
+
+For workload-isolated providers, the API verifies the Shell’s short-lived submission
+token against its configured Deployment and namespace, then checks Kubernetes RBAC.
+The URL-only control-plane MCP has no Shell identity. Direct API operators continue
+to use their own credentials.
+
 Use a stable `deliveryId` for retries. Submit `payload.runtime.type: job` and put
 the complete task in `payload.implementation.text`. Omit `goal.tokenBudget` unless
 the user requests a token budget. Keep the returned projection ID for subsequent

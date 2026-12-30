@@ -1016,7 +1016,8 @@ const linkSharedOxTools = async (cwd: string, cacheRoot: string): Promise<void> 
     return
   }
 
-  const binDir = join(cwd, 'node_modules', '.bin')
+  const nodeModulesDir = join(cwd, 'node_modules')
+  const binDir = join(nodeModulesDir, '.bin')
   const needed: (typeof SHARED_OX_TOOLS)[number][] = []
   for (const name of SHARED_OX_TOOLS) {
     if (lockedVersions[name] !== cachedVersions[name]) continue
@@ -1024,7 +1025,11 @@ const linkSharedOxTools = async (cwd: string, cacheRoot: string): Promise<void> 
       () => true,
       () => false,
     )
-    if (existingBin) continue
+    const existingPkg = await lstat(join(nodeModulesDir, name)).then(
+      () => true,
+      () => false,
+    )
+    if (existingBin && existingPkg) continue
     try {
       const info = await stat(join(oxRoot, 'node_modules', name, 'bin', name))
       if (info.isFile()) needed.push(name)
@@ -1036,7 +1041,7 @@ const linkSharedOxTools = async (cwd: string, cacheRoot: string): Promise<void> 
 
   // Copy into a job-private directory inside gitignored node_modules so recyclable
   // DaemonSet cache slots (.0/.1) can rotate without breaking running AgentRuns.
-  const privateOxModules = join(cwd, 'node_modules', '.agents-ox-tools')
+  const privateOxModules = join(nodeModulesDir, '.agents-ox-tools')
   try {
     await mkdir(binDir, { recursive: true })
     const alreadyCopied = await lstat(privateOxModules).then(
@@ -1052,12 +1057,18 @@ const linkSharedOxTools = async (cwd: string, cacheRoot: string): Promise<void> 
       }
     }
     for (const name of needed) {
-      const linkPath = join(binDir, name)
-      const exists = await lstat(linkPath).then(
+      const binLinkPath = join(binDir, name)
+      const binExists = await lstat(binLinkPath).then(
         () => true,
         () => false,
       )
-      if (!exists) await symlink(join(privateOxModules, name, 'bin', name), linkPath)
+      if (!binExists) await symlink(join(privateOxModules, name, 'bin', name), binLinkPath)
+      const pkgLinkPath = join(nodeModulesDir, name)
+      const pkgExists = await lstat(pkgLinkPath).then(
+        () => true,
+        () => false,
+      )
+      if (!pkgExists) await symlink(join(privateOxModules, name), pkgLinkPath)
     }
   } catch {
     // Provisioning shared formatter/linter tools is best-effort and must never fail startup.
@@ -1091,7 +1102,8 @@ export const prepareRunnerWorkspace = async (
     }
     if (vcs.repository === LAB_REPOSITORY && isGitHubCloneBaseUrl(vcs.cloneBaseUrl)) {
       const bunStarted = performance.now()
-      const tools = 'bun.lock node_modules node_modules/.bin node_modules/.agents-ox-tools services services/memories'
+      const tools =
+        'bun.lock node_modules node_modules/.bin node_modules/.agents-ox-tools node_modules/oxfmt node_modules/oxlint services services/memories'
       const skip = durable && (await hasSymlink(cwd, [...tools.split(' '), 'services/memories/package.json']))
       const bunOutcome = skip ? 'skipped' : await installWorkspaceContextDependencies(cwd, cacheRoot, runner)
       reportStartupPhase('bun_bootstrap', bunStarted, bunOutcome)

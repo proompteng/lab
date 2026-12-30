@@ -15,9 +15,9 @@ import {
 import { orderObservation } from '../broker/observations'
 import type { IntentBinding } from '../db/intent-bindings'
 import type { ReconciliationPassResult } from '../reconciler'
-import { normalizeSnapshot } from '../simulation-reconciliation/broker-normalization'
-import { normalizationFixture } from '../simulation-reconciliation/broker-normalization.test-support'
-import type { ReconciledProtectionGroup } from '../simulation-reconciliation/broker-reconciler-model'
+import { normalizeSnapshot } from '../reconciliation/broker-normalization'
+import { normalizationFixture } from '../reconciliation/broker-normalization.test-support'
+import type { ReconciledProtectionGroup } from '../reconciliation/broker-reconciler-model'
 import { makeBrokerStateCache } from './broker-state-cache'
 import { cachedBrokerStateFixture, nativeBrokerStateFixture } from './broker-state-cache.fixture'
 import { OrderStatus, type NativeProtection } from './contracts'
@@ -163,6 +163,29 @@ describe('reconciled protection order reuse', () => {
         legs: (parent.legs ?? []).map((child) => ({ ...child, orderClass })),
       }))
       expect(reconciledOpenProtectionOrders(result)).toBeNull()
+    },
+  )
+
+  test.each([false, true])(
+    'a partial bracket parent with dormant exits still blocks a fresh submission (short=%s)',
+    async (short) => {
+      const partial = changeGroup(fixture([short]), (group) => {
+        const quantityAtoms = '2000000000'
+        const { filledAt: _filledAt, ...parent } = group.parent.value
+        const legs = (parent.legs ?? []).map((child) => ({ ...child, quantityAtoms, status: BrokerOrderStatus.Held }))
+        return {
+          ...group,
+          quantityAtoms,
+          parent: {
+            ...group.parent,
+            value: { ...parent, quantityAtoms, status: BrokerOrderStatus.PartiallyFilled, legs },
+          },
+        }
+      })
+      const cache = makeBrokerStateCache(partial.brokerState.account.accountId, '1'.repeat(64))
+      await Effect.runPromise(cache.record(partial))
+      const denied = await Effect.runPromise(Effect.flip(cache.take(partial.report.reconciliation.reconciledAt, 1000)))
+      expect(denied.reason).toBe('pending-orders')
     },
   )
 

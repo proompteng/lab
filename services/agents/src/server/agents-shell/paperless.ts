@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { constants } from 'node:fs'
+import { constants, existsSync } from 'node:fs'
 import { lstat, open, readFile, realpath, unlink, type FileHandle } from 'node:fs/promises'
-import { basename, dirname, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, relative, resolve } from 'node:path'
 
 import { Effect } from 'effect'
 import * as Schema from 'effect/Schema'
@@ -14,7 +14,7 @@ import {
   shellAnnotations,
 } from './constants'
 import { agentsShellErrorFromUnknown } from './errors'
-import { type EffectTool, type EffectToolContext, toolSecurityMeta } from './mcp-adapter'
+import type { EffectTool, EffectToolContext } from './mcp-adapter'
 import { jsonTextResult } from './results'
 import { EmptyInputSchema } from './schemas'
 import { isInsidePath, resolveWorkspacePath } from './workspace-policy'
@@ -141,36 +141,44 @@ const readBody = async (response: Response, limit: number): Promise<Buffer> => {
   return Buffer.concat(chunks, bytes)
 }
 
+export const validatePaperlessConfig = (env: NodeJS.ProcessEnv) => {
+  const url = env.AGENTS_SHELL_PAPERLESS_URL
+  const base = url && URL.canParse(url) ? new URL(url) : null
+  if (
+    !base ||
+    !['http:', 'https:'].includes(base.protocol) ||
+    base.username ||
+    base.password ||
+    base.search ||
+    base.hash ||
+    base.pathname !== '/'
+  ) {
+    throw new Error('AGENTS_SHELL_PAPERLESS_URL must be an HTTP(S) service origin.')
+  }
+  const tokenFile = env.AGENTS_SHELL_PAPERLESS_TOKEN_FILE
+  if (!tokenFile || !isAbsolute(tokenFile)) {
+    throw new Error('AGENTS_SHELL_PAPERLESS_TOKEN_FILE must be an absolute path.')
+  }
+  const limit = env.AGENTS_SHELL_PAPERLESS_MAX_FILE_BYTES?.trim()
+  const maxFileBytes = limit === undefined ? DEFAULT_MAX_FILE_BYTES : Number(limit)
+  if ((limit !== undefined && !/^\d+$/.test(limit)) || !Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1) {
+    throw new Error('AGENTS_SHELL_PAPERLESS_MAX_FILE_BYTES must be a positive safe integer.')
+  }
+  return { base, tokenFile, maxFileBytes }
+}
+
 export class PaperlessClient {
   readonly maxFileBytes: number
   private readonly base: URL
   private readonly tokenFile: string
 
   constructor(
-    env: NodeJS.ProcessEnv = process.env,
+    config: ReturnType<typeof validatePaperlessConfig>,
     private readonly fetcher: typeof fetch = fetch,
   ) {
-    this.base = new URL(env.AGENTS_SHELL_PAPERLESS_URL || 'http://paperless.paperless.svc.cluster.local:8000')
-    if (
-      !['http:', 'https:'].includes(this.base.protocol) ||
-      this.base.username ||
-      this.base.password ||
-      this.base.search ||
-      this.base.hash ||
-      this.base.pathname !== '/'
-    ) {
-      throw new Error('AGENTS_SHELL_PAPERLESS_URL must be an HTTP(S) service origin.')
-    }
-    this.tokenFile = env.AGENTS_SHELL_PAPERLESS_TOKEN_FILE || '/var/run/secrets/agents-shell-paperless/token'
-    const limit = env.AGENTS_SHELL_PAPERLESS_MAX_FILE_BYTES?.trim()
-    this.maxFileBytes = limit === undefined ? DEFAULT_MAX_FILE_BYTES : Number(limit)
-    if (
-      (limit !== undefined && !/^\d+$/.test(limit)) ||
-      !Number.isSafeInteger(this.maxFileBytes) ||
-      this.maxFileBytes < 1
-    ) {
-      throw new Error('AGENTS_SHELL_PAPERLESS_MAX_FILE_BYTES must be a positive safe integer.')
-    }
+    this.base = config.base
+    this.tokenFile = config.tokenFile
+    this.maxFileBytes = config.maxFileBytes
   }
 
   async request(
@@ -263,17 +271,26 @@ const filePath = async (root: string, path: string, exists: boolean) => {
   ) {
     throw new Error('Resolved document path must exclude hidden files, credentials, and private keys.')
   }
+  if (process.platform !== 'linux' || !existsSync('/proc/self/fd')) {
+    throw new Error('Paperless file transfers require Linux with /proc/self/fd available.')
+  }
   return { canonicalRoot, path: canonical }
 }
 
 const verifyHandle = async (handle: FileHandle, root: string) => {
   const info = await handle.stat()
   if (!info.isFile()) throw new Error('Document must be a regular file.')
-  // The deployed service is Linux; verify the opened file too, after resolving any parent symlinks.
   if (!isInsidePath(root, await realpath('/proc/self/fd/' + handle.fd))) {
     throw new Error('Opened document must stay inside the owned repo session.')
   }
   return info
+}
+
+// Some filesystems use inode numbers above Number.MAX_SAFE_INTEGER.
+const isDownloadDestination = async (handle: FileHandle, path: string) => {
+  const opened = await handle.stat({ bigint: true })
+  const current = await lstat(path, { bigint: true })
+  return current.dev === opened.dev && current.ino === opened.ino
 }
 
 const withSession = async <T>(
@@ -313,10 +330,12 @@ const tool = <I>(
   auditResult: false,
   annotations: writes ? shellAnnotations : openReadOnlyAnnotations,
   scopes: writes ? WRITE_SCOPES : READ_SCOPES,
-  ...toolSecurityMeta([writes ? WRITE_SCOPES[0] : READ_SCOPES[0]]),
   handler: (input, context) =>
     Effect.tryPromise({
-      try: async () => boundedResult(await run(new PaperlessClient(), input, context), context),
+      try: async () => {
+        if (!context.config.paperless) throw new Error('Paperless is disabled')
+        return boundedResult(await run(new PaperlessClient(context.config.paperless), input, context), context)
+      },
       catch: agentsShellErrorFromUnknown,
     }),
 })
@@ -662,8 +681,7 @@ export const createPaperlessTools = (): EffectTool[] => [
               hash.update(chunk)
             })
             const saved = await verifyHandle(handle, target.canonicalRoot)
-            const current = await lstat(anchoredPath)
-            if (saved.dev !== current.dev || saved.ino !== current.ino || saved.size !== bytes)
+            if (saved.size !== bytes || !(await isDownloadDestination(handle, anchoredPath)))
               throw new Error('Download destination changed during transfer.')
             const savedPath = await realpath('/proc/self/fd/' + handle.fd)
             complete = true
@@ -677,10 +695,8 @@ export const createPaperlessTools = (): EffectTool[] => [
           } finally {
             try {
               if (!complete) {
-                const opened = await handle.stat()
-                const current = await lstat(anchoredPath).catch(() => undefined)
                 // Preserve a replacement file and the original transfer error during best-effort cleanup.
-                if (current?.dev === opened.dev && current.ino === opened.ino)
+                if (await isDownloadDestination(handle, anchoredPath).catch(() => false))
                   await unlink(anchoredPath).catch(() => undefined)
               }
             } finally {

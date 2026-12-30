@@ -46,8 +46,7 @@ are excluded from executable protocol definitions.
 - Place a `20 bps` protective limit offset on initial and BE30 replacement stops
   (`v51ProtectiveStopLimitSlippageBps = 20`).
 - Exclude `MU` from entry candidates.
-- The strict-weak-ordering reward-weighted composite ranker helper (`rankCompositeByRewardRisk`) remains
-  dormant (default `false`) in `selectJevEntryCandidates` so v51 stays aligned with the paired shadow rules.
+- `selectJevEntryCandidates` disables `rankCompositeByRewardRisk` for v51.
 
 The v50 PAPER protocol retains the `18 bps` risk budget, `20%` gross cap, `5 bps` protective limit offset, full
 candidate set, original reward and risk filter, and `5`-minute entry cutoff. Its PostgreSQL admission and sealed
@@ -58,10 +57,3 @@ future or live earnings.
 - `equityPolicyHash`: `53c580ba1bd4498a0254ff131940f6410fa39bbdf170901c8894cab7089d1c6d`
 - `parameterHash`: `fcffb624369480e4de56ea52016a7722f805641ab1bec1c130da1c9647c31c2a`
 - `protocolHash`: `e4fab8ad4eb2409bad9b248c1e45aba822d0c60b37bf4a9cc8d2bdc7cf4c317b`
-- Paired shadow diagnostics (`v51Shadow` in `BaynDailySleeves/daily/status` and
-  `BaynDailySleeves/daily/v51ShadowResult`) score observed control episodes only
-  (`evaluationScope: 'observed-control-episode-filter-only'`, `simulatesReplacementEntries: false`,
-  `simulatesStopCollarFills: false`) across joint v51 and isolated single-gate deltas (`RR_EXCLUDED`,
-  `PRE_CLOSE_60M_CUTOFF`, `EXCLUDED_SYMBOL`) plus `middayWindow` diagnostics with posted fees and `1bp/side`
-  stressed costs over a 20-session rolling track. Incomplete, unpriced, or malformed evidence fails closed
-  (`blocked: 'evidence'`) without blocking normal scorecard settlement or submitting orders.

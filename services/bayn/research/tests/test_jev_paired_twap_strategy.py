@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import json
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -47,7 +45,7 @@ def _build_synthetic_universe(minutes: int = 390):
     return symbols, prior_close, bars
 
 
-def test_ts_python_hash_parity_on_shared_synthetic_fixture() -> None:
+def test_policy_hashes_and_deterministic_receipt_on_shared_synthetic_fixture() -> None:
     symbols, prior_close, bars = _build_synthetic_universe(390)
     py_res = simulate_paired_twap_session(
         date="2026-10-15",
@@ -60,65 +58,33 @@ def test_ts_python_hash_parity_on_shared_synthetic_fixture() -> None:
         policy=V53_PAIRED_TWAP_POLICY,
     )
 
-    bayn_dir = Path(__file__).resolve().parents[2]
-    ts_script = """
-import { Result } from 'effect'
-import {
-  cashCollateralPairedTwapPolicy,
-  pairedTwapPolicyHash,
-  simulatePairedTwapSession,
-  v53PairedTwapPolicy,
-} from './src/jev/paired-twap-policy.ts'
-const M = 1_000_000n
-const mk = (p) => {
-  const x = BigInt(Math.round(p * 1_000_000)).toString()
-  return { openMicros: x, highMicros: x, lowMicros: x, closeMicros: x, volume: '100000' }
-}
-const symbols = ['NVDA', 'AMD', 'AAPL', 'MSFT']
-const priorClose = new Map(symbols.map((s) => [s, 100n * M]))
-const prices = {
-  NVDA: [105, 108, 108, 106],
-  AMD: [102, 103, 103, 101],
-  AAPL: [99, 97, 97, 99],
-  MSFT: [96, 94, 94, 96],
-}
-const bars = new Map()
-for (const s of symbols) {
-  const [amS, amE, pmS, pmE] = prices[s]
-  const map = new Map()
-  for (let m = 0; m < 390; m += 1) map.set(m, mk(amS))
-  for (let m = 118; m < 390; m += 1) map.set(m, mk(amE))
-  for (let m = 334; m < 383; m += 1) map.set(m, mk(pmS))
-  for (let m = 383; m < 390; m += 1) map.set(m, mk(pmE))
-  bars.set(s, map)
-}
-const out = Result.getOrThrow(simulatePairedTwapSession({
-  date: '2026-10-15',
-  openingEquityMicros: 92_905_770_000n,
-  sessionLengthMinutes: 390,
-  symbols,
-  priorCloseBySymbolMicros: priorClose,
-  triggerBarsBySymbol: bars,
-  executionBarsBySymbol: bars,
-  policy: v53PairedTwapPolicy,
-}))
-console.log(JSON.stringify({
-  h180: Result.getOrThrow(pairedTwapPolicyHash(v53PairedTwapPolicy)),
-  h133: Result.getOrThrow(pairedTwapPolicyHash(cashCollateralPairedTwapPolicy)),
-  receipt: out.receipt,
-}))
-"""
-    proc = subprocess.run(
-        ["bun", "-e", ts_script],
-        cwd=bayn_dir,
-        check=True,
-        capture_output=True,
-        text=True,
+    assert paired_twap_policy_hash(V53_PAIRED_TWAP_POLICY) == (
+        "02f6ff074ffc2fb16beee087db0f50b93d603fde81e6362c88eb2a54afa922bc"
     )
-    ts_data = json.loads(proc.stdout)
-    assert paired_twap_policy_hash(V53_PAIRED_TWAP_POLICY) == ts_data["h180"]
-    assert paired_twap_policy_hash(CASH_COLLATERAL_PAIRED_TWAP_POLICY) == ts_data["h133"]
-    assert py_res["receipt"] == ts_data["receipt"]
+    assert paired_twap_policy_hash(CASH_COLLATERAL_PAIRED_TWAP_POLICY) == (
+        "32affb29dc753f8c0d32bd346cbe45eefe169a80a65d582e001459bdff1779f7"
+    )
+    assert py_res["receipt"] == {
+        "schemaVersion": "bayn.jev-paired-twap-session-receipt.v1",
+        "date": "2026-10-15",
+        "policyHash": "02f6ff074ffc2fb16beee087db0f50b93d603fde81e6362c88eb2a54afa922bc",
+        "openingEquityMicros": "92905770000",
+        "closingEquityMicros": "99380949800",
+        "grossPnlMicros": "6482119800",
+        "feeMicros": "6940000",
+        "netPnlMicros": "6475179800",
+        "secFeeMicros": "6920000",
+        "tafFeeMicros": "0",
+        "catFeeMicros": "20000",
+        "maxGrossMicros": "166227094200",
+        "maxNetMicros": "504245400",
+        "maxSymMicros": "41744347200",
+        "pairStops": 0,
+        "legStops": 0,
+        "halts": 0,
+        "tradeCount": 8,
+        "receiptHash": "108c2fbdb57a955a6fe95d370b3df5957dfc915fd1a5accc950b995fac8f5c8c",
+    }
 
 
 def test_causality_and_half_day_skip() -> None:

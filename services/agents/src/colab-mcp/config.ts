@@ -12,7 +12,7 @@ const positiveInteger = (fallback: number, max: number) =>
   z.string().regex(/^\d+$/).transform(Number).pipe(z.int().min(1).max(max)).prefault(String(fallback))
 
 const gatewayEnv = z.object({
-  COLAB_OPENRESEARCH_ENABLED: z.enum(['true', 'false']).default('false'),
+  MCP_DEPLOYMENT_BINDINGS: z.string().optional(),
   COLAB_MCP_PORT: positiveInteger(8080, 65_535),
   COLAB_MCP_NAMESPACE: z.string().min(1).default('agents'),
   COLAB_MCP_CODEX_SERVICE_ACCOUNT: z.string().min(1).default('codex-auto-ontology-runner'),
@@ -26,7 +26,7 @@ const gatewayEnv = z.object({
 export const resolveColabGatewayConfig = (env: NodeJS.ProcessEnv = process.env) => {
   const config = gatewayEnv.parse(env)
   return {
-    allowOpenResearch: config.COLAB_OPENRESEARCH_ENABLED === 'true',
+    deployments: config.MCP_DEPLOYMENT_BINDINGS,
     port: config.COLAB_MCP_PORT,
     namespace: config.COLAB_MCP_NAMESPACE,
     additionalRunnerBindings: env.AGENTS_MCP_ADDITIONAL_RUNNER_BINDINGS,

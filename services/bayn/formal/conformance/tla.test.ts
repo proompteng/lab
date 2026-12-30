@@ -33,6 +33,13 @@ import { nativeJevFixture } from '../../src/jev/native.test-support'
 import { preflightTransfers, verifyExactTransfers } from '../../src/ledger-plan/verification'
 import type { LedgerTransferRecord } from '../../src/ledger-plan/model'
 import { decisionReadinessContinuationDelayMs } from '../../src/observe-composition/recovery-driver'
+import {
+  startBoundCyclePhase,
+  startMultiCycleScheduler,
+  stepBoundCyclePhase,
+  stepMultiCycleScheduler,
+} from '../../src/observe-composition/cycle-scheduler-machines'
+import { coordinateMultiSymbolProtection } from '../../src/observe-composition/multi-symbol-protection-machine'
 import { allocateMetaPortfolio } from '../../src/compounding/meta-allocator'
 import { strictParseOptions } from '../../src/schemas'
 
@@ -95,6 +102,7 @@ const EntryState = Schema.Struct({
   admissionOpen: int,
   openDelivered: bool,
   eligibilityAt: int,
+  secondUnboundActive: bool,
 })
 const RecoverySchedulerState = Schema.Struct({
   active: bool,
@@ -167,6 +175,10 @@ const PositionExitLivenessState = Schema.Struct({
   marketWakeThrottled: bool,
   usedBrokerMarkFallback: bool,
   closeAttempts: int,
+  partialStopResidual: bool,
+  siblingWaiting: bool,
+  closeDueDowngradedToHeld: bool,
+  effectiveExitAction: Schema.Literals(['LIQUIDATE', 'WAIT']),
 })
 const BrokerExecutionRaceState = Schema.Struct({
   position: int,
@@ -411,6 +423,17 @@ describe.skipIf(directory === undefined)('TLC reachable states conform to produc
         atMillis(s.now),
       )
       expect(actual ?? 0).toBe(s.continuationDelay)
+      if (s.now === s.deadline && s.secondUnboundActive) {
+        let scheduler = stepMultiCycleScheduler(startMultiCycleScheduler(), { type: 'BOUND_SCAN_DONE' })
+        scheduler = stepMultiCycleScheduler(scheduler, {
+          type: 'SELECT_UNBOUND',
+          hasExpiredUnbound: true,
+          hasActiveUnbound: true,
+          concurrentMode: true,
+          mutationCapable: true,
+        })
+        expect(scheduler.matches('TerminalizeExpiredUnbound')).toBe(true)
+      }
     }
   })
 
@@ -596,6 +619,38 @@ describe.skipIf(directory === undefined)('TLC reachable states conform to produc
           ),
         )
         expect(completed.marketEligibleAt === at(31)).toBe(s.marketWakeThrottled)
+      }
+      if (s.partialStopResidual && s.siblingWaiting) {
+        const coordinated = coordinateMultiSymbolProtection([
+          {
+            priority: 'LIQUIDATE',
+            descriptor: { id: 'liq-a', symbol: 'AAPL', subRank: 0, liquidationUrgency: 0, hasExitTarget: true },
+            payload: 'LIQUIDATE' as const,
+          },
+          {
+            priority: 'WAIT',
+            descriptor: { id: 'wait-b', symbol: 'MSFT', subRank: 0 },
+            payload: 'WAIT' as const,
+          },
+        ])
+        expect(coordinated._tag === 'Selected' && coordinated.winner === 'LIQUIDATE').toBe(
+          s.effectiveExitAction === 'LIQUIDATE',
+        )
+      }
+      if (s.now >= 2) {
+        let phase = stepBoundCyclePhase(startBoundCyclePhase(), {
+          type: 'START',
+          closeDue: true,
+          entryRequiresCloseOnlyContainment: true,
+          hasPerLegClosure: false,
+        })
+        phase = stepBoundCyclePhase(phase, {
+          type: 'PROTECTION_RESULT',
+          outcome: 'Complete',
+          hasCommittedClosure: true,
+        })
+        phase = stepBoundCyclePhase(phase, { type: 'CLOSURE_RESULT', outcome: 'LegSettled' })
+        expect(phase.matches('ReturnHeld')).toBe(s.closeDueDowngradedToHeld)
       }
     }
   })

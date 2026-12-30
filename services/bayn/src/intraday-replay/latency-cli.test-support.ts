@@ -48,6 +48,7 @@ import {
 } from '../system-assessment/execution-evidence'
 import { resolveExecutionOrderTerms } from '../system-assessment/execution-order-terms'
 import { withLatencyCliPhase } from './latency-cli-progress.test-support'
+import { resetPublicSchema } from '../testing/postgres-schema.test-support'
 
 // Compression is part of each chart request hash, so retained receipts use the release runtime throughout.
 const main = Effect.gen(function* () {
@@ -132,8 +133,7 @@ const main = Effect.gen(function* () {
     yield* fs.writeFileString(inputPath, JSON.stringify(input))
     yield* fs.writeFileString(capturePath, JSON.stringify(capture.value))
     const sql = yield* PgClient.PgClient
-    yield* sql`DROP SCHEMA public CASCADE`
-    yield* sql`CREATE SCHEMA public`
+    yield* resetPublicSchema(sql)
     const logDirectory = `${directory}/../.cache/bayn-latency`
     yield* fs.makeDirectory(logDirectory, { recursive: true })
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner

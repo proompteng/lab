@@ -1813,6 +1813,8 @@ describe('codex app-server runner adapter', () => {
     expect(await readlink(join(cwd, 'node_modules/.bin/oxfmt'))).toBe(
       join(cwd, 'node_modules/.agents-ox-tools/oxfmt/bin/oxfmt'),
     )
+    expect(await readlink(join(cwd, 'node_modules/oxfmt'))).toBe(join(cwd, 'node_modules/.agents-ox-tools/oxfmt'))
+    expect(await readFile(join(cwd, 'node_modules/oxfmt/bin/oxfmt'), 'utf8')).toContain('shared-oxfmt')
     expect(await readFile(join(cwd, 'node_modules/.bin/oxfmt'), 'utf8')).toContain('shared-oxfmt')
     expect(await readFile(join(cwd, 'node_modules/.bin/oxlint'), 'utf8')).toContain('workspace-local')
 

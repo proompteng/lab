@@ -2,10 +2,18 @@ import { expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { AccountStatus, Authority } from '../execution/contracts'
+import {
+  makeExecutionRiskPolicy,
+  makeV7PaperExecutionRiskPolicy,
+  makeV8PaperExecutionRiskPolicy,
+} from '../execution/risk-policy'
 import { canonicalHashV1Result, sha256 } from '../hash'
+import { candidateJevProtocolV59Document, candidateJevProtocolV60Document, jevBehaviorHash } from '../jev/protocol'
+import { nativeArrivalCaptureId } from '../market-data/streaming/native-arrival'
+import { validateBacktestSourceReceipt } from './source'
 import { prepareControlStudy } from './control-study'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
-import { bindControlStudyInput, ControlStudyOpeningSchema } from './control-binding'
+import { reconciledStateHash } from '../reconciliation/broker-model'
+import { bindControlStudyInput, bindControlStudyOpeningRisk, ControlStudyOpeningSchema } from './control-binding'
 import { controlBindingFixture } from './control-binding.test-support'
 import { replayEntrySizingControlSchemaVersion } from '../target-planner/entry-sizing-control'
 import {
@@ -347,5 +355,130 @@ test('mechanical control studies reject replay freshAnchorControl', () => {
   ).toBe(true)
   expect(
     Result.isFailure(prepareControlStudy({ ...bound, backtest: { ...bound.backtest, freshAnchorControl } }, receipt)),
+  ).toBe(true)
+})
+
+test('v60 control binding accepts only V8 Sandbox policy and rejects V7, v6, Live, and V8 on v59/v50', () => {
+  const base = controlBindingFixture()
+  const accountId = base.plan.candidate.broker.accountId
+  const universe = candidateJevProtocolV60Document.universe
+  const v8 = Result.getOrThrow(makeV8PaperExecutionRiskPolicy(accountId, universe))
+  const v7 = Result.getOrThrow(makeV7PaperExecutionRiskPolicy(accountId, universe))
+  const v6 = Result.getOrThrow(makeExecutionRiskPolicy(accountId, universe, BrokerEnvironment.Sandbox))
+  const v4Live = Result.getOrThrow(makeExecutionRiskPolicy(accountId, universe, BrokerEnvironment.Live))
+  const v60Build = {
+    ...base.plan.controlTemplate.backtest.build,
+    strategyBehaviorHash: jevBehaviorHash,
+    strategyParameterHash: Result.getOrThrow(canonicalHashV1Result(candidateJevProtocolV60Document)),
+  }
+  const v59Build = {
+    ...base.plan.controlTemplate.backtest.build,
+    strategyBehaviorHash: jevBehaviorHash,
+    strategyParameterHash: Result.getOrThrow(canonicalHashV1Result(candidateJevProtocolV59Document)),
+  }
+  const withBuildAndPolicy = (
+    build: typeof v60Build,
+    policy: typeof v8 | typeof v7 | typeof v6 | typeof v4Live,
+    environment: BrokerEnvironment = BrokerEnvironment.Sandbox,
+  ) => {
+    const broker = Result.getOrThrow(
+      makeBrokerIdentity({
+        schemaVersion: 'bayn.broker-identity.v2',
+        provider: BrokerProvider.Alpaca,
+        environment,
+        accountId,
+      }),
+    )
+    const epoch = {
+      ...base.exported.epoch,
+      build: { ...build, verification: 'embedded' as const },
+    }
+    epoch.captureId = Result.getOrThrow(nativeArrivalCaptureId(epoch.build, epoch.bootstrap, epoch.sources))
+    const exported = { ...base.exported, epoch }
+    const source = {
+      ...base.source,
+      deliveryModel: {
+        ...base.source.deliveryModel,
+        captureId: epoch.captureId,
+        exportManifestHash: Result.getOrThrow(canonicalHashV1Result(exported)),
+      },
+    }
+    const receiptText = JSON.stringify({
+      ...JSON.parse(base.receiptText),
+      deliveryModel: source.deliveryModel,
+    })
+    const receipt = Result.getOrThrow(validateBacktestSourceReceipt(receiptText, sha256(receiptText)))
+    return {
+      plan: {
+        ...base.plan,
+        candidate: { ...base.plan.candidate, broker, riskPolicy: policy },
+        controlTemplate: {
+          ...base.plan.controlTemplate,
+          riskEnvironment: environment,
+          backtest: { ...base.plan.controlTemplate.backtest, build },
+        },
+      },
+      opening: {
+        ...base.opening,
+        broker,
+        build,
+        inputs: { ...base.opening.inputs, policy },
+      },
+      exported,
+      source,
+      receipt,
+    }
+  }
+
+  // Positive: v60 + V8 Sandbox binds end-to-end and prepares V8 risk for replay.
+  const v60Valid = withBuildAndPolicy(v60Build, v8, BrokerEnvironment.Sandbox)
+  const boundV60 = Result.getOrThrow(
+    bindFixture(v60Valid.plan, v60Valid.opening, v60Valid.exported, v60Valid.source, v60Valid.receipt),
+  )
+  expect(boundV60.riskPolicy).toEqual(v8)
+  const preparedV60 = Result.getOrThrow(prepareControlStudy(boundV60, v60Valid.receipt))
+  expect(preparedV60.risk).toEqual({ ...v8, accountId: preparedV60.prepared.identity.accountId })
+
+  // Negatives: v60 rejects V7, v6, and Live.
+  for (const [policy, env] of [
+    [v7, BrokerEnvironment.Sandbox],
+    [v6, BrokerEnvironment.Sandbox],
+    [v8, BrokerEnvironment.Live],
+    [v4Live, BrokerEnvironment.Live],
+  ] as const) {
+    const bad = withBuildAndPolicy(v60Build, policy, env)
+    expect(Result.isFailure(bindFixture(bad.plan, bad.opening, bad.exported, bad.source, bad.receipt))).toBe(true)
+  }
+
+  // v59 accepts V7 Sandbox in bindControlStudyOpeningRisk and rejects V8 and Live.
+  const v59Valid = withBuildAndPolicy(v59Build, v7, BrokerEnvironment.Sandbox)
+  expect(
+    Result.getOrThrow(
+      bindControlStudyOpeningRisk(
+        Schema.decodeUnknownSync(ControlStudyOpeningSchema)(v59Valid.opening),
+        v59Valid.plan.candidate,
+        v59Build,
+        sha256(JSON.stringify(v59Valid.opening)),
+        v59Valid.plan.controlTemplate.backtest.interval.startAt,
+      ),
+    ).nativePolicy,
+  ).toEqual(v7)
+  const v59WithV8 = withBuildAndPolicy(v59Build, v8, BrokerEnvironment.Sandbox)
+  expect(
+    Result.isFailure(
+      bindFixture(v59WithV8.plan, v59WithV8.opening, v59WithV8.exported, v59WithV8.source, v59WithV8.receipt),
+    ),
+  ).toBe(true)
+  const v59Live = withBuildAndPolicy(v59Build, v7, BrokerEnvironment.Live)
+  expect(
+    Result.isFailure(bindFixture(v59Live.plan, v59Live.opening, v59Live.exported, v59Live.source, v59Live.receipt)),
+  ).toBe(true)
+
+  // v50 rejects V8.
+  const v50WithV8 = withBuildAndPolicy(base.plan.controlTemplate.backtest.build, v8, BrokerEnvironment.Sandbox)
+  expect(
+    Result.isFailure(
+      bindFixture(v50WithV8.plan, v50WithV8.opening, v50WithV8.exported, v50WithV8.source, v50WithV8.receipt),
+    ),
   ).toBe(true)
 })

@@ -464,6 +464,11 @@
   },
   {
     "surface": "bff",
+    "operation": "workspace-versions",
+    "action": "ACTION_WORKSPACE_METADATA_READ"
+  },
+  {
+    "surface": "bff",
     "operation": "stat-file",
     "action": "ACTION_FILES_OBSERVE"
   },
@@ -881,6 +886,12 @@
     "surface": "bff_http",
     "operation": "POST /api/tengri",
     "dispatch": "bff",
+    "action": "ACTION_PLATFORM_ADMIT"
+  },
+  {
+    "surface": "bff_http",
+    "operation": "POST /api/tengri/reviews",
+    "dispatch": "Signed-in platform session. Read public GitHub pull request data without workspace or provider credentials.",
     "action": "ACTION_PLATFORM_ADMIT"
   },
   {

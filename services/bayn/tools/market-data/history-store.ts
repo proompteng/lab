@@ -26,6 +26,8 @@ const MarketRecordSchema = Schema.Struct({
   retrieved_at: Schema.String,
   payload: Schema.String,
 })
+// Both sides have exact string fields. The query already scopes dataset_id and query_hash.
+const marketRecordEquivalent = Schema.toEquivalence(MarketRecordSchema)
 const decodeRecords = Schema.decodeUnknownEffect(Schema.Array(MarketRecordSchema), strictParseOptions)
 const decodeMetadataRows = Schema.decodeUnknownEffect(
   Schema.Array(Schema.Struct({ metadata: Schema.String })),
@@ -116,8 +118,7 @@ export const publishHistoricalDataset = (directory: string, datasetId: string) =
             return yield* new HistoricalDatasetFailure({
               message: `Historical storage has unexpected or conflicting rows: ${chunk.queryHash}`,
             })
-          const { dataset_id: _datasetId, query_hash: _queryHash, ...fields } = expectedRow
-          if ((yield* encode(row)) !== (yield* encode(fields)))
+          if (!marketRecordEquivalent(row, expectedRow))
             return yield* new HistoricalDatasetFailure({
               message: `Historical storage differs from its immutable dataset: ${chunk.queryHash}:${row.row_ordinal}`,
             })
@@ -140,8 +141,7 @@ export const publishHistoricalDataset = (directory: string, datasetId: string) =
             return yield* new HistoricalDatasetFailure({
               message: 'Historical verification exceeded its declared count',
             })
-          const { dataset_id: _datasetId, query_hash: _queryHash, ...fields } = expectedRow
-          if ((yield* encode(row)) !== (yield* encode(fields)))
+          if (!marketRecordEquivalent(row, expectedRow))
             return yield* new HistoricalDatasetFailure({
               message: `Historical storage readback differs: ${chunk.queryHash}:${ordinal}`,
             })

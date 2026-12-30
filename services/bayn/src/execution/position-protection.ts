@@ -1,6 +1,8 @@
 import { Result } from 'effect'
 import { getNextSnapshot, setup } from 'xstate'
 
+import { compareCodePoint } from '../compare'
+import { OrderStatus, OrderType, type Order } from './contracts'
 import type { VerifiedRatchetedProtectionGroup } from '../broker/alpaca/protection-group'
 import { JevPurpose } from '../jev/portfolio'
 import { JevExitReason, jevProtectiveStopCrossed, type JevExitTarget } from '../jev/exit'
@@ -11,6 +13,11 @@ import { equityClockSession } from '../equity-hours'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { isShortExitPlan, type FundedEntryExitPlan } from '../strategy/funded-exit-plan'
 import { quantityScale } from '../quantity'
+import {
+  resolveProtectiveStopLimitPrices,
+  type AdaptiveStopCollarContext,
+  type GuardedExitPricingError,
+} from './exit-pricing'
 
 export type BrokerProtectionMethod = 'BRACKET' | 'OCO' | 'STOP_LIMIT' | 'APPLICATION'
 
@@ -18,16 +25,22 @@ export const alpacaEntryProtectionMethod = (
   symbol: string,
   quantityAtoms: bigint,
   observedAt: string,
+  regularCloseAt?: string,
 ): Exclude<BrokerProtectionMethod, 'OCO'> => {
   if (instrumentMarket(symbol) === MarketKind.Crypto) return 'STOP_LIMIT'
-  if (equityClockSession(observedAt) !== 'regular') return 'APPLICATION'
+  if (equityClockSession(observedAt, regularCloseAt) !== 'regular') return 'APPLICATION'
   return quantityAtoms % quantityScale === 0n ? 'BRACKET' : 'STOP_LIMIT'
 }
 
 export type ProtectionOrderState =
   | { readonly _tag: 'Absent' }
   | { readonly _tag: 'Overlapping' }
-  | { readonly _tag: 'Orphaned'; readonly intentId: string; readonly bracketOwner: boolean }
+  | {
+      readonly _tag: 'Orphaned'
+      readonly intentId: string
+      readonly bracketOwner: boolean
+      readonly stopPartiallyFilled?: boolean
+    }
   | { readonly _tag: 'Unknown'; readonly intentId: string }
   | { readonly _tag: 'Canceling'; readonly intentId: string }
   | {
@@ -38,6 +51,7 @@ export type ProtectionOrderState =
       readonly stopPriceMicros: bigint
       readonly stopLimitPriceMicros: bigint
       readonly profitLimitPriceMicros: bigint | null
+      readonly stopPartiallyFilled?: boolean
     }
 
 export type ProtectedEntryState = { readonly _tag: 'Working'; readonly intentId: string } | { readonly _tag: 'Settled' }
@@ -67,6 +81,7 @@ export interface PositionProtectionObservation {
   readonly minimumProtectionQuantityAtoms?: bigint
   readonly fractionalProtectionSupported?: boolean
   readonly observedAt: string
+  readonly regularCloseAt?: string
   readonly prices?: Pick<
     FundedEntryExitPlan['levels'],
     'stopPriceMicros' | 'stopLimitPriceMicros' | 'profitLimitPriceMicros'
@@ -79,42 +94,109 @@ export interface PositionProtectionObservation {
   readonly verifiedRatchet?: VerifiedRatchetedProtectionGroup
 }
 
+const latestIexStopQuote = (target: JevExitTarget, plan: FundedEntryExitPlan) => {
+  if (target.reason !== JevExitReason.ProtectiveStop) return undefined
+  const trigger = target.evidence.trigger
+  if (trigger.reason !== JevExitReason.ProtectiveStop || trigger.manifest['feed'] !== 'iex') return undefined
+  const decodedQuotes = decodeIntradayQuoteRows(trigger.rows.quotes)
+  if (Result.isFailure(decodedQuotes)) return undefined
+  const quotes = decodedQuotes.success.filter((row) => row.symbol === plan.levels.symbol)
+  if (quotes.length === 0 || quotes.some((row) => row.feed !== 'iex')) return undefined
+  let latest = quotes[0]
+  if (latest === undefined) return undefined
+  for (const row of quotes) {
+    if (compareIntradayInstants(row.event_at, latest.event_at) >= 0) latest = row
+  }
+  return latest
+}
+
+const executableSideBreachesStopLimit = (
+  latest: NonNullable<ReturnType<typeof latestIexStopQuote>>,
+  target: JevExitTarget,
+  plan: FundedEntryExitPlan,
+  armedStopLimitPriceMicros?: bigint,
+): boolean => {
+  const short = isShortExitPlan(plan)
+  const { portfolio } = target.evidence
+  const stopLimitMicros =
+    armedStopLimitPriceMicros !== undefined && armedStopLimitPriceMicros > 0n
+      ? armedStopLimitPriceMicros
+      : BigInt(
+          portfolio.purpose === JevPurpose.Manage && portfolio.be30Command !== undefined
+            ? portfolio.be30Command.stopLimitPriceMicros
+            : plan.levels.stopLimitPriceMicros,
+        )
+  if (stopLimitMicros <= 0n) return false
+  const execSize = Number(short ? latest.ask_size : latest.bid_size)
+  if (!Number.isFinite(execSize) || execSize <= 0) return false
+  const execPrice = Number(short ? latest.ask_price : latest.bid_price)
+  const execMicros = priceNumberToMicros(execPrice, short ? 'ask' : 'bid', short ? 'UP' : 'DOWN')
+  if (Result.isFailure(execMicros)) return false
+  return short ? execMicros.success > stopLimitMicros : execMicros.success < stopLimitMicros
+}
+
+/**
+ * Returns true when a fresh IEX ProtectiveStop liquidation quote's executable side
+ * (LONG bid, SHORT ask, finite positive size) strictly crosses stopLimitPriceMicros.
+ */
+export const hasExecutableStopLimitGapBreach = (
+  target: JevExitTarget,
+  plan: FundedEntryExitPlan,
+  armedStopLimitPriceMicros?: bigint,
+): boolean => {
+  const latest = latestIexStopQuote(target, plan)
+  return latest !== undefined && executableSideBreachesStopLimit(latest, target, plan, armedStopLimitPriceMicros)
+}
+
 /**
  * Single-exchange IEX quotes frequently widen one side past stop while Alpaca's already-armed consolidated
  * STOP_LIMIT/OCO/BRACKET remains valid. Only cancel healthy native broker protection for ProtectiveStop when
- * non-IEX evidence or the opposite side of the quote also crosses stop (indicating a genuine market break/gap).
+ * non-IEX evidence, the opposite side of the quote crossing stop, or a dual-source gap-through strictly past
+ * stopLimitPriceMicros (confirmed by BOTH fresh IEX executable side and broker consolidated mark) is observed.
  */
 export const armedNativeProtectionRequiresStopCancellation = (
   target: JevExitTarget,
   plan: FundedEntryExitPlan,
+  armedStopLimitPriceMicros?: bigint,
 ): boolean => {
   if (target.reason !== JevExitReason.ProtectiveStop) return true
   const trigger = target.evidence.trigger
   if (trigger.reason !== JevExitReason.ProtectiveStop) return false
   if (trigger.manifest['feed'] !== 'iex') return true
-  const decodedQuotes = decodeIntradayQuoteRows(trigger.rows.quotes)
-  if (Result.isFailure(decodedQuotes)) return false
-  const quotes = decodedQuotes.success.filter((row) => row.symbol === plan.levels.symbol)
-  if (quotes.length === 0 || quotes.some((row) => row.feed !== 'iex')) return false
-  let latest = quotes[0]
+  const latest = latestIexStopQuote(target, plan)
   if (latest === undefined) return false
-  for (const row of quotes) {
-    if (compareIntradayInstants(row.event_at, latest.event_at) >= 0) latest = row
-  }
   const short = isShortExitPlan(plan)
-  const oppositeSize = Number(short ? latest.bid_size : latest.ask_size)
-  if (!Number.isFinite(oppositeSize) || oppositeSize <= 0) return false
-  const oppositePrice = Number(short ? latest.bid_price : latest.ask_price)
-  const oppositeMicros = priceNumberToMicros(oppositePrice, short ? 'bid' : 'ask', short ? 'DOWN' : 'UP')
   const { portfolio } = target.evidence
-  return (
-    Result.isSuccess(oppositeMicros) &&
-    jevProtectiveStopCrossed(
-      oppositeMicros.success,
-      plan.levels,
-      portfolio.purpose === JevPurpose.Manage ? portfolio : undefined,
-    )
-  )
+  const oppositeSize = Number(short ? latest.bid_size : latest.ask_size)
+  if (Number.isFinite(oppositeSize) && oppositeSize > 0) {
+    const oppositePrice = Number(short ? latest.bid_price : latest.ask_price)
+    const oppositeMicros = priceNumberToMicros(oppositePrice, short ? 'bid' : 'ask', short ? 'DOWN' : 'UP')
+    if (
+      Result.isSuccess(oppositeMicros) &&
+      jevProtectiveStopCrossed(
+        oppositeMicros.success,
+        plan.levels,
+        portfolio.purpose === JevPurpose.Manage ? portfolio : undefined,
+      )
+    ) {
+      return true
+    }
+  }
+  if (!executableSideBreachesStopLimit(latest, target, plan, armedStopLimitPriceMicros)) return false
+  const stopLimitMicros =
+    armedStopLimitPriceMicros !== undefined && armedStopLimitPriceMicros > 0n
+      ? armedStopLimitPriceMicros
+      : BigInt(
+          portfolio.purpose === JevPurpose.Manage && portfolio.be30Command !== undefined
+            ? portfolio.be30Command.stopLimitPriceMicros
+            : plan.levels.stopLimitPriceMicros,
+        )
+  const position = portfolio.brokerState.positions.find((entry) => entry.symbol === plan.levels.symbol)
+  if (position === undefined) return false
+  const qty = BigInt(position.quantityAtoms)
+  if (!(short ? qty < 0n : qty > 0n)) return false
+  const markMicros = BigInt(position.marketPriceMicros)
+  return markMicros > 0n && (short ? markMicros > stopLimitMicros : markMicros < stopLimitMicros)
 }
 
 type ProtectionEvent =
@@ -141,7 +223,8 @@ const nonViableProtection = (facts: PositionProtectionObservation, exposure: big
   }
   const prices = facts.prices ?? facts.plan.levels
   const limit = BigInt(
-    alpacaEntryProtectionMethod(facts.plan.levels.symbol, exposure, facts.observedAt) === 'BRACKET'
+    alpacaEntryProtectionMethod(facts.plan.levels.symbol, exposure, facts.observedAt, facts.regularCloseAt) ===
+      'BRACKET'
       ? prices.profitLimitPriceMicros
       : prices.stopLimitPriceMicros,
   )
@@ -151,7 +234,11 @@ const nonViableProtection = (facts: PositionProtectionObservation, exposure: big
 const unconfirmedIexStop = (facts: PositionProtectionObservation): boolean =>
   !facts.exitDue &&
   facts.exitTarget !== undefined &&
-  !armedNativeProtectionRequiresStopCancellation(facts.exitTarget, facts.plan)
+  !armedNativeProtectionRequiresStopCancellation(
+    facts.exitTarget,
+    facts.plan,
+    facts.protection._tag === 'Armed' ? facts.protection.stopLimitPriceMicros : undefined,
+  )
 
 const coverageMatches = ({
   facts,
@@ -159,12 +246,13 @@ const coverageMatches = ({
   method,
 }: Extract<ProtectionEvent, { readonly type: 'OBSERVE' }>): boolean => {
   const { protection, plan, prices = plan.levels, verifiedRatchet } = facts
-  if (protection._tag !== 'Armed') return false
+  if (protection._tag !== 'Armed' || protection.stopPartiallyFilled === true) return false
   // A native group can retain fractional inventory after a partial fill even if new orders cannot use it.
   const methodMatches =
     protection.method === 'STOP_LIMIT'
       ? method === 'STOP_LIMIT'
-      : instrumentMarket(plan.levels.symbol) === MarketKind.Equity && equityClockSession(facts.observedAt) === 'regular'
+      : instrumentMarket(plan.levels.symbol) === MarketKind.Equity &&
+        equityClockSession(facts.observedAt, facts.regularCloseAt) === 'regular'
   if (verifiedRatchet !== undefined) {
     if (
       protection.method === 'STOP_LIMIT' ||
@@ -215,6 +303,11 @@ export const positionProtectionMachine = setup({
     reanchorBracket: ({ event }) => {
       if (event.type !== 'OBSERVE') return false
       const { facts, exposure } = event
+      if (
+        (facts.protection._tag === 'Orphaned' || facts.protection._tag === 'Armed') &&
+        facts.protection.stopPartiallyFilled === true
+      )
+        return false
       return (
         facts.fillAnchored === true &&
         !exitRequested(facts) &&
@@ -309,7 +402,7 @@ export const decidePositionProtection = (facts: PositionProtectionObservation): 
     type: 'OBSERVE',
     facts,
     exposure,
-    method: alpacaEntryProtectionMethod(plan.levels.symbol, exposure, facts.observedAt),
+    method: alpacaEntryProtectionMethod(plan.levels.symbol, exposure, facts.observedAt, facts.regularCloseAt),
   })
   switch (next.value) {
     case 'Recover':
@@ -346,6 +439,26 @@ export const decidePositionProtection = (facts: PositionProtectionObservation): 
   return { _tag: 'Block', reason: 'UNBOUND_POSITION' }
 }
 
+export const selectProtectionCancelOrder = (open: readonly Order[], intentId: string): Order | undefined => {
+  const candidates = open.filter((candidate) => candidate.intentId === intentId)
+  if (candidates.length <= 1) return candidates[0]
+  const rank = (order: Order): number => {
+    const partial = BigInt(order.filledQuantityAtoms) > 0n || order.status === OrderStatus.PartiallyFilled
+    const isStop = order.orderType === OrderType.StopLimit
+    if (partial) return isStop ? 0 : 1
+    // Prefer active working legs over Pending (e.g. PendingCancel/Held), then LIMIT before STOP_LIMIT.
+    const pending = order.status === OrderStatus.Pending
+    if (!pending) return isStop ? 3 : 2
+    return isStop ? 5 : 4
+  }
+  return candidates.reduce((best, candidate) => {
+    const bestRank = rank(best)
+    const candidateRank = rank(candidate)
+    if (candidateRank !== bestRank) return candidateRank < bestRank ? candidate : best
+    return compareCodePoint(candidate.brokerOrderId, best.brokerOrderId) < 0 ? candidate : best
+  })
+}
+
 export const protectionLookupAllowed = (state: 'Unknown' | 'Canceling', due: boolean): boolean =>
   getNextSnapshot(positionProtectionMachine, positionProtectionMachine.resolveState({ value: state }), {
     type: 'CHECK_LOOKUP',
@@ -357,8 +470,12 @@ export const entryBracketProtection = (
   quantityAtoms: string,
   observedAt: string,
   plan: FundedEntryExitPlan | undefined,
+  regularCloseAt?: string,
 ) => {
-  if (plan === undefined || alpacaEntryProtectionMethod(symbol, BigInt(quantityAtoms), observedAt) !== 'BRACKET')
+  if (
+    plan === undefined ||
+    alpacaEntryProtectionMethod(symbol, BigInt(quantityAtoms), observedAt, regularCloseAt) !== 'BRACKET'
+  )
     return undefined
   return {
     _tag: isShortExitPlan(plan) ? ('EquityShortBracket' as const) : ('Bracket' as const),
@@ -366,4 +483,41 @@ export const entryBracketProtection = (
     stopLimitPriceMicros: plan.levels.stopLimitPriceMicros,
     profitLimitPriceMicros: plan.levels.profitLimitPriceMicros,
   }
+}
+
+/**
+ * Opt-in adaptive stop-limit collar variant of `entryBracketProtection`.
+ * When `adaptiveCollar` is omitted, returns the exact static bracket terms unchanged.
+ * When provided, updates only `stopLimitPriceMicros` via `deriveAdaptiveStopLimitCollar`
+ * while keeping `stopPriceMicros` and `profitLimitPriceMicros` strictly invariant.
+ */
+export const resolveEntryBracketProtection = (
+  symbol: string,
+  quantityAtoms: string,
+  observedAt: string,
+  plan: FundedEntryExitPlan | undefined,
+  adaptiveCollar?: AdaptiveStopCollarContext,
+  regularCloseAt?: string,
+): Result.Result<ReturnType<typeof entryBracketProtection>, GuardedExitPricingError> => {
+  if (
+    plan === undefined ||
+    alpacaEntryProtectionMethod(symbol, BigInt(quantityAtoms), observedAt, regularCloseAt) !== 'BRACKET'
+  ) {
+    return Result.succeed(undefined)
+  }
+  return Result.map(
+    resolveProtectiveStopLimitPrices({
+      symbol,
+      positionSide: isShortExitPlan(plan) ? 'SHORT' : 'LONG',
+      stopPriceMicros: plan.levels.stopPriceMicros,
+      staticStopLimitPriceMicros: plan.levels.stopLimitPriceMicros,
+      ...(adaptiveCollar === undefined ? {} : { adaptive: adaptiveCollar }),
+    }),
+    (resolved) => ({
+      _tag: isShortExitPlan(plan) ? ('EquityShortBracket' as const) : ('Bracket' as const),
+      stopPriceMicros: plan.levels.stopPriceMicros,
+      stopLimitPriceMicros: resolved.stopLimitPriceMicros,
+      profitLimitPriceMicros: plan.levels.profitLimitPriceMicros,
+    }),
+  )
 }

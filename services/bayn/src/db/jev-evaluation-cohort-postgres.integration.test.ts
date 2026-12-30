@@ -31,7 +31,7 @@ import { EntryInferenceJournalLive } from './entry-inference-postgres'
 import { JevBatchStoreLive } from './jev-batch-postgres'
 import { JevEvaluationStoreLive, makeJevEvaluationStore } from './jev-evaluation-postgres'
 import { PostgresClientLive } from './postgres-client'
-import { postgresMigrations } from './postgres-migrations'
+import { resetAndMigratePostgresSchema } from '../testing/postgres-schema.test-support'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn@127.0.0.1:55436/bayn_jev_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -111,9 +111,7 @@ describePostgres('PostgreSQL cohort receipt persistence', () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* postgresMigrations
+        yield* resetAndMigratePostgresSchema
         yield* sql`INSERT INTO simulated_execution_clocks (account_id, source_manifest_hash, observed_at)
           VALUES (${replayAccountId}, ${'d'.repeat(64)}, ${observedAt})`
         yield* (yield* CycleStore).acquire(fixture.draft, observedAt)
@@ -150,7 +148,7 @@ describePostgres('PostgreSQL cohort receipt persistence', () => {
       Effect.gen(function* () {
         const { store, measurements } = yield* measuredStore
         const resolutions = yield* store.recordAll(entries)
-        expect(measurements).toEqual({ statements: 7, commits: 1 })
+        expect(measurements).toEqual({ statements: 6, commits: 1 })
         const sql = yield* PgClient.PgClient
         const committed =
           yield* sql`SELECT request.request_id, receipt.payload AS receipt, resolution.payload AS resolution
@@ -165,7 +163,7 @@ describePostgres('PostgreSQL cohort receipt persistence', () => {
             resolution: resolutions.get(request.requestId),
           })
         expect(yield* store.recordAll([...entries].reverse())).toEqual(resolutions)
-        expect(measurements).toEqual({ statements: 13, commits: 2 })
+        expect(measurements).toEqual({ statements: 12, commits: 2 })
       }),
     )
   })
@@ -261,6 +259,26 @@ describePostgres('PostgreSQL cohort receipt persistence', () => {
           'BEGIN RETURN NULL; END'`
         yield* sql`CREATE TRIGGER omit_fixture_receipt BEFORE INSERT ON jev_evaluation_receipts
           FOR EACH ROW EXECUTE FUNCTION omit_fixture_receipt()`
+        const { store, measurements } = yield* measuredStore
+        expect(Result.isFailure(yield* store.recordAll(entries).pipe(Effect.result))).toBe(true)
+        expect(measurements.commits).toBe(0)
+        expect(yield* sql`SELECT request_id FROM jev_evaluation_receipts`).toEqual([])
+        expect(yield* sql`SELECT request_id FROM jev_evaluation_resolutions`).toEqual([])
+      }),
+    )
+  })
+
+  test('a rewritten receipt with its original ID and hash rolls back the entire cohort', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* sql`CREATE FUNCTION rewrite_fixture_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            NEW.payload := jsonb_set(NEW.payload, '{startedAt}', '"2000-01-01T00:00:00.000Z"'::jsonb);
+            RETURN NEW;
+          END $$`
+        yield* sql`CREATE TRIGGER rewrite_fixture_receipt BEFORE INSERT ON jev_evaluation_receipts
+          FOR EACH ROW EXECUTE FUNCTION rewrite_fixture_receipt()`
         const { store, measurements } = yield* measuredStore
         expect(Result.isFailure(yield* store.recordAll(entries).pipe(Effect.result))).toBe(true)
         expect(measurements.commits).toBe(0)

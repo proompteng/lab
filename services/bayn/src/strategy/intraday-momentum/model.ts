@@ -1,6 +1,8 @@
 import { Data, Schema } from 'effect'
 import type { VerifiedStrategyMarketSnapshot } from '../../market-data/streaming/snapshot'
 
+import { compareCodePoint as compareCanonicalText } from '../../compare'
+import { floorDivSigned as floorDivide } from '../../fixed-point'
 import type { IntradayCandidateExclusion } from '../../market-data/intraday/model'
 import { intradayAgeNanos, millisecondsAsNanos } from '../../market-data/intraday/time'
 import {
@@ -123,13 +125,6 @@ export interface IntradayMomentumBenchmark {
 }
 
 type IntradayMomentumSignalEvidence = Omit<IntradayMomentumSignal, 'eligible' | 'rank' | 'rejectionReasons'>
-
-const compareCanonicalText = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0)
-
-const floorDivide = (numerator: bigint, denominator: bigint): bigint => {
-  const quotient = numerator / denominator
-  return numerator < 0n && numerator % denominator !== 0n ? quotient - 1n : quotient
-}
 
 export const intradayMomentumSignalRejectionReasons = (
   signal: IntradayMomentumSignalEvidence,

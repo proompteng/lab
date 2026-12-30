@@ -1,4 +1,5 @@
 import { createKubernetesClient } from '../server/kube-types'
+import { deploymentBindings } from '../server/mcp-deployment-identity'
 import { resolveMcpRunnerBindings } from '../server/mcp-run-identity'
 import { COLAB_GATEWAY_NAME, resolveColabGatewayConfig } from './config'
 import { createColabRuntimeReaper } from './expiry'
@@ -15,7 +16,7 @@ const reaper = createColabRuntimeReaper(upstream, kube)
 const handle = createColabGatewayHandler({
   verify: createColabIdentityVerifier(
     resolveMcpRunnerBindings(config.namespace, config.serviceAccountsByProvider, config.additionalRunnerBindings),
-    config.allowOpenResearch,
+    deploymentBindings(config.deployments),
     kube,
   ),
   rememberOwner: reaper.rememberOwner,

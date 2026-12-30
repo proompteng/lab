@@ -3,12 +3,12 @@ kind: Kustomization
 namespace: kube-system
 
 resources:
-  - https://raw.githubusercontent.com/k8snetworkplumbingwg/multus-cni/v4.3.2/deployments/multus-daemonset-thick.yml
-  - https://raw.githubusercontent.com/k8snetworkplumbingwg/whereabouts/v0.9.4/doc/crds/whereabouts.cni.cncf.io_ippools.yaml
-  - https://raw.githubusercontent.com/k8snetworkplumbingwg/whereabouts/v0.9.4/doc/crds/whereabouts.cni.cncf.io_overlappingrangeipreservations.yaml
-  - https://raw.githubusercontent.com/k8snetworkplumbingwg/whereabouts/v0.9.4/doc/crds/whereabouts.cni.cncf.io_nodeslicepools.yaml
-  - https://raw.githubusercontent.com/k8snetworkplumbingwg/whereabouts/v0.9.4/doc/crds/daemonset-install.yaml
-  - https://raw.githubusercontent.com/k8snetworkplumbingwg/whereabouts/v0.9.4/doc/crds/reconciler-deployment.yaml
+  - upstream/multus-v4.3.2/multus-daemonset-thick.yml
+  - upstream/whereabouts-v0.9.4/whereabouts.cni.cncf.io_ippools.yaml
+  - upstream/whereabouts-v0.9.4/whereabouts.cni.cncf.io_overlappingrangeipreservations.yaml
+  - upstream/whereabouts-v0.9.4/whereabouts.cni.cncf.io_nodeslicepools.yaml
+  - upstream/whereabouts-v0.9.4/daemonset-install.yaml
+  - upstream/whereabouts-v0.9.4/reconciler-deployment.yaml
 
 images:
   - name: ghcr.io/k8snetworkplumbingwg/multus-cni

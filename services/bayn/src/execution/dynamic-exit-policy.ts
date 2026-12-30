@@ -1,7 +1,7 @@
 import { Data, Result, Schema } from 'effect'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
-import { OrderStatus, PositionSide, U128_MAX } from '../broker/alpaca/model'
+import { PositionSide, U128_MAX } from '../broker/alpaca/model'
 import {
   deriveStopReplaceClientOrderId,
   exitOrderSideForPosition,
@@ -9,6 +9,12 @@ import {
   replaceOrderPath,
   type AtomicStopReplaceRequest,
 } from '../broker/alpaca/replace-order'
+import {
+  AlpacaOrderStatusWireSchema,
+  alpacaOrderStatusToContract,
+  isAlpacaWorkingLegStatus,
+} from '../broker/alpaca/wire-adapters'
+import { OrderStatus } from './contracts'
 import { canonicalHashV1Result } from '../hash'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { intradayInstantNanos, millisecondsAsNanos } from '../market-data/intraday/time'
@@ -35,7 +41,7 @@ const NonNegativeAtoms = Schema.BigInt.check(
 const PositiveAtoms = NonNegativeAtoms.check(Schema.isGreaterThanBigInt(0n))
 const Minutes = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(1_440))
 const Side = Schema.Literals(['LONG', 'SHORT'])
-const Status = Schema.Enum(OrderStatus)
+const Status = AlpacaOrderStatusWireSchema
 const OrderId = StrictNonEmptyStringSchema.check(Schema.isMaxLength(128))
 const BrokerStopIdentity = Schema.Struct({
   brokerOrderId: OrderId.check(Schema.makeFilter((id) => id !== '.' && id !== '..')),
@@ -186,8 +192,7 @@ const fail = (reason: DynamicExitError['reason'], message: string) =>
 
 const decodePolicy = Schema.decodeUnknownResult(DynamicExitPolicySchema, strictParseOptions)
 const decodeSnapshot = Schema.decodeUnknownResult(DynamicExitSnapshotSchema, strictParseOptions)
-const working = (status: OrderStatus) =>
-  status === OrderStatus.New || status === OrderStatus.Accepted || status === OrderStatus.Held
+const working = isAlpacaWorkingLegStatus
 
 const reachedLock = (
   ratchet: DynamicExitPolicy['ratchet'],
@@ -238,7 +243,7 @@ const evaluate = (
 
   const qty = entry.orderedQuantityAtoms
   if (
-    entry.status !== OrderStatus.Filled ||
+    alpacaOrderStatusToContract(entry.status) !== OrderStatus.Filled ||
     entry.filledQuantityAtoms !== qty ||
     protection.openQuantityAtoms !== qty ||
     protection.stopQuantityAtoms !== qty ||

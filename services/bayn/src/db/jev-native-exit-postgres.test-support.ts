@@ -35,7 +35,7 @@ import { advancePositionProtection } from '../observe-composition/position-prote
 import { executionEvidenceContinuationDelayMs } from '../observe-composition/recovery-driver'
 import { IntentStoreLive } from '../execution/intents/postgres'
 import { ensureExecutionCycleClosure } from '../observe-composition/execution-cycle'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { makeExecutionCycleClosure, ExecutionCycleClosureStore } from './execution-cycle-closure'
 import type { IntradayMarketDataService } from '../market-data/intraday/model'
 import { nativeJevInference } from '../jev/native.test-support'

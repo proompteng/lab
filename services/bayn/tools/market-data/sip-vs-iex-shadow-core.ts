@@ -125,6 +125,7 @@ const SnapshotSchema = Schema.Struct({
 const shadowParseOptions = { ...strictParseOptions, reportInput: false } as const
 export const decodeShadowSnapshot = Schema.decodeUnknownResult(SnapshotSchema, shadowParseOptions)
 export const decodeBarLine = Schema.decodeUnknownResult(Schema.fromJsonString(BarSchema), shadowParseOptions)
+export const decodeQuoteRow = Schema.decodeUnknownResult(QuoteSchema, shadowParseOptions)
 export const decodeQuoteLine = Schema.decodeUnknownResult(Schema.fromJsonString(QuoteSchema), shadowParseOptions)
 type ShadowSnapshot = typeof SnapshotSchema.Type
 type Bar = typeof BarSchema.Type

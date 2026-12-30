@@ -73,6 +73,7 @@ const codexId = z
 const codexOptions = {
   model: codexModelIdSchema.optional(),
   reasoningEffort: codexReasoningEffortSchema.optional(),
+  fastMode: z.boolean().optional(),
 }
 const terminalCreationId = z
   .string()
@@ -116,6 +117,7 @@ export const tengriActionSchema = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('sleep-agent'), operationId: z.uuid(), workspaceUid: z.uuid(), agentId }),
   z.strictObject({ action: z.literal('resume-agent'), operationId: z.uuid(), workspaceUid: z.uuid(), agentId }),
   z.strictObject({ action: z.literal('update-power-settings'), agentId, power: tengriPowerSettingsSchema }),
+  z.strictObject({ action: z.literal('workspace-versions'), agentId, workspaceUid: z.uuid() }),
   z.strictObject({ action: z.literal('stat-file'), agentId, path: workspaceFilePathSchema }),
   z.strictObject({ action: z.literal('list-files'), agentId, path: workspaceFilePathSchema }),
   z.strictObject({ action: z.literal('read-file'), agentId, path: workspaceFilePathSchema }),

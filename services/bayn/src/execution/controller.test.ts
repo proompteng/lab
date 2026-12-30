@@ -21,6 +21,8 @@ import {
   type ExecutionControllerState,
 } from './controller'
 import { ExecutionControllerOutcome } from './controller-status'
+import { decideSharedMarketDataWake } from './controller-wake'
+import { DecisionReadinessReason } from '../cycle/runner/readiness'
 
 const controllerKey = 'a'.repeat(64)
 const planHash = 'b'.repeat(64)
@@ -206,6 +208,94 @@ describe('execution controller decisions', () => {
       expect(state.marketEligibleAt).toBeUndefined()
     },
   )
+
+  test('does not defer market data wakes behind entry readiness when concurrent positions are held', () => {
+    const completedAt = '2026-12-28T15:00:00.000Z'
+    const entryAvailableAt = '2026-12-28T15:30:00.000Z'
+    const nextWakeAt = '2026-12-28T15:00:05.000Z'
+    const baseObservation = {
+      result: 'SUCCESS' as const,
+      observedAt: completedAt,
+      outcome: 'RECOVERED' as const,
+      recoveryAction: 'WAITING' as const,
+      readiness: {
+        reason: DecisionReadinessReason.SignalWindowObserved as const,
+        message: 'Next entry window is later',
+        availableAt: entryAvailableAt,
+      },
+    }
+    const tick = { schemaVersion: 'bayn.execution-controller-tick.v1' as const, epoch: 1, sequence: 0 }
+    const positionMarks = [
+      {
+        entryId: '1'.repeat(64),
+        symbol: 'NVDA',
+        side: 'BUY' as const,
+        observedAt: completedAt,
+        eventAt: completedAt,
+        ingestedAt: completedAt,
+        priceMicros: '100000000',
+        oppositePriceMicros: '100010000',
+        displayedShares: 100,
+      },
+    ]
+
+    // Without held position evidence, entry readiness still defers market data wakes.
+    const flatState = Result.getOrThrow(
+      completeExecutionControllerTick(
+        activated(),
+        tick,
+        {
+          completedAt,
+          observation: baseObservation,
+          outcome: { ...completedResult.outcome, _tag: ExecutionControllerOutcome.Waiting, nextWakeAt },
+        },
+        sourceRevision,
+      ),
+    )
+    expect(flatState.marketEligibleAt).toBe(entryAvailableAt)
+    expect(decideSharedMarketDataWake(flatState, Date.parse(completedAt) + 100)).toEqual({
+      _tag: 'Deferred',
+      marketEligibleAt: entryAvailableAt,
+    })
+
+    // With held position evidence, real-time quote ticks must forward immediately.
+    const heldState = Result.getOrThrow(
+      completeExecutionControllerTick(
+        activated(),
+        tick,
+        {
+          completedAt,
+          observation: { ...baseObservation, positionMarks },
+          outcome: { ...completedResult.outcome, _tag: ExecutionControllerOutcome.Waiting, nextWakeAt },
+        },
+        sourceRevision,
+      ),
+    )
+    expect(heldState.nextDueAt).toBe(nextWakeAt)
+    expect(heldState.marketEligibleAt).toBeUndefined()
+    expect(decideSharedMarketDataWake(heldState, Date.parse(completedAt) + 100)).toEqual({ _tag: 'Forward' })
+
+    // Broker-pending waits still gate market data wakes even when position evidence is absent.
+    const pendingState = Result.getOrThrow(
+      completeExecutionControllerTick(
+        activated(),
+        tick,
+        {
+          completedAt,
+          observation: {
+            result: 'SUCCESS',
+            observedAt: completedAt,
+            outcome: 'RECOVERED',
+            recoveryAction: 'WAITING',
+            waitReason: 'POST_MUTATION_RECONCILIATION',
+          },
+          outcome: { ...completedResult.outcome, _tag: ExecutionControllerOutcome.Waiting, nextWakeAt },
+        },
+        sourceRevision,
+      ),
+    )
+    expect(pendingState.marketEligibleAt).toBe(nextWakeAt)
+  })
 
   test('an expired close window is not awakened by market ticks', () => {
     const observedAt = '2026-11-27T22:00:02.000Z'
@@ -721,6 +811,43 @@ describe('execution controller decisions', () => {
       planHash: nextPlanHash,
       sourceRevision: nextSourceRevision,
     })
+  })
+
+  test('round-trips pendingRetry and clears it on tick completion and deactivation', () => {
+    const withRetry = {
+      ...activated(),
+      pendingRetry: {
+        sequence: 0,
+        invocationId: 'inv_1gKRBjlkpYmK3HG1xrb24aCNaWnykNLA9F',
+        attempt: 1,
+        issuedAt: '2026-08-13T18:00:00.000Z',
+        retryWindowHash: 'a'.repeat(64),
+        recoveryWindow: 2,
+      },
+    }
+    const decoded = Result.getOrThrow(decodeExecutionControllerState(JSON.parse(JSON.stringify(withRetry))))
+    expect(decoded).toEqual(withRetry)
+
+    const completed = Result.getOrThrow(
+      completeExecutionControllerTick(
+        decoded,
+        { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: 0 },
+        completedResult,
+        sourceRevision,
+      ),
+    )
+    expect('pendingRetry' in completed).toBe(false)
+
+    const inactive = Result.getOrThrow(
+      decideExecutionControllerDeactivation(decoded, {
+        schemaVersion: 'bayn.execution-controller-deactivation.v1',
+        controllerKey,
+        epoch: 1,
+        planHash,
+        sourceRevision,
+      }),
+    ).state
+    expect('pendingRetry' in inactive).toBe(false)
   })
 })
 

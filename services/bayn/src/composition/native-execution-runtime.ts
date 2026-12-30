@@ -14,6 +14,7 @@ import {
   Result,
   Scope,
   ScopedRef,
+  Semaphore,
   type Tracer,
 } from 'effect'
 
@@ -66,6 +67,7 @@ import { kafkaHandoffReadiness, KafkaHandoffReadiness } from '../market-data/str
 import { AuthorityGenerationStore } from '../db/execution-store/contract'
 import { awaitJevInferenceDispatch } from '../db/jev-inference-work-postgres'
 import { IntradayMarketData } from '../market-data/intraday/model'
+import { BaynFeatureFlagsService } from '../feature-flags/service'
 
 export class NativeExecutionRuntimeError extends Data.TaggedError('NativeExecutionRuntimeError')<{
   readonly operation: 'binding' | 'dispose' | 'initialize'
@@ -318,7 +320,9 @@ export const bindRecoveryFirstCycleDriver = (
           },
         }
       }),
-      nextDelayMs: driver.nextDelayMs,
+      get nextDelayMs() {
+        return driver.nextDelayMs
+      },
     })),
   )
 
@@ -649,6 +653,11 @@ export const initializeNativeExecutionProjectionRuntime = <R, E>(
     ),
   )
 
+const isAbortCancellation = (cause: unknown, signal: AbortSignal): boolean =>
+  signal.aborted ||
+  (cause instanceof Error && cause.name === 'AbortError') ||
+  (typeof DOMException !== 'undefined' && cause instanceof DOMException && cause.name === 'AbortError')
+
 export const makeRecoveringManagedNativeExecutionRuntimeAdapter = <R, E, ProjectionR, ProjectionE>(
   executionRuntimes: ScopedRef.ScopedRef<NativeExecutionManagedRuntime<R, E>>,
   executionResources: Layer.Layer<R | NativeExecutionManagedServices, E>,
@@ -657,12 +666,19 @@ export const makeRecoveringManagedNativeExecutionRuntimeAdapter = <R, E, Project
   planHash: string,
   prepareActivation: NativeExecutionRuntime['prepareActivation'],
 ): NativeExecutionRuntime => {
-  const replaceFailedRuntime = (cause: unknown): Promise<never> =>
+  const replacementPermit = Semaphore.makeUnsafe(1)
+  const replaceFailedRuntime = (failedRunner: NativeExecutionManagedRuntime<R, E>, cause: unknown): Promise<never> =>
     hostRunner
       .runPromise(
-        ScopedRef.set(executionRuntimes, ownManagedRuntime(ManagedRuntime.make(executionResources))).pipe(
-          Effect.uninterruptible,
-        ),
+        replacementPermit
+          .withPermit(
+            Effect.gen(function* () {
+              const current = yield* ScopedRef.get(executionRuntimes)
+              if (current !== failedRunner) return
+              yield* ScopedRef.set(executionRuntimes, ownManagedRuntime(ManagedRuntime.make(executionResources)))
+            }),
+          )
+          .pipe(Effect.uninterruptible),
       )
       .then(() => {
         throw cause
@@ -671,15 +687,33 @@ export const makeRecoveringManagedNativeExecutionRuntimeAdapter = <R, E, Project
   return {
     prepareActivation,
     advance: (command, signal) => {
+      if (signal.aborted) {
+        return Promise.reject(
+          signal.reason ?? new DOMException('The native execution advance was aborted.', 'AbortError'),
+        )
+      }
       const parent = currentOpenTelemetryParentSpan()
       const executionRunner = ScopedRef.getUnsafe(executionRuntimes)
       return executionRunner
-        .runPromise(Effect.void, { signal })
-        .catch(replaceFailedRuntime)
+        .runPromiseExit(Effect.void, { signal })
+        .then(
+          (exit) => {
+            if (Exit.isSuccess(exit)) return
+            const cause = Cause.squash(exit.cause)
+            if (Cause.hasInterruptsOnly(exit.cause) || isAbortCancellation(cause, signal)) {
+              return Promise.reject(cause)
+            }
+            return replaceFailedRuntime(executionRunner, cause)
+          },
+          (cause: unknown) =>
+            isAbortCancellation(cause, signal) ? Promise.reject(cause) : replaceFailedRuntime(executionRunner, cause),
+        )
         .then(() =>
           runManagedNativeExecutionAdvance(executionRunner, command, signal, planHash, parent).catch((cause: unknown) =>
-            cause instanceof NativeExecutionRuntimeError && cause.operation === 'initialize'
-              ? replaceFailedRuntime(cause)
+            !isAbortCancellation(cause, signal) &&
+            cause instanceof NativeExecutionRuntimeError &&
+            cause.operation === 'initialize'
+              ? replaceFailedRuntime(executionRunner, cause)
               : Promise.reject(cause),
           ),
         )
@@ -752,8 +786,12 @@ export const acquireNativeExecutionRuntime = (
         ),
       ),
     )
+    const featureFlagsLayer = Layer.succeed(
+      BaynFeatureFlagsService,
+      Context.get(inferenceContext, BaynFeatureFlagsService),
+    )
     const sharedResources = Layer.merge(
-      AutonomousWorkerApplicationResourcesLive(plan, prewarmedProjection),
+      AutonomousWorkerApplicationResourcesLive(plan, prewarmedProjection, featureFlagsLayer),
       ExecutionControllerStatusResourceLive(plan.config),
     ).pipe(
       Layer.provideMerge(makeConfiguredTelemetryRuntimeLayer('bayn-execution-controller')),

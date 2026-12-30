@@ -328,7 +328,11 @@ describe('complete Jev batch evidence', () => {
     )
       throw new Error('Expected a completed candidate')
     const completion = candidate.receipt.outcome.completion
-    if (completion.handoff.disposition.status !== 'READY') throw new Error('Expected a funded handoff')
+    if (
+      completion.handoff.schemaVersion !== 'bayn.entry-handoff.v5' ||
+      completion.handoff.disposition.status !== 'READY'
+    )
+      throw new Error('Expected a funded handoff')
     const disposition = completion.handoff.disposition
     const changedDispositions = [
       { ...disposition, visual: { ...disposition.visual, responseHash: 'f'.repeat(64) } },

@@ -38,7 +38,7 @@ import { decideJevExit, JevExitReason, JevExitTargetSchema, jevProfitTargetLimit
 import { jevPricingQuery } from './runtime'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { canonicalHashV1Result } from '../hash'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'

@@ -21,7 +21,7 @@ import {
 import { decideMutationAuthority, mutationIdResult } from '../execution/mutations/decisions'
 import { MutationEventType } from '../execution/mutations/model'
 import { canonicalHashV1Result } from '../hash'
-import { normalizeSnapshot } from '../simulation-reconciliation/broker-normalization'
+import { normalizeSnapshot } from '../reconciliation/broker-normalization'
 import { SafetyViolationKind } from './assessment'
 import { cashSettlementMatches } from './cash-settlements'
 import { SystemAssessmentError } from './economics'
@@ -35,6 +35,7 @@ import { OperationalSafetySourceSchema, SafetyAuthorityStateSchema } from './ope
 import { BrokerIdentitySchema } from '../broker/identity'
 import { UtcInstantSchema } from '../schemas'
 import { compareIntradayInstants } from '../market-data/intraday/time'
+import { compareCodePoint } from '../compare'
 
 export enum SafetyCheckStatus {
   Pass = 'PASS',
@@ -550,12 +551,12 @@ export const makeOperationalSafetyScan = (
           const balances = new Map<string, bigint>()
           for (const row of source.fills.toSorted(
             (a, b) =>
-              a.fill.occurredAt.localeCompare(b.fill.occurredAt) ||
+              compareCodePoint(a.fill.occurredAt, b.fill.occurredAt) ||
               (BigInt(a.sourceSequence) < BigInt(b.sourceSequence)
                 ? -1
                 : BigInt(a.sourceSequence) > BigInt(b.sourceSequence)
                   ? 1
-                  : a.eventId.localeCompare(b.eventId)),
+                  : compareCodePoint(a.eventId, b.eventId)),
           )) {
             const owner = ownerByFill.get(row.eventId)
             if (owner === undefined) continue

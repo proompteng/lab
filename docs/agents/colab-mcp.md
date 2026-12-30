@@ -91,8 +91,8 @@ policy remains in place; TokenReview and owner checks enforce access regardless 
 
 ## OpenResearch
 
-The private dashboard opts in through `COLAB_OPENRESEARCH_ENABLED` on the Colab gateway.
-A dedicated service account projects only the Colab audience. The gateway checks the running Pod UID,
+The Colab gateway permits dashboard access through `MCP_DEPLOYMENT_BINDINGS`.
+The dashboard projects a separate token for the Colab audience. The gateway checks the running Pod UID,
 its ReplicaSet and the live `openresearch/openresearch` Deployment before accepting a call. It uses a
 Pod-specific runtime prefix. All projects on that private machine share this identity. The gateway can
 read the owner chain but cannot list workloads or mount dashboard data. Existing AgentRun ownership

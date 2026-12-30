@@ -6,6 +6,7 @@ import { PublicationSchema, type DailyBar } from '../../types'
 import { verifyCalendar } from './calendar'
 import type { BarField, MarketDataVerificationError } from './errors'
 import { canonicalHashResult, fail, requireCondition, validateAll, withoutSnapshot } from './shared'
+import { compareCodePoint } from '../../compare'
 
 const decimalNumber = (
   row: SignalBarRow,
@@ -139,8 +140,8 @@ export const verifyFinalizedSnapshot = (
       const sessionDates = new Set(calendar.orderedSessions.map((session) => session.session_date))
       const orderedBars = [...rows.bars].sort((left, right) =>
         left.session_date === right.session_date
-          ? left.symbol.localeCompare(right.symbol)
-          : left.session_date.localeCompare(right.session_date),
+          ? compareCodePoint(left.symbol, right.symbol)
+          : compareCodePoint(left.session_date, right.session_date),
       )
       const barKey = (bar: SignalBarRow): string => `${bar.symbol}\u001f${bar.session_date}`
       const duplicate = orderedBars.find(

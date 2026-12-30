@@ -46,7 +46,7 @@ import { IntradayTrailingBaseline } from '../../market-data/intraday/trailing-ba
 import { CandidateObservationStore } from '../../observe-composition/candidate-observation'
 import { prepareObserveStartup } from '../../observe-composition/startup'
 import { IsoDateSchema, strictParseOptions } from '../../schemas'
-import { reconciledStateHash } from '../../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../../reconciliation/broker-model'
 import { priceNumberToMicros } from '../execution-model/fixed-point'
 import { TargetPlanStatus, planTargets, quoteBoundTargetPlannerInputSchemaVersion } from '../../target-planner/index'
 import { fixtureRuntime } from '../../testing/runtime-fixtures'

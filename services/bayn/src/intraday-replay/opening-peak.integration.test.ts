@@ -65,6 +65,7 @@ import { readEquityExecutionTape } from './equity-execution-tape'
 import { equityExecutionTapeFixture } from './equity-execution-tape.test-support'
 import { nativeReplayPolicyIdentity } from './native-policy'
 import { validateBacktestSourceReceipt } from './source'
+import { resetPublicSchema } from '../testing/postgres-schema.test-support'
 
 const postgresTest = baynTestPostgresUrl === undefined ? test.skip : test
 
@@ -494,8 +495,7 @@ postgresTest(
         const arrivalsPath = `${directory}/arrivals.ndjson.gz`
         yield* fs.writeFile(arrivalsPath, arrivalsBytes)
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
+        yield* resetPublicSchema(sql)
 
         const report = yield* runBacktest(
           prepared,

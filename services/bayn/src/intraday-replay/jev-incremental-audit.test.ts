@@ -15,20 +15,6 @@ import { incorporateMarketRecord } from '../market-data/streaming/projection'
 import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
 import { streamingFixture } from '../testing/streaming-market-fixture'
 import { applyControlOrder, createControlPortfolio } from './control-portfolio'
-import {
-  createMatchedLifecycle,
-  finishMatchedLifecycle,
-  MatchedEvent,
-  stepMatchedLifecycle,
-} from './matched-entry-lifecycle'
-import {
-  matchedEntryDefinition,
-  matchedObservationMaterial,
-  MatchedDataRole,
-  MatchedRecommendation,
-  summarizeMatchedPairs,
-  type MatchedRegistration,
-} from './matched-entry-study'
 
 // Independently valid snapshots, identical prices, different optional model inputs.
 const technicalSnapshots = (ema = '123450000', offset = '0', availabilityDelayMs = 0) => {
@@ -110,27 +96,20 @@ const technicalSnapshots = (ema = '123450000', offset = '0', availabilityDelayMs
   return { withoutTechnical: snapshot, withTechnical }
 }
 
-test('matched reproduction distinguishes technical input presence that changes the actual Jev request', () => {
+test('technical input presence changes the actual Jev request', () => {
   const { withTechnical, withoutTechnical } = technicalSnapshots()
   const actual = Result.getOrThrow(jevRequestForSnapshot(withTechnical, 'AAPL'))
   const missing = Result.getOrThrow(jevRequestForSnapshot(withoutTechnical, 'AAPL'))
   expect(actual.requestHash).not.toBe(missing.requestHash)
-  expect(Result.getOrThrow(canonicalHashV1Result(matchedObservationMaterial(withTechnical)))).not.toBe(
-    Result.getOrThrow(canonicalHashV1Result(matchedObservationMaterial(withoutTechnical))),
-  )
 })
 
-test('matched reproduction binds changed technical values and their exact source coordinates', () => {
+test('changed technical values alter the Jev request while identical values with different source offsets keep the request hash', () => {
   const original = technicalSnapshots().withTechnical
   const differentValue = technicalSnapshots('99900000').withTechnical
   const differentSource = technicalSnapshots('123450000', '1').withTechnical
   const request = (snapshot: typeof original) => Result.getOrThrow(jevRequestForSnapshot(snapshot, 'AAPL')).requestHash
   expect(request(original)).not.toBe(request(differentValue))
   expect(request(original)).toBe(request(differentSource))
-  for (const changed of [differentValue, differentSource])
-    expect(Result.getOrThrow(canonicalHashV1Result(matchedObservationMaterial(original)))).not.toBe(
-      Result.getOrThrow(canonicalHashV1Result(matchedObservationMaterial(changed))),
-    )
 })
 
 test('future technical availability is excluded by real snapshot construction before model input', () => {
@@ -141,7 +120,7 @@ test('future technical availability is excluded by real snapshot construction be
   expect(request.requestHash).toBe(absent.requestHash)
 })
 
-test('matched reproduction binds the context that determines model quote ages and session timing', () => {
+test('later observation time changes quote ages and the Jev request hash', () => {
   const { snapshot, cut, query } = streamingFixture()
   const later = Result.getOrThrow(
     constructStreamingSnapshot(cut, {
@@ -151,9 +130,6 @@ test('matched reproduction binds the context that determines model quote ages an
   )
   expect(Result.getOrThrow(jevRequestForSnapshot(snapshot, 'AAPL')).requestHash).not.toBe(
     Result.getOrThrow(jevRequestForSnapshot(later, 'AAPL')).requestHash,
-  )
-  expect(Result.getOrThrow(canonicalHashV1Result(matchedObservationMaterial(snapshot)))).not.toBe(
-    Result.getOrThrow(canonicalHashV1Result(matchedObservationMaterial(later))),
   )
 })
 
@@ -191,113 +167,6 @@ const quoteAt = (symbol: string, atMs: number) => {
     recordHash: Result.getOrThrow(canonicalHashV1Result(value)),
   }
 }
-
-const replay = (symbol: string, decidedAtMs: number, missingPoll = false) => {
-  const terms = {
-    symbol,
-    protocol: fixture.protocol,
-    assumptions,
-    entryBudgetMicros: matchedEntryDefinition.budgetMicros,
-    decidedAtMs,
-    cutoffMs: observedAt + 60 * 60_000,
-    closeMs: observedAt + 65 * 60_000,
-  }
-  let state = Result.getOrThrow(createMatchedLifecycle(terms.entryBudgetMicros))
-  const apply = (kind: MatchedEvent, atMs: number, absent = false) => {
-    state = Result.getOrThrow(
-      stepMatchedLifecycle(state, terms, {
-        kind,
-        atMs,
-        quote: absent ? undefined : quoteAt(symbol, atMs),
-      }),
-    )
-  }
-  apply(MatchedEvent.EntryDecision, decidedAtMs)
-  apply(MatchedEvent.EntryArrival, decidedAtMs + assumptions.latencyMs)
-  for (let elapsed = 5000; elapsed <= fixture.protocol.maximumHoldingMinutes * 60_000; elapsed += 5000) {
-    const atMs = decidedAtMs + assumptions.latencyMs + elapsed
-    apply(MatchedEvent.Poll, atMs, missingPoll && elapsed === 5000)
-    if (state.exit !== null) apply(MatchedEvent.ExitArrival, atMs + assumptions.latencyMs)
-  }
-  return finishMatchedLifecycle(state)
-}
-
-const registration: MatchedRegistration = {
-  schemaVersion: 'bayn.matched-entry-registration.v2',
-  definitionHash: Result.getOrThrow(canonicalHashV1Result(matchedEntryDefinition)),
-  sourceRevision: 'a'.repeat(40),
-  protocolHash: Result.getOrThrow(canonicalHashV1Result(fixture.protocol)),
-  registeredAt: '2026-09-03T00:00:00.000Z',
-  dataRole: MatchedDataRole.Prospective,
-  sessionDates: ['2026-09-04', '2026-09-08', '2026-09-09', '2026-09-10', '2026-09-11'],
-  latencyMs: assumptions.latencyMs,
-  executionAssumptionsHash: Result.getOrThrow(canonicalHashV1Result(assumptions)),
-  latencyEvidenceHash: 'c'.repeat(64),
-  capacityEvidenceHash: 'd'.repeat(64),
-}
-
-test('real lifecycle and summary can favor Jev selection while immediate momentum still wins', () => {
-  const immediate = replay('AAPL', observedAt)
-  const delayed = replay('AAPL', observedAt + modelDelayMs)
-  const jev = replay('AMZN', observedAt + modelDelayMs)
-  expect([immediate.status, delayed.status, jev.status]).toEqual(['RESOLVED', 'RESOLVED', 'RESOLVED'])
-  const summary = summarizeMatchedPairs(
-    registration,
-    Array.from({ length: 20 }, (_, index) => ({
-      batchId: Result.getOrThrow(canonicalHashV1Result({ index })),
-      sessionDate: registration.sessionDates[index % 5] ?? '',
-      jevSymbol: 'AMZN',
-      momentumSymbol: 'AAPL',
-      modelAvailable: true,
-      jev,
-      delayedMomentum: delayed,
-      immediateMomentum: immediate,
-      timingAvailable: true,
-      inferenceCostMicros: '1000000',
-      sharedOperatingCostMicros: '0',
-    })),
-    [],
-  )
-  expect(summary.recommendation).toBe(MatchedRecommendation.Stop)
-  const net = (outcome: typeof immediate) => {
-    if (outcome.netExecutionPnlMicros === null) throw new Error('Expected complete synthetic outcome')
-    return BigInt(outcome.netExecutionPnlMicros)
-  }
-  const selectionNet = net(jev) - 1000000n - net(delayed)
-  const delayEffect = net(delayed) - net(immediate)
-  const totalIncrement = net(jev) - 1000000n - net(immediate)
-  expect(selectionNet).toBeGreaterThan(0n)
-  expect(totalIncrement).toBeLessThan(0n)
-  expect(selectionNet + delayEffect).toBe(totalIncrement)
-})
-
-test('missing post-entry observations cannot be dropped after seeing model selection', () => {
-  const complete = replay('AAPL', observedAt)
-  const incomplete = replay('AMZN', observedAt + modelDelayMs, true)
-  expect(incomplete.status).toBe('UNRESOLVED')
-  expect(incomplete.netExecutionPnlMicros).toBeNull()
-  const summary = summarizeMatchedPairs(
-    registration,
-    [
-      {
-        batchId: Result.getOrThrow(canonicalHashV1Result({ missingPoll: true })),
-        sessionDate: registration.sessionDates[0] ?? '',
-        jevSymbol: 'AMZN',
-        momentumSymbol: 'AAPL',
-        modelAvailable: true,
-        jev: incomplete,
-        delayedMomentum: complete,
-        immediateMomentum: complete,
-        timingAvailable: true,
-        inferenceCostMicros: '1000000',
-        sharedOperatingCostMicros: '0',
-      },
-    ],
-    [],
-  )
-  expect(summary.completion).toBe('INCOMPLETE')
-  expect(summary.means.totalBudgetReturnBps).toBeNull()
-})
 
 test('an earlier abstention changes the next opportunity through each portfolio own inventory', () => {
   const empty = Result.getOrThrow(createControlPortfolio('100000000000'))

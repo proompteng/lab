@@ -1,19 +1,40 @@
 import { executionServiceName } from './execution-service-names'
 import * as restate from '@restatedev/restate-sdk'
 import { Clock, Result, Schema } from 'effect'
+import { assign, getNextSnapshot, setup, type SnapshotFrom } from 'xstate'
 
 import { mutationConsistencyDelayMs } from '../broker/alpaca/model'
 import type { BrokerNotification, BrokerNotificationError } from '../broker/notifications'
 import type { BrokerSourceProjectionAttempt } from '../broker/trade-update-projection'
 import type { ExecutionWakeup, ProtectionReleaseReference } from '../execution/events'
-import { GitSourceRevisionSchema, Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import {
+  GitSourceRevisionSchema,
+  Sha256Schema,
+  UtcInstantSchema,
+  UtcSourceTimestampSchema,
+  strictParseOptions,
+} from '../schemas'
+import { parseUtcMillis } from '../time'
 
 const key = 'observation'
 const previousKey = 'polling'
 const budgetKey = 'next-poll-not-before-ms'
 const activityEvidenceKey = 'activity-evidence'
+const orderPageHintsKey = 'order-page-hints'
+const pendingProtectionKey = 'pending-protection-release'
+export const maximumOrderPageHints = 8
+const PendingProtectionReleaseSchema = Schema.Struct({
+  cycleId: Sha256Schema,
+  remainingReconcileAttempts: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 2 })),
+})
+const validHints = Schema.is(
+  Schema.Array(UtcSourceTimestampSchema).check(Schema.isMinLength(1), Schema.isMaxLength(maximumOrderPageHints)),
+)
 const recoveryDelayMs = 1_000
-const coalescingDelayMs = 100
+export const coalescingDelayMs = 100
+export const brokerObservationMaximumQuotaWaitRetries = 2
+export const brokerProtectionWaitMaximumAttempts = (operationTimeoutMs: number): number =>
+  Math.max(1, Math.ceil(operationTimeoutMs / recoveryDelayMs) + 2)
 export const brokerSourceProjectionContract = 'bayn.broker-source-projection.v1'
 // Explicit intervals override the finite handler retry policy. Accepted notifications must survive a database
 // outage without recording a terminal run result; leave attempt and duration limits unset for idempotent writes.
@@ -24,7 +45,12 @@ const BudgetDeadlineSchema = Schema.Int.check(
 )
 export const brokerObservationJsonSerde = restate.serde.json.schema<unknown>({})
 const BindingSchema = Schema.Struct({ sourceRevision: GitSourceRevisionSchema })
-const RefreshSchema = Schema.Struct({ ...BindingSchema.fields, cycleId: Schema.optionalKey(Sha256Schema) })
+const RefreshSchema = Schema.Struct({
+  ...BindingSchema.fields,
+  cycleId: Schema.optionalKey(Sha256Schema),
+  supersededSnapshotHash: Schema.optionalKey(Sha256Schema),
+  forceRefresh: Schema.optionalKey(Schema.Boolean),
+})
 const TickSchema = Schema.Struct({
   sourceRevision: GitSourceRevisionSchema,
   epoch: Schema.Int.check(Schema.isGreaterThan(0)),
@@ -56,6 +82,122 @@ const ActivityEvidenceStateSchema = Schema.Struct({
   snapshotHash: Sha256Schema,
   activityEvidence: Sha256Schema,
 })
+export interface BrokerObservationOwnerContext {
+  readonly pendingNotificationId: string | undefined
+  readonly quotaWaitRetries: number
+  readonly maximumQuotaWaitRetries: number
+}
+
+export type BrokerObservationOwnerEvent =
+  | { readonly type: 'RECONCILE'; readonly notificationId: string }
+  | { readonly type: 'FRESHNESS_DUE' }
+  | { readonly type: 'MUTATION_REFRESH' }
+  | { readonly type: 'START_ACTIVATE' }
+  | { readonly type: 'START_CAPTURE' }
+  | { readonly type: 'POLL_PUBLISHED' }
+  | { readonly type: 'QUOTA_WAIT'; readonly allowInlineSleep: boolean }
+  | { readonly type: 'POLL_UNAVAILABLE' }
+
+export const brokerObservationOwnerMachine = setup({
+  types: {
+    context: {} as BrokerObservationOwnerContext,
+    events: {} as BrokerObservationOwnerEvent,
+  },
+  guards: {
+    hasNoPendingNotification: ({ context }) => context.pendingNotificationId === undefined,
+    canRetryQuotaWaitInline: ({ context, event }) =>
+      event.type === 'QUOTA_WAIT' &&
+      event.allowInlineSleep &&
+      context.quotaWaitRetries < context.maximumQuotaWaitRetries,
+  },
+  actions: {
+    setPendingNotification: assign(({ event }) =>
+      event.type === 'RECONCILE'
+        ? {
+            pendingNotificationId: event.notificationId,
+            quotaWaitRetries: 0,
+          }
+        : {},
+    ),
+    clearNotifications: assign({
+      pendingNotificationId: () => undefined,
+      quotaWaitRetries: () => 0,
+    }),
+    incrementQuotaWaitRetries: assign({
+      quotaWaitRetries: ({ context }) => context.quotaWaitRetries + 1,
+    }),
+    resetQuotaRetries: assign({
+      quotaWaitRetries: () => 0,
+    }),
+  },
+}).createMachine({
+  id: 'brokerObservationOwner',
+  initial: 'Idle',
+  context: {
+    pendingNotificationId: undefined,
+    quotaWaitRetries: 0,
+    maximumQuotaWaitRetries: brokerObservationMaximumQuotaWaitRetries,
+  },
+  states: {
+    Idle: {
+      on: {
+        RECONCILE: { target: 'CaptureScheduled', actions: 'setPendingNotification' },
+        FRESHNESS_DUE: { target: 'CaptureScheduled', actions: 'clearNotifications' },
+        MUTATION_REFRESH: { target: 'CaptureScheduled', actions: 'clearNotifications' },
+        START_ACTIVATE: { target: 'Capturing', actions: 'resetQuotaRetries' },
+      },
+    },
+    CaptureScheduled: {
+      on: {
+        RECONCILE: [
+          { guard: 'hasNoPendingNotification', target: 'CaptureScheduled', actions: 'setPendingNotification' },
+          { target: 'CaptureScheduled' },
+        ],
+        MUTATION_REFRESH: { target: 'CaptureScheduled', actions: 'clearNotifications' },
+        START_CAPTURE: { target: 'Capturing', actions: 'resetQuotaRetries' },
+        START_ACTIVATE: { target: 'Capturing', actions: 'resetQuotaRetries' },
+      },
+    },
+    Capturing: {
+      on: {
+        QUOTA_WAIT: [
+          { guard: 'canRetryQuotaWaitInline', target: 'Capturing', actions: 'incrementQuotaWaitRetries' },
+          { target: 'QuotaBackoff', actions: 'resetQuotaRetries' },
+        ],
+        POLL_PUBLISHED: { target: 'Idle', actions: 'clearNotifications' },
+        POLL_UNAVAILABLE: { target: 'CaptureScheduled', actions: 'resetQuotaRetries' },
+      },
+    },
+    QuotaBackoff: {
+      on: {
+        RECONCILE: [
+          { guard: 'hasNoPendingNotification', target: 'QuotaBackoff', actions: 'setPendingNotification' },
+          { target: 'QuotaBackoff' },
+        ],
+        MUTATION_REFRESH: { target: 'QuotaBackoff', actions: 'clearNotifications' },
+        START_CAPTURE: { target: 'Capturing', actions: 'resetQuotaRetries' },
+        START_ACTIVATE: { target: 'Capturing', actions: 'resetQuotaRetries' },
+      },
+    },
+  },
+})
+
+type BrokerObservationOwnerSnapshot = SnapshotFrom<typeof brokerObservationOwnerMachine>
+
+const reconstituteOwnerSnapshot = (current: State | null): BrokerObservationOwnerSnapshot =>
+  brokerObservationOwnerMachine.resolveState({
+    value:
+      current === null || !current.captureScheduled
+        ? 'Idle'
+        : current.nextCaptureNotBeforeMs > 0
+          ? 'QuotaBackoff'
+          : 'CaptureScheduled',
+    context: {
+      pendingNotificationId: current?.pendingNotificationId,
+      quotaWaitRetries: 0,
+      maximumQuotaWaitRetries: brokerObservationMaximumQuotaWaitRetries,
+    },
+  })
 export const BrokerObservationOwnerStateSchema = Schema.Struct({
   ...TickSchema.fields,
   captureScheduled: Schema.Boolean,
@@ -73,6 +215,7 @@ export type BrokerObservationPoll = (
       readonly snapshotHash: string
       readonly observedAt: string
       readonly activityEvidence?: string
+      readonly orderPageHints?: readonly string[]
     }
   | { readonly _tag: 'Invalidated' }
   | { readonly _tag: 'QuotaWait' }
@@ -85,6 +228,10 @@ export type BrokerObservationPoll = (
 export interface ProtectionReleaseProbeResult {
   readonly proof?: ProtectionReleaseReference
   readonly nextPollNotBeforeMs?: number
+}
+
+export interface PendingProtectionReleaseProbeResult extends ProtectionReleaseProbeResult {
+  readonly cycleId?: string
 }
 
 export interface BrokerObservationRuntime {
@@ -105,6 +252,7 @@ export interface BrokerObservationRuntime {
     eventId: string,
     activityEvidence: string,
   ) => Promise<boolean>
+  readonly isMutationRefreshCovered?: (signal: AbortSignal, snapshotHash: string) => Promise<boolean>
   readonly isActivityHeartbeatCovered: (
     signal: AbortSignal,
     snapshotHash: string,
@@ -121,9 +269,17 @@ export interface BrokerObservationRuntime {
     cycleId: string,
     claimId: string,
   ) => Promise<ProtectionReleaseProbeResult | undefined>
+  readonly probePendingProtection?: (
+    signal: AbortSignal,
+    claimId: string,
+  ) => Promise<PendingProtectionReleaseProbeResult | undefined>
   readonly poll: (
     signal: AbortSignal,
-    reservation: { readonly captureId: string; readonly handoff?: boolean },
+    reservation: {
+      readonly captureId: string
+      readonly handoff?: boolean
+      readonly orderPageHints?: readonly string[]
+    },
   ) => Promise<{
     readonly poll: BrokerObservationPoll
     readonly startedAtMs: number
@@ -170,47 +326,209 @@ export const makeBaynBrokerObservations = (
     ('rejectedSnapshotHash' in request
       ? request.rejectedSnapshotHash === state.lastSnapshotHash
       : request.epoch === state.epoch && request.sequence === state.sequence)
-  // Delay only controls delivery. Quota and snapshot deadlines remain journaled values.
-  // SDK 1.16.5 encodes delay as invoke_time; core 7.0.2 excludes it from send replay equality.
-  const schedule = (ctx: restate.ObjectContext, method: 'capture' | 'freshness', state: State, dueAt: number) =>
-    ctx.genericSend({
+  // Compute delayed-send intervals from the journaled Restate clock so replay never drifts on wall-clock jumps.
+  const schedule = async (ctx: restate.ObjectContext, method: 'capture' | 'freshness', state: State, dueAt: number) => {
+    const nowMs = await ctx.date.now()
+    return ctx.genericSend({
       service: executionServiceName('observations', config.servicePrefix),
       method,
       key: ctx.key,
       parameter: { sourceRevision: state.sourceRevision, epoch: state.epoch, sequence: state.sequence },
       inputSerde: brokerObservationJsonSerde,
-      delay: { milliseconds: Math.max(0, dueAt - transportClock.currentTimeMillisUnsafe()) },
+      delay: { milliseconds: Math.max(0, dueAt - nowMs) },
       idempotencyKey: `broker-observations:${method}:${state.sourceRevision}:${state.epoch}:${state.sequence}`,
     })
+  }
+  const settleProtectionProbe = (
+    ctx: restate.ObjectContext,
+    currentState: State,
+    probe: ProtectionReleaseProbeResult | null,
+    threw: boolean,
+  ): {
+    readonly state: State
+    readonly probe: ProtectionReleaseProbeResult | null
+    readonly threw: boolean
+  } => {
+    let state = currentState
+    const nextPollNotBeforeMs = probe?.nextPollNotBeforeMs
+    if (
+      nextPollNotBeforeMs !== undefined &&
+      Number.isSafeInteger(nextPollNotBeforeMs) &&
+      nextPollNotBeforeMs > state.nextCaptureNotBeforeMs
+    ) {
+      state = { ...state, nextCaptureNotBeforeMs: nextPollNotBeforeMs }
+      ctx.set(key, state)
+    }
+    const proof = probe?.proof
+    if (proof !== undefined)
+      ctx.genericSend({
+        service: executionServiceName('controller', config.servicePrefix),
+        method: 'wake',
+        key: ctx.key,
+        parameter: {
+          schemaVersion: 'bayn.execution-wakeup.v1',
+          _tag: 'ProtectionRelease',
+          sourceRevision: state.sourceRevision,
+          eventId: proof.proofId,
+          ...proof,
+        } satisfies ExecutionWakeup,
+        inputSerde: brokerObservationJsonSerde,
+        idempotencyKey: `broker-protection-proof:${proof.proofId}`,
+      })
+    return { state, probe, threw }
+  }
+  const runProtectionProbe = async (
+    ctx: restate.ObjectContext,
+    currentState: State,
+    cycleId: string,
+    claimId: string,
+  ): Promise<{
+    readonly state: State
+    readonly probe: ProtectionReleaseProbeResult | null
+    readonly threw: boolean
+  }> => {
+    const request = ctx.request()
+    let probe: ProtectionReleaseProbeResult | null = null
+    let threw = false
+    try {
+      probe = await ctx.run(
+        'read and record exact protective release',
+        async () => (await runtime.probeProtection(request.attemptCompletedSignal, cycleId, claimId)) ?? null,
+        { maxRetryAttempts: 2, initialRetryInterval: 75 },
+      )
+    } catch (cause: unknown) {
+      threw = true
+      // Restate wraps exhausted finite-retry `ctx.run` errors in a 500 TerminalError;
+      // fall through to the next complete broker capture except on explicit 4xx errors.
+      if (cause instanceof restate.TerminalError && cause.code >= 400 && cause.code < 500) throw cause
+      const errorMessage = cause instanceof Error ? cause.message : String(cause)
+      ctx.console.warn('Protective release read failed before the next complete broker capture', {
+        cycleId,
+        captureId: claimId,
+        errorMessage,
+      })
+    }
+    return settleProtectionProbe(ctx, currentState, probe, threw)
+  }
+  const runPendingProtectionProbe = async (
+    ctx: restate.ObjectContext,
+    currentState: State,
+    claimId: string,
+    probePending: NonNullable<BrokerObservationRuntime['probePendingProtection']>,
+  ): Promise<{
+    readonly state: State
+    readonly probe: PendingProtectionReleaseProbeResult | null
+    readonly threw: boolean
+  }> => {
+    const request = ctx.request()
+    let probe: PendingProtectionReleaseProbeResult | null = null
+    let threw = false
+    try {
+      probe = await ctx.run(
+        'read and record pending protective release',
+        async () => (await probePending(request.attemptCompletedSignal, claimId)) ?? null,
+        { maxRetryAttempts: 2, initialRetryInterval: 75 },
+      )
+    } catch (cause: unknown) {
+      threw = true
+      if (cause instanceof restate.TerminalError && cause.code >= 400 && cause.code < 500) throw cause
+      const errorMessage = cause instanceof Error ? cause.message : String(cause)
+      ctx.console.warn('Pending protective release read failed before the next complete broker capture', {
+        captureId: claimId,
+        errorMessage,
+      })
+    }
+    return settleProtectionProbe(ctx, currentState, probe, threw)
+  }
   const sample = async (
     ctx: restate.ObjectContext,
+    initialSnapshot: BrokerObservationOwnerSnapshot,
     reason: 'handoff' | 'activate' | 'refresh',
-  ): Promise<BrokerObservationPoll> => {
+  ): Promise<{ readonly poll: BrokerObservationPoll; readonly snapshot: BrokerObservationOwnerSnapshot }> => {
     const request = ctx.request()
+    // Cursor timestamps only schedule fresh GETs. Retain them across failed cuts and revision
+    // handoffs separately from the snapshot and its readiness, which must both be re-established.
+    const stored = await ctx.get<unknown>(orderPageHintsKey)
+    const orderPageHints = validHints(stored) ? stored : undefined
+    if (stored !== null && orderPageHints === undefined) {
+      ctx.console.warn('Discarding invalid broker page hints and rereading history from the head')
+      ctx.clear(orderPageHintsKey)
+    }
     let handoff = reason === 'handoff'
+    let ownerSnapshot = initialSnapshot
     while (true) {
       let sampled: Awaited<ReturnType<BrokerObservationRuntime['poll']>>
       try {
         sampled = await ctx.run(
           'capture and publish broker observation',
-          () => runtime.poll(request.attemptCompletedSignal, { captureId: request.id, handoff }),
+          () =>
+            runtime.poll(request.attemptCompletedSignal, {
+              captureId: request.id,
+              handoff,
+              ...(orderPageHints === undefined ? {} : { orderPageHints }),
+            }),
           { maxRetryAttempts: 0 },
         )
-      } catch {
-        ctx.console.warn('Broker observation capture failed before publication; the durable claim retains quota')
-        return { _tag: 'Unavailable', nextPollNotBeforeMs: 0 }
+      } catch (cause: unknown) {
+        // Restate converts exhausted finite-retry `ctx.run` failures into a 500 TerminalError.
+        // Preserve recovery/requeue for exhausted transient dependency failures; only rethrow
+        // explicit 4xx contract/authorization TerminalErrors.
+        if (cause instanceof restate.TerminalError && cause.code >= 400 && cause.code < 500) throw cause
+        const errorMessage = cause instanceof Error ? cause.message : String(cause)
+        ctx.console.warn('Broker observation capture failed before publication; the durable claim retains quota', {
+          captureId: request.id,
+          reason,
+          errorMessage,
+        })
+        return {
+          poll: { _tag: 'Unavailable', nextPollNotBeforeMs: 0 },
+          snapshot: getNextSnapshot(brokerObservationOwnerMachine, ownerSnapshot, { type: 'POLL_UNAVAILABLE' }),
+        }
       }
-      if (reason === 'refresh' || sampled.poll._tag !== 'QuotaWait') return sampled.poll
-      handoff = false
-      await ctx.sleep({ milliseconds: Math.max(0, sampled.poll.nextPollNotBeforeMs - sampled.completedAtMs) })
+      if (sampled.poll._tag === 'Published') {
+        const next = sampled.poll.orderPageHints
+        if (validHints(next)) {
+          if (next.length !== orderPageHints?.length || next.some((value, i) => value !== orderPageHints[i]))
+            ctx.set(orderPageHintsKey, next)
+        } else if (orderPageHints !== undefined) ctx.clear(orderPageHintsKey)
+        return {
+          poll: sampled.poll,
+          snapshot: getNextSnapshot(brokerObservationOwnerMachine, ownerSnapshot, { type: 'POLL_PUBLISHED' }),
+        }
+      }
+      if (sampled.poll._tag === 'QuotaWait') {
+        const nextSnapshot = getNextSnapshot(brokerObservationOwnerMachine, ownerSnapshot, {
+          type: 'QUOTA_WAIT',
+          allowInlineSleep: reason !== 'refresh',
+        })
+        if (nextSnapshot.matches('QuotaBackoff')) {
+          return { poll: sampled.poll, snapshot: nextSnapshot }
+        }
+        ownerSnapshot = nextSnapshot
+        handoff = false
+        await ctx.sleep({ milliseconds: Math.max(0, sampled.poll.nextPollNotBeforeMs - sampled.completedAtMs) })
+        continue
+      }
+      return {
+        poll: sampled.poll,
+        snapshot: getNextSnapshot(brokerObservationOwnerMachine, ownerSnapshot, { type: 'POLL_UNAVAILABLE' }),
+      }
     }
   }
-  const publish = async (ctx: restate.ObjectContext, binding: Tick, poll: BrokerObservationPoll): Promise<State> => {
+  const publish = async (
+    ctx: restate.ObjectContext,
+    binding: Tick,
+    poll: BrokerObservationPoll,
+    afterSample: BrokerObservationOwnerSnapshot,
+  ): Promise<State> => {
     const now = await ctx.date.now()
+    const captureScheduled = !afterSample.matches('Idle')
+    const pendingNotificationId = afterSample.context.pendingNotificationId
     const state: State = {
       ...binding,
-      captureScheduled: poll._tag !== 'Published',
+      captureScheduled,
       nextCaptureNotBeforeMs: poll.nextPollNotBeforeMs,
+      ...(pendingNotificationId === undefined ? {} : { pendingNotificationId }),
       ...(poll._tag === 'Published' ? { lastSnapshotHash: poll.snapshotHash, lastObservedAt: poll.observedAt } : {}),
     }
     ctx.set(key, state)
@@ -226,6 +544,7 @@ export const makeBaynBrokerObservations = (
       ctx.clear(activityEvidenceKey)
     }
     if (poll._tag === 'Published') {
+      ctx.clear(pendingProtectionKey)
       ctx.genericSend({
         service: executionServiceName('controller', config.servicePrefix),
         method: 'wake',
@@ -243,15 +562,24 @@ export const makeBaynBrokerObservations = (
       })
       // Websocket order events do not cover cash, fees, or historical corrections.
       // Start their completeness refresh before the canonical observation expires.
-      schedule(
+      const pollObservedAtMs = parseUtcMillis(poll.observedAt)
+      await schedule(
         ctx,
         'freshness',
         state,
-        Math.max(now, Date.parse(poll.observedAt) + config.maxAgeMs - config.freshnessLeadMs),
+        pollObservedAtMs === undefined
+          ? now
+          : Math.max(now, pollObservedAtMs + config.maxAgeMs - config.freshnessLeadMs),
       )
     } else {
-      const recoveryAt = now + (poll._tag === 'Invalidated' ? mutationConsistencyDelayMs : recoveryDelayMs)
-      schedule(ctx, 'capture', state, Math.max(recoveryAt, poll.nextPollNotBeforeMs))
+      const dueAt =
+        poll._tag === 'QuotaWait' && poll.nextPollNotBeforeMs > now
+          ? poll.nextPollNotBeforeMs
+          : Math.max(
+              now + (poll._tag === 'Invalidated' ? mutationConsistencyDelayMs : recoveryDelayMs),
+              poll.nextPollNotBeforeMs,
+            )
+      await schedule(ctx, 'capture', state, dueAt)
     }
     return state
   }
@@ -304,14 +632,39 @@ export const makeBaynBrokerObservations = (
         async (ctx: restate.ObjectContext, candidate: unknown) => {
           verifyKey(ctx)
           const receipt = decode(ReceiptSchema, candidate)
-          const current = await read(ctx)
-          if (
-            current === null ||
-            current.sourceRevision !== config.sourceRevision ||
-            current.pendingNotificationId !== undefined
-          )
-            return
+          let current = await read(ctx)
+          if (current === null || current.sourceRevision !== config.sourceRevision) return
           const signal = ctx.request().attemptCompletedSignal
+          if (!('activityEvidence' in receipt) && !('activityEvent' in receipt)) {
+            const storedPending = await ctx.get<unknown>(pendingProtectionKey)
+            const pending =
+              storedPending === null
+                ? null
+                : Schema.decodeUnknownOption(PendingProtectionReleaseSchema, strictParseOptions)(storedPending)
+            if (pending !== null && pending._tag === 'Some') {
+              const probed = await runProtectionProbe(
+                ctx,
+                current,
+                pending.value.cycleId,
+                `${ctx.request().id}:reconcile`,
+              )
+              current = probed.state
+              if (probed.threw || probed.probe !== null || pending.value.remainingReconcileAttempts <= 1) {
+                ctx.clear(pendingProtectionKey)
+              } else {
+                ctx.set(pendingProtectionKey, {
+                  cycleId: pending.value.cycleId,
+                  remainingReconcileAttempts: pending.value.remainingReconcileAttempts - 1,
+                })
+              }
+            } else if (storedPending !== null) {
+              ctx.clear(pendingProtectionKey)
+            }
+          }
+          // Reconcile and capture are exclusive. All queued receipts precede the next claim.
+          // PostgreSQL invalidates its generation if a new source event lands during capture.
+          if (current.pendingNotificationId !== undefined) return
+          const ownerBefore = reconstituteOwnerSnapshot(current)
           if (!current.captureScheduled && current.lastSnapshotHash !== undefined) {
             const snapshotHash = current.lastSnapshotHash
             if ('activityEvidence' in receipt) {
@@ -359,18 +712,24 @@ export const makeBaynBrokerObservations = (
             () => runtime.invalidate(signal),
             persistenceRunOptions,
           )
+          const ownerAfter = getNextSnapshot(brokerObservationOwnerMachine, ownerBefore, {
+            type: 'RECONCILE',
+            notificationId: receipt.eventId,
+          })
           const state: State = {
             sourceRevision: current.sourceRevision,
             epoch: current.epoch,
             sequence: current.captureScheduled ? current.sequence : current.sequence + 1,
-            captureScheduled: true,
+            captureScheduled: !ownerAfter.matches('Idle'),
             nextCaptureNotBeforeMs: current.nextCaptureNotBeforeMs,
-            pendingNotificationId: receipt.eventId,
+            ...(ownerAfter.context.pendingNotificationId === undefined
+              ? {}
+              : { pendingNotificationId: ownerAfter.context.pendingNotificationId }),
           }
           ctx.set(key, state)
           ctx.clear(activityEvidenceKey)
           if (current.captureScheduled) return
-          schedule(
+          await schedule(
             ctx,
             'capture',
             state,
@@ -386,8 +745,30 @@ export const makeBaynBrokerObservations = (
           if (binding.sourceRevision !== config.sourceRevision) return
           const current = await read(ctx)
           if (current === null || current.sourceRevision !== config.sourceRevision) return
-          const receivedAt = await ctx.date.now()
           const request = ctx.request()
+          const checkMutationRefreshCovered = runtime.isMutationRefreshCovered
+          if (
+            binding.forceRefresh !== true &&
+            current.pendingNotificationId === undefined &&
+            current.lastSnapshotHash !== undefined &&
+            binding.supersededSnapshotHash !== current.lastSnapshotHash &&
+            checkMutationRefreshCovered !== undefined
+          ) {
+            const snapshotHash = current.lastSnapshotHash
+            const covered = await ctx.run(
+              'verify broker observation covers mutation refresh',
+              () => checkMutationRefreshCovered(request.attemptCompletedSignal, snapshotHash),
+              persistenceRunOptions,
+            )
+            if (covered) {
+              ctx.clear(pendingProtectionKey)
+              return
+            }
+          }
+          const ownerAfter = getNextSnapshot(brokerObservationOwnerMachine, reconstituteOwnerSnapshot(current), {
+            type: 'MUTATION_REFRESH',
+          })
+          const receivedAt = await ctx.date.now()
           await ctx.run(
             'invalidate broker observation after execution mutation',
             () => runtime.invalidate(request.attemptCompletedSignal),
@@ -397,54 +778,27 @@ export const makeBaynBrokerObservations = (
             sourceRevision: current.sourceRevision,
             epoch: current.epoch,
             sequence: current.sequence + 1,
-            captureScheduled: true,
+            captureScheduled: !ownerAfter.matches('Idle'),
             nextCaptureNotBeforeMs: current.nextCaptureNotBeforeMs,
-            ...(current.pendingNotificationId === undefined
+            ...(ownerAfter.context.pendingNotificationId === undefined
               ? {}
-              : { pendingNotificationId: current.pendingNotificationId }),
+              : { pendingNotificationId: ownerAfter.context.pendingNotificationId }),
           }
           ctx.set(key, state)
           ctx.clear(activityEvidenceKey)
           const cycleId = binding.cycleId
           if (cycleId !== undefined) {
-            let probe: ProtectionReleaseProbeResult | null = null
-            try {
-              probe = await ctx.run(
-                'read and record exact protective release',
-                async () =>
-                  (await runtime.probeProtection(request.attemptCompletedSignal, cycleId, request.id)) ?? null,
-                { maxRetryAttempts: 2, initialRetryInterval: 75 },
-              )
-            } catch {
-              ctx.console.warn('Protective release read failed before the next complete broker capture')
+            const probed = await runProtectionProbe(ctx, state, cycleId, request.id)
+            state = probed.state
+            if (!probed.threw && probed.probe === null) {
+              ctx.set(pendingProtectionKey, { cycleId, remainingReconcileAttempts: 2 })
+            } else {
+              ctx.clear(pendingProtectionKey)
             }
-            const nextPollNotBeforeMs = probe?.nextPollNotBeforeMs
-            if (
-              nextPollNotBeforeMs !== undefined &&
-              Number.isSafeInteger(nextPollNotBeforeMs) &&
-              nextPollNotBeforeMs > state.nextCaptureNotBeforeMs
-            ) {
-              state = { ...state, nextCaptureNotBeforeMs: nextPollNotBeforeMs }
-              ctx.set(key, state)
-            }
-            const proof = probe?.proof
-            if (proof !== undefined)
-              ctx.genericSend({
-                service: executionServiceName('controller', config.servicePrefix),
-                method: 'wake',
-                key: ctx.key,
-                parameter: {
-                  schemaVersion: 'bayn.execution-wakeup.v1',
-                  _tag: 'ProtectionRelease',
-                  sourceRevision: state.sourceRevision,
-                  eventId: proof.proofId,
-                  ...proof,
-                } satisfies ExecutionWakeup,
-                inputSerde: brokerObservationJsonSerde,
-                idempotencyKey: `broker-protection-proof:${proof.proofId}`,
-              })
+          } else {
+            ctx.clear(pendingProtectionKey)
           }
-          schedule(ctx, 'capture', state, Math.max(receivedAt + coalescingDelayMs, state.nextCaptureNotBeforeMs))
+          await schedule(ctx, 'capture', state, Math.max(receivedAt + coalescingDelayMs, state.nextCaptureNotBeforeMs))
         },
       ),
       activate: restate.handlers.object.exclusive(
@@ -473,7 +827,14 @@ export const makeBaynBrokerObservations = (
             )
             ctx.clear(budgetKey)
             ctx.clear(activityEvidenceKey)
+            ctx.clear(pendingProtectionKey)
+            ctx.clear('dirty-requeue')
           }
+          const ownerStarted = getNextSnapshot(
+            brokerObservationOwnerMachine,
+            reconstituteOwnerSnapshot(handoff ? null : current),
+            { type: 'START_ACTIVATE' },
+          )
           const binding: Tick = {
             sourceRevision: config.sourceRevision,
             epoch:
@@ -482,7 +843,8 @@ export const makeBaynBrokerObservations = (
                 : (current?.epoch ?? previous?.epoch ?? 0) + 1,
             sequence: (current?.sequence ?? previous?.sequence ?? 0) + 1,
           }
-          const state = await publish(ctx, binding, await sample(ctx, handoff ? 'handoff' : 'activate'))
+          const { poll, snapshot: afterSample } = await sample(ctx, ownerStarted, handoff ? 'handoff' : 'activate')
+          const state = await publish(ctx, binding, poll, afterSample)
           ctx.clear(previousKey)
           return state
         },
@@ -494,7 +856,11 @@ export const makeBaynBrokerObservations = (
           const tick = decode(TickSchema, candidate)
           const current = await read(ctx)
           if (!matches(current, tick) || !current.captureScheduled) return
-          await publish(ctx, { ...tick, sequence: tick.sequence + 1 }, await sample(ctx, 'refresh'))
+          const ownerStarted = getNextSnapshot(brokerObservationOwnerMachine, reconstituteOwnerSnapshot(current), {
+            type: 'START_CAPTURE',
+          })
+          const { poll, snapshot: afterSample } = await sample(ctx, ownerStarted, 'refresh')
+          await publish(ctx, { ...tick, sequence: tick.sequence + 1 }, poll, afterSample)
         },
       ),
       freshness: restate.handlers.object.exclusive(
@@ -505,10 +871,37 @@ export const makeBaynBrokerObservations = (
           const current = await read(ctx)
           // A rejected publication can bring forward only its own timer. Keep the quota and any in-flight capture.
           if (!matches(current, request) || current.captureScheduled) return
-          const state: State = { ...current, sequence: current.sequence + 1, captureScheduled: true }
+          const ownerAfter = getNextSnapshot(brokerObservationOwnerMachine, reconstituteOwnerSnapshot(current), {
+            type: 'FRESHNESS_DUE',
+          })
+          let state: State = {
+            ...current,
+            sequence: current.sequence + 1,
+            captureScheduled: !ownerAfter.matches('Idle'),
+          }
           ctx.set(key, state)
           ctx.clear(activityEvidenceKey)
-          schedule(ctx, 'capture', state, Math.max(await ctx.date.now(), state.nextCaptureNotBeforeMs))
+          if ('rejectedSnapshotHash' in request && runtime.probePendingProtection !== undefined) {
+            const probed = await runPendingProtectionProbe(
+              ctx,
+              state,
+              `${ctx.request().id}:freshness`,
+              runtime.probePendingProtection,
+            )
+            state = probed.state
+            if (
+              !probed.threw &&
+              probed.probe !== null &&
+              probed.probe.proof === undefined &&
+              probed.probe.nextPollNotBeforeMs === undefined &&
+              probed.probe.cycleId !== undefined
+            ) {
+              ctx.set(pendingProtectionKey, { cycleId: probed.probe.cycleId, remainingReconcileAttempts: 2 })
+            } else if (probed.threw || probed.probe !== null) {
+              ctx.clear(pendingProtectionKey)
+            }
+          }
+          await schedule(ctx, 'capture', state, Math.max(await ctx.date.now(), state.nextCaptureNotBeforeMs))
         },
       ),
       status: restate.handlers.object.shared(
@@ -568,12 +961,19 @@ export const makeBaynBrokerSourceProjector = (
               inputSerde: brokerObservationJsonSerde,
               idempotencyKey: `broker-source-reconcile:${receipt.eventId}`,
             })
-            const deadlineMs = Date.parse(projection.deadlineAt)
+            const parsedDeadlineMs = parseUtcMillis(projection.deadlineAt)
+            const waitStartedAtMs = await ctx.date.now()
+            const deadlineMs =
+              parsedDeadlineMs !== undefined
+                ? Math.min(parsedDeadlineMs, waitStartedAtMs + config.operationTimeoutMs)
+                : waitStartedAtMs
+            const maximumAttempts = brokerProtectionWaitMaximumAttempts(config.operationTimeoutMs)
             let attempt = 0
             while (projection._tag === 'AwaitingProtection') {
               const remaining = Math.max(0, deadlineMs - (await ctx.date.now()))
-              if (remaining > 0) await ctx.sleep({ milliseconds: Math.min(recoveryDelayMs, remaining) })
-              const allowProtectionWait = (await ctx.date.now()) < deadlineMs
+              if (remaining > 0 && attempt + 1 < maximumAttempts)
+                await ctx.sleep({ milliseconds: Math.min(recoveryDelayMs, remaining) })
+              const allowProtectionWait = attempt + 1 < maximumAttempts && (await ctx.date.now()) < deadlineMs
               projection = await ctx.run(
                 `resolve broker protection binding ${++attempt}`,
                 () => runtime.project(signal, receipt.eventId, allowProtectionWait),

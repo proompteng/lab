@@ -422,7 +422,13 @@ impl MicroVmControlPlane for ControlPlane {
         let agent = self
             .authorized_agent(&principal, &request.get_ref().id)
             .await?;
-        Ok(Response::new(agent_from_microvm(&agent)))
+        let mut response = agent_from_microvm(&agent);
+        response.versions = Some(workspace_versions(
+            &agent,
+            &self.default_image,
+            &std::env::var("APP_SOURCE_REVISION").unwrap_or_default(),
+        ));
+        Ok(Response::new(response))
     }
 
     type WatchAgentStream = Pin<Box<dyn Stream<Item = Result<Agent, Status>> + Send>>;
@@ -851,7 +857,7 @@ impl MicroVmControlPlane for ControlPlane {
         let value = self
             .guest(&principal, &request.agent_id, "")
             .await?
-            .codex_call("account/read", json!({"refreshToken": true}))
+            .codex_account()
             .await
             .map_err(map_guest_error)?;
         let authenticated = value
@@ -1025,14 +1031,15 @@ impl MicroVmControlPlane for ControlPlane {
     ) -> Result<Response<CodexThread>, Status> {
         let principal = self.authorize(&request, "CreateCodexThread").await?;
         let request = request.into_inner();
-        let options = CodexOptions::parse(request.model, request.reasoning_effort)
-            .map_err(Status::invalid_argument)?;
+        let options =
+            CodexOptions::parse(request.model, request.reasoning_effort, request.fast_mode)
+                .map_err(Status::invalid_argument)?;
         let snapshot = self
             .guest(&principal, &request.agent_id, "")
             .await?
             .codex_call_with_sequence(
                 "thread/start",
-                json!({
+                options.with_speed(json!({
                     "model": options.model,
                     "config": options.thread_config(),
                     "cwd": "/workspace",
@@ -1042,7 +1049,7 @@ impl MicroVmControlPlane for ControlPlane {
                     "sandbox": "danger-full-access",
                     "ephemeral": false,
                     "experimentalRawEvents": false,
-                }),
+                })),
             )
             .await
             .map_err(map_guest_error)?;
@@ -1068,11 +1075,20 @@ impl MicroVmControlPlane for ControlPlane {
         if request.cursor.len() > 4096 || request.cursor.chars().any(char::is_control) {
             return Err(Status::invalid_argument("invalid history cursor"));
         }
+        if let Some(image) = &request.image_item {
+            if !request.cursor.is_empty() {
+                return Err(Status::invalid_argument(
+                    "an image cannot specify a history cursor",
+                ));
+            }
+            validate_codex_id(&image.turn_id)?;
+            validate_codex_id(&image.item_id)?;
+        }
         let (_, guest, access) = self
             .guest_access(&principal, &request.agent_id, &request.thread_id)
             .await?;
         let history = guest
-            .read_codex_thread(&request.thread_id, &request.cursor)
+            .read_codex_thread(&request.thread_id, &request.cursor, request.image_item)
             .await
             .map_err(map_history_error)?;
         access.require().await?;
@@ -1101,8 +1117,12 @@ impl MicroVmControlPlane for ControlPlane {
         validate_codex_operation(&request.operation_id)?;
         validate_codex_id(&request.thread_id)?;
         validate_codex_message(&request.text, &request.images)?;
-        CodexOptions::parse(request.model.clone(), request.reasoning_effort.clone())
-            .map_err(Status::invalid_argument)?;
+        CodexOptions::parse(
+            request.model.clone(),
+            request.reasoning_effort.clone(),
+            request.fast_mode,
+        )
+        .map_err(Status::invalid_argument)?;
         self.agent_access(&principal, &request.agent_id, &request.operation_id)
             .await?;
         let input = crate::runs::Input {
@@ -1112,6 +1132,7 @@ impl MicroVmControlPlane for ControlPlane {
             text: request.text.clone(),
             model: request.model.clone(),
             reasoning_effort: request.reasoning_effort.clone(),
+            fast_mode: request.fast_mode,
             images: request
                 .images
                 .iter()
@@ -1591,10 +1612,55 @@ fn validate_desktop_window_id(value: &str) -> Result<(), Status> {
     Ok(())
 }
 
+fn workspace_versions(
+    agent: &MicroVM,
+    default_image: &str,
+    revision: &str,
+) -> proto::WorkspaceVersions {
+    // Only expose identifiers. Neither a registry path nor an arbitrary environment
+    // value belongs in a report that can be copied into a chat.
+    let controller_revision =
+        if revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+            revision.to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+    // The binding is stable across a retained-home cold boot, but cannot be
+    // correlated across workspaces. Do not include a PVC name or UID in the RPC.
+    let home_binding_sha256 = match (&agent.metadata.uid, &agent.spec.slot) {
+        (Some(uid), Some(slot)) if !uid.is_empty() && !slot.pvc_uid.is_empty() => {
+            let mut hash = Sha256::new();
+            hash.update(b"tengri-home-v1\0");
+            hash.update(uid.as_bytes());
+            hash.update([0]);
+            hash.update(slot.pvc_uid.as_bytes());
+            format!("{:x}", hash.finalize())
+        }
+        _ => String::new(),
+    };
+    proto::WorkspaceVersions {
+        home_binding_sha256,
+        controller_revision,
+        assigned_guest_sha256: validate_digest_pinned_image(&agent.spec.image)
+            .unwrap_or_default()
+            .to_owned(),
+        default_guest_sha256: validate_digest_pinned_image(default_image)
+            .unwrap_or_default()
+            .to_owned(),
+        guest_ready: agent.metadata.deletion_timestamp.is_none()
+            && agent.spec.desired_state == MicroVMDesiredState::Running
+            && agent.spec.slot.is_some()
+            && agent_ready_for_guest(agent)
+            && crate::activity::current_ready_at(agent).is_some(),
+        active_run_pin: crate::activity::has_active_run_pin(agent),
+    }
+}
+
 fn agent_from_microvm(microvm: &MicroVM) -> Agent {
     let status = microvm.status.as_ref();
     let resources = &microvm.spec.resources;
     Agent {
+        versions: None,
         id: microvm.name_any(),
         uid: microvm.uid().unwrap_or_default(),
         runtime_epoch: status
@@ -2833,7 +2899,7 @@ pub(crate) fn validate_preview_fragment(value: &str) -> Result<String, Status> {
     Ok(value.to_owned())
 }
 
-fn validate_digest_pinned_image(image: &str) -> anyhow::Result<()> {
+fn validate_digest_pinned_image(image: &str) -> anyhow::Result<&str> {
     let (repository, digest) = image
         .rsplit_once("@sha256:")
         .ok_or_else(|| anyhow::anyhow!("TENGRI_DEFAULT_IMAGE must be pinned by sha256 digest"))?;
@@ -2851,7 +2917,7 @@ fn validate_digest_pinned_image(image: &str) -> anyhow::Result<()> {
                 .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')),
         "TENGRI_DEFAULT_IMAGE has an invalid sha256 digest"
     );
-    Ok(())
+    Ok(digest)
 }
 
 fn json_string(value: &Value, pointers: &[&str]) -> String {
@@ -2921,12 +2987,20 @@ fn created_terminal_cleanup_id(error: &GuestError) -> Option<&str> {
 }
 
 fn map_history_error(error: GuestError) -> Status {
-    if let GuestError::ResponseTooLarge(limit) = error {
-        metrics::global().record_guest_failure();
-        tracing::warn!(limit, "Codex history exceeded its byte limit");
-        return Status::resource_exhausted("Conversation history exceeded its byte limit");
+    match error {
+        GuestError::ResponseTooLarge(limit) => {
+            tracing::warn!(limit, "Codex history exceeded its byte limit");
+        }
+        GuestError::Api {
+            status: reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+            ..
+        } => {
+            tracing::warn!("A single Codex history item exceeded the guest limit");
+        }
+        other => return map_guest_error(other),
     }
-    map_guest_error(error)
+    metrics::global().record_guest_failure();
+    Status::resource_exhausted("Conversation history exceeded its byte limit")
 }
 
 fn map_guest_error(error: GuestError) -> Status {
@@ -3152,6 +3226,7 @@ pub(crate) mod tests {
                                     agent_id: "agent-current".into(),
                                     thread_id: "thread-current".into(),
                                     cursor: String::new(),
+                                    image_item: None,
                                 },
                                 &principal,
                                 &path,
@@ -3882,6 +3957,12 @@ pub(crate) mod tests {
     #[test]
     fn oversized_history_is_a_permanent_limit_error() {
         let status = map_history_error(GuestError::ResponseTooLarge(64 << 20));
+        let single_item = map_history_error(GuestError::Api {
+            status: reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+            message: "Over the guest limit".into(),
+        });
+        assert_eq!(single_item.code(), status.code());
+        assert_eq!(single_item.message(), status.message());
         assert_eq!(status.code(), tonic::Code::ResourceExhausted);
         assert_eq!(
             status.message(),
@@ -4058,6 +4139,93 @@ pub(crate) mod tests {
                 .map(String::as_str),
             Some(SINGLE_MOUNT_STORAGE_LAYOUT),
         );
+    }
+
+    #[test]
+    fn workspace_versions_only_report_a_ready_guest_for_the_reconciled_slot() {
+        let mut agent = provisional_terminal_test_agent(Utc::now());
+        let target = format!("internal.example/nanoagent@sha256:{}", "d".repeat(64));
+        let read = |agent: &MicroVM| workspace_versions(agent, &target, &"a".repeat(40));
+        assert!(agent_from_microvm(&agent).versions.is_none());
+        assert!(!read(&agent).guest_ready);
+        agent.metadata.generation = Some(2);
+        agent.spec.slot = Some(crate::crd::MicroVMSlot {
+            name: "slot".into(),
+            pod_uid: "pod".into(),
+            pvc_name: "home".into(),
+            pvc_uid: "claim".into(),
+            epoch: 1,
+        });
+        agent.status = Some(MicroVMStatus {
+            phase: MicroVMPhase::Ready,
+            guest_ready: true,
+            observed_generation: 2,
+            ready_at: Some(Utc::now().to_rfc3339()),
+            runtime_epoch: agent.spec.runtime_epoch.clone(),
+            pod_uid: Some("pod".into()),
+            ..Default::default()
+        });
+        let versions = read(&agent);
+        assert_eq!(versions.controller_revision, "a".repeat(40));
+        assert_eq!(versions.assigned_guest_sha256, "b".repeat(64));
+        assert_eq!(versions.default_guest_sha256, "d".repeat(64));
+        assert!(versions.guest_ready);
+        assert!(!versions.active_run_pin);
+        agent
+            .annotations_mut()
+            .insert(crate::activity::ACTIVE_RUN_ANNOTATION.into(), "run".into());
+        assert!(read(&agent).active_run_pin);
+        agent.metadata.generation = Some(3);
+        assert!(!read(&agent).guest_ready);
+        agent.metadata.generation = Some(2);
+        agent.spec.desired_state = MicroVMDesiredState::Sleeping;
+        assert!(!read(&agent).guest_ready);
+        agent.spec.desired_state = MicroVMDesiredState::Running;
+        agent.spec.slot.as_mut().unwrap().pod_uid = "successor".into();
+        assert!(!read(&agent).guest_ready);
+        agent.spec.slot.as_mut().unwrap().pod_uid = "pod".into();
+        agent.spec.runtime_epoch = "new epoch".into();
+        assert!(!read(&agent).guest_ready);
+    }
+
+    #[test]
+    fn home_binding_follows_the_retained_claim_across_pod_changes_only() {
+        let mut agent = provisional_terminal_test_agent(Utc::now());
+        let binding = |agent: &MicroVM| workspace_versions(agent, "", "").home_binding_sha256;
+        agent.spec.slot = None;
+        assert!(binding(&agent).is_empty());
+        agent.spec.slot = Some(crate::crd::MicroVMSlot {
+            name: "slot".into(),
+            pod_uid: "pod".into(),
+            pvc_name: "home".into(),
+            pvc_uid: "retained".into(),
+            epoch: 1,
+        });
+        let before = binding(&agent);
+        assert_eq!(before.len(), 64);
+        assert!(before.bytes().all(|b| b.is_ascii_hexdigit()));
+        agent.spec.slot.as_mut().unwrap().pod_uid = "successor".into();
+        agent.spec.runtime_epoch = "new epoch".into();
+        assert_eq!(binding(&agent), before);
+        agent.spec.slot.as_mut().unwrap().pvc_uid = "replacement".into();
+        assert_ne!(binding(&agent), before);
+        agent.spec.slot.as_mut().unwrap().pvc_uid.clear();
+        assert!(binding(&agent).is_empty());
+        agent.spec.slot.as_mut().unwrap().pvc_uid = "retained".into();
+        agent.metadata.uid = Some("different-workspace".into());
+        assert_ne!(binding(&agent), before);
+        agent.metadata.uid = None;
+        assert!(binding(&agent).is_empty());
+    }
+
+    #[test]
+    fn workspace_versions_never_include_unvalidated_values() {
+        let mut agent = provisional_terminal_test_agent(Utc::now());
+        agent.spec.image = "internal.example:tag".to_owned();
+        let versions = workspace_versions(&agent, "unexpected target", "development");
+        assert!(versions.controller_revision.is_empty());
+        assert!(versions.assigned_guest_sha256.is_empty());
+        assert!(versions.default_guest_sha256.is_empty());
     }
 
     #[test]

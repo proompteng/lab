@@ -146,7 +146,12 @@ describe('ARC Nix runner toolchain', () => {
           },
         },
       })
-      expect(pod.initContainers[0].image).toBe(pod.containers[0].image)
+      expect(pod.initContainers[0].image).toBe(baseline.template.spec.initContainers[0].image)
+      expect(pod.containers[0].image).toBe(baseline.template.spec.containers[0].image)
+      expect(pod.initContainers[0].image).toMatch(
+        /^registry\.ide-newton\.ts\.net\/lab\/arc-runner@sha256:[0-9a-f]{64}$/,
+      )
+      expect(pod.containers[0].image).toMatch(/^ghcr\.io\/actions\/actions-runner@sha256:[0-9a-f]{64}$/)
       expect(pod.initContainers[0].args).toEqual(sources[3].helm.valuesObject.template.spec.initContainers[0].args)
       expect(pod.containers[0].volumeMounts).toEqual(baseline.template.spec.containers[0].volumeMounts)
     }
@@ -207,6 +212,7 @@ describe('ARC Nix runner toolchain', () => {
             name: 'runner',
             volumeMounts: expect.arrayContaining([
               { name: 'scratch', mountPath: '/nix', subPath: 'nix' },
+              { name: 'scratch', mountPath: '/etc/nix', subPath: 'etc-nix' },
               { name: 'scratch', mountPath: '/home/runner/.cache', subPath: 'cache' },
               { name: 'scratch', mountPath: '/tmp', subPath: 'tmp' },
               { name: 'scratch', mountPath: '/var/tmp', subPath: 'var-tmp' },
@@ -311,6 +317,20 @@ describe('ARC Nix runner toolchain', () => {
     expect(runner.securityContext).toEqual({ privileged: true })
     expect(runner.command).toEqual(['/home/runner/run.sh'])
     expect(runner.image).toBe(amd.template.spec.containers[0].image)
+    expect(runner.image).toMatch(/^ghcr\.io\/actions\/actions-runner@sha256:[0-9a-f]{64}$/)
+    expect(pod.initContainers[0].image).toMatch(/^registry\.ide-newton\.ts\.net\/lab\/arc-runner@sha256:[0-9a-f]{64}$/)
+    expect(runner.env).toEqual(
+      expect.arrayContaining([
+        {
+          name: 'PATH',
+          value: '/nix/ci-toolchain/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+        },
+        { name: 'LAB_ARC_RUNNER_TOOLCHAIN', value: '1' },
+        { name: 'NIX_PAGER', value: 'cat' },
+        { name: 'SSL_CERT_FILE', value: '/nix/ci-toolchain/ca-bundle.crt' },
+        { name: 'NIX_SSL_CERT_FILE', value: '/nix/ci-toolchain/ca-bundle.crt' },
+      ]),
+    )
     expect(pod.containers).toHaveLength(1)
     expect(pod.volumes).toEqual([{ name: 'scratch', emptyDir: { medium: 'Memory', sizeLimit: '64Gi' } }])
     expect(pod.volumes).toEqual(amd.template.spec.volumes)
@@ -507,16 +527,17 @@ fi
     expect(runnerScaleSetBlock('arc-arm64')).toContain('sizeLimit: 64Gi')
   })
 
-  it('builds a custom actions runner image with pinned Nix CI tools preinstalled', () => {
+  it('builds a pure Nix CI toolchain seed image decoupled from upstream actions-runner', () => {
     expect(existsSync(new URL('images/arc-runner/Dockerfile', repoRoot))).toBe(false)
-    expect(arcRunnerImage).toContain('pkgs.dockerTools.pullImage')
+    expect(arcRunnerImage).not.toContain('pkgs.dockerTools.pullImage')
+    expect(arcRunnerImage).not.toContain('ghcr.io/actions/actions-runner')
+    expect(arcRunnerImage).not.toContain('fromImage')
     expect(arcRunnerImage).toContain('pkgs.dockerTools.buildLayeredImageWithNixDb')
     expect(arcRunnerImage).toContain('ciToolchain')
-    expect(arcRunnerImage).toContain('imageName = "ghcr.io/actions/actions-runner"')
-    expect(arcRunnerImage).toContain(
-      'imageDigest = "sha256:e5496277be5d09bc968b3d64911b74e219ac4a3f2edce956a3ecf9271bea1ef4"',
-    )
-    expect(arcRunnerImage).not.toContain('ghcr.io/actions/actions-runner:latest')
+    expect(arcRunnerImage).toContain('pkgs.findutils')
+    expect(arcRunnerImage).toContain('pkgs.gawk')
+    expect(arcRunnerImage).toContain('ln -s ${imageRoot}/bin nix/ci-toolchain/bin')
+    expect(arcRunnerImage).toContain('ln -s ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt nix/ci-toolchain/ca-bundle.crt')
     expect(arcRunnerImage).toContain('LAB_ARC_RUNNER_TOOLCHAIN=1')
     expect(arcRunnerImage).toContain('experimental-features = nix-command flakes')
     expect(arcRunnerImage).toContain('build-users-group =')
@@ -524,7 +545,7 @@ fi
     expect(arcRunnerImage).toContain('nix/store')
     expect(arcRunnerImage).toContain('nix/var/nix/db')
     expect(arcRunnerImage).toContain('fakeRootCommands =')
-    expect(arcRunnerImage).toContain('chown 1001:1001 ./nix ./nix/store')
+    expect(arcRunnerImage).toContain('chown 1001:1001 ./nix ./nix/ci-toolchain ./nix/store')
     expect(arcRunnerImage).toContain('chown -R 1001:1001 ./nix/var/nix')
     expect(arcRunnerImage).toContain('chmod 1777 tmp var/tmp')
     expect(arcRunnerImage).toContain('cat > etc/nix/nix.conf')
@@ -532,8 +553,8 @@ fi
     expect(arcRunnerImage).not.toContain('home/runner/tmpDir')
     expect(arcRunnerImage).not.toContain('chown -R 1001:1001 home/runner')
     expect(arcRunnerImage).not.toContain('chmod -R u+rwX,go+rX home/runner')
-    expect(arcRunnerImage).toContain('User = "runner"')
-    expect(arcRunnerImage).toContain('/home/runner/run.sh')
+    expect(arcRunnerImage).toContain('User = "1001:1001"')
+    expect(arcRunnerImage).toContain('Cmd = [ "/bin/bash" ]')
     expect(arcRunnerImage).not.toContain('curl')
     expect(arcRunnerImage).not.toContain('apt-get')
     expect(arcRunnerImage).not.toContain('created = "now"')
@@ -577,6 +598,25 @@ fi
       expect(arcRunnerBuildTriggerPaths, `${toolchainScriptPath} must start ARC runner image builds`).toContain(
         toolchainScriptPath,
       )
+    }
+  })
+
+  it('avoids package repositories when xz is installed and surfaces apt errors when it is missing', () => {
+    const steps = YAML.parse(setupAction).runs.steps as { name: string; run?: string }[]
+    const install = steps.find((step) => step.name === 'Install xz for fallback Nix installer')?.run
+    if (!install) throw new Error('Missing xz setup step')
+
+    for (const installed of [true, false]) {
+      const script = `
+        PATH=/nonexistent
+        apt-get() { return 100; }
+        sudo() { echo "$*"; "$@"; }
+        ${installed ? 'xz() { :; }' : ''}
+        ${install}
+      `
+      const result = spawnSync('bash', ['-c', script], { encoding: 'utf8' })
+      expect(result.status, result.stderr).toBe(installed ? 0 : 100)
+      expect(result.stdout.trim()).toBe(installed ? '' : 'apt-get update')
     }
   })
 

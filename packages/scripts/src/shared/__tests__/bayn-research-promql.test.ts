@@ -6,17 +6,60 @@ import { join } from 'node:path'
 import { expect, test } from 'bun:test'
 import YAML from 'yaml'
 
-const costMetrics = [
-  'bayn_research_unpriced_attempts',
-  'bayn_research_ambiguous_attempts',
-  'bayn_research_oldest_pending_expense_seconds',
+const costQueries = [
+  'with query "max(bayn_research_unpriced_attempts)"',
+  'with query `max(bayn_research_unpriced_by_reason{reason="missing_allocation"})`',
+  'with query `max(bayn_research_unpriced_by_reason{reason="incomplete"})`',
+  'with query `max(bayn_research_unpriced_by_reason{reason="unexplained"})`',
+  'with query `max(bayn_research_receipts_by_cost_status{contract="active",status="unpriced"})`',
+  'with query `max(bayn_research_receipts_by_cost_status{contract="historical",status="unpriced"})`',
+  'with query `max(bayn_research_receipts_by_cost_status{contract="active",status="verified_priced"})`',
+  'with query `max(bayn_research_receipts_by_cost_status{contract="historical",status="verified_priced"})`',
+  'with query "max(bayn_research_last_unpriced_timestamp_seconds)"',
+  'with query "max(bayn_research_ambiguous_attempts)"',
+  'with query "max(bayn_research_oldest_pending_expense_seconds)"',
 ]
 
-const costDescription = (name: string, unpriced = 'unavailable', ambiguous = 'unavailable', lag = 'unavailable') =>
-  `Unpriced retained attempts: ${unpriced}; ambiguous claims: ${ambiguous}; oldest pending priced expense: ${lag} seconds. ` +
-  (name === 'BaynResearchCostCoverageIncomplete'
-    ? 'Unpriced evidence can be historical and is not an expense-projection backlog. Unknown costs prevent a fully costed comparison; inspect immutable run allocation and receipt evidence before any recovery.'
-    : 'Unpriced attempts increased within the last hour, claims are ambiguous, or priced expenses remain unposted. Inspect the worker and immutable allocation evidence; never substitute a zero price for an unknown cost.')
+type CostDiagnostics = {
+  readonly unpriced?: string
+  readonly missingAllocation?: string
+  readonly incomplete?: string
+  readonly unexplained?: string
+  readonly activeUnpriced?: string
+  readonly historicalUnpriced?: string
+  readonly activeVerified?: string
+  readonly historicalVerified?: string
+  readonly lastUnpriced?: string
+  readonly ambiguous?: string
+  readonly lag?: string
+}
+
+const costDescription = (name: string, values: CostDiagnostics = {}) => {
+  const {
+    unpriced = 'unavailable',
+    missingAllocation = 'unavailable',
+    incomplete = 'unavailable',
+    unexplained = 'unavailable',
+    activeUnpriced = 'unavailable',
+    historicalUnpriced = 'unavailable',
+    activeVerified = 'unavailable',
+    historicalVerified = 'unavailable',
+    lastUnpriced = 'unavailable',
+    ambiguous = 'unavailable',
+    lag = 'unavailable',
+  } = values
+  return (
+    `Unpriced retained attempts: ${unpriced} ` +
+    `(missing_allocation: ${missingAllocation}, incomplete: ${incomplete}, unexplained: ${unexplained}; ` +
+    `active: ${activeUnpriced}, historical: ${historicalUnpriced}); ` +
+    `verified priced attempts: active ${activeVerified}, historical ${historicalVerified}; ` +
+    `newest unpriced timestamp: ${lastUnpriced}; ` +
+    `ambiguous claims: ${ambiguous}; oldest pending priced expense: ${lag} seconds. ` +
+    (name === 'BaynResearchCostCoverageIncomplete'
+      ? 'Unpriced evidence can be historical and is not an expense-projection backlog. Unknown costs prevent a fully costed comparison; inspect immutable run allocation and receipt evidence before any recovery.'
+      : 'Unpriced attempts increased within the last hour, unexplained unpriced receipts exist, claims are ambiguous, or priced expenses remain unposted. Inspect the worker and immutable allocation evidence; never substitute a zero price for an unknown cost.')
+  )
+}
 
 const researchGroup = () => {
   const config = YAML.parse(
@@ -53,23 +96,26 @@ test('research cost diagnostics distinguish retained debt from current degradati
     expect(rule.for).toBe('10m')
     expect(rule.labels).toEqual({ severity, team: 'platform', namespace: 'bayn', service: 'bayn-research' })
     expect(rule.annotations.runbook_url).toBe('docs/bayn/jev-optimization.md#research-cost-coverage-triage')
-    for (const metric of costMetrics) {
-      expect(rule.annotations.description).toContain(`with query "max(${metric})"`)
+    for (const query of costQueries) {
+      expect(rule.annotations.description).toContain(query)
     }
-    expect(rule.annotations.description.match(/else }}unavailable/g)).toHaveLength(3)
+    expect(rule.annotations.description.match(/else }}unavailable/g)).toHaveLength(costQueries.length)
   }
+  const degradedRule = group.rules.find(({ alert }) => alert === 'BaynResearchCostCoverageDegraded')
+  if (degradedRule === undefined) throw new Error('Missing BaynResearchCostCoverageDegraded')
+  expect(degradedRule.expr).toContain('max(bayn_research_unpriced_by_reason{reason="unexplained"}) > 0')
 })
 
 test('research alerts distinguish paused workers, lost telemetry, failed attempts and unknown costs', () => {
   const group = researchGroup()
-  const expected = (name: string, diagnostics: string[] = []) => {
+  const expected = (name: string, diagnostics: CostDiagnostics = {}) => {
     const rule = group.rules.find(({ alert }) => alert === name)
     if (rule === undefined) throw new Error(`Missing ${name}`)
     return {
       exp_labels: rule.labels,
       exp_annotations:
         name === 'BaynResearchCostCoverageIncomplete' || name === 'BaynResearchCostCoverageDegraded'
-          ? { ...rule.annotations, description: costDescription(name, diagnostics[0], diagnostics[1], diagnostics[2]) }
+          ? { ...rule.annotations, description: costDescription(name, diagnostics) }
           : rule.annotations,
     }
   }
@@ -87,7 +133,7 @@ test('research alerts distinguish paused workers, lost telemetry, failed attempt
     input: ReturnType<typeof series>[],
     fires: string[] = [],
     at = '20m',
-    diagnostics: string[] = [],
+    diagnostics: CostDiagnostics = {},
   ) => {
     cases.push({
       name,
@@ -136,7 +182,7 @@ test('research alerts distinguish paused workers, lost telemetry, failed attempt
       [desired(), heartbeat, series(metric, '1+0x30')],
       [metric === 'bayn_research_unpriced_attempts' ? costs : degraded],
       '20m',
-      metric === 'bayn_research_unpriced_attempts' ? ['1'] : ['unavailable', '1'],
+      metric === 'bayn_research_unpriced_attempts' ? { unpriced: '1' } : { ambiguous: '1' },
     )
     check(`${metric} must persist for ten minutes`, [desired(), heartbeat, series(metric, '1+0x30')], [], '9m')
   }
@@ -145,7 +191,7 @@ test('research alerts distinguish paused workers, lost telemetry, failed attempt
     [desired(), heartbeat, series('bayn_research_oldest_pending_expense_seconds', '301+0x30')],
     [degraded],
     '20m',
-    ['unavailable', 'unavailable', '301'],
+    { lag: '301' },
   )
   check(
     'historical missing allocation is distinct from a priced-expense backlog across worker replicas',
@@ -154,12 +200,77 @@ test('research alerts distinguish paused workers, lost telemetry, failed attempt
       heartbeat,
       series('bayn_research_unpriced_attempts{instance="a"}', '69+0x30'),
       series('bayn_research_unpriced_attempts{instance="b"}', '69+0x30'),
+      series('bayn_research_unpriced_by_reason{reason="missing_allocation"}', '53+0x30'),
+      series('bayn_research_unpriced_by_reason{reason="incomplete"}', '16+0x30'),
+      series('bayn_research_unpriced_by_reason{reason="unexplained"}', '0+0x30'),
+      series('bayn_research_receipts_by_cost_status{contract="active",status="unpriced"}', '0+0x30'),
+      series('bayn_research_receipts_by_cost_status{contract="historical",status="unpriced"}', '69+0x30'),
+      series('bayn_research_receipts_by_cost_status{contract="active",status="verified_priced"}', '0+0x30'),
+      series('bayn_research_receipts_by_cost_status{contract="historical",status="verified_priced"}', '0+0x30'),
+      series('bayn_research_last_unpriced_timestamp_seconds', '1792796387.371851+0x30'),
       series('bayn_research_ambiguous_attempts', '0+0x30'),
       series('bayn_research_oldest_pending_expense_seconds', '0+0x30'),
     ],
     [costs],
     '20m',
-    ['69', '0', '0'],
+    {
+      unpriced: '69',
+      missingAllocation: '53',
+      incomplete: '16',
+      unexplained: '0',
+      activeUnpriced: '0',
+      historicalUnpriced: '69',
+      activeVerified: '0',
+      historicalVerified: '0',
+      lastUnpriced: '1792796387',
+      ambiguous: '0',
+      lag: '0',
+    },
+  )
+  check(
+    'mixed active verified priced receipts stay visible alongside historical unpriced debt',
+    [
+      desired(),
+      heartbeat,
+      series('bayn_research_unpriced_attempts', '69+0x30'),
+      series('bayn_research_unpriced_by_reason{reason="missing_allocation"}', '53+0x30'),
+      series('bayn_research_unpriced_by_reason{reason="incomplete"}', '16+0x30'),
+      series('bayn_research_unpriced_by_reason{reason="unexplained"}', '0+0x30'),
+      series('bayn_research_receipts_by_cost_status{contract="active",status="unpriced"}', '0+0x30'),
+      series('bayn_research_receipts_by_cost_status{contract="historical",status="unpriced"}', '69+0x30'),
+      series('bayn_research_receipts_by_cost_status{contract="active",status="verified_priced"}', '5+0x30'),
+      series('bayn_research_receipts_by_cost_status{contract="historical",status="verified_priced"}', '0+0x30'),
+      series('bayn_research_last_unpriced_timestamp_seconds', '1792796387.371851+0x30'),
+      series('bayn_research_ambiguous_attempts', '0+0x30'),
+      series('bayn_research_oldest_pending_expense_seconds', '0+0x30'),
+    ],
+    [costs],
+    '20m',
+    {
+      unpriced: '69',
+      missingAllocation: '53',
+      incomplete: '16',
+      unexplained: '0',
+      activeUnpriced: '0',
+      historicalUnpriced: '69',
+      activeVerified: '5',
+      historicalVerified: '0',
+      lastUnpriced: '1792796387',
+      ambiguous: '0',
+      lag: '0',
+    },
+  )
+  check(
+    'unexplained unpriced receipt stays warning even after the one-hour growth window',
+    [
+      desired('1+0x100'),
+      series('bayn_research_worker_heartbeat_seconds', '0+60x100'),
+      series('bayn_research_unpriced_attempts', '70+0x100'),
+      series('bayn_research_unpriced_by_reason{reason="unexplained"}', '1+0x100'),
+    ],
+    [costs, degraded],
+    '90m',
+    { unpriced: '70', unexplained: '1' },
   )
   check(
     'all cost coverage causes remain independently visible',
@@ -172,7 +283,7 @@ test('research alerts distinguish paused workers, lost telemetry, failed attempt
     ],
     [costs, degraded],
     '20m',
-    ['2', '3', '600'],
+    { unpriced: '2', ambiguous: '3', lag: '600' },
   )
   check('resolved cost gaps clear without changing the alert gate', [
     desired(),
@@ -194,8 +305,8 @@ test('research alerts distinguish paused workers, lost telemetry, failed attempt
     ].map((metric) => series(metric, '0+0x30')),
   ])
   const increasingUnknown = [desired(), heartbeat, series('bayn_research_unpriced_attempts', '69+0x14 70+0x15')]
-  check('new unknown cost stays pending for ten minutes', increasingUnknown, [costs], '24m', ['70'])
-  check('new unknown cost warns after ten minutes', increasingUnknown, [costs, degraded], '25m', ['70'])
+  check('new unknown cost stays pending for ten minutes', increasingUnknown, [costs], '24m', { unpriced: '70' })
+  check('new unknown cost warns after ten minutes', increasingUnknown, [costs, degraded], '25m', { unpriced: '70' })
   check(
     'new unknown cost warns with duplicate worker views',
     [
@@ -206,7 +317,7 @@ test('research alerts distinguish paused workers, lost telemetry, failed attempt
     ],
     [costs, degraded],
     '25m',
-    ['70'],
+    { unpriced: '70' },
   )
   check(
     'replacing a worker preserves the shared store baseline',
@@ -218,21 +329,21 @@ test('research alerts distinguish paused workers, lost telemetry, failed attempt
     ],
     [costs],
     '25m',
-    ['69'],
+    { unpriced: '69' },
   )
   check(
     'a decreasing retained count does not create a recent-cost warning',
     [desired(), heartbeat, series('bayn_research_unpriced_attempts', '69+0x5 68+0x24')],
     [costs],
     '25m',
-    ['68'],
+    { unpriced: '68' },
   )
   check(
     'a stale worker does not hide retained cost debt',
     [desired(), series('bayn_research_unpriced_attempts', '69+0x30')],
     [stale, costs],
     '20m',
-    ['69'],
+    { unpriced: '69' },
   )
   check(
     'recent-cost warning clears after the one-hour detection window but retained debt remains',
@@ -243,7 +354,7 @@ test('research alerts distinguish paused workers, lost telemetry, failed attempt
     ],
     [costs],
     '90m',
-    ['70'],
+    { unpriced: '70' },
   )
   const directory = mkdtempSync(join(tmpdir(), 'bayn-research-promql-'))
   try {

@@ -25,7 +25,7 @@ import {
   type Position,
   type Reconciliation,
 } from './execution/contracts'
-import { reconciledStateHash } from './simulation-reconciliation/broker-model'
+import { reconciledStateHash } from './reconciliation/broker-model'
 import {
   TargetPlanReason,
   TargetPlanStatus,
@@ -265,6 +265,31 @@ test('native equity short planning allocates whole shares and reserves 150 perce
   expect(
     planSuccess({ ...base, executionTerms: { ...base.executionTerms, timeInForce: TimeInForce.Day } }).status,
   ).toBe(TargetPlanStatus.Blocked)
+})
+
+test.each([0.1, -0.1])('funded Jev weight %d plans a single order on the correct side', (weight) => {
+  const base = fixture({
+    positions: [],
+    targetWeights: { AMD: weight },
+    buyingPowerMicros: '3000000000',
+    priceMicros: { AMD: '50000000' },
+  })
+  const input = {
+    ...base,
+    strategyName: 'jev',
+    executionTerms: {
+      ...base.executionTerms,
+      timeInForce: TimeInForce.Day,
+      ...(weight > 0
+        ? {}
+        : { equityShortEntries: { AMD: shortEligibilityFixture(base.accountId, 'AMD', base.observedAt) } }),
+    },
+  }
+  const plan = Result.getOrThrow(planTargets(input))
+  expect(plan.status).toBe(TargetPlanStatus.Planned)
+  expect(plan.intentTargets).toMatchObject([{ symbol: 'AMD', side: weight > 0 ? OrderSide.Buy : OrderSide.Sell }])
+  expect(BigInt(plan.intentTargets[0]!.quantityAtoms)).toBeGreaterThan(0n)
+  expect(Result.getOrThrow(planTargets(JSON.parse(JSON.stringify(input))))).toEqual(plan)
 })
 
 test('a negative allocation below one whole share persists a zero-share abstention', () => {

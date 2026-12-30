@@ -261,6 +261,15 @@ const resourceQuantityBytes = (quantity: string | undefined) => {
   return match ? Number(match[1]) * Number(quantityToScalar(`1${match[2]}`)) : Number(quantityToScalar(quantity))
 }
 
+const resourceQuantityCpuCores = (quantity: string | undefined): number => {
+  if (!quantity) return 0
+  const trimmed = quantity.trim()
+  const milliMatch = /^(\d+(?:\.\d+)?)m$/.exec(trimmed)
+  const raw = milliMatch ? Number(milliMatch[1]) / 1000 : Number(trimmed)
+  if (!Number.isFinite(raw) || raw <= 0) return 0
+  return Math.max(1, Math.ceil(raw))
+}
+
 const buildJobResources = (
   workload: Record<string, unknown>,
   provider: Record<string, unknown>,
@@ -1561,6 +1570,15 @@ export const submitJobRun = async (
     expectedExistingAttempt,
   )
 
+  const resources = buildJobResources(workload, provider, runtimeConfig)
+  const cpuRequest = resources.requests?.cpu
+  const cpuLimit = resources.limits?.cpu
+  if (!existingJobRef && cpuRequest && cpuLimit && quantityToScalar(cpuRequest) > quantityToScalar(cpuLimit)) {
+    throw new Error(
+      `CPU request ${cpuRequest} exceeds limit ${cpuLimit}. Set resources.limits.cpu to cover the request.`,
+    )
+  }
+
   const agentName = asString(readNested(agent, ['metadata', 'name']))
   const providerAuth = parseProviderAuthorization(provider, namespace)
   let providerAuthReceiptId: string | null = null
@@ -1702,7 +1720,6 @@ export const submitJobRun = async (
   )
   if (existingJobRef) return existingJobRef
 
-  const resources = buildJobResources(workload, provider, runtimeConfig)
   const usesNvidiaGpu = requestsNvidiaGpu(resources)
   const effectiveTolerations = usesNvidiaGpu ? ensureNvidiaGpuToleration(tolerations) : tolerations
   const memoryLimit = resources.limits?.memory
@@ -2082,6 +2099,20 @@ export const submitJobRun = async (
       ).filter((entry) => !providerEnvNames.has(entry.name))
     : []
   const ephemeralLimit = resourceQuantityBytes(resources.limits?.['ephemeral-storage'])
+  const cpuLimitCores = resourceQuantityCpuCores(cpuLimit)
+  const cappedThreads = Math.min(cpuLimitCores, 16)
+  const cpuThreadEnv: EnvVar[] =
+    cpuLimitCores > 0
+      ? (
+          [
+            { name: 'OMP_NUM_THREADS', value: String(cappedThreads) },
+            { name: 'OPENBLAS_NUM_THREADS', value: String(cappedThreads) },
+            { name: 'RAYON_NUM_THREADS', value: String(cappedThreads) },
+            { name: 'GOMAXPROCS', value: String(cappedThreads) },
+            { name: 'UV_THREADPOOL_SIZE', value: String(Math.max(4, cappedThreads)) },
+          ] satisfies EnvVar[]
+        ).filter((entry) => !providerEnvNames.has(entry.name))
+      : []
   const otlpEndpoint = process.env.AGENTS_CODEX_RUNNER_OTLP_ENDPOINT?.trim()
   const tracePodEnv: EnvVar[] =
     runnerAdapterType === 'codex-app-server' && usesStandardRunner
@@ -2119,6 +2150,7 @@ export const submitJobRun = async (
     { name: 'AGENT_RUNNER_SPEC_PATH', value: '/workspace/agent-runner.json' },
     ...(usesControllerAuthSecret ? [{ name: 'CODEX_HOME', value: codexHomePath }] : []),
     ...runIdentityEnv,
+    ...cpuThreadEnv,
     ...trajectoryEnv,
     ...(authSecret ? [{ name: 'CODEX_AUTH', value: buildAuthSecretPath(authSecret) }] : []),
     ...cacheEnv.filter((entry) => !providerEnvNames.has(entry.name)),

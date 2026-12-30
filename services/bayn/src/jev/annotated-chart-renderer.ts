@@ -1,5 +1,6 @@
-import { deflateSync, inflateSync } from 'node:zlib'
-import { Result } from 'effect'
+import * as zlib from 'node:zlib'
+import { deflate, deflateSync, inflateSync } from 'node:zlib'
+import { Effect, Result } from 'effect'
 
 import { sha256 } from '../hash'
 import type { VisualBar } from './chart-evidence'
@@ -57,24 +58,38 @@ export const ANNOTATED_CHART_PALETTE: readonly PaletteEntry[] = Object.freeze([
 ])
 
 export type AnnotatedChartDirection = 'LONG' | 'SHORT'
-export type AnnotatedChartSetup = 'SUPPORT_RECOVERY' | 'BASE_BREAKOUT' | 'RESISTANCE_REJECTION'
 
-export interface AnnotatedProposalOverlay {
-  readonly setup: AnnotatedChartSetup
-  readonly direction: AnnotatedChartDirection
-  readonly stopPrice: number
-  readonly targetPrice: number
-  readonly structureStartIndex: number
-  readonly structureEndIndex: number
-  readonly structureLow?: number
-  readonly structureHigh?: number
-  readonly pivotIndex?: number
+export const XENON_FAVORABLE_EXCURSION_DEFAULT_MULTIPLE = 1 as const
+export const XENON_FAVORABLE_EXCURSION_MAX_MULTIPLE = 2.5 as const
+export const XENON_CHART_MIN_STOP_BPS = 15 as const
+export const XENON_CHART_MAX_STOP_BPS = 1_000 as const
+
+export const computeXenonBoundedExcursionPrice = (
+  referencePrice: number,
+  direction: AnnotatedChartDirection,
+  stopBps: number,
+  multiple: number = XENON_FAVORABLE_EXCURSION_DEFAULT_MULTIPLE,
+): number => {
+  const offset = (referencePrice * stopBps * multiple) / 10_000
+  return direction === 'LONG' ? referencePrice + offset : referencePrice - offset
 }
 
-export interface AnnotatedChartOverlay {
+export type AnnotatedChartGeometry = 'v59' | 'v60'
+
+export interface XenonCandidateChartInput {
   readonly referencePrice: number
+  readonly sessionStartIndex?: number
   readonly vwapSeries?: readonly number[]
-  readonly proposal?: AnnotatedProposalOverlay
+  readonly direction: AnnotatedChartDirection
+  readonly stopPrice: number
+  readonly stopBps: number
+  readonly lookbackStartIndex: number
+  readonly lookbackEndIndex: number
+  readonly favorableExcursionPrice?: number
+  readonly geometry?: AnnotatedChartGeometry
+  readonly windowMinutes?: number
+  readonly lookbackStartMinuteBeforeWindowEnd?: number
+  readonly lookbackEndMinuteBeforeWindowEnd?: number
 }
 
 export interface AnnotatedBarProjection {
@@ -142,6 +157,11 @@ const RIGHT_BADGE_RIGHT = 615
 const ARROW_CENTER_X = 626
 const STRIDE = 1 + ANNOTATED_CHART_WIDTH / 2
 
+const nativeCrc32 =
+  'crc32' in zlib && typeof zlib.crc32 === 'function'
+    ? (zlib.crc32 as (data: Uint8Array, value?: number) => number)
+    : undefined
+
 const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, index) => {
   let crc = index
   for (let shift = 0; shift < 8; shift++) crc = (crc & 1) !== 0 ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1
@@ -149,6 +169,7 @@ const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, index) => {
 })
 
 const crc32 = (data: Uint8Array): number => {
+  if (nativeCrc32 !== undefined) return nativeCrc32(data) >>> 0
   let crc = 0xffffffff
   for (let i = 0; i < data.length; i++) {
     const byte = data[i] ?? 0
@@ -198,26 +219,10 @@ const IEND_CHUNK = pngChunk('IEND', Buffer.alloc(0))
  * Falls back to cumulative mean typical price if all bars up to `i` have zero volume.
  * When rendering a trailing chart slice after >window bars into a session, prefer
  * `computeCausalSessionVwapFromHistory(fullSessionBars, visibleBars.length)` and pass
- * the resulting series in `AnnotatedChartOverlay.vwapSeries`.
+ * the resulting series in `XenonCandidateChartInput.vwapSeries`.
  */
-export const computeCausalSessionVwap = (bars: readonly VisualBar[]): readonly number[] => {
-  const vwap: number[] = []
-  let cumulativePv = 0
-  let cumulativeVolume = 0
-  let cumulativeTypical = 0
-  for (let i = 0; i < bars.length; i++) {
-    const bar = bars[i]
-    if (bar === undefined) continue
-    const typical = (bar.high + bar.low + bar.close) / 3
-    cumulativeTypical += typical
-    if (bar.volume > 0) {
-      cumulativePv += typical * bar.volume
-      cumulativeVolume += bar.volume
-    }
-    vwap.push(cumulativeVolume > 0 ? cumulativePv / cumulativeVolume : cumulativeTypical / (i + 1))
-  }
-  return vwap
-}
+export const computeCausalSessionVwap = (bars: readonly VisualBar[]): readonly number[] =>
+  computeCausalSessionVwapFromHistory(bars, bars.length)
 
 /**
  * Computes true cumulative session VWAP from full current-session bar history (starting at session open)
@@ -249,9 +254,57 @@ export const computeCausalSessionVwapFromHistory = (
 
 const clampY = (y: number, top: number, bottom: number): number => Math.max(top, Math.min(bottom, y))
 
+const v60TimeAxis = (firstMinute: number, windowMinutes?: number) => {
+  const plotWidth = PLOT.right - PLOT.left
+  const windowStartSlot = Math.max(firstMinute, windowMinutes ?? firstMinute)
+  const timeRange = Math.max(1, windowStartSlot - 1)
+  const bodyWidth = Math.max(1, Math.min(5, Math.floor(plotWidth / timeRange / 3)))
+  const xPad = bodyWidth + 2
+  const xLeft = PLOT.left + xPad
+  const xRight = PLOT.right - xPad
+  const usableWidth = Math.max(1, xRight - xLeft)
+  const minuteX = (minuteBeforeWindowEnd: number): number =>
+    windowStartSlot === 1
+      ? xLeft + Math.round(usableWidth / 2)
+      : xLeft + Math.round(((windowStartSlot - minuteBeforeWindowEnd) / timeRange) * usableWidth)
+  return { bodyWidth, minuteX }
+}
+
+const clipSegmentToYRange = (
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  yMin: number,
+  yMax: number,
+): { readonly x0: number; readonly y0: number; readonly x1: number; readonly y1: number } | null => {
+  if ((y0 < yMin && y1 < yMin) || (y0 > yMax && y1 > yMax)) return null
+  if (y0 === y1) {
+    const cy = clampY(Math.round(y0), yMin, yMax)
+    return { x0: Math.round(x0), y0: cy, x1: Math.round(x1), y1: cy }
+  }
+  const dy = y1 - y0
+  let t0 = 0
+  let t1 = 1
+  if (dy > 0) {
+    t0 = Math.max(t0, (yMin - y0) / dy)
+    t1 = Math.min(t1, (yMax - y0) / dy)
+  } else {
+    t0 = Math.max(t0, (yMax - y0) / dy)
+    t1 = Math.min(t1, (yMin - y0) / dy)
+  }
+  if (t0 > t1) return null
+  return {
+    x0: Math.round(x0 + t0 * (x1 - x0)),
+    y0: clampY(Math.round(y0 + t0 * dy), yMin, yMax),
+    x1: Math.round(x0 + t1 * (x1 - x0)),
+    y1: clampY(Math.round(y0 + t1 * dy), yMin, yMax),
+  }
+}
+
 export const computeAnnotatedChartProjection = (
   bars: readonly VisualBar[],
-  overlay?: AnnotatedChartOverlay,
+  input?: XenonCandidateChartInput,
 ): AnnotatedChartProjection => {
   const first = bars[0]
   const last = bars.at(-1)
@@ -274,16 +327,33 @@ export const computeAnnotatedChartProjection = (
     if (price > rawMax) rawMax = price
   }
 
-  if (overlay !== undefined) {
-    includePrice(overlay.referencePrice)
-    if (overlay.vwapSeries !== undefined) {
-      for (let i = 0; i < overlay.vwapSeries.length; i++) includePrice(overlay.vwapSeries[i])
-    }
-    if (overlay.proposal !== undefined) {
-      includePrice(overlay.proposal.stopPrice)
-      includePrice(overlay.proposal.targetPrice)
-      includePrice(overlay.proposal.structureLow)
-      includePrice(overlay.proposal.structureHigh)
+  const xenonTarget =
+    input !== undefined
+      ? (input.favorableExcursionPrice ??
+        computeXenonBoundedExcursionPrice(input.referencePrice, input.direction, input.stopBps))
+      : undefined
+
+  const isV60 = input?.geometry === 'v60'
+  if (input !== undefined) {
+    includePrice(input.referencePrice)
+    includePrice(input.stopPrice)
+    includePrice(xenonTarget)
+    if (input.vwapSeries !== undefined) {
+      if (isV60) {
+        const tradeMin = rawMin
+        const tradeMax = rawMax
+        const tradeSpan = Math.max(tradeMax - tradeMin, input.referencePrice * 0.002)
+        const vwapFloor = tradeMin - tradeSpan * 0.35
+        const vwapCeil = tradeMax + tradeSpan * 0.35
+        for (let i = input.sessionStartIndex ?? 0; i < input.vwapSeries.length; i++) {
+          const val = input.vwapSeries[i]
+          if (val !== undefined && Number.isFinite(val) && val > 0 && val >= vwapFloor && val <= vwapCeil) {
+            includePrice(val)
+          }
+        }
+      } else {
+        for (let i = input.sessionStartIndex ?? 0; i < input.vwapSeries.length; i++) includePrice(input.vwapSeries[i])
+      }
     }
   }
 
@@ -298,18 +368,22 @@ export const computeAnnotatedChartProjection = (
   const priceY = (price: number): number =>
     clampY(PLOT.top + Math.round(((maxPrice - price) / spanPrice) * plotHeight), PLOT.top, PLOT.bottom)
 
+  const v60Axis = isV60 ? v60TimeAxis(first.minuteBeforeWindowEnd, input.windowMinutes) : null
   const timeRange = Math.max(1, first.minuteBeforeWindowEnd - last.minuteBeforeWindowEnd)
   const effectiveSlots = Math.max(timeRange, Math.max(1, bars.length - 1))
-  const bodyWidth = Math.max(1, Math.min(5, Math.floor(plotWidth / effectiveSlots / 3)))
+  const bodyWidth =
+    v60Axis !== null ? v60Axis.bodyWidth : Math.max(1, Math.min(5, Math.floor(plotWidth / effectiveSlots / 3)))
 
   const projectedBars: AnnotatedBarProjection[] = []
   for (let index = 0; index < bars.length; index++) {
     const bar = bars[index]
     if (bar === undefined) continue
     const x =
-      bars.length === 1
-        ? PLOT.left + Math.round(plotWidth / 2)
-        : PLOT.left + Math.round(((first.minuteBeforeWindowEnd - bar.minuteBeforeWindowEnd) / timeRange) * plotWidth)
+      v60Axis !== null
+        ? v60Axis.minuteX(bar.minuteBeforeWindowEnd)
+        : bars.length === 1
+          ? PLOT.left + Math.round(plotWidth / 2)
+          : PLOT.left + Math.round(((first.minuteBeforeWindowEnd - bar.minuteBeforeWindowEnd) / timeRange) * plotWidth)
     const openY = priceY(bar.open)
     const closeY = priceY(bar.close)
     projectedBars.push({
@@ -332,9 +406,9 @@ export const computeAnnotatedChartProjection = (
     maxPrice,
     priceY,
     bars: projectedBars,
-    referencePriceY: overlay !== undefined ? priceY(overlay.referencePrice) : null,
-    stopPriceY: overlay?.proposal !== undefined ? priceY(overlay.proposal.stopPrice) : null,
-    targetPriceY: overlay?.proposal !== undefined ? priceY(overlay.proposal.targetPrice) : null,
+    referencePriceY: input !== undefined ? priceY(input.referencePrice) : null,
+    stopPriceY: input !== undefined ? priceY(input.stopPrice) : null,
+    targetPriceY: xenonTarget !== undefined ? priceY(xenonTarget) : null,
   }
 }
 
@@ -350,28 +424,35 @@ const createIndexedCanvas = () => {
   }
 
   const fillRect = (left: number, top: number, right: number, bottom: number, color: PaletteIndexValue) => {
-    const x0 = Math.max(0, Math.min(left, right))
-    const x1 = Math.min(ANNOTATED_CHART_WIDTH - 1, Math.max(left, right))
-    const y0 = Math.max(0, Math.min(top, bottom))
-    const y1 = Math.min(ANNOTATED_CHART_HEIGHT - 1, Math.max(top, bottom))
+    const x0 = Math.max(0, left <= right ? left : right)
+    const x1 = Math.min(ANNOTATED_CHART_WIDTH - 1, left <= right ? right : left)
+    const y0 = Math.max(0, top <= bottom ? top : bottom)
+    const y1 = Math.min(ANNOTATED_CHART_HEIGHT - 1, top <= bottom ? bottom : top)
     if (x0 > x1 || y0 > y1) return
-    const pairByte = (color << 4) | (color & 0x0f)
+    const highMask = color << 4
+    const lowMask = color & 0x0f
+    const pairByte = highMask | lowMask
+    const oddStart = (x0 & 1) === 1
+    const oddEnd = (x1 & 1) === 0
+    const fastStart = oddStart ? x0 + 1 : x0
+    const fastEnd = oddEnd ? x1 - 1 : x1
+    const hasFast = fastStart <= fastEnd
+    const fastStartByte = 1 + (fastStart >> 1)
+    const fastEndByte = 2 + (fastEnd >> 1)
+    const leftEdgeByte = 1 + (x0 >> 1)
+    const rightEdgeByte = 1 + (x1 >> 1)
     for (let y = y0; y <= y1; y++) {
-      const rowBase = y * STRIDE + 1
-      let x = x0
-      if ((x & 1) === 1) {
-        const off = rowBase + (x >> 1)
-        raw[off] = ((raw[off] ?? 0) & 0xf0) | (color & 0x0f)
-        x += 1
+      const rowBase = y * STRIDE
+      if (oddStart) {
+        const off = rowBase + leftEdgeByte
+        raw[off] = (raw[off]! & 0xf0) | lowMask
       }
-      const fastEnd = x1 - ((x1 & 1) === 0 ? 1 : 0)
-      if (x <= fastEnd) {
-        raw.fill(pairByte, rowBase + (x >> 1), rowBase + (fastEnd >> 1) + 1)
-        x = fastEnd + 1
+      if (hasFast) {
+        raw.fill(pairByte, rowBase + fastStartByte, rowBase + fastEndByte)
       }
-      if (x <= x1) {
-        const off = rowBase + (x >> 1)
-        raw[off] = ((raw[off] ?? 0) & 0x0f) | (color << 4)
+      if (oddEnd) {
+        const off = rowBase + rightEdgeByte
+        raw[off] = (raw[off]! & 0x0f) | highMask
       }
     }
   }
@@ -421,20 +502,10 @@ const createIndexedCanvas = () => {
     }
   }
 
-  const drawDiamond = (
-    cx: number,
-    cy: number,
-    radius: number,
-    color: PaletteIndexValue,
-    outline?: PaletteIndexValue,
-  ) => {
+  const drawDiamond = (cx: number, cy: number, radius: number, color: PaletteIndexValue) => {
     for (let dy = -radius; dy <= radius; dy++) {
       const span = radius - Math.abs(dy)
       fillRect(cx - span, cy + dy, cx + span, cy + dy, color)
-      if (outline !== undefined) {
-        setPixel(cx - span, cy + dy, outline)
-        setPixel(cx + span, cy + dy, outline)
-      }
     }
   }
 
@@ -477,8 +548,207 @@ const createIndexedCanvas = () => {
 const renderProjectedPng = (
   bars: readonly VisualBar[],
   projection: AnnotatedChartProjection,
-  overlay?: AnnotatedChartOverlay,
+  input?: XenonCandidateChartInput,
 ): Buffer => {
+  const raw = renderProjectedScanlines(bars, projection, input)
+  const compressed = deflateSync(raw, { level: 6 })
+  return packIndexedPng(compressed)
+}
+
+const packIndexedPng = (compressed: Buffer): Buffer =>
+  Buffer.concat([PNG_SIGNATURE, IHDR_CHUNK, PLTE_CHUNK, pngChunk('IDAT', compressed), IEND_CHUNK])
+
+const deflateAsync = (raw: Buffer): Promise<Buffer> =>
+  new Promise((resolve, reject) => {
+    deflate(raw, { level: 6 }, (error, buffer) => {
+      if (error !== null) reject(error)
+      else resolve(buffer)
+    })
+  })
+
+const renderProjectedScanlinesV60 = (
+  bars: readonly VisualBar[],
+  projection: AnnotatedChartProjection,
+  input: XenonCandidateChartInput,
+): Buffer => {
+  const canvas = createIndexedCanvas()
+  const { bodyWidth, minPrice, maxPrice } = projection
+  const plotHeight = PLOT.bottom - PLOT.top
+  const spanPrice = maxPrice - minPrice
+  const rawPriceY = (price: number): number => PLOT.top + ((maxPrice - price) / spanPrice) * plotHeight
+  const sessionStart = input.sessionStartIndex ?? 0
+  const dividerX =
+    sessionStart > 0 ? Math.round((projection.bars[sessionStart - 1]!.x + projection.bars[sessionStart]!.x) / 2) : null
+
+  // 1. Shaded causal lookback band (clamped right of prior-day divider, clock-aligned when minutes are provided)
+  const first = bars[0]!
+  const { minuteX } = v60TimeAxis(first.minuteBeforeWindowEnd, input.windowMinutes)
+  const xA =
+    input.lookbackStartMinuteBeforeWindowEnd !== undefined
+      ? minuteX(input.lookbackStartMinuteBeforeWindowEnd)
+      : projection.bars[input.lookbackStartIndex]?.x
+  const xB =
+    input.lookbackEndMinuteBeforeWindowEnd !== undefined
+      ? minuteX(input.lookbackEndMinuteBeforeWindowEnd)
+      : projection.bars[input.lookbackEndIndex]?.x
+  if (xA !== undefined && xB !== undefined) {
+    const rawSpanLeft = Math.max(PLOT.left, Math.min(xA, xB) - bodyWidth - 2)
+    const spanLeft = dividerX !== null ? Math.max(rawSpanLeft, dividerX + 2) : rawSpanLeft
+    const spanRight = Math.min(PLOT.right, Math.max(xA, xB) + bodyWidth + 2)
+    if (spanLeft <= spanRight) {
+      canvas.fillRect(spanLeft, PLOT.top, spanRight, PLOT.bottom, PaletteIndex.StructFill)
+      canvas.fillRect(spanLeft, PLOT.top, spanLeft, PLOT.bottom, PaletteIndex.StructEdge)
+      canvas.fillRect(spanRight, PLOT.top, spanRight, PLOT.bottom, PaletteIndex.StructEdge)
+    }
+  }
+
+  // 2. Subtle 25%/50%/75% horizontal plot reference lines (drawn over StructFill for continuity)
+  for (const frac of [0.25, 0.5, 0.75]) {
+    const gy = PLOT.top + Math.round(plotHeight * frac)
+    canvas.drawHorizontalDashed(PLOT.left, PLOT.right, gy, 1, 2, 4, PaletteIndex.GridLight)
+  }
+
+  // 3. Horizontal pane divider and reference/stop/target lines behind candles + prior-day divider
+  canvas.fillRect(PLOT.left, DIVIDER_Y, ANNOTATED_CHART_WIDTH - 8, DIVIDER_Y, PaletteIndex.Divider)
+  if (projection.referencePriceY !== null) {
+    const refY = clampY(projection.referencePriceY, PLOT.top, PLOT.bottom - 1)
+    canvas.drawHorizontalDashed(PLOT.left, PLOT.right, refY, 2, 6, 4, PaletteIndex.RefBlue)
+    canvas.fillRect(RIGHT_BADGE_LEFT, refY - 1, RIGHT_BADGE_RIGHT, refY + 2, PaletteIndex.RefBlue)
+  }
+  if (projection.stopPriceY !== null) {
+    const stopY = clampY(projection.stopPriceY, PLOT.top, PLOT.bottom - 1)
+    canvas.drawHorizontalDashed(PLOT.left, PLOT.right, stopY, 2, 8, 4, PaletteIndex.StopCrimson)
+    canvas.fillRect(RIGHT_BADGE_LEFT, stopY - 2, RIGHT_BADGE_RIGHT, stopY + 3, PaletteIndex.StopCrimson)
+  }
+  if (projection.targetPriceY !== null) {
+    const targetY = clampY(projection.targetPriceY, PLOT.top, PLOT.bottom - 1)
+    canvas.drawHorizontalDashed(PLOT.left, PLOT.right, targetY, 2, 5, 3, PaletteIndex.TargetEmerald)
+    canvas.drawDiamond(RIGHT_BADGE_LEFT + 3, targetY, 3, PaletteIndex.TargetEmerald)
+  }
+  if (dividerX !== null) {
+    canvas.fillRect(dividerX - 1, PLOT.top, dividerX, VOLUME_PLOT.bottom, PaletteIndex.Divider)
+  }
+
+  // 5. Intraday causal VWAP (clipped to plot bounds, never bridged across multi-minute gaps)
+  const vwapSeries = input.vwapSeries?.slice(sessionStart) ?? computeCausalSessionVwap(bars.slice(sessionStart))
+  const vwapConnected = new Uint8Array(bars.length)
+  for (let i = sessionStart + 1; i < projection.bars.length; i++) {
+    const prevRaw = bars[i - 1]
+    const currRaw = bars[i]
+    if (prevRaw === undefined || currRaw === undefined) continue
+    if (prevRaw.minuteBeforeWindowEnd - currRaw.minuteBeforeWindowEnd !== 1) continue
+    const prevBar = projection.bars[i - 1]
+    const currBar = projection.bars[i]
+    const prevVwap = vwapSeries[i - sessionStart - 1]
+    const currVwap = vwapSeries[i - sessionStart]
+    if (
+      prevBar === undefined ||
+      currBar === undefined ||
+      prevVwap === undefined ||
+      currVwap === undefined ||
+      !Number.isFinite(prevVwap) ||
+      !Number.isFinite(currVwap)
+    ) {
+      continue
+    }
+    vwapConnected[i - 1] = 1
+    vwapConnected[i] = 1
+    const clipped = clipSegmentToYRange(
+      prevBar.x,
+      rawPriceY(prevVwap),
+      currBar.x,
+      rawPriceY(currVwap),
+      PLOT.top,
+      PLOT.bottom - 1,
+    )
+    if (clipped !== null) {
+      canvas.drawLine(clipped.x0, clipped.y0, clipped.x1, clipped.y1, PaletteIndex.VwapAmber, 2)
+    }
+  }
+  for (let i = sessionStart; i < projection.bars.length; i++) {
+    if (vwapConnected[i] === 1) continue
+    const proj = projection.bars[i]
+    const vwap = vwapSeries[i - sessionStart]
+    if (proj === undefined || vwap === undefined || !Number.isFinite(vwap)) continue
+    const vy = rawPriceY(vwap)
+    if (vy < PLOT.top || vy > PLOT.bottom - 1) continue
+    const y = clampY(Math.round(vy), PLOT.top, PLOT.bottom - 1)
+    canvas.fillRect(proj.x - bodyWidth, y, proj.x + bodyWidth, y + 1, PaletteIndex.VwapAmber)
+  }
+
+  // 6. Candles + Winsorized volume histogram (aligned to exact bar.x, drawn on top of dashed lines)
+  let volumeMax = 0
+  const positiveVolumes: number[] = []
+  for (let i = 0; i < bars.length; i++) {
+    const vol = bars[i]?.volume ?? 0
+    if (vol > volumeMax) volumeMax = vol
+    if (vol > 0) positiveVolumes.push(vol)
+  }
+  let volumeScaleMax = volumeMax
+  if (positiveVolumes.length >= 6) {
+    positiveVolumes.sort((a, b) => a - b)
+    const p95 = positiveVolumes[Math.floor(0.95 * (positiveVolumes.length - 1))]!
+    volumeScaleMax = Math.min(volumeMax, p95 * 2)
+  }
+  const volumeSpan = VOLUME_PLOT.bottom - VOLUME_PLOT.top
+
+  for (let i = 0; i < projection.bars.length; i++) {
+    const bar = bars[i]
+    const proj = projection.bars[i]
+    if (bar === undefined || proj === undefined) continue
+    const color = bar.close > bar.open ? PaletteIndex.Up : bar.close < bar.open ? PaletteIndex.Down : PaletteIndex.Ink
+    if (bar.high === bar.low) {
+      canvas.fillRect(proj.x - bodyWidth, proj.bodyTop, proj.x + bodyWidth, proj.bodyTop, PaletteIndex.Ink)
+    } else {
+      canvas.fillRect(proj.x, proj.highY, proj.x, proj.lowY, PaletteIndex.Ink)
+      const bodyBottom = proj.bodyBottom === proj.bodyTop ? Math.min(PLOT.bottom, proj.bodyTop + 1) : proj.bodyBottom
+      canvas.fillRect(proj.x - bodyWidth, proj.bodyTop, proj.x + bodyWidth, bodyBottom, color)
+    }
+    if (volumeScaleMax > 0 && bar.volume > 0) {
+      const clipped = bar.volume > volumeScaleMax
+      const barHeight = Math.max(1, Math.round(Math.min(1, bar.volume / volumeScaleMax) * volumeSpan))
+      canvas.fillRect(proj.x - bodyWidth, VOLUME_PLOT.bottom - barHeight, proj.x + bodyWidth, VOLUME_PLOT.bottom, color)
+      if (clipped) {
+        canvas.fillRect(
+          proj.x - bodyWidth,
+          VOLUME_PLOT.top,
+          proj.x + bodyWidth,
+          VOLUME_PLOT.top + 1,
+          PaletteIndex.AccentDark,
+        )
+      }
+    }
+  }
+
+  // 7. Last completed bar vertical alignment tick on the pane divider
+  const lastProj = projection.bars.at(-1)
+  if (lastProj !== undefined) {
+    canvas.fillRect(lastProj.x - 1, DIVIDER_Y - 1, lastProj.x + 1, DIVIDER_Y + 1, PaletteIndex.AccentDark)
+  }
+
+  // 8. Directional arrow/cue
+  if (projection.referencePriceY !== null && projection.targetPriceY !== null) {
+    const arrowColor = input.direction === 'LONG' ? PaletteIndex.LongArrow : PaletteIndex.ShortArrow
+    canvas.drawDirectionalArrow(
+      ARROW_CENTER_X,
+      projection.referencePriceY,
+      projection.targetPriceY,
+      input.direction,
+      arrowColor,
+    )
+  }
+
+  return canvas.raw
+}
+
+const renderProjectedScanlines = (
+  bars: readonly VisualBar[],
+  projection: AnnotatedChartProjection,
+  input?: XenonCandidateChartInput,
+): Buffer => {
+  if (input?.geometry === 'v60') {
+    return renderProjectedScanlinesV60(bars, projection, input)
+  }
   const canvas = createIndexedCanvas()
   const { bodyWidth, priceY } = projection
 
@@ -489,38 +759,31 @@ const renderProjectedPng = (
     canvas.drawHorizontalDashed(PLOT.left, PLOT.right, gy, 1, 2, 4, PaletteIndex.GridLight)
   }
 
-  // 2. Shaded structure span background (behind candles for maximum readability)
-  const proposal = overlay?.proposal
-  if (proposal !== undefined) {
-    const startBar = projection.bars[proposal.structureStartIndex]
-    const endBar = projection.bars[proposal.structureEndIndex]
+  // 2. Shaded causal lookback span background (behind candles for maximum readability)
+  if (input !== undefined) {
+    const startBar = projection.bars[input.lookbackStartIndex]
+    const endBar = projection.bars[input.lookbackEndIndex]
     if (startBar !== undefined && endBar !== undefined) {
       const spanLeft = Math.max(PLOT.left, Math.min(startBar.x, endBar.x) - bodyWidth - 2)
       const spanRight = Math.min(PLOT.right, Math.max(startBar.x, endBar.x) + bodyWidth + 2)
       canvas.fillRect(spanLeft, PLOT.top, spanRight, PLOT.bottom, PaletteIndex.StructFill)
       canvas.fillRect(spanLeft, PLOT.top, spanLeft, PLOT.bottom, PaletteIndex.StructEdge)
       canvas.fillRect(spanRight, PLOT.top, spanRight, PLOT.bottom, PaletteIndex.StructEdge)
-
-      if (proposal.setup === 'BASE_BREAKOUT') {
-        const lowVal = proposal.structureLow
-        const highVal = proposal.structureHigh
-        if (lowVal !== undefined && highVal !== undefined) {
-          const lowY = priceY(lowVal)
-          const highY = priceY(highVal)
-          canvas.fillRect(spanLeft, highY, spanRight, Math.min(PLOT.bottom, highY + 1), PaletteIndex.StructEdge)
-          canvas.fillRect(spanLeft, Math.max(PLOT.top, lowY - 1), spanRight, lowY, PaletteIndex.StructEdge)
-        }
-      }
     }
   }
 
   // 3. Intraday causal VWAP polyline (2px solid amber)
-  const vwapSeries = overlay?.vwapSeries ?? computeCausalSessionVwap(bars)
-  for (let i = 1; i < projection.bars.length; i++) {
+  const sessionStart = input?.sessionStartIndex ?? 0
+  if (sessionStart > 0) {
+    const x = Math.round((projection.bars[sessionStart - 1]!.x + projection.bars[sessionStart]!.x) / 2)
+    canvas.fillRect(x - 1, PLOT.top, x, VOLUME_PLOT.bottom, PaletteIndex.Divider)
+  }
+  const vwapSeries = input?.vwapSeries?.slice(sessionStart) ?? computeCausalSessionVwap(bars.slice(sessionStart))
+  for (let i = sessionStart + 1; i < projection.bars.length; i++) {
     const prevBar = projection.bars[i - 1]
     const currBar = projection.bars[i]
-    const prevVwap = vwapSeries[i - 1]
-    const currVwap = vwapSeries[i]
+    const prevVwap = vwapSeries[i - sessionStart - 1]
+    const currVwap = vwapSeries[i - sessionStart]
     if (
       prevBar === undefined ||
       currBar === undefined ||
@@ -580,58 +843,105 @@ const renderProjectedPng = (
     canvas.drawDiamond(RIGHT_BADGE_LEFT + 3, targetY, 3, PaletteIndex.TargetEmerald)
   }
 
-  // 8. Pivot marker & directional arrow/cue
-  if (proposal !== undefined) {
-    const pivotIdx = proposal.pivotIndex ?? proposal.structureEndIndex
-    const pivotBar = projection.bars[pivotIdx]
-    if (pivotBar !== undefined) {
-      if (proposal.setup === 'SUPPORT_RECOVERY') {
-        const markerY = clampY(pivotBar.lowY + 6, PLOT.top + 4, PLOT.bottom - 4)
-        canvas.drawDiamond(pivotBar.x, markerY, 4, PaletteIndex.PivotRing, PaletteIndex.AccentDark)
-      } else if (proposal.setup === 'RESISTANCE_REJECTION') {
-        const markerY = clampY(pivotBar.highY - 6, PLOT.top + 4, PLOT.bottom - 4)
-        canvas.drawDiamond(pivotBar.x, markerY, 4, PaletteIndex.PivotRing, PaletteIndex.AccentDark)
-      } else {
-        const startBar = projection.bars[proposal.structureStartIndex]
-        const endBar = projection.bars[proposal.structureEndIndex]
-        if (startBar !== undefined && endBar !== undefined) {
-          const topY = proposal.structureHigh !== undefined ? priceY(proposal.structureHigh) : pivotBar.highY
-          canvas.drawDiamond(startBar.x, clampY(topY - 4, PLOT.top + 3, PLOT.bottom - 3), 3, PaletteIndex.PivotRing)
-          canvas.drawDiamond(endBar.x, clampY(topY - 4, PLOT.top + 3, PLOT.bottom - 3), 3, PaletteIndex.PivotRing)
-        }
-      }
-    }
-
-    if (projection.referencePriceY !== null && projection.targetPriceY !== null) {
-      const arrowColor = proposal.direction === 'LONG' ? PaletteIndex.LongArrow : PaletteIndex.ShortArrow
-      canvas.drawDirectionalArrow(
-        ARROW_CENTER_X,
-        projection.referencePriceY,
-        projection.targetPriceY,
-        proposal.direction,
-        arrowColor,
-      )
-    }
+  // 8. Directional arrow/cue
+  if (input !== undefined && projection.referencePriceY !== null && projection.targetPriceY !== null) {
+    const arrowColor = input.direction === 'LONG' ? PaletteIndex.LongArrow : PaletteIndex.ShortArrow
+    canvas.drawDirectionalArrow(
+      ARROW_CENTER_X,
+      projection.referencePriceY,
+      projection.targetPriceY,
+      input.direction,
+      arrowColor,
+    )
   }
 
-  const compressed = deflateSync(canvas.raw, { level: 6 })
-  return Buffer.concat([PNG_SIGNATURE, IHDR_CHUNK, PLTE_CHUNK, pngChunk('IDAT', compressed), IEND_CHUNK])
+  return canvas.raw
 }
 
-/**
- * Pure deterministic 4-bit indexed PNG renderer (colorType 3, 16-color PLTE, 640x384).
- */
-export const renderAnnotatedChartPng = (bars: readonly VisualBar[], overlay?: AnnotatedChartOverlay): Buffer => {
-  const projection = computeAnnotatedChartProjection(bars, overlay)
-  return renderProjectedPng(bars, projection, overlay)
+interface CachedXenonChart {
+  readonly png: Buffer
+  readonly pngHash: string
+  readonly dataBase64: string
+  readonly bytes: number
+}
+
+const XENON_CHART_CACHE_MAX_ENTRIES = 256
+const XENON_CHART_CACHE_MAX_BYTES = 8 * 1024 * 1024
+const xenonChartCache = new Map<string, CachedXenonChart>()
+let xenonChartCacheBytes = 0
+
+const getCachedXenonChart = (key: string): CachedXenonChart | undefined => {
+  const entry = xenonChartCache.get(key)
+  if (entry === undefined) return undefined
+  xenonChartCache.delete(key)
+  xenonChartCache.set(key, entry)
+  return entry
+}
+
+const setCachedXenonChart = (key: string, png: Buffer, pngHash: string, dataBase64: string): void => {
+  const existing = xenonChartCache.get(key)
+  if (existing !== undefined) {
+    xenonChartCacheBytes -= existing.bytes
+    xenonChartCache.delete(key)
+  }
+  const bytes = png.byteLength + 2 * (key.length + pngHash.length + dataBase64.length)
+  if (bytes > XENON_CHART_CACHE_MAX_BYTES) return
+  while (
+    xenonChartCache.size >= XENON_CHART_CACHE_MAX_ENTRIES ||
+    xenonChartCacheBytes + bytes > XENON_CHART_CACHE_MAX_BYTES
+  ) {
+    const oldest = xenonChartCache.entries().next().value
+    if (oldest === undefined) break
+    xenonChartCache.delete(oldest[0])
+    xenonChartCacheBytes -= oldest[1].bytes
+  }
+  xenonChartCache.set(key, { png, pngHash, dataBase64, bytes })
+  xenonChartCacheBytes += bytes
+}
+
+const xenonChartCacheKey = (
+  bars: readonly VisualBar[],
+  input: XenonCandidateChartInput,
+  favorableExcursionPrice: number,
+): string => {
+  const barTuple: number[] = []
+  for (let i = 0; i < bars.length; i++) {
+    const bar = bars[i]!
+    barTuple.push(bar.minuteBeforeWindowEnd, bar.open, bar.high, bar.low, bar.close, bar.volume)
+  }
+  return sha256(
+    JSON.stringify([
+      barTuple,
+      input.referencePrice,
+      input.sessionStartIndex ?? 0,
+      input.vwapSeries ?? null,
+      input.direction,
+      input.stopPrice,
+      input.stopBps,
+      input.lookbackStartIndex,
+      input.lookbackEndIndex,
+      favorableExcursionPrice,
+      ...(input.geometry === 'v60'
+        ? [
+            input.geometry,
+            input.windowMinutes ?? null,
+            input.lookbackStartMinuteBeforeWindowEnd ?? null,
+            input.lookbackEndMinuteBeforeWindowEnd ?? null,
+          ]
+        : []),
+    ]),
+  )
 }
 
 const isPositiveFinite = (value: number): boolean => Number.isFinite(value) && value > 0
 
-export const renderAnnotatedChart = (
+const validateXenonCandidateChart = (
   bars: readonly VisualBar[],
-  overlay?: AnnotatedChartOverlay,
-): Result.Result<RenderedAnnotatedChart, JevContractError> => {
+  input: XenonCandidateChartInput,
+): Result.Result<number, JevContractError> => {
+  if (input.geometry !== undefined && input.geometry !== 'v59' && input.geometry !== 'v60') {
+    return Result.fail(new JevContractError({ message: 'Annotated chart geometry must be v59 or v60' }))
+  }
   if (bars.length === 0 || bars.length > 120) {
     return Result.fail(new JevContractError({ message: 'Annotated chart requires between 1 and 120 completed bars' }))
   }
@@ -659,59 +969,189 @@ export const renderAnnotatedChart = (
     }
     previousMinute = bar.minuteBeforeWindowEnd
   }
-  if (overlay !== undefined) {
-    if (!isPositiveFinite(overlay.referencePrice)) {
-      return Result.fail(new JevContractError({ message: 'Annotated chart referencePrice must be positive finite' }))
+  if (
+    input.windowMinutes !== undefined &&
+    (!Number.isInteger(input.windowMinutes) ||
+      input.windowMinutes < bars[0]!.minuteBeforeWindowEnd ||
+      input.windowMinutes > 120)
+  ) {
+    return Result.fail(new JevContractError({ message: 'Annotated chart windowMinutes is out of bounds' }))
+  }
+  const hasStartMin = input.lookbackStartMinuteBeforeWindowEnd !== undefined
+  const hasEndMin = input.lookbackEndMinuteBeforeWindowEnd !== undefined
+  if (hasStartMin !== hasEndMin) {
+    return Result.fail(
+      new JevContractError({ message: 'Annotated chart lookback minute bounds must both be provided' }),
+    )
+  }
+  if (hasStartMin && hasEndMin) {
+    const effectiveWindow = input.windowMinutes ?? bars[0]!.minuteBeforeWindowEnd
+    const startMin = input.lookbackStartMinuteBeforeWindowEnd!
+    const endMin = input.lookbackEndMinuteBeforeWindowEnd!
+    if (
+      !Number.isInteger(startMin) ||
+      !Number.isInteger(endMin) ||
+      endMin < 1 ||
+      startMin < endMin ||
+      startMin > effectiveWindow
+    ) {
+      return Result.fail(new JevContractError({ message: 'Annotated chart lookback minute bounds are invalid' }))
     }
-    if (overlay.vwapSeries !== undefined) {
-      if (overlay.vwapSeries.length !== bars.length) {
-        return Result.fail(
-          new JevContractError({ message: 'Annotated chart vwapSeries length must match bars length' }),
-        )
-      }
-      for (let i = 0; i < overlay.vwapSeries.length; i++) {
-        const val = overlay.vwapSeries[i]
-        if (val === undefined || !isPositiveFinite(val)) {
-          return Result.fail(
-            new JevContractError({ message: 'Annotated chart vwapSeries entries must be positive finite' }),
-          )
-        }
-      }
+    const sessionStart = input.sessionStartIndex ?? 0
+    if (
+      Number.isInteger(sessionStart) &&
+      sessionStart > 0 &&
+      sessionStart < bars.length &&
+      startMin > bars[sessionStart]!.minuteBeforeWindowEnd
+    ) {
+      return Result.fail(
+        new JevContractError({ message: 'Annotated chart lookback cannot extend before sessionStartIndex' }),
+      )
     }
-    if (overlay.proposal !== undefined) {
-      const p = overlay.proposal
-      if (
-        !isPositiveFinite(p.stopPrice) ||
-        !isPositiveFinite(p.targetPrice) ||
-        !Number.isInteger(p.structureStartIndex) ||
-        !Number.isInteger(p.structureEndIndex) ||
-        p.structureStartIndex < 0 ||
-        p.structureEndIndex < p.structureStartIndex ||
-        p.structureEndIndex >= bars.length ||
-        (p.pivotIndex !== undefined &&
-          (!Number.isInteger(p.pivotIndex) || p.pivotIndex < 0 || p.pivotIndex >= bars.length))
-      ) {
-        return Result.fail(new JevContractError({ message: 'Annotated chart proposal overlay is invalid' }))
-      }
-      if (p.direction === 'LONG' && !(p.stopPrice < overlay.referencePrice && overlay.referencePrice < p.targetPrice)) {
-        return Result.fail(new JevContractError({ message: 'LONG annotated chart requires stop < reference < target' }))
-      }
-      if (
-        p.direction === 'SHORT' &&
-        !(p.targetPrice < overlay.referencePrice && overlay.referencePrice < p.stopPrice)
-      ) {
+  }
+  if (!isPositiveFinite(input.referencePrice)) {
+    return Result.fail(new JevContractError({ message: 'Annotated chart referencePrice must be positive finite' }))
+  }
+  if (input.vwapSeries !== undefined) {
+    if (input.vwapSeries.length !== bars.length) {
+      return Result.fail(new JevContractError({ message: 'Annotated chart vwapSeries length must match bars length' }))
+    }
+    for (let i = 0; i < input.vwapSeries.length; i++) {
+      const val = input.vwapSeries[i]
+      if (val === undefined || !isPositiveFinite(val)) {
         return Result.fail(
-          new JevContractError({ message: 'SHORT annotated chart requires target < reference < stop' }),
+          new JevContractError({ message: 'Annotated chart vwapSeries entries must be positive finite' }),
         )
       }
     }
   }
+  if (
+    !isPositiveFinite(input.stopPrice) ||
+    !Number.isFinite(input.stopBps) ||
+    input.stopBps < XENON_CHART_MIN_STOP_BPS ||
+    input.stopBps > XENON_CHART_MAX_STOP_BPS ||
+    !Number.isInteger(input.lookbackStartIndex) ||
+    !Number.isInteger(input.lookbackEndIndex) ||
+    (input.sessionStartIndex !== undefined &&
+      (!Number.isInteger(input.sessionStartIndex) || input.sessionStartIndex < 0)) ||
+    input.lookbackStartIndex < (input.sessionStartIndex ?? 0) ||
+    input.lookbackEndIndex < input.lookbackStartIndex ||
+    input.lookbackEndIndex >= bars.length
+  ) {
+    return Result.fail(new JevContractError({ message: 'Annotated chart XENON_CANDIDATE overlay is invalid' }))
+  }
+  const favorableExcursionPrice =
+    input.favorableExcursionPrice ??
+    computeXenonBoundedExcursionPrice(input.referencePrice, input.direction, input.stopBps)
+  if (!isPositiveFinite(favorableExcursionPrice)) {
+    return Result.fail(
+      new JevContractError({ message: 'XENON_CANDIDATE favorableExcursionPrice must be positive finite' }),
+    )
+  }
+  if (
+    input.direction === 'LONG' &&
+    !(input.stopPrice < input.referencePrice && input.referencePrice < favorableExcursionPrice)
+  ) {
+    return Result.fail(
+      new JevContractError({ message: 'LONG XENON_CANDIDATE chart requires stop < reference < excursion' }),
+    )
+  }
+  if (
+    input.direction === 'SHORT' &&
+    !(favorableExcursionPrice < input.referencePrice && input.referencePrice < input.stopPrice)
+  ) {
+    return Result.fail(
+      new JevContractError({ message: 'SHORT XENON_CANDIDATE chart requires excursion < reference < stop' }),
+    )
+  }
+  const maxExcursionFraction = (input.stopBps * XENON_FAVORABLE_EXCURSION_MAX_MULTIPLE) / 10_000 + 1e-9
+  const actualExcursionFraction = Math.abs(favorableExcursionPrice - input.referencePrice) / input.referencePrice
+  if (actualExcursionFraction > maxExcursionFraction) {
+    return Result.fail(
+      new JevContractError({
+        message:
+          'XENON_CANDIDATE favorableExcursionPrice exceeds bounded excursion limit (never pass 15% safety TP ceiling)',
+      }),
+    )
+  }
 
-  const projection = computeAnnotatedChartProjection(bars, overlay)
-  const png = renderProjectedPng(bars, projection, overlay)
+  return Result.succeed(favorableExcursionPrice)
+}
+
+/**
+ * Concurrently renders and caches 4-bit indexed PNGs for a batch of valid Xenon charts using
+ * libuv's async zlib threadpool. Output bytes are bit-for-bit identical to `deflateSync`.
+ * Invalid entries are skipped so callers continue to enforce fail-closed validation.
+ */
+export const prewarmXenonCandidateChartBatch = (
+  entries: readonly { readonly bars: readonly VisualBar[]; readonly input: XenonCandidateChartInput }[],
+): Effect.Effect<void> => {
+  const uniqueMissing = new Map<
+    string,
+    {
+      readonly bars: readonly VisualBar[]
+      readonly input: XenonCandidateChartInput
+      readonly projection: AnnotatedChartProjection
+    }
+  >()
+  for (const entry of entries) {
+    const validated = validateXenonCandidateChart(entry.bars, entry.input)
+    if (Result.isFailure(validated)) continue
+    const key = xenonChartCacheKey(entry.bars, entry.input, validated.success)
+    if (getCachedXenonChart(key) !== undefined || uniqueMissing.has(key)) continue
+    const projection = computeAnnotatedChartProjection(entry.bars, entry.input)
+    uniqueMissing.set(key, { bars: entry.bars, input: entry.input, projection })
+  }
+  if (uniqueMissing.size === 0) return Effect.void
+  const pending = [...uniqueMissing.entries()]
+  return Effect.tryPromise({
+    try: () =>
+      Promise.all(
+        pending.map(async ([key, { bars, input, projection }]) => {
+          const raw = renderProjectedScanlines(bars, projection, input)
+          const compressed = await deflateAsync(raw)
+          const png = packIndexedPng(compressed)
+          setCachedXenonChart(key, png, sha256(png), png.toString('base64'))
+        }),
+      ).then(() => undefined),
+    catch: () => undefined,
+  }).pipe(Effect.ignore)
+}
+
+/**
+ * Pure deterministic 4-bit indexed PNG renderer (colorType 3, 16-color PLTE, 640x384)
+ * for `XENON_CANDIDATE` charts with bounded favorable excursion reference.
+ */
+export const renderXenonCandidateChart = (
+  bars: readonly VisualBar[],
+  input: XenonCandidateChartInput,
+): Result.Result<RenderedAnnotatedChart, JevContractError> => {
+  const validated = validateXenonCandidateChart(bars, input)
+  if (Result.isFailure(validated)) return Result.fail(validated.failure)
+  const key = xenonChartCacheKey(bars, input, validated.success)
+  const projection = computeAnnotatedChartProjection(bars, input)
+  const cached = getCachedXenonChart(key)
+  if (cached !== undefined) {
+    return Result.succeed({
+      png: Buffer.from(cached.png),
+      pngHash: cached.pngHash,
+      byteLength: cached.png.byteLength,
+      width: ANNOTATED_CHART_WIDTH,
+      height: ANNOTATED_CHART_HEIGHT,
+      bitDepth: ANNOTATED_CHART_BIT_DEPTH,
+      colorType: ANNOTATED_CHART_COLOR_TYPE,
+      paletteSize: 16,
+      projection,
+      dataBase64: cached.dataBase64,
+    })
+  }
+  const png = renderProjectedPng(bars, projection, input)
+  const pngHash = sha256(png)
+  const dataBase64 = png.toString('base64')
+  setCachedXenonChart(key, png, pngHash, dataBase64)
   return Result.succeed({
-    png,
-    pngHash: sha256(png),
+    png: Buffer.from(png),
+    pngHash,
     byteLength: png.byteLength,
     width: ANNOTATED_CHART_WIDTH,
     height: ANNOTATED_CHART_HEIGHT,
@@ -719,7 +1159,7 @@ export const renderAnnotatedChart = (
     colorType: ANNOTATED_CHART_COLOR_TYPE,
     paletteSize: 16,
     projection,
-    dataBase64: png.toString('base64'),
+    dataBase64,
   })
 }
 

@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs'
 import { gunzipSync } from 'node:zlib'
 import { Result } from 'effect'
 
+import { renderSparseChart } from './sparse-chart.test-support'
+import { checkPinnedChartPngRuntime } from './chart-runtime'
 import v39 from './fixtures/retained-v39/index.json'
 import { canonicalHashV1Result, canonicalJsonV1Result, sha256 } from '../hash'
 import {
@@ -24,6 +26,8 @@ const runtime = {
   zlib: process.versions['zlib'],
   sharedZlib: process.config.variables['node_shared_zlib'],
 }
+const charts = checkPinnedChartPngRuntime()
+if (Result.isFailure(charts)) throw charts.failure
 const goldens = [
   {
     bytes: 1_523_926,
@@ -140,4 +144,13 @@ for (const [index, path] of paths.entries()) {
     true,
   )
 }
-process.stdout.write(JSON.stringify({ status: 'VERIFIED', caseCount: goldens.length, runtime }))
+process.stdout.write(
+  JSON.stringify({
+    status: 'VERIFIED',
+    caseCount: goldens.length,
+    xenonPngSha256: charts.success.xenon.pngSha256,
+    xenonBytes: charts.success.xenon.bytes,
+    v60XenonPngSha256: renderSparseChart().pngHash,
+    runtime,
+  }),
+)

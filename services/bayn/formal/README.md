@@ -682,7 +682,7 @@ historical receipt replay. These proofs do not authenticate provider receipts; t
   ask-quoted ceiling liabilities (`signedMarkedValue`), BUY exit legs, and `EquityShortBracket`/`EquityShortOco` /
   `EquityShortStopLimit` tags while explicitly forbidding short crypto positions (`short_crypto_cannot_be_marked`).
 - **Anytime-valid sequential statistics and FDR control** (`Bayn/SequentialConfidence.lean`, `BaynProbability.lean`,
-  `src/system-assessment/sequential-confidence.ts`, `conformance/sequential-confidence.test.ts`):
+  `src/stats/sequential-confidence.ts`, `conformance/sequential-confidence.test.ts`):
   Proves conservative directed floor/ceil return quantization (`directed_quantization_sandwiches_exact`), integer-floor
   supermartingale preservation (`step_e_value_conservative`, `discretized_e_process_dominated_by_continuous`), single-step
   betting supermartingales (`betting_wealth_step_condExp_le`), Ville's anytime-valid inequality (`ville_anytime_valid_type_i_bound`),
@@ -703,7 +703,7 @@ historical receipt replay. These proofs do not authenticate provider receipts; t
   (`noise_area_short_alpaca_quantized_collar_bounds`, `noise_area_long_alpaca_quantized_collar_bounds` — explicitly
   recording that production inward tick rounding strictly enforces `maxCollarBps` while permitting `< 1` actual limit
   tick underrun below `minCollarBps`, e.g., `49.0244 bps` on the `$103.49 / $1 ATR` fill) / budget conservation,
-  `macro-etf-core` deadband and SHY residual carry, and `protection-close-basis` signed exposure reduction without sign flip.
+  `protection-close-basis` signed exposure reduction without sign flip.
 - **Two-tier water-filling meta-allocator** (`Bayn/MetaAllocator.lean`, `src/compounding/meta-allocator.ts`,
   `conformance/compounding.test.ts`):
   Proves global capital conservation (`meta_allocation_conserves_capital`), portfolio-wide aggregate experiment budgeting

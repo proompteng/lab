@@ -15,7 +15,7 @@ import type { ExecutionPersistence, ExecutionStoreError, ExecutionStoreRuntimeCo
 import { executionStoreError, runExecutionOperation } from './errors'
 import { makeObserveAuthorityInterpreter } from './observe-authority'
 import { makeCapitalGrantInterpreter } from './capital-grant'
-import { decodeAuthorityRestriction } from './rows'
+import { decodeAuthorityRestriction } from '../../execution/store-rows'
 import { makeValuationInterpreter } from './valuation'
 
 const fenceAuthorityMutation = <A>(

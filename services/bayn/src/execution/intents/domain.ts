@@ -383,7 +383,11 @@ export interface IntentStoreService {
     observedAt: string,
     exitTarget: JevExitTarget | undefined,
     reanchor?: boolean,
-    retry?: { readonly requestedAt: string; readonly read: ReadResult<BrokerOrder> },
+    retry?: {
+      readonly requestedAt: string
+      readonly startedAt?: string
+      readonly read: ReadResult<BrokerOrder>
+    },
   ) => Effect.Effect<ProtectionCancelAdmission, IntentStoreError | WriterFenceError>
   readonly recordProtectionCancelAccepted: (
     command: NativeProtectionCancelCommand,

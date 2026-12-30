@@ -60,6 +60,7 @@ import { intradayMomentumExecutionModel } from '../../strategy/intraday-momentum
 import { defaultJevProtocolDocument } from '../../jev/protocol'
 import { BlockedCycleIntentStore } from './blocked-cycle'
 import { BlockedCycleIntentStoreLive } from './blocked-cycle-postgres'
+import { resetPublicSchema } from '../../testing/postgres-schema.test-support'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -1882,8 +1883,7 @@ const makeExpiryRuntime = () =>
 // These tables retain only the columns those adapters read; the preceding suite validates the migrated schema.
 const seedUntouchedExpiry = Effect.gen(function* () {
   const sql = yield* PgClient.PgClient
-  yield* sql`DROP SCHEMA public CASCADE`
-  yield* sql`CREATE SCHEMA public`
+  yield* resetPublicSchema(sql)
   yield* sql`CREATE TABLE autonomous_cycles (
     cycle_id text PRIMARY KEY, state text, decision_hash text, submission_cutoff_at timestamptz, terminal_at timestamptz
   )`

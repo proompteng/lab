@@ -19,19 +19,25 @@ import { numberToMicros } from '../strategy/execution-model/fixed-point'
 import { MICROS } from '../strategy/execution-model/model'
 import { accountTradingDate } from '../time'
 import { Data, Result, Schema } from 'effect'
+import { AssetClass, OrderClass, TradeActivityType } from '../broker/alpaca/model'
 import {
-  AssetClass,
-  OrderClass,
-  OrderSide,
-  OrderStatus,
-  OrderType,
-  TimeInForce,
-  TradeActivityType,
-} from '../broker/alpaca/model'
+  AlpacaExecutionOrderTypeWireSchema,
+  AlpacaExecutionTimeInForceWireSchema,
+  AlpacaOrderSideWireSchema,
+  AlpacaOrderStatusWireSchema,
+  AlpacaReplayOrderStatusWireSchema,
+  alpacaOrderSideToContract,
+  alpacaOrderStatusToContract,
+  alpacaOrderTypeToContract,
+  alpacaTimeInForceToContract,
+  contractOrderStatusToAlpaca,
+  type AlpacaOrderSideWire,
+} from '../broker/alpaca/wire-adapters'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import {
   OrderSide as DomainSide,
+  OrderStatus as DomainOrderStatus,
   OrderType as DomainOrderType,
   TimeInForce as DomainTimeInForce,
 } from '../execution/contracts'
@@ -79,16 +85,7 @@ const OrderFields = {
   filledQuantityAtoms: UnsignedMicrosSchema,
   filledAveragePriceMicros: Schema.optionalKey(PositiveMicrosSchema),
   orderClass: Schema.Literals([OrderClass.Simple, OrderClass.Bracket, OrderClass.OneCancelsOther]),
-  status: Schema.Literals([
-    OrderStatus.New,
-    OrderStatus.Held,
-    OrderStatus.Replaced,
-    OrderStatus.PartiallyFilled,
-    OrderStatus.Filled,
-    OrderStatus.Canceled,
-    OrderStatus.Expired,
-    OrderStatus.Rejected,
-  ]),
+  status: AlpacaReplayOrderStatusWireSchema,
   extendedHours: Schema.Boolean,
   observedAt: UtcInstantSchema,
   parentBrokerOrderId: Schema.optionalKey(StrictNonEmptyStringSchema),
@@ -98,9 +95,9 @@ const OrderFields = {
 }
 const OrderSchema = Schema.Struct({
   ...OrderFields,
-  side: Schema.Enum(OrderSide),
-  orderType: Schema.Literals([OrderType.Limit, OrderType.StopLimit]),
-  timeInForce: Schema.Literals([TimeInForce.Day, TimeInForce.ImmediateOrCancel, TimeInForce.GoodUntilCanceled]),
+  side: AlpacaOrderSideWireSchema,
+  orderType: AlpacaExecutionOrderTypeWireSchema,
+  timeInForce: AlpacaExecutionTimeInForceWireSchema,
   limitPriceMicros: PositiveMicrosSchema,
   stopPriceMicros: Schema.optionalKey(PositiveMicrosSchema),
 })
@@ -108,7 +105,7 @@ const EconomicFillSchema = Schema.Struct({
   inventorySide: Schema.optionalKey(Schema.Literal('SHORT')),
   executionIndex: NonNegativeIntegerSchema,
   symbol: InstrumentSymbolSchema,
-  side: Schema.Enum(OrderSide),
+  side: AlpacaOrderSideWireSchema,
   observedAt: UtcInstantSchema,
   quantityAtoms: PositiveMicrosSchema,
   priceMicros: PositiveMicrosSchema,
@@ -163,12 +160,12 @@ export const ReplayBrokerCheckpointSchema = Schema.Struct({
         leavesQuantityAtoms: UnsignedMicrosSchema,
         priceAtoms: PositiveMicrosSchema,
         quantityAtoms: PositiveMicrosSchema,
-        side: Schema.Enum(OrderSide),
+        side: AlpacaOrderSideWireSchema,
         symbol: InstrumentSymbolSchema,
         transactionTime: UtcInstantSchema,
         brokerOrderId: StrictNonEmptyStringSchema,
         type: Schema.Enum(TradeActivityType),
-        orderStatus: Schema.Enum(OrderStatus),
+        orderStatus: AlpacaOrderStatusWireSchema,
       }),
     ),
     fees: Schema.Array(ObservedFeeActivitySchema),
@@ -220,7 +217,7 @@ export const replayBrokerQuoteProtocol = (
 
 export const executeReplayQuote = (
   config: Pick<ReplayBrokerEvidenceConfig, 'assets' | 'assumptions' | 'fractionalTrading' | 'protocol'>,
-  side: OrderSide,
+  side: AlpacaOrderSideWire,
   quantity: string,
   limit: string,
   quote: {
@@ -233,8 +230,9 @@ export const executeReplayQuote = (
   consumedLiquidityMicros = 0n,
 ) =>
   Result.gen(function* () {
+    const domainSide = alpacaOrderSideToContract(side)
     const displayedQuantityAtoms = yield* quantityFromNumber(
-      side === OrderSide.Buy ? quote.askSize : quote.bidSize,
+      domainSide === DomainSide.Buy ? quote.askSize : quote.bidSize,
     ).pipe(Result.mapError((cause) => new ReplayCheckpointFailure({ message: 'invalid displayed quantity', cause })))
     const budgetMicros = (displayedQuantityAtoms * BigInt(config.assumptions.availableLiquidityPpm)) / MICROS
     const remainingMicros = budgetMicros > consumedLiquidityMicros ? budgetMicros - consumedLiquidityMicros : 0n
@@ -258,13 +256,16 @@ export const executeReplayQuote = (
         ...instrumentQuantityTerms(instrument, metadata.fractionable && config.fractionalTrading),
       },
       quote: {
-        priceMicros: yield* numberToMicros(side === OrderSide.Buy ? quote.askPrice : quote.bidPrice, 'quote.price'),
+        priceMicros: yield* numberToMicros(
+          domainSide === DomainSide.Buy ? quote.askPrice : quote.bidPrice,
+          'quote.price',
+        ),
         displayedQuantityAtoms: remainingMicros,
       },
       executionModel: config.protocol.executionModel,
       assumptions: { ...config.assumptions, availableLiquidityPpm: 1_000_000 },
       order: {
-        side: side === OrderSide.Buy ? DomainSide.Buy : DomainSide.Sell,
+        side: domainSide,
         quantityAtoms: BigInt(quantity),
         limitPriceMicros: BigInt(limit),
       },
@@ -288,12 +289,14 @@ export const replayBrokerConfigurationHash = (config: ReplayBrokerEvidenceConfig
 
 export const replayQuantityAtFill = (state: ReplayBrokerState, order: ReplayOrder, index: number): bigint => {
   const parent = state.orders.find((entry) => entry.order.brokerOrderId === order.parentBrokerOrderId)?.order
-  if (parent === undefined || order.orderType !== OrderType.StopLimit) return BigInt(order.quantityAtoms)
+  if (parent === undefined || alpacaOrderTypeToContract(order.orderType) !== DomainOrderType.StopLimit)
+    return BigInt(order.quantityAtoms)
   const profitId = isOcoProtection(parent.nativeProtection)
     ? parent.brokerOrderId
     : state.orders.find(
         (entry) =>
-          entry.order.parentBrokerOrderId === parent.brokerOrderId && entry.order.orderType === OrderType.Limit,
+          entry.order.parentBrokerOrderId === parent.brokerOrderId &&
+          alpacaOrderTypeToContract(entry.order.orderType) === DomainOrderType.Limit,
       )?.order.brokerOrderId
   const disposed = state.ledger.fills
     .slice(0, index)
@@ -350,16 +353,20 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
         BigInt(order.filledQuantityAtoms) > BigInt(order.quantityAtoms)
       )
         return yield* fail('Broker checkpoint order identity, time or quantity is invalid')
+      const orderSide = alpacaOrderSideToContract(order.side)
+      const orderType = alpacaOrderTypeToContract(order.orderType)
+      const orderTif = alpacaTimeInForceToContract(order.timeInForce)
+      const orderStatus = alpacaOrderStatusToContract(order.status)
       const common = {
         clientOrderId: order.clientOrderId,
         symbol: order.symbol,
-        side: order.side === OrderSide.Buy ? DomainSide.Buy : DomainSide.Sell,
+        side: orderSide,
         quantityAtoms: order.quantityAtoms,
       }
       const parent = state.orders.find((entry) => entry.order.brokerOrderId === order.parentBrokerOrderId)
       const root = parent?.order ?? order
       const terms = root.nativeProtection
-      const superseded = order.status === OrderStatus.Replaced
+      const superseded = orderStatus === DomainOrderStatus.Replaced
       if (
         superseded !== (order.replacedBy !== undefined) ||
         superseded !== (order.replacedAt !== undefined) ||
@@ -367,7 +374,7 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
         ((superseded || be30 !== undefined) &&
           (config.protocol.stopReplacement !== 'BE30' ||
             parent === undefined ||
-            order.orderType !== OrderType.StopLimit ||
+            orderType !== DomainOrderType.StopLimit ||
             order.assetClass !== AssetClass.UsEquity ||
             order.nativeProtection !== undefined))
       )
@@ -384,7 +391,7 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
         terms !== undefined &&
         order.firstArrivedAt !== undefined &&
         ((isBracketProtection(terms) &&
-          (parent.order.status !== OrderStatus.Filled ||
+          (alpacaOrderStatusToContract(parent.order.status) !== DomainOrderStatus.Filled ||
             parent.order.filledAt === undefined ||
             order.firstArrivedAt < parent.order.filledAt)) ||
           (isOcoProtection(terms) &&
@@ -396,28 +403,28 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
           ? null
           : yield* orderRequestBody({
               ...common,
-              orderType: order.orderType === OrderType.StopLimit ? DomainOrderType.StopLimit : DomainOrderType.Limit,
+              orderType: orderType === DomainOrderType.StopLimit ? DomainOrderType.StopLimit : DomainOrderType.Limit,
               timeInForce:
-                order.timeInForce === TimeInForce.Day
+                orderTif === DomainTimeInForce.Day
                   ? DomainTimeInForce.Day
-                  : order.timeInForce === TimeInForce.GoodUntilCanceled
+                  : orderTif === DomainTimeInForce.GoodUntilCanceled
                     ? DomainTimeInForce.GoodUntilCanceled
                     : DomainTimeInForce.ImmediateOrCancel,
               ...(order.nativeProtection === undefined ? {} : { protection: order.nativeProtection }),
               limitPriceMicros: order.limitPriceMicros,
               notionalLimitMicros: (
                 (BigInt(order.limitPriceMicros) * BigInt(order.quantityAtoms) +
-                  (order.side === OrderSide.Buy ? 999999999n : 0n)) /
+                  (orderSide === DomainSide.Buy ? 999999999n : 0n)) /
                 1000000000n
               ).toString(),
             })
       if (
         (body !== null &&
           (requestHash !== (yield* canonicalHashV1Result(body)) || order.extendedHours !== body.extended_hours)) ||
-        (order.status === OrderStatus.Filled && order.filledQuantityAtoms !== order.quantityAtoms) ||
-        (order.status === OrderStatus.Rejected && order.failedAt === undefined) ||
-        ([OrderStatus.Canceled, OrderStatus.Expired].includes(order.status) &&
-          ((order.status === OrderStatus.Canceled && order.canceledAt === undefined) ||
+        (orderStatus === DomainOrderStatus.Filled && order.filledQuantityAtoms !== order.quantityAtoms) ||
+        (orderStatus === DomainOrderStatus.Rejected && order.failedAt === undefined) ||
+        ([DomainOrderStatus.Canceled, DomainOrderStatus.Expired].includes(orderStatus) &&
+          ((orderStatus === DomainOrderStatus.Canceled && order.canceledAt === undefined) ||
             order.filledQuantityAtoms === order.quantityAtoms)) ||
         [order.updatedAt, order.submittedAt, order.filledAt, order.canceledAt, order.failedAt].some(
           (at) => at !== undefined && (at < order.createdAt || at > decoded.observedAt),
@@ -426,7 +433,13 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
         return yield* fail('Broker checkpoint request or terminal status is inconsistent')
       if (terms !== undefined && !isStopProtection(terms) && parent === undefined) {
         const children = state.orders.filter((entry) => entry.order.parentBrokerOrderId === order.brokerOrderId)
-        if (children.some((entry) => entry.be30 !== undefined || entry.order.status === OrderStatus.Replaced)) {
+        if (
+          children.some(
+            (entry) =>
+              entry.be30 !== undefined ||
+              alpacaOrderStatusToContract(entry.order.status) === DomainOrderStatus.Replaced,
+          )
+        ) {
           yield* verifyReplayReplacement(order, children)
         } else if (
           Result.isFailure(
@@ -443,11 +456,11 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
       const elections = record?.executions.filter((execution) => execution.stopTradeIndex !== undefined) ?? []
       if (
         elections.length !==
-        (tape !== undefined && order.orderType === OrderType.StopLimit && order.stopTriggeredAt !== undefined ? 1 : 0)
+        (tape !== undefined && orderType === DomainOrderType.StopLimit && order.stopTriggeredAt !== undefined ? 1 : 0)
       )
         return yield* fail('Broker checkpoint has unexpected stop-election evidence')
       if (
-        order.orderType === OrderType.StopLimit &&
+        orderType === DomainOrderType.StopLimit &&
         (order.stopPriceMicros === undefined ||
           (order.stopTriggeredAt === undefined && (record?.executions.length ?? 0) > 0) ||
           (order.stopTriggeredAt !== undefined &&
@@ -463,7 +476,7 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
                 if (execution.arrivedAt !== order.stopTriggeredAt || quote === null || stopPrice === undefined)
                   return false
                 if (tape === undefined) {
-                  return order.side === OrderSide.Buy
+                  return orderSide === DomainSide.Buy
                     ? Math.round(quote.askPrice * 1_000_000) >= Number(stopPrice)
                     : Math.round(quote.bidPrice * 1_000_000) <= Number(stopPrice)
                 }
@@ -472,7 +485,7 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
                   tape,
                   index: execution.stopTradeIndex,
                   symbol: order.symbol,
-                  side: order.side,
+                  side: orderSide,
                   stopMicros: stopPrice,
                   atMs: Date.parse(execution.arrivedAt),
                   maximumQuoteAgeMs: config.protocol.maximumQuoteAgeMs,
@@ -486,7 +499,7 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
       )
         return yield* fail('Broker checkpoint stop trigger lacks its executable quote')
       if (
-        ([OrderStatus.New, OrderStatus.PartiallyFilled, OrderStatus.Filled].includes(order.status) ||
+        ([DomainOrderStatus.New, DomainOrderStatus.PartiallyFilled, DomainOrderStatus.Filled].includes(orderStatus) ||
           (record?.executions.length ?? 0) > 0) &&
         order.firstArrivedAt === undefined
       )
@@ -500,7 +513,7 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
       )
         return yield* fail('Broker arrival must precede every order execution and follow routing latency')
       if (
-        order.timeInForce === TimeInForce.ImmediateOrCancel &&
+        orderTif === DomainTimeInForce.ImmediateOrCancel &&
         ((record?.executions.length ?? 0) > 1 ||
           record?.executions.some((execution) => execution.arrivedAt !== order.firstArrivedAt) === true)
       )
@@ -546,9 +559,10 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
         execution.quote === null ||
         order.firstArrivedAt === undefined ||
         fill.observedAt < order.firstArrivedAt ||
-        (order.orderType === OrderType.StopLimit &&
+        (alpacaOrderTypeToContract(order.orderType) === DomainOrderType.StopLimit &&
           (order.stopTriggeredAt === undefined || fill.observedAt < order.stopTriggeredAt)) ||
-        (order.timeInForce === TimeInForce.ImmediateOrCancel && fill.observedAt !== order.firstArrivedAt) ||
+        (alpacaTimeInForceToContract(order.timeInForce) === DomainTimeInForce.ImmediateOrCancel &&
+          fill.observedAt !== order.firstArrivedAt) ||
         fill.clientOrderId !== order.clientOrderId ||
         fill.symbol !== order.symbol ||
         fill.side !== order.side ||
@@ -566,9 +580,11 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
           (BigInt(arrivedAtMs) * 1_000_000n - intradayInstantNanos(execution.quote.eventAt)).toString()
       )
         return yield* fail('Broker checkpoint fill is not bound to its order and quote evaluation')
+      const fillOrderType = alpacaOrderTypeToContract(order.orderType)
+      const fillOrderTif = alpacaTimeInForceToContract(order.timeInForce)
       if (
         instrumentMarket(order.symbol) === MarketKind.Equity &&
-        (order.timeInForce === TimeInForce.Day || order.timeInForce === TimeInForce.ImmediateOrCancel)
+        (fillOrderTif === DomainTimeInForce.Day || fillOrderTif === DomainTimeInForce.ImmediateOrCancel)
       ) {
         const session = calendarSessions.get(accountTradingDate(order.submittedAt))
         const openAt =
@@ -579,7 +595,7 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
           openAt === undefined ||
           closeAt === undefined ||
           arrivedAtMs >= Date.parse(closeAt) ||
-          (order.timeInForce === TimeInForce.ImmediateOrCancel && Date.parse(order.submittedAt) < Date.parse(openAt))
+          (fillOrderTif === DomainTimeInForce.ImmediateOrCancel && Date.parse(order.submittedAt) < Date.parse(openAt))
         )
           return yield* fail('Broker checkpoint equity fill falls outside its active trading session')
       }
@@ -595,14 +611,14 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
       if (tape !== undefined) {
         const authoritativeQuote =
           execution.stopTradeIndex !== undefined
-            ? order.orderType === OrderType.StopLimit &&
+            ? fillOrderType === DomainOrderType.StopLimit &&
               order.stopPriceMicros !== undefined &&
               order.stopTriggeredAt === fill.observedAt
               ? equityStopTradeQuote({
                   tape,
                   index: execution.stopTradeIndex,
                   symbol: fill.symbol,
-                  side: order.side,
+                  side: alpacaOrderSideToContract(order.side),
                   stopMicros: order.stopPriceMicros,
                   atMs: arrivedAtMs,
                   maximumQuoteAgeMs: config.protocol.maximumQuoteAgeMs,
@@ -629,12 +645,12 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
             latestAtArrival.value.sourceOffset === authoritativeQuote.value.sourceOffset &&
             latestAtArrival.availableAtMs === authoritativeQuote.availableAtMs
           const matchesRestingArrival =
-            order.timeInForce !== TimeInForce.ImmediateOrCancel && authoritativeQuote.availableAtMs === arrivedAtMs
+            fillOrderTif !== DomainTimeInForce.ImmediateOrCancel && authoritativeQuote.availableAtMs === arrivedAtMs
           const requiresInitialArrival =
-            order.timeInForce === TimeInForce.ImmediateOrCancel ||
+            fillOrderTif === DomainTimeInForce.ImmediateOrCancel ||
             (order.parentBrokerOrderId === undefined &&
               fill.executionIndex === 1 &&
-              order.orderType !== OrderType.StopLimit)
+              fillOrderType !== DomainOrderType.StopLimit)
           if ((requiresInitialArrival && !matchesInitialArrival) || (!matchesInitialArrival && !matchesRestingArrival))
             return yield* fail('Broker checkpoint fill does not match the point-in-time execution tape quote')
         }
@@ -708,11 +724,13 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
         transactionTime: fill.observedAt,
         brokerOrderId: fill.brokerOrderId,
         type: complete ? TradeActivityType.Fill : TradeActivityType.PartialFill,
-        orderStatus: complete
-          ? OrderStatus.Filled
-          : order.timeInForce !== TimeInForce.ImmediateOrCancel
-            ? OrderStatus.PartiallyFilled
-            : OrderStatus.Canceled,
+        orderStatus: contractOrderStatusToAlpaca(
+          complete
+            ? DomainOrderStatus.Filled
+            : fillOrderTif !== DomainTimeInForce.ImmediateOrCancel
+              ? DomainOrderStatus.PartiallyFilled
+              : DomainOrderStatus.Canceled,
+        ),
       })
       filledOrders.set(fill.brokerOrderId, {
         quantity: totalQuantity,
@@ -731,12 +749,12 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
           (order.filledAt !== fills.lastFillAt ||
             order.filledAveragePriceMicros !==
               ((fills.notional * 1_000_000_000n + fills.quantity / 2n) / fills.quantity).toString())) ||
-        (order.status === OrderStatus.New &&
+        (alpacaOrderStatusToContract(order.status) === DomainOrderStatus.New &&
           (order.filledQuantityAtoms !== '0' ||
             (executions.length === 0 &&
               order.parentBrokerOrderId === undefined &&
-              order.orderType !== OrderType.StopLimit))) ||
-        (order.status === OrderStatus.PartiallyFilled &&
+              alpacaOrderTypeToContract(order.orderType) !== DomainOrderType.StopLimit))) ||
+        (alpacaOrderStatusToContract(order.status) === DomainOrderStatus.PartiallyFilled &&
           (fills === undefined || fills.quantity >= BigInt(order.quantityAtoms))) ||
         executions.some(
           (execution, index) =>

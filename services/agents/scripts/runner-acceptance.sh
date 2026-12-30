@@ -25,6 +25,7 @@ smoke() (
   grep -Fq '## Running pstack in Codex' "$pstack/skills/poteto-mode/SKILL.md"
   test -x "$pstack/skills/poteto-mode/scripts/watch-pr/watch-pr"
   orx --version
+  ps -axo pid=,ppid= > /dev/null
   orx skill orx-lit-review > "$temporary/guide.md"
   grep -q '^name: orx-lit-review$' "$temporary/guide.md"
   ORX_DATA_DIR="$temporary/orx" orx projects --json | jq -e 'length == 0'

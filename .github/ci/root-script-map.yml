@@ -50,6 +50,8 @@ targets:
       - scripts/kube-router/**
       - argocd/applications/kube-router/**
       - argocd/applications/agents/atuin/server.yaml
+      - argocd/applications/aranzal/network-policy.yaml
+      - argocd/applications/aranzal/egress.yaml
       - argocd/applications/buzz/networkpolicy.yaml
       - argocd/applications/glitchtip/auto-ontology-db-networkpolicy.yaml
       - argocd/applications/jangar/auto-ontology-db-networkpolicy.yaml

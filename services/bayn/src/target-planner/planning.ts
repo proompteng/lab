@@ -171,7 +171,7 @@ const selectBuyLiquidityBlock = (
       )
     : undefined
 
-const assembleExecutableTargetPlan = (
+export const assembleExecutableTargetPlan = (
   facts: TargetPlannerFacts,
   targetFacts: readonly PlannedTargetFact[],
 ): OutputMaterial => {
@@ -221,13 +221,18 @@ const assembleExecutableTargetPlan = (
       }
 }
 
+export const preflightTargetPlan = (facts: TargetPlannerFacts): BlockedOutputMaterial | undefined => {
+  const reason = selectTargetPlannerPreflightReason(facts)
+  return reason === undefined
+    ? undefined
+    : blocked(facts.input, facts.inputHash, reason, facts.input.brokerState.account.buyingPowerMicros)
+}
+
 export const computeTargetPlan = (facts: TargetPlannerFacts): Result.Result<OutputMaterial, TargetPlannerFailure> => {
-  const preflightReason = selectTargetPlannerPreflightReason(facts)
-  return preflightReason === undefined
+  const block = preflightTargetPlan(facts)
+  return block === undefined
     ? Result.map(derivePlannedTargetFacts(facts), (targetFacts) => assembleExecutableTargetPlan(facts, targetFacts))
-    : Result.succeed(
-        blocked(facts.input, facts.inputHash, preflightReason, facts.input.brokerState.account.buyingPowerMicros),
-      )
+    : Result.succeed(block)
 }
 
 export const finalizeTargetPlan = (material: OutputMaterial): Result.Result<TargetPlanResult, TargetPlannerFailure> =>

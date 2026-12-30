@@ -3,6 +3,7 @@ import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { Console, Effect, FileSystem, Layer, Logger, Redacted, Schema } from 'effect'
 import { FetchHttpClient } from 'effect/http'
 
+import { envProxyHttpClientLayer } from '@/src/env-proxy-fetch'
 import { applyKnowledge } from '@/tools/ontology/auto-ontology-api'
 import { BaynKnowledge, strictKnowledge } from '@/tools/ontology/auto-ontology-knowledge'
 import { checkAnalysesOffline } from '@/tools/ontology/auto-ontology-postgres'
@@ -34,7 +35,7 @@ export const syncAutoOntology = (args: readonly string[]) =>
 
 if (import.meta.main) {
   const args = process.argv.slice(2)
-  const runtime = Layer.mergeAll(NodeServices.layer, FetchHttpClient.layer, Logger.layer([Logger.consoleJson]))
+  const runtime = Layer.mergeAll(NodeServices.layer, envProxyHttpClientLayer, Logger.layer([Logger.consoleJson]))
   NodeRuntime.runMain(
     args.length === 1 && args[0] === '--help'
       ? Console.log(

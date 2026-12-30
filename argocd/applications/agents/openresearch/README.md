@@ -31,8 +31,8 @@ Use `repo_session_open` with a distinct name per worker to open a fresh branch o
 `proompteng/lab`. Use the returned session ID for edits, tests, Git and GitHub CLI commands.
 The local research project and the remote repository have separate worktrees.
 
-The bridge rereads a projected token for the Shell audience on every request. The existing
-Agents Shell deployment validates the token, running pod UID and live controller chain on
-`/mcp/openresearch` when `AGENTS_SHELL_OPENRESEARCH_ENABLED` is true. The regular `/mcp`
-route still requires its original OAuth authorization for tools. Colab has a different audience.
-Removing the opt-in and rolling out Agents Shell revokes this workload's access.
+All clients connect to the same Agents Shell `/mcp` endpoint. The bridge rereads its projected
+token for each request. The token audience matches the Shell resource URL. Each gateway's
+`MCP_DEPLOYMENT_BINDINGS` maps namespace and service account to the allowed Deployment.
+Kubernetes verifies the token and the gateway checks the live Pod, ReplicaSet and Deployment.
+Remove the binding from the relevant gateway to revoke access. Colab uses its own audience.

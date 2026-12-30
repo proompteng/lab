@@ -4,11 +4,11 @@ This runbook documents the current Rook-Ceph configuration for the Talos-based `
 
 ## Version rollout
 
-The GitOps pins select Rook 1.21.1 and Ceph 21.2.0 Umbrella. The Ceph image is pinned to the
+The GitOps pins select Rook 1.21.4 and Ceph 21.2.0 Umbrella. The Ceph image is pinned to the
 multi-architecture digest in `argocd/applications/rook-ceph/cluster-values.yaml`, shared by the daemons and toolbox.
 Argo applies the operator and CSI resources before the CephCluster at wave 3. Rook then performs its native
-daemon-by-daemon upgrade with the existing health checks. Keep `osd_max_scrubs=3` and the existing CephX generations.
-After reconciliation, verify all daemon versions, six OSDs up/in, available clean PGs, and actual reads and writes
+daemon-by-daemon upgrade with the existing health checks. Keep `osd_max_scrubs=2` and the existing CephX generations.
+After reconciliation, verify all daemon versions, 14 OSDs up/in, available clean PGs, and actual reads and writes
 through the existing RBD, CephFS and RGW clients. A completed version rollout does not prove lower client latency.
 
 Current Kubernetes and Talos access endpoints are tracked in
@@ -55,11 +55,11 @@ Monitor placement:
 1. `/dev/disk/by-id/ata-ST24000NM000C-3WD103_ZXA0LKW9` (HDD)
 1. `/dev/disk/by-id/ata-ST24000NM000C-3WD103_ZXA0HS7E` (HDD)
 
-The 4TB NVMe (`nvme-CT4000P3PSSD8_2402E88D0863`, `/dev/nvme1n1`) is the BlueStore DB/WAL metadata device for the three HDD OSDs on this host.
+The 4TB NVMe (`nvme-CT4000P3PSSD8_2402E88D0863`) is the BlueStore DB/WAL metadata device for the three HDD OSDs on this host.
 
 Talos install disk on `talos-192-168-1-85`:
 
-1. `/dev/nvme0n1` (do not use for Ceph)
+1. Exclude the Talos system disk. Identify it by the live system disk resource and stable device ID.
 
 `turin`:
 
@@ -67,14 +67,122 @@ Talos install disk on `talos-192-168-1-85`:
 1. `/dev/disk/by-id/ata-ST24000NM000C-3WD103_ZXA0MZ1M` (HDD)
 1. `/dev/disk/by-id/ata-ST24000NM000C-3WD103_ZXA0LVM9` (HDD)
 
-The 1TB Kingston NVMe (`nvme-KINGSTON_SNV3S1000G_50026B76878F0B27`, `/dev/nvme2n1`) is the BlueStore DB/WAL metadata device for Turin's three HDD OSDs.
+The 1TB Kingston NVMe (`nvme-KINGSTON_SNV3S1000G_50026B76878F0B27`) is the BlueStore DB/WAL metadata device for Turin's three HDD OSDs.
 
-Talos install and local-only disks on `turin`:
+### SAS SSD inventory and commissioning
 
-1. `/dev/nvme3n1` (Talos install / EPHEMERAL; do not use for Ceph)
-1. `/dev/nvme0n1` and `/dev/nvme1n1` (single-host NVMe; only use for rebuildable local scratch/cache after explicit Talos local storage configuration)
+Each storage host has three 24 TB HDDs and four 3.84 TB HPE `VO003840JWZJK` SAS SSDs. The SSDs keep
+BlueStore data, DB and WAL together on each device. Only the HDD entries specify `metadataDevice`.
+The drive allowlist lives in `argocd/applications/rook-ceph/cluster-values.yaml`. Use stable
+`/dev/disk/by-id/wwn-*` links because Linux names can change between boots. Never select the U.2
+Microns, install disks, local scratch devices or shared HDD DB devices as new OSDs. Turin's two 256 GB
+scratch NVMes are for rebuildable local data only. Keep durable databases, Kafka, registry storage and
+other replicated data off those devices.
 
-Do not place replicated Ceph data, databases, registry canonical storage, Kafka data, or Torghut durable state on the single-host 256GB Turin NVMes. They are acceptable only for rebuildable scratch such as CI work directories, model caches, and temporary download paths pinned to Turin.
+1. Verify the HDD-only rules and healthy clients first. Match each WWN and host to Talos disk inventory,
+   then check size, model, rotational flag, health, holders, partitions and signatures with read-only
+   `lsblk`, `smartctl`, `wipefs -n` and `blkid -p`. Stop on a mismatch or unexpected content.
+1. Only merge the approved allowlist after confirming the intended disks can be initialized. Let Argo CD
+   sync the CephCluster. Rook prepares the devices. Never wipe by `/dev/sdX`.
+1. Before exposing SSD storage, verify all 14 OSDs are up/in, four SSDs per host, each original pool
+   still takes `default~hdd`, and every HDD block and DB mapping matches the preflight inventory.
+
+```bash
+toolbox() { kubectl --context galactic-lan -n rook-ceph exec deploy/rook-ceph-tools -- ceph "$@"; }
+toolbox osd tree
+toolbox osd crush tree --show-shadow
+toolbox osd metadata -f json | jq '.[] | [.id,.hostname,.device_ids,.devices,.bluefs_db_dev_node]'
+toolbox osd crush rule dump -f json | jq '.[] | [.rule_name, (.steps[] | select(.op=="take").item_name)]'
+toolbox osd dump -f json | jq '.pools[] | [.pool_name,.crush_rule,.size]'
+toolbox health detail
+```
+
+If an OSD is missing, inspect the prepare job and device links. Removing a WWN from Git does not undo
+initialization. Do not purge a live OSD. Once a pool is in use, migrate its data and verify `safe-to-destroy`
+before planning an approved removal.
+
+## RBD storage tiers
+
+| PVC storage class | RBD pool      | Placement              |
+| ----------------- | ------------- | ---------------------- |
+| `hdd` (default)   | `replicapool` | Three HDDs per host    |
+| `ssd` (opt-in)    | `ssd`         | Four SAS SSDs per host |
+
+Omit `storageClassName` to use HDD. Set `spec.storageClassName: ssd` on a **new** claim for SSD.
+Both classes use KRBD and place one replica on each host. Two copies give the SSDs a nominal
+15.36 TB before overhead, reserved space and fullness limits. Use `ceph df detail` for current availability.
+
+Existing `rook-ceph-block` claims still use `replicapool`. Keep their class for explicit references and
+expansion. CephFS and RGW stay on HDD. To move a workload later, use an application-consistent copy
+to a separate claim, verify the data and retain the source through cutover. Renaming a bound PVC's
+class does not move its blocks.
+
+Verify new claims after provisioning. Check the PV's `spec.csi.volumeAttributes.pool` and the active
+and intended replicas. Every SSD placement group must have two OSDs from different hosts. Existing
+pool rules should still take `default~hdd`. Verify a disposable RWO claim by writing a checksummed file
+on one host, removing the writer, mounting it on the other host and comparing the checksum. Remove
+the test claim and verify its PV is deleted. Do not remove the pool or any existing claims.
+
+```bash
+kubectl --context galactic-lan -n rook-ceph get storageclass
+kubectl --context galactic-lan -n rook-ceph get cephblockpool replicapool ssd
+toolbox() { kubectl --context galactic-lan -n rook-ceph exec deploy/rook-ceph-tools -- ceph "$@"; }
+toolbox osd crush rule dump ssd
+toolbox osd pool get ssd size
+toolbox osd pool get ssd min_size
+toolbox df detail
+check_replicas() {
+  local pool=$1 class=$2 hosts
+  hosts=$(toolbox osd crush tree --show-shadow -f json | jq -ce --arg suffix "~$class" '
+    [.nodes[] | select(.type == "host" and (.name | endswith($suffix))) | .children]
+    | select(length == 2 and all(.[]; length > 0))') || return 1
+  toolbox pg ls-by-pool "$pool" -f json | jq -e --argjson hosts "$hosts" '
+    def paired:
+      . as $replicas | length == 2 and
+      all($hosts[]; . as $ids | ([$replicas[] | select(. as $o | $ids | index($o))] | length) == 1);
+    .pg_ready and (.pg_stats | length > 0) and
+    all(.pg_stats[]; (.state | startswith("active+")) and (.up | paired) and (.acting | paired))'
+}
+check_replicas replicapool hdd
+check_replicas ssd ssd
+```
+
+### One-time isolation of the original six HDDs
+
+Before admitting another device class, merge the HDD pool declarations and verify `hdd` is the sole default.
+Rook's [device class setting](https://rook.io/docs/rook/v1.21/CRDs/Block-Storage/ceph-block-pool-crd/)
+alone does not rewrite existing rules with `enableCrushUpdates` off. Use Ceph's
+[CRUSH reclassification](https://docs.ceph.com/en/latest/rados/operations/crush-map-edits/) once on the
+original six-OSD map. This keeps bucket IDs for HDD placement, including EC, manager and gateway pools.
+A conventional replacement with new rule or bucket IDs could move existing data.
+
+```bash
+kubectl --context galactic-lan -n rook-ceph get storageclass
+backup=$(mktemp -d "$HOME/galactic-crush.XXXXXXXX")
+devices/galactic/scripts/ceph-isolate-hdd.sh "$backup/check"
+# Only after the check reports identical placement for every PG:
+devices/galactic/scripts/ceph-isolate-hdd.sh "$backup/commit" --commit
+kubectl --context galactic-lan -n rook-ceph exec deploy/rook-ceph-tools -- ceph osd crush rule dump
+kubectl --context galactic-lan -n rook-ceph exec deploy/rook-ceph-tools -- ceph -s
+```
+
+The script verifies a private off-cluster backup, compares every raw, up and acting set offline and checks
+the map version on write. Stop if any original rule takes a root other than `default~hdd`, a PG loses
+availability or any original OSD goes down. Never replay this conversion on a mixed cluster. To roll
+back before adding disks, verify `shasum -a 256 -c SHA256SUMS` in the commit backup directory, confirm the
+only CRUSH change was this conversion and all six original OSDs are still up/in, then feed `before.bin`
+to `ceph osd setcrushmap <current-crush-version> -i -` in the toolbox. After any topology change, a stale
+map can remove live OSDs. Repair the current map instead.
+
+For `cephfs-data-ec` also check `ceph osd erasure-code-profile get cephfs-data-ec_ecprofile`. Rook 1.21.4
+can report `failed to set ec-profile` when the original profile lacks the new class. The profile records
+placement separately from the active rule. On Galactic, after verifying rule 3 took `default~hdd`, we
+backed up the profile and compared the monitor-normalized proposal without overwrite permission.
+The only change was `crush-device-class` from empty to `hdd`. We then committed that placement label and
+verified the complete profile against the proposal. Preserve the original `jerasure` plugin, `reed_sol_van`,
+`k=4`, `m=1`, `w=8`, `osd` failure domain, alignment and stripe width. Changing the codec on a populated pool
+can corrupt data. Require `CephFilesystem`, `CephBlockPool` and `CephObjectStore` to return to `Ready`
+before adding devices.
 
 ## Replication settings (2 storage hosts)
 
@@ -175,7 +283,7 @@ queues and application errors. Record PG IDs with their last scrub/deep-scrub ti
 counts and oldest overdue age. Require advancing scrub counters or completed scrub timestamps before accepting the change; retain overdue age
 for the longer backlog trend.
 For regression, revert the reviewed profile change and restore the exact prior nine custom values from its parent
-commit; verify all six OSDs again without changing the rollout annotation.
+commit; verify all OSDs again without changing the rollout annotation.
 
 Current GitOps target in `argocd/applications/rook-ceph/cluster-values.yaml`:
 
@@ -186,14 +294,16 @@ Current GitOps target in `argocd/applications/rook-ceph/cluster-values.yaml`:
 1. `osd_scrub_chunk_min: "5"` and `osd_scrub_chunk_max: "5"`
 1. `osd_deep_scrub_stride: "4194304"` (4 MiB)
 1. `osd_mclock_max_sequential_bandwidth_hdd: "285212672"` (272MiB/s)
-1. `osd_memory_target: "51539607552"` (48Gi) with pinned RocksDB L0/index/filter blocks
+1. `osd/class:hdd` targets 48 GiB. `osd/class:ssd` targets 8 GiB. Keep `osd_memory_target` out of
+   the unmasked `osd` section. Rook 1.21.4 can fail to assimilate a conflicting unmasked value on Ceph 21.2.
+   Verify both masks with `ceph config dump` and check the effective value on every daemon.
 1. `osd_scrub_auto_repair: "true"` with `osd_scrub_auto_repair_num_errors: "5"`
-1. OSD pod resources: request `1000m` CPU and `48Gi` memory, limit `60Gi`
+1. Each OSD requests one CPU. HDD pods request `48Gi` with a `60Gi` limit. SSD pods request `8Gi` with a `10Gi` limit.
 1. Manager pod resources: request `500m` CPU and `1Gi` memory, limit `8Gi` (pinned to 100GbE hosts)
 1. `rbd_default_map_options: "ms_mode=prefer-crc,read_from_replica=balance"` with `csi.readAffinity.enabled: false`
 1. `rgw_enable_usage_log: "false"` with RGW and MDS pinned to 100GbE hosts (`network.proompteng.ai/100g: "true"`)
 1. `replicapool` inline BlueStore compression (`compression_mode: aggressive`, `compression_algorithm: lz4`)
-1. `rook-ceph-block` `imageFeatures: layering,exclusive-lock,object-map,fast-diff` with weekly staggered CSI-Addons space reclamation (`reclaimspace.csiaddons.openshift.io/schedule: "0 3 * * 0"`)
+1. `hdd`, `ssd` and `rook-ceph-block` `imageFeatures: layering,exclusive-lock,object-map,fast-diff` with weekly staggered CSI-Addons space reclamation (`reclaimspace.csiaddons.openshift.io/schedule: "0 3 * * 0"`)
 
 Do not leave recovery-only overrides in the Ceph config store after backfill is
 done. In particular, remove these if they were set for a maintenance window:
@@ -211,7 +321,7 @@ done. In particular, remove these if they were set for a maintenance window:
 1. boosted recovery scan/chunk settings such as `osd_backfill_scan_min`,
    `osd_backfill_scan_max`, and `osd_recovery_max_chunk`
 
-The committed `osd_max_scrubs=3` target admits concurrent scans on disks serving synchronous database WAL. Compare application latency with scrub progress.
+The committed `osd_max_scrubs=2` target admits concurrent scans on disks serving synchronous database WAL. Compare application latency with scrub progress.
 The built-in profile owns all nine
 `osd_mclock_scheduler_*` settings; do not retain custom overrides in the monitor config store.
 Recovery/backfill concurrency overrides are separate from this profile. Do not restore the old scrub time window.
@@ -230,11 +340,11 @@ Verify live state:
 
 ```bash
 kubectl --context galactic-tailscale -n rook-ceph exec deploy/rook-ceph-tools -c rook-ceph-tools -- ceph -s
-for osd_id in 0 1 2 3 4 5; do
+for osd_id in $(kubectl --context galactic-tailscale -n rook-ceph exec deploy/rook-ceph-tools -- ceph osd ls); do
   printf 'osd.%s\n' "${osd_id}"
   kubectl --context galactic-tailscale -n rook-ceph exec deploy/rook-ceph-tools -c rook-ceph-tools -- \
     ceph config show "osd.${osd_id}" \
-    | rg 'osd_mclock_profile|osd_mclock_scheduler_|osd_scrub_(begin|end)_hour|osd_max_scrubs'
+    | rg 'osd_memory_target|osd_mclock_profile|osd_mclock_scheduler_|osd_scrub_(begin|end)_hour|osd_max_scrubs'
 done
 kubectl --context galactic-tailscale -n rook-ceph get deploy -l app=rook-ceph-osd -o json \
   | jq -r '.items[] | .metadata.name as $n | .spec.template.spec.containers[] | select(.name=="osd") | [$n,.resources.requests.memory,.resources.limits.memory] | @tsv' \
@@ -243,15 +353,15 @@ kubectl --context galactic-tailscale -n rook-ceph get deploy -l app=rook-ceph-os
 
 Expected readback:
 
-1. `6 osds: 6 up, 6 in`.
+1. `14 osds: 14 up, 14 in`.
 1. No degraded, remapped, recovering, backfilling, undersized, or misplaced PGs.
 1. Every OSD uses `high_client_ops`, its built-in shares above, and all-day scrub eligibility.
 1. `osd_mclock_max_sequential_bandwidth_hdd` is `285212672`.
-1. `osd_memory_target` is `51539607552` (48Gi).
+1. `osd_memory_target` is `51539607552` for HDDs and `8589934592` for SSDs.
 1. `osd_scrub_auto_repair` is `true`.
 1. `osd_scrub_auto_repair_num_errors` is `5`.
 1. Any remaining recovery override drift is tracked separately from scrub progress.
-1. Every OSD deployment reports memory request `48Gi` and limit `60Gi`.
+1. Verify each OSD deployment against the memory settings for its device class.
 
 ## Deep-Scrub Progress Monitoring
 
@@ -296,7 +406,7 @@ Keep the committed `osd_max_scrubs=3` target during catch-up. A PG marked
 `scrubbing` may still be waiting for a replica reservation; check `scrub_schedule`
 and each OSD's `dump_scrub_reservations` before counting it as an active scan.
 Use the executable [runtime acceptance checks](galactic-storage-and-workload-recovery.md#scrub-progress-during-recovery)
-to verify both reservation limits on all six OSDs. The operator explicitly retained the three-reservation cap during
+to verify both reservation limits on all OSDs. The operator explicitly retained the three-reservation cap during
 the October 26 alert investigation; latency regression does not authorize lowering it or disabling recovery-time
 scrubs. Diagnose the storage path and compare client latency with scrub progress. A configured chunk size alone does
 not prove application recovery.

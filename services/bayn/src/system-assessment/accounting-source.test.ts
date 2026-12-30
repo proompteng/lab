@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 
 import { prepareAccounting } from '../accounting/domain'
-import { planAccountingReceipt } from '../db/execution-store/decisions'
+import { planAccountingReceipt } from '../execution/store-decisions'
 import { OrderSide } from '../execution/contracts'
 import { testHash } from './fixtures.test-support'
 import { verifyRetainedAccountLedgerPrefix } from './accounting-source'

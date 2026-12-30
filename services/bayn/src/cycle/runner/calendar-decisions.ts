@@ -10,6 +10,7 @@ import { DateTime, Option, Result } from 'effect'
 
 import type { MarketCalendarQuery, MarketCalendarSession } from '../../broker/alpaca/model'
 import { intradayDecisionDelaySeconds, intradayMinimumCompletedHistoryMs } from '../../strategy/intraday-market'
+import { parseUtcMillis } from '../../time'
 import {
   makeCycleDraft,
   makeCycleIdentity,
@@ -212,8 +213,11 @@ export const nextIntradayEntryAttemptOrdinal = (
       : undefined
   if (currentAttempt === undefined || currentAttempt >= 2_147_483_647) return undefined
   if (allowConcurrentActive && cycle.state === CycleState.Active && cycle.bindings.decisionHash !== undefined) {
-    const updatedAt = Date.parse(cycle.updatedAt)
-    return Number.isFinite(updatedAt) && Date.parse(observedAt) >= updatedAt ? currentAttempt + 1 : undefined
+    const updatedAt = parseUtcMillis(cycle.updatedAt)
+    const observedAtMs = parseUtcMillis(observedAt)
+    return updatedAt !== undefined && observedAtMs !== undefined && observedAtMs >= updatedAt
+      ? currentAttempt + 1
+      : undefined
   }
   if (
     (cycle.state !== CycleState.Completed &&
@@ -222,8 +226,9 @@ export const nextIntradayEntryAttemptOrdinal = (
     cycle.terminalAt === undefined
   )
     return undefined
-  const rearmAt = Date.parse(cycle.terminalAt)
-  return Number.isFinite(rearmAt) && Date.parse(observedAt) >= rearmAt ? currentAttempt + 1 : undefined
+  const rearmAt = parseUtcMillis(cycle.terminalAt)
+  const observedAtMs = parseUtcMillis(observedAt)
+  return rearmAt !== undefined && observedAtMs !== undefined && observedAtMs >= rearmAt ? currentAttempt + 1 : undefined
 }
 
 /**
@@ -253,10 +258,16 @@ export const canRearmUnusedCycle = (
     observedAt >= cycle.window.submissionCutoffAt
   const preSubmissionRollover =
     cycle.terminalReason === CycleTerminalReason.ProvenanceMismatch && cycle.terminalAt < cycle.window.submissionOpenAt
+  const terminalAtMs = parseUtcMillis(cycle.terminalAt)
+  const observedAtMs = parseUtcMillis(observedAt)
+  const unusedExpiresAtMs = unusedEntryExpiresAt(cycle)
   const unusedEntryExpired =
     cycle.terminalReason === CycleTerminalReason.UnusedEntryExpired &&
-    Date.parse(cycle.terminalAt) >= unusedEntryExpiresAt(cycle) &&
-    Date.parse(observedAt) >= unusedEntryExpiresAt(cycle)
+    terminalAtMs !== undefined &&
+    observedAtMs !== undefined &&
+    Number.isFinite(unusedExpiresAtMs) &&
+    terminalAtMs >= unusedExpiresAtMs &&
+    observedAtMs >= unusedExpiresAtMs
   if (!expiredContinuousLease && !unusedEntryExpired && !preSubmissionRollover) return false
   const useOriginalWindow =
     expiredContinuousLease ||

@@ -1,3 +1,4 @@
+import { compareCodePoint } from '../../compare'
 // The caller observes a completed checkpoint. Samples on or after its session are never admissible.
 export interface SleeveReturn {
   readonly session: string
@@ -31,7 +32,9 @@ export const dispersionMultiplier = (current: number | null, trailingMedian: num
     : bounded((current / trailingMedian) ** elasticity)
 
 export const trailingSleeveRisk = (history: readonly SleeveReturn[], session: string, sleeveCount: number) => {
-  const prior = history.filter((row) => row.session < session).toSorted((a, b) => a.session.localeCompare(b.session))
+  const prior = history
+    .filter((row) => row.session < session)
+    .toSorted((a, b) => compareCodePoint(a.session, b.session))
   const window = prior.slice(-lookback)
   const complete = window.length === lookback && new Set(window.map((row) => row.session)).size === lookback
   const lanes = Array.from({ length: sleeveCount }, (_, column) => {

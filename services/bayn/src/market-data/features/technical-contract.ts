@@ -1,8 +1,9 @@
 import { Result, Schema } from 'effect'
 import { equityFeatureSegmentStartMs } from '../../equity-hours'
 import { strictParseOptions } from '../../schemas'
+import { newYorkDateFromEpochMillis } from '../../time'
 import type { IntradayBar } from '../intraday/model'
-import { intradayEquityClockSession, intradayInstantNanos } from '../intraday/time'
+import { compareIntradayInstants, intradayEquityClockSession, intradayInstantNanos } from '../intraday/time'
 import {
   MarketFeatureFailure,
   MarketFeatureInputSchema,
@@ -69,12 +70,6 @@ export const technicalFeatureDefinitionMaterial = [
   `cross-host-clock-skew-ms:${marketFeatureClockSkewAllowanceMs}`,
 ]
 const expectedDefinitionHash = marketFeatureHash(technicalFeatureDefinitionMaterial)
-const newYorkDate = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'America/New_York',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-})
 const fail = (reason: MarketFeatureFailure['reason'], message: string, cause?: unknown) =>
   new MarketFeatureFailure({ reason, message, ...(cause === undefined ? {} : { cause }) })
 const horizons: Record<keyof TechnicalMarketFeature['material']['values'], { count: number; recursive: boolean }> = {
@@ -114,7 +109,7 @@ export const decodeTechnicalMarketFeature = (
       material.windowEndMs % 60_000 !== 0 ||
       material.windowEndMs <= material.windowStartMs ||
       material.windowEndMs - material.windowStartMs > 390 * 60_000 ||
-      newYorkDate.format(material.windowStartMs) !== material.sessionDate ||
+      newYorkDateFromEpochMillis(material.windowStartMs) !== material.sessionDate ||
       material.windowStartMs !== equityFeatureSegmentStartMs(material.windowEndMs - 1) ||
       feature.computedAtMs + marketFeatureClockSkewAllowanceMs < material.windowEndMs
     )
@@ -195,13 +190,28 @@ export const decodeTechnicalMarketFeature = (
     return feature
   })
 
-/** Checks the raw decision window against the matching suffix of the full-session producer provenance. */
-export const technicalFeatureMatchesBars = (feature: TechnicalMarketFeature, bars: readonly IntradayBar[]) =>
+/**
+ * Checks the raw decision window against producer provenance.
+ * When `windowStartMs` is provided, every input inside `[windowStartMs, windowEndMs)` must match exactly.
+ */
+export const technicalFeatureMatchesBars = (
+  feature: TechnicalMarketFeature,
+  bars: readonly IntradayBar[],
+  windowStartMs?: number,
+) =>
   Result.gen(function* () {
     const { material } = feature
-    const ordered = bars.toSorted((left, right) => left.eventAt.localeCompare(right.eventAt))
+    const ordered = bars.toSorted((left, right) => compareIntradayInstants(left.eventAt, right.eventAt))
     if (ordered.length === 0 || ordered.length > material.inputs.length) return false
-    const references = material.inputs.slice(-ordered.length)
+    let references: typeof material.inputs
+    if (windowStartMs !== undefined) {
+      if (!Number.isSafeInteger(windowStartMs) || windowStartMs % 60_000 !== 0) return false
+      const windowStartNanos = BigInt(windowStartMs) * 1_000_000n
+      references = material.inputs.filter((input) => BigInt(input.eventTimeNanos) >= windowStartNanos)
+      if (ordered.length !== references.length) return false
+    } else {
+      references = material.inputs.slice(-ordered.length)
+    }
     for (const [index, bar] of ordered.entries()) {
       const reference = references[index]
       if (

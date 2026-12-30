@@ -1,11 +1,14 @@
 import { Be30CommandSchema } from '../execution/be30'
 import { recordedBe30Orders } from '../execution/be30-order-evidence'
+import { RecordedEntryFeatureFlagsSchema } from '../feature-flags/catalog'
 import { JevPositionExitPolicySchema } from './exit-policy'
+import { XenonHistorySchema } from './xenon-history'
 import { Context, Effect, Result, Schema } from 'effect'
 
 import type { OperationalError } from '../errors'
 import { freezeEvidence } from '../immutable-evidence'
-import type { ReconciledBrokerState } from '../simulation-reconciliation/broker-model'
+import { createInternalFlag } from '../internal-brand'
+import type { ReconciledBrokerState } from '../reconciliation/broker-model'
 
 import {
   AccountSnapshotSchema,
@@ -19,9 +22,19 @@ import {
   ReconciliationSchema,
   ReconciliationStatus,
 } from '../execution/contracts'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { actualAlphaProtectionPrices } from '../strategy/intraday-alpha/exit-plan'
-import { Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import {
+  defaultXenonIntradayCorePolicy as xenon,
+  xenonWaveBaseHoldMinutes,
+} from '../strategy/xenon-intraday-core/policy'
+import {
+  Sha256Schema,
+  StrictNonEmptyStringSchema,
+  SymbolSchema,
+  UtcInstantSchema,
+  strictParseOptions,
+} from '../schemas'
 import { JevContractError } from './contract'
 import { SessionStoppedSidesSchema } from './session-stop-cooldown'
 import {
@@ -58,6 +71,9 @@ const Base = Schema.Union([
   Schema.Struct({
     purpose: Schema.Literal(JevPurpose.Entry),
     brokerState: ReconciledStateSchema,
+    protectionActivity: Schema.optionalKey(
+      Schema.Record(StrictNonEmptyStringSchema, Schema.Literals(['WORKING', 'HELD', 'INACTIVE'])),
+    ),
     concurrentDisjointPositions: Schema.optionalKey(Schema.Literal(true)),
     sessionStoppedSides: Schema.optionalKey(SessionStoppedSidesSchema),
   }),
@@ -69,6 +85,9 @@ const Base = Schema.Union([
     brokerState: ReconciledStateSchema,
     entryDecisionHash: Sha256Schema,
     exitPolicy: JevPositionExitPolicySchema,
+    xenonHistory: Schema.optionalKey(XenonHistorySchema),
+    entryFeatureFlags: Schema.optionalKey(RecordedEntryFeatureFlagsSchema),
+    xenonOpeningEntryOnly: Schema.optionalKey(Schema.Literal(true)),
     be30Command: Schema.optionalKey(Be30CommandSchema),
     protectionIntentIds: Schema.Array(Sha256Schema).check(Schema.isUnique()),
     exitRequestedAt: Schema.NullOr(UtcInstantSchema),
@@ -125,6 +144,20 @@ const verifiedStopSuccessor = (context: Extract<typeof Base.Type, { purpose: Jev
   return successor
 }
 
+const validPlanHold = (plan: FundedEntryExitPlan, limit: number) => {
+  const { source, maximumHoldingMinutes } = plan.levels
+  if (isIntradayAlphaExitPlan(plan)) return maximumHoldingMinutes <= limit
+  if ('setup' in source && source.setup === 'XENON_V2D') {
+    return limit === xenon.maximumHoldingMinutes && maximumHoldingMinutes <= xenonWaveBaseHoldMinutes(source.tag)
+  }
+  return maximumHoldingMinutes === limit
+}
+
+export const isTerminalJevOrder = (status: OrderStatus) =>
+  [OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Rejected, OrderStatus.Replaced].includes(
+    status,
+  )
+
 export const JevPortfolioSchema = Base.check(
   Schema.makeFilter((context) => {
     const issues: Schema.FilterIssue[] = []
@@ -138,6 +171,18 @@ export const JevPortfolioSchema = Base.check(
     )
       issues.push({ path: ['brokerState'], issue: 'requires an exact reconciliation of these broker-state bytes' })
     const held = state.positions.filter((position) => BigInt(position.quantityAtoms) !== 0n)
+    if (context.purpose === JevPurpose.Entry && context.protectionActivity !== undefined) {
+      const activity = context.protectionActivity
+      const ambiguous = state.orders.filter(
+        (order) => order.status === OrderStatus.Pending || order.status === OrderStatus.PartiallyFilled,
+      )
+      if (
+        ambiguous.length === 0 ||
+        ambiguous.length !== Object.keys(activity).length ||
+        ambiguous.some((order) => !Object.hasOwn(activity, order.brokerOrderId))
+      )
+        issues.push({ path: ['protectionActivity'], issue: 'requires the exact set of pending or partial order IDs' })
+    }
     const heldBySymbol = new Map(held.map((position) => [position.symbol, BigInt(position.quantityAtoms)] as const))
     const successor = context.purpose === JevPurpose.Manage ? verifiedStopSuccessor(context) : undefined
     if (context.purpose === JevPurpose.Manage && context.be30Command !== undefined && successor === undefined)
@@ -153,16 +198,7 @@ export const JevPortfolioSchema = Base.check(
         planEntries.some(([, plan]) => isIntradayAlphaExitPlan(plan)))
     if (
       state.orders.some((order) => {
-        if (
-          [
-            OrderStatus.Filled,
-            OrderStatus.Canceled,
-            OrderStatus.Expired,
-            OrderStatus.Rejected,
-            OrderStatus.Replaced,
-          ].includes(order.status)
-        )
-          return false
+        if (isTerminalJevOrder(order.status)) return false
         if (order.intentId === undefined) return true
         if (context.purpose === JevPurpose.Entry) {
           return context.concurrentDisjointPositions === true
@@ -272,9 +308,7 @@ export const JevPortfolioSchema = Base.check(
       const heldPosition = ownedHeld.find((pos) => pos.symbol === symbol)
       if (
         plan.levels.symbol !== symbol ||
-        (isIntradayAlphaExitPlan(plan)
-          ? plan.levels.maximumHoldingMinutes > context.exitPolicy.maximumHoldingMinutes
-          : plan.levels.maximumHoldingMinutes !== context.exitPolicy.maximumHoldingMinutes) ||
+        !validPlanHold(plan, context.exitPolicy.maximumHoldingMinutes) ||
         (heldPosition !== undefined && isShortExitPlan(plan) !== BigInt(heldPosition.quantityAtoms) < 0n) ||
         symbolFills.some(
           (fill) =>
@@ -380,9 +414,9 @@ export class JevPositionStore extends Context.Service<JevPositionStore, JevPosit
   '@proompteng/bayn/jev/PositionStore',
 ) {}
 
-const ownedPortfolios = new WeakSet<JevPortfolio>()
+const ownedPortfolioFlag = createInternalFlag('bayn.jev.ownedPortfolio')
 
-export const isOwnedJevPortfolio = (portfolio: JevPortfolio) => ownedPortfolios.has(portfolio)
+export const isOwnedJevPortfolio = (portfolio: JevPortfolio) => ownedPortfolioFlag.has(portfolio)
 
 export const decodeJevPortfolio = (input: unknown) =>
   Schema.decodeUnknownResult(
@@ -391,9 +425,8 @@ export const decodeJevPortfolio = (input: unknown) =>
   )(input).pipe(
     Result.mapError((cause) => new JevContractError({ message: 'Jev position context is invalid', cause })),
     Result.map((portfolio) => {
-      freezeEvidence(portfolio)
-      ownedPortfolios.add(portfolio)
-      return portfolio
+      ownedPortfolioFlag.mark(portfolio)
+      return freezeEvidence(portfolio)
     }),
   )
 

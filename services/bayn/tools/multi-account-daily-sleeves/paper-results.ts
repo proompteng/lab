@@ -1,53 +1,28 @@
 import { Effect } from 'effect'
-import type { AuditSession } from '@/tools/reports/live-profitability/evidence'
+
+import { afterDirectFees } from '@/tools/reports/live-profitability/evidence'
 import {
   analyzeProfitability,
-  paperTouch,
   type ClosedEpisode,
 } from '@/tools/reports/live-profitability/live-profitability-audit-core'
-import { measureReentries } from './reentry'
-import { measurePressure } from './pressure'
-import { measureV51Shadow } from './v51-shadow'
-import { measureV52Shadow } from './v52-shadow'
-import { measureV4Shadow, type V4ShadowSessionReceipt } from './v4-shadow'
 import { buildScorecard, scorecardError } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { readPaperDay } from '@/tools/reports/scorecard/runner'
-import { paperFillQuotes } from './intraday-shadow/quotes'
+
+import type { readGainQuotes } from './gain-quotes'
+import { measurePositionGains } from './position-gains'
 
 export interface DailyReceipts {
   readonly sessionDate: string
-  readonly core?: unknown
-  readonly canary?: unknown
-  readonly v3?: unknown
-  readonly v4Shadow?: V4ShadowSessionReceipt | null
 }
 
-const atMostOne = (value: unknown) => (value === undefined ? [] : [value])
-
-export const compareFills = (session: AuditSession) =>
-  paperFillQuotes(session.fills).pipe(
-    Effect.timeout('90 seconds'),
-    Effect.match({
-      onFailure: (error) => ({
-        status: 'unavailable' as const,
-        reason: error._tag === 'TimeoutError' ? 'timeout' : error.reason,
-      }),
-      onSuccess: (quotes) => {
-        const touch = paperTouch(session, quotes)
-        const status =
-          session.fills.length === 0
-            ? ('empty' as const)
-            : touch.coveredFills === session.fills.length
-              ? ('complete' as const)
-              : ('partial' as const)
-        return { status, ...touch }
-      },
-    }),
-  )
+export interface ScorePaperDayOptions {
+  readonly gainQuotes?: typeof readGainQuotes
+}
 
 export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* (
   receipts: DailyReceipts,
-  { input, executionQuality, daily, overnightCash, clocks, quoteCuts }: Effect.Success<ReturnType<typeof readPaperDay>>,
+  { input, executionQuality, daily, overnightCash, clocks }: Effect.Success<ReturnType<typeof readPaperDay>>,
+  options?: ScorePaperDayOptions,
 ) {
   const session = input.sessions[0]
   if (
@@ -57,65 +32,66 @@ export const scorePaperDay = Effect.fn('daily-sleeves.scorePaperDay')(function* 
     session.date !== daily.date
   )
     return yield* scorecardError('Intraday audit does not match scheduled session', null)
+
   const episodes: ClosedEpisode[] = []
   const audit = analyzeProfitability(input, (episode) => episodes.push(episode))
-  const scorecard = yield* Effect.fromResult(
-    buildScorecard(
-      {
-        intraday: [audit],
-        executionQuality,
-        macroCore: atMostOne(receipts.core),
-        macroCanary: atMostOne(receipts.canary),
-        macroV3: atMostOne(receipts.v3),
-      },
-      daily,
-    ),
+  const analyzedSession = audit.sessions[0]!
+  const scorecard = yield* Effect.fromResult(buildScorecard({ intraday: [audit], executionQuality }, daily))
+  const scored = scorecard.sessions.find((row) => row.date === session.date)
+  if (scored?.trading === undefined) return yield* scorecardError('Missing scheduled session economics', null)
+
+  const { date, asOf, metrics, evidence, positions, bySleeve, extraCostSensitivity, alerts } = analyzedSession
+  const flatToFlat =
+    evidence.eodEvidence &&
+    positions.every(
+      (row) => row.openingQuantity === '0' && row.lastLedgerQuantity === '0' && row.lastBrokerQuantity === '0',
+    )
+  const positionGains = yield* measurePositionGains(
+    daily.strategyProtocol,
+    session,
+    analyzedSession,
+    episodes,
+    flatToFlat,
+    options?.gainQuotes,
+    clocks,
   )
 
-  // Price the separate comparison only after the official scorecard is final.
-  const { date, asOf, metrics, evidence, positions, bySleeve, extraCostSensitivity, alerts } = audit.sessions[0]!
   const intraday = {
     date,
     asOf,
     overnightCash,
-    flatToFlat:
-      evidence.eodEvidence &&
-      positions.every(
-        (row) => row.openingQuantity === '0' && row.lastLedgerQuantity === '0' && row.lastBrokerQuantity === '0',
-      ),
+    flatToFlat,
     extraCostSensitivity,
     alerts,
     entries: metrics.entries,
     fills: metrics.fills,
     realizedMicros: metrics.realizedMicros,
-    netRealizedMicros: metrics.netRealizedMicros,
+    directFeesMicros: metrics.directFeesMicros,
+    netRealizedMicros: scored.netMicros,
+    strategyProtocolHashes: scored.strategyProtocolHashes ?? [],
+    feeSettlementStatus: scored.trading.feeSettlementStatus,
+    lastCashFeePostedAt: scored.trading.lastCashFeePostedAt,
+    ...(scored.trading.byBasket === undefined ? {} : { byBasket: scored.trading.byBasket }),
+    ...(scored.trading.byPolicy === undefined ? {} : { byPolicy: scored.trading.byPolicy }),
     tradedNotionalMicros: metrics.tradedNotionalMicros,
     unallocatedPostedFeesMicros: metrics.unallocatedPostedFeesMicros,
     evidence,
-    bySleeve: bySleeve.map(({ sleeve, entries, fills, netRealizedMicros, tradedNotionalMicros }) => ({
+    bySleeve: bySleeve.map(({ sleeve, entries, fills, realizedMicros, directFeesMicros, tradedNotionalMicros }) => ({
       sleeve,
       entries,
       fills,
-      netRealizedMicros,
+      realizedMicros,
+      directFeesMicros,
+      afterDirectFeesMicros: afterDirectFees(realizedMicros, directFeesMicros),
       tradedNotionalMicros,
     })),
-    sip: yield* compareFills(session),
+    ...(positionGains === undefined ? {} : { positionGains }),
   }
-  const pressureDay =
-    overnightCash !== null && session.calendar !== null && clocks?.nextOpen != null
-      ? yield* measurePressure(quoteCuts, session.calendar, clocks.nextOpen, daily.intradayAccountId)
-      : null
-  return {
-    scorecard,
-    intraday,
-    pressureDay,
-    reentryDay: measureReentries(daily.intradayAccountId, session, episodes, clocks),
-    v51ShadowDay: measureV51Shadow(daily.intradayAccountId, session, episodes, clocks),
-    v52ShadowDay: measureV52Shadow(daily.intradayAccountId, session, episodes, clocks),
-    v4ShadowDay: measureV4Shadow(daily.intradayAccountId, session, intraday, clocks, receipts.v4Shadow ?? null),
-  }
+
+  return { scorecard, intraday }
 })
 
 export type IntradayResult = Effect.Success<ReturnType<typeof scorePaperDay>>['intraday']
+
 export const dailyScorecard = (receipts: DailyReceipts) =>
-  readPaperDay(receipts.sessionDate, true).pipe(Effect.flatMap((day) => scorePaperDay(receipts, day)))
+  readPaperDay(receipts.sessionDate).pipe(Effect.flatMap((day) => scorePaperDay(receipts, day)))

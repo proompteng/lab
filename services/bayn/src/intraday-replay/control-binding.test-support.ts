@@ -10,7 +10,7 @@ import { JevPurpose } from '../jev/portfolio'
 import { defaultJevProtocolDocument } from '../jev/protocol'
 import { nativeArrivalCaptureId } from '../market-data/streaming/native-arrival'
 import { nativeArrivalEpochFixture } from '../market-data/streaming/native-arrival.test-support'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { frozenControlFixture } from './control-study.test-support'
 import { validateBacktestSourceReceipt } from './source'
 

@@ -23,17 +23,19 @@ import { JevEvaluationStore } from './evaluation'
 import { decideJevExit, JevExitReason, JevExitTargetSchema } from './exit'
 import { decideJevPositionHold, JevPositionHoldSchema } from './hold'
 import { nativeJevFixture } from './native.test-support'
-import { JevPositionStore, JevPurpose } from './portfolio'
+import { JevPositionStore, decodeJevPortfolio, JevPurpose } from './portfolio'
 import {
   evaluateJevObservation,
   evaluateJevObservationFromSnapshot,
   evaluateJevPositionManagement,
   loadNativeEntryObservation,
 } from './runtime'
+import { xenonEntryFixture } from './xenon-entry.test-support'
+import { xenonEntryOrdersWithFeatures } from './xenon-signals'
 import { ActiveExecutionStages, type ActiveExecutionStage } from '../telemetry'
 import { utcInstantFromEpochMillis } from '../time'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
-import { defaultJevProtocolDocument, retainedJevProtocolV46Document } from './protocol'
+import { reconciledStateHash } from '../reconciliation/broker-model'
+import { candidateJevProtocolV59Document, defaultJevProtocolDocument, retainedJevProtocolV46Document } from './protocol'
 
 const scenario = (
   options: {
@@ -713,4 +715,100 @@ describe('entry observation admission', () => {
       else expect(planning?.attributes.has('bayn.entry_timing.deterministic_selected_at')).toBe(false)
     },
   )
+})
+
+describe('loadNativeEntryObservation short eligibility scoping', () => {
+  test('skips eligibility REST reads for stale prior-session LONG stops and active SHORT stops while preserving active LONG-only reads', async () => {
+    const f = xenonEntryFixture(true, 1)
+    const protocol = candidateJevProtocolV59Document
+    const basePortfolio = Result.getOrThrow(
+      decodeJevPortfolio({
+        purpose: JevPurpose.Entry,
+        brokerState: f.portfolio.brokerState,
+        concurrentDisjointPositions: true,
+      }),
+    )
+    const planned = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(
+        {
+          protocol,
+          snapshot: f.snapshot,
+          portfolio: basePortfolio,
+          xenonHistory: f.observation.payload.xenonHistory!,
+        },
+        { graceMinutes: 2, eligibleF1Hedge: () => true },
+      ),
+    )
+    const longLeg = planned.find((ctx) => ctx.order.side === 'LONG')?.order.symbol
+    const shortLeg = planned.find((ctx) => ctx.order.side === 'SHORT')?.order.symbol
+    if (longLeg === undefined || shortLeg === undefined) throw new Error('Expected both LONG and SHORT Xenon legs')
+    const baseShorts = [
+      ...new Set(planned.filter((ctx) => ctx.order.side === 'SHORT').map((ctx) => ctx.order.symbol)),
+    ].sort()
+    const expectedF1HedgePeers = ['AAPL', 'AMZN', 'GOOGL', 'MSFT', 'NFLX', 'TSLA']
+    expect(baseShorts).toEqual(['AAPL'])
+    const observedAt = f.snapshot.manifest.observedAt
+    const staleAt = new Date(Date.parse(observedAt) - 24 * 60 * 60 * 1_000).toISOString()
+
+    const runWithStopped = async (
+      sessionStoppedSides: readonly {
+        readonly symbol: string
+        readonly side: 'LONG' | 'SHORT'
+        readonly stoppedAt: string
+      }[],
+    ) => {
+      const requested: string[][] = []
+      const portfolio = Result.getOrThrow(
+        decodeJevPortfolio({
+          purpose: JevPurpose.Entry,
+          brokerState: f.portfolio.brokerState,
+          concurrentDisjointPositions: true,
+          ...(sessionStoppedSides.length > 0 ? { sessionStoppedSides } : {}),
+        }),
+      )
+      await Effect.runPromise(
+        loadNativeEntryObservation(
+          {
+            cycleId: f.draft.identity.cycleId,
+            authorityGenerationHash: f.observation.payload.authorityGenerationHash,
+            protocol,
+            portfolio,
+            xenonHistory: f.observation.payload.xenonHistory!,
+          },
+          f.snapshot.manifest.rangeEndAt,
+          Effect.succeed(f.snapshot),
+          (symbols) => {
+            requested.push([...symbols])
+            return Effect.succeed(f.observation.payload.equityShortEligibility!)
+          },
+        ).pipe(
+          Effect.provideService(CandidateObservationStore, {
+            record: () => Effect.die('unexpected write'),
+            latestJevWindowEnd: () => Effect.succeed(Option.none()),
+            readXenonWindow: () => Effect.succeed(null),
+          }),
+        ),
+      )
+      return requested.flat()
+    }
+
+    // Stale prior-session LONG stop must NOT trigger an extra eligibility REST fetch for longLeg,
+    // while F1 SHORT hedge preloads all liquid MEGACAP_TECH hedge substitutes.
+    expect(await runWithStopped([{ symbol: longLeg, side: 'LONG', stoppedAt: staleAt }])).toEqual(expectedF1HedgePeers)
+    // Active same-session LONG-only stop MUST still fetch short eligibility for replay parity.
+    expect(await runWithStopped([{ symbol: longLeg, side: 'LONG', stoppedAt: observedAt }])).toEqual(
+      [...new Set([...expectedF1HedgePeers, longLeg])].sort(),
+    )
+    // Active same-session SHORT stop MUST skip eligibility fetch for that symbol.
+    expect(await runWithStopped([{ symbol: shortLeg, side: 'SHORT', stoppedAt: observedAt }])).toEqual(
+      expectedF1HedgePeers.filter((s) => s !== shortLeg),
+    )
+    // Both LONG and SHORT actively stopped MUST skip eligibility fetch for that symbol.
+    expect(
+      await runWithStopped([
+        { symbol: longLeg, side: 'LONG', stoppedAt: observedAt },
+        { symbol: longLeg, side: 'SHORT', stoppedAt: observedAt },
+      ]),
+    ).toEqual(expectedF1HedgePeers)
+  })
 })

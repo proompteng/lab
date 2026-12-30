@@ -13,6 +13,7 @@ import {
 import { currentUtcInstant } from '../../time'
 import { MarketCalendarObservationSchema } from '../../broker/alpaca/model'
 import type { TrailingBaselineAcquisition } from './baseline-acquisition'
+import { compareCodePoint } from '../../compare'
 
 export const intradayAlphaTrailingBaselineSchemaVersion = 'bayn.intraday-alpha-trailing-baseline.v1' as const
 
@@ -243,7 +244,7 @@ export const buildTrailingBaseline = (input: {
   let latestPriorSessionDate = ''
 
   for (const symbol of [...new Set(input.symbols)].sort()) {
-    const rows = (dailyBySymbol.get(symbol) ?? []).toSorted((a, b) => a.sessionDate.localeCompare(b.sessionDate))
+    const rows = (dailyBySymbol.get(symbol) ?? []).toSorted((a, b) => compareCodePoint(a.sessionDate, b.sessionDate))
     const byDate = new Map(rows.map((row) => [row.sessionDate, row]))
     if (
       pureEtf &&

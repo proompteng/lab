@@ -23,7 +23,7 @@ import {
   type RegisteredCohort,
   type SelectorEValue,
   type SequentialEProcessConfig,
-} from '../system-assessment/sequential-confidence'
+} from '../stats/sequential-confidence'
 
 export class RecursiveDiscoveryError extends Data.TaggedError('RecursiveDiscoveryError')<{
   readonly message: string
@@ -31,7 +31,6 @@ export class RecursiveDiscoveryError extends Data.TaggedError('RecursiveDiscover
 
 export const StrategyFamilySchema = Schema.Literals([
   'etf-noise-area',
-  'macro-etf-core',
   'cross-sectional-carry',
   'volatility-managed-trend',
   'fundamental-xbrl',

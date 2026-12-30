@@ -11,6 +11,7 @@ import {
 } from './contract'
 import { CryptoMarketFeatureSchema, isCryptoMarketFeature, type CryptoMarketFeature } from './crypto-contract'
 import { MarketFeatureFailure } from './feature-core'
+import { compareCodePoint } from '../../compare'
 
 export const NativeMarketFeatureSchema = Schema.Union([RollingMarketFeatureSchema, CryptoMarketFeatureSchema])
 export type NativeMarketFeature = RollingMarketFeature | CryptoMarketFeature
@@ -58,7 +59,7 @@ export const nativeFeatureMatchesBars = (
   const start = BigInt(rollingWindowStartMs(feature)) * 1_000_000n
   const inputs = feature.material.inputs.filter((input) => BigInt(input.eventTimeNanos) >= start)
   if (bars.length === 0 || bars.length !== inputs.length) return Result.succeed(false)
-  const ordered = bars.toSorted((left, right) => left.eventAt.localeCompare(right.eventAt))
+  const ordered = bars.toSorted((left, right) => compareCodePoint(left.eventAt, right.eventAt))
   return Result.gen(function* () {
     for (const [index, bar] of ordered.entries()) {
       const input = inputs[index]

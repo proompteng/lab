@@ -6,7 +6,7 @@ import type { Valuation } from '../../execution/contracts'
 import type { WriterFenceService } from '../../execution/writer-fence'
 import type { ExecutionStoreError } from './contract'
 import { VALUATION_SNAPSHOT_MAX_SKEW_MS } from './contract'
-import { decideStoredValuation, planValuation, requireValuationPositionSnapshot } from './decisions'
+import { decideStoredValuation, planValuation, requireValuationPositionSnapshot } from '../../execution/store-decisions'
 import { liftStoreDecision, runExecutionOperation } from './errors'
 import {
   decodeAccountBaseline,
@@ -18,7 +18,7 @@ import {
   decodeValuationInput,
   decodeValuationRows,
   type ValuationRow,
-} from './rows'
+} from '../../execution/store-rows'
 
 const valuationFromRow = (row: ValuationRow): Valuation => ({
   schemaVersion: row.schema_version,

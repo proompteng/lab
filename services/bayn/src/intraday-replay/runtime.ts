@@ -80,8 +80,8 @@ import type { SimulatedSnapshotSourceSchema } from '../market-data/streaming/evi
 import type { HistoricalMarketCursor } from '../market-data/streaming/historical'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import type { StrategyRuntime } from '../strategy'
-import { runReconciliation } from '../simulation-reconciliation/broker-reconciler-program'
-import { ReconciliationError } from '../simulation-reconciliation/broker-reconciler-model'
+import { runReconciliation } from '../reconciliation/broker-reconciler-program'
+import { ReconciliationError } from '../reconciliation/broker-reconciler-model'
 import { ReconciliationClock } from '../reconciler'
 import { CapitalActivationReconciliationNotExact, operationalError, OperationalError } from '../errors'
 import { currentUtcInstant } from '../time'
@@ -515,8 +515,14 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
             mutationStore,
             writerFence: fence,
             persistedCapitalGrants,
-            readFinalExecutionRiskContext: (observedAt) =>
-              readFinalExecutionRiskContext(sql, identity.accountId, observedAt, input.openingRisk?.peakEquityMicros),
+            readFinalExecutionRiskContext: (observedAt, committedTripleRiskIntentId) =>
+              readFinalExecutionRiskContext(
+                sql,
+                identity.accountId,
+                observedAt,
+                input.openingRisk,
+                committedTripleRiskIntentId,
+              ),
             readProtectionSubmit: (intentId, proofId) =>
               readProtectionSubmit(intentId, proofId, 'transmission').pipe(
                 Effect.provideService(PgClient.PgClient, sql),

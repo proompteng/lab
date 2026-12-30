@@ -98,6 +98,16 @@ spec:
                   kargo.akuity.io/authorized-stage: analysis-release:analysis
                 automation: auto
                 enabled: "true"
+              - name: aranzal
+                path: argocd/applications/aranzal
+                namespace: aranzal
+                targetRevision: kargo/aranzal
+                renderWithLovely: false
+                annotations:
+                  argocd.argoproj.io/sync-wave: "7"
+                  kargo.akuity.io/authorized-stage: aranzal-release:aranzal
+                automation: auto
+                enabled: "true"
               - name: homepage
                 path: argocd/applications/homepage
                 namespace: homepage

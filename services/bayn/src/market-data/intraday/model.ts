@@ -20,6 +20,7 @@ export enum IntradaySnapshotPurpose {
   Liquidation = 'LIQUIDATION',
   PositionCheckpoint = 'POSITION_CHECKPOINT',
   ProtectionExcursion = 'PROTECTION_EXCURSION',
+  BreadthRegime = 'BREADTH_REGIME',
 }
 
 export enum IntradayBenchmarkEvidencePolicy {

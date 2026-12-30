@@ -37,7 +37,7 @@ from bayn_research.playground.colab_runner import (
     Payload,
     run_workload_on_bridge,
 )
-from bayn_research.playground.dev_pack import ROOT, load_daily, open_pack, sha256_file
+from bayn_research.playground.dev_pack import ROOT, sha256_file
 from bayn_research.validation.portfolio import OpeningReplay
 
 STRATEGY = ROOT / "scripts" / "alpha31-strategy.py"
@@ -60,16 +60,11 @@ MAX_CHECKPOINT_BYTES = 128 * 1024
 
 
 def _admit_pack(path: Path):
-    pack = open_pack(path, path.name)
-    if pack.manifest["kind"] != "archive" or pack.manifest["max_date"] != DEV_END:
-        raise ValueError("ALPHA-31 requires the registered dev archive")
-    daily = load_daily(pack)
-    etf_mask = ~daily["stock_mask"]
-    if tuple(daily["equity_symbols"][etf_mask]) != ETFS or not set(INTRADAY) <= set(
-        pack.manifest["coverage"]["intraday_5m_rth"]["symbols"]
-    ):
-        raise ValueError("registered ETF coverage changed")
-    return pack, daily["equity_dates"], np.ascontiguousarray(daily["equity_bars"][:, etf_mask]), daily["baseline"]
+    del path
+    raise RuntimeError(
+        "ALPHA-31 _admit_pack requires the retired 2-column Macro V3 bayn.playground.dev-pack.v1 archive; "
+        "reproduce from the git revision recorded in its receipt."
+    )
 
 
 def prepare(source: Path, work: Path) -> dict:

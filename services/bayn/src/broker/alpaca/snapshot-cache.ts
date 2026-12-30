@@ -1,13 +1,19 @@
 import { isDeepStrictEqual } from 'node:util'
 import { Config, DateTime, Effect, Exit, Result, Schema, Semaphore } from 'effect'
 
-import { makeFeePageReader, readBrokerSnapshotOnce } from '../../simulation-reconciliation/broker-history'
-import { ordersPageSize } from '../../simulation-reconciliation/broker-reconciler-model'
+import { makeFeePageReader, readBrokerSnapshotOnce } from '../../reconciliation/broker-history'
+import {
+  ordersPageSize,
+  snapshotFailure,
+  type SnapshotFailureReason,
+} from '../../reconciliation/broker-reconciler-model'
 import { intradayInstantNanos } from '../../market-data/intraday/time'
 import { UtcSourceTimestampSchema } from '../../schemas'
 import { currentUtcInstant } from '../../time'
 import { pendingCashFees } from './activity-fees'
+import { makeSessionMarketCalendarRead } from './calendar-cache'
 import { BrokerPollFailureReason, BrokerReadError, BrokerReadErrorKind, configurationError } from './failures'
+import { invalidateEntryEligibilityCacheFor } from './http'
 import {
   OrderClass,
   OrderCollection,
@@ -71,8 +77,8 @@ const fractionalDigits = (timestamp: string): number => {
 const roundHalfUpToMicrosecondNanos = (nanos: bigint): bigint =>
   ((nanos + halfMicrosecondNanos) / nanosPerMicrosecond) * nanosPerMicrosecond
 
-/** Nested Alpaca order history rounds legs to microseconds while direct GET /v2/orders/{id} retains nanoseconds. */
-const sameHeldLegTimestamp = (history: string | undefined, direct: string | undefined): boolean => {
+/** Alpaca rounds nested legs to microseconds. Flat open orders and individual lookups can retain nanoseconds. */
+const sameProtectionLegTimestamp = (history: string | undefined, direct: string | undefined): boolean => {
   if (history === undefined || direct === undefined) return history === direct
   if (!isValidUtcSourceTimestamp(history) || !isValidUtcSourceTimestamp(direct)) return false
   const historyNanos = intradayInstantNanos(history)
@@ -87,7 +93,20 @@ const sameHeldLegTimestamp = (history: string | undefined, direct: string | unde
   )
 }
 
-const heldLegMaterial = ({
+/** Bind a nested broker read to the exact fill-free cancellation observed on the stream. */
+export const matchesUnfilledBracketCancel = (leg: Order, canceledAt: string): boolean =>
+  leg.status === OrderStatus.Canceled &&
+  leg.filledQuantityAtoms === '0' &&
+  leg.filledAt === undefined &&
+  leg.filledAveragePriceMicros === undefined &&
+  leg.expiredAt === undefined &&
+  leg.failedAt === undefined &&
+  leg.replacedAt === undefined &&
+  leg.replaces === undefined &&
+  leg.replacedBy === undefined &&
+  sameProtectionLegTimestamp(leg.canceledAt, canceledAt)
+
+const protectionLegMaterial = ({
   observedAt: _readClock,
   legs: _nested,
   createdAt: _createdAt,
@@ -101,19 +120,28 @@ const heldLegMaterial = ({
   ...material
 }: Order) => material
 
-const sameHeldLeg = (history: Order, direct: Order): boolean =>
-  isDeepStrictEqual(heldLegMaterial(history), heldLegMaterial(direct)) &&
-  sameHeldLegTimestamp(history.createdAt, direct.createdAt) &&
-  sameHeldLegTimestamp(history.updatedAt, direct.updatedAt) &&
-  sameHeldLegTimestamp(history.submittedAt, direct.submittedAt) &&
-  sameHeldLegTimestamp(history.filledAt, direct.filledAt) &&
-  sameHeldLegTimestamp(history.expiredAt, direct.expiredAt) &&
-  sameHeldLegTimestamp(history.canceledAt, direct.canceledAt) &&
-  sameHeldLegTimestamp(history.failedAt, direct.failedAt) &&
-  sameHeldLegTimestamp(history.replacedAt, direct.replacedAt)
+const sameProtectionLeg = (history: Order, direct: Order): boolean =>
+  isDeepStrictEqual(protectionLegMaterial(history), protectionLegMaterial(direct)) &&
+  sameProtectionLegTimestamp(history.createdAt, direct.createdAt) &&
+  sameProtectionLegTimestamp(history.updatedAt, direct.updatedAt) &&
+  sameProtectionLegTimestamp(history.submittedAt, direct.submittedAt) &&
+  sameProtectionLegTimestamp(history.filledAt, direct.filledAt) &&
+  sameProtectionLegTimestamp(history.expiredAt, direct.expiredAt) &&
+  sameProtectionLegTimestamp(history.canceledAt, direct.canceledAt) &&
+  sameProtectionLegTimestamp(history.failedAt, direct.failedAt) &&
+  sameProtectionLegTimestamp(history.replacedAt, direct.replacedAt)
 
-const unavailableOpenOrders = (message: string) =>
-  Result.fail(observationUnavailable(message, undefined, BrokerPollFailureReason.SnapshotRejected))
+const unavailableOpenOrders = (message: string, reason: SnapshotFailureReason = 'OpenOrderHistoryRejected') =>
+  Result.fail(
+    observationUnavailable(message, snapshotFailure(reason, message), BrokerPollFailureReason.SnapshotRejected),
+  )
+
+const feeAuthorityUnavailable = (
+  reason: 'ActivityVersionChanged' | 'FeeWitnessVersionChanged' | 'FeeAuthorityMismatch',
+) => {
+  const message = 'Alpaca Activity SSE and fee authority have not converged'
+  return observationUnavailable(message, snapshotFailure(reason, message), BrokerPollFailureReason.SnapshotRejected)
+}
 
 interface ResolvedReplacedStopLineage {
   readonly chainParents: ReadonlyMap<string, string>
@@ -411,7 +439,7 @@ const inspectDormantPartialBracketLeg = (
 }
 
 /** The full history supplies lineage. Each held leg omitted by the open filter requires an individual readback. */
-const completeOpenOrders = (
+export const completeOpenOrders = (
   read: ReadResult<readonly Order[]>,
   history: BrokerHistory['orders'],
   orderById: BrokerReadShape['orderById'],
@@ -434,7 +462,7 @@ const completeOpenOrders = (
     }
     const index = (
       rows: Iterable<Order>,
-      options: { readonly rejectStandaloneReplaced: boolean; readonly chainParents?: ReadonlyMap<string, string> },
+      options: { readonly source: 'history' | 'open'; readonly chainParents?: ReadonlyMap<string, string> },
     ) =>
       Result.gen(function* () {
         const indexed = new Map<string, { readonly order: Order; readonly nested: boolean }>()
@@ -444,7 +472,7 @@ const completeOpenOrders = (
         const visit = (parent: Order, candidate: Order, nested: boolean) => {
           if (nested && (candidate.parentBrokerOrderId !== parent.brokerOrderId || candidate.legs !== undefined))
             return unavailableOpenOrders('Broker order response contains invalid nested protection lineage')
-          if (options.rejectStandaloneReplaced && !nested && candidate.status === OrderStatus.Replaced)
+          if (options.source === 'open' && !nested && candidate.status === OrderStatus.Replaced)
             return unavailableOpenOrders('Open broker orders differ from the complete broker history')
           const known = historyChildren.get(candidate.brokerOrderId)
           let leaf = candidate
@@ -457,8 +485,19 @@ const completeOpenOrders = (
             resolvedParentId !== undefined && leaf.parentBrokerOrderId === undefined
               ? { ...leaf, parentBrokerOrderId: resolvedParentId }
               : leaf
-          if (known !== undefined && !isDeepStrictEqual(orderContent(known), orderContent(order)))
-            return unavailableOpenOrders('Open protection child differs from the complete broker history')
+          if (known !== undefined) {
+            const flatOpenLeg = options.source === 'open' && !nested && candidate.legs === undefined && openOrder(order)
+            const matches = flatOpenLeg
+              ? sameProtectionLeg(known, order)
+              : isDeepStrictEqual(orderContent(known), orderContent(order))
+            if (!matches)
+              return unavailableOpenOrders(
+                'Open protection child differs from the complete broker history',
+                isDeepStrictEqual(protectionLegMaterial(known), protectionLegMaterial(order))
+                  ? 'OpenProtectionChildTimeMismatch'
+                  : 'OpenProtectionChildConflict',
+              )
+          }
           const previous = indexed.get(order.brokerOrderId)
           if (
             previous !== undefined &&
@@ -489,7 +528,7 @@ const completeOpenOrders = (
     function* historyOrderValues() {
       for (const { value } of history.rows) yield value
     }
-    const indexedHistory = yield* Effect.fromResult(index(historyOrderValues(), { rejectStandaloneReplaced: false }))
+    const indexedHistory = yield* Effect.fromResult(index(historyOrderValues(), { source: 'history' }))
     const { chainParents, chainTips } = yield* Effect.fromResult(
       resolveReplacedStopLineage(historyOrders, indexedHistory.allIndexed),
     )
@@ -503,12 +542,14 @@ const completeOpenOrders = (
           : order,
       )
     }
-    const { openIndexed: observed } = yield* Effect.fromResult(
-      index(read.value, { rejectStandaloneReplaced: true, chainParents }),
-    )
+    const { openIndexed: observed } = yield* Effect.fromResult(index(read.value, { source: 'open', chainParents }))
     for (const [id, order] of observed) {
       const known = expected.get(id)
-      if (known === undefined || !isDeepStrictEqual(orderContent(known), orderContent(order)))
+      // visit already compared every protection child to its unique nested history record.
+      if (
+        known === undefined ||
+        (!historyChildren.has(id) && !isDeepStrictEqual(orderContent(known), orderContent(order)))
+      )
         return yield* Effect.fromResult(
           unavailableOpenOrders('Open broker orders differ from the complete broker history'),
         )
@@ -603,7 +644,7 @@ const completeOpenOrders = (
           if (
             confirmed.value.legs !== undefined ||
             (confirmed.value.parentBrokerOrderId !== undefined && confirmed.value.parentBrokerOrderId !== parentId) ||
-            !sameHeldLeg(order, value)
+            !sameProtectionLeg(order, value)
           ) {
             yield* Effect.annotateCurrentSpan({
               'broker.open_orders.held_leg_mismatch': true,
@@ -644,29 +685,33 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
       }
     | undefined
   let verifiedFees: { readonly feeVersion: string; readonly rows: readonly Observed<FeeActivity>[] } | undefined
+  const clearCache = () => {
+    previous = undefined
+    verifiedFees = undefined
+  }
   return (
     fresh: BrokerReadShape,
     ticket: BrokerObservationTicket,
     timeoutMs: number,
+    options?: {
+      readonly canSlideHistory?: (estimatedAdditionalReads: number) => Effect.Effect<boolean, BrokerReadError>
+    },
   ): Effect.Effect<ObservedBrokerSnapshot, BrokerReadError> => {
     let capturedRetainedFeeVersion: string | undefined
-    let capturedOrderPageCursors: readonly string[] | undefined
     let capturedHistoryHash: string | undefined
     return permit
       .withPermit(
         Effect.gen(function* () {
           capturedRetainedFeeVersion = undefined
-          capturedOrderPageCursors = undefined
           capturedHistoryHash = undefined
           const { startedAt } = ticket
           const now = yield* currentUtcInstant
-          if (
+          const generationContinuous =
             previous !== undefined &&
-            (previous.completedAt > startedAt ||
-              previous.completedAt > now ||
-              ticket.generation !== previous.generation + 1)
-          )
-            previous = undefined
+            previous.completedAt <= startedAt &&
+            previous.completedAt <= now &&
+            ticket.generation === previous.generation + 1
+          if (!generationContinuous) clearCache()
           const accountActivity = fresh.accountActivity
           const retainedFeeWitnesses = accountActivity === undefined ? fresh.retainedFeeWitnesses : undefined
           let sampledFees:
@@ -688,13 +733,12 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                     const fees = yield* readFeePages(fresh)
                     const confirmed = yield* accountActivity
                     const pendingCashFeeCount = pendingCashFees(cut.feeCounts, fees, startedAt)
-                    if (confirmed.version !== cut.version || pendingCashFeeCount === undefined)
-                      return yield* observationUnavailable(
-                        'Alpaca Activity SSE and fee authority have not converged',
-                        undefined,
-                        BrokerPollFailureReason.SnapshotRejected,
-                      )
-                    if (pendingCashFeeCount === 0) verifiedFees = { feeVersion: cut.feeVersion, rows: fees }
+                    if (confirmed.version !== cut.version)
+                      return yield* feeAuthorityUnavailable('ActivityVersionChanged')
+                    if (pendingCashFeeCount === undefined) return yield* feeAuthorityUnavailable('FeeAuthorityMismatch')
+                    if (pendingCashFeeCount === 0) {
+                      verifiedFees = { feeVersion: cut.feeVersion, rows: fees }
+                    }
                     sampledFees = { feeVersion: cut.feeVersion, fees, pendingCashFeeCount }
                     return { cut: confirmed, ...sampledFees }
                   }),
@@ -712,34 +756,34 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                       if (
                         confirmed.feeVersion !== witnesses.feeVersion ||
                         (capturedRetainedFeeVersion !== undefined &&
-                          capturedRetainedFeeVersion !== witnesses.feeVersion) ||
-                        pendingCashFeeCount === undefined
+                          capturedRetainedFeeVersion !== witnesses.feeVersion)
                       )
-                        return yield* observationUnavailable(
-                          'Alpaca Activity SSE and fee authority have not converged',
-                          undefined,
-                          BrokerPollFailureReason.SnapshotRejected,
-                        )
+                        return yield* feeAuthorityUnavailable('FeeWitnessVersionChanged')
+                      if (pendingCashFeeCount === undefined)
+                        return yield* feeAuthorityUnavailable('FeeAuthorityMismatch')
                       capturedRetainedFeeVersion = witnesses.feeVersion
                       return { fees, pendingCashFeeCount }
                     }),
                   } as const)
                 : undefined
-          if (previous !== undefined) {
+          if (generationContinuous && previous !== undefined) {
             if (accountActivity === undefined) {
               const latest = yield* fresh.fillActivities({ pageSize: 1, direction: SortDirection.Descending })
-              if (previous.latestFillId !== (latest.value.items[0]?.activityId ?? null)) previous = undefined
-              else if (retainedFeeWitnesses !== undefined) {
+              if (previous.latestFillId !== (latest.value.items[0]?.activityId ?? null)) {
+                previous = undefined
+              } else if (retainedFeeWitnesses !== undefined) {
                 const witnesses = yield* retainedFeeWitnesses
-                if (previous.retainedFeeVersion !== witnesses.feeVersion) previous = undefined
+                if (previous.retainedFeeVersion !== witnesses.feeVersion) {
+                  previous = undefined
+                }
               }
             } else {
               const cut = yield* accountActivity
-              if (
-                verifiedFees?.feeVersion !== cut.feeVersion ||
-                previous.latestFillId !== (cut.fills.at(-1)?.value.activityId ?? null)
-              )
+              const feeVersionChanged = verifiedFees?.feeVersion !== cut.feeVersion
+              if (feeVersionChanged || previous.latestFillId !== (cut.fills.at(-1)?.value.activityId ?? null)) {
                 previous = undefined
+                if (feeVersionChanged) verifiedFees = undefined
+              }
             }
           }
           yield* Effect.annotateCurrentSpan('broker.history.reused', previous !== undefined)
@@ -752,17 +796,17 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                 currentUtcInstant,
                 previous?.history,
                 paperActivities,
-                pages.orders,
+                pages,
                 previous?.historyHash,
                 readFeePages(fresh),
                 Effect.suspend(() => fresh.orders({ status: OrderCollection.Open, limit: ordersPageSize })),
+                options?.canSlideHistory,
               ),
               configuration: fresh.accountConfiguration,
             },
             { concurrency: 2 },
           )
-          const { orderPageCursors, historyHash, openOrders: rawOpenOrders, ...capture } = value.capture
-          capturedOrderPageCursors = orderPageCursors
+          const { historyHash, openOrders: rawOpenOrders, ...capture } = value.capture
           capturedHistoryHash = historyHash
           const openOrders = yield* completeOpenOrders(rawOpenOrders, capture.snapshot.history.orders, fresh.orderById)
           const completedAt = yield* currentUtcInstant
@@ -785,23 +829,21 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
         }).pipe(
           Effect.onExit((exit) =>
             Effect.sync(() => {
-              if (Exit.isSuccess(exit) && capturedOrderPageCursors !== undefined) {
-                pages.orders = capturedOrderPageCursors
-              }
               // A completed full after-read brackets the next account read. Never retain a partial or failed cut.
-              previous =
-                Exit.isSuccess(exit) && exit.value.pendingCashFeeCount === 0 && capturedHistoryHash !== undefined
-                  ? {
-                      history: exit.value.snapshot.history,
-                      historyHash: capturedHistoryHash,
-                      completedAt: exit.value.completedAt,
-                      generation: ticket.generation,
-                      latestFillId: exit.value.recentFills.value.items[0]?.activityId ?? null,
-                      ...(capturedRetainedFeeVersion === undefined
-                        ? {}
-                        : { retainedFeeVersion: capturedRetainedFeeVersion }),
-                    }
-                  : undefined
+              if (Exit.isSuccess(exit) && exit.value.pendingCashFeeCount === 0 && capturedHistoryHash !== undefined) {
+                previous = {
+                  history: exit.value.snapshot.history,
+                  historyHash: capturedHistoryHash,
+                  completedAt: exit.value.completedAt,
+                  generation: ticket.generation,
+                  latestFillId: exit.value.recentFills.value.items[0]?.activityId ?? null,
+                  ...(capturedRetainedFeeVersion === undefined
+                    ? {}
+                    : { retainedFeeVersion: capturedRetainedFeeVersion }),
+                }
+              } else {
+                clearCache()
+              }
             }),
           ),
         ),
@@ -835,11 +877,17 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
 export const makeProjectedBrokerRead = (
   fresh: BrokerReadShape,
 ): Effect.Effect<BrokerReadShape, never, BrokerObservations> =>
-  Effect.map(BrokerObservations, (observations) => {
+  Effect.gen(function* () {
+    const observations = yield* BrokerObservations
+    const calendarCache = yield* makeSessionMarketCalendarRead(fresh.marketCalendar)
     const cached = observations.readState
-    const invalidate = observations.invalidate.pipe(Effect.orDie)
+    const invalidate = calendarCache.invalidate.pipe(
+      Effect.andThen(invalidateEntryEligibilityCacheFor(fresh)),
+      Effect.andThen(observations.invalidate.pipe(Effect.orDie)),
+    )
     return {
       ...fresh,
+      marketCalendar: calendarCache.read,
       projection: {
         healthSnapshot: cached,
         fresh,

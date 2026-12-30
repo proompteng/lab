@@ -1,8 +1,10 @@
 import { OtlpMetrics, OtlpSerialization } from 'effect/observability'
 import {
+  researchCostCoverageSamples,
   researchHeartbeat,
   researchUnpriced,
   researchUnpricedReason,
+  researchReceiptsByCostStatus,
   researchLastUnpriced,
   researchPendingExpenses,
   researchExpenseLag,
@@ -13,12 +15,13 @@ import { createServer } from 'node:http2'
 import { NodeHttpClient, NodeRuntime, NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import * as restate from '@restatedev/restate-sdk'
-import { Clock, Config, Effect, Layer, Metric, Schema } from 'effect'
+import { Clock, Config, Effect, Layer, Metric, Redacted, Schema } from 'effect'
 import { HttpClient } from 'effect/http'
 
 import { embeddedBuildMetadata } from '../build'
 import { initializeErrorTracking, reportTerminalFailure } from '../error-tracking'
 import { PostgresClientLive } from '../db/postgres-client'
+import { makeJevRehearsalProbe } from '../jev-rehearsal'
 import { GitSourceRevisionSchema } from '../schemas'
 import { validateResearchApprovalKey } from '../research-inference/approval'
 import { hashResearch, ResearchError, ResearchPolicySchema } from '../research-inference/contract'
@@ -27,6 +30,7 @@ import { makeResearchStore } from '../research-inference/store'
 import { makeConfiguredTelemetryRuntimeLayer, telemetryRuntimeConfig } from '../telemetry'
 import { acquireRestateHttp2Server } from './restate-http2-server'
 import { decodeRestateRequestIdentityKeys } from './restate-identity'
+import { bootstrapJevRehearsal, makeBaynJevRehearsal } from './restate-jev-rehearsal'
 import { makeBaynResearchRun } from './restate-research-run'
 import { acquireRestateTelemetry, currentOpenTelemetryParentSpan } from './restate-telemetry'
 
@@ -37,6 +41,11 @@ export const researchServerConfig = Config.all({
       ? Config.schema(GitSourceRevisionSchema, 'BAYN_CODE_REVISION')
       : Config.succeed(embeddedBuildMetadata.sourceRevision),
   identityKeys: Config.NonEmptyString('RESTATE_REQUEST_IDENTITY_KEYS'),
+  rehearsalEnabled: Config.Boolean('BAYN_JEV_REHEARSAL_ENABLED').pipe(Config.withDefault(false)),
+  ingressOrigin: Config.schema(
+    Schema.Literal('http://restate.restate.svc.cluster.local:8080'),
+    'RESTATE_INGRESS_ORIGIN',
+  ),
   policies: Config.schema(
     Schema.fromJsonString(Schema.Array(ResearchPolicySchema).check(Schema.isMinLength(1), Schema.isMaxLength(2))),
     'BAYN_RESEARCH_INFERENCE_POLICIES',
@@ -48,12 +57,50 @@ export const researchServerConfig = Config.all({
 })
 export const researchModelEndpoint = 'http://flamingo.flamingo.svc.cluster.local/v1/chat/completions'
 
+export const formatResearchTerminalError = (cause: unknown): restate.TerminalError => {
+  if (cause instanceof restate.TerminalError) return cause
+  const detail =
+    cause instanceof Error
+      ? cause.message.trim().length > 0
+        ? `${cause.name}: ${cause.message}`
+        : cause.name
+      : String(cause)
+  const boundedDetail = detail.slice(0, 240)
+  const error = new restate.TerminalError(
+    `Research attempt failed before a durable receipt; retained claims remain ambiguous (${boundedDetail})`,
+    {
+      errorCode: 500,
+      metadata: {
+        causeName: cause instanceof Error ? cause.name.slice(0, 80) : typeof cause,
+        causeMessage: boundedDetail,
+      },
+    },
+  )
+  error.cause = cause
+  return error
+}
+
+export const configuredJevRehearsal = (sourceRevision: string) =>
+  Effect.gen(function* () {
+    if (!Schema.is(GitSourceRevisionSchema)(sourceRevision) || embeddedBuildMetadata?.sourceRevision !== sourceRevision)
+      return yield* new ResearchError({ message: 'Jev rehearsal requires the immutable research deployment revision' })
+    const proxy = yield* Config.schema(
+      Schema.Literal('http://bayn-egress-proxy.bayn.svc.cluster.local:3128'),
+      'BAYN_EGRESS_PROXY',
+    )
+    const key = yield* Config.Redacted('BAYN_JEV_API_KEY')
+    if (Redacted.value(key).trim().length === 0)
+      return yield* new ResearchError({ message: 'Jev rehearsal requires the existing provider identity' })
+    return makeJevRehearsalProbe(key, proxy)
+  })
+
 export const researchServerProgram = Effect.gen(function* () {
   const config = yield* researchServerConfig
   yield* Effect.fromResult(validateResearchApprovalKey(config.approvalKey))
   if (embeddedBuildMetadata !== undefined && embeddedBuildMetadata.sourceRevision !== config.sourceRevision)
     return yield* new ResearchError({ message: 'Research server source revision differs from its immutable image' })
   const identityKeys = yield* Effect.fromResult(decodeRestateRequestIdentityKeys(config.identityKeys))
+  const probe = config.rehearsalEnabled ? yield* configuredJevRehearsal(config.sourceRevision) : null
   const telemetryConfig = yield* telemetryRuntimeConfig('bayn-research')
   const telemetry = yield* acquireRestateTelemetry({
     ...telemetryConfig,
@@ -70,24 +117,22 @@ export const researchServerProgram = Effect.gen(function* () {
       while (true) {
         yield* Metric.update(researchHeartbeat, (yield* Clock.currentTimeMillis) / 1000)
         yield* store.coverage.pipe(
-          Effect.flatMap((row) =>
-            Effect.all([
+          Effect.flatMap((row) => {
+            const samples = researchCostCoverageSamples(row)
+            return Effect.all([
               Metric.update(researchUnpriced, row.unpriced),
               Metric.update(researchLastUnpriced, row.lastUnpriced),
-              Metric.update(
-                Metric.withAttributes(researchUnpricedReason, { reason: 'missing_allocation' }),
-                row.unallocated,
+              ...samples.byReason.map(({ reason, value }) =>
+                Metric.update(Metric.withAttributes(researchUnpricedReason, { reason }), value),
               ),
-              Metric.update(Metric.withAttributes(researchUnpricedReason, { reason: 'incomplete' }), row.unsuccessful),
-              Metric.update(
-                Metric.withAttributes(researchUnpricedReason, { reason: 'unexplained' }),
-                row.unpriced - row.unallocated - row.unsuccessful,
+              ...samples.byContractStatus.map(({ contract, status, value }) =>
+                Metric.update(Metric.withAttributes(researchReceiptsByCostStatus, { contract, status }), value),
               ),
               Metric.update(researchPendingExpenses, row.pending),
               Metric.update(researchExpenseLag, row.lag),
               Metric.update(researchAmbiguous, row.ambiguous),
-            ]),
-          ),
+            ])
+          }),
           Effect.catch(() => Effect.logWarning('Bayn research expense coverage query unavailable')),
         )
         yield* Effect.sleep('30 seconds')
@@ -116,20 +161,24 @@ export const researchServerProgram = Effect.gen(function* () {
           return Effect.runPromiseWith(context)(
             parent === undefined ? attempt : attempt.pipe(Effect.withParentSpan(parent)),
             { signal },
-          ).catch(() => {
-            throw new restate.TerminalError(
-              'Research attempt failed before a durable receipt; retained claims remain ambiguous',
-            )
+          ).catch((error: unknown) => {
+            throw formatResearchTerminalError(error)
           })
         },
       },
       config.approvalKey,
       telemetry.hooks,
     )
+    const rehearsal = makeBaynJevRehearsal(
+      { sourceRevision: config.sourceRevision, ingressOrigin: config.ingressOrigin, probe },
+      telemetry.hooks,
+    )
     yield* acquireRestateHttp2Server(
-      createServer(restate.createEndpointHandler({ services: [workflow], identityKeys: [...identityKeys] })),
+      createServer(restate.createEndpointHandler({ services: [workflow, rehearsal], identityKeys: [...identityKeys] })),
       config.port,
     )
+    if (probe !== null)
+      yield* bootstrapJevRehearsal(config.ingressOrigin, config.sourceRevision).pipe(Effect.forkScoped)
     return yield* Effect.never
   })
   return yield* serve.pipe(

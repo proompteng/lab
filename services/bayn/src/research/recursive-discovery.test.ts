@@ -8,7 +8,7 @@ import {
   unsafeBrandStoppedEValue,
   type CohortRegistry,
   type RegisteredCohort,
-} from '../system-assessment/sequential-confidence'
+} from '../stats/sequential-confidence'
 import {
   CandidateBirthManifestSchema,
   RecursiveDiscoveryVerdict,

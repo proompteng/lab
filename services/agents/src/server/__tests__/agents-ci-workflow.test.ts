@@ -46,6 +46,7 @@ describe('agents-ci workflow', () => {
       'Resolve published Agents images from GitOps values',
       'Select published defaults for the smoke test',
       'Configure and verify Kind tailnet access',
+      'Pre-pull published Agents images into Kind',
     ]) {
       expect(integrationSteps.find((step) => step.name === name)?.if).toContain("github.event_name != 'merge_group'")
     }
@@ -145,7 +146,10 @@ describe('agents-ci workflow', () => {
     expect(lifecycle).toMatchObject({ env: { AGENTS_SMOKE_RUNNER_IMAGE: '${{ steps.smoke_runner.outputs.image }}' } })
     expect(lifecycle).not.toHaveProperty('if')
     expect(lifecycle?.run).toContain('${AGENTS_SMOKE_RUNNER_IMAGE:?')
-    expect(workflow).not.toContain('crictl pull')
+    const prepull = step('Pre-pull published Agents images into Kind')
+    expect(prepull?.run).toContain('SMOKE_RUNNER_IMAGE')
+    expect(prepull?.run).not.toContain('BUILT_AGENTS_RUNNER_IMAGE_REPOSITORY')
+    expect(prepull?.run).not.toContain('agents-codex-runner')
     const toolchain = step('Verify runner toolchain in a fresh Pod')
     expect(toolchain?.if).toContain("contains(fromJSON(needs.plan.outputs.image_targets), 'runner')")
     expect(toolchain?.run).toContain('BUILT_AGENTS_RUNNER_IMAGE_REPOSITORY')

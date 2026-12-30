@@ -388,9 +388,9 @@ describeRestate('Real always-replay Restate execution deployment activation', ()
             },
             catch: (cause) => cause,
           })
-          // The idle pass also reads deadline ownership before completing without a successor timer.
+          // The idle pass also reads deadline and recovery-probe ownership before completing without a successor timer.
           expect(journal).toMatchObject({
-            rows: [{ journal_entries: 0, lazy_tick_state_reads: 0, minimum_tick_entries: 7, maximum_tick_entries: 7 }],
+            rows: [{ journal_entries: 0, lazy_tick_state_reads: 0, minimum_tick_entries: 8, maximum_tick_entries: 8 }],
           })
           const replay = yield* sendRestateInvocation(url, body, options)
           expect(replay.invocationId).toBe(accepted.invocationId)
@@ -977,4 +977,188 @@ describeRestate('Real always-replay Restate execution deployment activation', ()
       ),
     )
   }, 75_000)
+
+  test('an exhausted early wake preserves a pending 5s JEV_POSITION_HELD protection deadline under alwaysReplay', async () => {
+    if (admin === undefined || ingress === undefined) throw new Error('Missing local Restate URLs')
+    for (const target of [admin, ingress]) {
+      if (!['127.0.0.1', 'localhost', '[::1]'].includes(new URL(target).hostname))
+        throw new Error('Restate integration targets must be local')
+    }
+    const config = {
+      controllerKey: randomUUID().replaceAll('-', '').repeat(2),
+      planHash: 'b'.repeat(64),
+      sourceRevision: 'c'.repeat(40),
+      operationTimeoutMs: 5_000,
+      activationAuthorizationHash: Result.getOrThrow(
+        executionActivationAuthorizationHash(Buffer.alloc(32, 10).toString('base64url')),
+      ),
+    }
+    const activation = {
+      schemaVersion: 'bayn.execution-controller-activation.v1',
+      controllerKey: config.controllerKey,
+      epoch: 1,
+      firstSequence: 0,
+      planHash: config.planHash,
+      sourceRevision: config.sourceRevision,
+    }
+    const deactivation = {
+      schemaVersion: 'bayn.execution-controller-deactivation.v1',
+      controllerKey: config.controllerKey,
+      epoch: activation.epoch,
+      planHash: config.planHash,
+      sourceRevision: config.sourceRevision,
+    }
+    let dueAtMs = 0
+    // Restate may round retry timers to the next second. Fail exactly one window regardless
+    // of where the five-second interval starts relative to those timer boundaries.
+    let failuresRemaining = executionControllerAdvanceMaximumAttempts(false)
+    const recoveryWindows: Array<Readonly<Record<string, string | number | boolean>>> = []
+    const attempts: Array<{ readonly sequence: number; readonly atMs: number; readonly succeeded: boolean }> = []
+    const controller = alwaysReplay(
+      makeBaynExecutionController(config, {
+        advance: async (command) => {
+          const nowMs = Clock.Clock.defaultValue().currentTimeMillisUnsafe()
+          const completedAt = new Date(nowMs).toISOString()
+          if (command.sequence === 0) {
+            dueAtMs = nowMs + 5_000
+            attempts.push({ sequence: 0, atMs: nowMs, succeeded: true })
+            return {
+              completedAt,
+              observation: {
+                result: 'SUCCESS' as const,
+                observedAt: completedAt,
+                outcome: 'RECOVERED' as const,
+                recoveryAction: 'WAITING' as const,
+                waitReason: 'JEV_POSITION_HELD' as const,
+              },
+              outcome: {
+                _tag: ExecutionControllerOutcome.Waiting,
+                receiptHash: 'a'.repeat(64),
+                nextDelayMs: 5_000,
+                nextWakeAt: new Date(dueAtMs).toISOString(),
+              },
+            }
+          }
+          if (failuresRemaining > 0) {
+            failuresRemaining--
+            attempts.push({ sequence: command.sequence, atMs: nowMs, succeeded: false })
+            throw new Error('Injected early-wake dependency failure')
+          }
+          attempts.push({ sequence: command.sequence, atMs: nowMs, succeeded: true })
+          return {
+            completedAt,
+            observation: {
+              result: 'SUCCESS' as const,
+              observedAt: completedAt,
+              outcome: 'RECOVERED' as const,
+              recoveryAction: 'WAITING' as const,
+              waitReason: 'JEV_POSITION_HELD' as const,
+            },
+            outcome: {
+              _tag: ExecutionControllerOutcome.Completed,
+              receiptHash: 'b'.repeat(64),
+              nextDelayMs: 60_000,
+            },
+          }
+        },
+        prepareActivation: () => Promise.resolve(),
+        projectState: () => Promise.resolve(),
+        log: async (_level, message, annotations) => {
+          if (message === 'Bayn execution controller scheduled a recovery window') recoveryWindows.push(annotations)
+        },
+      }),
+    )
+    const bridge = alwaysReplay(
+      restate.service({
+        name: 'ExecutionDeadlineRecoveryTestBridge',
+        handlers: {
+          activate: (ctx: restate.Context) => ctx.objectClient(controller, config.controllerKey).activate(activation),
+          status: (ctx: restate.Context) => ctx.objectClient(controller, config.controllerKey).status(undefined),
+          wake: (ctx: restate.Context, candidate: unknown) =>
+            ctx.objectClient(controller, config.controllerKey).wake(candidate),
+          deactivate: (ctx: restate.Context) =>
+            ctx.objectClient(controller, config.controllerKey).deactivate(deactivation),
+        },
+      }),
+    )
+    class LocalRestateResponseError extends Error {
+      constructor(
+        readonly status: number,
+        body: string,
+      ) {
+        super(`Local Restate returned ${status}: ${body}`)
+      }
+    }
+    const json = (url: string, body: unknown) =>
+      Effect.tryPromise({
+        try: async (signal) => {
+          const response = await fetch(url, {
+            method: 'POST',
+            body: JSON.stringify(body),
+            headers: { 'content-type': 'application/json' },
+            signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
+          })
+          if (!response.ok) throw new LocalRestateResponseError(response.status, await response.text())
+          return response.json() as Promise<unknown>
+        },
+        catch: (cause) => cause,
+      })
+    const invoke = (method: string, body: unknown = {}) =>
+      json(`${ingress}/ExecutionDeadlineRecoveryTestBridge/${method}`, body)
+    const stateAtSequence = (sequence: number, maximumAttempts: number) =>
+      invoke('status').pipe(
+        Effect.map((value) => Result.getOrThrow(decodeExecutionControllerState(value))),
+        Effect.flatMap((state) =>
+          state.nextSequence === sequence ? Effect.succeed(state) : Effect.fail('controller has not advanced'),
+        ),
+        Effect.retry({ schedule: Schedule.spaced('100 millis'), times: maximumAttempts }),
+      )
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const server = createServer(
+            restate.createEndpointHandler({ services: [controller, bridge, inactiveInference(config)] }),
+          )
+          yield* acquireRestateHttp2Server(server, 0)
+          const address = server.address()
+          if (address === null || typeof address === 'string') throw new Error('Missing local endpoint address')
+          yield* json(`${admin}/deployments`, { uri: `http://host.docker.internal:${address.port}`, force: true })
+          const uninitialized = yield* invoke('status').pipe(
+            Effect.retry({
+              while: (cause) => cause instanceof LocalRestateResponseError && cause.status === 404,
+              schedule: Schedule.spaced('100 millis'),
+              times: 100,
+            }),
+            Effect.timeout('15 seconds'),
+          )
+          expect(uninitialized).toBeNull()
+          yield* invoke('activate')
+          yield* Effect.addFinalizer(() => invoke('deactivate').pipe(Effect.ignore))
+          const armed = yield* stateAtSequence(1, 100)
+          expect(armed.nextDueAt).toBe(new Date(dueAtMs).toISOString())
+          const snapshotHash = '1'.repeat(64)
+          yield* invoke('wake', {
+            schemaVersion: 'bayn.execution-wakeup.v1',
+            _tag: 'BrokerObservation',
+            sourceRevision: config.sourceRevision,
+            eventId: snapshotHash,
+            snapshotHash,
+            observedAt: new Date(dueAtMs - 4_900).toISOString(),
+          })
+          // Wait well under 30s (at most 10s total) for the bounded deadline recovery to advance to sequence 2.
+          const completed = yield* stateAtSequence(2, 100)
+          expect(completed).toMatchObject({ active: true, epoch: 1, nextSequence: 2 })
+          expect(recoveryWindows).toHaveLength(1)
+          expect(Number(recoveryWindows[0]!['recoveryDelayMs'])).toBeLessThan(executionControllerRecoveryTickDelayMs)
+          expect(attempts.filter((a) => a.sequence === 1 && !a.succeeded)).toHaveLength(
+            executionControllerAdvanceMaximumAttempts(false),
+          )
+          const succeeded = attempts.find((a) => a.sequence === 1 && a.succeeded)
+          expect(succeeded).toBeDefined()
+          expect(succeeded!.atMs).toBeGreaterThanOrEqual(dueAtMs)
+          expect(succeeded!.atMs - dueAtMs).toBeLessThan(2_000)
+        }),
+      ),
+    )
+  }, 45_000)
 })

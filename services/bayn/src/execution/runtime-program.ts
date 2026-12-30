@@ -1,10 +1,10 @@
-import { hasCompositeEntryProtocol } from '../jev/protocol-features'
+import { hasBreakevenRatchetProtocol, isJevProtocolV55OrNewer, isJevProtocolV60 } from '../jev/protocol-features'
 import { be30Config, be30ConfigForProtocol } from './be30'
 import { Cause, Effect, Result } from 'effect'
 import { getNextSnapshot, initialTransition, setup } from 'xstate'
 import type { CryptoTakerFeeBps } from '../broker/crypto-fees'
 import { instrumentMarket, MarketKind } from '../instruments'
-import { OrderSide } from './contracts'
+import { IntentState, OrderSide } from './contracts'
 import type { JevExitTarget } from '../jev/exit'
 import { BrokerEnvironment } from '../broker/identity'
 import type { VerifiedProtectionReleaseSchema } from './protection-release'
@@ -20,6 +20,7 @@ import {
   type ExecuteProtectionGroupRatchetInput,
 } from './breakeven-ratchet'
 import type { PersistedCapitalGrantStoreShape } from '../db/persisted-capital-grant'
+import type { FinalExecutionRiskContext } from '../db/reconciliation/types'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import type { Policy } from '../risk'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
@@ -74,10 +75,8 @@ export interface ExecutionProgramDependencies {
   readonly riskPolicy: Policy
   readonly readFinalExecutionRiskContext: (
     observedAt: string,
-  ) => Effect.Effect<
-    { readonly dailyTradedNotionalMicros: string; readonly peakEquityMicros: string },
-    FinalSubmitAuthorizationFailure
-  >
+    committedEntryIntentId?: string,
+  ) => Effect.Effect<FinalExecutionRiskContext, FinalSubmitAuthorizationFailure>
   readonly currentUtcInstant: Effect.Effect<string, FinalSubmitAuthorizationFailure>
   /** The reviewed entry lease, checked at the final writer fence. */
   readonly entrySubmitExpiresAt?: string
@@ -99,11 +98,19 @@ interface FinalExecutionCapitalAuthorization {
   readonly persistedAuthority?: GrantedCapitalAuthority
 }
 
+const isV60Paper = (authority: MutationExecutionAuthority) =>
+  authority.brokerIdentity.environment === BrokerEnvironment.Sandbox &&
+  authority.strategy.name === 'jev' &&
+  isJevProtocolV60({ schemaVersion: authority.strategy.parameterSchemaVersion })
+
 const executionPolicyLimits = (
   authority: MutationExecutionAuthority,
   intent: Intent,
   dependencies: ExecutionProgramDependencies,
 ): Result.Result<ExecutionCapitalLimits, FinalSubmitAuthorizationFailure> => {
+  if (dependencies.riskPolicy.schemaVersion === 'bayn.execution-risk-policy.v8' && !isV60Paper(authority)) {
+    return Result.fail({ _tag: 'ExecutionRiskPolicyInvalid' as const })
+  }
   const policyHash = canonicalHashV1Result(dependencies.riskPolicy)
   if (Result.isFailure(policyHash)) {
     return Result.fail({ _tag: 'ExecutionRiskPolicyInvalid' as const })
@@ -159,13 +166,21 @@ const finalBrokerAuthorization = (
   closeOnly: boolean,
   dependencies: ExecutionProgramDependencies,
   protectionProofId?: string,
+  regularEquityCloseAt?: string,
 ): Effect.Effect<
   { readonly account: Account; readonly entryCryptoFeeBound: CryptoTakerFeeBps | null },
   FinalSubmitAuthorizationFailure
 > => {
   return Effect.gen(function* () {
+    const shouldReadCommittedEntry =
+      !closeOnly &&
+      protectionProofId === undefined &&
+      isV60Paper(authority) &&
+      dependencies.riskPolicy.schemaVersion === 'bayn.execution-risk-policy.v8'
     const readRiskContext = dependencies.currentUtcInstant.pipe(
-      Effect.flatMap(dependencies.readFinalExecutionRiskContext),
+      Effect.flatMap((observedAt) =>
+        dependencies.readFinalExecutionRiskContext(observedAt, shouldReadCommittedEntry ? intent.intentId : undefined),
+      ),
     )
     const protectedRiskContext = protectionProofId === undefined ? undefined : yield* readRiskContext
     let snapshot: ExecutionBrokerSubmitSnapshot
@@ -190,7 +205,10 @@ const finalBrokerAuthorization = (
         dependencies.readProtectionSubmit === undefined
       )
         return yield* Effect.fail({ _tag: 'ProtectionReleaseUnavailable' as const })
-      const asset = yield* dependencies.brokerRead.assetBySymbol(intent.symbol, AssetReadPurpose.ExecutionAuthorization)
+      const asset = yield* (dependencies.brokerRead.projection?.fresh ?? dependencies.brokerRead).assetBySymbol(
+        intent.symbol,
+        AssetReadPurpose.ExecutionAuthorization,
+      )
       const proof = yield* dependencies.readProtectionSubmit(intent.intentId, protectionProofId)
       if (proof === undefined) return yield* Effect.fail({ _tag: 'BrokerStateStale' as const, protectionProofId })
       snapshot = {
@@ -206,6 +224,8 @@ const finalBrokerAuthorization = (
       }
     }
     const riskContext = protectedRiskContext ?? (yield* readRiskContext)
+    const openingShort = shouldReadCommittedEntry && intent.protection?._tag === 'EquityShortBracket'
+    const reference = riskContext.committedEntryReferencePriceMicros
     const observedAt = yield* dependencies.currentUtcInstant
     const refreshedAuthority =
       capital.persistedAuthority === undefined
@@ -225,9 +245,15 @@ const finalBrokerAuthorization = (
         maxNetExposureMicros: dependencies.riskPolicy.maxNetExposureMicros,
         currentDailyTradedNotionalMicros: riskContext.dailyTradedNotionalMicros,
         maxDailyTradedNotionalMicros: dependencies.riskPolicy.maxDailyTradedNotionalMicros,
+        dayStartEquityMicros: riskContext.dayStartEquityMicros,
         peakEquityMicros: riskContext.peakEquityMicros,
         maxDrawdownMicros: dependencies.riskPolicy.maxDrawdownMicros,
         ...(capital.hardCloseLimits === undefined ? {} : { hardCloseLimits: capital.hardCloseLimits }),
+        ...(regularEquityCloseAt === undefined ? {} : { regularEquityCloseAt }),
+        riskPolicySchemaVersion: dependencies.riskPolicy.schemaVersion,
+        ...(riskContext.sessionDrawdown === undefined ? {} : { sessionDrawdown: riskContext.sessionDrawdown }),
+        committedXenonTripleRisk: shouldReadCommittedEntry && riskContext.committedXenonTripleRisk === true,
+        ...(openingShort && reference !== undefined ? { committedShortBidMicros: BigInt(reference) } : {}),
       },
     )
     if (Result.isFailure(validation)) return yield* Effect.fail(validation.failure)
@@ -274,6 +300,7 @@ export const authorizeFinalBrokerSubmit = <A, E, R>(
   dependencies: ExecutionProgramDependencies,
   protectionProofId?: string,
   resolvedCloseOnly?: boolean,
+  regularEquityCloseAt?: string,
 ): Effect.Effect<A, E | FinalSubmitAuthorizationFailure, R> =>
   Effect.suspend(() => {
     let transmission = initialTransition(submitTransmissionMachine)[0]
@@ -297,6 +324,17 @@ export const authorizeFinalBrokerSubmit = <A, E, R>(
           const startedIntent = yield* readFinalSubmitRisk(intent.intentId, dependencies)
           if (protectionProofId !== undefined && !canonicalJsonEqualV1(intent, startedIntent.intent))
             return yield* Effect.fail({ _tag: 'ProtectionCloseIntentChanged' as const })
+          // A committed risk flag belongs to one executable order, not just its decision hash.
+          // Only the transition from Approved to IoStarted may differ at this boundary.
+          if (
+            !closeOnly &&
+            isV60Paper(authority) &&
+            !canonicalJsonEqualV1(
+              intent.state === IntentState.Approved ? { ...intent, state: IntentState.IoStarted } : intent,
+              startedIntent.intent,
+            )
+          )
+            return yield* Effect.fail({ _tag: 'InvalidRiskDecision' as const, operationLabel: 'V60 entry submit' })
           yield* validateFinalSubmitTime(startedIntent, dependencies, closeOnly)
           const capital = yield* finalExecutionGrantAuthorization(authority, intent, dependencies)
           yield* validateFinalSubmitTime(startedIntent, dependencies, closeOnly)
@@ -307,6 +345,7 @@ export const authorizeFinalBrokerSubmit = <A, E, R>(
             closeOnly,
             dependencies,
             protectionProofId,
+            regularEquityCloseAt,
           )
           const transmitAt = yield* validateFinalSubmitTime(startedIntent, dependencies, closeOnly)
           yield* Effect.fromResult(
@@ -390,6 +429,7 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
     submitExpiresAt?: string,
     protectionProofId?: string,
     resolvedCloseOnly?: boolean,
+    regularEquityCloseAt?: string,
   ): ExecutionProgramDependencies => {
     const scoped = scopeSubmitDeadline(dependencies, submitExpiresAt)
     return {
@@ -397,7 +437,15 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
       brokerMutation: makeAuthorityGuardedBrokerMutation(authority, {
         brokerMutation: scoped.brokerMutation,
         finalSubmitAuthorization: (intent, transmit) =>
-          authorizeFinalBrokerSubmit(mutationAuthority, intent, transmit, scoped, protectionProofId, resolvedCloseOnly),
+          authorizeFinalBrokerSubmit(
+            mutationAuthority,
+            intent,
+            transmit,
+            scoped,
+            protectionProofId,
+            resolvedCloseOnly,
+            regularEquityCloseAt,
+          ),
       }),
     }
   }
@@ -412,12 +460,12 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
     invalidateBrokerState: dependencies.brokerStateCache.invalidate,
     dryRunSubmit: (intentId: string) =>
       provideCoordinatorDependencies(dryRunSubmit(intentId), defaultCoordinatorDependencies),
-    submit: (intentId: string, consistencyDelayMs: number, submitExpiresAt: string) =>
+    submit: (intentId: string, consistencyDelayMs: number, submitExpiresAt: string, regularEquityCloseAt?: string) =>
       isCloseOnlyIntent(intentId).pipe(
         Effect.flatMap((closeOnly) =>
           provideCoordinatorDependencies(
             submit(intentId, consistencyDelayMs, closeOnly),
-            coordinatorDependencies(submitExpiresAt, undefined, closeOnly),
+            coordinatorDependencies(submitExpiresAt, undefined, closeOnly, regularEquityCloseAt),
           ),
         ),
       ),
@@ -448,7 +496,18 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
       }
       const command = input.be30
       const protocol = { schemaVersion: authority.strategy.parameterSchemaVersion }
-      const requiresBe30 = hasCompositeEntryProtocol(protocol)
+      if (isJevProtocolV55OrNewer(protocol))
+        return Effect.fail(
+          new ReplaceOrderError({
+            kind: ReplaceOrderErrorKind.FatalContract,
+            recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
+            message: `${protocol.schemaVersion} disables BE20/BE30 breakeven stop replacement`,
+            retryable: false,
+            sentToBroker: false,
+            brokerOrderId: input.parent.brokerOrderId,
+          }),
+        )
+      const requiresBe30 = hasBreakevenRatchetProtocol(protocol)
       if (command === undefined && !requiresBe30)
         return executeProtectionGroupBreakevenRatchet(input, guardedReplaceStopOrder)
       const expectedBeConfig = be30ConfigForProtocol(protocol)
@@ -510,63 +569,64 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
       exitTarget: JevExitTarget | undefined,
       reanchor?: boolean,
     ) =>
-      dependencies.brokerStateCache.invalidate.pipe(
-        Effect.andThen(
-          Effect.gen(function* () {
-            const observedAt = yield* dependencies.currentUtcInstant
-            let admission = yield* dependencies.intentStore.beginProtectionCancel(
-              intentId,
-              brokerOrderId,
-              observedAt,
-              exitTarget,
-              reanchor,
+      Effect.gen(function* () {
+        const observedAt = yield* dependencies.currentUtcInstant
+        let admission = yield* dependencies.intentStore.beginProtectionCancel(
+          intentId,
+          brokerOrderId,
+          observedAt,
+          exitTarget,
+          reanchor,
+        )
+        if (admission._tag === 'PendingUnknown' && admission.verifyWorkingOrder !== undefined) {
+          // No SQL lease spans this network read. A child lookup may omit its verified parent.
+          const { parentBrokerOrderId } = admission.verifyWorkingOrder
+          const fresh = dependencies.brokerRead.projection?.fresh ?? dependencies.brokerRead
+          const read = yield* fresh.orderById(brokerOrderId).pipe(Effect.result)
+          if (Result.isFailure(read)) {
+            return { _tag: 'PendingUnknown', command: admission.command } as const
+          }
+          const { value, evidence } = read.success
+          const retryObservedAt = yield* dependencies.currentUtcInstant
+          admission = yield* dependencies.intentStore.beginProtectionCancel(
+            intentId,
+            brokerOrderId,
+            retryObservedAt,
+            exitTarget,
+            reanchor,
+            {
+              requestedAt: admission.command.requestedAt,
+              startedAt: observedAt,
+              read: {
+                evidence,
+                value:
+                  parentBrokerOrderId !== null && value.parentBrokerOrderId === undefined
+                    ? { ...value, parentBrokerOrderId }
+                    : value,
+              },
+            },
+          )
+        }
+        switch (admission._tag) {
+          case 'NotEligible':
+            return { _tag: 'NotEligible' } as const
+          case 'PendingUnknown':
+            return admission
+          case 'Accepted':
+            return { _tag: 'Accepted', phase: 'Durable', receipt: admission.receipt } as const
+          case 'New': {
+            const receipt = yield* dependencies.brokerStateCache.invalidate.pipe(
+              Effect.andThen(defaultCoordinatorDependencies.brokerMutation.cancel(brokerOrderId)),
+              Effect.ensuring(dependencies.brokerStateCache.invalidate),
             )
-            if (admission._tag === 'PendingUnknown' && admission.verifyWorkingOrder !== undefined) {
-              // No SQL lease spans this network read. A child lookup may omit its verified parent.
-              const { parentBrokerOrderId } = admission.verifyWorkingOrder
-              const fresh = dependencies.brokerRead.projection?.fresh ?? dependencies.brokerRead
-              const read = yield* fresh.orderById(brokerOrderId).pipe(Effect.result)
-              if (Result.isFailure(read)) return { _tag: 'PendingUnknown', command: admission.command } as const
-              const { value, evidence } = read.success
-              admission = yield* dependencies.intentStore.beginProtectionCancel(
-                intentId,
-                brokerOrderId,
-                observedAt,
-                exitTarget,
-                reanchor,
-                {
-                  requestedAt: admission.command.requestedAt,
-                  read: {
-                    evidence,
-                    value:
-                      parentBrokerOrderId !== null && value.parentBrokerOrderId === undefined
-                        ? { ...value, parentBrokerOrderId }
-                        : value,
-                  },
-                },
-              )
+            const accepted = yield* dependencies.intentStore.recordProtectionCancelAccepted(admission.command, receipt)
+            if (accepted._tag === 'Accepted') {
+              return { _tag: 'Accepted', phase: 'Fresh', receipt: accepted.receipt } as const
             }
-            switch (admission._tag) {
-              case 'NotEligible':
-                return { _tag: 'NotEligible' } as const
-              case 'PendingUnknown':
-                return admission
-              case 'Accepted':
-                return { _tag: 'Accepted', phase: 'Durable', receipt: admission.receipt } as const
-              case 'New': {
-                const receipt = yield* defaultCoordinatorDependencies.brokerMutation.cancel(brokerOrderId)
-                const accepted = yield* dependencies.intentStore.recordProtectionCancelAccepted(
-                  admission.command,
-                  receipt,
-                )
-                return accepted._tag === 'Accepted'
-                  ? ({ _tag: 'Accepted', phase: 'Fresh', receipt: accepted.receipt } as const)
-                  : accepted
-              }
-            }
-          }),
-        ),
-      ),
+            return accepted
+          }
+        }
+      }),
     cancel: (
       intentId: string,
       consistencyDelayMs: number,

@@ -15,6 +15,7 @@ import { makeTigerBeetleRequestClient } from '../tigerbeetle-client'
 import { IsoDateSchema, strictParseOptions } from '../schemas'
 import type { WriterFenceService } from '../execution/writer-fence'
 import { ReportVerification, reportVerificationConcurrency, type ReportExpenseCoverage } from './verification'
+import { compareCodePoint } from '../compare'
 
 export interface ForwardInferenceExpenseSession {
   readonly sessionDate: string
@@ -113,7 +114,7 @@ export const readForwardInferenceExpenseSummary = (
       matchedQuoteHashes: coverage.flatMap((part) => part.matchedQuoteHashes).sort(),
       requestsWithCoverageIssues: coverage
         .flatMap((part) => part.requestsWithCoverageIssues)
-        .sort((a, b) => inferenceStageKey(a).localeCompare(inferenceStageKey(b))),
+        .sort((a, b) => compareCodePoint(inferenceStageKey(a), inferenceStageKey(b))),
       completeMeteredCoverage: coverage.every((part) => part.completeMeteredCoverage),
     })
   })

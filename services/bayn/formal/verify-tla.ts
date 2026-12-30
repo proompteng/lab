@@ -178,6 +178,13 @@ const faults = [
     violation: 'Temporal properties were violated.',
   },
   {
+    model: 'EntryRecovery',
+    name: 'stranded-second-unbound',
+    before: ' /\\ WF_vars(ExpireSecondUnbound)',
+    after: '',
+    violation: 'Temporal properties were violated.',
+  },
+  {
     model: 'MutationLedger',
     name: 'duplicate-dispatch',
     before: 'Start == /\\ MayStart',
@@ -225,6 +232,20 @@ const faults = [
     before: ' /\\ WF_vars(AttemptExit)',
     after: '',
     violation: 'Temporal properties were violated.',
+  },
+  {
+    model: 'PositionExitLiveness',
+    name: 'sibling-wait-blocks-partial-stop',
+    before: 'EffectiveExitAction == IF partialStopResidual /\\ siblingWaiting THEN "LIQUIDATE" ELSE "LIQUIDATE"',
+    after: 'EffectiveExitAction == IF partialStopResidual /\\ siblingWaiting THEN "WAIT" ELSE "LIQUIDATE"',
+    violation: 'Invariant PartialStopNotBlockedBySiblingWait is violated',
+  },
+  {
+    model: 'PositionExitLiveness',
+    name: 'close-due-downgrades-to-held',
+    before: "  /\\ closeDueDowngradedToHeld' = FALSE",
+    after: "  /\\ closeDueDowngradedToHeld' = (now >= MandatoryExitAt)",
+    violation: 'Invariant CloseDueNeverDowngradesToHeld is violated.',
   },
   {
     model: 'BrokerExecutionRaces',
@@ -430,6 +451,20 @@ const productionFaults = [
     before: "    (result.observation.waitReason === 'CLOSE_WINDOW_EXPIRED' ||\n",
     after: '    (false ||\n',
     test: 'position exit liveness throttles unavailable close data and suppresses expired close-window wakes',
+  },
+  {
+    name: 'close-due-leg-settled-downgrade-to-held',
+    file: 'src/observe-composition/cycle-scheduler-machines.ts',
+    before: "          { guard: 'closureLegSettledWhileCloseDue', target: 'AwaitingReconciliation' },",
+    after: "          { guard: 'closureLegSettledWhileCloseDue', target: 'ReturnHeld' },",
+    test: 'position exit liveness throttles unavailable close data and suppresses expired close-window wakes',
+  },
+  {
+    name: 'stranded-concurrent-unbound-expiry',
+    file: 'src/observe-composition/cycle-scheduler-machines.ts',
+    before: "          { guard: 'hasExpiredUnbound', target: 'TerminalizeExpiredUnbound' },",
+    after: "          { guard: 'hasExpiredUnbound', target: 'AdvanceActiveUnbound' },",
+    test: 'stream waits and named timers retain the original admission, binding and eligibility deadlines',
   },
   {
     name: 'wrong-side-short-protection-close',

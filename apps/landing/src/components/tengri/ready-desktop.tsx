@@ -486,10 +486,10 @@ export function ReadyDesktop({
       frame = window.requestAnimationFrame(() => {
         const visual = window.visualViewport
         if (mobile && visual && (visual.width <= 0 || visual.height <= 0)) return
-        desktopRef.current?.style.setProperty(
-          '--tengri-dock-space',
-          `${Math.max(0, 88 - (visual?.scale === 1 ? Math.max(0, window.innerHeight - visual.height) : 0))}px`,
-        )
+        const obscured = visual?.scale === 1 ? Math.max(0, window.innerHeight - visual.height) : 0
+        const dockSpace = Math.max(0, 88 - obscured)
+        desktopRef.current?.style.setProperty('--tengri-dock-space', `${dockSpace}px`)
+        desktopRef.current?.toggleAttribute('data-dock-obscured', mobile && dockSpace < 76)
         if (mobile && visual?.scale === 1) {
           desktopRef.current?.style.setProperty('--tengri-viewport-height', `${visual.height}px`)
           desktopRef.current?.style.setProperty('--tengri-viewport-offset', `${visual.offsetTop}px`)
@@ -915,6 +915,10 @@ export function ReadyDesktop({
                 <MemoizedAgentChat
                   user={user}
                   workspaceName={agent.displayName}
+                  workspaceUid={agent.uid}
+                  runtimeEpoch={agent.runtimeEpoch}
+                  dirtyEditor={dirtyCodeWindows.size > 0}
+                  operationActive={guestOperationActive}
                   onOpenCode={openCode}
                   desktopId={desktopId}
                   active={desktopWindow.id === windowState.activeWindowId}

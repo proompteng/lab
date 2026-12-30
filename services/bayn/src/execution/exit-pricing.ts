@@ -1,11 +1,13 @@
 import { Data, Result, Schema, SchemaTransformation } from 'effect'
 
 import { alpacaLimitPriceIncrementMicros, quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
+import { ceilDivNonNegative as ceilDiv } from '../fixed-point'
 import { canonicalHashV1Result } from '../hash'
 import { InstrumentSymbolSchema, instrumentMarket, MarketKind } from '../instruments'
 import { intradayInstantNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import { quantityScale } from '../quantity'
 import { PositiveMicrosSchema, Sha256Schema, UtcSourceTimestampSchema, strictParseOptions } from '../schemas'
+import type { ExecutionIntentPricing } from './intent-pricing'
 
 export const EXIT_PRICING_BPS_SCALE = 10_000n
 
@@ -121,6 +123,7 @@ export type GuardedExitPricingRejectionReason =
   | 'INVALID_QUOTE_CLOCK'
   | 'STALE_QUOTE'
   | 'CROSSED_QUOTE'
+  | 'ZERO_DISPLAYED_SIZE'
   | 'MISSING_VERIFIED_ANCHOR'
   | 'STALE_TRADE'
   | 'INVALID_TRADE_CLOCK'
@@ -224,8 +227,6 @@ const ageNanosAt = (eventAtIso: string, ingestedAtIso: string, observedAtNanos: 
   const ingestedAt = intradayInstantNanos(ingestedAtIso)
   return eventAt <= ingestedAt && ingestedAt <= observedAtNanos ? observedAtNanos - eventAt : null
 }
-
-const ceilDiv = (numerator: bigint, denominator: bigint): bigint => (numerator + denominator - 1n) / denominator
 
 const quantizeWithMinTick = (priceMicros: bigint, direction: 'DOWN' | 'UP'): bigint => {
   const tick = alpacaLimitPriceIncrementMicros(priceMicros)
@@ -499,4 +500,195 @@ export const deriveAdaptiveStopLimitCollar = (
     stopLimitPriceMicros,
     collarDriver,
   })
+}
+
+/**
+ * Quote-only liquidation exit pricing policy for Kafka `LIQUIDATION` snapshots (which carry
+ * verified quotes without trades/bars). Allows normal tight/moderate quotes (<= 20 bps) while
+ * failing closed on every > 20 bps wide IEX stub quote (eliminating all 45 historical > 20 bps
+ * live forced-close blowups including 2026-11-12 AMZN -489.3 bp and 2026-12-18 MU -43.0 bp).
+ */
+export const defaultQuoteOnlyLiquidationExitPricingPolicy: GuardedExitPricingPolicy = Object.freeze({
+  ...defaultGuardedExitPricingPolicy,
+  tightSpreadThresholdBps: 20,
+})
+
+export type GuardedCloseReason =
+  | 'PROFIT_TARGET'
+  | 'MAXIMUM_HOLD'
+  | 'PROTECTIVE_STOP'
+  | 'PROTECTION_RELEASED'
+  | 'OPPOSITE_BAND_EXIT'
+  | 'SESSION_CLOSE'
+
+export const exitUrgencyForCloseReason = (reason?: GuardedCloseReason): ExitUrgency => {
+  if (reason === 'PROFIT_TARGET') return 'PROFIT_TARGET'
+  if (reason === 'MAXIMUM_HOLD') return 'PASSIVE_TIMED'
+  return 'URGENT_CLOSE'
+}
+
+export interface GuardEquityClosingQuoteInput {
+  readonly symbol: string
+  readonly positionSide: ExitPositionSide
+  readonly urgency?: ExitUrgency
+  readonly quantityAtoms?: bigint
+  readonly observedAt: string
+  readonly quote: GuardedExitQuote
+  readonly bidSize?: number
+  readonly askSize?: number
+  readonly trade?: GuardedExitTrade | null
+  readonly priorBarCloseMicros?: bigint
+  readonly minimumSellPriceMicros?: bigint
+  readonly maximumBuyPriceMicros?: bigint
+  readonly maximumQuoteAgeMs?: number
+  readonly clockSkewAllowanceMs?: number
+  readonly policy?: GuardedExitPricingPolicy
+}
+
+const normalizeSkewedIngestedAt = (
+  eventAt: string,
+  ingestedAt: string,
+  observedAt: string,
+  clockSkewAllowanceMs: number,
+): string => {
+  if (clockSkewAllowanceMs <= 0) return ingestedAt
+  try {
+    const eventNanos = intradayInstantNanos(eventAt)
+    const ingestedNanos = intradayInstantNanos(ingestedAt)
+    const observedNanos = intradayInstantNanos(observedAt)
+    if (eventNanos > observedNanos) return ingestedAt
+    const skewNanos = millisecondsAsNanos(clockSkewAllowanceMs)
+    if (ingestedNanos < eventNanos && eventNanos - ingestedNanos <= skewNanos) return eventAt
+    if (ingestedNanos > observedNanos && ingestedNanos - observedNanos <= skewNanos) return observedAt
+    return ingestedAt
+  } catch {
+    return ingestedAt
+  }
+}
+
+/**
+ * Guards an equity closing quote using `deriveGuardedExitPricing`.
+ * Automatically selects `defaultQuoteOnlyLiquidationExitPricingPolicy` when neither a fresh trade
+ * nor a prior bar close is provided (quote-only `LIQUIDATION` snapshots), and normalizes collector
+ * NTP skew on `ingestedAt` only within `clockSkewAllowanceMs`.
+ */
+export const guardEquityClosingQuote = (
+  input: GuardEquityClosingQuoteInput,
+): Result.Result<GuardedExitPricingDecision, GuardedExitPricingError> => {
+  const hasSecondaryAnchor =
+    (input.trade !== undefined && input.trade !== null) || input.priorBarCloseMicros !== undefined
+  const basePolicy =
+    input.policy ??
+    (hasSecondaryAnchor ? defaultGuardedExitPricingPolicy : defaultQuoteOnlyLiquidationExitPricingPolicy)
+  const policy: GuardedExitPricingPolicy =
+    input.policy === undefined && input.maximumQuoteAgeMs !== undefined
+      ? {
+          ...basePolicy,
+          maximumQuoteAgeMs: Math.min(30_000, Math.max(100, input.maximumQuoteAgeMs)),
+        }
+      : basePolicy
+  const skewMs = input.clockSkewAllowanceMs ?? 0
+  const executableSideSize = input.positionSide === 'SHORT' ? input.askSize : input.bidSize
+  if (executableSideSize !== undefined && (!Number.isFinite(executableSideSize) || executableSideSize <= 0)) {
+    return failExit(
+      'ZERO_DISPLAYED_SIZE',
+      input.positionSide === 'SHORT'
+        ? 'SHORT closing quote requires positive displayed ask size'
+        : 'LONG closing quote requires positive displayed bid size',
+    )
+  }
+  const normalizedQuote: GuardedExitQuote = {
+    ...input.quote,
+    ingestedAt: normalizeSkewedIngestedAt(input.quote.eventAt, input.quote.ingestedAt, input.observedAt, skewMs),
+  }
+  return deriveGuardedExitPricing(
+    {
+      symbol: input.symbol,
+      positionSide: input.positionSide,
+      urgency: input.urgency ?? 'URGENT_CLOSE',
+      quantityAtoms: input.quantityAtoms ?? quantityScale,
+      observedAt: input.observedAt,
+      quote: normalizedQuote,
+      trade: input.trade ?? null,
+      ...(input.priorBarCloseMicros === undefined ? {} : { priorBarCloseMicros: input.priorBarCloseMicros }),
+      ...(input.minimumSellPriceMicros === undefined ? {} : { minimumSellPriceMicros: input.minimumSellPriceMicros }),
+      ...(input.maximumBuyPriceMicros === undefined ? {} : { maximumBuyPriceMicros: input.maximumBuyPriceMicros }),
+    },
+    policy,
+  )
+}
+
+export interface GuardedForcedCloseIntentPricing extends ExecutionIntentPricing {
+  readonly decision: GuardedExitPricingDecision
+}
+
+/**
+ * Bridges `deriveGuardedExitPricing` directly to `ExecutionIntentPricing` while preserving the full
+ * canonical `GuardedExitPricingDecision` audit payload.
+ */
+export const deriveGuardedForcedCloseIntentPricing = (
+  input: unknown,
+  policyInput: unknown = defaultGuardedExitPricingPolicy,
+): Result.Result<GuardedForcedCloseIntentPricing, GuardedExitPricingError> =>
+  Result.map(deriveGuardedExitPricing(input, policyInput), (decision) => ({
+    expectedExecutionPriceMicros: decision.limitPriceMicros,
+    notionalLimitMicros: decision.notionalLimitMicros,
+    decision,
+  }))
+
+export interface AdaptiveStopCollarContext {
+  readonly policy?: AdaptiveStopCollarPolicy
+  readonly priorBarRangeBps: number
+  readonly displayedSpreadBps: number
+}
+
+export interface ProtectiveStopLimitResolution {
+  readonly stopPriceMicros: string
+  readonly stopLimitPriceMicros: string
+  readonly effectiveCollarBps: number | null
+  readonly collarDriver: AdaptiveStopCollarDriver | null
+  readonly adaptivePolicyHash: string | null
+}
+
+/**
+ * Opt-in protective stop-limit collar resolution.
+ * When `adaptive` is omitted, returns the exact static `stopLimitPriceMicros` unchanged (preserving
+ * byte-for-byte pinned v44..v54 behavior). When provided, computes `stopLimitPriceMicros` via
+ * `deriveAdaptiveStopLimitCollar` while keeping `stopPriceMicros` strictly invariant.
+ */
+export const resolveProtectiveStopLimitPrices = (input: {
+  readonly symbol: string
+  readonly positionSide: ExitPositionSide
+  readonly stopPriceMicros: string
+  readonly staticStopLimitPriceMicros: string
+  readonly adaptive?: AdaptiveStopCollarContext
+}): Result.Result<ProtectiveStopLimitResolution, GuardedExitPricingError> => {
+  if (input.adaptive === undefined) {
+    return Result.succeed({
+      stopPriceMicros: input.stopPriceMicros,
+      stopLimitPriceMicros: input.staticStopLimitPriceMicros,
+      effectiveCollarBps: null,
+      collarDriver: null,
+      adaptivePolicyHash: null,
+    })
+  }
+  return Result.map(
+    deriveAdaptiveStopLimitCollar(
+      {
+        symbol: input.symbol,
+        positionSide: input.positionSide,
+        stopPriceMicros: input.stopPriceMicros,
+        priorBarRangeBps: input.adaptive.priorBarRangeBps,
+        displayedSpreadBps: input.adaptive.displayedSpreadBps,
+      },
+      input.adaptive.policy ?? defaultAdaptiveStopCollarPolicy,
+    ),
+    (decision) => ({
+      stopPriceMicros: input.stopPriceMicros,
+      stopLimitPriceMicros: decision.stopLimitPriceMicros.toString(),
+      effectiveCollarBps: decision.effectiveCollarBps,
+      collarDriver: decision.collarDriver,
+      adaptivePolicyHash: decision.policyHash,
+    }),
+  )
 }

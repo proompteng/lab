@@ -1,7 +1,7 @@
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Result } from 'effect'
 
-import type { BrokerEventInput, PositionSnapshotInput } from '../../broker/observations'
+import type { BrokerEventInput, FillEventInput, PositionSnapshotInput } from '../../broker/observations'
 import { Broker } from '../../execution/contracts'
 import type { WriterFenceService } from '../../execution/writer-fence'
 import { isSha256, isStrictNonEmptyString, isUtcSourceTimestamp } from '../../schemas'
@@ -17,7 +17,7 @@ import {
   selectLatestOrderVersions,
   validateStoredPositionSnapshot,
   type OrderVersionDecision,
-} from './decisions'
+} from '../../execution/store-decisions'
 import { failExecutionStore, liftStoreDecision, runExecutionOperation } from './errors'
 import {
   decodeBrokerEvent,
@@ -27,14 +27,16 @@ import {
   decodeEventIdRows,
   decodeEventInput,
   decodeEventRows,
+  decodeFillBatchLookupRows,
   decodeHistoryEventRows,
   decodeLastSequence,
   decodePositionSnapshotInput,
   decodePositionSnapshotRows,
   decodeSnapshotIdRows,
   type CompleteHistoryFingerprintRow,
+  type EventRow,
   type HistoryEventRow,
-} from './rows'
+} from '../../execution/store-rows'
 
 const COMPLETE_HISTORY_FAST_PATH_MIN_INPUTS = 32
 const MAX_COMPLETE_HISTORY_CACHE_ACCOUNTS = 32
@@ -70,10 +72,9 @@ export interface BrokerEventInterpreter {
   readonly completeHistory: (
     inputs: readonly HistoryEventInput[],
   ) => Effect.Effect<ReadonlySet<string>, ExecutionStoreError>
-  readonly append: (
-    input: BrokerEventInput,
-    positionSnapshotId?: string,
-  ) => Effect.Effect<EventReceipt, ExecutionStoreError>
+  readonly appendFills: (
+    inputs: readonly FillEventInput[],
+  ) => Effect.Effect<readonly EventReceipt[], ExecutionStoreError>
   readonly ingest: (input: BrokerEventInput) => Effect.Effect<EventReceipt, ExecutionStoreError>
   readonly ingestPositions: (
     input: PositionSnapshotInput,
@@ -875,5 +876,220 @@ export const makeBrokerEventInterpreter = (
       ),
     )
 
-  return { append, completeHistory, ingest, ingestPositions }
+  const appendFills = (
+    inputs: readonly FillEventInput[],
+  ): Effect.Effect<readonly EventReceipt[], ExecutionStoreError> =>
+    runExecutionOperation(
+      'ingest',
+      Effect.gen(function* () {
+        const first = inputs[0]
+        if (first === undefined) return []
+        if (inputs.some((input) => input.broker !== first.broker || input.accountId !== first.accountId)) {
+          return yield* failExecutionStore('ingest', 'invariant', 'broker history spans multiple accounts')
+        }
+        const seenContentBySourceId = new Map<string, string>()
+        const uniqueSourceEventIds: string[] = []
+        for (const input of inputs) {
+          const previousHash = seenContentBySourceId.get(input.sourceEventId)
+          if (previousHash !== undefined) {
+            if (previousHash !== input.contentHash) {
+              return yield* failExecutionStore(
+                'ingest',
+                'conflict',
+                'broker source identity was reused with different content',
+              )
+            }
+          } else {
+            seenContentBySourceId.set(input.sourceEventId, input.contentHash)
+            uniqueSourceEventIds.push(input.sourceEventId)
+          }
+        }
+
+        yield* sql`SELECT pg_advisory_xact_lock(hashtextextended(${`${first.broker}:${first.accountId}`}, 0))`
+
+        const lookupRows = yield* sql<Record<string, unknown>>`
+          WITH existing AS (
+            SELECT
+              source_event_id,
+              event_id,
+              event_kind,
+              normalized_content_hash AS content_hash,
+              source_sequence::text AS source_sequence
+            FROM broker_events
+            WHERE broker = ${first.broker}
+              AND account_id = ${first.accountId}
+              AND source_event_id = ANY(${uniqueSourceEventIds}::text[])
+          ),
+          last_seq AS (
+            SELECT COALESCE(max(source_sequence), -1)::text AS last_sequence
+            FROM broker_events
+            WHERE broker = ${first.broker}
+              AND account_id = ${first.accountId}
+          )
+          SELECT
+            e.source_event_id,
+            e.event_id,
+            e.event_kind,
+            e.content_hash,
+            e.source_sequence,
+            l.last_sequence
+          FROM last_seq AS l
+          LEFT JOIN existing AS e ON true
+        `.pipe(Effect.flatMap(decodeFillBatchLookupRows))
+
+        const firstLookup = lookupRows[0]
+        if (firstLookup === undefined) {
+          return yield* failExecutionStore('ingest', 'invariant', 'broker event sequence lookup returned no rows')
+        }
+        let currentLastSequence = firstLookup.last_sequence
+        const existingBySourceId = new Map<string, EventRow[]>()
+        for (const row of lookupRows) {
+          if (row.source_event_id === null) continue
+          if (
+            row.event_id === null ||
+            row.event_kind === null ||
+            row.content_hash === null ||
+            row.source_sequence === null
+          ) {
+            return yield* failExecutionStore('ingest', 'invariant', 'stored broker event row is incomplete')
+          }
+          const group = existingBySourceId.get(row.source_event_id)
+          const eventRow: EventRow = {
+            event_id: row.event_id,
+            event_kind: row.event_kind,
+            content_hash: row.content_hash,
+            source_sequence: row.source_sequence,
+          }
+          if (group !== undefined) group.push(eventRow)
+          else existingBySourceId.set(row.source_event_id, [eventRow])
+        }
+
+        const resolvedBySourceId = new Map<string, EventReceipt>()
+        const toInsert: {
+          readonly input: FillEventInput
+          readonly eventId: string
+          readonly sourceSequence: string
+        }[] = []
+        const receipts: EventReceipt[] = []
+        for (const input of inputs) {
+          const alreadyResolved = resolvedBySourceId.get(input.sourceEventId)
+          if (alreadyResolved !== undefined) {
+            receipts.push({ ...alreadyResolved, deduplicated: true })
+            continue
+          }
+          const decision = yield* liftStoreDecision(
+            'ingest',
+            decideBrokerEventAppend(input, existingBySourceId.get(input.sourceEventId) ?? []),
+          )
+          if (decision._tag === 'ReplayBrokerEvent') {
+            resolvedBySourceId.set(input.sourceEventId, decision.receipt)
+            receipts.push(decision.receipt)
+            continue
+          }
+          const sourceSequence = yield* liftStoreDecision('ingest', decideNextSourceSequence(currentLastSequence))
+          currentLastSequence = sourceSequence
+          yield* decodeBrokerEvent({
+            ...input,
+            schemaVersion: 'bayn.paper-broker-event.v1',
+            eventId: decision.eventId,
+            sourceSequence,
+          })
+          const receipt: EventReceipt = { eventId: decision.eventId, sourceSequence, deduplicated: false }
+          resolvedBySourceId.set(input.sourceEventId, receipt)
+          toInsert.push({ input, eventId: decision.eventId, sourceSequence })
+          receipts.push(receipt)
+        }
+
+        if (toInsert.length > 0) {
+          const eventRows = toInsert.map((item) => ({
+            event_id: item.eventId,
+            content_hash: item.input.contentHash,
+            source_event_id: item.input.sourceEventId,
+            source_sequence: item.sourceSequence,
+            occurred_at: item.input.occurredAt,
+            observed_at: item.input.observedAt,
+          }))
+          yield* sql`
+            INSERT INTO broker_events (
+              event_id, schema_version, content_hash, normalized_content_hash, event_kind, broker, account_id,
+              source_event_id, source_sequence, occurred_at, observed_at
+            )
+            SELECT
+              r.event_id,
+              'bayn.paper-broker-event.v1',
+              r.content_hash,
+              r.content_hash,
+              'FILL',
+              ${first.broker},
+              ${first.accountId},
+              r.source_event_id,
+              r.source_sequence::numeric,
+              r.occurred_at::timestamptz,
+              r.observed_at::timestamptz
+            FROM jsonb_to_recordset(${JSON.stringify(eventRows)}::jsonb) AS r(
+              event_id text,
+              content_hash text,
+              source_event_id text,
+              source_sequence text,
+              occurred_at text,
+              observed_at text
+            )
+          `
+
+          const fillRows = toInsert.map((item) => ({
+            event_id: item.eventId,
+            schema_version: item.input.fill.schemaVersion,
+            fill_id: item.input.fill.fillId,
+            broker_order_id: item.input.fill.brokerOrderId,
+            client_order_id: item.input.fill.clientOrderId,
+            intent_id: item.input.fill.intentId ?? null,
+            symbol: item.input.fill.symbol,
+            side: item.input.fill.side,
+            quantity_atoms: item.input.fill.quantityAtoms,
+            price_atoms: item.input.fill.priceAtoms,
+            fee_micros: item.input.fill.feeMicros,
+            source_timestamp: item.input.sourceTimestamp,
+          }))
+          yield* sql`
+            INSERT INTO fills (
+              event_id, account_id, schema_version, fill_id, broker_order_id, client_order_id, intent_id,
+              symbol, side, quantity_atoms, price_atoms, fee_micros, source_timestamp
+            )
+            SELECT
+              r.event_id,
+              ${first.accountId},
+              r.schema_version,
+              r.fill_id,
+              r.broker_order_id,
+              r.client_order_id,
+              r.intent_id,
+              r.symbol,
+              r.side,
+              r.quantity_atoms::numeric,
+              r.price_atoms::numeric,
+              r.fee_micros::numeric,
+              r.source_timestamp
+            FROM jsonb_to_recordset(${JSON.stringify(fillRows)}::jsonb) AS r(
+              event_id text,
+              schema_version text,
+              fill_id text,
+              broker_order_id text,
+              client_order_id text,
+              intent_id text,
+              symbol text,
+              side text,
+              quantity_atoms text,
+              price_atoms text,
+              fee_micros text,
+              source_timestamp text
+            )
+          `
+          completeHistoryCache.delete(`${first.broker}:${first.accountId}`)
+        }
+
+        return receipts
+      }),
+    )
+
+  return { appendFills, completeHistory, ingest, ingestPositions }
 }

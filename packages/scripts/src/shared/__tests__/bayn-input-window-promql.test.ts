@@ -28,6 +28,7 @@ const metrics = {
   activation: 'bayn_capital_activation_state{state="realized"}',
   open: 'bayn_cycle_submission_open_timestamp_seconds',
   lagging: 'bayn_execution_session_condition{condition="decision_lagging"}',
+  sessionOpen: 'bayn_execution_session_submission_open_timestamp_seconds',
   missingCycleAlertStart: 'bayn_execution_missing_cycle_alert_start_timestamp_seconds',
   missingCycleCutoff: 'bayn_execution_missing_cycle_cutoff_timestamp_seconds',
 } as const
@@ -46,6 +47,7 @@ const defaults: Record<Metric, string> = {
   activation: '1+0x10',
   open: '0+0x10',
   lagging: '0+0x10',
+  sessionOpen: '0+0x10',
   missingCycleAlertStart: '0+0x10',
   missingCycleCutoff: '0+0x10',
 }
@@ -246,6 +248,35 @@ test('evaluates input-window gates, replica identity, de-duplication and alert d
       { alertname: input.alert, eval_time: '9m', exp_alerts: [] },
     ],
   })
+  const premarket = group.rules.find(({ alert }) => alert === 'BaynPremarketReplayMissing')
+  if (!premarket) throw new Error('Missing premarket alert')
+  selected.push(premarket)
+  for (const [outcome, fires] of [
+    ['missing', true],
+    ['failure', true],
+    ['success', false],
+  ] as const) {
+    const values = series({ sessionOpen: '360+0x12' })
+    if (outcome !== 'missing')
+      values.push({
+        series: `ci_workflows_completed{workflow="bayn-premarket.yml",event="schedule",window="1h",outcome="${outcome}"}`,
+        values: '1+0x12',
+      })
+    cases.push({
+      name: `premarket run ${outcome}`,
+      interval: '30s',
+      input_series: values,
+      alert_rule_test: [
+        { alertname: premarket.alert, eval_time: '45s', exp_alerts: [] },
+        {
+          alertname: premarket.alert,
+          eval_time: '1m',
+          exp_alerts: fires ? [{ exp_labels: premarket.labels, exp_annotations: premarket.annotations }] : [],
+        },
+        { alertname: premarket.alert, eval_time: '6m', exp_alerts: [] },
+      ],
+    })
+  }
   const directory = mkdtempSync(join(tmpdir(), 'bayn-input-window-promql-'))
   try {
     writeFileSync(

@@ -1,5 +1,7 @@
 import type { PgClient } from '@effect/sql-pg'
 
+import { ClosureDocumentPaths, jsonbText, jsonbTimestamptz, jsonbValue } from './jsonb-paths'
+
 /** Immutable entry, closure and residual-close instructions; callers apply their account and window scope. */
 export const executionDecisionRows = (sql: PgClient.PgClient) => sql`
             SELECT
@@ -15,19 +17,19 @@ export const executionDecisionRows = (sql: PgClient.PgClient) => sql`
             UNION ALL
             SELECT
               cycle.cycle_id,
-              closure.document #>> '{document,contentHash}' AS decision_hash,
-              closure.document -> 'document' AS document,
-              (closure.document ->> 'createdAt')::timestamptz AS created_at
+              ${jsonbText('closure.document', ClosureDocumentPaths.contentHash)} AS decision_hash,
+              ${jsonbValue('closure.document', ClosureDocumentPaths.document)} AS document,
+              ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.createdAt)} AS created_at
             FROM autonomous_cycles AS cycle
             JOIN autonomous_cycle_paper_closures AS closure ON closure.cycle_id = cycle.cycle_id
-            WHERE closure.document #>> '{document,schemaVersion}' IN ('bayn.paper-cycle-decision.v1', 'bayn.paper-cycle-decision.v2')
+            WHERE ${jsonbText('closure.document', ClosureDocumentPaths.schemaVersion)} IN ('bayn.paper-cycle-decision.v1', 'bayn.paper-cycle-decision.v2')
             UNION ALL
             SELECT
               cycle.cycle_id,
-              replan.document #>> '{document,contentHash}' AS decision_hash,
-              replan.document -> 'document' AS document,
-              (replan.document ->> 'createdAt')::timestamptz AS created_at
+              ${jsonbText('replan.document', ClosureDocumentPaths.contentHash)} AS decision_hash,
+              ${jsonbValue('replan.document', ClosureDocumentPaths.document)} AS document,
+              ${jsonbTimestamptz('replan.document', ClosureDocumentPaths.createdAt)} AS created_at
             FROM autonomous_cycles AS cycle
             JOIN autonomous_cycle_paper_close_replans AS replan ON replan.cycle_id = cycle.cycle_id
-            WHERE replan.document #>> '{document,schemaVersion}' IN ('bayn.paper-cycle-decision.v1', 'bayn.paper-cycle-decision.v2')
+            WHERE ${jsonbText('replan.document', ClosureDocumentPaths.schemaVersion)} IN ('bayn.paper-cycle-decision.v1', 'bayn.paper-cycle-decision.v2')
 `

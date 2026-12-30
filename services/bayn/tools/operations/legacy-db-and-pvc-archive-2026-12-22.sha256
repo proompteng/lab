@@ -1,0 +1,28 @@
+# Bayn Legacy Database Tables & Unmounted PVCs Cold Archive Manifest (2026-12-22)
+#
+# Both artifacts were captured read-only from live cluster context `galactic-tailscale`
+# namespace `bayn`, uploaded to private Rook-Ceph RGW ObjectBucketClaim
+# `bayn/bayn-research-captures`, and verified byte-for-byte via SHA-256 on readback.
+
+# 1. PostgreSQL custom-format dump (`pg_dump --format=custom --compress=9`, 7,506,241 bytes)
+#    Source: pod `bayn-db-1` database `bayn`
+#    Exact archived table row counts (verified before and in dump):
+#      - intraday_archive_availability : 13,115
+#      - lifecycle_commands            :  5,829
+#      - broker_notification_receipts  :  4,355
+#      - evaluation_events             :  3,488
+#      - research_capture_chunks       :    234
+#      - evaluation_artifacts          :    102
+#      - gate_outcomes                 :     42
+#      - research_capture_seals        :     13
+#      - status_history                :     12
+#    Dropped via guarded migration `0263_drop_archived_legacy_tables.ts`.
+3a0afcece356773381bbd8726cc541121b916fe651f95d69d6164cea23824470  s3://bayn-research-captures-b7849792-71db-4b29-99b6-6b8c76dda60a/captures/v1/legacy-db-archive/bayn-legacy-9-tables-2026-12-22.dump-3a0afcece356773381bbd8726cc541121b916fe651f95d69d6164cea23824470
+
+# 2. Compressed tar archive (`tar -czf`, 27,424 bytes) of the 3 unmounted retained PVCs:
+#      - bayn/bayn-opencode-state (2Gi, rook-ceph-block)
+#      - bayn/bayn-macro-daily-sleeves-receipts (1Gi, rook-cephfs)
+#      - bayn/bayn-macro-daily-sleeves-receipts-rbd (1Gi, rook-ceph-block)
+#    GitOps manifests `argocd/applications/bayn/opencode-retained-state.yaml` and
+#    `argocd/applications/bayn/retained-daily-sleeve-receipts.yaml` retired from Kustomization.
+1296f3363664ecaaaac3299624d0bc744f4a79b63fc6a7a5bc5890c8e7db296f  s3://bayn-research-captures-b7849792-71db-4b29-99b6-6b8c76dda60a/captures/v1/legacy-pvc-archive/bayn-retired-3-pvcs-2026-12-22.tar.gz-1296f3363664ecaaaac3299624d0bc744f4a79b63fc6a7a5bc5890c8e7db296f

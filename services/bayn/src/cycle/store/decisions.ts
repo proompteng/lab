@@ -3,6 +3,7 @@ import { Result, Schema } from 'effect'
 import { legacyExecutionAuthorityToken } from '../../execution/legacy-wire'
 import { CycleDecisionDocumentSchema, type CycleDecisionDocument } from '../../shadow-decision-contract'
 import { TargetPlanStatus } from '../../target-planner/index'
+import { parseUtcMillis } from '../../time'
 import {
   CycleState,
   CycleTerminalReason,
@@ -244,14 +245,19 @@ export const decideBlock = (
   if (reason === CycleTerminalReason.MissedSubmission && observedAt < cycle.window.submissionCutoffAt) {
     return fail('invariant', 'missed-submission transition cannot precede the broker submission cutoff')
   }
-  if (
-    reason === CycleTerminalReason.UnusedEntryExpired &&
-    (cycle.schemaVersion !== 'bayn.autonomous-cycle.v4' ||
+  if (reason === CycleTerminalReason.UnusedEntryExpired) {
+    const observedAtMs = parseUtcMillis(observedAt)
+    const expiresAtMs = unusedEntryExpiresAt(cycle)
+    if (
+      cycle.schemaVersion !== 'bayn.autonomous-cycle.v4' ||
       cycle.bindings.snapshotId !== undefined ||
       cycle.bindings.decisionHash !== undefined ||
-      Date.parse(observedAt) < unusedEntryExpiresAt(cycle))
-  )
-    return fail('invariant', 'unused-entry expiry requires an unbound intraday cycle after its admission lease')
+      observedAtMs === undefined ||
+      !Number.isFinite(expiresAtMs) ||
+      observedAtMs < expiresAtMs
+    )
+      return fail('invariant', 'unused-entry expiry requires an unbound intraday cycle after its admission lease')
+  }
   if (observedAt < cycle.updatedAt) return fail('conflict', 'cycle update time cannot move backward')
   const decisionHash = cycle.bindings.decisionHash
   return cycle.state === CycleState.Active && decisionHash !== undefined

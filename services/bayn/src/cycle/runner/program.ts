@@ -7,7 +7,7 @@ import { BrokerRead } from '../../broker/alpaca/model'
 import { BrokerReadError, BrokerReadErrorKind } from '../../broker/alpaca/failures'
 import { Authority } from '../../execution/contracts'
 import { ExpiredIntentRiskDecision } from '../../execution/risk-clock'
-import { currentUtcInstant } from '../../time'
+import { currentUtcInstant, parseUtcMillis } from '../../time'
 import { withObservedStage } from '../../telemetry'
 import { IsoDateSchema } from '../../schemas'
 import { CycleState, CycleTerminalReason, type AutonomousCycle } from '../model'
@@ -70,51 +70,58 @@ export const discoverAutonomousCyclePass = <R>(
       ),
     )
     const store = yield* CycleStore
-    const existing = yield* store
-      .readAuthoritySlot({
-        qualificationRunId: context.cycleBindingId,
-        accountId: context.accountId,
-        executionSessionDate: sessionDate,
-      })
-      .pipe(
-        Effect.mapError((cause) =>
-          runnerError({
-            operation: 'read-authority-slot',
-            failure: 'store',
-            message: 'durable intraday cycle authority-slot read failed',
-            cause,
-          }),
-        ),
-      )
     const broker = yield* BrokerRead
-    const calendar = yield* broker.marketCalendar(query).pipe(
-      Effect.timeoutOrElse({
-        duration: 5_000,
-        orElse: () =>
-          Effect.fail(
-            new BrokerReadError({
+    const { existing, calendar } = yield* Effect.all(
+      {
+        existing: store
+          .readAuthoritySlot({
+            qualificationRunId: context.cycleBindingId,
+            accountId: context.accountId,
+            executionSessionDate: sessionDate,
+          })
+          .pipe(
+            Effect.mapError((cause) =>
+              runnerError({
+                operation: 'read-authority-slot',
+                failure: 'store',
+                message: 'durable intraday cycle authority-slot read failed',
+                cause,
+              }),
+            ),
+          ),
+        calendar: broker.marketCalendar(query).pipe(
+          Effect.timeoutOrElse({
+            duration: 5_000,
+            orElse: () =>
+              Effect.fail(
+                new BrokerReadError({
+                  operation: 'market-calendar',
+                  kind: BrokerReadErrorKind.Timeout,
+                  retryable: true,
+                  message: 'Equity calendar discovery exceeded its five-second read budget',
+                }),
+              ),
+          }),
+          Effect.mapError((cause) =>
+            runnerError({
               operation: 'market-calendar',
-              kind: BrokerReadErrorKind.Timeout,
-              retryable: true,
-              message: 'Equity calendar discovery exceeded its five-second read budget',
+              failure: 'calendar-read',
+              message: 'authoritative equity calendar read failed',
+              cause,
             }),
           ),
-      }),
-      Effect.mapError((cause) =>
-        runnerError({
-          operation: 'market-calendar',
-          failure: 'calendar-read',
-          message: 'authoritative equity calendar read failed',
-          cause,
-        }),
-      ),
+        ),
+      },
+      { concurrency: 2 },
     )
     const hours = calendar.value
     const hoursReadHash = calendar.evidence.contentHash
     const executionSession = selectIntradayExecutionSession(hours, candidate.executionPolicy, observedAt)
+    const observedAtMs = parseUtcMillis(observedAt)
     if (
       executionSession === undefined ||
-      firstIntradayObservationAtMs(executionSession, candidate.executionPolicy) > Date.parse(observedAt)
+      observedAtMs === undefined ||
+      firstIntradayObservationAtMs(executionSession, candidate.executionPolicy) > observedAtMs
     ) {
       const { requestId, status, contentHash, observedAt: availableAt } = calendar.evidence
       return {
@@ -142,6 +149,62 @@ export const discoverAutonomousCyclePass = <R>(
         ),
       } as const
     }
+    const executionSessionDate = yield* Schema.decodeUnknownEffect(IsoDateSchema)(executionSession.date).pipe(
+      Effect.mapError((cause) =>
+        runnerError({
+          operation: 'build-cycle',
+          failure: 'contract',
+          message: 'selected execution session date is invalid',
+          cause,
+        }),
+      ),
+    )
+    const effectiveExisting =
+      executionSessionDate === sessionDate
+        ? existing
+        : yield* store
+            .readAuthoritySlot({
+              qualificationRunId: context.cycleBindingId,
+              accountId: context.accountId,
+              executionSessionDate,
+            })
+            .pipe(
+              Effect.mapError((cause) =>
+                runnerError({
+                  operation: 'read-authority-slot',
+                  failure: 'store',
+                  message: 'durable intraday cycle authority-slot read failed',
+                  cause,
+                }),
+              ),
+            )
+    if (Option.isNone(effectiveExisting)) {
+      const nextWindow = yield* context
+        .nextEntryWindowReadiness(undefined, {
+          calendar: hours,
+          sessionDate: executionSessionDate,
+          observedAt,
+        })
+        .pipe(
+          Effect.mapError((cause) =>
+            runnerError({
+              operation: 'build-decision',
+              failure: cause.failure === 'not-ready' ? 'contract' : cause.failure,
+              message: 'entry-window checkpoint readiness could not be evaluated before initial admission',
+              cause,
+            }),
+          ),
+        )
+      if (Option.isSome(nextWindow)) {
+        const nextAvailableMs = parseUtcMillis(nextWindow.value.availableAt)
+        if (nextAvailableMs === undefined || nextAvailableMs > observedAtMs)
+          return {
+            outcome: 'WINDOW_CLOSED',
+            observedAt,
+            readiness: nextWindow.value,
+          } as const
+      }
+    }
     const firstAttemptDraft = yield* Effect.fromResult(
       makeIntradayCycleDraft(candidate, hours, executionSession, 1),
     ).pipe(
@@ -156,48 +219,50 @@ export const discoverAutonomousCyclePass = <R>(
     )
     let recoveredBlockedCycle = false
     if (
-      Option.isSome(existing) &&
-      existing.value.state === CycleState.Blocked &&
+      Option.isSome(effectiveExisting) &&
+      effectiveExisting.value.state === CycleState.Blocked &&
       context.authorityGenerationHash !== undefined
     ) {
-      const prior = yield* store.readDecisionDocument(existing.value.identity.cycleId).pipe(
-        Effect.mapError((cause) =>
-          runnerError({
-            operation: 'read-authority-slot',
-            failure: 'store',
-            message: 'blocked cycle authority binding read failed',
-            cause,
-          }),
-        ),
-      )
+      const prior = yield* store
+        .readDecisionDocument(effectiveExisting.value.identity.cycleId, { includeStoreEvidence: false })
+        .pipe(
+          Effect.mapError((cause) =>
+            runnerError({
+              operation: 'read-authority-slot',
+              failure: 'store',
+              message: 'blocked cycle authority binding read failed',
+              cause,
+            }),
+          ),
+        )
       recoveredBlockedCycle = Option.isNone(prior)
-        ? canRearmUnusedCycle(existing.value, candidate, hours, executionSession, observedAt)
+        ? canRearmUnusedCycle(effectiveExisting.value, candidate, hours, executionSession, observedAt)
         : prior.value.mode === Authority.Execution &&
-          prior.value.contentHash === existing.value.bindings.decisionHash &&
+          prior.value.contentHash === effectiveExisting.value.bindings.decisionHash &&
           prior.value.bindings.authorityGenerationHash !== context.authorityGenerationHash
     }
-    const entryAttemptOrdinal = Option.isSome(existing)
+    const entryAttemptOrdinal = Option.isSome(effectiveExisting)
       ? nextIntradayEntryAttemptOrdinal(
-          existing.value,
+          effectiveExisting.value,
           observedAt,
           firstAttemptDraft.window.submissionCutoffAt,
           recoveredBlockedCycle,
           options?.allowConcurrentAdmission === true,
         )
       : 1
-    if (Option.isSome(existing) && entryAttemptOrdinal === undefined) {
-      return isTerminalCycleState(existing.value.state)
-        ? ({ outcome: 'ALREADY_TERMINAL', observedAt, cycle: existing.value } as const)
-        : ({ outcome: 'ALREADY_ACQUIRED', observedAt, cycle: existing.value } as const)
+    if (Option.isSome(effectiveExisting) && entryAttemptOrdinal === undefined) {
+      return isTerminalCycleState(effectiveExisting.value.state)
+        ? ({ outcome: 'ALREADY_TERMINAL', observedAt, cycle: effectiveExisting.value } as const)
+        : ({ outcome: 'ALREADY_ACQUIRED', observedAt, cycle: effectiveExisting.value } as const)
     }
     if (
-      Option.isSome(existing) &&
-      matchesIntradayEntryWindowLineage(existing.value, candidate, hours, executionSession)
+      Option.isSome(effectiveExisting) &&
+      matchesIntradayEntryWindowLineage(effectiveExisting.value, candidate, hours, executionSession)
     ) {
       const nextWindow = yield* context
-        .nextEntryWindowReadiness(existing.value.identity.cycleId, {
+        .nextEntryWindowReadiness(effectiveExisting.value.identity.cycleId, {
           calendar: hours,
-          sessionDate,
+          sessionDate: executionSessionDate,
           observedAt,
         })
         .pipe(
@@ -210,13 +275,17 @@ export const discoverAutonomousCyclePass = <R>(
             }),
           ),
         )
-      if (Option.isSome(nextWindow) && Date.parse(nextWindow.value.availableAt) > Date.parse(observedAt))
-        return {
-          outcome: 'ALREADY_TERMINAL',
-          observedAt,
-          cycle: existing.value,
-          readiness: nextWindow.value,
-        } as const
+      if (Option.isSome(nextWindow)) {
+        const nextAvailableMs = parseUtcMillis(nextWindow.value.availableAt)
+        const nowMs = parseUtcMillis(observedAt)
+        if (nextAvailableMs === undefined || nowMs === undefined || nextAvailableMs > nowMs)
+          return {
+            outcome: 'ALREADY_TERMINAL',
+            observedAt,
+            cycle: effectiveExisting.value,
+            readiness: nextWindow.value,
+          } as const
+      }
     }
     const draft =
       entryAttemptOrdinal === 1
@@ -425,7 +494,9 @@ const recoverCycle = <R>(
                           const evidence = rejected.cause.evidence
                           return currentUtcInstant.pipe(
                             Effect.flatMap((observedAt) => {
-                              if (Date.parse(observedAt) >= unusedEntryExpiresAt(selection.cycle))
+                              const observedMs = parseUtcMillis(observedAt)
+                              const expiresMs = unusedEntryExpiresAt(selection.cycle)
+                              if (observedMs === undefined || !Number.isFinite(expiresMs) || observedMs >= expiresMs)
                                 return CycleStore.pipe(
                                   Effect.flatMap((store) =>
                                     store.block(
@@ -487,7 +558,9 @@ const recoverCycle = <R>(
     case 'READ_DECISION':
       return pipe(
         CycleStore,
-        Effect.flatMap((store) => store.readDecisionDocument(selection.cycle.identity.cycleId)),
+        Effect.flatMap((store) =>
+          store.readDecisionDocument(selection.cycle.identity.cycleId, { includeStoreEvidence: false }),
+        ),
         Effect.mapError((cause) =>
           runnerError({
             operation: 'recover-cycle',

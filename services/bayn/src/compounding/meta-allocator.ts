@@ -1,7 +1,7 @@
 import { Data, Result, Schema } from 'effect'
 
 import { PositiveMicrosSchema, StrictNonEmptyStringSchema, SymbolSchema, UnsignedMicrosSchema } from '../schemas'
-import { floorDiv } from '../system-assessment/sequential-confidence'
+import { floorDiv } from '../stats/sequential-confidence'
 import { COMPOUNDING_SCALE, cppiCostReservedLeverageMicros, type CompoundingPolicy } from './kernel'
 
 export class MetaAllocatorError extends Data.TaggedError('MetaAllocatorError')<{

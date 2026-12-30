@@ -4,13 +4,15 @@ Private Pelican Panel and a dedicated Wings guest, owned by the `pelican` Argo C
 
 ## Runtime
 
-- Panel: `https://pelican.ide-newton.ts.net`, upstream `v1.0.0`, pinned OCI digest.
-- Wings: `https://pelican-wings.ide-newton.ts.net`, upstream `v1.0.0-rc.1`, checksum-verified binary.
-- Game/SFTP endpoint: `pelican-games.ide-newton.ts.net`; TCP 2022 and UDP 10999/11000.
-- Panel: one non-root replica, SQLite and application data on a retained 10 GiB Ceph PVC. `Recreate` prevents concurrent SQLite migrations and RWO writers.
-- Wings: Ubuntu 24.04 KubeVirt guest on Turin, 4 vCPU, 6 GiB RAM and a retained 40 GiB Ceph disk. The Panel allows 4 GiB RAM and 24 GiB disk for games, reserving the remainder for the guest OS, Docker and images.
+- Panel: `https://pelican.ide-newton.ts.net`, upstream `v1.0.1`, pinned OCI digest.
+- Wings: `https://pelican-wings.ide-newton.ts.net`, upstream `v1.0.0`, checksum-verified binary.
+- Game/SFTP endpoints:
+  - Tailscale: `pelican-games.ide-newton.ts.net`; TCP 2022 and UDP 10999/11000/34197.
+  - Direct LAN (MetalLB): `100.100.244.185` (`pelican-games-lan`, `externalTrafficPolicy: Local` on Turin); same TCP 2022 and UDP 10999/11000/34197 ports for `<1 ms` LAN play without Tailscale DERP relaying on the `100.100.244.128/25` subnet.
+- Panel: one non-root replica, SQLite and application data on a retained 10 GiB Ceph PVC, paired with a `game-auto-updater` sidecar that checks DST and Factorio upstream releases every 10 minutes and triggers graceful Pelican restarts only when a newer build exists and zero players are connected (`AUTO_UPDATE=1`). `Recreate` prevents concurrent SQLite migrations and RWO writers.
+- Wings: Ubuntu 24.04 KubeVirt guest on Turin, 8 vCPU, 12 GiB RAM and a retained 40 GiB Ceph disk. The Panel allows 8 GiB RAM, 800% CPU and 24 GiB disk for games, reserving the remainder for the guest OS, Docker and images.
 
-The namespace permits KubeVirt's privileged launcher. The Panel itself drops capabilities except `NET_BIND_SERVICE`, uses UID 82, disables privilege escalation, and receives no Kubernetes API token. Docker runs only inside the guest; Talos and the host container runtime stay unchanged. Panel ingress is restricted to the Tailscale proxy namespace. All endpoints stay private to the existing tailnet policy.
+The namespace permits KubeVirt's privileged launcher. The Panel itself drops capabilities except `NET_BIND_SERVICE`, uses UID 82, disables privilege escalation, and receives no Kubernetes API token. Docker runs only inside the guest; Talos and the host container runtime stay unchanged. Panel ingress is restricted to the Tailscale proxy namespace. Game endpoints stay private to the LAN (`pelican-games-lan`) and tailnet (`pelican-games`), with no public internet exposure.
 
 ## Bootstrap and access
 
@@ -24,9 +26,10 @@ kubectl -n pelican get secret pelican-bootstrap -o jsonpath='{.data.ADMIN_PASSWO
 
 Change the administrator password and set a real email in the Panel after login. Mail delivery is intentionally unconfigured. The generated password remains a bootstrap record rather than resetting the live account on restart.
 
-The forest/caves allocations are used by the [Don't Starve Together installation](dst/README.md).
-Its one-time provisioning helper creates the game through Pelican's native services and
-preserves subsequent user changes. Online activation requires the owner's Klei server token.
+The forest/caves allocations are used by the [Don't Starve Together installation](dst/README.md),
+and UDP `34197` is used by the [Factorio Space Age installation](factorio/README.md).
+Each one-time provisioning helper creates its game through Pelican's native services and
+preserves subsequent user changes. Online DST activation requires the owner's Klei server token.
 Public internet exposure requires a separate explicit networking change.
 
 ## Validation and operations
@@ -34,10 +37,12 @@ Public internet exposure requires a separate explicit networking change.
 ```sh
 kubectl kustomize argocd/applications/pelican > /tmp/pelican.yaml
 python3 argocd/applications/pelican/validate.py
+php argocd/applications/pelican/test_auto_update.php
 bash scripts/kubeconform.sh argocd/applications/pelican argocd/applicationsets/platform.yaml
 kubectl -n argocd get application pelican
 kubectl -n pelican get externalsecret,pvc,datavolume,deploy,vm,vmi,ingress,service
 kubectl -n pelican logs deployment/pelican -c initialize
+kubectl -n pelican logs deployment/pelican -c game-auto-updater --tail=50
 ```
 
 The first installation runs 255 upstream migrations. A one-hour Deployment progress window accommodates cold-start storage latency without restarting the initializer or relaxing readiness. Investigate stalled migration logs or storage warnings rather than assuming a healthy rollout from elapsed time.

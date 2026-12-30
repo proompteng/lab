@@ -165,20 +165,11 @@ test('PostgreSQL upgrade helpers are executable and read-only by default', async
   }
 })
 
-test('preparation backup resources are fixed, explicit, and non-pruning', async () => {
+test('retired preparation backup manifests are no longer mounted in kustomizations', async () => {
   const namespaces = ['agents', 'app', 'attic', 'bilig', 'coder', 'forgejo', 'keycloak', 'synthesis']
-  const documents = await Promise.all(
-    namespaces.map((namespace) =>
-      readFile(resolve(root, `argocd/applications/${namespace}/postgres-upgrade-backup.yaml`), 'utf8'),
-    ),
-  )
-  expect(documents).toHaveLength(8)
-  for (const document of documents) {
-    expect(document).toContain('method: volumeSnapshot')
-    expect(document).toContain('online: false')
-    expect(document).toContain('target: primary')
-    expect(document).toContain('argocd.argoproj.io/sync-wave: "-10"')
-    expect(document).toContain('argocd.argoproj.io/sync-options: Prune=false')
+  for (const namespace of namespaces) {
+    const kustomization = await readFile(resolve(root, `argocd/applications/${namespace}/kustomization.yaml`), 'utf8')
+    expect(kustomization).not.toContain('postgres-upgrade-backup.yaml')
   }
 })
 
@@ -480,16 +471,7 @@ test('the twelve owned clusters use only approved images from the rerunnable pla
     if (entry.configWave) {
       expect(source).toContain('className: rook-ceph-block')
       const kustomization = await readFile(resolve(root, entry.path.replace(/\/[^/]+$/, '/kustomization.yaml')), 'utf8')
-      if (image === entry.current) {
-        expect(kustomization).not.toContain('postgres-upgrade-backup.yaml')
-      } else {
-        expect(kustomization).toContain('postgres-upgrade-backup.yaml')
-      }
-      const backupPath = entry.path.replace(/\/[^/]+$/, '/postgres-upgrade-backup.yaml')
-      expect(plan).toContain(`backupManifest: ${backupPath}`)
-      const backup = await readFile(resolve(root, backupPath), 'utf8')
-      expect(backup).toContain('kind: Backup')
-      expect(backup).toContain('method: volumeSnapshot')
+      expect(kustomization).not.toContain('postgres-upgrade-backup.yaml')
     }
   }
 })

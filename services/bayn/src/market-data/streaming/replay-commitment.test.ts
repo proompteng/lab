@@ -4,7 +4,7 @@ import { Result } from 'effect'
 import { canonicalHashV1Result, canonicalJsonV1Result } from '../../hash'
 import { simulationFixture } from '../../testing/simulated-streaming-fixture'
 import { streamingFixture } from '../../testing/streaming-market-fixture'
-import { persistIntradayRecordRows } from '../intraday/verification'
+import { persistIntradayRecordRows, replayedBarRow } from '../intraday/verification'
 import type { IntradaySnapshotFailure } from '../intraday/model'
 import { reproduceSimulatedSnapshot, reproduceStrategySnapshot, reproduceStreamingSnapshot } from './replay'
 import { constructSimulatedSnapshot, constructStreamingSnapshot, type StrategyMarketSnapshot } from './snapshot'
@@ -38,6 +38,21 @@ test.each(fixtures)('snapshot and delivery hashes match the independent canonica
     const record = records.get(coordinate(receipt.sourceTopic, receipt.sourcePartition, receipt.sourceOffset))
     expect(receipt.contentHash).toBe(hash(record))
   }
+})
+
+test.each(fixtures)('replay checks each receipt by coordinate even when archive order differs: %p', (fixture) => {
+  const snapshot = fixture()
+  const rows = Result.getOrThrow(persistIntradayRecordRows(snapshot))
+  const bars = rows.bars.toReversed()
+  const replay = () => reproduceStrategySnapshot(snapshot.manifest, { ...rows, bars })
+  expect(canonical(Result.getOrThrow(replay()).manifest)).toBe(canonical(snapshot.manifest))
+  const last = snapshot.bars.at(-1)
+  if (last === undefined || bars.length < 2) throw new Error('Expected several recorded bars')
+  bars[0] = Result.getOrThrow(replayedBarRow({ ...last, volume: last.volume + 1 }))
+  expect(replay()).toMatchObject({
+    _tag: 'Failure',
+    failure: { reason: 'hash', message: 'Recorded raw content differs from its receipt' },
+  })
 })
 
 test('an invalid bar retains its canonical array path and rejects before receipt hashing', () => {

@@ -54,7 +54,7 @@ test('selected prices, source anchors and funded size reproduce the sealed propo
   )
     throw new Error('Missing selected evidence')
   const disposition = candidate.receipt.outcome.completion.handoff.disposition
-  if (disposition.status !== 'READY') throw new Error('Missing funded proposals')
+  if (disposition.status !== 'READY' || !('evaluation' in disposition)) throw new Error('Missing funded proposals')
   const proposal = disposition.evaluation.proposals.find((value) => value.proposalId === plan.levels.proposalId)
   if (proposal === undefined || proposal.schemaVersion !== 'bayn.entry-proposal.v1')
     throw new Error('Selected long plan did not come from its provider handoff')

@@ -7,7 +7,9 @@ import { calculateSessionFees, receivedCryptoFee, type FeeInput } from '../strat
 import { notionalMicros } from '../strategy/execution-model/fixed-point'
 import { type ExecutionModelFailure } from '../strategy/execution-model/model'
 import { UtcInstantSchema } from '../schemas'
+import { newYorkDateFromEpochMillis } from '../time'
 import { instrumentMarket, MarketKind } from '../instruments'
+import { compareCodePoint } from '../compare'
 
 const MAX_U128 = (1n << 128n) - 1n
 const canonicalUnsigned = /^(?:0|[1-9][0-9]*)$/
@@ -107,7 +109,6 @@ const parseFeeMultiplier = (value: number): Result.Result<bigint, IntradayReplay
     ? Result.succeed(BigInt(value))
     : invalid('feeMultiplierPpm', value, 'invalid-fee-multiplier')
 
-const sessionDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' })
 const cumulativeFees = (
   fills: readonly EconomicReplayFill[],
   model: Pick<ExecutionModel, 'fees'>,
@@ -118,7 +119,7 @@ const cumulativeFees = (
     for (const fill of fills) {
       if (Result.isFailure(Schema.decodeUnknownResult(UtcInstantSchema)(fill.observedAt)))
         return yield* invalid<bigint>('fill.observedAt', fill.observedAt, 'invalid-observed-at')
-      const date = sessionDate.format(Date.parse(fill.observedAt))
+      const date = newYorkDateFromEpochMillis(Date.parse(fill.observedAt))
       const inputs = sessions.get(date) ?? []
       inputs.push({
         symbol: fill.symbol,
@@ -230,7 +231,7 @@ export const applyReplayFill = <Fill extends EconomicReplayFill>(
       quantity === 0n
         ? ledger.positions.filter((_position, index) => index !== existingIndex)
         : existing === undefined
-          ? [...ledger.positions, remaining].toSorted((left, right) => left.symbol.localeCompare(right.symbol))
+          ? [...ledger.positions, remaining].toSorted((left, right) => compareCodePoint(left.symbol, right.symbol))
           : ledger.positions.map((position, index) => (index === existingIndex ? remaining : position))
   } else if (existing !== undefined && BigInt(existing.quantityAtoms) < 0n) {
     return invalid('fill.inventorySide', fill.inventorySide, 'invalid-side')

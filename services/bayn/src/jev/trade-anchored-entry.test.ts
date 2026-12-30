@@ -15,6 +15,7 @@ import {
   TradeAnchoredEntryRejectionReason,
   TradeAnchoredEntrySide,
   defaultTradeAnchoredEntryPolicy,
+  defaultTradeAnchoredEntryPolicyV2,
   evaluateTradeAnchoredEntryPrice,
   type TradeAnchoredEntryObservation,
   type TradeAnchoredEntryPolicy,
@@ -826,6 +827,36 @@ describe('trade-anchored entry pricing & IEX spread-recovery engine', () => {
         ),
         { numRuns: 150 },
       )
+    })
+  })
+
+  describe('tight-quote marketable limit opt-in (clampTightQuoteToDisplayedTouch: false)', () => {
+    it('keeps defaultTradeAnchoredEntryPolicyV2 unchanged and preserves touch clamping when omitted', () => {
+      expect(defaultTradeAnchoredEntryPolicyV2.clampTightQuoteToDisplayedTouch).toBeUndefined()
+      const tightLong = makeNvdaWideLongObservation({
+        quote: {
+          bidPriceMicros: '139950000',
+          askPriceMicros: '139970000',
+          eventAt: QUOTE_EVENT_AT,
+          ingestedAt: QUOTE_INGESTED_AT,
+        },
+        freshTrade: {
+          priceMicros: '139960000',
+          eventAt: TRADE_EVENT_AT,
+          ingestedAt: TRADE_INGESTED_AT,
+        },
+        completedBarClosePriceMicros: '139960000',
+        stopPriceMicros: '137860000',
+        takeProfitPriceMicros: '160950000',
+      })
+      const clamped = evaluateTradeAnchoredEntryPrice({
+        observation: tightLong,
+        policy: defaultTradeAnchoredEntryPolicyV2,
+      })
+      expect(clamped.admitted).toBe(true)
+      expect(clamped.recoveredFromWideIexSpread).toBe(false)
+      expect(clamped.clampedToDisplayedQuote).toBe(true)
+      expect(clamped.entryLimitPriceMicros).toBe('139970000')
     })
   })
 })

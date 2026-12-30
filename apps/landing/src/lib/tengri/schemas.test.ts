@@ -15,6 +15,18 @@ function rejects(input: unknown) {
 }
 
 describe('Tengri BFF action schema', () => {
+  test('workspace version checks require the exact workspace and cannot supply a target image', () => {
+    const action = {
+      action: 'workspace-versions',
+      agentId: 'agent-test',
+      workspaceUid: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    }
+    accepts(action)
+    rejects({ ...action, workspaceUid: undefined })
+    rejects({ ...action, agentId: '../other' })
+    rejects({ ...action, image: 'another' })
+  })
+
   test('scopes active-run reads to a validated conversation without changing workspace reads', () => {
     const action = { action: 'active-codex-runs', agentId: 'agent-test' } as const
     expect(tengriActionSchema.parse(action)).toEqual(action)
@@ -57,6 +69,10 @@ describe('Tengri BFF action schema', () => {
       accepts({ ...action, model: 'gpt-6.3-astra', reasoningEffort: 'persistent' })
       rejects({ ...action, model: 'gpt-6.3-astra\n' })
       rejects({ ...action, reasoningEffort: 'unbounded' })
+      accepts({ ...action, fastMode: false })
+      accepts({ ...action, fastMode: true })
+      rejects({ ...action, fastMode: 'priority' })
+      rejects({ ...action, serviceTier: 'priority' })
     }
   })
 
@@ -65,6 +81,7 @@ describe('Tengri BFF action schema', () => {
     accepts(action)
     rejects({ ...action, model: 'gpt-6.3-astra' })
     rejects({ ...action, reasoningEffort: 'high' })
+    rejects({ ...action, fastMode: true })
   })
 
   test('editor logout revocation cannot select another owner', () => {

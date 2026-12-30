@@ -40,6 +40,7 @@ import {
   resolveAlphaRegularSession,
   selectIntradayAlphaLegs,
 } from './signals'
+import { compareCodePoint } from '../../compare'
 
 /** Compare executable quantities using the same adverse quote prices that size the legs. */
 export const isBalancedMiddayBasket = (
@@ -313,7 +314,7 @@ export const deriveIntradayAlphaTargetMaterial = <Policy extends IntradayAlphaPo
         relVwapDevBps: Number(candidate.relVwapDevBps.toFixed(4)),
         vetoed: vetoedSymbols.has(candidate.symbol),
       }))
-      .toSorted((a, b) => a.symbol.localeCompare(b.symbol) || a.direction.localeCompare(b.direction))
+      .toSorted((a, b) => compareCodePoint(a.symbol, b.symbol) || compareCodePoint(a.direction, b.direction))
 
     const material = {
       strategy: 'jev' as const,
@@ -386,11 +387,30 @@ const AlphaV4TargetSchema = Schema.Struct({
   selectedSymbols: Schema.Array(SymbolSchema).check(Schema.isMaxLength(6), Schema.isUnique()),
   schemaVersion: Schema.Literal('bayn.intraday-alpha-target.v4'),
 })
-export const IntradayAlphaTargetSchema = Schema.Union([
-  AlphaV2TargetSchema,
-  PureEtfTargetSchema,
-  AlphaV4TargetSchema,
-]).check(
+const AlphaTargetStructureSchema = Schema.Union([AlphaV2TargetSchema, PureEtfTargetSchema, AlphaV4TargetSchema])
+const decodeAlphaTargetStructure = Schema.decodeUnknownResult(AlphaTargetStructureSchema, strictParseOptions)
+const lightAlphaEvidenceFields = {
+  ...IntradayAlphaDecisionEvidenceSchema.fields,
+  observation: Schema.Unknown,
+}
+const lightAlphaTargetFields = {
+  ...alphaTargetFields,
+  evidence: Schema.Struct(lightAlphaEvidenceFields),
+}
+const decodeLightAlphaTargetStructure = Schema.decodeUnknownResult(
+  Schema.Union([
+    Schema.Struct({ ...lightAlphaTargetFields, schemaVersion: Schema.Literal('bayn.intraday-alpha-target.v2') }),
+    Schema.Struct({ ...lightAlphaTargetFields, schemaVersion: Schema.Literal('bayn.intraday-alpha-target.v3') }),
+    Schema.Struct({
+      ...lightAlphaTargetFields,
+      selectedSymbols: Schema.Array(SymbolSchema).check(Schema.isMaxLength(6), Schema.isUnique()),
+      schemaVersion: Schema.Literal('bayn.intraday-alpha-target.v4'),
+    }),
+  ]),
+  strictParseOptions,
+)
+
+export const IntradayAlphaTargetSchema = AlphaTargetStructureSchema.check(
   Schema.makeFilter((target) => {
     const reproduced = deriveIntradayAlphaTarget(target.policy, target.evidence).pipe(
       Result.flatMap(canonicalHashV1Result),
@@ -402,6 +422,55 @@ export const IntradayAlphaTargetSchema = Schema.Union([
   }),
 )
 export type IntradayAlphaTarget = typeof IntradayAlphaTargetSchema.Type
+
+/**
+ * Validate an alpha target whose `evidence.observation` already matched the canonical hash of `observation`.
+ * Avoids re-decoding and re-reproducing the same multi-megabyte observation payload while keeping every check.
+ */
+export const verifyIntradayAlphaTargetWithAuthenticatedObservation = (
+  input: unknown,
+  observationHash: string,
+  observation: Result.Result.Success<ReturnType<typeof reproduceIntradayAlphaObservation>>,
+): Result.Result<IntradayAlphaTarget, JevContractError> =>
+  Result.gen(function* () {
+    const light = yield* decodeLightAlphaTargetStructure(input).pipe(
+      Result.mapError(() => new JevContractError({ message: 'Intraday alpha target is malformed' })),
+    )
+    if ((yield* canonicalHashV1Result(light.evidence.observation)) !== observationHash) {
+      const full = yield* decodeAlphaTargetStructure(input).pipe(
+        Result.mapError(() => new JevContractError({ message: 'Intraday alpha target is malformed' })),
+      )
+      const reproduced = yield* deriveIntradayAlphaTarget(full.policy, full.evidence).pipe(
+        Result.flatMap(canonicalHashV1Result),
+      )
+      const observed = yield* canonicalHashV1Result(full)
+      if (reproduced !== observed)
+        return yield* Result.fail(
+          new JevContractError({
+            message: 'intraday alpha target must reproduce its complete policy and causal source',
+          }),
+        )
+      return full
+    }
+    const target = light as IntradayAlphaTarget
+    const reproduced = yield* deriveIntradayAlphaTargetMaterial(target.policy, target.evidence, observation).pipe(
+      Result.flatMap(canonicalHashV1Result),
+    )
+    const observed = yield* canonicalHashV1Result(target)
+    if (reproduced !== observed)
+      return yield* Result.fail(
+        new JevContractError({
+          message: 'intraday alpha target must reproduce its complete policy and causal source',
+        }),
+      )
+    return target
+  }).pipe(
+    Result.mapError((cause) =>
+      cause instanceof JevContractError
+        ? cause
+        : new JevContractError({ message: 'Intraday alpha target could not be verified', cause }),
+    ),
+  )
 
 export const makeIntradayAlphaDefinition = (
   policy: IntradayAlphaPolicy,

@@ -244,6 +244,7 @@ export const bindSystemSourceCut = (
           : undefined
       const sessions = []
       let openingQualificationEquity: bigint | null = BigInt(registeredAllocationMicros(data.registration))
+      let previousClosingEquityMicros: string | null = null
       for (const session of policy.sessions) {
         const inference = cut.inference.filter(
           (i) => i.accountBindingHash === definition.accountBindingHash && i.sessionDate === session.sessionDate,
@@ -396,7 +397,16 @@ export const bindSystemSourceCut = (
                   },
           },
         }
-        const economics = yield* assessSession(boundSession, data.registration, definition, cut.asOf, sources)
+        const economics = yield* assessSession(
+          boundSession,
+          data.registration,
+          definition,
+          cut.asOf,
+          sources,
+          undefined,
+          previousClosingEquityMicros,
+        )
+        previousClosingEquityMicros = financial?.cashInventory.closingEquityMicros ?? null
         openingQualificationEquity = advanceQualificationEquity(
           openingQualificationEquity,
           economics.economicEvidenceComplete && economics.qualificationPnlMicros !== null

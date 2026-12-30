@@ -27,11 +27,7 @@ metadata:
 spec:
   binary: /bin/bash
   authorization:
-    mode: ofz
-    resourceId: agents/agy-ultra
-    account: personal-google-ai
-    allowSwarmDelegation: true
-    requireJobRuntime: true
+    mode: none
     protectedVolumes:
       - agy-ultra-shared-session
   argsTemplate:
@@ -80,6 +76,7 @@ spec:
           "mcpServers": {
             "auto_ontology": {
               "command": "/usr/local/bin/auto-ontology-mcp-bridge",
+              "timeoutSeconds": 120,
               "env": {
                 "AGENTS_MCP_IDENTITY_TOKEN_PATH": "/var/run/secrets/agents-auto-ontology-mcp/token"
               }
@@ -109,6 +106,9 @@ spec:
   defaults:
     systemPrompt: |-
       Implement the requested task following the repository instructions. Validate changes and report the results.
+
+      CI and merge discipline:
+      - Never run blocking CI watch/poll loops in shell commands (such as `gh pr checks --watch` or multi-minute `sleep` loops); use single-shot `gh pr checks` readback or `schedule` timers so steering directives are processed promptly.
 
       Read-only triage:
       - Use `kubectl -n <namespace> get`, `describe`, and `logs` with the in-cluster identity, or the `auto_ontology` MCP triage tools (`get_cluster_evidence`, `inspect_workload`, `query_metrics`, `query_logs`, `search_traces`, `inspect_alerting`).

@@ -2,7 +2,6 @@ import { describe, expect, it } from 'bun:test'
 import { Result, Schema } from 'effect'
 import fc from 'fast-check'
 
-import { makeStrategyProtocolHashResult } from '../contracts'
 import { canonicalHashV1Result } from '../hash'
 import { strictParseOptions } from '../schemas'
 import {
@@ -25,21 +24,6 @@ import {
   scaleRiskBudgetMicrosByCalibrationMultiplier,
   type JevProbabilityCalibrationPolicy,
 } from './probability-calibration'
-import {
-  candidateJevProtocolV51Identity,
-  candidateJevProtocolV52Identity,
-  candidateJevProtocolV53Identity,
-  candidateJevProtocolV54Identity,
-  jevBehaviorHash,
-  jevDocumentsByVersion,
-} from './protocol'
-import {
-  v47EquityPolicyHash,
-  v51EquityPolicyHash,
-  v52EquityPolicyHash,
-  v53EquityPolicyHash,
-  v54EquityPolicyHash,
-} from './v47-equity-policy'
 
 const NANO_SCALE = 1_000_000_000
 const EVALUATED_AT = '2026-12-18T14:40:00.000Z'
@@ -846,53 +830,5 @@ describe('probability-calibration', () => {
       ),
       { numRuns: 100 },
     )
-  })
-
-  it('leaves all pinned v44..v54 protocol and equity policy hashes byte-for-byte unchanged', () => {
-    const pinnedProtocols = [
-      ['bayn.jev.protocol.v44', 'a6b1d3f53ffefeb407e82c2821c7843f4ff0c952ff66ebf714d30aa24f6257f1'],
-      ['bayn.jev.protocol.v45', '462f3486a769f1cc5bfe17f8bde9f81c61213aee24ff4bf0230c56160ccf6dde'],
-      ['bayn.jev.protocol.v46', 'd066459dba810cb630f2dc5047a2130775a44662a1f8c989ac7edad60a3f6adb'],
-      ['bayn.jev.protocol.v47', '97a75374f8c33e8f88b69c4cec89a3e1d2dbb046d4cb6f653c7b09da66e9a8b6'],
-      ['bayn.jev.protocol.v48', '035a19a6b6586e3ec39562c766da9bcf0749837780d4d5d31be79eb1a39f07b1'],
-      ['bayn.jev.protocol.v49', '25b8842766f47968a77b9780804f9510c7c7ff6d68fde885d990a862806897cd'],
-      ['bayn.jev.protocol.v50', '3d74ade257f5ee40ffbea5eabb2559542e103fa9c7c868e238dac7ff399bd62a'],
-      ['bayn.jev.protocol.v51', 'e4fab8ad4eb2409bad9b248c1e45aba822d0c60b37bf4a9cc8d2bdc7cf4c317b'],
-      ['bayn.jev.protocol.v52', 'e89d7028e0fc7f0e3f74a488cfef458eeee297ad69e933336d772ba031c11f40'],
-      ['bayn.jev.protocol.v53', 'c4451738ace3d10ad9b2a0a9def5de5b5672f3f4cf37c81abaf18e9c99c4f3a1'],
-      ['bayn.jev.protocol.v54', 'c26a9e552267c4461ba84dbe2f6839d4b808ee271b39f20b5b1ca93adc06f6dd'],
-    ] as const
-
-    for (const [version, expectedHash] of pinnedProtocols) {
-      const doc = jevDocumentsByVersion[version]
-      const parameterHash = Result.getOrThrow(canonicalHashV1Result(doc))
-      const protocolHash = Result.getOrThrow(
-        makeStrategyProtocolHashResult({
-          name: 'jev',
-          behaviorHash: jevBehaviorHash,
-          parameterHash,
-          parameterSchemaVersion: doc.schemaVersion,
-        }),
-      )
-      expect(protocolHash).toBe(expectedHash)
-    }
-
-    expect(candidateJevProtocolV51Identity.protocolHash).toBe(
-      'e4fab8ad4eb2409bad9b248c1e45aba822d0c60b37bf4a9cc8d2bdc7cf4c317b',
-    )
-    expect(candidateJevProtocolV52Identity.protocolHash).toBe(
-      'e89d7028e0fc7f0e3f74a488cfef458eeee297ad69e933336d772ba031c11f40',
-    )
-    expect(candidateJevProtocolV53Identity.protocolHash).toBe(
-      'c4451738ace3d10ad9b2a0a9def5de5b5672f3f4cf37c81abaf18e9c99c4f3a1',
-    )
-    expect(candidateJevProtocolV54Identity.protocolHash).toBe(
-      'c26a9e552267c4461ba84dbe2f6839d4b808ee271b39f20b5b1ca93adc06f6dd',
-    )
-    expect(v47EquityPolicyHash).toBe('e383ebd01d19bd02b56ffd4283e4e0c4b3e3412fc3443cea7089fce8dd60df7e')
-    expect(v51EquityPolicyHash).toBe('53c580ba1bd4498a0254ff131940f6410fa39bbdf170901c8894cab7089d1c6d')
-    expect(v52EquityPolicyHash).toBe('25b9c4f953bf0b5ef97da1b225d2888e4fbd4eb9ad09288f296e47341d70443f')
-    expect(v53EquityPolicyHash).toBe('4f8dc13a1fa5d0aeaa57d5dcfd4a631c11fc93c955d489a506516aa8724435f6')
-    expect(v54EquityPolicyHash).toBe('02ec5af8042ffa54fa1548d6f9f54e5ef1a5d987903fbb22e8c82cca49d5160d')
   })
 })

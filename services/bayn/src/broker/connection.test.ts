@@ -177,16 +177,33 @@ describe('BrokerConnection decoding', () => {
 
 test('broker probes can recover from every prior connection state without weakening identity or permissions', () => {
   const expectedAccountId = 'expected'
-  const available = (accountId: string, permissionError: string | null) =>
-    ({ _tag: 'Available', value: { accountId, permissionError } }) as const
+  const available = (accountId: string, permissionError: string | null, cashFeesPendingError?: string | null) =>
+    ({
+      _tag: 'Available',
+      value: {
+        accountId,
+        permissionError,
+        ...(cashFeesPendingError === undefined ? {} : { cashFeesPendingError }),
+      },
+    }) as const
   const observations = [
     [{ _tag: 'Unavailable', error: 'unavailable' }, 'Unavailable'],
     [available('different', null), 'AccountMismatch'],
     [available('different', 'permission'), 'AccountMismatch'],
+    [available('different', null, 'cash fees pending'), 'AccountMismatch'],
     [available(expectedAccountId, 'permission'), 'PermissionDenied'],
+    [available(expectedAccountId, 'permission', 'cash fees pending'), 'PermissionDenied'],
+    [available(expectedAccountId, null, 'cash fees pending'), 'CashFeesPending'],
     [available(expectedAccountId, null), 'Usable'],
   ] as const
-  for (const value of ['Unchecked', 'Usable', 'Unavailable', 'AccountMismatch', 'PermissionDenied'] as const) {
+  for (const value of [
+    'Unchecked',
+    'Usable',
+    'Unavailable',
+    'AccountMismatch',
+    'PermissionDenied',
+    'CashFeesPending',
+  ] as const) {
     const state = brokerConnectionMachine.resolveState({ value })
     for (const [observation, next] of observations) {
       expect(
@@ -204,5 +221,44 @@ test('broker probes can recover from every prior connection state without weaken
     accountBound: false,
     readAvailable: true,
     error: 'Alpaca account identity drift detected',
+  })
+  const feePending = projectBrokerConnection(
+    null,
+    { expectedAccountId, executionEligible: true, executionDisabledReason: null },
+    available(expectedAccountId, null, 'cash fees pending'),
+    '2026-12-24T01:06:35.000Z',
+  )
+  expect(feePending).toMatchObject({
+    accountId: expectedAccountId,
+    accountBound: true,
+    readAvailable: false,
+    error: 'cash fees pending',
+    observationFailure: 'CASH_FEES_PENDING',
+  })
+  const recovered = projectBrokerConnection(
+    feePending,
+    { expectedAccountId, executionEligible: true, executionDisabledReason: null },
+    available(expectedAccountId, null),
+    '2026-12-24T08:30:00.000Z',
+  )
+  expect(recovered).toMatchObject({
+    accountId: expectedAccountId,
+    accountBound: true,
+    readAvailable: true,
+    error: null,
+  })
+  expect(recovered).not.toHaveProperty('observationFailure')
+  const unboundPending = projectBrokerConnection(
+    feePending,
+    { expectedAccountId, executionEligible: true, executionDisabledReason: null },
+    { _tag: 'Unavailable', error: 'disconnected', observationFailure: 'CASH_FEES_PENDING' },
+    '2026-12-24T02:00:00.000Z',
+  )
+  expect(unboundPending).toMatchObject({
+    accountId: null,
+    accountBound: false,
+    readAvailable: false,
+    error: 'disconnected',
+    observationFailure: 'CASH_FEES_PENDING',
   })
 })

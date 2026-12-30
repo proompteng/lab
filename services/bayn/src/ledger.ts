@@ -8,6 +8,7 @@ import {
   LedgerValidationError,
   preflightTransfers,
   reconcileLedgerPlan,
+  reconcileOwnedAccountIndex,
   validatePersistedRunEvidence,
   verifyExactAccounts,
   verifyExactTransfers,
@@ -18,14 +19,14 @@ import {
   type LedgerTransferRecord,
 } from './ledger-plan'
 import {
-  assembleAccountPlan,
+  assembleAccountPlanIndex,
   classifyAccountCreateBatch,
   classifyTransferCreateBatch,
   persistedRunQueries,
   runPlanQueries,
   transactionTransferQuery,
 } from './ledger/decisions'
-import { readAccountLedger } from './ledger/account-read'
+import { readAccountLedgerCounts } from './ledger/account-read'
 import {
   makeTigerBeetleRequestClient,
   type JournalDependencies,
@@ -115,7 +116,7 @@ const checkRun = (
         client.request('check-run-accounts', (active) => active.queryAccounts(queries.accounts)),
         client.request('check-run-transfers', (active) => active.queryTransfers(queries.transfers)),
       ],
-      { concurrency: 'unbounded' },
+      { concurrency: 2 },
     )
     yield* validationBoundary(validatePersistedRunEvidence(result, ledger, accounts, transfers))
   })
@@ -135,7 +136,7 @@ const journalAndReconcile = (
         client.request('query-accounts', (active) => active.queryAccounts(queries.accounts)),
         client.request('query-transfers', (active) => active.queryTransfers(queries.transfers)),
       ],
-      { concurrency: 'unbounded' },
+      { concurrency: 2 },
     )
     yield* validationBoundary(reconcileLedgerPlan(plan, accounts, transfers))
     return { runId: plan.runId, accountCount: accounts.length, transferCount: transfers.length, exact: true }
@@ -153,7 +154,7 @@ const post = (client: TigerBeetleRequestClient, plan: LedgerPlan): Effect.Effect
         ),
         client.request('verify-posted-transfers', (active) => active.queryTransfers(transferQuery)),
       ],
-      { concurrency: 'unbounded' },
+      { concurrency: 2 },
     )
     yield* validationBoundary(
       verifyLedgerPlanRecords('verify-posted-plan', 'posted account', 'posted transfer', plan, accounts, transfers),
@@ -167,11 +168,18 @@ const verifyAccount = (
   plans: readonly LedgerPlan[],
 ): Effect.Effect<boolean, JournalError> =>
   Effect.gen(function* () {
-    const expected = yield* validationBoundary(assembleAccountPlan(accountId, plans))
-    const { accounts, transfers } = yield* readAccountLedger(client, expected, ledger).pipe(
-      Effect.catchTag('LedgerValidationError', (error) => Effect.fail(new JournalValidationError(error))),
+    const expected = yield* validationBoundary(assembleAccountPlanIndex(accountId, plans))
+    const { accounts, transfers } = yield* readAccountLedgerCounts(
+      client,
+      expected.runKey,
+      expected.runTag,
+      expected.accountsById.size,
+      expected.transfersById.size,
+      ledger,
+    ).pipe(Effect.catchTag('LedgerValidationError', (error) => Effect.fail(new JournalValidationError(error))))
+    return Result.isSuccess(
+      reconcileOwnedAccountIndex(expected.accountsById, expected.transfersById, accounts, transfers, 'verify-account'),
     )
-    return Result.isSuccess(reconcileLedgerPlan(expected, accounts, transfers, 'verify-account'))
   })
 
 export const JournalLive = (

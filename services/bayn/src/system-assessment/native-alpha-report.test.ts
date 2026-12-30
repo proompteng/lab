@@ -5,7 +5,7 @@ import { sha256 } from '../hash'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { BacktestInputV12Schema, BacktestIssue, prepareBacktest } from '../intraday-replay/backtest'
 import { replayAlphaObservationFixture } from '../intraday-replay/alpha-baseline-use.test-support'
-import { gapFixture, gapSourceFixture } from '../intraday-replay/gap-recovery.test-support'
+import { gapSourceFixture, gapTodayFixture } from '../intraday-replay/six-bar-features.test-support'
 import { registeredStrategyReplayInferenceTariff } from '../intraday-replay/inference-costs'
 import { validateBacktestSourceReceipt } from '../intraday-replay/source'
 import { JevResearchPolicy } from '../jev/acceptance'
@@ -49,7 +49,7 @@ const fixture = () => {
   if (definition === undefined || first === undefined || last === undefined)
     throw new Error('Missing synthetic alpha registration')
   const configuration = registration.obligations.configuration
-  const captured = gapSourceFixture(gapFixture().today, Date.parse(first.openAt), Date.parse(last.closeAt))
+  const captured = gapSourceFixture(gapTodayFixture(), Date.parse(first.openAt), Date.parse(last.closeAt))
   const marketSources = Schema.decodeUnknownSync(MarketSourcesSchema)(
     configuration.protocol.marketProfiles.map((profile) => ({
       universeId: profile.universeId,

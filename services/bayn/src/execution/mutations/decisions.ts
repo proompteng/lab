@@ -13,6 +13,7 @@ import { nextIntentState, type IntentEvent } from '../intents/lifecycle'
 import { mutationLedgerMachine } from './lifecycle'
 import { legacyMutationEventSchemaVersion, legacyMutationIdentitySchemaVersion } from '../legacy-wire'
 import { strictParseOptions } from '../../schemas'
+import { parseUtcMillis } from '../../time'
 import {
   MutationEventType,
   MutationExecutionBuildAttributionSchema,
@@ -368,13 +369,13 @@ export const expiredEntryCancellationAdmissionIsCurrent = (
   facts: ExpiredEntryCancellationFacts | undefined,
 ): boolean => {
   if (facts === undefined) return false
-  const observedAt = Date.parse(admission.observedAt)
-  const validUntil = Date.parse(admission.validUntil)
-  const admittedAt = Date.parse(facts.admittedAt)
+  const observedAt = parseUtcMillis(admission.observedAt)
+  const validUntil = parseUtcMillis(admission.validUntil)
+  const admittedAt = parseUtcMillis(facts.admittedAt)
   return (
-    Number.isFinite(observedAt) &&
-    Number.isFinite(validUntil) &&
-    Number.isFinite(admittedAt) &&
+    observedAt !== undefined &&
+    validUntil !== undefined &&
+    admittedAt !== undefined &&
     observedAt <= admittedAt &&
     admittedAt < validUntil &&
     Number.isSafeInteger(facts.authorityVersion) &&

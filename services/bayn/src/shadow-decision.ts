@@ -1,5 +1,6 @@
 import { isProtectedEntryTarget } from './strategy/runtime-decision'
 import { entryBracketProtection } from './execution/position-protection'
+import { regularEquitySessionCloseAt } from './market-hours'
 import { intentPlanSchemaVersion } from './execution/contracts'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from './hash'
 import { instrumentMarket } from './instruments'
@@ -28,6 +29,14 @@ import {
 } from './execution/intents/domain'
 import type { ExecutionSessionBinding } from './execution-session'
 import { withObservedStage } from './telemetry'
+import {
+  isOwnedExecutionMarketDataBinding,
+  PersistedIntradaySnapshotRowsSchema,
+} from './shadow-decision-contract/market-data-binding'
+import {
+  PersistedExecutionMarketDataRowsSchema,
+  type PersistedExecutionMarketDataRows,
+} from './shadow-decision-contract/types'
 import type { PersistedIntradaySnapshotRows } from './market-data/intraday/verification'
 import { IntradaySnapshotPurpose } from './market-data/intraday/model'
 import {
@@ -40,7 +49,7 @@ import {
   type ReferenceIntent,
 } from './execution/contracts'
 import { legacyExecutionAuthorityToken } from './execution/legacy-wire'
-import { reconciledStateHash } from './simulation-reconciliation/broker-model'
+import { internVerifiedFrozenOrders, reconciledStateHash } from './reconciliation/broker-model'
 import { evaluate, isAuthorityNotGrantedReason, PolicySchema, StateSchema, type Policy, type State } from './risk'
 import {
   ExecutionMarketDataBindingSchema,
@@ -74,6 +83,7 @@ import {
   UtcInstantSchema,
   strictParseOptions,
 } from './schemas'
+import { compareCodePoint } from './compare'
 
 export interface ShadowSnapshotBinding {
   readonly snapshotId: string
@@ -93,7 +103,7 @@ export interface ObserveShadowDecisionInput {
   readonly snapshot: ShadowSnapshotBinding
   readonly compiledDecision: RuntimeStrategyDecision
   readonly decisionMarketDataRows?: PersistedIntradaySnapshotRows
-  readonly executionMarketDataRows?: PersistedIntradaySnapshotRows
+  readonly executionMarketDataRows?: PersistedExecutionMarketDataRows
   readonly decisionMarketData?: ExecutionMarketDataBinding
   readonly executionMarketData?: ExecutionMarketDataBinding
   readonly plannerInput: TargetPlannerInput
@@ -142,20 +152,8 @@ const ObserveShadowDecisionInputSchema = Schema.Struct({
   cycle: AutonomousCycleSchema,
   snapshot: ShadowSnapshotBindingSchema,
   compiledDecision: Schema.Unknown,
-  decisionMarketDataRows: Schema.optionalKey(
-    Schema.Struct({
-      bars: Schema.Array(Schema.Unknown),
-      quotes: Schema.Array(Schema.Unknown),
-      trades: Schema.Array(Schema.Unknown),
-    }),
-  ),
-  executionMarketDataRows: Schema.optionalKey(
-    Schema.Struct({
-      bars: Schema.Array(Schema.Unknown),
-      quotes: Schema.Array(Schema.Unknown),
-      trades: Schema.Array(Schema.Unknown),
-    }),
-  ),
+  decisionMarketDataRows: Schema.optionalKey(PersistedIntradaySnapshotRowsSchema),
+  executionMarketDataRows: Schema.optionalKey(PersistedExecutionMarketDataRowsSchema),
   decisionMarketData: Schema.optionalKey(Schema.Unknown),
   executionMarketData: Schema.optionalKey(Schema.Unknown),
   plannerInput: TargetPlannerInputSchema,
@@ -352,7 +350,7 @@ const validateBindings = (
         ({ symbol, quantityAtoms }) =>
           isFlatExecutionTarget(decision) && decision.symbols.includes(symbol) && BigInt(quantityAtoms) !== 0n,
       )
-      .toSorted((left, right) => left.symbol.localeCompare(right.symbol))
+      .toSorted((left, right) => compareCodePoint(left.symbol, right.symbol))
     const bindingMatchesReconciliation =
       executionMarketData.reconciliationId === plannerInput.brokerState.reconciliation.reconciliationId &&
       executionMarketData.reconciliationHash === plannerInput.brokerState.reconciliation.contentHash &&
@@ -560,6 +558,10 @@ const reduceShadowDelta = (
     isProtectedEntryTarget(context.input.compiledDecision)
       ? context.input.compiledDecision.exitPolicy.plans[targetIntent.symbol]
       : undefined,
+    regularEquitySessionCloseAt(
+      provided.state.executionSession.calendar,
+      provided.state.executionSession.executionSession.date,
+    ),
   )
   const intent = makeRiskIntent(
     {
@@ -681,20 +683,53 @@ const decodeShadowDecisionContext = (
   const executionMarketData =
     decoded.success.executionMarketData === undefined
       ? Result.succeed(undefined)
-      : Result.mapError(decodeExecutionMarketDataBindingResult(decoded.success.executionMarketData), (cause) =>
-          error('contract', 'execution market-data binding is invalid', cause),
-        )
+      : isOwnedExecutionMarketDataBinding(decoded.success.executionMarketData)
+        ? Result.succeed(decoded.success.executionMarketData)
+        : Result.mapError(decodeExecutionMarketDataBindingResult(decoded.success.executionMarketData), (cause) =>
+            error('contract', 'execution market-data binding is invalid', cause),
+          )
   if (Result.isFailure(executionMarketData)) return Result.fail(executionMarketData.failure)
   const decisionMarketData =
     decoded.success.decisionMarketData === undefined
       ? Result.succeed(undefined)
-      : Result.mapError(decodeExecutionMarketDataBindingResult(decoded.success.decisionMarketData), (cause) =>
-          error('contract', 'decision market-data binding is invalid', cause),
-        )
+      : isOwnedExecutionMarketDataBinding(decoded.success.decisionMarketData)
+        ? Result.succeed(decoded.success.decisionMarketData)
+        : Result.mapError(decodeExecutionMarketDataBindingResult(decoded.success.decisionMarketData), (cause) =>
+            error('contract', 'decision market-data binding is invalid', cause),
+          )
   if (Result.isFailure(decisionMarketData)) return Result.fail(decisionMarketData.failure)
+  const rawPlannerOrders = decoded.success.plannerInput.brokerState.orders
+  const frozenPlannerOrders = internVerifiedFrozenOrders(rawPlannerOrders)
+  const sameInternedOrderList = (left: typeof frozenPlannerOrders, right: typeof frozenPlannerOrders): boolean => {
+    if (left === right) return true
+    if (left.length !== right.length) return false
+    for (let index = 0; index < left.length; index++) {
+      if (left[index] !== right[index]) return false
+    }
+    return true
+  }
+  const internedRiskInputs =
+    decoded.success.riskInputs.length === 0
+      ? decoded.success.riskInputs
+      : decoded.success.riskInputs.map((riskInput) => {
+          const riskOrders = internVerifiedFrozenOrders(riskInput.state.orders)
+          const sharedOrders = sameInternedOrderList(riskOrders, frozenPlannerOrders) ? frozenPlannerOrders : riskOrders
+          return sharedOrders === riskInput.state.orders
+            ? riskInput
+            : { ...riskInput, state: { ...riskInput.state, orders: sharedOrders } }
+        })
+  const plannerInput =
+    frozenPlannerOrders === rawPlannerOrders
+      ? decoded.success.plannerInput
+      : {
+          ...decoded.success.plannerInput,
+          brokerState: { ...decoded.success.plannerInput.brokerState, orders: frozenPlannerOrders },
+        }
   const { submissionCutoffAt, decisionMarketData: _, executionMarketData: __, ...decodedInput } = decoded.success
   const input: ObserveShadowDecisionInput = {
     ...decodedInput,
+    plannerInput,
+    riskInputs: internedRiskInputs,
     compiledDecision: compiledDecision.success,
     ...(decisionMarketData.success === undefined ? {} : { decisionMarketData: decisionMarketData.success }),
     ...(executionMarketData.success === undefined ? {} : { executionMarketData: executionMarketData.success }),
@@ -963,16 +998,17 @@ const assembleExecutionDecisionDocument = (
       ...(closeLimitSlippageBps === undefined ? {} : { closeLimitSlippageBps }),
       targetPlan: input.targetPlan,
       // validateRiskState has already verified every risk input against this exact planner snapshot.
-      deltaRisk: isProtectedEntryTarget(input.compiledDecision)
-        ? reduction.deltaRisk.map((risk) =>
-            risk.facts === undefined
-              ? risk
-              : {
-                  ...risk,
-                  facts: { ...risk.facts, state: { ...risk.facts.state, orders: 'PLANNER' as const } },
-                },
-          )
-        : reduction.deltaRisk,
+      deltaRisk:
+        isProtectedEntryTarget(input.compiledDecision) || isFlatExecutionTarget(input.compiledDecision)
+          ? reduction.deltaRisk.map((risk) =>
+              risk.facts === undefined
+                ? risk
+                : {
+                    ...risk,
+                    facts: { ...risk.facts, state: { ...risk.facts.state, orders: 'PLANNER' as const } },
+                  },
+            )
+          : reduction.deltaRisk,
       orderedIntentIds: reduction.deltaRisk.map((risk) => risk.evaluation.input.intentId),
       ...(reduction.riskBlock === undefined ? {} : { riskBlock: reduction.riskBlock }),
       ...(replanGenerationHash === undefined ? {} : { replanGenerationHash }),

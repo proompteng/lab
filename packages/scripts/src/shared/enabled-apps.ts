@@ -140,6 +140,16 @@ type KargoImageContract = {
 
 const kargoImageApps = new Map<string, KargoImageContract>([
   [
+    'aranzal',
+    {
+      kind: 'promotion-template',
+      bootstrapReferences: ['registry.ide-newton.ts.net/lab/aranzal:unpromoted'],
+      reason: 'Aranzal uses the native CI image promoted by its Kargo Stage',
+      repositories: ['registry.ide-newton.ts.net/lab/aranzal'],
+      workflowPaths: ['.github/workflows/aranzal-ci.yml', 'argocd/applications/kargo'],
+    },
+  ],
+  [
     'torghut-webull-feed',
     {
       kind: 'promotion-template',
@@ -180,6 +190,10 @@ const kargoImageApps = new Map<string, KargoImageContract>([
     },
   ],
 ])
+
+const bootstrapReferences = new Set(
+  [...kargoImageApps.values()].flatMap((app) => (app.kind === 'promotion-template' ? app.bootstrapReferences : [])),
+)
 
 const uniqueSorted = (values: Iterable<string>): string[] => [...new Set(values)].sort()
 
@@ -389,6 +403,7 @@ const imageReferenceWithSiblingDigest = (
   if (!repository.includes('@') && digest && sha256DigestPattern.test(digest)) {
     return `${repository}@${digest}`
   }
+  if (!digest && tag === 'unpromoted' && bootstrapReferences.has(`${repository}:${tag}`)) return `${repository}:${tag}`
   return repository
 }
 

@@ -11,7 +11,7 @@ import {
   defaultCohortLifetimeAlphaBudget,
   hashRegisteredCohort,
   type RegisteredCohort,
-} from '../src/system-assessment/sequential-confidence'
+} from '../src/stats/sequential-confidence'
 import { PositiveFiniteSchema, PositiveIntegerSchema, UtcInstantSchema } from '../src/schemas'
 import {
   CandidateBirthManifestSchema,
@@ -185,7 +185,9 @@ const withRegistryFileLock = <T>(registryPath: string, fn: () => T): T => {
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
       if (code !== 'EEXIST' || Date.now() >= deadline) {
-        throw new Error(`Could not acquire exclusive cohort registry lock ${lockPath}: ${String(error)}`)
+        throw new Error(`Could not acquire exclusive cohort registry lock ${lockPath}: ${String(error)}`, {
+          cause: error,
+        })
       }
       sleepMs(10)
     }

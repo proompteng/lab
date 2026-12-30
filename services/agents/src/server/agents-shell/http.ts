@@ -5,13 +5,14 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 
 import {
   AuthVerifier,
-  anonymousAuthContext,
   bearerTokenFromRequest,
+  buildBearerChallenge,
   logOAuthFailure,
   oauthProtectedResourceMetadata,
+  protectedResourceMetadataPath,
   withNormalizedMcpAcceptHeader,
+  type AuthContext,
 } from './auth'
-import { createOpenResearchVerifier } from './openresearch'
 import { PROTECTED_RESOURCE_PATH } from './constants'
 import { defaultAgentsShellConfigFromEnv, type AgentsShellConfig } from './config'
 import { AgentsShellRunner } from './runner'
@@ -29,12 +30,14 @@ const jsonResponse = (payload: unknown, init: ResponseInit = {}) =>
 type HttpRequestPhase = 'routing' | 'authorization' | 'connect' | 'transport' | 'close'
 type HttpRequestEvent = { event: 'started' | 'phase' | 'aborted' | 'failed' } | { event: 'completed'; status: number }
 
-const researchPath = '/mcp/openresearch'
-const isObservedPath = (path: string) => path === '/mcp' || path === researchPath || path === PROTECTED_RESOURCE_PATH
-
-const observeAgentsShellRequest = (request: Request, startedAt: number, requestId: string) => {
+const observeAgentsShellRequest = (
+  request: Request,
+  startedAt: number,
+  requestId: string,
+  isProtectedResourcePath: (pathname: string) => boolean,
+) => {
   const { pathname } = new URL(request.url)
-  const observed = isObservedPath(pathname)
+  const observed = pathname === '/mcp' || isProtectedResourcePath(pathname)
   const method = ['GET', 'POST', 'DELETE', 'HEAD', 'OPTIONS', 'PUT', 'PATCH'].includes(request.method)
     ? request.method
     : 'OTHER'
@@ -70,12 +73,10 @@ const observeAgentsShellRequest = (request: Request, startedAt: number, requestI
   }
 }
 
-export const createAgentsShellRequestHandler = (
-  config: AgentsShellConfig,
-  runner = new AgentsShellRunner(config),
-  verifyOpenResearch?: ReturnType<typeof createOpenResearchVerifier>,
-) => {
+export const createAgentsShellRequestHandler = (config: AgentsShellConfig, runner = new AgentsShellRunner(config)) => {
   const verifier = new AuthVerifier(config)
+  const prmPath = protectedResourceMetadataPath(config.resource)
+  const isProtectedResourcePath = (pathname: string) => pathname === PROTECTED_RESOURCE_PATH || pathname === prmPath
 
   const handleMcp = async (
     request: Request,
@@ -84,24 +85,37 @@ export const createAgentsShellRequestHandler = (
   ): Promise<Response> => {
     observation.phase('authorization')
     const token = bearerTokenFromRequest(request)
-    let auth = anonymousAuthContext()
-    if (new URL(request.url).pathname === researchPath) {
-      if (!verifyOpenResearch || !token) return jsonResponse({ error: 'unauthorized' }, { status: 401 })
-      try {
-        auth = await verifyOpenResearch(token)
-      } catch {
-        return jsonResponse({ error: 'identity_denied' }, { status: 403 })
-      }
-    } else if (token) {
-      try {
-        auth = await verifier.verify(token)
-      } catch (error) {
-        logOAuthFailure(request, requestId, token, error)
-        auth = anonymousAuthContext({
-          error: 'invalid_token',
-          description: 'The access token is invalid or expired.',
-        })
-      }
+    if (!token) {
+      return jsonResponse(
+        { error: 'unauthorized', error_description: 'Bearer token required.' },
+        {
+          status: 401,
+          headers: {
+            'www-authenticate': buildBearerChallenge(config),
+            'cache-control': 'no-store',
+          },
+        },
+      )
+    }
+    let auth: AuthContext
+    try {
+      auth = await verifier.verify(token)
+    } catch (error) {
+      logOAuthFailure(request, requestId, token, error)
+      return jsonResponse(
+        { error: 'invalid_token', error_description: 'The access token is invalid or expired.' },
+        {
+          status: 401,
+          headers: {
+            'www-authenticate': buildBearerChallenge(
+              config,
+              'invalid_token',
+              'The access token is invalid or expired.',
+            ),
+            'cache-control': 'no-store',
+          },
+        },
+      )
     }
 
     const server = createAgentsShellServer(config, runner, auth, requestId)
@@ -134,7 +148,7 @@ export const createAgentsShellRequestHandler = (
   return async (request: Request): Promise<Response> => {
     const startedAt = Date.now()
     const requestId = randomUUID()
-    const observation = observeAgentsShellRequest(request, startedAt, requestId)
+    const observation = observeAgentsShellRequest(request, startedAt, requestId, isProtectedResourcePath)
     const { pathname } = new URL(request.url)
     let response: Response
 
@@ -149,20 +163,34 @@ export const createAgentsShellRequestHandler = (
           workspaceRoot: resolve(config.workspaceRoot),
           runningJobs: runner.runningJobs().length,
         })
-      } else if (pathname === PROTECTED_RESOURCE_PATH && request.method === 'GET') {
-        response = jsonResponse(oauthProtectedResourceMetadata(config))
-      } else if (
-        (pathname === '/mcp' || (verifyOpenResearch && pathname === researchPath)) &&
-        ['DELETE', 'GET', 'POST'].includes(request.method)
-      ) {
+      } else if (isProtectedResourcePath(pathname) && request.method === 'OPTIONS') {
+        response = new Response(null, {
+          status: 204,
+          headers: {
+            'access-control-allow-origin': '*',
+            'access-control-allow-methods': 'GET, OPTIONS',
+            'access-control-allow-headers': 'Authorization, Content-Type',
+          },
+        })
+      } else if (isProtectedResourcePath(pathname) && request.method === 'GET') {
+        response = jsonResponse(oauthProtectedResourceMetadata(config), {
+          headers: {
+            'access-control-allow-origin': '*',
+            'cache-control': 'no-store',
+          },
+        })
+      } else if (pathname === '/mcp' && request.method === 'POST') {
         response = await handleMcp(request, requestId, observation)
       } else if (pathname === '/mcp') {
-        response = new Response('Method Not Allowed', { status: 405 })
+        response = new Response('Method Not Allowed', {
+          status: 405,
+          headers: { allow: 'POST' },
+        })
       } else {
         response = new Response('Not Found', { status: 404 })
       }
 
-      if (isObservedPath(pathname)) {
+      if (pathname === '/mcp' || isProtectedResourcePath(pathname)) {
         const headers = new Headers(response.headers)
         headers.set('x-agents-shell-request-id', requestId)
         response = new Response(response.body, {
@@ -184,11 +212,7 @@ export const createAgentsShellRequestHandler = (
 
 export const startAgentsShellServer = (config = defaultAgentsShellConfigFromEnv()) => {
   const runner = new AgentsShellRunner(config)
-  const handleRequest = createAgentsShellRequestHandler(
-    config,
-    runner,
-    process.env.AGENTS_SHELL_OPENRESEARCH_ENABLED === 'true' ? createOpenResearchVerifier() : undefined,
-  )
+  const handleRequest = createAgentsShellRequestHandler(config, runner)
 
   const server = Bun.serve({
     port: config.port,

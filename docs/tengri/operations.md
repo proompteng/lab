@@ -485,7 +485,8 @@ Guest connection p95 above 300 ms requires at least five observations in fifteen
 An idle histogram does not establish responsiveness. Correlate these timings with the Ceph read/queue alerts
 and browser measurements before attributing a stall to a specific layer.
 
-For a missing slot Pod, inspect its Lease, MicroVM, and original home PVC. Follow the fenced recovery procedure above
+For a missing slot Pod, inspect its Lease, MicroVM, and original home PVC. Follow the
+[retained-home recovery procedure](#missing-slot-pod-after-a-full-shutdown)
 before resetting a binding. Pod absence alone does not prove that its former storage writer stopped. Preserve the
 original MicroVM and PVC UIDs, owner grants, and files. Critical Tengri alerts use the existing `notify: email` route.
 
@@ -558,3 +559,130 @@ age-based Lease stealing is allowed.
 For stuck deletion, inspect the current slot binding, stop receipt, exact Pod UID, home UID, and remaining assets.
 Do not remove the finalizer or claim while VMM termination or writer exclusivity is unproven. Repair the owning source
 and repeat the same operation rather than hiding failure or substituting a new disk.
+
+### Missing slot Pod after a full shutdown
+
+Use this procedure for an explicitly approved **cold restart on the existing home** when the enrolled
+image is unchanged. The old RAM session is lost. A 404 from the slot API and `SnapshotLifecycleFailed`
+can persist even when Argo reports the controller healthy. An image migration follows the separate
+enrollment procedure above. Never run a publisher to repair a lost Pod.
+
+#### Establish custody before a write
+
+1. Stop lifecycle requests. Check for activity pins, outstanding control operations and accepted runs.
+   Reconcile any uncertain external effects before proceeding. Preserve the desired state. A sleeping
+   workspace needs separate authority to run.
+2. In a private directory outside the checkout, save the MicroVM, Lease, old Pod identity, PVC, PV,
+   controller Deployment and Argo Application. Verify SHA-256 on readback. The Lease is named for the
+   slot. Match its holder JSON (`microvmId`, `microvmUid`, `epoch`), image, home name and UID to the
+   MicroVM, `spec.slot`, PVC owner, PV claimRef and CSI volume handle. Require a bound Block claim
+   marked `runtime.proompteng.ai/persistent-block-initialization=complete` for the assigned home.
+3. Prove the previous writer cannot run. For the December outage, the old node had completed a power
+   cycle and its original runner was absent from Talos. Verify no replacement Pod, no Pod referencing
+   the claim, no VolumeAttachment for its PV, and zero RBD watchers. Recheck all four before editing.
+   An unreachable node, a stale Lease or an empty watcher list alone cannot establish this.
+
+Set `vm` from the saved MicroVM name and `slot` from the original slot Lease. Compare live values to
+the receipt before relying on them. The Pod and attachment filters must produce no rows.
+
+```bash
+set -euo pipefail
+galactic_kube() { kubectl --context galactic-lan -n "$@"; }
+tengri_kube() { galactic_kube tengri "$@"; }
+tengri_kube get microvm "${vm:?}" -o json | jq '{uid:.metadata.uid,slot:.spec.slot,phase:.status.phase,ready:.status.guestReady}'
+home=$(tengri_kube get lease "${slot:?}" -o json | jq -er '.metadata.annotations["runtime.proompteng.ai/home-name"]')
+pv=$(tengri_kube get pvc "$home" -o json | jq -er '.spec.volumeName')
+image=$(tengri_kube get pv "$pv" -o json | jq -er '.spec.csi.volumeAttributes | .pool + "/" + .imageName')
+tengri_kube get pods -o json | jq -r --arg home "$home" --arg slot "$slot" '
+  .items[] | select(.metadata.name==$slot or any(.spec.volumes[]?; .persistentVolumeClaim.claimName==$home)) | .metadata.name'
+galactic_kube kube-system get volumeattachments -o json | jq -r --arg pv "$pv" '
+  .items[] | select(.spec.source.persistentVolumeName==$pv) | .metadata.name'
+galactic_kube rook-ceph exec deploy/rook-ceph-tools -- rbd status "$image" --format json | jq -e '.watchers == []'
+galactic_kube restate exec restate-0 -- restate sql --json \
+  "SELECT target_service_name,status,count(*) AS n FROM sys_invocation
+   WHERE lower(target_service_name) LIKE '%tengri%' OR lower(target_service_name) LIKE '%microvm%'
+   GROUP BY target_service_name,status"
+```
+
+Create one named rollback snapshot in the original namespace. Require the expected restore size, a
+matching snapshot UID and a ready content object sourced from the exact saved PV handle.
+
+```bash
+snap="tengri-recovery-$(date -u +%Y%m%d%H%M%S)"
+jq -n --arg name "$snap" --arg home "$home" '{
+  apiVersion:"snapshot.storage.k8s.io/v1",kind:"VolumeSnapshot",metadata:{name:$name,namespace:"tengri"},
+  spec:{volumeSnapshotClassName:"rook-ceph-block",source:{persistentVolumeClaimName:$home}}
+}' | tengri_kube create -f -
+tengri_kube wait --for=jsonpath='{.status.readyToUse}'=true "volumesnapshot/$snap" --timeout=5m
+snapshot=$(tengri_kube get volumesnapshot "$snap" -o json)
+content=$(jq -er '.status.boundVolumeSnapshotContentName' <<<"$snapshot")
+handle=$(tengri_kube get pv "$pv" -o json | jq -er '.spec.csi.volumeHandle')
+tengri_kube get volumesnapshotcontent "$content" -o json | jq -e --arg handle "$handle" --argjson snap "$snapshot" '
+  .status.readyToUse and .spec.volumeSnapshotRef.uid==$snap.metadata.uid and
+  .spec.source.volumeHandle==$handle and $snap.status.restoreSize=="32Gi"'
+```
+
+#### Rebind the assigned home
+
+Use a fresh JSON Patch for each object. Test `/metadata/uid` against the captured UID and
+`/metadata/resourceVersion` against the version just inspected. Stop on a conflict. Keep the
+original holder, allocation epoch, runtime epoch, home, image, ownership and grants unchanged.
+
+1. Require no active sync. Verify the platform ApplicationSet preserves `argocd.argoproj.io/skip-reconcile`.
+   Record its previous presence and value. Pause only the Tengri Application using that annotation.
+   Scale the controller Deployment from its saved count to zero. Wait for its Pods to exit and repeat
+   the writer, pin, invocation, snapshot and identity checks.
+2. Test the exact holder and old Pod UID, then remove only
+   `/metadata/annotations/runtime.proompteng.ai~1pod-uid` from the slot Lease. On the same MicroVM,
+   test the **entire** captured `/spec/slot` object and remove just that field. If this second patch fails,
+   re-read both objects while fenced. Restore the previous Lease annotation only if the original binding
+   still exists, its holder is unchanged and no successor exists. Stop on ambiguous state.
+3. Restore the saved controller count and the previous Application annotation in cleanup, including on
+   error. Check the Application UID, spec and controller template against the receipt. The controller
+   supplies the new Pod UID. Never copy the obsolete UID into a new binding.
+4. Require both runner and supervisor Ready. Match the new Pod UID across the Pod, Lease, `spec.slot`
+   and status. Verify the original home UID and RBD handle, `TENGRI_INITIALIZE_HOME=false`, the same
+   controller owner and image, observed generation equal to metadata generation, `phase=Ready` and
+   `guestReady=true`. Confirm the authenticated client can access its files before claiming user-level
+   recovery. Keep the snapshot for review. Never pair older RAM with a disk that has advanced.
+
+#### Recover unclaimed capacity separately
+
+Check each spare against the pre-shutdown inventory. Require no holder or previous allocation,
+no retirement marker, no owner or MicroVM reference, the same home UID, the current pool image and
+the same writer fence and snapshot checks. The December spares had a pending initialization marker
+but existing ext4 signatures. Verify the on-disk filesystem before proceeding. Preserve the marker.
+[Guest initialization](../../services/nanoagent/guest_init_linux.go) checks for an existing filesystem.
+Stop on an unknown signature or any evidence of prior ownership.
+
+For one spare, test the full Lease spec, UID, resourceVersion and stale Pod UID and remove only that
+Pod UID annotation. The [slot controller](../../services/tengri/src/controller.rs) prepares the
+vacant slot on its retained claim. Leave the assigned VM and running controller alone. Verify the new
+UID, both containers Ready, unclaimed Lease, image and original PVC before continuing with the other
+spares. At completion compare every original claim UID and check for repeated preparation errors.
+
+#### A Ready guest with an unavailable desktop
+
+Check the authenticated desktop at [Proompteng](https://proompteng.ai). On December 29, both
+controller replicas passed readiness, but just one returned gRPC code 14 on `GetAgent` and
+`ListAgents`. The desktop showed “Tengri control plane is unavailable”. A guest restart would
+lose another session without repairing that request path.
+
+```bash
+selector=$(tengri_kube get deploy tengri -o json | jq -er '.spec.selector.matchLabels | to_entries | map(.key+"="+.value) | join(",")')
+tengri_kube get endpointslice -l kubernetes.io/service-name=tengri-grpc -o wide
+tengri_kube get pdb tengri
+for pod in $(tengri_kube get pod -l "$selector" -o name); do
+  echo "$pod"
+  tengri_kube logs "$pod" -c tengri --since=10m | jq -Rr '
+    fromjson? | select(.fields.message=="RPC operation failed") |
+    [.span.operation,.fields.grpc_code] | @tsv' | sort | uniq -c
+done
+```
+
+Investigate shared Ofz, API and identity availability if both replicas fail. When the errors
+consistently isolate to one replica, verify the other serves traffic and the PDB allows disruption.
+We replaced just the failing controller Pod via a `policy/v1` Eviction with its UID and
+resourceVersion as delete preconditions. Require both endpoints serving, no recurring RPC errors
+on fresh traffic and a signed-in desktop showing Connected, a Ready agent, accessible workspace
+folders and retained conversations. No permission or identity changes are part of this recovery.

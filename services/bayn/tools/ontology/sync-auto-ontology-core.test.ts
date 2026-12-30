@@ -47,9 +47,6 @@ test('the checked-in seed decodes strictly and every analysis uses the shared bi
   expect(Result.getOrThrow(prepareKnowledge(seed))).toHaveLength(9)
   expect(seed.acronyms.map(({ name }) => name)).toEqual([
     'B0',
-    'F4',
-    'F2',
-    'O1',
     'OCO',
     'SIP',
     'IEX',
@@ -65,7 +62,6 @@ test('the checked-in seed decodes strictly and every analysis uses the shared bi
     'FillFeeDrag',
     'Bayn',
     'Dorvud',
-    'MacroV3',
     'PassiveNBBO',
     'PEAD',
     'EAP',

@@ -9,6 +9,7 @@ import {
   isWorkspaceImagePath,
   parseCodexGeneratedImagePath,
   MAX_CODEX_IMAGE_BYTES,
+  type CodexImageItem,
   type TengriCodexImage,
 } from './codex-images'
 
@@ -62,7 +63,8 @@ import { codexRunSchema, type TengriCodexRun } from './codex-run'
 import { parseCodexThreadPage } from './codex-threads'
 import { readCodexHistory, MAX_HISTORY_PAGES, type CodexHistoryPage } from './codex-history'
 import { generatedImageContent } from './generated-image-content'
-import { TENGRI_UNARY_TIMEOUT_MS } from './limits'
+import { CODEX_LOGIN_READ_TIMEOUT_MS, TENGRI_UNARY_TIMEOUT_MS } from './limits'
+import { readWorkspaceVersions } from './workspace-versions'
 
 const LIFECYCLE_GRPC_DEADLINE_MS = 310_000
 const MAX_GRPC_MESSAGE_BYTES = 16 * 1024 * 1024
@@ -70,9 +72,11 @@ const PROTO_RELATIVE_PATH = 'proompteng/runtime/v1/microvm.proto'
 const NO_PRESERVED_SCALAR_DEFAULTS = new Set<string>()
 const WATCH_FILES_PRESERVED_SCALAR_DEFAULTS = new Set(['afterSequence'])
 const POWER_SETTINGS_PRESERVED_SCALAR_DEFAULTS = new Set(['idleTimeoutMinutes'])
+const CODEX_PRESERVED_SCALAR_DEFAULTS = new Set(['fastMode'])
 
 type RawRecord = Record<string, unknown>
 type RawAgent = RawRecord & {
+  versions?: RawRecord | null
   id?: string
   uid?: string
   runtimeEpoch?: string
@@ -215,6 +219,12 @@ export async function getAgent(
   deadlineMs = TENGRI_UNARY_TIMEOUT_MS,
 ) {
   return normalizeAgent(await unary<RawAgent>('getAgent', { id }, identity, deadlineMs, signal))
+}
+
+export async function getWorkspaceVersions(identity: PlatformIdentity, id: string, uid: string, signal: AbortSignal) {
+  const agent = await unary<RawAgent>('getAgent', { id }, identity, 5000, signal)
+  if (agent.id !== id || agent.uid !== uid) throw new TengriUnavailableError('The workspace has changed.', 409)
+  return readWorkspaceVersions(process.env.APP_SOURCE_REVISION, agent.versions, agent.runtimeEpoch)
 }
 
 export async function sleepAgent(
@@ -430,6 +440,7 @@ export async function readCodexGeneratedImage(
   agentId: string,
   path: string,
   signal: AbortSignal,
+  imageItem?: CodexImageItem,
 ) {
   const image = parseCodexGeneratedImagePath(path)
   if (!image) throw new TengriUnavailableError('Invalid generated image path', 400)
@@ -438,7 +449,7 @@ export async function readCodexGeneratedImage(
   let cursor: string | undefined
   do {
     deadline.throwIfAborted()
-    const response = await resumeCodexThread(identity, agentId, image.threadId, deadline, cursor)
+    const response = await resumeCodexThread(identity, agentId, image.threadId, deadline, cursor, imageItem)
     const history = await readCodexHistory(
       response,
       image.threadId,
@@ -450,12 +461,12 @@ export async function readCodexGeneratedImage(
         ),
     )
     try {
-      const result = generatedImageContent(history.rawJson, image.path)
+      const result = generatedImageContent(history.rawJson, image.path, imageItem)
       if (result) return result
     } catch {
       throw new TengriUnavailableError('Invalid generated image', 415)
     }
-    cursor = history.olderCursor
+    cursor = imageItem ? undefined : history.olderCursor
     if (cursor) {
       if (seen.has(cursor) || seen.size + 1 >= MAX_HISTORY_PAGES)
         throw new TengriUnavailableError('Generated image history is unavailable', 502)
@@ -659,7 +670,7 @@ export async function getCodexAccount(
   agentId: string,
   signal?: AbortSignal,
 ): Promise<TengriCodexAccount> {
-  const response = await unary<RawRecord>('getCodexAccount', { agentId }, identity, TENGRI_UNARY_TIMEOUT_MS, signal)
+  const response = await unary<RawRecord>('getCodexAccount', { agentId }, identity, CODEX_LOGIN_READ_TIMEOUT_MS, signal)
   return {
     authenticated: Boolean(response.authenticated),
     email: stringValue(response.email),
@@ -673,7 +684,7 @@ export async function getCodexLogin(
   signal?: AbortSignal,
 ): Promise<TengriCodexLogin | null> {
   try {
-    const response = await unary<RawRecord>('getCodexLogin', { agentId }, identity, TENGRI_UNARY_TIMEOUT_MS, signal)
+    const response = await unary<RawRecord>('getCodexLogin', { agentId }, identity, CODEX_LOGIN_READ_TIMEOUT_MS, signal)
     return normalizeCodexLogin(response)
   } catch (error) {
     if (error instanceof TengriUnavailableError && error.status === 404) return null
@@ -750,7 +761,14 @@ export async function createCodexThread(
   agentId: string,
   options: TengriCodexOptions = {},
 ): Promise<TengriCodexThread> {
-  const response = await unary<RawRecord>('createCodexThread', { agentId, ...options }, identity)
+  const response = await unary<RawRecord>(
+    'createCodexThread',
+    { agentId, ...options },
+    identity,
+    TENGRI_UNARY_TIMEOUT_MS,
+    undefined,
+    CODEX_PRESERVED_SCALAR_DEFAULTS,
+  )
   return normalizeCodexThread(response)
 }
 
@@ -760,10 +778,11 @@ export async function resumeCodexThread(
   threadId: string,
   signal: AbortSignal = new AbortController().signal,
   cursor?: string,
+  imageItem?: CodexImageItem,
 ) {
   const source = await stream(
     'resumeCodexThread',
-    { agentId, threadId, cursor },
+    { agentId, threadId, cursor, imageItem },
     identity,
     NO_PRESERVED_SCALAR_DEFAULTS,
     TENGRI_UNARY_TIMEOUT_MS,
@@ -847,6 +866,9 @@ export async function sendCodexTurn(
         images: images.map((image) => ({ mediaType: image.mediaType, content: Buffer.from(image.data, 'base64') })),
       },
       identity,
+      TENGRI_UNARY_TIMEOUT_MS,
+      undefined,
+      CODEX_PRESERVED_SCALAR_DEFAULTS,
     ),
   )
 }
@@ -1360,6 +1382,23 @@ function callOptions(deadlineMs: number): grpc.CallOptions {
 }
 
 function mapGrpcError(error: grpc.ServiceError, methodName: string) {
+  if (
+    (methodName === 'getCodexAccount' || methodName === 'getCodexLogin') &&
+    error.code === grpc.status.DEADLINE_EXCEEDED
+  ) {
+    return new TengriUnavailableError('The Codex login check timed out.', 504)
+  }
+  if (methodName === 'publishApp') {
+    if (error.code === grpc.status.DEADLINE_EXCEEDED && error.details === 'Publication file transfer cancelled') {
+      return new TengriUnavailableError('Saving the app files timed out. Refresh and try publishing again.', 504)
+    }
+    if (error.code === grpc.status.UNAVAILABLE || error.code === grpc.status.DEADLINE_EXCEEDED) {
+      return new TengriUnavailableError(
+        'Couldn’t confirm publication. Refresh to check the live version before trying again.',
+        error.code === grpc.status.UNAVAILABLE ? 503 : 504,
+      )
+    }
+  }
   switch (error.code) {
     case grpc.status.UNIMPLEMENTED:
       return new TengriUnavailableError('Tengri control plane is unavailable', 503)

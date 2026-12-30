@@ -142,17 +142,20 @@ test('recovery retains every validation and immutable cohort dependency without 
       type: 'string',
     },
   })
-  expect(workflow.jobs.validation).toEqual({
+  expect(workflow.jobs.validation).toMatchObject({
     needs: 'changes',
     if: "needs.changes.outputs.image == 'true'",
     uses: './.github/workflows/bayn-ci.yml',
+    with: { base_sha: '${{ needs.changes.outputs.base_sha }}' },
     secrets: 'inherit',
   })
-  expect(workflow.jobs['broker-feed-validation']).toEqual({
+  expect(workflow.jobs.validation.concurrency?.['cancel-in-progress']).toBe(true)
+  expect(workflow.jobs['broker-feed-validation']).toMatchObject({
     needs: 'changes',
-    if: "needs.changes.outputs.image == 'true'",
+    if: "needs.changes.outputs.image == 'true' && needs.changes.outputs.broker_feed == 'true'",
     uses: './.github/workflows/bayn-broker-feed-validation.yml',
   })
+  expect(workflow.jobs['broker-feed-validation'].concurrency?.['cancel-in-progress']).toBe(true)
   for (const image of ['image', 'research-image', 'broker-feed-image']) {
     expect(workflow.jobs[image].with).toMatchObject({
       source_revision: '${{ github.sha }}',
@@ -163,6 +166,7 @@ test('recovery retains every validation and immutable cohort dependency without 
     })
   }
   expect(workflow.jobs['publish-cohort'].needs).toEqual([
+    'changes',
     'validation',
     'broker-feed-validation',
     'image',

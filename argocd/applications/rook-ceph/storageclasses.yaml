@@ -5,6 +5,7 @@ metadata:
   name: replicapool
   namespace: rook-ceph
 spec:
+  deviceClass: hdd
   failureDomain: host
   replicated:
     size: 2
@@ -20,10 +21,78 @@ spec:
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
-  name: rook-ceph-block
+  name: hdd
   annotations:
     storageclass.kubernetes.io/is-default-class: "true"
-    argocd.argoproj.io/sync-options: Force=true,Replace=true
+    # Establish the new default before retiring the old default annotation.
+    argocd.argoproj.io/sync-wave: "-1"
+    reclaimspace.csiaddons.openshift.io/schedule: "0 3 * * 0"
+provisioner: rook-ceph.rbd.csi.ceph.com
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+mountOptions:
+  - noatime
+parameters:
+  clusterID: rook-ceph
+  pool: replicapool
+  imageFeatures: layering,exclusive-lock,object-map,fast-diff
+  csi.storage.k8s.io/fstype: ext4
+  csi.storage.k8s.io/provisioner-secret-name: rook-csi-rbd-provisioner
+  csi.storage.k8s.io/provisioner-secret-namespace: rook-ceph
+  csi.storage.k8s.io/controller-expand-secret-name: rook-csi-rbd-provisioner
+  csi.storage.k8s.io/controller-expand-secret-namespace: rook-ceph
+  csi.storage.k8s.io/node-stage-secret-name: rook-csi-rbd-node
+  csi.storage.k8s.io/node-stage-secret-namespace: rook-ceph
+---
+apiVersion: ceph.rook.io/v1
+kind: CephBlockPool
+metadata:
+  name: ssd
+  namespace: rook-ceph
+spec:
+  deviceClass: ssd
+  failureDomain: host
+  replicated:
+    size: 2
+  parameters:
+    # This pool has the SSD subtree to itself. Let Ceph size PGs for that subtree.
+    bulk: "true"
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: ssd
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "false"
+    # Offer the class after the CephBlockPool wave.
+    argocd.argoproj.io/sync-wave: "1"
+    reclaimspace.csiaddons.openshift.io/schedule: "0 3 * * 0"
+provisioner: rook-ceph.rbd.csi.ceph.com
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+mountOptions:
+  - noatime
+parameters:
+  clusterID: rook-ceph
+  pool: ssd
+  imageFeatures: layering,exclusive-lock,object-map,fast-diff
+  csi.storage.k8s.io/fstype: ext4
+  csi.storage.k8s.io/provisioner-secret-name: rook-csi-rbd-provisioner
+  csi.storage.k8s.io/provisioner-secret-namespace: rook-ceph
+  csi.storage.k8s.io/controller-expand-secret-name: rook-csi-rbd-provisioner
+  csi.storage.k8s.io/controller-expand-secret-namespace: rook-ceph
+  csi.storage.k8s.io/node-stage-secret-name: rook-csi-rbd-node
+  csi.storage.k8s.io/node-stage-secret-namespace: rook-ceph
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  # Existing PVs and PVCs reference this name for expansion and provisioning.
+  name: rook-ceph-block
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "false"
     reclaimspace.csiaddons.openshift.io/schedule: "0 3 * * 0"
 provisioner: rook-ceph.rbd.csi.ceph.com
 allowVolumeExpansion: true
@@ -78,19 +147,37 @@ metadata:
   namespace: rook-ceph
 spec:
   metadataPool:
+    deviceClass: hdd
     failureDomain: host
     replicated:
       size: 2
   dataPools:
     - name: data0
+      deviceClass: hdd
       failureDomain: host
       replicated:
         size: 2
       parameters:
+        # Video trees live on data-ec; data0 holds ~600 GiB of small/non-video media and
+        # CephFS default-pool metadata. Clear bulk and lower pg_num_min so the autoscaler
+        # merges excess PGs down from 128 to 16 and reduces per-OSD PG/scrub overhead.
+        bulk: "false"
+        pg_num_min: "16"
+        deep_scrub_interval: "1209600"
+    - name: data-ec
+      deviceClass: hdd
+      failureDomain: osd
+      erasureCoded:
+        dataChunks: 4
+        codingChunks: 1
+      parameters:
+        # Erasure-coded pool for immutable media video trees (/data/media/{movies,tv},
+        # download staging). 4+1 across 6 HDD OSDs (turin amd64 + talos arm64) cuts
+        # raw overhead from 2.0x to 1.25x while keeping 1-OSD fault tolerance and
+        # 1 spare OSD for self-healing. Metadata, RBD, books, and audiobooks stay 2x.
+        allow_ec_overwrites: "true"
         bulk: "true"
-        pg_num_min: "128"
-        # Stretch cold 55 TiB media pool deep-scrub cadence to 14 days while keeping
-        # replicapool at 7 days so scrub reads stay bounded under osd_max_scrubs=2.
+        pg_num_min: "64"
         deep_scrub_interval: "1209600"
   metadataServer:
     # Keep a single active MDS until RWX benchmarks show metadata saturation.

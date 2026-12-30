@@ -1,5 +1,13 @@
+import { SessionReentryHistorySchema } from './session-reentry-policy'
 import { compositeEntryJudgmentPolicy } from './composite-questions'
-import { hasBoxChartProtocol, hasRiskSymmetryProtocol, hasCompositeEntryProtocol } from './protocol-features'
+import {
+  hasBoxChartProtocol,
+  hasRiskSymmetryProtocol,
+  hasCompositeEntryProtocol,
+  isJevProtocolV60,
+  usesXenonJevSystemOneFilter,
+} from './protocol-features'
+import { v59XenonJevPolicyHash, v60XenonJevPolicyHash } from './v59-xenon-jev-questions'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { makeNativeChartEvidence } from './chart-evidence'
 import { buildChartQuestions, chartPolicyFor } from './chart-questions'
@@ -10,7 +18,9 @@ import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
+import { createInternalFlag, createInternalSlot } from '../internal-brand'
 import { Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import { parseUtcMillis } from '../time'
 import {
   decodeJevEvaluationReceipt,
   decodePreparedJevEvaluationRequest,
@@ -43,6 +53,7 @@ export enum JevSourceExclusion {
 }
 
 export enum JevEntryExclusion {
+  DeterministicSignal = 'deterministic-signal',
   Spread = 'spread',
   DisplayedSize = 'displayed-size',
   PostStopCooldown = 'post-stop-cooldown',
@@ -76,6 +87,7 @@ const PlanBindingSchema = Schema.Struct({
   authorityGenerationHash: Sha256Schema,
   observationHash: Sha256Schema,
   protocolHash: Sha256Schema,
+  sessionReentry: Schema.optionalKey(SessionReentryHistorySchema),
   snapshotId: Sha256Schema,
   observedAt: UtcInstantSchema,
   expiresAt: UtcInstantSchema,
@@ -136,23 +148,33 @@ export interface PreparedJevBatchPlan {
   readonly requests: readonly (PreparedJevEvaluationRequest | undefined)[]
 }
 
-const preparedJevBatchPlans = new WeakSet<object>()
-const preparedPlansByPlan = new WeakMap<JevBatchPlan, PreparedJevBatchPlan>()
-const verifiedBatchResults = new WeakMap<
-  JevBatchResult,
-  { readonly planBatchId: string; readonly result: JevBatchResult }
->()
+const preparedJevBatchPlanFlag = createInternalFlag('bayn.jev.preparedJevBatchPlan')
+const preparedPlanByPlanSlot = createInternalSlot<PreparedJevBatchPlan>('bayn.jev.preparedPlanByPlan')
+const verifiedBatchResultSlot = createInternalSlot<{ readonly planBatchId: string; readonly result: JevBatchResult }>(
+  'bayn.jev.verifiedBatchResult',
+)
 
 export const isPreparedJevBatchPlan = (value: unknown): value is PreparedJevBatchPlan =>
-  typeof value === 'object' && value !== null && preparedJevBatchPlans.has(value)
+  preparedJevBatchPlanFlag.has(value)
 
 export const isVerifiedJevBatchPlan = (value: unknown): value is JevBatchPlan =>
-  typeof value === 'object' && value !== null && preparedPlansByPlan.has(value as JevBatchPlan)
+  isFrozenEvidence(value) && preparedPlanByPlanSlot.has(value)
 
 export const isVerifiedJevBatchResult = (plan: JevBatchPlan, value: unknown): value is JevBatchResult => {
-  if (!preparedPlansByPlan.has(plan) || typeof value !== 'object' || value === null) return false
-  const verified = verifiedBatchResults.get(value as JevBatchResult)
+  if (!isFrozenEvidence(plan) || !preparedPlanByPlanSlot.has(plan) || !isFrozenEvidence(value)) return false
+  const verified = verifiedBatchResultSlot.get(value)
   return verified !== undefined && verified.result === value && verified.planBatchId === plan.batchId
+}
+
+/** Transfers verified batch-result ownership onto a detached top-level copy before freezing. */
+export const preserveVerifiedJevBatchResult = (
+  plan: JevBatchPlan,
+  source: JevBatchResult,
+  target: JevBatchResult,
+): void => {
+  if (isVerifiedJevBatchResult(plan, source)) {
+    verifiedBatchResultSlot.attach(target, { planBatchId: plan.batchId, result: target })
+  }
 }
 
 const PreparedRequestedCandidateSchema = Schema.Struct({
@@ -161,14 +183,31 @@ const PreparedRequestedCandidateSchema = Schema.Struct({
   request: Schema.Unknown,
 })
 
+const StoredCandidatePlanSchema = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal(JevCandidatePlanStatus.Requested),
+    symbol: SymbolSchema,
+    request: Schema.Unknown,
+  }),
+  JevCandidateExclusionSchema,
+])
+const StoredPlanMaterialSchema = Schema.Struct({
+  ...PlanBindingSchema.fields,
+  questionSetHash: Sha256Schema,
+  candidates: Schema.Array(StoredCandidatePlanSchema),
+})
+const StoredJevBatchPlanSchema = Schema.Struct({ ...StoredPlanMaterialSchema.fields, batchId: Sha256Schema })
+
 const sealJevBatchPlan = (
   binding: typeof PlanBindingSchema.Type,
-  proposed: readonly (PreparedJevBatchCandidate | typeof CandidatePlanSchema.Type)[],
+  proposed: readonly (PreparedJevBatchCandidate | typeof StoredCandidatePlanSchema.Type)[],
   declaredQuestionSetHash?: string,
 ) =>
   Result.gen(function* () {
-    const lifetime = Date.parse(binding.expiresAt) - Date.parse(binding.observedAt)
-    if (lifetime <= 0 || lifetime > 10_000 || proposed.length === 0)
+    const expiresAtMs = parseUtcMillis(binding.expiresAt)
+    const observedAtMs = parseUtcMillis(binding.observedAt)
+    const lifetime = expiresAtMs !== undefined && observedAtMs !== undefined ? expiresAtMs - observedAtMs : Number.NaN
+    if (!Number.isFinite(lifetime) || lifetime <= 0 || lifetime > 10_000 || proposed.length === 0)
       return yield* invalid('Jev batch requires candidates and a bounded validity window')
     const candidates: (typeof CandidatePlanSchema.Type)[] = []
     const requests: (PreparedJevEvaluationRequest | undefined)[] = []
@@ -205,15 +244,16 @@ const sealJevBatchPlan = (
     if (declaredQuestionSetHash !== undefined && questionSetHash !== declaredQuestionSetHash)
       return yield* invalid('Jev batch question set differs from its sealed candidate requests')
     const material = { ...binding, questionSetHash, candidates }
-    const plan = freezeEvidence({ ...material, batchId: yield* hash(material) })
-    const sealed = Object.freeze({
+    const plan: JevBatchPlan = { ...material, batchId: yield* hash(material) }
+    const sealed: PreparedJevBatchPlan = {
       [PreparedJevBatchPlanTypeId]: true,
       plan,
       requests: Object.freeze(requests),
-    } satisfies PreparedJevBatchPlan)
-    preparedJevBatchPlans.add(sealed)
-    if (isFrozenEvidence(plan)) preparedPlansByPlan.set(plan, sealed)
-    return sealed
+    }
+    preparedJevBatchPlanFlag.mark(sealed)
+    preparedPlanByPlanSlot.attach(plan, sealed)
+    freezeEvidence(plan)
+    return Object.freeze(sealed)
   })
 
 export const prepareJevBatchPlan = (
@@ -254,29 +294,37 @@ export const prepareJevBatchPlan = (
     return yield* sealJevBatchPlan(decoded, verified)
   })
 
-const prepareStoredJevBatchMaterial = ({ questionSetHash, candidates, ...binding }: typeof PlanMaterialSchema.Type) =>
-  sealJevBatchPlan(binding, candidates, questionSetHash)
+const prepareStoredJevBatchMaterial = (
+  { questionSetHash, candidates, ...binding }: typeof StoredPlanMaterialSchema.Type,
+  malformedMessage: string,
+) =>
+  sealJevBatchPlan(binding, candidates, questionSetHash).pipe(
+    Result.mapError((error) =>
+      error instanceof JevEvidenceError && error.message === 'Stored entry request is malformed or does not reproduce'
+        ? new JevEvidenceError({ message: malformedMessage })
+        : error,
+    ),
+  )
 
 export const makeJevBatchPlan = (input: unknown) =>
   Schema.decodeUnknownResult(
-    PlanMaterialSchema,
+    StoredPlanMaterialSchema,
     strictParseOptions,
   )(input).pipe(
     Result.mapError(() => new JevEvidenceError({ message: 'Jev batch plan is malformed' })),
-    Result.flatMap(prepareStoredJevBatchMaterial),
+    Result.flatMap((material) => prepareStoredJevBatchMaterial(material, 'Jev batch plan is malformed')),
     Result.map(({ plan }) => plan),
   )
 
 const decodePreparedJevBatchPlan = (input: unknown) =>
   Result.gen(function* () {
-    const existing =
-      typeof input === 'object' && input !== null ? preparedPlansByPlan.get(input as JevBatchPlan) : undefined
+    const existing = isFrozenEvidence(input) ? preparedPlanByPlanSlot.get(input) : undefined
     if (existing !== undefined && existing.plan === input) return existing
     const { batchId, ...material } = yield* Schema.decodeUnknownResult(
-      JevBatchPlanSchema,
+      StoredJevBatchPlanSchema,
       strictParseOptions,
     )(input).pipe(Result.mapError(() => new JevEvidenceError({ message: 'Stored Jev batch plan is malformed' })))
-    const prepared = yield* prepareStoredJevBatchMaterial(material)
+    const prepared = yield* prepareStoredJevBatchMaterial(material, 'Stored Jev batch plan is malformed')
     if (prepared.plan.batchId !== batchId) return yield* invalid('Stored Jev batch identity differs')
     return prepared
   })
@@ -326,10 +374,9 @@ const sealJevBatchResult = (
         return yield* invalid('Jev batch completion precedes a candidate result or abandonment')
     }
     const result = { ...material, resultHash: yield* hash(material) }
-    if (preparedPlansByPlan.has(plan)) {
-      const frozen = freezeEvidence(result)
-      if (isFrozenEvidence(frozen)) verifiedBatchResults.set(frozen, { planBatchId: plan.batchId, result: frozen })
-      return frozen
+    if (isFrozenEvidence(plan) && preparedPlanByPlanSlot.has(plan)) {
+      verifiedBatchResultSlot.attach(result, { planBatchId: plan.batchId, result })
+      return freezeEvidence(result)
     }
     return result
   })
@@ -383,7 +430,7 @@ const allResolvedCandidatesVerified = (input: unknown): boolean => {
 }
 
 export const makeJevBatchResult = (plan: JevBatchPlan, input: unknown) => {
-  const preparedPlan = preparedPlansByPlan.get(plan)
+  const preparedPlan = isFrozenEvidence(plan) ? preparedPlanByPlanSlot.get(plan) : undefined
   if (preparedPlan !== undefined && preparedPlan.plan === plan && allResolvedCandidatesVerified(input)) {
     return decodePreparedResultMaterial(input).pipe(
       Result.mapError(() => new JevEvidenceError({ message: 'Jev batch result is malformed' })),
@@ -425,7 +472,15 @@ export const usablePreparedJevBatchInferences = (
     if (plan.schemaVersion !== expectedVersion)
       return yield* invalid('Entry batch belongs to a different selection policy', JevAvailabilityReason.PolicyMismatch)
     const result = yield* decodeBatchResult(plan, sourceResult, requests)
-    if (!Number.isSafeInteger(now) || now < Date.parse(result.completedAt) || now >= Date.parse(plan.expiresAt))
+    const completedAtMs = parseUtcMillis(result.completedAt)
+    const expiresAtMs = parseUtcMillis(plan.expiresAt)
+    if (
+      !Number.isSafeInteger(now) ||
+      completedAtMs === undefined ||
+      expiresAtMs === undefined ||
+      now < completedAtMs ||
+      now >= expiresAtMs
+    )
       return yield* invalid(
         'Jev batch decision is outside the complete batch validity window',
         JevAvailabilityReason.OutsideValidityWindow,
@@ -456,6 +511,11 @@ export const usablePreparedJevBatchInferences = (
     }
     if (
       inferences.length === 0 &&
+      !plan.candidates.some(
+        (candidate) =>
+          candidate.status === JevCandidatePlanStatus.Excluded &&
+          candidate.reason === JevEntryExclusion.DeterministicSignal,
+      ) &&
       !plan.candidates.every(
         (candidate) =>
           candidate.status === JevCandidatePlanStatus.Excluded &&
@@ -487,6 +547,13 @@ const hashJevBatchQuestionSet = (
   prepared?: PreparedJevBatchPlan['requests'],
 ) =>
   Result.gen(function* () {
+    const protocols = candidates.flatMap(({ request }) => (request === undefined ? [] : [request.request.protocol]))
+    if (protocols.some(usesXenonJevSystemOneFilter)) {
+      const v60 = protocols.some(isJevProtocolV60)
+      if (!protocols.every((protocol) => usesXenonJevSystemOneFilter(protocol) && isJevProtocolV60(protocol) === v60))
+        return yield* invalid('Jev batch mixes Xenon question sets')
+      return v60 ? v60XenonJevPolicyHash : v59XenonJevPolicyHash
+    }
     const specifications = []
     for (const [index, candidate] of candidates.entries()) {
       if (candidate.request === undefined) continue

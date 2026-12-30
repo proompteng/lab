@@ -3,7 +3,7 @@ import { isBracketProtection } from '../execution/contracts'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Result, Schema } from 'effect'
 
-import { accountingTransactionFromRow, AccountingTransactionRowSchema } from '../db/accounting-rows'
+import { accountingTransactionFromRow, AccountingTransactionRowSchema } from '../reconciliation/accounting-rows'
 import { executionDecisionRows } from '../db/execution-decision-query'
 import { intentPlanSchemaVersion, ReconciliationSchema, RiskDecisionSchema, RiskOutcome } from '../execution/contracts'
 import { makeExecutionIntentFromDecodedPlan, validateCommitIdentity } from '../execution/intents/domain'

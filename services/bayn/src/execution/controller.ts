@@ -24,6 +24,10 @@ export const nextExecutionControllerRecoveryWindow = (current: number): number =
 const RecoveryWindowSchema = Schema.Int.check(
   Schema.isBetween({ minimum: 1, maximum: executionControllerMaximumRecoveryWindow }),
 )
+const PendingRetryInvocationSchema = Schema.String.check(Schema.isPattern(/^inv_[A-Za-z0-9_]+$/))
+const PendingRetryAttemptSchema = Schema.Int.check(
+  Schema.isBetween({ minimum: 1, maximum: executionControllerMaximumDeliveryAttempt }),
+)
 const decodeUtcInstant = Schema.decodeUnknownResult(UtcInstantSchema, strictParseOptions)
 
 export const ExecutionControllerActivationSchema = Schema.Struct({
@@ -102,6 +106,16 @@ export const ExecutionControllerStateSchema = Schema.Struct({
   lastBrokerSnapshotHash: Schema.optionalKey(Sha256Schema),
   lastProtectionRelease: Schema.optionalKey(
     Schema.Struct({ ...ProtectionReleaseReferenceSchema.fields, sequence: CounterSchema }),
+  ),
+  pendingRetry: Schema.optionalKey(
+    Schema.Struct({
+      sequence: CounterSchema,
+      invocationId: PendingRetryInvocationSchema,
+      attempt: PendingRetryAttemptSchema,
+      issuedAt: Schema.optionalKey(UtcInstantSchema),
+      retryWindowHash: Schema.optionalKey(Sha256Schema),
+      recoveryWindow: Schema.optionalKey(RecoveryWindowSchema),
+    }),
   ),
 })
 export type ExecutionControllerState = typeof ExecutionControllerStateSchema.Type
@@ -369,6 +383,7 @@ export const completeExecutionControllerTick = (
     marketDataWakeSuppressed: _previousMarketSuppression,
     wakeScheduledSequence: _previousWake,
     wakeAcceptedAt: _previousWakeAcceptedAt,
+    pendingRetry: _previousPendingRetry,
     ...completedState
   } = state
   return Result.succeed({
@@ -438,6 +453,9 @@ export const executionControllerSuccessorSchedule = (
     state.nextDueAt < decodedNextDueAt.success
       ? state.nextDueAt
       : decodedNextDueAt.success
+  const hasHeldPositionEvidence =
+    result.observation?.result === 'SUCCESS' &&
+    (result.observation.positionMarks !== undefined || result.observation.positionHold !== undefined)
   // Market data cannot repair broker reconciliation or an authority-context restriction. Honor its deadline
   // without inventing polling from a legacy delay; broker and control events can still wake promptly.
   const availableAt = reconciliationOrAuthorityRetry
@@ -449,7 +467,9 @@ export const executionControllerSuccessorSchedule = (
           result.observation.waitReason === 'CLOSE_MARKET_DATA_UNAVAILABLE' ||
           result.observation.waitReason === 'POST_MUTATION_RECONCILIATION'
         ? dueAt
-        : result.observation.readiness?.availableAt
+        : hasHeldPositionEvidence
+          ? undefined
+          : result.observation.readiness?.availableAt
   return Result.succeed({
     ...(dueAt === undefined ? {} : { nextDueAt: dueAt }),
     ...(availableAt !== undefined && availableAt > result.completedAt ? { marketEligibleAt: availableAt } : {}),
@@ -483,7 +503,7 @@ export const decideExecutionControllerDeactivation = (
       }),
     )
   }
-  const { nextDueAt: _nextDueAt, ...inactiveState } = state
+  const { nextDueAt: _nextDueAt, pendingRetry: _pendingRetry, ...inactiveState } = state
   return Result.succeed({
     _tag: 'Deactivated',
     state: {

@@ -1,13 +1,14 @@
 import { Result } from 'effect'
 
-import { OrderStatus, OrderType, PositionSide, type Order, type ReadEvidence } from '../broker/alpaca/model'
+import { PositionSide, type Order, type ReadEvidence } from '../broker/alpaca/model'
 import {
   verifyProtectionGroup,
   verifyRatchetedProtectionGroup,
   type ExpectedProtectionGroup,
 } from '../broker/alpaca/protection-group'
 import { isActiveWorkingOrderStatus } from '../broker/alpaca/replace-order'
-import { isBracketProtection, isEquityShortProtection, isStopProtection } from './contracts'
+import { alpacaOrderStatusToContract, alpacaOrderTypeToContract } from '../broker/alpaca/wire-adapters'
+import { isBracketProtection, isEquityShortProtection, isStopProtection, OrderStatus, OrderType } from './contracts'
 import { be30ProtectionMatches, reproduceBe30Plan, type Be30Command } from './be30'
 
 const invalid = () => Result.fail('Protective stop does not reproduce its committed BE30 command')
@@ -21,8 +22,10 @@ export const reconcileBe30 = (
 ) =>
   Result.gen(function* () {
     const terms = expected.protection
-    const nested = parent.legs?.find((leg) => leg.orderType === OrderType.StopLimit)
-    const profit = isBracketProtection(terms) ? parent.legs?.find((leg) => leg.orderType === OrderType.Limit) : parent
+    const nested = parent.legs?.find((leg) => alpacaOrderTypeToContract(leg.orderType) === OrderType.StopLimit)
+    const profit = isBracketProtection(terms)
+      ? parent.legs?.find((leg) => alpacaOrderTypeToContract(leg.orderType) === OrderType.Limit)
+      : parent
     if (
       nested === undefined ||
       profit === undefined ||
@@ -44,7 +47,7 @@ export const reconcileBe30 = (
 
     // Alpaca may nest the original or the successor. Resolve both links before attributing
     // the flat history row to the bracket, retaining each row's own broker read evidence.
-    const nestedPrior = nested.status === OrderStatus.Replaced
+    const nestedPrior = alpacaOrderStatusToContract(nested.status) === OrderStatus.Replaced
     const otherId = nestedPrior ? nested.replacedBy : nested.replaces
     const otherRow = history.find((row) => row.value.brokerOrderId === otherId)
     const other = otherRow?.value
@@ -61,11 +64,11 @@ export const reconcileBe30 = (
     if (
       prior.brokerOrderId === stop.brokerOrderId ||
       stop.replaces !== prior.brokerOrderId ||
-      stop.status === OrderStatus.Replaced ||
+      alpacaOrderStatusToContract(stop.status) === OrderStatus.Replaced ||
       stop.replacedAt !== undefined ||
       prior.notionalMicros !== undefined ||
       profit.replacedAt !== undefined ||
-      prior.status !== OrderStatus.Replaced ||
+      alpacaOrderStatusToContract(prior.status) !== OrderStatus.Replaced ||
       prior.replacedBy !== stop.brokerOrderId ||
       stop.replacedBy !== undefined ||
       prior.replaces !== undefined ||

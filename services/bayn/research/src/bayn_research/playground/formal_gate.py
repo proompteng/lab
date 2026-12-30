@@ -65,8 +65,8 @@ def _discovery_input(payload: object, records: list[dict]) -> dict:
     assert_not_holdout(dates[-1], label="formal development session")
     candidate, family = payload["candidateReturns"], payload["familyReturnMatrix"]
     incumbents, portfolio = payload["incumbentSleeveReturns"], payload["incumbentPortfolioReturns"]
-    if not isinstance(family, list) or not isinstance(incumbents, list) or len(incumbents) != 2:
-        raise ValueError("provide a family matrix and exactly two incumbent sleeve rows, B0 then Macro V3")
+    if not isinstance(family, list) or not isinstance(incumbents, list) or len(incumbents) < 1:
+        raise ValueError("provide a family matrix and at least one incumbent sleeve row")
     _aligned_rows([candidate, portfolio], dates, "candidate and incumbent portfolio returns")
     _aligned_rows(family, dates, "family returns")
     _aligned_rows(incumbents, dates, "incumbent sleeve returns")

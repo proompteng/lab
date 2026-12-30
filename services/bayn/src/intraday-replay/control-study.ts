@@ -1,4 +1,5 @@
 import { hasPostStopCooldownProtocol } from '../jev/protocol-features'
+import { jevProtocolDescriptor } from '../jev/protocol-registry'
 import type { InferenceRateCardSchema } from '../inference-costs'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { momentumExitDefinition } from '../strategy/repeated-momentum/policy'
@@ -28,7 +29,7 @@ import {
   type StrategyMarketSnapshot,
   type VerifiedStrategyMarketSnapshot,
 } from '../market-data/streaming/snapshot'
-import { makeExecutionRiskPolicy, resolveExecutionRiskPolicy } from '../execution/risk-policy'
+import { makeExecutionRiskPolicy, strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { BrokerEnvironment } from '../broker/identity'
 import { PolicySchema, type Policy } from '../risk'
 import {
@@ -941,11 +942,15 @@ export const prepareControlStudy = (raw: unknown, receipt: BacktestSourceReceipt
     const { identity, openingRisk } = prepared
     const policyHash =
       input.riskPolicy === undefined ? openingRisk?.riskPolicyHash : yield* canonicalHashV1Result(input.riskPolicy)
-    const sourceRisk = yield* policyHash === undefined
+    const descriptor = jevProtocolDescriptor(prepared.protocol)
+    const envelope = descriptor?.executionRiskEnvelope ?? 'standard'
+    const sourceRisk = yield* policyHash === undefined &&
+    envelope === 'standard' &&
+    descriptor?.capabilities.xenon !== true
       ? makeExecutionRiskPolicy(identity.accountId, equityMarketProfile.universe, input.riskEnvironment)
-      : resolveExecutionRiskPolicy(
+      : strategyExecutionRiskPolicy(
           input.riskPolicy?.accountId ?? identity.accountId,
-          prepared.protocol.universe,
+          prepared.strategy,
           input.riskEnvironment,
           policyHash,
         )

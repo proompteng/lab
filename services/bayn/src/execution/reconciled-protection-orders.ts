@@ -1,16 +1,24 @@
 import { isDeepStrictEqual } from 'node:util'
 import { Result } from 'effect'
 
-import {
-  OrderClass,
-  OrderStatus as BrokerOrderStatus,
-  OrderType as BrokerOrderType,
-  type Order as BrokerOrder,
-} from '../broker/alpaca/model'
+import { OrderClass, type Order as BrokerOrder } from '../broker/alpaca/model'
 import { verifyProtectionGroup, type RatchetedStopLineage } from '../broker/alpaca/protection-group'
+import {
+  alpacaOrderStatusToContract,
+  alpacaOrderTypeToContract,
+  alpacaProtectionActivity,
+  isAlpacaHeldOrderStatus,
+} from '../broker/alpaca/wire-adapters'
 import { orderObservation } from '../broker/observations'
 import type { ReconciliationPassResult } from '../reconciler'
-import { isBracketProtection, isEquityShortProtection, isOcoProtection, OrderStatus, type Order } from './contracts'
+import {
+  isBracketProtection,
+  isEquityShortProtection,
+  isOcoProtection,
+  OrderStatus,
+  OrderType,
+  type Order,
+} from './contracts'
 
 export interface ReconciledProtectionOrdersOptions {
   /**
@@ -25,13 +33,43 @@ const pending = (order: Order) =>
   order.status === OrderStatus.Pending ||
   order.status === OrderStatus.PartiallyFilled
 
+type ProtectionSnapshot = Pick<ReconciliationPassResult, 'brokerState' | 'protectionGroups'>
+
+export const normalizedProtectionActivity = (status: OrderStatus) =>
+  status === OrderStatus.Pending
+    ? 'HELD'
+    : status === OrderStatus.New || status === OrderStatus.PartiallyFilled
+      ? 'WORKING'
+      : 'INACTIVE'
+
+// Normalization collapses accepted, held and cancel-pending statuses. Preserve the
+// verified distinction in the entry observation without rewriting ledger orders.
+export const reconciledProtectionActivity = (result: ProtectionSnapshot) => {
+  const ambiguous = result.brokerState.orders.filter(
+    (order) => order.status === OrderStatus.Pending || order.status === OrderStatus.PartiallyFilled,
+  )
+  if (ambiguous.length === 0) return {}
+  const verified = new Map(
+    reconciledOpenProtectionOrders(result)?.map(
+      (order) => [order.brokerOrderId, alpacaProtectionActivity(order.status)] as const,
+    ),
+  )
+  if (ambiguous.every((order) => verified.get(order.brokerOrderId) === normalizedProtectionActivity(order.status)))
+    return {}
+  return {
+    protectionActivity: Object.fromEntries(
+      ambiguous.map(({ brokerOrderId }) => [brokerOrderId, verified.get(brokerOrderId) ?? 'INACTIVE'] as const),
+    ),
+  }
+}
+
 /**
  * Reconciliation proves economics; the original nested read and immutable intent prove child identity.
  * Reproduce every admitted order against that same reconciled state before carrying its actual raw
  * exposure into the existing fresh-snapshot and capital checks. Unknown or incomplete groups stay blocked.
  */
 export const reconciledOpenProtectionOrders = (
-  result: ReconciliationPassResult,
+  result: ProtectionSnapshot,
   options?: ReconciledProtectionOrdersOptions,
 ): readonly BrokerOrder[] | null => {
   const { brokerState } = result
@@ -59,26 +97,28 @@ export const reconciledOpenProtectionOrders = (
       ratchetedStopLineage === undefined ? group : { ...group, ratchetedStopLineage },
     )
     const structureValid = bracket
-      ? parent.status === BrokerOrderStatus.Filled &&
+      ? alpacaOrderStatusToContract(parent.status) === OrderStatus.Filled &&
         parent.filledQuantityAtoms === group.quantityAtoms &&
         children.length === 2 &&
         children.every(
           (child) =>
             activeIds.has(child.brokerOrderId) &&
             (child.orderClass === OrderClass.Simple || child.orderClass === OrderClass.Bracket) &&
-            !(child.orderType === BrokerOrderType.Limit && child.status === BrokerOrderStatus.Held) &&
+            !(
+              alpacaOrderTypeToContract(child.orderType) === OrderType.Limit && isAlpacaHeldOrderStatus(child.status)
+            ) &&
             child.legs === undefined,
         )
       : oco &&
         parent.orderClass === OrderClass.OneCancelsOther &&
-        parent.orderType === BrokerOrderType.Limit &&
-        parent.status !== BrokerOrderStatus.Held &&
+        alpacaOrderTypeToContract(parent.orderType) === OrderType.Limit &&
+        !isAlpacaHeldOrderStatus(parent.status) &&
         activeIds.has(parent.brokerOrderId) &&
         children.length === 1 &&
         children.every(
           (stop) =>
             activeIds.has(stop.brokerOrderId) &&
-            stop.orderType === BrokerOrderType.StopLimit &&
+            alpacaOrderTypeToContract(stop.orderType) === OrderType.StopLimit &&
             (stop.orderClass === OrderClass.Simple || stop.orderClass === OrderClass.OneCancelsOther) &&
             stop.legs === undefined,
         )

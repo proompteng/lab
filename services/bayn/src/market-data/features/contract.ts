@@ -5,6 +5,7 @@ import { canonicalHashV1Result, sha256 } from '../../hash'
 import type { IntradayBar } from '../intraday/model'
 import { intradayEquityClockSession, intradayInstantNanos } from '../intraday/time'
 import { strictParseOptions, UtcInstantSchema } from '../../schemas'
+import { newYorkDateFromEpochMillis } from '../../time'
 
 export enum MarketFeatureContract {
   V1 = 'dorvud.market-feature.v1',
@@ -87,13 +88,6 @@ export const marketFeatureHash = (value: unknown) =>
     Result.mapError((cause) => failure('hash', 'feature content is not canonical', cause)),
   )
 
-const newYorkDate = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'America/New_York',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-})
-
 const canonicalMaterialKeys = [
   ...new Set([
     ...Object.keys(RollingMarketFeatureMaterialSchema.fields),
@@ -132,8 +126,8 @@ export const decodeRollingMarketFeature = (value: unknown): Result.Result<Rollin
       equityClockSession(new Date(material.windowEndMs - 1).toISOString()) === null ||
       equityFeatureSegmentStartMs(material.windowStartMs) !== equityFeatureSegmentStartMs(material.windowEndMs - 1) ||
       feature.computedAtMs + marketFeatureClockSkewAllowanceMs < material.windowEndMs ||
-      newYorkDate.format(material.windowStartMs) !== material.sessionDate ||
-      newYorkDate.format(material.windowEndMs - 1) !== material.sessionDate
+      newYorkDateFromEpochMillis(material.windowStartMs) !== material.sessionDate ||
+      newYorkDateFromEpochMillis(material.windowEndMs - 1) !== material.sessionDate
     )
       return yield* Result.fail(failure('window', 'feature does not describe a bounded completed same-session window'))
     const coordinates = new Set<string>()
@@ -192,8 +186,8 @@ const doubleBits = (value: number): string => {
   return binary64.getBigUint64(0).toString(16).padStart(16, '0')
 }
 
-export const featureBarContentHash = (bar: IntradayBar): Result.Result<string, MarketFeatureFailure> =>
-  marketFeatureHash([
+export const featureBarContentHash = (bar: IntradayBar): Result.Result<string, MarketFeatureFailure> => {
+  const fields = [
     bar.provider,
     bar.universeId,
     bar.universeSymbolHash,
@@ -213,7 +207,21 @@ export const featureBarContentHash = (bar: IntradayBar): Result.Result<string, M
     doubleBits(bar.volume),
     bar.vwap === null ? 'null' : doubleBits(bar.vwap),
     bar.tradeCount ?? 'null',
-  ])
+  ]
+  if (!fields.every((field) => typeof field === 'string' && field.isWellFormed())) return marketFeatureHash(fields)
+  return Result.try({
+    try: () => sha256(JSON.stringify(fields)),
+    catch: (cause) =>
+      failure('hash', 'feature content is not canonical', {
+        _tag: 'CanonicalJsonFailure',
+        path: '$',
+        reason: 'sha256-failed',
+        actualType: 'canonical-json',
+        operation: 'sha256',
+        cause,
+      }),
+  })
+}
 
 export const featureMatchesBars = (
   feature: RollingMarketFeature,

@@ -1,7 +1,7 @@
 import { Result, Schema } from 'effect'
 import { AccountStatus, ReconciliationStatus } from '../../execution/contracts'
 import { decodeJevPortfolio, JevPurpose } from '../../jev/portfolio'
-import { reconciledStateHash } from '../../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../../reconciliation/broker-model'
 import { normalizeMarketCalendarResult } from '../../broker/alpaca/normalizers'
 import { canonicalHashV1Result } from '../../hash'
 import { defaultJevProtocolDocument, decodeJevProtocol } from '../../jev/protocol'

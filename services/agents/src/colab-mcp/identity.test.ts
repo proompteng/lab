@@ -4,6 +4,7 @@ import type { TokenReviewIdentity } from '../linear-mcp/identity'
 import { RESOURCE_MAP } from '../server/kube-types'
 import { McpRunIdentityError, resolveMcpRunnerBindings } from '../server/mcp-run-identity'
 import { COLAB_AUDIENCE, resolveColabGatewayConfig } from './config'
+import { deploymentBindings } from '../server/mcp-deployment-identity'
 import { createColabIdentityVerifier } from './identity'
 
 const gateway = resolveColabGatewayConfig({
@@ -96,7 +97,7 @@ const fixture = (
     }),
   )
   return {
-    verify: createColabIdentityVerifier(config.runnerBindings, true, { get }, reviewToken),
+    verify: createColabIdentityVerifier(config.runnerBindings, deploymentBindings(), { get }, reviewToken),
     reviewToken,
     get,
     run,
@@ -209,7 +210,10 @@ const research = (enabled = true) => {
     ns === 'openresearch' ? (objects[kind + '/' + name] ?? null) : null,
   )
   const reviewToken = vi.fn(async () => review)
-  const verify = createColabIdentityVerifier(config.runnerBindings, enabled, { get }, reviewToken)
+  const bindings = deploymentBindings(
+    enabled ? JSON.stringify({ openresearch: { [account]: 'openresearch' } }) : undefined,
+  )
+  const verify = createColabIdentityVerifier(config.runnerBindings, bindings, { get }, reviewToken)
   return { verify, review, reviewToken, pod, rs, deployment, get }
 }
 
@@ -227,7 +231,7 @@ it('checks the audience and running Pod, ReplicaSet and Deployment before granti
     ['replicasets', 'rs', 'openresearch'],
     ['deployment', 'openresearch', 'openresearch'],
   ])
-  expect(resolveColabGatewayConfig({}).allowOpenResearch).toBe(false)
+  expect(deploymentBindings(resolveColabGatewayConfig({}).deployments).size).toBe(0)
   await expect(research(false).verify('scoped')).rejects.toMatchObject({ status: 403 })
 })
 

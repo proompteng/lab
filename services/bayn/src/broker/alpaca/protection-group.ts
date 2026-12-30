@@ -6,6 +6,7 @@ import {
   isEquityShortProtection,
   type NativeProtection,
 } from '../../execution/contracts'
+import type { ObservedBrokerState } from './observed-snapshot'
 import { quantityScale } from '../../quantity'
 import { OrderClass, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce, U128_MAX, type Order } from './model'
 import {
@@ -473,6 +474,12 @@ export const verifyRatchetedProtectionGroup = (
     const stopRemaining = stopQty - stopFilled
     const profitRemaining = profitQty - profitFilled
     const residual = original - stopFilled - profitFilled
+    if (residual < 0n) {
+      return yield* failGroupLineage(
+        'INSUFFICIENT_COVERAGE',
+        'broker protection legs over-filled the original position',
+      )
+    }
     if (residual > 0n && (stopRemaining < residual || profitRemaining < residual)) {
       return yield* failGroupLineage('INSUFFICIENT_COVERAGE', 'broker protection does not cover the remaining position')
     }
@@ -527,7 +534,8 @@ export const verifyProtectionGroup = (
   )
     return Result.fail('broker protection group does not match its parent identity, class, or quantity')
   for (const order of [stop, profit]) {
-    const quantity = BigInt(order.quantityAtoms ?? '0')
+    const quantity = parsePositiveMicros(order.quantityAtoms)
+    const filled = parseNonNegativeMicros(order.filledQuantityAtoms)
     if (
       order.accountId !== parent.accountId ||
       order.symbol !== expected.symbol ||
@@ -535,8 +543,10 @@ export const verifyProtectionGroup = (
       order.timeInForce !== TimeInForce.Day ||
       order.extendedHours ||
       order.notionalMicros !== undefined ||
-      quantity <= 0n ||
+      quantity === undefined ||
+      filled === undefined ||
       quantity > original ||
+      filled > quantity ||
       (order !== parent && order.parentBrokerOrderId !== parent.brokerOrderId)
     )
       return Result.fail('broker protection leg has invalid identity, side, duration, or quantity')
@@ -548,12 +558,64 @@ export const verifyProtectionGroup = (
     profit.stopPriceMicros !== undefined
   )
     return Result.fail('broker protection prices differ from the strategy plan')
-  const stopRemaining = BigInt(stop.quantityAtoms ?? '0') - BigInt(stop.filledQuantityAtoms)
-  const profitRemaining = BigInt(profit.quantityAtoms ?? '0') - BigInt(profit.filledQuantityAtoms)
-  const residual = original - BigInt(stop.filledQuantityAtoms) - BigInt(profit.filledQuantityAtoms)
+  const stopQty = BigInt(stop.quantityAtoms ?? '0')
+  const profitQty = BigInt(profit.quantityAtoms ?? '0')
+  const stopFilled = BigInt(stop.filledQuantityAtoms)
+  const profitFilled = BigInt(profit.filledQuantityAtoms)
+  const stopRemaining = stopQty - stopFilled
+  const profitRemaining = profitQty - profitFilled
+  const residual = original - stopFilled - profitFilled
   // A partial take-profit changes the sibling stop quantity. During broker cancellation races
   // the group may already be terminal; current coverage is checked again before any replacement.
+  // Over-fills (dual-leg races or invalid filled quantities exceeding original) must always fail closed.
+  if (residual < 0n) return Result.fail('broker protection legs over-filled the original position')
   if (residual > 0n && (stopRemaining < residual || profitRemaining < residual))
     return Result.fail('broker protection does not cover the remaining position')
   return Result.succeed(legs)
+}
+
+// The snapshot owner resolves parent identities and individually confirms omitted held stops.
+// A stored bracket request alone cannot prove that either exit is still working.
+export const hasWorkingBracketCoverage = (
+  broker: ObservedBrokerState,
+  concurrentHoldings: readonly (ExpectedProtectionGroup & { readonly parentOrderId: string | null })[],
+): boolean => {
+  const account = broker.snapshot.account.value.id
+  const positions = broker.snapshot.positions.value
+  const orders = broker.openOrders.value
+  if (
+    concurrentHoldings.length === 0 ||
+    positions.length !== concurrentHoldings.length ||
+    orders.length !== 2 * positions.length
+  )
+    return false
+  for (const { symbol, parentOrderId, quantityAtoms, protection } of concurrentHoldings) {
+    if (parentOrderId === null || !isBracketProtection(protection)) return false
+    const short = isEquityShortProtection(protection)
+    const position = positions.find((p) => p.accountId === account && p.symbol === symbol)
+    if (position?.quantityAtoms !== (short ? `-${quantityAtoms}` : quantityAtoms)) return false
+    const pair = orders.filter(
+      (order) =>
+        order.parentBrokerOrderId === parentOrderId &&
+        order.accountId === account &&
+        order.symbol === symbol &&
+        order.side === (short ? OrderSide.Buy : OrderSide.Sell) &&
+        order.quantityAtoms === quantityAtoms &&
+        order.filledQuantityAtoms === '0' &&
+        order.timeInForce === TimeInForce.Day &&
+        !order.extendedHours,
+    )
+    const profit = pair.find((order) => order.orderType === OrderType.Limit)
+    const stop = pair.find((order) => order.orderType === OrderType.StopLimit)
+    if (
+      profit?.status !== OrderStatus.New ||
+      profit.limitPriceMicros !== protection.profitLimitPriceMicros ||
+      stop === undefined ||
+      (stop.status !== OrderStatus.New && stop.status !== OrderStatus.Held) ||
+      stop.stopPriceMicros !== protection.stopPriceMicros ||
+      stop.limitPriceMicros !== protection.stopLimitPriceMicros
+    )
+      return false
+  }
+  return true
 }

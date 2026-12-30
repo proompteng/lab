@@ -6,8 +6,10 @@ import {
   Cause,
   Clock,
   Context,
+  Deferred,
   Effect,
   Exit,
+  Fiber,
   Layer,
   Option,
   Predicate,
@@ -17,11 +19,14 @@ import {
   Schedule,
   Schema,
   Scope,
+  Semaphore,
   Stream,
 } from 'effect'
 import { Headers, HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from 'effect/http'
+import { assign, getNextSnapshot, initialTransition, setup, type SnapshotFrom } from 'xstate'
 
 import { canonicalHashV1Result, renderCanonicalJsonFailure } from '../../hash'
+import { createInternalSlot } from '../../internal-brand'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../../time'
 import { withObservedStage } from '../../telemetry'
 import { type BrokerConnection } from '../connection'
@@ -39,7 +44,8 @@ import {
   transportError,
   type BrokerReadOperation,
 } from './failures'
-import { brokerReadBackoffUntil } from './poll-budget'
+import { makeEntryEligibilityCache, type EntryEligibilityCache } from './entry-eligibility-cache'
+import { brokerReadBackoffUntil, entryAssetReserveCooldownUntil } from './poll-budget'
 import {
   AssetReadPurpose,
   OrderCollection,
@@ -155,11 +161,17 @@ const marketCalendarHeaderAttemptTimeoutMs = 2_500
 const marketCalendarRetryReserveMs = 2_000
 // Retry a stuck read before it consumes the observation's whole freshness lead.
 // The read below still bounds headers, retries, body decoding and validation together.
+// Bound entry-asset reads so a stalled peer cannot burn the 15s short-eligibility window before inference.
+export const entryAssetTimeoutMs = 4_000
+export const entryAssetHeaderAttemptTimeoutMs = 2_000
 const readAttemptTimeoutMs = 5_000
+const orderHistoryRetryAttemptTimeoutMs = 8_000
+const orderHistoryFinalAttemptTimeoutMs = 10_000
 const assetReadRetrySchedule = Schedule.forever.pipe(
-  Schedule.while(
-    ({ input }) => typeof input !== 'object' || input === null || !('status' in input) || input.status !== 429,
-  ),
+  Schedule.while(({ input, now }) => {
+    const response = responseFromRetryInput(input)
+    return response === undefined || !isQuotaOrBackoffResponse(response, now)
+  }),
 )
 
 const parseNonNegativeInteger = (value: string | undefined): number | undefined => {
@@ -209,6 +221,113 @@ const orderHistoryRetrySchedule = Schedule.forever.pipe(
 const isHeaderTimeout = (error: HttpClientError.HttpClientError) =>
   error.reason._tag === 'TransportError' && Cause.isTimeoutError(error.reason.cause)
 
+const isTransportFailure = (error: HttpClientError.HttpClientError) => error.reason._tag === 'TransportError'
+
+type AlpacaReadAttemptContext = {
+  readonly retriesUsed: number
+  readonly stallSplitUsed: boolean
+}
+
+type AlpacaReadAttemptEvent =
+  | {
+      readonly type: 'RESPONSE'
+      readonly transient: boolean
+      readonly quotaBackoff: boolean
+      readonly maxRetries: number
+      readonly budgetRemaining: boolean
+    }
+  | {
+      readonly type: 'HEADER_STALL_SPLIT'
+      readonly maxRetries: number
+      readonly budgetRemaining: boolean
+    }
+  | {
+      readonly type: 'TRANSPORT_ERROR'
+      readonly transient: boolean
+      readonly maxRetries: number
+      readonly budgetRemaining: boolean
+    }
+  | { readonly type: 'DEADLINE_EXCEEDED' }
+
+export const alpacaReadAttemptMachine = setup({
+  types: { context: {} as AlpacaReadAttemptContext, events: {} as AlpacaReadAttemptEvent },
+  guards: {
+    shouldRetryResponse: ({ context, event }) =>
+      event.type === 'RESPONSE' &&
+      event.transient &&
+      !event.quotaBackoff &&
+      context.retriesUsed < event.maxRetries &&
+      event.budgetRemaining,
+    canSplitStall: ({ context, event }) =>
+      event.type === 'HEADER_STALL_SPLIT' &&
+      !context.stallSplitUsed &&
+      context.retriesUsed < event.maxRetries &&
+      event.budgetRemaining,
+    canRetryTransport: ({ context, event }) =>
+      event.type === 'TRANSPORT_ERROR' &&
+      event.transient &&
+      context.retriesUsed < event.maxRetries &&
+      event.budgetRemaining,
+  },
+  actions: {
+    incrementRetries: assign({
+      retriesUsed: ({ context }) => context.retriesUsed + 1,
+    }),
+    recordStallSplit: assign({
+      retriesUsed: ({ context }) => context.retriesUsed + 1,
+      stallSplitUsed: () => true,
+    }),
+  },
+}).createMachine({
+  id: 'alpacaReadAttempt',
+  context: { retriesUsed: 0, stallSplitUsed: false },
+  initial: 'PrimaryAttempt',
+  states: {
+    PrimaryAttempt: {
+      on: {
+        RESPONSE: [
+          { guard: 'shouldRetryResponse', target: 'PrimaryAttempt', actions: 'incrementRetries' },
+          { target: 'Succeeded' },
+        ],
+        HEADER_STALL_SPLIT: [
+          { guard: 'canSplitStall', target: 'IsolatedRetry', actions: 'recordStallSplit' },
+          { target: 'Failed' },
+        ],
+        TRANSPORT_ERROR: [
+          { guard: 'canRetryTransport', target: 'IsolatedRetry', actions: 'incrementRetries' },
+          { target: 'Failed' },
+        ],
+        DEADLINE_EXCEEDED: { target: 'Failed' },
+      },
+    },
+    IsolatedRetry: {
+      on: {
+        RESPONSE: [
+          { guard: 'shouldRetryResponse', target: 'IsolatedRetry', actions: 'incrementRetries' },
+          { target: 'Succeeded' },
+        ],
+        HEADER_STALL_SPLIT: [
+          { guard: 'canSplitStall', target: 'IsolatedRetry', actions: 'recordStallSplit' },
+          { target: 'Failed' },
+        ],
+        TRANSPORT_ERROR: [
+          { guard: 'canRetryTransport', target: 'IsolatedRetry', actions: 'incrementRetries' },
+          { target: 'Failed' },
+        ],
+        DEADLINE_EXCEEDED: { target: 'Failed' },
+      },
+    },
+    Succeeded: { type: 'final' },
+    Failed: { type: 'final' },
+  },
+})
+
+type IsolatedPoolState =
+  | { readonly _tag: 'Primary' }
+  | { readonly _tag: 'Active'; readonly scope: Scope.Closeable; readonly client: HttpClient.HttpClient }
+  | { readonly _tag: 'Poisoned'; readonly scope: Scope.Closeable; readonly client: HttpClient.HttpClient }
+  | { readonly _tag: 'Closed' }
+
 type RetryPolicy = 'order-history' | 'entry-asset' | 'ordinary'
 
 type AttemptObserver = <A, E, R>(pool: AlpacaReadPool, effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
@@ -221,20 +340,43 @@ const retryingRead = (
   observeAttempt: AttemptObserver,
 ) => {
   // Shorter whole-read deadlines own cancellation. An equal attempt timer can race them into another retry.
-  const initial = timeoutMs > readAttemptTimeoutMs ? HttpClient.timeout(client, readAttemptTimeoutMs) : client
+  const initialTimeoutMs =
+    policy === 'entry-asset' && retryAttempts > 0 && timeoutMs > entryAssetHeaderAttemptTimeoutMs
+      ? entryAssetHeaderAttemptTimeoutMs
+      : readAttemptTimeoutMs
+  const initial = timeoutMs > initialTimeoutMs ? HttpClient.timeout(client, initialTimeoutMs) : client
   const shareHistoryHeaderBudget = policy === 'order-history' && retryAttempts > 1
-  const retry = shareHistoryHeaderBudget ? client : initial
+  const intermediateRetry =
+    shareHistoryHeaderBudget && timeoutMs > orderHistoryRetryAttemptTimeoutMs
+      ? HttpClient.timeout(client, orderHistoryRetryAttemptTimeoutMs)
+      : shareHistoryHeaderBudget
+        ? client
+        : initial
+  const finalRetry = shareHistoryHeaderBudget || policy === 'entry-asset' ? client : initial
   const attempts = HttpClient.makeWith((request) => {
     // Local to this GET. The outer retry policy still owns the count, backoff and deadline.
-    let stalled = false
-    return Effect.suspend(() =>
-      stalled
-        ? observeAttempt('isolated', retry.postprocess(request).pipe(Effect.provideService(isolatedReadRetry, true)))
-        : observeAttempt('primary', initial.postprocess(request)),
-    ).pipe(
+    let attemptState: SnapshotFrom<typeof alpacaReadAttemptMachine> = initialTransition(alpacaReadAttemptMachine)[0]
+    let attemptsStarted = 0
+    return Effect.suspend(() => {
+      attemptsStarted += 1
+      if (!attemptState.matches('IsolatedRetry')) return observeAttempt('primary', initial.postprocess(request))
+      // Bound intermediate isolated retries so a stalled retry poisons its pool and rotates to a fresh one.
+      const retryClient = attemptsStarted <= retryAttempts ? intermediateRetry : finalRetry
+      return observeAttempt(
+        'isolated',
+        retryClient.postprocess(request).pipe(Effect.provideService(isolatedReadRetry, true)),
+      )
+    }).pipe(
       Effect.tapError((error) =>
         Effect.sync(() => {
-          if (isHeaderTimeout(error)) stalled = true
+          if (isTransportFailure(error)) {
+            attemptState = getNextSnapshot(alpacaReadAttemptMachine, attemptState, {
+              type: 'TRANSPORT_ERROR',
+              transient: HttpClient.isTransientError(error),
+              maxRetries: retryAttempts,
+              budgetRemaining: true,
+            })
+          }
         }),
       ),
     )
@@ -248,7 +390,9 @@ const retryingRead = (
           : {}),
     }),
   )
-  const headerBudgetMs = readAttemptTimeoutMs * (retryAttempts + 1)
+  const headerBudgetMs = shareHistoryHeaderBudget
+    ? readAttemptTimeoutMs + (retryAttempts - 1) * orderHistoryRetryAttemptTimeoutMs + orderHistoryFinalAttemptTimeoutMs
+    : readAttemptTimeoutMs * (retryAttempts + 1)
   return shareHistoryHeaderBudget && timeoutMs > headerBudgetMs
     ? HttpClient.timeout(attempts, headerBudgetMs)
     : attempts
@@ -269,19 +413,21 @@ const executeMarketCalendarHeaders = (
   return Effect.gen(function* () {
     const clock = yield* Clock.Clock
     const startedAtNanos = clock.monotonicTimeNanosUnsafe()
-    let retriesUsed = 0
-    let stalledHeaderRecovered = false
+    let attemptState: SnapshotFrom<typeof alpacaReadAttemptMachine> = initialTransition(alpacaReadAttemptMachine)[0]
+    const remainingBudgetMs = () =>
+      timeoutMs - Math.max(0, Number(clock.monotonicTimeNanosUnsafe() - startedAtNanos) / 1_000_000)
     while (true) {
-      const elapsedMs =
-        retriesUsed === 0 ? 0 : Math.max(0, Number(clock.monotonicTimeNanosUnsafe() - startedAtNanos) / 1_000_000)
-      const remainingMs = timeoutMs - elapsedMs
-      if (retriesUsed > 0 && remainingMs <= 0) return yield* calendarDeadlineError(timeoutMs)
+      const remainingMs = attemptState.context.retriesUsed === 0 ? timeoutMs : remainingBudgetMs()
+      if (attemptState.context.retriesUsed > 0 && remainingMs <= 0) {
+        attemptState = getNextSnapshot(alpacaReadAttemptMachine, attemptState, { type: 'DEADLINE_EXCEEDED' })
+        return yield* calendarDeadlineError(timeoutMs)
+      }
       const canRecoverStall =
-        !stalledHeaderRecovered &&
-        retriesUsed < retryAttempts &&
+        !attemptState.context.stallSplitUsed &&
+        attemptState.context.retriesUsed < retryAttempts &&
         remainingMs >= marketCalendarHeaderAttemptTimeoutMs + marketCalendarRetryReserveMs
       // Cancelling a timed-out request does not free a stalled proxy CONNECT or TLS handshake.
-      const headers = stalledHeaderRecovered
+      const headers = attemptState.matches('IsolatedRetry')
         ? observeAttempt('isolated', client.execute(request).pipe(Effect.provideService(isolatedReadRetry, true)))
         : observeAttempt('primary', client.execute(request))
       const attempt = canRecoverStall
@@ -291,42 +437,71 @@ const executeMarketCalendarHeaders = (
       if (Result.isSuccess(outcome)) {
         if (Option.isNone(outcome.success)) {
           yield* flushInterruptedAttempt(AlpacaReadAttemptOutcome.HeaderTimeout, 'failed')
-          stalledHeaderRecovered = true
-          retriesUsed++
+          attemptState = getNextSnapshot(alpacaReadAttemptMachine, attemptState, {
+            type: 'HEADER_STALL_SPLIT',
+            maxRetries: retryAttempts,
+            budgetRemaining: remainingBudgetMs() > 0,
+          })
+          if (attemptState.matches('Failed')) return yield* calendarDeadlineError(timeoutMs)
           continue
         }
         const response = outcome.success.value
-        if (
-          retriesUsed >= retryAttempts ||
-          !HttpClient.isTransientResponse(response) ||
-          isQuotaOrBackoffResponse(response, yield* Clock.currentTimeMillis)
-        ) {
-          return response
-        }
+        attemptState = getNextSnapshot(alpacaReadAttemptMachine, attemptState, {
+          type: 'RESPONSE',
+          transient: HttpClient.isTransientResponse(response),
+          quotaBackoff: isQuotaOrBackoffResponse(response, yield* Clock.currentTimeMillis),
+          maxRetries: retryAttempts,
+          budgetRemaining: remainingBudgetMs() > 0,
+        })
+        if (attemptState.matches('Succeeded')) return response
         yield* releaseDiscardedResponse(response)
-        retriesUsed++
         continue
       }
       const error = outcome.failure
-      const timedOut = isHeaderTimeout(error)
-      if (
-        retriesUsed >= retryAttempts ||
-        !HttpClient.isTransientError(error) ||
-        (error.reason._tag === 'StatusCodeError' &&
-          isQuotaOrBackoffResponse(error.reason.response, yield* Clock.currentTimeMillis)) ||
-        (timedOut && (!canRecoverStall || stalledHeaderRecovered))
-      ) {
-        return yield* error
+      if (error.reason._tag === 'StatusCodeError') {
+        const previousRetries = attemptState.context.retriesUsed
+        attemptState = getNextSnapshot(alpacaReadAttemptMachine, attemptState, {
+          type: 'RESPONSE',
+          transient: HttpClient.isTransientError(error),
+          quotaBackoff: isQuotaOrBackoffResponse(error.reason.response, yield* Clock.currentTimeMillis),
+          maxRetries: retryAttempts,
+          budgetRemaining: remainingBudgetMs() > 0,
+        })
+        if (attemptState.context.retriesUsed === previousRetries) return yield* error
+        yield* releaseDiscardedResponse(error.reason.response)
+        continue
       }
-      if (error.reason._tag === 'StatusCodeError') yield* releaseDiscardedResponse(error.reason.response)
-      if (timedOut) stalledHeaderRecovered = true
-      retriesUsed++
+      attemptState = getNextSnapshot(alpacaReadAttemptMachine, attemptState, {
+        type: 'TRANSPORT_ERROR',
+        transient: HttpClient.isTransientError(error),
+        maxRetries: retryAttempts,
+        budgetRemaining: remainingBudgetMs() > 0,
+      })
+      if (attemptState.matches('Failed')) return yield* error
     }
   })
 }
 export class AlpacaHttpClient extends Context.Service<AlpacaHttpClient, HttpClient.HttpClient>()(
   '@proompteng/bayn/broker/alpaca/http/AlpacaHttpClient',
 ) {}
+
+const entryAssetCooldownSlot = createInternalSlot<Effect.Effect<void, BrokerReadError>>(
+  'bayn.broker.entryAssetCooldown',
+)
+
+const entryEligibilityCacheSlot = createInternalSlot<EntryEligibilityCache>('bayn.broker.entryEligibilityCache')
+
+/** Returns the local entry-asset cooldown check for an Alpaca adapter without altering BrokerRead keys. */
+export const entryAssetCooldownFor = (read: BrokerReadShape): Effect.Effect<void, BrokerReadError> | undefined =>
+  entryAssetCooldownSlot.get(read.projection?.fresh ?? read)
+
+/** Returns the per-adapter short-TTL EntryEligibility cache without altering BrokerRead keys. */
+export const entryEligibilityCacheFor = (read: BrokerReadShape): EntryEligibilityCache | undefined =>
+  entryEligibilityCacheSlot.get(read.projection?.fresh ?? read)
+
+/** Invalidates the per-adapter short-TTL EntryEligibility cache when attached. */
+export const invalidateEntryEligibilityCacheFor = (read: BrokerReadShape): Effect.Effect<void> =>
+  entryEligibilityCacheFor(read)?.invalidate ?? Effect.void
 
 const decodeInput = <A>(
   operation: BrokerReadOperation,
@@ -353,10 +528,18 @@ const normalizeRead = <A>(
     ),
   )
 
+/** Exceeds the 60s bar cadence so CONNECT/TLS tunnels stay warm across consecutive minute cycles. */
+export const alpacaProxyKeepAliveTimeoutMs = 65_000
+export const alpacaProxyKeepAliveMaxTimeoutMs = 120_000
+
+export const alpacaProxyAgentOptions = (url: URL): Undici.ProxyAgent.Options => ({
+  uri: url.toString(),
+  keepAliveTimeout: alpacaProxyKeepAliveTimeoutMs,
+  keepAliveMaxTimeout: alpacaProxyKeepAliveMaxTimeoutMs,
+})
+
 const defaultProxyDispatcherDependencies: ProxyDispatcherDependencies = {
-  // Normal quota-paced polls are about fifteen seconds apart; the four-second default reconnects every poll.
-  create: (url) =>
-    new Undici.ProxyAgent({ uri: url.toString(), keepAliveTimeout: 30_000, keepAliveMaxTimeout: 30_000 }),
+  create: (url) => new Undici.ProxyAgent(alpacaProxyAgentOptions(url)),
   destroy: (dispatcher) => dispatcher.destroy(),
 }
 
@@ -393,18 +576,106 @@ export const alpacaHttpLayer = (
       })
       const primary = yield* acquire
       const scope = yield* Effect.scope
-      // One lazy pool per broker session, with the same verified proxy and lifecycle.
-      const retryClient = yield* Effect.cached(acquire.pipe(Scope.provide(scope)))
+      const poolLock = yield* Semaphore.make(1)
+      const isolatedDisposalTimeoutMs = 5_000
+      let pool: IsolatedPoolState = { _tag: 'Primary' }
+      const closeIsolatedScopeDetached = (targetScope: Scope.Closeable) =>
+        Scope.close(targetScope, Exit.void).pipe(
+          Effect.ignoreCause,
+          Effect.forkDetach({ startImmediately: true }),
+          Effect.asVoid,
+        )
+      const closeIsolatedScopeBounded = (targetScope: Scope.Closeable) =>
+        Effect.gen(function* () {
+          const settled = yield* Deferred.make<'done' | 'timed-out'>()
+          yield* Scope.close(targetScope, Exit.void).pipe(
+            Effect.ignoreCause,
+            Effect.ensuring(Deferred.succeed(settled, 'done')),
+            Effect.forkDetach({ startImmediately: true }),
+          )
+          const timer = yield* Effect.sleep(isolatedDisposalTimeoutMs).pipe(
+            Effect.andThen(Deferred.succeed(settled, 'timed-out')),
+            Effect.forkDetach,
+          )
+          const outcome = yield* Deferred.await(settled).pipe(Effect.ensuring(Fiber.interrupt(timer)))
+          if (outcome === 'timed-out') {
+            yield* Effect.logWarning('Alpaca isolated HTTP pool disposal exceeded timeout; detaching hung pool', {
+              timeoutMs: isolatedDisposalTimeoutMs,
+            })
+          }
+        })
+      yield* Scope.addFinalizer(
+        scope,
+        Effect.suspend(() => {
+          const previous = pool
+          pool = { _tag: 'Closed' }
+          return previous._tag === 'Active' || previous._tag === 'Poisoned'
+            ? closeIsolatedScopeBounded(previous.scope)
+            : Effect.void
+        }),
+      )
+      const isClosed = () => pool._tag === 'Closed'
+      const acquireIsolatedPool = (request: HttpClientRequest.HttpClientRequest) =>
+        poolLock.withPermit(
+          Effect.gen(function* () {
+            if (isClosed()) {
+              return yield* new HttpClientError.HttpClientError({
+                reason: new HttpClientError.TransportError({
+                  request,
+                  description: 'Alpaca isolated HTTP pool is closed',
+                }),
+              })
+            }
+            if (pool._tag === 'Active') {
+              return pool
+            }
+            if (pool._tag === 'Poisoned') {
+              const stale = pool
+              pool = { _tag: 'Primary' }
+              yield* closeIsolatedScopeDetached(stale.scope)
+            }
+            const childScope = yield* Scope.make()
+            const client = yield* acquire.pipe(
+              Effect.provideService(Scope.Scope, childScope),
+              Effect.onExit((exit) => (Exit.isFailure(exit) ? closeIsolatedScopeDetached(childScope) : Effect.void)),
+              Effect.mapError(
+                (cause) =>
+                  new HttpClientError.HttpClientError({
+                    reason: new HttpClientError.TransportError({ request, cause }),
+                  }),
+              ),
+            )
+            if (isClosed()) {
+              yield* closeIsolatedScopeDetached(childScope)
+              return yield* new HttpClientError.HttpClientError({
+                reason: new HttpClientError.TransportError({
+                  request,
+                  description: 'Alpaca isolated HTTP pool closed during acquisition',
+                }),
+              })
+            }
+            const entry = { _tag: 'Active' as const, scope: childScope, client }
+            pool = entry
+            return entry
+          }),
+        )
       return HttpClient.transform(primary, (read, request) =>
         Effect.gen(function* () {
           if (request.method !== 'GET' || !(yield* isolatedReadRetry)) return yield* read
-          const retry = yield* retryClient.pipe(
-            Effect.mapError(
-              (cause) =>
-                new HttpClientError.HttpClientError({ reason: new HttpClientError.TransportError({ request, cause }) }),
+          const entry = yield* acquireIsolatedPool(request)
+          return yield* entry.client.execute(request).pipe(
+            Effect.onExit((exit) =>
+              Effect.sync(() => {
+                if (pool._tag !== 'Active' || pool.scope !== entry.scope || Exit.isSuccess(exit)) return
+                const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause))
+                const transportOrTimeout =
+                  Cause.hasInterrupts(exit.cause) ||
+                  Cause.isTimeoutError(error) ||
+                  (HttpClientError.isHttpClientError(error) && isTransportFailure(error))
+                if (transportOrTimeout) pool = { _tag: 'Poisoned', scope: entry.scope, client: entry.client }
+              }),
             ),
           )
-          return yield* retry.execute(request)
         }),
       )
     }),
@@ -418,6 +689,27 @@ export const make = (connection: BrokerConnection) =>
     const baseClient = yield* HttpClient.HttpClient
     const observeDiagnostic = yield* makeReadDiagnostics(connection.identity)
     const assetReadNotBefore = yield* Ref.make(0)
+    let invalidateEntryCache: Effect.Effect<void> = Effect.void
+    const checkEntryAssetCooldown: Effect.Effect<void, BrokerReadError> = Effect.gen(function* () {
+      const notBefore = yield* Ref.get(assetReadNotBefore)
+      const now = yield* Clock.currentTimeMillis
+      if (now < notBefore) {
+        yield* recordAlpacaReadOutcome({
+          operation: 'asset-by-symbol',
+          retryPolicy: 'entry-asset',
+          window: classifyQuarterHourWindow(now),
+          outcome: AlpacaReadOutcome.Failed,
+          failureKind: AlpacaReadFailureKind.RateLimited,
+        })
+        return yield* new BrokerReadError({
+          operation: 'asset-by-symbol',
+          kind: BrokerReadErrorKind.RateLimited,
+          message: 'Alpaca asset lookup deferred until the broker quota resets',
+          retryable: true,
+          retryNotBefore: utcInstantFromEpochMillis(notBefore),
+        })
+      }
+    })
 
     const readResponse = <A, E extends Schema.SchemaError | BrokerReadContractFailure>(
       operation: BrokerReadOperation,
@@ -637,9 +929,17 @@ export const make = (connection: BrokerConnection) =>
                       Math.max(current, brokerReadBackoffUntil(response, now)),
                     ),
                   ),
+                  Effect.tap(() => invalidateEntryCache),
                   Effect.map(utcInstantFromEpochMillis),
                 )
               : undefined
+          if (retryPolicy === 'entry-asset' && response.status >= 200 && response.status < 300) {
+            const now = yield* Clock.currentTimeMillis
+            const reserveUntil = entryAssetReserveCooldownUntil(response, now)
+            if (reserveUntil > now) {
+              yield* Ref.update(assetReadNotBefore, (current) => Math.max(current, reserveUntil))
+            }
+          }
           const headers = yield* decodeResponseHeaders(response).pipe(
             Effect.mapError((cause) =>
               invalidResponse({
@@ -767,7 +1067,6 @@ export const make = (connection: BrokerConnection) =>
             ),
           )
           yield* Effect.annotateCurrentSpan({
-            'broker.operation': operation,
             ...(nestedOrders ? { 'broker.order_page.gzip': compressed } : {}),
             'broker.request_id': evidence.requestId,
             'broker.status': evidence.status,
@@ -834,6 +1133,8 @@ export const make = (connection: BrokerConnection) =>
                 failureKind,
               })
               yield* Effect.annotateCurrentSpan({
+                'broker.operation': operation,
+                'broker.read.failure_kind': failureKind,
                 'broker.read.window': readWindow,
                 'broker.read.retry_policy': effectiveRetryPolicy,
                 'broker.read.attempts': attemptCount,
@@ -911,6 +1212,9 @@ export const make = (connection: BrokerConnection) =>
         Effect.flatMap((decoded) =>
           readResponse('asset-by-symbol', assetBySymbolUrl(connection, decoded), decodeAsset, {
             retryPolicy: purpose === AssetReadPurpose.EntryEligibility ? 'entry-asset' : 'ordinary',
+            ...(purpose === AssetReadPurpose.EntryEligibility
+              ? { timeoutMs: Math.min(connection.operationTimeoutMs, entryAssetTimeoutMs) }
+              : {}),
           }).pipe(Effect.map((result) => ({ decoded, result }))),
         ),
         Effect.flatMap(({ decoded, result }) =>
@@ -1122,7 +1426,7 @@ export const make = (connection: BrokerConnection) =>
       return statement
     })
 
-    return {
+    const read = {
       account,
       accountConfiguration,
       assetBySymbol,
@@ -1135,4 +1439,13 @@ export const make = (connection: BrokerConnection) =>
       marketCalendar,
       nonTradeActivityStatement,
     } satisfies BrokerReadShape & { readonly nonTradeActivityStatement: typeof nonTradeActivityStatement }
+    const entryEligibilityCache = makeEntryEligibilityCache({
+      assetBySymbol: (symbol) => assetBySymbol(symbol, AssetReadPurpose.EntryEligibility),
+      account,
+      accountConfiguration,
+    })
+    invalidateEntryCache = entryEligibilityCache.invalidate
+    entryAssetCooldownSlot.attach(read, checkEntryAssetCooldown)
+    entryEligibilityCacheSlot.attach(read, entryEligibilityCache)
+    return read
   })

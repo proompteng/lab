@@ -21,6 +21,7 @@ import { ClickhouseClient } from '@effect/sql-clickhouse'
 import { NodeHttpClient, NodeServices } from '@effect/platform-node'
 import { Clock, Effect, Layer, Redacted, type Context } from 'effect'
 import { ClickhouseTrailingBaselineLive } from '../market-data/intraday/trailing-baseline'
+import { ClickhouseXenonHistoryLive } from '../market-data/intraday/xenon-history'
 
 import type { ApplicationIdentity, ApplicationPlan } from '../app'
 import { AlpacaBrokerResourcesLive } from '../broker/alpaca/composition'
@@ -46,6 +47,7 @@ import {
 import { makeThreadedKafkaProjection, projectionWorkerOptions } from '../market-data/streaming/worker'
 import type { DatabaseError } from '../db/database-error'
 import { StreamingIntradayMarketDataLive } from '../market-data/streaming/service'
+import { BaynFeatureFlagsLive, type BaynFeatureFlagsService } from '../feature-flags/service'
 import { operationalError, type OperationalError } from '../errors'
 
 type PostgresResourceConfig = Pick<LoadedRuntimeConfig, 'operationTimeoutMs' | 'postgres'>
@@ -201,13 +203,16 @@ const PostgresLive = (config: PostgresResourceConfig) => {
 export const AutonomousWorkerApplicationResourcesLive = (
   plan: ApplicationPlan,
   prewarmedProjection?: Layer.Layer<KafkaMarketProjection>,
+  featureFlags?: Layer.Layer<BaynFeatureFlagsService>,
 ) =>
-  WorkerMarketDataLive(plan, PostgresLive(plan.config), prewarmedProjection).pipe(
-    Layer.provideMerge(ApplicationPlatformLive),
-  )
+  Layer.merge(
+    WorkerMarketDataLive(plan, PostgresLive(plan.config), prewarmedProjection),
+    featureFlags ?? BaynFeatureFlagsLive(plan.config.featureFlags),
+  ).pipe(Layer.provideMerge(ApplicationPlatformLive))
 
 export const JevRuntimeResourcesLive = (plan: ApplicationPlan) =>
   Layer.mergeAll(
+    BaynFeatureFlagsLive(plan.config.featureFlags),
     JevBatchStoreLive.pipe(Layer.provideMerge(JevEvaluationStoreLive)),
     JevInferenceWorkStoreLive,
     EntryInferenceJournalLive,
@@ -261,7 +266,7 @@ export const AutonomousRuntimeResourcesLive = (
     ExecutionCycleClosureStorePostgresLive,
     ExecutionControllerStatusStoreLive,
   ).pipe(Layer.provideMerge(WriterFenceLive), Layer.provideMerge(JournalLive(plan.config)))
-  const trailingBaseline = ClickhouseTrailingBaselineLive.pipe(
+  const trailingBaseline = Layer.merge(ClickhouseTrailingBaselineLive, ClickhouseXenonHistoryLive).pipe(
     Layer.provide(
       ClickhouseClient.layer({
         url: plan.config.clickhouse.url,

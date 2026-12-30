@@ -17,14 +17,23 @@ import {
 } from '../broker/alpaca-mutations/decisions'
 import { legacySubmitDryRunSchemaVersion } from './legacy-wire'
 import { type BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
-import { OrderStatus, type Order, type ReadEvidence, type ReadResult } from '../broker/alpaca/model'
+import { type Order, type ReadEvidence, type ReadResult } from '../broker/alpaca/model'
+import { alpacaOrderStatusToContract } from '../broker/alpaca/wire-adapters'
 import { canonicalHashV1Result } from '../hash'
 import type {
   InterruptedStartDecision,
   RecoveryPersistenceDecision,
   RecoverySelection,
 } from '../cycle/runner/execution-recovery-model'
-import { IntentState, MutationOutcome, RiskOutcome, TerminalOutcome, isStopProtection, type Intent } from './contracts'
+import {
+  IntentState,
+  MutationOutcome,
+  OrderStatus,
+  RiskOutcome,
+  TerminalOutcome,
+  isStopProtection,
+  type Intent,
+} from './contracts'
 import { UtcInstantSchema } from '../schemas'
 import { utcInstantFromEpochMillisResult } from '../time'
 import type { StoredIntent } from './intents/domain'
@@ -371,7 +380,7 @@ export const decideSubmitSuccess = (
       evidence: receipt.evidence,
     }
   }
-  const outcome = terminalOutcome(receipt.order.status)
+  const outcome = terminalOutcome(alpacaOrderStatusToContract(receipt.order.status))
   return {
     _tag: 'SubmitAccepted',
     order: receipt.order,
@@ -524,7 +533,7 @@ export const decideRecoverySuccess = (
   submitted: MutationEvent | undefined,
 ): RecoveryPersistenceDecision => {
   const evidence = mutationEvidence(result.evidence)
-  const outcome = terminalOutcome(result.value.status)
+  const outcome = terminalOutcome(alpacaOrderStatusToContract(result.value.status))
   const neutralizedMismatchedOrder =
     operation === MutationOperation.Cancel &&
     interrupted.brokerOrderId === result.value.brokerOrderId &&

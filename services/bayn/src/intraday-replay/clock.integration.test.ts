@@ -14,8 +14,8 @@ import { ReplayBrokerFailure } from './broker'
 import { makeSimulatedExecutionClock } from './clock'
 import { WriterFence, WriterFenceLive } from '../execution/writer-fence'
 import { executionStoreError } from '../db/execution-store/errors'
-import { containRuntimeFailure } from '../simulation-reconciliation/broker-containment'
-import { ReconciliationError } from '../simulation-reconciliation/broker-reconciler-model'
+import { containRuntimeFailure } from '../reconciliation/broker-containment'
+import { ReconciliationError } from '../reconciliation/broker-reconciler-model'
 import { makeRecoveryClockFixture, makeRecoveryContainmentStore } from './recovery-clock.test-support'
 
 const postgresTest = baynTestPostgresUrl === undefined ? test.skip : test

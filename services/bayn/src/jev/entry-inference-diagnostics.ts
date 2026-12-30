@@ -10,7 +10,9 @@ export const entryHandoffDiagnostic = (
 ) => {
   const disposition = handoff.disposition
   const evaluation =
-    disposition.status === 'READY' || disposition.status === 'NO_FUNDED_PROPOSALS' ? disposition.evaluation : null
+    (disposition.status === 'READY' || disposition.status === 'NO_FUNDED_PROPOSALS') && 'evaluation' in disposition
+      ? disposition.evaluation
+      : null
   return {
     event: 'bayn.entry-handoff-diagnostic.v1',
     cycleId,

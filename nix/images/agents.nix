@@ -724,6 +724,8 @@ let
     mkdir -p "$out/root/.agents/skills"
     ln -s ${openresearch}/share/openresearch/orx "$out/root/.agents/skills/orx"
     ln -s ${openresearch}/bin/orx "$out/usr/local/bin/orx"
+    # The runner needs process trees (ps -axo), which BusyBox ps cannot list.
+    ln -s ${pkgs.procps}/bin/ps "$out/usr/local/bin/ps"
     ln -s ${antigravityCli}/bin/agy "$out/usr/local/bin/agy"
     ln -s ${antigravityCli}/bin/agy "$out/usr/bin/agy"
     ln -s ${openaiCodexCli}/bin/codex "$out/usr/local/bin/codex"
@@ -914,10 +916,6 @@ in
       "AGENTS_RUNTIME_SERVICE=agents-shell"
       "AGENTS_SHELL_WORKSPACE_ROOT=/workspace"
       "AGENTS_SHELL_AUDIT_LOG_PATH="
-      "AGENTS_SHELL_RESOURCE=https://agents-shell.proompteng.ai"
-      "AGENTS_SHELL_OAUTH_ISSUER=https://auth.proompteng.ai/realms/master"
-      "AGENTS_SHELL_ALLOWED_K8S_NAMESPACES=agents"
-      "HOME=/workspace/.agents-shell/home"
     ];
     extraContents = agentsShellContents;
     exposedPorts = {

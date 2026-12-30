@@ -140,6 +140,31 @@ test('continues to fail closed when the current authority kill remains active', 
   })
 })
 
+test('a protected holding can share a session with a new entry without masking execution failures', () => {
+  if (projection.last === null || projection.authority === null) throw new Error('missing active cycle fixture')
+  const current = { ...projection.last, phase: CycleState.Active, terminalAt: null, terminalReason: null }
+  const state = { ...projection, current, last: null, unfinishedCycleCount: 2 }
+  const status = (value: CycleOperationsProjection) =>
+    Result.getOrThrow(deriveCycleOperationsStatusResult(value, Date.parse(checkedAt), Authority.Execution, thresholds))
+  expect(status(state).reason).toBe(CycleOperationsReason.MultipleUnfinishedCycles)
+  const verified = { ...state, concurrentCyclesVerified: true as const }
+  expect(status(verified)).toMatchObject({
+    condition: CycleOperationsCondition.Running,
+    reason: CycleOperationsReason.AwaitingDecision,
+    unfinishedCycleCount: 2,
+    alerts: { cycleFailed: false },
+  })
+  expect(status({ ...verified, authority: { ...projection.authority, kill: KillState.Active } }).reason).toBe(
+    CycleOperationsReason.KillActive,
+  )
+  expect(status({ ...verified, mutations: { ...state.mutations, unresolvedCount: 1 } }).reason).toBe(
+    CycleOperationsReason.UnresolvedMutation,
+  )
+  expect(status({ ...verified, current: { ...current, submissionCutoffAt: checkedAt } }).reason).toBe(
+    CycleOperationsReason.MissedSubmissionCutoff,
+  )
+})
+
 test('waits for a newly created intraday cycle to acquire its first snapshot', () => {
   if (projection.last === null) throw new Error('missing fixture cycle')
   const now = Date.parse(checkedAt)

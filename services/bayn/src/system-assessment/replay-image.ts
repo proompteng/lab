@@ -254,7 +254,7 @@ export const runReplayEvidenceCommand = (
           ),
         ),
       ],
-      { concurrency: 'unbounded' },
+      { concurrency: 3 },
     )
     if (Number(code) !== 0)
       return yield* failure(`Replay evidence command failed: ${executable} ${args[0]} (${code})`, new Error(stderr))
