@@ -3,13 +3,18 @@ import type { StreamingVerifiedSnapshotReference } from '../../market-data/strea
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Match } from 'effect'
 import { legacyExecutionAuthorityToken } from '../../execution/legacy-wire'
-import { canonicalJsonEqualV1 } from '../../hash'
+import { canonicalJsonEqualV1, serializeJsonWithCachedFrozenSubtrees } from '../../hash'
 import { isChartEntryTarget } from '../../strategy/runtime-decision'
 
-import type { CycleDecisionDocument } from '../../shadow-decision-contract'
+import {
+  isSnapshotExecutionMarketDataBinding,
+  type CycleDecisionDocument,
+  type ExecutionMarketDataBinding,
+} from '../../shadow-decision-contract'
 import { CycleState } from '../model'
 import { decideDecisionBinding, type DecisionBindingDecision } from './decisions'
 import {
+  exactlyOneCycle,
   failCycleStore,
   liftCycleDecision,
   runCycleStore,
@@ -21,7 +26,7 @@ import {
 } from './model'
 import type { CycleMutationPrimitives } from './mutations'
 import { getCombinedDecisionPersister, type CycleQueries } from './queries'
-import { decodeDecisionInput, decodeDecisionInputDigestRows } from './rows'
+import { decodeDecisionInput, decodeDecisionInputDigestRows, decodeStoredCycles } from './rows'
 
 export interface CycleBindingPrograms {
   readonly bindDecision: CycleStoreShape['bindDecision']
@@ -167,7 +172,7 @@ export const makeCycleBindingPrograms = (
     },
   ): Effect.Effect<CycleMutationReceipt, CycleStoreInternalError> =>
     Effect.gen(function* () {
-      yield* sql<Record<string, unknown>>`
+      const updatedRows = yield* sql<Record<string, unknown>>`
         UPDATE autonomous_cycles
         SET
           snapshot_id = ${decision.document.bindings.snapshotId},
@@ -185,9 +190,30 @@ export const makeCycleBindingPrograms = (
               AND snapshot_id IS NULL
             )
           )
-        RETURNING cycle_id
-      `.pipe(Effect.flatMap((rows) => mutations.requireApplied('bind-decision', rows)))
-      const cycle = yield* mutations.readLocked('bind-decision', decision.cycle.identity.cycleId)
+        RETURNING
+          cycle_id, schema_version, identity_schema_version, strategy_name,
+          qualification_run_id, strategy_protocol_hash, account_id, entry_attempt_ordinal,
+          signal_session_date::text AS signal_session_date, signal_calendar_version,
+          execution_policy_schema_version, execution_policy_hash,
+          strategy_execution_model_hash, submission_window_ms, submission_cutoff_before_open_ms,
+          submission_cutoff_after_open_ms, warmup_after_open_ms, submission_cutoff_before_close_ms,
+          window_schema_version, execution_calendar_schema_version,
+          execution_calendar_source, execution_calendar_hash,
+          execution_session_date::text AS execution_session_date,
+          signal_close_at, publication_deadline_at, submission_open_at,
+          execution_open_at, execution_close_at, submission_cutoff_at, state, snapshot_id,
+          decision_hash, terminal_reason, state_version, created_at, updated_at, terminal_at
+      `
+      if (updatedRows.length !== 1) {
+        return yield* failCycleStore(
+          'bind-decision',
+          'conflict',
+          'cycle changed concurrently before the conditional update',
+        )
+      }
+      const cycle = yield* decodeStoredCycles(updatedRows).pipe(
+        Effect.flatMap((rows) => exactlyOneCycle('bind-decision', rows)),
+      )
       // This is the encoded input digest (or null when fast-path insert skipped PG sha256)
       // and inserted tuple version, not a claim that the transaction committed or a trigger
       // preserved the row. Every read must still match the live tuple/digest and refresh its
@@ -247,19 +273,35 @@ export const makeCycleBindingPrograms = (
     decision: Extract<DecisionBindingDecision, { readonly _tag: 'Persist' }>,
     combinedPersister: NonNullable<ReturnType<typeof getCombinedDecisionPersister>>,
     foldedStreamingSnapshotReference?: StreamingVerifiedSnapshotReference,
+    foldedPricingSnapshotReference?: StreamingVerifiedSnapshotReference,
   ): Effect.Effect<CycleMutationReceipt, CycleStoreInternalError> =>
     Effect.gen(function* () {
-      let inserted = yield* combinedPersister(
-        decision.cycle.identity.cycleId,
-        decision.document,
-        foldedStreamingSnapshotReference === undefined ? undefined : { foldedStreamingSnapshotReference },
-      )
-      if (inserted.foldedSnapshotReferenceDiverged === true && foldedStreamingSnapshotReference !== undefined) {
+      const options =
+        foldedStreamingSnapshotReference === undefined && foldedPricingSnapshotReference === undefined
+          ? undefined
+          : {
+              ...(foldedStreamingSnapshotReference === undefined ? {} : { foldedStreamingSnapshotReference }),
+              ...(foldedPricingSnapshotReference === undefined ? {} : { foldedPricingSnapshotReference }),
+            }
+      let inserted = yield* combinedPersister(decision.cycle.identity.cycleId, decision.document, options)
+      const refDiverged =
+        inserted.foldedSnapshotReferenceDiverged === true && foldedStreamingSnapshotReference !== undefined
+      const pricingDiverged =
+        inserted.foldedPricingSnapshotReferenceDiverged === true && foldedPricingSnapshotReference !== undefined
+      if (refDiverged || pricingDiverged) {
         // Re-check with a fresh statement snapshot to distinguish READ COMMITTED conflict wait from true divergence.
-        yield* recheckIntradaySnapshotReference(
-          foldedStreamingSnapshotReference,
-          JSON.stringify(foldedStreamingSnapshotReference.manifest),
-        )
+        if (refDiverged && foldedStreamingSnapshotReference !== undefined) {
+          yield* recheckIntradaySnapshotReference(
+            foldedStreamingSnapshotReference,
+            serializeJsonWithCachedFrozenSubtrees(foldedStreamingSnapshotReference.manifest).json,
+          )
+        }
+        if (pricingDiverged && foldedPricingSnapshotReference !== undefined) {
+          yield* recheckIntradaySnapshotReference(
+            foldedPricingSnapshotReference,
+            serializeJsonWithCachedFrozenSubtrees(foldedPricingSnapshotReference.manifest).json,
+          )
+        }
         inserted = yield* combinedPersister(decision.cycle.identity.cycleId, decision.document)
       }
       if (inserted.mismatch !== null) {
@@ -280,6 +322,12 @@ export const makeCycleBindingPrograms = (
       })
     })
 
+  const sourceManifestFromBinding = (binding: ExecutionMarketDataBinding): Record<string, unknown> | undefined => {
+    if (!isSnapshotExecutionMarketDataBinding(binding)) return undefined
+    const { schemaVersion: _bindingVersion, snapshotSchemaVersion, ...material } = binding
+    return { ...material, schemaVersion: snapshotSchemaVersion }
+  }
+
   const findFoldableStreamingSnapshotReference = (
     document: CycleDecisionDocument,
     evidence: CycleDecisionBindingEvidence | undefined,
@@ -291,6 +339,28 @@ export const makeCycleBindingPrograms = (
     }
     const observationManifest = document.strategyDecision.evidence.observation.manifest
     return refs.find((ref) => canonicalJsonEqualV1(ref.manifest, observationManifest))
+  }
+
+  const findFoldablePricingSnapshotReference = (
+    document: CycleDecisionDocument,
+    evidence: CycleDecisionBindingEvidence | undefined,
+    alreadyFolded: StreamingVerifiedSnapshotReference | undefined,
+  ): StreamingVerifiedSnapshotReference | undefined => {
+    const refs = evidence?.streamingSnapshotReferences
+    if (refs === undefined || refs.length === 0) return undefined
+    const pricing = document.bindings.executionMarketData
+    if (pricing === undefined || pricing.schemaVersion !== 'bayn.execution-market-data-binding.v3') return undefined
+    if (alreadyFolded !== undefined && alreadyFolded.manifest.snapshotId === pricing.snapshotId) return undefined
+    const sourceManifest = sourceManifestFromBinding(pricing)
+    if (sourceManifest === undefined) return undefined
+    return refs.find(
+      (ref) =>
+        ref !== alreadyFolded &&
+        ref.manifest.snapshotId === pricing.snapshotId &&
+        ref.manifest.contentHash === pricing.contentHash &&
+        ref.manifest.observedAt === pricing.observedAt &&
+        canonicalJsonEqualV1(ref.manifest, sourceManifest),
+    )
   }
 
   const interpretDecisionBinding = (
@@ -315,12 +385,13 @@ export const makeCycleBindingPrograms = (
             )
           }
           const folded = findFoldableStreamingSnapshotReference(document, evidence)
+          const foldedPricing = findFoldablePricingSnapshotReference(document, evidence, folded)
           const remainingStreamingRefs =
-            folded === undefined || evidence?.streamingSnapshotReferences === undefined
+            (folded === undefined && foldedPricing === undefined) || evidence?.streamingSnapshotReferences === undefined
               ? undefined
-              : evidence.streamingSnapshotReferences.filter((ref) => ref !== folded)
+              : evidence.streamingSnapshotReferences.filter((ref) => ref !== folded && ref !== foldedPricing)
           const remainingEvidence: CycleDecisionBindingEvidence | undefined =
-            folded === undefined || evidence === undefined
+            (folded === undefined && foldedPricing === undefined) || evidence === undefined
               ? evidence
               : {
                   ...(evidence.simulatedSnapshotReferences === undefined
@@ -331,7 +402,9 @@ export const makeCycleBindingPrograms = (
                     : { streamingSnapshotReferences: remainingStreamingRefs }),
                 }
           return persistDecisionEvidence(remainingEvidence).pipe(
-            Effect.andThen(persistDecisionBindingWithEvidence(observedAt, persist, combinedPersister, folded)),
+            Effect.andThen(
+              persistDecisionBindingWithEvidence(observedAt, persist, combinedPersister, folded, foldedPricing),
+            ),
           )
         },
         Block: ({ cycle, reason }) => mutations.blockCycle('bind-decision', cycle, reason, observedAt),
@@ -354,7 +427,7 @@ export const makeCycleBindingPrograms = (
               Effect.bind('documents', ({ cycle }) =>
                 cycle.bindings.decisionHash === undefined
                   ? Effect.succeed([])
-                  : queries.selectDecisionDocuments(input.cycleId),
+                  : queries.selectDecisionDocuments(input.cycleId, { includeStoreEvidence: false }),
               ),
               Effect.flatMap(({ cycle, documents }) =>
                 liftCycleDecision(

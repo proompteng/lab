@@ -169,8 +169,9 @@
   background: #101014;
 }
 
-/* The title controls and the chat actions share a row in a wide chat. */
-.tengri-window[data-app='tengri']:has([data-chat-layout]) > header {
+/* Check the content next to the title bar. Keeping :has() on the header
+   prevents an edit in the chat from restyling the whole window. */
+.tengri-window[data-app='tengri'] > header:has(+ div [data-chat-layout]) {
   position: absolute;
   top: 0;
   left: 0;
@@ -179,13 +180,13 @@
   z-index: 10;
   background: transparent;
 }
-.tengri-window[data-app='tengri']:has([data-chat-layout]) > header::before {
+.tengri-window[data-app='tengri'] > header:has(+ div [data-chat-layout])::before {
   content: none;
 }
-.tengri-window[data-app='tengri']:has([data-chat-layout='sidebar']) > header {
+.tengri-window[data-app='tengri'] > header:has(+ div [data-chat-layout='sidebar']) {
   width: 236px;
 }
-.tengri-window:has([data-chat-layout]) > header h2 {
+.tengri-window > header:has(+ div [data-chat-layout]) h2 {
   clip-path: inset(50%);
 }
 [data-chat-layout='sidebar'] > .tengri-rail {

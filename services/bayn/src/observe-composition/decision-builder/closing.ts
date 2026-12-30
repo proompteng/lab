@@ -216,7 +216,9 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
     const mandatoryExit =
       source === 'reconciled-position' &&
       target !== undefined &&
-      (target.reason === JevExitReason.ProtectionReleased || target.reason === JevExitReason.MaximumHold) &&
+      (target.reason === JevExitReason.ProtectionReleased ||
+        target.reason === JevExitReason.MaximumHold ||
+        target.reason === JevExitReason.ProtectiveStop) &&
       Result.isSuccess(Schema.decodeUnknownResult(JevExitTargetSchema, strictParseOptions)(target)) &&
       target.evidence.portfolio.purpose === JevPurpose.Manage &&
       target.cycleId === cycle.identity.cycleId &&
@@ -241,14 +243,13 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
           ? portfolio.exitPolicy.plans[targetSymbol]
           : undefined
       const effectiveHoldDueAt =
-        mandatoryExit?.evidence.winnerHoldExtension?.extendedMaximumHoldDueAt ??
-        (firstFill === undefined
+        firstFill === undefined
           ? undefined
           : jevMaximumHoldDueAt(
               firstFill.occurredAt,
               managedPlan?.levels.maximumHoldingMinutes ??
                 (portfolio?.purpose === JevPurpose.Manage ? portfolio.exitPolicy.maximumHoldingMinutes : 0),
-            ))
+            )
       // The sealed first-fill deadline authorizes a timed exit independently of any price trigger.
       // Before it elapses, a mark may only resume an already committed non-profit exit.
       const resumeMandatoryExit =
@@ -256,6 +257,7 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
         portfolio?.purpose === JevPurpose.Manage &&
         mandatoryExit.observedAt <= observedAt &&
         ((effectiveHoldDueAt !== undefined && observedAt >= effectiveHoldDueAt) ||
+          mandatoryExit.reason === JevExitReason.ProtectiveStop ||
           (mandatoryExit.reason === JevExitReason.ProtectionReleased &&
             portfolio.exitRequestedAt !== null &&
             !portfolio.profitExitRequested))
@@ -404,6 +406,7 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
           bidPriceMicros: referencePrices.bidPriceMicros,
           askPriceMicros: referencePrices.askPriceMicros,
           decisionMarketDataRows: undefined,
+          displayedSpreadBps: undefined,
         }
       }
       if (symbols.some((symbol) => !intradayParameters.universe.includes(symbol))) {

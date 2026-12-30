@@ -34,9 +34,8 @@ const usdMicros = (usd: number) => String(Math.round(usd * 1_000_000))
 const hash = (value: unknown) => Result.getOrThrow(canonicalHashV1Result(value))
 
 type Session = typeof AuditInput.fields.sessions.value.Type
-const auditSession = (date: Session['date'], netUsd: number, slipBps: number): Session => {
+const sessionWithGross = (date: Session['date'], grossMicros: number, slipBps: number): Session => {
   const entryPriceAtoms = 100_000_000_000 + Math.round(slipBps * 10_000_000)
-  const grossMicros = netUsd * 1_000_000 + 100_000
   const exitPrice = Math.round(entryPriceAtoms / 1000) + grossMicros / 10
   const quantityAtoms = '10000000000'
   const order = {
@@ -137,6 +136,9 @@ const auditSession = (date: Session['date'], netUsd: number, slipBps: number): S
   }
 }
 
+const auditSession = (date: Session['date'], netUsd: number, slipBps: number) =>
+  sessionWithGross(date, Math.round(netUsd * 1_000_000) + 100_000, slipBps)
+
 const fixture = (count: number = dates.length, slipBps = 1) => {
   const audit = analyzeProfitability({
     schemaVersion: 'bayn.live-profitability-evidence.v3',
@@ -203,12 +205,17 @@ test('weekly attribution isolates distinct v59 protocol hashes within one week w
     postedFeeDebitMicros: '0',
     pendingFees: 0,
   })
-  const tradedV59Day = (date: Session['date'], protocolHash: string, netUsd: number, pendingFees = 0): Session => {
-    const source = auditSession(date, netUsd, 1)
+  const tradedV59Day = (
+    date: Session['date'],
+    protocolHash: string,
+    grossUsd: number,
+    postedCashUsd: number,
+  ): Session => {
+    const source = sessionWithGross(date, Math.round(grossUsd * 1_000_000), 1)
     return {
       ...source,
       strategyProtocolHashes: [protocolHash],
-      pendingFees,
+      postedFeeDebitMicros: usdMicros(postedCashUsd),
       entries: source.entries.map((entry) => ({
         ...entry,
         sleeve: 'JEV_V59',
@@ -216,14 +223,14 @@ test('weekly attribution isolates distinct v59 protocol hashes within one week w
         holdMinutes: 119,
       })),
       orders: source.orders.map((order) => ({ ...order, symbol: 'NVDA' })),
-      fills: source.fills.map((fill) => ({ ...fill, symbol: 'NVDA' })),
+      fills: source.fills.map((fill) => ({ ...fill, symbol: 'NVDA', feeMicros: '0' })),
     }
   }
 
   const d21 = zeroFillDay('2026-12-21', morningHash)
   const d22 = zeroFillDay('2026-12-22', rollingHash)
-  const d23 = tradedV59Day('2026-12-23', vetoHash, 669.13)
-  const d24 = tradedV59Day('2026-12-24', currentHash, -569.62)
+  const d23 = tradedV59Day('2026-12-23', vetoHash, 671.52, 2.39)
+  const d24 = tradedV59Day('2026-12-24', currentHash, -567.89, 1.73)
   const mixedWeekAudit = analyzeProfitability({
     schemaVersion: 'bayn.live-profitability-evidence.v3',
     sessions: [d21, d22, d23, d24],
@@ -254,7 +261,7 @@ test('weekly attribution isolates distinct v59 protocol hashes within one week w
   const md = renderWeeklyAttributionMarkdown(mixedReport)
   expect(md).toContain('Pooled weekly totals and slippage are withheld')
   expect(md).toContain(currentHash.slice(0, 12))
-  expect(md).toContain('$-569.62')
+  expect(md).toContain('-$569.62')
 
   // Pairing with a matching single-day Dec 24 scorecard succeeds; mismatched hash rejects.
   const d24Audit = { ...mixedWeekAudit, sessions: [mixedWeekAudit.sessions[3]!] }
@@ -275,24 +282,82 @@ test('weekly attribution isolates distinct v59 protocol hashes within one week w
   // Pending fee never counts as free or settled in protocolCohorts.
   const pendingAudit = analyzeProfitability({
     schemaVersion: 'bayn.live-profitability-evidence.v3',
-    sessions: [d23, tradedV59Day('2026-12-24', currentHash, -569.62, 1)],
+    sessions: [d23, { ...d24, pendingFees: 1 }],
   })
   const pendingReport = Result.getOrThrow(buildWeeklyAttributionReport({ audit: pendingAudit }))
   const pendingCohort = pendingReport.accounts.intraday.protocolCohorts?.find((c) => c.strategyProtocol === currentHash)
   expect(pendingCohort).toMatchObject({ settledSessions: 0, feesMicros: null, netRealizedMicros: null })
 
   // Uniform single-hash v59 week pools normally and emits protocolCohorts.
+  const d28 = tradedV59Day('2026-12-28', currentHash, 513.06, 3.68)
   const d28Audit = analyzeProfitability({
     schemaVersion: 'bayn.live-profitability-evidence.v3',
-    sessions: [tradedV59Day('2026-12-28', currentHash, 509.38)],
+    sessions: [d28],
   })
   const uniformReport = Result.getOrThrow(buildWeeklyAttributionReport({ audit: d28Audit }))
   expect(uniformReport.accounts.intraday.netPnlMicros).toBe('509380000')
+  // A retained receipt can disagree with the top-level status. Never credit a still-pending debit.
+  const conflicting = structuredClone(d28Audit)
+  const fees = conflicting.sessions[0]!.xenonAttribution!.fees
+  fees.feeSettlementStatus = 'PENDING'
+  fees.pendingFees = 1
+  const conflictedCard = Result.getOrThrow(buildScorecard({ intraday: [conflicting] }))
+  const conflictedWeek = Result.getOrThrow(buildWeeklyAttributionReport({ audit: conflicting }))
+  expect(conflictedCard.sessions[0]?.netMicros).toBeNull()
+  expect(conflictedWeek.accounts.intraday.netPnlMicros).toBeNull()
+  expect(conflictedWeek.accounts.intraday.protocolCohorts?.[0]?.settledSessions).toBe(0)
+  expect(conflictedWeek.accounts.intraday.protocolCohorts).toEqual(conflictedCard.protocolCohorts)
   expect(uniformReport.accounts.intraday.protocolCohorts).toHaveLength(1)
   expect(uniformReport.accounts.intraday.protocolCohorts?.[0]).toMatchObject({
     strategyProtocol: currentHash,
     netRealizedMicros: '509380000',
   })
+
+  const awaiting = tradedV59Day('2026-12-29', currentHash, -966.84, 0)
+  const provisional = analyzeProfitability({
+    schemaVersion: 'bayn.live-profitability-evidence.v3',
+    sessions: [d28, awaiting],
+  })
+  expect(provisional.sessions[1]?.evidence.feeSettlementStatus).toBe('AWAITING_POSTING')
+  const card = Result.getOrThrow(buildScorecard({ intraday: [provisional] }))
+  expect(card.intraday.cumulativeNetMicros).toBeNull()
+  expect(card.sessions[1]?.netMicros).toBeNull()
+  const provisionalWeek = Result.getOrThrow(buildWeeklyAttributionReport({ audit: provisional }))
+  expect(provisionalWeek.accounts.intraday.netPnlMicros).toBeNull()
+  expect(provisionalWeek.accounts.intraday.protocolCohorts).toEqual(card.protocolCohorts)
+  expect(provisionalWeek.accounts.intraday.protocolCohorts?.[0]).toMatchObject({
+    grossRealizedMicros: '-453780000',
+    settledSessions: 1,
+    settledNetMicros: '509380000',
+    feesMicros: null,
+    netRealizedMicros: null,
+  })
+  expect(renderWeeklyAttributionMarkdown(provisionalWeek)).toContain('provisional')
+  expect(renderWeeklyAttributionMarkdown(provisionalWeek)).toContain('$509.38 (1/2)')
+
+  const { strategyProtocolHashes: _missing, ...unbound } = d24
+  const missingHash = analyzeProfitability({
+    schemaVersion: 'bayn.live-profitability-evidence.v3',
+    sessions: [d23, unbound],
+  })
+  const unverified = Result.getOrThrow(buildWeeklyAttributionReport({ audit: missingHash })).accounts.intraday
+  expect(unverified.sessionsWithNetPnl).toBe(1)
+  expect(unverified.protocolCohorts?.[1]).toMatchObject({
+    strategyProtocol: null,
+    settledSessions: 0,
+    netRealizedMicros: null,
+  })
+  const unnamed = { ...missingHash, sessions: [missingHash.sessions[1]!] }
+  const noBinding = Result.getOrThrow(buildWeeklyAttributionReport({ audit: unnamed }))
+  expect(noBinding.accounts.intraday.netPnlMicros).toBeNull()
+  const boundDaily = Result.getOrThrow(
+    buildScorecard(
+      { intraday: [unnamed] },
+      { intradayAccountId: intradayId, date: d24.date, strategyProtocol: currentHash },
+    ),
+  )
+  const boundWeek = Result.getOrThrow(buildWeeklyAttributionReport({ audit: unnamed, scorecard: boundDaily }))
+  expect(boundWeek.accounts.intraday.netPnlMicros).toBe('-569620000')
 
   // Cross-cohort hash mixing (v58 vs v59) still rejects with MixedJevProtocols.
   const v58Audit = analyzeProfitability({
@@ -473,6 +538,22 @@ test('decodes JEV_V58 Xenon v2d scorecards with xenonDiagnostics deterministical
   expect(renderWeeklyAttributionJson(first)).toBe(renderWeeklyAttributionJson(second))
   expect(renderWeeklyAttributionMarkdown(first)).toBe(renderWeeklyAttributionMarkdown(second))
   expect(first.scorecard).toEqual({ gate: Gate.Incomplete, matchedAuditSessions: 1 })
+  const diagnostics = scorecard.xenonDiagnostics!
+  expect(diagnostics.byTag[0]).toMatchObject({ afterDirectFeesMicros: '20060000' })
+  expect(diagnostics.byTag[0]).not.toHaveProperty('netRealizedMicros')
+  const retained = {
+    ...scorecard,
+    xenonDiagnostics: {
+      ...diagnostics,
+      byTag: diagnostics.byTag.map(({ afterDirectFeesMicros, ...row }) => ({
+        ...row,
+        netRealizedMicros: afterDirectFeesMicros,
+      })),
+    },
+  }
+  expect(Result.getOrThrow(buildWeeklyAttributionReport({ audit, scorecard: retained, accountEvidence }))).toEqual(
+    first,
+  )
   expect(first.accounts.intraday).toMatchObject({
     netPnlMicros: '60000000',
     status: AttributionStatus.Watch,
@@ -545,6 +626,9 @@ test('supports future JEV_V59 Xenon+Jev scorecards while rejecting bogus cohorts
         strategyProtocol: v59Protocol,
       },
     },
+  }
+  const retiredShadowScorecard = {
+    ...v59Scorecard,
     shadowComparison: {
       schemaVersion: 'bayn.prospective-shadow-comparison.v2' as const,
       mode: 'shadow' as const,
@@ -579,10 +663,20 @@ test('supports future JEV_V59 Xenon+Jev scorecards while rejecting bogus cohorts
     },
   }
   const decodeCard = Schema.decodeUnknownResult(ScorecardReceipt, strictParseOptions)
-  // Both legacy retained scorecards with shadowComparison and clean scorecards without it decode strictly.
   expect(Result.isSuccess(decodeCard(v59Scorecard))).toBe(true)
-  const { shadowComparison: _legacyShadowComparison, ...cleanV59Scorecard } = v59Scorecard
-  expect(Result.isSuccess(decodeCard(cleanV59Scorecard))).toBe(true)
+  expect(Result.isFailure(decodeCard(retiredShadowScorecard))).toBe(true)
+  expect(
+    Result.isFailure(
+      buildWeeklyAttributionReport({
+        audit: v58Audit,
+        scorecard: retiredShadowScorecard,
+        accountEvidence: {
+          schemaVersion: 'bayn.weekly-attribution-evidence.v1',
+          intraday: { accountId: intradayId, auditSha256: hash(v58Audit) },
+        },
+      }),
+    ),
+  ).toBe(true)
   expect(
     Result.isFailure(
       decodeCard({
@@ -595,12 +689,38 @@ test('supports future JEV_V59 Xenon+Jev scorecards while rejecting bogus cohorts
     ),
   ).toBe(true)
   expect(
-    Result.isSuccess(
+    Result.isFailure(
       decodeCard({
         ...v59Scorecard,
         intraday: {
           ...v59Scorecard.intraday,
           slippage: { ...v59Scorecard.intraday.slippage, cohort: 'JEV_V60', strategyProtocol: 'f'.repeat(64) },
+        },
+      }),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isSuccess(
+      decodeCard({
+        ...v59Scorecard,
+        intraday: {
+          ...v59Scorecard.intraday,
+          slippage: {
+            ...v59Scorecard.intraday.slippage,
+            cohort: 'JEV_V60',
+            strategyProtocol: jevPrograms.JEV_V60.strategyProtocol,
+          },
+        },
+      }),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isSuccess(
+      decodeCard({
+        ...v59Scorecard,
+        intraday: {
+          ...v59Scorecard.intraday,
+          slippage: { ...v59Scorecard.intraday.slippage, cohort: 'JEV_V61', strategyProtocol: 'f'.repeat(64) },
         },
       }),
     ),
@@ -857,4 +977,126 @@ test('interrupts outstanding reads, runs their finalizer once, and leaves defect
     ),
   )
   expect(Exit.isFailure(exit) && Result.getOrThrow(Cause.findDefect(exit.cause))).toBe(defect)
+})
+
+test('gates weekly attribution on awaiting-posting modeled fees across before, loss, partial, posted, zero-fill, and legacy receipts', () => {
+  const zeroFeeAuditSession = (
+    date: Session['date'],
+    netUsd: number,
+    postedFeeDebitMicros = '0',
+    pendingFees = 0,
+  ): Session => {
+    const source = auditSession(date, netUsd, 1)
+    return {
+      ...source,
+      fills: source.fills.map((fill) => ({ ...fill, feeMicros: '0' })),
+      postedFeeDebitMicros,
+      pendingFees,
+    }
+  }
+  const makeBound = (sessions: readonly Session[]) => {
+    const audit = analyzeProfitability({
+      schemaVersion: 'bayn.live-profitability-evidence.v3',
+      sessions: [...sessions],
+    })
+    return {
+      audit,
+      accountEvidence: {
+        schemaVersion: 'bayn.weekly-attribution-evidence.v1' as const,
+        intraday: { accountId: intradayId, auditSha256: hash(audit) },
+      },
+    }
+  }
+
+  // Before posting: B0 stays Watch, net withheld, knowledge delta rejected.
+  const beforeInput = makeBound([zeroFeeAuditSession('2026-12-07', 20, '0', 0)])
+  expect(beforeInput.audit.sessions[0]!.evidence.feeSettlementStatus).toBe('AWAITING_POSTING')
+  const beforeReport = Result.getOrThrow(buildWeeklyAttributionReport(beforeInput))
+  expect(beforeReport.status).toBe(AttributionStatus.Watch)
+  expect(beforeReport.accounts.intraday.netPnlMicros).toBeNull()
+  expect(beforeReport.accounts.intraday.sessionsWithNetPnl).toBe(0)
+  expect(Result.isFailure(buildWeeklyKnowledgeDelta(beforeReport, commit))).toBe(true)
+  const beforeCard = Result.getOrThrow(buildScorecard({ intraday: [beforeInput.audit] }))
+  Schema.decodeUnknownSync(ScorecardReceipt, strictParseOptions)(beforeCard)
+
+  const unpriced = makeBound([zeroFeeAuditSession('2026-01-05', 20)])
+  expect(unpriced.audit.sessions[0]!.evidence.feeSettlementStatus).toBe('UNVERIFIED_FEES')
+  const unpricedReport = Result.getOrThrow(buildWeeklyAttributionReport(unpriced))
+  expect(unpricedReport.status).toBe(AttributionStatus.Watch)
+  expect(unpricedReport.accounts.intraday.netPnlMicros).toBeNull()
+  expect(Result.isFailure(buildWeeklyKnowledgeDelta(unpricedReport, commit))).toBe(true)
+
+  // Loss before posting: stays Breach while net remains null.
+  const lossInput = makeBound([zeroFeeAuditSession('2026-12-07', -20, '0', 0)])
+  const lossReport = Result.getOrThrow(buildWeeklyAttributionReport(lossInput))
+  expect(lossReport.status).toBe(AttributionStatus.Breach)
+  expect(lossReport.accounts.intraday.netPnlMicros).toBeNull()
+
+  // Partial posting: stays Watch with net withheld.
+  const partialInput = makeBound([zeroFeeAuditSession('2026-12-07', 20, '10000', 1)])
+  const partialReport = Result.getOrThrow(buildWeeklyAttributionReport(partialInput))
+  expect(partialReport.status).toBe(AttributionStatus.Watch)
+  expect(partialReport.accounts.intraday.netPnlMicros).toBeNull()
+
+  // After actual posting: QUALIFYING with exact ledger net (gross = 20_100_000, posted = 10_000 -> 20_090_000).
+  const afterInput = makeBound([zeroFeeAuditSession('2026-12-07', 20, '10000', 0)])
+  expect(afterInput.audit.sessions[0]!.evidence.feeSettlementStatus).toBe('SETTLED_POSTED_FEES')
+  const afterReport = Result.getOrThrow(buildWeeklyAttributionReport(afterInput))
+  expect(afterReport.status).toBe(AttributionStatus.Qualifying)
+  expect(afterReport.accounts.intraday.netPnlMicros).toBe('20090000')
+  expect(afterReport.accounts.intraday.sessionsWithNetPnl).toBe(1)
+  const afterCard = Result.getOrThrow(buildScorecard({ intraday: [afterInput.audit] }))
+  Schema.decodeUnknownSync(ScorecardReceipt, strictParseOptions)(afterCard)
+
+  // Zero-fee / no-trade session settles cleanly at zero.
+  const noTradeSource = zeroFeeAuditSession('2026-12-07', 0, '0', 0)
+  const noTradeInput = makeBound([{ ...noTradeSource, entries: [], orders: [], fills: [] }])
+  const noTradeReport = Result.getOrThrow(buildWeeklyAttributionReport(noTradeInput))
+  expect(noTradeReport.accounts.intraday.sessionsWithNetPnl).toBe(1)
+  expect(noTradeReport.accounts.intraday.netPnlMicros).toBe('0')
+
+  // Jev protocolCohorts withhold fees/net before posting and settle cleanly after posting.
+  const currentHash = xenonV59Protocols[3]!
+  const jevRaw = (date: Session['date'], postedFeeDebitMicros: string): Session => ({
+    ...zeroFeeAuditSession(date, 20, postedFeeDebitMicros, 0),
+    strategyProtocolHashes: [currentHash],
+    entries: auditSession(date, 20, 1).entries.map((e) => ({
+      ...e,
+      sleeve: 'JEV_V59',
+      symbol: 'NVDA',
+      holdMinutes: 119,
+      xenonTag: 'F1_DIR_SEMI',
+    })),
+    orders: auditSession(date, 20, 1).orders.map((o) => ({ ...o, symbol: 'NVDA' })),
+    fills: auditSession(date, 20, 1).fills.map((f) => ({ ...f, symbol: 'NVDA', feeMicros: '0' })),
+  })
+  const jevBefore = Result.getOrThrow(buildWeeklyAttributionReport(makeBound([jevRaw('2026-12-07', '0')])))
+  expect(jevBefore.accounts.intraday.protocolCohorts?.[0]).toMatchObject({
+    settledSessions: 0,
+    grossRealizedMicros: '20100000',
+    feesMicros: null,
+    netRealizedMicros: null,
+  })
+  const jevAfter = Result.getOrThrow(buildWeeklyAttributionReport(makeBound([jevRaw('2026-12-07', '10000')])))
+  expect(jevAfter.accounts.intraday.protocolCohorts?.[0]).toMatchObject({
+    settledSessions: 1,
+    grossRealizedMicros: '20100000',
+    feesMicros: '10000',
+    netRealizedMicros: '20090000',
+  })
+
+  // Retained pre-fix v4 Xenon receipt (missing evidence.feeSettlementStatus, legacy SETTLED_NO_POSTED_FEES) stays gated.
+  const legacyBound = makeBound([jevRaw('2026-12-07', '0')])
+  const legacySession = legacyBound.audit.sessions[0]!
+  Reflect.deleteProperty(legacySession.evidence, 'feeSettlementStatus')
+  Reflect.deleteProperty(legacySession.evidence, 'modeledSessionDateFeesMicros')
+  legacySession.xenonAttribution!.fees.feeSettlementStatus = 'SETTLED_NO_POSTED_FEES'
+  legacyBound.accountEvidence.intraday.auditSha256 = hash(legacyBound.audit)
+  const legacyReport = Result.getOrThrow(buildWeeklyAttributionReport(legacyBound))
+  expect(legacyReport.accounts.intraday.netPnlMicros).toBeNull()
+  expect(legacyReport.accounts.intraday.protocolCohorts?.[0]).toMatchObject({
+    settledSessions: 0,
+    feesMicros: null,
+    netRealizedMicros: null,
+  })
 })

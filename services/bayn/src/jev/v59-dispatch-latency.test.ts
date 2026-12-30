@@ -1,7 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { zstdDecompressSync } from 'node:zlib'
-import { Effect, Layer, Logger, Redacted, Result } from 'effect'
-import { HttpClient, HttpClientResponse } from 'effect/http'
+import { Effect, Layer, Logger, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 
 import { canonicalHashV1Result, sha256 } from '../hash'
@@ -11,8 +9,8 @@ import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/str
 import { utcInstantFromEpochMillis } from '../time'
 import { prewarmXenonCandidateChartBatch, renderXenonCandidateChart } from './annotated-chart-renderer'
 import { JevBatchPlanVersion, JevCandidatePlanStatus, JevCandidateResultStatus, makeJevBatchResult } from './batch'
-import { JevBatchStore, evaluateAdmittedJevBatch } from './batch-evaluation'
-import { JevClient, JevClientLive } from './client'
+import { captureXenonWire } from './xenon-wire.test-support'
+import { JevClient } from './client'
 import { isPreparedJevRequestObject, isVerifiedJevResponse, JevFailure, prepareJevRequest } from './contract'
 import { EntryInferenceJournal, prepareClaimedEntry } from './entry-inference'
 import { evaluateClaimedEntryInferences } from './entry-inference-batch'
@@ -187,71 +185,14 @@ describe('v59 dispatch and client critical-path fast paths', () => {
   })
 
   test('full v59 batch via JevClientLive matches cold JSON-cloned verification byte-for-byte with zero extra spend', async () => {
-    const { batch, requests, owned, observedAt } = buildV59Batch(120)
-    const atMs = Date.parse(observedAt)
-    const dispatches = requests.map((r) => Result.getOrThrow(makeJevDispatch({ request: r, claimedAt: observedAt })))
-    let httpCalls = 0
-    const outgoingBodies: { readonly requestHash: string; readonly rawSha256: string }[] = []
-
-    const mockHttp = HttpClient.make((request) =>
-      Effect.sync(() => {
-        httpCalls += 1
-        let bodyText = ''
-        if (request.body._tag === 'Uint8Array') {
-          const raw =
-            request.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(request.body.body) : request.body.body
-          bodyText = Buffer.from(raw).toString('utf8')
-          const parsed = JSON.parse(bodyText) as V59XenonJevRequest
-          const requestHash = Result.getOrThrow(canonicalHashV1Result(parsed))
-          outgoingBodies.push({ requestHash, rawSha256: sha256(raw) })
-          return HttpClientResponse.fromWeb(
-            request,
-            new Response(JSON.stringify(makeV59Response(parsed)), { status: 200 }),
-          )
-        }
-        throw new Error('Expected Uint8Array body')
-      }),
-    )
-
-    const layer = Layer.mergeAll(
-      Logger.layer([]),
-      JevClientLive(Redacted.make('test-key-never-logged'), 10_000).pipe(
-        Layer.provide(Layer.succeed(HttpClient.HttpClient, mockHttp)),
-      ),
-      Layer.succeed(EntryInferenceJournal, {
-        recordVisualClaims: () => Effect.succeed([]),
-        recordTransitions: (transitions) =>
-          Effect.succeed(
-            transitions.map((tr) => ({
-              requestId: tr.successor.kind === 'HANDOFF' ? tr.successor.handoff.requestId : tr.terminal!.requestId,
-              dispatchAllowed: true,
-            })),
-          ),
-      }),
-      Layer.succeed(JevEvaluationStore, {
-        read: () => Effect.succeed(null),
-        abandon: () => Effect.die('Unused'),
-        recordAll: () => Effect.succeed(new Map()),
-      }),
-      Layer.succeed(JevBatchStore, {
-        read: () => Effect.succeed(null),
-        pending: () => Effect.succeed([]),
-        begin: () => Effect.die('Unused'),
-        finish: () => Effect.die('Unused'),
-        complete: (plan, _obs, result) => Effect.succeed({ plan, result }),
-      }),
-    )
-
-    const evaluated = await Effect.runPromise(
-      Effect.gen(function* () {
-        yield* TestClock.setTime(atMs)
-        return yield* evaluateAdmittedJevBatch({ plan: batch.plan, result: null, dispatches }, owned.payload)
-      }).pipe(Effect.provide(layer), Effect.provide(TestClock.layer())),
-    )
-
-    expect(httpCalls).toBe(requests.length)
-    expect(outgoingBodies).toHaveLength(requests.length)
-    const warmResult = evaluated.result!
+    const { batch, requests } = buildV59Batch(120)
+    const { bodies, outcome } = await captureXenonWire(batch)
+    const expectedBodies = requests.map(({ request }) => {
+      const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(request))
+      return Result.getOrThrow(prepareJevRequest(built.jevRequest)).body
+    })
+    expect(bodies.toSorted()).toEqual(expectedBodies.toSorted())
+    const warmResult = Result.getOrThrow(outcome).result!
 
     // Rebuild every receipt, resolution, and batch result from cold JSON-cloned payloads.
     const coldCandidates = warmResult.candidates.map((c) => {

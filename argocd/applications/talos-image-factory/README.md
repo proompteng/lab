@@ -3,12 +3,14 @@
 This pod runs the same stock Sidero Image Factory and Distribution images as the
 [NUC](../../../devices/nuc/image-factory/README.md). It prefers Turin and can run on Altra.
 The NUC remains Omni's endpoint and the persistent store for installers and recovery images.
-Building a candidate here does not update any machine.
+Use the [build and publication commands](../../../devices/galactic/releases/README.md#building-and-publishing-an-installer)
+from an operator workstation. Building or publishing a candidate leaves machine state unchanged.
 
 Kustomize imports the NUC factory config, including the signed catalog policy. The second config
 limits concurrent builds and binds the worker to loopback. Both registry and factory are private
-to the pod. Use the Kubernetes API from an authorized operator workstation. There is no Service,
-Ingress, host mount or service account token.
+to the pod. The operator workstation uses the Kubernetes API for builds and verification. During
+publication the NUC opens its own loopback port forward through the worker node's LAN API to
+pull the image layers. There is no Service, Ingress, host mount or service account token.
 
 The registry and scratch volumes use bounded RAM. Losing the pod discards unfinished builds.
 Finish publication and verify the NUC copy before starting maintenance. A replacement pod starts

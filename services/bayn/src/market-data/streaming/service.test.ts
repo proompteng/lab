@@ -93,12 +93,16 @@ test('reuses an exact captured cut without reconstructing it again and still rej
             const rows = Result.getOrThrow(persistIntradayRecordRows(captured))
             const restored = Result.getOrThrow(replay.reproduceStreamingSnapshot(captured.manifest, rows))
             reproduce.mockClear()
+            const direct = yield* market.verifyReference(captured)
+            expect(direct.manifest).toEqual(captured.manifest)
+            expect(direct.manifest.streaming.positions[0]).not.toBe(captured.manifest.streaming.positions[0])
             const reference = yield* market.verifyReference(restored)
             expect(reference.manifest).toEqual(captured.manifest)
             expect(reproduce).not.toHaveBeenCalled()
 
             const returnedPosition = reference.manifest.streaming.positions[0]
             if (returnedPosition === undefined) throw new Error('Missing fixture source position')
+            expect(returnedPosition).not.toBe(direct.manifest.streaming.positions[0])
             Object.assign(returnedPosition, { offset: '999999999' })
             const repeated = yield* market.verifyReference(restored)
             expect(repeated.manifest).toEqual(captured.manifest)

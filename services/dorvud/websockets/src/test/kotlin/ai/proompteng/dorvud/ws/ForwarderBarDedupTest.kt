@@ -50,4 +50,25 @@ class ForwarderBarDedupTest {
 
     assertEquals(barDedupKey(first), barDedupKey(duplicate))
   }
+
+  @Test
+  fun `equity quote dedup keys distinguish distinct top-of-book updates sharing a timestamp`() {
+    val wide =
+      AlpacaQuote(
+        symbol = "AAPL",
+        bidPrice = 100.0,
+        bidSize = 100.0,
+        askPrice = 101.0,
+        askSize = 100.0,
+        timestamp = "2026-12-29T15:00:00.123456789Z",
+      )
+    val tight = wide.copy(bidPrice = 100.48, askPrice = 100.50)
+    val withdrawn = wide.copy(bidPrice = 0.0, bidSize = 0.0)
+    val duplicate = wide.copy()
+
+    assertNotEquals(quoteDedupKey(wide, "iex"), quoteDedupKey(tight, "iex"))
+    assertNotEquals(quoteDedupKey(wide, "iex"), quoteDedupKey(withdrawn, "iex"))
+    assertNotEquals(quoteDedupKey(wide, "iex"), quoteDedupKey(wide, "delayed_sip"))
+    assertEquals(quoteDedupKey(wide, "iex"), quoteDedupKey(duplicate, "iex"))
+  }
 }

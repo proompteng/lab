@@ -40,6 +40,7 @@ export enum SubmissionDenialReason {
   NetExposureLimitExceeded = 'NET_EXPOSURE_EXCEEDED',
   DailyTradedNotionalLimitExceeded = 'DAILY_TURNOVER_EXCEEDED',
   DailyLossLimitExceeded = 'DAILY_LOSS_EXCEEDED',
+  SessionDrawdownHalted = 'SESSION_DRAWDOWN_HALTED',
   DrawdownLimitExceeded = 'DRAWDOWN_EXCEEDED',
   ProjectedEntryRiskExceeded = 'PROJECTED_ENTRY_RISK_EXCEEDED',
   EntryProtectionUnverified = 'ENTRY_PROTECTION_UNVERIFIED',
@@ -66,6 +67,7 @@ export const submissionDenialReason = (cause: unknown): SubmissionDenialReason =
     tag === 'ExecutionRiskPolicyAccountMismatch'
   )
     return SubmissionDenialReason.AccountMismatch
+  if (tag === 'F1HedgeExposureReversal') return SubmissionDenialReason.NetExposureLimitExceeded
   // Enum keys are the owning failure tags. Unknown tags stay explicitly unclassified.
   return typeof tag === 'string' && Object.hasOwn(SubmissionDenialReason, tag)
     ? SubmissionDenialReason[tag as keyof typeof SubmissionDenialReason]

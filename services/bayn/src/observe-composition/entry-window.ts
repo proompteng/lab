@@ -43,17 +43,20 @@ export const nextJevEntryWindowDueAt = (
 
 /** Keep an expired lease terminal while its strategy has no eligible checkpoint. Recovery retains its own owner. */
 export const nextEntryWindowReadiness = (
-  cycleId: string,
+  cycleId: string | undefined,
   protocol: JevProtocol,
   context: EntryWindowContext,
   intradayPolicy?: IntradayAlphaPolicy,
 ) =>
   Effect.gen(function* () {
-    const consumed = yield* nextJevEntryWindowDueAt(
-      cycleId,
-      protocol,
-      intradayPolicy === undefined ? undefined : alphaObservationVersion(intradayPolicy),
-    )
+    const consumed =
+      cycleId === undefined
+        ? Option.none<string>()
+        : yield* nextJevEntryWindowDueAt(
+            cycleId,
+            protocol,
+            intradayPolicy === undefined ? undefined : alphaObservationVersion(intradayPolicy),
+          )
     const now = Date.parse(context.observedAt)
     const earliest = Math.max(now, Option.isSome(consumed) ? Date.parse(consumed.value) : now)
     if (
@@ -95,7 +98,7 @@ export const nextEntryWindowReadiness = (
     if (intradayPolicy === undefined && isXenonProtocol(protocol) && !isContinuousMarket(context.calendar)) {
       const session = regularEquitySessions(context.calendar).find((entry) => entry.date === context.sessionDate)
       if (session !== undefined) {
-        if (Option.isSome(consumed)) {
+        if (cycleId !== undefined && Option.isSome(consumed)) {
           const end = jevSignalWindowEndMs(now, protocol)
           if (Date.parse(consumed.value) === jevSignalDueAtMs(end + jevSignalIntervalMs, protocol)) {
             const { readXenonWindow } = yield* CandidateObservationStore

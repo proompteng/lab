@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import csv
 import json
+from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
+from bayn_research.jev import joint_v59_replay as joint
 from bayn_research.jev.hft_ofi_microstructure import HftQuoteBucket5s, HftTradeBucket5s
 from bayn_research.jev.jev_metalabel_calibration import MinuteBar
 from bayn_research.jev.joint_v59_replay import (
@@ -12,12 +17,17 @@ from bayn_research.jev.joint_v59_replay import (
     ContenderSpec,
     _alloc_edge_qp_notionals,
     _check_portfolio_and_bracket_risk,
+    _confirms_grace_move,
     _hft_execute_order,
     _hft_pre_submission_anchor,
+    _size_rolling_by_strength,
+    _write_per_date_tsv,
     builtin_contenders,
     compute_interaction_deltas,
     load_contenders,
+    render_joint_markdown,
     replay_joint_1m,
+    summarize_result,
     verify_causality_invariance,
 )
 from bayn_research.jev.xenon_unseen_regime import (
@@ -309,6 +319,39 @@ def test_alloc_edge_qp_respects_budget_and_risk() -> None:
     assert sum(allocs) <= 0.92 * REFERENCE_EQUITY_USD + 1e-6
 
 
+def test_study_records_unavailable_diagnostics_and_skipped_checks(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(joint.rxe, "verify_vaults", lambda *_args: {})
+    panels = ["DIAG_DEC28_CONFIRMED"]
+    report, results = joint.run_joint_study(contenders=builtin_contenders(), panels=panels, confirmed_dir=tmp_path)
+    assert results == [] and report["diagnostics"] == {}
+    assert report["unavailablePanels"] == panels
+    assert report["causalityCheck"] == {"skipped": True, "passed": None}
+    assert "generatedAt" not in report
+    md = render_joint_markdown(report)
+    assert panels[0] in md and "SKIPPED" in md and "5-Date" not in md
+    report["causalityCheck"] = {"passed": True, "earlyEntriesCount": 0}
+    assert "INCONCLUSIVE" in render_joint_markdown(report)
+
+
+def test_study_rejects_empty_or_ambiguous_run_and_invalid_clocks(tmp_path: Path) -> None:
+    specs = builtin_contenders()
+    panel = "CHRON_HFT_5S_2026"
+    for panels in ([], ["missing"], [panel, panel]):
+        with pytest.raises(ValueError, match="panel"):
+            joint.run_joint_study(contenders=specs, panels=panels)
+    with pytest.raises(ValueError, match="contender"):
+        load_contenders(str(tmp_path))
+    with pytest.raises(ValueError, match="Duplicate"):
+        joint.run_joint_study(contenders=[specs[0], specs[0]], panels=[panel])
+    with pytest.raises(ValueError, match="pinned"):
+        joint.run_joint_study(contenders=[replace(specs[0], bp_multiplier=10.0)], panels=[panel])
+    for latency in (-1, True, 0.5):
+        with pytest.raises(ValueError, match="latency"):
+            joint.run_joint_study(contenders=specs, panels=[panel], hft_latency_ms=latency)
+        with pytest.raises(ValueError, match="latency"):
+            replay_joint_1m([], specs[0], panel_name=panel, hft_latency_ms=latency)
+
+
 def test_contender_json_loader_and_interaction_delta(tmp_path: Path) -> None:
     fp = tmp_path / "custom.json"
     fp.write_text(
@@ -415,8 +458,6 @@ def test_sequential_p2_basket_counts_as_one_basket() -> None:
 
 
 def test_summarize_result_handles_short_and_nonpositive_base() -> None:
-    from bayn_research.jev.joint_v59_replay import summarize_result
-
     sessions = _make_synthetic_sessions(26)
     scored = frozenset(s.date for s in sessions[22:])
     base = replay_joint_1m(sessions, ContenderSpec(id="B0", description="base"), panel_name="S", scored_dates=scored)
@@ -432,6 +473,7 @@ def test_summarize_result_handles_short_and_nonpositive_base() -> None:
     # Short panel (<= block_len=5) returns None CIs instead of crashing.
     assert summary["pairedDeltaAt3bp"]["ci95LoUsd"] is None
     assert summary["pairedDeltaAt3bp"]["ci95HiUsd"] is None
+    assert summary["exBest5PerDayUsdAt3bp"] is None
 
 
 def test_wide_iex_active_tape_bypass_and_sparse_exclusion() -> None:
@@ -677,6 +719,13 @@ def test_confirmed_5date_control_ledger_metrics(tmp_path: Path) -> None:
     assert out["dec28JevBoundCount"] == 1
     assert out["dec28JevUnboundCount"] == 1
 
+    for broken in (control_csv.replace("2026-12-22", "2026-12-21"), control_csv.replace("509.377990699", "nan")):
+        (tmp_path / "control.csv").write_text(broken, encoding="utf-8")
+        sums[0] = hashlib.sha256(broken.encode()).hexdigest() + "  control.csv"
+        (tmp_path / "SHA256SUMS").write_text("\n".join(sums) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="Confirmed ledger"):
+            eval_bayn_confirmed_diagnostic(tmp_path)
+
 
 def test_1m_wide_20bp_keeps_10bp_tight_quote_limit() -> None:
     sessions = _make_synthetic_sessions(30)
@@ -721,8 +770,6 @@ def test_1m_wide_20bp_keeps_10bp_tight_quote_limit() -> None:
 
 
 def test_render_joint_markdown_handles_none_confirmed_multiples() -> None:
-    from bayn_research.jev.joint_v59_replay import render_joint_markdown
-
     report = {
         "schemaVersion": "bayn.joint-replay.v1",
         "generatedAt": "2026-12-29T00:00:00Z",
@@ -755,9 +802,11 @@ def test_render_joint_markdown_handles_none_confirmed_multiples() -> None:
     }
     md = render_joint_markdown(report)
     assert "unavailable" in md
+    assert "$608.87" not in md
+    assert "$-10.500000000" in md
 
 
-def test_hft_exit_defers_realized_pnl_until_release_ms(monkeypatch) -> None:
+def test_hft_exit_defers_realized_pnl_until_release_ms(monkeypatch, tmp_path: Path) -> None:
     from bayn_research.jev.hft_ofi_microstructure import _session_open_utc_ms
     from bayn_research.jev.xenon_unseen_regime import XenonIntradayCorePlanner
 
@@ -871,6 +920,25 @@ def test_hft_exit_defers_realized_pnl_until_release_ms(monkeypatch) -> None:
     assert res_c.unpriced_exits == 1
     assert date in res_c.incomplete_sessions
     assert res_c.binding_counts.get("hft_unpriced_exit", 0) == 1
+    incomplete = summarize_result(res_c, res_a)
+    assert incomplete["completeSessions"] == 0 and incomplete["unpricedExits"] == 1
+    for key in ("costGrid", "maxDrawdownUsdAt3bp", "meanGrossPerDayUsd", "worstDayUsdAt3bp", "pairedDeltaAt3bp"):
+        assert incomplete[key] is None
+    report = {
+        "schemaVersion": "bayn.joint-v59-replay.v1",
+        "causalityCheck": {"passed": None, "skipped": True},
+        "panels": {"SYNTH_HFT": {"summaries": {"B0_V59_LIVE": incomplete}}},
+    }
+    md = render_joint_markdown(report)
+    assert "0/1" in md and "No complete sessions" in md
+    assert "SKIPPED" in md and "PASS" not in md
+    assert "5-Date" not in md and "Generated" not in md
+    out = tmp_path / "unpriced.tsv"
+    _write_per_date_tsv([res_c], out)
+    with out.open() as fh:
+        (row,) = csv.DictReader(fh, delimiter="\t")
+    assert row["complete"] == "0"
+    assert all(row[k] == "" for k in ("trades", "gross_usd", "fees_usd", "turnover_usd", "net_3bp", "peak_risk_bps"))
 
 
 def test_incurred_loss_matches_live_execution_rule_without_double_counting() -> None:
@@ -1127,3 +1195,72 @@ def test_compute_interaction_deltas_uses_shared_complete_date_intersection() -> 
         ),
     }
     assert "J1_STRONG_UNCLAMP" not in compute_interaction_deltas(empty_results)
+
+
+def test_grace_move_uses_original_anchor_and_inclusive_directional_threshold() -> None:
+    assert _confirms_grace_move(100, 100.03, "LONG", 3)
+    assert not _confirms_grace_move(100, 100.029999, "LONG", 3)
+    assert _confirms_grace_move(100, 99.97, "SHORT", 3)
+    assert not _confirms_grace_move(100, 99.970001, "SHORT", 3)
+    sessions = _make_synthetic_sessions(14)
+    last = sessions[-1]
+    spec = ContenderSpec(id="delayed", description="early rolling", opening_fill_policy="no_opening_fills")
+    opts = {"panel_name": "SYNTH", "scored_dates": frozenset([last.date])}
+    base = replay_joint_1m(sessions, spec, **opts)
+    delayed = next(t for t in base.trades if t.signal_minute == 46)
+    assert delayed.side == "SHORT"
+    bars = last.bars_by_sym[delayed.symbol]
+    # A flat move relative to minute 15 invalidates a queued leg at minute 46.
+    # Keep the future open at the same price to make the unguarded limit fill.
+    price = bars[15].close
+    for minute in (46, 47):
+        bars[minute] = MinuteBar(open=price, high=price, low=price, close=price, vwap=price, volume=50_000)
+    before = replay_joint_1m(sessions, spec, **opts)
+    after = replay_joint_1m(sessions, replace(spec, confirm_grace_move=True), **opts)
+    assert any(t.symbol == delayed.symbol and t.signal_minute == 46 for t in before.trades)
+    assert not any(t.symbol == delayed.symbol and t.signal_minute == 46 for t in after.trades)
+    assert after.binding_counts["grace_move_unconfirmed"] > 0
+    assert not before.incomplete_sessions and not after.incomplete_sessions
+    assert after.confirm_grace_move and not before.confirm_grace_move
+
+
+def test_grace_confirm_rejects_nonrepresentable_prices() -> None:
+    for px in [float("inf"), float("nan"), 100.0300000001, 10_000_000.0]:
+        assert not _confirms_grace_move(100, px, "LONG", 3.0)
+    assert not _confirms_grace_move(0.0, 100, "LONG", 3.0)
+    assert not _confirms_grace_move(100, 100.03, "LONG", 3.5)
+
+
+def test_signal_budget_only_reduces_aligned_rolling_orders() -> None:
+    semi = XenonPlannedEnterOrder("NVDA", "LONG", 32_000, 98, 149, "P2_MID_SEMI")
+    etf = XenonPlannedEnterOrder("IWM", "LONG", 16_000, 98, 149, "P2_MID_ETF")
+
+    def size(orders, price=128.25, atr=156.25):
+        return _size_rolling_by_strength(orders, {"QQQ": 0, "IWM": 1}, [128.0, 128.0], [140.0, price], [120.0, atr])
+
+    # IWM rose 19.53125 bp. Half the existing strong threshold means half the size on both legs.
+    assert size([semi, etf]) == [replace(semi, notional_usd=16_000), replace(etf, notional_usd=8_000)]
+    short = [replace(o, side="SHORT") for o in (semi, etf)]
+    assert size(short, 127.75) == [replace(short[0], notional_usd=16_000), replace(short[1], notional_usd=8_000)]
+    assert size([semi, etf], 130) == [semi, etf]
+    assert size([semi, etf], 127) == []
+    assert size([semi, etf], None) == []
+    assert size([semi, etf], atr=float("nan")) == []
+    assert size([semi]) == []
+    assert size([semi, etf, etf]) == []
+    assert size([semi, short[1]]) == []
+    assert size([replace(semi, notional_usd=5_999), etf]) == [replace(etf, notional_usd=8_000)]
+
+
+def test_signal_budget_never_resizes_opening_trades() -> None:
+    sessions = _make_synthetic_sessions(18)
+    options = {"scored_dates": frozenset(s.date for s in sessions[12:]), "panel_name": "SYNTH"}
+    control = ContenderSpec(id="base", description="control", confirm_grace_move=True)
+    scaled = replace(control, id="scale", sizing_policy="rolling_signal_strength")
+    before = replay_joint_1m(sessions, control, **options)
+    after = replay_joint_1m(sessions, scaled, **options)
+    assert after.sizing_policy == "rolling_signal_strength"
+    assert [t for t in before.trades if t.sleeve == "OPENING"]
+    assert [t for t in before.trades if t.sleeve == "OPENING"] == [t for t in after.trades if t.sleeve == "OPENING"]
+    assert any(t.sleeve == "P2_ROLLING" for t in after.trades)
+    assert sum(after.daily_turnover.values()) < sum(before.daily_turnover.values())

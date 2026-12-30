@@ -87,7 +87,7 @@ export function CodexQuestionCard({
         return
       }
       if (!runId)
-        throw new Error('This question has no durable run identity. Sleep the workspace before starting new work.')
+        throw new Error('Tengri can’t verify which request this question belongs to. Refresh the chat to try again.')
       const op = await prepareCodexOperation(key, response, '')
       operationId = op.id
       await runTengriAction({ action: 'answer-questions', agentId, runId, operationId: op.id, approvalId, response })

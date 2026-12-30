@@ -97,9 +97,7 @@ async fn controller_metadata_roundtrip(
             image: format!("registry.example/nanoagent@sha256:{}", "b".repeat(64)),
             architecture: MicroVMArchitecture::Amd64,
             resources: MicroVMResources::default(),
-            power: Default::default(),
             created_at: chrono::Utc::now().to_rfc3339(),
-            idle_deadline: chrono::Utc::now().to_rfc3339(),
             slot: None,
         },
     );
@@ -368,6 +366,7 @@ async fn ofz_wire_runtime_lifecycle_and_authority() {
         &bff,
         &context,
         Command::SetWorkspaceRuntime(SetWorkspaceRuntime {
+            for_removal: false,
             workspace_uid: uid.clone(),
             runtime_epoch: epoch.clone(),
             running: true,
@@ -541,6 +540,7 @@ async fn ofz_wire_runtime_lifecycle_and_authority() {
     let mut guarded = access.guard_stream(source);
     assert!(guarded.next().await.unwrap().is_ok());
     let stop = Command::SetWorkspaceRuntime(SetWorkspaceRuntime {
+        for_removal: false,
         workspace_uid: uid.clone(),
         runtime_epoch: epoch,
         running: false,

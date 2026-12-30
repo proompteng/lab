@@ -58,15 +58,20 @@ export const jsonbInteger = (column: string, path: JsonbPathSegments): Statement
 /** Canonical JSONB paths inside `autonomous_cycle_shadow_decisions.document`. */
 export const DecisionDocumentPaths = {
   mode: ['mode'],
+  dispatchable: ['dispatchable'],
   createdAt: ['createdAt'],
   orderedIntentIds: ['orderedIntentIds'],
+  deltaRisk: ['deltaRisk'],
   entryDecisionHash: ['entryDecisionHash'],
   bindingsAccountId: ['bindings', 'accountId'],
   bindingsAuthorityGenerationHash: ['bindings', 'authorityGenerationHash'],
   bindingsQualificationRunId: ['bindings', 'qualificationRunId'],
   bindingsStrategyDecisionHash: ['bindings', 'strategyDecisionHash'],
+  bindingsPolicyHash: ['bindings', 'policyHash'],
+  riskPolicySchemaVersion: ['riskPolicy', 'schemaVersion'],
   strategySchemaVersion: ['strategyDecision', 'schemaVersion'],
   strategyPolicySchemaVersion: ['strategyDecision', 'policy', 'schemaVersion'],
+  strategyFeatureFlags: ['strategyDecision', 'featureFlags'],
   strategyPhase: ['strategyDecision', 'phase'],
   strategyExitPolicy: ['strategyDecision', 'exitPolicy'],
   strategySelectedSymbols: ['strategyDecision', 'selectedSymbols'],
@@ -75,6 +80,7 @@ export const DecisionDocumentPaths = {
   strategyObservationObservedAt: ['strategyDecision', 'evidence', 'observation', 'observedAt'],
   strategyObservationProtocolVersion: ['strategyDecision', 'evidence', 'observation', 'protocol', 'schemaVersion'],
   strategyObservationEquityPolicyHash: ['strategyDecision', 'evidence', 'observation', 'protocol', 'equityPolicyHash'],
+  strategyObservationXenonFilledSymbols: ['strategyDecision', 'evidence', 'observation', 'xenonFilledSymbols'],
   strategyObservationXenonHistory: ['strategyDecision', 'evidence', 'observation', 'xenonHistory'],
   strategyObservationAccount: ['strategyDecision', 'evidence', 'observation', 'portfolio', 'brokerState', 'account'],
   strategyObservationAccountSchemaVersion: [
@@ -115,6 +121,12 @@ export const DecisionDocumentPaths = {
   ],
 } as const satisfies Record<string, JsonbPathSegments>
 
+export const DecisionDeltaRiskPaths = {
+  intentId: ['evaluation', 'decision', 'intentId'],
+  outcome: ['evaluation', 'decision', 'outcome'],
+  referencePriceMicros: ['facts', 'state', 'referencePriceMicros'],
+} as const satisfies Record<string, JsonbPathSegments>
+
 /** Canonical JSONB paths inside `autonomous_cycle_paper_closures.document` and `autonomous_cycle_paper_close_replans.document`. */
 export const ClosureDocumentPaths = {
   document: ['document'],
@@ -129,6 +141,7 @@ export const ClosureDocumentPaths = {
   strategyProtocolMaximumQuoteAgeMs: ['document', 'strategyDecision', 'evidence', 'protocol', 'maximumQuoteAgeMs'],
   strategyDecisionHash: ['document', 'bindings', 'strategyDecisionHash'],
   firstDeltaRiskDecisionId: ['document', 'deltaRisk', '0', 'evaluation', 'decision', 'decisionId'],
+  firstDeltaRiskDecisionExpiresAt: ['document', 'deltaRisk', '0', 'evaluation', 'decision', 'expiresAt'],
   maximumInputAgeMs: ['document', 'plannerInput', 'maximumInputAgeMs'],
   protectionClose: ['document', 'plannerInput', 'protectionClose'],
   protectionCloseProofId: ['document', 'plannerInput', 'protectionClose', 'proofId'],

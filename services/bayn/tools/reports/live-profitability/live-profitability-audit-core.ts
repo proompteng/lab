@@ -11,16 +11,30 @@ import {
   EntrySkipReason,
   before,
   atOrBefore,
+  isXenonAuditSleeve,
+  feesSettled,
   quoteArrival,
+  unpostedFeeStatus,
   type AuditInput,
   type AuditSession as Session,
   type AuditEntry as Entry,
   type AuditFill as Fill,
   type AuditOrder as Order,
+  type FeeSettlementStatus,
   type XenonEntryTag,
 } from '@/tools/reports/live-profitability/evidence'
+import {
+  basketFamily,
+  fillEconomics,
+  fillNotional,
+  notionalPerMicro,
+  policyKey,
+  usdMicros,
+  xenonTrading,
+  type FilledEntryKind,
+} from '@/tools/reports/live-profitability/fill-economics'
+import { xenonStrategyProtocols } from '@/tools/reports/scorecard/jev-cohort'
 
-const priceScale = 1_000_000_000n
 const promotionBps = 2.5
 const breakevenBps = 11.2
 const recentBreakevenBps = 15.6
@@ -29,10 +43,6 @@ const add = (values: readonly bigint[]) => values.reduce((sum, value) => sum + v
 const sign = (side: OrderSide) => (side === OrderSide.Buy ? 1n : -1n)
 const ratio = (n: number, d: number) => (d === 0 ? null : n / d)
 const round = (value: number) => Number(value.toFixed(6))
-const notionalPerMicro = (priceScale / 1_000_000n) * quantityScale
-const usdMicros = (notional: bigint) => notional / notionalPerMicro
-const fillNotional = (fill: Fill) => BigInt(fill.priceAtoms) * BigInt(fill.quantityAtoms)
-export const tradedNotionalMicros = (fills: readonly Fill[]) => usdMicros(add(fills.map(fillNotional)))
 const quantity = (fills: readonly Fill[]) => add(fills.map((fill) => BigInt(fill.quantityAtoms)))
 const delta = (fill: Fill) => sign(fill.side) * BigInt(fill.quantityAtoms)
 const working = (order: Order) =>
@@ -349,124 +359,115 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
   const orderFills = (order: Order) => (fillsByOrder.get(order.id) ?? []).filter((fill) => boundOrder(fill) === order)
   const entryReports = session.entries
     .toSorted((a, b) => byKey(a.id, b.id))
-    .map(
-      ({
-        riskExpiresAt,
-        p2SingleLegShadowSelected: _p2Selected,
-        p2SingleLegShadowPolicyHash: _p2PolicyHash,
-        p2SingleLegShadowRevisitedFilledWindow: _p2Revisited,
-        evidenceDriftShadow: _driftShadow,
-        ...entry
-      }) => {
-        const orders = (ordersByEntry.get(entry.id) ?? []).toSorted(
-          (a, b) => compareIntradayInstants(a.openedAt, b.openedAt) || byKey(a.id, b.id),
-        )
-        const matched = orders
-          .flatMap(orderFills)
-          .toSorted((a, b) => compareIntradayInstants(a.at, b.at) || byKey(a.id, b.id))
-        const filled = quantity(matched)
-        const collarMissed =
-          filled === 0n &&
-          orders.length > 0 &&
-          orders.every((order) => {
-            const submit = order.submitStartedAt
-            if (
-              submit == null ||
-              order.limitMicros === null ||
-              order.terminalAt === null ||
-              before(order.terminalAt, submit) ||
-              (order.status !== OrderStatus.Expired && order.status !== OrderStatus.Canceled)
-            )
-              return false
-            // Require every retained quote at the latest available event time to agree the limit was missed.
-            const book = quotes.get(order.symbol) ?? []
-            let latest: string | undefined
-            for (let i = book.length - 1; i >= 0; i--) {
-              const quote = book[i]!
-              if (latest !== undefined && before(quote.at, latest)) break
-              if (before(submit, quote.at) || quote.feed !== 'iex') continue
-              if (intradayAgeNanos(submit, quote.at) > millisecondsAsNanos(1_000)) break
-              const arrival = quoteArrival(quote)
-              if (arrival === null || before(submit, arrival)) continue
-              const price = oppositePrice(order, quote)
-              if (price === null || !pastLimit(order, price)) return false
-              latest = quote.at
-            }
-            return latest !== undefined
-          })
-        const postSubmitSkipReason: EntrySkipReason | undefined =
-          filled === 0n && orders.length > 0
-            ? collarMissed
-              ? EntrySkipReason.CollarMiss
-              : orders.some((order) => order.status === OrderStatus.Expired)
-                ? EntrySkipReason.WindowExpiry
-                : orders.some((order) => order.status === OrderStatus.Rejected)
-                  ? EntrySkipReason.BrokerRejected
-                  : orders.some((order) => order.status === OrderStatus.Canceled)
-                    ? EntrySkipReason.OrderCanceled
-                    : undefined
-            : undefined
-        const preSubmitIntentSkipReason: EntrySkipReason | undefined =
-          filled === 0n && orders.length === 0 && entry.intentTerminalOutcome != null
-            ? entry.intentTerminalOutcome === TerminalOutcome.Expired
+    .map(({ riskExpiresAt, ...entry }) => {
+      const orders = (ordersByEntry.get(entry.id) ?? []).toSorted(
+        (a, b) => compareIntradayInstants(a.openedAt, b.openedAt) || byKey(a.id, b.id),
+      )
+      const matched = orders
+        .flatMap(orderFills)
+        .toSorted((a, b) => compareIntradayInstants(a.at, b.at) || byKey(a.id, b.id))
+      const filled = quantity(matched)
+      const collarMissed =
+        filled === 0n &&
+        orders.length > 0 &&
+        orders.every((order) => {
+          const submit = order.submitStartedAt
+          if (
+            submit == null ||
+            order.limitMicros === null ||
+            order.terminalAt === null ||
+            before(order.terminalAt, submit) ||
+            (order.status !== OrderStatus.Expired && order.status !== OrderStatus.Canceled)
+          )
+            return false
+          // Require every retained quote at the latest available event time to agree the limit was missed.
+          const book = quotes.get(order.symbol) ?? []
+          let latest: string | undefined
+          for (let i = book.length - 1; i >= 0; i--) {
+            const quote = book[i]!
+            if (latest !== undefined && before(quote.at, latest)) break
+            if (before(submit, quote.at) || quote.feed !== 'iex') continue
+            if (intradayAgeNanos(submit, quote.at) > millisecondsAsNanos(1_000)) break
+            const arrival = quoteArrival(quote)
+            if (arrival === null || before(submit, arrival)) continue
+            const price = oppositePrice(order, quote)
+            if (price === null || !pastLimit(order, price)) return false
+            latest = quote.at
+          }
+          return latest !== undefined
+        })
+      const postSubmitSkipReason: EntrySkipReason | undefined =
+        filled === 0n && orders.length > 0
+          ? collarMissed
+            ? EntrySkipReason.CollarMiss
+            : orders.some((order) => order.status === OrderStatus.Expired)
               ? EntrySkipReason.WindowExpiry
-              : entry.intentTerminalOutcome === TerminalOutcome.Rejected
+              : orders.some((order) => order.status === OrderStatus.Rejected)
                 ? EntrySkipReason.BrokerRejected
-                : entry.intentTerminalOutcome === TerminalOutcome.Canceled
+                : orders.some((order) => order.status === OrderStatus.Canceled)
                   ? EntrySkipReason.OrderCanceled
-                  : entry.intentTerminalOutcome === TerminalOutcome.Blocked
-                    ? EntrySkipReason.OtherUnfunded
-                    : undefined
-            : undefined
-        const entrySkipReason = postSubmitSkipReason ?? preSubmitIntentSkipReason
-        const firstOrder = orders[0]
-        const firstFill = matched[0]
-        const protectiveAckTimes = (protectiveOrdersByEntry.get(entry.id) ?? [])
-          .map((order) => order.brokerAckAt ?? order.openedAt)
-          .toSorted((a, b) => compareIntradayInstants(a, b))
-        const earliestProtectionAckAt = protectiveAckTimes[0] ?? null
-        const submitStartedAt = firstOrder?.submitStartedAt ?? null
-        const explicitBrokerAckAt = firstOrder?.brokerAckAt ?? null
-        const ackOrOpenAt = firstOrder === undefined ? null : (explicitBrokerAckAt ?? firstOrder.openedAt)
-        const hasExplicitTiming =
-          entry.xenonTag !== undefined ||
-          entry.barCloseAt !== undefined ||
-          entry.decidedAt !== undefined ||
-          firstOrder?.submitStartedAt !== undefined ||
-          firstOrder?.brokerAckAt !== undefined
-        const latenciesMs: EntryLatenciesMs = {
-          barCloseToDecisionMs: latencyMs(entry.barCloseAt, entry.decidedAt),
-          decisionToSubmitMs: latencyMs(entry.decidedAt, submitStartedAt),
-          submitToAckMs: latencyMs(submitStartedAt, explicitBrokerAckAt),
-          ackToFirstFillMs: latencyMs(ackOrOpenAt, firstFill?.at ?? null),
-          fillToProtectionAckMs: latencyMs(firstFill?.at ?? null, earliestProtectionAckAt),
-          barCloseToFirstFillMs: latencyMs(entry.barCloseAt, firstFill?.at ?? null),
-        }
-        const hasAnyLatency = hasExplicitTiming && Object.values(latenciesMs).some((value) => value !== null)
-        const includeSkipReason =
-          entry.xenonTag !== undefined || (session.skippedEntries?.length ?? 0) > 0 || entrySkipReason !== undefined
-        const displaySlip = (reference: (fill: Fill) => string | null) => {
-          const result = slippage(matched, reference)
-          return result === null ? null : round(result)
-        }
-        return {
-          ...entry,
-          orderIds: orders.map(({ id }) => id).sort(),
-          filledQuantityAtoms: filled.toString(),
-          fullyFilled: filled === BigInt(entry.quantityAtoms),
-          collarMissed,
-          versusSignalBps: displaySlip(() => entry.signalMicros),
-          versusReferenceBps: displaySlip(() => entry.referenceMicros),
-          versusLimitBps: displaySlip((fill) => boundOrder(fill)?.limitMicros ?? null),
-          ...(includeSkipReason && entrySkipReason !== undefined ? { skipReason: entrySkipReason } : {}),
-          // Keep signed risk time separate from elapsed latencies. Broker open and fill times cannot substitute for submit.
-          ...(riskExpiresAt !== undefined && submitStartedAt !== null
-            ? { riskRemainingAtSubmitStartMs: Number(intradayAgeNanos(riskExpiresAt, submitStartedAt)) / 1_000_000 }
-            : {}),
-          ...(hasAnyLatency ? { latenciesMs } : {}),
-        }
-      },
-    )
+                  : undefined
+          : undefined
+      const preSubmitIntentSkipReason: EntrySkipReason | undefined =
+        filled === 0n && orders.length === 0 && entry.intentTerminalOutcome != null
+          ? entry.intentTerminalOutcome === TerminalOutcome.Expired
+            ? EntrySkipReason.WindowExpiry
+            : entry.intentTerminalOutcome === TerminalOutcome.Rejected
+              ? EntrySkipReason.BrokerRejected
+              : entry.intentTerminalOutcome === TerminalOutcome.Canceled
+                ? EntrySkipReason.OrderCanceled
+                : entry.intentTerminalOutcome === TerminalOutcome.Blocked
+                  ? EntrySkipReason.OtherUnfunded
+                  : undefined
+          : undefined
+      const entrySkipReason = postSubmitSkipReason ?? preSubmitIntentSkipReason
+      const firstOrder = orders[0]
+      const firstFill = matched[0]
+      const protectiveAckTimes = (protectiveOrdersByEntry.get(entry.id) ?? [])
+        .map((order) => order.brokerAckAt ?? order.openedAt)
+        .toSorted((a, b) => compareIntradayInstants(a, b))
+      const earliestProtectionAckAt = protectiveAckTimes[0] ?? null
+      const submitStartedAt = firstOrder?.submitStartedAt ?? null
+      const explicitBrokerAckAt = firstOrder?.brokerAckAt ?? null
+      const ackOrOpenAt = firstOrder === undefined ? null : (explicitBrokerAckAt ?? firstOrder.openedAt)
+      const hasExplicitTiming =
+        entry.xenonTag !== undefined ||
+        entry.barCloseAt !== undefined ||
+        entry.decidedAt !== undefined ||
+        firstOrder?.submitStartedAt !== undefined ||
+        firstOrder?.brokerAckAt !== undefined
+      const latenciesMs: EntryLatenciesMs = {
+        barCloseToDecisionMs: latencyMs(entry.barCloseAt, entry.decidedAt),
+        decisionToSubmitMs: latencyMs(entry.decidedAt, submitStartedAt),
+        submitToAckMs: latencyMs(submitStartedAt, explicitBrokerAckAt),
+        ackToFirstFillMs: latencyMs(ackOrOpenAt, firstFill?.at ?? null),
+        fillToProtectionAckMs: latencyMs(firstFill?.at ?? null, earliestProtectionAckAt),
+        barCloseToFirstFillMs: latencyMs(entry.barCloseAt, firstFill?.at ?? null),
+      }
+      const hasAnyLatency = hasExplicitTiming && Object.values(latenciesMs).some((value) => value !== null)
+      const includeSkipReason =
+        entry.xenonTag !== undefined || (session.skippedEntries?.length ?? 0) > 0 || entrySkipReason !== undefined
+      const displaySlip = (reference: (fill: Fill) => string | null) => {
+        const result = slippage(matched, reference)
+        return result === null ? null : round(result)
+      }
+      return {
+        ...entry,
+        orderIds: orders.map(({ id }) => id).sort(),
+        filledQuantityAtoms: filled.toString(),
+        fullyFilled: filled === BigInt(entry.quantityAtoms),
+        collarMissed,
+        versusSignalBps: displaySlip(() => entry.signalMicros),
+        versusReferenceBps: displaySlip(() => entry.referenceMicros),
+        versusLimitBps: displaySlip((fill) => boundOrder(fill)?.limitMicros ?? null),
+        ...(includeSkipReason && entrySkipReason !== undefined ? { skipReason: entrySkipReason } : {}),
+        // Keep signed risk time separate from elapsed latencies. Broker open and fill times cannot substitute for submit.
+        ...(riskExpiresAt !== undefined && submitStartedAt !== null
+          ? { riskRemainingAtSubmitStartMs: Number(intradayAgeNanos(riskExpiresAt, submitStartedAt)) / 1_000_000 }
+          : {}),
+        ...(hasAnyLatency ? { latenciesMs } : {}),
+      }
+    })
 
   const stopReports = session.orders
     .filter((order) => order.type === OrderType.StopLimit && order.protective)
@@ -555,39 +556,39 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
     ({ openedAt }) => session.calendar !== null && atOrBefore(session.calendar.closeAt, openedAt),
   )
   const postCloseFills = fills.filter(({ at }) => session.calendar !== null && atOrBefore(session.calendar.closeAt, at))
-  const sleevesByFill = new Map<string, Entry['sleeve']>()
-  const tagsByFill = new Map<string, XenonEntryTag>()
-  const openSleeves = new Map<string, Entry['sleeve']>()
-  const openTags = new Map<string, XenonEntryTag>()
-  const closeSleeves = new Map<string, Entry['sleeve']>()
-  const closeTags = new Map<string, XenonEntryTag>()
+  const ownerByFill = new Map<string, Entry>()
+  const kindByEntry = new Map<string, FilledEntryKind>()
+  const openOwners = new Map<string, Entry>()
+  const closeOwners = new Map<string, Entry>()
   type OwnedTrade = { entryId: string; symbol: string; sleeve: Entry['sleeve']; xenonTag?: XenonEntryTag }
   const episodes: (OwnedTrade & { roundTripBps: number | null })[] = []
   const timedExitBreaches: (OwnedTrade & { dueAt: string; flatAt: string | null })[] = []
   for (const [symbol, rows] of symbolFills) {
     let inventory = openingQty.get(symbol) ?? 0n
     let owner: Entry | undefined
+    let lastClosedSide: Entry['side'] | undefined
     let entered: Fill[] = []
     let exited: Fill[] = []
     const finish = (open: boolean) => {
       const firstFill = entered[0]
       const lastExit = exited.at(-1)
       if (owner === undefined || firstFill === undefined) return
-      for (const fill of [...entered, ...exited]) {
-        sleevesByFill.set(fill.id, owner.sleeve)
-        if (owner.xenonTag !== undefined) tagsByFill.set(fill.id, owner.xenonTag)
-      }
-      if (open) {
-        openSleeves.set(symbol, owner.sleeve)
-        if (owner.xenonTag !== undefined) openTags.set(symbol, owner.xenonTag)
-      }
+      for (const fill of [...entered, ...exited]) ownerByFill.set(fill.id, owner)
+      kindByEntry.set(
+        owner.id,
+        lastClosedSide === undefined
+          ? 'FIRST_ENTRY'
+          : lastClosedSide === owner.side
+            ? 'SAME_SIDE_REENTRY'
+            : 'OPPOSITE_SIDE_REENTRY',
+      )
+      if (open) openOwners.set(symbol, owner)
       if (
         session.calendar !== null &&
         before(firstFill.at, session.calendar.closeAt) &&
         (open || lastExit === undefined || atOrBefore(session.calendar.closeAt, lastExit.at))
       ) {
-        closeSleeves.set(symbol, owner.sleeve)
-        if (owner.xenonTag !== undefined) closeTags.set(symbol, owner.xenonTag)
+        closeOwners.set(symbol, owner)
       }
       if (owner.holdMinutes !== null) {
         const dueAt = new Date(Date.parse(firstFill.at) + owner.holdMinutes * 60_000).toISOString()
@@ -602,6 +603,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
           })
       }
       if (!open) {
+        lastClosedSide = owner.side
         closed?.({ entry: owner, entered, exited })
         const entryBps = slippage(entered, () => owner?.signalMicros ?? owner?.referenceMicros ?? null)
         const exitBps = slippage(exited, (fill) => {
@@ -622,16 +624,26 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       const change = delta(fill)
       const next = inventory + change
       if (session.calendar !== null && before(fill.at, session.calendar.closeAt)) atClose += change
-      const entry = entryFor(boundOrder(fill))
+      const order = boundOrder(fill)
+      const entry = entryFor(order)
       if (inventory === 0n) {
-        owner = entry
+        owner = entry !== undefined && !kindByEntry.has(entry.id) ? entry : undefined
         entered = [fill]
         exited = []
       } else if (inventory > 0n === change > 0n) {
-        if (entry !== owner || exited.length > 0) owner = undefined
+        if (entry !== owner) owner = undefined
         entered.push(fill)
       } else {
-        if ((next !== 0n && inventory > 0n !== next > 0n) || entry !== undefined) owner = undefined
+        // A delayed child or release from a prior flat-to-flat trade cannot own the current exit.
+        const parent = order?.parentId == null ? undefined : orderById.get(order.parentId)
+        if (
+          (next !== 0n && inventory > 0n !== next > 0n) ||
+          entry !== undefined ||
+          order === undefined ||
+          (order.entryId !== null && order.entryId !== owner?.id) ||
+          (order.parentId !== null && (parent?.entryId !== owner?.id || parent?.symbol !== symbol))
+        )
+          owner = undefined
         exited.push(fill)
       }
       inventory = next
@@ -670,8 +682,8 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
     const brokerQty = positionEvidence ? BigInt(broker?.quantityAtoms ?? '0') : null
     return {
       symbol,
-      sleeve: openSleeves.get(symbol) ?? 'UNATTRIBUTED',
-      regularCloseSleeve: closeSleeves.get(symbol) ?? 'UNATTRIBUTED',
+      sleeve: openOwners.get(symbol)?.sleeve ?? 'UNATTRIBUTED',
+      regularCloseSleeve: closeOwners.get(symbol)?.sleeve ?? 'UNATTRIBUTED',
       openingQuantity: quantityToDecimal(openingQty.get(symbol) ?? 0n),
       regularCloseQuantity: closeReached ? quantityToDecimal(closeQty.get(symbol) ?? 0n) : null,
       lastLedgerQuantity: quantityToDecimal(ending),
@@ -696,44 +708,54 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
   const closeWindowExpired = session.controller.filter((row) => row.closeWindowExpired).length
   const unresolvedOrders = session.orders.filter(working).length
   const unresolvedFills = fills.filter((fill) => boundOrder(fill) === undefined || fill.realizedMicros === null).length
-
+  const priorSessionCarry = positions.filter(({ openingQuantity }) => openingQuantity !== '0')
+  const isXenonSession =
+    entryReports.some((entry) => isXenonAuditSleeve(entry.sleeve)) ||
+    (session.strategyProtocolHashes?.some((hash) => xenonStrategyProtocols.includes(hash)) ?? false) ||
+    (session.jevEvaluations?.length ?? 0) > 0 ||
+    (session.skippedEntries?.some((skip) => isXenonAuditSleeve(skip.sleeve)) ?? false)
   const metrics = (symbol?: string, sleeve?: string, tag?: XenonEntryTag) => {
     const match = (s: string, e: string, t?: XenonEntryTag) =>
       (symbol === undefined || s === symbol) &&
       (sleeve === undefined || e === sleeve) &&
       (tag === undefined || t === tag)
-    const executions = fills.filter((fill) =>
-      match(fill.symbol, sleevesByFill.get(fill.id) ?? 'UNATTRIBUTED', tagsByFill.get(fill.id)),
-    )
+    const executions = fills.filter((fill) => {
+      const owner = ownerByFill.get(fill.id)
+      return match(fill.symbol, owner?.sleeve ?? 'UNATTRIBUTED', owner?.xenonTag)
+    })
     const entries = entryReports.filter((entry) => match(entry.symbol, entry.sleeve, entry.xenonTag))
     const stops = stopReports.filter((stop) => {
       const ownerEntry = entryById.get(orderById.get(stop.orderId)?.entryId ?? '')
       return match(stop.symbol, stop.sleeve, ownerEntry?.xenonTag)
     })
-    const exposure = positions.filter((row) => match(row.symbol, row.sleeve, openTags.get(row.symbol)))
+    const exposure = positions.filter((row) => match(row.symbol, row.sleeve, openOwners.get(row.symbol)?.xenonTag))
     const trades = episodes.filter((row) => match(row.symbol, row.sleeve, row.xenonTag))
-    const gross = add(executions.map((fill) => BigInt(fill.realizedMicros ?? '0')))
-    const directFees = add(executions.map((fill) => BigInt(fill.feeMicros)))
-    const sessionFees =
-      symbol === undefined && sleeve === undefined && tag === undefined ? BigInt(session.postedFeeDebitMicros) : 0n
-    const notional = tradedNotionalMicros(executions)
-    const complete = executions.every((fill) => fill.realizedMicros !== null) && session.missingFillEvents === 0
+    const { grossRealizedMicros, directFeesMicros, afterDirectFeesMicros, tradedNotionalMicros } = fillEconomics(
+      executions,
+      session.missingFillEvents,
+    )
+    const wholeSession = symbol === undefined && sleeve === undefined && tag === undefined
+    const sessionFees = wholeSession ? BigInt(session.postedFeeDebitMicros) : 0n
     const unrealized =
       exposure.some((row) => row.eodUnrealizedMicros === null) || !eodEvidence
         ? null
         : add(exposure.map((row) => BigInt(row.eodUnrealizedMicros ?? '0'))).toString()
     return {
       fills: executions.length,
-      realizedMicros: complete ? gross.toString() : null,
+      realizedMicros: grossRealizedMicros,
       eodUnrealizedMicros: unrealized,
-      directFeesMicros: directFees.toString(),
+      directFeesMicros,
       unallocatedPostedFeesMicros: sessionFees.toString(),
-      netRealizedMicros: complete ? (gross - directFees - sessionFees).toString() : null,
-      tradedNotionalMicros: notional.toString(),
+      ...(isXenonSession ? { afterDirectFeesMicros } : {}),
+      netRealizedMicros:
+        afterDirectFeesMicros !== null && (!isXenonSession || wholeSession)
+          ? (BigInt(afterDirectFeesMicros) - sessionFees).toString()
+          : null,
+      tradedNotionalMicros,
       annualizedTurnoverContribution:
         session.openingEquityMicros === null
           ? null
-          : round((252 * Number(notional)) / Number(session.openingEquityMicros)),
+          : round((252 * Number(tradedNotionalMicros)) / Number(session.openingEquityMicros)),
       entries: entries.length,
       entryFillRate: ratio(
         entries.filter(({ filledQuantityAtoms }) => filledQuantityAtoms !== '0').length,
@@ -761,14 +783,41 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
         match(row.symbol, row.sleeve, entryById.get(row.entryId)?.xenonTag),
       ).length,
       regularCloseBreaches: regularCloseBreaches.filter((row) =>
-        match(row.symbol, row.regularCloseSleeve, closeTags.get(row.symbol)),
+        match(row.symbol, row.regularCloseSleeve, closeOwners.get(row.symbol)?.xenonTag),
       ).length,
-      nonFlatEodPositions: eodNonFlat.filter((row) => match(row.symbol, row.sleeve, openTags.get(row.symbol))).length,
+      nonFlatEodPositions: eodNonFlat.filter((row) =>
+        match(row.symbol, row.sleeve, openOwners.get(row.symbol)?.xenonTag),
+      ).length,
       roundTrip: distribution(trades.flatMap(({ roundTripBps }) => (roundTripBps === null ? [] : [roundTripBps]))),
       unmeasuredRoundTrips: trades.filter(({ roundTripBps }) => roundTripBps === null).length,
     }
   }
   const all = metrics()
+  const feeInputs = fills.map((fill) => ({
+    symbol: fill.symbol,
+    side: (fill.side === OrderSide.Buy ? 'buy' : 'sell') as 'buy' | 'sell',
+    quantityAtoms: BigInt(fill.quantityAtoms),
+    notionalMicros: usdMicros(fillNotional(fill)),
+  }))
+  const modeledSessionFees = calculateSessionFees(
+    feeInputs,
+    intradayExecutionModel,
+    1_000_000n,
+    cryptoMaximumTakerFeeBps,
+    session.date,
+  )
+  const modeledFeeMicros = Result.isSuccess(modeledSessionFees) ? modeledSessionFees.success.totalMicros : null
+  const modeledSessionDateFeesMicros = modeledFeeMicros?.toString() ?? null
+  const hasPostedFees = BigInt(all.directFeesMicros) !== 0n || BigInt(session.postedFeeDebitMicros) !== 0n
+  const feeSettlementStatus: FeeSettlementStatus =
+    session.pendingFees > 0
+      ? 'PENDING'
+      : !eodEvidence || reconciliation?.exact !== true
+        ? 'UNSETTLED_EOD'
+        : hasPostedFees
+          ? 'SETTLED_POSTED_FEES'
+          : unpostedFeeStatus(fills.length, modeledSessionDateFeesMicros)
+  const verifiedFees = feesSettled(feeSettlementStatus)
   const inB0 = ({ sleeve, symbol }: { sleeve: string; symbol: string }) =>
     sleeve === IntradayAlphaPhase.NoiseAreaTrend &&
     intradayAlphaNoiseAreaSymbols.some((candidate) => candidate === symbol)
@@ -817,7 +866,6 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
     ...(brokerInventoryMismatch || reconciliation?.exact === false ? ['RECONCILIATION_DISCREPANCY'] : []),
     ...(closeReached && unresolvedOrders > 0 ? ['WORKING_ORDERS_AT_CUT'] : []),
   ]
-  const priorSessionCarry = positions.filter(({ openingQuantity }) => openingQuantity !== '0')
   const incomplete =
     !eodEvidence ||
     !reconciliation.exact ||
@@ -828,12 +876,12 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
     unresolvedFills > 0 ||
     session.unverifiedDecisions > 0 ||
     session.missingFillEvents > 0 ||
-    fills.some(({ id }) => !sleevesByFill.has(id)) ||
+    ownerByFill.size !== fills.length ||
     priorSessionCarry.length > 0
   const { coveredFills, traded, adverse } = benchmarkFills(fills, (fill) => {
     const order = boundOrder(fill)
     if (order === undefined || order.parentId !== null || order.protective) return null
-    return order.entryId === null ? order.exitReferenceMicros : (entryFor(order)?.referenceMicros ?? null)
+    return entryFor(order)?.referenceMicros ?? order.exitReferenceMicros
   })
   const referenceSlippage = coveredFills === 0 ? null : usdMicros(adverse)
   const settledFlat =
@@ -845,15 +893,10 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
     unresolvedFills === 0 &&
     unresolvedOrders === 0 &&
     session.unverifiedDecisions === 0 &&
-    session.pendingFees === 0
+    verifiedFees
   const settledNet = settledFlat && all.netRealizedMicros !== null ? BigInt(all.netRealizedMicros) : null
   const losses = all.netRealizedMicros !== null && BigInt(all.netRealizedMicros) < 0n
-  const observedTags = [
-    ...new Set([
-      ...entryReports.flatMap(({ xenonTag }) => (xenonTag === undefined ? [] : [xenonTag])),
-      ...tagsByFill.values(),
-    ]),
-  ].sort()
+  const observedTags = [...new Set(entryReports.flatMap(({ xenonTag }) => xenonTag ?? []))].sort()
   const byTag = observedTags.map((tag) => ({ tag, ...metrics(undefined, undefined, tag) }))
 
   const preSubmitLegs = (session.skippedEntries ?? []).map((skip) => ({
@@ -949,15 +992,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
   const hasExecutionLatency = Object.values(executionLatency).some((stage) => stage.samples > 0)
 
   const xenonPhaseForTag = (tag: XenonEntryTag): 'openingBasket' | 'morningOverlay' | 'rolling' =>
-    tag === 'F3_W1B_ETF'
-      ? 'morningOverlay'
-      : tag === 'P2_MID_SEMI' || tag === 'P2_MID_ETF'
-        ? 'rolling'
-        : 'openingBasket'
-  const isXenonSession =
-    byTag.length > 0 ||
-    (session.jevEvaluations?.length ?? 0) > 0 ||
-    (session.skippedEntries?.some((skip) => skip.sleeve === 'JEV_V58' || skip.sleeve === 'JEV_V59') ?? false)
+    basketFamily[tag] === 'F3_W1B' ? 'morningOverlay' : basketFamily[tag] === 'P2_MID' ? 'rolling' : 'openingBasket'
   const buildXenonAttribution = () => {
     const phaseEntries = {
       openingBasket: [] as (typeof entryReports)[number][],
@@ -973,7 +1008,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       if (entry.xenonTag !== undefined) phaseEntries[xenonPhaseForTag(entry.xenonTag)].push(entry)
     }
     for (const fill of fills) {
-      const tag = tagsByFill.get(fill.id)
+      const tag = ownerByFill.get(fill.id)?.xenonTag
       if (tag !== undefined) phaseFills[xenonPhaseForTag(tag)].push(fill)
     }
     const summarizePhase = (phaseKey: keyof typeof phaseEntries) => {
@@ -990,10 +1025,6 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       const rejectedEntries = pEntries.filter(
         (e) => e.filledQuantityAtoms === '0' && 'skipReason' in e && e.skipReason === EntrySkipReason.BrokerRejected,
       ).length
-      const complete = pFills.every((f) => f.realizedMicros !== null) && session.missingFillEvents === 0
-      const gross = add(pFills.map((f) => BigInt(f.realizedMicros ?? '0')))
-      const directFees = add(pFills.map((f) => BigInt(f.feeMicros)))
-      const notional = tradedNotionalMicros(pFills)
       return {
         entries: pEntries.length,
         uniqueSignals,
@@ -1001,10 +1032,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
         canceledZeroFillEntries,
         expiredZeroFillEntries,
         rejectedEntries,
-        fills: pFills.length,
-        grossRealizedMicros: complete ? gross.toString() : null,
-        directFeesMicros: directFees.toString(),
-        tradedNotionalMicros: notional.toString(),
+        ...fillEconomics(pFills, session.missingFillEvents),
       }
     }
     const openingFilled = phaseEntries.openingBasket.filter((e) => e.filledQuantityAtoms !== '0')
@@ -1048,19 +1076,6 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       netExcludingTopSymbolMicros: canComputeNetExTop ? (grossExTop - nonTopDirectFees).toString() : null,
     }
 
-    const feeInputs = fills.map((fill) => ({
-      symbol: fill.symbol,
-      side: (fill.side === OrderSide.Buy ? 'buy' : 'sell') as 'buy' | 'sell',
-      quantityAtoms: BigInt(fill.quantityAtoms),
-      notionalMicros: usdMicros(fillNotional(fill)),
-    }))
-    const modeledSessionFees = calculateSessionFees(
-      feeInputs,
-      intradayExecutionModel,
-      1_000_000n,
-      cryptoMaximumTakerFeeBps,
-      session.date,
-    )
     const modeled2027Fees = calculateSessionFees(
       feeInputs,
       intradayExecutionModel,
@@ -1068,24 +1083,14 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       cryptoMaximumTakerFeeBps,
       '2027-01-04',
     )
-    const feeSettlementStatus =
-      session.pendingFees > 0
-        ? ('PENDING' as const)
-        : !eodEvidence || reconciliation?.exact !== true
-          ? ('UNSETTLED_EOD' as const)
-          : session.postedFeeDebitMicros !== '0'
-            ? ('SETTLED_POSTED_FEES' as const)
-            : ('SETTLED_NO_POSTED_FEES' as const)
     const modeled2027Micros = Result.isSuccess(modeled2027Fees) ? modeled2027Fees.success.totalMicros : null
     const fees = {
       directFeesMicros: all.directFeesMicros,
       unallocatedPostedFeesMicros: session.postedFeeDebitMicros,
       pendingFees: session.pendingFees,
-      subScopeNetExcludesUnallocatedFees: session.postedFeeDebitMicros !== '0' || session.pendingFees > 0,
+      subScopeNetExcludesUnallocatedFees: session.postedFeeDebitMicros !== '0' || !verifiedFees,
       feeSettlementStatus,
-      modeledSessionDateFeesMicros: Result.isSuccess(modeledSessionFees)
-        ? modeledSessionFees.success.totalMicros.toString()
-        : null,
+      modeledSessionDateFeesMicros,
       modeledResumedTaf2027FeesMicros: modeled2027Micros?.toString() ?? null,
       grossMinusModeled2027FeesMicros:
         all.realizedMicros !== null && modeled2027Micros !== null
@@ -1094,14 +1099,21 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
     }
 
     const rawJevEvals = session.jevEvaluations ?? []
+    const uniqueMap = new Map<string, (typeof rawJevEvals)[number]>()
+    for (const row of rawJevEvals) {
+      const key = [
+        row.symbol,
+        row.xenonTag,
+        row.barCloseAt ?? row.decidedAt,
+        row.requestHash ?? '',
+        row.admissionMode,
+        policyKey(row.xenonPolicy),
+      ].join('|')
+      if (!uniqueMap.has(key)) uniqueMap.set(key, row)
+    }
+    const uniqueRows = [...uniqueMap.values()]
     const buildJevFilter = () => {
-      if (rawJevEvals.length === 0) return null
-      const uniqueMap = new Map<string, (typeof rawJevEvals)[number]>()
-      for (const row of rawJevEvals) {
-        const key = `${row.symbol}|${row.xenonTag}|${row.barCloseAt ?? row.decidedAt}|${row.requestHash ?? ''}`
-        if (!uniqueMap.has(key)) uniqueMap.set(key, row)
-      }
-      const uniqueRows = [...uniqueMap.values()]
+      if (uniqueRows.length === 0) return null
       const byDecisionStatus = { PLANNED: 0, BLOCKED: 0, NO_TRADE: 0 }
       const byPhase = { openingBasket: 0, morningOverlay: 0, rolling: 0 }
       const modes = new Set<'VETO_ONLY' | 'CONVICTION'>()
@@ -1127,8 +1139,8 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
           const r = row.activeReason ?? 'UNKNOWN'
           activeRejectionsByReason.set(r, (activeRejectionsByReason.get(r) ?? 0) + 1)
         }
-        if (row.convictionAdmitted) counterfactualConvictionAdmitted += 1
-        else {
+        if (row.admissionMode === 'VETO_ONLY' && row.convictionAdmitted) counterfactualConvictionAdmitted += 1
+        else if (row.admissionMode === 'VETO_ONLY') {
           counterfactualConvictionRejected += 1
           const r = row.convictionReason ?? 'UNKNOWN'
           counterfactualConvictionRejectionsByReason.set(
@@ -1211,6 +1223,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
     }
 
     return {
+      ...xenonTrading(entryReports, fills, ownerByFill, kindByEntry, uniqueRows, session.missingFillEvents),
       byPhase: {
         openingBasket: { ...summarizePhase('openingBasket'), unhedgedOpeningLegs },
         morningOverlay: summarizePhase('morningOverlay'),
@@ -1231,6 +1244,24 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
   }
   const xenonAttribution = isXenonSession ? buildXenonAttribution() : undefined
 
+  const evidence = {
+    openingEquityMicros: session.openingEquityMicros,
+    ...(session.lastCashFeePostedAt === undefined ? {} : { lastCashFeePostedAt: session.lastCashFeePostedAt }),
+    pendingFees: session.pendingFees,
+    feeSettlementStatus,
+    modeledSessionDateFeesMicros,
+    missingFillEvents: session.missingFillEvents,
+    unresolvedFills,
+    unverifiedDecisions: session.unverifiedDecisions,
+    unresolvedOrders,
+    eodEvidence,
+    positionEvidence,
+    brokerPositionCount: positionEvidence ? brokerPositions.size : null,
+    reconciliationAt: reconciliation?.at ?? null,
+    positionsAt: reconciliation?.positionsAt ?? null,
+    reconciliationExact: reconciliation?.exact ?? null,
+  }
+
   return {
     date: session.date,
     asOf: session.asOf,
@@ -1241,7 +1272,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
     verdict:
       alerts.length > 0 || losses || slippageGate.promotion === 'FAIL'
         ? 'FAIL'
-        : incomplete || session.pendingFees > 0 || slippageGate.promotion !== 'PASS' || all.netRealizedMicros === '0'
+        : incomplete || !verifiedFees || slippageGate.promotion !== 'PASS' || all.netRealizedMicros === '0'
           ? 'INSUFFICIENT_EVIDENCE'
           : 'PASS',
     metrics: all,
@@ -1257,9 +1288,8 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
     bySleeve: [
       ...new Set([
         ...entryReports.map(({ sleeve }) => sleeve),
-        ...sleevesByFill.values(),
         ...stopReports.map(({ sleeve }) => sleeve),
-        ...(fills.some(({ id }) => !sleevesByFill.has(id)) ||
+        ...(ownerByFill.size !== fills.length ||
         positions.some(
           ({ openingQuantity, lastLedgerQuantity, sleeve }) =>
             sleeve === 'UNATTRIBUTED' && (openingQuantity !== '0' || lastLedgerQuantity !== '0'),
@@ -1299,20 +1329,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
     eodNonFlat,
     postCloseOrderIds: postCloseOrders.map(({ id }) => id).sort(),
     postCloseFillIds: postCloseFills.map(({ id }) => id),
-    evidence: {
-      openingEquityMicros: session.openingEquityMicros,
-      pendingFees: session.pendingFees,
-      missingFillEvents: session.missingFillEvents,
-      unresolvedFills,
-      unverifiedDecisions: session.unverifiedDecisions,
-      unresolvedOrders,
-      eodEvidence,
-      positionEvidence,
-      brokerPositionCount: positionEvidence ? brokerPositions.size : null,
-      reconciliationAt: reconciliation?.at ?? null,
-      positionsAt: reconciliation?.positionsAt ?? null,
-      reconciliationExact: reconciliation?.exact ?? null,
-    },
+    evidence,
     positions,
     entries: entryReports,
     protectiveStops: stopReports,

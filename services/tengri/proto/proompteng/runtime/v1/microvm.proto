@@ -9,7 +9,6 @@ service MicroVMControlPlane {
   rpc ListAgents(ListAgentsRequest) returns (ListAgentsResponse);
   rpc GetAgent(GetAgentRequest) returns (Agent);
   rpc WatchAgent(WatchAgentRequest) returns (stream Agent);
-  rpc UpdatePowerSettings(UpdatePowerSettingsRequest) returns (Agent);
 
   rpc StatFile(StatFileRequest) returns (FileEntry);
   rpc ListFiles(ListFilesRequest) returns (ListFilesResponse);
@@ -73,7 +72,7 @@ message CodexHistoryPage {
 }
 message GetAppPublicationsRequest {
   string agent_id = 1;
-  // Omit the preview and saved queries to manage publications while asleep.
+  // Omit both queries to manage published apps without a running preview.
   string registration_id = 2;
   uint32 port = 3;
   SavedAppQuery saved = 4;
@@ -155,7 +154,8 @@ enum AgentPhase {
   AGENT_PHASE_PENDING = 1;
   AGENT_PHASE_BOOTING = 2;
   AGENT_PHASE_READY = 3;
-  AGENT_PHASE_SLEEPING = 4;
+  // Retained guest awaiting an authorized start, access restoration or deletion.
+  AGENT_PHASE_STOPPED = 4;
   AGENT_PHASE_FAILED = 5;
   AGENT_PHASE_TERMINATING = 6;
 }
@@ -181,15 +181,13 @@ message Agent {
   string created_at = 10;
   string ready_at = 11;
   string last_activity_at = 12;
-  string idle_deadline = 13;
   repeated AgentCondition conditions = 15;
-  optional uint32 idle_timeout_minutes = 17;
   // Immutable MicroVM metadata UID, used by every Ofz workspace policy.
   string uid = 18;
   string runtime_epoch = 19;
   // Ofz policy version whose runtime intent the controller has actually reconciled.
   uint64 policy_version = 20;
-  // Only returned by GetAgent. No guest call, activity touch or wake.
+  // Only returned by GetAgent. No guest call or lifecycle change.
   WorkspaceVersions versions = 21;
 }
 
@@ -200,11 +198,8 @@ message WorkspaceVersions {
   // The controller observed a ready guest for this generation, slot and epoch.
   bool guest_ready = 4;
   bool active_run_pin = 5;
-}
-
-message UpdatePowerSettingsRequest {
-  string id = 1;
-  optional uint32 idle_timeout_minutes = 2;
+  // Scoped to this workspace. Does not attest to the volume's contents.
+  string home_binding_sha256 = 6;
 }
 
 message CreateAgentRequest { string display_name = 1; string reservation_id = 2; }

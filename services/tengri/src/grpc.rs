@@ -21,13 +21,13 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use crate::{
-    activity::{ActivityTracker, effective_idle_deadline, last_activity_at},
+    activity::{ActivityTracker, last_activity_at},
     auth::{Authenticator, Principal, deterministic_agent_id},
     authz::WorkspaceAccess,
     authz::WorkspaceAuthorization,
     crd::{
-        MicroVM, MicroVMArchitecture, MicroVMDesiredState, MicroVMPhase, MicroVMPowerSettings,
-        MicroVMResources, MicroVMSpec,
+        MicroVM, MicroVMArchitecture, MicroVMDesiredState, MicroVMPhase, MicroVMResources,
+        MicroVMSpec,
     },
     gateway::PreviewOrigin,
     guest::{
@@ -60,8 +60,8 @@ use proto::{
     ResolveCodexApprovalRequest, ResumeCodexThreadRequest, RevokePreviewSessionRequest,
     SearchFilesRequest, SearchFilesResponse, SendCodexInputRequest, SetCodexThreadArchivedRequest,
     StartCodexLoginRequest, StatFileRequest, SteerCodexInputRequest, TerminalSession,
-    TerminalTicket, TerminateTerminalRequest, UpdatePowerSettingsRequest, WatchAgentRequest,
-    WatchCodexEventsRequest, WatchFilesRequest, WriteFileRequest, WriteFileResponse,
+    TerminalTicket, TerminateTerminalRequest, WatchAgentRequest, WatchCodexEventsRequest,
+    WatchFilesRequest, WriteFileRequest, WriteFileResponse,
     micro_vm_control_plane_server::MicroVmControlPlane,
 };
 
@@ -238,9 +238,7 @@ impl ControlPlane {
     ) -> Result<GuestClient, Status> {
         if agent.spec.desired_state != MicroVMDesiredState::Running || !agent_ready_for_guest(agent)
         {
-            return Err(Status::failed_precondition(
-                "workspace is sleeping or unavailable; resume it explicitly",
-            ));
+            return Err(Status::failed_precondition("workspace is not ready yet"));
         }
         let guest = self
             .guests
@@ -338,9 +336,7 @@ impl MicroVmControlPlane for ControlPlane {
                     image: self.default_image.to_string(),
                     architecture: self.architecture,
                     resources: MicroVMResources::default(),
-                    power: Default::default(),
                     created_at: now.to_rfc3339(),
-                    idle_deadline: now.to_rfc3339(),
                     slot: None,
                 },
             );
@@ -459,56 +455,6 @@ impl MicroVmControlPlane for ControlPlane {
             }
         };
         Ok(Response::new(access.guard_stream(stream)))
-    }
-
-    async fn update_power_settings(
-        &self,
-        request: Request<UpdatePowerSettingsRequest>,
-    ) -> Result<Response<Agent>, Status> {
-        let principal = self.authorize(&request, "UpdatePowerSettings").await?;
-        let request = request.into_inner();
-        let power = power_settings_from_request(&request)?;
-        for _ in 0..3 {
-            let authorized = self.authorized_agent(&principal, &request.id).await?;
-            let api: Api<MicroVM> = Api::namespaced(self.client.clone(), &self.namespace);
-            let agent = api.get(&request.id).await.map_err(map_kube_error)?;
-            if agent.uid() != authorized.uid()
-                || agent.spec.owner_hash != authorized.spec.owner_hash
-                || agent.spec.runtime_epoch != authorized.spec.runtime_epoch
-            {
-                return Err(Status::permission_denied("authorized workspace changed"));
-            }
-            if agent.spec.desired_state == MicroVMDesiredState::Running
-                && crate::activity::has_idle_sleep_claim(&agent)
-            {
-                return Err(Status::failed_precondition(
-                    "automatic sleep already committed",
-                ));
-            }
-            let now = Utc::now();
-            let patch = json!({
-                "metadata": {
-                    "uid": agent.uid(),
-                    "resourceVersion": agent.resource_version(),
-                    "annotations": {crate::activity::LAST_ACTIVITY_ANNOTATION: now.to_rfc3339()},
-                },
-                "spec": {
-                    "power": power,
-                    "idleDeadline": (now + chrono::Duration::minutes(i64::from(power.idle_timeout_minutes))).to_rfc3339(),
-                },
-            });
-            match api
-                .patch(&request.id, &PatchParams::default(), &Patch::Merge(patch))
-                .await
-            {
-                Ok(updated) => return Ok(Response::new(agent_from_microvm(&updated))),
-                Err(error) if is_conflict(&error) => continue,
-                Err(error) => return Err(map_kube_error(error)),
-            }
-        }
-        Err(Status::aborted(
-            "agent settings changed concurrently; retry the request",
-        ))
     }
 
     async fn stat_file(
@@ -1625,7 +1571,21 @@ fn workspace_versions(
         } else {
             String::new()
         };
+    // The binding is stable across a retained-home cold boot, but cannot be
+    // correlated across workspaces. Do not include a PVC name or UID in the RPC.
+    let home_binding_sha256 = match (&agent.metadata.uid, &agent.spec.slot) {
+        (Some(uid), Some(slot)) if !uid.is_empty() && !slot.pvc_uid.is_empty() => {
+            let mut hash = Sha256::new();
+            hash.update(b"tengri-home-v1\0");
+            hash.update(uid.as_bytes());
+            hash.update([0]);
+            hash.update(slot.pvc_uid.as_bytes());
+            format!("{:x}", hash.finalize())
+        }
+        _ => String::new(),
+    };
     proto::WorkspaceVersions {
+        home_binding_sha256,
         controller_revision,
         assigned_guest_sha256: validate_digest_pinned_image(&agent.spec.image)
             .unwrap_or_default()
@@ -1673,8 +1633,6 @@ fn agent_from_microvm(microvm: &MicroVM) -> Agent {
             .unwrap_or_default(),
         last_activity_at: last_activity_at(microvm)
             .unwrap_or_else(|| microvm.spec.created_at.clone()),
-        idle_deadline: effective_idle_deadline(microvm).unwrap_or_default(),
-        idle_timeout_minutes: Some(microvm.spec.power.idle_timeout_minutes),
         conditions: status
             .map(|value| {
                 value
@@ -1691,22 +1649,6 @@ fn agent_from_microvm(microvm: &MicroVM) -> Agent {
             })
             .unwrap_or_default(),
     }
-}
-
-fn power_settings_from_request(
-    request: &UpdatePowerSettingsRequest,
-) -> Result<MicroVMPowerSettings, Status> {
-    let idle_timeout_minutes = request
-        .idle_timeout_minutes
-        .ok_or_else(|| Status::invalid_argument("idle timeout must be supplied"))?;
-    if idle_timeout_minutes > 1440 {
-        return Err(Status::invalid_argument(
-            "idle timeout must be between 0 and 1440 minutes",
-        ));
-    }
-    Ok(MicroVMPowerSettings {
-        idle_timeout_minutes,
-    })
 }
 
 fn agent_phase(microvm: &MicroVM) -> MicroVMPhase {
@@ -2212,7 +2154,7 @@ fn phase_to_proto(phase: MicroVMPhase) -> AgentPhase {
         MicroVMPhase::Pending => AgentPhase::Pending,
         MicroVMPhase::Booting => AgentPhase::Booting,
         MicroVMPhase::Ready => AgentPhase::Ready,
-        MicroVMPhase::Sleeping => AgentPhase::Sleeping,
+        MicroVMPhase::Sleeping => AgentPhase::Stopped,
         MicroVMPhase::Failed => AgentPhase::Failed,
         MicroVMPhase::Terminating => AgentPhase::Terminating,
     }
@@ -2946,10 +2888,6 @@ fn map_kube_error(error: kube::Error) -> Status {
     Status::internal(error.to_string())
 }
 
-fn is_conflict(error: &kube::Error) -> bool {
-    matches!(error, kube::Error::Api(response) if response.code == 409)
-}
-
 fn kube_resource_is_absent(error: &kube::Error) -> bool {
     matches!(error, kube::Error::Api(response) if response.code == 404)
 }
@@ -3023,7 +2961,7 @@ fn map_guest_error(error: GuestError) -> Status {
         GuestError::MissingFileRevision
         | GuestError::InvalidFileRevision
         | GuestError::FileRevisionMismatch => Status::failed_precondition(
-            "This guest cannot safely confirm file revisions. Sleep and resume the agent, then reopen the file.",
+            "This workspace needs an update before you can save. Download your changes and contact your administrator.",
         ),
         GuestError::CodexHistoryTimeout => {
             Status::deadline_exceeded("Conversation history retrieval timed out")
@@ -3105,7 +3043,6 @@ pub(crate) mod tests {
     fn owner_hash(subject: &str) -> String {
         format!("{:x}", Sha256::digest(subject))
     }
-    use crate::crd::IDLE_MINUTES;
     use crate::crd::MicroVMStatus;
     use http::{Response as HttpResponse, StatusCode as HttpStatusCode};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
@@ -3260,7 +3197,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[ignore = "requires disposable shared TLS PostgreSQL from test-runtime.sh"]
-    async fn runtime_shared_state_capability_issuance_preserves_sleep_admission() {
+    async fn runtime_shared_state_capability_issuance_respects_runtime_transitions() {
         use crate::{
             activity::{
                 ACTIVE_RUN_ANNOTATION, CONTROL_ADMISSION_ANNOTATION, LAST_ACTIVITY_ANNOTATION,
@@ -3281,7 +3218,6 @@ pub(crate) mod tests {
         let mut agent = provisional_terminal_test_agent(Utc::now());
         agent.metadata.resource_version = Some("11".into());
         agent.spec.created_at = (Utc::now() - chrono::Duration::hours(3)).to_rfc3339();
-        agent.spec.idle_deadline = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
         agent.spec.slot = Some(crate::crd::MicroVMSlot {
             name: "slot-a".into(),
             pod_uid: "55555555-5555-4555-8555-555555555555".into(),
@@ -3480,9 +3416,9 @@ pub(crate) mod tests {
                 assert_eq!(count().await, initial_tickets + offset);
                 let current = current.lock().unwrap();
                 assert_eq!(
-                    crate::activity::idle_deadline_passed(&current, Utc::now()),
-                    terminal,
-                    "terminal reconnects preserve idle expiry; opening a preview records user activity"
+                    current.annotations().contains_key(LAST_ACTIVITY_ANNOTATION),
+                    !terminal,
+                    "only opening a preview records user activity"
                 );
                 assert!(
                     current
@@ -3713,233 +3649,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn power_settings_refresh_activity_changes_without_changing_authorized_workspace() {
-        for changed in ["activity", "uid", "owner", "epoch", "sleep"] {
-            let (service, mut handle) =
-                tower_test::mock::pair::<http::Request<KubeBody>, HttpResponse<KubeBody>>();
-            let barrier = Arc::new(tokio::sync::Barrier::new(2));
-            let mut control = test_control_plane(Client::new(service, "tengri"));
-            control.authorization = WorkspaceAuthorization::SynchronizedFixture(barrier.clone());
-            let mut agent = provisional_terminal_test_agent(Utc::now());
-            agent.metadata.resource_version = Some("7".into());
-            agent.spec.power.idle_timeout_minutes = 1;
-            agent.spec.idle_deadline = (Utc::now() + chrono::Duration::minutes(1)).to_rfc3339();
-            let principal = Principal::fixture(
-                &agent.spec.owner_hash,
-                &agent.uid().unwrap(),
-                crate::ofz::proto::Action::WorkspacePowerConfigure,
-            );
-            let request = crate::auth::signed_fixture_request(
-                UpdatePowerSettingsRequest {
-                    id: agent.name_any(),
-                    idle_timeout_minutes: Some(60),
-                },
-                &principal,
-                &format!("/{CONTROL_PLANE_SERVICE}/UpdatePowerSettings"),
-                control.request_audience(),
-            );
-            let task = tokio::spawn(async move { control.update_power_settings(request).await });
-            let (request, response) = handle.next_request().await.unwrap();
-            assert_eq!(request.method(), http::Method::GET);
-            response.send_response(
-                HttpResponse::builder()
-                    .header("content-type", "application/json")
-                    .body(KubeBody::from(serde_json::to_vec(&agent).unwrap()))
-                    .unwrap(),
-            );
-            agent.metadata.resource_version = Some("8".into());
-            agent.annotations_mut().insert(
-                crate::activity::LAST_ACTIVITY_ANNOTATION.into(),
-                Utc::now().to_rfc3339(),
-            );
-            match changed {
-                "uid" => agent.metadata.uid = Some(uuid::Uuid::new_v4().to_string()),
-                "owner" => agent.spec.owner_hash = owner_hash("github:another-owner"),
-                "epoch" => agent.spec.runtime_epoch = uuid::Uuid::new_v4().to_string(),
-                "sleep" => {
-                    let claim = format!("idle-sleep/{}", agent.spec.runtime_epoch);
-                    agent
-                        .annotations_mut()
-                        .insert(crate::activity::ACTIVE_RUN_ANNOTATION.into(), claim);
-                }
-                _ => {}
-            }
-            barrier.wait().await;
-            let (request, response) = handle.next_request().await.unwrap();
-            assert_eq!(request.method(), http::Method::GET);
-            response.send_response(
-                HttpResponse::builder()
-                    .header("content-type", "application/json")
-                    .body(KubeBody::from(serde_json::to_vec(&agent).unwrap()))
-                    .unwrap(),
-            );
-            if changed != "activity" {
-                assert_eq!(
-                    tokio::time::timeout(std::time::Duration::from_secs(2), task)
-                        .await
-                        .expect("a committed sleep must reject the power change before patching")
-                        .unwrap()
-                        .unwrap_err()
-                        .code(),
-                    if changed == "sleep" {
-                        tonic::Code::FailedPrecondition
-                    } else {
-                        tonic::Code::PermissionDenied
-                    }
-                );
-                continue;
-            }
-            let (request, response) = handle.next_request().await.unwrap();
-            assert_eq!(request.method(), http::Method::PATCH);
-            let patch: Value =
-                serde_json::from_slice(&request.into_body().collect_bytes().await.unwrap())
-                    .unwrap();
-            assert_eq!(patch["metadata"]["uid"], agent.uid().unwrap());
-            assert_eq!(patch["metadata"]["resourceVersion"], "8");
-            assert_eq!(patch["spec"]["power"]["idleTimeoutMinutes"], 60);
-            let deadline = patch["spec"]["idleDeadline"].as_str().unwrap();
-            assert!(
-                DateTime::parse_from_rfc3339(deadline).unwrap()
-                    > Utc::now() + chrono::Duration::minutes(59),
-                "increasing the timeout must replace the old one-minute deadline"
-            );
-            assert!(patch["spec"].get("desiredState").is_none());
-            agent.spec.power.idle_timeout_minutes = 60;
-            agent.spec.idle_deadline = deadline.into();
-            assert!(!crate::activity::idle_deadline_passed(
-                &agent,
-                Utc::now() + chrono::Duration::minutes(2)
-            ));
-            response.send_response(
-                HttpResponse::builder()
-                    .header("content-type", "application/json")
-                    .body(KubeBody::from(serde_json::to_vec(&agent).unwrap()))
-                    .unwrap(),
-            );
-            assert_eq!(
-                task.await
-                    .unwrap()
-                    .unwrap()
-                    .into_inner()
-                    .idle_timeout_minutes,
-                Some(60)
-            );
-        }
-    }
-
-    #[tokio::test]
-    #[ignore = "requires disposable shared TLS PostgreSQL from test-runtime.sh"]
-    async fn runtime_shared_state_power_settings_do_not_wake_and_obey_ofz() {
-        let database = Arc::new(
-            crate::control::Database::from_environment("tengri_controller")
-                .await
-                .unwrap(),
-        );
-        database.verify_schema().await.unwrap();
-        for allowed in [true, false] {
-            let (service, mut handle) =
-                tower_test::mock::pair::<http::Request<KubeBody>, HttpResponse<KubeBody>>();
-            let fixture = crate::authz::tests::OfzFixture::new().await;
-            fixture.mode.store(u8::from(!allowed), Ordering::SeqCst);
-            let mut control = test_control_plane(Client::new(service, "tengri"));
-            control.authorization = fixture.authorization;
-            control.auth = Authenticator::fixture("https://proompteng.ai".into());
-            let mut sleeping = provisional_terminal_test_agent(Utc::now());
-            sleeping.metadata.resource_version = Some("7".into());
-            sleeping.spec.desired_state = MicroVMDesiredState::Sleeping;
-            sleeping.status = Some(MicroVMStatus {
-                phase: MicroVMPhase::Sleeping,
-                ..Default::default()
-            });
-            let id = sleeping.name_any();
-            let principal = Principal::fixture(
-                &owner_hash("github:43"),
-                &sleeping.uid().unwrap(),
-                crate::ofz::proto::Action::WorkspacePowerConfigure,
-            );
-            let request = crate::auth::signed_fixture_request(
-                UpdatePowerSettingsRequest {
-                    id: id.clone(),
-                    idle_timeout_minutes: Some(0),
-                },
-                &principal,
-                &format!("/{CONTROL_PLANE_SERVICE}/UpdatePowerSettings"),
-                control.request_audience(),
-            );
-            let task = tokio::spawn(async move { control.update_power_settings(request).await });
-            let (request, response) = handle.next_request().await.unwrap();
-            assert_eq!(request.method(), http::Method::GET);
-            assert!(request.uri().path().ends_with(&id));
-            response.send_response(
-                HttpResponse::builder()
-                    .header("content-type", "application/json")
-                    .body(KubeBody::from(serde_json::to_vec(&sleeping).unwrap()))
-                    .unwrap(),
-            );
-            if !allowed {
-                assert_eq!(
-                    task.await.unwrap().unwrap_err().code(),
-                    tonic::Code::PermissionDenied
-                );
-                continue;
-            }
-            let (request, response) = handle.next_request().await.unwrap();
-            assert_eq!(request.method(), http::Method::GET);
-            response.send_response(
-                HttpResponse::builder()
-                    .header("content-type", "application/json")
-                    .body(KubeBody::from(serde_json::to_vec(&sleeping).unwrap()))
-                    .unwrap(),
-            );
-            let (request, response) = handle.next_request().await.unwrap();
-            assert_eq!(request.method(), http::Method::PATCH);
-            let patch: Value =
-                serde_json::from_slice(&request.into_body().collect_bytes().await.unwrap())
-                    .unwrap();
-            assert_eq!(patch["metadata"]["resourceVersion"], "7");
-            assert_eq!(patch["spec"]["power"]["idleTimeoutMinutes"], 0);
-            assert!(patch["spec"].get("desiredState").is_none());
-            sleeping.spec.power.idle_timeout_minutes = 0;
-            response.send_response(
-                HttpResponse::builder()
-                    .header("content-type", "application/json")
-                    .body(KubeBody::from(serde_json::to_vec(&sleeping).unwrap()))
-                    .unwrap(),
-            );
-            let saved = task.await.unwrap().unwrap().into_inner();
-            assert_eq!(saved.idle_timeout_minutes, Some(0));
-            assert_eq!(saved.phase, AgentPhase::Sleeping as i32);
-            assert!(saved.idle_deadline.is_empty());
-        }
-    }
-
-    #[test]
-    fn power_settings_bound_idle_time_and_allow_disabling_automatic_sleep() {
-        let mut request = UpdatePowerSettingsRequest {
-            id: "agent".to_owned(),
-            idle_timeout_minutes: Some(0),
-        };
-        assert_eq!(
-            power_settings_from_request(&request)
-                .unwrap()
-                .idle_timeout_minutes,
-            0
-        );
-        request.idle_timeout_minutes = Some(1440);
-        assert!(power_settings_from_request(&request).is_ok());
-        request.idle_timeout_minutes = Some(1441);
-        assert_eq!(
-            power_settings_from_request(&request).unwrap_err().code(),
-            tonic::Code::InvalidArgument
-        );
-        request.idle_timeout_minutes = None;
-        assert_eq!(
-            power_settings_from_request(&request).unwrap_err().code(),
-            tonic::Code::InvalidArgument
-        );
-    }
-
     #[test]
     fn oversized_history_is_a_permanent_limit_error() {
         let status = map_history_error(GuestError::ResponseTooLarge(64 << 20));
@@ -4009,7 +3718,7 @@ pub(crate) mod tests {
     fn missing_guest_file_revision_requires_a_safe_resume() {
         let status = map_guest_error(GuestError::MissingFileRevision);
         assert_eq!(status.code(), tonic::Code::FailedPrecondition);
-        assert!(status.message().contains("Sleep and resume"));
+        assert!(status.message().contains("Download your changes"));
     }
 
     #[test]
@@ -4175,6 +3884,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn home_binding_follows_the_retained_claim_across_pod_changes_only() {
+        let mut agent = provisional_terminal_test_agent(Utc::now());
+        let binding = |agent: &MicroVM| workspace_versions(agent, "", "").home_binding_sha256;
+        agent.spec.slot = None;
+        assert!(binding(&agent).is_empty());
+        agent.spec.slot = Some(crate::crd::MicroVMSlot {
+            name: "slot".into(),
+            pod_uid: "pod".into(),
+            pvc_name: "home".into(),
+            pvc_uid: "retained".into(),
+            epoch: 1,
+        });
+        let before = binding(&agent);
+        assert_eq!(before.len(), 64);
+        assert!(before.bytes().all(|b| b.is_ascii_hexdigit()));
+        agent.spec.slot.as_mut().unwrap().pod_uid = "successor".into();
+        agent.spec.runtime_epoch = "new epoch".into();
+        assert_eq!(binding(&agent), before);
+        agent.spec.slot.as_mut().unwrap().pvc_uid = "replacement".into();
+        assert_ne!(binding(&agent), before);
+        agent.spec.slot.as_mut().unwrap().pvc_uid.clear();
+        assert!(binding(&agent).is_empty());
+        agent.spec.slot.as_mut().unwrap().pvc_uid = "retained".into();
+        agent.metadata.uid = Some("different-workspace".into());
+        assert_ne!(binding(&agent), before);
+        agent.metadata.uid = None;
+        assert!(binding(&agent).is_empty());
+    }
+
+    #[test]
     fn workspace_versions_never_include_unvalidated_values() {
         let mut agent = provisional_terminal_test_agent(Utc::now());
         agent.spec.image = "internal.example:tag".to_owned();
@@ -4226,9 +3965,7 @@ pub(crate) mod tests {
                 image: format!("registry.example/nanoagent@sha256:{}", "b".repeat(64)),
                 architecture: MicroVMArchitecture::Amd64,
                 resources: MicroVMResources::default(),
-                power: Default::default(),
                 created_at: now.to_rfc3339(),
-                idle_deadline: (now + chrono::Duration::minutes(IDLE_MINUTES)).to_rfc3339(),
                 slot: None,
             },
         );
@@ -4258,9 +3995,7 @@ pub(crate) mod tests {
                 image: format!("registry.example/nanoagent@sha256:{}", "b".repeat(64)),
                 architecture: MicroVMArchitecture::Amd64,
                 resources: MicroVMResources::default(),
-                power: Default::default(),
                 created_at: now.to_rfc3339(),
-                idle_deadline: (now + chrono::Duration::minutes(IDLE_MINUTES)).to_rfc3339(),
                 slot: None,
             },
         );
@@ -4292,9 +4027,7 @@ pub(crate) mod tests {
                 image: format!("registry.example/nanoagent@sha256:{}", "b".repeat(64)),
                 architecture: MicroVMArchitecture::Amd64,
                 resources: MicroVMResources::default(),
-                power: Default::default(),
                 created_at: now.to_rfc3339(),
-                idle_deadline: (now + chrono::Duration::minutes(IDLE_MINUTES)).to_rfc3339(),
                 slot: None,
             },
         );
@@ -4313,7 +4046,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn agent_projection_reports_the_activity_extended_idle_deadline() {
+    fn agent_projection_preserves_recent_activity() {
         let now = Utc::now();
         let mut agent = MicroVM::new(
             "agent-active",
@@ -4327,9 +4060,7 @@ pub(crate) mod tests {
                 image: format!("registry.example/nanoagent@sha256:{}", "b".repeat(64)),
                 architecture: MicroVMArchitecture::Amd64,
                 resources: MicroVMResources::default(),
-                power: Default::default(),
                 created_at: (now - chrono::Duration::hours(1)).to_rfc3339(),
-                idle_deadline: now.to_rfc3339(),
                 slot: None,
             },
         );
@@ -4341,23 +4072,10 @@ pub(crate) mod tests {
 
         let projected = agent_from_microvm(&agent);
         assert_eq!(projected.last_activity_at, activity_at.to_rfc3339());
-        assert_eq!(
-            projected.idle_deadline,
-            (activity_at + chrono::Duration::minutes(IDLE_MINUTES)).to_rfc3339(),
-        );
-
-        agent.annotations_mut().insert(
-            crate::activity::ACTIVE_RUN_ANNOTATION.to_owned(),
-            r#"["11111111-1111-4111-8111-111111111111"]"#.to_owned(),
-        );
-        assert!(
-            agent_from_microvm(&agent).idle_deadline.is_empty(),
-            "pinned active run must not project an expiring idle countdown"
-        );
     }
 
     #[test]
-    fn lifecycle_conflicts_are_retried_instead_of_reported_as_existing_agents() {
+    fn maps_conflicts_and_invalid_resources_to_distinct_status_codes() {
         let conflict = kube::Error::Api(
             kube::core::Status {
                 code: 409,
@@ -4383,9 +4101,12 @@ pub(crate) mod tests {
             .boxed(),
         );
 
-        assert!(is_conflict(&conflict));
-        assert!(is_conflict(&already_exists));
-        assert!(!is_conflict(&invalid));
+        assert_eq!(map_kube_error(conflict).code(), tonic::Code::AlreadyExists);
+        assert_eq!(
+            map_kube_error(already_exists).code(),
+            tonic::Code::AlreadyExists
+        );
+        assert_eq!(map_kube_error(invalid).code(), tonic::Code::InvalidArgument);
     }
 
     #[test]
@@ -4962,9 +4683,7 @@ pub(crate) mod tests {
                 image: format!("registry.example/nanoagent@sha256:{}", "b".repeat(64)),
                 architecture: MicroVMArchitecture::Amd64,
                 resources: MicroVMResources::default(),
-                power: Default::default(),
                 created_at: now.to_rfc3339(),
-                idle_deadline: (now + chrono::Duration::minutes(IDLE_MINUTES)).to_rfc3339(),
                 slot: None,
             },
         );

@@ -5,6 +5,10 @@ import { StrictNonEmptyStringSchema, SymbolSchema, strictParseOptions } from '..
 import { XENON_ORDER_TAGS, type XenonOrderTag } from '../strategy/xenon-intraday-core/signals'
 import { JevContractError } from './contract'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
+import { MarketContextSchema } from './xenon-market-context'
+import { TapeContextSchema } from './xenon-tape-context'
+import { ObservedMarketSchema } from './xenon-observed-market'
+import { PeerContextSchema } from './xenon-peer-context'
 import { MEGA_CAP_ADV_TIER_SYMBOLS } from './short-liquidity-gate'
 import {
   SINGLE_STAGE_JEV_MODEL,
@@ -41,7 +45,6 @@ export type XenonStopWidthBucket = 'MODERATE' | 'WIDE'
 export type V59NoulBand = 'NO' | 'UNCERTAIN' | 'YES'
 export type V59ConvictionTier = 'HIGH_CONVICTION' | 'STANDARD_CONVICTION' | 'CAUTIOUS_STANDARD'
 export type V59BasketHedgeMode = 'INDEPENDENT_PER_LEG' | 'STRICT_HEDGE_PRESERVING' | 'NET_CAPPED_HEDGE_PRESERVING'
-export type V59P2ConcentrationPolicy = 'UNBOUNDED' | 'SINGLE_LEG_PER_WINDOW'
 
 export type V59RejectionReason =
   | 'FAIL_CLOSED_API_ERROR'
@@ -223,6 +226,11 @@ const TAG_SEMANTICS: Readonly<
     basketRole: 'DIRECTIONAL_CORE',
     sessionWindow: 'MIDDAY_SESSION',
   },
+  P2_MID_MEGA: {
+    sleeveFamily: 'MIDDAY_CONTINUATION_BASKET',
+    basketRole: 'DIRECTIONAL_CORE',
+    sessionWindow: 'MIDDAY_SESSION',
+  },
   P2_MID_ETF: {
     sleeveFamily: 'MIDDAY_CONTINUATION_BASKET',
     basketRole: 'INDEX_ANCHOR',
@@ -231,6 +239,10 @@ const TAG_SEMANTICS: Readonly<
 })
 
 export interface XenonFeatureInputs {
+  readonly observedMarket?: typeof ObservedMarketSchema.Type
+  readonly marketContext?: typeof MarketContextSchema.Type
+  readonly tapeContext?: typeof TapeContextSchema.Type
+  readonly peerContext?: typeof PeerContextSchema.Type
   readonly symbol: string
   readonly tag: XenonOrderTag
   readonly side: XenonDirection
@@ -320,6 +332,10 @@ export const XenonJevCandidateStateSchema = Schema.Struct({
     liquidityTier: Schema.Literals(['DEEP_MEGA_CAP', 'STANDARD_LIQUID', 'THIN_SPARSE']),
     spreadCondition: Schema.Literals(['TIGHT', 'NORMAL', 'WIDE_RECOVERED']),
     stopWidthBucket: Schema.Literals(['MODERATE', 'WIDE']),
+    observedMarket: Schema.optionalKey(ObservedMarketSchema),
+    marketContext: Schema.optionalKey(MarketContextSchema),
+    tapeContext: Schema.optionalKey(TapeContextSchema),
+    peerContext: Schema.optionalKey(PeerContextSchema),
   }),
 })
 export type XenonJevCandidateState = typeof XenonJevCandidateStateSchema.Type
@@ -370,6 +386,10 @@ export const buildXenonCandidateState = (
         liquidityTier: bucketXenonLiquidityTier(input.symbol, input.dvol10Usd, input.tobUsd),
         spreadCondition: bucketXenonSpreadCondition(input.spreadBps, input.wideRecovered),
         stopWidthBucket: bucketXenonStopWidth(input.stopBps),
+        ...(input.observedMarket === undefined ? {} : { observedMarket: input.observedMarket }),
+        ...(input.marketContext === undefined ? {} : { marketContext: input.marketContext }),
+        ...(input.tapeContext === undefined ? {} : { tapeContext: input.tapeContext }),
+        ...(input.peerContext === undefined ? {} : { peerContext: input.peerContext }),
       },
     }
     return yield* Schema.decodeUnknownResult(

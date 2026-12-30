@@ -16,8 +16,136 @@ import {
   nativeArrivalEpochFixture as epoch,
   nativeArrivalObservationFixture as observation,
 } from '../market-data/streaming/native-arrival.test-support'
+import type { NativeArrivalEnd } from '../market-data/streaming/native-arrival-journal'
 import { makeNativeArrivalStore, streamNativeArrivalChunkPage } from './native-arrival-postgres'
 import { nativeArrivalPostgresFailure } from './native-arrival-postgres.test-support'
+
+const endFixture = (lastChunkHash: string | null = null): NativeArrivalEnd => ({
+  captureId: epoch.captureId,
+  status: 'STOPPED',
+  observedConsumerSequence: lastChunkHash === null ? 0 : 1,
+  durableConsumerSequence: lastChunkHash === null ? 0 : 1,
+  lastChunkHash,
+  reason: null,
+  consumerScopeCompleted: true,
+})
+
+test.each([
+  ['57P03', 'failure', 'UnknownError', true],
+  ['57P03', 'defect', 'UnknownError', true],
+  ['57P03', 'wrapped', 'UnknownError', true],
+  ['57P03', 'mixed', 'UnknownError', false],
+  ['57P03', 'interruption', 'UnknownError', false],
+  ['08006', 'failure', 'ConnectionError', true],
+  ['08006', 'defect', 'ConnectionError', true],
+  ['08006', 'wrapped', 'ConnectionError', true],
+  ['57014', 'failure', 'StatementTimeoutError', true],
+  ['57014', 'defect', 'StatementTimeoutError', true],
+  ['57014', 'wrapped', 'StatementTimeoutError', true],
+  ['57P01', 'failure', 'UnknownError', false],
+  ['XX000', 'failure', 'UnknownError', false],
+  ['42501', 'failure', 'AuthorizationError', false],
+  ['42501', 'wrapped', 'AuthorizationError', false],
+  ['28P01', 'failure', 'AuthenticationError', false],
+  ['23505', 'failure', 'UniqueViolation', false],
+] as const)(
+  'driver SQLSTATE %s %s preserves cancellable end recovery',
+  async (code, termination, reason, retryable) => {
+    const refused = await Effect.runPromise(nativeArrivalPostgresFailure(code))
+    expect(refused.reason._tag).toBe(reason)
+    expect(refused.reason.cause).toMatchObject({ code })
+    const unrelated = new Error('unrelated archive defect')
+    let attempts = 0
+    const exit = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const client = yield* makePostgresFixture({
+            acquirer: Effect.die('The refusal fixture never connects to PostgreSQL'),
+            compiler: PgClient.makeCompiler(undefined, false),
+            spanAttributes: [],
+          })
+          const sql = new Proxy(client, {
+            get(target, property, receiver) {
+              if (property !== 'withTransaction') return Reflect.get(target, property, receiver)
+              return () =>
+                Effect.suspend(() => {
+                  attempts++
+                  return termination === 'defect'
+                    ? Effect.die(refused)
+                    : termination === 'wrapped'
+                      ? Effect.fail(new NativeArrivalCaptureError({ message: 'seal write failed', cause: refused }))
+                      : termination === 'mixed'
+                        ? Effect.failCause(
+                            Cause.fromReasons([Cause.makeDieReason(refused), Cause.makeDieReason(unrelated)]),
+                          )
+                        : termination === 'interruption'
+                          ? Effect.interrupt
+                          : Effect.fail(refused)
+                })
+            },
+          })
+          const end = yield* makeNativeArrivalStore(sql).end(endFixture()).pipe(Effect.forkChild)
+          yield* TestClock.adjust('30 seconds')
+          if (retryable) {
+            expect(end.pollUnsafe()).toBeUndefined()
+            yield* Fiber.interrupt(end)
+          }
+          return yield* Fiber.await(end)
+        }),
+      ).pipe(Effect.provide(Reactivity.layer), Effect.provide(TestClock.layer())),
+    )
+    if (retryable) {
+      expect(attempts).toBeGreaterThan(1)
+      expect(attempts).toBeLessThan(15)
+    } else expect(attempts).toBe(1)
+    if (Exit.isSuccess(exit)) throw new Error('The refused end unexpectedly succeeded')
+    if (retryable || termination === 'interruption') expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+    else if (termination === 'mixed')
+      expect(exit.cause.reasons.map((item) => (item._tag === 'Die' ? item.defect : undefined))).toEqual([
+        refused,
+        unrelated,
+      ])
+    else
+      expect(Cause.squash(exit.cause)).toMatchObject({
+        _tag: 'NativeArrivalCaptureError',
+        cause: termination === 'wrapped' ? { _tag: 'NativeArrivalCaptureError', cause: refused } : refused,
+      })
+  },
+)
+
+test('end recovery preserves unrelated defects without retrying', async () => {
+  const unrelated = new Error('unexpected seal defect')
+  let attempts = 0
+  const exit = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const client = yield* makePostgresFixture({
+          acquirer: Effect.die('The defect fixture never connects to PostgreSQL'),
+          compiler: PgClient.makeCompiler(undefined, false),
+          spanAttributes: [],
+        })
+        const sql = new Proxy(client, {
+          get(target, property, receiver) {
+            if (property !== 'withTransaction') return Reflect.get(target, property, receiver)
+            return () =>
+              Effect.suspend(() => {
+                attempts++
+                return Effect.die(unrelated)
+              })
+          },
+        })
+        const end = yield* makeNativeArrivalStore(sql).end(endFixture()).pipe(Effect.forkChild)
+        yield* TestClock.adjust('30 seconds')
+        return yield* Fiber.await(end)
+      }),
+    ).pipe(Effect.provide(Reactivity.layer), Effect.provide(TestClock.layer())),
+  )
+  expect(attempts).toBe(1)
+  expect(Exit.isFailure(exit)).toBe(true)
+  if (Exit.isFailure(exit)) {
+    expect(exit.cause.reasons.some((item) => item._tag === 'Die' && item.defect === unrelated)).toBe(true)
+  }
+})
 
 test.each([
   ['57P03', 'failure', 'UnknownError', true],
@@ -201,10 +329,13 @@ const makeInMemoryArrivalSql = () => {
     readonly compressed: Uint8Array
   }
   const table = new Map<string, StoredRow>()
+  const ends = new Map<string, string>()
   const queries: string[] = []
   const insertBatchSizes: number[] = []
+  const endInsertCount = { value: 0 }
   const selectOrdinals: (readonly bigint[])[] = []
   let logicalEmitCount = 0
+  const logicalEmitTopics: string[] = []
 
   const sql = postgresQueryFixture(
     Object.assign(
@@ -212,6 +343,21 @@ const makeInMemoryArrivalSql = () => {
         const statement = parts.join('?').replace(/\s+/g, ' ').trim()
         queries.push(statement)
         if (statement.startsWith('SELECT pg_advisory_xact_lock')) return Effect.succeed([])
+        if (statement.startsWith('SELECT capture_id FROM native_arrival_ends')) {
+          const captureId = String(values[0])
+          return Effect.succeed(ends.has(captureId) ? [{ capture_id: captureId }] : [])
+        }
+        if (statement.startsWith('INSERT INTO native_arrival_ends')) {
+          const captureId = String(values[0])
+          ends.set(captureId, JSON.stringify(values[1]))
+          endInsertCount.value++
+          return Effect.succeed([])
+        }
+        if (statement.startsWith('SELECT payload=? AS matches FROM native_arrival_ends')) {
+          const expected = JSON.stringify(values[0])
+          const captureId = String(values[1])
+          return Effect.succeed([{ matches: ends.get(captureId) === expected }])
+        }
         if (statement.startsWith('INSERT INTO native_arrival_chunks')) {
           expect(statement).toBe('INSERT INTO native_arrival_chunks ?')
           const batch = values[0] as readonly StoredRow[]
@@ -244,6 +390,8 @@ const makeInMemoryArrivalSql = () => {
         }
         if (statement.startsWith('SELECT pg_logical_emit_message')) {
           logicalEmitCount++
+          const topic = /'([^']+)'/.exec(statement)?.[1]
+          if (topic !== undefined) logicalEmitTopics.push(topic)
           return Effect.succeed([{ matches: true }])
         }
         return Effect.die(`Unexpected native-arrival query: ${statement}`)
@@ -251,6 +399,7 @@ const makeInMemoryArrivalSql = () => {
       {
         withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect,
         insert: (rows: readonly StoredRow[]) => rows,
+        json: (value: unknown) => value,
       },
     ),
   )
@@ -258,15 +407,20 @@ const makeInMemoryArrivalSql = () => {
   return {
     sql,
     table,
+    ends,
     queries,
     insertBatchSizes,
     selectOrdinals,
+    getEndInsertCount: () => endInsertCount.value,
     getLogicalEmitCount: () => logicalEmitCount,
+    logicalEmitTopics,
     resetMetrics: () => {
       queries.length = 0
       insertBatchSizes.length = 0
       selectOrdinals.length = 0
+      endInsertCount.value = 0
       logicalEmitCount = 0
+      logicalEmitTopics.length = 0
     },
   }
 }
@@ -393,4 +547,31 @@ test('splits INSERT batches at 32 chunks or 4 MiB and rejects duplicate ordinals
     })
   }
   expect(dupDb.queries).toEqual([])
+})
+
+test('end inserts once without WAL ack barrier, emits barrier on identical retry, and rejects mismatch without retrying', async () => {
+  const db = makeInMemoryArrivalSql()
+  const store = makeNativeArrivalStore(db.sql)
+  const first = makeChunk(0, null)
+  const end = endFixture(first.contentHash)
+
+  await Effect.runPromise(store.end(end))
+  expect(db.getEndInsertCount()).toBe(1)
+  expect(db.getLogicalEmitCount()).toBe(0)
+  expect(db.ends.size).toBe(1)
+
+  db.resetMetrics()
+  await Effect.runPromise(store.end(end))
+  expect(db.getEndInsertCount()).toBe(0)
+  expect(db.getLogicalEmitCount()).toBe(1)
+  expect(db.logicalEmitTopics).toEqual(['bayn.native-arrival-end-ack.v1'])
+
+  db.resetMetrics()
+  const mismatch = await Effect.runPromise(
+    Effect.result(store.end({ ...end, durableConsumerSequence: 0, status: 'INCOMPLETE', reason: 'mismatch' })),
+  )
+  expect(Result.isFailure(mismatch)).toBe(true)
+  expect(db.getEndInsertCount()).toBe(0)
+  expect(db.getLogicalEmitCount()).toBe(0)
+  expect(db.queries.filter((query) => query.startsWith('SELECT pg_advisory_xact_lock'))).toHaveLength(1)
 })

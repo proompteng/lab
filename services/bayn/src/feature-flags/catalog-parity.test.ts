@@ -5,11 +5,16 @@ import { Result, Schema } from 'effect'
 import { strictParseOptions } from '../schemas'
 import {
   BAYN_FEATURE_FLAG_CATALOG,
+  BAYN_XENON_OBSERVED_RANKING_FLAG_KEY,
   BAYN_XENON_TRIPLE_RISK_FLAG_KEY,
   BaynFeatureFlagsSchema,
+  RecordedEntryFeatureFlagsSchema,
   defaultBaynFeatureFlags,
+  entryFeatureFlagsVersion,
   featureFlagValueFromSnapshot,
+  formatRecordedEntryFeatureFlags,
   hasEnabledBaynFeatureFlag,
+  recordedEntryFeatureFlagsToSnapshot,
   resolveBaynFeatureFlagsOverride,
   type BaynFeatureFlagField,
   type BaynFeatureFlagKey,
@@ -50,15 +55,7 @@ const sampleDocument = (enabled: unknown) => ({
 
 const EXPECTED_CATALOG_PAIRS: ReadonlyArray<readonly [BaynFeatureFlagField, BaynFeatureFlagKey]> = [
   ['xenonTripleRisk', 'bayn_xenon_triple_risk_enabled'],
-  ['xenonTightQuoteUnclampedEntry', 'bayn_xenon_tight_quote_unclamped_entry_enabled'],
-  ['xenonP2SingleLegPerWindow', 'bayn_xenon_p2_single_leg_per_window_enabled'],
-  ['xenonStrongRollingGate', 'bayn_xenon_strong_rolling_gate_enabled'],
-  ['xenonRetireRollingEntries', 'bayn_xenon_retire_rolling_entries_enabled'],
-  ['xenonRollingConvictionMode', 'bayn_xenon_rolling_conviction_mode_enabled'],
-  ['jevEntryEvidenceDriftGuard', 'bayn_jev_entry_evidence_drift_guard_enabled'],
-  ['xenonSessionReentryGate', 'bayn_xenon_session_reentry_gate_enabled'],
-  ['xenonWinnerHoldExtension', 'bayn_xenon_winner_hold_extension_enabled'],
-  ['xenonMatureGivebackExit', 'bayn_xenon_mature_giveback_exit_enabled'],
+  ['xenonObservedRanking', 'bayn_xenon_observed_ranking_enabled'],
 ]
 
 const RETIRED_FIELDS = [
@@ -66,6 +63,15 @@ const RETIRED_FIELDS = [
   'xenonV59ContextChartV2',
   'xenonRollingCostHurdleGate',
   'xenonRollingFirstIntentPerCluster',
+  'xenonTightQuoteUnclampedEntry',
+  'xenonP2SingleLegPerWindow',
+  'xenonStrongRollingGate',
+  'xenonRetireRollingEntries',
+  'xenonRollingConvictionMode',
+  'jevEntryEvidenceDriftGuard',
+  'xenonSessionReentryGate',
+  'xenonWinnerHoldExtension',
+  'xenonMatureGivebackExit',
 ] as const
 
 const RETIRED_FLAG_KEYS = [
@@ -73,22 +79,33 @@ const RETIRED_FLAG_KEYS = [
   'bayn_xenon_v59_context_chart_v2_enabled',
   'bayn_xenon_rolling_cost_hurdle_gate_enabled',
   'bayn_xenon_rolling_first_intent_per_cluster_enabled',
+  'bayn_xenon_tight_quote_unclamped_entry_enabled',
+  'bayn_xenon_p2_single_leg_per_window_enabled',
+  'bayn_xenon_strong_rolling_gate_enabled',
+  'bayn_xenon_retire_rolling_entries_enabled',
+  'bayn_xenon_rolling_conviction_mode_enabled',
+  'bayn_jev_entry_evidence_drift_guard_enabled',
+  'bayn_xenon_session_reentry_gate_enabled',
+  'bayn_xenon_winner_hold_extension_enabled',
+  'bayn_xenon_mature_giveback_exit_enabled',
 ] as const
 
 const decodeFlagsStrict = Schema.decodeUnknownResult(BaynFeatureFlagsSchema, strictParseOptions)
+const decodeRecordedFlagsStrict = Schema.decodeUnknownResult(RecordedEntryFeatureFlagsSchema, strictParseOptions)
 
 describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
-  test('catalog defines the exact 10 fail-closed flags matching BaynFeatureFlags schema and excludes 4 retired flags', () => {
-    expect(BAYN_FEATURE_FLAG_CATALOG).toHaveLength(10)
+  test('catalog defines exactly 2 fail-closed flags and excludes all 13 retired flags', () => {
+    expect(BAYN_FEATURE_FLAG_CATALOG).toHaveLength(2)
     expect(BAYN_FEATURE_FLAG_CATALOG[0]?.flagKey).toBe(BAYN_XENON_TRIPLE_RISK_FLAG_KEY)
+    expect(BAYN_FEATURE_FLAG_CATALOG[1]?.flagKey).toBe(BAYN_XENON_OBSERVED_RANKING_FLAG_KEY)
     expect(BAYN_FEATURE_FLAG_CATALOG.map((entry) => [entry.field, entry.flagKey] as const)).toEqual([
       ...EXPECTED_CATALOG_PAIRS,
     ])
 
     const fields: ReadonlyArray<string> = BAYN_FEATURE_FLAG_CATALOG.map((entry) => entry.field)
     const keys: ReadonlyArray<string> = BAYN_FEATURE_FLAG_CATALOG.map((entry) => entry.flagKey)
-    expect(new Set(fields).size).toBe(10)
-    expect(new Set(keys).size).toBe(10)
+    expect(new Set(fields).size).toBe(2)
+    expect(new Set(keys).size).toBe(2)
 
     for (const entry of BAYN_FEATURE_FLAG_CATALOG) {
       expect(entry.defaultValue).toBe(false)
@@ -103,46 +120,37 @@ describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
     }
 
     expect(Object.isFrozen(defaultBaynFeatureFlags)).toBe(true)
-    expect(Object.keys(defaultBaynFeatureFlags).sort()).toEqual([...fields].sort())
-    for (const entry of BAYN_FEATURE_FLAG_CATALOG) {
-      expect(defaultBaynFeatureFlags[entry.field]).toBe(false)
-    }
+    expect(Object.keys(defaultBaynFeatureFlags).sort()).toEqual(['xenonObservedRanking', 'xenonTripleRisk'])
+    expect(defaultBaynFeatureFlags).toEqual({
+      xenonTripleRisk: false,
+      xenonObservedRanking: false,
+    })
     expect(Schema.is(BaynFeatureFlagsSchema)(defaultBaynFeatureFlags)).toBe(true)
   })
 
-  test('requires one complete, typed snapshot when any flag is recorded', () => {
+  test('requires one complete, typed 2-field snapshot when any flag is evaluated', () => {
     const fullOff = decodeFlagsStrict(defaultBaynFeatureFlags)
     expect(Result.isSuccess(fullOff)).toBe(true)
     if (Result.isSuccess(fullOff)) {
-      expect(Object.keys(fullOff.success).sort()).toEqual(BAYN_FEATURE_FLAG_CATALOG.map((e) => e.field).sort())
+      expect(Object.keys(fullOff.success).sort()).toEqual(['xenonObservedRanking', 'xenonTripleRisk'])
       expect(fullOff.success).toEqual(defaultBaynFeatureFlags)
     }
 
-    const mixedSnapshot = resolveBaynFeatureFlagsOverride({
+    const bothOn = resolveBaynFeatureFlagsOverride({
       xenonTripleRisk: true,
-      xenonStrongRollingGate: true,
-      xenonMatureGivebackExit: true,
+      xenonObservedRanking: true,
     })
-    const fullMixed = decodeFlagsStrict(mixedSnapshot)
-    expect(Result.isSuccess(fullMixed)).toBe(true)
-    if (Result.isSuccess(fullMixed)) {
-      expect(fullMixed.success).toEqual(mixedSnapshot)
-    }
+    expect(Result.isSuccess(decodeFlagsStrict(bothOn))).toBe(true)
 
     const invalidShapes: ReadonlyArray<unknown> = [
       { xenonTripleRisk: false },
       { xenonTripleRisk: true },
+      { xenonObservedRanking: true },
       {},
-      { xenonWinnerHoldExtension: true },
-      { xenonTripleRisk: false, xenonWinnerHoldExtension: true },
-      { xenonTripleRisk: false, xenonExecutableProfitLock: false },
-      { ...defaultBaynFeatureFlags, xenonExecutableProfitLock: false },
-      { ...defaultBaynFeatureFlags, xenonV59ContextChartV2: false },
-      { ...defaultBaynFeatureFlags, xenonRollingCostHurdleGate: false },
-      { ...defaultBaynFeatureFlags, xenonRollingFirstIntentPerCluster: false },
+      { ...defaultBaynFeatureFlags, xenonWinnerHoldExtension: false },
+      { ...defaultBaynFeatureFlags, xenonRollingConvictionMode: false },
       { ...defaultBaynFeatureFlags, xenonTripleRisk: 'false' },
-      { ...defaultBaynFeatureFlags, xenonWinnerHoldExtension: undefined },
-      { xenonTripleRisk: false, xenonWinnerHoldExtension: undefined },
+      { ...defaultBaynFeatureFlags, xenonObservedRanking: undefined },
     ]
     for (const invalid of invalidShapes) {
       expect(Result.isFailure(decodeFlagsStrict(invalid))).toBe(true)
@@ -166,7 +174,7 @@ describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
     }
   })
 
-  test('matches argocd/applications/feature-flags/gitops/default/features.yaml bayn_* flags 1-to-1 with valid typed BOOLEAN_FLAG_TYPE state', () => {
+  test('matches argocd/applications/feature-flags/gitops/default/features.yaml bayn_* flags 1-to-1 with both enabled for V60 PAPER', () => {
     const raw = Bun.YAML.parse(readFileSync(featuresYamlUrl, 'utf8'))
     const decoded = decodeFliptFeaturesDocument(raw)
     expect(Result.isSuccess(decoded)).toBe(true)
@@ -190,7 +198,7 @@ describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
       expect(flag.type, `${flag.key} must have type BOOLEAN_FLAG_TYPE`).toBe('BOOLEAN_FLAG_TYPE')
       expect(flag.name.trim().length, `${flag.key} must have a non-empty name`).toBeGreaterThan(0)
       expect(flag.description.trim().length, `${flag.key} must have a non-empty description`).toBeGreaterThan(0)
-      expect(typeof flag.enabled, `${flag.key} must declare an explicit boolean enabled state`).toBe('boolean')
+      expect(flag.enabled, `${flag.key} must be enabled for the reviewed V60 PAPER rollout`).toBe(true)
     }
   })
 
@@ -200,5 +208,105 @@ describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
     expect(Result.isFailure(decodeFliptFeaturesDocument(sampleDocument('true')))).toBe(true)
     expect(Result.isFailure(decodeFliptFeaturesDocument(sampleDocument(null)))).toBe(true)
     expect(Result.isFailure(decodeFliptFeaturesDocument(sampleDocument(undefined)))).toBe(true)
+  })
+
+  test('RecordedEntryFeatureFlagsSchema strictly validates only exact 2-field v3 and rejects v2 and malformed shapes', () => {
+    const retiredFields = [
+      'xenonTightQuoteUnclampedEntry',
+      'xenonP2SingleLegPerWindow',
+      'xenonStrongRollingGate',
+      'xenonRetireRollingEntries',
+      'xenonRollingConvictionMode',
+      'jevEntryEvidenceDriftGuard',
+      'xenonSessionReentryGate',
+      'xenonWinnerHoldExtension',
+      'xenonMatureGivebackExit',
+    ] as const
+    const v2TripleOn = {
+      schemaVersion: 'bayn.jev-entry-feature-flags.v2',
+      xenonTripleRisk: true,
+      xenonTightQuoteUnclampedEntry: false,
+      xenonP2SingleLegPerWindow: false,
+      xenonStrongRollingGate: false,
+      xenonRetireRollingEntries: false,
+      xenonRollingConvictionMode: false,
+      jevEntryEvidenceDriftGuard: false,
+      xenonSessionReentryGate: false,
+      xenonWinnerHoldExtension: false,
+      xenonMatureGivebackExit: false,
+    }
+    const v2TwoField = {
+      schemaVersion: 'bayn.jev-entry-feature-flags.v2',
+      xenonTripleRisk: true,
+      xenonObservedRanking: false,
+    }
+    expect(entryFeatureFlagsVersion).toBe('bayn.jev-entry-feature-flags.v3')
+
+    const rankingFlags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
+    const v3RankingOn = formatRecordedEntryFeatureFlags(rankingFlags)
+    const v3TripleOn = formatRecordedEntryFeatureFlags(resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true }))
+    const v3BothOn = formatRecordedEntryFeatureFlags(
+      resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true, xenonObservedRanking: true }),
+    )
+    const v3BothOff = formatRecordedEntryFeatureFlags(defaultBaynFeatureFlags)
+    expect(Object.keys(v3RankingOn).sort()).toEqual(['schemaVersion', 'xenonObservedRanking', 'xenonTripleRisk'])
+    expect(v3RankingOn).toEqual({
+      schemaVersion: 'bayn.jev-entry-feature-flags.v3',
+      xenonTripleRisk: false,
+      xenonObservedRanking: true,
+    })
+    expect(v3TripleOn).toEqual({
+      schemaVersion: 'bayn.jev-entry-feature-flags.v3',
+      xenonTripleRisk: true,
+      xenonObservedRanking: false,
+    })
+    expect(v3BothOn).toEqual({
+      schemaVersion: 'bayn.jev-entry-feature-flags.v3',
+      xenonTripleRisk: true,
+      xenonObservedRanking: true,
+    })
+    expect(v3BothOff).toEqual({
+      schemaVersion: 'bayn.jev-entry-feature-flags.v3',
+      xenonTripleRisk: false,
+      xenonObservedRanking: false,
+    })
+
+    for (const validV3 of [v3RankingOn, v3TripleOn, v3BothOn, v3BothOff]) {
+      const decodedV3 = decodeRecordedFlagsStrict(validV3)
+      expect(Result.isSuccess(decodedV3)).toBe(true)
+      if (Result.isSuccess(decodedV3)) {
+        expect(decodedV3.success).toEqual(validV3)
+        expect(recordedEntryFeatureFlagsToSnapshot(decodedV3.success)).toEqual({
+          xenonTripleRisk: validV3.xenonTripleRisk,
+          xenonObservedRanking: validV3.xenonObservedRanking,
+        })
+      }
+    }
+
+    const invalidRecorded: ReadonlyArray<unknown> = [
+      // Explicit v2 (both historical 10-field and 2-field) rejected under hard migration to v3
+      v2TripleOn,
+      v2TwoField,
+      ...retiredFields.map((field) => ({ ...v2TripleOn, [field]: true })),
+      { ...v2TripleOn, xenonObservedRanking: false },
+      { ...v2TripleOn, xenonObservedRanking: true },
+      // v3 with fake/retired fields
+      ...retiredFields.map((field) => ({ ...v3TripleOn, [field]: false })),
+      // v3 missing either required field
+      { schemaVersion: entryFeatureFlagsVersion, xenonTripleRisk: true },
+      { schemaVersion: entryFeatureFlagsVersion, xenonObservedRanking: true },
+      // Wrong types / versions / unversioned
+      { ...v3RankingOn, xenonObservedRanking: 'true' },
+      { ...v3RankingOn, xenonTripleRisk: 'false' },
+      { ...v3RankingOn, xenonObservedRanking: undefined },
+      { ...v2TripleOn, schemaVersion: 'bayn.jev-entry-feature-flags.v1' },
+      { ...v3RankingOn, schemaVersion: 'bayn.jev-entry-feature-flags.v4' },
+      { ...v3RankingOn, schemaVersion: 'unknown' },
+      rankingFlags,
+      { xenonObservedRanking: true },
+    ]
+    for (const invalid of invalidRecorded) {
+      expect(Result.isFailure(decodeRecordedFlagsStrict(invalid))).toBe(true)
+    }
   })
 })

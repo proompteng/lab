@@ -39,11 +39,11 @@ export const makeCycleReadPrograms = (queries: CycleQueries): CycleReadPrograms 
       ),
     )
 
-  const readDecisionDocument: CycleStoreShape['readDecisionDocument'] = (cycleId) =>
+  const readDecisionDocument: CycleStoreShape['readDecisionDocument'] = (cycleId, options) =>
     runCycleStore(
       'read-decision-document',
       decodeCycleId(cycleId).pipe(
-        Effect.flatMap(queries.selectDecisionDocuments),
+        Effect.flatMap((decodedId) => queries.selectDecisionDocuments(decodedId, options)),
         Effect.flatMap((documents) => {
           if (documents.length > 1) {
             return failCycleStore(

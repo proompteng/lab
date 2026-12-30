@@ -118,6 +118,23 @@ export const brokerReadBackoffUntil = (response: HttpClientResponse.HttpClientRe
   return retryAt > now ? retryAt : 0
 }
 
+/** Returns a monotonic cooldown deadline when an entry-asset response hits a retry-after gate or 25% reserve floor. */
+export const entryAssetReserveCooldownUntil = (
+  response: HttpClientResponse.HttpClientResponse,
+  now: number,
+): number => {
+  if (response.status === 429) return brokerReadBackoffUntil(response, now)
+  const retryAt = retryAfterTime(response.headers['retry-after'], now)
+  const resetAt = resetTime(response.headers['x-ratelimit-reset'])
+  const remaining = integer(response.headers['x-ratelimit-remaining'])
+  const limit = integer(response.headers['x-ratelimit-limit'])
+  const reserveFloorHit =
+    remaining !== undefined &&
+    (remaining === 0 || (limit !== undefined && limit > 0 && remaining <= Math.max(1, Math.floor(limit / 4))))
+  if (retryAt > now) return Math.max(retryAt, reserveFloorHit ? resetAt : 0)
+  return reserveFloorHit && resetAt > now ? resetAt : 0
+}
+
 export const makeBrokerObservationBudget = Effect.gen(function* () {
   const initialNow = yield* Clock.currentTimeMillis
   const state = yield* Ref.make<PollBudgetState>({

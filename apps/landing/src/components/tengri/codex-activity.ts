@@ -14,9 +14,21 @@ export function groupCodexActivity<
     appPreview?: AppPreviewTarget | null
   },
 >(items: readonly T[]) {
-  const groups: { id: string; activity: boolean; items: T[]; subagents?: { id: string; event: SubagentActivity }[] }[] =
-    []
-  for (const item of items) {
+  const groups: {
+    id: string
+    activity: boolean
+    items: (T & { rowKey: string })[]
+    subagents?: { id: string; event: SubagentActivity }[]
+  }[] = []
+  const occurrences = new Map<string, number>()
+  for (const source of items) {
+    // A call, its progress and its output can share an item ID but land in
+    // different groups. Count only matching rows so prepending history or
+    // streaming more text into an existing row keeps its identity.
+    const base = `${source.kind}:${source.id}`
+    const occurrence = occurrences.get(base) ?? 0
+    occurrences.set(base, occurrence + 1)
+    const item = { ...source, rowKey: `${occurrence}:${base}` }
     const previous = groups.at(-1)
     if (item.subagent) {
       const entry = { id: item.id, event: item.subagent }

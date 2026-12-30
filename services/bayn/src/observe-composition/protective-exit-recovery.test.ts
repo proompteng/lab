@@ -3,7 +3,12 @@ import { Effect, Option, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 
 import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
-import { BrokerMutation, MutationOperation } from '../broker/alpaca-mutations/model'
+import {
+  BrokerMutation,
+  BrokerMutationError,
+  MutationFailure,
+  MutationOperation,
+} from '../broker/alpaca-mutations/model'
 import {
   AccountStatus,
   AssetClass,
@@ -34,6 +39,7 @@ import { makeExecutionCycleClosure } from '../db/execution-cycle-closure'
 import {
   DiscrepancyKind,
   IntentState,
+  MutationOutcome,
   OrderSide,
   OrderStatus,
   OrderType,
@@ -67,9 +73,11 @@ import type { ReconciliationPassResult } from '../reconciler'
 import { reconciledStateHash } from '../reconciliation/broker-model'
 import type { ExecutionDecisionDocument } from '../shadow-decision-contract'
 import { nativeAlphaDecisionFixture } from '../strategy/intraday-alpha/alpha-decision.test-support'
+import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { TargetPlanStatus } from '../target-planner/model'
 import { withFixtureIntentStore, withFixtureMutationStore } from '../testing/execution-stores.test-support'
 import { fixtureRuntime } from '../testing/runtime-fixtures'
+import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { utcInstantFromEpochMillis } from '../time'
 import { classifyApprovedProtectionIntent, classifyOcoRawLegState } from './multi-symbol-protection-machine'
 import { readPreparedExecutionIntents } from './mutation-intent-interpreter'
@@ -134,6 +142,7 @@ type Observation = {
   readonly commits?: Intent[]
   readonly cancels?: string[]
   readonly cancelLeg?: string
+  readonly cancelError?: BrokerMutationError
 }
 
 // Exercise the production interpreter under a test clock. A write without an explicit recorder fails the test.
@@ -148,9 +157,10 @@ const observe = (fx: ProtectionContext, options: Observation) => {
         executionProgram: {
           ...sandboxExecutionProgram(authorityGenerationHash),
           cancelProtectionOrder: (intentId, brokerOrderId) =>
-            Effect.sync(() => {
+            Effect.gen(function* () {
               if (!cancels) throw new Error('unexpected protection cancellation')
               cancels.push(`${intentId}:${brokerOrderId}`)
+              if (options.cancelError !== undefined) return yield* options.cancelError
               return {
                 _tag: 'Accepted' as const,
                 phase: 'Fresh' as const,
@@ -1830,4 +1840,608 @@ describe('protective exit and flat-at-close recovery', () => {
       }
     }
   })
+
+  test.each([
+    { label: 'LONG BRACKET', short: false, kind: 'BRACKET' as const },
+    { label: 'SHORT BRACKET', short: true, kind: 'BRACKET' as const },
+    { label: 'LONG OCO', short: false, kind: 'OCO' as const },
+    { label: 'SHORT OCO', short: true, kind: 'OCO' as const },
+  ])(
+    'stalled partial StopLimit with open sibling Limit cancels stop first and never deadlocks or reports protected ($label)',
+    async ({ short, kind }) => {
+      const fx = await jevFixture(100, 100, short)
+      const at = fx.baseAt
+      const entryQty = shares(100)
+      const stopFilled = shares(40)
+      const residual = shares(60)
+      const entry = fx.makeEntryOrder(at, OrderStatus.Filled, entryQty)
+      const ocoIntent =
+        kind === 'OCO'
+          ? fx.makeOcoIntent(entryQty, IntentState.Acknowledged, `stall-${short ? 's' : 'l'}`, '9'.repeat(64))
+          : undefined
+      const ownerIntent = ocoIntent ?? fx.entryIntent
+      const baseOrders = ocoOrders(
+        ocoIntent ?? fx.makeOcoIntent(entryQty, IntentState.Acknowledged, 'bracket-proxy', fx.entryIntent.intentId),
+        `stall-${kind}`,
+        at,
+        { status: OrderStatus.New, stopStatus: OrderStatus.PartiallyFilled },
+      )
+      const profit: Order = {
+        ...baseOrders[0],
+        intentId: ownerIntent.intentId,
+        ...(kind === 'BRACKET' ? { parentBrokerOrderId: entry.brokerOrderId } : {}),
+        status: OrderStatus.New,
+        filledQuantityAtoms: '0',
+      }
+      const stop: Order = {
+        ...baseOrders[1],
+        intentId: ownerIntent.intentId,
+        parentBrokerOrderId: kind === 'BRACKET' ? entry.brokerOrderId : profit.brokerOrderId,
+        status: OrderStatus.PartiallyFilled,
+        filledQuantityAtoms: stopFilled.toString(),
+      }
+      const protective = ocoIntent === undefined ? [fx.terminalEntry] : [fx.terminalEntry, storedOco(fx, ocoIntent, at)]
+      const makeMarkedPortfolio = (
+        recon: ReconciliationPassResult,
+        exitRequestedAt: string | null,
+        disposed = stopFilled,
+      ) =>
+        Result.getOrThrow(
+          decodeJevPortfolio({
+            ...fx.makePortfolio(
+              fx.makeRecon(recon.brokerState.positionsObservedAt, recon.brokerState.positions, [entry]),
+              entryQty,
+              disposed,
+            ),
+            brokerState: recon.brokerState,
+            protectionIntentIds: [ownerIntent.intentId],
+            exitRequestedAt,
+          }),
+        ) as ReturnType<JevFixture['makePortfolio']>
+
+      // Both closeDue=false and closeDue=true, and both exitRequestedAt=null and latched.
+      for (const closeDue of [false, true]) {
+        for (const exitRequestedAt of [null, at] as const) {
+          const recon = fx.makeRecon(at, [fx.makePosition(at, residual)], [entry, profit, stop])
+          const cancels: string[] = []
+          const commits: Intent[] = []
+          const res = await run(fx, {
+            at,
+            reconciliation: recon,
+            protective,
+            closeDue,
+            cancels,
+            commits,
+            portfolio: () => makeMarkedPortfolio(recon, exitRequestedAt),
+          })
+          expect(commits, `closeDue=${closeDue} exitRequestedAt=${exitRequestedAt}`).toEqual([])
+          expectCancellation(res, cancels, stop, at)
+        }
+      }
+
+      // Raw sibling PendingCancel must NOT defer cancellation behind a stalled partial stop.
+      if (kind === 'OCO' && ocoIntent !== undefined) {
+        const pendingRecon = fx.makeRecon(
+          at,
+          [fx.makePosition(at, residual)],
+          [entry, { ...profit, status: OrderStatus.Pending }, stop],
+          rawGroup(
+            ocoIntent,
+            rawOco([{ ...profit, status: OrderStatus.Pending }, stop], BrokerOrderStatus.PendingCancel),
+          ),
+        )
+        const cancels: string[] = []
+        const res = await run(fx, {
+          at,
+          reconciliation: pendingRecon,
+          protective,
+          closeDue: false,
+          cancels,
+          portfolio: () => makeMarkedPortfolio(pendingRecon, null),
+        })
+        expectCancellation(res, cancels, stop, at)
+      }
+
+      // Negative control 1: position lagging behind 40-share fill (still showing 100).
+      const laggingRecon = fx.makeRecon(at, [fx.makePosition(at, entryQty)], [entry, profit, stop])
+      const lagCancels: string[] = []
+      expect(
+        await run(fx, {
+          at,
+          reconciliation: laggingRecon,
+          protective,
+          cancels: lagCancels,
+          portfolio: () => makeMarkedPortfolio(laggingRecon, null, 0n),
+        }),
+      ).toEqual(wait(at, 'PROTECTION_AWAITING_RECONCILIATION'))
+      expect(lagCancels).toEqual([])
+
+      // Negative control 2: stale observedAt on open sibling Limit.
+      const staleAt = after(at, -fx.policy.maxBrokerStateAgeMs - 1_000)
+      const staleRecon = fx.makeRecon(
+        at,
+        [fx.makePosition(at, residual)],
+        [entry, { ...profit, observedAt: staleAt }, stop],
+      )
+      const staleCancels: string[] = []
+      expect(
+        await run(fx, {
+          at,
+          reconciliation: staleRecon,
+          protective,
+          cancels: staleCancels,
+          portfolio: () => makeMarkedPortfolio(staleRecon, null),
+        }),
+      ).toEqual(wait(at, 'PROTECTION_AWAITING_RECONCILIATION'))
+      expect(staleCancels).toEqual([])
+
+      // Negative control 3: unrelated/unowned active exit order alongside group.
+      const unownedExit: Order = {
+        ...profit,
+        brokerOrderId: 'unowned-extra-exit',
+        clientOrderId: 'unowned-extra-exit',
+        intentId: 'd'.repeat(64),
+      }
+      const extraRecon = fx.makeRecon(at, [fx.makePosition(at, residual)], [entry, profit, stop, unownedExit])
+      const extraCancels: string[] = []
+      expect(
+        await run(fx, {
+          at,
+          reconciliation: extraRecon,
+          protective,
+          cancels: extraCancels,
+          portfolio: () => makeMarkedPortfolio(extraRecon, null),
+        }),
+      ).toEqual(wait(at, 'PROTECTION_AWAITING_RECONCILIATION'))
+      expect(extraCancels).toEqual([])
+    },
+  )
+
+  test.each([false, true])(
+    'terminal partial StopLimit with surviving sibling Limit cancels sibling then releases exact residual (short=%s)',
+    async (short) => {
+      const fx = await jevFixture(100, 100, short)
+      const at = fx.baseAt
+      const settledAt = after(at, 5_000)
+      const entryQty = shares(100)
+      const stopFilled = shares(40)
+      const residual = shares(60)
+      const entry = fx.makeEntryOrder(at, OrderStatus.Filled, entryQty)
+      const baseOrders = ocoOrders(
+        fx.makeOcoIntent(entryQty, IntentState.Acknowledged, 'bracket-surviving', fx.entryIntent.intentId),
+        'surviving',
+        at,
+        { status: OrderStatus.New, stopStatus: OrderStatus.Canceled },
+      )
+      const profit: Order = { ...baseOrders[0], parentBrokerOrderId: entry.brokerOrderId, filledQuantityAtoms: '0' }
+      const canceledStop: Order = {
+        ...baseOrders[1],
+        parentBrokerOrderId: entry.brokerOrderId,
+        status: OrderStatus.Canceled,
+        filledQuantityAtoms: stopFilled.toString(),
+      }
+      const recon = fx.makeRecon(at, [fx.makePosition(at, residual)], [entry, profit, canceledStop])
+      const cancels: string[] = []
+      const commits: Intent[] = []
+      const portfolio = (r: ReconciliationPassResult) =>
+        Result.getOrThrow(
+          decodeJevPortfolio({
+            ...fx.makePortfolio(
+              fx.makeRecon(r.brokerState.positionsObservedAt, r.brokerState.positions, [entry]),
+              entryQty,
+              stopFilled,
+            ),
+            brokerState: r.brokerState,
+            protectionIntentIds: [fx.entryIntent.intentId],
+            exitRequestedAt: at,
+          }),
+        ) as ReturnType<JevFixture['makePortfolio']>
+
+      // Step 1: surviving profit Limit must be canceled (not deadlocked in PROTECTION_AWAITING_RECONCILIATION).
+      const cancelResult = await run(fx, {
+        at,
+        reconciliation: recon,
+        protective: [fx.terminalEntry],
+        cancels,
+        commits,
+        portfolio: () => portfolio(recon),
+      })
+      expect(commits).toEqual([])
+      expectCancellation(cancelResult, cancels, profit, at)
+
+      // Step 2: once surviving profit is terminal and reconciled, release exact 60-share residual without duplicate stop.
+      const settledRecon = fx.makeRecon(
+        settledAt,
+        [fx.makePosition(settledAt, residual)],
+        [
+          { ...entry, observedAt: settledAt },
+          { ...profit, status: OrderStatus.Canceled, observedAt: settledAt },
+          { ...canceledStop, observedAt: settledAt },
+        ],
+      )
+      const ready = await run(fx, {
+        at: settledAt,
+        reconciliation: settledRecon,
+        protective: [fx.terminalEntry],
+        commits,
+        portfolio: () => portfolio(settledRecon),
+      })
+      expect(commits).toEqual([])
+      expect(ready).toMatchObject({
+        _tag: 'Ready',
+        exitTarget: {
+          reason: JevExitReason.ProtectionReleased,
+          symbols: [entry.symbol],
+          targetWeights: { [entry.symbol]: 0 },
+        },
+      })
+    },
+  )
+
+  test.each([
+    { short: false, profitQty: 100, stopQty: 100 },
+    { short: true, profitQty: 100, stopQty: 100 },
+    { short: false, profitQty: 60, stopQty: 90 },
+    { short: true, profitQty: 60, stopQty: 90 },
+  ])(
+    'dual-leg partial fill race cancels stop first, then profit, then releases exact residual (short=$short, profit=$profitQty, stop=$stopQty)',
+    async ({ short, profitQty, stopQty }) => {
+      const fx = await jevFixture(100, 100, short)
+      const at = fx.baseAt
+      const step2At = after(at, 5_000)
+      const step3At = after(at, 10_000)
+      const entryQty = shares(100)
+      const profitFilled = shares(10)
+      const stopFilled = shares(40)
+      const residual = shares(50)
+      const entry = fx.makeEntryOrder(at, OrderStatus.Filled, entryQty)
+      const baseOrders = ocoOrders(
+        fx.makeOcoIntent(entryQty, IntentState.Acknowledged, 'dual-partial', fx.entryIntent.intentId),
+        'dual',
+        at,
+        { status: OrderStatus.PartiallyFilled, stopStatus: OrderStatus.PartiallyFilled },
+      )
+      const profit: Order = {
+        ...baseOrders[0],
+        parentBrokerOrderId: entry.brokerOrderId,
+        quantityAtoms: shares(profitQty).toString(),
+        filledQuantityAtoms: profitFilled.toString(),
+      }
+      const stop: Order = {
+        ...baseOrders[1],
+        parentBrokerOrderId: entry.brokerOrderId,
+        quantityAtoms: shares(stopQty).toString(),
+        filledQuantityAtoms: stopFilled.toString(),
+      }
+      const makePort = (r: ReconciliationPassResult, exitRequestedAt: string | null) =>
+        Result.getOrThrow(
+          decodeJevPortfolio({
+            ...fx.makePortfolio(
+              fx.makeRecon(r.brokerState.positionsObservedAt, r.brokerState.positions, [entry]),
+              entryQty,
+              profitFilled + stopFilled,
+            ),
+            brokerState: r.brokerState,
+            protectionIntentIds: [fx.entryIntent.intentId],
+            exitRequestedAt,
+          }),
+        ) as ReturnType<JevFixture['makePortfolio']>
+
+      for (const visible of [entryQty - profitFilled, entryQty - stopFilled, residual - stopFilled]) {
+        const mismatched = fx.makeRecon(at, [fx.makePosition(at, visible)], [entry, profit, stop])
+        expect(
+          await run(fx, {
+            at,
+            reconciliation: mismatched,
+            protective: [fx.terminalEntry],
+            portfolio: () => makePort(mismatched, null),
+          }),
+        ).toEqual(wait(at, 'PROTECTION_AWAITING_RECONCILIATION'))
+      }
+
+      // Step 1: cancel StopLimit first.
+      const r1 = fx.makeRecon(at, [fx.makePosition(at, residual)], [entry, profit, stop])
+      const c1: string[] = []
+      const res1 = await run(fx, {
+        at,
+        reconciliation: r1,
+        protective: [fx.terminalEntry],
+        cancels: c1,
+        portfolio: () => makePort(r1, null),
+      })
+      expectCancellation(res1, c1, stop, at)
+
+      // Step 2: stop is terminal Canceled, profit is still PartiallyFilled -> cancel surviving profit.
+      const r2 = fx.makeRecon(
+        step2At,
+        [fx.makePosition(step2At, residual)],
+        [
+          { ...entry, observedAt: step2At },
+          { ...profit, observedAt: step2At },
+          { ...stop, status: OrderStatus.Canceled, observedAt: step2At },
+        ],
+      )
+      const c2: string[] = []
+      const res2 = await run(fx, {
+        at: step2At,
+        reconciliation: r2,
+        protective: [fx.terminalEntry],
+        cancels: c2,
+        portfolio: () => makePort(r2, at),
+      })
+      expectCancellation(res2, c2, profit, step2At)
+
+      // Step 3: both legs terminal -> Ready with exact 50-share residual.
+      const r3 = fx.makeRecon(
+        step3At,
+        [fx.makePosition(step3At, residual)],
+        [
+          { ...entry, observedAt: step3At },
+          { ...profit, status: OrderStatus.Canceled, observedAt: step3At },
+          { ...stop, status: OrderStatus.Canceled, observedAt: step3At },
+        ],
+      )
+      const commits: Intent[] = []
+      const res3 = await run(fx, {
+        at: step3At,
+        reconciliation: r3,
+        protective: [fx.terminalEntry],
+        commits,
+        portfolio: () => makePort(r3, at),
+      })
+      expect(commits).toEqual([])
+      expect(res3).toMatchObject({
+        _tag: 'Ready',
+        exitTarget: { reason: JevExitReason.ProtectionReleased, symbols: [entry.symbol] },
+      })
+    },
+  )
+
+  test.each([false, true])(
+    'cancel reject and race recovery never double-sell or duplicate stops (short=%s)',
+    async (short) => {
+      const fx = await jevFixture(100, 100, short)
+      const at = fx.baseAt
+      const settledAt = after(at, 5_000)
+      const entryQty = shares(100)
+      const entry = fx.makeEntryOrder(at, OrderStatus.Filled, entryQty)
+      const baseOrders = ocoOrders(
+        fx.makeOcoIntent(entryQty, IntentState.Acknowledged, 'race-bracket', fx.entryIntent.intentId),
+        'race',
+        at,
+        { status: OrderStatus.New, stopStatus: OrderStatus.PartiallyFilled },
+      )
+      const profit: Order = { ...baseOrders[0], parentBrokerOrderId: entry.brokerOrderId }
+      const stop40: Order = {
+        ...baseOrders[1],
+        parentBrokerOrderId: entry.brokerOrderId,
+        filledQuantityAtoms: shares(40).toString(),
+      }
+      const makePort = (r: ReconciliationPassResult, disposed: bigint, exitRequestedAt: string | null) =>
+        Result.getOrThrow(
+          decodeJevPortfolio({
+            ...fx.makePortfolio(
+              fx.makeRecon(r.brokerState.positionsObservedAt, r.brokerState.positions, [entry]),
+              entryQty,
+              disposed,
+            ),
+            brokerState: r.brokerState,
+            protectionIntentIds: [fx.entryIntent.intentId],
+            exitRequestedAt,
+          }),
+        ) as ReturnType<JevFixture['makePortfolio']>
+
+      // Case A: broker rejects cancel (422 cancel race) -> PROTECTION_CANCEL_PENDING, no premature liquidation.
+      const r1 = fx.makeRecon(at, [fx.makePosition(at, shares(60))], [entry, profit, stop40])
+      const cancels: string[] = []
+      const rejectError = new BrokerMutationError({
+        operation: MutationOperation.Cancel,
+        failure: MutationFailure.Rejected,
+        outcome: MutationOutcome.Known,
+        message: 'order already filled or pending cancel',
+        brokerOrderId: stop40.brokerOrderId,
+      })
+      const rejected = await run(fx, {
+        at,
+        reconciliation: r1,
+        protective: [fx.terminalEntry],
+        cancels,
+        cancelError: rejectError,
+        portfolio: () => makePort(r1, shares(40), null),
+      })
+      expect(cancels).toEqual([`${fx.entryIntent.intentId}:${stop40.brokerOrderId}`])
+      expect(rejected).toEqual(wait(at, 'PROTECTION_CANCEL_PENDING'))
+
+      // Case B: race resolves as full fill (inventory=0, stop=Filled) -> Complete (no double sell).
+      const fullRecon = fx.makeRecon(
+        settledAt,
+        [],
+        [
+          { ...entry, observedAt: settledAt },
+          { ...profit, status: OrderStatus.Canceled, observedAt: settledAt },
+          { ...stop40, status: OrderStatus.Filled, filledQuantityAtoms: entryQty.toString(), observedAt: settledAt },
+        ],
+      )
+      expect(
+        await run(fx, {
+          at: settledAt,
+          reconciliation: fullRecon,
+          protective: [fx.terminalEntry],
+        }),
+      ).toEqual({ _tag: 'Step', step: { _tag: 'Complete', observedAt: settledAt } })
+
+      // Case C: race resolves with additional partial fill (60 filled, 40 residual):
+      // lagging position (60) waits; reconciled position (40) releases exact 40-share exitTarget.
+      const stop60Canceled: Order = {
+        ...stop40,
+        status: OrderStatus.Canceled,
+        filledQuantityAtoms: shares(60).toString(),
+        observedAt: settledAt,
+      }
+      const laggingRecon = fx.makeRecon(
+        settledAt,
+        [fx.makePosition(settledAt, shares(60))],
+        [
+          { ...entry, observedAt: settledAt },
+          { ...profit, status: OrderStatus.Canceled, observedAt: settledAt },
+          stop60Canceled,
+        ],
+      )
+      expect(
+        await run(fx, {
+          at: settledAt,
+          reconciliation: laggingRecon,
+          protective: [fx.terminalEntry],
+          portfolio: () => makePort(laggingRecon, shares(40), at),
+        }),
+      ).toEqual(wait(settledAt, 'PROTECTION_AWAITING_RECONCILIATION'))
+
+      const exactResidualRecon = fx.makeRecon(
+        settledAt,
+        [fx.makePosition(settledAt, shares(40))],
+        [
+          { ...entry, observedAt: settledAt },
+          { ...profit, status: OrderStatus.Canceled, observedAt: settledAt },
+          stop60Canceled,
+        ],
+      )
+      const commits: Intent[] = []
+      const ready = await run(fx, {
+        at: settledAt,
+        reconciliation: exactResidualRecon,
+        protective: [fx.terminalEntry],
+        commits,
+        portfolio: () => makePort(exactResidualRecon, shares(60), at),
+      })
+      expect(commits).toEqual([])
+      expect(ready).toMatchObject({
+        _tag: 'Ready',
+        exitTarget: { reason: JevExitReason.ProtectionReleased, symbols: [entry.symbol] },
+      })
+      if (ready._tag === 'Ready' && ready.exitTarget !== undefined) {
+        const held = ready.exitTarget.evidence.portfolio
+        expect(held.purpose).toBe(JevPurpose.Manage)
+        if (held.purpose === JevPurpose.Manage) {
+          const expectedSigned = (short ? -40n : 40n) * quantityScale
+          expect(held.brokerState.positions.find((p) => p.symbol === entry.symbol)?.quantityAtoms).toBe(
+            expectedSigned.toString(),
+          )
+        }
+      }
+    },
+  )
+
+  test.each([false, true])(
+    'end-to-end gap-through recovery cancels wide-IEX bracket and releases residual once settled (short=%s)',
+    async (short) => {
+      const fx = await jevFixture(100, 100, short)
+      const at = fx.baseAt
+      const settledAt = after(at, 5_000)
+      const qty = shares(100)
+      const entry = fx.makeEntryOrder(at, OrderStatus.Filled, qty)
+      const baseOrders = ocoOrders(
+        fx.makeOcoIntent(qty, IntentState.Acknowledged, 'gap-bracket', fx.entryIntent.intentId),
+        'gap',
+        at,
+        { status: OrderStatus.New, stopStatus: OrderStatus.Pending },
+      )
+      const profit: Order = { ...baseOrders[0], parentBrokerOrderId: entry.brokerOrderId }
+      const stop: Order = { ...baseOrders[1], parentBrokerOrderId: entry.brokerOrderId }
+      const stopPrice = Number(fx.plan.levels.stopPriceMicros) / 1_000_000
+      const stopLimitMicros = BigInt(fx.plan.levels.stopLimitPriceMicros)
+      const gappedMarkMicros = short ? stopLimitMicros + 500_000n : stopLimitMicros - 500_000n
+      const gappedPosition = (observedAt: string): Position => {
+        const pos = fx.makePosition(observedAt, qty)
+        const signed = BigInt(pos.quantityAtoms)
+        const value = (signed * gappedMarkMicros) / quantityScale
+        return {
+          ...pos,
+          marketPriceMicros: gappedMarkMicros.toString(),
+          marketValueMicros: value.toString(),
+          unrealizedPnlMicros: (value - BigInt(pos.costBasisMicros)).toString(),
+        }
+      }
+      const gapMarketData: IntradayMarketDataService = {
+        check: Effect.void,
+        verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
+        loadSnapshot: (query) =>
+          Effect.sync(() => {
+            const raw = makeIntradayMomentumTestSnapshot(
+              fx.protocol,
+              { ...query, archiveWatermarks: [] },
+              { [entry.symbol]: 0 },
+            )
+            return streamingFixtureFromRaw(
+              {
+                ...raw,
+                quotes: raw.quotes.map((quote) => ({
+                  ...quote,
+                  feed: 'iex' as const,
+                  // Wide single-exchange quote: executable side blows past stopLimit; opposite side stays wide/zero.
+                  bidPrice: short ? stopPrice - 1.5 : stopPrice - 1.5,
+                  askPrice: short ? stopPrice + 1.5 : stopPrice + 1.5,
+                  bidSize: short ? 0 : 200,
+                  askSize: short ? 200 : 0,
+                  eventAt: at,
+                  ingestedAt: at,
+                })),
+              },
+              query,
+            ).snapshot
+          }),
+      }
+      const gappedFx = { ...fx, marketData: gapMarketData }
+      const recon = fx.makeRecon(at, [gappedPosition(at)], [entry, profit, stop])
+      const cancels: string[] = []
+      const commits: Intent[] = []
+      const makePort = (r: ReconciliationPassResult, exitRequestedAt: string | null) =>
+        Result.getOrThrow(
+          decodeJevPortfolio({
+            ...fx.makePortfolio(
+              fx.makeRecon(r.brokerState.positionsObservedAt, r.brokerState.positions, [entry]),
+              qty,
+              0n,
+            ),
+            brokerState: r.brokerState,
+            protectionIntentIds: [fx.entryIntent.intentId],
+            exitRequestedAt,
+          }),
+        ) as ReturnType<JevFixture['makePortfolio']>
+
+      // Step 1: gap-through confirmed by fresh IEX executable side + broker consolidated mark -> cancels protection.
+      const cancelStep = await run(gappedFx, {
+        at,
+        reconciliation: recon,
+        protective: [fx.terminalEntry],
+        cancels,
+        commits,
+        portfolio: () => makePort(recon, null),
+      })
+      expect(commits).toEqual([])
+      expectCancellation(cancelStep, cancels, profit, at)
+
+      // Step 2: after cancel settles with 0 fills, Ready with ProtectionReleased targeting exact 100-share position.
+      const settledRecon = fx.makeRecon(
+        settledAt,
+        [gappedPosition(settledAt)],
+        [
+          { ...entry, observedAt: settledAt },
+          { ...profit, status: OrderStatus.Canceled, observedAt: settledAt },
+          { ...stop, status: OrderStatus.Canceled, observedAt: settledAt },
+        ],
+      )
+      const ready = await run(gappedFx, {
+        at: settledAt,
+        reconciliation: settledRecon,
+        protective: [fx.terminalEntry],
+        commits,
+        portfolio: () => makePort(settledRecon, at),
+      })
+      expect(commits).toEqual([])
+      expect(ready).toMatchObject({
+        _tag: 'Ready',
+        exitTarget: { reason: JevExitReason.ProtectionReleased, symbols: [entry.symbol] },
+      })
+    },
+  )
 })

@@ -4,6 +4,7 @@ import { Context, Effect, Exit, Layer, Match, Semaphore } from 'effect'
 
 import { isOwnedJevEntryTarget, verifiedJevEntryTargetHash, type JevEntryTarget } from './jev/decision'
 import { canonicalJsonEqualV1, canonicalUtf8BytesV1Result, sha256 } from './hash'
+import { isFrozenEvidence } from './immutable-evidence'
 import { ShadowDecisionError, type ExecutionDecisionInput, type ObserveShadowDecisionInput } from './shadow-decision'
 import {
   retainVerifiedCycleDocument,
@@ -35,6 +36,8 @@ export type DecisionConstructionResponse =
       readonly document: ExecutionDecisionDocument
       readonly omittedOwnedStrategyDecision?: true
       readonly omittedOwnedDecisionMarketData?: true
+      readonly sharedResponseRiskOrderIndices?: readonly number[]
+      readonly sharedResponseExitOrders?: true
     }
   | {
       readonly _tag: 'Failure'
@@ -50,6 +53,7 @@ export type DecisionConstructionJob = {
   readonly ownedEntryTarget?: boolean
   readonly ownedTargetTransport?: OwnedWorkerPayloadDigest
   readonly sharedObservationOrders?: boolean
+  readonly sharedExitPortfolioOrders?: boolean
   readonly ownedDecisionMarketDataTransport?: OwnedWorkerPayloadDigest
   readonly strippedEqualManifest?: boolean
   readonly sharedOrderRiskIndices?: readonly number[]
@@ -156,6 +160,50 @@ const filterRowsForSymbols = (
   }
 }
 
+const manifestsHaveEqualStreamingRef = (
+  sourceManifest: Record<string, unknown>,
+  observationManifest: Record<string, unknown>,
+): boolean => {
+  if (sourceManifest === observationManifest) return true
+  const streamingA = sourceManifest['streaming']
+  if (
+    streamingA === observationManifest['streaming'] &&
+    typeof streamingA === 'object' &&
+    streamingA !== null &&
+    !types.isProxy(streamingA) &&
+    isFrozenEvidence(streamingA)
+  ) {
+    const keysA = Object.keys(sourceManifest)
+    const keysB = Object.keys(observationManifest)
+    if (keysA.length === keysB.length) {
+      let allSame = true
+      for (const key of keysA) {
+        if (key === 'streaming') continue
+        if (!canonicalJsonEqualV1(sourceManifest[key], observationManifest[key])) {
+          allSame = false
+          break
+        }
+      }
+      if (allSame) return true
+    }
+  }
+  return canonicalJsonEqualV1(sourceManifest, observationManifest)
+}
+
+const makeTransferableCopy = (bytes: Uint8Array): Uint8Array => {
+  if (
+    !(bytes instanceof Buffer) &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength &&
+    bytes.buffer instanceof ArrayBuffer
+  ) {
+    return bytes
+  }
+  const copy = new Uint8Array(bytes.byteLength)
+  copy.set(bytes)
+  return copy
+}
+
 const prepareWorkerJob = (
   id: number,
   request: DecisionConstructionRequest,
@@ -174,10 +222,67 @@ const prepareWorkerJob = (
     !('value' in descriptor) ||
     !isOwnedJevEntryTarget(descriptor.value)
   ) {
+    const rawCompiled =
+      descriptor !== undefined && descriptor.enumerable === true && 'value' in descriptor ? descriptor.value : undefined
+    const plannerOrders = deduped.request.input.plannerInput?.brokerState?.orders
+    let safeRequest = deduped.request
+    let sharedExitPortfolioOrders = false
+    if (
+      Array.isArray(plannerOrders) &&
+      plannerOrders.length > 0 &&
+      isPlainRecord(rawCompiled) &&
+      getEnumerableDataProperty(rawCompiled, 'schemaVersion') === 'bayn.jev-exit-target.v5'
+    ) {
+      const evidence = getEnumerableDataProperty(rawCompiled, 'evidence')
+      const portfolio = isPlainRecord(evidence) ? getEnumerableDataProperty(evidence, 'portfolio') : undefined
+      const brokerState = isPlainRecord(portfolio) ? getEnumerableDataProperty(portfolio, 'brokerState') : undefined
+      const exitOrders = isPlainRecord(brokerState) ? getEnumerableDataProperty(brokerState, 'orders') : undefined
+      if (
+        isPlainRecord(evidence) &&
+        isPlainRecord(portfolio) &&
+        isPlainRecord(brokerState) &&
+        Array.isArray(exitOrders) &&
+        !types.isProxy(exitOrders) &&
+        exitOrders.length > 0 &&
+        (exitOrders === plannerOrders || canonicalJsonEqualV1(exitOrders, plannerOrders))
+      ) {
+        sharedExitPortfolioOrders = true
+        const compactCompiled = {
+          ...rawCompiled,
+          evidence: {
+            ...evidence,
+            portfolio: {
+              ...portfolio,
+              brokerState: {
+                ...brokerState,
+                orders: [],
+              },
+            },
+          },
+        }
+        safeRequest =
+          deduped.request._tag === 'Observe'
+            ? {
+                _tag: 'Observe',
+                input: {
+                  ...deduped.request.input,
+                  compiledDecision: compactCompiled as unknown as typeof deduped.request.input.compiledDecision,
+                },
+              }
+            : {
+                _tag: 'Execution',
+                input: {
+                  ...deduped.request.input,
+                  compiledDecision: compactCompiled as unknown as typeof deduped.request.input.compiledDecision,
+                },
+              }
+      }
+    }
     return {
       job: {
         id,
-        request: deduped.request,
+        request: safeRequest,
+        ...(sharedExitPortfolioOrders ? { sharedExitPortfolioOrders: true } : {}),
         ...(deduped.sharedOrderRiskIndices === undefined
           ? {}
           : { sharedOrderRiskIndices: deduped.sharedOrderRiskIndices }),
@@ -230,7 +335,7 @@ const prepareWorkerJob = (
       if (
         ownedTargetTransport !== undefined &&
         sourceManifest !== undefined &&
-        canonicalJsonEqualV1(sourceManifest, observation.manifest) &&
+        manifestsHaveEqualStreamingRef(sourceManifest, observation.manifest) &&
         'streaming' in rawDecisionMarketData &&
         isPlainRecord(rawDecisionMarketData.streaming) &&
         isPlainRecord(observation.manifest['streaming'])
@@ -424,7 +529,28 @@ export const makeDecisionConstruction = (
                   if (prepared.ownedTarget !== undefined) preparedRef.ownedTarget = prepared.ownedTarget
                   if (prepared.ownedDecisionMarketData !== undefined)
                     preparedRef.ownedDecisionMarketData = prepared.ownedDecisionMarketData
-                  worker.postMessage(prepared.job)
+                  const transferList: ArrayBuffer[] = []
+                  let job = prepared.job
+                  if (job.ownedTargetTransport !== undefined) {
+                    const bytes = makeTransferableCopy(job.ownedTargetTransport.canonicalBytes)
+                    transferList.push(bytes.buffer as ArrayBuffer)
+                    job = {
+                      ...job,
+                      ownedTargetTransport: { ...job.ownedTargetTransport, canonicalBytes: bytes },
+                    }
+                  }
+                  if (job.ownedDecisionMarketDataTransport !== undefined) {
+                    const bytes = makeTransferableCopy(job.ownedDecisionMarketDataTransport.canonicalBytes)
+                    transferList.push(bytes.buffer as ArrayBuffer)
+                    job = {
+                      ...job,
+                      ownedDecisionMarketDataTransport: {
+                        ...job.ownedDecisionMarketDataTransport,
+                        canonicalBytes: bytes,
+                      },
+                    }
+                  }
+                  worker.postMessage(job, transferList)
                 }
               } catch (cause) {
                 settle(Effect.fail(failed('Decision construction worker could not receive the request', cause)))
@@ -464,6 +590,71 @@ export const makeDecisionConstruction = (
                             ...document.bindings,
                             decisionMarketData: preparedRef.ownedDecisionMarketData,
                           },
+                        }
+                      }
+                      if (
+                        success.sharedResponseRiskOrderIndices !== undefined ||
+                        success.sharedResponseExitOrders === true
+                      ) {
+                        const docPlannerOrders = document.plannerInput?.brokerState?.orders
+                        if (!Array.isArray(docPlannerOrders)) {
+                          return Effect.fail(
+                            failed(
+                              'Decision construction worker omitted shared orders without plannerInput.brokerState.orders',
+                            ),
+                          )
+                        }
+                        if (success.sharedResponseRiskOrderIndices !== undefined) {
+                          const restoredRisk = [...document.deltaRisk]
+                          for (const index of success.sharedResponseRiskOrderIndices) {
+                            if (!Number.isSafeInteger(index) || index < 0 || index >= restoredRisk.length) {
+                              return Effect.fail(
+                                failed('Decision construction worker returned an invalid shared risk order index'),
+                              )
+                            }
+                            const entry = restoredRisk[index]
+                            if (entry?.facts?.state === undefined) {
+                              return Effect.fail(
+                                failed('Decision construction worker omitted orders for a risk entry without state'),
+                              )
+                            }
+                            restoredRisk[index] = {
+                              ...entry,
+                              facts: {
+                                ...entry.facts,
+                                state: {
+                                  ...entry.facts.state,
+                                  orders: docPlannerOrders,
+                                },
+                              },
+                            }
+                          }
+                          document = { ...document, deltaRisk: restoredRisk }
+                        }
+                        if (success.sharedResponseExitOrders === true) {
+                          if (document.strategyDecision?.schemaVersion !== 'bayn.jev-exit-target.v5') {
+                            return Effect.fail(
+                              failed(
+                                'Decision construction worker omitted exit portfolio orders for a non-exit decision',
+                              ),
+                            )
+                          }
+                          document = {
+                            ...document,
+                            strategyDecision: {
+                              ...document.strategyDecision,
+                              evidence: {
+                                ...document.strategyDecision.evidence,
+                                portfolio: {
+                                  ...document.strategyDecision.evidence.portfolio,
+                                  brokerState: {
+                                    ...document.strategyDecision.evidence.portfolio.brokerState,
+                                    orders: docPlannerOrders,
+                                  },
+                                },
+                              },
+                            },
+                          }
                         }
                       }
                       return Effect.succeed<DecisionConstructionResponse>({ _tag: 'Executed', document })

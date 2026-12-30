@@ -7,14 +7,16 @@ import { JevContractError } from './contract'
 import {
   JevPositionEvidenceSchema,
   JevExitReason,
-  type RecordedExitFeatureFlags,
   type JevExitEvidenceMaterial,
   jevBrokerEvidenceFreshUntilMs,
   jevProtectiveStopCrossed,
   validateJevPositionEvidence,
+  validXenonPlanHoldForSession,
   verifiedPositionQuote,
   xenonExitCheckpoint,
+  xenonPhaseCloseAtMs,
 } from './exit'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { JevObservationSchema } from './observation-contract'
 import { jevProfitTargetCrossed } from './profit-target'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
@@ -32,12 +34,9 @@ type JevPositionHoldEvidenceMaterial = Omit<typeof JevPositionHoldEvidenceSchema
   Pick<JevExitEvidenceMaterial, 'protocol'>
 
 /** Pure reproduction preserves the decoded policy and evidence without supplying current defaults. */
-export const deriveJevPositionHoldMaterial = <Evidence extends JevPositionHoldEvidenceMaterial>(
-  evidence: Evidence,
-  options?: { readonly featureFlags?: RecordedExitFeatureFlags },
-) =>
+export const deriveJevPositionHoldMaterial = <Evidence extends JevPositionHoldEvidenceMaterial>(evidence: Evidence) =>
   Result.gen(function* () {
-    const { portfolio, position, entryPlan, now, exitAt } = yield* validateJevPositionEvidence(evidence, options)
+    const { portfolio, position, entryPlan, now, exitAt } = yield* validateJevPositionEvidence(evidence)
     if (
       portfolio.be30Command !== undefined &&
       portfolio.be30Command.authorityGenerationHash !== evidence.authorityGenerationHash
@@ -52,22 +51,35 @@ export const deriveJevPositionHoldMaterial = <Evidence extends JevPositionHoldEv
       evidence.source,
     )
     const exitPrice = short ? ask : bid
+    if (!validXenonPlanHoldForSession(evidence.protocol, entryPlan, snapshot.manifest.calendar, evidence.sessionDate))
+      return yield* Result.fail(
+        new JevContractError({
+          message: 'Exit plan maximumHoldingMinutes does not match the effective session horizon',
+        }),
+      )
+    const checkpoint = xenonExitCheckpoint(
+      evidence.protocol,
+      entryPlan,
+      snapshot.manifest.calendar,
+      evidence.sessionDate,
+      evidence.observedAt,
+      portfolio,
+    )
     if (
       jevProtectiveStopCrossed(exitPrice, entryPlan.levels, portfolio) ||
-      xenonExitCheckpoint(
-        evidence.protocol,
-        entryPlan,
-        snapshot.manifest.calendar,
-        evidence.sessionDate,
-        evidence.observedAt,
-        portfolio,
-      ) === JevExitReason.XenonUnmatchedOpening ||
+      checkpoint === JevExitReason.XenonUnmatchedOpening ||
+      checkpoint === JevExitReason.XenonPhaseClose ||
       (yield* jevProfitTargetCrossed(portfolio, exitPrice, position.symbol))
     )
       return yield* Result.fail(new JevContractError({ message: 'An executable exit threshold forbids a hold' }))
     const quoteEventMs = parseUtcMillis(quote.eventAt)
     if (quoteEventMs === undefined)
       return yield* Result.fail(new JevContractError({ message: 'Position quote has an invalid timestamp' }))
+    const phaseCloseMs =
+      evidence.protocol.schemaVersion !== undefined &&
+      isV60PaperXenonProtocol({ schemaVersion: evidence.protocol.schemaVersion })
+        ? xenonPhaseCloseAtMs(evidence.protocol, entryPlan, snapshot.manifest.calendar, evidence.sessionDate)
+        : undefined
     return {
       schemaVersion: 'bayn.jev-position-hold.v1' as const,
       entryDecisionHash: portfolio.entryDecisionHash,
@@ -76,6 +88,7 @@ export const deriveJevPositionHoldMaterial = <Evidence extends JevPositionHoldEv
           exitAtMs,
           jevBrokerEvidenceFreshUntilMs(portfolio.brokerState),
           quoteEventMs + evidence.protocol.maximumQuoteAgeMs,
+          ...(phaseCloseMs === undefined ? [] : [phaseCloseMs]),
         ),
       ).toISOString(),
       evidence,
@@ -83,12 +96,12 @@ export const deriveJevPositionHoldMaterial = <Evidence extends JevPositionHoldEv
   })
 
 /** Reproduce a strategy hold from the same owned position and executable quote required for an exit. */
-export const decideJevPositionHold = (input: unknown, options?: { readonly featureFlags?: RecordedExitFeatureFlags }) =>
+export const decideJevPositionHold = (input: unknown) =>
   Schema.decodeUnknownResult(
     JevPositionHoldEvidenceSchema,
     strictParseOptions,
   )(input).pipe(
-    Result.flatMap((evidence) => deriveJevPositionHoldMaterial(evidence, options)),
+    Result.flatMap((evidence) => deriveJevPositionHoldMaterial(evidence)),
     Result.mapError((cause) => new JevContractError({ message: 'Position hold evidence does not reproduce', cause })),
   )
 
