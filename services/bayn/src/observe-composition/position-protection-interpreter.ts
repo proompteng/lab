@@ -39,6 +39,7 @@ import {
 import { MutationStore } from '../execution/mutations/model'
 import {
   decidePositionProtection,
+  hasExecutableStopLimitGapBreach,
   protectionLookupAllowed,
   selectProtectionCancelOrder,
   type ProtectionOrderState,
@@ -459,6 +460,7 @@ export const advancePositionProtection = (request: {
   readonly fractionalProtectionSupported?: boolean
   readonly committedClosure?: Effect.Effect<ExecutionCycleClosure, CycleRunnerError>
   readonly adaptiveStopCollar?: AdaptiveStopCollarContext
+  readonly onUnconfirmedStopLimitGap?: () => void
 }): Effect.Effect<ProtectionAdvance, CycleRunnerError, IntentStore | MutationStore | JevPositionStore> =>
   Effect.gen(function* () {
     const { input, cycle, document, protocol, policy, reconciliation, capability } = request
@@ -1234,6 +1236,12 @@ export const advancePositionProtection = (request: {
           ? { group, openSymbolStopOrderCount, hold: management.details.positionHold }
           : undefined
       if (action._tag === 'Wait' && action.reason === 'IEX_STOP_UNCONFIRMED' && management._tag === 'Exit') {
+        if (
+          protection._tag === 'Armed' &&
+          hasExecutableStopLimitGapBreach(management.target, plan, protection.stopLimitPriceMicros)
+        ) {
+          request.onUnconfirmedStopLimitGap?.()
+        }
         const targetPortfolio = management.target.evidence.portfolio
         const firstFill =
           targetPortfolio.purpose === JevPurpose.Manage
