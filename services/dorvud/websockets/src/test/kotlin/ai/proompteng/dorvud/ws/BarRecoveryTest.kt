@@ -55,7 +55,13 @@ class BarRecoveryTest {
       val hourly = recovery.reconcile(later, setOf("SPY"), { listOf(closing) }) { _, _ -> }
       assertEquals(Instant.parse("2026-09-13T21:01:00Z"), hourly.window.start)
       assertEquals(1, hourly.published)
-      val newSymbol = recovery.reconcile(later.plusSeconds(60), setOf("SPY", "AMZN"), { listOf(closing, closing.copy(symbol = "AMZN")) }) { _, _ -> }
+      val newSymbol =
+        recovery.reconcile(
+          now = later.plusSeconds(60),
+          symbols = setOf("SPY", "AMZN"),
+          fetch = { listOf(closing, closing.copy(symbol = "AMZN")) },
+          publish = { _, _ -> },
+        )
       assertEquals(Instant.parse("2026-09-13T21:02:00Z"), newSymbol.window.start)
       assertEquals(1, newSymbol.published)
     }
@@ -79,7 +85,13 @@ class BarRecoveryTest {
         }
       }
       val sent = mutableListOf<String>()
-      val retry = recovery.reconcile(now.plusSeconds(60), setOf("SPY", "AMZN"), { listOf(closing, failedBar) }) { pub, _ -> sent += pub.bar.symbol }
+      val retry =
+        recovery.reconcile(
+          now = now.plusSeconds(60),
+          symbols = setOf("SPY", "AMZN"),
+          fetch = { listOf(closing, failedBar) },
+          publish = { pub, _ -> sent += pub.bar.symbol },
+        )
       assertEquals(listOf("AMZN"), sent)
       assertEquals(1, retry.published)
       assertEquals(0, retry.corrections)
@@ -229,10 +241,14 @@ class BarRecoveryTest {
       val scanNow = Instant.parse("2026-12-30T14:38:00Z")
       val identicalRecovery = BarRecovery(Duration.ofHours(12))
       identicalRecovery.recordDelivered("SPY", baseTime, BarValues.from(base))
-      assertEquals(
-        0,
-        identicalRecovery.reconcile(scanNow, setOf("SPY"), { listOf(base.copy()) }) { _, _ -> error("null-identical bar republished") }.published,
-      )
+      val identical =
+        identicalRecovery.reconcile(
+          now = scanNow,
+          symbols = setOf("SPY"),
+          fetch = { listOf(base.copy()) },
+          publish = { _, _ -> error("null-identical bar republished") },
+        )
+      assertEquals(0, identical.published)
       for (changed in variants) {
         val recovery = BarRecovery(Duration.ofHours(12))
         recovery.recordDelivered("SPY", baseTime, BarValues.from(base))
@@ -349,7 +365,13 @@ class BarRecoveryTest {
           fetch = { listOf(staleRest) },
           publish = { pub, sendIfCurrent ->
             recovery.withLiveBarSend("SNDK", barTime) {
-              recovery.recordDelivered("SNDK", barTime, BarValues.from(liveCorrection), BarRevision(firstNow.plusSeconds(1), 2), live = true)
+              recovery.recordDelivered(
+                symbol = "SNDK",
+                eventAt = barTime,
+                values = BarValues.from(liveCorrection),
+                revision = BarRevision(firstNow.plusSeconds(1), 2),
+                live = true,
+              )
             }
             val admitted = sendIfCurrent { sent += pub }
             assertFalse(admitted)

@@ -448,10 +448,14 @@ class ForwarderBarRecoveryTest {
         assertEquals(2, correction.version)
         assertEquals("2026-12-30T14:35:00Z", correction.eventTs.toString())
         assertEquals(now, correction.ingestTs)
-        assertEquals("u", correction.payload.jsonObject.getValue("T").jsonPrimitive.content)
-        assertEquals(86.98, correction.payload.jsonObject.getValue("c").jsonPrimitive.content.toDouble())
-        assertEquals(24172.0, correction.payload.jsonObject.getValue("v").jsonPrimitive.content.toDouble())
-        assertEquals(313L, correction.payload.jsonObject.getValue("n").jsonPrimitive.content.toLong())
+        val correctionPayload = correction.payload.jsonObject
+        val close = correctionPayload.getValue("c").jsonPrimitive.content
+        val volume = correctionPayload.getValue("v").jsonPrimitive.content
+        val tradeCount = correctionPayload.getValue("n").jsonPrimitive.content
+        assertEquals("u", correctionPayload.getValue("T").jsonPrimitive.content)
+        assertEquals(86.98, close.toDouble())
+        assertEquals(24172.0, volume.toDouble())
+        assertEquals(313L, tradeCount.toLong())
 
         now = Instant.parse("2026-12-30T14:37:35Z")
         app.reconcileBars(kafkaProducer, sequence, listOf("SNDK", "SPY"))
@@ -539,9 +543,12 @@ class ForwarderBarRecoveryTest {
         withTimeout(5_000) { recovery.join() }
         val envelopes = records.map { Json.decodeFromString<Envelope<JsonElement>>(it.value()) }
         assertEquals(1, envelopes.size)
-        assertEquals("ws", envelopes.single().source)
-        assertEquals("bars", envelopes.single().channel)
-        assertEquals(14.0, envelopes.single().payload.jsonObject.getValue("v").jsonPrimitive.content.toDouble())
+        val liveEnvelope = envelopes.single()
+        val livePayload = liveEnvelope.payload.jsonObject
+        val liveVolume = livePayload.getValue("v").jsonPrimitive.content
+        assertEquals("ws", liveEnvelope.source)
+        assertEquals("bars", liveEnvelope.channel)
+        assertEquals(14.0, liveVolume.toDouble())
       } finally {
         recovery.cancelAndJoin()
         app.stop()
