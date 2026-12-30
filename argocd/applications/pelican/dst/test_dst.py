@@ -124,7 +124,7 @@ class DstTests(unittest.TestCase):
             config.read(self.cluster / "cluster.ini")
             self.assertEqual(config["NETWORK"]["offline_cluster"], "false")
             self.assertEqual(config["GAMEPLAY"]["max_players"], "2")
-            self.assertRegex(config["NETWORK"]["cluster_password"], r"^[a-f0-9]{32}$")
+            self.assertEqual(config["NETWORK"]["cluster_password"], "")
             if _ == 0:
                 initial = (self.cluster / "cluster.ini").read_bytes()
                 (self.cluster / "cluster_token.txt").write_text(

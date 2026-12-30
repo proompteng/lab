@@ -157,7 +157,7 @@ export type ExecutionCapitalLimitFailure =
     }
   | {
       readonly _tag: 'ProjectedEntryRiskExceeded'
-      readonly budget: 'order' | 'open' | 'daily' | 'drawdown'
+      readonly budget: 'order' | 'session' | 'open' | 'daily' | 'drawdown'
       readonly remainingMicros: string
       readonly projectedMicros: string
     }

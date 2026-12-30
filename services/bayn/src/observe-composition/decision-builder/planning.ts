@@ -296,7 +296,9 @@ export function buildCompiledCycleDecision<R>(
     )
     const entryDecision = compiled.decision
     const entryLimits =
-      input.policy.schemaVersion === 'bayn.execution-risk-policy.v8' && isProtectedEntryTarget(entryDecision)
+      requirements.authorityRequirement === Authority.Execution &&
+      input.policy.schemaVersion === 'bayn.execution-risk-policy.v8' &&
+      isProtectedEntryTarget(entryDecision)
         ? xenonPaperEntryLimits(
             BigInt(facts.reconciliation.brokerState.account.equityMicros),
             committedTripleRisk(entryDecision),
@@ -527,6 +529,7 @@ export function buildCompiledCycleDecision<R>(
         allocationCapitalMicros,
         equityMicros: BigInt(facts.reconciliation.brokerState.account.equityMicros),
         protocolSchemaVersion: input.strategy.definition.parameters.schemaVersion,
+        riskPolicySchemaVersion: input.policy.schemaVersion,
         maxDailyLossMicros: input.policy.maxDailyLossMicros,
         maxDrawdownMicros: input.policy.maxDrawdownMicros,
         reconciliation: facts.reconciliation,

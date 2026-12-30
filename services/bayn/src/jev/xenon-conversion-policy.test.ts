@@ -680,9 +680,6 @@ describe('bayn.xenon-conversion-policy.v1', () => {
     expect(candidateJevProtocolV60Identity.protocolHash).toBe(
       'bbf18055a5feab8c4529f7dd0a6eebeb5659e5cdc7c4bc67ec427bcb0d5933d9',
     )
-    expect(BAYN_FEATURE_FLAG_CATALOG.map((entry) => entry.flagKey)).toEqual([
-      'bayn_xenon_triple_risk_enabled',
-      'bayn_xenon_observed_ranking_enabled',
-    ])
+    expect(BAYN_FEATURE_FLAG_CATALOG.map((entry) => entry.flagKey)).toEqual(['bayn_xenon_observed_ranking_enabled'])
   })
 })

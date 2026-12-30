@@ -1,5 +1,6 @@
 export {
   makeClosingDecisionPlan,
+  managedExitHoldDueAt,
   prepareClosingExecutionCycleDecision,
   prepareProtectionClosingExecutionCycleDecision,
   selectClosingSymbolPass,

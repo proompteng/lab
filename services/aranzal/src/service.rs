@@ -37,7 +37,9 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 const CAPTURE_BYTES: u64 = 52 << 30;
 const LOTS: [Option<u32>; STREAM_SYMBOLS.len()] = [None; STREAM_SYMBOLS.len()];
-const MAX_ATTEMPTS: u8 = 6;
+const STABLE_STREAM: u64 = 30 * SECOND;
+const RETRY_DELAYS_SECS: [u64; 6] = [1, 2, 3, 5, 8, 15];
+const PROVIDER_LIMIT_DELAYS_SECS: [u64; 4] = [5, 10, 20, 30];
 // Join just before 08:00 Eastern to record premarket status changes if
 // Alpaca forwards them. No grant is inferred just because the feed is quiet.
 const START_EARLY: u64 = 91 * 60 * SECOND;
@@ -137,6 +139,9 @@ impl Fault {
                 | Self::Provider(406 | 500)
         )
     }
+    fn sealable_interruption(self) -> bool {
+        matches!(self, Self::Disconnected | Self::Idle)
+    }
     fn storage(e: io::Error) -> Self {
         if e.kind() == io::ErrorKind::StorageFull {
             Self::Quota
@@ -172,7 +177,7 @@ struct Status {
     ack_ns: Option<u64>,
     day: String,
     session: Option<Session>,
-    attempts: u8,
+    attempts: u64,
     connection: Option<u64>,
     frames: u64,
     last_data: Option<u64>,
@@ -180,6 +185,7 @@ struct Status {
     last_observation: Option<u64>,
     stats: Value,
     sealed: u64,
+    interrupted: u64,
     partial: u64,
 }
 impl Status {
@@ -278,7 +284,8 @@ impl Status {
             "symbols":STREAM_SYMBOLS.len(), "attempts":self.attempts, "frames":self.frames,
             "last_frame_ns":self.last_data, "last_quote_ns":self.last_quote,
             "last_observation_ns":self.last_observation, "capture_limit_bytes":CAPTURE_BYTES,
-            "sealed_segments":self.sealed, "partial_segments":self.partial,
+            "sealed_segments":self.sealed, "interrupted_segments":self.interrupted,
+            "partial_segments":self.partial,
             "messages":stats["messages"].as_u64().unwrap_or(0), "observed":stats["observed"].as_u64().unwrap_or(0),
             "eligible":stats["eligible"].as_u64().unwrap_or(0),
         });
@@ -315,30 +322,73 @@ impl<C: Fn() -> u64> Observer<C> {
         self.view.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn seal(&mut self) -> Result<(), Fault> {
+    async fn seal(&mut self) -> Result<(), Fault> {
+        self.finish_segment(false).await
+    }
+
+    async fn seal_interrupted(&mut self) -> Result<(), Fault> {
+        self.finish_segment(true).await
+    }
+
+    async fn finish_segment(&mut self, interrupted: bool) -> Result<(), Fault> {
         if let Some(record) = self.recorder.take() {
-            record.finish().map_err(Fault::storage)?;
-            self.status().sealed += 1;
+            let outcome = tokio::task::spawn_blocking(move || record.finish())
+                .await
+                .map_err(|_| {
+                    self.status().partial += 1;
+                    Fault::Storage
+                })?;
+            match outcome {
+                Ok(_) => {
+                    let mut view = self.status();
+                    view.sealed += 1;
+                    if interrupted {
+                        view.interrupted += 1;
+                    }
+                }
+                Err(e) => {
+                    self.status().partial += 1;
+                    return Err(Fault::storage(e));
+                }
+            }
         }
         Ok(())
     }
 
     // A failure never publishes the affected file. A new segment must receive
     // fresh upstream subscription, trading status, quotes and history.
-    fn interrupt(&mut self, reason: Fault) -> Fault {
+    async fn interrupt(&mut self, reason: Fault) -> Fault {
         if let Some(mut record) = self.recorder.take() {
             self.status().partial += 1;
-            if !matches!(reason, Fault::Quota | Fault::Storage)
-                && let Err(e) = record.checkpoint()
-            {
-                return Fault::storage(e);
+            if !matches!(reason, Fault::Quota | Fault::Storage) {
+                match tokio::task::spawn_blocking(move || record.checkpoint()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return Fault::storage(e),
+                    Err(_) => return Fault::Storage,
+                }
             }
         }
         reason
     }
 
     async fn monitor(&mut self) -> Result<(), Fault> {
+        self.monitor_with(socket::connect, sleep).await
+    }
+
+    async fn monitor_with<S, D, DFut, W, WFut>(
+        &mut self,
+        mut dial: D,
+        mut wait: W,
+    ) -> Result<(), Fault>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+        D: FnMut() -> DFut,
+        DFut: Future<Output = Result<WebSocketStream<S>, Fault>>,
+        W: FnMut(Duration) -> WFut,
+        WFut: Future<Output = ()>,
+    {
         let mut previous = 0;
+        let mut streak = 0_u32;
         loop {
             let now = (self.clock)();
             if now == 0 || now < previous {
@@ -355,12 +405,13 @@ impl<C: Fn() -> u64> Observer<C> {
                     view.reason = None;
                     view.session = session;
                     view.reset_segment();
+                    streak = 0;
                 }
             }
             let current = session.filter(|s| in_window(*s, now));
             if current.is_none() && !matches!(self.status().preflight, "passed" | "primary_only") {
                 self.status().begin_probe();
-                let result = match socket::connect().await {
+                let result = match dial().await {
                     Ok(mut ws) => self.probe(&mut ws).await,
                     Err(e) => Err(e),
                 };
@@ -378,53 +429,62 @@ impl<C: Fn() -> u64> Observer<C> {
                     let delay = session
                         .filter(|s| next < s.close)
                         .map_or(60 * SECOND, |s| (s.open - START_EARLY).saturating_sub(next));
-                    sleep(Duration::from_nanos(delay.min(60 * SECOND))).await;
+                    wait(Duration::from_nanos(delay.min(60 * SECOND))).await;
                 }
                 // The session may have opened during the probe. Never run two
-                // connections at once or consume a scheduled attempt here.
+                // connections at once.
                 continue;
             }
             let Some(session) = current else {
                 self.status().phase = "market_closed";
                 // After the startup check, wait for the next capture window.
                 // Recheck the calendar after a wall-clock correction.
-                let wait = session.map_or(3600 * SECOND, |s| {
+                let delay = session.map_or(3600 * SECOND, |s| {
                     (s.open - START_EARLY)
                         .checked_sub(now)
                         .unwrap_or(3600 * SECOND)
                 });
-                sleep(Duration::from_nanos(wait.min(3600 * SECOND))).await;
+                wait(Duration::from_nanos(delay.min(3600 * SECOND))).await;
                 continue;
             };
-            if self.status().attempts >= MAX_ATTEMPTS {
-                self.status().phase = "attempts_exhausted";
-                sleep(Duration::from_nanos(session.close - now)).await;
-                continue;
-            }
-            let attempt = {
+            {
                 let mut view = self.status();
-                view.attempts += 1;
+                view.attempts = view.attempts.saturating_add(1);
                 view.phase = "connecting";
                 view.reason = None;
                 view.reset_segment();
-                view.attempts
-            };
-            let result = self.connect(date, session).await;
-            if let Err(fault) = result {
-                self.status().note_preflight(Err(fault), (self.clock)());
             }
+            let (result, sustained) = self.connect_with(&mut dial, date, session).await;
             let Err(err) = result else {
-                self.seal()?;
+                self.seal().await?;
+                streak = 0;
                 continue;
             };
-            let fault = self.interrupt(err);
+            self.status().note_preflight(Err(err), (self.clock)());
+            let fault = if err.sealable_interruption() {
+                {
+                    let mut s = self.status();
+                    s.phase = "sealing";
+                    s.reason = Some(err.name());
+                }
+                self.seal_interrupted().await?;
+                err
+            } else {
+                self.interrupt(err).await
+            };
             if !fault.transient() {
                 return Err(fault);
             }
+            streak = if sustained {
+                1
+            } else {
+                streak.saturating_add(1)
+            };
             self.status().reason = Some(fault.name());
-            if attempt < MAX_ATTEMPTS {
+            let delay = retry_delay(fault, streak, session, (self.clock)());
+            if !delay.is_zero() {
                 self.status().phase = "backoff";
-                sleep(retry_delay(fault, attempt, session, (self.clock)())).await;
+                wait(delay).await;
             }
         }
     }
@@ -450,14 +510,27 @@ impl<C: Fn() -> u64> Observer<C> {
         result
     }
 
-    async fn connect(&mut self, date: NaiveDate, session: Session) -> Result<(), Fault> {
-        let mut ws = socket::connect().await?;
+    async fn connect_with<S, D, DFut>(
+        &mut self,
+        dial: &mut D,
+        date: NaiveDate,
+        session: Session,
+    ) -> (Result<(), Fault>, bool)
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+        D: FnMut() -> DFut,
+        DFut: Future<Output = Result<WebSocketStream<S>, Fault>>,
+    {
+        let mut ws = match dial().await {
+            Ok(ws) => ws,
+            Err(e) => return (Err(e), false),
+        };
         let connection = (self.clock)();
         if connection >= session.close {
-            return Ok(());
+            return (Ok(()), false);
         }
         if connection < session.open - START_EARLY {
-            return Err(Fault::Clock);
+            return (Err(Fault::Clock), false);
         }
         {
             let mut s = self.status();
@@ -465,12 +538,17 @@ impl<C: Fn() -> u64> Observer<C> {
             s.connection = Some(connection);
         }
         let symbols = STREAM_SYMBOLS.map(String::from);
-        let mut wire = IexWire::new(IEX_RELAY_URL, connection, session, &symbols, &LOTS)?;
+        let mut wire = match IexWire::new(IEX_RELAY_URL, connection, session, &symbols, &LOTS) {
+            Ok(wire) => wire,
+            Err(e) => return (Err(e.into()), false),
+        };
         let result = self
             .stream(&mut ws, &mut wire, connection, date, session, &symbols)
             .await;
         wire.disconnect();
-        result
+        let sustained =
+            self.recorder.is_some() && (self.clock)().saturating_sub(connection) >= STABLE_STREAM;
+        (result, sustained)
     }
 
     async fn stream<S: AsyncRead + AsyncWrite + Unpin>(
@@ -652,27 +730,16 @@ async fn subscription_ack<S: AsyncRead + AsyncWrite + Unpin>(
         .map_err(|_| Fault::SubscriptionTimeout)?
 }
 
-// An occupied stream is never displaced. Reserve the last connection for
-// regular hours even when a mixture of transport failures occurs pre-open.
-fn retry_delay(fault: Fault, attempt: u8, session: Session, now: u64) -> Duration {
-    let base = if fault == Fault::Provider(406) {
-        60
+// Private-relay reconnects never open a new upstream Alpaca connection.
+// Recover quickly across relay restarts, cap sustained flaps, and never sleep past close.
+fn retry_delay(fault: Fault, streak: u32, session: Session, now: u64) -> Duration {
+    let idx = usize::try_from(streak.saturating_sub(1)).unwrap_or(usize::MAX);
+    let secs = if fault == Fault::Provider(406) {
+        PROVIDER_LIMIT_DELAYS_SECS[idx.min(PROVIDER_LIMIT_DELAYS_SECS.len() - 1)]
     } else {
-        30
+        RETRY_DELAYS_SECS[idx.min(RETRY_DELAYS_SECS.len() - 1)]
     };
-    let backoff = Duration::from_secs(base << (attempt - 1));
-    if attempt >= MAX_ATTEMPTS - 2 {
-        let next = if attempt == MAX_ATTEMPTS - 2 {
-            session.open - 60 * SECOND
-        } else {
-            session.open + 60 * SECOND
-        };
-        let reserve = next.saturating_sub(now);
-        if now < session.open {
-            return Duration::from_nanos(reserve.max(SECOND));
-        }
-    }
-    backoff
+    Duration::from_secs(secs).min(Duration::from_nanos(session.close.saturating_sub(now)))
 }
 fn in_window(session: Session, now: u64) -> bool {
     (session.open - START_EARLY..session.close).contains(&now)
@@ -734,6 +801,7 @@ async fn run(
     };
     observer
         .seal()
+        .await
         .map_err(|_| io::Error::other("capture finalization failed"))?;
     result
 }

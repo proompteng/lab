@@ -429,24 +429,32 @@ Confirm the current Restate registration's label selector before comparing worke
   and do not infer a current outage from a resolved notification or a later healthy sample.
   Warmup, a bound decision, cutoff, and ordinary abstention do not trigger this alert. Restore the failed input owner;
   do not relax freshness, admission, risk, or authority gates or force a trade.
-- `BaynPremarketReplayMissing` fires at 09:25 New York time if the scheduled replay lacks a successful result.
+- `BaynPremarketReplayMissing` fires at 09:25 New York time if the strict preopen `bayn-premarket.yml` replay
+  (`job_family="replay"`) lacks a successful result in the past hour. `mode=diagnostic` runs `diagnostic-replay`
+  instead of `replay` and cannot clear this alert.
   The rule stops evaluating the deadline at the open. A resolution then does not prove a replay passed.
-  Compare the scheduled workflow start and completion times with the session. A successful synthetic Jev
+  Compare the CronJob dispatch and workflow completion times with the session. A successful synthetic Jev
   probe alone cannot establish a successful premarket replay.
   If `TorghutWSForwarderNotReady` also fires, inspect `torghut_ws_readyz_gate_status` and
   `torghut_ws_readyz_error_class` for the affected channel. While this critical email alert fires,
   Alertmanager inhibits only the duplicate `KafkaDependentDeploymentUnavailable` email for
   `bayn/torghut-ws`. Both rules remain visible. A deployment outage without that feed alert pages independently.
-  Check the 08:45 BAYN premarket workflow summary for the deployed revision and failed stage. The 08:40 weekday
-  Jev probe runs in the existing Bayn research worker. Read the shared Restate handler with
-  `POST /BaynJevRehearsal/daily/status` and `{}`. Verify `enabled`, the deployed revision, today's `lastReceipt`
-  and the following weekday's `nextScheduledFor`. The 08:40 New York slot expires at 08:42. The probe sends one
-  synthetic request through the existing proxy. A valid veto passes. A missing, late or ambiguous response
-  does not qualify. Never rerun an ambiguous request. A durable claim prevents a crash from spending twice.
-  The scheduled check requires a successful receipt for this session's slot within the past 45 minutes.
-  If GitHub has not started the scheduled check by 08:45 New York time, dispatch the same strict check from main.
-  Run `gh workflow run bayn-premarket.yml --ref main -f mode=preopen` and verify its receipt and replay finish.
-  This consumes the existing receipt and uses a simulated broker. The dispatch cannot erase a missing scheduled run.
+  The single scheduled trigger is `CronJob/bayn-premarket-dispatch` in `namespace: arc`
+  (`45 8 * * 1-5`, `timeZone: America/New_York`, managed under `argocd/applications/observability/ci/`),
+  which replaced the retired GitHub Actions `on.schedule` trigger. Check
+  `kubectl -n arc get jobs -l app.kubernetes.io/name=bayn-premarket-dispatch` and the job logs for dispatch
+  acceptance, idempotent skips, window rejections, or API errors. Check the 08:45 BAYN premarket workflow summary
+  for the deployed revision and failed stage. The 08:40 weekday Jev probe runs in the existing Bayn research worker.
+  Read the shared Restate handler with `POST /BaynJevRehearsal/daily/status` and `{}`. Verify `enabled`, the deployed
+  revision, today's `lastReceipt` and the following weekday's `nextScheduledFor`. The 08:40 New York slot expires at
+  08:42. The probe sends one synthetic request through the existing proxy. A valid veto passes. A missing, late or
+  ambiguous response does not qualify. Never rerun an ambiguous request. A durable claim prevents a crash from
+  spending twice. The strict preopen check requires a successful receipt for this session's slot within the past
+  45 minutes.
+  If the CronJob has not dispatched the strict check by 08:45 New York time, dispatch the same strict check from main.
+  Run `gh workflow run bayn-premarket.yml --ref main -f mode=preopen` and verify its receipt and `replay` job finish
+  before 09:25 New York time. This reuses the existing 08:40 receipt with no extra Jev spend and uses a simulated
+  broker. A recovery dispatch cannot erase a missed scheduled run.
   On a disconnected feed or stale IEX quote, the strict check refreshes both Kargo manifests and runtime evidence
   every 30 seconds through 09:04. Other transient failures have up to four attempts 15 seconds apart. It requires
   `torghut_ws_readyz_status == 1`, finite positive Flink uptime and a completed replay before 09:25.

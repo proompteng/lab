@@ -30,6 +30,7 @@ docker run --detach --name "$container" --network none --read-only \
   --entrypoint /usr/sbin/squid "$image" -f /etc/squid/squid.conf -NYC >/dev/null
 
 verify_proxy() {
+  docker exec "$container" /usr/sbin/squid -f /etc/squid/squid.conf -k parse
   local ready=false
   for _ in {1..40}; do
     if [[ "$(docker inspect --format '{{.State.Running}}' "$container")" != true ]]; then

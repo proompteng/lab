@@ -17,7 +17,7 @@ import { isBrokerManagedAlphaTarget } from '../../strategy/runtime-decision'
 import { withObservedStage } from '../../telemetry'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../../time'
 import { executionCloseMarketDataDiagnostics } from '../decision-builder/contracts'
-import { prepareProtectionClosingExecutionCycleDecision } from '../decision-builder'
+import { managedExitHoldDueAt, prepareProtectionClosingExecutionCycleDecision } from '../decision-builder'
 import type {
   ExecutionCapability,
   ObserveAutonomousCycleInput,
@@ -175,7 +175,15 @@ export const executeProtectionReleaseClose = (
       Effect.catchTags({
         ExecutionCloseAwaitingMarketData: (failure) =>
           Effect.gen(function* () {
-            if (failure.quotePending !== true || (yield* currentUtcInstant) >= cutoff) return undefined
+            const now = yield* currentUtcInstant
+            if (failure.quotePending !== true || now >= cutoff) return undefined
+            let nextWakeAt = cutoff
+            const holdDueAt = managedExitHoldDueAt(evidence.trigger.evidence.portfolio, [
+              evidence.protectionClose.symbol,
+            ])
+            if (holdDueAt !== undefined && holdDueAt > now && holdDueAt < nextWakeAt) {
+              nextWakeAt = holdDueAt
+            }
             yield* Effect.logInfo('Execution close awaits market data').pipe(
               Effect.annotateLogs({
                 cycleId: reference.cycleId,
@@ -186,6 +194,7 @@ export const executeProtectionReleaseClose = (
               _tag: 'Wait' as const,
               observedAt: failure.observedAt,
               waitReason: 'CLOSE_QUOTE_PENDING' as const,
+              nextWakeAt,
             }
           }),
         ExecutionCloseAwaitingReconciliation: () => Effect.void,
