@@ -1,7 +1,6 @@
-import { xenonPaperEntryLimits } from './xenon-capital'
+import { cappedMicros, xenonPaperEntryLimits } from './xenon-capital'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { quantityScale } from '../quantity'
-import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { defaultXenonIntradayCorePolicy, XENON_TRIPLE_RISK_MULTIPLIER } from '../strategy/xenon-intraday-core/policy'
 import {
   CENT_MICROS,
@@ -31,7 +30,7 @@ import {
 import { evaluateFundedF1Pair } from '../strategy/xenon-intraday-core/opening-pair-economics'
 import {
   fundXenonEntry,
-  maxExecutableV60PerOrderShares,
+  maxExecutableV60Shares,
   type FundedXenonEntry,
   type XenonFundingObservation,
 } from './xenon-orders'
@@ -70,20 +69,6 @@ const clampNonNegative = (value: bigint): bigint => (value > 0n ? value : 0n)
 const fundedEntryPriceMicros = (funded: FundedXenonEntry): bigint => {
   const levels = funded.exitPlan.levels
   return BigInt('minimumEntryPriceMicros' in levels ? levels.minimumEntryPriceMicros : levels.maximumEntryPriceMicros)
-}
-
-const quoteExposureReferenceMicros = (
-  observation: XenonFundingObservation,
-  order: XenonPlannedEnterOrder,
-  fallbackMicros: bigint,
-): bigint => {
-  const quote = observation.snapshot.latestQuotes[order.symbol]
-  if (quote === undefined) return fallbackMicros
-  const parsed =
-    order.side === 'SHORT'
-      ? priceNumberToMicros(quote.bidPrice, 'bid', 'DOWN')
-      : priceNumberToMicros(quote.askPrice, 'ask', 'UP')
-  return Result.isSuccess(parsed) && parsed.success > 0n ? parsed.success : fallbackMicros
 }
 
 export const fundV59Order = (
@@ -229,24 +214,14 @@ export const selectFundedXenonBasket = (
       string,
       NonNullable<XenonFundingObservation['portfolio']>['brokerState']['positions'][number]
     >()
-    let heldGrossMicros = 0n
-    let heldNetMicros = 0n
     if (isV60) {
       for (const position of observation.portfolio?.brokerState.positions ?? []) {
-        const qty = BigInt(position.quantityAtoms)
-        if (qty === 0n) continue
-        heldPositionBySymbol.set(position.symbol, position)
-        const absMv = absBigInt(BigInt(position.marketValueMicros))
-        heldGrossMicros += absMv
-        heldNetMicros += qty < 0n ? -absMv : absMv
+        if (BigInt(position.quantityAtoms) !== 0n) heldPositionBySymbol.set(position.symbol, position)
       }
     }
-    const {
-      maxGrossExposureMicros: effectiveMaxGrossMicros,
-      maxNetExposureMicros: effectiveMaxNetMicros,
-      maxSymbolExposureMicros: effectiveMaxPerSymbolMicros,
-    } = xenonPaperEntryLimits(equityMicros, isV60TripleRisk)
-    const effectiveRemainingGrossMicros = clampNonNegative(effectiveMaxGrossMicros - heldGrossMicros)
+    const { heldNetMicros, maxPortfolioNetMicros, remainingGrossMicros } = capacity
+    const paperLimits = xenonPaperEntryLimits(equityMicros, isV60TripleRisk)
+    const maxSymbolMicros = cappedMicros(paperLimits.maxOrderNotionalMicros, paperLimits.maxSymbolExposureMicros)
     const origF1DirMicros = isF1Plan ? (plannedF1DirNotionalMicros ?? 0n) : 0n
     const f1MinOrderNotionalMicros = usdToNotionalMicros(defaultXenonIntradayCorePolicy.minOrderNotionalUsd)
     const featureFlagOption = options?.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags }
@@ -362,19 +337,31 @@ export const selectFundedXenonBasket = (
           const unitPriceMicros = maxBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
           let effectiveTargetMicros = order.notionalMicros
           if (isP2Plan && unitPriceMicros > 0n) {
-            const nominalWholeShares = order.notionalMicros / unitPriceMicros
-            const execFit = yield* maxExecutableV60PerOrderShares({
+            const heldEntryPriceMicros =
+              order.side === 'SHORT'
+                ? minBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
+                : maxBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
+            const heldExposurePriceMicros = maxBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
+            const nominalWholeShares = heldEntryPriceMicros > 0n ? order.notionalMicros / heldEntryPriceMicros : 0n
+            const maxSymbolWeightBps = BigInt(Math.round(observation.protocol.maximumSymbolWeight * 10_000))
+            const maxSymbolWeightShares =
+              equityMicros > 0n && heldEntryPriceMicros > 0n
+                ? (equityMicros * maxSymbolWeightBps) / (10_000n * heldEntryPriceMicros)
+                : 0n
+            const heldUpperShares = minBigInt(nominalWholeShares, maxSymbolWeightShares)
+            const execFit = yield* maxExecutableV60Shares({
               protocol: observation.protocol,
               symbol: order.symbol,
               side: order.side,
               feeAt: observation.snapshot.manifest.rangeEndAt,
-              entryPriceMicros: unitPriceMicros,
-              exposurePriceMicros: unitPriceMicros,
+              entryPriceMicros: heldEntryPriceMicros,
+              exposurePriceMicros: heldExposurePriceMicros,
               stopLimitPriceMicros: order.bracketMicros.stopLimitPriceMicros,
-              upperShares: nominalWholeShares,
-              maxSymbolExposureMicros: effectiveMaxPerSymbolMicros,
-              perOrderRiskBudgetMicros: capacity.perOrderRiskBudgetMicros,
+              upperShares: heldUpperShares,
+              maxSymbolExposureMicros: maxSymbolMicros,
+              riskBudgetMicros: capacity.perOrderRiskBudgetMicros,
             })
+            if (execFit.shares > 0n && heldWholeShares >= execFit.shares) continue
             if (execFit.shares < nominalWholeShares) {
               effectiveTargetMicros = minBigInt(order.notionalMicros, execFit.shares * unitPriceMicros)
             }
@@ -389,8 +376,8 @@ export const selectFundedXenonBasket = (
         }
       }
 
-      // Probe proportional funding from raw nominal ratios before checking size-sensitive liquidity gates.
-      // For P2, raw dollar targets are not a ceiling: per-order risk caps and whole shares can make a larger scale fit.
+      // Probe proportional funding before testing a larger order against size-sensitive liquidity gates.
+      // Raw dollar targets are not a ceiling: per-order risk caps and whole shares can make a larger scale fit.
       let rawGross = 0n
       let rawBp = 0n
       let rawNet = 0n
@@ -401,30 +388,30 @@ export const selectFundedXenonBasket = (
         rawNet += order.side === 'SHORT' ? -order.notionalMicros : order.notionalMicros
         if (order.notionalMicros > rawMaxLeg) rawMaxLeg = order.notionalMicros
       }
-      let upperPpb = heldCapPpb
+      let probePpb = heldCapPpb
       if (rawGross > 0n) {
-        upperPpb = minBigInt(upperPpb, (effectiveRemainingGrossMicros * BASKET_SCALE_DENOM) / rawGross)
+        probePpb = minBigInt(probePpb, (remainingGrossMicros * BASKET_SCALE_DENOM) / rawGross)
       }
       if (rawBp > 0n) {
-        upperPpb = minBigInt(upperPpb, (clampNonNegative(capacity.buyingPowerMicros) * BASKET_SCALE_DENOM) / rawBp)
+        probePpb = minBigInt(probePpb, (clampNonNegative(capacity.buyingPowerMicros) * BASKET_SCALE_DENOM) / rawBp)
       }
       if (rawNet > 0n) {
-        upperPpb = minBigInt(
-          upperPpb,
-          (clampNonNegative(effectiveMaxNetMicros - heldNetMicros) * BASKET_SCALE_DENOM) / rawNet,
+        probePpb = minBigInt(
+          probePpb,
+          (clampNonNegative(maxPortfolioNetMicros - heldNetMicros) * BASKET_SCALE_DENOM) / rawNet,
         )
       } else if (rawNet < 0n) {
-        upperPpb = minBigInt(
-          upperPpb,
-          (clampNonNegative(effectiveMaxNetMicros + heldNetMicros) * BASKET_SCALE_DENOM) / -rawNet,
+        probePpb = minBigInt(
+          probePpb,
+          (clampNonNegative(maxPortfolioNetMicros + heldNetMicros) * BASKET_SCALE_DENOM) / -rawNet,
         )
-      } else if (absBigInt(heldNetMicros) > effectiveMaxNetMicros) {
-        upperPpb = 0n
+      } else if (absBigInt(heldNetMicros) > maxPortfolioNetMicros) {
+        probePpb = 0n
       }
       if (rawMaxLeg > 0n) {
-        upperPpb = minBigInt(upperPpb, (effectiveMaxPerSymbolMicros * BASKET_SCALE_DENOM) / rawMaxLeg)
+        probePpb = minBigInt(probePpb, (maxSymbolMicros * BASKET_SCALE_DENOM) / rawMaxLeg)
       }
-      if (upperPpb <= 0n) return undefined
+      if (probePpb <= 0n) return undefined
 
       const evaluateScaledBasket = (scalePpb: bigint) =>
         Result.gen(function* () {
@@ -438,8 +425,8 @@ export const selectFundedXenonBasket = (
           let sumOpenRisk = 0n
           let fundedHedgeNotionalMicros = 0n
           let fundedDirNotionalMicros = 0n
-          let prefixNetAtEntry = heldNetMicros
-          let prefixNetAtExposure = heldNetMicros
+          let minNet = heldNetMicros
+          let maxNet = heldNetMicros
           let fitsPrefixNet = true
           let fitsPerSymbol = true
           let anyDisproportionatelyClipped = false
@@ -464,60 +451,30 @@ export const selectFundedXenonBasket = (
             if (funded === null) continue
             const entryPriceMicros = fundedEntryPriceMicros(funded)
             const shares = BigInt(funded.exitPlan.maximumQuantityAtoms) / quantityScale
-            const requestedShares = entryPriceMicros > 0n ? scaledNotionalMicros / entryPriceMicros : 0n
-            const expectedLegShares = funded.perOrderMaxShares ?? requestedShares
-            if (unfilledBasketOrders.length > 1 && shares < expectedLegShares) {
+            const economics = funded.conservativeEconomics
+            if (economics === undefined || funded.perOrderMaxShares === undefined) continue
+            if (unfilledBasketOrders.length > 1 && shares < funded.perOrderMaxShares) {
               anyDisproportionatelyClipped = true
             }
-            const quoteRefMicros = quoteExposureReferenceMicros(observation, order, entryPriceMicros)
-            const exposurePriceMicros =
-              funded.tradeAnchoredEntryDecision?.recoveredFromWideIexSpread === true
-                ? entryPriceMicros
-                : maxBigInt(entryPriceMicros, quoteRefMicros)
-            const legEntryNotionalMicros = shares * entryPriceMicros
-            const legExposureMicros = shares * exposurePriceMicros
-            if (legExposureMicros > effectiveMaxPerSymbolMicros) {
-              fitsPerSymbol = false
-            }
-
-            let legBpMicros: bigint
-            let legOpenRiskMicros: bigint
-            if ('collateralMicros' in funded.exitPlan) {
-              const sellFeesMicros = clampNonNegative(
-                legEntryNotionalMicros - BigInt(funded.exitPlan.saleNetProceedsMicros),
-              )
-              legBpMicros =
-                maxBigInt(BigInt(funded.exitPlan.collateralMicros), (legExposureMicros * 3n + 1n) / 2n) + sellFeesMicros
-              legOpenRiskMicros = clampNonNegative(-BigInt(funded.exitPlan.estimatedStopPnlMicros))
-            } else {
-              const buyFeesMicros = clampNonNegative(
-                BigInt(funded.exitPlan.acquisitionCostMicros) - legEntryNotionalMicros,
-              )
-              legBpMicros = maxBigInt(BigInt(funded.exitPlan.acquisitionCostMicros), legExposureMicros + buyFeesMicros)
-              legOpenRiskMicros = clampNonNegative(
-                BigInt(funded.exitPlan.acquisitionCostMicros) - BigInt(funded.exitPlan.estimatedStopNetMicros),
-              )
-            }
+            const { notionalMicros, exposureNotionalMicros, requiredBuyingPowerMicros, conservativeStopLossMicros } =
+              economics
             if (
-              capacity.perOrderRiskBudgetMicros !== undefined &&
-              legOpenRiskMicros > capacity.perOrderRiskBudgetMicros
+              exposureNotionalMicros > maxSymbolMicros ||
+              conservativeStopLossMicros > capacity.perOrderRiskBudgetMicros
             ) {
               fitsPerSymbol = false
             }
-
-            sumExposure += legExposureMicros
-            sumBp += legBpMicros
-            sumOpenRisk += legOpenRiskMicros
             if (isF1Plan) {
-              if (order.tag === 'F1_MEGA_HEDGE') fundedHedgeNotionalMicros += legEntryNotionalMicros
-              else fundedDirNotionalMicros += legEntryNotionalMicros
+              if (order.tag === 'F1_MEGA_HEDGE') fundedHedgeNotionalMicros += notionalMicros
+              else fundedDirNotionalMicros += notionalMicros
             }
-            prefixNetAtEntry += order.side === 'SHORT' ? -legEntryNotionalMicros : legEntryNotionalMicros
-            prefixNetAtExposure += order.side === 'SHORT' ? -legExposureMicros : legExposureMicros
-            if (
-              absBigInt(prefixNetAtEntry) > effectiveMaxNetMicros ||
-              absBigInt(prefixNetAtExposure) > effectiveMaxNetMicros
-            ) {
+            sumExposure += exposureNotionalMicros
+            sumBp += requiredBuyingPowerMicros
+            sumOpenRisk += conservativeStopLossMicros
+            // Mixed legs can fill at different ends of their respective price ranges.
+            minNet += order.side === 'SHORT' ? -exposureNotionalMicros : notionalMicros
+            maxNet += order.side === 'SHORT' ? -notionalMicros : exposureNotionalMicros
+            if (minNet < -maxPortfolioNetMicros || maxNet > maxPortfolioNetMicros) {
               fitsPrefixNet = false
             }
             entries.push({ order, funded, entryPriceMicros })
@@ -529,7 +486,7 @@ export const selectFundedXenonBasket = (
             !anyDisproportionatelyClipped &&
             fitsPerSymbol &&
             fitsPrefixNet &&
-            heldGrossMicros + sumExposure <= effectiveMaxGrossMicros &&
+            sumExposure <= remainingGrossMicros &&
             sumBp <= capacity.buyingPowerMicros &&
             sumOpenRisk <= capacity.remainingOpenRiskMicros
 
@@ -577,39 +534,36 @@ export const selectFundedXenonBasket = (
         return minPpb
       }
 
-      const evalAtUpper = yield* evaluateScaledBasket(upperPpb)
+      // The first F1 order is the hedge. Unused directional dollars must not increase its
+      // post-veto share of the portfolio. Later orders are bounded by the actual hedge fill.
+      const openingHedge = unfilledBasketOrders.some((order) => order.tag === 'F1_MEGA_HEDGE')
+      const maxScalePpb = openingHedge ? probePpb : heldCapPpb
+      const probe = yield* evaluateScaledBasket(probePpb)
       let low: bigint
       let high: bigint
-      let bestEval: typeof evalAtUpper
-      if (!evalAtUpper.complete) {
-        if (!isP2Plan || upperPpb >= heldCapPpb) return undefined
-        const evalAtFull = yield* evaluateScaledBasket(heldCapPpb)
-        if (!evalAtFull.complete) return undefined
-        if (evalAtFull.fitsAggregate) return evalAtFull.entries[0]?.funded
-        const minOneSharePpb = minOneSharePpbFor(evalAtFull.entries)
-        if (minOneSharePpb >= heldCapPpb) return undefined
-        const evalAtMin = yield* evaluateScaledBasket(minOneSharePpb)
-        if (!evalAtMin.fitsAggregate) return undefined
-        low = minOneSharePpb
-        high = heldCapPpb - 1n
-        bestEval = evalAtMin
-      } else if (evalAtUpper.fitsAggregate) {
-        if (!isP2Plan || upperPpb >= heldCapPpb) {
-          return f1PairAdmitted(evalAtUpper) ? evalAtUpper.entries[0]?.funded : undefined
+      let bestEval: typeof probe
+      if (probe.fitsAggregate) {
+        if (probePpb >= maxScalePpb) {
+          return f1PairAdmitted(probe) ? probe.entries[0]?.funded : undefined
         }
-        const evalAtFull = yield* evaluateScaledBasket(heldCapPpb)
-        if (evalAtFull.fitsAggregate) return evalAtFull.entries[0]?.funded
-        low = upperPpb
-        high = heldCapPpb - 1n
-        bestEval = evalAtUpper
+        const full = yield* evaluateScaledBasket(maxScalePpb)
+        if (full.fitsAggregate) {
+          return f1PairAdmitted(full) ? full.entries[0]?.funded : undefined
+        }
+        low = probePpb
+        high = maxScalePpb - 1n
+        bestEval = probe
       } else {
-        const minOneSharePpb = minOneSharePpbFor(evalAtUpper.entries)
-        if (minOneSharePpb >= upperPpb) return undefined
-        const evalAtMin = yield* evaluateScaledBasket(minOneSharePpb)
-        if (!evalAtMin.fitsAggregate) return undefined
-        low = minOneSharePpb
-        high = upperPpb - 1n
-        bestEval = evalAtMin
+        const boundEval = probe.complete || probePpb >= maxScalePpb ? probe : yield* evaluateScaledBasket(maxScalePpb)
+        if (!boundEval.complete) return undefined
+        if (boundEval.fitsAggregate) {
+          return f1PairAdmitted(boundEval) ? boundEval.entries[0]?.funded : undefined
+        }
+        low = minOneSharePpbFor(boundEval.entries)
+        high = (boundEval === probe ? probePpb : maxScalePpb) - 1n
+        if (low > high) return undefined
+        bestEval = yield* evaluateScaledBasket(low)
+        if (!bestEval.fitsAggregate) return undefined
       }
       while (low < high) {
         const mid = (low + high + 1n) / 2n

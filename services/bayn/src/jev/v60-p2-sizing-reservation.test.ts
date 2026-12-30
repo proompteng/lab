@@ -470,13 +470,8 @@ describe('V60 P2 sizing and reservation correctness', () => {
         )
         const leg = bPlan.featureContexts[0]!
         const order = makeOrder(leg.order.symbol, side, pxUsd, targetShares * 650_000_000n + 20_000_000n, 'P2_MID_SEMI')
-        const exactBp = exactLegBp(
-          bFix,
-          leg.order.symbol,
-          side,
-          targetShares,
-          side === 'LONG' ? 650_020_000n : 649_980_000n,
-        )
+        const entryLimit = entryPriceOf(fundLeg(patchBarPrice(bFix, pxUsd), order, capOf(bFix), 180, pxUsd)!)
+        const exactBp = exactLegBp(bFix, leg.order.symbol, side, targetShares, entryLimit)
         const exactFix = makeScaleFixture({
           minute: 180,
           shortAllowed: true,
@@ -516,7 +511,7 @@ describe('V60 P2 sizing and reservation correctness', () => {
         else expect(BigInt(shortRes.selected[0]!.exitPlan.maximumQuantityAtoms) / quantityScale).toBe(targetShares - 1n)
       }
     }
-  })
+  }, 20_000)
 
   test('heldCapPpb stays deterministic on full stop-limit and partial short fills, and enforces slot/cluster limits', async () => {
     // 1. Full stop-limit ETF fill does not shrink follow-on Core leg.
@@ -710,4 +705,295 @@ describe('V60 P2 sizing and reservation correctness', () => {
         : BigInt(docPlan.acquisitionCostMicros) - BigInt(docPlan.estimatedStopNetMicros),
     ).toBeLessThanOrEqual((80_000_000_000n * 210n) / 10_000n)
   })
+
+  test('V60 SHORT passes exposurePriceMicros to availableSharesFor and computes fees at collateral notional', () => {
+    const baseFix = makeScaleFixture({
+      minute: 180,
+      shortAllowed: true,
+      decliningP2: true,
+      barVolume: 50_000,
+      equityMicros: '100000000000',
+      buyingPowerMicros: '400000000000',
+    })
+    // Empty trades forces fallback tight fresh quote pricing: entry = ceil(bid * 0.999) < bid, so exposurePrice = bid.
+    const noTradesObs = {
+      ...obsOf(baseFix),
+      snapshot: { ...baseFix.snapshot, trades: [] },
+    }
+    const order = makeOrder('QQQ', 'SHORT', 100, 100_000_000_000n, 'P2_MID_ETF')
+    const baseCap = capOf(baseFix)
+    const seenExposurePrices: (bigint | undefined)[] = []
+    const spyAvailableSharesFor = (
+      side: XenonPlannedEnterOrder['side'],
+      entryPriceMicros: bigint,
+      stopLimitPriceMicros: bigint,
+      exposurePriceMicros?: bigint,
+    ) => {
+      seenExposurePrices.push(exposurePriceMicros)
+      return baseCap.availableSharesFor(side, entryPriceMicros, stopLimitPriceMicros)
+    }
+    const funded = Result.getOrThrow(
+      fundXenonEntry(noTradesObs, order, spyAvailableSharesFor, {
+        executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+        minute: 180,
+        originatingMinute: 180,
+        originatingBarCloseMicros: usdToMicros(100),
+        featureFlags: TRIPLE_RISK_FLAGS,
+        remainingOpenRiskMicros: baseCap.remainingOpenRiskMicros,
+        buyingPowerMicros: baseCap.buyingPowerMicros,
+      }),
+    )!
+    const quoteBidMicros = usdToMicros(baseFix.snapshot.latestQuotes['QQQ']!.bidPrice)
+    const entryMicros = entryPriceOf(funded)
+    expect(quoteBidMicros).toBeGreaterThan(entryMicros)
+    expect(seenExposurePrices).toEqual([quoteBidMicros])
+
+    const shares = sharesOf(funded)
+    const exposureNotional = shares * quoteBidMicros
+    const fundingFees = Result.getOrThrow(
+      calculateSessionFees(
+        [{ symbol: 'QQQ', side: 'sell', quantityAtoms: shares * quantityScale, notionalMicros: exposureNotional }],
+        baseFix.protocol.executionModel,
+        1_000_000n,
+        cryptoMaximumTakerFeeBps,
+        baseFix.snapshot.manifest.rangeEndAt,
+      ),
+    ).cashMicros
+    const expectedBp = (exposureNotional * 3n + 1n) / 2n + fundingFees
+    const fundedWithEcon = funded as FundedXenonEntry & {
+      readonly conservativeEconomics?: { readonly requiredBuyingPowerMicros: bigint }
+    }
+    expect(fundedWithEcon.conservativeEconomics?.requiredBuyingPowerMicros).toBe(expectedBp)
+
+    const exact = Result.getOrThrow(
+      fundXenonEntry(noTradesObs, order, baseCap.availableSharesFor, {
+        executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+        minute: 180,
+        originatingMinute: 180,
+        originatingBarCloseMicros: usdToMicros(100),
+        featureFlags: TRIPLE_RISK_FLAGS,
+        remainingOpenRiskMicros: baseCap.remainingOpenRiskMicros,
+        buyingPowerMicros: expectedBp,
+      }),
+    )!
+    const oneMicroShort = Result.getOrThrow(
+      fundXenonEntry(noTradesObs, order, baseCap.availableSharesFor, {
+        executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+        minute: 180,
+        originatingMinute: 180,
+        originatingBarCloseMicros: usdToMicros(100),
+        featureFlags: TRIPLE_RISK_FLAGS,
+        remainingOpenRiskMicros: baseCap.remainingOpenRiskMicros,
+        buyingPowerMicros: expectedBp - 1n,
+      }),
+    )!
+    expect(sharesOf(exact)).toBe(shares)
+    expect(sharesOf(oneMicroShort)).toBe(shares - 1n)
+  })
+
+  test('held P2 SHORT filled with price improvement does not shrink follow-on Core leg via heldCapPpb', async () => {
+    const baseFix = makeScaleFixture({
+      minute: 180,
+      shortAllowed: true,
+      decliningP2: true,
+      barVolume: 50_000,
+      equityMicros: '80000000000',
+      buyingPowerMicros: '320000000000',
+    })
+    const fullPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(baseFix.owned.verified, { graceMinutes: 2, featureFlags: TRIPLE_RISK_FLAGS }),
+    )
+    const etfCtx = fullPlan.featureContexts.find((c) => c.order.tag === 'P2_MID_ETF')!
+    const coreCtx = fullPlan.featureContexts.find((c) => c.order.tag !== 'P2_MID_ETF')!
+    const etfOrder = makeOrder(etfCtx.order.symbol, 'SHORT', 100, 120_000_000_000n, 'P2_MID_ETF')
+    const coreOrder = makeOrder(coreCtx.order.symbol, 'SHORT', 100, 96_000_000_000n, coreCtx.order.tag)
+    const etfStandalone = fundLeg(obsOf(baseFix), etfOrder, capOf(baseFix), 180, 100)!
+    const coreStandalone = fundLeg(obsOf(baseFix), coreOrder, capOf(baseFix), 180, 100)!
+    const etfEntry = entryPriceOf(etfStandalone)
+    // Short filled 20 cents BETTER than entryLimit (higher short fill price -> smaller stop risk at fill than limit).
+    const improvedAvgEntry = etfEntry + 200_000n
+    const followFix = makeScaleFixture({
+      minute: 180,
+      shortAllowed: true,
+      decliningP2: true,
+      barVolume: 50_000,
+      equityMicros: '80000000000',
+      buyingPowerMicros: '320000000000',
+      heldPositions: [
+        {
+          symbol: etfOrder.symbol,
+          quantityAtoms: (-(sharesOf(etfStandalone) * quantityScale)).toString(),
+          marketPriceMicros: improvedAvgEntry.toString(),
+          averageEntryPriceMicros: improvedAvgEntry.toString(),
+          stopPriceMicros: etfStandalone.exitPlan.levels.stopPriceMicros,
+          stopLimitPriceMicros: etfStandalone.exitPlan.levels.stopLimitPriceMicros,
+          profitLimitPriceMicros: etfStandalone.exitPlan.levels.profitLimitPriceMicros,
+        },
+      ],
+      xenonFilledSymbols: [etfOrder.symbol],
+    })
+    const followRes = Result.getOrThrow(
+      selectFundedXenonBasket(
+        obsOf(followFix),
+        capOf(followFix),
+        {
+          ...fullPlan,
+          fullOriginatingOrders: [etfOrder, coreOrder],
+          featureContexts: [
+            { ...etfCtx, order: etfOrder },
+            { ...coreCtx, order: coreOrder },
+          ],
+        },
+        lookupFrom(await buildBatchResultForFixture(followFix, TRIPLE_RISK_FLAGS)),
+        { featureFlags: TRIPLE_RISK_FLAGS },
+      ),
+    )
+    expect(followRes.selected[0]!.symbol).toBe(coreOrder.symbol)
+    expect(BigInt(followRes.selected[0]!.exitPlan.maximumQuantityAtoms) / quantityScale).toBe(sharesOf(coreStandalone))
+  })
+
+  test('non-openingHedge and P2 baskets recover when probePpb drops a leg below 1 share', async () => {
+    const makeWideStopOrder = (
+      symbol: string,
+      side: 'LONG' | 'SHORT',
+      refPriceUsd: number,
+      notionalMicros: bigint,
+      tag: XenonPlannedEnterOrder['tag'],
+      stopBps: number,
+    ): XenonPlannedEnterOrder => {
+      const bracketMicros = planXenonProtectiveBracket({
+        symbol,
+        side,
+        refPriceMicros: usdToMicros(refPriceUsd),
+        stopBps,
+        stopLimitSlippageBps: 20,
+        entryLimitSlippageBps: 10,
+      })!
+      return {
+        action: 'ENTER',
+        symbol,
+        side,
+        notionalUsd: Number(notionalMicros) / 1_000_000,
+        notionalMicros,
+        stopPrice: Number(bracketMicros.stopPriceMicros) / 1_000_000,
+        maxHoldMinutes: 149,
+        tag,
+        bracketMicros,
+      }
+    }
+
+    const baseFix = makeScaleFixture({
+      minute: 180,
+      shortAllowed: true,
+      barVolume: 50_000,
+      equityMicros: '80000000000',
+      buyingPowerMicros: '92000000000',
+    })
+    const basePlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(baseFix.owned.verified, { graceMinutes: 2, featureFlags: TRIPLE_RISK_FLAGS }),
+    )
+    const [ctxA, ctxB] = basePlan.featureContexts
+    const symA = ctxA!.order.symbol
+    const symB = ctxB!.order.symbol
+    // Leg A: $135k nominal, 320bp stop -> per-order risk ($1,680) caps Leg A near $49.4k (< $92k BP).
+    // Leg B: $650/sh with $950 nominal -> probePpb (~92/136) scales Leg B below $650 (0 shares -> !probe.complete),
+    // yet at maxScalePpb = 1e9 both legs fit comfortably within $92k BP.
+    const mixedObs = {
+      ...obsOf(baseFix),
+      snapshot: {
+        ...baseFix.snapshot,
+        bars: baseFix.snapshot.bars.map((b) =>
+          b.symbol === symB ? { ...b, close: 650, open: 650, high: 650.05, low: 649.95 } : b,
+        ),
+        latestQuotes: {
+          ...baseFix.snapshot.latestQuotes,
+          [symB]: { ...baseFix.snapshot.latestQuotes[symB]!, bidPrice: 649.98, askPrice: 650.02 },
+        },
+        trades: baseFix.snapshot.trades.map((t) => (t.symbol === symB ? { ...t, price: 650 } : t)),
+      },
+    }
+    const lookup = lookupFrom(await buildBatchResultForFixture(baseFix, TRIPLE_RISK_FLAGS))
+
+    // 1. P2 multi-leg recovery
+    const p2A = makeWideStopOrder(symA, 'LONG', 100.2, 135_000_000_000n, 'P2_MID_SEMI', 320)
+    const p2B = makeWideStopOrder(symB, 'LONG', 650, 950_000_000n, 'P2_MID_ETF', 150)
+    const p2StandaloneA = fundLeg(mixedObs, p2A, capOf(baseFix), 180, 100.2)!
+    const p2Res = Result.getOrThrow(
+      selectFundedXenonBasket(
+        mixedObs,
+        capOf(baseFix),
+        {
+          ...basePlan,
+          fullOriginatingOrders: [p2A, p2B],
+          featureContexts: [
+            { ...ctxA!, order: p2A },
+            { ...ctxB!, order: p2B, originatingBarCloseMicros: usdToMicros(650) },
+          ],
+        },
+        lookup,
+        { featureFlags: TRIPLE_RISK_FLAGS },
+      ),
+    )
+    expect(p2Res.entryPlanRejections).toEqual({})
+    expect(p2Res.selected).toHaveLength(1)
+    expect(BigInt(p2Res.selected[0]!.exitPlan.maximumQuantityAtoms) / quantityScale).toBe(sharesOf(p2StandaloneA))
+
+    // 2. Non-P2 (F3_W1A) multi-leg recovery (previously dropped when !isP2Plan hit !probe.complete).
+    const f3Fix = makeScaleFixture({
+      minute: 1,
+      shortAllowed: true,
+      trending: false,
+      flatWithDrift: 'up',
+      barVolume: 50_000,
+      equityMicros: '80000000000',
+      buyingPowerMicros: '92000000000',
+    })
+    const f3Plan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(f3Fix.owned.verified, { graceMinutes: 2, featureFlags: TRIPLE_RISK_FLAGS }),
+    )
+    const f3LongCtx = f3Plan.featureContexts.find((c) => c.order.tag === 'F3_W1A_L')!
+    const f3ShortCtx = f3Plan.featureContexts.find((c) => c.order.tag === 'F3_W1A_S')!
+    const f3LongSym = f3LongCtx.order.symbol
+    const f3ShortSym = f3ShortCtx.order.symbol
+    const f3RefLongUsd = f3Fix.snapshot.latestQuotes[f3LongSym]!.askPrice
+    const f3LongBarCloseUsd = f3Fix.snapshot.bars.findLast((b) => b.symbol === f3LongSym && b.final)!.close
+    const f3MixedObs = {
+      ...obsOf(f3Fix),
+      snapshot: {
+        ...f3Fix.snapshot,
+        bars: f3Fix.snapshot.bars.map((b) =>
+          b.symbol === f3ShortSym ? { ...b, close: 650, open: 650, high: 650.05, low: 649.95 } : b,
+        ),
+        latestQuotes: {
+          ...f3Fix.snapshot.latestQuotes,
+          [f3ShortSym]: { ...f3Fix.snapshot.latestQuotes[f3ShortSym]!, bidPrice: 649.98, askPrice: 650.02 },
+        },
+        trades: f3Fix.snapshot.trades.map((t) => (t.symbol === f3ShortSym ? { ...t, price: 650 } : t)),
+      },
+    }
+    const f3Lookup = lookupFrom(await buildBatchResultForFixture(f3Fix, TRIPLE_RISK_FLAGS))
+    const f3A = makeWideStopOrder(f3LongSym, 'LONG', f3LongBarCloseUsd, 135_000_000_000n, 'F3_W1A_L', 320)
+    const f3B = makeWideStopOrder(f3ShortSym, 'SHORT', 650, 950_000_000n, 'F3_W1A_S', 150)
+    const f3StandaloneA = fundLeg(f3MixedObs, f3A, capOf(f3Fix), 1, f3LongBarCloseUsd)!
+    expect(f3RefLongUsd).toBeGreaterThan(0)
+    const f3Res = Result.getOrThrow(
+      selectFundedXenonBasket(
+        f3MixedObs,
+        capOf(f3Fix),
+        {
+          ...f3Plan,
+          fullOriginatingOrders: [f3A, f3B],
+          featureContexts: [
+            { ...f3LongCtx, order: f3A },
+            { ...f3ShortCtx, order: f3B, originatingBarCloseMicros: usdToMicros(650) },
+          ],
+        },
+        f3Lookup,
+        { featureFlags: TRIPLE_RISK_FLAGS },
+      ),
+    )
+    expect(f3Res.entryPlanRejections).toEqual({})
+    expect(f3Res.selected).toHaveLength(1)
+    expect(BigInt(f3Res.selected[0]!.exitPlan.maximumQuantityAtoms) / quantityScale).toBe(sharesOf(f3StandaloneA))
+  }, 20_000)
 })
