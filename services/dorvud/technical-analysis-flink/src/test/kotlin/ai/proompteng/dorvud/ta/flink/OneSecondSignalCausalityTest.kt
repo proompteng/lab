@@ -6,6 +6,7 @@ import ai.proompteng.dorvud.ta.stream.QuotePayload
 import ai.proompteng.dorvud.ta.stream.TaSignalsPayload
 import ai.proompteng.dorvud.ta.stream.TradePayload
 import org.apache.flink.api.common.functions.OpenContext
+import org.apache.flink.api.common.state.ListStateDescriptor
 import org.apache.flink.api.common.state.MapState
 import org.apache.flink.api.common.state.MapStateDescriptor
 import org.apache.flink.api.common.state.ValueState
@@ -687,6 +688,88 @@ class OneSecondSignalCausalityTest {
         assertEquals(listOf(sec3), restoredSignals.map { it.eventTs })
         assertEquals(140.30, assertNotNull(restoredSignals.single().payload.imbalance).bid_px)
       }
+    }
+  }
+
+  @Test
+  fun `restored pending and queued sessions emit only their unseen seconds before today's bars`() {
+    val starts = listOf(dec29RthStart.minus(Duration.ofDays(1)), dec29RthStart, dec30Open)
+    val days =
+      starts.mapIndexed { day, start ->
+        (0..3).map { second ->
+          oneSecondBar(start.plusSeconds(second.toLong()), 100.0 + day * 20 + second, seq = (day * 10 + second).toLong())
+        }
+      }
+    val published = setOf(days[0][0], days[0][1], days[1][0])
+    val release = days[2].last()
+    val expected =
+      harness().use { oracle ->
+        oracle.open()
+        for (bar in days.flatten()) oracle.processElement1(StreamRecord(bar))
+        val seen = published.map { it.eventTs }.toSet()
+        oracle.extractOutputValues().filter { it.eventTs !in seen }
+      }
+    val seeder =
+      object : KeyedCoProcessFunction<String, Envelope<MicroBarPayload>, Envelope<QuotePayload>, Envelope<TaSignalsPayload>>() {
+        override fun processElement1(
+          value: Envelope<MicroBarPayload>,
+          ctx: Context,
+          out: Collector<Envelope<TaSignalsPayload>>,
+        ) {
+          val ns = "canonical-v3-${signalStateNamespace(Duration.ofSeconds(1), SignalBarTimestampAnchor.END)}"
+
+          fun rebuild(day: Int): SignalRebuildState =
+            SignalRebuildState(
+              starts[day].toString().take(10),
+              days[day].map { CanonicalSignalBar(it, null) },
+              starts[day],
+            )
+
+          val seed = advanceIndicators(IndicatorAccumulator(), days[0][0].payload, Duration.ofSeconds(1), 61)
+          runtimeContext
+            .getState(ValueStateDescriptor("$ns-pending-rebuild-v1", SignalRebuildState::class.java))
+            .update(rebuild(0).copy(index = 1, indicators = seed))
+          runtimeContext
+            .getListState(ListStateDescriptor("$ns-closed-session-rebuilds-v1", SignalRebuildState::class.java))
+            .add(rebuild(1))
+          runtimeContext.getState(ValueStateDescriptor("$ns-date", String::class.java)).update("2026-12-30")
+          val outputs = runtimeContext.getMapState(MapStateDescriptor("$ns-output-revisions", String::class.java, Long::class.java))
+          for (bar in published) outputs.put(bar.eventTs.toString(), bar.ingestTs.toEpochMilli())
+          val current = runtimeContext.getMapState(MapStateDescriptor("$ns-bars", String::class.java, CanonicalSignalBar::class.java))
+          for (bar in days[2].dropLast(1)) current.put(bar.eventTs.toString(), CanonicalSignalBar(bar, null))
+          val timer = ctx.timerService().currentProcessingTime() + 1L
+          runtimeContext.getState(ValueStateDescriptor("$ns-rebuild-timer-v1", Long::class.java)).update(timer)
+          ctx.timerService().registerProcessingTimeTimer(timer)
+        }
+
+        override fun processElement2(
+          value: Envelope<QuotePayload>,
+          ctx: Context,
+          out: Collector<Envelope<TaSignalsPayload>>,
+        ) = Unit
+      }
+    val time = release.ingestTs.toEpochMilli()
+    val snapshot =
+      KeyedTwoInputStreamOperatorTestHarness(
+        KeyedCoProcessOperator(seeder),
+        KeySelector<Envelope<MicroBarPayload>, String> { it.symbol },
+        KeySelector<Envelope<QuotePayload>, String> { it.symbol },
+        Types.STRING,
+      ).use { h ->
+        h.open()
+        h.setProcessingTime(time)
+        h.processElement1(StreamRecord(release))
+        h.snapshot(1, time)
+      }
+    harness().use { restored ->
+      restored.initializeState(snapshot)
+      restored.open()
+      restored.setProcessingTime(time + 1L)
+      restored.processElement1(StreamRecord(release))
+      val actual = restored.extractOutputValues()
+      assertEquals(expected.map { it.eventTs }, actual.map { it.eventTs })
+      assertEquals(expected.map { it.payload }, actual.map { it.payload })
+      assertEquals(0, restored.numProcessingTimeTimers())
     }
   }
 }

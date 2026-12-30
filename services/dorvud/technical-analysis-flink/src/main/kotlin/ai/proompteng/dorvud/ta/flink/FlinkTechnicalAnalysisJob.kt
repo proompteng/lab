@@ -1680,14 +1680,27 @@ internal class TaSignalsFunction(
       timers.deleteProcessingTimeTimer(scheduled)
       rebuildTimer.clear()
     }
-    val hasRebuildState =
-      pendingRebuild.value() != null ||
-        queuedRebuildFrom.value() != null ||
-        closedSessionRebuilds.get().iterator().hasNext()
-    if (hasRebuildState) {
+    val pending = pendingRebuild.value()
+    val closed = closedSessionRebuilds.get().toList()
+    if (pending != null || queuedRebuildFrom.value() != null || closed.isNotEmpty()) {
+      val currentSession = sessionDate.value()
+      // Rollover clears canonicalBars. The last snapshot for each closed day contains
+      // its full history, including any bars queued after the pending snapshot.
+      val sessions = (listOfNotNull(pending) + closed).associateBy { it.sessionDate }
+      for (saved in sessions.values) {
+        if (saved.sessionDate == currentSession) continue
+        var indicators = saved.indicators
+        for (index in saved.index until saved.bars.size) {
+          val bar = saved.bars[index]
+          val payload = bar.envelope.payload
+          indicators = advanceIndicators(indicators, payload, barDuration, retainedBars)
+          if (outputRevisions.get(payload.t.toString()) == null) {
+            out.collect(computeSignals(bar, indicators, timers.currentProcessingTime(), recordOutputRevision = false))
+          }
+        }
+      }
       var current = accumulator.value() ?: IndicatorAccumulator()
       val latestCommitted = current.recent.lastOrNull()?.t
-      val currentSession = sessionDate.value()
       val unemitted =
         canonicalBars
           .values()
