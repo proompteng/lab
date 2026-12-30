@@ -30,7 +30,17 @@ import {
 import { ComposerInput, ComposerSubmit, createComposerText, WithDraft } from './composer-input'
 import { CodexModelPicker, composerSelectMenuClass, composerSelectItemClass } from './composer-model'
 import { ReplyDraft } from './replies/context'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useId, type ReactNode } from 'react'
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useId,
+  type ReactNode,
+} from 'react'
 import {
   codexOptionsForSelection,
   isSelectableModel,
@@ -2380,6 +2390,7 @@ function AgentChatView({
                 <EmptyConversation onSelectPrompt={appendSuggestion} />
               ) : null}
               <div
+                key={threadId}
                 ref={conversationContentRef}
                 className="mx-auto w-full max-w-3xl space-y-6"
                 role="log"
@@ -2393,8 +2404,10 @@ function AgentChatView({
                     group.subagents ? (
                       <SubagentGroup key={`agents-${threadId}-${group.id}`} events={group.subagents} names={names} />
                     ) : group.activity ? (
-                      <ToolActivityGroup key={`activity-${threadId}-${group.id}`}>
-                        {group.items.map((item) => item.card)}
+                      <ToolActivityGroup key={`activity-${group.items[0].rowKey}`}>
+                        {group.items.map((item) => (
+                          <Fragment key={item.rowKey}>{item.card}</Fragment>
+                        ))}
                       </ToolActivityGroup>
                     ) : group.items[0].appPreview ? (
                       <AppPreviewLink
