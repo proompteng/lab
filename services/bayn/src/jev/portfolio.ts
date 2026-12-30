@@ -1,5 +1,6 @@
 import { Be30CommandSchema } from '../execution/be30'
 import { recordedBe30Orders } from '../execution/be30-order-evidence'
+import { RecordedEntryFeatureFlagsSchema } from '../feature-flags/catalog'
 import { JevPositionExitPolicySchema } from './exit-policy'
 import { XenonHistorySchema } from './xenon-history'
 import { Context, Effect, Result, Schema } from 'effect'
@@ -76,6 +77,7 @@ const Base = Schema.Union([
     entryDecisionHash: Sha256Schema,
     exitPolicy: JevPositionExitPolicySchema,
     xenonHistory: Schema.optionalKey(XenonHistorySchema),
+    entryFeatureFlags: Schema.optionalKey(RecordedEntryFeatureFlagsSchema),
     xenonOpeningEntryOnly: Schema.optionalKey(Schema.Literal(true)),
     be30Command: Schema.optionalKey(Be30CommandSchema),
     protectionIntentIds: Schema.Array(Sha256Schema).check(Schema.isUnique()),
