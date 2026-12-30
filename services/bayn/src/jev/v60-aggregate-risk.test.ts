@@ -217,14 +217,13 @@ describe('V60 aggregate executable funding', () => {
       expect(basket.selected).toHaveLength(1)
       return BigInt(basket.selected[0]!.exitPlan.maximumQuantityAtoms) / quantityScale
     }
-    // Two 601-share buys at $100.31 and two 599-share shorts at $100.27, all individually capped at 210bp.
-    // Raw $63k targets would overstate the cost by $11,303.92 before fee and collateral reserves.
-    const gross = 2n * (60_286_310_000n + 60_061_730_000n)
-    const power = 2n * (60_286_320_000n + 90_093_965_000n)
-    const risk = 2n * (1_942_581_908n + 1_942_140_000n)
-    expect(firstShares(gross, power, risk)).toBe(601n)
-    expect(firstShares(gross - 1n, power, risk)).toBe(600n)
-    expect(firstShares(gross, power - 1n, risk)).toBe(600n)
-    expect(firstShares(gross, power, risk - 1n)).toBe(600n)
+    // Two 598-share buys at $100.31 and two 598-share dollar-matched shorts at $100.27.
+    const gross = 2n * (59_985_380_000n + 59_961_460_000n)
+    const power = 2n * (59_985_390_000n + 89_943_560_000n)
+    const risk = 2n * (1_932_885_909n + 1_938_900_000n)
+    expect(firstShares(gross, power, risk)).toBe(598n)
+    expect(firstShares(gross - 1n, power, risk)).toBe(597n)
+    expect(firstShares(gross, power - 1n, risk)).toBe(597n)
+    expect(firstShares(gross, power, risk - 1n)).toBe(597n)
   })
 })

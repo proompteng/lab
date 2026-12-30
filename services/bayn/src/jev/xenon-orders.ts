@@ -1073,10 +1073,10 @@ export const fundXenonEntry = (
     }
 
     const notionalMicros = shares * entry
-    const useExposureWeight =
-      isJevProtocolV60(protocol) && short && order.tag === 'F3_W1A_S' && finalizedEconomics !== undefined
-    const weightTargetMicros = useExposureWeight ? finalizedEconomics.exposureNotionalMicros : notionalMicros
-    const weightUnitMicros = useExposureWeight ? finalizedEconomics.exposureNotionalMicros / shares : entry
+    const f3ShortEconomics =
+      isJevProtocolV60(protocol) && short && order.tag === 'F3_W1A_S' ? finalizedEconomics : undefined
+    const weightTargetMicros = f3ShortEconomics !== undefined ? f3ShortEconomics.exposureNotionalMicros : notionalMicros
+    const weightUnitMicros = f3ShortEconomics !== undefined ? f3ShortEconomics.exposureNotionalMicros / shares : entry
     const weightScale = 1_000_000_000n
     const ceilBillionths = (weightTargetMicros * weightScale + equity - 1n) / equity
     const floorBillionths = (weightTargetMicros * weightScale) / equity
@@ -1084,9 +1084,10 @@ export const fundXenonEntry = (
       weightUnitMicros > 0n && (equity * ceilBillionths) / weightScale < (shares + 1n) * weightUnitMicros
         ? ceilBillionths
         : floorBillionths
-    const weightBillionths = useExposureWeight
-      ? minBigInt(candidateBillionths, BigInt(Math.round(protocol.maximumSymbolWeight * Number(weightScale))))
-      : candidateBillionths
+    const weightBillionths =
+      f3ShortEconomics !== undefined
+        ? minBigInt(candidateBillionths, BigInt(Math.round(protocol.maximumSymbolWeight * Number(weightScale))))
+        : candidateBillionths
     const weight = Number(weightBillionths) / Number(weightScale)
     const entryFeeMicros =
       finalizedEconomics !== undefined

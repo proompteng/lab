@@ -3,6 +3,7 @@ import { Result } from 'effect'
 
 import { priceBracketEntry } from '../execution/mutation-authority/bracket-risk'
 import { quantityScale } from '../quantity'
+import { xenonWaveBaseHoldMinutes } from '../strategy/xenon-intraday-core/policy'
 import {
   planXenonProtectiveBracket,
   usdToMicros,
@@ -90,7 +91,7 @@ const makeOrder = (
     notionalUsd: Number(notionalMicros) / 1_000_000,
     notionalMicros,
     stopPrice: Number(bracketMicros.stopPriceMicros) / 1_000_000,
-    maxHoldMinutes: 90,
+    maxHoldMinutes: xenonWaveBaseHoldMinutes(tag),
     bracketMicros,
   }
 }

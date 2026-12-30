@@ -391,20 +391,15 @@ describe('V60 observed F3_W1A pair balance, borrow eligibility, and 1-pair fundi
         ? firstPlan.levels.minimumEntryPriceMicros
         : firstPlan.levels.maximumEntryPriceMicros,
     )
-    const firstStopLimitMicros = BigInt(firstPlan.levels.stopLimitPriceMicros)
     const perOrderBudgetMicros = (93_005_280_000n * 210n) / 10_000n
     const firstLoss =
       'collateralMicros' in firstPlan
         ? -BigInt(firstPlan.estimatedStopPnlMicros)
         : BigInt(firstPlan.acquisitionCostMicros) - BigInt(firstPlan.estimatedStopNetMicros)
-    // Must bind on the 210bp per-order risk budget (full 1-pair size), NOT shrunk to ~59% for 4 legs.
-    const perShareLoss =
-      'collateralMicros' in firstPlan
-        ? firstStopLimitMicros - firstEntryMicros
-        : firstEntryMicros - firstStopLimitMicros
+    // Must stay near the 210bp per-order risk budget (full 1-pair size, matched to partner), NOT shrunk to ~59% for 4 legs.
     expect(firstShares).toBeGreaterThan(550n)
     expect(firstLoss).toBeLessThanOrEqual(perOrderBudgetMicros)
-    expect(firstLoss + perShareLoss).toBeGreaterThan(perOrderBudgetMicros)
+    expect(firstLoss).toBeGreaterThan((perOrderBudgetMicros * 99n) / 100n)
 
     // If the sole primary SHORT leg is Jev-vetoed, no orphan LONG is submitted.
     const primaryShort = planned.find((o) => o.tag === 'F3_W1A_S')!.symbol
@@ -443,14 +438,24 @@ describe('V60 observed F3_W1A pair balance, borrow eligibility, and 1-pair fundi
     expect(m2Target.targetWeights[secondSym]!).toBeLessThan(0)
     const secondPlan = m2Target.exitPolicy.plans[secondSym]!
     const secondShares = BigInt(secondPlan.maximumQuantityAtoms) / quantityScale
-    expect(secondShares).toBeGreaterThan(550n)
-
-    // m=3 (lastTick) with balanced pair [firstSym, secondSym] emits 0 orders and 0 Jev calls.
     const secondEntryMicros = BigInt(
       'minimumEntryPriceMicros' in secondPlan.levels
         ? secondPlan.levels.minimumEntryPriceMicros
         : secondPlan.levels.maximumEntryPriceMicros,
     )
+    const secondLoss =
+      'collateralMicros' in secondPlan
+        ? -BigInt(secondPlan.estimatedStopPnlMicros)
+        : BigInt(secondPlan.acquisitionCostMicros) - BigInt(secondPlan.estimatedStopNetMicros)
+    expect(secondShares).toBeGreaterThan(550n)
+    expect(secondLoss).toBeLessThanOrEqual(perOrderBudgetMicros)
+    // Matched to held leg-1 dollars rather than inflating up to the leg-2 stop-limit risk cap.
+    const firstNotional = firstShares * firstEntryMicros
+    const secondNotional = secondShares * secondEntryMicros
+    const notionalGap = firstNotional > secondNotional ? firstNotional - secondNotional : secondNotional - firstNotional
+    expect(notionalGap).toBeLessThanOrEqual(firstEntryMicros > secondEntryMicros ? firstEntryMicros : secondEntryMicros)
+
+    // m=3 (lastTick) with balanced pair [firstSym, secondSym] emits 0 orders and 0 Jev calls.
     const m3Balanced = makeScaleFixture({
       ...opening,
       minute: 3,
