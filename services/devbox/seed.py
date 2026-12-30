@@ -24,13 +24,16 @@ def personal_entry(entry):
     return entry
 
 
-# Only replace the exact single-agent agreement previously appended by seed().
-PREVIOUS_AGREEMENT_SHA256 = "bd7890280f1c89418e94ed46b0f7cd721ad28a52a9e8cb98842b8153c52a061a"
+# Match only unedited agreements previously appended by seed().
+PREVIOUS_AGREEMENT_DIGESTS = {
+    "bd7890280f1c89418e94ed46b0f7cd721ad28a52a9e8cb98842b8153c52a061a",
+    "ad199390cb3f7f7cca0d11d5d12c39763a5b2843231bdc22fcf71913a72cff43",
+}
 
 
 def merge_guidance(guidance, agreement):
     prefix, heading, body = guidance.rpartition("# Working agreement\n")
-    if hashlib.sha256((heading + body).encode()).hexdigest() == PREVIOUS_AGREEMENT_SHA256:
+    if hashlib.sha256((heading + body).encode()).hexdigest() in PREVIOUS_AGREEMENT_DIGESTS:
         guidance = prefix.rstrip()
     if agreement in guidance:
         return guidance

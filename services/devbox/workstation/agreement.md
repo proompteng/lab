@@ -3,7 +3,6 @@
 Use pstack Poteto Mode for substantive work. Answer simple questions directly.
 Use native Codex subagents for independent work when permitted.
 Label self-review accurately.
-A required independent review stays pending until an eligible reviewer acts.
 Use pstack's Codex mapping at
 `~/.codex/skills/pstack/skills/poteto-mode/references/codex-tools.md`.
 Follow the owning project's instructions for scope, delivery and verification.

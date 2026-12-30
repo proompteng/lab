@@ -42,6 +42,7 @@ class Workstation(unittest.TestCase):
             guidance = (home / ".codex/AGENTS.md").read_text()
             self.assertIn("native Codex subagents", guidance)
             self.assertNotIn("Never launch subagents", guidance)
+            self.assertNotIn("A required independent review", guidance)
             for name in install.COMMANDS:
                 command = home / ".local/bin" / name
                 self.assertTrue(command.resolve().is_relative_to(home))
@@ -59,7 +60,12 @@ class Workstation(unittest.TestCase):
 
     def test_reseed_replaces_only_the_previous_managed_agreement(self):
         agreement = (install.HERE / "agreement.md").read_text().strip()
-        previous = agreement.replace(
+        prior = agreement.replace(
+            "Label self-review accurately.",
+            "Label self-review accurately.\n"
+            "A required independent review stays pending until an eligible reviewer acts.",
+        )
+        previous = prior.replace(
             "Use native Codex subagents for independent work when permitted.\n"
             "Label self-review accurately.",
             "Work alone. Never launch subagents or delegate to other models. Do the work\n"
@@ -68,7 +74,7 @@ class Workstation(unittest.TestCase):
         personal = "Keep my local preferences."
         original = personal + "\n\n" + previous
         expected = personal + "\n\n" + agreement
-        for source in (personal, original, expected):
+        for source in (personal, original, personal + "\n\n" + prior, expected):
             self.assertEqual(personal_seed.merge_guidance(source, agreement), expected)
         custom = original.replace("Work alone.", "My personal policy.")
         self.assertTrue(personal_seed.merge_guidance(custom, agreement).startswith(custom))
