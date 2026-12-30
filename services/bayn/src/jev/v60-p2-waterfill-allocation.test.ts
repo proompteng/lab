@@ -28,13 +28,17 @@ import { compileJevEntry, jevPricingQuery } from './runtime'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 import { v60PortfolioRiskPolicy } from './v47-equity-policy'
 import { v8PaperLimits } from '../risk/paper-limits'
+import { evaluateSessionDrawdownState } from '../execution/mutation-authority/bracket-risk'
 import { selectFundedXenonBasket } from './xenon-basket'
 import {
   allocateV60P2WaterfillShares,
+  causalV60P2CostAdjustedScoreMicros,
   computeV60P2LegAllocationWeight,
   conservativeXenonEntryEconomics,
-  expectedV60P2NetDollarsMicros,
   maxExecutableV60Shares,
+  V60_P2_BPS_MICROS,
+  V60_P2_MAX_ALLOCATION_WEIGHT_MICROS,
+  V60_P2_MIN_ALLOCATION_WEIGHT_MICROS,
 } from './xenon-economics'
 import {
   canFundV60ObservedOrder,
@@ -400,12 +404,14 @@ const executeP2Sequential = async (
     readonly doc: Awaited<ReturnType<typeof buildAndDecodeExecutionDoc>>
   }[] = []
 
+  const anchorEquityMicros = baseOpts.highWaterEquityMicros ?? baseOpts.equityMicros ?? PAPER_ACCOUNT_EQUITY_MICROS
   for (let i = 0; i < maxLegs; i++) {
     const fix = makeWaterfillFixture({
       ...baseOpts,
       equityMicros: equityMicros.toString(),
       cashMicros: cashMicros.toString(),
       buyingPowerMicros: bpMicros.toString(),
+      highWaterEquityMicros: anchorEquityMicros,
       held,
       xenonFilledSymbols: filledSymbols,
     })
@@ -419,7 +425,6 @@ const executeP2Sequential = async (
     const plan = target.exitPolicy.plans[sym]!
     const pricing = fix.makePricingSnapshot([sym], new Date(Date.parse(batch.decidedAt) + 10).toISOString())
     const compiled = Result.getOrThrow(compileJevEntry(target, fix.snapshot, pricing, { featureFlags: flags }))
-    const anchorEquityMicros = baseOpts.highWaterEquityMicros ?? baseOpts.equityMicros ?? PAPER_ACCOUNT_EQUITY_MICROS
     const doc = await buildAndDecodeExecutionDoc(fix, compiled, anchorEquityMicros, anchorEquityMicros)
     expect(doc.dispatchable).toBe(true)
     expect(doc.deltaRisk[0]?.evaluation.decision.outcome).toBe(RiskOutcome.Approved)
@@ -669,13 +674,61 @@ describe('V60 P2 water-filling allocation and exposure-aligned short weights', (
     })
     expect(executed).toHaveLength(3)
     const bySymbol = new Map(executed.map((l) => [l.symbol, l]))
-    // Under #17953 live intraday drawdown accounting, prior-leg entry fees slightly trim equity below highWater,
-    // so AMD executes within 95..100 shares while liquidity surplus still expands ETF & Core2.
-    const amdShares = bySymbol.get('AMD')?.shares ?? 0n
-    expect(amdShares).toBeGreaterThanOrEqual(95n)
-    expect(amdShares).toBeLessThanOrEqual(100n)
+    const amd = bySymbol.get('AMD')!
     const etf = bySymbol.get('QQQ')!
     const core2 = bySymbol.get('MSFT')!
+    // Independently compute exact #17953 remaining session headroom for leg 3 (AMD) after prior entry fees & held stops.
+    const priorEntryFees = executed.slice(0, 2).reduce((sum, l) => sum + l.entryFeeMicros, 0n)
+    const priorHeldRisk = executed.slice(0, 2).reduce((sum, l) => sum + (l.stopLossMicros - l.entryFeeMicros), 0n)
+    const amdEquityMicros = BigInt(PAPER_ACCOUNT_EQUITY_MICROS) - priorEntryFees
+    const amdSessionEval = Result.getOrThrow(
+      evaluateSessionDrawdownState({
+        equityMicros: amdEquityMicros.toString(),
+        recorded: {
+          highWaterEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
+          maxDrawdownBpsFloor: 0,
+          priorDenial: false,
+        },
+        hardHaltDrawdownBps: v60PortfolioRiskPolicy.hardHaltDrawdownBps,
+        symbol: 'ACCOUNT',
+      }),
+    )
+    const amdHeadroomMicros = amdSessionEval.remainingHeadroomMicros - priorHeldRisk
+    const amdPlan = amd.target.exitPolicy.plans['AMD']!
+    const amdFix = makeWaterfillFixture({ minute: 180, shortAllowed: true })
+    const amdFeeAt = amdFix.snapshot.manifest.rangeEndAt
+    const amdLiquidityCap = 100n
+    const amdFit = Result.getOrThrow(
+      maxExecutableV60Shares({
+        protocol: amdFix.protocol,
+        symbol: 'AMD',
+        side: 'SHORT',
+        feeAt: amdFeeAt,
+        entryPriceMicros: amd.entryPriceMicros,
+        exposurePriceMicros: amd.entryPriceMicros,
+        stopLimitPriceMicros: BigInt(amdPlan.levels.stopLimitPriceMicros),
+        upperShares: amdLiquidityCap,
+        maxSymbolExposureMicros: 111_606_000_000n,
+        riskBudgetMicros: amdHeadroomMicros,
+      }),
+    )
+    const expectedAmdShares = amdFit.shares < amdLiquidityCap ? amdFit.shares : amdLiquidityCap
+    expect(amd.shares).toBe(expectedAmdShares)
+    if (amd.shares < amdLiquidityCap) {
+      const plusOneEcon = Result.getOrThrow(
+        conservativeXenonEntryEconomics({
+          protocol: amdFix.protocol,
+          symbol: 'AMD',
+          side: 'SHORT',
+          feeAt: amdFeeAt,
+          entryPriceMicros: amd.entryPriceMicros,
+          exposurePriceMicros: amd.entryPriceMicros,
+          stopLimitPriceMicros: BigInt(amdPlan.levels.stopLimitPriceMicros),
+          shares: amd.shares + 1n,
+        }),
+      )
+      expect(plusOneEcon.conservativeStopLossMicros).toBeGreaterThan(amdHeadroomMicros)
+    }
     expect(etf.notionalMicros).toBeGreaterThan(55_000_000_000n)
     expect(core2.notionalMicros).toBeGreaterThan(70_000_000_000n)
     const totalRisk = executed.reduce((sum, l) => sum + l.stopLossMicros, 0n)
@@ -757,9 +810,9 @@ describe('V60 P2 water-filling allocation and exposure-aligned short weights', (
           }),
         )
         const w = computeV60P2LegAllocationWeight({
-          alignedReturnBps: 15n + next(140n),
-          spreadBps: 1n + next(15n),
-          roundTripFeeBps: 1n,
+          alignedReturnBpsMicros: (15n + next(140n)) * V60_P2_BPS_MICROS,
+          spreadBpsMicros: (1n + next(15n)) * V60_P2_BPS_MICROS,
+          roundTripFeeBpsMicros: V60_P2_BPS_MICROS,
           stopDistanceBps: stopBps,
           compositeQualityMicros: 550_000n + next(450_000n),
         })
@@ -774,7 +827,7 @@ describe('V60 P2 water-filling allocation and exposure-aligned short weights', (
           perOrderRiskBudgetMicros: perOrderRisk,
           minimumBuyNotionalMicros: minBuy,
           weightMicros: w.weightMicros,
-          netEdgeBps: w.netEdgeBps,
+          costAdjustedEdgeBpsMicros: w.costAdjustedEdgeBpsMicros,
           qualityFactorMicros: w.qualityFactorMicros,
         }
       })
@@ -864,15 +917,21 @@ describe('V60 P2 water-filling allocation and exposure-aligned short weights', (
         if (sumRisk > uniRisk) beatUniformCount++
       }
 
-      // Verify expected net dollars is monotone non-negative.
+      // Verify signed causal cost-adjusted score matches the sign of costAdjustedEdgeBpsMicros.
       const first = allocated.get(legs[0]!.symbol)!
-      expect(
-        expectedV60P2NetDollarsMicros({
-          allocatedNotionalMicros: first.econ.notionalMicros,
-          netEdgeBps: legs[0]!.netEdgeBps,
-          qualityFactorMicros: legs[0]!.qualityFactorMicros,
-        }),
-      ).toBeGreaterThan(0n)
+      const firstScore = causalV60P2CostAdjustedScoreMicros({
+        allocatedNotionalMicros: first.econ.notionalMicros,
+        costAdjustedEdgeBpsMicros: legs[0]!.costAdjustedEdgeBpsMicros,
+        qualityFactorMicros: legs[0]!.qualityFactorMicros,
+      })
+      expect(firstScore).not.toBeNull()
+      if (legs[0]!.costAdjustedEdgeBpsMicros! > 0n) {
+        expect(firstScore!).toBeGreaterThanOrEqual(0n)
+      } else if (legs[0]!.costAdjustedEdgeBpsMicros! < 0n) {
+        expect(firstScore!).toBeLessThanOrEqual(0n)
+      } else {
+        expect(firstScore!).toBe(0n)
+      }
     }
     expect(beatUniformCount).toBeGreaterThan(0)
   })
@@ -1189,4 +1248,218 @@ describe('V60 P2 water-filling allocation and exposure-aligned short weights', (
     expect(totalRemainingRisk).toBeLessThanOrEqual(expectedHeadroom)
     expect(totalRemainingRisk).toBeGreaterThan((expectedHeadroom * 95n) / 100n)
   }, 20_000)
+
+  test('signed causal weight sweep preserves negative/absent semantics and differentiates positive edge', () => {
+    const sweep = [-120n, -1n, 0n, 2n, 5n, 10n, 20n, 40n, 80n, 100n]
+    const spreadBpsMicros = 20n * V60_P2_BPS_MICROS
+    const feeBpsMicros = 1n * V60_P2_BPS_MICROS
+    const stopDistanceBps = 150n
+    const qualityMicros = 800_000n
+    const notionalMicros = 50_000_000_000n
+
+    const results = sweep.map((retBps) => {
+      const w = computeV60P2LegAllocationWeight({
+        alignedReturnBpsMicros: retBps * V60_P2_BPS_MICROS,
+        spreadBpsMicros,
+        roundTripFeeBpsMicros: feeBpsMicros,
+        stopDistanceBps,
+        compositeQualityMicros: qualityMicros,
+      })
+      const score = causalV60P2CostAdjustedScoreMicros({
+        allocatedNotionalMicros: notionalMicros,
+        costAdjustedEdgeBpsMicros: w.costAdjustedEdgeBpsMicros,
+        qualityFactorMicros: w.qualityFactorMicros,
+      })
+      return { retBps, w, score }
+    })
+
+    // -120..+20 minus 21bp cost are strictly negative: minimal weight floor flagged, score strictly negative.
+    for (const r of results.slice(0, 7)) {
+      expect(r.w.costAdjustedEdgeBpsMicros).toBe((r.retBps - 21n) * V60_P2_BPS_MICROS)
+      expect(r.w.costAdjustedEdgeBpsMicros!).toBeLessThan(0n)
+      expect(r.w.weightFloorApplied).toBe(true)
+      expect(r.w.weightMicros).toBe(V60_P2_MIN_ALLOCATION_WEIGHT_MICROS)
+      expect(r.score!).toBeLessThan(0n)
+    }
+
+    // +40, +80, +100 yield strictly increasing non-floored weights and positive scores.
+    const [r40, r80, r100] = results.slice(7)
+    expect(r40!.w.costAdjustedEdgeBpsMicros).toBe(19n * V60_P2_BPS_MICROS)
+    expect(r80!.w.costAdjustedEdgeBpsMicros).toBe(59n * V60_P2_BPS_MICROS)
+    expect(r100!.w.costAdjustedEdgeBpsMicros).toBe(79n * V60_P2_BPS_MICROS)
+    expect(r40!.w.weightMicros).toBe(101_333n)
+    expect(r80!.w.weightMicros).toBe(314_666n)
+    expect(r100!.w.weightMicros).toBe(421_333n)
+    for (const r of [r40!, r80!, r100!]) {
+      expect(r.w.weightFloorApplied).toBe(false)
+      expect(r.w.weightMicros).toBeLessThan(V60_P2_MAX_ALLOCATION_WEIGHT_MICROS)
+      expect(r.score!).toBeGreaterThan(0n)
+    }
+    expect(r40!.score!).toBeLessThan(r80!.score!)
+    expect(r80!.score!).toBeLessThan(r100!.score!)
+
+    // Absent directional return preserves null edge and null score.
+    const absent = computeV60P2LegAllocationWeight({
+      alignedReturnBpsMicros: undefined,
+      spreadBpsMicros,
+      roundTripFeeBpsMicros: feeBpsMicros,
+      stopDistanceBps,
+      compositeQualityMicros: qualityMicros,
+    })
+    expect(absent.costAdjustedEdgeBpsMicros).toBeNull()
+    expect(absent.weightFloorApplied).toBe(true)
+    expect(absent.weightMicros).toBe(V60_P2_MIN_ALLOCATION_WEIGHT_MICROS)
+    expect(
+      causalV60P2CostAdjustedScoreMicros({
+        allocatedNotionalMicros: notionalMicros,
+        costAdjustedEdgeBpsMicros: absent.costAdjustedEdgeBpsMicros,
+        qualityFactorMicros: absent.qualityFactorMicros,
+      }),
+    ).toBeNull()
+  })
+
+  test('Dec 30 2026 P2 inputs discriminate IWM < MSFT < INTC without floor saturation at 0bp and 1bp fees', () => {
+    const inputs = [
+      { symbol: 'IWM', grossBpsMicros: 35_800_000n, spreadBpsMicros: 756_000n, qualityMicros: 746_972n },
+      { symbol: 'MSFT', grossBpsMicros: 56_220_000n, spreadBpsMicros: 8_050_000n, qualityMicros: 793_285n },
+      { symbol: 'INTC', grossBpsMicros: 101_900_000n, spreadBpsMicros: 1_750_000n, qualityMicros: 816_180n },
+    ] as const
+
+    for (const feeBps of [0n, 1n]) {
+      const weights = inputs.map((item) =>
+        computeV60P2LegAllocationWeight({
+          alignedReturnBpsMicros: item.grossBpsMicros,
+          spreadBpsMicros: item.spreadBpsMicros,
+          roundTripFeeBpsMicros: feeBps * V60_P2_BPS_MICROS,
+          stopDistanceBps: 150n,
+          compositeQualityMicros: item.qualityMicros,
+        }),
+      )
+      const [iwm, msft, intc] = weights
+      for (const w of weights) {
+        expect(w.weightFloorApplied).toBe(false)
+        expect(w.weightMicros).toBeGreaterThan(V60_P2_MIN_ALLOCATION_WEIGHT_MICROS)
+        expect(w.weightMicros).toBeLessThan(V60_P2_MAX_ALLOCATION_WEIGHT_MICROS)
+      }
+      expect(iwm!.weightMicros).toBeLessThan(msft!.weightMicros)
+      expect(msft!.weightMicros).toBeLessThan(intc!.weightMicros)
+      if (feeBps === 0n) {
+        expect(iwm!.weightMicros).toBe(174_512n)
+        expect(msft!.weightMicros).toBe(254_750n)
+        expect(intc!.weightMicros).toBe(544_936n)
+      }
+    }
+  })
+
+  test('conservativeXenonEntryEconomics computes asymmetric round-trip fees without doubling SHORT sell fees', () => {
+    const fix = makeWaterfillFixture({ minute: 180, shortAllowed: true })
+    // Use 2026-07-15T18:00:00.000Z (within alpaca schedule with positive SEC & TAF sell fees) to catch any sell-fee doubling.
+    const feeAt = '2026-07-15T18:00:00.000Z'
+    const entryPriceMicros = 100_000_000n
+    const shares = 500n
+    const longEcon = Result.getOrThrow(
+      conservativeXenonEntryEconomics({
+        protocol: fix.protocol,
+        symbol: 'MSFT',
+        side: 'LONG',
+        feeAt,
+        entryPriceMicros,
+        exposurePriceMicros: entryPriceMicros,
+        stopLimitPriceMicros: 98_500_000n,
+        shares,
+      }),
+    )
+    const shortEcon = Result.getOrThrow(
+      conservativeXenonEntryEconomics({
+        protocol: fix.protocol,
+        symbol: 'MSFT',
+        side: 'SHORT',
+        feeAt,
+        entryPriceMicros,
+        exposurePriceMicros: entryPriceMicros,
+        stopLimitPriceMicros: 101_500_000n,
+        shares,
+      }),
+    )
+    // On SHORT, entry is SELL (SEC/TAF/CAT) and stop cover is BUY (CAT only): round-trip MUST be < 2 * entryFee.
+    expect(shortEcon.entryFeeMicros).toBeGreaterThan(longEcon.entryFeeMicros)
+    expect(shortEcon.roundTripFeeMicros).toBeGreaterThan(shortEcon.entryFeeMicros)
+    expect(shortEcon.roundTripFeeMicros).toBeLessThan(2n * shortEcon.entryFeeMicros)
+    // On LONG, entry is BUY (CAT only) and stop exit is SELL (SEC/TAF/CAT): round-trip MUST be > 2 * entryFee.
+    expect(longEcon.roundTripFeeMicros).toBeGreaterThan(2n * longEcon.entryFeeMicros)
+    // Total round-trip fee matches within rounding tolerance (exit notional differs by ±150bp).
+    const diff =
+      shortEcon.roundTripFeeMicros >= longEcon.roundTripFeeMicros
+        ? shortEcon.roundTripFeeMicros - longEcon.roundTripFeeMicros
+        : longEcon.roundTripFeeMicros - shortEcon.roundTripFeeMicros
+    expect(diff).toBeLessThanOrEqual(50_000n)
+  })
+
+  test('counter-directional rawSignalValue fallback never flips positive via Math.abs', async () => {
+    const fix = makeWaterfillFixture({
+      minute: 180,
+      shortAllowed: true,
+      priceFor: () => 100,
+      retFor: (s) => -(s === 'AMD' ? 120 : s === 'MSFT' ? 95 : s === 'QQQ' ? 35 : 10),
+    })
+    const batch = await buildBatchResultForFixture(fix, OBSERVED_TRIPLE_RISK_FLAGS, {
+      responseFor: (_sym, req) => makeV59Response(req, HIGH_QUALITY),
+    })
+    const plan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(fix.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+      }),
+    )
+    const cap = entryCapacity(fix.owned.verified, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS })!
+    // Remove only the 30-minute lookback bar (originatingMinute - 30) so short liquidity checks still pass
+    // while causalAlignedReturnBpsMicros takes the rawSignalValue fallback branch.
+    // Set AMD's rawSignalValue positive (+200bp) — counter-directional for a SHORT!
+    const origin = originatingXenonDecisionMinute(180, 2, fix.protocol) ?? 180
+    const prevMs = Date.parse(fix.snapshot.manifest.rangeStartAt) + (origin - 30) * 60_000
+    const counterPlan = {
+      ...plan,
+      featureContexts: plan.featureContexts.map((ctx) =>
+        ctx.order.symbol === 'AMD'
+          ? { ...ctx, rawSignalValue: 200 }
+          : ctx.order.symbol === 'MSFT'
+            ? { ...ctx, rawSignalValue: -80 }
+            : ctx.order.symbol === 'QQQ'
+              ? { ...ctx, rawSignalValue: -40 }
+              : ctx,
+      ),
+    }
+    const barlessLookbackObservation = {
+      ...fix.owned.verified,
+      snapshot: {
+        ...fix.owned.verified.snapshot,
+        bars: fix.owned.verified.snapshot.bars.filter((b) => Date.parse(b.eventAt) !== prevMs),
+      },
+    }
+    const basket = Result.getOrThrow(
+      selectFundedXenonBasket(
+        barlessLookbackObservation,
+        cap,
+        counterPlan,
+        (sym) => {
+          const req = batch.requestsBySymbol.get(sym)
+          return req === undefined ? undefined : { request: req, rawResponse: batch.responsesBySymbol.get(sym) }
+        },
+        { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS },
+      ),
+    )
+    // Verify negative aligned return (counter-directional SHORT with rawSignalValue=+200) produces negative edge
+    // and minimum floor weight, never +200 via Math.abs, so MSFT outranks counter-directional AMD on equal quality.
+    const counterWeight = computeV60P2LegAllocationWeight({
+      alignedReturnBpsMicros: -200n * V60_P2_BPS_MICROS,
+      spreadBpsMicros: 2n * V60_P2_BPS_MICROS,
+      roundTripFeeBpsMicros: 1n * V60_P2_BPS_MICROS,
+      stopDistanceBps: 150n,
+      compositeQualityMicros: 800_000n,
+    })
+    expect(counterWeight.costAdjustedEdgeBpsMicros).toBe(-203n * V60_P2_BPS_MICROS)
+    expect(counterWeight.weightFloorApplied).toBe(true)
+    expect(counterWeight.weightMicros).toBe(V60_P2_MIN_ALLOCATION_WEIGHT_MICROS)
+    expect(basket.selected.map((s) => s.symbol)).toEqual(['MSFT'])
+  })
 })

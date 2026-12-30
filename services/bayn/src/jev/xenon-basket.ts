@@ -37,11 +37,12 @@ import {
 import { evaluateFundedF1Pair } from '../strategy/xenon-intraday-core/opening-pair-economics'
 import {
   allocateV60P2WaterfillShares,
+  causalV60P2CostAdjustedScoreMicros,
   computeV60P2LegAllocationWeight,
   conservativeXenonEntryEconomics,
   conservativeXenonExposurePriceMicros,
-  expectedV60P2NetDollarsMicros,
   maxExecutableV60Shares,
+  V60_P2_BPS_MICROS,
   type V60P2WaterfillLegInput,
 } from './xenon-economics'
 import {
@@ -555,10 +556,15 @@ export const selectFundedXenonBasket = (
       const minimumBuyNotionalMicros = BigInt(observation.protocol.executionModel.precision.minimumBuyNotionalMicros)
       const rangeStartMs = Date.parse(observation.snapshot.manifest.rangeStartAt)
 
-      const causalAlignedReturnBps = (order: XenonPlannedEnterOrder, ctx: XenonCandidateFeatureContext): bigint => {
-        if (Number.isFinite(rangeStartMs)) {
-          const prevMs = rangeStartMs + (ctx.originatingMinute - 30) * 60_000
-          const currMs = rangeStartMs + ctx.originatingMinute * 60_000
+      const causalAlignedReturnBpsMicros = (
+        order: XenonPlannedEnterOrder,
+        ctx: XenonCandidateFeatureContext | undefined,
+        fallbackOriginatingMinute?: number,
+      ): bigint | undefined => {
+        const originatingMinute = ctx?.originatingMinute ?? fallbackOriginatingMinute
+        if (originatingMinute !== undefined && Number.isFinite(rangeStartMs)) {
+          const prevMs = rangeStartMs + (originatingMinute - 30) * 60_000
+          const currMs = rangeStartMs + originatingMinute * 60_000
           const prevBar = observation.snapshot.bars.findLast(
             (bar) => bar.symbol === order.symbol && bar.final && Date.parse(bar.eventAt) === prevMs,
           )
@@ -574,13 +580,15 @@ export const selectFundedXenonBasket = (
             currBar.close > 0
           ) {
             const rawBps = ((currBar.close - prevBar.close) / prevBar.close) * 10_000
-            const aligned = order.side === 'SHORT' ? -rawBps : rawBps
-            const floored = BigInt(Math.floor(aligned))
-            return floored > 10n ? floored : 10n
+            const alignedBps = order.side === 'SHORT' ? -rawBps : rawBps
+            return BigInt(Math.round(alignedBps * 1_000_000))
           }
         }
-        const fallback = BigInt(Math.round(Math.abs(ctx.rawSignalValue)))
-        return fallback > 10n ? fallback : 10n
+        if (ctx !== undefined && Number.isFinite(ctx.rawSignalValue)) {
+          const alignedSignalBps = order.side === 'SHORT' ? -ctx.rawSignalValue : ctx.rawSignalValue
+          return BigInt(Math.round(alignedSignalBps * 1_000_000))
+        }
+        return undefined
       }
 
       const probeOrderFor = (order: XenonPlannedEnterOrder, ctx: XenonCandidateFeatureContext, capPpb: bigint) => {
@@ -599,7 +607,7 @@ export const selectFundedXenonBasket = (
           : { ...order, notionalMicros: probeNotionalMicros, notionalUsd: notionalMicrosToUsd(probeNotionalMicros) }
       }
 
-      const quoteSpreadBpsFor = (symbol: string): bigint => {
+      const quoteSpreadBpsMicrosFor = (symbol: string): bigint => {
         const quote = observation.snapshot.latestQuotes[symbol]
         const bidMicros =
           quote !== undefined && Number.isFinite(quote.bidPrice) && quote.bidPrice > 0
@@ -610,18 +618,15 @@ export const selectFundedXenonBasket = (
             ? usdToMicros(quote.askPrice)
             : 0n
         const midMicros = (bidMicros + askMicros) / 2n
-        return midMicros > 0n && askMicros >= bidMicros ? ((askMicros - bidMicros) * 10_000n) / midMicros : 0n
-      }
-
-      const roundTripFeeBpsFor = (econ: NonNullable<FundedXenonEntry['conservativeEconomics']>): bigint => {
-        const exitFeeApproxMicros =
-          econ.side === 'SHORT'
-            ? econ.entryFeeMicros
-            : econ.stopExit.proceedsMicros - econ.stopExit.conservativeNetMicros
-        return econ.notionalMicros > 0n
-          ? ((econ.entryFeeMicros + maxBigInt(0n, exitFeeApproxMicros)) * 10_000n) / econ.notionalMicros
+        return midMicros > 0n && askMicros >= bidMicros
+          ? ((askMicros - bidMicros) * 10_000n * V60_P2_BPS_MICROS) / midMicros
           : 0n
       }
+
+      const roundTripFeeBpsMicrosFor = (econ: NonNullable<FundedXenonEntry['conservativeEconomics']>): bigint =>
+        econ.notionalMicros > 0n
+          ? (econ.roundTripFeeMicros * 10_000n * V60_P2_BPS_MICROS + econ.notionalMicros - 1n) / econ.notionalMicros
+          : 0n
 
       // If heldCapPpb < 1 only because a previously water-filled leg was capped by the joint
       // risk/exposure/BP budget (not a broker partial fill), exempt it so remaining legs are
@@ -706,36 +711,9 @@ export const selectFundedXenonBasket = (
             heldExpSum += heldEcon.exposureNotionalMicros
             const heldCtx = contextBySymbol.get(order.symbol)
             const weight = computeV60P2LegAllocationWeight({
-              alignedReturnBps:
-                heldCtx !== undefined
-                  ? causalAlignedReturnBps(order, heldCtx)
-                  : windowMinutes !== undefined && Number.isFinite(rangeStartMs)
-                    ? (() => {
-                        const prevMs = rangeStartMs + (windowMinutes.originatingMinute - 30) * 60_000
-                        const currMs = rangeStartMs + windowMinutes.originatingMinute * 60_000
-                        const prevBar = observation.snapshot.bars.findLast(
-                          (b) => b.symbol === order.symbol && b.final && Date.parse(b.eventAt) === prevMs,
-                        )
-                        const currBar = observation.snapshot.bars.findLast(
-                          (b) => b.symbol === order.symbol && b.final && Date.parse(b.eventAt) === currMs,
-                        )
-                        if (
-                          prevBar !== undefined &&
-                          currBar !== undefined &&
-                          Number.isFinite(prevBar.close) &&
-                          prevBar.close > 0 &&
-                          Number.isFinite(currBar.close) &&
-                          currBar.close > 0
-                        ) {
-                          const rawBps = ((currBar.close - prevBar.close) / prevBar.close) * 10_000
-                          const floored = BigInt(Math.floor(order.side === 'SHORT' ? -rawBps : rawBps))
-                          return floored > 10n ? floored : 10n
-                        }
-                        return 10n
-                      })()
-                    : 10n,
-              spreadBps: quoteSpreadBpsFor(order.symbol),
-              roundTripFeeBps: roundTripFeeBpsFor(execFit.econ),
+              alignedReturnBpsMicros: causalAlignedReturnBpsMicros(order, heldCtx, windowMinutes?.originatingMinute),
+              spreadBpsMicros: quoteSpreadBpsMicrosFor(order.symbol),
+              roundTripFeeBpsMicros: roundTripFeeBpsMicrosFor(execFit.econ),
               stopDistanceBps: BigInt(order.bracketMicros.stopDistanceBps),
               compositeQualityMicros: decisionsBySymbol[order.symbol]?.compositeQualityMicros ?? 750_000n,
             })
@@ -801,9 +779,9 @@ export const selectFundedXenonBasket = (
                 recoveredWideQuote: probed.tradeAnchoredEntryDecision?.recoveredFromWideIexSpread === true,
               })
               const weight = computeV60P2LegAllocationWeight({
-                alignedReturnBps: causalAlignedReturnBps(order, ctx),
-                spreadBps: quoteSpreadBpsFor(order.symbol),
-                roundTripFeeBps: roundTripFeeBpsFor(econ),
+                alignedReturnBpsMicros: causalAlignedReturnBpsMicros(order, ctx),
+                spreadBpsMicros: quoteSpreadBpsMicrosFor(order.symbol),
+                roundTripFeeBpsMicros: roundTripFeeBpsMicrosFor(econ),
                 stopDistanceBps: BigInt(order.bracketMicros.stopDistanceBps),
                 compositeQualityMicros: decisionsBySymbol[order.symbol]?.compositeQualityMicros ?? 750_000n,
               })
@@ -849,7 +827,7 @@ export const selectFundedXenonBasket = (
         readonly order: XenonPlannedEnterOrder
         readonly ctx: XenonCandidateFeatureContext
         readonly probeOrder: XenonPlannedEnterOrder
-        readonly netEdgeBps: bigint
+        readonly costAdjustedEdgeBpsMicros: bigint | null
         readonly qualityFactorMicros: bigint
         readonly compositeQualityMicros: bigint
         readonly rankIdx: number
@@ -886,9 +864,9 @@ export const selectFundedXenonBasket = (
         })
         const compositeQualityMicros = decisionsBySymbol[order.symbol]?.compositeQualityMicros ?? 500_000n
         const weight = computeV60P2LegAllocationWeight({
-          alignedReturnBps: causalAlignedReturnBps(order, ctx),
-          spreadBps: quoteSpreadBpsFor(order.symbol),
-          roundTripFeeBps: roundTripFeeBpsFor(econ),
+          alignedReturnBpsMicros: causalAlignedReturnBpsMicros(order, ctx),
+          spreadBpsMicros: quoteSpreadBpsMicrosFor(order.symbol),
+          roundTripFeeBpsMicros: roundTripFeeBpsMicrosFor(econ),
           stopDistanceBps: BigInt(order.bracketMicros.stopDistanceBps),
           compositeQualityMicros,
         })
@@ -908,7 +886,7 @@ export const selectFundedXenonBasket = (
           order,
           ctx,
           probeOrder,
-          netEdgeBps: weight.netEdgeBps,
+          costAdjustedEdgeBpsMicros: weight.costAdjustedEdgeBpsMicros,
           qualityFactorMicros: weight.qualityFactorMicros,
           compositeQualityMicros,
           rankIdx,
@@ -929,7 +907,7 @@ export const selectFundedXenonBasket = (
       // Re-verify every leg through fundV59Order at its exact allocated whole-share notional.
       const verified: {
         readonly funded: FundedXenonEntry
-        readonly expectedNetDollarsMicros: bigint
+        readonly costAdjustedScoreMicros: bigint | null
         readonly compositeQualityMicros: bigint
         readonly rankIdx: number
       }[] = []
@@ -974,9 +952,9 @@ export const selectFundedXenonBasket = (
         if (minNet < -maxPortfolioNetMicros || maxNet > maxPortfolioNetMicros) return undefined
         verified.push({
           funded: legFunded,
-          expectedNetDollarsMicros: expectedV60P2NetDollarsMicros({
+          costAdjustedScoreMicros: causalV60P2CostAdjustedScoreMicros({
             allocatedNotionalMicros: notionalMicros,
-            netEdgeBps: meta.netEdgeBps,
+            costAdjustedEdgeBpsMicros: meta.costAdjustedEdgeBpsMicros,
             qualityFactorMicros: meta.qualityFactorMicros,
           }),
           compositeQualityMicros: meta.compositeQualityMicros,
@@ -992,13 +970,16 @@ export const selectFundedXenonBasket = (
         return undefined
       }
 
-      // Preserve Jev quality priority; break equal-quality ties by highest expected net dollars after costs.
+      // Preserve Jev quality priority; break equal-quality ties by signed causal cost-adjusted score
+      // (non-null beats null; positive > 0 > negative).
       verified.sort((a, b) => {
         if (b.compositeQualityMicros !== a.compositeQualityMicros) {
           return b.compositeQualityMicros > a.compositeQualityMicros ? 1 : -1
         }
-        if (b.expectedNetDollarsMicros !== a.expectedNetDollarsMicros) {
-          return b.expectedNetDollarsMicros > a.expectedNetDollarsMicros ? 1 : -1
+        if (a.costAdjustedScoreMicros !== b.costAdjustedScoreMicros) {
+          if (a.costAdjustedScoreMicros === null) return 1
+          if (b.costAdjustedScoreMicros === null) return -1
+          return b.costAdjustedScoreMicros > a.costAdjustedScoreMicros ? 1 : -1
         }
         return a.rankIdx - b.rankIdx
       })

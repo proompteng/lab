@@ -12,6 +12,7 @@ export type ConservativeXenonEntryEconomics = {
   readonly notionalMicros: bigint
   readonly exposureNotionalMicros: bigint
   readonly entryFeeMicros: bigint
+  readonly roundTripFeeMicros: bigint
   readonly conservativeStopLossMicros: bigint
   readonly requiredBuyingPowerMicros: bigint
 } & (
@@ -69,12 +70,16 @@ export const conservativeXenonEntryEconomics = (input: {
       })
       const conservativeStopLossMicros =
         stopCoverCostMicrosValue > saleNetProceedsMicros ? stopCoverCostMicrosValue - saleNetProceedsMicros : 0n
+      const stopNotionalMicros = (quantityAtoms * input.stopLimitPriceMicros + quantityScale - 1n) / quantityScale
+      const stopCoverFeeMicros =
+        stopCoverCostMicrosValue > stopNotionalMicros ? stopCoverCostMicrosValue - stopNotionalMicros : 0n
       const result: ConservativeXenonEntryEconomics = {
         side: 'SHORT',
         quantityAtoms,
         notionalMicros,
         exposureNotionalMicros,
         entryFeeMicros: entryFees.cashMicros,
+        roundTripFeeMicros: entryFees.cashMicros + stopCoverFeeMicros,
         conservativeStopLossMicros,
         requiredBuyingPowerMicros,
         saleNetProceedsMicros,
@@ -101,6 +106,7 @@ export const conservativeXenonEntryEconomics = (input: {
       notionalMicros,
       exposureNotionalMicros,
       entryFeeMicros: entryFees.cashMicros,
+      roundTripFeeMicros: entryFees.cashMicros + stopExit.feesMicros,
       conservativeStopLossMicros,
       requiredBuyingPowerMicros,
       acquisitionCostMicros,
@@ -218,44 +224,70 @@ export const maxExecutableV60Shares = (input: {
     return finalize(bestShares, bestEcon)
   })
 
+export const V60_P2_BPS_MICROS = 1_000_000n
+export const V60_P2_MIN_ALLOCATION_WEIGHT_MICROS = 1_000n
+export const V60_P2_MAX_ALLOCATION_WEIGHT_MICROS = 2_000_000n
+
 export interface V60P2LegAllocationWeight {
-  readonly netEdgeBps: bigint
+  readonly costAdjustedEdgeBpsMicros: bigint | null
   readonly qualityFactorMicros: bigint
   readonly weightMicros: bigint
+  readonly weightFloorApplied: boolean
 }
 
 const minBigIntEcon = (a: bigint, b: bigint): bigint => (a < b ? a : b)
 const clampBigInt = (value: bigint, lo: bigint, hi: bigint): bigint => (value < lo ? lo : value > hi ? hi : value)
 
-/** Computes a bounded, causal cost-adjusted edge-per-unit-risk allocation weight for a V60 P2 leg. */
+/**
+ * Computes a signed, cost-adjusted causal heuristic allocation weight for a V60 P2 leg.
+ * Preserves negative and absent edge semantics; applies a minimal positive water-fill floor
+ * strictly to `weightMicros` (flagged via `weightFloorApplied`) without fabricating edge.
+ */
 export const computeV60P2LegAllocationWeight = (input: {
-  readonly alignedReturnBps: bigint
-  readonly spreadBps: bigint
-  readonly roundTripFeeBps: bigint
+  readonly alignedReturnBpsMicros: bigint | undefined
+  readonly spreadBpsMicros: bigint
+  readonly roundTripFeeBpsMicros: bigint
   readonly stopDistanceBps: bigint
   readonly compositeQualityMicros: bigint
 }): V60P2LegAllocationWeight => {
-  const alignedReturnBps = input.alignedReturnBps > 10n ? input.alignedReturnBps : 10n
-  const spreadBps = input.spreadBps > 0n ? input.spreadBps : 0n
-  const roundTripFeeBps = input.roundTripFeeBps > 0n ? input.roundTripFeeBps : 0n
-  const stopDistanceBps = input.stopDistanceBps > 50n ? input.stopDistanceBps : 50n
-  const halfSpreadBps = (spreadBps + 1n) / 2n
-  const rawNetEdge = alignedReturnBps - halfSpreadBps - roundTripFeeBps
-  const netEdgeBps = rawNetEdge > 5n ? rawNetEdge : 5n
-  const qualityFactorMicros = clampBigInt(input.compositeQualityMicros, 500_000n, 1_000_000n)
-  const rawWeightMicros = (netEdgeBps * 10_000n * qualityFactorMicros) / (stopDistanceBps * 1_000_000n)
-  const weightMicros = clampBigInt(rawWeightMicros, 5_000n, 25_000n)
-  return { netEdgeBps, qualityFactorMicros, weightMicros }
+  const spreadCost = input.spreadBpsMicros > 0n ? input.spreadBpsMicros : 0n
+  const feeCost = input.roundTripFeeBpsMicros > 0n ? input.roundTripFeeBpsMicros : 0n
+  const costAdjustedEdgeBpsMicros =
+    input.alignedReturnBpsMicros === undefined ? null : input.alignedReturnBpsMicros - (spreadCost + feeCost)
+  const qualityFactorMicros = clampBigInt(input.compositeQualityMicros, 0n, 1_000_000n)
+  if (costAdjustedEdgeBpsMicros === null || costAdjustedEdgeBpsMicros <= 0n || qualityFactorMicros <= 0n) {
+    return {
+      costAdjustedEdgeBpsMicros,
+      qualityFactorMicros,
+      weightMicros: V60_P2_MIN_ALLOCATION_WEIGHT_MICROS,
+      weightFloorApplied: true,
+    }
+  }
+  const stopDistanceBpsMicros = (input.stopDistanceBps > 50n ? input.stopDistanceBps : 50n) * V60_P2_BPS_MICROS
+  const rawWeightMicros = (costAdjustedEdgeBpsMicros * qualityFactorMicros) / stopDistanceBpsMicros
+  const weightFloorApplied = rawWeightMicros < V60_P2_MIN_ALLOCATION_WEIGHT_MICROS
+  const weightMicros = clampBigInt(
+    rawWeightMicros,
+    V60_P2_MIN_ALLOCATION_WEIGHT_MICROS,
+    V60_P2_MAX_ALLOCATION_WEIGHT_MICROS,
+  )
+  return { costAdjustedEdgeBpsMicros, qualityFactorMicros, weightMicros, weightFloorApplied }
 }
 
-/** Estimates causal expected net dollars (in micros) for an allocated V60 P2 leg. */
-export const expectedV60P2NetDollarsMicros = (input: {
+/**
+ * Signed causal cost-adjusted score (in micros) for an allocated V60 P2 leg.
+ * Not a profit forecast; returns null when directional return input is absent or notional <= 0.
+ */
+export const causalV60P2CostAdjustedScoreMicros = (input: {
   readonly allocatedNotionalMicros: bigint
-  readonly netEdgeBps: bigint
+  readonly costAdjustedEdgeBpsMicros: bigint | null
   readonly qualityFactorMicros: bigint
-}): bigint => {
-  if (input.allocatedNotionalMicros <= 0n || input.netEdgeBps <= 0n || input.qualityFactorMicros <= 0n) return 0n
-  return (input.allocatedNotionalMicros * input.netEdgeBps * input.qualityFactorMicros) / (10_000n * 1_000_000n)
+}): bigint | null => {
+  if (input.costAdjustedEdgeBpsMicros === null || input.allocatedNotionalMicros <= 0n) return null
+  return (
+    (input.allocatedNotionalMicros * input.costAdjustedEdgeBpsMicros * input.qualityFactorMicros) /
+    (10_000n * V60_P2_BPS_MICROS * 1_000_000n)
+  )
 }
 
 export interface V60P2WaterfillLegInput {
