@@ -3,7 +3,7 @@ DECLARE
   predecessor_generation_hash text;
   definition text;
   predecessor constant text := '1b3ab9317849189b35aaf7ff66c5a233f99fc1585a6fd62b34b45f01146dafab';
-  successor constant text := '14cb6946550db9c14e0148f660b635a7aff309821fe86a606c809594b16451fe';
+  successor constant text := 'f5ad9761437ae3659c3f1f5fd2cb31277b6a9a569050afdd91f5ed8d19ad0498';
 BEGIN
   PERFORM pg_advisory_xact_lock(1111588959, 1);
   LOCK TABLE intents, mutation_events, autonomous_cycles, authority_state, authority_generations,
