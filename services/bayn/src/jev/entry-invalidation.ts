@@ -1,14 +1,20 @@
-import { v60EntryDriftPolicy } from './v47-equity-policy'
+import { v59XenonTradeAnchoredEntryPolicy, v60EntryDriftPolicy } from './v47-equity-policy'
 import { Result } from 'effect'
 
 import { JevContractError } from './contract'
 import { jevProtectiveQuoteIsFresh, reproducePositionQuote } from './exit'
+import { verifiedObservationSnapshot } from './observation'
+import { jevSignalWindowEndMs } from './observation-query'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import { JevEntryExclusion } from './batch'
 import { isJevProtocolV52OrNewer } from './protocol-features'
 import { jevEntryQuoteExclusion } from './trading-signals'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { originatingXenonDecisionMinute } from './xenon-signals'
+import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import type { IntradayQuote, IntradayTrade } from '../market-data/intraday/model'
+import { reproduceStrategySnapshot } from '../market-data/streaming/replay'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 
@@ -243,7 +249,7 @@ export const jevPendingEntryBoundaryCrossed = (
       return yield* Result.fail(new JevContractError({ message: 'Pending entry requires its selected funded plan' }))
     const protocol = target.evidence.observation.protocol
     const short = isShortExitPlan(plan)
-    const { quote } = yield* reproducePositionQuote(
+    const { quote, snapshot } = yield* reproducePositionQuote(
       {
         protocol,
         sessionDate: target.sessionDate,
@@ -262,5 +268,91 @@ export const jevPendingEntryBoundaryCrossed = (
         new JevContractError({ message: 'Pending entry cancellation evidence cannot precede its decision or quote' }),
       )
     if (!jevProtectiveQuoteIsFresh(quote, evaluatedAt, protocol.maximumQuoteAgeMs)) return false
-    return yield* jevEligibleEntryBoundaryCrossed({ ...plan.levels, short }, quote, isJevProtocolV52OrNewer(protocol))
+    if (yield* jevEligibleEntryBoundaryCrossed({ ...plan.levels, short }, quote, isJevProtocolV52OrNewer(protocol))) {
+      return true
+    }
+    if (!isV60PaperXenonProtocol(protocol)) return false
+    const obsRangeEndMs = Date.parse(String(target.evidence.observation.manifest['rangeEndAt']))
+    const evaluatedAtMs = Date.parse(evaluatedAt)
+    if (!Number.isFinite(obsRangeEndMs) || !Number.isFinite(evaluatedAtMs)) {
+      return yield* Result.fail(new JevContractError({ message: 'Pending entry observation window is invalid' }))
+    }
+    if (jevSignalWindowEndMs(evaluatedAtMs, protocol) > obsRangeEndMs) return true
+    const observationSnapshot =
+      verifiedObservationSnapshot(target.evidence.observation) ??
+      (yield* reproduceStrategySnapshot(target.evidence.observation.manifest, target.evidence.observation.rows).pipe(
+        Result.mapError(
+          (cause) =>
+            new JevContractError({
+              message: 'Pending entry observation snapshot could not be reproduced',
+              cause,
+            }),
+        ),
+      ))
+    const originalQuote = observationSnapshot.latestQuotes[symbol]
+    if (originalQuote === undefined) {
+      return yield* Result.fail(
+        new JevContractError({ message: `Pending entry observation lacks quote for ${symbol}` }),
+      )
+    }
+    const maxTradeAgeMs = v59XenonTradeAnchoredEntryPolicy.maximumTradeAgeMs
+    const observationTradeMicros = yield* latestFreshTradeMicros(
+      observationSnapshot.trades,
+      symbol,
+      observationSnapshot.manifest.observedAt,
+      maxTradeAgeMs,
+    )
+    const pricingAnchorMicros = yield* latestFreshTradeMicros(
+      snapshot.trades,
+      symbol,
+      snapshot.manifest.observedAt,
+      maxTradeAgeMs,
+    )
+    const isP2Mid = isXenonMiddayContinuationPlan(plan)
+    const checkSignalBarReversal = isP2Mid && v60EntryDriftPolicy.enforceOriginatingSignalBarReversal
+    const startMs = Date.parse(observationSnapshot.manifest.rangeStartAt)
+    const endMs = Date.parse(observationSnapshot.manifest.rangeEndAt)
+    const session = isContinuousMarket(observationSnapshot.manifest.calendar)
+      ? undefined
+      : regularEquitySessions(observationSnapshot.manifest.calendar).find(
+          (day) => day.date === observationSnapshot.manifest.sessionDate,
+        )
+    const openMs = session === undefined ? startMs : Date.parse(session.openAt)
+    const totalMinutes = session === undefined ? undefined : (Date.parse(session.closeAt) - openMs) / 60_000
+    const minute = (endMs - openMs) / 60_000 - 1
+    const originatingMinute = Number.isInteger(minute)
+      ? originatingXenonDecisionMinute(minute, 2, protocol, totalMinutes)
+      : null
+    const isGraceMinute = Number.isInteger(minute) && originatingMinute !== null && minute > originatingMinute
+    const expectedOriginatingBarMs = originatingMinute === null ? endMs - 60_000 : openMs + originatingMinute * 60_000
+    const originatingBar =
+      checkSignalBarReversal || isGraceMinute
+        ? observationSnapshot.bars.findLast(
+            (entry) => entry.symbol === symbol && entry.final && Date.parse(entry.eventAt) === expectedOriginatingBarMs,
+          )
+        : undefined
+    const originatingBarCloseMicros =
+      originatingBar !== undefined && Number.isFinite(originatingBar.close) && originatingBar.close > 0
+        ? yield* priceNumberToMicros(originatingBar.close, `bar close for ${symbol}`, 'NEAREST').pipe(
+            Result.mapError(
+              (cause) =>
+                new JevContractError({
+                  message: `Entry drift signal bar close for ${symbol} is invalid`,
+                  cause,
+                }),
+            ),
+          )
+        : undefined
+    const evaluation = yield* evaluateJevEntryEvidenceDrift({
+      short,
+      maximumChaseDriftBps: v60EntryDriftPolicy.maximumChaseDriftBps,
+      maximumReversalDriftBps: isP2Mid ? v60EntryDriftPolicy.maximumReversalDriftBps : null,
+      observationQuote: originalQuote,
+      pricingQuote: quote,
+      maximumTightQuoteSpreadBps: v60EntryDriftPolicy.maximumTightQuoteSpreadBps,
+      ...(observationTradeMicros === undefined ? {} : { observationTradeMicros }),
+      ...(pricingAnchorMicros === undefined ? {} : { pricingAnchorMicros }),
+      ...(originatingBarCloseMicros === undefined ? {} : { signalBarCloseMicros: originatingBarCloseMicros }),
+    })
+    return !evaluation.valid
   })

@@ -92,6 +92,7 @@ export interface PrepareNextMutationIntentInput {
   readonly document: ExecutionDecisionDocument
   readonly reconcile: Effect.Effect<ReconciliationPassResult, ReconciliationPassError, ReconciliationRuntime>
   readonly allowSubmit?: boolean
+  readonly allowCancel?: boolean
   readonly drainOpenOrders?: boolean
 }
 
@@ -112,6 +113,7 @@ export const prepareNextMutationIntent = (
       readFacts: readMutationPreparationFacts,
       restrictAuthority: restrictMutationAuthority,
     },
+    request.allowCancel ?? true,
   )
 
 export const executePreparedMutationCycleStep = (
@@ -289,6 +291,7 @@ export const executeBoundExecutionCycle = (
         document,
         reconcile,
         allowSubmit: false,
+        allowCancel: capability._tag !== 'RecoveryOnly',
         drainOpenOrders: capability._tag !== 'RecoveryOnly',
       })
       phase = stepBoundCyclePhase(phase, {
@@ -439,6 +442,7 @@ export const executeBoundExecutionCycle = (
             submissionCutoffAt: closeOnly ? boundCloseWindow.submitCutoffAt : entrySubmissionCutoffAt,
             observedAt: submissionObservedAt,
           }),
+          allowCancel: capability._tag !== 'RecoveryOnly',
         })
       }
     }
@@ -607,6 +611,7 @@ export const executeBoundExecutionCycle = (
               submissionCutoffAt: boundCloseWindow.submitCutoffAt,
               observedAt: yield* currentUtcInstant,
             }),
+            allowCancel: capability._tag !== 'RecoveryOnly',
           })
           if (step._tag !== 'Execute') return step
           step = { ...step, observedAt: yield* currentUtcInstant }
