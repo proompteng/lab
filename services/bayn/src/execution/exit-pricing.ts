@@ -622,11 +622,14 @@ export const guardEquityClosingQuote = (
         }
       : basePolicy
   const skewMs = input.clockSkewAllowanceMs ?? 0
-  if (
-    (input.bidSize !== undefined && (!Number.isFinite(input.bidSize) || input.bidSize <= 0)) ||
-    (input.askSize !== undefined && (!Number.isFinite(input.askSize) || input.askSize <= 0))
-  ) {
-    return failExit('ZERO_DISPLAYED_SIZE', 'Closing quote requires positive displayed bid and ask sizes')
+  const executableSideSize = input.positionSide === 'SHORT' ? input.askSize : input.bidSize
+  if (executableSideSize !== undefined && (!Number.isFinite(executableSideSize) || executableSideSize <= 0)) {
+    return failExit(
+      'ZERO_DISPLAYED_SIZE',
+      input.positionSide === 'SHORT'
+        ? 'SHORT closing quote requires positive displayed ask size'
+        : 'LONG closing quote requires positive displayed bid size',
+    )
   }
   const normalizedQuote: GuardedExitQuote = {
     ...input.quote,

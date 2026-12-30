@@ -845,20 +845,20 @@ describe('deriveClosingLimitSlippageBps', () => {
 })
 
 describe('guardEquityClosingQuote size and asymmetric stub guards', () => {
-  test('rejects zero, negative, or non-finite displayed sizes on both LONG and SHORT closing quotes', () => {
-    const cases: Array<{
+  test('rejects zero, negative, or non-finite displayed size on the executable closing side only', () => {
+    const blockedCases: Array<{
       readonly positionSide: 'LONG' | 'SHORT'
       readonly bidSize: number
       readonly askSize: number
     }> = [
       { positionSide: 'LONG', bidSize: 0, askSize: 100 },
-      { positionSide: 'LONG', bidSize: 100, askSize: 0 },
-      { positionSide: 'SHORT', bidSize: 0, askSize: 100 },
-      { positionSide: 'SHORT', bidSize: 100, askSize: 0 },
       { positionSide: 'LONG', bidSize: -1, askSize: 100 },
+      { positionSide: 'LONG', bidSize: Number.NaN, askSize: 100 },
+      { positionSide: 'SHORT', bidSize: 100, askSize: 0 },
+      { positionSide: 'SHORT', bidSize: 100, askSize: -1 },
       { positionSide: 'SHORT', bidSize: 100, askSize: Number.NaN },
     ]
-    for (const c of cases) {
+    for (const c of blockedCases) {
       const outcome = guardEquityClosingQuote({
         symbol: 'AAPL',
         positionSide: c.positionSide,
@@ -876,6 +876,31 @@ describe('guardEquityClosingQuote size and asymmetric stub guards', () => {
       if (Result.isFailure(outcome)) {
         expect(outcome.failure.reason).toBe('ZERO_DISPLAYED_SIZE')
       }
+    }
+
+    const allowedCases: Array<{
+      readonly positionSide: 'LONG' | 'SHORT'
+      readonly bidSize: number
+      readonly askSize: number
+    }> = [
+      { positionSide: 'LONG', bidSize: 10, askSize: 0 },
+      { positionSide: 'SHORT', bidSize: 0, askSize: 10 },
+    ]
+    for (const c of allowedCases) {
+      const outcome = guardEquityClosingQuote({
+        symbol: 'AAPL',
+        positionSide: c.positionSide,
+        observedAt: NOW,
+        quote: {
+          bidPriceMicros: 199_990_000n,
+          askPriceMicros: 200_010_000n,
+          eventAt: FRESH_TS,
+          ingestedAt: FRESH_TS,
+        },
+        bidSize: c.bidSize,
+        askSize: c.askSize,
+      })
+      expect(Result.isSuccess(outcome)).toBe(true)
     }
   })
 

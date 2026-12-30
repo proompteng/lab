@@ -1488,7 +1488,7 @@ describe('V8 bounded closing collars, zero-size, asymmetric stub, and post-relea
           policy,
           input: {
             ...aaplFixture.input,
-            intradayMarketData: makeQuoteMarket('AAPL', 199.99, 200.01, undefined, { askSize: 0 }),
+            intradayMarketData: makeQuoteMarket('AAPL', 199.99, 200.01, undefined, { bidSize: 0 }),
           },
           reconcile: currentUtcInstant.pipe(Effect.map((now) => makeHeldFacts(now, 'AAPL', '5000000000', '200000000'))),
         }),
