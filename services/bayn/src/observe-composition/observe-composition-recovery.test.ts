@@ -1380,6 +1380,8 @@ test.each(
               return {
                 snapshot,
                 persisted: {
+                  reentryFills: snapshot.fills,
+                  equityFees: [],
                   reconciliation: facts.report.reconciliation,
                   metrics: facts.report.metrics,
                   accountingHash: facts.brokerState.accountingHash,

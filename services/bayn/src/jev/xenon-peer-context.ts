@@ -1,7 +1,7 @@
 import { Schema } from 'effect'
 
-import { intradayInstantNanos, isCanonicalIntradaySecond } from '../market-data/intraday/time'
-import { isUtcSourceTimestamp } from '../schemas'
+import { matchesObservedIexSource, type IexSource } from './signal-window'
+import { parseUtcNanos } from './xenon-observed-market'
 import { portfolioRiskClusterForSymbol, type PortfolioRiskCluster } from './portfolio-risk-allocator'
 
 export const PeerContextSchema = Schema.Struct({
@@ -34,7 +34,8 @@ const MS_TO_NANOS = 1_000_000n
 const EPS = 1e-12
 const VAR_EPS = 1e-18
 
-export interface PeerContextBar {
+export interface PeerContextBar extends IexSource {
+  readonly provider: string
   readonly symbol: string
   readonly eventAt: string
   readonly close: number
@@ -44,6 +45,7 @@ export interface PeerContextBar {
 }
 
 export interface PeerContextIndexInput {
+  readonly source: IexSource
   readonly sessionOpenAt: string
   readonly windowEndMs: number
   readonly observedAt: string
@@ -78,19 +80,13 @@ export interface PeerContextIndex {
   readonly corrupted: ReadonlySet<string>
 }
 
-const parseUtcNanos = (value: string): bigint | null => {
-  if (!isUtcSourceTimestamp(value)) return null
-  if (!isCanonicalIntradaySecond(value.slice(0, 19))) return null
-  return intradayInstantNanos(value)
-}
-
 const median = (values: readonly number[]): number => {
   const sorted = [...values].sort((a, b) => a - b)
   const mid = sorted.length >> 1
   return sorted.length % 2 === 1 ? sorted[mid]! : 0.5 * (sorted[mid - 1]! + sorted[mid]!)
 }
 
-const pearsonCorrelation = (xs: readonly number[], ys: readonly number[]): number | null => {
+const pearsonCorrelation = (xs: readonly number[], ys: readonly number[], flatReference: 0 | null): number | null => {
   const n = xs.length
   if (n < PEER_CONTEXT_CONFIG.minCorrelationSteps || n !== ys.length) return null
   let sumX = 0
@@ -112,8 +108,44 @@ const pearsonCorrelation = (xs: readonly number[], ys: readonly number[]): numbe
     cov += dx * dy
   }
   if (varX <= VAR_EPS) return null
-  if (varY <= VAR_EPS) return 0
+  if (varY <= VAR_EPS) return flatReference
   return cov / Math.sqrt(varX * varY)
+}
+
+export const matchedPeerCorrelation = (
+  index: PeerContextIndex,
+  left: string,
+  right: string,
+  throughMinute: number,
+): number | null => {
+  const eligibleCloses = (symbol: string) => {
+    if (!index.eligibleSet.has(symbol) || index.corrupted.has(symbol)) return undefined
+    const bars = index.closesBySymbol.get(symbol)
+    return bars?.has(index.startMinute) === true && bars.has(throughMinute) ? bars : undefined
+  }
+  const a = eligibleCloses(left)
+  const b = eligibleCloses(right)
+  if (a === undefined || b === undefined) return null
+
+  const xs: number[] = []
+  const ys: number[] = []
+  let leftMoves = 0
+  let rightMoves = 0
+  for (let m = index.startMinute + 1; m <= throughMinute; m++) {
+    const a0 = a.get(m - 1)
+    const a1 = a.get(m)
+    const b0 = b.get(m - 1)
+    const b1 = b.get(m)
+    if (a0 === undefined || a1 === undefined || b0 === undefined || b1 === undefined) continue
+    xs.push(Math.log(a1 / a0))
+    ys.push(Math.log(b1 / b0))
+    if (a0 !== a1) leftMoves++
+    if (b0 !== b1) rightMoves++
+  }
+  // A single shared print followed by unchanged closes can otherwise produce perfect correlation.
+  if (Math.min(leftMoves, rightMoves) < PEER_CONTEXT_CONFIG.minCorrelationSteps) return null
+  const correlation = pearsonCorrelation(xs, ys, null)
+  return Number.isFinite(correlation) ? correlation : null
 }
 
 /**
@@ -156,7 +188,14 @@ export const buildPeerContextIndex = (input: PeerContextIndexInput): PeerContext
   const eventMinuteByString = new Map<string, number | null>()
 
   for (const bar of input.bars) {
-    if (!bar.final || bar.marketSession !== 'regular' || !Number.isFinite(bar.close) || bar.close <= 0) continue
+    if (
+      !eligibleSet.has(bar.symbol) ||
+      !bar.final ||
+      bar.marketSession !== 'regular' ||
+      !Number.isFinite(bar.close) ||
+      bar.close <= 0
+    )
+      continue
     let minuteIndex = eventMinuteByString.get(bar.eventAt)
     if (minuteIndex === undefined) {
       const barNanos = parseUtcNanos(bar.eventAt)
@@ -173,7 +212,7 @@ export const buildPeerContextIndex = (input: PeerContextIndexInput): PeerContext
       }
       eventMinuteByString.set(bar.eventAt, minuteIndex)
     }
-    if (minuteIndex === null) continue
+    if (minuteIndex === null || !matchesObservedIexSource(bar, input.source)) continue
     const received = parseUtcNanos(bar.ingestedAt)
     if (received === null || received > cutoff) continue
 
@@ -278,7 +317,7 @@ export const peerContextFromIndex = (
   const coverage: XenonPeerContext['coverage'] =
     broadPeers.length >= PEER_CONTEXT_CONFIG.minBroadPeers &&
     groupPeers.length >= PEER_CONTEXT_CONFIG.minGroupPeers &&
-    (!spyRequired || spyDirRet !== null) &&
+    (!spyRequired || (spyDirRet !== null && spyRecentDirRet !== null)) &&
     groupRecentDirRets.length >= PEER_CONTEXT_CONFIG.minGroupPeers
       ? 'FULL'
       : 'SPARSE'
@@ -385,8 +424,8 @@ export const peerContextFromIndex = (
       }
     }
 
-    const corrSpy = pearsonCorrelation(candSpySteps, spySteps)
-    const corrGroup = pearsonCorrelation(candGroupSteps, groupMedianSteps)
+    const corrSpy = pearsonCorrelation(candSpySteps, spySteps, 0)
+    const corrGroup = pearsonCorrelation(candGroupSteps, groupMedianSteps, 0)
     const corrs = [corrSpy, corrGroup].filter((v): v is number => v !== null)
     if (corrs.length > 0) {
       const maxCorr = Math.max(...corrs)

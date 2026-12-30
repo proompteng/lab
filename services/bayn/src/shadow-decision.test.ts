@@ -737,8 +737,51 @@ describe('intraday shadow decision', () => {
                       document_bytes: Buffer.byteLength(JSON.stringify(stored), 'utf8'),
                     },
                   ])
-                if (query.includes('UPDATE autonomous_cycles'))
-                  return Effect.succeed([{ cycle_id: input.cycle.identity.cycleId }])
+                if (query.includes('UPDATE autonomous_cycles')) {
+                  const c = input.cycle
+                  return Effect.succeed([
+                    {
+                      cycle_id: c.identity.cycleId,
+                      schema_version: c.schemaVersion,
+                      identity_schema_version: c.identity.schemaVersion,
+                      strategy_name: c.identity.strategyName,
+                      qualification_run_id: c.identity.qualificationRunId,
+                      strategy_protocol_hash: c.identity.strategyProtocolHash,
+                      account_id: c.identity.accountId,
+                      entry_attempt_ordinal: c.identity.entryAttemptOrdinal,
+                      signal_session_date: null,
+                      signal_calendar_version: null,
+                      execution_policy_schema_version: c.identity.executionPolicy.schemaVersion,
+                      execution_policy_hash: c.identity.executionPolicy.executionPolicyHash,
+                      strategy_execution_model_hash: c.identity.executionPolicy.strategyExecutionModelHash,
+                      submission_window_ms:
+                        Date.parse(c.window.submissionCutoffAt) - Date.parse(c.window.submissionOpenAt),
+                      submission_cutoff_before_open_ms: null,
+                      submission_cutoff_after_open_ms: null,
+                      warmup_after_open_ms: c.identity.executionPolicy.warmupAfterOpenMs,
+                      submission_cutoff_before_close_ms: c.identity.executionPolicy.submissionCutoffBeforeCloseMs,
+                      window_schema_version: c.window.schemaVersion,
+                      execution_calendar_schema_version: c.window.executionCalendarSchemaVersion,
+                      execution_calendar_source: c.window.executionCalendarSource,
+                      execution_calendar_hash: c.window.executionCalendarHash,
+                      execution_session_date: c.window.executionSessionDate,
+                      signal_close_at: null,
+                      publication_deadline_at: null,
+                      submission_open_at: new Date(c.window.submissionOpenAt),
+                      execution_open_at: new Date(c.window.executionOpenAt),
+                      execution_close_at: new Date(c.window.executionCloseAt),
+                      submission_cutoff_at: new Date(c.window.submissionCutoffAt),
+                      state: c.state,
+                      snapshot_id: persisted.bindings.snapshotId,
+                      decision_hash: persisted.contentHash,
+                      terminal_reason: c.terminalReason ?? null,
+                      state_version: c.stateVersion + 1,
+                      created_at: new Date(c.createdAt),
+                      updated_at: new Date(persisted.createdAt),
+                      terminal_at: c.terminalAt === undefined ? null : new Date(c.terminalAt),
+                    },
+                  ])
+                }
                 if (missing) return Effect.succeed([])
                 const currentDigest = sha256(JSON.stringify(stored))
                 const matches = parameters.at(-1) === currentDigest

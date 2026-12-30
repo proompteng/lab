@@ -8,6 +8,7 @@ import { peakEquityQuery } from '../../db/risk-valuation-query'
 import { PositiveMicrosSchema } from '../../execution/contracts'
 import type { SimulatedExecutionClock } from '../../intraday-replay/clock'
 
+import { serializeJsonWithCachedFrozenSubtrees } from '../../hash'
 import { createInternalSlot } from '../../internal-brand'
 import { createBoundedLruMap } from '../../lru'
 import { legacyExecutionAuthorityToken } from '../../execution/legacy-wire'
@@ -23,9 +24,11 @@ import { CycleState, type AutonomousCycle } from '../model'
 import { attachCycleDecisionStoreEvidence } from './decision-contract'
 import {
   DecisionEvidenceMismatch,
+  failCycleStore,
   type CycleAuthoritySlot,
   type CycleRecoveryScope,
   type CycleStoreInternalError,
+  type ReadDecisionDocumentOptions,
 } from './model'
 import {
   decodeDecisionEvidenceMatch,
@@ -47,10 +50,12 @@ export interface PersistedDecisionWithEvidence {
   readonly tupleVersion: string | null
   readonly documentBytes: number | null
   readonly foldedSnapshotReferenceDiverged?: boolean
+  readonly foldedPricingSnapshotReferenceDiverged?: boolean
 }
 
 export interface PersistDecisionWithEvidenceOptions {
   readonly foldedStreamingSnapshotReference?: StreamingVerifiedSnapshotReference
+  readonly foldedPricingSnapshotReference?: StreamingVerifiedSnapshotReference
 }
 
 type PersistDecisionWithEvidenceFn = (
@@ -73,6 +78,7 @@ const CombinedDecisionInsertRowsSchema = Schema.Tuple([
     decision_hash: Schema.NullOr(Sha256Schema),
     tuple_version: Schema.NullOr(StrictNonEmptyStringSchema),
     snapshot_ref_matched: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
+    pricing_ref_matched: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
   }),
 ])
 const decodeCombinedDecisionInsertRows = Schema.decodeUnknownEffect(
@@ -95,6 +101,7 @@ export interface CycleQueries {
   ) => Effect.Effect<readonly AutonomousCycle[], CycleStoreInternalError>
   readonly selectDecisionDocuments: (
     cycleId: string,
+    options?: ReadDecisionDocumentOptions,
   ) => Effect.Effect<readonly CycleDecisionDocument[], CycleStoreInternalError>
   readonly selectOldestUnfinishedCycle: (
     scope: CycleRecoveryScope,
@@ -325,8 +332,9 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
     return query.pipe(Effect.flatMap(decodeStoredCycles))
   }
 
-  const selectDecisionDocuments: CycleQueries['selectDecisionDocuments'] = (cycleId) =>
+  const selectDecisionDocuments: CycleQueries['selectDecisionDocuments'] = (cycleId, options) =>
     Effect.gen(function* () {
+      const includeStoreEvidence = options?.includeStoreEvidence !== false
       // Capture once: another fiber may replace the slot while this query waits.
       const retained = retainedDecisions.get(cycleId)
       const retainedTuple =
@@ -339,11 +347,13 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
       const retainedTupleVersion = retainedTuple?.tupleVersion ?? null
       const retainedTupleDigest = retainedTuple?.digest ?? retainedTuple?.document.contentHash ?? null
       yield* Effect.annotateCurrentSpan({
+        'bayn.cycle.decision-read.include_store_evidence': includeStoreEvidence,
         'bayn.cycle.decision-read.retained_available': retained !== undefined,
         'bayn.cycle.decision-read.retained_wire_bytes': retained?.bytes ?? 0,
         'bayn.cycle.decision-read.tuple_guard_available': tupleGuardEnabled,
       })
-      const rows = yield* sql<Record<string, unknown>>`
+      const rows = yield* includeStoreEvidence
+        ? sql<Record<string, unknown>>`
       WITH decision_read AS MATERIALIZED (
         SELECT
           decision_hash,
@@ -353,6 +363,7 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
             WHEN guard.tuple_matches THEN ${retainedTupleDigest}::text
             ELSE encode(sha256(convert_to(document::text, 'UTF8')), 'hex')
           END AS document_digest,
+          NULL::integer AS document_bytes,
           CASE
             WHEN guard.tuple_matches THEN NULL
             ELSE document
@@ -391,6 +402,66 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
         CASE WHEN tuple_matches OR document_digest = ${retained?.digest ?? null} THEN NULL ELSE document END AS document,
         CASE WHEN tuple_matches THEN true ELSE COALESCE(document_digest = ${retained?.digest ?? null}, false) END AS matches_retained_document,
         document_digest,
+        document_bytes,
+        decision_hash,
+        tuple_version,
+        execution_completion_evidence_matches,
+        execution_generation_is_superseded
+      FROM decision_read
+      `.pipe(Effect.flatMap(decodeStoredDecisionDocumentRows))
+        : sql<Record<string, unknown>>`
+      WITH decision_read AS MATERIALIZED (
+        SELECT
+          decision_hash,
+          guard.tuple_version,
+          guard.tuple_matches,
+          CASE
+            WHEN guard.tuple_matches THEN ${retainedTupleDigest}::text
+            ELSE encode(sha256(encoded.utf8_bytes), 'hex')
+          END AS document_digest,
+          CASE
+            WHEN guard.tuple_matches THEN NULL::integer
+            ELSE octet_length(encoded.utf8_bytes)::integer
+          END AS document_bytes,
+          CASE
+            WHEN guard.tuple_matches THEN NULL
+            ELSE document
+          END AS document,
+          NULL::boolean AS execution_completion_evidence_matches,
+          NULL::boolean AS execution_generation_is_superseded
+        FROM autonomous_cycle_shadow_decisions
+        CROSS JOIN LATERAL (
+          SELECT
+            tv.tuple_version,
+            (
+              ${tupleGuardEnabled}::boolean
+              AND cycle_id = ${retainedTupleCycleId}::text
+              AND decision_hash IS NOT DISTINCT FROM ${retainedTupleDecisionHash}::text
+              AND tv.tuple_version = ${retainedTupleVersion}::text
+            ) AS tuple_matches
+          FROM (
+            SELECT
+              tableoid::text || ':' ||
+              pg_relation_filenode(tableoid)::text || ':' ||
+              ctid::text || ':' ||
+              xmin::text || ':' ||
+              cmin::text AS tuple_version
+          ) AS tv
+        ) AS guard
+        CROSS JOIN LATERAL (
+          SELECT
+            CASE
+              WHEN guard.tuple_matches THEN NULL
+              ELSE convert_to(document::text, 'UTF8')
+            END AS utf8_bytes
+        ) AS encoded
+        WHERE cycle_id = ${cycleId}
+      )
+      SELECT
+        CASE WHEN tuple_matches OR document_digest = ${retained?.digest ?? null} THEN NULL ELSE document END AS document,
+        CASE WHEN tuple_matches THEN true ELSE COALESCE(document_digest = ${retained?.digest ?? null}, false) END AS matches_retained_document,
+        document_digest,
+        document_bytes,
         decision_hash,
         tuple_version,
         execution_completion_evidence_matches,
@@ -412,6 +483,7 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
               cycleId,
               decisionHash: row.decision_hash,
               tupleVersion: row.tuple_version,
+              ...(row.document_bytes == null ? {} : { bytes: row.document_bytes }),
             })
           } else if (
             retained !== undefined &&
@@ -426,6 +498,16 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
               decisionHash: row.decision_hash,
               tupleVersion: row.tuple_version,
             })
+          }
+          if (!includeStoreEvidence) {
+            return Object.freeze({ ...document })
+          }
+          if (row.execution_completion_evidence_matches === null || row.execution_generation_is_superseded === null) {
+            return yield* failCycleStore(
+              'read-decision-document',
+              'invariant',
+              'cycle decision store evidence was missing',
+            )
           }
           return attachCycleDecisionStoreEvidence(document, {
             executionCompletionEvidenceMatches: row.execution_completion_evidence_matches,
@@ -599,6 +681,7 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
     document: CycleDecisionDocument,
     documentJsonbExpr?: Fragment,
     foldedStreamingSnapshotId?: string,
+    foldedPricingSnapshotId?: string,
   ): Fragment => {
     const executionMarketData = document.bindings.executionMarketData
     const decisionMarketData = document.bindings.decisionMarketData ?? executionMarketData
@@ -726,7 +809,16 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
               AND ${document.bindings.snapshotFinalizedAt} = ${decisionMarketData.observedAt}
               AND snapshot_ref_check.matched
             `
-            : sql`
+            : decisionMarketData.schemaVersion === 'bayn.execution-market-data-binding.v3' &&
+                foldedPricingSnapshotId !== undefined &&
+                decisionMarketData.snapshotId === foldedPricingSnapshotId
+              ? sql`
+              ${document.bindings.snapshotId} = ${decisionMarketData.snapshotId}
+              AND ${document.bindings.snapshotContentHash} = ${decisionMarketData.contentHash}
+              AND ${document.bindings.snapshotFinalizedAt} = ${decisionMarketData.observedAt}
+              AND pricing_ref_check.matched
+            `
+              : sql`
               ${document.bindings.snapshotId} = ${decisionMarketData.snapshotId}
               AND ${document.bindings.snapshotContentHash} = ${decisionMarketData.contentHash}
               AND ${document.bindings.snapshotFinalizedAt} = ${decisionMarketData.observedAt}
@@ -746,16 +838,20 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
     const pricing = document.bindings.executionMarketData
     const pricingEvidence =
       pricing?.schemaVersion === 'bayn.execution-market-data-binding.v3' &&
-      foldedStreamingSnapshotId !== undefined &&
-      pricing.snapshotId === foldedStreamingSnapshotId
-        ? sql`snapshot_ref_check.matched`
-        : pricing?.schemaVersion === 'bayn.execution-market-data-binding.v3' ||
-            pricing?.schemaVersion === 'bayn.execution-market-data-binding.v4'
-          ? sql`EXISTS (SELECT 1 FROM ${sql(pricing.schemaVersion === 'bayn.execution-market-data-binding.v4' ? 'simulated_snapshot_references' : 'streaming_snapshot_references')} AS snapshot
+      foldedPricingSnapshotId !== undefined &&
+      pricing.snapshotId === foldedPricingSnapshotId
+        ? sql`pricing_ref_check.matched`
+        : pricing?.schemaVersion === 'bayn.execution-market-data-binding.v3' &&
+            foldedStreamingSnapshotId !== undefined &&
+            pricing.snapshotId === foldedStreamingSnapshotId
+          ? sql`snapshot_ref_check.matched`
+          : pricing?.schemaVersion === 'bayn.execution-market-data-binding.v3' ||
+              pricing?.schemaVersion === 'bayn.execution-market-data-binding.v4'
+            ? sql`EXISTS (SELECT 1 FROM ${sql(pricing.schemaVersion === 'bayn.execution-market-data-binding.v4' ? 'simulated_snapshot_references' : 'streaming_snapshot_references')} AS snapshot
           WHERE snapshot.snapshot_id = ${pricing.snapshotId}
             AND snapshot.content_hash = ${pricing.contentHash}
             AND snapshot.observed_at = ${pricing.observedAt}::timestamptz)`
-          : sql`true`
+            : sql`true`
     const jev =
       document.mode === legacyExecutionAuthorityToken && isChartEntryTarget(document.strategyDecision)
         ? document.strategyDecision.evidence
@@ -840,11 +936,15 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
     )
 
   const persistDecisionWithEvidence: PersistDecisionWithEvidenceFn = (cycleId, document, options) => {
-    const documentJson = JSON.stringify(document)
-    const documentBytes = Buffer.byteLength(documentJson, 'utf8')
+    const serialized = serializeJsonWithCachedFrozenSubtrees(document)
+    const documentJson = serialized.json
+    const documentBytes = serialized.bytes
     const foldedRef = options?.foldedStreamingSnapshotReference
+    const foldedPricingRef = options?.foldedPricingSnapshotReference
+    const pricingManifestJson =
+      foldedPricingRef === undefined ? undefined : serializeJsonWithCachedFrozenSubtrees(foldedPricingRef.manifest).json
     const query =
-      foldedRef === undefined
+      foldedRef === undefined && foldedPricingRef === undefined
         ? sql<Record<string, unknown>>`
             WITH decision_input AS MATERIALIZED (
               SELECT ${documentJson}::jsonb AS document
@@ -887,7 +987,8 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
             FROM evidence_check
             LEFT JOIN inserted ON true
           `
-        : sql<Record<string, unknown>>`
+        : foldedRef !== undefined && foldedPricingRef === undefined
+          ? sql<Record<string, unknown>>`
             WITH decision_input AS MATERIALIZED (
               SELECT ${documentJson}::jsonb AS document
             ), snapshot_ref_inserted AS (
@@ -961,6 +1062,122 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
             CROSS JOIN snapshot_ref_check
             LEFT JOIN inserted ON true
           `
+          : sql<Record<string, unknown>>`
+            WITH decision_input AS MATERIALIZED (
+              SELECT ${documentJson}::jsonb AS document
+            )${
+              foldedRef === undefined
+                ? sql``
+                : sql`, snapshot_ref_inserted AS (
+              INSERT INTO streaming_snapshot_references (
+                snapshot_id, schema_version, content_hash, observed_at, manifest
+              )
+              SELECT
+                ${foldedRef.manifest.snapshotId},
+                ${foldedRef.schemaVersion},
+                ${foldedRef.manifest.contentHash},
+                ${foldedRef.manifest.observedAt}::timestamptz,
+                decision_input.document #> '{strategyDecision,evidence,observation,manifest}'
+              FROM decision_input
+              ON CONFLICT (snapshot_id) DO NOTHING
+              RETURNING snapshot_id
+            ), snapshot_ref_check AS MATERIALIZED (
+              SELECT
+                CASE
+                  WHEN EXISTS (SELECT 1 FROM snapshot_ref_inserted WHERE snapshot_id = ${foldedRef.manifest.snapshotId}) THEN true
+                  ELSE EXISTS (
+                    SELECT 1
+                    FROM streaming_snapshot_references AS reference
+                    CROSS JOIN decision_input
+                    WHERE reference.snapshot_id = ${foldedRef.manifest.snapshotId}
+                      AND reference.schema_version = ${foldedRef.schemaVersion}
+                      AND reference.content_hash = ${foldedRef.manifest.contentHash}
+                      AND reference.observed_at = ${foldedRef.manifest.observedAt}::timestamptz
+                      AND reference.manifest = (decision_input.document #> '{strategyDecision,evidence,observation,manifest}')
+                  )
+                END AS matched
+            )`
+            }${
+              foldedPricingRef === undefined || pricingManifestJson === undefined
+                ? sql``
+                : sql`, pricing_ref_candidate AS MATERIALIZED (
+              SELECT ${pricingManifestJson}::jsonb AS manifest
+            ), pricing_ref_inserted AS (
+              INSERT INTO streaming_snapshot_references (
+                snapshot_id, schema_version, content_hash, observed_at, manifest
+              )
+              SELECT
+                ${foldedPricingRef.manifest.snapshotId},
+                ${foldedPricingRef.schemaVersion},
+                ${foldedPricingRef.manifest.contentHash},
+                ${foldedPricingRef.manifest.observedAt}::timestamptz,
+                pricing_ref_candidate.manifest
+              FROM pricing_ref_candidate
+              ON CONFLICT (snapshot_id) DO NOTHING
+              RETURNING snapshot_id
+            ), pricing_ref_check AS MATERIALIZED (
+              SELECT
+                CASE
+                  WHEN EXISTS (SELECT 1 FROM pricing_ref_inserted WHERE snapshot_id = ${foldedPricingRef.manifest.snapshotId}) THEN true
+                  ELSE EXISTS (
+                    SELECT 1
+                    FROM streaming_snapshot_references AS reference
+                    CROSS JOIN pricing_ref_candidate
+                    WHERE reference.snapshot_id = ${foldedPricingRef.manifest.snapshotId}
+                      AND reference.schema_version = ${foldedPricingRef.schemaVersion}
+                      AND reference.content_hash = ${foldedPricingRef.manifest.contentHash}
+                      AND reference.observed_at = ${foldedPricingRef.manifest.observedAt}::timestamptz
+                      AND reference.manifest = pricing_ref_candidate.manifest
+                  )
+                END AS matched
+            )`
+            }, evidence_check AS MATERIALIZED (
+              SELECT ${buildDecisionEvidenceMismatchCase(document, sql`decision_input.document`, foldedRef?.manifest.snapshotId, foldedPricingRef?.manifest.snapshotId)} AS mismatch
+              FROM decision_input
+              ${foldedRef === undefined ? sql`` : sql`CROSS JOIN snapshot_ref_check`}
+              ${foldedPricingRef === undefined ? sql`` : sql`CROSS JOIN pricing_ref_check`}
+              LEFT JOIN reconciliations AS reconciliation
+                ON reconciliation.reconciliation_id = ${document.bindings.reconciliationId}
+                AND reconciliation.account_id = ${document.bindings.accountId}
+                AND reconciliation.expected_hash = ${document.bindings.planningBrokerStateHash}
+                AND reconciliation.observed_hash = ${document.bindings.planningBrokerStateHash}
+                AND reconciliation.content_hash = ${document.bindings.reconciliationHash}
+                AND reconciliation.status = 'EXACT'
+                AND reconciliation.reconciled_at <= ${document.createdAt}
+            ), inserted AS (
+              INSERT INTO autonomous_cycle_shadow_decisions (
+                cycle_id,
+                schema_version,
+                document,
+                created_at
+              ) SELECT
+                ${cycleId},
+                ${document.schemaVersion},
+                decision_input.document,
+                ${document.createdAt}
+              FROM decision_input
+              JOIN evidence_check ON evidence_check.mismatch IS NULL
+              ${foldedRef === undefined ? sql`` : sql`JOIN snapshot_ref_check ON snapshot_ref_check.matched`}
+              ${foldedPricingRef === undefined ? sql`` : sql`JOIN pricing_ref_check ON pricing_ref_check.matched`}
+              RETURNING
+                decision_hash,
+                tableoid::text || ':' ||
+                pg_relation_filenode(tableoid)::text || ':' ||
+                ctid::text || ':' ||
+                xmin::text || ':' ||
+                cmin::text AS tuple_version
+            )
+            SELECT
+              evidence_check.mismatch,
+              inserted.decision_hash,
+              inserted.tuple_version${
+                foldedRef === undefined ? sql`` : sql`, snapshot_ref_check.matched AS snapshot_ref_matched`
+              }${foldedPricingRef === undefined ? sql`` : sql`, pricing_ref_check.matched AS pricing_ref_matched`}
+            FROM evidence_check
+            ${foldedRef === undefined ? sql`` : sql`CROSS JOIN snapshot_ref_check`}
+            ${foldedPricingRef === undefined ? sql`` : sql`CROSS JOIN pricing_ref_check`}
+            LEFT JOIN inserted ON true
+          `
     return query.pipe(
       Effect.flatMap(decodeCombinedDecisionInsertRows),
       Effect.map(([row]) => ({
@@ -970,6 +1187,9 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
         documentBytes: row.decision_hash === null ? null : documentBytes,
         ...(foldedRef !== undefined && row.snapshot_ref_matched === false
           ? { foldedSnapshotReferenceDiverged: true }
+          : {}),
+        ...(foldedPricingRef !== undefined && row.pricing_ref_matched === false
+          ? { foldedPricingSnapshotReferenceDiverged: true }
           : {}),
       })),
     )

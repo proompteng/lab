@@ -123,6 +123,7 @@ export type GuardedExitPricingRejectionReason =
   | 'INVALID_QUOTE_CLOCK'
   | 'STALE_QUOTE'
   | 'CROSSED_QUOTE'
+  | 'ZERO_DISPLAYED_SIZE'
   | 'MISSING_VERIFIED_ANCHOR'
   | 'STALE_TRADE'
   | 'INVALID_TRADE_CLOCK'
@@ -533,6 +534,8 @@ export interface GuardEquityClosingQuoteInput {
   readonly quantityAtoms?: bigint
   readonly observedAt: string
   readonly quote: GuardedExitQuote
+  readonly bidSize?: number
+  readonly askSize?: number
   readonly trade?: GuardedExitTrade | null
   readonly priorBarCloseMicros?: bigint
   readonly minimumSellPriceMicros?: bigint
@@ -585,6 +588,15 @@ export const guardEquityClosingQuote = (
         }
       : basePolicy
   const skewMs = input.clockSkewAllowanceMs ?? 0
+  const executableSideSize = input.positionSide === 'SHORT' ? input.askSize : input.bidSize
+  if (executableSideSize !== undefined && (!Number.isFinite(executableSideSize) || executableSideSize <= 0)) {
+    return failExit(
+      'ZERO_DISPLAYED_SIZE',
+      input.positionSide === 'SHORT'
+        ? 'SHORT closing quote requires positive displayed ask size'
+        : 'LONG closing quote requires positive displayed bid size',
+    )
+  }
   const normalizedQuote: GuardedExitQuote = {
     ...input.quote,
     ingestedAt: normalizeSkewedIngestedAt(input.quote.eventAt, input.quote.ingestedAt, input.observedAt, skewMs),

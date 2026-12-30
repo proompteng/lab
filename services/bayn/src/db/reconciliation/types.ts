@@ -15,6 +15,9 @@ import type {
   Reconciliation,
   Valuation,
 } from '../../execution/contracts'
+import type { SessionEquityFee } from '../../jev/session-reentry-fees'
+import type { SessionFill } from '../../jev/session-reentry-policy'
+import type { DecodedAccountingHistoryFlatRow } from '../../reconciliation/accounting-rows'
 import type { LedgerPlan } from '../../ledger-plan'
 import { reconciliationAlgebraFailureDetails, type ReconciliationAlgebraFailure } from '../../reconciliation/algebra'
 import type {
@@ -23,6 +26,7 @@ import type {
   ReconciliationMetrics,
   ReconciliationRiskContext,
 } from '../../reconciliation/broker-model'
+import type { SessionDrawdown } from '../../risk/account-protection'
 import type { Observed } from '../../reconciliation/broker-reconciler-model'
 
 export interface BrokerSnapshot {
@@ -46,6 +50,8 @@ export interface ReconciliationReport {
 }
 
 export interface ReconciliationWriteResult extends ReconciliationReport {
+  readonly equityFees: readonly SessionEquityFee[]
+  readonly reentryFills: readonly SessionFill[]
   readonly accountingHash: string
   readonly riskContext: ReconciliationRiskContext
   readonly protectiveStopIntentIds?: readonly string[]
@@ -67,7 +73,10 @@ export interface FinalExecutionRiskContext {
   readonly dayStartEquityMicros: string | null
   readonly dailyTradedNotionalMicros: string
   readonly peakEquityMicros: string
+  readonly sessionDrawdown?: SessionDrawdown
   readonly committedXenonTripleRisk?: boolean
+  readonly committedEntryReferencePriceMicros?: string
+  readonly committedF1HedgeHeldDirSymbols?: readonly string[]
 }
 
 export class ReconciliationStoreError extends Data.TaggedError('ReconciliationStoreError')<{
@@ -77,12 +86,6 @@ export class ReconciliationStoreError extends Data.TaggedError('ReconciliationSt
   readonly cause?: unknown
 }> {}
 
-export interface AccountingHistoryBaseEntry {
-  readonly transaction: AccountingTransaction
-  readonly fill: Fill
-  readonly prior: { readonly quantityAtoms: string; readonly costMicros: string }
-}
-
 export interface CashSettlementSummary {
   readonly plans: readonly LedgerPlan[]
   readonly settlements: readonly import('../../accounting/cash-settlement').CashSettlementData[]
@@ -90,6 +93,7 @@ export interface CashSettlementSummary {
 }
 
 export interface AccountingReadPhase {
+  readonly reentryFills: readonly SessionFill[]
   readonly intents: readonly IntentExpectation[]
   readonly unknownMutationCount: number
   readonly transactions: readonly AccountingTransaction[]
@@ -133,7 +137,8 @@ export interface AccountReconciliationCache {
     | undefined
   accountingHistory?: {
     readonly key: string
-    readonly baseRows: readonly AccountingHistoryBaseEntry[]
+    readonly baseRows: readonly DecodedAccountingHistoryFlatRow[]
+    readonly reentryFills: readonly SessionFill[]
     readonly fillsByFillId: ReadonlyMap<string, Fill>
     readonly prepared: readonly PreparedAccounting[]
   }

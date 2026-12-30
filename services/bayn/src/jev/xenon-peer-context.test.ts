@@ -34,6 +34,7 @@ import { OBSERVED_OFF_FLAGS, OBSERVED_ON_FLAGS } from './xenon-risk.test-support
 import {
   UNAVAILABLE_PEER_CONTEXT,
   buildPeerContextIndex,
+  matchedPeerCorrelation,
   peerContextForCandidate,
   peerContextFromIndex,
   type XenonPeerContext,
@@ -56,6 +57,22 @@ type TestBar = {
   readonly ingestedAt?: string
   readonly marketSession?: string
 }
+
+const iexSource = {
+  universeId: 'peer-fixture',
+  universeSymbolHash: 'a'.repeat(64),
+  feed: 'iex',
+  delayClass: 'real_time_exchange_only',
+} as const
+
+const toPeerBars = (bars: readonly TestBar[]) =>
+  bars.map((b) => ({
+    ...iexSource,
+    provider: 'alpaca',
+    ...b,
+    ingestedAt: b.ingestedAt ?? new Date(Date.parse(b.eventAt) + 60_000).toISOString(),
+    marketSession: b.marketSession ?? 'regular',
+  }))
 
 const seriesFromLogSteps = (
   symbol: string,
@@ -170,11 +187,8 @@ const derive = (
     endMinute: overrides?.endMinute ?? END_MIN,
     eligibleSymbols: overrides?.eligibleSymbols ?? ELIGIBLE_UNIVERSE,
     ...(overrides?.excludedSymbols === undefined ? {} : { excludedSymbols: overrides.excludedSymbols }),
-    bars: bars.map((b) => ({
-      ...b,
-      ingestedAt: b.ingestedAt ?? new Date(Date.parse(b.eventAt) + 60_000).toISOString(),
-      marketSession: b.marketSession ?? 'regular',
-    })),
+    source: iexSource,
+    bars: toPeerBars(bars),
   })
 
 describe('xenon-peer-context derivation', () => {
@@ -329,6 +343,11 @@ describe('xenon-peer-context derivation', () => {
     expect(derive(fullBars.map((b) => (b.symbol === 'SPY' ? { ...b, marketSession: 'pre' } : b)))).toEqual(absent)
     expect(derive(fullBars.map((b) => (b.symbol === 'NVDA' ? { ...b, ingestedAt: later } : b)))).toEqual(
       UNAVAILABLE_PEER_CONTEXT,
+    )
+
+    expect(derive(fullBars, { excludedSymbols: new Set(['NVDA']) })).toEqual(UNAVAILABLE_PEER_CONTEXT)
+    expect(derive(fullBars.filter((bar) => !(bar.symbol === 'SPY' && bar.eventAt === at(END_MIN - 5)))).coverage).toBe(
+      'SPARSE',
     )
 
     // Missing SPY -> SPARSE coverage, broad/group still computed
@@ -520,6 +539,54 @@ describe('xenon-peer-context request wiring, budget, policy, and hash invariants
 })
 
 describe('xenon-peer-context causal index parity and cache safety', () => {
+  test('pairs only eligible, unambiguous, completed returns through the originating minute', () => {
+    const steps = [0.001, -0.002, 0.002, 0.003, -0.001]
+    const origin = START_MIN + steps.length
+    const left = seriesFromLogSteps('NVDA', [...steps, 0.1])
+    const right = seriesFromLogSteps('QQQ', [...steps, -0.1])
+    const index = (bars: readonly TestBar[], exclude?: string) =>
+      buildPeerContextIndex({
+        sessionOpenAt,
+        windowEndMs: WINDOW_END_MS,
+        observedAt: new Date(OBSERVED_AT_MS).toISOString(),
+        startMinute: START_MIN,
+        endMinute: END_MIN,
+        eligibleSymbols: ELIGIBLE_UNIVERSE,
+        excludedSymbols: new Set(exclude ? [exclude] : []),
+        source: iexSource,
+        bars: toPeerBars([...left, ...bars]),
+      })!
+    const corr = (bars: readonly TestBar[], exclude?: string) =>
+      matchedPeerCorrelation(index(bars, exclude), 'NVDA', 'QQQ', origin)
+
+    expect(corr(right)).toBeCloseTo(1)
+    expect(corr([...right].reverse())).toBeCloseTo(1)
+    expect(corr(right, 'QQQ')).toBeNull()
+    expect(corr([...right, right[1]!])).toBeNull()
+    expect(corr(right.slice(1))).toBeNull()
+    expect(corr(right.map((bar, i) => (i === 2 ? { ...bar, close: Number.MIN_VALUE } : bar)))).toBeNull()
+    for (const invalid of [
+      { provider: 'other' },
+      { feed: 'sip' },
+      { universeSymbolHash: 'b'.repeat(64) },
+      { final: false },
+      { marketSession: 'extended' },
+      { ingestedAt: new Date(OBSERVED_AT_MS + 1).toISOString() },
+      { eventAt: at(START_MIN + 2).replace('.000Z', '.000000001Z') },
+    ]) {
+      expect(corr(right.map((bar, i) => (i === 2 ? { ...bar, ...invalid } : bar)))).toBeNull()
+    }
+    expect(corr(seriesFromLogSteps('QQQ', [0.001, 0, 0, 0, 0]))).toBeNull()
+    const constant = index(
+      seriesFromLogSteps(
+        'QQQ',
+        steps.map(() => 0.001),
+      ),
+    )
+    expect(matchedPeerCorrelation(constant, 'NVDA', 'QQQ', origin)).toBeNull()
+    expect(matchedPeerCorrelation(constant, 'QQQ', 'NVDA', origin)).toBeNull()
+  })
+
   const buildRollingV60Observation = () => {
     const minute = 180
     const retFor = (symbol: string) =>
@@ -565,12 +632,6 @@ describe('xenon-peer-context causal index parity and cache safety', () => {
       ...seriesFromLogSteps('IWM', buildTrendSteps(8, { oscAmpBps: 6, oscPeriod: 'pair', tailStepBps: 1 })),
       ...seriesFromLogSteps('MSFT', buildTrendSteps(12, { oscAmpBps: 6, oscPeriod: 'pair', tailStepBps: 2 })),
     ]
-    const toPeerBars = (bars: readonly TestBar[]) =>
-      bars.map((b) => ({
-        ...b,
-        ingestedAt: b.ingestedAt ?? new Date(Date.parse(b.eventAt) + 60_000).toISOString(),
-        marketSession: b.marketSession ?? 'regular',
-      }))
     const cutoff = new Date(OBSERVED_AT_MS).toISOString()
     const later = cutoff.replace('Z', '000001Z')
 
@@ -641,6 +702,7 @@ describe('xenon-peer-context causal index parity and cache safety', () => {
         endMinute: END_MIN,
         eligibleSymbols: scenario.eligibleSymbols ?? ELIGIBLE_UNIVERSE,
         ...(scenario.excludedSymbols === undefined ? {} : { excludedSymbols: scenario.excludedSymbols }),
+        source: iexSource,
         bars: toPeerBars(scenario.bars),
       }
       const index = buildPeerContextIndex(common)
@@ -662,6 +724,7 @@ describe('xenon-peer-context causal index parity and cache safety', () => {
       startMinute: START_MIN,
       endMinute: END_MIN,
       eligibleSymbols: ELIGIBLE_UNIVERSE,
+      source: iexSource,
       bars: toPeerBars(outsideDup.bars),
     })
     expect(peerContextFromIndex(outsideIdx, 'NVDA', 'LONG').coverage).toBe('FULL')

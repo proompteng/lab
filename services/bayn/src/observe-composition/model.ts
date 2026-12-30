@@ -151,9 +151,17 @@ export type RecoveryFirstWaitingCycleResult = Extract<
   { readonly outcome: 'RECOVERED'; readonly action: 'WAITING' }
 > & {
   readonly maximumHoldCycleId?: string
+  readonly concurrentAdmissionWakeAt?: string
+}
+
+export type RecoveryFirstActionableCycleResult = Exclude<
+  CycleRunResult,
+  { readonly outcome: 'RECOVERED'; readonly action: 'WAITING' }
+> & {
+  readonly hasRemainingActiveCycles?: true
 }
 
 export type RecoveryFirstCyclePassResult =
-  | Exclude<CycleRunResult, { readonly outcome: 'RECOVERED'; readonly action: 'WAITING' }>
+  | RecoveryFirstActionableCycleResult
   | RecoveryFirstWaitingCycleResult
   | PostMutationReconciliation

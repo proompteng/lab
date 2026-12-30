@@ -119,13 +119,16 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
               end: utcInstantFromEpochMillis(Date.parse(date) - 86_400_000).slice(0, 10),
             }
             const { value } = yield* marketCalendar(query)
-            const sessions = regularEquitySessions(value).slice(-lookback)
+            const allSessions = regularEquitySessions(value)
+            const sessions = allSessions.slice(-lookback)
             if (
               !marketHoursAreCanonical(value) ||
               value.requestedRange.start !== query.start ||
               value.requestedRange.end !== query.end ||
               sessions.length !== lookback ||
-              sessions.some((s) => s.date < query.start || s.date >= date)
+              allSessions.some(
+                (s, i) => s.date < query.start || s.date >= date || (i > 0 && allSessions[i - 1]!.date >= s.date),
+              )
             )
               return yield* unavailable('Xenon requires ten prior regular sessions from the broker calendar')
             const calendarDoneAt = yield* Clock.currentTimeMillis
@@ -182,12 +185,20 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
                   return yield* unavailable(`Missing Xenon history for ${symbol} on ${session.date}`)
                 if (row.first_bar_ts < openSec || row.last_bar_ts + 60 > closeSec || row.first_bar_ts > row.last_bar_ts)
                   return yield* unavailable(`Out-of-session Xenon history for ${symbol} on ${session.date}`)
+                if (row.bar_count * 60 > durationSec)
+                  return yield* unavailable(`Unexpected Xenon bar count for ${symbol} on ${session.date}`)
                 if (row.bar_count * 390 * 60 < pureEtfFullSessionMinimumBars * durationSec)
                   return yield* unavailable(`Insufficient Xenon bar density for ${symbol} on ${session.date}`)
                 if (row.last_bar_ts + 60 !== closeSec)
                   return yield* unavailable(`Incomplete Xenon closing boundary for ${symbol} on ${session.date}`)
                 if (row.first_bar_ts - openSec > maxSymbolOpenGapSeconds)
                   return yield* unavailable(`Incomplete Xenon opening boundary for ${symbol} on ${session.date}`)
+                if (isLatestSession) {
+                  const finalBar = row.closing_bars.at(-1)
+                  if (finalBar === undefined || finalBar[0] !== 1 || finalBar[4] !== row.close) {
+                    return yield* unavailable(`Inconsistent Xenon closing proof for ${symbol} on ${session.date}`)
+                  }
+                }
                 if (row.first_bar_ts === openSec) openBoundaryHits += 1
                 symbols[symbol] = {
                   close: row.close,

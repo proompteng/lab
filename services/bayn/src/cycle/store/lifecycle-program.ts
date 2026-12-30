@@ -153,7 +153,7 @@ export const makeCycleLifecyclePrograms = (
       Match.tagsExhaustive({
         Replay: ({ cycle }) => Effect.succeed({ cycle, changed: false }),
         VerifyDecision: (verification) =>
-          queries.selectDecisionDocuments(verification.cycle.identity.cycleId).pipe(
+          queries.selectDecisionDocuments(verification.cycle.identity.cycleId, { includeStoreEvidence: false }).pipe(
             Effect.flatMap((documents) => {
               const document = documents[0]
               if (document === undefined || document.mode !== 'PAPER') {

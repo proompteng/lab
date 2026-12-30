@@ -121,7 +121,7 @@ export const prepareSignalStudyBatch = (input: unknown) =>
     const currentNative =
       batch.batchResult === null || observation.portfolio.purpose !== JevPurpose.Entry || source._tag === 'RETAINED_V38'
         ? null
-        : decideJevEntry({ ...batch, decidedAt })
+        : decideJevEntry({ ...batch, decidedAt }, source.plan.sessionReentry)
     const native =
       source._tag === 'RETAINED_V38' && batch.batchResult !== null && observation.portfolio.purpose === JevPurpose.Entry
         ? selectRetainedJevStudyEntry(source, batch.batchResult, decidedAt)

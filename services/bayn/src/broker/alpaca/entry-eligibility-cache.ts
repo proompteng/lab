@@ -20,6 +20,7 @@ export interface EntryEligibilityCacheOptions {
 
 export interface EntryEligibilityCache {
   readonly ttlMs: number
+  readonly generation: () => number
   readonly asset: (symbol: string) => Effect.Effect<ReadResult<AssetObservation>, BrokerReadError>
   readonly account: Effect.Effect<ReadResult<Account>, BrokerReadError>
   readonly accountConfiguration: Effect.Effect<ReadResult<AccountConfigurationObservation>, BrokerReadError>
@@ -196,6 +197,7 @@ export const makeEntryEligibilityCache = (
 
   return {
     ttlMs,
+    generation: () => generation,
     asset: readAsset,
     account,
     accountConfiguration,

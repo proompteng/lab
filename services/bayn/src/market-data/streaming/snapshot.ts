@@ -331,15 +331,12 @@ export const constructStreamingSnapshot = (
           bucketDurationMs: 5_000,
         })
         if (buckets.quoteBuckets.length > 0 || buckets.tradeBuckets.length > 0) {
-          bucketsBySymbol[symbol] = Object.freeze({
-            quoteBuckets: Object.freeze(buckets.quoteBuckets),
-            tradeBuckets: Object.freeze(buckets.tradeBuckets),
-          })
+          bucketsBySymbol[symbol] = buckets
           hasAnyBucket = true
         }
       }
       if (hasAnyBucket) {
-        hftOfiBuckets = Object.freeze(bucketsBySymbol)
+        hftOfiBuckets = freezeEvidence(bucketsBySymbol)
       }
     }
     const trailing5sTradeBuckets = computeTrailing5sTradeBuckets(state, request)

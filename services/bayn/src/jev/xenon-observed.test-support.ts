@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { Result } from 'effect'
 
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
@@ -12,9 +13,10 @@ import {
 import type { IntradayBar } from '../market-data/intraday/model'
 import { incorporateMarketRecord } from '../market-data/streaming/projection'
 import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
+import { WebullSession } from '../market-data/webull-contract'
 import { regularEquitySessions } from '../market-hours'
 import { quantityScale } from '../quantity'
-import { reconciledStateHash } from '../reconciliation/broker-model'
+import { type ReconciledBrokerState, reconciledStateHash } from '../reconciliation/broker-model'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
 import { renderXenonCandidateChart } from './annotated-chart-renderer'
@@ -36,6 +38,7 @@ import {
 } from './v59-xenon-candidate-request'
 import { v59SessionFixture } from './v59-xenon-cutover.test-support'
 import type { XenonFeatureInputs } from './v59-xenon-jev-questions'
+import { normalizedXenonHoldings } from './xenon-risk.test-support'
 import { xenonEntryOrdersWithFeatures } from './xenon-signals'
 
 const fixtureRequest = streamingFixtureRequest()
@@ -197,8 +200,89 @@ export const attachTechnicalFeatureToCut = (options: {
   return attachStreamingTopicToCut(cut, TECHNICAL_FEATURES_TOPIC, projection)
 }
 
+const webullTopic = 'dorvud.webull.raw.v1'
+
+const makeWebullRecord = (
+  endMs: number,
+  offset: string,
+  bar: {
+    readonly symbol: string
+    readonly session?: WebullSession
+    readonly open: string
+    readonly high: string
+    readonly low: string
+    readonly close: string
+    readonly volume: string
+  },
+) => {
+  const receivedAtMs = endMs + 400
+  const bytes = Buffer.from(
+    JSON.stringify({
+      result: [
+        {
+          symbol: bar.symbol,
+          delay_minutes: '0',
+          result: [
+            {
+              time: new Date(endMs - 60_000).toISOString().replace('Z', '+0000'),
+              trading_session: bar.session ?? WebullSession.Regular,
+              open: bar.open,
+              high: bar.high,
+              low: bar.low,
+              close: bar.close,
+              volume: bar.volume,
+            },
+          ],
+        },
+      ],
+    }),
+  )
+  return {
+    topic: webullTopic,
+    partition: 0,
+    offset,
+    timestampMs: receivedAtMs,
+    value: JSON.stringify({
+      version: 1,
+      provider: 'webull',
+      feed: 'nasdaq_basic',
+      captureId: `9e8cfeb4-538f-42bd-b2bf-${offset.padStart(12, '0')}`,
+      receivedAt: new Date(receivedAtMs).toISOString(),
+      source: {
+        type: 'http',
+        endpoint: '/market-data/stocks/bars/list',
+        requestedSymbols: [bar.symbol],
+        requestBody: JSON.stringify({
+          symbols: [bar.symbol],
+          category: 'US_STOCK',
+          timespan: 'M1',
+          count: '5',
+          real_time_required: true,
+          trading_sessions: 'PRE,RTH,ATH',
+          start_time: endMs - 300_000,
+          end_time: endMs - 1,
+        }),
+      },
+      payloadBase64: bytes.toString('base64'),
+      payloadSha256: createHash('sha256').update(bytes).digest('hex'),
+    }),
+  }
+}
+
+export const withObservedWebullBar =
+  (bar: Parameters<typeof makeWebullRecord>[2]): NonNullable<ObservedEntryFixtureOptions['patchCut']> =>
+  (cut, { query, endMs }) => {
+    const source = cut.projection.sources.get(query.universeId)!
+    const universe = { ...source, topics: { ...source.topics, webullBars: webullTopic } }
+    const baseProjection = { ...cut.projection, webull: { ...cut.projection.webull, topic: webullTopic } }
+    const projection = incorporateMarketRecord(baseProjection, makeWebullRecord(endMs, '0', bar), universe, endMs + 600)
+    return attachStreamingTopicToCut(cut, webullTopic, projection)
+  }
+
 export interface ObservedEntryFixtureOptions {
+  readonly brokerState?: ReconciledBrokerState
   readonly minute?: number
+  readonly calendar?: typeof fixtureRequest.calendar
   readonly protocolDocument?: typeof candidateJevProtocolV60Document | typeof candidateJevProtocolV59Document
   readonly retFor?: (symbol: string) => number
   readonly closeAtMinute?: (symbol: string, t: number, origin: number) => number
@@ -217,6 +301,7 @@ export interface ObservedEntryFixtureOptions {
   readonly xenonFilledSymbols?: readonly string[]
   readonly heldPosition?: { readonly symbol: string; readonly side: 'LONG' | 'SHORT' }
   readonly attachTechnicalSymbol?: string
+  readonly technicalValues?: TechnicalMarketFeature['material']['values']
   readonly patchCut?: (
     cut: StreamingFixtureCut,
     ctx: {
@@ -235,32 +320,29 @@ export const makeObservedEntryFixture = (options: ObservedEntryFixtureOptions = 
   const observedAt = xenonTestSession.at(minute + 1, 1_000)
   const origin = minute - (minute % 15) >= 45 && minute % 15 <= 2 ? minute - (minute % 15) : minute
   const basePortfolio = xenonOpeningPortfolioAt(observedAt)
-  const accountId = basePortfolio.brokerState.account.accountId
-  const positions =
-    options.heldPosition === undefined
+  const accountId = (options.brokerState ?? basePortfolio.brokerState).account.accountId
+  const { heldPosition } = options
+  const short = heldPosition?.side === 'SHORT'
+  const { positions, orders } = normalizedXenonHoldings(
+    heldPosition === undefined
       ? []
-      : (() => {
-          const qty = (options.heldPosition.side === 'LONG' ? 10n : -10n) * quantityScale
-          const price = 100_000_000n
-          const mv = (qty * price) / quantityScale
-          return [
-            {
-              schemaVersion: 'bayn.position.v2' as const,
-              accountId,
-              symbol: options.heldPosition.symbol,
-              quantityAtoms: qty.toString(),
-              averageEntryPriceMicros: price.toString(),
-              costBasisMicros: mv.toString(),
-              marketPriceMicros: price.toString(),
-              marketValueMicros: mv.toString(),
-              unrealizedPnlMicros: '0',
-              observedAt,
-            },
-          ]
-        })()
+      : [
+          {
+            symbol: heldPosition.symbol,
+            quantityAtoms: ((short ? -10n : 10n) * quantityScale).toString(),
+            marketPriceMicros: '100000000',
+            stopPriceMicros: short ? '101500000' : '98500000',
+            stopLimitPriceMicros: short ? '101710000' : '98300000',
+            profitLimitPriceMicros: short ? '85000000' : '115000000',
+          },
+        ],
+    accountId,
+    observedAt,
+  )
   const brokerStateBase = {
     ...basePortfolio.brokerState,
     positions,
+    orders,
     positionsObservedAt: observedAt,
     ordersObservedAt: observedAt,
   }
@@ -269,7 +351,7 @@ export const makeObservedEntryFixture = (options: ObservedEntryFixtureOptions = 
     decodeJevPortfolio({
       purpose: JevPurpose.Entry,
       concurrentDisjointPositions: true,
-      brokerState: {
+      brokerState: options.brokerState ?? {
         ...brokerStateBase,
         reconciliation: {
           ...brokerStateBase.reconciliation,
@@ -287,8 +369,9 @@ export const makeObservedEntryFixture = (options: ObservedEntryFixtureOptions = 
     JevPurpose.Entry,
     observedAt,
     options.protocolDocument ?? candidateJevProtocolV60Document,
+    options.calendar,
   )
-  const draft = nativeJevCycleDraft(protocol, xenonTestSession.calendar, accountId, 'a'.repeat(64))
+  const draft = nativeJevCycleDraft(protocol, query.calendar, accountId, 'a'.repeat(64))
   const perSymbol = <T>(get: (symbol: string) => T) =>
     Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
   const raw = makeIntradayMomentumTestSnapshot(
@@ -379,7 +462,7 @@ export const makeObservedEntryFixture = (options: ObservedEntryFixtureOptions = 
       query: builtQuery,
       symbol: options.attachTechnicalSymbol,
       symbolBars: baseSnapshot.bars.filter((bar) => bar.symbol === options.attachTechnicalSymbol),
-      values: DEFAULT_ABLATION_TECHNICAL_VALUES,
+      values: options.technicalValues ?? DEFAULT_ABLATION_TECHNICAL_VALUES,
       producerRevision: 'observed-market-ablation-fixture',
     })
   }

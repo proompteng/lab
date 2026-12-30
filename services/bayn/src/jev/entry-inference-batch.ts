@@ -17,7 +17,11 @@ import {
   type EntryStageTransition,
 } from './entry-inference'
 import { logCommittedEntryHandoff } from './entry-inference-diagnostics'
-import { authenticateEntryInferenceCompletion } from './entry-inference-evidence'
+import {
+  attachTransitionVerifiedRequest,
+  authenticateEntryInferenceCompletion,
+  authenticateXenonV59EntryHandoff,
+} from './entry-inference-evidence'
 import { makeStagedTerminalReceipt, type StagedDispatchClaim, type StagedTerminalReceipt } from './staged-checkpoint'
 
 type PreparedEntry = Effect.Success<JevDispatch['consume']>
@@ -212,7 +216,8 @@ const handoff = (
           jevRequestHash: work.xenonPrepared.jevRequestHash,
         },
       }
-      return { ...material, handoffHash: yield* Effect.fromResult(canonicalHashV1Result(material)) }
+      const sealed = { ...material, handoffHash: yield* Effect.fromResult(canonicalHashV1Result(material)) }
+      return authenticateXenonV59EntryHandoff(work.claim, work.prepared.requestHash, sealed)
     }
     let disposition: CurrentEntryHandoff['disposition']
     if (terminal === null) disposition = { status: 'SOURCE_INFEASIBLE' }
@@ -382,10 +387,13 @@ export const evaluateClaimedEntryInferences = (
             }
             return { terminal, handoff: yield* handoff(entry, terminal) }
           }).pipe(Effect.onExit((exit) => (Exit.isFailure(exit) ? Effect.sync(markStage1Done) : Effect.void)))
-          const transition: EntryStageTransition = {
-            terminal: ready.terminal,
-            successor: { kind: 'HANDOFF', handoff: ready.handoff },
-          }
+          const transition: EntryStageTransition = attachTransitionVerifiedRequest(
+            {
+              terminal: ready.terminal,
+              successor: { kind: 'HANDOFF', handoff: ready.handoff },
+            },
+            entry.request,
+          )
           if (ready.handoff.disposition.status === 'READY') {
             yield* Effect.acquireUseRelease(
               Effect.sync(() => {

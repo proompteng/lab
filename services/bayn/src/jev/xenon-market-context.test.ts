@@ -1,8 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { createHash } from 'node:crypto'
 import { Result } from 'effect'
 
-import { incorporateMarketRecord } from '../market-data/streaming/projection'
 import { WebullSession } from '../market-data/webull-contract'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
 import { v59EquityPolicyHash, v60EquityPolicyHash } from './protocol-schema'
@@ -14,12 +12,11 @@ import { webullEntryContextPolicy, type WebullEntryContext } from './webull-entr
 import {
   WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS,
   marketContextForCandidate,
-  verifyXenonMarketContextAgainstEvidence,
   type XenonMarketContext,
 } from './xenon-market-context'
 import {
   DEFAULT_OBSERVED_RET_FOR,
-  attachStreamingTopicToCut,
+  withObservedWebullBar,
   buildObservedCandidateRequest,
   makeObservedEntryFixture,
   makeXenonFeatureInputs,
@@ -69,75 +66,6 @@ const makeSpyBars = (startCloseMicros: bigint, endCloseMicros: bigint) => [
   },
 ]
 
-const webullTopic = 'dorvud.webull.raw.v1'
-
-const makeWebullRecord = (
-  endMs: number,
-  offset: string,
-  bar: {
-    readonly symbol: string
-    readonly session?: WebullSession
-    readonly open: string
-    readonly high: string
-    readonly low: string
-    readonly close: string
-    readonly volume: string
-  },
-) => {
-  const receivedAtMs = endMs + 400
-  const bytes = Buffer.from(
-    JSON.stringify({
-      result: [
-        {
-          symbol: bar.symbol,
-          delay_minutes: '0',
-          result: [
-            {
-              time: new Date(endMs - 60_000).toISOString().replace('Z', '+0000'),
-              trading_session: bar.session ?? WebullSession.Regular,
-              open: bar.open,
-              high: bar.high,
-              low: bar.low,
-              close: bar.close,
-              volume: bar.volume,
-            },
-          ],
-        },
-      ],
-    }),
-  )
-  return {
-    topic: webullTopic,
-    partition: 0,
-    offset,
-    timestampMs: receivedAtMs,
-    value: JSON.stringify({
-      version: 1,
-      provider: 'webull',
-      feed: 'nasdaq_basic',
-      captureId: `9e8cfeb4-538f-42bd-b2bf-${offset.padStart(12, '0')}`,
-      receivedAt: new Date(receivedAtMs).toISOString(),
-      source: {
-        type: 'http',
-        endpoint: '/market-data/stocks/bars/list',
-        requestedSymbols: [bar.symbol],
-        requestBody: JSON.stringify({
-          symbols: [bar.symbol],
-          category: 'US_STOCK',
-          timespan: 'M1',
-          count: '5',
-          real_time_required: true,
-          trading_sessions: 'PRE,RTH,ATH',
-          start_time: endMs - 300_000,
-          end_time: endMs - 1,
-        }),
-      },
-      payloadBase64: bytes.toString('base64'),
-      payloadSha256: createHash('sha256').update(bytes).digest('hex'),
-    }),
-  }
-}
-
 const buildExecutableObservation = (options: {
   readonly protocol: typeof candidateJevProtocolV59Document | typeof candidateJevProtocolV60Document
   readonly webullBar?: {
@@ -165,20 +93,7 @@ const buildExecutableObservation = (options: {
     },
     ...(options.webullBar === undefined
       ? {}
-      : {
-          patchCut: (cut, { query, endMs }) => {
-            const source = cut.projection.sources.get(query.universeId)!
-            const universe = { ...source, topics: { ...source.topics, webullBars: webullTopic } }
-            const baseProjection = { ...cut.projection, webull: { ...cut.projection.webull, topic: webullTopic } }
-            const projection = incorporateMarketRecord(
-              baseProjection,
-              makeWebullRecord(endMs, '0', { symbol: 'AMD', ...options.webullBar! }),
-              universe,
-              endMs + 600,
-            )
-            return attachStreamingTopicToCut(cut, webullTopic, projection)
-          },
-        }),
+      : { patchCut: withObservedWebullBar({ symbol: 'AMD', ...options.webullBar }) }),
   }).owned
 
 describe('marketContextForCandidate', () => {
@@ -345,6 +260,11 @@ describe('marketContextForCandidate', () => {
       makeWebullContext({ session: WebullSession.Pre }),
       makeWebullContext({ session: WebullSession.After }),
       makeWebullContext({ symbol: 'NVDA' }),
+      makeWebullContext({
+        receivedAt: OBSERVED_AT.replace('Z', '000001Z'),
+        availableAt: OBSERVED_AT,
+        availabilityLagMs: 1000,
+      }),
       makeWebullContext({ windowEndAt: new Date(WINDOW_END_MS - 60_000).toISOString() }),
       makeWebullContext({
         availableAt: new Date(WINDOW_END_MS + 1_500).toISOString(),
@@ -385,6 +305,131 @@ describe('marketContextForCandidate', () => {
       webullBarAgreement: 'UNAVAILABLE',
       benchmarkRegime: 'STRONG_TAILWIND',
     })
+  })
+
+  test('fails closed to UNAVAILABLE on split-scale mismatches, intra-bar jumps, out-of-session RTH labels, and delayed receipts', () => {
+    const base = {
+      symbol: 'AMD',
+      windowEndAt: WINDOW_END_AT,
+      observedAt: OBSERVED_AT,
+      iexLastBarAtMs: WINDOW_END_MS - 60_000,
+      iexLastOpenMicros: 100_000_000n,
+      iexLastCloseMicros: 100_100_000n,
+      iexLastVolume: 2_000,
+      macro: macroRising,
+    }
+    const unavailableLong = {
+      webullBarDirection: 'UNAVAILABLE',
+      webullCloseVsIex: 'UNAVAILABLE',
+      webullBarAgreement: 'UNAVAILABLE',
+      benchmarkRegime: 'STRONG_TAILWIND',
+    } as const
+    const unavailableShort = {
+      webullBarDirection: 'UNAVAILABLE',
+      webullCloseVsIex: 'UNAVAILABLE',
+      webullBarAgreement: 'UNAVAILABLE',
+      benchmarkRegime: 'STRONG_HEADWIND',
+    } as const
+
+    for (const webullContext of [
+      // 2:1 forward split mismatch
+      makeWebullContext({ open: '50.00', high: '50.10', low: '49.90', close: '50.05' }),
+      // 1:2 reverse split mismatch
+      makeWebullContext({ open: '200.00', high: '200.20', low: '199.80', close: '200.10' }),
+      // Intra-bar split jump
+      makeWebullContext({ open: '200.00', high: '200.00', low: '100.00', close: '100.10' }),
+    ]) {
+      expect(marketContextForCandidate({ ...base, side: 'LONG', webullContext })).toEqual(unavailableLong)
+      expect(marketContextForCandidate({ ...base, side: 'SHORT', webullContext })).toEqual(unavailableShort)
+    }
+
+    // Exact 20% boundary vs 100.00 IEX close/open
+    const atBoundary = { ...base, iexLastOpenMicros: 100_000_000n, iexLastCloseMicros: 100_000_000n }
+    for (const webullContext of [
+      makeWebullContext({ open: '80.00', high: '80.00', low: '80.00', close: '80.00' }),
+      makeWebullContext({ open: '125.00', high: '125.00', low: '125.00', close: '125.00' }),
+    ]) {
+      expect(marketContextForCandidate({ ...atBoundary, side: 'LONG', webullContext })).toEqual(unavailableLong)
+      expect(marketContextForCandidate({ ...atBoundary, side: 'SHORT', webullContext })).toEqual(unavailableShort)
+    }
+    const justInside = makeWebullContext({
+      open: '80.000000000000000001',
+      high: '80.000000000000000001',
+      low: '80.000000000000000001',
+      close: '80.000000000000000001',
+    })
+    expect(marketContextForCandidate({ ...atBoundary, side: 'LONG', webullContext: justInside })).toEqual({
+      webullBarDirection: 'FLAT',
+      webullCloseVsIex: 'ADVERSE_DIVERGENCE',
+      webullBarAgreement: 'AGREES',
+      benchmarkRegime: 'STRONG_TAILWIND',
+    })
+    expect(marketContextForCandidate({ ...atBoundary, side: 'SHORT', webullContext: justInside })).toEqual({
+      webullBarDirection: 'FLAT',
+      webullCloseVsIex: 'FAVORABLE_DIVERGENCE',
+      webullBarAgreement: 'AGREES',
+      benchmarkRegime: 'STRONG_HEADWIND',
+    })
+
+    // Split mismatch and intra-bar jump fail closed even when IEX minute is zero-volume or missing.
+    expect(
+      marketContextForCandidate({
+        ...base,
+        side: 'LONG',
+        iexLastVolume: 0,
+        webullContext: makeWebullContext({ open: '50.00', high: '50.10', low: '49.90', close: '50.05' }),
+      }),
+    ).toEqual(unavailableLong)
+    expect(
+      marketContextForCandidate({
+        ...base,
+        side: 'SHORT',
+        iexLastBarAtMs: WINDOW_END_MS - 120_000,
+        webullContext: makeWebullContext({ open: '200.00', high: '200.00', low: '100.00', close: '100.10' }),
+      }),
+    ).toEqual(unavailableShort)
+
+    // Out-of-session bars mislabeled as RTH (09:29 ET premarket and 16:00 ET after-hours).
+    const preEndMs = openMs
+    const postEndMs = Date.parse(xenonTestSession.session.closeAt) + 60_000
+    for (const endMs of [preEndMs, postEndMs]) {
+      const windowEndAt = new Date(endMs).toISOString()
+      const observedAt = new Date(endMs + 1_000).toISOString()
+      const mislabeled = makeWebullContext({
+        windowStartAt: new Date(endMs - 60_000).toISOString(),
+        windowEndAt,
+        session: WebullSession.Regular,
+        receivedAt: new Date(endMs + 400).toISOString().replace(/\.(\d{3})Z$/, '.$1000000Z'),
+        availableAt: new Date(endMs + 600).toISOString(),
+        availabilityLagMs: 600,
+      })
+      expect(
+        marketContextForCandidate({
+          ...base,
+          side: 'LONG',
+          windowEndAt,
+          observedAt,
+          iexLastBarAtMs: endMs - 60_000,
+          webullContext: mislabeled,
+        }),
+      ).toEqual(unavailableLong)
+    }
+
+    // Delayed collector receipt (> 10s) masked by lagging consumer clock (availableAt <= 10s, observedAt = +15s).
+    const delayedObservedAt = new Date(WINDOW_END_MS + 15_000).toISOString()
+    const delayedWebull = makeWebullContext({
+      receivedAt: new Date(WINDOW_END_MS + 10_001).toISOString().replace(/\.(\d{3})Z$/, '.$1000000Z'),
+      availableAt: new Date(WINDOW_END_MS + 9_500).toISOString(),
+      availabilityLagMs: 9_500,
+    })
+    expect(
+      marketContextForCandidate({
+        ...base,
+        side: 'LONG',
+        observedAt: delayedObservedAt,
+        webullContext: delayedWebull,
+      }),
+    ).toEqual(unavailableLong)
   })
 })
 
@@ -626,22 +671,8 @@ describe('executable V60 PAPER observed selection wiring', () => {
     wrongMacro.numericalState.xenonCandidate.featureInputs.marketContext.benchmarkRegime = 'STRONG_HEADWIND'
     expect(Result.isFailure(buildMutated(wrongMacro))).toBe(true)
 
-    // Standalone verifier rejects inconsistent UNAVAILABLE pairing
-    expect(
-      verifyXenonMarketContextAgainstEvidence({
-        marketContext: {
-          webullBarDirection: 'FAVORABLE',
-          webullCloseVsIex: 'ALIGNED',
-          webullBarAgreement: 'UNAVAILABLE',
-          benchmarkRegime: 'STRONG_TAILWIND',
-        },
-        side: 'LONG',
-        symbol: 'AMD',
-        windowEndAt: WINDOW_END_AT,
-        observedAt: OBSERVED_AT,
-        webullContext: makeWebullContext(),
-        macro: Result.getOrThrow(equityMacroContext(makeSpyBars(100_000_000n, 100_200_000n), OBSERVED_AT)),
-      }),
-    ).toBe(false)
+    const mismatched = clone()
+    mismatched.numericalState.xenonCandidate.featureInputs.marketContext.webullBarAgreement = 'UNAVAILABLE'
+    expect(Result.isFailure(buildMutated(mismatched))).toBe(true)
   })
 })

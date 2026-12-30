@@ -13,8 +13,12 @@ import { executionMandateFailureRestrictionPrefix } from '../../execution/mandat
 import { WriterFence } from '../../execution/writer-fence'
 import type { ReconciliationPassResult } from '../../reconciler'
 import type { Policy } from '../../risk'
+import { jevSignalWindowEndMs } from '../../jev/observation-query'
+import { isXenonProtocol } from '../../jev/protocol-features'
+import { xenonEntryWindow } from '../../jev/xenon-window'
+import { isContinuousMarket, regularEquitySessions } from '../../market-hours'
 import { maximumConcurrentCycles, strategyTradingProtocol, supportsConcurrentDisjointPositions } from '../../strategy'
-import { currentUtcInstant } from '../../time'
+import { currentUtcInstant, utcInstantFromEpochMillis } from '../../time'
 import { protectedAccountAdmission } from '../account-admission'
 import {
   selectUnboundCycleCandidate,
@@ -156,6 +160,8 @@ const interpretBoundExecutionCycleOutcome = (
         observedAt: outcome.observedAt,
         cycle,
         ...(outcome.readiness === undefined ? { waitReason: outcome.waitReason } : { readiness: outcome.readiness }),
+        ...(outcome.entryExpiryDueAt === undefined ? {} : { entryExpiryDueAt: outcome.entryExpiryDueAt }),
+        ...(outcome.closeCancelDueAt === undefined ? {} : { closeCancelDueAt: outcome.closeCancelDueAt }),
         ...(outcome.maximumHoldDueAt === undefined ? {} : { maximumHoldDueAt: outcome.maximumHoldDueAt }),
         ...(outcome.maximumHoldExitAt === undefined ? {} : { maximumHoldExitAt: outcome.maximumHoldExitAt }),
         ...(outcome.positionHold === undefined ? {} : { positionHold: outcome.positionHold }),
@@ -298,6 +304,50 @@ export const mergeEarliestHeldTiming = (
   return result
 }
 
+const canAdmitConcurrentXenonCycle = (
+  input: ObserveAutonomousCycleInput,
+  boundCycles: readonly AutonomousCycle[],
+  observedAt: string,
+): Effect.Effect<boolean, CycleRunnerError, CycleStore> =>
+  Effect.gen(function* () {
+    const protocol = strategyTradingProtocol(input.strategy)
+    if (!isXenonProtocol(protocol)) return true
+    const currentRangeEndAt = utcInstantFromEpochMillis(jevSignalWindowEndMs(Date.parse(observedAt), protocol))
+    for (const boundCycle of boundCycles) {
+      const document = yield* readBoundMutationDocument(boundCycle)
+      if (
+        !('executionSession' in document) ||
+        document.executionSession === undefined ||
+        !('decisionMarketData' in document.bindings) ||
+        document.bindings.decisionMarketData === undefined ||
+        !('rangeEndAt' in document.bindings.decisionMarketData) ||
+        typeof document.bindings.decisionMarketData.rangeEndAt !== 'string'
+      ) {
+        return true
+      }
+      const calendar = document.executionSession.calendar
+      if (isContinuousMarket(calendar)) return true
+      const session = regularEquitySessions(calendar).find(
+        (entry) => entry.date === boundCycle.identity.executionSessionDate,
+      )
+      if (session === undefined) return true
+      const currentWindow = xenonEntryWindow(session, protocol, currentRangeEndAt)
+      if (currentWindow === null) return false
+      const openMs = Date.parse(session.openAt)
+      const currentOriginMinute = (Date.parse(currentWindow.startAt) - openMs) / 60_000 - 1
+      const entryRangeEndAt = document.bindings.decisionMarketData.rangeEndAt
+      if (currentOriginMinute === 29) {
+        const entryWindow = xenonEntryWindow(session, protocol, entryRangeEndAt)
+        if (entryWindow === null) return false
+        const entryOriginMinute = (Date.parse(entryWindow.startAt) - openMs) / 60_000 - 1
+        if (entryOriginMinute !== 1) return false
+      } else if (entryRangeEndAt < currentWindow.startAt || entryRangeEndAt > currentWindow.lastRangeEndAt) {
+        return false
+      }
+    }
+    return true
+  })
+
 export const runRecoveryFirstCyclePass = (
   input: ObserveAutonomousCycleInput,
   policy: Policy,
@@ -349,6 +399,13 @@ export const runRecoveryFirstCyclePass = (
           (boundResult.outcome === 'RECOVERED' && boundResult.action !== 'WAITING')
         ) {
           scheduler = stepMultiCycleScheduler(scheduler, { type: 'BOUND_ACTIONABLE', id: resultId })
+          if (
+            boundCycles.length > 1 &&
+            !isPostMutationReconciliation(boundResult) &&
+            boundResult.outcome === 'RECOVERED'
+          ) {
+            return { ...boundResult, hasRemainingActiveCycles: true as const }
+          }
           return boundResult
         }
         if (boundResult.outcome === 'RECOVERED' && boundResult.action === 'WAITING') {
@@ -388,7 +445,7 @@ export const runRecoveryFirstCyclePass = (
         return earliestWakeResult === undefined ? selected : mergeEarliestHeldTiming(selected, earliestWakeResult)
       }
     }
-    const concurrentMode = boundCycles.length > 0 && boundCycles.length < maximumConcurrentCycles(input.strategy)
+    const rawConcurrentMode = boundCycles.length > 0 && boundCycles.length < maximumConcurrentCycles(input.strategy)
     const selectionObservedAt = yield* currentUtcInstant
     const unboundSelection = selectUnboundCycleCandidate({
       unboundCycles,
@@ -396,6 +453,10 @@ export const runRecoveryFirstCyclePass = (
       observedAt: selectionObservedAt,
       decideTerminalization: decideUnboundExecutionCycleTerminalization,
     })
+    const concurrentMode =
+      rawConcurrentMode && earliestHeld !== undefined && unboundSelection._tag === 'None'
+        ? yield* canAdmitConcurrentXenonCycle(input, boundCycles, selectionObservedAt)
+        : rawConcurrentMode
     scheduler = stepMultiCycleScheduler(scheduler, {
       type: 'SELECT_UNBOUND',
       hasExpiredUnbound: unboundSelection._tag === 'Expired',
@@ -457,7 +518,11 @@ export const runRecoveryFirstCyclePass = (
           result.outcome === 'ALREADY_TERMINAL' ||
           result.outcome === 'ALREADY_ACQUIRED'
         ) {
-          return earliestHeld
+          const wakeAt =
+            result.outcome === 'ALREADY_TERMINAL' || result.outcome === 'WINDOW_CLOSED'
+              ? result.readiness?.availableAt
+              : undefined
+          return wakeAt === undefined ? earliestHeld : { ...earliestHeld, concurrentAdmissionWakeAt: wakeAt }
         }
         if (result.outcome === 'RECOVERED' && result.action === 'WAITING') {
           trackWait(result)
