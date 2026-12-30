@@ -3,11 +3,7 @@ import { Clock, Effect, Option, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 
 import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
-import {
-  BrokerRead,
-  type BrokerReadShape,
-  type ReadEvidence,
-} from '../broker/alpaca/model'
+import { BrokerRead, type BrokerReadShape, type ReadEvidence } from '../broker/alpaca/model'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerEnvironment } from '../broker/identity'
 import { AutonomousCycleSchema, CycleState } from '../cycle/model'
@@ -75,6 +71,7 @@ import { makeJevMarketTestSnapshot } from '../testing/jev-market-fixture'
 import { fixtureProtocol, fixtureRuntime } from '../testing/runtime-fixtures'
 import { fixtureStreamingReference, streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { currentUtcInstant } from '../time'
+import { managedExitHoldDueAt } from './decision-builder'
 import { ensureExecutionCycleClosure } from './execution-cycle'
 import { makeRecoveryFirstCycleDriver } from './recovery-driver'
 import {
@@ -99,7 +96,12 @@ const sourceRevision = 'd'.repeat(40)
 const protectionIntentId = '8'.repeat(64)
 const releaseProofId = '9'.repeat(64)
 
-const baseNative = nativeJevFixture(JevPurpose.Entry, undefined, 'jev-native-test', fixtureRuntime.definition.parameters)
+const baseNative = nativeJevFixture(
+  JevPurpose.Entry,
+  undefined,
+  'jev-native-test',
+  fixtureRuntime.definition.parameters,
+)
 
 const makeControllerState = (): ExecutionControllerState =>
   Result.getOrThrow(
@@ -182,9 +184,11 @@ const makeEvidence = (id: string, observedAt: string): ReadEvidence => ({
 })
 
 import { ExecutionControllerOutcome } from '../execution/controller-status'
-import { type JevManagedPortfolio } from '../jev/portfolio'
 
-type ExecutionProgram = Extract<Parameters<typeof makeRecoveryFirstCycleDriver>[4], { readonly _tag: 'Mutation' }>['executionProgram']
+type ExecutionProgram = Extract<
+  Parameters<typeof makeRecoveryFirstCycleDriver>[4],
+  { readonly _tag: 'Mutation' }
+>['executionProgram']
 type ExecutionStores = Parameters<typeof withExecutionStores>[0]
 
 const toTickOutcome = (outcome: AdvanceOutcome) => ({
@@ -194,10 +198,7 @@ const toTickOutcome = (outcome: AdvanceOutcome) => ({
   ...(outcome.nextWakeAt === undefined ? {} : { nextWakeAt: outcome.nextWakeAt }),
 })
 
-const makeMarketData = (
-  quoteMode: () => 'fresh' | 'stale',
-  symbol: string,
-): IntradayMarketDataService => ({
+const makeMarketData = (quoteMode: () => 'fresh' | 'stale', symbol: string): IntradayMarketDataService => ({
   check: Effect.void,
   verifyReference: fixtureStreamingReference,
   loadSnapshot: (query) =>
@@ -205,9 +206,7 @@ const makeMarketData = (
       const mode = quoteMode()
       const observedAtMs = Date.parse(query.observedAt)
       const quoteEventAt =
-        mode === 'stale'
-          ? new Date(observedAtMs - 25_000).toISOString()
-          : new Date(observedAtMs - 500).toISOString()
+        mode === 'stale' ? new Date(observedAtMs - 25_000).toISOString() : new Date(observedAtMs - 500).toISOString()
       const {
         candidateEvidencePolicy: _candidates,
         candidateSymbols: _candidateSymbols,
@@ -390,258 +389,323 @@ const prepareBoundPosition = async () => {
   }
 }
 
-describe('post-release close recovery (2026-12-30 MSFT regression)', () => {
-  test('3 pending preflights followed by ProtectionRelease stale quote stays SUCCESS/CLOSE_QUOTE_PENDING, preserves lastProtectionRelease and deadline, and closes once via fast quote or canonical fallback', async () => {
-    for (const recoveryPath of ['fresh-quote', 'canonical-fallback'] as const) {
-      const setup = await prepareBoundPosition()
-      const holdDueMs = Date.parse(setup.holdDueAt)
-      // Simulate the 2026-12-30 timeline: exit window opens, 3 pending waits occur, then ProtectionRelease fires with stale quote.
-      const tCancelMs = holdDueMs - 28_000
-      const releaseAt = new Date(tCancelMs + 3_000).toISOString()
-      const releaseMs = Date.parse(releaseAt)
-      const commitDeadlineAt = new Date(releaseMs + 10_000).toISOString()
+const makeBoundHarness = async (options?: {
+  readonly initialPositionQty?: string
+  readonly initialQuoteMode?: 'fresh' | 'stale'
+  readonly initialBrokerMode?: 'pending' | 'exact' | 'no-admissible-cut' | 'transport'
+  readonly initialProtectionRelease?: boolean
+  readonly stagedOrStoredClosure?: ExecutionCycleClosure
+  readonly extraIntent?: StoredIntent
+}) => {
+  const setup = await prepareBoundPosition()
+  const holdDueMs = Date.parse(setup.holdDueAt)
+  const releaseAt = new Date(holdDueMs - 25_000).toISOString()
+  const releaseMs = Date.parse(releaseAt)
+  const commitDeadlineAt = new Date(releaseMs + 10_000).toISOString()
+  const qtyAtoms = options?.initialPositionQty ?? setup.openPosition.quantityAtoms
+  const isResidual = qtyAtoms !== setup.openPosition.quantityAtoms
+  const fillPriceMicros = BigInt(setup.openPosition.averageEntryPriceMicros)
+  const notionalMicros = String((BigInt(qtyAtoms) * fillPriceMicros) / 1_000_000_000n)
 
-      let brokerMode: 'pending' | 'exact' = 'pending'
-      let quoteMode: 'fresh' | 'stale' = 'stale'
-      let controllerState = makeControllerState()
-      let currentPositions: readonly Position[] = [{ ...setup.openPosition, observedAt: releaseAt }]
-      let currentOrders: readonly Order[] = [
-        { ...setup.filledEntryOrder, observedAt: releaseAt },
-        {
-          schemaVersion: 'bayn.order.v3',
-          accountId: setup.accountId,
-          brokerOrderId: 'prot-leg-1',
-          clientOrderId: 'prot-client-1',
-          intentId: protectionIntentId,
-          symbol: setup.symbol,
-          side: setup.exitSide,
-          orderType: OrderType.Limit,
-          timeInForce: TimeInForce.Day,
-          quantityAtoms: setup.filledEntryOrder.filledQuantityAtoms,
-          filledQuantityAtoms: '0',
-          limitPriceMicros: setup.exitPlan.levels.profitLimitPriceMicros,
-          status: OrderStatus.New,
-          observedAt: releaseAt,
+  let brokerMode: 'pending' | 'exact' | 'no-admissible-cut' | 'transport' = options?.initialBrokerMode ?? 'pending'
+  let quoteMode: 'fresh' | 'stale' = options?.initialQuoteMode ?? 'stale'
+  let releaseAvailable = options?.initialProtectionRelease ?? true
+  let controllerState = makeControllerState()
+  let currentPositions: readonly Position[] = [
+    {
+      ...setup.openPosition,
+      quantityAtoms: qtyAtoms,
+      costBasisMicros: notionalMicros,
+      marketValueMicros: notionalMicros,
+      observedAt: releaseAt,
+    },
+  ]
+  let currentOrders: readonly Order[] = [
+    { ...setup.filledEntryOrder, observedAt: releaseAt },
+    {
+      schemaVersion: 'bayn.order.v3',
+      accountId: setup.accountId,
+      brokerOrderId: 'prot-leg-1',
+      clientOrderId: 'prot-client-1',
+      intentId: protectionIntentId,
+      symbol: setup.symbol,
+      side: setup.exitSide,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: setup.filledEntryOrder.filledQuantityAtoms,
+      filledQuantityAtoms: '0',
+      limitPriceMicros: setup.exitPlan.levels.profitLimitPriceMicros,
+      status: isResidual ? OrderStatus.Canceled : OrderStatus.New,
+      observedAt: releaseAt,
+    },
+    {
+      schemaVersion: 'bayn.order.v3',
+      accountId: setup.accountId,
+      brokerOrderId: 'prot-leg-2',
+      clientOrderId: 'prot-client-2',
+      intentId: protectionIntentId,
+      symbol: setup.symbol,
+      side: setup.exitSide,
+      orderType: OrderType.StopLimit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: setup.filledEntryOrder.filledQuantityAtoms,
+      filledQuantityAtoms: isResidual ? String(BigInt(setup.openPosition.quantityAtoms) - BigInt(qtyAtoms)) : '0',
+      stopPriceMicros: setup.exitPlan.levels.stopPriceMicros,
+      limitPriceMicros: setup.exitPlan.levels.stopLimitPriceMicros,
+      status: isResidual ? OrderStatus.Canceled : OrderStatus.New,
+      observedAt: releaseAt,
+    },
+  ]
+
+  const submitted: { readonly intentId: string; readonly quantityAtoms?: string; readonly protectionClose: boolean }[] =
+    []
+  const boundClosures: ExecutionCycleClosure[] = []
+  const replans: ExecutionCycleClosure[] = []
+  let stagedClosure: ExecutionCycleClosure | undefined
+  let storedClosure: ExecutionCycleClosure | undefined = options?.stagedOrStoredClosure
+  let latestReplan: ExecutionCycleClosure | undefined
+  const storedIntents = new Map<string, StoredIntent>([
+    [setup.terminalEntryRecord.intent.intentId, setup.terminalEntryRecord],
+    ...(options?.extraIntent === undefined
+      ? []
+      : [[options.extraIntent.intent.intentId, options.extraIntent] as const]),
+  ])
+  const mutationEvents = new Map<string, MutationEvent>()
+
+  const makeReleaseEvidence = (at: string) => {
+    const account: AccountSnapshot = {
+      ...baseNative.portfolio.brokerState.account,
+      accountId: setup.accountId,
+      observedAt: at,
+    }
+    const cut = makeExactBrokerCut({
+      account,
+      positions: currentPositions.map((p) => ({ ...p, observedAt: at })),
+      orders: currentOrders.map((o) => ({ ...o, observedAt: at })),
+      accountingHash: setup.accountingHash,
+      observedAt: at,
+    })
+    const portfolio = Result.getOrThrow(
+      decodeJevPortfolio({
+        purpose: JevPurpose.Manage,
+        entryDecisionHash: setup.document.contentHash,
+        exitPolicy: setup.exitPolicy,
+        brokerState: cut.brokerState,
+        protectionIntentIds: [protectionIntentId],
+        entryIntentIds: [setup.terminalEntryRecord.intent.intentId],
+        entryFills: [setup.entryFill],
+        entryInventoryDebit: { quantityAtoms: '0', costBasisMicros: '0' },
+        protectionDisposals: { quantityAtoms: '0', costBasisMicros: '0' },
+        exitRequestedAt: at,
+        profitExitRequested: false,
+      }),
+    )
+    const trigger = Result.getOrThrow(
+      decideJevExit({
+        cycleId: setup.boundCycle.identity.cycleId,
+        sessionDate: setup.boundCycle.identity.executionSessionDate,
+        protocol: fixtureProtocol,
+        portfolio,
+        observedAt: at,
+        trigger: { reason: JevExitReason.ProtectionReleased },
+      }),
+    )
+    return {
+      _tag: 'ProtectionRelease' as const,
+      trigger: { ...trigger, entryDecisionHash: setup.document.contentHash, commitDeadlineAt },
+      reconciliation: {
+        brokerState: cut.brokerState,
+        riskContext: {
+          tradingDate: setup.boundCycle.identity.executionSessionDate,
+          authority: {
+            schemaVersion: 'bayn.paper-authority.v1' as const,
+            generationHash,
+            maximum: Authority.Execution,
+            effective: Authority.Execution,
+            kill: KillState.Clear,
+            version: 1,
+            updatedAt: at,
+          },
+          authorityObservedAt: at,
+          unknownMutationCount: 0,
+          dailyTradedNotionalMicros: '0',
+          dayStartEquityMicros: account.equityMicros,
+          peakEquityMicros: account.equityMicros,
         },
-        {
-          schemaVersion: 'bayn.order.v3',
+      },
+      protectionClose: {
+        proofId: releaseProofId,
+        accountId: setup.accountId,
+        cycleId: setup.boundCycle.identity.cycleId,
+        reconciliationId: cut.reconciliation.reconciliationId,
+        authorityGenerationHash: generationHash,
+        protectionIntentId,
+        symbol: setup.symbol,
+        signedQuantityAtoms: currentPositions[0]?.quantityAtoms ?? '0',
+        checkedAt: at,
+        releasedOrderIds: ['prot-leg-1', 'prot-leg-2'],
+      },
+    }
+  }
+
+  const releaseRef: ProtectionReleaseReference = {
+    proofId: releaseProofId,
+    cycleId: setup.boundCycle.identity.cycleId,
+    checkedAt: releaseAt,
+  }
+  const releaseEvidence = releaseAvailable ? makeReleaseEvidence(releaseAt) : undefined
+  const disposedQtyAtoms = BigInt(setup.openPosition.quantityAtoms) - BigInt(qtyAtoms)
+  const disposedCostBasisMicros = ((disposedQtyAtoms * fillPriceMicros) / 1_000_000_000n).toString()
+  const partialStopFill =
+    disposedQtyAtoms > 0n
+      ? {
+          schemaVersion: 'bayn.fill.v2' as const,
           accountId: setup.accountId,
+          fillId: 'partial-stop-fill-1',
           brokerOrderId: 'prot-leg-2',
           clientOrderId: 'prot-client-2',
           intentId: protectionIntentId,
           symbol: setup.symbol,
           side: setup.exitSide,
-          orderType: OrderType.StopLimit,
-          timeInForce: TimeInForce.Day,
-          quantityAtoms: setup.filledEntryOrder.filledQuantityAtoms,
-          filledQuantityAtoms: '0',
-          stopPriceMicros: setup.exitPlan.levels.stopPriceMicros,
-          limitPriceMicros: setup.exitPlan.levels.stopLimitPriceMicros,
-          status: OrderStatus.New,
-          observedAt: releaseAt,
-        },
-      ]
-      const submitted: { readonly intentId: string; readonly quantityAtoms?: string; readonly protectionClose: boolean }[] = []
-      const boundClosures: ExecutionCycleClosure[] = []
-      let stagedClosure: ExecutionCycleClosure | undefined
-      let storedClosure: ExecutionCycleClosure | undefined
-      let latestReplan: ExecutionCycleClosure | undefined
-      const storedIntents = new Map<string, StoredIntent>([[setup.terminalEntryRecord.intent.intentId, setup.terminalEntryRecord]])
-      const mutationEvents = new Map<string, MutationEvent>()
-
-      const makeReleaseEvidence = (at: string) => {
-        const account: AccountSnapshot = {
-          ...baseNative.portfolio.brokerState.account,
-          accountId: setup.accountId,
-          observedAt: at,
+          quantityAtoms: disposedQtyAtoms.toString(),
+          priceAtoms: String(fillPriceMicros * 1000n),
+          feeMicros: '0',
+          occurredAt: releaseAt,
         }
-        const cut = makeExactBrokerCut({
-          account,
-          positions: currentPositions.map((p) => ({ ...p, observedAt: at })),
-          orders: currentOrders.map((o) => ({ ...o, observedAt: at })),
-          accountingHash: setup.accountingHash,
-          observedAt: at,
-        })
-        const portfolio = Result.getOrThrow(
-          decodeJevPortfolio({
-            purpose: JevPurpose.Manage,
-            entryDecisionHash: setup.document.contentHash,
-            exitPolicy: setup.exitPolicy,
-            brokerState: cut.brokerState,
-            protectionIntentIds: [protectionIntentId],
-            entryIntentIds: [setup.terminalEntryRecord.intent.intentId],
-            entryFills: [setup.entryFill],
-            entryInventoryDebit: { quantityAtoms: '0', costBasisMicros: '0' },
-            protectionDisposals: { quantityAtoms: '0', costBasisMicros: '0' },
-            exitRequestedAt: at,
-            profitExitRequested: false,
-          }),
-        )
-        const trigger = Result.getOrThrow(
-          decideJevExit({
-            cycleId: setup.boundCycle.identity.cycleId,
-            sessionDate: setup.boundCycle.identity.executionSessionDate,
-            protocol: fixtureProtocol,
-            portfolio,
-            observedAt: at,
-            trigger: { reason: JevExitReason.ProtectionReleased },
-          }),
-        )
-        return {
-          _tag: 'ProtectionRelease' as const,
-          trigger: { ...trigger, entryDecisionHash: setup.document.contentHash, commitDeadlineAt },
-          reconciliation: {
-            brokerState: cut.brokerState,
-            riskContext: {
-              tradingDate: setup.boundCycle.identity.executionSessionDate,
-              authority: {
-                schemaVersion: 'bayn.paper-authority.v1' as const,
-                generationHash,
-                maximum: Authority.Execution,
-                effective: Authority.Execution,
-                kill: KillState.Clear,
-                version: 1,
-                updatedAt: at,
-              },
-              authorityObservedAt: at,
-              unknownMutationCount: 0,
-              dailyTradedNotionalMicros: '0',
-              dayStartEquityMicros: account.equityMicros,
-              peakEquityMicros: account.equityMicros,
-            },
-          },
-          protectionClose: {
-            proofId: releaseProofId,
-            accountId: setup.accountId,
-            cycleId: setup.boundCycle.identity.cycleId,
-            reconciliationId: cut.reconciliation.reconciliationId,
-            authorityGenerationHash: generationHash,
-            protectionIntentId,
-            symbol: setup.symbol,
-            signedQuantityAtoms: setup.openPosition.quantityAtoms,
-            checkedAt: at,
-            releasedOrderIds: ['prot-leg-1', 'prot-leg-2'],
-          },
-        }
-      }
+      : undefined
+  const allFills = partialStopFill === undefined ? [setup.entryFill] : [setup.entryFill, partialStopFill]
 
-      const releaseRef: ProtectionReleaseReference = {
-        proofId: releaseProofId,
-        cycleId: setup.boundCycle.identity.cycleId,
-        checkedAt: releaseAt,
-      }
-      const releaseEvidence = makeReleaseEvidence(releaseAt)
+  const closureStore: ExecutionCycleClosureStoreShape = {
+    read: () => Effect.sync(() => Option.fromUndefinedOr(storedClosure)),
+    readStagedProtectionClose: (proofId, cycleId) =>
+      Effect.sync(() =>
+        stagedClosure !== undefined &&
+        stagedClosure.cycleId === cycleId &&
+        stagedClosure.document.plannerInput?.protectionClose?.proofId === proofId
+          ? Option.some(stagedClosure)
+          : Option.none(),
+      ),
+    readLatestReplan: () => Effect.sync(() => Option.fromUndefinedOr(latestReplan)),
+    stageProtectionClose: (closure) =>
+      Effect.sync(() => {
+        if (stagedClosure !== undefined) return false
+        stagedClosure = closure
+        return true
+      }),
+    bind: (closure) =>
+      Effect.sync(() => {
+        storedClosure = closure
+        boundClosures.push(closure)
+        return closure
+      }),
+    bindReplan: (closure) =>
+      Effect.sync(() => {
+        latestReplan = closure
+        replans.push(closure)
+        return closure
+      }),
+    containsIntent: (intentId) =>
+      Effect.sync(() =>
+        [
+          ...(storedClosure?.document.orderedIntentIds ?? []),
+          ...(latestReplan?.document.orderedIntentIds ?? []),
+        ].includes(intentId),
+      ),
+  }
 
-      const closureStore: ExecutionCycleClosureStoreShape = {
-        read: () => Effect.sync(() => Option.fromUndefinedOr(storedClosure)),
-        readStagedProtectionClose: (proofId, cycleId) =>
-          Effect.sync(() =>
-            stagedClosure !== undefined &&
-            stagedClosure.cycleId === cycleId &&
-            stagedClosure.document.plannerInput?.protectionClose?.proofId === proofId
-              ? Option.some(stagedClosure)
-              : Option.none(),
-          ),
-        readLatestReplan: () => Effect.sync(() => Option.fromUndefinedOr(latestReplan)),
-        stageProtectionClose: (closure) =>
-          Effect.sync(() => {
-            if (stagedClosure !== undefined) return false
-            stagedClosure = closure
-            return true
-          }),
-        bind: (closure) =>
-          Effect.sync(() => {
-            storedClosure = closure
-            boundClosures.push(closure)
-            return closure
-          }),
-        bindReplan: (closure) =>
-          Effect.sync(() => {
-            latestReplan = closure
-            return closure
-          }),
-        containsIntent: (intentId) =>
-          Effect.sync(() =>
-            [...(storedClosure?.document.orderedIntentIds ?? []), ...(latestReplan?.document.orderedIntentIds ?? [])].includes(
-              intentId,
-            ),
-          ),
-      }
-
-      const acceptSubmit = (intentId: string, protectionClose: boolean) =>
-        Effect.gen(function* () {
-          const occurredAt = new Date(yield* Clock.currentTimeMillis).toISOString()
-          const record = storedIntents.get(intentId)
-          submitted.push({
-            intentId,
-            ...(record?.intent.quantityAtoms === undefined ? {} : { quantityAtoms: record.intent.quantityAtoms }),
-            protectionClose,
-          })
-          if (record !== undefined) {
-            storedIntents.set(intentId, {
-              ...record,
-              intent: { ...record.intent, state: IntentState.Acknowledged },
-            })
-          }
-          const event: MutationEvent = {
-            schemaVersion: 'bayn.paper-mutation-event.v1',
-            eventId: String(submitted.length).padStart(64, '1'),
-            mutationId: String(submitted.length).padStart(64, '2'),
-            intentId,
-            sequence: 2,
-            operation: MutationOperation.Submit,
-            eventType: MutationEventType.SubmitAccepted,
-            requestHash: String(submitted.length).padStart(64, '3'),
-            consistencyDelayMs: 1_000,
-            brokerOrderId: `close-order-${submitted.length}`,
-            occurredAt,
-          }
-          mutationEvents.set(`${intentId}:${MutationOperation.Submit}`, event)
-          return event
-        })
-
-      const executionProgram = {
-        ...sandboxExecutionProgram,
-        recordReconciliation: () => Effect.void,
-        invalidateBrokerState: Effect.void,
-        recover: () => Effect.die('unexpected recover'),
-        cancel: () => Effect.die('unexpected cancel'),
-        submit: (intentId: string) => acceptSubmit(intentId, false),
-        submitProtectionClose: (
-          protectionClose: { readonly intent: Intent; readonly bind: Effect.Effect<void, unknown> },
-        ) =>
-          protectionClose.bind.pipe(Effect.andThen(acceptSubmit(protectionClose.intent.intentId, true))),
-      } as unknown as ExecutionProgram
-
-      const input = {
-        accountId: setup.accountId,
-        authorityGenerationHash: generationHash,
-        reconciliationIntervalMs: 30_000,
-        reconciliationPassTimeoutMs: 30_000,
-        strategy: fixtureRuntime,
-        intradayMarketData: makeMarketData(() => quoteMode, setup.symbol),
-        executionProgram,
-        brokerEnvironment: BrokerEnvironment.Sandbox,
-        executionCycleClosureStore: closureStore,
-        readProtectionClose: () => Effect.succeed(releaseEvidence),
-      }
-      const preparation = Result.getOrThrow(prepareObserveStartup(input))
-      const services = makeExactReconciliationServices(Authority.Execution)
-      const cycleStore: CycleStoreShape = cycleStoreFixture({
-        readOldestUnfinished: () => Effect.succeed(Option.some(setup.boundCycle)),
-        readUnfinished: () => Effect.succeed([setup.boundCycle]),
-        readDecisionDocument: () => Effect.succeed(Option.some(setup.document)),
+  const acceptSubmit = (intentId: string, protectionClose: boolean) =>
+    Effect.gen(function* () {
+      const occurredAt = new Date(yield* Clock.currentTimeMillis).toISOString()
+      const record = storedIntents.get(intentId)
+      submitted.push({
+        intentId,
+        ...(record?.intent.quantityAtoms === undefined ? {} : { quantityAtoms: record.intent.quantityAtoms }),
+        protectionClose,
       })
-      const brokerRead: BrokerReadShape = {
-        ...services.brokerRead,
-        account: Effect.suspend(() =>
-          brokerMode === 'pending'
+      if (record !== undefined) {
+        storedIntents.set(intentId, {
+          ...record,
+          intent: { ...record.intent, state: IntentState.Acknowledged },
+        })
+      }
+      const event: MutationEvent = {
+        schemaVersion: 'bayn.paper-mutation-event.v1',
+        eventId: String(submitted.length).padStart(64, '4'),
+        mutationId: String(submitted.length).padStart(64, '5'),
+        intentId,
+        sequence: 2,
+        operation: MutationOperation.Submit,
+        eventType: MutationEventType.SubmitAccepted,
+        requestHash: String(submitted.length).padStart(64, '6'),
+        consistencyDelayMs: 1_000,
+        brokerOrderId: `close-order-${submitted.length}`,
+        occurredAt,
+      }
+      mutationEvents.set(`${intentId}:${MutationOperation.Submit}`, event)
+      return event
+    })
+
+  const executionProgram = {
+    ...sandboxExecutionProgram,
+    recordReconciliation: () => Effect.void,
+    invalidateBrokerState: Effect.void,
+    recover: () => Effect.die('unexpected recover'),
+    cancel: () => Effect.die('unexpected cancel'),
+    submit: (intentId: string) => acceptSubmit(intentId, false),
+    submitProtectionClose: (protectionClose: {
+      readonly intent: Intent
+      readonly bind: Effect.Effect<void, unknown>
+    }) => protectionClose.bind.pipe(Effect.andThen(acceptSubmit(protectionClose.intent.intentId, true))),
+  } as unknown as ExecutionProgram
+
+  const input = {
+    accountId: setup.accountId,
+    authorityGenerationHash: generationHash,
+    reconciliationIntervalMs: 30_000,
+    reconciliationPassTimeoutMs: 30_000,
+    strategy: fixtureRuntime,
+    intradayMarketData: makeMarketData(() => quoteMode, setup.symbol),
+    executionProgram,
+    brokerEnvironment: BrokerEnvironment.Sandbox,
+    executionCycleClosureStore: closureStore,
+    readProtectionClose: () => Effect.sync(() => (releaseAvailable ? releaseEvidence : undefined)),
+  }
+  const preparation = Result.getOrThrow(prepareObserveStartup(input))
+  const services = makeExactReconciliationServices(Authority.Execution)
+  const cycleStore: CycleStoreShape = cycleStoreFixture({
+    readOldestUnfinished: () => Effect.succeed(Option.some(setup.boundCycle)),
+    readUnfinished: () => Effect.succeed([setup.boundCycle]),
+    readDecisionDocument: () => Effect.succeed(Option.some(setup.document)),
+  })
+  const brokerRead: BrokerReadShape = {
+    ...services.brokerRead,
+    account: Effect.suspend(() =>
+      brokerMode === 'pending'
+        ? Effect.fail(
+            new BrokerReadError({
+              operation: 'preflight',
+              kind: BrokerReadErrorKind.ObservationPending,
+              retryable: true,
+              message: 'Broker observation is awaiting a fresh post-mutation cut',
+            }),
+          )
+        : brokerMode === 'transport'
+          ? Effect.fail(
+              new BrokerReadError({
+                operation: 'preflight',
+                kind: BrokerReadErrorKind.Transport,
+                retryable: true,
+                message: 'transient pre-release transport error',
+              }),
+            )
+          : brokerMode === 'no-admissible-cut'
             ? Effect.fail(
                 new BrokerReadError({
                   operation: 'preflight',
-                  kind: BrokerReadErrorKind.ObservationPending,
+                  kind: BrokerReadErrorKind.Timeout,
                   retryable: true,
-                  message: 'Broker observation is awaiting a fresh post-mutation cut',
+                  observationFailure: 'NO_ADMISSIBLE_CUT',
+                  message: 'no admissible broker observation cut',
                 }),
               )
             : Clock.currentTimeMillis.pipe(
@@ -668,408 +732,480 @@ describe('post-release close recovery (2026-12-30 MSFT regression)', () => {
                   }
                 }),
               ),
-        ),
-        positions: Clock.currentTimeMillis.pipe(
-          Effect.map((now) => {
-            const at = new Date(now).toISOString()
-            return {
-              value: currentPositions.map((p) => ({
-                accountId: p.accountId,
-                assetId: `asset-${p.symbol}`,
-                symbol: p.symbol,
-                exchange: 'NASDAQ' as const,
-                assetClass: 'us_equity' as const,
-                side: BigInt(p.quantityAtoms) < 0n ? ('short' as const) : ('long' as const),
-                quantityAtoms: p.quantityAtoms,
-                averageEntryPriceMicros: p.averageEntryPriceMicros,
-                costBasisMicros: p.costBasisMicros,
-                marketPriceMicros: p.marketPriceMicros,
-                marketValueMicros: p.marketValueMicros,
-                unrealizedPnlMicros: p.unrealizedPnlMicros,
-                observedAt: at,
-              })),
-              evidence: makeEvidence('positions', at),
-            }
-          }),
-        ),
-        orders: () =>
-          Clock.currentTimeMillis.pipe(
-            Effect.map((now) => {
-              const at = new Date(now).toISOString()
-              return {
-                value: currentOrders.map((o) => ({
-                  accountId: o.accountId,
-                  brokerOrderId: o.brokerOrderId ?? 'order-1',
-                  clientOrderId: o.clientOrderId,
-                  assetId: `asset-${o.symbol}`,
-                  symbol: o.symbol,
-                  assetClass: 'us_equity' as const,
-                  orderClass: 'simple' as const,
-                  side: o.side === OrderSide.Buy ? ('buy' as const) : ('sell' as const),
-                  orderType: o.orderType === OrderType.Limit ? ('limit' as const) : o.orderType === OrderType.StopLimit ? ('stop_limit' as const) : ('market' as const),
-                  timeInForce: o.timeInForce === TimeInForce.Day ? ('day' as const) : ('gtc' as const),
-                  status: o.status === OrderStatus.Filled ? ('filled' as const) : o.status === OrderStatus.Canceled ? ('canceled' as const) : ('new' as const),
-                  ...(o.quantityAtoms === undefined ? {} : { quantityAtoms: o.quantityAtoms }),
-                  filledQuantityAtoms: o.filledQuantityAtoms,
-                  ...(o.limitPriceMicros === undefined ? {} : { limitPriceMicros: o.limitPriceMicros }),
-                  ...(o.stopPriceMicros === undefined ? {} : { stopPriceMicros: o.stopPriceMicros }),
-                  extendedHours: false,
-                  createdAt: o.observedAt,
-                  submittedAt: o.observedAt,
-                  updatedAt: at,
-                  ...(o.status === OrderStatus.Filled ? { filledAt: o.observedAt } : {}),
-                  observedAt: at,
-                })),
-                evidence: makeEvidence('orders', at),
-              }
-            }),
-          ),
-        fillActivities: () =>
-          Clock.currentTimeMillis.pipe(
-            Effect.map((now) => {
-              const at = new Date(now).toISOString()
-              return {
-                value: {
-                  items: [
-                    {
-                      accountId: setup.accountId,
-                      activityId: setup.entryFill.fillId,
-                      cumulativeQuantityAtoms: setup.entryFill.quantityAtoms,
-                      leavesQuantityAtoms: '0',
-                      priceAtoms: setup.entryFill.priceAtoms,
-                      quantityAtoms: setup.entryFill.quantityAtoms,
-                      side: setup.entryFill.side === OrderSide.Buy ? ('buy' as const) : ('sell' as const),
-                      symbol: setup.entryFill.symbol,
-                      transactionTime: setup.entryFill.occurredAt,
-                      brokerOrderId: setup.entryFill.brokerOrderId,
-                      type: 'FILL' as const,
-                      orderStatus: 'filled' as const,
-                    },
-                  ],
-                },
-                evidence: makeEvidence('fills', at),
-              }
-            }),
-          ),
-        feeActivities: () =>
-          Clock.currentTimeMillis.pipe(
-            Effect.map((now) => ({ value: { items: [] }, evidence: makeEvidence('fees', new Date(now).toISOString()) })),
-          ),
-      } as unknown as BrokerReadShape
-      const executionStore = {
-        ...services.executionStore,
-        completeHistory: () => Effect.succeed(new Set([setup.entryFill.fillId])),
-        accountMany: () => Effect.succeed([]),
-        bindings: () =>
-          Effect.sync(() =>
-            currentOrders
-              .filter((o): o is Order & { readonly intentId: string } => o.intentId !== undefined)
-              .map((o) => ({ intentId: o.intentId, clientOrderId: o.clientOrderId })),
-          ),
-        restrictAuthority: (reason: string) => Effect.die(new Error(`unexpected restrictAuthority: ${reason}`)),
-        reconcile: (_: unknown, snapshotEffect: Effect.Effect<{ readonly reconciledAt: string; readonly fills: readonly unknown[] }, unknown>) =>
-          snapshotEffect.pipe(
-            Effect.map((snapshot) => {
-              const at = snapshot.reconciledAt
-              const account: AccountSnapshot = {
-                ...baseNative.portfolio.brokerState.account,
+    ),
+    positions: Clock.currentTimeMillis.pipe(
+      Effect.map((now) => {
+        const at = new Date(now).toISOString()
+        return {
+          value: currentPositions.map((p) => ({
+            accountId: p.accountId,
+            assetId: `asset-${p.symbol}`,
+            symbol: p.symbol,
+            exchange: 'NASDAQ' as const,
+            assetClass: 'us_equity' as const,
+            side: BigInt(p.quantityAtoms) < 0n ? ('short' as const) : ('long' as const),
+            quantityAtoms: p.quantityAtoms,
+            averageEntryPriceMicros: p.averageEntryPriceMicros,
+            costBasisMicros: p.costBasisMicros,
+            marketPriceMicros: p.marketPriceMicros,
+            marketValueMicros: p.marketValueMicros,
+            unrealizedPnlMicros: p.unrealizedPnlMicros,
+            observedAt: at,
+          })),
+          evidence: makeEvidence('positions', at),
+        }
+      }),
+    ),
+    orders: () =>
+      Clock.currentTimeMillis.pipe(
+        Effect.map((now) => {
+          const at = new Date(now).toISOString()
+          return {
+            value: currentOrders.map((o) => ({
+              accountId: o.accountId,
+              brokerOrderId: o.brokerOrderId ?? 'order-1',
+              clientOrderId: o.clientOrderId,
+              assetId: `asset-${o.symbol}`,
+              symbol: o.symbol,
+              assetClass: 'us_equity' as const,
+              orderClass: 'simple' as const,
+              side: o.side === OrderSide.Buy ? ('buy' as const) : ('sell' as const),
+              orderType:
+                o.orderType === OrderType.Limit
+                  ? ('limit' as const)
+                  : o.orderType === OrderType.StopLimit
+                    ? ('stop_limit' as const)
+                    : ('market' as const),
+              timeInForce: o.timeInForce === TimeInForce.Day ? ('day' as const) : ('gtc' as const),
+              status:
+                o.status === OrderStatus.Filled
+                  ? ('filled' as const)
+                  : o.status === OrderStatus.Canceled
+                    ? ('canceled' as const)
+                    : ('new' as const),
+              ...(o.quantityAtoms === undefined ? {} : { quantityAtoms: o.quantityAtoms }),
+              filledQuantityAtoms: o.filledQuantityAtoms,
+              ...(o.limitPriceMicros === undefined ? {} : { limitPriceMicros: o.limitPriceMicros }),
+              ...(o.stopPriceMicros === undefined ? {} : { stopPriceMicros: o.stopPriceMicros }),
+              extendedHours: false,
+              createdAt: o.observedAt,
+              submittedAt: o.observedAt,
+              updatedAt: at,
+              ...(o.status === OrderStatus.Filled ? { filledAt: o.observedAt } : {}),
+              observedAt: at,
+            })),
+            evidence: makeEvidence('orders', at),
+          }
+        }),
+      ),
+    fillActivities: () =>
+      Clock.currentTimeMillis.pipe(
+        Effect.map((now) => {
+          const at = new Date(now).toISOString()
+          return {
+            value: {
+              items: allFills.map((fill) => ({
                 accountId: setup.accountId,
-                observedAt: at,
-              }
-              const cut = makeExactBrokerCut({
-                account,
-                positions: currentPositions.map((p) => ({ ...p, observedAt: at })),
-                orders: currentOrders.map((o) => ({ ...o, observedAt: at })),
-                accountingHash: setup.accountingHash,
-                observedAt: at,
-              })
-              return {
-                snapshot,
-                persisted: {
-                  equityFees: [],
-                  reentryFills: [setup.entryFill],
-                  reconciliation: cut.report.reconciliation,
-                  metrics: cut.report.metrics,
-                  accountingHash: cut.brokerState.accountingHash,
-                  riskContext: {
-                    tradingDate: setup.boundCycle.identity.executionSessionDate,
-                    authority: {
-                      schemaVersion: 'bayn.paper-authority.v1' as const,
-                      generationHash,
-                      maximum: Authority.Execution,
-                      effective: Authority.Execution,
-                      kill: KillState.Clear,
-                      version: 1,
-                      updatedAt: at,
-                    },
-                    authorityObservedAt: at,
-                    unknownMutationCount: 0,
-                    dailyTradedNotionalMicros: '0',
-                    dayStartEquityMicros: account.equityMicros,
-                    peakEquityMicros: account.equityMicros,
-                  },
-                },
-              }
-            }),
-          ),
-      }
-
-      const driverEffect = Result.getOrThrow(
-        makeRecoveryFirstCycleDriver(
-          input,
-          { cycleBindingId: setup.boundCycle.identity.qualificationRunId, recordPass: () => Effect.void },
-          preparation,
-          setup.policy,
-          { _tag: 'Mutation', executionProgram },
-          () => Effect.die('unexpected buildDecision'),
-          'mutation autonomous cycle loop',
-        ),
-      )
-
-      const run = await Effect.runPromise(
-        Effect.gen(function* () {
-          yield* TestClock.setTime(releaseMs)
-          const driver = yield* driverEffect
-
-          // 3 BROKER_OBSERVATION_PENDING waits (mirrors 19:59:40-42Z) populating cadence.lastFailure.
-          for (let i = 0; i < 3; i += 1) {
-            const cmd = {
-              controllerKey,
-              epoch: 1,
-              sequence: controllerState.nextSequence,
-              issuedAt: yield* currentUtcInstant,
-              sourceRevision,
-            }
-            const outcome = yield* advanceExecutionOnce(cmd, driver)
-            expect(outcome._tag).toBe('Waiting')
-            expect(outcome.observation).toMatchObject({
-              result: 'SUCCESS',
-              outcome: 'WAITING',
-              waitReason: 'BROKER_OBSERVATION_PENDING',
-            })
-            expect(outcome.nextDelayMs).toBe(1_000)
-            controllerState = Result.getOrThrow(
-              completeExecutionControllerTick(
-                controllerState,
-                { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: controllerState.nextSequence },
-                { completedAt: yield* currentUtcInstant, observation: outcome.observation, outcome: toTickOutcome(outcome) },
-                sourceRevision,
-              ),
-            )
-            // On the final pending wait, advance only 250ms so ProtectionRelease arrives early while the same
-            // post-mutation snapshot has still not arrived and before the 1s pending deadline expires.
-            yield* TestClock.adjust(i === 2 ? 250 : 1_000)
-          }
-          const pendingNextDueAt = controllerState.nextDueAt
-          expect(pendingNextDueAt).toBeDefined()
-
-          // Now ProtectionRelease arrives early while quote is stale and the post-mutation snapshot is still missing.
-          const releaseCmd = {
-            controllerKey,
-            epoch: 1,
-            sequence: controllerState.nextSequence,
-            issuedAt: yield* currentUtcInstant,
-            sourceRevision,
-            protectionRelease: releaseRef,
-          }
-          const releasePass = yield* advanceExecutionOnce(releaseCmd, driver)
-          expect(releasePass._tag).toBe('Waiting')
-          expect(releasePass.observation).toMatchObject({
-            result: 'SUCCESS',
-            outcome: 'RECOVERED',
-            recoveryAction: 'WAITING',
-            waitReason: 'CLOSE_QUOTE_PENDING',
-          })
-          // Must NOT flip from SUCCESS pending to Blocked / FAILURE / reconcile with stale ObservationPending message.
-          expect(releasePass.observation.result).toBe('SUCCESS')
-          expect(releasePass.nextWakeAt).toBeDefined()
-          expect(releasePass.nextWakeAt! < setup.holdDueAt).toBe(true)
-          expect(releasePass.nextWakeAt! <= commitDeadlineAt).toBe(true)
-
-          controllerState = {
-            ...controllerState,
-            lastProtectionRelease: { ...releaseRef, sequence: controllerState.nextSequence },
-          }
-          controllerState = Result.getOrThrow(
-            completeExecutionControllerTick(
-              controllerState,
-              { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: controllerState.nextSequence },
-              { completedAt: yield* currentUtcInstant, observation: releasePass.observation, outcome: toTickOutcome(releasePass) },
-              sourceRevision,
-            ),
-          )
-          // Earlier future pending deadline and immediate market wake eligibility are both preserved.
-          expect(controllerState.nextDueAt).toBe(pendingNextDueAt)
-          expect(controllerState.marketEligibleAt).toBeUndefined()
-          expect(controllerState.nextDueAt! < setup.holdDueAt).toBe(true)
-          expect(decideSharedMarketDataWake(controllerState, Date.parse(yield* currentUtcInstant))).toEqual({
-            _tag: 'Forward',
-          })
-
-          // A second early wake while the quote is still stale and the post-mutation snapshot is still missing
-          // must stay SUCCESS/CLOSE_QUOTE_PENDING and keep the exact same earlier deadline (no +5s timer reset).
-          yield* TestClock.adjust(250)
-          const repeatedStalePass = yield* advanceExecutionOnce(
-            {
-              controllerKey,
-              epoch: 1,
-              sequence: controllerState.nextSequence,
-              issuedAt: yield* currentUtcInstant,
-              sourceRevision,
-              protectionRelease: releaseRef,
+                activityId: fill.fillId,
+                cumulativeQuantityAtoms: fill.quantityAtoms,
+                leavesQuantityAtoms: fill.brokerOrderId === 'prot-leg-2' ? qtyAtoms : '0',
+                priceAtoms: fill.priceAtoms,
+                quantityAtoms: fill.quantityAtoms,
+                side: fill.side === OrderSide.Buy ? ('buy' as const) : ('sell' as const),
+                symbol: fill.symbol,
+                transactionTime: fill.occurredAt,
+                brokerOrderId: fill.brokerOrderId,
+                type: fill.brokerOrderId === 'prot-leg-2' ? ('PARTIAL_FILL' as const) : ('FILL' as const),
+                orderStatus: fill.brokerOrderId === 'prot-leg-2' ? ('partially_filled' as const) : ('filled' as const),
+              })),
             },
-            driver,
-          )
-          expect(repeatedStalePass._tag).toBe('Waiting')
-          expect(repeatedStalePass.observation).toMatchObject({
-            result: 'SUCCESS',
-            outcome: 'RECOVERED',
-            recoveryAction: 'WAITING',
-            waitReason: 'CLOSE_QUOTE_PENDING',
-          })
-          controllerState = Result.getOrThrow(
-            completeExecutionControllerTick(
-              controllerState,
-              { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: controllerState.nextSequence },
-              {
-                completedAt: yield* currentUtcInstant,
-                observation: repeatedStalePass.observation,
-                outcome: toTickOutcome(repeatedStalePass),
-              },
-              sourceRevision,
-            ),
-          )
-          expect(controllerState.nextDueAt).toBe(pendingNextDueAt)
-          expect(controllerState.marketEligibleAt).toBeUndefined()
-
-          // Recovery path (a) fresh quote arrives before cutoff; (b) canonical BrokerObservation arrives while quote stays stale.
-          if (recoveryPath === 'fresh-quote') {
-            quoteMode = 'fresh'
-            yield* TestClock.adjust(250)
-            const fastClose = yield* advanceExecutionOnce(
-              {
-                controllerKey,
-                epoch: 1,
-                sequence: controllerState.nextSequence,
-                issuedAt: yield* currentUtcInstant,
-                sourceRevision,
-                protectionRelease: releaseRef,
-              },
-              driver,
-            )
-            expect(fastClose._tag).toBe('Waiting')
-            expect(fastClose.observation).toMatchObject({
-              result: 'SUCCESS',
-              outcome: 'RECOVERED',
-              recoveryAction: 'WAITING',
-              waitReason: 'POST_MUTATION_RECONCILIATION',
-            })
-            // Duplicate ProtectionRelease wake must NOT submit a second close.
-            yield* advanceExecutionOnce(
-              {
-                controllerKey,
-                epoch: 1,
-                sequence: controllerState.nextSequence + 1,
-                issuedAt: yield* currentUtcInstant,
-                sourceRevision,
-                protectionRelease: releaseRef,
-              },
-              driver,
-            )
-            return { submitted, boundClosures }
-          } else {
-            // Canonical BrokerObservation arrives; protectionRelease hint is cleared; broker read returns EXACT.
-            brokerMode = 'exact'
-            currentOrders = currentOrders.map((order) =>
-              order.intentId === protectionIntentId ? { ...order, status: OrderStatus.Canceled } : order,
-            )
-            yield* TestClock.adjust(1_000)
-            const fallbackClose = yield* advanceExecutionOnce(
-              {
-                controllerKey,
-                epoch: 1,
-                sequence: controllerState.nextSequence,
-                issuedAt: yield* currentUtcInstant,
-                sourceRevision,
-              },
-              driver,
-            )
-            expect(fallbackClose._tag).toBe('Waiting')
-            expect(fallbackClose.observation).toMatchObject({
-              result: 'SUCCESS',
-              outcome: 'RECOVERED',
-              recoveryAction: 'WAITING',
-              waitReason: 'POST_MUTATION_RECONCILIATION',
-            })
-            return { submitted, boundClosures }
+            evidence: makeEvidence('fills', at),
           }
-        }).pipe(
-          Effect.provideService(BrokerRead, brokerRead),
-          Effect.provideService(CycleStore, cycleStore),
-          withExecutionStores(executionStore as unknown as ExecutionStores),
-          withFixtureIntentStore({
-            ...noProtection,
-            read: (id) => Effect.sync(() => Option.fromUndefinedOr(storedIntents.get(id))),
-            protectionForCycle: () => Effect.succeed([]),
-            commitClosing: (intent, decision) =>
-              Effect.sync(() => {
-                storedIntents.set(intent.intentId, {
-                  intent,
-                  decision,
-                  stateVersion: 1,
-                  updatedAt: intent.createdAt,
-                })
-                return { deduplicated: false, record: storedIntents.get(intent.intentId)! }
-              }),
+        }),
+      ),
+    feeActivities: () =>
+      Clock.currentTimeMillis.pipe(
+        Effect.map((now) => ({ value: { items: [] }, evidence: makeEvidence('fees', new Date(now).toISOString()) })),
+      ),
+  } as unknown as BrokerReadShape
+  const executionStore = {
+    ...services.executionStore,
+    completeHistory: () => Effect.succeed(new Set(allFills.map((fill) => fill.fillId))),
+    accountMany: () => Effect.succeed([]),
+    bindings: () =>
+      Effect.sync(() =>
+        currentOrders
+          .filter((o): o is Order & { readonly intentId: string } => o.intentId !== undefined)
+          .map((o) => ({ intentId: o.intentId, clientOrderId: o.clientOrderId })),
+      ),
+    restrictAuthority: (reason: string) => Effect.die(new Error(`unexpected restrictAuthority: ${reason}`)),
+    reconcile: (
+      _: unknown,
+      snapshotEffect: Effect.Effect<{ readonly reconciledAt: string; readonly fills: readonly unknown[] }, unknown>,
+    ) =>
+      snapshotEffect.pipe(
+        Effect.map((snapshot) => {
+          const at = snapshot.reconciledAt
+          const account: AccountSnapshot = {
+            ...baseNative.portfolio.brokerState.account,
+            accountId: setup.accountId,
+            observedAt: at,
+          }
+          const cut = makeExactBrokerCut({
+            account,
+            positions: currentPositions.map((p) => ({ ...p, observedAt: at })),
+            orders: currentOrders.map((o) => ({ ...o, observedAt: at })),
+            accountingHash: setup.accountingHash,
+            observedAt: at,
+          })
+          return {
+            snapshot,
+            persisted: {
+              equityFees: [],
+              reentryFills: allFills,
+              reconciliation: cut.report.reconciliation,
+              metrics: cut.report.metrics,
+              accountingHash: cut.brokerState.accountingHash,
+              riskContext: {
+                tradingDate: setup.boundCycle.identity.executionSessionDate,
+                authority: {
+                  schemaVersion: 'bayn.paper-authority.v1' as const,
+                  generationHash,
+                  maximum: Authority.Execution,
+                  effective: Authority.Execution,
+                  kill: KillState.Clear,
+                  version: 1,
+                  updatedAt: at,
+                },
+                authorityObservedAt: at,
+                unknownMutationCount: 0,
+                dailyTradedNotionalMicros: '0',
+                dayStartEquityMicros: account.equityMicros,
+                peakEquityMicros: account.equityMicros,
+              },
+            },
+          }
+        }),
+      ),
+  }
+  const newDriver = () =>
+    Result.getOrThrow(
+      makeRecoveryFirstCycleDriver(
+        input,
+        { cycleBindingId: setup.boundCycle.identity.qualificationRunId, recordPass: () => Effect.void },
+        preparation,
+        setup.policy,
+        { _tag: 'Mutation', executionProgram },
+        () => Effect.die('unexpected buildDecision'),
+        'mutation autonomous cycle loop',
+      ),
+    )
+  const withServices = <A, E, R>(eff: Effect.Effect<A, E, R>) =>
+    eff.pipe(
+      Effect.provideService(BrokerRead, brokerRead),
+      Effect.provideService(CycleStore, cycleStore),
+      withExecutionStores(executionStore as unknown as ExecutionStores),
+      withFixtureIntentStore({
+        ...noProtection,
+        read: (id) => Effect.sync(() => Option.fromUndefinedOr(storedIntents.get(id))),
+        protectionForCycle: () => Effect.succeed([]),
+        commitClosing: (intent, decision) =>
+          Effect.sync(() => {
+            storedIntents.set(intent.intentId, {
+              intent,
+              decision,
+              stateVersion: 1,
+              updatedAt: intent.createdAt,
+            })
+            return { deduplicated: false, record: storedIntents.get(intent.intentId)! }
           }),
-          withFixtureMutationStore({
-            latest: (intentId, op) => Effect.sync(() => mutationEvents.get(`${intentId}:${op}`)),
-          }),
-          Effect.provideService(WriterFence, services.writerFence),
-          Effect.provideService(JevPositionStore, {
-            read: () =>
-              Effect.sync(() =>
-                Result.getOrThrow(
-                  decodeJevPortfolio({
-                    purpose: JevPurpose.Manage,
-                    entryDecisionHash: setup.document.contentHash,
-                    exitPolicy: setup.exitPolicy,
-                    brokerState: makeExactBrokerCut({
-                      account: {
-                        ...baseNative.portfolio.brokerState.account,
-                        accountId: setup.accountId,
-                        observedAt: releaseAt,
-                      },
-                      positions: currentPositions,
-                      orders: currentOrders,
-                      accountingHash: setup.accountingHash,
+      }),
+      withFixtureMutationStore({
+        latest: (intentId, op) => Effect.sync(() => mutationEvents.get(`${intentId}:${op}`)),
+      }),
+      Effect.provideService(WriterFence, services.writerFence),
+      Effect.provideService(JevPositionStore, {
+        read: () =>
+          Effect.sync(
+            () =>
+              Result.getOrThrow(
+                decodeJevPortfolio({
+                  purpose: JevPurpose.Manage,
+                  entryDecisionHash: setup.document.contentHash,
+                  exitPolicy: setup.exitPolicy,
+                  brokerState: makeExactBrokerCut({
+                    account: {
+                      ...baseNative.portfolio.brokerState.account,
+                      accountId: setup.accountId,
                       observedAt: releaseAt,
-                    }).brokerState,
-                    protectionIntentIds: [protectionIntentId],
-                    entryIntentIds: [setup.terminalEntryRecord.intent.intentId],
-                    entryFills: [setup.entryFill],
-                    entryInventoryDebit: { quantityAtoms: '0', costBasisMicros: '0' },
-                    protectionDisposals: { quantityAtoms: '0', costBasisMicros: '0' },
-                    exitRequestedAt: releaseAt,
-                    profitExitRequested: false,
-                  }),
-                ) as JevManagedPortfolio,
+                    },
+                    positions: currentPositions,
+                    orders: currentOrders,
+                    accountingHash: setup.accountingHash,
+                    observedAt: releaseAt,
+                  }).brokerState,
+                  protectionIntentIds: [protectionIntentId],
+                  entryIntentIds: [setup.terminalEntryRecord.intent.intentId],
+                  entryFills: [setup.entryFill],
+                  entryInventoryDebit: { quantityAtoms: '0', costBasisMicros: '0' },
+                  protectionDisposals: {
+                    quantityAtoms: disposedQtyAtoms.toString(),
+                    costBasisMicros: disposedCostBasisMicros,
+                  },
+                  exitRequestedAt: releaseAt,
+                  profitExitRequested: false,
+                }),
+              ) as Extract<
+                ReturnType<typeof decodeJevPortfolio> extends Result.Result<infer T, infer _E> ? T : never,
+                { readonly purpose: JevPurpose.Manage }
+              >,
+          ),
+      }),
+      Effect.provideService(DecisionConstruction, {
+        observe: constructObserveShadowDecision,
+        execution: constructExecutionDecision,
+      }),
+      Effect.provide(entryInferenceFixtureLayer),
+      withEmptyCandidateObservations,
+      provideJevTestServices,
+      Effect.provide(TestClock.layer()),
+    )
+  return {
+    setup,
+    releaseAt,
+    releaseMs,
+    commitDeadlineAt,
+    releaseRef,
+    submitted,
+    boundClosures,
+    replans,
+    setBrokerMode: (next: 'pending' | 'exact' | 'no-admissible-cut' | 'transport') => {
+      brokerMode = next
+    },
+    setQuoteMode: (next: 'fresh' | 'stale') => {
+      quoteMode = next
+    },
+    setReleaseAvailable: (next: boolean) => {
+      releaseAvailable = next
+    },
+    cancelProtectionOrders: () => {
+      currentOrders = currentOrders.map((order) =>
+        order.intentId === protectionIntentId ? { ...order, status: OrderStatus.Canceled } : order,
+      )
+    },
+    getControllerState: () => controllerState,
+    setControllerState: (next: ExecutionControllerState) => {
+      controllerState = next
+    },
+    newDriver,
+    withServices,
+  }
+}
+
+describe('post-release close recovery (2026-12-30 MSFT regression)', () => {
+  test('3 pending preflights followed by ProtectionRelease stale quote stays SUCCESS/CLOSE_QUOTE_PENDING, preserves lastProtectionRelease and deadline, and closes once via fast quote or canonical fallback', async () => {
+    for (const recoveryPath of ['fresh-quote', 'canonical-fallback'] as const) {
+      const h = await makeBoundHarness({ initialBrokerMode: 'pending', initialQuoteMode: 'stale' })
+      await Effect.runPromise(
+        h.withServices(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(h.releaseMs)
+            const driver = yield* h.newDriver()
+
+            for (let i = 0; i < 3; i += 1) {
+              const outcome = yield* advanceExecutionOnce(
+                {
+                  controllerKey,
+                  epoch: 1,
+                  sequence: h.getControllerState().nextSequence,
+                  issuedAt: yield* currentUtcInstant,
+                  sourceRevision,
+                },
+                driver,
+              )
+              expect(outcome._tag).toBe('Waiting')
+              expect(outcome.observation).toMatchObject({
+                result: 'SUCCESS',
+                outcome: 'WAITING',
+                waitReason: 'BROKER_OBSERVATION_PENDING',
+              })
+              expect(outcome.nextDelayMs).toBe(1_000)
+              h.setControllerState(
+                Result.getOrThrow(
+                  completeExecutionControllerTick(
+                    h.getControllerState(),
+                    {
+                      schemaVersion: 'bayn.execution-controller-tick.v1',
+                      epoch: 1,
+                      sequence: h.getControllerState().nextSequence,
+                    },
+                    {
+                      completedAt: yield* currentUtcInstant,
+                      observation: outcome.observation,
+                      outcome: toTickOutcome(outcome),
+                    },
+                    sourceRevision,
+                  ),
+                ),
+              )
+              yield* TestClock.adjust(i === 2 ? 250 : 1_000)
+            }
+            const pendingNextDueAt = h.getControllerState().nextDueAt
+            expect(pendingNextDueAt).toBeDefined()
+
+            const releasePass = yield* advanceExecutionOnce(
+              {
+                controllerKey,
+                epoch: 1,
+                sequence: h.getControllerState().nextSequence,
+                issuedAt: yield* currentUtcInstant,
+                sourceRevision,
+                protectionRelease: h.releaseRef,
+              },
+              driver,
+            )
+            expect(releasePass._tag).toBe('Waiting')
+            expect(releasePass.observation).toMatchObject({
+              result: 'SUCCESS',
+              outcome: 'RECOVERED',
+              recoveryAction: 'WAITING',
+              waitReason: 'CLOSE_QUOTE_PENDING',
+            })
+            expect(releasePass.observation.result).toBe('SUCCESS')
+            expect(releasePass.nextWakeAt).toBeDefined()
+            expect(releasePass.nextWakeAt! < h.setup.holdDueAt).toBe(true)
+            expect(releasePass.nextWakeAt! <= h.commitDeadlineAt).toBe(true)
+
+            h.setControllerState({
+              ...h.getControllerState(),
+              lastProtectionRelease: { ...h.releaseRef, sequence: h.getControllerState().nextSequence },
+            })
+            h.setControllerState(
+              Result.getOrThrow(
+                completeExecutionControllerTick(
+                  h.getControllerState(),
+                  {
+                    schemaVersion: 'bayn.execution-controller-tick.v1',
+                    epoch: 1,
+                    sequence: h.getControllerState().nextSequence,
+                  },
+                  {
+                    completedAt: yield* currentUtcInstant,
+                    observation: releasePass.observation,
+                    outcome: toTickOutcome(releasePass),
+                  },
+                  sourceRevision,
+                ),
               ),
+            )
+            expect(h.getControllerState().nextDueAt).toBe(pendingNextDueAt)
+            expect(h.getControllerState().marketEligibleAt).toBeUndefined()
+            expect(h.getControllerState().nextDueAt! < h.setup.holdDueAt).toBe(true)
+            expect(decideSharedMarketDataWake(h.getControllerState(), Date.parse(yield* currentUtcInstant))).toEqual({
+              _tag: 'Forward',
+            })
+
+            yield* TestClock.adjust(250)
+            const repeatedStalePass = yield* advanceExecutionOnce(
+              {
+                controllerKey,
+                epoch: 1,
+                sequence: h.getControllerState().nextSequence,
+                issuedAt: yield* currentUtcInstant,
+                sourceRevision,
+                protectionRelease: h.releaseRef,
+              },
+              driver,
+            )
+            expect(repeatedStalePass._tag).toBe('Waiting')
+            expect(repeatedStalePass.observation).toMatchObject({
+              result: 'SUCCESS',
+              outcome: 'RECOVERED',
+              recoveryAction: 'WAITING',
+              waitReason: 'CLOSE_QUOTE_PENDING',
+            })
+            h.setControllerState(
+              Result.getOrThrow(
+                completeExecutionControllerTick(
+                  h.getControllerState(),
+                  {
+                    schemaVersion: 'bayn.execution-controller-tick.v1',
+                    epoch: 1,
+                    sequence: h.getControllerState().nextSequence,
+                  },
+                  {
+                    completedAt: yield* currentUtcInstant,
+                    observation: repeatedStalePass.observation,
+                    outcome: toTickOutcome(repeatedStalePass),
+                  },
+                  sourceRevision,
+                ),
+              ),
+            )
+            expect(h.getControllerState().nextDueAt).toBe(pendingNextDueAt)
+            expect(h.getControllerState().marketEligibleAt).toBeUndefined()
+
+            if (recoveryPath === 'fresh-quote') {
+              h.setQuoteMode('fresh')
+              yield* TestClock.adjust(250)
+              const fastClose = yield* advanceExecutionOnce(
+                {
+                  controllerKey,
+                  epoch: 1,
+                  sequence: h.getControllerState().nextSequence,
+                  issuedAt: yield* currentUtcInstant,
+                  sourceRevision,
+                  protectionRelease: h.releaseRef,
+                },
+                driver,
+              )
+              expect(fastClose._tag).toBe('Waiting')
+              expect(fastClose.observation).toMatchObject({
+                result: 'SUCCESS',
+                outcome: 'RECOVERED',
+                recoveryAction: 'WAITING',
+                waitReason: 'POST_MUTATION_RECONCILIATION',
+              })
+              yield* advanceExecutionOnce(
+                {
+                  controllerKey,
+                  epoch: 1,
+                  sequence: h.getControllerState().nextSequence + 1,
+                  issuedAt: yield* currentUtcInstant,
+                  sourceRevision,
+                  protectionRelease: h.releaseRef,
+                },
+                driver,
+              )
+            } else {
+              h.setBrokerMode('exact')
+              h.cancelProtectionOrders()
+              yield* TestClock.adjust(1_000)
+              const fallbackClose = yield* advanceExecutionOnce(
+                {
+                  controllerKey,
+                  epoch: 1,
+                  sequence: h.getControllerState().nextSequence,
+                  issuedAt: yield* currentUtcInstant,
+                  sourceRevision,
+                },
+                driver,
+              )
+              expect(fallbackClose._tag).toBe('Waiting')
+              expect(fallbackClose.observation).toMatchObject({
+                result: 'SUCCESS',
+                outcome: 'RECOVERED',
+                recoveryAction: 'WAITING',
+                waitReason: 'POST_MUTATION_RECONCILIATION',
+              })
+            }
           }),
-          Effect.provideService(DecisionConstruction, {
-            observe: constructObserveShadowDecision,
-            execution: constructExecutionDecision,
-          }),
-          Effect.provide(entryInferenceFixtureLayer),
-          withEmptyCandidateObservations,
-          provideJevTestServices,
-          Effect.provide(TestClock.layer()),
         ),
       )
 
-      expect(run.submitted).toHaveLength(1)
-      expect(run.submitted[0]?.protectionClose).toBe(recoveryPath === 'fresh-quote')
-      expect(run.boundClosures).toHaveLength(1)
+      expect(h.submitted).toHaveLength(1)
+      expect(h.submitted[0]?.protectionClose).toBe(recoveryPath === 'fresh-quote')
+      expect(h.boundClosures).toHaveLength(1)
     }
   })
 })
@@ -1367,601 +1503,6 @@ describe('stalled observation, mid-pass error routing, and terminal close recove
 })
 
 describe('restart recovery, partial fills, and mid-pass NO_ADMISSIBLE_CUT', () => {
-  const makeBoundHarness = async (options?: {
-    readonly initialPositionQty?: string
-    readonly initialQuoteMode?: 'fresh' | 'stale'
-    readonly initialBrokerMode?: 'pending' | 'exact' | 'no-admissible-cut' | 'transport'
-    readonly initialProtectionRelease?: boolean
-    readonly stagedOrStoredClosure?: ExecutionCycleClosure
-    readonly extraIntent?: StoredIntent
-  }) => {
-    const setup = await prepareBoundPosition()
-    const holdDueMs = Date.parse(setup.holdDueAt)
-    const releaseAt = new Date(holdDueMs - 25_000).toISOString()
-    const releaseMs = Date.parse(releaseAt)
-    const commitDeadlineAt = new Date(releaseMs + 10_000).toISOString()
-    const qtyAtoms = options?.initialPositionQty ?? setup.openPosition.quantityAtoms
-    const isResidual = qtyAtoms !== setup.openPosition.quantityAtoms
-    const fillPriceMicros = BigInt(setup.openPosition.averageEntryPriceMicros)
-    const notionalMicros = String((BigInt(qtyAtoms) * fillPriceMicros) / 1_000_000_000n)
-
-    let brokerMode: 'pending' | 'exact' | 'no-admissible-cut' | 'transport' = options?.initialBrokerMode ?? 'pending'
-    let quoteMode: 'fresh' | 'stale' = options?.initialQuoteMode ?? 'stale'
-    let releaseAvailable = options?.initialProtectionRelease ?? true
-    let controllerState = makeControllerState()
-    let currentPositions: readonly Position[] = [
-      {
-        ...setup.openPosition,
-        quantityAtoms: qtyAtoms,
-        costBasisMicros: notionalMicros,
-        marketValueMicros: notionalMicros,
-        observedAt: releaseAt,
-      },
-    ]
-    let currentOrders: readonly Order[] = [
-      { ...setup.filledEntryOrder, observedAt: releaseAt },
-      {
-        schemaVersion: 'bayn.order.v3',
-        accountId: setup.accountId,
-        brokerOrderId: 'prot-leg-1',
-        clientOrderId: 'prot-client-1',
-        intentId: protectionIntentId,
-        symbol: setup.symbol,
-        side: setup.exitSide,
-        orderType: OrderType.Limit,
-        timeInForce: TimeInForce.Day,
-        quantityAtoms: setup.filledEntryOrder.filledQuantityAtoms,
-        filledQuantityAtoms: '0',
-        limitPriceMicros: setup.exitPlan.levels.profitLimitPriceMicros,
-        status: isResidual ? OrderStatus.Canceled : OrderStatus.New,
-        observedAt: releaseAt,
-      },
-      {
-        schemaVersion: 'bayn.order.v3',
-        accountId: setup.accountId,
-        brokerOrderId: 'prot-leg-2',
-        clientOrderId: 'prot-client-2',
-        intentId: protectionIntentId,
-        symbol: setup.symbol,
-        side: setup.exitSide,
-        orderType: OrderType.StopLimit,
-        timeInForce: TimeInForce.Day,
-        quantityAtoms: setup.filledEntryOrder.filledQuantityAtoms,
-        filledQuantityAtoms: isResidual ? String(BigInt(setup.openPosition.quantityAtoms) - BigInt(qtyAtoms)) : '0',
-        stopPriceMicros: setup.exitPlan.levels.stopPriceMicros,
-        limitPriceMicros: setup.exitPlan.levels.stopLimitPriceMicros,
-        status: isResidual ? OrderStatus.Canceled : OrderStatus.New,
-        observedAt: releaseAt,
-      },
-    ]
-
-    const submitted: { readonly intentId: string; readonly quantityAtoms?: string; readonly protectionClose: boolean }[] = []
-    const boundClosures: ExecutionCycleClosure[] = []
-    const replans: ExecutionCycleClosure[] = []
-    let stagedClosure: ExecutionCycleClosure | undefined
-    let storedClosure: ExecutionCycleClosure | undefined = options?.stagedOrStoredClosure
-    let latestReplan: ExecutionCycleClosure | undefined
-    const storedIntents = new Map<string, StoredIntent>([
-      [setup.terminalEntryRecord.intent.intentId, setup.terminalEntryRecord],
-      ...(options?.extraIntent === undefined ? [] : [[options.extraIntent.intent.intentId, options.extraIntent] as const]),
-    ])
-    const mutationEvents = new Map<string, MutationEvent>()
-
-    const makeReleaseEvidence = (at: string) => {
-      const account: AccountSnapshot = {
-        ...baseNative.portfolio.brokerState.account,
-        accountId: setup.accountId,
-        observedAt: at,
-      }
-      const cut = makeExactBrokerCut({
-        account,
-        positions: currentPositions.map((p) => ({ ...p, observedAt: at })),
-        orders: currentOrders.map((o) => ({ ...o, observedAt: at })),
-        accountingHash: setup.accountingHash,
-        observedAt: at,
-      })
-      const portfolio = Result.getOrThrow(
-        decodeJevPortfolio({
-          purpose: JevPurpose.Manage,
-          entryDecisionHash: setup.document.contentHash,
-          exitPolicy: setup.exitPolicy,
-          brokerState: cut.brokerState,
-          protectionIntentIds: [protectionIntentId],
-          entryIntentIds: [setup.terminalEntryRecord.intent.intentId],
-          entryFills: [setup.entryFill],
-          entryInventoryDebit: { quantityAtoms: '0', costBasisMicros: '0' },
-          protectionDisposals: { quantityAtoms: '0', costBasisMicros: '0' },
-          exitRequestedAt: at,
-          profitExitRequested: false,
-        }),
-      )
-      const trigger = Result.getOrThrow(
-        decideJevExit({
-          cycleId: setup.boundCycle.identity.cycleId,
-          sessionDate: setup.boundCycle.identity.executionSessionDate,
-          protocol: fixtureProtocol,
-          portfolio,
-          observedAt: at,
-          trigger: { reason: JevExitReason.ProtectionReleased },
-        }),
-      )
-      return {
-        _tag: 'ProtectionRelease' as const,
-        trigger: { ...trigger, entryDecisionHash: setup.document.contentHash, commitDeadlineAt },
-        reconciliation: {
-          brokerState: cut.brokerState,
-          riskContext: {
-            tradingDate: setup.boundCycle.identity.executionSessionDate,
-            authority: {
-              schemaVersion: 'bayn.paper-authority.v1' as const,
-              generationHash,
-              maximum: Authority.Execution,
-              effective: Authority.Execution,
-              kill: KillState.Clear,
-              version: 1,
-              updatedAt: at,
-            },
-            authorityObservedAt: at,
-            unknownMutationCount: 0,
-            dailyTradedNotionalMicros: '0',
-            dayStartEquityMicros: account.equityMicros,
-            peakEquityMicros: account.equityMicros,
-          },
-        },
-        protectionClose: {
-          proofId: releaseProofId,
-          accountId: setup.accountId,
-          cycleId: setup.boundCycle.identity.cycleId,
-          reconciliationId: cut.reconciliation.reconciliationId,
-          authorityGenerationHash: generationHash,
-          protectionIntentId,
-          symbol: setup.symbol,
-          signedQuantityAtoms: currentPositions[0]?.quantityAtoms ?? '0',
-          checkedAt: at,
-          releasedOrderIds: ['prot-leg-1', 'prot-leg-2'],
-        },
-      }
-    }
-
-    const releaseRef: ProtectionReleaseReference = {
-      proofId: releaseProofId,
-      cycleId: setup.boundCycle.identity.cycleId,
-      checkedAt: releaseAt,
-    }
-    const releaseEvidence = releaseAvailable ? makeReleaseEvidence(releaseAt) : undefined
-    const disposedQtyAtoms = BigInt(setup.openPosition.quantityAtoms) - BigInt(qtyAtoms)
-    const disposedCostBasisMicros = ((disposedQtyAtoms * fillPriceMicros) / 1_000_000_000n).toString()
-    const partialStopFill =
-      disposedQtyAtoms > 0n
-        ? {
-            schemaVersion: 'bayn.fill.v2' as const,
-            accountId: setup.accountId,
-            fillId: 'partial-stop-fill-1',
-            brokerOrderId: 'prot-leg-2',
-            clientOrderId: 'prot-client-2',
-            intentId: protectionIntentId,
-            symbol: setup.symbol,
-            side: setup.exitSide,
-            quantityAtoms: disposedQtyAtoms.toString(),
-            priceAtoms: String(fillPriceMicros * 1000n),
-            feeMicros: '0',
-            occurredAt: releaseAt,
-          }
-        : undefined
-    const allFills = partialStopFill === undefined ? [setup.entryFill] : [setup.entryFill, partialStopFill]
-
-    const closureStore: ExecutionCycleClosureStoreShape = {
-      read: () => Effect.sync(() => Option.fromUndefinedOr(storedClosure)),
-      readStagedProtectionClose: (proofId, cycleId) =>
-        Effect.sync(() =>
-          stagedClosure !== undefined &&
-          stagedClosure.cycleId === cycleId &&
-          stagedClosure.document.plannerInput?.protectionClose?.proofId === proofId
-            ? Option.some(stagedClosure)
-            : Option.none(),
-        ),
-      readLatestReplan: () => Effect.sync(() => Option.fromUndefinedOr(latestReplan)),
-      stageProtectionClose: (closure) =>
-        Effect.sync(() => {
-          if (stagedClosure !== undefined) return false
-          stagedClosure = closure
-          return true
-        }),
-      bind: (closure) =>
-        Effect.sync(() => {
-          storedClosure = closure
-          boundClosures.push(closure)
-          return closure
-        }),
-      bindReplan: (closure) =>
-        Effect.sync(() => {
-          latestReplan = closure
-          replans.push(closure)
-          return closure
-        }),
-      containsIntent: (intentId) =>
-        Effect.sync(() =>
-          [...(storedClosure?.document.orderedIntentIds ?? []), ...(latestReplan?.document.orderedIntentIds ?? [])].includes(
-            intentId,
-          ),
-        ),
-    }
-
-    const acceptSubmit = (intentId: string, protectionClose: boolean) =>
-      Effect.gen(function* () {
-        const occurredAt = new Date(yield* Clock.currentTimeMillis).toISOString()
-        const record = storedIntents.get(intentId)
-        submitted.push({
-          intentId,
-          ...(record?.intent.quantityAtoms === undefined ? {} : { quantityAtoms: record.intent.quantityAtoms }),
-          protectionClose,
-        })
-        if (record !== undefined) {
-          storedIntents.set(intentId, {
-            ...record,
-            intent: { ...record.intent, state: IntentState.Acknowledged },
-          })
-        }
-        const event: MutationEvent = {
-          schemaVersion: 'bayn.paper-mutation-event.v1',
-          eventId: String(submitted.length).padStart(64, '4'),
-          mutationId: String(submitted.length).padStart(64, '5'),
-          intentId,
-          sequence: 2,
-          operation: MutationOperation.Submit,
-          eventType: MutationEventType.SubmitAccepted,
-          requestHash: String(submitted.length).padStart(64, '6'),
-          consistencyDelayMs: 1_000,
-          brokerOrderId: `close-order-${submitted.length}`,
-          occurredAt,
-        }
-        mutationEvents.set(`${intentId}:${MutationOperation.Submit}`, event)
-        return event
-      })
-
-    const executionProgram = {
-      ...sandboxExecutionProgram,
-      recordReconciliation: () => Effect.void,
-      invalidateBrokerState: Effect.void,
-      recover: () => Effect.die('unexpected recover'),
-      cancel: () => Effect.die('unexpected cancel'),
-      submit: (intentId: string) => acceptSubmit(intentId, false),
-      submitProtectionClose: (protectionClose: { readonly intent: Intent; readonly bind: Effect.Effect<void, unknown> }) =>
-        protectionClose.bind.pipe(Effect.andThen(acceptSubmit(protectionClose.intent.intentId, true))),
-    } as unknown as ExecutionProgram
-
-    const input = {
-      accountId: setup.accountId,
-      authorityGenerationHash: generationHash,
-      reconciliationIntervalMs: 30_000,
-      reconciliationPassTimeoutMs: 30_000,
-      strategy: fixtureRuntime,
-      intradayMarketData: makeMarketData(() => quoteMode, setup.symbol),
-      executionProgram,
-      brokerEnvironment: BrokerEnvironment.Sandbox,
-      executionCycleClosureStore: closureStore,
-      readProtectionClose: () => Effect.sync(() => (releaseAvailable ? releaseEvidence : undefined)),
-    }
-    const preparation = Result.getOrThrow(prepareObserveStartup(input))
-    const services = makeExactReconciliationServices(Authority.Execution)
-    const cycleStore: CycleStoreShape = cycleStoreFixture({
-      readOldestUnfinished: () => Effect.succeed(Option.some(setup.boundCycle)),
-      readUnfinished: () => Effect.succeed([setup.boundCycle]),
-      readDecisionDocument: () => Effect.succeed(Option.some(setup.document)),
-    })
-    const brokerRead: BrokerReadShape = {
-      ...services.brokerRead,
-      account: Effect.suspend(() =>
-        brokerMode === 'pending'
-          ? Effect.fail(
-              new BrokerReadError({
-                operation: 'preflight',
-                kind: BrokerReadErrorKind.ObservationPending,
-                retryable: true,
-                message: 'Broker observation is awaiting a fresh post-mutation cut',
-              }),
-            )
-          : brokerMode === 'transport'
-            ? Effect.fail(
-                new BrokerReadError({
-                  operation: 'preflight',
-                  kind: BrokerReadErrorKind.Transport,
-                  retryable: true,
-                  message: 'transient pre-release transport error',
-                }),
-              )
-            : brokerMode === 'no-admissible-cut'
-            ? Effect.fail(
-                new BrokerReadError({
-                  operation: 'preflight',
-                  kind: BrokerReadErrorKind.Timeout,
-                  retryable: true,
-                  observationFailure: 'NO_ADMISSIBLE_CUT',
-                  message: 'no admissible broker observation cut',
-                }),
-              )
-            : Clock.currentTimeMillis.pipe(
-                Effect.map((now) => {
-                  const at = new Date(now).toISOString()
-                  return {
-                    value: {
-                      ...baseNative.portfolio.brokerState.account,
-                      id: setup.accountId,
-                      status: 'ACTIVE' as const,
-                      currency: 'USD',
-                      cashReportingQuantumMicros: '1',
-                      lastEquityMicros: baseNative.portfolio.brokerState.account.equityMicros,
-                      cryptoStatus: null,
-                      cryptoFeeTier: null,
-                      nonMarginableBuyingPowerMicros: null,
-                      accountBlocked: false,
-                      tradingBlocked: false,
-                      tradeSuspendedByUser: false,
-                      shortingEnabled: true,
-                      observedAt: at,
-                    },
-                    evidence: makeEvidence('account', at),
-                  }
-                }),
-              ),
-      ),
-      positions: Clock.currentTimeMillis.pipe(
-        Effect.map((now) => {
-          const at = new Date(now).toISOString()
-          return {
-            value: currentPositions.map((p) => ({
-              accountId: p.accountId,
-              assetId: `asset-${p.symbol}`,
-              symbol: p.symbol,
-              exchange: 'NASDAQ' as const,
-              assetClass: 'us_equity' as const,
-              side: BigInt(p.quantityAtoms) < 0n ? ('short' as const) : ('long' as const),
-              quantityAtoms: p.quantityAtoms,
-              averageEntryPriceMicros: p.averageEntryPriceMicros,
-              costBasisMicros: p.costBasisMicros,
-              marketPriceMicros: p.marketPriceMicros,
-              marketValueMicros: p.marketValueMicros,
-              unrealizedPnlMicros: p.unrealizedPnlMicros,
-              observedAt: at,
-            })),
-            evidence: makeEvidence('positions', at),
-          }
-        }),
-      ),
-      orders: () =>
-        Clock.currentTimeMillis.pipe(
-          Effect.map((now) => {
-            const at = new Date(now).toISOString()
-            return {
-              value: currentOrders.map((o) => ({
-                accountId: o.accountId,
-                brokerOrderId: o.brokerOrderId ?? 'order-1',
-                clientOrderId: o.clientOrderId,
-                assetId: `asset-${o.symbol}`,
-                symbol: o.symbol,
-                assetClass: 'us_equity' as const,
-                orderClass: 'simple' as const,
-                side: o.side === OrderSide.Buy ? ('buy' as const) : ('sell' as const),
-                orderType: o.orderType === OrderType.Limit ? ('limit' as const) : o.orderType === OrderType.StopLimit ? ('stop_limit' as const) : ('market' as const),
-                timeInForce: o.timeInForce === TimeInForce.Day ? ('day' as const) : ('gtc' as const),
-                status: o.status === OrderStatus.Filled ? ('filled' as const) : o.status === OrderStatus.Canceled ? ('canceled' as const) : ('new' as const),
-                ...(o.quantityAtoms === undefined ? {} : { quantityAtoms: o.quantityAtoms }),
-                filledQuantityAtoms: o.filledQuantityAtoms,
-                ...(o.limitPriceMicros === undefined ? {} : { limitPriceMicros: o.limitPriceMicros }),
-                ...(o.stopPriceMicros === undefined ? {} : { stopPriceMicros: o.stopPriceMicros }),
-                extendedHours: false,
-                createdAt: o.observedAt,
-                submittedAt: o.observedAt,
-                updatedAt: at,
-                ...(o.status === OrderStatus.Filled ? { filledAt: o.observedAt } : {}),
-                observedAt: at,
-              })),
-              evidence: makeEvidence('orders', at),
-            }
-          }),
-        ),
-      fillActivities: () =>
-        Clock.currentTimeMillis.pipe(
-          Effect.map((now) => {
-            const at = new Date(now).toISOString()
-            return {
-              value: {
-                items: allFills.map((fill) => ({
-                  accountId: setup.accountId,
-                  activityId: fill.fillId,
-                  cumulativeQuantityAtoms: fill.quantityAtoms,
-                  leavesQuantityAtoms:
-                    fill.brokerOrderId === 'prot-leg-2' ? qtyAtoms : '0',
-                  priceAtoms: fill.priceAtoms,
-                  quantityAtoms: fill.quantityAtoms,
-                  side: fill.side === OrderSide.Buy ? ('buy' as const) : ('sell' as const),
-                  symbol: fill.symbol,
-                  transactionTime: fill.occurredAt,
-                  brokerOrderId: fill.brokerOrderId,
-                  type: fill.brokerOrderId === 'prot-leg-2' ? ('PARTIAL_FILL' as const) : ('FILL' as const),
-                  orderStatus:
-                    fill.brokerOrderId === 'prot-leg-2'
-                      ? ('partially_filled' as const)
-                      : ('filled' as const),
-                })),
-              },
-              evidence: makeEvidence('fills', at),
-            }
-          }),
-        ),
-      feeActivities: () =>
-        Clock.currentTimeMillis.pipe(
-          Effect.map((now) => ({ value: { items: [] }, evidence: makeEvidence('fees', new Date(now).toISOString()) })),
-        ),
-    } as unknown as BrokerReadShape
-    const executionStore = {
-      ...services.executionStore,
-      completeHistory: () => Effect.succeed(new Set(allFills.map((fill) => fill.fillId))),
-      accountMany: () => Effect.succeed([]),
-      bindings: () =>
-        Effect.sync(() =>
-          currentOrders
-            .filter((o): o is Order & { readonly intentId: string } => o.intentId !== undefined)
-            .map((o) => ({ intentId: o.intentId, clientOrderId: o.clientOrderId })),
-        ),
-      restrictAuthority: (reason: string) => Effect.die(new Error(`unexpected restrictAuthority: ${reason}`)),
-      reconcile: (_: unknown, snapshotEffect: Effect.Effect<{ readonly reconciledAt: string; readonly fills: readonly unknown[] }, unknown>) =>
-        snapshotEffect.pipe(
-          Effect.map((snapshot) => {
-            const at = snapshot.reconciledAt
-            const account: AccountSnapshot = {
-              ...baseNative.portfolio.brokerState.account,
-              accountId: setup.accountId,
-              observedAt: at,
-            }
-            const cut = makeExactBrokerCut({
-              account,
-              positions: currentPositions.map((p) => ({ ...p, observedAt: at })),
-              orders: currentOrders.map((o) => ({ ...o, observedAt: at })),
-              accountingHash: setup.accountingHash,
-              observedAt: at,
-            })
-            return {
-              snapshot,
-              persisted: {
-                equityFees: [],
-                reentryFills: allFills,
-                reconciliation: cut.report.reconciliation,
-                metrics: cut.report.metrics,
-                accountingHash: cut.brokerState.accountingHash,
-                riskContext: {
-                  tradingDate: setup.boundCycle.identity.executionSessionDate,
-                  authority: {
-                    schemaVersion: 'bayn.paper-authority.v1' as const,
-                    generationHash,
-                    maximum: Authority.Execution,
-                    effective: Authority.Execution,
-                    kill: KillState.Clear,
-                    version: 1,
-                    updatedAt: at,
-                  },
-                  authorityObservedAt: at,
-                  unknownMutationCount: 0,
-                  dailyTradedNotionalMicros: '0',
-                  dayStartEquityMicros: account.equityMicros,
-                  peakEquityMicros: account.equityMicros,
-                },
-              },
-            }
-          }),
-        ),
-    }
-    const newDriver = () =>
-      Result.getOrThrow(
-        makeRecoveryFirstCycleDriver(
-          input,
-          { cycleBindingId: setup.boundCycle.identity.qualificationRunId, recordPass: () => Effect.void },
-          preparation,
-          setup.policy,
-          { _tag: 'Mutation', executionProgram },
-          () => Effect.die('unexpected buildDecision'),
-          'mutation autonomous cycle loop',
-        ),
-      )
-    const provideEnv = <A, E>(eff: Effect.Effect<A, E, never>) => eff
-    const withServices = <A, E, R>(eff: Effect.Effect<A, E, R>) =>
-      eff.pipe(
-        Effect.provideService(BrokerRead, brokerRead),
-        Effect.provideService(CycleStore, cycleStore),
-        withExecutionStores(executionStore as unknown as ExecutionStores),
-        withFixtureIntentStore({
-          ...noProtection,
-          read: (id) => Effect.sync(() => Option.fromUndefinedOr(storedIntents.get(id))),
-          protectionForCycle: () => Effect.succeed([]),
-          commitClosing: (intent, decision) =>
-            Effect.sync(() => {
-              storedIntents.set(intent.intentId, {
-                intent,
-                decision,
-                stateVersion: 1,
-                updatedAt: intent.createdAt,
-              })
-              return { deduplicated: false, record: storedIntents.get(intent.intentId)! }
-            }),
-        }),
-        withFixtureMutationStore({
-          latest: (intentId, op) => Effect.sync(() => mutationEvents.get(`${intentId}:${op}`)),
-        }),
-        Effect.provideService(WriterFence, services.writerFence),
-        Effect.provideService(JevPositionStore, {
-          read: () =>
-            Effect.sync(() =>
-              Result.getOrThrow(
-                decodeJevPortfolio({
-                  purpose: JevPurpose.Manage,
-                  entryDecisionHash: setup.document.contentHash,
-                  exitPolicy: setup.exitPolicy,
-                  brokerState: makeExactBrokerCut({
-                    account: {
-                      ...baseNative.portfolio.brokerState.account,
-                      accountId: setup.accountId,
-                      observedAt: releaseAt,
-                    },
-                    positions: currentPositions,
-                    orders: currentOrders,
-                    accountingHash: setup.accountingHash,
-                    observedAt: releaseAt,
-                  }).brokerState,
-                  protectionIntentIds: [protectionIntentId],
-                  entryIntentIds: [setup.terminalEntryRecord.intent.intentId],
-                  entryFills: [setup.entryFill],
-                  entryInventoryDebit: { quantityAtoms: '0', costBasisMicros: '0' },
-                  protectionDisposals: {
-                    quantityAtoms: disposedQtyAtoms.toString(),
-                    costBasisMicros: disposedCostBasisMicros,
-                  },
-                  exitRequestedAt: releaseAt,
-                  profitExitRequested: false,
-                }),
-              ) as Extract<ReturnType<typeof decodeJevPortfolio> extends Result.Result<infer T, infer _E> ? T : never, { readonly purpose: JevPurpose.Manage }>,
-            ),
-        }),
-        Effect.provideService(DecisionConstruction, {
-          observe: constructObserveShadowDecision,
-          execution: constructExecutionDecision,
-        }),
-        Effect.provide(entryInferenceFixtureLayer),
-        withEmptyCandidateObservations,
-        provideJevTestServices,
-        Effect.provide(TestClock.layer()),
-      )
-    return {
-      setup,
-      releaseAt,
-      releaseMs,
-      releaseRef,
-      submitted,
-      boundClosures,
-      replans,
-      setBrokerMode: (next: 'pending' | 'exact' | 'no-admissible-cut' | 'transport') => {
-        brokerMode = next
-      },
-      setQuoteMode: (next: 'fresh' | 'stale') => {
-        quoteMode = next
-      },
-      setReleaseAvailable: (next: boolean) => {
-        releaseAvailable = next
-      },
-      cancelProtectionOrders: () => {
-        currentOrders = currentOrders.map((order) =>
-          order.intentId === protectionIntentId ? { ...order, status: OrderStatus.Canceled } : order,
-        )
-      },
-      getControllerState: () => controllerState,
-      setControllerState: (next: ExecutionControllerState) => {
-        controllerState = next
-      },
-      newDriver,
-      withServices,
-      provideEnv,
-    }
-  }
-
   test('mid-pass NO_ADMISSIBLE_CUT on active bound cycle keeps 1s retry instead of 30s backoff', async () => {
     const h = await makeBoundHarness({ initialBrokerMode: 'no-admissible-cut', initialProtectionRelease: false })
     const result = await Effect.runPromise(
@@ -2010,8 +1551,16 @@ describe('restart recovery, partial fills, and mid-pass NO_ADMISSIBLE_CUT', () =
               Result.getOrThrow(
                 completeExecutionControllerTick(
                   h.getControllerState(),
-                  { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: h.getControllerState().nextSequence },
-                  { completedAt: yield* currentUtcInstant, observation: wait.observation, outcome: toTickOutcome(wait) },
+                  {
+                    schemaVersion: 'bayn.execution-controller-tick.v1',
+                    epoch: 1,
+                    sequence: h.getControllerState().nextSequence,
+                  },
+                  {
+                    completedAt: yield* currentUtcInstant,
+                    observation: wait.observation,
+                    outcome: toTickOutcome(wait),
+                  },
                   sourceRevision,
                 ),
               ),
@@ -2038,8 +1587,16 @@ describe('restart recovery, partial fills, and mid-pass NO_ADMISSIBLE_CUT', () =
             Result.getOrThrow(
               completeExecutionControllerTick(
                 h.getControllerState(),
-                { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: h.getControllerState().nextSequence },
-                { completedAt: yield* currentUtcInstant, observation: releaseWait.observation, outcome: toTickOutcome(releaseWait) },
+                {
+                  schemaVersion: 'bayn.execution-controller-tick.v1',
+                  epoch: 1,
+                  sequence: h.getControllerState().nextSequence,
+                },
+                {
+                  completedAt: yield* currentUtcInstant,
+                  observation: releaseWait.observation,
+                  outcome: toTickOutcome(releaseWait),
+                },
                 sourceRevision,
               ),
             ),
@@ -2285,5 +1842,68 @@ describe('restart recovery, partial fills, and mid-pass NO_ADMISSIBLE_CUT', () =
     )
     expect(h.submitted).toHaveLength(1)
     expect(h.boundClosures).toHaveLength(1)
+  })
+})
+
+describe('sibling deadline safety (managedExitHoldDueAt)', () => {
+  const makePortfolio = (
+    fills: readonly { readonly symbol: string; readonly occurredAt: string }[],
+    symbolHoldingMinutes: Readonly<Record<string, number>>,
+    defaultHoldingMinutes = 30,
+  ) =>
+    ({
+      purpose: JevPurpose.Manage,
+      entryFills: fills,
+      exitPolicy: {
+        maximumHoldingMinutes: defaultHoldingMinutes,
+        plans: Object.fromEntries(
+          Object.entries(symbolHoldingMinutes).map(([symbol, maximumHoldingMinutes]) => [
+            symbol,
+            { levels: { maximumHoldingMinutes } },
+          ]),
+        ),
+      },
+    }) as unknown as Parameters<typeof managedExitHoldDueAt>[0]
+
+  test('ignores an earlier unrelated sibling fill when computing the target symbol hold deadline', () => {
+    const portfolio = makePortfolio(
+      [
+        { symbol: 'IWM', occurredAt: '2026-12-30T17:00:00.000Z' },
+        { symbol: 'MSFT', occurredAt: '2026-12-30T19:30:00.000Z' },
+      ],
+      { IWM: 15, MSFT: 30 },
+    )
+    expect(managedExitHoldDueAt(portfolio, ['MSFT'])).toBe('2026-12-30T20:00:00.000Z')
+  })
+
+  test('returns undefined when only an unrelated sibling fill exists so it cannot authorize an early close', () => {
+    const portfolio = makePortfolio([{ symbol: 'IWM', occurredAt: '2026-12-30T17:00:00.000Z' }], { IWM: 15, MSFT: 30 })
+    expect(managedExitHoldDueAt(portfolio, ['MSFT'])).toBeUndefined()
+  })
+
+  test('picks the earliest matching fill when multiple partial fills are unsorted', () => {
+    const portfolio = makePortfolio(
+      [
+        { symbol: 'MSFT', occurredAt: '2026-12-30T19:30:10.000Z' },
+        { symbol: 'IWM', occurredAt: '2026-12-30T17:00:00.000Z' },
+        { symbol: 'MSFT', occurredAt: '2026-12-30T19:30:02.000Z' },
+      ],
+      { MSFT: 30 },
+    )
+    expect(managedExitHoldDueAt(portfolio, ['MSFT'])).toBe('2026-12-30T20:00:02.000Z')
+  })
+
+  test('uses the latest deadline across multi-symbol targets and returns undefined if any target lacks a fill', () => {
+    const complete = makePortfolio(
+      [
+        { symbol: 'IWM', occurredAt: '2026-12-30T17:00:00.000Z' },
+        { symbol: 'MSFT', occurredAt: '2026-12-30T19:30:00.000Z' },
+      ],
+      { IWM: 15, MSFT: 30 },
+    )
+    expect(managedExitHoldDueAt(complete, ['IWM', 'MSFT'])).toBe('2026-12-30T20:00:00.000Z')
+
+    const missingTarget = makePortfolio([{ symbol: 'IWM', occurredAt: '2026-12-30T17:00:00.000Z' }], { IWM: 15 })
+    expect(managedExitHoldDueAt(missingTarget, ['IWM', 'MSFT'])).toBeUndefined()
   })
 })

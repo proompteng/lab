@@ -317,7 +317,11 @@ describe('execution controller decisions', () => {
         {
           completedAt,
           observation,
-          outcome: { ...completedResult.outcome, _tag: ExecutionControllerOutcome.Waiting, nextWakeAt: laterCandidateAt },
+          outcome: {
+            ...completedResult.outcome,
+            _tag: ExecutionControllerOutcome.Waiting,
+            nextWakeAt: laterCandidateAt,
+          },
         },
         sourceRevision,
       ),
@@ -333,7 +337,11 @@ describe('execution controller decisions', () => {
         {
           completedAt,
           observation,
-          outcome: { ...completedResult.outcome, _tag: ExecutionControllerOutcome.Waiting, nextWakeAt: laterCandidateAt },
+          outcome: {
+            ...completedResult.outcome,
+            _tag: ExecutionControllerOutcome.Waiting,
+            nextWakeAt: laterCandidateAt,
+          },
         },
         sourceRevision,
       ),
@@ -349,7 +357,11 @@ describe('execution controller decisions', () => {
         {
           completedAt,
           observation,
-          outcome: { ...completedResult.outcome, _tag: ExecutionControllerOutcome.Waiting, nextWakeAt: earlierCandidate },
+          outcome: {
+            ...completedResult.outcome,
+            _tag: ExecutionControllerOutcome.Waiting,
+            nextWakeAt: earlierCandidate,
+          },
         },
         sourceRevision,
       ),

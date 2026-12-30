@@ -11,15 +11,13 @@ import { legacyCycleClosureSchemaVersion } from '../../execution/legacy-wire'
 import { executionAuthorityDisposition } from '../../execution/mandate'
 import { MutationStoreError } from '../../execution/mutations/model'
 import { protectionReleaseCommitDeadlineAt } from '../../execution/protection-close-basis'
-import { jevMaximumHoldDueAt } from '../../jev/exit'
-import { JevPurpose } from '../../jev/portfolio'
 import type { Policy } from '../../risk'
 import { strategyTradingProtocol } from '../../strategy'
 import { isBrokerManagedAlphaTarget } from '../../strategy/runtime-decision'
 import { withObservedStage } from '../../telemetry'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../../time'
 import { executionCloseMarketDataDiagnostics } from '../decision-builder/contracts'
-import { prepareProtectionClosingExecutionCycleDecision } from '../decision-builder'
+import { managedExitHoldDueAt, prepareProtectionClosingExecutionCycleDecision } from '../decision-builder'
 import type {
   ExecutionCapability,
   ObserveAutonomousCycleInput,
@@ -180,22 +178,11 @@ export const executeProtectionReleaseClose = (
             const now = yield* currentUtcInstant
             if (failure.quotePending !== true || now >= cutoff) return undefined
             let nextWakeAt = cutoff
-            const portfolio = evidence.trigger.evidence.portfolio
-            if (portfolio.purpose === JevPurpose.Manage) {
-              const targetSymbol = evidence.protectionClose.symbol
-              const firstFill =
-                portfolio.entryFills.find((fill) => fill.symbol === targetSymbol) ?? portfolio.entryFills[0]
-              const managedPlan = portfolio.exitPolicy.plans[targetSymbol]
-              const holdDueAt =
-                firstFill === undefined
-                  ? undefined
-                  : jevMaximumHoldDueAt(
-                      firstFill.occurredAt,
-                      managedPlan?.levels.maximumHoldingMinutes ?? portfolio.exitPolicy.maximumHoldingMinutes,
-                    )
-              if (holdDueAt !== undefined && holdDueAt > now && holdDueAt < nextWakeAt) {
-                nextWakeAt = holdDueAt
-              }
+            const holdDueAt = managedExitHoldDueAt(evidence.trigger.evidence.portfolio, [
+              evidence.protectionClose.symbol,
+            ])
+            if (holdDueAt !== undefined && holdDueAt > now && holdDueAt < nextWakeAt) {
+              nextWakeAt = holdDueAt
             }
             yield* Effect.logInfo('Execution close awaits market data').pipe(
               Effect.annotateLogs({
