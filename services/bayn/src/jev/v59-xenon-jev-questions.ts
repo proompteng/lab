@@ -99,10 +99,10 @@ export {
 
 export { PeerContextSchema, type XenonPeerContext } from './xenon-peer-context'
 export {
-  DirectionalFlowSchema,
-  OrderFlowCoverageSchema,
+  SampledBucketCoverageSchema,
+  SampledDirectionalFlowSchema,
   XenonOrderFlowSummarySchema,
-  type XenonDirectionalFlow,
-  type XenonOrderFlowCoverage,
   type XenonOrderFlowSummary,
+  type XenonSampledBucketCoverage,
+  type XenonSampledDirectionalFlow,
 } from './xenon-order-flow'

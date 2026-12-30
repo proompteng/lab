@@ -3,10 +3,8 @@ import { Result, Schema } from 'effect'
 import { PositiveMicrosSchema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { JevContractError } from './contract'
 import {
-  HftOfiMissingDataBehavior,
   HftOfiQuoteBucketSchema,
   HftOfiTradeBucketSchema,
-  type HftOfiGatePolicy,
   type HftOfiQuoteBucket,
   type HftOfiTradeBucket,
 } from './hft-ofi-gate'
@@ -20,52 +18,30 @@ const BPS_SCALE = 10_000n
 const BUCKET_DURATION_NANOS = BigInt(XENON_ORDER_FLOW_BUCKET_DURATION_MS) * 1_000_000n
 const WINDOW_DURATION_NANOS = BigInt(XENON_ORDER_FLOW_LOOKBACK_BUCKETS) * BUCKET_DURATION_NANOS
 
-export const XENON_ORDER_FLOW_GATE_POLICY: HftOfiGatePolicy = Object.freeze({
-  schemaVersion: 'bayn.jev-hft-ofi-gate-policy.v1',
-  bucketDurationMs: XENON_ORDER_FLOW_BUCKET_DURATION_MS,
-  lookbackBuckets: XENON_ORDER_FLOW_LOOKBACK_BUCKETS,
-  minimumQuoteBuckets: 1,
-  maximumQuoteAgeMs: XENON_ORDER_FLOW_BUCKET_DURATION_MS * XENON_ORDER_FLOW_LOOKBACK_BUCKETS,
-  missingDataBehavior: HftOfiMissingDataBehavior.NeutralPassthrough,
-})
-
 export const XENON_ORDER_FLOW_THRESHOLDS = Object.freeze({
   quoteBalancedMaxAbsBps: 500n,
-  quoteStrongAtLeastBps: 2_500n,
   tradeBalancedMaxAbsBps: 1_000n,
-  tradeStrongAtLeastBps: 3_500n,
 })
 
-export const OrderFlowCoverageSchema = Schema.Literals([
-  'SAMPLED_MULTI_BUCKET',
-  'SAMPLED_SPARSE',
-  'QUOTES_ONLY',
-  'TRADES_ONLY',
-  'UNAVAILABLE',
-])
-export type XenonOrderFlowCoverage = typeof OrderFlowCoverageSchema.Type
+export const SampledBucketCoverageSchema = Schema.Literals(['MULTI_BUCKET', 'SINGLE_BUCKET', 'UNAVAILABLE'])
+export type XenonSampledBucketCoverage = typeof SampledBucketCoverageSchema.Type
 
-export const DirectionalFlowSchema = Schema.Literals([
-  'STRONG_FAVORABLE',
-  'FAVORABLE',
-  'BALANCED',
-  'ADVERSE',
-  'STRONG_ADVERSE',
-  'UNAVAILABLE',
-])
-export type XenonDirectionalFlow = typeof DirectionalFlowSchema.Type
+export const SampledDirectionalFlowSchema = Schema.Literals(['FAVORABLE', 'BALANCED', 'ADVERSE', 'UNAVAILABLE'])
+export type XenonSampledDirectionalFlow = typeof SampledDirectionalFlowSchema.Type
 
 export const XenonOrderFlowSummarySchema = Schema.Struct({
-  orderFlowCoverage: OrderFlowCoverageSchema,
-  quoteOrderFlow: DirectionalFlowSchema,
-  signedTradeFlow: DirectionalFlowSchema,
+  sampledQuoteFlowCoverage: SampledBucketCoverageSchema,
+  sampledTradeFlowCoverage: SampledBucketCoverageSchema,
+  sampledQuoteOrderFlow: SampledDirectionalFlowSchema,
+  sampledTradeTickFlow: SampledDirectionalFlowSchema,
 })
 export type XenonOrderFlowSummary = typeof XenonOrderFlowSummarySchema.Type
 
 export const UNAVAILABLE_ORDER_FLOW_SUMMARY: XenonOrderFlowSummary = Object.freeze({
-  orderFlowCoverage: 'UNAVAILABLE',
-  quoteOrderFlow: 'UNAVAILABLE',
-  signedTradeFlow: 'UNAVAILABLE',
+  sampledQuoteFlowCoverage: 'UNAVAILABLE',
+  sampledTradeFlowCoverage: 'UNAVAILABLE',
+  sampledQuoteOrderFlow: 'UNAVAILABLE',
+  sampledTradeTickFlow: 'UNAVAILABLE',
 })
 
 const NonZeroTradeBucketSchema = HftOfiTradeBucketSchema.check(
@@ -310,14 +286,14 @@ export const verifyCompleted5sOrderFlowEvidence = (
   return evidence
 }
 
+const classifyBucketCoverage = (count: number): XenonSampledBucketCoverage =>
+  count >= 2 ? 'MULTI_BUCKET' : count === 1 ? 'SINGLE_BUCKET' : 'UNAVAILABLE'
+
 const classifyDirectionalBps = (
   alignedBps: bigint,
   balancedMaxAbsBps: bigint,
-  strongAtLeastBps: bigint,
-): Exclude<XenonDirectionalFlow, 'UNAVAILABLE'> => {
-  if (alignedBps >= strongAtLeastBps) return 'STRONG_FAVORABLE'
+): Exclude<XenonSampledDirectionalFlow, 'UNAVAILABLE'> => {
   if (alignedBps > balancedMaxAbsBps) return 'FAVORABLE'
-  if (alignedBps <= -strongAtLeastBps) return 'STRONG_ADVERSE'
   if (alignedBps < -balancedMaxAbsBps) return 'ADVERSE'
   return 'BALANCED'
 }
@@ -330,20 +306,12 @@ export const classifyCompleted5sOrderFlow = (
   const { quoteBuckets, tradeBuckets } = evidence
   const quoteCount = quoteBuckets.length
   const tradeCount = tradeBuckets.length
-  const orderFlowCoverage: XenonOrderFlowCoverage =
-    quoteCount === 0 && tradeCount === 0
-      ? 'UNAVAILABLE'
-      : quoteCount > 0 && tradeCount === 0
-        ? 'QUOTES_ONLY'
-        : quoteCount === 0 && tradeCount > 0
-          ? 'TRADES_ONLY'
-          : quoteCount >= 2 && tradeCount >= 2
-            ? 'SAMPLED_MULTI_BUCKET'
-            : 'SAMPLED_SPARSE'
+  const sampledQuoteFlowCoverage = classifyBucketCoverage(quoteCount)
+  const sampledTradeFlowCoverage = classifyBucketCoverage(tradeCount)
 
   const sideSign = side === 'LONG' ? 1n : -1n
 
-  let quoteOrderFlow: XenonDirectionalFlow = 'UNAVAILABLE'
+  let sampledQuoteOrderFlow: XenonSampledDirectionalFlow = 'UNAVAILABLE'
   if (quoteCount > 0) {
     let ofiSum = 0n
     let displayedSizeSum = 0n
@@ -353,15 +321,14 @@ export const classifyCompleted5sOrderFlow = (
     }
     if (displayedSizeSum > 0n) {
       const alignedOfiNormalizedBps = (sideSign * ofiSum * BPS_SCALE) / displayedSizeSum
-      quoteOrderFlow = classifyDirectionalBps(
+      sampledQuoteOrderFlow = classifyDirectionalBps(
         alignedOfiNormalizedBps,
         XENON_ORDER_FLOW_THRESHOLDS.quoteBalancedMaxAbsBps,
-        XENON_ORDER_FLOW_THRESHOLDS.quoteStrongAtLeastBps,
       )
     }
   }
 
-  let signedTradeFlow: XenonDirectionalFlow = 'UNAVAILABLE'
+  let sampledTradeTickFlow: XenonSampledDirectionalFlow = 'UNAVAILABLE'
   if (tradeCount > 0) {
     let tradeImbSum = 0n
     let tradeVolumeSum = 0n
@@ -375,17 +342,17 @@ export const classifyCompleted5sOrderFlow = (
     }
     if (tradeVolumeSum > 0n && signedVolumeSum > 0n) {
       const alignedTradeAggressionBps = (sideSign * tradeImbSum * BPS_SCALE) / tradeVolumeSum
-      signedTradeFlow = classifyDirectionalBps(
+      sampledTradeTickFlow = classifyDirectionalBps(
         alignedTradeAggressionBps,
         XENON_ORDER_FLOW_THRESHOLDS.tradeBalancedMaxAbsBps,
-        XENON_ORDER_FLOW_THRESHOLDS.tradeStrongAtLeastBps,
       )
     }
   }
 
   return Object.freeze({
-    orderFlowCoverage,
-    quoteOrderFlow,
-    signedTradeFlow,
+    sampledQuoteFlowCoverage,
+    sampledTradeFlowCoverage,
+    sampledQuoteOrderFlow,
+    sampledTradeTickFlow,
   })
 }
