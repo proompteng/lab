@@ -26,7 +26,7 @@ const taSignalMaximumRecentRecordHashesPerPartition = 256
 
 const maximumTimestampMs = 253402300799999
 const maximumPartition = 2_147_483_647
-const maximumOffset = 9_223_372_036_854_775_807n
+const maximumOffsetText = '9223372036854775807'
 const offsetPattern = /^(?:0|[1-9][0-9]*)$/
 const nanosPerMillisecond = 1_000_000n
 const pt1sMaximumAgeNanos = BigInt(taSignalPt1sMaximumAgeMs) * nanosPerMillisecond
@@ -94,6 +94,11 @@ export interface DiscardedTaSignalConflict {
   readonly earliestAvailableAtMs: number
 }
 
+export interface PartitionTaSignalConflicts {
+  readonly recent: readonly TaSignalConflict[]
+  readonly discarded?: DiscardedTaSignalConflict
+}
+
 export interface RetainedTaSignalRecordHash {
   readonly offset: string
   readonly recordHash: string
@@ -103,27 +108,44 @@ export interface TaSignalsProjection {
   readonly topic?: string
   readonly symbols: ReadonlyMap<string, SymbolTaSignalWindows>
   readonly rejections: readonly TaSignalRejection[]
-  readonly conflictThroughSequence: number
-  readonly conflictsByPartition?: ReadonlyMap<string, readonly TaSignalConflict[]>
-  readonly discardedConflictsByPartition?: ReadonlyMap<string, DiscardedTaSignalConflict>
-  readonly recentRecordHashes?: ReadonlyMap<string, readonly RetainedTaSignalRecordHash[]>
+  readonly conflictsByPartition: ReadonlyMap<string, PartitionTaSignalConflicts>
+  readonly recentRecordHashes: ReadonlyMap<string, readonly RetainedTaSignalRecordHash[]>
 }
 
 export const emptyTaSignalsProjection = (topic?: string): TaSignalsProjection => ({
   ...(topic === undefined ? {} : { topic }),
   symbols: new Map(),
   rejections: [],
-  conflictThroughSequence: 0,
   conflictsByPartition: new Map(),
-  discardedConflictsByPartition: new Map(),
   recentRecordHashes: new Map(),
 })
 
+const isValidOffset = (offset: string): boolean =>
+  offsetPattern.test(offset) &&
+  (offset.length < maximumOffsetText.length ||
+    (offset.length === maximumOffsetText.length && offset <= maximumOffsetText))
+
+const compareCanonicalOffsets = (left: string, right: string): number => {
+  if (left === right) return 0
+  if (left.length !== right.length) return left.length - right.length
+  return left < right ? -1 : 1
+}
+
 const compareOffsets = (left: string, right: string): number => {
   if (left === right) return 0
-  const a = BigInt(left)
-  const b = BigInt(right)
-  return a < b ? -1 : a > b ? 1 : 0
+  if ((left.length > 1 && left.charCodeAt(0) === 48) || (right.length > 1 && right.charCodeAt(0) === 48)) {
+    const a = BigInt(left)
+    const b = BigInt(right)
+    return a < b ? -1 : a > b ? 1 : 0
+  }
+  return compareCanonicalOffsets(left, right)
+}
+
+const appendBounded = <T>(items: readonly T[], next: T, maxLength: number): readonly T[] => {
+  if (items.length < maxLength) return [...items, next]
+  const result = items.slice(items.length - maxLength + 1)
+  result.push(next)
+  return result
 }
 
 /** Symmetric total order independent of producer seq resets and arrival order. */
@@ -155,7 +177,7 @@ const rejectTaSignal = (
     reason,
     ...(conflict ? { conflict: true } : {}),
   }
-  const rejections = [...state.taSignals.rejections, rejection].slice(-taSignalMaximumRejections)
+  const rejections = appendBounded(state.taSignals.rejections, rejection, taSignalMaximumRejections)
   if (!conflict) {
     return {
       ...state,
@@ -166,39 +188,33 @@ const rejectTaSignal = (
     }
   }
   const key = `${record.topic}:${record.partition}`
-  const conflictsByPartition = new Map(state.taSignals.conflictsByPartition ?? [])
-  const priorPartitionConflicts = conflictsByPartition.get(key) ?? []
-  const nextPartitionConflicts = [
-    ...priorPartitionConflicts,
-    { availableAtMs, sequence: state.sequence, offset: record.offset },
-  ]
-  let conflictThroughSequence = state.taSignals.conflictThroughSequence
-  let discardedConflictsByPartition = state.taSignals.discardedConflictsByPartition
-  if (nextPartitionConflicts.length > taSignalMaximumRejections) {
-    const discarded = nextPartitionConflicts[0]
-    if (discarded !== undefined) {
-      const nextDiscarded = new Map(discardedConflictsByPartition ?? [])
-      const priorDiscarded = nextDiscarded.get(key)
-      nextDiscarded.set(key, {
-        sequence: Math.max(priorDiscarded?.sequence ?? 0, discarded.sequence),
-        earliestAvailableAtMs:
-          priorDiscarded === undefined
-            ? discarded.availableAtMs
-            : Math.min(priorDiscarded.earliestAvailableAtMs, discarded.availableAtMs),
-      })
-      discardedConflictsByPartition = nextDiscarded
-      conflictThroughSequence = Math.max(conflictThroughSequence, discarded.sequence)
-    }
+  const prior = state.taSignals.conflictsByPartition.get(key)
+  const nextConflict: TaSignalConflict = { availableAtMs, sequence: state.sequence, offset: record.offset }
+  let nextPartition: PartitionTaSignalConflicts
+  if (prior === undefined) {
+    nextPartition = { recent: [nextConflict] }
+  } else if (prior.recent.length < taSignalMaximumRejections) {
+    nextPartition = { ...prior, recent: [...prior.recent, nextConflict] }
+  } else {
+    const evicted = prior.recent[0]!
+    const discarded: DiscardedTaSignalConflict =
+      prior.discarded === undefined
+        ? { sequence: evicted.sequence, earliestAvailableAtMs: evicted.availableAtMs }
+        : {
+            sequence: Math.max(prior.discarded.sequence, evicted.sequence),
+            earliestAvailableAtMs: Math.min(prior.discarded.earliestAvailableAtMs, evicted.availableAtMs),
+          }
+    const recent = prior.recent.slice(1)
+    recent.push(nextConflict)
+    nextPartition = { recent, discarded }
   }
-  conflictsByPartition.set(key, nextPartitionConflicts.slice(-taSignalMaximumRejections))
+  const conflictsByPartition = new Map(state.taSignals.conflictsByPartition).set(key, nextPartition)
   return {
     ...state,
     taSignals: {
       ...state.taSignals,
       rejections,
-      conflictThroughSequence,
       conflictsByPartition,
-      ...(discardedConflictsByPartition === undefined ? {} : { discardedConflictsByPartition }),
     },
   }
 }
@@ -220,43 +236,72 @@ const findRetainedTaSignal = (
   return undefined
 }
 
+const findWindowCutIndex = (existing: readonly ObservedTaSignal[], maxWindows: number): number => {
+  if (maxWindows <= 0) return 0
+  let distinctWindows = 0
+  let previousWindowEnd: bigint | undefined
+  for (let i = 0; i < existing.length; i++) {
+    const windowEnd = existing[i]!.windowEndNanos
+    if (windowEnd !== previousWindowEnd) {
+      distinctWindows += 1
+      if (distinctWindows === maxWindows) return i
+      previousWindowEnd = windowEnd
+    }
+  }
+  return existing.length
+}
+
 const retainWindowRevision = (
   existing: readonly ObservedTaSignal[],
   incoming: ObservedTaSignal,
   maxWindows: number,
 ): readonly ObservedTaSignal[] => {
-  if (
-    existing.some(
-      (entry) => entry.windowEndNanos === incoming.windowEndNanos && entry.recordHash === incoming.recordHash,
-    )
-  )
-    return existing
-  const groups = new Map<bigint, ObservedTaSignal[]>()
-  let oldestEnd: bigint | undefined
-  for (const entry of existing) {
-    let group = groups.get(entry.windowEndNanos)
-    if (group === undefined) {
-      group = []
-      groups.set(entry.windowEndNanos, group)
-      if (oldestEnd === undefined || entry.windowEndNanos < oldestEnd) oldestEnd = entry.windowEndNanos
-    }
-    group.push(entry)
+  if (existing.length === 0) return [incoming]
+  if (incoming.windowEndNanos > existing[0]!.windowEndNanos) {
+    const cutIndex = existing.length < maxWindows ? existing.length : findWindowCutIndex(existing, maxWindows)
+    return [incoming, ...existing.slice(0, cutIndex)]
   }
-  const existingGroup = groups.get(incoming.windowEndNanos)
-  if (
-    existingGroup === undefined &&
-    groups.size >= maxWindows &&
-    oldestEnd !== undefined &&
-    incoming.windowEndNanos < oldestEnd
-  )
-    return existing
-  const updatedGroup = existingGroup === undefined ? [incoming] : [...existingGroup, incoming]
-  updatedGroup.sort((left, right) => compareTaSignalRevisions(right, left))
-  groups.set(incoming.windowEndNanos, updatedGroup.slice(0, taSignalMaximumRetainedRevisionsPerWindow))
-  return [...groups.entries()]
-    .toSorted(([leftEnd], [rightEnd]) => (leftEnd > rightEnd ? -1 : leftEnd < rightEnd ? 1 : 0))
-    .slice(0, maxWindows)
-    .flatMap(([, entries]) => entries)
+  let low = 0
+  let high = existing.length
+  while (low < high) {
+    const mid = (low + high) >>> 1
+    if (existing[mid]!.windowEndNanos > incoming.windowEndNanos) low = mid + 1
+    else high = mid
+  }
+  if (low < existing.length && existing[low]!.windowEndNanos === incoming.windowEndNanos) {
+    let groupEnd = low + 1
+    while (groupEnd < existing.length && existing[groupEnd]!.windowEndNanos === incoming.windowEndNanos) {
+      groupEnd += 1
+    }
+    for (let i = low; i < groupEnd; i++) {
+      if (existing[i]!.recordHash === incoming.recordHash) return existing
+    }
+    const groupLen = groupEnd - low
+    if (
+      groupLen >= taSignalMaximumRetainedRevisionsPerWindow &&
+      compareTaSignalRevisions(incoming, existing[groupEnd - 1]!) <= 0
+    ) {
+      return existing
+    }
+    let insertAt = low
+    while (insertAt < groupEnd && compareTaSignalRevisions(incoming, existing[insertAt]!) <= 0) {
+      insertAt += 1
+    }
+    const next = existing.slice()
+    if (groupLen >= taSignalMaximumRetainedRevisionsPerWindow) next.splice(groupEnd - 1, 1)
+    next.splice(insertAt, 0, incoming)
+    return next
+  }
+  if (low === existing.length) {
+    if (existing.length >= maxWindows && findWindowCutIndex(existing, maxWindows) < existing.length) {
+      return existing
+    }
+    return [...existing, incoming]
+  }
+  const cutIndex = existing.length < maxWindows ? existing.length : findWindowCutIndex(existing, maxWindows)
+  const next = existing.slice(0, cutIndex)
+  next.splice(low, 0, incoming)
+  return next
 }
 
 /** Optional TA signals are isolated from primary IEX projection rejections and pricing state. */
@@ -273,8 +318,7 @@ export const incorporateTaSignalRecord = (
     !Number.isSafeInteger(record.partition) ||
     record.partition < 0 ||
     record.partition > maximumPartition ||
-    !offsetPattern.test(record.offset) ||
-    BigInt(record.offset) > maximumOffset ||
+    !isValidOffset(record.offset) ||
     (record.timestampMs !== undefined &&
       (!Number.isSafeInteger(record.timestampMs) ||
         record.timestampMs < 0 ||
@@ -289,26 +333,27 @@ export const incorporateTaSignalRecord = (
   const key = `${record.topic}:${record.partition}`
   const recordHash = sha256(record.value)
   const priorOffset = previous.offsets.get(key)
-  if (priorOffset !== undefined && BigInt(record.offset) <= BigInt(priorOffset)) {
-    const retained = findRetainedTaSignal(previous.taSignals, record.topic, record.partition, record.offset)
-    const recent = previous.taSignals.recentRecordHashes?.get(key)
-    const priorHash = retained?.recordHash ?? recent?.find((entry) => entry.offset === record.offset)?.recordHash
+  if (priorOffset !== undefined && compareCanonicalOffsets(record.offset, priorOffset) <= 0) {
+    const recent = previous.taSignals.recentRecordHashes.get(key)
+    const recentHash = recent?.find((entry) => entry.offset === record.offset)?.recordHash
+    const priorHash =
+      recentHash ?? findRetainedTaSignal(previous.taSignals, record.topic, record.partition, record.offset)?.recordHash
     if (priorHash !== undefined) {
       return priorHash !== recordHash
         ? rejectTaSignal(previous, record, availableAtMs, 'conflicting-immutable-ta-signal-record', true)
         : previous
     }
-    if (recent !== undefined && recent.length > 0 && BigInt(record.offset) >= BigInt(recent[0]!.offset)) {
+    if (recent !== undefined && recent.length > 0 && compareCanonicalOffsets(record.offset, recent[0]!.offset) >= 0) {
       return rejectTaSignal(previous, record, availableAtMs, 'conflicting-immutable-ta-signal-record', true)
     }
     return previous
   }
   const sequence = previous.sequence + 1
-  const recentRecordHashes = new Map(previous.taSignals.recentRecordHashes ?? [])
+  const recentRecordHashes = new Map(previous.taSignals.recentRecordHashes)
   const priorRecent = recentRecordHashes.get(key) ?? []
   recentRecordHashes.set(
     key,
-    [...priorRecent, { offset: record.offset, recordHash }].slice(-taSignalMaximumRecentRecordHashesPerPartition),
+    appendBounded(priorRecent, { offset: record.offset, recordHash }, taSignalMaximumRecentRecordHashesPerPartition),
   )
   const state: StreamingProjection = {
     ...previous,
@@ -387,37 +432,24 @@ export const selectTaSignals = (
   const observedAtMs = Date.parse(query.observedAt)
   const observedAtNanos = intradayInstantNanos(query.observedAt)
   const rangeEndNanos = intradayInstantNanos(query.rangeEndAt)
+  const hasAnyConflicts = state.conflictsByPartition.size > 0
   const hasPartitionConflict = (entry: ObservedTaSignal): boolean => {
-    const key = `${entry.topic}:${entry.partition}`
-    if (state.conflictsByPartition !== undefined || state.discardedConflictsByPartition !== undefined) {
-      const discarded = state.discardedConflictsByPartition?.get(key)
-      if (
-        discarded !== undefined &&
-        discarded.earliestAvailableAtMs <= observedAtMs &&
-        entry.sequence <= discarded.sequence
-      ) {
-        return true
-      }
-      const conflicts = state.conflictsByPartition?.get(key)
-      if (
-        conflicts !== undefined &&
-        conflicts.some((conflict) => conflict.availableAtMs <= observedAtMs && conflict.sequence >= entry.sequence)
-      ) {
-        return true
-      }
-      return false
+    if (!hasAnyConflicts) return false
+    const conflicts = state.conflictsByPartition.get(`${entry.topic}:${entry.partition}`)
+    if (conflicts === undefined) return false
+    if (
+      conflicts.discarded !== undefined &&
+      conflicts.discarded.earliestAvailableAtMs <= observedAtMs &&
+      entry.sequence <= conflicts.discarded.sequence
+    ) {
+      return true
     }
-    return (
-      entry.sequence <= state.conflictThroughSequence ||
-      state.rejections.some(
-        (rejection) =>
-          rejection.conflict === true &&
-          rejection.topic === entry.topic &&
-          rejection.partition === entry.partition &&
-          rejection.availableAtMs <= observedAtMs &&
-          rejection.sequence >= entry.sequence,
-      )
-    )
+    for (let i = conflicts.recent.length - 1; i >= 0; i--) {
+      const conflict = conflicts.recent[i]!
+      if (conflict.sequence < entry.sequence) break
+      if (conflict.availableAtMs <= observedAtMs) return true
+    }
+    return false
   }
   const eligible = (entry: ObservedTaSignal): boolean =>
     entry.availableAtMs <= observedAtMs &&

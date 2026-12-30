@@ -15,12 +15,14 @@ import { reproduceSimulatedSnapshot, reproduceStrategySnapshot, reproduceStreami
 import { constructSimulatedSnapshot, constructStreamingSnapshot } from './snapshot'
 import { taSignalAvroSchema, taSignalSchemaId, taSignalsTopic, taSignalWireMagicByte } from './ta-signal'
 import {
+  compareTaSignalRevisions,
   emptyTaSignalsProjection,
   selectTaSignals,
   taSignalMaximumRetainedPt1mWindows,
   taSignalMaximumRetainedPt1sWindows,
   taSignalMaximumRetainedRevisionsPerWindow,
   taSignalsSnapshotEvidence,
+  type ObservedTaSignal,
 } from './ta-signals-projection'
 import { emptyWebullProjection } from './webull-projection'
 
@@ -1242,4 +1244,341 @@ test('replay binds restarted bootstrap startOffset, receipt clocks, partial symb
   expect(Result.getOrThrow(reproduceSimulatedSnapshot(simEmptySnapshot.manifest, simEmptyRows)).manifest).toEqual(
     simEmptySnapshot.manifest,
   )
+})
+
+test('preserves symbols map and window array references when incoming packet makes no retained change', () => {
+  let state = initial()
+  for (let rev = 0; rev < taSignalMaximumRetainedRevisionsPerWindow; rev++) {
+    state = incorporateMarketRecord(
+      state,
+      makeRecord(String(rev), {
+        symbol: 'AAPL',
+        size: 'PT1M',
+        windowEndMs: rangeEndMs,
+        seq: BigInt(rev + 1),
+        ingestTs: new Date(rangeEndMs + 200 + rev).toISOString(),
+        ema12: 100 + rev,
+      }),
+      universe,
+      rangeEndMs + 300 + rev,
+    )
+  }
+  const beforeOldRev = state
+  const oldRev = incorporateMarketRecord(
+    beforeOldRev,
+    makeRecord('10', {
+      symbol: 'AAPL',
+      size: 'PT1M',
+      windowEndMs: rangeEndMs,
+      seq: 10n,
+      ingestTs: new Date(rangeEndMs + 100).toISOString(),
+      ema12: 99,
+    }),
+    universe,
+    rangeEndMs + 500,
+  )
+  expect(oldRev.sequence).toBe(beforeOldRev.sequence + 1)
+  expect(oldRev.offsets.get(`${taSignalsTopic}:0`)).toBe('10')
+  expect(oldRev.taSignals.symbols).toBe(beforeOldRev.taSignals.symbols)
+  expect(oldRev.taSignals.symbols.get('AAPL')?.pt1m).toBe(beforeOldRev.taSignals.symbols.get('AAPL')?.pt1m)
+  expect(selectTaSignals(oldRev.taSignals, fixture.query, ['AAPL'])[0]?.value.ema?.ema12).toBe(103)
+
+  // Fill PT1S to window cap and verify an older-than-cap PT1S window preserves references.
+  for (let i = 0; i < taSignalMaximumRetainedPt1sWindows; i++) {
+    const windowEndMs = observedAtMs - (taSignalMaximumRetainedPt1sWindows - i) * 1_000
+    state = incorporateMarketRecord(
+      state,
+      makeRecord(String(20 + i), {
+        symbol: 'AAPL',
+        size: 'PT1S',
+        windowEndMs,
+        seq: BigInt(20 + i),
+      }),
+      universe,
+      windowEndMs + 500,
+    )
+  }
+  const beforeOldWindow = state
+  const oldWindow = incorporateMarketRecord(
+    beforeOldWindow,
+    makeRecord('200', {
+      symbol: 'AAPL',
+      size: 'PT1S',
+      windowEndMs: observedAtMs - (taSignalMaximumRetainedPt1sWindows + 5) * 1_000,
+      seq: 200n,
+    }),
+    universe,
+    observedAtMs,
+  )
+  expect(oldWindow.sequence).toBe(beforeOldWindow.sequence + 1)
+  expect(oldWindow.offsets.get(`${taSignalsTopic}:0`)).toBe('200')
+  expect(oldWindow.taSignals.symbols).toBe(beforeOldWindow.taSignals.symbols)
+  expect(oldWindow.taSignals.symbols.get('AAPL')?.pt1s).toHaveLength(taSignalMaximumRetainedPt1sWindows)
+
+  // Exact byte duplicate on a new offset preserves symbols map and window array references.
+  const duplicateInput: TaSignalInput = {
+    symbol: 'AAPL',
+    size: 'PT1S',
+    windowEndMs: observedAtMs - 1_000,
+    seq: 999n,
+    ingestTs: new Date(observedAtMs - 800).toISOString(),
+  }
+  const withDupSeed = incorporateMarketRecord(
+    oldWindow,
+    makeRecord('201', duplicateInput),
+    universe,
+    observedAtMs - 500,
+  )
+  const withDup = incorporateMarketRecord(withDupSeed, makeRecord('202', duplicateInput), universe, observedAtMs - 400)
+  expect(withDup.sequence).toBe(withDupSeed.sequence + 1)
+  expect(withDup.taSignals.symbols).toBe(withDupSeed.taSignals.symbols)
+  expect(withDup.taSignals.symbols.get('AAPL')?.pt1s).toBe(withDupSeed.taSignals.symbols.get('AAPL')?.pt1s)
+})
+
+test('uses a single partition-aware conflict model without vestigial conflictThroughSequence or cross-partition overflow leakage', () => {
+  const empty = emptyTaSignalsProjection(taSignalsTopic)
+  expect(empty.conflictsByPartition).toBeInstanceOf(Map)
+  expect(empty.recentRecordHashes).toBeInstanceOf(Map)
+  expect('conflictThroughSequence' in empty).toBe(false)
+  expect('discardedConflictsByPartition' in empty).toBe(false)
+
+  let state = incorporateMarketRecord(
+    initial(),
+    makeRecord('0', { symbol: 'AAPL', size: 'PT1M', windowEndMs: rangeEndMs, ema12: 101 }, { partition: 0 }),
+    universe,
+    rangeEndMs + 500,
+  )
+  // Clean record on partition 1 whose sequence is LOWER than partition 0's discarded conflict sequence.
+  state = incorporateMarketRecord(
+    state,
+    makeRecord('0', { symbol: 'AMZN', size: 'PT1M', windowEndMs: rangeEndMs, ema12: 205 }, { partition: 1 }),
+    universe,
+    rangeEndMs + 600,
+  )
+  // Overflow >256 conflicts on partition 0.
+  for (let i = 0; i < 270; i++) {
+    state = incorporateMarketRecord(
+      state,
+      makeRecord('0', { symbol: 'AAPL', size: 'PT1M', windowEndMs: rangeEndMs, ema12: 200 + i }, { partition: 0 }),
+      universe,
+      rangeEndMs + 1_500 + i,
+    )
+  }
+
+  expect(
+    selectTaSignals(state.taSignals, { ...fixture.query, observedAt: new Date(rangeEndMs + 1_499).toISOString() }, [
+      'AAPL',
+      'AMZN',
+    ]).map((entry) => entry.value.symbol),
+  ).toEqual(['AAPL', 'AMZN'])
+  expect(
+    selectTaSignals(state.taSignals, { ...fixture.query, observedAt: new Date(rangeEndMs + 2_000).toISOString() }, [
+      'AAPL',
+      'AMZN',
+    ]).map((entry) => entry.value.symbol),
+  ).toEqual(['AMZN'])
+})
+
+test('maintains descending window and revision order across out-of-order inserts, evictions, and replay cuts', () => {
+  const m = (minutesAgo: number) => rangeEndMs - minutesAgo * 60_000
+  const assertOrdered = (entries: readonly ObservedTaSignal[]) => {
+    for (let i = 1; i < entries.length; i++) {
+      const prev = entries[i - 1]!
+      const curr = entries[i]!
+      expect(prev.windowEndNanos >= curr.windowEndNanos).toBe(true)
+      if (prev.windowEndNanos === curr.windowEndNanos) {
+        expect(compareTaSignalRevisions(prev, curr)).toBeGreaterThan(0)
+      }
+    }
+  }
+
+  let state = fixture.cut.projection
+  const steps: readonly { offset: string; windowEndMs: number; ingestDelta: number; ema12: number; avail: number }[] = [
+    // Multiple revisions on oldest window (m(4)).
+    { offset: '0', windowEndMs: m(4), ingestDelta: 200, ema12: 100, avail: m(4) + 300 },
+    { offset: '1', windowEndMs: m(4), ingestDelta: 201, ema12: 101, avail: m(4) + 301 },
+    // Insert newer windows out of order: m(0), m(2), m(3) -> 4 distinct windows [m(0), m(2), m(3), m(4)].
+    { offset: '2', windowEndMs: m(0), ingestDelta: 200, ema12: 110, avail: m(0) + 300 },
+    { offset: '3', windowEndMs: m(2), ingestDelta: 200, ema12: 120, avail: m(2) + 300 },
+    { offset: '4', windowEndMs: m(3), ingestDelta: 200, ema12: 130, avail: m(3) + 300 },
+    // Insert m(1) between m(0) and m(2) -> evicts ALL revisions of m(4).
+    { offset: '5', windowEndMs: m(1), ingestDelta: 200, ema12: 140, avail: m(1) + 300 },
+    // Older-than-cap m(5) is dropped.
+    { offset: '6', windowEndMs: m(5), ingestDelta: 200, ema12: 150, avail: m(0) + 400 },
+    // Fill middle window m(2) to 4 revisions then push a 5th newer revision that replaces the oldest of m(2).
+    { offset: '7', windowEndMs: m(2), ingestDelta: 201, ema12: 121, avail: m(2) + 301 },
+    { offset: '8', windowEndMs: m(2), ingestDelta: 202, ema12: 122, avail: m(2) + 302 },
+    { offset: '9', windowEndMs: m(2), ingestDelta: 203, ema12: 123, avail: m(2) + 303 },
+    { offset: '10', windowEndMs: m(2), ingestDelta: 204, ema12: 124, avail: m(2) + 304 },
+    // Late correction on m(0) with later ingestTs.
+    { offset: '11', windowEndMs: m(0), ingestDelta: 500, ema12: 119, avail: m(0) + 800 },
+  ]
+  for (const step of steps) {
+    state = incorporateMarketRecord(
+      state,
+      makeRecord(step.offset, {
+        symbol: 'AAPL',
+        size: 'PT1M',
+        windowEndMs: step.windowEndMs,
+        seq: BigInt(Number(step.offset) + 1),
+        ingestTs: new Date(step.windowEndMs + step.ingestDelta).toISOString(),
+        ema12: step.ema12,
+      }),
+      universe,
+      step.avail,
+    )
+    const pt1m = state.taSignals.symbols.get('AAPL')?.pt1m ?? []
+    assertOrdered(pt1m)
+  }
+
+  const pt1m = state.taSignals.symbols.get('AAPL')?.pt1m ?? []
+  const distinctWindows = [...new Set(pt1m.map((entry) => entry.windowEndMs))]
+  expect(distinctWindows).toEqual([m(0), m(1), m(2), m(3)])
+  expect(pt1m.filter((entry) => entry.windowEndMs === m(4))).toHaveLength(0)
+  expect(pt1m.filter((entry) => entry.windowEndMs === m(5))).toHaveLength(0)
+  const m2Revs = pt1m.filter((entry) => entry.windowEndMs === m(2))
+  expect(m2Revs).toHaveLength(taSignalMaximumRetainedRevisionsPerWindow)
+  expect(m2Revs.map((entry) => entry.value.ema?.ema12)).toEqual([124, 123, 122, 121])
+
+  // Earlier observedAt cut selects original m(0) revision; later cut selects late correction.
+  expect(
+    selectTaSignals(state.taSignals, { ...fixture.query, observedAt: new Date(m(0) + 500).toISOString() }, ['AAPL'])[0]
+      ?.value.ema?.ema12,
+  ).toBe(110)
+  expect(selectTaSignals(state.taSignals, fixture.query, ['AAPL'])[0]?.value.ema?.ema12).toBe(119)
+
+  // Replay round-trip on normal cut and post-startup restarted cut (positions > bootstrap.endOffset).
+  const normalSnapshot = Result.getOrThrow(constructStreamingSnapshot(makeCut(fixture.cut, state), fixture.query))
+  const normalRows = Result.getOrThrow(persistIntradayRecordRows(normalSnapshot))
+  expect(Result.getOrThrow(reproduceStreamingSnapshot(normalSnapshot.manifest, normalRows)).manifest).toEqual(
+    normalSnapshot.manifest,
+  )
+  expect(Result.getOrThrow(reproduceStrategySnapshot(normalSnapshot.manifest, normalRows)).manifest).toEqual(
+    normalSnapshot.manifest,
+  )
+
+  const restartedCut = makeCut(fixture.cut, state, [{ topic: taSignalsTopic, partition: 0, endOffset: '0' }])
+  const restartedSnapshot = Result.getOrThrow(
+    constructStreamingSnapshot(
+      {
+        ...restartedCut,
+        positions: normalSnapshot.manifest.streaming.positions,
+        bootstrap: {
+          ...restartedCut.bootstrap,
+          partitions: restartedCut.bootstrap.partitions.map((partition) =>
+            partition.topic === taSignalsTopic && partition.partition === 0
+              ? { ...partition, logStartOffset: '0', startOffset: '0', endOffset: '0' }
+              : partition,
+          ),
+        },
+      },
+      fixture.query,
+    ),
+  )
+  const restartedRows = Result.getOrThrow(persistIntradayRecordRows(restartedSnapshot))
+  expect(Result.getOrThrow(reproduceStreamingSnapshot(restartedSnapshot.manifest, restartedRows)).manifest).toEqual(
+    restartedSnapshot.manifest,
+  )
+})
+
+test('matches an unbounded reference oracle across multi-symbol mixed-revision replay cuts', () => {
+  const symbols = ['AAPL', 'AMZN', 'MSFT'] as const
+  let state = initial()
+  const allAccepted: ObservedTaSignal[] = []
+  let offset = 0
+  const seenBytes = new Set<string>()
+  const baseMs = observedAtMs - 90_000
+
+  for (let sec = 0; sec < 110; sec++) {
+    for (let sIdx = 0; sIdx < symbols.length; sIdx++) {
+      const symbol = symbols[sIdx]!
+      const partition = sIdx % 2
+      const windowEndMs = baseMs + sec * 1_000
+      const avail = windowEndMs + 250
+      const payload = encodeTaSignalBase64({
+        symbol,
+        size: 'PT1S',
+        windowEndMs,
+        seq: BigInt(sec + 1),
+        ingestTs: new Date(windowEndMs + 150).toISOString(),
+        ema12: 100 + sec + sIdx * 0.1,
+      })
+      const rec = makeRecord(String(offset++), {}, { partition, timestampMs: windowEndMs, value: payload })
+      const prevSeq = state.sequence
+      state = incorporateMarketRecord(state, rec, universe, avail)
+      if (!seenBytes.has(payload)) {
+        seenBytes.add(payload)
+        const inserted = state.taSignals.symbols.get(symbol)?.pt1s.find((e) => e.sequence === prevSeq + 1)
+        if (inserted !== undefined) allAccepted.push(inserted)
+      }
+      // Inject occasional late revisions and older-window repeats.
+      if (sec >= 5 && sec % 7 === 0) {
+        const revEndMs = windowEndMs - (sec % 2 === 0 ? 1_000 : 3_000)
+        const revPayload = encodeTaSignalBase64({
+          symbol,
+          size: 'PT1S',
+          windowEndMs: revEndMs,
+          seq: BigInt(1 + (sec % 3)),
+          ingestTs: new Date(revEndMs + 200 + (sec % 5) * 10).toISOString(),
+          ema12: 200 + sec + sIdx * 0.2,
+        })
+        const revRec = makeRecord(String(offset++), {}, { partition, timestampMs: revEndMs, value: revPayload })
+        const revPrevSeq = state.sequence
+        state = incorporateMarketRecord(state, revRec, universe, avail + 50)
+        if (!seenBytes.has(revPayload)) {
+          seenBytes.add(revPayload)
+          const inserted = state.taSignals.symbols.get(symbol)?.pt1s.find((e) => e.sequence === revPrevSeq + 1)
+          if (inserted !== undefined) allAccepted.push(inserted)
+        }
+      }
+    }
+  }
+
+  // Exact byte duplicate and out-of-universe symbol should not diverge from oracle.
+  const latestPayload = allAccepted.at(-1)!.rawValue
+  state = incorporateMarketRecord(
+    state,
+    makeRecord(String(offset++), {}, { partition: 0, value: latestPayload }),
+    universe,
+    observedAtMs,
+  )
+  state = incorporateMarketRecord(
+    state,
+    makeRecord(String(offset++), { symbol: 'ZZZZ', size: 'PT1S', windowEndMs: observedAtMs - 1_000 }),
+    universe,
+    observedAtMs,
+  )
+
+  // Compare selectTaSignals against independent brute-force scan over allAccepted at multiple cuts.
+  const oracleSelect = (cutObservedAtMs: number): string[] => {
+    const picked: ObservedTaSignal[] = []
+    for (const symbol of symbols) {
+      let best: ObservedTaSignal | undefined
+      for (const entry of allAccepted) {
+        if (entry.value.symbol !== symbol || entry.windowSize !== 'PT1S') continue
+        if (entry.availableAtMs > cutObservedAtMs) continue
+        if (entry.ingestNanos > BigInt(cutObservedAtMs) * 1_000_000n) continue
+        if (entry.windowEndMs > cutObservedAtMs || cutObservedAtMs - entry.windowEndMs > 30_000) continue
+        if (
+          best === undefined ||
+          entry.windowEndNanos > best.windowEndNanos ||
+          (entry.windowEndNanos === best.windowEndNanos && compareTaSignalRevisions(entry, best) > 0)
+        ) {
+          best = entry
+        }
+      }
+      if (best !== undefined) picked.push(best)
+    }
+    return picked.toSorted((a, b) => a.sequence - b.sequence).map((e) => `${e.value.symbol}:${e.partition}:${e.offset}`)
+  }
+
+  for (const cutDeltaMs of [0, -10_000, -25_000]) {
+    const cutMs = observedAtMs + cutDeltaMs
+    const actual = selectTaSignals(
+      state.taSignals,
+      { ...fixture.query, observedAt: new Date(cutMs).toISOString() },
+      symbols,
+    ).map((e) => `${e.value.symbol}:${e.partition}:${e.offset}`)
+    expect(actual).toEqual(oracleSelect(cutMs))
+  }
 })
