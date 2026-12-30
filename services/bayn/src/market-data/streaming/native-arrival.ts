@@ -130,9 +130,9 @@ export interface NativeArrivalChunkBounds {
 const maxChunkUncompressedBytes = 4 * 1024 * 1024
 const minGzipChunkSize = 64 * 1024
 
-// Compress regular 256 KiB batches more densely. Oversized records need the fast path to
-// drain the bounded staging queue during a burst.
-const gzipLevel = (bytes: number) => (bytes <= 512 * 1024 ? 5 : 1)
+// Compress batches up to 1 MiB at level 6 to cut compressed queue, WAL, and TOAST footprint.
+// Larger outlier records (> 1 MiB) keep the level-1 fast path to drain staging during bursts.
+const gzipLevel = (bytes: number) => (bytes <= 1024 * 1024 ? 6 : 1)
 
 // Node's default 16 KiB zlib chunkSize splits a single 256 KiB chunk into 3-12 sequential libuv
 // round-trips through the main event loop; sizing chunkSize to the chunk completes compression

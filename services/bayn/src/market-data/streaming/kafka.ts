@@ -1112,6 +1112,16 @@ export const makeKafkaMarketProjection = (
                     disposition,
                     assignmentInvalidated: false,
                   })
+                  if (!isEpochReady() && !captureFrozen && capture.paceBootstrap !== undefined) {
+                    const nowMs = clock.currentTimeMillisUnsafe()
+                    const bootstrapReserveMs = Math.min(30_000, Math.floor(config.bootstrapTimeoutMs / 4))
+                    const untilLimitMs =
+                      cycleCaptureUntilMs === undefined ? Number.POSITIVE_INFINITY : cycleCaptureUntilMs - nowMs
+                    const maxWaitMs = Math.min(deadlineAtMs - nowMs - bootstrapReserveMs, untilLimitMs)
+                    if (maxWaitMs > 0) {
+                      yield* capture.paceBootstrap({ maxWaitMs })
+                    }
+                  }
                 }
               }
               if (scheduleWindows !== undefined && !cycleHandle.rotationSignaled) {

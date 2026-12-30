@@ -258,7 +258,10 @@ test('property: pricing preserves only the fresh completed trade range across re
         if (close === undefined || age > 30_000) {
           expect(range).toBeUndefined()
         } else {
+          const bucketStartMs = Date.parse(query.rangeEndAt) + start
           expect(range).toEqual({
+            bucketStartAt: new Date(bucketStartMs).toISOString(),
+            bucketEndAt: new Date(bucketStartMs + 5_000).toISOString(),
             highPriceMicros: String(Math.max(...cents) * 10_000),
             lowPriceMicros: String(Math.min(...cents) * 10_000),
             closePriceMicros: String(close * 10_000),
