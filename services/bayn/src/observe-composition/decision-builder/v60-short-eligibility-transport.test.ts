@@ -945,12 +945,13 @@ const verifyShortSubmitGuard = (
       maxDailyTradedNotionalMicros: policy.maxDailyTradedNotionalMicros,
       dayStartEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
       peakEquityMicros: overrides?.peakEquityMicrosOverride ?? PAPER_ACCOUNT_EQUITY_MICROS,
+      maxDrawdownMicros: policy.maxDrawdownMicros,
+      // The account peak can predate this session. Use the committed leg's bid, as the runtime does.
       sessionDrawdown: {
         highWaterEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
-        maxDrawdownBpsFloor: 0,
         priorDenial: false,
+        maxDrawdownBpsFloor: 0,
       },
-      maxDrawdownMicros: policy.maxDrawdownMicros,
       committedShortBidMicros: BigInt(risk.facts!.state.referencePriceMicros),
       ...tripleRiskContext,
     },
