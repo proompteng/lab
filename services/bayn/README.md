@@ -179,7 +179,7 @@ Run `bun services/bayn/tools/research/execution/rolling-markouts.ts /private/tap
 price move after each rolling proposal. Keep the input and output private. The [test fixture](tools/research/execution/rolling-markouts.test.ts)
 shows the JSON shape. Use integer microdollars, whole shares and UTC timestamps with up to nine fractional digits.
 
-- Choose one `feed` (`iex` or `sip`), a per-proposal `capMicros` (null uses the target), `delayMs` from
+- Choose the decision `feed` (`iex` or `sip`), a per-proposal `capMicros` (null uses the target), `delayMs` from
   the signal bar close to entry, `holdMs` from entry to exit and `maxAgeMs` for both price samples.
 - Supply ordered `sessions` with regular `openAt`, `closeAt` and `windows`. Include one slot per rolling
   checkpoint in order, including on early closes. Use null for no signal, `"MISSING"` for absent evidence
@@ -188,6 +188,11 @@ shows the JSON shape. Use integer microdollars, whole shares and UTC timestamps 
   `minute` from the open, `observedAt`, `symbol`, `side`, `originCloseMicros`, `targetMicros` and the
   same symbol's `quotes`. Include withdrawals and the most recent book available at each cut. Each
   quote carries `symbol`, `eventAt`, `ingestedAt`, `bidMicros`, `bidShares`, `askMicros` and `askShares`.
+- Set `execution` to `OBSERVED` to price both samples from quotes Bayn had received. For a historical
+  broker price comparison, use `HISTORICAL_SIP` and supply a separate `historicalSip` array on every
+  proposal. These quotes omit `ingestedAt` and must strictly precede each sample on the exchange clock.
+  Include an empty array for missing coverage. The decision limit and share count still come from the
+  original observed feed. Historical quotes cannot supply a missing decision or establish local arrival.
 
 The study sets the limit at the displayed touch seen at proposal time and checks the grace price guard.
 It requires sufficient displayed shares at both samples and a new exchange event after entry. `matchedOnly`

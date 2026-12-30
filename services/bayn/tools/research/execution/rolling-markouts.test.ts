@@ -27,6 +27,7 @@ const day = (proposal: typeof buy | null) => ({
 })
 const tape = (proposal: typeof buy | null) => ({
   feed: 'iex',
+  execution: 'OBSERVED',
   capMicros: 10_000_000_000,
   delayMs: 7000,
   holdMs: 5000,
@@ -35,6 +36,53 @@ const tape = (proposal: typeof buy | null) => ({
 })
 const report = (plan: typeof buy) => replayRollingMarkouts(tape(plan)).sessions[0]
 const priced = (quotes: typeof buy.quotes) => report({ ...buy, quotes })
+
+const sip = (time: string, bid = 99_990_000, ask = 100_010_000, size = 100) => {
+  const { ingestedAt: _, ...exchange } = book(time, bid, ask, size)
+  return exchange
+}
+const historical = (historicalSip: ReturnType<typeof sip>[], proposal = buy) => {
+  const plan = { ...proposal, historicalSip }
+  return replayRollingMarkouts({ ...tape(plan), execution: 'HISTORICAL_SIP' })
+}
+
+test('keeps the locally observed limit and size when pricing against prior consolidated quotes', () => {
+  const start = sip('06.999999999', 99_970_000, 99_990_000)
+  const finish = sip('11.999999999', 100_040_000, 100_060_000)
+  const output = historical([finish, start, sip('07', 0, 0, 0), sip('12', 0, 0, 0)])
+  expect(output).toMatchObject({ feed: 'iex', execution: 'HISTORICAL_SIP' })
+  expect(output.sessions[0].marks).toEqual([
+    expect.objectContaining({ shares: 99, entryMicros: '99990000', exitMicros: '100040000', grossMicros: '4950000' }),
+  ])
+  const misses = historical([sip('06.9', 100_010_000, 100_010_001), finish])
+  expect(misses.sessions[0].counts.LIMIT_MISSED).toBe(1)
+  const sell = historical([start, finish], { ...buy, side: 'SHORT' })
+  expect(sell.sessions[0].counts.LIMIT_MISSED).toBe(1)
+  const noAnchor = historical([sip('02'), start, finish], { ...buy, quotes: buy.quotes.slice(1) })
+  expect(noAnchor.sessions[0].counts.ANCHOR_UNAVAILABLE).toBe(1)
+})
+
+test('missing, stale, withdrawn or shallow SIP samples cannot use observed quotes for either side', () => {
+  const entry = sip('06')
+  const exit = sip('11')
+  expect(historical([]).sessions[0].counts.ENTRY_UNAVAILABLE).toBe(1)
+  expect(historical([entry, sip('06.5', 0, 0, 0), exit]).sessions[0].counts.ENTRY_UNAVAILABLE).toBe(1)
+  expect(historical([entry, sip('10.999999999')]).sessions[0].counts.EXIT_UNAVAILABLE).toBe(1)
+  expect(historical([entry, { ...exit, bidShares: 98 }]).sessions[0].counts.EXIT_DEPTH).toBe(1)
+  expect(historical([{ ...entry, askShares: 98 }, exit]).sessions[0].counts.ENTRY_DEPTH).toBe(1)
+  expect(historical([entry, exit]).sessions[0].counts.MARKED).toBe(1)
+  expect(historical([entry]).sessions[0].matchedOnly).toBeNull()
+})
+
+test('rejects mixed, ambiguous or mislabeled historical evidence', () => {
+  const entry = sip('06')
+  const plan = { ...buy, historicalSip: [entry] }
+  expect(() => replayRollingMarkouts(tape(plan))).toThrow()
+  expect(() => replayRollingMarkouts({ ...tape(buy), execution: 'HISTORICAL_SIP' })).toThrow()
+  expect(() => historical([{ ...entry, symbol: 'QQQ' }])).toThrow('Invalid quote')
+  expect(() => historical([entry, sip('06.0', 0, 0, 0)])).toThrow('Ambiguous quote')
+  expect(() => historical([book('06')])).toThrow()
+})
 
 test('uses whole shares, both sides of the spread, and one session fee calculation', () => {
   const session = report(buy)

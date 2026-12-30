@@ -16,15 +16,16 @@ import { calculateSessionFees, type FeeInput } from '@/src/strategy/execution-mo
 import { intradayExecutionModel } from '@/src/strategy/intraday-market'
 import { defaultXenonIntradayCorePolicy, isRollingXenonMinute } from '@/src/strategy/xenon-intraday-core/policy'
 
-const Quote = Schema.Struct({
+const quoteFields = {
   symbol: SignalRowSymbolSchema,
   eventAt: UtcSourceTimestampSchema,
-  ingestedAt: UtcSourceTimestampSchema,
   bidMicros: NonNegativeIntegerSchema,
   bidShares: NonNegativeIntegerSchema,
   askMicros: NonNegativeIntegerSchema,
   askShares: NonNegativeIntegerSchema,
-})
+}
+const ObservedQuote = Schema.Struct({ ...quoteFields, ingestedAt: UtcSourceTimestampSchema })
+const HistoricalSip = Schema.Struct(quoteFields)
 
 const Proposal = Schema.Struct({
   symbol: SignalRowSymbolSchema,
@@ -33,7 +34,8 @@ const Proposal = Schema.Struct({
   observedAt: UtcSourceTimestampSchema,
   originCloseMicros: PositiveIntegerSchema,
   targetMicros: PositiveIntegerSchema,
-  quotes: Schema.Array(Quote),
+  quotes: Schema.Array(ObservedQuote),
+  historicalSip: Schema.optionalKey(Schema.Array(HistoricalSip)),
 })
 
 const Session = Schema.Struct({
@@ -44,6 +46,7 @@ const Session = Schema.Struct({
 
 const Tape = Schema.Struct({
   feed: Schema.Literals(['iex', 'sip']),
+  execution: Schema.Literals(['OBSERVED', 'HISTORICAL_SIP']),
   capMicros: Schema.NullOr(PositiveIntegerSchema),
   delayMs: PositiveIntegerSchema.check(Schema.isLessThan(60_000)),
   holdMs: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(900_000)),
@@ -55,21 +58,22 @@ const minuteNs = millisecondsAsNanos(60_000)
 const nyClock = new Intl.DateTimeFormat('en-GB', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit' })
 
 // Select before checking depth or price. A withdrawal supersedes an earlier usable book.
-const quoteReader = (proposal: typeof Proposal.Type) => {
+const quoteReader = (symbol: string, rows: readonly (typeof ObservedQuote.Type | typeof HistoricalSip.Type)[]) => {
   const seen = new Set<string>()
-  const quotes = proposal.quotes
+  const quotes = rows
     .map((q) => {
       const event = intradayInstantNanos(q.eventAt)
-      const ingest = intradayInstantNanos(q.ingestedAt)
-      if (q.symbol !== proposal.symbol || ingest < event) throw new Error('Invalid quote for ' + proposal.symbol)
+      const ingest = 'ingestedAt' in q ? intradayInstantNanos(q.ingestedAt) : null
+      if (q.symbol !== symbol || (ingest !== null && ingest < event)) throw new Error('Invalid quote for ' + symbol)
       const key = event + '/' + ingest
       if (seen.has(key)) throw new Error('Ambiguous quote at ' + key)
       seen.add(key)
       return { ...q, event, ingest }
     })
-    .sort((a, b) => (a.event === b.event ? (a.ingest > b.ingest ? -1 : 1) : a.event > b.event ? -1 : 1))
+    .sort((a, b) => (a.event === b.event ? Number((b.ingest ?? 0n) - (a.ingest ?? 0n)) : a.event > b.event ? -1 : 1))
   return (cut: bigint, ageMs: number) => {
-    const q = quotes.find((q) => q.event <= cut && q.ingest <= cut)
+    // Historical exchange events have no Bayn receipt time. A simultaneous event cannot prove precedence.
+    const q = quotes.find((q) => (q.ingest === null ? q.event < cut : q.ingest <= cut))
     if (
       q === undefined ||
       cut - q.event > millisecondsAsNanos(ageMs) ||
@@ -97,9 +101,12 @@ const mark = (plan: typeof Proposal.Type, origin: number, open: bigint, settings
     throw new Error('Invalid rolling proposal at minute ' + origin)
   const begin = close + millisecondsAsNanos(settings.delayMs)
   const end = begin + millisecondsAsNanos(settings.holdMs)
+  if ((settings.execution === 'HISTORICAL_SIP') !== (plan.historicalSip !== undefined))
+    throw new Error('Execution evidence does not match the tape')
+  const observedBook = quoteReader(symbol, plan.quotes)
+  const read = plan.historicalSip === undefined ? observedBook : quoteReader(symbol, plan.historicalSip)
   if (observed > begin) return 'LATE_DECISION'
-  const read = quoteReader(plan)
-  const anchor = read(observed, v59XenonTradeAnchoredEntryPolicy.maximumQuoteAgeMs)
+  const anchor = observedBook(observed, v59XenonTradeAnchoredEntryPolicy.maximumQuoteAgeMs)
   if (anchor === null) return 'ANCHOR_UNAVAILABLE'
   const long = side === 'LONG'
   const limit = BigInt(long ? anchor.askMicros : anchor.bidMicros)
