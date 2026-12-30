@@ -1226,14 +1226,28 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
     })
 
     test(`compares the ${side} spread at the actual cent touches, including exactly 25bp`, () => {
+      const closeAt = (symbol: string, t: number) => {
+        const elapsed = Math.max(0, t - 15)
+        if (symbol === 'AMD') return 24 - sign * 0.01 * (30 - elapsed)
+        const move = symbol === 'QQQ' ? 0.35 : symbol === 'IWM' ? 0.3 : symbol === 'MRVL' ? 0.45 : 0.05
+        return 100 + (sign * move * elapsed) / 30
+      }
       for (const halfSpread of [0.03, 0.04]) {
         const fixture = makeObservedEntryFixture({
           minute: 45,
-          closeAtMinute: (symbol, t) => {
-            const elapsed = Math.max(0, t - 15)
-            if (symbol === 'AMD') return 24 - sign * 0.01 * (30 - elapsed)
-            const move = symbol === 'QQQ' ? 0.35 : symbol === 'IWM' ? 0.3 : symbol === 'MRVL' ? 0.45 : 0.05
-            return 100 + (sign * move * elapsed) / 30
+          transformBar: (bar, t) => {
+            const close = closeAt(bar.symbol, t)
+            const open = close * 0.9999
+            return {
+              ...bar,
+              open,
+              high: Math.max(open, close) * 1.0005,
+              low: Math.min(open, close) * 0.9995,
+              close,
+              // $24 AMD needs >= 6,000 shares/min so 1x SHORT (1,500 sh) stays within the 25% prior-1m volume cap.
+              volume: bar.symbol === 'AMD' ? 10_000 : 2_000,
+              vwap: close,
+            }
           },
           transformQuote: (quote, close) => {
             const half = quote.symbol === 'AMD' ? halfSpread : 0.01

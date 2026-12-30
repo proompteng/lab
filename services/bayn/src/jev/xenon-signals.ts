@@ -126,6 +126,10 @@ export interface XenonSignalOptions {
   readonly sessionFills?: readonly Fill[]
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
   readonly eligibleCandidate?: (symbol: string, side?: XenonOrderSide) => boolean
+  readonly eligibleObservedP2Order?: (
+    order: XenonPlannedEnterOrder,
+    pinnedOrders?: readonly XenonPlannedEnterOrder[],
+  ) => boolean
 }
 
 export interface XenonCandidateFeatureContext {
@@ -700,7 +704,10 @@ export const evaluateXenonPlanWithFullBasket = (
   let fullOriginatingOrders: readonly XenonPlannedOrder[]
 
   const signalLookbackStartMinute = phaseTwo ? originatingMinute - rollingXenonSchedule.lookbackMinutes : 0
-  const hasEligibilityFilter = options?.eligibleCandidate !== undefined || options?.eligibleF1Hedge !== undefined
+  const hasEligibilityFilter =
+    options?.eligibleCandidate !== undefined ||
+    options?.eligibleF1Hedge !== undefined ||
+    options?.eligibleObservedP2Order !== undefined
   const pinnedSymbols =
     (hasEligibilityFilter || observedRankingEnabled) && xenonFilledSymbols.length > 0
       ? new Set(xenonFilledSymbols)
@@ -732,6 +739,10 @@ export const evaluateXenonPlanWithFullBasket = (
     ...(eligibleCandidate === undefined ? {} : { eligibleCandidate }),
     ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
   }
+  const observedP2OrderEligibility =
+    observedP2Active && options?.eligibleObservedP2Order !== undefined
+      ? { eligibleObservedP2Order: options.eligibleObservedP2Order }
+      : {}
   const pinnedSides =
     observedOpeningActive && pinnedSymbols !== undefined
       ? new Map(
@@ -772,6 +783,7 @@ export const evaluateXenonPlanWithFullBasket = (
       rollingEntry,
       ...(observedRankingInput === undefined ? {} : { observedRanking: observedRankingInput }),
       ...executionEligibility,
+      ...observedP2OrderEligibility,
     })
     orders = remainingReconciledBasketOrders(fullOriginatingOrders)
     if (rollingEntry && isV60PaperXenonProtocol(protocol) && minute > originatingMinute) {

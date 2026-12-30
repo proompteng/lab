@@ -159,6 +159,10 @@ export interface XenonBarInput {
   readonly pinnedSides?: ReadonlyMap<string, XenonOrderSide>
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
   readonly eligibleCandidate?: (symbol: string, side?: XenonOrderSide) => boolean
+  readonly eligibleObservedP2Order?: (
+    order: XenonPlannedEnterOrder,
+    pinnedOrders?: readonly XenonPlannedEnterOrder[],
+  ) => boolean
   readonly pinnedSymbols?: ReadonlySet<string>
   readonly totalMinutes: number
   readonly positions: readonly XenonOpenPosition[]
@@ -1547,36 +1551,129 @@ export class XenonIntradayCorePlanner {
         if (selected.side !== null) {
           const budget = this.sizing.p2NetBudgetEquityFraction * this.equityUsd
           let used = 0.0
-          for (const leg of selected.coreLegs) {
-            const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - used)
-            const o = this.makeEnterOrder(
-              leg.sym,
-              selected.side,
-              nU,
-              leg.px,
-              this.policy.p2MidHoldMinutes,
-              leg.cluster === 'MEGACAP_TECH' ? 'P2_MID_MEGA' : 'P2_MID_SEMI',
-              this.policy.p2StopBps,
-            )
-            if (o !== null) {
-              orders.push(o)
-              used += o.notionalUsd
+          if (input.eligibleObservedP2Order === undefined) {
+            for (const leg of selected.coreLegs) {
+              const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - used)
+              const o = this.makeEnterOrder(
+                leg.sym,
+                selected.side,
+                nU,
+                leg.px,
+                this.policy.p2MidHoldMinutes,
+                leg.cluster === 'MEGACAP_TECH' ? 'P2_MID_MEGA' : 'P2_MID_SEMI',
+                this.policy.p2StopBps,
+              )
+              if (o !== null) {
+                orders.push(o)
+                used += o.notionalUsd
+              }
             }
-          }
-          for (const etf of selected.etfLegs) {
-            const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - used)
-            const o = this.makeEnterOrder(
-              etf.sym,
-              selected.side,
-              nU,
-              etf.px,
-              this.policy.p2MidHoldMinutes,
-              'P2_MID_ETF',
-              this.policy.etfStopBps,
-            )
-            if (o !== null) {
+            for (const etf of selected.etfLegs) {
+              const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - used)
+              const o = this.makeEnterOrder(
+                etf.sym,
+                selected.side,
+                nU,
+                etf.px,
+                this.policy.p2MidHoldMinutes,
+                'P2_MID_ETF',
+                this.policy.etfStopBps,
+              )
+              if (o !== null) {
+                orders.push(o)
+                used += o.notionalUsd
+              }
+            }
+          } else {
+            const eligibleOrder = input.eligibleObservedP2Order
+            const admittedCoreLegs: (typeof selected.rankedCoreCandidates)[number][] = []
+            const admittedEtfLegs: (typeof selected.rankedEtfCandidates)[number][] = []
+            const pinnedOrders: XenonPlannedEnterOrder[] = []
+            const clusterCounts = new Map<XenonCluster, number>()
+            const testedCoreEligibility = new Map<string, boolean>()
+
+            for (const leg of selected.rankedCoreCandidates) {
+              if (admittedCoreLegs.length >= OBSERVED_P2_RANKING_CONFIG.maxCoreLegs) break
+              const count = clusterCounts.get(leg.cluster) ?? 0
+              if (count >= OBSERVED_P2_RANKING_CONFIG.maxCoreLegsPerCluster) continue
+              const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - used)
+              const o = this.makeEnterOrder(
+                leg.sym,
+                selected.side,
+                nU,
+                leg.px,
+                this.policy.p2MidHoldMinutes,
+                leg.cluster === 'MEGACAP_TECH' ? 'P2_MID_MEGA' : 'P2_MID_SEMI',
+                this.policy.p2StopBps,
+              )
+              if (o === null) {
+                testedCoreEligibility.set(leg.sym, false)
+                continue
+              }
+              if (!leg.pinned) {
+                const ok = eligibleOrder(o, pinnedOrders)
+                testedCoreEligibility.set(leg.sym, ok)
+                if (!ok) continue
+              } else {
+                pinnedOrders.push(o)
+              }
               orders.push(o)
               used += o.notionalUsd
+              admittedCoreLegs.push(leg)
+              clusterCounts.set(leg.cluster, count + 1)
+            }
+            for (const etf of selected.rankedEtfCandidates) {
+              if (admittedEtfLegs.length >= OBSERVED_P2_RANKING_CONFIG.maxEtfLegs) break
+              const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - used)
+              const o = this.makeEnterOrder(
+                etf.sym,
+                selected.side,
+                nU,
+                etf.px,
+                this.policy.p2MidHoldMinutes,
+                'P2_MID_ETF',
+                this.policy.etfStopBps,
+              )
+              if (o === null) continue
+              if (!etf.pinned && !eligibleOrder(o, pinnedOrders)) continue
+              orders.push(o)
+              used += o.notionalUsd
+              admittedEtfLegs.push(etf)
+            }
+
+            const netSignalBpsBySymbol = new Map<string, number>()
+            for (const leg of [...admittedCoreLegs, ...admittedEtfLegs]) {
+              if (!leg.pinned) netSignalBpsBySymbol.set(leg.sym, selected.side * leg.netRet30Bps)
+            }
+            let shortEligibilitySymbols = selected.shortEligibilitySymbols
+            if (selected.side < 0) {
+              const coreBySym = new Map(selected.rankedCoreCandidates.map((leg) => [leg.sym, leg]))
+              const admittedCoreSyms = new Set(admittedCoreLegs.map((leg) => leg.sym))
+              const probeCap = Math.min(this.sizing.p2EquityCapUsd * vsc, budget)
+              shortEligibilitySymbols = selected.shortEligibilitySymbols.filter((sym) => {
+                const leg = coreBySym.get(sym)
+                if (leg === undefined) return true
+                if (admittedCoreSyms.has(sym)) return true
+                const tested = testedCoreEligibility.get(sym)
+                if (tested !== undefined) return tested
+                const probeOrder = this.makeEnterOrder(
+                  leg.sym,
+                  selected.side!,
+                  probeCap,
+                  leg.px,
+                  this.policy.p2MidHoldMinutes,
+                  leg.cluster === 'MEGACAP_TECH' ? 'P2_MID_MEGA' : 'P2_MID_SEMI',
+                  this.policy.p2StopBps,
+                )
+                return probeOrder !== null && eligibleOrder(probeOrder, pinnedOrders)
+              })
+            }
+            this.lastObservedP2 = {
+              ...selected,
+              coreLegs: admittedCoreLegs,
+              etfLegs: admittedEtfLegs,
+              shortEligibilitySymbols,
+              netSignalBpsBySymbol,
             }
           }
         }
