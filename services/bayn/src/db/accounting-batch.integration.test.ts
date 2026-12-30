@@ -47,6 +47,11 @@ import {
 import { ExecutionStoreLive } from './execution-store'
 import { PostgresClientLive } from './postgres-client'
 import { postgresMigrations } from './postgres-migrations'
+import { makeCycleStore } from '../cycle/store/postgres'
+import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
+import { makeIntradayCycleDraft } from '../cycle/runner/calendar-decisions'
+import { continuousMarketHours, continuousExecutionPolicy, tradingWindow } from '../market-hours'
+import { defaultJevProtocolDocument } from '../jev/protocol'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -785,6 +790,89 @@ describePostgres('accounting batch store', () => {
 
         const rcptTamper = yield* accounting.accountMany([f1]).pipe(Effect.flip)
         expect(rcptTamper).toMatchObject({ operation: 'receipt', failure: 'conflict' })
+      }),
+    )
+  })
+
+  test('decodes full intent protection JSONB via protection_tag for short-protected fills', async () => {
+    const intentId = hash('short-protection-intent')
+    const at = '2026-12-29T15:05:01.000Z'
+    const shortFill = makeFillEvent('short-prot-1', 'NVDA', OrderSide.Sell, '1000000000', '100000000000', at, {
+      intentId,
+    })
+
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const authority = yield* AuthorityGenerationStore
+        const events = yield* BrokerEventStore
+        const accounting = yield* FillAccountingStore
+
+        const generationHash = hash('short-prot-gen')
+        yield* authority.readOrInitializeObserveAuthority({
+          generationHash,
+          maximum: Authority.Observe,
+        })
+        const cycles = yield* makeCycleStore()
+        const start = '2026-12-29T15:00:00.000Z'
+        const window = Result.getOrThrow(
+          tradingWindow(continuousMarketHours, start, { ...continuousExecutionPolicy, sessionEntryCutoffMs: 0 }),
+        )
+        if (window === null) throw new Error('Missing continuous window')
+        const policy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(defaultJevProtocolDocument.executionModel))
+        if (policy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3') {
+          throw new Error('Unexpected execution policy')
+        }
+        const draft = Result.getOrThrow(
+          makeIntradayCycleDraft(
+            {
+              cycleBindingId: hash('short-prot-cycle'),
+              strategyName: 'jev',
+              strategyProtocolHash: hash('short-prot-protocol'),
+              accountId,
+              executionPolicy: policy,
+            },
+            continuousMarketHours,
+            window,
+          ),
+        )
+        const acquired = yield* cycles.acquire(draft, start)
+        yield* cycles.activate(acquired.cycle.identity.cycleId, start)
+        const cycleId = acquired.cycle.identity.cycleId
+        yield* events.ingest(makeAccountEvent('short-prot-open', '1000000000000', '1000000000000', openingAt))
+        const protection = {
+          _tag: 'EquityShortBracket',
+          stopPriceMicros: '105000000',
+          stopLimitPriceMicros: '106000000',
+          profitLimitPriceMicros: '95000000',
+        }
+        yield* sql`ALTER TABLE intents DISABLE TRIGGER intents_strategy_protection_plan`
+        yield* sql`
+          INSERT INTO intents (
+            intent_id, schema_version, account_id, client_order_id, symbol, side, order_type, time_in_force,
+            quantity_atoms, notional_limit_micros, limit_price_micros, protection, state, created_at, updated_at,
+            cycle_id, strategy_name, decision_hash, policy_hash, authority_generation_hash
+          ) VALUES (
+            ${intentId}, 'bayn.execution-intent.v5', ${accountId}, ${shortFill.fill.clientOrderId}, 'NVDA',
+            'SELL', 'LIMIT', 'DAY', 1000000000, 100000000, 100000000, ${JSON.stringify(protection)}::jsonb,
+            'PLANNED', ${at}::timestamptz, ${at}::timestamptz,
+            ${cycleId}, 'jev', ${hash('short-prot-decision')},
+            ${hash('short-prot-policy')}, ${generationHash}
+          )
+        `
+        yield* sql`ALTER TABLE intents ENABLE TRIGGER intents_strategy_protection_plan`
+
+        const receipts = yield* accounting.accountMany([shortFill])
+        expect(receipts).toHaveLength(1)
+        const [tx] = yield* sql<{ schema_version: string; quantity_delta_atoms: string }>`
+          SELECT schema_version, quantity_delta_atoms::text AS quantity_delta_atoms
+          FROM accounting_transactions
+          WHERE intent_id = ${intentId}
+        `
+        expect(tx).toEqual({
+          schema_version: 'bayn.equity-short-accounting-transaction.v1',
+          quantity_delta_atoms: '-1000000000',
+        })
       }),
     )
   })

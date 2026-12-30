@@ -285,16 +285,16 @@ export const makeAccountingInterpreter = (
           })
         }
 
-        const intentProtectionByKey = new Map<string, string | undefined>()
+        const intentProtectionByKey = new Map<string, string | null>()
         if (intentIds.length > 0) {
           const protectionRows = yield* sql<Record<string, unknown>>`
-            SELECT intent_id, symbol, protection
+            SELECT intent_id, symbol, protection->>'_tag' AS protection_tag
             FROM intents
             WHERE account_id = ${accountId}
               AND intent_id = ANY(${intentIds}::text[])
           `.pipe(Effect.flatMap(decodeIntentProtectionBatchRows))
           for (const row of protectionRows) {
-            intentProtectionByKey.set(`${row.intent_id}\0${row.symbol}`, row.protection?._tag)
+            intentProtectionByKey.set(`${row.intent_id}\0${row.symbol}`, row.protection_tag)
           }
         }
 
@@ -347,7 +347,7 @@ export const makeAccountingInterpreter = (
           const tag =
             input.fill.intentId === undefined
               ? undefined
-              : intentProtectionByKey.get(`${input.fill.intentId}\0${input.fill.symbol}`)
+              : (intentProtectionByKey.get(`${input.fill.intentId}\0${input.fill.symbol}`) ?? undefined)
           // Signed prior inventory comes from the posted accounting chain, never a raw broker position.
           const inventorySide =
             qty < 0n ||

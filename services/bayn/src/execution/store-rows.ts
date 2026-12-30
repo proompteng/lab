@@ -156,7 +156,7 @@ export type InventoryDebitBatchRow = typeof InventoryDebitBatchRow.Type
 export const IntentProtectionBatchRow = Schema.Struct({
   intent_id: Schema.String,
   symbol: Schema.String,
-  protection: Schema.NullOr(Schema.Struct({ _tag: Schema.String })),
+  protection_tag: Schema.NullOr(Schema.String),
 })
 export type IntentProtectionBatchRow = typeof IntentProtectionBatchRow.Type
 export const PositionCostRow = Schema.Tuple([
