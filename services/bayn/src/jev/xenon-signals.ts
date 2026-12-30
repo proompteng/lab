@@ -870,6 +870,7 @@ export const evaluateXenonPlanWithFullBasket = (
           ...cur29,
           positions,
           closes0to29,
+          ...(isV60PaperXenonProtocol(protocol) ? { useBar0ScoresForW1bDrop: true as const } : {}),
           ...executionEligibility,
           ...observedOpeningInput,
         })
@@ -894,6 +895,7 @@ export const evaluateXenonPlanWithFullBasket = (
               ...cur29,
               positions: preWindowPositions,
               closes0to29,
+              ...(isV60PaperXenonProtocol(protocol) ? { useBar0ScoresForW1bDrop: true as const } : {}),
               ...executionEligibility,
               ...observedOpeningInput,
             })

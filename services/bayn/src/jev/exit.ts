@@ -1,4 +1,5 @@
 import { hasCompositeEntryProtocol, hasVerifiedStopProtocol, isXenonProtocol } from './protocol-features'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { exchangeSessions, regularEquitySessions, type MarketHours } from '../market-hours'
 import { defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import { xenonOrders } from './xenon-signals'
@@ -232,6 +233,15 @@ export const jevBasketExitReason = (
         return undefined
       // Keep current reconciled inventory and replay only the opening half hour, even after recovery.
       const orders = yield* xenonOrders({
+        ...(protocol.schemaVersion !== undefined && isV60PaperXenonProtocol({ schemaVersion: protocol.schemaVersion })
+          ? {
+              protocol: {
+                schemaVersion: protocol.schemaVersion,
+                ...(protocol.equityPolicyHash === undefined ? {} : { equityPolicyHash: protocol.equityPolicyHash }),
+                maximumQuoteAgeMs: protocol.maximumQuoteAgeMs,
+              },
+            }
+          : {}),
         snapshot: {
           manifest: { ...manifest, rangeEndAt },
           bars: snapshot.bars.filter((bar) => bar.eventAt < rangeEndAt),

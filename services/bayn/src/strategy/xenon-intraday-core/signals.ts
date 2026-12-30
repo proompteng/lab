@@ -156,6 +156,7 @@ export interface XenonBarInput {
   readonly rollingEntry?: boolean
   readonly observedRanking?: XenonObservedP2Input
   readonly observedOpeningQuotes?: readonly (XenonObservedQuote | null)[]
+  readonly useBar0ScoresForW1bDrop?: boolean
   readonly pinnedSides?: ReadonlyMap<string, XenonOrderSide>
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
   readonly eligibleCandidate?: (symbol: string, side?: XenonOrderSide) => boolean
@@ -1434,10 +1435,11 @@ export class XenonIntradayCorePlanner {
           const domOpen = positions.filter((p) => (p.side === 'LONG' ? 1 : -1) === dAm).map((p) => p.symbol)
           let oppOpen = positions.filter((p) => (p.side === 'LONG' ? 1 : -1) === -dAm).map((p) => p.symbol)
           if (oppOpen.length >= 2) {
+            const useBar0Fallback = obsQuotes !== undefined || input.useBar0ScoresForW1bDrop === true
             const scoreFor = (sym: string): number => {
               const stored = this.w1aScores.get(sym)
               if (stored !== undefined) return stored
-              if (obsQuotes !== undefined && this.bar0Sc !== null) {
+              if (useBar0Fallback && this.bar0Sc !== null) {
                 const si = this.symbols.findIndex((meta) => meta.symbol === sym)
                 const raw = si >= 0 ? this.bar0Sc[si] : undefined
                 if (raw !== undefined && Number.isFinite(raw)) return raw
@@ -1447,7 +1449,12 @@ export class XenonIntradayCorePlanner {
             oppOpen.sort((a, b) => {
               const sa = -dAm * scoreFor(a)
               const sb = -dAm * scoreFor(b)
-              return sb - sa
+              if (sb !== sa) return sb - sa
+              if (!useBar0Fallback) return 0
+              return (
+                this.symbols.findIndex((meta) => meta.symbol === a) -
+                this.symbols.findIndex((meta) => meta.symbol === b)
+              )
             })
             const dropSym = oppOpen[oppOpen.length - 1]
             if (dropSym !== undefined) {
