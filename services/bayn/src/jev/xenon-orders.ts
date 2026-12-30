@@ -53,6 +53,7 @@ import {
 import { trailing5sTradeBucketForSymbol } from './trade-anchored-snapshot'
 import {
   protectiveStopLimitSlippageBps,
+  shortLiquidityGatePolicyForProtocol,
   v58SafetyTakeProfitBps,
   v59XenonTradeAnchoredEntryPolicy,
   XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
@@ -429,6 +430,75 @@ type V60TargetEconomics =
   | { readonly side: 'SHORT'; readonly profitCostMicros: bigint }
   | { readonly side: 'LONG'; readonly profitExit: Result.Result.Success<ReturnType<typeof jevExitLimitValue>> }
 
+const isHeldP2LiquidityCappedFullFill = (input: {
+  readonly protocol: JevProtocolMaterial
+  readonly order: XenonPlannedEnterOrder
+  readonly heldEntryPriceMicros: bigint
+  readonly heldWholeShares: bigint
+  readonly execFitShares: bigint
+  readonly snapshot?: Pick<XenonFundingObservation['snapshot'], 'bars' | 'latestQuotes' | 'manifest'>
+  readonly windowMinutes?: { readonly originatingMinute: number; readonly signalMinute: number }
+}): Result.Result<boolean, JevContractError> =>
+  Result.gen(function* () {
+    const { protocol, order, heldEntryPriceMicros, heldWholeShares, execFitShares, snapshot, windowMinutes } = input
+    if (
+      snapshot === undefined ||
+      order.side !== 'SHORT' ||
+      !order.tag.startsWith('P2_MID') ||
+      heldWholeShares <= 0n ||
+      heldWholeShares >= execFitShares
+    )
+      return false
+    const policy = shortLiquidityGatePolicyForProtocol(protocol)
+    if (policy === undefined) return false
+    if (isMegaCapShortLiquidityTierSymbol(order.symbol, policy)) {
+      const rangeStartMs = Date.parse(snapshot.manifest.rangeStartAt)
+      const rangeEndMs = Date.parse(snapshot.manifest.rangeEndAt)
+      if (!Number.isFinite(rangeStartMs) || !Number.isFinite(rangeEndMs) || rangeEndMs <= rangeStartMs) return false
+      const derivedSignalMinute = (rangeEndMs - rangeStartMs) / 60_000 - 1
+      const signalMinute = windowMinutes?.signalMinute ?? derivedSignalMinute
+      const originatingMinute =
+        windowMinutes?.originatingMinute ?? originatingXenonDecisionMinute(signalMinute, 2, protocol) ?? signalMinute
+      for (const bar of snapshot.bars) {
+        if (bar.symbol !== order.symbol || !bar.final || !Number.isFinite(bar.volume) || bar.volume <= 0) continue
+        const barMs = Date.parse(bar.eventAt)
+        if (!Number.isFinite(barMs)) continue
+        const barMinute = Math.round((barMs - rangeStartMs) / 60_000)
+        if (barMinute < originatingMinute || barMinute > signalMinute) continue
+        const prior1mVolumeShares = BigInt(Math.floor(bar.volume))
+        const liqCapShares = maxShortSharesForMegaCapLiquidity({
+          symbol: order.symbol,
+          entryPriceMicros: heldEntryPriceMicros,
+          prior1mVolumeShares,
+          policy,
+        })
+        if (
+          liqCapShares > 0n &&
+          liqCapShares < execFitShares &&
+          heldWholeShares >= liqCapShares - 1n &&
+          heldWholeShares <= liqCapShares
+        ) {
+          return true
+        }
+      }
+      return false
+    }
+    const quote = snapshot.latestQuotes[order.symbol]
+    if (quote === undefined || !Number.isFinite(quote.bidSize) || quote.bidSize <= 0) return false
+    const displayedBidAtoms = yield* quantityFromNumber(quote.bidSize).pipe(
+      Result.mapError(
+        (cause) => new JevContractError({ message: 'Invalid displayed bid size for held P2 liquidity check', cause }),
+      ),
+    )
+    const displayedBidShares = displayedBidAtoms / quantityScale
+    return (
+      displayedBidShares > 0n &&
+      displayedBidShares < execFitShares &&
+      heldWholeShares >= displayedBidShares - 1n &&
+      heldWholeShares <= displayedBidShares
+    )
+  })
+
 export const v60HeldP2ScaleCapPpb = (input: {
   readonly protocol: JevProtocolMaterial
   readonly feeAt: string
@@ -438,6 +508,8 @@ export const v60HeldP2ScaleCapPpb = (input: {
   readonly positions: readonly NonNullable<XenonFundingObservation['portfolio']>['brokerState']['positions'][number][]
   readonly heldOrders: readonly XenonPlannedEnterOrder[]
   readonly useExecutableRiskCap: boolean
+  readonly snapshot?: Pick<XenonFundingObservation['snapshot'], 'bars' | 'latestQuotes' | 'manifest'>
+  readonly windowMinutes?: { readonly originatingMinute: number; readonly signalMinute: number }
 }) =>
   Result.gen(function* () {
     const heldPositionBySymbol = new Map<string, (typeof input.positions)[number]>()
@@ -481,6 +553,18 @@ export const v60HeldP2ScaleCapPpb = (input: {
           riskBudgetMicros: input.perOrderRiskBudgetMicros,
         })
         if (execFit.shares > 0n && heldWholeShares >= execFit.shares) continue
+        if (
+          yield* isHeldP2LiquidityCappedFullFill({
+            protocol: input.protocol,
+            order,
+            heldEntryPriceMicros,
+            heldWholeShares,
+            execFitShares: execFit.shares,
+            ...(input.snapshot === undefined ? {} : { snapshot: input.snapshot }),
+            ...(input.windowMinutes === undefined ? {} : { windowMinutes: input.windowMinutes }),
+          })
+        )
+          continue
         if (execFit.shares < nominalWholeShares) {
           effectiveTargetMicros = minBigInt(order.notionalMicros, execFit.shares * unitPriceMicros)
         }
@@ -572,7 +656,7 @@ const sizeAndValidateV60XenonEntry = (input: {
 
     let displayedBidQuantityAtoms: bigint | undefined
     const isF3W1aShort = short && order.tag === 'F3_W1A_S'
-    const effectiveMaxSymbolWeightShares = isF3W1aShort
+    const effectiveMaxSymbolWeightShares = short
       ? exposurePriceMicros > 0n
         ? (equity * maxSymbolWeightBps) / (10_000n * exposurePriceMicros)
         : 0n
@@ -786,6 +870,7 @@ export const canFundV60ObservedOrder = (input: {
             positions: portfolio.brokerState.positions,
             heldOrders: pinnedOrders,
             useExecutableRiskCap: true,
+            snapshot,
           })
         : BASKET_SCALE_DENOM
     if (heldCapPpb <= 0n) return false
@@ -799,6 +884,10 @@ export const canFundV60ObservedOrder = (input: {
       scaledNotionalMicros === order.notionalMicros
         ? order
         : { ...order, notionalMicros: scaledNotionalMicros, notionalUsd: notionalMicrosToUsd(scaledNotionalMicros) }
+    const effectiveRemainingOpenRiskMicros =
+      capacity.isTripleRisk && capacity.remainingSessionRiskMicros > 0n
+        ? minBigInt(remainingOpenRiskMicros, capacity.remainingSessionRiskMicros)
+        : remainingOpenRiskMicros
     const sized = yield* sizeAndValidateV60XenonEntry({
       observation,
       order: scaledOrder,
@@ -808,7 +897,7 @@ export const canFundV60ObservedOrder = (input: {
       checkShortBorrow: stage === 'verified',
       options: {
         ...(featureFlags === undefined ? {} : { featureFlags }),
-        remainingOpenRiskMicros,
+        remainingOpenRiskMicros: effectiveRemainingOpenRiskMicros,
         buyingPowerMicros,
       },
     })
@@ -825,7 +914,7 @@ export const canFundV60ObservedOrder = (input: {
       minNet >= -maxPortfolioNetMicros &&
       maxNet <= maxPortfolioNetMicros &&
       requiredBuyingPowerMicros <= buyingPowerMicros &&
-      conservativeStopLossMicros <= remainingOpenRiskMicros &&
+      conservativeStopLossMicros <= effectiveRemainingOpenRiskMicros &&
       conservativeStopLossMicros <= perOrderRiskBudgetMicros
     )
   }).pipe(
@@ -1074,10 +1163,10 @@ export const fundXenonEntry = (
     }
 
     const notionalMicros = shares * entry
-    const f3ShortEconomics =
-      isJevProtocolV60(protocol) && short && order.tag === 'F3_W1A_S' ? finalizedEconomics : undefined
-    const weightTargetMicros = f3ShortEconomics !== undefined ? f3ShortEconomics.exposureNotionalMicros : notionalMicros
-    const weightUnitMicros = f3ShortEconomics !== undefined ? f3ShortEconomics.exposureNotionalMicros / shares : entry
+    const v60ShortEconomics = isJevProtocolV60(protocol) && short ? finalizedEconomics : undefined
+    const weightTargetMicros =
+      v60ShortEconomics !== undefined ? v60ShortEconomics.exposureNotionalMicros : notionalMicros
+    const weightUnitMicros = v60ShortEconomics !== undefined ? v60ShortEconomics.exposureNotionalMicros / shares : entry
     const weightScale = 1_000_000_000n
     const ceilBillionths = (weightTargetMicros * weightScale + equity - 1n) / equity
     const floorBillionths = (weightTargetMicros * weightScale) / equity
@@ -1086,7 +1175,7 @@ export const fundXenonEntry = (
         ? ceilBillionths
         : floorBillionths
     const weightBillionths =
-      f3ShortEconomics !== undefined
+      v60ShortEconomics !== undefined
         ? minBigInt(candidateBillionths, BigInt(Math.round(protocol.maximumSymbolWeight * Number(weightScale))))
         : candidateBillionths
     const weight = Number(weightBillionths) / Number(weightScale)

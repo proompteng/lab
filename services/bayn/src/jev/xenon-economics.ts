@@ -217,3 +217,285 @@ export const maxExecutableV60Shares = (input: {
     }
     return finalize(bestShares, bestEcon)
   })
+
+export interface V60P2LegAllocationWeight {
+  readonly netEdgeBps: bigint
+  readonly qualityFactorMicros: bigint
+  readonly weightMicros: bigint
+}
+
+const minBigIntEcon = (a: bigint, b: bigint): bigint => (a < b ? a : b)
+const clampBigInt = (value: bigint, lo: bigint, hi: bigint): bigint => (value < lo ? lo : value > hi ? hi : value)
+
+/** Computes a bounded, causal cost-adjusted edge-per-unit-risk allocation weight for a V60 P2 leg. */
+export const computeV60P2LegAllocationWeight = (input: {
+  readonly alignedReturnBps: bigint
+  readonly spreadBps: bigint
+  readonly roundTripFeeBps: bigint
+  readonly stopDistanceBps: bigint
+  readonly compositeQualityMicros: bigint
+}): V60P2LegAllocationWeight => {
+  const alignedReturnBps = input.alignedReturnBps > 10n ? input.alignedReturnBps : 10n
+  const spreadBps = input.spreadBps > 0n ? input.spreadBps : 0n
+  const roundTripFeeBps = input.roundTripFeeBps > 0n ? input.roundTripFeeBps : 0n
+  const stopDistanceBps = input.stopDistanceBps > 50n ? input.stopDistanceBps : 50n
+  const halfSpreadBps = (spreadBps + 1n) / 2n
+  const rawNetEdge = alignedReturnBps - halfSpreadBps - roundTripFeeBps
+  const netEdgeBps = rawNetEdge > 5n ? rawNetEdge : 5n
+  const qualityFactorMicros = clampBigInt(input.compositeQualityMicros, 500_000n, 1_000_000n)
+  const rawWeightMicros = (netEdgeBps * 10_000n * qualityFactorMicros) / (stopDistanceBps * 1_000_000n)
+  const weightMicros = clampBigInt(rawWeightMicros, 5_000n, 25_000n)
+  return { netEdgeBps, qualityFactorMicros, weightMicros }
+}
+
+/** Estimates causal expected net dollars (in micros) for an allocated V60 P2 leg. */
+export const expectedV60P2NetDollarsMicros = (input: {
+  readonly allocatedNotionalMicros: bigint
+  readonly netEdgeBps: bigint
+  readonly qualityFactorMicros: bigint
+}): bigint => {
+  if (input.allocatedNotionalMicros <= 0n || input.netEdgeBps <= 0n || input.qualityFactorMicros <= 0n) return 0n
+  return (input.allocatedNotionalMicros * input.netEdgeBps * input.qualityFactorMicros) / (10_000n * 1_000_000n)
+}
+
+export interface V60P2WaterfillLegInput {
+  readonly symbol: string
+  readonly entryPriceMicros: bigint
+  readonly exposurePriceMicros: bigint
+  readonly stopLimitPriceMicros: bigint
+  readonly maxShares: bigint
+  readonly standaloneEcon: ConservativeXenonEntryEconomics
+  readonly maxSymbolExposureMicros: bigint
+  readonly perOrderRiskBudgetMicros: bigint
+  readonly minimumBuyNotionalMicros: bigint
+  readonly weightMicros: bigint
+}
+
+export interface V60P2WaterfillLegResult {
+  readonly shares: bigint
+  readonly econ: ConservativeXenonEntryEconomics
+}
+
+/**
+ * Deterministic BigInt water-filling allocator across eligible V60 P2 legs.
+ * Caps any leg bound by executable liquidity or 210bp per-order risk and redistributes
+ * surplus risk/exposure/buying-power headroom to remaining uncapped legs.
+ * Returns null if any leg cannot hold at least 1 whole viable share under the joint caps.
+ */
+export const allocateV60P2WaterfillShares = (input: {
+  readonly protocol: JevProtocolMaterial
+  readonly feeAt: string
+  readonly side: 'LONG' | 'SHORT'
+  readonly legs: readonly V60P2WaterfillLegInput[]
+  readonly riskBudgetMicros: bigint
+  readonly buyingPowerMicros: bigint
+  readonly exposureBudgetMicros: bigint
+}) =>
+  Result.gen(function* () {
+    const { protocol, feeAt, side, legs, riskBudgetMicros, buyingPowerMicros, exposureBudgetMicros } = input
+    if (legs.length === 0 || riskBudgetMicros <= 0n || buyingPowerMicros <= 0n || exposureBudgetMicros <= 0n) {
+      return null
+    }
+    for (const leg of legs) {
+      if (leg.maxShares <= 0n || leg.weightMicros <= 0n) return null
+    }
+
+    const fitLeg = (
+      leg: V60P2WaterfillLegInput,
+      upperShares: bigint,
+      legRiskBudget: bigint,
+      legExposureBudget: bigint,
+      legBpBudget: bigint,
+    ) =>
+      maxExecutableV60Shares({
+        protocol,
+        symbol: leg.symbol,
+        side,
+        feeAt,
+        entryPriceMicros: leg.entryPriceMicros,
+        exposurePriceMicros: leg.exposurePriceMicros,
+        stopLimitPriceMicros: leg.stopLimitPriceMicros,
+        upperShares,
+        maxSymbolExposureMicros: minBigIntEcon(leg.maxSymbolExposureMicros, legExposureBudget),
+        riskBudgetMicros: minBigIntEcon(leg.perOrderRiskBudgetMicros, legRiskBudget),
+        buyingPowerMicros: legBpBudget,
+        minimumBuyNotionalMicros: leg.minimumBuyNotionalMicros,
+      })
+
+    const evalLegAt = (leg: V60P2WaterfillLegInput, shares: bigint) =>
+      conservativeXenonEntryEconomics({
+        protocol,
+        symbol: leg.symbol,
+        side,
+        feeAt,
+        entryPriceMicros: leg.entryPriceMicros,
+        exposurePriceMicros: leg.exposurePriceMicros,
+        stopLimitPriceMicros: leg.stopLimitPriceMicros,
+        shares,
+      })
+
+    const results: (V60P2WaterfillLegResult | undefined)[] = legs.map(() => undefined)
+    const totals = () => {
+      let risk = 0n
+      let exposure = 0n
+      let bp = 0n
+      for (const r of results) {
+        if (r === undefined) continue
+        risk += r.econ.conservativeStopLossMicros
+        exposure += r.econ.exposureNotionalMicros
+        bp += r.econ.requiredBuyingPowerMicros
+      }
+      return { risk, exposure, bp }
+    }
+
+    const sweepOrder = legs
+      .map((_, idx) => idx)
+      .toSorted((a, b) => {
+        const diff = legs[b]!.weightMicros - legs[a]!.weightMicros
+        if (diff !== 0n) return diff > 0n ? 1 : -1
+        return a - b
+      })
+
+    const sweepResiduals = (upperCaps: readonly bigint[]) =>
+      Result.gen(function* () {
+        for (const i of sweepOrder) {
+          const cur = results[i]
+          const leg = legs[i]!
+          const upper = upperCaps[i]!
+          if (cur === undefined || cur.shares >= upper) continue
+          const used = totals()
+          const remRisk = riskBudgetMicros - used.risk
+          const remExposure = exposureBudgetMicros - used.exposure
+          const remBp = buyingPowerMicros - used.bp
+          if (remRisk <= 0n || remExposure <= 0n || remBp <= 0n) break
+          const expanded = yield* fitLeg(
+            leg,
+            upper,
+            cur.econ.conservativeStopLossMicros + remRisk,
+            cur.econ.exposureNotionalMicros + remExposure,
+            cur.econ.requiredBuyingPowerMicros + remBp,
+          )
+          if (expanded.shares > cur.shares && expanded.econ !== undefined) {
+            results[i] = { shares: expanded.shares, econ: expanded.econ }
+          }
+        }
+      })
+
+    // Phase 1: Risk water-filling across standalone executable ceilings.
+    let active = legs.map((_, idx) => idx)
+    let remRisk = riskBudgetMicros
+    while (active.length > 0) {
+      let totalW = 0n
+      for (const i of active) totalW += legs[i]!.weightMicros
+      if (totalW <= 0n || remRisk <= 0n) return null
+      const saturated: number[] = []
+      for (const i of active) {
+        const leg = legs[i]!
+        const targetRisk = (remRisk * leg.weightMicros) / totalW
+        if (leg.standaloneEcon.conservativeStopLossMicros <= targetRisk) {
+          saturated.push(i)
+        }
+      }
+      if (saturated.length === 0) {
+        for (const i of active) {
+          const leg = legs[i]!
+          const targetRisk = (remRisk * leg.weightMicros) / totalW
+          const fitted = yield* fitLeg(leg, leg.maxShares, targetRisk, leg.maxSymbolExposureMicros, buyingPowerMicros)
+          if (fitted.shares <= 0n || fitted.econ === undefined) return null
+          results[i] = { shares: fitted.shares, econ: fitted.econ }
+        }
+        break
+      }
+      for (const i of saturated) {
+        const leg = legs[i]!
+        results[i] = { shares: leg.maxShares, econ: leg.standaloneEcon }
+        remRisk -= leg.standaloneEcon.conservativeStopLossMicros
+      }
+      const saturatedSet = new Set(saturated)
+      active = active.filter((i) => !saturatedSet.has(i))
+    }
+
+    // Residual risk sweep to avoid stranding whole shares after integer division.
+    yield* sweepResiduals(legs.map((l) => l.maxShares))
+
+    // Phase 2: Water-fill any violated exposure or buying-power aggregate constraint
+    // without shrinking legs that already fit inside their proportional share.
+    const metricOf = (econ: ConservativeXenonEntryEconomics, kind: 'exposure' | 'bp'): bigint =>
+      kind === 'exposure' ? econ.exposureNotionalMicros : econ.requiredBuyingPowerMicros
+
+    const phase2Caps = results.map((r) => r?.shares ?? 0n)
+    for (const kind of ['exposure', 'bp'] as const) {
+      const limit = kind === 'exposure' ? exposureBudgetMicros : buyingPowerMicros
+      const curTotals = totals()
+      const currentSum = kind === 'exposure' ? curTotals.exposure : curTotals.bp
+      if (currentSum <= limit) continue
+
+      const upperSharesByIdx = results.map((r) => r?.shares ?? 0n)
+      const currentEcons = results.map((r) => r!.econ)
+      let activeIdx = legs.map((_, idx) => idx)
+      let remBudget = limit
+      while (activeIdx.length > 0) {
+        let totalW = 0n
+        for (const i of activeIdx) totalW += legs[i]!.weightMicros
+        if (totalW <= 0n || remBudget <= 0n) return null
+        const saturated: number[] = []
+        for (const i of activeIdx) {
+          const leg = legs[i]!
+          const target = (remBudget * leg.weightMicros) / totalW
+          if (metricOf(currentEcons[i]!, kind) <= target) {
+            saturated.push(i)
+          }
+        }
+        if (saturated.length === 0) {
+          for (const i of activeIdx) {
+            const leg = legs[i]!
+            const target = (remBudget * leg.weightMicros) / totalW
+            const fitted = yield* fitLeg(
+              leg,
+              upperSharesByIdx[i]!,
+              leg.perOrderRiskBudgetMicros,
+              kind === 'exposure' ? target : leg.maxSymbolExposureMicros,
+              kind === 'bp' ? target : buyingPowerMicros,
+            )
+            if (fitted.shares <= 0n || fitted.econ === undefined) return null
+            results[i] = { shares: fitted.shares, econ: fitted.econ }
+          }
+          break
+        }
+        for (const i of saturated) {
+          results[i] = { shares: upperSharesByIdx[i]!, econ: currentEcons[i]! }
+          remBudget -= metricOf(currentEcons[i]!, kind)
+        }
+        const saturatedSet = new Set(saturated)
+        activeIdx = activeIdx.filter((i) => !saturatedSet.has(i))
+      }
+
+      yield* sweepResiduals(phase2Caps)
+    }
+
+    // Final invariant verification and re-evaluation consistency check.
+    const finalMap = new Map<string, V60P2WaterfillLegResult>()
+    let sumRisk = 0n
+    let sumExposure = 0n
+    let sumBp = 0n
+    for (let i = 0; i < legs.length; i++) {
+      const leg = legs[i]!
+      const r = results[i]
+      if (r === undefined || r.shares <= 0n || r.shares > leg.maxShares) return null
+      const econ = r.shares === leg.maxShares ? leg.standaloneEcon : yield* evalLegAt(leg, r.shares)
+      if (
+        econ.conservativeStopLossMicros > leg.perOrderRiskBudgetMicros ||
+        econ.exposureNotionalMicros > leg.maxSymbolExposureMicros
+      ) {
+        return null
+      }
+      sumRisk += econ.conservativeStopLossMicros
+      sumExposure += econ.exposureNotionalMicros
+      sumBp += econ.requiredBuyingPowerMicros
+      finalMap.set(leg.symbol, { shares: r.shares, econ })
+    }
+    if (sumRisk > riskBudgetMicros || sumExposure > exposureBudgetMicros || sumBp > buyingPowerMicros) {
+      return null
+    }
+    return finalMap
+  })
