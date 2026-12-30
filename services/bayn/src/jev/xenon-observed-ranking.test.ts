@@ -2525,9 +2525,12 @@ describe('V60 observed P2 technical completeness ranking end-to-end', () => {
         readonly computedAtOffsetMs?: number
         readonly availableAtOffsetMs?: number
       }[],
-    ): NonNullable<Parameters<typeof makeObservedEntryFixture>[0]>['patchCut'] =>
+    ): NonNullable<Parameters<typeof makeObservedEntryFixture>[0]>['patchCut'] & {} =>
     (cut: StreamingFixtureCut, { query, bars, endMs, observedAt }) => {
-      let projection = { ...cut.projection, technicalTopic: TECHNICAL_FEATURES_TOPIC }
+      let projection: StreamingFixtureCut['projection'] = {
+        ...cut.projection,
+        technicalTopic: TECHNICAL_FEATURES_TOPIC,
+      }
       const rollingTopic = cut.projection.features.get(entries[0]!.symbol)![0]!.topic
       const baseMs = Date.parse(observedAt)
       for (const [idx, entry] of entries.entries()) {
@@ -2542,7 +2545,7 @@ describe('V60 observed P2 technical completeness ranking end-to-end', () => {
           .toSorted((left, right) => Date.parse(left.eventAt) - Date.parse(right.eventAt))
         const computedAtMs = baseMs + (entry.computedAtOffsetMs ?? 0)
         const availableAtMs = baseMs + (entry.availableAtOffsetMs ?? 0)
-        const material: TechnicalMarketFeature['material'] = {
+        const material = {
           ...technicalFixture.material,
           symbol: entry.symbol,
           universeId: query.universeId,
@@ -2739,7 +2742,6 @@ describe('V60 observed P2 technical completeness ranking end-to-end', () => {
   })
 
   test('future-dated or mismatched technical receipt fails closed to unobserved and cannot displace AMD', () => {
-    const opts: JevTradingSignalOptions = { featureFlags: OBSERVED_ON_FLAGS }
     // Future computedAtMs (+1000ms past observedAt) must be rejected by verifiedTechnical -> AVGO is null -> AMD wins.
     const futureComputed = makeObservedEntryFixture({
       minute: 180,
@@ -2872,7 +2874,7 @@ describe('V60 observed P2 technical completeness ranking end-to-end', () => {
     const batchResult = await buildBatchResultForFixture(
       {
         ...fixture,
-        makePricingSnapshot: (syms: readonly string[], observedAt: string) => ({
+        makePricingSnapshot: (_syms: readonly string[], observedAt: string) => ({
           ...fixture.snapshot,
           manifest: {
             ...fixture.snapshot.manifest,
@@ -2898,7 +2900,9 @@ describe('V60 observed P2 technical completeness ranking end-to-end', () => {
         decisionBars: fixture.snapshot.bars,
         pricingManifest: fixture.snapshot.manifest,
         pricingQuote: fixture.snapshot.latestQuotes[sym],
-        xenonHistory: fixture.observation.payload.xenonHistory,
+        ...(fixture.observation.payload.xenonHistory === undefined
+          ? {}
+          : { xenonHistory: fixture.observation.payload.xenonHistory }),
       })
       expect(submit.admitted).toBe(true)
     }
