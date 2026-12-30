@@ -10,12 +10,11 @@ import {
   SymbolSchema,
   UnsignedMicrosSchema,
 } from '../../schemas'
-import { newYorkDateFromEpochMillis } from '../../time'
 import { marketFeatureClockSkewAllowanceMs } from '../features/contract'
 import type { IntradaySnapshotQuery } from '../intraday/model'
-import { intradayEquityClockSession, intradayInstantNanos } from '../intraday/time'
+import { intradayInstantNanos } from '../intraday/time'
 import type { StreamingProjection } from './projection'
-import { canonicalRawTimestamp, marketSourceKind, type KafkaMarketRecord, type StreamingUniverse } from './raw-events'
+import { marketSourceKind, type KafkaMarketRecord, type StreamingUniverse } from './raw-events'
 import { decodeTaSignal, type TaSignal } from './ta-signal'
 
 export const taSignalPt1sMaximumAgeMs = 30_000
@@ -23,16 +22,14 @@ export const taSignalMaximumRetainedPt1mWindows = 4
 export const taSignalMaximumRetainedPt1sWindows = 64
 export const taSignalMaximumRetainedRevisionsPerWindow = 4
 export const taSignalMaximumRejections = 256
+const taSignalMaximumRecentRecordHashesPerPartition = 256
 
 const maximumTimestampMs = 253402300799999
 const maximumPartition = 2_147_483_647
 const maximumOffset = 9_223_372_036_854_775_807n
 const offsetPattern = /^(?:0|[1-9][0-9]*)$/
 const nanosPerMillisecond = 1_000_000n
-const pt1sDurationNanos = 1_000_000_000n
-const pt1mDurationNanos = 60_000_000_000n
 const pt1sMaximumAgeNanos = BigInt(taSignalPt1sMaximumAgeMs) * nanosPerMillisecond
-const clockSkewAllowanceNanos = BigInt(marketFeatureClockSkewAllowanceMs) * nanosPerMillisecond
 
 const Timestamp = NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(maximumTimestampMs))
 
@@ -86,11 +83,30 @@ export interface SymbolTaSignalWindows {
   readonly pt1m: readonly ObservedTaSignal[]
 }
 
+export interface TaSignalConflict {
+  readonly availableAtMs: number
+  readonly sequence: number
+  readonly offset: string
+}
+
+export interface DiscardedTaSignalConflict {
+  readonly sequence: number
+  readonly earliestAvailableAtMs: number
+}
+
+export interface RetainedTaSignalRecordHash {
+  readonly offset: string
+  readonly recordHash: string
+}
+
 export interface TaSignalsProjection {
   readonly topic?: string
   readonly symbols: ReadonlyMap<string, SymbolTaSignalWindows>
   readonly rejections: readonly TaSignalRejection[]
   readonly conflictThroughSequence: number
+  readonly conflictsByPartition?: ReadonlyMap<string, readonly TaSignalConflict[]>
+  readonly discardedConflictsByPartition?: ReadonlyMap<string, DiscardedTaSignalConflict>
+  readonly recentRecordHashes?: ReadonlyMap<string, readonly RetainedTaSignalRecordHash[]>
 }
 
 export const emptyTaSignalsProjection = (topic?: string): TaSignalsProjection => ({
@@ -98,6 +114,9 @@ export const emptyTaSignalsProjection = (topic?: string): TaSignalsProjection =>
   symbols: new Map(),
   rejections: [],
   conflictThroughSequence: 0,
+  conflictsByPartition: new Map(),
+  discardedConflictsByPartition: new Map(),
+  recentRecordHashes: new Map(),
 })
 
 const compareOffsets = (left: string, right: string): number => {
@@ -120,12 +139,6 @@ const decodeCanonicalBase64 = (value: string): Buffer | null => {
   return bytes.byteLength > 0 && bytes.toString('base64') === value ? bytes : null
 }
 
-const isApprovedSource = (source: string | null | undefined): boolean =>
-  source === undefined || source === null || source === 'ta' || source === 'ws'
-
-const signalMetadata = (signal: TaSignal): { readonly isFinal?: boolean | null; readonly source?: string | null } =>
-  signal
-
 const rejectTaSignal = (
   state: StreamingProjection,
   record: KafkaMarketRecord,
@@ -142,21 +155,50 @@ const rejectTaSignal = (
     reason,
     ...(conflict ? { conflict: true } : {}),
   }
-  const rejections = [...state.taSignals.rejections, rejection]
-  const discarded =
-    rejections.length > taSignalMaximumRejections
-      ? rejections[rejections.length - taSignalMaximumRejections - 1]
-      : undefined
-  const conflictThroughSequence =
-    discarded?.conflict === true
-      ? Math.max(state.taSignals.conflictThroughSequence, discarded.sequence)
-      : state.taSignals.conflictThroughSequence
+  const rejections = [...state.taSignals.rejections, rejection].slice(-taSignalMaximumRejections)
+  if (!conflict) {
+    return {
+      ...state,
+      taSignals: {
+        ...state.taSignals,
+        rejections,
+      },
+    }
+  }
+  const key = `${record.topic}:${record.partition}`
+  const conflictsByPartition = new Map(state.taSignals.conflictsByPartition ?? [])
+  const priorPartitionConflicts = conflictsByPartition.get(key) ?? []
+  const nextPartitionConflicts = [
+    ...priorPartitionConflicts,
+    { availableAtMs, sequence: state.sequence, offset: record.offset },
+  ]
+  let conflictThroughSequence = state.taSignals.conflictThroughSequence
+  let discardedConflictsByPartition = state.taSignals.discardedConflictsByPartition
+  if (nextPartitionConflicts.length > taSignalMaximumRejections) {
+    const discarded = nextPartitionConflicts[0]
+    if (discarded !== undefined) {
+      const nextDiscarded = new Map(discardedConflictsByPartition ?? [])
+      const priorDiscarded = nextDiscarded.get(key)
+      nextDiscarded.set(key, {
+        sequence: Math.max(priorDiscarded?.sequence ?? 0, discarded.sequence),
+        earliestAvailableAtMs:
+          priorDiscarded === undefined
+            ? discarded.availableAtMs
+            : Math.min(priorDiscarded.earliestAvailableAtMs, discarded.availableAtMs),
+      })
+      discardedConflictsByPartition = nextDiscarded
+      conflictThroughSequence = Math.max(conflictThroughSequence, discarded.sequence)
+    }
+  }
+  conflictsByPartition.set(key, nextPartitionConflicts.slice(-taSignalMaximumRejections))
   return {
     ...state,
     taSignals: {
       ...state.taSignals,
-      rejections: rejections.slice(-taSignalMaximumRejections),
+      rejections,
       conflictThroughSequence,
+      conflictsByPartition,
+      ...(discardedConflictsByPartition === undefined ? {} : { discardedConflictsByPartition }),
     },
   }
 }
@@ -233,7 +275,11 @@ export const incorporateTaSignalRecord = (
     record.partition > maximumPartition ||
     !offsetPattern.test(record.offset) ||
     BigInt(record.offset) > maximumOffset ||
-    (record.timestampMs !== undefined && (!Number.isSafeInteger(record.timestampMs) || record.timestampMs < 0))
+    (record.timestampMs !== undefined &&
+      (!Number.isSafeInteger(record.timestampMs) ||
+        record.timestampMs < 0 ||
+        record.timestampMs > maximumTimestampMs ||
+        record.timestampMs > availableAtMs + marketFeatureClockSkewAllowanceMs))
   ) {
     return rejectTaSignal(previous, record, availableAtMs, 'invalid-ta-signal-transport')
   }
@@ -245,11 +291,25 @@ export const incorporateTaSignalRecord = (
   const priorOffset = previous.offsets.get(key)
   if (priorOffset !== undefined && BigInt(record.offset) <= BigInt(priorOffset)) {
     const retained = findRetainedTaSignal(previous.taSignals, record.topic, record.partition, record.offset)
-    return retained !== undefined && retained.recordHash !== recordHash
-      ? rejectTaSignal(previous, record, availableAtMs, 'conflicting-immutable-ta-signal-record', true)
-      : previous
+    const recent = previous.taSignals.recentRecordHashes?.get(key)
+    const priorHash = retained?.recordHash ?? recent?.find((entry) => entry.offset === record.offset)?.recordHash
+    if (priorHash !== undefined) {
+      return priorHash !== recordHash
+        ? rejectTaSignal(previous, record, availableAtMs, 'conflicting-immutable-ta-signal-record', true)
+        : previous
+    }
+    if (recent !== undefined && recent.length > 0 && BigInt(record.offset) >= BigInt(recent[0]!.offset)) {
+      return rejectTaSignal(previous, record, availableAtMs, 'conflicting-immutable-ta-signal-record', true)
+    }
+    return previous
   }
   const sequence = previous.sequence + 1
+  const recentRecordHashes = new Map(previous.taSignals.recentRecordHashes ?? [])
+  const priorRecent = recentRecordHashes.get(key) ?? []
+  recentRecordHashes.set(
+    key,
+    [...priorRecent, { offset: record.offset, recordHash }].slice(-taSignalMaximumRecentRecordHashesPerPartition),
+  )
   const state: StreamingProjection = {
     ...previous,
     sequence,
@@ -263,68 +323,23 @@ export const incorporateTaSignalRecord = (
     taSignals: {
       ...previous.taSignals,
       topic: record.topic,
+      recentRecordHashes,
     },
   }
   const bytes = decodeCanonicalBase64(record.value)
   if (bytes === null) return rejectTaSignal(state, record, availableAtMs, 'invalid-ta-signal-base64')
-  const parsed = decodeTaSignal(bytes)
+  const parsed = decodeTaSignal(bytes, { observedAtMs: availableAtMs })
   if (Result.isFailure(parsed)) return rejectTaSignal(state, record, availableAtMs, parsed.failure.reason)
   const signal = parsed.success
-  const meta = signalMetadata(signal)
-  const window = signal.window
-  if (
-    !universe.symbols.includes(signal.symbol) ||
-    window === null ||
-    window === undefined ||
-    (window.size !== 'PT1S' && window.size !== 'PT1M') ||
-    typeof window.start !== 'string' ||
-    typeof window.end !== 'string' ||
-    meta.isFinal === false ||
-    !isApprovedSource(meta.source)
-  ) {
+  if (!universe.symbols.includes(signal.symbol) || signal.session !== 'regular') {
     return state
   }
-  const startResult = canonicalRawTimestamp(window.start)
-  const endResult = canonicalRawTimestamp(window.end)
-  const eventResult = canonicalRawTimestamp(signal.eventTs)
-  const ingestResult = canonicalRawTimestamp(signal.ingestTs)
-  if (
-    Result.isFailure(startResult) ||
-    Result.isFailure(endResult) ||
-    Result.isFailure(eventResult) ||
-    Result.isFailure(ingestResult)
-  ) {
-    return rejectTaSignal(state, record, availableAtMs, 'invalid-ta-signal-timestamp')
-  }
-  const windowSize: TaSignalWindowSize = window.size
-  const windowStartNanos = intradayInstantNanos(startResult.success)
-  const windowEndNanos = intradayInstantNanos(endResult.success)
-  const eventNanos = intradayInstantNanos(eventResult.success)
-  const ingestNanos = intradayInstantNanos(ingestResult.success)
-  const expectedDurationNanos = windowSize === 'PT1M' ? pt1mDurationNanos : pt1sDurationNanos
-  if (
-    windowEndNanos - windowStartNanos !== expectedDurationNanos ||
-    windowStartNanos % expectedDurationNanos !== 0n ||
-    eventNanos < windowStartNanos ||
-    eventNanos > windowEndNanos
-  ) {
-    return rejectTaSignal(state, record, availableAtMs, 'invalid-ta-signal-window')
-  }
-  const windowStartMs = Number(windowStartNanos / nanosPerMillisecond)
-  const windowEndMs = Number(windowEndNanos / nanosPerMillisecond)
-  if (
-    intradayEquityClockSession(startResult.success) !== 'regular' ||
-    intradayEquityClockSession(new Date(windowEndMs - 1).toISOString()) !== 'regular' ||
-    newYorkDateFromEpochMillis(windowStartMs) !== newYorkDateFromEpochMillis(windowEndMs - 1)
-  ) {
-    return state
-  }
-  if (
-    ingestNanos > (BigInt(availableAtMs + marketFeatureClockSkewAllowanceMs) + 1n) * nanosPerMillisecond - 1n ||
-    ingestNanos + clockSkewAllowanceNanos < windowEndNanos
-  ) {
-    return rejectTaSignal(state, record, availableAtMs, 'invalid-ta-signal-availability')
-  }
+  const windowSize: TaSignalWindowSize = signal.window.size
+  const windowStartMs = signal.window.startMs
+  const windowEndMs = signal.window.endMs
+  const windowStartNanos = BigInt(windowStartMs) * nanosPerMillisecond
+  const windowEndNanos = BigInt(windowEndMs) * nanosPerMillisecond
+  const ingestNanos = intradayInstantNanos(signal.ingestTs)
   const incoming: ObservedTaSignal = {
     value: signal,
     rawValue: record.value,
@@ -372,21 +387,48 @@ export const selectTaSignals = (
   const observedAtMs = Date.parse(query.observedAt)
   const observedAtNanos = intradayInstantNanos(query.observedAt)
   const rangeEndNanos = intradayInstantNanos(query.rangeEndAt)
+  const hasPartitionConflict = (entry: ObservedTaSignal): boolean => {
+    const key = `${entry.topic}:${entry.partition}`
+    if (state.conflictsByPartition !== undefined || state.discardedConflictsByPartition !== undefined) {
+      const discarded = state.discardedConflictsByPartition?.get(key)
+      if (
+        discarded !== undefined &&
+        discarded.earliestAvailableAtMs <= observedAtMs &&
+        entry.sequence <= discarded.sequence
+      ) {
+        return true
+      }
+      const conflicts = state.conflictsByPartition?.get(key)
+      if (
+        conflicts !== undefined &&
+        conflicts.some((conflict) => conflict.availableAtMs <= observedAtMs && conflict.sequence >= entry.sequence)
+      ) {
+        return true
+      }
+      return false
+    }
+    return (
+      entry.sequence <= state.conflictThroughSequence ||
+      state.rejections.some(
+        (rejection) =>
+          rejection.conflict === true &&
+          rejection.topic === entry.topic &&
+          rejection.partition === entry.partition &&
+          rejection.availableAtMs <= observedAtMs &&
+          rejection.sequence >= entry.sequence,
+      )
+    )
+  }
   const eligible = (entry: ObservedTaSignal): boolean =>
     entry.availableAtMs <= observedAtMs &&
     entry.ingestNanos <= observedAtNanos &&
     entry.windowEndNanos <= observedAtNanos &&
-    newYorkDateFromEpochMillis(entry.windowStartMs) === query.sessionDate &&
-    newYorkDateFromEpochMillis(entry.windowEndMs - 1) === query.sessionDate &&
+    entry.value.sessionDate === query.sessionDate &&
     entry.windowStartMs >= sessionOpenMs &&
     entry.windowEndMs <= sessionCloseMs &&
-    entry.sequence > state.conflictThroughSequence &&
-    !state.rejections.some(
-      (rejection) =>
-        rejection.conflict === true && rejection.availableAtMs <= observedAtMs && rejection.sequence >= entry.sequence,
-    )
+    !hasPartitionConflict(entry)
   const selected: ObservedTaSignal[] = []
-  for (const symbol of symbols) {
+  for (const symbol of new Set(symbols)) {
     const windows = state.symbols.get(symbol)
     if (windows === undefined) continue
     let bestPt1m: ObservedTaSignal | undefined
@@ -431,8 +473,9 @@ export const taSignalsSnapshotEvidence = (
 export const verifyRecordedTaSignalReceipt = (receipt: TaSignalReceipt): Result.Result<TaSignal, string> => {
   const bytes = decodeCanonicalBase64(receipt.value)
   if (bytes === null) return Result.fail('Recorded TA signal is not canonical base64')
-  const parsed = decodeTaSignal(bytes)
+  const parsed = decodeTaSignal(bytes, { observedAtMs: receipt.availableAtMs })
   if (Result.isFailure(parsed)) return Result.fail(`Recorded TA signal failed decoding: ${parsed.failure.reason}`)
+  if (parsed.success.session !== 'regular') return Result.fail('Recorded TA signal must belong to the regular session')
   if (parsed.success.symbol !== receipt.symbol) return Result.fail('Recorded TA signal symbol differs from its receipt')
   return Result.succeed(parsed.success)
 }
