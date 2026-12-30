@@ -16,6 +16,7 @@ export class CycleDecisionBuildError extends Data.TaggedError('CycleDecisionBuil
   readonly message: string
   readonly readiness?: DecisionReadiness
   readonly entryAbstention?: ProtectedEntryTarget
+  readonly awaitingDurableInferenceResult?: true
   readonly cause?: unknown
 }> {}
 

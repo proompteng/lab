@@ -500,6 +500,42 @@ describe('hft-ofi-buckets', () => {
     expect(selectTrailingCompleted5sTradeRange(state, 'NVDA', isoAt(5_000), cut)).toBeUndefined()
   })
 
+  test('selectTrailingCompleted5sTradeRange emits exact start/end provenance, enforces cutoff age, and isolates per-bucket ingestion lag', () => {
+    let state = emptyHftOfiProjection()
+    // Sparse MSFT trade 17.101s before evaluation (bucket [0, 5s) evaluated at 20.000s => 15s end age, 17.101s print age)
+    state = incorporateHftOfiTradeTick(state, makeTradeTick('MSFT', 2_899, 417_600_000n, 10n))
+    state = incorporateHftOfiTradeTick(state, makeTradeTick('MSFT', 3_000, 418_000_000n, 20n))
+    state = incorporateHftOfiTradeTick(state, makeTradeTick('MSFT', 3_100, 417_950_000n, 15n))
+    const sparse = selectTrailingCompleted5sTradeRange(state, 'MSFT', isoAt(20_000))
+    expect(sparse).toEqual({
+      bucketStartAt: isoAt(0),
+      bucketEndAt: isoAt(5_000),
+      highPriceMicros: '418000000',
+      lowPriceMicros: '417600000',
+      closePriceMicros: '417950000',
+      tradeCount: 3,
+    })
+    // Exact 30s cutoff from bucket end is inclusive; +1ns is stale
+    expect(selectTrailingCompleted5sTradeRange(state, 'MSFT', isoAt(35_000))?.bucketEndAt).toBe(isoAt(5_000))
+    expect(selectTrailingCompleted5sTradeRange(state, 'MSFT', '2026-11-24T14:51:35.000000001Z')).toBeUndefined()
+    // Invalid maximumAgeMs or non-5s bucketDurationMs fail closed
+    expect(selectTrailingCompleted5sTradeRange(state, 'MSFT', isoAt(20_000), { maximumAgeMs: -1 })).toBeUndefined()
+    expect(selectTrailingCompleted5sTradeRange(state, 'MSFT', isoAt(20_000), { maximumAgeMs: 1.5 })).toBeUndefined()
+    const non5s = incorporateHftOfiTradeTick(
+      emptyHftOfiProjection({ bucketDurationMs: 1_000, maxBucketsPerSymbol: 12 }),
+      makeTradeTick('MSFT', 0, 418_000_000n, 10n),
+    )
+    expect(selectTrailingCompleted5sTradeRange(non5s, 'MSFT', isoAt(5_000))).toBeUndefined()
+
+    // Per-bucket future ingestedAtNanos poisons only the newer bucket while preserving the earlier on-time bucket
+    state = incorporateHftOfiTradeTick(state, {
+      ...makeTradeTick('MSFT', 11_000, 419_000_000n, 10n),
+      ingestedAtNanos: nanosAt(20_001),
+    })
+    expect(selectTrailingCompleted5sTradeRange(state, 'MSFT', isoAt(20_000))).toEqual(sparse)
+    expect(selectTrailingCompleted5sTradeRange(state, 'MSFT', isoAt(20_001))?.bucketStartAt).toBe(isoAt(10_000))
+  })
+
   test('an evicted baseline still bounds the availability of signed flow, not the independent price range', () => {
     let state = emptyHftOfiProjection({ bucketDurationMs: 5_000, maxBucketsPerSymbol: 1 })
     const late = { availableAtMs: BASE_MS + 10_001 }

@@ -5,6 +5,7 @@ import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
 import { featureBarContentHash } from '../market-data/features/contract'
 import technicalFixture from '../market-data/features/fixtures/technical-indicators-v1.json'
+import technicalFixtureV3 from '../market-data/features/fixtures/technical-indicators-v3.json'
 import {
   decodeTechnicalMarketFeature,
   TechnicalReadiness,
@@ -149,6 +150,7 @@ export const attachTechnicalFeatureToCut = (options: {
   readonly symbolBars: readonly IntradayBar[]
   readonly values: TechnicalMarketFeature['material']['values']
   readonly producerRevision: string
+  readonly definition?: 'v2' | 'v3'
   readonly windowStartMs?: number
   readonly windowEndMs?: number
   readonly computedAtMs?: number
@@ -160,8 +162,9 @@ export const attachTechnicalFeatureToCut = (options: {
   }
   const ordered = symbolBars.toSorted((left, right) => Date.parse(left.eventAt) - Date.parse(right.eventAt))
   const computedAtMs = options.computedAtMs ?? Date.parse(query.observedAt)
+  const baseMaterial = options.definition === 'v3' ? technicalFixtureV3.material : technicalFixture.material
   const material = {
-    ...technicalFixture.material,
+    ...baseMaterial,
     symbol,
     universeId: query.universeId,
     universeSymbolHash: query.universeSymbolHash,
