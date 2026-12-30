@@ -1528,6 +1528,11 @@ export class XenonIntradayCorePlanner {
         const obsQuotes = this.projectObserved(input.observedRanking.quotes)
         const obsStats = this.projectObserved(input.observedRanking.windowStats)
         if (obsQuotes.length !== nSym || obsStats.length !== nSym) return orders
+        const budget = this.sizing.p2NetBudgetEquityFraction * this.equityUsd
+        const coreRiskCap = ((this.sizing.riskBudgetBps / 10_000) * this.equityUsd) / (this.policy.p2StopBps / 10_000)
+        const etfRiskCap = ((this.sizing.riskBudgetBps / 10_000) * this.equityUsd) / (this.policy.etfStopBps / 10_000)
+        const coreTargetUsd = Math.min(this.sizing.p2EquityCapUsd * vsc, coreRiskCap, budget)
+        const etfTargetUsd = Math.min(this.sizing.etfCapUsd * vsc, etfRiskCap, budget)
         const selected = selectObservedP2Candidates({
           policy: this.policy,
           symbols: this.symbols,
@@ -1538,6 +1543,7 @@ export class XenonIntradayCorePlanner {
           atr,
           dvol: dv,
           observed: { quotes: obsQuotes, windowStats: obsStats },
+          targetNotionalUsd: { coreUsd: coreTargetUsd, etfUsd: etfTargetUsd },
           ...(input.eligibleCandidate === undefined ? {} : { eligibleCandidate: input.eligibleCandidate }),
           ...(input.pinnedSymbols === undefined ? {} : { pinnedSymbols: input.pinnedSymbols }),
         })
@@ -1545,7 +1551,6 @@ export class XenonIntradayCorePlanner {
         this.lastRqBenchmarkAtr10Bps = selected.rqBenchmarkAtr10Bps
         this.lastObservedP2 = selected
         if (selected.side !== null) {
-          const budget = this.sizing.p2NetBudgetEquityFraction * this.equityUsd
           let used = 0.0
           for (const leg of selected.coreLegs) {
             const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - used)

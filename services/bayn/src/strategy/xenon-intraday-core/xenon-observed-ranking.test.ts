@@ -10,6 +10,7 @@ import {
 } from './policy'
 import {
   computeObservedAtr10Bps,
+  computeObservedP2CapacityFactor,
   OBSERVED_P2_RANKING_CONFIG,
   observedP2ContinuationRejection,
   selectObservedP2Candidates,
@@ -1447,5 +1448,354 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         atrBps: 180,
       }),
     ).toContain('VWAP')
+  })
+})
+
+describe('capacity-aware observed P2 ranking normalized by target notional', () => {
+  test('computeObservedP2CapacityFactor stays smooth in (0, 1), scales beyond $45k, and rejects invalid inputs', () => {
+    const f45 = computeObservedP2CapacityFactor({
+      targetNotionalUsd: 108_000,
+      sideTobUsd: 45_000,
+      windowDollarVolumeUsd: 12_000_000,
+    })
+    const f100 = computeObservedP2CapacityFactor({
+      targetNotionalUsd: 108_000,
+      sideTobUsd: 100_000,
+      windowDollarVolumeUsd: 12_000_000,
+    })
+    const f250 = computeObservedP2CapacityFactor({
+      targetNotionalUsd: 108_000,
+      sideTobUsd: 250_000,
+      windowDollarVolumeUsd: 12_000_000,
+    })
+    expect(f45).toBeGreaterThan(0)
+    expect(f45).toBeLessThan(f100)
+    expect(f100).toBeLessThan(f250)
+    expect(f250).toBeLessThan(1)
+
+    const lowTurnover = computeObservedP2CapacityFactor({
+      targetNotionalUsd: 108_000,
+      sideTobUsd: 90_000,
+      windowDollarVolumeUsd: 600_000,
+    })
+    const highTurnover = computeObservedP2CapacityFactor({
+      targetNotionalUsd: 108_000,
+      sideTobUsd: 90_000,
+      windowDollarVolumeUsd: 30_000_000,
+    })
+    expect(lowTurnover).toBeGreaterThan(0)
+    expect(lowTurnover).toBeLessThan(highTurnover)
+    expect(highTurnover).toBeLessThan(1)
+
+    const at1x = computeObservedP2CapacityFactor({
+      targetNotionalUsd: 36_000,
+      sideTobUsd: 90_000,
+      windowDollarVolumeUsd: 12_000_000,
+    })
+    const at3x = computeObservedP2CapacityFactor({
+      targetNotionalUsd: 108_000,
+      sideTobUsd: 90_000,
+      windowDollarVolumeUsd: 12_000_000,
+    })
+    expect(at3x).toBeGreaterThan(0)
+    expect(at3x).toBeLessThan(at1x)
+    expect(at1x).toBeLessThan(1)
+
+    for (const bad of [
+      { targetNotionalUsd: 0, sideTobUsd: 50_000, windowDollarVolumeUsd: 10_000_000 },
+      { targetNotionalUsd: -1, sideTobUsd: 50_000, windowDollarVolumeUsd: 10_000_000 },
+      { targetNotionalUsd: Number.NaN, sideTobUsd: 50_000, windowDollarVolumeUsd: 10_000_000 },
+      { targetNotionalUsd: 36_000, sideTobUsd: 0, windowDollarVolumeUsd: 10_000_000 },
+      { targetNotionalUsd: 36_000, sideTobUsd: 50_000, windowDollarVolumeUsd: 0 },
+      { targetNotionalUsd: 36_000, sideTobUsd: 50_000, windowDollarVolumeUsd: Number.POSITIVE_INFINITY },
+      { targetNotionalUsd: 36_000, sideTobUsd: 50_000, windowDollarVolumeUsd: 10_000_000, lookbackMinutes: 0 },
+    ]) {
+      expect(computeObservedP2CapacityFactor(bad)).toBeNaN()
+    }
+  })
+
+  test('rotates sector leadership from moderate depth at 1x to deeper higher-turnover peer at 3x', () => {
+    const options = {
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, AMD: 115, NVDA: 70 },
+      quotes: {
+        AMD: makeQuote(101.15, 2, 45_000, 45_000),
+        NVDA: makeQuote(100.7, 2, 150_000, 150_000),
+      },
+      stats: {
+        AMD: makeStats({
+          retRecentBps: 20,
+          windowVwap: 101.0,
+          windowDollarVolumeUsd: 6_000_000,
+          pathEfficiency: 0.75,
+        }),
+        NVDA: makeStats({
+          retRecentBps: 15,
+          windowVwap: 100.6,
+          windowDollarVolumeUsd: 36_000_000,
+          pathEfficiency: 0.75,
+        }),
+      },
+    }
+    const run = (riskMultiplier: typeof XENON_BASE_RISK_MULTIPLIER | typeof XENON_TRIPLE_RISK_MULTIPLIER) => {
+      const s = baseScenario({ ...options, riskMultiplier })
+      return s.makePlanner().onBar(180, {
+        totalMinutes: 390,
+        positions: [],
+        cm: s.cm,
+        vm: s.vm,
+        c150: s.c150,
+        valM: s.valM,
+        val150: s.val150,
+        observedRanking: { quotes: s.quotes, windowStats: s.windowStats },
+      })
+    }
+
+    const orders1x = run(XENON_BASE_RISK_MULTIPLIER).filter((o) => o.action === 'ENTER')
+    const orders3x = run(XENON_TRIPLE_RISK_MULTIPLIER).filter((o) => o.action === 'ENTER')
+    const orders3xReplay = run(XENON_TRIPLE_RISK_MULTIPLIER).filter((o) => o.action === 'ENTER')
+
+    expect(orders1x.find((o) => o.tag === 'P2_MID_SEMI')?.symbol).toBe('AMD')
+    expect(orders3x.find((o) => o.tag === 'P2_MID_SEMI')?.symbol).toBe('NVDA')
+    expect(orders3x).toEqual(orders3xReplay)
+  })
+
+  test('demotes tiny touch and weak turnover behind strong peer without adding an eligibility gate', () => {
+    const contested = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, AMD: 100, NVDA: 70 },
+      quotes: {
+        AMD: makeQuote(101.0, 2, 6_000, 6_000),
+        NVDA: makeQuote(100.7, 2, 120_000, 120_000),
+      },
+      stats: {
+        AMD: makeStats({
+          retRecentBps: 20,
+          windowVwap: 100.9,
+          windowDollarVolumeUsd: 600_000,
+          pathEfficiency: 0.75,
+        }),
+        NVDA: makeStats({
+          retRecentBps: 15,
+          windowVwap: 100.6,
+          windowDollarVolumeUsd: 30_000_000,
+          pathEfficiency: 0.75,
+        }),
+      },
+    })
+    const contestedSel = selectObservedP2Candidates({
+      ...contested,
+      policy,
+      symbols,
+      observed: contested,
+      targetNotionalUsd: { coreUsd: 36_000, etfUsd: 45_000 },
+    })
+    expect(contestedSel.coreLegs.find((c) => c.cluster === 'SEMICONDUCTORS')?.sym).toBe('NVDA')
+
+    const solo = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, AMD: 100 },
+      quotes: Object.fromEntries(
+        symbols.map((s) => [s.symbol, s.symbol === 'AMD' ? makeQuote(101.0, 2, 6_000, 6_000) : null]),
+      ),
+      stats: {
+        AMD: makeStats({
+          retRecentBps: 20,
+          windowVwap: 100.9,
+          windowDollarVolumeUsd: 600_000,
+          pathEfficiency: 0.75,
+        }),
+      },
+    })
+    const soloSel = selectObservedP2Candidates({
+      ...solo,
+      policy,
+      symbols,
+      observed: solo,
+      targetNotionalUsd: { coreUsd: 108_000, etfUsd: 130_000 },
+    })
+    expect(soloSel.coreLegs).toHaveLength(1)
+    expect(soloSel.coreLegs[0]?.sym).toBe('AMD')
+    if (soloSel.coreLegs[0] && !soloSel.coreLegs[0].pinned) {
+      expect(Number.isFinite(soloSel.coreLegs[0].score)).toBe(true)
+      expect(soloSel.coreLegs[0].score).toBeGreaterThan(0)
+    }
+  })
+
+  test('differentiates identical $90k touch by causal 30m turnover and breaks ETF ties beyond $45k at 3x', () => {
+    const turnover = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, AMD: 80, NVDA: 80 },
+      quotes: {
+        AMD: makeQuote(100.8, 2, 90_000, 90_000),
+        NVDA: makeQuote(100.8, 2, 90_000, 90_000),
+      },
+      stats: {
+        AMD: makeStats({
+          retRecentBps: 15,
+          windowVwap: 100.7,
+          windowDollarVolumeUsd: 600_000,
+          pathEfficiency: 0.75,
+        }),
+        NVDA: makeStats({
+          retRecentBps: 15,
+          windowVwap: 100.7,
+          windowDollarVolumeUsd: 30_000_000,
+          pathEfficiency: 0.75,
+        }),
+      },
+    })
+    const turnoverSel = selectObservedP2Candidates({
+      ...turnover,
+      policy,
+      symbols,
+      observed: turnover,
+      targetNotionalUsd: { coreUsd: 108_000, etfUsd: 130_000 },
+    })
+    expect(turnoverSel.coreLegs.find((c) => c.cluster === 'SEMICONDUCTORS')?.sym).toBe('NVDA')
+
+    const etf = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 30, IWM: 30 },
+      quotes: {
+        QQQ: makeQuote(100.3, 2, 200_000, 200_000),
+        IWM: makeQuote(100.3, 2, 45_000, 45_000),
+      },
+      stats: {
+        QQQ: makeStats({
+          retRecentBps: 7.5,
+          windowVwap: 100.2,
+          windowDollarVolumeUsd: 50_000_000,
+          pathEfficiency: 0.75,
+        }),
+        IWM: makeStats({
+          retRecentBps: 7.5,
+          windowVwap: 100.2,
+          windowDollarVolumeUsd: 8_000_000,
+          pathEfficiency: 0.75,
+        }),
+      },
+    })
+    const etfSel = selectObservedP2Candidates({
+      ...etf,
+      policy,
+      symbols,
+      observed: etf,
+      targetNotionalUsd: { coreUsd: 108_000, etfUsd: 130_207.39 },
+    })
+    expect(etfSel.etfLegs.map((c) => c.sym)).toEqual(['QQQ'])
+  })
+
+  test('SHORT ranking uses bidNotionalUsd (never askNotionalUsd) normalized by target notional', () => {
+    const short = baseScenario({
+      defaultRet30Bps: -15,
+      ret30Bps: { QQQ: -35, AMD: -115, NVDA: -70 },
+      quotes: {
+        AMD: makeQuote(98.85, 2, 45_000, 500_000),
+        NVDA: makeQuote(99.3, 2, 150_000, 5_000),
+      },
+      stats: {
+        AMD: makeStats({
+          retRecentBps: -20,
+          windowVwap: 98.95,
+          windowDollarVolumeUsd: 6_000_000,
+          pathEfficiency: 0.75,
+        }),
+        NVDA: makeStats({
+          retRecentBps: -15,
+          windowVwap: 99.4,
+          windowDollarVolumeUsd: 36_000_000,
+          pathEfficiency: 0.75,
+        }),
+      },
+    })
+    const short1x = selectObservedP2Candidates({
+      ...short,
+      policy,
+      symbols,
+      observed: short,
+      targetNotionalUsd: { coreUsd: 36_000, etfUsd: 45_000 },
+    })
+    const short3x = selectObservedP2Candidates({
+      ...short,
+      policy,
+      symbols,
+      observed: short,
+      targetNotionalUsd: { coreUsd: 108_000, etfUsd: 130_207.39 },
+    })
+    expect(short1x.side).toBe(-1)
+    expect(short1x.coreLegs.find((c) => c.cluster === 'SEMICONDUCTORS')?.sym).toBe('AMD')
+    expect(short3x.coreLegs.find((c) => c.cluster === 'SEMICONDUCTORS')?.sym).toBe('NVDA')
+  })
+
+  test('normalizes by equity-bound riskCap when smaller equity caps notional below p2EquityCapUsd', () => {
+    const opts = {
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, AMD: 100, NVDA: 55 },
+      quotes: {
+        AMD: makeQuote(101.0, 2, 18_000, 18_000),
+        NVDA: makeQuote(100.55, 2, 100_000, 100_000),
+      },
+      stats: {
+        AMD: makeStats({
+          retRecentBps: 20,
+          windowVwap: 100.9,
+          windowDollarVolumeUsd: 2_400_000,
+          pathEfficiency: 0.75,
+        }),
+        NVDA: makeStats({
+          retRecentBps: 10,
+          windowVwap: 100.45,
+          windowDollarVolumeUsd: 24_000_000,
+          pathEfficiency: 0.75,
+        }),
+      },
+    }
+    const lowEquity = baseScenario({ ...opts, equityUsd: 30_000, riskMultiplier: XENON_BASE_RISK_MULTIPLIER })
+    const fullEquity = baseScenario({ ...opts, equityUsd: 93_005.28, riskMultiplier: XENON_BASE_RISK_MULTIPLIER })
+
+    const lowOrders = lowEquity.makePlanner().onBar(180, {
+      totalMinutes: 390,
+      positions: [],
+      cm: lowEquity.cm,
+      vm: lowEquity.vm,
+      c150: lowEquity.c150,
+      valM: lowEquity.valM,
+      val150: lowEquity.val150,
+      observedRanking: { quotes: lowEquity.quotes, windowStats: lowEquity.windowStats },
+    })
+    const fullOrders = fullEquity.makePlanner().onBar(180, {
+      totalMinutes: 390,
+      positions: [],
+      cm: fullEquity.cm,
+      vm: fullEquity.vm,
+      c150: fullEquity.c150,
+      valM: fullEquity.valM,
+      val150: fullEquity.val150,
+      observedRanking: { quotes: fullEquity.quotes, windowStats: fullEquity.windowStats },
+    })
+    expect(lowOrders.find((o) => o.action === 'ENTER' && o.tag === 'P2_MID_SEMI')?.symbol).toBe('AMD')
+    expect(fullOrders.find((o) => o.action === 'ENTER' && o.tag === 'P2_MID_SEMI')?.symbol).toBe('NVDA')
+  })
+
+  test('fails closed on invalid targetNotionalUsd', () => {
+    const s = baseScenario({ ret30Bps: { QQQ: 35, AMD: 80, MSFT: 70 } })
+    for (const targetNotionalUsd of [
+      { coreUsd: 0, etfUsd: 45_000 },
+      { coreUsd: 36_000, etfUsd: -1 },
+      { coreUsd: Number.NaN, etfUsd: 45_000 },
+      { coreUsd: 36_000, etfUsd: Number.POSITIVE_INFINITY },
+    ]) {
+      const sel = selectObservedP2Candidates({
+        ...s,
+        policy,
+        symbols,
+        observed: s,
+        targetNotionalUsd,
+      })
+      expect(sel.side).toBeNull()
+      expect(sel.coreLegs).toEqual([])
+      expect(sel.etfLegs).toEqual([])
+    }
   })
 })

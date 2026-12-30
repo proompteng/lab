@@ -549,7 +549,7 @@ describe('V60 Jev boundary integrity, controls, and policy preservation', () => 
     expect(v59XenonJevPolicyHash).toBe('77966361055af0a1a3a24c7ae9d03dcb9d06cc3e491d2efde128e062e67cfda4')
     expect(v59XenonJevCompletePolicyHash).toBe('0f4f4ea6c1de7484551bf1b27cce2c47bd86b0cbe322b124411eef6a9b17abcd')
     expect(v59EquityPolicyHash).toBe('4434dd22b49c179c597ed344c88618c0d60e03bfb1ae90ed79fb452bcf4e9d89')
-    expect(v60EquityPolicyHash).toBe('1b3ab9317849189b35aaf7ff66c5a233f99fc1585a6fd62b34b45f01146dafab')
+    expect(v60EquityPolicyHash).toBe('26b63866f153a900d09ddd3ccbeb70b47a264dc8e0b5f49af9b6a8bfe7e8a82a')
     expect(v60XenonJevPolicyHash).toMatch(/^[0-9a-f]{64}$/)
   })
 })

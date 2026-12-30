@@ -44,7 +44,7 @@ import {
   OBSERVED_ON_FLAGS,
   OBSERVED_TRIPLE_RISK_FLAGS,
 } from './xenon-risk.test-support'
-import { xenonEntryOrdersWithFeatures, xenonOrders } from './xenon-signals'
+import { evaluateXenonPlanWithFullBasket, xenonEntryOrdersWithFeatures, xenonOrders } from './xenon-signals'
 
 const { calendar, sessionDate, openAt: open, openMs, at } = xenonTestSession
 
@@ -1949,5 +1949,84 @@ describe('V60 observedMarket across F1/F3/P2, technical ablation, and V59 contro
       }
       expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(injected))).toBe(true)
     }
+  })
+})
+
+describe('V60 live call paths normalize P2 ranking by target notional at 1x vs 3x', () => {
+  const buildBarOverrides = (symbol: string, ret30Bps: number, volumePerBar: number, startMin = 150, endMin = 180) =>
+    Array.from({ length: endMin - startMin + 1 }, (_, i) => {
+      const minute = startMin + i
+      const frac = i / (endMin - startMin)
+      return {
+        symbol,
+        minute,
+        close: 100 * (1 + (ret30Bps * frac) / 10_000),
+        volume: volumePerBar,
+      }
+    })
+
+  test('evaluateXenonPlanWithFullBasket and xenonEntryOrdersWithFeatures rotate LONG and SHORT P2 legs between 1x and 3x', () => {
+    const longObs = makeObservation({
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, AMD: 115, NVDA: 70 },
+      bidSize: { AMD: 445, NVDA: 1_490 },
+      askSize: { AMD: 445, NVDA: 1_490 },
+      barOverrides: [...buildBarOverrides('AMD', 115, 2_000), ...buildBarOverrides('NVDA', 70, 12_000)],
+    })
+
+    const long1x = Result.getOrThrow(evaluateXenonPlanWithFullBasket(longObs, { featureFlags: OBSERVED_ON_FLAGS }))
+    const long3x = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(longObs, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS }),
+    )
+    const long3xFeatures = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(longObs, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS }),
+    )
+
+    expect(long1x.orders.find((o) => o.action === 'ENTER' && o.tag === 'P2_MID_SEMI')?.symbol).toBe('AMD')
+    expect(long3x.orders.find((o) => o.action === 'ENTER' && o.tag === 'P2_MID_SEMI')?.symbol).toBe('NVDA')
+    expect(long3xFeatures.find((c) => c.order.tag === 'P2_MID_SEMI')?.order.symbol).toBe('NVDA')
+    expect(long3xFeatures.find((c) => c.order.tag === 'P2_MID_SEMI')?.observedRanking).toBe(true)
+
+    // Deterministic replay at 3x
+    const long3xReplay = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(longObs, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS }),
+    )
+    expect(long3xReplay).toEqual(long3x)
+
+    // Observed ranking OFF and V59 remain unchanged
+    const off1x = Result.getOrThrow(evaluateXenonPlanWithFullBasket(longObs, { featureFlags: OBSERVED_OFF_FLAGS }))
+    const off3x = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(longObs, {
+        featureFlags: { ...OBSERVED_OFF_FLAGS, xenonTripleRisk: true },
+      }),
+    )
+    expect(off1x.orders.map((o) => (o.action === 'ENTER' ? o.symbol : o.action))).toEqual(
+      off3x.orders.map((o) => (o.action === 'ENTER' ? o.symbol : o.action)),
+    )
+    const v59Obs = { ...longObs, protocol: candidateJevProtocolV59Document }
+    expect(
+      Result.getOrThrow(evaluateXenonPlanWithFullBasket(v59Obs, { featureFlags: OBSERVED_ON_FLAGS })).orders,
+    ).toEqual(Result.getOrThrow(evaluateXenonPlanWithFullBasket(v59Obs, { featureFlags: OBSERVED_OFF_FLAGS })).orders)
+
+    // SHORT direction uses bid size (huge ask cannot rescue AMD at 3x) + causal 30m turnover
+    const shortObs = makeObservation({
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      defaultRet30Bps: -15,
+      ret30Bps: { QQQ: -35, AMD: -115, NVDA: -70 },
+      bidSize: { AMD: 455, NVDA: 1_510 },
+      askSize: { AMD: 5_000, NVDA: 50 },
+      barOverrides: [...buildBarOverrides('AMD', -115, 2_000), ...buildBarOverrides('NVDA', -70, 12_000)],
+    })
+    const short1x = Result.getOrThrow(evaluateXenonPlanWithFullBasket(shortObs, { featureFlags: OBSERVED_ON_FLAGS }))
+    const short3x = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(shortObs, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS }),
+    )
+    expect(short1x.orders.find((o) => o.action === 'ENTER' && o.tag === 'P2_MID_SEMI')?.symbol).toBe('AMD')
+    const short3xSemi = short3x.orders.find((o) => o.action === 'ENTER' && o.tag === 'P2_MID_SEMI')
+    expect(short3xSemi?.symbol).toBe('NVDA')
+    expect(short3xSemi?.action === 'ENTER' ? short3xSemi.side : undefined).toBe('SHORT')
   })
 })

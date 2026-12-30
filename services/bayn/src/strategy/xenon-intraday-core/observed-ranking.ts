@@ -1,4 +1,4 @@
-import type { XenonIntradayCorePolicy } from './policy'
+import { rollingXenonSchedule, type XenonIntradayCorePolicy } from './policy'
 import type { XenonCluster, XenonOrderSide, XenonSymbolMeta } from './signals'
 
 export const OBSERVED_P2_RANKING_CONFIG = Object.freeze({
@@ -16,8 +16,41 @@ export const OBSERVED_P2_RANKING_CONFIG = Object.freeze({
   maxCoreLegs: 2,
   maxCoreLegsPerCluster: 1,
   maxEtfLegs: 1,
-  liqRefMultiple: 15,
+  capacityTouchRefMultiple: 1,
+  capacityTurnoverPerMinuteRefMultiple: 4,
 } as const)
+
+export const computeObservedP2CapacityFactor = (input: {
+  readonly targetNotionalUsd: number
+  readonly sideTobUsd: number
+  readonly windowDollarVolumeUsd: number
+  readonly lookbackMinutes?: number
+}): number => {
+  const {
+    targetNotionalUsd,
+    sideTobUsd,
+    windowDollarVolumeUsd,
+    lookbackMinutes = rollingXenonSchedule.lookbackMinutes,
+  } = input
+  if (
+    !Number.isFinite(targetNotionalUsd) ||
+    targetNotionalUsd <= 0 ||
+    !Number.isFinite(sideTobUsd) ||
+    sideTobUsd <= 0 ||
+    !Number.isFinite(windowDollarVolumeUsd) ||
+    windowDollarVolumeUsd <= 0 ||
+    !Number.isFinite(lookbackMinutes) ||
+    lookbackMinutes <= 0
+  ) {
+    return Number.NaN
+  }
+  const config = OBSERVED_P2_RANKING_CONFIG
+  const touchCoverage = sideTobUsd / targetNotionalUsd
+  const turnoverPerMinCoverage = windowDollarVolumeUsd / lookbackMinutes / targetNotionalUsd
+  const touchFactor = touchCoverage / (touchCoverage + config.capacityTouchRefMultiple)
+  const turnoverFactor = turnoverPerMinCoverage / (turnoverPerMinCoverage + config.capacityTurnoverPerMinuteRefMultiple)
+  return Math.sqrt(touchFactor * turnoverFactor)
+}
 
 export interface XenonObservedQuote {
   readonly bidPrice: number
@@ -274,14 +307,37 @@ export const selectObservedP2Candidates = (input: {
   readonly atr: readonly number[]
   readonly dvol: readonly number[]
   readonly observed: XenonObservedP2Input
+  readonly targetNotionalUsd?: {
+    readonly coreUsd: number
+    readonly etfUsd: number
+  }
   readonly eligibleCandidate?: (symbol: string, side: XenonOrderSide) => boolean
   readonly pinnedSymbols?: ReadonlySet<string>
 }): XenonObservedP2Selection => {
-  const { policy, symbols, cm, c150, valM, val150, atr, dvol, observed, eligibleCandidate, pinnedSymbols } = input
+  const {
+    policy,
+    symbols,
+    cm,
+    c150,
+    valM,
+    val150,
+    atr,
+    dvol,
+    observed,
+    targetNotionalUsd,
+    eligibleCandidate,
+    pinnedSymbols,
+  } = input
+  const coreTargetUsd = targetNotionalUsd?.coreUsd ?? policy.p2EquityCapUsd
+  const etfTargetUsd = targetNotionalUsd?.etfUsd ?? policy.etfCapUsd
   const nSym = symbols.length
   if (
     !Number.isFinite(policy.minOrderNotionalUsd) ||
     policy.minOrderNotionalUsd <= 0 ||
+    !Number.isFinite(coreTargetUsd) ||
+    coreTargetUsd <= 0 ||
+    !Number.isFinite(etfTargetUsd) ||
+    etfTargetUsd <= 0 ||
     cm.length !== nSym ||
     c150.length !== nSym ||
     valM.length !== nSym ||
@@ -396,8 +452,18 @@ export const selectObservedP2Candidates = (input: {
   }
 
   const pinnedClusters = new Set(corePool.map((leg) => leg.cluster))
-  const logDenom = Math.log1p(config.liqRefMultiple)
-  for (const { si, sym, cluster, px, retBps, atrBps, pathEfficiency, spreadBps, sideTobUsd } of opportunities) {
+  for (const {
+    si,
+    sym,
+    cluster,
+    px,
+    retBps,
+    atrBps,
+    windowDollarVolumeUsd,
+    pathEfficiency,
+    spreadBps,
+    sideTobUsd,
+  } of opportunities) {
     const netRet30Bps = side * retBps - 2 * spreadBps
     if (netRet30Bps < config.minNetSignalBps) continue
     const volBps = Math.max(atrBps, 50)
@@ -408,8 +474,12 @@ export const selectObservedP2Candidates = (input: {
     const relativeStrength = etf ? 0 : side * (retBps - universeMedianRetBps)
     if (relativeStrength < 0) continue
     const effFactor = 0.5 + 0.5 * clip(pathEfficiency, 0, 1)
-    const liqFactor = clip(Math.log1p(sideTobUsd / policy.minOrderNotionalUsd) / logDenom, 0.35, 1.0)
-    const score = (volNormNetSignal + 0.5 * (relativeStrength / volBps)) * effFactor * liqFactor
+    const capacityFactor = computeObservedP2CapacityFactor({
+      targetNotionalUsd: etf ? etfTargetUsd : coreTargetUsd,
+      sideTobUsd,
+      windowDollarVolumeUsd,
+    })
+    const score = (volNormNetSignal + 0.5 * (relativeStrength / volBps)) * effFactor * capacityFactor
     if (!Number.isFinite(score) || score <= 0) continue
 
     if (side < 0 && !etf && !pinnedClusters.has(cluster)) shortEligibilitySymbols.push(sym)
