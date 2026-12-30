@@ -6,7 +6,8 @@ import { decideJevEntry } from './decision'
 import { entryCapacity } from './entry-capacity'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
 import { reproduceJevTradingSignalBatchEvidence, resolveXenonV59LiveSignalOptions } from './trading-signals'
-import { makeV59Response } from './v59-xenon-cutover.test-support'
+import { heldCovariance } from './xenon-concentration'
+import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 import { selectFundedXenonBasket } from './xenon-basket'
 import { xenonTestSession } from './xenon-observed.test-support'
 import {
@@ -294,3 +295,64 @@ test('the overlay counts held exposures across groups, not an offsetting hedge',
   const alternative = await decide(false, '++++++++', false, true)
   expect(alternative.selectedSymbols).toEqual(['IWM'])
 }, 20_000)
+
+test('observed rolling funding prefers lower marginal covariance only for tied admissions against actual fills', async () => {
+  const decide = async (hedge: string, strong = false, unavailable = false) => {
+    const fixture = makeScaleFixture({
+      minute: 61,
+      heldPositions: [held('AMD', false, 10n)],
+      xenonFilledSymbols: ['AMD'],
+      closeAtMinute: (symbol, minute) => {
+        if (symbol === 'AMD') return path(3, '++++++++', minute)
+        if (symbol === 'MSFT') return path(2, '+-+-+-+-', minute)
+        if (symbol === 'QQQ') return path(1, '++--++--', minute)
+        return path(0.5, '', minute)
+      },
+      trending: false,
+      priorClose: (symbol, day, close) => {
+        if (day === 9 || day % 2 !== 0) return close
+        if (unavailable && symbol === 'QQQ') return close
+        return close + (symbol === hedge ? -1 : 1)
+      },
+    })
+    const batch = await buildBatchResultForFixture(fixture, OBSERVED_ON_FLAGS, {
+      responseFor: (symbol, request) =>
+        makeV59Response(request, strong && symbol === 'MSFT' ? { catalyst: 0.97, excursion: 0.97 } : undefined),
+    })
+    expect(batch.calledSymbols).toEqual(['MSFT', 'QQQ'])
+    return Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags: OBSERVED_ON_FLAGS }))
+  }
+  const diversifier = await decide('QQQ')
+  expect(diversifier.selectedSymbols).toEqual(['QQQ'])
+  expect(BigInt(diversifier.exitPolicy.plans['QQQ']!.maximumQuantityAtoms)).toBeGreaterThan(0n)
+  expect((await decide('MSFT')).selectedSymbols).toEqual(['MSFT'])
+  expect((await decide('QQQ', true)).selectedSymbols).toEqual(['MSFT'])
+  expect((await decide('QQQ', false, true)).selectedSymbols).toEqual(['MSFT'])
+})
+
+test('marginal covariance uses signed market value, completed common dates and both order sides', () => {
+  const observedAt = '2026-12-29T14:30:00.000Z'
+  const symbols = ['AMD', 'SMH', 'MSFT', 'QQQ']
+  const { xenonHistory } = v59SessionFixture(symbols, 'paper', observedAt, Date.parse(observedAt), true)
+  const orders = [
+    { symbol: 'MSFT', side: 'LONG' },
+    { symbol: 'QQQ', side: 'SHORT' },
+  ] as const
+  const positions = new Map([
+    ['AMD', { quantityAtoms: '100', marketValueMicros: '2000' }],
+    ['SMH', { quantityAtoms: '-10', marketValueMicros: '1000' }],
+  ])
+  const compare = (history = xenonHistory) => heldCovariance(history, '2026-12-29', positions, orders)
+  const initial = compare()!
+  expect(initial.get('MSFT')!).toBeGreaterThan(0n)
+  expect(initial.get('QQQ')).toBe(-initial.get('MSFT')!)
+  positions.set('SMH', { quantityAtoms: '-20', marketValueMicros: '-3000' })
+  expect(compare()!.get('MSFT')).toBe(initial.get('QQQ'))
+  expect(heldCovariance(xenonHistory, '2026-12-28', positions, orders)).toBeUndefined()
+  expect(compare(xenonHistory.slice(0, 5))).toBeUndefined()
+  const day = xenonHistory[3]!
+  const stats = day.symbols['MSFT']!
+  const { MSFT: _discarded, ...rest } = day.symbols
+  expect(compare(xenonHistory.with(3, { ...day, symbols: rest }))).toBeUndefined()
+  expect(compare(xenonHistory.with(3, { ...day, symbols: { ...rest, MSFT: { ...stats, close: 50 } } }))).toBeUndefined()
+})

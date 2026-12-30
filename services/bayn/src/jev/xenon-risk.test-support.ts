@@ -77,6 +77,7 @@ export interface ScaleFixtureOptions extends ScalePortfolioOptions {
   readonly decliningStart?: number
   readonly graceCloses?: Readonly<Record<string, number>>
   readonly flatWithDrift?: 'up' | 'down'
+  readonly priorClose?: (symbol: string, day: number, close: number) => number
   readonly closeAtMinute?: (symbol: string, minute: number, close: number) => number | null
   readonly barVolume?: number
   readonly protocolDocument?: typeof candidateJevProtocolV60Document | typeof candidateJevProtocolV59Document
@@ -396,7 +397,18 @@ export const prepareScaleWindow = (options: ScaleFixtureOptions = {}) => {
         portfolio,
         protocol,
         snapshot,
-        xenonHistory,
+        xenonHistory:
+          options.priorClose === undefined
+            ? xenonHistory
+            : xenonHistory.map((day, i) => ({
+                ...day,
+                symbols: Object.fromEntries(
+                  Object.entries(day.symbols).map(([symbol, stats]) => [
+                    symbol,
+                    { ...stats, close: options.priorClose!(symbol, i, stats.close) },
+                  ]),
+                ),
+              })),
         equityShortEligibility,
         ...(state.xenonFilledSymbols === undefined || state.xenonFilledSymbols.length === 0
           ? {}
