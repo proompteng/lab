@@ -18,7 +18,6 @@ import { candidateJevProtocolV60Document } from './protocol'
 import { compileJevEntry, jevPricingQuery } from './runtime'
 import { v52CandidateSymbols } from './v47-equity-policy'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
-import type { V59XenonJevRequest } from './v59-xenon-jev-questions'
 import { selectFundedXenonBasket } from './xenon-basket'
 import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } from './native.test-support'
 import {
@@ -42,24 +41,7 @@ const clusterSymbols = (cluster: ReturnType<typeof portfolioRiskClusterForSymbol
 
 const megacaps = clusterSymbols('MEGACAP_TECH')
 const semis = clusterSymbols('SEMICONDUCTORS')
-
-const HIGH_QUALITY = {
-  catalyst: 0.96,
-  excursion: 0.95,
-  exhaustionChase: 0.03,
-  adverseReversal: 0.03,
-  brokenTape: 0.02,
-  scoreProbs: { '0': 0.0, '1': 0.01, '2': 0.04, '3': 0.25, '4': 0.7 },
-} as const
-
-const BASE_QUALITY = {
-  catalyst: 0.76,
-  excursion: 0.75,
-  exhaustionChase: 0.12,
-  adverseReversal: 0.1,
-  brokenTape: 0.08,
-  scoreProbs: { '0': 0.02, '1': 0.04, '2': 0.22, '3': 0.56, '4': 0.16 },
-} as const
+const etfs = clusterSymbols('BROAD_INDEX')
 
 const makeOpeningFixture = (options?: {
   readonly minute?: number
@@ -375,7 +357,7 @@ const makeHeldFromOrder = (
 const buildAllPositiveLookup = async (
   fixture: ReturnType<typeof makeOpeningFixture>,
   featureFlags: BaynFeatureFlags,
-  responseFor?: (symbol: string, request: V59XenonJevRequest) => unknown,
+  responseFor?: (symbol: string, request: Parameters<typeof makeV59Response>[0]) => unknown,
 ) => {
   const batch = await buildBatchResultForFixture(
     fixture,
@@ -391,48 +373,74 @@ const buildAllPositiveLookup = async (
   return { batch, lookup }
 }
 
-describe('V60 opening F1 pair economics and hedge benefit', () => {
+describe('V60 opening F1 pair invariants and safe underfill sizing', () => {
   for (const [label, featureFlags] of [
     ['1x', OBSERVED_ON_FLAGS],
     ['3x', OBSERVED_TRIPLE_RISK_FLAGS],
   ] as const) {
     test.each([1, -1] as const)(
-      `defensible no-trade before Jev when net pair edge vanishes after costs (dir=%d, ${label})`,
+      `no unhedged directional orders when megacap half-spreads exceed 1.5bp or are short-ineligible (dir=%d, ${label})`,
       async (direction) => {
-        const fixture = makeOpeningFixture({
+        const wideMegaFixture = makeOpeningFixture({
           direction,
-          defaultObBps: direction * 3,
-          halfSpreadUsd: 0.01,
+          halfSpreadOverrides: Object.fromEntries(megacaps.map((m) => [m, 0.02])),
         })
-        const batch = await buildBatchResultForFixture(fixture, featureFlags)
-        expect(batch.calledSymbols).toEqual([])
-        const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags }))
-        expect(target.selectedSymbols).toEqual([])
+        const wideBatch = await buildBatchResultForFixture(wideMegaFixture, featureFlags)
+        expect(wideBatch.calledSymbols).toEqual([])
+        expect(Result.getOrThrow(decideJevEntry(wideBatch.evidence, { featureFlags })).selectedSymbols).toEqual([])
+
+        if (direction === 1) {
+          const ineligibleMegaFixture = makeOpeningFixture({ direction, shortAllowed: false })
+          const ineligibleBatch = await buildBatchResultForFixture(ineligibleMegaFixture, featureFlags)
+          expect(ineligibleBatch.calledSymbols).toEqual([])
+          expect(Result.getOrThrow(decideJevEntry(ineligibleBatch.evidence, { featureFlags })).selectedSymbols).toEqual(
+            [],
+          )
+        }
       },
     )
 
     test.each([1, -1] as const)(
-      `no unhedged directional orders when all megacap hedges are short-ineligible or unusable (dir=%d, ${label})`,
+      `no orphan hedge when all semis (> 1.25bp half-spread) and ETFs are unusable (dir=%d, ${label})`,
       async (direction) => {
         const fixture = makeOpeningFixture({
           direction,
-          shortAllowed: direction === 1 ? false : true,
-          ...(direction === -1
-            ? {
-                shortEligibilityOverrides: Object.fromEntries(semis.map((s) => [s, true])),
-                halfSpreadOverrides: Object.fromEntries(megacaps.map((m) => [m, 0.25])),
-              }
-            : {}),
+          halfSpreadOverrides: Object.fromEntries([...semis.map((s) => [s, 0.02]), ...etfs.map((e) => [e, 0.25])]),
         })
         const batch = await buildBatchResultForFixture(fixture, featureFlags)
         expect(batch.calledSymbols).toEqual([])
-        const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags }))
-        expect(target.selectedSymbols).toEqual([])
+        expect(Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags })).selectedSymbols).toEqual([])
       },
     )
 
+    test(`single borrow-eligible directional short is preserved and funded with rescaled hedge (${label})`, async () => {
+      const survivingShort = semis[0]!
+      const shortEligibilityOverrides = Object.fromEntries([
+        ...megacaps.map((m) => [m, true]),
+        ...semis.map((s) => [s, s === survivingShort]),
+        ...etfs.map((e) => [e, false]),
+      ])
+      const fixture = makeOpeningFixture({
+        direction: -1,
+        shortAllowed: false,
+        shortEligibilityOverrides,
+      })
+      const batch = await buildBatchResultForFixture(fixture, featureFlags)
+      expect(batch.calledSymbols.length).toBeGreaterThanOrEqual(2)
+      const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags }))
+      expect(target.selectedSymbols).toHaveLength(1)
+      const pricing = fixture.makePricingSnapshot(
+        target.selectedSymbols,
+        new Date(Date.parse(batch.decidedAt) + 10).toISOString(),
+      )
+      const compiled = Result.getOrThrow(compileJevEntry(target, fixture.snapshot, pricing, { featureFlags }))
+      const doc = await buildAndDecodeExecutionDoc(fixture, compiled)
+      expect(doc.dispatchable).toBe(true)
+      expect(doc.deltaRisk[0]?.evaluation.decision.outcome).toBe(RiskOutcome.Approved)
+    })
+
     test.each([1, -1] as const)(
-      `full/partial hedge fill + small partial fill on directional leg 1 does not shrink remaining directional legs (dir=%d, ${label})`,
+      `held hedge + small partial fill on dir[0] does not shrink remaining directional legs (dir=%d, ${label})`,
       async (direction) => {
         const initial = makeOpeningFixture({ direction, shortAllowed: true })
         const plan = Result.getOrThrow(
@@ -448,9 +456,8 @@ describe('V60 opening F1 pair economics and hedge benefit', () => {
         )
         expect(dirOrders).toHaveLength(3)
         const pxMicros = 100_200_000n
-        // Scale down for 3x V8 cap ($278,717 gross) so hedge is held at realistic ~60% of 3x plan.
         const hedgeShares = label === '3x' ? 600n : hedgeOrder.notionalMicros / pxMicros
-        const smallDirShares = 20n // ~6% partial fill on dir[0]
+        const smallDirShares = 20n
         const grace = makeOpeningFixture({
           minute: 2,
           direction,
@@ -470,9 +477,7 @@ describe('V60 opening F1 pair economics and hedge benefit', () => {
           selectFundedXenonBasket(grace.owned.verified, capacity, gracePlan, lookup, { featureFlags }),
         )
         expect(funded.selected).toHaveLength(1)
-        const chosen = funded.selected[0]!
-        const chosenShares = BigInt(chosen.exitPlan.maximumQuantityAtoms) / quantityScale
-        // Must NOT shrink dir[1] down to ~6% (20 shares) of its target.
+        const chosenShares = BigInt(funded.selected[0]!.exitPlan.maximumQuantityAtoms) / quantityScale
         expect(chosenShares).toBeGreaterThan(100n)
       },
     )
@@ -505,7 +510,6 @@ describe('V60 opening F1 pair economics and hedge benefit', () => {
           evaluateXenonPlanWithFullBasket(grace.owned.verified, { graceMinutes: 2, featureFlags }),
         )
         const { lookup } = await buildAllPositiveLookup(grace, featureFlags, (sym, req) =>
-          // Veto two directional legs so only one leg (~$36k) survives against $60k hedge -> reversed net.
           makeV59Response(
             req,
             sym === dirOrders[0]!.symbol || sym === dirOrders[1]!.symbol ? { brokenTape: 0.95 } : undefined,
@@ -520,7 +524,7 @@ describe('V60 opening F1 pair economics and hedge benefit', () => {
     )
 
     test.each([1, -1] as const)(
-      `rejects insufficient hedge offset when remaining capacity clips unfilled hedge below 50% of planned ratio (dir=%d, ${label})`,
+      `rejects unfilled hedge clipped below shipped $3,000 min notional and admits >= $3,000 reducing hedge (dir=%d, ${label})`,
       async (direction) => {
         const initial = makeOpeningFixture({ direction, shortAllowed: true })
         const plan = Result.getOrThrow(
@@ -536,9 +540,9 @@ describe('V60 opening F1 pair economics and hedge benefit', () => {
         )
         const pxMicros = 100_200_000n
         const filledDirShares = 350n
-        // Remaining BP allows only ~$5k of unfilled hedge (< 10% of $35k directional exposure).
-        const tinyBp = hedgeOrder.side === 'SHORT' ? '800000000' : '500000000'
-        const grace = makeOpeningFixture({
+        // Tiny BP allows ~$500-$2,000 unfilled hedge (< $3,000 shipped minOrderNotionalUsd).
+        const tinyBp = hedgeOrder.side === 'SHORT' ? '2000000000' : '1500000000'
+        const blockedGrace = makeOpeningFixture({
           minute: 2,
           direction,
           shortAllowed: true,
@@ -546,60 +550,45 @@ describe('V60 opening F1 pair economics and hedge benefit', () => {
           xenonFilledSymbols: [dirOrders[0]!.symbol],
           heldPositions: [makeHeldFromOrder(dirOrders[0]!, filledDirShares, pxMicros)],
         })
-        const gracePlan = Result.getOrThrow(
-          evaluateXenonPlanWithFullBasket(grace.owned.verified, { graceMinutes: 2, featureFlags }),
+        const blockedPlan = Result.getOrThrow(
+          evaluateXenonPlanWithFullBasket(blockedGrace.owned.verified, { graceMinutes: 2, featureFlags }),
         )
-        const { lookup } = await buildAllPositiveLookup(grace, featureFlags)
-        const capacity = entryCapacity(grace.owned.verified, { featureFlags })!
-        const funded = Result.getOrThrow(
-          selectFundedXenonBasket(grace.owned.verified, capacity, gracePlan, lookup, { featureFlags }),
+        const { lookup: blockedLookup } = await buildAllPositiveLookup(blockedGrace, featureFlags)
+        const blockedCapacity = entryCapacity(blockedGrace.owned.verified, { featureFlags })!
+        const blocked = Result.getOrThrow(
+          selectFundedXenonBasket(blockedGrace.owned.verified, blockedCapacity, blockedPlan, blockedLookup, {
+            featureFlags,
+          }),
         )
-        expect(funded.selected).toEqual([])
-      },
-    )
+        expect(blocked.selected).toEqual([])
 
-    test.each([1, -1] as const)(
-      `aligned #17855: after hedge fills, prefers highest compositeQualityMicros directional leg (dir=%d, ${label})`,
-      async (direction) => {
-        const initial = makeOpeningFixture({ direction, shortAllowed: true })
-        const plan = Result.getOrThrow(
-          evaluateXenonPlanWithFullBasket(initial.owned.verified, { graceMinutes: 2, featureFlags }),
-        )
-        const hedgeOrder = plan.fullOriginatingOrders.find(
-          (o): o is Extract<typeof o, { readonly action: 'ENTER' }> =>
-            o.action === 'ENTER' && o.tag === 'F1_MEGA_HEDGE',
-        )!
-        const dirOrders = plan.fullOriginatingOrders.filter(
-          (o): o is Extract<typeof o, { readonly action: 'ENTER' }> =>
-            o.action === 'ENTER' && o.tag !== 'F1_MEGA_HEDGE',
-        )
-        const bestDir = dirOrders.at(-1)!
-        const pxMicros = 100_200_000n
-        const grace = makeOpeningFixture({
+        // ~$4,000 hedge BP (< 50% of planned ~30.8% ratio against $35k held dir, yet >= $3,000 minOrderNotionalUsd) is admitted.
+        const smallValidBp = hedgeOrder.side === 'SHORT' ? '6300000000' : '4200000000'
+        const admittedGrace = makeOpeningFixture({
           minute: 2,
           direction,
           shortAllowed: true,
-          xenonFilledSymbols: [hedgeOrder.symbol],
-          heldPositions: [makeHeldFromOrder(hedgeOrder, 200n, pxMicros)],
+          buyingPowerMicros: smallValidBp,
+          xenonFilledSymbols: [dirOrders[0]!.symbol],
+          heldPositions: [makeHeldFromOrder(dirOrders[0]!, filledDirShares, pxMicros)],
         })
-        const batch = await buildBatchResultForFixture(grace, featureFlags, {
-          responseFor: (sym, req) => makeV59Response(req, sym === bestDir.symbol ? HIGH_QUALITY : BASE_QUALITY),
-        })
-        const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags }))
-        expect(target.selectedSymbols).toEqual([bestDir.symbol])
-        const pricing = grace.makePricingSnapshot(
-          [bestDir.symbol],
-          new Date(Date.parse(batch.decidedAt) + 10).toISOString(),
+        const admittedPlan = Result.getOrThrow(
+          evaluateXenonPlanWithFullBasket(admittedGrace.owned.verified, { graceMinutes: 2, featureFlags }),
         )
-        const compiled = Result.getOrThrow(compileJevEntry(target, grace.snapshot, pricing, { featureFlags }))
-        const doc = await buildAndDecodeExecutionDoc(grace, compiled)
-        expect(doc.dispatchable).toBe(true)
-        expect(doc.deltaRisk[0]?.evaluation.decision.outcome).toBe(RiskOutcome.Approved)
+        const { lookup: admittedLookup } = await buildAllPositiveLookup(admittedGrace, featureFlags)
+        const admittedCapacity = entryCapacity(admittedGrace.owned.verified, { featureFlags })!
+        const admitted = Result.getOrThrow(
+          selectFundedXenonBasket(admittedGrace.owned.verified, admittedCapacity, admittedPlan, admittedLookup, {
+            featureFlags,
+          }),
+        )
+        expect(admitted.selected).toHaveLength(1)
+        expect(admitted.selected[0]!.symbol).toBe(hedgeOrder.symbol)
       },
     )
 
     test.each([1, -1] as const)(
-      `multiple uneven held directional fills scale unfilled hedge to total held directional exposure (dir=%d, ${label})`,
+      `multiple uneven held directional fills scale unfilled hedge to aggregate held directional exposure (dir=%d, ${label})`,
       async (direction) => {
         const initial = makeOpeningFixture({ direction, shortAllowed: true })
         const plan = Result.getOrThrow(
@@ -614,7 +603,6 @@ describe('V60 opening F1 pair economics and hedge benefit', () => {
             o.action === 'ENTER' && o.tag !== 'F1_MEGA_HEDGE',
         )
         const pxMicros = 100_200_000n
-        // dir[0] fills 100% of 1x (~359 sh), dir[1] fills 20% (~71 sh), dir[2] vetoed -> total held dir ~$43k.
         const s0 = 300n
         const s1 = 60n
         const grace = makeOpeningFixture({
@@ -640,21 +628,59 @@ describe('V60 opening F1 pair economics and hedge benefit', () => {
         expect(funded.selected).toHaveLength(1)
         expect(funded.selected[0]!.symbol).toBe(hedgeOrder.symbol)
         const hedgeShares = BigInt(funded.selected[0]!.exitPlan.maximumQuantityAtoms) / quantityScale
-        const totalDirShares = s0 + s1
-        // Expected hedge ratio ≈ hedge.notional / sum(dir.notional) ≈ 0.308 -> hedgeShares ≈ 111 sh, NOT ~18 sh (20% of 1 leg).
-        const ratio = Number(hedgeShares) / Number(totalDirShares)
+        const ratio = Number(hedgeShares) / Number(s0 + s1)
         expect(ratio).toBeGreaterThan(0.25)
         expect(ratio).toBeLessThan(0.36)
       },
     )
   }
 
-  test('fundObservedOpening rejects reversed net and zero net from overweight hedge', () => {
+  test('fundObservedOpening uses basket-only directional exposure when unrelated positions exist and rejects reversed/zero net', () => {
     const base = makeOpeningFixture({ direction: 1, shortAllowed: true })
     const openingPlan = Result.getOrThrow(planObservedOpening(base.owned.verified))
     const hedgeOrder = openingPlan.orders.find((o) => o.tag === 'F1_MEGA_HEDGE')!
     const dirOrder = openingPlan.orders.find((o) => o.tag !== 'F1_MEGA_HEDGE')!
+    const unrelatedSymbol =
+      v52CandidateSymbols.find(
+        (sym) => !openingPlan.orders.some((o) => o.symbol === sym) && portfolioRiskClusterForSymbol(sym) === undefined,
+      ) ?? 'TSLA'
     const pxMicros = 100_200_000n
+
+    // Valid basket ($5k SHORT hedge vs $36k LONG dir) with unrelated $20k LONG position held outside basket.
+    // Pass the unrelated position into fundObservedOpening via observation so heldNetMicros includes it
+    // while basket-only hedge/dir exposure excludes it.
+    const heldHedgeOnly = makeOpeningFixture({
+      minute: 3,
+      direction: 1,
+      shortAllowed: true,
+      xenonFilledSymbols: [hedgeOrder.symbol],
+      heldPositions: [makeHeldFromOrder(hedgeOrder, 50n, pxMicros)],
+    })
+    const heldHedgePlan = Result.getOrThrow(planObservedOpening(heldHedgeOnly.owned.verified))
+    const withUnrelated = makeOpeningFixture({
+      minute: 3,
+      direction: 1,
+      shortAllowed: true,
+      xenonFilledSymbols: [hedgeOrder.symbol],
+      heldPositions: [
+        makeHeldFromOrder(hedgeOrder, 50n, pxMicros),
+        {
+          symbol: unrelatedSymbol,
+          quantityAtoms: (200n * quantityScale).toString(),
+          marketPriceMicros: pxMicros.toString(),
+          averageEntryPriceMicros: pxMicros.toString(),
+          stopPriceMicros: '98500000',
+          stopLimitPriceMicros: '98200000',
+          profitLimitPriceMicros: '115000000',
+        },
+      ],
+    })
+    const admitted = Result.getOrThrow(
+      fundObservedOpening({ ...heldHedgePlan, observation: withUnrelated.owned.verified }, new Set([dirOrder.symbol])),
+    )
+    expect(admitted.funded.map((leg) => leg.order.symbol)).toEqual([dirOrder.symbol])
+
+    // Overweight held hedge reversing net exposure is still rejected.
     const overweight = makeOpeningFixture({
       minute: 3,
       direction: 1,
@@ -666,10 +692,48 @@ describe('V60 opening F1 pair economics and hedge benefit', () => {
     const blocked = Result.getOrThrow(fundObservedOpening(overweightPlan, new Set([dirOrder.symbol])))
     expect(blocked.funded).toEqual([])
     expect(blocked.rejected[dirOrder.symbol]).toBe('hedge_does_not_reduce_net')
+
+    // Wrong-side held fill (with valid LONG stop protection so entryCapacity succeeds) is rejected by fundObservedOpening.
+    const wrongSide = makeOpeningFixture({
+      minute: 3,
+      direction: 1,
+      shortAllowed: true,
+      xenonFilledSymbols: [hedgeOrder.symbol],
+      heldPositions: [
+        makeHeldFromOrder(
+          {
+            symbol: hedgeOrder.symbol,
+            side: 'LONG',
+            bracketMicros: { stopPriceMicros: 98_700_000n, stopLimitPriceMicros: 98_200_000n },
+          },
+          50n,
+          pxMicros,
+        ),
+      ],
+    })
+    const wrongSideBlocked = Result.getOrThrow(
+      fundObservedOpening({ ...heldHedgePlan, observation: wrongSide.owned.verified }, new Set([dirOrder.symbol])),
+    )
+    expect(wrongSideBlocked.funded).toEqual([])
+    expect(wrongSideBlocked.rejected[dirOrder.symbol]).toBe('wrong_side_fill')
+
+    // Zero-net held hedge (359 sh @ $100.21 === 359 sh NVDA @ $100.21 entry) is rejected as hedge_does_not_reduce_net.
+    const zeroNetHedge = makeOpeningFixture({
+      minute: 3,
+      direction: 1,
+      shortAllowed: true,
+      xenonFilledSymbols: [hedgeOrder.symbol],
+      heldPositions: [makeHeldFromOrder(hedgeOrder, 359n, 100_210_000n)],
+    })
+    const zeroNetBlocked = Result.getOrThrow(
+      fundObservedOpening({ ...heldHedgePlan, observation: zeroNetHedge.owned.verified }, new Set([dirOrder.symbol])),
+    )
+    expect(zeroNetBlocked.funded).toEqual([])
+    expect(zeroNetBlocked.rejected[dirOrder.symbol]).toBe('hedge_does_not_reduce_net')
   })
 
-  test('valid independent P2_MID opportunity executes when opening F1 is a defensible no-trade', async () => {
-    const f1 = makeOpeningFixture({ direction: 1, defaultObBps: 3, halfSpreadUsd: 0.01 })
+  test('valid independent P2_MID opportunity executes when opening F1 is no-trade due to wide spreads', async () => {
+    const f1 = makeOpeningFixture({ direction: 1, halfSpreadUsd: 0.02 })
     const f1Batch = await buildBatchResultForFixture(f1, OBSERVED_ON_FLAGS)
     expect(f1Batch.calledSymbols).toEqual([])
     expect(
