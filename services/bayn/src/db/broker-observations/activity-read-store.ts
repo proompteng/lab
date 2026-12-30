@@ -60,15 +60,16 @@ export const makeActivityReadStore = (ctx: BrokerObservationStoreContext) => {
       const version = sha256(`${cursor.cursor ?? 'empty'}\n${cursor.sourceRevision}`)
       const sessionEvidence = brokerActivitySessionEvidence(cursor)
       // At a verified cursor the projections are immutable. Liveness still comes from the fresh cursor read.
-      if (activityView?.version === version)
+      const cached = activityView
+      if (cached?.version === version)
         return {
-          ...activityView,
+          ...cached,
           sessionEvidence,
-          evidence: { ...activityView.evidence, requestId: cursor.requestId, observedAt: yield* currentUtcInstant },
+          evidence: { ...cached.evidence, requestId: cursor.requestId, observedAt: yield* currentUtcInstant },
         }
       const materialization = yield* sql.withTransaction(
         Effect.gen(function* () {
-          yield* sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`
+          yield* sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`
           const initialCursor = (yield* cursorRows)[0]
           if (initialCursor === undefined || !brokerActivityCursorIsReady(initialCursor, sourceRevision))
             return yield* observationUnavailable(
@@ -78,9 +79,11 @@ export const makeActivityReadStore = (ctx: BrokerObservationStoreContext) => {
             )
           const snapshotVersion = sha256(`${initialCursor.cursor ?? 'empty'}\n${initialCursor.sourceRevision}`)
           const snapshotSessionEvidence = brokerActivitySessionEvidence(initialCursor)
-          if (activityView?.version === snapshotVersion) {
+          const cachedSnapshot = activityView
+          if (cachedSnapshot?.version === snapshotVersion) {
             return {
               _tag: 'Cached' as const,
+              view: cachedSnapshot,
               cursor: initialCursor,
               sessionEvidence: snapshotSessionEvidence,
             }
@@ -100,20 +103,9 @@ export const makeActivityReadStore = (ctx: BrokerObservationStoreContext) => {
             Effect.flatMap(Schema.decodeUnknownEffect(ActivityFillRows, strictParseOptions)),
           )
           const fees = yield* activeActivityFees
-          const confirmedCursor = (yield* cursorRows)[0]
-          if (
-            confirmedCursor === undefined ||
-            !brokerActivityCursorIsReady(confirmedCursor, sourceRevision) ||
-            confirmedCursor.cursor !== initialCursor.cursor
-          )
-            return yield* observationUnavailable(
-              'Durable Activity SSE prefix changed while materializing its projection',
-              undefined,
-              BrokerPollFailureReason.SnapshotRejected,
-            )
           return {
             _tag: 'Loaded' as const,
-            cursor: confirmedCursor,
+            cursor: initialCursor,
             version: snapshotVersion,
             sessionEvidence: snapshotSessionEvidence,
             fills,
@@ -121,21 +113,34 @@ export const makeActivityReadStore = (ctx: BrokerObservationStoreContext) => {
           }
         }),
       )
+      const latestCursor = (yield* cursorRows)[0]
+      if (
+        latestCursor === undefined ||
+        !brokerActivityCursorIsReady(latestCursor, sourceRevision) ||
+        latestCursor.cursor !== materialization.cursor.cursor
+      )
+        return yield* observationUnavailable(
+          'Durable Activity SSE prefix changed while materializing its projection',
+          undefined,
+          BrokerPollFailureReason.SnapshotRejected,
+        )
+      const observedAt = yield* currentUtcInstant
+      const latestSessionEvidence = brokerActivitySessionEvidence(latestCursor)
+      const sessionMatched =
+        sessionEvidence === materialization.sessionEvidence && materialization.sessionEvidence === latestSessionEvidence
       if (materialization._tag === 'Cached') {
-        return {
-          ...activityView!,
-          sessionEvidence: materialization.sessionEvidence,
+        const cut: AccountActivityCut = {
+          ...materialization.view,
           evidence: {
-            ...activityView!.evidence,
-            requestId: materialization.cursor.requestId,
-            observedAt: yield* currentUtcInstant,
+            ...materialization.view.evidence,
+            requestId: latestCursor.requestId,
+            observedAt,
           },
         }
+        return sessionMatched ? { ...cut, sessionEvidence: latestSessionEvidence } : cut
       }
-      const observedAt = yield* currentUtcInstant
       const { feeVersion, feeCounts } = summarizeActivityFees(materialization.fees)
-      const confirmedSessionEvidence = brokerActivitySessionEvidence(materialization.cursor)
-      activityView = {
+      const materialized: AccountActivityCut = {
         version: materialization.version,
         feeVersion,
         fills: materialization.fills.map(({ fill, requestId, contentHash, observedAt }) => ({
@@ -145,14 +150,13 @@ export const makeActivityReadStore = (ctx: BrokerObservationStoreContext) => {
         feeCounts,
         evidence: {
           status: 200,
-          requestId: materialization.cursor.requestId,
+          requestId: latestCursor.requestId,
           contentHash: materialization.version,
           observedAt,
         },
       }
-      return confirmedSessionEvidence === materialization.sessionEvidence
-        ? { ...activityView, sessionEvidence: confirmedSessionEvidence }
-        : activityView
+      activityView = materialized
+      return sessionMatched ? { ...materialized, sessionEvidence: latestSessionEvidence } : materialized
     })
 
   const readAccountActivity: Effect.Effect<AccountActivityCut, BrokerReadError> = runBrokerObservationStore(

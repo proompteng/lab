@@ -63,7 +63,7 @@ import {
   type PostgresTestTemplate,
 } from '../testing/postgres-template.test-support'
 import { config as runtimeConfig, provenance as runtimeProvenance } from '../testing/runtime-fixtures'
-import { BrokerReadErrorKind, type BrokerReadError } from '../broker/alpaca/failures'
+import { BrokerPollFailureReason, BrokerReadErrorKind, type BrokerReadError } from '../broker/alpaca/failures'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import {
   Authority,
@@ -1898,6 +1898,157 @@ describePostgres('Durable per-account broker observations', () => {
       expect(yield* successor.activityHandoffStatus).toBe('AwaitHeartbeat')
       const staleState = yield* successor.readAccountActivityState
       expect(staleState).toEqual(rolloverState)
+    }))
+
+  test('omits sessionEvidence when a second PostgreSQL session changes heartbeat during cold REPEATABLE READ materialization', async () =>
+    run(function* (sql, store) {
+      const fill = activityEvent(1, 1, 'fill')
+      const fee = nonTradeActivityEvent(2, 2, 'FEE')
+      accepted<BrokerActivityReceipt>(yield* store.recordActivity(fill, projectBrokerActivity(fill)))
+      accepted<BrokerActivityReceipt>(yield* store.recordActivity(fee, projectBrokerActivity(fee)))
+      const catchup = activityCatchup([fill, fee])
+      accepted<BrokerActivityCursorState>(yield* store.recordActivityCatchup(catchup))
+      accepted<BrokerActivityHeartbeatReceipt>(
+        yield* store.recordActivityHeartbeat(activityHeartbeat(fee.sourceEventId)),
+      )
+
+      const fillReadCompleted = yield* Deferred.make<void>()
+      const releaseTx = yield* Deferred.make<void>()
+      let intercepted = false
+      const interceptedSql = new Proxy(sql, {
+        apply: (target, thisArg, args: readonly unknown[]) => {
+          const strings = args[0] as TemplateStringsArray
+          const query = strings.join('')
+          const result = Reflect.apply(target, thisArg, args) as Effect.Effect<readonly unknown[], unknown>
+          if (!intercepted && query.includes("projection.outcome = 'FILL'")) {
+            intercepted = true
+            return result.pipe(
+              Effect.tap(() =>
+                Deferred.succeed(fillReadCompleted, undefined).pipe(Effect.andThen(Deferred.await(releaseTx))),
+              ),
+            )
+          }
+          return result
+        },
+      })
+      const reader = observationStore(interceptedSql)
+      const secondRuntime = makeRuntime(database.url)
+      try {
+        const readFiber = yield* reader.readAccountActivity.pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.await(fillReadCompleted)
+
+        const reconnectedSession = {
+          ...activitySession,
+          sessionId: 'reconnected-activity-session',
+          requestId: 'reconnected-activity-request',
+        }
+        const receivedAt = new Date().toISOString()
+        const reconnectedHeartbeat: BrokerActivityHeartbeat = {
+          _tag: 'Heartbeat',
+          schemaVersion: brokerActivityVersion,
+          eventId: sha256(
+            `${reconnectedSession.identityHash}\nactivity-heartbeat\n${reconnectedSession.sessionId}\n${fee.sourceEventId}\n${receivedAt}`,
+          ),
+          session: reconnectedSession,
+          receivedAt,
+          cursor: fee.sourceEventId,
+        }
+        yield* Effect.promise(() =>
+          secondRuntime.runPromise(
+            Effect.gen(function* () {
+              const otherSql = yield* PgClient.PgClient
+              accepted<BrokerActivityHeartbeatReceipt>(
+                yield* observationStore(otherSql).recordActivityHeartbeat(reconnectedHeartbeat),
+              )
+            }),
+          ),
+        )
+        yield* Deferred.succeed(releaseTx, undefined)
+
+        const cold = yield* Fiber.join(readFiber)
+        expect(intercepted).toBe(true)
+        expect(cold.fills).toHaveLength(1)
+        expect([...cold.feeCounts]).toEqual([['["FEE","2026-11-21","-20000","0"]', 1]])
+        expect(cold.sessionEvidence).toBeUndefined()
+
+        const warm = yield* reader.readAccountActivity
+        expect(warm.version).toBe(cold.version)
+        expect(warm.sessionEvidence).toBe(
+          brokerActivitySessionEvidence({
+            sourceRevision: revision,
+            cursor: fee.sourceEventId,
+            completionHash: catchup.completionHash,
+            sessionId: reconnectedSession.sessionId,
+            requestId: reconnectedSession.requestId,
+          }),
+        )
+      } finally {
+        yield* Effect.promise(() => secondRuntime.dispose())
+      }
+    }))
+
+  test('rejects cold REPEATABLE READ materialization with SnapshotRejected when a second PostgreSQL session advances the cursor', async () =>
+    run(function* (sql, store) {
+      const firstFill = activityEvent(1, 1, 'fill')
+      const secondFill = activityEvent(2, 2, 'fill')
+      accepted<BrokerActivityReceipt>(yield* store.recordActivity(firstFill, projectBrokerActivity(firstFill)))
+      accepted<BrokerActivityCursorState>(yield* store.recordActivityCatchup(activityCatchup([firstFill])))
+      accepted<BrokerActivityHeartbeatReceipt>(
+        yield* store.recordActivityHeartbeat(activityHeartbeat(firstFill.sourceEventId)),
+      )
+
+      const fillReadCompleted = yield* Deferred.make<void>()
+      const releaseTx = yield* Deferred.make<void>()
+      let intercepted = false
+      const interceptedSql = new Proxy(sql, {
+        apply: (target, thisArg, args: readonly unknown[]) => {
+          const strings = args[0] as TemplateStringsArray
+          const query = strings.join('')
+          const result = Reflect.apply(target, thisArg, args) as Effect.Effect<readonly unknown[], unknown>
+          if (!intercepted && query.includes("projection.outcome = 'FILL'")) {
+            intercepted = true
+            return result.pipe(
+              Effect.tap(() =>
+                Deferred.succeed(fillReadCompleted, undefined).pipe(Effect.andThen(Deferred.await(releaseTx))),
+              ),
+            )
+          }
+          return result
+        },
+      })
+      const reader = observationStore(interceptedSql)
+      const secondRuntime = makeRuntime(database.url)
+      try {
+        const readFiber = yield* reader.readAccountActivity.pipe(
+          Effect.result,
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* Deferred.await(fillReadCompleted)
+
+        yield* Effect.promise(() =>
+          secondRuntime.runPromise(
+            Effect.gen(function* () {
+              const otherSql = yield* PgClient.PgClient
+              accepted<BrokerActivityReceipt>(
+                yield* observationStore(otherSql).recordActivity(secondFill, projectBrokerActivity(secondFill)),
+              )
+            }),
+          ),
+        )
+        yield* Deferred.succeed(releaseTx, undefined)
+
+        const coldResult = yield* Fiber.join(readFiber)
+        expect(intercepted).toBe(true)
+        expect(Result.isFailure(coldResult)).toBe(true)
+        if (Result.isFailure(coldResult)) {
+          expect(coldResult.failure.pollFailureReason).toBe(BrokerPollFailureReason.SnapshotRejected)
+        }
+
+        const recovered = yield* reader.readAccountActivity
+        expect(recovered.fills).toHaveLength(2)
+      } finally {
+        yield* Effect.promise(() => secondRuntime.dispose())
+      }
     }))
 
   test('anchors startup sequence 1-3 across Wave 0 rollover, Wave 1 feed invalidation, and valid preopen', async () =>
