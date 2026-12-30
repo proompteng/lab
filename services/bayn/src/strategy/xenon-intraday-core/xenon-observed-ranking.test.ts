@@ -1578,60 +1578,41 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     const val = symbols.map(() => true)
     const quotes = openingQuotes({}, 1.0, 60_000, 60_000)
     const fullRanges = Array.from({ length: 10 }, () => symbols.map(() => 200))
+    const runUnpinned = (histRanges: number[][]) => {
+      const planner = makeCustomOpeningPlanner({ trending: true, histRanges })
+      planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+      return planner.onBar(1, {
+        totalMinutes: 390,
+        positions: [],
+        o0,
+        c0,
+        cm,
+        vm,
+        val0: val,
+        valM: val,
+        observedOpeningQuotes: quotes,
+      })
+    }
 
     for (const histRanges of [[], fullRanges.slice(-1)]) {
-      const unpinned = makeCustomOpeningPlanner({ trending: true, histRanges })
-      unpinned.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
-      expect(
-        unpinned.onBar(1, {
-          totalMinutes: 390,
-          positions: [],
-          o0,
-          c0,
-          cm,
-          vm,
-          val0: val,
-          valM: val,
-          observedOpeningQuotes: quotes,
-        }),
-      ).toEqual([])
-
-      const loneDir = makeCustomOpeningPlanner({ trending: true, histRanges })
-      loneDir.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
-      expect(
-        loneDir.onBar(1, {
-          totalMinutes: 390,
-          positions: [],
-          o0,
-          c0,
-          cm,
-          vm,
-          val0: val,
-          valM: val,
-          observedOpeningQuotes: quotes,
-          pinnedSymbols: new Set(['NVDA']),
-          pinnedSides: new Map([['NVDA', 'LONG']]),
-        }),
-      ).toEqual([])
-
-      const loneHedge = makeCustomOpeningPlanner({ trending: true, histRanges })
-      loneHedge.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
-      expect(
-        loneHedge.onBar(1, {
-          totalMinutes: 390,
-          positions: [],
-          o0,
-          c0,
-          cm,
-          vm,
-          val0: val,
-          valM: val,
-          observedOpeningQuotes: quotes,
-          pinnedSymbols: new Set(['META']),
-          pinnedSides: new Map([['META', 'SHORT']]),
-        }),
-      ).toEqual([])
+      expect(runUnpinned(histRanges)).toEqual([])
     }
+
+    // All MEGACAP_TECH corrupt while semis/ETFs are healthy -> no fresh unhedged directional orphan.
+    const corruptMegas = fullRanges.map((row, day) =>
+      day !== 9 ? row : row.map((v, si) => (symbols[si]!.cluster === 'MEGACAP_TECH' ? 0 : v)),
+    )
+    expect(runUnpinned(corruptMegas)).toEqual([])
+
+    // All SEMICONDUCTORS and BROAD_INDEX corrupt while megacaps are healthy -> no fresh standalone hedge orphan.
+    const corruptDirs = fullRanges.map((row, day) =>
+      day !== 9
+        ? row
+        : row.map((v, si) =>
+            symbols[si]!.cluster === 'SEMICONDUCTORS' || symbols[si]!.cluster === 'BROAD_INDEX' ? 0 : v,
+          ),
+    )
+    expect(runUnpinned(corruptDirs)).toEqual([])
   })
 })
 

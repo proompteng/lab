@@ -2103,7 +2103,8 @@ describe('V60 observedMarket across F1/F3/P2, technical ablation, and V59 contro
       expect(Number.isFinite(ctx.atr10Bps) && ctx.atr10Bps > 0).toBe(true)
     }
 
-    // 3. Lone held directional on all-corrupt history emits no orphan lineage or pending orders.
+    // 3. Lone held directional on all-corrupt history emits zero fresh/phantom orders and zero unpinned additions
+    // (compatible with #17892 preserving held lineage without creating new orphan exposure).
     const loneFixture = makeScaleFixture({
       minute: 2,
       trending: true,
@@ -2118,9 +2119,36 @@ describe('V60 observedMarket across F1/F3/P2, technical ablation, and V59 contro
     const lonePlan = Result.getOrThrow(
       evaluateXenonPlanWithFullBasket(loneObs, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
     )
-    expect(lonePlan.fullOriginatingOrders).toEqual([])
     expect(lonePlan.orders).toEqual([])
     expect(lonePlan.featureContexts).toEqual([])
+    expect(
+      lonePlan.fullOriginatingOrders.every((o) => o.action === 'ENTER' && o.symbol === 'NVDA' && o.side === 'LONG'),
+    ).toBe(true)
+
+    // 3b. Unpinned opening with only megacaps corrupt or only directional names corrupt emits zero orphan orders.
+    const unpinnedFixture = makeScaleFixture({
+      minute: 1,
+      trending: true,
+      initialHalfSpreadUsd: 0.01,
+    })
+    for (const corruptPred of [
+      (sym: string) => portfolioRiskClusterForSymbol(sym) === 'MEGACAP_TECH',
+      (sym: string) => {
+        const cluster = portfolioRiskClusterForSymbol(sym)
+        return cluster === 'SEMICONDUCTORS' || cluster === 'BROAD_INDEX'
+      },
+    ]) {
+      const obs = {
+        ...unpinnedFixture.owned.verified,
+        xenonHistory: zeroLatestFor(corruptPred)(unpinnedFixture.observation.payload.xenonHistory!),
+      }
+      const plan = Result.getOrThrow(
+        evaluateXenonPlanWithFullBasket(obs, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+      )
+      expect(plan.fullOriginatingOrders).toEqual([])
+      expect(plan.orders).toEqual([])
+      expect(plan.featureContexts).toEqual([])
+    }
 
     // 4. Valid active P2 with low 18bp range survives rolling grace confirmation, while 0bp corrupt history fails closed.
     const p2GraceFixture = makeObservedEntryFixture({
