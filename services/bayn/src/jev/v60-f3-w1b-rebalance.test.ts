@@ -7,7 +7,11 @@ import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { retryableOperationalError } from '../errors'
 import { OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/contracts'
 import { decidePositionProtection, type ProtectionOrderState } from '../execution/position-protection'
-import { defaultBaynFeatureFlags } from '../feature-flags'
+import {
+  defaultBaynFeatureFlags,
+  formatRecordedEntryFeatureFlags,
+  resolveBaynFeatureFlagsOverride,
+} from '../feature-flags'
 import {
   IntradaySnapshotFailure,
   IntradaySnapshotPurpose,
@@ -1232,6 +1236,71 @@ describe('V60 30th-minute real command choice across held states, price protecti
       }),
     )
     expect(onePairPlan.orders.map((o) => o.tag)).toEqual(['F3_W1B_ETF'])
+  })
+
+  test('a sparse opening drop uses the same completed paths in management and entry selection', async () => {
+    const held: HeldSpec[] = [
+      { symbol: 'NVDA', side: 'SHORT' },
+      { symbol: 'AVGO', side: 'SHORT' },
+      { symbol: 'AAPL', side: 'LONG' },
+    ]
+    const featureFlags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true, xenonTripleRisk: true })
+    const entryFeatureFlags = formatRecordedEntryFeatureFlags(featureFlags)
+    const minute = (eventAt: string) => (Date.parse(eventAt) - Date.parse(session.openAt)) / 60_000
+    const incomplete = (symbol: string) => symbol === 'COHR' || symbol === 'SMH'
+    for (const { symbol } of held.filter((leg) => leg.side === 'SHORT')) {
+      const managed = makeManagedF3Portfolio({ minute: 30, symbol, held, tag: 'F3_W1A_S' })
+      const breadth = makeBreadthSnapshot({
+        fixture: managed.fixture,
+        protocol: v60,
+        observedAt: managed.observedAt,
+        barFilter: (bar) => !incomplete(bar.symbol) || minute(bar.eventAt) !== 15,
+        barOverride: (bar) => {
+          const m = minute(bar.eventAt)
+          // Forward-filling even one missing bar gives two rising names enough weight to reverse the ETF direction.
+          const wave = m === 29 ? 0 : m % 2 === 0 ? 0.35 : -0.35
+          return incomplete(bar.symbol) ? 100 + (1.5 * (m + 1)) / 30 : 100 - (0.15 * (m + 1)) / 30 + wave
+        },
+      })
+      const portfolio = { ...managed.portfolio, entryFeatureFlags }
+      const planned = Result.getOrThrow(
+        evaluateXenonPlanWithFullBasket(
+          { protocol: v60, snapshot: breadth, portfolio, xenonHistory: history },
+          { featureFlags },
+        ),
+      )
+      const drop = planned.orders.find((order) => order.action === 'EXIT' && order.tag === 'F3_W1B_DROP')
+      expect(drop).toBeDefined()
+      expect(['AVGO', 'NVDA']).toContain(drop!.symbol)
+      expect(Result.getOrThrow(jevBasketExitReason(v60, managed.plan, managed.portfolio, breadth))).toBeUndefined()
+      expect(Result.getOrThrow(jevBasketExitReason(v60, managed.plan, portfolio, breadth))).toBe(
+        drop!.symbol === symbol ? JevExitReason.XenonRebalance : undefined,
+      )
+      const pricing = makePricingSnapshot(managed.fixture, v60, managed.observedAt, symbol)
+      const result = await runManagement({
+        ...managed,
+        portfolio,
+        symbol,
+        marketData: {
+          check: Effect.void,
+          loadSnapshot: (q) => Effect.succeed(q.purpose === IntradaySnapshotPurpose.BreadthRegime ? breadth : pricing),
+          verifyReference: () => Effect.die('unused'),
+        },
+      })
+      expect(result._tag).toBe(drop!.symbol === symbol ? 'Exit' : 'Wait')
+      if (result._tag === 'Exit') {
+        expect(result.target.reason).toBe(JevExitReason.XenonRebalance)
+        expect(Result.getOrThrow(Schema.decodeUnknownResult(JevExitTargetSchema)(result.target))).toEqual(result.target)
+        expect(
+          Result.isFailure(
+            Schema.decodeUnknownResult(JevExitTargetSchema)({
+              ...result.target,
+              evidence: { ...result.target.evidence, portfolio: managed.portfolio },
+            }),
+          ),
+        ).toBe(true)
+      }
+    }
   })
 
   test('late fills, sparse or flat breadth, and isolated opening leg choose safe non-rebalance commands', async () => {
