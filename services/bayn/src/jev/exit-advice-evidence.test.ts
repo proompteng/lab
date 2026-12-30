@@ -627,6 +627,219 @@ describe('Jev exit advice evidence extraction', () => {
     expect(revEv.orderFlowEvidence.trailingTradeConfirmation).toBe('ADVERSE_CONFIRMED')
     expect(revEv.orderFlowEvidence.trailingTradeActivity).toBe('ACTIVE')
 
+    // Case 2b: Same MSFT Dec30 revSnap evaluated +48s later in the same minute with a fresh quote and no new trades.
+    // Untimed precompacted bucket must NOT outlive its snapshot.
+    const staleObservedAt = utcInstantFromEpochMillis(windowEndMs + 58_000)
+    const staleQuote = makeQuote('MSFT', 417.9, 418.0, staleObservedAt, 400, 100)
+    const staleUntimedEv = extractJevExitAdviceMarketEvidence({
+      contextSnapshot: revSnap,
+      symbol: 'MSFT',
+      positionSide: 'SHORT',
+      firstFillMs: startMs + 5 * 60_000,
+      observedAt: staleObservedAt,
+      observedMs: Date.parse(staleObservedAt),
+      quote: staleQuote,
+      bidMicros: 417_900_000n,
+      askMicros: 418_000_000n,
+      executablePrice: 418.0,
+      maximumQuoteAgeMs: protocol.maximumQuoteAgeMs,
+      allBars: bars,
+      sessionSymbolBars: bars,
+      postFillBars: bars.slice(5),
+      latestTrade: undefined,
+      windowEndMs,
+    })
+    expect(staleUntimedEv.orderFlowEvidence.trailingTradeConfirmation).toBe('UNAVAILABLE')
+    expect(staleUntimedEv.orderFlowEvidence.trailingTradeActivity).toBe('NONE')
+
+    // Case 2c: Timed precompacted bucket stays valid while <= 30s old, expires past 30s, and yields to currentSnapshot.
+    const timedRevSnap = replayWithTrailing5sTradeBuckets(
+      makeFullSnapshot({
+        symbol: 'MSFT',
+        rangeEndAt: windowEndAt,
+        observedAt,
+        bars,
+        quotes: [revQuote],
+        trades: [],
+      }),
+      {
+        MSFT: {
+          bucketStartAt: utcInstantFromEpochMillis(windowEndMs + 5_000),
+          bucketEndAt: utcInstantFromEpochMillis(windowEndMs + 10_000),
+          highPriceMicros: '418000000',
+          lowPriceMicros: '417600000',
+          closePriceMicros: '417950000',
+          tradeCount: 5,
+        },
+      },
+    )
+    const midObservedAt = utcInstantFromEpochMillis(windowEndMs + 35_000)
+    const midQuote = makeQuote('MSFT', 417.9, 418.0, midObservedAt, 400, 100)
+    const freshTimedEv = extractJevExitAdviceMarketEvidence({
+      contextSnapshot: timedRevSnap,
+      symbol: 'MSFT',
+      positionSide: 'SHORT',
+      firstFillMs: startMs + 5 * 60_000,
+      observedAt: midObservedAt,
+      observedMs: Date.parse(midObservedAt),
+      quote: midQuote,
+      bidMicros: 417_900_000n,
+      askMicros: 418_000_000n,
+      executablePrice: 418.0,
+      maximumQuoteAgeMs: protocol.maximumQuoteAgeMs,
+      allBars: bars,
+      sessionSymbolBars: bars,
+      postFillBars: bars.slice(5),
+      latestTrade: undefined,
+      windowEndMs,
+    })
+    expect(freshTimedEv.orderFlowEvidence.trailingTradeConfirmation).toBe('ADVERSE_CONFIRMED')
+    expect(freshTimedEv.orderFlowEvidence.trailingTradeActivity).toBe('ACTIVE')
+
+    const expiredAt = utcInstantFromEpochMillis(windowEndMs + 40_001)
+    const expiredQuote = makeQuote('MSFT', 417.9, 418.0, expiredAt, 400, 100)
+    const expiredTimedEv = extractJevExitAdviceMarketEvidence({
+      contextSnapshot: timedRevSnap,
+      symbol: 'MSFT',
+      positionSide: 'SHORT',
+      firstFillMs: startMs + 5 * 60_000,
+      observedAt: expiredAt,
+      observedMs: Date.parse(expiredAt),
+      quote: expiredQuote,
+      bidMicros: 417_900_000n,
+      askMicros: 418_000_000n,
+      executablePrice: 418.0,
+      maximumQuoteAgeMs: protocol.maximumQuoteAgeMs,
+      allBars: bars,
+      sessionSymbolBars: bars,
+      postFillBars: bars.slice(5),
+      latestTrade: undefined,
+      windowEndMs,
+    })
+    expect(expiredTimedEv.orderFlowEvidence.trailingTradeConfirmation).toBe('UNAVAILABLE')
+    expect(expiredTimedEv.orderFlowEvidence.trailingTradeActivity).toBe('NONE')
+
+    const currentSnap = replayWithTrailing5sTradeBuckets(
+      makeFullSnapshot({
+        symbol: 'MSFT',
+        rangeEndAt: windowEndAt,
+        observedAt: staleObservedAt,
+        bars,
+        quotes: [staleQuote],
+        trades: [],
+      }),
+      {
+        MSFT: {
+          bucketStartAt: utcInstantFromEpochMillis(windowEndMs + 50_000),
+          bucketEndAt: utcInstantFromEpochMillis(windowEndMs + 55_000),
+          highPriceMicros: '418000000',
+          lowPriceMicros: '417600000',
+          closePriceMicros: '417950000',
+          tradeCount: 4,
+        },
+      },
+    )
+    const refreshedEv = extractJevExitAdviceMarketEvidence({
+      contextSnapshot: timedRevSnap,
+      currentSnapshot: currentSnap,
+      symbol: 'MSFT',
+      positionSide: 'SHORT',
+      firstFillMs: startMs + 5 * 60_000,
+      observedAt: staleObservedAt,
+      observedMs: Date.parse(staleObservedAt),
+      quote: staleQuote,
+      bidMicros: 417_900_000n,
+      askMicros: 418_000_000n,
+      executablePrice: 418.0,
+      maximumQuoteAgeMs: protocol.maximumQuoteAgeMs,
+      allBars: bars,
+      sessionSymbolBars: bars,
+      postFillBars: bars.slice(5),
+      latestTrade: undefined,
+      windowEndMs,
+    })
+    expect(refreshedEv.orderFlowEvidence.trailingTradeConfirmation).toBe('ADVERSE_CONFIRMED')
+    expect(refreshedEv.orderFlowEvidence.trailingTradeActivity).toBe('ACTIVE')
+
+    // Case 2d: Sparse raw trades (17.101s old, within 30s) match compacted semantics instead of dropping to UNAVAILABLE.
+    const sparseObservedAt = utcInstantFromEpochMillis(windowEndMs + 22_000)
+    const sparseQuote = makeQuote('MSFT', 417.0, 418.96, sparseObservedAt, 200, 40)
+    const sparseTrades = [
+      makeTrade('MSFT', 417.2, utcInstantFromEpochMillis(windowEndMs + 4_899), '1', 50),
+      makeTrade('MSFT', 417.25, utcInstantFromEpochMillis(windowEndMs + 4_950), '2', 50),
+      makeTrade('MSFT', 417.22, utcInstantFromEpochMillis(windowEndMs + 4_999), '3', 50),
+    ]
+    const sparseSnap = makeFullSnapshot({
+      symbol: 'MSFT',
+      rangeEndAt: windowEndAt,
+      observedAt: sparseObservedAt,
+      bars,
+      quotes: [sparseQuote],
+      trades: sparseTrades,
+    })
+    const sparseEv = extractJevExitAdviceMarketEvidence({
+      contextSnapshot: sparseSnap,
+      symbol: 'MSFT',
+      positionSide: 'SHORT',
+      firstFillMs: startMs + 5 * 60_000,
+      observedAt: sparseObservedAt,
+      observedMs: Date.parse(sparseObservedAt),
+      quote: sparseQuote,
+      bidMicros: 417_000_000n,
+      askMicros: 418_960_000n,
+      executablePrice: 418.96,
+      maximumQuoteAgeMs: protocol.maximumQuoteAgeMs,
+      allBars: bars,
+      sessionSymbolBars: bars,
+      postFillBars: bars.slice(5),
+      latestTrade: sparseTrades.at(-1),
+      windowEndMs,
+    })
+    expect(sparseEv.orderFlowEvidence.trailingTradeConfirmation).toBe('QUOTE_UNCONFIRMED')
+    expect(sparseEv.orderFlowEvidence.trailingTradeActivity).toBe('ACTIVE')
+
+    // Case 2e: Lookahead snapshot suppresses trailing trade range cleanly.
+    const lookaheadSnap = replayWithTrailing5sTradeBuckets(
+      makeFullSnapshot({
+        symbol: 'MSFT',
+        rangeEndAt: windowEndAt,
+        observedAt: utcInstantFromEpochMillis(windowEndMs + 25_000),
+        bars,
+        quotes: [revQuote],
+        trades: [],
+      }),
+      {
+        MSFT: {
+          bucketStartAt: utcInstantFromEpochMillis(windowEndMs + 5_000),
+          bucketEndAt: utcInstantFromEpochMillis(windowEndMs + 10_000),
+          highPriceMicros: '418000000',
+          lowPriceMicros: '417600000',
+          closePriceMicros: '417950000',
+          tradeCount: 5,
+        },
+      },
+    )
+    const lookaheadRangeEv = extractJevExitAdviceMarketEvidence({
+      contextSnapshot: lookaheadSnap,
+      symbol: 'MSFT',
+      positionSide: 'SHORT',
+      firstFillMs: startMs + 5 * 60_000,
+      observedAt,
+      observedMs: Date.parse(observedAt),
+      quote: revQuote,
+      bidMicros: 417_900_000n,
+      askMicros: 418_000_000n,
+      executablePrice: 418.0,
+      maximumQuoteAgeMs: protocol.maximumQuoteAgeMs,
+      allBars: bars,
+      sessionSymbolBars: bars,
+      postFillBars: bars.slice(5),
+      latestTrade: undefined,
+      windowEndMs,
+    })
+    expect(lookaheadRangeEv.orderFlowEvidence.trailingTradeConfirmation).toBe('UNAVAILABLE')
+    expect(lookaheadRangeEv.orderFlowEvidence.trailingTradeActivity).toBe('NONE')
+
     // Case 3: Orderly pullback — short moves favorably m=30..33 then pulls back mildly at m=34, net still favorable.
     const pullbackBars = bars.map((bar, i) => {
       if (i < 30) return bar
