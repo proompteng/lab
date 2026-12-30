@@ -275,9 +275,23 @@ export const selectObservedP2Candidates = (input: {
   readonly dvol: readonly number[]
   readonly observed: XenonObservedP2Input
   readonly eligibleCandidate?: (symbol: string, side: XenonOrderSide) => boolean
+  readonly excludedEntrySymbols?: ReadonlySet<string>
   readonly pinnedSymbols?: ReadonlySet<string>
 }): XenonObservedP2Selection => {
-  const { policy, symbols, cm, c150, valM, val150, atr, dvol, observed, eligibleCandidate, pinnedSymbols } = input
+  const {
+    policy,
+    symbols,
+    cm,
+    c150,
+    valM,
+    val150,
+    atr,
+    dvol,
+    observed,
+    eligibleCandidate,
+    excludedEntrySymbols,
+    pinnedSymbols,
+  } = input
   const nSym = symbols.length
   if (
     !Number.isFinite(policy.minOrderNotionalUsd) ||
@@ -398,6 +412,7 @@ export const selectObservedP2Candidates = (input: {
   const pinnedClusters = new Set(corePool.map((leg) => leg.cluster))
   const logDenom = Math.log1p(config.liqRefMultiple)
   for (const { si, sym, cluster, px, retBps, atrBps, pathEfficiency, spreadBps, sideTobUsd } of opportunities) {
+    if (excludedEntrySymbols?.has(sym) === true) continue
     const netRet30Bps = side * retBps - 2 * spreadBps
     if (netRet30Bps < config.minNetSignalBps) continue
     const volBps = Math.max(atrBps, 50)

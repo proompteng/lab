@@ -159,6 +159,10 @@ export interface XenonBarInput {
   readonly pinnedSides?: ReadonlyMap<string, XenonOrderSide>
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
   readonly eligibleCandidate?: (symbol: string, side?: XenonOrderSide) => boolean
+  readonly eligibleObservedP2Order?: (
+    order: XenonPlannedEnterOrder,
+    pinnedOrders?: readonly XenonPlannedEnterOrder[],
+  ) => boolean
   readonly pinnedSymbols?: ReadonlySet<string>
   readonly totalMinutes: number
   readonly positions: readonly XenonOpenPosition[]
@@ -1528,7 +1532,7 @@ export class XenonIntradayCorePlanner {
         const obsQuotes = this.projectObserved(input.observedRanking.quotes)
         const obsStats = this.projectObserved(input.observedRanking.windowStats)
         if (obsQuotes.length !== nSym || obsStats.length !== nSym) return orders
-        const selected = selectObservedP2Candidates({
+        const baseSelectInput = {
           policy: this.policy,
           symbols: this.symbols,
           cm,
@@ -1540,18 +1544,17 @@ export class XenonIntradayCorePlanner {
           observed: { quotes: obsQuotes, windowStats: obsStats },
           ...(input.eligibleCandidate === undefined ? {} : { eligibleCandidate: input.eligibleCandidate }),
           ...(input.pinnedSymbols === undefined ? {} : { pinnedSymbols: input.pinnedSymbols }),
-        })
-        this.lastRqBps = selected.rqBps
-        this.lastRqBenchmarkAtr10Bps = selected.rqBenchmarkAtr10Bps
-        this.lastObservedP2 = selected
-        if (selected.side !== null) {
+        }
+        const buildP2Orders = (sel: XenonObservedP2Selection): XenonPlannedEnterOrder[] => {
+          const out: XenonPlannedEnterOrder[] = []
+          if (sel.side === null) return out
           const budget = this.sizing.p2NetBudgetEquityFraction * this.equityUsd
           let used = 0.0
-          for (const leg of selected.coreLegs) {
+          for (const leg of sel.coreLegs) {
             const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - used)
             const o = this.makeEnterOrder(
               leg.sym,
-              selected.side,
+              sel.side,
               nU,
               leg.px,
               this.policy.p2MidHoldMinutes,
@@ -1559,15 +1562,15 @@ export class XenonIntradayCorePlanner {
               this.policy.p2StopBps,
             )
             if (o !== null) {
-              orders.push(o)
+              out.push(o)
               used += o.notionalUsd
             }
           }
-          for (const etf of selected.etfLegs) {
+          for (const etf of sel.etfLegs) {
             const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - used)
             const o = this.makeEnterOrder(
               etf.sym,
-              selected.side,
+              sel.side,
               nU,
               etf.px,
               this.policy.p2MidHoldMinutes,
@@ -1575,11 +1578,39 @@ export class XenonIntradayCorePlanner {
               this.policy.etfStopBps,
             )
             if (o !== null) {
-              orders.push(o)
+              out.push(o)
               used += o.notionalUsd
             }
           }
+          return out
         }
+        let selected = selectObservedP2Candidates(baseSelectInput)
+        let p2Orders = buildP2Orders(selected)
+        if (input.eligibleObservedP2Order !== undefined) {
+          const excludedEntrySymbols = new Set<string>()
+          while (selected.side !== null) {
+            const pinnedSet = new Set(
+              [...selected.coreLegs, ...selected.etfLegs].filter((leg) => leg.pinned).map((leg) => leg.sym),
+            )
+            const pinnedOrders = p2Orders.filter((o) => pinnedSet.has(o.symbol))
+            const builtSyms = new Set(p2Orders.map((o) => o.symbol))
+            const rejected: string[] = []
+            for (const o of p2Orders) {
+              if (!pinnedSet.has(o.symbol) && !input.eligibleObservedP2Order(o, pinnedOrders)) rejected.push(o.symbol)
+            }
+            for (const leg of [...selected.coreLegs, ...selected.etfLegs]) {
+              if (!leg.pinned && !builtSyms.has(leg.sym)) rejected.push(leg.sym)
+            }
+            if (rejected.length === 0) break
+            for (const sym of rejected) excludedEntrySymbols.add(sym)
+            selected = selectObservedP2Candidates({ ...baseSelectInput, excludedEntrySymbols })
+            p2Orders = buildP2Orders(selected)
+          }
+        }
+        this.lastRqBps = selected.rqBps
+        this.lastRqBenchmarkAtr10Bps = selected.rqBenchmarkAtr10Bps
+        this.lastObservedP2 = selected
+        for (const o of p2Orders) orders.push(o)
         return orders
       }
 

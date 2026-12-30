@@ -20,15 +20,21 @@ import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { usesXenonVetoes } from './protocol-schema'
 import { maximumUnverifiedGap, type XenonHistory } from './xenon-history'
 import {
+  effectiveXenonRiskMultiplier,
   originatingXenonDecisionMinute,
   xenonDecisionWindow,
   xenonEntryOrdersWithFeatures,
   type XenonCandidateFeatureContext,
   type XenonSignalOptions,
 } from './xenon-signals'
-import { usdToMicros, type XenonOrderSide } from '../strategy/xenon-intraday-core/signals'
-import { defaultXenonIntradayCorePolicy, isRollingXenonMinute } from '../strategy/xenon-intraday-core/policy'
-import { priceXenonEntry } from './xenon-orders'
+import { usdToMicros, usdToNotionalMicros, type XenonOrderSide } from '../strategy/xenon-intraday-core/signals'
+import {
+  defaultXenonIntradayCorePolicy,
+  isRollingXenonMinute,
+  resolveXenonEffectiveSizingLimits,
+} from '../strategy/xenon-intraday-core/policy'
+import { canFundV60ObservedOrder, priceXenonEntry, type PricedXenonEntry } from './xenon-orders'
+import { entryCapacity } from './entry-capacity'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
 import { tapeContextForCandidate } from './xenon-tape-context'
@@ -1030,7 +1036,7 @@ const pricedP2Sides = (
     const bars = indexedBarsBySymbol(snapshot, index).get(symbol)?.byEventMs
     const origin = bars?.get(index.rangeStartMs + originatingMinute * 60_000)
     const lastBar = bars?.get(index.rangeEndMs - 60_000)
-    const sides: XenonOrderSide[] = []
+    const sides = new Map<XenonOrderSide, { readonly priced: PricedXenonEntry; readonly originatingBarCloseMicros: bigint }>()
     if (
       origin?.final !== true ||
       lastBar?.final !== true ||
@@ -1047,6 +1053,7 @@ const pricedP2Sides = (
       portfolioRiskClusterForSymbol(symbol) === 'BROAD_INDEX'
         ? defaultXenonIntradayCorePolicy.etfStopBps
         : defaultXenonIntradayCorePolicy.p2StopBps
+    const originatingBarCloseMicros = usdToMicros(origin.close)
     for (const side of ['LONG', 'SHORT'] as const) {
       const price = yield* priceXenonEntry({
         symbol,
@@ -1057,7 +1064,7 @@ const pricedP2Sides = (
         minute,
         originatingMinute,
         stopBps,
-        originatingBarCloseMicros: usdToMicros(origin.close),
+        originatingBarCloseMicros,
         options: {
           tradeAnchoredEntryPolicy,
           ...(shortLiquidityGatePolicy === undefined ? {} : { shortLiquidityGatePolicy }),
@@ -1067,7 +1074,7 @@ const pricedP2Sides = (
           (cause) => new JevContractError({ message: `Cannot price observed P2 candidate ${symbol}`, cause }),
         ),
       )
-      if (price !== null) sides.push(side)
+      if (price !== null) sides.set(side, { priced: price, originatingBarCloseMicros })
     }
     return sides
   })
@@ -1137,7 +1144,10 @@ export const resolveXenonV59LiveSignalOptions = (
     const concurrentCapacityReached = heldSymbols !== undefined && heldSymbols.size >= protocol.maximumPositions
     const entryPolicy = tradeAnchoredEntryPolicyForProtocol(protocol)
     const observedP2 = usesObservedP2(observation, options)
-    const marketEligible = new Map<string, readonly XenonOrderSide[]>()
+    const marketEligible = new Map<
+      string,
+      ReadonlyMap<XenonOrderSide, { readonly priced: PricedXenonEntry; readonly originatingBarCloseMicros: bigint } | null>
+    >()
 
     for (const symbol of manifest.candidateSymbols ?? protocol.candidateSymbols) {
       if (filledSet.has(symbol)) continue
@@ -1156,10 +1166,16 @@ export const resolveXenonV59LiveSignalOptions = (
         !hasOpeningHistoryForSymbol(observation, symbol, originatingMinute, signalMinute, index)
       )
         continue
-      const sides = observedP2
+      const sides: ReadonlyMap<
+        XenonOrderSide,
+        { readonly priced: PricedXenonEntry; readonly originatingBarCloseMicros: bigint } | null
+      > = observedP2
         ? yield* pricedP2Sides(observation, index, symbol, signalMinute, originatingMinute)
-        : (['LONG', 'SHORT'] as const)
-      if (sides.length > 0) marketEligible.set(symbol, sides)
+        : new Map([
+            ['LONG', null],
+            ['SHORT', null],
+          ])
+      if (sides.size > 0) marketEligible.set(symbol, sides)
     }
 
     const isV60 = isJevProtocolV60(protocol)
@@ -1173,7 +1189,7 @@ export const resolveXenonV59LiveSignalOptions = (
     const shortEligibility = observation.equityShortEligibility
 
     const isSymbolSideEligible = (symbol: string, side: XenonOrderSide): boolean => {
-      if (marketEligible.get(symbol)?.includes(side) !== true) return false
+      if (marketEligible.get(symbol)?.has(side) !== true) return false
       if (isV60) {
         if (
           cooldownWindow !== undefined &&
@@ -1208,6 +1224,48 @@ export const resolveXenonV59LiveSignalOptions = (
       return true
     }
 
+    const observedP2OrderEligibility = (() => {
+      if (!observedP2) return undefined
+      const fundingObservation = {
+        protocol,
+        snapshot,
+        portfolio,
+        ...(observation.equityShortEligibility === undefined
+          ? {}
+          : { equityShortEligibility: observation.equityShortEligibility }),
+      }
+      const capacity = entryCapacity(
+        fundingObservation,
+        options?.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags },
+      )
+      if (capacity === null) return () => Result.succeed(false)
+      const riskMultiplier = effectiveXenonRiskMultiplier(protocol, options?.featureFlags)
+      const sizing = resolveXenonEffectiveSizingLimits(defaultXenonIntradayCorePolicy, riskMultiplier)
+      const maxBasketGrossMicros = usdToNotionalMicros(
+        sizing.p2NetBudgetEquityFraction * (Number(capacity.equityMicros) / 1_000_000),
+      )
+      return (
+        order: Parameters<NonNullable<XenonSignalOptions['eligibleObservedP2Order']>>[0],
+        pinnedOrders?: readonly Parameters<NonNullable<XenonSignalOptions['eligibleObservedP2Order']>>[0][],
+      ) => {
+        const entry = marketEligible.get(order.symbol)?.get(order.side)
+        if (entry === null || entry === undefined) return Result.succeed(false)
+        return canFundV60ObservedOrder({
+          observation: fundingObservation,
+          order,
+          priced: entry.priced,
+          originatingBarCloseMicros: entry.originatingBarCloseMicros,
+          minute: signalMinute,
+          originatingMinute,
+          capacity,
+          maxBasketGrossMicros,
+          ...(pinnedOrders === undefined ? {} : { pinnedOrders }),
+          stage,
+          ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+        })
+      }
+    })()
+
     return {
       graceMinutes: 2 as const,
       ...(resolvedRoundTrips === undefined ? {} : { sessionClosedRoundTrips: resolvedRoundTrips }),
@@ -1219,6 +1277,7 @@ export const resolveXenonV59LiveSignalOptions = (
             : isSymbolSideEligible(symbol, side),
       eligibleF1Hedge: (order) =>
         pinnedMega !== undefined ? order.symbol === pinnedMega : isSymbolSideEligible(order.symbol, order.side),
+      ...(observedP2OrderEligibility === undefined ? {} : { eligibleObservedP2Order: observedP2OrderEligibility }),
     }
   })
 
