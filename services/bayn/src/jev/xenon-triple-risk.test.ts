@@ -648,18 +648,50 @@ describe('Xenon v60 3x sizing and risk scale', () => {
     // All 3 remaining directional legs share $170.5k remaining gross proportionally.
     expect(plannedLeg2Shares).toBe(529n)
 
-    // When 2 other directional legs are vetoed, the single remaining directional leg fits unclipped at 1076n shares.
+    // When 2 other directional legs are vetoed, a 1080n SHORT hedge reverses the single surviving 1076n LONG leg and is rejected.
     const otherTwoDirs = new Set(
       dirs3x
         .filter((o) => o.symbol !== leg2Sym)
         .slice(0, 2)
         .map((o) => o.symbol),
     )
-    const batch2Affordable = await buildBatchResultForFixture(fixture2, TRIPLE_RISK_FLAGS, otherTwoDirs)
-    const target2Affordable = Result.getOrThrow(
+    const batch2Reversed = await buildBatchResultForFixture(fixture2, TRIPLE_RISK_FLAGS, otherTwoDirs)
+    const target2Reversed = Result.getOrThrow(
       decideJevEntry(
         {
           observation: fixture2.observation.payload,
+          batchPlan: batch2Reversed.plan,
+          batchResult: batch2Reversed.batchResult,
+          decidedAt: batch2Reversed.decidedAt,
+        },
+        { featureFlags: TRIPLE_RISK_FLAGS },
+      ),
+    )
+    expect(target2Reversed.selectedSymbols).toEqual([])
+
+    // With a non-reversing proportional held hedge (360n SHORT ≈ 33.5% of the surviving 1076n LONG), the leg fits unclipped at 1076n shares.
+    const fixture2Proportional = makeScaleFixture({
+      minute: 1,
+      shortAllowed: true,
+      barVolume: 50_000,
+      initialHalfSpreadUsd: 0.01,
+      xenonFilledSymbols: [hedge3x.symbol],
+      heldPositions: [
+        {
+          symbol: hedge3x.symbol,
+          quantityAtoms: `-${(360n * quantityScale).toString()}`,
+          marketPriceMicros: '100200000',
+          stopPriceMicros: '101710000',
+          stopLimitPriceMicros: '101920000',
+          profitLimitPriceMicros: '85170000',
+        },
+      ],
+    })
+    const batch2Affordable = await buildBatchResultForFixture(fixture2Proportional, TRIPLE_RISK_FLAGS, otherTwoDirs)
+    const target2Affordable = Result.getOrThrow(
+      decideJevEntry(
+        {
+          observation: fixture2Proportional.observation.payload,
           batchPlan: batch2Affordable.plan,
           batchResult: batch2Affordable.batchResult,
           decidedAt: batch2Affordable.decidedAt,
@@ -668,19 +700,23 @@ describe('Xenon v60 3x sizing and risk scale', () => {
       ),
     )
     const affordableSym = target2Affordable.selectedSymbols[0]!
-    const pricing2Affordable = fixture2.makePricingSnapshot(
+    const pricing2Affordable = fixture2Proportional.makePricingSnapshot(
       target2Affordable.selectedSymbols,
       new Date(Date.parse(batch2Affordable.decidedAt) + 10).toISOString(),
     )
     const compiled2Affordable = Result.getOrThrow(
-      compileJevEntry(target2Affordable, fixture2.snapshot, pricing2Affordable, { featureFlags: TRIPLE_RISK_FLAGS }),
+      compileJevEntry(target2Affordable, fixture2Proportional.snapshot, pricing2Affordable, {
+        featureFlags: TRIPLE_RISK_FLAGS,
+      }),
     )
     const affordableShares = BigInt(compiled2Affordable.maximumBuyQuantityAtoms[affordableSym]!) / quantityScale
     expect(affordableShares).toBe(1076n)
 
-    // A higher prior peak leaves only $3,000 of drawdown room, including the hedge, clipping the unclipped 1076n leg.
-    const constrainedPeak = (BigInt(fixture2.portfolio.brokerState.account.equityMicros) + 13_867_370_000n).toString()
-    const limited = await buildAndDecodeExecutionDoc(fixture2, compiled2Affordable, constrainedPeak)
+    // A higher prior peak leaves only $2,000 of drawdown room, including the hedge, clipping the unclipped 1076n leg.
+    const constrainedPeak = (
+      BigInt(fixture2Proportional.portfolio.brokerState.account.equityMicros) + 14_867_370_000n
+    ).toString()
+    const limited = await buildAndDecodeExecutionDoc(fixture2Proportional, compiled2Affordable, constrainedPeak)
     expect(limited.dispatchable).toBe(true)
     const limitedShares = BigInt(limited.targetPlan.intentTargets[0]!.quantityAtoms) / quantityScale
     expect(limitedShares).toBeGreaterThan(0n)
@@ -696,10 +732,10 @@ describe('Xenon v60 3x sizing and risk scale', () => {
       heldPositions: [
         {
           symbol: hedge3x.symbol,
-          quantityAtoms: `-${leg1QtyAtoms}`,
+          quantityAtoms: `-${(360n * quantityScale).toString()}`,
           marketPriceMicros: '100200000',
-          stopPriceMicros: '108950000',
-          stopLimitPriceMicros: '109160000',
+          stopPriceMicros: '126000000',
+          stopLimitPriceMicros: '126200000',
           profitLimitPriceMicros: '85170000',
         },
       ],
