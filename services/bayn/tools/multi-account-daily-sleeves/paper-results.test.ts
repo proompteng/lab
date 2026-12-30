@@ -5,6 +5,7 @@ import { FetchHttpClient, HttpClient } from 'effect/http'
 import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
 import { JevExitReason } from '@/src/jev/exit'
 import { currentEquityMarketProfile as market } from '@/src/jev/markets'
+import { candidateJevProtocolV60OrderFlowIdentity } from '@/src/jev/protocol'
 import { decodeAuditInput } from '@/tools/reports/live-profitability/evidence'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { renderAuditMarkdown } from '@/tools/reports/live-profitability/render'
@@ -771,6 +772,69 @@ describe('scorePaperDay', () => {
     expect(requestedUrls[0]).toStartWith('http://clickhouse.test:8123')
     expect(requestedHeaders).toEqual([{ user: 'reader', key: 'test-only-password' }])
     expect(result.intraday.positionGains).toMatchObject({ status: 'OBSERVED', missing: 0 })
+  })
+
+  test('scores order-flow V60 with real fees and identical fill economics independent of policy flags', async () => {
+    const flowHash = candidateJevProtocolV60OrderFlowIdentity.protocolHash
+    const makeFlowDay = (riskMultiplier: 1 | 3, observedRanking: boolean) => {
+      const base = makeRebuyDay()
+      const session = base.input.sessions[0]!
+      const input = Result.getOrThrow(
+        decodeAuditInput({
+          ...base.input,
+          sessions: [
+            {
+              ...session,
+              strategyProtocolHashes: [flowHash],
+              entries: session.entries.map((entry) => ({
+                ...entry,
+                xenonPolicy: {
+                  strategyProtocol: flowHash,
+                  admissionMode:
+                    entry.xenonTag?.startsWith('P2_MID') === true ? ('CONVICTION' as const) : ('VETO_ONLY' as const),
+                  riskMultiplier,
+                  observedRanking,
+                },
+              })),
+            },
+          ],
+        }),
+      )
+      return { ...base, input, daily: { ...base.daily, strategyProtocol: flowHash }, clocks: undefined }
+    }
+
+    const baseResult = await scoreWithoutBroker(makeFlowDay(1, false))
+    const scaledResult = await scoreWithoutBroker(makeFlowDay(3, true))
+
+    for (const { intraday, scorecard } of [baseResult, scaledResult]) {
+      expect(intraday).toMatchObject({
+        strategyProtocolHashes: [flowHash],
+        entries: 2,
+        fills: 6,
+        realizedMicros: '0',
+        directFeesMicros: '200000',
+        unallocatedPostedFeesMicros: '25000',
+        netRealizedMicros: '-225000',
+        feeSettlementStatus: 'SETTLED_POSTED_FEES',
+        positionGains: {
+          strategyProtocol: flowHash,
+          positions: [{ actualGrossMicros: '2000000' }, { actualGrossMicros: '-2000000' }],
+        },
+      })
+      expect(paperSettlementFailure(intraday)).toBeNull()
+      expect(scorecard.intraday.slippage).toMatchObject({ cohort: 'JEV_V60', strategyProtocol: flowHash })
+      expect(scorecard.protocolCohorts).toHaveLength(1)
+      expect(scorecard.protocolCohorts?.[0]).toMatchObject({
+        cohort: 'JEV_V60',
+        strategyProtocol: flowHash,
+        grossRealizedMicros: '0',
+        feesMicros: '225000',
+        netRealizedMicros: '-225000',
+      })
+    }
+    expect(scaledResult.intraday.netRealizedMicros).toBe(baseResult.intraday.netRealizedMicros)
+    expect(scaledResult.intraday.directFeesMicros).toBe(baseResult.intraday.directFeesMicros)
+    expect(scaledResult.intraday.tradedNotionalMicros).toBe(baseResult.intraday.tradedNotionalMicros)
   })
 
   test('fails closed on mismatched session date', async () => {
