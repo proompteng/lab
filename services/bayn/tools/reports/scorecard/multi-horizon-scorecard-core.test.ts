@@ -2252,3 +2252,325 @@ test('keeps JEV_V60 and JEV_V59 Xenon cohorts strictly distinct across protocol 
     expect(Redacted.value(mixedFlow.failure.cause)).toMatchObject({ _tag: 'MixedJevProtocols' })
   }
 })
+
+test('accepts shortened V60 holds only when they match the recorded session cutoff', () => {
+  const v58Hash = jevPrograms.JEV_V58.strategyProtocol
+  const v59Hash = jevPrograms.JEV_V59.strategyProtocol
+  const v60Hash = jevPrograms.JEV_V60.strategyProtocol
+  const v60FlowHash = candidateJevProtocolV60OrderFlowIdentity.protocolHash
+  const date = '2026-12-30'
+
+  const makeEntryAudit = (options: {
+    readonly cohort: 'JEV_V58' | 'JEV_V59' | 'JEV_V60'
+    readonly protocolHash: string
+    readonly closeTime?: string
+    readonly omitCalendar?: boolean
+    readonly holdMinutes: number
+    readonly xenonTag?: AuditEntry['xenonTag']
+    readonly barCloseAt?: string
+    readonly originatingMinute?: number
+  }) => {
+    const cal = {
+      date,
+      openAt: at(date, '14:30:00.000000000'),
+      closeAt: at(date, options.closeTime ?? '21:00:00.000'),
+    }
+    const input = Result.getOrThrow(
+      decodeAuditInput({
+        schemaVersion: 'bayn.live-profitability-evidence.v3',
+        sessions: [
+          {
+            date,
+            asOf: at(date, '22:05:00.000'),
+            expectedSession: null,
+            dayStartAt: at(date, '05:00:00.000'),
+            calendar: options.omitCalendar === true ? null : { openAt: at(date, '14:30:00.000'), closeAt: cal.closeAt },
+            openingEquityMicros: '100000000000',
+            openingPositions: [],
+            positionMarks: [],
+            strategyProtocolHashes: [options.protocolHash],
+            entries: [
+              {
+                id: 'entry',
+                sleeve: options.cohort,
+                symbol: 'NVDA',
+                side: OrderSide.Buy,
+                quantityAtoms: '1000000000',
+                signalMicros: '100000000',
+                referenceMicros: '100000000',
+                holdMinutes: options.holdMinutes,
+                ...(options.xenonTag === undefined ? {} : { xenonTag: options.xenonTag }),
+                ...(options.barCloseAt === undefined ? {} : { barCloseAt: options.barCloseAt }),
+                ...(options.originatingMinute === undefined ? {} : { originatingMinute: options.originatingMinute }),
+              },
+            ],
+            orders: [
+              {
+                id: 'enter',
+                entryId: 'entry',
+                side: OrderSide.Buy,
+                openedAt: at(date, '15:00:00.000000001'),
+                terminalAt: at(date, '15:00:00.000000003'),
+              },
+              {
+                id: 'exit',
+                entryId: null,
+                side: OrderSide.Sell,
+                openedAt: at(date, '15:20:00.000000001'),
+                terminalAt: at(date, '15:20:00.000000003'),
+              },
+            ].map((order) => ({
+              ...order,
+              parentId: null,
+              symbol: 'NVDA',
+              type: OrderType.Limit,
+              status: OrderStatus.Filled,
+              quantityAtoms: '1000000000',
+              limitMicros: order.side === OrderSide.Buy ? '100010000' : '100000000',
+              exitReferenceMicros: order.side === OrderSide.Buy ? null : '100000000',
+              stopMicros: null,
+              protective: false,
+            })),
+            fills: [
+              {
+                id: 'a',
+                orderId: 'enter',
+                side: OrderSide.Buy,
+                at: at(date, '15:00:00.000000002'),
+                priceAtoms: '100010000000',
+                realizedMicros: '0',
+              },
+              {
+                id: 'b',
+                orderId: 'exit',
+                side: OrderSide.Sell,
+                at: at(date, '15:20:00.000000002'),
+                priceAtoms: '100000000000',
+                realizedMicros: '14180000',
+              },
+            ].map((fill) => ({ ...fill, symbol: 'NVDA', quantityAtoms: '1000000000', feeMicros: '0' })),
+            reconciliation: {
+              at: at(date, '22:01:00.000'),
+              positionsAt: at(date, '22:00:00.000'),
+              exact: true,
+              coversActivity: true,
+              positionCount: 0,
+              positions: [],
+            },
+            controller: [
+              {
+                id: 'pass',
+                at: at(date, '15:01:00.000'),
+                noAdmissibleCut: false,
+                closeMarketDataUnavailable: false,
+                closeWindowExpired: false,
+              },
+            ],
+            market: { bars: [], quotes: [] },
+            postedFeeDebitMicros: '10000',
+            pendingFees: 0,
+            missingFillEvents: 0,
+            unverifiedDecisions: 0,
+          },
+        ],
+      }),
+    )
+    return analyzeProfitability(input)
+  }
+
+  // Positive cases: both V60 identities accept exact effective session horizons and retained base holds.
+  for (const protocolHash of [v60Hash, v60FlowHash] as const) {
+    for (const spec of [
+      // Regular 390m day: P2 exit minute is 329.
+      {
+        closeTime: '21:00:00.000',
+        xenonTag: 'P2_MID_SEMI' as const,
+        barCloseAt: at(date, '18:31:00.000'),
+        originatingMinute: 240,
+        holdMinutes: 89,
+      },
+      // Regular 390m day with 2m grace: sourceMinute = 302, 329 - 302 = 27.
+      {
+        closeTime: '21:00:00.000',
+        xenonTag: 'P2_MID_MEGA' as const,
+        barCloseAt: at(date, '19:33:00.000'),
+        originatingMinute: 300,
+        holdMinutes: 27,
+      },
+      // Early-close 210m half day: P2 exit minute is min(329, 205 - 5) = 200.
+      {
+        closeTime: '18:00:00.000',
+        xenonTag: 'P2_MID_ETF' as const,
+        barCloseAt: at(date, '16:01:00.000'),
+        originatingMinute: 90,
+        holdMinutes: 110,
+      },
+      {
+        closeTime: '18:00:00.000',
+        xenonTag: 'P2_MID_SEMI' as const,
+        barCloseAt: at(date, '17:01:00.000'),
+        originatingMinute: 150,
+        holdMinutes: 50,
+      },
+      // Short 120m session: opening exit minute is (120 - 5) - 1 = 114.
+      {
+        closeTime: '16:30:00.000',
+        xenonTag: 'F1_DIR_SEMI' as const,
+        barCloseAt: at(date, '14:32:00.000'),
+        originatingMinute: 1,
+        holdMinutes: 113,
+      },
+      {
+        closeTime: '16:30:00.000',
+        xenonTag: 'F3_W1B_ETF' as const,
+        barCloseAt: at(date, '15:00:00.000'),
+        originatingMinute: 29,
+        holdMinutes: 85,
+      },
+      // Pre-#17883 V60 entries stamped with exact base hold remain accepted with or without barCloseAt.
+      { xenonTag: 'F1_MEGA_HEDGE' as const, holdMinutes: 119 },
+      { xenonTag: 'F3_W1B_ETF' as const, holdMinutes: 90 },
+      { xenonTag: 'P2_MID_SEMI' as const, holdMinutes: 149 },
+      { xenonTag: 'P2_MID_SEMI' as const, barCloseAt: at(date, '18:31:00.000'), holdMinutes: 149 },
+      { holdMinutes: 119 },
+    ]) {
+      const audit = makeEntryAudit({ cohort: 'JEV_V60', protocolHash, ...spec })
+      const card = Result.getOrThrow(buildScorecard({ intraday: [audit] }))
+      expect(card.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+      expect(card.sessions[0]!.critical).toEqual([])
+      expect(card.sessions[0]!.netMicros).toBe('14170000')
+      expect(card.intraday.slippage).toMatchObject({ cohort: 'JEV_V60', strategyProtocol: protocolHash })
+    }
+  }
+
+  // Negative / malformed / ambiguous cases fail closed with Gate.Fail and netMicros: null.
+  for (const spec of [
+    // Wrong shortened hold (off by 1 in either direction).
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60Hash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '18:31:00.000'),
+      originatingMinute: 240,
+      holdMinutes: 88,
+    },
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60FlowHash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '18:31:00.000'),
+      originatingMinute: 240,
+      holdMinutes: 90,
+    },
+    // Unnecessary shortening on early entry.
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60Hash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '16:01:00.000'),
+      originatingMinute: 90,
+      holdMinutes: 89,
+    },
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60FlowHash,
+      xenonTag: 'F1_MEGA_HEDGE' as const,
+      barCloseAt: at(date, '14:32:00.000'),
+      originatingMinute: 1,
+      holdMinutes: 60,
+    },
+    // Exceeds base hold.
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60Hash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '16:01:00.000'),
+      holdMinutes: 150,
+    },
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60FlowHash,
+      xenonTag: 'F1_DIR_SEMI' as const,
+      barCloseAt: at(date, '14:32:00.000'),
+      holdMinutes: 120,
+    },
+    // Missing timing proof for shortened hold.
+    { cohort: 'JEV_V60' as const, protocolHash: v60Hash, xenonTag: 'P2_MID_SEMI' as const, holdMinutes: 89 },
+    { cohort: 'JEV_V60' as const, protocolHash: v60FlowHash, barCloseAt: at(date, '18:31:00.000'), holdMinutes: 89 },
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60Hash,
+      omitCalendar: true,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '18:31:00.000'),
+      holdMinutes: 89,
+    },
+    // Conflicting barCloseAt vs originatingMinute.
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60Hash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '18:31:00.000'),
+      originatingMinute: 210,
+      holdMinutes: 89,
+    },
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60FlowHash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '18:31:00.000'),
+      originatingMinute: 241,
+      holdMinutes: 89,
+    },
+    // Non-minute-aligned barCloseAt and at/after exit cutoff.
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60Hash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '18:31:30.000'),
+      originatingMinute: 240,
+      holdMinutes: 89,
+    },
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60Hash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '20:00:00.000'),
+      originatingMinute: 329,
+      holdMinutes: 1,
+    },
+    {
+      cohort: 'JEV_V60' as const,
+      protocolHash: v60FlowHash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '20:01:00.000'),
+      originatingMinute: 330,
+      holdMinutes: 1,
+    },
+    // Shortened hold strictly rejected on JEV_V58 and JEV_V59 even with valid timing proof.
+    {
+      cohort: 'JEV_V58' as const,
+      protocolHash: v58Hash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '18:31:00.000'),
+      originatingMinute: 240,
+      holdMinutes: 89,
+    },
+    {
+      cohort: 'JEV_V59' as const,
+      protocolHash: v59Hash,
+      xenonTag: 'P2_MID_SEMI' as const,
+      barCloseAt: at(date, '18:31:00.000'),
+      originatingMinute: 240,
+      holdMinutes: 89,
+    },
+    // Mismatched tag base hold.
+    { cohort: 'JEV_V60' as const, protocolHash: v60Hash, xenonTag: 'F1_MEGA_HEDGE' as const, holdMinutes: 149 },
+    { cohort: 'JEV_V60' as const, protocolHash: v60FlowHash, xenonTag: 'F3_W1B_ETF' as const, holdMinutes: 119 },
+  ]) {
+    const audit = makeEntryAudit(spec)
+    const card = Result.getOrThrow(buildScorecard({ intraday: [audit] }))
+    expect(card.QUALIFICATION_GATE).toBe(Gate.Fail)
+    expect(card.sessions[0]!.netMicros).toBeNull()
+  }
+})
