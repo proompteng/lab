@@ -475,7 +475,7 @@ const project = (
                           ...matchedCached!,
                           ordersRef: extracted.orders,
                         })
-                      })
+                      }).pipe(sql.afterCommit)
                     : lookupCommittedOrdersRef(completion.lastReceiptHash, completion.lastSequence).pipe(
                         Effect.tap((ref) =>
                           Effect.sync(() => {
@@ -490,7 +490,7 @@ const project = (
                               ordersSourceId: ref.ordersSourceId,
                               ordersSha256Hex: ref.ordersSha256Hex,
                             })
-                          }),
+                          }).pipe(sql.afterCommit),
                         ),
                         Effect.asVoid,
                       ),

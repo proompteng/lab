@@ -699,8 +699,19 @@ describePostgres('PostgreSQL execution controller diagnostics', () => {
         const sql = yield* PgClient.PgClient
         const store = yield* ExecutionControllerStatusStore
 
+        const aborted = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              expect((yield* store.project(first))._tag).toBe('Applied')
+              return yield* Effect.fail('rollback')
+            }),
+          )
+          .pipe(Effect.flip)
+        expect(aborted).toBe('rollback')
+        expect(yield* store.read(first.controllerKey)).toBeNull()
+
         // 1st projection stores inline orders and warms the per-controller orders reference cache.
-        expect((yield* store.project(first))._tag).toBe('Applied')
+        expect((yield* sql.withTransaction(store.project(first)))._tag).toBe('Applied')
         const [afterFirst] = yield* sql<{ has_inline: boolean; source_id: string | null }>`
           SELECT
             last_pass #> '{positionHold,evidence,portfolio,brokerState,orders}' IS NOT NULL AS has_inline,
