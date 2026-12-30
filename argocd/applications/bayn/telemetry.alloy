@@ -68,8 +68,51 @@ otelcol.processor.transform "bayn" {
     traces = [
       otelcol.exporter.otlphttp.tempo.input,
       otelcol.connector.spanmetrics.bayn.input,
-      otelcol.connector.servicegraph.bayn.input,
+      otelcol.exporter.loadbalancing.servicegraph.input,
     ]
+  }
+}
+
+// Route complete traces by traceID across bayn-telemetry replicas so client and server
+// spans land on the same servicegraph connector without requiring K8s API access.
+otelcol.exporter.loadbalancing "servicegraph" {
+  routing_key = "traceID"
+  resolver {
+    dns {
+      hostname = "bayn-telemetry-headless.bayn.svc.cluster.local"
+      port     = 4317
+      interval = "5s"
+      timeout  = "1s"
+    }
+  }
+  protocol {
+    otlp {
+      client {
+        tls {
+          insecure = true
+        }
+      }
+      timeout = "5s"
+    }
+  }
+  sending_queue {
+    enabled           = true
+    sizer             = "bytes"
+    queue_size        = 4194304
+    num_consumers     = 2
+    block_on_overflow = false
+  }
+  retry_on_failure {
+    enabled = false
+  }
+}
+
+otelcol.receiver.otlp "servicegraph_peer" {
+  grpc {
+    endpoint = "0.0.0.0:4317"
+  }
+  output {
+    traces = [otelcol.connector.servicegraph.bayn.input]
   }
 }
 
@@ -95,7 +138,7 @@ otelcol.connector.servicegraph "bayn" {
   latency_histogram_buckets = ["5ms", "25ms", "100ms", "500ms", "2s", "10s"]
   metrics_flush_interval    = "30s"
   store {
-    ttl       = "2s"
+    ttl       = "10s"
     max_items = 1000
   }
   output {
@@ -104,6 +147,17 @@ otelcol.connector.servicegraph "bayn" {
 }
 
 otelcol.exporter.prometheus "bayn" {
+  forward_to = [prometheus.relabel.bayn_derived_metrics.receiver]
+}
+
+prometheus.relabel "bayn_derived_metrics" {
+  // Tag derived cumulative series with the owning relay pod so replicas never
+  // overwrite or interleave identical series in Mimir.
+  rule {
+    action       = "replace"
+    target_label = "bayn_telemetry_pod"
+    replacement  = sys.env("HOSTNAME")
+  }
   forward_to = [prometheus.remote_write.mimir.receiver]
 }
 
