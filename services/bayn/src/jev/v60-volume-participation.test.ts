@@ -71,10 +71,7 @@ const rehashFeature = (
     }),
   )
 
-const barsFromMaterial = (
-  material: TestMaterial,
-  overrides?: Partial<IntradayBar>,
-): IntradayBar[] =>
+const barsFromMaterial = (material: TestMaterial, overrides?: Partial<IntradayBar>): IntradayBar[] =>
   material.inputs.map((input) => ({
     provider: 'alpaca',
     feed: 'iex',
@@ -145,15 +142,10 @@ const makeSyntheticTechnicalBars = (
   return { bars, inputs }
 }
 
-const withHistoryVolume = (
-  fixture: ReturnType<typeof makeObservedEntryFixture>,
-  volume: number,
-) => {
+const withHistoryVolume = (fixture: ReturnType<typeof makeObservedEntryFixture>, volume: number) => {
   const xenonHistory = fixture.observation.payload.xenonHistory!.map((day) => ({
     ...day,
-    symbols: Object.fromEntries(
-      Object.entries(day.symbols).map(([symbol, stats]) => [symbol, { ...stats, volume }]),
-    ),
+    symbols: Object.fromEntries(Object.entries(day.symbols).map(([symbol, stats]) => [symbol, { ...stats, volume }])),
   }))
   const observation = Result.getOrThrow(
     makeJevObservation({
@@ -757,9 +749,7 @@ describe('V60 volume participation integrity', () => {
     )
     const contaminatedBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(contaminatedEntry.input))
 
-    expect(contaminatedEntry.input.numericalState['candidate']).toEqual(
-      cleanEntry.input.numericalState['candidate'],
-    )
+    expect(contaminatedEntry.input.numericalState['candidate']).toEqual(cleanEntry.input.numericalState['candidate'])
     expect(contaminatedBuilt.jevRequest.state.candidate).toEqual(cleanBuilt.jevRequest.state.candidate)
     expect(contaminatedBuilt.jevRequestHash).toBe(cleanBuilt.jevRequestHash)
   })
