@@ -16,7 +16,7 @@ import {
   type Order as BrokerOrder,
 } from '../broker/alpaca/model'
 import { BrokerEnvironment } from '../broker/identity'
-import { AutonomousCycleSchema, CycleState, type AutonomousCycle } from '../cycle/model'
+import { AutonomousCycleSchema, CycleState, CycleTerminalReason, type AutonomousCycle } from '../cycle/model'
 import { makeInitialCycle } from '../cycle/store/decisions'
 import {
   AccountStatus,
@@ -533,6 +533,57 @@ const runPrepare = (args: {
 }
 
 describe('V60 PAPER post-ack hang-fill prevention', () => {
+  test('an approved entry expires at the next signal even when its risk approval remains valid', async () => {
+    const base = await makeV60Scenario({ minute: 60 })
+    const target = base.document.strategyDecision
+    if (!isProtectedEntryTarget(target)) throw new Error('Expected protected entry target')
+    const rangeEnd = Date.parse(String(target.evidence.observation.manifest['rangeEndAt']))
+    const due = jevSignalDueAtMs(rangeEnd + jevSignalIntervalMs, base.fx.protocol)
+    const rollover = utcInstantFromEpochMillis(due)
+    const before = utcInstantFromEpochMillis(due - 1)
+    const risk = base.document.deltaRisk[0]!
+    const { decisionId: _id, ...approval } = risk.evaluation.decision
+    const material = { ...approval, expiresAt: utcInstantFromEpochMillis(due + 15_000) }
+    expect(material.expiresAt < base.cycle.window.submissionCutoffAt).toBe(true)
+    const decision = { ...material, decisionId: Result.getOrThrow(canonicalHashV1Result(material)) }
+    const { contentHash: _hash, ...body } = base.document
+    const updated = {
+      ...body,
+      deltaRisk: [{ ...risk, evaluation: { ...risk.evaluation, decision } }, ...body.deltaRisk.slice(1)],
+    }
+    const document = { ...updated, contentHash: Result.getOrThrow(canonicalHashV1Result(updated)) }
+    const cycle = Schema.decodeUnknownSync(AutonomousCycleSchema)({
+      ...base.cycle,
+      bindings: { ...base.cycle.bindings, decisionHash: document.contentHash },
+    })
+    const intent = base.planned[0]!
+    const approved: StoredIntent = {
+      intent: { ...intent, state: IntentState.Approved, riskDecisionId: decision.decisionId },
+      decision,
+      stateVersion: 1,
+      updatedAt: document.createdAt,
+    }
+    const prepare = (evaluatedAt: string) =>
+      runPrepare({
+        document,
+        cycle,
+        policy: base.policy,
+        sessionDate: base.fx.sessionDate,
+        evaluatedAt,
+        intents: new Map([[intent.intentId, approved]]),
+        submits: new Map(),
+        orders: [],
+      })
+    expect(await prepare(before)).toEqual({
+      _tag: 'Execute',
+      action: 'SUBMIT',
+      intentId: intent.intentId,
+      observedAt: before,
+      submitExpiresAt: rollover,
+    })
+    expect(await prepare(rollover)).toEqual({ _tag: 'Block', reason: CycleTerminalReason.Risk, observedAt: rollover })
+  })
+
   test('1. exact expiry wake scheduling caps V60 at next signal window rollover and wakes before 30s default', async () => {
     const scenario = await makeV60Scenario({ minute: 60 })
     const { fx, document, cycle, policy, planned } = scenario
