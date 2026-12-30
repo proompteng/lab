@@ -32,7 +32,8 @@ use crate::{
     gateway::PreviewOrigin,
     guest::{
         BROWSER_PORT, CodexHistoryPart as GuestHistoryPart, CodexOptions, EDITOR_BRIDGE_PORT,
-        EDITOR_PORT, GuestClient, GuestError, GuestPool, TerminalCreation as GuestTerminalCreation,
+        EDITOR_PORT, GuestClient, GuestError, GuestPool, GuestRuntime,
+        TerminalCreation as GuestTerminalCreation,
     },
     metrics,
     pod::{FINALIZER_NAME, SINGLE_MOUNT_STORAGE_LAYOUT, STORAGE_LAYOUT_ANNOTATION},
@@ -163,24 +164,29 @@ impl ControlPlane {
         principal: &Principal,
         id: &str,
         target: &str,
-    ) -> Result<(MicroVM, WorkspaceAccess), Status> {
+    ) -> Result<(GuestRuntime, WorkspaceAccess), Status> {
         validate_resource_id(id)?;
-        let api: Api<MicroVM> = Api::namespaced(self.client.clone(), &self.namespace);
-        let agent = api.get(id).await.map_err(|error| match error {
-            kube::Error::Api(ref response) if response.code == 404 => {
-                Status::permission_denied("workspace unavailable")
-            }
-            error => map_kube_error(error),
-        })?;
-        let access = self.authorization.agent_access(principal, &agent, target)?;
+        let api: Api<GuestRuntime> = Api::namespaced(self.client.clone(), &self.namespace);
+        let agent = api.get(id).await.map_err(map_workspace_error)?;
+        let access = self.authorization.agent_access(
+            principal,
+            &agent.metadata,
+            &agent.spec.runtime_epoch,
+            target,
+        )?;
         access.require().await?;
         Ok((agent, access))
     }
 
     async fn authorized_agent(&self, principal: &Principal, id: &str) -> Result<MicroVM, Status> {
-        self.agent_access(principal, id, "")
-            .await
-            .map(|(agent, _)| agent)
+        validate_resource_id(id)?;
+        let api: Api<MicroVM> = Api::namespaced(self.client.clone(), &self.namespace);
+        let agent = api.get(id).await.map_err(map_workspace_error)?;
+        self.authorization
+            .agent_access(principal, &agent.metadata, &agent.spec.runtime_epoch, "")?
+            .require()
+            .await?;
+        Ok(agent)
     }
 
     async fn authorized_agents(
@@ -191,7 +197,7 @@ impl ControlPlane {
         let checks = microvms.iter().map(|agent| async {
             match self
                 .authorization
-                .agent_access(principal, agent, "")?
+                .agent_access(principal, &agent.metadata, &agent.spec.runtime_epoch, "")?
                 .require()
                 .await
             {
@@ -225,7 +231,7 @@ impl ControlPlane {
         principal: &Principal,
         id: &str,
         target: &str,
-    ) -> Result<(MicroVM, GuestClient, WorkspaceAccess), Status> {
+    ) -> Result<(GuestRuntime, GuestClient, WorkspaceAccess), Status> {
         let (agent, access) = self.agent_access(principal, id, target).await?;
         let guest = self.guest_from_access(&agent, &access).await?;
         Ok((agent, guest, access))
@@ -233,10 +239,11 @@ impl ControlPlane {
 
     pub(crate) async fn guest_from_access(
         &self,
-        agent: &MicroVM,
+        agent: &GuestRuntime,
         access: &WorkspaceAccess,
     ) -> Result<GuestClient, Status> {
-        if agent.spec.desired_state != MicroVMDesiredState::Running || !agent_ready_for_guest(agent)
+        if agent.spec.desired_state != MicroVMDesiredState::Running
+            || agent.ready_status().is_none()
         {
             return Err(Status::failed_precondition("workspace is not ready yet"));
         }
@@ -774,7 +781,8 @@ impl MicroVmControlPlane for ControlPlane {
         else {
             return Err(Status::not_found("terminal session was not found"));
         };
-        let claim = crate::slot::client::claim_for(&agent)
+        let claim = agent
+            .claim()
             .map_err(|_| Status::unavailable("workspace runtime claim unavailable"))?;
         let issued = self
             .provisional_terminal_leases
@@ -1461,7 +1469,8 @@ impl MicroVmControlPlane for ControlPlane {
             self.authorized_agent(&principal, &request.agent_id).await?;
         } else {
             let (agent, _, _) = self.guest_access(&principal, &request.agent_id, "").await?;
-            let claim = crate::slot::client::claim_for(&agent)
+            let claim = agent
+                .claim()
                 .map_err(|_| Status::unavailable("workspace runtime claim unavailable"))?;
             self.activity
                 .admit_control(&claim, crate::activity::ControlActivity::Interaction)
@@ -2871,6 +2880,14 @@ fn validate_expected_revision(value: &str) -> Result<(), Status> {
     }
 }
 
+fn map_workspace_error(error: kube::Error) -> Status {
+    if kube_resource_is_absent(&error) {
+        Status::permission_denied("workspace unavailable")
+    } else {
+        map_kube_error(error)
+    }
+}
+
 fn map_kube_error(error: kube::Error) -> Status {
     if let kube::Error::Api(response) = &error {
         return match response.code {
@@ -3199,9 +3216,7 @@ pub(crate) mod tests {
     #[ignore = "requires disposable shared TLS PostgreSQL from test-runtime.sh"]
     async fn runtime_shared_state_capability_issuance_respects_runtime_transitions() {
         use crate::{
-            activity::{
-                ACTIVE_RUN_ANNOTATION, CONTROL_ADMISSION_ANNOTATION, LAST_ACTIVITY_ANNOTATION,
-            },
+            activity::{CONTROL_ADMISSION_ANNOTATION, LAST_ACTIVITY_ANNOTATION},
             guest::rpc::{
                 proto as guest_proto,
                 test_server::{TestServer, TestService},
@@ -3258,14 +3273,9 @@ pub(crate) mod tests {
                         agent.resource_version().unwrap()
                     );
                     if mode.load(Ordering::SeqCst) == 1 {
-                        let claim = format!("idle-sleep/{}", agent.spec.runtime_epoch);
-                        agent
-                            .metadata
-                            .annotations
-                            .get_or_insert_default()
-                            .insert(ACTIVE_RUN_ANNOTATION.into(), claim);
+                        agent.spec.desired_state = MicroVMDesiredState::Sleeping;
                         status = HttpStatusCode::CONFLICT;
-                        json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Conflict","message":"sleep won admission","code":409})
+                        json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Conflict","message":"workspace paused","code":409})
                     } else if mode.load(Ordering::SeqCst) == 2 {
                         status = HttpStatusCode::SERVICE_UNAVAILABLE;
                         json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"ServiceUnavailable","message":"API unavailable","code":503})
@@ -3433,22 +3443,12 @@ pub(crate) mod tests {
                         })
                 );
             }
-            // A reservation may already exist, or win after admission's GET.
-            for already_reserved in [true, false] {
+            for already_paused in [true, false] {
                 *current.lock().unwrap() = agent.clone();
-                if already_reserved {
-                    current
-                        .lock()
-                        .unwrap()
-                        .metadata
-                        .annotations
-                        .get_or_insert_default()
-                        .insert(
-                            ACTIVE_RUN_ANNOTATION.into(),
-                            format!("idle-sleep/{}", agent.spec.runtime_epoch),
-                        );
+                if already_paused {
+                    current.lock().unwrap().spec.desired_state = MicroVMDesiredState::Sleeping;
                 }
-                mode.store(u8::from(!already_reserved), Ordering::SeqCst);
+                mode.store(u8::from(!already_paused), Ordering::SeqCst);
                 assert_eq!(
                     issue(terminal).await.unwrap_err().code(),
                     tonic::Code::FailedPrecondition
@@ -3456,7 +3456,7 @@ pub(crate) mod tests {
                 assert_eq!(
                     count().await,
                     initial_tickets + 2,
-                    "reserved sleep must not create a capability"
+                    "a paused workspace must not issue a capability"
                 );
             }
             *current.lock().unwrap() = agent.clone();

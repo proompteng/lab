@@ -441,7 +441,7 @@ fn editor_fixture_client() -> Client {
 }
 
 #[tokio::test]
-async fn editor_fixture_models_activity_and_legacy_marker_conflicts() {
+async fn editor_activity_preserves_concurrent_run_pins_and_rejects_stale_claims() {
     let client = editor_fixture_client();
     let api = kube::Api::<crate::crd::MicroVM>::namespaced(client.clone(), "tengri");
     let before = api.get("editor-fixture").await.unwrap();
@@ -457,24 +457,36 @@ async fn editor_fixture_models_activity_and_legacy_marker_conflicts() {
         current.metadata.resource_version
     );
     assert!(crate::activity::last_activity_at(&current).unwrap() > before.spec.created_at);
-    let marker = |vm: &crate::crd::MicroVM| {
+    let pins = json!(["22222222-2222-4222-8222-222222222222"]).to_string();
+    let pin_patch = |vm: &crate::crd::MicroVM| {
         kube::api::Patch::Merge(json!({"metadata":{
             "uid":vm.metadata.uid,
             "resourceVersion":vm.metadata.resource_version,
-            "annotations":{crate::activity::ACTIVE_RUN_ANNOTATION:format!("idle-sleep/{}", vm.spec.runtime_epoch)}
+            "annotations":{crate::activity::ACTIVE_RUN_ANNOTATION:pins}
         }}))
     };
     let params = kube::api::PatchParams::default();
     assert!(matches!(
-        api.patch("editor-fixture", &params, &marker(&before)).await,
+        api.patch("editor-fixture", &params, &pin_patch(&before)).await,
         Err(kube::Error::Api(err)) if err.code == 409
     ));
-    api.patch("editor-fixture", &params, &marker(&current))
+    api.patch("editor-fixture", &params, &pin_patch(&current))
         .await
         .unwrap();
+    tracker
+        .admit_control(&claim, crate::activity::ControlActivity::Interaction)
+        .await
+        .unwrap();
+    let updated = api.get("editor-fixture").await.unwrap();
+    assert_eq!(
+        updated.metadata.annotations.unwrap()[crate::activity::ACTIVE_RUN_ANNOTATION],
+        pins
+    );
+    let mut stale = claim;
+    stale.runtime_epoch = uuid::Uuid::new_v4().to_string();
     assert_eq!(
         tracker
-            .admit_control(&claim, crate::activity::ControlActivity::Interaction)
+            .admit_control(&stale, crate::activity::ControlActivity::Interaction)
             .await
             .unwrap_err()
             .code(),

@@ -11,7 +11,10 @@ use sha2::{Digest, Sha256};
 use tonic::Status;
 use uuid::Uuid;
 
-use crate::{auth::Principal, grpc::ControlPlane};
+use crate::{
+    auth::Principal, authz::WorkspaceAccess, grpc::ControlPlane, guest::GuestRuntime,
+    ofz::AuditScope,
+};
 
 pub(crate) mod reader;
 
@@ -1011,7 +1014,7 @@ impl TengriAgentRun {
             ctx.run(|| async {
                 let guest = self
                     .service
-                    .run_guest(&control.principal, &input)
+                    .run_guest(&control.principal, &input, AuditScope::Submission)
                     .await
                     .map_err(terminal)?;
                 let value = guest
@@ -1041,7 +1044,7 @@ impl TengriAgentRun {
             .run(|| async {
                 let guest = self
                     .service
-                    .run_guest(&control.principal, &input)
+                    .run_guest(&control.principal, &input, AuditScope::Submission)
                     .await
                     .map_err(terminal)?;
                 Ok(Json(
@@ -1390,7 +1393,7 @@ impl ControlPlane {
         state: &State,
     ) -> State {
         let guest = match self
-            .run_guest_with_scope(principal, input, crate::ofz::AuditScope::Observation)
+            .run_guest(principal, input, AuditScope::Observation)
             .await
         {
             Ok(guest) => guest,
@@ -1444,7 +1447,7 @@ impl ControlPlane {
         use kube::{Api, ResourceExt};
         let api: Api<crate::crd::MicroVM> = Api::namespaced(self.client.clone(), &self.namespace);
         for attempt in 0..4 {
-            match api.get(&input.agent_id).await {
+            match api.get_metadata(&input.agent_id).await {
                 Ok(agent) if agent.uid().as_deref() == Some(&principal.context.workspace_uid) => {
                     match self.set_run_pin(&agent, input, false).await {
                         Ok(()) => return Ok(()),
@@ -1464,7 +1467,7 @@ impl ControlPlane {
 
     async fn set_run_pin(
         &self,
-        agent: &crate::crd::MicroVM,
+        agent: &impl kube::Resource,
         input: &Input,
         active: bool,
     ) -> Result<(), Status> {
@@ -1473,17 +1476,8 @@ impl ControlPlane {
             api::{Patch, PatchParams},
         };
         let current = agent
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|a| a.get(crate::activity::ACTIVE_RUN_ANNOTATION));
-        if crate::activity::legacy_idle_marker(agent) {
-            return if active {
-                Err(Status::unavailable("workspace transition pending"))
-            } else {
-                Ok(())
-            };
-        }
+            .annotations()
+            .get(crate::activity::ACTIVE_RUN_ANNOTATION);
         let mut pins: BTreeSet<String> = match current {
             Some(value) => serde_json::from_str(value)
                 .map_err(|_| Status::failed_precondition("invalid active run pin"))?,
@@ -1526,7 +1520,7 @@ impl ControlPlane {
                 serde_json::Value::String(chrono::Utc::now().to_rfc3339()),
             );
         }
-        api.patch(
+        api.patch_metadata(
             &input.agent_id,
             &PatchParams::default(),
             &Patch::Merge(serde_json::json!({
@@ -1547,26 +1541,27 @@ impl ControlPlane {
         Ok(())
     }
 
+    async fn run_access(
+        &self,
+        principal: &Principal,
+        input: &Input,
+        scope: AuditScope,
+    ) -> Result<(GuestRuntime, WorkspaceAccess), Status> {
+        let mut principal = principal.clone();
+        principal.refresh_run_context()?;
+        principal.audit_scope = scope;
+        self.agent_access(&principal, &input.agent_id, &input.thread_id)
+            .await
+    }
+
     async fn run_guest(
         &self,
         principal: &Principal,
         input: &Input,
+        scope: AuditScope,
     ) -> Result<crate::guest::GuestClient, Status> {
-        self.run_guest_with_scope(principal, input, crate::ofz::AuditScope::Submission)
-            .await
-    }
-
-    async fn run_guest_with_scope(
-        &self,
-        principal: &Principal,
-        input: &Input,
-        scope: crate::ofz::AuditScope,
-    ) -> Result<crate::guest::GuestClient, Status> {
-        let mut principal = principal.clone();
-        principal.refresh_run_context()?;
-        principal.audit_scope = scope;
-        self.guest(&principal, &input.agent_id, &input.thread_id)
-            .await
+        let (agent, access) = self.run_access(principal, input, scope).await?;
+        self.guest_from_access(&agent, &access).await
     }
 
     async fn pin_durable_run(
@@ -1719,7 +1714,7 @@ impl ControlPlane {
             return state.clone();
         };
         let guest = match self
-            .run_guest_with_scope(principal, input, crate::ofz::AuditScope::Observation)
+            .run_guest(principal, input, AuditScope::Observation)
             .await
         {
             Ok(guest) => guest,
@@ -1857,19 +1852,6 @@ impl ControlPlane {
                 turn_id: String::new(),
             };
         }
-        let mut principal = control.principal.clone();
-        if principal.refresh_run_context().is_ok()
-            && let Ok((agent, _)) = self
-                .agent_access(&principal, &input.agent_id, &input.id)
-                .await
-            && agent.spec.desired_state == crate::crd::MicroVMDesiredState::Sleeping
-            && agent
-                .status
-                .as_ref()
-                .is_some_and(|s| s.phase == crate::crd::MicroVMPhase::Sleeping)
-        {
-            return State::Cancelling {turn_id:turn_id(state).map(str::to_owned),reason:"Stop is recorded. The workspace is paused; resume it to confirm interruption of the preserved turn.".into()};
-        }
         let recovered = if turn_id(state).is_none() {
             self.reconcile_durable_run(&control.principal, input, state)
                 .await
@@ -1888,29 +1870,59 @@ impl ControlPlane {
                 reason: "Stop is pending. The accepted turn could not be identified; reconcile its execution before starting new work.".into(),
             };
         };
-        if let Ok(guest) = self.run_guest(&control.principal, input).await {
-            let _ = guest.codex_call("turn/interrupt", serde_json::json!({"threadId":input.thread_id,"turnId":turn,"clientUserMessageId":control.id})).await;
-        }
-        let observed = self
-            .observe_durable_run(
-                &control.principal,
-                input,
-                &State::Running {
-                    turn_id: turn.into(),
-                },
-            )
-            .await;
-        if observed.terminal()
-            || matches!(
-                observed,
-                State::AuthorizationRequired { .. } | State::NeedsReconciliation { .. }
-            )
+        let guest = match self
+            .run_access(&control.principal, input, AuditScope::Submission)
+            .await
         {
+            Ok((agent, _)) if agent.paused() => {
+                return State::Cancelling {
+                    turn_id: Some(turn.into()),
+                    reason: "Stop will continue when the workspace resumes.".into(),
+                };
+            }
+            Ok((agent, access)) => self.guest_from_access(&agent, &access).await,
+            Err(error) => Err(error),
+        };
+        let interrupt = match guest {
+            Ok(guest) => {
+                guest
+                    .codex_call(
+                        "turn/interrupt",
+                        serde_json::json!({
+                            "threadId": input.thread_id,
+                            "turnId": turn,
+                            "clientUserMessageId": control.id,
+                        }),
+                    )
+                    .await
+            }
+            Err(status) => Err(crate::guest::rpc::rpc_error(status)),
+        };
+        let observed = self
+            .observe_durable_run(&control.principal, input, &recovered)
+            .await;
+        if !matches!(
+            observed,
+            State::Running { .. } | State::WaitingForApproval { .. } | State::Recovering { .. }
+        ) {
             return observed;
         }
-        State::Cancelling {
-            turn_id: Some(turn.into()),
-            reason: "waiting for the exact turn to report a terminal outcome".into(),
+        match interrupt {
+            Err(crate::guest::GuestError::Api {
+                status: reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN,
+                ..
+            }) => State::AuthorizationRequired {
+                turn_id: Some(turn.into()),
+                reason: "Use your current session to recover this run.".into(),
+            },
+            Ok(_) if !matches!(observed, State::Recovering { .. }) => State::Cancelling {
+                turn_id: Some(turn.into()),
+                reason: "Waiting for the turn to finish.".into(),
+            },
+            _ => State::NeedsReconciliation {
+                turn_id: Some(turn.into()),
+                reason: "The workspace could not confirm that the turn stopped.".into(),
+            },
         }
     }
 }
