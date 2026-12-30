@@ -74,7 +74,11 @@ export const computeXenonBoundedExcursionPrice = (
   return direction === 'LONG' ? referencePrice + offset : referencePrice - offset
 }
 
-export type AnnotatedChartGeometry = 'v59' | 'v60'
+export type AnnotatedChartGeometry = 'v59' | 'v60' | 'v60_focused'
+
+export const V60_FOCUSED_MIN_PRICE_SPAN_FRACTION = 0.002 as const
+export const V60_FOCUSED_BRACKET_STRETCH_RATIO = 1.35 as const
+export const V60_FOCUSED_PRIMARY_PAD_FRACTION = 0.08 as const
 
 export interface XenonCandidateChartInput {
   readonly referencePrice: number
@@ -122,6 +126,20 @@ export interface AnnotatedChartProjection {
   readonly referencePriceY: number | null
   readonly stopPriceY: number | null
   readonly targetPriceY: number | null
+  readonly bracketPanel?: {
+    readonly left: number
+    readonly right: number
+    readonly top: number
+    readonly bottom: number
+    readonly minPrice: number
+    readonly maxPrice: number
+    readonly priceY: (price: number) => number
+    readonly referencePriceY: number
+    readonly stopPriceY: number
+    readonly targetPriceY: number
+    readonly viewportTopY: number
+    readonly viewportBottomY: number
+  }
 }
 
 export interface RenderedAnnotatedChart {
@@ -150,6 +168,8 @@ export interface DecodedIndexedPngInfo {
 
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 const PLOT = Object.freeze({ left: 12, right: 604, top: 14, bottom: 264 })
+const PRIMARY_SPLIT_PLOT = Object.freeze({ left: 12, right: 536, top: 14, bottom: 264 })
+const BRACKET_PANEL = Object.freeze({ left: 548, right: 604, top: 14, bottom: 264 })
 const DIVIDER_Y = 274
 const VOLUME_PLOT = Object.freeze({ top: 282, bottom: 372 })
 const RIGHT_BADGE_LEFT = 608
@@ -254,14 +274,18 @@ export const computeCausalSessionVwapFromHistory = (
 
 const clampY = (y: number, top: number, bottom: number): number => Math.max(top, Math.min(bottom, y))
 
-const v60TimeAxis = (firstMinute: number, windowMinutes?: number) => {
-  const plotWidth = PLOT.right - PLOT.left
+const v60TimeAxis = (
+  firstMinute: number,
+  windowMinutes?: number,
+  plot: { readonly left: number; readonly right: number } = PLOT,
+) => {
+  const plotWidth = plot.right - plot.left
   const windowStartSlot = Math.max(firstMinute, windowMinutes ?? firstMinute)
   const timeRange = Math.max(1, windowStartSlot - 1)
   const bodyWidth = Math.max(1, Math.min(5, Math.floor(plotWidth / timeRange / 3)))
   const xPad = bodyWidth + 2
-  const xLeft = PLOT.left + xPad
-  const xRight = PLOT.right - xPad
+  const xLeft = plot.left + xPad
+  const xRight = plot.right - xPad
   const usableWidth = Math.max(1, xRight - xLeft)
   const minuteX = (minuteBeforeWindowEnd: number): number =>
     windowStartSlot === 1
@@ -333,42 +357,128 @@ export const computeAnnotatedChartProjection = (
         computeXenonBoundedExcursionPrice(input.referencePrice, input.direction, input.stopBps))
       : undefined
 
-  const isV60 = input?.geometry === 'v60'
-  if (input !== undefined) {
-    includePrice(input.referencePrice)
-    includePrice(input.stopPrice)
-    includePrice(xenonTarget)
+  const isV60Focused = input?.geometry === 'v60_focused'
+  const isV60 = input?.geometry === 'v60' || isV60Focused
+  let plot: AnnotatedChartProjection['plot'] = PLOT
+  let minPrice: number
+  let maxPrice: number
+  let referencePriceY: number | null
+  let stopPriceY: number | null
+  let targetPriceY: number | null
+  let bracketPanel: AnnotatedChartProjection['bracketPanel']
+  const plotHeight = PLOT.bottom - PLOT.top
+
+  if (isV60Focused && input !== undefined && xenonTarget !== undefined) {
+    const tradeMin = Math.min(rawMin, input.referencePrice)
+    const tradeMax = Math.max(rawMax, input.referencePrice)
+    const rawTradeSpan = tradeMax - tradeMin
+    const minHonestSpan = Math.max(input.referencePrice * V60_FOCUSED_MIN_PRICE_SPAN_FRACTION, 1e-6)
+    let focusMin = tradeMin
+    let focusMax = tradeMax
     if (input.vwapSeries !== undefined) {
-      if (isV60) {
-        const tradeMin = rawMin
-        const tradeMax = rawMax
-        const tradeSpan = Math.max(tradeMax - tradeMin, input.referencePrice * 0.002)
-        const vwapFloor = tradeMin - tradeSpan * 0.35
-        const vwapCeil = tradeMax + tradeSpan * 0.35
-        for (let i = input.sessionStartIndex ?? 0; i < input.vwapSeries.length; i++) {
-          const val = input.vwapSeries[i]
-          if (val !== undefined && Number.isFinite(val) && val > 0 && val >= vwapFloor && val <= vwapCeil) {
-            includePrice(val)
-          }
+      const vwapBase = Math.max(rawTradeSpan, minHonestSpan)
+      const vwapFloor = tradeMin - vwapBase * 0.35
+      const vwapCeil = tradeMax + vwapBase * 0.35
+      for (let i = input.sessionStartIndex ?? 0; i < input.vwapSeries.length; i++) {
+        const val = input.vwapSeries[i]
+        if (val !== undefined && Number.isFinite(val) && val > 0 && val >= vwapFloor && val <= vwapCeil) {
+          if (val < focusMin) focusMin = val
+          if (val > focusMax) focusMax = val
         }
-      } else {
-        for (let i = input.sessionStartIndex ?? 0; i < input.vwapSeries.length; i++) includePrice(input.vwapSeries[i])
       }
     }
+    const focusSpan = focusMax - focusMin
+    const focusMid = (focusMin + focusMax) / 2
+    const primaryRawMin = focusSpan < minHonestSpan ? focusMid - minHonestSpan / 2 : focusMin
+    const primaryRawMax = focusSpan < minHonestSpan ? focusMid + minHonestSpan / 2 : focusMax
+    const primaryRawSpan = primaryRawMax - primaryRawMin
+
+    const fullRawMin = Math.min(focusMin, input.stopPrice, xenonTarget)
+    const fullRawMax = Math.max(focusMax, input.stopPrice, xenonTarget)
+    const fullRawSpan = fullRawMax - fullRawMin
+    const bracketPad = fullRawSpan > 0 ? fullRawSpan * 0.04 : Math.max(fullRawMax * 0.001, 1e-6)
+    const bracketMinPrice = fullRawMin - bracketPad
+    const bracketMaxPrice = fullRawMax + bracketPad
+    const bracketSpanPrice = bracketMaxPrice - bracketMinPrice
+    const bracketPriceY = (price: number): number =>
+      clampY(PLOT.top + Math.round(((bracketMaxPrice - price) / bracketSpanPrice) * plotHeight), PLOT.top, PLOT.bottom)
+
+    const useBracketPanel = fullRawSpan > primaryRawSpan * V60_FOCUSED_BRACKET_STRETCH_RATIO
+    if (!useBracketPanel) {
+      plot = PLOT
+      minPrice = bracketMinPrice
+      maxPrice = bracketMaxPrice
+      const spanPrice = maxPrice - minPrice
+      const py = (price: number): number =>
+        clampY(PLOT.top + Math.round(((maxPrice - price) / spanPrice) * plotHeight), PLOT.top, PLOT.bottom)
+      referencePriceY = py(input.referencePrice)
+      stopPriceY = py(input.stopPrice)
+      targetPriceY = py(xenonTarget)
+    } else {
+      plot = PRIMARY_SPLIT_PLOT
+      const primaryPad = primaryRawSpan * V60_FOCUSED_PRIMARY_PAD_FRACTION
+      minPrice = primaryRawMin - primaryPad
+      maxPrice = primaryRawMax + primaryPad
+      const spanPrice = maxPrice - minPrice
+      const py = (price: number): number =>
+        clampY(plot.top + Math.round(((maxPrice - price) / spanPrice) * plotHeight), plot.top, plot.bottom)
+      referencePriceY = py(input.referencePrice)
+      stopPriceY = input.stopPrice >= minPrice && input.stopPrice <= maxPrice ? py(input.stopPrice) : null
+      targetPriceY = xenonTarget >= minPrice && xenonTarget <= maxPrice ? py(xenonTarget) : null
+      bracketPanel = {
+        ...BRACKET_PANEL,
+        minPrice: bracketMinPrice,
+        maxPrice: bracketMaxPrice,
+        priceY: bracketPriceY,
+        referencePriceY: bracketPriceY(input.referencePrice),
+        stopPriceY: bracketPriceY(input.stopPrice),
+        targetPriceY: bracketPriceY(xenonTarget),
+        viewportTopY: bracketPriceY(maxPrice),
+        viewportBottomY: bracketPriceY(minPrice),
+      }
+    }
+  } else {
+    if (input !== undefined) {
+      includePrice(input.referencePrice)
+      includePrice(input.stopPrice)
+      includePrice(xenonTarget)
+      if (input.vwapSeries !== undefined) {
+        if (isV60) {
+          const tradeMin = rawMin
+          const tradeMax = rawMax
+          const tradeSpan = Math.max(tradeMax - tradeMin, input.referencePrice * 0.002)
+          const vwapFloor = tradeMin - tradeSpan * 0.35
+          const vwapCeil = tradeMax + tradeSpan * 0.35
+          for (let i = input.sessionStartIndex ?? 0; i < input.vwapSeries.length; i++) {
+            const val = input.vwapSeries[i]
+            if (val !== undefined && Number.isFinite(val) && val > 0 && val >= vwapFloor && val <= vwapCeil) {
+              includePrice(val)
+            }
+          }
+        } else {
+          for (let i = input.sessionStartIndex ?? 0; i < input.vwapSeries.length; i++) includePrice(input.vwapSeries[i])
+        }
+      }
+    }
+    const rawRange = rawMax - rawMin
+    const pad = rawRange > 0 ? rawRange * 0.04 : Math.max(rawMax * 0.001, 1e-6)
+    minPrice = rawMin - pad
+    maxPrice = rawMax + pad
+    const spanPrice = maxPrice - minPrice
+    const py = (price: number): number =>
+      clampY(PLOT.top + Math.round(((maxPrice - price) / spanPrice) * plotHeight), PLOT.top, PLOT.bottom)
+    referencePriceY = input !== undefined ? py(input.referencePrice) : null
+    stopPriceY = input !== undefined ? py(input.stopPrice) : null
+    targetPriceY = xenonTarget !== undefined ? py(xenonTarget) : null
   }
 
-  const rawRange = rawMax - rawMin
-  const pad = rawRange > 0 ? rawRange * 0.04 : Math.max(rawMax * 0.001, 1e-6)
-  const minPrice = rawMin - pad
-  const maxPrice = rawMax + pad
   const spanPrice = maxPrice - minPrice
-  const plotHeight = PLOT.bottom - PLOT.top
-  const plotWidth = PLOT.right - PLOT.left
+  const plotWidth = plot.right - plot.left
 
   const priceY = (price: number): number =>
-    clampY(PLOT.top + Math.round(((maxPrice - price) / spanPrice) * plotHeight), PLOT.top, PLOT.bottom)
+    clampY(plot.top + Math.round(((maxPrice - price) / spanPrice) * plotHeight), plot.top, plot.bottom)
 
-  const v60Axis = isV60 ? v60TimeAxis(first.minuteBeforeWindowEnd, input.windowMinutes) : null
+  const v60Axis = isV60 ? v60TimeAxis(first.minuteBeforeWindowEnd, input.windowMinutes, plot) : null
   const timeRange = Math.max(1, first.minuteBeforeWindowEnd - last.minuteBeforeWindowEnd)
   const effectiveSlots = Math.max(timeRange, Math.max(1, bars.length - 1))
   const bodyWidth =
@@ -382,8 +492,8 @@ export const computeAnnotatedChartProjection = (
       v60Axis !== null
         ? v60Axis.minuteX(bar.minuteBeforeWindowEnd)
         : bars.length === 1
-          ? PLOT.left + Math.round(plotWidth / 2)
-          : PLOT.left + Math.round(((first.minuteBeforeWindowEnd - bar.minuteBeforeWindowEnd) / timeRange) * plotWidth)
+          ? plot.left + Math.round(plotWidth / 2)
+          : plot.left + Math.round(((first.minuteBeforeWindowEnd - bar.minuteBeforeWindowEnd) / timeRange) * plotWidth)
     const openY = priceY(bar.open)
     const closeY = priceY(bar.close)
     projectedBars.push({
@@ -399,16 +509,17 @@ export const computeAnnotatedChartProjection = (
   return {
     width: ANNOTATED_CHART_WIDTH,
     height: ANNOTATED_CHART_HEIGHT,
-    plot: PLOT,
+    plot,
     volumePlot: VOLUME_PLOT,
     bodyWidth,
     minPrice,
     maxPrice,
     priceY,
     bars: projectedBars,
-    referencePriceY: input !== undefined ? priceY(input.referencePrice) : null,
-    stopPriceY: input !== undefined ? priceY(input.stopPrice) : null,
-    targetPriceY: xenonTarget !== undefined ? priceY(xenonTarget) : null,
+    referencePriceY,
+    stopPriceY,
+    targetPriceY,
+    ...(bracketPanel === undefined ? {} : { bracketPanel }),
   }
 }
 
@@ -572,17 +683,17 @@ const renderProjectedScanlinesV60 = (
   input: XenonCandidateChartInput,
 ): Buffer => {
   const canvas = createIndexedCanvas()
-  const { bodyWidth, minPrice, maxPrice } = projection
-  const plotHeight = PLOT.bottom - PLOT.top
+  const { bodyWidth, minPrice, maxPrice, plot, bracketPanel } = projection
+  const plotHeight = plot.bottom - plot.top
   const spanPrice = maxPrice - minPrice
-  const rawPriceY = (price: number): number => PLOT.top + ((maxPrice - price) / spanPrice) * plotHeight
+  const rawPriceY = (price: number): number => plot.top + ((maxPrice - price) / spanPrice) * plotHeight
   const sessionStart = input.sessionStartIndex ?? 0
   const dividerX =
     sessionStart > 0 ? Math.round((projection.bars[sessionStart - 1]!.x + projection.bars[sessionStart]!.x) / 2) : null
 
   // 1. Shaded causal lookback band (clamped right of prior-day divider, clock-aligned when minutes are provided)
   const first = bars[0]!
-  const { minuteX } = v60TimeAxis(first.minuteBeforeWindowEnd, input.windowMinutes)
+  const { minuteX } = v60TimeAxis(first.minuteBeforeWindowEnd, input.windowMinutes, plot)
   const xA =
     input.lookbackStartMinuteBeforeWindowEnd !== undefined
       ? minuteX(input.lookbackStartMinuteBeforeWindowEnd)
@@ -592,41 +703,47 @@ const renderProjectedScanlinesV60 = (
       ? minuteX(input.lookbackEndMinuteBeforeWindowEnd)
       : projection.bars[input.lookbackEndIndex]?.x
   if (xA !== undefined && xB !== undefined) {
-    const rawSpanLeft = Math.max(PLOT.left, Math.min(xA, xB) - bodyWidth - 2)
+    const rawSpanLeft = Math.max(plot.left, Math.min(xA, xB) - bodyWidth - 2)
     const spanLeft = dividerX !== null ? Math.max(rawSpanLeft, dividerX + 2) : rawSpanLeft
-    const spanRight = Math.min(PLOT.right, Math.max(xA, xB) + bodyWidth + 2)
+    const spanRight = Math.min(plot.right, Math.max(xA, xB) + bodyWidth + 2)
     if (spanLeft <= spanRight) {
-      canvas.fillRect(spanLeft, PLOT.top, spanRight, PLOT.bottom, PaletteIndex.StructFill)
-      canvas.fillRect(spanLeft, PLOT.top, spanLeft, PLOT.bottom, PaletteIndex.StructEdge)
-      canvas.fillRect(spanRight, PLOT.top, spanRight, PLOT.bottom, PaletteIndex.StructEdge)
+      canvas.fillRect(spanLeft, plot.top, spanRight, plot.bottom, PaletteIndex.StructFill)
+      canvas.fillRect(spanLeft, plot.top, spanLeft, plot.bottom, PaletteIndex.StructEdge)
+      canvas.fillRect(spanRight, plot.top, spanRight, plot.bottom, PaletteIndex.StructEdge)
     }
   }
 
   // 2. Subtle 25%/50%/75% horizontal plot reference lines (drawn over StructFill for continuity)
   for (const frac of [0.25, 0.5, 0.75]) {
-    const gy = PLOT.top + Math.round(plotHeight * frac)
-    canvas.drawHorizontalDashed(PLOT.left, PLOT.right, gy, 1, 2, 4, PaletteIndex.GridLight)
+    const gy = plot.top + Math.round(plotHeight * frac)
+    canvas.drawHorizontalDashed(plot.left, plot.right, gy, 1, 2, 4, PaletteIndex.GridLight)
   }
 
-  // 3. Horizontal pane divider and reference/stop/target lines behind candles + prior-day divider
+  // 3. Horizontal pane divider and in-range reference/stop/target lines behind candles + prior-day divider
   canvas.fillRect(PLOT.left, DIVIDER_Y, ANNOTATED_CHART_WIDTH - 8, DIVIDER_Y, PaletteIndex.Divider)
   if (projection.referencePriceY !== null) {
-    const refY = clampY(projection.referencePriceY, PLOT.top, PLOT.bottom - 1)
-    canvas.drawHorizontalDashed(PLOT.left, PLOT.right, refY, 2, 6, 4, PaletteIndex.RefBlue)
-    canvas.fillRect(RIGHT_BADGE_LEFT, refY - 1, RIGHT_BADGE_RIGHT, refY + 2, PaletteIndex.RefBlue)
+    const refY = clampY(projection.referencePriceY, plot.top, plot.bottom - 1)
+    canvas.drawHorizontalDashed(plot.left, plot.right, refY, 2, 6, 4, PaletteIndex.RefBlue)
+    if (bracketPanel === undefined) {
+      canvas.fillRect(RIGHT_BADGE_LEFT, refY - 1, RIGHT_BADGE_RIGHT, refY + 2, PaletteIndex.RefBlue)
+    }
   }
   if (projection.stopPriceY !== null) {
-    const stopY = clampY(projection.stopPriceY, PLOT.top, PLOT.bottom - 1)
-    canvas.drawHorizontalDashed(PLOT.left, PLOT.right, stopY, 2, 8, 4, PaletteIndex.StopCrimson)
-    canvas.fillRect(RIGHT_BADGE_LEFT, stopY - 2, RIGHT_BADGE_RIGHT, stopY + 3, PaletteIndex.StopCrimson)
+    const stopY = clampY(projection.stopPriceY, plot.top, plot.bottom - 1)
+    canvas.drawHorizontalDashed(plot.left, plot.right, stopY, 2, 8, 4, PaletteIndex.StopCrimson)
+    if (bracketPanel === undefined) {
+      canvas.fillRect(RIGHT_BADGE_LEFT, stopY - 2, RIGHT_BADGE_RIGHT, stopY + 3, PaletteIndex.StopCrimson)
+    }
   }
   if (projection.targetPriceY !== null) {
-    const targetY = clampY(projection.targetPriceY, PLOT.top, PLOT.bottom - 1)
-    canvas.drawHorizontalDashed(PLOT.left, PLOT.right, targetY, 2, 5, 3, PaletteIndex.TargetEmerald)
-    canvas.drawDiamond(RIGHT_BADGE_LEFT + 3, targetY, 3, PaletteIndex.TargetEmerald)
+    const targetY = clampY(projection.targetPriceY, plot.top, plot.bottom - 1)
+    canvas.drawHorizontalDashed(plot.left, plot.right, targetY, 2, 5, 3, PaletteIndex.TargetEmerald)
+    if (bracketPanel === undefined) {
+      canvas.drawDiamond(RIGHT_BADGE_LEFT + 3, targetY, 3, PaletteIndex.TargetEmerald)
+    }
   }
   if (dividerX !== null) {
-    canvas.fillRect(dividerX - 1, PLOT.top, dividerX, VOLUME_PLOT.bottom, PaletteIndex.Divider)
+    canvas.fillRect(dividerX - 1, plot.top, dividerX, VOLUME_PLOT.bottom, PaletteIndex.Divider)
   }
 
   // 5. Intraday causal VWAP (clipped to plot bounds, never bridged across multi-minute gaps)
@@ -658,8 +775,8 @@ const renderProjectedScanlinesV60 = (
       rawPriceY(prevVwap),
       currBar.x,
       rawPriceY(currVwap),
-      PLOT.top,
-      PLOT.bottom - 1,
+      plot.top,
+      plot.bottom - 1,
     )
     if (clipped !== null) {
       canvas.drawLine(clipped.x0, clipped.y0, clipped.x1, clipped.y1, PaletteIndex.VwapAmber, 2)
@@ -671,16 +788,22 @@ const renderProjectedScanlinesV60 = (
     const vwap = vwapSeries[i - sessionStart]
     if (proj === undefined || vwap === undefined || !Number.isFinite(vwap)) continue
     const vy = rawPriceY(vwap)
-    if (vy < PLOT.top || vy > PLOT.bottom - 1) continue
-    const y = clampY(Math.round(vy), PLOT.top, PLOT.bottom - 1)
+    if (vy < plot.top || vy > plot.bottom - 1) continue
+    const y = clampY(Math.round(vy), plot.top, plot.bottom - 1)
     canvas.fillRect(proj.x - bodyWidth, y, proj.x + bodyWidth, y + 1, PaletteIndex.VwapAmber)
   }
 
   // 6. Candles + Winsorized volume histogram (aligned to exact bar.x, drawn on top of dashed lines)
   let volumeMax = 0
+  let barMin = Number.POSITIVE_INFINITY
+  let barMax = Number.NEGATIVE_INFINITY
   const positiveVolumes: number[] = []
   for (let i = 0; i < bars.length; i++) {
-    const vol = bars[i]?.volume ?? 0
+    const bar = bars[i]
+    if (bar === undefined) continue
+    if (bar.low < barMin) barMin = bar.low
+    if (bar.high > barMax) barMax = bar.high
+    const vol = bar.volume
     if (vol > volumeMax) volumeMax = vol
     if (vol > 0) positiveVolumes.push(vol)
   }
@@ -701,7 +824,7 @@ const renderProjectedScanlinesV60 = (
       canvas.fillRect(proj.x - bodyWidth, proj.bodyTop, proj.x + bodyWidth, proj.bodyTop, PaletteIndex.Ink)
     } else {
       canvas.fillRect(proj.x, proj.highY, proj.x, proj.lowY, PaletteIndex.Ink)
-      const bodyBottom = proj.bodyBottom === proj.bodyTop ? Math.min(PLOT.bottom, proj.bodyTop + 1) : proj.bodyBottom
+      const bodyBottom = proj.bodyBottom === proj.bodyTop ? Math.min(plot.bottom, proj.bodyTop + 1) : proj.bodyBottom
       canvas.fillRect(proj.x - bodyWidth, proj.bodyTop, proj.x + bodyWidth, bodyBottom, color)
     }
     if (volumeScaleMax > 0 && bar.volume > 0) {
@@ -726,8 +849,74 @@ const renderProjectedScanlinesV60 = (
     canvas.fillRect(lastProj.x - 1, DIVIDER_Y - 1, lastProj.x + 1, DIVIDER_Y + 1, PaletteIndex.AccentDark)
   }
 
-  // 8. Directional arrow/cue
-  if (projection.referencePriceY !== null && projection.targetPriceY !== null) {
+  // 8. Proportional bracket panel (when primary plot zooms in) + right-edge badges + directional arrow
+  if (bracketPanel !== undefined) {
+    canvas.fillRect(plot.right, plot.top, plot.right, plot.bottom, PaletteIndex.Divider)
+    canvas.fillRect(bracketPanel.left, bracketPanel.top, bracketPanel.left, bracketPanel.bottom, PaletteIndex.Divider)
+    canvas.fillRect(bracketPanel.left, bracketPanel.top, bracketPanel.right, bracketPanel.top, PaletteIndex.GridLight)
+    canvas.fillRect(
+      bracketPanel.left,
+      bracketPanel.bottom,
+      bracketPanel.right,
+      bracketPanel.bottom,
+      PaletteIndex.GridLight,
+    )
+
+    // Viewport slice showing exact vertical fraction represented by the primary zoomed plot.
+    const vpTop = clampY(bracketPanel.viewportTopY, bracketPanel.top, bracketPanel.bottom)
+    const vpBot = clampY(bracketPanel.viewportBottomY, bracketPanel.top, bracketPanel.bottom)
+    canvas.fillRect(bracketPanel.left + 1, vpTop, bracketPanel.right - 1, vpBot, PaletteIndex.GridLight)
+    canvas.fillRect(bracketPanel.left + 1, vpTop, bracketPanel.right, vpTop, PaletteIndex.Divider)
+    canvas.fillRect(bracketPanel.left + 1, vpBot, bracketPanel.right, vpBot, PaletteIndex.Divider)
+
+    // Subtle zoom callout lines across the gutter connecting primary plot bounds to bracket viewport.
+    canvas.drawLine(plot.right, plot.top, bracketPanel.left, vpTop, PaletteIndex.Divider, 1)
+    canvas.drawLine(plot.right, plot.bottom, bracketPanel.left, vpBot, PaletteIndex.Divider, 1)
+
+    // Proportional price range bar + latest close tick inside the bracket panel.
+    const centerX = Math.floor((bracketPanel.left + bracketPanel.right) / 2)
+    if (Number.isFinite(barMin) && Number.isFinite(barMax)) {
+      const rangeTop = clampY(bracketPanel.priceY(barMax), bracketPanel.top, bracketPanel.bottom)
+      const rangeBottom = clampY(bracketPanel.priceY(barMin), bracketPanel.top, bracketPanel.bottom)
+      canvas.fillRect(centerX - 3, rangeTop, centerX + 3, rangeBottom, PaletteIndex.Ink)
+    }
+    const lastBar = bars.at(-1)
+    if (lastBar !== undefined) {
+      const closeColor =
+        lastBar.close > lastBar.open ? PaletteIndex.Up : lastBar.close < lastBar.open ? PaletteIndex.Down : PaletteIndex.Ink
+      const closeY = clampY(bracketPanel.priceY(lastBar.close), bracketPanel.top, bracketPanel.bottom - 1)
+      canvas.fillRect(centerX - 6, closeY, centerX + 6, closeY + 1, closeColor)
+    }
+
+    const bpRefY = clampY(bracketPanel.referencePriceY, bracketPanel.top, bracketPanel.bottom - 1)
+    canvas.drawHorizontalDashed(bracketPanel.left + 1, bracketPanel.right, bpRefY, 2, 5, 3, PaletteIndex.RefBlue)
+    canvas.fillRect(RIGHT_BADGE_LEFT, bpRefY - 1, RIGHT_BADGE_RIGHT, bpRefY + 2, PaletteIndex.RefBlue)
+
+    const bpStopY = clampY(bracketPanel.stopPriceY, bracketPanel.top, bracketPanel.bottom - 1)
+    canvas.drawHorizontalDashed(bracketPanel.left + 1, bracketPanel.right, bpStopY, 2, 6, 3, PaletteIndex.StopCrimson)
+    canvas.fillRect(RIGHT_BADGE_LEFT, bpStopY - 2, RIGHT_BADGE_RIGHT, bpStopY + 3, PaletteIndex.StopCrimson)
+
+    const bpTargetY = clampY(bracketPanel.targetPriceY, bracketPanel.top, bracketPanel.bottom - 1)
+    canvas.drawHorizontalDashed(
+      bracketPanel.left + 1,
+      bracketPanel.right,
+      bpTargetY,
+      2,
+      4,
+      3,
+      PaletteIndex.TargetEmerald,
+    )
+    canvas.drawDiamond(RIGHT_BADGE_LEFT + 3, bpTargetY, 3, PaletteIndex.TargetEmerald)
+
+    const arrowColor = input.direction === 'LONG' ? PaletteIndex.LongArrow : PaletteIndex.ShortArrow
+    canvas.drawDirectionalArrow(
+      ARROW_CENTER_X,
+      bracketPanel.referencePriceY,
+      bracketPanel.targetPriceY,
+      input.direction,
+      arrowColor,
+    )
+  } else if (projection.referencePriceY !== null && projection.targetPriceY !== null) {
     const arrowColor = input.direction === 'LONG' ? PaletteIndex.LongArrow : PaletteIndex.ShortArrow
     canvas.drawDirectionalArrow(
       ARROW_CENTER_X,
@@ -746,7 +935,7 @@ const renderProjectedScanlines = (
   projection: AnnotatedChartProjection,
   input?: XenonCandidateChartInput,
 ): Buffer => {
-  if (input?.geometry === 'v60') {
+  if (input?.geometry === 'v60' || input?.geometry === 'v60_focused') {
     return renderProjectedScanlinesV60(bars, projection, input)
   }
   const canvas = createIndexedCanvas()
@@ -921,7 +1110,7 @@ const xenonChartCacheKey = (
       input.lookbackStartIndex,
       input.lookbackEndIndex,
       favorableExcursionPrice,
-      ...(input.geometry === 'v60'
+      ...(input.geometry === 'v60' || input.geometry === 'v60_focused'
         ? [
             input.geometry,
             input.windowMinutes ?? null,
@@ -939,8 +1128,13 @@ const validateXenonCandidateChart = (
   bars: readonly VisualBar[],
   input: XenonCandidateChartInput,
 ): Result.Result<number, JevContractError> => {
-  if (input.geometry !== undefined && input.geometry !== 'v59' && input.geometry !== 'v60') {
-    return Result.fail(new JevContractError({ message: 'Annotated chart geometry must be v59 or v60' }))
+  if (
+    input.geometry !== undefined &&
+    input.geometry !== 'v59' &&
+    input.geometry !== 'v60' &&
+    input.geometry !== 'v60_focused'
+  ) {
+    return Result.fail(new JevContractError({ message: 'Annotated chart geometry must be v59, v60, or v60_focused' }))
   }
   if (bars.length === 0 || bars.length > 120) {
     return Result.fail(new JevContractError({ message: 'Annotated chart requires between 1 and 120 completed bars' }))
