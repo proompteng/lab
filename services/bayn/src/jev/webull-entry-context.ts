@@ -1,6 +1,7 @@
 import { BigDecimal, Result, Schema } from 'effect'
 
 import { marketFeatureClockSkewAllowanceMs } from '../market-data/features/contract'
+import { intradayInstantNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import {
   restoreWebullBars,
@@ -118,6 +119,10 @@ export const verifyWebullEntryContext = (
     receivedAtMs === undefined
   )
     return false
+  const endNanos = millisecondsAsNanos(end)
+  const observedAtNanos = intradayInstantNanos(observedAt)
+  const receivedNanos = intradayInstantNanos(context.receivedAt)
+  const maxLagNanos = millisecondsAsNanos(webullMaximumAvailabilityLagMs)
   const open = BigDecimal.fromStringUnsafe(context.open)
   const high = BigDecimal.fromStringUnsafe(context.high)
   const low = BigDecimal.fromStringUnsafe(context.low)
@@ -128,7 +133,12 @@ export const verifyWebullEntryContext = (
     context.windowEndAt === windowEndAt &&
     windowStartMs === end - 60_000 &&
     available <= observedAtMs &&
+    context.availabilityLagMs >= 0 &&
+    context.availabilityLagMs <= webullMaximumAvailabilityLagMs &&
     available - end === context.availabilityLagMs &&
+    receivedNanos >= endNanos &&
+    receivedNanos <= observedAtNanos &&
+    receivedNanos - endNanos <= maxLagNanos &&
     receivedAtMs <= available + marketFeatureClockSkewAllowanceMs &&
     BigDecimal.isLessThanOrEqualTo(low, high) &&
     BigDecimal.isLessThanOrEqualTo(low, open) &&
