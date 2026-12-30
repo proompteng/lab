@@ -7,11 +7,7 @@ import type { CycleRunnerError } from '../../cycle/runner/model'
 import { DecisionReadinessReason, snapshotReadiness } from '../../cycle/runner/readiness'
 import { buildExecutionDecision, type DecisionConstruction } from '../../decision-construction'
 import { OrderType, ReconciliationStatus, type Position } from '../../execution/contracts'
-import {
-  deriveClosingLimitSlippageBps,
-  type ExitPositionSide,
-  type GuardedExitPositionMark,
-} from '../../execution/exit-pricing'
+import type { ExitPositionSide } from '../../execution/exit-pricing'
 import { cashSpotLimitTimeInForce } from '../../execution/order-terms'
 import type { ProtectionCloseBasis } from '../../execution/protection-close-basis'
 import type { CycleExecutionModel } from '../../execution-model-contract'
@@ -54,11 +50,7 @@ import {
 import { currentUtcInstant } from '../../time'
 import type { IsoDate } from '../../types'
 import { executionCycleCloseSchedule } from '../execution-window'
-import {
-  adverseClosingQuoteWithSpread,
-  executionMarketDataBinding,
-  loadIntradaySnapshot,
-} from '../intraday-market-data'
+import { adverseClosingQuotePrices, executionMarketDataBinding, loadIntradaySnapshot } from '../intraday-market-data'
 import type { ObserveAutonomousCycleInput, ObserveStartupPreparation, ReconciliationRuntime } from '../model'
 import { mutationRunnerError } from '../mutation-interpreter'
 import {
@@ -489,16 +481,8 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
       const positionSides: Readonly<Record<string, ExitPositionSide>> = Object.fromEntries(
         symbols.map((symbol) => [symbol, (positionQuantities.get(symbol) ?? 0n) < 0n ? 'SHORT' : 'LONG']),
       )
-      const positionMarks: Record<string, GuardedExitPositionMark> = {}
-      for (const position of reconciliation.brokerState.positions) {
-        if (!symbols.includes(position.symbol)) continue
-        const priceMicros = BigInt(position.marketPriceMicros)
-        if (priceMicros > 0n) {
-          positionMarks[position.symbol] = { priceMicros, observedAt: position.observedAt }
-        }
-      }
       const quotePrices = yield* Effect.fromResult(
-        adverseClosingQuoteWithSpread(snapshot, symbols, { positionSides, positionMarks }),
+        adverseClosingQuotePrices(snapshot, symbols, { positionSides }),
       ).pipe(
         Effect.mapError((cause) =>
           cause.operation === 'close-quote-not-ready'
@@ -584,21 +568,7 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
     const targetPlan = yield* Effect.fromResult(planTargets(plannerInput)).pipe(
       Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })),
     )
-    const closingMarket = closingSymbol === undefined ? MarketKind.Equity : instrumentMarket(closingSymbol)
-    const quoteDisplayedSpreadBps =
-      closeExecutionMarketData.displayedSpreadBps === undefined
-        ? undefined
-        : symbols.reduce<bigint | undefined>((maxSpread, symbol) => {
-            const spread = closeExecutionMarketData.displayedSpreadBps?.[symbol]
-            if (spread === undefined) return maxSpread
-            return maxSpread === undefined || spread > maxSpread ? spread : maxSpread
-          }, undefined)
-    const closeLimitSlippageBps = deriveClosingLimitSlippageBps({
-      market: closingMarket,
-      policyMaxAdverseSlippageBps: policy.maxAdverseSlippageBps,
-      isResidualReplan: replanGenerationHash !== undefined,
-      ...(quoteDisplayedSpreadBps === undefined ? {} : { displayedSpreadBps: quoteDisplayedSpreadBps }),
-    })
+    const closeLimitSlippageBps = policy.maxAdverseSlippageBps
     const minimumSellPriceMicros = yield* Effect.fromResult(
       jevProfitTargetLimitFloors(request.exitTarget, evaluatedAt, targetPlan.targets),
     ).pipe(Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })))
