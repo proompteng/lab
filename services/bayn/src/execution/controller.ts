@@ -443,10 +443,12 @@ export const executionControllerSuccessorSchedule = (
   }
   const brokerObservationPending =
     result.observation?.result === 'SUCCESS' && result.observation.waitReason === 'BROKER_OBSERVATION_PENDING'
+  const closeQuotePending =
+    result.observation?.result === 'SUCCESS' && result.observation.waitReason === 'CLOSE_QUOTE_PENDING'
   // An early broker or control wake can revalidate and still wait. Keep its existing future obligation instead
   // of restarting the backoff; a pass completing at or after that deadline establishes a new one.
   const dueAt =
-    (reconciliationOrAuthorityRetry || brokerObservationPending) &&
+    (reconciliationOrAuthorityRetry || brokerObservationPending || closeQuotePending) &&
     state.nextDueAt !== undefined &&
     state.nextDueAt > result.completedAt &&
     decodedNextDueAt.success !== undefined &&

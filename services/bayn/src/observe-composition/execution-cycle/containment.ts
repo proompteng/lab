@@ -11,6 +11,8 @@ import { legacyCycleClosureSchemaVersion } from '../../execution/legacy-wire'
 import { executionAuthorityDisposition } from '../../execution/mandate'
 import { MutationStoreError } from '../../execution/mutations/model'
 import { protectionReleaseCommitDeadlineAt } from '../../execution/protection-close-basis'
+import { jevMaximumHoldDueAt } from '../../jev/exit'
+import { JevPurpose } from '../../jev/portfolio'
 import type { Policy } from '../../risk'
 import { strategyTradingProtocol } from '../../strategy'
 import { isBrokerManagedAlphaTarget } from '../../strategy/runtime-decision'
@@ -175,7 +177,26 @@ export const executeProtectionReleaseClose = (
       Effect.catchTags({
         ExecutionCloseAwaitingMarketData: (failure) =>
           Effect.gen(function* () {
-            if (failure.quotePending !== true || (yield* currentUtcInstant) >= cutoff) return undefined
+            const now = yield* currentUtcInstant
+            if (failure.quotePending !== true || now >= cutoff) return undefined
+            let nextWakeAt = cutoff
+            const portfolio = evidence.trigger.evidence.portfolio
+            if (portfolio.purpose === JevPurpose.Manage) {
+              const targetSymbol = evidence.protectionClose.symbol
+              const firstFill =
+                portfolio.entryFills.find((fill) => fill.symbol === targetSymbol) ?? portfolio.entryFills[0]
+              const managedPlan = portfolio.exitPolicy.plans[targetSymbol]
+              const holdDueAt =
+                firstFill === undefined
+                  ? undefined
+                  : jevMaximumHoldDueAt(
+                      firstFill.occurredAt,
+                      managedPlan?.levels.maximumHoldingMinutes ?? portfolio.exitPolicy.maximumHoldingMinutes,
+                    )
+              if (holdDueAt !== undefined && holdDueAt > now && holdDueAt < nextWakeAt) {
+                nextWakeAt = holdDueAt
+              }
+            }
             yield* Effect.logInfo('Execution close awaits market data').pipe(
               Effect.annotateLogs({
                 cycleId: reference.cycleId,
@@ -186,6 +207,7 @@ export const executeProtectionReleaseClose = (
               _tag: 'Wait' as const,
               observedAt: failure.observedAt,
               waitReason: 'CLOSE_QUOTE_PENDING' as const,
+              nextWakeAt,
             }
           }),
         ExecutionCloseAwaitingReconciliation: () => Effect.void,
