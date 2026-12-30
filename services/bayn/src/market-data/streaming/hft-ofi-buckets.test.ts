@@ -665,7 +665,11 @@ describe('hft-ofi-buckets', () => {
     )
     expect(serialized).toContain('"hftOfi"')
     const compact = Result.getOrThrow(compactStreamingProjection(fixture.cut, fixture.query))
-    expect(compact.hftOfi).toBe(fixture.cut.projection.hftOfi)
+    const compactSnapshot = Result.getOrThrow(
+      constructStreamingSnapshot({ ...fixture.cut, projection: compact }, fixture.query),
+    )
+    expect(compactSnapshot.manifest).toEqual(baseSnapshot.manifest)
+    expect(compact.hftOfi.quotes.has('SPY')).toBe(false)
 
     // Verify raw Kafka quotes & trades feed live StreamingProjection.hftOfi and snapshot helpers
     const universe: StreamingUniverse = {
