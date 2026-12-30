@@ -474,7 +474,8 @@ export const executeBoundExecutionCycle = (
             })
           if (terminalFacts.riskContext.unknownMutationCount !== 0 || !terminalFacts.report.metrics.accountingExact)
             return { _tag: 'Wait', observedAt: step.observedAt, waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION' }
-          const runWaitForCloseProtection = (facts: ReconciliationPassResult) =>
+          let unconfirmedStopLimitGap = false
+          const runWaitForCloseProtection = (facts: ReconciliationPassResult, allowGapRefresh: boolean) =>
             advancePositionProtection({
               input,
               cycle,
@@ -487,6 +488,13 @@ export const executeBoundExecutionCycle = (
               closeExpiresAt: closeWindow.expiresAt,
               minimumProtectionQuantityAtoms: quantityScale,
               fractionalProtectionSupported: false,
+              ...(allowGapRefresh
+                ? {
+                    onUnconfirmedStopLimitGap: () => {
+                      unconfirmedStopLimitGap = true
+                    },
+                  }
+                : {}),
             })
           let protectionFacts = terminalFacts
           let refreshedForProtection = false
@@ -507,12 +515,13 @@ export const executeBoundExecutionCycle = (
                 waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION',
               }
           }
-          let protection = yield* runWaitForCloseProtection(protectionFacts)
+          let protection = yield* runWaitForCloseProtection(protectionFacts, !refreshedForProtection)
           if (
             !refreshedForProtection &&
             protection._tag === 'Step' &&
             protection.step._tag === 'Wait' &&
-            protection.step.waitReason === 'JEV_POSITION_AWAITING_RECONCILIATION'
+            (protection.step.waitReason === 'JEV_POSITION_AWAITING_RECONCILIATION' ||
+              (unconfirmedStopLimitGap && protection.step.waitReason === 'JEV_POSITION_HELD'))
           ) {
             const refreshed = yield* reconciliation.refresh.pipe(
               Effect.mapError((cause) =>
@@ -525,7 +534,7 @@ export const executeBoundExecutionCycle = (
               refreshed.report.metrics.accountingExact &&
               Date.parse(refreshedNow) < jevBrokerEvidenceFreshUntilMs(refreshed.brokerState)
             ) {
-              protection = yield* runWaitForCloseProtection(refreshed)
+              protection = yield* runWaitForCloseProtection(refreshed, false)
             }
           }
           const needsLiquidation =
