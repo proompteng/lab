@@ -1,6 +1,8 @@
 import { quantizeInstrumentPriceMicros } from '../../broker/alpaca-price'
 import type { PortfolioRiskCluster } from '../../jev/portfolio-risk-allocator'
 import {
+  computeObservedP2StopBps,
+  effectiveObservedP2HoldMinutes,
   OBSERVED_P2_RANKING_CONFIG,
   observedSideLiquidity,
   selectObservedP2Candidates,
@@ -765,11 +767,13 @@ export class XenonIntradayCorePlanner {
     holdMinutes: number,
     tag: XenonOrderTag,
     stopBps: number,
+    sizingStopBps?: number,
   ): XenonPlannedEnterOrder | null {
     if (!Number.isFinite(refPx) || refPx <= 0.0) return null
     const stopPct = stopBps / 10_000
+    const sizingStopPct = Math.max(stopBps, sizingStopBps ?? stopBps) / 10_000
     const stopPrice = roundHalfToEven(refPx * (1.0 - sideNum * stopPct), 4)
-    const riskCap = ((this.sizing.riskBudgetBps / 10_000) * this.equityUsd) / stopPct
+    const riskCap = ((this.sizing.riskBudgetBps / 10_000) * this.equityUsd) / sizingStopPct
     const capped = Math.min(notionalUsd, riskCap)
     if (capped < this.policy.minOrderNotionalUsd) return null
     const side: XenonOrderSide = sideNum > 0 ? 'LONG' : 'SHORT'
@@ -1546,9 +1550,18 @@ export class XenonIntradayCorePlanner {
         this.lastObservedP2 = selected
         if (selected.side !== null) {
           const budget = this.sizing.p2NetBudgetEquityFraction * this.equityUsd
+          const holdMinutes = effectiveObservedP2HoldMinutes(this.policy, m, this.flattenMin)
           let used = 0.0
           for (const leg of selected.coreLegs) {
             const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - used)
+            const stopBps = computeObservedP2StopBps({
+              atr10Bps: atr[leg.si],
+              refPriceMicros: usdToMicros(leg.px),
+              spreadBps: obsQuotes[leg.si]?.spreadBps,
+              holdMinutes,
+              maxStopBps: this.policy.p2StopBps,
+              entryOffsetBps: this.policy.maximumEntryLimitSlippageBps,
+            })
             const o = this.makeEnterOrder(
               leg.sym,
               selected.side,
@@ -1556,6 +1569,7 @@ export class XenonIntradayCorePlanner {
               leg.px,
               this.policy.p2MidHoldMinutes,
               leg.cluster === 'MEGACAP_TECH' ? 'P2_MID_MEGA' : 'P2_MID_SEMI',
+              stopBps,
               this.policy.p2StopBps,
             )
             if (o !== null) {
@@ -1565,6 +1579,14 @@ export class XenonIntradayCorePlanner {
           }
           for (const etf of selected.etfLegs) {
             const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - used)
+            const stopBps = computeObservedP2StopBps({
+              atr10Bps: atr[etf.si],
+              refPriceMicros: usdToMicros(etf.px),
+              spreadBps: obsQuotes[etf.si]?.spreadBps,
+              holdMinutes,
+              maxStopBps: this.policy.etfStopBps,
+              entryOffsetBps: this.policy.maximumEntryLimitSlippageBps,
+            })
             const o = this.makeEnterOrder(
               etf.sym,
               selected.side,
@@ -1572,6 +1594,7 @@ export class XenonIntradayCorePlanner {
               etf.px,
               this.policy.p2MidHoldMinutes,
               'P2_MID_ETF',
+              stopBps,
               this.policy.etfStopBps,
             )
             if (o !== null) {

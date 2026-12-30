@@ -1,5 +1,8 @@
 import { BAYN_XENON_OBSERVED_RANKING_FLAG_KEY, BAYN_XENON_TRIPLE_RISK_FLAG_KEY } from '../feature-flags/catalog'
-import { OBSERVED_P2_RANKING_CONFIG } from '../strategy/xenon-intraday-core/observed-ranking'
+import {
+  OBSERVED_P2_RANKING_CONFIG,
+  OBSERVED_P2_STOP_SCALING_CONFIG,
+} from '../strategy/xenon-intraday-core/observed-ranking'
 import { defaultSessionReentryPolicy } from './session-reentry-policy'
 import { MarketContextSchema, WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS } from './xenon-market-context'
 import { TapeContextSchema } from './xenon-tape-context'
@@ -265,6 +268,7 @@ export const v60EquityPolicy = Object.freeze({
     flagKey: BAYN_XENON_OBSERVED_RANKING_FLAG_KEY,
     defaultFlagEnabled: false,
     selection: OBSERVED_P2_RANKING_CONFIG,
+    stopScaling: OBSERVED_P2_STOP_SCALING_CONFIG,
     marketFacts: Object.freeze(Object.keys(ObservedMarketSchema.fields).sort()),
   }),
 })

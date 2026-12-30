@@ -12,6 +12,7 @@ import { isContinuousMarket, regularEquitySessionCloseAt, regularEquitySessions 
 import { quantityFromNumber, quantityScale } from '../quantity'
 import { calculateSessionFees } from '../strategy/execution-model/fees'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
+import { defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import {
   type XenonPlannedEnterOrder,
   planXenonProtectiveBracket,
@@ -21,6 +22,7 @@ import { AlphaGateSide, evaluateShortDisplayedBidDepthGate } from './alpha-gates
 import { JevContractError } from './contract'
 import { jevExitLimitValue } from './liquidation-economics'
 import { JevPurpose, type JevPortfolio } from './portfolio'
+import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { JevProtocolMaterial } from './protocol'
 import { isJevProtocolV60 } from './protocol-features'
 import { jevProtocolDescriptor } from './protocol-registry'
@@ -671,11 +673,38 @@ export const fundXenonEntry = (
               ? ask
               : entry
         const minimumBuyNotionalMicros = BigInt(protocol.executionModel.precision.minimumBuyNotionalMicros)
-        const perSharePriceRisk = short ? stopLimitPriceMicros - entry : entry - stopLimitPriceMicros
+        let sizingStopLimitPriceMicros = stopLimitPriceMicros
+        if (order.tag.startsWith('P2_MID')) {
+          const baselineStopBps =
+            portfolioRiskClusterForSymbol(symbol) === 'BROAD_INDEX'
+              ? defaultXenonIntradayCorePolicy.etfStopBps
+              : defaultXenonIntradayCorePolicy.p2StopBps
+          if (bracketMicros.stopDistanceBps < baselineStopBps) {
+            const tradeAnchoredPolicy = options?.tradeAnchoredEntryPolicy ?? v59XenonTradeAnchoredEntryPolicy
+            const baselineBracket = planXenonProtectiveBracket({
+              symbol,
+              side,
+              refPriceMicros: originatingBarCloseMicros,
+              stopBps: baselineStopBps,
+              stopLimitSlippageBps: protectiveStopLimitSlippageBps(protocol),
+              entryLimitSlippageBps: tradeAnchoredPolicy.maximumEntryLimitOffsetBps,
+              safetyTakeProfitBps: v58SafetyTakeProfitBps,
+            })
+            if (baselineBracket === null) return null
+            sizingStopLimitPriceMicros = short
+              ? baselineBracket.stopLimitPriceMicros > stopLimitPriceMicros
+                ? baselineBracket.stopLimitPriceMicros
+                : stopLimitPriceMicros
+              : baselineBracket.stopLimitPriceMicros < stopLimitPriceMicros
+                ? baselineBracket.stopLimitPriceMicros
+                : stopLimitPriceMicros
+          }
+        }
+        const perSharePriceRisk = short ? sizingStopLimitPriceMicros - entry : entry - sizingStopLimitPriceMicros
         if (perSharePriceRisk <= 0n || effectiveRiskBudgetMicros <= 0n || effectiveBuyingPowerMicros <= 0n) return null
 
         const entryPriceMicros = entry
-        const evalAtShares = (candidateShares: bigint) =>
+        const evalAtShares = (candidateShares: bigint, stopLimitOverride: bigint = sizingStopLimitPriceMicros) =>
           conservativeXenonEntryEconomics({
             protocol,
             symbol,
@@ -683,7 +712,7 @@ export const fundXenonEntry = (
             feeAt: rangeEndAt,
             entryPriceMicros,
             exposurePriceMicros,
-            stopLimitPriceMicros,
+            stopLimitPriceMicros: stopLimitOverride,
             shares: candidateShares,
           })
         const meetsMinima = (econ: ConservativeXenonEntryEconomics): boolean =>
@@ -747,6 +776,9 @@ export const fundXenonEntry = (
             return null
           shares = aggregateFit.shares
           finalizedEconomics = aggregateFit.econ
+        }
+        if (sizingStopLimitPriceMicros !== stopLimitPriceMicros) {
+          finalizedEconomics = yield* evalAtShares(shares, stopLimitPriceMicros)
         }
       } else {
         shares = requestedShares < availableShares ? requestedShares : availableShares

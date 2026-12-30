@@ -27,6 +27,11 @@ import {
   type XenonSignalOptions,
 } from './xenon-signals'
 import { usdToMicros, type XenonOrderSide } from '../strategy/xenon-intraday-core/signals'
+import {
+  computeObservedAtr10Bps,
+  computeObservedP2StopBps,
+  effectiveObservedP2HoldMinutes,
+} from '../strategy/xenon-intraday-core/observed-ranking'
 import { defaultXenonIntradayCorePolicy, isRollingXenonMinute } from '../strategy/xenon-intraday-core/policy'
 import { priceXenonEntry } from './xenon-orders'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
@@ -1016,6 +1021,7 @@ const pricedP2Sides = (
   symbol: string,
   minute: number,
   originatingMinute: number,
+  totalMinutes: number,
 ) =>
   Result.gen(function* () {
     const { protocol, snapshot } = observation
@@ -1035,10 +1041,49 @@ const pricedP2Sides = (
     const shortLiquidityGatePolicy = shortLiquidityGatePolicyForProtocol(protocol)
     const tradeAnchoredEntryPolicy = tradeAnchoredEntryPolicyForProtocol(protocol)
     if (!isTradeAnchoredEntryPolicyV2(tradeAnchoredEntryPolicy)) return sides
-    const stopBps =
+    const baselineStopBps =
       portfolioRiskClusterForSymbol(symbol) === 'BROAD_INDEX'
         ? defaultXenonIntradayCorePolicy.etfStopBps
         : defaultXenonIntradayCorePolicy.p2StopBps
+    const originCloseMicros = usdToMicros(origin.close)
+    const quote = snapshot.latestQuotes[symbol]
+    const spreadBps =
+      quote !== undefined &&
+      Number.isFinite(quote.bidPrice) &&
+      quote.bidPrice > 0 &&
+      Number.isFinite(quote.askPrice) &&
+      quote.askPrice >= quote.bidPrice
+        ? ((quote.askPrice - quote.bidPrice) / (0.5 * (quote.bidPrice + quote.askPrice))) * 10_000
+        : undefined
+    let atr10Bps: number | undefined
+    const history = observation.xenonHistory
+    if (history !== undefined && history.length >= defaultXenonIntradayCorePolicy.atrLookbackSessions) {
+      const ranges: number[] = []
+      let valid = true
+      for (const day of history) {
+        if (day.sessionDate >= snapshot.manifest.sessionDate) {
+          valid = false
+          break
+        }
+        const stats = day.symbols[symbol]
+        if (stats === undefined) {
+          valid = false
+          break
+        }
+        ranges.push(stats.rangeBps)
+      }
+      if (valid) atr10Bps = computeObservedAtr10Bps(ranges, defaultXenonIntradayCorePolicy.atrLookbackSessions)
+    }
+    const flattenMin = Math.max(1, totalMinutes - defaultXenonIntradayCorePolicy.hardFlatBeforeCloseMinutes)
+    const holdMinutes = effectiveObservedP2HoldMinutes(defaultXenonIntradayCorePolicy, originatingMinute, flattenMin)
+    const stopBps = computeObservedP2StopBps({
+      atr10Bps,
+      refPriceMicros: originCloseMicros,
+      spreadBps,
+      holdMinutes,
+      maxStopBps: baselineStopBps,
+      entryOffsetBps: defaultXenonIntradayCorePolicy.maximumEntryLimitSlippageBps,
+    })
     for (const side of ['LONG', 'SHORT'] as const) {
       const price = yield* priceXenonEntry({
         symbol,
@@ -1049,7 +1094,7 @@ const pricedP2Sides = (
         minute,
         originatingMinute,
         stopBps,
-        originatingBarCloseMicros: usdToMicros(origin.close),
+        originatingBarCloseMicros: originCloseMicros,
         options: {
           tradeAnchoredEntryPolicy,
           ...(shortLiquidityGatePolicy === undefined ? {} : { shortLiquidityGatePolicy }),
@@ -1149,7 +1194,7 @@ export const resolveXenonV59LiveSignalOptions = (
       )
         continue
       const sides = observedP2
-        ? yield* pricedP2Sides(observation, index, symbol, signalMinute, originatingMinute)
+        ? yield* pricedP2Sides(observation, index, symbol, signalMinute, originatingMinute, totalMinutes)
         : (['LONG', 'SHORT'] as const)
       if (sides.length > 0) marketEligible.set(symbol, sides)
     }

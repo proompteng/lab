@@ -1,5 +1,74 @@
+import { alpacaLimitPriceIncrementMicros } from '../../broker/alpaca-price'
 import type { XenonIntradayCorePolicy } from './policy'
 import type { XenonCluster, XenonOrderSide, XenonSymbolMeta } from './signals'
+
+export const OBSERVED_P2_STOP_SCALING_CONFIG = Object.freeze({
+  schemaVersion: 'bayn.observed-p2-stop-scaling.v1' as const,
+  rangeToSigmaDivisor: Math.sqrt(4 * Math.LN2),
+  canonicalSessionMinutes: 390,
+  holdingSigmaMultiple: 2,
+  spreadMultiple: 1,
+  tickMultiple: 2,
+  minEffectiveStopBps: 15,
+  floorSpreadMultiple: 2,
+  floorTickMultiple: 4,
+  absoluteMinStopBps: 35,
+} as const)
+
+export const effectiveObservedP2HoldMinutes = (
+  policy: Pick<XenonIntradayCorePolicy, 'p2MidExitMinute' | 'p2MidHoldMinutes'>,
+  originatingMinute: number,
+  flattenMin: number,
+): number => {
+  const p2ExitMinute = Math.min(policy.p2MidExitMinute, flattenMin - 5)
+  return Math.min(policy.p2MidHoldMinutes, Math.max(1, p2ExitMinute - originatingMinute))
+}
+
+export const computeObservedP2StopBps = (input: {
+  readonly atr10Bps: number | undefined
+  readonly refPriceMicros: bigint
+  readonly spreadBps: number | undefined
+  readonly holdMinutes: number
+  readonly maxStopBps: number
+  readonly entryOffsetBps: number
+}): number => {
+  const { atr10Bps, refPriceMicros, spreadBps, holdMinutes, maxStopBps, entryOffsetBps } = input
+  if (!Number.isInteger(maxStopBps) || maxStopBps < OBSERVED_P2_STOP_SCALING_CONFIG.minEffectiveStopBps) {
+    return 150
+  }
+  if (
+    atr10Bps === undefined ||
+    !Number.isFinite(atr10Bps) ||
+    atr10Bps <= 0 ||
+    spreadBps === undefined ||
+    !Number.isFinite(spreadBps) ||
+    spreadBps < 0 ||
+    refPriceMicros <= 0n ||
+    !Number.isFinite(holdMinutes) ||
+    holdMinutes <= 0 ||
+    !Number.isFinite(entryOffsetBps) ||
+    entryOffsetBps < 0
+  ) {
+    return maxStopBps
+  }
+  const cfg = OBSERVED_P2_STOP_SCALING_CONFIG
+  const tickMicros = alpacaLimitPriceIncrementMicros(refPriceMicros)
+  const tickBps = (Number(tickMicros) / Number(refPriceMicros)) * 10_000
+  const holdingSigmaBps = (atr10Bps / cfg.rangeToSigmaDivisor) * Math.sqrt(holdMinutes / cfg.canonicalSessionMinutes)
+  const rawStopBps = Math.ceil(
+    cfg.holdingSigmaMultiple * holdingSigmaBps +
+      cfg.spreadMultiple * spreadBps +
+      entryOffsetBps +
+      cfg.tickMultiple * tickBps,
+  )
+  const minStopBps = Math.max(
+    cfg.absoluteMinStopBps,
+    Math.ceil(
+      entryOffsetBps + cfg.minEffectiveStopBps + cfg.floorSpreadMultiple * spreadBps + cfg.floorTickMultiple * tickBps,
+    ),
+  )
+  return Math.min(maxStopBps, Math.max(minStopBps, rawStopBps))
+}
 
 export const OBSERVED_P2_RANKING_CONFIG = Object.freeze({
   minValidUniverseSymbols: 4,

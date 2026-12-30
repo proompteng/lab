@@ -1,7 +1,10 @@
 import { describe, expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
 import { BAYN_XENON_OBSERVED_RANKING_FLAG_KEY } from '../feature-flags/catalog'
-import { OBSERVED_P2_RANKING_CONFIG } from '../strategy/xenon-intraday-core/observed-ranking'
+import {
+  OBSERVED_P2_RANKING_CONFIG,
+  OBSERVED_P2_STOP_SCALING_CONFIG,
+} from '../strategy/xenon-intraday-core/observed-ranking'
 import { defaultSessionReentryPolicy } from './session-reentry-policy'
 import { ObservedMarketSchema } from './xenon-observed-market'
 
@@ -233,6 +236,7 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
       flagKey: BAYN_XENON_OBSERVED_RANKING_FLAG_KEY,
       defaultFlagEnabled: false,
       selection: OBSERVED_P2_RANKING_CONFIG,
+      stopScaling: OBSERVED_P2_STOP_SCALING_CONFIG,
       marketFacts: Object.keys(ObservedMarketSchema.fields).sort(),
     })
   })
