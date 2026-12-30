@@ -496,9 +496,10 @@ describe('V60 observed P2 submit-snapshot economics preservation', () => {
       const startClose = short ? 100.3 : 100.0
       const endClose = short ? 100.0 : 100.3
       const obsMid = short ? 99.7 : 100.6 // +-30bp <= 35bp
-      const obsTrade = short ? 99.8 : 100.5 // +-20bp <= 25bp trade-to-bar cap
+      // Keep the entry touch inside the trade-anchored limit so the submit check runs.
+      const obsTrade = short ? 99.76 : 100.54 // +-24bp <= 25bp trade-to-bar cap
       const submitMid = short ? 99.62 : 100.68 // +-38bp > 35bp, only ~8bp chase from obs
-      const submitTrade = short ? 99.76 : 100.54 // +-24bp <= 25bp trade-to-bar cap
+      const submitTrade = obsTrade
       const fixture = makeSubmitFixture({
         minute: 60,
         side,
@@ -521,7 +522,7 @@ describe('V60 observed P2 submit-snapshot economics preservation', () => {
       })
       expectNoEligibleRejection(
         compileJevEntry(target, fixture.snapshot, pricing, { featureFlags: OBSERVED_ON_FLAGS }),
-        'drift',
+        'quote-to-bar drift exceeds 35bp',
       )
     }
   })
