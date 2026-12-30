@@ -10,6 +10,7 @@ import java.time.Duration
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 internal data class BarIdentity(
@@ -57,8 +58,7 @@ internal data class BarRevision(
   val ingestTs: Instant,
   val seq: Long,
 ) : Comparable<BarRevision> {
-  override fun compareTo(other: BarRevision): Int =
-    ingestTs.compareTo(other.ingestTs).takeIf { it != 0 } ?: seq.compareTo(other.seq)
+  override fun compareTo(other: BarRevision): Int = ingestTs.compareTo(other.ingestTs).takeIf { it != 0 } ?: seq.compareTo(other.seq)
 }
 
 internal data class BarRecoveryPublication(
@@ -109,6 +109,7 @@ internal class BarRecovery(
     val raced: Boolean,
   )
 
+  private val stripes = Array(64) { Any() }
   private val generation = AtomicLong(0)
   private val delivered = ConcurrentHashMap<BarIdentity, DeliveredBar>()
   private val liveActivity = ConcurrentHashMap<BarIdentity, Long>()
@@ -116,12 +117,30 @@ internal class BarRecovery(
   private val lock = Mutex()
   private var completed: CompletedScan? = null
 
+  private fun stripeFor(identity: BarIdentity): Any = stripes[(identity.hashCode() and Int.MAX_VALUE) % stripes.size]
+
+  fun <T> withLiveBarSend(
+    symbol: String,
+    eventAt: Instant,
+    send: () -> T,
+  ): T {
+    val identity = BarIdentity(symbol, eventAt)
+    return synchronized(stripeFor(identity)) {
+      val gen = generation.incrementAndGet()
+      liveActivity.merge(identity, gen, ::maxOf)
+      send()
+    }
+  }
+
   fun recordLiveDeliveryStarted(
     symbol: String,
     eventAt: Instant,
   ) {
-    val gen = generation.incrementAndGet()
-    liveActivity.merge(BarIdentity(symbol, eventAt), gen, ::maxOf)
+    val identity = BarIdentity(symbol, eventAt)
+    synchronized(stripeFor(identity)) {
+      val gen = generation.incrementAndGet()
+      liveActivity.merge(identity, gen, ::maxOf)
+    }
   }
 
   fun recordDelivered(
@@ -153,7 +172,7 @@ internal class BarRecovery(
     now: Instant,
     symbols: Set<String>,
     fetch: suspend (AlpacaBarsBackfillWindow) -> List<AlpacaBar>,
-    publish: suspend (BarRecoveryPublication) -> Unit,
+    publish: suspend (BarRecoveryPublication, (() -> Unit) -> Boolean) -> Unit,
   ): BarRecoveryResult =
     lock.withLock {
       require(symbols.isNotEmpty())
@@ -212,7 +231,25 @@ internal class BarRecovery(
                     return@async BarPublishOutcome(identity, eventAt, published = 0, correction = 0, raced = false)
                   }
                   val isCorrection = current != null
-                  publish(BarRecoveryPublication(bar, isCorrection))
+                  val racedInSend = AtomicBoolean(false)
+                  val sendIfCurrent: (() -> Unit) -> Boolean = { send ->
+                    val admitted =
+                      synchronized(stripeFor(identity)) {
+                        val latestLiveGen = liveActivity[identity]
+                        if (latestLiveGen != null && latestLiveGen > fetchGeneration) {
+                          false
+                        } else {
+                          send()
+                          true
+                        }
+                      }
+                    if (!admitted) racedInSend.set(true)
+                    admitted
+                  }
+                  publish(BarRecoveryPublication(bar, isCorrection), sendIfCurrent)
+                  if (racedInSend.get()) {
+                    return@async BarPublishOutcome(identity, eventAt, published = 0, correction = 0, raced = true)
+                  }
                   val ackGen = generation.incrementAndGet()
                   delivered.compute(identity) { _, existing ->
                     if (existing == null || existing.generation <= fetchGeneration) {

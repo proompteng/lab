@@ -1402,7 +1402,7 @@ class ForwarderApp(
           now = Instant.ofEpochMilli(nowMs()),
           symbols = symbols.toSet(),
           fetch = { window -> fetchBackfillBars(symbols, window) },
-          publish = { publication ->
+          publish = { publication, sendIfCurrent ->
             val bar = publication.bar
             val eventTime = Instant.parse(bar.timestamp)
             val channel = if (publication.correction) "updatedBars" else "bars"
@@ -1413,39 +1413,43 @@ class ForwarderApp(
                 json.encodeToJsonElement(AlpacaBar.serializer(), bar)
               }
             val barValues = BarValues.from(bar)
-            val env =
-              Envelope(
-                ingestTs = Instant.ofEpochMilli(nowMs()),
-                eventTs = eventTime,
-                feed = config.alpacaFeed,
-                channel = channel,
-                symbol = bar.symbol,
-                seq = seq.next("bars:${bar.symbol}"),
-                payload = payload,
-                provider = "alpaca",
-                marketSession = classifyMarketSession(eventTime).id,
-                delayClass = coreMarketDataFeed.config.equityFeed?.let { marketDataDelayClass(it, channel).id },
-                isFinal = true,
-                source = "rest",
-                version = 2,
-              )
-            recordLag(env, coreMarketDataFeed)
             val delivered = CompletableDeferred<Unit>()
+            var sent = false
             // Stay on the recovery dispatcher so undispatched batches preserve send order.
             runInterruptible {
-              sendKafka(
-                producer = producer,
-                topic = barsTopic,
-                env = env,
-                marketDataChannel = channel,
-                feed = coreMarketDataFeed,
-                onCompletion = { error ->
-                  if (error == null) delivered.complete(Unit) else delivered.completeExceptionally(error)
-                },
-                barValues = barValues,
-              )
+              sent =
+                sendIfCurrent {
+                  val env =
+                    Envelope(
+                      ingestTs = Instant.ofEpochMilli(nowMs()),
+                      eventTs = eventTime,
+                      feed = config.alpacaFeed,
+                      channel = channel,
+                      symbol = bar.symbol,
+                      seq = seq.next("bars:${bar.symbol}"),
+                      payload = payload,
+                      provider = "alpaca",
+                      marketSession = classifyMarketSession(eventTime).id,
+                      delayClass = coreMarketDataFeed.config.equityFeed?.let { marketDataDelayClass(it, channel).id },
+                      isFinal = true,
+                      source = "rest",
+                      version = 2,
+                    )
+                  recordLag(env, coreMarketDataFeed)
+                  sendKafka(
+                    producer = producer,
+                    topic = barsTopic,
+                    env = env,
+                    marketDataChannel = channel,
+                    feed = coreMarketDataFeed,
+                    onCompletion = { error ->
+                      if (error == null) delivered.complete(Unit) else delivered.completeExceptionally(error)
+                    },
+                    barValues = barValues,
+                  )
+                }
             }
-            delivered.await()
+            if (sent) delivered.await()
           },
         )
       }
@@ -1776,6 +1780,34 @@ class ForwarderApp(
       else -> {}
     }
 
+    val barSymbol =
+      when (msg) {
+        is AlpacaBar -> msg.symbol
+        is AlpacaUpdatedBar -> msg.symbol
+        else -> null
+      }
+    val liveBarEventAt =
+      if (config.enableBarsBackfill && feed === coreMarketDataFeed && barValues != null) {
+        alpacaEventTimestamp(msg)?.let(::parseAlpacaEventInstant)
+      } else {
+        null
+      }
+    return if (barSymbol != null && liveBarEventAt != null) {
+      barRecovery.withLiveBarSend(barSymbol, liveBarEventAt) {
+        publishMarketDataEnvelope(msg, producer, feed, barValues, liveBarGuarded = true)
+      }
+    } else {
+      publishMarketDataEnvelope(msg, producer, feed, barValues, liveBarGuarded = false)
+    }
+  }
+
+  private fun publishMarketDataEnvelope(
+    msg: AlpacaMessage,
+    producer: KafkaProducer<String, String>,
+    feed: MarketDataFeedRuntimeState,
+    barValues: BarValues?,
+    liveBarGuarded: Boolean,
+  ): String? {
     val env =
       AlpacaMapper
         .toEnvelope(
@@ -1794,7 +1826,16 @@ class ForwarderApp(
     val topic = feed.config.topicFor(env.channel) ?: return null
 
     val serializedSequence = feed.channelFreshness.recordSerializedEvent(env.channel, env.symbol)
-    sendKafka(producer, topic, env, env.channel, feed, serializedSequence, barValues = barValues)
+    sendKafka(
+      producer = producer,
+      topic = topic,
+      env = env,
+      marketDataChannel = env.channel,
+      feed = feed,
+      serializedSequence = serializedSequence,
+      barValues = barValues,
+      liveBarGuarded = liveBarGuarded,
+    )
     return env.channel
   }
 
@@ -1807,6 +1848,7 @@ class ForwarderApp(
     serializedSequence: Long? = null,
     onCompletion: ((Exception?) -> Unit)? = null,
     barValues: BarValues? = null,
+    liveBarGuarded: Boolean = false,
   ) {
     val delivery = kafkaDeliveryObservation(env, marketDataChannel)
     // Kafka retains callbacks until delivery completes. Capture only the acknowledgement
@@ -1814,7 +1856,7 @@ class ForwarderApp(
     val deliveredBar =
       if (config.enableBarsBackfill && feed === coreMarketDataFeed && barValues != null && env.channel in listOf("bars", "updatedBars")) {
         val live = env.source.equals("ws", ignoreCase = true)
-        if (live) {
+        if (live && !liveBarGuarded) {
           barRecovery.recordLiveDeliveryStarted(env.symbol, env.eventTs)
         }
         DeliveredBarAck(BarIdentity(env.symbol, env.eventTs), barValues, BarRevision(env.ingestTs, env.seq), live)

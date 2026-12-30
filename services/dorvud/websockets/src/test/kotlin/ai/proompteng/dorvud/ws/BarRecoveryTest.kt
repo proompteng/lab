@@ -35,13 +35,13 @@ class BarRecoveryTest {
       val recovery = BarRecovery(Duration.ofHours(120))
       recovery.recordDelivered("SPY", Instant.parse(closing.timestamp), BarValues.from(closing))
       val result =
-        recovery.reconcile(now, setOf("SPY"), { listOf(closing, bar("2026-09-18T20:01:00Z")) }) {
+        recovery.reconcile(now, setOf("SPY"), { listOf(closing, bar("2026-09-18T20:01:00Z")) }) { _, _ ->
           error("acknowledged or incomplete bar was republished")
         }
       assertEquals(1, result.observed)
       assertEquals(0, result.published)
       assertEquals(0, result.corrections)
-      val empty = recovery.reconcile(now.plusSeconds(60), setOf("SPY"), { emptyList() }) { error("invented bar") }
+      val empty = recovery.reconcile(now.plusSeconds(60), setOf("SPY"), { emptyList() }) { _, _ -> error("invented bar") }
       assertEquals(0, empty.observed)
       assertEquals(Instant.parse("2026-09-18T19:56:00Z"), empty.window.start)
     }
@@ -50,12 +50,12 @@ class BarRecoveryTest {
   fun `rescans the complete lookback hourly and after a symbol change`() =
     runBlocking {
       val recovery = BarRecovery(Duration.ofHours(120))
-      recovery.reconcile(now, setOf("SPY"), { emptyList() }) { error("invented bar") }
+      recovery.reconcile(now, setOf("SPY"), { emptyList() }) { _, _ -> error("invented bar") }
       val later = now.plusSeconds(3600)
-      val hourly = recovery.reconcile(later, setOf("SPY"), { listOf(closing) }) {}
+      val hourly = recovery.reconcile(later, setOf("SPY"), { listOf(closing) }) { _, _ -> }
       assertEquals(Instant.parse("2026-09-13T21:01:00Z"), hourly.window.start)
       assertEquals(1, hourly.published)
-      val newSymbol = recovery.reconcile(later.plusSeconds(60), setOf("SPY", "AMZN"), { listOf(closing, closing.copy(symbol = "AMZN")) }) {}
+      val newSymbol = recovery.reconcile(later.plusSeconds(60), setOf("SPY", "AMZN"), { listOf(closing, closing.copy(symbol = "AMZN")) }) { _, _ -> }
       assertEquals(Instant.parse("2026-09-13T21:02:00Z"), newSymbol.window.start)
       assertEquals(1, newSymbol.published)
     }
@@ -67,7 +67,7 @@ class BarRecoveryTest {
       val first = CompletableDeferred<Unit>()
       val failedBar = closing.copy(symbol = "AMZN")
       assertFailsWith<IllegalStateException> {
-        recovery.reconcile(now, setOf("SPY", "AMZN"), { listOf(closing, failedBar) }) { publication ->
+        recovery.reconcile(now, setOf("SPY", "AMZN"), { listOf(closing, failedBar) }) { publication, _ ->
           val bar = publication.bar
           if (bar.symbol == "SPY") {
             recovery.recordDelivered(bar.symbol, Instant.parse(bar.timestamp), BarValues.from(bar))
@@ -79,7 +79,7 @@ class BarRecoveryTest {
         }
       }
       val sent = mutableListOf<String>()
-      val retry = recovery.reconcile(now.plusSeconds(60), setOf("SPY", "AMZN"), { listOf(closing, failedBar) }) { sent += it.bar.symbol }
+      val retry = recovery.reconcile(now.plusSeconds(60), setOf("SPY", "AMZN"), { listOf(closing, failedBar) }) { pub, _ -> sent += pub.bar.symbol }
       assertEquals(listOf("AMZN"), sent)
       assertEquals(1, retry.published)
       assertEquals(0, retry.corrections)
@@ -90,14 +90,14 @@ class BarRecoveryTest {
   fun `does not advance the completed scan when fetch or cancellation fails`() =
     runBlocking {
       val recovery = BarRecovery(Duration.ofHours(12))
-      recovery.reconcile(now, setOf("SPY"), { emptyList() }) {}
+      recovery.reconcile(now, setOf("SPY"), { emptyList() }) { _, _ -> }
       assertFailsWith<IllegalStateException> {
-        recovery.reconcile(now.plusSeconds(600), setOf("SPY"), { error("provider failed") }) {}
+        recovery.reconcile(now.plusSeconds(600), setOf("SPY"), { error("provider failed") }) { _, _ -> }
       }
       assertFailsWith<CancellationException> {
-        recovery.reconcile(now.plusSeconds(660), setOf("SPY"), { listOf(closing) }) { throw CancellationException("stopped") }
+        recovery.reconcile(now.plusSeconds(660), setOf("SPY"), { listOf(closing) }) { _, _ -> throw CancellationException("stopped") }
       }
-      val retry = recovery.reconcile(now.plusSeconds(720), setOf("SPY"), { listOf(closing) }) {}
+      val retry = recovery.reconcile(now.plusSeconds(720), setOf("SPY"), { listOf(closing) }) { _, _ -> }
       assertEquals(Instant.parse("2026-09-18T19:56:00Z"), retry.window.start)
       assertEquals(1, retry.published)
     }
@@ -110,14 +110,14 @@ class BarRecoveryTest {
       val acknowledged = CompletableDeferred<Unit>()
       val first =
         async {
-          recovery.reconcile(now, setOf("SPY"), { listOf(closing) }) {
+          recovery.reconcile(now, setOf("SPY"), { listOf(closing) }) { _, _ ->
             publishing.complete(Unit)
             acknowledged.await()
           }
         }
       publishing.await()
       assertFalse(first.isCompleted)
-      val second = async { recovery.reconcile(now.plusSeconds(60), setOf("SPY"), { listOf(closing) }) { error("duplicate") } }
+      val second = async { recovery.reconcile(now.plusSeconds(60), setOf("SPY"), { listOf(closing) }) { _, _ -> error("duplicate") } }
       acknowledged.complete(Unit)
       assertEquals(1, first.await().published)
       assertEquals(0, second.await().published)
@@ -129,9 +129,9 @@ class BarRecoveryTest {
       for (bars in listOf(listOf(closing, closing), listOf(bar("2026-09-18T19:59:01Z")), listOf(closing.copy(symbol = "AMZN")))) {
         val recovery = BarRecovery(Duration.ofHours(12))
         assertFailsWith<IllegalArgumentException> {
-          recovery.reconcile(now, setOf("SPY"), { bars }) { error("invalid bar reached Kafka") }
+          recovery.reconcile(now, setOf("SPY"), { bars }) { _, _ -> error("invalid bar reached Kafka") }
         }
-        assertEquals(1, recovery.reconcile(now, setOf("SPY"), { listOf(closing) }) {}.published)
+        assertEquals(1, recovery.reconcile(now, setOf("SPY"), { listOf(closing) }) { _, _ -> }.published)
       }
     }
 
@@ -141,7 +141,7 @@ class BarRecoveryTest {
       val sent = mutableListOf<AlpacaBar>()
       repeat(2) {
         val recovery = BarRecovery(Duration.ofHours(12))
-        assertEquals(1, recovery.reconcile(now, setOf("SPY"), { listOf(closing) }) { sent += it.bar }.published)
+        assertEquals(1, recovery.reconcile(now, setOf("SPY"), { listOf(closing) }) { pub, _ -> sent += pub.bar }.published)
       }
       assertEquals(listOf(closing, closing), sent)
     }
@@ -179,14 +179,14 @@ class BarRecoveryTest {
       unchanged.forEach { recovery.recordDelivered(it.symbol, Instant.parse(it.timestamp), BarValues.from(it)) }
 
       val firstSent = mutableListOf<BarRecoveryPublication>()
-      val first = recovery.reconcile(scanNow, setOf("SNDK", "SPY"), { unchanged + sndkCorrected }) { firstSent += it }
+      val first = recovery.reconcile(scanNow, setOf("SNDK", "SPY"), { unchanged + sndkCorrected }) { pub, _ -> firstSent += pub }
       assertEquals(6, first.observed)
       assertEquals(1, first.published)
       assertEquals(1, first.corrections)
       assertEquals(listOf(BarRecoveryPublication(sndkCorrected, correction = true)), firstSent)
 
       val second =
-        recovery.reconcile(scanNow.plusSeconds(60), setOf("SNDK", "SPY"), { unchanged + sndkCorrected }) {
+        recovery.reconcile(scanNow.plusSeconds(60), setOf("SNDK", "SPY"), { unchanged + sndkCorrected }) { _, _ ->
           error("unchanged corrected bar was republished")
         }
       assertEquals(0, second.published)
@@ -194,7 +194,7 @@ class BarRecoveryTest {
 
       val thirdSent = mutableListOf<BarRecoveryPublication>()
       val third =
-        recovery.reconcile(scanNow.plusSeconds(120), setOf("SNDK", "SPY"), { unchanged + sndkRevisedAgain }) { thirdSent += it }
+        recovery.reconcile(scanNow.plusSeconds(120), setOf("SNDK", "SPY"), { unchanged + sndkRevisedAgain }) { pub, _ -> thirdSent += pub }
       assertEquals(1, third.published)
       assertEquals(1, third.corrections)
       assertEquals(listOf(BarRecoveryPublication(sndkRevisedAgain, correction = true)), thirdSent)
@@ -231,13 +231,13 @@ class BarRecoveryTest {
       identicalRecovery.recordDelivered("SPY", baseTime, BarValues.from(base))
       assertEquals(
         0,
-        identicalRecovery.reconcile(scanNow, setOf("SPY"), { listOf(base.copy()) }) { error("null-identical bar republished") }.published,
+        identicalRecovery.reconcile(scanNow, setOf("SPY"), { listOf(base.copy()) }) { _, _ -> error("null-identical bar republished") }.published,
       )
       for (changed in variants) {
         val recovery = BarRecovery(Duration.ofHours(12))
         recovery.recordDelivered("SPY", baseTime, BarValues.from(base))
         val sent = mutableListOf<BarRecoveryPublication>()
-        val result = recovery.reconcile(scanNow, setOf("SPY"), { listOf(changed) }) { sent += it }
+        val result = recovery.reconcile(scanNow, setOf("SPY"), { listOf(changed) }) { pub, _ -> sent += pub }
         assertEquals(1, result.published, "expected publish for $changed")
         assertEquals(1, result.corrections, "expected correction for $changed")
         assertEquals(listOf(BarRecoveryPublication(changed, correction = true)), sent)
@@ -255,7 +255,7 @@ class BarRecoveryTest {
       recovery.recordDelivered("SNDK", Instant.parse(original.timestamp), BarValues.from(original))
       val spyAcked = CompletableDeferred<Unit>()
       assertFailsWith<IllegalStateException> {
-        recovery.reconcile(scanNow, setOf("SNDK", "SPY"), { listOf(newBar, corrected) }) { publication ->
+        recovery.reconcile(scanNow, setOf("SNDK", "SPY"), { listOf(newBar, corrected) }) { publication, _ ->
           if (publication.bar.symbol == "SPY") {
             recovery.recordDelivered("SPY", Instant.parse(newBar.timestamp), BarValues.from(newBar))
             spyAcked.complete(Unit)
@@ -266,7 +266,7 @@ class BarRecoveryTest {
         }
       }
       val sent = mutableListOf<BarRecoveryPublication>()
-      val retry = recovery.reconcile(scanNow.plusSeconds(60), setOf("SNDK", "SPY"), { listOf(newBar, corrected) }) { sent += it }
+      val retry = recovery.reconcile(scanNow.plusSeconds(60), setOf("SNDK", "SPY"), { listOf(newBar, corrected) }) { pub, _ -> sent += pub }
       assertEquals(1, retry.published)
       assertEquals(1, retry.corrections)
       assertEquals(listOf(BarRecoveryPublication(corrected, correction = true)), sent)
@@ -297,7 +297,7 @@ class BarRecoveryTest {
             )
             listOf(stale)
           },
-          publish = { sent += it },
+          publish = { pub, _ -> sent += pub },
         )
       assertEquals(0, first.published)
       assertTrue(sent.isEmpty())
@@ -312,7 +312,7 @@ class BarRecoveryTest {
             assertEquals(barTime, window.start)
             listOf(corrected)
           },
-          publish = { sent += it },
+          publish = { pub, _ -> sent += pub },
         )
       assertEquals(1, second.published)
       assertEquals(1, second.corrections)
@@ -326,9 +326,50 @@ class BarRecoveryTest {
             assertEquals(Instant.parse("2026-12-30T14:45:00Z"), window.start)
             emptyList()
           },
-          publish = { error("recheck should have cleared") },
+          publish = { _, _ -> error("recheck should have cleared") },
         )
       assertEquals(0, third.published)
+    }
+
+  @Test
+  fun `live correction arriving before recovery send prevents stale publication and schedules recheck`() =
+    runBlocking {
+      val barTime = Instant.parse("2026-12-30T14:35:00Z")
+      val original = closing.copy(symbol = "SNDK", timestamp = barTime.toString(), close = 87.02, volume = 100.0)
+      val staleRest = original.copy(close = 87.00, volume = 110.0)
+      val liveCorrection = original.copy(close = 86.98, volume = 120.0)
+      val recovery = BarRecovery(Duration.ofHours(12))
+      recovery.recordDelivered("SNDK", barTime, BarValues.from(original))
+      val sent = mutableListOf<BarRecoveryPublication>()
+      val firstNow = Instant.parse("2026-12-30T14:40:00Z")
+      val first =
+        recovery.reconcile(
+          now = firstNow,
+          symbols = setOf("SNDK"),
+          fetch = { listOf(staleRest) },
+          publish = { pub, sendIfCurrent ->
+            recovery.withLiveBarSend("SNDK", barTime) {
+              recovery.recordDelivered("SNDK", barTime, BarValues.from(liveCorrection), BarRevision(firstNow.plusSeconds(1), 2), live = true)
+            }
+            val admitted = sendIfCurrent { sent += pub }
+            assertFalse(admitted)
+          },
+        )
+      assertEquals(0, first.published)
+      assertEquals(0, first.corrections)
+      assertTrue(sent.isEmpty())
+
+      val rechecked =
+        recovery.reconcile(
+          now = Instant.parse("2026-12-30T14:50:00Z"),
+          symbols = setOf("SNDK"),
+          fetch = { window ->
+            assertEquals(barTime, window.start)
+            listOf(liveCorrection)
+          },
+          publish = { _, _ -> error("live correction already matches") },
+        )
+      assertEquals(0, rechecked.published)
     }
 
   @Test
@@ -342,7 +383,7 @@ class BarRecoveryTest {
       recovery.recordDelivered("SNDK", barTime, BarValues.from(older), BarRevision(barTime.plusSeconds(60), 1))
 
       val initial =
-        recovery.reconcile(Instant.parse("2026-12-30T14:40:00Z"), setOf("SNDK"), { listOf(newer) }) {
+        recovery.reconcile(Instant.parse("2026-12-30T14:40:00Z"), setOf("SNDK"), { listOf(newer) }) { _, _ ->
           error("stale ack overwrote newer revision")
         }
       assertEquals(0, initial.published)
@@ -350,7 +391,7 @@ class BarRecoveryTest {
       val lateCorrection = newer.copy(volume = 140.0, tradeCount = 12)
       val sent = mutableListOf<BarRecoveryPublication>()
       val hourly =
-        recovery.reconcile(Instant.parse("2026-12-30T15:40:00Z"), setOf("SNDK"), { listOf(lateCorrection) }) { sent += it }
+        recovery.reconcile(Instant.parse("2026-12-30T15:40:00Z"), setOf("SNDK"), { listOf(lateCorrection) }) { pub, _ -> sent += pub }
       assertEquals(1, hourly.published)
       assertEquals(1, hourly.corrections)
       assertEquals(listOf(BarRecoveryPublication(lateCorrection, correction = true)), sent)
