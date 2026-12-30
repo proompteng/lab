@@ -290,6 +290,10 @@ test('writes source, digest, and research lineage into the correct field in ever
     const path = `argocd/applications/bayn/${file}.yaml`
     const manifest = read(path)
     const environment = manifest.spec.template.spec.containers[0].env
+    const signals = environment.filter((entry: { name: string }) => entry.name === 'BAYN_KAFKA_TA_SIGNALS_TOPIC')
+    expect(signals).toEqual(
+      file === 'execution-controller' ? [{ name: 'BAYN_KAFKA_TA_SIGNALS_TOPIC', value: 'torghut.ta.signals.v1' }] : [],
+    )
     const updates = steps.filter(
       (step: { uses: string; config: { path: string } }) =>
         step.uses === 'yaml-update' && step.config.path === `./out/${path}`,

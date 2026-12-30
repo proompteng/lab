@@ -1,6 +1,7 @@
 import { beginRecordedJevBatch } from '../jev/batch-admission.test-support'
 import {
   candidateJevProtocolV59Document,
+  activeJevProtocolDocument,
   candidateJevProtocolV60Document,
   defaultJevProtocolDocument,
   jevBehaviorHash,
@@ -1635,7 +1636,7 @@ test('unregistered Candidate Jev replay binds frozen fresh-anchor control and re
 test('v60 backtest and reproduceRegisteredJevBacktest bind V8 strictly and preserve unqualified legacy rejection', () => {
   const base = fixture()
   const accountId = 'v60-replay-opening-account'
-  const universe = candidateJevProtocolV60Document.universe
+  const universe = activeJevProtocolDocument.universe
   const v8 = Result.getOrThrow(makeV8PaperExecutionRiskPolicy(accountId, universe))
   const v7 = Result.getOrThrow(makeV7PaperExecutionRiskPolicy(accountId, universe))
   const makeOriginalCapture = (source: typeof base.source) => {
@@ -1684,7 +1685,7 @@ test('v60 backtest and reproduceRegisteredJevBacktest bind V8 strictly and prese
   const v60Build = {
     ...base.build,
     strategyBehaviorHash: jevBehaviorHash,
-    strategyParameterHash: testHash(candidateJevProtocolV60Document),
+    strategyParameterHash: testHash(activeJevProtocolDocument),
   }
   const v59Build = {
     ...base.build,
@@ -1705,7 +1706,7 @@ test('v60 backtest and reproduceRegisteredJevBacktest bind V8 strictly and prese
 
   // v13 active v60 strategyBinding prepareBacktest accepts V8 and rejects V7.
   const v60Binding = Result.getOrThrow(
-    makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: candidateJevProtocolV60Document }),
+    makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: activeJevProtocolDocument }),
   )
   const v60V13 = {
     ...base,
@@ -1732,17 +1733,31 @@ test('v60 backtest and reproduceRegisteredJevBacktest bind V8 strictly and prese
   // reproduceRegisteredJevBacktest: v60 admits V8 and rejects V7; v59 admits V7 and rejects V8.
   const decodedV60V11 = Schema.decodeUnknownSync(BacktestInputV11Schema)(v60V11)
   expect(
-    Result.getOrThrow(reproduceRegisteredJevBacktest(decodedV60V11, receipt, candidateJevProtocolV60Document))
-      .openingRisk?.riskPolicyHash,
+    Result.getOrThrow(reproduceRegisteredJevBacktest(decodedV60V11, receipt, activeJevProtocolDocument)).openingRisk
+      ?.riskPolicyHash,
   ).toBe(preparedV60V11.openingRisk?.riskPolicyHash)
   expect(
     Result.isFailure(
       reproduceRegisteredJevBacktest(
         Schema.decodeUnknownSync(BacktestInputV11Schema)({ ...v60V11, retainedOpeningRisk: openingRiskFor(v7) }),
         receipt,
-        candidateJevProtocolV60Document,
+        activeJevProtocolDocument,
       ),
     ),
+  ).toBe(true)
+
+  // Registered historical V60 captures keep their exact policy. An unregistered run uses the active policy.
+  const previous = Schema.decodeUnknownSync(BacktestInputV11Schema)({
+    ...v60V11,
+    build: { ...v60Build, strategyParameterHash: testHash(candidateJevProtocolV60Document) },
+  })
+  expect(Result.isFailure(prepareWithCapture(previous, receipt))).toBe(true)
+  expect(Result.isSuccess(reproduceRegisteredJevBacktest(previous, receipt, candidateJevProtocolV60Document))).toBe(
+    true,
+  )
+  expect(Result.isFailure(reproduceRegisteredJevBacktest(previous, receipt, activeJevProtocolDocument))).toBe(true)
+  expect(
+    Result.isFailure(reproduceRegisteredJevBacktest(decodedV60V11, receipt, candidateJevProtocolV60Document)),
   ).toBe(true)
 
   const v59V11V7 = Schema.decodeUnknownSync(BacktestInputV11Schema)({
