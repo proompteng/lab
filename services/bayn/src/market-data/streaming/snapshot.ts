@@ -153,14 +153,25 @@ export const hasEvaluatedTrailing5sTradeBucketForSnapshot = (
 // Replay must not mutate a shared snapshot or grant live snapshot ownership.
 export const replayWithTrailing5sTradeBuckets = (
   snapshot: StrategyMarketSnapshot,
-  buckets: Readonly<Record<string, Trailing5sTradeBucket>>,
+  buckets: Readonly<Record<string, Trailing5sTradeBucket | null>>,
 ): StrategyMarketSnapshot => {
   const frozen: Record<string, Trailing5sTradeBucket> = {}
+  const evaluated = new Set<string>()
+  let hasAny = false
   for (const [symbol, bucket] of Object.entries(buckets)) {
-    frozen[symbol] = Object.freeze({ ...bucket })
+    evaluated.add(symbol)
+    if (bucket !== null) {
+      frozen[symbol] = Object.freeze({ ...bucket })
+      hasAny = true
+    }
   }
   const replay = { ...snapshot }
-  streamingSnapshotTrailing5sTradeBucketsSlot.attach(replay, Object.freeze(frozen))
+  if (hasAny) {
+    streamingSnapshotTrailing5sTradeBucketsSlot.attach(replay, Object.freeze(frozen))
+  }
+  if (evaluated.size > 0) {
+    streamingSnapshotTrailing5sEvaluatedSymbolsSlot.attach(replay, evaluated)
+  }
   return Object.freeze(replay)
 }
 

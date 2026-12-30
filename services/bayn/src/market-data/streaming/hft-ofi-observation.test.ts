@@ -8,9 +8,12 @@ import { candidateJevProtocolV59Document, decodeChartJevProtocol } from '../../j
 import { v59SessionFixture } from '../../jev/v59-xenon-cutover.test-support'
 import { makeIntradayMomentumTestSnapshot } from '../../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../../testing/streaming-market-fixture'
+import { incorporateStreamingTrade } from './hft-ofi-buckets'
+import { trailing5sTradeBucketForSymbol } from '../../jev/trade-anchored-snapshot'
 import { compactStreamingProjection } from './query-cut'
 import {
   constructStreamingSnapshot,
+  hasEvaluatedTrailing5sTradeBucketForSnapshot,
   hftOfiBucketsForSnapshot,
   isOwnedMarketSnapshot,
   trailing5sTradeBucketsForSnapshot,
@@ -96,7 +99,7 @@ test('v59 retains the trailing trade range but not the completed order flow on t
   const replay = Result.getOrThrow(reproduceJevCandidateObservation(JSON.parse(JSON.stringify(observation.payload))))
   expect(replay.contentHash).toBe(observation.verified.contentHash)
   expect(hftOfiBucketsForSnapshot(replay.snapshot)).toBeUndefined()
-  expect(trailing5sTradeBucketsForSnapshot(replay.snapshot)).toEqual(observation.payload.trailing5sTradeBuckets)
+  expect(trailing5sTradeBucketsForSnapshot(replay.snapshot)).toEqual(trailing5sTradeBucketsForSnapshot(snapshot))
   expect(isOwnedMarketSnapshot(replay.snapshot)).toBe(false)
   const explicit = Result.getOrThrow(makeOwnedJevObservation({ ...input, hftOfiBuckets: flow }))
   expect(explicit.payload.hftOfiBuckets).toEqual(flow)
@@ -119,4 +122,73 @@ test('a future ingestion hidden by compaction cannot supply the next quote delta
   expect(snapshot.manifest.snapshotId).toBe(onTime.manifest.snapshotId)
   expect(trailing5sTradeBucketsForSnapshot(snapshot)).toEqual(trailing5sTradeBucketsForSnapshot(onTime))
   expect(hftOfiBucketsForSnapshot(snapshot)).toBeUndefined()
+})
+
+test('observation replay persists authoritative empty trailing 5s trade ranges as null instead of rebuilding from retained prints', () => {
+  const raw = makeIntradayMomentumTestSnapshot(protocol, { ...query, archiveWatermarks })
+  const quote = raw.quotes.find((row) => row.symbol === 'NVDA')
+  const trade = raw.trades.find((row) => row.symbol === 'NVDA')
+  if (quote === undefined || trade === undefined) throw new Error('Missing NVDA fixture')
+  // On-time print in [13:31:55, 13:32:00) retained by inputs.ts, plus a print in the same bucket
+  // delivered 1ms after observedAt so hftOfi excludes the poisoned bucket at the cut.
+  const onTimePrint = {
+    ...trade,
+    sourceOffset: '0',
+    eventAt: '2026-09-04T13:31:56.000Z',
+    ingestedAt: '2026-09-04T13:31:56.000Z',
+    price: 100,
+  }
+  const latePrint = {
+    ...trade,
+    sourceOffset: '1',
+    eventAt: '2026-09-04T13:31:57.000Z',
+    ingestedAt: '2026-09-04T13:31:57.000Z',
+    price: 105,
+  }
+  const { cut } = streamingFixtureFromRaw(
+    {
+      bars: raw.bars,
+      quotes: [{ ...quote, sourceOffset: '0' }],
+      trades: [onTimePrint],
+    },
+    query,
+  )
+  const poisonedCut = {
+    ...cut,
+    projection: {
+      ...cut.projection,
+      hftOfi: incorporateStreamingTrade(cut.projection.hftOfi, latePrint, Date.parse(observedAt) + 1),
+    },
+  }
+  const projection = Result.getOrThrow(compactStreamingProjection(poisonedCut, query))
+  const liveSnapshot = Result.getOrThrow(constructStreamingSnapshot({ ...poisonedCut, projection }, query))
+  expect(liveSnapshot.trades).toHaveLength(1)
+  expect(trailing5sTradeBucketsForSnapshot(liveSnapshot)).toBeUndefined()
+  expect(hasEvaluatedTrailing5sTradeBucketForSnapshot(liveSnapshot, 'NVDA')).toBe(true)
+  expect(Result.getOrThrow(trailing5sTradeBucketForSymbol(liveSnapshot, 'NVDA'))).toBeUndefined()
+
+  const portfolio = xenonOpeningPortfolioAt(observedAt)
+  const observation = Result.getOrThrow(
+    makeOwnedJevObservation({
+      cycleId: 'a'.repeat(64),
+      authorityGenerationHash: 'b'.repeat(64),
+      portfolio,
+      protocol,
+      snapshot: liveSnapshot,
+      ...v59SessionFixture(
+        protocol.candidateSymbols,
+        portfolio.brokerState.account.accountId,
+        observedAt,
+        Date.parse(query.rangeStartAt),
+        true,
+      ),
+    }),
+  )
+  expect(observation.payload.trailing5sTradeBuckets).toEqual({ NVDA: null })
+
+  const replayed = Result.getOrThrow(reproduceJevCandidateObservation(JSON.parse(JSON.stringify(observation.payload))))
+  expect(replayed.contentHash).toBe(observation.verified.contentHash)
+  expect(trailing5sTradeBucketsForSnapshot(replayed.snapshot)).toBeUndefined()
+  expect(hasEvaluatedTrailing5sTradeBucketForSnapshot(replayed.snapshot, 'NVDA')).toBe(true)
+  expect(Result.getOrThrow(trailing5sTradeBucketForSymbol(replayed.snapshot, 'NVDA'))).toBeUndefined()
 })
