@@ -1,6 +1,11 @@
 import { hasCompositeEntryProtocol, hasVerifiedStopProtocol, isXenonProtocol } from './protocol-features'
 import { exchangeSessions, regularEquitySessions, type MarketHours } from '../market-hours'
 import { defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
+import {
+  evaluateXenonWinnerHoldAtMaxHold,
+  type XenonConversionPolicy,
+  type XenonWinnerHoldDecision,
+} from './xenon-conversion-policy'
 import { xenonOrders } from './xenon-signals'
 import { xenonEntryWindow } from './xenon-window'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from './observation-query'
@@ -166,6 +171,7 @@ export const xenonExitCheckpoint = (
   sessionDate: string,
   observedAt: string,
   portfolio?: JevManagedPortfolio,
+  conversionPolicy?: XenonConversionPolicy,
 ) => {
   const source = plan.levels.source
   if (
@@ -201,13 +207,109 @@ export const xenonExitCheckpoint = (
         return JevExitReason.XenonUnmatchedOpening
     }
   }
-  if (source.tag.startsWith('F3_W1A_') && minute + 1 >= xenonRebalanceMinutes) return JevExitReason.XenonRebalance
+  if (source.tag.startsWith('F3_W1A_') && minute + 1 >= xenonRebalanceMinutes) {
+    return conversionPolicy?.retireMorningRebalance === true ? undefined : JevExitReason.XenonRebalance
+  }
   const flatten =
     (Date.parse(session.closeAt) - open) / 60_000 - defaultXenonIntradayCorePolicy.hardFlatBeforeCloseMinutes
-  if (source.tag.startsWith('P2_') && minute >= Math.min(defaultXenonIntradayCorePolicy.p2MidExitMinute, flatten - 5)) {
-    return JevExitReason.XenonPhaseClose
+  if (
+    source.tag.startsWith('P2_') &&
+    minute >= Math.min(defaultXenonIntradayCorePolicy.p2MidExitMinute, flatten - 5)
+  ) {
+    return conversionPolicy?.retireP2Mid === true ? undefined : JevExitReason.XenonPhaseClose
   }
   return undefined
+}
+
+const parsePositiveEntryMicros = (value: string): bigint => {
+  if (!/^[1-9][0-9]*$/.test(value)) return 0n
+  try {
+    return BigInt(value)
+  } catch {
+    return 0n
+  }
+}
+
+/**
+ * Evaluates the opt-in Winner-Hold conversion rule at a managed position's maximum-hold checkpoint.
+ * Leaves existing `jevMaximumHoldSchedule` and runtime paths unchanged until a caller explicitly invokes it.
+ */
+export const evaluateXenonMaximumHoldConversion = (input: {
+  readonly protocol: Pick<JevExitEvidenceMaterial['protocol'], 'schemaVersion' | 'maximumQuoteAgeMs'> & {
+    readonly flattenBeforeCloseMinutes?: number
+  }
+  readonly plan: FundedEntryExitPlan
+  readonly position: Pick<JevManagedPortfolio['brokerState']['positions'][number], 'averageEntryPriceMicros'>
+  readonly calendar: MarketHours
+  readonly sessionDate: string
+  readonly observedAt: string
+  readonly firstFillAt: string
+  readonly closingQuote: Pick<IntradayQuote, 'eventAt' | 'bidPrice' | 'bidSize' | 'askPrice' | 'askSize'> | undefined
+  readonly conversionPolicy: XenonConversionPolicy
+}): {
+  readonly decision: XenonWinnerHoldDecision
+  readonly schedule: ReturnType<typeof jevMaximumHoldSchedule>
+  readonly effectiveMaximumHoldDueAt: string
+} => {
+  const schedule = jevMaximumHoldSchedule(input.firstFillAt, input.plan, input.protocol)
+  const source = input.plan.levels.source
+  const setup = 'setup' in source && typeof source.setup === 'string' ? source.setup : ''
+  const tag = 'tag' in source && typeof source.tag === 'string' ? source.tag : ''
+  const short = isShortExitPlan(input.plan)
+  const regularSession = isContinuousMarket(input.calendar)
+    ? undefined
+    : regularEquitySessions(input.calendar).find(({ date }) => date === input.sessionDate)
+  if (regularSession === undefined) {
+    const decision: XenonWinnerHoldDecision = {
+      action: 'EXIT_MAXIMUM_HOLD',
+      reason: 'AT_OR_PAST_FLATTEN',
+      extendedDueAt: null,
+      unrealizedBpsMicros: null,
+    }
+    return { decision, schedule, effectiveMaximumHoldDueAt: schedule.maximumHoldDueAt }
+  }
+  const quote = input.closingQuote
+  const closingSize = quote === undefined ? 0 : short ? quote.askSize : quote.bidSize
+  const quoteFresh =
+    quote !== undefined &&
+    Number.isFinite(quote.bidPrice) &&
+    Number.isFinite(quote.askPrice) &&
+    quote.bidPrice > 0 &&
+    quote.askPrice >= quote.bidPrice &&
+    Number.isFinite(closingSize) &&
+    closingSize > 0 &&
+    jevProtectiveQuoteIsFresh(quote, input.observedAt, input.protocol.maximumQuoteAgeMs)
+  let closingMarkPriceMicros: bigint | null = null
+  if (quoteFresh && quote !== undefined) {
+    const converted = short
+      ? priceNumberToMicros(quote.askPrice, 'ask', 'UP')
+      : priceNumberToMicros(quote.bidPrice, 'bid', 'DOWN')
+    if (Result.isSuccess(converted) && converted.success > 0n) {
+      closingMarkPriceMicros = converted.success
+    }
+  }
+  const flattenBeforeCloseMinutes = Math.max(
+    input.protocol.flattenBeforeCloseMinutes ?? defaultXenonIntradayCorePolicy.hardFlatBeforeCloseMinutes,
+    defaultXenonIntradayCorePolicy.hardFlatBeforeCloseMinutes,
+  )
+  const decision = evaluateXenonWinnerHoldAtMaxHold({
+    side: short ? 'SHORT' : 'LONG',
+    tag,
+    setup,
+    entryPriceMicros: parsePositiveEntryMicros(input.position.averageEntryPriceMicros),
+    closingMarkPriceMicros,
+    quoteFresh,
+    maximumHoldDueAt: schedule.maximumHoldDueAt,
+    observedAt: input.observedAt,
+    sessionCloseAt: regularSession.closeAt,
+    flattenBeforeCloseMinutes,
+    policy: input.conversionPolicy,
+  })
+  const effectiveMaximumHoldDueAt =
+    decision.action === 'EXTEND_TO_FLATTEN' && decision.extendedDueAt !== null
+      ? decision.extendedDueAt
+      : schedule.maximumHoldDueAt
+  return { decision, schedule, effectiveMaximumHoldDueAt }
 }
 
 export const jevBasketExitReason = (
