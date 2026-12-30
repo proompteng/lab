@@ -64,6 +64,7 @@ import {
   JevExitAdviceVwapPostureSchema,
 } from './exit-advice-evidence'
 import { JevResolutionStatus, makeJevResolution, type JevResolution } from './resolution'
+import { jevSignalWindowEndMs } from './observation-query'
 
 export const JEV_EXIT_ADVICE_MIN_ELAPSED_MINUTES = 5
 export const JEV_EXIT_ADVICE_COOLDOWN_SCHEDULE_MINUTES = Object.freeze([5, 10, 15] as const)
@@ -75,6 +76,7 @@ export const JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS = 500
 export const JEV_EXIT_ADVICE_MAX_INFERENCE_BUDGET_MS = 2_500
 export const JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS = 30_000
 export const JEV_EXIT_ADVICE_BROKER_SAFETY_RESERVE_MS = 2_000
+export const JEV_EXIT_ADVICE_EVIDENCE_GAP_RETRY_MS = 5_000
 export const JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION = 'bayn.jev-exit-advice-state.v1' as const
 export const JEV_EXIT_ADVICE_EVIDENCE_SCHEMA_VERSION = 'bayn.jev-exit-advice.v1' as const
 export const JEV_EXIT_ADVICE_CHART_ASSET_PREFIX = 'bayn_chart_image_' as const
@@ -560,27 +562,43 @@ export const jevExitAdviceCooldownMinutes = (evaluationCount: number): number =>
   return JEV_EXIT_ADVICE_COOLDOWN_SCHEDULE_MINUTES[2]
 }
 
+export const nextJevExitAdviceEligibleMinuteEndMs = (history: JevExitAdvicePositionHistory): number => {
+  if (history.evaluationCount >= JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION) return Number.POSITIVE_INFINITY
+  if (history.latestCheckpointMinuteEndAt === null) return 0
+  const latestMs = parseUtcMillis(history.latestCheckpointMinuteEndAt)
+  if (latestMs === undefined) return Number.POSITIVE_INFINITY
+  return latestMs + jevExitAdviceCooldownMinutes(history.evaluationCount) * 60_000
+}
+
 export const isJevExitAdviceCooldownElapsed = (
   history: JevExitAdvicePositionHistory,
   checkpointMinuteEndAt: string,
 ): boolean => {
-  if (history.evaluationCount >= JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION) return false
-  if (history.latestCheckpointMinuteEndAt === null) return true
   const candidateMs = parseUtcMillis(checkpointMinuteEndAt)
-  const latestMs = parseUtcMillis(history.latestCheckpointMinuteEndAt)
-  if (candidateMs === undefined || latestMs === undefined) return false
-  return candidateMs >= latestMs + jevExitAdviceCooldownMinutes(history.evaluationCount) * 60_000
+  if (candidateMs === undefined) return false
+  return candidateMs >= nextJevExitAdviceEligibleMinuteEndMs(history)
 }
 
 /** Resolve the latest completed post-fill minute slot eligible for Jev exit advice evaluation. */
 export const resolveJevExitAdviceCheckpointSlot = (
   firstFillAt: string,
   observedAt: string,
+  decisionDelaySeconds = 0,
 ): { readonly checkpointMinute: number; readonly checkpointMinuteEndAt: string } | null => {
   const fillMs = parseUtcMillis(firstFillAt)
   const observedMs = parseUtcMillis(observedAt)
-  if (fillMs === undefined || observedMs === undefined || observedMs <= fillMs) return null
-  const minuteEndMs = Math.floor(observedMs / 60_000) * 60_000
+  if (
+    fillMs === undefined ||
+    observedMs === undefined ||
+    observedMs <= fillMs ||
+    !Number.isFinite(decisionDelaySeconds) ||
+    decisionDelaySeconds < 0
+  )
+    return null
+  const minuteEndMs =
+    decisionDelaySeconds === 1 || decisionDelaySeconds === 2
+      ? jevSignalWindowEndMs(observedMs, { decisionDelaySeconds })
+      : Math.floor((observedMs - decisionDelaySeconds * 1000) / 60_000) * 60_000
   const firstFullMinuteStartMs = Math.ceil(fillMs / 60_000) * 60_000
   if (minuteEndMs <= firstFullMinuteStartMs) return null
   const checkpointMinute = Math.floor((minuteEndMs - firstFullMinuteStartMs) / 60_000)
@@ -649,7 +667,7 @@ export const exitAdviceStillApplies = (facts: JevExitAdviceFacts, quote: Intrada
     computeDirectionalReturnBps(Number(facts.fillBasisPriceMicros) / 1_000_000, executable, facts.positionSide),
   )
   const netUnrealizedBps = roundBps(gross - facts.estimatedRoundTripFeeBps)
-  const effectivePeak = facts.sustainedPeakFavorableExcursionBps ?? facts.peakFavorableExcursionBps
+  const effectivePeak = facts.sustainedPeakFavorableExcursionBps
   const givebackFromPeakBps = effectivePeak === null ? null : roundBps(Math.max(0, effectivePeak - netUnrealizedBps))
   const givebackShareOfPeak =
     effectivePeak !== null && effectivePeak > 0 && givebackFromPeakBps !== null
@@ -661,7 +679,7 @@ export const exitAdviceStillApplies = (facts: JevExitAdviceFacts, quote: Intrada
     givebackFromPeakBps,
     givebackShareOfPeak,
   })
-  if (zone !== facts.actionableZone) return false
+  if (!isActionableExitAdviceZone(zone) || zone !== facts.actionableZone) return false
   const refreshedThinOrWide = spread > 20 || depth * Number(quantityScale) < Math.abs(Number(facts.quantityAtoms))
   if (
     refreshedThinOrWide &&
@@ -803,9 +821,8 @@ export const prepareJevExitAdviceQuote = (input: {
     )
 
     // A neutral mark cannot qualify through either branch, regardless of the wider market.
-    const canQualify =
-      isFailedTradeMark({ netUnrealizedBps, elapsedHoldMinutes }) ||
-      netUnrealizedBps >= jevExitAdvicePolicy.winnerZoneMinNetBps
+    const isFailedTrade = isFailedTradeMark({ netUnrealizedBps, elapsedHoldMinutes })
+    const canQualify = isFailedTrade || netUnrealizedBps >= jevExitAdvicePolicy.winnerZoneMinNetBps
     const withMarketContext = (contextSnapshot: StrategyMarketSnapshot): JevExitAdviceFacts => {
       const windowEndMs = Math.min(observedMs, Date.parse(contextSnapshot.manifest.rangeEndAt))
       const allBars = contextSnapshot.bars.filter(
@@ -840,7 +857,7 @@ export const prepareJevExitAdviceQuote = (input: {
       const reachedSustainedWinner30bp =
         sustainedPeakFavorableExcursionBps !== null &&
         sustainedPeakFavorableExcursionBps >= jevExitAdvicePolicy.sustainedWinnerPeakMinNetBps
-      const effectivePeakNetBps = sustainedPeakFavorableExcursionBps ?? peakFavorableExcursionBps
+      const effectivePeakNetBps = sustainedPeakFavorableExcursionBps
       const givebackFromPeakBps =
         effectivePeakNetBps === null ? null : roundBps(Math.max(0, effectivePeakNetBps - netUnrealizedBps))
       const lastBarNetReturn = barNetReturns.at(-1)
@@ -1022,7 +1039,7 @@ export const prepareJevExitAdviceQuote = (input: {
         chartBars,
       }
     }
-    return { canQualify, withMarketContext }
+    return { canQualify, isFailedTrade, withMarketContext }
   })
 
 const bucketNetPnl = (netBps: number): string => {
@@ -1118,7 +1135,7 @@ export const buildJevExitAdviceRequest = (
         sectorCluster: facts.sectorCluster,
         actionableZone: facts.actionableZone,
         pnlBucket: bucketNetPnl(facts.netUnrealizedBps),
-        peakGainBucket: bucketPeakGain(facts.sustainedPeakFavorableExcursionBps ?? facts.peakFavorableExcursionBps),
+        peakGainBucket: bucketPeakGain(facts.sustainedPeakFavorableExcursionBps),
         reachedWinnerMilestone: facts.reachedSustainedWinner30bp,
         givebackBucket: bucketGiveback(facts.givebackFromPeakBps),
         givebackShareBucket: bucketGivebackShare(facts.givebackShareOfPeak),
@@ -1480,6 +1497,7 @@ export const verifyJevExitAdviceTrigger = (input: {
   readonly firstFillOccurredAt: string
   readonly exitObservedAt: string
   readonly inferenceValidityMs: number
+  readonly decisionDelaySeconds?: number
   readonly advice: JevExitAdviceEvidence
 }): Result.Result<true, JevContractError> =>
   Result.gen(function* () {
@@ -1512,8 +1530,11 @@ export const verifyJevExitAdviceTrigger = (input: {
       completedMs === undefined ||
       t2Ms === undefined ||
       !(fillMs < cpMs && cpMs <= t0Ms && t0Ms <= startedMs && startedMs <= completedMs && completedMs <= t2Ms) ||
-      resolveJevExitAdviceCheckpointSlot(input.firstFillOccurredAt, advice.factsObservedAt)?.checkpointMinuteEndAt !==
-        advice.checkpointMinuteEndAt ||
+      resolveJevExitAdviceCheckpointSlot(
+        input.firstFillOccurredAt,
+        advice.factsObservedAt,
+        input.decisionDelaySeconds ?? 0,
+      )?.checkpointMinuteEndAt !== advice.checkpointMinuteEndAt ||
       t2Ms - t0Ms >= input.inferenceValidityMs
     ) {
       return yield* Result.fail(

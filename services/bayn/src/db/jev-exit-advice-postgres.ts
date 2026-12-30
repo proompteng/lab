@@ -3,7 +3,7 @@ import { Effect, Layer, Option, Schema } from 'effect'
 
 import { operationalError } from '../errors'
 import {
-  JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION,
+  isJevExitAdviceCooldownElapsed,
   JevExitAdviceEvaluationReceiptSchema,
   JevExitAdviceEvaluationRequestSchema,
   JevExitAdviceStore,
@@ -110,12 +110,7 @@ export const makeJevExitAdviceStore = Effect.gen(function* () {
             cycleId: request.cycleId,
             symbol: request.symbol,
           })
-          if (
-            previous.evaluationCount >= JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION ||
-            (previous.latestCheckpointMinuteEndAt !== null &&
-              previous.latestCheckpointMinuteEndAt >= input.checkpointMinuteEndAt)
-          )
-            return 'DUPLICATE' as const
+          if (!isJevExitAdviceCooldownElapsed(previous, input.checkpointMinuteEndAt)) return 'DUPLICATE' as const
           yield* sql`INSERT INTO jev_evaluation_requests (request_id, cycle_id, authority_generation_hash, payload)
             VALUES (${request.requestId}, ${request.cycleId}, ${request.authorityGenerationHash}, ${sql.json(request)})`
           yield* sql`INSERT INTO jev_exit_advice_claims (cycle_id,entry_decision_hash,symbol,checkpoint_minute_end_at,request_id)

@@ -712,6 +712,7 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
           firstFillOccurredAt: firstFill.occurredAt,
           exitObservedAt: evidence.observedAt,
           inferenceValidityMs,
+          decisionDelaySeconds: protocol.decisionDelaySeconds ?? 0,
           advice: trigger.advice,
         })
         const quoteDeadlineMs = Date.parse(quote.eventAt) + protocol.maximumQuoteAgeMs
