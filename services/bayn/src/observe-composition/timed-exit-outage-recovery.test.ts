@@ -3357,4 +3357,279 @@ describe('Jev timed-exit outage recovery and signaling', () => {
       waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION',
     })
   })
+
+  test('executeBoundExecutionCycle refreshes broker facts once on unconfirmed executable-side stop-limit gap-through', async () => {
+    const f = makeHeldFixture(entryFillAt)
+    const nowAt = utcInstantFromEpochMillis(Date.parse(entryFillAt) + 60_000)
+    const stopPriceMicros = BigInt(f.plan.levels.stopPriceMicros)
+    const stopLimitMicros = BigInt(f.plan.levels.stopLimitPriceMicros)
+    const stopPrice = Number(stopPriceMicros) / 1_000_000
+    const stopLimitPrice = Number(stopLimitMicros) / 1_000_000
+    const policyHash = Result.getOrThrow(canonicalHashV1Result(policy))
+    const makePosAt = (observedAt: string, markMicros: bigint, quantityAtoms = qtyAtoms): Position => {
+      const base = makePosition(observedAt, entrySymbol, quantityAtoms)
+      const qty = BigInt(base.quantityAtoms)
+      const costBasis = (qty * BigInt(base.averageEntryPriceMicros)) / 1_000_000_000n
+      const value = (qty * markMicros) / 1_000_000_000n
+      return {
+        ...base,
+        costBasisMicros: costBasis.toString(),
+        marketPriceMicros: markMicros.toString(),
+        marketValueMicros: value.toString(),
+        unrealizedPnlMicros: (value - costBasis).toString(),
+      }
+    }
+    const safeMark = stopPriceMicros + 500_000n
+    const gappedMark = stopLimitMicros - 500_000n
+    const preGapRecon = makeReconciliationAt(nowAt, {
+      positions: [makePosAt(nowAt, safeMark)],
+      orders: [f.entryOrder, f.stopOrder, f.targetOrder].map((order) => ({ ...order, observedAt: nowAt })),
+    })
+    const postGapRecon = makeReconciliationAt(nowAt, {
+      positions: [makePosAt(nowAt, gappedMark)],
+      orders: [f.entryOrder, f.stopOrder, f.targetOrder].map((order) => ({ ...order, observedAt: nowAt })),
+    })
+    const partialStopOrder: Order = {
+      ...f.stopOrder,
+      parentBrokerOrderId: f.targetOrder.brokerOrderId,
+      status: OrderStatus.PartiallyFilled,
+      filledQuantityAtoms: '1000000000',
+      observedAt: nowAt,
+    }
+    const postGapPartialStopRecon = makeReconciliationAt(nowAt, {
+      positions: [makePosAt(nowAt, gappedMark, '4000000000')],
+      orders: [f.entryOrder, partialStopOrder, f.targetOrder].map((order) => ({ ...order, observedAt: nowAt })),
+    })
+    const executionSession = Result.getOrThrow(
+      bindCycleExecutionSession({
+        cycle: f.baseCycle,
+        executionSessionDate: f.baseCycle.identity.executionSessionDate,
+        calendar: f.native.snapshot.manifest.calendar,
+        executionModel: f.native.protocol.executionModel,
+        planningBrokerState: {
+          observedAt: entryFillAt,
+          contentHash: preGapRecon.brokerState.reconciliation.contentHash,
+        },
+      }),
+    )
+    const doc = {
+      ...(f.document as Record<string, unknown>),
+      mode: Authority.Execution,
+      dispatchable: true,
+      createdAt: entryFillAt,
+      submissionCutoffAt: f.baseCycle.window.submissionCutoffAt,
+      expiresAt: f.baseCycle.window.submissionCutoffAt,
+      targetPlan: {
+        status: TargetPlanStatus.Planned,
+        targets: [],
+        intentTargets: [],
+      },
+      bindings: {
+        accountId,
+        cycleId: f.baseCycle.identity.cycleId,
+        qualificationRunId: f.baseCycle.identity.qualificationRunId,
+        snapshotId: f.baseCycle.bindings.snapshotId,
+        snapshotContentHash: 'c'.repeat(64),
+        snapshotFinalizedAt: entryFillAt,
+        authorityGenerationHash: generationHash,
+        strategyProtocolHash: f.baseCycle.identity.strategyProtocolHash,
+        strategyDecisionHash: f.entryDecisionHash,
+        policyHash,
+      },
+      executionSession,
+    } as never
+
+    const makeQuoteMarket = (
+      bidPrice: number,
+      askPrice: number,
+      bidSize: number,
+      askSize: number,
+    ): IntradayMarketDataService => ({
+      check: Effect.void,
+      verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
+      loadSnapshot: (query) =>
+        Effect.sync(() => {
+          const raw = makeIntradayMomentumTestSnapshot(
+            f.native.protocol,
+            { ...query, archiveWatermarks: [] },
+            { [entrySymbol]: -0.02 },
+          )
+          return streamingFixtureFromRaw(
+            {
+              ...raw,
+              quotes: raw.quotes.map((quote) => ({
+                ...quote,
+                feed: 'iex' as const,
+                bidPrice,
+                askPrice,
+                bidSize,
+                askSize,
+                eventAt: nowAt,
+                ingestedAt: nowAt,
+              })),
+            },
+            query,
+          ).snapshot
+        }),
+    })
+
+    const runCase = async (params: {
+      readonly quoteMarket: IntradayMarketDataService
+      readonly refreshedRecon: ReconciliationPassResult
+    }) => {
+      let refreshes = 0
+      const canceledIds: string[] = []
+      const program = makeTestProgram({
+        cancelProtectionOrder: (_intentId, brokerOrderId) =>
+          Effect.sync(() => {
+            canceledIds.push(brokerOrderId)
+            return {
+              _tag: 'Accepted' as const,
+              phase: 'Fresh' as const,
+              receipt: {
+                command: {
+                  intentId: f.protectionIntent.intentId,
+                  accountId,
+                  brokerOrderId,
+                  requestedAt: nowAt,
+                },
+                requestHash: 'a'.repeat(64),
+                evidence: {
+                  requestId: 'gap-cancel',
+                  status: 204,
+                  contentHash: 'b'.repeat(64),
+                  observedAt: nowAt,
+                },
+              },
+            }
+          }),
+      })
+      const makePort = (recon: ReconciliationPassResult) => {
+        const base = f.makePortfolio(recon, {
+          armed: true,
+          ...(recon === postGapPartialStopRecon ? { disposalQty: '1000000000' } : {}),
+        })
+        const hash = Result.getOrThrow(reconciledStateHash(recon.brokerState))
+        const decoded = Result.getOrThrow(
+          decodeJevPortfolio({
+            ...base,
+            brokerState: {
+              ...recon.brokerState,
+              reconciliation: {
+                ...recon.brokerState.reconciliation,
+                expectedHash: hash,
+                observedHash: hash,
+              },
+            },
+          }),
+        )
+        if (decoded.purpose !== JevPurpose.Manage) throw new Error('expected managed portfolio')
+        return decoded
+      }
+      const outcome = await Effect.runPromise(
+        TestClock.setTime(Date.parse(nowAt)).pipe(
+          Effect.andThen(
+            boundExecution.executeBoundExecutionCycle(
+              makeDriverInput(params.quoteMarket),
+              makePreparation(),
+              policy,
+              f.baseCycle,
+              doc,
+              {
+                read: Effect.succeed(preGapRecon),
+                refresh: Effect.sync(() => {
+                  refreshes += 1
+                  return params.refreshedRecon
+                }),
+              },
+              { _tag: 'Mutation', executionProgram: program },
+            ),
+          ),
+          withFixtureIntentStore({
+            read: (id) =>
+              Effect.succeed(Option.some(id === f.protectionIntent.intentId ? f.storedProtection : f.storedEntry)),
+            protectionForCycle: () => Effect.succeed([f.storedProtection]),
+          }),
+          withFixtureMutationStore({
+            latest: (id, op) =>
+              Effect.succeed(
+                op === MutationOperation.Submit
+                  ? id === f.entryIntent.intentId
+                    ? { ...f.submitEvent, intentId: f.entryIntent.intentId, brokerOrderId: f.entryOrder.brokerOrderId }
+                    : f.submitEvent
+                  : undefined,
+              ),
+          }),
+          Effect.provideService(JevPositionStore, {
+            read: ({ brokerState }) =>
+              Effect.succeed(
+                makePort(brokerState === params.refreshedRecon.brokerState ? params.refreshedRecon : preGapRecon),
+              ),
+          }),
+          Effect.provideService(
+            BrokerRead,
+            makeBrokerReadFor(
+              () => nowAt,
+              () => Effect.die(new Error('unexpected BrokerRead')),
+            ),
+          ),
+          Effect.provideService(
+            CycleStore,
+            makeCycleStore(() => [f.baseCycle]),
+          ),
+          Effect.provide(
+            makeExecutionStores(
+              () => Effect.die(new Error('unexpected reconcile')),
+              () => undefined,
+            )(() => nowAt),
+          ),
+          Effect.provide(makeUnusedJevServices()),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+      return { outcome, refreshes, canceledIds }
+    }
+
+    // 1. Gap-through past stopLimit with stale pre-gap mark refreshes once; post-gap broker mark confirms and cancels.
+    const confirmedGap = await runCase({
+      quoteMarket: makeQuoteMarket(stopLimitPrice - 0.5, stopPrice + 1.0, 200, 0),
+      refreshedRecon: postGapRecon,
+    })
+    expect(confirmedGap.refreshes).toBe(1)
+    expect(confirmedGap.canceledIds).toEqual([f.targetOrder.brokerOrderId])
+    expect(confirmedGap.outcome).toMatchObject({
+      _tag: 'PostMutationReconciliation',
+      protectionReleaseCycleId: f.baseCycle.identity.cycleId,
+    })
+
+    // 2. Gap-through refresh discovers a partially filled STOP_LIMIT -> cancels the STOP_LIMIT leg directly.
+    const partialGap = await runCase({
+      quoteMarket: makeQuoteMarket(stopLimitPrice - 0.5, stopPrice + 1.0, 200, 0),
+      refreshedRecon: postGapPartialStopRecon,
+    })
+    expect(partialGap.refreshes).toBe(1)
+    expect(partialGap.canceledIds).toEqual([f.stopOrder.brokerOrderId])
+
+    // 3. Adverse negative control: noisy IEX-only spike refreshes once; safe broker mark holds with zero cancels.
+    const noisySpike = await runCase({
+      quoteMarket: makeQuoteMarket(stopLimitPrice - 0.5, stopPrice + 1.0, 200, 0),
+      refreshedRecon: preGapRecon,
+    })
+    expect(noisySpike.refreshes).toBe(1)
+    expect(noisySpike.canceledIds).toEqual([])
+    expect(noisySpike.outcome).toMatchObject({ _tag: 'Wait', waitReason: 'JEV_POSITION_HELD' })
+
+    // 4. Non-gap negative control: executable side crosses stopPrice but stays above stopLimit -> zero refreshes.
+    expect(stopLimitPrice).toBeLessThan(stopPrice)
+    const betweenStopAndLimit = Math.round(((stopPrice + stopLimitPrice) / 2) * 100) / 100
+    expect(betweenStopAndLimit).toBeGreaterThan(stopLimitPrice)
+    expect(betweenStopAndLimit).toBeLessThan(stopPrice)
+    const nonGap = await runCase({
+      quoteMarket: makeQuoteMarket(betweenStopAndLimit, stopPrice + 0.5, 200, 100),
+      refreshedRecon: postGapRecon,
+    })
+    expect(nonGap.refreshes).toBe(0)
+    expect(nonGap.canceledIds).toEqual([])
+    expect(nonGap.outcome).toMatchObject({ _tag: 'Wait', waitReason: 'JEV_POSITION_HELD' })
+  })
 })

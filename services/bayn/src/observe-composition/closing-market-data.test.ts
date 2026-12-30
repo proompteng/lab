@@ -2849,5 +2849,207 @@ describe('closing market-data fallback boundaries', () => {
     expect(failure).toBeInstanceOf(ExecutionCloseAwaitingMarketData)
     expect(failure.message).toBe(marketFailure.message)
   })
+
+  test.each([
+    ['long-initial', false, false],
+    ['short-initial', true, false],
+    ['long-replan-after-deadline', false, true],
+    ['short-replan-after-deadline', true, true],
+    ['long-expired-initial', false, false],
+    ['long-tampered', false, false],
+    ['long-open-protection', false, false],
+    ['long-inexact', false, false],
+  ] as const)('verified ProtectiveStop reconciled-position fallback: %s', async (label, short, isReplan) => {
+    const request = await fixture()
+    if (short) {
+      const document = structuredClone(
+        await (shortEntry ??= Effect.runPromise(makePersistenceDocumentFixture(accountId, 1, true))),
+      )
+      request.entryDocument = document
+      request.cycle = {
+        ...request.cycle,
+        bindings: { snapshotId: document.bindings.snapshotId, decisionHash: document.contentHash },
+      }
+    }
+    const entry = request.entryDocument.strategyDecision
+    if (entry?.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('Expected a Jev entry')
+    const portfolio = structuredClone(managed)
+    if (portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected a managed portfolio')
+    const plan = entry.exitPolicy.plans['AAPL']
+    const fill = portfolio.entryFills[0]
+    if (plan === undefined || fill === undefined) throw new Error('Expected an entry-bound plan and fill')
+    const quantityAtoms = plan.maximumQuantityAtoms
+    const entryPriceMicros =
+      plan.levels.schemaVersion === 'bayn.jev-short-strategy-exit-plan.v1'
+        ? plan.levels.minimumEntryPriceMicros
+        : plan.levels.maximumEntryPriceMicros
+    const priceAtoms = String(BigInt(entryPriceMicros) * 1000n)
+    const signedQuantity = short ? -BigInt(quantityAtoms) : BigInt(quantityAtoms)
+    const costBasisMicros = String((signedQuantity * BigInt(priceAtoms)) / 1_000_000_000_000n)
+    const stopPriceMicros = BigInt(plan.levels.stopPriceMicros)
+    const stopLimitMicros = BigInt(plan.levels.stopLimitPriceMicros)
+    const markMicros = short ? stopLimitMicros + 500_000n : stopLimitMicros - 500_000n
+    const markValueMicros = String((signedQuantity * markMicros) / 1_000_000_000n)
+    const observedAt = new Date(Date.parse(at) + 60_000).toISOString()
+    const buildAt =
+      isReplan || label === 'long-expired-initial'
+        ? new Date(Date.parse(observedAt) + native.protocol.maximumQuoteAgeMs + 1_000).toISOString()
+        : observedAt
+
+    const makeFacts = (ts: string, opts?: { readonly openProtection?: boolean; readonly inexact?: boolean }) => {
+      const baseFacts = factsAt(ts, true)
+      const state = {
+        ...baseFacts.brokerState,
+        account: {
+          ...baseFacts.brokerState.account,
+          ...(short
+            ? { cashMicros: String(BigInt(baseFacts.brokerState.account.equityMicros) - BigInt(costBasisMicros)) }
+            : {}),
+        },
+        orders: baseFacts.brokerState.orders.map((order) => ({
+          ...order,
+          side: short ? OrderSide.Sell : OrderSide.Buy,
+          status: opts?.openProtection ? OrderStatus.New : order.status,
+          quantityAtoms: String(BigInt(quantityAtoms) + 1n),
+          filledQuantityAtoms: opts?.openProtection ? '0' : quantityAtoms,
+        })),
+        positions: baseFacts.brokerState.positions.map((position) => ({
+          ...position,
+          quantityAtoms: String(signedQuantity),
+          averageEntryPriceMicros: entryPriceMicros,
+          marketPriceMicros: markMicros.toString(),
+          marketValueMicros: markValueMicros,
+          unrealizedPnlMicros: String(BigInt(markValueMicros) - BigInt(costBasisMicros)),
+          costBasisMicros,
+        })),
+      }
+      const next = withBrokerCut(baseFacts, state)
+      if (!opts?.inexact) return next
+      const inexactRec = { ...next.brokerState.reconciliation, status: ReconciliationStatus.Discrepancy }
+      return {
+        ...next,
+        brokerState: { ...next.brokerState, reconciliation: inexactRec },
+        report: { ...next.report, reconciliation: inexactRec },
+      }
+    }
+
+    const triggerFacts = makeFacts(observedAt)
+    const query = Result.getOrThrow(
+      jevPricingQuery(
+        request.cycle,
+        native.protocol,
+        native.query.calendar,
+        observedAt,
+        ['AAPL'],
+        IntradaySnapshotPurpose.Liquidation,
+      ),
+    )
+    const raw = makeIntradayMomentumTestSnapshot(native.protocol, { ...query, archiveWatermarks: [] }, { AAPL: 0.02 })
+    const stopPx = Number(stopPriceMicros) / 1_000_000
+    const triggerSnapshot = streamingFixtureFromRaw(
+      {
+        ...raw,
+        quotes: raw.quotes.map((quote) =>
+          quote.symbol === 'AAPL'
+            ? {
+                ...quote,
+                bidPrice: short ? stopPx - 0.5 : stopPx - 1.5,
+                askPrice: short ? stopPx + 1.5 : stopPx + 0.5,
+                bidSize: 100,
+                askSize: 100,
+              }
+            : quote,
+        ),
+      },
+      query,
+    ).snapshot
+    const exitTarget = Result.getOrThrow(
+      decideJevExit({
+        cycleId: request.cycle.identity.cycleId,
+        sessionDate: request.cycle.identity.executionSessionDate,
+        protocol: native.protocol,
+        portfolio: {
+          ...portfolio,
+          entryDecisionHash: request.entryDocument.contentHash,
+          exitPolicy: entry.exitPolicy,
+          entryFills: [
+            { ...fill, side: short ? OrderSide.Sell : OrderSide.Buy, quantityAtoms, priceAtoms, occurredAt: at },
+          ],
+          brokerState: triggerFacts.brokerState,
+        },
+        observedAt,
+        trigger: {
+          reason: JevExitReason.ProtectiveStop,
+          manifest: triggerSnapshot.manifest,
+          rows: Result.getOrThrow(persistIntradayRecordRows(triggerSnapshot)),
+        },
+      }),
+    )
+    if (label === 'long-tampered') {
+      Object.assign(exitTarget.evidence.portfolio.brokerState.account, { accountId: 'foreign-account' })
+    }
+
+    const currentFacts = makeFacts(buildAt, {
+      openProtection: label === 'long-open-protection',
+      inexact: label === 'long-inexact',
+    })
+    let reads = 0
+    const wideStubMarket = marketWith((q) =>
+      Effect.sync(() => {
+        const r = makeIntradayMomentumTestSnapshot(native.protocol, { ...q, archiveWatermarks: [] }, { AAPL: 0.02 })
+        return streamingFixtureFromRaw(
+          {
+            ...r,
+            quotes: r.quotes.map((quote) =>
+              quote.symbol === 'AAPL'
+                ? {
+                    ...quote,
+                    bidPrice: Number(markMicros) / 1_000_000 - 2.0,
+                    askPrice: Number(markMicros) / 1_000_000 + 2.0,
+                    bidSize: 100,
+                    askSize: 100,
+                  }
+                : quote,
+            ),
+          },
+          q,
+        ).snapshot
+      }),
+    )
+    const outcome = await runWithConstruction(
+      atTestTime(Date.parse(buildAt), () =>
+        prepareClosingExecutionCycleDecision({
+          ...request,
+          exitTarget,
+          ...(isReplan ? { replanGenerationHash: 'f'.repeat(64) } : {}),
+          input: { ...request.input, intradayMarketData: wideStubMarket },
+          reconcile: Effect.sync(() => {
+            reads += 1
+            return currentFacts
+          }),
+        }),
+      ).pipe(Effect.exit, Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    )
+
+    const shouldSucceed =
+      label === 'long-initial' ||
+      label === 'short-initial' ||
+      label === 'long-replan-after-deadline' ||
+      label === 'short-replan-after-deadline'
+    if (shouldSucceed) {
+      if (Exit.isFailure(outcome)) throw outcome.cause
+      expect(reads).toBe(2)
+      expect(outcome.value.document.targetPlan.status).toBe(TargetPlanStatus.Planned)
+      expect(outcome.value.document.bindings.executionMarketData?.schemaVersion).toBe(
+        'bayn.reconciled-position-liquidation-binding.v1',
+      )
+      expect(outcome.value.document.targetPlan.intentTargets[0]?.side).toBe(short ? OrderSide.Buy : OrderSide.Sell)
+      expect(outcome.value.document.targetPlan.intentTargets[0]?.quantityAtoms).toBe(quantityAtoms)
+    } else {
+      expect(Exit.isFailure(outcome) || outcome.value.document.targetPlan.status !== TargetPlanStatus.Planned).toBe(
+        true,
+      )
+    }
+  })
 })
 import { longEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
