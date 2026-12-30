@@ -54,10 +54,9 @@ import {
 import { JevResolutionStatus, makeJevResolution, type JevResolution } from './resolution'
 import { classifyVolumeRatioValue } from './xenon-observed-market'
 
-export const JEV_EXIT_ADVICE_CHECKPOINT_MINUTES = Object.freeze([
-  5, 10, 15, 20, 25, 30, 40, 50, 65, 80, 100, 120,
-] as const)
-export const JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION = JEV_EXIT_ADVICE_CHECKPOINT_MINUTES.length
+export const JEV_EXIT_ADVICE_MIN_ELAPSED_MINUTES = 5
+export const JEV_EXIT_ADVICE_COOLDOWN_SCHEDULE_MINUTES = Object.freeze([5, 10, 15] as const)
+export const JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION = 12
 export const JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS = 120_000
 export const JEV_EXIT_ADVICE_MAX_SPREAD_BPS = 35
 export const JEV_EXIT_ADVICE_MIN_POST_FILL_BARS = 3
@@ -94,17 +93,21 @@ export const jevExitAdvicePolicy = Object.freeze({
   schemaVersion: 'bayn.jev-exit-advice-policy.v1' as const,
   model: jevModel,
   stateSchemaVersion: JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION,
-  checkpointMinutes: JEV_EXIT_ADVICE_CHECKPOINT_MINUTES,
+  minElapsedMinutes: JEV_EXIT_ADVICE_MIN_ELAPSED_MINUTES,
+  cooldownScheduleMinutes: JEV_EXIT_ADVICE_COOLDOWN_SCHEDULE_MINUTES,
   maxEvaluationsPerPosition: JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION,
   minRemainingHoldMs: JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS,
   maxSpreadBps: JEV_EXIT_ADVICE_MAX_SPREAD_BPS,
   minPostFillBars: JEV_EXIT_ADVICE_MIN_POST_FILL_BARS,
   evidenceIdentifiableAtLeastMicros: 700_000n,
+  sustainedWinnerPeakMinNetBps: 30,
   failedThesisZoneMaxNetBps: -10,
   failedThesisZoneStallMinutes: 15,
   failedThesisZoneStallMaxNetBps: 0,
-  winnerZoneMinNetBps: 15,
+  winnerZoneMinNetBps: 6,
   winnerZoneMinGivebackBps: 15,
+  winnerZoneMinBarGivebackBps: 10,
+  winnerZoneMinGivebackShare: 0.35,
   failedThesisMaxThesisIntactMicros: 300_000n,
   failedThesisMaxContinuationMicros: 350_000n,
   failedThesisMinAdverseConfirmedMicros: 700_000n,
@@ -117,8 +120,10 @@ export const jevExitAdvicePolicy = Object.freeze({
   failedThesisStallMaxParticipationMicros: 350_000n,
   protectWinnerMinPostFillBars: 5,
   protectWinnerMinMinutes: 10,
-  protectWinnerMinNetBps: 15,
+  protectWinnerMinNetBps: 6,
   protectWinnerMinGivebackBps: 15,
+  protectWinnerMinBarGivebackBps: 10,
+  protectWinnerMinGivebackShare: 0.35,
   protectWinnerMaxOrderlyPullbackProbMicros: 250_000n,
   protectWinnerMaxFavorableProbMicros: 200_000n,
   protectWinnerMaxContinuationMicros: 300_000n,
@@ -162,9 +167,19 @@ export const JevExitAdviceFactsSchema = Schema.Struct({
   grossUnrealizedBps: Schema.Finite,
   netUnrealizedBps: Schema.Finite,
   peakFavorableExcursionBps: Schema.NullOr(Schema.Finite),
+  sustainedPeakFavorableExcursionBps: Schema.NullOr(Schema.Finite),
   givebackFromPeakBps: Schema.NullOr(Schema.Finite),
+  barConfirmedGivebackBps: Schema.NullOr(Schema.Finite),
+  givebackShareOfPeak: Schema.NullOr(Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 }))),
   maxAdverseExcursionBps: Schema.NullOr(Schema.Finite),
   reachedSustainedWinner30bp: Schema.Boolean,
+  postPeakMomentum: Schema.Literals([
+    'HOLDING_PEAK',
+    'SHALLOW_PAUSE',
+    'MULTI_BAR_REVERSAL',
+    'SHARP_UNWIND',
+    'UNAVAILABLE',
+  ]),
   elapsedHoldMinutes: NonNegativeFiniteSchema,
   remainingHoldMinutes: NonNegativeFiniteSchema,
   holdProgressFraction: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 })),
@@ -469,18 +484,22 @@ const policyHashResult = canonicalHashV1Result({
   schemaVersion: jevExitAdvicePolicy.schemaVersion,
   model: jevExitAdvicePolicy.model,
   stateSchemaVersion: jevExitAdvicePolicy.stateSchemaVersion,
-  checkpointMinutes: [...jevExitAdvicePolicy.checkpointMinutes],
+  minElapsedMinutes: jevExitAdvicePolicy.minElapsedMinutes,
+  cooldownScheduleMinutes: [...jevExitAdvicePolicy.cooldownScheduleMinutes],
   maxEvaluationsPerPosition: jevExitAdvicePolicy.maxEvaluationsPerPosition,
   minRemainingHoldMs: jevExitAdvicePolicy.minRemainingHoldMs,
   maxSpreadBps: jevExitAdvicePolicy.maxSpreadBps,
   minPostFillBars: jevExitAdvicePolicy.minPostFillBars,
   thresholds: {
     evidenceIdentifiableAtLeastMicros: jevExitAdvicePolicy.evidenceIdentifiableAtLeastMicros.toString(),
+    sustainedWinnerPeakMinNetBps: jevExitAdvicePolicy.sustainedWinnerPeakMinNetBps,
     failedThesisZoneMaxNetBps: jevExitAdvicePolicy.failedThesisZoneMaxNetBps,
     failedThesisZoneStallMinutes: jevExitAdvicePolicy.failedThesisZoneStallMinutes,
     failedThesisZoneStallMaxNetBps: jevExitAdvicePolicy.failedThesisZoneStallMaxNetBps,
     winnerZoneMinNetBps: jevExitAdvicePolicy.winnerZoneMinNetBps,
     winnerZoneMinGivebackBps: jevExitAdvicePolicy.winnerZoneMinGivebackBps,
+    winnerZoneMinBarGivebackBps: jevExitAdvicePolicy.winnerZoneMinBarGivebackBps,
+    winnerZoneMinGivebackShare: jevExitAdvicePolicy.winnerZoneMinGivebackShare,
     failedThesisMaxThesisIntactMicros: jevExitAdvicePolicy.failedThesisMaxThesisIntactMicros.toString(),
     failedThesisMaxContinuationMicros: jevExitAdvicePolicy.failedThesisMaxContinuationMicros.toString(),
     failedThesisMinAdverseConfirmedMicros: jevExitAdvicePolicy.failedThesisMinAdverseConfirmedMicros.toString(),
@@ -497,6 +516,8 @@ const policyHashResult = canonicalHashV1Result({
     protectWinnerMinMinutes: jevExitAdvicePolicy.protectWinnerMinMinutes,
     protectWinnerMinNetBps: jevExitAdvicePolicy.protectWinnerMinNetBps,
     protectWinnerMinGivebackBps: jevExitAdvicePolicy.protectWinnerMinGivebackBps,
+    protectWinnerMinBarGivebackBps: jevExitAdvicePolicy.protectWinnerMinBarGivebackBps,
+    protectWinnerMinGivebackShare: jevExitAdvicePolicy.protectWinnerMinGivebackShare,
     protectWinnerMaxOrderlyPullbackProbMicros: jevExitAdvicePolicy.protectWinnerMaxOrderlyPullbackProbMicros.toString(),
     protectWinnerMaxFavorableProbMicros: jevExitAdvicePolicy.protectWinnerMaxFavorableProbMicros.toString(),
     protectWinnerMaxContinuationMicros: jevExitAdvicePolicy.protectWinnerMaxContinuationMicros.toString(),
@@ -518,7 +539,26 @@ if (Result.isFailure(policyHashResult)) {
 }
 export const jevExitAdvicePolicyHash: string = policyHashResult.success
 
-/** Resolve the latest discrete post-fill checkpoint minute slot that has completed as of `observedAt`. */
+export const jevExitAdviceCooldownMinutes = (evaluationCount: number): number => {
+  if (evaluationCount <= 0) return 0
+  if (evaluationCount < 4) return JEV_EXIT_ADVICE_COOLDOWN_SCHEDULE_MINUTES[0]
+  if (evaluationCount < 8) return JEV_EXIT_ADVICE_COOLDOWN_SCHEDULE_MINUTES[1]
+  return JEV_EXIT_ADVICE_COOLDOWN_SCHEDULE_MINUTES[2]
+}
+
+export const isJevExitAdviceCooldownElapsed = (
+  history: JevExitAdvicePositionHistory,
+  checkpointMinuteEndAt: string,
+): boolean => {
+  if (history.evaluationCount >= JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION) return false
+  if (history.latestCheckpointMinuteEndAt === null) return true
+  const candidateMs = parseUtcMillis(checkpointMinuteEndAt)
+  const latestMs = parseUtcMillis(history.latestCheckpointMinuteEndAt)
+  if (candidateMs === undefined || latestMs === undefined) return false
+  return candidateMs >= latestMs + jevExitAdviceCooldownMinutes(history.evaluationCount) * 60_000
+}
+
+/** Resolve the latest completed post-fill minute slot eligible for Jev exit advice evaluation. */
 export const resolveJevExitAdviceCheckpointSlot = (
   firstFillAt: string,
   observedAt: string,
@@ -527,16 +567,13 @@ export const resolveJevExitAdviceCheckpointSlot = (
   const observedMs = parseUtcMillis(observedAt)
   if (fillMs === undefined || observedMs === undefined || observedMs <= fillMs) return null
   const minuteEndMs = Math.floor(observedMs / 60_000) * 60_000
-  if (minuteEndMs <= fillMs) return null
-  const elapsedCompletedMinutes = (minuteEndMs - fillMs) / 60_000
-  let matched: number | null = null
-  for (const slot of JEV_EXIT_ADVICE_CHECKPOINT_MINUTES) {
-    if (elapsedCompletedMinutes >= slot) matched = slot
-  }
-  if (matched === null) return null
+  const firstFullMinuteStartMs = Math.ceil(fillMs / 60_000) * 60_000
+  if (minuteEndMs <= firstFullMinuteStartMs) return null
+  const checkpointMinute = Math.floor((minuteEndMs - firstFullMinuteStartMs) / 60_000)
+  if (checkpointMinute < JEV_EXIT_ADVICE_MIN_ELAPSED_MINUTES) return null
   return {
-    checkpointMinute: matched,
-    checkpointMinuteEndAt: utcInstantFromEpochMillis((Math.ceil(fillMs / 60_000) + matched) * 60_000),
+    checkpointMinute,
+    checkpointMinuteEndAt: utcInstantFromEpochMillis(minuteEndMs),
   }
 }
 
@@ -553,13 +590,19 @@ const classifyActionableZone = (input: {
   readonly netUnrealizedBps: number
   readonly elapsedHoldMinutes: number
   readonly givebackFromPeakBps: number | null
+  readonly barConfirmedGivebackBps: number | null
+  readonly givebackShareOfPeak: number | null
 }): JevExitAdviceFacts['actionableZone'] => {
   if (isFailedTradeMark(input)) return 'FAILED_TRADE'
   if (
     input.reachedSustainedWinner30bp &&
     input.netUnrealizedBps >= jevExitAdvicePolicy.winnerZoneMinNetBps &&
     input.givebackFromPeakBps !== null &&
-    input.givebackFromPeakBps >= jevExitAdvicePolicy.winnerZoneMinGivebackBps
+    input.givebackFromPeakBps >= jevExitAdvicePolicy.winnerZoneMinGivebackBps &&
+    input.barConfirmedGivebackBps !== null &&
+    input.barConfirmedGivebackBps >= jevExitAdvicePolicy.winnerZoneMinBarGivebackBps &&
+    input.givebackShareOfPeak !== null &&
+    input.givebackShareOfPeak >= jevExitAdvicePolicy.winnerZoneMinGivebackShare
   ) {
     return 'SUSTAINED_WINNER'
   }
@@ -591,14 +634,30 @@ export const exitAdviceStillApplies = (facts: JevExitAdviceFacts, quote: Intrada
   const gross = roundBps(
     computeDirectionalReturnBps(Number(facts.fillBasisPriceMicros) / 1_000_000, executable, facts.positionSide),
   )
-  return (
-    classifyActionableZone({
-      ...facts,
-      netUnrealizedBps: roundBps(gross - facts.estimatedRoundTripFeeBps),
-      givebackFromPeakBps:
-        facts.peakFavorableExcursionBps === null ? null : roundBps(facts.peakFavorableExcursionBps - gross),
-    }) === facts.actionableZone
-  )
+  const netUnrealizedBps = roundBps(gross - facts.estimatedRoundTripFeeBps)
+  const effectivePeak = facts.sustainedPeakFavorableExcursionBps ?? facts.peakFavorableExcursionBps
+  const givebackFromPeakBps = effectivePeak === null ? null : roundBps(Math.max(0, effectivePeak - netUnrealizedBps))
+  const givebackShareOfPeak =
+    effectivePeak !== null && effectivePeak > 0 && givebackFromPeakBps !== null
+      ? Math.min(1, Math.round((givebackFromPeakBps / effectivePeak) * 10_000) / 10_000)
+      : null
+  const zone = classifyActionableZone({
+    ...facts,
+    netUnrealizedBps,
+    givebackFromPeakBps,
+    givebackShareOfPeak,
+  })
+  if (zone !== facts.actionableZone) return false
+  const refreshedThinOrWide = spread > 20 || depth * Number(quantityScale) < Math.abs(Number(facts.quantityAtoms))
+  if (
+    refreshedThinOrWide &&
+    zone === 'SUSTAINED_WINNER' &&
+    (facts.barConfirmedGivebackBps === null ||
+      facts.barConfirmedGivebackBps < jevExitAdvicePolicy.protectWinnerMinGivebackBps)
+  ) {
+    return false
+  }
+  return true
 }
 
 const computeCausalVwapAtEnd = (bars: readonly IntradayBar[]): number | null => {
@@ -836,24 +895,62 @@ export const prepareJevExitAdviceQuote = (input: {
         .filter((bar) => bar.symbol === symbol)
         .toSorted((a, b) => compareIntradayInstants(a.eventAt, b.eventAt))
       const postFillBars = sessionSymbolBars.filter((bar) => Date.parse(bar.eventAt) >= firstFillMs)
-      const returns = postFillBars.map((bar) => computeDirectionalReturnBps(fillBasisPrice, bar.close, positionSide))
-      const peakFavorableExcursionBps = returns.length === 0 ? null : roundBps(Math.max(0, ...returns))
-      const maxAdverseExcursionBps = returns.length === 0 ? null : roundBps(Math.min(0, ...returns))
-      const reachedSustainedWinner30bp = returns.some((gain, index) => {
+      const barNetReturns = postFillBars.map((bar) =>
+        roundBps(computeDirectionalReturnBps(fillBasisPrice, bar.close, positionSide) - estimatedRoundTripFeeBps),
+      )
+      const peakFavorableExcursionBps = barNetReturns.length === 0 ? null : roundBps(Math.max(0, ...barNetReturns))
+      const maxAdverseExcursionBps = barNetReturns.length === 0 ? null : roundBps(Math.min(0, ...barNetReturns))
+      const consecutivePairMins: number[] = []
+      for (let index = 1; index < postFillBars.length; index++) {
         const previous = postFillBars[index - 1]
         const current = postFillBars[index]
-        return (
-          gain >= 30 &&
-          (returns[index - 1] ?? 0) >= 30 &&
+        if (
           previous !== undefined &&
           current !== undefined &&
           Date.parse(current.eventAt) - Date.parse(previous.eventAt) === 60_000
-        )
-      })
+        ) {
+          consecutivePairMins.push(Math.min(barNetReturns[index - 1]!, barNetReturns[index]!))
+        }
+      }
+      const sustainedPeakFavorableExcursionBps =
+        consecutivePairMins.length === 0 ? null : roundBps(Math.max(0, ...consecutivePairMins))
+      const reachedSustainedWinner30bp =
+        sustainedPeakFavorableExcursionBps !== null &&
+        sustainedPeakFavorableExcursionBps >= jevExitAdvicePolicy.sustainedWinnerPeakMinNetBps
+      const effectivePeakNetBps = sustainedPeakFavorableExcursionBps ?? peakFavorableExcursionBps
       const givebackFromPeakBps =
-        peakFavorableExcursionBps === null
+        effectivePeakNetBps === null ? null : roundBps(Math.max(0, effectivePeakNetBps - netUnrealizedBps))
+      const lastBarNetReturn = barNetReturns.at(-1)
+      const barConfirmedGivebackBps =
+        effectivePeakNetBps === null || lastBarNetReturn === undefined
           ? null
-          : roundBps(Math.max(0, peakFavorableExcursionBps - grossUnrealizedBps))
+          : roundBps(Math.max(0, effectivePeakNetBps - lastBarNetReturn))
+      const givebackShareOfPeak =
+        effectivePeakNetBps !== null && effectivePeakNetBps > 0 && givebackFromPeakBps !== null
+          ? Math.min(1, Math.round((givebackFromPeakBps / effectivePeakNetBps) * 10_000) / 10_000)
+          : null
+      let postPeakMomentum: JevExitAdviceFacts['postPeakMomentum'] = 'UNAVAILABLE'
+      if (barNetReturns.length >= 3 && effectivePeakNetBps !== null && effectivePeakNetBps >= 15) {
+        let peakIdx = 0
+        for (let i = 1; i < barNetReturns.length; i++) {
+          if (barNetReturns[i]! >= barNetReturns[peakIdx]!) peakIdx = i
+        }
+        const barsSincePeak = barNetReturns.length - 1 - peakIdx
+        let consecutiveAdverseBars = 0
+        for (let i = barNetReturns.length - 1; i >= 1; i--) {
+          if (barNetReturns[i]! < barNetReturns[i - 1]!) consecutiveAdverseBars += 1
+          else break
+        }
+        if (barConfirmedGivebackBps !== null && barConfirmedGivebackBps < 5) {
+          postPeakMomentum = 'HOLDING_PEAK'
+        } else if (barConfirmedGivebackBps !== null && barConfirmedGivebackBps >= 20 && consecutiveAdverseBars >= 2) {
+          postPeakMomentum = 'SHARP_UNWIND'
+        } else if (consecutiveAdverseBars >= 2 && barsSincePeak >= 2) {
+          postPeakMomentum = 'MULTI_BAR_REVERSAL'
+        } else {
+          postPeakMomentum = 'SHALLOW_PAUSE'
+        }
+      }
 
       const vwap = computeCausalVwapAtEnd(sessionSymbolBars)
       const vwapPosture: JevExitAdviceFacts['vwapPosture'] =
@@ -923,21 +1020,21 @@ export const prepareJevExitAdviceQuote = (input: {
         'setup' in exitPlan.levels.source && exitPlan.levels.source.setup === 'XENON_V2D'
           ? exitPlan.levels.source.tag
           : 'JEV_POSITION'
-      const lastCloseBps = returns.at(-1)
       const thinOrWide = depthCondition === 'THIN' || spreadCondition === 'WIDE'
       const zone = classifyActionableZone({
         reachedSustainedWinner30bp,
         netUnrealizedBps,
         elapsedHoldMinutes,
         givebackFromPeakBps,
+        barConfirmedGivebackBps,
+        givebackShareOfPeak,
       })
 
       const confirmedByBars =
         zone === 'FAILED_TRADE'
-          ? lastCloseBps !== undefined && lastCloseBps < 0 && (returns.at(-2) ?? 0) < 0
-          : lastCloseBps !== undefined &&
-            peakFavorableExcursionBps !== null &&
-            peakFavorableExcursionBps - lastCloseBps >= jevExitAdvicePolicy.protectWinnerMinGivebackBps
+          ? lastBarNetReturn !== undefined && lastBarNetReturn < 0 && (barNetReturns.at(-2) ?? 0) < 0
+          : barConfirmedGivebackBps !== null &&
+            barConfirmedGivebackBps >= jevExitAdvicePolicy.protectWinnerMinGivebackBps
       const actionableZone = thinOrWide && !confirmedByBars ? 'NEUTRAL' : zone
       return {
         schemaVersion: 'bayn.jev-exit-advice-facts.v1',
@@ -957,9 +1054,13 @@ export const prepareJevExitAdviceQuote = (input: {
         grossUnrealizedBps,
         netUnrealizedBps,
         peakFavorableExcursionBps,
+        sustainedPeakFavorableExcursionBps,
         givebackFromPeakBps,
+        barConfirmedGivebackBps,
+        givebackShareOfPeak,
         maxAdverseExcursionBps,
         reachedSustainedWinner30bp,
+        postPeakMomentum,
         elapsedHoldMinutes,
         remainingHoldMinutes,
         holdProgressFraction,
@@ -1006,6 +1107,22 @@ const bucketGiveback = (givebackBps: number | null): string => {
   if (givebackBps < 15) return 'SHALLOW_PULLBACK'
   if (givebackBps < 30) return 'MODERATE_GIVEBACK'
   return 'HEAVY_GIVEBACK'
+}
+
+const bucketPeakGain = (peakBps: number | null): string => {
+  if (peakBps === null || peakBps < 15) return 'NONE'
+  if (peakBps < 30) return 'MODEST_PEAK'
+  if (peakBps < 60) return 'SUSTAINED_PEAK'
+  if (peakBps < 100) return 'STRONG_PEAK'
+  return 'EXTENDED_PEAK'
+}
+
+const bucketGivebackShare = (share: number | null): string => {
+  if (share === null || share <= 0) return 'NONE'
+  if (share < 0.25) return 'MINOR_RETRACE'
+  if (share < 0.5) return 'MEANINGFUL_GIVEBACK'
+  if (share < 0.75) return 'MAJOR_GIVEBACK'
+  return 'NEAR_FULL_ERASURE'
 }
 
 const bucketHoldStage = (fraction: number): string => {
@@ -1067,13 +1184,16 @@ export const buildJevExitAdviceRequest = (
         sectorCluster: facts.sectorCluster,
         actionableZone: facts.actionableZone,
         pnlBucket: bucketNetPnl(facts.netUnrealizedBps),
+        peakGainBucket: bucketPeakGain(facts.sustainedPeakFavorableExcursionBps ?? facts.peakFavorableExcursionBps),
         reachedWinnerMilestone: facts.reachedSustainedWinner30bp,
         givebackBucket: bucketGiveback(facts.givebackFromPeakBps),
+        givebackShareBucket: bucketGivebackShare(facts.givebackShareOfPeak),
         holdStage: bucketHoldStage(facts.holdProgressFraction),
       },
       tape: {
         vwapPosture: facts.vwapPosture,
         recentMomentum: facts.recentBarMomentum,
+        postPeakMomentum: facts.postPeakMomentum,
         volumeParticipation: facts.recentVolumeParticipation,
         latestPrintAlignment: facts.latestPrintAlignment,
         spreadCondition: facts.spreadCondition,
@@ -1244,6 +1364,10 @@ export const evaluateJevExitAdviceResponse = (input: {
     facts.netUnrealizedBps >= jevExitAdvicePolicy.protectWinnerMinNetBps &&
     facts.givebackFromPeakBps !== null &&
     facts.givebackFromPeakBps >= jevExitAdvicePolicy.protectWinnerMinGivebackBps &&
+    facts.barConfirmedGivebackBps !== null &&
+    facts.barConfirmedGivebackBps >= jevExitAdvicePolicy.protectWinnerMinBarGivebackBps &&
+    facts.givebackShareOfPeak !== null &&
+    facts.givebackShareOfPeak >= jevExitAdvicePolicy.protectWinnerMinGivebackShare &&
     orderlyPullbackProbMicros <= jevExitAdvicePolicy.protectWinnerMaxOrderlyPullbackProbMicros &&
     favorableProbMicros <= jevExitAdvicePolicy.protectWinnerMaxFavorableProbMicros &&
     continuationLikelyMicros <= jevExitAdvicePolicy.protectWinnerMaxContinuationMicros
