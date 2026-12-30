@@ -176,7 +176,9 @@ export const matchesObservedXenonEvidence = (
     !isDeepStrictEqual(candidate.bars1m, bars) ||
     (signalMinute < 120 && !isDeepStrictEqual(context.visibleSessionVwap, computeCausalSessionVwap(bars))) ||
     !matchesPriceWindow(candidate, bars, endMs, signalMinute) ||
-    !isObservedWebullContext(webullContext, symbol, windowEndAt, observedAt)
+    !isObservedWebullContext(webullContext, symbol, windowEndAt, observedAt) ||
+    (signalMinute < 5 &&
+      (macro.long.regime !== 'BENCHMARK_UNAVAILABLE' || macro.short.regime !== 'BENCHMARK_UNAVAILABLE'))
   )
     return false
   const origin = bars.find((bar) => bar.minuteBeforeWindowEnd === signalMinute - originatingMinute + 1)
@@ -253,6 +255,7 @@ export const matchesObservedXenonEvidence = (
     iexLastBarAtMs,
     iexLastOpenMicros: open.success,
     iexLastCloseMicros: close.success,
+    iexLastVolume: last.volume,
     webullContext,
     macro,
   })
