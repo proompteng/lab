@@ -820,20 +820,24 @@ export interface InferenceExpensePlan {
   readonly transfers: readonly LedgerTransferRecord[]
 }
 
-export const inferenceExpensePosting = (
-  scope: string,
-  transferIdentity: string,
-  evidenceHash: string,
-  amount: bigint,
-): InferenceExpensePlan => {
+interface InferenceExpenseScopePosting {
+  readonly accounts: readonly [LedgerAccountRecord, LedgerAccountRecord]
+  readonly expenseId: bigint
+  readonly clearingId: bigint
+  readonly scopeUserData64: bigint
+}
+
+const inferenceExpenseScopePosting = (scope: string): InferenceExpenseScopePosting => {
+  const userData128 = stableU128(scope)
+  const userData64 = stableU64(scope)
   const account = (code: number): LedgerAccountRecord => ({
     id: stableU128(`${scope}:account:${code}`),
     debits_pending: 0n,
     debits_posted: 0n,
     credits_pending: 0n,
     credits_posted: 0n,
-    user_data_128: stableU128(scope),
-    user_data_64: stableU64(scope),
+    user_data_128: userData128,
+    user_data_64: userData64,
     user_data_32: inferenceExpenseSchemaVersion,
     reserved: 0,
     ledger: inferenceExpenseLedger,
@@ -845,26 +849,47 @@ export const inferenceExpensePosting = (
   const clearing = account(230)
   return {
     accounts: [expense, clearing],
-    transfers:
-      amount === 0n
-        ? []
-        : [
-            {
-              id: stableU128(transferIdentity),
-              debit_account_id: expense.id,
-              credit_account_id: clearing.id,
-              amount,
-              pending_id: 0n,
-              user_data_128: stableU128(evidenceHash),
-              user_data_64: stableU64(scope),
-              user_data_32: inferenceExpenseSchemaVersion,
-              timeout: 0,
-              ledger: inferenceExpenseLedger,
-              code: 1,
-              flags: 0,
-              timestamp: 0n,
-            },
-          ],
+    expenseId: expense.id,
+    clearingId: clearing.id,
+    scopeUserData64: userData64,
+  }
+}
+
+const inferenceExpenseTransferFromScope = (
+  scopePosting: InferenceExpenseScopePosting,
+  transferIdentity: string,
+  evidenceHash: string,
+  amount: bigint,
+): LedgerTransferRecord | undefined =>
+  amount === 0n
+    ? undefined
+    : {
+        id: stableU128(transferIdentity),
+        debit_account_id: scopePosting.expenseId,
+        credit_account_id: scopePosting.clearingId,
+        amount,
+        pending_id: 0n,
+        user_data_128: stableU128(evidenceHash),
+        user_data_64: scopePosting.scopeUserData64,
+        user_data_32: inferenceExpenseSchemaVersion,
+        timeout: 0,
+        ledger: inferenceExpenseLedger,
+        code: 1,
+        flags: 0,
+        timestamp: 0n,
+      }
+
+export const inferenceExpensePosting = (
+  scope: string,
+  transferIdentity: string,
+  evidenceHash: string,
+  amount: bigint,
+): InferenceExpensePlan => {
+  const scopePosting = inferenceExpenseScopePosting(scope)
+  const transfer = inferenceExpenseTransferFromScope(scopePosting, transferIdentity, evidenceHash, amount)
+  return {
+    accounts: [...scopePosting.accounts],
+    transfers: transfer === undefined ? [] : [transfer],
   }
 }
 
@@ -872,11 +897,13 @@ export const buildInferenceExpensePlan = (
   quotes: readonly InferenceExpenseQuote[],
 ): Result.Result<InferenceExpensePlan, InferenceCostError> =>
   Result.gen(function* () {
+    const decodeQuote = makeInferenceExpenseQuoteDecoder()
+    const scopePostings = new Map<string, InferenceExpenseScopePosting>()
     const accounts = new Map<bigint, LedgerAccountRecord>()
     const transfers = new Map<bigint, LedgerTransferRecord>()
     const pricedRequests = new Map<string, string>()
     for (const input of quotes) {
-      const quote = yield* decodeInferenceExpenseQuote(input)
+      const quote = yield* decodeQuote(input)
       const amount = quote.line.estimatedCostPicoUsd
       if (amount === null) continue
       const requestKey = `${quote.accountBindingHash}:${inferenceStageKey(quote.line)}`
@@ -887,8 +914,14 @@ export const buildInferenceExpensePlan = (
         )
       pricedRequests.set(requestKey, quote.quoteHash)
       const scope = inferenceExpenseScope(quote.accountBindingHash, quote.sessionDate)
-      const posting = inferenceExpensePosting(
-        scope,
+      let scopePosting = scopePostings.get(scope)
+      if (scopePosting === undefined) {
+        scopePosting = inferenceExpenseScopePosting(scope)
+        scopePostings.set(scope, scopePosting)
+        for (const account of scopePosting.accounts) accounts.set(account.id, account)
+      }
+      const transfer = inferenceExpenseTransferFromScope(
+        scopePosting,
         'stage' in quote.line && quote.line.stage === InferenceStage.Chart
           ? `bayn.inference-expense.transfer.v2:${quote.accountBindingHash}:${quote.line.requestId}:CHART`
           : 'stage' in quote.line && quote.line.stage === InferenceStage.BaseStart
@@ -897,8 +930,6 @@ export const buildInferenceExpensePlan = (
         quote.quoteHash,
         BigInt(amount),
       )
-      for (const account of posting.accounts) accounts.set(account.id, account)
-      const transfer = posting.transfers[0]
       if (transfer === undefined) continue
       const previous = transfers.get(transfer.id)
       if (previous !== undefined && !transferMetadataMatches(previous, transfer))
