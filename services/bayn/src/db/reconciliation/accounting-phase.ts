@@ -19,6 +19,7 @@ import {
   type Fill,
 } from '../../execution/contracts'
 import { MutationEventType } from '../../execution/mutations/model'
+import { projectSessionFills } from '../../jev/session-reentry-policy'
 import type { JournalService } from '../../ledger'
 import {
   AccountingReceiptRowSchema,
@@ -625,11 +626,7 @@ export const makeAccountingPhaseReader = (
           })
           const verified = yield* fromDecision('reconcile', verifyAccountingHistory(historyInputs))
           // Accounting hashes bind the millisecond fill. Only the decision projection uses the broker's full clock.
-          const reentryFills = Object.freeze(
-            baseRows.map(({ fill, sourceTimestamp, availableAt }) =>
-              Object.freeze({ ...fill, occurredAt: sourceTimestamp, availableAt }),
-            ),
-          )
+          const reentryFills = projectSessionFills(baseRows)
           if (allObservedMatched) {
             const fillsByFillId = new Map<string, Fill>()
             for (const row of baseRows) {
