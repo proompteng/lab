@@ -166,6 +166,23 @@ type MagnitudeStep = -3 | -2 | -1 | 0 | 1 | 2 | 3
 
 const TECHNICAL_KEYS = Object.keys(TechnicalMarketValuesSchema.fields) as (keyof TechnicalValues)[]
 
+const TECHNICAL_HORIZON_MINUTES: Readonly<Record<keyof TechnicalValues, number>> = {
+  ema12PriceMicros: 12,
+  ema26PriceMicros: 26,
+  macdPriceMicros: 34,
+  macdSignalPriceMicros: 34,
+  macdHistogramPriceMicros: 34,
+  rsi14Micros: 15,
+  bollingerMiddlePriceMicros: 20,
+  bollingerUpperPriceMicros: 20,
+  bollingerLowerPriceMicros: 20,
+  weightedClose5mPriceMicros: 5,
+  weightedCloseSessionPriceMicros: 1,
+  vwap5mPriceMicros: 5,
+  vwapSessionPriceMicros: 1,
+  realizedVolatility60ReturnsPpm: 61,
+}
+
 const STATUS_PRIORITY: Readonly<Record<NonReadyStatus, number>> = {
   UNAVAILABLE: 5,
   GAP: 4,
@@ -781,6 +798,82 @@ const verifiedTechnical = (input: ObservedMarketInput): TechnicalMarketFeature |
   return verified
 }
 
+const effectiveTechnicalValues = (
+  raw: TechnicalValues | undefined,
+  windowStartMs: number | undefined,
+  windowEndMs: number,
+  gap: boolean,
+): TechnicalValues | undefined => {
+  if (!gap || raw === undefined) return raw
+  const missing = { status: TechnicalReadiness.Gap, value: null } as const
+  const elapsedMinutes =
+    windowStartMs !== undefined &&
+    Number.isSafeInteger(windowStartMs) &&
+    Number.isSafeInteger(windowEndMs) &&
+    windowStartMs % 60_000 === 0 &&
+    windowEndMs % 60_000 === 0 &&
+    windowEndMs > windowStartMs
+      ? (windowEndMs - windowStartMs) / 60_000
+      : null
+  const gapIfElapsed = (scalar: Scalar, horizonMinutes: number): Scalar =>
+    elapsedMinutes !== null && elapsedMinutes >= horizonMinutes && scalar.status === TechnicalReadiness.Warming
+      ? missing
+      : scalar
+  // Rolling values with a complete tail can survive earlier gaps. Recursive and full-session values cannot.
+  // Also promote rolling WARMING emitted past horizon elapsed minutes on gapped sparse sessions to GAP.
+  return {
+    ...raw,
+    ema12PriceMicros: missing,
+    ema26PriceMicros: missing,
+    macdPriceMicros: missing,
+    macdSignalPriceMicros: missing,
+    macdHistogramPriceMicros: missing,
+    rsi14Micros: missing,
+    bollingerMiddlePriceMicros: gapIfElapsed(raw.bollingerMiddlePriceMicros, 20),
+    bollingerUpperPriceMicros: gapIfElapsed(raw.bollingerUpperPriceMicros, 20),
+    bollingerLowerPriceMicros: gapIfElapsed(raw.bollingerLowerPriceMicros, 20),
+    weightedClose5mPriceMicros: gapIfElapsed(raw.weightedClose5mPriceMicros, 5),
+    weightedCloseSessionPriceMicros: missing,
+    vwap5mPriceMicros: gapIfElapsed(raw.vwap5mPriceMicros, 5),
+    vwapSessionPriceMicros: missing,
+    realizedVolatility60ReturnsPpm: gapIfElapsed(raw.realizedVolatility60ReturnsPpm, 61),
+  }
+}
+
+/** Count validated ready vs elapsed-horizon technical indicators strictly after provenance and clock verification. */
+export const computeObservedTechnicalCompleteness = (
+  input: Omit<ObservedMarketInput, 'side' | 'quote' | 'barContext'>,
+): { readonly readyCount: number; readonly expectedCount: number } | null => {
+  const technical = verifiedTechnical(input)
+  if (technical === undefined) return null
+  const windowStartMs = input.windowStartMs ?? technical.material.windowStartMs
+  if (
+    !Number.isSafeInteger(windowStartMs) ||
+    !Number.isSafeInteger(input.windowEndMs) ||
+    windowStartMs % 60_000 !== 0 ||
+    input.windowEndMs % 60_000 !== 0 ||
+    input.windowEndMs <= windowStartMs
+  ) {
+    return null
+  }
+  const elapsedMinutes = (input.windowEndMs - windowStartMs) / 60_000
+  if (!Number.isInteger(elapsedMinutes) || elapsedMinutes <= 0) return null
+  const gap =
+    input.hasMinuteGaps ||
+    technical.material.inputs.length * 60_000 !== input.windowEndMs - technical.material.windowStartMs
+  const values = effectiveTechnicalValues(technical.material.values, windowStartMs, input.windowEndMs, gap)
+  if (values === undefined) return null
+  let expectedCount = 0
+  let readyCount = 0
+  for (const key of TECHNICAL_KEYS) {
+    if (TECHNICAL_HORIZON_MINUTES[key] <= elapsedMinutes) {
+      expectedCount += 1
+      if (readScalar(values[key]).ok) readyCount += 1
+    }
+  }
+  return { readyCount, expectedCount }
+}
+
 /** Encode comparisons only after verifying the feature, observation clock and source bars. */
 export const observedMarketForCandidate = (input: ObservedMarketInput): ObservedMarket => {
   const { windowEndMs } = input
@@ -829,42 +922,7 @@ const classifyObservedMarket = (
   gap: boolean,
 ): ObservedMarket => {
   const { windowEndMs, observedAtMs, lastBarAtMs, lastCloseMicros, barContext } = input
-  const missing = { status: TechnicalReadiness.Gap, value: null } as const
-  const elapsedMinutes =
-    input.windowStartMs !== undefined &&
-    Number.isSafeInteger(input.windowStartMs) &&
-    Number.isSafeInteger(windowEndMs) &&
-    input.windowStartMs % 60_000 === 0 &&
-    windowEndMs % 60_000 === 0 &&
-    windowEndMs > input.windowStartMs
-      ? (windowEndMs - input.windowStartMs) / 60_000
-      : null
-  const gapIfElapsed = (scalar: Scalar, horizonMinutes: number): Scalar =>
-    elapsedMinutes !== null && elapsedMinutes >= horizonMinutes && scalar.status === TechnicalReadiness.Warming
-      ? missing
-      : scalar
-  // Rolling values with a complete tail can survive earlier gaps. Recursive and full-session values cannot.
-  // Also promote rolling WARMING emitted past horizon elapsed minutes on gapped sparse sessions to GAP.
-  const values =
-    !gap || raw === undefined
-      ? raw
-      : {
-          ...raw,
-          ema12PriceMicros: missing,
-          ema26PriceMicros: missing,
-          macdPriceMicros: missing,
-          macdSignalPriceMicros: missing,
-          macdHistogramPriceMicros: missing,
-          rsi14Micros: missing,
-          bollingerMiddlePriceMicros: gapIfElapsed(raw.bollingerMiddlePriceMicros, 20),
-          bollingerUpperPriceMicros: gapIfElapsed(raw.bollingerUpperPriceMicros, 20),
-          bollingerLowerPriceMicros: gapIfElapsed(raw.bollingerLowerPriceMicros, 20),
-          weightedClose5mPriceMicros: gapIfElapsed(raw.weightedClose5mPriceMicros, 5),
-          weightedCloseSessionPriceMicros: missing,
-          vwap5mPriceMicros: gapIfElapsed(raw.vwap5mPriceMicros, 5),
-          vwapSessionPriceMicros: missing,
-          realizedVolatility60ReturnsPpm: gapIfElapsed(raw.realizedVolatility60ReturnsPpm, 61),
-        }
+  const values = effectiveTechnicalValues(raw, input.windowStartMs, windowEndMs, gap)
   const barIsCurrent =
     Number.isFinite(windowEndMs) &&
     Number.isFinite(observedAtMs) &&
