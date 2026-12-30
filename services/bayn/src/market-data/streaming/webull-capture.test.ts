@@ -235,15 +235,100 @@ test('the inclusive producer clock bound preserves successful native output and 
     expect(bars({ ...native, timestampMs: native.timestampMs + difference })).toEqual(expected)
 })
 
-test('MQTT messages stay ignored for bar context and collector gaps retain their scope', () => {
-  const mqtt = Result.getOrThrow(
-    decodeWebullCapture(
-      record('binary payload', {
-        source: { type: 'mqtt', sessionId: '8e8cfeb4-538f-42bd-b2bf-ed0000000002', topic: 'tick' },
-      }),
-    ),
-  )
-  expect(mqtt.kind).toBe(WebullCaptureKind.Ignored)
+const encodeVarint = (value: number | bigint): number[] => {
+  let remaining = BigInt(value)
+  const out: number[] = []
+  while (remaining >= 0x80n) {
+    out.push(Number((remaining & 0x7fn) | 0x80n))
+    remaining >>= 7n
+  }
+  out.push(Number(remaining))
+  return out
+}
+
+const pbBytesField = (fieldNumber: number, payload: Uint8Array): Buffer =>
+  Buffer.concat([
+    Buffer.from(encodeVarint((fieldNumber << 3) | 2)),
+    Buffer.from(encodeVarint(payload.byteLength)),
+    Buffer.from(payload),
+  ])
+
+const pbStringField = (fieldNumber: number, value: string): Buffer =>
+  pbBytesField(fieldNumber, Buffer.from(value, 'utf-8'))
+
+const encodeTickPayload = (input: {
+  readonly symbol: string
+  readonly instrumentId: string
+  readonly timestampMs: string
+  readonly session?: string
+  readonly tradeClock: string
+  readonly price: string
+  readonly volume: string
+  readonly side?: string
+}): Buffer => {
+  const basic = Buffer.concat([
+    pbStringField(1, input.symbol),
+    pbStringField(2, input.instrumentId),
+    pbStringField(3, input.timestampMs),
+    ...(input.session === undefined ? [] : [pbStringField(4, input.session)]),
+  ])
+  return Buffer.concat([
+    pbBytesField(1, basic),
+    pbStringField(2, input.tradeClock),
+    pbStringField(3, input.price),
+    pbStringField(4, input.volume),
+    ...(input.side === undefined ? [] : [pbStringField(5, input.side)]),
+  ])
+}
+
+const encodeQuotePayload = (input: {
+  readonly symbol: string
+  readonly instrumentId: string
+  readonly timestampMs: string
+  readonly session?: string
+  readonly asks: readonly (readonly [string, string])[]
+  readonly bids: readonly (readonly [string, string])[]
+}): Buffer => {
+  const basic = Buffer.concat([
+    pbStringField(1, input.symbol),
+    pbStringField(2, input.instrumentId),
+    pbStringField(3, input.timestampMs),
+    ...(input.session === undefined ? [] : [pbStringField(4, input.session)]),
+  ])
+  const encodeLevel = (fieldNumber: number, [price, size]: readonly [string, string]) =>
+    pbBytesField(fieldNumber, Buffer.concat([pbStringField(1, price), pbStringField(2, size)]))
+  return Buffer.concat([
+    pbBytesField(1, basic),
+    ...input.asks.map((level) => encodeLevel(2, level)),
+    ...input.bids.map((level) => encodeLevel(3, level)),
+  ])
+}
+
+const mqttRecord = (topic: 'tick' | 'quote' | 'notice', payload: Buffer, overrides: Record<string, unknown> = {}) => {
+  const native = {
+    topic: 'dorvud.webull.raw.v1',
+    partition: 0,
+    offset: '99',
+    timestampMs: Date.parse(receivedAt),
+    value: JSON.stringify({
+      version: 1,
+      provider: 'webull',
+      feed: 'nasdaq_basic',
+      captureId: '8e8cfeb4-538f-42bd-b2bf-ed0000000003',
+      receivedAt,
+      source: { type: 'mqtt', sessionId: '8e8cfeb4-538f-42bd-b2bf-ed0000000002', topic },
+      payloadBase64: payload.toString('base64'),
+      payloadSha256: createHash('sha256').update(payload).digest('hex'),
+      ...overrides,
+    }),
+  }
+  return native
+}
+
+test('MQTT notice stays ignored, invalid tick bytes fail closed, and collector gaps retain their scope', () => {
+  const notice = Result.getOrThrow(decodeWebullCapture(mqttRecord('notice', Buffer.from('{}'))))
+  expect(notice.kind).toBe(WebullCaptureKind.Ignored)
+  expect(Result.isFailure(decodeWebullCapture(mqttRecord('tick', Buffer.from('binary payload'))))).toBe(true)
   const gap = Result.getOrThrow(
     decodeWebullCapture(
       record(JSON.stringify({ channel: 'bars', symbols: ['AAPL'], reason: 'timeout' }), {
@@ -254,4 +339,149 @@ test('MQTT messages stay ignored for bar context and collector gaps retain their
   expect(gap.kind).toBe(WebullCaptureKind.Gap)
   if (gap.kind !== WebullCaptureKind.Gap) throw new Error('Expected a scoped gap')
   expect(gap.gap.symbols).toEqual(['AAPL'])
+  const mqttGap = Result.getOrThrow(
+    decodeWebullCapture(
+      record(
+        JSON.stringify({
+          channel: 'mqtt',
+          sessionId: '8e8cfeb4-538f-42bd-b2bf-ed0000000002',
+          reason: 'connection_closed',
+        }),
+        { source: { type: 'collector', operation: 'gap' } },
+      ),
+    ),
+  )
+  expect(mqttGap.kind).toBe(WebullCaptureKind.Gap)
+  if (mqttGap.kind !== WebullCaptureKind.Gap) throw new Error('Expected an MQTT gap')
+  expect(mqttGap.gap.sessionId).toBe('8e8cfeb4-538f-42bd-b2bf-ed0000000002')
+})
+
+test('decodes native Webull MQTT protobuf ticks matching WebullCaptureTest.kt without inferring date from Tick.time', () => {
+  const payload = encodeTickPayload({
+    symbol: 'TEST',
+    instrumentId: '123',
+    timestampMs: '1793610298520',
+    session: 'RTH',
+    tradeClock: '04:04:58',
+    price: '1.123456789123456789',
+    volume: '12',
+    side: 'B',
+  })
+  const decoded = Result.getOrThrow(decodeWebullCapture(mqttRecord('tick', payload)))
+  expect(decoded.kind).toBe(WebullCaptureKind.Tick)
+  if (decoded.kind !== WebullCaptureKind.Tick) throw new Error('Expected tick')
+  expect(decoded.sessionId).toBe('8e8cfeb4-538f-42bd-b2bf-ed0000000002')
+  expect(decoded.tick).toEqual({
+    symbol: 'TEST',
+    instrumentId: '123',
+    providerMessageAtMs: 1793610298520,
+    providerSession: 'RTH',
+    tradeClock: '04:04:58',
+    price: '1.123456789123456789',
+    volume: '12',
+    providerSide: 'B',
+  })
+  // Unknown non-length-delimited fields (varint=0, 64-bit=1, 32-bit=5) skip safely.
+  const withUnknownFields = Buffer.concat([
+    payload,
+    Buffer.from(encodeVarint((9 << 3) | 0)),
+    Buffer.from(encodeVarint(42)),
+    Buffer.from(encodeVarint((10 << 3) | 1)),
+    Buffer.alloc(8, 1),
+    Buffer.from(encodeVarint((11 << 3) | 5)),
+    Buffer.alloc(4, 2),
+  ])
+  const decodedWithUnknown = Result.getOrThrow(decodeWebullCapture(mqttRecord('tick', withUnknownFields)))
+  expect(decodedWithUnknown.kind).toBe(WebullCaptureKind.Tick)
+})
+
+test('decodes real WebullMqttTest.kt quote bytes (field 2=asks, field 3=bids) and selects best positive levels', () => {
+  const realBytes = Buffer.from(
+    'CisKBEFBUEwSD3Rlc3QtaW5zdHJ1bWVudBoNMTc5MzQwNDgwMDE2MSIDUlRIEiMKFDEuMTIzNDU2Nzg5MTIzNDU2Nzg5EgswLjAwMDAwMDAwMRoGCgEwEgEw',
+    'base64',
+  )
+  const decoded = Result.getOrThrow(decodeWebullCapture(mqttRecord('quote', realBytes)))
+  expect(decoded.kind).toBe(WebullCaptureKind.Quote)
+  if (decoded.kind !== WebullCaptureKind.Quote) throw new Error('Expected quote')
+  expect(decoded.quote).toEqual({
+    symbol: 'AAPL',
+    instrumentId: 'test-instrument',
+    providerMessageAtMs: 1793404800161,
+    providerSession: 'RTH',
+    bidPrice: null,
+    bidSize: null,
+    askPrice: '1.123456789123456789',
+    askSize: '0.000000001',
+  })
+
+  const twoSided = encodeQuotePayload({
+    symbol: 'MSFT',
+    instrumentId: 'inst-msft',
+    timestampMs: '1793404800500',
+    session: 'RTH',
+    asks: [
+      ['410.20', '200'],
+      ['410.10', '100'],
+      ['410.05', '0'],
+    ],
+    bids: [
+      ['409.90', '150'],
+      ['410.00', '300'],
+      ['0', '0'],
+    ],
+  })
+  const decodedTwoSided = Result.getOrThrow(decodeWebullCapture(mqttRecord('quote', twoSided)))
+  expect(decodedTwoSided.kind).toBe(WebullCaptureKind.Quote)
+  if (decodedTwoSided.kind !== WebullCaptureKind.Quote) throw new Error('Expected quote')
+  expect(decodedTwoSided.quote.askPrice).toBe('410.10')
+  expect(decodedTwoSided.quote.askSize).toBe('100')
+  expect(decodedTwoSided.quote.bidPrice).toBe('410.00')
+  expect(decodedTwoSided.quote.bidSize).toBe('300')
+})
+
+test('rejects malformed protobuf, non-13-digit Basic.timestamp, zero tick price, and MQTT producer clock drift', () => {
+  const validTick = encodeTickPayload({
+    symbol: 'AAPL',
+    instrumentId: '1',
+    timestampMs: '1793610298520',
+    tradeClock: '04:04:58',
+    price: '100.5',
+    volume: '10',
+  })
+  const invalidPayloads = [
+    Buffer.from([0x00]), // zero tag
+    Buffer.from([0x0b]), // deprecated group wire type 3
+    Buffer.from([0x08, 0x80]), // truncated varint
+    Buffer.from([0x0a, 0x05, 0x01, 0x02]), // truncated length-delimited field
+    encodeTickPayload({
+      symbol: 'AAPL',
+      instrumentId: '1',
+      timestampMs: '04:04:58',
+      tradeClock: '04:04:58',
+      price: '100',
+      volume: '1',
+    }),
+    encodeTickPayload({
+      symbol: 'AAPL',
+      instrumentId: '1',
+      timestampMs: '1793610298520',
+      tradeClock: '04:04:58',
+      price: '0',
+      volume: '1',
+    }),
+    encodeTickPayload({
+      symbol: 'AAPL',
+      instrumentId: '1',
+      timestampMs: '1793610298520',
+      tradeClock: ' ',
+      price: '100',
+      volume: '1',
+    }),
+  ]
+  for (const payload of invalidPayloads) {
+    expect(Result.isFailure(decodeWebullCapture(mqttRecord('tick', payload)))).toBe(true)
+  }
+  const base = mqttRecord('tick', validTick)
+  expect(Result.isFailure(decodeWebullCapture({ ...base, timestampMs: base.timestampMs + 5001 }))).toBe(true)
+  expect(Result.isFailure(decodeWebullCapture({ ...base, timestampMs: base.timestampMs - 5001 }))).toBe(true)
 })
