@@ -735,3 +735,487 @@ test('protects optional SPY, Webull coexistence, crypto exclusion, non-entry pur
   )
   expect(compactedSnapshot.manifest).toEqual(fullSnapshot.manifest)
 })
+
+test('rejects future transport timestampMs and double-skew windowEnd beyond availableAtMs', () => {
+  const futureTimestamp = makeRecord(
+    '0',
+    { symbol: 'AAPL', size: 'PT1M', windowEndMs: rangeEndMs },
+    { timestampMs: observedAtMs + 5_001 },
+  )
+  const rejectedFutureTs = incorporateMarketRecord(initial(), futureTimestamp, universe, observedAtMs)
+  expect(rejectedFutureTs.offsets.size).toBe(0)
+  expect(rejectedFutureTs.taSignals.symbols.size).toBe(0)
+  expect(rejectedFutureTs.taSignals.rejections.at(-1)?.reason).toBe('invalid-ta-signal-transport')
+
+  const overflowTimestamp = makeRecord(
+    '0',
+    { symbol: 'AAPL', size: 'PT1M', windowEndMs: rangeEndMs },
+    { timestampMs: 253402300800000 },
+  )
+  const rejectedOverflowTs = incorporateMarketRecord(initial(), overflowTimestamp, universe, observedAtMs)
+  expect(rejectedOverflowTs.offsets.size).toBe(0)
+  expect(rejectedOverflowTs.taSignals.rejections.at(-1)?.reason).toBe('invalid-ta-signal-transport')
+
+  // Double-skew: ingestTs is within +5s of availableAtMs and within 5s before windowEndMs,
+  // yet windowEndMs itself is +6s in the future relative to availableAtMs.
+  const doubleSkew = makeRecord('0', {
+    symbol: 'AAPL',
+    size: 'PT1M',
+    windowEndMs: rangeEndMs,
+    ingestTs: new Date(rangeEndMs - 2_000).toISOString(),
+  })
+  const rejectedDoubleSkew = incorporateMarketRecord(initial(), doubleSkew, universe, rangeEndMs - 6_000)
+  expect(rejectedDoubleSkew.taSignals.symbols.size).toBe(0)
+  expect(rejectedDoubleSkew.taSignals.rejections.at(-1)?.reason).toBe('window')
+
+  // Legitimate event-time PT1M timestampMs (60s earlier) and within-skew ingestTs (+200ms) remain accepted.
+  let clean = incorporateMarketRecord(
+    initial(),
+    makeRecord('0', {
+      symbol: 'AAPL',
+      size: 'PT1M',
+      windowEndMs: rangeEndMs,
+      ingestTs: new Date(rangeEndMs + 200).toISOString(),
+    }),
+    universe,
+    rangeEndMs,
+  )
+  expect(clean.taSignals.rejections).toHaveLength(0)
+  expect(
+    selectTaSignals(clean.taSignals, { ...fixture.query, observedAt: new Date(rangeEndMs).toISOString() }, ['AAPL']),
+  ).toHaveLength(0)
+  expect(
+    selectTaSignals(clean.taSignals, { ...fixture.query, observedAt: new Date(rangeEndMs + 200).toISOString() }, [
+      'AAPL',
+    ]).map((entry) => entry.offset),
+  ).toEqual(['0'])
+})
+
+test('detects immutable conflicts across duplicate-byte, evicted, rejected, and unseen out-of-order offsets', () => {
+  // Duplicate-byte offset ('2' matches '0') later redelivered at '2' with conflicting bytes.
+  const orig = makeRecord('0', { symbol: 'AAPL', size: 'PT1M', windowEndMs: rangeEndMs, ema12: 101 })
+  let dupState = incorporateMarketRecord(initial(), orig, universe, rangeEndMs + 300)
+  dupState = incorporateMarketRecord(dupState, { ...orig, offset: '2' }, universe, rangeEndMs + 400)
+  const dupConflict = incorporateMarketRecord(
+    dupState,
+    makeRecord('2', { symbol: 'AAPL', size: 'PT1M', windowEndMs: rangeEndMs, ema12: 199 }),
+    universe,
+    rangeEndMs + 500,
+  )
+  expect(dupConflict.taSignals.rejections.at(-1)?.conflict).toBe(true)
+
+  // Offset '0' evicted after >4 PT1M windows ('0'..'4') later redelivered with conflicting bytes.
+  let evictedState = initial()
+  for (let i = 0; i <= taSignalMaximumRetainedPt1mWindows; i++) {
+    const windowEndMs = rangeEndMs - (taSignalMaximumRetainedPt1mWindows - i) * 60_000
+    evictedState = incorporateMarketRecord(
+      evictedState,
+      makeRecord(String(i), { symbol: 'AAPL', size: 'PT1M', windowEndMs, seq: BigInt(i + 1) }),
+      universe,
+      windowEndMs + 500,
+    )
+  }
+  const evictedConflict = incorporateMarketRecord(
+    evictedState,
+    makeRecord('0', {
+      symbol: 'AAPL',
+      size: 'PT1M',
+      windowEndMs: rangeEndMs - taSignalMaximumRetainedPt1mWindows * 60_000,
+      ema12: 299,
+    }),
+    universe,
+    rangeEndMs + 1_000,
+  )
+  expect(evictedConflict.taSignals.rejections.at(-1)?.conflict).toBe(true)
+
+  // Rejected source='rest' offset '0' followed by valid offset '1', then conflicting redelivery at '0'.
+  let rejectedState = incorporateMarketRecord(
+    initial(),
+    makeRecord('0', { symbol: 'AAPL', size: 'PT1S', windowEndMs: observedAtMs - 1_000, source: 'rest' }),
+    universe,
+    observedAtMs - 500,
+  )
+  rejectedState = incorporateMarketRecord(
+    rejectedState,
+    makeRecord('1', { symbol: 'AAPL', size: 'PT1S', windowEndMs: observedAtMs - 1_000 }),
+    universe,
+    observedAtMs - 400,
+  )
+  const rejectedConflict = incorporateMarketRecord(
+    rejectedState,
+    makeRecord('0', { symbol: 'AAPL', size: 'PT1S', windowEndMs: observedAtMs - 1_000, ema12: 188 }),
+    universe,
+    observedAtMs - 300,
+  )
+  expect(rejectedConflict.taSignals.rejections.at(-1)?.conflict).toBe(true)
+
+  // Unseen out-of-order offset '1' injected between tracked offsets '0' and '2'.
+  let gapState = incorporateMarketRecord(
+    initial(),
+    makeRecord('0', { symbol: 'AAPL', size: 'PT1M', windowEndMs: rangeEndMs, ema12: 101 }),
+    universe,
+    rangeEndMs + 300,
+  )
+  gapState = incorporateMarketRecord(
+    gapState,
+    makeRecord('2', { symbol: 'AAPL', size: 'PT1M', windowEndMs: rangeEndMs, ema12: 102 }),
+    universe,
+    rangeEndMs + 400,
+  )
+  const gapConflict = incorporateMarketRecord(
+    gapState,
+    makeRecord('1', { symbol: 'AAPL', size: 'PT1M', windowEndMs: rangeEndMs, ema12: 103 }),
+    universe,
+    rangeEndMs + 500,
+  )
+  expect(gapConflict.taSignals.rejections.at(-1)?.conflict).toBe(true)
+})
+
+test('prevents retroactive conflict leakage and cross-partition opportunity loss under rejection churn', () => {
+  const baseAapl = makeRecord(
+    '0',
+    { symbol: 'AAPL', size: 'PT1M', windowEndMs: rangeEndMs, ema12: 101 },
+    { partition: 0 },
+  )
+  const baseAmzn = makeRecord(
+    '0',
+    { symbol: 'AMZN', size: 'PT1M', windowEndMs: rangeEndMs, ema12: 201 },
+    { partition: 1 },
+  )
+  let state = incorporateMarketRecord(initial(), baseAapl, universe, rangeEndMs + 500)
+  state = incorporateMarketRecord(state, baseAmzn, universe, rangeEndMs + 600)
+  state = incorporateMarketRecord(
+    state,
+    makeRecord('0', { symbol: 'AAPL', size: 'PT1M', windowEndMs: rangeEndMs, ema12: 199 }, { partition: 0 }),
+    universe,
+    rangeEndMs + 1_500,
+  )
+
+  // Churn 300 unrelated source=rest and ingest-skew rejections on partition 0.
+  for (let i = 1; i <= 300; i++) {
+    const rec =
+      i % 2 === 0
+        ? makeRecord(
+            String(i),
+            { symbol: 'AAPL', size: 'PT1S', windowEndMs: observedAtMs - 1_000, source: 'rest' },
+            { partition: 0 },
+          )
+        : makeRecord(
+            String(i),
+            {
+              symbol: 'AAPL',
+              size: 'PT1S',
+              windowEndMs: observedAtMs - 1_000,
+              ingestTs: new Date(rangeEndMs + 20_000 + i).toISOString(),
+            },
+            { partition: 0 },
+          )
+    state = incorporateMarketRecord(state, rec, universe, rangeEndMs + 2_000 + i)
+  }
+
+  // Before conflict arrival: both AAPL and AMZN remain selected (zero backward leakage).
+  expect(
+    selectTaSignals(state.taSignals, { ...fixture.query, observedAt: new Date(rangeEndMs + 1_499).toISOString() }, [
+      'AAPL',
+      'AMZN',
+    ]).map((entry) => entry.value.symbol),
+  ).toEqual(['AAPL', 'AMZN'])
+
+  // After conflict arrival: AAPL (partition 0) withheld, AMZN (partition 1) still selected.
+  expect(
+    selectTaSignals(state.taSignals, { ...fixture.query, observedAt: new Date(rangeEndMs + 2_500).toISOString() }, [
+      'AAPL',
+      'AMZN',
+    ]).map((entry) => entry.value.symbol),
+  ).toEqual(['AMZN'])
+
+  // Even 270 conflicts (>256) on partition 0 must not retroactively leak into cuts before the earliest conflict.
+  let overflowState = incorporateMarketRecord(initial(), baseAapl, universe, rangeEndMs + 500)
+  for (let i = 0; i < 270; i++) {
+    overflowState = incorporateMarketRecord(
+      overflowState,
+      makeRecord('0', { symbol: 'AAPL', size: 'PT1M', windowEndMs: rangeEndMs, ema12: 200 + i }, { partition: 0 }),
+      universe,
+      rangeEndMs + 1_500 + i,
+    )
+  }
+  expect(
+    selectTaSignals(
+      overflowState.taSignals,
+      { ...fixture.query, observedAt: new Date(rangeEndMs + 1_499).toISOString() },
+      ['AAPL'],
+    ).map((entry) => entry.value.symbol),
+  ).toEqual(['AAPL'])
+  expect(
+    selectTaSignals(
+      overflowState.taSignals,
+      { ...fixture.query, observedAt: new Date(rangeEndMs + 1_500).toISOString() },
+      ['AAPL'],
+    ),
+  ).toHaveLength(0)
+})
+
+test('withholds future corrected offsets and falls back to clean PT1S when newer window has skewed ingest', () => {
+  let corrected = incorporateMarketRecord(
+    initial(),
+    makeRecord('0', {
+      symbol: 'AAPL',
+      size: 'PT1M',
+      windowEndMs: rangeEndMs,
+      ingestTs: new Date(rangeEndMs + 200).toISOString(),
+      ema12: 101,
+    }),
+    universe,
+    rangeEndMs + 300,
+  )
+  corrected = incorporateMarketRecord(
+    corrected,
+    makeRecord('1', {
+      symbol: 'AAPL',
+      size: 'PT1M',
+      windowEndMs: rangeEndMs,
+      ingestTs: new Date(rangeEndMs + 250).toISOString(),
+      ema12: 109,
+    }),
+    universe,
+    rangeEndMs + 900,
+  )
+  expect(
+    selectTaSignals(corrected.taSignals, { ...fixture.query, observedAt: new Date(rangeEndMs + 500).toISOString() }, [
+      'AAPL',
+    ])[0]?.value.ema?.ema12,
+  ).toBe(101)
+  expect(
+    selectTaSignals(corrected.taSignals, { ...fixture.query, observedAt: new Date(rangeEndMs + 900).toISOString() }, [
+      'AAPL',
+    ])[0]?.value.ema?.ema12,
+  ).toBe(109)
+
+  // Clean -3s window followed by newer -1s window whose ingestTs is +500ms past observedAt.
+  let skewed = incorporateMarketRecord(
+    initial(),
+    makeRecord('0', {
+      symbol: 'AAPL',
+      size: 'PT1S',
+      windowEndMs: observedAtMs - 3_000,
+      ingestTs: new Date(observedAtMs - 2_800).toISOString(),
+    }),
+    universe,
+    observedAtMs - 2_500,
+  )
+  skewed = incorporateMarketRecord(
+    skewed,
+    makeRecord('1', {
+      symbol: 'AAPL',
+      size: 'PT1S',
+      windowEndMs: observedAtMs - 1_000,
+      ingestTs: new Date(observedAtMs + 500).toISOString(),
+    }),
+    universe,
+    observedAtMs,
+  )
+  expect(selectTaSignals(skewed.taSignals, fixture.query, ['AAPL']).map((entry) => entry.offset)).toEqual(['0'])
+  expect(
+    selectTaSignals(skewed.taSignals, { ...fixture.query, observedAt: new Date(observedAtMs + 500).toISOString() }, [
+      'AAPL',
+    ]).map((entry) => entry.offset),
+  ).toEqual(['1'])
+})
+
+test('does not substitute stale or previous-session data and keeps retained sparse offset protected', () => {
+  let sparse = incorporateMarketRecord(
+    initial(),
+    makeRecord('0', {
+      symbol: 'AMZN',
+      size: 'PT1M',
+      windowEndMs: Date.parse('2026-09-04T13:31:00.000Z'),
+    }),
+    universe,
+    Date.parse('2026-09-04T13:31:00.500Z'),
+  )
+  sparse = incorporateMarketRecord(
+    sparse,
+    makeRecord('1', {
+      symbol: 'AMZN',
+      size: 'PT1S',
+      windowEndMs: Date.parse('2026-09-04T13:31:05.000Z'),
+    }),
+    universe,
+    Date.parse('2026-09-04T13:31:05.500Z'),
+  )
+  sparse = incorporateMarketRecord(
+    sparse,
+    makeRecord('2', {
+      symbol: 'AMZN',
+      size: 'PT1M',
+      windowEndMs: Date.parse('2026-09-03T18:30:00.000Z'),
+    }),
+    universe,
+    Date.parse('2026-09-03T18:30:00.500Z'),
+  )
+  expect(selectTaSignals(sparse.taSignals, fixture.query, ['AMZN'])).toHaveLength(0)
+
+  // Dense AAPL churn of 300 offsets must not lose conflict protection on AMZN's still-retained offset '0'.
+  for (let i = 0; i < 300; i++) {
+    const windowEndMs = observedAtMs - (300 - i) * 1_000
+    sparse = incorporateMarketRecord(
+      sparse,
+      makeRecord(String(3 + i), { symbol: 'AAPL', size: 'PT1S', windowEndMs, seq: BigInt(10 + i) }),
+      universe,
+      windowEndMs + 500,
+    )
+  }
+  const conflictOnSparse = incorporateMarketRecord(
+    sparse,
+    makeRecord('0', {
+      symbol: 'AMZN',
+      size: 'PT1M',
+      windowEndMs: Date.parse('2026-09-04T13:31:00.000Z'),
+      ema12: 777,
+    }),
+    universe,
+    observedAtMs,
+  )
+  expect(conflictOnSparse.taSignals.rejections.at(-1)?.conflict).toBe(true)
+})
+
+test('replay binds restarted bootstrap startOffset, receipt clocks, partial symbols, and empty simulated cuts', () => {
+  const makeRestartedCut = (projection: ReturnType<typeof initial>, startOffset: string, endOffset: string) => {
+    const cut = makeCut(fixture.cut, projection, [{ topic: taSignalsTopic, partition: 0, endOffset }])
+    return {
+      ...cut,
+      bootstrap: {
+        ...cut.bootstrap,
+        partitions: cut.bootstrap.partitions.map((partition) =>
+          partition.topic === taSignalsTopic && partition.partition === 0
+            ? { ...partition, logStartOffset: '0', startOffset, endOffset }
+            : partition,
+        ),
+      },
+    }
+  }
+
+  let restartedProjection = incorporateMarketRecord(
+    fixture.cut.projection,
+    makeRecord('502', { symbol: 'AAPL', size: 'PT1M', windowEndMs: rangeEndMs }),
+    universe,
+    rangeEndMs + 300,
+  )
+  restartedProjection = incorporateMarketRecord(
+    restartedProjection,
+    makeRecord('503', { symbol: 'AMZN', size: 'PT1S', windowEndMs: observedAtMs - 1_000 }),
+    universe,
+    observedAtMs - 500,
+  )
+  const restartedSnapshot = Result.getOrThrow(
+    constructStreamingSnapshot(makeRestartedCut(restartedProjection, '500', '505'), fixture.query),
+  )
+  const restartedRows = Result.getOrThrow(persistIntradayRecordRows(restartedSnapshot))
+  expect(Result.getOrThrow(reproduceStreamingSnapshot(restartedSnapshot.manifest, restartedRows)).manifest).toEqual(
+    restartedSnapshot.manifest,
+  )
+  expect(Result.getOrThrow(reproduceStrategySnapshot(restartedSnapshot.manifest, restartedRows)).manifest).toEqual(
+    restartedSnapshot.manifest,
+  )
+
+  // Restarted empty cut round-trips cleanly.
+  const emptyRestartedProjection = {
+    ...fixture.cut.projection,
+    sources: new Map([[universe.universeId, universe]]),
+    taSignals: emptyTaSignalsProjection(taSignalsTopic),
+  }
+  const emptyRestartedSnapshot = Result.getOrThrow(
+    constructStreamingSnapshot(makeRestartedCut(emptyRestartedProjection, '500', '500'), fixture.query),
+  )
+  expect(emptyRestartedSnapshot.manifest.streaming.taSignals).toEqual({ topic: taSignalsTopic, records: [] })
+  const emptyRestartedRows = Result.getOrThrow(persistIntradayRecordRows(emptyRestartedSnapshot))
+  expect(
+    Result.getOrThrow(reproduceStreamingSnapshot(emptyRestartedSnapshot.manifest, emptyRestartedRows)).manifest,
+  ).toEqual(emptyRestartedSnapshot.manifest)
+
+  // Tampered pre-restart receipt (offset '499' < startOffset '500') must fail even with valid hashes.
+  const baseEvidence = restartedSnapshot.manifest.streaming.taSignals!
+  const preRestartTamper = recomputeHashes({
+    ...restartedSnapshot.manifest,
+    streaming: {
+      ...restartedSnapshot.manifest.streaming,
+      taSignals: {
+        ...baseEvidence,
+        records: [{ ...baseEvidence.records[0]!, offset: '499' }, baseEvidence.records[1]!],
+      },
+    },
+  })
+  expect(Result.isFailure(reproduceStreamingSnapshot(preRestartTamper, restartedRows))).toBe(true)
+
+  // Tampered receipt whose availableAtMs is >5s before windowEndMs (double-skew) must fail.
+  const doubleSkewTamper = recomputeHashes({
+    ...restartedSnapshot.manifest,
+    streaming: {
+      ...restartedSnapshot.manifest.streaming,
+      taSignals: {
+        ...baseEvidence,
+        records: [
+          {
+            ...baseEvidence.records[0]!,
+            availableAtMs: rangeEndMs - 6_000,
+            value: encodeTaSignalBase64({
+              symbol: 'AAPL',
+              size: 'PT1M',
+              windowEndMs: rangeEndMs,
+              ingestTs: new Date(rangeEndMs - 2_000).toISOString(),
+            }),
+          },
+          baseEvidence.records[1]!,
+        ],
+      },
+    },
+  })
+  expect(Result.isFailure(reproduceStreamingSnapshot(doubleSkewTamper, restartedRows))).toBe(true)
+
+  // Tampered premarket receipt must fail replay.
+  const premarketTamper = recomputeHashes({
+    ...restartedSnapshot.manifest,
+    streaming: {
+      ...restartedSnapshot.manifest.streaming,
+      taSignals: {
+        ...baseEvidence,
+        records: [
+          {
+            ...baseEvidence.records[0]!,
+            value: encodeTaSignalBase64({
+              symbol: 'AAPL',
+              size: 'PT1M',
+              windowEndMs: Date.parse('2026-09-04T13:29:00.000Z'),
+            }),
+          },
+          baseEvidence.records[1]!,
+        ],
+      },
+    },
+  })
+  expect(Result.isFailure(reproduceStreamingSnapshot(premarketTamper, restartedRows))).toBe(true)
+
+  // Zero-record simulated snapshot with taSignals configured round-trips cleanly.
+  const sim = simulationFixture()
+  const simUniverse = {
+    ...sim.source.marketSources[0]!,
+    topics: { ...sim.source.marketSources[0]!.topics, taSignals: taSignalsTopic },
+  }
+  const simSource = { ...sim.source, marketSources: [simUniverse] as const }
+  const simEmptyCursor = {
+    ...sim.cursor,
+    source: simSource,
+    marketSources: [simUniverse] as const,
+    projection: {
+      ...sim.cursor.projection,
+      taSignals: emptyTaSignalsProjection(taSignalsTopic),
+      sources: new Map([[simUniverse.universeId, simUniverse]]),
+    },
+  }
+  const simEmptySnapshot = Result.getOrThrow(constructSimulatedSnapshot(simEmptyCursor, simSource, sim.query))
+  expect(simEmptySnapshot.manifest.streaming.taSignals).toEqual({ topic: taSignalsTopic, records: [] })
+  const simEmptyRows = Result.getOrThrow(persistIntradayRecordRows(simEmptySnapshot))
+  expect(Result.getOrThrow(reproduceSimulatedSnapshot(simEmptySnapshot.manifest, simEmptyRows)).manifest).toEqual(
+    simEmptySnapshot.manifest,
+  )
+})

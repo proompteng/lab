@@ -105,6 +105,14 @@ const replayStreaming = (
         topic !== evidence.taSignals?.topic,
     )
     const featureTopic = bootstrapFeatureTopics[0]
+    const taBootstrapPartitions =
+      evidence.taSignals === undefined
+        ? undefined
+        : new Map(
+            evidence.bootstrap.partitions
+              .filter((partition) => partition.topic === evidence.taSignals?.topic)
+              .map((partition) => [partition.partition, partition]),
+          )
     if (
       (evidence.technical !== undefined &&
         (rawTopics.has(evidence.technical.topic) ||
@@ -117,12 +125,24 @@ const replayStreaming = (
         (rawTopics.has(evidence.taSignals.topic) ||
           evidence.taSignals.topic === evidence.technical?.topic ||
           evidence.taSignals.topic === evidence.webull?.topic ||
-          !evidence.bootstrap.partitions.some((partition) => partition.topic === evidence.taSignals?.topic))) ||
+          taBootstrapPartitions === undefined ||
+          taBootstrapPartitions.size === 0)) ||
       bootstrapFeatureTopics.length !== 1 ||
       featureTopic === undefined ||
       featureTopics.some((topic) => topic !== featureTopic)
     )
       return yield* Result.fail(fail('Recorded feature source is not bound by the bootstrap topic set'))
+    if (
+      evidence.taSignals !== undefined &&
+      taBootstrapPartitions !== undefined &&
+      evidence.taSignals.records.some((receipt) => {
+        const partition = taBootstrapPartitions.get(receipt.partition)
+        if (partition === undefined) return true
+        const offset = BigInt(receipt.offset)
+        return offset < BigInt(partition.startOffset) || offset >= BigInt(partition.endOffset)
+      })
+    )
+      return yield* Result.fail(fail('Recorded TA signal lies outside the bootstrap partition cut'))
     const universe: StreamingUniverse = {
       universeId: manifest.universeId,
       universeSymbolHash: manifest.universeSymbolHash,
