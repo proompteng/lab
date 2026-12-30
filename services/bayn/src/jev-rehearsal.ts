@@ -1,12 +1,11 @@
 import { Effect, Exit, Layer, Logger, Redacted } from 'effect'
 
-import { computeCausalSessionVwap } from './jev/annotated-chart-renderer'
+import { renderXenonCandidateChart } from './jev/annotated-chart-renderer'
 import { pinnedChartPngGolden } from './jev/chart-runtime'
-import { buildV59XenonJevRequestFromEntryInput } from './jev/v59-xenon-candidate-request'
 import { JevClient, JevClientLive, type JevError } from './jev/client'
 import { JevHttpClientLive } from './jev/http'
 import { candidateJevProtocolV60Document } from './jev/protocol'
-import { decodeV59JevResponse } from './jev/v59-xenon-prompt'
+import { buildV59XenonJevRequestCompact, decodeV59JevResponse } from './jev/v59-xenon-prompt'
 import { observedMarketForCandidate } from './jev/xenon-observed-market'
 
 const budget = candidateJevProtocolV60Document.inferenceValidityMs
@@ -48,36 +47,34 @@ const openingInference = Effect.gen(function* () {
     tobUsd: 45_000,
     spreadBps: 2,
     wideRecovered: false,
-  }
-  const { jevRequest: request, jevRequestHash: requestHash } = yield* Effect.fromResult(
-    buildV59XenonJevRequestFromEntryInput({
-      protocol: candidateJevProtocolV60Document,
-      chartSource: { symbol, windowEndAt, bars },
-      numericalState: {
-        xenonCandidate: {
-          schemaVersion: 'bayn.xenon-v59-candidate-context.v1',
-          tag,
-          side,
-          stopBps,
-          signalMinute: 1,
-          originatingMinute: 1,
-          lookbackStartMinute: 0,
-          lookbackEndMinute: 1,
-          entryPriceMicros: '100200000',
-          originatingBarCloseMicros: '100200000',
-          stopPriceMicros: '101710000',
-          openingHistory: pinnedChartPngGolden.bars.map((b) => [
-            b.minuteBeforeWindowEnd,
-            b.open,
-            b.high,
-            b.low,
-            b.close,
-            b.volume,
-          ]),
-          visibleSessionVwap: [...computeCausalSessionVwap(bars)],
-          featureInputs,
-        },
-      },
+  } as const
+  // A synthetic chart is not a trading observation. Exercise the real renderer and wire contract
+  // without manufacturing a quote, funding or a verified entry source.
+  const prior = pinnedChartPngGolden.bars.map((bar) => ({
+    ...bar,
+    minuteBeforeWindowEnd: bars.length + 1 + bar.minuteBeforeWindowEnd,
+  }))
+  const chart = yield* Effect.fromResult(
+    renderXenonCandidateChart([...prior, ...bars], {
+      referencePrice: bars.at(-1)!.close,
+      sessionStartIndex: prior.length,
+      direction: side,
+      stopPrice: 101.71,
+      stopBps,
+      lookbackStartIndex: prior.length,
+      lookbackEndIndex: prior.length + bars.length - 1,
+      geometry: 'v60',
+      windowMinutes: prior[0]!.minuteBeforeWindowEnd,
+      lookbackStartMinuteBeforeWindowEnd: bars.length,
+      lookbackEndMinuteBeforeWindowEnd: 1,
+    }),
+  )
+  const { request, requestHash } = yield* Effect.fromResult(
+    buildV59XenonJevRequestCompact({
+      features: featureInputs,
+      pngBase64: chart.dataBase64,
+      pngHash: chart.pngHash,
+      questionSet: 'v60',
     }),
   )
   const jev = yield* JevClient

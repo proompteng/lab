@@ -1034,6 +1034,10 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     }
     const revisedInput = Result.getOrThrow(xenonV59RequestFromObservation(revisedVerified, amdCtx))
     const revisedBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(revisedInput.input))
+    expect(revisedInput.input.numericalState['candidate']).toMatchObject({
+      technicalAvailability: 'UNAVAILABLE',
+      technicalIndicators: null,
+    })
     const revised = revisedBuilt.jevRequest.state.candidate.observedMarket
     expect(revised).toMatchObject({
       minuteBars: 'COMPLETE',

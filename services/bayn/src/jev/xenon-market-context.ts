@@ -1,5 +1,6 @@
 import { BigDecimal, Option, Schema } from 'effect'
 
+import { compareIntradayInstants } from '../market-data/intraday/time'
 import { WebullSession } from '../market-data/webull-contract'
 import { parseUtcMillis } from '../time'
 import { MacroContextSchema } from './v47-equity-policy'
@@ -52,16 +53,29 @@ const parsePositiveDecimal = (raw: string): BigDecimal.BigDecimal | undefined =>
   return Option.isSome(parsed) && BigDecimal.isPositive(parsed.value) ? parsed.value : undefined
 }
 
+export const isObservedWebullContext = (
+  context: unknown,
+  symbol: string,
+  windowEndAt: string,
+  observedAt: string | undefined,
+): context is typeof WebullEntryContextSchema.Type =>
+  isWebullEntryContext(context) &&
+  (context === null ||
+    (observedAt !== undefined &&
+      verifyWebullEntryContext(context, symbol, windowEndAt, observedAt) &&
+      compareIntradayInstants(context.receivedAt, observedAt) <= 0))
+
 const usableRegularWebullBar = (
   webullContext: unknown,
   symbol: string,
   windowEndAt: string,
   observedAt: string | undefined,
 ): { readonly open: BigDecimal.BigDecimal; readonly close: BigDecimal.BigDecimal } | undefined => {
-  if (webullContext === null || webullContext === undefined) return undefined
-  if (!isWebullEntryContext(webullContext) || webullContext === null) return undefined
-  if (webullContext.session !== WebullSession.Regular) return undefined
-  if (!verifyWebullEntryContext(webullContext, symbol, windowEndAt, observedAt)) return undefined
+  if (
+    !isObservedWebullContext(webullContext, symbol, windowEndAt, observedAt) ||
+    webullContext?.session !== WebullSession.Regular
+  )
+    return undefined
   const open = parsePositiveDecimal(webullContext.open)
   const close = parsePositiveDecimal(webullContext.close)
   if (open === undefined || close === undefined) return undefined
@@ -136,31 +150,4 @@ export const marketContextForCandidate = (input: XenonMarketContextInput): Xenon
     webullBarAgreement,
     benchmarkRegime,
   }
-}
-
-export const verifyXenonMarketContextAgainstEvidence = (input: {
-  readonly marketContext: XenonMarketContext
-  readonly side: 'LONG' | 'SHORT'
-  readonly symbol: string
-  readonly windowEndAt: string
-  readonly observedAt: string | undefined
-  readonly webullContext: unknown
-  readonly macro: unknown
-}): boolean => {
-  if (input.marketContext.benchmarkRegime !== benchmarkRegimeForSide(input.macro, input.side)) return false
-  const webull = usableRegularWebullBar(input.webullContext, input.symbol, input.windowEndAt, input.observedAt)
-  if (webull === undefined) {
-    return (
-      input.marketContext.webullBarDirection === 'UNAVAILABLE' &&
-      input.marketContext.webullCloseVsIex === 'UNAVAILABLE' &&
-      input.marketContext.webullBarAgreement === 'UNAVAILABLE'
-    )
-  }
-  if (input.marketContext.webullBarDirection !== directionFromSign(ownBarSign(webull.open, webull.close), input.side)) {
-    return false
-  }
-  return (
-    (input.marketContext.webullCloseVsIex === 'UNAVAILABLE') ===
-    (input.marketContext.webullBarAgreement === 'UNAVAILABLE')
-  )
 }

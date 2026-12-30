@@ -1,7 +1,7 @@
 import { Schema } from 'effect'
 
-import { intradayInstantNanos, isCanonicalIntradaySecond } from '../market-data/intraday/time'
-import { isUtcSourceTimestamp } from '../schemas'
+import { matchesObservedIexSource, type IexSource } from './signal-window'
+import { parseUtcNanos } from './xenon-observed-market'
 import { portfolioRiskClusterForSymbol, type PortfolioRiskCluster } from './portfolio-risk-allocator'
 
 export const PeerContextSchema = Schema.Struct({
@@ -34,7 +34,8 @@ const MS_TO_NANOS = 1_000_000n
 const EPS = 1e-12
 const VAR_EPS = 1e-18
 
-export interface PeerContextBar {
+export interface PeerContextBar extends IexSource {
+  readonly provider: string
   readonly symbol: string
   readonly eventAt: string
   readonly close: number
@@ -44,6 +45,7 @@ export interface PeerContextBar {
 }
 
 export interface PeerContextIndexInput {
+  readonly source: IexSource
   readonly sessionOpenAt: string
   readonly windowEndMs: number
   readonly observedAt: string
@@ -76,12 +78,6 @@ export interface PeerContextIndex {
   readonly eligiblePeers: readonly IndexedEligiblePeer[]
   readonly closesBySymbol: ReadonlyMap<string, ReadonlyMap<number, number>>
   readonly corrupted: ReadonlySet<string>
-}
-
-const parseUtcNanos = (value: string): bigint | null => {
-  if (!isUtcSourceTimestamp(value)) return null
-  if (!isCanonicalIntradaySecond(value.slice(0, 19))) return null
-  return intradayInstantNanos(value)
 }
 
 const median = (values: readonly number[]): number => {
@@ -156,7 +152,14 @@ export const buildPeerContextIndex = (input: PeerContextIndexInput): PeerContext
   const eventMinuteByString = new Map<string, number | null>()
 
   for (const bar of input.bars) {
-    if (!bar.final || bar.marketSession !== 'regular' || !Number.isFinite(bar.close) || bar.close <= 0) continue
+    if (
+      !eligibleSet.has(bar.symbol) ||
+      !bar.final ||
+      bar.marketSession !== 'regular' ||
+      !Number.isFinite(bar.close) ||
+      bar.close <= 0
+    )
+      continue
     let minuteIndex = eventMinuteByString.get(bar.eventAt)
     if (minuteIndex === undefined) {
       const barNanos = parseUtcNanos(bar.eventAt)
@@ -173,7 +176,7 @@ export const buildPeerContextIndex = (input: PeerContextIndexInput): PeerContext
       }
       eventMinuteByString.set(bar.eventAt, minuteIndex)
     }
-    if (minuteIndex === null) continue
+    if (minuteIndex === null || !matchesObservedIexSource(bar, input.source)) continue
     const received = parseUtcNanos(bar.ingestedAt)
     if (received === null || received > cutoff) continue
 
@@ -278,7 +281,7 @@ export const peerContextFromIndex = (
   const coverage: XenonPeerContext['coverage'] =
     broadPeers.length >= PEER_CONTEXT_CONFIG.minBroadPeers &&
     groupPeers.length >= PEER_CONTEXT_CONFIG.minGroupPeers &&
-    (!spyRequired || spyDirRet !== null) &&
+    (!spyRequired || (spyDirRet !== null && spyRecentDirRet !== null)) &&
     groupRecentDirRets.length >= PEER_CONTEXT_CONFIG.minGroupPeers
       ? 'FULL'
       : 'SPARSE'

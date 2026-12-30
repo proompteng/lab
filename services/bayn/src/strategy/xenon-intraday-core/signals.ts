@@ -1067,6 +1067,17 @@ export class XenonIntradayCorePlanner {
         const hedgeSide: 1 | -1 = dm === 1 ? -1 : 1
         const hedgeOrderSide: XenonOrderSide = hedgeSide > 0 ? 'LONG' : 'SHORT'
         const dirOrderSide: XenonOrderSide = dm > 0 ? 'LONG' : 'SHORT'
+        const isPinnedForSide = (sym: string, side: XenonOrderSide): boolean =>
+          input.pinnedSymbols?.has(sym) === true &&
+          (input.pinnedSides === undefined || input.pinnedSides.get(sym) === side)
+        const isPinnedOppositeSide = (sym: string, side: XenonOrderSide): boolean => {
+          const pinnedSide = input.pinnedSymbols?.has(sym) === true ? input.pinnedSides?.get(sym) : undefined
+          return pinnedSide !== undefined && pinnedSide !== side
+        }
+        const dirPinnedSymbols =
+          obsQuotes !== undefined && input.pinnedSymbols !== undefined && input.pinnedSides !== undefined
+            ? new Set([...input.pinnedSymbols].filter((sym) => input.pinnedSides!.get(sym) === dirOrderSide))
+            : input.pinnedSymbols
         let counter = 0.0
         const megas: {
           readonly si: number
@@ -1080,7 +1091,8 @@ export class XenonIntradayCorePlanner {
           if (meta === undefined || meta.cluster !== 'MEGACAP_TECH' || meta.candidateSymbol === false) continue
           if (okOpen[si] !== true) continue
           if (obsQuotes !== undefined) {
-            const isPinned = input.pinnedSymbols?.has(meta.symbol) === true
+            if (isPinnedOppositeSide(meta.symbol, hedgeOrderSide)) continue
+            const isPinned = isPinnedForSide(meta.symbol, hedgeOrderSide)
             if (!isPinned) {
               const liq = observedSideLiquidity(obsQuotes[si], hedgeSide)
               if (
@@ -1125,26 +1137,33 @@ export class XenonIntradayCorePlanner {
             this.policy.f1StopBps,
           )
           if (input.eligibleF1Hedge !== undefined && (hedge === null || !input.eligibleF1Hedge(hedge))) continue
-          if (hedge === null) break
+          if (hedge === null) {
+            if (obsQuotes !== undefined) continue
+            break
+          }
           orders.push(hedge)
           counter = hedge.notionalUsd
           break
         }
-        if (input.eligibleF1Hedge !== undefined && orders.length === 0) return orders
+        if ((input.eligibleF1Hedge !== undefined || obsQuotes !== undefined) && orders.length === 0) return orders
 
         const sideEligible =
           obsQuotes === undefined || input.eligibleCandidate === undefined
             ? input.eligibleCandidate
             : (sym: string) => input.eligibleCandidate!(sym, dirOrderSide)
-        const rankedSemis = this.rankSemis(cm, valM, atr, obsQuotes, dm, input.pinnedSymbols)
+        const rankedSemisRaw = this.rankSemis(cm, valM, atr, obsQuotes, dm, dirPinnedSymbols)
+        const rankedSemis =
+          obsQuotes !== undefined
+            ? rankedSemisRaw.filter((cand) => !isPinnedOppositeSide(cand.sym, dirOrderSide))
+            : rankedSemisRaw
         const unfilteredSemiSlots = rankedSemis.slice(0, 2)
-        const semis = selectRankedLegs(rankedSemis, 2, sideEligible, input.pinnedSymbols)
-        const etfs = selectRankedLegs(
-          this.rankEtfs(cm, vm, valM, dv, obsQuotes, dm, input.pinnedSymbols),
-          1,
-          sideEligible,
-          input.pinnedSymbols,
-        )
+        const semis = selectRankedLegs(rankedSemis, 2, sideEligible, dirPinnedSymbols)
+        const rankedEtfsRaw = this.rankEtfs(cm, vm, valM, dv, obsQuotes, dm, dirPinnedSymbols)
+        const rankedEtfs =
+          obsQuotes !== undefined
+            ? rankedEtfsRaw.filter((cand) => !isPinnedOppositeSide(cand.sym, dirOrderSide))
+            : rankedEtfsRaw
+        const etfs = selectRankedLegs(rankedEtfs, 1, sideEligible, dirPinnedSymbols)
         const budget = this.sizing.f1NetBudgetEquityFraction * this.equityUsd + counter
         let used = 0.0
         for (let slot = 0; slot < Math.max(semis.length, unfilteredSemiSlots.length); slot++) {
@@ -1193,6 +1212,12 @@ export class XenonIntradayCorePlanner {
             orders.push(o)
             used += o.notionalUsd
           }
+        }
+        if (
+          obsQuotes !== undefined &&
+          !orders.some((order) => order.action === 'ENTER' && order.tag !== 'F1_MEGA_HEDGE')
+        ) {
+          return []
         }
         return orders
       }

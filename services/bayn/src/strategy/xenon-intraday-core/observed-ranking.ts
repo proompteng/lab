@@ -180,6 +180,87 @@ const emptySelection = (
 
 const relativeBps = (price: number, reference: number) => (price * 10_000) / reference - 10_000
 
+export const computeObservedAtr10Bps = (ranges: readonly number[], lookback: number): number | undefined => {
+  if (!Number.isInteger(lookback) || lookback <= 0 || ranges.length < lookback) return undefined
+  const tail = ranges.slice(-lookback)
+  const latest = tail.at(-1)
+  if (latest === undefined || !Number.isFinite(latest) || latest <= 0) return undefined
+  const positive = tail.filter((range) => Number.isFinite(range) && range > 0)
+  if (positive.length < Math.ceil(lookback / 2)) return undefined
+  const med = medianFinite(positive)
+  return Number.isFinite(med) && med > 20 ? med : undefined
+}
+
+export const observedP2ContinuationRejection = (input: {
+  readonly symbol: string
+  readonly side: XenonOrderSide
+  readonly startClose: number | undefined
+  readonly endClose: number | undefined
+  readonly quote: XenonObservedQuote | null | undefined
+  readonly windowStats: XenonObservedBarWindowStats | null | undefined
+  readonly atrBps: number | undefined
+}): string | undefined => {
+  const { symbol, side, startClose, endClose, quote, windowStats, atrBps } = input
+  if (startClose === undefined || endClose === undefined) {
+    return `Xenon target ${symbol} lacks completed rolling evidence`
+  }
+  if (!Number.isFinite(startClose) || startClose <= 0 || !Number.isFinite(endClose) || endClose <= 0) {
+    return `Xenon target ${symbol} has invalid or duplicate rolling evidence`
+  }
+  const retBps = relativeBps(endClose, startClose)
+  if (!Number.isFinite(retBps)) {
+    return `Xenon target ${symbol} has invalid or duplicate rolling evidence`
+  }
+  const config = OBSERVED_P2_RANKING_CONFIG
+  if (!isValidPositiveQuote(quote)) {
+    return `Xenon target ${symbol} lacks a valid observed quote during grace`
+  }
+  // Cross-multiply before subtracting nearly equal prices: 23.97 / 24.03 is exactly 25bp.
+  if (
+    quote.askPrice * (20_000 - config.maxObservedSpreadBps) >
+    quote.bidPrice * (20_000 + config.maxObservedSpreadBps)
+  ) {
+    return `Xenon target ${symbol} exceeds the ${config.maxObservedSpreadBps}bp observed spread limit during grace`
+  }
+  const sideSign = side === 'SHORT' ? -1 : 1
+  const sideTobUsd = sideSign > 0 ? quote.askNotionalUsd : quote.bidNotionalUsd
+  if (sideTobUsd < config.minObservedSideTobUsd) {
+    return `Xenon target ${symbol} lacks required execution-side liquidity during grace`
+  }
+  const driftBps = relativeBps(quote.midPrice, endClose)
+  if (!Number.isFinite(driftBps) || Math.abs(driftBps) > config.maxQuoteToBarDriftBps) {
+    return `Xenon target ${symbol} quote-to-bar drift exceeds ${config.maxQuoteToBarDriftBps}bp during grace`
+  }
+  if (sideSign * driftBps < -config.maxAdverseQuoteDriftBps) {
+    return `Xenon target ${symbol} adverse quote drift exceeds ${config.maxAdverseQuoteDriftBps}bp during grace`
+  }
+  if (atrBps === undefined || !Number.isFinite(atrBps) || atrBps <= 0) {
+    return `Xenon target ${symbol} lacks valid volatility evidence during grace`
+  }
+  const netRetBps = sideSign * retBps - 2 * quote.spreadBps
+  if (!Number.isFinite(netRetBps) || netRetBps < config.minNetSignalBps) {
+    return `Xenon target ${symbol} no longer confirms the ${config.minNetSignalBps}bp net rolling signal during grace`
+  }
+  const volNormNetSignal = netRetBps / Math.max(atrBps, 50)
+  if (!Number.isFinite(volNormNetSignal) || volNormNetSignal < config.minVolNormNetSignal) {
+    return `Xenon target ${symbol} net signal falls below volatility floor during grace`
+  }
+  if (!isValidObservedWindowStats(windowStats)) {
+    return `Xenon target ${symbol} lacks valid rolling window evidence during grace`
+  }
+  const reversalLimit = Math.max(config.maxRecentReversalAbsBps, config.maxRecentReversalFraction * Math.abs(retBps))
+  if (windowStats.retRecentBps !== null && sideSign * windowStats.retRecentBps < -reversalLimit) {
+    return `Xenon target ${symbol} exhibits adverse recent reversal during grace`
+  }
+  if (
+    windowStats.windowVwap !== null &&
+    sideSign * relativeBps(endClose, windowStats.windowVwap) < -config.maxAdverseVwapOffsetBps
+  ) {
+    return `Xenon target ${symbol} broke below adverse VWAP offset during grace`
+  }
+  return undefined
+}
+
 const compareBenchmarks = (a: ObservedOpportunity, b: ObservedOpportunity) =>
   a.spreadBps - b.spreadBps || b.dvolUsd - a.dvolUsd || b.windowDollarVolumeUsd - a.windowDollarVolumeUsd || a.si - b.si
 

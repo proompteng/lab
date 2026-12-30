@@ -149,6 +149,62 @@ export const discoverAutonomousCyclePass = <R>(
         ),
       } as const
     }
+    const executionSessionDate = yield* Schema.decodeUnknownEffect(IsoDateSchema)(executionSession.date).pipe(
+      Effect.mapError((cause) =>
+        runnerError({
+          operation: 'build-cycle',
+          failure: 'contract',
+          message: 'selected execution session date is invalid',
+          cause,
+        }),
+      ),
+    )
+    const effectiveExisting =
+      executionSessionDate === sessionDate
+        ? existing
+        : yield* store
+            .readAuthoritySlot({
+              qualificationRunId: context.cycleBindingId,
+              accountId: context.accountId,
+              executionSessionDate,
+            })
+            .pipe(
+              Effect.mapError((cause) =>
+                runnerError({
+                  operation: 'read-authority-slot',
+                  failure: 'store',
+                  message: 'durable intraday cycle authority-slot read failed',
+                  cause,
+                }),
+              ),
+            )
+    if (Option.isNone(effectiveExisting)) {
+      const nextWindow = yield* context
+        .nextEntryWindowReadiness(undefined, {
+          calendar: hours,
+          sessionDate: executionSessionDate,
+          observedAt,
+        })
+        .pipe(
+          Effect.mapError((cause) =>
+            runnerError({
+              operation: 'build-decision',
+              failure: cause.failure === 'not-ready' ? 'contract' : cause.failure,
+              message: 'entry-window checkpoint readiness could not be evaluated before initial admission',
+              cause,
+            }),
+          ),
+        )
+      if (Option.isSome(nextWindow)) {
+        const nextAvailableMs = parseUtcMillis(nextWindow.value.availableAt)
+        if (nextAvailableMs === undefined || nextAvailableMs > observedAtMs)
+          return {
+            outcome: 'WINDOW_CLOSED',
+            observedAt,
+            readiness: nextWindow.value,
+          } as const
+      }
+    }
     const firstAttemptDraft = yield* Effect.fromResult(
       makeIntradayCycleDraft(candidate, hours, executionSession, 1),
     ).pipe(
@@ -163,11 +219,11 @@ export const discoverAutonomousCyclePass = <R>(
     )
     let recoveredBlockedCycle = false
     if (
-      Option.isSome(existing) &&
-      existing.value.state === CycleState.Blocked &&
+      Option.isSome(effectiveExisting) &&
+      effectiveExisting.value.state === CycleState.Blocked &&
       context.authorityGenerationHash !== undefined
     ) {
-      const prior = yield* store.readDecisionDocument(existing.value.identity.cycleId).pipe(
+      const prior = yield* store.readDecisionDocument(effectiveExisting.value.identity.cycleId).pipe(
         Effect.mapError((cause) =>
           runnerError({
             operation: 'read-authority-slot',
@@ -178,33 +234,33 @@ export const discoverAutonomousCyclePass = <R>(
         ),
       )
       recoveredBlockedCycle = Option.isNone(prior)
-        ? canRearmUnusedCycle(existing.value, candidate, hours, executionSession, observedAt)
+        ? canRearmUnusedCycle(effectiveExisting.value, candidate, hours, executionSession, observedAt)
         : prior.value.mode === Authority.Execution &&
-          prior.value.contentHash === existing.value.bindings.decisionHash &&
+          prior.value.contentHash === effectiveExisting.value.bindings.decisionHash &&
           prior.value.bindings.authorityGenerationHash !== context.authorityGenerationHash
     }
-    const entryAttemptOrdinal = Option.isSome(existing)
+    const entryAttemptOrdinal = Option.isSome(effectiveExisting)
       ? nextIntradayEntryAttemptOrdinal(
-          existing.value,
+          effectiveExisting.value,
           observedAt,
           firstAttemptDraft.window.submissionCutoffAt,
           recoveredBlockedCycle,
           options?.allowConcurrentAdmission === true,
         )
       : 1
-    if (Option.isSome(existing) && entryAttemptOrdinal === undefined) {
-      return isTerminalCycleState(existing.value.state)
-        ? ({ outcome: 'ALREADY_TERMINAL', observedAt, cycle: existing.value } as const)
-        : ({ outcome: 'ALREADY_ACQUIRED', observedAt, cycle: existing.value } as const)
+    if (Option.isSome(effectiveExisting) && entryAttemptOrdinal === undefined) {
+      return isTerminalCycleState(effectiveExisting.value.state)
+        ? ({ outcome: 'ALREADY_TERMINAL', observedAt, cycle: effectiveExisting.value } as const)
+        : ({ outcome: 'ALREADY_ACQUIRED', observedAt, cycle: effectiveExisting.value } as const)
     }
     if (
-      Option.isSome(existing) &&
-      matchesIntradayEntryWindowLineage(existing.value, candidate, hours, executionSession)
+      Option.isSome(effectiveExisting) &&
+      matchesIntradayEntryWindowLineage(effectiveExisting.value, candidate, hours, executionSession)
     ) {
       const nextWindow = yield* context
-        .nextEntryWindowReadiness(existing.value.identity.cycleId, {
+        .nextEntryWindowReadiness(effectiveExisting.value.identity.cycleId, {
           calendar: hours,
-          sessionDate,
+          sessionDate: executionSessionDate,
           observedAt,
         })
         .pipe(
@@ -224,7 +280,7 @@ export const discoverAutonomousCyclePass = <R>(
           return {
             outcome: 'ALREADY_TERMINAL',
             observedAt,
-            cycle: existing.value,
+            cycle: effectiveExisting.value,
             readiness: nextWindow.value,
           } as const
       }

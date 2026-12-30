@@ -6,9 +6,15 @@ import type { IntradayBar } from '../market-data/intraday/model'
 import {
   decodeTechnicalMarketFeature,
   TechnicalReadiness,
+  TechnicalMarketValuesSchema,
   type TechnicalMarketFeature,
 } from '../market-data/features/technical-contract'
 import fixture from '../market-data/features/fixtures/technical-indicators-v1.json'
+import {
+  DEFAULT_ABLATION_TECHNICAL_VALUES as readyValues,
+  DEFAULT_OBSERVED_RET_FOR,
+} from './xenon-observed.test-support'
+import { captureObservedWire } from './xenon-wire.test-support'
 import { renderXenonCandidateChart } from './annotated-chart-renderer'
 import type { VisualBar } from './chart-evidence'
 import { SINGLE_STAGE_MAX_STATE_BYTES } from './single-stage-kernel'
@@ -369,23 +375,6 @@ test('preserves missingness reasons for SOURCE_MISSING, ZERO_VOLUME, 5m/20m gaps
 
 const baseTechnical = technical
 
-const readyValues = {
-  ema12PriceMicros: { status: TechnicalReadiness.Ready, value: '100200000' },
-  ema26PriceMicros: { status: TechnicalReadiness.Ready, value: '99900000' },
-  macdPriceMicros: { status: TechnicalReadiness.Ready, value: '300000' },
-  macdSignalPriceMicros: { status: TechnicalReadiness.Ready, value: '200000' },
-  macdHistogramPriceMicros: { status: TechnicalReadiness.Ready, value: '100000' },
-  rsi14Micros: { status: TechnicalReadiness.Ready, value: '62000000' },
-  bollingerMiddlePriceMicros: { status: TechnicalReadiness.Ready, value: '100000000' },
-  bollingerUpperPriceMicros: { status: TechnicalReadiness.Ready, value: '100800000' },
-  bollingerLowerPriceMicros: { status: TechnicalReadiness.Ready, value: '99600000' },
-  weightedClose5mPriceMicros: { status: TechnicalReadiness.Ready, value: '100300000' },
-  weightedCloseSessionPriceMicros: { status: TechnicalReadiness.Ready, value: '100100000' },
-  vwap5mPriceMicros: { status: TechnicalReadiness.Ready, value: '100250000' },
-  vwapSessionPriceMicros: { status: TechnicalReadiness.Ready, value: '99950000' },
-  realizedVolatility60ReturnsPpm: { status: TechnicalReadiness.Ready, value: '1200' },
-} as const
-
 const withValues = (values: TechnicalMarketFeature['material']['values']) =>
   Result.getOrThrow(decodeTechnicalMarketFeature(rehash({ ...technical.material, values })))
 const richTechnical = withValues(readyValues)
@@ -525,7 +514,19 @@ describe('xenon observed market features', () => {
     expect(Buffer.byteLength(JSON.stringify(built.request.state), 'utf8')).toBeLessThan(SINGLE_STAGE_MAX_STATE_BYTES)
   })
 
-  test('is individually sensitive to every one of the 14 technical indicator values in both state and requestHash', () => {
+  test('carries all 14 technical indicators independently through the admitted HTTP request and its hash', async () => {
+    const send = async (values: TechnicalMarketFeature['material']['values']) => {
+      const sent = await captureObservedWire({
+        minute: 75,
+        attachTechnicalSymbol: 'AMD',
+        technicalValues: values,
+        retFor: (symbol) => (symbol === 'AMD' ? 40 : DEFAULT_OBSERVED_RET_FOR(symbol)),
+      })
+      return sent.get('AMD')!
+    }
+    const control = await send(readyValues)
+    const controlMarket = control.request.state.candidate.observedMarket
+    if (controlMarket?.technicalAvailability !== 'COMPLETE') throw new Error('Expected all indicators on the wire')
     const baseline = observedMarketForCandidate(baseInput)
     const baselineHash = requestHashFor(baseline)
 
@@ -607,16 +608,26 @@ describe('xenon observed market features', () => {
     ]
 
     expect(cases).toHaveLength(14)
+    expect(Object.keys(TechnicalMarketValuesSchema.fields).toSorted()).toEqual(
+      cases.map(({ field }) => field).toSorted(),
+    )
     for (const c of cases) {
-      const next = observedMarketForCandidate({
-        ...baseInput,
-        technical: withValues({ ...readyValues, [c.field]: { status: TechnicalReadiness.Ready, value: c.value } }),
-      })
+      const values = { ...readyValues, [c.field]: { status: TechnicalReadiness.Ready, value: c.value } }
+      const next = observedMarketForCandidate({ ...baseInput, technical: withValues(values) })
       expect(next).toMatchObject(c.expectedChanged)
       expect(next).not.toEqual(baseline)
       expect(requestHashFor(next)).not.toBe(baselineHash)
+
+      const { request, requestHash } = await send(values)
+      expect(request.state.candidate.observedMarket, c.field).toEqual({
+        ...controlMarket,
+        ...c.expectedChanged,
+      })
+      expect(requestHash, c.field).not.toBe(control.requestHash)
+      expect(request.questions).toEqual(control.request.questions)
+      expect(request.assets).toEqual(control.request.assets)
     }
-  })
+  }, 60_000)
 
   test('rejects impossible readiness on a complete window, keeps independently unavailable volume inputs distinct', () => {
     for (const status of [TechnicalReadiness.Gap, TechnicalReadiness.Warming]) {
