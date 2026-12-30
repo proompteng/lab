@@ -8,6 +8,7 @@ import { xenonOpeningPortfolioAt } from '../../jev/native.test-support'
 import { fundXenonEntry } from '../../jev/xenon-orders'
 import { observedMarketForCandidate } from '../../jev/xenon-observed-market'
 import { tapeContextForCandidate } from '../../jev/xenon-tape-context'
+import { defaultXenonIntradayCorePolicy } from '../../strategy/xenon-intraday-core/policy'
 import { planXenonProtectiveBracket, usdToMicros } from '../../strategy/xenon-intraday-core/signals'
 import { withProviderSessions } from '../../testing/market-calendar-fixture'
 import { decodeRollingMarketFeature } from '../features/contract'
@@ -271,7 +272,7 @@ describe('IEX WS + REST feed ingestion quality', () => {
       symbol: 'AAPL',
       side: 'LONG',
       refPriceMicros: usdToMicros(130),
-      stopBps: 50,
+      stopBps: defaultXenonIntradayCorePolicy.p2StopBps,
       stopLimitSlippageBps: 20,
       entryLimitSlippageBps: 10,
       safetyTakeProfitBps: 1_500,
@@ -288,10 +289,10 @@ describe('IEX WS + REST feed ingestion quality', () => {
           action: 'ENTER',
           symbol: 'AAPL',
           side: 'LONG',
-          tag: 'P2_MID_SEMI',
+          tag: 'P2_MID_MEGA',
           notionalUsd: 20_000,
           stopPrice: Number(bracket.stopPriceMicros) / 1_000_000,
-          maxHoldMinutes: 120,
+          maxHoldMinutes: defaultXenonIntradayCorePolicy.p2MidHoldMinutes,
           notionalMicros: 20_000_000_000n,
           bracketMicros: bracket,
         },
@@ -332,11 +333,11 @@ describe('IEX WS + REST feed ingestion quality', () => {
     expect(state.trades.get('AAPL')?.value.ingestedAt).toBe(new Date(t + 1_297).toISOString().replace('Z', '000000Z'))
     expect(state.trades.get('AAPL')?.executionId).toBe('5001')
 
-    // Late redelivery must not inflate HFT OFI bucket maxAvailableAtMs or trade volume/count.
+    // Redelivery cannot move the original availability time or add volume.
     const internalQuoteBucket = state.hftOfi.quotes.get('AAPL')?.buckets[0]
     const internalTradeBucket = state.hftOfi.trades.get('AAPL')?.buckets[0]
     expect(internalQuoteBucket?.quoteCount).toBe(1)
-    expect(internalQuoteBucket?.maxAvailableAtMs).toBe(t + 1_500)
+    expect(internalQuoteBucket?.flowAvailableAtNanos).toBe(String(BigInt(t + 1_500) * 1_000_000n))
     expect(internalTradeBucket?.tradeCount).toBe(1)
     expect(internalTradeBucket?.volumeAtoms).toBe(String(100n * 1_000_000_000n))
     expect(internalTradeBucket?.maxAvailableAtMs).toBe(t + 1_500)
