@@ -10,6 +10,7 @@ import { XenonTapeContextAnySchema } from './xenon-tape-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
 import { PeerContextSchema } from './xenon-peer-context'
 import { TaSignalsContextSchema } from './xenon-ta-signals'
+import { WebullTapeContextSchema } from './xenon-webull-tape'
 import { MEGA_CAP_ADV_TIER_SYMBOLS } from './short-liquidity-gate'
 import {
   SINGLE_STAGE_JEV_MODEL,
@@ -282,6 +283,7 @@ export interface XenonFeatureInputs {
   readonly tapeContext?: typeof XenonTapeContextAnySchema.Type
   readonly peerContext?: typeof PeerContextSchema.Type
   readonly taSignals?: typeof TaSignalsContextSchema.Type
+  readonly webullTape?: typeof WebullTapeContextSchema.Type
   readonly symbol: string
   readonly tag: XenonOrderTag
   readonly side: XenonDirection
@@ -382,6 +384,7 @@ export const XenonJevCandidateStateSchema = Schema.Struct({
     tapeContext: Schema.optionalKey(XenonTapeContextAnySchema),
     peerContext: Schema.optionalKey(PeerContextSchema),
     taSignals: Schema.optionalKey(TaSignalsContextSchema),
+    webullTape: Schema.optionalKey(WebullTapeContextSchema),
   }),
 })
 export type XenonJevCandidateState = typeof XenonJevCandidateStateSchema.Type
@@ -441,6 +444,7 @@ export const buildXenonCandidateState = (
         ...(input.tapeContext === undefined ? {} : { tapeContext: input.tapeContext }),
         ...(input.peerContext === undefined ? {} : { peerContext: input.peerContext }),
         ...(input.taSignals === undefined ? {} : { taSignals: input.taSignals }),
+        ...(input.webullTape === undefined ? {} : { webullTape: input.webullTape }),
       },
     }
     return yield* Schema.decodeUnknownResult(

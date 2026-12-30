@@ -58,6 +58,7 @@ import {
 import { ObservedMarketSchema, type ObservedMarket } from './xenon-observed-market'
 import { UNAVAILABLE_PEER_CONTEXT } from './xenon-peer-context'
 import { TaSignalsContextSchema, UNAVAILABLE_TA_SIGNALS_CONTEXT, type XenonTaSignalsContext } from './xenon-ta-signals'
+import { WebullTapeContextSchema } from './xenon-webull-tape'
 import {
   UNAVAILABLE_TAPE_CONTEXT,
   UNAVAILABLE_TAPE_CONTEXT_WITH_ORDER_FLOW,
@@ -1058,6 +1059,7 @@ export const v60OrderFlowXenonJevPolicyHash = Result.getOrThrow(
 )
 
 const isTaSignalsContext = Schema.is(TaSignalsContextSchema)
+const isWebullTapeContext = Schema.is(WebullTapeContextSchema)
 
 const isOrderFlowCandidateRecord = (candidate: Record<string, unknown>): boolean => {
   if (candidate['sleeveFamily'] === 'OPENING_MOMENTUM_PAIR') return true
@@ -1239,6 +1241,13 @@ export const lintV59XenonJevRequest = (request: unknown): readonly SingleStageJa
         detail: 'Invalid taSignals context or end-depth cadence/balance mismatch',
       })
     }
+    if (candidate['webullTape'] !== undefined && !isWebullTapeContext(candidate['webullTape'])) {
+      issues.push({
+        code: 'webull_tape_state',
+        path: '$.state.candidate.webullTape',
+        detail: 'Invalid webullTape context or coverage/aggressor mismatch',
+      })
+    }
     if (hasObserved && isOrderFlowCandidateRecord(candidate)) {
       lintObservedMarketGrounding(questionsObj, false, issues)
       lintMarketContextGrounding(questionsObj, false, issues)
@@ -1271,6 +1280,9 @@ const buildQuestionState = (
   }
   if (features.taSignals !== undefined && version !== 'v60_order_flow') {
     return Result.fail(new JevContractError({ message: `Xenon ${version} rejects taSignals context` }))
+  }
+  if (features.webullTape !== undefined && version !== 'v60_order_flow') {
+    return Result.fail(new JevContractError({ message: `Xenon ${version} rejects webullTape context` }))
   }
   if (chartScaleLayout?.mode === 'split_bracket_inset' && version === 'v59') {
     return Result.fail(new JevContractError({ message: 'Xenon v59 rejects split_bracket_inset chart scale layout' }))

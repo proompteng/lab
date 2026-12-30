@@ -452,6 +452,11 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
         sequence,
         availableAtMs,
       })),
+      ...(webull?.mqtt?.captures ?? []).map(({ record, sequence, availableAtMs }) => ({
+        ...record,
+        sequence,
+        availableAtMs,
+      })),
     ].sort((a, b) => a.sequence - b.sequence)
     const priorOffsets = new Map<string, bigint>()
     const observedAtMs = Date.parse(request.observedAt)
