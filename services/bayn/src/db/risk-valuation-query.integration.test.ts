@@ -312,6 +312,7 @@ describePostgres('native risk valuation index coverage', () => {
             yield* sql`CREATE TEMP TABLE intents (
               intent_id text PRIMARY KEY,
               account_id text NOT NULL,
+              symbol text NOT NULL DEFAULT 'NVDA',
               cycle_id text NOT NULL,
               authority_generation_hash text NOT NULL,
               decision_hash text NOT NULL,
@@ -347,7 +348,9 @@ describePostgres('native risk valuation index coverage', () => {
             const v8PolicyHash = Result.getOrThrow(canonicalHashV1Result(v8Policy))
 
             yield* sql`INSERT INTO valuations VALUES ('v1', ${accountId}, ${observedAt}::timestamptz, 100000000000)`
-            yield* sql`INSERT INTO intents VALUES (
+            yield* sql`INSERT INTO intents (
+              intent_id, account_id, cycle_id, authority_generation_hash, decision_hash, policy_hash
+            ) VALUES (
               ${intentId}, ${accountId}, ${cycleId}, ${authorityGenerationHash}, ${strategyDecisionHash}, ${v8PolicyHash}
             )`
             yield* sql`INSERT INTO autonomous_cycles VALUES (${cycleId}, ${accountId}, ${cycleDecisionHash})`
@@ -372,12 +375,16 @@ describePostgres('native risk valuation index coverage', () => {
               strategyDecision: {
                 schemaVersion: string
                 featureFlags?: Record<string, unknown>
+                exitPolicy?: {
+                  plans: Record<string, { levels: { source: { tag: string } } }>
+                }
                 evidence: {
                   observation: {
                     protocol: {
                       schemaVersion: string
                       equityPolicyHash: string
                     }
+                    xenonFilledSymbols?: string[]
                   }
                 }
               }
@@ -481,6 +488,38 @@ describePostgres('native risk valuation index coverage', () => {
               peakEquityMicros: '100000000000',
               dailyTradedNotionalMicros: '0',
             })
+
+            // Extract committedF1HedgeHeldDirSymbols only for F1_MEGA_HEDGE with non-empty xenonFilledSymbols.
+            const f1HedgeDoc = validDocument()
+            f1HedgeDoc.strategyDecision.exitPolicy = {
+              plans: {
+                AAPL: { levels: { source: { tag: 'F1_MEGA_HEDGE' } } },
+              },
+            }
+            f1HedgeDoc.strategyDecision.evidence.observation.xenonFilledSymbols = ['NVDA', 'AMD']
+            yield* sql`UPDATE intents SET symbol = 'AAPL' WHERE intent_id = ${intentId}`
+            yield* setDocument(f1HedgeDoc)
+            expect(yield* readFlag()).toEqual({
+              dayStartEquityMicros: '100000000000',
+              peakEquityMicros: '100000000000',
+              dailyTradedNotionalMicros: '0',
+              committedXenonTripleRisk: true,
+              committedEntryReferencePriceMicros: '100000000',
+              committedF1HedgeHeldDirSymbols: ['NVDA', 'AMD'],
+            })
+            // Empty xenonFilledSymbols or non-F1_MEGA_HEDGE tag omits committedF1HedgeHeldDirSymbols.
+            f1HedgeDoc.strategyDecision.evidence.observation.xenonFilledSymbols = []
+            yield* setDocument(f1HedgeDoc)
+            expect((yield* readFlag()).committedF1HedgeHeldDirSymbols).toBeUndefined()
+            f1HedgeDoc.strategyDecision.evidence.observation.xenonFilledSymbols = ['NVDA']
+            f1HedgeDoc.strategyDecision.exitPolicy = {
+              plans: {
+                AAPL: { levels: { source: { tag: 'F1_DIR_SEMI' } } },
+              },
+            }
+            yield* setDocument(f1HedgeDoc)
+            expect((yield* readFlag()).committedF1HedgeHeldDirSymbols).toBeUndefined()
+            yield* sql`UPDATE intents SET symbol = 'NVDA' WHERE intent_id = ${intentId}`
 
             // Missing intents row returns false.
             expect((yield* readFlag('0'.repeat(64))).committedXenonTripleRisk).toBe(false)
