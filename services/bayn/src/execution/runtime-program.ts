@@ -258,6 +258,11 @@ const finalBrokerAuthorization = (
         riskPolicySchemaVersion: dependencies.riskPolicy.schemaVersion,
         committedXenonTripleRisk: shouldReadCommittedEntry && riskContext.committedXenonTripleRisk === true,
         ...(openingShort && reference !== undefined ? { committedShortBidMicros: BigInt(reference) } : {}),
+        ...(shouldReadCommittedEntry &&
+        riskContext.committedF1HedgeHeldDirSymbols !== undefined &&
+        riskContext.committedF1HedgeHeldDirSymbols.length > 0
+          ? { committedF1HedgeHeldDirSymbols: riskContext.committedF1HedgeHeldDirSymbols }
+          : {}),
       },
     )
     if (Result.isFailure(validation)) return yield* Effect.fail(validation.failure)

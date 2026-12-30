@@ -66,6 +66,7 @@ export const submissionDenialReason = (cause: unknown): SubmissionDenialReason =
     tag === 'ExecutionRiskPolicyAccountMismatch'
   )
     return SubmissionDenialReason.AccountMismatch
+  if (tag === 'F1HedgeExposureReversal') return SubmissionDenialReason.NetExposureLimitExceeded
   // Enum keys are the owning failure tags. Unknown tags stay explicitly unclassified.
   return typeof tag === 'string' && Object.hasOwn(SubmissionDenialReason, tag)
     ? SubmissionDenialReason[tag as keyof typeof SubmissionDenialReason]

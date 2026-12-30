@@ -74,6 +74,7 @@ export interface FinalExecutionRiskContext {
   readonly peakEquityMicros: string
   readonly committedXenonTripleRisk?: boolean
   readonly committedEntryReferencePriceMicros?: string
+  readonly committedF1HedgeHeldDirSymbols?: readonly string[]
 }
 
 export class ReconciliationStoreError extends Data.TaggedError('ReconciliationStoreError')<{

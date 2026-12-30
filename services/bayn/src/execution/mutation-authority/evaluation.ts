@@ -9,6 +9,9 @@ import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
 import { cappedMicros, xenonPaperEntryLimits } from '../../jev/xenon-capital'
 import { quantityScale } from '../../quantity'
 import { divideUp } from '../../risk/account-protection'
+import { evaluateFundedF1Pair } from '../../strategy/xenon-intraday-core/opening-pair-economics'
+import { defaultXenonIntradayCorePolicy } from '../../strategy/xenon-intraday-core/policy'
+import { usdToNotionalMicros } from '../../strategy/xenon-intraday-core/signals'
 import type { ExecutionCapitalLimits, MutationExecutionAuthority } from '../authority'
 import { OrderSide as IntentOrderSide, isBracketProtection, submittedBrokerOrderCount, type Intent } from '../contracts'
 import { jevBracketRiskBudgets, validateBracketRisk } from './bracket-risk'
@@ -304,6 +307,52 @@ export const validateExecutionCapitalLimits = (
       limitMicros: effectiveMaxNetMicros.toString(),
       projectedMicros: projectedNetExposure.toString(),
     })
+  }
+
+  if (
+    isV8PaperEntry &&
+    context.committedF1HedgeHeldDirSymbols !== undefined &&
+    context.committedF1HedgeHeldDirSymbols.length > 0
+  ) {
+    const hedgeSide = intent.side === IntentOrderSide.Buy ? 'LONG' : 'SHORT'
+    const dirSide = hedgeSide === 'LONG' ? 'SHORT' : 'LONG'
+    const heldDirSet = new Set(context.committedF1HedgeHeldDirSymbols)
+    let heldDirExposureMicros = 0n
+    let wrongSide = false
+    for (const position of snapshot.positions) {
+      if (position.symbol === intent.symbol || !heldDirSet.has(position.symbol)) continue
+      const qty = BigInt(position.quantityAtoms)
+      if (qty === 0n) continue
+      if (hedgeSide === 'LONG' ? qty > 0n : qty < 0n) {
+        wrongSide = true
+        break
+      }
+      heldDirExposureMicros += absolute(BigInt(position.marketValueMicros))
+    }
+    const minOrderNotionalMicros = usdToNotionalMicros(defaultXenonIntradayCorePolicy.minOrderNotionalUsd)
+    const f1Check = wrongSide
+      ? { admitted: false as const, reason: 'WRONG_RELATIVE_DIRECTION' as const }
+      : evaluateFundedF1Pair({
+          hedgeSide,
+          dirSide,
+          hedgeNotionalMicros: brokerOrderNotional,
+          dirNotionalMicros: heldDirExposureMicros,
+          hedgeExposureNotionalMicros: proposedExposureNotional,
+          dirExposureNotionalMicros: heldDirExposureMicros,
+          unfilledHedgeNotionalMicros:
+            intentExposureNotional < brokerOrderNotional ? intentExposureNotional : brokerOrderNotional,
+          minOrderNotionalMicros,
+        })
+    if (!f1Check.admitted && f1Check.reason !== null) {
+      return Result.fail({
+        _tag: 'F1HedgeExposureReversal',
+        symbol: intent.symbol,
+        reason: f1Check.reason,
+        hedgeNotionalMicros: brokerOrderNotional.toString(),
+        hedgeExposureNotionalMicros: proposedExposureNotional.toString(),
+        heldDirExposureMicros: heldDirExposureMicros.toString(),
+      })
+    }
   }
 
   const projectedDailyTradedNotional = BigInt(context.currentDailyTradedNotionalMicros) + proposedOrderNotional
