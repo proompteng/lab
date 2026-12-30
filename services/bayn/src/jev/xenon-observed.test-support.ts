@@ -38,6 +38,7 @@ import {
 } from './v59-xenon-candidate-request'
 import { v59SessionFixture } from './v59-xenon-cutover.test-support'
 import type { XenonFeatureInputs } from './v59-xenon-jev-questions'
+import { normalizedXenonHoldings } from './xenon-risk.test-support'
 import { xenonEntryOrdersWithFeatures } from './xenon-signals'
 
 const fixtureRequest = streamingFixtureRequest()
@@ -319,31 +320,28 @@ export const makeObservedEntryFixture = (options: ObservedEntryFixtureOptions = 
   const origin = minute - (minute % 15) >= 45 && minute % 15 <= 2 ? minute - (minute % 15) : minute
   const basePortfolio = xenonOpeningPortfolioAt(observedAt)
   const accountId = basePortfolio.brokerState.account.accountId
-  const positions =
-    options.heldPosition === undefined
+  const { heldPosition } = options
+  const short = heldPosition?.side === 'SHORT'
+  const { positions, orders } = normalizedXenonHoldings(
+    heldPosition === undefined
       ? []
-      : (() => {
-          const qty = (options.heldPosition.side === 'LONG' ? 10n : -10n) * quantityScale
-          const price = 100_000_000n
-          const mv = (qty * price) / quantityScale
-          return [
-            {
-              schemaVersion: 'bayn.position.v2' as const,
-              accountId,
-              symbol: options.heldPosition.symbol,
-              quantityAtoms: qty.toString(),
-              averageEntryPriceMicros: price.toString(),
-              costBasisMicros: mv.toString(),
-              marketPriceMicros: price.toString(),
-              marketValueMicros: mv.toString(),
-              unrealizedPnlMicros: '0',
-              observedAt,
-            },
-          ]
-        })()
+      : [
+          {
+            symbol: heldPosition.symbol,
+            quantityAtoms: ((short ? -10n : 10n) * quantityScale).toString(),
+            marketPriceMicros: '100000000',
+            stopPriceMicros: short ? '101500000' : '98500000',
+            stopLimitPriceMicros: short ? '101710000' : '98300000',
+            profitLimitPriceMicros: short ? '85000000' : '115000000',
+          },
+        ],
+    accountId,
+    observedAt,
+  )
   const brokerStateBase = {
     ...basePortfolio.brokerState,
     positions,
+    orders,
     positionsObservedAt: observedAt,
     ordersObservedAt: observedAt,
   }
