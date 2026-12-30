@@ -474,8 +474,8 @@ Workspaces keep running when idle. The desktop opens an existing stopped workspa
 identity and retained home. Ofz checks access, capacity and runtime ownership before execution. A temporary
 access pause preserves running intent. Quarantine and deletion can still stop execution.
 
-The controller no longer schedules idle stops or accepts power settings. When upgrading, it clears retired
-`idle-sleep/` reservations with a UID and resource-version check and leaves active run IDs intact.
+Only the run worker writes the active-run annotation. It contains the set of pinned run IDs.
+The controller leaves those IDs intact when pausing or resuming a workspace.
 Guest control admission still checks the current workspace identity and records activity before issuing guest
 authority. Admission serializes per workspace. Concurrent updates retry with jitter for up to one second.
 Retained homes have no expiry or automatic deletion deadline.
@@ -592,6 +592,8 @@ keeps it attached through the one-minute authorization wait. Reconnect or Stop c
 wins, the worker checks the same promise for a response that arrived during replay before starting another wait.
 Stop retains authorization and reconciliation states instead
 of masking them as cancellation. Neither action releases a conversation whose effects remain unknown.
+If the worker cannot deliver Stop or read the outcome, it retains the turn in `needs_reconciliation`
+and backs off. A confirmed outcome takes precedence even if the interrupt failed.
 Drain old active workflows before changing the workflow journal or snapshot contract. Keep their journals on the
 workers that started them and preserve any native terminal receipts.
 
@@ -630,7 +632,10 @@ of the preserved turn. Ofz's completed-removal record proves permanent workspace
 runs; a missing Kubernetes object supplies no such proof. Unknown outcomes retain that conversation claim. The desktop
 displays waiting, recovery, approval, cancellation, and reconciliation states. Before dispatch, the worker records active run IDs
 in a MicroVM annotation. Terminal cleanup removes only its own ID
-using MicroVM UID and resource-version preconditions.
+using MicroVM UID and resource-version preconditions. Guest access reads only the runtime epoch, desired state,
+slot binding and readiness fields from the MicroVM. Pin cleanup reads and patches only metadata. A worker
+pinned to an earlier release can finish after the controller removes unrelated fields. Drain or rebind
+active runs before changing the fields in `GuestRuntime`.
 
 Runs have a 24-hour execution budget and a 30-minute approval wait budget. Expiry requests Stop and still requires a
 terminal outcome or permanent removal receipt. Restate retains completed run and control workflows for seven days.
