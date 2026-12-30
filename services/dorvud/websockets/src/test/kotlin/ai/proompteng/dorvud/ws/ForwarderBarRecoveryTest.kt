@@ -21,6 +21,8 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.apache.kafka.clients.producer.Callback
 import org.apache.kafka.clients.producer.KafkaProducer
 import org.apache.kafka.clients.producer.ProducerRecord
@@ -369,5 +371,204 @@ class ForwarderBarRecoveryTest {
         app.stop()
         client.close()
       }
+    }
+
+  @Test
+  fun `delivers timely rest correction after live websocket bar without republishing unchanged bars`() =
+    runBlocking {
+      val multiConfig =
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "ALPACA_FEED" to "iex",
+            "SYMBOLS" to "SNDK,SPY",
+            "ENABLE_BARS_BACKFILL" to "true",
+            "TOPIC_BARS_1M" to "bars",
+          ),
+        )
+      val sndkOriginal =
+        AlpacaBar(
+          symbol = "SNDK",
+          open = 86.89,
+          high = 87.08,
+          low = 86.34,
+          close = 87.02,
+          volume = 23796.0,
+          vwap = 86.670217,
+          tradeCount = 308,
+          timestamp = "2026-12-30T14:35:00Z",
+        )
+      val spyBar =
+        AlpacaBar(
+          symbol = "SPY",
+          open = 728.28,
+          high = 728.58,
+          low = 728.28,
+          close = 728.455,
+          volume = 2776.0,
+          vwap = 728.446239,
+          tradeCount = 62,
+          timestamp = "2026-12-30T14:35:00Z",
+        )
+      var now = Instant.parse("2026-12-30T14:36:00.173Z")
+      val restBody =
+        """
+        {"bars":{
+          "SNDK":[{"t":"2026-12-30T14:35:00Z","o":86.89,"h":87.08,"l":86.34,"c":86.98,"v":24172,"n":313,"vw":86.674842}],
+          "SPY":[{"t":"2026-12-30T14:35:00Z","o":728.28,"h":728.58,"l":728.28,"c":728.455,"v":2776,"n":62,"vw":728.446239}]
+        },"next_page_token":null}
+        """.trimIndent()
+      val client =
+        HttpClient(
+          MockEngine {
+            respond(restBody, headers = headersOf(HttpHeaders.ContentType, "application/json"))
+          },
+        )
+      val records = ConcurrentLinkedQueue<ProducerRecord<String, String>>()
+      val kafkaProducer = producer(records)
+      val app = ForwarderApp(multiConfig, nowMs = { now.toEpochMilli() }, httpClient = client)
+      val sequence = SeqTracker()
+      try {
+        app.handleCoreMarketDataMessage(sndkOriginal, kafkaProducer)
+        app.handleCoreMarketDataMessage(spyBar, kafkaProducer)
+        assertEquals(2, records.size)
+
+        now = Instant.parse("2026-12-30T14:36:35Z")
+        app.reconcileBars(kafkaProducer, sequence, listOf("SNDK", "SPY"))
+        assertEquals(3, records.size)
+        val correction = Json.decodeFromString<Envelope<JsonElement>>(records.last().value())
+        assertEquals("SNDK", correction.symbol)
+        assertEquals("updatedBars", correction.channel)
+        assertEquals("rest", correction.source)
+        assertEquals("iex", correction.feed)
+        assertEquals("real_time_exchange_only", correction.delayClass)
+        assertEquals("regular", correction.marketSession)
+        assertTrue(correction.isFinal)
+        assertEquals(2, correction.version)
+        assertEquals("2026-12-30T14:35:00Z", correction.eventTs.toString())
+        assertEquals(now, correction.ingestTs)
+        assertEquals("u", correction.payload.jsonObject.getValue("T").jsonPrimitive.content)
+        assertEquals(86.98, correction.payload.jsonObject.getValue("c").jsonPrimitive.content.toDouble())
+        assertEquals(24172.0, correction.payload.jsonObject.getValue("v").jsonPrimitive.content.toDouble())
+        assertEquals(313L, correction.payload.jsonObject.getValue("n").jsonPrimitive.content.toLong())
+
+        now = Instant.parse("2026-12-30T14:37:35Z")
+        app.reconcileBars(kafkaProducer, sequence, listOf("SNDK", "SPY"))
+        assertEquals(3, records.size)
+      } finally {
+        app.stop()
+        client.close()
+      }
+    }
+
+  @Test
+  fun `retries failed kafka acknowledgement for rest correction and skips once acknowledged`() =
+    runBlocking {
+      val records = ConcurrentLinkedQueue<ProducerRecord<String, String>>()
+      var failing = false
+      val kafkaProducer = producer(records) { if (failing) IllegalStateException("Kafka send failed") else null }
+      val original =
+        AlpacaBar(
+          symbol = "SPY",
+          open = 100.0,
+          high = 101.0,
+          low = 99.0,
+          close = 100.5,
+          volume = 10.0,
+          vwap = 100.2,
+          tradeCount = 2,
+          timestamp = "2026-09-18T19:59:00Z",
+        )
+      val correctedBody =
+        """{"bars":{"SPY":[{"t":"2026-09-18T19:59:00Z","o":100,"h":101,"l":99,"c":100.25,"v":14,"n":3,"vw":100.18}]},"next_page_token":null}"""
+      val client = HttpClient(MockEngine { respond(correctedBody) })
+      val app = ForwarderApp(config, nowMs = { Instant.parse("2026-09-18T20:01:00Z").toEpochMilli() }, httpClient = client)
+      val sequence = SeqTracker()
+      try {
+        app.handleCoreMarketDataMessage(original, kafkaProducer)
+        failing = true
+        assertFailsWith<IllegalStateException> { app.reconcileBars(kafkaProducer, sequence, listOf("SPY")) }
+        failing = false
+        app.reconcileBars(kafkaProducer, sequence, listOf("SPY"))
+        app.reconcileBars(kafkaProducer, sequence, listOf("SPY"))
+        val envelopes = records.map { Json.decodeFromString<Envelope<JsonElement>>(it.value()) }
+        assertEquals(listOf("bars", "updatedBars", "updatedBars"), envelopes.map { it.channel })
+      } finally {
+        app.stop()
+        client.close()
+      }
+    }
+
+  @Test
+  fun `does not overwrite concurrent live websocket delivery with stale rest snapshot`() =
+    runBlocking {
+      val fetchEntered = CompletableDeferred<Unit>()
+      val allowFetchReturn = CompletableDeferred<Unit>()
+      val staleBody =
+        """{"bars":{"SPY":[{"t":"2026-09-18T19:59:00Z","o":100,"h":101,"l":99,"c":100.5,"v":10,"n":2,"vw":100.2}]},"next_page_token":null}"""
+      val client =
+        HttpClient(
+          MockEngine {
+            fetchEntered.complete(Unit)
+            allowFetchReturn.await()
+            respond(staleBody)
+          },
+        )
+      val records = ConcurrentLinkedQueue<ProducerRecord<String, String>>()
+      val kafkaProducer = producer(records)
+      val now = Instant.parse("2026-09-18T20:01:00Z")
+      val app = ForwarderApp(config, nowMs = { now.toEpochMilli() }, httpClient = client)
+      val recovery = launch { app.reconcileBars(kafkaProducer, SeqTracker(), listOf("SPY")) }
+      try {
+        withTimeout(5_000) { fetchEntered.await() }
+        val liveBar =
+          AlpacaBar(
+            symbol = "SPY",
+            open = 100.0,
+            high = 101.0,
+            low = 99.0,
+            close = 100.25,
+            volume = 14.0,
+            vwap = 100.18,
+            tradeCount = 3,
+            timestamp = "2026-09-18T19:59:00Z",
+          )
+        app.handleCoreMarketDataMessage(liveBar, kafkaProducer)
+        allowFetchReturn.complete(Unit)
+        withTimeout(5_000) { recovery.join() }
+        val envelopes = records.map { Json.decodeFromString<Envelope<JsonElement>>(it.value()) }
+        assertEquals(1, envelopes.size)
+        assertEquals("ws", envelopes.single().source)
+        assertEquals("bars", envelopes.single().channel)
+        assertEquals(14.0, envelopes.single().payload.jsonObject.getValue("v").jsonPrimitive.content.toDouble())
+      } finally {
+        recovery.cancelAndJoin()
+        app.stop()
+        client.close()
+      }
+    }
+
+  @Test
+  fun `restarted forwarder recovers bar once without republishing unchanged bar on subsequent scans`() =
+    runBlocking {
+      val body =
+        """{"bars":{"SPY":[{"t":"2026-09-18T19:59:00Z","o":100,"h":101,"l":99,"c":100.25,"v":14,"n":3,"vw":100.18}]},"next_page_token":null}"""
+      val records = ConcurrentLinkedQueue<ProducerRecord<String, String>>()
+      val kafkaProducer = producer(records)
+      repeat(2) {
+        val client = HttpClient(MockEngine { respond(body) })
+        val app = ForwarderApp(config, nowMs = { Instant.parse("2026-09-18T20:01:00Z").toEpochMilli() }, httpClient = client)
+        try {
+          val sequence = SeqTracker()
+          app.reconcileBars(kafkaProducer, sequence, listOf("SPY"))
+          app.reconcileBars(kafkaProducer, sequence, listOf("SPY"))
+        } finally {
+          app.stop()
+          client.close()
+        }
+      }
+      assertEquals(2, records.size)
+      assertTrue(records.all { Json.decodeFromString<Envelope<JsonElement>>(it.value()).channel == "bars" })
     }
 }

@@ -10,6 +10,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class BarRecoveryTest {
   private val now = Instant.parse("2026-09-18T20:01:30Z")
@@ -32,13 +33,14 @@ class BarRecoveryTest {
   fun `skips acknowledged websocket bars and never fills absent or unfinished minutes`() =
     runBlocking {
       val recovery = BarRecovery(Duration.ofHours(120))
-      recovery.recordDelivered("SPY", Instant.parse(closing.timestamp))
+      recovery.recordDelivered("SPY", Instant.parse(closing.timestamp), BarValues.from(closing))
       val result =
         recovery.reconcile(now, setOf("SPY"), { listOf(closing, bar("2026-09-18T20:01:00Z")) }) {
           error("acknowledged or incomplete bar was republished")
         }
       assertEquals(1, result.observed)
       assertEquals(0, result.published)
+      assertEquals(0, result.corrections)
       val empty = recovery.reconcile(now.plusSeconds(60), setOf("SPY"), { emptyList() }) { error("invented bar") }
       assertEquals(0, empty.observed)
       assertEquals(Instant.parse("2026-09-18T19:56:00Z"), empty.window.start)
@@ -65,9 +67,10 @@ class BarRecoveryTest {
       val first = CompletableDeferred<Unit>()
       val failedBar = closing.copy(symbol = "AMZN")
       assertFailsWith<IllegalStateException> {
-        recovery.reconcile(now, setOf("SPY", "AMZN"), { listOf(closing, failedBar) }) { bar ->
+        recovery.reconcile(now, setOf("SPY", "AMZN"), { listOf(closing, failedBar) }) { publication ->
+          val bar = publication.bar
           if (bar.symbol == "SPY") {
-            recovery.recordDelivered(bar.symbol, Instant.parse(bar.timestamp))
+            recovery.recordDelivered(bar.symbol, Instant.parse(bar.timestamp), BarValues.from(bar))
             first.complete(Unit)
           } else {
             first.await()
@@ -76,9 +79,10 @@ class BarRecoveryTest {
         }
       }
       val sent = mutableListOf<String>()
-      val retry = recovery.reconcile(now.plusSeconds(60), setOf("SPY", "AMZN"), { listOf(closing, failedBar) }) { sent += it.symbol }
+      val retry = recovery.reconcile(now.plusSeconds(60), setOf("SPY", "AMZN"), { listOf(closing, failedBar) }) { sent += it.bar.symbol }
       assertEquals(listOf("AMZN"), sent)
       assertEquals(1, retry.published)
+      assertEquals(0, retry.corrections)
       assertEquals(Instant.parse("2026-09-18T08:02:00Z"), retry.window.start)
     }
 
@@ -137,8 +141,218 @@ class BarRecoveryTest {
       val sent = mutableListOf<AlpacaBar>()
       repeat(2) {
         val recovery = BarRecovery(Duration.ofHours(12))
-        assertEquals(1, recovery.reconcile(now, setOf("SPY"), { listOf(closing) }) { sent += it }.published)
+        assertEquals(1, recovery.reconcile(now, setOf("SPY"), { listOf(closing) }) { sent += it.bar }.published)
       }
       assertEquals(listOf(closing, closing), sent)
+    }
+
+  @Test
+  fun `publishes only changed bar as correction among many unchanged bars and handles subsequent revision`() =
+    runBlocking {
+      val scanNow = Instant.parse("2026-12-30T14:40:00Z")
+      val sndkOriginal =
+        AlpacaBar(
+          symbol = "SNDK",
+          open = 86.89,
+          high = 87.08,
+          low = 86.34,
+          close = 87.02,
+          volume = 23796.0,
+          vwap = 86.670217,
+          tradeCount = 308,
+          timestamp = "2026-12-30T14:35:00Z",
+        )
+      val sndkCorrected =
+        sndkOriginal.copy(
+          close = 86.98,
+          volume = 24172.0,
+          vwap = 86.674842,
+          tradeCount = 313,
+        )
+      val sndkRevisedAgain = sndkCorrected.copy(volume = 24200.0, tradeCount = 314)
+      val unchanged =
+        (0..4).map { offset ->
+          bar(Instant.parse("2026-12-30T14:35:00Z").plusSeconds(offset * 60L).toString(), "SPY")
+        }
+      val recovery = BarRecovery(Duration.ofHours(12))
+      recovery.recordDelivered("SNDK", Instant.parse(sndkOriginal.timestamp), BarValues.from(sndkOriginal))
+      unchanged.forEach { recovery.recordDelivered(it.symbol, Instant.parse(it.timestamp), BarValues.from(it)) }
+
+      val firstSent = mutableListOf<BarRecoveryPublication>()
+      val first = recovery.reconcile(scanNow, setOf("SNDK", "SPY"), { unchanged + sndkCorrected }) { firstSent += it }
+      assertEquals(6, first.observed)
+      assertEquals(1, first.published)
+      assertEquals(1, first.corrections)
+      assertEquals(listOf(BarRecoveryPublication(sndkCorrected, correction = true)), firstSent)
+
+      val second =
+        recovery.reconcile(scanNow.plusSeconds(60), setOf("SNDK", "SPY"), { unchanged + sndkCorrected }) {
+          error("unchanged corrected bar was republished")
+        }
+      assertEquals(0, second.published)
+      assertEquals(0, second.corrections)
+
+      val thirdSent = mutableListOf<BarRecoveryPublication>()
+      val third =
+        recovery.reconcile(scanNow.plusSeconds(120), setOf("SNDK", "SPY"), { unchanged + sndkRevisedAgain }) { thirdSent += it }
+      assertEquals(1, third.published)
+      assertEquals(1, third.corrections)
+      assertEquals(listOf(BarRecoveryPublication(sndkRevisedAgain, correction = true)), thirdSent)
+    }
+
+  @Test
+  fun `detects changes in every market value field and ignores identical values including nulls`() =
+    runBlocking {
+      val baseTime = Instant.parse("2026-12-30T14:35:00Z")
+      val base =
+        AlpacaBar(
+          symbol = "SPY",
+          open = 100.0,
+          high = 101.0,
+          low = 99.0,
+          close = 100.5,
+          volume = 1000.0,
+          vwap = null,
+          tradeCount = null,
+          timestamp = baseTime.toString(),
+        )
+      val variants =
+        listOf(
+          base.copy(open = 100.01),
+          base.copy(high = 101.01),
+          base.copy(low = 98.99),
+          base.copy(close = 100.51),
+          base.copy(volume = 1001.0),
+          base.copy(vwap = 100.25),
+          base.copy(tradeCount = 1L),
+        )
+      val scanNow = Instant.parse("2026-12-30T14:38:00Z")
+      val identicalRecovery = BarRecovery(Duration.ofHours(12))
+      identicalRecovery.recordDelivered("SPY", baseTime, BarValues.from(base))
+      assertEquals(
+        0,
+        identicalRecovery.reconcile(scanNow, setOf("SPY"), { listOf(base.copy()) }) { error("null-identical bar republished") }.published,
+      )
+      for (changed in variants) {
+        val recovery = BarRecovery(Duration.ofHours(12))
+        recovery.recordDelivered("SPY", baseTime, BarValues.from(base))
+        val sent = mutableListOf<BarRecoveryPublication>()
+        val result = recovery.reconcile(scanNow, setOf("SPY"), { listOf(changed) }) { sent += it }
+        assertEquals(1, result.published, "expected publish for $changed")
+        assertEquals(1, result.corrections, "expected correction for $changed")
+        assertEquals(listOf(BarRecoveryPublication(changed, correction = true)), sent)
+      }
+    }
+
+  @Test
+  fun `failed correction keeps prior values and retries as correction while preserving acked bars`() =
+    runBlocking {
+      val scanNow = Instant.parse("2026-12-30T14:40:00Z")
+      val original = closing.copy(symbol = "SNDK", timestamp = "2026-12-30T14:35:00Z")
+      val corrected = original.copy(volume = 50.0, tradeCount = 5)
+      val newBar = closing.copy(symbol = "SPY", timestamp = "2026-12-30T14:36:00Z")
+      val recovery = BarRecovery(Duration.ofHours(12))
+      recovery.recordDelivered("SNDK", Instant.parse(original.timestamp), BarValues.from(original))
+      val spyAcked = CompletableDeferred<Unit>()
+      assertFailsWith<IllegalStateException> {
+        recovery.reconcile(scanNow, setOf("SNDK", "SPY"), { listOf(newBar, corrected) }) { publication ->
+          if (publication.bar.symbol == "SPY") {
+            recovery.recordDelivered("SPY", Instant.parse(newBar.timestamp), BarValues.from(newBar))
+            spyAcked.complete(Unit)
+          } else {
+            spyAcked.await()
+            error("correction broker ack failed")
+          }
+        }
+      }
+      val sent = mutableListOf<BarRecoveryPublication>()
+      val retry = recovery.reconcile(scanNow.plusSeconds(60), setOf("SNDK", "SPY"), { listOf(newBar, corrected) }) { sent += it }
+      assertEquals(1, retry.published)
+      assertEquals(1, retry.corrections)
+      assertEquals(listOf(BarRecoveryPublication(corrected, correction = true)), sent)
+    }
+
+  @Test
+  fun `concurrent live delivery during fetch prevents stale overwrite and schedules recheck beyond five minutes`() =
+    runBlocking {
+      val barTime = Instant.parse("2026-12-30T14:35:00Z")
+      val stale = closing.copy(symbol = "SNDK", timestamp = barTime.toString(), close = 87.02, volume = 100.0)
+      val live = stale.copy(close = 86.98, volume = 120.0)
+      val corrected = stale.copy(close = 86.95, volume = 150.0)
+      val recovery = BarRecovery(Duration.ofHours(12))
+      val firstNow = Instant.parse("2026-12-30T14:40:00Z")
+      val sent = mutableListOf<BarRecoveryPublication>()
+      val first =
+        recovery.reconcile(
+          now = firstNow,
+          symbols = setOf("SNDK"),
+          fetch = {
+            recovery.recordLiveDeliveryStarted("SNDK", barTime)
+            recovery.recordDelivered(
+              "SNDK",
+              barTime,
+              BarValues.from(live),
+              BarRevision(firstNow.plusSeconds(1), 2),
+              live = true,
+            )
+            listOf(stale)
+          },
+          publish = { sent += it },
+        )
+      assertEquals(0, first.published)
+      assertTrue(sent.isEmpty())
+
+      // Advance 10 minutes (> 5m incremental lookback, < 1h full scan) to confirm pendingRecheck pulls start back.
+      val secondNow = Instant.parse("2026-12-30T14:50:00Z")
+      val second =
+        recovery.reconcile(
+          now = secondNow,
+          symbols = setOf("SNDK"),
+          fetch = { window ->
+            assertEquals(barTime, window.start)
+            listOf(corrected)
+          },
+          publish = { sent += it },
+        )
+      assertEquals(1, second.published)
+      assertEquals(1, second.corrections)
+      assertEquals(listOf(BarRecoveryPublication(corrected, correction = true)), sent)
+
+      val third =
+        recovery.reconcile(
+          now = secondNow.plusSeconds(60),
+          symbols = setOf("SNDK"),
+          fetch = { window ->
+            assertEquals(Instant.parse("2026-12-30T14:45:00Z"), window.start)
+            emptyList()
+          },
+          publish = { error("recheck should have cleared") },
+        )
+      assertEquals(0, third.published)
+    }
+
+  @Test
+  fun `out of order acknowledgement keeps newer revision and hourly scan catches late correction`() =
+    runBlocking {
+      val barTime = Instant.parse("2026-12-30T14:35:00Z")
+      val older = closing.copy(symbol = "SNDK", timestamp = barTime.toString(), close = 87.02, volume = 100.0)
+      val newer = older.copy(close = 86.98, volume = 120.0)
+      val recovery = BarRecovery(Duration.ofHours(12))
+      recovery.recordDelivered("SNDK", barTime, BarValues.from(newer), BarRevision(barTime.plusSeconds(90), 2))
+      recovery.recordDelivered("SNDK", barTime, BarValues.from(older), BarRevision(barTime.plusSeconds(60), 1))
+
+      val initial =
+        recovery.reconcile(Instant.parse("2026-12-30T14:40:00Z"), setOf("SNDK"), { listOf(newer) }) {
+          error("stale ack overwrote newer revision")
+        }
+      assertEquals(0, initial.published)
+
+      val lateCorrection = newer.copy(volume = 140.0, tradeCount = 12)
+      val sent = mutableListOf<BarRecoveryPublication>()
+      val hourly =
+        recovery.reconcile(Instant.parse("2026-12-30T15:40:00Z"), setOf("SNDK"), { listOf(lateCorrection) }) { sent += it }
+      assertEquals(1, hourly.published)
+      assertEquals(1, hourly.corrections)
+      assertEquals(listOf(BarRecoveryPublication(lateCorrection, correction = true)), sent)
     }
 }
