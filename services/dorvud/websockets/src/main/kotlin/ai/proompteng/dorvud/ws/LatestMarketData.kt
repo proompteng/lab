@@ -206,8 +206,14 @@ internal class LatestMarketDataPoller(
   private val baseUrl: String,
   private val rest: AlpacaRestClient,
   private val nowMs: () -> Long,
-  private val liveWebsocketSymbolsByChannel: () -> Map<String, Set<String>> = { emptyMap() },
+  private val liveWebsocketSymbolsByChannel: () -> Map<String, Set<String>>,
 ) {
+  constructor(
+    config: LatestMarketDataConfig,
+    baseUrl: String,
+    rest: AlpacaRestClient,
+    nowMs: () -> Long,
+  ) : this(config, baseUrl, rest, nowMs, { emptyMap() })
   private val acknowledged = ConcurrentHashMap<Pair<String, String>, Envelope<JsonElement>>()
 
   private fun symbols(channel: LatestMarketDataChannel): List<String> =

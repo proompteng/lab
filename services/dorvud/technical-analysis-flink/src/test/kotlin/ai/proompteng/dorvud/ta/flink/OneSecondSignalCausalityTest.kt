@@ -23,6 +23,7 @@ import org.apache.flink.streaming.api.watermark.Watermark
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord
 import org.apache.flink.streaming.util.KeyedOneInputStreamOperatorTestHarness
 import org.apache.flink.streaming.util.KeyedTwoInputStreamOperatorTestHarness
+import org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness
 import org.apache.flink.util.Collector
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream

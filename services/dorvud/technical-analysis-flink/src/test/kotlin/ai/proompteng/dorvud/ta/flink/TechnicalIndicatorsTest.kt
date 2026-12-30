@@ -116,8 +116,8 @@ class TechnicalIndicatorsTest {
       if (index >= 14) assertEquals(rsi.getValue(index).doubleValue(), indicatorRsi(contiguous) ?: error("RSI unavailable"), 1e-8)
     }
     assertEquals(
-      indicatorVolatility(contiguous, 60, sec),
-      oneSecondIndicatorVolatility(contiguous, 60),
+      assertNotNull(indicatorVolatility(contiguous, 60, sec)),
+      assertNotNull(oneSecondIndicatorVolatility(contiguous, 60)),
       1e-12,
     )
 
