@@ -3764,7 +3764,7 @@ data:
               )
               unless on()
               (
-                sum(ci_workflows_completed{workflow="bayn-premarket.yml",event="schedule",window="1h",outcome="success"}) > 0
+                sum(ci_jobs_completed{workflow="bayn-premarket.yml",job_family="replay",event="workflow_dispatch",window="1h",outcome="success"}) > 0
               )
             for: 0s
             labels:
@@ -3776,8 +3776,9 @@ data:
               email_title: Bayn premarket replay deadline
               summary: BAYN lacks a successful premarket replay
               description: |
-                No successful scheduled BAYN premarket workflow was visible in the last hour.
-                This check also clears at the open. Verify the workflow completion time
+                No successful strict preopen BAYN replay job (`job_family="replay"`) dispatched by
+                `arc/bayn-premarket-dispatch` was visible in the last hour.
+                This check also clears at the open. Verify the CronJob dispatch, workflow completion time,
                 and the BaynJevRehearsal/daily/status receipt. This alert does not change trading authority.
               runbook_url: docs/runbooks/bayn-cycle-operations.md
           - alert: BaynExecutionWindowUnready
