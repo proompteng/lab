@@ -1375,7 +1375,7 @@ describe('V60 short eligibility transport, freshness, and consistency', () => {
         fixture,
         policy,
         brokerState,
-        pricingQuoteOverride: options.pricingQuote,
+        ...(options.pricingQuote === undefined ? {} : { pricingQuoteOverride: options.pricingQuote }),
         onPricingSnapshot: () => {
           pricingEntered = true
         },
