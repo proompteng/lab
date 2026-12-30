@@ -276,7 +276,9 @@ const withAtomicCloseIntentCommit = (
     const wrapBind =
       (
         operation: 'bind' | 'bind-replan',
-        doBind: (closure: ExecutionCycleClosure) => Effect.Effect<ExecutionCycleClosure, ExecutionCycleClosureStoreError>,
+        doBind: (
+          closure: ExecutionCycleClosure,
+        ) => Effect.Effect<ExecutionCycleClosure, ExecutionCycleClosureStoreError>,
       ) =>
       (closure: ExecutionCycleClosure): Effect.Effect<ExecutionCycleClosure, ExecutionCycleClosureStoreError> =>
         Effect.gen(function* () {

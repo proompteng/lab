@@ -6,18 +6,13 @@ import { atTestTime } from '../effect-test-support'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerRead } from '../broker/alpaca/model'
 import { CycleStore, type CycleStoreShape } from '../cycle/store/model'
-import { ExecutionCycleClosureStoreError, makeExecutionCycleClosure, type ExecutionCycleClosure } from '../db/execution-cycle-closure'
 import {
-  IntentState,
-  OrderSide,
-  TerminalOutcome,
-  type Position,
-} from '../execution/contracts'
-import {
-  IntentStoreError,
-  type IntentStoreService,
-  type StoredIntent,
-} from '../execution/intents/domain'
+  ExecutionCycleClosureStoreError,
+  makeExecutionCycleClosure,
+  type ExecutionCycleClosure,
+} from '../db/execution-cycle-closure'
+import { IntentState, OrderSide, TerminalOutcome, type Position } from '../execution/contracts'
+import { IntentStoreError, type IntentStoreService, type StoredIntent } from '../execution/intents/domain'
 import { MutationEventType, type MutationEvent } from '../execution/mutations/model'
 import type { ExecutionProgram } from '../execution/runtime-program'
 import { WriterFence, type WriterFenceService } from '../execution/writer-fence'
@@ -86,7 +81,12 @@ const seedFilledEntries = (fixture: Awaited<ReturnType<typeof executionLifecycle
     const decision = fixture.document.deltaRisk[index]?.evaluation.decision
     if (decision === undefined) throw new Error('missing entry risk decision')
     records.set(intent.intentId, {
-      ...storedIntent({ ...intent, riskDecisionId: decision.decisionId }, IntentState.Terminal, at, TerminalOutcome.Filled),
+      ...storedIntent(
+        { ...intent, riskDecisionId: decision.decisionId },
+        IntentState.Terminal,
+        at,
+        TerminalOutcome.Filled,
+      ),
       decision,
     })
   })
@@ -335,7 +335,10 @@ describe('atomic close bind and commitClosing coalescing', () => {
             },
           ),
         ).pipe(
-          Effect.provideService(CycleStore, cycleStoreFixture({ readOldestUnfinished: () => Effect.succeed(Option.some(fixture.boundCycle)) })),
+          Effect.provideService(
+            CycleStore,
+            cycleStoreFixture({ readOldestUnfinished: () => Effect.succeed(Option.some(fixture.boundCycle)) }),
+          ),
           Effect.provideService(BrokerRead, services.brokerRead),
           withFixtureIntentStore({
             ...noProtection,
@@ -450,7 +453,10 @@ describe('atomic close bind and commitClosing coalescing', () => {
           { _tag: 'CloseOnly', executionProgram: sandboxExecutionProgram() },
         ),
       ).pipe(
-        Effect.provideService(CycleStore, cycleStoreFixture({ readOldestUnfinished: () => Effect.succeed(Option.some(fixture.boundCycle)) })),
+        Effect.provideService(
+          CycleStore,
+          cycleStoreFixture({ readOldestUnfinished: () => Effect.succeed(Option.some(fixture.boundCycle)) }),
+        ),
         Effect.provideService(BrokerRead, services.brokerRead),
         withFixtureIntentStore(closingIntentStore),
         withFixtureMutationStore({
@@ -549,7 +555,10 @@ describe('atomic close bind and commitClosing coalescing', () => {
           { _tag: 'Mutation', executionProgram: sandboxExecutionProgram() },
         ),
       ).pipe(
-        Effect.provideService(CycleStore, cycleStoreFixture({ readOldestUnfinished: () => Effect.succeed(Option.some(fixture.boundCycle)) })),
+        Effect.provideService(
+          CycleStore,
+          cycleStoreFixture({ readOldestUnfinished: () => Effect.succeed(Option.some(fixture.boundCycle)) }),
+        ),
         Effect.provideService(BrokerRead, services.brokerRead),
         withFixtureIntentStore(closingIntentStore),
         withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
