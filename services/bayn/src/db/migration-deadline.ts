@@ -156,9 +156,8 @@ export const withMigrationRetry = <R>(
 export const withMigrationDeadline = <R>(
   migration: Effect.Effect<void, DatabaseError, R>,
   operationTimeoutMs: number,
-  policyOverrides?: Partial<MigrationRetryPolicy>,
 ): Effect.Effect<void, DatabaseError, R> =>
-  withMigrationRetry(migration, policyOverrides).pipe(
+  migration.pipe(
     Effect.timeoutOrElse({
       duration: operationTimeoutMs,
       orElse: () =>

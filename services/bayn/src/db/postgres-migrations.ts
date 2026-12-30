@@ -1,12 +1,17 @@
 import { PgClient, PgMigrator } from '@effect/sql-pg'
 import { Effect, Layer, Schema } from 'effect'
 import type { Connection } from 'effect/sql/SqlConnection'
-import { isSqlError, type SqlError } from 'effect/sql/SqlError'
+import { isSqlError } from 'effect/sql/SqlError'
 
 import type { RuntimeConfig } from '../config/model'
 import { classifyDatabaseError, databaseError, DatabaseError } from './database-error'
 import { migrationLoader } from './migrations'
-import { migrationTimeoutMs, withMigrationRetry, type MigrationRetryPolicy } from './migration-deadline'
+import {
+  migrationTimeoutMs,
+  withMigrationDeadline,
+  withMigrationRetry,
+  type MigrationRetryPolicy,
+} from './migration-deadline'
 import { PostgresClientLive } from './postgres-client'
 
 export const MIGRATION_STARTUP_LOCK_NAMESPACE = 1_111_578_958 // ASCII "BAYN"
@@ -17,7 +22,6 @@ export interface StartupMigrationOptions {
   readonly operationTimeoutMs?: number
   readonly retryPolicy?: Partial<MigrationRetryPolicy>
   readonly lockWaitChunkMs?: number
-  readonly lockKey?: readonly [number, number]
 }
 
 const PositiveInteger = Schema.Int.check(Schema.isGreaterThan(0))
@@ -40,19 +44,17 @@ const mapMigrationError = (cause: unknown): DatabaseError =>
       ? classifyDatabaseError('migrate', cause)
       : databaseError({ failure: 'migration', operation: 'migrate', message: 'PostgreSQL migration failed', cause })
 
-type QueryRunner = (statement: string) => Effect.Effect<ReadonlyArray<unknown>, SqlError>
-
-const inspectMigrationState = (runQuery: QueryRunner, loader: typeof migrationLoader) =>
+const inspectMigrationState = (sql: PgClient.PgClient, loader: typeof migrationLoader) =>
   Effect.gen(function* () {
     const planned = yield* loader
     const maxMigrationId = planned.reduce((max, [id]) => Math.max(max, id), 0)
     const hasDuplicateIds = new Set(planned.map(([id]) => id)).size !== planned.length
     const [boundary] = yield* decodeMigrationBoundary(
-      yield* runQuery(`
+      yield* sql`
         SELECT
           to_regclass('public.schema_migrations') IS NOT NULL AS current_exists,
           to_regclass('public.bayn_schema_migrations') IS NOT NULL AS legacy_exists
-      `),
+      `,
     )
     if (boundary.legacy_exists) {
       return yield* databaseError({
@@ -63,7 +65,7 @@ const inspectMigrationState = (runQuery: QueryRunner, loader: typeof migrationLo
     }
     if (boundary.current_exists) {
       const identities = yield* decodeMigrationIdentities(
-        yield* runQuery('SELECT migration_id, name FROM schema_migrations WHERE migration_id = 1'),
+        yield* sql`SELECT migration_id, name FROM schema_migrations WHERE migration_id = 1`,
       )
       const [initial] = identities
       if (identities.length !== 1 || initial?.name !== 'initial_schema') {
@@ -74,7 +76,7 @@ const inspectMigrationState = (runQuery: QueryRunner, loader: typeof migrationLo
         })
       }
       const [latest] = yield* decodeMigrationLatest(
-        yield* runQuery('SELECT COALESCE(max(migration_id), 0)::integer AS latest_id FROM schema_migrations'),
+        yield* sql`SELECT COALESCE(max(migration_id), 0)::integer AS latest_id FROM schema_migrations`,
       )
       if (!hasDuplicateIds && latest.latest_id >= maxMigrationId) {
         return 'up-to-date' as const
@@ -86,7 +88,7 @@ const inspectMigrationState = (runQuery: QueryRunner, loader: typeof migrationLo
 const migrateWithLoader = (loader: typeof migrationLoader) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
-    const state = yield* inspectMigrationState((statement) => sql.unsafe(statement), loader)
+    const state = yield* inspectMigrationState(sql, loader)
     if (state === 'up-to-date') return
     yield* PgMigrator.run({ loader, table: 'schema_migrations' })
   })
@@ -157,7 +159,8 @@ const waitForStartupLockChunk = (
 export const runStartupMigrations = (config: Pick<RuntimeConfig, 'postgres'>, options?: StartupMigrationOptions) => {
   const loader = options?.loader ?? migrationLoader
   const operationTimeoutMs = options?.operationTimeoutMs ?? migrationTimeoutMs
-  const [lockNamespace, lockKey] = options?.lockKey ?? [MIGRATION_STARTUP_LOCK_NAMESPACE, MIGRATION_STARTUP_LOCK_KEY]
+  const lockNamespace = MIGRATION_STARTUP_LOCK_NAMESPACE
+  const lockKey = MIGRATION_STARTUP_LOCK_KEY
   const statementTimeoutMs = Math.max(1, Math.floor(operationTimeoutMs - Math.min(5_000, operationTimeoutMs / 2)))
   const lockWaitChunkMs = Math.max(50, Math.min(options?.lockWaitChunkMs ?? 5_000, Math.floor(statementTimeoutMs / 2)))
 
@@ -170,9 +173,7 @@ export const runStartupMigrations = (config: Pick<RuntimeConfig, 'postgres'>, op
     )
     yield* Effect.gen(function* () {
       const sql = yield* PgClient.PgClient
-      const initialState = yield* inspectMigrationState((statement) => sql.unsafe(statement), loader).pipe(
-        Effect.mapError(mapMigrationError),
-      )
+      const initialState = yield* inspectMigrationState(sql, loader).pipe(Effect.mapError(mapMigrationError))
       if (initialState === 'up-to-date') return
 
       const leaseConn = yield* sql.reserve.pipe(Effect.mapError(mapMigrationError))
@@ -186,10 +187,7 @@ export const runStartupMigrations = (config: Pick<RuntimeConfig, 'postgres'>, op
             'Another worker holds the PostgreSQL startup migration lease; waiting for migrations to complete.',
           ).pipe(Effect.annotateLogs({ lockNamespace, lockKey }))
           while (!leaseHeld) {
-            const current = yield* inspectMigrationState(
-              (statement) => leaseConn.execute(statement, [], undefined),
-              loader,
-            ).pipe(Effect.mapError(mapMigrationError))
+            const current = yield* inspectMigrationState(sql, loader).pipe(Effect.mapError(mapMigrationError))
             if (current === 'up-to-date') return
             const waitOutcome = yield* waitForStartupLockChunk(leaseConn, lockNamespace, lockKey, lockWaitChunkMs).pipe(
               Effect.mapError(mapMigrationError),
@@ -198,11 +196,8 @@ export const runStartupMigrations = (config: Pick<RuntimeConfig, 'postgres'>, op
           }
         }
 
-        const afterLease = yield* inspectMigrationState((statement) => sql.unsafe(statement), loader).pipe(
-          Effect.mapError(mapMigrationError),
-        )
-        if (afterLease === 'up-to-date') return
-
+        // Recheck the durable version inside each attempt. The previous owner may have
+        // committed while this worker waited for the lease.
         const attempt = Effect.gen(function* () {
           const held = yield* isStartupLockHeld(leaseConn, lockNamespace, lockKey).pipe(
             Effect.mapError(mapMigrationError),
@@ -225,20 +220,7 @@ export const runStartupMigrations = (config: Pick<RuntimeConfig, 'postgres'>, op
     }).pipe(Effect.provideContext(context))
   }).pipe(Effect.scoped)
 
-  return run.pipe(
-    Effect.mapError(mapMigrationError),
-    Effect.timeoutOrElse({
-      duration: operationTimeoutMs,
-      orElse: () =>
-        Effect.fail(
-          databaseError({
-            failure: 'migration',
-            operation: 'migrate',
-            message: `PostgreSQL migration timed out after ${operationTimeoutMs}ms`,
-          }),
-        ),
-    }),
-  )
+  return withMigrationDeadline(run.pipe(Effect.mapError(mapMigrationError)), operationTimeoutMs)
 }
 
 export const PostgresMigrationsLive = (config: Pick<RuntimeConfig, 'postgres'>) =>

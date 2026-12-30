@@ -23,6 +23,7 @@ import {
   defaultMigrationRetryPolicy,
   migrationTimeoutMs,
   withMigrationDeadline,
+  withMigrationRetry,
 } from './migration-deadline'
 
 const wrappedMigrationError = (
@@ -214,7 +215,7 @@ test('transient transaction conflicts retry with capped exponential backoff and 
         if (attempts === 4) return Effect.fail(serializationError())
         return Effect.void
       })
-      const fiber = yield* withMigrationDeadline(migration, migrationTimeoutMs).pipe(
+      const fiber = yield* withMigrationDeadline(withMigrationRetry(migration), migrationTimeoutMs).pipe(
         Effect.result,
         Effect.forkChild({ startImmediately: true }),
       )
@@ -261,7 +262,7 @@ test('persistent transaction conflicts fail fast after the consecutive conflict 
         attempts += 1
         return Effect.fail(deadlockError())
       })
-      const fiber = yield* withMigrationDeadline(migration, migrationTimeoutMs).pipe(
+      const fiber = yield* withMigrationDeadline(withMigrationRetry(migration), migrationTimeoutMs).pipe(
         Effect.result,
         Effect.forkChild({ startImmediately: true }),
       )
@@ -296,7 +297,7 @@ test('readiness waits reset consecutive conflict streak without lifting the tota
         // Alternate reconciliation-wait and deadlock so consecutiveConflicts never exceeds 1.
         return attempts % 2 === 0 ? Effect.fail(staleReconciliationError()) : Effect.fail(deadlockError())
       })
-      const fiber = yield* withMigrationDeadline(migration, migrationTimeoutMs).pipe(
+      const fiber = yield* withMigrationDeadline(withMigrationRetry(migration), migrationTimeoutMs).pipe(
         Effect.result,
         Effect.forkChild({ startImmediately: true }),
       )
@@ -322,10 +323,12 @@ test('non-transient migration errors fail immediately on the first attempt', asy
   const fatal = wrappedMigrationError(new UnknownError({ cause: { code: '55000' }, message: 'unsettled account' }))
   const result = await Effect.runPromise(
     withMigrationDeadline(
-      Effect.suspend(() => {
-        attempts += 1
-        return Effect.fail(fatal)
-      }),
+      withMigrationRetry(
+        Effect.suspend(() => {
+          attempts += 1
+          return Effect.fail(fatal)
+        }),
+      ),
       migrationTimeoutMs,
     ).pipe(Effect.result, Effect.provide(TestClock.layer())),
   )
@@ -338,10 +341,12 @@ test('persistent stale reconciliation retries every 20s and still times out at t
   const result = await Effect.runPromise(
     Effect.gen(function* () {
       const fiber = yield* withMigrationDeadline(
-        Effect.suspend(() => {
-          attempts += 1
-          return Effect.fail(staleReconciliationError())
-        }),
+        withMigrationRetry(
+          Effect.suspend(() => {
+            attempts += 1
+            return Effect.fail(staleReconciliationError())
+          }),
+        ),
         65_000,
       ).pipe(Effect.result, Effect.forkChild({ startImmediately: true }))
       yield* TestClock.adjust('20 seconds')
