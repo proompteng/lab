@@ -5,6 +5,7 @@ import { SubmissionDenialReason } from './submission-denial'
 import { brokerAssetFixture, cachedBrokerStateFixture, submissionProjectionFixture } from './broker-state-cache.fixture'
 
 import { Cause, Clock, Effect, Exit, Fiber, Result } from 'effect'
+import { fixedCapitalPricing } from '../testing/execution-capital.test-support'
 import { TestClock } from 'effect/testing'
 
 import {
@@ -1842,9 +1843,7 @@ test.each(['Bracket', 'Oco'] as const)('final capital limits reserve every order
     defaultLimits,
     requested,
     { account: account(), positions: kind === 'Oco' ? [position()] : [], openOrders: existing },
-    BigInt(requested.notionalLimitMicros),
-    BigInt(requested.notionalLimitMicros),
-    new Map(),
+    fixedCapitalPricing(BigInt(requested.notionalLimitMicros), BigInt(requested.notionalLimitMicros), new Map()),
     {
       closeOnly: kind === 'Oco',
       maxBrokerStateAgeMs: 300000,
@@ -1917,9 +1916,7 @@ test('multi-leg openingShort allows co-held positions on other symbols while sti
     shortLimits,
     shortIntent,
     { account: marginAccount, positions: [coHeldPosition], openOrders: [coHeldOrder] },
-    100_000_000n,
-    100_000_000n,
-    new Map([['smh-prot', -110_000_000n]]),
+    fixedCapitalPricing(100_000_000n, 100_000_000n, new Map([['smh-prot', -110_000_000n]])),
     baseInput,
   )
   expect(Result.isSuccess(allowed)).toBe(true)
@@ -1936,9 +1933,7 @@ test('multi-leg openingShort allows co-held positions on other symbols while sti
     shortLimits,
     shortIntent,
     { account: marginAccount, positions: [coHeldPosition, existingShortMu], openOrders: [] },
-    100_000_000n,
-    100_000_000n,
-    new Map(),
+    fixedCapitalPricing(100_000_000n, 100_000_000n, new Map()),
     baseInput,
   )
   expect(Result.isFailure(blocked)).toBe(true)
@@ -2000,12 +1995,14 @@ test('OCO child legs sharing parentBrokerOrderId are grouped instead of double-c
       positions: [heldLong],
       openOrders: [ocoTakeProfit, ocoStopLoss],
     },
-    100_000_000n,
-    100_000_000n,
-    new Map([
-      ['oco-tp', -108_000_000n],
-      ['oco-sl', -94_900_000n],
-    ]),
+    fixedCapitalPricing(
+      100_000_000n,
+      100_000_000n,
+      new Map([
+        ['oco-tp', -108_000_000n],
+        ['oco-sl', -94_900_000n],
+      ]),
+    ),
     {
       closeOnly: false,
       maxBrokerStateAgeMs: 300000,
@@ -2196,13 +2193,15 @@ describe('Jev concurrent entry loss budget at the broker fence', () => {
       defaultLimits,
       proposed,
       { account: account(balances), positions: held, openOrders: orders },
-      BigInt(proposed.notionalLimitMicros),
-      BigInt(proposed.notionalLimitMicros),
-      new Map(
-        orders.map((o) => [
-          o.brokerOrderId,
-          (o.side === BrokerOrderSide.Sell ? -1n : 1n) * BigInt(o.limitPriceMicros!),
-        ]),
+      fixedCapitalPricing(
+        BigInt(proposed.notionalLimitMicros),
+        BigInt(proposed.notionalLimitMicros),
+        new Map(
+          orders.map((o) => [
+            o.brokerOrderId,
+            (o.side === BrokerOrderSide.Sell ? -1n : 1n) * BigInt(o.limitPriceMicros!),
+          ]),
+        ),
       ),
       {
         closeOnly,
@@ -2457,13 +2456,15 @@ describe('Jev concurrent entry loss budget at the broker fence', () => {
         dailyLimits,
         proposed,
         { account: account(balances), positions: held, openOrders: orders },
-        BigInt(proposed.notionalLimitMicros),
-        BigInt(proposed.notionalLimitMicros),
-        new Map(
-          orders.map((o) => [
-            o.brokerOrderId,
-            (o.side === BrokerOrderSide.Sell ? -1n : 1n) * BigInt(o.limitPriceMicros!),
-          ]),
+        fixedCapitalPricing(
+          BigInt(proposed.notionalLimitMicros),
+          BigInt(proposed.notionalLimitMicros),
+          new Map(
+            orders.map((o) => [
+              o.brokerOrderId,
+              (o.side === BrokerOrderSide.Sell ? -1n : 1n) * BigInt(o.limitPriceMicros!),
+            ]),
+          ),
         ),
         {
           closeOnly: false,
@@ -2627,9 +2628,7 @@ describe('Jev concurrent entry loss budget at the broker fence', () => {
       simpleLimits,
       shortMu,
       { account: account({ buyingPowerMicros: '1000000000' }), positions: [heldNvda], openOrders: [simpleSell] },
-      60_000_000n,
-      60_000_000n,
-      new Map([['simple-sell', -150_000_000n]]),
+      fixedCapitalPricing(60_000_000n, 60_000_000n, new Map([['simple-sell', -150_000_000n]])),
       {
         closeOnly: false,
         maxBrokerStateAgeMs: 300000,
@@ -2654,12 +2653,14 @@ describe('Jev concurrent entry loss budget at the broker fence', () => {
         positions: [heldNvda],
         openOrders: [simpleSell, secondSell],
       },
-      60_000_000n,
-      60_000_000n,
-      new Map([
-        ['simple-sell', -150_000_000n],
-        ['simple-sell-2', -150_000_000n],
-      ]),
+      fixedCapitalPricing(
+        60_000_000n,
+        60_000_000n,
+        new Map([
+          ['simple-sell', -150_000_000n],
+          ['simple-sell-2', -150_000_000n],
+        ]),
+      ),
       {
         closeOnly: false,
         maxBrokerStateAgeMs: 300000,
@@ -2719,9 +2720,7 @@ describe('Jev concurrent entry loss budget at the broker fence', () => {
       closeLimits,
       flattenNvda,
       { account: account(), positions: [heldNvda], openOrders: [openShortQqq] },
-      99_000_000n,
-      99_000_000n,
-      new Map([['qqq-short-open', -100_000_000n]]),
+      fixedCapitalPricing(99_000_000n, 99_000_000n, new Map([['qqq-short-open', -100_000_000n]])),
       {
         closeOnly: true,
         maxBrokerStateAgeMs: 300000,
@@ -2761,9 +2760,7 @@ describe('Jev concurrent entry loss budget at the broker fence', () => {
       closeLimits,
       coverQqq,
       { account: account(), positions: [partialShortQqq], openOrders: [partialOpenShortQqq] },
-      40_400_000n,
-      40_400_000n,
-      new Map([['qqq-short-open', -60_000_000n]]),
+      fixedCapitalPricing(40_400_000n, 40_400_000n, new Map([['qqq-short-open', -60_000_000n]])),
       {
         closeOnly: true,
         maxBrokerStateAgeMs: 300000,
@@ -2790,9 +2787,7 @@ describe('Jev concurrent entry loss budget at the broker fence', () => {
       closeLimits,
       oversellNvda,
       { account: account(), positions: [heldNvda], openOrders: [openShortQqq] },
-      99_000_000n,
-      99_000_000n,
-      new Map([['qqq-short-open', -100_000_000n]]),
+      fixedCapitalPricing(99_000_000n, 99_000_000n, new Map([['qqq-short-open', -100_000_000n]])),
       {
         closeOnly: true,
         maxBrokerStateAgeMs: 300000,

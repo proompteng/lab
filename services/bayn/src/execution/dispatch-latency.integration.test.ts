@@ -1015,6 +1015,7 @@ describePostgres('PostgreSQL dispatch latency invariants', () => {
     })
 
   test.each([
+    SubmissionDenialReason.SessionDrawdownHalted,
     SubmissionDenialReason.ProjectedEntryRiskExceeded,
     SubmissionDenialReason.EntryProtectionUnverified,
     SubmissionDenialReason.ExpiredRiskDecision,

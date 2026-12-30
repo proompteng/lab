@@ -28,6 +28,37 @@ export const firstSessionEquityQuery = (
   LIMIT 1
 `
 
+// Use each mark's running high, not the high at the end of the session. A recovery
+// cannot erase a prior breach. Integer div keeps a one-micro near miss below the line.
+export const sessionDrawdownQuery = (
+  sql: PgClient.PgClient,
+  accountId: string,
+  observedAt: string,
+  first?: ReplayOpeningEquity['firstSession'],
+) => {
+  const day = sql`(${observedAt}::timestamptz AT TIME ZONE 'America/New_York')::date`
+  const opening =
+    first === undefined
+      ? sql`NULL::numeric`
+      : sql`CASE WHEN ${day} = ${first.date}::date THEN ${first.dayStartEquityMicros}::numeric END`
+  return sql`
+    SELECT CASE WHEN count(*) > 0 THEN jsonb_build_object(
+      'highWaterEquityMicros', max(high_water)::text,
+      'maxDrawdownBpsFloor', max(CASE WHEN equity_micros <= 0 THEN 10000
+        ELSE div((high_water - equity_micros) * 10000, high_water) END)
+    ) END AS session_drawdown
+    FROM (
+      SELECT equity_micros, greatest(${opening}, max(equity_micros) OVER (
+        ORDER BY as_of, valuation_id COLLATE "C" ROWS UNBOUNDED PRECEDING
+      )) AS high_water
+      FROM valuations
+      WHERE account_id = ${accountId}
+        AND (as_of AT TIME ZONE 'America/New_York')::date = ${day}
+        AND as_of <= ${observedAt}::timestamptz
+    ) AS marks
+  `
+}
+
 export const peakEquityQuery = (
   sql: PgClient.PgClient,
   accountId: string,
