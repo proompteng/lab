@@ -27,7 +27,12 @@ import { JevPurpose } from './portfolio'
 import { JevResolutionStatus } from './resolution'
 import { nativeJevFixture } from './native.test-support'
 import { candidateJevProtocolV60OrderFlowDocument, decodeJevProtocol } from './protocol'
-import { lintSingleStageQuestions, type SingleStageJaggednessLintIssue } from './single-stage-kernel'
+import {
+  checkSingleStageStateValue,
+  lintSingleStageQuestions,
+  SINGLE_STAGE_MAX_STATE_BYTES,
+  type SingleStageJaggednessLintIssue,
+} from './single-stage-kernel'
 import type { IntradayBar, IntradayQuote } from '../market-data/intraday/model'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
@@ -371,6 +376,18 @@ describe('Jev exit advice fact computation and truth table', () => {
     expect(facts.netUnrealizedBps).toBeLessThan(-10)
     const built = Result.getOrThrow(buildJevExitAdviceRequest(facts))
     expect(built.request.state).toMatchObject({ task: { decisionPurpose: 'MANAGE' } })
+    expect(built.request.state).toHaveProperty('technical')
+    expect(built.request.state).toHaveProperty('tape')
+    expect(built.request.state).toHaveProperty('market')
+    const stateIssues: SingleStageJaggednessLintIssue[] = []
+    checkSingleStageStateValue(built.request.state, '$', stateIssues, new Set(), {
+      path: '$.symbol',
+      value: facts.symbol,
+    })
+    expect(stateIssues).toEqual([])
+    const stateBytes = Buffer.byteLength(JSON.stringify(built.request.state), 'utf8')
+    expect(stateBytes).toBeLessThanOrEqual(SINGLE_STAGE_MAX_STATE_BYTES)
+    expect(stateBytes).toBeLessThan(3_000)
 
     const rawExit = makeRawResponse(built.request)
     const exitDecision = evaluateJevExitAdviceResponse({ facts, request: built.request, rawResponse: rawExit })
@@ -569,6 +586,72 @@ describe('Jev exit advice fact computation and truth table', () => {
           exitObservedAt: '2026-09-04T14:47:10.200Z',
           inferenceValidityMs: v60.inferenceValidityMs,
           advice,
+        }),
+      ),
+    ).toBe(true)
+
+    // Tamper technicalEvidence / orderFlowEvidence / marketEvidence -> must fail
+    expect(
+      Result.isFailure(
+        verifyJevExitAdviceTrigger({
+          cycleId,
+          entryDecisionHash: native.portfolio.entryDecisionHash,
+          symbol,
+          positionSide: facts.positionSide,
+          firstFillOccurredAt: fillAt,
+          exitObservedAt: '2026-09-04T14:47:10.400Z',
+          inferenceValidityMs: v60.inferenceValidityMs,
+          advice: {
+            ...advice,
+            facts: {
+              ...facts,
+              technicalEvidence: { ...facts.technicalEvidence, trendAlignment: 'STRONG_FAVORABLE' },
+            },
+          },
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        verifyJevExitAdviceTrigger({
+          cycleId,
+          entryDecisionHash: native.portfolio.entryDecisionHash,
+          symbol,
+          positionSide: facts.positionSide,
+          firstFillOccurredAt: fillAt,
+          exitObservedAt: '2026-09-04T14:47:10.400Z',
+          inferenceValidityMs: v60.inferenceValidityMs,
+          advice: {
+            ...advice,
+            facts: {
+              ...facts,
+              orderFlowEvidence: {
+                ...facts.orderFlowEvidence,
+                trailingTradeActivity: 'ACTIVE',
+                trailingTradeConfirmation: 'ADVERSE_CONFIRMED',
+              },
+            },
+          },
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        verifyJevExitAdviceTrigger({
+          cycleId,
+          entryDecisionHash: native.portfolio.entryDecisionHash,
+          symbol,
+          positionSide: facts.positionSide,
+          firstFillOccurredAt: fillAt,
+          exitObservedAt: '2026-09-04T14:47:10.400Z',
+          inferenceValidityMs: v60.inferenceValidityMs,
+          advice: {
+            ...advice,
+            facts: {
+              ...facts,
+              marketEvidence: { ...facts.marketEvidence, peerRecentReversal: 'REVERSING' },
+            },
+          },
         }),
       ),
     ).toBe(true)

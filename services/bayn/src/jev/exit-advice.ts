@@ -3,7 +3,7 @@ import { Context, Effect, Result, Schema } from 'effect'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import type { OperationalError } from '../errors'
 import { freezeEvidence } from '../immutable-evidence'
-import type { IntradayBar, IntradayQuote, IntradayTrade } from '../market-data/intraday/model'
+import type { IntradayQuote } from '../market-data/intraday/model'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import { quantityScale } from '../quantity'
@@ -51,8 +51,19 @@ import {
   type SingleStageJaggednessLintIssue,
   type SingleStageQuestion,
 } from './single-stage-kernel'
+import {
+  buildJevExitAdviceEvidenceState,
+  extractJevExitAdviceMarketEvidence,
+  JevExitAdviceMarketEvidenceSchema,
+  JevExitAdviceMomentumSchema,
+  JevExitAdviceOrderFlowEvidenceSchema,
+  JevExitAdvicePeerAlignmentSchema,
+  JevExitAdviceSpyAlignmentSchema,
+  JevExitAdviceTechnicalEvidenceSchema,
+  JevExitAdviceVolumeParticipationSchema,
+  JevExitAdviceVwapPostureSchema,
+} from './exit-advice-evidence'
 import { JevResolutionStatus, makeJevResolution, type JevResolution } from './resolution'
-import { classifyVolumeRatioValue } from './xenon-observed-market'
 
 export const JEV_EXIT_ADVICE_MIN_ELAPSED_MINUTES = 5
 export const JEV_EXIT_ADVICE_COOLDOWN_SCHEDULE_MINUTES = Object.freeze([5, 10, 15] as const)
@@ -186,29 +197,17 @@ export const JevExitAdviceFactsSchema = Schema.Struct({
   postFillBarCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   sessionBarCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   hasChart: Schema.Boolean,
-  vwapPosture: Schema.Literals(['FAVORABLE', 'AT_VWAP', 'ADVERSE', 'UNAVAILABLE']),
-  recentBarMomentum: Schema.Literals([
-    'STRONG_FAVORABLE',
-    'FAVORABLE',
-    'FLAT',
-    'ADVERSE',
-    'STRONG_ADVERSE',
-    'UNAVAILABLE',
-  ]),
-  recentVolumeParticipation: Schema.Literals([
-    'ZERO_VOLUME',
-    'DRY',
-    'LIGHT',
-    'NORMAL',
-    'ELEVATED',
-    'SURGE',
-    'UNAVAILABLE',
-  ]),
+  vwapPosture: JevExitAdviceVwapPostureSchema,
+  recentBarMomentum: JevExitAdviceMomentumSchema,
+  recentVolumeParticipation: JevExitAdviceVolumeParticipationSchema,
   latestPrintAlignment: Schema.Literals(['FAVORABLE', 'NEUTRAL', 'ADVERSE', 'UNAVAILABLE']),
-  peerAlignment: Schema.Literals(['CONFIRMING', 'MIXED', 'REVERSING', 'UNAVAILABLE']),
-  spyBenchmarkAlignment: Schema.Literals(['FAVORABLE', 'NEUTRAL', 'ADVERSE', 'UNAVAILABLE']),
+  peerAlignment: JevExitAdvicePeerAlignmentSchema,
+  spyBenchmarkAlignment: JevExitAdviceSpyAlignmentSchema,
   spreadCondition: Schema.Literals(['TIGHT', 'NORMAL', 'WIDE']),
   depthCondition: Schema.Literals(['THIN', 'ADEQUATE', 'DEEP']),
+  technicalEvidence: JevExitAdviceTechnicalEvidenceSchema,
+  orderFlowEvidence: JevExitAdviceOrderFlowEvidenceSchema,
+  marketEvidence: JevExitAdviceMarketEvidenceSchema,
   actionableZone: ExitZoneSchema,
   chartLookbackStartIndex: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   chartLookbackEndIndex: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
@@ -332,6 +331,7 @@ const freezeDeep = <T>(value: T): T => {
 const buildQuestionsUncached = (side: 'LONG' | 'SHORT'): Record<string, SingleStageQuestion> => {
   const position = '`position`'
   const tape = '`tape`'
+  const technical = '`technical`'
   const market = '`market`'
   const chart = '`chart`'
   const dirWord = side === 'LONG' ? 'upward long' : 'downward short'
@@ -343,7 +343,9 @@ const buildQuestionsUncached = (side: 'LONG' | 'SHORT'): Record<string, SingleSt
       type: 'noul',
       instructions: {
         question: `Does ${position} with ${tape} provide enough clear causal evidence to judge this open ${dirWord} trade?`,
-        inspect: [position, tape, market],
+        inspect: [position, tape, technical, market],
+        focus:
+          'Check minute bar coverage, spread, depth, trailing print confirmation, peer coverage, treating unavailable optional feeds as unknown.',
       },
       criteria: {
         true: 'Completed post-fill movement, quote quality, and participation fields give a clear coherent picture',
@@ -354,7 +356,9 @@ const buildQuestionsUncached = (side: 'LONG' | 'SHORT'): Record<string, SingleSt
       type: 'choice',
       instructions: {
         question: `Which trajectory regime best characterizes the open ${dirWord} trade shown in ${position}?`,
-        inspect: [position, tape, market, chart],
+        inspect: [position, tape, technical, chart],
+        focus:
+          'Use directional bar path, volatility regime, trend alignment, subminute trend confirmation to distinguish calm pullbacks from forceful reversals.',
       },
       criteria: {
         favorable_continuation: {
@@ -383,7 +387,9 @@ const buildQuestionsUncached = (side: 'LONG' | 'SHORT'): Record<string, SingleSt
       type: 'noul',
       instructions: {
         question: `Does the current evidence in ${position} keep the ${dirWord} entry thesis intact?`,
-        inspect: [position, market, tape],
+        inspect: [position, technical, market, chart],
+        focus:
+          'Use trend alignment, VWAP posture, peer group leadership, benchmark regime, benchmark VWAP alignment, treating warming readings as unknown.',
       },
       criteria: {
         true: `Trade retains favorable structure, intact ${favorable} bias, and constructive alignment`,
@@ -394,7 +400,9 @@ const buildQuestionsUncached = (side: 'LONG' | 'SHORT'): Record<string, SingleSt
       type: 'noul',
       instructions: {
         question: `Is a real ${adverse} reversal confirmed across the current tape in ${tape}?`,
-        inspect: [tape, market, chart],
+        inspect: [tape, technical, market, chart],
+        focus:
+          'Require corroborating adverse bar path, opposing order flow, trailing print confirmation, peer reversal, cross-venue agreement, discounting unconfirmed wide thin quotes.',
       },
       criteria: {
         true: `Multiple confirming signs show forceful ${adverse} control with deteriorating participation`,
@@ -405,7 +413,9 @@ const buildQuestionsUncached = (side: 'LONG' | 'SHORT'): Record<string, SingleSt
       type: 'noul',
       instructions: {
         question: `Is meaningful ${favorable} continuation likely from the current state in ${position}?`,
-        inspect: [position, tape, market],
+        inspect: [position, tape, technical, market],
+        focus:
+          'Use trend alignment, short-window VWAP posture, subminute trend, sampled order flow, peer confirmation, treating unavailable readings as unknown.',
       },
       criteria: {
         true: `Intact ${favorable} momentum, steady participation, and supportive context favor further gains`,
@@ -416,7 +426,9 @@ const buildQuestionsUncached = (side: 'LONG' | 'SHORT'): Record<string, SingleSt
       type: 'score',
       instructions: {
         question: `How supportive is current market participation in ${tape} for continuing the ${dirWord} trade?`,
-        inspect: [tape, market],
+        inspect: [tape, technical, market],
+        focus:
+          'Use volume participation, spread condition, executable depth, quote depth balance, end-depth balance with its cadence, sampled flow coverage, trailing print activity.',
       },
       criteria: [
         {
@@ -445,7 +457,9 @@ const buildQuestionsUncached = (side: 'LONG' | 'SHORT'): Record<string, SingleSt
       type: 'noul',
       instructions: {
         question: `Does this sustained winning move in ${position} show clear exhaustion risk?`,
-        inspect: [position, tape, chart],
+        inspect: [position, tape, technical, chart],
+        focus:
+          'Use oscillator stretch, subminute oscillator posture, range location, giveback posture, fading participation, treating warming readings as unknown.',
       },
       criteria: {
         true: `Substantial favorable move is stalling with meaningful giveback and fading ${favorable} pressure`,
@@ -660,51 +674,10 @@ export const exitAdviceStillApplies = (facts: JevExitAdviceFacts, quote: Intrada
   return true
 }
 
-const computeCausalVwapAtEnd = (bars: readonly IntradayBar[]): number | null => {
-  let pv = 0
-  let v = 0
-  for (const bar of bars) {
-    if (bar.volume > 0) {
-      if (bar.vwap === null || !Number.isFinite(bar.vwap) || bar.vwap <= 0) return null
-      pv += bar.vwap * bar.volume
-      v += bar.volume
-    }
-  }
-  return v > 0 ? pv / v : null
-}
-
 const roundBps = (value: number): number => Math.round(value * 100) / 100
 
-const classifyMomentum = (
-  bars: readonly IntradayBar[],
-  side: 'LONG' | 'SHORT',
-): JevExitAdviceFacts['recentBarMomentum'] => {
-  if (bars.length < 2) return 'UNAVAILABLE'
-  const recent = bars.slice(-Math.min(5, bars.length))
-  const firstOpen = recent[0]!.open
-  const lastClose = recent.at(-1)!.close
-  if (firstOpen <= 0 || lastClose <= 0) return 'UNAVAILABLE'
-  const dirBps = computeDirectionalReturnBps(firstOpen, lastClose, side)
-  if (dirBps >= 30) return 'STRONG_FAVORABLE'
-  if (dirBps >= 8) return 'FAVORABLE'
-  if (dirBps <= -30) return 'STRONG_ADVERSE'
-  if (dirBps <= -8) return 'ADVERSE'
-  return 'FLAT'
-}
-
-const classifyVolumeParticipation = (bars: readonly IntradayBar[]): JevExitAdviceFacts['recentVolumeParticipation'] => {
-  if (bars.length < 6) return 'UNAVAILABLE'
-  const recent = bars.slice(-3)
-  const prior = bars.slice(Math.max(0, bars.length - 12), bars.length - 3)
-  if (prior.length < 3) return 'UNAVAILABLE'
-  const recentAvg = recent.reduce((sum, b) => sum + b.volume, 0) / recent.length
-  const priorAvg = prior.reduce((sum, b) => sum + b.volume, 0) / prior.length
-  if (priorAvg <= 0) return recentAvg === 0 ? 'ZERO_VOLUME' : 'UNAVAILABLE'
-  return classifyVolumeRatioValue(recentAvg / priorAvg)
-}
-
 const classifyPrintAlignment = (
-  trade: IntradayTrade | undefined,
+  trade: StrategyMarketSnapshot['trades'][number] | undefined,
   quote: IntradayQuote,
   side: 'LONG' | 'SHORT',
   observedAt: string,
@@ -718,56 +691,6 @@ const classifyPrintAlignment = (
   const diffBps = computeDirectionalReturnBps(mid, trade.price, side)
   if (diffBps >= 2) return 'FAVORABLE'
   if (diffBps <= -2) return 'ADVERSE'
-  return 'NEUTRAL'
-}
-
-const classifyPeerAlignment = (
-  bars: readonly IntradayBar[],
-  symbol: string,
-  side: 'LONG' | 'SHORT',
-  firstFillMs: number,
-): JevExitAdviceFacts['peerAlignment'] => {
-  const cluster = portfolioRiskClusterForSymbol(symbol)
-  if (cluster === undefined) return 'UNAVAILABLE'
-  const bySymbol = new Map<string, IntradayBar[]>()
-  for (const bar of bars) {
-    if (bar.symbol === symbol || !bar.final) continue
-    if (portfolioRiskClusterForSymbol(bar.symbol) !== cluster) continue
-    const barMs = Date.parse(bar.eventAt)
-    if (barMs < firstFillMs) continue
-    const list = bySymbol.get(bar.symbol) ?? []
-    list.push(bar)
-    bySymbol.set(bar.symbol, list)
-  }
-  let confirming = 0
-  let reversing = 0
-  let total = 0
-  for (const peerBars of bySymbol.values()) {
-    if (peerBars.length < 2) continue
-    const sorted = peerBars.toSorted((a, b) => compareIntradayInstants(a.eventAt, b.eventAt))
-    const retBps = computeDirectionalReturnBps(sorted[0]!.open, sorted.at(-1)!.close, side)
-    total += 1
-    if (retBps >= 5) confirming += 1
-    else if (retBps <= -5) reversing += 1
-  }
-  if (total < 2) return 'UNAVAILABLE'
-  if (reversing > confirming && reversing >= Math.ceil(total * 0.6)) return 'REVERSING'
-  if (confirming > reversing && confirming >= Math.ceil(total * 0.6)) return 'CONFIRMING'
-  return 'MIXED'
-}
-
-const classifySpyAlignment = (
-  bars: readonly IntradayBar[],
-  side: 'LONG' | 'SHORT',
-  firstFillMs: number,
-): JevExitAdviceFacts['spyBenchmarkAlignment'] => {
-  const spyBars = bars
-    .filter((b) => b.symbol === 'SPY' && b.final && Date.parse(b.eventAt) >= firstFillMs)
-    .toSorted((a, b) => compareIntradayInstants(a.eventAt, b.eventAt))
-  if (spyBars.length < 2) return 'UNAVAILABLE'
-  const retBps = computeDirectionalReturnBps(spyBars[0]!.open, spyBars.at(-1)!.close, side)
-  if (retBps >= 5) return 'FAVORABLE'
-  if (retBps <= -5) return 'ADVERSE'
   return 'NEUTRAL'
 }
 
@@ -952,16 +875,6 @@ export const prepareJevExitAdviceQuote = (input: {
         }
       }
 
-      const vwap = computeCausalVwapAtEnd(sessionSymbolBars)
-      const vwapPosture: JevExitAdviceFacts['vwapPosture'] =
-        vwap === null
-          ? 'UNAVAILABLE'
-          : Math.abs(computeDirectionalReturnBps(vwap, executablePrice, positionSide)) <= 4
-            ? 'AT_VWAP'
-            : computeDirectionalReturnBps(vwap, executablePrice, positionSide) > 0
-              ? 'FAVORABLE'
-              : 'ADVERSE'
-
       const latestTrade = contextSnapshot.trades
         .filter(
           (t) =>
@@ -971,6 +884,24 @@ export const prepareJevExitAdviceQuote = (input: {
         )
         .toSorted((a, b) => compareIntradayInstants(a.eventAt, b.eventAt))
         .at(-1)
+      const marketEvidence = extractJevExitAdviceMarketEvidence({
+        contextSnapshot,
+        symbol,
+        positionSide,
+        firstFillMs,
+        observedAt,
+        observedMs,
+        quote,
+        bidMicros,
+        askMicros,
+        executablePrice,
+        maximumQuoteAgeMs: protocol.maximumQuoteAgeMs,
+        allBars,
+        sessionSymbolBars,
+        postFillBars,
+        latestTrade,
+        windowEndMs,
+      })
       const executableDepthShares = short ? quote.askSize : quote.bidSize
       const spreadCondition: JevExitAdviceFacts['spreadCondition'] =
         spreadBps <= 8 ? 'TIGHT' : spreadBps <= 20 ? 'NORMAL' : 'WIDE'
@@ -1067,9 +998,9 @@ export const prepareJevExitAdviceQuote = (input: {
         postFillBarCount: postFillBars.length,
         sessionBarCount: sessionSymbolBars.length,
         hasChart,
-        vwapPosture,
-        recentBarMomentum: classifyMomentum(postFillBars, positionSide),
-        recentVolumeParticipation: classifyVolumeParticipation(sessionSymbolBars),
+        vwapPosture: marketEvidence.vwapPosture,
+        recentBarMomentum: marketEvidence.recentBarMomentum,
+        recentVolumeParticipation: marketEvidence.recentVolumeParticipation,
         latestPrintAlignment: classifyPrintAlignment(
           latestTrade,
           quote,
@@ -1077,10 +1008,13 @@ export const prepareJevExitAdviceQuote = (input: {
           observedAt,
           protocol.maximumQuoteAgeMs,
         ),
-        peerAlignment: classifyPeerAlignment(allBars, symbol, positionSide, firstFillMs),
-        spyBenchmarkAlignment: classifySpyAlignment(allBars, positionSide, firstFillMs),
+        peerAlignment: marketEvidence.peerAlignment,
+        spyBenchmarkAlignment: marketEvidence.spyBenchmarkAlignment,
         spreadCondition,
         depthCondition,
+        technicalEvidence: marketEvidence.technicalEvidence,
+        orderFlowEvidence: marketEvidence.orderFlowEvidence,
+        marketEvidence: marketEvidence.marketEvidence,
         actionableZone,
         chartLookbackStartIndex,
         chartLookbackEndIndex,
@@ -1190,19 +1124,7 @@ export const buildJevExitAdviceRequest = (
         givebackShareBucket: bucketGivebackShare(facts.givebackShareOfPeak),
         holdStage: bucketHoldStage(facts.holdProgressFraction),
       },
-      tape: {
-        vwapPosture: facts.vwapPosture,
-        recentMomentum: facts.recentBarMomentum,
-        postPeakMomentum: facts.postPeakMomentum,
-        volumeParticipation: facts.recentVolumeParticipation,
-        latestPrintAlignment: facts.latestPrintAlignment,
-        spreadCondition: facts.spreadCondition,
-        depthCondition: facts.depthCondition,
-      },
-      market: {
-        peerAlignment: facts.peerAlignment,
-        spyBenchmarkAlignment: facts.spyBenchmarkAlignment,
-      },
+      ...buildJevExitAdviceEvidenceState(facts),
       chart: chart === null ? 'UNAVAILABLE' : 'AVAILABLE',
       ...(chart === null
         ? {}
