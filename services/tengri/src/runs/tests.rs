@@ -2137,10 +2137,12 @@ async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_recon
 
     let turn_starts = Arc::new(AtomicUsize::new(0));
     let reconciles = Arc::new(AtomicUsize::new(0));
+    let interrupts = Arc::new(Mutex::new(Vec::new()));
     let file_reads = Arc::new(AtomicUsize::new(0));
     let image_bytes = Arc::new(Mutex::new(b"original-image".to_vec()));
     let starts = turn_starts.clone();
     let reconcile_calls = reconciles.clone();
+    let interrupt_calls = interrupts.clone();
     let reads = file_reads.clone();
     let stored_image = image_bytes.clone();
     let server = TestServer::start(TestService {
@@ -2185,6 +2187,12 @@ async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_recon
                             .into_bytes(),
                         event_sequence: 1,
                     })
+                }
+                "turn/interrupt" => {
+                    let params: serde_json::Value =
+                        serde_json::from_slice(&call.params_json).unwrap();
+                    interrupt_calls.lock().unwrap().push(params);
+                    Err(Status::failed_precondition("turn already completed"))
                 }
                 "tengri/operation" => Ok(proto::CodexResult {
                     result_json: serde_json::json!({"terminalStatus": "completed"})
@@ -2429,6 +2437,14 @@ async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_recon
         control.stop_durable_run(&stop, &text_input, &running).await,
         reconciled
     );
+    assert_eq!(
+        *interrupts.lock().unwrap(),
+        [serde_json::json!({
+            "threadId": text_input.thread_id,
+            "turnId": "turn-native-1",
+            "clientUserMessageId": stop.id,
+        })]
+    );
     control
         .release_run_pin(&principal, &text_input)
         .await
@@ -2467,14 +2483,13 @@ async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_recon
     );
     assert_eq!(file_reads.load(Ordering::SeqCst), 2);
 
-    // 5. An old transition cannot be overwritten by a run pin before migration.
     agent_state.lock().unwrap().0.annotations_mut().insert(
         crate::activity::ACTIVE_RUN_ANNOTATION.into(),
-        format!("idle-sleep/{}", ready_agent.spec.runtime_epoch),
+        "invalid pin set".into(),
     );
     let blocked_input = input();
     let blocked = match control.pin_durable_run(&principal, &blocked_input).await {
-        Ok(_) => panic!("legacy marker must block run pinning until cleared"),
+        Ok(_) => panic!("a new run must not overwrite unreadable pins"),
         Err(state) => state,
     };
     assert!(matches!(blocked, State::WaitingForGuest { .. }));
