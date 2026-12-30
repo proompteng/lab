@@ -2,6 +2,7 @@ import { Effect } from 'effect'
 
 import { withPassMarketCalendarRead } from '../../broker/alpaca/calendar-cache'
 import { CycleState, CycleTerminalReason, type AutonomousCycle } from '../../cycle/model'
+import { unusedEntryExpiresAt } from '../../cycle/entry-admission'
 import { CycleRunnerError, type CycleRunContext, type CycleRunResult } from '../../cycle/runner/model'
 import { advanceCyclePass, startCyclePass } from '../../cycle/runner/pass-continuation'
 import { runAutonomousCyclePass } from '../../cycle/runner/program'
@@ -13,8 +14,10 @@ import { executionMandateFailureRestrictionPrefix } from '../../execution/mandat
 import { WriterFence } from '../../execution/writer-fence'
 import type { ReconciliationPassResult } from '../../reconciler'
 import type { Policy } from '../../risk'
+import { readBaynFeatureFlagsSnapshot } from '../../feature-flags/service'
 import { jevSignalWindowEndMs } from '../../jev/observation-query'
 import { isXenonProtocol } from '../../jev/protocol-features'
+import { jevAbstentionFeatureFlagsKey } from '../../jev/runtime'
 import { xenonEntryWindow } from '../../jev/xenon-window'
 import { isContinuousMarket, regularEquitySessions } from '../../market-hours'
 import { maximumConcurrentCycles, strategyTradingProtocol, supportsConcurrentDisjointPositions } from '../../strategy'
@@ -38,6 +41,13 @@ import type {
 import type { BoundMutationCycleOutcome } from '../mutation-decisions'
 import { mutationRunnerError } from '../mutation-interpreter'
 import { executeBoundExecutionCycle } from './bound-execution'
+import {
+  boundCycleDeferralKey,
+  deriveConcurrentEntryDeferral,
+  isConcurrentEntryDeferralValid,
+  reconciliationDeferralContext,
+  type ConcurrentEntryDeferral,
+} from './concurrent-entry-deferral'
 import {
   decideUnboundExecutionCycleTerminalization,
   isPostMutationReconciliation,
@@ -360,8 +370,13 @@ export const runRecoveryFirstCyclePass = (
     readonly cycles?: readonly AutonomousCycle[]
   },
   observeTimedWait?: (wait: RecoveryFirstWaitingCycleResult) => void,
+  concurrentEntryDeferral?: {
+    readonly read: Effect.Effect<ConcurrentEntryDeferral | undefined>
+    readonly write: (next: ConcurrentEntryDeferral | undefined) => Effect.Effect<void>
+  },
 ): Effect.Effect<RecoveryFirstCyclePassResult, CycleRunnerError, RecoveryFirstRuntime> =>
   Effect.gen(function* () {
+    const clearDeferral = concurrentEntryDeferral?.write(undefined) ?? Effect.void
     const initialCycles =
       unfinished === undefined
         ? yield* readUnfinishedMutationCycles(context)
@@ -398,6 +413,7 @@ export const runRecoveryFirstCyclePass = (
           boundResult.outcome === 'ALREADY_TERMINAL' ||
           (boundResult.outcome === 'RECOVERED' && boundResult.action !== 'WAITING')
         ) {
+          yield* clearDeferral
           scheduler = stepMultiCycleScheduler(scheduler, { type: 'BOUND_ACTIONABLE', id: resultId })
           if (
             boundCycles.length > 1 &&
@@ -416,9 +432,13 @@ export const runRecoveryFirstCyclePass = (
             concurrentRecovery,
             candidate: waitingCandidateDescriptor(boundResult, resultId),
           })
-          if (scheduler.matches('DispatchBoundWaiting')) return boundResult
+          if (scheduler.matches('DispatchBoundWaiting')) {
+            yield* clearDeferral
+            return boundResult
+          }
           continue
         }
+        yield* clearDeferral
         scheduler = stepMultiCycleScheduler(scheduler, { type: 'BOUND_ACTIONABLE', id: resultId })
         return boundResult
       }
@@ -442,17 +462,61 @@ export const runRecoveryFirstCyclePass = (
           ? undefined
           : waitingById.get(scheduler.context.selectedWaiting.id)
       if (selected !== undefined) {
+        yield* clearDeferral
         return earliestWakeResult === undefined ? selected : mergeEarliestHeldTiming(selected, earliestWakeResult)
       }
     }
     const rawConcurrentMode = boundCycles.length > 0 && boundCycles.length < maximumConcurrentCycles(input.strategy)
     const selectionObservedAt = yield* currentUtcInstant
+    const featureFlagsKey = jevAbstentionFeatureFlagsKey(yield* readBaynFeatureFlagsSnapshot)
     const unboundSelection = selectUnboundCycleCandidate({
       unboundCycles,
       capability: capability._tag,
       observedAt: selectionObservedAt,
       decideTerminalization: decideUnboundExecutionCycleTerminalization,
     })
+    if (
+      unboundSelection._tag !== 'Expired' &&
+      earliestHeld !== undefined &&
+      capability._tag === 'Mutation' &&
+      concurrentEntryDeferral !== undefined &&
+      (unboundSelection._tag === 'Active' || (unboundSelection._tag === 'None' && rawConcurrentMode)) &&
+      protectedAccountAdmission(
+        preflight,
+        policy,
+        input.authorityGenerationHash,
+        selectionObservedAt,
+        rawConcurrentMode,
+      ) === undefined
+    ) {
+      const savedDeferral = yield* concurrentEntryDeferral.read
+      const reconContext = reconciliationDeferralContext(preflight, input.authorityGenerationHash)
+      const activeCycle = unboundSelection._tag === 'Active' ? unboundSelection.cycle : undefined
+      const nowMs = Date.parse(selectionObservedAt)
+      if (
+        (activeCycle === undefined ||
+          (activeCycle.state === CycleState.Active &&
+            activeCycle.bindings.snapshotId === undefined &&
+            activeCycle.bindings.decisionHash === undefined)) &&
+        isConcurrentEntryDeferralValid(savedDeferral, {
+          nowMs,
+          cycleId: activeCycle?.identity.cycleId,
+          cycleStateVersion: activeCycle?.stateVersion,
+          unboundExpiresAtMs: activeCycle === undefined ? undefined : unusedEntryExpiresAt(activeCycle),
+          boundCycleKey: boundCycleDeferralKey(boundCycles),
+          reconciliation: reconContext,
+          featureFlagsKey,
+        })
+      ) {
+        return {
+          ...earliestHeld,
+          concurrentAdmissionWakeAt: savedDeferral.wakeAt,
+          ...(activeCycle === undefined
+            ? {}
+            : { entryExpiryDueAt: utcInstantFromEpochMillis(unusedEntryExpiresAt(activeCycle)) }),
+        }
+      }
+    }
     const concurrentMode =
       rawConcurrentMode && earliestHeld !== undefined && unboundSelection._tag === 'None'
         ? yield* canAdmitConcurrentXenonCycle(input, boundCycles, selectionObservedAt)
@@ -465,6 +529,7 @@ export const runRecoveryFirstCyclePass = (
       mutationCapable: capability._tag === 'Mutation',
     })
     if (scheduler.matches('TerminalizeExpiredUnbound') && unboundSelection._tag === 'Expired') {
+      yield* clearDeferral
       return yield* terminalizeUnboundMutationCycle(
         unboundSelection.cycle,
         unboundSelection.reason,
@@ -472,9 +537,11 @@ export const runRecoveryFirstCyclePass = (
       )
     }
     if (scheduler.matches('HoldBound') && earliestHeld !== undefined) {
+      yield* clearDeferral
       return earliestHeld
     }
     if (scheduler.matches('WindowClosed')) {
+      yield* clearDeferral
       return earliestHeld ?? { outcome: 'WINDOW_CLOSED' as const, observedAt: selectionObservedAt }
     }
 
@@ -482,6 +549,7 @@ export const runRecoveryFirstCyclePass = (
     let pass = startCyclePass()
     while (true) {
       if (cycle !== undefined && mutationBound(cycle)) {
+        yield* clearDeferral
         return yield* recoverBoundMutationCycle(input, policy, cycle, context, reconciliation, capability)
       }
       const observedAt = yield* currentUtcInstant
@@ -491,10 +559,15 @@ export const runRecoveryFirstCyclePass = (
           observedAt,
           cycle,
         })
-        if (terminalReason !== undefined)
+        if (terminalReason !== undefined) {
+          yield* clearDeferral
           return yield* terminalizeUnboundMutationCycle(cycle, terminalReason, observedAt)
+        }
       }
-      if (capability._tag !== 'Mutation') return earliestHeld ?? { outcome: 'WINDOW_CLOSED' as const, observedAt }
+      if (capability._tag !== 'Mutation') {
+        yield* clearDeferral
+        return earliestHeld ?? { outcome: 'WINDOW_CLOSED' as const, observedAt }
+      }
       if (cycle === undefined) {
         const protectedAdmission = protectedAccountAdmission(
           preflight,
@@ -503,7 +576,10 @@ export const runRecoveryFirstCyclePass = (
           observedAt,
           concurrentMode,
         )
-        if (protectedAdmission !== undefined) return earliestHeld ?? protectedAdmission
+        if (protectedAdmission !== undefined) {
+          yield* clearDeferral
+          return earliestHeld ?? protectedAdmission
+        }
       }
       const result = yield* runAutonomousCyclePass(
         context,
@@ -512,7 +588,10 @@ export const runRecoveryFirstCyclePass = (
       )
       const continuation = advanceCyclePass(pass, result)
       if (continuation._tag === 'RETURN') {
-        if (earliestHeld === undefined) return result
+        if (earliestHeld === undefined) {
+          yield* clearDeferral
+          return result
+        }
         if (
           result.outcome === 'WINDOW_CLOSED' ||
           result.outcome === 'ALREADY_TERMINAL' ||
@@ -522,12 +601,47 @@ export const runRecoveryFirstCyclePass = (
             result.outcome === 'ALREADY_TERMINAL' || result.outcome === 'WINDOW_CLOSED'
               ? result.readiness?.availableAt
               : undefined
+          const nextDeferral =
+            concurrentEntryDeferral === undefined ||
+            (result.outcome !== 'ALREADY_TERMINAL' && result.outcome !== 'WINDOW_CLOSED')
+              ? undefined
+              : deriveConcurrentEntryDeferral({
+                  kind: 'discovery',
+                  readiness: result.readiness,
+                  observedAt: result.observedAt,
+                  boundCycles,
+                  reconciliation: preflight,
+                  expectedAuthorityGenerationHash: input.authorityGenerationHash,
+                  featureFlagsKey,
+                })
+          yield* concurrentEntryDeferral?.write(nextDeferral) ?? Effect.void
           return wakeAt === undefined ? earliestHeld : { ...earliestHeld, concurrentAdmissionWakeAt: wakeAt }
         }
         if (result.outcome === 'RECOVERED' && result.action === 'WAITING') {
+          const nextDeferral =
+            concurrentEntryDeferral === undefined ||
+            result.cycle.state !== CycleState.Active ||
+            result.cycle.bindings.snapshotId !== undefined ||
+            result.cycle.bindings.decisionHash !== undefined
+              ? undefined
+              : deriveConcurrentEntryDeferral({
+                  kind: 'active-unbound',
+                  cycle: result.cycle,
+                  readiness: result.readiness,
+                  ...(result.awaitingDurableInferenceResult === undefined
+                    ? {}
+                    : { awaitingDurableInferenceResult: result.awaitingDurableInferenceResult }),
+                  observedAt: result.observedAt,
+                  boundCycles,
+                  reconciliation: preflight,
+                  expectedAuthorityGenerationHash: input.authorityGenerationHash,
+                  featureFlagsKey,
+                })
+          yield* concurrentEntryDeferral?.write(nextDeferral) ?? Effect.void
           trackWait(result)
           return mergeEarliestHeldTiming(result, earliestHeld)
         }
+        yield* clearDeferral
         return result
       }
       if (continuation._tag === 'INVALID_PROGRESS')

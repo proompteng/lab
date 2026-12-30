@@ -93,10 +93,12 @@ main().catch((err) => {
   }
 }, 30_000)
 
-test('Node V8 matches Bun palette and pixels for the sparse V60 chart', async () => {
+test('Node V8 matches Bun palette and pixels for the sparse V60 and v60_focused charts', async () => {
   const { ANNOTATED_CHART_HEIGHT, ANNOTATED_CHART_WIDTH } = await import('./annotated-chart-renderer')
-  const { renderSparseChart, sparseChartPixelsHash } = await import('./sparse-chart.test-support')
+  const { renderFocusedSparseChart, renderSparseChart, sparseChartPixelsHash } =
+    await import('./sparse-chart.test-support')
   const bunPixelsHash = sparseChartPixelsHash(renderSparseChart().png)
+  const bunFocusedPixelsHash = sparseChartPixelsHash(renderFocusedSparseChart().png)
   const directory = await mkdtemp(join(tmpdir(), 'bayn-v60-chart-node-'))
   try {
     await symlink(join(import.meta.dir, '../../node_modules'), join(directory, 'node_modules'), 'dir')
@@ -104,9 +106,11 @@ test('Node V8 matches Bun palette and pixels for the sparse V60 chart', async ()
     await writeFile(
       entry,
       `
-import { renderSparseChart, sparseChartPixelsHash } from ${JSON.stringify(join(import.meta.dir, './sparse-chart.test-support.ts'))}
+import { renderFocusedSparseChart, renderSparseChart, sparseChartPixelsHash } from ${JSON.stringify(join(import.meta.dir, './sparse-chart.test-support.ts'))}
 const first = renderSparseChart()
 const second = renderSparseChart()
+const focusedFirst = renderFocusedSparseChart()
+const focusedSecond = renderFocusedSparseChart()
 process.stdout.write(JSON.stringify({
   width: first.width,
   height: first.height,
@@ -114,6 +118,8 @@ process.stdout.write(JSON.stringify({
   colorType: first.colorType,
   deterministic: first.pngHash === second.pngHash,
   pixelsHash: sparseChartPixelsHash(first.png),
+  focusedDeterministic: focusedFirst.pngHash === focusedSecond.pngHash,
+  focusedPixelsHash: sparseChartPixelsHash(focusedFirst.png),
 }))
 `,
     )
@@ -145,6 +151,8 @@ process.stdout.write(JSON.stringify({
         colorType: 3,
         deterministic: true,
         pixelsHash: bunPixelsHash,
+        focusedDeterministic: true,
+        focusedPixelsHash: bunFocusedPixelsHash,
       })
     } finally {
       if (child.exitCode === null) child.kill('SIGKILL')
