@@ -4,59 +4,53 @@ import { Result } from 'effect'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { freezeEvidence } from '../immutable-evidence'
 import { prepareJevRequest } from './contract'
-import { prepareEntryInferenceInput } from './entry-inference-input'
 import {
   candidateJevProtocolV59Document,
   candidateJevProtocolV60Document,
   candidateJevProtocolV60Identity,
-} from './protocol'
-import {
-  candidateJevProtocolV60TapeV2Document,
-  candidateJevProtocolV60TapeV2Identity,
   v59EquityPolicyHash,
   v60EquityPolicyHash,
-  v60TapeV2EquityPolicyHash,
 } from './protocol'
-import { JevBatchPlanVersion, JevCandidatePlanStatus, prepareJevBatchPlan } from './batch'
-import { prepareJevEvaluationRequest } from './evidence'
-import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { makeV59Response } from './v59-xenon-cutover.test-support'
 import {
   V59_CHOICE_COMPANION_NOULS,
   V59_XENON_JEV_MODEL,
   V59_XENON_ORDER_TAGS,
   V59_XENON_QUESTION_NAMES,
+  XENON_QUESTION_SET_VERSIONS,
   XENON_V60_EVIDENCE_MODES,
   XENON_V60_TAPE_V2_QUESTION_SET_SCHEMA_VERSION,
-  buildV59XenonJevRequest,
   buildV60TapeV2XenonQuestions,
   decodeV59JevResponse,
-  evaluateV59XenonJevFilter,
   lintV59XenonJevRequest,
-  reverseV59ChoiceOptions,
   v59XenonJevCompletePolicyHash,
   v59XenonJevPolicyHash,
-  v60TapeV2XenonJevPolicyHash,
   v60TapeV2XenonQuestionSetFingerprint,
   v60XenonJevPolicyHash,
+  v60XenonQuestionSetFingerprint,
+  type V59XenonJevRequest,
   type V59XenonQuestion,
   type XenonDirection,
   type XenonFeatureInputs,
   type XenonOrderTag,
+  type XenonV60EvidenceMode,
 } from './v59-xenon-jev-questions'
 import { buildV59XenonJevRequestCompact } from './v59-xenon-prompt'
-import { prepareJevTradingSignalBatch, xenonV59RequestFromObservation } from './trading-signals'
-import { xenonEntryOrdersWithFeatures } from './xenon-signals'
+import { xenonV59RequestFromObservation } from './trading-signals'
+import { observedMarketForCandidate } from './xenon-observed-market'
 import {
   TAPE_CONTEXT_MAX_BYTES,
   TapeContextSchema,
   TapeContextV2Schema,
   XENON_TAPE_CONTEXT_V2_SCHEMA_VERSION,
+  isTapeContextV1,
+  isTapeContextV2,
   tapeContextForCandidate,
   tapeContextV2ForCandidate,
   tapeContextV2FromEvidence,
   type TapeContextV2Bar,
   type TapeContextV2Input,
+  type XenonTapeContext,
   type XenonTapeContextV2,
 } from './xenon-tape-context'
 import {
@@ -66,7 +60,7 @@ import {
   sampleXenonChart,
   xenonTestSession,
 } from './xenon-observed.test-support'
-import { OBSERVED_OFF_FLAGS, OBSERVED_ON_FLAGS } from './xenon-risk.test-support'
+import { OBSERVED_ON_FLAGS } from './xenon-risk.test-support'
 
 const SESSION_OPEN_AT = '2026-12-28T14:30:00.000Z'
 const WINDOW_END_AT = '2026-12-28T16:30:00.000Z'
@@ -197,7 +191,128 @@ const makeV2Tape = (overrides: Partial<XenonTapeContextV2> = {}): XenonTapeConte
   ...overrides,
 })
 
-describe('V60 tape context v2 semantic proof', () => {
+const sampleObservedMarket = observedMarketForCandidate({
+  technical: undefined,
+  symbol: 'NVDA',
+  windowEndMs: 60_000,
+  observedAtMs: 60_000,
+  lastBarAtMs: 0,
+  lastCloseMicros: 100_000_000n,
+  hasMinuteGaps: true,
+})
+
+const buildSuccessorRequestCandidate = (
+  tag: XenonOrderTag,
+  side: XenonDirection,
+  mode: XenonV60EvidenceMode,
+  reverseChoice: boolean,
+  tapeContext?: XenonTapeContextV2,
+): V59XenonJevRequest => {
+  const base = Result.getOrThrow(
+    buildV59XenonJevRequestCompact({
+      features: makeFeatures(
+        tag,
+        side,
+        mode === 'CHART_WITH_OBSERVED_MARKET' ? { observedMarket: sampleObservedMarket } : {},
+      ),
+      pngBase64: sampleXenonChart.dataBase64,
+      pngHash: sampleXenonChart.pngHash,
+      questionSet: 'v60',
+    }),
+  ).request
+  const candidate =
+    mode === 'CHART_WITH_OBSERVED_MARKET'
+      ? { ...base.state.candidate, tapeContext: tapeContext ?? makeV2Tape() }
+      : { ...base.state.candidate }
+  return {
+    model: V59_XENON_JEV_MODEL,
+    state: { ...base.state, candidate },
+    questions: buildV60TapeV2XenonQuestions(side, mode, reverseChoice),
+    assets: base.assets,
+  } as unknown as V59XenonJevRequest
+}
+
+const makeObservedSnapshotTapePair = (
+  verified: ReturnType<typeof makeObservedEntryFixture>['owned']['verified'],
+  entryInput: ReturnType<typeof buildObservedCandidateRequest>['entryInput'],
+  symbol: string,
+  side: 'LONG' | 'SHORT',
+  snapshotOverride?: ReturnType<typeof makeObservedEntryFixture>['owned']['verified']['snapshot'],
+) => {
+  const snapshot = snapshotOverride ?? verified.snapshot
+  const sessionStartMs = Date.parse(snapshot.manifest.rangeStartAt)
+  const windowEndMs = Date.parse(snapshot.manifest.rangeEndAt)
+  const observedAt = snapshot.manifest.observedAt
+  const bars = snapshot.bars.filter(
+    (bar) =>
+      bar.symbol === symbol &&
+      bar.final &&
+      bar.marketSession === 'regular' &&
+      Date.parse(bar.eventAt) >= sessionStartMs &&
+      Date.parse(bar.eventAt) < windowEndMs,
+  )
+  const latestTrade = snapshot.trades
+    .filter((t) => t.symbol === symbol)
+    .reduce<(typeof snapshot.trades)[number] | undefined>((best, cur) => {
+      if (best === undefined) return cur
+      const bestNs =
+        BigInt(Date.parse(best.eventAt)) * 1_000_000n +
+        BigInt(
+          best.eventAt
+            .match(/\.(\d+)Z$/)?.[1]
+            ?.padEnd(9, '0')
+            .slice(3) ?? '0',
+        )
+      const curNs =
+        BigInt(Date.parse(cur.eventAt)) * 1_000_000n +
+        BigInt(
+          cur.eventAt
+            .match(/\.(\d+)Z$/)?.[1]
+            ?.padEnd(9, '0')
+            .slice(3) ?? '0',
+        )
+      return curNs >= bestNs ? cur : best
+    }, undefined)
+  const candidateState = entryInput.input.numericalState['candidate'] as {
+    readonly quote: {
+      readonly bid: number
+      readonly ask: number
+      readonly bidSize: number
+      readonly askSize: number
+      readonly ageMs: number
+    }
+    readonly latestTrade: {
+      readonly price: number
+      readonly size: number
+      readonly ageMs: number
+    } | null
+  }
+  const fromSnapshot = tapeContextV2ForCandidate({
+    symbol,
+    side,
+    observedAt,
+    sessionOpenAt: snapshot.manifest.rangeStartAt,
+    windowEndAt: snapshot.manifest.rangeEndAt,
+    maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
+    source: snapshot.manifest,
+    bars,
+    quote: snapshot.latestQuotes[symbol],
+    latestTrade,
+  })
+  const fromEvidence = tapeContextV2FromEvidence({
+    side,
+    observedAt,
+    sessionStartMs,
+    windowEndMs,
+    maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
+    bars: entryInput.input.chartSource.bars,
+    quote: candidateState.quote,
+    latestTrade: candidateState.latestTrade,
+  })
+  return { fromSnapshot, fromEvidence }
+}
+
+describe('V60 tape context v2 semantic proof (minimal successor patch)', () => {
   test('eliminates nested open-to-close gap inversion for LONG and mirrored SHORT', () => {
     const risingWithGapUpRedBar = makeContiguousBars(5, (m) => {
       if (m === 5) return { open: 100.0, close: 100.1 }
@@ -207,7 +322,6 @@ describe('V60 tape context v2 semantic proof', () => {
       return { open: 100.46, high: 100.47, low: 100.44, close: 100.45 }
     })
 
-    // Prove retained v1 emits UP_REVERSED_DOWN on the exact same monotonically rising closes.
     const ret5 = (100.45 / 100.0 - 1) * 10_000
     const ret1 = (100.45 / 100.46 - 1) * 10_000
     const retainedV1 = tapeContextForCandidate({
@@ -270,7 +384,6 @@ describe('V60 tape context v2 semantic proof', () => {
       return { open: 100.45, close: 100.43 }
     })
 
-    // Prove retained v1 mislabels a -2bp pullback inside a +43bp rally as UP_REVERSED_DOWN.
     const v1Pullback = tapeContextForCandidate({
       symbol: 'AMD',
       observedAt: OBSERVED_AT,
@@ -364,8 +477,7 @@ describe('V60 tape context v2 semantic proof', () => {
 
   test('fails closed on irregular or missing bars while preserving valid shorter contiguous tails and RMS volatility', () => {
     const missingMid5m = [makeBar(5, { open: 100.0, close: 100.1 }), makeBar(1, { open: 100.1, close: 100.2 })]
-    const missingMidResult = tapeContextV2ForCandidate(makeV2Input({ bars: missingMid5m }))
-    expect(missingMidResult).toMatchObject({
+    expect(tapeContextV2ForCandidate(makeV2Input({ bars: missingMid5m }))).toMatchObject({
       thirtyToFifteenMinutePath: 'UNAVAILABLE',
       fiveToOneMinutePath: 'UNAVAILABLE',
       latestOneMinuteMoveVsVolatility: 'UNAVAILABLE',
@@ -373,7 +485,6 @@ describe('V60 tape context v2 semantic proof', () => {
       fifteenMinuteVsPriorShareVolume: 'UNAVAILABLE',
     })
 
-    // Gap at T-20 invalidates 30m fields while keeping the complete 5m tail and prior RMS volatility.
     const gapAt20 = makeContiguousBars(30, (m) => {
       const open = 100 + (30 - m) * 0.02
       return { open, close: open + 0.02 }
@@ -385,7 +496,6 @@ describe('V60 tape context v2 semantic proof', () => {
     expect(gapAt20Result.fiveToOneMinutePath).toBe('FAVORABLE_FOLLOW_THROUGH')
     expect(gapAt20Result.latestOneMinuteMoveVsVolatility).toBe('WITHIN_VOLATILITY')
 
-    // Odd-minute sparse bars leaving only 1 adjacent pair fail closed on volatility.
     const onlyOnePair = [
       makeBar(5, { open: 100.0, close: 100.0 }),
       makeBar(3, { open: 100.0, close: 100.1 }),
@@ -396,7 +506,6 @@ describe('V60 tape context v2 semantic proof', () => {
       'UNAVAILABLE',
     )
 
-    // Steady constant log-return ramp: RMS vol equals the step (not std=0!), so latest move is WITHIN_VOLATILITY.
     const steadyRamp = makeContiguousBars(10, (m) => {
       const k = 10 - m
       const open = 100 * Math.exp(k * 0.0003)
@@ -420,10 +529,9 @@ describe('V60 tape context v2 semantic proof', () => {
     const flatBars = makeContiguousBars(10, () => ({ open: 100, high: 100, low: 100, close: 100 }))
     expect(tapeContextV2ForCandidate(makeV2Input({ bars: flatBars })).latestOneMinuteMoveVsVolatility).toBe('FLAT')
 
-    // Corrupt bar inputs fail closed.
     const baseBars = makeContiguousBars(10, (m) => ({ open: 100 + (10 - m) * 0.02, close: 100.02 + (10 - m) * 0.02 }))
     const corruptCases: TapeContextV2Bar[][] = [
-      [...baseBars, makeBar(2, { open: 100, close: 100.1 })], // duplicate bar
+      [...baseBars, makeBar(2, { open: 100, close: 100.1 })],
       baseBars.map((b, idx) => (idx === baseBars.length - 1 ? { ...b, final: false } : b)),
       baseBars.map((b, idx) => (idx === baseBars.length - 1 ? { ...b, marketSession: 'extended' } : b)),
       baseBars.map((b, idx) => (idx === baseBars.length - 1 ? { ...b, eventAt: '2026-12-28T16:29:00.500Z' } : b)),
@@ -442,7 +550,6 @@ describe('V60 tape context v2 semantic proof', () => {
   })
 
   test('orders print vs quote timestamps strictly so prior prints cannot masquerade as aggressor crossing', () => {
-    // Print BEFORE changed quote (trade at 16:30:00.200Z, quote at 16:30:00.500Z).
     const retainedPriorAbove = tapeContextForCandidate({
       symbol: 'AMD',
       observedAt: OBSERVED_AT,
@@ -502,7 +609,6 @@ describe('V60 tape context v2 semantic proof', () => {
       expect(res.latestPrintVsQuote).toBe(expected)
     }
 
-    // Print AFTER earlier quote (quote at 16:30:00.200Z, trade at 16:30:00.500Z).
     const afterQuoteCases: readonly [number, number, number, XenonTapeContextV2['latestPrintVsQuote']][] = [
       [100.05, 100.0, 100.02, 'PRINT_ABOVE_EARLIER_QUOTE'],
       [99.98, 100.0, 100.02, 'PRINT_BELOW_EARLIER_QUOTE'],
@@ -535,7 +641,6 @@ describe('V60 tape context v2 semantic proof', () => {
       expect(res.latestPrintVsQuote).toBe(expected)
     }
 
-    // Simultaneous timestamps emit exact quote-relative classification.
     const sameTsCases: readonly [number, number, number, XenonTapeContextV2['latestPrintVsQuote']][] = [
       [100.03, 100.0, 100.02, 'ABOVE_ASK'],
       [100.02, 100.0, 100.02, 'AT_ASK'],
@@ -568,7 +673,6 @@ describe('V60 tape context v2 semantic proof', () => {
       expect(res.latestPrintVsQuote).toBe(expected)
     }
 
-    // Invalid, stale (including sub-ms boundary), future, wrong-symbol, or excluded fail closed.
     const invalidInputs: Partial<TapeContextV2Input>[] = [
       {
         quote: {
@@ -577,7 +681,7 @@ describe('V60 tape context v2 semantic proof', () => {
           askPrice: 100.02,
           bidSize: 100,
           askSize: 100,
-          eventAt: '2026-12-28T16:29:50.999999Z', // 10,000.001ms old
+          eventAt: '2026-12-28T16:29:50.999999Z',
         },
       },
       {
@@ -585,7 +689,7 @@ describe('V60 tape context v2 semantic proof', () => {
           symbol: 'AMD',
           price: 100.01,
           size: 100,
-          eventAt: '2026-12-28T16:30:01.000001Z', // future eventAt
+          eventAt: '2026-12-28T16:30:01.000001Z',
         },
       },
       {
@@ -596,17 +700,10 @@ describe('V60 tape context v2 semantic proof', () => {
           bidSize: 100,
           askSize: 100,
           eventAt: '2026-12-28T16:30:00.500Z',
-          ingestedAt: '2026-12-28T16:30:01.000001Z', // future ingestedAt
+          ingestedAt: '2026-12-28T16:30:01.000001Z',
         },
       },
-      {
-        latestTrade: {
-          symbol: 'AMD',
-          price: 100.01,
-          size: 0,
-          eventAt: '2026-12-28T16:30:00.500Z',
-        },
-      },
+      { latestTrade: { symbol: 'AMD', price: 100.01, size: 0, eventAt: '2026-12-28T16:30:00.500Z' } },
       {
         quote: {
           symbol: 'AMD',
@@ -634,11 +731,10 @@ describe('V60 tape context v2 semantic proof', () => {
     }
   })
 
-  test('aligns LONG and SHORT question wording, preserves 12 independent questions, byte budgets, and jaggedness lint', () => {
+  test('validates successor question wording, Choice invariance, jaggedness lint, byte budgets, and legend compatibility', () => {
     expect(XENON_V60_TAPE_V2_QUESTION_SET_SCHEMA_VERSION).toBe('bayn.xenon-jev-v60-tape-v2-questions.v1')
     expect(v60TapeV2XenonQuestionSetFingerprint).toMatch(/^[0-9a-f]{64}$/)
-    expect(v60TapeV2XenonJevPolicyHash).not.toBe(v60XenonJevPolicyHash)
-    expect(v60TapeV2XenonJevPolicyHash).not.toBe(v59XenonJevPolicyHash)
+    expect(v60TapeV2XenonQuestionSetFingerprint).not.toBe(v60XenonQuestionSetFingerprint)
 
     const longQ = buildV60TapeV2XenonQuestions('LONG', 'CHART_WITH_OBSERVED_MARKET')
     const shortQ = buildV60TapeV2XenonQuestions('SHORT', 'CHART_WITH_OBSERVED_MARKET')
@@ -674,62 +770,38 @@ describe('V60 tape context v2 semantic proof', () => {
     for (const tag of V59_XENON_ORDER_TAGS) {
       for (const side of ['LONG', 'SHORT'] as const) {
         for (const mode of XENON_V60_EVIDENCE_MODES) {
-          const features = makeFeatures(
-            tag,
-            side,
-            mode === 'CHART_WITH_OBSERVED_MARKET' ? { tapeContext: makeV2Tape() } : {},
-          )
-          const built = Result.getOrThrow(
-            buildV59XenonJevRequest({
-              features,
-              pngBase64: sampleXenonChart.dataBase64,
-              pngHash: sampleXenonChart.pngHash,
-              questionSet: 'v60_tape_v2',
-            }),
-          )
-          const compact = Result.getOrThrow(
-            buildV59XenonJevRequestCompact({
-              features,
-              pngBase64: sampleXenonChart.dataBase64,
-              pngHash: sampleXenonChart.pngHash,
-              questionSet: 'v60_tape_v2',
-            }),
-          )
-          expect(compact.requestHash).toBe(built.requestHash)
-          expect(built.request.model).toBe(V59_XENON_JEV_MODEL)
-          expect(built.questionCount).toBe(12)
-          expect(Object.keys(built.request.questions).sort()).toEqual(Object.values(V59_XENON_QUESTION_NAMES).sort())
-          expect(lintV59XenonJevRequest(built.request)).toEqual([])
-          const types = Object.values(built.request.questions).map((q) => q.type)
+          const forward = buildSuccessorRequestCandidate(tag, side, mode, false)
+          const reversed = buildSuccessorRequestCandidate(tag, side, mode, true)
+
+          expect(Object.keys(forward.questions).sort()).toEqual(Object.values(V59_XENON_QUESTION_NAMES).sort())
+          expect(lintV59XenonJevRequest(forward)).toEqual([])
+          expect(lintV59XenonJevRequest(reversed)).toEqual([])
+
+          const types = Object.values(forward.questions).map((q) => q.type)
           expect(types.filter((t) => t === 'noul')).toHaveLength(7)
           expect(types.filter((t) => t === 'choice')).toHaveLength(2)
           expect(types.filter((t) => t === 'score')).toHaveLength(3)
           for (const [choiceName, companionName] of Object.entries(V59_CHOICE_COMPANION_NOULS)) {
-            expect(built.request.questions[choiceName]?.type).toBe('choice')
-            expect(built.request.questions[companionName]?.type).toBe('noul')
+            expect(forward.questions[choiceName]?.type).toBe('choice')
+            expect(forward.questions[companionName]?.type).toBe('noul')
           }
-          expect(Buffer.byteLength(JSON.stringify(built.request.state), 'utf8')).toBeLessThan(4_096)
+          expect(Buffer.byteLength(JSON.stringify(forward.state), 'utf8')).toBeLessThan(4_096)
 
-          const reversed = Result.getOrThrow(reverseV59ChoiceOptions(built.request, 'v60_tape_v2'))
-          expect(reversed.requestHash).toBe(built.requestHash)
-          expect(built.policyHash).toBe(v60TapeV2XenonJevPolicyHash)
-          expect(reversed.policyHash).toBe(v60TapeV2XenonJevPolicyHash)
-          expect(reversed.wireOrderHash).not.toBe(built.wireOrderHash)
-          if (mode === 'CHART_WITH_OBSERVED_MARKET' || side === 'SHORT') {
-            expect(Result.getOrThrow(reverseV59ChoiceOptions(built.request)).policyHash).toBe(
-              v60TapeV2XenonJevPolicyHash,
-            )
-          }
-          expect(Result.getOrThrow(prepareJevRequest(built.request)).requestHash).toBe(built.requestHash)
+          const forwardPrepared = Result.getOrThrow(prepareJevRequest(forward))
+          const reversedPrepared = Result.getOrThrow(prepareJevRequest(reversed))
+          expect(reversedPrepared.requestHash).toBe(forwardPrepared.requestHash)
+          expect(JSON.stringify(reversed)).not.toBe(JSON.stringify(forward))
 
-          for (const text of collectQuestionStrings(built.request.questions)) {
+          const response = makeV59Response(forward)
+          expect(Result.isSuccess(decodeV59JevResponse(forward, response))).toBe(true)
+
+          for (const text of collectQuestionStrings(forward.questions)) {
             expect(/[0-9]/.test(text)).toBe(false)
           }
         }
       }
     }
 
-    // Verify every literal in TapeContextV2Schema fits byte budget and passes jaggedness lint.
     const baseTape = makeV2Tape()
     expect(Buffer.byteLength(JSON.stringify(baseTape), 'utf8')).toBeLessThan(TAPE_CONTEXT_MAX_BYTES)
     const fields = TapeContextV2Schema.fields
@@ -743,187 +815,21 @@ describe('V60 tape context v2 semantic proof', () => {
       for (const value of literals) {
         const tape = { ...baseTape, [key]: value } as XenonTapeContextV2
         expect(Buffer.byteLength(JSON.stringify(tape), 'utf8')).toBeLessThan(TAPE_CONTEXT_MAX_BYTES)
-        const req = Result.getOrThrow(
-          buildV59XenonJevRequestCompact({
-            features: makeFeatures('P2_MID_SEMI', 'LONG', { tapeContext: tape }),
-            pngBase64: sampleXenonChart.dataBase64,
-            pngHash: sampleXenonChart.pngHash,
-            questionSet: 'v60_tape_v2',
-          }),
-        )
-        expect(lintV59XenonJevRequest(req.request)).toEqual([])
+        const req = buildSuccessorRequestCandidate('P2_MID_SEMI', 'LONG', 'CHART_WITH_OBSERVED_MARKET', false, tape)
+        expect(lintV59XenonJevRequest(req)).toEqual([])
       }
     }
-
-    // Verify v1 tape literals remain untouched.
-    expect(Object.keys(TapeContextSchema.fields)).not.toContain('schemaVersion')
   })
 
-  test('runs end-to-end under candidateJevProtocolV60TapeV2Document, isolates versions, and preserves golden hashes', () => {
-    // Identical raw uptrend snapshot yields FAVORABLE on LONG and ADVERSE on SHORT.
-    const uptrend = makeObservedEntryFixture({
-      protocolDocument: candidateJevProtocolV60TapeV2Document,
-      retFor: (symbol) =>
-        symbol === 'AMD' ? 95 : symbol === 'MSFT' ? 85 : symbol === 'QQQ' ? 35 : symbol === 'NVDA' ? -80 : 15,
-    })
-    const { built: amdOn } = buildObservedCandidateRequest(uptrend.owned.verified, OBSERVED_ON_FLAGS, 'AMD')
-    const amdState = amdOn.jevRequest.state as {
-      readonly candidate: { readonly direction: string; readonly tapeContext: XenonTapeContextV2 }
-    }
-    expect(amdState.candidate.direction).toBe('LONG')
-    expect(amdState.candidate.tapeContext.schemaVersion).toBe(XENON_TAPE_CONTEXT_V2_SCHEMA_VERSION)
-    expect(amdState.candidate.tapeContext.fiveToOneMinutePath).toBe('FAVORABLE_FOLLOW_THROUGH')
-    expect(amdOn.policyHash).toBe(v60TapeV2XenonJevPolicyHash)
-
-    const { built: amdOff } = buildObservedCandidateRequest(uptrend.owned.verified, OBSERVED_OFF_FLAGS)
-    const offState = amdOff.jevRequest.state as { readonly candidate: { readonly tapeContext?: unknown } }
-    expect(offState.candidate.tapeContext).toBeUndefined()
-
-    const resp = makeV59Response(amdOn.jevRequest)
-    expect(Result.isSuccess(decodeV59JevResponse(amdOn.jevRequest, resp))).toBe(true)
-    const decision = evaluateV59XenonJevFilter({
-      protocol: candidateJevProtocolV60TapeV2Document,
-      request: amdOn.jevRequest,
-      rawResponse: resp,
-      symbol: 'AMD',
-      tag: 'P2_MID_SEMI',
-      side: 'LONG',
-    })
-    expect(decision.admitted).toBe(true)
-
-    const expiresAt = new Date(Date.parse(uptrend.observedAt) + uptrend.protocol.inferenceValidityMs).toISOString()
-    const batch = Result.getOrThrow(
-      prepareJevTradingSignalBatch(uptrend.owned, expiresAt, JevBatchPlanVersion.V8, {
-        featureFlags: OBSERVED_ON_FLAGS,
-      }),
-    )
-    expect(batch.plan.candidates.some((c) => c.status === JevCandidatePlanStatus.Requested)).toBe(true)
-
-    // Strict version isolation: reject v1 tape on v60_tape_v2 and v2 tape on retained v60.
-    const contexts = Result.getOrThrow(
-      xenonEntryOrdersWithFeatures(uptrend.owned.verified, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
-    )
-    const amdCtx = contexts.find((c) => c.order.symbol === 'AMD')!
-    const amdEntryInput = Result.getOrThrow(xenonV59RequestFromObservation(uptrend.owned.verified, amdCtx))
-    const v2WithV1Tape = structuredClone(amdEntryInput.input) as unknown as {
-      numericalState: { xenonCandidate: { featureInputs: { tapeContext: unknown } } }
-    }
-    v2WithV1Tape.numericalState.xenonCandidate.featureInputs.tapeContext = {
-      thirtyToFifteenMinutePath: 'UP_REVERSED_DOWN',
-      fiveToOneMinutePath: 'UP_REVERSED_DOWN',
-      latestOneMinuteMoveVsVolatility: 'WITHIN_VOLATILITY',
-      recentWindowRangeLocation: 'UPPER_THIRD',
+  test('enforces strict mutually exclusive V1/V2 tape guards and preserves deployed V59/V60 hashes', () => {
+    const v1Sample: XenonTapeContext = {
+      thirtyToFifteenMinutePath: 'FLAT',
+      fiveToOneMinutePath: 'UNAVAILABLE',
+      latestOneMinuteMoveVsVolatility: 'FLAT',
+      recentWindowRangeLocation: 'MIDDLE',
       fifteenMinuteVsPriorShareVolume: 'NORMAL',
-      latestPrintVsQuote: 'AT_ASK',
+      latestPrintVsQuote: 'INSIDE_SPREAD',
     }
-    expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(v2WithV1Tape as never))).toBe(true)
-
-    const retainedV60 = makeObservedEntryFixture({ protocolDocument: candidateJevProtocolV60Document })
-    const { entryInput: retainedEntry } = buildObservedCandidateRequest(
-      retainedV60.owned.verified,
-      OBSERVED_ON_FLAGS,
-      'AMD',
-    )
-    const v1WithV2Tape = structuredClone(retainedEntry.input) as unknown as {
-      numericalState: { xenonCandidate: { featureInputs: { tapeContext: unknown } } }
-    }
-    v1WithV2Tape.numericalState.xenonCandidate.featureInputs.tapeContext = makeV2Tape()
-    expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(v1WithV2Tape as never))).toBe(true)
-
-    // End-to-end SHORT downtrend fixture under candidateJevProtocolV60TapeV2Document.
-    const downtrend = makeObservedEntryFixture({
-      protocolDocument: candidateJevProtocolV60TapeV2Document,
-      retFor: (symbol) =>
-        symbol === 'AMD' ? -95 : symbol === 'MSFT' ? -85 : symbol === 'QQQ' ? -35 : symbol === 'NVDA' ? -2 : -15,
-    })
-    const { built: amdShort } = buildObservedCandidateRequest(downtrend.owned.verified, OBSERVED_ON_FLAGS, 'AMD')
-    const shortState = amdShort.jevRequest.state as {
-      readonly candidate: { readonly direction: string; readonly tapeContext: XenonTapeContextV2 }
-    }
-    expect(shortState.candidate.direction).toBe('SHORT')
-    expect(shortState.candidate.tapeContext.schemaVersion).toBe(XENON_TAPE_CONTEXT_V2_SCHEMA_VERSION)
-    expect(shortState.candidate.tapeContext.fiveToOneMinutePath).toBe('FAVORABLE_FOLLOW_THROUGH')
-    expect(amdShort.policyHash).toBe(v60TapeV2XenonJevPolicyHash)
-    expect(lintV59XenonJevRequest(amdShort.jevRequest)).toEqual([])
-    const shortRegime = amdShort.jevRequest.questions[V59_XENON_QUESTION_NAMES.tapeRegime]
-    if (shortRegime?.type === 'choice') {
-      expect(shortRegime.criteria['orderly_directional']?.examples?.[0]).toContain('red')
-      expect(shortRegime.criteria['orderly_directional']?.examples?.[0]).toContain('downward')
-    }
-    const shortExhaust = amdShort.jevRequest.questions[V59_XENON_QUESTION_NAMES.exhaustionChase]
-    if (shortExhaust?.type === 'noul') {
-      expect(shortExhaust.criteria.true).toContain('opposing lows')
-    }
-    expect(amdShort.jevRequest.questions[V59_XENON_QUESTION_NAMES.tapeQuality]?.instructions.focus).toContain(
-      'descriptive',
-    )
-    const shortDecision = evaluateV59XenonJevFilter({
-      protocol: candidateJevProtocolV60TapeV2Document,
-      request: amdShort.jevRequest,
-      rawResponse: makeV59Response(amdShort.jevRequest),
-      symbol: 'AMD',
-      tag: 'P2_MID_SEMI',
-      side: 'SHORT',
-    })
-    expect(shortDecision.admitted).toBe(true)
-
-    // Mixed V60 / V60-tape-v2 batch must fail closed.
-    const msftCtx = contexts.find((c) => c.order.symbol === 'MSFT') ?? contexts[0]!
-    const { entryInput: retainedMsft } = buildObservedCandidateRequest(
-      retainedV60.owned.verified,
-      OBSERVED_ON_FLAGS,
-      msftCtx.order.symbol,
-    )
-    const binding = {
-      schemaVersion: JevBatchPlanVersion.V8,
-      cycleId: batch.plan.cycleId,
-      authorityGenerationHash: batch.plan.authorityGenerationHash,
-      observationHash: batch.plan.observationHash,
-      protocolHash: batch.plan.protocolHash,
-      snapshotId: batch.plan.snapshotId,
-      observedAt: batch.plan.observedAt,
-      expiresAt: batch.plan.expiresAt,
-    }
-    const reqV2 = Result.getOrThrow(
-      prepareJevEvaluationRequest(
-        {
-          schemaVersion: 'bayn.jev-evaluation-request.v3',
-          cycleId: binding.cycleId,
-          authorityGenerationHash: binding.authorityGenerationHash,
-          snapshotId: binding.snapshotId,
-          symbol: amdCtx.order.symbol,
-          observedAt: binding.observedAt,
-          expiresAt: binding.expiresAt,
-        },
-        amdEntryInput,
-      ),
-    )
-    const reqV1 = Result.getOrThrow(
-      prepareJevEvaluationRequest(
-        {
-          schemaVersion: 'bayn.jev-evaluation-request.v3',
-          cycleId: binding.cycleId,
-          authorityGenerationHash: binding.authorityGenerationHash,
-          snapshotId: binding.snapshotId,
-          symbol: msftCtx.order.symbol,
-          observedAt: binding.observedAt,
-          expiresAt: binding.expiresAt,
-        },
-        retainedMsft,
-      ),
-    )
-    const sortedMixed = [
-      { status: JevCandidatePlanStatus.Requested as const, symbol: amdCtx.order.symbol, request: reqV2 },
-      { status: JevCandidatePlanStatus.Requested as const, symbol: msftCtx.order.symbol, request: reqV1 },
-    ].toSorted((a, b) => (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0))
-    const mixedBatch = prepareJevBatchPlan(binding, sortedMixed)
-    expect(Result.isFailure(mixedBatch)).toBe(true)
-    if (Result.isFailure(mixedBatch)) {
-      const message = 'message' in mixedBatch.failure ? mixedBatch.failure.message : ''
-      expect(message).toBe('Jev batch mixes Xenon question sets')
-    }
-
-    // P2 regression: V2 tape object using only enum literals shared with V1 MUST still be rejected by V59/V60.
     const overlappingV2Tape: XenonTapeContextV2 = {
       schemaVersion: XENON_TAPE_CONTEXT_V2_SCHEMA_VERSION,
       thirtyToFifteenMinutePath: 'FLAT',
@@ -933,53 +839,18 @@ describe('V60 tape context v2 semantic proof', () => {
       fifteenMinuteVsPriorShareVolume: 'NORMAL',
       latestPrintVsQuote: 'INSIDE_SPREAD',
     }
-    expect(
-      Result.isFailure(
-        buildV59XenonJevRequest({
-          features: makeFeatures('P2_MID_SEMI', 'LONG', { tapeContext: overlappingV2Tape }),
-          pngBase64: sampleXenonChart.dataBase64,
-          pngHash: sampleXenonChart.pngHash,
-          questionSet: 'v60',
-        }),
-      ),
-    ).toBe(true)
-    expect(
-      Result.isFailure(
-        buildV59XenonJevRequest({
-          features: makeFeatures('P2_MID_SEMI', 'LONG', { tapeContext: overlappingV2Tape }),
-          pngBase64: sampleXenonChart.dataBase64,
-          pngHash: sampleXenonChart.pngHash,
-          questionSet: 'v59',
-        }),
-      ),
-    ).toBe(true)
-    expect(
-      Result.isFailure(
-        buildV59XenonJevRequestCompact({
-          features: makeFeatures('P2_MID_SEMI', 'LONG', { tapeContext: overlappingV2Tape }),
-          pngBase64: sampleXenonChart.dataBase64,
-          pngHash: sampleXenonChart.pngHash,
-          questionSet: 'v60',
-        }),
-      ),
-    ).toBe(true)
-    const v1WithOverlappingV2Tape = structuredClone(retainedEntry.input) as unknown as {
-      numericalState: { xenonCandidate: { featureInputs: { tapeContext: unknown } } }
-    }
-    v1WithOverlappingV2Tape.numericalState.xenonCandidate.featureInputs.tapeContext = overlappingV2Tape
-    expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(v1WithOverlappingV2Tape as never))).toBe(true)
+    expect(isTapeContextV1(v1Sample)).toBe(true)
+    expect(isTapeContextV2(v1Sample)).toBe(false)
+    expect(isTapeContextV1(overlappingV2Tape)).toBe(false)
+    expect(isTapeContextV2(overlappingV2Tape)).toBe(true)
+    expect(Object.keys(TapeContextSchema.fields)).not.toContain('schemaVersion')
 
-    // Evidence verifier rejects tampered V2 tapeContext under candidateJevProtocolV60TapeV2Document.
-    const tamperedV2Tape = structuredClone(amdEntryInput.input) as unknown as {
-      numericalState: { xenonCandidate: { featureInputs: { tapeContext: { fiveToOneMinutePath: string } } } }
-    }
-    tamperedV2Tape.numericalState.xenonCandidate.featureInputs.tapeContext.fiveToOneMinutePath = 'ADVERSE_PULLBACK'
-    expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(tamperedV2Tape as never))).toBe(true)
-
-    // Golden deployed hashes must remain bit-for-bit untouched.
+    expect(XENON_QUESTION_SET_VERSIONS).toEqual(['v59', 'v60'])
     expect(v59XenonJevPolicyHash).toBe('77966361055af0a1a3a24c7ae9d03dcb9d06cc3e491d2efde128e062e67cfda4')
     expect(v59XenonJevCompletePolicyHash).toBe('0f4f4ea6c1de7484551bf1b27cce2c47bd86b0cbe322b124411eef6a9b17abcd')
     expect(v59EquityPolicyHash).toBe('4434dd22b49c179c597ed344c88618c0d60e03bfb1ae90ed79fb452bcf4e9d89')
+    expect(v60XenonQuestionSetFingerprint).toBe('5bc05bbb89840644f1724672ce92c5fcf1ff0a63743c399882053088c803bebe')
+    expect(v60XenonJevPolicyHash).toBe('e9531337d1d3234d68aa2936447f96fa9e4eaf339409f8192f93d48dd3e26c8b')
     expect(v60EquityPolicyHash).toBe('1b3ab9317849189b35aaf7ff66c5a233f99fc1585a6fd62b34b45f01146dafab')
     expect(candidateJevProtocolV60Identity.parameterHash).toBe(
       'dbb7269897ba243c71cb9e48aac47387448fcd952e89b1b8478a5d70affb43d4',
@@ -987,18 +858,36 @@ describe('V60 tape context v2 semantic proof', () => {
     expect(candidateJevProtocolV60Identity.protocolHash).toBe(
       'bbf18055a5feab8c4529f7dd0a6eebeb5659e5cdc7c4bc67ec427bcb0d5933d9',
     )
-    expect(v60TapeV2EquityPolicyHash).not.toBe(v60EquityPolicyHash)
-    expect(candidateJevProtocolV60TapeV2Identity.equityPolicyHash).toBe(v60TapeV2EquityPolicyHash)
-    expect(candidateJevProtocolV60TapeV2Identity.protocolHash).not.toBe(candidateJevProtocolV60Identity.protocolHash)
     expect(candidateJevProtocolV59Document.schemaVersion).toBe('bayn.jev.protocol.v59')
   })
 })
 
 describe('V60 tape context v2 source-snapshot and nanosecond ordering parity', () => {
-  test('orders prints by 1ns timestamp deltas across builder and evidence verifier and rejects tampered ageMs', () => {
-    const fixture = makeObservedEntryFixture({
-      protocolDocument: candidateJevProtocolV60TapeV2Document,
+  test('matches tapeContextV2ForCandidate and tapeContextV2FromEvidence on real V60 LONG and SHORT cuts', () => {
+    const uptrend = makeObservedEntryFixture({
+      protocolDocument: candidateJevProtocolV60Document,
+      retFor: (symbol) =>
+        symbol === 'AMD' ? 95 : symbol === 'MSFT' ? 85 : symbol === 'QQQ' ? 35 : symbol === 'NVDA' ? -80 : 15,
     })
+    const { entryInput: longInput } = buildObservedCandidateRequest(uptrend.owned.verified, OBSERVED_ON_FLAGS, 'AMD')
+    const longPair = makeObservedSnapshotTapePair(uptrend.owned.verified, longInput, 'AMD', 'LONG')
+    expect(longPair.fromSnapshot).toEqual(longPair.fromEvidence)
+    expect(longPair.fromSnapshot.schemaVersion).toBe(XENON_TAPE_CONTEXT_V2_SCHEMA_VERSION)
+    expect(longPair.fromSnapshot.fiveToOneMinutePath).toBe('FAVORABLE_FOLLOW_THROUGH')
+
+    const downtrend = makeObservedEntryFixture({
+      protocolDocument: candidateJevProtocolV60Document,
+      retFor: (symbol) =>
+        symbol === 'AMD' ? -95 : symbol === 'MSFT' ? -85 : symbol === 'QQQ' ? -35 : symbol === 'NVDA' ? -2 : -15,
+    })
+    const { entryInput: shortInput } = buildObservedCandidateRequest(downtrend.owned.verified, OBSERVED_ON_FLAGS, 'AMD')
+    const shortPair = makeObservedSnapshotTapePair(downtrend.owned.verified, shortInput, 'AMD', 'SHORT')
+    expect(shortPair.fromSnapshot).toEqual(shortPair.fromEvidence)
+    expect(shortPair.fromSnapshot.fiveToOneMinutePath).toBe('FAVORABLE_FOLLOW_THROUGH')
+  })
+
+  test('orders prints by 1ns timestamp deltas across snapshot and evidence verifier and detects tampered ageMs', () => {
+    const fixture = makeObservedEntryFixture({ protocolDocument: candidateJevProtocolV60Document })
     const { verified } = fixture.owned
     const { context } = buildObservedCandidateRequest(verified, OBSERVED_ON_FLAGS, 'AMD')
     const baseQuote = verified.snapshot.latestQuotes['AMD']!
@@ -1035,130 +924,80 @@ describe('V60 tape context v2 source-snapshot and nanosecond ordering parity', (
       }
       if (freeze) freezeEvidence(snapshot)
       const entry = Result.getOrThrow(xenonV59RequestFromObservation({ ...verified, snapshot }, context))
-      const prepared = Result.getOrThrow(prepareEntryInferenceInput(entry.input))
-      const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(prepared.input))
-      return { entry, prepared, built }
+      return {
+        entry,
+        ...makeObservedSnapshotTapePair(verified, entry, 'AMD', 'LONG', snapshot),
+      }
     }
 
     const afterAsk = runWithTrade(oneNsAfter, baseQuote.askPrice + 0.02, false, true, true)
-    expect(afterAsk.built.context.featureInputs.tapeContext?.latestPrintVsQuote).toBe('PRINT_ABOVE_EARLIER_QUOTE')
+    expect(afterAsk.fromSnapshot.latestPrintVsQuote).toBe('PRINT_ABOVE_EARLIER_QUOTE')
+    expect(afterAsk.fromEvidence).toEqual(afterAsk.fromSnapshot)
 
     const afterAskFrozen = runWithTrade(oneNsAfter, baseQuote.askPrice + 0.02, true, false, true)
-    expect(afterAskFrozen.built.context.featureInputs.tapeContext?.latestPrintVsQuote).toBe('PRINT_ABOVE_EARLIER_QUOTE')
+    expect(afterAskFrozen.fromSnapshot.latestPrintVsQuote).toBe('PRINT_ABOVE_EARLIER_QUOTE')
+    expect(afterAskFrozen.fromEvidence).toEqual(afterAskFrozen.fromSnapshot)
 
     const afterBid = runWithTrade(oneNsAfter, baseQuote.bidPrice - 0.02, true, true, true)
-    expect(afterBid.built.context.featureInputs.tapeContext?.latestPrintVsQuote).toBe('PRINT_BELOW_EARLIER_QUOTE')
+    expect(afterBid.fromSnapshot.latestPrintVsQuote).toBe('PRINT_BELOW_EARLIER_QUOTE')
+    expect(afterBid.fromEvidence).toEqual(afterBid.fromSnapshot)
 
     const beforeQuote = runWithTrade(oneNsBefore, baseQuote.askPrice + 0.02, true, true, false)
-    expect(beforeQuote.built.context.featureInputs.tapeContext?.latestPrintVsQuote).toBe('QUOTE_BELOW_PRIOR_PRINT')
+    expect(beforeQuote.fromSnapshot.latestPrintVsQuote).toBe('QUOTE_BELOW_PRIOR_PRINT')
+    expect(beforeQuote.fromEvidence).toEqual(beforeQuote.fromSnapshot)
 
-    // Tampering candidate.latestTrade.ageMs to invert print/quote order must fail closed.
-    const tampered = structuredClone(afterAsk.entry.input) as unknown as {
-      numericalState: { candidate: { quote: { ageMs: number }; latestTrade: { ageMs: number } } }
+    // Inverting trade ageMs causes evidence recomputation to diverge from snapshot output.
+    const candidateState = afterAsk.entry.input.numericalState['candidate'] as {
+      readonly quote: {
+        readonly bid: number
+        readonly ask: number
+        readonly bidSize: number
+        readonly askSize: number
+        readonly ageMs: number
+      }
+      readonly latestTrade: { readonly price: number; readonly size: number; readonly ageMs: number }
     }
-    tampered.numericalState.candidate.latestTrade.ageMs = tampered.numericalState.candidate.quote.ageMs + 0.000001
-    expect(Result.isFailure(prepareEntryInferenceInput(tampered as never))).toBe(true)
-    expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(tampered as never))).toBe(true)
+    const tamperedEvidence = tapeContextV2FromEvidence({
+      side: 'LONG',
+      observedAt: afterAsk.entry.input.numericalState['session']
+        ? (afterAsk.entry.input.numericalState['session'] as { readonly observedAt: string }).observedAt
+        : verified.observedAt,
+      sessionStartMs: Date.parse(verified.snapshot.manifest.rangeStartAt),
+      windowEndMs: Date.parse(verified.snapshot.manifest.rangeEndAt),
+      maximumQuoteAgeMs: verified.snapshot.manifest.maximumQuoteAgeMs,
+      bars: afterAsk.entry.input.chartSource.bars,
+      quote: candidateState.quote,
+      latestTrade: { ...candidateState.latestTrade, ageMs: candidateState.quote.ageMs + 0.000001 },
+    })
+    expect(tamperedEvidence.latestPrintVsQuote).toBe('QUOTE_BELOW_PRIOR_PRINT')
+    expect(tamperedEvidence).not.toEqual(afterAsk.fromSnapshot)
   })
 
-  test('matches P5 source-cut filtering across extended capture, early close, missing T-20 bar, and poisoned bars', () => {
+  test('matches P5 source-cut filtering across extended capture, early close, and missing T-20 bar', () => {
     const date = xenonTestSession.sessionDate
     const extendedEarlyClose = Result.getOrThrow(
       normalizeMarketCalendarResult(
         [{ date, session_open: '0400', session_close: '2000', open: '09:30', close: '13:00' }],
-        {
-          start: date,
-          end: date,
-        },
+        { start: date, end: date },
       ),
     )
     const t20Iso = xenonTestSession.at(145)
     const missingFixture = makeObservedEntryFixture({
       minute: 165,
       calendar: extendedEarlyClose,
-      protocolDocument: candidateJevProtocolV60TapeV2Document,
+      protocolDocument: candidateJevProtocolV60Document,
       filterBars: (bar) => bar.symbol !== 'AMD' || bar.eventAt !== t20Iso,
     })
-    const { entryInput, built } = buildObservedCandidateRequest(missingFixture.owned.verified, OBSERVED_ON_FLAGS, 'AMD')
-    const prepared = Result.getOrThrow(prepareEntryInferenceInput(entryInput.input))
-    expect(Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(prepared.input)).jevRequestHash).toBe(
-      built.jevRequestHash,
-    )
-    expect(built.context.featureInputs.tapeContext).toMatchObject({
+    const { entryInput } = buildObservedCandidateRequest(missingFixture.owned.verified, OBSERVED_ON_FLAGS, 'AMD')
+    const pair = makeObservedSnapshotTapePair(missingFixture.owned.verified, entryInput, 'AMD', 'LONG')
+    expect(pair.fromSnapshot).toEqual(pair.fromEvidence)
+    expect(pair.fromSnapshot).toMatchObject({
       schemaVersion: XENON_TAPE_CONTEXT_V2_SCHEMA_VERSION,
       thirtyToFifteenMinutePath: 'UNAVAILABLE',
       fifteenMinuteVsPriorShareVolume: 'UNAVAILABLE',
       recentWindowRangeLocation: 'UNAVAILABLE',
       fiveToOneMinutePath: 'FAVORABLE_FOLLOW_THROUGH',
     })
-
-    // Poisoned or out-of-session candidate bars on an otherwise full snapshot fail closed just like retained V60.
-    const fullFixture = makeObservedEntryFixture({
-      minute: 165,
-      calendar: extendedEarlyClose,
-      protocolDocument: candidateJevProtocolV60TapeV2Document,
-    })
-    const { verified } = fullFixture.owned
-    const { context } = buildObservedCandidateRequest(verified, OBSERVED_ON_FLAGS, 'AMD')
-    const sample = verified.snapshot.bars.find((b) => b.symbol === 'AMD' && b.eventAt === t20Iso)!
-    const premarketBar = {
-      ...sample,
-      eventAt: xenonTestSession.at(-30),
-      ingestedAt: xenonTestSession.at(-29),
-      marketSession: 'pre' as const,
-      sourceOffset: '900001',
-    }
-    const inProgressBar = {
-      ...sample,
-      eventAt: xenonTestSession.at(165),
-      ingestedAt: verified.observedAt,
-      final: false,
-      sourceOffset: '900002',
-    }
-    // A premarket bar before the regular open is ignored cleanly; poisoned or in-progress bars fail closed.
-    const premarketResult = Result.getOrThrow(
-      xenonV59RequestFromObservation(
-        { ...verified, snapshot: { ...verified.snapshot, bars: [premarketBar, ...verified.snapshot.bars] } },
-        context,
-      ),
-    )
-    expect(
-      Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(premarketResult.input)).context.featureInputs.tapeContext,
-    ).toMatchObject({
-      schemaVersion: XENON_TAPE_CONTEXT_V2_SCHEMA_VERSION,
-      thirtyToFifteenMinutePath: 'FAVORABLE_FOLLOW_THROUGH',
-      fiveToOneMinutePath: 'FAVORABLE_FOLLOW_THROUGH',
-    })
-
-    const rejectedSnapshots = [
-      {
-        label: 'wrong universeSymbolHash',
-        snapshot: {
-          ...verified.snapshot,
-          bars: verified.snapshot.bars.map((b) =>
-            b.symbol === 'AMD' && b.eventAt === t20Iso ? { ...b, universeSymbolHash: '0'.repeat(64) } : b,
-          ),
-        },
-      },
-      {
-        label: 'future ingestedAt',
-        snapshot: {
-          ...verified.snapshot,
-          bars: verified.snapshot.bars.map((b) =>
-            b.symbol === 'AMD' && b.eventAt === t20Iso
-              ? { ...b, ingestedAt: verified.observedAt.replace('Z', '000001Z') }
-              : b,
-          ),
-        },
-      },
-      {
-        label: 'in-progress bar',
-        snapshot: { ...verified.snapshot, bars: [...verified.snapshot.bars, inProgressBar] },
-      },
-    ]
-    for (const { label, snapshot } of rejectedSnapshots) {
-      expect(Result.isFailure(xenonV59RequestFromObservation({ ...verified, snapshot }, context)), label).toBe(true)
-    }
   })
 
   test('rejects mismatched IEX source fields directly in tapeContextV2ForCandidate and over-age rounding in tapeContextV2FromEvidence', () => {
@@ -1231,7 +1070,6 @@ describe('V60 tape context v2 source-snapshot and nanosecond ordering parity', (
       expect(badTrade.latestPrintVsQuote).toBe('UNAVAILABLE')
     }
 
-    // Sub-nanosecond over-age value must not round down to pass maximumQuoteAgeMs.
     const evidenceBars = baseBars.map((b, idx) => ({
       minuteBeforeWindowEnd: baseBars.length - idx,
       open: b.open,

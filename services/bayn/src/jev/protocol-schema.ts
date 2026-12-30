@@ -2,7 +2,7 @@ import { BAYN_XENON_OBSERVED_RANKING_FLAG_KEY, BAYN_XENON_TRIPLE_RISK_FLAG_KEY }
 import { OBSERVED_P2_RANKING_CONFIG } from '../strategy/xenon-intraday-core/observed-ranking'
 import { defaultSessionReentryPolicy } from './session-reentry-policy'
 import { MarketContextSchema, WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS } from './xenon-market-context'
-import { TapeContextSchema, TapeContextV2Schema, XENON_TAPE_CONTEXT_V2_SCHEMA_VERSION } from './xenon-tape-context'
+import { TapeContextSchema } from './xenon-tape-context'
 import { PeerContextSchema, PEER_CONTEXT_CONFIG } from './xenon-peer-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
 import { Result, Schema } from 'effect'
@@ -79,12 +79,7 @@ import {
   XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
 } from './v47-equity-policy'
 import { supportsXenonTripleRiskSizing } from './protocol-features'
-import {
-  v59XenonJevCompletePolicyHash,
-  v59XenonJevPolicyHash,
-  v60TapeV2XenonJevPolicyHash,
-  v60XenonJevPolicyHash,
-} from './v59-xenon-jev-questions'
+import { v59XenonJevCompletePolicyHash, v59XenonJevPolicyHash, v60XenonJevPolicyHash } from './v59-xenon-jev-questions'
 
 export const hashCompositeQuestions = (instructions: string) =>
   canonicalHashV1Result({
@@ -275,49 +270,23 @@ export const v60EquityPolicy = Object.freeze({
 })
 export const v60EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v60EquityPolicy))
 
-export const v60TapeV2EquityPolicy = Object.freeze({
-  ...v60EquityPolicy,
-  schemaVersion: 'bayn.v60-equity-policy.v2' as const,
-  xenonJevFilterPolicyHash: v60TapeV2XenonJevPolicyHash,
-  candidateContext: Object.freeze({
-    market: Object.freeze(Object.keys(MarketContextSchema.fields).sort()),
-    closeToleranceBps: Number(WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS),
-    tapeSchemaVersion: XENON_TAPE_CONTEXT_V2_SCHEMA_VERSION,
-    tape: Object.freeze(Object.keys(TapeContextV2Schema.fields).sort()),
-    peers: Object.freeze(Object.keys(PeerContextSchema.fields).sort()),
-    peerSelection: PEER_CONTEXT_CONFIG,
-  }),
-})
-export const v60TapeV2EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v60TapeV2EquityPolicy))
-
-export const v60EquityPolicyHashes = Object.freeze([v60EquityPolicyHash, v60TapeV2EquityPolicyHash] as const)
-
-export const reconciledXenonEquityPolicyHashes = Object.freeze([
-  v59EquityPolicyHash,
-  v60EquityPolicyHash,
-  v60TapeV2EquityPolicyHash,
-] as const)
+export const reconciledXenonEquityPolicyHashes = Object.freeze([v59EquityPolicyHash, v60EquityPolicyHash] as const)
 
 interface XenonPolicyIdentity {
   readonly schemaVersion: string
   readonly equityPolicyHash?: string
 }
 
-export const usesXenonTapeContextV2 = (protocol: XenonPolicyIdentity): boolean =>
-  protocol.schemaVersion === 'bayn.jev.protocol.v60' && protocol.equityPolicyHash === v60TapeV2EquityPolicyHash
-
 export const usesReconciledXenonBaskets = (protocol: XenonPolicyIdentity): boolean =>
   (protocol.schemaVersion === 'bayn.jev.protocol.v59' && protocol.equityPolicyHash === v59EquityPolicyHash) ||
-  (protocol.schemaVersion === 'bayn.jev.protocol.v60' &&
-    (protocol.equityPolicyHash === v60EquityPolicyHash || protocol.equityPolicyHash === v60TapeV2EquityPolicyHash))
+  (protocol.schemaVersion === 'bayn.jev.protocol.v60' && protocol.equityPolicyHash === v60EquityPolicyHash)
 
 export const usesXenonVetoes = (protocol: XenonPolicyIdentity): boolean =>
   usesReconciledXenonBaskets(protocol) ||
   (protocol.schemaVersion === 'bayn.jev.protocol.v59' && protocol.equityPolicyHash === retainedVetoV59EquityPolicyHash)
 
 export const canSelectXenonTripleRisk = (protocol: XenonPolicyIdentity): boolean =>
-  supportsXenonTripleRiskSizing(protocol) &&
-  (protocol.equityPolicyHash === v60EquityPolicyHash || protocol.equityPolicyHash === v60TapeV2EquityPolicyHash)
+  supportsXenonTripleRiskSizing(protocol) && protocol.equityPolicyHash === v60EquityPolicyHash
 
 export const resolveXenonRiskScaleSelection = (
   protocol: XenonPolicyIdentity,
@@ -412,9 +381,6 @@ const equityPolicyHashForProtocol = (protocol: {
     return protocol.equityPolicyHash === retainedRollingV59EquityPolicyHash
       ? retainedRollingV59EquityPolicyHash
       : v59EquityPolicyHash
-  }
-  if (profile === 'v60') {
-    return protocol.equityPolicyHash === v60TapeV2EquityPolicyHash ? v60TapeV2EquityPolicyHash : v60EquityPolicyHash
   }
   return equityPolicyHashByProfile[profile]
 }
@@ -641,7 +607,6 @@ export const JevProtocolSchema = Schema.Struct({
       retainedVetoV59EquityPolicyHash,
       v59EquityPolicyHash,
       v60EquityPolicyHash,
-      v60TapeV2EquityPolicyHash,
     ]),
   ),
   marketProfiles: Schema.Union([

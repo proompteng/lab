@@ -18,8 +18,7 @@ import { MacroContextSchema } from './v47-equity-policy'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
 import { isObservedWebullContext, marketContextForCandidate } from './xenon-market-context'
 import { computeObservedMarketBarContext, matchesObservedMarket, parseUtcNanos } from './xenon-observed-market'
-import { usesXenonTapeContextV2 } from './protocol-schema'
-import { tapeContextForCandidate, tapeContextV2FromEvidence } from './xenon-tape-context'
+import { tapeContextForCandidate } from './xenon-tape-context'
 
 const positive = Schema.Finite.check(Schema.isGreaterThan(0))
 const age = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))
@@ -257,26 +256,15 @@ export const matchesObservedXenonEvidence = (
     webullContext,
     macro,
   })
-  const tape = usesXenonTapeContextV2(input.protocol)
-    ? tapeContextV2FromEvidence({
-        side,
-        observedAt,
-        sessionStartMs,
-        windowEndMs: endMs,
-        maximumQuoteAgeMs: input.protocol.maximumQuoteAgeMs,
-        bars,
-        quote: candidate.quote,
-        latestTrade: candidate.latestTrade,
-      })
-    : tapeContextForCandidate({
-        symbol,
-        windowEndAt,
-        observedAt,
-        lastBarEventAt: new Date(iexLastBarAtMs).toISOString(),
-        lastClose: last.close,
-        maximumQuoteAgeMs: input.protocol.maximumQuoteAgeMs,
-        session,
-        candidate,
-      })
+  const tape = tapeContextForCandidate({
+    symbol,
+    windowEndAt,
+    observedAt,
+    lastBarEventAt: new Date(iexLastBarAtMs).toISOString(),
+    lastClose: last.close,
+    maximumQuoteAgeMs: input.protocol.maximumQuoteAgeMs,
+    session,
+    candidate,
+  })
   return isDeepStrictEqual(featureInputs.marketContext, market) && isDeepStrictEqual(featureInputs.tapeContext, tape)
 }

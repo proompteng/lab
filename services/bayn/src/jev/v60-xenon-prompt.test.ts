@@ -197,7 +197,7 @@ const makeEntryMaterial = (input: {
 
 describe('V60 Xenon System One question set', () => {
   test('exposes typed question set contracts and deterministic V60 fingerprint distinct from V59', () => {
-    expect(XENON_QUESTION_SET_VERSIONS).toEqual(['v59', 'v60', 'v60_tape_v2'])
+    expect(XENON_QUESTION_SET_VERSIONS).toEqual(['v59', 'v60'])
     expect(XENON_V60_EVIDENCE_MODES).toEqual(['CHART_ONLY', 'CHART_WITH_OBSERVED_MARKET'])
     expect(XENON_V60_QUESTION_SET_SCHEMA_VERSION).toBe('bayn.xenon-jev-v60-questions.v1')
     expect(resolveXenonQuestionSetVersion(candidateJevProtocolV59Document)).toBe('v59')

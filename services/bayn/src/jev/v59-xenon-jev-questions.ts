@@ -66,7 +66,6 @@ export {
   resolveXenonQuestionSetVersion,
   resolveXenonV60EvidenceMode,
   reverseV59ChoiceOptions,
-  v60TapeV2XenonJevPolicyHash,
   v60TapeV2XenonQuestionSetFingerprint,
   v60XenonQuestionSetFingerprint,
   v60XenonJevPolicyHash,
@@ -98,4 +97,13 @@ export {
 } from './v59-xenon-filter'
 
 export { PeerContextSchema, type XenonPeerContext } from './xenon-peer-context'
-export { TapeContextV2Schema, type XenonTapeContextV2 } from './xenon-tape-context'
+export {
+  TapeContextV2Schema,
+  UNAVAILABLE_TAPE_CONTEXT_V2,
+  XENON_TAPE_CONTEXT_V2_SCHEMA_VERSION,
+  isTapeContextV1,
+  isTapeContextV2,
+  tapeContextV2ForCandidate,
+  tapeContextV2FromEvidence,
+  type XenonTapeContextV2,
+} from './xenon-tape-context'

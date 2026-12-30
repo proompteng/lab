@@ -80,7 +80,6 @@ import {
   v59EquityPolicyHash,
   v60EquityPolicy,
   v60EquityPolicyHash,
-  v60TapeV2EquityPolicyHash,
   v60XenonScaledSizingPolicy,
   xenonBaselineRiskSelection,
   xenonTripleRiskSelection,
@@ -304,11 +303,7 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
     expect(v60EquityPolicy.scaledSizing).toBe(v60XenonScaledSizingPolicy)
     expect(v60EquityPolicy.portfolioRisk).toBe(v60PortfolioRiskPolicy)
     expect(v60EquityPolicyHash).toBe(Result.getOrThrow(canonicalHashV1Result(v60EquityPolicy)))
-    expect(reconciledXenonEquityPolicyHashes).toEqual([
-      v59EquityPolicyHash,
-      v60EquityPolicyHash,
-      v60TapeV2EquityPolicyHash,
-    ])
+    expect(reconciledXenonEquityPolicyHashes).toEqual([v59EquityPolicyHash, v60EquityPolicyHash])
 
     const v59 = candidateJevProtocolV59Document
     const v60 = candidateJevProtocolV60Document

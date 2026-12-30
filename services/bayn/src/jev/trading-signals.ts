@@ -17,7 +17,7 @@ import {
 } from './protocol-features'
 import { computeCausalSessionVwap } from './annotated-chart-renderer'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
-import { usesXenonTapeContextV2, usesXenonVetoes } from './protocol-schema'
+import { usesXenonVetoes } from './protocol-schema'
 import { maximumUnverifiedGap, type XenonHistory } from './xenon-history'
 import {
   originatingXenonDecisionMinute,
@@ -31,7 +31,7 @@ import { defaultXenonIntradayCorePolicy, isRollingXenonMinute } from '../strateg
 import { priceXenonEntry } from './xenon-orders'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
-import { tapeContextForCandidate, tapeContextV2ForCandidate } from './xenon-tape-context'
+import { tapeContextForCandidate } from './xenon-tape-context'
 import { marketContextForCandidate } from './xenon-market-context'
 import {
   computeObservedMarketBarContext,
@@ -1244,12 +1244,12 @@ const indexedXenonRequest = (
     const { snapshot } = observation
     const quote = snapshot.latestQuotes[symbol]
     if (quote === undefined) return yield* unavailable('Xenon v59 requires a current quote for each candidate leg')
-    const latestTrade = indexedLatestTrades(snapshot, index).get(symbol)
     if (ctx.observedRanking === true) {
+      const trade = indexedLatestTrades(snapshot, index).get(symbol)
       if (
         observation.observedAt !== snapshot.manifest.observedAt ||
         observedIexTime(quote, symbol, index) === null ||
-        (latestTrade !== undefined && observedIexTime(latestTrade, symbol, index) === null)
+        (trade !== undefined && observedIexTime(trade, symbol, index) === null)
       )
         return yield* unavailable('Observed Xenon pricing does not belong to this IEX source cut')
     }
@@ -1311,30 +1311,16 @@ const indexedXenonRequest = (
               webullContext: material.numericalState.webullContext,
               macro: material.numericalState.macro,
             }),
-            tapeContext: usesXenonTapeContextV2(observation.protocol)
-              ? tapeContextV2ForCandidate({
-                  symbol,
-                  side: ctx.order.side,
-                  observedAt: snapshot.manifest.observedAt,
-                  sessionOpenAt: latestIexBar.sessionOpenAt,
-                  windowEndAt: snapshot.manifest.rangeEndAt,
-                  maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
-                  source: snapshot.manifest,
-                  bars: latestIexBar.verifiedBars,
-                  quote,
-                  latestTrade,
-                  excluded: index.exclusionsBySymbol.has(symbol),
-                })
-              : tapeContextForCandidate({
-                  symbol,
-                  observedAt: snapshot.manifest.observedAt,
-                  windowEndAt: snapshot.manifest.rangeEndAt,
-                  lastBarEventAt: latestIexBar.eventAt,
-                  lastClose: latestIexBar.close,
-                  maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
-                  session: material.numericalState.session,
-                  candidate: candidateState,
-                }),
+            tapeContext: tapeContextForCandidate({
+              symbol,
+              observedAt: snapshot.manifest.observedAt,
+              windowEndAt: snapshot.manifest.rangeEndAt,
+              lastBarEventAt: latestIexBar.eventAt,
+              lastClose: latestIexBar.close,
+              maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
+              session: material.numericalState.session,
+              candidate: candidateState,
+            }),
           }
     return yield* prepareEntryInferenceInput({
       ...material,
@@ -1377,13 +1363,11 @@ const buildXenonV59CandidateContext = (
       readonly volume: number
     }[]
     readonly latestIexBar?: {
-      readonly sessionOpenAt: string
       readonly eventAt: string
       readonly close: number
       readonly barAtMs: number
       readonly openMicros: bigint
       readonly closeMicros: bigint
-      readonly verifiedBars: readonly SnapshotBar[]
     }
   },
   JevContractError
@@ -1474,11 +1458,9 @@ const buildXenonV59CandidateContext = (
     const latestMinute = orderedMinutes.at(-1)!
     const technicalReceipt = index.technicalBySymbol.get(ctx.order.symbol)
     const latestBar = byMinute.get(latestMinute)!
-    const verifiedBars = ctx.observedRanking === true ? orderedMinutes.map((m) => byMinute.get(m)!) : undefined
     const latestIexBar =
-      verifiedBars !== undefined
+      ctx.observedRanking === true
         ? {
-            sessionOpenAt: regularSession.openAt,
             eventAt: latestBar.eventAt,
             close: latestBar.close,
             barAtMs: openMs + latestMinute * 60_000,
@@ -1488,7 +1470,6 @@ const buildXenonV59CandidateContext = (
             closeMicros: yield* signalPriceMicros(latestBar.close, 'observed close').pipe(
               Result.mapError((cause) => new JevContractError({ message: 'Invalid observed closing price', cause })),
             ),
-            verifiedBars,
           }
         : undefined
     const observedMarket =
@@ -1505,7 +1486,7 @@ const buildXenonV59CandidateContext = (
             lastBarAtMs: latestIexBar.barAtMs,
             lastCloseMicros: latestIexBar.closeMicros,
             hasMinuteGaps: orderedMinutes.length !== ctx.signalMinute + 1,
-            bars: latestIexBar.verifiedBars,
+            bars: orderedMinutes.map((m) => byMinute.get(m)!),
             side: ctx.order.side,
             ...(observedQuote === undefined ? {} : { quote: observedQuote }),
             barContext: computeObservedMarketBarContext({

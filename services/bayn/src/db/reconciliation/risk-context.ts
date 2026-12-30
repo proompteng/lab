@@ -17,7 +17,7 @@ import {
   isRetiredOneShotMandateRestriction,
 } from '../../execution/mandate'
 import { JEV_PROTOCOL_VERSIONS } from '../../jev/protocol-registry'
-import { v60EquityPolicyHashes } from '../../jev/protocol-schema'
+import { v60EquityPolicyHash } from '../../jev/protocol-schema'
 import { riskContextFromRow } from '../../reconciliation/algebra'
 import {
   IsoDateSchema,
@@ -198,7 +198,7 @@ export const readFinalExecutionRiskContext = (
                 AND ${jsonbText('decision.document', DecisionDocumentPaths.riskPolicySchemaVersion)} = 'bayn.execution-risk-policy.v8'
                 AND ${jsonbText('decision.document', DecisionDocumentPaths.strategySchemaVersion)} = 'bayn.jev-entry-target.v7'
                 AND ${jsonbText('decision.document', DecisionDocumentPaths.strategyObservationProtocolVersion)} = 'bayn.jev.protocol.v60'
-                AND ${jsonbText('decision.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ANY(${v60EquityPolicyHashes}::text[])
+                AND ${jsonbText('decision.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ${v60EquityPolicyHash}
                 AND (${jsonbValue('decision.document', DecisionDocumentPaths.strategyFeatureFlags)}) IN (
                   ${JSON.stringify({
                     schemaVersion: entryFeatureFlagsVersion,
