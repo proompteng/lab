@@ -673,6 +673,26 @@ describe('scorePaperDay', () => {
     expect(
       paperSettlementFailure({
         ...result.intraday,
+        evidence: { ...result.intraday.evidence, pendingFees: 0, feeSettlementStatus: 'UNVERIFIED_FEES' },
+      }),
+    ).toBe('Cash fees cannot be verified for the trading date')
+    for (const feeSettlementStatus of ['PENDING', 'AWAITING_POSTING'] as const) {
+      expect(
+        paperSettlementFailure({
+          ...result.intraday,
+          evidence: { ...result.intraday.evidence, pendingFees: 0, feeSettlementStatus },
+        }),
+      ).toBe('Cash fees are still pending')
+    }
+    expect(
+      paperSettlementFailure({
+        ...result.intraday,
+        evidence: { ...result.intraday.evidence, feeSettlementStatus: 'UNSETTLED_EOD' },
+      }),
+    ).toBe('Incomplete intraday ledger')
+    expect(
+      paperSettlementFailure({
+        ...result.intraday,
         evidence: { ...result.intraday.evidence, pendingFees: 1 },
       }),
     ).toBe('Cash fees are still pending')
