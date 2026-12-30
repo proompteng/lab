@@ -640,7 +640,7 @@ describe('V60 discretionary close recovery after protection release', () => {
           read: () => Effect.succeed(Option.none()),
         }),
         withFixtureMutationStore({
-          latest: () => Effect.succeed<MutationEvent | undefined>(undefined),
+          latest: () => Effect.as(Effect.void, undefined),
         }),
         Effect.provideService(JevPositionStore, {
           read: () => Effect.die(new Error('Unexpected JevPositionStore read')),
@@ -719,7 +719,7 @@ describe('V60 discretionary close recovery after protection release', () => {
           commitClosing: () => Effect.die(new Error('Unexpected close commit')),
         }),
         withFixtureMutationStore({
-          latest: () => Effect.succeed<MutationEvent | undefined>(undefined),
+          latest: () => Effect.as(Effect.void, undefined),
         }),
       ),
     )
@@ -1356,7 +1356,7 @@ describe('V60 discretionary close recovery after protection release', () => {
           commitClosing: () => Effect.die(new Error('Unexpected close commit')),
         }),
         withFixtureMutationStore({
-          latest: () => Effect.succeed<MutationEvent | undefined>(undefined),
+          latest: () => Effect.as(Effect.void, undefined),
         }),
       ),
     )
@@ -1399,7 +1399,7 @@ describe('V60 discretionary close recovery after protection release', () => {
           commitClosing: () => Effect.die(new Error('Unexpected close commit')),
         }),
         withFixtureMutationStore({
-          latest: () => Effect.succeed<MutationEvent | undefined>(undefined),
+          latest: () => Effect.as(Effect.void, undefined),
         }),
       ),
     )
