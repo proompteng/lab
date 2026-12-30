@@ -223,8 +223,14 @@ describe('Xenon v60 3x proportional basket funding', () => {
       AMZN: [0.7, '+-+-+-+-'],
       IWM: [1, '++--++--'],
     })
-    expect(substitutes.executed.map((leg) => leg.symbol)).toEqual(['SMH', 'AMZN', 'IWM'])
-    expect(substitutes.executed.map((leg) => leg.shares)).toEqual(independent.executed.map((leg) => leg.shares))
+    expect(substitutes.executed.map((leg) => leg.symbol)).toEqual(['SMH', 'IWM', 'AMZN'])
+    // IWM (smaller $51.85k ETF plan) fills before AMZN ($108k core plan), so IWM's whole-share
+    // quantization caps follow-on AMZN by 1 share (541 vs 542) via v60HeldP2ScaleCapPpb.
+    expect(substitutes.executed.map((leg) => leg.shares)).toEqual([
+      independent.executed[0]!.shares,
+      independent.executed[2]!.shares,
+      independent.executed[1]!.shares - 1n,
+    ])
   }, 60_000)
 
   test('observed ranking binds market facts to the rolling Jev wire request and cold plan', async () => {
