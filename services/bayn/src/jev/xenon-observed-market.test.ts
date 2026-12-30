@@ -10,6 +10,7 @@ import {
   type TechnicalMarketFeature,
 } from '../market-data/features/technical-contract'
 import fixture from '../market-data/features/fixtures/technical-indicators-v1.json'
+import fixtureV3 from '../market-data/features/fixtures/technical-indicators-v3.json'
 import {
   DEFAULT_ABLATION_TECHNICAL_VALUES as readyValues,
   DEFAULT_OBSERVED_RET_FOR,
@@ -20,6 +21,8 @@ import type { VisualBar } from './chart-evidence'
 import { SINGLE_STAGE_MAX_STATE_BYTES } from './single-stage-kernel'
 import { buildV59XenonJevRequest, lintV59XenonJevRequest, type XenonFeatureInputs } from './v59-xenon-jev-questions'
 import {
+  computeObservedTechnicalCompleteness,
+  matchesObservedMarket,
   observedMarketForCandidate,
   ObservedMarketSchema,
   type ObservedMarket,
@@ -871,5 +874,107 @@ describe('xenon observed market features', () => {
         expect(lintV59XenonJevRequest(built.request)).toEqual([])
       }
     }
+  })
+
+  test('preserves v3 recovered recursive indicators on gapped sessions while keeping session-wide values GAP', () => {
+    const gap = { status: TechnicalReadiness.Gap, value: null }
+    const v3Base = Result.getOrThrow(decodeTechnicalMarketFeature(fixtureV3))
+    // Drop minute 0 so 60 contiguous bars remain (61 elapsed): recursive + bollinger + 5m READY; session + rv60 GAP.
+    const gappedV3Material = {
+      ...v3Base.material,
+      inputs: v3Base.material.inputs.slice(1),
+      values: {
+        ...readyValues,
+        weightedCloseSessionPriceMicros: gap,
+        vwapSessionPriceMicros: gap,
+        realizedVolatility60ReturnsPpm: gap,
+      },
+    }
+    const gappedV3 = Result.getOrThrow(
+      decodeTechnicalMarketFeature({
+        ...fixtureV3,
+        material: gappedV3Material,
+        featureId: Result.getOrThrow(canonicalHashV1Result(gappedV3Material)),
+      }),
+    )
+    const sparseBars = sourceBarsFor(gappedV3Material).map((bar) => ({ ...bar, close: 100.4 }))
+    const lastBar = sparseBars.at(-1)!
+    const v3Observed = observedMarketForCandidate({
+      technical: gappedV3,
+      symbol: gappedV3.material.symbol,
+      sessionDate: gappedV3.material.sessionDate,
+      observedAtMs: gappedV3.computedAtMs,
+      windowStartMs: gappedV3.material.windowStartMs,
+      windowEndMs: gappedV3.material.windowEndMs,
+      lastBarAtMs: Date.parse(lastBar.eventAt),
+      lastCloseMicros: 100_400_000n,
+      hasMinuteGaps: true,
+      side: 'LONG',
+      quote: baseQuote,
+      barContext: baseBarContext,
+    })
+    expect(v3Observed).toMatchObject({
+      minuteBars: 'GAPS',
+      technicalAvailability: 'PARTIAL_GAPS',
+      closeVsFastEma: 'ABOVE',
+      closeVsSlowEma: 'FAR_ABOVE',
+      fastVsSlowEma: 'ABOVE',
+      macdLevel: 'STRONGLY_POSITIVE',
+      macdVsSignal: 'FAR_ABOVE',
+      macdHistogram: 'STRONGLY_POSITIVE',
+      rsiRegime: 'FIRM',
+      closeVsBollingerBands: 'UPPER_HALF',
+      bollingerBandwidth: 'WIDE',
+      closeVsFiveMinuteVwap: 'SLIGHTLY_ABOVE',
+      closeVsFiveMinuteWeightedClose: 'SLIGHTLY_ABOVE',
+      closeVsSessionVwap: 'GAP',
+      fiveMinuteVsSessionVwap: 'GAP',
+      closeVsSessionWeightedClose: 'GAP',
+      realizedVolatility: 'GAP',
+    })
+    expect(
+      computeObservedTechnicalCompleteness({
+        technical: gappedV3,
+        symbol: gappedV3.material.symbol,
+        sessionDate: gappedV3.material.sessionDate,
+        observedAtMs: gappedV3.computedAtMs,
+        windowStartMs: gappedV3.material.windowStartMs,
+        windowEndMs: gappedV3.material.windowEndMs,
+        lastBarAtMs: Date.parse(lastBar.eventAt),
+        lastCloseMicros: 100_400_000n,
+        hasMinuteGaps: true,
+      }),
+    ).toEqual({ readyCount: 11, expectedCount: 14 })
+
+    const comparisons = {
+      symbol: gappedV3.material.symbol,
+      windowStartMs: gappedV3.material.windowStartMs,
+      windowEndMs: gappedV3.material.windowEndMs,
+      observedAtMs: gappedV3.computedAtMs,
+      lastBarAtMs: Date.parse(lastBar.eventAt),
+      lastCloseMicros: 100_400_000n,
+      side: 'LONG' as const,
+      quote: baseQuote,
+      barContext: baseBarContext,
+    }
+    // fullSession=true verifies hasMinuteGaps === technicalGap (via session-wide indicators, NOT ema12).
+    expect(
+      matchesObservedMarket(v3Observed, { ...comparisons, hasMinuteGaps: true }, gappedV3.material.values, true),
+    ).toBe(true)
+    expect(
+      matchesObservedMarket(v3Observed, { ...comparisons, hasMinuteGaps: false }, gappedV3.material.values, true),
+    ).toBe(false)
+    // fullSession=false (gap before last 120m chart slice) still matches minuteBars='GAPS' and recovered recursive values.
+    expect(
+      matchesObservedMarket(v3Observed, { ...comparisons, hasMinuteGaps: false }, gappedV3.material.values, false),
+    ).toBe(true)
+    expect(
+      matchesObservedMarket(
+        { ...v3Observed, minuteBars: 'COMPLETE' },
+        { ...comparisons, hasMinuteGaps: false },
+        gappedV3.material.values,
+        false,
+      ),
+    ).toBe(false)
   })
 })

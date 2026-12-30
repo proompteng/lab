@@ -10,6 +10,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.time.Duration
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 
@@ -39,6 +40,7 @@ internal suspend fun pollWebullBars(
   sweepStarted: suspend (Instant, List<String>) -> Unit,
   sweepCompleted: suspend () -> Unit,
   pause: suspend (Long) -> Unit = { delay(it) },
+  clock: () -> Instant = { Instant.now() },
 ): Unit =
   coroutineScope {
     val listed = symbols.toSet()
@@ -47,22 +49,30 @@ internal suspend fun pollWebullBars(
     val background = symbols.filter { it !in prioritySet }
     if (priority.isNotEmpty()) {
       launch(start = CoroutineStart.UNDISPATCHED) {
+        val batches = priority.chunked(MAX_WEBULL_BAR_SYMBOLS)
         while (isActive) {
-          for (batch in priority.chunked(MAX_WEBULL_BAR_SYMBOLS)) {
-            collect(batch, Instant.now().truncatedTo(ChronoUnit.MINUTES))
+          val startMinute = clock().truncatedTo(ChronoUnit.MINUTES)
+          var latestMinute = startMinute
+          for (batch in batches) {
+            latestMinute = clock().truncatedTo(ChronoUnit.MINUTES)
+            collect(batch, latestMinute)
           }
-          pause(1_000)
+          if (latestMinute > startMinute) continue
+          val after = clock()
+          val nextMinute = latestMinute.plus(1, ChronoUnit.MINUTES)
+          val remainingMs = Duration.between(after, nextMinute).toMillis()
+          if (remainingMs > 0) pause(minOf(1_000L, remainingMs))
         }
       }
     }
     while (isActive) {
-      val started = Instant.now().truncatedTo(ChronoUnit.MINUTES)
+      val started = clock().truncatedTo(ChronoUnit.MINUTES)
       sweepStarted(started, background)
       for (batch in background.chunked(MAX_WEBULL_BAR_SYMBOLS)) {
-        collect(batch, Instant.now().truncatedTo(ChronoUnit.MINUTES))
+        collect(batch, clock().truncatedTo(ChronoUnit.MINUTES))
       }
       sweepCompleted()
-      val remaining = started.plus(1, ChronoUnit.MINUTES).toEpochMilli() - System.currentTimeMillis()
+      val remaining = Duration.between(clock(), started.plus(1, ChronoUnit.MINUTES)).toMillis()
       if (remaining > 0) pause(remaining)
     }
   }

@@ -35,6 +35,7 @@ import {
 } from '../jev/resolution'
 import {
   isPreparedJevBatch,
+  recordedJevBatchPlanSignalOptions,
   reproduceJevTradingSignalBatch,
   reproduceJevTradingSignalBatchEvidence,
 } from '../jev/trading-signals'
@@ -236,7 +237,9 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
         const raw = yield* read('observation', decoded.observationHash)
         if (raw === null) return yield* failure('Batch observation is missing')
         // Reproduce the freshly read bytes once; the result proves both the source hash and batch identity.
-        const { observation, plan } = yield* Effect.fromResult(reproduceJevTradingSignalBatchEvidence(raw, decoded))
+        const { observation, plan } = yield* Effect.fromResult(
+          reproduceJevTradingSignalBatchEvidence(raw, decoded, recordedJevBatchPlanSignalOptions(decoded)),
+        )
         if (observation.contentHash !== decoded.observationHash) return yield* failure('Observation hash differs')
         return plan
       })
@@ -313,7 +316,9 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
       complete: (plan, observation, result) =>
         atomic(
           Effect.gen(function* () {
-            yield* Effect.fromResult(reproduceJevTradingSignalBatch(observation, plan))
+            yield* Effect.fromResult(
+              reproduceJevTradingSignalBatch(observation, plan, recordedJevBatchPlanSignalOptions(plan)),
+            )
             yield* Effect.fromResult(decodeJevBatchResult(plan, result))
             const saved = yield* readBatch(plan.batchId)
             if (saved === null) return yield* failure('Completion has no admitted batch')

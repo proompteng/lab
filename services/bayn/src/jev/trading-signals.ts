@@ -1,4 +1,10 @@
-import type { BaynFeatureFlags } from '../feature-flags/catalog'
+import {
+  BaynFeatureFlagsSchema,
+  formatRecordedEntryFeatureFlags,
+  hasEnabledBaynFeatureFlag,
+  recordedEntryFeatureFlagsToSnapshot,
+  type BaynFeatureFlags,
+} from '../feature-flags/catalog'
 import { hasCompleteObstructionWindow } from './target-obstruction'
 import {
   equityMacroContext,
@@ -2044,15 +2050,42 @@ export const pickJevTradingSignalOptions = (options?: JevTradingSignalOptions): 
   }
 }
 
+const validateBaynFeatureFlags = (flags: unknown) =>
+  Schema.decodeUnknownResult(
+    BaynFeatureFlagsSchema,
+    strictParseOptions,
+  )(flags).pipe(Result.mapError((cause) => new JevContractError({ message: 'Invalid Jev feature flags', cause })))
+
+const sameBaynFeatureFlags = (left?: BaynFeatureFlags, right?: BaynFeatureFlags): boolean =>
+  Boolean(left?.xenonTripleRisk) === Boolean(right?.xenonTripleRisk) &&
+  Boolean(left?.xenonObservedRanking) === Boolean(right?.xenonObservedRanking)
+
+export const recordedJevBatchPlanSignalOptions = (
+  plan: Pick<JevBatchPlan, 'featureFlags' | 'sessionReentry'>,
+  explicitFeatureFlags?: BaynFeatureFlags,
+): JevTradingSignalOptions | undefined => {
+  const featureFlags =
+    explicitFeatureFlags ??
+    (plan.featureFlags === undefined ? undefined : recordedEntryFeatureFlagsToSnapshot(plan.featureFlags))
+  return pickJevTradingSignalOptions({
+    ...plan.sessionReentry,
+    ...(featureFlags === undefined ? {} : { featureFlags }),
+  })
+}
+
 const batchFromObservation = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   expiresAt: string,
   planVersion: JevBatchPlanVersion,
   xenonMode: XenonV59PlanningMode = 'live',
   options?: JevTradingSignalOptions,
+  includePlanFeatureFlags = true,
   v60SemanticsMode: V60EntrySemanticsMode = 'active',
 ) =>
   Result.gen(function* () {
+    const validatedFlags =
+      options?.featureFlags === undefined ? undefined : yield* validateBaynFeatureFlags(options.featureFlags)
+    const validatedOptions = validatedFlags === undefined ? options : { ...options, featureFlags: validatedFlags }
     const { snapshot, protocol } = observation
     const manifest = snapshot.manifest
     if (Date.parse(expiresAt) !== Date.parse(observation.observedAt) + protocol.inferenceValidityMs)
@@ -2080,13 +2113,13 @@ const batchFromObservation = (
     const isV60 = isJevProtocolV60(protocol)
     const resolvedLiveOptions =
       xenonJevFilter && xenonMode !== 'legacy'
-        ? yield* resolveXenonV59LiveSignalOptions(observation, index, options)
+        ? yield* resolveXenonV59LiveSignalOptions(observation, index, validatedOptions)
         : undefined
     const xenonV59Contexts = xenonJevFilter
       ? new Map(
           (yield* xenonEntryOrdersWithFeatures(
             observation,
-            resolvedLiveOptions ?? { graceMinutes: 2, ...pickJevTradingSignalOptions(options) },
+            resolvedLiveOptions ?? { graceMinutes: 2, ...pickJevTradingSignalOptions(validatedOptions) },
           )).map((ctx) => [ctx.order.symbol, ctx]),
         )
       : undefined
@@ -2277,8 +2310,17 @@ const batchFromObservation = (
       candidates.push({ symbol, status: JevCandidatePlanStatus.Requested, request })
     }
     const { sessionClosedRoundTrips = [], sessionIncompleteSymbols = [] } = resolvedLiveOptions ?? {}
+    const activeFlags =
+      includePlanFeatureFlags &&
+      xenonJevFilter &&
+      xenonMode !== 'legacy' &&
+      isV60PaperXenonProtocol(protocol) &&
+      hasEnabledBaynFeatureFlag(validatedOptions?.featureFlags)
+        ? validatedOptions.featureFlags
+        : undefined
     const prepared = yield* prepareJevBatchPlan(
       {
+        ...(activeFlags === undefined ? {} : { featureFlags: formatRecordedEntryFeatureFlags(activeFlags) }),
         ...(sessionClosedRoundTrips.length > 0 || sessionIncompleteSymbols.length > 0
           ? { sessionReentry: { sessionClosedRoundTrips, sessionIncompleteSymbols } }
           : {}),
@@ -2400,30 +2442,69 @@ const reproduceXenonCompatibleBatch = (
   allowRetainedV60Semantics = true,
 ) =>
   Result.gen(function* () {
-    const { expiresAt, schemaVersion, batchId: expectedBatchId, sessionReentry } = plan
+    const validatedFlags =
+      options?.featureFlags === undefined ? undefined : yield* validateBaynFeatureFlags(options.featureFlags)
+    const validatedOptions =
+      options === undefined
+        ? undefined
+        : validatedFlags === undefined
+          ? options
+          : { ...options, featureFlags: validatedFlags }
+    const { expiresAt, schemaVersion, batchId: expectedBatchId, sessionReentry, featureFlags: recordedFlags } = plan
     // Journal and study readers have only the saved cut. Explicit admission inputs
-    // must still prove their closes rather than borrowing them from a different cut.
-    const resolvedOptions = {
-      ...(sessionReentry === undefined ? {} : { sessionIncompleteSymbols: sessionReentry.sessionIncompleteSymbols }),
-      ...(options ?? sessionReentry),
+    // must still prove their closes and flags rather than borrowing them from a different cut.
+    const includePlanFeatureFlags = recordedFlags !== undefined
+    let effectiveOptions: JevTradingSignalOptions | undefined
+    if (recordedFlags !== undefined) {
+      const planFlags = recordedEntryFeatureFlagsToSnapshot(recordedFlags)
+      if (
+        !isV60PaperXenonProtocol(observation.protocol) ||
+        observation.portfolio.purpose !== JevPurpose.Entry ||
+        !hasEnabledBaynFeatureFlag(planFlags)
+      ) {
+        return yield* unavailable('Jev batch feature flags apply only to V60 paper entry batches')
+      }
+      if (validatedOptions !== undefined && !sameBaynFeatureFlags(validatedOptions.featureFlags, planFlags)) {
+        return yield* unavailable('Feature flags differ from the admitted batch')
+      }
+      effectiveOptions = {
+        ...(sessionReentry === undefined ? {} : { sessionIncompleteSymbols: sessionReentry.sessionIncompleteSymbols }),
+        ...(validatedOptions ?? sessionReentry),
+        featureFlags: planFlags,
+      }
+    } else {
+      effectiveOptions = {
+        ...(sessionReentry === undefined ? {} : { sessionIncompleteSymbols: sessionReentry.sessionIncompleteSymbols }),
+        ...(validatedOptions ?? sessionReentry),
+      }
     }
-    if (isV60PaperXenonProtocol(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry) {
-      const v60SemanticsMode = yield* resolveV60BatchSemanticsMode(plan, allowRetainedV60Semantics)
-      const rebuilt = yield* batchFromObservation(
+    const v60SemanticsMode =
+      isV60PaperXenonProtocol(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry
+        ? yield* resolveV60BatchSemanticsMode(plan, allowRetainedV60Semantics)
+        : 'active'
+    const live = yield* batchFromObservation(
+      observation,
+      expiresAt,
+      schemaVersion,
+      'live',
+      effectiveOptions,
+      includePlanFeatureFlags,
+      v60SemanticsMode,
+    )
+    if (live.plan.batchId === expectedBatchId) return live
+    if (
+      recordedFlags === undefined &&
+      isJevProtocolV59(observation.protocol) &&
+      observation.portfolio.purpose === JevPurpose.Entry
+    ) {
+      const legacy = yield* batchFromObservation(
         observation,
         expiresAt,
         schemaVersion,
-        'live',
-        resolvedOptions,
-        v60SemanticsMode,
+        'legacy',
+        validatedOptions,
+        false,
       )
-      if (rebuilt.plan.batchId === expectedBatchId) return rebuilt
-      return yield* unavailable('Jev batch requests or candidate universe differ from the reproduced source')
-    }
-    const live = yield* batchFromObservation(observation, expiresAt, schemaVersion, 'live', resolvedOptions)
-    if (live.plan.batchId === expectedBatchId) return live
-    if (isJevProtocolV59(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry) {
-      const legacy = yield* batchFromObservation(observation, expiresAt, schemaVersion, 'legacy', options)
       if (legacy.plan.batchId === expectedBatchId) {
         legacyXenonBatchPlans.add(legacy)
         return legacy
