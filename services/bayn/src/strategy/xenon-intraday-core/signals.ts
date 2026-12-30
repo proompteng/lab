@@ -1586,14 +1586,7 @@ export class XenonIntradayCorePlanner {
             }
           } else {
             const eligibleOrder = input.eligibleObservedP2Order
-            const admittedCoreLegs: (typeof selected.rankedCoreCandidates)[number][] = []
-            const admittedEtfLegs: (typeof selected.rankedEtfCandidates)[number][] = []
-            const pinnedOrders: XenonPlannedEnterOrder[] = []
-            const clusterCounts = new Map<XenonCluster, number>()
-            const testedCoreEligibility = new Map<string, boolean>()
-
-            // Assemble pinned orders (including pinned ETFs) before evaluating pending core legs
-            // so held-fill scale ceilings match fundV60Basket for every pinned leg in the basket.
+            const pinnedCoreOrders: XenonPlannedEnterOrder[] = []
             let pinnedCoreUsed = 0.0
             let pinnedCoreCount = 0
             const pinnedCoreClusters = new Map<XenonCluster, number>()
@@ -1613,44 +1606,29 @@ export class XenonIntradayCorePlanner {
                 this.policy.p2StopBps,
               )
               if (o === null) continue
-              pinnedOrders.push(o)
+              pinnedCoreOrders.push(o)
               pinnedCoreUsed += o.notionalUsd
               pinnedCoreCount += 1
               pinnedCoreClusters.set(leg.cluster, count + 1)
             }
-            if (selected.rankedEtfCandidates.some((etf) => etf.pinned)) {
-              let projectedCoreUsed = pinnedCoreUsed
-              let projectedCoreCount = pinnedCoreCount
-              const projectedCoreClusters = new Map(pinnedCoreClusters)
-              for (const leg of selected.rankedCoreCandidates) {
-                if (projectedCoreCount >= OBSERVED_P2_RANKING_CONFIG.maxCoreLegs) break
-                if (leg.pinned) continue
-                const count = projectedCoreClusters.get(leg.cluster) ?? 0
-                if (count >= OBSERVED_P2_RANKING_CONFIG.maxCoreLegsPerCluster) continue
-                const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - projectedCoreUsed)
-                const o = this.makeEnterOrder(
-                  leg.sym,
-                  selected.side,
-                  nU,
-                  leg.px,
-                  this.policy.p2MidHoldMinutes,
-                  leg.cluster === 'MEGACAP_TECH' ? 'P2_MID_MEGA' : 'P2_MID_SEMI',
-                  this.policy.p2StopBps,
-                )
-                if (o === null) continue
-                projectedCoreUsed += o.notionalUsd
-                projectedCoreCount += 1
-                projectedCoreClusters.set(leg.cluster, count + 1)
-              }
-              let pinnedEtfUsed = projectedCoreUsed
+
+            const hasPinnedEtf = selected.rankedEtfCandidates.some((etf) => etf.pinned)
+            const buildPinnedOrders = (coreUsedForEtf: number): {
+              readonly pinnedOrders: XenonPlannedEnterOrder[]
+              readonly pinnedEtfNotionalKey: string
+            } => {
+              if (!hasPinnedEtf) return { pinnedOrders: pinnedCoreOrders, pinnedEtfNotionalKey: '' }
+              const pinnedOrders = [...pinnedCoreOrders]
+              let pinnedEtfUsed = coreUsedForEtf
               let pinnedEtfCount = 0
+              const notionals: string[] = []
               for (const etf of selected.rankedEtfCandidates) {
                 if (pinnedEtfCount >= OBSERVED_P2_RANKING_CONFIG.maxEtfLegs) break
                 if (!etf.pinned) continue
                 const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - pinnedEtfUsed)
                 const o = this.makeEnterOrder(
                   etf.sym,
-                  selected.side,
+                  selected.side!,
                   nU,
                   etf.px,
                   this.policy.p2MidHoldMinutes,
@@ -1661,37 +1639,96 @@ export class XenonIntradayCorePlanner {
                 pinnedOrders.push(o)
                 pinnedEtfUsed += o.notionalUsd
                 pinnedEtfCount += 1
+                notionals.push(`${etf.sym}:${o.notionalMicros.toString()}`)
+              }
+              return { pinnedOrders, pinnedEtfNotionalKey: notionals.join(',') }
+            }
+
+            let initialCoreUsedForEtf = pinnedCoreUsed
+            if (hasPinnedEtf) {
+              let projectedCoreCount = pinnedCoreCount
+              const projectedCoreClusters = new Map(pinnedCoreClusters)
+              for (const leg of selected.rankedCoreCandidates) {
+                if (projectedCoreCount >= OBSERVED_P2_RANKING_CONFIG.maxCoreLegs) break
+                if (leg.pinned) continue
+                const count = projectedCoreClusters.get(leg.cluster) ?? 0
+                if (count >= OBSERVED_P2_RANKING_CONFIG.maxCoreLegsPerCluster) continue
+                const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - initialCoreUsedForEtf)
+                const o = this.makeEnterOrder(
+                  leg.sym,
+                  selected.side,
+                  nU,
+                  leg.px,
+                  this.policy.p2MidHoldMinutes,
+                  leg.cluster === 'MEGACAP_TECH' ? 'P2_MID_MEGA' : 'P2_MID_SEMI',
+                  this.policy.p2StopBps,
+                )
+                if (o === null) continue
+                initialCoreUsedForEtf += o.notionalUsd
+                projectedCoreCount += 1
+                projectedCoreClusters.set(leg.cluster, count + 1)
               }
             }
 
-            for (const leg of selected.rankedCoreCandidates) {
-              if (admittedCoreLegs.length >= OBSERVED_P2_RANKING_CONFIG.maxCoreLegs) break
-              const count = clusterCounts.get(leg.cluster) ?? 0
-              if (count >= OBSERVED_P2_RANKING_CONFIG.maxCoreLegsPerCluster) continue
-              const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - used)
-              const o = this.makeEnterOrder(
-                leg.sym,
-                selected.side,
-                nU,
-                leg.px,
-                this.policy.p2MidHoldMinutes,
-                leg.cluster === 'MEGACAP_TECH' ? 'P2_MID_MEGA' : 'P2_MID_SEMI',
-                this.policy.p2StopBps,
-              )
-              if (o === null) {
-                testedCoreEligibility.set(leg.sym, false)
-                continue
+            const runCorePass = (pinnedOrders: readonly XenonPlannedEnterOrder[]) => {
+              const passOrders: XenonPlannedEnterOrder[] = []
+              const passCoreLegs: (typeof selected.rankedCoreCandidates)[number][] = []
+              const passClusterCounts = new Map<XenonCluster, number>()
+              const passTested = new Map<string, boolean>()
+              let passUsed = 0.0
+              for (const leg of selected.rankedCoreCandidates) {
+                if (passCoreLegs.length >= OBSERVED_P2_RANKING_CONFIG.maxCoreLegs) break
+                const count = passClusterCounts.get(leg.cluster) ?? 0
+                if (count >= OBSERVED_P2_RANKING_CONFIG.maxCoreLegsPerCluster) continue
+                const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - passUsed)
+                const o = this.makeEnterOrder(
+                  leg.sym,
+                  selected.side!,
+                  nU,
+                  leg.px,
+                  this.policy.p2MidHoldMinutes,
+                  leg.cluster === 'MEGACAP_TECH' ? 'P2_MID_MEGA' : 'P2_MID_SEMI',
+                  this.policy.p2StopBps,
+                )
+                if (o === null) {
+                  passTested.set(leg.sym, false)
+                  continue
+                }
+                if (!leg.pinned) {
+                  const ok = eligibleOrder(o, pinnedOrders)
+                  passTested.set(leg.sym, ok)
+                  if (!ok) continue
+                }
+                passOrders.push(o)
+                passUsed += o.notionalUsd
+                passCoreLegs.push(leg)
+                passClusterCounts.set(leg.cluster, count + 1)
               }
-              if (!leg.pinned) {
-                const ok = eligibleOrder(o, pinnedOrders)
-                testedCoreEligibility.set(leg.sym, ok)
-                if (!ok) continue
-              }
-              orders.push(o)
-              used += o.notionalUsd
-              admittedCoreLegs.push(leg)
-              clusterCounts.set(leg.cluster, count + 1)
+              return { passOrders, passCoreLegs, passTested, passUsed }
             }
+
+            // Reconcile pinned ETF planned notional against the actually admitted core usage
+            // when unfundable core legs shrink core usage and enlarge the ETF's budget share.
+            let chosenPinned = buildPinnedOrders(initialCoreUsedForEtf)
+            let chosenCore = runCorePass(chosenPinned.pinnedOrders)
+            if (hasPinnedEtf) {
+              const seenEtfKeys = new Set([chosenPinned.pinnedEtfNotionalKey])
+              for (let iter = 0; iter < OBSERVED_P2_RANKING_CONFIG.maxCoreLegs; iter++) {
+                const actualPinned = buildPinnedOrders(chosenCore.passUsed)
+                if (actualPinned.pinnedEtfNotionalKey === chosenPinned.pinnedEtfNotionalKey) break
+                if (seenEtfKeys.has(actualPinned.pinnedEtfNotionalKey)) break
+                seenEtfKeys.add(actualPinned.pinnedEtfNotionalKey)
+                chosenPinned = actualPinned
+                chosenCore = runCorePass(chosenPinned.pinnedOrders)
+              }
+            }
+
+            const admittedCoreLegs = chosenCore.passCoreLegs
+            const admittedEtfLegs: (typeof selected.rankedEtfCandidates)[number][] = []
+            const testedCoreEligibility = chosenCore.passTested
+            const pinnedOrders = chosenPinned.pinnedOrders
+            for (const o of chosenCore.passOrders) orders.push(o)
+            used = chosenCore.passUsed
             for (const etf of selected.rankedEtfCandidates) {
               if (admittedEtfLegs.length >= OBSERVED_P2_RANKING_CONFIG.maxEtfLegs) break
               const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - used)

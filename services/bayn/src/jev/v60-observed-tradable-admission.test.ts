@@ -880,5 +880,31 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
     expect(requested).toContain('AMD')
     expect(requested).toContain('MSFT')
     expect(requested).not.toContain('NVDA')
+
+    // When all MEGACAP_TECH peers are unfundable, the pinned ETF grows from ~$51,855 to the full
+    // $135,000 cap, lowering the held-fill ceiling from ~1.92% (~21 sh) to ~0.74% (~8 sh).
+    // Reconciling the pinned ETF notional must retain AMD with prior1mVolume=40 (25% = 10 sh).
+    const reconciled = makeTradableFixture({
+      minute: 181,
+      shortAllowed: true,
+      xenonFilledSymbols: ['QQQ'],
+      held: [
+        {
+          symbol: 'QQQ',
+          quantityAtoms: (-10n * quantityScale).toString(),
+          marketPriceMicros: '99650000',
+          averageEntryPriceMicros: '99650000',
+          stopPriceMicros: '104000000',
+          stopLimitPriceMicros: '104200000',
+          profitLimitPriceMicros: '85000000',
+        },
+      ],
+      priceFor: () => 100,
+      retFor: (s) => -(s === 'AMD' ? 120 : s === 'MSFT' ? 90 : s === 'QQQ' ? 35 : 15),
+      volumeFor: (s) => (s === 'AMD' ? 40 : s === 'QQQ' ? 50_000 : 1),
+      bidSizeFor: (s) => (s === 'AMD' || s === 'QQQ' ? 5_000 : 10),
+    })
+    const reconciledBatch = prepareBatch(reconciled, OBSERVED_TRIPLE_RISK_FLAGS)
+    expect(requestedCandidateSymbols(reconciledBatch.plan)).toEqual(['AMD'])
   })
 })
