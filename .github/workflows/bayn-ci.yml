@@ -270,7 +270,6 @@ jobs:
           tools/multi-account-daily-sleeves/position-gains.test.ts
           tools/multi-account-daily-sleeves/gain-quotes.test.ts
           tools/reports/scorecard/multi-horizon-scorecard-core.test.ts
-          tools/reports/scorecard/opening-observe.test.ts
           tools/reports/live-profitability/live-profitability-audit-core.test.ts
           src/architecture-dag.test.ts
           --parallel=2 --timeout=15000

@@ -12,6 +12,7 @@ configMapGenerator:
   - name: pelican-bootstrap
     files:
       - bootstrap.php
+      - auto-update.php
 
 images:
   - name: ghcr.io/pelican/panel

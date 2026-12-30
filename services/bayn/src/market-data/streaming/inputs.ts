@@ -361,12 +361,14 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
             candidate.topic !== technicalTopic ||
             !technicalReceiptAvailableAt(state, candidate, observedAtMs) ||
             candidate.value.material.sessionDate !== request.sessionDate ||
+            candidate.value.material.windowStartMs > rangeStartMs ||
             candidate.value.material.windowEndMs !== rangeEndMs
           )
             continue
           const matched = technicalFeatureMatchesBars(
             candidate.value,
             bars.map((entry) => entry.value),
+            rangeStartMs,
           )
           if (Result.isFailure(matched) || !matched.success) continue
           technicalReceipts.push({

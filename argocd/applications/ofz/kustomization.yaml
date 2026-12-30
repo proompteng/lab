@@ -2,9 +2,9 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: ofz
 commonAnnotations:
-  delivery.proompteng.ai/source-revision: 5fd28dd3cebcc6ad12381405fbf2b1d2a018cd4d
-  delivery.proompteng.ai/image-digest: sha256:86c99c9300b5ffb3613ad166f361897be5d32226b040b21ebfe9003c7796cfb0
-  delivery.proompteng.ai/github-run-id: "52625394510"
+  delivery.proompteng.ai/source-revision: 5be09ba023199d66bafc47d1227b5993a31ce6b0
+  delivery.proompteng.ai/image-digest: sha256:aa4cc509ef6a40896a47ee8d988c4b143d48c00d198c6c7246ce100e6a89811c
+  delivery.proompteng.ai/github-run-id: "52685801171"
 resources:
 - control-plane
 - postgres-backups.yaml
@@ -20,4 +20,4 @@ configMapGenerator:
   - nginx.conf=playground-nginx.conf
 images:
 - name: registry.ide-newton.ts.net/lab/ofz
-  digest: sha256:86c99c9300b5ffb3613ad166f361897be5d32226b040b21ebfe9003c7796cfb0
+  digest: sha256:aa4cc509ef6a40896a47ee8d988c4b143d48c00d198c6c7246ce100e6a89811c

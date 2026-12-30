@@ -22,7 +22,6 @@ export {
   type V59BasketHedgeMode,
   type V59ConvictionTier,
   type V59NoulBand,
-  type V59P2ConcentrationPolicy,
   type V59RejectionReason,
   type V59XenonJevPolicyLike,
   type XenonBasketRole,
@@ -45,6 +44,9 @@ export {
   V59_RED_FLAG_NOUL_KEYS,
   V59_SCORE_QUESTION_KEYS,
   V59_XENON_QUESTION_NAMES,
+  XENON_QUESTION_SET_VERSIONS,
+  XENON_V60_EVIDENCE_MODES,
+  XENON_V60_QUESTION_SET_SCHEMA_VERSION,
   V59ChoiceCriterionSchema,
   V59ImageAssetSchema,
   V59ScoreCriterionSchema,
@@ -53,11 +55,17 @@ export {
   V59XenonJevRequestSchema,
   V59XenonJevResponseSchema,
   V59XenonQuestionSchema,
+  XenonQuestionSetVersionSchema,
   buildV59XenonJevRequest,
+  buildV60XenonQuestions,
   decodeV59JevResponse,
   evaluateV59ChoiceOrderInvariance,
   lintV59XenonJevRequest,
+  resolveXenonQuestionSetVersion,
+  resolveXenonV60EvidenceMode,
   reverseV59ChoiceOptions,
+  v60XenonQuestionSetFingerprint,
+  v60XenonJevPolicyHash,
   type PreparedV59XenonJevRequest,
   type V59ChoiceCriterion,
   type V59ChoiceOrderInvarianceReport,
@@ -69,6 +77,8 @@ export {
   type V59XenonJevRequest,
   type V59XenonJevResponse,
   type V59XenonQuestion,
+  type XenonQuestionSetVersion,
+  type XenonV60EvidenceMode,
 } from './v59-xenon-prompt'
 
 export {
@@ -82,3 +92,5 @@ export {
   type V59XenonAdmissionMode,
   type V59XenonFilterDecision,
 } from './v59-xenon-filter'
+
+export { PeerContextSchema, type XenonPeerContext } from './xenon-peer-context'

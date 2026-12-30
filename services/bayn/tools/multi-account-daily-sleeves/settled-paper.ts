@@ -1,3 +1,4 @@
+import { feesSettled } from '@/tools/reports/live-profitability/evidence'
 import type { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 
 export type PaperAudit = ReturnType<typeof analyzeProfitability>['sessions'][number]
@@ -9,9 +10,13 @@ interface Ledger {
 }
 
 export const paperSettlementFailure = ({ evidence, flatToFlat, overnightCash, netRealizedMicros }: Ledger) => {
-  if (evidence.pendingFees > 0) return 'Cash fees are still pending'
+  const { feeSettlementStatus, pendingFees } = evidence
+  if (pendingFees > 0 || feeSettlementStatus === 'PENDING' || feeSettlementStatus === 'AWAITING_POSTING')
+    return 'Cash fees are still pending'
+  if (feeSettlementStatus === 'UNVERIFIED_FEES') return 'Cash fees cannot be verified for the trading date'
   if (overnightCash === null) return 'Missing fresh overnight broker cash'
   if (
+    !feesSettled(feeSettlementStatus) ||
     !evidence.eodEvidence ||
     evidence.reconciliationExact !== true ||
     !flatToFlat ||

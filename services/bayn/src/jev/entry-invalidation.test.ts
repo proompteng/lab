@@ -1,3 +1,4 @@
+import { v60EntryDriftPolicy } from './v47-equity-policy'
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
@@ -5,11 +6,9 @@ import { decideJevEntry } from './decision'
 import {
   evaluateJevEntryEvidenceDrift,
   isXenonMiddayContinuationPlan,
-  JEV_ENTRY_DRIFT_TIGHT_QUOTE_MAX_SPREAD_BPS,
   jevEligibleEntryBoundaryCrossed,
   jevPendingEntryBoundaryCrossed,
   latestFreshTradeMicros,
-  v59EvidenceDriftP2ReversalPolicy,
 } from './entry-invalidation'
 import { nativeJevDecisionEvidence, nativeJevFixture } from './native.test-support'
 import { shortNativeEntryFixture } from './short-entry.test-support'
@@ -181,7 +180,7 @@ describe('spread-immune Jev entry evidence drift and thesis-reversal invalidatio
   })
 
   test('enforces exact 10bp BigInt boundary for chase, post-observation reversal, and signal-bar reversal', () => {
-    expect(JEV_ENTRY_DRIFT_TIGHT_QUOTE_MAX_SPREAD_BPS).toBe(15)
+    expect(v60EntryDriftPolicy.maximumTightQuoteSpreadBps).toBe(15)
     const obsQuote = makeQuote(99.99, 100.01) // midpoint 100.00 (2bp spread)
 
     // LONG chase: +10.000bp passes, +10.001bp fails
@@ -451,8 +450,8 @@ describe('spread-immune Jev entry evidence drift and thesis-reversal invalidatio
   })
 
   test('only midday continuations get the Xenon evidence reversal rule', () => {
-    expect(Object.isFrozen(v59EvidenceDriftP2ReversalPolicy)).toBe(true)
-    expect(v59EvidenceDriftP2ReversalPolicy).toMatchObject({
+    expect(Object.isFrozen(v60EntryDriftPolicy)).toBe(true)
+    expect(v60EntryDriftPolicy).toMatchObject({
       maximumChaseDriftBps: 10,
       maximumReversalDriftBps: 10,
       enforceOriginatingSignalBarReversal: true,

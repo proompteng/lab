@@ -8,8 +8,8 @@ import type { Fragment } from 'effect/sql/Statement'
 import { JevPurpose } from '../../jev/portfolio'
 import { JevExitReason, type JevExitTarget } from '../../jev/exit'
 import { onlyOpeningEntryFills } from '../../db/xenon-opening'
-import { DecisionDocumentPaths, jsonbText } from '../../db/jsonb-paths'
-import { v59EquityPolicyHash } from '../../jev/protocol-schema'
+import { DecisionDocumentPaths, jsonbText, jsonbValue } from '../../db/jsonb-paths'
+import { reconciledXenonEquityPolicyHashes } from '../../jev/protocol-schema'
 import { MutationOperation, type CancelReceipt } from '../../broker/alpaca-mutations/model'
 import { canonicalHashV1Result } from '../../hash'
 
@@ -909,8 +909,10 @@ const makeStore = Effect.gen(function* () {
           AND (${exitTarget === undefined} OR (i.cycle_id = ${exitTarget?.cycleId ?? null}
             AND EXISTS (SELECT 1 FROM autonomous_cycle_shadow_decisions d WHERE d.cycle_id = i.cycle_id
               AND d.decision_hash = ${exitTarget?.entryDecisionHash ?? null}
-              AND (${!unmatched} OR ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ${v59EquityPolicyHash})
-              AND d.document #> '{strategyDecision,exitPolicy}' = ${portfolio?.purpose === JevPurpose.Manage ? JSON.stringify(portfolio.exitPolicy) : null}::jsonb)
+              AND (${!unmatched} OR ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ANY(${reconciledXenonEquityPolicyHashes}::text[]))
+              AND d.document #> '{strategyDecision,exitPolicy}' = ${portfolio?.purpose === JevPurpose.Manage ? JSON.stringify(portfolio.exitPolicy) : null}::jsonb
+              AND ${jsonbValue('d.document', DecisionDocumentPaths.strategyFeatureFlags)}
+                  IS NOT DISTINCT FROM ${portfolio?.purpose === JevPurpose.Manage && portfolio.entryFeatureFlags !== undefined ? JSON.stringify(portfolio.entryFeatureFlags) : null}::jsonb)
             AND i.account_id = ${exitTarget?.evidence.portfolio.brokerState.account.accountId ?? null}
             AND i.symbol = ${exitTarget?.symbols[0] ?? null}
             AND ${exitTarget?.observedAt ?? observedAt}::timestamptz <= ${observedAt}::timestamptz

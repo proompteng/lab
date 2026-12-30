@@ -30,6 +30,10 @@ let state = {
   reservations: 0,
   startedAt: '',
   generation: 0,
+  restoredAllowanceMs: null as number | null,
+  pendingDiscoveryCalls: 0,
+  committedClaimId: null as string | null,
+  committedProof: null as { readonly proofId: string; readonly cycleId: string; readonly checkedAt: string } | null,
 }
 
 const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
@@ -37,11 +41,15 @@ const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
     const s = state
     const query = strings.join('')
     if (query.includes('WITH eligible AS MATERIALIZED')) {
+      if (s.mode === 'invalidated-allowance' && s.restoredAllowanceMs === null) {
+        return []
+      }
       s.reservations++
       return [{ paidAtMs: (yield* Clock.currentTimeMillis) + 2_400 }]
     }
     if (query.includes('RETURNING broker_observations.generation')) {
       s.generation++
+      s.restoredAllowanceMs = null
       s.startedAt = new Date(yield* Clock.currentTimeMillis).toISOString()
       return [
         {
@@ -55,8 +63,18 @@ const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
     if (query.includes('WITH failed AS')) {
       s.settlements++
       s.events.push('persistence.failed')
+      const idx = strings.findIndex((part) => part.includes('protection_read_expires_at'))
+      if (idx >= 0) {
+        const expiresAt = values[idx]
+        s.restoredAllowanceMs = typeof expiresAt === 'number' ? expiresAt : null
+      } else {
+        s.restoredAllowanceMs = null
+      }
     }
     if (query.includes('WITH published AS')) {
+      if (s.mode === 'invalidated-allowance') {
+        return []
+      }
       s.publications++
       return [{ account_id: 'test-account' }]
     }
@@ -70,7 +88,38 @@ await mock.module('../db/postgres-client', () => ({
 
 await mock.module('../db/protection-release', () => ({
   ...actualProtectionReleaseDb,
-  readProtectionReleaseReference: () => Effect.void,
+  readPendingProtectionReleaseCycleId: () => {
+    const s = state
+    s.pendingDiscoveryCalls++
+    if (s.mode === 'pending-probe-retry') {
+      return Effect.succeed(s.committedProof === null ? 'cycle-1' : undefined)
+    }
+    return Effect.succeed('cycle-1')
+  },
+  readProtectionReleaseReferenceByClaim: (accountId: string, claimId: string) => {
+    const s = state
+    if (
+      s.mode === 'pending-probe-retry' &&
+      accountId === 'test-account' &&
+      s.committedClaimId === claimId &&
+      s.committedProof !== null
+    ) {
+      return Effect.succeed(s.committedProof)
+    }
+    return Effect.void
+  },
+  readProtectionReleaseReference: (accountId: string, cycleId: string, claimId: string) => {
+    const s = state
+    if (
+      s.mode === 'pending-probe-retry' &&
+      accountId === 'test-account' &&
+      s.committedClaimId === claimId &&
+      s.committedProof?.cycleId === cycleId
+    ) {
+      return Effect.succeed(s.committedProof)
+    }
+    return Effect.void
+  },
   readProtectionReleaseBasis: () => {
     const s = state
     const requestedAt = s.mode === 'probe-late-request' ? '2026-11-09T14:30:10.000Z' : startIso
@@ -89,13 +138,24 @@ await mock.module('../db/protection-release', () => ({
       },
     })
   },
-  recordProtectionReleaseProof: () => Effect.void,
+  recordProtectionReleaseProof: (_basis: unknown, _proof: unknown, _maxAgeMs: number, claimId: string) => {
+    const s = state
+    if (s.mode === 'pending-probe-retry') {
+      const proofId = '1'.repeat(64)
+      s.committedClaimId = claimId
+      s.committedProof = { proofId, cycleId: 'cycle-1', checkedAt: startIso }
+      return Effect.succeed(proofId)
+    }
+    return Effect.void
+  },
 }))
 
 await mock.module('../execution/protection-release', () => ({
   ...actualProtectionRelease,
   readProtectionRelease: (read: { account: Effect.Effect<unknown, unknown> }) =>
-    read.account.pipe(Effect.ignore, Effect.as({ _tag: 'PendingProtectionRelease' as const })),
+    state.mode === 'pending-probe-retry'
+      ? read.account.pipe(Effect.ignore, Effect.as({ _tag: 'VerifiedProtectionRelease' as const, checkedAt: startIso }))
+      : read.account.pipe(Effect.ignore, Effect.as({ _tag: 'PendingProtectionRelease' as const })),
 }))
 
 await mock.module('../broker/alpaca/http', () => ({
@@ -103,8 +163,28 @@ await mock.module('../broker/alpaca/http', () => ({
   alpacaHttpLayer: () =>
     Layer.succeed(
       HttpClient.HttpClient,
-      HttpClient.make((request) =>
-        Effect.succeed(
+      HttpClient.make((request) => {
+        if (
+          state.mode === 'invalidated-allowance' ||
+          state.mode === 'transport-no-allowance' ||
+          state.mode === 'pending-probe-retry'
+        ) {
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              new Response('{"id":"test-account"}', {
+                status: 200,
+                headers: {
+                  'x-ratelimit-limit': '200',
+                  'x-ratelimit-remaining': '180',
+                  'x-ratelimit-reset': String(Math.floor((Date.parse(startIso) + 60_000) / 1_000)),
+                  'x-request-id': 'attested-headroom',
+                },
+              }),
+            ),
+          )
+        }
+        return Effect.succeed(
           HttpClientResponse.fromWeb(
             request,
             new Response('{"code":42910000,"message":"rate limited"}', {
@@ -112,8 +192,8 @@ await mock.module('../broker/alpaca/http', () => ({
               headers: { 'retry-after': '45', 'x-request-id': 'probe-429' },
             }),
           ),
-        ),
-      ),
+        )
+      }),
     ),
   make: () =>
     Effect.gen(function* () {
@@ -129,33 +209,53 @@ await mock.module('../broker/alpaca/session', () => ({
   layer: () =>
     Layer.effect(
       actualSession.BrokerSession,
-      Effect.acquireRelease(
-        Effect.sync(() => {
-          state.acquisitions++
-          return { read: {} } as unknown as actualSession.BrokerSession['Service']
-        }),
-        () =>
-          Effect.suspend(() => {
-            const s = state
-            s.events.push(`pool.dispose.start:${s.acquisitions}`)
-            if (s.mode === 'hung-disposal' && s.acquisitions === 1) {
-              // Simulate a permanently hung Undici ProxyAgent.destroy() socket!
-              return Effect.never
-            }
-            s.events.push(`pool.dispose.done:${s.acquisitions}`)
-            return Effect.void
+      Effect.gen(function* () {
+        const http = yield* HttpClient.HttpClient
+        return yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            state.acquisitions++
+            return {
+              read: {
+                account: http.get('https://paper-api.alpaca.markets/v2/account'),
+              },
+            } as unknown as actualSession.BrokerSession['Service']
           }),
-      ),
+          () =>
+            Effect.suspend(() => {
+              const s = state
+              s.events.push(`pool.dispose.start:${s.acquisitions}`)
+              if (s.mode === 'hung-disposal' && s.acquisitions === 1) {
+                // Simulate a permanently hung Undici ProxyAgent.destroy() socket!
+                return Effect.never
+              }
+              s.events.push(`pool.dispose.done:${s.acquisitions}`)
+              return Effect.void
+            }),
+        )
+      }),
     ),
 }))
 
 await mock.module('../broker/alpaca/snapshot-cache', () => ({
   ...actualCapture,
   makeBrokerObservationCapture: () =>
-    Effect.succeed(() =>
+    Effect.succeed((read: { account: Effect.Effect<unknown, unknown> }) =>
       Effect.gen(function* () {
         const s = state
         s.captures++
+        if (s.mode === 'invalidated-allowance') {
+          yield* read.account.pipe(Effect.ignore)
+          return observedBrokerSnapshotFixture('test-account', s.startedAt)
+        }
+        if (s.mode === 'transport-no-allowance') {
+          yield* read.account.pipe(Effect.ignore)
+          return yield* new BrokerReadError({
+            operation: 'positions',
+            kind: BrokerReadErrorKind.Transport,
+            retryable: true,
+            message: 'synthetic transport failure',
+          })
+        }
         if (s.mode === 'hung-disposal' && s.captures === 1) {
           return yield* new BrokerReadError({
             operation: 'positions',
@@ -182,6 +282,10 @@ for (const mode of modes) {
     reservations: 0,
     startedAt: '',
     generation: 0,
+    restoredAllowanceMs: null,
+    pendingDiscoveryCalls: 0,
+    committedClaimId: null,
+    committedProof: null,
   }
   const s = state
   const result = await Effect.runPromise(
@@ -228,6 +332,41 @@ for (const mode of modes) {
             settlements: s.settlements,
             publications: s.publications,
             acquisitions: s.acquisitions,
+          }
+        }
+        if (s.mode === 'invalidated-allowance' || s.mode === 'transport-no-allowance') {
+          const poll = yield* Effect.promise(() =>
+            runtime.poll(new AbortController().signal, { captureId: `claim-${s.mode}` }),
+          )
+          const probe =
+            s.mode === 'invalidated-allowance'
+              ? yield* Effect.promise(() =>
+                  runtime.probeProtection(new AbortController().signal, 'cycle-1', 'after-invalidated'),
+                )
+              : undefined
+          return {
+            mode: s.mode,
+            pollTag: poll.poll._tag,
+            restoredAllowanceMs: s.restoredAllowanceMs,
+            reservations: s.reservations,
+            probeNextPollNotBeforeMs: probe?.nextPollNotBeforeMs ?? null,
+          }
+        }
+        if (s.mode === 'pending-probe-retry') {
+          const probePending = runtime.probePendingProtection
+          if (probePending === undefined) throw new Error('Expected probePendingProtection')
+          const first = yield* Effect.promise(() => probePending(new AbortController().signal, 'claim-pending-retry'))
+          const second = yield* Effect.promise(() => probePending(new AbortController().signal, 'claim-pending-retry'))
+          const pendingDiscoveryCallsAfterRetry = s.pendingDiscoveryCalls
+          const wrongClaim = yield* Effect.promise(() => probePending(new AbortController().signal, 'claim-other'))
+          return {
+            mode: s.mode,
+            firstProofId: first?.proof?.proofId ?? null,
+            secondProofId: second?.proof?.proofId ?? null,
+            wrongClaimProofId: wrongClaim?.proof?.proofId ?? null,
+            pendingDiscoveryCallsAfterRetry,
+            pendingDiscoveryCalls: s.pendingDiscoveryCalls,
+            reservations: s.reservations,
           }
         }
         if (s.mode === 'probe-slow-cancel' || s.mode === 'probe-stale-acceptance' || s.mode === 'probe-late-request') {

@@ -5,7 +5,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { AuditReceipt } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
+import { AuditReceipt, AuditVerdict } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 import { OrderSide, OrderStatus, OrderType, TerminalOutcome } from '@/src/execution/contracts'
 import { strictParseOptions } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
@@ -1240,7 +1240,13 @@ test('attributes Xenon v2d per-tag P&L, pre/post-submit skip reasons, and 6-stag
   expect(missingStart.sessions[0]?.entries.every((entry) => !('riskRemainingAtSubmitStartMs' in entry))).toBe(true)
   expect(session.byTag).toEqual(
     expect.arrayContaining([
-      expect.objectContaining({ tag: 'F1_DIR_SEMI', entries: 1, fills: 2, netRealizedMicros: '19500000' }),
+      expect.objectContaining({
+        tag: 'F1_DIR_SEMI',
+        entries: 1,
+        fills: 2,
+        afterDirectFeesMicros: '19500000',
+        netRealizedMicros: null,
+      }),
       expect.objectContaining({ tag: 'F3_W1B_ETF', entries: 1, fills: 0 }),
     ]),
   )
@@ -1580,7 +1586,7 @@ test('computes Dec 23-shaped Xenon matched-decision attribution, concentration, 
         realizedMicros: '-188340000',
       }),
     ],
-    postedFeeDebitMicros: '250000',
+    postedFeeDebitMicros: '2390000',
     pendingFees: 0,
     market: { bars: [], quotes: [] },
   }
@@ -1588,6 +1594,27 @@ test('computes Dec 23-shaped Xenon matched-decision attribution, concentration, 
   const audit = analyzeProfitability(wrap(dec23Session))
   const s = audit.sessions[0]!
   expect(s.metrics.realizedMicros).toBe('671520000')
+  expect(s.metrics.netRealizedMicros).toBe('669130000')
+  expect(s.xenonAttribution?.byBasket).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        family: 'P2_MID',
+        entryKind: 'SAME_SIDE_REENTRY',
+        grossRealizedMicros: '583440000',
+        policy: null,
+      }),
+      expect.objectContaining({
+        family: 'P2_MID',
+        entryKind: 'OPPOSITE_SIDE_REENTRY',
+        grossRealizedMicros: '-188340000',
+        policy: null,
+      }),
+      expect.objectContaining({ family: 'F1', entryKind: 'NO_FILL', entries: 1, fills: 0, grossRealizedMicros: '0' }),
+    ]),
+  )
+  expect(s.xenonAttribution?.byPolicy).toMatchObject([
+    { policy: null, entries: 5, fills: 8, grossRealizedMicros: '671520000' },
+  ])
   expect(s.xenonAttribution?.byPhase.openingBasket).toMatchObject({
     grossRealizedMicros: '238700000',
     filledEntries: 1,
@@ -1719,42 +1746,73 @@ test('propagates sorted unique strategyProtocolHashes and omits when absent', ()
   expect(Result.isFailure(decodeAuditInput(wrap({ ...session, strategyProtocolHashes: [hashA, hashA] })))).toBe(true)
 })
 
-test('decodes legacy AuditInput shadow fields and strips them from emitted AuditReceipt', () => {
-  const legacySession: Session = {
-    ...session,
-    entries: [
-      {
-        id: 'e-legacy-shadow',
-        sleeve: 'JEV_V59',
-        symbol: 'NVDA',
-        side: OrderSide.Buy,
-        quantityAtoms: atoms(10),
-        signalMicros: '139030000',
-        referenceMicros: '139040000',
-        holdMinutes: 149,
-        xenonTag: 'P2_MID_SEMI',
-        barCloseAt: '2026-11-27T15:00:00.000Z',
-        decidedAt: '2026-11-27T15:00:01.000Z',
-        p2SingleLegShadowSelected: true,
-        p2SingleLegShadowPolicyHash: 'a'.repeat(64),
-        p2SingleLegShadowRevisitedFilledWindow: false,
-        evidenceDriftShadow: {
-          candidateId: 'jev-v59-evidence-drift-p2-reversal.v1',
-          policyHash: 'b'.repeat(64),
-          comparisonHash: 'c'.repeat(64),
-          admitted: true,
-          rejectionKind: null,
-          rejectedSymbol: null,
-          observationAnchorKind: 'tight-quote-midpoint',
-          pricingAnchorKind: 'tight-quote-midpoint',
-          originatingSignalMinute: null,
-        },
-      },
-    ],
+test('rejects retired shadow fields in AuditInput and AuditReceipt under strictParseOptions', () => {
+  const baseEntry = {
+    id: 'e-retired-shadow',
+    sleeve: 'JEV_V59' as const,
+    symbol: 'NVDA',
+    side: OrderSide.Buy,
+    quantityAtoms: atoms(10),
+    signalMicros: '139030000',
+    referenceMicros: '139040000',
+    holdMinutes: 149,
+    xenonTag: 'P2_MID_SEMI' as const,
+    barCloseAt: '2026-11-27T15:00:00.000Z',
+    decidedAt: '2026-11-27T15:00:01.000Z',
   }
-  const decodedInput = Result.getOrThrow(decodeAuditInput(wrap(legacySession)))
+  const retiredEntryFields: readonly Record<string, unknown>[] = [
+    { p2SingleLegShadowSelected: true },
+    { p2SingleLegShadowPolicyHash: 'a'.repeat(64) },
+    { p2SingleLegShadowRevisitedFilledWindow: false },
+    {
+      evidenceDriftShadow: {
+        candidateId: 'jev-v59-evidence-drift-p2-reversal.v1',
+        policyHash: 'b'.repeat(64),
+        comparisonHash: 'c'.repeat(64),
+        admitted: true,
+        rejectionKind: null,
+        rejectedSymbol: null,
+        observationAnchorKind: 'tight-quote-midpoint',
+        pricingAnchorKind: 'tight-quote-midpoint',
+        originatingSignalMinute: null,
+      },
+    },
+  ]
+  for (const field of retiredEntryFields) {
+    expect(Result.isFailure(decodeAuditInput(wrap({ ...session, entries: [{ ...baseEntry, ...field }] })))).toBe(true)
+  }
+
+  const baseEval = {
+    id: 'j-retired-shadow',
+    cycleId: 'c1',
+    decisionHash: 'd'.repeat(64),
+    decisionStatus: 'NO_TRADE' as const,
+    symbol: 'NVDA',
+    side: OrderSide.Buy,
+    xenonTag: 'P2_MID_SEMI' as const,
+    admissionMode: 'VETO_ONLY' as const,
+    usable: true,
+    activeAdmitted: true,
+    activeReason: null,
+    convictionAdmitted: false,
+    convictionReason: 'BOTH_CORE_UNCERTAIN',
+    basketDroppedReason: null,
+    decidedAt: '2026-11-27T15:00:01.000Z',
+  }
+  for (const field of [
+    { p2SingleLegShadowSelected: true },
+    { p2SingleLegShadowPolicyHash: 'a'.repeat(64) },
+    { p2SingleLegShadowRevisitedFilledWindow: false },
+  ]) {
+    expect(Result.isFailure(decodeAuditInput(wrap({ ...session, jevEvaluations: [{ ...baseEval, ...field }] })))).toBe(
+      true,
+    )
+  }
+
+  const decodedInput = Result.getOrThrow(decodeAuditInput(wrap({ ...session, entries: [baseEntry] })))
   const report = analyzeProfitability(decodedInput)
-  const receipt = Result.getOrThrow(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(report))
+  const decodeReceipt = Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)
+  const receipt = Result.getOrThrow(decodeReceipt(report))
   const entry = receipt.sessions[0]!.entries[0]!
   expect('p2SingleLegShadowSelected' in entry).toBe(false)
   expect('p2SingleLegShadowPolicyHash' in entry).toBe(false)
@@ -1763,4 +1821,298 @@ test('decodes legacy AuditInput shadow fields and strips them from emitted Audit
   expect('evidenceDriftShadow' in receipt.sessions[0]!).toBe(false)
   expect('p2SingleLegShadow' in (receipt.sessions[0]!.xenonAttribution ?? {})).toBe(false)
   expect('realizedPairShadow' in (receipt.sessions[0]!.xenonAttribution ?? {})).toBe(false)
+
+  for (const field of retiredEntryFields) {
+    expect(
+      Result.isFailure(
+        decodeReceipt({
+          ...report,
+          sessions: [{ ...report.sessions[0]!, entries: [{ ...entry, ...field }] }],
+        }),
+      ),
+    ).toBe(true)
+  }
+  expect(
+    Result.isFailure(
+      decodeReceipt({
+        ...report,
+        sessions: [
+          { ...report.sessions[0]!, evidenceDriftShadow: { basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY' } },
+        ],
+      }),
+    ),
+  ).toBe(true)
+  const xenonSession = analyzeProfitability(
+    wrap({
+      ...session,
+      entries: [baseEntry],
+      jevEvaluations: [baseEval],
+    }),
+  )
+  expect(
+    Result.isFailure(
+      decodeReceipt({
+        ...xenonSession,
+        sessions: [
+          {
+            ...xenonSession.sessions[0]!,
+            xenonAttribution: {
+              ...xenonSession.sessions[0]!.xenonAttribution!,
+              p2SingleLegShadow: { basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY' },
+            },
+          },
+        ],
+      }),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(
+      decodeReceipt({
+        ...xenonSession,
+        sessions: [
+          {
+            ...xenonSession.sessions[0]!,
+            xenonAttribution: {
+              ...xenonSession.sessions[0]!.xenonAttribution!,
+              realizedPairShadow: { basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY' },
+            },
+          },
+        ],
+      }),
+    ),
+  ).toBe(true)
+})
+
+test('builds xenonAttribution and skipAttribution for a skip-only JEV_V60 session', () => {
+  const day = '2026-12-29'
+  const ts = (hhmm: string) => `${day}T${hhmm}:00.000Z`
+  const audit = analyzeProfitability(
+    wrap({
+      ...session,
+      date: day,
+      dayStartAt: ts('05:00'),
+      asOf: ts('21:10'),
+      calendar: { openAt: ts('14:30'), closeAt: ts('21:00') },
+      controller: [pass(ts('15:00'))],
+      entries: [],
+      orders: [],
+      fills: [],
+      market: { bars: [], quotes: [] },
+      skippedEntries: [
+        {
+          id: 'skip-v60-1',
+          sleeve: 'JEV_V60',
+          symbol: 'NVDA',
+          side: OrderSide.Buy,
+          xenonTag: 'P2_MID_SEMI',
+          reason: EntrySkipReason.InsufficientHeadroom,
+          plannedNotionalMicros: '45000000000',
+          barCloseAt: ts('15:00'),
+          decidedAt: ts('15:00'),
+          detail: 'Portfolio position or open-risk capacity reached',
+        },
+      ],
+    }),
+  )
+  const s = audit.sessions[0]!
+  expect(s.skipAttribution).toMatchObject({
+    totalSkipped: 1,
+    byReason: { [EntrySkipReason.InsufficientHeadroom]: 1 },
+  })
+  expect(s.xenonAttribution).toBeDefined()
+  expect(s.xenonAttribution?.byPhase.rolling.entries).toBe(0)
+})
+
+test.each(['2026-01-05', '2029-01-02'])('withholds unpriced fee evidence on %s until the ledger posts', (date) => {
+  const fixture = {
+    ...healthy,
+    fills: healthy.fills.map((row) => ({ ...row, feeMicros: '0' })),
+    pendingFees: 0,
+    postedFeeDebitMicros: '0',
+  }
+  const input = Result.getOrThrow(
+    decodeAuditInput(JSON.parse(JSON.stringify(wrap(fixture)).replaceAll(blackFriday, date))),
+  )
+  const audit = analyzeProfitability(input)
+  const before = Result.getOrThrow(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(audit)).sessions[0]!
+  expect(before.evidence.modeledSessionDateFeesMicros).toBeNull()
+  expect(before.evidence.feeSettlementStatus).toBe('UNVERIFIED_FEES')
+  expect(before.verdict).toBe(AuditVerdict.Insufficient)
+  expect(before.extraCostSensitivity.breakEvenBpsPerSide).toBeNull()
+  expect(before.decisionPriceSensitivity.repricedNetRealizedMicros).toBeNull()
+  const after = analyzeProfitability(wrap({ ...input.sessions[0]!, postedFeeDebitMicros: '10000' })).sessions[0]!
+  expect(after.evidence.feeSettlementStatus).toBe('SETTLED_POSTED_FEES')
+  expect(after.verdict).toBe(AuditVerdict.Pass)
+  expect(after.metrics.netRealizedMicros).toBe('39690000')
+})
+
+test('exposes awaiting-posting modeled session fees without fabricating ledger debits or passing profitable sessions', () => {
+  const unpostedB0: Session = {
+    ...healthy,
+    fills: healthy.fills.map((row) => ({ ...row, feeMicros: '0' })),
+    postedFeeDebitMicros: '0',
+    pendingFees: 0,
+  }
+  const beforeReport = analyzeProfitability(wrap(unpostedB0))
+  const before = Result.getOrThrow(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(beforeReport))
+    .sessions[0]!
+  expect(before.evidence.feeSettlementStatus).toBe('AWAITING_POSTING')
+  expect(before.evidence.modeledSessionDateFeesMicros).not.toBeNull()
+  expect(BigInt(before.evidence.modeledSessionDateFeesMicros!)).toBeGreaterThan(0n)
+  expect(before.verdict).toBe(AuditVerdict.Insufficient)
+  expect(before.metrics).toMatchObject({
+    realizedMicros: '39700000',
+    directFeesMicros: '0',
+    unallocatedPostedFeesMicros: '0',
+    netRealizedMicros: '39700000',
+  })
+  expect(before.extraCostSensitivity).toEqual({ breakEvenBpsPerSide: null, netAfterOneBpPerSideMicros: null })
+  expect(before.decisionPriceSensitivity.repricedNetRealizedMicros).toBeNull()
+  expect(before.sipFillSensitivity.repricedNetRealizedMicros).toBeNull()
+  const beforeMd = renderAuditMarkdown(beforeReport)
+  expect(beforeMd).toContain('fee settlement is AWAITING_POSTING')
+  expect(beforeMd).toContain('Ledger totals use recorded debits only')
+
+  // Loss verdict stays FAIL even while fees are awaiting posting; observed loss is unchanged.
+  const lossBefore = audited({
+    ...unpostedB0,
+    fills: unpostedB0.fills.map((row) => (row.side === OrderSide.Sell ? { ...row, realizedMicros: '-1000000' } : row)),
+  })
+  expect(lossBefore.evidence.feeSettlementStatus).toBe('AWAITING_POSTING')
+  expect(lossBefore.verdict).toBe('FAIL')
+  expect(lossBefore.metrics.netRealizedMicros).toBe('-2000000')
+
+  // Partial posting keeps status PENDING and avoids double counting modeled fees.
+  const partial = audited({ ...unpostedB0, postedFeeDebitMicros: '10000', pendingFees: 1 })
+  expect(partial.evidence.feeSettlementStatus).toBe('PENDING')
+  expect(partial.verdict).toBe('INSUFFICIENT_EVIDENCE')
+  expect(partial.metrics.netRealizedMicros).toBe('39690000')
+
+  // After actual posting (even when lower than modeled estimate), posted debit wins with no double counting.
+  const postedDebit = '10000'
+  expect(BigInt(before.evidence.modeledSessionDateFeesMicros!)).toBeGreaterThan(BigInt(postedDebit))
+  const after = audited({ ...unpostedB0, postedFeeDebitMicros: postedDebit, pendingFees: 0 })
+  expect(after.evidence.feeSettlementStatus).toBe('SETTLED_POSTED_FEES')
+  expect(after.verdict).toBe('PASS')
+  expect(after.metrics.netRealizedMicros).toBe('39690000')
+  expect(after.extraCostSensitivity.breakEvenBpsPerSide).not.toBeNull()
+
+  // Xenon sessions expose AWAITING_POSTING in both evidence and xenonAttribution and withhold netExcludingTopSymbolMicros.
+  const xenonUnposted: Session = {
+    ...session,
+    entries: [
+      {
+        id: 'x-e1',
+        sleeve: 'JEV_V59',
+        symbol: 'NVDA',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(100),
+        signalMicros: '100000000',
+        referenceMicros: '100000000',
+        holdMinutes: 119,
+        xenonTag: 'F1_DIR_SEMI',
+      },
+    ],
+    orders: [
+      order({ id: 'x-o1', entryId: 'x-e1', symbol: 'NVDA', quantityAtoms: atoms(100) }),
+      order({
+        id: 'x-o2',
+        entryId: null,
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(100),
+        openedAt: at('15:30'),
+        terminalAt: at('15:31'),
+        limitMicros: '101980000',
+        exitReferenceMicros: '102000000',
+      }),
+    ],
+    fills: [
+      fill({ id: 'x-f1', orderId: 'x-o1', symbol: 'NVDA', quantityAtoms: atoms(100), feeMicros: '0' }),
+      fill({
+        id: 'x-f2',
+        orderId: 'x-o2',
+        symbol: 'NVDA',
+        side: OrderSide.Sell,
+        at: at('15:31'),
+        quantityAtoms: atoms(100),
+        priceAtoms: '102000000000',
+        feeMicros: '0',
+        realizedMicros: '199000000',
+      }),
+    ],
+    postedFeeDebitMicros: '0',
+    pendingFees: 0,
+  }
+  const xenonReport = analyzeProfitability(wrap(xenonUnposted))
+  const xenonDecoded = Result.getOrThrow(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(xenonReport))
+    .sessions[0]!
+  expect(xenonDecoded.evidence.feeSettlementStatus).toBe('AWAITING_POSTING')
+  expect(xenonDecoded.xenonAttribution?.fees.feeSettlementStatus).toBe('AWAITING_POSTING')
+  expect(xenonDecoded.xenonAttribution?.fees.subScopeNetExcludesUnallocatedFees).toBe(true)
+  expect(xenonDecoded.xenonAttribution?.concentration.netExcludingTopSymbolMicros).toBeNull()
+  const xenonMd = renderAuditMarkdown(xenonReport)
+  expect(xenonMd).toContain('modeled session fee estimate')
+  expect(xenonMd).toContain('Ledger totals use recorded debits only')
+  expect(xenonMd).toContain('symbol/tag/phase rows exclude unallocated posted/pending fees')
+
+  // No-trade session and zero-modeled-fee traded session remain SETTLED_NO_POSTED_FEES.
+  const noTrade = audited(session)
+  expect(noTrade.evidence.feeSettlementStatus).toBe('SETTLED_NO_POSTED_FEES')
+  expect(noTrade.evidence.modeledSessionDateFeesMicros).toBe('0')
+  expect(noTrade.verdict).toBe('INSUFFICIENT_EVIDENCE')
+
+  const buyOnlyDate = '2023-12-05'
+  const buyOnlyZeroFee = audited({
+    ...session,
+    date: buyOnlyDate,
+    dayStartAt: at('05:00', buyOnlyDate),
+    asOf: at('21:30', buyOnlyDate),
+    calendar: { openAt: at('14:30', buyOnlyDate), closeAt: at('21:00', buyOnlyDate) },
+    controller: [pass(at('15:00', buyOnlyDate))],
+    reconciliation: {
+      at: at('21:10', buyOnlyDate),
+      positionsAt: at('21:09', buyOnlyDate),
+      exact: true,
+      coversActivity: true,
+      positionCount: 1,
+      positions: [{ symbol: 'QQQ', quantityAtoms: atoms(1), unrealizedMicros: '0' }],
+    },
+    entries: [
+      {
+        id: 'buy-only',
+        sleeve: IntradayAlphaPhase.NoiseAreaTrend,
+        symbol: 'QQQ',
+        side: OrderSide.Buy,
+        quantityAtoms: atoms(1),
+        signalMicros: '100000000',
+        referenceMicros: '100000000',
+        holdMinutes: 60,
+      },
+    ],
+    orders: [
+      order({
+        id: 'bo-ord',
+        entryId: 'buy-only',
+        symbol: 'QQQ',
+        quantityAtoms: atoms(1),
+        openedAt: at('15:00', buyOnlyDate),
+        terminalAt: at('15:01', buyOnlyDate),
+      }),
+    ],
+    fills: [
+      fill({
+        id: 'bo-fill',
+        orderId: 'bo-ord',
+        symbol: 'QQQ',
+        quantityAtoms: atoms(1),
+        at: at('15:01', buyOnlyDate),
+        feeMicros: '0',
+      }),
+    ],
+    postedFeeDebitMicros: '0',
+    pendingFees: 0,
+  })
+  expect(buyOnlyZeroFee.evidence.modeledSessionDateFeesMicros).toBe('0')
+  expect(buyOnlyZeroFee.evidence.feeSettlementStatus).toBe('SETTLED_NO_POSTED_FEES')
 })

@@ -58,15 +58,20 @@ export const jsonbInteger = (column: string, path: JsonbPathSegments): Statement
 /** Canonical JSONB paths inside `autonomous_cycle_shadow_decisions.document`. */
 export const DecisionDocumentPaths = {
   mode: ['mode'],
+  dispatchable: ['dispatchable'],
   createdAt: ['createdAt'],
   orderedIntentIds: ['orderedIntentIds'],
+  deltaRisk: ['deltaRisk'],
   entryDecisionHash: ['entryDecisionHash'],
   bindingsAccountId: ['bindings', 'accountId'],
   bindingsAuthorityGenerationHash: ['bindings', 'authorityGenerationHash'],
   bindingsQualificationRunId: ['bindings', 'qualificationRunId'],
   bindingsStrategyDecisionHash: ['bindings', 'strategyDecisionHash'],
+  bindingsPolicyHash: ['bindings', 'policyHash'],
+  riskPolicySchemaVersion: ['riskPolicy', 'schemaVersion'],
   strategySchemaVersion: ['strategyDecision', 'schemaVersion'],
   strategyPolicySchemaVersion: ['strategyDecision', 'policy', 'schemaVersion'],
+  strategyFeatureFlags: ['strategyDecision', 'featureFlags'],
   strategyPhase: ['strategyDecision', 'phase'],
   strategyExitPolicy: ['strategyDecision', 'exitPolicy'],
   strategySelectedSymbols: ['strategyDecision', 'selectedSymbols'],
@@ -113,6 +118,12 @@ export const DecisionDocumentPaths = {
     'account',
     'cryptoFeeTier',
   ],
+} as const satisfies Record<string, JsonbPathSegments>
+
+export const DecisionDeltaRiskPaths = {
+  intentId: ['evaluation', 'decision', 'intentId'],
+  outcome: ['evaluation', 'decision', 'outcome'],
+  referencePriceMicros: ['facts', 'state', 'referencePriceMicros'],
 } as const satisfies Record<string, JsonbPathSegments>
 
 /** Canonical JSONB paths inside `autonomous_cycle_paper_closures.document` and `autonomous_cycle_paper_close_replans.document`. */

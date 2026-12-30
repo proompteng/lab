@@ -6,6 +6,7 @@ import { Cause, Deferred, Effect, Exit, Fiber, Layer, ManagedRuntime, Redacted, 
 import type { Statement } from 'effect/sql/Statement'
 
 import {
+  fillObservation,
   orderObservation,
   orderSourceContentHashResult,
   sourceTimestamp,
@@ -72,12 +73,16 @@ import { reportedCashMicros } from '../broker/alpaca/cash-reporting'
 import {
   BrokerRead,
   OrderStatus as AlpacaOrderStatus,
+  OrderSide as AlpacaOrderSide,
   type BrokerReadShape,
   type FeeActivity,
 } from '../broker/alpaca/model'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
 import type { Observed, StableBrokerSnapshot } from '../reconciliation/broker-reconciler-model'
-import { persistStableSnapshot } from '../reconciliation/broker-persistence'
+import { resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
+import { makeObservedEntryFixture, prepareObservedBatchRequests } from '../jev/xenon-observed.test-support'
+import { quantityScale } from '../quantity'
+import { buildReconciliationPass, persistStableSnapshot } from '../reconciliation/broker-persistence'
 import { ReconciliationClock, runOnce } from '../reconciler'
 import {
   readAccountingHistory,
@@ -1619,7 +1624,7 @@ describePostgres('PostgreSQL execution persistence', () => {
           observedAt: openingAt,
           occurredAt: openingAt,
         })
-        yield* accounting.account(fill)
+        yield* accounting.accountMany([fill])
         const material = yield* fence
           .transaction(
             Effect.gen(function* () {
@@ -1794,15 +1799,15 @@ describePostgres('PostgreSQL execution persistence', () => {
     const fill = fillEvent('fill-buy-1', OrderSide.Buy, '3000000000', '100000000')
     journalControl.failPosts = true
     const failed = await runtime.runPromise(
-      Effect.flatMap(FillAccountingStore, (store) => store.account(fill)).pipe(Effect.flip),
+      Effect.flatMap(FillAccountingStore, (store) => store.accountMany([fill])).pipe(Effect.flip),
     )
 
     journalControl.failPosts = false
     const result = await runtime.runPromise(
       Effect.gen(function* () {
         const accounting = yield* FillAccountingStore
-        const recovered = yield* accounting.account(fill)
-        const replay = yield* accounting.account(fill)
+        const [recovered] = yield* accounting.accountMany([fill])
+        const [replay] = yield* accounting.accountMany([fill])
         const sql = yield* PgClient.PgClient
         const [counts] = yield* sql<{ events: number; receipts: number; transactions: number }>`
           SELECT
@@ -1833,7 +1838,9 @@ describePostgres('PostgreSQL execution persistence', () => {
           const accounting = yield* FillAccountingStore
           const base = fillEvent('rounded-crypto-buy', OrderSide.Buy, '1000000000', priceMicros)
           const fill = { ...base.fill, symbol: 'BTC/USD', feeMicros: '0' }
-          yield* accounting.account({ ...base, fill, contentHash: Result.getOrThrow(canonicalHashV1Result(fill)) })
+          yield* accounting.accountMany([
+            { ...base, fill, contentHash: Result.getOrThrow(canonicalHashV1Result(fill)) },
+          ])
           const original =
             yield* sql`SELECT transaction_id,content_hash,cash_delta_micros::text AS cash_delta_micros,ledger_plan_hash
         FROM accounting_transactions`
@@ -1963,10 +1970,10 @@ describePostgres('PostgreSQL execution persistence', () => {
         const events = yield* BrokerEventStore
         const accounting = yield* FillAccountingStore
         yield* events.ingest(observedOrder)
-        yield* accounting.account(accountedFill)
+        yield* accounting.accountMany([accountedFill])
         yield* events.ingest(unaccountedFill)
         journalControl.failPosts = true
-        const postingFailure = yield* accounting.account(preparedFill).pipe(Effect.flip)
+        const postingFailure = yield* accounting.accountMany([preparedFill]).pipe(Effect.flip)
         journalControl.failPosts = false
 
         const history = [observedOrder, accountedFill, preparedFill, unaccountedFill, newOrder]
@@ -1983,7 +1990,7 @@ describePostgres('PostgreSQL execution persistence', () => {
           [{ ...accountedFill.fill, quantityAtoms: '2000000000' }],
           makeAccountingHistoryVerifier(config.tigerBeetle.ledger),
         ).pipe(Effect.flip)
-        yield* accounting.account(preparedFill)
+        yield* accounting.accountMany([preparedFill])
         const completedAfterRecovery = yield* events.completeHistory(history)
         yield* readAccountingHistory(
           yield* PgClient.PgClient,
@@ -2020,7 +2027,7 @@ describePostgres('PostgreSQL execution persistence', () => {
           const fill = { ...event.fill, symbol: 'SOL/USD', feeMicros: '0' }
           return { ...event, fill, contentHash: Result.getOrThrow(canonicalHashV1Result(fill)) }
         })
-        for (const input of inputs) yield* accounting.account(input)
+        yield* accounting.accountMany(inputs)
         const lookups: Statement<Record<string, unknown>>[] = []
         const monitored = new Proxy(sql, {
           apply(target, receiver, argumentsList) {
@@ -2101,8 +2108,7 @@ describePostgres('PostgreSQL execution persistence', () => {
               (${accountId}, 'SOL/USD', 5000000000, 500000000, ${feeAt}, false),
               (${accountId}, 'ETH/USD', 5000000000, 500000000, ${feeAt}, true),
               ('foreign-account', 'SOL/USD', 5000000000, 500000000, ${feeAt}, true)`
-            yield* accounting.account(buy)
-            yield* accounting.account(sell)
+            yield* accounting.accountMany([buy, sell])
             const observedFills = [buy.fill, sell.fill]
             const verify = makeAccountingHistoryVerifier(config.tigerBeetle.ledger)
             const history = yield* readAccountingHistory(sql, accountId, observedFills, verify)
@@ -2243,7 +2249,7 @@ describePostgres('PostgreSQL execution persistence', () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         yield* (yield* BrokerEventStore).ingest(flatAccountEvent())
-        yield* (yield* FillAccountingStore).account(buy)
+        yield* (yield* FillAccountingStore).accountMany([buy])
       }),
     )
     const fees = ['coin-fee-1', 'coin-fee-2'].map((activityId) => ({
@@ -2299,8 +2305,7 @@ describePostgres('PostgreSQL execution persistence', () => {
     const rows = await runtime.runPromise(
       Effect.gen(function* () {
         const accounting = yield* FillAccountingStore
-        yield* accounting.account(secondBuy)
-        yield* accounting.account(sell)
+        yield* accounting.accountMany([secondBuy, sell])
         yield* readAccountingHistory(
           yield* PgClient.PgClient,
           accountId,
@@ -2425,7 +2430,7 @@ describePostgres('PostgreSQL execution persistence', () => {
               yield* sql`INSERT INTO intents(intent_id,schema_version,account_id,client_order_id,symbol,side,order_type,time_in_force,quantity_atoms,notional_limit_micros,limit_price_micros,state,created_at,updated_at,cycle_id,strategy_name,decision_hash,policy_hash,authority_generation_hash)
           VALUES(${intentId},'bayn.execution-intent.v5',${accountId},${fill.fill.clientOrderId},'ETH/USD',${fill.fill.side},'LIMIT','IOC',${fill.fill.quantityAtoms},${notional.toString()},${price.toString()},'PLANNED',${fill.occurredAt},${fill.occurredAt},${cycleId},'jev',${hash(fill.fill.fillId + 'decision')},${hash('settlement-policy')},${generationHash})`
             }
-            yield* accounting.account(fill)
+            yield* accounting.accountMany([fill])
             return {
               ...order(),
               schemaVersion: 'bayn.order.v3' as const,
@@ -3589,7 +3594,7 @@ describePostgres('PostgreSQL execution persistence', () => {
         }
         const openingReceipt = yield* events.ingest(opening)
         const buy = fillEvent('cache-buy-1', OrderSide.Buy, '1000000000', '100000000')
-        yield* accounting.account(buy)
+        yield* accounting.accountMany([buy])
         const posHash = hash('cache-pos-1')
         const posInput = positionEvent(posHash, buy.fill.symbol, buy.fill.quantityAtoms, '100000000')
         const posReceipt = yield* events.ingestPositions(positionSnapshot(posHash, [posInput]))
@@ -3927,7 +3932,7 @@ describePostgres('PostgreSQL execution persistence', () => {
         for (const item of orders) yield* interpreter.ingest(item)
         for (const item of fills) {
           yield* interpreter.ingest(item)
-          yield* accounting.account(item)
+          yield* accounting.accountMany([item])
         }
 
         const steadyBatch = [...orders, ...fills]
@@ -4336,6 +4341,152 @@ describePostgres('PostgreSQL execution persistence', () => {
     expect(await runtime.runPromise(committedPreparationCounts)).toEqual([[1, 1, 1, 0, 1, 1]])
   })
 
+  test('V60 reentry uses precise PostgreSQL fills and late fees after a runtime restart', async () => {
+    const initialAt = '2026-09-04T13:29:00.000Z'
+    const seenAt = '2026-09-04T15:01:00.100Z'
+    const feeAt = '2026-09-04T15:02:00.500Z'
+    const opening = 100_000_000_000n
+    const execution = (
+      activityId: string,
+      symbol: string,
+      side: AlpacaOrderSide,
+      shares: bigint,
+      priceMicros: bigint,
+      transactionTime: string,
+    ) => {
+      const { snapshot } = observedBrokerSnapshotFixture(accountId, seenAt, transactionTime)
+      const order = snapshot.history.orders.rows[0]!
+      const brokerOrderId = activityId.startsWith('qqq-') && side === AlpacaOrderSide.Sell ? 'qqq-exit' : activityId
+      return Result.getOrThrow(
+        fillObservation(
+          {
+            accountId,
+            activityId,
+            brokerOrderId,
+            symbol,
+            side,
+            transactionTime,
+            quantityAtoms: String(shares * quantityScale),
+            priceAtoms: String(priceMicros * 1000n),
+          },
+          { ...order.value, symbol, side, brokerOrderId, clientOrderId: 'client-' + brokerOrderId },
+          order.evidence,
+        ),
+      )
+    }
+    const events = [
+      execution('nvda-open', 'NVDA', AlpacaOrderSide.Buy, 100n, 100_000_000n, '2026-09-04T14:58:38.999020123Z'),
+      execution('nvda-close', 'NVDA', AlpacaOrderSide.Sell, 100n, 100_010_000n, '2026-09-04T14:58:39.000000777Z'),
+      execution('smh-open', 'SMH', AlpacaOrderSide.Buy, 100n, 100_000_000n, '2026-09-04T14:59:00.000000000Z'),
+      execution('smh-close', 'SMH', AlpacaOrderSide.Sell, 100n, 99_900_000n, '2026-09-04T14:59:39.000000000Z'),
+      execution('qqq-open', 'QQQ', AlpacaOrderSide.Buy, 100n, 100_000_000n, '2026-09-04T15:00:02.001001111Z'),
+      execution('qqq-partial', 'QQQ', AlpacaOrderSide.Sell, 40n, 99_900_000n, '2026-09-04T15:00:02.001002222Z'),
+      execution('qqq-close', 'QQQ', AlpacaOrderSide.Sell, 60n, 99_900_000n, '2026-09-04T15:00:03.000000000Z'),
+    ]
+    const passAt = (at: string, cash: bigint, withFee: boolean) =>
+      runtime.runPromise(
+        Effect.gen(function* () {
+          const store = yield* ReconciliationStore
+          const openingCut = at === initialAt
+          if (openingCut) yield* overnightGrant(config, initialAt)
+          if (at === seenAt) {
+            const accounting = yield* FillAccountingStore
+            const receipts = yield* accounting.accountMany(events)
+            expect(receipts).toHaveLength(events.length)
+            expect(new Set(receipts.map((receipt) => receipt.brokerEventId)).size).toBe(events.length)
+          }
+          const sourceEventId = 'reentry-' + at
+          const account = {
+            ...flatAccountEvent().account,
+            observedAt: at,
+            cashMicros: String(cash),
+            equityMicros: String(cash),
+            buyingPowerMicros: String(cash * 4n),
+          }
+          const fee = {
+            value: { accountId, activityId: 'session-fee', date: '2026-09-04', netAmountMicros: '-2000000' },
+            evidence: { requestId: 'fees', contentHash: hash('fees'), status: 200, observedAt: at },
+          }
+          const cut = yield* store.reconcile(
+            accountId,
+            retainBrokerCut(
+              {
+                ...flatAccountEvent(),
+                sourceEventId,
+                account,
+                observedAt: at,
+                occurredAt: at,
+                contentHash: Result.getOrThrow(canonicalHashV1Result({ sourceEventId, account })),
+              },
+              {
+                accountId,
+                sourceHash: hash(sourceEventId),
+                observedAt: at,
+                positions: [],
+              },
+              {
+                fills: openingCut ? [] : events.map(({ fill }) => fill).reverse(),
+                fees: withFee ? [fee] : [],
+              },
+            ).pipe(Effect.map((snapshot) => ({ ...snapshot, ledgerPostingRequired: at === seenAt }))),
+          )
+          expect(cut.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
+          expect(cut.persisted.metrics.accountingExact).toBe(true)
+          return buildReconciliationPass(cut, [])
+        }),
+      )
+
+    await passAt(initialAt, opening, false)
+    const reconciled = await passAt(seenAt, opening - 19_000_000n, false)
+    expect(reconciled.sessionClosedRoundTripsError).toBeUndefined()
+    expect(reconciled.sessionClosedRoundTrips?.map(({ symbol, closedAt }) => [symbol, closedAt])).toEqual([
+      ['NVDA', events[1]!.sourceTimestamp],
+      ['QQQ', events[6]!.sourceTimestamp],
+      ['SMH', events[3]!.sourceTimestamp],
+    ])
+    const returns: Readonly<Record<string, number>> = { SMH: 140, NVDA: 115, INTC: 70, QQQ: 45 }
+    const featureFlags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true, xenonTripleRisk: true })
+    const market = { shortAllowed: false, retFor: (symbol: string) => returns[symbol] ?? 10 }
+    const requests = (pass: typeof reconciled, minute: number) => {
+      const fixture = makeObservedEntryFixture({ ...market, minute, brokerState: pass.brokerState })
+      return prepareObservedBatchRequests(fixture, { ...pass, featureFlags })
+    }
+    // At 15:01:01Z both leaders would be requested, 82s after SMH and 58s after QQQ closed.
+    const baseline = prepareObservedBatchRequests(makeObservedEntryFixture({ ...market, minute: 90 }), { featureFlags })
+    expect(baseline.requestedSymbols).toContain('SMH')
+    expect(baseline.requestedSymbols).toContain('QQQ')
+    const original = requests(reconciled, 90)
+    expect(original.requestedSymbols).toContain('NVDA')
+    expect(original.requestedSymbols).not.toContain('QQQ')
+    expect(original.requestedSymbols).not.toContain('SMH')
+
+    const withFee = await passAt(feeAt, opening - 21_000_000n, true)
+    const updated = requests(withFee, 91)
+    expect(updated.requestedSymbols).toContain('INTC')
+    expect(updated.requestedSymbols).not.toContain('QQQ')
+    expect(updated.requestedSymbols).not.toContain('SMH')
+    expect(updated.plan.sessionReentry?.sessionIncompleteSymbols).toEqual(['NVDA'])
+    expect(updated.requestedSymbols).not.toContain('NVDA')
+
+    await runtime.dispose()
+    runtime = makeRuntime(config, journalControl)
+    const cold = await passAt('2026-09-04T15:02:00.800Z', opening - 21_000_000n, true)
+    expect(cold.sessionFills).toEqual(withFee.sessionFills)
+    expect(cold.sessionFills?.map(({ availableAt }) => availableAt)).toEqual(events.map(() => seenAt))
+    expect(cold.sessionEquityFees?.map(({ availableAt }) => availableAt)).toEqual([feeAt])
+    expect(cold.sessionFills?.every((fill) => fill.feeMicros === '0')).toBe(true)
+    expect(cold.sessionClosedRoundTrips).toEqual(withFee.sessionClosedRoundTrips)
+    expect(requests(cold, 91).requestedSymbols).toEqual(updated.requestedSymbols)
+
+    const beforeRollover = await passAt('2026-09-05T03:59:59.999Z', opening - 21_000_000n, true)
+    expect(beforeRollover.sessionClosedRoundTrips).toEqual(cold.sessionClosedRoundTrips)
+    const next = await passAt('2026-09-05T04:00:00.000Z', opening - 21_000_000n, true)
+    expect(next.sessionClosedRoundTripsError).toBeUndefined()
+    expect(next.sessionClosedRoundTrips).toBeUndefined()
+    expect(next.sessionIncompleteSymbols).toBeUndefined()
+    expect(next.sessionFills).toEqual([])
+  })
+
   test('reconciles 3x margin equity basket with signed negative cash, delayed regulatory fee, and full 3-leg close-out', async () => {
     const t0 = '2026-12-29T14:30:00.000Z'
     const t1 = '2026-12-29T17:18:00.000Z'
@@ -4474,7 +4625,7 @@ describePostgres('PostgreSQL execution persistence', () => {
           makeEquityFillEvent('margin-entry-nvda', t1, 'NVDA', OrderSide.Buy, '900000000000'),
           makeEquityFillEvent('margin-entry-msft', t1, 'MSFT', OrderSide.Buy, '763880900000'),
         ]
-        for (const fill of entryFills) yield* accounting.account(fill)
+        yield* accounting.accountMany(entryFills)
         const basketPosHash = hash('margin-basket-pos')
         const basketPositions = [
           makeEquityPosition(basketPosHash, t1, 'AMD', '1000000000000', '100000000000'),
@@ -4572,7 +4723,7 @@ describePostgres('PostgreSQL execution persistence', () => {
           makeEquityFillEvent('margin-exit-msft', t4, 'MSFT', OrderSide.Sell, '763880900000'),
           makeEquityFillEvent('margin-exit-nvda', t4, 'NVDA', OrderSide.Sell, '900000000000'),
         ]
-        for (const fill of exitFills) yield* accounting.account(fill)
+        yield* accounting.accountMany(exitFills)
         const allFills = [...entryFills, ...exitFills].map((e) => e.fill)
         const closeCut = yield* reconciliation.reconcile(
           accountId,

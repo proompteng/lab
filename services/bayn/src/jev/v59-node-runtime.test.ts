@@ -34,7 +34,6 @@ const main = async () => {
     decisionsBySymbol: {},
     equityUsd: 100_000,
     minOrderNotionalUsd: 3_000,
-    p2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW',
   })
   process.stdout.write(
     JSON.stringify({
@@ -84,6 +83,68 @@ main().catch((err) => {
         halfDay165: true,
         halfDay180: false,
         admittedCount: 0,
+      })
+    } finally {
+      if (child.exitCode === null) child.kill('SIGKILL')
+      await child.exited
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 30_000)
+
+test('Node V8 matches Bun palette and pixels for the sparse V60 chart', async () => {
+  const { ANNOTATED_CHART_HEIGHT, ANNOTATED_CHART_WIDTH } = await import('./annotated-chart-renderer')
+  const { renderSparseChart, sparseChartPixelsHash } = await import('./sparse-chart.test-support')
+  const bunPixelsHash = sparseChartPixelsHash(renderSparseChart().png)
+  const directory = await mkdtemp(join(tmpdir(), 'bayn-v60-chart-node-'))
+  try {
+    await symlink(join(import.meta.dir, '../../node_modules'), join(directory, 'node_modules'), 'dir')
+    const entry = join(directory, 'probe.ts')
+    await writeFile(
+      entry,
+      `
+import { renderSparseChart, sparseChartPixelsHash } from ${JSON.stringify(join(import.meta.dir, './sparse-chart.test-support.ts'))}
+const first = renderSparseChart()
+const second = renderSparseChart()
+process.stdout.write(JSON.stringify({
+  width: first.width,
+  height: first.height,
+  bitDepth: first.bitDepth,
+  colorType: first.colorType,
+  deterministic: first.pngHash === second.pngHash,
+  pixelsHash: sparseChartPixelsHash(first.png),
+}))
+`,
+    )
+    const built = await Bun.build({
+      entrypoints: [entry],
+      target: 'node',
+      outdir: directory,
+      naming: 'probe.mjs',
+      external: ['tigerbeetle-node', '@platformatic/kafka'],
+    })
+    if (!built.success) throw new AggregateError(built.logs, 'v60 chart Node probe failed to compile')
+    const child = Bun.spawn(['node', join(directory, 'probe.mjs')], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+      timeout: 15_000,
+      killSignal: 'SIGKILL',
+    })
+    try {
+      const [exitCode, stdout, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ])
+      expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: '' })
+      expect(JSON.parse(stdout)).toMatchObject({
+        width: ANNOTATED_CHART_WIDTH,
+        height: ANNOTATED_CHART_HEIGHT,
+        bitDepth: 4,
+        colorType: 3,
+        deterministic: true,
+        pixelsHash: bunPixelsHash,
       })
     } finally {
       if (child.exitCode === null) child.kill('SIGKILL')

@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 import { canonicalJsonV1Result } from './hash'
-import { emptyStreamingProjection } from './market-data/streaming/projection'
+import { emptyStreamingProjection, incorporateRecordedMarketValue } from './market-data/streaming/projection'
 import {
   decodeStreamingDiagnosticQuery,
   parseStreamingDiagnosticsArgs,
@@ -51,9 +51,32 @@ test('streaming diagnostics serialize explicit missing coverage for a configured
         retainedFeatures: 0,
         latestQuoteAt: null,
         latestTradeAt: null,
+        completed5sOrderFlow: { quoteBucketStarts: [], tradeBucketStarts: [] },
         matchedFeatures: [],
       },
     ],
+  })
+})
+
+test('order flow diagnostics show separate quote and trade gaps without partial or late buckets', () => {
+  const { cut, query, snapshot } = streamingFixture()
+  const source = cut.projection.sources.get(query.universeId)
+  const quote = snapshot.latestQuotes['AAPL']
+  if (source === undefined || quote === undefined) throw new Error('Missing AAPL fixture')
+  const start = Date.parse(query.rangeEndAt)
+  const later = new Date(start + 10_000).toISOString()
+  const projection = incorporateRecordedMarketValue(
+    cut.projection,
+    { ...quote, eventAt: later, ingestedAt: later, sourceOffset: '1001' },
+    source,
+    start + 15_001,
+  )
+  const coverage = (ms: number) => summarizeStreamingSymbol(projection, 'AAPL', start + ms).completed5sOrderFlow
+  expect(coverage(4_999)).toEqual({ quoteBucketStarts: [], tradeBucketStarts: [] })
+  expect(coverage(15_000)).toEqual({ quoteBucketStarts: [query.rangeEndAt], tradeBucketStarts: [query.rangeEndAt] })
+  expect(coverage(15_001)).toEqual({
+    quoteBucketStarts: [query.rangeEndAt, later],
+    tradeBucketStarts: [query.rangeEndAt],
   })
 })
 

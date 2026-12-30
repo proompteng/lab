@@ -1,8 +1,8 @@
 import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
-import { Effect, FileSystem, Layer, Logger, Schema, Stdio, Stream } from 'effect'
+import { Effect, FileSystem, Layer, Logger, type Result, Schema, Stdio, Stream } from 'effect'
 
-import { loadApplicationPlan } from './application-plan'
+import { loadApplicationPlan, type ApplicationPlan } from './application-plan'
 import { embeddedBuildMetadata } from './build'
 import { alpacaHttpLayer } from './broker/alpaca/http'
 import { layer as brokerReadLayer, mapHttpAcquisitionError } from './broker/alpaca/session'
@@ -18,7 +18,7 @@ import { ExecutionStoreLive } from './db/execution-store'
 import { makeObserveAuthorityInterpreter } from './db/execution-store/observe-authority'
 import { PostgresClientLive } from './db/postgres-client'
 import { WriterFenceLive } from './execution/writer-fence'
-import { resolveExecutionRiskPolicy } from './execution/risk-policy'
+import { strategyExecutionRiskPolicy } from './execution/risk-policy'
 import { sha256 } from './hash'
 import { ControlStudyPlanSchema } from './intraday-replay/control-binding'
 import {
@@ -28,7 +28,6 @@ import {
   verifyControlStudyOpeningPreflight,
 } from './intraday-replay/control-opening'
 import { ControlStudyFailure } from './intraday-replay/control-portfolio'
-import { defaultJevProtocolDocument } from './jev/protocol'
 import { JournalLive } from './ledger'
 import { runOnce } from './reconciler'
 import { strictParseOptions } from './schemas'
@@ -36,6 +35,30 @@ import { currentUtcInstant } from './time'
 
 export const controlOpeningUsage =
   'Usage: bayn-control-opening --plan <json> --plan-sha256 <sha256> (--output <new-private-directory> | --check) | --help'
+
+export const resolveControlOpeningRuntime = (
+  application: ApplicationPlan,
+  configured: NonNullable<Result.Result.Success<ReturnType<typeof configuredCapitalActivation>>>,
+) =>
+  Effect.gen(function* () {
+    const { config } = application
+    yield* validateResearchCapitalRiskPolicy(application, configured.request)
+    const policy = yield* Effect.fromResult(
+      strategyExecutionRiskPolicy(
+        config.alpaca.expectedAccountId,
+        application.strategy,
+        config.alpaca.environment,
+        configured.request.riskPolicyHash,
+      ),
+    )
+    const { verification: _verification, ...build } = config.build
+    return {
+      broker: config.alpaca.identity,
+      requestHash: configured.request.requestHash,
+      build,
+      policy,
+    }
+  })
 
 export const runControlOpeningCommand = (args: readonly string[]) =>
   Effect.gen(function* () {
@@ -79,22 +102,7 @@ export const runControlOpeningCommand = (args: readonly string[]) =>
       return yield* new ControlStudyFailure({
         message: 'Opening capture requires the existing sealed candidate request',
       })
-    yield* validateResearchCapitalRiskPolicy(application, configured.request)
-    const policy = yield* Effect.fromResult(
-      resolveExecutionRiskPolicy(
-        config.alpaca.expectedAccountId,
-        defaultJevProtocolDocument.universe,
-        config.alpaca.environment,
-        configured.request.riskPolicyHash,
-      ),
-    )
-    const { verification: _verification, ...build } = config.build
-    const runtime = {
-      broker: config.alpaca.identity,
-      requestHash: configured.request.requestHash,
-      build,
-      policy,
-    }
+    const runtime = yield* resolveControlOpeningRuntime(application, configured)
     // Reject another account, request, build or policy before acquiring external resources.
     yield* Effect.fromResult(verifyControlOpeningRuntime(frozen, runtime))
     const readBoundGeneration = (
