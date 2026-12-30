@@ -1,11 +1,12 @@
-import { Result } from 'effect'
+import { Result, Schema } from 'effect'
 
 import type { FeeActivity } from '../broker/alpaca/model'
 import type { CryptoTakerFeeBps } from '../broker/crypto-fees'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { compareIntradayInstants } from '../market-data/intraday/time'
-import { isUtcSourceTimestamp } from '../schemas'
+import { IsoDateSchema, isUtcSourceTimestamp } from '../schemas'
 import { calculateSessionFees, type FeeInput } from '../strategy/execution-model/fees'
+import { newYorkDateFromEpochMillis } from '../time'
 import type { SessionReentryError, SessionReentryFeeModel } from './session-reentry-policy'
 
 export interface SessionEquityFee extends Pick<FeeActivity, 'accountId' | 'activityId' | 'date' | 'netAmountMicros'> {
@@ -17,6 +18,8 @@ export interface SessionFeeLeg extends FeeInput {
   readonly brokerOrderId: string
   readonly explicitFeeMicros: bigint
 }
+
+const isIsoDate = Schema.is(IsoDateSchema)
 
 const invalid = (message: string): Result.Result<never, SessionReentryError> =>
   Result.fail({ _tag: 'SessionReentryError', message })
@@ -67,6 +70,10 @@ export const sessionFeeBounds = (
           }),
         ),
       )
+    const sideModeled = (daily: readonly SessionFeeLeg[], side: FeeInput['side'], date: string) => {
+      const sideLegs = daily.filter((leg) => leg.side === side)
+      return sideLegs.length === 0 ? Result.succeed(0n) : price(sideLegs, date).pipe(Result.map((f) => f.totalMicros))
+    }
     const days = Map.groupBy(
       postings.length === 0 ? [] : legs.filter((leg) => instrumentMarket(leg.symbol) === MarketKind.Equity),
       (leg) => leg.tradingDate,
@@ -74,8 +81,12 @@ export const sessionFeeBounds = (
     const seen = new Set<string>()
     const debits = new Map<string, bigint>()
     for (const fee of postings) {
-      if (fee.accountId !== accountId || !days.has(fee.date)) continue
+      if (fee.accountId !== accountId) continue
+      if (!isIsoDate(fee.date)) return yield* invalid('Invalid session fee date')
+      if (!days.has(fee.date)) continue
       if (!isUtcSourceTimestamp(fee.availableAt)) return yield* invalid('Invalid fee availability timestamp')
+      if (newYorkDateFromEpochMillis(Date.parse(fee.availableAt)) < fee.date)
+        return yield* invalid('Session fee availability predates its trading date')
       if (asOf !== undefined && compareIntradayInstants(fee.availableAt, asOf) > 0) continue
       if (
         fee.activityId.trim().length === 0 ||
@@ -99,7 +110,9 @@ export const sessionFeeBounds = (
             if (leg.side === 'buy') buy += leg.explicitFeeMicros
             else sell += leg.explicitFeeMicros
           }
-          const floor = max(modeled.totalMicros, buy + max(sell, modeled.secMicros + modeled.tafMicros))
+          const sellModeled = buy > 0n ? yield* sideModeled(daily, 'sell', date) : 0n
+          const buyModeled = sell > 0n ? yield* sideModeled(daily, 'buy', date) : 0n
+          const floor = max(max(modeled.totalMicros, buy + sell), max(buy + sellModeled, buyModeled + sell))
           const debit = instrumentMarket(daily[0]!.symbol) === MarketKind.Equity ? debits.get(date) : undefined
           if (debit === undefined) {
             total += floor
@@ -107,7 +120,10 @@ export const sessionFeeBounds = (
           }
           const statementLegs = days.get(date)!
           if (statementLegs.length === daily.length) {
-            total += max(floor, debit)
+            const paid = max(floor, debit)
+            total += paid
+            const excess = max(0n, debit - modeled.totalMicros)
+            unresolved += max(0n, floor + excess - paid)
             continue
           }
           total += floor
@@ -115,7 +131,7 @@ export const sessionFeeBounds = (
           // can erode this trade's modeled profit. Do not charge every trade the full debit.
           const statement = yield* price(statementLegs, date)
           const excess = max(0n, debit - statement.totalMicros)
-          unresolved += max(0n, modeled.totalMicros + excess - floor)
+          unresolved += excess
         }
         if (total <= 0n) return yield* invalid('Missing trading fee evidence for closed round trip')
         return { total, unresolved }
