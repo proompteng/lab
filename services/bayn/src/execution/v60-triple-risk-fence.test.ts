@@ -68,7 +68,7 @@ import { validateExecutionCapitalLimits, type ExecutionCapitalLimitContext } fro
 import type { VerifiedProtectionReleaseSchema } from './protection-release'
 import { makeV7PaperExecutionRiskPolicy, makeV8PaperExecutionRiskPolicy } from './risk-policy'
 import { resolvePreparedExecutionAuthority, resolvePreparedExecutionPolicy } from './runtime-authority'
-import { SubmissionDenialReason } from './submission-denial'
+import { SubmissionDenialReason, submissionDenialReason } from './submission-denial'
 import { authorizeFinalBrokerSubmit, makeExecutionProgram, type ExecutionProgramDependencies } from './runtime-program'
 
 const accountId = 'e6fe16f3-64a4-4921-8928-cadf02f92f98'
@@ -1075,6 +1075,7 @@ describe('v60 triple-risk final broker submit fence', () => {
         label: 'open buy $100k + short 1.5x collateral $150k',
         input: {
           intent: shortMu,
+          ctx: baseContext({ committedShortBidMicros: 100_000_000n }),
           account: makeAccount({ buyingPowerMicros: '249999999999' }),
           openOrders: [makeOrder({ brokerOrderId: 'open-buy-amd' })],
           openNotionals: [['open-buy-amd', 100_000_000_000n]],
@@ -1513,6 +1514,41 @@ describe('v60 triple-risk final broker submit fence', () => {
           const result = await runFinalSubmit(defaultSandboxAuth, intent, setup.deps)
           expect(result.posts).toBe(0)
           expect(failureTag(result.exit)).toBe(expected)
+        }
+      }
+    })
+
+    test('latches the drawdown before rejecting a short with a missing committed bid', async () => {
+      const short = entry(100n, true)
+      for (const committedXenonTripleRisk of [false, true]) {
+        for (const [equityMicros, expected] of [
+          ['96000000001', SubmissionDenialReason.EntryProtectionUnverified],
+          ['96000000000', SubmissionDenialReason.SessionDrawdownHalted],
+        ] as const) {
+          const first = makeEntryRuntimeSetup({
+            intent: short,
+            account: makeAccount({ equityMicros }),
+            committedXenonTripleRisk,
+          })
+          const denied = await runFinalSubmit(defaultSandboxAuth, short, first.deps)
+          expect(denied.posts).toBe(0)
+          if (!Exit.isFailure(denied.exit)) throw new Error('short submitted without a committed bid')
+          const reason = submissionDenialReason(Cause.squash(denied.exit.cause))
+          expect(reason).toBe(expected)
+
+          const intent = entry(1n)
+          const afterRecovery = makeEntryRuntimeSetup({
+            intent,
+            account: makeAccount(),
+            committedXenonTripleRisk,
+            sessionDrawdown: {
+              highWaterEquityMicros: '100000000000',
+              maxDrawdownBpsFloor: 0,
+              priorDenial: reason === SubmissionDenialReason.SessionDrawdownHalted,
+            },
+          })
+          const recovered = await runFinalSubmit(defaultSandboxAuth, intent, afterRecovery.deps)
+          expect(recovered.posts).toBe(expected === SubmissionDenialReason.SessionDrawdownHalted ? 0 : 1)
         }
       }
     })

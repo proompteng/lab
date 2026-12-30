@@ -131,6 +131,11 @@ export const validateExecutionCapitalLimits = <E>(
       })
   }
 
+  const openingShortBracket = isV8PaperEntry && intent.protection?._tag === 'EquityShortBracket'
+  const bid = openingShortBracket ? context.committedShortBidMicros : undefined
+  if (openingShortBracket && bid === undefined)
+    return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
+
   const pricing = price(snapshot)
   if (Result.isFailure(pricing)) return Result.fail(pricing.failure)
   const {
@@ -187,8 +192,6 @@ export const validateExecutionCapitalLimits = <E>(
   const { currentQuantityAtoms, signedIntentQuantityAtoms } = envelope
   // A short can fill at the higher bid. Its lower sell limit still bounds proceeds
   // for stop loss, but cannot buy room under the grant or collateral ceilings.
-  const bid =
-    isV8PaperEntry && intent.protection?._tag === 'EquityShortBracket' ? context.committedShortBidMicros : undefined
   const bidNotional = bid === undefined ? 0n : divideUp(bid * BigInt(intent.quantityAtoms), quantityScale)
   const proposedExposureNotional = bidNotional > intentExposureNotional ? bidNotional : intentExposureNotional
   const proposedOrderNotional = bidNotional > brokerOrderNotional ? bidNotional : brokerOrderNotional
