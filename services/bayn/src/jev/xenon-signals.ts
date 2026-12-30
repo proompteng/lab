@@ -1199,11 +1199,19 @@ export const evaluateXenonPlanWithFullBasket = (
     }
   }
 
+  const canReconcileObservedP2ShortPeers =
+    observedP2Active &&
+    observedP2?.side === -1 &&
+    positions.length === xenonFilledSymbols.length &&
+    positions.every((position) => xenonFilledSymbols.includes(position.symbol) && position.side === 'SHORT')
+
   return Result.succeed({
     orders,
     fullOriginatingOrders,
     featureContexts,
-    ...(observedP2Active ? { observedP2ShortPeers: observedP2?.shortEligibilitySymbols ?? [] } : {}),
+    ...(observedP2Active
+      ? { observedP2ShortPeers: canReconcileObservedP2ShortPeers ? (observedP2?.shortEligibilitySymbols ?? []) : [] }
+      : {}),
     rqBps: signalMetrics.rqBps,
     rqBenchmarkAtr10Bps: signalMetrics.rqBenchmarkAtr10Bps,
   })
