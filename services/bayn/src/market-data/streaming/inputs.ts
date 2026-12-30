@@ -44,6 +44,7 @@ import {
 } from './projection'
 import { technicalFeatureMatchesBars, type TechnicalMarketFeature } from '../features/technical-contract'
 import { technicalReceiptAvailableAt } from './technical-projection'
+import { taSignalsSnapshotEvidence } from './ta-signals-projection'
 import { webullSnapshotEvidence } from './webull-projection'
 import type { StreamingFeatureReceipt } from './snapshot'
 
@@ -261,6 +262,7 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
     const symbols = request.symbols ?? request.universe
     const source = state.sources.get(request.universeId)
     const technicalTopic = source?.topics.technicalFeatures
+    const taSignalsTopic = source?.topics.taSignals
     const inputTopics = Object.values(source?.topics ?? request.sourceTopics)
     const observationEvicted = hasEvictedObservation(state, request, symbols, observedAtMs)
     if (
@@ -519,6 +521,12 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
               (symbol) => !technicalFeatures.some((feature) => feature.value.material.symbol === symbol),
             ),
           }
+    const taSignalSymbols =
+      request.purpose === undefined && request.feed === 'iex'
+        ? request.candidateEvidencePolicy === undefined
+          ? symbols.filter((symbol) => !excluded.has(symbol))
+          : symbols
+        : []
     return {
       request,
       symbols,
@@ -526,6 +534,16 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
       featureReceipts,
       barPublications,
       technical,
+      taSignals:
+        taSignalsTopic === undefined
+          ? undefined
+          : taSignalsSnapshotEvidence(
+              state.taSignals.topic === taSignalsTopic
+                ? state.taSignals
+                : { ...state.taSignals, topic: taSignalsTopic },
+              request,
+              taSignalSymbols,
+            ),
       webull:
         source?.topics.webullBars === undefined
           ? undefined

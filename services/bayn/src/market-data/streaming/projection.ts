@@ -14,6 +14,7 @@ import type { RawMarketEvent } from './raw-events'
 import type { TechnicalMarketFeature } from '../features/technical-contract'
 import { incorporateTechnicalRecord, type TechnicalInputRejection } from './technical-projection'
 import { emptyWebullProjection, incorporateWebullRecord, type WebullProjection } from './webull-projection'
+import { emptyTaSignalsProjection, incorporateTaSignalRecord, type TaSignalsProjection } from './ta-signals-projection'
 import {
   emptyHftOfiProjection,
   incorporateStreamingQuote,
@@ -68,6 +69,7 @@ export interface ObservedFeature<A = NativeMarketFeature> extends ObservedMarket
 }
 export interface StreamingProjection {
   readonly webull: WebullProjection
+  readonly taSignals: TaSignalsProjection
   readonly hftOfi: HftOfiProjection
   readonly availabilityMode: 'observed' | 'simulated'
   readonly epoch: string
@@ -110,8 +112,10 @@ export const emptyStreamingProjection = (
   epoch: string,
   technicalTopic?: string,
   webullTopic?: string,
+  taSignalsTopic?: string,
 ): StreamingProjection => ({
   webull: emptyWebullProjection(webullTopic),
+  taSignals: emptyTaSignalsProjection(taSignalsTopic),
   hftOfi: emptyHftOfiProjection(),
   availabilityMode: 'observed',
   epoch,
@@ -424,32 +428,8 @@ const incorporateDecodedRecord = (
     return incorporateWebullRecord(previous, record, universe, availableAtMs)
   if (universe.topics.technicalFeatures !== undefined && record.topic === universe.topics.technicalFeatures)
     return incorporateTechnicalRecord(previous, record, universe, availableAtMs, technicalRecordedAtMs)
-  if (universe.topics.taSignals !== undefined && record.topic === universe.topics.taSignals) {
-    if (
-      !Number.isSafeInteger(record.partition) ||
-      record.partition < 0 ||
-      record.partition > 2_147_483_647 ||
-      !/^(0|[1-9][0-9]*)$/.test(record.offset) ||
-      BigInt(record.offset) > 9_223_372_036_854_775_807n ||
-      !Number.isSafeInteger(availableAtMs) ||
-      availableAtMs < 0
-    )
-      return previous
-    const key = topicPartitionKey(record.topic, record.partition)
-    const priorOffset = previous.offsets.get(key)
-    if (priorOffset !== undefined && BigInt(record.offset) <= BigInt(priorOffset)) return previous
-    return {
-      ...previous,
-      sequence: previous.sequence + 1,
-      sources:
-        previous.sources.get(universe.universeId) === universe
-          ? previous.sources
-          : new Map(previous.sources).set(universe.universeId, universe),
-      featureArrival: null,
-      technicalFeatureArrival: null,
-      offsets: new Map(previous.offsets).set(key, record.offset),
-    }
-  }
+  if (universe.topics.taSignals !== undefined && record.topic === universe.topics.taSignals)
+    return incorporateTaSignalRecord(previous, record, universe, availableAtMs)
   if (
     !Number.isSafeInteger(record.partition) ||
     record.partition < 0 ||
