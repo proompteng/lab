@@ -424,6 +424,32 @@ const incorporateDecodedRecord = (
     return incorporateWebullRecord(previous, record, universe, availableAtMs)
   if (universe.topics.technicalFeatures !== undefined && record.topic === universe.topics.technicalFeatures)
     return incorporateTechnicalRecord(previous, record, universe, availableAtMs, technicalRecordedAtMs)
+  if (universe.topics.taSignals !== undefined && record.topic === universe.topics.taSignals) {
+    if (
+      !Number.isSafeInteger(record.partition) ||
+      record.partition < 0 ||
+      record.partition > 2_147_483_647 ||
+      !/^(0|[1-9][0-9]*)$/.test(record.offset) ||
+      BigInt(record.offset) > 9_223_372_036_854_775_807n ||
+      !Number.isSafeInteger(availableAtMs) ||
+      availableAtMs < 0
+    )
+      return previous
+    const key = topicPartitionKey(record.topic, record.partition)
+    const priorOffset = previous.offsets.get(key)
+    if (priorOffset !== undefined && BigInt(record.offset) <= BigInt(priorOffset)) return previous
+    return {
+      ...previous,
+      sequence: previous.sequence + 1,
+      sources:
+        previous.sources.get(universe.universeId) === universe
+          ? previous.sources
+          : new Map(previous.sources).set(universe.universeId, universe),
+      featureArrival: null,
+      technicalFeatureArrival: null,
+      offsets: new Map(previous.offsets).set(key, record.offset),
+    }
+  }
   if (
     !Number.isSafeInteger(record.partition) ||
     record.partition < 0 ||

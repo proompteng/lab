@@ -203,6 +203,8 @@ spec:
               value: torghut.technical-features.v1
             - name: BAYN_KAFKA_WEBULL_BARS_TOPIC
               value: dorvud.webull.raw.v1
+            - name: BAYN_KAFKA_TA_SIGNALS_TOPIC
+              value: torghut.ta.signals.v1
             - name: BAYN_KAFKA_TIMESTAMP_POLICY
               value: dorvud.producer-clock.v1
             - name: BAYN_KAFKA_BOOTSTRAP_TIMEOUT_MS
