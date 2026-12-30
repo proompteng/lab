@@ -2899,7 +2899,7 @@ test('uses the current session to recover the accepted run without another send'
 })
 
 for (const phase of ['cancelling', 'needs_reconciliation'] as const) {
-  test(`keeps ${phase} visible until the durable cleanup outcome is confirmed`, async ({ page }) => {
+  test(`keeps the composer safe during ${phase} until the run finishes`, async ({ page }) => {
     const run: TengriCodexRun = codexRun(
       '88888888-8888-4888-8888-888888888888',
       'thread-cleanup',
@@ -2920,11 +2920,26 @@ for (const phase of ['cancelling', 'needs_reconciliation'] as const) {
     await page.goto('/')
     const chat = desktopWindow(page, 'Tengri')
     const status = chat.getByLabel('Agent status', { exact: true })
-    await expect(status).toHaveText(phase === 'cancelling' ? 'Stopping' : 'Response unconfirmed')
+    await expect(exactButton(chat, 'Stop response')).toBeEnabled()
+    if (phase === 'cancelling') await expect(status).toHaveText('Stopping')
+    else {
+      await expect(status).toHaveCount(0)
+      await expect(chat.getByText('Response unconfirmed')).toHaveCount(0)
+      await expect(chat.getByText(/once Tengri finishes checking/)).toHaveCount(0)
+      await composerInput(chat).fill('Keep my draft')
+      await expect(chat.getByText(/once Tengri finishes checking/)).toBeVisible()
+      await expect(exactButton(chat, 'Stop response')).toBeEnabled()
+      await expect(chat.getByRole('button', { name: /^(Send message|Steer turn)$/ })).toBeDisabled()
+    }
     await expect(chat.getByRole('status', { name: 'Agent activity' })).toHaveCount(0)
     await expect(exactButton(chat, 'Check again')).toHaveCount(0)
     run.state = { phase: 'cancelled', turnId: 'turn-cleanup' }
     await expect(status).toHaveText('Ready')
+    if (phase === 'needs_reconciliation') {
+      await expect(chat.getByText(/once Tengri finishes checking/)).toHaveCount(0)
+      await expect(composerInput(chat)).toHaveValue('Keep my draft')
+      await expect(exactButton(chat, 'Send message')).toBeEnabled()
+    }
   })
 }
 
@@ -2936,7 +2951,8 @@ test('reopens the composer after an interrupted run without replaying the accept
   })
   const mock = await visitDesktop(page, { durableRun: run })
   const chat = desktopWindow(page, 'Tengri')
-  await expect(chat.getByLabel('Agent status', { exact: true })).toHaveText('Response unconfirmed')
+  await expect(exactButton(chat, 'Stop response')).toBeEnabled()
+  await expect(chat.getByLabel('Agent status', { exact: true })).toHaveCount(0)
 
   run.state = {
     phase: 'unconfirmed',
@@ -2963,6 +2979,8 @@ test('shows a text highlight while thinking and keeps reduced-motion status read
   await expect(thinking.locator('svg')).toHaveCount(0)
   await expect(tengri.getByText('Codex is working…', { exact: true })).toHaveCount(0)
   const label = thinking.getByText('Thinking', { exact: true })
+  // The label mounts before the animated style is applied. Sample the sweep only once it is running.
+  await expect(label).toHaveCSS('animation-duration', '1s')
   const sweep = await label.evaluate((element) => {
     const style = getComputedStyle(element)
     const frames = element
@@ -2973,7 +2991,6 @@ test('shows a text highlight while thinking and keeps reduced-motion status read
       positions: frames.map((frame) => Number.parseFloat(String(frame.backgroundPositionX))),
     }
   })
-  await expect(label).toHaveCSS('animation-duration', '1s')
   expect(sweep.backgroundSize).toBeGreaterThan(100)
   expect(sweep.positions).toHaveLength(2)
   expect(sweep.positions[0]).toBeGreaterThan(sweep.positions[1])

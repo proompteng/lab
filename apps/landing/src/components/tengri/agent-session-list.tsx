@@ -161,10 +161,13 @@ export function AgentSessionList({
             const active = thread.id === selected?.id && !index.archived
             const phase = threadPhases.get(thread.id)
             const busy = phase !== undefined
-            const waiting =
-              phase === 'authorization_required' || phase === 'needs_reconciliation' || phase === 'waiting_for_approval'
+            const waiting = phase === 'authorization_required' || phase === 'waiting_for_approval'
             const status =
-              phase === 'needs_reconciliation' ? 'Response unconfirmed' : waiting ? 'Needs you' : 'Response in progress'
+              phase === 'needs_reconciliation'
+                ? 'Checking the last reply'
+                : waiting
+                  ? 'Needs you'
+                  : 'Response in progress'
             return (
               <li key={thread.id} className="group relative mb-0.5 flex min-w-0 items-center">
                 <Button
