@@ -155,6 +155,7 @@ import { jevProtectiveQuoteDiagnostics } from './quote-diagnostics'
 import { decideJevPositionHold, type JevPositionHold } from './hold'
 import { hasPostStopCooldownProtocol, hasShortBidDepthGateProtocol, type JevProtocol } from './protocol'
 import { jevEntryQuoteExclusion, jevStalePricingSymbols, prepareJevTradingSignalBatch } from './trading-signals'
+import { xenonP2ContinuityCheckpoint } from './xenon-p2-continuity-exit'
 
 export class JevAwaitingEvidence extends Data.TaggedError('JevAwaitingEvidence')<{
   readonly message: string
@@ -1840,8 +1841,12 @@ export const evaluateJevPositionManagement = (input: {
       const tryBasketExit = (allowRegimeFlip: boolean) =>
         Effect.gen(function* () {
           const allowXenonRebalance = checkpoint === JevExitReason.XenonRebalance
+          const allowXenonP2Continuity =
+            allowRegimeFlip &&
+            xenonP2ContinuityCheckpoint(input.protocol, exitPlan, input.calendar, evidence.sessionDate, observedAt) !==
+              undefined
           if (
-            (!allowXenonRebalance && (!allowRegimeFlip || regimePolicy === undefined)) ||
+            (!allowXenonRebalance && !allowXenonP2Continuity && (!allowRegimeFlip || regimePolicy === undefined)) ||
             isContinuousMarket(input.calendar)
           )
             return undefined
@@ -1852,7 +1857,8 @@ export const evaluateJevPositionManagement = (input: {
           if (
             regularSession === undefined ||
             minuteEndMs <= Date.parse(firstFill.occurredAt) ||
-            (regimePolicy !== undefined &&
+            (!allowXenonP2Continuity &&
+              regimePolicy !== undefined &&
               minuteEndMs < Date.parse(regularSession.openAt) + regimePolicy.minimumWarmupMinutes * 60_000) ||
             observedAt >= regularSession.closeAt
           )
@@ -1875,6 +1881,7 @@ export const evaluateJevPositionManagement = (input: {
           )
           if (basketReason === undefined) return undefined
           if (basketReason === JevExitReason.RegimeFlipExit && !allowRegimeFlip) return undefined
+          if (basketReason === JevExitReason.XenonP2ContinuityExit && !allowXenonP2Continuity) return undefined
           return yield* Effect.fromResult(
             decideJevExit({
               ...activeEvidence,

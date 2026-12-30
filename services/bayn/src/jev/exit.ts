@@ -44,6 +44,11 @@ import { intradayAlphaCandidateSymbols } from '../strategy/intraday-alpha/consta
 import { evaluateIntradayRegimeFlipExit, IntradayRegimeSide } from './intraday-regime-policy'
 import { intradayRegimePolicyForProtocol } from './v47-equity-policy'
 import { computeSnapshotBreadth } from './v55-gates'
+import {
+  evaluateXenonP2ContinuityExit,
+  isXenonP2ContinuityProtocol,
+  xenonP2ContinuityCheckpoint,
+} from './xenon-p2-continuity-exit'
 
 export enum JevExitReason {
   ProfitTarget = 'PROFIT_TARGET',
@@ -55,6 +60,7 @@ export enum JevExitReason {
   XenonRebalance = 'F3_W1B_DROP',
   XenonUnmatchedOpening = 'XENON_UNMATCHED_OPENING',
   XenonPhaseClose = 'P2_EXIT',
+  XenonP2ContinuityExit = 'P2_RV_CONTINUITY_EXIT',
 }
 
 const TriggerSchema = Schema.Union([
@@ -68,6 +74,7 @@ const TriggerSchema = Schema.Union([
       JevExitReason.XenonRebalance,
       JevExitReason.XenonUnmatchedOpening,
       JevExitReason.XenonPhaseClose,
+      JevExitReason.XenonP2ContinuityExit,
     ]),
     manifest: JevObservationSchema.fields.manifest,
     rows: JevObservationSchema.fields.rows,
@@ -326,6 +333,14 @@ export const jevBasketExitReason = (
       )
         ? JevExitReason.XenonRebalance
         : undefined
+    }
+    if (
+      isXenonP2ContinuityProtocol(protocol) &&
+      xenonP2ContinuityCheckpoint(protocol, plan, manifest.calendar, manifest.sessionDate, manifest.observedAt) !==
+        undefined
+    ) {
+      const continuity = yield* evaluateXenonP2ContinuityExit({ protocol, plan, snapshot })
+      return continuity.shouldExit ? JevExitReason.XenonP2ContinuityExit : undefined
     }
     if (protocol.schemaVersion === undefined || isIntradayAlphaExitPlan(plan)) return undefined
     const policy = intradayRegimePolicyForProtocol({ schemaVersion: protocol.schemaVersion })
@@ -611,6 +626,7 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
         break
       }
       case JevExitReason.XenonRebalance:
+      case JevExitReason.XenonP2ContinuityExit:
       case JevExitReason.RegimeFlipExit: {
         const snapshot = yield* reproduceStrategySnapshot(trigger.manifest, trigger.rows)
         if (!validXenonPlanHoldForSession(protocol, entryPlan, snapshot.manifest.calendar, evidence.sessionDate))
