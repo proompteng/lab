@@ -1,5 +1,11 @@
 import { Reason, type Policy } from './limits'
 
+export interface SessionDrawdown {
+  readonly priorDenial: boolean
+  readonly highWaterEquityMicros: string
+  readonly maxDrawdownBpsFloor: number
+}
+
 export const absolute = (value: bigint): bigint => (value < 0n ? -value : value)
 
 export const positiveDifference = (left: bigint, right: bigint): bigint => (left > right ? left - right : 0n)

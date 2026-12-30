@@ -72,6 +72,13 @@ describe('sequential entry inference input', () => {
       { ...context, symbol: 'AMD' },
       { ...context, availableAt: '2026-10-25T07:00:03.000Z', availabilityLagMs: 3000 },
       { ...context, availableAt: '2026-10-25T07:00:10.001Z', availabilityLagMs: 10001 },
+      { ...context, receivedAt: '2026-10-25T06:59:59.999999999Z' },
+      {
+        ...context,
+        receivedAt: '2026-10-25T07:00:02.000000001Z',
+        availableAt: '2026-10-25T07:00:02.000Z',
+        availabilityLagMs: 2000,
+      },
       { ...context, windowStartAt: context.windowEndAt },
       { ...context, high: '100' },
       { ...context, close: 'NaN' },
@@ -79,6 +86,21 @@ describe('sequential entry inference input', () => {
       { ...context, unboundSource: 'other-feed' },
     ])
       expect(Result.isFailure(prepareEntryInferenceInput(withContext(changed)))).toBe(true)
+
+    const delayedReceiptInput = {
+      ...input,
+      numericalState: {
+        ...input.numericalState,
+        session: { completedBarWindowEndsAt: '2026-10-25T07:00:00.000Z', observedAt: '2026-10-25T07:00:15.000Z' },
+        webullContext: {
+          ...context,
+          receivedAt: '2026-10-25T07:00:10.000000001Z',
+          availableAt: '2026-10-25T07:00:09.500Z',
+          availabilityLagMs: 9500,
+        },
+      },
+    }
+    expect(Result.isFailure(prepareEntryInferenceInput(delayedReceiptInput))).toBe(true)
   })
 
   test('binds ablation selection to a distinct request and rejects absent or substituted policies', () => {

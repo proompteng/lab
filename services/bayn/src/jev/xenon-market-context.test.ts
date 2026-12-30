@@ -306,6 +306,131 @@ describe('marketContextForCandidate', () => {
       benchmarkRegime: 'STRONG_TAILWIND',
     })
   })
+
+  test('fails closed to UNAVAILABLE on split-scale mismatches, intra-bar jumps, out-of-session RTH labels, and delayed receipts', () => {
+    const base = {
+      symbol: 'AMD',
+      windowEndAt: WINDOW_END_AT,
+      observedAt: OBSERVED_AT,
+      iexLastBarAtMs: WINDOW_END_MS - 60_000,
+      iexLastOpenMicros: 100_000_000n,
+      iexLastCloseMicros: 100_100_000n,
+      iexLastVolume: 2_000,
+      macro: macroRising,
+    }
+    const unavailableLong = {
+      webullBarDirection: 'UNAVAILABLE',
+      webullCloseVsIex: 'UNAVAILABLE',
+      webullBarAgreement: 'UNAVAILABLE',
+      benchmarkRegime: 'STRONG_TAILWIND',
+    } as const
+    const unavailableShort = {
+      webullBarDirection: 'UNAVAILABLE',
+      webullCloseVsIex: 'UNAVAILABLE',
+      webullBarAgreement: 'UNAVAILABLE',
+      benchmarkRegime: 'STRONG_HEADWIND',
+    } as const
+
+    for (const webullContext of [
+      // 2:1 forward split mismatch
+      makeWebullContext({ open: '50.00', high: '50.10', low: '49.90', close: '50.05' }),
+      // 1:2 reverse split mismatch
+      makeWebullContext({ open: '200.00', high: '200.20', low: '199.80', close: '200.10' }),
+      // Intra-bar split jump
+      makeWebullContext({ open: '200.00', high: '200.00', low: '100.00', close: '100.10' }),
+    ]) {
+      expect(marketContextForCandidate({ ...base, side: 'LONG', webullContext })).toEqual(unavailableLong)
+      expect(marketContextForCandidate({ ...base, side: 'SHORT', webullContext })).toEqual(unavailableShort)
+    }
+
+    // Exact 20% boundary vs 100.00 IEX close/open
+    const atBoundary = { ...base, iexLastOpenMicros: 100_000_000n, iexLastCloseMicros: 100_000_000n }
+    for (const webullContext of [
+      makeWebullContext({ open: '80.00', high: '80.00', low: '80.00', close: '80.00' }),
+      makeWebullContext({ open: '125.00', high: '125.00', low: '125.00', close: '125.00' }),
+    ]) {
+      expect(marketContextForCandidate({ ...atBoundary, side: 'LONG', webullContext })).toEqual(unavailableLong)
+      expect(marketContextForCandidate({ ...atBoundary, side: 'SHORT', webullContext })).toEqual(unavailableShort)
+    }
+    const justInside = makeWebullContext({
+      open: '80.000000000000000001',
+      high: '80.000000000000000001',
+      low: '80.000000000000000001',
+      close: '80.000000000000000001',
+    })
+    expect(marketContextForCandidate({ ...atBoundary, side: 'LONG', webullContext: justInside })).toEqual({
+      webullBarDirection: 'FLAT',
+      webullCloseVsIex: 'ADVERSE_DIVERGENCE',
+      webullBarAgreement: 'AGREES',
+      benchmarkRegime: 'STRONG_TAILWIND',
+    })
+    expect(marketContextForCandidate({ ...atBoundary, side: 'SHORT', webullContext: justInside })).toEqual({
+      webullBarDirection: 'FLAT',
+      webullCloseVsIex: 'FAVORABLE_DIVERGENCE',
+      webullBarAgreement: 'AGREES',
+      benchmarkRegime: 'STRONG_HEADWIND',
+    })
+
+    // Split mismatch and intra-bar jump fail closed even when IEX minute is zero-volume or missing.
+    expect(
+      marketContextForCandidate({
+        ...base,
+        side: 'LONG',
+        iexLastVolume: 0,
+        webullContext: makeWebullContext({ open: '50.00', high: '50.10', low: '49.90', close: '50.05' }),
+      }),
+    ).toEqual(unavailableLong)
+    expect(
+      marketContextForCandidate({
+        ...base,
+        side: 'SHORT',
+        iexLastBarAtMs: WINDOW_END_MS - 120_000,
+        webullContext: makeWebullContext({ open: '200.00', high: '200.00', low: '100.00', close: '100.10' }),
+      }),
+    ).toEqual(unavailableShort)
+
+    // Out-of-session bars mislabeled as RTH (09:29 ET premarket and 16:00 ET after-hours).
+    const preEndMs = openMs
+    const postEndMs = Date.parse(xenonTestSession.session.closeAt) + 60_000
+    for (const endMs of [preEndMs, postEndMs]) {
+      const windowEndAt = new Date(endMs).toISOString()
+      const observedAt = new Date(endMs + 1_000).toISOString()
+      const mislabeled = makeWebullContext({
+        windowStartAt: new Date(endMs - 60_000).toISOString(),
+        windowEndAt,
+        session: WebullSession.Regular,
+        receivedAt: new Date(endMs + 400).toISOString().replace(/\.(\d{3})Z$/, '.$1000000Z'),
+        availableAt: new Date(endMs + 600).toISOString(),
+        availabilityLagMs: 600,
+      })
+      expect(
+        marketContextForCandidate({
+          ...base,
+          side: 'LONG',
+          windowEndAt,
+          observedAt,
+          iexLastBarAtMs: endMs - 60_000,
+          webullContext: mislabeled,
+        }),
+      ).toEqual(unavailableLong)
+    }
+
+    // Delayed collector receipt (> 10s) masked by lagging consumer clock (availableAt <= 10s, observedAt = +15s).
+    const delayedObservedAt = new Date(WINDOW_END_MS + 15_000).toISOString()
+    const delayedWebull = makeWebullContext({
+      receivedAt: new Date(WINDOW_END_MS + 10_001).toISOString().replace(/\.(\d{3})Z$/, '.$1000000Z'),
+      availableAt: new Date(WINDOW_END_MS + 9_500).toISOString(),
+      availabilityLagMs: 9_500,
+    })
+    expect(
+      marketContextForCandidate({
+        ...base,
+        side: 'LONG',
+        observedAt: delayedObservedAt,
+        webullContext: delayedWebull,
+      }),
+    ).toEqual(unavailableLong)
+  })
 })
 
 describe('compact Jev request, lint, byte overhead, and hash preservation', () => {

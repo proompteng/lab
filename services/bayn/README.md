@@ -175,6 +175,38 @@ opening equity and fees in microdollars, the feed, completed trades, minute bars
 price ranges. Use matching trade conditions for the partial minutes and bars. The tool preserves actual fill
 prices and all fees when shrinking sizes or excluding shorts. A price crossing alone cannot establish a fill.
 
+Run `bun services/bayn/tools/research/execution/rolling-markouts.ts /private/tape.json` to measure the
+price move after each rolling proposal. Keep the input and output private. The [test fixture](tools/research/execution/rolling-markouts.test.ts)
+shows the JSON shape. Use integer microdollars, whole shares and UTC timestamps with up to nine fractional digits.
+
+- Choose the decision `feed` (`iex` or `sip`), a per-proposal `capMicros` (null uses the target), `delayMs` from
+  the signal bar close to entry, `holdMs` from entry to exit and `maxAgeMs` for both price samples.
+- Set `exitRetryOffsetsMs` to `[]` for the fixed horizon alone. To study delays, specify up to five increasing
+  whole milliseconds from 1 to 60,000 measured from the **original** exit time. Include the latest book for
+  each attempt. The first adequately sized quote must have a new exchange event after the prior attempt.
+- Supply ordered `sessions` with regular `openAt`, `closeAt` and `windows`. Include one slot per rolling
+  checkpoint in order, including on early closes. Use null for no signal, `"MISSING"` for absent evidence
+  or null for the entire windows array if the session is unavailable.
+- Supply the first proposed leg from the first nonempty attempt in each window. Use its zero-based
+  `minute` from the open, `observedAt`, `symbol`, `side`, `originCloseMicros`, `targetMicros` and the
+  same symbol's `quotes`. Include withdrawals and the most recent book available at each cut. Each
+  quote carries `symbol`, `eventAt`, `ingestedAt`, `bidMicros`, `bidShares`, `askMicros` and `askShares`.
+- Set `execution` to `OBSERVED` to price both samples from quotes Bayn had received. For a historical
+  broker price comparison, use `HISTORICAL_SIP` and supply a separate `historicalSip` array on every
+  proposal. These quotes omit `ingestedAt` and must strictly precede each sample on the exchange clock.
+  Include an empty array for missing coverage. The decision limit and share count still come from the
+  original observed feed. Historical quotes cannot supply a missing decision or establish local arrival.
+
+The study sets the limit at the displayed touch seen at proposal time and checks the grace price guard.
+It requires sufficient displayed shares at both samples and a new exchange event after entry. `matchedOnly`
+includes midpoint movement, spread crossing, turnover and modeled session fees for pairs it could price.
+An exit failure stays in `counts` and `unpricedExits` with its entry price, quantity and any later price.
+`unresolvedEntryMicros` sums the entry value still missing an exit after all attempts. This measures gross
+entry value across isolated trades. It cannot identify concurrent exposure. The separate `allEntries` result
+recalculates the session fees once, including recovered exits. It is null if any window is missing, any
+entry has no exit or there were no entries. The study assumes independent proposals and cannot
+establish fills, borrow availability, Jev approval, portfolio returns or prospective profitability.
+
 Run the intraday weekly attribution report offline against the retained [intraday audit](../../docs/bayn/live-profitability-audit-runbook.md).
 Supply one audit JSON for a Monday–Sunday week (schema `bayn.weekly-attribution-report.v2`).
 

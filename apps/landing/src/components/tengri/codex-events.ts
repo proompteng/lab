@@ -557,7 +557,15 @@ export function codexApprovalDecisions(event: TengriCodexEvent): CodexApprovalDe
 }
 
 export function codexEventMatchesThread(event: TengriCodexEvent, threadId: string) {
-  if (event.kind === 'approval') return Boolean(threadId) && event.threadId === threadId
+  // A draft has no agent turn. Keep runtime notices, but never adopt a replayed turn or its tools.
+  if (!threadId && event.turnId && !codexEventIsIndependentOfThreadSnapshot(event)) return false
+  if (
+    event.kind === 'approval' ||
+    event.kind === 'tool-call' ||
+    event.kind === 'tool-output' ||
+    event.kind === 'file-diff'
+  )
+    return Boolean(threadId) && event.threadId === threadId
   return !event.threadId || event.threadId === threadId
 }
 
@@ -597,7 +605,13 @@ export function codexEventShouldRender(
 ) {
   if (isCodexDiagnosticLogWarning(event)) return false
   if (!codexEventMatchesThread(event, threadId)) return false
-  if (event.kind === 'usage' || event.method.toLowerCase() === 'deprecationnotice') return false
+  if (
+    event.kind === 'thread-state' ||
+    event.kind === 'unknown' ||
+    event.kind === 'usage' ||
+    event.method.toLowerCase() === 'deprecationnotice'
+  )
+    return false
   if (codexEventIsIndependentOfThreadSnapshot(event)) return true
   if (restoredHistorySequence > 0 && event.sequence <= restoredHistorySequence) return false
   return !event.itemId || !restoredItemIds.has(event.itemId) || event.sequence > restoredHistorySequence
