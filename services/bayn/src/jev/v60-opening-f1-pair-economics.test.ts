@@ -746,4 +746,124 @@ describe('V60 opening F1 pair invariants and safe underfill sizing', () => {
     const p2Target = Result.getOrThrow(decideJevEntry(p2Batch.evidence, { featureFlags: OBSERVED_ON_FLAGS }))
     expect(p2Target.selectedSymbols).toHaveLength(1)
   })
+
+  test('pinned directional fill NVDA with missing megacap quotes preserves originating evidence with zero fresh submissions', () => {
+    const pxMicros = 100_200_000n
+    const nvdaLong = makeHeldFromOrder(
+      {
+        symbol: 'NVDA',
+        side: 'LONG',
+        bracketMicros: { stopPriceMicros: 98_700_000n, stopLimitPriceMicros: 98_200_000n },
+      },
+      100n,
+      pxMicros,
+    )
+    const fixture = makeOpeningFixture({
+      minute: 2,
+      direction: 1,
+      shortAllowed: true,
+      halfSpreadOverrides: Object.fromEntries(megacaps.map((m) => [m, 0.02])),
+      xenonFilledSymbols: ['NVDA'],
+      heldPositions: [nvdaLong],
+    })
+    const planned = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(fixture.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: OBSERVED_ON_FLAGS,
+        eligibleF1Hedge: () => false,
+      }),
+    )
+    expect(planned.fullOriginatingOrders.map((o) => (o.action === 'ENTER' ? o.symbol : ''))).toEqual(['NVDA'])
+    expect(planned.orders).toEqual([])
+    expect(planned.featureContexts).toEqual([])
+  })
+
+  test('pinned hedge fill with all directional legs blocked by session reentry preserves originating evidence with zero fresh submissions', () => {
+    const initial = makeOpeningFixture({ direction: 1, shortAllowed: true })
+    const basePlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(initial.owned.verified, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    const hedgeOrder = basePlan.fullOriginatingOrders.find(
+      (o): o is Extract<typeof o, { readonly action: 'ENTER' }> => o.action === 'ENTER' && o.tag === 'F1_MEGA_HEDGE',
+    )!
+    const pxMicros = 100_200_000n
+    const fixture = makeOpeningFixture({
+      minute: 2,
+      direction: 1,
+      shortAllowed: true,
+      xenonFilledSymbols: [hedgeOrder.symbol],
+      heldPositions: [makeHeldFromOrder(hedgeOrder, 100n, pxMicros)],
+    })
+    const closedAt = new Date(Date.parse(fixture.snapshot.manifest.rangeEndAt) - 5_000).toISOString()
+    const blockedDirs = [...semis, ...etfs].map((symbol) => ({
+      symbol,
+      side: 'LONG' as const,
+      netPnlMicros: '-5000000',
+      closedAt,
+    }))
+    const planned = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(fixture.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: OBSERVED_ON_FLAGS,
+        sessionClosedRoundTrips: blockedDirs,
+      }),
+    )
+    expect(planned.fullOriginatingOrders.map((o) => (o.action === 'ENTER' ? o.symbol : ''))).toEqual([
+      hedgeOrder.symbol,
+    ])
+    expect(planned.orders).toEqual([])
+    expect(planned.featureContexts).toEqual([])
+  })
+
+  test('unpinned opening blocks standalone hedge when all directional legs fail session reentry and rotates reentry-blocked top megacap', () => {
+    const fixture = makeOpeningFixture({ direction: 1, shortAllowed: true })
+    const basePlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(fixture.owned.verified, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    const topHedge = basePlan.fullOriginatingOrders.find(
+      (o): o is Extract<typeof o, { readonly action: 'ENTER' }> => o.action === 'ENTER' && o.tag === 'F1_MEGA_HEDGE',
+    )!
+    const closedAt = new Date(Date.parse(fixture.snapshot.manifest.rangeEndAt) - 5_000).toISOString()
+
+    // All directional legs blocked by session reentry -> no standalone fresh hedge.
+    const noStandalone = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(fixture.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: OBSERVED_ON_FLAGS,
+        eligibleF1Hedge: () => true,
+        sessionClosedRoundTrips: [...semis, ...etfs].map((symbol) => ({
+          symbol,
+          side: 'LONG' as const,
+          netPnlMicros: '-5000000',
+          closedAt,
+        })),
+      }),
+    )
+    expect(noStandalone.fullOriginatingOrders).toEqual([])
+    expect(noStandalone.orders).toEqual([])
+
+    // Top megacap blocked by session reentry with eligibleF1Hedge provided -> rotates cleanly to another megacap.
+    const rotated = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(fixture.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: OBSERVED_ON_FLAGS,
+        eligibleF1Hedge: () => true,
+        sessionClosedRoundTrips: [
+          {
+            symbol: topHedge.symbol,
+            side: topHedge.side,
+            netPnlMicros: '-5000000',
+            closedAt,
+          },
+        ],
+      }),
+    )
+    const rotatedHedge = rotated.fullOriginatingOrders.find(
+      (o): o is Extract<typeof o, { readonly action: 'ENTER' }> => o.action === 'ENTER' && o.tag === 'F1_MEGA_HEDGE',
+    )
+    expect(rotatedHedge).toBeDefined()
+    expect(rotatedHedge!.symbol).not.toBe(topHedge.symbol)
+    expect(rotated.orders.some((o) => o.action === 'ENTER' && o.tag === 'F1_MEGA_HEDGE')).toBe(true)
+    expect(rotated.orders.some((o) => o.action === 'ENTER' && o.tag !== 'F1_MEGA_HEDGE')).toBe(true)
+  })
 })

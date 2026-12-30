@@ -1057,11 +1057,7 @@ export class XenonIntradayCorePlanner {
               ) {
                 continue
               }
-              if (
-                input.eligibleF1Hedge === undefined &&
-                input.eligibleCandidate !== undefined &&
-                !input.eligibleCandidate(meta.symbol, hedgeOrderSide)
-              ) {
+              if (input.eligibleCandidate !== undefined && !input.eligibleCandidate(meta.symbol, hedgeOrderSide)) {
                 continue
               }
             }
@@ -1100,25 +1096,40 @@ export class XenonIntradayCorePlanner {
           counter = hedge.notionalUsd
           break
         }
-        if ((input.eligibleF1Hedge !== undefined || obsQuotes !== undefined) && orders.length === 0) return orders
+        const hedgeOrder = orders[0]
+        const hasHedge = hedgeOrder !== undefined
+        const hedgePinned = hasHedge && isPinnedForSide(hedgeOrder.symbol, hedgeOrderSide)
+        const hasDirPin =
+          obsQuotes !== undefined &&
+          dirPinnedSymbols !== undefined &&
+          this.symbols.some(
+            (meta) =>
+              meta.candidateSymbol !== false &&
+              (meta.cluster === 'SEMICONDUCTORS' || meta.cluster === 'BROAD_INDEX') &&
+              dirPinnedSymbols.has(meta.symbol),
+          )
+        if (!hasHedge && (obsQuotes === undefined ? input.eligibleF1Hedge !== undefined : !hasDirPin)) {
+          return orders
+        }
 
         const sideEligible =
           obsQuotes === undefined || input.eligibleCandidate === undefined
             ? input.eligibleCandidate
             : (sym: string) => input.eligibleCandidate!(sym, dirOrderSide)
+        const dirSideEligible = obsQuotes !== undefined && !hasHedge ? () => false : sideEligible
         const rankedSemisRaw = this.rankSemis(cm, valM, atr, obsQuotes, dm, dirPinnedSymbols)
         const rankedSemis =
           obsQuotes !== undefined
             ? rankedSemisRaw.filter((cand) => !isPinnedOppositeSide(cand.sym, dirOrderSide))
             : rankedSemisRaw
-        const unfilteredSemiSlots = rankedSemis.slice(0, 2)
-        const semis = selectRankedLegs(rankedSemis, 2, sideEligible, dirPinnedSymbols)
+        const semis = selectRankedLegs(rankedSemis, 2, dirSideEligible, dirPinnedSymbols)
+        const unfilteredSemiSlots = obsQuotes !== undefined && !hasHedge ? semis : rankedSemis.slice(0, 2)
         const rankedEtfsRaw = this.rankEtfs(cm, vm, valM, dv, obsQuotes, dm, dirPinnedSymbols)
         const rankedEtfs =
           obsQuotes !== undefined
             ? rankedEtfsRaw.filter((cand) => !isPinnedOppositeSide(cand.sym, dirOrderSide))
             : rankedEtfsRaw
-        const etfs = selectRankedLegs(rankedEtfs, 1, sideEligible, dirPinnedSymbols)
+        const etfs = selectRankedLegs(rankedEtfs, 1, dirSideEligible, dirPinnedSymbols)
         const budget = this.sizing.f1NetBudgetEquityFraction * this.equityUsd + counter
         let used = 0.0
         for (let slot = 0; slot < Math.max(semis.length, unfilteredSemiSlots.length); slot++) {
@@ -1170,6 +1181,7 @@ export class XenonIntradayCorePlanner {
         }
         if (
           obsQuotes !== undefined &&
+          !hedgePinned &&
           !orders.some((order) => order.action === 'ENTER' && order.tag !== 'F1_MEGA_HEDGE')
         ) {
           return []
