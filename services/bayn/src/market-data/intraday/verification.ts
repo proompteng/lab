@@ -396,10 +396,22 @@ const validateQuery = (
   )
     return Result.fail(failure('request', 'breadth regime requires completed IEX bars without candidate policies'))
   if (
+    request.purpose === IntradaySnapshotPurpose.EntryBasis &&
+    (request.feed !== 'iex' ||
+      request.candidateSymbols === undefined ||
+      request.candidateEvidencePolicy === undefined ||
+      request.benchmarkEvidencePolicy !== undefined ||
+      request.benchmarkSymbols !== undefined ||
+      epoch(request.rangeEndAt) - epoch(request.rangeStartAt) !== minuteMs)
+  )
+    return Result.fail(
+      failure('request', 'entry basis requires one completed IEX minute with candidate evidence policy'),
+    )
+  if (
     request.candidateEvidencePolicy !== undefined &&
     (!Object.values(IntradayCandidateEvidencePolicy).includes(request.candidateEvidencePolicy) ||
       request.candidateSymbols === undefined ||
-      request.purpose !== undefined)
+      (request.purpose !== undefined && request.purpose !== IntradaySnapshotPurpose.EntryBasis))
   ) {
     return Result.fail(failure('request', 'candidate evidence policy requires an independent decision query'))
   }
@@ -431,7 +443,7 @@ const validateQuery = (
   if (request.candidateSymbols !== undefined) {
     const canonicalCandidates = [...new Set(request.candidateSymbols)].sort()
     if (
-      request.purpose !== undefined ||
+      (request.purpose !== undefined && request.purpose !== IntradaySnapshotPurpose.EntryBasis) ||
       request.symbols === undefined ||
       canonicalCandidates.length === 0 ||
       canonicalCandidates.length !== request.candidateSymbols.length ||

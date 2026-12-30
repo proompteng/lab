@@ -17,6 +17,7 @@ export type IntradayDelayClass =
   | 'real_time_crypto'
 export enum IntradaySnapshotPurpose {
   EntryPricing = 'ENTRY_PRICING',
+  EntryBasis = 'ENTRY_BASIS',
   Liquidation = 'LIQUIDATION',
   PositionCheckpoint = 'POSITION_CHECKPOINT',
   ProtectionExcursion = 'PROTECTION_EXCURSION',

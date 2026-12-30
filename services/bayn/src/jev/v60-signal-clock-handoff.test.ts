@@ -43,7 +43,13 @@ import { JevInferenceWorkStore } from './inference-work'
 import { ownJevObservation, restoreJevObservation } from './observation'
 import { jevSignalWindowEndMs } from './observation-query'
 import { candidateJevProtocolV60Document } from './protocol'
-import { compileJevEntry, evaluateJevObservationFromSnapshot, JevAwaitingEvidence, jevPricingQuery } from './runtime'
+import {
+  compileJevEntry,
+  evaluateJevObservationFromSnapshot,
+  JevAwaitingEvidence,
+  jevObservedP2BasisQuery,
+  jevPricingQuery,
+} from './runtime'
 import {
   buildAndDecodeExecutionDoc,
   buildBatchResultForFixture,
@@ -139,6 +145,60 @@ const makeCustomSnapshot = (
           return [print(1, -2_000), print(2, 100)]
         })
   return streamingFixtureFromRaw({ bars: [], quotes, trades }, pricingQuery).snapshot
+}
+
+const makeCustomBasisSnapshot = (
+  fixture: ReturnType<typeof makeScaleFixture>,
+  input: {
+    readonly targetSymbol: string
+    readonly pricingAt: string
+    readonly bidPrice: number
+    readonly askPrice: number
+    readonly tradePrice?: number
+    readonly bidSize?: number
+    readonly askSize?: number
+  },
+) => {
+  const basisQuery = Result.getOrThrow(
+    jevObservedP2BasisQuery(fixture.draft, fixture.protocol, fixture.calendar, input.pricingAt),
+  )
+  const endMs = Date.parse(basisQuery.rangeEndAt)
+  const basisSymbols = basisQuery.symbols ?? basisQuery.universe
+  const quotes = basisSymbols.map((symbol) => {
+    const quote = fixture.snapshot.latestQuotes[symbol]!
+    const eventAt = new Date(endMs).toISOString()
+    if (symbol === input.targetSymbol) {
+      return {
+        ...quote,
+        eventAt,
+        ingestedAt: eventAt,
+        bidPrice: input.bidPrice,
+        askPrice: input.askPrice,
+        bidSize: input.bidSize ?? 5_000,
+        askSize: input.askSize ?? 5_000,
+      }
+    }
+    return {
+      ...quote,
+      eventAt,
+      ingestedAt: eventAt,
+    }
+  })
+  let tradeOffset = 1
+  const trades = basisSymbols.flatMap((symbol) => {
+    const trade = fixture.snapshot.trades.find((entry) => entry.symbol === symbol)!
+    const quote = fixture.snapshot.latestQuotes[symbol]!
+    const px =
+      symbol === input.targetSymbol
+        ? (input.tradePrice ?? (input.bidPrice + input.askPrice) / 2)
+        : (trade.price ?? (quote.bidPrice + quote.askPrice) / 2)
+    const print = (relativeMs: number) => {
+      const eventAt = new Date(endMs + relativeMs).toISOString()
+      return { ...trade, sourceOffset: String(tradeOffset++), eventAt, ingestedAt: eventAt, price: px }
+    }
+    return [print(-2_000), print(100)]
+  })
+  return streamingFixtureFromRaw({ bars: [], quotes, trades }, basisQuery).snapshot
 }
 
 const makeRebuildFixture = async (
@@ -809,6 +869,11 @@ describe('V60 signal-clock execution handoff', () => {
                   yield* TestClock.setTime(rolloverMs)
                 }
                 const nowMs = yield* Clock.currentTimeMillis
+                if (query.purpose === IntradaySnapshotPurpose.EntryBasis) {
+                  return m62.makeBasisSnapshot(query.observedAt, {
+                    quoteFor: () => ({ eventAt: query.observedAt, ingestedAt: query.observedAt }),
+                  })
+                }
                 return m62.makePricingSnapshot(query.symbols ?? query.universe, utcInstantFromEpochMillis(nowMs))
               }),
             verifyReference: () => Effect.die('unused'),
@@ -1032,7 +1097,17 @@ describe('V60 signal-clock execution handoff', () => {
         askPrice: 100.32,
         tradePrice: 100.31,
       })
-      const chased = compileJevEntry(target, fixture.snapshot, chasedPricing, { featureFlags: OBSERVED_ON_FLAGS })
+      const chasedBasis = makeCustomBasisSnapshot(fixture, {
+        targetSymbol,
+        pricingAt: target.decidedAt,
+        bidPrice: 100.3,
+        askPrice: 100.32,
+        tradePrice: 100.31,
+      })
+      const chased = compileJevEntry(target, fixture.snapshot, chasedPricing, {
+        featureFlags: OBSERVED_ON_FLAGS,
+        basisSnapshot: chasedBasis,
+      })
       expect(Result.isFailure(chased)).toBe(true)
       if (Result.isFailure(chased)) {
         expect(chased.failure).toBeInstanceOf(JevAwaitingEvidence)
@@ -1098,7 +1173,17 @@ describe('V60 signal-clock execution handoff', () => {
         askPrice: wide ? Number((pricingPx + 0.4).toFixed(2)) : Number((pricingPx + 0.01).toFixed(2)),
         tradePrice: pricingPx,
       })
-      const result = compileJevEntry(target, fixture.snapshot, pricing, { featureFlags: OBSERVED_ON_FLAGS })
+      const basisSnapshot = makeCustomBasisSnapshot(fixture, {
+        targetSymbol,
+        pricingAt: target.decidedAt,
+        bidPrice: wide ? Number((pricingPx - 0.4).toFixed(2)) : Number((pricingPx - 0.01).toFixed(2)),
+        askPrice: wide ? Number((pricingPx + 0.4).toFixed(2)) : Number((pricingPx + 0.01).toFixed(2)),
+        tradePrice: pricingPx,
+      })
+      const result = compileJevEntry(target, fixture.snapshot, pricing, {
+        featureFlags: OBSERVED_ON_FLAGS,
+        basisSnapshot,
+      })
       expect(Result.isFailure(result)).toBe(true)
       if (Result.isFailure(result)) {
         expect(result.failure).toBeInstanceOf(JevAwaitingEvidence)
@@ -1186,8 +1271,18 @@ describe('V60 signal-clock execution handoff', () => {
           askPrice: short ? 99.77 : 100.25,
           tradePrice: short ? 99.76 : 100.24,
         })
+        const exact25Basis = makeCustomBasisSnapshot(fixture, {
+          targetSymbol,
+          pricingAt: target.decidedAt,
+          bidPrice: short ? 99.75 : 100.23,
+          askPrice: short ? 99.77 : 100.25,
+          tradePrice: short ? 99.76 : 100.24,
+        })
         const ok = Result.getOrThrow(
-          compileJevEntry(target, fixture.snapshot, exact25, { featureFlags: OBSERVED_ON_FLAGS }),
+          compileJevEntry(target, fixture.snapshot, exact25, {
+            featureFlags: OBSERVED_ON_FLAGS,
+            basisSnapshot: exact25Basis,
+          }),
         )
         const doc = await buildAndDecodeExecutionDoc(fixture, ok)
         expect(doc.dispatchable).toBe(true)
@@ -1200,7 +1295,17 @@ describe('V60 signal-clock execution handoff', () => {
           askPrice: short ? 99.76 : 100.26,
           tradePrice: short ? 99.75 : 100.25,
         })
-        const rejected = compileJevEntry(target, fixture.snapshot, over25, { featureFlags: OBSERVED_ON_FLAGS })
+        const over25Basis = makeCustomBasisSnapshot(fixture, {
+          targetSymbol,
+          pricingAt: target.decidedAt,
+          bidPrice: short ? 99.74 : 100.24,
+          askPrice: short ? 99.76 : 100.26,
+          tradePrice: short ? 99.75 : 100.25,
+        })
+        const rejected = compileJevEntry(target, fixture.snapshot, over25, {
+          featureFlags: OBSERVED_ON_FLAGS,
+          basisSnapshot: over25Basis,
+        })
         expect(Result.isFailure(rejected)).toBe(true)
         if (Result.isFailure(rejected)) {
           expect(rejected.failure).toBeInstanceOf(JevAwaitingEvidence)
@@ -1218,6 +1323,7 @@ describe('V60 signal-clock execution handoff', () => {
         }
         const missingBar = compileJevEntry(target, missingOriginBarSnapshot, exact25, {
           featureFlags: OBSERVED_ON_FLAGS,
+          basisSnapshot: exact25Basis,
         })
         expect(Result.isFailure(missingBar)).toBe(true)
         if (Result.isFailure(missingBar)) {
@@ -1249,9 +1355,19 @@ describe('V60 signal-clock execution handoff', () => {
         askPrice: 100.13,
         tradePrice: 100.12,
       })
+      const pullbackBasis = makeCustomBasisSnapshot(grace.fixture, {
+        targetSymbol: grace.targetSymbol,
+        pricingAt: grace.target.decidedAt,
+        bidPrice: 100.11,
+        askPrice: 100.13,
+        tradePrice: 100.12,
+      })
       expect(
         Result.isSuccess(
-          compileJevEntry(grace.target, grace.fixture.snapshot, pullbackPricing, { featureFlags: OBSERVED_ON_FLAGS }),
+          compileJevEntry(grace.target, grace.fixture.snapshot, pullbackPricing, {
+            featureFlags: OBSERVED_ON_FLAGS,
+            basisSnapshot: pullbackBasis,
+          }),
         ),
       ).toBe(true)
 
@@ -1270,10 +1386,18 @@ describe('V60 signal-clock execution handoff', () => {
         askPrice: 100.29,
         tradePrice: 100.28,
       })
+      const smallChaseBasis = makeCustomBasisSnapshot(origin.fixture, {
+        targetSymbol: origin.targetSymbol,
+        pricingAt: origin.target.decidedAt,
+        bidPrice: 100.27,
+        askPrice: 100.29,
+        tradePrice: 100.28,
+      })
       expect(
         Result.isSuccess(
           compileJevEntry(origin.target, origin.fixture.snapshot, smallChasePricing, {
             featureFlags: OBSERVED_ON_FLAGS,
+            basisSnapshot: smallChaseBasis,
           }),
         ),
       ).toBe(true)

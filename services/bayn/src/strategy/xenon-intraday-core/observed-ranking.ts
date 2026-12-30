@@ -1,3 +1,6 @@
+import { Result } from 'effect'
+
+import { scaledNumber } from '../execution-model/fixed-point'
 import type { XenonIntradayCorePolicy } from './policy'
 import type { XenonCluster, XenonOrderSide, XenonSymbolMeta } from './signals'
 
@@ -48,11 +51,13 @@ interface ObservedLeg {
 }
 
 interface ObservedOpportunity extends ObservedLeg {
+  readonly prevPx: number
   readonly retBps: number
   readonly atrBps: number
   readonly dvolUsd: number
   readonly windowDollarVolumeUsd: number
   readonly pathEfficiency: number
+  readonly quote: Pick<XenonObservedQuote, 'bidPrice' | 'askPrice' | 'spreadBps'>
   readonly spreadBps: number
   readonly sideTobUsd: number
 }
@@ -136,7 +141,7 @@ export const isValidPositiveQuote = (quote: XenonObservedQuote | null | undefine
   const expectedMid = 0.5 * (quote.bidPrice + quote.askPrice)
   if (!Number.isFinite(expectedMid) || expectedMid <= 0) return false
   if (Math.abs(quote.midPrice - expectedMid) > 1e-6 * expectedMid) return false
-  const expectedSpreadBps = ((quote.askPrice - quote.bidPrice) / expectedMid) * 1e4
+  const expectedSpreadBps = exactSpreadBps(quote.bidPrice, quote.askPrice)
   if (!Number.isFinite(expectedSpreadBps) || Math.abs(quote.spreadBps - expectedSpreadBps) > 1e-4) return false
   return true
 }
@@ -178,7 +183,129 @@ const emptySelection = (
   netSignalBpsBySymbol: new Map(),
 })
 
-const relativeBps = (price: number, reference: number) => (price * 10_000) / reference - 10_000
+const OBSERVED_PRICE_SCALE = 1_000_000_000
+const OBSERVED_PRICE_SCALE_BIG = 1_000_000_000n
+const OBSERVED_PRICE_SCALE_SQ_BIG = OBSERVED_PRICE_SCALE_BIG * OBSERVED_PRICE_SCALE_BIG
+
+const scalePositive = (value: number): bigint | null => {
+  if (!Number.isFinite(value) || value <= 0) return null
+  const scaled = scaledNumber(value, 'observed price', OBSERVED_PRICE_SCALE)
+  return Result.isSuccess(scaled) && scaled.success > 0n ? scaled.success : null
+}
+
+const relativeBps = (price: number, reference: number): number => {
+  const p = scalePositive(price)
+  const r = scalePositive(reference)
+  if (p !== null && r !== null) return (Number(p - r) * 10_000) / Number(r)
+  return (price * 10_000) / reference - 10_000
+}
+
+export const exactSpreadBps = (bidPrice: number, askPrice: number): number => {
+  const bid = scalePositive(bidPrice)
+  const ask = scalePositive(askPrice)
+  if (bid !== null && ask !== null) {
+    const sum = bid + ask
+    if (sum > 0n) return (Number(ask - bid) * 20_000) / Number(sum)
+  }
+  const mid = 0.5 * (bidPrice + askPrice)
+  return ((askPrice - bidPrice) / mid) * 10_000
+}
+
+const exactQuoteMidDriftBps = (bidPrice: number, askPrice: number, refClose: number): number => {
+  const bid = scalePositive(bidPrice)
+  const ask = scalePositive(askPrice)
+  const ref = scalePositive(refClose)
+  if (bid !== null && ask !== null && ref !== null) {
+    const denom = 2n * ref
+    return (Number(bid + ask - denom) * 10_000) / Number(denom)
+  }
+  return relativeBps(0.5 * (bidPrice + askPrice), refClose)
+}
+
+const exceedsObservedAbsDrift = (
+  quote: Pick<XenonObservedQuote, 'bidPrice' | 'askPrice' | 'midPrice'>,
+  refClose: number,
+  maxBps: number,
+): boolean => {
+  const bid = scalePositive(quote.bidPrice)
+  const ask = scalePositive(quote.askPrice)
+  const ref = scalePositive(refClose)
+  if (bid !== null && ask !== null && ref !== null) {
+    const diff = bid + ask - 2n * ref
+    const absDiff = diff < 0n ? -diff : diff
+    return absDiff * 10_000n > 2n * ref * BigInt(maxBps)
+  }
+  const driftBps = relativeBps(quote.midPrice, refClose)
+  return !Number.isFinite(driftBps) || Math.abs(driftBps) > maxBps
+}
+
+const exceedsObservedAdverseDrift = (
+  quote: Pick<XenonObservedQuote, 'bidPrice' | 'askPrice' | 'midPrice'>,
+  refClose: number,
+  sideSign: 1 | -1,
+  maxBps: number,
+): boolean => {
+  const bid = scalePositive(quote.bidPrice)
+  const ask = scalePositive(quote.askPrice)
+  const ref = scalePositive(refClose)
+  if (bid !== null && ask !== null && ref !== null) {
+    const signedDiff = BigInt(sideSign) * (bid + ask - 2n * ref)
+    return signedDiff * 10_000n < -2n * ref * BigInt(maxBps)
+  }
+  const driftBps = relativeBps(quote.midPrice, refClose)
+  return !Number.isFinite(driftBps) || sideSign * driftBps < -maxBps
+}
+
+const exactNetSignalRational = (
+  sideSign: 1 | -1,
+  startClose: number,
+  endClose: number,
+  bidPrice: number,
+  askPrice: number,
+): { readonly num: bigint; readonly den: bigint } | null => {
+  const start = scalePositive(startClose)
+  const end = scalePositive(endClose)
+  const bid = scalePositive(bidPrice)
+  const ask = scalePositive(askPrice)
+  if (start === null || end === null || bid === null || ask === null) return null
+  const sum = bid + ask
+  const den = start * sum
+  const num = BigInt(sideSign) * 10_000n * (end - start) * sum - 40_000n * (ask - bid) * start
+  return { num, den }
+}
+
+const meetsObservedNetSignalFloor = (
+  sideSign: 1 | -1,
+  startClose: number,
+  endClose: number,
+  quote: Pick<XenonObservedQuote, 'bidPrice' | 'askPrice' | 'spreadBps'>,
+  minNetBps: number,
+): boolean => {
+  const rat = exactNetSignalRational(sideSign, startClose, endClose, quote.bidPrice, quote.askPrice)
+  if (rat !== null) return rat.num >= BigInt(minNetBps) * rat.den
+  const net = sideSign * relativeBps(endClose, startClose) - 2 * quote.spreadBps
+  return Number.isFinite(net) && net >= minNetBps
+}
+
+const meetsObservedVolNormNetFloor = (
+  sideSign: 1 | -1,
+  startClose: number,
+  endClose: number,
+  quote: Pick<XenonObservedQuote, 'bidPrice' | 'askPrice' | 'spreadBps'>,
+  atrBps: number,
+  minVolNorm: number,
+): boolean => {
+  const volBps = Math.max(atrBps, 50)
+  const rat = exactNetSignalRational(sideSign, startClose, endClose, quote.bidPrice, quote.askPrice)
+  const volS = scalePositive(volBps)
+  const minS = scalePositive(minVolNorm)
+  if (rat !== null && volS !== null && minS !== null) {
+    return rat.num * OBSERVED_PRICE_SCALE_SQ_BIG >= minS * volS * rat.den
+  }
+  const net = sideSign * relativeBps(endClose, startClose) - 2 * quote.spreadBps
+  const volNorm = net / volBps
+  return Number.isFinite(volNorm) && volNorm >= minVolNorm
+}
 
 export const computeObservedAtr10Bps = (ranges: readonly number[], lookback: number): number | undefined => {
   if (!Number.isInteger(lookback) || lookback <= 0 || ranges.length < lookback) return undefined
@@ -216,33 +343,27 @@ export const observedP2ContinuationRejection = (input: {
     return `Xenon target ${symbol} lacks a valid observed quote during grace`
   }
   // Cross-multiply before subtracting nearly equal prices: 23.97 / 24.03 is exactly 25bp.
-  if (
-    quote.askPrice * (20_000 - config.maxObservedSpreadBps) >
-    quote.bidPrice * (20_000 + config.maxObservedSpreadBps)
-  ) {
+  if (exceedsObservedSpreadCap(quote)) {
     return `Xenon target ${symbol} exceeds the ${config.maxObservedSpreadBps}bp observed spread limit during grace`
   }
-  const sideSign = side === 'SHORT' ? -1 : 1
+  const sideSign: 1 | -1 = side === 'SHORT' ? -1 : 1
   const sideTobUsd = sideSign > 0 ? quote.askNotionalUsd : quote.bidNotionalUsd
   if (sideTobUsd < config.minObservedSideTobUsd) {
     return `Xenon target ${symbol} lacks required execution-side liquidity during grace`
   }
-  const driftBps = relativeBps(quote.midPrice, endClose)
-  if (!Number.isFinite(driftBps) || Math.abs(driftBps) > config.maxQuoteToBarDriftBps) {
+  if (exceedsObservedAbsDrift(quote, endClose, config.maxQuoteToBarDriftBps)) {
     return `Xenon target ${symbol} quote-to-bar drift exceeds ${config.maxQuoteToBarDriftBps}bp during grace`
   }
-  if (sideSign * driftBps < -config.maxAdverseQuoteDriftBps) {
+  if (exceedsObservedAdverseDrift(quote, endClose, sideSign, config.maxAdverseQuoteDriftBps)) {
     return `Xenon target ${symbol} adverse quote drift exceeds ${config.maxAdverseQuoteDriftBps}bp during grace`
   }
   if (atrBps === undefined || !Number.isFinite(atrBps) || atrBps <= 0) {
     return `Xenon target ${symbol} lacks valid volatility evidence during grace`
   }
-  const netRetBps = sideSign * retBps - 2 * quote.spreadBps
-  if (!Number.isFinite(netRetBps) || netRetBps < config.minNetSignalBps) {
+  if (!meetsObservedNetSignalFloor(sideSign, startClose, endClose, quote, config.minNetSignalBps)) {
     return `Xenon target ${symbol} no longer confirms the ${config.minNetSignalBps}bp net rolling signal during grace`
   }
-  const volNormNetSignal = netRetBps / Math.max(atrBps, 50)
-  if (!Number.isFinite(volNormNetSignal) || volNormNetSignal < config.minVolNormNetSignal) {
+  if (!meetsObservedVolNormNetFloor(sideSign, startClose, endClose, quote, atrBps, config.minVolNormNetSignal)) {
     return `Xenon target ${symbol} net signal falls below volatility floor during grace`
   }
   if (!isValidObservedWindowStats(windowStats)) {
@@ -326,18 +447,21 @@ export const selectObservedP2Candidates = (input: {
 
     const quote = observed.quotes[si]
     if (quote !== null && !isValidPositiveQuote(quote)) continue
-    const driftBps = quote === null ? null : relativeBps(quote.midPrice, px)
-    if (driftBps !== null && (!Number.isFinite(driftBps) || Math.abs(driftBps) > config.maxQuoteToBarDriftBps)) continue
+    if (quote !== null && exceedsObservedAbsDrift(quote, px, config.maxQuoteToBarDriftBps)) continue
 
     // Breadth is market evidence. Losing borrow or entering cooldown must not move the median.
     validReturns.push(retBps)
-    if (quote === null || driftBps === null) continue
+    if (quote === null) continue
     if (exceedsObservedSpreadCap(quote)) continue
     const atrBps = atr[si]
     if (atrBps === undefined || !Number.isFinite(atrBps) || atrBps <= 0) continue
 
     const direction = Math.sign(retBps)
-    if (direction * driftBps < -config.maxAdverseQuoteDriftBps) continue
+    if (
+      (direction === 1 || direction === -1) &&
+      exceedsObservedAdverseDrift(quote, px, direction, config.maxAdverseQuoteDriftBps)
+    )
+      continue
     const reversalLimit = Math.max(config.maxRecentReversalAbsBps, config.maxRecentReversalFraction * Math.abs(retBps))
     if (stats.retRecentBps !== null && direction * stats.retRecentBps < -reversalLimit) continue
     if (stats.windowVwap !== null && direction * relativeBps(px, stats.windowVwap) < -config.maxAdverseVwapOffsetBps)
@@ -352,11 +476,13 @@ export const selectObservedP2Candidates = (input: {
     const dv = dvol[si]
     const opportunity = {
       ...leg,
+      prevPx,
       retBps,
       atrBps,
       dvolUsd: dv !== undefined && Number.isFinite(dv) && dv > 0 ? dv : 0,
       windowDollarVolumeUsd: stats.windowDollarVolumeUsd,
       pathEfficiency: stats.pathEfficiency,
+      quote,
       spreadBps: quote.spreadBps,
       sideTobUsd: long ? quote.askNotionalUsd : quote.bidNotionalUsd,
     }
@@ -392,10 +518,22 @@ export const selectObservedP2Candidates = (input: {
 
   const pinnedClusters = new Set(corePool.map((leg) => leg.cluster))
   const logDenom = Math.log1p(config.liqRefMultiple)
-  for (const { si, sym, cluster, px, retBps, atrBps, pathEfficiency, spreadBps, sideTobUsd } of opportunities) {
+  for (const {
+    si,
+    sym,
+    cluster,
+    px,
+    prevPx,
+    retBps,
+    atrBps,
+    pathEfficiency,
+    quote,
+    spreadBps,
+    sideTobUsd,
+  } of opportunities) {
+    if (!meetsObservedNetSignalFloor(side, prevPx, px, quote, config.minNetSignalBps)) continue
+    if (!meetsObservedVolNormNetFloor(side, prevPx, px, quote, atrBps, config.minVolNormNetSignal)) continue
     const { netRet30Bps, volBps, volNormNetSignal } = computeObservedP2NetSignal(side, retBps, spreadBps, atrBps)
-    if (netRet30Bps < config.minNetSignalBps) continue
-    if (volNormNetSignal < config.minVolNormNetSignal) continue
 
     const etf = cluster === 'BROAD_INDEX'
     const relativeStrength = etf ? 0 : side * (retBps - universeMedianRetBps)
@@ -430,9 +568,20 @@ export const selectObservedP2Candidates = (input: {
 }
 
 // Cross-multiply before subtracting nearly equal prices: 23.97 / 24.03 is exactly 25bp.
-export const exceedsObservedSpreadCap = (quote: Pick<XenonObservedQuote, 'bidPrice' | 'askPrice'>): boolean =>
-  quote.askPrice * (20_000 - OBSERVED_P2_RANKING_CONFIG.maxObservedSpreadBps) >
-  quote.bidPrice * (20_000 + OBSERVED_P2_RANKING_CONFIG.maxObservedSpreadBps)
+export const exceedsObservedSpreadCap = (quote: Pick<XenonObservedQuote, 'bidPrice' | 'askPrice'>): boolean => {
+  const bid = scalePositive(quote.bidPrice)
+  const ask = scalePositive(quote.askPrice)
+  if (bid !== null && ask !== null) {
+    return (
+      ask * BigInt(20_000 - OBSERVED_P2_RANKING_CONFIG.maxObservedSpreadBps) >
+      bid * BigInt(20_000 + OBSERVED_P2_RANKING_CONFIG.maxObservedSpreadBps)
+    )
+  }
+  return (
+    quote.askPrice * (20_000 - OBSERVED_P2_RANKING_CONFIG.maxObservedSpreadBps) >
+    quote.bidPrice * (20_000 + OBSERVED_P2_RANKING_CONFIG.maxObservedSpreadBps)
+  )
+}
 
 const computeObservedP2NetSignal = (sideSign: 1 | -1, retBps: number, spreadBps: number, atrBps: number) => {
   const netRet30Bps = sideSign * retBps - 2 * spreadBps
@@ -523,15 +672,15 @@ export const evaluateObservedP2LegEconomics = (input: {
       reason: `Xenon target ${symbol} lacks required execution-side liquidity`,
     }
   }
-  const driftBps = relativeBps(quote.midPrice, endClose)
-  if (!Number.isFinite(driftBps) || Math.abs(driftBps) > config.maxQuoteToBarDriftBps) {
+  const driftBps = exactQuoteMidDriftBps(quote.bidPrice, quote.askPrice, endClose)
+  if (exceedsObservedAbsDrift(quote, endClose, config.maxQuoteToBarDriftBps)) {
     return {
       admitted: false,
       kind: 'QUOTE_TO_BAR_DRIFT',
       reason: `Xenon target ${symbol} quote-to-bar drift exceeds ${config.maxQuoteToBarDriftBps}bp`,
     }
   }
-  if (sideSign * driftBps < -config.maxAdverseQuoteDriftBps) {
+  if (exceedsObservedAdverseDrift(quote, endClose, sideSign, config.maxAdverseQuoteDriftBps)) {
     return {
       admitted: false,
       kind: 'ADVERSE_QUOTE_DRIFT',
@@ -546,14 +695,14 @@ export const evaluateObservedP2LegEconomics = (input: {
     }
   }
   const { netRet30Bps, volNormNetSignal } = computeObservedP2NetSignal(sideSign, retBps, quote.spreadBps, atrBps)
-  if (!Number.isFinite(netRet30Bps) || netRet30Bps < config.minNetSignalBps) {
+  if (!meetsObservedNetSignalFloor(sideSign, startClose, endClose, quote, config.minNetSignalBps)) {
     return {
       admitted: false,
       kind: 'NET_RETURN_BELOW_MIN',
       reason: `Xenon target ${symbol} no longer confirms the ${config.minNetSignalBps}bp net rolling signal`,
     }
   }
-  if (!Number.isFinite(volNormNetSignal) || volNormNetSignal < config.minVolNormNetSignal) {
+  if (!meetsObservedVolNormNetFloor(sideSign, startClose, endClose, quote, atrBps, config.minVolNormNetSignal)) {
     return {
       admitted: false,
       kind: 'VOL_NORM_NET_BELOW_MIN',

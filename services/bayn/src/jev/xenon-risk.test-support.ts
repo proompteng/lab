@@ -31,7 +31,7 @@ import { makeJevObservation, ownJevObservation } from './observation'
 import { decodeJevPortfolio, JevPurpose } from './portfolio'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
-import { compileJevEntry, jevPricingQuery } from './runtime'
+import { compileJevEntry, jevObservedP2BasisQuery, jevPricingQuery } from './runtime'
 import type { SessionStoppedSide } from './session-stop-cooldown'
 import { prepareJevTradingSignalBatch, type JevTradingSignalOptions } from './trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
@@ -351,6 +351,56 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
     })
     return streamingFixtureFromRaw({ bars: [], quotes, trades }, pricingQuery).snapshot
   }
+  const makeBasisSnapshot = (
+    pricingAt: string,
+    overrides?: {
+      readonly quoteFor?: (
+        symbol: string,
+        base: (typeof snapshot.latestQuotes)[string],
+      ) => Partial<
+        Pick<
+          (typeof snapshot.latestQuotes)[string],
+          'bidPrice' | 'askPrice' | 'bidSize' | 'askSize' | 'eventAt' | 'ingestedAt'
+        >
+      >
+      readonly tradePriceFor?: (symbol: string) => number
+    },
+  ) => {
+    const basisQuery = Result.getOrThrow(jevObservedP2BasisQuery(draft, protocol, calendar, pricingAt))
+    const endMs = Date.parse(basisQuery.rangeEndAt)
+    const pxDefault =
+      flatWithDrift !== undefined
+        ? Number((100.0 + (flatWithDrift === 'up' ? 1 : -1) * 29 * 0.01).toFixed(2))
+        : quotePriceUsd
+    const basisSymbols = basisQuery.symbols ?? basisQuery.universe
+    let tradeOffset = 1
+    const quotes = basisSymbols.map((symbol) => {
+      const base = snapshot.latestQuotes[symbol]!
+      const defaultEventAt = new Date(endMs).toISOString()
+      const ov = overrides?.quoteFor?.(symbol, base)
+      const eventAt = ov?.eventAt ?? defaultEventAt
+      const ingestedAt = ov?.ingestedAt ?? eventAt
+      return {
+        ...base,
+        eventAt,
+        ingestedAt,
+        bidPrice: ov?.bidPrice ?? Number((pxDefault - 0.02).toFixed(2)),
+        askPrice: ov?.askPrice ?? Number((pxDefault + 0.02).toFixed(2)),
+        bidSize: ov?.bidSize ?? 5_000,
+        askSize: ov?.askSize ?? 5_000,
+      }
+    })
+    const trades = basisSymbols.flatMap((symbol) => {
+      const trade = snapshot.trades.find((entry) => entry.symbol === symbol)!
+      const px = overrides?.tradePriceFor?.(symbol) ?? pxDefault
+      const print = (relativeMs: number) => {
+        const eventAt = new Date(endMs + relativeMs).toISOString()
+        return { ...trade, sourceOffset: String(tradeOffset++), eventAt, ingestedAt: eventAt, price: px }
+      }
+      return [print(-2_000), print(100)]
+    })
+    return streamingFixtureFromRaw({ bars: [], quotes, trades }, basisQuery).snapshot
+  }
   const observation = Result.getOrThrow(
     makeJevObservation({
       cycleId: draft.identity.cycleId,
@@ -369,6 +419,7 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
   return {
     snapshot,
     makePricingSnapshot,
+    makeBasisSnapshot,
     observation,
     owned,
     portfolio,

@@ -100,7 +100,10 @@ const makeSpreadQuote = (input: {
   const defaultSpread = input.defaultSpreadBps ?? 2
   return (quote: RawFixtureQuote, defaultClose: number): RawFixtureQuote => {
     const mid = input.midOverrideBySymbol?.[quote.symbol] ?? defaultClose
-    const spreadBps = input.spreadBpsBySymbol?.[quote.symbol] ?? defaultSpread
+    // Make QQQ unambiguously tighter than non-selected ETF peers so benchmark selection does not
+    // depend on IEEE-754 rounding noise in spreadBps ties.
+    const defaultForSymbol = quote.symbol === 'IWM' || quote.symbol === 'SMH' ? defaultSpread + 1 : defaultSpread
+    const spreadBps = input.spreadBpsBySymbol?.[quote.symbol] ?? defaultForSymbol
     const half = (mid * spreadBps) / 20_000
     return {
       ...quote,
@@ -192,11 +195,15 @@ const buildPricingSnapshot = (
 ) => {
   const half = (price * spreadBps) / 20_000
   const baseQuote = fixture.snapshot.latestQuotes[symbol]!
+  const updatedQuote = { ...baseQuote, bidPrice: price - half, askPrice: price + half, bidSize: 800, askSize: 800 }
   return {
     ...fixture.snapshot,
+    quotes: fixture.snapshot.quotes.map((quote) =>
+      quote.symbol === symbol && quote.sourceOffset === baseQuote.sourceOffset ? updatedQuote : quote,
+    ),
     latestQuotes: {
       ...fixture.snapshot.latestQuotes,
-      [symbol]: { ...baseQuote, bidPrice: price - half, askPrice: price + half, bidSize: 800, askSize: 800 },
+      [symbol]: updatedQuote,
     },
     trades: fixture.snapshot.trades.map((trade) => (trade.symbol === symbol ? { ...trade, price } : trade)),
   }
@@ -593,7 +600,9 @@ describe('V60 observed P2 rolling grace economics', () => {
         const cold = JSON.parse(JSON.stringify(target))
         expect(Result.isSuccess(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(cold))).toBe(true)
         const pricing = buildPricingSnapshot(fixture, 'QQQ', closeAt('QQQ', origin), 2)
-        const compiled = Result.getOrThrow(compileJevEntry(target, fixture.snapshot, pricing, { featureFlags }))
+        const compiled = Result.getOrThrow(
+          compileJevEntry(target, fixture.snapshot, pricing, { featureFlags, basisSnapshot: pricing }),
+        )
         expect(compiled.decision.selectedSymbols).toEqual(['QQQ'])
         expect(quantityScale > 0n).toBe(true)
       },

@@ -13,9 +13,8 @@ import { isUtcSourceTimestamp } from '../schemas'
 import { scaledNumber } from '../strategy/execution-model/fixed-point'
 import {
   computeObservedAtr10Bps,
-  evaluateObservedP2LegEconomics,
+  exactSpreadBps,
   observedP2ContinuationRejection,
-  type ObservedP2LegEconomicsRejectionKind,
 } from '../strategy/xenon-intraday-core/observed-ranking'
 import {
   defaultXenonFrozenRankingInputs,
@@ -62,9 +61,12 @@ const symbols = v52CandidateSymbols.map((symbol) => {
   return { symbol, baseHalfSpreadBps, tobUsd, cluster: portfolioRiskClusterForSymbol(symbol) ?? 'OTHER' } as const
 })
 
-type Bar = Pick<IntradayBar, 'symbol' | 'eventAt' | 'open' | 'close' | 'volume' | 'final'> &
+export const xenonCandidateSymbols = symbols
+
+export type XenonBar = Pick<IntradayBar, 'symbol' | 'eventAt' | 'open' | 'close' | 'volume' | 'final'> &
   Partial<Pick<IntradayBar, 'high' | 'low' | 'vwap' | 'ingestedAt' | 'marketSession'>>
-type ObservedSnapshotQuote = Pick<IntradayQuote, 'bidPrice' | 'bidSize' | 'askPrice' | 'askSize' | 'eventAt'> &
+type Bar = XenonBar
+export type ObservedSnapshotQuote = Pick<IntradayQuote, 'bidPrice' | 'bidSize' | 'askPrice' | 'askSize' | 'eventAt'> &
   Partial<Pick<IntradayQuote, 'symbol' | 'ingestedAt'>>
 
 interface XenonObservation {
@@ -222,13 +224,13 @@ const rawSignalValueForOrder = (
 
 const symbolIndexByName = new Map<string, number>(symbols.map(({ symbol }, index) => [symbol, index]))
 
-const parseUtcNanos = (value: string): bigint | null => {
+export const parseUtcNanos = (value: string): bigint | null => {
   if (!isUtcSourceTimestamp(value)) return null
   if (!isCanonicalIntradaySecond(value.slice(0, 19))) return null
   return intradayInstantNanos(value)
 }
 
-const indexXenonBarsBySymbol = (
+export const indexXenonBarsBySymbol = (
   bars: readonly Bar[],
   open: number,
   openNanos: bigint,
@@ -270,7 +272,7 @@ const indexXenonBarsBySymbol = (
   return Result.succeed(bySymbol)
 }
 
-const extractObservedQuote = (
+export const extractObservedQuote = (
   symbol: string,
   quote: ObservedSnapshotQuote | undefined,
   cutoffNanos: bigint,
@@ -297,7 +299,7 @@ const extractObservedQuote = (
   if (eventNanos === null || eventNanos > cutoffNanos || eventNanos < sessionOpenNanos) return null
   if (quote.ingestedAt !== undefined) {
     const ingestedNanos = parseUtcNanos(quote.ingestedAt)
-    if (ingestedNanos === null || ingestedNanos > cutoffNanos) return null
+    if (ingestedNanos === null || ingestedNanos > cutoffNanos || ingestedNanos < eventNanos) return null
   }
   if (maximumQuoteAgeMs !== undefined) {
     if (!Number.isFinite(maximumQuoteAgeMs) || maximumQuoteAgeMs < 0) return null
@@ -308,7 +310,7 @@ const extractObservedQuote = (
   }
   const midPrice = 0.5 * (bidPrice + askPrice)
   if (!Number.isFinite(midPrice) || midPrice <= 0) return null
-  const spreadBps = ((askPrice - bidPrice) / midPrice) * 10_000
+  const spreadBps = exactSpreadBps(bidPrice, askPrice)
   const bidNotionalUsd = bidPrice * bidSize
   const askNotionalUsd = askPrice * askSize
   if (
@@ -331,7 +333,7 @@ const extractObservedQuote = (
   }
 }
 
-const extractObservedWindowStats = (
+export const extractObservedWindowStats = (
   byMinute: ReadonlyMap<number, Bar>,
   startMinute: number,
   endMinute: number,
@@ -1034,234 +1036,3 @@ export const xenonEntryOrdersWithFeatures = (
   options?: XenonSignalOptions,
 ): Result.Result<readonly XenonCandidateFeatureContext[], JevContractError> =>
   evaluateXenonPlanWithFullBasket(observation, options).pipe(Result.map(({ featureContexts }) => featureContexts))
-
-export type ObservedP2SubmitEconomicsOutcome =
-  | { readonly admitted: true }
-  | {
-      readonly admitted: false
-      readonly category: 'contract' | 'stale' | 'ineligible'
-      readonly kind:
-        | ObservedP2LegEconomicsRejectionKind
-        | 'INVALID_WINDOW'
-        | 'NON_CAUSAL_SNAPSHOT'
-        | 'EXCLUDED_CANDIDATE'
-        | 'STALE_OR_NON_CAUSAL_QUOTE'
-        | 'DUPLICATE_ORIGINATING_BAR'
-      readonly message: string
-    }
-
-export const evaluateObservedP2SubmitEconomics = (input: {
-  readonly symbol: string
-  readonly side: XenonOrderSide
-  readonly protocol: XenonObservation['protocol']
-  readonly decisionManifest: XenonObservation['snapshot']['manifest']
-  readonly decisionBars: readonly Bar[]
-  readonly pricingManifest: Pick<
-    StrategyMarketSnapshot['manifest'],
-    'observedAt' | 'maximumQuoteAgeMs' | 'candidateExclusions'
-  >
-  readonly pricingQuote: ObservedSnapshotQuote | undefined
-  readonly maximumQuoteAgeMs?: number
-  readonly xenonHistory?: XenonHistory
-}): ObservedP2SubmitEconomicsOutcome => {
-  const { symbol, side, protocol, decisionManifest, decisionBars, pricingManifest, pricingQuote, xenonHistory } = input
-  const window = xenonDecisionWindow(decisionManifest, protocol, 2)
-  if (Result.isFailure(window)) {
-    return { admitted: false, category: 'contract', kind: 'INVALID_WINDOW', message: window.failure.message }
-  }
-  const { open, totalMinutes, originatingMinute } = window.success
-  if (
-    originatingMinute === null ||
-    (!isRollingXenonMinute(originatingMinute, totalMinutes) && originatingMinute !== policy.p2MidEntryMinute)
-  ) {
-    return {
-      admitted: false,
-      category: 'contract',
-      kind: 'INVALID_WINDOW',
-      message: `Xenon target ${symbol} lacks a valid originating P2 window`,
-    }
-  }
-  const lookbackStartMinute = originatingMinute - rollingXenonSchedule.lookbackMinutes
-  const decisionCutoffNanos = parseUtcNanos(decisionManifest.observedAt ?? decisionManifest.rangeEndAt)
-  const decisionRangeEndNanos = parseUtcNanos(decisionManifest.rangeEndAt)
-  const pricingCutoffNanos = parseUtcNanos(pricingManifest.observedAt)
-  const openNanos = BigInt(open) * 1_000_000n
-  if (
-    decisionCutoffNanos === null ||
-    decisionRangeEndNanos === null ||
-    pricingCutoffNanos === null ||
-    decisionCutoffNanos < decisionRangeEndNanos ||
-    pricingCutoffNanos < decisionCutoffNanos
-  ) {
-    return {
-      admitted: false,
-      category: 'contract',
-      kind: 'NON_CAUSAL_SNAPSHOT',
-      message: `Xenon target ${symbol} has non-causal observation or pricing timestamps`,
-    }
-  }
-  const startEventNanos = openNanos + BigInt(lookbackStartMinute) * 60_000_000_000n
-  const endEventNanos = openNanos + BigInt(originatingMinute) * 60_000_000_000n
-  let startBar: Bar | undefined
-  let endBar: Bar | undefined
-  for (const bar of decisionBars) {
-    if (bar.symbol !== symbol || !bar.final) continue
-    if (bar.marketSession !== undefined && bar.marketSession !== 'regular') continue
-    if (bar.ingestedAt !== undefined) {
-      const ingestedNanos = parseUtcNanos(bar.ingestedAt)
-      if (ingestedNanos === null || ingestedNanos > decisionCutoffNanos) continue
-    }
-    const eventNanos = parseUtcNanos(bar.eventAt)
-    if (eventNanos === null) continue
-    if (eventNanos === startEventNanos) {
-      if (startBar !== undefined) {
-        return {
-          admitted: false,
-          category: 'contract',
-          kind: 'DUPLICATE_ORIGINATING_BAR',
-          message: `Xenon target ${symbol} has duplicate originating lookback bars`,
-        }
-      }
-      startBar = bar
-    } else if (eventNanos === endEventNanos) {
-      if (endBar !== undefined) {
-        return {
-          admitted: false,
-          category: 'contract',
-          kind: 'DUPLICATE_ORIGINATING_BAR',
-          message: `Xenon target ${symbol} has duplicate originating checkpoint bars`,
-        }
-      }
-      endBar = bar
-    }
-  }
-  if (
-    startBar === undefined ||
-    endBar === undefined ||
-    !Number.isFinite(startBar.close) ||
-    startBar.close <= 0 ||
-    !Number.isFinite(endBar.close) ||
-    endBar.close <= 0 ||
-    !Number.isFinite(startBar.volume) ||
-    startBar.volume <= 0 ||
-    !Number.isFinite(endBar.volume) ||
-    endBar.volume <= 0
-  ) {
-    return {
-      admitted: false,
-      category: 'contract',
-      kind: 'MISSING_ORIGINATING_BARS',
-      message: `Xenon target ${symbol} lacks valid originating P2 bar evidence`,
-    }
-  }
-  let atrBps: number | undefined
-  if (validHistory(xenonHistory)) {
-    const ranges: number[] = []
-    let valid = true
-    for (const day of xenonHistory) {
-      if (day.sessionDate >= decisionManifest.sessionDate) {
-        valid = false
-        break
-      }
-      const stats = day.symbols[symbol]
-      if (stats === undefined) {
-        valid = false
-        break
-      }
-      ranges.push(stats.rangeBps)
-    }
-    if (valid) atrBps = computeObservedAtr10Bps(ranges, policy.atrLookbackSessions)
-  }
-  if (atrBps === undefined) {
-    return {
-      admitted: false,
-      category: 'contract',
-      kind: 'MISSING_VOLATILITY',
-      message: `Xenon target ${symbol} lacks valid volatility history`,
-    }
-  }
-  if ((pricingManifest.candidateExclusions ?? []).some((entry) => entry.symbol === symbol)) {
-    return {
-      admitted: false,
-      category: 'ineligible',
-      kind: 'EXCLUDED_CANDIDATE',
-      message: `Xenon target ${symbol} is excluded in the pricing snapshot`,
-    }
-  }
-  const effectiveMaxQuoteAgeMs =
-    input.maximumQuoteAgeMs ?? pricingManifest.maximumQuoteAgeMs ?? protocol?.maximumQuoteAgeMs
-  if (pricingQuote === undefined) {
-    return {
-      admitted: false,
-      category: 'stale',
-      kind: 'STALE_OR_NON_CAUSAL_QUOTE',
-      message: `Xenon target ${symbol} lacks a submit quote`,
-    }
-  }
-  const eventNanos = parseUtcNanos(pricingQuote.eventAt)
-  if (eventNanos === null || eventNanos > pricingCutoffNanos || eventNanos < openNanos) {
-    return {
-      admitted: false,
-      category: 'stale',
-      kind: 'STALE_OR_NON_CAUSAL_QUOTE',
-      message: `Xenon target ${symbol} submit quote timestamp is non-causal`,
-    }
-  }
-  if (pricingQuote.ingestedAt !== undefined) {
-    const ingestedNanos = parseUtcNanos(pricingQuote.ingestedAt)
-    if (ingestedNanos === null || ingestedNanos > pricingCutoffNanos || ingestedNanos < eventNanos) {
-      return {
-        admitted: false,
-        category: 'stale',
-        kind: 'STALE_OR_NON_CAUSAL_QUOTE',
-        message: `Xenon target ${symbol} submit quote ingestion timestamp is non-causal`,
-      }
-    }
-  }
-  if (effectiveMaxQuoteAgeMs !== undefined) {
-    if (!Number.isFinite(effectiveMaxQuoteAgeMs) || effectiveMaxQuoteAgeMs < 0) {
-      return {
-        admitted: false,
-        category: 'stale',
-        kind: 'STALE_OR_NON_CAUSAL_QUOTE',
-        message: `Xenon target ${symbol} submit quote age limit is invalid`,
-      }
-    }
-    const maxAgeNanos = Number.isInteger(effectiveMaxQuoteAgeMs)
-      ? BigInt(effectiveMaxQuoteAgeMs) * 1_000_000n
-      : BigInt(Math.floor(effectiveMaxQuoteAgeMs * 1_000_000))
-    if (pricingCutoffNanos - eventNanos > maxAgeNanos) {
-      return {
-        admitted: false,
-        category: 'stale',
-        kind: 'STALE_OR_NON_CAUSAL_QUOTE',
-        message: `Xenon target ${symbol} submit quote is stale`,
-      }
-    }
-  }
-  const observedQuote = extractObservedQuote(
-    symbol,
-    pricingQuote,
-    pricingCutoffNanos,
-    openNanos,
-    effectiveMaxQuoteAgeMs,
-    false,
-  )
-  const evaluation = evaluateObservedP2LegEconomics({
-    symbol,
-    side,
-    startClose: startBar.close,
-    endClose: endBar.close,
-    quote: observedQuote,
-    atrBps,
-  })
-  if (!evaluation.admitted) {
-    return {
-      admitted: false,
-      category: 'ineligible',
-      kind: evaluation.kind,
-      message: evaluation.reason,
-    }
-  }
-  return { admitted: true }
-}
