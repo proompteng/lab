@@ -321,7 +321,6 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     expect(shortActive.map((c) => [c.order.symbol, c.order.side])).toEqual([
       ['AMD', 'SHORT'],
       ['MSFT', 'SHORT'],
-      ['QQQ', 'SHORT'],
     ])
     for (const ctx of shortActive) {
       expect(ctx.observedRanking).toBe(true)
@@ -399,7 +398,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     })
 
     const active = Result.getOrThrow(xenonEntryOrdersWithFeatures(obs, { featureFlags: OBSERVED_ON_FLAGS }))
-    expect(active.map((c) => c.order.symbol)).toEqual(['GOOGL', 'INTC', 'QQQ'])
+    expect(active.map((c) => c.order.symbol)).toEqual(['INTC', 'GOOGL'])
   })
 
   test('does not leak grace-tick bar 181 into originating minute 180 ranking', () => {
@@ -448,7 +447,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     })
     const flags = OBSERVED_ON_FLAGS
     const initial = Result.getOrThrow(xenonEntryOrdersWithFeatures(base, { featureFlags: flags }))
-    expect(initial.map((c) => c.order.symbol)).toEqual(['AMD', 'MSFT', 'QQQ'])
+    expect(initial.map((c) => c.order.symbol)).toEqual(['AMD', 'MSFT'])
 
     // Grace continuation with AMD filled (LONG)
     const first = initial[0]!.order
@@ -467,7 +466,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
         { graceMinutes: 2, featureFlags: flags },
       ),
     )
-    expect(continued.map((c) => c.order.symbol)).toEqual(['MSFT', 'QQQ'])
+    expect(continued.map((c) => c.order.symbol)).toEqual(['MSFT'])
     for (const ctx of continued) expect(ctx.observedRanking).toBe(true)
 
     // Direction mismatch (filled AMD LONG, planner now SHORT) rejects remaining legs
@@ -516,11 +515,9 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
       }),
     )
     const reentrySymbols = reentryFiltered.map((c) => c.order.symbol)
-    expect(reentrySymbols).toHaveLength(3)
+    expect(reentrySymbols).toHaveLength(1)
     expect(reentrySymbols).not.toContain('AMD')
     expect(reentrySymbols[0]).toBe('MSFT')
-    expect(portfolioRiskClusterForSymbol(reentrySymbols[1]!)).toBe('SEMICONDUCTORS')
-    expect(reentrySymbols[2]).toBe('QQQ')
 
     // When every symbol in SEMICONDUCTORS is blocked by reentry losses, do not backfill from another cluster.
     const allSemisBlocked = Result.getOrThrow(
@@ -536,7 +533,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
           })),
       }),
     )
-    expect(allSemisBlocked.map((c) => c.order.symbol)).toEqual(['MSFT', 'QQQ'])
+    expect(allSemisBlocked.map((c) => c.order.symbol)).toEqual(['MSFT'])
 
     // Composes with xenonTripleRisk (scales notional up cleanly)
     const tripleContexts = Result.getOrThrow(
@@ -544,7 +541,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
         featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
       }),
     )
-    expect(tripleContexts.map((c) => c.order.symbol)).toEqual(['AMD', 'MSFT', 'QQQ'])
+    expect(tripleContexts.map((c) => c.order.symbol)).toEqual(['AMD', 'MSFT'])
     expect(tripleContexts[0]!.order.notionalUsd).toBeGreaterThan(initial[0]!.order.notionalUsd * 2.5)
 
     // Multi-checkpoint rotation: AM semi leader -> midday megacap reversal -> late spread blowout -> flat
@@ -573,7 +570,6 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     ).toEqual([
       ['AMD', 'LONG'],
       ['MSFT', 'LONG'],
-      ['QQQ', 'LONG'],
     ])
     expect(
       Result.getOrThrow(xenonEntryOrdersWithFeatures(rot2, { featureFlags: flags })).map((c) => [
@@ -583,7 +579,6 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     ).toEqual([
       ['NVDA', 'SHORT'],
       ['META', 'SHORT'],
-      ['QQQ', 'SHORT'],
     ])
     expect(Result.getOrThrow(xenonEntryOrdersWithFeatures(rot3, { featureFlags: flags }))).toEqual([])
   })
@@ -601,7 +596,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
       barOverrides: [{ symbol: 'AMD', minute: 179, close: 101.35 }],
     })
     const res1 = Result.getOrThrow(xenonEntryOrdersWithFeatures(missingExactWithNewer, { featureFlags: flags }))
-    expect(res1.map((c) => c.order.symbol)).toEqual(['AMD', 'MSFT', 'QQQ'])
+    expect(res1.map((c) => c.order.symbol)).toEqual(['AMD', 'MSFT'])
 
     // 2. Missing bars 175..179 with a spike at bar 170 (endMinute - 10):
     // must NOT substitute 170 for retRecentBps; AMD stays selected (path efficiency reflects the real bar-170 spike).
@@ -613,7 +608,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
       barOverrides: [{ symbol: 'AMD', minute: 170, close: 101.35 }],
     })
     const res2 = Result.getOrThrow(xenonEntryOrdersWithFeatures(missingExactWithOlder, { featureFlags: flags }))
-    expect(res2.map((c) => c.order.symbol)).toEqual(['MSFT', 'AMD', 'QQQ'])
+    expect(res2.map((c) => c.order.symbol)).toEqual(['MSFT', 'AMD'])
   })
 
   test('never fill-forwards missing 30m endpoint bars for SMH or QQQ and rotates honestly', () => {
@@ -633,7 +628,6 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     expect(res.map((c) => [c.order.symbol, c.order.side])).toEqual([
       ['AMD', 'LONG'],
       ['MSFT', 'LONG'],
-      ['IWM', 'LONG'],
     ])
   })
 
@@ -662,7 +656,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
       barOverrides: zigzagOverrides,
     })
     const res = Result.getOrThrow(xenonEntryOrdersWithFeatures(obs, { featureFlags: flags }))
-    expect(res.map((c) => c.order.symbol)).toEqual(['NVDA', 'MSFT', 'QQQ'])
+    expect(res.map((c) => c.order.symbol)).toEqual(['NVDA', 'MSFT'])
   })
 
   test('zero-volume bars cannot make up a path or provide a return endpoint', () => {
@@ -678,7 +672,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
       ],
     })
     const contexts = Result.getOrThrow(xenonEntryOrdersWithFeatures(observation, { featureFlags: OBSERVED_ON_FLAGS }))
-    expect(contexts.map((c) => c.order.symbol)).toEqual(['MRVL', 'META', 'IWM'])
+    expect(contexts.map((c) => c.order.symbol)).toEqual(['MRVL', 'META'])
     expect(contexts[0]?.rqBps).toBeCloseTo(35, 6)
   })
 
@@ -705,7 +699,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
       },
     })
     const res = Result.getOrThrow(xenonEntryOrdersWithFeatures(obs, { featureFlags: flags }))
-    expect(res.map((c) => c.order.symbol)).toEqual(['INTC', 'AAPL', 'QQQ'])
+    expect(res.map((c) => c.order.symbol)).toEqual(['INTC', 'AAPL'])
   })
 
   test('enforces nanosecond causality, session-open lower bound, quote-age fallback, share units, and one-sided rejection in extractObservedQuote', () => {
@@ -732,8 +726,8 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
       },
     })
     const res = Result.getOrThrow(xenonEntryOrdersWithFeatures(obs, { featureFlags: flags }))
-    // All 6 invalid/under-depth semis (AMD, NVDA, AVGO, INTC, MU, MRVL) are rejected; COHR takes the open semi slot at default +15bp.
-    expect(res.map((c) => c.order.symbol)).toEqual(['MSFT', 'COHR', 'QQQ'])
+    // All 6 invalid/under-depth semis (AMD, NVDA, AVGO, INTC, MU, MRVL) are rejected; COHR has zero residual so only MSFT survives.
+    expect(res.map((c) => c.order.symbol)).toEqual(['MSFT'])
     expect(res[0]!.tobUsd).toBeCloseTo(100.91 * 60, 6)
 
     // 2. maximumQuoteAgeMs: 0 rejects a quote even 1ns older than cutoffAt
@@ -774,7 +768,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
       Result.getOrThrow(xenonEntryOrdersWithFeatures(fallbackAgeObs, { featureFlags: flags })).map(
         (c) => c.order.symbol,
       ),
-    ).toEqual(['MSFT', 'NVDA', 'QQQ'])
+    ).toEqual(['MSFT', 'NVDA'])
 
     // 5. Non-causal manifest (observedAt < rangeEndAt) fails loudly
     const nonCausal = makeObservation({
@@ -831,7 +825,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     })
     expect(
       Result.getOrThrow(xenonEntryOrdersWithFeatures(vwapObs, { featureFlags: flags })).map((c) => c.order.symbol),
-    ).toEqual(['NVDA', 'MSFT', 'QQQ'])
+    ).toEqual(['MSFT', 'NVDA'])
 
     // 2. When AMD's positive-volume bar has vwap: null at minute 165 (rest above close), windowVwap is null rather than substituting close.
     //    NVDA has true reported vwap below close (admitted).
@@ -862,7 +856,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
       Result.getOrThrow(xenonEntryOrdersWithFeatures(malformedVwapObs, { featureFlags: flags })).map(
         (c) => c.order.symbol,
       ),
-    ).toEqual(['MSFT', 'MRVL', 'QQQ'])
+    ).toEqual(['MSFT', 'MRVL'])
 
     // 3. Exact 30m trading window duration (151..180): bar 150 reference bar's huge volume and adverse vwap must NOT leak into windowVwap.
     const refLeakObs = makeObservation({
@@ -898,7 +892,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     })
     expect(
       Result.getOrThrow(xenonEntryOrdersWithFeatures(refLeakObs, { featureFlags: flags })).map((c) => c.order.symbol),
-    ).toEqual(['AMD', 'MSFT', 'QQQ'])
+    ).toEqual(['AMD', 'MSFT'])
 
     // 4. Positive-volume bar at minute 150 with zero volume in (151..180]: windowDollarVolumeUsd must be 0 so AMD is excluded.
     const zeroTradingVolObs = makeObservation({
@@ -916,7 +910,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
       Result.getOrThrow(xenonEntryOrdersWithFeatures(zeroTradingVolObs, { featureFlags: flags })).map(
         (c) => c.order.symbol,
       ),
-    ).toEqual(['MSFT', 'NVDA', 'QQQ'])
+    ).toEqual(['MSFT', 'NVDA'])
   })
 
   test('threads real verified TechnicalMarketFeature from source bars into Jev observedMarket and preserves V59 replay', () => {
@@ -1164,7 +1158,7 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
       })
       const batch = await buildBatchResultForFixture(fixture, OBSERVED_ON_FLAGS)
       expect(batch.plan.candidates.map((c) => c.symbol)).toEqual([...v52CandidateSymbols])
-      expect(batch.calledSymbols.toSorted()).toEqual(['IWM', 'MRVL', 'TSLA'])
+      expect(batch.calledSymbols.toSorted()).toEqual(['MRVL', 'TSLA'])
       for (const request of batch.requestsBySymbol.values()) {
         expect(request.state.candidate).toMatchObject({ direction: side })
         expect(lintV59XenonJevRequest(request)).toEqual([])
@@ -1221,7 +1215,7 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
         tradePrice: (symbol, _, close) => refreshed(symbol, close),
       })
       const batch = prepareObservedBatchRequests(fixture, observedOptions)
-      expect(batch.requestedSymbols).toEqual(['META', 'MRVL', 'QQQ'])
+      expect(batch.requestedSymbols).toEqual(['META', 'MRVL'])
       expect(batch.builtBySymbol.get('MRVL')?.context.side).toBe(side)
     })
 
@@ -1242,7 +1236,6 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
         })
         expect(prepareObservedBatchRequests(fixture, observedOptions).requestedSymbols).toEqual([
           halfSpread === 0.03 ? 'AMD' : 'MRVL',
-          'QQQ',
         ])
       }
     })
@@ -1262,7 +1255,10 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
           retFor: (symbol) => sign * (symbol === semi ? 110 : symbol === mega ? 95 : symbol === etf ? 40 : 15),
         })
         const batch = prepareObservedBatchRequests(fixture, observedOptions)
-        expect(batch.requestedSymbols).toEqual([semi, mega, etf].sort())
+        // Inside makeObservedEntryFixture all symbols share equal dvol, so IWM (lower index) is the
+        // market factor (zero residual) while QQQ carries a +25bp residual against IWM.
+        const expected = etf === 'IWM' ? [semi, mega].sort() : [semi, mega, etf].sort()
+        expect(batch.requestedSymbols).toEqual(expected)
         for (const [symbol, { context, jevRequest }] of batch.builtBySymbol) {
           expect(jevRequest.state.candidate).toMatchObject({ direction: side })
           expect(context.featureInputs.side).toBe(side)
@@ -1271,7 +1267,7 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
           requested.add(symbol)
         }
       }
-      expect([...requested].sort()).toEqual([...v52CandidateSymbols])
+      expect([...requested].sort()).toEqual(v52CandidateSymbols.filter((s) => s !== 'IWM'))
     }, 30_000)
   }
 
@@ -1471,7 +1467,7 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
     }
     const { events, batch, observation } = await observedIntake(first, refreshed, options)
     expect(events).toEqual(['snapshot', ['AMD', 'IWM', 'META', 'MRVL', 'QQQ', 'TSLA'], 'snapshot'])
-    expect(batch.requestedSymbols).toEqual(['IWM', 'MRVL', 'TSLA'])
+    expect(batch.requestedSymbols).toEqual(['MRVL', 'TSLA'])
     const replay = Result.getOrThrow(reproduceJevTradingSignalBatchEvidence(observation, batch.plan, options))
     expect(replay.plan.batchId).toEqual(batch.plan.batchId)
   })
@@ -1500,7 +1496,7 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
     expect(veto.batch.requestedSymbols).toEqual([])
     const fallback = await observedIntake(fixture(-1, false))
     expect(fallback.events).toEqual(['snapshot', ['AMD', 'IWM', 'META', 'MRVL', 'QQQ', 'TSLA'], 'snapshot'])
-    expect(fallback.batch.requestedSymbols).toEqual(['AMD', 'IWM', 'META'])
+    expect(fallback.batch.requestedSymbols).toEqual(['AMD', 'META'])
     for (const { context } of fallback.batch.builtBySymbol.values()) expect(context.side).toBe('SHORT')
   })
 
@@ -1511,7 +1507,7 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
       mutateShortEligibility: (facts) => ({ ...facts, QQQ: { ...facts['QQQ']!, shortable: false } }),
     })
     const { events, batch } = await observedIntake(fixture)
-    expect(batch.requestedSymbols).toEqual(['AMD', 'IWM', 'META'])
+    expect(batch.requestedSymbols).toEqual(['AMD', 'META'])
     expect(events).toEqual(['snapshot', ['AMD', 'IWM', 'META', 'MRVL', 'QQQ', 'TSLA'], 'snapshot'])
   })
 
@@ -1949,5 +1945,31 @@ describe('V60 observedMarket across F1/F3/P2, technical ablation, and V59 contro
       }
       expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(injected))).toBe(true)
     }
+  })
+
+  test('excludes pure common-trend passengers end-to-end and rejects grace-minute residual collapse', () => {
+    const commonTrend = makeObservation({
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      defaultRet30Bps: 30,
+      ret30Bps: { QQQ: 30, IWM: 30, SMH: 30, NVDA: 30, AMD: 30 },
+    })
+    expect(Result.getOrThrow(xenonEntryOrdersWithFeatures(commonTrend, { featureFlags: OBSERVED_ON_FLAGS }))).toEqual(
+      [],
+    )
+
+    // At minute 181, AMD still holds +20bp gross (+16bp net after 2*2bp spread),
+    // while QQQ/peers surge to +18bp leaving AMD only +2bp gross residual (-2bp net residual < 10bp).
+    const collapsedGrace = makeObservation({
+      minute: 181,
+      protocol: candidateJevProtocolV60Document,
+      defaultRet30Bps: 18,
+      ret30Bps: { QQQ: 18, IWM: 18, AMD: 20, MSFT: 18 },
+      barOverrides: [{ symbol: 'AMD', minute: 181, close: 100.2 }],
+    })
+    const remaining = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(collapsedGrace, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(remaining.map((c) => c.order.symbol)).not.toContain('AMD')
   })
 })

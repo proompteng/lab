@@ -179,6 +179,8 @@ interface FixtureOptions {
   readonly heldQuantityAtoms?: string
   readonly heldPriceMicros?: string
   readonly xenonFilledSymbols?: readonly string[]
+  readonly defaultRetBps?: number
+  readonly retBpsBySymbol?: Readonly<Record<string, number>>
 }
 
 const makeFixture = (options?: FixtureOptions) => {
@@ -265,11 +267,23 @@ const makeFixture = (options?: FixtureOptions) => {
     100,
     perSymbol(() => 10_000),
   )
+  const hasRetOverrides = options?.retBpsBySymbol !== undefined || options?.defaultRetBps !== undefined
+  const priceAtMinuteFor = (symbol: string, barMinute: number): number => {
+    const startPx = decliningP2 ? 100.4 : 100
+    const retBps = options?.retBpsBySymbol?.[symbol] ?? options?.defaultRetBps ?? (decliningP2 ? -40 : 20)
+    const endPx = Number((startPx * (1 + retBps / 10_000)).toFixed(4))
+    if (barMinute <= origin - 30) return startPx
+    const frac = Math.min(1, Math.max(0, (barMinute - (origin - 30)) / 30))
+    return Number((startPx + (endPx - startPx) * frac).toFixed(4))
+  }
   const rawBars = raw.bars.map((bar) => {
     const barMinute = Math.round((Date.parse(bar.eventAt) - openMs) / 60_000)
     let close = quotePriceUsd
     let openPx = bar.open
-    if (decliningP2) {
+    if (hasRetOverrides) {
+      close = priceAtMinuteFor(bar.symbol, Math.min(barMinute, origin))
+      openPx = close
+    } else if (decliningP2) {
       close = barMinute <= origin - 30 ? 100.4 : 100.0
       openPx = close
     } else if (flatWithDrift !== undefined) {
@@ -295,8 +309,9 @@ const makeFixture = (options?: FixtureOptions) => {
     }
   })
   const rawQuotes = raw.quotes.map((quote) => {
-    const px =
-      flatWithDrift !== undefined
+    const px = hasRetOverrides
+      ? priceAtMinuteFor(quote.symbol, origin)
+      : flatWithDrift !== undefined
         ? Number((100.0 + (flatWithDrift === 'up' ? 1 : -1) * 29 * 0.01).toFixed(2))
         : quotePriceUsd
     return {
@@ -308,8 +323,9 @@ const makeFixture = (options?: FixtureOptions) => {
     }
   })
   const rawTrades = raw.trades.map((trade) => {
-    const px =
-      flatWithDrift !== undefined
+    const px = hasRetOverrides
+      ? priceAtMinuteFor(trade.symbol, origin)
+      : flatWithDrift !== undefined
         ? Number((100.0 + (flatWithDrift === 'up' ? 1 : -1) * 29 * 0.01).toFixed(2))
         : quotePriceUsd
     return { ...trade, price: px }
@@ -784,6 +800,8 @@ describe('V60 upstream stopped and reentry suppression', () => {
       minute: 180,
       shortAllowed: true,
       decliningP2: true,
+      defaultRetBps: -15,
+      retBpsBySymbol: { IWM: -25, QQQ: -55, AMD: -80, NVDA: -70, MSFT: -75, AAPL: -85 },
       sessionStoppedSides: [{ symbol: 'AAPL', side: 'SHORT', stoppedAt: minuteIso(170) }],
     })
     const peers = await requestedShortPeers(

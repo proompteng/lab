@@ -185,7 +185,12 @@ const ratioDiff = (a: number, b: number) => Math.abs(a - b)
 
 describe('Xenon v60 3x proportional basket funding', () => {
   test('observed ranking binds market facts to the rolling Jev wire request and cold plan', async () => {
-    const baseOptions = { minute: 60, shortAllowed: false }
+    const baseOptions = {
+      minute: 60,
+      shortAllowed: false,
+      defaultRetBps: 15,
+      retBpsBySymbol: { IWM: 25, QQQ: 55, AMD: 80, MSFT: 75 },
+    }
     const fixture = makeScaleFixture(baseOptions)
     const expiresAt = new Date(Date.parse(fixture.observedAt) + fixture.protocol.inferenceValidityMs).toISOString()
     const featureFlags = { ...TRIPLE_RISK_FLAGS, xenonObservedRanking: true }

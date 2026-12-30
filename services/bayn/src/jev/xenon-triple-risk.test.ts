@@ -305,7 +305,12 @@ describe('Xenon v60 3x sizing and risk scale', () => {
   })
 
   test('xenonObservedRanking emits minimal 2-field v3 and enforces strict replay and compile binding', async () => {
-    const fixture = makeScaleFixture({ minute: 180, shortAllowed: false })
+    const fixture = makeScaleFixture({
+      minute: 180,
+      shortAllowed: false,
+      defaultRetBps: 15,
+      retBpsBySymbol: { IWM: 25, QQQ: 55, AMD: 80, MSFT: 75 },
+    })
     const batch = await buildBatchResultForFixture(fixture, defaultBaynFeatureFlags)
     const evidence = {
       observation: fixture.observation.payload,

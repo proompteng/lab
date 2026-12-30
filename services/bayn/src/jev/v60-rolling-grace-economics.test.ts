@@ -217,11 +217,11 @@ describe('V60 observed P2 rolling grace economics', () => {
       async ({ side, minute }) => {
         const sign: 1 | -1 = side === 'SHORT' ? -1 : 1
         const origin = minute - (minute % 15)
-        // AMD starts at +22bp gross with 4bp spread (~14bp net >= 10bp, volNorm ~0.078 >= 0.05).
-        // At grace minute it fades to +14bp gross (>= 3bp legacy rule), leaving only ~6bp net < 10bp.
+        // AMD starts at +25bp gross (+20bp resid vs +5bp market factor) with 4bp spread (12bp net >= 10bp).
+        // At grace minute it fades to +18bp gross (+13bp resid >= 3bp legacy rule), leaving 5bp net resid < 10bp.
         // NVDA (same cluster) stays strong enough to be a substitute only if code erroneously re-ranks.
-        const originRet = { QQQ: 35, AMD: 22, MSFT: 40, NVDA: 17 }
-        const graceRet = { AMD: 14 }
+        const originRet = { QQQ: 35, AMD: 25, MSFT: 40, NVDA: 20 }
+        const graceRet = { AMD: 18 }
         const spreadBps = { AMD: 4 }
         const closeAt = makeGraceBarClose({
           sign,
@@ -289,10 +289,10 @@ describe('V60 observed P2 rolling grace economics', () => {
       const sign: 1 | -1 = side === 'SHORT' ? -1 : 1
       const minute = 61
       const origin = 60
-      // Origin +31bp gross with 10bp spread -> +11bp net (>= 10bp, volNorm ~0.061).
-      // Grace +15bp gross with 10bp spread -> -5bp net (< 0bp). Quote sits at +21.5bp
-      // so drift vs grace bar is +6.5bp (favorable, <= 35bp) and drift vs origin bar is -9.5bp (>= -10bp).
-      const originRet = { QQQ: 35, AMD: 31, MSFT: 45 }
+      // Origin +36bp gross (+31bp resid) with 10bp spread -> +11bp net resid (>= 10bp, volNorm ~0.061).
+      // Grace +15bp gross (+10bp resid) with 10bp spread -> -10bp net resid (< 0bp). Quote sits at +21.5bp
+      // so drift vs grace bar is +6.5bp (favorable, <= 35bp).
+      const originRet = { QQQ: 35, AMD: 36, MSFT: 45 }
       const graceRet = { AMD: 15 }
       const spreadBps = { AMD: 10 }
       const closeAt = makeGraceBarClose({
@@ -333,11 +333,11 @@ describe('V60 observed P2 rolling grace economics', () => {
   test('rejects vol-normalized net signal falling below 0.05 even when net return stays above 10bp', async () => {
     const minute = 61
     const origin = 60
-    // High-ATR symbol (300bp) needs >= 15bp net to meet minVolNormNetSignal = 0.05.
-    // Origin: +22bp gross, 2bp spread -> 18bp net, volNorm = 0.06 >= 0.05 (admitted).
-    // Grace: +16bp gross, 2bp spread -> 12bp net (>= 10bp), but volNorm = 0.04 < 0.05 (rejected).
-    const originRet = { QQQ: 35, AMD: 22, MSFT: 40 }
-    const graceRet = { AMD: 16 }
+    // High-ATR symbol (300bp) needs >= 15bp net residual to meet minVolNormNetResidual = 0.05.
+    // Origin: +27bp gross (+22bp resid), 2bp spread -> 18bp net, volNorm = 0.06 >= 0.05 (admitted).
+    // Grace: +21bp gross (+16bp resid), 2bp spread -> 12bp net (>= 10bp), volNorm = 0.04 < 0.05 (rejected).
+    const originRet = { QQQ: 35, AMD: 27, MSFT: 40 }
+    const graceRet = { AMD: 21 }
     const spreadBps = { AMD: 2 }
     const closeAt = makeGraceBarClose({
       sign: 1,
@@ -379,16 +379,16 @@ describe('V60 observed P2 rolling grace economics', () => {
     const minute = 61
     const origin = 60
     const openMs = Date.parse('2026-09-04T13:30:00.000Z')
-    const originRet = { QQQ: 35, AMD: 25, MSFT: 40 }
+    const originRet = { QQQ: 35, AMD: 30, MSFT: 40 }
     const spreadBps = { AMD: 2 }
-    // Sharp recent reversal: plateau at +25bp through bar 56, grace bar pulls back to +16bp (-9bp < -8bp limit).
-    // Net return is still +12bp >= 10bp and volNorm is 12/180 = 0.067 >= 0.05!
+    // Sharp recent reversal: plateau at +30bp through bar 56, grace bar pulls back to +21bp (-9bp < -8bp limit).
+    // Net residual is still +12bp >= 10bp and volNorm is 12/180 = 0.067 >= 0.05!
     const reversalClose = makeGraceBarClose({
       sign: 1,
       origin,
       minute,
       originRetBySymbol: originRet,
-      graceRetBySymbol: { AMD: 16 },
+      graceRetBySymbol: { AMD: 21 },
       plateauFromOffset: 8,
     })
     const reversalFixture = makeObservedEntryFixture({
@@ -415,13 +415,13 @@ describe('V60 observed P2 rolling grace economics', () => {
     expect(target.selectedSymbols).toEqual(['AMD'])
     expect(rollingEntryRejection(target, reversalFixture.snapshot)).toContain('reversal')
 
-    // Adverse VWAP break: bar 61 close = 100.18 (+18bp, net +14bp), window VWAP lifted to 100.25 (-7bp < -5bp limit).
+    // Adverse VWAP break: bar 61 close = 100.23 (+23bp gross, +18bp resid, +14bp net), window VWAP lifted to 100.30 (-7bp < -5bp limit).
     const vwapClose = makeGraceBarClose({
       sign: 1,
       origin,
       minute,
       originRetBySymbol: originRet,
-      graceRetBySymbol: { AMD: 18 },
+      graceRetBySymbol: { AMD: 23 },
       plateauFromOffset: 8,
     })
     const vwapFixture = makeObservedEntryFixture({
@@ -429,7 +429,7 @@ describe('V60 observed P2 rolling grace economics', () => {
       closeAtMinute: vwapClose,
       transformBar: (bar: RawFixtureBar, t: number): RawFixtureBar => {
         const close = vwapClose(bar.symbol, t)
-        const vwap = bar.symbol === 'AMD' && t >= 31 && t <= minute ? 100.25 : close
+        const vwap = bar.symbol === 'AMD' && t >= 31 && t <= minute ? 100.3 : close
         return {
           ...bar,
           open: close * 0.9999,
@@ -551,8 +551,8 @@ describe('V60 observed P2 rolling grace economics', () => {
         const sign: 1 | -1 = side === 'SHORT' ? -1 : 1
         const minute = 62
         const origin = 60
-        const originRet = { QQQ: 35, AMD: 22, MSFT: 45, NVDA: 17 }
-        const graceRet = { AMD: 14 }
+        const originRet = { QQQ: 35, AMD: 25, MSFT: 45, NVDA: 20 }
+        const graceRet = { AMD: 18 }
         const spreadBps = { AMD: 4, MSFT: 2, QQQ: 2 }
         const closeAt = makeGraceBarClose({
           sign,

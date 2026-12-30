@@ -74,6 +74,8 @@ export interface ScaleFixtureOptions {
   readonly sessionStoppedSides?: readonly SessionStoppedSide[]
   readonly quotePriceUsd?: number
   readonly initialHalfSpreadUsd?: number
+  readonly retBpsBySymbol?: Readonly<Record<string, number>>
+  readonly defaultRetBps?: number
 }
 
 export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
@@ -250,11 +252,23 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
     100,
     perSymbol(() => 10_000),
   )
+  const hasRetOverrides = options?.retBpsBySymbol !== undefined || options?.defaultRetBps !== undefined
+  const priceAtMinuteFor = (symbol: string, barMinute: number): number => {
+    const startPx = decliningP2 ? (options?.decliningStart ?? 100.4) : 100
+    const retBps = options?.retBpsBySymbol?.[symbol] ?? options?.defaultRetBps ?? (decliningP2 ? -40 : 20)
+    const endPx = Number((startPx * (1 + retBps / 10_000)).toFixed(4))
+    if (barMinute <= origin - 30) return startPx
+    const frac = Math.min(1, Math.max(0, (barMinute - (origin - 30)) / 30))
+    return Number((startPx + (endPx - startPx) * frac).toFixed(4))
+  }
   const rawBars = raw.bars.map((bar) => {
     const barMinute = Math.round((Date.parse(bar.eventAt) - openMs) / 60_000)
     let close = quotePriceUsd
     let openPx = bar.open
-    if (decliningP2) {
+    if (hasRetOverrides) {
+      close = priceAtMinuteFor(bar.symbol, Math.min(barMinute, origin))
+      openPx = close
+    } else if (decliningP2) {
       close = barMinute <= origin - 30 ? (options?.decliningStart ?? 100.4) : 100.0
       openPx = close
     } else if (flatWithDrift !== undefined) {
@@ -282,8 +296,9 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
   })
   const initialHalfSpreadUsd = options?.initialHalfSpreadUsd ?? 0.02
   const rawQuotes = raw.quotes.map((quote) => {
-    const px =
-      flatWithDrift !== undefined
+    const px = hasRetOverrides
+      ? priceAtMinuteFor(quote.symbol, origin)
+      : flatWithDrift !== undefined
         ? Number((100.0 + (flatWithDrift === 'up' ? 1 : -1) * 29 * 0.01).toFixed(2))
         : quotePriceUsd
     return {
@@ -295,8 +310,9 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
     }
   })
   const rawTrades = raw.trades.map((trade) => {
-    const px =
-      flatWithDrift !== undefined
+    const px = hasRetOverrides
+      ? priceAtMinuteFor(trade.symbol, origin)
+      : flatWithDrift !== undefined
         ? Number((100.0 + (flatWithDrift === 'up' ? 1 : -1) * 29 * 0.01).toFixed(2))
         : quotePriceUsd
     return { ...trade, price: px }
@@ -324,11 +340,13 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
       jevPricingQuery(draft, protocol, calendar, pricingAt, symbols, IntradaySnapshotPurpose.EntryPricing),
     )
     const endMs = Date.parse(pricingQuery.rangeEndAt)
-    const px =
+    const defaultPx =
       flatWithDrift !== undefined
         ? Number((100.0 + (flatWithDrift === 'up' ? 1 : -1) * 29 * 0.01).toFixed(2))
         : quotePriceUsd
+    const priceFor = (symbol: string) => (hasRetOverrides ? priceAtMinuteFor(symbol, origin) : defaultPx)
     const quotes = symbols.map((symbol) => {
+      const px = priceFor(symbol)
       const quote = snapshot.latestQuotes[symbol]!
       const eventAt = new Date(endMs).toISOString()
       return {
@@ -342,6 +360,7 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
       }
     })
     const trades = symbols.flatMap((symbol) => {
+      const px = priceFor(symbol)
       const trade = snapshot.trades.find((entry) => entry.symbol === symbol)!
       const print = (offset: number, relativeMs: number, price: number) => {
         const eventAt = new Date(endMs + relativeMs).toISOString()

@@ -138,6 +138,11 @@ const assertFundedShare = async (
   return target
 }
 
+const OBSERVED_P2_DISPERSION = (short: boolean) => ({
+  defaultRetBps: short ? -15 : 15,
+  retBpsBySymbol: short ? { IWM: -25, QQQ: -55, AMD: -80, MSFT: -75 } : { IWM: 25, QQQ: 55, AMD: 80, MSFT: 75 },
+})
+
 describe('V60 Jev evidence priority through basket funding', () => {
   for (const [label, featureFlags] of [
     ['1x', OBSERVED_1X_FLAGS],
@@ -151,6 +156,7 @@ describe('V60 Jev evidence priority through basket funding', () => {
           minute: 60,
           decliningP2: short,
           shortAllowed: short,
+          ...OBSERVED_P2_DISPERSION(short),
           // One share near $100, including the short's 150% collateral, but never two.
           buyingPowerMicros: short ? '160000000' : '110000000',
         }
@@ -167,10 +173,10 @@ describe('V60 Jev evidence priority through basket funding', () => {
             {
               symbol: held,
               quantityAtoms: ((short ? -50n : 50n) * quantityScale).toString(),
-              marketPriceMicros: short ? '100000000' : '100200000',
-              stopPriceMicros: short ? '101500000' : '98700000',
-              stopLimitPriceMicros: short ? '102000000' : '98200000',
-              profitLimitPriceMicros: short ? '96000000' : '104000000',
+              marketPriceMicros: short ? '99200000' : '100800000',
+              stopPriceMicros: short ? '100700000' : '99300000',
+              stopLimitPriceMicros: short ? '101200000' : '98800000',
+              profitLimitPriceMicros: short ? '95200000' : '104800000',
             },
           ],
         })
@@ -199,6 +205,7 @@ describe('V60 Jev evidence priority through basket funding', () => {
           shortAllowed: short,
           decliningP2: short,
           decliningStart: 100.2,
+          ...OBSERVED_P2_DISPERSION(short),
           buyingPowerMicros: short ? '160000000' : '110000000',
         }
         const initial = makeScaleFixture({ ...options, minute: 60 })
@@ -207,7 +214,7 @@ describe('V60 Jev evidence priority through basket funding', () => {
         const peer = second!.symbol
         const answers = (symbol: string, req: V59XenonJevRequest) =>
           makeV59Response(req, symbol === best ? HIGH_QUALITY : symbol === peer ? MID_QUALITY : BASE_QUALITY)
-        // The original 20bp move has faded to 2bp on just the leading leg.
+        // Fade the leading ETF leg back toward the market factor so its net residual fails.
         const faded = short ? 100.18 : 100.02
         const fixture = makeScaleFixture({ ...options, graceCloses: { [best]: faded } })
         const batch = await buildCustomBatch(fixture, featureFlags, answers)
@@ -234,6 +241,7 @@ describe('V60 Jev evidence priority through basket funding', () => {
           minute: 60,
           decliningP2: short,
           shortAllowed: short,
+          ...OBSERVED_P2_DISPERSION(short),
           buyingPowerMicros: short ? '500000000' : '350000000',
         })
         const [first, second, etf] = p2OrderSymbols(fixture, featureFlags)
@@ -314,7 +322,7 @@ describe('V60 Jev evidence priority through basket funding', () => {
     })
 
     test(`paired LONG swap selects highest compositeQualityMicros across core and ETF legs (${label})`, async () => {
-      const fixture = makeScaleFixture({ minute: 60, shortAllowed: false })
+      const fixture = makeScaleFixture({ minute: 60, shortAllowed: false, ...OBSERVED_P2_DISPERSION(false) })
       const planned = p2OrderSymbols(fixture, featureFlags)
       expect(planned).toHaveLength(3)
       expect(planned.every((o) => o.tag.startsWith('P2_MID'))).toBe(true)
@@ -348,7 +356,12 @@ describe('V60 Jev evidence priority through basket funding', () => {
     })
 
     test(`paired SHORT swap flips selected leg and preserves shortLiquidityGateDecisions (${label})`, async () => {
-      const fixture = makeScaleFixture({ minute: 180, decliningP2: true, shortAllowed: true })
+      const fixture = makeScaleFixture({
+        minute: 180,
+        decliningP2: true,
+        shortAllowed: true,
+        ...OBSERVED_P2_DISPERSION(true),
+      })
       const planned = p2OrderSymbols(fixture, featureFlags)
       expect(planned).toHaveLength(3)
       expect(planned.every((o) => o.side === 'SHORT' && o.tag.startsWith('P2_MID'))).toBe(true)
@@ -375,7 +388,7 @@ describe('V60 Jev evidence priority through basket funding', () => {
   }
 
   test('ranks by compositeQualityMicros rather than raw answer confidence', async () => {
-    const fixture = makeScaleFixture({ minute: 60, shortAllowed: false })
+    const fixture = makeScaleFixture({ minute: 60, shortAllowed: false, ...OBSERVED_P2_DISPERSION(false) })
     const [first, second] = p2OrderSymbols(fixture, OBSERVED_1X_FLAGS).map((o) => o.symbol) as [string, string]
 
     const batch = await buildCustomBatch(fixture, OBSERVED_1X_FLAGS, (sym, req) =>
@@ -411,7 +424,7 @@ describe('V60 Jev evidence priority through basket funding', () => {
   })
 
   test('vetoed, low-quality, invalid, unfunded, and missing-evidence candidates cannot win', async () => {
-    const longFixture = makeScaleFixture({ minute: 60, shortAllowed: false })
+    const longFixture = makeScaleFixture({ minute: 60, shortAllowed: false, ...OBSERVED_P2_DISPERSION(false) })
     const [lFirst, lSecond, lThird] = p2OrderSymbols(longFixture, OBSERVED_1X_FLAGS).map((o) => o.symbol) as [
       string,
       string,
@@ -470,7 +483,12 @@ describe('V60 Jev evidence priority through basket funding', () => {
     expect(invalidBasket.selected.map((s) => s.symbol)).toEqual([lThird])
 
     // Unfunded highest-quality SHORT cannot win (funding rejects non-ETB short after inference).
-    const shortFixture = makeScaleFixture({ minute: 180, decliningP2: true, shortAllowed: true })
+    const shortFixture = makeScaleFixture({
+      minute: 180,
+      decliningP2: true,
+      shortAllowed: true,
+      ...OBSERVED_P2_DISPERSION(true),
+    })
     const shortPlan = Result.getOrThrow(
       evaluateXenonPlanWithFullBasket(shortFixture.owned.verified, {
         graceMinutes: 2,
@@ -541,7 +559,7 @@ describe('V60 Jev evidence priority through basket funding', () => {
   })
 
   test('ties and non-observed/non-P2 scopes preserve established planner priority', async () => {
-    const fixture = makeScaleFixture({ minute: 60, shortAllowed: false })
+    const fixture = makeScaleFixture({ minute: 60, shortAllowed: false, ...OBSERVED_P2_DISPERSION(false) })
     const [first, second, third] = p2OrderSymbols(fixture, OBSERVED_1X_FLAGS).map((o) => o.symbol) as [
       string,
       string,
@@ -626,7 +644,7 @@ describe('V60 Jev evidence priority through basket funding', () => {
   })
 
   test('grace continuation skips held/pinned leg and selects highest-quality remaining candidate', async () => {
-    const initialFixture = makeScaleFixture({ minute: 60, shortAllowed: false })
+    const initialFixture = makeScaleFixture({ minute: 60, shortAllowed: false, ...OBSERVED_P2_DISPERSION(false) })
     const [first, second, third] = p2OrderSymbols(initialFixture, OBSERVED_1X_FLAGS).map((o) => o.symbol) as [
       string,
       string,
@@ -635,15 +653,16 @@ describe('V60 Jev evidence priority through basket funding', () => {
     const graceFixture = makeScaleFixture({
       minute: 61,
       shortAllowed: false,
+      ...OBSERVED_P2_DISPERSION(false),
       xenonFilledSymbols: [second],
       heldPositions: [
         {
           symbol: second,
           quantityAtoms: (100n * quantityScale).toString(),
-          marketPriceMicros: '100200000',
-          stopPriceMicros: '98700000',
-          stopLimitPriceMicros: '98200000',
-          profitLimitPriceMicros: '104000000',
+          marketPriceMicros: '100800000',
+          stopPriceMicros: '99300000',
+          stopLimitPriceMicros: '98800000',
+          profitLimitPriceMicros: '104800000',
         },
       ],
     })
