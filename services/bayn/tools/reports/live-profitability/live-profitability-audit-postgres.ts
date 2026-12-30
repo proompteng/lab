@@ -397,11 +397,16 @@ export const extractXenonSystemOneDecisionAudit = (
           plan: verifiedJevEvidence.plan,
           preparedPlan: verifiedJevEvidence.preparedPlan,
         })
-      : reproduceJevTradingSignalBatchEvidence(target.evidence.observation, target.evidence.batchPlan, signalOptions)
+      : reproduceJevTradingSignalBatchEvidence(
+          target.evidence.observation,
+          target.evidence.batchPlan,
+          signalOptions ?? {},
+        )
   if (Result.isFailure(reproduced)) return null
   const { observation, plan, preparedPlan } = reproduced.success
+  const replayOptions = pickJevTradingSignalOptions({ ...plan.sessionReentry, ...signalOptions })
   // Intentionally omit eligibleCandidate so source-gap skipped entries stay visible to the audit.
-  const evaluatedPlan = evaluateXenonPlanWithFullBasket(observation, { graceMinutes: 2, ...signalOptions })
+  const evaluatedPlan = evaluateXenonPlanWithFullBasket(observation, { graceMinutes: 2, ...replayOptions })
   if (Result.isFailure(evaluatedPlan)) return null
   const fullOrders = evaluatedPlan.success.fullOriginatingOrders.filter(
     (order): order is XenonPlannedEnterOrder => order.action === 'ENTER',
@@ -625,14 +630,23 @@ export const extractXenonSkippedEntries = (
   const reproduced =
     systemOneContext != null
       ? Result.succeed({ observation: systemOneContext.observation, plan: systemOneContext.plan })
-      : reproduceJevTradingSignalBatchEvidence(target.evidence.observation, target.evidence.batchPlan, signalOptions)
+      : reproduceJevTradingSignalBatchEvidence(
+          target.evidence.observation,
+          target.evidence.batchPlan,
+          signalOptions ?? {},
+        )
   if (Result.isFailure(reproduced)) return []
   const { observation, plan } = reproduced.success
   const usesSystemOne = usesXenonJevSystemOneFilter(observation.protocol)
+  const replayOptions = pickJevTradingSignalOptions({
+    ...plan.sessionReentry,
+    ...signalOptions,
+    ...(featureFlags === undefined ? {} : { featureFlags }),
+  })
   const plannedOrders =
     systemOneContext != null
       ? Result.succeed(systemOneContext.skipCandidates)
-      : xenonEntryOrders(observation, { graceMinutes: usesSystemOne ? 2 : 0, ...signalOptions })
+      : xenonEntryOrders(observation, { graceMinutes: usesSystemOne ? 2 : 0, ...replayOptions })
   if (Result.isFailure(plannedOrders) || plannedOrders.success.length === 0) return []
 
   const portfolio = observation.portfolio

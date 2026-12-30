@@ -1,6 +1,6 @@
 import { MarketKind } from '../../instruments'
 import { marketHistoryMinutes } from '../history'
-import { snapshotMarketCloseAt } from '../../market-hours'
+import { isContinuousMarket, regularEquitySessions, snapshotMarketCloseAt } from '../../market-hours'
 import { nativeFeatureMatchesBars, rollingWindowStartMs } from '../features/native-feature'
 import { isCryptoMarketFeature } from '../features/crypto-contract'
 import { Result } from 'effect'
@@ -600,6 +600,21 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
           ? symbols.filter((symbol) => !excluded.has(symbol))
           : symbols
         : []
+    const webullRegularSession =
+      source?.topics.webullBars !== undefined &&
+      request.purpose === undefined &&
+      request.feed === 'iex' &&
+      !isContinuousMarket(request.calendar)
+        ? regularEquitySessions(request.calendar).find((session) => session.date === request.sessionDate)
+        : undefined
+    const webullMqttQuery =
+      webullRegularSession === undefined
+        ? undefined
+        : {
+            sessionOpenMs: Date.parse(webullRegularSession.openAt),
+            sessionCloseMs: Date.parse(webullRegularSession.closeAt),
+            maximumFreshAgeMs: request.maximumQuoteAgeMs,
+          }
     return {
       request,
       symbols,
@@ -627,6 +642,7 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
                 : symbols,
               rangeEndMs,
               observedAtMs,
+              webullMqttQuery,
             ),
       bars,
       quotes,

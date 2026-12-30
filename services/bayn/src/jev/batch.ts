@@ -1,3 +1,4 @@
+import { RecordedEntryFeatureFlagsSchema } from '../feature-flags/catalog'
 import { SessionReentryHistorySchema } from './session-reentry-policy'
 import { compositeEntryJudgmentPolicy } from './composite-questions'
 import {
@@ -88,6 +89,7 @@ const PlanBindingSchema = Schema.Struct({
   authorityGenerationHash: Sha256Schema,
   observationHash: Sha256Schema,
   protocolHash: Sha256Schema,
+  featureFlags: Schema.optionalKey(RecordedEntryFeatureFlagsSchema),
   sessionReentry: Schema.optionalKey(SessionReentryHistorySchema),
   snapshotId: Sha256Schema,
   observedAt: UtcInstantSchema,

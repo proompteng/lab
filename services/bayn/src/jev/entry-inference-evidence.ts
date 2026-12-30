@@ -1,6 +1,11 @@
 import { types } from 'node:util'
 import { hasBoxChartProtocol, usesXenonJevSystemOneFilter } from './protocol-features'
-import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
+import {
+  buildRetainedV60XenonJevRequestFromEntryInput,
+  buildV59XenonJevRequestFromEntryInput,
+  type BuiltV59XenonCandidateRequest,
+} from './v59-xenon-candidate-request'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import {
   ChartStageInferenceSchema,
   ChartStageUsageSchema,
@@ -262,14 +267,13 @@ export const attachTransitionVerifiedRequest = (
 export const readTransitionVerifiedRequest = (transition: unknown): JevEvaluationRequest | undefined =>
   transitionVerifiedRequestSlot.get(transition)
 
-const decodeXenonV59EntryHandoff = (
+const verifyXenonV59HandoffAgainstBuilt = (
   source: Omit<EntrySource, 'input'> & { readonly input: EntryInferenceMaterial },
   input: unknown,
   inputHash: string,
+  built: BuiltV59XenonCandidateRequest,
 ) =>
   Result.gen(function* () {
-    if (isAuthenticatedXenonV59EntryHandoff(source, inputHash, input)) return input
-    const built = yield* buildV59XenonJevRequestFromEntryInput(source.input)
     const maybeReady =
       typeof input === 'object' &&
       input !== null &&
@@ -346,6 +350,31 @@ const decodeXenonV59EntryHandoff = (
         return yield* invalid('Xenon v59 handoff changes the single-stage Jev request')
     }
     return authenticateXenonV59EntryHandoff(source, inputHash, handoff)
+  })
+
+const decodeXenonV59EntryHandoff = (
+  source: Omit<EntrySource, 'input'> & { readonly input: EntryInferenceMaterial },
+  input: unknown,
+  inputHash: string,
+) =>
+  Result.gen(function* () {
+    if (isAuthenticatedXenonV59EntryHandoff(source, inputHash, input)) return input
+    const built = yield* buildV59XenonJevRequestFromEntryInput(source.input)
+    const primary = verifyXenonV59HandoffAgainstBuilt(source, input, inputHash, built)
+    if (Result.isSuccess(primary)) return primary.success
+    if (
+      isV60PaperXenonProtocol(source.input.protocol) &&
+      typeof input === 'object' &&
+      input !== null &&
+      'visualRequestHash' in input &&
+      input.visualRequestHash !== built.chartHash
+    ) {
+      const retained = yield* buildRetainedV60XenonJevRequestFromEntryInput(source.input)
+      if (input.visualRequestHash === retained.chartHash) {
+        return yield* verifyXenonV59HandoffAgainstBuilt(source, input, inputHash, retained)
+      }
+    }
+    return yield* primary
   })
 
 const decodeBoxEntryHandoff = (

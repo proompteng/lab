@@ -257,12 +257,15 @@ const entryPriceOf = (funded: FundedXenonEntry): bigint =>
 const runV60Target = async (fixture: ReturnType<typeof makeV60Fixture>) => {
   const batch = await buildBatchResultForFixture(fixture, TRIPLE_RISK_FLAGS)
   return Result.getOrThrow(
-    decideJevEntry({
-      observation: fixture.observation.payload,
-      batchPlan: batch.plan,
-      batchResult: batch.batchResult,
-      decidedAt: batch.decidedAt,
-    }),
+    decideJevEntry(
+      {
+        observation: fixture.observation.payload,
+        batchPlan: batch.plan,
+        batchResult: batch.batchResult,
+        decidedAt: batch.decidedAt,
+      },
+      { featureFlags: TRIPLE_RISK_FLAGS },
+    ),
   )
 }
 
@@ -845,12 +848,15 @@ describe('V60 compileJevEntry stop floor, spread-crossed target, freshness, and 
     const fixture = makeScaleFixture({ minute: 180, shortAllowed: false, barVolume: 500_000 })
     const batch = await buildBatchResultForFixture(fixture, TRIPLE_RISK_FLAGS)
     const target = Result.getOrThrow(
-      decideJevEntry({
-        observation: fixture.observation.payload,
-        batchPlan: batch.plan,
-        batchResult: batch.batchResult,
-        decidedAt: batch.decidedAt,
-      }),
+      decideJevEntry(
+        {
+          observation: fixture.observation.payload,
+          batchPlan: batch.plan,
+          batchResult: batch.batchResult,
+          decidedAt: batch.decidedAt,
+        },
+        { featureFlags: TRIPLE_RISK_FLAGS },
+      ),
     )
     const sym = target.selectedSymbols[0]!
     expect(sym).toBeDefined()

@@ -1039,4 +1039,111 @@ class LatestMarketDataTest {
         client.close()
       }
     }
+
+  @Test
+  fun `live supplemental websocket symbols skip duplicate REST polls and resume immediately on disconnect`() =
+    runBlocking {
+      val splitConfig =
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "SYMBOLS" to "AAPL,AMD,SPY",
+            "ALPACA_MARKET_DATA_QUOTES_SYMBOLS" to "AAPL,SPY",
+            "ALPACA_MARKET_DATA_TRADES_SYMBOLS" to "SPY",
+            "ALPACA_LATEST_QUOTE_SYMBOLS" to "AMD",
+            "ALPACA_LATEST_TRADE_SYMBOLS" to "AAPL,AMD",
+          ),
+        )
+      val quotes =
+        fixture
+          .getValue("quotesResponse")
+          .jsonObject
+          .getValue("quotes")
+          .jsonObject
+      val amdQuoteOnly = JsonObject(mapOf("quotes" to JsonObject(mapOf("AMD" to quotes.getValue("AMD"))))).toString()
+      val trades =
+        fixture
+          .getValue("tradesResponse")
+          .jsonObject
+          .getValue("trades")
+          .jsonObject
+      val requestedByChannel = mutableListOf<Pair<String, String>>()
+      val liveWs =
+        mutableMapOf<String, Map<String, Long>>(
+          "quotes" to mapOf("AMD" to observedAt.toEpochMilli()),
+          "trades" to mapOf("AAPL" to observedAt.toEpochMilli()),
+        )
+      val client =
+        HttpClient(
+          MockEngine { request ->
+            val channel = request.url.encodedPath.split('/')[3]
+            val symbols = requireNotNull(request.url.parameters["symbols"])
+            requestedByChannel += channel to symbols
+            if (channel == "quotes") {
+              respond(amdQuoteOnly)
+            } else {
+              val body =
+                JsonObject(
+                  mapOf(
+                    "trades" to
+                      JsonObject(
+                        symbols.split(",").associateWith { trades.getValue(it) },
+                      ),
+                  ),
+                ).toString()
+              respond(body)
+            }
+          },
+        )
+      try {
+        var now = observedAt.toEpochMilli()
+        val poller =
+          LatestMarketDataPoller(
+            requireNotNull(splitConfig.latestMarketData),
+            splitConfig.alpacaBaseUrl,
+            AlpacaRestClient(splitConfig, client),
+            nowMs = { now },
+            liveWebsocketEventAtMsByChannel = { liveWs.toMap() },
+          )
+        val delivered = mutableListOf<Envelope<JsonElement>>()
+        // Quotes channel is fully covered by a fresh Kafka-acked supplemental WS event so no HTTP request is issued;
+        // trades polls only AMD.
+        poller.poll(SeqTracker()::next) { delivered += it }
+        assertEquals(listOf("trades" to "AMD"), requestedByChannel)
+        assertEquals(listOf("AMD"), delivered.map { it.symbol })
+        val coveredState = poller.coverage()
+        assertEquals(emptyList(), coveredState.unavailableSymbols["quotes"])
+        assertEquals(emptyList(), coveredState.unavailableSymbols["trades"])
+
+        // When a supplemental WS delivery ages past maximumAgeMs (10s), unavailability and REST polling resume.
+        now += 10_001
+        assertEquals(listOf("AMD"), poller.coverage().unavailableSymbols["quotes"])
+        assertEquals(listOf("AAPL", "AMD"), poller.coverage().unavailableSymbols["trades"])
+        requestedByChannel.clear()
+        poller.poll(SeqTracker()::next) { error("stale fixture sample must not publish") }
+        assertEquals(
+          listOf("quotes" to "AMD", "trades" to "AAPL,AMD"),
+          requestedByChannel.sortedBy { it.first },
+        )
+
+        // Reset clock to fixture time and clear supplemental WS deliveries (e.g. silent/never-delivered or disconnect):
+        // REST polling resumes immediately for AMD quote and AAPL trade.
+        now = observedAt.toEpochMilli()
+        liveWs.clear()
+        requestedByChannel.clear()
+        delivered.clear()
+        poller.poll(SeqTracker()::next) { delivered += it }
+        assertEquals(
+          listOf("quotes" to "AMD", "trades" to "AAPL,AMD"),
+          requestedByChannel.sortedBy { it.first },
+        )
+        assertEquals(
+          listOf("quotes" to "AMD", "trades" to "AAPL"),
+          delivered.map { it.channel to it.symbol }.sortedWith(compareBy({ it.first }, { it.second })),
+        )
+      } finally {
+        client.close()
+      }
+    }
 }
