@@ -27,7 +27,11 @@ export type ExecutionMutationExecutor<E, R> = {
     submitExpiresAt: string,
   ) => Effect.Effect<MutationEvent, E, R>
   readonly cancel?: (intentId: string, consistencyDelayMs: number) => Effect.Effect<MutationEvent, E, R>
-  readonly recover: (intentId: string, operation: MutationOperation) => Effect.Effect<MutationEvent, E, R>
+  readonly recover: (
+    intentId: string,
+    operation: MutationOperation,
+    options?: { readonly preserveBrokerStateCache?: boolean },
+  ) => Effect.Effect<MutationEvent, E, R>
 }
 
 export interface MutationRunnerErrorInput {
@@ -92,6 +96,7 @@ export interface ExecuteMutationIntentInput<E, R> {
   readonly action: MutationAction
   readonly submitExpiresAt?: string | undefined
   readonly now?: Effect.Effect<string, never, R>
+  readonly preserveBrokerStateCache?: boolean
 }
 
 class UnresolvedMutationIntentError extends Data.TaggedError('UnresolvedMutationIntentError')<{
@@ -188,14 +193,20 @@ export const executeMutationIntentWithExecutor = <E, R>(
         event = existing
         break
       case 'Lookup':
-        event = yield* executor.recover(intentId, operation).pipe(
-          Effect.mapError((cause) =>
-            mutationRunnerError({
-              message: `lookup-only execution ${operation.toLowerCase()} recovery failed`,
-              cause,
-            }),
-          ),
-        )
+        event = yield* executor
+          .recover(
+            intentId,
+            operation,
+            input.preserveBrokerStateCache === true ? { preserveBrokerStateCache: true } : undefined,
+          )
+          .pipe(
+            Effect.mapError((cause) =>
+              mutationRunnerError({
+                message: `lookup-only execution ${operation.toLowerCase()} recovery failed`,
+                cause,
+              }),
+            ),
+          )
         break
       default:
         return yield* mutationRunnerError({
@@ -234,6 +245,7 @@ export const executeMutationIntent = (
   cancellationAdmission?: ExpiredEntryCancellationAdmission,
   protectionClose?: PreparedProtectionClose,
   regularEquityCloseAt?: string,
+  preserveBrokerStateCache?: boolean,
 ): Effect.Effect<MutationIntentExecutionResult, CycleRunnerError, MutationStore> =>
   executeMutationIntentWithExecutor({
     executor: {
@@ -251,6 +263,7 @@ export const executeMutationIntent = (
     action,
     submitExpiresAt,
     now: currentUtcInstant,
+    ...(preserveBrokerStateCache === true ? { preserveBrokerStateCache: true } : {}),
   })
 
 /** A local continuation may confirm an accepted cancel; it cannot issue another broker mutation. */

@@ -246,6 +246,7 @@ export const makeCaptureLeaseStore = (
             SELECT max(mutation.occurred_at) + ${mutationConsistencyDelayMs} * interval '1 millisecond'
             FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
             WHERE intent.account_id = broker_observations.account_id
+              AND NOT ${readOnlyTerminalSubmitRecovery(sql)}
           ),
           (
             SELECT max(admitted_at) + ${mutationConsistencyDelayMs} * interval '1 millisecond'
@@ -402,6 +403,7 @@ export const makeCaptureLeaseStore = (
               SELECT claimed_at FROM broker_observation_captures
               WHERE account_id = ${accountId} AND generation = ${ticket.generation}
             )
+            AND NOT ${readOnlyTerminalSubmitRecovery(sql)}
         )
         AND NOT EXISTS (
           SELECT 1 FROM jev_be30_commands
