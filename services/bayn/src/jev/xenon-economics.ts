@@ -108,3 +108,112 @@ export const conservativeXenonEntryEconomics = (input: {
     }
     return result
   })
+
+/** Binds the conservative exposure reference price for both LONG (ask) and SHORT (bid) directions. */
+export const conservativeXenonExposurePriceMicros = (input: {
+  readonly side: 'LONG' | 'SHORT'
+  readonly entryPriceMicros: bigint
+  readonly bidMicros: bigint
+  readonly askMicros: bigint
+  readonly recoveredWideQuote: boolean
+}): bigint => {
+  if (input.recoveredWideQuote) return input.entryPriceMicros
+  const refMicros = input.side === 'SHORT' ? input.bidMicros : input.askMicros
+  return refMicros > input.entryPriceMicros ? refMicros : input.entryPriceMicros
+}
+
+/** Finds the maximal whole-share quantity fitting exposure, conservative stop-limit risk, optional BP, and minima. */
+export const maxExecutableV60Shares = (input: {
+  readonly protocol: JevProtocolMaterial
+  readonly symbol: string
+  readonly side: 'LONG' | 'SHORT'
+  readonly feeAt: string
+  readonly entryPriceMicros: bigint
+  readonly exposurePriceMicros: bigint
+  readonly stopLimitPriceMicros: bigint
+  readonly upperShares: bigint
+  readonly maxSymbolExposureMicros: bigint
+  readonly riskBudgetMicros: bigint
+  readonly buyingPowerMicros?: bigint
+  readonly minimumBuyNotionalMicros?: bigint
+}) =>
+  Result.gen(function* () {
+    const perSharePriceRisk =
+      input.side === 'SHORT'
+        ? input.stopLimitPriceMicros - input.entryPriceMicros
+        : input.entryPriceMicros - input.stopLimitPriceMicros
+    if (
+      input.upperShares <= 0n ||
+      input.entryPriceMicros <= 0n ||
+      input.exposurePriceMicros < input.entryPriceMicros ||
+      input.maxSymbolExposureMicros <= 0n ||
+      input.riskBudgetMicros <= 0n ||
+      perSharePriceRisk <= 0n ||
+      (input.buyingPowerMicros !== undefined && input.buyingPowerMicros <= 0n)
+    ) {
+      return { shares: 0n, econ: undefined as ConservativeXenonEntryEconomics | undefined }
+    }
+    let upper = input.upperShares
+    const maxExposureShares = input.maxSymbolExposureMicros / input.exposurePriceMicros
+    if (maxExposureShares < upper) upper = maxExposureShares
+    const maxRiskShares = input.riskBudgetMicros / perSharePriceRisk
+    if (maxRiskShares < upper) upper = maxRiskShares
+    if (input.buyingPowerMicros !== undefined) {
+      const maxBpShares =
+        input.side === 'SHORT'
+          ? (input.buyingPowerMicros * 2n) / (3n * input.exposurePriceMicros)
+          : input.buyingPowerMicros / input.exposurePriceMicros
+      if (maxBpShares < upper) upper = maxBpShares
+    }
+    if (upper <= 0n) {
+      return { shares: 0n, econ: undefined as ConservativeXenonEntryEconomics | undefined }
+    }
+    const evalAt = (shares: bigint) =>
+      conservativeXenonEntryEconomics({
+        protocol: input.protocol,
+        symbol: input.symbol,
+        side: input.side,
+        feeAt: input.feeAt,
+        entryPriceMicros: input.entryPriceMicros,
+        exposurePriceMicros: input.exposurePriceMicros,
+        stopLimitPriceMicros: input.stopLimitPriceMicros,
+        shares,
+      })
+    const fits = (econ: ConservativeXenonEntryEconomics): boolean =>
+      econ.conservativeStopLossMicros <= input.riskBudgetMicros &&
+      econ.exposureNotionalMicros <= input.maxSymbolExposureMicros &&
+      (input.buyingPowerMicros === undefined || econ.requiredBuyingPowerMicros <= input.buyingPowerMicros)
+    const finalize = (shares: bigint, econ: ConservativeXenonEntryEconomics | undefined) => {
+      if (shares <= 0n || econ === undefined) {
+        return { shares: 0n, econ: undefined as ConservativeXenonEntryEconomics | undefined }
+      }
+      if (input.minimumBuyNotionalMicros !== undefined) {
+        const meetsMin =
+          econ.side === 'SHORT'
+            ? econ.saleNetProceedsMicros > 0n
+            : econ.notionalMicros >= input.minimumBuyNotionalMicros
+        if (!meetsMin) {
+          return { shares: 0n, econ: undefined as ConservativeXenonEntryEconomics | undefined }
+        }
+      }
+      return { shares, econ }
+    }
+    const upperEcon = yield* evalAt(upper)
+    if (fits(upperEcon)) return finalize(upper, upperEcon)
+    let low = 0n
+    let high = upper - 1n
+    let bestShares = 0n
+    let bestEcon: ConservativeXenonEntryEconomics | undefined
+    while (low < high) {
+      const mid = (low + high + 1n) / 2n
+      const econ = yield* evalAt(mid)
+      if (fits(econ)) {
+        low = mid
+        bestShares = mid
+        bestEcon = econ
+      } else {
+        high = mid - 1n
+      }
+    }
+    return finalize(bestShares, bestEcon)
+  })

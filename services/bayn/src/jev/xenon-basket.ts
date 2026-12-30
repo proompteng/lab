@@ -25,7 +25,7 @@ import type { evaluateXenonPlanWithFullBasket, XenonCandidateFeatureContext } fr
 import { evaluateFundedF1Pair } from '../strategy/xenon-intraday-core/opening-pair-economics'
 import {
   fundXenonEntry,
-  maxExecutableV60Shares,
+  v60HeldP2ScaleCapPpb,
   type FundedXenonEntry,
   type XenonFundingObservation,
 } from './xenon-orders'
@@ -318,54 +318,19 @@ export const selectFundedXenonBasket = (
           heldCapPpb = minBigInt(heldCapPpb, (heldDirFillNotionalMicros * BASKET_SCALE_DENOM) / heldDirPlannedMicros)
         }
       } else {
-        for (const order of heldBasketOrders) {
-          const pos = heldPositionBySymbol.get(order.symbol)
-          if (pos === undefined || order.notionalMicros <= 0n) continue
-          const absQtyAtoms = absBigInt(BigInt(pos.quantityAtoms))
-          if (absQtyAtoms === 0n) continue
-          const avgEntryMicros = BigInt(pos.averageEntryPriceMicros)
-          const fillNotionalMicros = (absQtyAtoms * avgEntryMicros) / quantityScale
-          const heldWholeShares = absQtyAtoms / quantityScale
-          const unitPriceMicros = maxBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
-          let effectiveTargetMicros = order.notionalMicros
-          if (isP2Plan && unitPriceMicros > 0n) {
-            const heldEntryPriceMicros =
-              order.side === 'SHORT'
-                ? minBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
-                : maxBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
-            const heldExposurePriceMicros = maxBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
-            const nominalWholeShares = heldEntryPriceMicros > 0n ? order.notionalMicros / heldEntryPriceMicros : 0n
-            const maxSymbolWeightBps = BigInt(Math.round(observation.protocol.maximumSymbolWeight * 10_000))
-            const maxSymbolWeightShares =
-              equityMicros > 0n && heldEntryPriceMicros > 0n
-                ? (equityMicros * maxSymbolWeightBps) / (10_000n * heldEntryPriceMicros)
-                : 0n
-            const heldUpperShares = minBigInt(nominalWholeShares, maxSymbolWeightShares)
-            const execFit = yield* maxExecutableV60Shares({
-              protocol: observation.protocol,
-              symbol: order.symbol,
-              side: order.side,
-              feeAt: observation.snapshot.manifest.rangeEndAt,
-              entryPriceMicros: heldEntryPriceMicros,
-              exposurePriceMicros: heldExposurePriceMicros,
-              stopLimitPriceMicros: order.bracketMicros.stopLimitPriceMicros,
-              upperShares: heldUpperShares,
-              maxSymbolExposureMicros: maxSymbolMicros,
-              riskBudgetMicros: capacity.perOrderRiskBudgetMicros,
-            })
-            if (execFit.shares > 0n && heldWholeShares >= execFit.shares) continue
-            if (execFit.shares < nominalWholeShares) {
-              effectiveTargetMicros = minBigInt(order.notionalMicros, execFit.shares * unitPriceMicros)
-            }
-          }
-          if (
-            effectiveTargetMicros > 0n &&
-            fillNotionalMicros < effectiveTargetMicros &&
-            (heldWholeShares + 1n) * unitPriceMicros <= effectiveTargetMicros
-          ) {
-            heldCapPpb = minBigInt(heldCapPpb, (fillNotionalMicros * BASKET_SCALE_DENOM) / effectiveTargetMicros)
-          }
-        }
+        heldCapPpb = minBigInt(
+          heldCapPpb,
+          yield* v60HeldP2ScaleCapPpb({
+            protocol: observation.protocol,
+            feeAt: observation.snapshot.manifest.rangeEndAt,
+            equityMicros,
+            maxSymbolExposureMicros: maxSymbolMicros,
+            perOrderRiskBudgetMicros: capacity.perOrderRiskBudgetMicros,
+            positions: observation.portfolio?.brokerState.positions ?? [],
+            heldOrders: heldBasketOrders,
+            useExecutableRiskCap: isP2Plan,
+          }),
+        )
       }
 
       // Probe proportional funding before testing a larger order against size-sensitive liquidity gates.
@@ -513,13 +478,15 @@ export const selectFundedXenonBasket = (
                 }),
           }).admitted)
 
+      const minimumBuyNotionalMicros = BigInt(observation.protocol.executionModel.precision.minimumBuyNotionalMicros)
       const minOneSharePpbFor = (
         entries: readonly { readonly order: XenonPlannedEnterOrder; readonly entryPriceMicros: bigint }[],
       ): bigint => {
         let minPpb = 1n
         for (const { order, entryPriceMicros } of entries) {
           if (order.notionalMicros <= 0n || entryPriceMicros <= 0n) continue
-          const neededNotional = ((entryPriceMicros + CENT_MICROS - 1n) / CENT_MICROS) * CENT_MICROS
+          const minFloor = order.side === 'SHORT' ? entryPriceMicros : maxBigInt(entryPriceMicros, minimumBuyNotionalMicros)
+          const neededNotional = ((minFloor + CENT_MICROS - 1n) / CENT_MICROS) * CENT_MICROS
           const legMinPpb = (neededNotional * BASKET_SCALE_DENOM + order.notionalMicros - 1n) / order.notionalMicros
           if (legMinPpb > minPpb) minPpb = legMinPpb
         }
