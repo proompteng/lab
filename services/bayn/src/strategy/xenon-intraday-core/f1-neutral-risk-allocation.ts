@@ -184,7 +184,9 @@ export const estimatePreSignalCorrelationMatrix = (
   }
 
   const shrinkKeep = clip(1 - config.correlationShrinkage, 0, 1)
-  const correlation: number[][] = Array.from({ length: k }, (_, i) => Array.from({ length: k }, (_, j) => (i === j ? 1 : 0)))
+  const correlation: number[][] = Array.from({ length: k }, (_, i) =>
+    Array.from({ length: k }, (_, j) => (i === j ? 1 : 0)),
+  )
   for (let i = 0; i < k; i++) {
     for (let j = i + 1; j < k; j++) {
       const ci = returns[i]!
@@ -259,7 +261,10 @@ const unappliedResult = (
   })
   const gross = allocatedLegs.reduce((s, l) => s + l.allocatedNotionalUsd, 0)
   const bp = allocatedLegs.reduce((s, l) => s + l.allocatedNotionalUsd * l.collateralMultiplier, 0)
-  const net = allocatedLegs.reduce((s, l) => s + (l.tag === 'F1_MEGA_HEDGE' ? -l.allocatedNotionalUsd : l.allocatedNotionalUsd), 0)
+  const net = allocatedLegs.reduce(
+    (s, l) => s + (l.tag === 'F1_MEGA_HEDGE' ? -l.allocatedNotionalUsd : l.allocatedNotionalUsd),
+    0,
+  )
   return {
     applied: false,
     reason,
@@ -324,7 +329,9 @@ export const allocateF1NeutralRiskBasket = (input: F1JointAllocationInput): F1Jo
   )
   if (corrEst === null) return unappliedResult(legs, config, 'INSUFFICIENT_RETURN_HISTORY')
 
-  const sigmas = legs.map((l) => Math.max(Number.isFinite(l.atr10Bps) ? l.atr10Bps : config.minAtrBpsFloor, config.minAtrBpsFloor) / 10_000)
+  const sigmas = legs.map(
+    (l) => Math.max(Number.isFinite(l.atr10Bps) ? l.atr10Bps : config.minAtrBpsFloor, config.minAtrBpsFloor) / 10_000,
+  )
   const cVec = legs.map((l) => collateralForSide(l.side, config))
   const signs = legs.map((l) => (l.tag === 'F1_MEGA_HEDGE' ? -1 : 1))
   const sigma: number[][] = Array.from({ length: k }, (_, i) =>
@@ -364,10 +371,7 @@ export const allocateF1NeutralRiskBasket = (input: F1JointAllocationInput): F1Jo
       }
       const rhoSe = clip(covSe / Math.max(sdS * sigmas[idx]!, VARIANCE_EPS), 0, config.maxAbsCorrelation)
       const rhoEh = clip(corrEst.correlation[idx]![hedgeIdx]!, 0, config.maxAbsCorrelation)
-      const bE = Math.max(
-        config.minEtfRiskBudgetWeight,
-        (1 - rhoSe * rhoSe) * (1 - ((cH - 1) / cH) * rhoEh * rhoEh),
-      )
+      const bE = Math.max(config.minEtfRiskBudgetWeight, (1 - rhoSe * rhoSe) * (1 - ((cH - 1) / cH) * rhoEh * rhoEh))
       stockToEtfCorrelation = rhoSe
       etfRiskBudgetWeight = bE
       bDir.push(bE)
@@ -395,7 +399,8 @@ export const allocateF1NeutralRiskBasket = (input: F1JointAllocationInput): F1Jo
   const rhoDh = Math.max(0, covDh / Math.max(sdD * sigmas[hedgeIdx]!, VARIANCE_EPS))
   const betaDh = Math.max(0, covDh / varH)
   const hedgeLeg = legs[hedgeIdx]!
-  const rtCostHedgeBps = 2 * Math.max(0, Number.isFinite(hedgeLeg.halfSpreadBps) ? hedgeLeg.halfSpreadBps : 0) + config.baseFeeBpsPerLeg
+  const rtCostHedgeBps =
+    2 * Math.max(0, Number.isFinite(hedgeLeg.halfSpreadBps) ? hedgeLeg.halfSpreadBps : 0) + config.baseFeeBpsPerLeg
   const atrHedgeBps = sigmas[hedgeIdx]! * 10_000
   const costEff = rhoDh > 0 ? Math.max(0, 1 - rtCostHedgeBps / Math.max(atrHedgeBps * rhoDh, 1)) : 0
   const rRaw = (betaDh / cH) * costEff
@@ -413,7 +418,7 @@ export const allocateF1NeutralRiskBasket = (input: F1JointAllocationInput): F1Jo
     raw[dirIdxs[a]!] = targetDirUsd * dUnit[a]!
   }
 
-  const lb = legs.map((l, i) => Math.min(minOrderNotionalUsd, baseW[i]!))
+  const lb = legs.map((_, i) => Math.min(minOrderNotionalUsd, baseW[i]!))
   const ub = legs.map((l, i) => Math.max(lb[i]!, Number.isFinite(l.maxNotionalUsd) ? l.maxNotionalUsd : baseW[i]!))
   const w = raw.map((val, i) => clip(val, lb[i]!, ub[i]!))
 

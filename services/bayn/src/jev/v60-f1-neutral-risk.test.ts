@@ -189,7 +189,15 @@ const makeF1Fixture = (options?: {
   const rawBars = raw.bars.map((bar) => {
     const barMinute = Math.round((Date.parse(bar.eventAt) - openMs) / 60_000)
     const close = barMinute === 0 ? Number(((100 + px) / 2).toFixed(4)) : px
-    return { ...bar, open: 100, close, high: Math.max(100, close) + 0.05, low: Math.min(100, close) - 0.05, vwap: close, volume: 50_000 }
+    return {
+      ...bar,
+      open: 100,
+      close,
+      high: Math.max(100, close) + 0.05,
+      low: Math.min(100, close) - 0.05,
+      vwap: close,
+      volume: 50_000,
+    }
   })
   const rawQuotes = raw.quotes.map((quote) => ({
     ...quote,
@@ -203,20 +211,26 @@ const makeF1Fixture = (options?: {
   const baseSession = v59SessionFixture(query.candidateSymbols, accountId, observedAt, openMs, true, true)
   const xenonHistory = baseSession.xenonHistory.map((day, i) => ({
     ...day,
-    symbols: perSymbol((symbol) => ({
+    symbols: perSymbol((symbol) => {
       // Deterministic non-degenerate varying returns per symbol so covariance matrix is well-conditioned.
-      close: 100 * (1 + direction * 0.01 * i + 0.002 * Math.sin(i * 1.7 + symbol.charCodeAt(0) * 0.3)),
-      volume: 100_000,
-      rangeBps: symbol === 'NVDA' || symbol === 'AVGO' ? 320 : symbol === 'QQQ' ? 150 : 180,
-      ...(i === 9
-        ? {
-            closingBars: Array.from(
-              { length: 30 },
-              (_, j) => [30 - j, 100 + direction * 9, 101 + direction * 9, 99 + direction * 9, 100 + direction * 9, 1000] as const,
-            ),
-          }
-        : {}),
-    })),
+      const close = Number(
+        (100 * (1 + direction * 0.01 * i + 0.002 * Math.sin(i * 1.7 + symbol.charCodeAt(0) * 0.3))).toFixed(4),
+      )
+      return {
+        close,
+        volume: 100_000,
+        rangeBps: symbol === 'NVDA' || symbol === 'AVGO' ? 320 : symbol === 'QQQ' ? 150 : 180,
+        ...(i === 9
+          ? {
+              closingBars: Array.from(
+                { length: 30 },
+                (_, j) =>
+                  [30 - j, close, Number((close + 1).toFixed(4)), Number((close - 1).toFixed(4)), close, 1000] as const,
+              ),
+            }
+          : {}),
+      }
+    }),
   }))
   const equityShortEligibility = perSymbol((symbol) => ({
     ...baseSession.equityShortEligibility[symbol]!,
@@ -242,6 +256,8 @@ const makeF1Fixture = (options?: {
     observation,
     owned,
     snapshot,
+    protocol,
+    observedAt,
     origin: originatingXenonDecisionMinute(minute, 2, document) ?? 1,
   }
 }
@@ -307,7 +323,9 @@ describe('V60 F1 neutral-risk integration and partial-fill non-reversal', () => 
       expect(sel.symbol).toBe(hedgeOrder.symbol)
       const shares = BigInt(sel.exitPlan.maximumQuantityAtoms) / quantityScale
       const levels = sel.exitPlan.levels
-      const entryPx = BigInt('minimumEntryPriceMicros' in levels ? levels.minimumEntryPriceMicros : levels.maximumEntryPriceMicros)
+      const entryPx = BigInt(
+        'minimumEntryPriceMicros' in levels ? levels.minimumEntryPriceMicros : levels.maximumEntryPriceMicros,
+      )
       const hedgeNotional = shares * entryPx
       const heldMv = 100n * 98_800_000n
       expect(hedgeNotional).toBeLessThan(heldMv)
@@ -332,7 +350,10 @@ describe('V60 F1 neutral-risk integration and partial-fill non-reversal', () => 
       ],
     })
     const fullDirPlan = Result.getOrThrow(
-      evaluateXenonPlanWithFullBasket(fullDirGrace.owned.verified, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+      evaluateXenonPlanWithFullBasket(fullDirGrace.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: OBSERVED_ON_FLAGS,
+      }),
     )
     const fullDirBatch = await buildBatchResultForFixture(fullDirGrace, OBSERVED_ON_FLAGS)
     const fullDirLookup = (symbol: string) => {
@@ -353,7 +374,9 @@ describe('V60 F1 neutral-risk integration and partial-fill non-reversal', () => 
     // Planned dir = ~$108k => hedge ratio ~0.31. Under mark-bounded scaling, max hedge scales by min(fill, mv)/planned!
     // Verify the exact bound: hedgeShares * entryLimit <= floor(heldMv * hedgePlanned / dirPlanned)
     const fullLevels = fullDirFunded.selected[0]!.exitPlan.levels
-    const fullEntryPx = BigInt('minimumEntryPriceMicros' in fullLevels ? fullLevels.minimumEntryPriceMicros : fullLevels.maximumEntryPriceMicros)
+    const fullEntryPx = BigInt(
+      'minimumEntryPriceMicros' in fullLevels ? fullLevels.minimumEntryPriceMicros : fullLevels.maximumEntryPriceMicros,
+    )
     const fullPlannedDir = dirOrders.reduce((s, o) => s + o.notionalMicros, 0n)
     const markScaledCapMicros = (350n * 98_800_000n * hedgeOrder.notionalMicros) / fullPlannedDir
     expect(fullHedgeShares * fullEntryPx).toBeLessThanOrEqual(markScaledCapMicros)
@@ -380,9 +403,7 @@ describe('V60 F1 neutral-risk integration and partial-fill non-reversal', () => 
       0,
     )
     expect(neutralGross).toBeLessThanOrEqual(278_717.01)
-    expect(
-      neutralPlan.fullOriginatingOrders.map((o) => (o.action === 'ENTER' ? o.notionalMicros : 0n)),
-    ).not.toEqual(
+    expect(neutralPlan.fullOriginatingOrders.map((o) => (o.action === 'ENTER' ? o.notionalMicros : 0n))).not.toEqual(
       defaultPlan.fullOriginatingOrders.map((o) => (o.action === 'ENTER' ? o.notionalMicros : 0n)),
     )
   })

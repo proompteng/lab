@@ -1215,7 +1215,8 @@ export class XenonIntradayCorePlanner {
                 canBuildInputs = false
                 break
               }
-              const obsLiq = obsQuotes === undefined ? null : observedSideLiquidity(obsQuotes[si], enter.side === 'LONG' ? 1 : -1)
+              const obsLiq =
+                obsQuotes === undefined ? null : observedSideLiquidity(obsQuotes[si], enter.side === 'LONG' ? 1 : -1)
               const halfSpreadBps = obsLiq !== null ? obsLiq.halfSpreadBps : meta.baseHalfSpreadBps
               const stopPct = enter.bracketMicros.stopDistanceBps / 10_000
               const maxNotionalUsd = ((this.sizing.riskBudgetBps / 10_000) * this.equityUsd) / stopPct

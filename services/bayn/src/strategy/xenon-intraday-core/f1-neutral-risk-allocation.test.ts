@@ -29,7 +29,10 @@ const buildPriorCloses = (returnsMatrix: readonly (readonly number[])[], start =
 }
 
 /** Deterministic factor series with orthogonal noise so sample correlations match economic structure. */
-const makeFactorCloses = (nReturns: number, loadings: readonly { readonly mkt: number; readonly semi: number; readonly idio: number; readonly seed: number }[]) => {
+const makeFactorCloses = (
+  nReturns: number,
+  loadings: readonly { readonly mkt: number; readonly semi: number; readonly idio: number; readonly seed: number }[],
+) => {
   const series = (seed: number, len: number): number[] => {
     let x = seed >>> 0
     const out: number[] = []
@@ -47,9 +50,7 @@ const makeFactorCloses = (nReturns: number, loadings: readonly { readonly mkt: n
   const idioByLeg = loadings.map((l) => series(l.seed, nReturns))
   const returnsMatrix: number[][] = []
   for (let t = 0; t < nReturns; t++) {
-    returnsMatrix.push(
-      loadings.map((l, i) => l.mkt * fMkt[t]! + l.semi * fSemi[t]! + l.idio * idioByLeg[i]![t]!),
-    )
+    returnsMatrix.push(loadings.map((l, i) => l.mkt * fMkt[t]! + l.semi * fSemi[t]! + l.idio * idioByLeg[i]![t]!))
   }
   const closes = buildPriorCloses(returnsMatrix)
   return loadings.map((_, i) => closes.map((row) => row[i]!))
@@ -126,10 +127,46 @@ describe('f1 neutral-risk joint allocation', () => {
     ])
     const highOverlap = allocateF1NeutralRiskBasket({
       legs: makeLegs([
-        { symbol: 'MSFT', tag: 'F1_MEGA_HEDGE', side: 'SHORT', baselineNotionalUsd: 66_300, maxNotionalUsd: 114_766, atr10Bps: 180, halfSpreadBps: 1.35, priorCloses: hHigh! },
-        { symbol: 'NVDA', tag: 'F1_DIR_SEMI', side: 'LONG', baselineNotionalUsd: 66_300, maxNotionalUsd: 114_766, atr10Bps: 350, halfSpreadBps: 0.85, priorCloses: s1High! },
-        { symbol: 'AVGO', tag: 'F1_DIR_SEMI', side: 'LONG', baselineNotionalUsd: 66_300, maxNotionalUsd: 114_766, atr10Bps: 300, halfSpreadBps: 1.25, priorCloses: s2High! },
-        { symbol: 'QQQ', tag: 'F1_DIR_ETF', side: 'LONG', baselineNotionalUsd: 79_817, maxNotionalUsd: 114_766, atr10Bps: 150, halfSpreadBps: 0.4, priorCloses: eHigh! },
+        {
+          symbol: 'MSFT',
+          tag: 'F1_MEGA_HEDGE',
+          side: 'SHORT',
+          baselineNotionalUsd: 66_300,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 180,
+          halfSpreadBps: 1.35,
+          priorCloses: hHigh!,
+        },
+        {
+          symbol: 'NVDA',
+          tag: 'F1_DIR_SEMI',
+          side: 'LONG',
+          baselineNotionalUsd: 66_300,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 350,
+          halfSpreadBps: 0.85,
+          priorCloses: s1High!,
+        },
+        {
+          symbol: 'AVGO',
+          tag: 'F1_DIR_SEMI',
+          side: 'LONG',
+          baselineNotionalUsd: 66_300,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 300,
+          halfSpreadBps: 1.25,
+          priorCloses: s2High!,
+        },
+        {
+          symbol: 'QQQ',
+          tag: 'F1_DIR_ETF',
+          side: 'LONG',
+          baselineNotionalUsd: 79_817,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 150,
+          halfSpreadBps: 0.4,
+          priorCloses: eHigh!,
+        },
       ]),
       netBudgetUsd: 267_569,
       grossBudgetUsd: 278_717,
@@ -144,10 +181,46 @@ describe('f1 neutral-risk joint allocation', () => {
     ])
     const lowOverlap = allocateF1NeutralRiskBasket({
       legs: makeLegs([
-        { symbol: 'MSFT', tag: 'F1_MEGA_HEDGE', side: 'SHORT', baselineNotionalUsd: 66_300, maxNotionalUsd: 114_766, atr10Bps: 180, halfSpreadBps: 1.35, priorCloses: hLow! },
-        { symbol: 'NVDA', tag: 'F1_DIR_SEMI', side: 'LONG', baselineNotionalUsd: 66_300, maxNotionalUsd: 114_766, atr10Bps: 350, halfSpreadBps: 0.85, priorCloses: s1Low! },
-        { symbol: 'AVGO', tag: 'F1_DIR_SEMI', side: 'LONG', baselineNotionalUsd: 66_300, maxNotionalUsd: 114_766, atr10Bps: 300, halfSpreadBps: 1.25, priorCloses: s2Low! },
-        { symbol: 'IWM', tag: 'F1_DIR_ETF', side: 'LONG', baselineNotionalUsd: 79_817, maxNotionalUsd: 114_766, atr10Bps: 160, halfSpreadBps: 0.4, priorCloses: eLow! },
+        {
+          symbol: 'MSFT',
+          tag: 'F1_MEGA_HEDGE',
+          side: 'SHORT',
+          baselineNotionalUsd: 66_300,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 180,
+          halfSpreadBps: 1.35,
+          priorCloses: hLow!,
+        },
+        {
+          symbol: 'NVDA',
+          tag: 'F1_DIR_SEMI',
+          side: 'LONG',
+          baselineNotionalUsd: 66_300,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 350,
+          halfSpreadBps: 0.85,
+          priorCloses: s1Low!,
+        },
+        {
+          symbol: 'AVGO',
+          tag: 'F1_DIR_SEMI',
+          side: 'LONG',
+          baselineNotionalUsd: 66_300,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 300,
+          halfSpreadBps: 1.25,
+          priorCloses: s2Low!,
+        },
+        {
+          symbol: 'IWM',
+          tag: 'F1_DIR_ETF',
+          side: 'LONG',
+          baselineNotionalUsd: 79_817,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 160,
+          halfSpreadBps: 0.4,
+          priorCloses: eLow!,
+        },
       ]),
       netBudgetUsd: 267_569,
       grossBudgetUsd: 278_717,
@@ -178,10 +251,46 @@ describe('f1 neutral-risk joint allocation', () => {
     ])
     const longF1 = allocateF1NeutralRiskBasket({
       legs: makeLegs([
-        { symbol: 'MSFT', tag: 'F1_MEGA_HEDGE', side: 'SHORT', baselineNotionalUsd: 66_300, maxNotionalUsd: 114_766, atr10Bps: 180, halfSpreadBps: 1.35, priorCloses: hC! },
-        { symbol: 'NVDA', tag: 'F1_DIR_SEMI', side: 'LONG', baselineNotionalUsd: 66_300, maxNotionalUsd: 114_766, atr10Bps: 350, halfSpreadBps: 0.85, priorCloses: s1C! },
-        { symbol: 'AVGO', tag: 'F1_DIR_SEMI', side: 'LONG', baselineNotionalUsd: 66_300, maxNotionalUsd: 114_766, atr10Bps: 300, halfSpreadBps: 1.25, priorCloses: s2C! },
-        { symbol: 'QQQ', tag: 'F1_DIR_ETF', side: 'LONG', baselineNotionalUsd: 79_817, maxNotionalUsd: 114_766, atr10Bps: 150, halfSpreadBps: 0.4, priorCloses: eC! },
+        {
+          symbol: 'MSFT',
+          tag: 'F1_MEGA_HEDGE',
+          side: 'SHORT',
+          baselineNotionalUsd: 66_300,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 180,
+          halfSpreadBps: 1.35,
+          priorCloses: hC!,
+        },
+        {
+          symbol: 'NVDA',
+          tag: 'F1_DIR_SEMI',
+          side: 'LONG',
+          baselineNotionalUsd: 66_300,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 350,
+          halfSpreadBps: 0.85,
+          priorCloses: s1C!,
+        },
+        {
+          symbol: 'AVGO',
+          tag: 'F1_DIR_SEMI',
+          side: 'LONG',
+          baselineNotionalUsd: 66_300,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 300,
+          halfSpreadBps: 1.25,
+          priorCloses: s2C!,
+        },
+        {
+          symbol: 'QQQ',
+          tag: 'F1_DIR_ETF',
+          side: 'LONG',
+          baselineNotionalUsd: 79_817,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 150,
+          halfSpreadBps: 0.4,
+          priorCloses: eC!,
+        },
       ]),
       netBudgetUsd: 267_569,
       grossBudgetUsd: 278_717,
@@ -189,10 +298,46 @@ describe('f1 neutral-risk joint allocation', () => {
     })
     const shortF1 = allocateF1NeutralRiskBasket({
       legs: makeLegs([
-        { symbol: 'MSFT', tag: 'F1_MEGA_HEDGE', side: 'LONG', baselineNotionalUsd: 66_300, maxNotionalUsd: 114_766, atr10Bps: 180, halfSpreadBps: 1.35, priorCloses: hC! },
-        { symbol: 'NVDA', tag: 'F1_DIR_SEMI', side: 'SHORT', baselineNotionalUsd: 66_300, maxNotionalUsd: 114_766, atr10Bps: 350, halfSpreadBps: 0.85, priorCloses: s1C! },
-        { symbol: 'AVGO', tag: 'F1_DIR_SEMI', side: 'SHORT', baselineNotionalUsd: 66_300, maxNotionalUsd: 114_766, atr10Bps: 300, halfSpreadBps: 1.25, priorCloses: s2C! },
-        { symbol: 'QQQ', tag: 'F1_DIR_ETF', side: 'SHORT', baselineNotionalUsd: 79_817, maxNotionalUsd: 114_766, atr10Bps: 150, halfSpreadBps: 0.4, priorCloses: eC! },
+        {
+          symbol: 'MSFT',
+          tag: 'F1_MEGA_HEDGE',
+          side: 'LONG',
+          baselineNotionalUsd: 66_300,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 180,
+          halfSpreadBps: 1.35,
+          priorCloses: hC!,
+        },
+        {
+          symbol: 'NVDA',
+          tag: 'F1_DIR_SEMI',
+          side: 'SHORT',
+          baselineNotionalUsd: 66_300,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 350,
+          halfSpreadBps: 0.85,
+          priorCloses: s1C!,
+        },
+        {
+          symbol: 'AVGO',
+          tag: 'F1_DIR_SEMI',
+          side: 'SHORT',
+          baselineNotionalUsd: 66_300,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 300,
+          halfSpreadBps: 1.25,
+          priorCloses: s2C!,
+        },
+        {
+          symbol: 'QQQ',
+          tag: 'F1_DIR_ETF',
+          side: 'SHORT',
+          baselineNotionalUsd: 79_817,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 150,
+          halfSpreadBps: 0.4,
+          priorCloses: eC!,
+        },
       ]),
       netBudgetUsd: 267_569,
       grossBudgetUsd: 278_717,
@@ -221,10 +366,46 @@ describe('f1 neutral-risk joint allocation', () => {
 
     const noisy = allocateF1NeutralRiskBasket({
       legs: makeLegs([
-        { symbol: 'TSLA', tag: 'F1_MEGA_HEDGE', side: 'SHORT', baselineNotionalUsd: 66_300, maxNotionalUsd: 114_766, atr10Bps: 400, halfSpreadBps: 1.5, priorCloses: noisyH! },
-        { symbol: 'NVDA', tag: 'F1_DIR_SEMI', side: 'LONG', baselineNotionalUsd: 66_300, maxNotionalUsd: 114_766, atr10Bps: 350, halfSpreadBps: 0.85, priorCloses: s1! },
-        { symbol: 'AVGO', tag: 'F1_DIR_SEMI', side: 'LONG', baselineNotionalUsd: 66_300, maxNotionalUsd: 114_766, atr10Bps: 300, halfSpreadBps: 1.25, priorCloses: s2! },
-        { symbol: 'QQQ', tag: 'F1_DIR_ETF', side: 'LONG', baselineNotionalUsd: 79_817, maxNotionalUsd: 114_766, atr10Bps: 150, halfSpreadBps: 0.4, priorCloses: e1! },
+        {
+          symbol: 'TSLA',
+          tag: 'F1_MEGA_HEDGE',
+          side: 'SHORT',
+          baselineNotionalUsd: 66_300,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 400,
+          halfSpreadBps: 1.5,
+          priorCloses: noisyH!,
+        },
+        {
+          symbol: 'NVDA',
+          tag: 'F1_DIR_SEMI',
+          side: 'LONG',
+          baselineNotionalUsd: 66_300,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 350,
+          halfSpreadBps: 0.85,
+          priorCloses: s1!,
+        },
+        {
+          symbol: 'AVGO',
+          tag: 'F1_DIR_SEMI',
+          side: 'LONG',
+          baselineNotionalUsd: 66_300,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 300,
+          halfSpreadBps: 1.25,
+          priorCloses: s2!,
+        },
+        {
+          symbol: 'QQQ',
+          tag: 'F1_DIR_ETF',
+          side: 'LONG',
+          baselineNotionalUsd: 79_817,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 150,
+          halfSpreadBps: 0.4,
+          priorCloses: e1!,
+        },
       ]),
       netBudgetUsd: 267_569,
       grossBudgetUsd: 278_717,
@@ -233,10 +414,46 @@ describe('f1 neutral-risk joint allocation', () => {
     })
     const tight = allocateF1NeutralRiskBasket({
       legs: makeLegs([
-        { symbol: 'AAPL', tag: 'F1_MEGA_HEDGE', side: 'SHORT', baselineNotionalUsd: 66_300, maxNotionalUsd: 114_766, atr10Bps: 160, halfSpreadBps: 0.85, priorCloses: tightH! },
-        { symbol: 'NVDA', tag: 'F1_DIR_SEMI', side: 'LONG', baselineNotionalUsd: 66_300, maxNotionalUsd: 114_766, atr10Bps: 350, halfSpreadBps: 0.85, priorCloses: s1! },
-        { symbol: 'AVGO', tag: 'F1_DIR_SEMI', side: 'LONG', baselineNotionalUsd: 66_300, maxNotionalUsd: 114_766, atr10Bps: 300, halfSpreadBps: 1.25, priorCloses: s2! },
-        { symbol: 'QQQ', tag: 'F1_DIR_ETF', side: 'LONG', baselineNotionalUsd: 79_817, maxNotionalUsd: 114_766, atr10Bps: 150, halfSpreadBps: 0.4, priorCloses: e1! },
+        {
+          symbol: 'AAPL',
+          tag: 'F1_MEGA_HEDGE',
+          side: 'SHORT',
+          baselineNotionalUsd: 66_300,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 160,
+          halfSpreadBps: 0.85,
+          priorCloses: tightH!,
+        },
+        {
+          symbol: 'NVDA',
+          tag: 'F1_DIR_SEMI',
+          side: 'LONG',
+          baselineNotionalUsd: 66_300,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 350,
+          halfSpreadBps: 0.85,
+          priorCloses: s1!,
+        },
+        {
+          symbol: 'AVGO',
+          tag: 'F1_DIR_SEMI',
+          side: 'LONG',
+          baselineNotionalUsd: 66_300,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 300,
+          halfSpreadBps: 1.25,
+          priorCloses: s2!,
+        },
+        {
+          symbol: 'QQQ',
+          tag: 'F1_DIR_ETF',
+          side: 'LONG',
+          baselineNotionalUsd: 79_817,
+          maxNotionalUsd: 114_766,
+          atr10Bps: 150,
+          halfSpreadBps: 0.4,
+          priorCloses: e1!,
+        },
       ]),
       netBudgetUsd: 267_569,
       grossBudgetUsd: 278_717,
@@ -253,8 +470,26 @@ describe('f1 neutral-risk joint allocation', () => {
     const shortCloses = [100, 101, 102, 103]
     const result = allocateF1NeutralRiskBasket({
       legs: makeLegs([
-        { symbol: 'MSFT', tag: 'F1_MEGA_HEDGE', side: 'SHORT', baselineNotionalUsd: 36_000, maxNotionalUsd: 43_000, atr10Bps: 180, halfSpreadBps: 1.35, priorCloses: shortCloses },
-        { symbol: 'NVDA', tag: 'F1_DIR_SEMI', side: 'LONG', baselineNotionalUsd: 36_000, maxNotionalUsd: 43_000, atr10Bps: 350, halfSpreadBps: 0.85, priorCloses: shortCloses },
+        {
+          symbol: 'MSFT',
+          tag: 'F1_MEGA_HEDGE',
+          side: 'SHORT',
+          baselineNotionalUsd: 36_000,
+          maxNotionalUsd: 43_000,
+          atr10Bps: 180,
+          halfSpreadBps: 1.35,
+          priorCloses: shortCloses,
+        },
+        {
+          symbol: 'NVDA',
+          tag: 'F1_DIR_SEMI',
+          side: 'LONG',
+          baselineNotionalUsd: 36_000,
+          maxNotionalUsd: 43_000,
+          atr10Bps: 350,
+          halfSpreadBps: 0.85,
+          priorCloses: shortCloses,
+        },
       ]),
       netBudgetUsd: 89_000,
       grossBudgetUsd: 162_000,
@@ -308,7 +543,9 @@ describe('f1 neutral-risk joint allocation', () => {
     )
     const runPlanner = (
       mode?: 'legacy_fixed' | 'neutral_risk',
-      riskMultiplier: typeof XENON_BASE_RISK_MULTIPLIER | typeof XENON_TRIPLE_RISK_MULTIPLIER = XENON_BASE_RISK_MULTIPLIER,
+      riskMultiplier:
+        | typeof XENON_BASE_RISK_MULTIPLIER
+        | typeof XENON_TRIPLE_RISK_MULTIPLIER = XENON_BASE_RISK_MULTIPLIER,
       f1GrossCapUsd?: number,
     ) => {
       const planner = new XenonIntradayCorePlanner(policy, {
