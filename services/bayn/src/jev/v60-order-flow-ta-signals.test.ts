@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { Result } from 'effect'
+import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import { featureBarContentHash } from '../market-data/features/contract'
@@ -275,7 +275,8 @@ const sampleTaSignals: XenonTaSignalsContext = {
   secondTrendConfirmation: 'CONFIRMING',
   secondOscillatorPosture: 'NEUTRAL',
   secondVolatilityState: 'NORMAL',
-  minuteEndDepthBalance: 'FAVORABLE_LEAN',
+  endDepthBalance: 'FAVORABLE_LEAN',
+  endDepthCadence: 'MINUTE',
 }
 
 const makeFeatures = (
@@ -922,19 +923,386 @@ describe('V60 order-flow optional TA signals consumer (real Avro wiredecode)', (
       }),
     )
     expect(pt1mOnlyIndicators.pt1s).toBeNull()
+    expect(pt1mOnlyIndicators.endDepthCadence).toBe('MINUTE')
     expect(classifyTaSignalsContext({ evidence: pt1mOnlyIndicators, side: 'LONG', referencePrice: 100 })).toEqual({
       ...UNAVAILABLE_TA_SIGNALS_CONTEXT,
-      minuteEndDepthBalance: 'FAVORABLE_HEAVY',
+      endDepthBalance: 'FAVORABLE_HEAVY',
+      endDepthCadence: 'MINUTE',
     })
     expect(classifyTaSignalsContext({ evidence: pt1mOnlyIndicators, side: 'SHORT', referencePrice: 100 })).toEqual({
       ...UNAVAILABLE_TA_SIGNALS_CONTEXT,
-      minuteEndDepthBalance: 'ADVERSE_HEAVY',
+      endDepthBalance: 'ADVERSE_HEAVY',
+      endDepthCadence: 'MINUTE',
     })
   })
 
-  test('grounds all 6 taSignals fields on 5 non-overlapping axes within byte budget and lint rules', () => {
+  test('consumes freshest eligible PT1S/PT1M end-depth with deterministic ties and no backfill', () => {
+    const verifyBounds = {
+      feed: 'iex',
+      symbol: 'NVDA',
+      sessionOpenAt: BASE_SESSION.sessionOpenAt,
+      sessionCloseAt: BASE_SESSION.sessionCloseAt,
+      windowEndAt: BASE_SESSION.windowEndAt,
+      observedAt: BASE_SESSION.observedAt,
+    }
+    const bullImb = { spread: 0.01, bidPx: 100, askPx: 100.01, bidSz: 900, askSz: 100 }
+    const bearImb = { spread: 0.01, bidPx: 100, askPx: 100.01, bidSz: 100, askSz: 900 }
+    const leanBullImb = { spread: 0.01, bidPx: 100, askPx: 100.01, bidSz: 700, askSz: 300 }
+
+    // 1. PT1S-only end-depth (upstream #17945 NVDA missing-quote case) + LONG/SHORT symmetry.
+    const freshPt1s = makePt1sSignal({
+      seq: 301n,
+      start: '2026-12-29T15:00:03.000Z',
+      end: '2026-12-29T15:00:04.000Z',
+      eventTs: '2026-12-29T15:00:04.000Z',
+      ingestTs: '2026-12-29T15:00:04.500Z',
+      imbalance: bullImb,
+    })
+    const pt1sOnly = Result.getOrThrow(
+      buildObservedTaSignalEvidenceFromManifest({
+        ...BASE_SESSION,
+        symbol: 'NVDA',
+        manifestTaSignals: {
+          topic: TA_SIGNALS_TOPIC,
+          records: [makeRecord(freshPt1s, { offset: '1', sequence: 1 })],
+        },
+      }),
+    )
+    expect(pt1sOnly.pt1s?.imbalance).toEqual(bullImb)
+    expect(pt1sOnly.pt1m).toBeNull()
+    expect(pt1sOnly.endDepthCadence).toBe('SECOND')
+    expect(verifyObservedTaSignalEvidence(pt1sOnly, verifyBounds)).toEqual(pt1sOnly)
+    expect(classifyTaSignalsContext({ evidence: pt1sOnly, side: 'LONG', referencePrice: 100 })).toEqual({
+      ...UNAVAILABLE_TA_SIGNALS_CONTEXT,
+      endDepthBalance: 'FAVORABLE_HEAVY',
+      endDepthCadence: 'SECOND',
+    })
+    expect(classifyTaSignalsContext({ evidence: pt1sOnly, side: 'SHORT', referencePrice: 100 })).toEqual({
+      ...UNAVAILABLE_TA_SIGNALS_CONTEXT,
+      endDepthBalance: 'ADVERSE_HEAVY',
+      endDepthCadence: 'SECOND',
+    })
+
+    // 2. Fresher PT1S (15:00:04Z) beats older PT1M (15:00:00Z), independent of arrival order.
+    const pt1mAtCut = makePt1mSignal({ seq: 302n, imbalance: bearImb })
+    for (const records of [
+      [makeRecord(pt1mAtCut, { offset: '1', sequence: 1 }), makeRecord(freshPt1s, { offset: '2', sequence: 2 })],
+      [makeRecord(freshPt1s, { offset: '2', sequence: 2 }), makeRecord(pt1mAtCut, { offset: '1', sequence: 1 })],
+    ]) {
+      const both = Result.getOrThrow(
+        buildObservedTaSignalEvidenceFromManifest({
+          ...BASE_SESSION,
+          symbol: 'NVDA',
+          manifestTaSignals: { topic: TA_SIGNALS_TOPIC, records },
+        }),
+      )
+      expect(both.endDepthCadence).toBe('SECOND')
+      expect(classifyTaSignalsContext({ evidence: both, side: 'LONG', referencePrice: 100 })).toEqual({
+        ...UNAVAILABLE_TA_SIGNALS_CONTEXT,
+        endDepthBalance: 'FAVORABLE_HEAVY',
+        endDepthCadence: 'SECOND',
+      })
+    }
+
+    // 3. Fresher PT1M (15:00:00Z) beats older PT1S (14:59:59Z), independent of arrival order.
+    const olderPt1s = makePt1sSignal({
+      seq: 303n,
+      start: '2026-12-29T14:59:58.000Z',
+      end: '2026-12-29T14:59:59.000Z',
+      eventTs: '2026-12-29T14:59:59.000Z',
+      ingestTs: '2026-12-29T15:00:03.000Z',
+      imbalance: bullImb,
+    })
+    for (const records of [
+      [makeRecord(olderPt1s, { offset: '1', sequence: 1 }), makeRecord(pt1mAtCut, { offset: '2', sequence: 2 })],
+      [makeRecord(pt1mAtCut, { offset: '2', sequence: 2 }), makeRecord(olderPt1s, { offset: '1', sequence: 1 })],
+    ]) {
+      const both = Result.getOrThrow(
+        buildObservedTaSignalEvidenceFromManifest({
+          ...BASE_SESSION,
+          symbol: 'NVDA',
+          manifestTaSignals: { topic: TA_SIGNALS_TOPIC, records },
+        }),
+      )
+      expect(both.endDepthCadence).toBe('MINUTE')
+      expect(classifyTaSignalsContext({ evidence: both, side: 'LONG', referencePrice: 100 })).toEqual({
+        ...UNAVAILABLE_TA_SIGNALS_CONTEXT,
+        endDepthBalance: 'ADVERSE_HEAVY',
+        endDepthCadence: 'MINUTE',
+      })
+    }
+
+    // 4. Exact windowEndNanos tie (15:00:00Z): PT1S wins deterministically over PT1M even with earlier ingest/offset.
+    const tiedPt1s = makePt1sSignal({
+      seq: 304n,
+      start: '2026-12-29T14:59:59.000Z',
+      end: '2026-12-29T15:00:00.000Z',
+      eventTs: '2026-12-29T15:00:00.000Z',
+      ingestTs: '2026-12-29T15:00:00.500Z',
+      imbalance: leanBullImb,
+    })
+    const tiedPt1mLaterIngest = makePt1mSignal({
+      seq: 999n,
+      ingestTs: '2026-12-29T15:00:04.000Z',
+      imbalance: bearImb,
+    })
+    for (const records of [
+      [
+        makeRecord(tiedPt1mLaterIngest, { offset: '50', sequence: 50 }),
+        makeRecord(tiedPt1s, { offset: '1', sequence: 1 }),
+      ],
+      [
+        makeRecord(tiedPt1s, { offset: '1', sequence: 1 }),
+        makeRecord(tiedPt1mLaterIngest, { offset: '50', sequence: 50 }),
+      ],
+    ]) {
+      const tied = Result.getOrThrow(
+        buildObservedTaSignalEvidenceFromManifest({
+          ...BASE_SESSION,
+          symbol: 'NVDA',
+          manifestTaSignals: { topic: TA_SIGNALS_TOPIC, records },
+        }),
+      )
+      expect(tied.endDepthCadence).toBe('SECOND')
+      expect(classifyTaSignalsContext({ evidence: tied, side: 'LONG', referencePrice: 100 })).toEqual({
+        ...UNAVAILABLE_TA_SIGNALS_CONTEXT,
+        endDepthBalance: 'FAVORABLE_LEAN',
+        endDepthCadence: 'SECOND',
+      })
+    }
+
+    // 5. Freshness boundary on PT1S imbalance: 31s stale ignored, 29s fresh accepted.
+    const stalePt1sImb = makePt1sSignal({
+      seq: 305n,
+      start: '2026-12-29T14:59:33.000Z',
+      end: '2026-12-29T14:59:34.000Z',
+      eventTs: '2026-12-29T14:59:34.000Z',
+      ingestTs: '2026-12-29T14:59:35.000Z',
+      imbalance: bullImb,
+    })
+    const freshPt1sImb29s = makePt1sSignal({
+      seq: 306n,
+      start: '2026-12-29T14:59:35.000Z',
+      end: '2026-12-29T14:59:36.000Z',
+      eventTs: '2026-12-29T14:59:36.000Z',
+      ingestTs: '2026-12-29T14:59:37.000Z',
+      imbalance: bullImb,
+    })
+    expect(
+      Result.getOrThrow(
+        buildObservedTaSignalEvidenceFromManifest({
+          ...BASE_SESSION,
+          symbol: 'NVDA',
+          manifestTaSignals: {
+            topic: TA_SIGNALS_TOPIC,
+            records: [makeRecord(stalePt1sImb, { offset: '1', sequence: 1 })],
+          },
+        }),
+      ).endDepthCadence,
+    ).toBe('UNAVAILABLE')
+    expect(
+      Result.getOrThrow(
+        buildObservedTaSignalEvidenceFromManifest({
+          ...BASE_SESSION,
+          symbol: 'NVDA',
+          manifestTaSignals: {
+            topic: TA_SIGNALS_TOPIC,
+            records: [makeRecord(freshPt1sImb29s, { offset: '2', sequence: 2 })],
+          },
+        }),
+      ).endDepthCadence,
+    ).toBe('SECOND')
+
+    // 6. No earlier partial reconstruction on PT1S: newer PT1S with null imbalance MUST NOT backfill from older PT1S.
+    const earlierPt1sWithImb = makePt1sSignal({
+      seq: 307n,
+      start: '2026-12-29T15:00:01.000Z',
+      end: '2026-12-29T15:00:02.000Z',
+      eventTs: '2026-12-29T15:00:02.000Z',
+      ingestTs: '2026-12-29T15:00:02.500Z',
+      imbalance: bullImb,
+    })
+    const newerPt1sNullImb = makePt1sSignal({
+      seq: 308n,
+      start: '2026-12-29T15:00:03.000Z',
+      end: '2026-12-29T15:00:04.000Z',
+      eventTs: '2026-12-29T15:00:04.000Z',
+      ingestTs: '2026-12-29T15:00:04.500Z',
+      imbalance: null,
+    })
+    const noBackfill = Result.getOrThrow(
+      buildObservedTaSignalEvidenceFromManifest({
+        ...BASE_SESSION,
+        symbol: 'NVDA',
+        manifestTaSignals: {
+          topic: TA_SIGNALS_TOPIC,
+          records: [
+            makeRecord(earlierPt1sWithImb, { offset: '1', sequence: 1 }),
+            makeRecord(newerPt1sNullImb, { offset: '2', sequence: 2 }),
+          ],
+        },
+      }),
+    )
+    expect(noBackfill.pt1s?.seq).toBe('308')
+    expect(noBackfill.pt1s?.imbalance).toBeNull()
+    expect(noBackfill.endDepthCadence).toBe('UNAVAILABLE')
+    expect(classifyTaSignalsContext({ evidence: noBackfill, side: 'LONG', referencePrice: 100 })).toEqual(
+      UNAVAILABLE_TA_SIGNALS_CONTEXT,
+    )
+
+    const fallbackToPt1m = Result.getOrThrow(
+      buildObservedTaSignalEvidenceFromManifest({
+        ...BASE_SESSION,
+        symbol: 'NVDA',
+        manifestTaSignals: {
+          topic: TA_SIGNALS_TOPIC,
+          records: [
+            makeRecord(earlierPt1sWithImb, { offset: '1', sequence: 1 }),
+            makeRecord(newerPt1sNullImb, { offset: '2', sequence: 2 }),
+            makeRecord(pt1mAtCut, { offset: '3', sequence: 3 }),
+          ],
+        },
+      }),
+    )
+    expect(fallbackToPt1m.pt1s?.imbalance).toBeNull()
+    expect(fallbackToPt1m.endDepthCadence).toBe('MINUTE')
+    expect(classifyTaSignalsContext({ evidence: fallbackToPt1m, side: 'LONG', referencePrice: 100 })).toEqual({
+      ...UNAVAILABLE_TA_SIGNALS_CONTEXT,
+      endDepthBalance: 'ADVERSE_HEAVY',
+      endDepthCadence: 'MINUTE',
+    })
+
+    // 7. No resurrection on PT1M: newer PT1M revision with null imbalance supersedes earlier PT1M with imbalance.
+    const earlierPt1mWithImb = makePt1mSignal({
+      seq: 309n,
+      ingestTs: '2026-12-29T15:00:01.000Z',
+      imbalance: bullImb,
+    })
+    const newerPt1mNullImb = makePt1mSignal({
+      seq: 310n,
+      ingestTs: '2026-12-29T15:00:02.000Z',
+      imbalance: null,
+    })
+    const noResurrection = Result.getOrThrow(
+      buildObservedTaSignalEvidenceFromManifest({
+        ...BASE_SESSION,
+        symbol: 'NVDA',
+        manifestTaSignals: {
+          topic: TA_SIGNALS_TOPIC,
+          records: [
+            makeRecord(earlierPt1mWithImb, { offset: '1', sequence: 1 }),
+            makeRecord(newerPt1mNullImb, { offset: '2', sequence: 2 }),
+          ],
+        },
+      }),
+    )
+    expect(noResurrection.pt1m).toBeNull()
+    expect(noResurrection.endDepthCadence).toBe('UNAVAILABLE')
+
+    // 8. One-sided / zero-size PT1S quote decodes cleanly, preserves indicators, and nulls end-depth.
+    const oneSidedPt1s = makePt1sSignal({
+      seq: 311n,
+      start: '2026-12-29T15:00:03.000Z',
+      end: '2026-12-29T15:00:04.000Z',
+      eventTs: '2026-12-29T15:00:04.000Z',
+      ingestTs: '2026-12-29T15:00:04.500Z',
+      rsi14: 55,
+      imbalance: { spread: 100, bidPx: 0, askPx: 100, bidSz: 0, askSz: 50 },
+    })
+    const zeroSizePt1s = makePt1sSignal({
+      seq: 312n,
+      start: '2026-12-29T15:00:03.000Z',
+      end: '2026-12-29T15:00:04.000Z',
+      eventTs: '2026-12-29T15:00:04.000Z',
+      ingestTs: '2026-12-29T15:00:04.500Z',
+      rsi14: 55,
+      imbalance: { spread: 0.01, bidPx: 100, askPx: 100.01, bidSz: 0, askSz: 50 },
+    })
+    for (const sig of [oneSidedPt1s, zeroSizePt1s]) {
+      const ev = Result.getOrThrow(
+        buildObservedTaSignalEvidenceFromManifest({
+          ...BASE_SESSION,
+          symbol: 'NVDA',
+          manifestTaSignals: { topic: TA_SIGNALS_TOPIC, records: [makeRecord(sig)] },
+        }),
+      )
+      expect(ev.pt1s?.rsi14).toBe(55)
+      expect(ev.pt1s?.imbalance).toBeNull()
+      expect(ev.endDepthCadence).toBe('UNAVAILABLE')
+      expect(classifyTaSignalsContext({ evidence: ev, side: 'LONG', referencePrice: 100 })).toEqual({
+        ...UNAVAILABLE_TA_SIGNALS_CONTEXT,
+        secondOscillatorPosture: 'NEUTRAL',
+      })
+    }
+
+    // 9. Malformed inputs remain rejected closed via verifyRecordedTaSignalReceipt.
+    const badInputs = [
+      makePt1sSignal({ seq: 313n, source: 'other' }),
+      makePt1sSignal({
+        seq: 314n,
+        start: '2026-12-29T13:00:00.000Z',
+        end: '2026-12-29T13:00:01.000Z',
+        eventTs: '2026-12-29T13:00:01.000Z',
+        ingestTs: '2026-12-29T13:00:01.500Z',
+      }),
+      makePt1sSignal({
+        seq: 315n,
+        imbalance: { spread: 0.01, bidPx: 100.02, askPx: 100.01, bidSz: 100, askSz: 100 },
+      }),
+      makePt1sSignal({
+        seq: 316n,
+        imbalance: { spread: 0.5, bidPx: 100, askPx: 100.01, bidSz: 100, askSz: 100 },
+      }),
+    ]
+    for (const bad of badInputs) {
+      expect(
+        Result.isFailure(
+          buildObservedTaSignalEvidenceFromManifest({
+            ...BASE_SESSION,
+            symbol: 'NVDA',
+            manifestTaSignals: { topic: TA_SIGNALS_TOPIC, records: [makeRecord(bad)] },
+          }),
+        ),
+      ).toBe(true)
+    }
+
+    // 10. Tampered persisted evidence (v1, endDepthCadence, pt1s.imbalance, inverted Bollinger) rejected closed.
+    expect(
+      verifyObservedTaSignalEvidence({ ...pt1sOnly, schemaVersion: 'bayn.xenon-ta-signals-evidence.v1' }, verifyBounds),
+    ).toBeUndefined()
+    expect(verifyObservedTaSignalEvidence({ ...pt1sOnly, endDepthCadence: 'MINUTE' }, verifyBounds)).toBeUndefined()
+    expect(
+      verifyObservedTaSignalEvidence({ ...pt1sOnly, endDepthCadence: 'UNAVAILABLE' }, verifyBounds),
+    ).toBeUndefined()
+    expect(
+      verifyObservedTaSignalEvidence(
+        {
+          ...pt1sOnly,
+          pt1s: {
+            ...pt1sOnly.pt1s!,
+            imbalance: { spread: 0.01, bidPx: 100.05, askPx: 100.01, bidSz: 100, askSz: 100 },
+          },
+        },
+        verifyBounds,
+      ),
+    ).toBeUndefined()
+    expect(
+      verifyObservedTaSignalEvidence(
+        {
+          ...pt1sOnly,
+          pt1s: {
+            ...pt1sOnly.pt1s!,
+            boll: { mid: 100, upper: 99, lower: 101 },
+          },
+        },
+        verifyBounds,
+      ),
+    ).toBeUndefined()
+  })
+
+  test('grounds all 7 taSignals fields on 5 non-overlapping axes within byte budget and lint rules', () => {
     const taKeys = Object.keys(TaSignalsContextSchema.fields)
-    expect(taKeys.length).toBe(6)
+    expect(taKeys.length).toBe(7)
     expect(Object.keys(V60_ORDER_FLOW_TA_SIGNALS_FIELD_OWNER).sort()).toEqual(taKeys.toSorted())
     expect(V60_ORDER_FLOW_TA_SIGNALS_QUESTION_NAMES.length).toBe(5)
     expect(new Set(V60_ORDER_FLOW_TA_SIGNALS_QUESTION_NAMES).size).toBe(5)
@@ -944,8 +1312,15 @@ describe('V60 order-flow optional TA signals consumer (real Avro wiredecode)', (
       secondTrendConfirmation: names.favorableExcursion,
       secondOscillatorPosture: names.exhaustionChase,
       secondVolatilityState: names.tapeRegime,
-      minuteEndDepthBalance: names.tapeQuality,
+      endDepthBalance: names.tapeQuality,
+      endDepthCadence: names.tapeQuality,
     })
+
+    const isTaContext = Schema.is(TaSignalsContextSchema)
+    expect(isTaContext({ ...sampleTaSignals, endDepthBalance: 'UNAVAILABLE' })).toBe(false)
+    expect(isTaContext({ ...sampleTaSignals, endDepthCadence: 'UNAVAILABLE' })).toBe(false)
+    expect(isTaContext(UNAVAILABLE_TA_SIGNALS_CONTEXT)).toBe(true)
+    expect(isTaContext(sampleTaSignals)).toBe(true)
 
     const bannedPatterns = [
       /likely to touch/i,
@@ -1078,6 +1453,14 @@ describe('V60 order-flow optional TA signals consumer (real Avro wiredecode)', (
     expect(
       lintV59XenonJevRequest(missingState).some(
         (i) => i.code === 'state_path' && i.path === `$.questions.${names.tapeRegime}`,
+      ),
+    ).toBe(true)
+
+    const mismatchedCadence = structuredClone(built.request)
+    record(mismatchedCadence.state.candidate.taSignals)['endDepthCadence'] = 'UNAVAILABLE'
+    expect(
+      lintV59XenonJevRequest(mismatchedCadence).some(
+        (i) => i.code === 'ta_signals_state' && i.path === '$.state.candidate.taSignals',
       ),
     ).toBe(true)
   })
@@ -1230,8 +1613,8 @@ describe('V60 order-flow optional TA signals consumer (real Avro wiredecode)', (
 
         const windowEndMs = Date.parse(query.rangeEndAt)
         const observedMs = Date.parse(observedAt)
-        const pt1sEnd = new Date(windowEndMs - 1_000).toISOString()
-        const pt1sStart = new Date(windowEndMs - 2_000).toISOString()
+        const pt1sEnd = query.rangeEndAt
+        const pt1sStart = new Date(windowEndMs - 1_000).toISOString()
         const pt1mEnd = query.rangeEndAt
         const pt1mStart = new Date(windowEndMs - 60_000).toISOString()
 
@@ -1263,6 +1646,13 @@ describe('V60 order-flow optional TA signals consumer (real Avro wiredecode)', (
                 rsi14: 55,
                 boll: { mid: smhMid, upper: smhMid * 1.01, lower: smhMid * 0.99 },
                 volRealized: { w60s: 0.0002 },
+                imbalance: {
+                  spread: Number((askPx - bidPx).toFixed(6)),
+                  bidPx,
+                  askPx,
+                  bidSz: 900,
+                  askSz: 100,
+                },
               }),
             },
             {
@@ -1279,8 +1669,8 @@ describe('V60 order-flow optional TA signals consumer (real Avro wiredecode)', (
                   spread: Number((askPx - bidPx).toFixed(6)),
                   bidPx,
                   askPx,
-                  bidSz: 700,
-                  askSz: 300,
+                  bidSz: 100,
+                  askSz: 900,
                 },
               }),
             },
@@ -1377,7 +1767,8 @@ describe('V60 order-flow optional TA signals consumer (real Avro wiredecode)', (
       secondTrendConfirmation: 'CONFIRMING',
       secondOscillatorPosture: 'NEUTRAL',
       secondVolatilityState: 'NORMAL',
-      minuteEndDepthBalance: 'FAVORABLE_LEAN',
+      endDepthBalance: 'FAVORABLE_HEAVY',
+      endDepthCadence: 'SECOND',
     })
     expect(Buffer.byteLength(JSON.stringify(built.jevRequest.state.candidate.taSignals), 'utf8')).toBeLessThanOrEqual(
       TA_SIGNALS_CONTEXT_MAX_BYTES,
@@ -1387,16 +1778,34 @@ describe('V60 order-flow optional TA signals consumer (real Avro wiredecode)', (
     )
     expect(Buffer.byteLength(JSON.stringify(built.jevRequest), 'utf8')).toBeLessThanOrEqual(SINGLE_STAGE_MAX_WIRE_BYTES)
 
-    // Tampering with populated pt1s, pt1m, benchmarkTechnical, or overnightVsPriorIntraday fails closed.
+    // Tampering with populated pt1s, pt1s.imbalance, pt1m, endDepthCadence, taSignals, benchmarkTechnical, or overnightVsPriorIntraday fails closed.
     const tamperedPt1s = structuredClone(smhReq.entryInput.input)
     record(record(record(tamperedPt1s.numericalState['candidate'])['taSignalEvidence'])['pt1s'])['rsi14'] = 95
     expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(tamperedPt1s))).toBe(true)
 
+    const tamperedPt1sImb = structuredClone(smhReq.entryInput.input)
+    record(
+      record(record(record(tamperedPt1sImb.numericalState['candidate'])['taSignalEvidence'])['pt1s'])['imbalance'],
+    )['bidSz'] = 10
+    expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(tamperedPt1sImb))).toBe(true)
+
+    // PT1S wins the tie, so an invalid PT1M imbalance still fails schema verification closed.
     const tamperedPt1m = structuredClone(smhReq.entryInput.input)
     record(record(record(record(tamperedPt1m.numericalState['candidate'])['taSignalEvidence'])['pt1m'])['imbalance'])[
       'bidSz'
-    ] = 10
+    ] = -1
     expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(tamperedPt1m))).toBe(true)
+
+    const tamperedEvidenceCadence = structuredClone(smhReq.entryInput.input)
+    record(record(tamperedEvidenceCadence.numericalState['candidate'])['taSignalEvidence'])['endDepthCadence'] =
+      'MINUTE'
+    expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(tamperedEvidenceCadence))).toBe(true)
+
+    const tamperedContextCadence = structuredClone(smhReq.entryInput.input)
+    record(record(record(tamperedContextCadence.numericalState['xenonCandidate'])['featureInputs'])['taSignals'])[
+      'endDepthCadence'
+    ] = 'MINUTE'
+    expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(tamperedContextCadence))).toBe(true)
 
     const tamperedSpy = structuredClone(smhReq.entryInput.input)
     record(tamperedSpy.numericalState['benchmarkTechnical'])['vwapSessionPriceMicros'] = '999999999999'

@@ -1,35 +1,20 @@
 import { Result, Schema } from 'effect'
 
-import {
-  decodeTaSignal,
-  taSignalsTopic,
-  type TaSignalBollinger,
-  type TaSignalEma,
-  type TaSignalImbalance,
-  type TaSignalMacd,
-  type TaSignalRealizedVol,
-  type TaSignalVwap,
-} from '../market-data/streaming/ta-signal'
+import { taSignalsTopic, type TaSignalImbalance } from '../market-data/streaming/ta-signal'
 import {
   TaSignalReceiptSchema,
   TaSignalsSnapshotEvidenceSchema,
   taSignalPt1sMaximumAgeMs,
+  verifyRecordedTaSignalReceipt,
   type TaSignalReceipt,
   type TaSignalsSnapshotEvidence,
 } from '../market-data/streaming/ta-signals-projection'
-import {
-  NonNegativeIntegerSchema,
-  PositiveIntegerSchema,
-  SymbolSchema,
-  UnsignedMicrosSchema,
-  UtcInstantSchema,
-  strictParseOptions,
-} from '../schemas'
+import { SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { JevContractError } from './contract'
 import { parseUtcNanos } from './xenon-observed-market'
 
 export const TA_SIGNALS_TOPIC = taSignalsTopic
-export const XENON_TA_SIGNALS_EVIDENCE_SCHEMA_VERSION = 'bayn.xenon-ta-signals-evidence.v1' as const
+export const XENON_TA_SIGNALS_EVIDENCE_SCHEMA_VERSION = 'bayn.xenon-ta-signals-evidence.v2' as const
 export const TA_SIGNALS_CONTEXT_MAX_BYTES = 450 as const
 export const TA_SIGNALS_PT1S_MAX_AGE_MS = taSignalPt1sMaximumAgeMs
 
@@ -39,11 +24,8 @@ export type { TaSignalReceipt, TaSignalsSnapshotEvidence }
 const PT1S_DURATION_NANOS = 1_000_000_000n
 const PT1M_DURATION_NANOS = 60_000_000_000n
 const PT1S_MAX_AGE_NANOS = BigInt(taSignalPt1sMaximumAgeMs) * 1_000_000n
-const MAX_EPOCH_MS = 253_402_300_799_999
 const SQRT_60 = Math.sqrt(60)
-const CANONICAL_BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
 
-const TimestampMsSchema = NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(MAX_EPOCH_MS))
 const NonNegativeFiniteSchema = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))
 const PositiveFiniteSchema = Schema.Finite.check(Schema.isGreaterThan(0))
 
@@ -59,8 +41,12 @@ const TaSignalMacdSchema = Schema.Struct({
 const TaSignalBollingerSchema = Schema.Struct({
   mid: PositiveFiniteSchema,
   upper: PositiveFiniteSchema,
-  lower: PositiveFiniteSchema,
-})
+  lower: Schema.Finite,
+}).check(
+  Schema.makeFilter((b) => b.lower <= b.mid && b.mid <= b.upper, {
+    expected: 'ordered Bollinger bands lower <= mid <= upper',
+  }),
+)
 const TaSignalVwapSchema = Schema.Struct({
   session: PositiveFiniteSchema,
   w5m: Schema.NullOr(PositiveFiniteSchema),
@@ -74,7 +60,15 @@ const TaSignalImbalanceSchema = Schema.Struct({
   askPx: PositiveFiniteSchema,
   bidSz: PositiveFiniteSchema,
   askSz: PositiveFiniteSchema,
-})
+}).check(
+  Schema.makeFilter(
+    (v) =>
+      v.askPx >= v.bidPx &&
+      Number.isFinite(v.bidPx * v.bidSz + v.askPx * v.askSz) &&
+      v.bidPx * v.bidSz + v.askPx * v.askSz > 0,
+    { expected: 'two-sided positive non-crossed top-of-book depth' },
+  ),
+)
 
 const CanonicalTaInstantSchema = Schema.String.check(
   Schema.makeFilter((value) => parseUtcNanos(value) !== null, {
@@ -83,10 +77,10 @@ const CanonicalTaInstantSchema = Schema.String.check(
 )
 
 const EnvelopeReceiptFields = {
-  partition: NonNegativeIntegerSchema,
-  offset: UnsignedMicrosSchema,
-  sequence: PositiveIntegerSchema,
-  availableAtMs: TimestampMsSchema,
+  partition: TaSignalReceiptSchema.fields.partition,
+  offset: TaSignalReceiptSchema.fields.offset,
+  sequence: TaSignalReceiptSchema.fields.sequence,
+  availableAtMs: TaSignalReceiptSchema.fields.availableAtMs,
   seq: Schema.String.check(Schema.isPattern(/^(?:0|[1-9][0-9]*)$/)),
   eventTs: CanonicalTaInstantSchema,
   ingestTs: CanonicalTaInstantSchema,
@@ -102,6 +96,7 @@ export const ObservedTaSignalPt1sSchema = Schema.Struct({
   boll: Schema.NullOr(TaSignalBollingerSchema),
   vwap: Schema.NullOr(TaSignalVwapSchema),
   volRealized: Schema.NullOr(TaSignalVolRealizedSchema),
+  imbalance: Schema.NullOr(TaSignalImbalanceSchema),
 })
 export type ObservedTaSignalPt1s = typeof ObservedTaSignalPt1sSchema.Type
 
@@ -110,6 +105,9 @@ export const ObservedTaSignalPt1mSchema = Schema.Struct({
   imbalance: TaSignalImbalanceSchema,
 })
 export type ObservedTaSignalPt1m = typeof ObservedTaSignalPt1mSchema.Type
+
+export const TaEndDepthCadenceSchema = Schema.Literals(['SECOND', 'MINUTE', 'UNAVAILABLE'])
+export type TaEndDepthCadence = typeof TaEndDepthCadenceSchema.Type
 
 export const ObservedTaSignalEvidenceSchema = Schema.Struct({
   schemaVersion: Schema.Literal(XENON_TA_SIGNALS_EVIDENCE_SCHEMA_VERSION),
@@ -120,6 +118,7 @@ export const ObservedTaSignalEvidenceSchema = Schema.Struct({
   windowEndAt: UtcInstantSchema,
   pt1s: Schema.NullOr(ObservedTaSignalPt1sSchema),
   pt1m: Schema.NullOr(ObservedTaSignalPt1mSchema),
+  endDepthCadence: TaEndDepthCadenceSchema,
 })
 export type ObservedTaSignalEvidence = typeof ObservedTaSignalEvidenceSchema.Type
 
@@ -143,7 +142,7 @@ export const TaOscillatorPostureSchema = Schema.Literals([
   'UNAVAILABLE',
 ])
 export const TaVolatilityStateSchema = Schema.Literals(['QUIET', 'NORMAL', 'ELEVATED', 'HIGH', 'UNAVAILABLE'])
-export const TaMinuteEndDepthBalanceSchema = Schema.Literals([
+export const TaEndDepthBalanceSchema = Schema.Literals([
   'FAVORABLE_HEAVY',
   'FAVORABLE_LEAN',
   'BALANCED',
@@ -158,8 +157,13 @@ export const TaSignalsContextSchema = Schema.Struct({
   secondTrendConfirmation: TaTrendConfirmationSchema,
   secondOscillatorPosture: TaOscillatorPostureSchema,
   secondVolatilityState: TaVolatilityStateSchema,
-  minuteEndDepthBalance: TaMinuteEndDepthBalanceSchema,
-})
+  endDepthBalance: TaEndDepthBalanceSchema,
+  endDepthCadence: TaEndDepthCadenceSchema,
+}).check(
+  Schema.makeFilter((ctx) => (ctx.endDepthBalance === 'UNAVAILABLE') === (ctx.endDepthCadence === 'UNAVAILABLE'), {
+    expected: 'endDepthBalance and endDepthCadence must agree on availability',
+  }),
+)
 export type XenonTaSignalsContext = typeof TaSignalsContextSchema.Type
 
 export const UNAVAILABLE_TA_SIGNALS_CONTEXT: XenonTaSignalsContext = Object.freeze({
@@ -168,78 +172,16 @@ export const UNAVAILABLE_TA_SIGNALS_CONTEXT: XenonTaSignalsContext = Object.free
   secondTrendConfirmation: 'UNAVAILABLE',
   secondOscillatorPosture: 'UNAVAILABLE',
   secondVolatilityState: 'UNAVAILABLE',
-  minuteEndDepthBalance: 'UNAVAILABLE',
+  endDepthBalance: 'UNAVAILABLE',
+  endDepthCadence: 'UNAVAILABLE',
 })
 
 const decodeManifestTaSignals = Schema.decodeUnknownResult(TaSignalsSnapshotEvidenceSchema, strictParseOptions)
 const decodeEvidence = Schema.decodeUnknownResult(ObservedTaSignalEvidenceSchema, strictParseOptions)
 
-const isCanonicalBase64 = (value: string): boolean => {
-  if (value.length === 0 || !CANONICAL_BASE64_PATTERN.test(value)) return false
-  return Buffer.from(value, 'base64').toString('base64') === value
-}
-
-const isPositiveFinite = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isFinite(value) && value > 0
-
-const isNonNegativeFinite = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isFinite(value) && value >= 0
-
-const isFiniteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
-
-const parseSeqBigInt = (raw: string): bigint | null => {
-  if (!/^(?:0|[1-9][0-9]*)$/.test(raw)) return null
-  try {
-    return BigInt(raw)
-  } catch {
-    return null
-  }
-}
-
-const validEma = (ema: TaSignalEma | null): TaSignalEma | null =>
-  ema !== null && isPositiveFinite(ema.ema12) && isPositiveFinite(ema.ema26)
-    ? Object.freeze({ ema12: ema.ema12, ema26: ema.ema26 })
-    : null
-
-const validMacd = (macd: TaSignalMacd | null): TaSignalMacd | null =>
-  macd !== null && isFiniteNumber(macd.macd) && isFiniteNumber(macd.signal) && isFiniteNumber(macd.hist)
-    ? Object.freeze({ macd: macd.macd, signal: macd.signal, hist: macd.hist })
-    : null
-
-const validRsi14 = (rsi14: number | null): number | null =>
-  typeof rsi14 === 'number' && Number.isFinite(rsi14) && rsi14 >= 0 && rsi14 <= 100 ? rsi14 : null
-
-const validBollinger = (boll: TaSignalBollinger | null): TaSignalBollinger | null =>
-  boll !== null &&
-  isPositiveFinite(boll.mid) &&
-  isPositiveFinite(boll.upper) &&
-  isPositiveFinite(boll.lower) &&
-  boll.lower <= boll.mid &&
-  boll.mid <= boll.upper
-    ? Object.freeze({ mid: boll.mid, upper: boll.upper, lower: boll.lower })
-    : null
-
-const validVwap = (vwap: TaSignalVwap | null): { readonly session: number; readonly w5m: number | null } | null => {
-  if (vwap === null || !isPositiveFinite(vwap.session)) return null
-  if (vwap.w5m !== null && !isPositiveFinite(vwap.w5m)) return null
-  return Object.freeze({ session: vwap.session, w5m: vwap.w5m })
-}
-
-const validVolRealized = (vol: TaSignalRealizedVol | null): TaSignalRealizedVol | null =>
-  vol !== null && isNonNegativeFinite(vol.w60s) ? Object.freeze({ w60s: vol.w60s }) : null
-
-const validImbalance = (imb: TaSignalImbalance | null): TaSignalImbalance | null => {
-  if (
-    imb === null ||
-    !isNonNegativeFinite(imb.spread) ||
-    !isPositiveFinite(imb.bidPx) ||
-    !isPositiveFinite(imb.askPx) ||
-    imb.askPx < imb.bidPx ||
-    !isPositiveFinite(imb.bidSz) ||
-    !isPositiveFinite(imb.askSz)
-  ) {
-    return null
-  }
+/** `decodeTaSignal` allows one-sided / zero-size quotes; top-of-book depth balance requires positive two-sided quotes. */
+const eligibleEndDepthImbalance = (imb: TaSignalImbalance | null): TaSignalImbalance | null => {
+  if (imb === null || imb.bidPx <= 0 || imb.askPx <= 0 || imb.bidSz <= 0 || imb.askSz <= 0) return null
   const totalNotional = imb.bidPx * imb.bidSz + imb.askPx * imb.askSz
   if (!Number.isFinite(totalNotional) || totalNotional <= 0) return null
   return Object.freeze({
@@ -249,6 +191,24 @@ const validImbalance = (imb: TaSignalImbalance | null): TaSignalImbalance | null
     bidSz: imb.bidSz,
     askSz: imb.askSz,
   })
+}
+
+type SelectedEndDepth =
+  | { readonly cadence: 'SECOND' | 'MINUTE'; readonly imbalance: TaSignalImbalance }
+  | { readonly cadence: 'UNAVAILABLE'; readonly imbalance: null }
+
+const selectEndDepth = (pt1s: ObservedTaSignalPt1s | null, pt1m: ObservedTaSignalPt1m | null): SelectedEndDepth => {
+  const pt1sImbalance = pt1s?.imbalance ?? null
+  const pt1mImbalance = pt1m?.imbalance ?? null
+  if (pt1sImbalance === null && pt1mImbalance === null) return { cadence: 'UNAVAILABLE', imbalance: null }
+  if (pt1sImbalance !== null && pt1mImbalance === null) return { cadence: 'SECOND', imbalance: pt1sImbalance }
+  if (pt1sImbalance === null && pt1mImbalance !== null) return { cadence: 'MINUTE', imbalance: pt1mImbalance }
+  // Compare bar-close event-time (windowEndNanos, when Flink snapshots top-of-book quote).
+  // On exact windowEndNanos tie, prefer finer PT1S cadence deterministically.
+  const pt1sEndNanos = parseUtcNanos(pt1s!.windowEnd)!
+  const pt1mEndNanos = parseUtcNanos(pt1m!.windowEnd)!
+  if (pt1sEndNanos >= pt1mEndNanos) return { cadence: 'SECOND', imbalance: pt1sImbalance! }
+  return { cadence: 'MINUTE', imbalance: pt1mImbalance! }
 }
 
 interface ParsedBounds {
@@ -315,10 +275,37 @@ const isLaterSortKey = (candidate: SortKey, current: SortKey): boolean => {
   return candidate.sequence > current.sequence
 }
 
-const validateReceiptTiming = (
+const isWithinCausalCut = (
+  availableAtMs: number,
+  eventNanos: bigint,
+  ingestNanos: bigint,
+  windowStartNanos: bigint,
+  windowEndNanos: bigint,
+  size: 'PT1S' | 'PT1M',
+  bounds: ParsedBounds,
+): boolean => {
+  if (
+    availableAtMs < bounds.sessionOpenMs ||
+    availableAtMs > bounds.sessionCloseMs ||
+    availableAtMs > bounds.observedMs ||
+    windowStartNanos < bounds.sessionOpenNanos ||
+    windowEndNanos > bounds.sessionCloseNanos ||
+    eventNanos > bounds.observedNanos ||
+    ingestNanos > bounds.observedNanos ||
+    windowEndNanos > bounds.observedNanos
+  ) {
+    return false
+  }
+  if (size === 'PT1S') {
+    return bounds.observedNanos - windowEndNanos <= PT1S_MAX_AGE_NANOS
+  }
+  return windowEndNanos === bounds.windowEndNanos
+}
+
+/** Validates persisted JSON receipts (which bypass Avro decode) for alignment, duration, eventTs, and causal cut. */
+const validatePersistedReceiptTiming = (
   receipt: {
     readonly availableAtMs: number
-    readonly seq: string
     readonly eventTs: string
     readonly ingestTs: string
     readonly windowStart: string
@@ -326,63 +313,37 @@ const validateReceiptTiming = (
   },
   size: 'PT1S' | 'PT1M',
   bounds: ParsedBounds,
-):
-  | {
-      readonly ok: true
-      readonly seq: bigint
-      readonly ingestNanos: bigint
-      readonly windowEndNanos: bigint
-    }
-  | { readonly ok: false } => {
-  if (
-    !Number.isSafeInteger(receipt.availableAtMs) ||
-    receipt.availableAtMs < bounds.sessionOpenMs ||
-    receipt.availableAtMs > bounds.sessionCloseMs ||
-    receipt.availableAtMs > bounds.observedMs
-  ) {
-    return { ok: false }
-  }
-  const seq = parseSeqBigInt(receipt.seq)
+): boolean => {
   const eventNanos = parseUtcNanos(receipt.eventTs)
   const ingestNanos = parseUtcNanos(receipt.ingestTs)
   const windowStartNanos = parseUtcNanos(receipt.windowStart)
   const windowEndNanos = parseUtcNanos(receipt.windowEnd)
-  if (
-    seq === null ||
-    eventNanos === null ||
-    ingestNanos === null ||
-    windowStartNanos === null ||
-    windowEndNanos === null
-  ) {
-    return { ok: false }
+  if (eventNanos === null || ingestNanos === null || windowStartNanos === null || windowEndNanos === null) {
+    return false
   }
   const expectedDuration = size === 'PT1S' ? PT1S_DURATION_NANOS : PT1M_DURATION_NANOS
   const expectedEventNanos = size === 'PT1S' ? windowEndNanos : windowStartNanos
   if (
     windowEndNanos - windowStartNanos !== expectedDuration ||
     windowStartNanos % expectedDuration !== 0n ||
-    eventNanos !== expectedEventNanos ||
-    windowStartNanos < bounds.sessionOpenNanos ||
-    windowEndNanos > bounds.sessionCloseNanos ||
-    eventNanos > bounds.observedNanos ||
-    ingestNanos > bounds.observedNanos ||
-    windowEndNanos > bounds.observedNanos
+    eventNanos !== expectedEventNanos
   ) {
-    return { ok: false }
+    return false
   }
-  if (size === 'PT1S') {
-    if (bounds.observedNanos - windowEndNanos > PT1S_MAX_AGE_NANOS) {
-      return { ok: false }
-    }
-  } else if (windowEndNanos !== bounds.windowEndNanos) {
-    return { ok: false }
-  }
-  return { ok: true, seq, ingestNanos, windowEndNanos }
+  return isWithinCausalCut(
+    receipt.availableAtMs,
+    eventNanos,
+    ingestNanos,
+    windowStartNanos,
+    windowEndNanos,
+    size,
+    bounds,
+  )
 }
 
 /**
  * Extracts at most the latest causal, fresh `PT1S` and `PT1M` (imbalance-only) signal records
- * for one IEX equity symbol from `manifest.streaming.taSignals` using the real Avro wire decoder.
+ * for one IEX equity symbol from `manifest.streaming.taSignals` via `verifyRecordedTaSignalReceipt`.
  */
 export const buildObservedTaSignalEvidenceFromManifest = (input: {
   readonly feed: string
@@ -414,6 +375,7 @@ export const buildObservedTaSignalEvidenceFromManifest = (input: {
       windowEndAt: input.windowEndAt,
       pt1s: null,
       pt1m: null,
+      endDepthCadence: 'UNAVAILABLE',
     })
     if (input.manifestTaSignals === undefined) return empty
 
@@ -430,49 +392,40 @@ export const buildObservedTaSignalEvidenceFromManifest = (input: {
     if (manifest.records.length === 0) return empty
 
     let bestPt1s: { readonly key: SortKey; readonly value: ObservedTaSignalPt1s } | undefined
-    let bestPt1m: { readonly key: SortKey; readonly value: ObservedTaSignalPt1m } | undefined
+    let bestPt1m: { readonly key: SortKey; readonly value: ObservedTaSignalPt1m | null } | undefined
 
     for (const record of manifest.records) {
       if (record.symbol !== input.symbol) continue
-      if (!isCanonicalBase64(record.value)) {
-        return yield* Result.fail(
-          new JevContractError({ message: `Non-canonical base64 TA signal payload for ${input.symbol}` }),
-        )
-      }
-      const bytes = Buffer.from(record.value, 'base64')
-      const decoded = yield* decodeTaSignal(bytes).pipe(
+      const decoded = yield* verifyRecordedTaSignalReceipt(record).pipe(
         Result.mapError(
-          (cause) => new JevContractError({ message: `Failed to decode TA signal frame for ${input.symbol}`, cause }),
+          (message) =>
+            new JevContractError({ message: `Failed to verify TA signal receipt for ${input.symbol}: ${message}` }),
         ),
       )
-      if (decoded.symbol !== record.symbol) {
-        return yield* Result.fail(
-          new JevContractError({
-            message: `TA signal symbol mismatch: envelope=${record.symbol}, payload=${decoded.symbol}`,
-          }),
+      const eventNanos = parseUtcNanos(decoded.eventTs)!
+      const ingestNanos = parseUtcNanos(decoded.ingestTs)!
+      const windowStartNanos = parseUtcNanos(decoded.window.start)!
+      const windowEndNanos = parseUtcNanos(decoded.window.end)!
+      if (
+        !isWithinCausalCut(
+          record.availableAtMs,
+          eventNanos,
+          ingestNanos,
+          windowStartNanos,
+          windowEndNanos,
+          decoded.window.size,
+          bounds,
         )
+      ) {
+        continue
       }
 
-      const timing = validateReceiptTiming(
-        {
-          availableAtMs: record.availableAtMs,
-          seq: decoded.seq,
-          eventTs: decoded.eventTs,
-          ingestTs: decoded.ingestTs,
-          windowStart: decoded.window.start,
-          windowEnd: decoded.window.end,
-        },
-        decoded.window.size,
-        bounds,
-      )
-      if (!timing.ok) continue
-
       const key: SortKey = {
-        windowEndNanos: timing.windowEndNanos,
-        ingestNanos: timing.ingestNanos,
+        windowEndNanos,
+        ingestNanos,
         partition: record.partition,
         offset: BigInt(record.offset),
-        seq: timing.seq,
+        seq: BigInt(decoded.seq),
         availableAtMs: record.availableAtMs,
         sequence: record.sequence,
       }
@@ -486,45 +439,59 @@ export const buildObservedTaSignalEvidenceFromManifest = (input: {
             offset: record.offset,
             sequence: record.sequence,
             availableAtMs: record.availableAtMs,
-            seq: timing.seq.toString(),
+            seq: decoded.seq,
             eventTs: decoded.eventTs,
             ingestTs: decoded.ingestTs,
             windowStart: decoded.window.start,
             windowEnd: decoded.window.end,
-            ema: validEma(decoded.ema),
-            macd: validMacd(decoded.macd),
-            rsi14: validRsi14(decoded.rsi14),
-            boll: validBollinger(decoded.boll),
-            vwap: validVwap(decoded.vwap),
-            volRealized: validVolRealized(decoded.volRealized),
+            ema: decoded.ema === null ? null : Object.freeze({ ema12: decoded.ema.ema12, ema26: decoded.ema.ema26 }),
+            macd:
+              decoded.macd === null
+                ? null
+                : Object.freeze({ macd: decoded.macd.macd, signal: decoded.macd.signal, hist: decoded.macd.hist }),
+            rsi14: decoded.rsi14,
+            boll:
+              decoded.boll === null
+                ? null
+                : Object.freeze({ mid: decoded.boll.mid, upper: decoded.boll.upper, lower: decoded.boll.lower }),
+            vwap:
+              decoded.vwap === null ? null : Object.freeze({ session: decoded.vwap.session, w5m: decoded.vwap.w5m }),
+            volRealized: decoded.volRealized === null ? null : Object.freeze({ w60s: decoded.volRealized.w60s }),
+            imbalance: eligibleEndDepthImbalance(decoded.imbalance),
           }),
         }
       } else {
-        const imbalance = validImbalance(decoded.imbalance)
-        if (imbalance === null) continue
         if (bestPt1m !== undefined && !isLaterSortKey(key, bestPt1m.key)) continue
+        const imbalance = eligibleEndDepthImbalance(decoded.imbalance)
         bestPt1m = {
           key,
-          value: Object.freeze({
-            partition: record.partition,
-            offset: record.offset,
-            sequence: record.sequence,
-            availableAtMs: record.availableAtMs,
-            seq: timing.seq.toString(),
-            eventTs: decoded.eventTs,
-            ingestTs: decoded.ingestTs,
-            windowStart: decoded.window.start,
-            windowEnd: decoded.window.end,
-            imbalance,
-          }),
+          value:
+            imbalance === null
+              ? null
+              : Object.freeze({
+                  partition: record.partition,
+                  offset: record.offset,
+                  sequence: record.sequence,
+                  availableAtMs: record.availableAtMs,
+                  seq: decoded.seq,
+                  eventTs: decoded.eventTs,
+                  ingestTs: decoded.ingestTs,
+                  windowStart: decoded.window.start,
+                  windowEnd: decoded.window.end,
+                  imbalance,
+                }),
         }
       }
     }
 
+    const pt1s = bestPt1s?.value ?? null
+    const pt1m = bestPt1m?.value ?? null
+    const endDepth = selectEndDepth(pt1s, pt1m)
     return Object.freeze({
       ...empty,
-      pt1s: bestPt1s?.value ?? null,
-      pt1m: bestPt1m?.value ?? null,
+      pt1s,
+      pt1m,
+      endDepthCadence: endDepth.cadence,
     })
   })
 
@@ -554,15 +521,10 @@ export const verifyObservedTaSignalEvidence = (
   ) {
     return undefined
   }
-  if (evidence.pt1s !== null) {
-    if (!validateReceiptTiming(evidence.pt1s, 'PT1S', bounds).ok) return undefined
-    if (evidence.pt1s.boll !== null && validBollinger(evidence.pt1s.boll) === null) return undefined
-    if (evidence.pt1s.vwap !== null && validVwap(evidence.pt1s.vwap) === null) return undefined
-  }
-  if (evidence.pt1m !== null) {
-    if (!validateReceiptTiming(evidence.pt1m, 'PT1M', bounds).ok) return undefined
-    if (validImbalance(evidence.pt1m.imbalance) === null) return undefined
-  }
+  if (evidence.pt1s !== null && !validatePersistedReceiptTiming(evidence.pt1s, 'PT1S', bounds)) return undefined
+  if (evidence.pt1m !== null && !validatePersistedReceiptTiming(evidence.pt1m, 'PT1M', bounds)) return undefined
+  const selected = selectEndDepth(evidence.pt1s, evidence.pt1m)
+  if (evidence.endDepthCadence !== selected.cadence) return undefined
   return evidence
 }
 
@@ -571,7 +533,9 @@ const classifyVwapPosture = (
   vwap: number | null | undefined,
   side: 'LONG' | 'SHORT',
 ): XenonTaSignalsContext['secondSessionVwapPosture'] => {
-  if (!isPositiveFinite(referencePrice) || !isPositiveFinite(vwap)) return 'UNAVAILABLE'
+  if (!Number.isFinite(referencePrice) || referencePrice <= 0 || vwap === null || vwap === undefined) {
+    return 'UNAVAILABLE'
+  }
   const rawBps = ((referencePrice - vwap) / vwap) * 10_000
   if (!Number.isFinite(rawBps)) return 'UNAVAILABLE'
   const alignedBps = side === 'LONG' ? rawBps : -rawBps
@@ -589,12 +553,8 @@ const classifyTrendConfirmation = (
   if (pt1s === null) return 'UNAVAILABLE'
   const sign = side === 'LONG' ? 1 : -1
   const votes: number[] = []
-  if (pt1s.ema !== null && isPositiveFinite(pt1s.ema.ema12) && isPositiveFinite(pt1s.ema.ema26)) {
-    votes.push(Math.sign(pt1s.ema.ema12 - pt1s.ema.ema26) * sign)
-  }
-  if (pt1s.macd !== null && isFiniteNumber(pt1s.macd.hist)) {
-    votes.push(Math.sign(pt1s.macd.hist) * sign)
-  }
+  if (pt1s.ema !== null) votes.push(Math.sign(pt1s.ema.ema12 - pt1s.ema.ema26) * sign)
+  if (pt1s.macd !== null) votes.push(Math.sign(pt1s.macd.hist) * sign)
   if (votes.length === 0) return 'UNAVAILABLE'
   const hasFav = votes.some((v) => v > 0)
   const hasAdv = votes.some((v) => v < 0)
@@ -613,7 +573,7 @@ const classifyOscillatorPosture = (
 ): XenonTaSignalsContext['secondOscillatorPosture'] => {
   if (pt1s === null) return 'UNAVAILABLE'
   const readings: OscillatorReading[] = []
-  if (pt1s.rsi14 !== null && Number.isFinite(pt1s.rsi14) && pt1s.rsi14 >= 0 && pt1s.rsi14 <= 100) {
+  if (pt1s.rsi14 !== null) {
     const rsi = pt1s.rsi14
     if (side === 'LONG') {
       readings.push(rsi >= 80 ? 'OVEREXTENDED' : rsi >= 70 ? 'STRETCHED' : rsi <= 30 ? 'UNSTRETCHED' : 'NEUTRAL')
@@ -621,8 +581,8 @@ const classifyOscillatorPosture = (
       readings.push(rsi <= 20 ? 'OVEREXTENDED' : rsi <= 30 ? 'STRETCHED' : rsi >= 70 ? 'UNSTRETCHED' : 'NEUTRAL')
     }
   }
-  const boll = pt1s.boll === null ? null : validBollinger(pt1s.boll)
-  if (boll !== null && isPositiveFinite(referencePrice) && boll.upper > boll.lower) {
+  const boll = pt1s.boll
+  if (boll !== null && Number.isFinite(referencePrice) && referencePrice > 0 && boll.upper > boll.lower) {
     const pos = (referencePrice - boll.lower) / (boll.upper - boll.lower)
     const alignedPos = side === 'LONG' ? pos : 1 - pos
     readings.push(
@@ -635,9 +595,7 @@ const classifyOscillatorPosture = (
 }
 
 const classifyVolatilityState = (pt1s: ObservedTaSignalPt1s | null): XenonTaSignalsContext['secondVolatilityState'] => {
-  if (pt1s === null || pt1s.volRealized === null || !isNonNegativeFinite(pt1s.volRealized.w60s)) {
-    return 'UNAVAILABLE'
-  }
+  if (pt1s === null || pt1s.volRealized === null) return 'UNAVAILABLE'
   const scaledPpm = pt1s.volRealized.w60s * SQRT_60 * 1_000_000
   if (!Number.isFinite(scaledPpm)) return 'UNAVAILABLE'
   if (scaledPpm <= 1_000) return 'QUIET'
@@ -646,11 +604,10 @@ const classifyVolatilityState = (pt1s: ObservedTaSignalPt1s | null): XenonTaSign
   return 'HIGH'
 }
 
-const classifyMinuteEndDepthBalance = (
-  pt1m: ObservedTaSignalPt1m | null,
+const classifyEndDepthBalance = (
+  imb: TaSignalImbalance | null,
   side: 'LONG' | 'SHORT',
-): XenonTaSignalsContext['minuteEndDepthBalance'] => {
-  const imb = pt1m === null ? null : validImbalance(pt1m.imbalance)
+): XenonTaSignalsContext['endDepthBalance'] => {
   if (imb === null) return 'UNAVAILABLE'
   const bidNotional = imb.bidPx * imb.bidSz
   const askNotional = imb.askPx * imb.askSz
@@ -676,12 +633,14 @@ export const classifyTaSignalsContext = (input: {
 }): XenonTaSignalsContext => {
   const { evidence, side, referencePrice } = input
   if (evidence === undefined) return UNAVAILABLE_TA_SIGNALS_CONTEXT
+  const endDepth = selectEndDepth(evidence.pt1s, evidence.pt1m)
   return Object.freeze({
     secondFiveMinuteVwapPosture: classifyVwapPosture(referencePrice, evidence.pt1s?.vwap?.w5m, side),
     secondSessionVwapPosture: classifyVwapPosture(referencePrice, evidence.pt1s?.vwap?.session, side),
     secondTrendConfirmation: classifyTrendConfirmation(evidence.pt1s, side),
     secondOscillatorPosture: classifyOscillatorPosture(evidence.pt1s, side, referencePrice),
     secondVolatilityState: classifyVolatilityState(evidence.pt1s),
-    minuteEndDepthBalance: classifyMinuteEndDepthBalance(evidence.pt1m, side),
+    endDepthBalance: classifyEndDepthBalance(endDepth.imbalance, side),
+    endDepthCadence: endDepth.cadence,
   })
 }

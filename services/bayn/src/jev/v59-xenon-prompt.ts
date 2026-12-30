@@ -169,9 +169,9 @@ const V60_ORDER_FLOW_MARKET_CONTEXT_QUESTION_SET: ReadonlySet<string> = new Set(
 )
 
 /**
- * Exhaustive, pairwise-disjoint mapping from every compact `candidate.taSignals` field (6/6,
- * covering optional `PT1S` timing context and `PT1M` end-of-window depth balance) to its single
- * owning System One question in `v60_order_flow`.
+ * Exhaustive, pairwise-disjoint mapping from every compact `candidate.taSignals` field (7/7,
+ * covering optional `PT1S` timing context and freshest eligible `PT1S`/`PT1M` end-depth balance
+ * with its reported cadence) to its single owning System One question in `v60_order_flow`.
  */
 export const V60_ORDER_FLOW_TA_SIGNALS_FIELD_OWNER: Readonly<
   Record<keyof XenonTaSignalsContext, V59XenonQuestionName>
@@ -181,7 +181,8 @@ export const V60_ORDER_FLOW_TA_SIGNALS_FIELD_OWNER: Readonly<
   secondTrendConfirmation: V59_XENON_QUESTION_NAMES.favorableExcursion,
   secondOscillatorPosture: V59_XENON_QUESTION_NAMES.exhaustionChase,
   secondVolatilityState: V59_XENON_QUESTION_NAMES.tapeRegime,
-  minuteEndDepthBalance: V59_XENON_QUESTION_NAMES.tapeQuality,
+  endDepthBalance: V59_XENON_QUESTION_NAMES.tapeQuality,
+  endDepthCadence: V59_XENON_QUESTION_NAMES.tapeQuality,
 })
 
 export const V60_ORDER_FLOW_TA_SIGNALS_QUESTION_NAMES: readonly V59XenonQuestionName[] = Object.freeze(
@@ -825,7 +826,7 @@ const buildV60OrderFlowQuestionsUncached = (
       instructions: {
         question: `How strong is trading participation in ${chart} given ${tape} with ${observed}?`,
         inspect: [chart, tape, observed, taSignals],
-        focus: `Weigh available recent share volume, session dollar volume, spread, executable depth, quote depth balance, minute-end depth balance in ${taSignals}, sampled venue order flow as partial context, treating missing flow as unknown, print placement as descriptive.`,
+        focus: `Weigh available recent share volume, session dollar volume, spread, executable depth, quote depth balance, static end-depth balance with its reported cadence in ${taSignals}, distinct sampled venue order flow as partial context, treating missing flow as unknown, print placement as descriptive.`,
       },
       criteria: [
         { what: 'Almost no participation', examples: ['Isolated prints amid empty volume bars'] },
@@ -1051,9 +1052,11 @@ export const v60OrderFlowXenonJevPolicyHash = Result.getOrThrow(
     admission: 'CORE_AND_LOWER_TAIL_VETO',
     priority: 'ROLLING_COMPOSITE_QUALITY',
     orderFlow: 'COMPLETED_5S_SAMPLED_TAPE_EVIDENCE_V1',
-    taSignals: 'OPTIONAL_PT1S_PT1M_TA_SIGNALS_V1',
+    taSignals: 'OPTIONAL_PT1S_PT1M_TA_SIGNALS_END_DEPTH_V2',
   }),
 )
+
+const isTaSignalsContext = Schema.is(TaSignalsContextSchema)
 
 const isOrderFlowCandidateRecord = (candidate: Record<string, unknown>): boolean => {
   if (candidate['sleeveFamily'] === 'OPENING_MOMENTUM_PAIR') return true
@@ -1217,6 +1220,13 @@ export const lintV59XenonJevRequest = (request: unknown): readonly SingleStageJa
     }
     const observed = candidate['observedMarket']
     const hasObserved = typeof observed === 'object' && observed !== null && !Array.isArray(observed)
+    if (candidate['taSignals'] !== undefined && !isTaSignalsContext(candidate['taSignals'])) {
+      issues.push({
+        code: 'ta_signals_state',
+        path: '$.state.candidate.taSignals',
+        detail: 'Invalid taSignals context or end-depth cadence/balance mismatch',
+      })
+    }
     if (hasObserved && isOrderFlowCandidateRecord(candidate)) {
       lintObservedMarketGrounding(questionsObj, false, issues)
       lintMarketContextGrounding(questionsObj, false, issues)
