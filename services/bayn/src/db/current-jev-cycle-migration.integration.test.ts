@@ -9,6 +9,7 @@ import { nativeJevFixture } from '../jev/native.test-support'
 import { canonicalHashV1Result } from '../hash'
 import { makeCycleDraft, makeCycleIdentity } from '../cycle/construction'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
+import { resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
 
 const integration = baynTestPostgresUrl === undefined ? test.skip : test
 const url = baynTestPostgresUrl ?? 'postgresql://bayn@127.0.0.1:55479/bayn_test'
@@ -50,13 +51,7 @@ const settleRetired = (oldId: string) =>
   })
 const prepare = (terminal = true, version: 'v3' | 'v4' = 'v3') =>
   Effect.gen(function* () {
-    const sql = yield* PgClient.PgClient
-    yield* sql`DROP SCHEMA public CASCADE`
-    yield* sql`CREATE SCHEMA public`
-    yield* PgMigrator.run({
-      loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < 127))),
-      table: 'schema_migrations',
-    })
+    yield* resetAndMigratePostgresSchemaWhere((id) => id < 127)
     const native = nativeJevFixture()
     const store = yield* makeCycleStore()
     yield* store.acquire(native.draft, native.observation.payload.observedAt)

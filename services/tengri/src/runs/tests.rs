@@ -92,6 +92,7 @@ fn input() -> Input {
         text: "fixture".into(),
         model: "fixture".into(),
         reasoning_effort: "low".into(),
+        fast_mode: None,
         images: vec![],
     }
 }
@@ -848,6 +849,22 @@ fn interrupted_history_cannot_release_the_run_without_command_cleanup() {
 }
 
 #[test]
+fn durable_runs_preserve_omitted_and_explicit_speed_choices() {
+    let mut run = input();
+    let old = serde_json::to_string(&run).unwrap();
+    assert!(!old.contains("fastMode"));
+    let restored: Input = serde_json::from_str(&old).unwrap();
+    assert_eq!(serde_json::to_string(&restored).unwrap(), old);
+    run.fast_mode = Some(false);
+    let standard = input_digest(&run).unwrap();
+    assert_ne!(standard, input_digest(&restored).unwrap());
+    run.fast_mode = Some(true);
+    let fast: Input = serde_json::from_value(serde_json::to_value(&run).unwrap()).unwrap();
+    assert_eq!(fast.fast_mode, Some(true));
+    assert_ne!(standard, input_digest(&fast).unwrap());
+}
+
+#[test]
 fn changed_input_changes_the_durable_identity_digest() {
     let first = input();
     let mut changed = first.clone();
@@ -929,7 +946,7 @@ async fn stop_keeps_denied_authority_visible_without_losing_the_accepted_turn() 
 }
 
 #[tokio::test]
-async fn renewed_stop_rechecks_an_existing_authorization_wait() {
+async fn stop_reconciles_an_unreachable_guest_including_after_renewed_authorization() {
     let service = fixture_with_agent(crate::grpc::tests::provisional_terminal_test_agent(
         Utc::now(),
     ));
@@ -942,19 +959,25 @@ async fn renewed_stop_rechecks_an_existing_authorization_wait() {
         method: "turn/interrupt".into(),
         params: serde_json::json!({}),
     };
-    let observed = service
-        .stop_durable_run(
-            &control,
-            &input,
-            &State::AuthorizationRequired {
-                turn_id: Some("preserved-turn".into()),
-                reason: "old session expired".into(),
-            },
-        )
-        .await;
-    assert!(
-        matches!(observed, State::Cancelling { turn_id: Some(id), .. } if id == "preserved-turn")
-    );
+    for state in [
+        State::Running {
+            turn_id: "preserved-turn".into(),
+        },
+        State::Cancelling {
+            turn_id: Some("preserved-turn".into()),
+            reason: "Stop was recorded".into(),
+        },
+        State::AuthorizationRequired {
+            turn_id: Some("preserved-turn".into()),
+            reason: "old session expired".into(),
+        },
+    ] {
+        let observed = service.stop_durable_run(&control, &input, &state).await;
+        assert!(
+            matches!(&observed, State::NeedsReconciliation { turn_id: Some(id), .. } if id == "preserved-turn"),
+            "Stop lost contact with the guest in {state:?} and returned {observed:?}"
+        );
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1910,15 +1933,7 @@ async fn completing_one_conversation_keeps_the_other_run_pinned() {
             .contains_key(crate::activity::LAST_AGENT_WORK_ANNOTATION),
         "clearing the final pin must leave a fresh last-agent-work-at timestamp"
     );
-    let mut running_after_release = released;
-    running_after_release.spec.desired_state = crate::crd::MicroVMDesiredState::Running;
-    running_after_release.spec.power.idle_timeout_minutes = 5;
-    running_after_release.spec.idle_deadline =
-        (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
-    assert!(
-        !crate::activity::idle_deadline_passed(&running_after_release, chrono::Utc::now()),
-        "completing a long run must grant a full idle interval after pin release"
-    );
+    assert!(!crate::activity::has_active_run_pin(&released));
 }
 
 #[tokio::test]
@@ -2122,10 +2137,12 @@ async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_recon
 
     let turn_starts = Arc::new(AtomicUsize::new(0));
     let reconciles = Arc::new(AtomicUsize::new(0));
+    let interrupts = Arc::new(Mutex::new(Vec::new()));
     let file_reads = Arc::new(AtomicUsize::new(0));
     let image_bytes = Arc::new(Mutex::new(b"original-image".to_vec()));
     let starts = turn_starts.clone();
     let reconcile_calls = reconciles.clone();
+    let interrupt_calls = interrupts.clone();
     let reads = file_reads.clone();
     let stored_image = image_bytes.clone();
     let server = TestServer::start(TestService {
@@ -2150,6 +2167,10 @@ async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_recon
             let call = request.into_inner();
             match call.method.as_str() {
                 "turn/start" => {
+                    let params: serde_json::Value =
+                        serde_json::from_slice(&call.params_json).unwrap();
+                    assert_eq!(params["serviceTier"], "priority");
+                    assert_eq!(params["effort"], "low");
                     starts.fetch_add(1, Ordering::SeqCst);
                     Ok(proto::CodexResult {
                         result_json: serde_json::json!({"turn": {"id": "turn-native-1"}})
@@ -2166,6 +2187,12 @@ async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_recon
                             .into_bytes(),
                         event_sequence: 1,
                     })
+                }
+                "turn/interrupt" => {
+                    let params: serde_json::Value =
+                        serde_json::from_slice(&call.params_json).unwrap();
+                    interrupt_calls.lock().unwrap().push(params);
+                    Err(Status::failed_precondition("turn already completed"))
                 }
                 "tengri/operation" => Ok(proto::CodexResult {
                     result_json: serde_json::json!({"terminalStatus": "completed"})
@@ -2212,6 +2239,8 @@ async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_recon
     });
 
     let agent_state = Arc::new(Mutex::new((ready_agent.clone(), 1_u64)));
+    let runtime_only = Arc::new(AtomicBool::new(false));
+    let runtime_response = runtime_only.clone();
     let agent_gets = Arc::new(AtomicUsize::new(0));
     let agent_patches = Arc::new(AtomicUsize::new(0));
     let fail_agent = Arc::new(AtomicBool::new(false));
@@ -2225,6 +2254,7 @@ async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_recon
         let get_counter = get_counter.clone();
         let patch_counter = patch_counter.clone();
         let fail_flag = fail_flag.clone();
+        let runtime_only = runtime_response.load(Ordering::SeqCst);
         async move {
             let path = request.uri().path().to_owned();
             if path.contains("/secrets/") {
@@ -2272,14 +2302,20 @@ async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_recon
                 }
                 guard.1 += 1;
                 guard.0.metadata.resource_version = Some(guard.1.to_string());
-                let body = serde_json::to_vec(&guard.0).unwrap();
-                return Ok(Response::builder()
-                    .header("content-type", "application/json")
-                    .body(Body::from(body))
-                    .unwrap());
+            } else {
+                get_counter.fetch_add(1, Ordering::SeqCst);
             }
-            get_counter.fetch_add(1, Ordering::SeqCst);
-            let body = serde_json::to_vec(&state_handle.lock().unwrap().0).unwrap();
+            let mut agent = serde_json::to_value(&state_handle.lock().unwrap().0).unwrap();
+            if runtime_only {
+                agent["spec"].as_object_mut().unwrap().retain(|key, _| {
+                    matches!(key.as_str(), "desiredState" | "runtimeEpoch" | "slot")
+                });
+                agent["spec"]["slot"]
+                    .as_object_mut()
+                    .unwrap()
+                    .retain(|key, _| matches!(key.as_str(), "name" | "epoch" | "podUid"));
+            }
+            let body = serde_json::to_vec(&agent).unwrap();
             Ok(Response::builder()
                 .header("content-type", "application/json")
                 .body(Body::from(body))
@@ -2313,7 +2349,10 @@ async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_recon
     let mut principal = principal();
     principal.context.workspace_uid = ready_agent.uid().unwrap();
     principal.context.runtime_epoch = ready_agent.spec.runtime_epoch.clone();
-    let text_input = input();
+    let text_input = Input {
+        fast_mode: Some(true),
+        ..input()
+    };
 
     // 1. Text-only preparation does ZERO Kube/guest I/O.
     assert_eq!(
@@ -2379,6 +2418,47 @@ async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_recon
     assert_eq!(reconciles.load(Ordering::SeqCst), 1);
     assert_eq!(turn_starts.load(Ordering::SeqCst), 1);
 
+    runtime_only.store(true, Ordering::SeqCst);
+    let stop = Control {
+        id: Uuid::new_v4().to_string(),
+        run_id: text_input.id.clone(),
+        agent_id: text_input.agent_id.clone(),
+        principal: principal.clone(),
+        method: "turn/interrupt".into(),
+        params: serde_json::json!({}),
+    };
+    assert_eq!(
+        control
+            .observe_durable_run(&principal, &text_input, &running)
+            .await,
+        reconciled
+    );
+    assert_eq!(
+        control.stop_durable_run(&stop, &text_input, &running).await,
+        reconciled
+    );
+    assert_eq!(
+        *interrupts.lock().unwrap(),
+        [serde_json::json!({
+            "threadId": text_input.thread_id,
+            "turnId": "turn-native-1",
+            "clientUserMessageId": stop.id,
+        })]
+    );
+    control
+        .release_run_pin(&principal, &text_input)
+        .await
+        .unwrap();
+    assert!(
+        !agent_state
+            .lock()
+            .unwrap()
+            .0
+            .annotations()
+            .contains_key(crate::activity::ACTIVE_RUN_ANNOTATION)
+    );
+    assert_eq!(turn_starts.load(Ordering::SeqCst), 1);
+
     // 4. Image-bearing preparation still validates attachment revisions and rejects changed images.
     let good_revision = format!("{:x}", Sha256::digest(b"original-image"));
     let image_input = Input {
@@ -2403,14 +2483,13 @@ async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_recon
     );
     assert_eq!(file_reads.load(Ordering::SeqCst), 2);
 
-    // 5. Automatic idle-sleep claim blocks pinning and prevents dispatch.
     agent_state.lock().unwrap().0.annotations_mut().insert(
         crate::activity::ACTIVE_RUN_ANNOTATION.into(),
-        "idle-sleep:committed".into(),
+        "invalid pin set".into(),
     );
     let blocked_input = input();
     let blocked = match control.pin_durable_run(&principal, &blocked_input).await {
-        Ok(_) => panic!("idle-sleep claim must block run pinning"),
+        Ok(_) => panic!("a new run must not overwrite unreadable pins"),
         Err(state) => state,
     };
     assert!(matches!(blocked, State::WaitingForGuest { .. }));

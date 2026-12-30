@@ -4,7 +4,6 @@ Complete the requested change, prove it at the requested boundary, and stop.
 
 ## Authority and workflow
 
-- Work directly. Do not spawn subagents.
 - Start new work on a `codex/` branch from fresh `origin/main` without overwriting unrelated local changes.
 - Requests to build, change, fix, or ship authorize implementation, local validation, commit, push, PR, CI/review fixes,
   and merge after required gates pass. Ask before expanding scope, destructive actions, purchases, or changes to

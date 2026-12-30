@@ -22,22 +22,29 @@ var previewInspector string
 
 type inspection struct {
 	localApp
-	Width    int    `json:"width"`
-	Height   int    `json:"height"`
-	Selector string `json:"selector"`
-	X        *int   `json:"x"`
-	Y        *int   `json:"y"`
-	ScrollY  int    `json:"scrollY"`
+	Width             int    `json:"width"`
+	Height            int    `json:"height"`
+	DeviceScaleFactor int    `json:"deviceScaleFactor"`
+	Selector          string `json:"selector"`
+	X                 *int   `json:"x"`
+	Y                 *int   `json:"y"`
+	ScrollY           int    `json:"scrollY"`
 }
 
 func inspectApp(arguments json.RawMessage) (map[string]any, error) {
-	request := inspection{Width: 1280, Height: 800}
+	request := inspection{Width: 1280, Height: 800, DeviceScaleFactor: 1}
 	decoder := json.NewDecoder(bytes.NewReader(arguments))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF || request.Width < 240 || request.Width > 2560 || request.Height < 240 || request.Height > 1800 ||
+		request.DeviceScaleFactor < 1 || request.DeviceScaleFactor > 3 ||
 		len(request.Selector) > 512 || request.ScrollY < 0 || request.ScrollY > 10000000 ||
 		(request.X == nil) != (request.Y == nil) || request.X != nil && (*request.X < 0 || *request.X >= request.Width || *request.Y < 0 || *request.Y >= request.Height) {
-		return nil, errors.New("check the viewport dimensions, selector and point coordinates")
+		return nil, errors.New("check the viewport dimensions, display scale, selector and point coordinates")
+	}
+	// Keep the same screenshot budget at Retina densities. Coordinates and
+	// the browser viewport are always expressed in CSS pixels.
+	if request.Width*request.Height*request.DeviceScaleFactor*request.DeviceScaleFactor > 2560*1800 {
+		return nil, errors.New("reduce the viewport or deviceScaleFactor to at most 4,608,000 output pixels")
 	}
 	if err := request.verify(); err != nil {
 		return nil, err

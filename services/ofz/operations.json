@@ -52,11 +52,6 @@
   },
   {
     "surface": "controller",
-    "operation": "UpdatePowerSettings",
-    "action": "ACTION_WORKSPACE_POWER_CONFIGURE"
-  },
-  {
-    "surface": "controller",
     "operation": "StatFile",
     "action": "ACTION_FILES_OBSERVE"
   },
@@ -449,18 +444,13 @@
   },
   {
     "surface": "bff",
-    "operation": "sleep-agent",
-    "action": "ACTION_WORKSPACE_SLEEP"
-  },
-  {
-    "surface": "bff",
-    "operation": "resume-agent",
+    "operation": "start-agent",
     "action": "ACTION_WORKSPACE_RESUME"
   },
   {
     "surface": "bff",
-    "operation": "update-power-settings",
-    "action": "ACTION_WORKSPACE_POWER_CONFIGURE"
+    "operation": "workspace-versions",
+    "action": "ACTION_WORKSPACE_METADATA_READ"
   },
   {
     "surface": "bff",
@@ -881,6 +871,12 @@
     "surface": "bff_http",
     "operation": "POST /api/tengri",
     "dispatch": "bff",
+    "action": "ACTION_PLATFORM_ADMIT"
+  },
+  {
+    "surface": "bff_http",
+    "operation": "POST /api/tengri/reviews",
+    "dispatch": "Signed-in platform session. Read public GitHub pull request data without workspace or provider credentials.",
     "action": "ACTION_PLATFORM_ADMIT"
   },
   {
@@ -1521,5 +1517,41 @@
     "operation": "GET /api/platform/provider-connections/callback/[profileId]",
     "action": "ACTION_POLICY_COMMAND",
     "dispatch": "Current human and host-only browser binding; Ofz verifies original state, gateway, profile and authority before one code exchange; fixed local return path"
+  },
+  {
+    "surface": "ofz_platform",
+    "operation": "AuthorizeAgentProvider",
+    "action": "ACTION_POLICY_CHECK",
+    "dispatch": "Attested Agents admission, swarm or controller workload; exact provider/account, immutable run or Swarm UID, member assignment, action and current SpiceDB authority with durable audit"
+  },
+  {
+    "surface": "ofz_platform",
+    "operation": "RevokeAgentProviderGrant",
+    "action": "ACTION_POLICY_COMMAND",
+    "dispatch": "Attested administrator gateway, Agents admission cleanup or verified originating owner; cascades durable revocation to active grants and leases with audit"
+  },
+  {
+    "surface": "ofz_platform",
+    "operation": "ListPrincipalBindings",
+    "action": "ACTION_POLICY_READ",
+    "dispatch": "Independent administration gateway and active platform administrator; lists external principal bindings with durable audit and post-read authority check"
+  },
+  {
+    "surface": "ofz_platform",
+    "operation": "PutPrincipalBinding",
+    "action": "ACTION_POLICY_COMMAND",
+    "dispatch": "Independent administration gateway and active platform administrator with fresh MFA; explicit verified external principal to admitted human binding with durable audit"
+  },
+  {
+    "surface": "platform_http",
+    "operation": "GET /api/platform/principal-bindings",
+    "action": "ACTION_POLICY_READ",
+    "dispatch": "Independent admin gateway and active platform administrator; Ofz enforces role, origin, audit and post-read authority check"
+  },
+  {
+    "surface": "platform_http",
+    "operation": "POST /api/platform/principal-bindings",
+    "action": "ACTION_POLICY_COMMAND",
+    "dispatch": "Independent admin gateway and active platform administrator with fresh MFA; bounded external principal binding update enforced by Ofz"
   }
 ]

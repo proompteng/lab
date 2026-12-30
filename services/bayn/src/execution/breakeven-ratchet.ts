@@ -8,7 +8,8 @@ import {
   type ReplaceOrderReceipt,
   type ReplaceStopOrderInput,
 } from '../broker/alpaca/client'
-import { OrderStatus, OrderType, PositionSide, U128_MAX, type Order } from '../broker/alpaca/model'
+import { PositionSide, U128_MAX, type Order } from '../broker/alpaca/model'
+import { alpacaOrderStatusToContract, alpacaOrderTypeToContract } from '../broker/alpaca/wire-adapters'
 import {
   verifyProtectionGroup,
   verifyRatchetedProtectionGroup,
@@ -20,10 +21,13 @@ import {
 } from '../broker/alpaca/protection-group'
 import {
   buildAtomicStopReplaceRequest,
+  deriveStopReplaceClientOrderId,
   isActiveWorkingOrderStatus,
+  microsToAlpacaDecimal,
   type AtomicStopReplaceRequest,
   type StopLegReplaceRequestInput,
 } from '../broker/alpaca/replace-order'
+import { canonicalHashV1Result } from '../hash'
 import { instrumentMarket, MarketKind } from '../instruments'
 import {
   computeCausalRatchetedStopMicros,
@@ -32,7 +36,13 @@ import {
 } from '../jev/profitability-policy'
 import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import { UtcSourceTimestampSchema } from '../schemas'
-import { isBracketProtection, isEquityShortProtection, isStopProtection } from './contracts'
+import { isBracketProtection, isEquityShortProtection, isStopProtection, OrderStatus, OrderType } from './contracts'
+import {
+  defaultAdaptiveStopCollarPolicy,
+  deriveAdaptiveStopLimitCollar,
+  type AdaptiveStopCollarContext,
+  type AdaptiveStopCollarPolicy,
+} from './exit-pricing'
 
 export type BreakevenRatchetErrorReason =
   | 'UNSUPPORTED_MARKET'
@@ -72,6 +82,7 @@ export interface BreakevenRatchetPlanInput {
   readonly limitSlippageBps: number
   readonly policy: CausalRatchetPolicy
   readonly ratchetKey?: string
+  readonly adaptiveStopCollar?: AdaptiveStopCollarContext
 }
 
 export type BreakevenRatchetHoldReason = 'POLICY_DISABLED' | 'NO_TIGHTENING_REQUIRED'
@@ -343,7 +354,8 @@ export const planCausalBreakevenStopRatchet = (
       } satisfies BreakevenRatchetPlan
     }
 
-    const replaceInput: StopLegReplaceRequestInput = {
+    let limitSlippageBps = input.limitSlippageBps
+    const replaceInputBase: StopLegReplaceRequestInput = {
       brokerOrderId: input.brokerOrderId,
       symbol: input.symbol,
       side: input.side,
@@ -352,13 +364,13 @@ export const planCausalBreakevenStopRatchet = (
       ...(input.takeProfitLimitPriceMicros === undefined
         ? {}
         : { takeProfitLimitPriceMicros: input.takeProfitLimitPriceMicros }),
-      limitSlippageBps: input.limitSlippageBps,
+      limitSlippageBps,
       currentClientOrderId: input.currentClientOrderId,
       ...(input.existingClientOrderIds === undefined ? {} : { existingClientOrderIds: input.existingClientOrderIds }),
       ...(input.ratchetKey === undefined ? {} : { ratchetKey: input.ratchetKey }),
     }
 
-    const request = yield* buildAtomicStopReplaceRequest(replaceInput).pipe(
+    const baseRequest = yield* buildAtomicStopReplaceRequest(replaceInputBase).pipe(
       Result.mapError(
         (cause) =>
           new BreakevenRatchetError({
@@ -368,6 +380,100 @@ export const planCausalBreakevenStopRatchet = (
           }),
       ),
     )
+
+    let replaceInput: StopLegReplaceRequestInput = replaceInputBase
+    let request: AtomicStopReplaceRequest = baseRequest
+
+    if (input.adaptiveStopCollar !== undefined) {
+      const collar = yield* deriveAdaptiveStopLimitCollar(
+        {
+          symbol: input.symbol,
+          positionSide: toProfitabilitySide(input.side),
+          stopPriceMicros: baseRequest.stopPriceMicros,
+          priorBarRangeBps: input.adaptiveStopCollar.priorBarRangeBps,
+          displayedSpreadBps: input.adaptiveStopCollar.displayedSpreadBps,
+        },
+        input.adaptiveStopCollar.policy ?? defaultAdaptiveStopCollarPolicy,
+      ).pipe(
+        Result.mapError(
+          (cause) =>
+            new BreakevenRatchetError({
+              reason: 'REPLACE_REQUEST_BUILD_FAILED',
+              message: `adaptive stop collar failed: ${cause.message}`,
+              field: 'adaptiveStopCollar',
+            }),
+        ),
+      )
+      limitSlippageBps = collar.effectiveCollarBps
+      const stopLimitPriceMicros = collar.stopLimitPriceMicros
+      if (
+        stopLimitPriceMicros <= 0n ||
+        stopLimitPriceMicros > U128_MAX ||
+        (long ? stopLimitPriceMicros > baseRequest.stopPriceMicros : stopLimitPriceMicros < baseRequest.stopPriceMicros)
+      ) {
+        return yield* failPlan(
+          'REPLACE_REQUEST_BUILD_FAILED',
+          long
+            ? 'adaptive long stop-limit floor must be positive and at or below stopPriceMicros'
+            : 'adaptive short stop-limit cap must be positive and at or above stopPriceMicros',
+          'adaptiveStopCollar',
+        )
+      }
+      const clientOrderId = yield* deriveStopReplaceClientOrderId({
+        brokerOrderId: baseRequest.brokerOrderId,
+        symbol: baseRequest.symbol,
+        side: baseRequest.positionSide,
+        stopPriceMicros: baseRequest.stopPriceMicros,
+        stopLimitPriceMicros,
+        ...(input.ratchetKey === undefined ? {} : { ratchetKey: input.ratchetKey }),
+      }).pipe(
+        Result.mapError(
+          (cause) =>
+            new BreakevenRatchetError({
+              reason: 'REPLACE_REQUEST_BUILD_FAILED',
+              message: cause.message,
+              ...(cause.field === undefined ? {} : { field: cause.field }),
+            }),
+        ),
+      )
+      if (
+        clientOrderId === input.currentClientOrderId ||
+        input.existingClientOrderIds?.includes(clientOrderId) === true
+      ) {
+        return yield* failPlan(
+          'REPLACE_REQUEST_BUILD_FAILED',
+          'derived adaptive stop replacement client_order_id collides with an existing order',
+          'client_order_id',
+        )
+      }
+      const body = {
+        stop_price: microsToAlpacaDecimal(baseRequest.stopPriceMicros),
+        limit_price: microsToAlpacaDecimal(stopLimitPriceMicros),
+        client_order_id: clientOrderId,
+      }
+      const requestHash = yield* canonicalHashV1Result({
+        method: 'PATCH' as const,
+        path: baseRequest.path,
+        body,
+      }).pipe(
+        Result.mapError(
+          () =>
+            new BreakevenRatchetError({
+              reason: 'REPLACE_REQUEST_BUILD_FAILED',
+              message: 'adaptive stop replacement request cannot be canonically hashed',
+              field: 'requestHash',
+            }),
+        ),
+      )
+      replaceInput = { ...replaceInputBase, limitSlippageBps }
+      request = {
+        ...baseRequest,
+        stopLimitPriceMicros,
+        clientOrderId,
+        body,
+        requestHash,
+      }
+    }
 
     return {
       _tag: 'Replace',
@@ -538,6 +644,7 @@ export interface BreakevenRatchetExecutionConfig {
   readonly policy: CausalRatchetPolicy
   readonly limitSlippageBps: number
   readonly maxQuoteAgeMs: number
+  readonly adaptiveStopCollarPolicy?: AdaptiveStopCollarPolicy
 }
 
 /** Default v45 behavior: atomic breakeven stop-ratchet is explicitly opt-in and disabled by default. */
@@ -650,6 +757,7 @@ export interface ExecuteProtectionGroupRatchetInput {
   readonly exitPending?: boolean
   readonly ratchetKey?: string
   readonly timeoutMs?: number
+  readonly priorBarRangeBps?: number
 }
 
 export type ProtectionGroupRatchetOutcome =
@@ -795,12 +903,14 @@ export const executeProtectionGroupBreakevenRatchet = (
     }
 
     const legs = parent.legs ?? []
-    const observedStopLegs = legs.filter((leg) => leg.orderType === OrderType.StopLimit)
+    const observedStopLegs = legs.filter((leg) => alpacaOrderTypeToContract(leg.orderType) === OrderType.StopLimit)
     const observedStopLeg = observedStopLegs[0]
-    const observedProfitLeg = bracket ? legs.find((leg) => leg.orderType === OrderType.Limit) : parent
+    const observedProfitLeg = bracket
+      ? legs.find((leg) => alpacaOrderTypeToContract(leg.orderType) === OrderType.Limit)
+      : parent
     const alreadyReplacedStop = observedStopLegs.find(
       (leg) =>
-        leg.status === OrderStatus.Replaced ||
+        alpacaOrderStatusToContract(leg.status) === OrderStatus.Replaced ||
         leg.replacedBy !== undefined ||
         leg.replacedAt !== undefined ||
         replacedStopBrokerOrderIds?.has(leg.brokerOrderId) === true ||
@@ -839,7 +949,8 @@ export const executeProtectionGroupBreakevenRatchet = (
     const absPositionQty = input.positionQuantityAtoms < 0n ? -input.positionQuantityAtoms : input.positionQuantityAtoms
     if (
       (bracket &&
-        (parent.status !== OrderStatus.Filled || parent.filledQuantityAtoms !== expectedGroup.quantityAtoms)) ||
+        (alpacaOrderStatusToContract(parent.status) !== OrderStatus.Filled ||
+          parent.filledQuantityAtoms !== expectedGroup.quantityAtoms)) ||
       absPositionQty !== expectedQty ||
       activeStopLeg.quantityAtoms !== expectedGroup.quantityAtoms ||
       activeStopLeg.filledQuantityAtoms !== '0' ||
@@ -879,6 +990,20 @@ export const executeProtectionGroupBreakevenRatchet = (
 
     const existingClientOrderIds = collectExistingClientOrderIds(parent, profitLeg, activeStopLeg, priorLineage)
     const currentMarketPriceMicros = short ? input.marketQuote.askPriceMicros : input.marketQuote.bidPriceMicros
+    const adaptiveStopCollar: AdaptiveStopCollarContext | undefined =
+      config.adaptiveStopCollarPolicy !== undefined && input.priorBarRangeBps !== undefined
+        ? (() => {
+            const twiceMid = input.marketQuote.bidPriceMicros + input.marketQuote.askPriceMicros
+            const spreadBpsBig =
+              (2n * (input.marketQuote.askPriceMicros - input.marketQuote.bidPriceMicros) * 10_000n) / twiceMid
+            const displayedSpreadBps = Number(spreadBpsBig > 10_000n ? 10_000n : spreadBpsBig)
+            return {
+              policy: config.adaptiveStopCollarPolicy,
+              priorBarRangeBps: input.priorBarRangeBps,
+              displayedSpreadBps,
+            }
+          })()
+        : undefined
 
     const execution: ExecuteBreakevenRatchetInput = {
       brokerOrderId: activeStopLeg.brokerOrderId,
@@ -897,6 +1022,7 @@ export const executeProtectionGroupBreakevenRatchet = (
       expectedQuantityAtoms: expectedGroup.quantityAtoms,
       parentBrokerOrderId: parent.brokerOrderId,
       priorTakeProfitLeg: profitLeg,
+      ...(adaptiveStopCollar === undefined ? {} : { adaptiveStopCollar }),
       ...(input.ratchetKey === undefined ? {} : { ratchetKey: input.ratchetKey }),
       ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
     }

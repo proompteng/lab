@@ -13,7 +13,6 @@ import "temporal/api/cloud/resource/v1/message.proto";
 import "google/protobuf/timestamp.proto";
 
 message ConnectivityRule {
-  reserved 3; // Removed endpoint field
 
   // The id of the private connectivity rule.
   string id = 1;
@@ -70,8 +69,6 @@ message PrivateConnectivityRule {
   // The region of the connectivity rule. This should align with the namespace.
   // Example: "aws-us-west-2", "gcp-us-central1", "azure-eastus"
   string region = 3;
-
-  reserved 4;
 
   // azure_pe_resource_id is the ARM resource ID of the customer's Azure Private Endpoint.
   // Required for Azure private connectivity rules.

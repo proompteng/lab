@@ -1,4 +1,4 @@
-import { Effect, Semaphore } from 'effect'
+import { Effect, Ref, Semaphore } from 'effect'
 import type { CycleRunnerError } from '../cycle/runner/model'
 
 import {
@@ -33,7 +33,7 @@ export const makeHeldObserveCycleDriver = (input: HeldObserveCycleInput) =>
         message: 'reconciliation-only initialization requires held OBSERVE authority',
         retryable: false,
       })
-    let rebind = false
+    const rebindNeeded = yield* Ref.make(false)
     const permit = yield* Semaphore.make(1)
     const matches = (authority: AuthorityState): boolean =>
       executionAuthorityDisposition(authority) === 'ObserveHeld' &&
@@ -48,11 +48,16 @@ export const makeHeldObserveCycleDriver = (input: HeldObserveCycleInput) =>
     >(
       permit,
       Effect.gen(function* () {
+        let rebind = yield* Ref.get(rebindNeeded)
         if (!matches(yield* input.readAuthority)) {
+          yield* Ref.set(rebindNeeded, true)
           rebind = true
         } else {
           yield* input.reconcile.pipe(withObservedStage('bayn.execution.generation.reconcile-held'))
-          if (!matches(yield* input.readAuthority)) rebind = true
+          if (!matches(yield* input.readAuthority)) {
+            yield* Ref.set(rebindNeeded, true)
+            rebind = true
+          }
         }
         const observedAt = yield* currentUtcInstant
         return {
@@ -73,15 +78,15 @@ export const makeHeldObserveCycleDriver = (input: HeldObserveCycleInput) =>
       input.timeoutMs,
       Effect.fail,
       'bayn.execution.generation-pass',
-    ).pipe(Effect.catch((cause) => (cause instanceof OperationalError ? Effect.die(cause) : Effect.fail(cause))))
+    )
     return {
       driver: {
         advance,
         timeoutMs: input.timeoutMs,
         onTimeout: (error: CycleRunnerError) => Effect.fail(error),
         nextDelayMs: input.reconciliationIntervalMs,
-      } satisfies RecoveryFirstCycleDriver<never>,
-      needsRebind: Effect.sync(() => rebind),
+      } satisfies RecoveryFirstCycleDriver<never, CycleRunnerError | OperationalError>,
+      needsRebind: Ref.get(rebindNeeded),
     }
   })
 
@@ -95,7 +100,7 @@ interface GenerationCycleInput {
 
 export const makeGenerationCycleDriver = <R>(input: GenerationCycleInput, driver: RecoveryFirstCycleDriver<R>) =>
   Effect.gen(function* () {
-    let rebind = false
+    const rebindNeeded = yield* Ref.make(false)
     const permit = yield* Semaphore.make(1)
     const authorityReadBudgetMs = Math.max(1, Math.min(5_000, Math.floor(driver.timeoutMs / 6)))
     const readAuthority = input.readAuthority.pipe(
@@ -120,6 +125,7 @@ export const makeGenerationCycleDriver = <R>(input: GenerationCycleInput, driver
       if (disposition === 'ExecutionClear') return input.mode === 'Mutation' ? 'Continue' : 'Rebind'
       return 'Hold'
     }
+    const requestRebind = Ref.set(rebindNeeded, true)
     const settle = Effect.gen(function* () {
       const recovery = yield* advanceRestrictedGenerationRecovery(
         Effect.void,
@@ -128,18 +134,22 @@ export const makeGenerationCycleDriver = <R>(input: GenerationCycleInput, driver
       const authority = yield* readAuthority
       const step = recognizeRestrictedGenerationRebind(recovery, input.generationHash, authority.generationHash)
       const changed = step._tag !== 'Waiting'
-      if (changed) rebind = true
+      if (changed) {
+        yield* requestRebind
+      }
       return { authority, changed }
     })
     const advance = Effect.gen(function* () {
       let cycleInProgress = false
-      return yield* runRestateAdvanceWithinTimeout(
+      return yield* runRestateAdvanceWithinTimeout<RecoveryFirstCycleAdvance, CycleRunnerError | OperationalError, R>(
         permit,
         Effect.gen(function* () {
           const before = disposition(yield* readAuthority)
           if (before !== 'Continue') {
-            if (before === 'Rebind') rebind = true
-            else yield* input.reconcileWhenHeld.pipe(withObservedStage('bayn.execution.generation.reconcile-held'))
+            if (before === 'Rebind') yield* requestRebind
+            else {
+              yield* input.reconcileWhenHeld.pipe(withObservedStage('bayn.execution.generation.reconcile-held'))
+            }
             return {
               observation: {
                 result: 'FAILURE',
@@ -177,29 +187,32 @@ export const makeGenerationCycleDriver = <R>(input: GenerationCycleInput, driver
           const advanced = yield* driver.advance
           cycleInProgress = false
           const after = disposition(yield* readAuthority)
-          if (after === 'Rebind') rebind = true
-          if (after === 'Continue' && input.mode === 'CloseOnly' && advanced.result !== undefined) yield* settle
+          if (after === 'Rebind') yield* requestRebind
+          else if (after === 'Continue' && input.mode === 'CloseOnly' && advanced.result !== undefined) yield* settle
           return advanced
         }),
         driver.timeoutMs,
         (error) => (cycleInProgress ? driver.onTimeout(error) : Effect.fail(error)),
         'bayn.execution.generation-pass',
       )
-    }).pipe(Effect.catch((cause) => (cause instanceof OperationalError ? Effect.die(cause) : Effect.fail(cause))))
+    })
     return {
-      driver: { ...driver, advance },
-      needsRebind: Effect.sync(() => rebind),
+      driver: {
+        ...driver,
+        advance,
+      } satisfies RecoveryFirstCycleDriver<R, CycleRunnerError | OperationalError>,
+      needsRebind: Ref.get(rebindNeeded),
     }
   })
 
 export const makeRebindingCycleDriver = <R, R2>(
   initial: {
-    readonly driver: RecoveryFirstCycleDriver<R>
+    readonly driver: RecoveryFirstCycleDriver<R, CycleRunnerError | OperationalError>
     readonly needsRebind: Effect.Effect<boolean>
   },
   prepareNext: Effect.Effect<
     {
-      readonly driver: RecoveryFirstCycleDriver<R>
+      readonly driver: RecoveryFirstCycleDriver<R, CycleRunnerError | OperationalError>
       readonly needsRebind: Effect.Effect<boolean>
     },
     OperationalError,
@@ -213,11 +226,15 @@ export const makeRebindingCycleDriver = <R, R2>(
     let current = initial
     const permit = yield* Semaphore.make(1)
     return {
-      nextDelayMs: initial.driver.nextDelayMs,
+      get nextDelayMs() {
+        return current.driver.nextDelayMs
+      },
       advance: permit.withPermit(
         runPass(
           Effect.gen(function* () {
-            if (yield* current.needsRebind) current = yield* prepareNext
+            if (yield* current.needsRebind) {
+              current = yield* prepareNext
+            }
             return yield* current.driver.advance
           }),
         ),

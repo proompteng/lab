@@ -1,8 +1,9 @@
 import { Result, Schema } from 'effect'
 import { equityFeatureSegmentStartMs } from '../../equity-hours'
 import { strictParseOptions } from '../../schemas'
+import { newYorkDateFromEpochMillis } from '../../time'
 import type { IntradayBar } from '../intraday/model'
-import { intradayEquityClockSession, intradayInstantNanos } from '../intraday/time'
+import { compareIntradayInstants, intradayEquityClockSession, intradayInstantNanos } from '../intraday/time'
 import {
   MarketFeatureFailure,
   MarketFeatureInputSchema,
@@ -19,6 +20,7 @@ export enum TechnicalFeatureContract {
 }
 export enum TechnicalFeatureDefinition {
   Indicators1m = 'dorvud.technical-indicators-1m.v2',
+  Indicators1mV3 = 'dorvud.technical-indicators-1m.v3',
 }
 import { TechnicalReadiness, TechnicalFeatureValueSchema } from './feature-core'
 export { TechnicalReadiness, TechnicalFeatureValueSchema } from './feature-core'
@@ -68,33 +70,56 @@ export const technicalFeatureDefinitionMaterial = [
   'bar-winner:ingestion-nanos,partition,offset;raw-content:binary64-hex-v1',
   `cross-host-clock-skew-ms:${marketFeatureClockSkewAllowanceMs}`,
 ]
+export const technicalFeatureDefinitionMaterialV3 = [
+  TechnicalFeatureDefinition.Indicators1mV3,
+  MarketFeatureSessionPolicy.IexClockSegments,
+  'PT1M;IEX-clock-segments:08:00-09:30,09:30-16:00,16:00-17:00;canonical-session-recompute;no-synthetic-bars',
+  'EMA:12,26;alpha:2/(n+1);seed:first-close;ready:12,26',
+  'MACD:EMA12-EMA26;signal:9;seed:zero;ready:34',
+  'RSI:14;gain-loss-alpha:1/14;seed:zero;ready:15;flat:0',
+  'Bollinger:20;population-standard-deviation;2-sigma',
+  'weighted-close:5m,session;source-VWAP:5m,session;zero-volume:unavailable',
+  'volatility:60-log-returns;population-standard-deviation;not-annualized',
+  'recursive:reset-after-gap;session:complete-from-open;rolling:contiguous-tail',
+  'binary64-times-1000000-round-half-positive-infinity;safe-signed-integer-string',
+  'RSI:percentage-point-micros;volatility:ratio-ppm;prices:micros',
+  'bar-winner:ingestion-nanos,partition,offset;raw-content:binary64-hex-v1',
+  `cross-host-clock-skew-ms:${marketFeatureClockSkewAllowanceMs}`,
+]
 const expectedDefinitionHash = marketFeatureHash(technicalFeatureDefinitionMaterial)
-const newYorkDate = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'America/New_York',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-})
+const expectedDefinitionHashV3 = marketFeatureHash(technicalFeatureDefinitionMaterialV3)
 const fail = (reason: MarketFeatureFailure['reason'], message: string, cause?: unknown) =>
   new MarketFeatureFailure({ reason, message, ...(cause === undefined ? {} : { cause }) })
-const horizons: Record<keyof TechnicalMarketFeature['material']['values'], { count: number; recursive: boolean }> = {
-  ema12PriceMicros: { count: 12, recursive: true },
-  ema26PriceMicros: { count: 26, recursive: true },
-  macdPriceMicros: { count: 34, recursive: true },
-  macdSignalPriceMicros: { count: 34, recursive: true },
-  macdHistogramPriceMicros: { count: 34, recursive: true },
-  rsi14Micros: { count: 15, recursive: true },
-  bollingerMiddlePriceMicros: { count: 20, recursive: false },
-  bollingerUpperPriceMicros: { count: 20, recursive: false },
-  bollingerLowerPriceMicros: { count: 20, recursive: false },
-  weightedClose5mPriceMicros: { count: 5, recursive: false },
-  weightedCloseSessionPriceMicros: { count: 1, recursive: true },
-  vwap5mPriceMicros: { count: 5, recursive: false },
-  vwapSessionPriceMicros: { count: 1, recursive: true },
-  realizedVolatility60ReturnsPpm: { count: 61, recursive: false },
+const horizons: Record<
+  keyof TechnicalMarketFeature['material']['values'],
+  { count: number; recursive: boolean; session: boolean }
+> = {
+  ema12PriceMicros: { count: 12, recursive: true, session: false },
+  ema26PriceMicros: { count: 26, recursive: true, session: false },
+  macdPriceMicros: { count: 34, recursive: true, session: false },
+  macdSignalPriceMicros: { count: 34, recursive: true, session: false },
+  macdHistogramPriceMicros: { count: 34, recursive: true, session: false },
+  rsi14Micros: { count: 15, recursive: true, session: false },
+  bollingerMiddlePriceMicros: { count: 20, recursive: false, session: false },
+  bollingerUpperPriceMicros: { count: 20, recursive: false, session: false },
+  bollingerLowerPriceMicros: { count: 20, recursive: false, session: false },
+  weightedClose5mPriceMicros: { count: 5, recursive: false, session: false },
+  weightedCloseSessionPriceMicros: { count: 1, recursive: true, session: true },
+  vwap5mPriceMicros: { count: 5, recursive: false, session: false },
+  vwapSessionPriceMicros: { count: 1, recursive: true, session: true },
+  realizedVolatility60ReturnsPpm: { count: 61, recursive: false, session: false },
 }
 const contiguous = (times: readonly bigint[]) =>
   times.every((time, index) => index === 0 || time - (times[index - 1] ?? time) === 60_000_000_000n)
+
+const contiguousSuffixCount = (times: readonly bigint[]): number => {
+  if (times.length === 0) return 0
+  let suffixStart = times.length - 1
+  while (suffixStart > 0 && times[suffixStart]! - times[suffixStart - 1]! === 60_000_000_000n) {
+    suffixStart -= 1
+  }
+  return times.length - suffixStart
+}
 
 export const decodeTechnicalMarketFeature = (
   input: unknown,
@@ -105,7 +130,9 @@ export const decodeTechnicalMarketFeature = (
       strictParseOptions,
     )(input).pipe(Result.mapError((cause) => fail('schema', 'Invalid technical feature message', cause)))
     const { material } = feature
-    if (material.definitionHash !== (yield* expectedDefinitionHash))
+    const isV3 = material.definitionId === TechnicalFeatureDefinition.Indicators1mV3
+    const expectedHash = isV3 ? yield* expectedDefinitionHashV3 : yield* expectedDefinitionHash
+    if (material.definitionHash !== expectedHash)
       return yield* Result.fail(fail('identity', 'Unknown technical feature definition'))
     if (feature.featureId !== (yield* marketFeatureHash(material)))
       return yield* Result.fail(fail('hash', 'Technical feature identity differs from content'))
@@ -114,7 +141,7 @@ export const decodeTechnicalMarketFeature = (
       material.windowEndMs % 60_000 !== 0 ||
       material.windowEndMs <= material.windowStartMs ||
       material.windowEndMs - material.windowStartMs > 390 * 60_000 ||
-      newYorkDate.format(material.windowStartMs) !== material.sessionDate ||
+      newYorkDateFromEpochMillis(material.windowStartMs) !== material.sessionDate ||
       material.windowStartMs !== equityFeatureSegmentStartMs(material.windowEndMs - 1) ||
       feature.computedAtMs + marketFeatureClockSkewAllowanceMs < material.windowEndMs
     )
@@ -151,11 +178,22 @@ export const decodeTechnicalMarketFeature = (
         fail('input', 'Technical inputs must end at the declared window and use one source topic'),
       )
     const complete = times[0] === start && contiguous(times)
+    const elapsedMinutes = (material.windowEndMs - material.windowStartMs) / 60_000
+    const contiguousSuffixLength = contiguousSuffixCount(times)
     for (const name of Object.keys(horizons) as (keyof typeof horizons)[]) {
       const scalar = material.values[name],
         horizon = horizons[name]
-      const expected =
-        horizon.recursive && !complete
+      const expected = isV3
+        ? horizon.session
+          ? complete
+            ? TechnicalReadiness.Ready
+            : TechnicalReadiness.Gap
+          : contiguousSuffixLength >= horizon.count
+            ? TechnicalReadiness.Ready
+            : elapsedMinutes < horizon.count
+              ? TechnicalReadiness.Warming
+              : TechnicalReadiness.Gap
+        : horizon.recursive && !complete
           ? TechnicalReadiness.Gap
           : times.length < horizon.count
             ? TechnicalReadiness.Warming
@@ -195,13 +233,28 @@ export const decodeTechnicalMarketFeature = (
     return feature
   })
 
-/** Checks the raw decision window against the matching suffix of the full-session producer provenance. */
-export const technicalFeatureMatchesBars = (feature: TechnicalMarketFeature, bars: readonly IntradayBar[]) =>
+/**
+ * Checks the raw decision window against producer provenance.
+ * When `windowStartMs` is provided, every input inside `[windowStartMs, windowEndMs)` must match exactly.
+ */
+export const technicalFeatureMatchesBars = (
+  feature: TechnicalMarketFeature,
+  bars: readonly IntradayBar[],
+  windowStartMs?: number,
+) =>
   Result.gen(function* () {
     const { material } = feature
-    const ordered = bars.toSorted((left, right) => left.eventAt.localeCompare(right.eventAt))
+    const ordered = bars.toSorted((left, right) => compareIntradayInstants(left.eventAt, right.eventAt))
     if (ordered.length === 0 || ordered.length > material.inputs.length) return false
-    const references = material.inputs.slice(-ordered.length)
+    let references: typeof material.inputs
+    if (windowStartMs !== undefined) {
+      if (!Number.isSafeInteger(windowStartMs) || windowStartMs % 60_000 !== 0) return false
+      const windowStartNanos = BigInt(windowStartMs) * 1_000_000n
+      references = material.inputs.filter((input) => BigInt(input.eventTimeNanos) >= windowStartNanos)
+      if (ordered.length !== references.length) return false
+    } else {
+      references = material.inputs.slice(-ordered.length)
+    }
     for (const [index, bar] of ordered.entries()) {
       const reference = references[index]
       if (

@@ -64,6 +64,48 @@ kubectl config delete-context <stale-context>
 kubectl config delete-cluster <stale-cluster>
 ```
 
+## Owner-only OIDC CLI context (`kubectl oidc-login`)
+
+For interactive owner-only Kubernetes CLI access without a static admin client certificate, use the dedicated public PKCE client `kubernetes-cli` in Keycloak's `master` realm. It requires `S256` PKCE, accepts only `http://localhost` loopback callbacks, reuses the `kubernetes` audience, and is restricted server-side to the existing `greg` account (mapping to the existing `oidc:greg` subject in `ClusterRoleBinding/headlamp-oidc-admin`).
+
+Non-secret CLI settings:
+
+- Issuer URL: `https://auth.proompteng.ai/realms/master`
+- Client ID: `kubernetes-cli` (public client; no client secret)
+- PKCE method: `S256`
+- Listen addresses: `127.0.0.1:8000` (fallback `127.0.0.1:18000`) -> `http://localhost:8000` / `http://localhost:18000`
+- Optional extra scope: `offline_access` (only if you want long-lived offline refresh tokens)
+
+Create a separate OIDC credential and context (without overwriting `galactic-admin`):
+
+```bash
+kubectl config set-credentials galactic-oidc-greg \
+  --exec-interactive-mode=Never \
+  --exec-api-version=client.authentication.k8s.io/v1 \
+  --exec-command=kubectl \
+  --exec-arg=oidc-login \
+  --exec-arg=get-token \
+  --exec-arg=--oidc-issuer-url=https://auth.proompteng.ai/realms/master \
+  --exec-arg=--oidc-client-id=kubernetes-cli \
+  --exec-arg=--oidc-pkce-method=S256 \
+  --exec-arg=--listen-address=127.0.0.1:8000 \
+  --exec-arg=--listen-address=127.0.0.1:18000 \
+  --exec-arg=--token-cache-storage=keyring
+
+kubectl config set-context galactic-oidc \
+  --cluster=galactic-tailscale \
+  --user=galactic-oidc-greg
+```
+
+Verify identity and authorization against the separate context:
+
+```bash
+kubectl --context galactic-oidc auth whoami
+kubectl --context galactic-oidc get nodes -o wide
+```
+
+Expected `auth whoami` output reports username `oidc:greg`.
+
 ## Verify both paths
 
 Run the same checks against both contexts:

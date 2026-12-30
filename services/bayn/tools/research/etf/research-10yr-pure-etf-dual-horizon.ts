@@ -6,17 +6,6 @@ import { sha256 } from '@/src/hash'
 import { NodeRuntime } from '@effect/platform-node'
 import { Data, Effect } from 'effect'
 
-import { etfs as canaryEtfs, mix, splits } from '@/tools/etf-canary-macro-protocol'
-import { marks, replay as canaryReplay } from '@/tools/etf-canary-macro-replay'
-import { features, targets } from '@/tools/etf-canary-macro-signals'
-import { etfs as premiaEtfs, frozenArms } from '@/tools/research/factors/multi-asset-risk-premia-protocol'
-import {
-  blend,
-  investedReturn,
-  netReturn,
-  replay as premiaReplay,
-} from '@/tools/research/factors/multi-asset-risk-premia-replay'
-import { makeFeatures, signalBook } from '@/tools/research/factors/multi-asset-risk-premia-signals'
 import {
   carries,
   costs,
@@ -27,7 +16,7 @@ import {
   type LedgerRow,
   type Mode,
 } from '@/tools/research/etf/pure-etf-dual-horizon-account'
-import { etfs, loadData, receipts, type DailyFrame } from '@/tools/research/etf/pure-etf-dual-horizon-data'
+import { etfs, loadData, receipts, splits, type DailyFrame } from '@/tools/research/etf/pure-etf-dual-horizon-data'
 import { bindExitSupplement, executionSupplement, noiseOrders } from '@/tools/research/etf/pure-etf-dual-horizon-noise'
 import {
   attribution,
@@ -37,11 +26,18 @@ import {
   spyDrawdownIndices,
   summarize,
 } from '@/tools/research/etf/pure-etf-dual-horizon-statistics'
+import { etfs as premiaEtfs, frozenArms } from '@/tools/research/factors/multi-asset-risk-premia-protocol'
+import {
+  blend,
+  investedReturn,
+  netReturn,
+  replay as premiaReplay,
+} from '@/tools/research/factors/multi-asset-risk-premia-replay'
+import { makeFeatures, signalBook } from '@/tools/research/factors/multi-asset-risk-premia-signals'
 import { elapsedDays, foldBounds, requireAlignedSessions } from '@/tools/research-lib/calendar'
 import { stationaryBootstrap, StationarySampling, sum } from '@/tools/research-lib/statistics'
 
 const sourceRevisions = {
-  O1: '06e85b0e59f70c8b09181266a883179c8c90b498',
   O2: '1731c7ede32f22306aaf55e101fc8354978b0445',
   I1: '73b26d5ad6875064fe4df4dcdc5bf1a844949112',
 } as const
@@ -98,15 +94,9 @@ const run = async (directory: string, output: string, ledgerDirectory: string | 
   requireAlignedSessions(daily, intraday)
   const dates = daily.map(({ date }) => date)
   const windows = bounds(dates)
-  const canary = daily.map(({ date, bars }) => ({
-    date,
-    open: Float64Array.from(canaryEtfs, (symbol) => bars.get(symbol)?.open ?? NaN),
-    close: Float64Array.from(canaryEtfs, (symbol) => bars.get(symbol)?.close ?? NaN),
-  }))
   const premia = daily.map(({ date, bars }) => ({ date, bars: premiaEtfs.map((symbol) => bars.get(symbol)) }))
   const targetFeatures = makeFeatures(premia, ['2026-11-27', '2026-11-30'])
   const target = {
-    O1: targets(mix, features(canary), -1),
     O2: blend(
       frozenArms.map((arm) => signalBook(targetFeatures, arm)),
       premia,
@@ -161,36 +151,6 @@ const run = async (directory: string, output: string, ledgerDirectory: string | 
 
   const independent: Record<string, readonly number[]> = {}
   const standalone = []
-  // Replay upstream conventions before harmonizing the books. These are not mixed-dollar overlays.
-  const originalMarks = marks(canary)
-  const o1Paper = ([2, 5, 10] as const).map((bp, index) => {
-    const path = canaryReplay(originalMarks, target.O1, mix, bp, true, -1)
-    const net = Array.from(path.net)
-    const result = summarize(dates, net, SHY, SPY, 'compound')
-    closeTo(result.netReturn, [0.9442965714, 0.9286692789, 0.9029113849][index], 1e-9, `O1 full ${bp} bp`)
-    return {
-      bp,
-      ...result,
-      splits: Object.fromEntries(
-        Object.keys(splits).map((id) => {
-          const { first, end } = windows[id]
-          return [
-            id,
-            {
-              ...summarize(
-                dates.slice(first, end),
-                net.slice(first, end),
-                SHY.slice(first, end),
-                SPY.slice(first, end),
-                'compound',
-              ),
-              annualOneWayTurnover: (sum(Array.from(path.turnover.slice(first, end))) * 252) / (end - first),
-            },
-          ]
-        }),
-      ),
-    }
-  })
   const originalO2Splits = Object.entries(splits).map(([id, [from, through]]) => {
     const { first, end } = foldBounds(dates, from, through)
     const rows = premiaReplay(premia, target.O2, first, end - 1)
@@ -207,18 +167,17 @@ const run = async (directory: string, output: string, ledgerDirectory: string | 
     'O2 split-stitched 10 bp with sweep',
   )
   const standaloneMixes = {
-    O1: mixes.M1,
-    O2: { O1: 0, O2: 1, intraday: 0 },
+    O2: { O2: 1, intraday: 0 },
     I1: mixes.M2,
     I2: mixes.M3,
   }
   for (const [id, allocation] of Object.entries(standaloneMixes)) {
     // Matched close-to-close isolated returns at 2 bp, no cash yield in either intraday series.
-    const mode = id === 'O1' ? 'compound' : 'fixed'
+    const mode = 'fixed'
     const rows = replayAccount(daily, noise, target, {
       mix: allocation,
       mode,
-      carry: id === 'O1' || id === 'O2' ? 'SHY' : 'zero',
+      carry: id === 'O2' ? 'SHY' : 'zero',
       bp: 2,
     })
     const net = rows.map((row) => row.return)
@@ -262,7 +221,6 @@ const run = async (directory: string, output: string, ledgerDirectory: string | 
     mixes,
     bootstrapProtocol,
     quality: {
-      o1OriginalCompounded: o1Paper,
       o2OriginalSplitStitchedAt10BpUsd: originalO2Splits,
       noiseCoverage: {
         readyEtfSessions: sum(prepared.map(({ ready }) => ready.length)),

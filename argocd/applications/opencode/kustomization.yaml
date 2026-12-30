@@ -10,6 +10,7 @@ configMapGenerator:
   - name: opencode-config
     files:
       - opencode.json
+      - agents-shell-bridge.mjs
 images:
   - name: opencode-main
     newName: registry.ide-newton.ts.net/lab/opencode

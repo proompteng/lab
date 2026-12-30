@@ -10,7 +10,7 @@ export const connectMcpGateway = async ({
   tokenPath,
   url,
 }: {
-  name: 'agents_memory' | 'auto_ontology'
+  name: 'agents_memory' | 'auto_ontology' | 'deployment'
   tokenPath: string
   url: URL
 }) => {
@@ -28,7 +28,8 @@ export const connectMcpGateway = async ({
   )
     throw new Error('Expected a credential-free cluster-local or HTTPS MCP URL')
   const client = new Client({ name: `anypi-${name.replaceAll('_', '-')}`, version: '1.0.0' })
-  const label = name === 'auto_ontology' ? 'Auto Ontology' : 'AgentRun memory'
+  const label =
+    name === 'auto_ontology' ? 'Auto Ontology' : name === 'deployment' ? 'Deployment MCP' : 'AgentRun memory'
   const transport = new StreamableHTTPClientTransport(url, {
     fetch: async (input, init) => {
       const token = (await readFile(tokenPath, 'utf8')).trim()
@@ -41,6 +42,7 @@ export const connectMcpGateway = async ({
   try {
     await client.connect(transport, { timeout: 10_000 })
     const { tools: catalog } = await client.listTools(undefined, { timeout: 10_000 })
+    const timeoutMs = name === 'agents_memory' ? 150_000 : name === 'deployment' ? 135_000 : 120_000
     const tools: ToolDefinition[] = catalog.map(({ name: toolName, description, inputSchema }) => ({
       name: `${name}_${toolName}`,
       label: `${label}: ${toolName}`,
@@ -50,7 +52,7 @@ export const connectMcpGateway = async ({
         const result = (await client.callTool(
           { name: toolName, arguments: args as Record<string, unknown> },
           CallToolResultSchema,
-          { signal, timeout: name === 'agents_memory' ? 150_000 : 120_000 },
+          { signal, timeout: timeoutMs },
         )) as CallToolResult
         const content = result.content.filter((item) => item.type === 'text')
         if (result.isError) throw new Error(content.map((item) => item.text).join('\n') || 'MCP tool failed')

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 
 import { createKubernetesClient } from './kube-types'
+import { assertControlPlaneResourceMutationAllowed } from './provider-auth/control-plane-guard'
 
 const DELIVERY_PLACEHOLDERS = ['__AGENTS_DELIVERY_ID__']
 
@@ -17,7 +18,9 @@ const materializeManifest = (raw: string) => {
 export const runSupportingScheduleRunner = async (path = '/config/run.json') => {
   const raw = await readFile(path, 'utf8')
   const manifest = materializeManifest(raw)
-  const applied = await createKubernetesClient().apply(manifest)
+  const kube = createKubernetesClient()
+  await assertControlPlaneResourceMutationAllowed(kube, manifest)
+  const applied = await kube.apply(manifest)
   const metadata = (applied.metadata && typeof applied.metadata === 'object' ? applied.metadata : {}) as Record<
     string,
     unknown

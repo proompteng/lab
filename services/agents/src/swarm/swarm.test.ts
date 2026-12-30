@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 
+import { projectSwarmAdapter } from './projection'
 import { findStall } from './reconciler'
 import { boardRead, memberName, swarmAction, waitInput, workerName } from './schema'
 import { mentionsOf, redactBoardText, type Member } from './state'
@@ -81,5 +82,46 @@ describe('Stall selection', () => {
         telemetryError: 'Kubernetes unavailable',
       })),
     ).toBeNull()
+  })
+})
+
+describe('Swarm AGY adapter projection', () => {
+  it('cleans stale inherited AGY orchestrator settings and incompatible effort when Swarm overrides model', () => {
+    const provider = {
+      adapter: {
+        type: 'agy-cli',
+        agy: {
+          model: 'gemini-pro-orchestrator-neon',
+          effort: 'xhigh',
+          settings: { theme: 'dark', orchestrator: { planner: 'Gemini 4 Neon (XHigh)' } },
+        },
+      },
+    }
+
+    const sameModel = projectSwarmAdapter(provider, 'agy-cli', {
+      member: 'worker-1',
+      provider: 'agy-ultra',
+      model: 'Orchestrator (Neon)',
+      sessionId: 'sess-1',
+      claim: 'claim-1',
+    }) as { adapter: { agy: Record<string, unknown> } }
+    expect(sameModel.adapter.agy).toMatchObject({
+      model: 'gemini-pro-orchestrator-neon',
+      effort: 'xhigh',
+      settings: { theme: 'dark', orchestrator: { planner: 'Gemini 4 Neon (XHigh)' } },
+    })
+
+    const carbonStandalone = projectSwarmAdapter(provider, 'agy-cli', {
+      member: 'worker-2',
+      provider: 'agy-ultra',
+      model: 'gemini-4-carbon',
+      sessionId: 'sess-2',
+      claim: 'claim-2',
+    }) as { adapter: { agy: Record<string, unknown> } }
+    expect(carbonStandalone.adapter.agy).toMatchObject({
+      model: 'gemini-4-carbon',
+      settings: { theme: 'dark' },
+    })
+    expect(carbonStandalone.adapter.agy).not.toHaveProperty('effort')
   })
 })

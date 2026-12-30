@@ -462,4 +462,36 @@ class SplitModeParityTest(unittest.TestCase):
                 "AGENTS_EXECUTION_CONTROLLER_URL": "http://agents-controllers-execution.agents.svc.cluster.local:8093/internal/durable-agent-run/reconcile",
             },
         )
+        self.assertNotIn("AGENTS_MANAGED_EXECUTION_ENABLED", ctrl_env)
+        self.assertNotIn("AGENTS_MANAGED_EXECUTION_ENABLED", self.env(manifests, "agents"))
         self.assertEqual(manifests["Role", "agents"], default_split["Role", "agents"])
+
+        managed_manifests = render(
+            {
+                "controllers": {
+                    "enabled": True,
+                    "restate": {**restate, "managedEnabled": True},
+                }
+            }
+        )
+        managed_ctrl_env = self.env(managed_manifests, "agents-controllers")
+        managed_cp_env = self.env(managed_manifests, "agents")
+        self.assertEqual(managed_ctrl_env["AGENTS_MANAGED_EXECUTION_ENABLED"]["value"], "true")
+        self.assertEqual(managed_cp_env["AGENTS_MANAGED_EXECUTION_ENABLED"]["value"], "true")
+        self.assertEqual(
+            managed_cp_env["AGENTS_RESTATE_INGRESS_URL"]["value"],
+            "http://restate.restate.svc.cluster.local:8080",
+        )
+        managed_exec = managed_manifests["RestateDeployment", "agents-execution"]
+        managed_exec_pod = managed_exec["spec"]["template"]["spec"]
+        self.assertEqual(managed_exec_pod["automountServiceAccountToken"], False)
+        managed_exec_env = {entry["name"]: entry["value"] for entry in managed_exec_pod["containers"][0]["env"]}
+        self.assertEqual(
+            managed_exec_env,
+            {
+                "RESTATE_REQUEST_IDENTITY_KEYS": "publickeyv1_6PArFXa3x8V1xx69kZVRyB7uP1fUoZ44wes6vAHYF6NL",
+                "AGENTS_EXECUTION_CONTROLLER_URL": "http://agents-controllers-execution.agents.svc.cluster.local:8093/internal/durable-agent-run/reconcile",
+                "AGENTS_MANAGED_EXECUTION_CONTROLLER_URL": "http://agents-controllers-execution.agents.svc.cluster.local:8093",
+            },
+        )
+        self.assertEqual(managed_manifests["Role", "agents"], default_split["Role", "agents"])

@@ -19,7 +19,7 @@ pub(super) struct Registration {
     pub(super) snapshot: Option<String>,
     pub(super) build: Option<String>,
     #[serde(default)]
-    path: String,
+    pub(super) path: String,
 }
 
 fn registration(bytes: &[u8]) -> Option<Registration> {

@@ -205,11 +205,11 @@ export function DesktopWindowFrame({
         data-active={active}
         data-app={window.app}
         className={cn(
-          'tengri-window absolute inset-3 flex flex-col overflow-hidden bg-zinc-900 outline-none max-md:rounded-none [@media(pointer:coarse)]:rounded-none',
+          'tengri-window absolute inset-3 flex flex-col overflow-hidden outline-none max-md:rounded-none [@media(pointer:coarse)]:rounded-none',
           window.mode === 'maximized'
             ? 'rounded-none'
             : cn(
-                'rounded-[18px] ring-1 ring-black/60 ring-offset-1 ring-offset-white/10',
+                'rounded-[21px] ring-1 ring-black/50',
                 active
                   ? 'shadow-[0_26px_64px_-12px_rgba(0,0,0,0.55),0_4px_16px_rgba(0,0,0,0.28)]'
                   : 'shadow-[0_7px_22px_-6px_rgba(0,0,0,0.3)]',
@@ -239,7 +239,7 @@ export function DesktopWindowFrame({
             'flex shrink-0 touch-none select-none items-center px-2.5',
             unifiedToolbar
               ? 'pointer-events-none absolute inset-x-0 top-0 z-10 h-[52px]'
-              : 'relative h-9 border-b border-black/20 bg-linear-to-b from-[#303033] to-[#2a2a2d] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]',
+              : 'tengri-titlebar relative h-9',
           )}
         >
           <WindowControls

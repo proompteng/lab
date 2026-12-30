@@ -17,6 +17,20 @@ import {
 import { decodeEventIds, decodeIntentId, decodeStoredEvents } from '../rows'
 import { fromDecision } from './shared'
 
+export const SubmitOrderBodyIntentSchema = Schema.Struct({
+  client_order_id: Schema.String,
+  symbol: Schema.String,
+  side: Schema.Enum(OrderSide),
+  order_type: Schema.Literals([OrderType.Limit, OrderType.StopLimit]),
+  time_in_force: Schema.Literals([TimeInForce.Day, TimeInForce.ImmediateOrCancel, TimeInForce.GoodUntilCanceled]),
+  quantity_atoms: Schema.String,
+  notional_limit_micros: Schema.String,
+  limit_price_micros: Schema.String,
+  protection: Schema.NullOr(NativeProtectionSchema),
+})
+
+export type SubmitOrderBodyIntent = typeof SubmitOrderBodyIntentSchema.Type
+
 export interface MutationEventPostgres {
   readonly readLatest: (
     intentId: string,
@@ -28,6 +42,7 @@ export interface MutationEventPostgres {
     event: MutationEvent,
     requireCurrentRisk?: boolean,
     executionBuildAttribution?: MutationExecutionBuildAttribution,
+    lockedSubmitIntent?: SubmitOrderBodyIntent,
   ) => Effect.Effect<MutationEvent, MutationStoreError | SqlError>
 }
 
@@ -76,6 +91,7 @@ export const makeMutationEventPostgres = (sql: PgClient.PgClient): MutationEvent
     event: MutationEvent,
     requireCurrentRisk = false,
     executionBuildAttribution?: MutationExecutionBuildAttribution,
+    lockedSubmitIntent?: SubmitOrderBodyIntent,
   ) =>
     Effect.gen(function* () {
       const verifiedAttribution =
@@ -90,33 +106,20 @@ export const makeMutationEventPostgres = (sql: PgClient.PgClient): MutationEvent
         })
       let requestBody: unknown = null
       if (event.eventType === 'SUBMIT_STARTED') {
-        const rows = yield* sql<
-          Record<string, unknown>
-        >`SELECT client_order_id, symbol, side, order_type, time_in_force,
-          quantity_atoms::text, notional_limit_micros::text, limit_price_micros::text, protection FROM intents WHERE intent_id = ${event.intentId}`
-        const [intent] = yield* Schema.decodeUnknownEffect(
-          Schema.Tuple([
-            Schema.Struct({
-              client_order_id: Schema.String,
-              symbol: Schema.String,
-              side: Schema.Enum(OrderSide),
-              order_type: Schema.Literals([OrderType.Limit, OrderType.StopLimit]),
-              time_in_force: Schema.Literals([
-                TimeInForce.Day,
-                TimeInForce.ImmediateOrCancel,
-                TimeInForce.GoodUntilCanceled,
-              ]),
-              quantity_atoms: Schema.String,
-              notional_limit_micros: Schema.String,
-              limit_price_micros: Schema.String,
-              protection: Schema.NullOr(NativeProtectionSchema),
-            }),
-          ]),
-        )(rows).pipe(
-          Effect.mapError((cause) =>
-            storeError({ operation, failure: 'decode', message: 'submit evidence intent is invalid', cause }),
-          ),
-        )
+        const intent =
+          lockedSubmitIntent !== undefined
+            ? lockedSubmitIntent
+            : yield* sql<Record<string, unknown>>`SELECT client_order_id, symbol, side, order_type, time_in_force,
+                quantity_atoms::text, notional_limit_micros::text, limit_price_micros::text, protection FROM intents WHERE intent_id = ${event.intentId}`.pipe(
+                Effect.flatMap((rows) =>
+                  Schema.decodeUnknownEffect(Schema.Tuple([SubmitOrderBodyIntentSchema]))(rows).pipe(
+                    Effect.mapError((cause) =>
+                      storeError({ operation, failure: 'decode', message: 'submit evidence intent is invalid', cause }),
+                    ),
+                  ),
+                ),
+                Effect.map(([decoded]) => decoded),
+              )
         const body = orderRequestBody({
           clientOrderId: intent.client_order_id,
           symbol: intent.symbol,

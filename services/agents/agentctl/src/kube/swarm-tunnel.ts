@@ -1,5 +1,6 @@
-import { spawn, type ChildProcess } from 'node:child_process'
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
 
+import { redactInspectionText } from '../../../src/runner-redact'
 import { asRecord, asString, readNested } from '../../../src/server/primitives'
 import { buildKubectlArgs, runKubectl, runKubectlOptionalJson, type KubectlOptions } from './kubectl'
 
@@ -10,6 +11,7 @@ const DEFAULT_SWARM_NAMESPACE = 'agents'
 const DEFAULT_OPERATOR_SA = 'agents-sa'
 const DEFAULT_MUTATION_OPERATOR_SA = 'agents-shell'
 const PORT_FORWARD_TIMEOUT_MS = 10_000
+const EXEC_CREDENTIAL_TIMEOUT_MS = 30_000
 const FORWARD_READY_RE = /Forwarding from 127\.0\.0\.1:(\d+)\s*->/
 
 export type SwarmGatewayTarget = {
@@ -253,6 +255,123 @@ const discoverCandidateServiceAccounts = async (
   return discovered
 }
 
+export type KubeExecConfig = {
+  apiVersion: string
+  command: string
+  args: string[]
+  env: Record<string, string>
+}
+
+export type ExecCredentialRunner = (
+  config: KubeExecConfig,
+  options: { signal?: AbortSignal },
+) => Promise<{ stdout: string; stderr: string; exitCode: number }>
+
+const defaultExecCredentialRunner: ExecCredentialRunner = (config, options) =>
+  new Promise((resolve, reject) => {
+    const execInfo = JSON.stringify({
+      apiVersion: config.apiVersion,
+      kind: 'ExecCredential',
+      spec: { interactive: Boolean(process.stdin.isTTY) },
+    })
+    execFile(
+      config.command,
+      config.args,
+      {
+        encoding: 'utf8',
+        maxBuffer: 1024 * 1024,
+        timeout: EXEC_CREDENTIAL_TIMEOUT_MS,
+        signal: options.signal,
+        env: {
+          ...process.env,
+          ...config.env,
+          KUBERNETES_EXEC_INFO: execInfo,
+        },
+      },
+      (error, stdout, stderr) => {
+        const exitCode = error ? error.code : 0
+        if (typeof exitCode !== 'number') {
+          reject(error)
+          return
+        }
+        resolve({ stdout, stderr, exitCode })
+      },
+    )
+  })
+
+let runExecCredential: ExecCredentialRunner = defaultExecCredentialRunner
+
+export const setExecCredentialRunner = (next: ExecCredentialRunner) => {
+  runExecCredential = next
+}
+
+export const resetExecCredentialRunner = () => {
+  runExecCredential = defaultExecCredentialRunner
+}
+
+const parseKubeExecConfig = (raw: unknown): KubeExecConfig | null => {
+  const exec = asRecord(raw)
+  if (!exec) return null
+  const command = asString(exec.command)?.trim()
+  if (!command) return null
+  const apiVersion = asString(exec.apiVersion)?.trim() || 'client.authentication.k8s.io/v1'
+  const args = Array.isArray(exec.args) ? exec.args.filter((value): value is string => typeof value === 'string') : []
+  const env: Record<string, string> = {}
+  if (Array.isArray(exec.env)) {
+    for (const entry of exec.env) {
+      const record = asRecord(entry)
+      const name = asString(record?.name)?.trim()
+      const value = typeof record?.value === 'string' ? record.value : undefined
+      if (name && value !== undefined) env[name] = value
+    }
+  }
+  return { apiVersion, command, args, env }
+}
+
+const resolveExecCredentialToken = async (options: KubectlOptions): Promise<string | null> => {
+  const configJson = await runKubectl(['config', 'view', '--minify', '--raw', '-o', 'json'], {
+    kubeconfig: options.kubeconfig,
+    context: options.context,
+    signal: options.signal,
+  })
+  if (configJson.exitCode !== 0 || !configJson.stdout.trim()) return null
+
+  let parsedConfig: unknown
+  try {
+    parsedConfig = JSON.parse(configJson.stdout)
+  } catch {
+    return null
+  }
+  const users = readNested(parsedConfig, ['users'])
+  const firstUser = Array.isArray(users) ? asRecord(users[0])?.user : undefined
+  const execConfig = parseKubeExecConfig(readNested(firstUser, ['exec']))
+  if (!execConfig) return null
+
+  // Once a kubeconfig exec credential plugin (e.g. `kubectl oidc-login`) is configured,
+  // fail closed rather than silently downgrading a personal identity to a shared ServiceAccount.
+  const result = await runExecCredential(execConfig, { signal: options.signal })
+  if (result.exitCode !== 0) {
+    const detail = redactInspectionText(result.stderr.trim()).slice(0, 200)
+    throw new Error(
+      `Kubeconfig exec credential plugin (${execConfig.command}) failed with exit code ${result.exitCode}${detail ? `: ${detail}` : ''}`,
+    )
+  }
+  let credential: unknown
+  try {
+    credential = JSON.parse(result.stdout)
+  } catch {
+    throw new Error(`Kubeconfig exec credential plugin (${execConfig.command}) returned invalid JSON`)
+  }
+  const kind = asString(readNested(credential, ['kind']))
+  const token = asString(readNested(credential, ['status', 'token']))?.trim()
+  if (kind !== 'ExecCredential' || !token) {
+    throw new Error(
+      `Kubeconfig exec credential plugin (${execConfig.command}) did not return an ExecCredential bearer token`,
+    )
+  }
+  return token
+}
+
 export const resolveKubeSwarmToken = async (
   input: {
     gatewayNamespace: string
@@ -272,6 +391,11 @@ export const resolveKubeSwarmToken = async (
   )
   const kubeToken = configToken.exitCode === 0 ? configToken.stdout.trim() : ''
   if (kubeToken) return kubeToken
+
+  // Support standard Kubernetes kubeconfig exec credential plugins (such as `kubectl oidc-login`)
+  // so personal OIDC identities authenticate directly without downgrading to a shared ServiceAccount.
+  const execToken = await resolveExecCredentialToken(options)
+  if (execToken) return execToken
 
   // Client-certificate clusters (e.g. Talos/Omni) do not store a static bearer token in kubeconfig.
   // Caller RBAC was already verified via `kubectl auth can-i`; select an operator ServiceAccount that

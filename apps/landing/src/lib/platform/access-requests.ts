@@ -23,6 +23,10 @@ export const accessRequestMutationSchema = z.discriminatedUnion('kind', [
 export type AccessRequestMutation = z.infer<typeof accessRequestMutationSchema>
 
 const actionNames: Record<string, string> = {
+  'agents.provider.use': 'Use provider',
+  'agents.provider.delegate': 'Delegate to Swarm',
+  'agents.provider.interactive': 'Interactive pod access',
+  'agents.provider.administer': 'Administer provider',
   'atuin.commands.read': 'Read shared command history',
   'atuin.commands.contribute': 'Contribute to shared command history',
   'kubernetes.status.read': 'Pod status',

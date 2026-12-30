@@ -52,6 +52,40 @@ describe('runner status extraction', () => {
       reason: 'Completed',
       conditionType: 'Succeeded',
     })
+
+    const agyOrchStatus = parseRunnerTerminalStatus({
+      provider: 'agy-ultra',
+      adapter: 'agy-cli',
+      status: 'succeeded',
+      exitCode: 0,
+      model: 'gemini-pro-orchestrator-neon',
+      effort: 'xhigh',
+      orchestrator: {
+        planner: 'Gemini 4 Neon (XHigh)',
+        observedPlanner: 'gemini-4-neon-xhigh',
+        observedExecutor: 'gemini-4-hydrogen-high',
+        handoffObserved: true,
+      },
+      finishedReason: 'stop',
+    })
+    expect(agyOrchStatus?.orchestrator).toEqual({
+      planner: 'Gemini 4 Neon (XHigh)',
+      observedPlanner: 'gemini-4-neon-xhigh',
+      observedExecutor: 'gemini-4-hydrogen-high',
+      handoffObserved: true,
+    })
+    expect(agyOrchStatus?.finishedReason).toBe('stop')
+    expect(runnerStatusForAgentRunStatus(agyOrchStatus!)).toMatchObject({
+      model: 'gemini-pro-orchestrator-neon',
+      effort: 'xhigh',
+      orchestrator: {
+        planner: 'Gemini 4 Neon (XHigh)',
+        observedPlanner: 'gemini-4-neon-xhigh',
+        observedExecutor: 'gemini-4-hydrogen-high',
+        handoffObserved: true,
+      },
+      finishedReason: 'stop',
+    })
   })
 
   it('extracts preferred terminal status from job pod termination messages', async () => {

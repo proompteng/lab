@@ -3,7 +3,7 @@ import { Result, Schema } from 'effect'
 import { canonicalHashV1Result } from '../hash'
 import { preparedAlphaBaselineFixture } from '../observe-composition/alpha-baseline-preparation.test-support'
 import type { IntradayAlphaObservation } from '../strategy/intraday-alpha/observation'
-import { isPureEtfPolicy, type IntradayAlphaPolicy } from '../strategy/intraday-alpha/policy'
+import { isIntradayAlphaV4Policy, isPureEtfPolicy, type IntradayAlphaPolicy } from '../strategy/intraday-alpha/policy'
 import {
   derivePreparedAlphaBaselineSources,
   type PreparedAlphaBaselineSource,
@@ -20,9 +20,11 @@ export const preparedReplayAlphaBaselineFixture = (
   const parameters = record.payload.policy
   const binding = Result.getOrThrow(
     makeResearchStrategyBinding(
-      isPureEtfPolicy(parameters)
-        ? { engine: ResearchStrategyEngine.PureEtf, parameters }
-        : { engine: ResearchStrategyEngine.IntradayAlpha, parameters },
+      isIntradayAlphaV4Policy(parameters)
+        ? { engine: ResearchStrategyEngine.IntradayAlphaV4, parameters }
+        : isPureEtfPolicy(parameters)
+          ? { engine: ResearchStrategyEngine.PureEtf, parameters }
+          : { engine: ResearchStrategyEngine.IntradayAlpha, parameters },
     ),
   )
   const sources = Result.getOrThrow(

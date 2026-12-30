@@ -42,8 +42,10 @@ spec:
               mountPath: /model
       containers:
         - name: nim
-          image: nvcr.io/nim/nvidia/nemotron-rerank:2.4.0@sha256:591892c68fd5db10327f0e7e25c733f5406cec8d1edbec2884629b8151f2e467
+          image: nvcr.io/nim/nvidia/nemotron-rerank:2.5.1@sha256:aa56238d9ebc61d6b86105381b78778cd61f79a1c29be058dd325d9e386f29e6
           env:
+            - name: NIM_ENGINE_MODEL_NAME
+              value: nvidia/Nemotron-3.5-Rerank-8B-BF16
             - name: NIM_ENGINE_MODEL_PATH
               value: /model/rerank
           ports:

@@ -6,7 +6,7 @@ import { expect, test } from 'bun:test'
 import { Effect, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
 import { makeIntradayCycleDraft } from '../cycle/runner/calendar-decisions'

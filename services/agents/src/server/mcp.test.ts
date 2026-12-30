@@ -43,12 +43,13 @@ const makeService = (): { service: MemoryNotesMcpService; saved: AgentsMemoryNot
         return record
       }),
     retrieve: ({ namespace, query, limit }) =>
-      Effect.sync(() =>
-        saved
+      Effect.sync(() => ({
+        memories: saved
           .filter((mem) => (namespace ? mem.namespace === namespace : true))
           .filter((mem) => mem.content.includes(query) || (mem.summary ?? '').includes(query))
           .slice(0, limit ?? 10),
-      ),
+        status: { state: 'ready' as const, canonical: 'ready' as const, knowledge: 'disabled' as const },
+      })),
   }
 
   return { service, saved }

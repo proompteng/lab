@@ -35,7 +35,7 @@ import {
 } from '../jev/acceptance'
 import { OperatingCostCategory, OperatingCostCoverage } from '../operating-costs'
 import { ObligationClass, ObligationOutcome } from './reliability'
-import { systemQualificationPolicyHash, type SystemRegistration } from './policy'
+import { isNativeSystemRegistration, systemQualificationPolicyHash, type SystemRegistration } from './policy'
 import type { SessionEvidence } from './session'
 import type { SystemAssessmentInputSchema } from './assessment'
 import { DecisionRealismSchema, ExecutionEvidenceKind, FillRealismSchema } from './realism'
@@ -477,6 +477,9 @@ const buildAssessmentFixture = <Registration extends SystemRegistration>(registr
       source(testHash(inferenceEvidence))
       source(Result.getOrThrow(prepareInferenceRateCard(inferenceRateCard)).rateCardHash)
       const opening = 100_000_000_000n + BigInt(i) * net
+      const physicalOpening = isNativeSystemRegistration(registration)
+        ? BigInt(registration.allocationMicros) + BigInt(i) * (net + cost)
+        : opening
       const cashFlows = Schema.decodeUnknownSync(CashFlowEvidenceSchema)({
         schemaVersion: 'bayn.system-cash-flow-evidence.v1',
         accountBindingHash: definition.accountBindingHash,
@@ -498,8 +501,8 @@ const buildAssessmentFixture = <Registration extends SystemRegistration>(registr
           openingUnrealizedPnlMicros: '0',
           closingUnrealizedPnlMicros: '0',
           cashInventory: {
-            openingEquityMicros: opening.toString(),
-            closingEquityMicros: (opening + net + cost).toString(),
+            openingEquityMicros: physicalOpening.toString(),
+            closingEquityMicros: (physicalOpening + net + cost).toString(),
             netExternalFlowsMicros: '0',
             passiveCashYieldMicros: '0',
             operatingCostsPaidFromAccountMicros: '0',
@@ -737,8 +740,11 @@ export function supportedAssessmentFixture(
   return buildSupportedAssessmentFixture(registration)
 }
 /** A controlled deterministic process, declared before observations; not a model for market returns. */
-export const knownPayoffAssessmentFixture = (operatingHours: 'REGULAR_SESSION' | 'NATIVE' = 'REGULAR_SESSION') => {
-  const base = registrationFixture(undefined, 1)
+export const knownPayoffAssessmentFixture = (
+  operatingHours: 'REGULAR_SESSION' | 'NATIVE' = 'REGULAR_SESSION',
+  sessionCount = 1,
+) => {
+  const base = registrationFixture(undefined, sessionCount)
   if (base.schemaVersion !== 'bayn.system-registration.v4') throw new Error('Expected current registration')
   const selected = operatingHours === 'NATIVE' ? nativeRegistrationFixture(base) : base
   const registration = withRegistrationCommitments({
@@ -754,7 +760,7 @@ export const knownPayoffAssessmentFixture = (operatingHours: 'REGULAR_SESSION' |
       })),
     },
   })
-  return supportedAssessmentFixture(1, registration)
+  return supportedAssessmentFixture(sessionCount, registration)
 }
 
 import { ReplayImagePlatform } from './replay-image-platform'

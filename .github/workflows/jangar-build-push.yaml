@@ -17,7 +17,6 @@ on:
       - 'nix/images/jangar.nix'
       - 'nix/images/openai-codex-cli.nix'
       - 'argocd/applications/jangar/**'
-      - 'argocd/bootstrap/jangar/**'
   workflow_dispatch:
 
 concurrency:

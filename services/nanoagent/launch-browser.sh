@@ -84,12 +84,13 @@ mv "$browser_local_state.tmp" "$browser_local_state"
 "$CHROMIUM_BINARY" --user-data-dir="$browser_root/profile" --no-first-run --no-default-browser-check \
   --start-maximized --disable-dev-shm-usage --disable-infobars --force-dark-mode --force-device-scale-factor=2 --ozone-platform=x11 about:blank &
 browser_pids+=("$!")
-for ((browser_attempt=0; browser_attempt<150; browser_attempt++)); do
+# The supervisor owns the startup deadline. A second, shorter timeout here
+# used to kill a healthy browser while the retained disk was still paging in.
+while kill -0 "${browser_pids[2]}" 2>/dev/null; do
   if xdotool search --onlyvisible --class 'chromium|chrome' >/dev/null 2>&1; then
     touch "$browser_root/ready"
     break
   fi
-  kill -0 "${browser_pids[2]}"
   sleep .1
 done
 [[ -f "$browser_root/ready" ]]

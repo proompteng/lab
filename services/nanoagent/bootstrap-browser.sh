@@ -31,6 +31,20 @@ if [[ ! -f "$package_root/.verified" ]]; then
   mv "$browser_temporary/package" "$package_root"
 fi
 [[ "$(<"$package_root/.verified")" == "$PLAYWRIGHT_SHA256" ]]
+# Leave a complete retained installation alone. A new Playwright revision,
+# missing link or partial extraction still goes through the normal installer.
+revision="$(jq -er '.browsers[] | select(.name == "chromium") | .revision' "$package_root/browsers.json")"
+engine="$PLAYWRIGHT_BROWSERS_PATH/chromium-$revision"
+binary="$HOME/.local/bin/chromium"
+case "$(uname -m)" in
+  x86_64) expected="$engine/chrome-linux64/chrome" ;;
+  aarch64) expected="$engine/chrome-linux/chrome" ;;
+  *) expected='' ;;
+esac
+if [[ "$revision" =~ ^[0-9]+$ && -f "$engine/INSTALLATION_COMPLETE" && -x "$expected" &&
+      -L "$binary" && "$(readlink "$binary")" == "$expected" ]]; then
+  exit 0
+fi
 node "$package_root/cli.js" install chromium --no-shell
 browser_binary="$(node -e 'process.stdout.write(require(process.argv[1]).chromium.executablePath())' "$package_root")"
 [[ -x "$browser_binary" ]]

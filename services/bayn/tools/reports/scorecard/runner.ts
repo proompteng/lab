@@ -7,17 +7,20 @@ import { Clock, Config, Console, Effect, FileSystem, Result, Schedule, Schema } 
 import { BrokerEnvironment } from '@/src/broker/identity'
 import { IsoDateSchema, StrictNonEmptyStringSchema, strictParseOptions } from '@/src/schemas'
 import { accountTradingDate, utcInstantFromEpochMillis } from '@/src/time'
-import { AccountId } from '@/tools/macro-canary-runner/alpaca'
 import { AuditInput } from '@/tools/reports/live-profitability/evidence'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
-import { readProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
-import { readExecutionQuality } from '@/tools/reports/scorecard/execution-quality-postgres'
+import {
+  auditRuntimeIssue,
+  readTimedProfitability,
+} from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
+import { readExecutionQuality, readOvernightCash } from '@/tools/reports/scorecard/execution-quality-postgres'
 import {
   buildScorecard,
   renderScorecardJson,
   renderScorecardMarkdown,
   scorecardError,
 } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
+import { AccountId } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
 enum OutputFormat {
   Markdown = 'markdown',
@@ -30,10 +33,6 @@ const Options = Schema.Struct({
   'intraday-dir': Schema.optionalKey(path),
   postgres: Schema.optionalKey(Schema.Boolean),
   session: Schema.optionalKey(IsoDateSchema),
-  'macro-core-dir': path,
-  'macro-canary-dir': path,
-  'macro-v3-dir': Schema.optionalKey(path),
-  'equity-ktranche-dir': Schema.optionalKey(path),
   'sip-dir': Schema.optionalKey(path),
   'qualification-file': Schema.optionalKey(path),
   format: Schema.optionalKey(format),
@@ -42,9 +41,9 @@ const Options = Schema.Struct({
 
 const usage = [
   'Usage: bun services/bayn/tools/reports/scorecard/bayn-daily-scorecard.ts',
-  '  (--intraday-dir <dir> | --postgres [--session YYYY-MM-DD]) --macro-core-dir <dir> --macro-canary-dir <dir>',
-  '  [--macro-v3-dir <dir>] [--equity-ktranche-dir <dir>] [--sip-dir <dir>] [--qualification-file <path>] [--format markdown|json] [--output <new-path>]',
-  '  --postgres reads the pinned --session (or today’s New York) PAPER audit from the TLS-verified standby and only fresh shadow receipts.',
+  '  (--intraday-dir <dir> | --postgres [--session YYYY-MM-DD])',
+  '  [--sip-dir <dir>] [--qualification-file <path>] [--format markdown|json] [--output <new-path>]',
+  '  For --postgres use node dist/bayn-daily-scorecard.js in the Bayn image. It reads the PAPER standby and fresh receipts for --session or today in New York.',
 ].join('\n')
 
 const parseOptions = (args: readonly string[]) =>
@@ -57,10 +56,6 @@ const parseOptions = (args: readonly string[]) =>
             'intraday-dir': { type: 'string' },
             postgres: { type: 'boolean' },
             session: { type: 'string' },
-            'macro-core-dir': { type: 'string' },
-            'macro-canary-dir': { type: 'string' },
-            'macro-v3-dir': { type: 'string' },
-            'equity-ktranche-dir': { type: 'string' },
             'sip-dir': { type: 'string' },
             'qualification-file': { type: 'string' },
             format: { type: 'string' },
@@ -110,35 +105,6 @@ const readDirectory = Effect.fn('bayn.scorecard.readDirectory')(function* (
   return documents.flatMap((document) => (Array.isArray(document) ? document : [document]))
 })
 
-const readOptionalDirectory = Effect.fn('bayn.scorecard.readOptionalDirectory')(function* (
-  fs: FileSystem.FileSystem,
-  directory: string,
-  label: string,
-) {
-  const names = yield* fs.readDirectory(directory).pipe(
-    Effect.catchIf(
-      ({ reason }) => reason._tag === 'NotFound',
-      () => Effect.succeed(null),
-    ),
-    Effect.mapError((cause) => scorecardError(`Cannot read receipt directory: ${label}`, cause)),
-  )
-  if (names === null) return []
-  const documents = yield* Effect.forEach(names.filter((name) => name.endsWith('.json')).sort(), (file, i) =>
-    readJson(fs, join(directory, file), `${label} JSON file #${i + 1}`),
-  )
-  return documents.flatMap((document) => (Array.isArray(document) ? document : [document]))
-})
-
-const readLatest = (fs: FileSystem.FileSystem, directory: string) =>
-  fs.readFileString(join(directory, 'latest.json')).pipe(
-    Effect.catchIf(
-      ({ reason }) => reason._tag === 'NotFound',
-      () => Effect.succeed(null),
-    ),
-    Effect.flatMap((text) => (text === null ? Effect.succeed([]) : parseJson(text).pipe(Effect.map((row) => [row])))),
-    Effect.mapError((cause) => scorecardError('Cannot read latest isolated shadow receipt', cause)),
-  )
-
 const transientConnectionCodes = new Set([
   'ECONNREFUSED',
   'ETIMEDOUT',
@@ -176,10 +142,17 @@ const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: stri
       const sql = yield* PgClient.PgClient
       const [role] = yield* sql`SELECT pg_is_in_recovery() AS standby`
       if (role?.['standby'] !== true) return yield* scorecardError('Scorecard requires a PostgreSQL standby', null)
-      const input = yield* readProfitability(sql, account, [date], BrokerEnvironment.Sandbox)
-      const audit = analyzeProfitability(yield* Schema.decodeUnknownEffect(AuditInput, strictParseOptions)(input))
+      const { input, clocks } = yield* readTimedProfitability(sql, account, [date], BrokerEnvironment.Sandbox)
+      const validated = yield* Schema.decodeUnknownEffect(AuditInput, strictParseOptions)(input)
       const executionQuality = yield* readExecutionQuality(sql, date, account)
-      return { audit, executionQuality }
+      const clock = clocks.get(date)
+      const overnightCash = yield* readOvernightCash(sql, date, account, clock?.nextOpen ?? null)
+      return {
+        input: validated,
+        executionQuality,
+        overnightCash,
+        clocks: clock,
+      }
     })
     return yield* read.pipe(
       // @effect-diagnostics-next-line strictEffectProvide:off -- this CLI owns its bounded, read-only database pool
@@ -209,42 +182,32 @@ const readStandbyAudit = (fs: FileSystem.FileSystem, account: string, date: stri
     ),
   )
 
-const readEvidence = (fs: FileSystem.FileSystem, options: Result.Result.Success<ReturnType<typeof parseOptions>>) =>
+export const readPaperDay = (session?: string) =>
   Effect.gen(function* () {
-    const coreDir = options['macro-core-dir']
-    const canaryDir = options['macro-canary-dir']
-    const v3Dir = options['macro-v3-dir']
-    const equityKTrancheDir = options['equity-ktranche-dir']
-    if (options.source.kind === 'directory') {
-      const macroV3 = v3Dir === undefined ? undefined : yield* readOptionalDirectory(fs, v3Dir, 'macro V3')
-      const equityKTranche =
-        equityKTrancheDir === undefined
-          ? undefined
-          : yield* readOptionalDirectory(fs, equityKTrancheDir, 'equity K-tranche')
-      return {
-        intraday: yield* readDirectory(fs, options.source.directory, 'intraday audit'),
-        macroCore: yield* readDirectory(fs, coreDir, 'macro ETF core'),
-        macroCanary: yield* readDirectory(fs, canaryDir, 'macro canary'),
-        ...(macroV3 === undefined ? {} : { macroV3 }),
-        ...(equityKTranche === undefined ? {} : { equityKTranche }),
-        daily: undefined,
-      }
-    }
+    const fs = yield* FileSystem.FileSystem
     const intradayAccountId = yield* Config.schema(AccountId, 'BAYN_AUDIT_ACCOUNT_ID').pipe(
       Effect.mapError((cause) => scorecardError('Invalid PAPER audit account binding', cause)),
     )
-    const date = options.session ?? accountTradingDate(utcInstantFromEpochMillis(yield* Clock.currentTimeMillis))
-    const { audit, executionQuality } = yield* readStandbyAudit(fs, intradayAccountId, date)
-    const macroV3 = v3Dir === undefined ? undefined : yield* readLatest(fs, v3Dir)
-    const equityKTranche = equityKTrancheDir === undefined ? undefined : yield* readLatest(fs, equityKTrancheDir)
+    const issue = auditRuntimeIssue()
+    if (issue !== null) return yield* scorecardError(issue, null)
+    const date = session ?? accountTradingDate(utcInstantFromEpochMillis(yield* Clock.currentTimeMillis))
+    const audit = yield* readStandbyAudit(fs, intradayAccountId, date)
+    return { ...audit, daily: { intradayAccountId, date, strategyProtocol: audit.clocks?.strategyProtocol ?? null } }
+  })
+
+const readEvidence = (fs: FileSystem.FileSystem, options: Result.Result.Success<ReturnType<typeof parseOptions>>) =>
+  Effect.gen(function* () {
+    if (options.source.kind === 'directory') {
+      return {
+        intraday: yield* readDirectory(fs, options.source.directory, 'intraday audit'),
+        daily: undefined,
+      }
+    }
+    const { input, executionQuality, daily } = yield* readPaperDay(options.session)
     return {
-      intraday: [audit],
-      macroCore: yield* readLatest(fs, coreDir),
-      macroCanary: yield* readLatest(fs, canaryDir),
-      ...(macroV3 === undefined ? {} : { macroV3 }),
-      ...(equityKTranche === undefined ? {} : { equityKTranche }),
+      intraday: [analyzeProfitability(input)],
       executionQuality,
-      daily: { intradayAccountId, date },
+      daily,
     }
   })
 

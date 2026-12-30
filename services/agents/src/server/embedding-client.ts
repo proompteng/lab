@@ -27,10 +27,23 @@ const isOllamaEmbedBaseUrl = (rawBaseUrl: string) => rawBaseUrl.replace(/\/+$/, 
 
 const toEmbeddingInput = (texts: readonly string[]) => (texts.length === 1 ? texts[0] : Array.from(texts))
 
+export type EmbeddingRequestOptions = {
+  trafficClass?: 'interactive' | 'background'
+  deadlineMs?: number
+}
+
+type EmbeddingClientConfig = Pick<
+  EmbeddingConfig,
+  'apiBaseUrl' | 'apiKey' | 'model' | 'dimension' | 'timeoutMs' | 'maxInputChars'
+> & {
+  interactiveApiBaseUrl?: string
+}
+
 export const requestEmbeddings = async (
   texts: readonly string[],
-  config: Pick<EmbeddingConfig, 'apiBaseUrl' | 'apiKey' | 'model' | 'dimension' | 'timeoutMs' | 'maxInputChars'>,
+  config: EmbeddingClientConfig,
   signal?: AbortSignal,
+  options?: EmbeddingRequestOptions,
 ): Promise<number[][]> => {
   for (const text of texts) {
     if (text.length > config.maxInputChars) {
@@ -44,8 +57,22 @@ export const requestEmbeddings = async (
   if (config.apiKey) {
     headers.authorization = `Bearer ${config.apiKey}`
   }
+  if (options?.trafficClass === 'background') {
+    headers['x-saigak-traffic-class'] = 'background'
+  }
+  const effectiveTimeoutMs =
+    options?.deadlineMs !== undefined && Number.isFinite(options.deadlineMs) && options.deadlineMs > 0
+      ? Math.max(100, Math.min(config.timeoutMs, Math.floor(options.deadlineMs)))
+      : config.timeoutMs
+  if (options?.deadlineMs !== undefined && Number.isFinite(options.deadlineMs) && options.deadlineMs > 0) {
+    headers['x-saigak-deadline-ms'] = String(effectiveTimeoutMs)
+  }
 
-  const baseUrl = config.apiBaseUrl.replace(/\/+$/, '')
+  const rawBaseUrl =
+    options?.trafficClass === 'interactive' && config.interactiveApiBaseUrl
+      ? config.interactiveApiBaseUrl
+      : config.apiBaseUrl
+  const baseUrl = rawBaseUrl.replace(/\/+$/, '')
   const isOllamaEmbed = isOllamaEmbedBaseUrl(baseUrl)
   const response = await fetch(`${baseUrl}/${isOllamaEmbed ? 'embed' : 'embeddings'}`, {
     method: 'POST',
@@ -56,8 +83,8 @@ export const requestEmbeddings = async (
       dimensions: config.dimension,
     }),
     signal: signal
-      ? AbortSignal.any([signal, AbortSignal.timeout(config.timeoutMs)])
-      : AbortSignal.timeout(config.timeoutMs),
+      ? AbortSignal.any([signal, AbortSignal.timeout(effectiveTimeoutMs)])
+      : AbortSignal.timeout(effectiveTimeoutMs),
   })
 
   if (!response.ok) {
@@ -85,10 +112,11 @@ export const requestEmbeddings = async (
 
 export const requestEmbedding = async (
   text: string,
-  config: Pick<EmbeddingConfig, 'apiBaseUrl' | 'apiKey' | 'model' | 'dimension' | 'timeoutMs' | 'maxInputChars'>,
+  config: EmbeddingClientConfig,
   signal?: AbortSignal,
+  options?: EmbeddingRequestOptions,
 ): Promise<number[]> => {
-  const embeddings = await requestEmbeddings([text], config, signal)
+  const embeddings = await requestEmbeddings([text], config, signal, options)
   const embedding = embeddings[0]
   if (!embedding) {
     throw new Error('embedding response missing embeddings')

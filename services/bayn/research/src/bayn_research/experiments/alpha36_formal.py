@@ -27,6 +27,7 @@ from bayn_research.experiments.alpha36_pca import (
     risk_inputs,
     solve_paths,
 )
+from bayn_research.experiments.discovery import opening_paths
 from bayn_research.experiments.layout import (
     EXPERIMENTS_DIR,
     archived_repo_path,
@@ -277,17 +278,15 @@ def run(panel: Path, canonical_path: Path, output: Path, *, gpu_path: Path | Non
     forecasts = {k: ou_forecast(risk, k, training) for k in (3, 5)}
     paths = solve_paths(data, risk, forecasts, GRID, (0,) * len(GRID))
     tape = OpeningReplay(dates, marks[..., (0, 0, 1, 1)])
-    returns = []
+    replays = []
     for i, trial in enumerate(GRID):
         weights, mask = paths.weights[:, i].numpy(), paths.events[:, i].numpy()
         if hashlib.sha256(weights.tobytes() + mask.tobytes()).hexdigest() != expected_paths[trial.label]:
             raise ValueError(f"CPU formal input does not match the canonical target digest for {trial.label}")
-        returns.append(
-            tape.run(
-                weights, COSTS, annual_borrow=0.005, long_only=None, rebalance_mask=mask, defer_unquoted=True
-            ).returns.T
+        replays.append(
+            tape.run(weights, COSTS, annual_borrow=0.005, long_only=None, rebalance_mask=mask, defer_unquoted=True)
         )
-    family = np.stack(returns, -1)
+    family = np.stack([p.returns.T for p in replays], -1)
     primary = GRID.index(PRIMARY)
     for i, bp in enumerate(COSTS):
         for key, val in performance(family[:, i, primary], 252).items():
@@ -298,8 +297,7 @@ def run(panel: Path, canonical_path: Path, output: Path, *, gpu_path: Path | Non
     discovery = {
         "manifest": manifest,
         "registeredCohort": record["cohort"],
-        "candidateReturns": family[:, 0, primary].tolist(),
-        "familyReturnMatrix": family[:, 0].T.tolist(),
+        **opening_paths(replays, COSTS, primary),
         "incumbentSleeveReturns": base.T.tolist(),
         "incumbentPortfolioReturns": base.mean(1).tolist(),
         "totalTrialsEvaluated": len(GRID),

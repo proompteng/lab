@@ -1,12 +1,47 @@
 import { join } from 'node:path'
 
-import { etfs as canaryEtfs, splits } from '@/tools/etf-canary-macro-protocol'
 import { etfs as premiaEtfs } from '@/tools/research/factors/multi-asset-risk-premia-protocol'
 import type { Bar } from '@/tools/research/factors/multi-asset-risk-premia-signals'
 import { normalizeResearchCalendar, requireCalendarCoverage } from '@/tools/research-lib/calendar'
 import { archiveBucket, countArchiveLines, decodeArchiveJson, readGzipLines } from '@/tools/research-lib/s3-archive'
 
-export const etfs = [...new Set<string>([...canaryEtfs, ...premiaEtfs])]
+const baseEtfs = [
+  'SPY',
+  'QQQ',
+  'IWM',
+  'DIA',
+  'XLK',
+  'XLF',
+  'XLE',
+  'XLV',
+  'XLI',
+  'XLP',
+  'XLU',
+  'XLY',
+  'XLB',
+  'XLC',
+  'XLRE',
+  'TLT',
+  'IEF',
+  'SHY',
+  'HYG',
+  'LQD',
+  'GLD',
+  'SLV',
+  'DBC',
+  'USO',
+  'UUP',
+  'EFA',
+  'EEM',
+] as const
+
+export const splits = {
+  train: ['2016-01-04', '2021-12-31', 1511],
+  validation: ['2022-01-03', '2023-12-29', 501],
+  holdout: ['2024-01-02', '2026-11-25', 729],
+} as const
+
+export const etfs = [...new Set<string>([...baseEtfs, ...premiaEtfs])]
 export const intradayEtfs = ['IWM', 'QQQ', 'SMH', 'SPY'] as const
 const intradaySet = new Set<string>(intradayEtfs)
 const etfSet = new Set(etfs)

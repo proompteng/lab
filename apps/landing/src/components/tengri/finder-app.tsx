@@ -592,11 +592,11 @@ export function FinderApp({
   return (
     <div
       onKeyDown={handleFinderKeyDown}
-      className="@container/finder relative flex h-full min-h-0 bg-zinc-900 text-[13px] text-white/85"
+      className="@container/finder relative flex h-full min-h-0 text-[13px] text-white/85"
     >
       <aside
         aria-label="Finder sidebar"
-        className="w-48 shrink-0 overflow-y-auto border-r border-black/25 bg-linear-to-b from-[#303037] to-[#28282d] px-2.5 pt-[60px] pb-2.5 @max-[640px]/finder:hidden"
+        className="w-48 shrink-0 overflow-y-auto tengri-rail border-r px-2.5 pt-[60px] pb-2.5 @max-[640px]/finder:hidden"
       >
         <div data-window-drag-region className="absolute top-0 left-0 h-[52px] w-48 touch-none select-none" />
         <p className="mb-1 px-2 py-1 text-[11px] font-semibold text-white/55">Favorites</p>
@@ -614,7 +614,7 @@ export function FinderApp({
       <div className="flex min-w-0 flex-1 flex-col">
         <div
           data-window-drag-region
-          className="flex min-h-[52px] shrink-0 touch-none select-none items-center gap-2 border-b border-black/20 bg-linear-to-b from-[#303034] to-[#28282c] px-2.5 @max-[640px]/finder:flex-wrap @max-[640px]/finder:justify-between @max-[640px]/finder:gap-y-2 @max-[640px]/finder:pt-[52px] @max-[640px]/finder:pb-2"
+          className="flex min-h-[52px] shrink-0 touch-none select-none items-center gap-2 tengri-titlebar px-2.5 @max-[640px]/finder:flex-wrap @max-[640px]/finder:justify-between @max-[640px]/finder:gap-y-2 @max-[640px]/finder:pt-[52px] @max-[640px]/finder:pb-2"
         >
           <div className="flex shrink-0 items-center rounded-full border border-white/[0.06]">
             <button

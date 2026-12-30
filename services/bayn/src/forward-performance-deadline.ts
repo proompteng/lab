@@ -43,7 +43,7 @@ export const runForwardPerformanceWithinDeadline = (executable: string, args: re
                 ),
                 child.exitCode,
               ],
-              { concurrency: 'unbounded' },
+              { concurrency: 2 },
             )
             if (Number(code) !== 0)
               return yield* new ForwardPerformanceWorkerFailed({

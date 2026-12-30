@@ -19,6 +19,8 @@ pub struct ResourceDefinition {
     pub kind: String,
     pub native_type: String,
     pub workspace_scoped: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub admin_managed: bool,
     pub relations: Vec<Relation>,
 }
 

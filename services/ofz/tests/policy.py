@@ -338,6 +338,41 @@ def main():
         assert error.code in (401, 403), error.code
     else:
         raise AssertionError("invalid native credential accepted")
+    # Provider-neutral agents_provider policy matrix: no implicit grants, strict permission isolation,
+    # and no controller workload authority unless explicitly granted.
+    provider = "agents/agy-ultra"
+    other_provider = "agents/other-restricted"
+    controller_workload = hashlib.sha256(
+        b"spiffe://proompteng.ai/ns/agents/sa/agents-sa"
+    ).hexdigest()
+    for permission in ["use", "delegate", "interactive", "administer"]:
+        check("agents_provider", provider, permission, HUMANS["owner"], False)
+        check("agents_provider", provider, permission, HUMANS["developer"], False)
+        check("agents_provider", provider, permission, controller_workload, False, "workload")
+    write(
+        relationship("agents_provider", provider, "user", "human", HUMANS["owner"]),
+        relationship("agents_provider", provider, "delegator", "human", HUMANS["owner"]),
+        relationship("agents_provider", provider, "interactive_user", "human", HUMANS["owner"]),
+        relationship("agents_provider", provider, "administrator", "human", HUMANS["administrator"]),
+    )
+    check("agents_provider", provider, "use", HUMANS["owner"], True)
+    check("agents_provider", provider, "delegate", HUMANS["owner"], True)
+    check("agents_provider", provider, "interactive", HUMANS["owner"], True)
+    check("agents_provider", provider, "administer", HUMANS["owner"], False)
+    check("agents_provider", provider, "administer", HUMANS["administrator"], True)
+    check("agents_provider", provider, "use", HUMANS["administrator"], False)
+    check("agents_provider", provider, "delegate", HUMANS["administrator"], False)
+    check("agents_provider", provider, "interactive", HUMANS["administrator"], False)
+    check("agents_provider", other_provider, "use", HUMANS["owner"], False)
+    check("agents_provider", provider, "use", controller_workload, False, "workload")
+    # Granting only user never grants delegate or interactive.
+    write(relationship("agents_provider", provider, "user", "human", HUMANS["developer"]))
+    check("agents_provider", provider, "use", HUMANS["developer"], True)
+    check("agents_provider", provider, "delegate", HUMANS["developer"], False)
+    check("agents_provider", provider, "interactive", HUMANS["developer"], False)
+    check("agents_provider", provider, "administer", HUMANS["developer"], False)
+    delete("agents_provider", provider, "user", "human", HUMANS["developer"])
+    check("agents_provider", provider, "use", HUMANS["developer"], False)
     print(
         json.dumps(
             {

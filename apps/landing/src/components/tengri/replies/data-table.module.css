@@ -36,7 +36,7 @@
   min-height: 29px;
   padding: 3px 6px;
   color: #b6b6bf;
-  cursor: pointer;
+  cursor: default;
   white-space: nowrap;
   transition: background-color 130ms ease;
 }

@@ -137,9 +137,19 @@ export type AgentsPersistMemoryNoteResult = {
   memory?: AgentsMemoryNoteRecord
 }
 
+export type AgentsMemoryRetrievalSourceStatus = {
+  state: 'ready' | 'degraded'
+  canonical: 'ready'
+  knowledge: 'ready' | 'degraded' | 'disabled' | 'skipped'
+  message?: string
+}
+
 export type AgentsRetrieveMemoryNotesResult = {
   ok: boolean
   memories?: AgentsMemoryNoteRecord[]
+  status?: AgentsMemoryRetrievalSourceStatus
+  degraded?: boolean
+  message?: string
 }
 
 export type AgentsMemoryNotesCountResult = {

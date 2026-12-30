@@ -183,10 +183,12 @@ const tools = [
     true,
     async ({ mode, ...args }, { store, identity, signal }) => {
       if (!safe(args.query, args.namespace, args.tags, args.repository)) throw sensitiveInput()
-      const notes = await store.retrieve(args, signal, { readOnly: identity.memoryReadOnly, ...(mode && { mode }) })
+      const result = await store.retrieve(args, signal, { readOnly: identity.memoryReadOnly, ...(mode && { mode }) })
       return {
         ...(mode && { mode }),
-        memories: notes.filter(readableNote).map((note) => {
+        status: result.status,
+        ...(result.status.state === 'degraded' ? { degraded: true, message: result.status.message } : {}),
+        memories: result.memories.filter(readableNote).map((note) => {
           const { memory, content, nextOffset } = readMemoryNote(note, 0, 1_600)
           return {
             ...memory,

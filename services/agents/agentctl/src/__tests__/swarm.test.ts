@@ -2,13 +2,20 @@ import { afterEach, expect, it } from 'bun:test'
 import { resolve } from 'node:path'
 
 import { resetKubectlRunner, setKubectlRunner } from '../kube/kubectl'
-import { resetPortForwardStarter, setPortForwardStarter, withKubeSwarmGateway } from '../kube/swarm-tunnel'
+import {
+  resetExecCredentialRunner,
+  resetPortForwardStarter,
+  setExecCredentialRunner,
+  setPortForwardStarter,
+  withKubeSwarmGateway,
+} from '../kube/swarm-tunnel'
 
 const entry = resolve(import.meta.dir, '../index.ts')
 
 afterEach(() => {
   resetKubectlRunner()
   resetPortForwardStarter()
+  resetExecCredentialRunner()
 })
 
 it('sends authorized swarm CLI operations to the dedicated gateway and preserves int64 cursors', async () => {
@@ -310,4 +317,146 @@ it('continues discovery when workload namespace Service reads are forbidden and 
   expect(closed).toBe(true)
   expect(calls).toContain('agents:create token agents-shell --duration=10m --request-timeout=10s')
   expect(calls.some((call) => call.includes('create token agents-sa'))).toBe(false)
+})
+
+it('uses kubeconfig exec ExecCredential bearer token (e.g. kubectl oidc-login) without minting ServiceAccount tokens', async () => {
+  const calls: string[] = []
+  let closed = false
+  let seenExec: unknown
+
+  setKubectlRunner(async (args, options) => {
+    calls.push(`${options.namespace ?? ''}:${args.join(' ')}`)
+    if (args[0] === 'auth' && args[1] === 'can-i') return { stdout: 'yes\n', stderr: '', exitCode: 0 }
+    if (args[0] === 'get' && args[1] === 'svc' && args[2] === 'agents-swarm') {
+      return {
+        stdout: JSON.stringify({ metadata: { name: 'agents-swarm' }, spec: { ports: [{ port: 8092 }] } }),
+        stderr: '',
+        exitCode: 0,
+      }
+    }
+    if (args[0] === 'config' && args[1] === 'view' && args.includes('jsonpath={.users[0].user.token}')) {
+      return { stdout: '', stderr: '', exitCode: 0 }
+    }
+    if (args[0] === 'config' && args[1] === 'view' && args.includes('json')) {
+      return {
+        stdout: JSON.stringify({
+          users: [
+            {
+              name: 'greg-oidc',
+              user: {
+                exec: {
+                  apiVersion: 'client.authentication.k8s.io/v1',
+                  command: 'kubectl',
+                  args: ['oidc-login', 'get-token', '--oidc-client-id=kubernetes-cli'],
+                  env: [{ name: 'OIDC_TEST', value: '1' }],
+                },
+              },
+            },
+          ],
+        }),
+        stderr: '',
+        exitCode: 0,
+      }
+    }
+    throw new Error(`unexpected kubectl call: ${args.join(' ')}`)
+  })
+  setExecCredentialRunner(async (config) => {
+    seenExec = config
+    return {
+      stdout: JSON.stringify({
+        apiVersion: 'client.authentication.k8s.io/v1',
+        kind: 'ExecCredential',
+        status: { token: 'personal-oidc-bearer-token' },
+      }),
+      stderr: '',
+      exitCode: 0,
+    }
+  })
+  setPortForwardStarter(async () => ({
+    url: 'http://127.0.0.1:49155',
+    close: async () => {
+      closed = true
+    },
+  }))
+
+  const token = await withKubeSwarmGateway(
+    {
+      swarmNamespace: 'agents',
+      swarmName: 'agy-ultra-canary-authz',
+      verbs: ['get', 'patch'],
+      explicitToken: undefined,
+      options: { context: 'galactic-oidc' },
+    },
+    async ({ token }) => token,
+  )
+
+  expect(token).toBe('personal-oidc-bearer-token')
+  expect(closed).toBe(true)
+  expect(seenExec).toEqual({
+    apiVersion: 'client.authentication.k8s.io/v1',
+    command: 'kubectl',
+    args: ['oidc-login', 'get-token', '--oidc-client-id=kubernetes-cli'],
+    env: { OIDC_TEST: '1' },
+  })
+  expect(calls.some((call) => call.includes('create token'))).toBe(false)
+})
+
+it('fails closed when a configured kubeconfig exec credential plugin errors instead of falling back to a ServiceAccount', async () => {
+  const calls: string[] = []
+
+  setKubectlRunner(async (args, options) => {
+    calls.push(`${options.namespace ?? ''}:${args.join(' ')}`)
+    if (args[0] === 'auth' && args[1] === 'can-i') return { stdout: 'yes\n', stderr: '', exitCode: 0 }
+    if (args[0] === 'get' && args[1] === 'svc' && args[2] === 'agents-swarm') {
+      return {
+        stdout: JSON.stringify({ metadata: { name: 'agents-swarm' }, spec: { ports: [{ port: 8092 }] } }),
+        stderr: '',
+        exitCode: 0,
+      }
+    }
+    if (args[0] === 'config' && args[1] === 'view' && args.includes('jsonpath={.users[0].user.token}')) {
+      return { stdout: '', stderr: '', exitCode: 0 }
+    }
+    if (args[0] === 'config' && args[1] === 'view' && args.includes('json')) {
+      return {
+        stdout: JSON.stringify({
+          users: [
+            {
+              name: 'greg-oidc',
+              user: {
+                exec: {
+                  apiVersion: 'client.authentication.k8s.io/v1',
+                  command: 'kubectl',
+                  args: ['oidc-login', 'get-token'],
+                },
+              },
+            },
+          ],
+        }),
+        stderr: '',
+        exitCode: 0,
+      }
+    }
+    throw new Error(`unexpected kubectl call: ${args.join(' ')}`)
+  })
+  setExecCredentialRunner(async () => ({
+    stdout: '',
+    stderr: 'Authorization: Bearer secret-token login cancelled',
+    exitCode: 1,
+  }))
+
+  await expect(
+    withKubeSwarmGateway(
+      {
+        swarmNamespace: 'agents',
+        swarmName: 'agy-ultra-canary-authz',
+        verbs: ['get'],
+        explicitToken: undefined,
+        options: {},
+      },
+      async ({ token }) => token,
+    ),
+  ).rejects.toThrow(/Kubeconfig exec credential plugin \(kubectl\) failed with exit code 1/)
+
+  expect(calls.some((call) => call.includes('create token'))).toBe(false)
 })

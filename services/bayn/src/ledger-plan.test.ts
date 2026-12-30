@@ -11,6 +11,7 @@ import {
   LEDGER_BATCH_MAX,
   preflightTransfers,
   reconcileLedgerPlan,
+  reconcileOwnedAccountIndex,
   TransferCode,
   validatePersistedRunEvidence,
   type LedgerInput,
@@ -802,5 +803,76 @@ describe('ledger plan Result algebra', () => {
       Result.isSuccess(validatePersistedRunEvidence(receipt, ledger, persisted.accounts, locallyConsistent)),
     ).toBeTrue()
     expect(Result.isFailure(reconcileLedgerPlan(plan, persisted.accounts, locallyConsistent))).toBeTrue()
+  })
+
+  test('preserves duplicate-transfer precedence over an earlier metadata mismatch', () => {
+    const { plan } = evaluationPlan()
+    const persisted = materialize(plan)
+    assert(persisted.transfers.length >= 2)
+    const first = persisted.transfers[0]
+    const last = persisted.transfers.at(-1)!
+    const corrupted = persisted.transfers.map((transfer, index) => {
+      if (index === 0) return { ...transfer, amount: transfer.amount + 1n }
+      if (index === persisted.transfers.length - 1) return { ...last, id: first.id }
+      return transfer
+    })
+
+    const failure = assertFailure(reconcileLedgerPlan(plan, persisted.accounts, corrupted))
+    expect(failure).toMatchObject({
+      operation: 'reconcile',
+      reason: 'record-set-mismatch',
+      material: {
+        kind: 'transfer',
+        expectedCount: plan.transfers.length,
+        actualCount: corrupted.length,
+        duplicateId: first.id,
+      },
+    })
+  })
+
+  test('reconciles self-transfer balances identically across reconcileLedgerPlan and reconcileOwnedAccountIndex', () => {
+    const { plan } = evaluationPlan()
+    const persisted = materialize(plan)
+    const targetAccount = persisted.accounts[0]
+    const selfAmount = 42n
+    const selfTransfer: Transfer = {
+      ...persisted.transfers[0],
+      id: persisted.transfers.at(-1)!.id + 100n,
+      debit_account_id: targetAccount.id,
+      credit_account_id: targetAccount.id,
+      amount: selfAmount,
+      timestamp: persisted.transfers.at(-1)!.timestamp + 1n,
+    }
+    const accountsWithSelf = persisted.accounts.map((account) =>
+      account.id === targetAccount.id
+        ? {
+            ...account,
+            debits_posted: account.debits_posted + selfAmount,
+            credits_posted: account.credits_posted + selfAmount,
+          }
+        : account,
+    )
+    const transfersWithSelf = [...persisted.transfers, selfTransfer]
+    const planWithSelf: LedgerPlan = {
+      ...plan,
+      transfers: [...plan.transfers, selfTransfer],
+    }
+
+    expect(Result.isSuccess(reconcileLedgerPlan(planWithSelf, accountsWithSelf, transfersWithSelf))).toBeTrue()
+    expect(
+      Result.isSuccess(
+        reconcileOwnedAccountIndex(
+          new Map(planWithSelf.accounts.map((account) => [account.id, account])),
+          new Map(planWithSelf.transfers.map((transfer) => [transfer.id, transfer])),
+          accountsWithSelf,
+          transfersWithSelf,
+        ),
+      ),
+    ).toBeTrue()
+
+    const driftedAccounts = accountsWithSelf.map((account) =>
+      account.id === targetAccount.id ? { ...account, credits_posted: account.credits_posted - 1n } : account,
+    )
+    expect(Result.isFailure(reconcileLedgerPlan(planWithSelf, driftedAccounts, transfersWithSelf))).toBeTrue()
   })
 })

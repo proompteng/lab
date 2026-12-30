@@ -37,9 +37,12 @@ export const getMemoryNotesHandler = async (request: Request, deps: MemoryNotesA
   try {
     store = getStore(deps)
     if (mode === 'latest') return okResponse(await store.list(parsed.value))
+    const result = await store.retrieve({ ...parsed.value, query: url.searchParams.get('query') ?? '' }, request.signal)
     return okResponse({
       ok: true,
-      memories: await store.retrieve({ ...parsed.value, query: url.searchParams.get('query') ?? '' }),
+      memories: result.memories,
+      status: result.status,
+      ...(result.status.state === 'degraded' ? { degraded: true, message: result.status.message } : {}),
     })
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)

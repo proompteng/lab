@@ -99,7 +99,7 @@ def canonical_evaluate(study: Study, work: Path, admission: dict) -> dict:
 
 def finalize(study: Study, work: Path, admission: dict) -> dict:
     receipt = canonical_evaluate(study, work, admission)
-    returns, train, test, bootstrap = study.replay()
+    returns, turnover, train, test, bootstrap = study.replay()
     primary = list(TRIALS).index(PRIMARY)
     if not np.isfinite(train).all() or not np.isfinite(test).all():
         raise ValueError("CUDA CPCV produced incomplete trial scores")
@@ -117,6 +117,7 @@ def finalize(study: Study, work: Path, admission: dict) -> dict:
         dates=study.scoring.dates,
         trials=np.asarray(list(TRIALS)),
         returns=returns,
+        daily_turnover=turnover,
         train_sharpe=train,
         test_sharpe=test,
     )

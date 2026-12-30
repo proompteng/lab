@@ -22,7 +22,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: haproxy
-          image: haproxy:3.4.4-alpine@sha256:c0afc4864dca9c68694cd1290433f0ee79b5c55be80f6745a165ffe373b9a564
+          image: haproxy:3.4.9-alpine@sha256:1dce38a8285cdf56b71aeb74422798f26b150a6792dbc5f3969ea0800829a201
           ports:
             - name: http
               containerPort: 8080

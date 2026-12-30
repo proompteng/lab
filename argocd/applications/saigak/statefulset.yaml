@@ -29,7 +29,7 @@ spec:
       terminationGracePeriodSeconds: 120
       initContainers:
         - name: model-init
-          image: ollama/ollama:0.40.19-rocm@sha256:4f73cdd3226204f3778e1c81f87c0b10ed92fd33270ccfcc815ffffc0b2600cd
+          image: ollama/ollama:0.40.22-rocm@sha256:2bbf1db6b10a56dea5aeac1694f9bcb705d4fdca6e54f7126c589842617d5ebf
           imagePullPolicy: IfNotPresent
           command:
             - sh
@@ -68,7 +68,7 @@ spec:
               readOnly: true
       containers:
         - name: ollama
-          image: ollama/ollama:0.40.19-rocm@sha256:4f73cdd3226204f3778e1c81f87c0b10ed92fd33270ccfcc815ffffc0b2600cd
+          image: ollama/ollama:0.40.22-rocm@sha256:2bbf1db6b10a56dea5aeac1694f9bcb705d4fdca6e54f7126c589842617d5ebf
           imagePullPolicy: IfNotPresent
           env:
             - name: OLLAMA_HOST
@@ -138,9 +138,31 @@ spec:
               value: "120"
             - name: SAIGAK_REQUIRE_GPU_RESIDENCY
               value: "true"
+            - name: SAIGAK_LISTEN_PORT
+              value: "11434"
+            - name: SAIGAK_INTERACTIVE_LISTEN_PORT
+              value: "11436"
+            - name: SAIGAK_MAX_INTERACTIVE_QUEUE
+              value: "64"
+            - name: SAIGAK_MAX_BACKGROUND_QUEUE
+              value: "64"
+            - name: SAIGAK_INTERACTIVE_QUEUE_TIMEOUT_SECONDS
+              value: "10"
+            - name: SAIGAK_BACKGROUND_QUEUE_TIMEOUT_SECONDS
+              value: "45"
+            - name: SAIGAK_INTERACTIVE_BURST_LIMIT
+              value: "4"
+            - name: SAIGAK_MAX_UPSTREAM_BATCH_SIZE
+              value: "1"
+            - name: SAIGAK_QUERY_CACHE_TTL_SECONDS
+              value: "15"
+            - name: SAIGAK_QUERY_CACHE_MAX_ENTRIES
+              value: "256"
           ports:
             - name: http
               containerPort: 11434
+            - name: interactive
+              containerPort: 11436
           startupProbe:
             httpGet:
               path: /readyz

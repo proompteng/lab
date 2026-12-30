@@ -17,6 +17,7 @@ dependencies {
   implementation("io.ktor:ktor-serialization-kotlinx-json:$ktorVersion")
   implementation("io.ktor:ktor-server-core:$ktorVersion")
   implementation("io.ktor:ktor-server-cio:$ktorVersion")
+  implementation("io.ktor:ktor-server-websockets:$ktorVersion")
   implementation("io.ktor:ktor-server-content-negotiation:$ktorVersion")
   implementation("io.ktor:ktor-server-call-logging:$ktorVersion")
   implementation("io.github.cdimascio:dotenv-kotlin:6.5.1")
@@ -27,7 +28,6 @@ dependencies {
 
   testImplementation("io.mockk:mockk:1.13.12")
   testImplementation("io.ktor:ktor-client-mock:$ktorVersion")
-  testImplementation("io.ktor:ktor-server-websockets:$ktorVersion")
   testImplementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
 }
 

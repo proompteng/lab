@@ -47,7 +47,7 @@ const baynPostgresTestHelpers = [
 const publicationWorkflows = readdirSync('.github/workflows').filter((filename) => {
   if (!/\.ya?ml$/.test(filename)) return false
   return (
-    ['tengri-images.yml', 'restate-images.yml', 'temporal-worker-images.yml'].includes(filename) ||
+    ['aranzal-ci.yml', 'tengri-images.yml', 'restate-images.yml', 'temporal-worker-images.yml'].includes(filename) ||
     readFileSync(`.github/workflows/${filename}`, 'utf8').includes('uses: ./.github/workflows/nix-oci-build-common.yml')
   )
 })
@@ -139,6 +139,43 @@ test('native PR validation preserves image publication and cache warming boundar
         ).toBe(boundary === 'warm' ? warm : publish && (boundary !== 'index' || publishIndex))
       }
     }
+  }
+})
+
+test('Aranzal publishes only tested runtime and GitOps changes on upstream main', () => {
+  const workflow: unknown = Bun.YAML.parse(readFileSync('.github/workflows/aranzal-ci.yml', 'utf8'))
+  const paths = property(property(property(workflow, 'on'), 'push'), 'paths')
+  if (!Array.isArray(paths)) throw new Error('Missing Aranzal push paths')
+  for (const file of ['src/main.rs', 'src/service/http.rs', 'Cargo.lock', 'Cargo.toml', '.dockerignore', 'Dockerfile'])
+    expect(matchesPaths(`services/aranzal/${file}`, paths.map(text))).toBe(true)
+  for (const file of ['python/fit.py', 'tests/test_fit.py', 'proof/Main.lean', 'README.md'])
+    expect(matchesPaths(`services/aranzal/${file}`, paths.map(text))).toBe(false)
+  expect(matchesPaths('argocd/applications/aranzal/deployment.yaml', paths.map(text))).toBe(true)
+
+  const jobs = property(workflow, 'jobs')
+  const build = property(jobs, 'build')
+  const publish = property(jobs, 'publish')
+  expect(property(build, 'needs')).toBe('test')
+  expect(property(publish, 'needs')).toBe('build')
+  const steps = property(build, 'steps')
+  if (!Array.isArray(steps)) throw new Error('Missing Aranzal build steps')
+  const options = property(
+    steps.find((step) => String(property(step, 'uses')).startsWith('docker/build-push-action@')),
+    'with',
+  )
+  const push = text(property(options, 'push')).replace(/^\s*\$\{\{|\}\}\s*$/g, '')
+  for (const [event, ref, repository, builds, publishes] of [
+    ['pull_request', 'refs/pull/1/merge', 'proompteng/lab', true, false],
+    ['merge_group', 'refs/heads/gh-readonly-queue/main/pr-1', 'proompteng/lab', false, false],
+    ['push', 'refs/heads/main', 'proompteng/lab', true, true],
+    ['push', 'refs/heads/main', 'fork/lab', false, false],
+    ['push', 'refs/heads/other', 'proompteng/lab', false, false],
+  ] as const) {
+    const context = { github: { event_name: event, ref, repository } }
+    const buildsImage = runInNewContext(text(property(build, 'if')), context)
+    expect(buildsImage).toBe(builds)
+    expect(buildsImage && runInNewContext(push, context)).toBe(publishes)
+    expect(runInNewContext(text(property(publish, 'if')), context)).toBe(publishes)
   }
 })
 
@@ -729,7 +766,6 @@ test('Jangar CI selects runtime and dependency changes without taking Agents or 
     'packages/temporal-bun-sdk/src/index.ts',
     'packages/design/package.json',
     'argocd/applications/jangar/deployment.yaml',
-    'argocd/bootstrap/jangar/kustomization.yaml',
     '.github/workflows/jangar-ci.yml',
   ]) {
     expect(selectAffectedInputs([...unrelated, file], configured, lock, lock).jangar, file).toBe(true)
@@ -993,20 +1029,31 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
   const lock = Bun.JSONC.parse(readFileSync('bun.lock', 'utf8')) as { workspaces: Record<string, object> }
   const onlyPaths: unknown = Bun.YAML.parse(text(property(inputs, 'only-paths')))
   if (!Array.isArray(onlyPaths)) throw new Error('Missing Bayn fast path allowlist')
-  const outputNames = ['fast', 'full', 'ledger', 'pr_checks', 'postgres', 'archive', 'formal', 'gepa']
-  const selected = (paths: string[], event = 'pull_request', head = lock) => {
-    const outputs =
-      event === 'pull_request'
-        ? {
-            affected: JSON.stringify(selectAffectedInputs(paths, targets, lock, head)),
-            only_paths: String(matchesOnlyPaths(paths, onlyPaths.map(text))),
-          }
-        : {}
+  const outputNames = [
+    'fast',
+    'full',
+    'ledger',
+    'daily_scorecard',
+    'pr_checks',
+    'postgres',
+    'archive',
+    'formal',
+    'gepa',
+  ]
+  const selected = (paths: string[], event = 'pull_request', head = lock, baseSha = '') => {
+    const useRange = event === 'pull_request' || (event === 'push' && baseSha !== '')
+    const outputs = useRange
+      ? {
+          affected: JSON.stringify(selectAffectedInputs(paths, targets, lock, head)),
+          only_paths: String(event === 'pull_request' && matchesOnlyPaths(paths, onlyPaths.map(text))),
+        }
+      : {}
     return outputNames.filter((key) => {
       const expression = text(property(property(changes, 'outputs'), key)).replace(/^\s*\$\{\{|\}\}\s*$/g, '')
       return runInNewContext(expression, {
         fromJSON: JSON.parse,
         github: { event_name: event },
+        inputs: { base_sha: baseSha },
         steps: { filter: { outputs } },
       })
     })
@@ -1015,6 +1062,7 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
   const complete = [...full, 'formal', 'gepa']
   const docs = 'docs/bayn/test-suite-audit-2026-11-27.md'
   const tool = 'services/bayn/tools/research/etf/research-10yr-pure-etf-dual-horizon.ts'
+  const verifiedBase = 'a'.repeat(40)
   for (const paths of [
     [docs],
     [tool],
@@ -1023,6 +1071,25 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
   ])
     expect(selected(paths)).toEqual(['fast'])
   for (const event of ['merge_group', 'workflow_dispatch', 'push']) expect(selected([tool], event)).toEqual(complete)
+
+  // Daily-scorecard and manifest-only changes skip trading-only replay/ledger/formal suites on scoped pushes.
+  const scorecardServer = 'services/bayn/tools/multi-account-daily-sleeves/restate-daily-sleeves-server.ts'
+  const scorecardManifest = 'argocd/applications/bayn/daily-scorecard-worker.yaml'
+  const clickhouseIngressManifest = 'argocd/applications/torghut/clickhouse/bayn-daily-scorecard-networkpolicy.yaml'
+  expect(selected([scorecardServer])).toEqual(['daily_scorecard', 'pr_checks'])
+  expect(selected([scorecardServer, scorecardManifest])).toEqual(['daily_scorecard', 'pr_checks'])
+  expect(selected([scorecardServer, scorecardManifest], 'push', lock, verifiedBase)).toEqual([
+    'daily_scorecard',
+    'pr_checks',
+  ])
+  expect(selected([scorecardManifest], 'push', lock, verifiedBase)).toEqual(['pr_checks'])
+  expect(selected([clickhouseIngressManifest], 'push', lock, verifiedBase)).toEqual(['pr_checks'])
+  const workerManifest = 'argocd/applications/bayn/research-worker.yaml'
+  expect(selected([workerManifest], 'push', lock, verifiedBase)).toEqual(['pr_checks'])
+  expect(selected(['services/bayn/src/execution/controller.ts'], 'push', lock, verifiedBase)).toEqual([
+    ...full,
+    'formal',
+  ])
 
   const nonBayn = ['services/agents/src/runner/steering.ts', 'packages/otel/src/otlp-transport.ts']
   const sharedPackager = 'nix/images/bun-workspace-service.nix'
@@ -1043,7 +1110,6 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
     'services/bayn/tools/ci/test-postgres.ts',
     'services/bayn/tools/ci/test-ledger.ts',
     'services/bayn/tools/operations/retire-broker-polls.integration.test.ts',
-    'services/bayn/tools/macro-etf-core-runner/run-macro-etf-core-rebalance.ts',
     ...baynPostgresTestHelpers.filter((path) => path.startsWith('services/bayn/tools/')),
   ]) {
     expect(selected([path]), path).toEqual(full)
@@ -1140,6 +1206,8 @@ test('the Bayn release gate permits a skipped ledger only when the PR selector d
     FULL_RELEVANT: 'true',
     FAST_RELEVANT: 'false',
     FAST_RESULT: 'skipped',
+    DAILY_SCORECARD_RELEVANT: 'false',
+    DAILY_SCORECARD_RESULT: 'skipped',
     PR_CHECKS_RELEVANT: 'true',
     PR_CHECKS_RESULT: 'success',
     POSTGRES_RELEVANT: 'true',
@@ -1192,7 +1260,7 @@ test('Bayn publication still watches runtime rather than test or offline inputs'
     'services/bayn/research/experiments/ledger.jsonl',
     'services/bayn/research/experiments/studies/alpha77/evidence-index.json',
     'services/bayn/README.md',
-    'services/bayn/tools/macro-canary-runner/README.md',
+    'services/bayn/tools/README.md',
     'services/bayn/tools/benchmarks/benchmark-forward-performance.md',
     'services/bayn/AGENTS.md',
     'services/bayn/.gitignore',

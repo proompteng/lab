@@ -78,12 +78,15 @@ async fn main() -> anyhow::Result<()> {
     commands::recover(&database, &native).await?;
     tracing::debug!("pending commands reconciled");
     let issuer = Issuer::new(env::var("OFZ_OIDC_ISSUER")?)?;
+    let providers = ofz::platform::providers::Providers::from_environment()?;
+    let result_store = ofz::platform::result_store::ResultStore::from_environment()?;
     let tls = transport::server_config().await?;
     tracing::debug!("attested authorization transport initialized");
     let listener =
         TcpListener::bind(env::var("OFZ_LISTEN").unwrap_or_else(|_| "0.0.0.0:9443".into())).await?;
     tracing::info!(
         contract_version = ofz::CONTRACT_VERSION,
+        protected_result_storage = result_store.is_enabled(),
         "Ofz authorization API listening"
     );
     let server = transport::server()
@@ -102,8 +105,8 @@ async fn main() -> anyhow::Result<()> {
                 database.clone(),
                 native.clone(),
                 issuer,
-                ofz::platform::providers::Providers::from_environment()?,
-                ofz::platform::result_store::ResultStore::from_environment()?,
+                providers,
+                result_store,
             ))
             .max_decoding_message_size(512 * 1024)
             .max_encoding_message_size(1_048_576),

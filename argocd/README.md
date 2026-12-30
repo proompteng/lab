@@ -42,8 +42,6 @@ Keep these directories even though they are not direct Application sources:
   recovery rehearsal and the readiness gate exercised by the [PostgreSQL gate tests](../scripts/cluster-upgrades/postgres_upgrade_gate_test.py).
 - [Storage upgrade acceptance](applications/storage-upgrade-acceptance/README.md) contains the RBD, CephFS, and RGW
   canaries exercised by the [Rook upgrade contract tests](../packages/scripts/src/shared/__tests__/rook-upgrade-contract.test.ts).
-- [`symphony-base`](applications/symphony-base/) is used by the Symphony overlays and watched by the
-  [Symphony Kargo Warehouse](applications/kargo/warehouses.yaml).
 
 ## Bootstrap MetalLB
 

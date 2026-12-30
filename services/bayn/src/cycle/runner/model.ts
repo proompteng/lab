@@ -16,11 +16,15 @@ export class CycleDecisionBuildError extends Data.TaggedError('CycleDecisionBuil
   readonly message: string
   readonly readiness?: DecisionReadiness
   readonly entryAbstention?: ProtectedEntryTarget
+  readonly awaitingDurableInferenceResult?: true
   readonly cause?: unknown
 }> {}
 
 export type EntryWindowReadiness = DecisionReadiness & {
-  readonly reason: DecisionReadinessReason.SignalWindowObserved | DecisionReadinessReason.NoEligibleCandidate
+  readonly reason:
+    | DecisionReadinessReason.SignalWindowObserved
+    | DecisionReadinessReason.NoEligibleCandidate
+    | DecisionReadinessReason.EntryWindowClosed
   readonly availableAt: string
 }
 
@@ -42,7 +46,7 @@ export interface CycleRunContext<R = never> {
   >
   /** Strategy eligibility and durable consumption bound admission; source arrival is verified by the later decision. */
   readonly nextEntryWindowReadiness: (
-    cycleId: string,
+    cycleId: string | undefined,
     context: EntryWindowContext,
   ) => Effect.Effect<Option.Option<EntryWindowReadiness>, CycleDecisionBuildError, R>
   readonly buildDecision: (
@@ -67,6 +71,7 @@ export type CycleRunResult =
       readonly outcome: 'WINDOW_CLOSED'
       readonly observedAt: string
       readonly closedEntryWindow?: ClosedEntryWindow
+      readonly readiness?: EntryWindowReadiness
     }
   | {
       readonly outcome: 'ALREADY_ACQUIRED'

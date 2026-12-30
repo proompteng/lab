@@ -21,7 +21,7 @@ spec:
       terminationGracePeriodSeconds: 600
       containers:
         - name: bilig-zero
-          image: rocicorp/zero:1.9.0@sha256:f80683bf3ddf08be26c68ddd94589fada29a0b8a4597668b090006c09041d4cd
+          image: rocicorp/zero:1.13.0@sha256:4ffcd77c763252d7c5eb011fe74023c10f437d80d0037eb15812dc70a88a0320
           ports:
             - name: http
               containerPort: 4848

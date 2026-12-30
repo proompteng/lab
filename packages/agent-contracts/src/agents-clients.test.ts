@@ -19,6 +19,7 @@ import {
   postAgentsJsonEffect,
   resolveAgentsServiceBaseUrl,
 } from './agents-http'
+import { fitRepoContext, retrieveRepoContextFromAgentsService, type RepoContextResponse } from './context-client'
 import { fetchExecutionTrustFromAgentsService } from './execution-trust-client'
 import { submitOrchestrationRunToAgentsService } from './orchestration-runs-client'
 import {
@@ -1098,5 +1099,79 @@ describe('agents typed service clients', () => {
         { AGENTS_SERVICE_BASE_URL: 'http://agents.test' },
       ),
     ).rejects.toThrow('Agents service orchestration submit failed (404): orchestration missing not found')
+  })
+
+  it('fits degraded memory items within the repo context byte budget without hiding degraded status', () => {
+    const longText = 'canonical-evidence '.repeat(400)
+    const context: RepoContextResponse = {
+      ok: true,
+      repository: 'proompteng/lab',
+      expectedCommit: 'a'.repeat(40),
+      indexedCommit: null,
+      snapshotVerified: false,
+      code: { state: 'unavailable', message: 'Atlas is building', items: [] },
+      memory: {
+        state: 'degraded',
+        message: 'Hindsight recall timed out; returning canonical memory notes only.',
+        omitted: 0,
+        items: [
+          {
+            id: 'note-1',
+            namespace: 'agents',
+            summary: 'Canonical note 1',
+            excerpt: longText,
+            truncated: false,
+            createdAt: '2026-12-13T00:00:00Z',
+            commit: 'b'.repeat(40),
+            model: null,
+          },
+          {
+            id: 'note-2',
+            namespace: 'agents',
+            summary: 'Canonical note 2',
+            excerpt: longText,
+            truncated: false,
+            createdAt: '2026-12-13T00:00:00Z',
+            commit: 'c'.repeat(40),
+            model: null,
+          },
+        ],
+      },
+      maxBytes: 4096,
+    }
+
+    const fitted = fitRepoContext(context, 4096)
+    expect(new TextEncoder().encode(JSON.stringify(fitted)).byteLength).toBeLessThanOrEqual(4096)
+    expect(fitted.memory.state).toBe('degraded')
+    if (fitted.memory.state !== 'degraded') throw new Error('expected degraded memory')
+    expect(fitted.memory.message).toContain('Hindsight recall timed out')
+    expect(fitted.memory.omitted).toBeGreaterThanOrEqual(1)
+    expect(fitted.memory.items.length).toBeGreaterThanOrEqual(1)
+    expect(fitted.memory.items[0]?.truncated).toBe(true)
+  })
+
+  it('propagates caller cancellation through retrieveRepoContextFromAgentsService', async () => {
+    let seenSignal: AbortSignal | undefined
+    globalThis.fetch = vi.fn(async (_input, init) => {
+      seenSignal = init?.signal ?? undefined
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+      })
+    }) as unknown as typeof globalThis.fetch
+
+    const controller = new AbortController()
+    const pending = retrieveRepoContextFromAgentsService(
+      { query: 'saigak scheduler' },
+      { AGENTS_SERVICE_BASE_URL: 'http://agents.test' },
+      { signal: controller.signal },
+    )
+    controller.abort(new Error('client cancelled'))
+    await expect(pending).resolves.toEqual({
+      ok: false,
+      status: 0,
+      body: null,
+      error: 'client cancelled',
+    })
+    expect(seenSignal?.aborted).toBe(true)
   })
 })

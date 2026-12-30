@@ -3,11 +3,9 @@ import { Result, Schema, pipe } from 'effect'
 import { canonicalHashV1Result, type CanonicalHashFailure } from '../hash'
 import {
   AccountSnapshotSchema,
-  AccountStatus,
   Broker,
   FillSchema,
   OrderSchema,
-  OrderSide,
   OrderStatus,
   OrderType,
   PositionSchema,
@@ -22,12 +20,7 @@ import {
   strictParseOptions,
 } from '../schemas'
 import {
-  AccountStatus as AlpacaAccountStatus,
   AssetClass as AlpacaAssetClass,
-  OrderSide as AlpacaOrderSide,
-  OrderStatus as AlpacaOrderStatus,
-  OrderType as AlpacaOrderType,
-  TimeInForce as AlpacaTimeInForce,
   type Account as AlpacaAccount,
   type FillActivity,
   type Order as AlpacaOrder,
@@ -35,6 +28,16 @@ import {
   type ReadEvidence,
   type ReadResult,
 } from './alpaca/model'
+import {
+  alpacaOrderSideToContract,
+  alpacaOrderStatusToContract,
+  alpacaOrderTypeToContract,
+  alpacaTimeInForceToContract,
+  toContractAccountStatus,
+  type AlpacaOrderStatusWire,
+  type AlpacaOrderTypeWire,
+  type AlpacaTimeInForceWire,
+} from './alpaca/wire-adapters'
 
 const CommonEventInput = {
   broker: Schema.Literal(Broker.Alpaca),
@@ -106,14 +109,14 @@ export type BrokerObservationError =
       readonly valueObservedAt: string
       readonly evidenceObservedAt: string
     }
-  | { readonly _tag: 'UnsupportedOrderType'; readonly value: AlpacaOrderType }
-  | { readonly _tag: 'UnsupportedTimeInForce'; readonly value: AlpacaTimeInForce }
+  | { readonly _tag: 'UnsupportedOrderType'; readonly value: AlpacaOrderTypeWire }
+  | { readonly _tag: 'UnsupportedTimeInForce'; readonly value: AlpacaTimeInForceWire }
   | {
       readonly _tag: 'FilledQuantityInvalid'
       readonly filledQuantityAtoms: string
       readonly quantityAtoms?: string
     }
-  | { readonly _tag: 'UnsupportedOrderStatus'; readonly value: AlpacaOrderStatus }
+  | { readonly _tag: 'UnsupportedOrderStatus'; readonly value: AlpacaOrderStatusWire }
   | { readonly _tag: 'DuplicatePositionAsset'; readonly assetId: string }
   | { readonly _tag: 'DuplicatePositionSymbol'; readonly symbol: string }
   | {
@@ -208,47 +211,18 @@ export const orderSourceContentHashResult = (
     brokerUpdatedAt,
   })
 
-const accountStatus = (account: AlpacaAccount): AccountStatus => {
-  if (account.status === AlpacaAccountStatus.AccountClosed) return AccountStatus.Closed
-  if (
-    account.status === AlpacaAccountStatus.Active &&
-    !account.accountBlocked &&
-    !account.tradingBlocked &&
-    !account.tradeSuspendedByUser
-  ) {
-    return AccountStatus.Active
-  }
-  return AccountStatus.Restricted
+const accountStatus = toContractAccountStatus
+
+const side = alpacaOrderSideToContract
+
+const orderType = (value: AlpacaOrderTypeWire): Result.Result<OrderType, BrokerObservationError> => {
+  const translated = alpacaOrderTypeToContract(value)
+  return translated === undefined ? fail({ _tag: 'UnsupportedOrderType', value }) : Result.succeed(translated)
 }
 
-const side = (value: AlpacaOrderSide): OrderSide => (value === AlpacaOrderSide.Buy ? OrderSide.Buy : OrderSide.Sell)
-
-const orderType = (value: AlpacaOrderType): Result.Result<OrderType, BrokerObservationError> => {
-  switch (value) {
-    case AlpacaOrderType.Market:
-      return Result.succeed(OrderType.Market)
-    case AlpacaOrderType.Limit:
-      return Result.succeed(OrderType.Limit)
-    case AlpacaOrderType.StopLimit:
-      return Result.succeed(OrderType.StopLimit)
-    default:
-      return fail({ _tag: 'UnsupportedOrderType', value })
-  }
-}
-
-const timeInForce = (value: AlpacaTimeInForce): Result.Result<TimeInForce, BrokerObservationError> => {
-  switch (value) {
-    case AlpacaTimeInForce.Day:
-      return Result.succeed(TimeInForce.Day)
-    case AlpacaTimeInForce.GoodUntilCanceled:
-      return Result.succeed(TimeInForce.GoodUntilCanceled)
-    case AlpacaTimeInForce.ImmediateOrCancel:
-      return Result.succeed(TimeInForce.ImmediateOrCancel)
-    case AlpacaTimeInForce.FillOrKill:
-      return Result.succeed(TimeInForce.FillOrKill)
-    default:
-      return fail({ _tag: 'UnsupportedTimeInForce', value })
-  }
+const timeInForce = (value: AlpacaTimeInForceWire): Result.Result<TimeInForce, BrokerObservationError> => {
+  const translated = alpacaTimeInForceToContract(value)
+  return translated === undefined ? fail({ _tag: 'UnsupportedTimeInForce', value }) : Result.succeed(translated)
 }
 
 const nonterminalStatus = (
@@ -278,38 +252,29 @@ const nonterminalStatus = (
 }
 
 const orderStatus = (
-  value: AlpacaOrderStatus,
+  value: AlpacaOrderStatusWire,
   filledQuantityAtoms: string,
   quantityAtoms?: string,
 ): Result.Result<OrderStatus, BrokerObservationError> => {
-  switch (value) {
-    case AlpacaOrderStatus.New:
+  const normalized = alpacaOrderStatusToContract(value)
+  switch (normalized) {
+    case OrderStatus.New:
       return filledQuantityAtoms === '0'
         ? Result.succeed(OrderStatus.New)
         : nonterminalStatus(filledQuantityAtoms, quantityAtoms)
-    case AlpacaOrderStatus.PartiallyFilled:
+    case OrderStatus.PartiallyFilled:
       return Result.succeed(OrderStatus.PartiallyFilled)
-    case AlpacaOrderStatus.Filled:
+    case OrderStatus.Filled:
       return Result.succeed(OrderStatus.Filled)
-    case AlpacaOrderStatus.Canceled:
+    case OrderStatus.Canceled:
       return Result.succeed(OrderStatus.Canceled)
-    case AlpacaOrderStatus.Expired:
+    case OrderStatus.Expired:
       return Result.succeed(OrderStatus.Expired)
-    case AlpacaOrderStatus.Rejected:
+    case OrderStatus.Rejected:
       return Result.succeed(OrderStatus.Rejected)
-    case AlpacaOrderStatus.Accepted:
-    case AlpacaOrderStatus.AcceptedForBidding:
-    case AlpacaOrderStatus.PendingCancel:
-    case AlpacaOrderStatus.PendingNew:
-    case AlpacaOrderStatus.PendingReplace:
-    case AlpacaOrderStatus.PendingReview:
-    case AlpacaOrderStatus.DoneForDay:
-    case AlpacaOrderStatus.Calculated:
-    case AlpacaOrderStatus.Held:
-    case AlpacaOrderStatus.Stopped:
-    case AlpacaOrderStatus.Suspended:
+    case OrderStatus.Pending:
       return nonterminalStatus(filledQuantityAtoms, quantityAtoms)
-    default:
+    case OrderStatus.Replaced:
       return fail({ _tag: 'UnsupportedOrderStatus', value })
   }
 }
@@ -447,8 +412,9 @@ const validateOrderShape = (
     value.extendedHours &&
     !(
       value.assetClass === AlpacaAssetClass.UsEquity &&
-      value.orderType === AlpacaOrderType.Limit &&
-      (value.timeInForce === AlpacaTimeInForce.Day || value.timeInForce === AlpacaTimeInForce.GoodUntilCanceled)
+      alpacaOrderTypeToContract(value.orderType) === OrderType.Limit &&
+      (alpacaTimeInForceToContract(value.timeInForce) === TimeInForce.Day ||
+        alpacaTimeInForceToContract(value.timeInForce) === TimeInForce.GoodUntilCanceled)
     )
   ) {
     return fail({ _tag: 'ExtendedHoursUnsupported', brokerOrderId: value.brokerOrderId })
@@ -480,7 +446,7 @@ export const orderObservation = (
           orderType: orderType(validated.orderType),
           timeInForce: timeInForce(validated.timeInForce),
           status:
-            validated.status === AlpacaOrderStatus.Replaced &&
+            alpacaOrderStatusToContract(validated.status) === OrderStatus.Replaced &&
             verifiedReplacement === validated.replacedBy &&
             verifiedReplacement !== undefined
               ? Result.succeed(OrderStatus.Replaced)

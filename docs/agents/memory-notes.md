@@ -40,10 +40,14 @@ creation time and source commit. Excerpts are bounded UTF-8 previews with explic
 the repository scope, which defaults to `proompteng/lab`.
 
 `code.state` and `memory.state` distinguish usable results from stale, degraded or unavailable sources. An available
-source with no matches has `state=ready` and an empty result list. One source failure preserves the other source's
-evidence. Neither source establishes current runtime behavior; use the existing operational tools for live readback.
-Each source has a 15-second deadline, below the shared client's 35-second deadline. A stalled memory embedding is
-cancelled and reported as unavailable while usable code is retained.
+source with no matches has `state=ready` and an empty result list. When Hindsight recall stalls or errors within
+its bounded sub-budget while canonical search succeeds, `memory.state` is `degraded` with a diagnostic `message`
+and the usable canonical `items` preserved; stale Atlas code never claims `snapshotVerified=true` or returns code
+hits. One source failure preserves the other source's evidence. Neither source establishes current runtime behavior;
+use the existing operational tools for live readback. Each source has a 15-second deadline, below the shared client's
+35-second deadline. Interactive embeddings route through Saigak's priority lane (`:11436`), and caller cancellation
+aborts in-flight retrieval cleanly. A stalled canonical memory embedding is cancelled and reported as unavailable
+while usable code is retained.
 
 The same API powers the CLI and the `retrieve_context` tool on both Agent Shell connectors. It replaces `memory_search`.
 The MCP reply budget includes structured and text content plus transport metadata.

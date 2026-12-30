@@ -111,7 +111,7 @@ test('broker capture recovery emits diagnostics while native deployment activati
           poll: (signal) =>
             execute(
               Effect.gen(function* () {
-                const captureBrokerObservation = yield* makeBrokerObservationCapture
+                const captureBrokerObservation = yield* makeBrokerObservationCapture()
                 const snapshot = yield* captureBrokerObservation(
                   read,
                   { generation: 1, startedAt: yield* currentUtcInstant },

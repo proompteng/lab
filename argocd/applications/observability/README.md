@@ -200,8 +200,9 @@ hold boundaries, recovery, missing telemetry, excluded clusters and stable alert
 `BaynExecutionControllerErrorBurst` fires when any tracked stage estimates at least four errors or interruptions
 in three minutes for one minute. Broker-snapshot and liquidation reads are tracked separately because the enclosing
 cycle pass can report success after handling a failed read. The dashboard shows the same counts as errors per minute.
-Daily macro sleeves and scorecard execution now run on Restate (`bayn-daily-sleeves` `RestateDeployment`), so the
-legacy CronJob failure and staleness alerts have been removed. `AutoOntologyDeploymentUnavailable` warns after five
+The retired `bayn-intraday-shadow` `RestateDeployment` and the legacy CronJob failure and staleness alerts have been
+removed; `bayn-daily-scorecard` (`RestateDeployment` hosting `BaynDailySleeves`) owns scheduled read-only daily PAPER
+scorecard execution, and `dist/bayn-daily-scorecard.js` remains available for on-demand audits. `AutoOntologyDeploymentUnavailable` warns after five
 minutes below the desired replica count. It is advisory (no email route) and is not a trading-readiness check.
 
 The Agents catalog sync has separate platform warnings for zero available MCP gateway replicas for five minutes,
@@ -343,7 +344,9 @@ If endpoints are ready but the Service is unreachable, check DNS and the scoped 
 allowance for cluster-metrics Alloy. Missing probe samples are a telemetry issue, not a confirmed Service failure.
 
 Saigak readiness requires a usable embedding and GPU residency. Kubernetes allows five minutes for Ollama startup,
-then restarts its container after four consecutive liveness failures on the same check.
+then restarts its container after four consecutive liveness failures on the same check. Cluster-metrics Alloy also
+scrapes `http://saigak.saigak.svc.cluster.local:11434/metrics` every 15 seconds, forwarding `up` and
+`saigak_embedding_*` scheduling, latency, and interactive reuse cache telemetry to Mimir.
 
 ## Bayn research model
 

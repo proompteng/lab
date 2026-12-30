@@ -3,6 +3,10 @@
 {{- $envVars := merge (deepCopy (.Values.env.vars | default dict)) (deepCopy $controlPlaneEnvVars) -}}
 {{- $_ := set $envVars "AGENTS_PROMETHEUS_METRICS_ENABLED" (toString .Values.metrics.enabled) -}}
 {{- $_ := set $envVars "AGENTS_PROMETHEUS_METRICS_PATH" (.Values.metrics.path | default "/metrics") -}}
+{{- if and .Values.controllers.restate .Values.controllers.restate.managedEnabled -}}
+{{- $_ := set $envVars "AGENTS_MANAGED_EXECUTION_ENABLED" "true" -}}
+{{- $_ := set $envVars "AGENTS_RESTATE_INGRESS_URL" (printf "http://%s.%s.svc.cluster.local:8080" .Values.controllers.restate.serviceName .Values.controllers.restate.serviceNamespace) -}}
+{{- end -}}
 {{- with .Values.telemetry.otlpEndpoint -}}
 {{- $_ := set $envVars "OTEL_EXPORTER_OTLP_ENDPOINT" . -}}
 {{- end -}}

@@ -6,11 +6,10 @@ import {
   MAX_RETAINED_RECEIPTS,
   OUTPUT_RETENTION_TOTAL_BYTES,
   RECEIPT_TTL_MS,
-  REPLY_META_RESERVE_BYTES,
   STATUS_REPLY_BYTES,
 } from './constants'
 import { AgentsShellRuntimeError } from './errors'
-import { jsonTextResult } from './results'
+import { JOB_REPLY_META_BYTES, jsonTextResult } from './results'
 
 export type OutputTail = {
   totalBytes: number
@@ -33,6 +32,7 @@ type JobIdentity = {
   commandHash: string
   cwd: string
   startedAt: string
+  deadlineAt: string
   stdout: OutputTail
   stderr: OutputTail
   outputCaptureError: string | null
@@ -282,6 +282,7 @@ export const jobMetadata = (job: ShellJob) => {
     commandHash: job.commandHash,
     cwd: job.cwd,
     startedAt: job.startedAt,
+    deadlineAt: job.deadlineAt,
     stdoutBytes: job.stdout.totalBytes,
     stderrBytes: job.stderr.totalBytes,
     stdoutRetentionStartByte: job.stdout.totalBytes - job.stdout.length,
@@ -349,7 +350,7 @@ export const readJobOutput = (job: ShellJob, cursor: OutputCursor, maxBytes: num
   if (cursor.stdoutOffset > job.stdout.totalBytes || cursor.stderrOffset > job.stderr.totalBytes)
     throw new Error('output cursor is beyond produced bytes')
   const metadata = jobMetadata(job)
-  let outputBytes = Math.max(0, Math.floor((maxBytes - REPLY_META_RESERVE_BYTES - 2048) / 2))
+  let outputBytes = Math.max(0, Math.floor((maxBytes - JOB_REPLY_META_BYTES - 2048) / 2))
   for (;;) {
     const stdoutAvailable = Math.max(
       0,
@@ -395,7 +396,7 @@ export const readJobOutput = (job: ShellJob, cursor: OutputCursor, maxBytes: num
       outputEncoding: cursor.outputEncoding,
       maxBytes,
     }
-    const wireBytes = Buffer.byteLength(JSON.stringify(jsonTextResult(result))) + REPLY_META_RESERVE_BYTES
+    const wireBytes = Buffer.byteLength(JSON.stringify(jsonTextResult(result))) + JOB_REPLY_META_BYTES
     if (wireBytes <= maxBytes) {
       for (const [retained, page] of [
         [job.stdout, stdout],
@@ -408,7 +409,11 @@ export const readJobOutput = (job: ShellJob, cursor: OutputCursor, maxBytes: num
       }
       return result
     }
-    if (outputBytes === 0) throw new Error('reply budget is too small for job metadata')
+    if (metadata.commandPreview) {
+      metadata.commandPreview = ''
+      continue
+    }
+    if (outputBytes === 0) throw new Error('reply budget is too small for job metadata; increase maxBytes')
     outputBytes = Math.floor(outputBytes / 2)
   }
 }
@@ -449,7 +454,7 @@ export const listJobMetadata = (jobs: ShellJob[], cursor: string | undefined, li
         : null,
       hasMore,
     }
-    if (Buffer.byteLength(JSON.stringify(jsonTextResult(next))) + REPLY_META_RESERVE_BYTES > STATUS_REPLY_BYTES) {
+    if (Buffer.byteLength(JSON.stringify(jsonTextResult(next))) + JOB_REPLY_META_BYTES > STATUS_REPLY_BYTES) {
       if (page.length === 0) throw new Error('job metadata exceeds status reply budget')
       break
     }

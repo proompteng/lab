@@ -5,6 +5,8 @@ from pathlib import Path
 
 from runner import (
     Study,
+    Storage,
+    retain,
     encode,
     identity,
     instructions,
@@ -17,8 +19,19 @@ from runner import (
 class MemoryStorage:
     def __init__(self):
         self.objects = {}
+        self.reads = 0
+        self.lists = 0
+
+    def inventory(self):
+        self.lists += 1
+        return {
+            k: identity(v)
+            for k, v in self.objects.items()
+            if k.startswith(("reservations/", "receipts/"))
+        }
 
     def read(self, key):
+        self.reads += 1
         return copy.deepcopy(self.objects.get(key))
 
     def create(self, key, value):
@@ -139,6 +152,172 @@ class GepaIntegrationTests(unittest.TestCase):
                 result,
             )
             self.assertEqual(len(native.calls), calls)
+            # A fresh process starts with all receipts but no terminal result.
+            storage.objects.pop("result.json")
+            with tempfile.TemporaryDirectory() as fresh:
+                self.assertEqual(
+                    run_study(
+                        fixture(),
+                        fresh,
+                        storage,
+                        "/checkout",
+                        "/dependencies",
+                        native,
+                        lambda: 1031.12,
+                    ),
+                    result,
+                )
+            self.assertEqual(len(native.calls), calls)
+
+    def test_editor_restarts_with_the_original_window_and_no_new_dispatch(self):
+        study, storage, native = fixture(), MemoryStorage(), NativeBoundary()
+        candidate = {"current_candidate": encode(study["baseline"]).decode()}
+        args = candidate, {"development": [{"net": "-5"}]}, ["current_candidate"]
+        with tempfile.TemporaryDirectory() as directory:
+
+            def resume(now):
+                return Study(
+                    study,
+                    directory,
+                    storage,
+                    "/checkout",
+                    "/dependencies",
+                    native,
+                    lambda: now,
+                )
+
+            result = resume(1000.3859).propose(*args)
+            original = copy.deepcopy(storage.objects)
+            self.assertEqual(resume(1023.18).propose(*args), result)
+            self.assertEqual(resume(1200).propose(*args), result)
+            self.assertEqual(storage.objects, original)
+            slot = storage.objects["reservations/0.json"]
+            slot["request"]["promptTemplate"] += "changed"
+            slot["requestHash"] = identity(slot["request"])
+            with self.assertRaisesRegex(ValueError, "changed input"):
+                resume(1004).propose(*args)
+            self.assertEqual(len(native.calls), 1)
+
+    def test_reservations_check_new_work_by_other_owners_with_bounded_reads(self):
+        study, storage, native = fixture(), MemoryStorage(), NativeBoundary()
+        with tempfile.TemporaryDirectory() as directory:
+
+            def owner():
+                return Study(
+                    study,
+                    directory,
+                    storage,
+                    "/checkout",
+                    "/dependencies",
+                    native,
+                    lambda: 1000,
+                )
+
+            first, second = owner(), owner()
+            args = encode(study["baseline"]).decode(), study["development"][0]
+            first.evaluate(*args)
+            result = second.evaluate(*args, replicate="repeat")
+            self.assertEqual(first.evaluate(*args, replicate="repeat"), result)
+            before = storage.reads
+            for _ in range(8):
+                self.assertEqual(first.evaluate(*args, replicate="repeat"), result)
+            self.assertLessEqual(storage.reads - before, 8)
+            self.assertLessEqual(storage.reads, 26)
+            self.assertEqual(storage.lists, 11)
+            del storage.objects["receipts/1.json"]
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                first.evaluate(*args, replicate="unrelated")
+            self.assertEqual(len(native.calls), 2)
+
+    def test_sparse_modified_or_inconsistent_evidence_cannot_free_capacity(self):
+        study, storage, native = fixture(), MemoryStorage(), NativeBoundary()
+        with tempfile.TemporaryDirectory() as directory:
+
+            def owner():
+                return Study(
+                    study,
+                    directory,
+                    storage,
+                    "/checkout",
+                    "/dependencies",
+                    native,
+                    lambda: 1000,
+                )
+
+            adapter = owner()
+            args = encode(study["baseline"]).decode(), study["development"][0]
+            adapter.evaluate(*args)
+            adapter.evaluate(*args)
+            original = copy.deepcopy(storage.objects)
+            storage.objects["receipts/0.json"]["score"] = 10
+            with self.assertRaises(ValueError):
+                adapter.evaluate(*args)
+            storage.objects = copy.deepcopy(original)
+            storage.objects["reservations/0.json"]["requestBudget"] = 0
+            with self.assertRaises(ValueError):
+                owner().evaluate(*args, replicate="unrelated")
+            storage.objects = copy.deepcopy(original)
+            storage.objects["reservations/0.json"]["request"]["replicate"] = "bad"
+            with self.assertRaises(ValueError):
+                owner().evaluate(*args)
+            storage.objects = copy.deepcopy(original)
+            for k in ("reservations", "receipts"):
+                storage.objects[f"{k}/1.json"] = storage.objects.pop(f"{k}/0.json")
+            with self.assertRaises(ValueError):
+                owner().evaluate(*args, replicate="unrelated")
+            self.assertEqual(len(native.calls), 1)
+
+    def test_an_acknowledged_reservation_cannot_disappear_before_refresh(self):
+        study, storage, native = fixture(), MemoryStorage(), NativeBoundary()
+        with tempfile.TemporaryDirectory() as directory:
+            adapter = Study(
+                study,
+                directory,
+                storage,
+                "/checkout",
+                "/dependencies",
+                native,
+                lambda: 1000,
+            )
+            args = encode(study["baseline"]).decode(), study["development"][0]
+            adapter.evaluate(*args)
+            del (
+                storage.objects["receipts/0.json"],
+                storage.objects["reservations/0.json"],
+            )
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                adapter.evaluate(*args)
+            self.assertEqual(len(native.calls), 1)
+
+    def test_scoped_inventory_refuses_truncation(self):
+        from unittest.mock import Mock
+
+        store = Storage.__new__(Storage)
+        store.prefix, store.bucket, store.client = "isolated/", "fixture", Mock()
+        page = {
+            "IsTruncated": False,
+            "Contents": [
+                {"Key": "isolated/registration.json", "ETag": "a"},
+                {"Key": "isolated/receipts/0.json", "ETag": "b"},
+            ],
+        }
+        store.client.list_objects_v2.return_value = page
+        self.assertEqual(store.inventory(), {"receipts/0.json": "b"})
+        params = store.client.list_objects_v2.call_args.kwargs
+        self.assertEqual(params["Bucket"], store.bucket)
+        self.assertTrue(params["Prefix"].startswith(store.prefix))
+        self.assertLessEqual(params["MaxKeys"], 260)
+        page["IsTruncated"] = True
+        with self.assertRaises(ValueError):
+            store.inventory()
+
+    def test_retention_verifies_new_writes(self):
+        class CorruptWrite(MemoryStorage):
+            def create(self, key, value):
+                return super().create(key, {"value": True})
+
+        with self.assertRaises(ValueError):
+            retain(CorruptWrite(), "fixture", {"value": 1})
 
     def test_native_reservations_bound_search_test_repeat_and_failed_attempts(self):
         study = fixture()

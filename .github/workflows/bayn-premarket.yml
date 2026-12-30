@@ -1,0 +1,222 @@
+name: BAYN premarket
+run-name: BAYN premarket (${{ inputs.mode || 'preopen' }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Preopen requires the scheduled evidence and 09:25 New York finish. Diagnostic only investigates.
+        type: choice
+        options:
+          - preopen
+          - diagnostic
+        default: preopen
+        required: true
+
+concurrency:
+  group: bayn-premarket-${{ inputs.mode || 'preopen' }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  BAYN_PREMARKET_MODE: ${{ inputs.mode }}
+
+jobs:
+  preflight:
+    if: github.ref == 'refs/heads/main'
+    runs-on: arc-amd64
+    timeout-minutes: 23
+    outputs:
+      revision: ${{ steps.verify.outputs.revision }}
+      session: ${{ steps.verify.outputs.session }}
+      execution_readiness: ${{ steps.verify.outputs.execution_readiness }}
+      provider_transport: ${{ steps.verify.outputs.provider_transport }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: services/bayn/scripts
+      - name: Verify the promoted images, market data, session and broker
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          status=0
+          bun services/bayn/scripts/bayn-readiness.mjs \
+            | tee "$RUNNER_TEMP/status.json" | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+          jq -ser --arg mode "$BAYN_PREMARKET_MODE" --argjson code "$status" '
+            def trusted:
+              .executionReadiness == "PASS" and
+              ((.revision // "") | test("^[a-f0-9]{40}$")) and
+              ((.session // "") | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$"));
+            def outputs:
+              "revision=\(.revision)\nsession=\(.session)\nexecution_readiness=\(.executionReadiness)\nprovider_transport=\(.providerTransport.status)";
+            (if length == 1 then .[0] else {} end) |
+            if $code == 0 and trusted and .status == "READY" and .providerTransport.status == "PASS"
+              and (($mode == "preopen" and .providerTransport.scheduled == true)
+                or ($mode == "diagnostic" and .providerTransport.scheduled == false)) then outputs
+            elif trusted and $mode == "diagnostic" and .status == "UNVERIFIED"
+              and .providerTransport.status == "UNVERIFIED" and .providerTransport.scheduled == false then
+              outputs, "failed=true"
+            elif $code == 0 and $mode == "preopen" and .status == "CLOSED"
+              and ((.nextSession // "") | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")) then "closed=true"
+            else "failed=true" end
+          ' "$RUNNER_TEMP/status.json" >> "$GITHUB_OUTPUT"
+      - name: Fail when readiness or provider transport is unverified
+        if: steps.verify.outputs.failed == 'true'
+        run: exit 1
+
+  replay-session:
+    needs: preflight
+    if: >-
+      (success() && needs.preflight.outputs.revision != '' && needs.preflight.outputs.session != '' &&
+        needs.preflight.outputs.execution_readiness == 'PASS' && needs.preflight.outputs.provider_transport == 'PASS') ||
+      (failure() && github.event_name == 'workflow_dispatch' && inputs.mode == 'diagnostic' &&
+        needs.preflight.result == 'failure' &&
+        needs.preflight.outputs.revision != '' &&
+        needs.preflight.outputs.session != '' &&
+        needs.preflight.outputs.execution_readiness == 'PASS' &&
+        needs.preflight.outputs.provider_transport == 'UNVERIFIED')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        group:
+          - late
+          - short
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.preflight.outputs.revision }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24.11.1
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+          cache-dependency-path: |
+            services/dorvud/**/*.gradle.kts
+            services/dorvud/gradle/**
+            services/bayn/scripts/replay-market-feed.sh
+      - run: bun install --frozen-lockfile --ignore-scripts --filter @proompteng/bayn
+      - name: Replay deployed BAYN session group with an isolated broker
+        env:
+          GROUP: ${{ matrix.group }}
+          EXPECTED_REVISION: ${{ needs.preflight.outputs.revision }}
+        run: |
+          set -euo pipefail
+          actual_revision=$(git rev-parse HEAD)
+          if [[ "$actual_revision" != "$EXPECTED_REVISION" ]]; then
+            echo "Checked-out revision $actual_revision does not match verified preflight revision $EXPECTED_REVISION" >&2
+            exit 1
+          fi
+          case "$GROUP" in
+            late) expected_scenarios='["late"]' ;;
+            short) expected_scenarios='["first","missing","open","veto"]' ;;
+            *) echo "Unexpected session group: $GROUP" >&2; exit 1 ;;
+          esac
+          bash services/bayn/scripts/test-market-data-replay.sh --session "$GROUP" | tee "$RUNNER_TEMP/replay.log"
+          { grep -E '^\{"scenario"|^Replay fill' "$RUNNER_TEMP/replay.log" || true; } >> "$GITHUB_STEP_SUMMARY"
+          actual_scenarios=$(
+            { grep -E '^\{"scenario"' "$RUNNER_TEMP/replay.log" || true; } \
+              | jq -sc 'map(.scenario) | sort'
+          )
+          if [[ "$actual_scenarios" != "$expected_scenarios" ]]; then
+            echo "Session group $GROUP scenarios mismatch: expected $expected_scenarios got $actual_scenarios" >&2
+            exit 1
+          fi
+
+  replay:
+    needs: [preflight, replay-session]
+    if: >-
+      success() &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.mode == 'preopen' &&
+      needs.preflight.result == 'success' &&
+      needs.replay-session.result == 'success' &&
+      needs.preflight.outputs.revision != '' &&
+      needs.preflight.outputs.session != '' &&
+      needs.preflight.outputs.execution_readiness == 'PASS' &&
+      needs.preflight.outputs.provider_transport == 'PASS'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.preflight.outputs.revision }}
+          persist-credentials: false
+          sparse-checkout: services/bayn/scripts
+      - name: Verify full premarket replay completion and deadline
+        env:
+          SESSION: ${{ needs.preflight.outputs.session }}
+          EXPECTED_REVISION: ${{ needs.preflight.outputs.revision }}
+          PROVIDER_TRANSPORT: ${{ needs.preflight.outputs.provider_transport }}
+        run: |
+          set -euo pipefail
+          actual_revision=$(git rev-parse HEAD)
+          if [[ "$actual_revision" != "$EXPECTED_REVISION" ]]; then
+            echo "Checked-out revision $actual_revision does not match verified preflight revision $EXPECTED_REVISION" >&2
+            exit 1
+          fi
+          if [[ "$BAYN_PREMARKET_MODE" != preopen ]]; then
+            echo "Unexpected premarket mode for strict replay gate: $BAYN_PREMARKET_MODE" >&2
+            exit 1
+          fi
+          if [[ "$PROVIDER_TRANSPORT" != PASS ]]; then
+            echo "Provider transport must be PASS for strict preopen replay, got $PROVIDER_TRANSPORT" >&2
+            exit 1
+          fi
+          deadline=$(TZ=America/New_York date -d "$SESSION 09:25" +%s)
+          completed=$(date +%s)
+          if (( completed >= deadline )); then
+            echo '{"strategyEvidence":"MISSED_PREOPEN_DEADLINE"}' | tee -a "$GITHUB_STEP_SUMMARY" >&2
+            exit 1
+          fi
+          echo '{"strategyEvidence":"SIMULATED_REPLAY_PASS"}' >> "$GITHUB_STEP_SUMMARY"
+
+  diagnostic-replay:
+    needs: [preflight, replay-session]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.mode == 'diagnostic' &&
+      needs.replay-session.result == 'success' &&
+      needs.preflight.outputs.revision != '' &&
+      needs.preflight.outputs.session != '' &&
+      needs.preflight.outputs.execution_readiness == 'PASS' &&
+      ((success() && needs.preflight.result == 'success' && needs.preflight.outputs.provider_transport == 'PASS') ||
+      (failure() && needs.preflight.result == 'failure' && needs.preflight.outputs.provider_transport == 'UNVERIFIED'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.preflight.outputs.revision }}
+          persist-credentials: false
+          sparse-checkout: services/bayn/scripts
+      - name: Record diagnostic replay completion
+        env:
+          EXPECTED_REVISION: ${{ needs.preflight.outputs.revision }}
+          PROVIDER_TRANSPORT: ${{ needs.preflight.outputs.provider_transport }}
+        run: |
+          set -euo pipefail
+          actual_revision=$(git rev-parse HEAD)
+          if [[ "$actual_revision" != "$EXPECTED_REVISION" ]]; then
+            echo "Checked-out revision $actual_revision does not match verified preflight revision $EXPECTED_REVISION" >&2
+            exit 1
+          fi
+          if [[ "$PROVIDER_TRANSPORT" != PASS ]]; then
+            echo '{"providerTransport":"UNVERIFIED"}' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo '{"strategyEvidence":"DIAGNOSTIC_REPLAY_PASS"}' >> "$GITHUB_STEP_SUMMARY"

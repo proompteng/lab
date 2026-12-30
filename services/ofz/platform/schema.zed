@@ -15,6 +15,20 @@ definition platform_delegation {
     permission use = subject
 }
 
+definition agents_provider {
+    relation user: human | workload
+    relation delegator: human
+    relation interactive_user: human
+    relation administrator: human
+    relation user_workspace: platform_workspace
+    relation delegator_workspace: platform_workspace
+
+    permission use = user + user_workspace->human_member
+    permission delegate = delegator + delegator_workspace->human_member
+    permission interactive = interactive_user
+    permission administer = administrator
+}
+
 definition agents_target {
     relation reader: human | workload
     relation log_reader: human | workload

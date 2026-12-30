@@ -20,13 +20,11 @@ const agent: TengriAgent = {
   uid: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
   runtimeEpoch: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
   policyVersion: '1',
-  power: { idleTimeoutMinutes: 60 },
   nodeName: 'ryzen',
   message: '',
   createdAt: '2026-08-26T00:00:00Z',
   readyAt: '2026-08-26T00:01:00Z',
   lastActivityAt: '2026-08-26T00:01:00Z',
-  idleDeadline: '2026-08-26T01:01:00Z',
   conditions: [],
 }
 
@@ -58,7 +56,7 @@ describe('Tengri desktop lifecycle gate', () => {
   test('maps every control-plane phase to a truthful lifecycle state', () => {
     const expected: Array<[AgentPhase, ReturnType<typeof resolveDesktopGate>['kind']]> = [
       ['ready', 'ready'],
-      ['sleeping', 'sleeping'],
+      ['stopped', 'opening'],
       ['failed', 'failed'],
       ['unknown', 'unknown'],
       ['pending', 'transitioning'],
@@ -70,10 +68,10 @@ describe('Tengri desktop lifecycle gate', () => {
     }
   })
 
-  test('distinguishes a temporary authorization pause from an intentional sleep', () => {
+  test('never starts a workspace paused by an access check', () => {
     const paused: TengriAgent = {
       ...agent,
-      phase: 'sleeping',
+      phase: 'stopped',
       conditions: [
         {
           type: 'Ready',
@@ -86,8 +84,8 @@ describe('Tengri desktop lifecycle gate', () => {
     }
     const gate = resolveDesktopGate({ ...snapshot, agents: [paused] }, '')
     expect(gate).toEqual({ kind: 'paused', agent: paused })
-    expect(desktopRefreshDelay(gate, Date.now())).toBe(2_000)
-    expect(resolveDesktopGate({ ...snapshot, agents: [{ ...paused, conditions: [] }] }, '').kind).toBe('sleeping')
+    expect(desktopRefreshDelay(gate)).toBe(2_000)
+    expect(resolveDesktopGate({ ...snapshot, agents: [{ ...paused, conditions: [] }] }, '').kind).toBe('opening')
   })
 
   test('normalizes valid agent names and rejects empty or oversized names', () => {
@@ -103,23 +101,23 @@ describe('Tengri desktop lifecycle gate', () => {
     expect(shouldRenderTengriDesktop(true, true)).toBe(true)
   })
 
-  test('polls transitions quickly and stable agents through controller deadlines', () => {
-    const now = Date.parse('2026-08-26T00:00:00Z')
-    expect(desktopRefreshDelay({ kind: 'transitioning', agent }, now)).toBe(2_000)
-    expect(desktopRefreshDelay({ kind: 'failed', agent: { ...agent, phase: 'failed' } }, now)).toBe(30_000)
-    expect(desktopRefreshDelay({ kind: 'ready', agent }, now)).toBe(30_000)
-    expect(desktopRefreshDelay({ kind: 'ready', agent: { ...agent, idleDeadline: '2026-08-26T00:00:01Z' } }, now)).toBe(
-      1_250,
-    )
-    expect(desktopRefreshDelay({ kind: 'ready', agent: { ...agent, idleDeadline: '' } }, now)).toBe(30_000)
-    expect(desktopRefreshDelay({ kind: 'sleeping', agent: agent }, now)).toBe(30_000)
-    expect(desktopRefreshDelay({ kind: 'create' }, now)).toBeNull()
+  test('polls transitions quickly without scheduling a refresh from a retired idle deadline', () => {
+    const oldAgent = {
+      ...agent,
+      idleDeadline: new Date(Date.now() + 1_000).toISOString(),
+      power: { idleTimeoutMinutes: 1 },
+    }
+    expect(desktopRefreshDelay({ kind: 'transitioning', agent })).toBe(2_000)
+    expect(desktopRefreshDelay({ kind: 'failed', agent: { ...agent, phase: 'failed' } })).toBe(30_000)
+    expect(desktopRefreshDelay({ kind: 'ready', agent: oldAgent })).toBe(30_000)
+    expect(desktopRefreshDelay({ kind: 'opening', agent })).toBe(30_000)
+    expect(desktopRefreshDelay({ kind: 'create' })).toBeNull()
   })
 
   test('applies an authorized ready agent immediately only when identity and policy version match', () => {
-    const sleepingSnapshot: TengriDesktopSnapshot = {
+    const stoppedSnapshot: TengriDesktopSnapshot = {
       ...snapshot,
-      agents: [{ ...agent, phase: 'sleeping', policyVersion: '5' }],
+      agents: [{ ...agent, phase: 'stopped', policyVersion: '5' }],
     }
     const resumed: TengriAgent = {
       ...agent,
@@ -134,63 +132,59 @@ describe('Tengri desktop lifecycle gate', () => {
       minPolicyVersion: '5',
     }
 
-    const applied = applyAuthorizedReadyAgent(sleepingSnapshot, resumed, expected)
+    const applied = applyAuthorizedReadyAgent(stoppedSnapshot, resumed, expected)
     expect(applied?.agents).toEqual([resumed])
     expect(resolveDesktopGate(applied, '')).toEqual({ kind: 'ready', agent: resumed })
 
-    // Rejects switched account, missing principal, newer snapshot observation (e.g. sleep/recreate from another tab), mismatched UID, regressed policy version, non-ready phase, Unknown Ready condition, and unauthenticated state.
+    // Rejects switched account, missing principal, newer snapshot observation (e.g. stop/recreate from another tab), mismatched UID, regressed policy version, non-ready phase, Unknown Ready condition, and unauthenticated state.
     expect(
       applyAuthorizedReadyAgent(
-        { ...sleepingSnapshot, user: { ...snapshot.user!, id: 'other-user' } },
+        { ...stoppedSnapshot, user: { ...snapshot.user!, id: 'other-user' } },
         resumed,
         expected,
       ),
     ).toBeNull()
     expect(
       applyAuthorizedReadyAgent(
-        { ...sleepingSnapshot, agents: [{ ...agent, phase: 'sleeping', policyVersion: '7' }] },
+        { ...stoppedSnapshot, agents: [{ ...agent, phase: 'stopped', policyVersion: '7' }] },
         resumed,
         expected,
       ),
     ).toBeNull()
     expect(
       applyAuthorizedReadyAgent(
-        { ...sleepingSnapshot, agents: [{ ...agent, uid: 'recreated-uid', policyVersion: '1' }] },
+        { ...stoppedSnapshot, agents: [{ ...agent, uid: 'recreated-uid', policyVersion: '1' }] },
         resumed,
         expected,
       ),
     ).toBeNull()
     expect(
       applyAuthorizedReadyAgent(
-        { ...sleepingSnapshot, agents: [{ ...agent, phase: 'terminating', policyVersion: '6' }] },
+        { ...stoppedSnapshot, agents: [{ ...agent, phase: 'terminating', policyVersion: '6' }] },
         resumed,
         expected,
       ),
     ).toBeNull()
     expect(
-      applyAuthorizedReadyAgent(
-        { ...sleepingSnapshot, agents: [{ ...resumed, phase: 'sleeping' }] },
-        resumed,
-        expected,
-      ),
+      applyAuthorizedReadyAgent({ ...stoppedSnapshot, agents: [{ ...resumed, phase: 'stopped' }] }, resumed, expected),
     ).toBeNull()
     expect(
-      applyAuthorizedReadyAgent({ ...sleepingSnapshot, agents: [{ ...resumed, phase: 'booting' }] }, resumed, expected)
+      applyAuthorizedReadyAgent({ ...stoppedSnapshot, agents: [{ ...resumed, phase: 'booting' }] }, resumed, expected)
         ?.agents,
     ).toEqual([resumed])
     expect(
-      applyAuthorizedReadyAgent({ ...sleepingSnapshot, agents: [] }, resumed, { principalId: snapshot.user!.id }),
+      applyAuthorizedReadyAgent({ ...stoppedSnapshot, agents: [] }, resumed, { principalId: snapshot.user!.id }),
     ).toEqual({
-      ...sleepingSnapshot,
+      ...stoppedSnapshot,
       agents: [resumed],
     })
-    expect(applyAuthorizedReadyAgent(sleepingSnapshot, resumed, { ...expected, principalId: undefined })).toBeNull()
-    expect(applyAuthorizedReadyAgent(sleepingSnapshot, { ...resumed, uid: 'other-uid' }, expected)).toBeNull()
-    expect(applyAuthorizedReadyAgent(sleepingSnapshot, { ...resumed, policyVersion: '4' }, expected)).toBeNull()
-    expect(applyAuthorizedReadyAgent(sleepingSnapshot, { ...resumed, phase: 'sleeping' }, expected)).toBeNull()
+    expect(applyAuthorizedReadyAgent(stoppedSnapshot, resumed, { ...expected, principalId: undefined })).toBeNull()
+    expect(applyAuthorizedReadyAgent(stoppedSnapshot, { ...resumed, uid: 'other-uid' }, expected)).toBeNull()
+    expect(applyAuthorizedReadyAgent(stoppedSnapshot, { ...resumed, policyVersion: '4' }, expected)).toBeNull()
+    expect(applyAuthorizedReadyAgent(stoppedSnapshot, { ...resumed, phase: 'stopped' }, expected)).toBeNull()
     expect(
       applyAuthorizedReadyAgent(
-        sleepingSnapshot,
+        stoppedSnapshot,
         {
           ...resumed,
           conditions: [
@@ -207,7 +201,7 @@ describe('Tengri desktop lifecycle gate', () => {
       ),
     ).toBeNull()
     expect(
-      applyAuthorizedReadyAgent({ ...sleepingSnapshot, authenticated: false, user: null }, resumed, expected),
+      applyAuthorizedReadyAgent({ ...stoppedSnapshot, authenticated: false, user: null }, resumed, expected),
     ).toBeNull()
   })
 })

@@ -43,6 +43,7 @@ const sources = {
   autoscalingrunnersets: { api: '/apis/actions.github.com/v1alpha1' },
   ephemeralrunners: { api: '/apis/actions.github.com/v1alpha1' },
   ephemeralrunnersets: { api: '/apis/actions.github.com/v1alpha1' },
+  warehouses: { api: '/apis/kargo.akuity.io/v1alpha1' },
   stages: { api: '/apis/kargo.akuity.io/v1alpha1' },
   freights: { api: '/apis/kargo.akuity.io/v1alpha1' },
   promotions: { api: '/apis/kargo.akuity.io/v1alpha1' },
@@ -229,6 +230,21 @@ const staticPodConfigHash = (metadata: Record<string, unknown> | null, spec: Rec
   return ownsMirror ? hash : undefined
 }
 
+const boundedMessage = (value: unknown, maxLength = 1024) => {
+  const text = asString(value)?.trim()
+  if (!text) return undefined
+  return text.length > maxLength ? `${text.slice(0, maxLength - 3)}...` : text
+}
+
+const diagnosticConditions = (status: Record<string, unknown>) =>
+  list(status.conditions).map((condition) => {
+    const message = boundedMessage(readNested(condition, ['message']))
+    return {
+      ...fields(condition, ['type', 'status', 'reason', 'lastTransitionTime', 'observedGeneration']),
+      ...(message ? { message } : {}),
+    }
+  })
+
 const summarize = (source: Resource, value: unknown) => {
   const resource = z.record(z.string(), z.unknown()).parse(value)
   const meta = asRecord(resource.metadata)
@@ -388,15 +404,24 @@ const summarize = (source: Resource, value: unknown) => {
           })),
         },
       }
-    case 'applications':
+    case 'applications': {
+      const operationMessage = boundedMessage(readNested(status, ['operationState', 'message']))
+      const healthMessage = boundedMessage(readNested(status, ['health', 'message']))
       return {
         ...summary,
+        conditions: diagnosticConditions(status),
         target: fields(spec.destination, ['namespace']),
         source: fields(spec.source, ['path', 'targetRevision', 'chart']),
         sync: fields(status.sync, ['status', 'revision']),
         applied: fields(readNested(status, ['operationState', 'syncResult']), ['revision']),
-        operation: fields(status.operationState, ['phase', 'finishedAt']),
-        health: fields(status.health, ['status']),
+        operation: {
+          ...fields(status.operationState, ['phase', 'finishedAt']),
+          ...(operationMessage ? { message: operationMessage } : {}),
+        },
+        health: {
+          ...fields(status.health, ['status']),
+          ...(healthMessage ? { message: healthMessage } : {}),
+        },
         resources: list(status.resources)
           .filter((resource) => {
             const entry = asRecord(resource)
@@ -406,20 +431,58 @@ const summarize = (source: Resource, value: unknown) => {
           })
           .map((resource) => fields(resource, ['kind', 'namespace', 'name', 'status'])),
       }
-    case 'stages':
+    }
+    case 'warehouses': {
+      const message = boundedMessage(status.message)
+      const discovered = asRecord(status.discoveredArtifacts)
       return {
         ...summary,
-        freight: fields(status, ['freightSummary']),
-        promotion: fields(status.lastPromotion, ['name', 'finishedAt']),
+        conditions: diagnosticConditions(status),
+        ...(message ? { message } : {}),
+        warehouse: {
+          ...fields(status, ['lastHandledRefresh']),
+          ...(discovered
+            ? {
+                discovered_at: asString(discovered.discoveredAt),
+                git_commits: list(discovered.git).length,
+                images: list(discovered.images).length,
+                charts: list(discovered.charts).length,
+              }
+            : {}),
+        },
       }
+    }
+    case 'stages': {
+      const message = boundedMessage(status.message)
+      const promotionPhase = asString(readNested(status, ['lastPromotion', 'status', 'phase']))
+      const promotionMessage = boundedMessage(readNested(status, ['lastPromotion', 'status', 'message']))
+      return {
+        ...summary,
+        conditions: diagnosticConditions(status),
+        ...(message ? { message } : {}),
+        freight: fields(status, ['freightSummary']),
+        promotion: {
+          ...fields(status.lastPromotion, ['name', 'finishedAt']),
+          ...(promotionPhase ? { phase: promotionPhase } : {}),
+          ...(promotionMessage ? { message: promotionMessage } : {}),
+        },
+      }
+    }
     case 'freights':
       return {
         ...summary,
         images: list(resource.images).map(releaseImage),
         commits: list(resource.commits).map((commit) => fields(commit, ['id', 'branch'])),
       }
-    case 'promotions':
-      return { ...summary, release: fields(spec, ['stage', 'freight']) }
+    case 'promotions': {
+      const message = boundedMessage(status.message)
+      return {
+        ...summary,
+        conditions: diagnosticConditions(status),
+        ...(message ? { message } : {}),
+        release: fields(spec, ['stage', 'freight']),
+      }
+    }
     case 'postgres_clusters': {
       const archive = readNested(spec, ['backup', 'barmanObjectStore'])
       const recovery = asRecord(readNested(spec, ['bootstrap', 'recovery']))

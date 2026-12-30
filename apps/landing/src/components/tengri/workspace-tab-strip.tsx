@@ -54,14 +54,15 @@ export function WorkspaceTabStrip({
                 focusCurrent()
                 return
               }
-              if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+              if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return
               event.preventDefault()
               const index =
                 event.key === 'Home'
                   ? 0
                   : event.key === 'End'
                     ? tabs.length - 1
-                    : (i + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length
+                    : (i + (event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : -1) + tabs.length) %
+                      tabs.length
               tabs[index].select()
               focusCurrent()
             }}

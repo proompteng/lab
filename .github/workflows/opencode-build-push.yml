@@ -31,6 +31,8 @@ on:
       - nix/images/opencode.nix
       - nix/images/opencode-cli.nix
       - nix/images/antigravity-cli.nix
+      - nix/images/openresearch-cli.nix
+      - nix/images/openresearch.json
       - nix/images/opencode-validation-tools.nix
       - nix/packages/relay.nix
       - nix/images/bayn-runtime-root.nix
@@ -77,7 +79,9 @@ jobs:
     with:
       image_name: opencode
       package_attr: opencode-image
-      tmpfs: true
+      # Skopeo precomputes layer digests in /var/tmp. ARM64 needs the warm
+      # 64 GiB pool to hold the archive and its temporary layers together.
+      tmpfs: false
       amd64_tmpfs_large: true
       tag: sha-${{ github.sha }}
       publish_kargo_tag: true

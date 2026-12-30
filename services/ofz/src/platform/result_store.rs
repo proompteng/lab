@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 use tonic::Status;
 use uuid::Uuid;
 
+pub const EXECUTION_RESULT_KEY_FILE_ENV: &str = "OFZ_EXECUTION_RESULT_KEY_FILE";
+pub const EXECUTION_RESULT_KEY_BYTES: usize = 32;
 pub const MAX_PROTECTED_RESULT_BYTES: usize = 262_144;
 pub const MIN_RESULT_RETENTION_SECS: u64 = 1;
 pub const MAX_RESULT_RETENTION_SECS: u64 = 86_400;
@@ -67,6 +69,16 @@ impl ResultStore {
     }
 
     pub fn new(key: &[u8]) -> Result<Self, Status> {
+        if key.len() != EXECUTION_RESULT_KEY_BYTES {
+            return Err(Status::failed_precondition(
+                "execution result encryption key must contain 32 bytes",
+            ));
+        }
+        if key.iter().all(|byte| *byte == 0) {
+            return Err(Status::failed_precondition(
+                "execution result encryption key must not be all zeros",
+            ));
+        }
         let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| {
             Status::failed_precondition("execution result encryption key must contain 32 bytes")
         })?;
@@ -75,15 +87,60 @@ impl ResultStore {
         })
     }
 
-    pub fn from_environment() -> anyhow::Result<Self> {
-        match std::env::var("OFZ_EXECUTION_RESULT_KEY_FILE") {
+    /// Loads a 32-byte raw AES-256-GCM key from disk, following symlinks so Kubernetes
+    /// projected Secret mounts (`..data/...`) work transparently. Never includes key
+    /// bytes in any error message.
+    pub fn from_path(path: &std::path::Path) -> anyhow::Result<Self> {
+        let raw_path = path.to_string_lossy();
+        if raw_path.trim().is_empty() {
+            anyhow::bail!("execution result encryption key file path must not be empty");
+        }
+        let metadata = std::fs::metadata(path).map_err(|error| {
+            anyhow::anyhow!(
+                "inspect execution result encryption key file {}: {error}",
+                path.display()
+            )
+        })?;
+        if !metadata.is_file() {
+            anyhow::bail!(
+                "execution result encryption key path {} must reference a regular file",
+                path.display()
+            );
+        }
+        let key = std::fs::read(path).map_err(|error| {
+            anyhow::anyhow!(
+                "read execution result encryption key file {}: {error}",
+                path.display()
+            )
+        })?;
+        if key.len() != EXECUTION_RESULT_KEY_BYTES {
+            anyhow::bail!(
+                "execution result encryption key file {} must contain exactly {} raw bytes (got {})",
+                path.display(),
+                EXECUTION_RESULT_KEY_BYTES,
+                key.len()
+            );
+        }
+        Ok(Self::new(&key)?)
+    }
+
+    fn from_env_value(value: Result<String, std::env::VarError>) -> anyhow::Result<Self> {
+        match value {
             Ok(path) => {
-                let key = std::fs::read(path)?;
-                Ok(Self::new(&key)?)
+                if path.trim().is_empty() {
+                    anyhow::bail!(
+                        "{EXECUTION_RESULT_KEY_FILE_ENV} must not be empty when configured"
+                    );
+                }
+                Self::from_path(std::path::Path::new(&path))
             }
             Err(std::env::VarError::NotPresent) => Ok(Self::disabled()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    pub fn from_environment() -> anyhow::Result<Self> {
+        Self::from_env_value(std::env::var(EXECUTION_RESULT_KEY_FILE_ENV))
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -291,5 +348,110 @@ mod tests {
                 .code(),
             tonic::Code::FailedPrecondition
         );
+        assert_eq!(
+            ResultStore::disabled()
+                .open(&binding, &first)
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+    }
+
+    #[test]
+    fn key_loading_validates_format_symlinks_and_failure_injection_modes() {
+        let root = std::env::temp_dir().join(format!("ofz-result-key-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Unset env stays safely disabled; empty/whitespace env fails closed.
+        let unset = ResultStore::from_env_value(Err(std::env::VarError::NotPresent)).unwrap();
+        assert!(!unset.is_enabled());
+        assert!(ResultStore::from_env_value(Ok(String::new())).is_err());
+        assert!(ResultStore::from_env_value(Ok("   \n ".into())).is_err());
+
+        // 2. Missing file and directory path fail closed.
+        assert!(ResultStore::from_path(&root.join("missing.key")).is_err());
+        assert!(ResultStore::from_path(&root).is_err());
+
+        // 3. Invalid lengths (0, 31, 33 / newline-padded, 64-byte hex) and all-zero 32-byte key fail closed.
+        let mut newline_padded = vec![0x42u8; 32];
+        newline_padded.push(b'\n');
+        let hex_encoded = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        for (name, bytes) in [
+            ("empty.key", &[][..]),
+            ("short.key", &[0x42u8; 31][..]),
+            ("newline.key", &newline_padded[..]),
+            ("hex.key", &hex_encoded[..]),
+            ("zeros.key", &[0u8; 32][..]),
+        ] {
+            let file = root.join(name);
+            std::fs::write(&file, bytes).unwrap();
+            let err = ResultStore::from_path(&file).err().unwrap().to_string();
+            assert!(!err.contains("0123456789abcdef"), "must not leak key text");
+        }
+        assert_eq!(
+            ResultStore::new(&[0u8; 32]).err().unwrap().code(),
+            tonic::Code::FailedPrecondition
+        );
+
+        // 4. Kubernetes projected Secret `..data` symlink layout loads cleanly and supports replica parity.
+        let ts_dir = root.join("..2026_12_14_00_00_00.123456");
+        std::fs::create_dir_all(&ts_dir).unwrap();
+        let key_bytes = [0x5au8; 32];
+        std::fs::write(ts_dir.join("result_key"), key_bytes).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&ts_dir, root.join("..data")).unwrap();
+            std::os::unix::fs::symlink(root.join("..data/result_key"), root.join("result_key"))
+                .unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(root.join("result_key"), key_bytes).unwrap();
+        }
+        let symlink_path = root.join("result_key");
+        let replica_a =
+            ResultStore::from_env_value(Ok(symlink_path.to_string_lossy().into_owned())).unwrap();
+        let replica_b = ResultStore::from_path(&symlink_path).unwrap();
+        assert!(replica_a.is_enabled());
+        assert!(replica_b.is_enabled());
+
+        let other_key_path = root.join("other_replica.key");
+        std::fs::write(&other_key_path, [0x6bu8; 32]).unwrap();
+        let mismatched_replica = ResultStore::from_path(&other_key_path).unwrap();
+
+        let operation_id = Uuid::new_v4();
+        let workspace_id = Uuid::new_v4();
+        let body = br#"{"status":"Succeeded","step":"ok"}"#;
+        let request_hash = Sha256::digest(b"req").to_vec();
+        let result_hash = Sha256::digest(body).to_vec();
+        let (_, ref_hash) = ResultStore::generate_reference();
+        let binding = sample_binding(
+            operation_id,
+            workspace_id,
+            &request_hash,
+            &result_hash,
+            &ref_hash,
+            body.len(),
+            1_900_000_000_000,
+        );
+
+        let sealed = replica_a.seal(&binding, body).unwrap();
+        assert_eq!(replica_b.open(&binding, &sealed).unwrap(), body);
+        assert_eq!(
+            mismatched_replica
+                .open(&binding, &sealed)
+                .unwrap_err()
+                .code(),
+            tonic::Code::DataLoss
+        );
+        assert_eq!(
+            ResultStore::disabled()
+                .open(&binding, &sealed)
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

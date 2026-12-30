@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, timeout_at};
 
 use super::{CodexCallResult, GuestClient, GuestError, MAX_GUEST_JSON_BYTES};
+use crate::grpc::proto::CodexImageItem;
 
 #[cfg(test)]
 mod tests;
@@ -61,7 +62,59 @@ impl HistoryBudget {
 }
 
 impl GuestClient {
-    pub async fn read_codex_thread(&self, thread_id: &str) -> Result<HistoryStream, GuestError> {
+    // The native item anchor is exclusive. Find the previous item in this
+    // turn, then read one item forward from it (or from the start of the
+    // turn). Both calls use the existing authorized history reader.
+    async fn image_item(
+        &self,
+        thread_id: &str,
+        image: &CodexImageItem,
+        budget: &mut HistoryBudget,
+    ) -> Result<CodexCallResult, GuestError> {
+        let mut params = json!({
+            "threadId": thread_id, "turnId": image.turn_id, "limit": 1, "sortDirection": "desc",
+            "cursor": {"type": "item", "itemId": image.item_id},
+        });
+        let previous = self
+            .codex_call_with_sequence("thread/items/list", params.clone())
+            .await?;
+        params["cursor"] = match history_page(&previous, budget)? {
+            [] if previous.result.get("nextCursor").is_none_or(Value::is_null) => Value::Null,
+            [entry] if required_id(entry, "turnId")? == image.turn_id => {
+                json!({"type": "item", "itemId": required_id(&entry["item"], "id")?})
+            }
+            _ => return Err(GuestError::InvalidCodexHistory("invalid image anchor")),
+        };
+        drop(previous);
+        params["sortDirection"] = json!("asc");
+        let mut page = self
+            .codex_call_with_sequence("thread/items/list", params)
+            .await?;
+        let Some([entry]) = page
+            .result
+            .get("data")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+        else {
+            return Err(GuestError::InvalidCodexHistory("missing image item"));
+        };
+        if required_id(entry, "turnId")? != image.turn_id
+            || required_id(&entry["item"], "id")? != image.item_id
+            || entry["item"]["type"] != "imageGeneration"
+            || entry["item"]["status"] != "completed"
+        {
+            return Err(GuestError::InvalidCodexHistory("image item mismatch"));
+        }
+        page.result["nextCursor"] = Value::Null;
+        Ok(page)
+    }
+
+    pub async fn read_codex_thread(
+        &self,
+        thread_id: &str,
+        before: &str,
+        image_item: Option<CodexImageItem>,
+    ) -> Result<HistoryStream, GuestError> {
         let deadline = Instant::now() + HISTORY_TIMEOUT;
         let params = json!({
             "threadId": thread_id, "includeTurns": false,
@@ -93,6 +146,9 @@ impl GuestClient {
                 }
                 true
             }
+            Some("legacy") if !before.is_empty() => {
+                return Err(GuestError::InvalidCodexHistory("unexpected legacy cursor"));
+            }
             Some("legacy") => {
                 let mut params = params;
                 params["includeTurns"] = json!(true);
@@ -122,31 +178,42 @@ impl GuestClient {
         };
         let guest = self.clone();
         let thread_id = thread_id.to_owned();
+        let before = (!before.is_empty()).then(|| before.to_owned());
         let source: HistoryStream = Box::pin(try_stream! {
             yield CodexHistoryPage { part: CodexHistoryPart::Thread, snapshot };
             if paginated {
                 let mut item_ids = HashSet::new();
                 let mut referenced_turns = HashSet::new();
-                let mut cursor = None;
-                let mut seen_cursors = HashSet::new();
-                loop {
-                    let snapshot = guest.codex_call_with_sequence("thread/items/list", json!({
-                        "threadId": thread_id, "cursor": cursor, "limit": PAGE_SIZE, "sortDirection": "asc",
-                    })).await?;
-                    for entry in history_page(&snapshot, &mut budget)? {
-                        let turn_id = required_id(entry, "turnId")?;
-                        let item = entry.get("item").filter(|item| item.is_object())
-                            .ok_or(GuestError::InvalidCodexHistory("missing item"))?;
-                        let item_id = required_id(item, "id")?;
-                        if !item_ids.insert(item_id.to_owned()) {
-                            Err(GuestError::InvalidCodexHistory("duplicate item"))?;
-                        }
-                        referenced_turns.insert(turn_id.to_owned());
+                let mut snapshot = if let Some(image) = image_item {
+                    guest.image_item(&thread_id, &image, &mut budget).await?
+                } else {
+                    guest.codex_call_with_sequence("thread/items/list", json!({
+                        "threadId": thread_id, "cursor": before, "limit": PAGE_SIZE, "sortDirection": "desc",
+                    })).await?
+                };
+                for entry in history_page(&snapshot, &mut budget)? {
+                    let turn_id = required_id(entry, "turnId")?;
+                    let item = entry.get("item").filter(|item| item.is_object())
+                        .ok_or(GuestError::InvalidCodexHistory("missing item"))?;
+                    let item_id = required_id(item, "id")?;
+                    if !item_ids.insert(item_id.to_owned()) {
+                        Err(GuestError::InvalidCodexHistory("duplicate item"))?;
                     }
-                    cursor = next_cursor(&snapshot.result, &mut seen_cursors)?;
-                    yield CodexHistoryPage { part: CodexHistoryPart::Items, snapshot };
-                    if cursor.is_none() { break; }
+                    referenced_turns.insert(turn_id.to_owned());
                 }
+                let mut seen_cursors = HashSet::from_iter(before);
+                let older = next_cursor(&snapshot.result, &mut seen_cursors)?;
+                let items = snapshot.result["data"].as_array_mut()
+                    .ok_or(GuestError::InvalidCodexHistory("invalid history page"))?;
+                if items.is_empty() && older.is_some() {
+                    Err(GuestError::InvalidCodexHistory("empty item page with continuation"))?;
+                }
+                items.reverse();
+                // A window is complete even when the conversation has older items.
+                snapshot.result["olderCursor"] = json!(older);
+                snapshot.result["nextCursor"] = Value::Null;
+                yield CodexHistoryPage { part: CodexHistoryPart::Items, snapshot };
+                let mut cursor = None;
                 let mut seen_turns = HashSet::new();
                 seen_cursors.clear();
                 loop {
@@ -220,7 +287,12 @@ fn history_page<'a>(
 fn next_cursor(page: &Value, seen: &mut HashSet<String>) -> Result<Option<String>, GuestError> {
     match page.get("nextCursor") {
         Some(Value::Null) => Ok(None),
-        Some(Value::String(cursor)) if !cursor.is_empty() && seen.insert(cursor.clone()) => {
+        Some(Value::String(cursor))
+            if !cursor.is_empty()
+                && cursor.len() <= 4096
+                && !cursor.chars().any(char::is_control)
+                && seen.insert(cursor.clone()) =>
+        {
             Ok(Some(cursor.clone()))
         }
         _ => Err(GuestError::InvalidCodexHistory(

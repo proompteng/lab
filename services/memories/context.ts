@@ -51,7 +51,10 @@ if (flags.json === true) {
     }
     if (context.code.omitted) console.log(`[${context.code.omitted} code hits omitted for the output budget]`)
   } else console.log(`Code: ${context.code.message}`)
-  if (context.memory.state === 'ready') {
+  if (context.memory.state === 'ready' || context.memory.state === 'degraded') {
+    if (context.memory.state === 'degraded') {
+      console.log(`Memory (degraded): ${context.memory.message}`)
+    }
     for (const note of context.memory.items) {
       console.log(
         `\nMemory ${note.id} · ${note.createdAt} · commit ${note.commit ?? 'unrecorded'}\n${note.summary}\n${note.excerpt}${note.truncated ? `\n[excerpt truncated; read with bun run --cwd services/memories retrieve-memory --id ${note.id}]` : ''}`,
@@ -60,4 +63,5 @@ if (flags.json === true) {
     if (context.memory.omitted) console.log(`[${context.memory.omitted} notes omitted for the output budget]`)
   } else console.log(`Memory: ${context.memory.message}`)
 }
-if (context.code.state !== 'ready' && context.memory.state !== 'ready') process.exitCode = 1
+if (context.code.state !== 'ready' && context.memory.state !== 'ready' && context.memory.state !== 'degraded')
+  process.exitCode = 1

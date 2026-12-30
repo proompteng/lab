@@ -87,7 +87,7 @@ export function CodexQuestionCard({
         return
       }
       if (!runId)
-        throw new Error('This question has no durable run identity. Sleep the workspace before starting new work.')
+        throw new Error('Tengri can’t verify which request this question belongs to. Refresh the chat to try again.')
       const op = await prepareCodexOperation(key, response, '')
       operationId = op.id
       await runTengriAction({ action: 'answer-questions', agentId, runId, operationId: op.id, approvalId, response })
@@ -137,7 +137,7 @@ export function CodexQuestionCard({
                       <Label
                         key={choice.value}
                         htmlFor={`${id}-${key}-${choiceIndex}`}
-                        className="min-h-7 cursor-pointer items-start rounded-md px-1 py-1.5 text-copy-14 hover:bg-white/[0.04]"
+                        className="min-h-7 cursor-default items-start rounded-md px-1 py-1.5 text-copy-14 hover:bg-white/[0.04]"
                       >
                         <RadioGroupItem id={`${id}-${key}-${choiceIndex}`} value={choice.value} className="mt-0.5" />
                         <span className="min-w-0 whitespace-pre-wrap break-words">

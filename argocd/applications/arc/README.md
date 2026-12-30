@@ -3,10 +3,16 @@
 ARC separates architecture-specific runner pods from architecture-neutral control-plane pods.
 
 - The controller and runner scale sets use chart `0.15.1`. Upgrade the controller and its CRDs before promoting a runner chart that needs new CRD fields.
-- The custom image pins Actions runner `2.337.0` in `nix/images/arc-runner.nix`, independently of the ARC chart version.
-  Update its upstream index digest and both platform archive hashes together. Confirm the repository's accepted
-  runner version with `gh api repos/proompteng/lab/actions/runners/downloads`, then verify `Runner.Listener --version`
-  in the delivered runner. Restarting the controller does not update that binary.
+- The runner runtime and the Lab Nix CI toolchain are decoupled so upstream Actions runner upgrades never require a CI
+  rebuild:
+  - `init-scratch` runs the pure Nix toolchain seed image `registry.ide-newton.ts.net/lab/arc-runner` built from
+    `nix/images/arc-runner.nix`, populating tmpfs `/nix` (including `/nix/ci-toolchain/bin` and
+    `/nix/ci-toolchain/ca-bundle.crt`) and `/etc/nix/nix.conf`.
+  - `runner` runs official upstream `ghcr.io/actions/actions-runner@sha256:...` directly and mounts `/nix` and
+    `/etc/nix` from `scratch`.
+  - Kargo (`arc-release/arc-runner`) subscribes to `ghcr.io/actions/actions-runner` semver releases (`^2\.[0-9]+\.[0-9]+$`)
+    and automatically promotes new multi-arch digests to `kargo/arc-runner` without waiting on a repo commit or ARC
+    image build. Confirm the delivered runner version with `Runner.Listener --version`.
 - The architecture-neutral controller and listener pods run on Ryzen's AMD64 capacity; runner pods retain their scale
   set's explicit AMD64 or ARM64 selector.
 - Upgrading from ≤0.9.x requires deleting the legacy `actions.github.com` CRDs and reinstalling the controller/runner charts before letting Argo CD reconcile.
@@ -88,8 +94,9 @@ for ten workers, with aggregate limits of 200 CPUs and 160Gi memory. Altra and T
 networking and application workloads. Ryzen hosts the ARC controller, listeners and CI telemetry, not lab job workers.
 Do not add duplicate ARC scale sets with the same label; Update labels through the documented runner-set change procedure.
 
-Capacity and scratch changes follow the reviewed Git, runner-image, Warehouse/Freight and `arc-runner` Kargo path.
-The Stage updates every init/runner image pair together. Each init must seed the image its runner executes.
+Capacity and scratch changes follow the reviewed Git, toolchain-image, Warehouse/Freight and `arc-runner` Kargo path.
+The Stage updates every `init-scratch` image from `registry.ide-newton.ts.net/lab/arc-runner` and every `runner` image
+from upstream `ghcr.io/actions/actions-runner` by immutable multi-arch digest.
 Publish workflows now use the existing AMD64 label, so delivery does not depend on creating a new queue first.
 Finish accepted jobs normally and let ARC retire old Pods and claims; do not shrink existing PVCs or delete active jobs.
 Older workflow revisions still targeting the retired publication label must finish before retirement or be updated to

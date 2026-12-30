@@ -9,6 +9,7 @@ import {
   isWorkspaceImagePath,
   parseCodexGeneratedImagePath,
   MAX_CODEX_IMAGE_BYTES,
+  type CodexImageItem,
   type TengriCodexImage,
 } from './codex-images'
 
@@ -56,23 +57,25 @@ import { readTengriBffSecret } from './runtime-secrets'
 import { OfzError } from '../platform/ofz'
 import { parseCodexModelPage, type TengriCodexOptions } from './codex-models'
 import { SpiffeSource, parseSpiffeId, verifySpiffePeer } from './spiffe'
-import { tengriPowerSettingsSchema, type TengriPowerSettings } from './schemas'
 import { codexHistoryResponse } from './codex-history-stream'
 import { codexRunSchema, type TengriCodexRun } from './codex-run'
 import { parseCodexThreadPage } from './codex-threads'
-import { readCodexHistory, type CodexHistoryPage } from './codex-history'
+import { readCodexHistory, MAX_HISTORY_PAGES, type CodexHistoryPage } from './codex-history'
+import { workspaceAccessPaused } from './desktop-gate'
 import { generatedImageContent } from './generated-image-content'
-import { TENGRI_UNARY_TIMEOUT_MS } from './limits'
+import { CODEX_LOGIN_READ_TIMEOUT_MS, TENGRI_UNARY_TIMEOUT_MS } from './limits'
+import { readWorkspaceVersions } from './workspace-versions'
 
 const LIFECYCLE_GRPC_DEADLINE_MS = 310_000
 const MAX_GRPC_MESSAGE_BYTES = 16 * 1024 * 1024
 const PROTO_RELATIVE_PATH = 'proompteng/runtime/v1/microvm.proto'
 const NO_PRESERVED_SCALAR_DEFAULTS = new Set<string>()
 const WATCH_FILES_PRESERVED_SCALAR_DEFAULTS = new Set(['afterSequence'])
-const POWER_SETTINGS_PRESERVED_SCALAR_DEFAULTS = new Set(['idleTimeoutMinutes'])
+const CODEX_PRESERVED_SCALAR_DEFAULTS = new Set(['fastMode'])
 
 type RawRecord = Record<string, unknown>
 type RawAgent = RawRecord & {
+  versions?: RawRecord | null
   id?: string
   uid?: string
   runtimeEpoch?: string
@@ -83,13 +86,11 @@ type RawAgent = RawRecord & {
   cpuMillis?: number
   memoryMib?: number
   workspaceGib?: number
-  idleTimeoutMinutes?: number
   nodeName?: string
   message?: string
   createdAt?: string
   readyAt?: string
   lastActivityAt?: string
-  idleDeadline?: string
   conditions?: RawRecord[]
 }
 
@@ -191,7 +192,7 @@ export async function createAgent(
       signal,
     ),
   )
-  return setRuntime(identity, agent.id, agent.uid, intent, true, signal, deadline)
+  return setRuntime(identity, agent.id, agent.uid, intent, signal, deadline)
 }
 
 export async function connectorAgent(
@@ -217,38 +218,40 @@ export async function getAgent(
   return normalizeAgent(await unary<RawAgent>('getAgent', { id }, identity, deadlineMs, signal))
 }
 
-export async function sleepAgent(
-  identity: PlatformIdentity,
-  id: string,
-  workspaceUid: string,
-  operationId: string,
-  signal?: AbortSignal,
-) {
-  return setRuntime(
-    identity,
-    id,
-    workspaceUid,
-    { operationId, action: 'sleep', agentId: id, workspaceUid },
-    false,
-    signal,
-  )
+export async function getWorkspaceVersions(identity: PlatformIdentity, id: string, uid: string, signal: AbortSignal) {
+  const agent = await unary<RawAgent>('getAgent', { id }, identity, 5000, signal)
+  if (agent.id !== id || agent.uid !== uid) throw new TengriUnavailableError('The workspace has changed.', 409)
+  return readWorkspaceVersions(process.env.APP_SOURCE_REVISION, agent.versions, agent.runtimeEpoch)
 }
 
-export async function resumeAgent(
+export async function startAgent(
   identity: PlatformIdentity,
   id: string,
   workspaceUid: string,
   operationId: string,
   signal?: AbortSignal,
 ) {
-  return setRuntime(
-    identity,
-    id,
-    workspaceUid,
-    { operationId, action: 'resume', agentId: id, workspaceUid },
-    true,
-    signal,
-  )
+  try {
+    return await setRuntime(
+      identity,
+      id,
+      workspaceUid,
+      { operationId, action: 'start', agentId: id, workspaceUid },
+      signal,
+    )
+  } catch (error) {
+    if (
+      error instanceof OfzError &&
+      error.status === 422 &&
+      error.cause instanceof Error &&
+      'metadata' in error.cause &&
+      error.cause.metadata instanceof grpc.Metadata &&
+      error.cause.metadata.get('x-ofz-workspace-state')[0] === 'deleting'
+    ) {
+      throw new TengriUnavailableError('Deletion pending', 409, 'workspace_deletion_pending')
+    }
+    throw error
+  }
 }
 
 async function setRuntime(
@@ -256,12 +259,14 @@ async function setRuntime(
   id: string,
   workspaceUid: string,
   intent: LifecycleIntent,
-  running: boolean,
   signal?: AbortSignal,
   deadline = Date.now() + LIFECYCLE_GRPC_DEADLINE_MS,
 ) {
   if (signal?.aborted) throw abortedRequestError()
-  const phase = running ? 'resume' : 'sleep'
+  const running = intent.action !== 'delete'
+  // Creation keeps its durable phase. An old stop receipt cannot prove the
+  // controller is fenced against a different browser reopening this workspace.
+  const phase = running ? 'resume' : 'stop-for-removal'
   let receipt = await recoverLifecycleCommand(identity, intent, phase, workspaceUid)
   if (!receipt) {
     if (signal?.aborted) throw abortedRequestError()
@@ -275,6 +280,16 @@ async function setRuntime(
     const agent = await getAgent(identity, id, signal, Math.min(TENGRI_UNARY_TIMEOUT_MS, remaining))
     if (agent.uid !== workspaceUid)
       throw new TengriUnavailableError('The workspace was replaced. Refresh before continuing.', 409)
+    if (intent.action === 'start') {
+      if (agent.phase === 'ready') return agent
+      if (agent.phase !== 'stopped' || workspaceAccessPaused(agent)) {
+        throw new TengriUnavailableError(
+          'The workspace changed while opening. Refresh to check its status.',
+          409,
+          'lifecycle_superseded',
+        )
+      }
+    }
     const epoch = running
       ? agent.phase === 'ready' && agent.runtimeEpoch
         ? agent.runtimeEpoch
@@ -286,7 +301,7 @@ async function setRuntime(
       phase,
       {
         case: 'setWorkspaceRuntime',
-        value: { workspaceUid, running, runtimeEpoch: epoch },
+        value: { workspaceUid, running, runtimeEpoch: epoch, forRemoval: intent.action === 'delete' },
       },
       workspaceUid,
       agent.runtimeEpoch,
@@ -296,6 +311,7 @@ async function setRuntime(
     !receipt.runtimeIntent ||
     receipt.runtimeIntent.workspaceUid !== workspaceUid ||
     receipt.runtimeIntent.running !== running ||
+    receipt.runtimeIntent.forRemoval !== (intent.action === 'delete') ||
     !z.uuid().safeParse(receipt.runtimeIntent.runtimeEpoch).success
   ) {
     throw new TengriUnavailableError('Ofz returned an invalid workspace transition receipt.', 503)
@@ -321,8 +337,8 @@ async function waitForAgent(
     const version = BigInt(agent.policyVersion)
     if (agent.phase === 'failed' && version >= receipt.version)
       throw new TengriUnavailableError('The workspace lifecycle failed. Retry to recover its current state.', 503)
-    if (version >= receipt.version && (agent.phase === 'ready' || agent.phase === 'sleeping')) {
-      if (agent.runtimeEpoch === intent.runtimeEpoch && agent.phase === (intent.running ? 'ready' : 'sleeping'))
+    if (version >= receipt.version && (agent.phase === 'ready' || agent.phase === 'stopped')) {
+      if (agent.runtimeEpoch === intent.runtimeEpoch && agent.phase === (intent.running ? 'ready' : 'stopped'))
         return agent
       if (version > receipt.version)
         throw new TengriUnavailableError(
@@ -356,29 +372,13 @@ function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
-export async function updatePowerSettings(identity: PlatformIdentity, id: string, power: TengriPowerSettings) {
-  return normalizeAgent(
-    await unary<RawAgent>(
-      'updatePowerSettings',
-      {
-        id,
-        idleTimeoutMinutes: power.idleTimeoutMinutes,
-      },
-      identity,
-      TENGRI_UNARY_TIMEOUT_MS,
-      undefined,
-      POWER_SETTINGS_PRESERVED_SCALAR_DEFAULTS,
-    ),
-  )
-}
-
 export async function deleteAgent(identity: PlatformIdentity, id: string, workspaceUid: string, operationId: string) {
   const intent: LifecycleIntent = { operationId, action: 'delete', agentId: id, workspaceUid }
   const command = { case: 'removeWorkspace' as const, value: { workspaceUid } }
   if (!(await recoverLifecycleCommand(identity, intent, 'remove', workspaceUid))) {
-    const agent = await setRuntime(identity, id, workspaceUid, intent, false)
-    if (agent.phase !== 'sleeping')
-      throw new TengriUnavailableError('Another request resumed the workspace. Refresh before deleting.', 409)
+    const agent = await setRuntime(identity, id, workspaceUid, intent)
+    if (agent.phase !== 'stopped')
+      throw new TengriUnavailableError('The workspace is running again. Refresh before deleting.', 409)
     await lifecycleCommand(identity, intent, 'remove', command, workspaceUid, agent.runtimeEpoch)
   }
   const deadline = Date.now() + LIFECYCLE_GRPC_DEADLINE_MS
@@ -430,28 +430,40 @@ export async function readCodexGeneratedImage(
   agentId: string,
   path: string,
   signal: AbortSignal,
+  imageItem?: CodexImageItem,
 ) {
   const image = parseCodexGeneratedImagePath(path)
   if (!image) throw new TengriUnavailableError('Invalid generated image path', 400)
-  const response = await resumeCodexThread(identity, agentId, image.threadId, signal)
-  const history = await readCodexHistory(
-    response,
-    image.threadId,
-    signal,
-    (record) =>
-      new TengriUnavailableError(
-        'Generated image history is unavailable',
-        record.status === 401 || record.status === 403 ? record.status : 502,
-      ),
-  )
-  let result: ReturnType<typeof generatedImageContent>
-  try {
-    result = generatedImageContent(history.rawJson, image.path)
-  } catch {
-    throw new TengriUnavailableError('Invalid generated image', 415)
-  }
-  if (!result) throw new TengriUnavailableError('Generated image could not be found', 404)
-  return result
+  const seen = new Set<string>()
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(90_000)])
+  let cursor: string | undefined
+  do {
+    deadline.throwIfAborted()
+    const response = await resumeCodexThread(identity, agentId, image.threadId, deadline, cursor, imageItem)
+    const history = await readCodexHistory(
+      response,
+      image.threadId,
+      deadline,
+      (record) =>
+        new TengriUnavailableError(
+          'Generated image history is unavailable',
+          record.status === 401 || record.status === 403 ? record.status : 502,
+        ),
+    )
+    try {
+      const result = generatedImageContent(history.rawJson, image.path, imageItem)
+      if (result) return result
+    } catch {
+      throw new TengriUnavailableError('Invalid generated image', 415)
+    }
+    cursor = imageItem ? undefined : history.olderCursor
+    if (cursor) {
+      if (seen.has(cursor) || seen.size + 1 >= MAX_HISTORY_PAGES)
+        throw new TengriUnavailableError('Generated image history is unavailable', 502)
+      seen.add(cursor)
+    }
+  } while (cursor)
+  throw new TengriUnavailableError('Generated image could not be found', 404)
 }
 
 async function readFileBytes(identity: PlatformIdentity, agentId: string, filePath: string) {
@@ -648,7 +660,7 @@ export async function getCodexAccount(
   agentId: string,
   signal?: AbortSignal,
 ): Promise<TengriCodexAccount> {
-  const response = await unary<RawRecord>('getCodexAccount', { agentId }, identity, TENGRI_UNARY_TIMEOUT_MS, signal)
+  const response = await unary<RawRecord>('getCodexAccount', { agentId }, identity, CODEX_LOGIN_READ_TIMEOUT_MS, signal)
   return {
     authenticated: Boolean(response.authenticated),
     email: stringValue(response.email),
@@ -662,7 +674,7 @@ export async function getCodexLogin(
   signal?: AbortSignal,
 ): Promise<TengriCodexLogin | null> {
   try {
-    const response = await unary<RawRecord>('getCodexLogin', { agentId }, identity, TENGRI_UNARY_TIMEOUT_MS, signal)
+    const response = await unary<RawRecord>('getCodexLogin', { agentId }, identity, CODEX_LOGIN_READ_TIMEOUT_MS, signal)
     return normalizeCodexLogin(response)
   } catch (error) {
     if (error instanceof TengriUnavailableError && error.status === 404) return null
@@ -739,7 +751,14 @@ export async function createCodexThread(
   agentId: string,
   options: TengriCodexOptions = {},
 ): Promise<TengriCodexThread> {
-  const response = await unary<RawRecord>('createCodexThread', { agentId, ...options }, identity)
+  const response = await unary<RawRecord>(
+    'createCodexThread',
+    { agentId, ...options },
+    identity,
+    TENGRI_UNARY_TIMEOUT_MS,
+    undefined,
+    CODEX_PRESERVED_SCALAR_DEFAULTS,
+  )
   return normalizeCodexThread(response)
 }
 
@@ -748,10 +767,12 @@ export async function resumeCodexThread(
   agentId: string,
   threadId: string,
   signal: AbortSignal = new AbortController().signal,
+  cursor?: string,
+  imageItem?: CodexImageItem,
 ) {
   const source = await stream(
     'resumeCodexThread',
-    { agentId, threadId },
+    { agentId, threadId, cursor, imageItem },
     identity,
     NO_PRESERVED_SCALAR_DEFAULTS,
     TENGRI_UNARY_TIMEOUT_MS,
@@ -835,6 +856,9 @@ export async function sendCodexTurn(
         images: images.map((image) => ({ mediaType: image.mediaType, content: Buffer.from(image.data, 'base64') })),
       },
       identity,
+      TENGRI_UNARY_TIMEOUT_MS,
+      undefined,
+      CODEX_PRESERVED_SCALAR_DEFAULTS,
     ),
   )
 }
@@ -966,17 +990,17 @@ export async function resolveCodexApproval(
 
 export async function getAppPublications(
   identity: PlatformIdentity,
-  { agentId, preview }: Extract<TengriAction, { action: 'get-app-publications' }>,
+  { agentId, preview, saved }: Extract<TengriAction, { action: 'get-app-publications' }>,
   signal: AbortSignal,
 ): Promise<AppPublications> {
   const result = await unary<AppPublications>(
     'getAppPublications',
-    { agentId, ...preview },
+    { agentId, ...preview, saved },
     identity,
     TENGRI_UNARY_TIMEOUT_MS,
     signal,
   )
-  return { prepared: result.prepared ?? null, published: result.published ?? [] }
+  return { prepared: result.prepared ?? null, published: result.published ?? [], saved: result.saved ?? undefined }
 }
 
 export async function publishApp(
@@ -1348,6 +1372,23 @@ function callOptions(deadlineMs: number): grpc.CallOptions {
 }
 
 function mapGrpcError(error: grpc.ServiceError, methodName: string) {
+  if (
+    (methodName === 'getCodexAccount' || methodName === 'getCodexLogin') &&
+    error.code === grpc.status.DEADLINE_EXCEEDED
+  ) {
+    return new TengriUnavailableError('The Codex login check timed out.', 504)
+  }
+  if (methodName === 'publishApp') {
+    if (error.code === grpc.status.DEADLINE_EXCEEDED && error.details === 'Publication file transfer cancelled') {
+      return new TengriUnavailableError('Saving the app files timed out. Refresh and try publishing again.', 504)
+    }
+    if (error.code === grpc.status.UNAVAILABLE || error.code === grpc.status.DEADLINE_EXCEEDED) {
+      return new TengriUnavailableError(
+        'Couldn’t confirm publication. Refresh to check the live version before trying again.',
+        error.code === grpc.status.UNAVAILABLE ? 503 : 504,
+      )
+    }
+  }
   switch (error.code) {
     case grpc.status.UNIMPLEMENTED:
       return new TengriUnavailableError('Tengri control plane is unavailable', 503)
@@ -1376,9 +1417,6 @@ function mapGrpcError(error: grpc.ServiceError, methodName: string) {
       }
       return new TengriUnavailableError('Tengri resource already exists', 409)
     case grpc.status.FAILED_PRECONDITION:
-      if (methodName === 'updatePowerSettings' && error.details === 'automatic sleep already committed') {
-        return new TengriUnavailableError('The agent has started sleeping. Resume it, then change this setting.', 409)
-      }
       if (error.metadata.get('x-tengri-error-code')[0] === 'runtime_upgrade_required') {
         return new TengriUnavailableError(
           'This workspace needs a runtime upgrade before it can reconnect.',
@@ -1408,12 +1446,19 @@ function mapGrpcError(error: grpc.ServiceError, methodName: string) {
       }
       if (methodName === 'writeFile') {
         return new TengriUnavailableError(
-          'This guest needs an update before saving. Sleep and resume the agent, then reopen the file.',
+          'This workspace needs an update before you can save. Download your edits and contact your administrator.',
           412,
         )
       }
       return new TengriUnavailableError('Tengri request cannot be completed in the current state', 412)
     case grpc.status.RESOURCE_EXHAUSTED:
+      if (methodName === 'resumeCodexThread' && error.details === 'Conversation history exceeded its byte limit') {
+        return new TengriUnavailableError(
+          'This conversation page is too large to load.',
+          502,
+          'conversation_history_invalid',
+        )
+      }
       if (methodName === 'createAgent') {
         return new TengriUnavailableError(
           'All six workspace slots are occupied. Existing workspaces are retained until their owners delete them. Try again when a slot becomes available.',
@@ -1441,11 +1486,6 @@ function normalizeAgent(agent: RawAgent): TengriAgent {
   if (agent.conditions?.some((condition) => condition.type === 'Ready' && condition.status === 'Unknown')) {
     throw new TengriUnavailableError('Runtime status cannot be confirmed. Retrying.', 503)
   }
-  const power = tengriPowerSettingsSchema.safeParse({
-    idleTimeoutMinutes: agent.idleTimeoutMinutes,
-  })
-  if (!power.success)
-    throw new TengriUnavailableError('The runtime returned invalid power settings. Update Tengri and refresh.')
   return {
     id: stringValue(agent.id),
     uid: z.uuid().parse(agent.uid),
@@ -1460,13 +1500,11 @@ function normalizeAgent(agent: RawAgent): TengriAgent {
     cpuMillis: numberValue(agent.cpuMillis),
     memoryMib: numberValue(agent.memoryMib),
     workspaceGib: numberValue(agent.workspaceGib),
-    power: power.data,
     nodeName: stringValue(agent.nodeName),
     message: stringValue(agent.message),
     createdAt: stringValue(agent.createdAt),
     readyAt: stringValue(agent.readyAt),
     lastActivityAt: stringValue(agent.lastActivityAt),
-    idleDeadline: stringValue(agent.idleDeadline),
     conditions: (agent.conditions ?? []).map(normalizeCondition),
   }
 }
@@ -1524,7 +1562,7 @@ function normalizePhase(value: string): AgentPhase {
       AGENT_PHASE_PENDING: 'pending',
       AGENT_PHASE_BOOTING: 'booting',
       AGENT_PHASE_READY: 'ready',
-      AGENT_PHASE_SLEEPING: 'sleeping',
+      AGENT_PHASE_STOPPED: 'stopped',
       AGENT_PHASE_FAILED: 'failed',
       AGENT_PHASE_TERMINATING: 'terminating',
     }[value] as AgentPhase | undefined) ?? 'unknown'

@@ -302,11 +302,12 @@ def _score(panel: Panel, device: torch.device, commit: str) -> None:
     audit = _file_prefix_audit(panel, encoded, (shock, shock_vector, shock_sentiment), study, train, pivot)
     checkpoint = _checkpoint(study, train)
     tape, tape_cuda = _tape_components(panel, device)
-    scored, averaged, risk, modeled_stale = [], [], {}, {}
+    scored, traded, averaged, risk, modeled_stale = [], [], [], {}, {}
     for trial in TRIALS:
         allocations, schedule, risk[trial_id(trial)] = study.paths(trial, train, PHASES)
         paths, turnover, borrow, stale = replay_cuda(allocations, schedule, *tape_cuda, COSTS)
         scored.append(paths[0])
+        traded.append(turnover[0, COSTS.index(0)])
         averaged.append(paths.mean(dim=0))
         modeled_stale[trial_id(trial)] = int(stale[:, COSTS.index(5)].sum())
         if trial == PRIMARY:
@@ -334,7 +335,8 @@ def _score(panel: Panel, device: torch.device, commit: str) -> None:
         "family.npz",
         dates=panel.dates,
         families=np.asarray([trial_id(t) for t in TRIALS]),
-        family_0bp=tape_returns[:, 0].cpu().numpy(),
+        family_0bp=tape_returns[:, COSTS.index(0)].cpu().numpy(),
+        daily_turnover=torch.stack(traded).cpu().numpy(),
         primary_costs=tape_returns[primary].cpu().numpy(),
         **args,
     )

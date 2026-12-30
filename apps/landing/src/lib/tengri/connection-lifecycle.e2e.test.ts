@@ -189,7 +189,7 @@ void mock.module('./grpc', () => ({
     id: 'microvm-fixture',
     uid: workspace,
     runtimeEpoch: runtime,
-    phase: ready ? 'ready' : 'sleeping',
+    phase: ready ? 'ready' : 'stopped',
   }),
   connectorAgent: async (_identity: unknown, _agent: string, action: string, input: unknown = {}) => {
     const body = z.record(z.string(), z.unknown()).parse(input)

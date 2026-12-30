@@ -12,9 +12,9 @@ import {
 } from '../broker/alpaca/model'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
 import { canonicalHashV1Result } from '../hash'
-import { normalizeSnapshot } from '../simulation-reconciliation/broker-normalization'
+import { normalizeSnapshot } from '../reconciliation/broker-normalization'
 import type { ReconciliationPassResult } from '../reconciler'
-import { decodeBe30Command, makeBe30Command } from './be30'
+import { be30Config, decodeBe30Command, makeBe30Command, reproduceBe30Plan, v51Be30Config, v52Be20Config } from './be30'
 import { be30Basis, be30Snapshot } from './be30.test-support'
 import { OrderStatus as Status } from './contracts'
 import { reconciledOpenProtectionOrders } from './reconciled-protection-orders'
@@ -216,3 +216,48 @@ for (const side of ['LONG', 'SHORT'] as const) {
     ).toBe(Status.Filled)
   })
 }
+
+test('v52 BE20 arms at +20 bps with 20 bps stop-limit collar while v50/v51 BE30 stay unarmed until +30 bps', () => {
+  const baseLong = be30Snapshot('LONG')
+  const midMfeSnapshot = {
+    ...baseLong,
+    completedBarMfe: {
+      throughAt: baseLong.completedBarMfe!.throughAt,
+      // +22 bps favorable excursion (100.00 -> 100.22): arms v52 BE20, does NOT arm v50/v51 BE30!
+      peakPriceMicros: 100_220_000n,
+    },
+  }
+  expect(Result.getOrThrow(makeBe30Command(be30Basis, midMfeSnapshot))).toBeNull()
+  expect(
+    Result.getOrThrow(
+      makeBe30Command(
+        be30Basis,
+        midMfeSnapshot,
+        v51Be30Config.limitSlippageBps,
+        v51Be30Config.policy.breakevenRatchet.activateFavorableBps,
+      ),
+    ),
+  ).toBeNull()
+  const v52Command = Result.getOrThrow(
+    makeBe30Command(
+      be30Basis,
+      midMfeSnapshot,
+      v52Be20Config.limitSlippageBps,
+      v52Be20Config.policy.breakevenRatchet.activateFavorableBps,
+    ),
+  )
+  expect(v52Command).not.toBeNull()
+  expect(v52Command?.triggerBps).toBe(20)
+  expect(v52Command?.limitSlippageBps).toBe(20)
+  expect(Result.isSuccess(reproduceBe30Plan(v52Command!))).toBe(true)
+  const v52Hash = Result.getOrThrow(canonicalHashV1Result(v52Command!))
+  expect(Result.getOrThrow(decodeBe30Command(v52Command!, v52Hash))).toEqual(v52Command!)
+
+  // v50 command at +30 bps omits triggerBps and limitSlippageBps for 100% backward hash compatibility.
+  const v50Command = Result.getOrThrow(makeBe30Command(be30Basis, baseLong))
+  expect(v50Command?.triggerBps).toBeUndefined()
+  expect(v50Command?.limitSlippageBps).toBeUndefined()
+  expect(be30Config.policy.breakevenRatchet.activateFavorableBps).toBe(30)
+  expect(v51Be30Config.policy.breakevenRatchet.activateFavorableBps).toBe(30)
+  expect(v52Be20Config.policy.breakevenRatchet.activateFavorableBps).toBe(20)
+})

@@ -51,6 +51,9 @@ export const cancelRuntime = async (input: {
   if (!name) return
 
   if (type === 'job') {
+    if (runtimeRef.managed === true) {
+      return
+    }
     await deleteRuntimeResource(kube, 'job', name, runtimeNamespace)
     return
   }

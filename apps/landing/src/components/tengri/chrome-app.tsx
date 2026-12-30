@@ -121,6 +121,24 @@ export function ChromeApp({
     windowId: `${desktopId}-${windowId}`,
   })
   const { session, connectionGeneration } = preview
+  useEffect(() => {
+    const iframe = frame.current
+    const viewport = iframe?.parentElement
+    if (!iframe || !viewport) return
+    // The 2x guest's window manager cannot shrink Chrome below 1000px.
+    // Resize the framebuffer and scale its iframe together so the whole
+    // page stays reachable with the same pointer coordinates at any zoom.
+    const resize = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect
+      if (!width || !height) return
+      const scale = Math.min(0.5, width / 1000, height / 460)
+      iframe.style.width = Math.round(width / scale) + 'px'
+      iframe.style.height = Math.round(height / scale) + 'px'
+      iframe.style.scale = String(scale)
+    })
+    resize.observe(viewport)
+    return () => resize.disconnect()
+  }, [session, connectionGeneration])
   const connectionError = preview.error || error
   useEffect(() => {
     setReady(false)
@@ -182,7 +200,7 @@ export function ChromeApp({
   }, [ready, session])
 
   return (
-    <div className="relative h-full w-full bg-[#202124]">
+    <div className="relative h-full w-full overflow-hidden bg-[#202124]">
       <ConfirmationDialog
         busy={connectionState === 'creating'}
         confirmLabel="Download connection"

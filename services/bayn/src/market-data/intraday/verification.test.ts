@@ -16,12 +16,19 @@ import {
 } from './model'
 import type { IntradayBarRow, IntradayQuoteRow, IntradayTradeRow } from './rows'
 import {
+  candidateAvailability,
   compareRecords,
+  lineageOf,
   normalizeBar,
   normalizeQuote,
   normalizeTrade,
+  persistIntradayRecordRows,
   reverifyIntradayMarketSnapshot,
+  validateBarCoverage,
+  validateBarStructure,
+  validateIdentity,
   verifyIntradaySnapshot,
+  verifyIntradaySnapshotQuery,
   verifyIntradaySnapshotRequest,
 } from './verification'
 
@@ -848,11 +855,42 @@ describe('immutable intraday market snapshot', () => {
     ).toMatchObject({ reason: 'request' })
   })
 
+  test('a matching hash cannot turn malformed provider sessions into a verified calendar', () => {
+    const material = Object.defineProperty({ ...calendarMaterial }, 'providerSessions', { value: {} })
+    const malformed = { ...material, normalizedResponseHash: Result.getOrThrow(canonicalHashV1Result(material)) }
+    expect(error(verifyIntradaySnapshotRequest({ ...request, calendar: malformed }))).toMatchObject({
+      reason: 'request',
+    })
+  })
+
+  test('caller-defined array methods cannot approve an empty regular session', () => {
+    const session = calendar.providerSessions[0]!
+    const providerSessions = [{ ...session, regularCloseAt: session.regularOpenAt }]
+    const forgedCopy = [...providerSessions]
+    Object.setPrototypeOf(forgedCopy, Object.assign([], { every: () => true }))
+    Object.setPrototypeOf(providerSessions, Object.assign([], { map: () => forgedCopy }))
+    const material = { ...calendarMaterial, providerSessions }
+    const forged = { ...material, normalizedResponseHash: Result.getOrThrow(canonicalHashV1Result(material)) }
+    expect(error(verifyIntradaySnapshotRequest({ ...request, calendar: forged }))).toMatchObject({ reason: 'request' })
+  })
+
+  test('each query binds its own range even when it reuses a verified calendar', () => {
+    const verified = success(verifyIntradaySnapshotRequest(request))
+    expect(success(verifyIntradaySnapshotRequest(verified))).toEqual(verified)
+    expect(
+      error(verifyIntradaySnapshotRequest({ ...verified, rangeStartAt: '2026-08-18T13:29:00.000Z' })),
+    ).toMatchObject({
+      reason: 'request',
+      message: 'intraday range must remain within the bound regular exchange session',
+    })
+  })
+
   test('detaches and freezes a verified request before asynchronous use', () => {
     const mutableCalendar = {
       ...request.calendar,
       requestedRange: { ...request.calendar.requestedRange },
       sessions: exchangeSessions(request.calendar).map((session) => ({ ...session })),
+      providerSessions: request.calendar.providerSessions.map((session) => ({ ...session })),
     }
     const mutableUniverse = [...request.universe]
     const mutableTopics = { ...request.sourceTopics }
@@ -869,6 +907,7 @@ describe('immutable intraday market snapshot', () => {
 
     mutableUniverse[0] = 'AAPL'
     mutableCalendar.sessions[0]!.openAt = '2026-08-18T14:30:00.000Z'
+    mutableCalendar.providerSessions[0]!.regularOpenAt = '2026-08-18T14:30:00.000Z'
     mutableTopics.quotes = 'changed.quotes'
     mutableWatermarks[0]!.inclusiveLastOffset = '999'
 
@@ -882,6 +921,8 @@ describe('immutable intraday market snapshot', () => {
     expect(Object.isFrozen(verified.calendar.requestedRange)).toBe(true)
     expect(Object.isFrozen(exchangeSessions(verified.calendar))).toBe(true)
     expect(Object.isFrozen(exchangeSessions(verified.calendar)[0])).toBe(true)
+    expect(Object.isFrozen(verified.calendar.providerSessions)).toBe(true)
+    expect(Object.isFrozen(verified.calendar.providerSessions[0])).toBe(true)
     expect(Object.isFrozen(verified.sourceTopics)).toBe(true)
     expect(Object.isFrozen(verified.archiveWatermarks)).toBe(true)
     expect(Object.isFrozen(verified.archiveWatermarks[0])).toBe(true)
@@ -1765,5 +1806,225 @@ describe('immutable intraday market snapshot', () => {
         expect(Math.sign(compareRecords(left, right))).toBe(expected)
       }
     }
+  })
+
+  test('caches only deeply-frozen verified queries/requests and rejects mutated spreads', () => {
+    const verifiedQuery = success(verifyIntradaySnapshotQuery(request))
+    expect(success(verifyIntradaySnapshotQuery(verifiedQuery))).toBe(verifiedQuery)
+    expect(
+      error(verifyIntradaySnapshotQuery({ ...verifiedQuery, rangeStartAt: '2026-08-18T13:29:00.000Z' })),
+    ).toMatchObject({
+      reason: 'request',
+    })
+    expect(error(verifyIntradaySnapshotQuery({ ...verifiedQuery, sessionDate: '2026-08-22' }))).toMatchObject({
+      reason: 'request',
+    })
+    expect(error(verifyIntradaySnapshotQuery({ ...verifiedQuery, feed: 'us' }))).toMatchObject({
+      reason: 'request',
+    })
+
+    const verifiedReq = success(verifyIntradaySnapshotRequest(request))
+    expect(success(verifyIntradaySnapshotRequest(verifiedReq))).toBe(verifiedReq)
+    expect(error(verifyIntradaySnapshotRequest({ ...verifiedReq, archiveWatermarks: [] }))).toMatchObject({
+      reason: 'watermark',
+    })
+
+    const nonEnumerableLimit = Object.defineProperty({ ...request }, 'maximumQuoteAgeMs', { enumerable: false })
+    expect(error(verifyIntradaySnapshotQuery(nonEnumerableLimit))).toMatchObject({
+      reason: 'request',
+      message: 'maximum quote age must be between one second and five minutes',
+    })
+    expect(error(verifyIntradaySnapshotRequest(nonEnumerableLimit))).toMatchObject({
+      reason: 'request',
+      message: 'maximum quote age must be between one second and five minutes',
+    })
+  })
+
+  test('preserves sparse/revision candidate parity, large Int64/leading-zero lineage, and exact failure priorities', () => {
+    const symbols10 = ['AMD', 'AMZN', 'AAPL', 'AVGO', 'COHR', 'GOOGL', 'META', 'MSFT', 'NVDA', 'TSLA'].sort()
+    const iexRequest: IntradaySnapshotRequest & { readonly calendar: MarketCalendarObservation } = {
+      ...request,
+      universe: symbols10,
+      universeSymbolHash: sha256(symbols10.join(',')),
+      symbols: symbols10,
+      candidateSymbols: symbols10.slice(1),
+      candidateEvidencePolicy: IntradayCandidateEvidencePolicy.MarketQuotesV2,
+      feed: 'iex',
+      delayClass: 'real_time_exchange_only',
+      rangeStartAt: '2026-08-18T13:30:00.000Z',
+      rangeEndAt: '2026-08-18T13:40:00.000Z',
+      observedAt: '2026-08-18T13:40:05.000Z',
+      maximumQuoteAgeMs: 10_000,
+      minimumWatermarkLagMs: 2_000,
+      archiveWatermarks: [
+        { sourceTopic: barsTopic, sourcePartition: 0, inclusiveLastOffset: '9223372036854775807' },
+        { sourceTopic: quotesTopic, sourcePartition: 0, inclusiveLastOffset: '9223372036854775807' },
+        { sourceTopic: tradesTopic, sourcePartition: 0, inclusiveLastOffset: '9223372036854775807' },
+      ],
+    }
+    let nextOffset = 10n
+    const bars: IntradayBarRow[] = []
+    for (let m = 0; m < 10; m++) {
+      const eventAt = `2026-08-18T13:${30 + m}:00.000Z`
+      const ingestedAt = `2026-08-18T13:${31 + m}:00.500Z`
+      for (const symbol of symbols10) {
+        // Sparse candidate missing interior bar (still eligible) and candidate missing completion bar (excluded)
+        if (symbol === 'AMZN' && m === 3) continue
+        if (symbol === 'COHR' && m === 9) continue
+        bars.push({
+          provider: 'alpaca',
+          universe_id: iexRequest.universeId,
+          universe_symbol_hash: iexRequest.universeSymbolHash,
+          feed: 'iex',
+          market_session: 'regular',
+          delay_class: 'real_time_exchange_only',
+          symbol,
+          event_at: eventAt,
+          ingested_at: ingestedAt,
+          source_topic: barsTopic,
+          source_partition: 0,
+          source_offset: String(nextOffset++),
+          schema_version: 1,
+          channel: m === 5 ? 'updatedBars' : 'bars',
+          is_final: 1,
+          open: 100,
+          high: 102,
+          low: 99,
+          close: 101,
+          volume: 1000,
+          vwap: 100.5,
+          trade_count: '20',
+        })
+      }
+    }
+    const quotes: IntradayQuoteRow[] = symbols10.map((symbol, idx) => ({
+      provider: 'alpaca',
+      universe_id: iexRequest.universeId,
+      universe_symbol_hash: iexRequest.universeSymbolHash,
+      feed: 'iex',
+      market_session: 'regular',
+      delay_class: 'real_time_exchange_only',
+      symbol,
+      event_at: symbol === 'GOOGL' ? '2026-08-18T13:39:50.000Z' : '2026-08-18T13:40:04.000Z',
+      ingested_at: symbol === 'GOOGL' ? '2026-08-18T13:39:50.100Z' : '2026-08-18T13:40:04.100Z',
+      source_topic: quotesTopic,
+      source_partition: 0,
+      source_offset: idx === 0 ? '9007199254740993' : String(1000 + idx),
+      schema_version: 1,
+      bid_price: 100,
+      bid_size: 10,
+      ask_price: 100.02,
+      ask_size: 10,
+    }))
+    const trades: IntradayTradeRow[] = symbols10.map((symbol, idx) => ({
+      provider: 'alpaca',
+      universe_id: iexRequest.universeId,
+      universe_symbol_hash: iexRequest.universeSymbolHash,
+      feed: 'iex',
+      market_session: 'regular',
+      delay_class: 'real_time_exchange_only',
+      symbol,
+      event_at: '2026-08-18T13:40:03.000Z',
+      ingested_at: '2026-08-18T13:40:03.050Z',
+      source_topic: tradesTopic,
+      source_partition: 0,
+      source_offset: String(2000 + idx),
+      schema_version: 1,
+      price: 100.01,
+      size: 5,
+    }))
+    const snapshot = success(
+      verifyIntradaySnapshot(iexRequest, {
+        archiveWatermarks: iexRequest.archiveWatermarks.map((w) => ({
+          source_topic: w.sourceTopic,
+          source_partition: w.sourcePartition,
+          inclusive_last_offset: w.inclusiveLastOffset,
+        })),
+        bars: [...bars].reverse(),
+        quotes: [...quotes].reverse(),
+        trades: [...trades].reverse(),
+      }),
+    )
+    expect(snapshot.manifest.candidateExclusions).toEqual([
+      {
+        symbol: 'COHR',
+        reason: 'not-ready',
+        message: 'intraday snapshot lacks a per-symbol range-completion bar',
+      },
+      {
+        symbol: 'GOOGL',
+        reason: 'freshness',
+        message: 'intraday quote exceeds the decision-time freshness bound',
+      },
+    ])
+    const quotesLineage = snapshot.manifest.lineage.find((l) => l.sourceTopic === quotesTopic)
+    expect(quotesLineage).toEqual({
+      sourceTopic: quotesTopic,
+      sourcePartition: 0,
+      firstOffset: '1001',
+      lastOffset: '9007199254740993',
+      recordCount: 10,
+    })
+    expect(success(reverifyIntradayMarketSnapshot(snapshot))).toEqual(snapshot)
+    const persisted = success(persistIntradayRecordRows(snapshot))
+    expect(persisted.bars).toHaveLength(bars.length)
+
+    // lineageOf distinguishes '01' vs '1' exact identity while normalizing numeric bounds.
+    const baseQuote = snapshot.quotes[0]!
+    const leadingZeroLineage = success(
+      lineageOf([
+        { ...baseQuote, sourceOffset: '01' },
+        { ...baseQuote, sourceOffset: '1' },
+      ]),
+    )
+    expect(leadingZeroLineage[0]).toMatchObject({ firstOffset: '1', lastOffset: '1', recordCount: 2 })
+    expect(
+      error(
+        lineageOf([
+          { ...baseQuote, sourceOffset: '1' },
+          { ...baseQuote, sourceOffset: '1' },
+        ]),
+      ),
+    ).toMatchObject({ reason: 'lineage' })
+
+    // validateIdentity, validateBarStructure, validateBarCoverage, candidateAvailability preserve exact errors.
+    const validBar = snapshot.bars[0]!
+    expect(
+      error(validateIdentity(iexRequest, [{ ...validBar, marketSession: 'pre' }], iexRequest.rangeEndAt, false)),
+    ).toMatchObject({
+      reason: 'identity',
+    })
+    expect(error(validateBarStructure(iexRequest, [{ ...validBar, final: false }]))).toMatchObject({
+      reason: 'freshness',
+      message: 'intraday snapshot contains a non-final bar revision',
+    })
+    expect(error(validateBarStructure(iexRequest, [{ ...validBar, ingestedAt: validBar.eventAt }]))).toMatchObject({
+      reason: 'freshness',
+      ingestionDelayDirection: IntradayIngestionDelayDirection.BelowMinimum,
+    })
+    expect(
+      error(
+        validateBarStructure(iexRequest, [
+          { ...validBar, eventAt: '2026-08-18T13:30:30.000Z', ingestedAt: '2026-08-18T13:31:30.000Z' },
+        ]),
+      ),
+    ).toMatchObject({
+      reason: 'coverage',
+      message: 'intraday bar is not aligned to the requested one-minute grid',
+    })
+    expect(error(validateBarStructure(iexRequest, [validBar, { ...validBar, sourceOffset: '99999' }]))).toMatchObject({
+      reason: 'coverage',
+      message: 'intraday snapshot duplicates a one-minute bar',
+    })
+    const lateCompletionBar = {
+      ...snapshot.bars.find((b) => b.eventAt === '2026-08-18T13:39:00.000Z')!,
+      ingestedAt: '2026-08-18T13:40:15.000Z',
+    }
+    expect(error(validateBarCoverage(iexRequest, [lateCompletionBar]))).toMatchObject({
+      reason: 'freshness',
+      ingestionDelayDirection: IntradayIngestionDelayDirection.AboveMaximum,
+    })
+    const avail = success(candidateAvailability(iexRequest, snapshot.bars, snapshot.quotes, snapshot.trades))
+    expect(avail.exclusions).toEqual(snapshot.manifest.candidateExclusions!)
   })
 })

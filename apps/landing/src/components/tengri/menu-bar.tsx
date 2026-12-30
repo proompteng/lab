@@ -158,7 +158,7 @@ export const MenuBar = memo(function MenuBar({
 
   return (
     // Use the 30px bar as the scale for controls, including at larger text sizes.
-    <header className="@container/menu [--spacing:4px] absolute inset-x-0 top-0 z-[2000] flex h-[30px] items-center justify-between bg-black/10 px-3 text-[13px] text-white text-shadow-[0_1px_3px_rgba(0,0,0,0.32)] backdrop-blur-xl backdrop-saturate-150 [@media(prefers-reduced-transparency:reduce)]:bg-zinc-900">
+    <header className="@container/menu [--spacing:4px] absolute inset-x-0 top-0 z-[2000] flex h-[30px] items-center justify-between tengri-menu-bar px-3 text-[13px] text-white text-shadow-[0_1px_3px_rgba(0,0,0,0.32)]">
       <nav aria-label="Application menu" className="flex h-full min-w-0 items-center gap-0.5" role="menubar">
         {menuNames.map((menu, index) => {
           const key = menu === APP_TITLES[activeApp] ? 'active' : menu
@@ -318,7 +318,7 @@ function MenuPopover({
     <div
       ref={menuRef}
       aria-labelledby={labelledBy}
-      className="absolute top-[28px] left-0 max-h-[calc(100dvh-36px)] min-w-56 overflow-y-auto rounded-2xl border border-white/15 bg-zinc-800/85 p-1.5 text-shadow-none shadow-[0_14px_36px_rgba(0,0,0,0.38),inset_0_1px_0_rgba(255,255,255,0.09)] backdrop-blur-3xl backdrop-saturate-150 [@media(prefers-reduced-transparency:reduce)]:bg-zinc-800"
+      className="absolute top-[28px] left-0 max-h-[calc(100dvh-36px)] min-w-56 overflow-y-auto rounded-2xl border border-white/15 tengri-popover p-1.5 text-shadow-none shadow-[0_14px_36px_rgba(0,0,0,0.38),inset_0_1px_0_rgba(255,255,255,0.09)]"
       id={id}
       onKeyDown={(event) => {
         const items = [...(menuRef.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [])]

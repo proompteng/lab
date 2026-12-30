@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
 import { nativeJevFixture } from './native.test-support'
 import { makeOwnedJevObservation, reproduceJevCandidateObservation } from './observation'
@@ -103,6 +103,10 @@ describe('owned Jev preparation', () => {
     const owned = Result.getOrThrow(makeOwnedJevObservation(input))
     expect(owned.verified.portfolio).toBe(input.portfolio)
     expect(owned.verified.snapshot).toBe(input.snapshot)
+    expect(owned.payload.rows === owned.verified.rows).toBe(true)
+    expect(Object.is(owned.payload.manifest, owned.verified.manifest)).toBe(true)
+    expect(Object.isFrozen(owned.payload.rows.bars)).toBe(true)
+    expect(Reflect.set(owned.payload.rows.bars, '0', {})).toBe(false)
     expect(owned.payload).toEqual(observation.payload)
     expect(owned.verified.contentHash).toBe(observation.contentHash)
     const expiresAt = new Date(Date.parse(observation.payload.observedAt) + protocol.inferenceValidityMs).toISOString()

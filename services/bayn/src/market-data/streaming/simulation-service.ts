@@ -2,12 +2,13 @@ import { PgClient } from '@effect/sql-pg'
 import { Effect, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../../hash'
+import { createBoundedLruMap } from '../../lru'
 import { operationalError, type OperationalError } from '../../errors'
 import { persistIntradayRecordRows } from '../intraday/verification'
-import type { IntradayMarketDataService } from '../intraday/model'
+import type { IntradayMarketDataService, ObservedPricingQuoteState } from '../intraday/model'
 import { strictParseOptions } from '../../schemas'
 import { SimulatedSnapshotSourceSchema } from './evidence-schema'
-import { hasObservedEntryFeature } from './inputs'
+import { hasObservedEntryFeature, inspectObservedPricingQuote } from './inputs'
 import type { HistoricalMarketCursor } from './historical'
 import { reproduceSimulatedSnapshot } from './replay'
 import { constructSimulatedSnapshot, type SimulatedSnapshotManifest } from './snapshot'
@@ -43,7 +44,7 @@ export const makeSimulatedMarketData = (
       strictParseOptions,
     )(input).pipe(Effect.catch((cause) => failure('Invalid simulation source configuration', cause)))
     const sql = yield* PgClient.PgClient
-    const observed = new Map<string, SimulatedSnapshotManifest>()
+    const observed = createBoundedLruMap<string, SimulatedSnapshotManifest>(128)
     return {
       check: Effect.void,
       hasEntryFeature: (query) =>
@@ -56,6 +57,15 @@ export const makeSimulatedMarketData = (
             hasObservedEntryFeature(state.projection, query)
           )
         }),
+      inspectPricingQuote: (query, sustainedStaleAfterMs) =>
+        Effect.map(cursor, (state): ObservedPricingQuoteState => {
+          const observedAtMs = Date.parse(query.observedAt)
+          return state.projection.availabilityMode === 'simulated' &&
+            state.projection.sources.has(query.universeId) &&
+            (state.lastArrival === null || state.lastArrival.availableAtMs <= observedAtMs)
+            ? inspectObservedPricingQuote(state.projection, query, sustainedStaleAfterMs)
+            : { _tag: 'LoadSnapshot' }
+        }),
       loadSnapshot: (query) =>
         Effect.gen(function* () {
           const state = yield* cursor
@@ -63,11 +73,6 @@ export const makeSimulatedMarketData = (
             Effect.catch((cause) => failure('Simulated snapshot is unavailable', cause)),
           )
           observed.set(snapshot.manifest.snapshotId, snapshot.manifest)
-          while (observed.size > 128) {
-            const first = observed.keys().next().value
-            if (first === undefined) break
-            observed.delete(first)
-          }
           return snapshot
         }),
       verifyReference: (snapshot) =>

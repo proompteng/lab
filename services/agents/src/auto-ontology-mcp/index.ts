@@ -10,15 +10,18 @@ export const resolveAutoOntologyRunnerPolicy = (
     'namespace' | 'expectedServiceAccount' | 'additionalRunnerBindings'
   >,
 ) => {
-  const triageAccounts = { codex: config.expectedServiceAccount }
+  const runnerBindings = resolveMcpRunnerBindings(
+    config.namespace,
+    { codex: config.expectedServiceAccount, anypi: 'anypi-auto-ontology-runner' },
+    config.additionalRunnerBindings,
+  )
+  const triageAccounts = [config.expectedServiceAccount, runnerBindings[config.namespace]?.['agy-ultra']].filter(
+    (account): account is string => Boolean(account),
+  )
   return {
-    runnerBindings: resolveMcpRunnerBindings(
-      config.namespace,
-      { ...triageAccounts, anypi: 'anypi-auto-ontology-runner' },
-      config.additionalRunnerBindings,
-    ),
+    runnerBindings,
     canReadObservability: ({ namespace, serviceAccount }: { namespace: string; serviceAccount: string }) =>
-      namespace === config.namespace && Object.values(triageAccounts).includes(serviceAccount),
+      namespace === config.namespace && triageAccounts.includes(serviceAccount),
   }
 }
 

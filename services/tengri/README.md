@@ -127,7 +127,7 @@ nonce before handler effects. Runtime changes fence unary responses and stream o
 openings bind the actual verb, escaped path/query and body; preview proof and claim headers are removed before reaching
 the application. Scoped content remains denied until bounded observer handlers exist.
 Preview WebSockets send protocol keepalives on both proxy hops every twenty seconds so idle connections remain open.
-Control frames do not record user activity or postpone automatic sleep; runtime and policy revocation still close the stream.
+Control frames do not record user activity. Runtime and policy revocation still close the stream.
 Desktop previews renew their 30-minute SQL lease and HttpOnly cookie through fresh authenticated tickets on the same
 window origin. Token rotation rejects new handshakes using the old credential. Established sockets retain their
 actor/session/grant, workspace/runtime, permission, origin, recovery generation and port binding. They check the
@@ -155,9 +155,9 @@ preserving writeback and dirty data. Artifact staging has a separate 3 GiB limit
 exhaust a 128 MiB container through charged file pages. The namespace quota covers all six runners, supervisors, and
 the controller.
 
-Sleep freezes and snapshots the guest, flushes its disks, stops and reaps the VMM, and evicts the snapshot's file pages
-before acknowledging completion. The stable slot Pod, home PVC, TAP, and small host supervisor remain. Kubernetes
-resource requests still reserve resume capacity even while resident guest RAM is released.
+Workspaces stay running when idle. The runner can still save a snapshot when access pauses. It freezes and
+snapshots the guest, flushes its disks, reaps the VMM and evicts the snapshot's file pages. The slot Pod, home
+PVC, TAP and host supervisor remain. Kubernetes resource requests still reserve capacity for recovery.
 
 This source uses one runtime. The previous Kata Pod lifecycle and guest SPIRE/token-refresh implementation are
 removed. The authorized hard cutover deleted the old workspaces and homes. Retire the old unclaimed prepared pool
@@ -216,8 +216,7 @@ unchanged runtime and disk identities. An exited VMM fences traffic and reports 
 If a lifecycle command was withdrawn or the guest timed out, the workspace can cold boot from its retained disks
 after the runner confirms termination and authorization returns. During a runner upgrade, the controller waits for
 the running container's image ID to match the desired immutable image before dispatching the cold boot.
-While authority is paused, the desktop waits to
-reconnect automatically. An intentional sleep keeps the same disks and presents Resume.
+The desktop reconnects after a temporary access pause. Inactivity never stops a workspace.
 
 On cold boot the runner installs the Nanoagent binary and Codex bootstrap packaged in its current image. It updates
 and validates a copy of the private root before atomically replacing it. Nanoagent then installs the pinned Codex CLI
@@ -239,7 +238,7 @@ admission capacity remain in force.
 Deletion of a claimed slot persists proof of VMM termination before deleting the slot Pod, then removes only matching assets with UID
 and resourceVersion preconditions. A retry after Pod deletion uses the durable receipt. No stop proof means no disk
 or finalizer removal for an owned slot. A replacement slot always gets a fresh Pod, home, token, and snapshot. Image updates recycle
-only unused slots; claimed guests retain their runtime through ordinary sleep/resume.
+only unused slots. Claimed guests keep their assigned image across access pauses and recovery.
 
 ## Host and guest boundaries
 
@@ -324,15 +323,22 @@ the new path, size, and revision.
 
 Opening a conversation reads persisted native history with `thread/read` and `includeTurns: false`; it does not
 resume a model session or change its settings. History loading proceeds independently of the model catalog.
-Paginated conversations then load `thread/items/list` and metadata-only
-`thread/turns/list` in ascending pages. Each item carries the event cursor captured with its page; the desktop uses
-that cursor to discard covered replay while retaining updates that arrive after an earlier page. The initial read
-cursor remains the baseline for new items. The controller streams metadata, item pages, and turn pages through `ResumeCodexThread`; the BFF forwards bounded
-NDJSON records and the desktop assembles the complete snapshot. Retrieval is bounded to 90 seconds, 256 pages,
-10 MiB per native page, and 64 MiB of total native JSON. The desktop enforces the same aggregate byte budget before
-parsing each page. An explicit completion record is required, and any
-failed or interrupted page fails the restore instead of displaying incomplete history. Threads explicitly marked `legacy` retain the
-single full-history snapshot and cursor contract required by their reconstructed item identities.
+For paginated conversations, `ResumeCodexThread` requests up to 100 items with `thread/items/list` in
+descending order. It reverses that page for display and returns the native continuation as `olderCursor`.
+**Load earlier messages** sends that cursor on the same thread and prepends the preceding page. The desktop
+keeps the current draft and live turn state. Each read also validates the items against metadata-only
+`thread/turns/list` pages, including active turns without items. Each item keeps its event cursor for replay
+reconciliation. The initial thread read remains the baseline for new items.
+
+Generated-image cards send the native turn and item IDs with their saved path. The image reader seeks to
+the previous item in that turn using the exclusive native item cursor, then reads one item forward.
+It requires the exact completed image, saved path and supported media bytes before serving the result.
+Standalone Markdown image links can still search history by path.
+
+The BFF forwards NDJSON records. Each window requires an explicit completion record and is limited to
+90 seconds, 256 pages, 10 MiB per native page, and 64 MiB of total native JSON. The desktop enforces the
+aggregate byte budget before parsing each page. A failed page leaves previously loaded messages in place.
+Threads marked `legacy` require a single snapshot because their item identities are reconstructed.
 History retains `control_codex` authorization and fresh policy checks, while reusing bounded observation audit receipts.
 
 The guest pins Codex 0.177.3 in `services/nanoagent/bootstrap-codex.sh` so ChatGPT-backed guests can use
@@ -343,6 +349,10 @@ protocol authority. Verify changes against the pinned binary with
 Every supported guest exposes `model/list`. Catalog failures remain ordinary request failures; the desktop requires
 a valid model and reasoning selection before starting a turn and offers a catalog retry. There is no older-guest mode
 that silently drops selected settings. Existing history and active turns can still be recovered during a catalog outage.
+The desktop offers Fast mode for models advertising the `priority` service tier. An explicit `fastMode`
+maps to `serviceTier` on both `thread/start` and `turn/start`. True selects `priority` and false selects
+`default`, clearing any previous Fast choice. Omitted values inherit native settings and retain the original
+serialized form for durable retries. History reads and steering never override the tier.
 
 The Tengri chat pane requests `IssuePreviewSession` with a validated guest port, path, fragment, window ID and
 renewal flag. App origins bind the owner, sign-in session, workspace UID, runtime epoch, desktop origin, agent,
@@ -438,8 +448,8 @@ UID with `BeginWorkspaceEnrollment`. An unbound reservation expires after five m
 quota-counted while its slot is being claimed, and creation retries recover that accepted binding. If the owner is
 offboarded before enrollment finishes, the controller records the exact home as quarantined with no runtime authority.
 The controller enrolls the exact retained home, reservation and UID once;
-later reconciliation reads Ofz's owner, runtime epoch and intent instead of regranting the original owner. Human
-resume and sleep commands commit in Ofz before the controller projects them. The BFF preserves the operation ID and
+later reconciliation reads Ofz's owner, runtime epoch and intent instead of regranting the original owner. Ofz commits
+runtime starts and the stop required for deletion before the controller projects them. The BFF preserves the operation ID and
 payload across retries. Removal denies access immediately but keeps quota until the controller proves the bound home
 is absent and commits `CompleteWorkspaceRemoval` with the exact home UID and reservation.
 
@@ -458,27 +468,16 @@ removed. Source checks do not establish production authority or fleet acceptance
 These source contracts remain held until `TENGRI_PREPARED_SLOT_GUEST_API_VERSION` records the enrolled source protocol.
 See [implementation status](../../docs/tengri/ofz-implementation-status.md) for the remaining production gates.
 
-## Lifecycle settings and delivery
+## Lifecycle and delivery
 
-System Settings → Lifecycle controls `spec.power.idleTimeoutMinutes`. The default is 60 minutes, values through 1440
-are accepted, and zero disables automatic sleep. Manual sleep always releases resident guest RAM. Changing the timeout
-starts a new idle interval; authenticated activity extends it. Power settings refresh the MicroVM after the Ofz
-decision, verify the same UID, owner and runtime epoch, then patch with that current resource version. Activity
-updates during authorization therefore do not consume the optimistic-concurrency retries. Automatic sleep also requires the guest to confirm that
-Codex is idle across all conversations. Active turns, pending starts/steering and approvals keep the VM awake even with
-no browser connected. The idle interval starts again when work finishes. Work-state probes do not count as user activity;
-unavailable, restarting or older guests without work metadata defer automatic sleep. Each guest control request records
-activity synchronously using the workspace UID and resource version before it receives signed guest authority. Admission
-is serialized per workspace across clients in the same guest pool. Conflicts with other controller replicas and
-reconcilers use exponential backoff with jitter, capped at 100 ms, within a one-second retry budget. Each attempt
-reads current lifecycle state and must win its own CAS, so parallel browser module requests can recover from a busy
-replica while a sleep reservation still rejects control. Other workspaces remain independent; no policy decision or
-admission result is cached.
-Admission and automatic sleep contend on the same resource version: an admitted control invalidates the idle decision, while a
-reserved sleep rejects new controls even through cached connections. Guest authority expires within five seconds of
-admission so delayed requests cannot outlive that activity interval. Preview and existing-terminal ticket issuance also
-perform admission even when no guest control RPC is sent. Metadata work probes and background app, editor and browser renewals
-do not perform admission. Manual sleep remains explicit.
+Workspaces keep running when idle. The desktop opens an existing stopped workspace using its original
+identity and retained home. Ofz checks access, capacity and runtime ownership before execution. A temporary
+access pause preserves running intent. Quarantine and deletion can still stop execution.
+
+Only the run worker writes the active-run annotation. It contains the set of pinned run IDs.
+The controller leaves those IDs intact when pausing or resuming a workspace.
+Guest control admission still checks the current workspace identity and records activity before issuing guest
+authority. Admission serializes per workspace. Concurrent updates retry with jitter for up to one second.
 Retained homes have no expiry or automatic deletion deadline.
 
 The authorization cutover requires the reviewed Ofz API, shared TLS control database, separate workload roles,
@@ -490,9 +489,10 @@ replace live allow/deny, stream revocation, recovery, history and fleet qualific
 
 Normal delivery uses the paired image publisher, Kargo, and Argo. Native AMD64/ARM64 guest artifacts contain the
 checksummed kernel/root disk. The controller image also supplies the host runner, supervisor, TAP script, and pinned
-Firecracker. Keep the paired source revision and immutable image digests together. Withhold discoverable Kargo aliases
-until real KVM acceptance passes. See the [operations runbook](../../docs/tengri/operations.md) for the permission
-review, fresh-workspace acceptance, release boundary, and recovery procedure. Do not run historical node-mutating spikes.
+Firecracker. Keep the paired source revision and immutable image digests together. Keep Kargo aliases on hold until
+live KVM acceptance passes. The publisher also checks the prepared-slot guest API version. See the
+[operations runbook](../../docs/tengri/operations.md) for permission review, deployment and recovery. Do not run
+historical node-mutating spikes.
 
 ## Validation
 
@@ -500,27 +500,19 @@ review, fresh-workspace acceptance, release boundary, and recovery procedure. Do
 cargo fmt --manifest-path services/tengri/Cargo.toml --check
 cargo clippy --manifest-path services/tengri/Cargo.toml --locked --all-targets -- -D warnings
 cargo test --manifest-path services/tengri/Cargo.toml --locked --all-targets
+bash services/tengri/test-runtime.sh
 bash services/tengri/test-rpc-interop.sh
 cargo run --manifest-path services/tengri/Cargo.toml --locked --quiet --bin crdgen > /tmp/tengri-crd.yaml
 diff -u /tmp/tengri-crd.yaml services/tengri/crd.yaml
 diff -u /tmp/tengri-crd.yaml argocd/applications/tengri/crd.yaml
-shellcheck services/tengri/network.sh services/tengri/test-kvm*.sh
+shellcheck services/tengri/network.sh
 ```
 
-The ignored Linux KVM test requires explicitly authorized device grants and native paired boot/test images.
-Pull requests run source, authorization, database, browser, and editor validation. The Ofz, Tengri, Nanoagent,
-and Proompteng release images build only from `main`. PRs do not build unused native image archives or export
-PR-specific registry caches. Main publication retains both native architectures, paired guest checksum validation,
-and the KVM lifecycle gates before exposing either image to Kargo.
-Each architecture builds its guest and controller through the standalone BuildKit worker. The production image
-builds retain their source unit tests and guest filesystem checks. The native build job verifies the guest kernel and
-root filesystem against the checksum manifest by exporting image contents with Crane. Container-based KVM lifecycle
-qualification, runtime image loading, and fixture-only image stages have been removed.
-
-Publication requires both native builds, the complete controller and Nanoagent source validation jobs, paired image
-checksums, signed immutable indexes, and successful release-artifact uploads before exposing either image to Kargo.
-These gates no longer prove guest sleep/resume, snapshot page eviction, runtime editor latency, live KVM device
-behavior, or the removed fixture's performance bounds.
+The [validation workflow](../../.github/workflows/tengri-validation.yml) checks the controller, guest and
+generated CRD. On `main`, the [image workflow](../../.github/workflows/tengri-images.yml) builds both native
+architectures, verifies the paired boot artifacts, signs the image indexes and retains them before exposing
+both images to Kargo. Live KVM checks require explicit device grants and paired images. Follow the
+[acceptance procedure](../../docs/tengri/operations.md#validation-and-acceptance).
 
 ## Editor sessions
 
@@ -600,6 +592,8 @@ keeps it attached through the one-minute authorization wait. Reconnect or Stop c
 wins, the worker checks the same promise for a response that arrived during replay before starting another wait.
 Stop retains authorization and reconciliation states instead
 of masking them as cancellation. Neither action releases a conversation whose effects remain unknown.
+If the worker cannot deliver Stop or read the outcome, it retains the turn in `needs_reconciliation`
+and backs off. A confirmed outcome takes precedence even if the interrupt failed.
 Drain old active workflows before changing the workflow journal or snapshot contract. Keep their journals on the
 workers that started them and preserve any native terminal receipts.
 
@@ -629,19 +623,19 @@ admission deadline, so a new login can replace an expired cancellation context. 
 that context. The run polls this short object call and retains sole ownership of native interruption and completion.
 The worker queues the conversation claim before preparing the authorized guest, allowing both to progress together.
 It waits for both before dispatch and records the execution-budget timestamp with the preparation result instead of
-adding a separate durable clock step. A rejected claim still removes its own sleep pin through terminal cleanup.
+adding a separate durable clock step. A rejected claim still removes its own run pin through terminal cleanup.
 It checks recorded Stop again after preparation and before dispatch, cancelling unstarted work without contacting Codex.
 Repeated observations return only changed controls. Stop does not release the conversation after an interrupt acknowledgement: the worker waits for
 the exact terminal receipt with confirmed command cleanup. Native interrupted history alone retains cancellation
-and the sleep pin. Snapshot sleep pauses execution; Stop remains pending until resume can confirm interruption
+and the run pin. When execution is paused, Stop remains pending until the guest can confirm interruption
 of the preserved turn. Ofz's completed-removal record proves permanent workspace destruction and closes abandoned
 runs; a missing Kubernetes object supplies no such proof. Unknown outcomes retain that conversation claim. The desktop
-displays waiting, recovery, approval, cancellation, and reconciliation states. Active work pins a
-MicroVM annotation before dispatch. Idle sleep must claim that same field with a UID/resource-version CAS before
-requesting an Ofz stop, so an old idle decision cannot sleep a concurrent admission. Automatic idle sleep respects
-the pin even while the worker is down. Explicit sleep, removal, and Ofz revocation retain their lifecycle authority.
-The sleep fence contains a set of active run IDs. Terminal cleanup removes only its own ID
-using MicroVM UID and resource-version preconditions.
+displays waiting, recovery, approval, cancellation, and reconciliation states. Before dispatch, the worker records active run IDs
+in a MicroVM annotation. Terminal cleanup removes only its own ID
+using MicroVM UID and resource-version preconditions. Guest access reads only the runtime epoch, desired state,
+slot binding and readiness fields from the MicroVM. Pin cleanup reads and patches only metadata. A worker
+pinned to an earlier release can finish after the controller removes unrelated fields. Drain or rebind
+active runs before changing the fields in `GuestRuntime`.
 
 Runs have a 24-hour execution budget and a 30-minute approval wait budget. Expiry requests Stop and still requires a
 terminal outcome or permanent removal receipt. Restate retains completed run and control workflows for seven days.
@@ -652,8 +646,8 @@ read with exponential backoff capped at one second. Authority denials, missing o
 responses fail closed. Run submissions and controls are not replayed by this read recovery.
 Workspace claim returns the latest Stop with its result, avoiding a separate initial Stop call; the run still checks
 Stop after preparation and immediately before dispatch. The conversation-concurrency migration changes workspace state
-from a single claim to a map and changes the sleep pin to a JSON set. Drain active run and control invocations before
-registering this worker version, verify that the old sleep pin has cleared, and retain earlier versions for pinned history.
+from a single claim to a map and changes the run pin to a JSON set. Drain active run and control invocations before
+registering this worker version, verify that the old run pin has cleared, and retain earlier versions for pinned history.
 The controller and BFF must use the plural active-run RPC together; the singular RPC is removed.
 Unchanged observed state produces no repeated snapshot. Guest receipts and
 content-addressed attachments remain with the bounded 32 GiB retained home until owner deletion, preserving native

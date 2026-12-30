@@ -245,8 +245,16 @@ pub(crate) fn classify_agents_start_run_reconciliation(
             upstream_status: output.upstream_status,
         },
         Some(
-            "Pending" | "Running" | "Accepted" | "Succeeded" | "Failed" | "Cancelled"
-            | "needs_iteration" | "needs_human",
+            "Pending"
+            | "Queued"
+            | "Running"
+            | "Accepted"
+            | "Succeeded"
+            | "Failed"
+            | "Cancelled"
+            | "NeedsReconciliation"
+            | "needs_iteration"
+            | "needs_human",
         ) => ReconciliationOutcome::ConfirmedSucceeded(output),
         _ => ReconciliationOutcome::Unconfirmed,
     }
@@ -540,11 +548,13 @@ mod tests {
         let op = "11111111-1111-4111-8111-111111111111";
         for status in [
             "Pending",
+            "Queued",
             "Running",
             "Accepted",
             "Succeeded",
             "Failed",
             "Cancelled",
+            "NeedsReconciliation",
             "needs_iteration",
             "needs_human",
         ] {

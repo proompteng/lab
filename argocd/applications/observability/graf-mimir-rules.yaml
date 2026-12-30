@@ -47,7 +47,15 @@ data:
             annotations:
               summary: Retained Bayn research attempts lack verified prices
               description: >-
-                Unpriced retained attempts: {{ with query "max(bayn_research_unpriced_attempts)" }}{{ . | first | value }}{{ else }}unavailable{{ end }};
+                Unpriced retained attempts: {{ with query "max(bayn_research_unpriced_attempts)" }}{{ . | first | value }}{{ else }}unavailable{{ end }}
+                (missing_allocation: {{ with query `max(bayn_research_unpriced_by_reason{reason="missing_allocation"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }},
+                incomplete: {{ with query `max(bayn_research_unpriced_by_reason{reason="incomplete"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }},
+                unexplained: {{ with query `max(bayn_research_unpriced_by_reason{reason="unexplained"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }};
+                active: {{ with query `max(bayn_research_receipts_by_cost_status{contract="active",status="unpriced"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }},
+                historical: {{ with query `max(bayn_research_receipts_by_cost_status{contract="historical",status="unpriced"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }});
+                verified priced attempts: active {{ with query `max(bayn_research_receipts_by_cost_status{contract="active",status="verified_priced"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }},
+                historical {{ with query `max(bayn_research_receipts_by_cost_status{contract="historical",status="verified_priced"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }};
+                newest unpriced timestamp: {{ with query "max(bayn_research_last_unpriced_timestamp_seconds)" }}{{ . | first | value | printf "%.0f" }}{{ else }}unavailable{{ end }};
                 ambiguous claims: {{ with query "max(bayn_research_ambiguous_attempts)" }}{{ . | first | value }}{{ else }}unavailable{{ end }};
                 oldest pending priced expense: {{ with query "max(bayn_research_oldest_pending_expense_seconds)" }}{{ . | first | value }}{{ else }}unavailable{{ end }} seconds.
                 Unpriced evidence can be historical and is not an expense-projection backlog. Unknown costs prevent a fully costed comparison; inspect immutable run allocation and receipt evidence before any recovery.
@@ -55,6 +63,7 @@ data:
           - alert: BaynResearchCostCoverageDegraded
             expr: |
               max(bayn_research_unpriced_attempts) > min_over_time((max(bayn_research_unpriced_attempts))[1h:])
+              or max(bayn_research_unpriced_by_reason{reason="unexplained"}) > 0
               or max(bayn_research_ambiguous_attempts) > 0
               or max(bayn_research_oldest_pending_expense_seconds) > 300
             for: 10m
@@ -66,10 +75,18 @@ data:
             annotations:
               summary: Bayn research cost coverage is deteriorating
               description: >-
-                Unpriced retained attempts: {{ with query "max(bayn_research_unpriced_attempts)" }}{{ . | first | value }}{{ else }}unavailable{{ end }};
+                Unpriced retained attempts: {{ with query "max(bayn_research_unpriced_attempts)" }}{{ . | first | value }}{{ else }}unavailable{{ end }}
+                (missing_allocation: {{ with query `max(bayn_research_unpriced_by_reason{reason="missing_allocation"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }},
+                incomplete: {{ with query `max(bayn_research_unpriced_by_reason{reason="incomplete"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }},
+                unexplained: {{ with query `max(bayn_research_unpriced_by_reason{reason="unexplained"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }};
+                active: {{ with query `max(bayn_research_receipts_by_cost_status{contract="active",status="unpriced"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }},
+                historical: {{ with query `max(bayn_research_receipts_by_cost_status{contract="historical",status="unpriced"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }});
+                verified priced attempts: active {{ with query `max(bayn_research_receipts_by_cost_status{contract="active",status="verified_priced"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }},
+                historical {{ with query `max(bayn_research_receipts_by_cost_status{contract="historical",status="verified_priced"})` }}{{ . | first | value }}{{ else }}unavailable{{ end }};
+                newest unpriced timestamp: {{ with query "max(bayn_research_last_unpriced_timestamp_seconds)" }}{{ . | first | value | printf "%.0f" }}{{ else }}unavailable{{ end }};
                 ambiguous claims: {{ with query "max(bayn_research_ambiguous_attempts)" }}{{ . | first | value }}{{ else }}unavailable{{ end }};
                 oldest pending priced expense: {{ with query "max(bayn_research_oldest_pending_expense_seconds)" }}{{ . | first | value }}{{ else }}unavailable{{ end }} seconds.
-                Unpriced attempts increased within the last hour, claims are ambiguous, or priced expenses remain unposted. Inspect the worker and immutable allocation evidence; never substitute a zero price for an unknown cost.
+                Unpriced attempts increased within the last hour, unexplained unpriced receipts exist, claims are ambiguous, or priced expenses remain unposted. Inspect the worker and immutable allocation evidence; never substitute a zero price for an unknown cost.
               runbook_url: docs/bayn/jev-optimization.md#research-cost-coverage-triage
       - name: flamingo.rules
         rules:
@@ -1665,7 +1682,10 @@ data:
             annotations:
               summary: Torghut WS forwarder not ready
               description: |
-                No reachable torghut-ws target reports healthy readiness for 2 minutes while the deployment is enabled. Inspect /readyz Alpaca, Kafka and market-data-channel gates. Missing readiness telemetry also fails this check; it runs overnight for crypto feeds.
+                No reachable torghut-ws target reported healthy readiness for 2 minutes.
+                Check torghut_ws_readyz_error_class and /readyz for the affected Alpaca,
+                Kafka or market-data channel. A quiet channel can fail readiness even
+                when Kafka is healthy. This also checks missing telemetry and overnight crypto feeds.
               runbook_url: docs/torghut/design-system/v1/operations-ws-connection-limit-and-auth.md
           - alert: TorghutWSContainerRestarts
             expr: |
@@ -3731,6 +3751,36 @@ data:
               summary: Bayn durable execution controller is overdue
               description: The active Restate execution controller has remained past its durable next-due time, or its last completion when no next-due time is recorded, longer than Bayn's configured stall threshold for one minute.
               runbook_url: docs/runbooks/bayn-cycle-operations.md
+          - alert: BaynPremarketReplayMissing
+            expr: |
+              (
+                max(bayn_execution_session_submission_open_timestamp_seconds{job="bayn",namespace="bayn",service="bayn"})
+                - time() <= 300
+              )
+              and on()
+              (
+                max(bayn_execution_session_submission_open_timestamp_seconds{job="bayn",namespace="bayn",service="bayn"})
+                - time() > 0
+              )
+              unless on()
+              (
+                sum(ci_jobs_completed{workflow="bayn-premarket.yml",job_family="replay",event="workflow_dispatch",window="1h",outcome="success"}) > 0
+              )
+            for: 0s
+            labels:
+              severity: critical
+              team: trading
+              service: bayn
+              notify: email
+            annotations:
+              email_title: Bayn premarket replay deadline
+              summary: BAYN lacks a successful premarket replay
+              description: |
+                No successful strict preopen BAYN replay job (`job_family="replay"`) dispatched by
+                `arc/bayn-premarket-dispatch` was visible in the last hour.
+                This check also clears at the open. Verify the CronJob dispatch, workflow completion time,
+                and the BaynJevRehearsal/daily/status receipt. This alert does not change trading authority.
+              runbook_url: docs/runbooks/bayn-cycle-operations.md
           - alert: BaynExecutionWindowUnready
             expr: |
               (
@@ -3967,10 +4017,13 @@ data:
               service: bayn
               notify: email
             annotations:
-              summary: Bayn runtime is degraded
+              email_title: Bayn readiness check (5 min hold)
+              summary: Bayn reported a runtime readiness failure
               description: |
-                Bayn readiness is blocked by a required dependency, autonomous-loop,
-                or broker-read/account-binding failure.
+                Check /v1/status for dependency, controller and broker read failures.
+                Compare the last successful broker observation with the controller pass.
+                Firing is retained for 5 minutes after the condition clears. Verify current
+                readiness before intervening.
               runbook_url: docs/runbooks/bayn-cycle-operations.md
           - alert: BaynRepeatedEntryExpiry
             expr: |
@@ -4016,6 +4069,33 @@ data:
                 of profitable opportunities. Inspect original input, inference, admission and submission
                 deadlines and source revisions. Missing telemetry is unknown, not a successful outcome.
               runbook_url: docs/runbooks/bayn-cycle-operations.md
+          - alert: BaynReleasedStopGap
+            expr: |
+              max by (job, namespace, service) (
+                (bayn_cycle_released_stop_gap_seconds{job="bayn",namespace="bayn",service="bayn"} > 15)
+                and on(job, namespace, service, instance)
+                (bayn_cycle_observation_available{job="bayn",namespace="bayn",service="bayn"} == 1)
+                and on(job, namespace, service, instance)
+                (up{job="bayn",namespace="bayn",service="bayn"} == 1)
+                and on(job, namespace, service, instance)
+                (time() - bayn_runtime_projection_timestamp_seconds{job="bayn",namespace="bayn",service="bayn"} < 90)
+                and on(job, namespace, service, instance)
+                (time() - bayn_runtime_projection_timestamp_seconds{job="bayn",namespace="bayn",service="bayn"} >= -5)
+              )
+            for: 0s
+            labels:
+              severity: warning
+              team: trading
+              service: bayn
+              notify: email
+            annotations:
+              summary: Bayn waited over 15 seconds for a replacement after a stop cancellation
+              email_title: Bayn stop replacement delay (active or recent)
+              description: |
+                Check residual shares and live orders immediately. In bayn_cycle_released_stop_gap_seconds,
+                awaiting means fills show exposure without confirmed replacement and broker events may be late.
+                Confirmed measures a broker-timed gap ending in the last two minutes. Check both before acting.
+              runbook_url: docs/runbooks/bayn-cycle-operations.md
           - alert: BaynCycleStalled
             expr: |
               max by (job, namespace, service) (
@@ -4055,11 +4135,15 @@ data:
               service: bayn
               notify: email
             annotations:
+              email_title: Bayn execution check (5 min hold)
               summary: Bayn reported a fail-closed execution condition
               description: |
                 Bayn observed a durable blocked cycle or a fail-closed authority,
                 reconciliation, or mutation condition. This does not necessarily mean
                 a terminal cycle failure. Check cycle.reason and the matching cycle/trace.
+                For MULTIPLE_UNFINISHED_CYCLES, verify fresh broker reads, concurrent
+                position coverage and reconciliation. The current cycle can show zero
+                fills while earlier positions remain open.
                 Firing is retained for 5 minutes after the condition clears; notification
                 time is not incident onset or duration. Follow the runbook to verify recovery.
               runbook_url: docs/runbooks/bayn-cycle-operations.md
@@ -4090,7 +4174,19 @@ data:
               notify: email
             annotations:
               summary: Bayn execution controller is repeatedly failing a stage
-              description: A cycle pass, broker reconciliation stage, or liquidation snapshot read recorded an estimated four or more failures or interruptions per three minutes for one minute. Compare the stage rates, controller observations and corresponding worker logs before intervening.
+              email_title: >-
+                {{- with query `topk(1, bayn:execution_controller_stage_errors:increase3m{namespace="bayn",service="bayn-execution-controller"} >= 4)` -}}
+                {{- $stage := . | first | label "stage" -}}
+                {{- if eq $stage "bayn.reconciliation.broker-snapshot" -}}Bayn broker snapshot errors
+                {{- else if eq $stage "bayn.market-data.snapshot" -}}Bayn close quote errors
+                {{- else if eq $stage "bayn.reconciliation.persist" -}}Bayn reconciliation write errors
+                {{- else -}}Bayn cycle pass errors{{- end -}}
+                {{- else -}}Bayn controller errors{{- end -}}
+              description: >-
+                For at least one minute, a stage registered an estimated four or more errors or interruptions in a rolling three-minute window.
+                {{ range query `sum by (operation, failure_reason) (increase(bayn_broker_observation_captures_total{namespace="bayn",service="bayn-execution-controller",outcome="capture_failed"}[3m])) > 0` | sortByLabel "failure_reason" }}Recent capture failure at {{ .Labels.operation }} ({{ .Labels.failure_reason }}). {{ end -}}
+                {{ with query `max(bayn_reconciliation_age_seconds{namespace="bayn",service="bayn"} > bayn_reconciliation_stale_threshold_seconds{namespace="bayn",service="bayn"})` }}A Bayn replica reports stale reconciliation. Saved position counts may be outdated. {{ end -}}
+                Check the controller trace and verify current broker positions and orders before intervening.
               runbook_url: docs/runbooks/bayn-cycle-operations.md
               dashboard_url: https://grafana.ide-newton.ts.net/d/bayn-multi-sleeve-operations
           - alert: AutoOntologyDeploymentUnavailable

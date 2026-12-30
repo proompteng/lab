@@ -9,6 +9,9 @@ const DEFAULT_OPENAI_EMBEDDING_TIMEOUT_MS = 15_000
 const DEFAULT_OPENAI_EMBEDDING_MAX_INPUT_CHARS = 60_000
 const DEFAULT_MEMORIES_IVFFLAT_PROBES = 10
 const MAX_MEMORIES_IVFFLAT_PROBES = 200
+const DEFAULT_KNOWLEDGE_RECALL_TIMEOUT_MS = 4_000
+const MIN_KNOWLEDGE_RECALL_TIMEOUT_MS = 250
+const MAX_KNOWLEDGE_RECALL_TIMEOUT_MS = 12_000
 
 const normalizeNonEmpty = (value: string | undefined | null) => {
   const normalized = value?.trim()
@@ -43,6 +46,7 @@ const resolveEmbeddingDefaults = (apiBaseUrl: string) => {
 
 export type EmbeddingConfig = {
   apiBaseUrl: string
+  interactiveApiBaseUrl: string
   apiKey: string | null
   model: string
   dimension: number
@@ -59,9 +63,11 @@ export const resolveEmbeddingConfig = (env: EnvSource = process.env): EmbeddingC
     normalizeNonEmpty(env.OPENAI_API_BASE_URL) ??
     normalizeNonEmpty(env.OPENAI_API_BASE)
   const apiBaseUrl = explicitBaseUrl ?? DEFAULT_OPENAI_API_BASE_URL
+  const interactiveApiBaseUrl = normalizeNonEmpty(env.OPENAI_EMBEDDING_INTERACTIVE_API_BASE_URL) ?? apiBaseUrl
   const defaults = resolveEmbeddingDefaults(apiBaseUrl)
   return {
     apiBaseUrl,
+    interactiveApiBaseUrl,
     apiKey: normalizeNonEmpty(env.OPENAI_API_KEY),
     model: normalizeNonEmpty(env.OPENAI_EMBEDDING_MODEL) ?? defaults.model,
     dimension: parsePositiveInt('OPENAI_EMBEDDING_DIMENSION', env.OPENAI_EMBEDDING_DIMENSION, defaults.dimension),
@@ -80,6 +86,18 @@ export const resolveEmbeddingConfig = (env: EnvSource = process.env): EmbeddingC
     allowDevFallback: env.NODE_ENV !== 'production',
   }
 }
+
+export const resolveKnowledgeRecallTimeoutMs = (
+  env: EnvSource = process.env,
+  fallback = DEFAULT_KNOWLEDGE_RECALL_TIMEOUT_MS,
+) =>
+  Math.max(
+    MIN_KNOWLEDGE_RECALL_TIMEOUT_MS,
+    Math.min(
+      MAX_KNOWLEDGE_RECALL_TIMEOUT_MS,
+      parsePositiveInt('AGENTS_HINDSIGHT_RECALL_TIMEOUT_MS', env.AGENTS_HINDSIGHT_RECALL_TIMEOUT_MS, fallback),
+    ),
+  )
 
 export const resolveMemoriesIvfflatProbes = (
   env: EnvSource = process.env,

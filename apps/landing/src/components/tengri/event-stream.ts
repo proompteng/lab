@@ -1,3 +1,5 @@
+import { hasDesignSamples } from './design-samples'
+
 type EventStreamHandlers = {
   onOpen(): void
   onMessage(message: MessageEvent<string>): void
@@ -9,6 +11,17 @@ export function watchTengriEvents(url: () => string, handlers: EventStreamHandle
   let retry: ReturnType<typeof setTimeout> | undefined
   let retryDelay = 1_000
   let stopped = false
+
+  // The local catalog is a fixed snapshot. A read-only render cannot wait
+  // for an open-ended HTTP stream to finish.
+  if (process.env.NODE_ENV === 'development' && hasDesignSamples()) {
+    queueMicrotask(() => {
+      if (!stopped) handlers.onOpen()
+    })
+    return () => {
+      stopped = true
+    }
+  }
 
   const connect = () => {
     if (stopped) return

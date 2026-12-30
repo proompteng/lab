@@ -1,3 +1,8 @@
+import {
+  DeploymentScopeError,
+  hasAgentRunDeploymentScope,
+  parseAgentRunDeploymentScope,
+} from '../../deployment-mcp/scope'
 import { SWARM_LABEL } from '../../swarm/schema'
 import { asRecord, asString, readNested } from '../primitives'
 import {
@@ -5,8 +10,10 @@ import {
   durableJobReference,
   isRetryableRestateDispatchError,
   isStandaloneRestateRun,
+  RestateDispatchError,
   validateExecutionConfig,
 } from '../durable-agent-run/launch'
+import { isManagedRestateRun, type ManagedWorkflowState } from '../durable-agent-run/managed'
 import {
   classifyDurableAttemptFailure,
   DURABLE_NEEDS_RECONCILIATION_PHASE,
@@ -15,6 +22,7 @@ import {
 } from '../durable-agent-run/reconcile-recovery'
 import { isWorkspaceClaimBindingPendingError, parseAttemptGeneration } from '../durable-agent-run/workspace'
 import { extractAllowedImplementationSourceProviders, extractImplementationSourceProvider } from '../primitives-policy'
+import { ProviderAuthorizationError } from '../provider-auth/contract'
 import { type createKubernetesClient, isKubeConflict, RESOURCE_MAP } from '../kube-types'
 
 import { type Condition, upsertCondition } from './conditions'
@@ -187,9 +195,141 @@ type AgentRunReconcilerDependencies = {
       | { scope: 'repo'; repository: string; namespace: string },
   ) => void
   recordAgentRateLimitRejection?: (scope: 'cluster' | 'namespace' | 'repo', attributes: Record<string, string>) => void
+  workflowDurableEnabled?: boolean | (() => boolean)
+  swarmDurableEnabled?: boolean | (() => boolean)
+  managedDurableEnabled?: boolean | (() => boolean)
+  submitManagedRun?: (input: {
+    kube: KubeClient
+    agentRun: Record<string, unknown>
+    agent: Record<string, unknown>
+    provider: Record<string, unknown>
+    implementation: Record<string, unknown>
+    namespace: string
+    parameters: Record<string, string>
+    runtimeConfig: Record<string, unknown>
+    systemPrompt?: string | null
+    specHash: string
+  }) => Promise<RuntimeRef>
+  observeManagedRun?: (input: {
+    agentRun: Record<string, unknown>
+    runtimeRef: RuntimeRef
+    namespace: string
+  }) => Promise<ManagedWorkflowState | null>
+  cancelManagedRun?: (input: {
+    agentRun: Record<string, unknown>
+    runtimeRef: RuntimeRef
+    namespace: string
+    reasonCode: string
+  }) => Promise<void>
+  checkDeliveryReceiptVerification?: (agentRunUid: string) => Promise<{
+    verified: boolean
+    receiptId?: string | null
+    reason?: string
+  }>
 }
 
 const MAX_SUBMIT_STATUS_CONFLICT_RETRIES = 5
+const MAX_TRANSIENT_SUBMIT_RETRIES = 5
+const MAX_TRANSIENT_SUBMIT_WINDOW_MS = 60_000
+
+const TRANSIENT_SUBMIT_HTTP_STATUS_CODES = new Set([429, 500, 502, 503, 504])
+const PERMANENT_KUBE_STATUS_REASONS = new Set([
+  'BadRequest',
+  'Unauthorized',
+  'Forbidden',
+  'NotFound',
+  'AlreadyExists',
+  'Conflict',
+  'Invalid',
+  'UnprocessableEntity',
+  'MethodNotAllowed',
+])
+const TRANSIENT_KUBE_STATUS_REASONS = new Set([
+  'ServiceUnavailable',
+  'Timeout',
+  'ServerTimeout',
+  'TooManyRequests',
+  'InternalError',
+])
+const TRANSIENT_NETWORK_ERROR_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'EAI_AGAIN'])
+
+const parseNumericHttpStatus = (value: unknown): number | null => {
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599) {
+    return value
+  }
+  return null
+}
+
+const parseKubeErrorBody = (rawBody: unknown): Record<string, unknown> | null => {
+  if (typeof rawBody === 'string') {
+    try {
+      return asRecord(JSON.parse(rawBody))
+    } catch {
+      return null
+    }
+  }
+  return asRecord(rawBody)
+}
+
+export const isRetryableKubernetesSubmitError = (error: unknown): boolean => {
+  if (error instanceof ProviderAuthorizationError) {
+    return error.status === 503
+  }
+  if (error instanceof RestateDispatchError) {
+    return false
+  }
+
+  const record = asRecord(error)
+  const parsedBody = parseKubeErrorBody(record?.body)
+  const response = asRecord(record?.response)
+  const message = error instanceof Error ? error.message : String(error)
+
+  const messageStatusMatch = /\bHTTP(?:[- ]Code)?:?\s*(\d{3})\b/i.exec(message)
+  const messageStatus = messageStatusMatch ? parseNumericHttpStatus(Number(messageStatusMatch[1])) : null
+  const statusCode =
+    parseNumericHttpStatus(record?.code) ??
+    parseNumericHttpStatus(record?.statusCode) ??
+    parseNumericHttpStatus(record?.status) ??
+    parseNumericHttpStatus(response?.statusCode) ??
+    parseNumericHttpStatus(response?.status) ??
+    parseNumericHttpStatus(parsedBody?.code) ??
+    messageStatus
+
+  if (statusCode !== null) {
+    return TRANSIENT_SUBMIT_HTTP_STATUS_CODES.has(statusCode)
+  }
+
+  const errorCode = asString(record?.code)
+  const causeCode = asString(asRecord(record?.cause)?.code)
+  if (
+    (errorCode && TRANSIENT_NETWORK_ERROR_CODES.has(errorCode)) ||
+    (causeCode && TRANSIENT_NETWORK_ERROR_CODES.has(causeCode))
+  ) {
+    return true
+  }
+
+  const bodyReason = asString(parsedBody?.reason)
+  if (bodyReason) {
+    if (PERMANENT_KUBE_STATUS_REASONS.has(bodyReason)) return false
+    if (TRANSIENT_KUBE_STATUS_REASONS.has(bodyReason)) return true
+  }
+
+  if (
+    /admission webhook\b.*denied the request/i.test(message) ||
+    /\b(BadRequest|Unauthorized|Forbidden|NotFound|AlreadyExists|Conflict|InvalidSpec|UnprocessableEntity)\b/.test(
+      message,
+    )
+  ) {
+    return false
+  }
+
+  return (
+    /failed calling webhook/i.test(message) ||
+    /context deadline exceeded/i.test(message) ||
+    /\b(ServiceUnavailable|ServerTimeout|TooManyRequests|InternalError|Timeout)\b/.test(message) ||
+    /\b(ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b/.test(message)
+  )
+}
 
 const isSameRuntimeRef = (left: RuntimeRef, right: RuntimeRef) =>
   asString(left.type) === asString(right.type) &&
@@ -241,7 +381,76 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
     isJobFailed,
     recordAgentQueueDepth = () => {},
     recordAgentRateLimitRejection = () => {},
+    workflowDurableEnabled = false,
+    swarmDurableEnabled = false,
+    managedDurableEnabled = false,
+    submitManagedRun,
+    observeManagedRun,
+    cancelManagedRun,
+    checkDeliveryReceiptVerification,
   } = deps
+  const transientSubmitFailures = new Map<string, { retries: number; firstFailureAt: number; nextRetryAt: number }>()
+  const submitRetryKey = (namespace: string, agentRun: Record<string, unknown>) =>
+    asString(readNested(agentRun, ['metadata', 'uid'])) ||
+    `${namespace}/${asString(readNested(agentRun, ['metadata', 'name'])) ?? 'unknown'}`
+  const attachDeliveryVerificationCondition = async (
+    agentRun: Record<string, unknown>,
+    baseConditions: Condition[],
+    terminalPhase: 'Succeeded' | 'Failed' | 'Cancelled',
+  ): Promise<Condition[]> => {
+    if (!hasAgentRunDeploymentScope(agentRun)) return baseConditions
+    if (terminalPhase !== 'Succeeded') {
+      return upsertCondition(baseConditions, {
+        type: 'DeliveryVerified',
+        status: 'False',
+        reason: 'RunNotSucceeded',
+        message: `AgentRun terminated in phase ${terminalPhase}; production delivery is not verified.`,
+      })
+    }
+    const runUid = asString(readNested(agentRun, ['metadata', 'uid']))
+    if (!runUid || !checkDeliveryReceiptVerification) {
+      return upsertCondition(baseConditions, {
+        type: 'DeliveryVerified',
+        status: 'False',
+        reason: 'DeliveryNotVerified',
+        message:
+          'Job exited zero without a verified deployment MCP delivery receipt; Job exit alone does not count as production delivery.',
+      })
+    }
+    try {
+      const result = await checkDeliveryReceiptVerification(runUid)
+      if (result.verified) {
+        return upsertCondition(baseConditions, {
+          type: 'DeliveryVerified',
+          status: 'True',
+          reason: 'DeliveryReceiptVerified',
+          message: result.receiptId
+            ? `Verified deployment MCP delivery receipt ${result.receiptId}`
+            : 'Verified deployment MCP delivery receipt recorded',
+        })
+      }
+      return upsertCondition(baseConditions, {
+        type: 'DeliveryVerified',
+        status: 'False',
+        reason: result.reason ?? 'DeliveryNotVerified',
+        message:
+          'Job exited zero without a verified deployment MCP delivery receipt; Job exit alone does not count as production delivery.',
+      })
+    } catch {
+      return upsertCondition(baseConditions, {
+        type: 'DeliveryVerified',
+        status: 'False',
+        reason: 'ReceiptVerificationError',
+        message: 'Could not verify durable deployment MCP delivery receipt; treating delivery as unverified.',
+      })
+    }
+  }
+  const isWorkflowDurableEnabled = () =>
+    typeof workflowDurableEnabled === 'function' ? workflowDurableEnabled() : workflowDurableEnabled
+  const isSwarmDurableEnabled = () =>
+    typeof swarmDurableEnabled === 'function' ? swarmDurableEnabled() : swarmDurableEnabled
+  const isManagedDurableEnabled = () =>
+    typeof managedDurableEnabled === 'function' ? managedDurableEnabled() : managedDurableEnabled
   const recordTerminalIdempotency = async (namespace: string, run: Record<string, unknown>) => {
     const idempotencyKey = asString(readNested(run, ['spec', 'idempotencyKey']))
     const agentName = asString(readNested(run, ['spec', 'agentRef', 'name']))
@@ -307,12 +516,21 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
           const runtimeRef = parseRuntimeRef(status.runtimeRef)
           if (runtimeRef) {
             try {
-              await cancelRuntime({
-                runtimeRef,
-                namespace,
-                kube,
-                getTemporalClient: getTemporalClient as () => Promise<TemporalCancelClient>,
-              })
+              if (runtimeRef.managed === true && cancelManagedRun) {
+                await cancelManagedRun({
+                  agentRun,
+                  runtimeRef,
+                  namespace,
+                  reasonCode: 'spec_immutable_violation',
+                })
+              } else {
+                await cancelRuntime({
+                  runtimeRef,
+                  namespace,
+                  kube,
+                  getTemporalClient: getTemporalClient as () => Promise<TemporalCancelClient>,
+                })
+              }
             } catch (error) {
               console.warn('[agents] failed to cancel runtime after spec immutability violation', error)
             }
@@ -428,6 +646,35 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
     }
 
     if (deleting) {
+      transientSubmitFailures.delete(submitRetryKey(namespace, agentRun))
+      if (runtimeRef?.managed === true && cancelManagedRun) {
+        try {
+          await cancelManagedRun({
+            agentRun,
+            runtimeRef,
+            namespace,
+            reasonCode: 'run_deleting',
+          })
+        } catch (error) {
+          logAgentsControllerWarn('durable_managed_cleanup_failed', {
+            ...logContext,
+            error: error instanceof Error ? error.message : String(error),
+          })
+        }
+      }
+      if (
+        runtimeType === 'workflow' &&
+        readNested(agentRun, ['spec', 'runtime', 'config', 'execution']) === 'restate'
+      ) {
+        try {
+          await reconcileWorkflowRun(kube, agentRun, namespace, memories)
+        } catch (error) {
+          logAgentsControllerWarn('durable_workflow_cleanup_failed', {
+            ...logContext,
+            error: error instanceof Error ? error.message : String(error),
+          })
+        }
+      }
       if (isStandaloneRestateRun(agentRun) && runtimeRef?.recovery != null) {
         const pendingRecovery = parseDurablePendingRecovery(runtimeRef.recovery)
         if (pendingRecovery) {
@@ -473,6 +720,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
     }
 
     if (isAgentRunTerminalPhase(phase)) {
+      transientSubmitFailures.delete(submitRetryKey(namespace, agentRun))
       await recordTerminalIdempotency(namespace, agentRun)
 
       const retention = getAgentRunRetentionDecision(agentRun)
@@ -490,8 +738,9 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       phase,
     })
 
+    const isManagedRun = isManagedRestateRun(agentRun)
     let recoveredJob: Record<string, unknown> | null = null
-    if (!runtimeRef && runtimeType === 'job' && asString(metadata.uid)) {
+    if (!runtimeRef && runtimeType === 'job' && !isManagedRun && asString(metadata.uid)) {
       // A previous reconcile can create the deterministic Job without committing its reference.
       const jobName = makeName(name, 'job')
       const job = await kube.get('job', jobName, namespace)
@@ -725,13 +974,18 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       }
 
       const rawWorkflowSteps = readNested(spec, ['workflow', 'steps'])
+      const hasWorkflow = Array.isArray(rawWorkflowSteps) && rawWorkflowSteps.length > 0
+      const hasWorkflowLoop = hasWorkflow && rawWorkflowSteps.some((step) => asRecord(step)?.loop != null)
       const isSwarmRun = Boolean(asString(readNested(metadata, ['labels', SWARM_LABEL])))
       try {
         validateExecutionConfig({
           runtimeType,
           runtimeConfig,
-          hasWorkflow: Array.isArray(rawWorkflowSteps) && rawWorkflowSteps.length > 0,
+          hasWorkflow,
           isSwarm: isSwarmRun,
+          allowWorkflow: isWorkflowDurableEnabled() && !hasWorkflowLoop,
+          allowSwarm: isSwarmDurableEnabled(),
+          allowManaged: isManagedDurableEnabled(),
         })
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
@@ -825,31 +1079,33 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       if (runtimeType === 'job') {
         const loaded = await loadAgentProvider()
         if (!loaded) return
-        workloadImage = resolveJobImage(workload, loaded.provider)
-        if (!workloadImage) {
-          const message =
-            'spec.workload.image, AgentProvider.spec.workload.image, or AGENTS_AGENT_RUNNER_IMAGE is required for job runtime'
-          const updated = upsertCondition(conditions, {
-            type: 'InvalidSpec',
-            status: 'True',
-            reason: 'MissingWorkloadImage',
-            message,
-          })
-          logInvalidSpec('MissingWorkloadImage', message)
-          await setStatus(kube, agentRun, { observedGeneration, conditions: updated, phase: 'Failed' })
-          return
-        }
-        const imagePolicy = validateImagePolicy([{ image: workloadImage, context: 'job runtime' }])
-        if (!imagePolicy.ok) {
-          const updated = upsertCondition(conditions, {
-            type: 'InvalidSpec',
-            status: 'True',
-            reason: imagePolicy.reason,
-            message: imagePolicy.message,
-          })
-          logInvalidSpec(imagePolicy.reason, imagePolicy.message)
-          await setStatus(kube, agentRun, { observedGeneration, conditions: updated, phase: 'Failed' })
-          return
+        if (!isManagedRun) {
+          workloadImage = resolveJobImage(workload, loaded.provider)
+          if (!workloadImage) {
+            const message =
+              'spec.workload.image, AgentProvider.spec.workload.image, or AGENTS_AGENT_RUNNER_IMAGE is required for job runtime'
+            const updated = upsertCondition(conditions, {
+              type: 'InvalidSpec',
+              status: 'True',
+              reason: 'MissingWorkloadImage',
+              message,
+            })
+            logInvalidSpec('MissingWorkloadImage', message)
+            await setStatus(kube, agentRun, { observedGeneration, conditions: updated, phase: 'Failed' })
+            return
+          }
+          const imagePolicy = validateImagePolicy([{ image: workloadImage, context: 'job runtime' }])
+          if (!imagePolicy.ok) {
+            const updated = upsertCondition(conditions, {
+              type: 'InvalidSpec',
+              status: 'True',
+              reason: imagePolicy.reason,
+              message: imagePolicy.message,
+            })
+            logInvalidSpec(imagePolicy.reason, imagePolicy.message)
+            await setStatus(kube, agentRun, { observedGeneration, conditions: updated, phase: 'Failed' })
+            return
+          }
         }
       }
 
@@ -1026,6 +1282,30 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
           message: contractCheck.message,
         })
         logInvalidSpec(contractCheck.reason, contractCheck.message)
+        await setStatus(kube, agentRun, {
+          observedGeneration,
+          conditions: updated,
+          phase: 'Failed',
+          contract: contractStatus,
+        })
+        return
+      }
+
+      try {
+        parseAgentRunDeploymentScope(agentRun)
+      } catch (error) {
+        const reason =
+          error instanceof DeploymentScopeError && error.code === 'parameter_authority_escalation'
+            ? 'DeploymentAuthorityEscalation'
+            : 'InvalidDeploymentScope'
+        const message = error instanceof Error ? error.message : 'invalid deployment scope'
+        const updated = upsertCondition(conditions, {
+          type: 'InvalidSpec',
+          status: 'True',
+          reason,
+          message,
+        })
+        logInvalidSpec(reason, message)
         await setStatus(kube, agentRun, {
           observedGeneration,
           conditions: updated,
@@ -1266,12 +1546,35 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
         return
       }
 
+      if (runtimeType === 'job' && !isManagedRun) {
+        const pendingRetry = transientSubmitFailures.get(submitRetryKey(namespace, agentRun))
+        if (pendingRetry && Date.now() < pendingRetry.nextRetryAt) {
+          return pendingRetry.nextRetryAt
+        }
+      }
+
       const reservation = await reserveStart()
       if (!reservation.ok) return reservation.retryAt
       const acceptanceSpecHash = hashAgentRunImmutableSpec(agentRun)
       let newRuntimeRef: RuntimeRef
       try {
-        if (runtimeType === 'job') {
+        if (runtimeType === 'job' && isManagedRun) {
+          if (!submitManagedRun) {
+            throw new Error('Managed durable execution is not wired on this controller')
+          }
+          newRuntimeRef = await submitManagedRun({
+            kube,
+            agentRun,
+            agent: resolvedAgent,
+            provider: resolvedProvider,
+            implementation: implResource,
+            namespace,
+            parameters: resolvedParameters,
+            runtimeConfig,
+            systemPrompt: systemPromptResolution.resolvedSystemPrompt,
+            specHash: acceptanceSpecHash,
+          })
+        } else if (runtimeType === 'job') {
           newRuntimeRef = await submitJobRun(
             kube,
             agentRun,
@@ -1290,6 +1593,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
               systemPromptHash: systemPromptResolution.systemPromptHash,
               systemPromptRef: systemPromptResolution.systemPromptRef,
               specHash: acceptanceSpecHash,
+              ...(isSwarmRun && isSwarmDurableEnabled() ? { allowSwarmDurable: true } : {}),
             },
           )
         } else if (runtimeType === 'custom') {
@@ -1315,6 +1619,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
         }
       } catch (error) {
         reservation.release()
+        const runKey = submitRetryKey(namespace, agentRun)
         const message = error instanceof Error ? error.message : String(error)
         if (isRetryableRestateDispatchError(error) || isWorkspaceClaimBindingPendingError(error)) {
           const reason = isWorkspaceClaimBindingPendingError(error)
@@ -1336,13 +1641,65 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
           })
           return Date.now() + 5_000
         }
-        const updated = upsertCondition(baseConditions, {
+        if (runtimeType === 'job' && !isManagedRun && isRetryableKubernetesSubmitError(error)) {
+          const wallNow = Date.now()
+          const existing = transientSubmitFailures.get(runKey)
+          const existingBlocked = conditions.find(
+            (condition) =>
+              condition.type === 'Blocked' &&
+              condition.status === 'True' &&
+              (condition.reason === 'SubmitTransientError' || condition.reason === 'ProviderAuthorizationUnavailable'),
+          )
+          const nowMs = Date.parse(nowIso())
+          const blockedSinceMs = existingBlocked ? Date.parse(existingBlocked.lastTransitionTime) : Number.NaN
+          const persistedWindowExhausted =
+            Number.isFinite(nowMs) &&
+            Number.isFinite(blockedSinceMs) &&
+            nowMs - blockedSinceMs >= MAX_TRANSIENT_SUBMIT_WINDOW_MS
+          const nextRetries = (existing?.retries ?? 0) + 1
+          const firstFailureAt = existing?.firstFailureAt ?? wallNow
+          const windowExhausted = wallNow - firstFailureAt >= MAX_TRANSIENT_SUBMIT_WINDOW_MS || persistedWindowExhausted
+          if (!windowExhausted && nextRetries <= MAX_TRANSIENT_SUBMIT_RETRIES) {
+            const nextRetryAt = wallNow + 5_000
+            transientSubmitFailures.set(runKey, { retries: nextRetries, firstFailureAt, nextRetryAt })
+            const reason =
+              error instanceof ProviderAuthorizationError ? 'ProviderAuthorizationUnavailable' : 'SubmitTransientError'
+            const updated = upsertCondition(baseConditions, {
+              type: 'Blocked',
+              status: 'True',
+              reason,
+              message,
+            })
+            logBlocked(reason, message)
+            await setStatus(kube, agentRun, {
+              observedGeneration,
+              phase: 'Pending',
+              conditions: updated,
+              vcs: vcsStatus ?? undefined,
+              contract: contractStatus,
+            })
+            return nextRetryAt
+          }
+          transientSubmitFailures.delete(runKey)
+        }
+        transientSubmitFailures.delete(runKey)
+        const failedReason = error instanceof ProviderAuthorizationError ? error.reason : 'SubmitFailed'
+        const withAuthCondition =
+          error instanceof ProviderAuthorizationError
+            ? upsertCondition(baseConditions, {
+                type: 'ProviderAuthorization',
+                status: 'False',
+                reason: error.reason,
+                message,
+              })
+            : baseConditions
+        const updated = upsertCondition(withAuthCondition, {
           type: 'Failed',
           status: 'True',
-          reason: 'SubmitFailed',
+          reason: failedReason,
           message,
         })
-        logSubmitFailed('SubmitFailed', message)
+        logSubmitFailed(failedReason, message)
         await setStatus(kube, agentRun, {
           observedGeneration,
           phase: 'Failed',
@@ -1353,6 +1710,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
         })
         return
       }
+      transientSubmitFailures.delete(submitRetryKey(namespace, agentRun))
       // A rejected status write does not undo the start. Reconcile the already-created runtime instead.
       logSubmitted(newRuntimeRef)
       const submittedStatus = {
@@ -1369,12 +1727,12 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
           ? { systemPromptHash: systemPromptResolution.systemPromptHash }
           : {}),
       }
-      if (runtimeType === 'job') {
+      if (runtimeType === 'job' && newRuntimeRef.managed !== true) {
         await setStatus(kube, agentRun, submittedStatus)
         return
       }
 
-      // External runtimes (custom, temporal) cannot be rediscovered from Kubernetes if this status write conflicts.
+      // External and managed runtimes cannot be rediscovered from a Kubernetes Job if this status write conflicts.
       // Refresh the latest AgentRun resourceVersion and retry persisting the already-created runtimeRef in place.
       const cancelAbandonedSubmittedRuntime = async (reason: string) => {
         logAgentsControllerWarn('reconcile_submitted_runtime_abandoned', {
@@ -1386,12 +1744,21 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
           durationMs: Date.now() - reconcileStartedAt,
         })
         try {
-          await cancelRuntime({
-            runtimeRef: newRuntimeRef,
-            namespace,
-            kube,
-            getTemporalClient: getTemporalClient as () => Promise<TemporalCancelClient>,
-          })
+          if (newRuntimeRef.managed === true && cancelManagedRun) {
+            await cancelManagedRun({
+              agentRun,
+              runtimeRef: newRuntimeRef,
+              namespace,
+              reasonCode: 'runtime_abandoned',
+            })
+          } else {
+            await cancelRuntime({
+              runtimeRef: newRuntimeRef,
+              namespace,
+              kube,
+              getTemporalClient: getTemporalClient as () => Promise<TemporalCancelClient>,
+            })
+          }
         } catch (cancelError) {
           console.warn('[agents] failed to cancel abandoned submitted runtime after status conflict', cancelError)
         }
@@ -1467,7 +1834,8 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       return
     }
 
-    if (phase !== 'Running' && !isQueuedRun(agentRun)) return
+    const isManagedReconcilable = runtimeRef?.managed === true && phase === DURABLE_NEEDS_RECONCILIATION_PHASE
+    if (phase !== 'Running' && !isQueuedRun(agentRun) && !isManagedReconcilable) return
 
     if (isWorkflowRun && (phase === 'Running' || runtimeRef?.type === 'workflow')) {
       await reconcileWorkflowRun(kube, agentRun, namespace, memories)
@@ -1477,6 +1845,174 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
     if (!runtimeRef) return
 
     if (runtimeRef.type === 'job') {
+      if (runtimeRef.managed === true) {
+        if (!observeManagedRun) return
+        let managedState: ManagedWorkflowState | null
+        try {
+          managedState = await observeManagedRun({ agentRun, runtimeRef, namespace })
+        } catch (error) {
+          logAgentsControllerWarn('durable_managed_observe_failed', {
+            ...logContext,
+            error: error instanceof Error ? error.message : String(error),
+          })
+          return
+        }
+        if (!managedState) return
+        const nextRuntimeRef: RuntimeRef = {
+          ...runtimeRef,
+          attemptGeneration: managedState.attemptGeneration,
+          ...(managedState.finalOutputRef ? { resumeResultRef: managedState.finalOutputRef.refId } : {}),
+          ...(managedState.finalOutputRef ? { resumeResultDigest: managedState.finalOutputRef.sha256 } : {}),
+        }
+        if (managedState.phase === 'Succeeded') {
+          const updated = upsertCondition(
+            upsertCondition(conditions, {
+              type: 'Succeeded',
+              status: 'True',
+              reason: 'Completed',
+              message: 'Managed durable execution completed',
+            }),
+            { type: 'WaitingApproval', status: 'False', reason: 'Completed', message: '' },
+          )
+          logTerminalOutcome('Succeeded', 'Completed', 'Managed durable execution completed')
+          await setStatus(kube, agentRun, {
+            observedGeneration,
+            phase: 'Succeeded',
+            startedAt: asString(status.startedAt) ?? undefined,
+            finishedAt: nowIso(),
+            runtimeRef: nextRuntimeRef,
+            conditions: updated,
+            vcs: asRecord(status.vcs) ?? undefined,
+            ...(storedSpecHash ? { specHash: storedSpecHash } : {}),
+          })
+          return
+        }
+        if (managedState.phase === 'Stopped') {
+          if (managedState.terminalReasonCode === 'run_superseded') {
+            return
+          }
+          const terminalPhase = managedState.terminalReasonCode === 'run_deleting' ? 'Cancelled' : 'Failed'
+          const reason = managedState.terminalReasonCode ?? 'Stopped'
+          const message = `Managed durable execution stopped: ${reason}`
+          const updated = upsertCondition(conditions, {
+            type: terminalPhase,
+            status: 'True',
+            reason,
+            message,
+          })
+          logTerminalOutcome(terminalPhase, reason, message)
+          await setStatus(kube, agentRun, {
+            observedGeneration,
+            phase: terminalPhase,
+            reason,
+            message,
+            startedAt: asString(status.startedAt) ?? undefined,
+            finishedAt: nowIso(),
+            runtimeRef: nextRuntimeRef,
+            conditions: updated,
+            vcs: asRecord(status.vcs) ?? undefined,
+            ...(storedSpecHash ? { specHash: storedSpecHash } : {}),
+          })
+          return
+        }
+        if (managedState.phase === 'Failed' || managedState.phase === 'Cancelled') {
+          const terminalPhase = managedState.phase
+          const reason =
+            managedState.terminalReasonCode ?? (terminalPhase === 'Cancelled' ? 'Cancelled' : 'ManagedFailed')
+          const message = `Managed durable execution ${terminalPhase.toLowerCase()}: ${reason}`
+          const updated = upsertCondition(conditions, {
+            type: terminalPhase,
+            status: 'True',
+            reason,
+            message,
+          })
+          logTerminalOutcome(terminalPhase, reason, message)
+          await setStatus(kube, agentRun, {
+            observedGeneration,
+            phase: terminalPhase,
+            reason,
+            message,
+            startedAt: asString(status.startedAt) ?? undefined,
+            finishedAt: nowIso(),
+            runtimeRef: nextRuntimeRef,
+            conditions: updated,
+            vcs: asRecord(status.vcs) ?? undefined,
+            ...(storedSpecHash ? { specHash: storedSpecHash } : {}),
+          })
+          return
+        }
+        if (managedState.phase === 'NeedsReconciliation') {
+          const reason = managedState.terminalReasonCode ?? 'UnknownWriteOutcome'
+          const message = managedState.unknownOutcome
+            ? `Managed durable operation ${managedState.unknownOutcome.operationId} (${managedState.unknownOutcome.toolName}) requires reconciliation: ${reason}`
+            : `Managed durable execution requires reconciliation: ${reason}`
+          let updated = upsertCondition(conditions, {
+            type: DURABLE_NEEDS_RECONCILIATION_PHASE,
+            status: 'True',
+            reason,
+            message,
+          })
+          updated = upsertCondition(updated, { type: 'InProgress', status: 'False', reason, message })
+          updated = upsertCondition(updated, { type: 'Ready', status: 'False', reason, message })
+          await setStatus(kube, agentRun, {
+            observedGeneration,
+            phase: DURABLE_NEEDS_RECONCILIATION_PHASE,
+            reason,
+            message,
+            startedAt: asString(status.startedAt) ?? undefined,
+            runtimeRef: nextRuntimeRef,
+            conditions: updated,
+            vcs: asRecord(status.vcs) ?? undefined,
+            ...(storedSpecHash ? { specHash: storedSpecHash } : {}),
+          })
+          return
+        }
+        let updated = conditions
+        if (managedState.phase === 'WaitingApproval') {
+          updated = upsertCondition(updated, {
+            type: 'WaitingApproval',
+            status: 'True',
+            reason: managedState.pendingApproval?.toolName ?? 'ApprovalRequired',
+            message: managedState.pendingApproval
+              ? `Awaiting approval ${managedState.pendingApproval.approvalId} for tool ${managedState.pendingApproval.toolName}`
+              : 'Awaiting operator approval',
+          })
+        } else {
+          updated = upsertCondition(updated, { type: 'WaitingApproval', status: 'False', reason: 'None', message: '' })
+        }
+        if (managedState.phase === 'Paused') {
+          updated = upsertCondition(updated, {
+            type: 'Paused',
+            status: 'True',
+            reason: managedState.terminalReasonCode ?? 'Paused',
+            message: 'Managed durable execution paused',
+          })
+        } else {
+          updated = upsertCondition(updated, { type: 'Paused', status: 'False', reason: 'Running', message: '' })
+        }
+        if (phase === DURABLE_NEEDS_RECONCILIATION_PHASE) {
+          updated = upsertCondition(updated, {
+            type: DURABLE_NEEDS_RECONCILIATION_PHASE,
+            status: 'False',
+            reason: 'Resolved',
+            message: '',
+          })
+          updated = upsertCondition(updated, { type: 'InProgress', status: 'True', reason: 'Running', message: '' })
+        }
+        await setStatus(kube, agentRun, {
+          observedGeneration,
+          phase: 'Running',
+          reason: undefined,
+          message: undefined,
+          startedAt: asString(status.startedAt) ?? nowIso(),
+          runtimeRef: nextRuntimeRef,
+          conditions: updated,
+          vcs: asRecord(status.vcs) ?? undefined,
+          ...(storedSpecHash ? { specHash: storedSpecHash } : {}),
+        })
+        return
+      }
+
       const isDurableRestate = isStandaloneRestateRun(agentRun)
       const commitDurableNeedsReconciliation = async (reason: string, message: string) => {
         let updated = upsertCondition(conditions, {
@@ -1794,8 +2330,42 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
             )
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error)
-            if (isWorkspaceClaimBindingPendingError(error)) {
+            if (
+              isWorkspaceClaimBindingPendingError(error) ||
+              (error instanceof ProviderAuthorizationError && error.status === 503)
+            ) {
               return Date.now() + 5_000
+            }
+            if (error instanceof ProviderAuthorizationError) {
+              let deniedConditions = upsertCondition(conditions, {
+                type: 'ProviderAuthorization',
+                status: 'False',
+                reason: error.reason,
+                message,
+              })
+              deniedConditions = upsertCondition(deniedConditions, {
+                type: 'Recovering',
+                status: 'False',
+                reason: error.reason,
+                message,
+              })
+              deniedConditions = upsertCondition(deniedConditions, {
+                type: 'Failed',
+                status: 'True',
+                reason: error.reason,
+                message,
+              })
+              await setStatus(kube, agentRun, {
+                observedGeneration,
+                runtimeRef: { ...runtimeRef, recovery: null },
+                phase: 'Failed',
+                startedAt: status.startedAt,
+                finishedAt: nowIso(),
+                conditions: deniedConditions,
+                vcs: asRecord(status.vcs) ?? undefined,
+                ...(storedSpecHash ? { specHash: storedSpecHash } : {}),
+              })
+              return
             }
             const reason = /workspace pvc/i.test(message) ? 'WorkspaceBindingBroken' : 'CheckpointInputConflict'
             await commitDurableNeedsReconciliation(reason, message)
@@ -1861,12 +2431,16 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
           if (storedRunnerStatus) {
             const runnerOutcome = runnerStatusToTerminalOutcome(storedRunnerStatus)
             const terminalMessage = runnerOutcome.message ?? message
-            const terminalConditions = upsertCondition(warningConditions, {
-              type: runnerOutcome.conditionType,
-              status: 'True',
-              reason: runnerOutcome.reason,
-              message: runnerOutcome.message,
-            })
+            const terminalConditions = await attachDeliveryVerificationCondition(
+              agentRun,
+              upsertCondition(warningConditions, {
+                type: runnerOutcome.conditionType,
+                status: 'True',
+                reason: runnerOutcome.reason,
+                message: runnerOutcome.message,
+              }),
+              runnerOutcome.phase,
+            )
             const runnerArtifacts = runnerStatusOutputArtifacts(storedRunnerStatus)
             logTerminalOutcome(runnerOutcome.phase, runnerOutcome.reason, terminalMessage)
             await setStatus(kube, agentRun, {
@@ -1944,12 +2518,16 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
         const terminalPhase = runnerOutcome?.phase ?? 'Succeeded'
         const terminalReason = runnerOutcome?.reason ?? 'Completed'
         const terminalMessage = runnerOutcome?.message
-        const updated = upsertCondition(conditions, {
-          type: runnerOutcome?.conditionType ?? 'Succeeded',
-          status: 'True',
-          reason: terminalReason,
-          message: terminalMessage,
-        })
+        const updated = await attachDeliveryVerificationCondition(
+          agentRun,
+          upsertCondition(conditions, {
+            type: runnerOutcome?.conditionType ?? 'Succeeded',
+            status: 'True',
+            reason: terminalReason,
+            message: terminalMessage,
+          }),
+          terminalPhase,
+        )
         logTerminalOutcome(
           terminalPhase,
           terminalReason,
@@ -2000,6 +2578,43 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
               conditions: pendingConditions,
               vcs: asRecord(status.vcs) ?? undefined,
               ...(adoptedSpecHash ? { specHash: adoptedSpecHash } : {}),
+            })
+            return
+          }
+          if (classification.kind === 'needs_reconciliation') {
+            const runnerStatus = classification.runnerStatus
+            const runnerArtifacts = runnerStatusOutputArtifacts(runnerStatus)
+            let updated = upsertCondition(conditions, {
+              type: DURABLE_NEEDS_RECONCILIATION_PHASE,
+              status: 'True',
+              reason: classification.reason,
+              message: classification.message,
+            })
+            updated = upsertCondition(updated, {
+              type: 'InProgress',
+              status: 'False',
+              reason: classification.reason,
+              message: classification.message,
+            })
+            updated = upsertCondition(updated, {
+              type: 'Ready',
+              status: 'False',
+              reason: classification.reason,
+              message: classification.message,
+            })
+            await setStatus(kube, agentRun, {
+              observedGeneration,
+              phase: DURABLE_NEEDS_RECONCILIATION_PHASE,
+              reason: classification.reason,
+              message: classification.message,
+              runtimeRef,
+              conditions: updated,
+              vcs: asRecord(status.vcs) ?? undefined,
+              ...(adoptedSpecHash ? { specHash: adoptedSpecHash } : {}),
+              runner: runnerStatusForAgentRunStatus(runnerStatus),
+              ...(runnerArtifacts.length > 0
+                ? { artifacts: mergeAgentRunArtifacts(status.artifacts, runnerArtifacts) }
+                : {}),
             })
             return
           }

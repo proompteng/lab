@@ -96,13 +96,17 @@ do not replace an AgentRun proof.
 
 ### AgentRun triage access
 
-In `agents`, only `codex-auto-ontology-runner` has the dedicated `agentrun-triage` binding.
-The kubelet projects the normal Kubernetes API token for Codex alongside its separate Auto Ontology token.
-Use `agentctl run submit --agent agy-ultra --runtime job` for Google subscription runs. The runner
-uses a read-only session seed with ADC disabled and no automatic Kubernetes API token mount.
+In `agents`, `codex-auto-ontology-runner` and `agy-ultra` share the dedicated read-only `agentrun-triage` binding
+(in addition to `agentrun-cluster-reader`, which excludes Secrets and interactive pod subresources).
+Both ServiceAccounts keep `automountServiceAccountToken: false`; their `AgentProvider` workloads opt into
+`automountServiceAccountToken: true` so kubelet mounts the in-cluster Kubernetes API token alongside their
+independent audience-bound MCP tokens. The shared runner image bundles `kubectl` for read-only cluster, Argo CD,
+and Kargo diagnostics.
+Use `agentctl run submit --agent agy-ultra --runtime job` for personal Antigravity subscription runs. The runner
+keeps its read-only session seed, ADC disabled, and owner-only admission isolation.
 The observability proxy at `http://agents-observability-query.agents.svc.cluster.local:8080` accepts only GET requests
-to explicit query paths. It sets the Mimir and Alertmanager tenant to `anonymous`. The dashboards, ingestion, and
-administration services are not replaced.
+to explicit query paths from `agents-auto-ontology-mcp-gateway` and `codex`/`agy-ultra` AgentRun Pods. It sets the
+Mimir and Alertmanager tenant to `anonymous`. The dashboards, ingestion, and administration services are not replaced.
 
 For an authorized rollout, promote the Agents image and manifests together through Kargo. Verify the query Deployment
 and the two triage NetworkPolicies are present before syncing the reviewed kube-router revision that excludes these

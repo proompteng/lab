@@ -20,30 +20,54 @@ type Workflow = {
 }
 
 describe('Torghut CI toolchain contract', () => {
-  it('requires Torghut in the central queue gate and plans both validation paths', () => {
+  it('uses the central PR file list and plans both validation paths for queued revisions', () => {
     const torghut = Bun.YAML.parse(workflow) as Workflow
     const router = Bun.YAML.parse(readFileSync('.github/workflows/pull-request.yml', 'utf8')) as Workflow
-    expect(torghut.on).toHaveProperty('workflow_call')
+    expect(torghut.on).not.toHaveProperty('pull_request')
+    expect(torghut.on).toHaveProperty('workflow_call.inputs.changed_files_json.required', true)
     expect(router.jobs.torghut).toMatchObject({
-      if: "github.event_name == 'merge_group'",
+      needs: 'plan',
       uses: './.github/workflows/torghut-ci.yml',
+      with: { changed_files_json: '${{ needs.plan.outputs.changed_files }}' },
     })
+    expect(router.jobs.torghut.if).toContain("github.event_name == 'merge_group'")
+    expect(router.jobs.torghut.if).toContain("contains(fromJSON(needs.plan.outputs.delegated), 'torghut-ci')")
     expect(router.jobs['ci-pr'].needs).toContain('torghut')
     const gate = router.jobs['ci-pr'].steps?.find((step) => step.name === 'Enforce selected validation results')
     expect(gate?.env?.TORGHUT_RESULT).toBe('${{ needs.torghut.result }}')
-    expect(gate?.run).toContain('"${TORGHUT_RESULT}" != success')
-    expect(torghut.jobs['release-manifests'].if).toContain("github.event_name == 'merge_group'")
+    expect(torghut.jobs['release-manifests'].if).toBe(
+      "needs.changes.outputs.manifests == 'true' && github.event_name != 'workflow_dispatch'",
+    )
 
-    const plan = torghut.jobs.changes.steps?.find((step) => step.name === 'Check changed Torghut paths')?.run
-    if (!plan) throw new Error('Missing Torghut plan command')
+    const step = torghut.jobs.changes.steps?.find((step) => step.name === 'Check changed Torghut paths')
+    expect(step?.env?.CHANGED_FILES_JSON).toBe('${{ inputs.changed_files_json }}')
+    if (!step?.run) throw new Error('Missing Torghut plan command')
+    const plan = step.run
     const directory = mkdtempSync(join(tmpdir(), 'torghut-queue-plan-'))
     try {
       const output = join(directory, 'output')
-      const result = Bun.spawnSync(['bash', '-c', plan], {
-        env: { EVENT_NAME: 'merge_group', GITHUB_OUTPUT: output, PATH: process.env.PATH ?? '' },
-      })
-      if (result.exitCode !== 0) throw new Error(result.stderr.toString())
+      const run = (event: string, files: unknown) =>
+        Bun.spawnSync(['bash', '-c', plan], {
+          env: {
+            EVENT_NAME: event,
+            CHANGED_FILES_JSON: JSON.stringify(files),
+            GITHUB_OUTPUT: output,
+            RUNNER_TEMP: directory,
+            PATH: process.env.PATH ?? '',
+          },
+        })
+      expect(run('merge_group', []).exitCode).toBe(0)
       expect(readFileSync(output, 'utf8')).toBe('service=true\nmanifests=true\n')
+      rmSync(output)
+      const manifest = 'argocd/applications/torghut/old.yaml'
+      expect(
+        run('pull_request', [manifest, 'apps/docs/new.yaml', 'packages/scripts/src/torghut/a.test.ts']).exitCode,
+      ).toBe(0)
+      expect(readFileSync(output, 'utf8')).toBe('service=false\nmanifests=true\n')
+      rmSync(output)
+      expect(run('pull_request', [manifest, 'services/torghut/main.py']).exitCode).toBe(0)
+      expect(readFileSync(output, 'utf8')).toBe('service=true\nmanifests=true\n')
+      for (const bad of [[], [false], {}, ['unowned.md']]) expect(run('pull_request', bad).exitCode).not.toBe(0)
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }

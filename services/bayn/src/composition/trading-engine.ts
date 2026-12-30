@@ -43,18 +43,22 @@ export const makeTradingEngine = (input: TradingEngineInput) =>
         ...input.execution,
         brokerStateCache: makeBrokerStateCache(input.cycle.accountId, input.cycle.authorityGenerationHash),
         riskPolicy,
-        isCloseOnlyIntent: (intentId) =>
-          input.execution.intentStore
-            .read(intentId)
-            .pipe(
-              Effect.flatMap((stored) =>
-                Option.isSome(stored) &&
-                stored.value.intent.protection !== undefined &&
-                !isBracketProtection(stored.value.intent.protection)
-                  ? Effect.succeed(true)
-                  : input.cycle.executionCycleClosureStore.containsIntent(intentId),
-              ),
-            ),
+        isCloseOnlyIntent: (intentId, knownIntent) =>
+          knownIntent !== undefined
+            ? knownIntent.protection !== undefined && !isBracketProtection(knownIntent.protection)
+              ? Effect.succeed(true)
+              : input.cycle.executionCycleClosureStore.containsIntent(intentId)
+            : input.execution.intentStore
+                .read(intentId)
+                .pipe(
+                  Effect.flatMap((stored) =>
+                    Option.isSome(stored) &&
+                    stored.value.intent.protection !== undefined &&
+                    !isBracketProtection(stored.value.intent.protection)
+                      ? Effect.succeed(true)
+                      : input.cycle.executionCycleClosureStore.containsIntent(intentId),
+                  ),
+                ),
       }),
     ).pipe(
       Effect.mapError((cause) =>

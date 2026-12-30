@@ -1,4 +1,4 @@
-"""Unit tests for model-error-propagation.patch against Auto Ontology v1.3.0 pipeline."""
+"""Unit tests for model-error-propagation.patch against Auto Ontology v1.4.0 pipeline."""
 
 from __future__ import annotations
 
@@ -355,15 +355,13 @@ class ModelErrorPropagationPatchTests(unittest.TestCase):
                 }
             )
 
-    def test_kustomize_manifests_wire_model_error_patch_after_sql_routing(self) -> None:
+    def test_kustomize_manifests_wire_model_error_patch(self) -> None:
         kustomization = KUSTOMIZATION_PATH.read_text(encoding="utf-8")
         deployment_patch = DEPLOYMENT_PATCH_PATH.read_text(encoding="utf-8")
         self.assertIn("- model-error-propagation.patch", kustomization)
-        sql_idx = deployment_patch.index("patch -p1 -i /config/sql-routing.patch")
-        model_err_idx = deployment_patch.index(
-            "patch -p1 -i /config/model-error-propagation.patch"
-        )
-        self.assertGreater(model_err_idx, sql_idx)
+        self.assertNotIn("- sql-routing.patch", kustomization)
+        self.assertIn("patch -p1 -i /config/model-error-propagation.patch", deployment_patch)
+        self.assertNotIn("patch -p1 -i /config/sql-routing.patch", deployment_patch)
 
 
 if __name__ == "__main__":

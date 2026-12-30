@@ -2,8 +2,6 @@ import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
 import { cryptoMarketFixture } from '../testing/crypto-market-fixture'
 import { canonicalHashV1Result } from '../hash'
 import { studyRoundTrip } from './signal-study'
-import { matchedCalendarSessions, MatchedDataRole } from './matched-entry-study'
-import { continuousMarketHours } from '../market-hours'
 import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 
@@ -161,33 +159,3 @@ for (const symbol of ['BTC/USD', 'ETH/USD', 'SOL/USD'] as const) {
     expect(result.outcome).toMatchObject({ netExecutionPnlMicros: '-17809' })
   })
 }
-
-test('continuous frozen comparison registers five consecutive UTC days including weekends without a midnight close', () => {
-  const registration = {
-    schemaVersion: 'bayn.matched-entry-registration.v2' as const,
-    definitionHash: 'a'.repeat(64),
-    sourceRevision: 'b'.repeat(40),
-    protocolHash: 'c'.repeat(64),
-    registeredAt: '2026-10-08T23:00:00.000Z',
-    dataRole: MatchedDataRole.Prospective,
-    sessionDates: ['2026-10-09', '2026-10-10', '2026-10-11', '2026-10-12', '2026-10-13'] as const,
-    latencyMs: 100,
-    executionAssumptionsHash: 'd'.repeat(64),
-    latencyEvidenceHash: null,
-    capacityEvidenceHash: null,
-  }
-  expect(Result.getOrThrow(matchedCalendarSessions(registration, [continuousMarketHours]))).toHaveLength(5)
-  expect(
-    Result.isFailure(
-      matchedCalendarSessions({ ...registration, registeredAt: '2026-10-09T00:00:00.000Z' }, [continuousMarketHours]),
-    ),
-  ).toBeTrue()
-  expect(
-    Result.isFailure(
-      matchedCalendarSessions(
-        { ...registration, sessionDates: ['2026-10-09', '2026-10-12', '2026-10-13', '2026-10-14', '2026-10-15'] },
-        [continuousMarketHours],
-      ),
-    ),
-  ).toBeTrue()
-})

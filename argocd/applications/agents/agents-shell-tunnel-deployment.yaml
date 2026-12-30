@@ -26,7 +26,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: tunnel-client
-          image: ghcr.io/openai/tunnel-client:v0.0.15@sha256:119799b778ba8411a124f53588f9dc837fd62ba03e5fadf77d675123c92ab58e
+          image: ghcr.io/openai/tunnel-client:v0.0.23@sha256:6142bf2ce43d806076f2feaeb1517c526117febd68a6b458b7b9dc9d3225a1b7
           env:
             - name: CONTROL_PLANE_TUNNEL_ID
               value: "tunnel_6ac1804615c081918532d0d91b1b097d"

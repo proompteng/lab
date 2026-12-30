@@ -18,90 +18,59 @@ report command rejects them. Both artifacts publish as one commit- and run-bound
 workload credentials and network policies remain separate. Operator qualification commands need their existing
 explicit target configuration; the research service's scoped database identity is not a financial-report credential.
 
-## Daily paper sleeves and scorecard
+## Jev premarket rehearsal
 
-`bayn-daily-sleeves` is a dedicated `RestateDeployment` running `dist/restate-daily-sleeves-server.js` from the
-`bayn-research` image alias selected by the Bayn Kargo Stage. It serves the `BaynDailySleeves` Restate Virtual Object:
-`daily` owns planning and scorecards, while `macro-canary` and `macro-core` independently own opening dispatch and
-execution observations. It durably stores receipts, submission journals and scorecard JSON in Restate state
-and self-schedules weekdays at 20:20
-`America/New_York` (after the SIP embargo) via idempotent Restate delayed sends (`ensureScheduled` / `runScheduled`).
+The existing research worker hosts `BaynJevRehearsal/daily`. It uses the same provider, synthetic input and
+weekday 08:40 New York slot. Only a future slot can be armed. The read-only `status` handler returns the build,
+the next slot and the last receipt. Readiness checks that receipt independently of execution and replay.
 
-The former CronJobs' two receipt claims remain in the Bayn application for historical evidence. Both claims retain
-`Prune=false,Delete=false` and their original storage specs. The Restate worker reads and writes its own durable state.
+Only `bayn-research` sets `BAYN_JEV_REHEARSAL_ENABLED=true`. Check `POST /BaynJevRehearsal/daily/status`
+on Restate ingress for the next scheduled time. During rollback disable the probe through GitOps first,
+verify it has drained and avoid restoring another owner within the same slot. An ambiguous result stays unverified.
 
-Each daily run executes four durable steps in order:
-1. Standalone F4 (`macro-core`) in `--mode shadow` on Account #2 (`bayn-alpaca-macro-core-auth`) to capture a clean
-   pre-dispatch baseline snapshot before planning the opening orders (preserving an existing clean same-session baseline on
-   retries).
-2. Prepare `O1` (`macro-canary`) for isolated Paper Account #3 (`bayn-alpaca-macro-canary-auth`) with a $10,000
-   budget and empty-book bootstrap.
-3. Prepare promoted Macro V3 (`ALPHA-5A`, coordinated F4+O1) for isolated Paper Account #2
-   (`bayn-alpaca-macro-core-auth`) with a $10,000 budget, empty-book bootstrap and full QQQ eligibility.
-4. Daily scorecard (`runScorecard --postgres`) reading Paper Account #1's intraday audit (`BAYN_AUDIT_ACCOUNT_ID`) from
-   the TLS-verified PostgreSQL standby via the SELECT-only `bayn_audit_ro` login (`bayn-audit-ro-db`) alongside the
-   Restate-persisted sleeve receipts.
+## Feature flags and daily scorecard
 
-The plans retain their prior-close price limits and quantities and schedule an independent durable dispatch for each
-account two seconds after the provider's regular open. During the first minute, the worker verifies the account,
-available inventory, buying power, gross, broker clock and account-wide order occupancy before sending IOC limit orders.
-Dispatch stops at the window deadline or on an uncertain broker write. An acknowledged order can expire with zero fills.
+Bayn evaluates runtime strategy and execution-policy gates through the in-cluster Flipt v2 service
+(`http://feature-flags.feature-flags.svc.cluster.local:8013`) declared in
+[`argocd/applications/feature-flags/gitops/default/features.yaml`](../feature-flags/gitops/default/features.yaml).
+Both `bayn` (`deployment.yaml`) and `bayn-execution-controller` (`execution-controller.yaml`) configure
+`BAYN_FEATURE_FLAGS_*` with a 500 ms request timeout and 15 s cache TTL, paired with least-privilege TCP 8080 egress
+rules to `feature-flags/flipt-v2` in `networkpolicy.yaml` and `execution-controller-networkpolicy.yaml`. All `bayn_*`
+boolean flags default to `false` and fail closed to their disabled baseline if Flipt is unreachable.
 
-`bayn-daily-sleeves` never mounts `bayn-alpaca-auth` (Account #1) or `bayn-db-app` and verifies incoming Restate
-requests using `RESTATE_REQUEST_IDENTITY_KEYS`. Query current receipts and schedule state via the read-only shared
-handler `POST /BaynDailySleeves/daily/status` on Restate ingress.
+`bayn-daily-scorecard` (`daily-scorecard-worker.yaml`) is the dedicated read-only `RestateDeployment` running
+`node dist/restate-daily-sleeves-server.js` from the `bayn-research` image alias selected by the Bayn Kargo Stage. It
+hosts only `BaynDailySleeves` (`BaynDailySleeves/daily`), self-scheduled weekdays at 20:20 `America/New_York` (with its
+existing 05:20 and 06:50 fee-refresh follow-ups), reading Paper Account #1 (`BAYN_AUDIT_ACCOUNT_ID`) from the
+TLS-verified `bayn-db` standby replica via SELECT-only `bayn_audit_ro` (`bayn-audit-ro-db`) and archived IEX quotes from
+`torghut-clickhouse` via `bayn-clickhouse-auth` (`BAYN_GAIN_CLICKHOUSE_*`). It verifies incoming Restate requests with
+`RESTATE_REQUEST_IDENTITY_KEYS`, sends traces to `bayn-telemetry` and errors to GlitchTip, and holds no Alpaca/broker
+credentials, no `bayn-db-app` secret, and no `bayn-egress-proxy` access. The `bayn-research` image also retains the
+read-only `dist/bayn-daily-scorecard.js` CLI for on-demand standby audits.
 
-The recurring handler arms the following weekday before current-session work. Same-session retries preserve the
-dispatch journal, including uncertain requests whose broker history may become visible later. Paper acknowledgements
-produce `phase: submitted` with `ok: false`; an empty plan is `idle`. A submission receipt is not a fill receipt.
+Paired least-privilege networking lives in `daily-scorecard-networkpolicy.yaml` (`bayn-daily-scorecard` egress and
+replica-only `bayn-db-daily-scorecard-ingress`) and
+`argocd/applications/torghut/clickhouse/bayn-daily-scorecard-networkpolicy.yaml` (ClickHouse TCP 8123 ingress). Because
+`argocd/applications/bayn` promotes via `kargo/bayn` while `argocd/applications/torghut/clickhouse` promotes via
+`kargo/torghut`, ensure the Torghut promotion also includes `torghut-clickhouse-bayn-daily-scorecard-ingress` so
+`positionGains` quote reads stay reachable after cutover.
 
-Startup waits for a valid schedule and the `bayn.daily-sleeves-bootstrap.v2` acknowledgement from `ensureScheduled`.
-The handler requests recovery of both opening schedules and arms the intraday shadows. During a rollout the worker
-retries older responses within the startup budget. Read each object's status to verify its next run.
+Safe Restate cutover from retired `bayn-intraday-shadow` (do **not** cancel, kill, or unregister `BaynDailySleeves`):
 
-### Intraday shadow results
-
-The same worker hosts `BaynIntradayShadow/iex` on its own schedule. It measures sector catch-up (`W92-06`),
-core catch-up (`W81-01`) and opening gaps with a conditional QQQ hedge (`W9-1`). The object uses the existing W10
-admission order and a separate unit of starting capital for each strategy. It reads market data only and never
-submits orders. The primary paper strategy runs independently.
-
-Use the two read-only handlers on Restate ingress.
-
-- POST `/BaynIntradayShadow/iex/status` with `{}` for the exchange session, next wake in Unix milliseconds, pending
-  decision, latest recorded day and any scheduler fault. Preparation starts 15 minutes before the regular open.
-- POST `/BaynIntradayShadow/iex/results` with `{"session":"YYYY-MM-DD"}` for that New York trading date.
-  A null result means preparation has not completed. Each day retains the 40-session history hash, decision times,
-  input hashes, source revisions, bar coverage, tickets, quote misses and per-strategy scores. A late or missed
-  check, a wholly missing bar interval, an unpriced admitted entry or an open position leaves the day incomplete.
-
-The first check runs five seconds after the first regular minute closes. The worker records each opening minute
-through minute 120, then five-minute closes and the last four pre-close minutes. Prices use the first eligible
-IEX ask for a buy or bid for a sale strictly after the decision, within ten seconds and before the close.
-A paired hedge requires both quotes. Displayed prices do not guarantee fills or depth. Scores use basis points
-of starting capital. Net subtracts one basis point per side from simulated P&L, with five and ten basis point
-round-trip stress cases. Open positions leave net unset.
-
-Twenty minutes after close, `comparison` reprices closed tickets against historical consolidated quotes at the
-same decision times and share quantities. Compare `iex` and `sip` only on the reported matched subset. Missing
-quotes remain visible. This comparison never changes forward tickets.
-
-Before dispatch, the owning Restate object binds the plan hash, account, session, original requests and initial
-positions and schedules read-only execution observations at the regular open plus 10 and 30 minutes and the verified
-close plus 15 minutes. Previously staged opening plans without a verified close retain only the two open-relative
-observations. There are at most three observations, using only PAPER broker GETs with a cancellable 12-second deadline. `filled`
-requires exact order terms, complete quantities, in-limit fill prices in the bound session, matching final positions
-and zero open orders. Terminal unfilled plans are `incomplete`; missing or contradictory evidence is `unresolved`,
-with unknown counts represented as `null`. These observations cannot submit replacement orders or qualify capital.
-
-Daily status resolves each dispatch owner's receipt by exact session and plan hash and exposes
-`latestCanaryExecution` and `latestV3Execution`. Read a retained plan through
-`POST /BaynDailySleeves/daily/paperExecution` with `{ "sleeve": "canary", "planSha256": "<retained hash>" }`
-(use `v3` for Macro V3). Results are archived by sleeve and plan hash. Startup verifies the canonical hashes of legacy
-dispatch receipts and schedules a read-only observation when due; their old `completed` phase is displayed as
-`submitted` until verified. A legacy receipt provides one post-open observation because it lacks a verified close.
-See the [November 30 investigation](../../../docs/bayn/incidents/2026-11-30-performance-and-execution.md) for the
-expired-order regression and release acceptance boundary.
+1. Read-only inventory via Restate Admin API: list deployments matching `bayn-intraday-shadow`, active/scheduled/paused
+   invocations for `BaynDailySleeves`, `BaynIntradayShadow`, and `BaynV4Shadow`, and any held VirtualObject locks.
+2. Promote the `bayn` cohort that deploys `RestateDeployment/bayn-daily-scorecard` (`dist/restate-daily-sleeves-server.js`
+   hosting `BaynDailySleeves` only) and prunes `RestateDeployment/bayn-intraday-shadow`. Confirm `bayn-daily-scorecard`
+   is registered and healthy and that `POST /BaynDailySleeves/daily/status` preserves the existing schedule.
+3. On Restate 1.8.1, scheduled or paused calls for removed handlers can retain object locks. Cancel/kill only verified
+   invocations for the two retired shadow services `BaynIntradayShadow` and `BaynV4Shadow` (**never** `BaynDailySleeves`,
+   `BaynBrokerObservations`, execution-controller handlers, `BaynJevRehearsal`, or `BaynResearchRun`) and confirm zero
+   remaining invocations or locks for those two shadow services.
+4. Unregister only the obsolete `bayn-intraday-shadow` deployment and the two retired shadow service registrations
+   (`BaynIntradayShadow`, `BaynV4Shadow`) in Restate Admin once drained.
+5. Verify `BaynDailySleeves/daily`, `bayn-db` (`bayn-audit-ro-db` replica-only), `torghut-clickhouse`
+   (`bayn-clickhouse-auth`), `bayn-research`, and on-demand `bayn-daily-scorecard` CLI remain intact; archived
+   historical receipts remain retained in object storage.
 
 ## Streaming broker delivery
 
@@ -238,11 +207,14 @@ source, projection and cursor records. Verify the promoted Bayn worker and broke
 revision, then verify the new worker owns broker observations before accepting its Activity receipts. The finite
 publication range and live heartbeat must both be accepted before the feed reports Activity readiness.
 
-During a PAPER revision change, a complete activity cursor gets up to 15 seconds (at most half the operation
-timeout) for the new feed to confirm its heartbeat before the first broker read. The wait holds no database
-transaction or broker claim. An absent or incomplete cursor uses the full history read immediately. Check
-`broker.activity_handoff_wait_ms` on the poll span, the fill-history request count and the time to exact
-reconciliation. An expired wait does not authorize use of the previous revision's feed.
+During a PAPER revision change, Bayn waits up to 15 seconds (at most half the operation timeout) for a
+complete activity cursor to receive a heartbeat from the new feed. While the previous session remains fresh
+and complete, the replacement also gets time to reconnect, up to 30 seconds total (at most one operation
+timeout). The wait ends as soon as the new session is ready. It holds no transaction or broker claim.
+An absent or incomplete cursor triggers full history reads immediately. The capture rechecks its own revision
+after claiming, even if the wait expired. Check `broker.activity_handoff_wait_ms` and
+`broker.activity_handoff_status` on the poll span, the fill-history request count and the time to exact
+reconciliation.
 
 Verify one durable cursor across a feed restart, inclusive redelivery with unchanged source and projection identities,
 and canonical PostgreSQL and TigerBeetle reconciliation for the same PAPER account. Use the
@@ -484,8 +456,11 @@ An endpoint without the identity header is rejected; research cannot fall back t
 OpenCode proposals use the independently released
 [`opencode-research` gateway](../../../services/opencode/README.md#retained-research-state).
 Its owning application defines the pinned binary, provider relay and state. Bayn retains the explicit policy,
-signed-run and receipt checks. Preserve `bayn-opencode-state` as unmounted recovery evidence; its old Bayn Deployment,
-Service and NetworkPolicy are retired. A healthy gateway or zero-cost response does not establish improvement.
+signed-run and receipt checks. The unmounted legacy PVCs (`bayn-opencode-state`,
+`bayn-macro-daily-sleeves-receipts`, and `bayn-macro-daily-sleeves-receipts-rbd`) were archived to private
+Ceph RGW with verified SHA-256 readback (see
+[`legacy-db-and-pvc-archive-2026-12-22.sha256`](../../../services/bayn/tools/operations/legacy-db-and-pvc-archive-2026-12-22.sha256))
+and their GitOps PVC manifests are retired. A healthy gateway or zero-cost response does not establish improvement.
 
 Original-session eligibility, preparation expenses and comparison requirements are described in the
 [research contract](../../../docs/bayn/jev-optimization.md). Invalidated or unsealed captures cannot establish

@@ -11,6 +11,7 @@ import { canonicalHashV1Result } from '../hash'
 import { decodeJevBatchPlan, JevCandidateResultStatus } from '../jev/batch'
 import { decodeJevResolution } from '../jev/resolution'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
+import { resetPublicSchema } from '../testing/postgres-schema.test-support'
 
 const hash = (input: unknown) => Result.getOrThrow(canonicalHashV1Result(input))
 const observedAt = '2026-09-28T14:24:38.364Z'
@@ -114,8 +115,7 @@ integration.each([false, true])(
     await Effect.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
+        yield* resetPublicSchema(sql)
         yield* sql`CREATE FUNCTION reject_evidence_mutation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'immutable'; END $$`
         yield* sql`CREATE TABLE autonomous_cycles (cycle_id text PRIMARY KEY, state text, terminal_at timestamptz)`
         yield* sql`CREATE TABLE authority_generations (generation_hash text PRIMARY KEY)`

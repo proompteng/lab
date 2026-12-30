@@ -16,6 +16,9 @@ inputs:
   dependency-aware-push:
     description: Compare resolved dependencies on push. Co-built images must use the same source paths and workspace union.
     default: 'false'
+  base-sha:
+    description: Optional explicit base commit SHA for range comparison (defaults to PR base or push before SHA).
+    default: ''
 outputs:
   affected:
     description: JSON mapping of target names to booleans.
@@ -37,6 +40,6 @@ runs:
         INPUT_ONLY_PATHS: ${{ inputs.only-paths }}
         INPUT_WORKFLOW: ${{ inputs.workflow }}
         INPUT_DEPENDENCY_AWARE_PUSH: ${{ inputs.dependency-aware-push }}
-        BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        BASE_SHA: ${{ inputs.base-sha || github.event.pull_request.base.sha || github.event.before }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       run: bun packages/scripts/src/ci/affected-inputs.ts

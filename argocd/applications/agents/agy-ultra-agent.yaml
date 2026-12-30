@@ -22,8 +22,14 @@ apiVersion: agents.proompteng.ai/v1alpha1
 kind: AgentProvider
 metadata:
   name: agy-ultra
+  annotations:
+    argocd.argoproj.io/sync-wave: '-4'
 spec:
   binary: /bin/bash
+  authorization:
+    mode: none
+    protectedVolumes:
+      - agy-ultra-shared-session
   argsTemplate:
     - -ec
     - |
@@ -39,7 +45,7 @@ spec:
       exec /usr/local/bin/agent-runner
   workload:
     serviceAccountName: agy-ultra
-    automountServiceAccountToken: false
+    automountServiceAccountToken: true
     serviceAccountToken:
       audience: agents.proompteng.ai/auto-ontology-mcp
       expirationSeconds: 600
@@ -57,7 +63,7 @@ spec:
   adapter:
     type: agy-cli
     agy:
-      model: gemini-4-neon
+      model: gemini-pro-orchestrator-neon
       effort: xhigh
       cwd: /workspace/lab
       adcAuth: false
@@ -70,6 +76,7 @@ spec:
           "mcpServers": {
             "auto_ontology": {
               "command": "/usr/local/bin/auto-ontology-mcp-bridge",
+              "timeoutSeconds": 120,
               "env": {
                 "AGENTS_MCP_IDENTITY_TOKEN_PATH": "/var/run/secrets/agents-auto-ontology-mcp/token"
               }
@@ -97,6 +104,14 @@ spec:
   providerRef:
     name: agy-ultra
   defaults:
-    systemPrompt: Implement the requested task following the repository instructions. Validate changes and report the results.
+    systemPrompt: |-
+      Implement the requested task following the repository instructions. Validate changes and report the results.
+
+      CI and merge discipline:
+      - Never run blocking CI watch/poll loops in shell commands (such as `gh pr checks --watch` or multi-minute `sleep` loops); use single-shot `gh pr checks` readback or `schedule` timers so steering directives are processed promptly.
+
+      Read-only triage:
+      - Use `kubectl -n <namespace> get`, `describe`, and `logs` with the in-cluster identity, or the `auto_ontology` MCP triage tools (`get_cluster_evidence`, `inspect_workload`, `query_metrics`, `query_logs`, `search_traces`, `inspect_alerting`).
+      - For direct read-only observability queries, send HTTP GET requests to `http://agents-observability-query.agents.svc.cluster.local:8080` (Mimir `/prometheus/api/v1/*`, Loki `/loki/api/v1/*`, Tempo `/api/*`, Alertmanager `/alertmanager/api/v2/*`, Grafana `/api/health`). Do not exec, read Secrets, or mutate cluster state.
   security:
     allowedServiceAccounts: [agy-ultra]

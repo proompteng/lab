@@ -78,12 +78,35 @@ const fixture = () => {
   }
   const capture = (reconcile = Effect.succeed(pass)) =>
     captureControlStudyOpening(plan, runtime, {
+      readPostedCashFees: () => Effect.die('unexpected fee read'),
       readBoundGeneration: Effect.succeed(opening.inputs.authority.generationHash),
       reconcile,
       now: Effect.succeed(observedAt),
     })
   return { plan, opening, runtime, pass, capture }
 }
+
+test('pre-open fee read uses the reconciled account and its exact observation time', async () => {
+  const x = fixture()
+  const account = x.pass.brokerState.account
+  const riskContext = { ...x.pass.riskContext, dayStartEquityMicros: String(BigInt(account.equityMicros) + 1140000n) }
+  for (const debit of ['1140000', null, '10000']) {
+    const captured = await Effect.runPromise(
+      captureControlStudyOpening(x.plan, x.runtime, {
+        readBoundGeneration: Effect.succeed(x.opening.inputs.authority.generationHash),
+        readPostedCashFees: (id, at) => {
+          expect([id, at]).toEqual([account.accountId, account.observedAt])
+          return Effect.succeed(debit)
+        },
+        reconcile: Effect.succeed({ ...x.pass, riskContext }),
+        now: Effect.succeed(x.opening.inputs.observedAt),
+      }),
+    )
+    expect(captured.postedCashFeesMicros).toBe(debit ?? undefined)
+    expect(captured.inputs.dayStartEquityMicros).toBe(riskContext.dayStartEquityMicros)
+    expect(captured.inputs.portfolio.brokerState.account).toEqual(account)
+  }
+})
 
 test('native capture retains the exact preflight including accounting identity, peak and used budgets', async () => {
   const x = fixture()
@@ -292,6 +315,7 @@ test('preflight with real readBoundCapitalActivationGeneration catches successor
     let reconciliations = 0
     const output = join(root, 'capture')
     const capture = captureControlStudyOpening(plan, runtime, {
+      readPostedCashFees: () => Effect.die('unexpected fee read'),
       readBoundGeneration,
       reconcile: Effect.sync(() => {
         reconciliations++
@@ -355,6 +379,7 @@ test.each(['live account', 'other request', 'other build', 'changed policy', 'ot
     const otherGeneration = sha256('other generation')
     const exit = await Effect.runPromiseExit(
       captureControlStudyOpening(x.plan, x.runtime, {
+        readPostedCashFees: () => Effect.die('unexpected fee read'),
         readBoundGeneration: Effect.succeed(
           fault === 'other authority' ? otherGeneration : x.opening.inputs.authority.generationHash,
         ),
@@ -396,6 +421,7 @@ test('failed native request-to-generation verification propagates before reconci
   let reconciliations = 0
   const result = await Effect.runPromise(
     captureControlStudyOpening(x.plan, x.runtime, {
+      readPostedCashFees: () => Effect.die('unexpected fee read'),
       readBoundGeneration: Effect.fail('durable generation belongs to another request'),
       reconcile: Effect.sync(() => {
         reconciliations++

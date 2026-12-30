@@ -1307,3 +1307,25 @@ prometheus.relabel "flamingo_metrics" {
 		regex         = "up|vllm:.*|process_.*"
 	}
 }
+
+prometheus.scrape "saigak" {
+	job_name = "saigak"
+	targets  = [{
+		"__address__" = "saigak.saigak.svc.cluster.local:11434",
+		"namespace"   = "saigak",
+		"service"     = "saigak",
+	}]
+	scrape_interval = "15s"
+	scrape_timeout  = "5s"
+	forward_to      = [prometheus.relabel.saigak_metrics.receiver]
+}
+
+prometheus.relabel "saigak_metrics" {
+	forward_to = [prometheus.remote_write.mimir.receiver]
+
+	rule {
+		action        = "keep"
+		source_labels = ["__name__"]
+		regex         = "up|saigak_embedding_.*"
+	}
+}

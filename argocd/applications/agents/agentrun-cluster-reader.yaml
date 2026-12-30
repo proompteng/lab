@@ -85,6 +85,7 @@ rules:
       - internal.kafka.eventing.knative.dev
       - jetstream.nats.io
       - kafka.strimzi.io
+      - kargo.akuity.io
       - kubevirt.io
       - messaging.knative.dev
       - metallb.io

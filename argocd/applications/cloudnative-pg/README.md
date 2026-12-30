@@ -1,9 +1,10 @@
 # CloudNativePG operator
 
 The platform Application renders the upstream `cloudnative-pg` Helm chart, including its CRDs, together with the
-separately pinned Barman Cloud plugin. Chart `0.29.2` supplies operator `1.30.2`, which adds Lease deletion to its
-existing cluster role. Barman Cloud 0.16.0 supplies the backup operator and the instance sidecar. Explicit PostgreSQL
-image pins live in each Cluster manifest.
+separately pinned Barman Cloud plugin. Chart `0.30.0` supplies operator `1.31.0`, which disables
+`automountServiceAccountToken` on generated instance Pods (using an explicit projected token volume) and triggers a
+one-time rolling update across existing clusters. Barman Cloud 0.16.0 supplies the backup operator and the instance
+sidecar. Explicit PostgreSQL image pins live in each Cluster manifest.
 
 ## Reviewed operator upgrades
 
@@ -41,6 +42,6 @@ separately from persistent database unavailability.
 
 Upstream references:
 
-- [Release notes for 1.30.2](https://github.com/cloudnative-pg/cloudnative-pg/releases/tag/v1.30.2)
+- [Release notes for 1.31.0](https://github.com/cloudnative-pg/cloudnative-pg/releases/tag/v1.31.0)
 - [Barman Cloud plugin 0.16.0](https://github.com/cloudnative-pg/plugin-barman-cloud/releases/tag/v0.16.0)
-- [Operator and instance-manager upgrades](https://cloudnative-pg.io/docs/1.30/installation_upgrade/)
+- [Operator and instance-manager upgrades](https://cloudnative-pg.io/docs/1.31/installation_upgrade/)

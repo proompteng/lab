@@ -132,7 +132,13 @@ export const createRelayRunsService = (deps: RelayRunsDependencies) => {
                 'relay.proompteng.ai/namespace-uid': target.namespaceUid,
               },
             },
-            runtime: { type: 'job', config: { activeDeadlineSeconds: target.timeoutSeconds } },
+            runtime: {
+              type: 'job',
+              config: {
+                activeDeadlineSeconds: target.timeoutSeconds,
+                ...(target.execution ? { execution: target.execution } : {}),
+              },
+            },
             parameters: {
               repository: target.repository,
               base: target.base,
@@ -312,7 +318,12 @@ export const createRelayRunsDependencies = (options: {
         expectedSha256,
         maxVerifiedBytes: 196_608,
       }).catch((error: unknown) => {
-        if (error instanceof ArtifactStorageError && error.status === 404) return null
+        if (error instanceof ArtifactStorageError && error.status === 404) {
+          if (expectedSha256) {
+            throw new Error(`retained result body is missing for verified artifact receipt ${key}`)
+          }
+          return null
+        }
         throw error
       })
       if (!result) return null

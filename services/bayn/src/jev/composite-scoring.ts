@@ -15,10 +15,28 @@ export const CompositeGateEvidence = Schema.Struct({
   proposals: Schema.Record(
     Schema.String,
     Schema.Struct({
+      stopBeyondStructure: Schema.Boolean,
+      stopTouchedSinceStructure: Schema.Boolean,
       deterministicTargetObstruction: Schema.Literals(['PRESENT', 'ABSENT', 'UNKNOWN']),
     }),
   ),
 })
+
+export const verifiedStopPolicy = {
+  stopSupportAbove: 0.5,
+  requireBeyondStructure: true,
+  rejectTouchedSinceStructure: true,
+  confirmation: 'setup-and-structural-mean',
+} as const
+
+// Keep the original setup floor. A strong setup may corroborate a positive stop judgment
+// only when the source bars independently verify that the invalidation level is intact.
+export const hasJointConfirmation = (setup: number, stop: number, floor: number) =>
+  stop > verifiedStopPolicy.stopSupportAbove &&
+  BigDecimal.isGreaterThanOrEqualTo(
+    BigDecimal.sum(BigDecimal.fromNumberUnsafe(setup), BigDecimal.fromNumberUnsafe(stop)),
+    BigDecimal.multiply(BigDecimal.fromNumberUnsafe(floor), BigDecimal.fromNumberUnsafe(2)),
+  )
 
 export const compositeQuestionNames = (setup: NativeEntryProposal['source']['setup']) => {
   const prefix = `equity_${setup.toLowerCase()}`

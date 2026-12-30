@@ -15,6 +15,7 @@ import {
   type IsoDate,
 } from '../schemas'
 import { resolveSessionRuleCutoffEpochMs } from './entry-sizing-control'
+import { compareCodePoint } from '../compare'
 
 export const replayFreshAnchorControlSchemaVersion = 'bayn.replay-fresh-anchor-control.v1' as const
 export const replayFreshAnchorStopWitnessSchemaVersion = 'bayn.replay-fresh-anchor-stop-witness.v1' as const
@@ -412,6 +413,7 @@ export const evaluateReplayFreshAnchor = (input: {
 }
 
 export type JevEntryDefiningBarSource =
+  | { readonly setup: 'XENON_V2D' }
   | { readonly setup: 'SUPPORT_RECOVERY'; readonly supportBarId: string }
   | { readonly setup: 'BASE_BREAKOUT'; readonly firstBarId: string }
   | { readonly setup: 'RESISTANCE_REJECTION'; readonly resistanceBarId: string }
@@ -479,6 +481,8 @@ export const extractJevEntryDefiningBar = (
   let barKey: FreshAnchorDefiningBarKey
   let barId: string
   switch (source.setup) {
+    case 'XENON_V2D':
+      return Result.fail('Xenon entries have no chart anchor')
     case 'SUPPORT_RECOVERY':
       barKey = 'SUPPORT_RECOVERY.supportBarId'
       barId = source.supportBarId
@@ -693,11 +697,14 @@ type InitialFillClassification =
 const isShortProtectionTag = (tag: FreshAnchorWitnessProtection['_tag']): boolean =>
   tag === 'EquityShortBracket' || tag === 'EquityShortOco' || tag === 'EquityShortStopLimit'
 
-const isPrimaryNonStopCancelReason = (reason: string): boolean =>
-  reason === 'PROFIT_TARGET' || reason === 'MAXIMUM_HOLD' || reason === 'OPPOSITE_BAND_EXIT'
+const isPrimaryNonStopReason = (reason: string | null): boolean =>
+  reason === 'PROFIT_TARGET' ||
+  reason === 'MAXIMUM_HOLD' ||
+  reason === 'OPPOSITE_BAND_EXIT' ||
+  reason === 'JEV_EXIT_ADVICE'
 
 const isKnownCancelReason = (reason: string): boolean =>
-  reason === 'PROTECTIVE_STOP' || reason === 'PROTECTION_RELEASED' || isPrimaryNonStopCancelReason(reason)
+  reason === 'PROTECTIVE_STOP' || reason === 'PROTECTION_RELEASED' || isPrimaryNonStopReason(reason)
 
 const maxInstantByNanos = (values: readonly string[]): string => {
   let latest = values[0] ?? ''
@@ -883,13 +890,10 @@ const classifyInitialFill = (
       `Closing fill ${fill.eventId} has unsupported closing strategy schema ${closure.strategySchemaVersion ?? '<null>'}`,
     )
   }
+  if (isPrimaryNonStopReason(closure.exitReason)) return Result.succeed('NON_STOP')
   switch (closure.exitReason) {
     case 'PROTECTIVE_STOP':
       return Result.succeed('PROTECTIVE_STOP_CLOSURE')
-    case 'PROFIT_TARGET':
-    case 'MAXIMUM_HOLD':
-    case 'OPPOSITE_BAND_EXIT':
-      return Result.succeed('NON_STOP')
     case 'PROTECTION_RELEASED':
       return Result.succeed('PENDING_PROTECTION_RELEASE')
     default:
@@ -942,7 +946,7 @@ const classifyProtectionReleasedFill = (
     )
   }
   const hasExplicitStopCancel = reasons.has('PROTECTIVE_STOP')
-  const nonStopReasons = [...reasons].filter(isPrimaryNonStopCancelReason)
+  const nonStopReasons = [...reasons].filter(isPrimaryNonStopReason)
   if ((hasExplicitStopCancel || hasPrecedingNativeStop) && nonStopReasons.length > 0) {
     return Result.fail(
       `PROTECTION_RELEASED closing fill ${fill.eventId} has conflicting stop and non-stop cancel reasons (${[...reasons].join(',')})`,
@@ -1021,7 +1025,7 @@ export const resolveFreshAnchorStopWitnessFromFacts = (
         ? -1
         : intradayInstantNanos(left.reconciledAt) > intradayInstantNanos(right.reconciledAt)
           ? 1
-          : 0) || left.reconciliationId.localeCompare(right.reconciliationId),
+          : 0) || compareCodePoint(left.reconciliationId, right.reconciliationId),
   )
 
   const latestExactFlatReconciledNanos =
@@ -1228,11 +1232,13 @@ export const resolveFreshAnchorStopWitnessFromFacts = (
       sessionDate: facts.sessionDate,
       cycleId,
       stopSource: combineStopSources(stopEntries.map((entry) => entry.kind)),
-      fillEventIds: stopEntries.map((entry) => entry.fill.eventId).toSorted((a, b) => a.localeCompare(b)),
+      fillEventIds: stopEntries.map((entry) => entry.fill.eventId).toSorted((a, b) => compareCodePoint(a, b)),
       accountingTransactionIds: stopEntries
         .map((entry) => entry.tx.transactionId)
-        .toSorted((a, b) => a.localeCompare(b)),
-      accountingReceiptIds: stopEntries.map((entry) => entry.receipt.receiptId).toSorted((a, b) => a.localeCompare(b)),
+        .toSorted((a, b) => compareCodePoint(a, b)),
+      accountingReceiptIds: stopEntries
+        .map((entry) => entry.receipt.receiptId)
+        .toSorted((a, b) => compareCodePoint(a, b)),
       lastStopFillAt,
       lastFillObservedAt,
       lastAccountingRecordedAt,
@@ -1258,7 +1264,7 @@ export const resolveFreshAnchorStopWitnessFromFacts = (
         (candidateFillNanos === currentFillNanos && candidateRecNanos > currentRecNanos) ||
         (candidateFillNanos === currentFillNanos &&
           candidateRecNanos === currentRecNanos &&
-          witness.cycleId.localeCompare(latestWitness.cycleId) > 0)
+          compareCodePoint(witness.cycleId, latestWitness.cycleId) > 0)
       ) {
         latestWitness = witness
       }

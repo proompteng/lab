@@ -37,15 +37,12 @@ import { BrokerSession, BrokerSessionAcquisitionError, BrokerSessionAcquisitionS
 import { make, alpacaHttpLayer } from './alpaca/http'
 import { fillActivityIdentity } from './activities'
 import { decodeOrder } from './alpaca/model'
+import { assetId, clientOrderId, orderId, orderResponse } from './alpaca/order-response.fixture'
 import { decimalToMicrosResult, normalizeOrderResult } from './alpaca/normalizers'
 import { responseEvidenceResult } from './alpaca/requests'
-import { readStableBrokerSnapshot } from '../simulation-reconciliation/broker-history'
+import { readStableBrokerSnapshot } from '../reconciliation/broker-history'
 
 const accountId = 'e6fe16f3-64a4-4921-8928-cadf02f92f98'
-const assetId = 'b0b6dd9d-8b9b-48a9-ba46-b9d54906e415'
-const orderId = '61e69015-8549-4bfd-b9c3-01e75843f47d'
-const clientOrderId = 'bayn-test-order-1'
-
 const options = Result.getOrThrow(
   decodeBrokerConnection({
     provider: BrokerProvider.Alpaca,
@@ -105,42 +102,6 @@ const assetResponse = {
   fractionable: true,
   attributes: ['has_options'],
   name: 'Apple Inc.',
-}
-
-const orderResponse = {
-  id: orderId,
-  client_order_id: clientOrderId,
-  created_at: '2021-03-16T18:38:01.942282Z',
-  updated_at: '2021-03-16T18:38:01.942282Z',
-  submitted_at: '2021-03-16T18:38:01.937734Z',
-  filled_at: null,
-  expired_at: null,
-  canceled_at: null,
-  failed_at: null,
-  replaced_at: null,
-  replaced_by: null,
-  replaces: null,
-  asset_id: assetId,
-  symbol: 'AAPL',
-  asset_class: 'us_equity',
-  notional: null,
-  qty: '5',
-  filled_qty: '0',
-  filled_avg_price: null,
-  order_class: '',
-  order_type: 'market',
-  type: 'market',
-  side: 'buy',
-  time_in_force: 'day',
-  limit_price: null,
-  stop_price: null,
-  status: 'accepted',
-  extended_hours: false,
-  legs: null,
-  trail_percent: null,
-  trail_price: null,
-  hwm: null,
-  source: 'api',
 }
 
 const fillResponse = {
@@ -1120,6 +1081,140 @@ describe('Alpaca paper reads', () => {
             expect(phaseCalls).toBe(2)
           }),
         { ...options, retryAttempts: 1 },
+      ).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
+  test('bounds entry-asset timeout to 4s and stall-splits at 2s when retries are enabled', async () => {
+    let calls = 0
+    let recoverOnSecond = true
+    const client = HttpClient.make((request) => {
+      calls += 1
+      if (recoverOnSecond && calls === 2) {
+        return Effect.sleep(500).pipe(Effect.as(jsonResponse(request, assetResponse)))
+      }
+      return Effect.never
+    })
+
+    await Effect.runPromise(
+      withClient(
+        client,
+        (read) =>
+          Effect.gen(function* () {
+            yield* TestClock.setTime(10_000)
+            const recoveredFiber = yield* read
+              .assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)
+              .pipe(Effect.forkChild({ startImmediately: true }))
+            yield* TestClock.adjust(2_000)
+            yield* TestClock.adjust(500)
+            const recovered = yield* Fiber.join(recoveredFiber)
+            expect(recovered.value.symbol).toBe('AAPL')
+            expect(calls).toBe(2)
+
+            recoverOnSecond = false
+            calls = 0
+            const timeoutFiber = yield* Effect.result(
+              read.assetBySymbol('MSFT', AssetReadPurpose.EntryEligibility),
+            ).pipe(Effect.forkChild({ startImmediately: true }))
+            yield* TestClock.adjust(4_000)
+            const timedOut = yield* Fiber.join(timeoutFiber)
+            expect(timedOut).toMatchObject({
+              failure: {
+                kind: BrokerReadErrorKind.Timeout,
+                operation: 'asset-by-symbol',
+              },
+            })
+            expect(calls).toBe(2)
+          }),
+        { ...options, operationTimeoutMs: 30_000, retryAttempts: 2 },
+      ).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
+  test('stops retrying entry-asset on Retry-After or reserve-floor quota responses', async () => {
+    let calls = 0
+    let headers: Record<string, string> = {}
+    const client = HttpClient.make((request) => {
+      calls += 1
+      return Effect.succeed(
+        jsonResponse(request, { code: 50310000, message: 'unavailable' }, 503, {
+          'content-type': 'application/json',
+          'x-request-id': `req-quota-${calls}`,
+          ...headers,
+        }),
+      )
+    })
+
+    await Effect.runPromise(
+      withClient(
+        client,
+        (read) =>
+          Effect.gen(function* () {
+            yield* TestClock.setTime(10_000)
+            headers = { 'retry-after': '5' }
+            const retryAfter = yield* Effect.result(read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility))
+            expect(Result.isFailure(retryAfter)).toBe(true)
+            expect(calls).toBe(1)
+
+            calls = 0
+            headers = {
+              'x-ratelimit-limit': '200',
+              'x-ratelimit-remaining': '50',
+              'x-ratelimit-reset': '40',
+            }
+            const reserveFloor = yield* Effect.result(read.assetBySymbol('MSFT', AssetReadPurpose.EntryEligibility))
+            expect(Result.isFailure(reserveFloor)).toBe(true)
+            expect(calls).toBe(1)
+          }),
+        { ...options, retryAttempts: 2 },
+      ).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
+  test('arms entry-asset cooldown on 200 OK hitting 25% reserve floor without failing in-flight read or blocking execution authorization', async () => {
+    let calls = 0
+    const client = HttpClient.make((request, url) => {
+      calls += 1
+      const symbol = decodeURIComponent(url.pathname.split('/').at(-1) ?? '')
+      return Effect.succeed(
+        jsonResponse(request, { ...assetResponse, symbol }, 200, {
+          'content-type': 'application/json',
+          'x-request-id': `req-reserve-${calls}`,
+          'x-ratelimit-limit': '200',
+          'x-ratelimit-remaining': '50',
+          'x-ratelimit-reset': '45',
+        }),
+      )
+    })
+
+    await Effect.runPromise(
+      withClient(client, (read) =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(10_000)
+          const first = yield* read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)
+          expect(first.value.symbol).toBe('AAPL')
+          expect(calls).toBe(1)
+
+          const deferred = yield* Effect.result(read.assetBySymbol('MSFT', AssetReadPurpose.EntryEligibility))
+          expect(deferred).toMatchObject({
+            failure: {
+              kind: BrokerReadErrorKind.RateLimited,
+              message: 'Alpaca asset lookup deferred until the broker quota resets',
+              retryNotBefore: new Date(45_000).toISOString(),
+            },
+          })
+          expect(calls).toBe(1)
+
+          // ExecutionAuthorization remains unblocked during reserve-floor eligibility cooldown.
+          const auth = yield* read.assetBySymbol('MSFT', AssetReadPurpose.ExecutionAuthorization)
+          expect(auth.value.symbol).toBe('MSFT')
+          expect(calls).toBe(2)
+
+          yield* TestClock.setTime(45_000)
+          const resumed = yield* read.assetBySymbol('NVDA', AssetReadPurpose.EntryEligibility)
+          expect(resumed.value.symbol).toBe('NVDA')
+          expect(calls).toBe(3)
+        }),
       ).pipe(Effect.provide(TestClock.layer())),
     )
   })

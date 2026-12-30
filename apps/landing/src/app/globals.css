@@ -1,4 +1,5 @@
 @import '@proompteng/design/globals.css';
+@import './tengri-materials.css';
 
 @source "../**/*.{js,jsx,ts,tsx,mdx}";
 @source not "../../node_modules";
@@ -245,6 +246,20 @@
 }
 
 @layer base {
+  /* Keep the desktop arrow for links and controls. Tools can still opt into text, drag and resize cursors. */
+  :where(body[data-surface='tengri'])
+    :is(
+      a[href],
+      button,
+      summary,
+      [role='button'],
+      [role='tab'],
+      select,
+      input:is([type='radio'], [type='checkbox'], [type='range'], [type='file'])
+    ) {
+    cursor: default;
+  }
+
   html,
   body {
     font-family:
@@ -281,13 +296,15 @@
   }
   [data-tengri-dock-container] {
     height: var(--tengri-dock-space, 88px);
-    overflow: hidden;
+  }
+  [data-dock-obscured] [data-tengri-dock-container] {
+    visibility: hidden;
   }
 }
 
-/* Portal menus are portaled to body; scope touch and reduced-motion treatment to this application. */
+/* Scope portaled menus without making every edit invalidate the entire document. */
 @media (max-width: 767px) {
-  body:has([data-admin-console])
+  body[data-surface='admin']
     :is(
       [data-slot='button'],
       [data-slot='sidebar-menu-button'],
@@ -299,9 +316,9 @@
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  body:has([data-admin-console]) *,
-  body:has([data-admin-console]) *::before,
-  body:has([data-admin-console]) *::after {
+  body[data-surface='admin'] *,
+  body[data-surface='admin'] *::before,
+  body[data-surface='admin'] *::after {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;

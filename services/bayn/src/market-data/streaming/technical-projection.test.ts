@@ -3,11 +3,16 @@ import { summarizeStreamingSymbol } from '../../streaming-diagnostics-command'
 import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 import technicalFixture from '../features/fixtures/technical-indicators-v1.json'
+import technicalFixtureV3 from '../features/fixtures/technical-indicators-v3.json'
 import rollingFixture from '../features/fixtures/observed-price-window-v1.json'
-import { decodeTechnicalMarketFeature } from '../features/technical-contract'
+import {
+  decodeTechnicalMarketFeature,
+  TechnicalFeatureDefinition,
+  TechnicalReadiness,
+} from '../features/technical-contract'
 import { decodeRollingMarketFeature } from '../features/contract'
 import { canonicalHashV1Result } from '../../hash'
-import type { IntradayBar, IntradaySnapshotQuery } from '../intraday/model'
+import { IntradayCandidateEvidencePolicy, type IntradayBar, type IntradaySnapshotQuery } from '../intraday/model'
 import { persistIntradayRecordRows } from '../intraday/verification'
 import {
   emptyStreamingProjection,
@@ -464,4 +469,241 @@ test('live and simulated snapshots reproduce technical payload and provenance, r
       ),
     ),
   ).toBe(true)
+})
+
+test('selectStreamingInputs rejects a technical feature whose inputs include a bar missing from the snapshot window', () => {
+  const base = initial()
+  const ready = incorporateMarketRecord(base, record(), universe, end + 2200)
+  expect(select(ready).technical?.features).toHaveLength(1)
+
+  // Drop the opening bar inside [rangeStartAt, rangeEndAt) while keeping the technical feature
+  // that was computed over all 30 bars in that window.
+  const missingFirstBar = (ready.bars.get('AAPL') ?? []).filter((entry) => Date.parse(entry.value.eventAt) !== start)
+  const sparseState: StreamingProjection = {
+    ...ready,
+    bars: new Map(ready.bars).set('AAPL', missingFirstBar),
+  }
+  const selected = Result.getOrThrow(
+    selectStreamingInputs(sparseState, {
+      ...query,
+      candidateSymbols: ['AAPL'],
+      candidateEvidencePolicy: IntradayCandidateEvidencePolicy.MarketQuotesV2,
+    }),
+  )
+  expect(selected.technical?.features).toHaveLength(0)
+  expect(selected.technical?.unavailableSymbols).toEqual(['AAPL'])
+})
+
+test('stale same-window technical revisions and subsets do not displace a matching newer revision', () => {
+  const originalBar = bars.at(-1)
+  if (originalBar === undefined) throw new Error('missing final bar')
+  const correctedBar = { ...originalBar, sourceOffset: '9999' }
+  const correctedMaterial = {
+    ...feature.material,
+    inputs: feature.material.inputs.map((input, index) => (index === 60 ? { ...input, sourceOffset: '9999' } : input)),
+  }
+  const correctedFeature = Result.getOrThrow(
+    decodeTechnicalMarketFeature({
+      ...feature,
+      material: correctedMaterial,
+      featureId: Result.getOrThrow(canonicalHashV1Result(correctedMaterial)),
+    }),
+  )
+  const correctedRollingMaterial = { ...rollingMaterial, inputs: correctedMaterial.inputs.slice(-30) }
+  const correctedRolling = Result.getOrThrow(
+    decodeRollingMarketFeature({
+      ...rolling,
+      material: correctedRollingMaterial,
+      featureId: Result.getOrThrow(canonicalHashV1Result(correctedRollingMaterial)),
+    }),
+  )
+  const gap = { status: TechnicalReadiness.Gap, value: null }
+  const subsetMaterial = {
+    ...correctedMaterial,
+    inputs: correctedMaterial.inputs.slice(1),
+    values: {
+      ...correctedMaterial.values,
+      ema12PriceMicros: gap,
+      ema26PriceMicros: gap,
+      macdPriceMicros: gap,
+      macdSignalPriceMicros: gap,
+      macdHistogramPriceMicros: gap,
+      rsi14Micros: gap,
+      weightedCloseSessionPriceMicros: gap,
+      vwapSessionPriceMicros: gap,
+      realizedVolatility60ReturnsPpm: { status: TechnicalReadiness.Warming, value: null },
+    },
+  }
+  const subsetFeature = Result.getOrThrow(
+    decodeTechnicalMarketFeature({
+      ...feature,
+      material: subsetMaterial,
+      featureId: Result.getOrThrow(canonicalHashV1Result(subsetMaterial)),
+    }),
+  )
+
+  let base = incorporateRecordedMarketValue(initial(), correctedBar, universe, end + 2000)
+  base = incorporateMarketRecord(
+    base,
+    { topic: universe.topics.features, partition: 0, offset: '1', value: JSON.stringify(correctedRolling) },
+    universe,
+    end + 2000,
+  )
+  const ready = incorporateMarketRecord(base, record('0', correctedFeature), universe, end + 2200)
+  expect(select(ready).technical?.features[0]?.value.featureId).toBe(correctedFeature.featureId)
+
+  // Delayed stale bar revision arrives after the matching newer revision.
+  const afterStale = incorporateMarketRecord(ready, record('1', feature), universe, end + 2500)
+  expect(select(afterStale).technical?.features[0]?.value.featureId).toBe(correctedFeature.featureId)
+  expect(select(afterStale).technical?.unavailableSymbols).toEqual([])
+  expect(summarizeStreamingSymbol(afterStale, 'AAPL', observed).technical?.matchedFeatures[0]?.featureId).toBe(
+    correctedFeature.featureId,
+  )
+
+  // Delayed subset (missing opening bar) arrives after the complete matching revision.
+  const afterSubset = incorporateMarketRecord(afterStale, record('2', subsetFeature), universe, end + 2600)
+  expect(select(afterSubset).technical?.features[0]?.value.featureId).toBe(correctedFeature.featureId)
+  expect(select(afterSubset).technical?.unavailableSymbols).toEqual([])
+
+  const snapshot = Result.getOrThrow(constructStreamingSnapshot(cut(afterSubset), query))
+  expect(snapshot.manifest.streaming.technical?.features[0]?.value.featureId).toBe(correctedFeature.featureId)
+  expect(
+    Result.getOrThrow(
+      reproduceStreamingSnapshot(snapshot.manifest, Result.getOrThrow(persistIntradayRecordRows(snapshot))),
+    ).manifest,
+  ).toEqual(snapshot.manifest)
+
+  // Pre-constructed state where a stale older revision has a higher sequence at the same observedAtMs.
+  const existing = ready.technicalFeatures.get('AAPL') ?? []
+  const matching = existing[0]
+  if (matching === undefined) throw new Error('missing matching technical entry')
+  const staleEntry = {
+    ...matching,
+    value: feature,
+    sequence: ready.sequence + 10,
+    availableAtMs: end + 2200,
+    offset: '99',
+  }
+  const reordered: StreamingProjection = {
+    ...ready,
+    sequence: ready.sequence + 10,
+    technicalFeatures: new Map(ready.technicalFeatures).set('AAPL', [staleEntry, matching]),
+  }
+  expect(select(reordered).technical?.features[0]?.value.featureId).toBe(correctedFeature.featureId)
+  expect(select(reordered).technical?.unavailableSymbols).toEqual([])
+})
+
+test('newer-window revision bursts cannot evict the prior exact decision window', () => {
+  const ready = incorporateMarketRecord(initial(), record('0', feature), universe, end + 2200)
+  const nextWindowEnd = end + 60_000
+  const lastInput = feature.material.inputs.at(-1)
+  if (lastInput === undefined) throw new Error('missing final input')
+  let state = ready
+  for (let i = 1; i <= 65; i++) {
+    const nextMaterial = {
+      ...feature.material,
+      windowEndMs: nextWindowEnd,
+      inputs: [
+        ...feature.material.inputs,
+        {
+          eventTimeNanos: String(BigInt(end) * 1_000_000n),
+          ingestionTimeNanos: String(BigInt(nextWindowEnd + 1000) * 1_000_000n),
+          sourceTopic: lastInput.sourceTopic,
+          sourcePartition: 0,
+          sourceOffset: String(1000 + i),
+          contentHash: lastInput.contentHash,
+        },
+      ],
+    }
+    const nextFeature = Result.getOrThrow(
+      decodeTechnicalMarketFeature({
+        ...feature,
+        computedAtMs: nextWindowEnd + 1000,
+        material: nextMaterial,
+        featureId: Result.getOrThrow(canonicalHashV1Result(nextMaterial)),
+      }),
+    )
+    state = incorporateMarketRecord(
+      state,
+      {
+        topic,
+        partition: 0,
+        offset: String(i),
+        timestampMs: nextFeature.computedAtMs,
+        value: JSON.stringify(nextFeature),
+      },
+      universe,
+      nextWindowEnd + 1000 + i,
+    )
+  }
+  expect(state.technicalRejections).toHaveLength(0)
+  expect(state.technicalFeatures.get('AAPL')).toHaveLength(5)
+  const selected = select(state)
+  expect(selected.technical?.features[0]?.value.featureId).toBe(feature.featureId)
+  expect(selected.technical?.unavailableSymbols).toEqual([])
+  expect(summarizeStreamingSymbol(state, 'AAPL', end + 3000).technical?.matchedFeatures[0]?.featureId).toBe(
+    feature.featureId,
+  )
+})
+
+test('only pinned v2 and v3 technical definitions can validate a receipt for the equity topic', () => {
+  const ready = incorporateMarketRecord(initial(), record('0', feature), universe, end + 2200)
+  const v3Material = {
+    ...feature.material,
+    definitionId: 'dorvud.technical-indicators-1m.v3',
+    definitionHash: '0'.repeat(64),
+  }
+  const badHashV3 = incorporateMarketRecord(
+    ready,
+    record('10', {
+      ...feature,
+      material: v3Material,
+      featureId: Result.getOrThrow(canonicalHashV1Result(v3Material)),
+    }),
+    universe,
+    end + 2250,
+  )
+  expect(badHashV3.technicalRejections).toHaveLength(1)
+  expect(select(badHashV3).technical?.features).toHaveLength(0)
+
+  const foreignMaterial = { ...feature.material, definitionId: 'dorvud.technical-indicators-1m.v1' }
+  const afterForeign = incorporateMarketRecord(
+    ready,
+    record('1', {
+      ...feature,
+      material: foreignMaterial,
+      featureId: Result.getOrThrow(canonicalHashV1Result(foreignMaterial)),
+    }),
+    universe,
+    end + 2300,
+  )
+  expect(afterForeign.technicalRejections).toHaveLength(1)
+  expect(select(afterForeign).technical?.features).toHaveLength(0)
+  expect(select(afterForeign).featureReceipts).toEqual(select(ready).featureReceipts)
+
+  const v3Feature = Result.getOrThrow(decodeTechnicalMarketFeature({ ...technicalFixtureV3, computedAtMs: end + 1000 }))
+  const afterV3 = incorporateMarketRecord(ready, record('11', v3Feature), universe, end + 2350)
+  expect(afterV3.technicalRejections).toHaveLength(0)
+  expect(select(afterV3).technical?.features).toHaveLength(1)
+  expect(select(afterV3).technical?.features[0]?.value.featureId).toBe(v3Feature.featureId)
+  expect(select(afterV3).technical?.features[0]?.value.material.definitionId).toBe(
+    TechnicalFeatureDefinition.Indicators1mV3,
+  )
+
+  for (const [offset, payload] of [
+    ['2', '{'],
+    ['3', JSON.stringify({ broken: true })],
+    ['4', JSON.stringify({ material: { definitionId: '' } })],
+    ['5', JSON.stringify({ ...feature, featureId: 'bad' })],
+    ['6', JSON.stringify({ material: { definitionId: 'garbage' } })],
+  ] as const) {
+    const rejected = incorporateMarketRecord(
+      ready,
+      { topic, partition: 0, offset, timestampMs: feature.computedAtMs, value: payload },
+      universe,
+      end + 2400,
+    )
+    expect(rejected.technicalRejections).toHaveLength(1)
+    expect(select(rejected).technical?.features).toHaveLength(0)
+  }
 })

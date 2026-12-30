@@ -38,7 +38,7 @@ import {
   decodeAuthorityStateRows,
   decodeMutationBaseline,
   type ActivationReconciliationRow,
-} from './rows'
+} from '../../execution/store-rows'
 
 export interface CapitalGrantInterpreter {
   readonly activateResearchCapitalGrant: (

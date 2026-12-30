@@ -7,7 +7,10 @@ import {
   FileText,
   Folder,
   Folders,
+  GitPullRequest,
   Globe,
+  LayoutGrid,
+  Settings,
   LoaderCircle,
   MessageCirclePlus,
   PanelsTopLeft,
@@ -19,7 +22,9 @@ import {
 } from 'lucide-react'
 import { useEffect, useId, useRef, useState, type RefObject } from 'react'
 import type { AppPreviewTarget } from '@/lib/tengri/app-preview'
+import type { PullRequest } from '@/lib/tengri/review-target'
 import type { TengriFileEntry, TengriFileSearchResult } from '@/lib/tengri/types'
+import type { OpenSettings } from './tengri-settings'
 import { runTengriAction } from './client'
 import { FINDER_WORKSPACE_PATH } from './finder-model'
 import { AppPreviewLink } from './app-preview'
@@ -35,25 +40,30 @@ export const workspaceTools: Record<WorkspaceTab, { label: string; Icon: LucideI
   page: { label: 'Page', Icon: SquareMenu },
   files: { label: 'Files', Icon: Folders },
   browser: { label: 'Browser', Icon: Globe },
+  review: { label: 'Code review', Icon: GitPullRequest },
 }
-const shortcuts = ['terminal', 'chat', 'page', 'files'] as const
+const shortcuts = ['terminal', 'chat', 'page', 'files', 'review'] as const
 
 export function WorkspaceLauncher({
   agentId,
   addressRef,
   discovery,
   onOpen,
+  onReview,
   onFile,
   onBrowse,
   onApp,
+  onSettings,
 }: {
   agentId: string
   addressRef: RefObject<HTMLInputElement | null>
   discovery: ReturnType<typeof useAppDiscovery>
   onOpen: (tool: SideTool) => void
+  onReview: (pr?: PullRequest) => void
   onFile: (entry: TengriFileEntry) => void
   onBrowse: (url: string) => void
   onApp: (app: AppPreviewTarget) => void
+  onSettings: OpenSettings
 }) {
   const [draft, setDraft] = useState('')
   const [invalid, setInvalid] = useState(false)
@@ -109,7 +119,7 @@ export function WorkspaceLauncher({
     setDraft(value)
   }
   const showList = Boolean(query)
-  const hasAddress = destination.kind === 'app' || destination.kind === 'browser'
+  const hasAddress = destination.kind === 'app' || destination.kind === 'browser' || destination.kind === 'review'
   return (
     <div className={styles.start}>
       <div className={styles.launcher}>
@@ -119,6 +129,7 @@ export function WorkspaceLauncher({
           onSubmit={(e) => {
             e.preventDefault()
             if (destination.kind === 'app') onApp(destination.target)
+            else if (destination.kind === 'review') onReview(destination.pr)
             else if (destination.kind === 'browser') onBrowse(destination.url)
             else if (destination.kind === 'file' && results[selected]) onFile(results[selected])
             else if (destination.kind === 'invalid') setInvalid(true)
@@ -160,7 +171,13 @@ export function WorkspaceLauncher({
           ) : hasAddress ? (
             <button
               type="submit"
-              aria-label={destination.kind === 'app' ? 'Open local app' : 'Open URL in browser'}
+              aria-label={
+                destination.kind === 'app'
+                  ? 'Open local app'
+                  : destination.kind === 'review'
+                    ? 'Open pull request'
+                    : 'Open URL in browser'
+              }
               className={styles.go}
             >
               <ArrowRight aria-hidden />
@@ -243,6 +260,28 @@ export function WorkspaceLauncher({
                       <RefreshCw aria-hidden />
                       Check for running apps
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMore(false)
+                        moreButton.current?.focus()
+                        onSettings('apps')
+                      }}
+                    >
+                      <LayoutGrid aria-hidden />
+                      Manage apps
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMore(false)
+                        moreButton.current?.focus()
+                        onSettings('account')
+                      }}
+                    >
+                      <Settings aria-hidden />
+                      Tengri settings
+                    </button>
                   </div>
                 )}
               </div>
@@ -251,7 +290,7 @@ export function WorkspaceLauncher({
               {shortcuts.map((key) => {
                 const { label, Icon } = workspaceTools[key]
                 return (
-                  <button type="button" key={key} onClick={() => onOpen(key)}>
+                  <button type="button" key={key} onClick={() => (key === 'review' ? onReview() : onOpen(key))}>
                     <Icon aria-hidden />
                     <span>{label}</span>
                   </button>

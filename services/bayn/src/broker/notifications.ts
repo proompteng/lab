@@ -5,6 +5,7 @@ import { Data, Redacted, Result, Schema } from 'effect'
 import type { BrokerConnection } from './connection'
 import { BrokerEnvironment } from './identity'
 import { sha256 } from '../hash'
+import { parseUtcMillis } from '../time'
 import {
   GitSourceRevisionSchema,
   Sha256Schema,
@@ -99,11 +100,16 @@ export const verifyBrokerNotification = (
     return reject(BrokerNotificationRejection.Account)
   if (session.credentialHash !== sha256(Redacted.value(connection.key)))
     return reject(BrokerNotificationRejection.Credential)
-  const verifiedAt = Date.parse(session.verifiedAt)
-  const authenticatedAt = Date.parse(session.authenticatedAt)
-  const subscribedAt = Date.parse(session.subscribedAt)
-  const receivedAt = Date.parse(notification.receivedAt)
+  const verifiedAt = parseUtcMillis(session.verifiedAt)
+  const authenticatedAt = parseUtcMillis(session.authenticatedAt)
+  const subscribedAt = parseUtcMillis(session.subscribedAt)
+  const receivedAt = parseUtcMillis(notification.receivedAt)
   if (
+    !Number.isFinite(nowMs) ||
+    verifiedAt === undefined ||
+    authenticatedAt === undefined ||
+    subscribedAt === undefined ||
+    receivedAt === undefined ||
     verifiedAt > authenticatedAt ||
     authenticatedAt > subscribedAt ||
     subscribedAt > receivedAt ||

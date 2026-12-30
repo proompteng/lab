@@ -23,6 +23,7 @@ import pyarrow.parquet as pq
 import torch
 
 from bayn_research.data.etf_regime import DEV_END, ETFS, INTRADAY, SECTORS, SESSIONS, load_tensor
+from bayn_research.experiments.discovery import opening_paths
 from bayn_research.experiments.ledger import canonical_json_dumps
 from bayn_research.models import etf_regime_loggrowth_gpu as model
 from bayn_research.playground.colab_runner import (
@@ -33,7 +34,7 @@ from bayn_research.playground.colab_runner import (
     run_workload_on_bridge,
 )
 from bayn_research.playground.context import PROMOTION_GATES
-from bayn_research.playground.dev_pack import ROOT, load_daily, open_pack, sha256_file
+from bayn_research.playground.dev_pack import ROOT, sha256_file
 from bayn_research.validation.portfolio import OpeningReplay
 
 
@@ -74,37 +75,11 @@ def pack_intraday(path: Path, dates: np.ndarray) -> np.ndarray:
 
 
 def prepare(pack_path: Path, output: Path) -> dict:
-    pack = open_pack(pack_path, pack_path.name)
-    if pack.manifest["kind"] != "archive":
-        raise ValueError("ALPHA-27 only admits the registered archive")
-    daily = load_daily(pack)
-    dates = daily["equity_dates"]
-    etfs = daily["equity_symbols"][~daily["stock_mask"]]
-    if tuple(etfs) != ETFS or not set(INTRADAY) <= set(pack.manifest["coverage"]["intraday_5m_rth"]["symbols"]):
-        raise ValueError("registered ETF coverage changed")
-    bars = np.ascontiguousarray(daily["equity_bars"][:, ~daily["stock_mask"]])
-    intraday = pack_intraday(pack.path / "intraday.parquet", dates)
-    with output.open("xb") as stream:
-        np.savez_compressed(
-            stream,
-            dates=dates,
-            bars=bars,
-            symbols=etfs,
-            baseline=daily["baseline"],
-            intraday=intraday,
-            intraday_symbols=np.asarray(INTRADAY),
-        )
-    load_tensor(output)
-    return {
-        "pack_sha256": pack.sha256,
-        "tensor_sha256": sha256_file(output),
-        "sessions": len(dates),
-        "max_date": str(dates[-1]),
-        "intraday_return_counts": dict(zip(INTRADAY, np.isfinite(intraday).sum((0, 2)).tolist(), strict=True)),
-        "median_daily_dollar_volume_proxy": dict(
-            zip(ETFS, np.nanmedian(bars[..., 3] * bars[..., 4], axis=0).tolist(), strict=True)
-        ),
-    }
+    del pack_path, output
+    raise RuntimeError(
+        "ALPHA-27 prepare requires the retired 2-column Macro V3 bayn.playground.dev-pack.v1 archive; "
+        "reproduce from the git revision recorded in its receipt."
+    )
 
 
 def _payload(input_path: Path) -> tuple[Payload, str]:
@@ -285,16 +260,14 @@ def recursive(input_path: Path, checkpoint: Path, cohort_path: Path, registry: P
     data = load_tensor(input_path)
     trials = checkpoint_trials(input_path, checkpoint)
     tape = OpeningReplay(data.dates, data.bars)
-    returns = {}
+    paths = {}
     for key, build in trials.items():
         aims, mask = build(data.dates, ETFS, data.bars, np.ones(len(data.dates), dtype=bool))
         # The recursive evaluator adds its own slippage and impact, so deduct borrow here but no per-side fee.
-        returns[key] = (
-            tape.run(aims, (0,), annual_borrow=model.BORROW, long_only=None, rebalance_mask=mask).returns[0].tolist()
-        )
+        paths[key] = tape.run(aims, (0,), annual_borrow=model.BORROW, long_only=None, rebalance_mask=mask)
     registered = json.loads(cohort_path.read_text())
     cohort = registered["cohort"]
-    if set(cohort["memberIds"]) != set(returns):
+    if set(cohort["memberIds"]) != set(paths):
         raise ValueError("registered cohort is not the complete ALPHA-27 grid")
     snapshot = json.loads(registry.read_text())
     [record] = [r for r in snapshot["records"] if r["cohort"]["cohortId"] == cohort["cohortId"]]
@@ -303,7 +276,8 @@ def recursive(input_path: Path, checkpoint: Path, cohort_path: Path, registry: P
     adv = np.nanmedian(data.bars[..., 3] * data.bars[..., 4], axis=0)
     command = ["bun", str(ROOT.parent / "tools" / "run-recursive-discovery.ts")]
     results = {}
-    for key, series in returns.items():
+    family = [paths[key] for key in cohort["memberIds"]]
+    for i, key in enumerate(cohort["memberIds"]):
         manifest = {
             "schemaVersion": "bayn.recursive-candidate-manifest.v1",
             "candidateId": key,
@@ -332,11 +306,10 @@ def recursive(input_path: Path, checkpoint: Path, cohort_path: Path, registry: P
         payload = {
             "manifest": manifest,
             "registeredCohort": cohort,
-            "candidateReturns": series,
-            "familyReturnMatrix": [returns[s] for s in cohort["memberIds"]],
+            **opening_paths(family, (0,), i),
             "incumbentSleeveReturns": baseline.T.tolist(),
             "incumbentPortfolioReturns": baseline.mean(axis=1).tolist(),
-            "totalTrialsEvaluated": len(returns),
+            "totalTrialsEvaluated": len(family),
         }
         input_json = work / f"{key}.json"
         with input_json.open("x") as stream:
@@ -369,7 +342,7 @@ def research_gates(sweep: dict, canonical: dict, discovery: dict) -> dict:
                 row["sharpe"] is not None
                 and row["sharpe"] >= PROMOTION_GATES[f"sharpe_{cost}bp_min"]
                 and abs(row["rho_B0"]) < PROMOTION_GATES["abs_rho_b0_lt"]
-                and abs(row["rho_MacroV3"]) < PROMOTION_GATES["abs_rho_macro_v3_lt"]
+                and abs(row["rho_MacroV3"]) < 0.20
                 and row["mean_log_growth_over_shy"] > 0
             ):
                 return False

@@ -1,4 +1,4 @@
-FROM haproxy:3.4.4-alpine@sha256:c0afc4864dca9c68694cd1290433f0ee79b5c55be80f6745a165ffe373b9a564
+FROM haproxy:3.5.0-alpine@sha256:74094db2855f3ed2186c22eefd87335c15f5b791497f1fc3d3a69fee97dfef09
 USER root
 RUN apk add --no-cache python3
 USER 99:99

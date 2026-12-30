@@ -2,10 +2,12 @@ import { PgClient } from '@effect/sql-pg'
 import { Effect, Layer, Option, Result, Schema } from 'effect'
 
 import { executionCloseRecoveryExpiry, isContinuousMarket, regularEquitySessions } from '../market-hours'
+import { protectionReleaseCommitDeadlineAt } from '../execution/protection-close-basis'
 import { WriterFence } from '../execution/writer-fence'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { currentUtcInstant } from '../time'
 import { verifyJevPortfolioSources } from './jev-position-postgres'
+import { ClosureDocumentPaths, jsonbValue } from './jsonb-paths'
 import { deriveProtectionCloseBasis, withCurrentProtectionReleaseProof } from './protection-release'
 import {
   ExecutionCycleClosureStore,
@@ -23,6 +25,47 @@ const storeError = (
   message: string,
   cause?: unknown,
 ): ExecutionCycleClosureStoreError => new ExecutionCycleClosureStoreError({ operation, failure, message, cause })
+
+const readStagedByProofId = (
+  sql: PgClient.PgClient,
+  proofId: string,
+  cycleId: string,
+): Effect.Effect<Option.Option<ExecutionCycleClosure>, ExecutionCycleClosureStoreError> =>
+  sql<Record<string, unknown>>`
+    SELECT document
+    FROM protection_release_close_plans
+    WHERE proof_id = ${proofId}
+      AND cycle_id = ${cycleId}
+      AND system_evidence_source_committed(xmin)
+  `.pipe(
+    Effect.flatMap((rows) => decodeRows(rows)),
+    Effect.flatMap((rows) => {
+      const row = rows[0]
+      if (row === undefined) return Effect.succeed(Option.none())
+      if (typeof row !== 'object' || row === null || !('document' in row)) {
+        return Effect.fail(storeError('read', 'decode', 'staged protection close plan row is missing its document'))
+      }
+      const decoded = decodeExecutionCycleClosureResult(row.document)
+      return decoded._tag === 'Failure'
+        ? Effect.fail(
+            storeError('read', 'decode', 'staged protection close plan failed schema validation', decoded.failure),
+          )
+        : Effect.succeed(Option.some(decoded.success))
+    }),
+    Effect.mapError((cause) =>
+      cause instanceof ExecutionCycleClosureStoreError
+        ? cause
+        : storeError('read', 'query', 'staged protection close plan read failed', cause),
+    ),
+  )
+
+const decodeInsertedContentHashRows = Schema.decodeUnknownEffect(
+  Schema.Array(Schema.Struct({ content_hash: Schema.NullOr(Schema.String) })).check(Schema.isMaxLength(1)),
+)
+
+const decodeInsertedFlagRows = Schema.decodeUnknownEffect(
+  Schema.Array(Schema.Struct({ inserted: Schema.Boolean })).check(Schema.isMaxLength(1)),
+)
 
 const readByCycleId = (
   sql: PgClient.PgClient,
@@ -264,15 +307,19 @@ const makeStore = Effect.gen(function* () {
         return
       }
       const now = yield* currentUtcInstant
+      const commitDeadlineAt =
+        release === undefined ? target.commitDeadlineAt : protectionReleaseCommitDeadlineAt(target, release.checkedAt)
       if (
         closure.document.replanGenerationHash !== undefined ||
         now < closure.createdAt ||
-        now >= target.commitDeadlineAt
+        commitDeadlineAt === undefined ||
+        now >= commitDeadlineAt
       )
         return yield* storeError('bind', 'invariant', 'The initial Jev exit evidence expired before durable commitment')
       yield* verifyJevPortfolioSources(sql, closure.cycleId, target.evidence.portfolio)
     })
   const store: ExecutionCycleClosureStoreShape = {
+    readStagedProtectionClose: (proofId, cycleId) => readStagedByProofId(sql, proofId, cycleId),
     stageProtectionClose: (closure) =>
       fence
         .transaction(
@@ -282,11 +329,13 @@ const makeStore = Effect.gen(function* () {
               return false
             if (Option.isSome(yield* readByCycleId(sql, closure.cycleId))) return false
             yield* verifyExit(closure)
-            yield* sql`
+            const [inserted] = yield* sql`
             INSERT INTO protection_release_close_plans(proof_id, cycle_id, document)
             VALUES (${release.proofId}, ${closure.cycleId}, ${sql.json(closure)})
             ON CONFLICT (proof_id) DO NOTHING
-          `
+            RETURNING true AS inserted
+          `.pipe(Effect.flatMap(decodeInsertedFlagRows))
+            if (inserted?.inserted === true) return true
             const [row] = yield* sql`SELECT document = ${sql.json(closure)} AS matches
             FROM protection_release_close_plans WHERE proof_id = ${release.proofId}`.pipe(
               Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(Schema.Struct({ matches: Schema.Boolean })))),
@@ -309,13 +358,13 @@ const makeStore = Effect.gen(function* () {
           SELECT 1
           FROM intents AS target
           JOIN autonomous_cycle_paper_closures AS closure ON closure.cycle_id = target.cycle_id,
-          LATERAL jsonb_array_elements_text(closure.document #> '{document,orderedIntentIds}') AS intent(value)
+          LATERAL jsonb_array_elements_text(${jsonbValue('closure.document', ClosureDocumentPaths.orderedIntentIds)}) AS intent(value)
           WHERE target.intent_id = ${intentId} AND intent.value = target.intent_id
         ) OR EXISTS (
           SELECT 1
           FROM intents AS target
           JOIN autonomous_cycle_paper_close_replans AS replan ON replan.cycle_id = target.cycle_id,
-          LATERAL jsonb_array_elements_text(replan.document #> '{document,orderedIntentIds}') AS intent(value)
+          LATERAL jsonb_array_elements_text(${jsonbValue('replan.document', ClosureDocumentPaths.orderedIntentIds)}) AS intent(value)
           WHERE target.intent_id = ${intentId} AND intent.value = target.intent_id
         ) AS contains
       `.pipe(
@@ -348,7 +397,7 @@ const makeStore = Effect.gen(function* () {
                 'Jev residual close requires an initial committed exit',
               )
             yield* verifyExit(closure, Option.getOrUndefined(original))
-            yield* sql`
+            const [inserted] = yield* sql`
             INSERT INTO autonomous_cycle_paper_close_replans (
               content_hash,
               cycle_id,
@@ -363,7 +412,18 @@ const makeStore = Effect.gen(function* () {
               ${closure.expiresAt}
             )
             ON CONFLICT (content_hash) DO NOTHING
-          `
+            RETURNING document->>'contentHash' AS content_hash
+          `.pipe(Effect.flatMap(decodeInsertedContentHashRows))
+            if (inserted !== undefined) {
+              if (inserted.content_hash !== closure.contentHash) {
+                return yield* storeError(
+                  'bind-replan',
+                  'conflict',
+                  'execution close replan identity was reused with different content',
+                )
+              }
+              return closure
+            }
             const stored = yield* readReplanByHash(sql, closure.cycleId, closure.contentHash)
             if (Option.isNone(stored)) {
               return yield* storeError(
@@ -416,7 +476,7 @@ const makeStore = Effect.gen(function* () {
                 ),
               )
             }
-            yield* sql`
+            const [inserted] = yield* sql`
             INSERT INTO autonomous_cycle_paper_closures (
               cycle_id,
               document,
@@ -429,7 +489,18 @@ const makeStore = Effect.gen(function* () {
               ${closure.expiresAt}
             )
             ON CONFLICT (cycle_id) DO NOTHING
-          `
+            RETURNING document->>'contentHash' AS content_hash
+          `.pipe(Effect.flatMap(decodeInsertedContentHashRows))
+            if (inserted !== undefined) {
+              if (inserted.content_hash !== closure.contentHash) {
+                return yield* storeError(
+                  'bind',
+                  'conflict',
+                  'execution closure identity was reused with different immutable content',
+                )
+              }
+              return closure
+            }
             const stored = yield* readByCycleId(sql, closure.cycleId)
             if (Option.isNone(stored)) {
               return yield* storeError('bind', 'invariant', 'execution closure disappeared after its immutable bind')

@@ -13,6 +13,7 @@ import numpy as np
 
 from bayn_research.experiments.alpha35_eval import COSTS, EMBARGO, LABELS, PRIMARY, PURGE, TRIALS, load_panel
 from bayn_research.experiments.alpha35_worker import evidence_bytes
+from bayn_research.experiments.discovery import discovery_paths
 from bayn_research.experiments.run_alpha35 import read_equities
 from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
 
@@ -148,6 +149,7 @@ def evaluate(pack_path: Path, inputs: Path, outputs: Path, registered: Path, dir
         ):
             raise ValueError("CUDA checkpoint does not bind the development calendar and equity roster")
         paths = checkpoint["base_returns"]
+        turnover = checkpoint["daily_turnover"]
         carry_paths = checkpoint["shy_carry_returns"]
 
     (record,) = json.loads((registered / "registry.json").read_bytes())["records"]
@@ -161,7 +163,7 @@ def evaluate(pack_path: Path, inputs: Path, outputs: Path, registered: Path, dir
     bars = data["equity_bars"][:, data["stock_mask"]]
     reference_adv = float(np.quantile(np.nanmedian(bars[..., 3] * bars[..., 4], axis=0), 0.10))
     scenario = {"oneWaySlippageBps": 5, "impactCoeffBps": 10, "targetAumUsd": 250_000, "referenceAdvUsd": reference_adv}
-    family = paths[..., COSTS.index(0)].T.tolist()
+    family = paths[..., COSTS.index(0)].T
     outcomes = {}
     for i, (label, candidate_id) in enumerate(zip(LABELS, CID, strict=True)):
         manifest = {
@@ -193,8 +195,7 @@ def evaluate(pack_path: Path, inputs: Path, outputs: Path, registered: Path, dir
             {
                 "manifest": manifest,
                 "registeredCohort": cohort,
-                "candidateReturns": family[i],
-                "familyReturnMatrix": family,
+                **discovery_paths(family, turnover, i),
                 "incumbentSleeveReturns": panel.baseline.T.tolist(),
                 "incumbentPortfolioReturns": panel.baseline.mean(axis=1).tolist(),
                 "totalTrialsEvaluated": len(LABELS),

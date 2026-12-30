@@ -138,10 +138,12 @@ test.each(['before-projection', 'after-projection', 'before-watch', 'before-stat
     const ctx = {
       key: controllerKey,
       get: async (key: string) => (key === 'controller' ? state : null),
-      set: (_key: string, next: ExecutionControllerState) => {
+      set: (key: string, next: ExecutionControllerState | string) => {
+        if (key !== 'controller') return
+        const controllerState = next as ExecutionControllerState
         if (failOnce && failure === 'before-state') injected()
-        expect(next.active).toBe(true)
-        state = next
+        expect(controllerState.active).toBe(true)
+        state = controllerState
         stateWrites += 1
       },
       run: async <A>(_name: string, action: () => Promise<A>) => action(),
@@ -171,3 +173,17 @@ test.each(['before-projection', 'after-projection', 'before-watch', 'before-stat
     expect([...deliveries.values()]).toEqual(['watch', 'tick'])
   },
 )
+
+test('rotation carries brokerSnapshotHash into rotated state and replays idempotently', () => {
+  const brokerSnapshotHash = 'e'.repeat(64)
+  const withHash: ExecutionControllerRotation = { ...rotation, brokerSnapshotHash }
+  const first = Result.getOrThrow(decideExecutionControllerRotation(original, withHash))
+  expect(first).toMatchObject({
+    _tag: 'Activated',
+    state: { active: true, epoch: 5, sourceRevision, lastBrokerSnapshotHash: brokerSnapshotHash },
+  })
+  expect(Result.getOrThrow(decideExecutionControllerRotation(first.state, withHash))).toEqual({
+    _tag: 'Replayed',
+    state: first.state,
+  })
+})

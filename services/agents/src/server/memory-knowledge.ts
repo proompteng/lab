@@ -11,8 +11,9 @@ export type KnowledgeSource = {
   documentId: string
   note: MemoryRecord
 }
-type SourceReference = Pick<KnowledgeSource, 'id' | 'revision' | 'checksum'>
+export type SourceReference = Pick<KnowledgeSource, 'id' | 'revision' | 'checksum'>
 type Fact = { document_id?: string | null; metadata?: Record<string, string> | null }
+type Reflection = { text: string; based_on?: { memories?: Array<Fact & { id: string }> } }
 export type KnowledgeAnswer = {
   text: string
   evidence: KnowledgeSource[]
@@ -37,7 +38,7 @@ export const createHindsightClient = (fetcher: typeof fetch = fetch) => {
   const bank = encodeURIComponent(process.env.AGENTS_HINDSIGHT_BANK ?? 'agents')
   return {
     async request<T>(path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST', signal?: AbortSignal) {
-      const timeout = path === '/reflect' ? 240_000 : 60_000
+      const timeout = path === '/reflect' ? 450_000 : 60_000
       const response = await fetcher(`${base}/v1/default/banks/${bank}${path}`, {
         method,
         headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
@@ -59,6 +60,22 @@ export const sourceReference = (fact: Fact): SourceReference | null => {
   if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(match[1]!)) return null
   if (fact.metadata?.revision !== match[2]) return null
   return { id: match[1]!.toLowerCase(), revision: match[2]!, checksum: checksum! }
+}
+
+export const canonicalizeKnowledgeCitations = (text: string, canonicalIds: ReadonlyMap<string, string>) => {
+  const uuid = /\b[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\b/gi
+  const canonical = new Set(canonicalIds.values())
+  // Bracketed UUIDs are citations. Keep unrelated domain UUIDs in prose, but
+  // never publish a citation that the response's hydrated facts cannot resolve.
+  for (const bracket of text.matchAll(/\[[^\]\n]*\]/g)) {
+    for (const match of bracket[0].matchAll(uuid)) {
+      const id = match[0].toLowerCase()
+      if (!canonicalIds.has(id) && !canonical.has(id)) {
+        throw new Error('Hindsight returned a citation without verified source provenance.')
+      }
+    }
+  }
+  return text.replace(uuid, (id) => canonicalIds.get(id.toLowerCase()) ?? id)
 }
 
 // Re-read the canonical row after every remote operation. A lagging projection,
@@ -95,12 +112,11 @@ export const validateKnowledgeSources = async (
   )
 }
 
-export const recallKnowledge = async (
-  db: Db,
+export const fetchKnowledgeReferences = async (
   input: AgentsRetrieveMemoryNotesInput,
   signal?: AbortSignal,
-): Promise<KnowledgeSource[]> => {
-  const result = await createHindsightClient().request<{ results: Fact[] }>(
+): Promise<SourceReference[]> => {
+  const result = await createHindsightClient().request<{ results?: unknown }>(
     '/memories/recall',
     {
       query: input.query,
@@ -113,7 +129,18 @@ export const recallKnowledge = async (
     'POST',
     signal,
   )
-  const references = result.results.map(sourceReference).filter((value): value is SourceReference => value !== null)
+  if (!Array.isArray(result?.results)) {
+    throw new Error('Hindsight recall returned an invalid result list.')
+  }
+  return (result.results as Fact[]).map(sourceReference).filter((value): value is SourceReference => value !== null)
+}
+
+export const recallKnowledge = async (
+  db: Db,
+  input: AgentsRetrieveMemoryNotesInput,
+  signal?: AbortSignal,
+): Promise<KnowledgeSource[]> => {
+  const references = await fetchKnowledgeReferences(input, signal)
   return (await validateKnowledgeSources(db, references, input)).slice(0, input.limit ?? 10)
 }
 
@@ -126,12 +153,14 @@ export const reflectKnowledge = async (
   if (evidence.length === 0) throw new Error('No current, projected source notes support this question.')
   // Supply a closed set of immutable sources to EVERY reflect retrieval tool.
   // Keep the entire allowlist, rather than only model-selected citations.
-  const result = await createHindsightClient().request<{ text: string }>(
+  const result = await createHindsightClient().request<Reflection>(
     '/reflect',
     {
-      query: `Answer only from the allowed source notes. Explain uncertainty and distinguish dated evidence from current facts. Cite source memory IDs. Question: ${input.query}`,
-      budget: 'mid',
-      max_tokens: 4096,
+      // Hindsight shows request-local fact aliases to its model, then resolves
+      // them to fact UUIDs. UUIDs inside note text can identify unrelated objects.
+      query: `Answer only from the allowed source notes in at most 250 words. Explain uncertainty and distinguish dated evidence from current facts. Cite at most six retrieved facts using their exact id aliases in brackets, for example [f1]. Use only the id field of facts returned by retrieval tools; never copy identifiers from inside a fact's text. Question: ${input.query}`,
+      budget: 'low',
+      max_tokens: 1024,
       tag_groups: [
         { tags: knowledgeTags(input), match: 'all_strict' },
         { tags: evidence.map((source) => `source:${source.documentId}`), match: 'any_strict' },
@@ -147,7 +176,32 @@ export const reflectKnowledge = async (
   if (current.length !== evidence.length)
     throw new Error('Knowledge sources changed during synthesis; retry against current notes.')
   if (typeof result.text !== 'string' || !result.text.trim()) throw new Error('Hindsight returned an empty synthesis.')
-  return { text: result.text, evidence: current, generatedAt: new Date().toISOString(), engine: 'hindsight' }
+  const facts = result.based_on?.memories
+  if (!Array.isArray(facts) || facts.length === 0) throw new Error('Hindsight returned no verifiable source facts.')
+  const canonicalIds = new Map<string, string>()
+  for (const fact of facts) {
+    const reference = sourceReference(fact)
+    const source =
+      reference &&
+      current.find(
+        (candidate) =>
+          candidate.id === reference.id &&
+          candidate.revision === reference.revision &&
+          candidate.checksum === reference.checksum,
+      )
+    if (!source || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(fact.id)) {
+      throw new Error('Hindsight returned a fact outside the validated source allowlist.')
+    }
+    const id = fact.id.toLowerCase()
+    if (canonicalIds.has(id) && canonicalIds.get(id) !== source.id) {
+      throw new Error('Hindsight returned conflicting source provenance for a fact.')
+    }
+    canonicalIds.set(id, source.id)
+  }
+  // Hindsight cites fact IDs. Its hydrated provenance maps them to immutable
+  // canonical notes; the model is never trusted to invent that mapping.
+  const text = canonicalizeKnowledgeCitations(result.text, canonicalIds)
+  return { text, evidence: current, generatedAt: new Date().toISOString(), engine: 'hindsight' }
 }
 
 export const fuseKnowledgeNotes = (lexical: MemoryRecord[], knowledge: KnowledgeSource[], limit: number) => {

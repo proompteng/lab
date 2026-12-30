@@ -4,12 +4,8 @@ import { Effect, Schema } from 'effect'
 import { decodeBe30Command, type Be30Command } from '../execution/be30'
 import { NativeProtectionSchema, type NativeProtection } from '../execution/contracts'
 import { Sha256Schema as Sha256, StrictNonEmptyStringSchema as NonEmptyString, strictParseOptions } from '../schemas'
-import {
-  createBoundedLruMap,
-  MAX_ACCOUNT_CACHE_ENTRIES,
-  readIntentsFingerprint,
-  type BoundedLruMap,
-} from './reconciliation-cache'
+import { createBoundedLruMap, MAX_ACCOUNT_CACHE_ENTRIES, type BoundedLruMap } from '../reconciliation/cache'
+import { readIntentsFingerprint } from './reconciliation/fingerprints'
 
 export interface IntentBinding {
   readonly intentId: string

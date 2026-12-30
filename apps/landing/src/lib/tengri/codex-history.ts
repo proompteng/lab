@@ -8,7 +8,7 @@ export type CodexHistoryPage = {
 }
 
 const MAX_RECORD_CHARACTERS = 32 * 1024 * 1024
-const MAX_HISTORY_PAGES = 256
+export const MAX_HISTORY_PAGES = 256
 const MAX_HISTORY_BYTES = 64 * 1024 * 1024
 const PAGE_SIZE = 100
 
@@ -77,6 +77,7 @@ class CodexHistory {
   private mode?: 'paginated' | 'legacy'
   private part?: CodexHistoryPage['part']
   private nextCursor: string | null = null
+  private olderCursor?: string
   private readonly cursors = new Set<string>()
   private readonly items = new Map<string, JsonRecord[]>()
   private readonly itemSequences = new Map<string, number>()
@@ -123,6 +124,20 @@ class CodexHistory {
     if (cursor !== null && (typeof cursor !== 'string' || !cursor || this.cursors.has(cursor))) {
       throw invalidHistory('invalid history cursor')
     }
+    if (result.olderCursor != null) {
+      const older = result.olderCursor
+      if (
+        record.part !== 'items' ||
+        cursor !== null ||
+        !result.data.length ||
+        typeof older !== 'string' ||
+        !older ||
+        this.encoder.encode(older).byteLength > 4096
+      ) {
+        throw invalidHistory('invalid older history cursor')
+      }
+      this.olderCursor = older
+    }
     this.nextCursor = cursor
     if (cursor !== null) this.cursors.add(cursor)
     for (const value of result.data) {
@@ -167,6 +182,7 @@ class CodexHistory {
       rawJson: JSON.stringify(this.snapshot),
       eventSequence: this.baseline,
       itemEventSequences: Object.fromEntries(this.itemSequences),
+      ...(this.olderCursor && { olderCursor: this.olderCursor }),
     }
   }
 }

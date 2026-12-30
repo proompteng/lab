@@ -228,6 +228,18 @@ test('Colab metrics reach Mimir via the scoped cluster Alloy scrape', () => {
   })
 })
 
+test('Saigak embedding metrics reach Mimir via the scoped cluster Alloy scrape', () => {
+  const alloy = readFileSync(new URL('cluster-metrics-alloy-config.river', observabilityDirectory), 'utf8')
+  const scrape = alloy.match(/prometheus\.scrape "saigak" \{[\s\S]*?\n\}/)?.[0]
+  const relabel = alloy.match(/prometheus\.relabel "saigak_metrics" \{[\s\S]*?\n\}/)?.[0]
+  expect(scrape).toContain('job_name = "saigak"')
+  expect(scrape).toContain('"__address__" = "saigak.saigak.svc.cluster.local:11434"')
+  expect(scrape).toContain('prometheus.relabel.saigak_metrics.receiver')
+  expect(relabel).toContain('regex         = "up|saigak_embedding_.*"')
+  const deployment = readFileSync(new URL('cluster-metrics-alloy-deployment.yaml', observabilityDirectory), 'utf8')
+  expect(deployment).toContain(`config-sha256: ${createHash('sha256').update(alloy).digest('hex')}`)
+})
+
 test.each([
   ['agents-auto-ontology-alerts.yaml', ['agents-auto-ontology.rules']],
   ['agents-fleet-alerts.yaml', ['agents-fleet.rules']],

@@ -215,3 +215,8 @@ flags:
     description: Approval gate for LLM execution adjustments.
     type: BOOLEAN_FLAG_TYPE
     enabled: false
+  - key: bayn_xenon_observed_ranking_enabled
+    name: Bayn Xenon Observed Ranking Enabled
+    description: Enables V60 PAPER dynamic Xenon symbol selection using observed market data.
+    type: BOOLEAN_FLAG_TYPE
+    enabled: true

@@ -1,7 +1,7 @@
 //! The public reader never opens a guest, uses a session or forwards HTTP.
 //! Replacing the small, immutable set of static files is one database commit.
 use chrono::DateTime;
-use tokio_postgres::{Row, Transaction};
+use tokio_postgres::{Row, Transaction, error::SqlState};
 use tonic::Status;
 use uuid::Uuid;
 
@@ -74,6 +74,37 @@ fn stale() -> Status {
     Status::aborted("The live site changed. Refresh before updating it.")
 }
 
+#[tracing::instrument(name = "db.publication.replace_files", skip_all, fields(files = assets.len()))]
+async fn replace_files(tx: &Transaction<'_>, slug: &str, assets: &[Asset]) -> Result<(), Status> {
+    // A build can contain 12 MiB. Give the bulk transfer its own budget,
+    // once per build rather than once per file. SET LOCAL cannot escape
+    // this transaction and leaves the workspace lock timeout unchanged.
+    tx.execute("DELETE FROM tengri.published_files WHERE slug=$1", &[&slug])
+        .await
+        .map_err(sql_error)?;
+    tx.batch_execute("SET LOCAL statement_timeout = '15s'")
+        .await
+        .map_err(sql_error)?;
+    let paths: Vec<_> = assets.iter().map(|file| file.path.as_str()).collect();
+    let revisions: Vec<_> = assets.iter().map(|file| file.revision.as_str()).collect();
+    let contents: Vec<_> = assets.iter().map(|file| file.content.as_slice()).collect();
+    tx.execute(
+        "INSERT INTO tengri.published_files(slug,path,revision,content)
+         SELECT $1, * FROM unnest($2::text[], $3::text[], $4::bytea[])",
+        &[&slug, &paths, &revisions, &contents],
+    )
+    .await
+    .map_err(|error| {
+        if error.code() == Some(&SqlState::QUERY_CANCELED) {
+            tracing::warn!("publication file transfer cancelled");
+            Status::deadline_exceeded("Publication file transfer cancelled")
+        } else {
+            sql_error(error)
+        }
+    })?;
+    Ok(())
+}
+
 pub(crate) async fn publish(
     db: &Database,
     origin: &PreviewOrigin,
@@ -125,23 +156,7 @@ pub(crate) async fn publish(
          RETURNING *",
         &[&uid,&build.app_key,&slug,&build.name,&build.revision,&version,&(site.assets.len() as i32),&(build.size_bytes as i32)]
     ).await.map_err(sql_error)?;
-    tx.execute("DELETE FROM tengri.published_files WHERE slug=$1", &[&slug])
-        .await
-        .map_err(sql_error)?;
-    let insert = tx
-        .prepare(
-            "INSERT INTO tengri.published_files(slug,path,revision,content) VALUES ($1,$2,$3,$4)",
-        )
-        .await
-        .map_err(sql_error)?;
-    for asset in site.assets {
-        tx.execute(
-            &insert,
-            &[&slug, &asset.path, &asset.revision, &asset.content],
-        )
-        .await
-        .map_err(sql_error)?;
-    }
+    replace_files(&tx, &slug, &site.assets).await?;
     let result = publication(&row, origin)?;
     access.require().await?;
     tx.commit().await.map_err(sql_error)?;

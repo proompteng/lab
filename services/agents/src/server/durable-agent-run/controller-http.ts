@@ -1,6 +1,9 @@
 import { z } from 'zod'
 
 import { steeringNamespaceSchema, steeringRunNameSchema } from '../../steering/schema'
+import { createSwarmDurableAssignmentLoader } from '../../swarm/durable-hooks'
+import { getSwarmStore } from '../../swarm/resources'
+import { isSwarmPrimitiveEnabled } from '../controller-runtime-config'
 import { getDb } from '../db'
 import { createKubernetesClient } from '../kube-types'
 import { parseNamespaceScopeEnv } from '../namespace-scope'
@@ -8,10 +11,12 @@ import { createRestateJwtVerifier, parseRestateIdentityKeys } from './auth'
 import { createCheckpointRecoveryBridge } from './checkpoint-recovery-bridge'
 import { createDurableCheckpointStore } from './checkpoints'
 import {
+  createDefaultManagedExecutionBackend,
   createManagedExecutionControllerHandler,
   createManagedExecutionJwtVerifier,
   DURABLE_MANAGED_EXECUTION_BASE_PATH,
   DURABLE_MANAGED_EXECUTION_MAX_BODY_BYTES,
+  isManagedExecutionEnabled,
   type ManagedExecutionBackend,
 } from './managed'
 import {
@@ -183,7 +188,7 @@ export const startExecutionControllerServer = (options: ExecutionControllerServe
     throw new Error('Restate execution controller requires an explicit controller namespace list')
   }
   const kube = options.kube ?? createKubernetesClient()
-  const db = options.checkpointStore ? null : getDb()
+  const db = getDb()
   const checkpointStore =
     options.checkpointStore ??
     (db
@@ -193,22 +198,38 @@ export const startExecutionControllerServer = (options: ExecutionControllerServe
           env: process.env,
         })
       : undefined)
+  const loadSwarmAssignment =
+    options.loadSwarmAssignment ??
+    (isSwarmPrimitiveEnabled() && db
+      ? createSwarmDurableAssignmentLoader({
+          kube,
+          getStore: getSwarmStore,
+        })
+      : undefined)
+  const managedBackend =
+    options.managedBackend ??
+    (isManagedExecutionEnabled(process.env) && db
+      ? createDefaultManagedExecutionBackend({
+          kube,
+          db,
+          namespaces,
+          env: process.env,
+        }).backend
+      : undefined)
   const handler = createExecutionControllerHandler({
     kube,
     namespaces,
     verifyAuth: createRestateJwtVerifier(identityKeys),
     checkpointStore,
-    loadSwarmAssignment: options.loadSwarmAssignment,
-    managedBackend: options.managedBackend,
-    verifyManagedAuth: options.managedBackend ? createManagedExecutionJwtVerifier(identityKeys) : undefined,
+    loadSwarmAssignment,
+    managedBackend,
+    verifyManagedAuth: managedBackend ? createManagedExecutionJwtVerifier(identityKeys) : undefined,
     nowIso: options.nowIso,
   })
   const server = Bun.serve({
     port,
     hostname: '0.0.0.0',
-    maxRequestBodySize: options.managedBackend
-      ? DURABLE_MANAGED_EXECUTION_MAX_BODY_BYTES
-      : DURABLE_EXECUTION_MAX_BODY_BYTES,
+    maxRequestBodySize: managedBackend ? DURABLE_MANAGED_EXECUTION_MAX_BODY_BYTES : DURABLE_EXECUTION_MAX_BODY_BYTES,
     fetch: handler,
   })
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {

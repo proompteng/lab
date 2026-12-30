@@ -1,6 +1,6 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
-import { createRelayRunsService, type RelayRunsDependencies } from './service'
+import { createRelayRunsDependencies, createRelayRunsService, type RelayRunsDependencies } from './service'
 import type { Invocation, Target } from './contract'
 import type { Submission, SubmissionStore } from './store'
 import type { PrimitivesStore, AgentRunRecord } from '../primitives-store'
@@ -295,5 +295,115 @@ describe('Relay AgentRuns', () => {
     await expect(
       f.service.call('read_logs', { runId: ctx.operationId, lines: 501 }, invocation('agents.runs.logs'), target),
     ).rejects.toThrow()
+  })
+  it('propagates opt-in restate execution mode on target and does not treat NeedsReconciliation as terminal result', async () => {
+    const f = fixture(),
+      ctx = invocation(),
+      durableTarget: Target = { ...target, execution: 'restate' }
+    await f.service.call('start_run', { task: 'durable task' }, ctx, durableTarget)
+    expect(f.rows.get(ctx.operationId)!.request_payload).toMatchObject({
+      runtime: { type: 'job', config: { activeDeadlineSeconds: 7200, execution: 'restate' } },
+    })
+
+    const id = f.rows.get(ctx.operationId)!.projection_id!
+    f.read.mockResolvedValueOnce(
+      Response.json({
+        agentRun: { id, status: 'NeedsReconciliation' },
+        resource: { status: { phase: 'NeedsReconciliation' } },
+      }),
+    )
+    const state = await f.service.call(
+      'get_result',
+      { runId: ctx.operationId },
+      invocation('agents.runs.read'),
+      durableTarget,
+    )
+    expect(state).toMatchObject({ runId: ctx.operationId, status: 'NeedsReconciliation' })
+    expect(f.deps.result).not.toHaveBeenCalled()
+  })
+  it('verifies S3 readback digest and fails closed when a verified artifact receipt body is missing or corrupted', async () => {
+    const prevEndpoint = process.env.AGENTS_ARTIFACTS_ENDPOINT
+    const prevBucket = process.env.AGENTS_ARTIFACTS_BUCKET
+    process.env.AGENTS_ARTIFACTS_ENDPOINT = 'https://s3.local'
+    process.env.AGENTS_ARTIFACTS_BUCKET = 'agents-artifacts'
+
+    const bodyText = JSON.stringify({ responseText: 'verified output', responseTruncated: false })
+    const bodySha = createHash('sha256').update(bodyText).digest('hex')
+    const key = `relay/${target.workspaceId}/${randomUUID()}/result.json`
+    const runName = 'relay-verify-run'
+    let s3Response: () => Response = () => new Response(bodyText, { status: 200 })
+    let resource: Record<string, unknown> | null = {
+      status: {
+        runner: {
+          artifacts: {
+            outputArtifacts: [{ name: 'result', key, sha256: bodySha, bytes: bodyText.length, verifiedReadback: true }],
+          },
+        },
+      },
+    }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => s3Response()),
+    )
+    try {
+      const deps = createRelayRunsDependencies({
+        submissions: {} as never,
+        primitives: () => ({}) as never,
+        kube: {
+          get: vi.fn(async (kind: string, name: string) => {
+            if (kind === 'secret' && name === 'agents-artifacts') {
+              return {
+                data: {
+                  AWS_ACCESS_KEY_ID: Buffer.from('AKIAEXAMPLE').toString('base64'),
+                  AWS_SECRET_ACCESS_KEY: Buffer.from('secret-example').toString('base64'),
+                },
+              }
+            }
+            return resource
+          }),
+        } as never,
+        submission: {} as never,
+      })
+      const submission = {
+        operation_id: randomUUID(),
+        workspace_id: target.workspaceId,
+        target_id: target.id,
+        client_service: 'opencode',
+        actor: 'human:test',
+        authorization_receipt_id: randomUUID(),
+        request_hash: '0'.repeat(64),
+        request_payload: { parameters: { artifactKey: key } },
+        run_name: runName,
+        projection_id: randomUUID(),
+        rejection: null,
+        created_at: new Date(),
+      }
+
+      // 1. Valid body matching verified receipt SHA-256 succeeds.
+      expect(await deps.result(submission, target)).toEqual({
+        responseText: 'verified output',
+        responseTruncated: false,
+      })
+
+      // 2. Corrupted body fails closed.
+      s3Response = () =>
+        new Response(JSON.stringify({ responseText: 'tampered', responseTruncated: false }), { status: 200 })
+      await expect(deps.result(submission, target)).rejects.toThrow()
+
+      // 3. Missing S3 body when a verified artifact receipt exists fails closed (receipt alone never restores missing bytes).
+      s3Response = () => new Response('Not Found', { status: 404 })
+      await expect(deps.result(submission, target)).rejects.toThrow('missing for verified artifact receipt')
+
+      // 4. Missing S3 body when no artifact receipt was recorded still returns null cleanly.
+      resource = { status: {} }
+      expect(await deps.result(submission, target)).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+      if (prevEndpoint === undefined) delete process.env.AGENTS_ARTIFACTS_ENDPOINT
+      else process.env.AGENTS_ARTIFACTS_ENDPOINT = prevEndpoint
+      if (prevBucket === undefined) delete process.env.AGENTS_ARTIFACTS_BUCKET
+      else process.env.AGENTS_ARTIFACTS_BUCKET = prevBucket
+    }
   })
 })

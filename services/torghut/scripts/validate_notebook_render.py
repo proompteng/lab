@@ -128,7 +128,7 @@ def _validate_hub_and_proxy(documents: list[YamlObject]) -> None:
     proxy = _container(_find(documents, "Deployment", "torghut-notebooks-proxy"), "chp")
     assert (
         hub["image"]
-        == "quay.io/jupyterhub/k8s-hub@sha256:6ce210488f5598e2dd5130d82e84d9f74b72538b66895861240bd84926ec50bd"
+        == "quay.io/jupyterhub/k8s-hub@sha256:91ea918ba4d69f371289dd6875512fe1b576116ab94c0f6df80f1221cce2c1e9"
     )
     assert (
         proxy["image"]

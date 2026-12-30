@@ -8,6 +8,31 @@ import {
   SymbolSchema,
   UtcInstantSchema,
 } from '../schemas'
+import { parseUtcMillis, utcInstantFromEpochMillis } from '../time'
+
+// The active Jev book holds at most four disjoint symbols, including the close.
+export const maximumRetainedProtections = 3
+
+/** Bound a post-release close window from the verified live broker readback while preserving the original trigger deadline. */
+export const protectionReleaseCommitDeadlineAt = (
+  trigger: {
+    readonly commitDeadlineAt: string
+    readonly evidence: { readonly protocol: { readonly maximumQuoteAgeMs: number } }
+  },
+  checkedAt: string,
+): string | undefined => {
+  const triggerDeadlineMs = parseUtcMillis(trigger.commitDeadlineAt)
+  const checkedAtMs = parseUtcMillis(checkedAt)
+  const maximumQuoteAgeMs = trigger.evidence.protocol.maximumQuoteAgeMs
+  if (
+    triggerDeadlineMs === undefined ||
+    checkedAtMs === undefined ||
+    !Number.isSafeInteger(maximumQuoteAgeMs) ||
+    maximumQuoteAgeMs <= 0
+  )
+    return undefined
+  return utcInstantFromEpochMillis(Math.max(triggerDeadlineMs, checkedAtMs + maximumQuoteAgeMs))
+}
 
 export const ProtectionCloseBasisSchema = Schema.Struct({
   proofId: Sha256Schema,
@@ -19,6 +44,18 @@ export const ProtectionCloseBasisSchema = Schema.Struct({
   symbol: SymbolSchema,
   signedQuantityAtoms: SignedMicrosSchema.check(Schema.makeFilter((quantity) => quantity !== '0')),
   checkedAt: UtcInstantSchema,
+  retainedBrackets: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        intentId: Sha256Schema,
+        symbol: SymbolSchema,
+        signedQuantityAtoms: SignedMicrosSchema.check(Schema.makeFilter((quantity) => quantity !== '0')),
+        orderIds: Schema.Tuple([StrictNonEmptyStringSchema, StrictNonEmptyStringSchema]).check(
+          Schema.makeFilter(([first, second]) => first < second),
+        ),
+      }),
+    ).check(Schema.isMinLength(1), Schema.isMaxLength(maximumRetainedProtections)),
+  ),
   releasedOrderIds: Schema.Array(StrictNonEmptyStringSchema).check(
     Schema.isMinLength(2),
     Schema.isMaxLength(3),
@@ -45,9 +82,46 @@ export const matchesProtectionCloseBook = (
   observedAt: string,
   maximumAgeMs: number,
 ): boolean => {
-  const [position] = book.positions
+  const position = book.positions.find((p) => p.symbol === basis.symbol)
+  const retained = basis.retainedBrackets ?? []
+  const otherOrders = book.orders.filter(
+    (order) => order.intentId !== basis.protectionIntentId && isWorking(order.status),
+  )
+  if (
+    retained.length > maximumRetainedProtections ||
+    book.positions.length !== retained.length + 1 ||
+    otherOrders.length !== retained.length * 2 ||
+    new Set([basis.symbol, ...retained.map((bracket) => bracket.symbol)]).size !== book.positions.length ||
+    new Set([basis.protectionIntentId, ...retained.map((bracket) => bracket.intentId)]).size !==
+      book.positions.length ||
+    new Set([...basis.releasedOrderIds, ...retained.flatMap((bracket) => bracket.orderIds)]).size !==
+      basis.releasedOrderIds.length + otherOrders.length ||
+    !retained.every(
+      (bracket) =>
+        book.positions.some(
+          (p) =>
+            p.accountId === basis.accountId &&
+            p.symbol === bracket.symbol &&
+            p.quantityAtoms === bracket.signedQuantityAtoms,
+        ) &&
+        bracket.orderIds.every((id) =>
+          otherOrders.some(
+            (order) =>
+              order.accountId === basis.accountId &&
+              order.symbol === bracket.symbol &&
+              order.intentId === bracket.intentId &&
+              order.brokerOrderId === id &&
+              order.status !== OrderStatus.PartiallyFilled,
+          ),
+        ),
+    )
+  )
+    return false
   const group = book.orders.filter(({ intentId }) => intentId === basis.protectionIntentId)
-  const age = Date.parse(observedAt) - Date.parse(basis.checkedAt)
+  const observedAtMs = parseUtcMillis(observedAt)
+  const checkedAtMs = parseUtcMillis(basis.checkedAt)
+  if (observedAtMs === undefined || checkedAtMs === undefined) return false
+  const age = observedAtMs - checkedAtMs
   return (
     basis.cycleId === cycleId &&
     basis.accountId === book.account.accountId &&
@@ -55,19 +129,18 @@ export const matchesProtectionCloseBook = (
     basis.checkedAt >= book.reconciliation.reconciledAt &&
     age >= 0 &&
     age < maximumAgeMs &&
-    book.positions.length === 1 &&
     position?.accountId === basis.accountId &&
     position.symbol === basis.symbol &&
     position.quantityAtoms === basis.signedQuantityAtoms &&
     group.length === basis.releasedOrderIds.length &&
+    new Set(group.map((order) => order.brokerOrderId)).size === group.length &&
     group.every(
       (order) =>
         order.accountId === basis.accountId &&
         order.symbol === basis.symbol &&
         basis.releasedOrderIds.includes(order.brokerOrderId),
     ) &&
-    group.some(({ status }) => isWorking(status)) &&
-    book.orders.every((order) => order.intentId === basis.protectionIntentId || !isWorking(order.status))
+    group.some(({ status }) => isWorking(status))
   )
 }
 

@@ -1,3 +1,4 @@
+pub mod agent_providers;
 pub mod authorization;
 pub mod catalog;
 pub mod connections;

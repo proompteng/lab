@@ -30,3 +30,15 @@ test('replacement removes its old charge, oversized images are not retained and 
   expect(cache.get('a')).toBeUndefined()
   expect(cache.get('b')).toBeDefined()
 })
+
+test('chart cache promotes accessed entries to most-recently-used before evicting', () => {
+  const value = { pngHash: 'hash', image: 'image' }
+  const cache = new ChartImageCache(2, 1000)
+  cache.set('a', value)
+  cache.set('b', value)
+  expect(cache.get('a')).toEqual(value)
+  cache.set('c', value)
+  expect(cache.get('a')).toEqual(value)
+  expect(cache.get('b')).toBeUndefined()
+  expect(cache.get('c')).toEqual(value)
+})

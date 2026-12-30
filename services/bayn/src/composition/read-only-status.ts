@@ -1,6 +1,6 @@
 import { restateServicePrefixConfig } from '../restate/execution-service-names'
 import { PgClient } from '@effect/sql-pg'
-import { Config, Effect, Ref, Result, Schedule } from 'effect'
+import { Config, Effect, Ref, Result } from 'effect'
 import { HttpClient } from 'effect/http'
 
 import { makeApplicationPlan, type ApplicationPlan } from '../app'
@@ -191,6 +191,24 @@ export const resolveReadOnlyCycleObservationIdForHealth = (
     ),
   )
 
+export const statusHealthRetryIntervalMs = 5_000
+
+export const statusReadinessDependenciesAvailable = (state: RuntimeState): boolean =>
+  (state.status === 'READY' || state.status === 'DEGRADED') &&
+  (['postgresql', 'tigerBeetle', 'cycle'] as const).every(
+    (name) => state.health.dependencies[name].status === 'AVAILABLE',
+  )
+
+export const healthPassDelayMs = (state: RuntimeState, healthIntervalMs: number, jitterUnit: number): number => {
+  const clamped = Number.isFinite(jitterUnit) ? Math.min(1, Math.max(0, jitterUnit)) : 1
+  const baseMs =
+    state.status === 'FAILED' || statusReadinessDependenciesAvailable(state)
+      ? healthIntervalMs
+      : Math.min(healthIntervalMs, statusHealthRetryIntervalMs)
+  // Downward-only jitter staggers replicas and speeds recovery without ever exceeding healthIntervalMs.
+  return Math.max(1, Math.round(baseMs * (0.75 + 0.25 * clamped)))
+}
+
 export const readOnlyExecutionControllerBinding = (
   plan: ApplicationPlan,
 ): { readonly controllerKey: string; readonly planHash: string } | undefined => {
@@ -276,9 +294,17 @@ export const runReadOnlyAutonomousStatusService = (plan: ApplicationPlan) =>
         ),
       ),
     )
-    yield* healthPass.pipe(
-      Effect.repeat(Schedule.spaced(observePlan.config.healthIntervalMs)),
-      Effect.forkScoped({ startImmediately: true }),
-    )
+    yield* Effect.forever(
+      healthPass.pipe(
+        Effect.andThen(Ref.get(state)),
+        Effect.flatMap((current) =>
+          Effect.sync(Math.random).pipe(
+            Effect.flatMap((jitter) =>
+              Effect.sleep(healthPassDelayMs(current, observePlan.config.healthIntervalMs, jitter)),
+            ),
+          ),
+        ),
+      ),
+    ).pipe(Effect.forkScoped({ startImmediately: true }))
     return yield* Effect.never
   }).pipe(Effect.scoped)

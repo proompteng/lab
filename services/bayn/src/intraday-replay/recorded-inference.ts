@@ -15,6 +15,7 @@ import {
   type ReplayInferenceCall,
   type ReplayInferenceProviders,
 } from './inference-timing'
+import { compareCodePoint } from '../compare'
 
 export const ReplayInferenceRecordingSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.replay-inference-recording.v1'),
@@ -93,7 +94,9 @@ export const validateRetainedReplayCalls = (
   Result.gen(function* () {
     yield* validateReplayInferenceCalls(calls)
     const pending = new Map<string, ReplayInferenceCall[]>()
-    for (const call of [...recording.calls].sort((a, b) => a.simulatedStartedAt.localeCompare(b.simulatedStartedAt))) {
+    for (const call of [...recording.calls].sort((a, b) =>
+      compareCodePoint(a.simulatedStartedAt, b.simulatedStartedAt),
+    )) {
       const key = `${call.stage}:${call.requestHash}`
       const occurrences = pending.get(key) ?? []
       occurrences.push(call)
@@ -104,7 +107,7 @@ export const validateRetainedReplayCalls = (
       const { startedAt: _started, completedAt: _completed, ...inference } = call.outcome.inference
       return { status: call.outcome.status, inference }
     }
-    for (const call of [...calls].sort((a, b) => a.simulatedStartedAt.localeCompare(b.simulatedStartedAt))) {
+    for (const call of [...calls].sort((a, b) => compareCodePoint(a.simulatedStartedAt, b.simulatedStartedAt))) {
       const retained = pending.get(`${call.stage}:${call.requestHash}`)?.shift()
       if (
         retained === undefined ||
@@ -129,7 +132,9 @@ export const makeRecordedInferenceProviders = (
 ) =>
   Effect.sync(() => {
     const pending = new Map<string, ReplayInferenceCall[]>()
-    for (const call of [...recording.calls].sort((a, b) => a.simulatedStartedAt.localeCompare(b.simulatedStartedAt))) {
+    for (const call of [...recording.calls].sort((a, b) =>
+      compareCodePoint(a.simulatedStartedAt, b.simulatedStartedAt),
+    )) {
       const key = `${call.stage}:${call.requestHash}`
       const occurrences = pending.get(key) ?? []
       occurrences.push(call)
@@ -270,15 +275,17 @@ export const validateReplayBatchInferenceCalls = (
         const receipt = candidate.receipt
         if (receipt?.outcome.status !== 'COMPLETED') continue
         const completion = receipt.outcome.completion
-        const { disposition, visualRequestHash } = completion.handoff
-        if (disposition.status !== 'SOURCE_INFEASIBLE') {
-          const received = disposition.status !== 'VISUAL_FAILED'
+        const { handoff } = completion
+        if (handoff.schemaVersion !== 'bayn.entry-handoff.v6' && handoff.disposition.status !== 'SOURCE_INFEASIBLE') {
+          const received = handoff.disposition.status !== 'VISUAL_FAILED'
           const responseHash =
-            disposition.status === 'VISUAL_FAILED' ? disposition.failure.responseHash : disposition.visual.responseHash
+            handoff.disposition.status === 'VISUAL_FAILED'
+              ? handoff.disposition.failure.responseHash
+              : handoff.disposition.visual.responseHash
           if (
             !consume(
               'CHART',
-              visualRequestHash,
+              handoff.visualRequestHash,
               responseHash,
               received ? 'RECEIVED' : 'FAILED',
               receipt.startedAt,
@@ -291,10 +298,10 @@ export const validateReplayBatchInferenceCalls = (
         }
         if (completion.jev.status === 'RECEIVED' || completion.jev.status === 'FAILED') {
           if (
-            disposition.status !== 'READY' ||
+            handoff.disposition.status !== 'READY' ||
             !consume(
               'JEV',
-              disposition.jevRequestHash,
+              handoff.disposition.jevRequestHash,
               completion.jev.status === 'RECEIVED'
                 ? completion.jev.inference.responseHash
                 : completion.jev.responseHash,

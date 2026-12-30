@@ -6,14 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../../../../../', import.meta.url))
 const image = readFileSync(join(root, 'nix/images/bayn.nix'), 'utf8')
-const dailyBundles = [
-  'run-macro-etf-core-rebalance',
-  'run-macro-canary-etf-rebalance',
-  'run-macro-v3-rebalance',
-  'restate-daily-sleeves-server',
-  'run-equity-ktranche-shadow',
-  'bayn-daily-scorecard',
-] as const
+const dailyBundles = ['restate-daily-sleeves-server', 'bayn-daily-scorecard'] as const
 const temporary: string[] = []
 const scratch = () => {
   const path = mkdtempSync(join(tmpdir(), 'bayn-study-image-'))
@@ -78,7 +71,6 @@ const archive = (
           'system-assessment-command',
           'forward-performance-command',
           'research-command',
-          'webull-research-command',
           'jev-evaluation-command',
           'backtest-command',
           'frozen-control-command',
@@ -112,7 +104,6 @@ const archive = (
           'system-assessment',
           'forward-performance',
           'research',
-          'webull-research',
           'jev-evaluate',
           'backtest',
           'frozen-control-backtest',

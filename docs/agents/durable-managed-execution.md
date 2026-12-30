@@ -1,8 +1,8 @@
 # Durable Managed AgentRun Execution
 
-Status: Current implementation contract for `services/agents/src/server/durable-agent-run/managed/` (2026-12-13).
-Source code and tests under `services/agents/src/server/durable-agent-run/managed/` are authoritative; live rollout
-requires integration wiring across controller entrypoints, persistent storage adapters, and GitOps manifests.
+Status: Implemented and wired opt-in managed execution path (`services/agents/src/server/durable-agent-run/managed/`,
+2026-12-14). Source code, PostgreSQL migrations, Helm templates (`charts/agents/templates/{execution,deployment,deployment-controllers}.yaml`),
+and live GitOps state (`argocd/applications/agents/values.yaml`) are authoritative.
 
 ## Evaluation of `@restatedev/harness`
 
@@ -55,6 +55,12 @@ flowchart LR
 | `services/agents/src/server/durable-agent-run/managed/executor.ts`         | Privileged execution backend (`createManagedExecutionExecutor`), Kubernetes-backed live writer fence (`createKubernetesWorkspaceFenceAuthority` reusing `validateRunWorkspaceClaim` and `hashAgentRunImmutableSpec`), fresh authority enforcement, verified readback, and unknown-outcome write protection                   |
 | `services/agents/src/server/durable-agent-run/managed/http-bridge.ts`      | Signed HTTP boundary (`createManagedExecutionControllerHandler`, `createRemoteManagedExecutionClient`, `createManagedExecutionJwtVerifier`) bound to dedicated Restate JWT audience `/invoke/ManagedAgentRunExecution/run`                                                                                                   |
 | `services/agents/src/server/durable-agent-run/managed/workflow.ts`         | Restate SDK `1.16.5` workflow (`ManagedAgentRunExecution`, `enableLazyState: false`) with exclusive `run` handler and concurrent shared control handlers (`decideApproval`, `interrupt`, `resume`, `reconcileUnknownOutcome`, `status`)                                                                                      |
+| `services/agents/src/server/durable-agent-run/managed/postgres-store.ts`   | Persistent PostgreSQL implementations of `ManagedGenerationStore`, `ManagedOperationLedger`, and `ManagedApprovalStore` (`migrations/20261214_agents_durable_managed_execution.ts`) storing only opaque refs, digests, and fencing metadata (zero prompts or secrets)                                                      |
+| `services/agents/src/server/durable-agent-run/managed/authority.ts`        | Live `ManagedAuthorityVerifier` checking Kubernetes `AgentRun`/`Agent`/`AgentProvider`, immutable `specHash`, `resolveProviderReadinessBlock`, live Ofz `AgentProviderAuthorizer` when `spec.authorization.mode: ofz`, and PostgreSQL approval receipts/expiry                                                             |
+| `services/agents/src/server/durable-agent-run/managed/native-providers.ts` | Provider-independent native adapters (`createOpenAiCompatibleManagedAdapter` for AnyPi/Flamingo/OpenAI-compatible APIs, `createHttpNativeProviderBridge` for native `codex-app-server`/`agy-cli`/custom bridges with fencing headers, and `createKubernetesManagedProviderRegistry` resolving Secrets only at execution time) |
+| `services/agents/src/server/durable-agent-run/managed/control-client.ts`   | Restate ingress dispatch (`sendManagedExecution`) and shared handler client (`createManagedWorkflowControlClient`) enforcing `assertJournalSafePayload()` on every request and status readback                                                                                                                             |
+| `services/agents/src/server/durable-agent-run/managed/runtime.ts`          | Opt-in toggle (`AGENTS_MANAGED_EXECUTION_ENABLED=true`), `createDefaultManagedExecutionBackend`, namespace-scoped S3 checkpoint store, and `launchManagedAgentRun` (binds RWOP PVC, stores private `run_input` in S3, initializes Postgres generation 1, sends opaque ref to Restate)                                      |
+| `services/agents/src/server/v1/managed-execution.ts` & `routes/v1/agent-runs/$id/managed/*.ts` | RBAC-protected operator control-plane routes (`status`, `approvals`, `interrupt`, `resume`, `reconcile`) reusing Kubernetes TokenReview + SubjectAccessReview + `rejectRunnerOperator` so runner tokens cannot act as operators                                                                           |
 | `services/agents/src/server/durable-agent-run/managed/index.ts`            | Barrel export for integration callers                                                                                                                                                                                                                                                                                        |
 
 ## Verified Capabilities
@@ -104,25 +110,21 @@ flowchart LR
      `reconcileUnknownOutcome` (`adopt_verified_result` with full readback verification, `confirm_not_started_retry`
      preserving the exact `operationId` at an incremented generation, or `abort_run`).
 
-## Remaining Integration Requirements
+## Opt-In Activation and Rollout Wiring
 
-This branch intentionally stays within `services/agents/src/server/durable-agent-run/managed/` and this document so it
-integrates cleanly with sibling branches:
+Managed execution is **opt-in at both cluster and `AgentRun` levels** and leaves all default non-durable and standalone Job-mode durable `AgentRun`s untouched:
 
-1. **Worker and Controller Registration**: Register `createManagedAgentRunExecution` in
-   `services/agents/src/server/durable-agent-run/server.ts` and mount `createManagedExecutionControllerHandler` on the
-   execution controller listener in `services/agents/src/server/durable-agent-run/controller-http.ts`.
-2. **Persistent Ledger & Generation Store**: Implement `ManagedOperationLedger` and `ManagedGenerationStore` on top of
-   the existing Agents CNPG database (`services/agents/src/server/db.ts`) without introducing a standalone scheduler or
-   duplicate policy database.
-3. **Authority, Approval, and Native Provider Adapters**:
-   - Wire `ManagedAuthorityVerifier` to existing Ofz/Relay authorization receipts and live Kubernetes RBAC checks.
-   - Wire `ManagedApprovalPublisher` and operator control routes (`decideApproval`, `interrupt`, `resume`,
-     `reconcileUnknownOutcome`, `status`) to existing typed agent APIs / Relay MCP tools.
-   - Implement native `ManagedProviderAdapter` bridges for providers electing step-level managed execution (preserving
-     existing `AgentProvider` credentials, mounts, and native runtimes).
-4. **Launch Opt-In & Cluster Validation**: Wire `AgentRun` submission/controller opt-in and validate end-to-end against a
-   live Restate `1.8.1` cluster and S3 artifact store through the normal `main` -> CI -> Kargo -> Argo CD pipeline.
+1. **Cluster Opt-In (`charts/agents`)**:
+   - Chart default `controllers.restate.managedEnabled` is `false` (unset).
+   - Setting `controllers.restate.managedEnabled: true` (as in `argocd/applications/agents/values.yaml`) wires:
+     - `AGENTS_MANAGED_EXECUTION_CONTROLLER_URL=http://agents-controllers-execution.<ns>.svc.cluster.local:8093` on unprivileged `RestateDeployment/agents-execution` (registering `ManagedAgentRunExecution` alongside `AgentRunExecution`, preserving `automountServiceAccountToken: false`).
+     - `AGENTS_MANAGED_EXECUTION_ENABLED=true` on `Deployment/agents-controllers` (auto-mounting `createDefaultManagedExecutionBackend` on `/internal/durable-agent-run/managed/*` verified against audience `/invoke/ManagedAgentRunExecution/run`).
+     - `AGENTS_MANAGED_EXECUTION_ENABLED=true` and `AGENTS_RESTATE_INGRESS_URL` on `Deployment/agents` (enabling opt-in submission validation and `/v1/agent-runs/:id/managed/{status,approvals,interrupt,resume,reconcile}`).
+2. **Per-Run Opt-In**:
+   - Callers explicitly specify `spec.runtime.type: job` and `spec.runtime.config: { execution: "restate", managed: true }` (cannot be combined with `workflow`, `swarm`, or `backoffLimit`; rejected fail-closed with `400`/`InvalidExecutionConfig` whenever managed execution is disabled).
+   - Private prompt/systemPrompt/parameters are stored only in run-scoped S3 (`run_input`); `AgentRunReconciler` projects `WaitingApproval`, `Paused`, `NeedsReconciliation`, `Succeeded`, `Failed`, and `Cancelled` from Restate and sends idempotent `interrupt(cancel)` on deletion or `SpecImmutableViolation`.
+3. **Database Migrations**:
+   - `20261214_agents_durable_managed_execution` creates `durable_managed_generations`, `durable_managed_operations`, and `durable_managed_approvals` on the existing Agents CNPG database (zero standalone scheduler or duplicate policy database).
 
 ## Limitations
 
@@ -130,11 +132,13 @@ integrates cleanly with sibling branches:
   API writes transactional. Providers and tools without native idempotency keys or authoritative readback still require
   explicit operator reconciliation when a crash happens between dispatch and acknowledgement.
 - **Opaque CLI Runners**: Existing Job-mode runners (`codex-app-server`, `agy-cli`, `anypi-runner`) only gain per-model
-  and per-tool checkpoint durability when wired through `ManagedProviderAdapter`; standalone Job activation via
-  `AgentRunExecution` remains coarse-grained at the Job/Pod boundary.
+  and per-tool checkpoint durability when configured with an authenticated native HTTP bridge (`AGENTS_MANAGED_BRIDGE_URL`)
+  or OpenAI-compatible API endpoint (`OPENAI_BASE_URL`); standalone Job activation via `AgentRunExecution` remains
+  coarse-grained at the Job/Pod boundary.
 - **Storage & Restate Infrastructure**: A healthy workflow cannot reconstruct deleted S3 checkpoint objects or a lost
   Ceph PVC, and workflow availability remains bounded by the deployed Restate cluster's quorum and election settings.
-- **Test Boundary**: Current automated tests (`contracts.test.ts`, `executor.test.ts`, `workflow.test.ts`) verify
-  deterministic replay, privacy, S3 SigV4 wire handling, Kubernetes fence validation, HTTP bridge Ed25519 JWT
-  isolation, and real `@restatedev/restate-sdk/fetch` endpoint discovery in-process; live Restate server cluster soak
-  and failover tests belong in integration qualification.
+- **Live Cluster Verification**: Automated tests (`contracts.test.ts`, `executor.test.ts`, `workflow.test.ts`,
+  `managed-runtime.integration.test.ts`, and `agent-run-reconciler.test.ts`) verify deterministic replay, journal privacy,
+  PostgreSQL storage/fencing, S3 SigV4 write/readback, Kubernetes fence validation, Ed25519 JWT isolation, live Ofz
+  revocation, RBAC operator enforcement, and native OpenAI + Codex/AGY HTTP bridges; live Restate cluster soak and
+  isolated cluster drills run only through the normal `main` -> CI -> Kargo -> Argo CD pipeline with explicit opt-in.

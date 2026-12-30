@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient, PgMigrator } from '@effect/sql-pg'
-import { Effect, Layer, ManagedRuntime, Redacted, Result } from 'effect'
+import { Deferred, Effect, Fiber, Layer, ManagedRuntime, Redacted, Result } from 'effect'
+import { TestClock } from 'effect/testing'
 
 import v38ObserveCutover from '../../migrations/0183_effective_entry_observe_cutover'
 import v39ObserveCutover from '../../migrations/0186_jev114_observe_cutover'
@@ -15,13 +16,45 @@ import v3PaperSettlement from '../../migrations/0236_intraday_alpha_v3_paper_set
 import v45ProtocolCutover from '../../migrations/0240_v45_protocol_cutover'
 import v46ProtocolCutover from '../../migrations/0241_v46_protocol_cutover'
 import v47ProtocolCutover from '../../migrations/0245_v47_protocol_cutover'
+import v49ProtocolCutover from '../../migrations/0248_v49_protocol_cutover'
+import v50ProtocolCutover from '../../migrations/0250_v50_protocol_cutover'
+import v52ProtocolCutover from '../../migrations/0253_v52_protocol_cutover'
+import v53ProtocolCutover from '../../migrations/0254_v53_protocol_cutover'
+import v54ProtocolCutover from '../../migrations/0255_v54_protocol_cutover'
+import v55ProtocolCutover from '../../migrations/0256_v55_protocol_cutover'
+import v56ProtocolCutover from '../../migrations/0257_v56_protocol_cutover'
+import v57ProtocolCutover from '../../migrations/0258_v57_protocol_cutover'
+import v58ProtocolCutover from '../../migrations/0259_v58_protocol_cutover'
+import v59ProtocolCutover from '../../migrations/0260_v59_protocol_cutover'
+import v60ProtocolCutover from '../../migrations/0271_v60_protocol_cutover'
+import shadowDecisionBindingDetoast from '../../migrations/0272_shadow_decision_binding_detoast'
+import sessionDrawdownHalt from '../../migrations/0273_session_drawdown_halt'
+import v60OrderFlowCutover from '../../migrations/0274_v60_order_flow_cutover'
+import xenonPaperVetoes from '../../migrations/0264_xenon_paper_vetoes'
+import xenonReconciledBaskets from '../../migrations/0265_xenon_reconciled_baskets'
+import v59SessionSchedule from '../../migrations/0261_v59_session_schedule'
 import {
+  candidateJevProtocolV52Document,
+  candidateJevProtocolV53Document,
+  candidateJevProtocolV54Document,
+  candidateJevProtocolV55Document,
+  candidateJevProtocolV56Document,
+  candidateJevProtocolV57Document,
+  candidateJevProtocolV58Document,
+  candidateJevProtocolV59Document,
+  candidateJevProtocolV60Document,
+  candidateJevProtocolV60OrderFlowDocument,
+  retainedMorningV59Document,
+  retainedRollingV59Document,
+  retainedVetoV59Document,
   decodeJevProtocol,
   defaultJevProtocolDocument,
   jevBehaviorHash,
   retainedJevProtocolV44Document,
   retainedJevProtocolV45Document,
   retainedJevProtocolV46Document,
+  retainedJevProtocolV47Document,
+  retainedJevProtocolV49Document,
 } from '../jev/protocol'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import {
@@ -31,14 +64,71 @@ import {
 } from '../strategy/intraday-alpha/policy'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { Authority } from '../execution/contracts'
-import { canonicalHashV1Result, canonicalJsonV1Result } from '../hash'
+import { makeV7PaperExecutionRiskPolicy, makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
+import { canonicalHashV1Result, canonicalJsonV1Result, sha256 } from '../hash'
+import { makeCycleStore } from '../cycle/store/postgres'
+import { nativeJevCycleDraft } from '../jev/native.test-support'
+import { streamingFixtureRequest } from '../testing/streaming-market-fixture'
+import { preparedAlphaRegistrationFixture } from '../system-assessment/prepared-alpha-registration.test-support'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
+import { databaseError } from './database-error'
 import { makeAuthorityPostgres } from './execution-store/authority-shared'
 import { makeObserveAuthorityInterpreter } from './execution-store/observe-authority'
+import { withMigrationDeadline, withMigrationRetry } from './migration-deadline'
 import { migrationLoader } from './migrations'
+import { migratePostgresSchemaWhere, resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
+import { prepareClonedPostgres, type PostgresTestTemplate } from '../testing/postgres-template.test-support'
 
 const integration = baynTestPostgresUrl === undefined ? describe.skip : describe
 const url = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
+
+const makePostgres = (databaseUrl: string) =>
+  PgClient.layer({ url: Redacted.make(databaseUrl), maxConnections: 1 }).pipe(Layer.provideMerge(NodeServices.layer))
+
+// Migration 183 starts the OBSERVE cases. Clone protocol cases before 238 so its
+// database-specific CONNECT grant is applied to every actual test database.
+const firstCutover = 183
+const databaseGrant = 238
+const preparePrefix = (before: number) =>
+  prepareClonedPostgres(url, (databaseUrl) =>
+    Effect.runPromise(
+      resetAndMigratePostgresSchemaWhere((id) => id < before).pipe(Effect.provide(makePostgres(databaseUrl))),
+    ),
+  )
+let observeTemplate: PostgresTestTemplate
+let protocolTemplate: PostgresTestTemplate
+if (baynTestPostgresUrl !== undefined) {
+  beforeAll(async () => {
+    observeTemplate = await preparePrefix(firstCutover)
+    protocolTemplate = await preparePrefix(databaseGrant)
+  }, 30_000)
+  afterAll(async () => {
+    try {
+      await protocolTemplate?.dispose()
+    } finally {
+      await observeTemplate?.dispose()
+    }
+  })
+}
+
+const withPriorSchema = async <A, E>(
+  cutover: number,
+  body: Effect.Effect<A, E, Layer.Success<ReturnType<typeof makePostgres>>>,
+): Promise<A> => {
+  if (cutover < firstCutover) throw new Error('Cutover precedes the shared migration prefix')
+  const database = await (cutover >= databaseGrant ? protocolTemplate : observeTemplate).clone()
+  try {
+    return await Effect.runPromise(
+      migratePostgresSchemaWhere((id) => id < cutover).pipe(
+        Effect.andThen(body),
+        Effect.provide(makePostgres(database.url)),
+      ),
+    )
+  } finally {
+    await database.dispose()
+  }
+}
+
 const retainedV44Protocol = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV44Document))
 const retainedV2 = Result.getOrThrow(intradayAlphaStrategyIdentity(makeIntradayAlphaPolicy(retainedV44Protocol)))
 const retainedV3 = Result.getOrThrow(intradayAlphaStrategyIdentity(makePureEtfPolicy(retainedV44Protocol)))
@@ -143,37 +233,35 @@ for (const {
 ]) {
   const hash = (value: string) => Result.getOrThrow(canonicalHashV1Result({ value }))
 
-  const postgres = PgClient.layer({ url: Redacted.make(url), maxConnections: 1 }).pipe(
-    Layer.provideMerge(NodeServices.layer),
-  )
-
   const guardFixture = Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
-    // Transaction-local tables isolate the guard predicates while executing every real migration statement.
+    // Reuse only the temporary table definitions on this connection. Each transaction starts with empty rows.
     yield* sql.unsafe(`DO $fixture$ BEGIN
-    CREATE TEMP TABLE intents(intent_id text,state text,account_id text) ON COMMIT DROP;
-    CREATE TEMP TABLE autonomous_cycles(state text) ON COMMIT DROP;
-    CREATE TEMP TABLE accounting_transactions(account_id text,symbol text,quantity_delta_atoms bigint,cost_basis_delta_micros bigint,broker_event_id text,transaction_id text DEFAULT 'transaction') ON COMMIT DROP;
-    CREATE TEMP TABLE broker_inventory_debits(account_id text,symbol text,quantity_atoms bigint,cost_basis_micros bigint,posted boolean) ON COMMIT DROP;
-    CREATE TEMP TABLE position_snapshots(account_id text,position_count integer,observed_at timestamptz,snapshot_id text) ON COMMIT DROP;
-    CREATE TEMP TABLE accounting_receipts(broker_event_id text,receipt_id text) ON COMMIT DROP;
-    CREATE TEMP TABLE fills(event_id text) ON COMMIT DROP;
-    CREATE TEMP TABLE orders(account_id text,broker_order_id text,status text,event_id text) ON COMMIT DROP;
-    CREATE TEMP TABLE broker_events(event_id text,source_sequence bigint) ON COMMIT DROP;
-    CREATE TEMP TABLE authority_generations(generation_hash text,account_id text,strategy_name text,strategy_parameter_schema_version text,strategy_behavior_hash text,strategy_parameter_hash text,strategy_protocol_hash text) ON COMMIT DROP;
-    CREATE TEMP TABLE authority_state(generation_hash text,maximum text,effective text,kill_state text,reason text,version bigint,updated_at timestamptz) ON COMMIT DROP;
-    CREATE TEMP TABLE reconciliations(account_id text,status text,reconciled_at timestamptz,reconciliation_id text) ON COMMIT DROP;
-    CREATE TEMP TABLE mutation_events(intent_id text,occurred_at timestamptz) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_evaluation_requests(request_id text,payload jsonb) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_evaluation_resolutions(request_id text) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_evaluation_receipts(unused integer) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_inference_handoffs(unused integer) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_chart_dispatch_claims(unused integer) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_chart_terminal_receipts(unused integer) ON COMMIT DROP;
-    CREATE TEMP TABLE inference_expense_quotes(unused integer) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_staged_dispatch_claims(unused integer) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_staged_terminal_receipts(unused integer) ON COMMIT DROP;
-    CREATE TEMP TABLE jev_staged_skip_receipts(unused integer) ON COMMIT DROP;
+    IF to_regclass('pg_temp.intents') IS NULL THEN
+      CREATE TEMP TABLE intents(intent_id text,state text,account_id text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE autonomous_cycles(state text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE accounting_transactions(account_id text,symbol text,quantity_delta_atoms bigint,cost_basis_delta_micros bigint,broker_event_id text,transaction_id text DEFAULT 'transaction') ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE broker_inventory_debits(account_id text,symbol text,quantity_atoms bigint,cost_basis_micros bigint,posted boolean) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE position_snapshots(account_id text,position_count integer,observed_at timestamptz,snapshot_id text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE accounting_receipts(broker_event_id text,receipt_id text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE fills(event_id text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE orders(account_id text,broker_order_id text,status text,event_id text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE broker_events(event_id text,source_sequence bigint) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE authority_generations(generation_hash text,account_id text,strategy_name text,strategy_parameter_schema_version text,strategy_behavior_hash text,strategy_parameter_hash text,strategy_protocol_hash text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE authority_state(generation_hash text,maximum text,effective text,kill_state text,reason text,version bigint,updated_at timestamptz) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE reconciliations(account_id text,status text,reconciled_at timestamptz,reconciliation_id text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE mutation_events(intent_id text,occurred_at timestamptz) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_evaluation_requests(request_id text,payload jsonb) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_evaluation_resolutions(request_id text) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_evaluation_receipts(unused integer) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_inference_handoffs(unused integer) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_chart_dispatch_claims(unused integer) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_chart_terminal_receipts(unused integer) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE inference_expense_quotes(unused integer) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_staged_dispatch_claims(unused integer) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_staged_terminal_receipts(unused integer) ON COMMIT DELETE ROWS;
+      CREATE TEMP TABLE jev_staged_skip_receipts(unused integer) ON COMMIT DELETE ROWS;
+    END IF;
     INSERT INTO authority_state VALUES ('current','PAPER','PAPER','CLEAR',NULL,17,clock_timestamp()-interval '1 second');
     INSERT INTO reconciliations VALUES ('account','EXACT',clock_timestamp(),'fresh');
   END $fixture$`)
@@ -345,7 +433,7 @@ for (const {
   DELETE FROM reconciliations`
 
   integration(`${schemaVersion} native OBSERVE cutover`, () => {
-    const runtime = ManagedRuntime.make(postgres)
+    const runtime = ManagedRuntime.make(makePostgres(url))
     beforeAll(() => {
       const parsed = new URL(url)
       if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) || !parsed.pathname.endsWith('_test'))
@@ -495,15 +583,10 @@ for (const {
 
     test('migrated authority recovers through native OBSERVE only after fresh reconciliation', async () => {
       // Guard queries are prepared against temporary tables. Recovery uses a fresh connection to the real tables.
-      await Effect.runPromise(
+      await withPriorSchema(
+        migrationId,
         Effect.gen(function* () {
           const sql = yield* PgClient.PgClient
-          yield* sql`DROP SCHEMA public CASCADE`
-          yield* sql`CREATE SCHEMA public`
-          yield* PgMigrator.run({
-            loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < migrationId))),
-            table: 'schema_migrations',
-          })
           yield* sql.withTransaction(effectiveEntryObserveCutover)
           const broker = Result.getOrThrow(
             makeBrokerIdentity({
@@ -582,7 +665,7 @@ for (const {
               broker_identity_hash: broker.identityHash,
             },
           ])
-        }).pipe(Effect.provide(postgres)),
+        }),
       )
     }, 30_000)
   })
@@ -598,8 +681,98 @@ const protocolCutovers = [
   {
     migrationId: 244,
     predecessor: retainedJevProtocolV46Document,
-    successor: defaultJevProtocolDocument,
+    successor: retainedJevProtocolV47Document,
     cutover: v47ProtocolCutover,
+  },
+  {
+    migrationId: 248,
+    predecessor: retainedJevProtocolV47Document,
+    successor: retainedJevProtocolV49Document,
+    cutover: v49ProtocolCutover,
+  },
+  {
+    migrationId: 250,
+    predecessor: retainedJevProtocolV49Document,
+    successor: defaultJevProtocolDocument,
+    cutover: v50ProtocolCutover,
+  },
+  {
+    migrationId: 253,
+    predecessor: defaultJevProtocolDocument,
+    successor: candidateJevProtocolV52Document,
+    cutover: v52ProtocolCutover,
+  },
+  {
+    migrationId: 254,
+    predecessor: candidateJevProtocolV52Document,
+    successor: candidateJevProtocolV53Document,
+    cutover: v53ProtocolCutover,
+  },
+  {
+    migrationId: 255,
+    predecessor: candidateJevProtocolV53Document,
+    successor: candidateJevProtocolV54Document,
+    cutover: v54ProtocolCutover,
+  },
+  {
+    migrationId: 256,
+    predecessor: candidateJevProtocolV54Document,
+    successor: candidateJevProtocolV55Document,
+    cutover: v55ProtocolCutover,
+  },
+  {
+    migrationId: 257,
+    predecessor: candidateJevProtocolV55Document,
+    successor: candidateJevProtocolV56Document,
+    cutover: v56ProtocolCutover,
+  },
+  {
+    migrationId: 258,
+    predecessor: candidateJevProtocolV56Document,
+    successor: candidateJevProtocolV57Document,
+    cutover: v57ProtocolCutover,
+  },
+  {
+    migrationId: 259,
+    predecessor: candidateJevProtocolV57Document,
+    successor: candidateJevProtocolV58Document,
+    cutover: v58ProtocolCutover,
+  },
+  {
+    migrationId: 260,
+    predecessor: candidateJevProtocolV58Document,
+    successor: retainedMorningV59Document,
+    cutover: v59ProtocolCutover,
+  },
+  {
+    migrationId: 261,
+    predecessor: retainedMorningV59Document,
+    successor: retainedRollingV59Document,
+    cutover: v59SessionSchedule,
+  },
+  {
+    migrationId: 264,
+    predecessor: retainedRollingV59Document,
+    successor: retainedVetoV59Document,
+    cutover: xenonPaperVetoes,
+  },
+  {
+    migrationId: 265,
+    predecessor: retainedVetoV59Document,
+    successor: candidateJevProtocolV59Document,
+    cutover: xenonReconciledBaskets,
+  },
+  {
+    migrationId: 271,
+    predecessor: candidateJevProtocolV59Document,
+    successor: candidateJevProtocolV60Document,
+    cutover: v60ProtocolCutover,
+  },
+  {
+    migrationId: 274,
+    predecessor: candidateJevProtocolV60Document,
+    successor: candidateJevProtocolV60OrderFlowDocument,
+    cutover: v60OrderFlowCutover,
   },
 ] as const
 
@@ -634,20 +807,6 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
       parameterSchemaVersion: successor.schemaVersion,
     }),
   )
-
-  const postgres = PgClient.layer({ url: Redacted.make(url), maxConnections: 1 }).pipe(
-    Layer.provideMerge(NodeServices.layer),
-  )
-
-  const migrateToPrevious = Effect.gen(function* () {
-    const sql = yield* PgClient.PgClient
-    yield* sql`DROP SCHEMA public CASCADE`
-    yield* sql`CREATE SCHEMA public`
-    yield* PgMigrator.run({
-      loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < migrationId))),
-      table: 'schema_migrations',
-    })
-  })
 
   const makeBroker = (accountId: string) =>
     Result.getOrThrow(
@@ -734,6 +893,73 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
         protocolHash: nextProtocolHash,
         version: 9,
       })
+      if (
+        successor.schemaVersion === 'bayn.jev.protocol.v58' ||
+        successor.schemaVersion === 'bayn.jev.protocol.v59' ||
+        successor.schemaVersion === 'bayn.jev.protocol.v60'
+      ) {
+        const [guard] = yield* sql<{
+          readonly request: string
+          readonly ratchet: string
+          readonly stagedClaim: string
+          readonly handoffFn: string
+          readonly checkpointFn: string
+          readonly expenseCountFn: string
+          readonly expenseStageFn: string
+          readonly registrationFn: string
+          readonly sandboxCheck: string | null
+          readonly scheduleCheck: string | null
+        }>`
+          SELECT pg_get_constraintdef(oid) AS request,
+            pg_get_functiondef('enforce_jev_replaced_stop()'::regprocedure) AS ratchet,
+            pg_get_functiondef('enforce_staged_dispatch_claim()'::regprocedure) AS "stagedClaim",
+            pg_get_functiondef('enforce_entry_inference_handoff()'::regprocedure) AS "handoffFn",
+            pg_get_functiondef('enforce_staged_checkpoint_handoff()'::regprocedure) AS "checkpointFn",
+            pg_get_functiondef('inference_expense_source_needs_quotes(text)'::regprocedure) AS "expenseCountFn",
+            pg_get_functiondef('enforce_inference_expense_stage()'::regprocedure) AS "expenseStageFn",
+            pg_get_functiondef('admit_system_qualification_registration()'::regprocedure) AS "registrationFn",
+            (SELECT pg_get_constraintdef(oid) FROM pg_constraint
+              WHERE conrelid='authority_generations'::regclass
+                AND conname='authority_generations_v60_sandbox_check') AS "sandboxCheck",
+            (SELECT pg_get_constraintdef(oid) FROM pg_constraint
+              WHERE conrelid='jev_evaluation_requests'::regclass
+                AND conname='jev_v60_session_schedule') AS "scheduleCheck"
+          FROM pg_constraint WHERE conrelid='jev_evaluation_requests'::regclass
+            AND conname='jev_evaluation_requests_check'`
+        expect(guard?.request).toContain(
+          `'${successor.schemaVersion}'::text) THEN '${successor.equityPolicyHash}'::text`,
+        )
+        if (migrationId === 274) {
+          expect(guard?.request).toContain(`'${predecessor.equityPolicyHash}'::text`)
+          expect(guard?.request).toContain(`'${successor.equityPolicyHash}'::text`)
+          expect(successor.equityPolicyHash).not.toBe(predecessor.equityPolicyHash)
+        }
+        expect(guard?.ratchet).not.toContain(successor.schemaVersion)
+        if (
+          successor.schemaVersion === 'bayn.jev.protocol.v59' ||
+          successor.schemaVersion === 'bayn.jev.protocol.v60'
+        ) {
+          expect(guard?.request).toContain(`'10'::jsonb`)
+          expect(guard?.stagedClaim).not.toContain(successor.schemaVersion)
+          expect(guard?.handoffFn).toContain('bayn.entry-handoff.v6')
+          expect(guard?.checkpointFn).toContain('bayn.entry-handoff.v6')
+          expect(guard?.expenseCountFn).toContain(successor.schemaVersion)
+          expect(guard?.expenseStageFn).toContain(successor.schemaVersion)
+        }
+        if (successor.schemaVersion === 'bayn.jev.protocol.v60') {
+          expect(guard?.request).toContain(`'${candidateJevProtocolV59Document.equityPolicyHash}'::text`)
+          expect(guard?.request).toContain(`ARRAY['bayn.jev.protocol.v59'::text, 'bayn.jev.protocol.v60'::text]`)
+          expect(guard?.handoffFn).toContain(`'bayn.jev.protocol.v60'`)
+          expect(guard?.checkpointFn).toContain(`'bayn.jev.protocol.v60'`)
+          expect(guard?.sandboxCheck).toContain(`'bayn.jev.protocol.v60'`)
+          expect(guard?.sandboxCheck).toContain(`'sandbox'`)
+          expect(guard?.scheduleCheck).toContain(`'bayn.jev.protocol.v60'`)
+          expect(guard?.scheduleCheck).toContain(`entryMaxMinutesFromOpen`)
+          expect(guard?.registrationFn).toContain(`'bayn.execution-risk-policy.v8'`)
+          expect(guard?.registrationFn).toContain(`278717000000`)
+          expect(guard?.registrationFn).toContain(`139358000000`)
+        }
+      }
       const canonicalParameters = Result.getOrThrow(canonicalJsonV1Result(successor))
       const registrationJson = JSON.stringify({
         obligations: {
@@ -788,15 +1014,10 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
   })
 
   test('preserves a cutover-blocked OBSERVE state and admits the successor', async () => {
-    await Effect.runPromise(
+    await withPriorSchema(
+      240,
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* PgMigrator.run({
-          loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < 240))),
-          table: 'schema_migrations',
-        })
         const root = hash('cutover-live-root')
         const v44Paper = hash('cutover-live-v44-paper')
         const { broker } = yield* seedObserveAndReconcile('cutover-blocked-live', root)
@@ -880,15 +1101,15 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
           version: '3',
         })
         yield* verifySchemaGuardsAdmitted(broker, v44Paper, reconId)
-      }).pipe(Effect.provide(postgres)),
+      }),
     )
   }, 30_000)
 
   test('transitions cleanly from clear OBSERVE and rejects non-cutover kills or wrong PAPER generations', async () => {
-    await Effect.runPromise(
+    await withPriorSchema(
+      migrationId,
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* migrateToPrevious
         const root = hash('cutover-observe-root')
         const v44Paper = hash('cutover-wrong-v44-paper')
         const { broker } = yield* seedObserveAndReconcile('cutover-clear-observe', root)
@@ -941,15 +1162,15 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
           version: '1',
         })
         yield* verifySchemaGuardsAdmitted(broker, root, reconId)
-      }).pipe(Effect.provide(postgres)),
+      }),
     )
   }, 30_000)
 
   test('settles the exact clear predecessor PAPER generation to cutover-blocked OBSERVE and recovers after fresh reconciliation', async () => {
-    await Effect.runPromise(
+    await withPriorSchema(
+      migrationId,
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        yield* migrateToPrevious
         const root = hash('cutover-prior-paper-root')
         const priorPaper = hash('cutover-prior-paper-active')
         const recovery = hash('cutover-prior-paper-successor')
@@ -1002,7 +1223,7 @@ const checkProtocolCutover = ({ migrationId, predecessor, successor, cutover }: 
           kill: 'CLEAR',
           version: 4,
         })
-      }).pipe(Effect.provide(postgres)),
+      }),
     )
   }, 30_000)
 }
@@ -1012,3 +1233,701 @@ for (const scenario of protocolCutovers) {
     checkProtocolCutover(scenario),
   )
 }
+
+integration('bayn.jev.protocol.v60 migration 271 cutover guards and V8 risk admission', () => {
+  const hash = (value: string) => Result.getOrThrow(canonicalHashV1Result({ value }))
+  const v59ParamHash = Result.getOrThrow(canonicalHashV1Result(candidateJevProtocolV59Document))
+  const v59ProtocolHash = Result.getOrThrow(
+    makeStrategyProtocolHashResult({
+      name: 'jev',
+      behaviorHash: jevBehaviorHash,
+      parameterHash: v59ParamHash,
+      parameterSchemaVersion: candidateJevProtocolV59Document.schemaVersion,
+    }),
+  )
+  const v60ParamHash = Result.getOrThrow(canonicalHashV1Result(candidateJevProtocolV60Document))
+  const v60ProtocolHash = Result.getOrThrow(
+    makeStrategyProtocolHashResult({
+      name: 'jev',
+      behaviorHash: jevBehaviorHash,
+      parameterHash: v60ParamHash,
+      parameterSchemaVersion: candidateJevProtocolV60Document.schemaVersion,
+    }),
+  )
+  const v8RiskPolicyBase = Result.getOrThrow(
+    makeV8PaperExecutionRiskPolicy('paper-acct', candidateJevProtocolV60Document.universe),
+  )
+  const v7RiskPolicyBase = Result.getOrThrow(
+    makeV7PaperExecutionRiskPolicy('paper-acct', candidateJevProtocolV59Document.universe),
+  )
+  const runtime = ManagedRuntime.make(makePostgres(url))
+
+  beforeAll(() => {
+    const parsed = new URL(url)
+    if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) || !parsed.pathname.endsWith('_test'))
+      throw new Error('v60 protocol cutover tests require an isolated local _test database')
+  })
+  afterAll(async () => runtime.dispose())
+
+  const withV60GuardFixture = <A, E, R>(seed: string, body: Effect.Effect<A, E, R>) =>
+    Effect.gen(function* () {
+      const sql = yield* PgClient.PgClient
+      return yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* sql.unsafe(`DO $fixture$ BEGIN
+            IF to_regclass('pg_temp.intents') IS NULL THEN
+              CREATE TEMP TABLE intents(intent_id text,state text,account_id text) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE autonomous_cycles(state text) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE accounting_transactions(account_id text,symbol text,quantity_delta_atoms bigint,cost_basis_delta_micros bigint,broker_event_id text,transaction_id text DEFAULT 'transaction') ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE broker_inventory_debits(account_id text,symbol text,quantity_atoms bigint,cost_basis_micros bigint,posted boolean) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE position_snapshots(account_id text,position_count integer,observed_at timestamptz,snapshot_id text) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE accounting_receipts(broker_event_id text,receipt_id text) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE fills(event_id text) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE orders(account_id text,broker_order_id text,status text,event_id text) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE broker_events(event_id text,source_sequence bigint) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE authority_generations(generation_hash text,account_id text,strategy_name text,strategy_parameter_schema_version text,activation_schema_version text,broker_provider text,broker_environment text,strategy_behavior_hash text,strategy_parameter_hash text,strategy_protocol_hash text) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE authority_state(generation_hash text,maximum text,effective text,kill_state text,reason text,version bigint,updated_at timestamptz) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE reconciliations(account_id text,status text,reconciled_at timestamptz,reconciliation_id text) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE mutation_events(intent_id text,occurred_at timestamptz) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE jev_evaluation_requests(request_id text,payload jsonb) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE jev_evaluation_resolutions(request_id text) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE jev_evaluation_receipts(unused integer) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE jev_inference_handoffs(unused integer) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE jev_chart_dispatch_claims(unused integer) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE jev_chart_terminal_receipts(unused integer) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE inference_expense_quotes(unused integer) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE jev_staged_dispatch_claims(unused integer) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE jev_staged_terminal_receipts(unused integer) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE jev_staged_skip_receipts(unused integer) ON COMMIT DELETE ROWS;
+              CREATE TEMP TABLE jev_be30_commands(unused integer) ON COMMIT DELETE ROWS;
+            END IF;
+            INSERT INTO authority_state VALUES ('v59-active','PAPER','PAPER','CLEAR',NULL,17,clock_timestamp()-interval '1 second');
+            INSERT INTO reconciliations VALUES ('paper-acct','EXACT',clock_timestamp(),'fresh');
+          END $fixture$`)
+          yield* sql`INSERT INTO authority_generations VALUES (
+            'v59-active','paper-acct','jev',${candidateJevProtocolV59Document.schemaVersion},
+            'bayn.paper-authority-generation.v3','alpaca','sandbox',${jevBehaviorHash},${v59ParamHash},${v59ProtocolHash}
+          )`
+          if (seed !== '') yield* sql.unsafe(`DO $fixture$ BEGIN ${seed}; END $fixture$`)
+          return yield* body
+        }),
+      )
+    })
+
+  const v60Blockers = [
+    { name: 'nonterminal intent', seed: "INSERT INTO intents VALUES ('intent','PLANNED','paper-acct')" },
+    { name: 'PENDING cycle', seed: "INSERT INTO autonomous_cycles VALUES ('PENDING')" },
+    { name: 'ACTIVE cycle', seed: "INSERT INTO autonomous_cycles VALUES ('ACTIVE')" },
+    {
+      name: 'active Tuesday session open positions (2)',
+      seed: "INSERT INTO position_snapshots VALUES ('paper-acct',2,clock_timestamp(),'tuesday-1718')",
+    },
+    {
+      name: 'non-flat accounting quantity',
+      seed: "INSERT INTO accounting_transactions VALUES ('paper-acct','NVDA',1000000000,0,'ev'); INSERT INTO accounting_receipts VALUES ('ev','rc')",
+    },
+    {
+      name: 'posted inventory debit',
+      seed: "INSERT INTO broker_inventory_debits VALUES ('paper-acct','NVDA',1000000000,1000000,true)",
+    },
+    {
+      name: 'unreceipted accounting transaction',
+      seed: "INSERT INTO accounting_transactions VALUES ('paper-acct','NVDA',0,0,'ev')",
+    },
+    { name: 'unaccounted fill', seed: "INSERT INTO fills VALUES ('ev')" },
+    ...['NEW', 'PENDING', 'PARTIALLY_FILLED', 'HELD'].map((status) => ({
+      name: `unsettled ${status} order`,
+      seed: `INSERT INTO orders VALUES ('paper-acct','ord','${status}','ev'); INSERT INTO broker_events VALUES ('ev',1)`,
+    })),
+    { name: 'missing reconciliation', seed: 'DELETE FROM reconciliations' },
+    { name: 'non-EXACT reconciliation', seed: "UPDATE reconciliations SET status='DISCREPANCY'" },
+    {
+      name: 'stale reconciliation (>60s)',
+      seed: "UPDATE reconciliations SET reconciled_at=clock_timestamp()-interval '61 seconds'",
+    },
+    {
+      name: 'future reconciliation',
+      seed: "UPDATE reconciliations SET reconciled_at=clock_timestamp()+interval '1 hour'",
+    },
+    {
+      name: 'reconciliation before latest mutation',
+      seed: "UPDATE reconciliations SET reconciled_at=clock_timestamp()-interval '2 seconds'; INSERT INTO intents VALUES ('i','TERMINAL','paper-acct'); INSERT INTO mutation_events VALUES ('i',clock_timestamp())",
+    },
+    {
+      name: 'unexpired unresolved inference request',
+      seed: "INSERT INTO jev_evaluation_requests VALUES ('req',jsonb_build_object('expiresAt',clock_timestamp()+interval '1 hour'))",
+    },
+  ]
+
+  const prepareOrderFlowCutover = `UPDATE authority_generations SET strategy_parameter_schema_version='bayn.jev.protocol.v60',
+        strategy_parameter_hash='${v60ParamHash}', strategy_protocol_hash='${v60ProtocolHash}';`
+  const guardedCutovers = [
+    { label: '271', cutover: v60ProtocolCutover, prepare: '' },
+    {
+      label: '274',
+      cutover: v60OrderFlowCutover,
+      prepare: prepareOrderFlowCutover,
+    },
+  ]
+  test('startup releases migration locks while waiting for fresh reconciliation and rechecks every blocker', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const rolledBack = yield* Deferred.make<void>()
+        let attempts = 0
+        const attempt = Effect.suspend(() => {
+          attempts++
+          const seed =
+            attempts === 1
+              ? "UPDATE reconciliations SET reconciled_at=clock_timestamp()-interval '61 seconds'"
+              : "INSERT INTO autonomous_cycles VALUES ('ACTIVE')"
+          return withV60GuardFixture(
+            prepareOrderFlowCutover + seed,
+            PgMigrator.run({
+              loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id === 274))),
+              table: 'flow_cutover_attempt',
+            }),
+          )
+        }).pipe(
+          Effect.asVoid,
+          Effect.tapError(() => Deferred.succeed(rolledBack, undefined)),
+          Effect.mapError((cause) =>
+            databaseError({ failure: 'migration', operation: 'migrate', message: 'migration failed', cause }),
+          ),
+        )
+        const execution = yield* withMigrationDeadline(withMigrationRetry(attempt), 90_000).pipe(
+          Effect.result,
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* Deferred.await(rolledBack)
+        yield* TestClock.adjust('1 second')
+        expect(attempts).toBe(1)
+        expect(
+          yield* sql`SELECT count(*)::int AS held FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory' AND classid=1111588959 AND objid=1`,
+        ).toEqual([{ held: 0 }])
+        yield* TestClock.adjust('21 seconds')
+        const result = yield* Fiber.join(execution)
+        expect(attempts).toBe(2)
+        expect(result).toMatchObject({
+          _tag: 'Failure',
+          failure: { cause: { kind: 'Failed', cause: { reason: { cause: { code: '55000' } } } } },
+        })
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
+  test.each(guardedCutovers.flatMap((change) => v60Blockers.map((blocker) => ({ ...change, ...blocker }))))(
+    'rejects migration $label with $name without mutating authority',
+    async ({ prepare, seed, cutover }) => {
+      await runtime.runPromise(
+        withV60GuardFixture(
+          prepare + seed,
+          Effect.gen(function* () {
+            const sql = yield* PgClient.PgClient
+            const beforeState = yield* sql`SELECT * FROM authority_state`
+            const beforeGens = yield* sql`SELECT * FROM authority_generations`
+            const result = yield* sql.withTransaction(cutover).pipe(Effect.result)
+            expect(Result.isFailure(result)).toBe(true)
+            if (Result.isFailure(result))
+              expect(result.failure).toMatchObject({
+                reason: {
+                  cause: {
+                    code: '55000',
+                    message:
+                      'v60 protocol cutover requires terminal cycles, flat inventory, settled orders, fresh exact reconciliation, complete accounting and expired or resolved inference',
+                  },
+                },
+              })
+            expect(yield* sql`SELECT * FROM authority_state`).toEqual(beforeState)
+            expect(yield* sql`SELECT * FROM authority_generations`).toEqual(beforeGens)
+          }),
+        ),
+      )
+    },
+  )
+
+  test('rejects stale/retained v59 predecessors and non-sandbox environment during cutover', async () => {
+    const staleVariants = [
+      { label: 'morning v59', doc: retainedMorningV59Document, env: 'sandbox' },
+      { label: 'rolling v59', doc: retainedRollingV59Document, env: 'sandbox' },
+      { label: 'veto v59', doc: retainedVetoV59Document, env: 'sandbox' },
+      { label: 'live v59', doc: candidateJevProtocolV59Document, env: 'live' },
+    ]
+    for (const variant of staleVariants) {
+      const paramHash = Result.getOrThrow(canonicalHashV1Result(variant.doc))
+      const protocolHash = Result.getOrThrow(
+        makeStrategyProtocolHashResult({
+          name: 'jev',
+          behaviorHash: jevBehaviorHash,
+          parameterHash: paramHash,
+          parameterSchemaVersion: variant.doc.schemaVersion,
+        }),
+      )
+      await runtime.runPromise(
+        withV60GuardFixture(
+          `UPDATE authority_generations SET broker_environment='${variant.env}',
+            strategy_parameter_hash='${paramHash}', strategy_protocol_hash='${protocolHash}'`,
+          Effect.gen(function* () {
+            const sql = yield* PgClient.PgClient
+            const beforeState = yield* sql`SELECT * FROM authority_state`
+            const result = yield* sql.withTransaction(v60ProtocolCutover).pipe(Effect.result)
+            expect(Result.isFailure(result)).toBe(true)
+            if (Result.isFailure(result))
+              expect(result.failure).toMatchObject({
+                reason: {
+                  cause: {
+                    code: '55000',
+                    message:
+                      'v60 protocol cutover requires clear OBSERVE authority, cutover-blocked OBSERVE authority, or an exact clear v59 PAPER generation',
+                  },
+                },
+              })
+            expect(yield* sql`SELECT * FROM authority_state`).toEqual(beforeState)
+          }),
+        ),
+      )
+    }
+  })
+
+  const checkV60Admission = async (orderFlow: boolean) => {
+    const document = orderFlow ? candidateJevProtocolV60OrderFlowDocument : candidateJevProtocolV60Document
+    const parameterHash = Result.getOrThrow(canonicalHashV1Result(document))
+    const protocolHash = Result.getOrThrow(
+      makeStrategyProtocolHashResult({
+        name: 'jev',
+        behaviorHash: jevBehaviorHash,
+        parameterHash,
+        parameterSchemaVersion: document.schemaVersion,
+      }),
+    )
+    await withPriorSchema(
+      271,
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const broker = Result.getOrThrow(
+          makeBrokerIdentity({
+            schemaVersion: 'bayn.broker-identity.v2',
+            provider: BrokerProvider.Alpaca,
+            environment: BrokerEnvironment.Sandbox,
+            accountId: 'v60-schema-guard-test',
+          }),
+        )
+        const root = hash('v60-schema-root')
+        const authority = makeAuthorityPostgres(sql)
+        const { ensureAuthorityGeneration } = makeObserveAuthorityInterpreter(sql, authority, broker)
+        yield* ensureAuthorityGeneration({ generationHash: root, maximum: Authority.Observe })
+        const reconId = hash('v60-schema-recon')
+        yield* sql`INSERT INTO position_snapshots(snapshot_id,schema_version,account_id,source_hash,content_hash,position_count,observed_at)
+          VALUES(${hash('v60-schema-pos')},'bayn.paper-position-snapshot.v1',${broker.accountId},${reconId},${reconId},0,clock_timestamp())`
+        yield* sql`INSERT INTO reconciliations(reconciliation_id,schema_version,account_id,expected_hash,observed_hash,content_hash,status,discrepancies,reconciled_at)
+          VALUES(${reconId},'bayn.paper-reconciliation.v1',${broker.accountId},${reconId},${reconId},${reconId},'EXACT','[]'::jsonb,clock_timestamp())`
+        const v59Gen = hash('v60-historical-v59')
+        yield* sql`INSERT INTO authority_generations(generation_hash,schema_version,activation_schema_version,
+          previous_generation_hash,maximum,authority_version,broker_identity_schema_version,broker_identity_hash,
+          broker_provider,broker_environment,activation_source_revision,activation_image_repository,
+          activation_image_digest,strategy_name,strategy_behavior_hash,strategy_parameter_hash,
+          strategy_parameter_schema_version,account_id,risk_policy_hash,proof_plan_hash,reconciliation_id,
+          reconciliation_content_hash,research_plan_hash,strategy_protocol_hash,activated_at)
+          VALUES(${v59Gen},'bayn.authority-generation-history.v1','bayn.paper-authority-generation.v3',
+            ${root},'PAPER',2,${broker.schemaVersion},${broker.identityHash},${broker.provider},${broker.environment},
+            ${'1'.repeat(40)},'registry.example/bayn',${`sha256:${'2'.repeat(64)}`},'jev',${jevBehaviorHash},
+            ${v59ParamHash},${candidateJevProtocolV59Document.schemaVersion},${broker.accountId},${hash('risk')},${hash('plan')},
+            ${reconId},${reconId},${hash('research')},${v59ProtocolHash},clock_timestamp())`
+        const beforeV59Row =
+          yield* sql`SELECT to_jsonb(g)::text AS row FROM authority_generations g WHERE generation_hash=${v59Gen}`
+
+        // Run migration 0271
+        yield* sql.withTransaction(v60ProtocolCutover)
+        if (orderFlow) {
+          yield* sql.withTransaction(shadowDecisionBindingDetoast)
+          yield* sql.withTransaction(sessionDrawdownHalt)
+          yield* sql.withTransaction(v60OrderFlowCutover)
+        }
+        expect(
+          yield* sql`SELECT to_jsonb(g)::text AS row FROM authority_generations g WHERE generation_hash=${v59Gen}`,
+        ).toEqual(beforeV59Row)
+
+        // Reject live broker_environment on v60
+        const liveBroker = Result.getOrThrow(
+          makeBrokerIdentity({
+            schemaVersion: 'bayn.broker-identity.v2',
+            provider: BrokerProvider.Alpaca,
+            environment: BrokerEnvironment.Live,
+            accountId: 'v60-live-rejected',
+          }),
+        )
+        const liveReconId = hash('v60-live-recon')
+        yield* sql`INSERT INTO reconciliations(reconciliation_id,schema_version,account_id,expected_hash,observed_hash,content_hash,status,discrepancies,reconciled_at)
+          VALUES(${liveReconId},'bayn.paper-reconciliation.v1',${liveBroker.accountId},${liveReconId},${liveReconId},${liveReconId},'EXACT','[]'::jsonb,clock_timestamp())`
+        const liveV60Attempt =
+          yield* sql`INSERT INTO authority_generations(generation_hash,schema_version,activation_schema_version,
+          previous_generation_hash,maximum,authority_version,broker_identity_schema_version,broker_identity_hash,
+          broker_provider,broker_environment,activation_source_revision,activation_image_repository,
+          activation_image_digest,strategy_name,strategy_behavior_hash,strategy_parameter_hash,
+          strategy_parameter_schema_version,account_id,risk_policy_hash,proof_plan_hash,reconciliation_id,
+          reconciliation_content_hash,research_plan_hash,strategy_protocol_hash,activated_at)
+          VALUES(${hash('v60-live-gen')},'bayn.authority-generation-history.v1','bayn.paper-authority-generation.v3',
+            ${root},'PAPER',3,${liveBroker.schemaVersion},${liveBroker.identityHash},${liveBroker.provider},${liveBroker.environment},
+            ${'1'.repeat(40)},'registry.example/bayn',${`sha256:${'2'.repeat(64)}`},'jev',${jevBehaviorHash},
+            ${parameterHash},${candidateJevProtocolV60Document.schemaVersion},${liveBroker.accountId},${hash('risk')},${hash('plan')},
+            ${liveReconId},${liveReconId},${hash('research')},${protocolHash},clock_timestamp())`.pipe(Effect.result)
+        expect(Result.isFailure(liveV60Attempt)).toBe(true)
+        if (Result.isFailure(liveV60Attempt)) {
+          const cause = (liveV60Attempt.failure as { readonly reason?: { readonly cause?: unknown } }).reason?.cause as
+            | { readonly code?: string; readonly constraint?: string; readonly message?: string }
+            | undefined
+          expect(cause?.code, cause?.message).toBe('23514')
+          // authority_generations_check fires alphabetically before authority_generations_v60_sandbox_check.
+          expect(cause?.constraint, cause?.message).toBe('authority_generations_check')
+        }
+        const [v60SandboxConstraint] = yield* sql<{ readonly ddl: string }>`
+          SELECT pg_get_constraintdef(oid) AS ddl FROM pg_constraint
+          WHERE conrelid='authority_generations'::regclass
+            AND conname='authority_generations_v60_sandbox_check'`
+        expect(v60SandboxConstraint?.ddl).toContain(`'bayn.jev.protocol.v60'::text`)
+        expect(v60SandboxConstraint?.ddl).toContain(`'bayn.paper-authority-generation.v3'::text`)
+        expect(v60SandboxConstraint?.ddl).toContain(`'sandbox'::text`)
+        const [v60SandboxPredicate] = yield* sql<{ readonly live_allowed: boolean; readonly sandbox_allowed: boolean }>`
+          SELECT
+            ((('bayn.jev.protocol.v60'::text IS DISTINCT FROM 'bayn.jev.protocol.v60'::text)
+              OR (('bayn.paper-authority-generation.v3'::text = 'bayn.paper-authority-generation.v3'::text)
+                AND ('live'::text = 'sandbox'::text)) IS TRUE)) AS live_allowed,
+            ((('bayn.jev.protocol.v60'::text IS DISTINCT FROM 'bayn.jev.protocol.v60'::text)
+              OR (('bayn.paper-authority-generation.v3'::text = 'bayn.paper-authority-generation.v3'::text)
+                AND ('sandbox'::text = 'sandbox'::text)) IS TRUE)) AS sandbox_allowed`
+        expect(v60SandboxPredicate).toEqual({ live_allowed: false, sandbox_allowed: true })
+
+        // Seed a cycle + valid v60 request and test request/handoff/staged/expense guards
+        const v60Gen = hash('v60-sandbox-gen')
+        yield* sql`INSERT INTO authority_generations(generation_hash,schema_version,activation_schema_version,
+          previous_generation_hash,maximum,authority_version,broker_identity_schema_version,broker_identity_hash,
+          broker_provider,broker_environment,activation_source_revision,activation_image_repository,
+          activation_image_digest,strategy_name,strategy_behavior_hash,strategy_parameter_hash,
+          strategy_parameter_schema_version,account_id,risk_policy_hash,proof_plan_hash,reconciliation_id,
+          reconciliation_content_hash,research_plan_hash,strategy_protocol_hash,activated_at)
+          VALUES(${v60Gen},'bayn.authority-generation-history.v1','bayn.paper-authority-generation.v3',
+            ${v59Gen},'PAPER',3,${broker.schemaVersion},${broker.identityHash},${broker.provider},${broker.environment},
+            ${'1'.repeat(40)},'registry.example/bayn',${`sha256:${'2'.repeat(64)}`},'jev',${jevBehaviorHash},
+            ${parameterHash},${candidateJevProtocolV60Document.schemaVersion},${broker.accountId},${hash('risk')},${hash('plan')},
+            ${reconId},${reconId},${hash('research')},${protocolHash},clock_timestamp())`
+        const { calendar } = streamingFixtureRequest()
+        const cycleDraft = nativeJevCycleDraft(
+          candidateJevProtocolV59Document,
+          calendar,
+          broker.accountId,
+          hash('v60-cycle-binding'),
+        )
+        const cycleStore = yield* makeCycleStore()
+        yield* cycleStore.acquire(cycleDraft, cycleDraft.window.executionOpenAt)
+        const cycleId = cycleDraft.identity.cycleId
+        const sessionDate = cycleDraft.window.executionSessionDate
+        const makeRequestPayload = (
+          requestId: string,
+          overrides: {
+            readonly equityPolicyHash?: string
+            readonly bps?: number
+            readonly entryMaxMinutesFromOpen?: number
+          } = {},
+        ) => {
+          const observedAt = new Date(Date.now() - 1000).toISOString()
+          const expiresAt = new Date(Date.now() + 300_000).toISOString()
+          const bps = overrides.bps ?? 10
+          const protocol = {
+            ...document,
+            ...(overrides.equityPolicyHash === undefined ? {} : { equityPolicyHash: overrides.equityPolicyHash }),
+            ...(overrides.entryMaxMinutesFromOpen === undefined
+              ? {}
+              : { entryMaxMinutesFromOpen: overrides.entryMaxMinutesFromOpen }),
+          }
+          return {
+            schemaVersion: 'bayn.jev-evaluation-request.v3',
+            requestId,
+            cycleId,
+            authorityGenerationHash: v60Gen,
+            snapshotId: hash(`${requestId}-snap`),
+            symbol: 'NVDA',
+            requestHash: hash(`${requestId}-hash`),
+            observedAt,
+            expiresAt,
+            request: {
+              schemaVersion: 'bayn.entry-inference-input.v8',
+              chartSource: { symbol: 'NVDA' },
+              protocol,
+              numericalState: {
+                schemaVersion: 'bayn.jev-entry-state.v24',
+                webullContext: null,
+                entryEconomics: {
+                  maximumEntryQuoteDriftBps: bps,
+                  maximumEntryLimitSlippageBps: bps,
+                },
+              },
+            },
+          }
+        }
+        // Reject wrong equityPolicyHash, 5bp entryEconomics, and non-null entryMaxMinutesFromOpen
+        for (const [label, overrides, expectedConstraint] of [
+          [
+            'wrong equityPolicyHash',
+            { equityPolicyHash: candidateJevProtocolV59Document.equityPolicyHash },
+            'jev_evaluation_requests_check',
+          ],
+          ['5bp entryEconomics', { bps: 5 }, 'jev_evaluation_requests_check'],
+          ['non-null entryMaxMinutesFromOpen', { entryMaxMinutesFromOpen: 186 }, 'jev_v60_session_schedule'],
+        ] as const) {
+          const badId = hash(`v60-bad-${label}`)
+          const badPayload = makeRequestPayload(badId, overrides)
+          const badAttempt =
+            yield* sql`INSERT INTO jev_evaluation_requests(request_id,cycle_id,authority_generation_hash,payload)
+            VALUES(${badId},${cycleId},${v60Gen},${sql.json(badPayload)})`.pipe(Effect.result)
+          expect(Result.isFailure(badAttempt)).toBe(true)
+          if (Result.isFailure(badAttempt)) {
+            const cause = (badAttempt.failure as { readonly reason?: { readonly cause?: unknown } }).reason?.cause as
+              | { readonly code?: string; readonly constraint?: string; readonly message?: string }
+              | undefined
+            expect(cause?.code, `${label}: ${cause?.message}`).toBe('23514')
+            expect(cause?.constraint, `${label}: ${cause?.message}`).toBe(expectedConstraint)
+          }
+        }
+
+        // Admit valid v60 request
+        const goodId = hash('v60-good-req')
+        const goodPayload = makeRequestPayload(goodId)
+        yield* sql`INSERT INTO jev_evaluation_requests(request_id,cycle_id,authority_generation_hash,payload)
+          VALUES(${goodId},${cycleId},${v60Gen},${sql.json(goodPayload)})`
+
+        // Reject Stage-1 CHART dispatch claim on v60
+        const claimAttempt = yield* sql`INSERT INTO jev_staged_dispatch_claims(request_id,stage,claim_hash,payload)
+          VALUES(${goodId},'CHART',${hash('v60-claim')},${sql.json({
+            schemaVersion: 'bayn.staged-dispatch-claim.v1',
+            requestId: goodId,
+            stage: 'CHART',
+            claimHash: hash('v60-claim'),
+            providerRequestHash: hash('v60-provider'),
+            claimedAt: new Date().toISOString(),
+            expiresAt: goodPayload.expiresAt,
+          })})`.pipe(Effect.result)
+        expect(Result.isFailure(claimAttempt)).toBe(true)
+        if (Result.isFailure(claimAttempt))
+          expect(claimAttempt.failure).toMatchObject({
+            reason: { cause: { code: '23514' } },
+          })
+
+        // Reject v5 handoff on v60
+        const v5Handoff = yield* sql`INSERT INTO jev_inference_handoffs(request_id,handoff_hash,payload)
+          VALUES(${goodId},${hash('v60-handoff-v5')},${sql.json({
+            schemaVersion: 'bayn.entry-handoff.v5',
+            requestId: goodId,
+            inputHash: goodPayload.requestHash,
+            handoffHash: hash('v60-handoff-v5'),
+            recordedAt: new Date().toISOString(),
+            disposition: {
+              status: 'SOURCE_INFEASIBLE',
+              assessments: { schemaVersion: 'bayn.chart-assessments.v4' },
+            },
+          })})`.pipe(Effect.result)
+        expect(Result.isFailure(v5Handoff)).toBe(true)
+
+        // Unresolved v60 request needs 0 quotes (false)
+        const [unresolvedNeeds] = yield* sql<{ readonly needs: boolean }>`
+          SELECT inference_expense_source_needs_quotes(${goodId}) AS needs`
+        expect(unresolvedNeeds?.needs).toBe(false)
+
+        // Admit single-stage v6 handoff on v60
+        yield* sql`INSERT INTO jev_inference_handoffs(request_id,handoff_hash,payload)
+          VALUES(${goodId},${hash('v60-handoff-v6')},${sql.json({
+            schemaVersion: 'bayn.entry-handoff.v6',
+            requestId: goodId,
+            inputHash: goodPayload.requestHash,
+            handoffHash: hash('v60-handoff-v6'),
+            recordedAt: new Date().toISOString(),
+            disposition: { status: 'READY', jevRequestHash: hash('v60-jev-req') },
+          })})`
+
+        // Reject non-JEV (CHART) expense quote on v60
+        const chartExpense = yield* sql`INSERT INTO inference_expense_quotes(quote_hash,account_id,session_date,payload)
+          VALUES(${hash('v60-chart-quote')},${broker.accountId},${sessionDate},${sql.json({
+            schemaVersion: 'bayn.inference-expense-quote.v4',
+            quoteHash: hash('v60-chart-quote'),
+            sessionDate,
+            rate: null,
+            line: {
+              requestId: goodId,
+              cycleId,
+              stage: 'CHART',
+              model: 'jev-1.16.0',
+              stageClaimHash: null,
+              stageTerminalHash: null,
+              stageSkipHash: null,
+              receiptHash: null,
+              handoffHash: null,
+            },
+          })})`.pipe(Effect.result)
+        expect(Result.isFailure(chartExpense)).toBe(true)
+        if (Result.isFailure(chartExpense))
+          expect(chartExpense.failure).toMatchObject({
+            reason: { cause: { code: '23514' } },
+          })
+      }),
+    )
+  }
+  test(
+    'enforces v60 sandbox/schedule/10bp/single-stage constraints and preserves historical v59 rows',
+    () => checkV60Admission(false),
+    30_000,
+  )
+  test(
+    'migration 274 admits order flow under all V60 request constraints and preserves historical rows',
+    () => checkV60Admission(true),
+    30_000,
+  )
+
+  test('admits exact V8 risk policy for v60 and rejects malformed V8 or widened V7 limits', async () => {
+    await withPriorSchema(
+      271,
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* sql.withTransaction(v60ProtocolCutover)
+        // Disposable DB only: pin clock_timestamp() before preparedAlphaRegistrationFixture().calendar.sessions[0].openAt
+        yield* sql`CREATE FUNCTION public.clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE
+          RETURN '2026-10-30T12:01:00Z'::timestamptz`
+        const originDoc = {
+          schemaVersion: 'bayn.system-qualification-history.v1',
+          program: 'BAYN_SYSTEM_QUALIFICATION',
+          auditedAt: '2026-10-30T12:00:00Z',
+          attempts: [],
+        }
+        const originText = Result.getOrThrow(canonicalJsonV1Result(originDoc))
+        const originHash = sha256(originText)
+        yield* sql`INSERT INTO system_qualification_origin(
+          program,prior_attempt_count,prior_attempt_hash,history_evidence_text,history_evidence_hash
+        ) VALUES ('BAYN_SYSTEM_QUALIFICATION',0,${originHash},${originText},${originHash})`
+
+        const base = preparedAlphaRegistrationFixture()
+        const v60Binding = {
+          schemaVersion: 'bayn.research-strategy-binding.v1',
+          engine: 'JEV_V44',
+          parameters: candidateJevProtocolV60Document,
+          strategy: {
+            name: 'jev',
+            behaviorHash: jevBehaviorHash,
+            parameterHash: v60ParamHash,
+            parameterSchemaVersion: candidateJevProtocolV60Document.schemaVersion,
+          },
+          protocolHash: v60ProtocolHash,
+        }
+        const buildPayload = (riskOverride: Record<string, unknown>, allocationMicros = '278717000000') => {
+          const doc = {
+            ...base,
+            attemptIndex: 1,
+            priorAttemptHash: originHash,
+            allocationMicros,
+            obligations: {
+              ...base.obligations,
+              configuration: {
+                ...base.obligations.configuration,
+                protocol: candidateJevProtocolV60Document,
+                strategyBinding: v60Binding,
+              },
+            },
+            policies: base.policies.map((policy) => {
+              const mergedRisk = { ...policy.riskPolicy, ...riskOverride, accountId: policy.riskPolicy.accountId }
+              if (policy.policy === 'JEV' || policy.policy === 'INCUMBENT_JEV') {
+                return {
+                  ...policy,
+                  riskPolicy: mergedRisk,
+                  strategyHash: jevBehaviorHash,
+                  parametersHash: v60ParamHash,
+                  protocolHash: v60ProtocolHash,
+                  strategyBinding: v60Binding,
+                }
+              }
+              if (policy.strategyBinding.engine !== 'FROZEN_DEPLOYED_V3') {
+                const updatedParams = {
+                  ...policy.strategyBinding.parameters,
+                  sharedProtocol: candidateJevProtocolV60Document,
+                }
+                const updatedParamHash = Result.getOrThrow(canonicalHashV1Result(updatedParams))
+                const updatedProtocolHash = Result.getOrThrow(
+                  makeStrategyProtocolHashResult({
+                    name: 'jev',
+                    behaviorHash: policy.strategyBinding.strategy.behaviorHash,
+                    parameterHash: updatedParamHash,
+                    parameterSchemaVersion: updatedParams.schemaVersion,
+                  }),
+                )
+                return {
+                  ...policy,
+                  riskPolicy: mergedRisk,
+                  parametersHash: updatedParamHash,
+                  protocolHash: updatedProtocolHash,
+                  strategyBinding: {
+                    ...policy.strategyBinding,
+                    parameters: updatedParams,
+                    strategy: {
+                      ...policy.strategyBinding.strategy,
+                      parameterHash: updatedParamHash,
+                    },
+                    protocolHash: updatedProtocolHash,
+                  },
+                }
+              }
+              return { ...policy, riskPolicy: mergedRisk }
+            }),
+          }
+          const payloadText = Result.getOrThrow(canonicalJsonV1Result(doc))
+          return { doc, payloadText, registrationHash: sha256(payloadText) }
+        }
+        const attemptInsert = (riskOverride: Record<string, unknown>, allocationMicros?: string) => {
+          const { doc, payloadText, registrationHash } = buildPayload(riskOverride, allocationMicros)
+          return sql.withTransaction(
+            Effect.gen(function* () {
+              yield* sql`SET LOCAL search_path = public, pg_catalog`
+              yield* sql`INSERT INTO system_qualification_registrations(
+                registration_hash,program,attempt_index,prior_attempt_hash,registered_at,first_open_at,last_close_at,payload_text
+              ) VALUES (
+                ${registrationHash},${doc.program},${doc.attemptIndex},${doc.priorAttemptHash},
+                ${doc.registeredAt},${doc.calendar.sessions[0]!.openAt},${doc.calendar.sessions.at(-1)!.closeAt},${payloadText}
+              )`
+            }),
+          )
+        }
+
+        // Malformed V8 variants and widened V7 variants must all fail with 23514
+        const rejectedCases: ReadonlyArray<readonly [string, Record<string, unknown>, string?]> = [
+          ['V8 order > 139358', { ...v8RiskPolicyBase, maxOrderNotionalMicros: '139358000001' }],
+          ['V8 symbol > 139358', { ...v8RiskPolicyBase, maxSymbolExposureMicros: '139358000001' }],
+          ['V8 gross > 278717', { ...v8RiskPolicyBase, maxGrossExposureMicros: '278717000001' }],
+          ['V8 net > 278717', { ...v8RiskPolicyBase, maxNetExposureMicros: '278717000001' }],
+          ['V8 daily loss > 12000', { ...v8RiskPolicyBase, maxDailyLossMicros: '12000000001' }],
+          ['V8 drawdown > 16867.37', { ...v8RiskPolicyBase, maxDrawdownMicros: '16867370001' }],
+          ['V8 drawdown != 16867.37', { ...v8RiskPolicyBase, maxDrawdownMicros: '10000000000' }],
+          ['V8 non-null turnover', { ...v8RiskPolicyBase, maxDailyTradedNotionalMicros: '200000000000' }],
+          ['unknown v9 schema', { ...v8RiskPolicyBase, schemaVersion: 'bayn.execution-risk-policy.v9' }],
+          ['V7 widened gross', { ...v7RiskPolicyBase, maxGrossExposureMicros: '278717000000' }],
+          ['V7 widened net', { ...v7RiskPolicyBase, maxNetExposureMicros: '278717000000' }, '232264000000'],
+          ['V7 widened daily loss', { ...v7RiskPolicyBase, maxDailyLossMicros: '12000000000' }, '232264000000'],
+          ['V7 widened drawdown', { ...v7RiskPolicyBase, maxDrawdownMicros: '16867370000' }, '232264000000'],
+        ]
+        for (const [label, risk, allocation] of rejectedCases) {
+          const outcome = yield* attemptInsert(risk, allocation).pipe(Effect.result)
+          expect(Result.isFailure(outcome), label).toBe(true)
+          if (Result.isFailure(outcome)) {
+            const cause = (outcome.failure as { readonly reason?: { readonly cause?: unknown } }).reason?.cause as
+              | { readonly code?: string; readonly message?: string }
+              | undefined
+            expect(cause?.code, `${label}: ${cause?.message}`).toBe('23514')
+            expect(cause?.message, label).toBe(
+              'registered risk exceeds the source-approved execution ceilings or lacks material',
+            )
+          }
+        }
+
+        // Exact V8 risk policy for v60 succeeds
+        yield* attemptInsert(v8RiskPolicyBase)
+        const [saved] = yield* sql<{ readonly count: number }>`
+          SELECT count(*)::integer AS count FROM system_qualification_registrations`
+        expect(saved?.count).toBe(1)
+      }),
+    )
+  }, 30_000)
+})

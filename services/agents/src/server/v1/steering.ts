@@ -16,9 +16,12 @@ import {
   type SteeringTarget,
 } from '../../steering/store'
 import { inspectRun } from '../../steering/supervision'
+import { AGENT_RUN_TOOLS_OPERATIONS_PATH } from '../agent-run-tools/http'
 import { errorResponse, okResponse } from '../http'
 import { createKubernetesClient, isKubeConflict, type KubernetesClient } from '../kube-types'
 import { runnerArtifactHandlers } from './runner-artifacts'
+import { runnerCheckpointHandlers, type RunnerCheckpointBlobKind } from './runner-checkpoints'
+import { runnerToolsHandler } from './runner-tools'
 import {
   authorizeSteeringOperator,
   createSteeringAuthenticator,
@@ -213,6 +216,11 @@ const authenticator = () => (auth ??= createSteeringAuthenticator())
 export const createRunnerListenerHandler = (dependencies: {
   steering: () => Pick<ReturnType<typeof createSteeringHandlers>, 'get' | 'ack'>
   artifacts: () => Pick<ReturnType<typeof runnerArtifactHandlers>, 'upload'>
+  checkpoints?: () => Pick<
+    ReturnType<typeof runnerCheckpointHandlers>,
+    'getCheckpoint' | 'saveCheckpoint' | 'putBlob' | 'getBlob'
+  >
+  tools?: () => (request: Request) => Promise<Response>
 }) => {
   const finalize = (response: Response) => {
     response.headers.set('cache-control', 'no-store')
@@ -225,6 +233,34 @@ export const createRunnerListenerHandler = (dependencies: {
     const artifactRoute = /^\/v1\/agent-runs\/([^/]+)\/artifacts\/([^/]+)$/.exec(url.pathname)
     if (artifactRoute?.[1] && artifactRoute[2] && request.method === 'PUT') {
       return dependencies.artifacts().upload(request, artifactRoute[1], artifactRoute[2])
+    }
+
+    if (
+      dependencies.tools &&
+      (url.pathname === AGENT_RUN_TOOLS_OPERATIONS_PATH ||
+        url.pathname.startsWith(`${AGENT_RUN_TOOLS_OPERATIONS_PATH}/`))
+    ) {
+      return dependencies.tools()(request)
+    }
+
+    if (dependencies.checkpoints) {
+      const checkpointRoute = /^\/v1\/agent-runs\/([^/]+)\/durable\/checkpoint$/.exec(url.pathname)
+      if (checkpointRoute?.[1]) {
+        if (request.method === 'GET') {
+          return dependencies.checkpoints().getCheckpoint(request, checkpointRoute[1])
+        }
+        if (request.method === 'PUT') {
+          return dependencies.checkpoints().saveCheckpoint(request, checkpointRoute[1])
+        }
+      }
+      const putBlobRoute = /^\/v1\/agent-runs\/([^/]+)\/durable\/blobs\/(state|result)$/.exec(url.pathname)
+      if (putBlobRoute?.[1] && putBlobRoute[2] && request.method === 'PUT') {
+        return dependencies.checkpoints().putBlob(request, putBlobRoute[1], putBlobRoute[2] as RunnerCheckpointBlobKind)
+      }
+      const getBlobRoute = /^\/v1\/agent-runs\/([^/]+)\/durable\/blob$/.exec(url.pathname)
+      if (getBlobRoute?.[1] && request.method === 'GET') {
+        return dependencies.checkpoints().getBlob(request, getBlobRoute[1])
+      }
     }
 
     let contentLength: number | null
@@ -273,4 +309,6 @@ export const createRunnerListenerHandler = (dependencies: {
 export const handleRunnerSteering = createRunnerListenerHandler({
   steering: steeringHandlers,
   artifacts: runnerArtifactHandlers,
+  checkpoints: runnerCheckpointHandlers,
+  tools: runnerToolsHandler,
 })

@@ -13,17 +13,19 @@ import { equityShortAccountingSchemaVersion } from '../accounting/schema'
 import { OrderSide, OrderStatus, TerminalOutcome, TimeInForce } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
 import { makeJevDefinition } from '../jev/decision'
+import type { RecordedEntryFeatureFlags } from '../feature-flags/catalog'
 import { decodeJevPortfolio, JevPurpose } from '../jev/portfolio'
 import { clientOrderIdForIntentId } from '../execution/intents/domain'
 import { WriterFenceLive } from '../execution/writer-fence'
 import { IntentStoreLive } from '../execution/intents/postgres'
 import { MutationStoreLive } from '../execution/mutations/program'
-import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
+import { makeExecutionRiskPolicy } from '../execution/risk-policy'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { ExecutionCycleClosureStoreLive } from './execution-cycle-closure-postgres'
 import { nativeJevFixture as fixtureForAccount } from '../jev/native.test-support'
 import { currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
-import { jevBehaviorHash, defaultJevProtocolDocument } from '../jev/protocol'
-import { makeRuntimeProvenanceResult } from '../contracts'
+import { jevBehaviorHash, defaultJevProtocolDocument, type JevProtocol } from '../jev/protocol'
+import { makeRuntimeProvenanceResult, makeStrategyProtocolHashResult } from '../contracts'
 import { type ExecutionDecisionDocument } from '../shadow-decision-contract'
 import {
   prepareClonedPostgres,
@@ -58,18 +60,20 @@ export const nativeJevFixture = (purpose: JevPurpose = JevPurpose.Entry, observe
   )
 export const fixture = nativeJevFixture()
 
+const strategyFor = (protocol: JevProtocol) => ({
+  name: 'jev' as const,
+  behaviorHash: jevBehaviorHash,
+  parameterHash: Result.getOrThrow(canonicalHashV1Result(protocol)),
+  parameterSchemaVersion: protocol.schemaVersion,
+})
+
 // Persist and recover retained v1 cycles with their original identity even after active composition changes.
 export const retainedRuntime = {
   definition: makeJevDefinition(fixture.protocol),
   provenance: Result.getOrThrow(
     makeRuntimeProvenanceResult({
       ...fixtureRuntime.provenance,
-      strategy: {
-        name: 'jev',
-        behaviorHash: jevBehaviorHash,
-        parameterHash: Result.getOrThrow(canonicalHashV1Result(fixture.protocol)),
-        parameterSchemaVersion: fixture.protocol.schemaVersion,
-      },
+      strategy: strategyFor(fixture.protocol),
     }),
   ),
 }
@@ -126,6 +130,7 @@ export const seedManagedPosition = (
     readonly receiptAt?: string
     readonly observedAt?: string
     readonly entryDocument?: ExecutionDecisionDocument
+    readonly entryFeatureFlags?: RecordedEntryFeatureFlags
     readonly heldMinutes?: number
     readonly nativeProtection?: 'strategy' | 'tampered'
     readonly settleEntry?: boolean
@@ -136,6 +141,10 @@ export const seedManagedPosition = (
     const managed = nativeJevFixture(JevPurpose.Manage, options.observedAt)
     let portfolio = managed.portfolio
     if (portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected management fixture')
+    if (options.entryFeatureFlags !== undefined) {
+      if (options.entryDocument !== undefined) throw new Error('Set feature flags on the supplied entry document')
+      portfolio = { ...portfolio, entryFeatureFlags: options.entryFeatureFlags }
+    }
     if (options.symbol !== undefined) {
       const state = {
         ...portfolio.brokerState,
@@ -293,7 +302,11 @@ export const seedManagedPosition = (
         policyHash: '3'.repeat(64),
         authorityGenerationHash: nativeInput.authorityGenerationHash,
       },
-      strategyDecision: { schemaVersion: 'bayn.jev-entry-target.v7', exitPolicy: portfolio.exitPolicy },
+      strategyDecision: {
+        schemaVersion: 'bayn.jev-entry-target.v7',
+        exitPolicy: portfolio.exitPolicy,
+        ...(options.entryFeatureFlags === undefined ? {} : { featureFlags: options.entryFeatureFlags }),
+      },
       orderedIntentIds: portfolio.entryIntentIds,
     }
     yield* acquireEntryCycle(entryAt)
@@ -331,11 +344,17 @@ export const seedManagedPosition = (
               stopLimitPriceMicros: levels.stopLimitPriceMicros,
               profitLimitPriceMicros: levels.profitLimitPriceMicros,
             }
+      const quantity =
+        boundTarget?.quantityAtoms ??
+        (protection === null ? '10000000000' : portfolio.brokerState.positions[0]?.quantityAtoms)
+      if (quantity === undefined) throw new Error('Missing protected fixture quantity')
+      const limit = boundRisk?.limitPriceMicros ?? '100000000'
+      const notional = boundRisk?.notionalLimitMicros ?? String((BigInt(quantity) * BigInt(limit)) / 1_000_000_000n)
       yield* sql`INSERT INTO intents (intent_id, schema_version, account_id, client_order_id, symbol, side, order_type,
         time_in_force, quantity_atoms, notional_limit_micros, limit_price_micros, state, created_at, updated_at, cycle_id,
         strategy_name, decision_hash, policy_hash, authority_generation_hash, protection)
         VALUES (${intentId}, 'bayn.execution-intent.v5', ${r.accountId}, ${portfolio.entryFills[0]?.clientOrderId ?? 'entry-client'}, ${options.symbol ?? 'AAPL'}, ${side}, 'LIMIT', ${options.symbol?.includes('/') === true ? 'IOC' : 'DAY'},
-        ${boundTarget?.quantityAtoms ?? '10000000000'}, ${boundRisk?.notionalLimitMicros ?? '1000000000'}, ${boundRisk?.limitPriceMicros ?? '100000000'}, 'PLANNED', ${entryAt}, ${entryAt}, ${nativeInput.cycleId}, 'jev',
+        ${quantity}, ${notional}, ${limit}, 'PLANNED', ${entryAt}, ${entryAt}, ${nativeInput.cycleId}, 'jev',
         ${document.bindings.strategyDecisionHash}, ${boundRisk === undefined ? '3'.repeat(64) : document.bindings.policyHash}, ${nativeInput.authorityGenerationHash}, ${protection === null ? null : sql.json(protection)})`
     }
     if (options.settleEntry)
@@ -397,10 +416,16 @@ export type NativeJevPostgres = {
   readonly makeAdditionalRuntime: () => ReturnType<typeof makeRuntime>
 }
 
+export const migrationsThrough = (last: number) =>
+  PgMigrator.run({
+    loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id <= last))),
+    table: 'schema_migrations',
+  })
+
 export const describeNativeJevPostgres = (
   defineTests: (postgres: NativeJevPostgres) => void,
   paper = false,
-  throughMigration?: number,
+  historical?: { readonly throughMigration: number; readonly protocol: JevProtocol },
 ) => {
   describePostgres('PostgreSQL native Jev execution decisions', () => {
     let template: PostgresTestTemplate
@@ -413,12 +438,8 @@ export const describeNativeJevPostgres = (
           await schema.runPromise(
             Effect.gen(function* () {
               const sql = yield* PgClient.PgClient
-              if (throughMigration === undefined) yield* postgresMigrations
-              else
-                yield* PgMigrator.run({
-                  loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id <= throughMigration))),
-                  table: 'schema_migrations',
-                })
+              if (historical === undefined) yield* postgresMigrations
+              else yield* migrationsThrough(historical.throughMigration)
               yield* sql`INSERT INTO simulated_execution_clocks (account_id, source_manifest_hash, observed_at)
               VALUES (${replayAccountId}, ${'e'.repeat(64)}, ${fixture.draft.window.executionOpenAt})`
               const initial = new Date(
@@ -433,7 +454,11 @@ export const describeNativeJevPostgres = (
               if (paper) {
                 const generation = nativeInput.authorityGenerationHash
                 const at = fixture.observation.payload.observedAt
-                const strategy = retainedRuntime.provenance.strategy
+                const protocol = historical?.protocol ?? fixture.protocol
+                const strategy = strategyFor(protocol)
+                const protocolHash = Result.getOrThrow(makeStrategyProtocolHashResult(strategy))
+                const riskPolicy = Result.getOrThrow(makeExecutionRiskPolicy(replayAccountId, protocol.universe))
+                const riskPolicyHash = Result.getOrThrow(canonicalHashV1Result(riskPolicy))
                 yield* sql`INSERT INTO authority_generations (
                   generation_hash, schema_version, activation_schema_version, previous_generation_hash,
                   maximum, authority_version, activation_source_revision, activation_image_repository,
@@ -446,8 +471,8 @@ export const describeNativeJevPostgres = (
                   ${generation}, 'bayn.authority-generation-history.v1', 'bayn.paper-authority-generation.v3',
                   ${previous}, 'PAPER', 2, ${'3'.repeat(40)}, 'registry.example.test/lab/bayn',
                   ${'sha256:' + '4'.repeat(64)}, 'jev', ${strategy.behaviorHash}, ${strategy.parameterHash},
-                  ${strategy.parameterSchemaVersion}, ${fixture.draft.identity.strategyProtocolHash}, ${replayAccountId},
-                  'bayn.broker-identity.v2', ${'8'.repeat(64)}, 'alpaca', 'sandbox', ${'9'.repeat(64)},
+                  ${strategy.parameterSchemaVersion}, ${protocolHash}, ${replayAccountId},
+                  'bayn.broker-identity.v2', ${'8'.repeat(64)}, 'alpaca', 'sandbox', ${riskPolicyHash},
                   ${'9'.repeat(64)}, ${r.reconciliationId}, ${r.contentHash}, ${'a'.repeat(64)}, ${at}
                 )`
                 yield* sql`INSERT INTO authority_state(schema_version,generation_hash,maximum,effective,kill_state,reason,version,updated_at)

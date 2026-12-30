@@ -10,7 +10,7 @@ import {
   backtestBrokerEvidenceConfig,
   backtestComparisonInput,
   equityStopEvidenceIssues,
-  prepareBacktest,
+  prepareDecodedBacktest,
 } from '../intraday-replay/backtest'
 import { ReplayBrokerCheckpointSchema } from '../intraday-replay/broker-checkpoint'
 import {
@@ -166,6 +166,23 @@ const LatencyReportSchema = Schema.Union([
   PreparedAlphaLatencyReportSchema,
 ])
 
+const decodeFrozenControlReplayJson = Schema.decodeUnknownResult(
+  Schema.fromJsonString(FrozenControlReplaySchema),
+  strictParseOptions,
+)
+const decodeBacktestInputJson = Schema.decodeUnknownResult(
+  Schema.fromJsonString(BacktestInputSchema),
+  strictParseOptions,
+)
+const decodeReplaySessionCostsJson = Schema.decodeUnknownResult(
+  Schema.fromJsonString(ReplaySessionCostsSchema),
+  strictParseOptions,
+)
+const decodeRawRecordJson = Schema.decodeUnknownResult(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
+)
+const decodeLatencyReport = Schema.decodeUnknownResult(LatencyReportSchema)
+
 export const bindLatencyStressSources = (
   descriptors: typeof LatencyStressSourcesSchema.Type,
   registration: SystemRegistration,
@@ -186,32 +203,24 @@ export const bindLatencyStressSources = (
       })
     if (new Set(descriptors.map((d) => d.policy)).size !== descriptors.length)
       return yield* fail('Duplicate latency stress policy evidence')
+    const registrationHash = yield* canonicalHashV1Result(registration)
+    const cutHash = yield* canonicalHashV1Result(cut)
     const receipts = []
     for (const descriptor of descriptors) {
       if (descriptor.policy === JevResearchPolicy.Deployed) {
         const prepared = yield* prepareFrozenControlReplay(
-          yield* Schema.decodeUnknownResult(
-            Schema.fromJsonString(FrozenControlReplaySchema),
-            strictParseOptions,
-          )(yield* source(descriptor.inputFileHash)),
+          yield* decodeFrozenControlReplayJson(yield* source(descriptor.inputFileHash)),
           yield* source(descriptor.captureFileHash),
           descriptor.captureFileHash,
         )
         if (
-          (yield* canonicalHashV1Result(prepared.stress.registration)) !==
-            (yield* canonicalHashV1Result(registration)) ||
-          (yield* canonicalHashV1Result(prepared.input.latencyStress.sourceCut)) !==
-            (yield* canonicalHashV1Result(cut)) ||
+          (yield* canonicalHashV1Result(prepared.stress.registration)) !== registrationHash ||
+          (yield* canonicalHashV1Result(prepared.input.latencyStress.sourceCut)) !== cutHash ||
           !verifiedSources.has(prepared.input.backtest.source.dataSha256)
         )
           return yield* fail('Frozen control uses a different registration, calibration cut or arrival artifact')
-        const costs = yield* Schema.decodeUnknownResult(
-          Schema.fromJsonString(ReplaySessionCostsSchema),
-          strictParseOptions,
-        )(yield* source(descriptor.costsFileHash))
-        const raw = yield* Schema.decodeUnknownResult(
-          Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
-        )(yield* source(descriptor.reportFileHash))
+        const costs = yield* decodeReplaySessionCostsJson(yield* source(descriptor.costsFileHash))
+        const raw = yield* decodeRawRecordJson(yield* source(descriptor.reportFileHash))
         const { report, economics } = yield* reproduceFrozenControlReport(prepared, raw, costs, verifiedSources)
         const image = images.get(descriptor.reportFileHash)?.receipt ?? null
         const execution =
@@ -233,8 +242,8 @@ export const bindLatencyStressSources = (
             execution.reportHash !== report.reportHash ||
             execution.runId !== prepared.runId ||
             execution.arrivalsFileHash !== prepared.input.backtest.source.dataSha256 ||
-            execution.registrationHash !== (yield* canonicalHashV1Result(registration)) ||
-            execution.sourceCutHash !== (yield* canonicalHashV1Result(cut)) ||
+            execution.registrationHash !== registrationHash ||
+            execution.sourceCutHash !== cutHash ||
             (yield* canonicalHashV1Result(execution.image)) !== (yield* canonicalHashV1Result(image)) ||
             report.build.sourceAndStrategyVerification !== 'embedded')
         )
@@ -245,8 +254,8 @@ export const bindLatencyStressSources = (
           reportFileHash: descriptor.reportFileHash,
           reportHash: report.reportHash,
           costsFileHash: descriptor.costsFileHash,
-          registrationHash: yield* canonicalHashV1Result(registration),
-          sourceCutHash: yield* canonicalHashV1Result(cut),
+          registrationHash,
+          sourceCutHash: cutHash,
           image,
           executionReceiptHash: execution === null ? null : descriptor.executionReceiptHash,
           economics: image === null || execution === null ? null : economics,
@@ -254,33 +263,27 @@ export const bindLatencyStressSources = (
         receipts.push({ ...receipt, sourceHash: yield* canonicalHashV1Result(receipt) })
         continue
       }
-      const input = yield* Schema.decodeUnknownResult(
-        Schema.fromJsonString(BacktestInputSchema),
-        strictParseOptions,
-      )(yield* source(descriptor.inputFileHash))
+      const input = yield* decodeBacktestInputJson(yield* source(descriptor.inputFileHash))
       if (input.policy !== descriptor.policy) return yield* fail('Latency replay policy differs from its descriptor')
       const capture = yield* validateBacktestSourceReceipt(
         yield* source(descriptor.captureFileHash),
         descriptor.captureFileHash,
       )
-      const prepared = yield* prepareBacktest(input, capture)
+      const prepared = yield* prepareDecodedBacktest(input, capture)
       const stress = prepared.latencyStress
       if (
         input.latencyStress === null ||
         stress === null ||
         input.inference.mode !== 'retained-responses' ||
-        (yield* canonicalHashV1Result(input.latencyStress.registration)) !==
-          (yield* canonicalHashV1Result(registration)) ||
-        (yield* canonicalHashV1Result(input.latencyStress.sourceCut)) !== (yield* canonicalHashV1Result(cut))
+        (yield* canonicalHashV1Result(input.latencyStress.registration)) !== registrationHash ||
+        (yield* canonicalHashV1Result(input.latencyStress.sourceCut)) !== cutHash
       )
         return yield* fail('Latency replay uses a different registration or calibration cut')
-      const raw = yield* Schema.decodeUnknownResult(
-        Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
-      )(yield* source(descriptor.reportFileHash))
+      const raw = yield* decodeRawRecordJson(yield* source(descriptor.reportFileHash))
       const { reportHash, ...material } = raw
       if (reportHash !== (yield* canonicalHashV1Result(material)))
         return yield* fail('Latency report hash differs from its complete contents')
-      const report = yield* Schema.decodeUnknownResult(LatencyReportSchema)(raw)
+      const report = yield* decodeLatencyReport(raw)
       const expectedReportVersion =
         input.schemaVersion === 'bayn.backtest.v13'
           ? 'bayn.backtest-report.v11'
@@ -301,8 +304,8 @@ export const bindLatencyStressSources = (
           execution.reportHash !== report.reportHash ||
           execution.runId !== report.runId ||
           execution.arrivalsFileHash !== input.source.dataSha256 ||
-          execution.registrationHash !== (yield* canonicalHashV1Result(registration)) ||
-          execution.sourceCutHash !== (yield* canonicalHashV1Result(cut)) ||
+          execution.registrationHash !== registrationHash ||
+          execution.sourceCutHash !== cutHash ||
           (yield* canonicalHashV1Result(execution.image)) !== (yield* canonicalHashV1Result(image)))
       )
         return yield* fail('Retained execution receipt differs from the replay evidence or registered image')
@@ -316,10 +319,7 @@ export const bindLatencyStressSources = (
           image.executableSha256 !== report.executableSha256)
       )
         return yield* fail('Verified image membership differs from this replay or registered policy')
-      const costs = yield* Schema.decodeUnknownResult(
-        Schema.fromJsonString(ReplaySessionCostsSchema),
-        strictParseOptions,
-      )(yield* source(descriptor.costsFileHash))
+      const costs = yield* decodeReplaySessionCostsJson(yield* source(descriptor.costsFileHash))
       const same = (left: unknown, right: unknown) =>
         Result.gen(function* () {
           return (yield* canonicalHashV1Result(left)) === (yield* canonicalHashV1Result(right))
@@ -601,8 +601,8 @@ export const bindLatencyStressSources = (
         reportFileHash: descriptor.reportFileHash,
         reportHash: report.reportHash,
         costsFileHash: descriptor.costsFileHash,
-        registrationHash: yield* canonicalHashV1Result(registration),
-        sourceCutHash: yield* canonicalHashV1Result(cut),
+        registrationHash,
+        sourceCutHash: cutHash,
         image,
         executionReceiptHash: execution === null ? null : descriptor.executionReceiptHash,
         economics: image === null || execution === null ? null : reproducedEconomics,

@@ -142,4 +142,5 @@ export type AnypiStatus = {
   promptChars: number
   telemetry?: AnypiTelemetrySnapshot
   error?: string
+  reconciliationReason?: string
 }

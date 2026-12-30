@@ -37,7 +37,8 @@ export type ContextMemoryHit = {
 
 export type ContextSource<T> =
   | { state: 'ready'; items: T[]; omitted: number }
-  | { state: 'unavailable' | 'stale' | 'degraded'; message: string; items: [] }
+  | { state: 'degraded'; message: string; items: T[]; omitted: number }
+  | { state: 'unavailable' | 'stale'; message: string; items: [] }
 
 export type RepoContextResponse = {
   ok: true
@@ -50,13 +51,21 @@ export type RepoContextResponse = {
   maxBytes: number
 }
 
+const isFittableSource = <T>(
+  source: ContextSource<T>,
+): source is Extract<ContextSource<T>, { state: 'ready' | 'degraded' }> =>
+  (source.state === 'ready' || source.state === 'degraded') && source.items.length > 0
+
 export const fitRepoContext = (
   result: RepoContextResponse,
   maxBytes: number,
   measure = (value: RepoContextResponse) => new TextEncoder().encode(JSON.stringify(value)).byteLength,
 ) => {
   while (measure(result) > maxBytes) {
-    const sources = [result.code, result.memory].filter((source) => source.state === 'ready' && source.items.length > 0)
+    const sources: Array<Extract<ContextSource<ContextCodeHit | ContextMemoryHit>, { state: 'ready' | 'degraded' }>> =
+      []
+    if (isFittableSource(result.code)) sources.push(result.code)
+    if (isFittableSource(result.memory)) sources.push(result.memory)
     sources.sort((left, right) => right.items.length - left.items.length)
     let source = sources.find((candidate) => candidate.items.length > 1)
     if (!source) {
@@ -78,7 +87,7 @@ export const fitRepoContext = (
       }
       source = sources[0]
     }
-    if (!source || source.state !== 'ready') throw new Error('Context metadata exceeds the output budget.')
+    if (!source) throw new Error('Context metadata exceeds the output budget.')
     source.items.pop()
     source.omitted++
   }
@@ -122,7 +131,16 @@ export const parseRepoContextInput = (payload: Record<string, unknown>) => {
   return { ok: true as const, value }
 }
 
-export const retrieveRepoContextFromAgentsService = (input: RepoContextInput, env: EnvSource = process.env) =>
+export const retrieveRepoContextFromAgentsService = (
+  input: RepoContextInput,
+  env: EnvSource = process.env,
+  options?: { signal?: AbortSignal },
+) =>
   runAgentsJsonPromise(
-    postAgentsJsonEffect<RepoContextResponse>('/v1/context', input, { env, signal: AbortSignal.timeout(35_000) }),
+    postAgentsJsonEffect<RepoContextResponse>('/v1/context', input, {
+      env,
+      signal: options?.signal
+        ? AbortSignal.any([options.signal, AbortSignal.timeout(35_000)])
+        : AbortSignal.timeout(35_000),
+    }),
   )

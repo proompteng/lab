@@ -23,6 +23,13 @@ metadata:
 apiVersion: kargo.akuity.io/v1alpha1
 kind: Project
 metadata:
+  name: aranzal-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Project
+metadata:
   name: arc-release
   labels:
     delivery.proompteng.ai/managed-by: kargo

@@ -1,5 +1,6 @@
 import { Argument, Command, Flag } from 'effect/cli'
 import * as Effect from 'effect/Effect'
+import { parseAgyOrchestratorStatus } from '../../../src/agy-model'
 import { resolveRunHeadBranch } from '../../../src/server/agents-controller/run-utils'
 import { asRecord, asString } from '../../../src/server/primitives'
 import type { ContainerState } from '../kube/resources'
@@ -296,6 +297,7 @@ export const parseRunLogs = (logs: string, status?: unknown, knownToken?: string
       : asString(telemetry?.state) === 'finished'
         ? asString(telemetry?.heartbeatAt)
         : null
+  const orchestrator = parseAgyOrchestratorStatus(terminal?.orchestrator) ?? null
   return {
     events,
     startedAt:
@@ -307,6 +309,7 @@ export const parseRunLogs = (logs: string, status?: unknown, knownToken?: string
     durationMs: durationMsFromRecord(terminal) ?? agyDurationMs,
     model: asString(terminal?.model) ?? asString(finalTelemetry?.model) ?? asString(telemetry?.model) ?? agyModel,
     effort: asString(terminal?.effort) ?? asString(finalTelemetry?.effort) ?? asString(telemetry?.effort) ?? agyEffort,
+    orchestrator,
     usage: readUsage(finalTelemetry?.usage) ?? readUsage(terminal?.usage) ?? usage,
     prUrls: [...prUrls.values()],
     assistantMessage: message ? redactRunText(message, knownToken).trim() || null : null,
@@ -345,6 +348,21 @@ const summarize = (
     Number.isFinite(startedAt) && Number.isFinite(end) && end >= startedAt ? end - startedAt : parsed.durationMs
   const safe = (value: string | null | undefined) =>
     value ? redactRunText(value, knownToken).replace(/\s+/g, ' ').trim() || null : null
+  const orchestrator = parsed.orchestrator
+    ? {
+        ...(safe(parsed.orchestrator.planner) ? { planner: safe(parsed.orchestrator.planner)! } : {}),
+        ...(safe(parsed.orchestrator.executor) ? { executor: safe(parsed.orchestrator.executor)! } : {}),
+        ...(safe(parsed.orchestrator.observedPlanner)
+          ? { observedPlanner: safe(parsed.orchestrator.observedPlanner)! }
+          : {}),
+        ...(safe(parsed.orchestrator.observedExecutor)
+          ? { observedExecutor: safe(parsed.orchestrator.observedExecutor)! }
+          : {}),
+        ...(parsed.orchestrator.handoffObserved !== undefined
+          ? { handoffObserved: parsed.orchestrator.handoffObserved }
+          : {}),
+      }
+    : null
   return {
     name: safe(name),
     agent: safe(agent),
@@ -354,6 +372,7 @@ const summarize = (
     durationMs,
     model: safe(parsed.model),
     effort: safe(parsed.effort),
+    orchestrator,
     usage: parsed.usage,
     prUrls: parsed.prUrls,
     base: safe(asString(run.status?.vcs?.baseBranch) ?? run.spec?.parameters?.base),
@@ -427,6 +446,24 @@ export const makeRunSummaryCommand = () =>
             `Node:     ${summary.node ?? '-'}`,
             `Duration: ${summary.durationMs === null ? '-' : `${(summary.durationMs / 1000).toFixed(1)}s`}`,
             `Model:    ${summary.model ?? '-'}${summary.effort ? ` (effort: ${summary.effort})` : ''}`,
+            ...(summary.orchestrator
+              ? [
+                  `Planner:  ${summary.orchestrator.observedPlanner ?? summary.orchestrator.planner ?? '-'}${
+                    summary.orchestrator.observedPlanner && summary.orchestrator.planner
+                      ? ` (configured: ${summary.orchestrator.planner})`
+                      : ''
+                  }`,
+                  ...(summary.orchestrator.observedExecutor || summary.orchestrator.executor
+                    ? [
+                        `Executor: ${summary.orchestrator.observedExecutor ?? summary.orchestrator.executor}${
+                          summary.orchestrator.observedExecutor && summary.orchestrator.executor
+                            ? ` (configured: ${summary.orchestrator.executor})`
+                            : ''
+                        }${summary.orchestrator.handoffObserved === true ? ' (handoff observed)' : ''}`,
+                      ]
+                    : []),
+                ]
+              : []),
             `Tokens:   ${counts ? `input ${counts.input ?? '-'}, cached ${counts.cached ?? '-'}, output ${counts.output ?? '-'}, reasoning ${counts.reasoning ?? '-'}` : '-'}`,
             `Base:     ${summary.base ?? '-'}`,
             `Head:     ${summary.head ?? '-'}`,

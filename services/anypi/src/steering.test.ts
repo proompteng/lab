@@ -644,4 +644,123 @@ describe('Anypi live steering', () => {
       runValidationCommands(['echo should-not-run'], null, tmpdir(), async () => {}, alreadyAborted.signal),
     ).rejects.toThrow('aborted before validation')
   })
+
+  test('routes durable steering acks through agent-run-tools with lost-response recovery and fence headers', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'anypi-durable-tools-'))
+    const tokenPath = join(tempDir, 'token')
+    const token = 'anypi-durable-jwt-0001'
+    await writeFile(tokenPath, `${token}\n`, 'utf8')
+
+    const directiveId = '11111111-2222-4333-8444-555555555555'
+    const directive: SteeringDirective = {
+      id: directiveId,
+      seq: 1,
+      mode: 'steer',
+      message: 'Keep tests passing',
+      sender: 'supervisor',
+      createdAt: '2026-12-14T00:00:00.000Z',
+      status: 'queued',
+    }
+
+    const calls: Array<{ pathname: string; method: string; headers: Headers; body: Record<string, unknown> | null }> =
+      []
+    let ackExecutions = 0
+    let sideEffects = 0
+
+    try {
+      const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const parsed = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+        const headers = new Headers(init?.headers)
+        const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : null
+        calls.push({ pathname: parsed.pathname, method: init?.method ?? 'GET', headers, body })
+
+        if (parsed.pathname === '/internal/agent-run-tools/operations/execute') {
+          ackExecutions += 1
+          const opId = String(body?.operationId ?? '')
+          if (opId === `steering-ack:${directiveId}:delivered`) {
+            if (ackExecutions === 1) {
+              sideEffects += 1
+              throw new TypeError('socket closed before HTTP response')
+            }
+            return Response.json({
+              outcome: 'succeeded',
+              replayed: true,
+              receipt: { operationId: opId, state: 'succeeded' },
+              resultRef: {
+                refId: 'opres_abcdef0123456789abcdef0123456789abcdef01',
+                sha256: 'b'.repeat(64),
+                bytes: 96,
+                contentType: 'application/json',
+                verifiedReadback: true,
+              },
+              result: { directive: { ...directive, status: 'delivered' } },
+            })
+          }
+          if (opId === `steering-ack:${directiveId}:applied`) {
+            return Response.json(
+              {
+                error: 'result_body_unavailable',
+                message: 'Stored operation result body is missing',
+              },
+              { status: 410 },
+            )
+          }
+          return Response.json({ error: 'stale_attempt', message: 'Attempt superseded' }, { status: 409 })
+        }
+
+        return Response.json({ ok: true, directives: [directive] })
+      })
+
+      const transport = createAnypiSteeringTransport(
+        {
+          AGENTS_STEERING_RUNNER_URL: 'http://agents-runner-steering.agents.svc.cluster.local:8091',
+          AGENTS_STEERING_TOKEN_PATH: tokenPath,
+          AGENT_RUN_NAME: 'anypi-durable-run',
+          AGENT_RUN_NAMESPACE: 'agents',
+          AGENT_RUN_UID: 'anypi-uid-durable',
+          AGENTS_DURABLE_WORKSPACE_UID: 'ws-uid-anypi',
+          AGENTS_DURABLE_ATTEMPT_GENERATION: '3',
+        },
+        { fetchImpl, retryDelayMs: 0 },
+      )!
+
+      const controller = new AbortController()
+      const listed = await transport.list(0, controller.signal)
+      expect(listed).toHaveLength(1)
+      expect(calls[0]?.headers.get('x-agent-run-uid')).toBe('anypi-uid-durable')
+      expect(calls[0]?.headers.get('x-agent-run-workspace-uid')).toBe('ws-uid-anypi')
+      expect(calls[0]?.headers.get('x-agent-run-attempt-generation')).toBe('3')
+
+      const delivered = await transport.ack(directiveId, { status: 'delivered' }, controller.signal)
+      expect(delivered.status).toBe('delivered')
+      expect(sideEffects).toBe(1)
+      expect(ackExecutions).toBe(2)
+      expect(calls[1]?.pathname).toBe('/internal/agent-run-tools/operations/execute')
+      expect(calls[2]?.pathname).toBe('/internal/agent-run-tools/operations/execute')
+      expect(calls[1]?.body).toEqual(calls[2]?.body)
+      expect(calls[1]?.body).toMatchObject({
+        operationId: `steering-ack:${directiveId}:delivered`,
+        logicalStepId: `steering-ack:${directiveId}`,
+        operation: 'steering.ack',
+        workspaceUid: 'ws-uid-anypi',
+        attemptGeneration: 3,
+      })
+
+      // Missing S3 result body (410) fails closed without retrying.
+      await expect(transport.ack(directiveId, { status: 'applied' }, controller.signal)).rejects.toMatchObject({
+        status: 410,
+        code: 'result_body_unavailable',
+      })
+      expect(ackExecutions).toBe(3)
+
+      // Stale attempt (409) fails closed without retrying.
+      await expect(transport.ack(directiveId, { status: 'rejected' }, controller.signal)).rejects.toMatchObject({
+        status: 409,
+        code: 'stale_attempt',
+      })
+      expect(ackExecutions).toBe(4)
+    } finally {
+      await rm(tempDir, { recursive: true, force: true })
+    }
+  })
 })

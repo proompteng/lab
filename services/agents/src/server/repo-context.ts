@@ -19,13 +19,18 @@ const unavailable = <T>(error: unknown): ContextSource<T> => ({
   items: [],
 })
 
+const MEMORY_RETRIEVAL_DEADLINE_MS = 15_000
+
 const loadMemory = async (
   input: ResolvedRepoContextInput,
   store: Pick<MemoriesStore, 'retrieve'>,
   signal?: AbortSignal,
 ) => {
   const deadline = new AbortController()
-  const timeout = setTimeout(() => deadline.abort(new Error('Memory retrieval exceeded its 15000ms deadline.')), 15_000)
+  const timeout = setTimeout(
+    () => deadline.abort(new Error(`Memory retrieval exceeded its ${MEMORY_RETRIEVAL_DEADLINE_MS}ms deadline.`)),
+    MEMORY_RETRIEVAL_DEADLINE_MS,
+  )
   const scopedSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal
   let onAbort: (() => void) | undefined
   try {
@@ -37,6 +42,7 @@ const loadMemory = async (
         .retrieve(
           { query: input.query, repository: input.repository, tags: input.tags, limit: input.limit },
           scopedSignal,
+          { readOnly: false, deadlineMs: MEMORY_RETRIEVAL_DEADLINE_MS },
         )
         .then(resolve, reject)
     })
@@ -65,7 +71,9 @@ const loadCode = async (input: ResolvedRepoContextInput, fetcher: AgentsFetch, s
   const indexedCommit = typeof health?.indexedCommit === 'string' ? health.indexedCommit : null
   const failure = (state: 'unavailable' | 'stale' | 'degraded', reason: string) => ({
     indexedCommit,
-    source: { state, message: clampUtf8(reason, 128).value, items: [] } satisfies ContextSource<ContextCodeHit>,
+    source: (state === 'degraded'
+      ? { state, message: clampUtf8(reason, 128).value, items: [], omitted: 0 }
+      : { state, message: clampUtf8(reason, 128).value, items: [] }) satisfies ContextSource<ContextCodeHit>,
   })
   if (!response.ok || body?.ok !== true || health?.status !== 'ok') {
     return failure(
@@ -125,35 +133,49 @@ export const retrieveRepoContext = async (
   store: Pick<MemoriesStore, 'retrieve'>,
   options: { fetch?: AgentsFetch; signal?: AbortSignal } = {},
 ): Promise<RepoContextResponse> => {
+  options.signal?.throwIfAborted()
   const [codeResult, memoryResult] = await Promise.allSettled([
     loadCode(input, options.fetch ?? fetch, options.signal),
     loadMemory(input, store, options.signal),
   ])
+  options.signal?.throwIfAborted()
   const code =
     codeResult.status === 'fulfilled' ? codeResult.value.source : unavailable<ContextCodeHit>(codeResult.reason)
   let memory: ContextSource<ContextMemoryHit>
   if (memoryResult.status === 'rejected') {
     memory = unavailable(memoryResult.reason)
   } else {
-    memory = {
-      state: 'ready',
-      omitted: 0,
-      items: memoryResult.value.map((note) => {
-        const preview = clampUtf8(note.content, 1_000)
-        const commit = note.metadata.commit
-        const model = note.metadata.noteModel
-        return {
-          id: note.id,
-          namespace: note.namespace,
-          summary: clampUtf8(note.summary ?? '', 320).value,
-          excerpt: preview.value,
-          truncated: preview.truncated,
-          createdAt: note.createdAt,
-          commit: typeof commit === 'string' && /^[0-9a-f]{40}$/i.test(commit) ? commit : null,
-          model: typeof model === 'string' ? clampUtf8(model, 128).value : null,
-        }
-      }),
-    }
+    const items = memoryResult.value.memories.map((note) => {
+      const preview = clampUtf8(note.content, 1_000)
+      const commit = note.metadata.commit
+      const model = note.metadata.noteModel
+      return {
+        id: note.id,
+        namespace: note.namespace,
+        summary: clampUtf8(note.summary ?? '', 320).value,
+        excerpt: preview.value,
+        truncated: preview.truncated,
+        createdAt: note.createdAt,
+        commit: typeof commit === 'string' && /^[0-9a-f]{40}$/i.test(commit) ? commit : null,
+        model: typeof model === 'string' ? clampUtf8(model, 128).value : null,
+      }
+    })
+    memory =
+      memoryResult.value.status.state === 'degraded'
+        ? {
+            state: 'degraded',
+            message: clampUtf8(
+              memoryResult.value.status.message ?? 'Hindsight recall degraded; returning canonical memory notes only.',
+              128,
+            ).value,
+            omitted: 0,
+            items,
+          }
+        : {
+            state: 'ready',
+            omitted: 0,
+            items,
+          }
   }
   const indexedCommit = codeResult.status === 'fulfilled' ? codeResult.value.indexedCommit : null
   const result: RepoContextResponse = {

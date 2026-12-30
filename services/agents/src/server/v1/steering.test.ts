@@ -3,7 +3,12 @@ import { describe, expect, it, vi } from 'vitest'
 import { STEERING_AUDIENCE } from '../../steering/schema'
 import type { TokenReviewIdentity } from '../../linear-mcp/identity'
 import { STEERING_RUN_RESOURCE } from '../../steering/store'
-import { createSteeringHandlers, handleRunnerSteering, RUNNER_STEERING_MAX_BODY_BYTES } from './steering'
+import {
+  createRunnerListenerHandler,
+  createSteeringHandlers,
+  handleRunnerSteering,
+  RUNNER_STEERING_MAX_BODY_BYTES,
+} from './steering'
 
 const RUN_VERSION = 'agents.proompteng.ai/v1alpha1'
 const metadata = (kind: string, apiVersion: string, name: string) => ({ kind, apiVersion, name, uid: name + '-uid' })
@@ -226,5 +231,44 @@ describe('AgentRun steering HTTP auth', () => {
         )
       ).status,
     ).toBe(413)
+  })
+
+  it('routes /internal/agent-run-tools/operations* on the runner listener without imposing the 4 KiB steering cap', async () => {
+    const toolsSpy = vi.fn(async (req: Request) =>
+      Response.json({ ok: true, path: new URL(req.url).pathname, len: (await req.text()).length }),
+    )
+    const listener = createRunnerListenerHandler({
+      steering: () => ({
+        get: async () => new Response('steering', { status: 200 }),
+        ack: async () => new Response('ack', { status: 200 }),
+      }),
+      artifacts: () => ({
+        upload: async () => new Response('artifact', { status: 200 }),
+      }),
+      tools: () => toolsSpy,
+    })
+
+    const largeBody = JSON.stringify({ payload: 'a'.repeat(RUNNER_STEERING_MAX_BODY_BYTES + 2_048) })
+    const res = await listener(
+      new Request('http://agents.local/internal/agent-run-tools/operations/execute', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'content-length': String(Buffer.byteLength(largeBody)),
+        },
+        body: largeBody,
+      }),
+    )
+    expect(res.status).toBe(200)
+    expect(toolsSpy).toHaveBeenCalledTimes(1)
+    expect(await res.json()).toEqual({
+      ok: true,
+      path: '/internal/agent-run-tools/operations/execute',
+      len: largeBody.length,
+    })
+
+    const opsRes = await listener(new Request('http://agents.local/internal/agent-run-tools/operations'))
+    expect(opsRes.status).toBe(200)
+    expect(toolsSpy).toHaveBeenCalledTimes(2)
   })
 })

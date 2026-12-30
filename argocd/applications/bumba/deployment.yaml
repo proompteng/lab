@@ -37,15 +37,46 @@ spec:
           args:
             - |
               set -eu
-              if [ ! -d /workspace/lab/.git ]; then
-                rm -rf /workspace/lab
-                git clone --depth 1 https://github.com/proompteng/lab.git /workspace/lab
+              repo=/workspace/lab
+              tmp_repo=/workspace/lab.tmp
+              reclone=0
+              if [ ! -d "$repo/.git" ]; then
+                reclone=1
               else
-                git -C /workspace/lab remote set-url origin https://github.com/proompteng/lab.git
-                git -C /workspace/lab fetch --depth 1 origin main
-                git -C /workspace/lab reset --hard FETCH_HEAD
+                promisor=$(git -C "$repo" config --get remote.origin.promisor 2>/dev/null || true)
+                partial_filter=$(git -C "$repo" config --get remote.origin.partialclonefilter 2>/dev/null || true)
+                if [ "$promisor" = "true" ] || [ -n "$partial_filter" ]; then
+                  echo "bootstrap-workspace: resetting partial-clone checkout (promisor=${promisor:-none} filter=${partial_filter:-none})"
+                  reclone=1
+                else
+                  pack_count=0
+                  if [ -d "$repo/.git/objects/pack" ]; then
+                    pack_count=$(find "$repo/.git/objects/pack" -maxdepth 1 -name '*.pack' | wc -l | tr -d ' ')
+                  fi
+                  shallow_count=0
+                  if [ -f "$repo/.git/shallow" ]; then
+                    shallow_count=$(wc -l < "$repo/.git/shallow" | tr -d ' ')
+                  fi
+                  if [ "$pack_count" -gt 32 ] || [ "$shallow_count" -gt 64 ]; then
+                    echo "bootstrap-workspace: resetting fragmented checkout (packs=${pack_count} shallow=${shallow_count})"
+                    reclone=1
+                  fi
+                fi
               fi
-              mkdir -p /workspace/lab/.worktrees /workspace/.bun-install-cache
+              if [ "$reclone" -eq 0 ]; then
+                if ! git -C "$repo" remote set-url origin https://github.com/proompteng/lab.git \
+                  || ! git -C "$repo" fetch --no-tags --depth 1 origin +refs/heads/main:refs/remotes/origin/main \
+                  || ! git -C "$repo" reset --hard FETCH_HEAD; then
+                  echo "bootstrap-workspace: incremental fetch failed, recloning workspace"
+                  reclone=1
+                fi
+              fi
+              if [ "$reclone" -eq 1 ]; then
+                rm -rf "$repo" "$tmp_repo"
+                git clone --depth 1 --single-branch --branch main https://github.com/proompteng/lab.git "$tmp_repo"
+                mv "$tmp_repo" "$repo"
+              fi
+              mkdir -p "$repo/.worktrees" /workspace/.bun-install-cache
           volumeMounts:
             - name: workspace
               mountPath: /workspace
@@ -135,8 +166,9 @@ spec:
               value: /workspace/.bun-install-cache
             - name: BUMBA_HEALTH_PORT
               value: "3001"
+            # Drain covered events in bounded pages; the dispatch cap still limits new work.
             - name: BUMBA_GITHUB_EVENT_BATCH_SIZE
-              value: "20"
+              value: "200"
             - name: BUMBA_GITHUB_EVENT_MAX_DISPATCH_EVENTS_PER_TICK
               value: "2"
             - name: BUMBA_GITHUB_EVENT_POLL_INTERVAL_MS
@@ -199,7 +231,7 @@ spec:
             - name: OPENAI_EMBEDDING_API_BASE_URL
               value: http://saigak.saigak.svc.cluster.local:11434/v1
             - name: OPENAI_EMBEDDING_BATCH_SIZE
-              value: "32"
+              value: "1"
             - name: OPENAI_EMBEDDING_KEEP_ALIVE
               value: 30m
             - name: OPENAI_EMBEDDING_TRUNCATE

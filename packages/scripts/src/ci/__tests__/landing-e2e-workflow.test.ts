@@ -75,6 +75,8 @@ describe('landing browser validation workflow', () => {
           LANDING_RESULT: landing,
           LANDING_EXPECTED: landingExpected,
           AGENTS_RESULT: 'skipped',
+          ARANZAL_RESULT: 'skipped',
+          TORGHUT_RESULT: 'skipped',
           BAYN_RESULT: 'skipped',
           DELEGATED: '[]',
         },

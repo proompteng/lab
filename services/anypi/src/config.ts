@@ -26,6 +26,7 @@ export type AnypiConfig = {
   durableWorkspace?: string
   autoOntologyTokenPath?: string
   memoryMcp?: { tokenPath: string; url: string }
+  deploymentMcp?: { tokenPath: string; url: string }
   workspace: string
   worktree: string
   agentDir: string
@@ -129,11 +130,15 @@ export const resolveConfig = (env: NodeJS.ProcessEnv = process.env): AnypiConfig
   const runSpecPath = readEnv(env, 'AGENT_RUN_SPEC', resolve(workspace, 'run.json'))
   const memoryUrl = env.AGENTS_MEMORY_MCP_URL?.trim()
   const memoryTokenPath = env.AGENTS_MEMORY_MCP_TOKEN_PATH?.trim()
+  const deploymentUrl = env.AGENTS_DEPLOYMENT_MCP_URL?.trim()
+  const deploymentTokenPath = env.AGENTS_DEPLOYMENT_MCP_TOKEN_PATH?.trim()
   const runnerSpecPath = readEnv(env, 'AGENT_RUNNER_SPEC_PATH', resolve(workspace, 'agent-runner.json'))
   return {
     ...(swarmBridge ? { swarmBridge } : {}),
     ...(durableWorkspace ? { durableWorkspace } : {}),
     ...(memoryUrl && memoryTokenPath && { memoryMcp: { url: memoryUrl, tokenPath: memoryTokenPath } }),
+    ...(deploymentUrl &&
+      deploymentTokenPath && { deploymentMcp: { url: deploymentUrl, tokenPath: deploymentTokenPath } }),
     autoOntologyTokenPath: env.AGENTS_MCP_IDENTITY_TOKEN_PATH?.trim() || undefined,
     workspace,
     worktree,

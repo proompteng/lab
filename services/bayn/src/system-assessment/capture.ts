@@ -58,6 +58,7 @@ import { incumbentTigerBeetle, openIncumbentPostgres } from './incumbent-store'
 import { requirePairedIncumbentWitness } from './paired-witness'
 import { forwardPerformanceSnapshot } from '../forward-performance/postgres/snapshot'
 import { derivePreparedAlphaBaselineSources } from './alpha-baseline-witness'
+import { compareCodePoint } from '../compare'
 
 const readSnapshotTime = (sql: PgClient.PgClient) =>
   Effect.gen(function* () {
@@ -248,7 +249,7 @@ export const captureSystemSourceCut = (config: ForwardPerformanceConfig, registr
                 }
               }),
           )
-          const observations = [...cashObservations, ...scheduled].sort((a, b) => a.at.localeCompare(b.at))
+          const observations = [...cashObservations, ...scheduled].sort((a, b) => compareCodePoint(a.at, b.at))
           const holdingsByTime = new Map(observations.map((mark) => [mark.at, inventory.at(mark.at)]))
           const quoteRequests = [...holdingsByTime].flatMap(([at, holdings]) =>
             holdings === null || holdings.length === 0

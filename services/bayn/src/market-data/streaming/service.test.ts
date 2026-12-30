@@ -5,7 +5,7 @@ import { Effect, Exit, Layer, Result } from 'effect'
 import { Reactivity } from 'effect/reactivity'
 
 import { streamingFixture } from '../../testing/streaming-market-fixture'
-import { IntradayMarketData } from '../intraday/model'
+import { IntradayMarketData, IntradaySnapshotPurpose } from '../intraday/model'
 import { persistIntradayRecordRows } from '../intraday/verification'
 import { KafkaMarketFailure, KafkaMarketProjection } from './kafka'
 import * as replay from './replay'
@@ -93,12 +93,16 @@ test('reuses an exact captured cut without reconstructing it again and still rej
             const rows = Result.getOrThrow(persistIntradayRecordRows(captured))
             const restored = Result.getOrThrow(replay.reproduceStreamingSnapshot(captured.manifest, rows))
             reproduce.mockClear()
+            const direct = yield* market.verifyReference(captured)
+            expect(direct.manifest).toEqual(captured.manifest)
+            expect(direct.manifest.streaming.positions[0]).not.toBe(captured.manifest.streaming.positions[0])
             const reference = yield* market.verifyReference(restored)
             expect(reference.manifest).toEqual(captured.manifest)
             expect(reproduce).not.toHaveBeenCalled()
 
             const returnedPosition = reference.manifest.streaming.positions[0]
             if (returnedPosition === undefined) throw new Error('Missing fixture source position')
+            expect(returnedPosition).not.toBe(direct.manifest.streaming.positions[0])
             Object.assign(returnedPosition, { offset: '999999999' })
             const repeated = yield* market.verifyReference(restored)
             expect(repeated.manifest).toEqual(captured.manifest)
@@ -130,4 +134,40 @@ test('reuses an exact captured cut without reconstructing it again and still rej
   } finally {
     reproduce.mockRestore()
   }
+})
+
+test('inspectPricingQuote falls back to LoadSnapshot when Kafka projection inspection fails', async () => {
+  const fixture = streamingFixture()
+  const query = { ...fixture.query, symbols: ['AAPL'], purpose: IntradaySnapshotPurpose.Liquidation }
+  const live = StreamingIntradayMarketDataLive.pipe(
+    Layer.provide(
+      Layer.effect(
+        PgClient.PgClient,
+        makePostgresFixture({
+          acquirer: Effect.die('Quote inspection must not query PostgreSQL'),
+          compiler: PgClient.makeCompiler(undefined, false),
+          spanAttributes: [],
+        }),
+      ),
+    ),
+    Layer.provide(
+      Layer.succeed(KafkaMarketProjection, {
+        startWakeups: () => Effect.void,
+        check: Effect.void,
+        read: () => Effect.die('Quote inspection must not transfer the projection'),
+        hasEntryFeature: () => Effect.die('Quote inspection must not check entry features'),
+        inspectPricingQuote: () =>
+          Effect.fail(new KafkaMarketFailure({ operation: 'read', message: 'Worker disconnected' })),
+        status: Effect.succeed({ epoch: 'fixture-epoch', ready: false, sequence: 0, bootstrapDeadlineAtMs: null }),
+      }),
+    ),
+  )
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const market = yield* IntradayMarketData
+        expect(yield* market.inspectPricingQuote!(query, 60_000)).toEqual({ _tag: 'LoadSnapshot' })
+      }).pipe(Effect.provide(live), Effect.provide(Reactivity.layer)),
+    ),
+  )
 })

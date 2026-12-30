@@ -8,6 +8,7 @@ import { OrderSide, type Fill } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
 import { AccountCode } from '../ledger-plan'
 import { makeAccountingHistoryVerifier } from '../reconciliation/algebra'
+import { checkProperty } from '../testing/property-test-support'
 
 const fill = (side: OrderSide, quantity: bigint, price: bigint, fee = 0n, symbol = 'AAPL'): Fill => ({
   schemaVersion: 'bayn.fill.v2',
@@ -96,7 +97,8 @@ test('rehashed short evidence cannot turn sale proceeds into fabricated realized
 })
 
 test('property: arbitrary partial short covers conserve basis, cash and exact terminal inventory', () => {
-  fc.assert(
+  checkProperty(
+    'equity-short-partial-cover-conservation',
     fc.property(
       fc.integer({ min: 2, max: 1000 }),
       fc.integer({ min: 1, max: 1000000 }),
@@ -118,6 +120,6 @@ test('property: arbitrary partial short covers conserve basis, cash and exact te
         ).toBe(q * (e - c))
       },
     ),
-    { numRuns: 200 },
+    200,
   )
 })

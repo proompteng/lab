@@ -22,15 +22,15 @@ import {
 } from './execution/contracts'
 import type { AccountingTransaction } from './accounting/schema'
 import { prepareAccounting, AccountingInventorySide } from './accounting/domain'
-import { comparePositions } from './simulation-reconciliation/broker-account-comparison'
+import { comparePositions } from './reconciliation/broker-account-comparison'
 import { positionCostAnchor } from './reconciliation/position-cost-reporting'
-import { compareReconciliation } from './simulation-reconciliation/broker-compare'
+import { compareReconciliation } from './reconciliation/broker-compare'
 import {
   reconciledStateHash,
   renderReconciliationDecisionError,
   type ReconciliationDecisionError,
   type ReconciliationSnapshot,
-} from './simulation-reconciliation/broker-model'
+} from './reconciliation/broker-model'
 
 const successOf = <A>(result: Result.Result<A, ReconciliationDecisionError>): A => Result.getOrThrow(result)
 const failureOf = <A>(result: Result.Result<A, ReconciliationDecisionError>): ReconciliationDecisionError => {

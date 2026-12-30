@@ -427,7 +427,7 @@ export function AccessPanel({ workspaceUid, active = true }: { workspaceUid: str
           <div role="status" className="space-y-1 text-xs text-zinc-400">
             <p className="text-zinc-200">Access updated.</p>
             <details>
-              <summary className="cursor-pointer">View receipt</summary>
+              <summary className="cursor-default">View receipt</summary>
               <p className="mt-1 break-all">{receipt}</p>
             </details>
           </div>
@@ -493,7 +493,7 @@ export function AccessPanel({ workspaceUid, active = true }: { workspaceUid: str
                       )}
                       {entries.some((entry) => entry.scope || entry.grantId || entry.expiresAtUnixMs > BigInt(0)) ? (
                         <details className="text-xs text-zinc-400">
-                          <summary className="cursor-pointer">Access details</summary>
+                          <summary className="cursor-default">Access details</summary>
                           <div className="mt-2 space-y-2">
                             {entries.map((entry) => (
                               <div key={entry.role + entry.grantId}>
@@ -575,7 +575,7 @@ export function AccessPanel({ workspaceUid, active = true }: { workspaceUid: str
             ) : null}
             {!editing ? (
               <details className="rounded-lg border border-zinc-700/70">
-                <summary className="cursor-pointer p-3 text-xs font-medium">Advanced access & recovery</summary>
+                <summary className="cursor-default p-3 text-xs font-medium">Advanced access & recovery</summary>
                 <div className="space-y-2 border-t border-zinc-700/60 p-3">
                   <p className="text-xs leading-5 text-zinc-400">
                     Time-limited diagnostic access and ownership transfer.
@@ -604,7 +604,7 @@ export function AccessPanel({ workspaceUid, active = true }: { workspaceUid: str
               </details>
             ) : null}
             <details className="text-[11px] text-zinc-400">
-              <summary className="cursor-pointer">Policy details</summary>
+              <summary className="cursor-default">Policy details</summary>
               <p className="pt-1">Policy version {roster.version.toString()}</p>
             </details>
             {editing ? (

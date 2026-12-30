@@ -5,7 +5,7 @@ metadata:
   annotations:
     argocd.argoproj.io/sync-wave: "-6"
 spec:
-  version: v1.57.1
+  version: v1.58.0
   credentials:
     datastoreURI:
       secretName: ofz-db-app
@@ -16,7 +16,7 @@ spec:
     migrationSecrets:
       skip: true
   config:
-    image: ghcr.io/authzed/spicedb:v1.57.1@sha256:9ea6df2d3cca23ed63aa7205639cf6babaaf1dc9a264ffb1f50c6455658fd6ba
+    image: ghcr.io/authzed/spicedb:v1.58.0@sha256:feab2085c5ec158c80affc97e150f0a02342bf1a06a6acb7e50bd7bfb9e0d705
     datastoreEngine: postgres
     datastoreTLSSecretName: ofz-db-ca
     replicas: 3

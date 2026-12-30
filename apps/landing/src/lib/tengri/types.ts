@@ -1,7 +1,6 @@
 import type { TengriCodexOptions } from './codex-models'
-import type { TengriPowerSettings } from './schemas'
 
-export type AgentPhase = 'booting' | 'failed' | 'pending' | 'ready' | 'sleeping' | 'terminating' | 'unknown'
+export type AgentPhase = 'booting' | 'failed' | 'pending' | 'ready' | 'stopped' | 'terminating' | 'unknown'
 export type AgentArchitecture = 'amd64' | 'arm64' | 'unknown'
 export type TengriErrorCode =
   | 'conversation_not_found'
@@ -11,6 +10,7 @@ export type TengriErrorCode =
   | 'file_conflict'
   | 'capacity_full'
   | 'lifecycle_superseded'
+  | 'workspace_deletion_pending'
   | 'model_catalog_invalid'
   | 'runtime_upgrade_required'
   | 'connection_access_denied'
@@ -36,13 +36,11 @@ export type TengriAgent = {
   cpuMillis: number
   memoryMib: number
   workspaceGib: number
-  power: TengriPowerSettings
   nodeName: string
   message: string
   createdAt: string
   readyAt: string
   lastActivityAt: string
-  idleDeadline: string
   conditions: TengriCondition[]
 }
 
@@ -123,6 +121,7 @@ export type TengriCodexThread = {
   rawJson: string
   eventSequence: number
   itemEventSequences?: Record<string, number>
+  olderCursor?: string
 }
 
 export type TengriCodexTurn = {
@@ -172,9 +171,19 @@ export type AppPublication = Omit<PreparedApp, 'files'> & {
   publishedAt: string
 }
 
+export type SavedApp = {
+  build: PreparedApp
+  registrationId: string
+  port: number
+  path: string
+  snapshot: string
+  modifiedAt: string
+}
+
 export type AppPublications = {
   prepared: PreparedApp | null
   published: AppPublication[]
+  saved?: { entries: SavedApp[]; nextCursor: string; unavailableCount: number }
 }
 
 export type TengriPreviewSession = {
@@ -187,9 +196,8 @@ export type TengriPreviewSession = {
 export type TengriAction =
   | { action: 'create-agent'; displayName: string }
   | { action: 'delete-agent'; agentId: string; workspaceUid: string }
-  | { action: 'sleep-agent'; agentId: string; workspaceUid: string }
-  | { action: 'resume-agent'; agentId: string; workspaceUid: string }
-  | { action: 'update-power-settings'; agentId: string; power: TengriPowerSettings }
+  | { action: 'start-agent'; agentId: string; workspaceUid: string }
+  | { action: 'workspace-versions'; agentId: string; workspaceUid: string }
   | { action: 'stat-file'; agentId: string; path: string }
   | { action: 'list-files'; agentId: string; path: string }
   | { action: 'read-file'; agentId: string; path: string }
@@ -212,7 +220,7 @@ export type TengriAction =
   | { action: 'list-threads'; agentId: string; archived: boolean; cursor?: string }
   | { action: 'set-thread-archived'; agentId: string; threadId: string; archived: boolean }
   | ({ action: 'create-thread'; agentId: string } & TengriCodexOptions)
-  | { action: 'resume-thread'; agentId: string; threadId: string }
+  | { action: 'resume-thread'; agentId: string; threadId: string; cursor?: string }
   | ({
       action: 'send-turn'
       agentId: string
@@ -253,7 +261,12 @@ export type TengriAction =
         | 'approve-network-policy-amendment'
         | 'deny'
     }
-  | { action: 'get-app-publications'; agentId: string; preview?: { registrationId: string; port: number } }
+  | {
+      action: 'get-app-publications'
+      agentId: string
+      preview?: { registrationId: string; port: number }
+      saved?: { cursor: string }
+    }
   | {
       action: 'publish-app'
       agentId: string

@@ -12,7 +12,7 @@ service:
     metallb.io/allow-shared-ip: ingress-edge
     metallb.io/loadBalancerIPs: 100.100.244.181
 
-# Keep the RGW and webinternal entrypoints out of the chart-managed LoadBalancer
+# Keep the internal entrypoints out of the chart-managed LoadBalancer
 # Service. Dedicated ClusterIP Services target those named ports.
 ports:
   web:
@@ -35,6 +35,13 @@ ports:
     transport:
       lifeCycle:
         requestAcceptGraceTimeout: 5s
+  webresearch:
+    asDefault: false
+    port: 8084
+    expose:
+      default: false
+    exposedPort: 8084
+    protocol: TCP
   rgws3:
     # The chart omits an explicit false flag; the two true defaults above keep
     # this entrypoint out of routers that do not name their entrypoint.

@@ -81,9 +81,9 @@ test('aborts cold browser startup on close so guest lifecycle actions can procee
   await page.goto('/')
   const chrome = await openDesktopApp(page, 'Chrome')
   await expect(chrome.getByRole('status')).toHaveText('Starting Chrome…')
-  const settings = await openSettings(page, 'Power & Sleep')
-  const sleep = exactButton(settings, 'Sleep')
-  await expect(sleep).toBeDisabled()
+  const settings = await openSettings(page, 'About')
+  const remove = exactButton(settings, 'Delete Agent')
+  await expect(remove).toBeDisabled()
   await exactButton(chrome, 'Close Chrome').click()
   await expect
     .poll(() =>
@@ -94,8 +94,10 @@ test('aborts cold browser startup on close so guest lifecycle actions can procee
       }),
     )
     .toBe(true)
-  await sleep.click()
-  await expect.poll(() => mock.calls('sleep-agent').length > 0).toBe(true)
+  await remove.click()
+  const dialog = page.getByRole('alertdialog', { name: /Delete “Tengri”/ })
+  await exactButton(dialog, 'Cancel').click()
+  expect(mock.calls('delete-agent')).toHaveLength(0)
 })
 
 test('keeps an initialized Chrome viewer interactive after a clipboard failure', async ({ page }) => {
@@ -916,37 +918,43 @@ async function selectOption(page: Page, picker: Locator, label: string) {
   await expect(page.getByRole('listbox')).toHaveCount(0)
 }
 
+async function chooseEffort(page: Page, trigger: Locator, name: 'Low' | 'Medium' | 'High' | 'Persistent') {
+  await trigger.click()
+  const slider = page.getByRole('slider', { name: 'Reasoning effort' })
+  if (name === 'Persistent') {
+    await exactButton(page, 'Persistent').click()
+  } else {
+    await slider.press('Home')
+    if (name !== 'Low') await slider.press('ArrowRight')
+    if (name === 'High') await slider.press('ArrowRight')
+    await expect(slider).toHaveAttribute('aria-valuetext', name)
+  }
+  await expect(trigger).toHaveText(name)
+  await page.keyboard.press('Escape')
+  await expect(slider).toHaveCount(0)
+}
 test('opens composer menus above the picker and supports keyboard selection on desktop and mobile', async ({
   page,
 }) => {
   await visitDesktop(page)
   const model = page.getByRole('combobox', { name: 'Model', exact: true })
   await expect(model).toBeEnabled()
-  const triggerStyle = (control: Locator) =>
-    control.evaluate((element) => {
-      const style = getComputedStyle(element)
-      return {
-        background: style.backgroundColor,
-        radius: style.borderRadius,
-        height: style.height,
-        padding: style.padding,
-        fontSize: style.fontSize,
-        fontWeight: style.fontWeight,
-        lineHeight: style.lineHeight,
-        gap: style.columnGap,
-        color: style.color,
-        opacity: style.opacity,
-        iconColor: getComputedStyle(element.querySelector('svg')!).color,
-      }
-    })
-  const modelStyle = await triggerStyle(model)
-  expect(await triggerStyle(page.getByRole('combobox', { name: 'Approvals', exact: true }))).toEqual(modelStyle)
-  expect(await triggerStyle(page.getByRole('combobox', { name: 'Reasoning effort', exact: true }))).toEqual(modelStyle)
+  const effortButton = page.getByRole('button', { name: /^Reasoning effort,/ })
+  const approvals = page.getByRole('combobox', { name: 'Approvals', exact: true })
+  for (const control of [model, effortButton, approvals]) {
+    await expect(control).toHaveCSS('cursor', 'default')
+    await expect(control).toHaveCSS('height', '32px')
+    await expect(control).toHaveCSS('opacity', '1')
+  }
+  const modelRect = (await model.boundingBox())!
+  const effortRect = (await effortButton.boundingBox())!
+  expect(modelRect.x + modelRect.width).toBeCloseTo(effortRect.x, 0)
+  expect(modelRect.y).toBeCloseTo(effortRect.y, 0)
   await model.focus()
   await model.press('ArrowUp')
   const menu = page.getByRole('listbox')
   await expect(menu).toBeVisible()
-  await expect(page.getByRole('option', { name: 'GPT-6.3-Astra', exact: true })).toHaveAttribute(
+  await expect(page.getByRole('option', { name: 'GPT-6.3 Astra', exact: true })).toHaveAttribute(
     'aria-selected',
     'true',
   )
@@ -960,23 +968,28 @@ test('opens composer menus above the picker and supports keyboard selection on d
   await expect(menu).toHaveCount(0)
   await expect(model).toBeFocused()
   await model.press('ArrowDown')
-  await expect(menu).toBeVisible()
-  await page.keyboard.press('End')
-  await expect(page.getByRole('option', { name: 'GPT-5.6 Luna', exact: true })).toBeFocused()
+  // The popup mounts before it moves keyboard focus to the selected option.
+  const selected = menu.getByRole('option', { selected: true })
+  await expect(selected).toBeFocused()
+  await expect(selected).toHaveAttribute('data-highlighted', '')
+  await selected.press('End')
+  await expect(page.getByRole('option', { name: 'GPT-6.2 Sol', exact: true })).toBeFocused()
   await page.keyboard.press('Enter')
-  await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-5.6 Luna')
+  await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.2 Sol')
   await expect(menu).toHaveCount(0)
-  const reasoning = page.getByRole('combobox', { name: 'Reasoning effort' })
-  await expect(reasoning.locator('[data-slot="select-value"]')).toHaveText('Low')
+  const reasoning = page.getByRole('button', { name: /^Reasoning effort,/ })
+  await expect(reasoning).toHaveText('Low')
   await page.setViewportSize({ width: 390, height: 680 })
   await reasoning.click()
-  await expect(menu).toBeVisible()
-  const mobileBounds = (await menu.boundingBox())!
+  const slider = page.getByRole('slider', { name: 'Reasoning effort' })
+  await expect(slider).toBeVisible()
+  const mobileBounds = (await page.getByRole('dialog').filter({ has: slider }).boundingBox())!
   expect(mobileBounds.x).toBeGreaterThanOrEqual(0)
   expect(mobileBounds.x + mobileBounds.width).toBeLessThanOrEqual(390)
-
-  await page.getByRole('option', { name: 'Medium', exact: true }).click()
-  await expect(reasoning.locator('[data-slot="select-value"]')).toHaveText('Medium')
+  await slider.press('End')
+  await expect(slider).toHaveAttribute('aria-valuetext', 'Medium')
+  await page.keyboard.press('Escape')
+  await expect(reasoning).toHaveText('Medium')
   await expect(reasoning).toBeFocused()
 })
 
@@ -991,7 +1004,7 @@ test('keeps composer menus clickable after repeated desktop window switches', as
   const tengri = desktopWindow(page, 'Tengri')
   expect(Number(await tengri.locator('..').evaluate((element) => getComputedStyle(element).zIndex))).toBeGreaterThan(50)
   await model.click()
-  const option = page.getByRole('option', { name: 'GPT-5.6 Luna', exact: true })
+  const option = page.getByRole('option', { name: 'GPT-6.2 Sol', exact: true })
   await expect(option).toBeVisible()
   expect(
     await option.evaluate((element) => {
@@ -1000,17 +1013,17 @@ test('keeps composer menus clickable after repeated desktop window switches', as
     }),
   ).toBe(true)
   await option.click()
-  await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-5.6 Luna')
+  await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.2 Sol')
 })
 
 test('selects and persists Codex models and reasoning for subsequent turns', async ({ page }) => {
   const mock = await visitDesktop(page, { preserveDraftStorageOnReload: true, paginateCodexModels: true })
   const tengri = desktopWindow(page, 'Tengri')
   const model = tengri.getByRole('combobox', { name: 'Model', exact: true })
-  const reasoning = tengri.getByRole('combobox', { name: 'Reasoning effort' })
-  await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.3-Astra')
+  const reasoning = tengri.getByRole('button', { name: /^Reasoning effort,/ })
+  await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.3 Astra')
   await expect(model).toBeEnabled()
-  await expect(reasoning.locator('[data-slot="select-value"]')).toHaveText('High')
+  await expect(reasoning).toHaveText('High')
   await tengri.getByRole('textbox', { name: 'Message your agent' }).fill('Read the workspace')
   await tengri.getByRole('button', { name: 'Send message' }).click()
   await expect
@@ -1018,21 +1031,31 @@ test('selects and persists Codex models and reasoning for subsequent turns', asy
     .toMatchObject({
       model: 'gpt-6.3-astra',
       reasoningEffort: 'high',
+      fastMode: false,
       text: 'Read the workspace',
     })
   expect(mock.calls('create-thread')[0]).toMatchObject({
     model: 'gpt-6.3-astra',
     reasoningEffort: 'high',
+    fastMode: false,
   })
+  await expect(exactButton(tengri, 'Stop response')).toBeEnabled()
   await expect(model).toBeDisabled()
-  await expect(reasoning).toBeDisabled()
+  await expect(reasoning).toBeEnabled()
+  await reasoning.click()
+  await expect(page.getByText('Applies to your next turn')).toBeVisible()
+  await expect(exactButton(page, 'GPT-6.3 Astra')).toBeDisabled()
+  await exactButton(page, 'Fast mode').click()
+  await page.keyboard.press('Escape')
+  expect(mock.calls('send-turn')).toHaveLength(1)
+  expect(mock.calls('send-turn')[0]).toMatchObject({ fastMode: false, reasoningEffort: 'high' })
   const approvals = tengri.getByRole('combobox', { name: 'Approvals', exact: true })
   await expect(approvals).toBeEnabled()
   const approvalColor = await approvals.evaluate((element) => getComputedStyle(element).color)
   for (const picker of [approvals, model, reasoning]) {
     await expect(picker).toHaveCSS('opacity', '1')
     await expect(picker).toHaveCSS('color', approvalColor)
-    await expect(picker.locator('svg')).toHaveCSS('color', approvalColor)
+    if (picker !== reasoning) await expect(picker.locator('svg').first()).toHaveCSS('color', approvalColor)
   }
 
   await emitCodexEvent(page, {
@@ -1041,27 +1064,34 @@ test('selects and persists Codex models and reasoning for subsequent turns', asy
     rawJson: '{"params":{"turn":{"id":"turn-1","status":"completed"}}}',
   })
   await expect(model).toBeEnabled()
-  await selectOption(page, reasoning, 'Persistent')
+  await chooseEffort(page, reasoning, 'Persistent')
   await page.reload()
-  await expect(reasoning.locator('[data-slot="select-value"]')).toHaveText('Persistent')
+  await expect(reasoning).toHaveText('Persistent')
+  await expect(reasoning).toHaveAccessibleDescription('Fast mode on')
   await expect(reasoning).toBeEnabled()
   await expect
     .poll(() => mock.calls('resume-thread').at(-1))
     .toEqual({ action: 'resume-thread', agentId: 'microvm-ada', threadId: 'thread-1' })
-  await selectOption(page, model, 'GPT-5.6 Luna')
-  await expect(reasoning.locator('[data-slot="select-value"]')).toHaveText('Low')
+  await selectOption(page, model, 'GPT-6.2 Sol')
+  await expect(reasoning).toHaveText('Low')
   await reasoning.click()
-  await expect(page.getByRole('listbox')).toBeVisible()
-  await expect(page.getByRole('option', { name: 'High', exact: true })).toHaveCount(0)
-  await expect(page.getByRole('option', { name: 'Persistent', exact: true })).toHaveCount(0)
+  const slider = page.getByRole('slider', { name: 'Reasoning effort' })
+  await expect(slider).toBeVisible()
+  await expect(slider).toHaveAttribute('max', '1')
+  await expect(exactButton(page, 'Persistent')).toHaveCount(0)
+  await expect(exactButton(page, 'Fast mode')).toBeDisabled()
+  await expect(exactButton(page, 'Fast mode')).toHaveAttribute('aria-pressed', 'false')
+  await slider.press('End')
+  await expect(slider).toHaveAttribute('aria-valuetext', 'Medium')
+  await slider.press('Home')
   await page.keyboard.press('Escape')
-  await expect(page.getByRole('listbox')).toHaveCount(0)
+  await expect(slider).toHaveCount(0)
   await tengri.getByRole('textbox', { name: 'Message your agent' }).fill('Use the selected model')
   await tengri.getByRole('button', { name: 'Send message' }).click()
   await expect
     .poll(() => mock.calls('send-turn').at(-1))
     .toMatchObject({
-      model: 'gpt-5.6-luna',
+      model: 'gpt-6.2-sol',
       reasoningEffort: 'low',
       text: 'Use the selected model',
     })
@@ -1075,6 +1105,10 @@ for (const savedThread of [false, true]) {
     test(`blocks new turns in ${savedThread ? 'saved' : 'new'} conversations after a ${catalogFailure.name}`, async ({
       page,
     }) => {
+      // Exercise the manual control without racing the automatic backoff.
+      // Automatic recovery is covered separately below.
+      await page.clock.install({ time: new Date('2026-09-08T12:00:00Z') })
+      await page.clock.pauseAt(new Date('2026-09-08T12:00:01Z'))
       const options: MockOptions = {
         codexModelsError: { ...catalogFailure, error: 'Codex model catalog unavailable' },
       }
@@ -1096,8 +1130,9 @@ for (const savedThread of [false, true]) {
       expect(mock.calls('create-thread', 'send-turn')).toHaveLength(0)
       options.codexModelsError = undefined
       await tengri.getByRole('button', { name: 'Retry models' }).click()
+      await page.clock.resume()
       await expect(tengri.getByRole('combobox', { name: 'Model', exact: true })).toBeEnabled()
-      await selectOption(page, tengri.getByRole('combobox', { name: 'Reasoning effort' }), 'High')
+      await chooseEffort(page, tengri.getByRole('button', { name: /^Reasoning effort,/ }), 'High')
       await tengri.getByRole('button', { name: 'Send message' }).click()
       await expect
         .poll(() => mock.calls('send-turn').at(-1))
@@ -1146,7 +1181,10 @@ for (const failure of [
 }
 
 test('cancels a pending model catalog retry when the chat window closes', async ({ page }) => {
-  await page.clock.install()
+  // Keep the one-second retry pending even if dispatching the close click
+  // takes longer on a busy browser. Advance beyond its deadline after close.
+  await page.clock.install({ time: new Date('2026-09-08T12:00:00Z') })
+  await page.clock.pauseAt(new Date('2026-09-08T12:00:01Z'))
   const options: MockOptions = {
     codexModelsError: { status: 503, error: 'Tengri control plane is unavailable' },
   }
@@ -1154,6 +1192,7 @@ test('cancels a pending model catalog retry when the chat window closes', async 
   await page.goto('/')
   const tengri = desktopWindow(page, 'Tengri')
   await expect(tengri.getByRole('alert')).toContainText('Tengri control plane is unavailable')
+  expect(mock.calls('codex-models')).toHaveLength(1)
   await exactButton(tengri, 'Close Tengri').click()
   await expect(tengri).toHaveCount(0)
   options.codexModelsError = undefined
@@ -1350,10 +1389,11 @@ for (const { status, close } of [
       await expect(chat.getByText('History recovery failed', { exact: true })).toHaveCount(0)
       await page.clock.runFor(1_000)
     } else {
-      await expect(chat.getByRole('alert')).toHaveText('History recovery failed')
+      await expect(chat.getByRole('alert')).toHaveText('Chats unavailable')
+      await expect(chat.getByText('History recovery failed')).toHaveCount(0)
       await page.clock.runFor(31_000)
       expect(attempts).toBe(2)
-      await exactButton(chat, 'Retry').click()
+      await exactButton(chat, 'Reload chats').click()
     }
     await expect(composer).toBeEditable()
     await expect(composer).toHaveValue('Keep my draft through recovery')
@@ -1361,6 +1401,79 @@ for (const { status, close } of [
     await expect(exactButton(chat, 'Retry')).toHaveCount(0)
     expect(attempts).toBe(3)
     expect(mock.calls('create-thread', 'send-turn')).toHaveLength(0)
+  })
+}
+
+for (const recovery of ['button', 'focus', 'online'] as const) {
+  test(`recovers both chat reads with one notice via ${recovery} and keeps unsent text`, async ({ page }) => {
+    const mock = await mockTengri(page, {
+      threadStore: {
+        threads: [savedChat('thread-existing', 'Current chat', 2), savedChat('thread-other', 'Other chat', 1)],
+      },
+      resumeThreadRawJson:
+        recovery === 'online' ? codexHistory([runningTurn('turn-active')], { id: 'thread-existing' }) : undefined,
+    })
+    await selectSavedThread(page, 'thread-existing')
+    let blocked = false
+    const denial = 'Tengri request is not permitted'
+    const denied = new Set<string>()
+    for (const action of ['list-threads', 'resume-thread'] as const) {
+      await routeTengriAction(page, action, (_request, route) => {
+        if (!blocked) return route.fallback()
+        denied.add(action)
+        return replyWithError(route, 403, denial)
+      })
+    }
+    await page.goto('/')
+    const chat = desktopWindow(page, 'Tengri')
+    const sidebar = page.getByTestId('agent-conversation-sidebar')
+    const draft = composerInput(chat)
+    if (recovery === 'online') await expect(chat.getByLabel('Steer the current turn')).toBeEnabled()
+    await draft.fill('Don’t send this yet')
+    await expect(exactButton(sidebar, 'Current chat')).toBeVisible()
+    await expect(page.getByTestId('agent-event-stream')).toHaveAttribute('data-state', 'connected')
+    blocked = true
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await expect(sidebar.getByRole('alert')).toHaveText('Chats unavailable')
+    await emitCodexEvent(page, {
+      kind: 'warning',
+      method: 'tengri/replayWarning',
+      threadId: 'thread-existing',
+      turnId: '',
+      text: 'Event replay needs a fresh snapshot',
+    })
+    await expect(sidebar.getByRole('alert')).toHaveCount(0)
+    await expect(chat.getByRole('alert')).toHaveText('Chats unavailable')
+    await expect(chat.getByText(denial)).toHaveCount(0)
+    await expect(chat.getByText('Ready', { exact: true })).toHaveCount(0)
+    await expect(chat.getByText('Event replay needs a fresh snapshot')).toHaveCount(0)
+    await expect(exactButton(chat, 'Retry chats')).toHaveCount(0)
+    await expect(exactButton(chat, 'Retry')).toHaveCount(0)
+    const reload = exactButton(chat, 'Reload chats')
+    await expect(reload).toBeVisible()
+    await expect(exactButton(sidebar, 'Current chat')).toBeVisible()
+    await expect(draft).toBeDisabled()
+    expect(denied.size).toBe(2)
+    blocked = false
+    if (recovery === 'button') await reload.click()
+    else await page.evaluate((name) => window.dispatchEvent(new Event(name)), recovery)
+    await expect(draft).toBeEditable()
+    await expect(draft).toHaveValue('Don’t send this yet')
+    await expect(chat.getByText('Event replay needs a fresh snapshot')).toHaveCount(0)
+    await expect(chat.getByRole('alert')).toHaveCount(0)
+    await expect(reload).toHaveCount(0)
+    await expect.poll(() => mock.calls('list-threads')).toHaveLength(2)
+    expect(mock.calls('resume-thread')).toHaveLength(2)
+    if (recovery === 'button') {
+      await exactButton(sidebar, 'Other chat').click()
+      await expect(draft).toHaveValue('')
+      await exactButton(sidebar, 'Current chat').click()
+      await expect(draft).toHaveValue('Don’t send this yet')
+      await expect(draft).toBeEditable()
+      await expect(chat.getByText('Event replay needs a fresh snapshot')).toHaveCount(0)
+    }
+    if (recovery === 'online') await expect(chat.getByLabel('Steer the current turn')).toBeEnabled()
+    expect(mock.calls('create-thread', 'send-turn', 'steer-turn')).toHaveLength(0)
   })
 }
 
@@ -1392,7 +1505,8 @@ for (const failure of [
       resumeThreadErrors: [failure],
     })
     const tengri = desktopWindow(page, 'Tengri')
-    await expect(tengri.getByText(failure.error, { exact: true })).toBeVisible()
+    const message = failure.status === 403 ? 'Chats unavailable' : failure.error
+    await expect(tengri.getByText(message, { exact: true })).toBeVisible()
     await page.clock.runFor(31_000)
     expect(mock.calls('resume-thread')).toHaveLength(1)
   })
@@ -1408,7 +1522,7 @@ for (const unavailable of ['model', 'effort']) {
       localStorage.setItem(
         'tengri-codex-options:microvm-ada',
         JSON.stringify({
-          model: unavailable === 'model' ? 'removed-model' : 'gpt-5.6-luna',
+          model: unavailable === 'model' ? 'removed-model' : 'gpt-6.2-sol',
           reasoningEffort: 'high',
         }),
       )
@@ -1427,16 +1541,16 @@ for (const unavailable of ['model', 'effort']) {
     await expect(tengri.getByRole('button', { name: 'Send message' })).toBeDisabled()
     const model = tengri.getByRole('combobox', { name: 'Model', exact: true })
     await expect(model).toBeEnabled()
-    if (unavailable === 'model') await selectOption(page, model, 'GPT-6.3-Astra')
-    const reasoning = tengri.getByRole('combobox', { name: 'Reasoning effort' })
+    if (unavailable === 'model') await selectOption(page, model, 'GPT-6.3 Astra')
+    const reasoning = tengri.getByRole('button', { name: /^Reasoning effort,/ })
     await expect(reasoning).toBeEnabled()
-    await selectOption(page, reasoning, 'Low')
+    await chooseEffort(page, reasoning, 'Low')
     expect(mock.calls('create-thread')).toHaveLength(0)
     await tengri.getByRole('button', { name: 'Send message' }).click()
     await expect
       .poll(() => mock.calls('send-turn')[0])
       .toMatchObject({
-        model: unavailable === 'model' ? 'gpt-6.3-astra' : 'gpt-5.6-luna',
+        model: unavailable === 'model' ? 'gpt-6.3-astra' : 'gpt-6.2-sol',
         reasoningEffort: 'low',
       })
   })
@@ -1450,34 +1564,50 @@ test('keeps an unavailable default visible until the user selects an available m
   await expect(model.locator('[data-slot="select-value"]')).toHaveText('gpt-6.3-astra (unavailable)')
   await tengri.getByRole('textbox', { name: 'Message your agent' }).fill('Read the workspace')
   await expect(tengri.getByRole('button', { name: 'Send message' })).toBeDisabled()
-  await selectOption(page, model, 'GPT-5.6 Luna')
+  await selectOption(page, model, 'GPT-6.2 Sol')
   await expect(tengri.getByRole('button', { name: 'Send message' })).toBeEnabled()
   await expect(tengri.getByRole('alert')).toHaveCount(0)
 })
 
-test('persists Finder changes', async ({ page }) => {
-  await visitDesktop(page)
+test('validates and persists Finder changes', async ({ page }) => {
+  const mock = await visitDesktop(page)
 
   const dock = desktopDock(page)
   await dock.getByRole('button', { name: 'Open Finder' }).click()
   const finder = desktopWindow(page, 'Finder')
   await finder.getByRole('button', { name: 'Finder actions' }).click()
   await page.getByRole('menuitem', { name: 'New Folder', exact: true }).click()
-  await expect(finder.getByLabel('New folder name')).toBeFocused()
-  await finder.getByLabel('New folder name').fill('sandbox')
-  await finder.getByLabel('New folder name').press('Enter')
+  const name = finder.getByLabel('New folder name')
+  await expect(name).toBeFocused()
+  await name.fill('🐉'.repeat(64))
+  await name.press('Enter')
+  await expect(name).toHaveAccessibleDescription('Use a name no longer than 255 UTF-8 bytes')
+  expect(mock.calls('create-directory')).toHaveLength(0)
+
+  await name.fill('sandbox')
+  await name.press('Enter')
   const sandbox = finder.getByRole('button', { name: /sandbox/ })
   await sandbox.click()
+  expect(mock.calls('create-directory')).toMatchObject([{ path: '/workspace/sandbox' }])
   await finder.getByRole('button', { name: 'Finder actions' }).click()
   await page.getByRole('menuitem', { name: 'Rename', exact: true }).click()
   await finder.getByLabel('Rename item').fill('workspace-notes')
   await finder.getByLabel('Rename item').press('Enter')
+  await expectTengriCall(mock, 'move-file', {
+    sourcePath: '/workspace/sandbox',
+    destinationPath: '/workspace/workspace-notes',
+  })
   const renamed = finder.getByRole('button', { name: /workspace-notes/ })
   await expect(renamed).toBeVisible()
   await finder.getByRole('button', { name: 'Search files' }).click()
-  await finder.getByRole('textbox', { name: 'Search files' }).fill('workspace-notes')
+  const search = finder.getByRole('textbox', { name: 'Search files' })
+  await search.fill('workspace-notes')
+  await expectTengriCall(mock, 'search-files', { path: '/workspace', query: 'workspace-notes' })
+  await expect(finder.locator('[data-file-entry]')).toHaveCount(1)
   await expect(renamed).toBeVisible()
-  await finder.getByRole('textbox', { name: 'Search files' }).fill('')
+  await search.fill('')
+  const readme = exactButton(finder, 'README.md')
+  await expect(readme).toBeVisible()
 
   await renamed.click()
   await finder.getByRole('button', { name: 'Finder actions' }).click()
@@ -1485,7 +1615,9 @@ test('persists Finder changes', async ({ page }) => {
   const deleteDialog = page.getByRole('alertdialog', { name: 'Delete this item?' })
   await expect(deleteDialog).toContainText('workspace-notes')
   await exactButton(deleteDialog, 'Delete').click()
-  await expect(finder.getByRole('button', { name: /workspace-notes/ })).toHaveCount(0)
+  await expectTengriCall(mock, 'delete-file', { path: '/workspace/workspace-notes' })
+  await expect(readme).toBeVisible()
+  await expect(renamed).toHaveCount(0)
 })
 
 test('keeps the application menu and status controls separate on narrow viewports', async ({ page }) => {
@@ -1496,13 +1628,10 @@ test('keeps the application menu and status controls separate on narrow viewport
   const desktopStatus = page.getByLabel('Desktop status')
   const tengriMenu = applicationMenu.getByRole('menuitem', { name: 'Tengri menu' })
   await expect(tengriMenu).toBeVisible()
-  await expect
-    .poll(() =>
-      tengriMenu
-        .locator('img')
-        .evaluate((image) => image instanceof HTMLImageElement && image.complete && image.naturalWidth > 0),
-    )
-    .toBe(true)
+  const mark = tengriMenu.locator('svg')
+  await expect(mark).toBeVisible()
+  await expect(mark).toHaveCSS('width', '20px')
+  expect(await mark.evaluate((node) => (node as SVGSVGElement).getBBox().width)).toBeGreaterThan(18)
   await expect(applicationMenu.getByRole('menuitem', { name: 'Tengri', exact: true })).toBeVisible()
   await expect(applicationMenu.getByRole('menuitem', { name: 'File', exact: true, includeHidden: true })).toBeHidden()
   await expect(applicationMenu.getByRole('menuitem', { name: 'Help', exact: true, includeHidden: true })).toBeHidden()
@@ -1882,7 +2011,7 @@ test('clears restart notices when the runtime recovers before starting another t
   expect(mock.calls('create-thread', 'send-turn')).toHaveLength(0)
 })
 
-test('sends a real agent turn and executes sleep, resume, and confirmed deletion', async ({ page }) => {
+test('sends a real agent turn before confirmed deletion', async ({ page }) => {
   const mock = await visitDesktop(page)
 
   const prompt = page.getByLabel('Message your agent')
@@ -1892,17 +2021,7 @@ test('sends a real agent turn and executes sleep, resume, and confirmed deletion
   await expectTengriCall(mock, 'send-turn', { text: 'Inspect the workspace and summarize it.' })
 
   const dock = desktopDock(page)
-  await dock.getByRole('button', { name: 'Open Settings' }).click()
   const settings = desktopWindow(page, 'Settings')
-  await openSettingsPane(settings, 'Power & Sleep')
-  await exactButton(settings, 'Sleep').click()
-  await expect.poll(() => mock.calls('sleep-agent').length > 0).toBe(true)
-  const sleeping = page.getByRole('dialog', { name: 'Tengri is sleeping' })
-  await expect(sleeping).toBeVisible()
-  await sleeping.getByRole('button', { name: 'Resume Agent' }).click()
-  await expect(dock).toBeVisible()
-  await expect.poll(() => mock.getAgent()?.phase).toBe('ready')
-
   await dock.getByRole('button', { name: 'Open Terminal' }).click()
   await expect(
     desktopWindow(page, 'Terminal')
@@ -2262,12 +2381,19 @@ for (const width of [320, 390, 1440]) {
     } finally {
       mock.releaseHeldCodexModels()
     }
-    await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.3-Astra')
+    await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.3 Astra')
     expect(await bounds()).toEqual(before)
   })
 }
 
-test('can sleep and cancel a hanging model catalog without closing chat', async ({ page }) => {
+async function confirmAgentDeletion(page: Page, settings: Locator) {
+  await openSettingsPane(settings, 'About')
+  await exactButton(settings, 'Delete Agent').click()
+  const dialog = page.getByRole('alertdialog', { name: /Delete “Tengri”/ })
+  await exactButton(dialog, 'Delete Agent').click()
+}
+
+test('cancels a hanging model catalog on confirmed deletion', async ({ page }) => {
   const mock = await visitDesktop(page, { holdCodexModels: true })
   await mock.heldCodexModelsStarted
   const cancelled = page.waitForEvent('requestfailed', {
@@ -2275,10 +2401,9 @@ test('can sleep and cancel a hanging model catalog without closing chat', async 
   })
   try {
     const settings = await openDesktopApp(page, 'Settings')
-    await openSettingsPane(settings, 'Power & Sleep')
-    await exactButton(settings, 'Sleep').click()
+    await confirmAgentDeletion(page, settings)
     await cancelled
-    await expect(page.getByRole('dialog', { name: 'Tengri is sleeping' })).toBeVisible()
+    await expect(page.getByRole('dialog', { name: 'Create your agent' })).toBeVisible()
   } finally {
     mock.releaseHeldCodexModels()
   }
@@ -2288,34 +2413,36 @@ test('recovers the model catalog after a rejected lifecycle transition cancels i
   await page.clock.install()
   const options: MockOptions = { holdCodexModels: true }
   const mock = await mockTengri(page, options)
-  const sleepStarted = Promise.withResolvers<void>()
-  const releaseSleep = Promise.withResolvers<void>()
+  const deleteStarted = Promise.withResolvers<void>()
+  const releaseDelete = Promise.withResolvers<void>()
   await page.route('**/api/tengri', async (route) => {
-    if (route.request().method() === 'POST' && route.request().postDataJSON()?.action === 'sleep-agent') {
-      sleepStarted.resolve()
-      await releaseSleep.promise
-      await replyWithError(route, 503, 'Sleep is temporarily unavailable')
+    if (route.request().method() === 'POST' && route.request().postDataJSON()?.action === 'delete-agent') {
+      deleteStarted.resolve()
+      await releaseDelete.promise
+      await replyWithError(route, 503, 'Deletion is temporarily unavailable')
     } else await route.fallback()
   })
   try {
     await page.goto('/')
     await mock.heldCodexModelsStarted
     const settings = await openDesktopApp(page, 'Settings')
-    await openSettingsPane(settings, 'Power & Sleep')
-    await exactButton(settings, 'Sleep').click()
-    await sleepStarted.promise
+    await confirmAgentDeletion(page, settings)
+    await deleteStarted.promise
     options.holdCodexModels = false
     mock.releaseHeldCodexModels()
     await page.clock.runFor(1_100)
     expect(mock.calls('codex-models')).toHaveLength(1)
-    releaseSleep.resolve()
-    await expect(exactButton(settings, 'Sleep')).toBeEnabled()
+    releaseDelete.resolve()
+    const dialog = page.getByRole('alertdialog')
+    await expect(dialog).toContainText('Deletion is temporarily unavailable')
+    await exactButton(dialog, 'Cancel').click()
+    await expect(exactButton(settings, 'Delete Agent')).toBeEnabled()
     await page.clock.runFor(2_100)
     const tengri = desktopWindow(page, 'Tengri')
     await expect(tengri.getByRole('combobox', { name: 'Model', exact: true })).toBeEnabled()
     expect(mock.calls('codex-models')).toHaveLength(2)
   } finally {
-    releaseSleep.resolve()
+    releaseDelete.resolve()
     mock.releaseHeldCodexModels()
   }
 })
@@ -2326,18 +2453,20 @@ test('blocks lifecycle changes while Settings has a guest request in flight', as
   const dock = desktopDock(page)
   await dock.getByRole('button', { name: 'Open Settings' }).click()
   const settings = desktopWindow(page, 'Settings')
-  await openSettingsPane(settings, 'Power & Sleep')
-  const lifecycleButtons = exactButton(settings, 'Sleep')
+  await openSettingsPane(settings, 'About')
+  const remove = exactButton(settings, 'Delete Agent')
   await openSettingsPane(settings, 'Codex')
   await expect.poll(() => mock.calls('codex-account').length).toBeGreaterThan(1)
-  await openSettingsPane(settings, 'Power & Sleep')
-  await expect(lifecycleButtons).toHaveCount(1)
-  for (const button of await lifecycleButtons.all()) await expect(button).toBeDisabled()
-  expect(mock.calls('sleep-agent')).toHaveLength(0)
+  await openSettingsPane(settings, 'About')
+  await expect(remove).toBeDisabled()
+  expect(mock.calls('delete-agent')).toHaveLength(0)
 
   mock.releaseHeldCodexAccount()
-  await exactButton(settings, 'Sleep').click()
-  await expect(page.getByRole('dialog', { name: 'Tengri is sleeping' })).toBeVisible()
+  await exactButton(settings, 'Delete Agent').click()
+  const dialog = page.getByRole('alertdialog', { name: /Delete “Tengri”/ })
+  await expect(dialog).toBeVisible()
+  await exactButton(dialog, 'Cancel').click()
+  expect(mock.calls('delete-agent')).toHaveLength(0)
 })
 
 test('blocks lifecycle changes while Tengri has a device-login refresh in flight', async ({ page }) => {
@@ -2351,15 +2480,18 @@ test('blocks lifecycle changes while Tengri has a device-login refresh in flight
   const dock = desktopDock(page)
   await dock.getByRole('button', { name: 'Open Settings' }).click()
   const settings = desktopWindow(page, 'Settings')
-  await openSettingsPane(settings, 'Power & Sleep')
+  await openSettingsPane(settings, 'About')
   await openSettingsPane(settings, 'Codex')
   await expect.poll(() => mock.calls('codex-account').length).toBeGreaterThan(2)
-  await openSettingsPane(settings, 'Power & Sleep')
-  await expect(exactButton(settings, 'Sleep')).toBeDisabled()
+  await openSettingsPane(settings, 'About')
+  await expect(exactButton(settings, 'Delete Agent')).toBeDisabled()
 
   mock.releaseHeldCodexAccount()
-  await exactButton(settings, 'Sleep').click()
-  await expect(page.getByRole('dialog', { name: 'Tengri is sleeping' })).toBeVisible()
+  await exactButton(settings, 'Delete Agent').click()
+  const dialog = page.getByRole('alertdialog', { name: /Delete “Tengri”/ })
+  await expect(dialog).toBeVisible()
+  await exactButton(dialog, 'Cancel').click()
+  expect(mock.calls('delete-agent')).toHaveLength(0)
 })
 
 test('restores an active Codex device login without replacing its code', async ({ page }) => {
@@ -2392,40 +2524,87 @@ test('restores an active Codex device login after retrying a failed account chec
   expect(mock.calls('codex-login')).toHaveLength(0)
 })
 
-test('does not refresh the guest account after sleep starts', async ({ page }) => {
-  const mock = await visitDesktop(page, { holdLifecycleAction: 'sleep-agent' })
-
-  const dock = desktopDock(page)
-  await dock.getByRole('button', { name: 'Open Settings' }).click()
-  const settings = desktopWindow(page, 'Settings')
-  await openSettingsPane(settings, 'Power & Sleep')
-  await exactButton(settings, 'Sleep').click()
+test('does not refresh the guest account during confirmed deletion', async ({ page }) => {
+  const mock = await visitDesktop(page, { holdLifecycleAction: 'delete-agent' })
+  const settings = await openDesktopApp(page, 'Settings')
+  await confirmAgentDeletion(page, settings)
   await mock.waitForHeldLifecycleAction()
   const accountRequestCount = mock.calls('codex-account').length
-
-  await dock.getByRole('button', { name: 'Open Finder' }).click()
-  await dock.getByRole('button', { name: 'Open Settings' }).click()
-  await page.waitForTimeout(100)
-  expect(mock.calls('codex-account')).toHaveLength(accountRequestCount)
-
-  mock.releaseHeldLifecycleAction()
-  await expect(page.getByRole('dialog', { name: 'Tengri is sleeping' })).toBeVisible()
+  try {
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('focus'))
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    await page.waitForTimeout(100)
+    expect(mock.calls('codex-account')).toHaveLength(accountRequestCount)
+    expect(mock.calls('start-agent')).toHaveLength(0)
+  } finally {
+    mock.releaseHeldLifecycleAction()
+  }
+  await expect(page.getByRole('dialog', { name: 'Create your agent' })).toBeVisible()
 })
 
-test('keeps the desktop active after superseded sleep and allocates a fresh operation on retry', async ({ page }) => {
-  const mock = await visitDesktop(page, { supersedeSleepOnce: true })
-  const dock = desktopDock(page)
-  await dock.getByRole('button', { name: 'Open Settings' }).click()
-  const settings = desktopWindow(page, 'Settings')
-  await openSettingsPane(settings, 'Power & Sleep')
-  await exactButton(settings, 'Sleep').click()
+test('retries a superseded workspace start with a fresh operation', async ({ page }) => {
+  const mock = await visitDesktop(page, { agent: { ...readyAgent, phase: 'stopped' }, supersedeStartOnce: true })
   await expect(page.getByText('A newer workspace transition replaced this request.')).toBeVisible()
-  await expect(dock).toBeVisible()
-  await exactButton(settings, 'Sleep').click()
-  await expect(page.getByRole('dialog', { name: 'Tengri is sleeping' })).toBeVisible()
-  const sleeps = mock.calls('sleep-agent')
-  expect(sleeps).toHaveLength(2)
-  expect(sleeps[1].operationId).not.toBe(sleeps[0].operationId)
+  await exactButton(page, 'Try again').click()
+  await expect(desktopDock(page)).toBeVisible()
+  const starts = mock.calls('start-agent')
+  expect(starts).toHaveLength(2)
+  expect(starts[1].operationId).not.toBe(starts[0].operationId)
+})
+
+test('a second tab cannot reopen a stopped workspace during deletion and retries only with confirmation', async ({
+  page,
+}) => {
+  const first = await visitDesktop(page, { holdLifecycleAction: 'delete-agent' })
+  const settings = await openDesktopApp(page, 'Settings')
+  await confirmAgentDeletion(page, settings)
+  await first.waitForHeldLifecycleAction()
+  const other = await page.context().newPage()
+  try {
+    const second = await visitDesktop(other, {
+      agent: { ...readyAgent, phase: 'stopped' },
+      preserveDraftStorageOnReload: true,
+    })
+    const pending = other.getByRole('dialog', { name: 'Deletion pending' })
+    await expect(pending).toBeVisible()
+    await exactButton(pending, 'Refresh Status').click()
+    await exactButton(pending, 'Retry deletion').click()
+    const dialog = other.getByRole('alertdialog', { name: /Delete “Tengri”/ })
+    await exactButton(dialog, 'Cancel').click()
+    expect(second.calls('delete-agent', 'start-agent')).toHaveLength(0)
+    await exactButton(pending, 'Retry deletion').click()
+    await exactButton(dialog, 'Delete Agent').click()
+    await expect(other.getByRole('dialog', { name: 'Create your agent' })).toBeVisible()
+    expect(second.calls('delete-agent')).toEqual(first.calls('delete-agent'))
+    expect(second.calls('start-agent')).toHaveLength(0)
+  } finally {
+    first.releaseHeldLifecycleAction()
+    await other.close()
+  }
+})
+
+test('another browser can confirm a pending deletion without the original browser’s storage', async ({ page }) => {
+  const mock = await mockTengri(page, { agent: { ...readyAgent, phase: 'stopped' } })
+  let starts = 0
+  await routeTengriAction(page, 'start-agent', (_request, route) => {
+    starts += 1
+    return replyWithError(route, 409, 'Deletion pending', 'workspace_deletion_pending')
+  })
+  await page.goto('/')
+  const pending = page.getByRole('dialog', { name: 'Deletion pending' })
+  await expect(pending).toBeVisible()
+  await expect(exactButton(pending, 'Try again')).toHaveCount(0)
+  const confirm = page.getByRole('alertdialog', { name: /Delete “Tengri”/ })
+  await exactButton(pending, 'Retry deletion').click()
+  await exactButton(confirm, 'Cancel').click()
+  expect(mock.calls('delete-agent')).toHaveLength(0)
+  await exactButton(pending, 'Retry deletion').click()
+  await exactButton(confirm, 'Delete Agent').click()
+  await expect(page.getByRole('dialog', { name: 'Create your agent' })).toBeVisible()
+  expect(mock.calls('delete-agent')).toHaveLength(1)
+  expect(starts).toBe(1)
 })
 
 test('keeps a committed delete transition gated when snapshot refresh fails', async ({ page }) => {
@@ -2476,7 +2655,7 @@ test('shows one quiet missing-conversation state and keeps new chat in the sideb
   await prompt.press('Enter')
   await expectTengriCall(mock, 'send-turn', { threadId: 'thread-1' })
   expect(mock.calls('create-thread')).toHaveLength(1)
-  expect(mock.calls('create-agent', 'delete-agent', 'sleep-agent', 'resume-agent')).toHaveLength(0)
+  expect(mock.calls('create-agent', 'delete-agent', 'start-agent')).toHaveLength(0)
 })
 
 test('retries a temporary conversation failure without replacing the saved thread', async ({ page }) => {
@@ -2556,7 +2735,9 @@ test('keeps sending, steering, and stopping in the composer', async ({ page }) =
   const buttons = composer.getByRole('button')
   const action = composer.getByRole('button', { name: /^(Send message|Steer turn|Stop response)$/ })
   await expect(exactButton(composer, 'Attach images')).toBeEnabled()
-  await expect(buttons).toHaveCount(2)
+  await expect(composer.getByRole('button', { name: /^Context window,/ })).toHaveCount(1)
+  await expect(composer.getByRole('button', { name: /^Reasoning effort,/ })).toHaveCount(1)
+  await expect(buttons).toHaveCount(4)
   await expect(action).toHaveCount(1)
   await expect(action).toHaveAccessibleName('Send message')
   await expect(action).toBeDisabled()
@@ -2845,7 +3026,7 @@ test('uses the current session to recover the accepted run without another send'
 })
 
 for (const phase of ['cancelling', 'needs_reconciliation'] as const) {
-  test(`keeps ${phase} visible until the durable cleanup outcome is confirmed`, async ({ page }) => {
+  test(`keeps the composer safe during ${phase} until the run finishes`, async ({ page }) => {
     const run: TengriCodexRun = codexRun(
       '88888888-8888-4888-8888-888888888888',
       'thread-cleanup',
@@ -2866,11 +3047,26 @@ for (const phase of ['cancelling', 'needs_reconciliation'] as const) {
     await page.goto('/')
     const chat = desktopWindow(page, 'Tengri')
     const status = chat.getByLabel('Agent status', { exact: true })
-    await expect(status).toHaveText(phase === 'cancelling' ? 'Stopping' : 'Response unconfirmed')
+    await expect(exactButton(chat, 'Stop response')).toBeEnabled()
+    if (phase === 'cancelling') await expect(status).toHaveText('Stopping')
+    else {
+      await expect(status).toHaveCount(0)
+      await expect(chat.getByText('Response unconfirmed')).toHaveCount(0)
+      await expect(chat.getByText(/once Tengri finishes checking/)).toHaveCount(0)
+      await composerInput(chat).fill('Keep my draft')
+      await expect(chat.getByText(/once Tengri finishes checking/)).toBeVisible()
+      await expect(exactButton(chat, 'Stop response')).toBeEnabled()
+      await expect(chat.getByRole('button', { name: /^(Send message|Steer turn)$/ })).toBeDisabled()
+    }
     await expect(chat.getByRole('status', { name: 'Agent activity' })).toHaveCount(0)
     await expect(exactButton(chat, 'Check again')).toHaveCount(0)
     run.state = { phase: 'cancelled', turnId: 'turn-cleanup' }
     await expect(status).toHaveText('Ready')
+    if (phase === 'needs_reconciliation') {
+      await expect(chat.getByText(/once Tengri finishes checking/)).toHaveCount(0)
+      await expect(composerInput(chat)).toHaveValue('Keep my draft')
+      await expect(exactButton(chat, 'Send message')).toBeEnabled()
+    }
   })
 }
 
@@ -2882,7 +3078,8 @@ test('reopens the composer after an interrupted run without replaying the accept
   })
   const mock = await visitDesktop(page, { durableRun: run })
   const chat = desktopWindow(page, 'Tengri')
-  await expect(chat.getByLabel('Agent status', { exact: true })).toHaveText('Response unconfirmed')
+  await expect(exactButton(chat, 'Stop response')).toBeEnabled()
+  await expect(chat.getByLabel('Agent status', { exact: true })).toHaveCount(0)
 
   run.state = {
     phase: 'unconfirmed',
@@ -2909,6 +3106,9 @@ test('shows a text highlight while thinking and keeps reduced-motion status read
   await expect(thinking.locator('svg')).toHaveCount(0)
   await expect(tengri.getByText('Codex is working…', { exact: true })).toHaveCount(0)
   const label = thinking.getByText('Thinking', { exact: true })
+  // Creating the first thread replaces the pending label. Sample the one in the running turn.
+  await expect(tengri.getByLabel('Agent status', { exact: true })).toHaveText('Working')
+  await expect(label).toHaveCSS('animation-duration', '1s')
   const sweep = await label.evaluate((element) => {
     const style = getComputedStyle(element)
     const frames = element
@@ -2919,7 +3119,6 @@ test('shows a text highlight while thinking and keeps reduced-motion status read
       positions: frames.map((frame) => Number.parseFloat(String(frame.backgroundPositionX))),
     }
   })
-  await expect(label).toHaveCSS('animation-duration', '1s')
   expect(sweep.backgroundSize).toBeGreaterThan(100)
   expect(sweep.positions).toHaveLength(2)
   expect(sweep.positions[0]).toBeGreaterThan(sweep.positions[1])
@@ -3099,6 +3298,33 @@ test('does not duplicate snapshot-covered Codex messages when event replay races
   ).toHaveCount(0)
   await expect(page.getByText('One oversized Codex event was omitted', { exact: true })).toHaveCount(1)
   await expect(page.getByText('The turn failed', { exact: true })).toHaveCount(1)
+})
+
+test('opens recent history before requesting older items from the same turn and preserves the draft', async ({
+  page,
+}) => {
+  const mock = await visitDesktop(page, {
+    savedThread: 'thread-long',
+    resumeThreadRawJson: codexHistory([completedTurn('turn-long', [agentMessage('last', 'Latest reply')])]),
+    earlierHistory: {
+      cursor: 'earlier-window',
+      rawJson: codexHistory([completedTurn('turn-long', [agentMessage('first', 'Earlier reply')])]),
+    },
+  })
+  const input = page.getByRole('textbox', { name: 'Message your agent' })
+  await expect(input).toBeEnabled()
+  await expect(page.getByText('Latest reply', { exact: true })).toBeVisible()
+  await expect(page.getByText('Earlier reply', { exact: true })).toHaveCount(0)
+  expect(mock.getResumeThreadResponseCount()).toBe(1)
+  await input.fill('Keep my unsent draft')
+  const earlier = page.getByRole('button', { name: 'Load earlier messages' })
+  await earlier.click()
+  await expectTengriCall(mock, 'resume-thread', { threadId: 'thread-long', cursor: 'earlier-window' })
+  await expect(page.getByRole('article', { name: 'Codex response' })).toHaveText([/Earlier reply/, /Latest reply/])
+  await expect(earlier).toHaveCount(0)
+  await expect(input).toHaveValue('Keep my unsent draft')
+  await expect(input).toBeEnabled()
+  expect(mock.getResumeThreadResponseCount()).toBe(2)
 })
 
 test('keeps capped history items from returning through delayed replay', async ({ page }) => {
@@ -3467,9 +3693,7 @@ test('resizes across all visible corners while keeping window controls clickable
   await expect(frame).toHaveCount(0)
 })
 
-test('magnifies the Dock without relayout and minimizes with native transform animation', async ({
-  page,
-}, testInfo) => {
+const openAnimatedDock = async (page: Page) => {
   await mockTengri(page)
   await page.emulateMedia({ reducedMotion: 'no-preference' })
   await page.goto('/')
@@ -3485,6 +3709,11 @@ test('magnifies the Dock without relayout and minimizes with native transform an
         ),
     )
     .toBe(true)
+  return dock
+}
+
+test('magnifies the Dock without relayout under 4x CPU throttling', async ({ page }, testInfo) => {
+  const dock = await openAnimatedDock(page)
   const client = await page.context().newCDPSession(page)
   await client.send('Performance.enable')
   await client.send('Emulation.setCPUThrottlingRate', { rate: 4 })
@@ -3500,6 +3729,8 @@ test('magnifies the Dock without relayout and minimizes with native transform an
   }
   await page.mouse.move(40, 60)
   const after = await metrics()
+  await client.send('Emulation.setCPUThrottlingRate', { rate: 1 })
+  await client.detach()
   const delta = Object.fromEntries(
     ['LayoutCount', 'LayoutDuration', 'RecalcStyleDuration', 'ScriptDuration', 'TaskDuration'].map((key) => {
       const start = before.get(key)
@@ -3513,8 +3744,12 @@ test('magnifies the Dock without relayout and minimizes with native transform an
     contentType: 'application/json',
   })
   expect(delta.LayoutCount).toBeLessThan(10)
+})
 
+test('minimizes with native transform animation and restores the original window bounds', async ({ page }) => {
+  const dock = await openAnimatedDock(page)
   const tengri = page.getByRole('region', { name: 'Tengri window', includeHidden: true })
+  await expect(tengri).toBeVisible()
   const wrapper = tengri.locator('..')
   const normalBounds = await tengri.boundingBox()
   const nativeTransforms = await wrapper.evaluateHandle((element) => {
@@ -3541,7 +3776,6 @@ test('magnifies the Dock without relayout and minimizes with native transform an
   await expect.poll(() => tengri.boundingBox()).toEqual(normalBounds)
   await expect(tengri.getByRole('textbox', { name: 'Message your agent' })).toBeEnabled()
   await nativeTransforms.dispose()
-  await client.detach()
 })
 
 test('tracks the pointer during dragging without repeated desktop layout reads or release snapback', async ({
@@ -3725,7 +3959,7 @@ for (const recovery of ['automatic', 'refresh'] as const) {
     const fixture = await mockTengri(page, {
       agent: {
         ...readyAgent,
-        phase: 'sleeping',
+        phase: 'stopped',
         conditions: [
           {
             type: 'Ready',
@@ -3745,22 +3979,24 @@ for (const recovery of ['automatic', 'refresh'] as const) {
     if (recovery === 'automatic') await page.clock.fastForward(2_000)
     else await paused.getByRole('button', { name: 'Try Again' }).click()
     await expect(exactButton(page, 'Open Settings')).toBeVisible()
-    expect(fixture.calls('resume-agent')).toEqual([])
+    expect(fixture.calls('start-agent')).toEqual([])
   })
 }
 
-test('renders truthful booting, sleeping, and failed lifecycle states', async ({ page }) => {
-  await visitDesktop(page, { agent: { ...readyAgent, phase: 'sleeping' } })
-  await expect(page.getByRole('dialog', { name: 'Tengri is sleeping' })).toBeVisible()
+test('automatically opens a stopped workspace and shows truthful booting and failure states', async ({ page }) => {
+  const mock = await visitDesktop(page, { agent: { ...readyAgent, phase: 'stopped' } })
+  await expect(desktopDock(page)).toBeVisible()
+  expect(mock.calls('start-agent')).toHaveLength(1)
 
-  await page.unrouteAll({ behavior: 'wait' })
-  await mockTengri(page, { agent: { ...readyAgent, phase: 'booting' } })
+  // Keep the routes installed while the first desktop can still be fetching chats.
+  mock.setAgent({ ...readyAgent, phase: 'booting' })
   await page.reload()
   await expect(page.getByRole('status', { name: 'Booting your microVM' })).toBeVisible()
 
-  await page.unrouteAll({ behavior: 'wait' })
-  const mock = await mockTengri(page, {
-    agent: { ...readyAgent, phase: 'failed', message: 'Guest readiness probe failed without fabricated progress.' },
+  mock.setAgent({
+    ...readyAgent,
+    phase: 'failed',
+    message: 'Guest readiness probe failed without fabricated progress.',
   })
   await page.reload()
   const staleDesktopId = '0123456789abcdef0123456789abcdef'
@@ -3837,19 +4073,22 @@ test('refreshes a failed agent without requesting unsupported recovery or deleti
   await failed.getByRole('button', { name: 'Refresh Status' }).click()
   await expect.poll(() => mock.getSnapshotRequestCount()).toBeGreaterThan(snapshotsBeforeRefresh)
   await expect(failed).toBeVisible()
-  expect(mock.calls('sleep-agent')).toHaveLength(0)
+  expect(mock.calls('start-agent')).toHaveLength(0)
   expect(mock.calls('delete-agent')).toHaveLength(0)
   await expect(failed.getByRole('button', { name: 'Delete Failed Agent' })).toBeVisible()
 })
 
-test('backs off failed snapshot polls after the cached idle deadline', async ({ page }) => {
+test('ignores a retired idle deadline and backs off failed snapshot polls', async ({ page }) => {
   await page.clock.install({ time: new Date('2026-08-26T12:34:00.000Z') })
-  const mock = await visitDesktop(page, { agent: { ...readyAgent, idleDeadline: '2026-08-26T12:33:00.000Z' } })
+  const oldAgent = { ...readyAgent, idleDeadline: '2026-08-26T12:33:00.000Z', power: { idleTimeoutMinutes: 1 } }
+  const mock = await visitDesktop(page, { agent: oldAgent })
   await expect(desktopDock(page)).toBeVisible()
   const initialRequests = mock.getSnapshotRequestCount()
   mock.failNextSnapshots(2)
 
   await page.clock.fastForward(1_100)
+  expect(mock.getSnapshotRequestCount()).toBe(initialRequests)
+  await page.clock.fastForward(30_000)
   await expect.poll(() => mock.getSnapshotRequestCount()).toBe(initialRequests + 1)
   await expect(page.getByText('Connection interrupted. Using the last confirmed agent state.')).toBeVisible()
   for (let attempt = 1; attempt <= 2; attempt += 1) {
@@ -3857,14 +4096,14 @@ test('backs off failed snapshot polls after the cached idle deadline', async ({ 
     await page.clock.runFor(5_000)
     expect(await page.evaluate(() => Date.now())).toBeGreaterThanOrEqual(before + 5_000)
     expect(mock.getSnapshotRequestCount()).toBe(initialRequests + attempt)
-    if (attempt === 2) mock.setAgent({ ...readyAgent, phase: 'sleeping' })
+    if (attempt === 2) mock.setAgent({ ...readyAgent, phase: 'booting' })
     await page.clock.fastForward(26_000)
     await expect.poll(() => mock.getSnapshotRequestCount()).toBe(initialRequests + attempt + 1)
   }
-  await expect(page.getByRole('dialog', { name: 'Tengri is sleeping' })).toBeVisible()
+  await expect(page.getByRole('status', { name: 'Booting your microVM' })).toBeVisible()
 })
 
-for (const recoveredState of ['sleeping', 'signed out'] as const) {
+for (const recoveredState of ['paused', 'signed out'] as const) {
   test(`recovers a desktop after repeated identical snapshot failures to ${recoveredState}`, async ({ page }) => {
     await page.clock.install({ time: new Date('2026-08-26T12:34:00.000Z') })
     const mock = await visitDesktop(page)
@@ -3878,13 +4117,29 @@ for (const recoveredState of ['sleeping', 'signed out'] as const) {
       await expect(page.getByText('Connection interrupted. Using the last confirmed agent state.')).toBeVisible()
     }
 
-    if (recoveredState === 'sleeping') mock.setAgent({ ...readyAgent, phase: 'sleeping' })
+    if (recoveredState === 'paused')
+      mock.setAgent({
+        ...readyAgent,
+        phase: 'stopped',
+        conditions: [
+          {
+            type: 'Ready',
+            status: 'False',
+            reason: 'AuthorizationPaused',
+            message: 'Authorization is recovering',
+            lastTransitionAt: '2026-08-26T00:01:00Z',
+          },
+        ],
+      })
     else mock.setAuthenticated(false)
     await page.clock.fastForward(31_000)
     await expect.poll(() => mock.getSnapshotRequestCount()).toBe(initialRequests + 3)
     await expect(
-      page.getByRole('dialog', { name: recoveredState === 'sleeping' ? 'Tengri is sleeping' : 'Sign in to Tengri' }),
+      page.getByRole('dialog', {
+        name: recoveredState === 'paused' ? 'Tengri is temporarily paused' : 'Sign in to Tengri',
+      }),
     ).toBeVisible()
+    expect(mock.calls('start-agent')).toHaveLength(0)
     expect(mock.calls('delete-agent')).toHaveLength(0)
   })
 }
@@ -3921,6 +4176,8 @@ test('shows native-feeling unauthenticated and create-agent states', async ({ pa
   await visitDesktop(page, { authenticated: false })
   const signIn = page.getByRole('dialog', { name: 'Sign in to Tengri' })
   await expect(signIn).toBeVisible()
+  await expect(page.getByText('Private workspace', { exact: true })).toHaveCount(0)
+  await expect(page.locator('[data-tengri-gate] header svg')).toHaveCount(1)
   const signInControls = signIn.getByRole('group', { name: 'Window controls' }).getByRole('button')
   await expect(signInControls).toHaveCount(3)
   for (const button of await signInControls.all()) await expect(button).toBeDisabled()
@@ -4244,10 +4501,12 @@ for (const app of ['Finder', 'Chrome', 'Tengri', 'Code', 'Terminal', 'Settings']
     for (const [index, color] of colors.entries()) {
       const button = buttons.nth(index)
       const light = button.locator(':scope > span')
+      await expect(button).toHaveCSS('cursor', 'default')
       await expect(light).toHaveCSS('background-color', color)
+      await expect(light).toHaveCSS('background-image', /linear-gradient/)
       await expect(light).toHaveCSS('width', '14px')
       await expect(light).toHaveCSS('height', '14px')
-      await expect(light.locator(':scope > span')).toHaveCSS('opacity', '0')
+      await expect(light.locator('svg')).toHaveCSS('opacity', '0')
       const target = await button.boundingBox()
       if (!target) throw new Error(`${app} window control is missing`)
       expect(target.width).toBeGreaterThanOrEqual(24)
@@ -4263,7 +4522,7 @@ for (const app of ['Finder', 'Chrome', 'Tengri', 'Code', 'Terminal', 'Settings']
     await controls.screenshot({ path: testInfo.outputPath(`${app.toLowerCase()}-controls-idle.png`) })
     await controls.getByRole('button', { name: `Minimize ${app}` }).hover()
     for (const button of await buttons.all()) {
-      await expect(button.locator(':scope > span > span')).toHaveCSS('opacity', '1')
+      await expect(button.locator('svg')).toHaveCSS('opacity', '1')
     }
     await controls.screenshot({ path: testInfo.outputPath(`${app.toLowerCase()}-controls-hover.png`) })
     await controls.getByRole('button', { name: `Maximize ${app}` }).click()
@@ -4287,6 +4546,7 @@ for (const app of ['Finder', 'Chrome', 'Tengri', 'Code', 'Terminal', 'Settings']
       .evaluateAll((elements) => elements.map((light) => getComputedStyle(light).backgroundColor))
     expect(new Set(inactiveColors).size).toBe(1)
     expect(colors).not.toContain(inactiveColors[0])
+    await expect(buttons.first().locator(':scope > span')).toHaveCSS('background-image', 'none')
     await exactButton(dock, `Open ${app}`).click()
     await controls.getByRole('button', { name: `Close ${app}` }).press('Enter')
     await expect(frame).toHaveCount(0)
@@ -4475,6 +4735,8 @@ test('keeps Dock tooltips above magnified artwork, centers idle icons, and stays
   const expectWithinViewport = async (button: Locator) => {
     const tooltip = button.locator('[role="tooltip"]')
     await expect(tooltip).toHaveCSS('opacity', '1')
+    await expect(tooltip).toBeInViewport({ ratio: 0.99 })
+    await expect(button.locator('img')).toBeInViewport({ ratio: 0.99 })
     const bounds = await tooltip.boundingBox()
     if (!bounds) throw new Error('Dock tooltip is missing')
     expect(bounds.x).toBeGreaterThanOrEqual(0)
@@ -4531,6 +4793,7 @@ test('keeps a wide focused Dock tooltip within the viewport while neighbouring i
   await expect.poll(async () => (await code.locator('img').boundingBox())?.width ?? 0).toBeGreaterThan(70)
   await expect(finder).toBeFocused()
   await expect(tooltip).toHaveCSS('opacity', '1')
+  await expect(tooltip).toBeInViewport({ ratio: 0.99 })
   const bounds = await tooltip.boundingBox()
   if (!bounds) throw new Error('Focused Dock tooltip is missing')
   expect(bounds.x).toBeGreaterThanOrEqual(0)
@@ -4721,19 +4984,16 @@ test('renders focused macOS settings panes with accessible navigation', async ({
   await openSettingsPane(settings, 'About')
   await expect(settings.getByText('Firecracker')).toBeVisible()
   await expect(settings.getByLabel('Sleep when inactive')).toHaveCount(0)
-  await openSettingsPane(settings, 'Power & Sleep')
-  await expect(settings.getByLabel('Sleep when inactive').locator('[data-slot="select-value"]')).toHaveText(
-    'After 1 hour',
-  )
+  await expect(settings.getByText('Power & Sleep')).toHaveCount(0)
   expect(fixture.calls('codex-account')).toHaveLength(accountRequests)
   await settings.getByRole('button', { name: 'Back to General' }).click()
   await expect(exactButton(settings, 'Open About')).toBeVisible()
-  await settings.getByRole('textbox', { name: 'Search Settings' }).fill('sleep')
+  await settings.getByRole('textbox', { name: 'Search Settings' }).fill('about')
   await expect(settings.getByRole('navigation', { name: 'Settings sections' }).getByRole('button')).toHaveCount(1)
-  await openSettingsPane(settings, 'Power & Sleep')
+  await openSettingsPane(settings, 'About')
   await page.setViewportSize({ width: 390, height: 680 })
   await settings.getByRole('button', { name: 'Maximize Settings' }).click()
-  await expect(settings.getByLabel('Sleep when inactive')).toBeVisible()
+  await expect(settings.getByText('Firecracker')).toBeVisible()
   await settings.getByRole('button', { name: 'Back to General' }).click()
   await exactButton(settings, 'Open About').click()
   await expect(settings.getByText('Firecracker')).toBeVisible()
@@ -4744,64 +5004,28 @@ test('renders focused macOS settings panes with accessible navigation', async ({
   ).toEqual([])
 })
 
-test('saves the sleep timeout immediately and reads it back after reload', async ({ page }) => {
-  const fixture = await visitDesktop(page)
-  const settings = await openSettings(page, 'Power & Sleep')
-  const timeout = settings.getByLabel('Sleep when inactive')
-  await timeout.focus()
-  await selectOption(page, timeout, 'After 1 minute')
-  await expect.poll(() => fixture.getAgent()?.power.idleTimeoutMinutes).toBe(1)
-  await expect(timeout).toBeEnabled()
-  await expect(timeout).toBeFocused()
-  await page.reload()
-  await exactButton(page, 'Open Settings').click()
-  await openSettingsPane(settings, 'Power & Sleep')
-  await expect(timeout.locator('[data-slot="select-value"]')).toHaveText('After 1 minute')
-  await selectOption(page, timeout, 'Never')
-  await expect.poll(() => fixture.getAgent()?.power.idleTimeoutMinutes).toBe(0)
-  await expect(timeout).toBeEnabled()
-  await selectOption(page, timeout, 'After 1 hour')
-  await expect.poll(() => fixture.getAgent()?.power.idleTimeoutMinutes).toBe(60)
-  expect(fixture.calls('update-power-settings').map((action) => action.power)).toEqual([
-    { idleTimeoutMinutes: 1 },
-    { idleTimeoutMinutes: 0 },
-    { idleTimeoutMinutes: 60 },
-  ])
-})
-
-test('keeps a failed sleep preference visible and retries the same value', async ({ page }) => {
-  const fixture = await mockTengri(page)
-  let fail = true
-  const started = Promise.withResolvers<void>()
-  const release = Promise.withResolvers<void>()
-  await page.route('**/api/tengri', async (route) => {
-    if (
-      route.request().method() === 'POST' &&
-      route.request().postDataJSON()?.action === 'update-power-settings' &&
-      fail
-    ) {
-      fail = false
-      started.resolve()
-      await release.promise
-      await replyWithError(route, 503, 'Sleep settings could not be saved')
-    } else await route.fallback()
+test('opens a previously stopped workspace once across refreshes and keeps it running', async ({ page }) => {
+  await page.clock.install()
+  const mock = await visitDesktop(page, {
+    agent: { ...readyAgent, phase: 'stopped' },
+    holdLifecycleAction: 'start-agent',
   })
-  await page.goto('/')
-  const settings = await openSettings(page, 'Power & Sleep')
-  const timeout = settings.getByLabel('Sleep when inactive')
-  await selectOption(page, timeout, 'After 5 minutes')
-  await started.promise
-  await openSettingsPane(settings, 'About')
-  release.resolve()
-  await expect(timeout).toBeEnabled()
-  await expect(exactButton(settings.getByRole('navigation', { name: 'Settings sections' }), 'About')).toBeFocused()
-  await openSettingsPane(settings, 'Power & Sleep')
-  await expect(settings.getByRole('alert')).toContainText('Sleep settings could not be saved')
-  await expect(timeout.locator('[data-slot="select-value"]')).toHaveText('After 5 minutes')
-  expect(fixture.getAgent()?.power.idleTimeoutMinutes).toBe(60)
-  await settings.getByRole('button', { name: 'Try Again' }).click()
-  await expect.poll(() => fixture.getAgent()?.power.idleTimeoutMinutes).toBe(5)
-  await expect(settings.getByRole('alert')).toHaveCount(0)
+  try {
+    await mock.waitForHeldLifecycleAction()
+    await expect(page.getByRole('status', { name: 'Opening your workspace' })).toBeVisible()
+    await expect(page.getByRole('button', { name: /wake|resume agent/i })).toHaveCount(0)
+    await page.clock.fastForward(31_000)
+    expect(mock.calls('start-agent')).toHaveLength(1)
+  } finally {
+    mock.releaseHeldLifecycleAction()
+  }
+  await expect(desktopDock(page)).toBeVisible()
+  await page.reload()
+  await expect(desktopDock(page)).toBeVisible()
+  await page.clock.fastForward(61 * 60_000)
+  await expect(desktopDock(page)).toBeVisible()
+  expect(mock.calls('start-agent')).toHaveLength(1)
+  expect(mock.calls('delete-agent')).toHaveLength(0)
 })
 
 test('cancels an obsolete workspace access refresh when another settings pane is selected', async ({ page }) => {
@@ -4908,18 +5132,18 @@ test('prepares suggested prompts and grows multiline drafts without sending them
   await expect.poll(async () => (await prompt.boundingBox())!.height).toBeGreaterThan(initialHeight)
   expect((await prompt.boundingBox())!.height).toBeLessThanOrEqual(160)
   expect(mock.calls('send-turn')).toHaveLength(0)
-  await selectOption(page, tengri.getByRole('combobox', { name: 'Model', exact: true }), 'GPT-5.6 Luna')
-  await selectOption(page, tengri.getByRole('combobox', { name: 'Reasoning effort' }), 'Medium')
+  await selectOption(page, tengri.getByRole('combobox', { name: 'Model', exact: true }), 'GPT-6.2 Sol')
+  await chooseEffort(page, tengri.getByRole('button', { name: /^Reasoning effort,/ }), 'Medium')
   await page.setViewportSize({ width: 390, height: 680 })
   await expect(tengri.getByRole('combobox', { name: 'Model', exact: true })).toBeInViewport()
-  await expect(tengri.getByRole('combobox', { name: 'Reasoning effort' })).toBeInViewport()
+  await expect(tengri.getByRole('button', { name: /^Reasoning effort,/ })).toBeInViewport()
   await expect(tengri.getByRole('button', { name: 'Send message' })).toBeInViewport()
   expect(await tengri.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
   await prompt.press('Enter')
   await expect
     .poll(() => mock.calls('send-turn')[0])
     .toMatchObject({
-      model: 'gpt-5.6-luna',
+      model: 'gpt-6.2-sol',
       reasoningEffort: 'medium',
       text: Array.from({ length: 12 }, (_, index) => `Draft line ${index + 1}`).join('\n'),
     })
@@ -5037,14 +5261,24 @@ test('coalesces Mermaid streaming updates before rendering the latest source', a
       }
     }).observe(document.body, { childList: true })
   })
+  // Keep each delta on a separate frame, but inside the 150 ms debounce
+  // even when a loaded CI runner takes longer than that between commands.
+  await page.clock.install({ time: new Date('2026-09-08T12:00:00Z') })
+  await page.clock.pauseAt(new Date('2026-09-08T12:00:01Z'))
   const event = codexEvent({ itemId: 'burst', method: 'item/agentMessage/delta' })
   await emitCodexEvent(page, { ...event, sequence: 1, text: '```mermaid\nflowchart LR\nA[Start]\n' })
   for (let sequence = 2; sequence <= 9; sequence++) {
-    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())))
+    await page.clock.runFor(16)
     await emitCodexEvent(page, { ...event, sequence, text: `A --> N${sequence}[Update ${sequence}]\n` })
   }
   await emitCodexEvent(page, { ...event, sequence: 10, text: 'A --> Z[Latest burst]\n```' })
+  // Flush the last event through the stream's animation frame before
+  // unfreezing the diagram timer. The total simulated burst takes 144 ms.
+  await page.clock.runFor(16)
   const response = page.getByRole('article', { name: 'Codex response' }).last()
+  await expect(response).toContainText('Latest burst')
+  await page.clock.runFor(150)
+  await page.clock.resume()
   await expect(response.getByRole('img', { name: 'Mermaid diagram', exact: true })).toContainText('Latest burst')
   expect(
     await page.evaluate(() => (window as typeof window & { mermaidRenders?: string[] }).mermaidRenders),
@@ -5527,12 +5761,13 @@ for (const failure of [
     })
     await page.goto('/')
     const sidebar = page.getByTestId('agent-conversation-sidebar')
-    await expect(sidebar.getByRole('alert')).toHaveText(failure.body.error)
+    const blocked = failure.status === 403
+    await expect(sidebar.getByRole('alert')).toHaveText(blocked ? 'Chats unavailable' : failure.body.error)
     const deniedReads = reads
     await page.waitForTimeout(2500)
     expect(reads).toBe(deniedReads)
     denied = false
-    await exactButton(sidebar, 'Retry chats').click()
+    await exactButton(sidebar, blocked ? 'Reload chats' : 'Retry chats').click()
     await expect(exactButton(sidebar, 'Readable chat')).toBeVisible()
     await expect(sidebar.getByRole('alert')).toHaveCount(0)
   })
@@ -5695,8 +5930,17 @@ test('stops idle chat polling while retaining minute-level connection checks', a
   expect(mock.calls('active-codex-runs')).toHaveLength(1)
   // ReadyDesktop independently checks all conversations once per minute before
   // renewing platform connections, including when chat windows are closed.
+  // A request in the fixture log can still be in flight. The next interval
+  // deliberately skips its check while the preceding request is pending.
+  const checked = page.waitForEvent('requestfinished', {
+    predicate: (request) =>
+      request.url().endsWith('/api/tengri') &&
+      request.method() === 'POST' &&
+      request.postDataJSON()?.action === 'active-codex-runs',
+  })
   await page.clock.runFor(31_000)
-  await expect.poll(() => mock.calls('active-codex-runs').length).toBe(2)
+  await checked
+  expect(mock.calls('active-codex-runs')).toHaveLength(2)
   await page.clock.runFor(60_000)
   await expect.poll(() => mock.calls('active-codex-runs').length).toBe(3)
 })
@@ -5842,6 +6086,65 @@ test('runs conversations concurrently while retaining each conversation draft an
   await expect(composer).toHaveValue('Second draft')
   await expect(tengri.getByRole('list', { name: 'Image attachments' })).toHaveCount(0)
   expect(mock.calls('interrupt-turn')).toHaveLength(0)
+})
+
+test('keeps command activity in its own chat when earlier history moves the groups', async ({ page }) => {
+  const mock = await visitDesktop(page, {
+    savedThread: 'thread-1',
+    threadStore: { threads: [savedChat('thread-1', 'Check the build', 1)] },
+    resumeThreadRawJson: codexHistory([
+      completedTurn('turn-0', [
+        { id: 'setup', type: 'commandExecution', aggregatedOutput: 'Installed dependencies.' },
+        agentMessage('intro', 'Ready to check.'),
+      ]),
+    ]),
+    earlierHistory: {
+      cursor: 'earlier',
+      rawJson: codexHistory([completedTurn('turn-0', [agentMessage('older', 'Workspace setup complete.')])]),
+    },
+  })
+  const chat = desktopWindow(page, 'Tengri')
+  const log = chat.getByRole('log', { name: 'Conversation' })
+  const commands = exactButton(log, 'Ran commands')
+  await expect(composerInput(chat)).toBeEditable()
+  const call = { itemId: 'build', method: 'item/started', kind: 'tool-call' as const, text: 'bun run build' }
+  const result = { itemId: 'build', kind: 'tool-output' as const, text: 'Build succeeded.' }
+  await emitCodexEvents(page, [
+    { ...call, sequence: 1 },
+    { sequence: 2, itemId: 'commentary', text: 'Checking the build.' },
+    { ...result, sequence: 3 },
+  ])
+  await expect(commands).toHaveCount(3)
+  await commands.nth(1).click()
+  await expect(log.getByText('Ran bun run build', { exact: true })).toBeVisible()
+  await exactButton(chat, 'Load earlier messages').click()
+  await expect(log.getByText('Workspace setup complete.')).toBeVisible()
+  await expect(commands).toHaveCount(3)
+  await expect(commands.nth(1)).toHaveAttribute('aria-expanded', 'true')
+  await commands.last().click()
+  await expect(log.getByRole('article', { name: 'Codex output' })).toBeVisible()
+
+  await exactButton(chat, 'New conversation').click()
+  await expect(chat.getByRole('heading', { name: 'What should we build?' })).toBeInViewport()
+  await expect(log).toBeEmpty()
+  await expect(composerInput(chat)).toBeFocused()
+  await emitCodexEvents(page, [
+    { ...result, sequence: 4, itemId: 'late' },
+    { sequence: 5, threadId: '', kind: 'thread-state', method: 'turn/started' },
+    { ...call, sequence: 6, threadId: '' },
+    { ...result, sequence: 7, threadId: '', turnId: '' },
+    { sequence: 8, threadId: '', turnId: '', kind: 'thread-state', method: 'thread/status/changed', text: 'idle' },
+  ])
+  await afterPaint(page)
+  await expect(log).toBeEmpty()
+  await expect(chat.getByRole('textbox', { name: 'Message your agent' })).toBeFocused()
+  await expect(chat.getByRole('heading', { name: 'What should we build?' })).toBeInViewport()
+  expect(mock.calls('create-thread', 'send-turn')).toHaveLength(0)
+  await chat.locator('[data-conversation-id="thread-1"]').click()
+  await expect(log.getByText('Ready to check.')).toBeVisible()
+  await expect(commands).toHaveCount(1)
+  await commands.click()
+  await expect(log.getByRole('article', { name: 'Codex output' })).toContainText('Installed dependencies.')
 })
 
 test('retains draft conversation notices after assigning its first server thread identifier', async ({ page }) => {
@@ -6361,11 +6664,17 @@ test('keeps the composer stable while typing and resizing multiline drafts', asy
         (window as typeof window & { __composerResizeState: { observations: number } }).__composerResizeState
           .observations,
     )
-  await expect.poll(observationCount).toBeGreaterThan(0)
+  const nativeSizing = await page.evaluate(() => CSS.supports('field-sizing: content'))
+  if (nativeSizing) expect(await observationCount()).toBe(0)
+  else await expect.poll(observationCount).toBeGreaterThan(0)
   const observations = await observationCount()
   await prompt.pressSequentially('A draft that stays in place', { delay: 20 })
   await expect(prompt).toBeFocused()
   await expect(prompt).toHaveValue('A draft that stays in place')
+  if (nativeSizing) {
+    await expect(prompt).toHaveCSS('field-sizing', 'content')
+    expect(await prompt.evaluate((node) => node.style.height)).toBe('')
+  }
   expect(await observationCount()).toBe(observations)
   await prompt.fill('Line of a long draft\n'.repeat(16))
   await expect(prompt).toHaveCSS('height', '160px')
@@ -6383,6 +6692,35 @@ test('keeps the composer stable while typing and resizing multiline drafts', asy
   await prompt.pressSequentially(' more', { delay: 20 })
   await expect(prompt).toBeFocused()
   expect(await observationCount()).toBe(observations)
+})
+
+test('sizes and sends the latest draft when the browser needs measured textarea heights', async ({ page }) => {
+  const mock = await mockTengri(page)
+  await page.addInitScript(() => {
+    const supports = CSS.supports.bind(CSS)
+    CSS.supports = (property: string, value?: string) => {
+      if (property.startsWith('field-sizing')) return false
+      return value === undefined ? supports(property) : supports(property, value)
+    }
+  })
+  await page.goto('/')
+  await page.addStyleTag({ content: 'textarea { field-sizing: fixed !important; }' })
+  const win = desktopWindow(page, 'Tengri')
+  const prompt = composerInput(win)
+  await expect(prompt).toBeEditable()
+  await prompt.fill('First line\n'.repeat(14))
+  await expect(prompt).toHaveCSS('height', '160px')
+  await prompt.fill('   ')
+  await expect(prompt).toHaveCSS('height', '48px')
+  await expect(exactButton(win, 'Send message')).toBeDisabled()
+  await prompt.fill('First')
+  await prompt.press('Shift+Enter')
+  await prompt.pressSequentially('second')
+  await expect(exactButton(win, 'Send message')).toBeEnabled()
+  await prompt.press('Enter')
+  await expect.poll(() => mock.calls('send-turn').length).toBe(1)
+  expect(mock.calls('send-turn')[0]).toMatchObject({ text: 'First\nsecond' })
+  await expect(prompt).toHaveValue('')
 })
 
 test('batches streamed updates without rebuilding scroll observers', async ({ page }, testInfo) => {
@@ -6740,6 +7078,25 @@ test('preserves the reading position while new events arrive and returns to the 
   await expect
     .poll(() => conversation.evaluate((element) => element.scrollHeight - element.scrollTop - element.clientHeight))
     .toBeLessThan(2)
+
+  // Scroll between a streamed DOM update and the browser's resize notification.
+  await conversation.evaluate((element) => {
+    const observer = new MutationObserver(() => {
+      if (!element.textContent?.includes('Another streamed paragraph.')) return
+      observer.disconnect()
+      element.scrollTop = 0
+    })
+    observer.observe(element, { childList: true, characterData: true, subtree: true })
+  })
+  await emitCodexEvent(page, {
+    sequence: 3,
+    itemId: 'answer-new',
+    method: 'item/agentMessage/delta',
+    text: '\n\nAnother streamed paragraph.\n'.repeat(8),
+  })
+  await expect(tengri.getByRole('button', { name: 'Jump to latest' })).toBeVisible()
+  await afterPaint(page)
+  expect(await conversation.evaluate((element) => element.scrollTop)).toBe(0)
 })
 
 test('makes device login readable and copyable at desktop and narrow widths', async ({ page }) => {
@@ -6993,14 +7350,19 @@ test('retains pasted images and text after a failed send and supports retry', as
   await expect(prompt).toHaveValue('Inspect this screenshot')
   await expect(page.getByRole('list', { name: 'Image attachments' }).getByRole('img')).toHaveCount(1)
   const original = mock.calls('send-turn')[0]
-  await selectOption(page, page.getByRole('combobox', { name: 'Reasoning effort' }), 'Medium')
+  await page.getByRole('button', { name: /^Reasoning effort,/ }).click()
+  await exactButton(page, 'Fast mode').click()
+  await page.keyboard.press('Escape')
+  await chooseEffort(page, page.getByRole('button', { name: /^Reasoning effort,/ }), 'Medium')
   await exactButton(page, 'Send message').click()
   await expect.poll(() => mock.calls('send-turn').length).toBe(2)
   const retry = mock.calls('send-turn')[1]
   expect(retry.operationId).toBe(original?.operationId)
   expect(retry.model).toBe(original?.model)
   expect(retry.reasoningEffort).toBe(original?.reasoningEffort)
-  await expect(page.getByText('This retry uses the original message model and reasoning settings.')).toBeVisible()
+  expect(original?.fastMode).toBe(false)
+  expect(retry.fastMode).toBe(original?.fastMode)
+  await expect(page.getByText('This retry uses the original model, reasoning effort and speed.')).toBeVisible()
   await expect(page.getByRole('list', { name: 'Image attachments' })).toHaveCount(0)
 })
 
@@ -7485,7 +7847,7 @@ test.describe('touch file previews', () => {
 })
 
 test('keeps image examples in command output as text without requesting missing previews', async ({ page }) => {
-  await mockTengri(page)
+  await mockTengri(page, { savedThread: 'thread-1' })
   const imageReads: string[] = []
   await page.route('**/api/tengri/attachments?*', (route) => {
     imageReads.push(route.request().url())
@@ -7550,7 +7912,9 @@ test('keeps replayed logging diagnostics out of chat while retaining ordinary wa
   await expect(chat.getByRole('alert')).toContainText('This turn failed')
 })
 
-test('shows native image generation live and restores its inline preview and link', async ({ page }) => {
+test('shows native image generation live and restores its inline preview and link @workspace-image', async ({
+  page,
+}) => {
   const path = '/home/nanoagent/.codex/generated_images/thread-cat/exec-cat.png'
   const png = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
@@ -7633,7 +7997,7 @@ test('shows native image generation live and restores its inline preview and lin
 })
 
 test('renders workspace images sent by the agent inline and in file tabs', async ({ page }) => {
-  const mock = await mockTengri(page)
+  const mock = await mockTengri(page, { savedThread: 'thread-1' })
   const png = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
     'base64',
@@ -8220,7 +8584,9 @@ for (const resolution of ['local response', 'server event'] as const) {
   }
 }
 
-test('recovers the exact durable run and pending approval with empty browser storage', async ({ page }) => {
+test('recovers the exact durable run and pending approval with empty browser storage @workspace-restore', async ({
+  page,
+}) => {
   const runId = '33333333-3333-4333-8333-333333333333'
   const mock = await mockTengri(page, {
     durableRun: codexRun(runId, 'thread-recovered', {
@@ -8513,7 +8879,7 @@ test('shows concise response activity and keeps detailed waiting reasons collaps
   await expect(chat.getByRole('heading', { name: 'What should we build?' })).toHaveCount(0)
 
   await expect(chat.getByText('Run accepted. Waiting for the agent.', { exact: true })).toHaveCount(0)
-  run.state = { phase: 'waiting_for_guest', reason: 'waiting to protect the active run from automatic sleep' }
+  run.state = { phase: 'waiting_for_guest', reason: 'waiting for the authorized guest' }
   await expect(chat.getByLabel('Agent status', { exact: true })).toHaveText('Connecting')
   await expect(chat.getByRole('status', { name: 'Agent activity' })).toHaveCount(0)
   await expect(chat.getByText(run.state.reason, { exact: true })).not.toBeVisible()
@@ -9603,6 +9969,7 @@ for (const width of [320, 390, 430]) {
           page.locator('[data-tengri-dock-container]').evaluate((element) => element.getBoundingClientRect().height),
         )
         .toBe(0)
+      await expect(page.locator('[data-tengri-dock]')).toBeHidden()
       await expect
         .poll(() => page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth))
         .toBeLessThanOrEqual(1)
@@ -9618,6 +9985,7 @@ for (const width of [320, 390, 430]) {
         .poll(() => page.locator('main.tengri-theme').evaluate((element) => element.getBoundingClientRect().height))
         .toBe(844)
       await expect(composer).toHaveValue('Keep this unsent phone draft')
+      await expect(desktopDock(page)).toBeVisible()
       await composer.blur()
       await exactButton(chat, 'Show conversations').tap()
       const sidebar = chat.getByTestId('agent-conversation-sidebar')
@@ -10319,35 +10687,37 @@ test('AgentRun card refreshes and retains an uncertain cancellation on a narrow 
   expect(accessibility.violations).toEqual([])
 })
 
-test('enters the ready desktop immediately after resume without waiting for another inventory fetch', async ({
+test('enters the ready desktop immediately after automatic start without waiting for another inventory fetch', async ({
   page,
 }) => {
-  const mock = await mockTengri(page, { agent: { ...readyAgent, phase: 'sleeping' } })
-  let holdPostResumeSnapshots = false
-  let postResumeSnapshotFetches = 0
+  const mock = await mockTengri(page, {
+    agent: { ...readyAgent, phase: 'stopped' },
+    holdLifecycleAction: 'start-agent',
+  })
+  let holdPostStartSnapshots = false
+  let postStartSnapshotFetches = 0
   const releaseBackgroundSnapshot = requestGate()
   await page.route('**/api/tengri', async (route) => {
-    if (route.request().method() === 'GET' && holdPostResumeSnapshots) {
-      postResumeSnapshotFetches += 1
+    if (route.request().method() === 'GET' && holdPostStartSnapshots) {
+      postStartSnapshotFetches += 1
       await releaseBackgroundSnapshot.hold()
     }
     await route.fallback()
   })
 
   await page.goto('/')
-  const sleeping = page.getByRole('dialog', { name: 'Tengri is sleeping' })
-  await expect(sleeping).toBeVisible()
-  holdPostResumeSnapshots = true
-  await sleeping.getByRole('button', { name: 'Resume Agent' }).click()
+  await mock.waitForHeldLifecycleAction()
+  holdPostStartSnapshots = true
+  mock.releaseHeldLifecycleAction()
 
   // Desktop and first authenticated workspace action must succeed while the background GET /api/tengri is still held.
   const dock = desktopDock(page)
   await expect(dock).toBeVisible()
   const finder = await openDesktopApp(page, 'Finder')
   await expect(finder.getByText('README.md')).toBeVisible()
-  expect(mock.calls('resume-agent')).toHaveLength(1)
+  expect(mock.calls('start-agent')).toHaveLength(1)
   expect(mock.calls('list-files').length).toBeGreaterThan(0)
-  await expect.poll(() => postResumeSnapshotFetches).toBeGreaterThanOrEqual(1)
+  await expect.poll(() => postStartSnapshotFetches).toBeGreaterThanOrEqual(1)
 
   releaseBackgroundSnapshot.release()
 })

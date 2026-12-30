@@ -62,15 +62,41 @@ def main() -> None:
     subprocess.run(
         ["sh", "-n"], input=pod["initContainers"][0]["args"][0], text=True, check=True
     )
-    assert all(item["name"] != "ADMIN_PASSWORD" for item in pod["containers"][0]["env"])
+    for container in pod["containers"]:
+        assert all(item["name"] != "ADMIN_PASSWORD" for item in container.get("env", []))
+    updater = next(
+        item for item in pod["containers"] if item["name"] == "game-auto-updater"
+    )
+    subprocess.run(["sh", "-n"], input=updater["args"][0], text=True, check=True)
+    assert updater["securityContext"]["capabilities"] == {"drop": ["ALL"]}
+    bootstrap_cm = next(
+        item
+        for item in resources
+        if item["kind"] == "ConfigMap" and item["metadata"]["name"].startswith("pelican-bootstrap-")
+    )
+    assert "bootstrap.php" in bootstrap_cm["data"]
+    assert "auto-update.php" in bootstrap_cm["data"]
     vm = resource("VirtualMachine", "pelican-wings")["spec"]["template"]["spec"]
     interface = next(
         item for item in vm["domain"]["devices"]["interfaces"] if item["name"] == "default"
     )
     assert interface.get("macAddress"), "The retained guest needs its original network MAC"
-    assert (
-        resource("Service", "pelican-games")["spec"]["loadBalancerClass"] == "tailscale"
-    )
+    vm_ports = {(p["port"], p["protocol"]) for p in interface.get("ports", [])}
+    games_svc = resource("Service", "pelican-games")["spec"]
+    assert games_svc["loadBalancerClass"] == "tailscale"
+    svc_ports = {(p["port"], p["protocol"]) for p in games_svc.get("ports", [])}
+    games_lan_resource = resource("Service", "pelican-games-lan")
+    games_lan_annotations = games_lan_resource["metadata"].get("annotations", {})
+    assert games_lan_annotations.get("metallb.io/address-pool") == "metallb-ip-pool"
+    assert games_lan_annotations.get("metallb.io/loadBalancerIPs") == "100.100.244.185"
+    games_lan_svc = games_lan_resource["spec"]
+    assert games_lan_svc["type"] == "LoadBalancer"
+    assert games_lan_svc["externalTrafficPolicy"] == "Local"
+    lan_ports = {(p["port"], p["protocol"]) for p in games_lan_svc.get("ports", [])}
+    for required_port in ((2022, "TCP"), (10999, "UDP"), (11000, "UDP"), (34197, "UDP")):
+        assert required_port in vm_ports, f"Missing VM port {required_port}"
+        assert required_port in svc_ports, f"Missing Service port {required_port}"
+        assert required_port in lan_ports, f"Missing LAN Service port {required_port}"
     print(
         f"PASS: {len(resources)} resources; cloud-init/shell, credential parity, persistence and isolation."
     )

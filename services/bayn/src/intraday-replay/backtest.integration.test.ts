@@ -72,6 +72,7 @@ import { JevResearchPolicy } from '../jev/acceptance'
 import { writeCompiledReplayCommand } from './replay-cli.test-support'
 import { readEquityExecutionTape, EquityExecutionTapeReferenceSchema } from './equity-execution-tape'
 import { equityExecutionTapeFixture } from './equity-execution-tape.test-support'
+import { resetPublicSchema } from '../testing/postgres-schema.test-support'
 
 const durableTest = baynTestPostgresUrl === undefined || baynTestTigerBeetleAddress === undefined ? test.skip : test
 let cachedAlphaFixture: ReturnType<typeof alphaTradeReplayFixture> | undefined
@@ -489,8 +490,7 @@ durableTest.each([
         const path = `${directory}/arrivals.ndjson.gz`
         yield* fs.writeFile(path, retained.gzipped)
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
+        yield* resetPublicSchema(sql)
         const passes: BacktestPass[] = []
         const openingRisk =
           boundary === 'retained-opening-risk'
@@ -509,6 +509,7 @@ durableTest.each([
                   }),
                 ),
                 peakEquityMicros: '107000000000',
+                firstSession: { date: '2026-09-04', dayStartEquityMicros: '100001140000' },
               }
             : undefined
         const report = yield* runBacktest(
@@ -618,6 +619,9 @@ durableTest.each([
         expect(report.initialization.elapsedMs).toBeGreaterThanOrEqual(25)
         expect(report.brokerState.ledger.openingCashMicros).toBe('100000000000')
         if (openingRisk !== undefined) {
+          expect(report.sessions[0]?.reconciliation.riskContext.dayStartEquityMicros).toBe(
+            openingRisk.firstSession.dayStartEquityMicros,
+          )
           expect(report.peakEquityMicros).toBe(openingRisk.peakEquityMicros)
           expect(report.maximumObservedDrawdownMicros).toBe('7000000000')
           expect(report.netEquityChangeMicros).toBe('0')
@@ -782,8 +786,7 @@ durableTest.each([
           if (alphaFixture === null) expect(BigInt(netProfit)).toBeLessThan(0n)
         }
         if (boundary === 'retained-responses' || !prepared.requiresInference) {
-          yield* sql`DROP SCHEMA public CASCADE`
-          yield* sql`CREATE SCHEMA public`
+          yield* resetPublicSchema(sql)
           const inputPath = `${directory}/input.json`
           const receiptPath = `${directory}/source-receipt.json`
           const outputPath = `${directory}/command-output`

@@ -20,6 +20,7 @@ export enum IntradaySnapshotPurpose {
   Liquidation = 'LIQUIDATION',
   PositionCheckpoint = 'POSITION_CHECKPOINT',
   ProtectionExcursion = 'PROTECTION_EXCURSION',
+  BreadthRegime = 'BREADTH_REGIME',
 }
 
 export enum IntradayBenchmarkEvidencePolicy {
@@ -52,6 +53,8 @@ export interface IntradaySnapshotQuery {
   readonly benchmarkSymbols?: readonly string[]
   /** Quote-only execution evidence; omission keeps the full decision-time bar and trade contract. */
   readonly purpose?: IntradaySnapshotPurpose
+  /** Allow non-contiguous post-fill completed 1m bars for v52 ProtectionExcursion queries (causal lower-bound MFE). */
+  readonly allowSparseExcursionBars?: true
   readonly feed: IntradayFeed
   readonly delayClass: IntradayDelayClass
   readonly sourceTopics: {
@@ -221,9 +224,22 @@ export interface IntradayMarketSnapshot {
 export type VerifiedMarketSnapshot = StreamingVerifiedMarketSnapshot | SimulatedVerifiedMarketSnapshot
 export type MarketSnapshotReference = StreamingVerifiedSnapshotReference | SimulatedSnapshotReference
 
+export type ObservedPricingQuoteState =
+  | { readonly _tag: 'LoadSnapshot' }
+  | {
+      readonly _tag: 'TransientStaleQuote'
+      readonly symbol: string
+      readonly eventAt: string
+      readonly quoteAgeMs: number
+    }
+
 export interface IntradayMarketDataService {
   readonly check: Effect.Effect<void, OperationalError>
   readonly hasEntryFeature?: (query: IntradaySnapshotQuery) => Effect.Effect<boolean, OperationalError>
+  readonly inspectPricingQuote?: (
+    query: IntradaySnapshotQuery,
+    sustainedStaleAfterMs: number,
+  ) => Effect.Effect<ObservedPricingQuoteState, OperationalError>
   readonly loadSnapshot: (query: IntradaySnapshotQuery) => Effect.Effect<VerifiedMarketSnapshot, OperationalError>
   readonly verifyReference: (
     snapshot: StreamingMarketSnapshot | SimulatedMarketSnapshot,

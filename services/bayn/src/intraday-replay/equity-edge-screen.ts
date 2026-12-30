@@ -7,6 +7,7 @@ import { canonicalHashV1Result } from '../hash'
 import { AccountingInventorySide, prepareAccounting } from '../accounting/domain'
 import type { AccountingTransaction } from '../accounting/schema'
 import { OrderSide } from '../execution/contracts'
+import { compareCodePoint } from '../compare'
 
 export enum EquityScreenSignal {
   Momentum = 'RELATIVE_MOMENTUM',
@@ -421,7 +422,7 @@ export const equityScreenCandidates = (
     }
     result.push({ symbol, score })
   }
-  return { candidates: result.sort((a, b) => b.score - a.score || a.symbol.localeCompare(b.symbol, 'en')), exclusions }
+  return { candidates: result.sort((a, b) => b.score - a.score || compareCodePoint(a.symbol, b.symbol)), exclusions }
 }
 
 /** Serial one-position retrospective bar simulation. Its fills are scenarios, never observed executions. */

@@ -26,6 +26,7 @@ from bayn_research.experiments.alpha29_statarb import (
     Study,
     check_calendar,
 )
+from bayn_research.experiments.discovery import opening_paths
 from bayn_research.experiments.layout import EXPERIMENTS_DIR, archived_revision, committed_study_bytes
 from bayn_research.experiments.ledger import canonical_json_dumps
 from bayn_research.experiments.run_alpha29 import SOURCES, equity_panel
@@ -227,7 +228,7 @@ def run(pack_path: Path, evaluation: Path, output: Path) -> dict:
     torch.set_num_threads(CPU_THREADS)
     study = Study(bars, device="cpu")
     tape = OpeningReplay(dates, bars)
-    family, summary = {}, {}
+    family, summary = [], {}
     eligible = np.zeros(len(SYMBOLS), dtype=bool)
     targeted = eligible.copy()
     selected = None
@@ -238,7 +239,7 @@ def run(pack_path: Path, evaluation: Path, output: Path) -> dict:
         path = tape.run(
             weights, COSTS, annual_borrow=BORROW, long_only=None, rebalance_mask=events, defer_unquoted=True
         )
-        family[trial.label] = path.returns[0].tolist()
+        family.append(path)
         if trial == PRIMARY:
             selected = path.returns[COSTS.index(5)]
             for bp, realized in zip(COSTS, path.returns, strict=True):
@@ -276,8 +277,7 @@ def run(pack_path: Path, evaluation: Path, output: Path) -> dict:
     discovery = {
         "manifest": _manifest(pack.sha256, strategy_sha, record),
         "registeredCohort": record["cohort"],
-        "candidateReturns": family[PRIMARY.label],
-        "familyReturnMatrix": list(family.values()),
+        **opening_paths(family, COSTS, GRID.index(PRIMARY)),
         "incumbentSleeveReturns": baseline.T.tolist(),
         "incumbentPortfolioReturns": baseline.mean(axis=1).tolist(),
         "totalTrialsEvaluated": len(GRID),

@@ -40,7 +40,6 @@ test('runs the upstream VS Code workbench against real guest files and terminals
     memoryMib: 8192,
     workspaceGib: 32,
     uid: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
-    power: { idleTimeoutMinutes: 60 },
     nodeName: 'local',
     createdAt: '2026-09-08T00:00:00Z',
     conditions: [],

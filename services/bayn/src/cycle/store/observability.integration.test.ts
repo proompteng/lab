@@ -23,6 +23,7 @@ import { continuousExecutionPolicy, continuousMarketHours, tradingWindow } from 
 import { defaultJevProtocolDocument } from '../../jev/protocol'
 import { makeIntradayCycleDraft } from '../runner/calendar-decisions'
 import { ForwardPerformanceUnavailableReason } from '../observability'
+import { EntryAllocationReason } from '../entry-allocation-observation'
 import {
   prepareClonedPostgres,
   type PostgresTestDatabase,
@@ -135,7 +136,7 @@ const value = <A, E>(result: Result.Result<A, E>): A => {
   return result.success
 }
 
-const draft = () => {
+const draft = (entryAttemptOrdinal = 1) => {
   const calendar = value(
     makeExecutionCalendarObservation({
       schemaVersion: 'bayn.alpaca-market-calendar-observation.v2',
@@ -149,7 +150,7 @@ const draft = () => {
   const identity = value(
     makeCycleIdentity({
       schemaVersion: 'bayn.autonomous-cycle-identity.v4',
-      entryAttemptOrdinal: 1,
+      entryAttemptOrdinal,
       strategyName: 'jev',
       qualificationRunId,
       strategyProtocolHash: Result.getOrThrow(canonicalHashV1Result({ strategy: 'jev', version: 1 })),
@@ -167,7 +168,10 @@ const draft = () => {
 
 const makeRuntime = (url: string) =>
   ManagedRuntime.make(
-    Layer.mergeAll(CycleStoreLive, CycleObservabilityLive).pipe(
+    Layer.mergeAll(
+      CycleStoreLive,
+      CycleObservabilityLive({ strategyProtocolHash: draft().identity.strategyProtocolHash, maximumCycles: 2 }),
+    ).pipe(
       Layer.provideMerge(
         PostgresClientLive({
           ...fixtureConfig,
@@ -363,6 +367,272 @@ describePostgres('PostgreSQL intraday observability projection', () => {
     })
   })
 
+  test('recognizes one fresh attempt alongside disjoint protected cycles only within the active protocol', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const store = yield* CycleStore
+        const observer = yield* CycleObservability
+        yield* seedSafetyState
+        yield* store.acquire(draft(), activatedAt)
+        yield* store.acquire(draft(2), '2026-08-28T14:32:00.000Z')
+        yield* store.acquire(draft(3), '2026-08-28T14:33:00.000Z')
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            // Exercise contradictory projections without mutating the append-only execution tables.
+            yield* sql`CREATE TEMP TABLE autonomous_cycles ON COMMIT DROP AS
+              SELECT * FROM public.autonomous_cycles WHERE entry_attempt_ordinal <= 2`
+            yield* sql`CREATE TEMP TABLE intents ON COMMIT DROP AS TABLE public.intents`
+            yield* sql`CREATE TEMP TABLE orders ON COMMIT DROP AS TABLE public.orders`
+            const read = observer.read(qualificationRunId, accountId)
+            expect((yield* read).concurrentHoldings).toBeUndefined()
+            const hold = (ordinal: number, symbol: string) =>
+              Effect.gen(function* () {
+                yield* sql`UPDATE autonomous_cycles SET decision_hash = ${'a'.repeat(64)} WHERE entry_attempt_ordinal = ${ordinal}`
+                yield* sql`
+                  INSERT INTO intents (intent_id, cycle_id, account_id, authority_generation_hash, symbol, side, client_order_id, quantity_atoms, protection, state, terminal_outcome)
+                  SELECT cycle_id, cycle_id, account_id, ${authorityGenerationHash}, ${symbol}, 'BUY', cycle_id, 1000000000,
+                    '{"_tag":"Bracket","stopPriceMicros":"190000000","stopLimitPriceMicros":"189000000","profitLimitPriceMicros":"210000000"}', 'TERMINAL', 'FILLED'
+                  FROM autonomous_cycles WHERE entry_attempt_ordinal = ${ordinal}
+                `
+              })
+            yield* hold(1, 'NVDA')
+            expect((yield* read).concurrentHoldings?.[0]?.parentOrderId).toBeNull()
+            yield* sql`
+              INSERT INTO orders (account_id, intent_id, client_order_id, broker_order_id, side, symbol, status, filled_quantity_atoms)
+              SELECT account_id, intent_id, client_order_id, 'nvda-parent', side, symbol, 'FILLED', quantity_atoms FROM intents
+            `
+            expect(yield* read).toMatchObject({
+              unfinishedCycleCount: 2,
+              concurrentHoldings: [{ symbol: 'NVDA', parentOrderId: 'nvda-parent' }],
+            })
+            yield* sql`UPDATE intents SET terminal_outcome = 'CANCELED'`
+            expect((yield* read).concurrentHoldings).toBeUndefined()
+            yield* sql`UPDATE intents SET terminal_outcome = 'FILLED'`
+            yield* hold(2, 'NVDA')
+            expect((yield* read).concurrentHoldings).toBeUndefined()
+            yield* sql`UPDATE intents SET symbol = 'NFLX' WHERE cycle_id = ${draft(2).identity.cycleId}`
+            expect((yield* read).concurrentHoldings).toHaveLength(2)
+            yield* sql`UPDATE intents SET protection = NULL`
+            expect((yield* read).concurrentHoldings).toBeUndefined()
+            yield* sql`UPDATE intents SET protection = '{"_tag":"Bracket","stopPriceMicros":"190000000","stopLimitPriceMicros":"189000000","profitLimitPriceMicros":"210000000"}'`
+            yield* sql`UPDATE intents SET authority_generation_hash = ${'e'.repeat(64)}`
+            expect((yield* read).concurrentHoldings).toBeUndefined()
+            yield* sql`UPDATE intents SET authority_generation_hash = ${authorityGenerationHash}`
+            yield* sql`UPDATE autonomous_cycles SET strategy_protocol_hash = ${'b'.repeat(64)}`
+            expect((yield* read).concurrentHoldings).toBeUndefined()
+            yield* sql`UPDATE autonomous_cycles SET strategy_protocol_hash = ${draft().identity.strategyProtocolHash}`
+            expect((yield* read).concurrentHoldings).toHaveLength(2)
+            yield* sql`INSERT INTO autonomous_cycles SELECT * FROM public.autonomous_cycles WHERE entry_attempt_ordinal = 3`
+            expect((yield* read).concurrentHoldings).toBeUndefined()
+          }),
+        )
+      }),
+    )
+  })
+
+  test('tracks all released brackets from broker clocks across active cycles and delayed observations', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const store = yield* CycleStore
+        const observer = yield* CycleObservability
+        yield* seedSafetyState
+        yield* store.acquire(draft(), activatedAt)
+        yield* store.acquire(draft(2), '2026-08-28T14:32:00.000Z')
+        const read = observer.read(qualificationRunId, accountId)
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`CREATE TEMP TABLE position_snapshots ON COMMIT DROP AS TABLE public.position_snapshots`
+            // Keep the public evidence immutable. The transaction clock freezes the age at each assertion.
+            yield* sql`CREATE TEMP TABLE intents ON COMMIT DROP AS TABLE public.intents`
+            yield* sql`CREATE TEMP TABLE orders ON COMMIT DROP AS TABLE public.orders`
+            yield* sql`CREATE TEMP TABLE fills ON COMMIT DROP AS TABLE public.fills`
+            yield* sql`CREATE TEMP TABLE broker_events ON COMMIT DROP AS TABLE public.broker_events`
+            yield* sql`INSERT INTO intents (intent_id, cycle_id, account_id, symbol, side, quantity_atoms, protection, state, terminal_outcome)
+            SELECT 'entry', cycle_id, account_id, 'SMH','BUY',67000000000,'{"_tag":"Bracket"}','TERMINAL','FILLED'
+            FROM autonomous_cycles WHERE entry_attempt_ordinal = 1`
+            yield* sql`INSERT INTO broker_events (account_id, event_id, source_sequence, occurred_at, observed_at)
+            SELECT ${accountId}, name, seq, CURRENT_TIMESTAMP - age, CURRENT_TIMESTAMP
+            FROM (VALUES ('bought',1,interval '1 hour'),('stop',2,interval '120 seconds'),
+              ('pending',3,interval '0.590 seconds'),('live',4,interval '0.585 seconds'),
+              ('partial',5,interval '0.1 seconds'),('ended',6,interval '0 seconds')) AS events(name,seq,age)`
+            yield* sql`INSERT INTO orders (event_id,account_id,intent_id,broker_order_id,parent_broker_order_id,symbol,side,order_type,status,quantity_atoms,filled_quantity_atoms)
+            VALUES ('stop',${accountId},'entry','stop','parent','SMH','SELL','STOP_LIMIT','CANCELED',67000000000,0)`
+            const clear = { awaitingMs: 0, confirmedMs: 0 }
+            // Canceled unfilled entry, then a held but protected position.
+            expect((yield* read).releasedStopGap).toEqual(clear)
+            yield* sql`INSERT INTO fills (event_id,account_id,intent_id,symbol,side,quantity_atoms) VALUES ('bought',${accountId},'entry','SMH','BUY',67000000000)`
+            yield* sql`UPDATE orders SET status='PENDING' WHERE event_id='stop'`
+            expect((yield* read).releasedStopGap).toEqual(clear)
+            yield* sql`UPDATE orders SET status='CANCELED' WHERE event_id='stop'`
+            expect((yield* read).releasedStopGap).toEqual({ awaitingMs: 120000, confirmedMs: 0 })
+            yield* sql`INSERT INTO intents (intent_id, cycle_id, account_id, symbol, side, quantity_atoms, state)
+            SELECT 'exit', cycle_id, account_id, 'SMH','SELL',67000000000,'ACKNOWLEDGED'
+            FROM autonomous_cycles WHERE entry_attempt_ordinal = 2`
+            yield* sql`INSERT INTO orders (event_id,account_id,intent_id,broker_order_id,symbol,side,order_type,status,quantity_atoms,filled_quantity_atoms)
+            VALUES ('pending',${accountId},'exit','sell','SMH','SELL','LIMIT','PENDING',67000000000,0),
+              ('live',${accountId},'exit','sell','SMH','SELL','LIMIT','NEW',67000000000,0)`
+            // Same symbol on another cycle cannot close this gap. PENDING alone cannot close it either.
+            expect((yield* read).releasedStopGap?.awaitingMs).toBe(120000)
+            yield* sql`UPDATE intents SET cycle_id=(SELECT cycle_id FROM intents WHERE intent_id='entry') WHERE intent_id='exit'`
+            yield* sql`UPDATE orders SET status='PENDING' WHERE event_id='live'`
+            expect((yield* read).releasedStopGap?.awaitingMs).toBe(120000)
+            yield* sql`UPDATE orders SET status='NEW' WHERE event_id='live'`
+            expect((yield* read).releasedStopGap).toEqual({ awaitingMs: 0, confirmedMs: 119415 })
+            yield* sql`UPDATE orders SET quantity_atoms=66000000000 WHERE event_id='live'`
+            expect((yield* read).releasedStopGap).toEqual({ awaitingMs: 120000, confirmedMs: 0 })
+            yield* sql`UPDATE orders SET quantity_atoms=67000000000 WHERE event_id='live'`
+            // Delayed ingestion cannot turn a two-second broker gap into a two-minute confirmed exposure.
+            yield* sql`UPDATE broker_events SET occurred_at=CURRENT_TIMESTAMP - interval '118 seconds' WHERE event_id='live'`
+            expect((yield* read).releasedStopGap).toEqual({ awaitingMs: 0, confirmedMs: 2000 })
+            yield* sql`UPDATE broker_events SET occurred_at=occurred_at - interval '3 minutes'`
+            expect((yield* read).releasedStopGap).toEqual(clear)
+            yield* sql`UPDATE orders SET status='CANCELED' WHERE event_id='live'`
+            expect((yield* read).releasedStopGap?.awaitingMs).toBeGreaterThan(0)
+            yield* sql`INSERT INTO fills (event_id,account_id,intent_id,symbol,side,quantity_atoms) VALUES ('partial',${accountId},'exit','SMH','SELL',40000000000)`
+            expect((yield* read).releasedStopGap?.awaitingMs).toBeGreaterThan(0)
+            yield* sql`INSERT INTO position_snapshots (account_id,snapshot_id,observed_at,position_count,ingestion_order_trusted)
+              VALUES (${accountId},'flat',CURRENT_TIMESTAMP,0,true)`
+            expect((yield* read).releasedStopGap).toEqual(clear)
+            yield* sql`UPDATE position_snapshots SET observed_at=CURRENT_TIMESTAMP - interval '1 hour'`
+            expect((yield* read).releasedStopGap?.awaitingMs).toBeGreaterThan(0)
+            yield* sql`INSERT INTO fills (event_id,account_id,intent_id,symbol,side,quantity_atoms) VALUES ('ended',${accountId},'exit','SMH','SELL',27000000000)`
+            expect((yield* read).releasedStopGap).toEqual(clear)
+          }),
+        )
+      }),
+    )
+  })
+
+  test.each([
+    { name: 'a released standalone stop', original: 'StopLimit', awaitingMs: 30000, confirmedMs: 0 },
+    { name: 'a short standalone stop', original: 'EquityShortStopLimit', awaitingMs: 30000, confirmedMs: 0 },
+    { name: 'standalone coverage of a bracket', replacement: 'StopLimit', awaitingMs: 0, confirmedMs: 20000 },
+    {
+      name: 'short standalone coverage of a bracket',
+      replacement: 'EquityShortStopLimit',
+      awaitingMs: 0,
+      confirmedMs: 20000,
+    },
+    { name: 'a pending standalone stop', replacement: 'StopLimit', pending: true, awaitingMs: 30000, confirmedMs: 0 },
+    { name: 'a fill at the NEW clock', soldAt: 20, awaitingMs: 0, confirmedMs: 20000 },
+    {
+      name: 'an OCO with an undersized parent',
+      pending: true,
+      parent: 'undersized',
+      awaitingMs: 30000,
+      confirmedMs: 0,
+    },
+    { name: 'a partial exit before NEW', soldAt: 10, awaitingMs: 0, confirmedMs: 20000 },
+    { name: 'a partial exit after NEW', soldAt: 25, awaitingMs: 0, confirmedMs: 0 },
+    { name: 'a suspended stop without a parent', pending: true, awaitingMs: 30000, confirmedMs: 0 },
+    { name: 'an OCO with a working parent', pending: true, parent: 'NEW', awaitingMs: 0, confirmedMs: 21000 },
+    { name: 'an OCO with an inactive parent', pending: true, parent: 'PENDING', awaitingMs: 30000, confirmedMs: 0 },
+    { name: 'an OCO with a different parent', pending: true, parent: 'unrelated', awaitingMs: 30000, confirmedMs: 0 },
+    { name: 'an OCO after losing its parent', pending: true, parent: 'CANCELED', awaitingMs: 6000, confirmedMs: 21000 },
+    { name: 'a second release before a scrape', second: 'CANCELED', awaitingMs: 9000, confirmedMs: 20000 },
+    { name: 'a second release and recovery', second: 'NEW', awaitingMs: 0, confirmedMs: 20000 },
+  ])('retains the source-time replacement interval for $name', async (scenario) => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const read = (yield* CycleObservability).read(qualificationRunId, accountId)
+        yield* seedSafetyState
+        yield* (yield* CycleStore).acquire(draft(), activatedAt)
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`CREATE TEMP TABLE intents ON COMMIT DROP AS TABLE public.intents`
+            yield* sql`CREATE TEMP TABLE orders ON COMMIT DROP AS TABLE public.orders`
+            yield* sql`CREATE TEMP TABLE fills ON COMMIT DROP AS TABLE public.fills`
+            yield* sql`CREATE TEMP TABLE broker_events ON COMMIT DROP AS TABLE public.broker_events`
+            const short =
+              scenario.original === 'EquityShortStopLimit' || scenario.replacement === 'EquityShortStopLimit'
+            const entry = short ? 'SELL' : 'BUY'
+            const closing = short ? 'BUY' : 'SELL'
+            // The transaction clock is t=30s. Release at t=0 and vary the first replacement at t=20.
+            const replacement = scenario.replacement ?? (scenario.pending || scenario.second ? 'Oco' : null)
+            const quantity = scenario.soldAt === undefined ? 67 : 27
+            const intent = (id: string, tag: string | null, side: string, shares: number) =>
+              sql`INSERT INTO intents (intent_id, client_order_id, cycle_id, account_id, symbol, side, quantity_atoms, protection, state)
+              SELECT ${id}, ${id}, cycle_id, account_id, 'SMH', ${side}, ${shares}::bigint*1000000000,
+                CASE WHEN ${tag}::text IS NOT NULL THEN jsonb_build_object('_tag',${tag}::text) END, 'ACKNOWLEDGED'
+              FROM autonomous_cycles WHERE entry_attempt_ordinal=1`
+            yield* intent('entry', short ? 'EquityShortBracket' : 'Bracket', entry, 67)
+            if (scenario.original) yield* intent('prior', scenario.original, closing, 67)
+            if (scenario.soldAt !== undefined) yield* intent('partial', null, closing, 40)
+            yield* intent('next', replacement, closing, quantity)
+            yield* intent('last', null, closing, 67)
+            let seq = 0
+            const event = (id: string, seconds: number) => sql`
+              INSERT INTO broker_events (account_id,event_id,source_sequence,occurred_at,observed_at)
+              VALUES (${accountId},${id},${++seq},CURRENT_TIMESTAMP - ${30 - seconds}::integer * interval '1 second',CURRENT_TIMESTAMP)`
+            const order = (
+              at: number,
+              id: string,
+              owner: string,
+              status: string,
+              kind: string,
+              parent: string | null = null,
+            ) =>
+              Effect.gen(function* () {
+                const key = id + status
+                yield* event(key, at)
+                yield* sql`INSERT INTO orders (event_id,account_id,intent_id,broker_order_id,parent_broker_order_id,client_order_id,symbol,side,order_type,status,quantity_atoms,filled_quantity_atoms)
+                  SELECT ${key},account_id,intent_id,${id},${parent},client_order_id,symbol,${closing},${kind},${status},quantity_atoms,0
+                  FROM intents WHERE intent_id=${owner}`
+              })
+            const fill = (id: string, at: number) =>
+              Effect.gen(function* () {
+                yield* event(id, at)
+                yield* sql`INSERT INTO fills (event_id,account_id,intent_id,symbol,side,quantity_atoms)
+                  SELECT ${id},account_id,intent_id,symbol,side,quantity_atoms FROM intents WHERE intent_id=${id}`
+              })
+            yield* fill('entry', -10)
+            yield* order(
+              0,
+              'old-stop',
+              scenario.original ? 'prior' : 'entry',
+              'CANCELED',
+              'STOP_LIMIT',
+              scenario.original ? null : 'bracket',
+            )
+            if (scenario.soldAt !== undefined) yield* fill('partial', scenario.soldAt)
+            if (!scenario.original)
+              yield* order(
+                20,
+                'next',
+                'next',
+                scenario.pending ? 'PENDING' : 'NEW',
+                replacement ? 'STOP_LIMIT' : 'LIMIT',
+                replacement === 'Oco' ? 'oco' : null,
+              )
+            if (scenario.parent) {
+              yield* order(
+                21,
+                scenario.parent === 'unrelated' ? 'other' : 'oco',
+                'next',
+                scenario.parent === 'PENDING' ? 'PENDING' : 'NEW',
+                'LIMIT',
+              )
+              if (scenario.parent === 'undersized')
+                yield* sql`UPDATE orders SET quantity_atoms=66000000000 WHERE broker_order_id='oco'`
+              if (scenario.parent === 'CANCELED') yield* order(24, 'oco', 'next', 'CANCELED', 'LIMIT')
+            }
+            if (scenario.second) {
+              yield* order(21, 'next', 'next', 'CANCELED', 'STOP_LIMIT', 'oco')
+              if (scenario.second === 'NEW') yield* order(22, 'last', 'last', 'NEW', 'LIMIT')
+            }
+            expect((yield* read).releasedStopGap).toEqual({
+              awaitingMs: scenario.awaitingMs,
+              confirmedMs: scenario.confirmedMs,
+            })
+          }),
+        )
+      }),
+    )
+  })
+
   test('projects the active intraday cycle with exact safety and zero execution facts', async () => {
     const candidate = draft()
     const projection = await runtime.runPromise(
@@ -526,7 +796,25 @@ describePostgres('PostgreSQL intraday observability projection', () => {
             ) ON COMMIT DROP`
             const document = {
               targetPlan: { status: 'NO_TRADE', reason: 'TARGETS_SATISFIED', targets: [] },
-              strategyDecision: { schemaVersion: 'bayn.jev-entry-target.v7', entryPlanRejections: rejections },
+              strategyDecision: {
+                schemaVersion: 'bayn.jev-entry-target.v7',
+                entryPlanRejections: rejections,
+                evidence: {
+                  batchPlan: {
+                    candidates: [
+                      { symbol: 'NVDA', status: 'REQUESTED' },
+                      { symbol: 'NFLX', status: 'EXCLUDED', reason: 'spread' },
+                      { symbol: 'QQQ', status: 'REQUESTED' },
+                    ],
+                  },
+                  batchResult: {
+                    candidates: [
+                      { symbol: 'NVDA', receipt: { outcome: { completion: { jev: { status: 'RECEIVED' } } } } },
+                      { symbol: 'QQQ', status: 'FAILED' },
+                    ],
+                  },
+                },
+              },
               orderedIntentIds: [],
               dispatchable: false,
             }
@@ -538,6 +826,12 @@ describePostgres('PostgreSQL intraday observability projection', () => {
               decision: {
                 targetPlanStatus: 'NO_TRADE',
                 targetPlanReason: expected,
+                candidateScreen: {
+                  screenedCount: 3,
+                  excludedSymbols: { NFLX: 'spread' },
+                  requestedSymbols: ['NVDA', 'QQQ'],
+                  receivedSymbols: ['NVDA'],
+                },
                 targetCount: 0,
                 dispatchable: false,
               },
@@ -1068,6 +1362,255 @@ describePostgres('PostgreSQL intraday observability projection', () => {
     })
     expect(projection.reconciliation).toMatchObject({ status: 'EXACT', coversLatestMutation: false })
     expect(projection.execution).toMatchObject({ intentCount: 1, plannedIntentCount: 1 })
+  })
+
+  test('avoids table scans and repeated TOAST detoasts under retained multi-row history', async () => {
+    const candidate = draft()
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const store = yield* CycleStore
+        yield* seedSafetyState
+        yield* store.acquire(candidate, acquiredAt)
+        yield* store.activate(candidate.identity.cycleId, activatedAt)
+
+        // Insert unrelated historical cycles, account snapshots, position snapshots, and terminal mutations.
+        for (let first = 1; first <= 2000; first += 500) {
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
+              yield* sql`
+                INSERT INTO broker_events (
+                  event_id, schema_version, content_hash, event_kind, broker, account_id,
+                  source_event_id, source_sequence, occurred_at, observed_at
+                ) SELECT md5('ev-' || n) || md5(n::text), 'bayn.paper-broker-event.v1', md5('evc-' || n) || md5(n::text),
+                    'ACCOUNT', 'ALPACA', ${accountId}, 'obs-acc-' || n, n,
+                    '2026-08-27T00:00:00Z'::timestamptz + n * interval '1 second',
+                    '2026-08-27T00:00:00Z'::timestamptz + n * interval '1 second'
+                  FROM generate_series(${first}::integer, ${first + 499}::integer) AS n
+              `
+              yield* sql`
+                INSERT INTO account_snapshots (
+                  event_id, account_id, schema_version, status, currency,
+                  cash_micros, equity_micros, buying_power_micros
+                ) SELECT md5('ev-' || n) || md5(n::text), ${accountId}, 'bayn.paper-account-snapshot.v2',
+                    'ACTIVE', 'USD', 2000000, 2000000, 2000000
+                  FROM generate_series(${first}::integer, ${first + 499}::integer) AS n
+              `
+            }),
+          )
+          yield* sql`
+            INSERT INTO position_snapshots (
+              snapshot_id, schema_version, account_id, source_hash, observed_at, position_count, content_hash,
+              ingestion_order_trusted
+            ) SELECT md5('ps-' || n) || md5(n::text), 'bayn.paper-position-snapshot.v1', ${accountId},
+                md5('pss-' || n) || md5(n::text),
+                '2026-08-27T00:00:00Z'::timestamptz + n * interval '1 second',
+                0, md5('psc-' || n) || md5(n::text), n > 500
+              FROM generate_series(${first}::integer, ${first + 499}::integer) AS n ORDER BY n
+          `
+        }
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`SET LOCAL session_replication_role = replica`
+            for (let first = 1; first <= 1000; first += 500) {
+              yield* sql`
+                INSERT INTO autonomous_cycles (
+                  cycle_id, schema_version, identity_schema_version, strategy_name, qualification_run_id,
+                  strategy_protocol_hash, account_id, signal_session_date, execution_session_date,
+                  execution_calendar_schema_version, execution_calendar_source, execution_calendar_hash,
+                  execution_policy_schema_version, execution_policy_hash, strategy_execution_model_hash,
+                  submission_window_ms, submission_cutoff_before_open_ms, submission_cutoff_after_open_ms,
+                  warmup_after_open_ms, submission_cutoff_before_close_ms, window_schema_version,
+                  state, snapshot_id, decision_hash, terminal_reason, state_version,
+                  publication_deadline_at, submission_open_at, submission_cutoff_at,
+                  execution_open_at, execution_close_at, created_at, updated_at, terminal_at,
+                  entry_attempt_ordinal
+                ) SELECT
+                    md5('hc-' || n) || md5(n::text), schema_version, identity_schema_version, strategy_name,
+                    md5('hr-' || (n % 5)) || md5((n % 5)::text),
+                    strategy_protocol_hash, account_id, signal_session_date, execution_session_date,
+                    execution_calendar_schema_version, execution_calendar_source, execution_calendar_hash,
+                    execution_policy_schema_version, execution_policy_hash, strategy_execution_model_hash,
+                    submission_window_ms, submission_cutoff_before_open_ms, submission_cutoff_after_open_ms,
+                    warmup_after_open_ms, submission_cutoff_before_close_ms, window_schema_version,
+                    'NO_TRADE', ${'c'.repeat(64)}, ${'d'.repeat(64)}, NULL, state_version,
+                    publication_deadline_at, submission_open_at, submission_cutoff_at,
+                    execution_open_at, execution_close_at, created_at, updated_at, updated_at,
+                    n + 100
+                  FROM autonomous_cycles
+                  CROSS JOIN generate_series(${first}::integer, ${first + 499}::integer) AS n
+                  WHERE cycle_id = ${candidate.identity.cycleId}
+              `
+            }
+            yield* sql`SET LOCAL session_replication_role = origin`
+          }),
+        )
+        yield* sql`ANALYZE autonomous_cycles, broker_events, account_snapshots, position_snapshots`
+
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`SET LOCAL session_replication_role = replica`
+            yield* sql`
+              UPDATE autonomous_cycles
+              SET state = 'NO_TRADE',
+                  snapshot_id = ${'c'.repeat(64)},
+                  decision_hash = ${'d'.repeat(64)},
+                  updated_at = '2026-08-28T14:32:00.000Z',
+                  terminal_at = '2026-08-28T14:32:00.000Z'
+              WHERE cycle_id = ${candidate.identity.cycleId}
+            `
+            yield* sql`SET LOCAL session_replication_role = origin`
+            yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions (
+              cycle_id text PRIMARY KEY, created_at timestamptz NOT NULL, document jsonb NOT NULL
+            ) ON COMMIT DROP`
+            yield* sql`
+              INSERT INTO autonomous_cycle_shadow_decisions (cycle_id, created_at, document)
+              SELECT
+                ${candidate.identity.cycleId},
+                '2026-08-28T14:32:00.000Z'::timestamptz,
+                jsonb_build_object(
+                  'targetPlan', jsonb_build_object('status', 'NO_TRADE', 'reason', 'TARGETS_SATISFIED', 'targets', '[]'::jsonb),
+                  'bindings', jsonb_build_object(
+                    'accountId', ${accountId}::text,
+                    'executionMarketData', jsonb_build_object(
+                      'observedAt', '2026-08-28T14:31:59.000Z',
+                      'barCount', 10,
+                      'quoteCount', 20,
+                      'tradeCount', 30
+                    )
+                  ),
+                  'plannerInput', jsonb_build_object(
+                    'entryRestriction', 'NONE',
+                    'allocationCapitalMicros', '1000000',
+                    'targetWeights', '{}'::jsonb,
+                    'brokerState', jsonb_build_object('positions', '[]'::jsonb)
+                  ),
+                  'riskPolicy', jsonb_build_object('maxDailyTradedNotionalMicros', '5000000'),
+                  'orderedIntentIds', '[]'::jsonb,
+                  'dispatchable', false,
+                  'bigPad', (SELECT jsonb_agg(md5(g::text) || md5((g + 1)::text)) FROM generate_series(1, 20000) g)
+                )
+            `
+            yield* sql`ANALYZE autonomous_cycle_shadow_decisions`
+
+            const lookups: Statement<unknown>[] = []
+            const projection = yield* (yield* CycleObservability).read(qualificationRunId, accountId).pipe(
+              Effect.provideService(CurrentTransformer, (statement) =>
+                Effect.sync(() => {
+                  lookups.push(statement)
+                  return statement
+                }),
+              ),
+            )
+            expect(projection.execution).toMatchObject({
+              accountObservedAt: '2026-08-27T00:33:20.000Z',
+              positionSnapshotObservedAt: '2026-08-27T00:33:20.000Z',
+              decision: {
+                targetPlanStatus: 'NO_TRADE',
+                targetPlanReason: 'TARGETS_SATISFIED',
+                barCount: 10,
+                quoteCount: 20,
+                tradeCount: 30,
+              },
+            })
+            expect(lookups).toHaveLength(1)
+            const lookup = lookups[0]
+            if (lookup === undefined) throw new Error('Observability did not execute its projection query')
+            const [query, parameters] = lookup.compile()
+            // Warm read so buffer assertions reflect steady-state detoast and index work.
+            yield* sql.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`, parameters)
+            const explanation = yield* sql.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`, parameters)
+            const plans = yield* Schema.decodeUnknownEffect(
+              Schema.Array(Schema.Struct({ 'QUERY PLAN': Schema.Array(Schema.Struct({ Plan: Schema.Unknown })) })),
+            )(explanation)
+            const rootPlan = plans[0]?.['QUERY PLAN'][0]?.Plan as Readonly<Record<string, unknown>> | undefined
+            if (rootPlan === undefined) throw new Error('Missing root query plan')
+
+            const seqScans: string[] = []
+            const collectSeqScans = (node: unknown): void => {
+              if (node === null || typeof node !== 'object') return
+              if (
+                'Node Type' in node &&
+                node['Node Type'] === 'Seq Scan' &&
+                'Relation Name' in node &&
+                typeof node['Relation Name'] === 'string' &&
+                ['broker_events', 'position_snapshots', 'autonomous_cycles'].includes(node['Relation Name'])
+              ) {
+                seqScans.push(node['Relation Name'])
+              }
+              if ('Plans' in node && Array.isArray(node.Plans)) node.Plans.forEach(collectSeqScans)
+            }
+            collectSeqScans(rootPlan)
+            expect(seqScans).toEqual([])
+
+            const totalSharedBlocks =
+              Number(rootPlan['Shared Hit Blocks'] ?? 0) + Number(rootPlan['Shared Read Blocks'] ?? 0)
+            const toastShadowBlocks =
+              Number(rootPlan['Local Hit Blocks'] ?? 0) + Number(rootPlan['Local Read Blocks'] ?? 0)
+            // Single JSON_TABLE detoast on the ~2.5MB raw / ~700KB compressed temp doc stays well under 300 blocks
+            // (repeated #>> detoasting hits 1,500+ blocks).
+            expect(toastShadowBlocks).toBeLessThan(300)
+            expect(totalSharedBlocks).toBeLessThan(256)
+          }),
+        )
+      }),
+    )
+  }, 30000)
+
+  test('computes last_entry_allocation when current_cycle is active and last_cycle is NO_TRADE', async () => {
+    const first = draft(1)
+    const second = draft(2)
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const store = yield* CycleStore
+        yield* seedSafetyState
+        yield* store.acquire(first, acquiredAt)
+        yield* store.activate(first.identity.cycleId, activatedAt)
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            // Test both branches of last_entry_allocation: active current_cycle with separate NO_TRADE last_cycle.
+            yield* sql`SET LOCAL session_replication_role = replica`
+            yield* sql`
+              UPDATE autonomous_cycles
+              SET state = 'NO_TRADE',
+                  snapshot_id = ${'c'.repeat(64)},
+                  decision_hash = ${'d'.repeat(64)},
+                  updated_at = '2026-08-28T14:32:00.000Z',
+                  terminal_at = '2026-08-28T14:32:00.000Z'
+              WHERE cycle_id = ${first.identity.cycleId}
+            `
+            yield* sql`SET LOCAL session_replication_role = origin`
+            yield* store.acquire(second, '2026-08-28T14:33:00.000Z')
+            yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions (
+              cycle_id text PRIMARY KEY, created_at timestamptz NOT NULL, document jsonb NOT NULL
+            ) ON COMMIT DROP`
+            yield* sql`
+              INSERT INTO autonomous_cycle_shadow_decisions (cycle_id, created_at, document)
+              VALUES (
+                ${first.identity.cycleId},
+                '2026-08-28T14:32:00.000Z'::timestamptz,
+                ${sql.json({
+                  bindings: { accountId },
+                  targetPlan: { status: 'NO_TRADE', reason: 'TARGETS_SATISFIED', targets: [] },
+                  plannerInput: {
+                    allocationCapitalMicros: '0',
+                    targetWeights: { SPY: 0.5 },
+                    brokerState: { positions: [] },
+                  },
+                  riskPolicy: { maxDailyTradedNotionalMicros: '1000000' },
+                })}
+              )
+            `
+            const projection = yield* (yield* CycleObservability).read(qualificationRunId, accountId)
+            expect(projection.current?.cycleId).toBe(second.identity.cycleId)
+            expect(projection.last?.cycleId).toBe(first.identity.cycleId)
+            expect(projection.last?.entryAllocationReason).toBe(EntryAllocationReason.ZeroAllocation)
+            expect(projection.execution?.decision).toBeNull()
+          }),
+        )
+      }),
+    )
   })
 
   test('rejects a configured account that differs from the durable cycle', async () => {

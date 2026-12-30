@@ -23,7 +23,10 @@ process.once('exit', () => rmSync(directory, { recursive: true, force: true }))
 for (const file of ['oidc-secret', 'TENGRI_INTERNAL_HMAC_SECRET']) {
   writeFileSync(join(directory, file), randomBytes(32).toString('hex'), { mode: 0o600 })
 }
+// Deliberately synthetic, shared only by the local desktop and its labelled example.
+const sampleRevision = '8d2f61b79c'.repeat(4)
 Object.assign(process.env, {
+  APP_SOURCE_REVISION: sampleRevision,
   NODE_ENV: 'development',
   NEXT_TELEMETRY_DISABLED: '1',
   TENGRI_LOCAL_PREVIEW: '1',
@@ -50,6 +53,32 @@ function json(res, value, status = 200) {
   res.end(JSON.stringify(value))
 }
 
+// Keep the initial, read-only desktop usable in the isolated inspector.
+// These fixed examples never depend on a request body or workspace files.
+const root = { action: 'list-files', path: '/workspace' }
+const designSamples = {
+  results: {
+    'codex-account': { authenticated: true, email: sampleUser.email, plan: 'local' },
+    'codex-login-status': { active: false },
+    'active-codex-runs': [],
+    'workspace-versions': {
+      desktopRevision: sampleRevision,
+      controllerRevision: sampleRevision,
+      assignedGuestSha256: 'c7036db449a2430f'.repeat(4),
+      defaultGuestSha256: '290c5f82172845fa'.repeat(4),
+      homeBindingSha256: '71d2'.repeat(16),
+      runtimeEpoch: readyAgent.runtimeEpoch,
+      guestReady: true,
+      activeRunPin: false,
+    },
+    'codex-models': { models: codexModelFixtures, nextCursor: null },
+    'list-threads': { threads: examples?.sampleThreads ?? [], nextCursor: null },
+    'list-files': examples?.sampleFiles(root) ?? { entries: [], path: root.path },
+    'find-preview-apps': { ports: [], snapshot: '', path: '' },
+  },
+  histories: Object.fromEntries((examples?.sampleThreads ?? []).map(({ id }) => [id, examples.sampleHistory(id)])),
+}
+
 async function fixture(req, res, path) {
   if (req.method === 'GET') {
     if (path === '/api/telemetry/config') return json(res, {})
@@ -62,6 +91,7 @@ async function fixture(req, res, path) {
         previewGatewayOrigin: 'https://preview.invalid',
         user: sampleUser,
         agents: [sampleAgent],
+        designSamples,
       })
     }
     if (path === '/api/tengri/connections' || path === '/api/platform/provider-connections') {
@@ -74,13 +104,17 @@ async function fixture(req, res, path) {
       res.once('close', () => clearInterval(timer))
       return
     }
-  } else if (req.method === 'POST' && (path === '/api/tengri' || path === '/api/tengri/connections')) {
+  } else if (
+    req.method === 'POST' &&
+    (path === '/api/tengri' || path === '/api/tengri/connections' || (examples && path === '/api/tengri/reviews'))
+  ) {
     let body = ''
     for await (const chunk of req) {
       if (body.length + chunk.length > 65536) return json(res, { error: unavailable }, 413)
       body += chunk
     }
     const data = JSON.parse(body)
+    if (path === '/api/tengri/reviews') return json(res, examples.sampleReview(data))
     if (path === '/api/tengri/connections') {
       if (data.kind === 'reconcile') return json(res, { connections: [], recoveryGeneration: '1' })
       return json(res, { error: unavailable }, 403)
@@ -92,20 +126,20 @@ async function fixture(req, res, path) {
       return res.end(history)
     }
     if (examples && path === '/api/tengri') {
-      const result = examples.sampleFiles(data)
+      const result = examples.sampleFiles(data) ?? examples.sampleApps(data)
       if (result) return json(res, { result })
     }
     const catalog = {
-      'codex-account': { authenticated: true, email: sampleUser.email, plan: 'local' },
-      'codex-login-status': { active: false },
-      'active-codex-runs': [],
+      ...designSamples.results,
       'list-terminals': { sessions: [] },
       'list-files': { entries: [], path: data.path },
       'search-files': { entries: [], path: data.path },
-      'list-threads': { threads: data.archived ? [] : (examples?.sampleThreads ?? []), nextCursor: null },
-      'codex-models': { models: codexModelFixtures, nextCursor: null },
-      'get-app-publications': { prepared: null, published: [] },
-      'find-preview-apps': { ports: [], snapshot: '', path: '' },
+      'list-threads': data.archived ? { threads: [], nextCursor: null } : designSamples.results['list-threads'],
+      'get-app-publications': {
+        prepared: null,
+        published: [],
+        saved: data.saved ? { entries: [], unavailableCount: 0, nextCursor: '' } : undefined,
+      },
     }
     if (Object.hasOwn(catalog, data.action)) return json(res, { result: catalog[data.action] })
   }
@@ -128,10 +162,12 @@ const server = createServer(
     const url = URL.parse(req.url, local)
     if (!url || url.origin !== local) return json(res, { error: 'Invalid preview URL' }, 400)
     const path = url.pathname
-    if (examples && req.method === 'GET' && path === '/examples') {
+    if (examples && req.method === 'GET' && ['/examples', '/examples/review', '/examples/versions'].includes(path)) {
+      const thread = path === '/examples/review' ? 'review-basics' : examples.sampleThreads[0].id
+      const target = path === '/examples/versions' ? '/#versions' : '/'
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
       res.end(
-        `<!doctype html><title>Tengri local examples</title><script>localStorage.setItem("tengri-thread:${sampleAgent.id}","${examples.sampleThreads[0].id}");location.replace("/")</script>`,
+        `<!doctype html><title>Tengri local examples</title><script>localStorage.setItem("tengri-thread:${sampleAgent.id}","${thread}");location.replace("${target}")</script>`,
       )
       return
     }

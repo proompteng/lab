@@ -90,7 +90,7 @@ export function AgentRunCard({ initial, agentId }: { initial: AgentRunView; agen
         ))}
         {view.run.result?.responseText && (
           <details className="mt-2 text-copy-13 text-zinc-300">
-            <summary className="cursor-pointer rounded focus-visible:outline-2">Result</summary>
+            <summary className="cursor-default rounded focus-visible:outline-2">Result</summary>
             <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words font-sans">
               {view.run.result.responseText}
             </pre>

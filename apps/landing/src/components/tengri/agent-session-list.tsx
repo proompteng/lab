@@ -1,7 +1,7 @@
 'use client'
 
 import { Button, Skeleton } from '@proompteng/design/ui'
-import { Archive, ArrowLeft, LoaderCircle, RotateCcw } from 'lucide-react'
+import { Archive, ArrowLeft, LoaderCircle, RefreshCw, RotateCcw } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { TengriCodexThreadPage } from '@/lib/tengri/codex-threads'
 import type { TengriCodexRun } from '@/lib/tengri/codex-run'
@@ -10,9 +10,26 @@ import { runTengriAction, TengriRequestError } from './client'
 
 type SessionIndex = TengriCodexThreadPage & { archived: boolean } & (
     | { phase: 'loading' | 'ready' }
-    | { phase: 'retrying'; cursor?: string }
+    | { phase: 'retrying' | 'denied'; cursor?: string }
     | { phase: 'error'; error: string }
   )
+
+export function ChatAccessNotice({ onReload }: { onReload: () => void }) {
+  return (
+    <div className="flex items-center gap-1 text-label-12 text-zinc-400">
+      <span role="alert">Chats unavailable</span>
+      <button
+        type="button"
+        aria-label="Reload chats"
+        title="Reload chats"
+        onClick={onReload}
+        className="inline-flex size-7 shrink-0 items-center justify-center rounded-md outline-none hover:bg-white/5 hover:text-zinc-100 focus-visible:ring-1 focus-visible:ring-blue-400 [@media(pointer:coarse)]:size-11"
+      >
+        <RefreshCw aria-hidden="true" className="size-3.5" />
+      </button>
+    </div>
+  )
+}
 
 export function AgentSessionList({
   agentId,
@@ -20,6 +37,7 @@ export function AgentSessionList({
   selected,
   threadPhases,
   canSelect,
+  historyDenied,
   revision,
   onSelect,
   onArchived,
@@ -29,6 +47,7 @@ export function AgentSessionList({
   selected: { id: string; unavailable: boolean } | null
   threadPhases: ReadonlyMap<string, TengriCodexRun['state']['phase']>
   canSelect: boolean
+  historyDenied: boolean
   revision: number
   onSelect: (threadId: string) => void
   onArchived: (threadId: string) => void
@@ -62,6 +81,10 @@ export function AgentSessionList({
         }))
       } catch (cause) {
         if (controller.signal.aborted) return
+        if (cause instanceof TengriRequestError && cause.status === 403) {
+          setIndex((current) => ({ ...current, phase: 'denied', cursor }))
+          return
+        }
         const retryable =
           cause instanceof TypeError ||
           (cause instanceof DOMException && cause.name === 'AbortError') ||
@@ -100,12 +123,6 @@ export function AgentSessionList({
     const timer = window.setTimeout(() => void load(cursor), 2000)
     return () => window.clearTimeout(timer)
   }, [changing, enabled, index, load])
-  useEffect(() => {
-    const refresh = () => void load()
-    window.addEventListener('focus', refresh)
-    return () => window.removeEventListener('focus', refresh)
-  }, [load])
-
   async function setArchived(threadId: string, archived: boolean) {
     if (changing.has(threadId)) return
     request.current?.abort()
@@ -161,10 +178,13 @@ export function AgentSessionList({
             const active = thread.id === selected?.id && !index.archived
             const phase = threadPhases.get(thread.id)
             const busy = phase !== undefined
-            const waiting =
-              phase === 'authorization_required' || phase === 'needs_reconciliation' || phase === 'waiting_for_approval'
+            const waiting = phase === 'authorization_required' || phase === 'waiting_for_approval'
             const status =
-              phase === 'needs_reconciliation' ? 'Response unconfirmed' : waiting ? 'Needs you' : 'Response in progress'
+              phase === 'needs_reconciliation'
+                ? 'Checking the last reply'
+                : waiting
+                  ? 'Needs you'
+                  : 'Response in progress'
             return (
               <li key={thread.id} className="group relative mb-0.5 flex min-w-0 items-center">
                 <Button
@@ -179,8 +199,8 @@ export function AgentSessionList({
                   className={cn(
                     'h-8 min-w-0 flex-1 justify-start gap-2 rounded-lg border-0 pl-2 pr-8 text-left transition-none focus-visible:ring-inset focus-visible:ring-blue-400 active:bg-white/[0.12] dark:active:bg-white/[0.12] [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:pr-12',
                     active
-                      ? 'bg-white/10 text-zinc-100 hover:bg-white/10 hover:text-zinc-100 dark:hover:bg-white/10'
-                      : 'text-zinc-300 hover:bg-white/5 hover:text-zinc-100 dark:hover:bg-white/5',
+                      ? 'bg-white/[0.14] text-zinc-50 shadow-[inset_0_1px_0_#ffffff15,0_1px_3px_#0001] hover:bg-white/[0.14] hover:text-zinc-50 dark:hover:bg-white/[0.14]'
+                      : 'text-zinc-200 hover:bg-white/5 hover:text-zinc-100 dark:hover:bg-white/5',
                   )}
                 >
                   <span dir="auto" className="min-w-0 flex-1 truncate text-copy-14">
@@ -231,6 +251,11 @@ export function AgentSessionList({
             )
           })}
         </ul>
+        {index.phase === 'denied' && !historyDenied ? (
+          <div className="px-2 py-1">
+            <ChatAccessNotice onReload={() => void load(index.cursor)} />
+          </div>
+        ) : null}
         {index.phase === 'error' ? (
           <div className="px-2 py-2 text-label-12 text-zinc-400">
             <p role="alert">{index.error}</p>
@@ -243,7 +268,7 @@ export function AgentSessionList({
             </button>
           </div>
         ) : null}
-        {index.nextCursor ? (
+        {index.nextCursor && index.phase !== 'denied' ? (
           <button
             type="button"
             disabled={recovering}
@@ -257,7 +282,7 @@ export function AgentSessionList({
       <button
         type="button"
         onClick={() => setIndex({ archived: !index.archived, phase: 'loading', threads: [], nextCursor: null })}
-        className="mx-2.5 my-1.5 flex min-h-8 shrink-0 items-center gap-2 rounded-lg px-2 text-label-12 text-zinc-400 outline-none hover:bg-white/5 hover:text-zinc-100 focus-visible:ring-1 focus-visible:ring-blue-400 active:bg-white/[0.12] [@media(pointer:coarse)]:min-h-11"
+        className="mx-2.5 my-1.5 flex min-h-8 shrink-0 items-center gap-2 rounded-lg px-2 text-label-12 text-zinc-300 outline-none hover:bg-white/5 hover:text-zinc-100 focus-visible:ring-1 focus-visible:ring-blue-400 active:bg-white/[0.12] [@media(pointer:coarse)]:min-h-11"
       >
         {index.archived ? (
           <ArrowLeft className="size-4" aria-hidden="true" />

@@ -16,6 +16,12 @@ class PersistentHomeTests(unittest.TestCase):
                 release.mkdir(parents=True)
                 (release / "codex").write_text("version " + version)
                 (package / "current").symlink_to("releases/" + version)
+                tools = root / ".local/share/pstack/p0"
+                tools.mkdir(parents=True)
+                (tools / "doctor.py").write_text(version)
+                (tools / "pin.json").write_text(version)
+                (root / ".codex/skills/pstack").mkdir(parents=True)
+                (root / ".codex/skills/pstack" / version).touch()
                 (root / ".local/bin").mkdir(parents=True)
                 (root / ".local/bin/codex").symlink_to(
                     "../../.codex/packages/standalone/current/codex"
@@ -27,6 +33,13 @@ class PersistentHomeTests(unittest.TestCase):
 
             for _ in range(2):
                 subprocess.run(["bash", str(script), str(image), str(home)], check=True)
+                self.assertEqual(
+                    (home / ".local/share/pstack/p0/doctor.py").read_text(), "2"
+                )
+                self.assertEqual(
+                    (home / ".local/share/pstack/p0/pin.json").read_text(), "1"
+                )
+                self.assertFalse((home / ".codex/skills/pstack/2").exists())
                 self.assertEqual((home / ".local/bin/codex").read_text(), "version 2")
                 self.assertEqual(
                     (home / ".codex/config.toml").read_text(), "settings 1"

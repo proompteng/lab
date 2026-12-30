@@ -84,6 +84,10 @@ spec:
               value: {{ join "," .requestIdentityKeys | quote }}
             - name: AGENTS_EXECUTION_CONTROLLER_URL
               value: {{ printf "http://%s.%s.svc.cluster.local:8093/internal/durable-agent-run/reconcile" $controllerService $namespace | quote }}
+            {{- if .managedEnabled }}
+            - name: AGENTS_MANAGED_EXECUTION_CONTROLLER_URL
+              value: {{ printf "http://%s.%s.svc.cluster.local:8093" $controllerService $namespace | quote }}
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /health/readiness

@@ -249,7 +249,8 @@ const decodeRetainedReceipt = (request: typeof RetainedRequestSchema.Type, input
       if (
         completion.completedAt > receipt.completedAt ||
         handoff.recordedAt < receipt.startedAt ||
-        (handoff.disposition.status !== 'VISUAL_FAILED' &&
+        (handoff.schemaVersion !== 'bayn.entry-handoff.v6' &&
+          handoff.disposition.status !== 'VISUAL_FAILED' &&
           handoff.disposition.status !== 'SOURCE_INFEASIBLE' &&
           handoff.disposition.visual.startedAt < receipt.startedAt)
       )

@@ -119,6 +119,7 @@ test('processEvent starts one repository reconciliation regardless of changed-fi
   const event = githubPushEvent(['src/a.ts', 'src/b.ts', 'src/c.ts'])
   const starts: Array<{ ref: string; commit: string }> = []
   const result = await __test__.processEvent({} as never, {} as never, eventConsumerConfig(), event, {
+    coverPublishedEvent: async () => null,
     getCounts: async () => ingestionCounts(),
     getWorkflowIds: async () => new Set<string>(),
     startWorkflow: async (_client, _config, _event, ref, commit) => {
@@ -155,6 +156,9 @@ test('processEvent does not duplicate a reconciliation already recorded for the 
   const workflowId = __test__.buildAtlasReconciliationWorkflowId(event.repository)
   let starts = 0
   const result = await __test__.processEvent({} as never, {} as never, eventConsumerConfig(), event, {
+    coverPublishedEvent: async () => {
+      throw new Error('Existing ingestion work must not be replaced with snapshot coverage')
+    },
     getCounts: async () => ingestionCounts({ total: 1, nonterminal: 1, oldestNonterminalStartedAt: Date.now() }),
     getWorkflowIds: async () => new Set([workflowId]),
     startWorkflow: async () => {
@@ -165,6 +169,55 @@ test('processEvent does not duplicate a reconciliation already recorded for the 
 
   expect(result).toMatchObject({ waitingOnIngestion: true, dispatchStarted: 0, dispatchAlreadyStarted: 1 })
   expect(starts).toBe(0)
+})
+
+test('covered main events retain merge-note ordering without dispatching another reconciliation', async () => {
+  const event = githubPushEvent(['src/a.ts'])
+  event.payload.after = 'a'.repeat(40)
+  const calls: string[] = []
+  const result = await __test__.processEvent({} as never, {} as never, eventConsumerConfig(), event, {
+    getCounts: async () => ingestionCounts(),
+    coverPublishedEvent: async (_db, input) => {
+      expect(input).toMatchObject({ eventId: event.id, commit: event.payload.after, ref: 'main' })
+      calls.push('coverage')
+      return 'b'.repeat(40)
+    },
+    startWorkflow: async () => {
+      throw new Error('Covered events must not rebuild the index')
+    },
+    startMainMergeNoteWorkflow: async (_client, _config, input) => {
+      expect(input.commit).toBe(event.payload.after)
+      calls.push('note')
+    },
+    markProcessed: async () => {
+      calls.push('processed')
+    },
+  })
+  expect(calls).toEqual(['coverage', 'note', 'processed'])
+  expect(result).toEqual({
+    processed: true,
+    waitingOnIngestion: false,
+    dispatchStarted: 0,
+    dispatchAlreadyStarted: 0,
+    dispatchFailed: 0,
+  })
+})
+
+test('covered events remain unprocessed when durable merge-note dispatch fails', async () => {
+  let processed = false
+  await expect(
+    __test__.processEvent({} as never, {} as never, eventConsumerConfig(), githubPushEvent(['src/a.ts']), {
+      getCounts: async () => ingestionCounts(),
+      coverPublishedEvent: async () => 'b'.repeat(40),
+      startMainMergeNoteWorkflow: async () => {
+        throw new Error('Temporal unavailable')
+      },
+      markProcessed: async () => {
+        processed = true
+      },
+    }),
+  ).rejects.toThrow('Temporal unavailable')
+  expect(processed).toBe(false)
 })
 
 test('startEventWorkflow uses the one repository-scoped reconciliation ID', async () => {

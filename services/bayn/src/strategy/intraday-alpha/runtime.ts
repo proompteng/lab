@@ -28,6 +28,7 @@ import {
   IntradayAlphaPhase,
   intradayAlphaBenchmarkSymbol,
   alphaObservationVersion,
+  isIntradayAlphaV4Policy,
   isPureEtfPolicy,
   intradayAlphaEquityMarketProfile,
   intradayAlphaStrategyIdentity,
@@ -218,7 +219,8 @@ export const evaluateIntradayAlphaFromSnapshot = <E, R, EE = never, RE = never, 
       }),
     )
 
-    const veto = isPureEtfPolicy(input.policy) ? undefined : input.policy.catalystVeto
+    const veto =
+      isPureEtfPolicy(input.policy) || isIntradayAlphaV4Policy(input.policy) ? undefined : input.policy.catalystVeto
     const maxPerSide = veto?.maxCandidatesPerSide ?? 0
     const vetoCandidates: CatalystVetoRequestInput[] =
       veto === undefined || !veto.enabled || extracted.context.phase === IntradayAlphaPhase.OutsideWindow

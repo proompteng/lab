@@ -696,7 +696,7 @@ with np.load(sys.argv[1], allow_pickle=False) as data:
 print(" ".join(sys.argv[1:]))
 """)
     a, b = tmp_path / "a.npz", tmp_path / "b.npz"
-    np.savez(a, x=np.random.default_rng(5).integers(0, 256, size=700000, dtype=np.uint8))
+    np.savez(a, x=np.random.default_rng(5).integers(0, 256, size=1_120_000, dtype=np.uint8))
     np.savez(b, anything=[1, 2, 3])
     return _Colab(), script, [(a, _sha(a)), (b, _sha(b))]
 
@@ -719,7 +719,7 @@ def test_colab_replays_seeked_upload_and_halves_only_rejected_chunks(colab, tmp_
                 raise ColabFailure("RATE_LIMITED", "Retry-After: 19")
             if len(uploads) == 3:
                 raise ColabFailure("RATE_LIMITED")
-            if len(uploads) == 5:
+            if len(uploads) in (5, 6):
                 raise ColabFailure("colab_upstream_error", "HTTP 413 Payload Too Large")
         return await fake.call(name, args)
 
@@ -1514,6 +1514,35 @@ def _run_clocked(script, inputs, sim, *, call=None, sleep=None, fetch=()):
             clock=sim.clock,
         )
     )
+
+
+def test_default_upload_and_compute_fit_a_four_mib_study_in_one_window(tmp_path, monkeypatch):
+    _, script, inputs = _compact_colab_fixture(tmp_path, monkeypatch, npz_bytes=4 * 1024**2)
+    sim = _ClockedColab(limit=7, window=62.0, mode="reject_fixed62", jitter_s=0.2)
+    dest = tmp_path / "score.json"
+
+    async def transport(name, args):
+        if name == "execute_code":
+            # Leave room for the bridge envelope after Base64 encoding and the integrity checks.
+            assert len(json.dumps(args).encode()) < 1024**2
+        return await sim.call(name, args)
+
+    result = asyncio.run(
+        run_colab(
+            script,
+            inputs,
+            call=transport,
+            accelerator="auto",
+            sleep=sim.sleep,
+            clock=sim.clock,
+            fetch=[("freeze.json", dest)],
+        )
+    )
+    assert sim.exec_attempts <= EXECUTE_WINDOW_LIMIT
+    assert sim.delays == [] and sim.throttled_calls == 0
+    assert result["outputs"] == {"freeze.json": _sha(dest)}
+    assert result["bundle_sha256"] == _sha(sim.kernel["bundle"])
+    sim.assert_clean()
 
 
 @pytest.mark.parametrize("chunks", [1, 7, 8, 23, 60])

@@ -169,7 +169,8 @@ test('discovers only immutable main-published Bayn images with matching source a
   )
   const warehouse = warehouses.find((document) => document.getIn(['metadata', 'name']) === 'bayn')?.toJSON()
   expect(build.on.push.branches).toEqual(['main'])
-  expect(build.concurrency['cancel-in-progress']).toBe(false)
+  expect(build.concurrency).toBeUndefined()
+  expect(build.jobs['publish-cohort'].concurrency['cancel-in-progress']).toBe(false)
   expect(build.jobs.image.with).toMatchObject({
     publish_index: false,
     publish_kargo_tag: false,
@@ -289,6 +290,10 @@ test('writes source, digest, and research lineage into the correct field in ever
     const path = `argocd/applications/bayn/${file}.yaml`
     const manifest = read(path)
     const environment = manifest.spec.template.spec.containers[0].env
+    const signals = environment.filter((entry: { name: string }) => entry.name === 'BAYN_KAFKA_TA_SIGNALS_TOPIC')
+    expect(signals).toEqual(
+      file === 'execution-controller' ? [{ name: 'BAYN_KAFKA_TA_SIGNALS_TOPIC', value: 'torghut.ta.signals.v1' }] : [],
+    )
     const updates = steps.filter(
       (step: { uses: string; config: { path: string } }) =>
         step.uses === 'yaml-update' && step.config.path === `./out/${path}`,
@@ -412,4 +417,17 @@ test.each([
     expect(typeof rendered).toBe('string')
     expect(rendered).toBe(`sha-${revision.slice(0, 12)}`)
   }
+})
+
+test('uses blobless git-clone without sparse checkout while preserving full copy into kargo/bayn', () => {
+  const clone = steps.find((step: { uses: string }) => step.uses === 'git-clone')
+  expect(clone?.config?.blobless).toBe(true)
+  for (const checkout of clone?.config?.checkout ?? []) {
+    expect(checkout.sparse).toBeUndefined()
+  }
+  const copy = steps.find((step: { uses: string }) => step.uses === 'copy')
+  expect(copy?.config).toEqual({
+    inPath: '${{ vars.srcPath }}',
+    outPath: '${{ vars.outPath }}',
+  })
 })

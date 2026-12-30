@@ -3,7 +3,7 @@
 Chrome opens a persistent, headed Chromium browser in the owner's MicroVM. The separate Tengri application owns
 Codex chat. Closing Chrome disconnects its preview and revokes the view grant. The browser process, cookies,
 local storage, profile, and downloaded files remain in the guest until the guest stops. The profile and downloaded
-files survive sleep and resume on the retained workspace.
+files survive a snapshot restore on the retained workspace.
 The application split resets saved desktop window layouts; saved conversations and guest browser data remain intact.
 
 ## Research
@@ -62,7 +62,8 @@ field. Received text has an explicit copy control. The display does not forward 
 
 ## Persistent installation
 
-The guest image includes a checksummed noVNC `1.7.0` client and bootstrap scripts. Playwright Core `1.59.1` selects
+The guest image bundles the pinned noVNC `1.7.0` viewer modules into one browser import. The original sources and
+license remain in the image. Playwright Core `1.59.1` selects
 the Chromium build. The first launch installs the engine under `~/.tengri/browser` from Microsoft's browser download
 service. APT verifies the Ubuntu graphics packages during the image build, and the image bundles the extracted
 libraries in `browser-runtime.tar.xz`. The guest keys its private retained-home installation by the archive's SHA-256
@@ -74,7 +75,10 @@ The compressed graphics bundle fits inside the private 1.5 GiB root filesystem w
 runtime resides on the retained home. The image build verifies cold extraction without network access, then
 validates the engine and extracted runtime through `browser-smoke`. A cold engine install requires network access to
 the pinned Playwright package and Chromium download service. Startup failures remain visible and retryable.
-Downloads use the owner's `Downloads` folder. Closing the desktop view does not erase the profile.
+On a retained installation, startup checks the Playwright package digest marker, selected browser revision,
+installation marker and executable link before skipping installation. The guest supervisor gives the display and
+browser a shared 30-second startup deadline after bootstrap. Downloads use the owner's `Downloads` folder.
+Closing the desktop view does not erase the profile.
 
 ## Agent computer tool
 
@@ -174,8 +178,8 @@ That fixture does not establish ChatGPT Pro compatibility. Live acceptance must 
 model/reasoning, completed response's model/reasoning, tool screenshot, navigation, click, type and resulting state
 in the Tengri viewer, plus takeover and handback through the connected private tunnel.
 
-Prepared slots retain their boot image and processes across sleep and resume. An image change follows the fenced
-recovery procedure in [the operations guide](operations.md); sleep and resume do not upgrade an existing slot.
+Prepared slots retain their boot image and processes across snapshot restores. An image change follows the fenced
+recovery procedure in [the operations guide](operations.md). Restoring a snapshot preserves the existing slot image.
 The prepared-slot release hold remains in effect until its separately authorized cutover is complete.
 
 CI runs the guest fixture in a disposable Docker container. ARC's Talos host disables user namespaces, so the fixture

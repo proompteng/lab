@@ -16,6 +16,7 @@ import { Pool } from 'pg'
 import { expect, it, vi } from 'vitest'
 
 import { memoryIdentityFixture } from './__tests__/identity'
+import type { MemoriesStore } from '../server/memory-notes-store'
 import { resolveAgentsDatabaseConfig } from '../server/storage-config'
 import { baynResearchWriterDatabaseUrl, baynResearchWriterPoolConfig, MEMORY_ACCESS_ANNOTATION } from './config'
 import { createResearchExperimentUpsert, type ResearchExperimentUpsert } from './research-experiments'
@@ -28,7 +29,10 @@ const setup = (upsertExperiment?: ResearchExperimentUpsert) => {
     list: vi.fn(),
     persist: vi.fn(),
     retire: vi.fn(),
-    retrieve: vi.fn(async () => []),
+    retrieve: vi.fn<MemoriesStore['retrieve']>(async () => ({
+      memories: [],
+      status: { state: 'ready', canonical: 'ready', knowledge: 'disabled' },
+    })),
   }
   return { ...identity, store, handle: createMemoryMcpHandler({ verify: identity.verify, store, upsertExperiment }) }
 }
@@ -67,7 +71,10 @@ it('exposes only lookup tools and rejects writes with the verified Job read-only
   expect(denied.result).toMatchObject({ isError: true, structuredContent: { error: 'tool_not_exposed' } })
   expect(store.persist).not.toHaveBeenCalled()
   const lookup = await (await handle(toolCall('retrieve_memory', { query: 'release evidence' }))).json()
-  expect(lookup.result.structuredContent).toEqual({ memories: [] })
+  expect(lookup.result.structuredContent).toEqual({
+    status: { state: 'ready', canonical: 'ready', knowledge: 'disabled' },
+    memories: [],
+  })
   expect(store.retrieve).toHaveBeenCalledWith(
     expect.objectContaining({ query: 'release evidence' }),
     expect.any(AbortSignal),
@@ -76,12 +83,47 @@ it('exposes only lookup tools and rejects writes with the verified Job read-only
   const textLookup = await (
     await handle(toolCall('retrieve_memory', { query: 'release evidence', mode: 'lexical' }))
   ).json()
-  expect(textLookup.result.structuredContent).toEqual({ mode: 'lexical', memories: [] })
+  expect(textLookup.result.structuredContent).toEqual({
+    mode: 'lexical',
+    status: { state: 'ready', canonical: 'ready', knowledge: 'disabled' },
+    memories: [],
+  })
   expect(store.retrieve).toHaveBeenLastCalledWith(
     expect.objectContaining({ query: 'release evidence' }),
     expect.any(AbortSignal),
     { readOnly: true, mode: 'lexical' },
   )
+
+  store.retrieve.mockResolvedValueOnce({
+    memories: [
+      {
+        id: '11111111-1111-4111-8111-111111111111',
+        namespace: 'engineering',
+        summary: 'Canonical note retained during recall timeout',
+        content: 'Saigak serves canonical results when Hindsight times out.',
+        tags: ['saigak'],
+        metadata: { repository: 'proompteng/lab', commit: 'a'.repeat(40) },
+        createdAt: '2026-12-13T00:00:00.000Z',
+        retiredAt: null,
+        retirementReason: null,
+        replacementId: null,
+        distance: 0.12,
+      },
+    ],
+    status: {
+      state: 'degraded',
+      canonical: 'ready',
+      knowledge: 'degraded',
+      message: 'Hindsight recall timed out; returning canonical memory notes only.',
+    },
+  })
+  const degradedLookup = await (await handle(toolCall('retrieve_memory', { query: 'saigak timeout' }))).json()
+  expect(degradedLookup.result.structuredContent).toMatchObject({
+    degraded: true,
+    message: 'Hindsight recall timed out; returning canonical memory notes only.',
+    status: { state: 'degraded', canonical: 'ready', knowledge: 'degraded' },
+    memories: [{ id: '11111111-1111-4111-8111-111111111111', commit: 'a'.repeat(40) }],
+  })
 })
 
 const experimentTool = 'record_research_experiment'
@@ -799,7 +841,10 @@ it('runs the bundled stdio bridge through HTTP with a rotating projected token',
       { name: 'retrieve_memory', arguments: { query: 'AgentRun state' } },
       CallToolResultSchema,
     )
-    expect(result.structuredContent).toEqual({ memories: [] })
+    expect(result.structuredContent).toEqual({
+      status: { state: 'ready', canonical: 'ready', knowledge: 'disabled' },
+      memories: [],
+    })
     expect(store.retrieve).toHaveBeenCalledOnce()
   } finally {
     await client.close()

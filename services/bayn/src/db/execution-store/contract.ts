@@ -11,23 +11,13 @@ import type {
   ResearchCapitalGrantProofBinding,
   Valuation,
 } from '../../execution/contracts'
+import type { EventReceipt, PositionSnapshotReceipt } from '../../execution/store-decisions'
 import type { BrokerSnapshot, ReconciledBrokerSnapshot, ReconciliationIngestion } from '../reconciliation'
 import type { IntentBinding } from '../intent-bindings'
 
+export type { EventReceipt, PositionSnapshotReceipt } from '../../execution/store-decisions'
+
 export const VALUATION_SNAPSHOT_MAX_SKEW_MS = 30_000
-
-export interface EventReceipt {
-  readonly eventId: string
-  readonly sourceSequence: string
-  readonly deduplicated: boolean
-  readonly superseded?: boolean
-}
-
-export interface PositionSnapshotReceipt {
-  readonly snapshotId: string
-  readonly eventIds: readonly string[]
-  readonly deduplicated: boolean
-}
 
 export type HistoryEventInput = Extract<BrokerEventInput, { readonly _tag: 'Order' | 'Fill' }>
 
@@ -71,7 +61,9 @@ export interface BrokerEventStoreShape {
 }
 
 export interface FillAccountingStoreShape {
-  readonly account: (input: FillEventInput) => Effect.Effect<AccountingReceipt, ExecutionStoreError>
+  readonly accountMany: (
+    inputs: readonly FillEventInput[],
+  ) => Effect.Effect<readonly AccountingReceipt[], ExecutionStoreError>
 }
 
 export interface ValuationStoreShape {

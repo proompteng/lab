@@ -1,3 +1,5 @@
+import { blockedTargetPlanReasons } from '../../target-planner/index'
+import { cycleTerminalReasonForBlockedTargetPlan } from '../recovery-decisions'
 import { unusedEntryExpiresAt } from '../entry-admission'
 import { withProviderSessions } from '../../testing/market-calendar-fixture'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
@@ -581,6 +583,96 @@ describePostgres('PostgreSQL intraday cycle store', () => {
     })
     expect(result.replayed).toMatchObject({ changed: false, cycle: { state: CycleState.Blocked } })
     expect(Option.isNone(result.after)).toBeTrue()
+  })
+
+  test.each([...blockedTargetPlanReasons, 'UNKNOWN_PLAN_REASON'] as const)(
+    'the lifecycle trigger enforces the recovery reason for %s',
+    async (reason) => {
+      const expected = reason === 'UNKNOWN_PLAN_REASON' ? undefined : cycleTerminalReasonForBlockedTargetPlan(reason)
+      await runtime.runPromise(
+        Effect.gen(function* () {
+          const store = yield* CycleStore
+          const sql = yield* PgClient.PgClient
+          const id = (yield* store.acquire(draft(), acquiredAt)).cycle.identity.cycleId
+          yield* store.activate(id, activatedAt)
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
+              // Exercise the installed trigger on an already-bound cycle without creating broker orders.
+              yield* sql`CREATE TEMP TABLE bound_cycle ON COMMIT DROP AS SELECT * FROM autonomous_cycles WHERE cycle_id=${id}`
+              yield* sql`UPDATE bound_cycle SET snapshot_id=repeat('a',64),decision_hash=repeat('b',64)`
+              yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions ON COMMIT DROP AS
+            SELECT cycle_id,decision_hash,jsonb_build_object(
+              'schemaVersion','bayn.paper-cycle-decision.v2','mode','PAPER',
+              'targetPlan',jsonb_build_object('status','BLOCKED','reason',${reason}::text)
+            ) AS document FROM bound_cycle`
+              yield* sql`CREATE TRIGGER verify_lifecycle BEFORE UPDATE ON bound_cycle
+            FOR EACH ROW EXECUTE FUNCTION enforce_autonomous_cycle_lifecycle()`
+              const block = (
+                terminal: CycleTerminalReason,
+              ) => sql`UPDATE bound_cycle SET state='BLOCKED',terminal_reason=${terminal},
+            state_version=state_version+1,updated_at=submission_cutoff_at,terminal_at=submission_cutoff_at
+            RETURNING state,terminal_reason`
+              const wrong =
+                expected === CycleTerminalReason.Risk ? CycleTerminalReason.DataInvalid : CycleTerminalReason.Risk
+              const rejected = yield* sql.withTransaction(block(wrong)).pipe(Effect.result)
+              if (Result.isSuccess(rejected) || rejected.failure.reason._tag !== 'ConstraintError')
+                throw new Error(`Expected a lifecycle constraint for ${reason}`)
+              expect(String(rejected.failure.reason.cause)).toContain('autonomous cycle blocked reason does not match')
+              if (expected !== undefined)
+                expect(yield* block(expected)).toEqual([{ state: CycleState.Blocked, terminal_reason: expected }])
+            }),
+          )
+        }),
+      )
+    },
+  )
+
+  test('after restart, unfinished releases precede protected siblings even when the older entry is first', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const store = yield* CycleStore
+        const sql = yield* PgClient.PgClient
+        for (const ordinal of [1, 2, 3]) {
+          const candidate = draft(undefined, undefined, ordinal)
+          yield* store.acquire(candidate, acquiredAt)
+          yield* store.activate(candidate.identity.cycleId, activatedAt)
+        }
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`CREATE TEMP TABLE autonomous_cycles ON COMMIT DROP AS SELECT * FROM public.autonomous_cycles`
+            yield* sql`UPDATE autonomous_cycles SET snapshot_id=repeat('a',64),decision_hash=repeat('b',64)`
+            yield* sql`CREATE TEMP TABLE execution_shadow_decision_metadata ON COMMIT DROP AS
+              SELECT cycle_id, decision_hash, 'bayn.paper-cycle-decision.v2' AS schema_version, 'PAPER' AS mode,
+                'PLANNED' AS target_plan_status, jsonb_build_array(cycle_id) AS ordered_intent_ids,
+                decision_hash AS strategy_decision_hash FROM autonomous_cycles`
+            yield* sql`CREATE TEMP TABLE intents ON COMMIT DROP AS
+              SELECT account_id, cycle_id, cycle_id AS intent_id, decision_hash, 'TERMINAL' AS state,
+                'FILLED' AS terminal_outcome FROM autonomous_cycles`
+            yield* sql`CREATE TEMP TABLE mutation_events ON COMMIT DROP AS
+              SELECT intent_id, 'SUBMIT' AS operation, 'SUBMIT_ACCEPTED' AS event_type, 1 AS sequence FROM intents`
+            yield* sql`CREATE TEMP TABLE native_protection_cancel_commands
+              (LIKE public.native_protection_cancel_commands INCLUDING DEFAULTS) ON COMMIT DROP`
+            const read = () =>
+              makeCycleQueries(sql)
+                .selectUnfinishedCycles({ qualificationRunId, accountId })
+                .pipe(Effect.map((cycles) => cycles.map((cycle) => cycle.identity.entryAttemptOrdinal)))
+            const cancel = (ordinal: number, at: string, reanchor = false) => sql`
+              INSERT INTO native_protection_cancel_commands(intent_id, account_id, broker_order_id, requested_at, reanchor)
+              SELECT cycle_id, account_id, 'child', ${at}, ${reanchor} FROM autonomous_cycles
+              WHERE entry_attempt_ordinal = ${ordinal}`
+            yield* cancel(3, '2026-08-28T18:59:00Z', true)
+            expect(yield* read()).toEqual([1, 2, 3])
+            yield* cancel(2, '2026-08-28T19:00:01Z')
+            expect(yield* read()).toEqual([2, 1, 3])
+            yield* cancel(1, '2026-08-28T19:00:56Z')
+            yield* cancel(2, '2026-08-28T19:00:59Z')
+            expect(yield* read()).toEqual([2, 1, 3])
+            yield* sql`UPDATE autonomous_cycles SET state='COMPLETED' WHERE entry_attempt_ordinal=2`
+            expect(yield* read()).toEqual([1, 3])
+          }),
+        )
+      }),
+    )
   })
 
   test('unfinished recovery avoids historical decision payload reads', async () => {

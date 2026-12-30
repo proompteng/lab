@@ -3,6 +3,7 @@ type Resource = {
   kind: string
   nativeType: string
   workspaceScoped: boolean
+  adminManaged?: boolean
   relations: { name: string; subjects: string[] }[]
 }
 type Action = {
@@ -38,7 +39,12 @@ type Base = {
   services: {
     version: number
     services: unknown[]
-    workspaces: { id: string; resources: { kind: string; id: string; name: string }[]; [key: string]: unknown }[]
+    initial_principal_bindings?: unknown[]
+    workspaces: {
+      id: string
+      resources: { kind: string; id: string; name: string; [key: string]: unknown }[]
+      [key: string]: unknown
+    }[]
   }
   schema: string
 }

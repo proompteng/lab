@@ -10,6 +10,7 @@ import {
   deleteFile,
   findPreviewApps,
   getAppPublications,
+  getWorkspaceVersions,
   publishApp,
   unpublishApp,
   getCodexAccount,
@@ -33,17 +34,15 @@ import {
   resolveCodexApproval,
   revokeDesktopPreviews,
   revokePreviewSession,
-  resumeAgent,
+  startAgent,
   resumeCodexThread,
   searchFiles,
   sendCodexTurn,
   setCodexThreadArchived,
-  sleepAgent,
   statFile,
   startCodexLogin,
   steerCodexTurn,
   terminateTerminal,
-  updatePowerSettings,
   writeFile,
 } from '@/lib/tengri/grpc'
 import {
@@ -119,14 +118,11 @@ async function runAction(request: Request) {
         await deleteAgent(identity, action.agentId, action.workspaceUid, action.operationId)
         result = null
         break
-      case 'sleep-agent':
-        result = await sleepAgent(identity, action.agentId, action.workspaceUid, action.operationId, request.signal)
+      case 'start-agent':
+        result = await startAgent(identity, action.agentId, action.workspaceUid, action.operationId, request.signal)
         break
-      case 'resume-agent':
-        result = await resumeAgent(identity, action.agentId, action.workspaceUid, action.operationId, request.signal)
-        break
-      case 'update-power-settings':
-        result = await updatePowerSettings(identity, action.agentId, action.power)
+      case 'workspace-versions':
+        result = await getWorkspaceVersions(identity, action.agentId, action.workspaceUid, request.signal)
         break
       case 'stat-file':
         result = await statFile(identity, action.agentId, action.path, request.signal)
@@ -207,6 +203,7 @@ async function runAction(request: Request) {
         result = await createCodexThread(identity, action.agentId, {
           model: action.model,
           reasoningEffort: action.reasoningEffort,
+          fastMode: action.fastMode,
         })
         break
       case 'list-threads':
@@ -217,7 +214,7 @@ async function runAction(request: Request) {
         result = null
         break
       case 'resume-thread':
-        return await resumeCodexThread(identity, action.agentId, action.threadId, request.signal)
+        return await resumeCodexThread(identity, action.agentId, action.threadId, request.signal, action.cursor)
       case 'send-turn':
         result = await sendCodexTurn(
           identity,
@@ -228,6 +225,7 @@ async function runAction(request: Request) {
           {
             model: action.model,
             reasoningEffort: action.reasoningEffort,
+            fastMode: action.fastMode,
           },
           action.images,
         )

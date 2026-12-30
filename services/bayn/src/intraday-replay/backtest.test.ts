@@ -1,6 +1,19 @@
 import { beginRecordedJevBatch } from '../jev/batch-admission.test-support'
-import { defaultJevProtocolDocument, retainedJevProtocolV46Document } from '../jev/protocol'
-import { makeExecutionRiskPolicy, resolveExecutionRiskPolicy } from '../execution/risk-policy'
+import {
+  candidateJevProtocolV59Document,
+  activeJevProtocolDocument,
+  candidateJevProtocolV60Document,
+  defaultJevProtocolDocument,
+  jevBehaviorHash,
+  retainedJevProtocolV46Document,
+  retainedJevProtocolV49Document,
+} from '../jev/protocol'
+import {
+  makeExecutionRiskPolicy,
+  makeV7PaperExecutionRiskPolicy,
+  makeV8PaperExecutionRiskPolicy,
+  resolveExecutionRiskPolicy,
+} from '../execution/risk-policy'
 import { BrokerEnvironment } from '../broker/identity'
 import { replayRateCardFixture } from '../testing/inference-rate-card.test-support'
 import { registeredReplayInferenceTariff } from './inference-costs'
@@ -64,6 +77,25 @@ import { preparedReplayAlphaBaselineFixture } from './alpha-prepared-baseline.te
 import { readEquityExecutionTape } from './equity-execution-tape'
 import { equityExecutionTapeFixture } from './equity-execution-tape.test-support'
 import { alpacaRestArrivalNormalization, alpacaRestReplayReceiptVersion } from '../market-data/alpaca-history/model'
+const inferenceFixture = (model: (typeof JevProtocolSchema.Type)['model']) => ({
+  mode: 'measured-providers',
+  maximumCalls: 1000,
+  models: { jev: model },
+  inputDefinition: 'bayn.jev-entry-state.v24',
+  costs: replayRateCardFixture(
+    {
+      jev: { inputMicrosPerMillionTokens: '42000', outputMicrosPerMillionTokens: '0' },
+      chart: {
+        inputMicrosPerMillionTokens: '100000',
+        outputMicrosPerMillionTokens: '0',
+        cachedInputMicrosPerMillionTokens: '10000',
+        cacheWriteInputMicrosPerMillionTokens: '125000',
+      },
+    },
+    model,
+  ),
+})
+
 const fixture = () => {
   const source = currentJevReplayFixture()
   const { verification: _verification, ...build } = config.build
@@ -72,21 +104,7 @@ const fixture = () => {
     policy: 'JEV' as const,
     latencyStress: null,
     jevInstructionsHash: Result.getOrThrow(canonicalHashV1Result(jevInstructions)),
-    inference: {
-      mode: 'measured-providers',
-      maximumCalls: 1000,
-      models: { jev: jevModel },
-      inputDefinition: 'bayn.jev-entry-state.v24',
-      costs: replayRateCardFixture({
-        jev: { inputMicrosPerMillionTokens: '42000', outputMicrosPerMillionTokens: '0' },
-        chart: {
-          inputMicrosPerMillionTokens: '100000',
-          outputMicrosPerMillionTokens: '0',
-          cachedInputMicrosPerMillionTokens: '10000',
-          cacheWriteInputMicrosPerMillionTokens: '125000',
-        },
-      }),
-    },
+    inference: inferenceFixture(jevModel),
     allocatedDataCostPerSessionMicros: '0',
     replicate: 'validation-test',
     interval: { startAt: '2026-09-04T13:30:00.000Z', endAt: '2026-09-04T20:00:00.000Z' },
@@ -130,6 +148,29 @@ const fixture = () => {
     },
   }
 }
+
+test('reproducing v49 binds the original Jev model and tariff without admitting them to v50', () => {
+  const current = fixture()
+  const capture = retainedReplayCaptureFixture(current.source)
+  const retained = Schema.decodeUnknownSync(BacktestInputV11Schema)({
+    ...current,
+    build: { ...current.build, strategyParameterHash: testHash(retainedJevProtocolV49Document) },
+    inference: inferenceFixture(retainedJevProtocolV49Document.model),
+  })
+  const replay = Result.getOrThrow(reproduceRegisteredJevBacktest(retained, capture, retainedJevProtocolV49Document))
+  expect(replay.protocol).toMatchObject({ schemaVersion: 'bayn.jev.protocol.v49', model: 'jev-1.14.0' })
+  expect(replay.input.inference.costs.rates.map((rate) => rate.model)).toEqual(['jev-1.14.0'])
+  expect(Result.isFailure(prepareWithCapture({ ...current, inference: retained.inference }, capture))).toBe(true)
+  for (const inference of [
+    { ...retained.inference, models: current.inference.models },
+    { ...retained.inference, costs: current.inference.costs },
+  ])
+    expect(
+      Result.isFailure(
+        reproduceRegisteredJevBacktest({ ...retained, inference }, capture, retainedJevProtocolV49Document),
+      ),
+    ).toBe(true)
+})
 
 test('original arrival replay binds the historical policy and carries its inherited equity peak', () => {
   const input = fixture()
@@ -196,6 +237,8 @@ test('original arrival replay binds the historical policy and carries its inheri
   for (const change of [
     { observedAt: '2026-09-04T13:30:00.001Z' },
     { dayStartEquityMicros: '1' },
+    { postedCashFeesMicros: '10000' },
+    { dayStartEquityMicros: '100000010000', postedCashFeesMicros: '10000', observedAt: '2026-09-04T03:59:59Z' },
     { peakEquityMicros: '1' },
     { dailyTradedNotionalMicros: '1' },
     { policyHash: 'f'.repeat(64) },
@@ -240,7 +283,7 @@ test.each([JevResearchPolicy.Candidate, JevResearchPolicy.Incumbent])(
     expect(Result.isFailure(prepareBacktest({ ...input, policy: JevResearchPolicy.Momentum }))).toBe(true)
     const legacy = Result.getOrThrow(prepareBacktest(old))
     expect(isIntradayAlphaRuntime(legacy.strategy)).toBe(false)
-    expect(legacy.policyIdentity.strategy.parameterSchemaVersion).toBe('bayn.jev.protocol.v47')
+    expect(legacy.policyIdentity.strategy.parameterSchemaVersion).toBe('bayn.jev.protocol.v50')
   },
 )
 test('v13 preparation uses its explicit prospective source contract without accepting a v12 source fallback', () => {
@@ -757,7 +800,7 @@ test('native backtest binds Jev identity, provider cost assumptions and the unch
   const input = fixture()
   const prepared = Result.getOrThrow(prepareBacktest(input))
   expect(prepared.strategy.provenance.strategy.name).toBe('jev')
-  expect(prepared.protocol.schemaVersion).toBe('bayn.jev.protocol.v47')
+  expect(prepared.protocol.schemaVersion).toBe('bayn.jev.protocol.v50')
   expect(prepared.protocol.model).toBe(jevModel)
   expect(prepared.input.inference.inputDefinition).toBe(prepared.protocol.inputDefinition)
   expect(prepared.runtimeBuild).toMatchObject(input.build)
@@ -1017,6 +1060,7 @@ test('a declared mixed-market weekend interval preserves one account, broker ass
       Schema.decodeUnknownSync(BacktestInputV11Schema)({
         ...input,
         build: retainedBuild,
+        inference: inferenceFixture(retainedJevProtocolV46Document.model),
         jevInstructionsHash: testHash(retainedBoxEntryInstructions),
       }),
       capture,
@@ -1587,4 +1631,165 @@ test('unregistered Candidate Jev replay binds frozen fresh-anchor control and re
     freshAnchorControl,
   })
   expect(Result.isFailure(bindLatencyReplayInput(parsedFresh, registrationFixture(), v13Incumbent.identity))).toBe(true)
+})
+
+test('v60 backtest and reproduceRegisteredJevBacktest bind V8 strictly and preserve unqualified legacy rejection', () => {
+  const base = fixture()
+  const accountId = 'v60-replay-opening-account'
+  const universe = activeJevProtocolDocument.universe
+  const v8 = Result.getOrThrow(makeV8PaperExecutionRiskPolicy(accountId, universe))
+  const v7 = Result.getOrThrow(makeV7PaperExecutionRiskPolicy(accountId, universe))
+  const makeOriginalCapture = (source: typeof base.source) => {
+    const captureSource = {
+      ...source,
+      transport: 'original-capture' as const,
+      nativeVisiblePartitions: source.positions.map(({ topic, partition }) => ({ topic, partition })),
+      deliveryModel: {
+        schemaVersion: 'bayn.original-capture-arrivals.v1' as const,
+        description: 'Frozen v60 fixture',
+        tieBreak: 'availability-receipt-sequence' as const,
+        captureId: '1'.repeat(64),
+        consumerEpoch: 'fixture-epoch',
+        exportManifestHash: '2'.repeat(64),
+        intervalReceiptHash: '3'.repeat(64),
+        finalConsumerSequence: source.recordCount,
+      },
+    }
+    const receiptText = JSON.stringify({
+      schemaVersion: 'bayn.original-capture-replay-receipt.v2',
+      recordedAt: new Date(captureSource.coverageEndMs).toISOString(),
+      origin: captureSource.origin,
+      coverageStartMs: captureSource.coverageStartMs,
+      coverageEndMs: captureSource.coverageEndMs,
+      marketSources: captureSource.marketSources,
+      positions: captureSource.positions,
+      nativeVisiblePartitions: captureSource.nativeVisiblePartitions,
+      deliveryModel: captureSource.deliveryModel,
+      sourceDataSha256: captureSource.dataSha256,
+    })
+    return {
+      source: captureSource,
+      receipt: Result.getOrThrow(validateBacktestSourceReceipt(receiptText, sha256(receiptText))),
+    }
+  }
+  const openingRiskFor = (policy: typeof v8 | typeof v7) => ({
+    accountId,
+    policyHash: testHash(policy),
+    evidenceSha256: 'e'.repeat(64),
+    observedAt: '2026-09-04T13:29:59.999Z',
+    dayStartEquityMicros: base.openingCashMicros,
+    peakEquityMicros: '107000000000',
+    dailyTradedNotionalMicros: '0' as const,
+  })
+  const { source, receipt } = makeOriginalCapture(base.source)
+  const v60Build = {
+    ...base.build,
+    strategyBehaviorHash: jevBehaviorHash,
+    strategyParameterHash: testHash(activeJevProtocolDocument),
+  }
+  const v59Build = {
+    ...base.build,
+    strategyBehaviorHash: jevBehaviorHash,
+    strategyParameterHash: testHash(candidateJevProtocolV59Document),
+  }
+
+  // v11 active v60 prepareBacktest accepts V8 and rejects V7.
+  const v60V11 = { ...base, source, build: v60Build, retainedOpeningRisk: openingRiskFor(v8) }
+  const preparedV60V11 = Result.getOrThrow(prepareWithCapture(v60V11, receipt))
+  expect(preparedV60V11.protocol.schemaVersion).toBe('bayn.jev.protocol.v60')
+  expect(preparedV60V11.openingRisk?.riskPolicyHash).toBe(
+    testHash({ ...v8, accountId: preparedV60V11.identity.accountId }),
+  )
+  expect(Result.isFailure(prepareWithCapture({ ...v60V11, retainedOpeningRisk: openingRiskFor(v7) }, receipt))).toBe(
+    true,
+  )
+
+  // v13 active v60 strategyBinding prepareBacktest accepts V8 and rejects V7.
+  const v60Binding = Result.getOrThrow(
+    makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: activeJevProtocolDocument }),
+  )
+  const v60V13 = {
+    ...base,
+    schemaVersion: 'bayn.backtest.v13' as const,
+    source,
+    strategyBinding: v60Binding,
+    alphaBaselinePreparations: [],
+    build: {
+      ...base.build,
+      strategyBehaviorHash: v60Binding.strategy.behaviorHash,
+      strategyParameterHash: v60Binding.strategy.parameterHash,
+    },
+    retainedOpeningRisk: openingRiskFor(v8),
+  }
+  const preparedV60V13 = Result.getOrThrow(prepareWithCapture(v60V13, receipt))
+  expect(preparedV60V13.protocol.schemaVersion).toBe('bayn.jev.protocol.v60')
+  expect(preparedV60V13.openingRisk?.riskPolicyHash).toBe(
+    testHash({ ...v8, accountId: preparedV60V13.identity.accountId }),
+  )
+  expect(Result.isFailure(prepareWithCapture({ ...v60V13, retainedOpeningRisk: openingRiskFor(v7) }, receipt))).toBe(
+    true,
+  )
+
+  // reproduceRegisteredJevBacktest: v60 admits V8 and rejects V7; v59 admits V7 and rejects V8.
+  const decodedV60V11 = Schema.decodeUnknownSync(BacktestInputV11Schema)(v60V11)
+  expect(
+    Result.getOrThrow(reproduceRegisteredJevBacktest(decodedV60V11, receipt, activeJevProtocolDocument)).openingRisk
+      ?.riskPolicyHash,
+  ).toBe(preparedV60V11.openingRisk?.riskPolicyHash)
+  expect(
+    Result.isFailure(
+      reproduceRegisteredJevBacktest(
+        Schema.decodeUnknownSync(BacktestInputV11Schema)({ ...v60V11, retainedOpeningRisk: openingRiskFor(v7) }),
+        receipt,
+        activeJevProtocolDocument,
+      ),
+    ),
+  ).toBe(true)
+
+  // Registered historical V60 captures keep their exact policy. An unregistered run uses the active policy.
+  const previous = Schema.decodeUnknownSync(BacktestInputV11Schema)({
+    ...v60V11,
+    build: { ...v60Build, strategyParameterHash: testHash(candidateJevProtocolV60Document) },
+  })
+  expect(Result.isFailure(prepareWithCapture(previous, receipt))).toBe(true)
+  expect(Result.isSuccess(reproduceRegisteredJevBacktest(previous, receipt, candidateJevProtocolV60Document))).toBe(
+    true,
+  )
+  expect(Result.isFailure(reproduceRegisteredJevBacktest(previous, receipt, activeJevProtocolDocument))).toBe(true)
+  expect(
+    Result.isFailure(reproduceRegisteredJevBacktest(decodedV60V11, receipt, candidateJevProtocolV60Document)),
+  ).toBe(true)
+
+  const v59V11V7 = Schema.decodeUnknownSync(BacktestInputV11Schema)({
+    ...base,
+    source,
+    build: v59Build,
+    retainedOpeningRisk: openingRiskFor(v7),
+  })
+  const v59V11V8 = Schema.decodeUnknownSync(BacktestInputV11Schema)({
+    ...base,
+    source,
+    build: v59Build,
+    retainedOpeningRisk: openingRiskFor(v8),
+  })
+  expect(Result.isSuccess(reproduceRegisteredJevBacktest(v59V11V7, receipt, candidateJevProtocolV59Document))).toBe(
+    true,
+  )
+  expect(Result.isFailure(reproduceRegisteredJevBacktest(v59V11V8, receipt, candidateJevProtocolV59Document))).toBe(
+    true,
+  )
+
+  // Legacy v50 rejects V8; unqualified v59 and v49 passed to prepareBacktest still fail.
+  expect(
+    Result.isFailure(prepareWithCapture({ ...base, source, retainedOpeningRisk: openingRiskFor(v8) }, receipt)),
+  ).toBe(true)
+  expect(Result.isFailure(prepareWithCapture(v59V11V7, receipt))).toBe(true)
+  expect(
+    Result.isFailure(
+      prepareWithCapture(
+        { ...base, build: { ...base.build, strategyParameterHash: testHash(retainedJevProtocolV49Document) } },
+        retainedReplayCaptureFixture(base.source),
+      ),
+    ),
+  ).toBe(true)
 })

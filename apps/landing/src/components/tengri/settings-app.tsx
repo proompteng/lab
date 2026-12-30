@@ -1,20 +1,6 @@
 'use client'
 
-import { AppPublishing } from './app-publishing'
-
-import {
-  Bot,
-  ChevronLeft,
-  ChevronRight,
-  Info,
-  LogOut,
-  Moon,
-  Plug,
-  Search,
-  Settings,
-  ShieldCheck,
-  Trash2,
-} from 'lucide-react'
+import { Bot, ChevronLeft, ChevronRight, Info, LogOut, Plug, Search, Settings, ShieldCheck, Trash2 } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 
 import type { TengriAgent, TengriCodexAccount, TengriUser } from '@/lib/tengri/types'
@@ -22,19 +8,12 @@ import { pendingConnectionKey } from '@/lib/tengri/connections'
 
 import { runTengriAction } from './client'
 import { DesktopAppIcon } from './desktop-app-icon'
-import { PowerSettingsForm } from './power-settings-form'
 import { PasskeyRegistration } from './passkey-registration'
 import { AccessPanel } from './access-panel'
 import { ConnectionsPanel } from './connections-panel'
-import {
-  nextIdleCheck,
-  formatAgentDate,
-  formatAgentResources,
-  formatAgentUptime,
-  shouldRefreshCodexAccount,
-} from './settings-model'
+import { formatAgentDate, formatAgentResources, formatAgentUptime, shouldRefreshCodexAccount } from './settings-model'
 
-type BusyAction = 'delete' | 'sign-out' | 'sleep' | null
+type BusyAction = 'delete' | 'sign-out' | null
 
 type AccountState =
   | { agentId: string; status: 'loading' }
@@ -43,7 +22,6 @@ type AccountState =
 
 const settingsNavigation = [
   { id: 'general', label: 'General', icon: Settings, color: 'bg-zinc-500' },
-  { id: 'power', label: 'Power & Sleep', icon: Moon, color: 'bg-indigo-500' },
   { id: 'codex', label: 'Codex', icon: Bot, color: 'bg-emerald-600' },
   { id: 'connections', label: 'Connections', icon: Plug, color: 'bg-cyan-600' },
   { id: 'access', label: 'Privacy & Security', icon: ShieldCheck, color: 'bg-blue-500' },
@@ -60,9 +38,7 @@ export function SettingsApp({
   instanceId,
   lifecycleDisabled,
   onDelete,
-  onChanged,
   onSignOut,
-  onSleep,
   user,
 }: {
   active: boolean
@@ -72,15 +48,12 @@ export function SettingsApp({
   instanceId: string
   lifecycleDisabled: boolean
   onDelete: () => void
-  onChanged: () => Promise<void>
   onSignOut: () => void
-  onSleep: () => void
   user: TengriUser
 }) {
   const [accountState, setAccountState] = useState<AccountState>({ agentId: agent.id, status: 'loading' })
   const [now, setNow] = useState<number | null>(null)
   const [selectedSection, setSelectedSection] = useState<SettingsSectionId>('general')
-  const [powerSaving, setPowerSaving] = useState(false)
   const refreshAbortRef = useRef<AbortController | null>(null)
   const refreshGenerationRef = useRef(0)
   const [search, setSearch] = useState('')
@@ -183,21 +156,20 @@ export function SettingsApp({
         : currentAccountState.account.authenticated
           ? currentAccountState.account.email || currentAccountState.account.plan || 'Connected'
           : 'Not connected'
-  const lifecycleBlocked = lifecycleBusy || lifecycleDisabled || powerSaving
+  const lifecycleBlocked = lifecycleBusy || lifecycleDisabled
   const hydrated = now !== null
-  const idleCheck = nextIdleCheck(agent, now)
   const pane = settingsNavigation.find((item) => item.id === selectedSection) ?? settingsNavigation[0]
   const headingId = `${instanceId}-settings-heading`
 
   return (
-    <div className="@container/settings relative flex h-full min-h-0 bg-[#252527] text-[13px] text-zinc-100 [--primary:var(--color-blue-600)] [--primary-foreground:var(--color-white)] [--ring:var(--color-blue-400)]">
+    <div className="@container/settings relative flex h-full min-h-0 text-[13px] text-zinc-100 [--primary:var(--color-blue-600)] [--primary-foreground:var(--color-white)] [--ring:var(--color-blue-400)]">
       <div
         data-window-drag-region
         className="absolute top-0 left-0 h-[52px] w-[218px] touch-none select-none @max-[560px]/settings:hidden"
       />
       <aside
         aria-label="Settings sidebar"
-        className="flex w-[218px] shrink-0 flex-col border-r border-black/25 bg-white/[0.055] px-3 pt-[58px] pb-4 @max-[560px]/settings:hidden"
+        className="flex w-[218px] shrink-0 flex-col tengri-rail border-r px-3 pt-[58px] pb-4 @max-[560px]/settings:hidden"
       >
         <div className="relative mb-4">
           <Search aria-hidden="true" className="pointer-events-none absolute top-2 left-2 size-3.5 text-zinc-400" />
@@ -247,7 +219,7 @@ export function SettingsApp({
           ) : null}
         </nav>
       </aside>
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-w-0 flex-1 flex-col bg-[#222226]">
         <header
           data-window-drag-region
           className="flex h-[52px] shrink-0 touch-none select-none items-center gap-3 border-b border-black/20 bg-white/[0.025] px-4 @max-[560px]/settings:pl-[84px]"
@@ -278,7 +250,7 @@ export function SettingsApp({
                   <DesktopAppIcon app="settings" className="mb-3 size-14" />
                   <h2 className="text-[20px] font-semibold tracking-tight">General</h2>
                   <p className="mt-1.5 max-w-[290px] text-[13px] leading-5 text-zinc-400">
-                    Manage your workspace, sleep preferences, and account.
+                    Manage your workspace and account.
                   </p>
                 </div>
                 <div className={groupClass}>
@@ -304,31 +276,6 @@ export function SettingsApp({
                     ))}
                 </div>
               </>
-            ) : null}
-            {visitedSections.includes('power') ? (
-              <div hidden={selectedSection !== 'power'} className="space-y-5">
-                <PowerSettingsForm
-                  agent={agent}
-                  disabled={lifecycleBusy}
-                  instanceId={instanceId}
-                  onChanged={onChanged}
-                  onSavingChange={setPowerSaving}
-                />
-                <SettingsSection title="Activity">
-                  <SettingRow label="Last activity" value={formatAgentDate(agent.lastActivityAt, hydrated)} />
-                  {idleCheck && !powerSaving ? <SettingRow label="Next idle check" value={idleCheck} /> : null}
-                </SettingsSection>
-                <div className={groupClass + ' flex items-center justify-between gap-4 px-3 py-3'}>
-                  <div>
-                    <p>Sleep now</p>
-                    <p className="mt-1 text-xs text-zinc-400">Resume whenever you’re ready to work.</p>
-                  </div>
-                  <button type="button" disabled={lifecycleBlocked} className={secondaryButton} onClick={onSleep}>
-                    <Moon aria-hidden="true" className="size-3.5" />
-                    Sleep
-                  </button>
-                </div>
-              </div>
             ) : null}
             {selectedSection === 'codex' ? (
               <>
@@ -367,7 +314,7 @@ export function SettingsApp({
               <div hidden={selectedSection !== 'access'} className="space-y-5">
                 <AccessPanel workspaceUid={agent.uid} active={active && selectedSection === 'access'} />
                 <details className={groupClass}>
-                  <summary className="cursor-pointer px-3 py-3 text-xs font-medium">Sign-in & passkeys</summary>
+                  <summary className="cursor-default px-3 py-3 text-xs font-medium">Sign-in & passkeys</summary>
                   <div className="space-y-4 border-t border-zinc-700/60 p-3">
                     <section aria-label="Passkeys">
                       <PasskeyRegistration />
@@ -396,10 +343,6 @@ export function SettingsApp({
                   <SettingRow label="Storage" value={`${agent.workspaceGib} GiB`} />
                   <SettingRow label="Virtualization" value="Firecracker" />
                 </SettingsSection>
-                <div className={groupClass + ' flex flex-wrap items-center justify-between gap-3 px-3 py-3'}>
-                  <span>App publishing</span>
-                  <AppPublishing key={agent.uid} agentId={agent.id} principalId={user.id} disabled={lifecycleBlocked} />
-                </div>
                 <SettingsSection title="Activity">
                   <SettingRow label="Created" value={formatAgentDate(agent.createdAt, hydrated)} />
                   <SettingRow label="Uptime" value={formatAgentUptime(agent, now)} />

@@ -11,6 +11,44 @@ test('keeps image generation and its preview outside collapsed tool groups', () 
   expect(groups.map((group) => group.activity)).toEqual([true, false, false, false])
 })
 
+test('keeps subagent activity together and separate from commands and messages', () => {
+  const subagent = { action: 'wait', status: 'completed', prompt: '', model: '', agents: [] }
+  const groups = groupCodexActivity([
+    { kind: 'tool-call', id: 'command' },
+    { kind: 'tool-call', id: 'sub1', subagent },
+    { kind: 'tool-output', id: 'sub2', subagent },
+    { kind: 'assistant-text', id: 'comment' },
+    { kind: 'tool-output', id: 'sub3', subagent },
+    { kind: 'tool-output', id: 'output' },
+  ])
+  expect(groups.map((group) => group.subagents?.map((item) => item.id) ?? group.id)).toEqual([
+    'command',
+    ['sub1', 'sub2'],
+    'comment',
+    ['sub3'],
+    'output',
+  ])
+  expect(groups.map((group) => group.activity)).toEqual([true, false, false, false, true])
+})
+
+test('distinguishes a command, progress and results without rekeying streamed rows', () => {
+  const call = { id: 'check', kind: 'tool-call' as const, text: 'bun test' }
+  const message = { id: 'update', kind: 'assistant-text' as const }
+  const progress = { id: call.id, kind: 'tool-output' as const, text: 'Checking' }
+  const result = { ...progress, text: 'Done' }
+  const groups = groupCodexActivity([call, message, progress, result])
+  const keys = groups.flatMap((group) => group.items.map((row) => row.rowKey))
+  expect(new Set(keys).size).toBe(4)
+  const updated = groupCodexActivity([
+    { id: 'earlier', kind: 'user-message' },
+    call,
+    message,
+    { ...progress, text: 'Checking types' },
+    result,
+  ])
+  expect(updated.flatMap((group) => group.items.map((row) => row.rowKey)).slice(1)).toEqual(keys)
+})
+
 test('groups adjacent tools without moving messages, approvals, or errors', () => {
   const groups = groupCodexActivity([
     { id: 'intro', kind: 'assistant-text' },

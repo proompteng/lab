@@ -11,6 +11,7 @@ import {
   JevResearchPolicy,
 } from '../jev/acceptance'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import { intradayInstantNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import { SystemAssessmentError } from './economics'
 import {
   SystemRegistrationSchema,
@@ -33,6 +34,7 @@ import { costAttributionRule } from './cost-attribution'
 import { validateOperatingCostWindow } from '../operating-cost-window'
 import { decisionPersistenceAssumptions } from './decision-admissions'
 import { nativeOrderEvidenceAssumptions } from './execution-order-terms'
+import { compareCodePoint } from '../compare'
 
 export enum ProfitabilityStatus {
   Profitable = 'PROFITABLE',
@@ -123,6 +125,7 @@ export const evaluateSystemAssessment = (
       version,
     )
     const legacy = usesLegacyAcceptance(version)
+    const current = version === JevAcceptanceVersion.Current
     yield* validateOperatingCostWindow(
       data.policies.flatMap((policy) => policy.sessions.map((session) => session.operatingCosts)),
     )
@@ -134,6 +137,8 @@ export const evaluateSystemAssessment = (
     requireSource(data.registrationReceiptHash)
     requireSource(data.sourceCutHash)
     if (data.incumbentExecutionSourceHash !== undefined) requireSource(data.incumbentExecutionSourceHash)
+    else if (current && registration.schemaVersion === 'bayn.system-registration.v7')
+      missing.push('MISSING_NATIVE_INCUMBENT_EXECUTION')
     if (data.registrationReceiptHash !== registrationHash) violations.push('REGISTRATION_RECEIPT_MISMATCH')
     requireSource(registration.obligations.decisionScheduleHash)
     requireSource(registration.obligations.reconciliationScheduleHash)
@@ -178,10 +183,10 @@ export const evaluateSystemAssessment = (
           violations.push('REGISTERED_CALENDAR_MISMATCH')
       }
     }
-    if (Date.parse(data.asOf) < Date.parse(registration.registeredAt))
-      violations.push('ASSESSMENT_PREDATES_REGISTRATION')
+    const asOfNanos = intradayInstantNanos(data.asOf)
+    if (asOfNanos < intradayInstantNanos(registration.registeredAt)) violations.push('ASSESSMENT_PREDATES_REGISTRATION')
     const recoveryClose = nativeBrokerRecoveryClose(registration)
-    if (recoveryClose !== undefined && Date.parse(data.asOf) < Date.parse(recoveryClose))
+    if (recoveryClose !== undefined && asOfNanos < intradayInstantNanos(recoveryClose))
       missing.push('NATIVE_BROKER_RECOVERY_WINDOW_OPEN')
     const evaluated = []
     const expectedDecisions: string[] = []
@@ -199,12 +204,22 @@ export const evaluateSystemAssessment = (
           new SystemAssessmentError({ message: 'Policy evidence does not cover the complete registered calendar' }),
         )
       const sessions = []
+      let previousClosingEquityMicros: string | null = null
       for (const [index, session] of policy.sessions.entries()) {
         if (session.sessionDate !== registration.calendar.sessions[index]?.sessionDate)
           return yield* Result.fail(
             new SystemAssessmentError({ message: 'Omitted, substituted or reordered registered session' }),
           )
-        const result = yield* assessSession(session, registration, definition, data.asOf, verifiedSources, version)
+        const result = yield* assessSession(
+          session,
+          registration,
+          definition,
+          data.asOf,
+          verifiedSources,
+          version,
+          previousClosingEquityMicros,
+        )
+        previousClosingEquityMicros = session.financial?.cashInventory.closingEquityMicros ?? null
         missing.push(...result.missing.map((reason) => `${policy.policy}:${session.sessionDate}:${reason}`))
         violations.push(...result.violations.map((reason) => `${policy.policy}:${session.sessionDate}:${reason}`))
         sessions.push(result)
@@ -213,6 +228,8 @@ export const evaluateSystemAssessment = (
         if (session.financial !== null) {
           const definitionHash = yield* canonicalHashV1Result(definition)
           const calendar = registration.calendar.sessions[index]
+          const openAtNanos = calendar === undefined ? undefined : intradayInstantNanos(calendar.openAt)
+          const closeAtNanos = calendar === undefined ? undefined : intradayInstantNanos(calendar.closeAt)
           for (const id of session.financial.decisionIds) {
             const decision = data.realism.decisions.find((d) => d.decisionId === id)
             if (
@@ -220,12 +237,32 @@ export const evaluateSystemAssessment = (
               (decision.policyDefinitionHash !== definitionHash ||
                 decision.authorityGenerationHash !== definition.authorityGenerationHash ||
                 calendar === undefined ||
-                Date.parse(decision.decisionAt) < Date.parse(calendar.openAt) ||
-                Date.parse(decision.decisionAt) > Date.parse(calendar.closeAt))
+                openAtNanos === undefined ||
+                closeAtNanos === undefined ||
+                (current
+                  ? intradayInstantNanos(decision.decisionAt) < openAtNanos ||
+                    intradayInstantNanos(decision.decisionAt) > closeAtNanos
+                  : Date.parse(decision.decisionAt) < Date.parse(calendar.openAt) ||
+                    Date.parse(decision.decisionAt) > Date.parse(calendar.closeAt)))
             )
               violations.push(`DECISION_POLICY_OR_SESSION_MISMATCH:${id}`)
           }
           const fills = data.realism.fills.filter((f) => session.financial?.fillIds.includes(f.fillId))
+          if (current) {
+            const sessionDecisionIds = new Set(session.financial.decisionIds)
+            for (const fill of fills) {
+              const filledAtNanos = intradayInstantNanos(fill.filledAt)
+              if (
+                fill.positionOwnerGenerationHash !== definition.authorityGenerationHash ||
+                !sessionDecisionIds.has(fill.decisionId) ||
+                openAtNanos === undefined ||
+                closeAtNanos === undefined ||
+                filledAtNanos < openAtNanos ||
+                filledAtNanos > closeAtNanos
+              )
+                violations.push(`FILL_POLICY_OR_SESSION_MISMATCH:${fill.fillId}`)
+            }
+          }
           if (fills.length === session.financial.fillIds.length) {
             const notional = fills.reduce(
               (sum, f) =>
@@ -259,15 +296,17 @@ export const evaluateSystemAssessment = (
     const last = registration.calendar.sessions.at(-1)
     if (first === undefined || last === undefined)
       return yield* Result.fail(new SystemAssessmentError({ message: 'Empty registered calendar' }))
-    if (Date.parse(data.asOf) < Date.parse(last.closeAt)) missing.push('WINDOW_NOT_CLOSED')
+    const firstOpenNanos = intradayInstantNanos(first.openAt)
+    const lastCloseNanos = intradayInstantNanos(last.closeAt)
+    if (asOfNanos < lastCloseNanos) missing.push('WINDOW_NOT_CLOSED')
     if (data.reliability.asOf !== data.asOf) violations.push('RELIABILITY_EVIDENCE_CUT_MISMATCH')
+    const mutationDeadlineNanos = millisecondsAsNanos(registration.obligations.mutationDeadlineMs)
     for (const obligation of data.reliability.schedule) {
       requireSource(obligation.scheduleEvidenceHash)
+      const dueAtNanos = intradayInstantNanos(obligation.dueAt)
       if (
-        Date.parse(obligation.dueAt) < Date.parse(first.openAt) ||
-        Date.parse(obligation.dueAt) >
-          Date.parse(last.closeAt) +
-            (obligation.class === ObligationClass.Recovery ? registration.obligations.mutationDeadlineMs : 0)
+        dueAtNanos < firstOpenNanos ||
+        dueAtNanos > lastCloseNanos + (obligation.class === ObligationClass.Recovery ? mutationDeadlineNanos : 0n)
       )
         violations.push(`OBLIGATION_OUTSIDE_WINDOW:${obligation.obligationId}`)
     }
@@ -278,7 +317,7 @@ export const evaluateSystemAssessment = (
       (o) => o.class === ObligationClass.Decision || o.class === ObligationClass.Reconciliation,
     )
     const byId = (a: { readonly obligationId: string }, b: { readonly obligationId: string }) =>
-      a.obligationId.localeCompare(b.obligationId)
+      compareCodePoint(a.obligationId, b.obligationId)
     if (
       (yield* canonicalHashV1Result(providedScheduledWork.toSorted(byId))) !==
       (yield* canonicalHashV1Result(expectedSchedule.toSorted(byId)))

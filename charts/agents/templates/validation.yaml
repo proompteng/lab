@@ -576,6 +576,33 @@
 {{- end -}}
 {{- end -}}
 
+{{- if .Values.providerAuthorization.webhook.enabled -}}
+{{- $registerWebhook := true -}}
+{{- if hasKey .Values.providerAuthorization.webhook "registerValidatingWebhook" -}}
+{{- $registerWebhook = .Values.providerAuthorization.webhook.registerValidatingWebhook -}}
+{{- end -}}
+{{- if not .Values.providerAuthorization.enabled -}}
+{{- $errors = append $errors "providerAuthorization.webhook.enabled requires providerAuthorization.enabled=true." -}}
+{{- end -}}
+{{- if not (trim (default "" .Values.providerAuthorization.webhook.tlsSecretName)) -}}
+{{- $errors = append $errors "providerAuthorization.webhook.tlsSecretName must be set when providerAuthorization.webhook.enabled=true." -}}
+{{- end -}}
+{{- if and $registerWebhook (not (trim (default "" .Values.providerAuthorization.webhook.caBundle))) (not (trim (default "" .Values.providerAuthorization.webhook.certManagerInjectCaFrom))) -}}
+{{- $errors = append $errors "providerAuthorization.webhook requires either caBundle or certManagerInjectCaFrom when registerValidatingWebhook=true." -}}
+{{- end -}}
+{{- end -}}
+{{- if .Values.providerAuthorization.enabled -}}
+{{- if not (trim (default "" .Values.providerAuthorization.ofzEndpoint)) -}}
+{{- $errors = append $errors "providerAuthorization.ofzEndpoint must be set when providerAuthorization.enabled=true." -}}
+{{- end -}}
+{{- if not (trim (default "" .Values.providerAuthorization.spiffeTrustDomain)) -}}
+{{- $errors = append $errors "providerAuthorization.spiffeTrustDomain must be set when providerAuthorization.enabled=true." -}}
+{{- end -}}
+{{- if not (trim (default "" .Values.providerAuthorization.spiffeSocketPath)) -}}
+{{- $errors = append $errors "providerAuthorization.spiffeSocketPath must be set when providerAuthorization.enabled=true." -}}
+{{- end -}}
+{{- end -}}
+
 {{- if gt (len $errors) 0 -}}
 {{- fail (printf "Agents chart values validation failed:\n- %s" (join "\n- " $errors)) -}}
 {{- end -}}

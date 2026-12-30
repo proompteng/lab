@@ -7,6 +7,7 @@ import { startResourceWatch } from './kube-watch'
 import { asRecord, asString, readNested } from './primitives'
 import { createKubernetesClient, RESOURCE_MAP } from './kube-types'
 import { shouldApplyStatus } from './status-utils'
+import { createSwarmDurableExecutionHooks } from '../swarm/durable-hooks'
 import { reconcileCoordinatedSwarm } from '../swarm/reconciler'
 import { getSwarmStore } from '../swarm/resources'
 
@@ -45,7 +46,16 @@ const startSwarmReconciliation = (kube: ReturnType<typeof createKubernetesClient
           if (!readNested(swarm, ['spec', 'coordination']) || readNested(swarm, ['metadata', 'deletionTimestamp']))
             continue
           try {
-            await reconcileCoordinatedSwarm(kube, store, swarm, controller.signal)
+            const durableExecution = process.env.AGENTS_RESTATE_INGRESS_URL?.trim()
+              ? createSwarmDurableExecutionHooks({ kube })
+              : undefined
+            await reconcileCoordinatedSwarm(
+              kube,
+              store,
+              swarm,
+              controller.signal,
+              durableExecution ? { durableExecution } : undefined,
+            )
           } catch (error) {
             if (!controller.signal.aborted)
               console.warn(

@@ -79,20 +79,37 @@ integration('research attempt durability with real PostgreSQL', () => {
             yield* sql`CREATE FUNCTION reject_evidence_mutation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'immutable fixture'; END; $$`
             yield* migration
             const store = makeResearchStore(sql)
-            expect(yield* store.coverage).toEqual({ unpriced: 0, pending: 0, lag: 0, ambiguous: 0 })
+            expect(yield* store.coverage).toEqual({
+              unpriced: 0,
+              pending: 0,
+              lag: 0,
+              ambiguous: 0,
+              unallocated: 0,
+              unsuccessful: 0,
+              verified: 0,
+              activeVerified: 0,
+              activePending: 0,
+              activeUnpriced: 0,
+              activeUnallocated: 0,
+              activeUnsuccessful: 0,
+              lastUnpriced: 0,
+            })
             expect(yield* store.continuation).toEqual({ pending: false, nextWakeAt: null })
             const receipts = [
               { cost: undefined, age: 900, verified: false },
-              { cost: null, age: 800, verified: false },
+              { cost: null, age: 800, verified: false, outcome: 'COMPLETE', costBasis: null },
               { cost: '0', age: 600, verified: false },
               { cost: '7', age: 120, verified: false },
               { cost: '9', age: 1_000, verified: true },
+              { cost: null, age: 150, verified: false, outcome: 'EXPIRED', costBasis: {} },
+              { cost: null, age: 120, verified: false, outcome: 'COMPLETE', costBasis: {} },
+              { cost: null, age: 95, verified: false, outcome: 'REJECTED', costBasis: null },
             ]
             for (let index = 0; index < receipts.length + 2; index++) {
               const runId = index.toString(16).padStart(64, '0')
               const receipt = receipts[index]
               yield* sql`INSERT INTO research_inference_runs (run_id, payload, claimed_at)
-                VALUES (${runId}, ${sql.json({ schemaVersion: 'bayn.research-run.v1' })},
+                VALUES (${runId}, ${sql.json({ schemaVersion: 'bayn.research-run.v1', ...(receipt?.costBasis === undefined ? {} : { costBasis: receipt.costBasis }) })},
                   transaction_timestamp() - ${index === receipts.length + 1 ? 0 : 300} * interval '1 second')`
               if (receipt === undefined) continue
               const receiptHash = 'a'.repeat(64)
@@ -101,6 +118,7 @@ integration('research attempt durability with real PostgreSQL', () => {
                 runId,
                 receiptHash,
                 qualification: 'UNQUALIFIED',
+                ...(receipt.outcome === undefined ? {} : { outcome: receipt.outcome }),
                 ...(receipt.cost === undefined ? {} : { costPicoUsd: receipt.cost }),
               }
               yield* sql`INSERT INTO research_inference_receipts (run_id, receipt_hash, payload, created_at)
@@ -114,17 +132,97 @@ integration('research attempt durability with real PostgreSQL', () => {
                 Effect.map(([row]) => row.seconds),
               )
             const before = yield* elapsed
-            const coverage = yield* store.coverage
+            const historicalCoverage = yield* store.coverage
             const after = yield* elapsed
-            expect(coverage.unpriced).toBe(2)
-            expect(coverage.pending).toBe(2)
+            expect(historicalCoverage.unpriced).toBe(5)
+            expect(historicalCoverage.unallocated).toBe(1)
+            expect(historicalCoverage.unsuccessful).toBe(2)
+            expect(historicalCoverage.verified).toBe(1)
+            expect(historicalCoverage.activeVerified).toBe(0)
+            expect(historicalCoverage.activePending).toBe(0)
+            expect(historicalCoverage.activeUnpriced).toBe(0)
+            expect(historicalCoverage.activeUnallocated).toBe(0)
+            expect(historicalCoverage.activeUnsuccessful).toBe(0)
+            const [historicalReference] = yield* sql<{
+              latest: number
+            }>`SELECT extract(epoch FROM transaction_timestamp() - interval '95 seconds')::double precision AS latest`
+            expect(historicalCoverage.lastUnpriced).toEqual(historicalReference!.latest)
+            expect(historicalCoverage.pending).toBe(2)
             expect(yield* store.continuation).toEqual({ pending: true, nextWakeAt: null })
-            expect(coverage.ambiguous).toBe(1)
-            expect(coverage.lag).toBeGreaterThanOrEqual(600 + before)
-            expect(coverage.lag).toBeLessThanOrEqual(600 + after)
+            expect(historicalCoverage.ambiguous).toBe(1)
+            expect(historicalCoverage.lag).toBeGreaterThanOrEqual(600 + before)
+            expect(historicalCoverage.lag).toBeLessThanOrEqual(600 + after)
             yield* store.acknowledge('2'.padStart(64, '0'))
             yield* store.acknowledge('3'.padStart(64, '0'))
-            expect(yield* store.coverage).toEqual({ unpriced: 2, pending: 0, lag: 0, ambiguous: 1 })
+            expect(yield* store.coverage).toEqual({
+              ...historicalCoverage,
+              pending: 0,
+              verified: 3,
+              lag: 0,
+            })
+            expect(yield* store.continuation).toEqual({ pending: false, nextWakeAt: null })
+
+            // Migration 0139 requires retained v1 priced expenses to be settled before cutover.
+            yield* harnessMigration
+            yield* jevHarnessMigration
+            yield* jevEditorMigration
+            yield* structuredEditorMigration
+            yield* gepaEditorMigration
+            const activeReceipts = [
+              { cost: '11', age: 100, verified: true, outcome: 'COMPLETE', costBasis: {} },
+              { cost: '13', age: 80, verified: false, outcome: 'COMPLETE', costBasis: {} },
+              { cost: null, age: 60, verified: false, outcome: 'COMPLETE', costBasis: null },
+              { cost: null, age: 50, verified: false, outcome: 'UNAVAILABLE', costBasis: {} },
+            ]
+            for (const [offset, receipt] of activeReceipts.entries()) {
+              const runId = (receipts.length + 2 + offset).toString(16).padStart(64, '0')
+              yield* sql`INSERT INTO research_inference_runs (run_id, payload, claimed_at)
+                VALUES (${runId}, ${sql.json({ schemaVersion: 'bayn.jev-editor.v1', purpose: 'prompt-edit', costBasis: receipt.costBasis })},
+                  transaction_timestamp() - 300 * interval '1 second')`
+              const receiptHash = 'b'.repeat(64)
+              const payload = {
+                schemaVersion: 'bayn.research-receipt.v2',
+                runId,
+                receiptHash,
+                qualification: 'UNQUALIFIED',
+                outcome: receipt.outcome,
+                costPicoUsd: receipt.cost,
+              }
+              yield* sql`INSERT INTO research_inference_receipts (run_id, receipt_hash, payload, created_at)
+                VALUES (${runId}, ${receiptHash}, ${sql.json(payload)},
+                  transaction_timestamp() - ${receipt.age} * interval '1 second')`
+              if (receipt.verified) yield* store.acknowledge(runId)
+            }
+            const activeBefore = yield* elapsed
+            const coverage = yield* store.coverage
+            const activeAfter = yield* elapsed
+            expect(coverage.unpriced).toBe(7)
+            expect(coverage.unallocated).toBe(2)
+            expect(coverage.unsuccessful).toBe(3)
+            expect(coverage.verified).toBe(4)
+            expect(coverage.activeVerified).toBe(1)
+            expect(coverage.activePending).toBe(1)
+            expect(coverage.activeUnpriced).toBe(2)
+            expect(coverage.activeUnallocated).toBe(1)
+            expect(coverage.activeUnsuccessful).toBe(1)
+            const [reference] = yield* sql<{
+              latest: number
+            }>`SELECT extract(epoch FROM transaction_timestamp() - interval '50 seconds')::double precision AS latest`
+            expect(coverage.lastUnpriced).toEqual(reference!.latest)
+            expect(coverage.pending).toBe(1)
+            expect(yield* store.continuation).toEqual({ pending: true, nextWakeAt: null })
+            expect(coverage.ambiguous).toBe(1)
+            expect(coverage.lag).toBeGreaterThanOrEqual(80 + activeBefore)
+            expect(coverage.lag).toBeLessThanOrEqual(80 + activeAfter)
+            yield* store.acknowledge((receipts.length + 3).toString(16).padStart(64, '0'))
+            expect(yield* store.coverage).toEqual({
+              ...coverage,
+              pending: 0,
+              activePending: 0,
+              verified: 5,
+              activeVerified: 2,
+              lag: 0,
+            })
             expect(yield* store.continuation).toEqual({ pending: false, nextWakeAt: null })
             yield* sql`DROP SCHEMA ${sql(schema)} CASCADE`
           }),

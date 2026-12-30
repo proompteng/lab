@@ -1,6 +1,7 @@
 import { sql } from 'kysely'
 
 import type { Db } from '~/server/db'
+import type { EmbeddingRequestOptions } from '~/server/embedding-client'
 import type { FileChunkRecord, FileKeyRecord, FileVersionRecord, RepositoryRecord } from './atlas-store'
 import type { EmbeddingConfig } from './memory-config'
 
@@ -110,7 +111,12 @@ type CreateAtlasCodeSearchHandlersOptions = {
   db: Db
   ensureSchema: () => Promise<void>
   loadEmbeddingConfig: () => EmbeddingConfig
-  embedText: (text: string, config: EmbeddingConfig) => Promise<number[]>
+  embedText: (
+    text: string,
+    config: EmbeddingConfig,
+    signal?: AbortSignal,
+    options?: EmbeddingRequestOptions,
+  ) => Promise<number[]>
   normalizeText: (value: string, field: string, fallback?: string) => string
   cancelBackend: (backendPid: number) => Promise<void>
 }
@@ -393,17 +399,25 @@ export const createAtlasCodeSearchHandlers = ({
 }: CreateAtlasCodeSearchHandlersOptions) => {
   const queryEmbeddingCache = new Map<string, { embedding: number[]; expiresAt: number }>()
 
-  const embedCodeSearchQuery = async (query: string, config: EmbeddingConfig) => {
+  const embedCodeSearchQuery = async (
+    query: string,
+    config: EmbeddingConfig,
+    signal?: AbortSignal,
+    deadlineMs?: number,
+  ) => {
     const cacheTtlMs = parsePositiveIntEnv(
       'ATLAS_CODE_SEARCH_QUERY_EMBEDDING_CACHE_TTL_MS',
       DEFAULT_CODE_SEARCH_QUERY_EMBEDDING_CACHE_TTL_MS,
     )
-    const cacheKey = [config.apiBaseUrl, config.model, config.dimension, query].join('\0')
+    const cacheKey = [config.interactiveApiBaseUrl, config.model, config.dimension, query].join('\0')
     const now = Date.now()
     const cached = queryEmbeddingCache.get(cacheKey)
     if (cached && cached.expiresAt > now) return cached.embedding
 
-    const embedding = await embedText(buildAtlasQueryInstruction(query), config)
+    const embedding = await embedText(buildAtlasQueryInstruction(query), config, signal, {
+      trafficClass: 'interactive',
+      deadlineMs,
+    })
     queryEmbeddingCache.set(cacheKey, { embedding, expiresAt: now + cacheTtlMs })
     return embedding
   }
@@ -528,11 +542,15 @@ export const createAtlasCodeSearchHandlers = ({
       Math.max(MIN_SEMANTIC_CANDIDATES, resolvedLimit * SEMANTIC_CANDIDATE_MULTIPLIER),
     )
     const embeddingConfig = loadEmbeddingConfig()
+    const semanticTimeoutMs = parsePositiveIntEnv(
+      'ATLAS_CODE_SEARCH_SEMANTIC_TIMEOUT_MS',
+      DEFAULT_CODE_SEARCH_SEMANTIC_TIMEOUT_MS,
+    )
     const hasAlphanumericQuery = /[A-Za-z0-9]+/.test(resolvedQuery)
     const vectorString =
       isPathQuery || !hasAlphanumericQuery
         ? null
-        : vectorToPgArray(await embedCodeSearchQuery(resolvedQuery, embeddingConfig))
+        : vectorToPgArray(await embedCodeSearchQuery(resolvedQuery, embeddingConfig, signal, semanticTimeoutMs))
     signal?.throwIfAborted()
     const containsPattern = `%${escapeLikePattern(resolvedQuery)}%`
     const whereClause = searchWhereClause(filters)
@@ -565,10 +583,6 @@ export const createAtlasCodeSearchHandlers = ({
       ? sql`WHEN file_chunks.content ~ ${definitionPattern} THEN 0.98`
       : sql``
     const lexicalQuery = buildLexicalQuery(resolvedQuery)
-    const semanticTimeoutMs = parsePositiveIntEnv(
-      'ATLAS_CODE_SEARCH_SEMANTIC_TIMEOUT_MS',
-      DEFAULT_CODE_SEARCH_SEMANTIC_TIMEOUT_MS,
-    )
     const statementTimeoutMs = parsePositiveIntEnv(
       'ATLAS_CODE_SEARCH_STATEMENT_TIMEOUT_MS',
       DEFAULT_CODE_SEARCH_STATEMENT_TIMEOUT_MS,

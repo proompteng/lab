@@ -44,7 +44,7 @@ describe('frozen research contract and existing expense ledger', () => {
       ...current,
       policy: {
         ...current.policy,
-        servingImage: 'sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1' as const,
+        servingImage: 'sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56' as const,
       },
     }
     expect(Result.getOrThrow(decodeResearchRun(prospective))).toEqual(prospective)
@@ -52,6 +52,21 @@ describe('frozen research contract and existing expense ledger', () => {
     const unknown = { ...prospective, policy: { ...prospective.policy, servingImage: `sha256:${'0'.repeat(64)}` } }
     expect(Result.isFailure(decodeResearchRun(unknown))).toBe(true)
     expect(Result.isFailure(decodeRetainedResearchRun(unknown))).toBe(true)
+  })
+  test('retains retired v0.34.0 QAD Qwen3.8 Flash-Next receipts while rejecting new registrations', () => {
+    const current = editorFixture()
+    const retired = {
+      ...current,
+      policy: {
+        ...current.policy,
+        servingImage: 'sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1' as const,
+      },
+    }
+    const retained = Result.getOrThrow(decodeRetainedResearchRun(retired))
+    const retainedReceipt = retainedReceiptFixture(retained)
+    expect(Result.isFailure(decodeResearchRun(retired))).toBe(true)
+    expect(Result.getOrThrow(verifyResearchReceipt(retained, retainedReceipt))).toEqual(retainedReceipt)
+    expect(Result.isFailure(verifyResearchReceipt(current, retainedReceipt))).toBe(true)
   })
   test('retains retired v0.34.0 NVIDIA Qwen3.8 Flash-Next receipts while rejecting new registrations', () => {
     const current = editorFixture()

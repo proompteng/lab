@@ -1,5 +1,7 @@
 // Sample history for the local desktop. The normal app and production image
 // don't import this module or return these records.
+import { fileSha, fixture, headSha, pr } from '../src/components/tengri/review/sample.fixture.ts'
+
 const block = (value) => ['```tengri', JSON.stringify(value), '```'].join('\n')
 const examples = [
   {
@@ -52,8 +54,8 @@ const examples = [
         title: 'Publishing questions',
         items: [
           {
-            label: 'Will a public site sleep?',
-            text: 'A published static site stays online when the workspace sleeps.',
+            label: 'Will my site stay online?',
+            text: 'Yes. Your published site stays online when you close Tengri.',
           },
           {
             label: 'Can I run a server on it?',
@@ -201,7 +203,35 @@ const examples = [
       },
     ],
   },
+  {
+    id: 'review-basics',
+    title: 'Review a pull request',
+    question: 'How do I review a change from chat?',
+    parts: [
+      'Open [Keep the horizon level](https://github.com/studio/sunrise/pull/42) to see the discussion and the failing check. In **Diff**, find the thread on line 5 of `src/view.ts` and expand the unchanged lines.',
+      'This example runs locally. You can draft feedback and switch views without a GitHub connection. Your comments stay in the preview.',
+    ],
+  },
 ]
+
+// Reuse the same read-only data as the browser tests. Never contact a
+// repository or start a terminal when exploring a review in the inner desktop.
+const review = fixture()
+export function sampleReview(reads) {
+  if (!Array.isArray(reads) || !reads.length || reads.length > 4) throw new Error('Invalid review request')
+  return reads.map(({ pr: key, part, page = 1, sha }) => {
+    const expectedSha = part === 'blob' ? fileSha : part === 'checks' || part === 'statuses' ? headSha : undefined
+    if (
+      key !== `${pr.owner}/${pr.repo}#${pr.number}` ||
+      !Object.hasOwn(review, part) ||
+      page !== 1 ||
+      sha !== expectedSha
+    )
+      return { error: 'This local example contains only studio/sunrise#42. Use the outer desktop for other reviews.' }
+    return { data: review[part] }
+  })
+}
+
 // A small, read-only file tree to exercise the real reader with no filesystem access.
 const project = new Map([
   ['/workspace/beacon-bay', null],
@@ -292,4 +322,72 @@ export function sampleHistory(threadId) {
     JSON.stringify({ type: 'complete' }),
     '',
   ].join('\n')
+}
+
+// This process has no user or workspace credentials. Restart it to reset the example library.
+let builds = ['Beacon Bay', 'June, Bai & Cookie', 'Weather station'].map((name, index) => {
+  const port = 5173 + index
+  const appKey = String(index + 1).repeat(64)
+  const revision = String(index + 4).repeat(64)
+  return {
+    build: {
+      name,
+      appKey,
+      revision,
+      sizeBytes: [783928, 2530957, 19083][index],
+      files: ['index.html', 'assets/main.js', 'assets/style.css'],
+    },
+    registrationId: revision + '-' + port,
+    port,
+    path: '/',
+    snapshot: '',
+    modifiedAt: '2026-12-1' + (index + 1) + 'T12:00:00Z',
+  }
+})
+function exampleSite({ build, modifiedAt }) {
+  return {
+    name: build.name,
+    appKey: build.appKey,
+    revision: build.revision,
+    fileCount: build.files.length,
+    sizeBytes: build.sizeBytes,
+    url: 'https://' + build.name.toLowerCase().replace(/[^a-z]+/g, '-') + '.example.invalid/',
+    version: crypto.randomUUID(),
+    publishedAt: modifiedAt,
+  }
+}
+let sites = [exampleSite(builds[0])]
+export function sampleApps(data) {
+  if (data.action === 'get-app-publications') {
+    return {
+      published: sites,
+      prepared: null,
+      saved: data.saved ? { entries: builds, nextCursor: '', unavailableCount: 0 } : undefined,
+    }
+  }
+  if (
+    data.action === 'delete-file' &&
+    !data.recursive &&
+    builds.some((item) => data.path === '/workspace/.tengri-previews/' + item.registrationId + '.json')
+  ) {
+    builds = builds.filter((item) => data.path !== '/workspace/.tengri-previews/' + item.registrationId + '.json')
+    return {}
+  }
+  if (data.action === 'publish-app') {
+    const record = builds.find(
+      (item) => item.registrationId === data.registrationId && item.build.revision === data.revision,
+    )
+    if (!record || (sites.find((item) => item.appKey === record.build.appKey)?.version ?? '') !== data.expectedVersion)
+      return
+    const site = exampleSite(record)
+    sites = [site, ...sites.filter((item) => item.appKey !== site.appKey)]
+    return site
+  }
+  if (
+    data.action === 'unpublish-app' &&
+    sites.some((site) => site.appKey === data.appKey && site.version === data.expectedVersion)
+  ) {
+    sites = sites.filter((site) => site.appKey !== data.appKey)
+    return {}
+  }
 }

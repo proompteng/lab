@@ -2,6 +2,10 @@ import { createHash } from 'node:crypto'
 
 import { ATLAS_ELIGIBILITY_VERSION, isAtlasGitFileEligible } from './file-eligibility'
 
+// Written only after the complete manifest and nonzero embedding checks pass.
+// Event coverage must not trust older publications without this contract.
+export const ATLAS_PUBLICATION_VERSION = 1
+
 export type AtlasGitFile = {
   mode: string
   objectId: string

@@ -14,6 +14,7 @@ import numpy as np
 from bayn_research.data.alpha38 import DEV_END, ETFS, N_STOCKS, Panel, check_cpcv, load_panel
 from bayn_research.experiments.alpha31_formal import _shadow_payload
 from bayn_research.experiments.alpha38_gpu import EXPERIMENT, FEES, PRIMARY, TRIALS, WARMUP_SESSIONS, scoring_panel
+from bayn_research.experiments.discovery import discovery_paths
 from bayn_research.experiments.run_alpha38 import CHECKED_FILES, write_json
 from bayn_research.playground.dev_pack import ROOT, sha256_file
 from bayn_research.playground.store import upload_receipt
@@ -62,7 +63,7 @@ def _tool(name: str, *args: str | Path) -> dict:
     return json.loads(result.stdout)
 
 
-def _checked(work: Path) -> tuple[dict, Panel, np.ndarray]:
+def _checked(work: Path) -> tuple[dict, Panel, np.ndarray, np.ndarray]:
     colab = work / "colab"
     lease = json.loads((colab / "lease.json").read_bytes())
     gpu = lease["gpu"]
@@ -95,13 +96,13 @@ def _checked(work: Path) -> tuple[dict, Panel, np.ndarray]:
     with np.load(colab / "returns.npz", allow_pickle=False) as raw:
         if not np.array_equal(raw["dates"], panel.dates) or tuple(raw["trials"]) != tuple(TRIALS):
             raise ValueError("formal evaluation requires every registered trial and the exact dev calendar")
-        daily = raw["returns"]
+        daily, turnover = raw["returns"], raw["daily_turnover"]
     if daily.shape != (len(TRIALS), len(FEES), len(panel.dates)) or not np.isfinite(daily).all() or (daily <= -1).any():
         raise ValueError("invalid matched daily return family")
-    return lease, panel, daily
+    return lease, panel, daily, turnover
 
 
-def recursive(panel: Panel, daily: np.ndarray, commit: str, out: Path) -> dict:
+def recursive(panel: Panel, daily: np.ndarray, turnover: np.ndarray, commit: str, out: Path) -> dict:
     timestamp = subprocess.check_output(["git", "show", "-s", "--format=%cI", commit], cwd=REPO, text=True).strip()
     registered_at = datetime.fromisoformat(timestamp).astimezone(UTC)
 
@@ -126,7 +127,7 @@ def recursive(panel: Panel, daily: np.ndarray, commit: str, out: Path) -> dict:
     if not math.isfinite(adv) or adv <= 0:
         raise ValueError("formal capacity requires observed development median USD liquidity for every stock")
     outcomes = {}
-    for label, candidate in zip(TRIALS, daily[:, FEES.index(0)], strict=True):
+    for i, label in enumerate(TRIALS):
         manifest = {
             "schemaVersion": "bayn.recursive-candidate-manifest.v1",
             "candidateId": label,
@@ -161,8 +162,7 @@ def recursive(panel: Panel, daily: np.ndarray, commit: str, out: Path) -> dict:
                 "manifest": manifest,
                 "registeredCohort": record["cohort"],
                 "cpcvDesign": {"testGroups": 3, "purgeBars": 20, "embargoBars": 5},
-                "candidateReturns": candidate.tolist(),
-                "familyReturnMatrix": daily[:, FEES.index(0)].tolist(),
+                **discovery_paths(daily[:, FEES.index(0)], turnover, i),
                 "incumbentSleeveReturns": panel.baseline.T.tolist(),
                 "incumbentPortfolioReturns": panel.baseline.mean(axis=1).tolist(),
                 "totalTrialsEvaluated": len(TRIALS),
@@ -252,7 +252,7 @@ def shadow(panel: Panel, daily: np.ndarray, out: Path) -> dict:
 
 
 def formal(work: Path) -> dict:
-    lease, panel, daily = _checked(work)
+    lease, panel, daily, turnover = _checked(work)
     out = work / "formal"
     out.mkdir(mode=0o700)
     commit = lease["gpu"]["git_commit"]
@@ -262,7 +262,7 @@ def formal(work: Path) -> dict:
         "sealed_looks": 0,
         "first_scored_date": str(panel.dates[0]),
         "scored_sessions": len(panel.dates),
-        "recursive": recursive(panel, daily, commit, out),
+        "recursive": recursive(panel, daily, turnover, commit, out),
         "shadow": shadow(panel, daily, out),
     }
     write_json(out / "formal.json", report)

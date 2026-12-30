@@ -9,6 +9,7 @@ export class AgentsShellRuntimeError extends Data.TaggedError('AgentsShellRuntim
     | 'SHUTTING_DOWN'
     | 'REPO_SESSION_FORBIDDEN'
     | 'KUBECTL_REQUIRES_ADMIN'
+  readonly existingJobId?: string
   readonly retryAfterMs?: number
 }> {}
 

@@ -3,6 +3,23 @@ import { describe, expect, it, vi } from 'vitest'
 import { listAgentRunResources, patchAgentRunResourceAnnotations } from './resources'
 
 const buildKube = () => ({
+  get: vi.fn(async (kind: string, name: string, namespace: string) => {
+    if (kind === 'agentruns.agents.proompteng.ai') {
+      return {
+        kind: 'AgentRun',
+        metadata: { name, namespace },
+        spec: { agentRef: { name: 'codex-agent' } },
+        status: { phase: 'Succeeded' },
+      }
+    }
+    if (kind === 'agents.agents.proompteng.ai') {
+      return { kind: 'Agent', metadata: { name, namespace }, spec: { providerRef: { name: 'codex' } } }
+    }
+    if (kind === 'agentproviders.agents.proompteng.ai') {
+      return { kind: 'AgentProvider', metadata: { name, namespace }, spec: {} }
+    }
+    return null
+  }),
   list: vi.fn(async () => ({
     items: [
       { kind: 'AgentRun', metadata: { name: 'artifact-run', namespace: 'agents' }, status: { phase: 'Succeeded' } },

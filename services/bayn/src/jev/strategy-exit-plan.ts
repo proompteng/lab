@@ -1,32 +1,44 @@
 import { Schema } from 'effect'
 
 import { PositiveIntegerSchema, Sha256Schema, SymbolSchema, UtcInstantSchema } from '../schemas'
+import { XENON_ORDER_TAGS } from '../strategy/xenon-intraday-core/signals'
+import { parseUtcMillis } from '../time'
 import { EntryProposalSchema, type EntryProposal } from './entry-proposals'
 
 const Price = Schema.String.check(Schema.isPattern(/^[1-9][0-9]*$/))
+
+export const XenonEntrySourceSchema = Schema.Struct({
+  setup: Schema.Literal('XENON_V2D'),
+  tag: Schema.Literals(XENON_ORDER_TAGS),
+  targetBasis: Schema.Literal('PROTECTIVE_BRACKET'),
+})
 
 export const JevStrategyExitPlanSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.jev-strategy-exit-plan.v4'),
   rule: Schema.Literal('source-anchored-complete-plan'),
   proposalId: Sha256Schema,
-  source: EntryProposalSchema.fields.source,
+  source: Schema.Union([EntryProposalSchema.fields.source, XenonEntrySourceSchema]),
   symbol: SymbolSchema,
   sourceStartAt: UtcInstantSchema,
   sourceEndAt: UtcInstantSchema,
-  maximumHoldingMinutes: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(60)),
+  maximumHoldingMinutes: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(390)),
   maximumEntryPriceMicros: Price,
   stopPriceMicros: Price,
   stopLimitPriceMicros: Price,
   profitLimitPriceMicros: Price,
 }).check(
-  Schema.makeFilter((plan) =>
-    BigInt(plan.stopLimitPriceMicros) <= BigInt(plan.stopPriceMicros) &&
-    BigInt(plan.stopPriceMicros) < BigInt(plan.maximumEntryPriceMicros) &&
-    BigInt(plan.maximumEntryPriceMicros) < BigInt(plan.profitLimitPriceMicros) &&
-    Date.parse(plan.sourceStartAt) < Date.parse(plan.sourceEndAt)
+  Schema.makeFilter((plan) => {
+    const sourceStartMs = parseUtcMillis(plan.sourceStartAt)
+    const sourceEndMs = parseUtcMillis(plan.sourceEndAt)
+    return BigInt(plan.stopLimitPriceMicros) <= BigInt(plan.stopPriceMicros) &&
+      BigInt(plan.stopPriceMicros) < BigInt(plan.maximumEntryPriceMicros) &&
+      BigInt(plan.maximumEntryPriceMicros) < BigInt(plan.profitLimitPriceMicros) &&
+      sourceStartMs !== undefined &&
+      sourceEndMs !== undefined &&
+      sourceStartMs < sourceEndMs
       ? []
-      : [{ path: [], issue: 'model exit prices and their pre-entry source window must be ordered' }],
-  ),
+      : [{ path: [], issue: 'model exit prices and their pre-entry source window must be ordered' }]
+  }),
 )
 export type JevStrategyExitPlan = typeof JevStrategyExitPlanSchema.Type
 

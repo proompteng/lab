@@ -19,6 +19,7 @@ import { WriterFence, WriterFenceLive } from '../writer-fence'
 import { mutationIdResult } from './decisions'
 import { MutationStore, MutationEventType, type ExpiredEntryCancellationAdmission } from './model'
 import { MutationStoreLive } from './program'
+import { resetPublicSchema } from '../../testing/postgres-schema.test-support'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -50,8 +51,7 @@ const makeRuntime = (applicationName: string) =>
 const seed = (boundAccountId = accountId) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
-    yield* sql`DROP SCHEMA public CASCADE`
-    yield* sql`CREATE SCHEMA public`
+    yield* resetPublicSchema(sql)
     yield* sql`CREATE TABLE authority_generations (
     generation_hash text PRIMARY KEY, account_id text, maximum text, risk_policy_hash text, strategy_name text
   )`
@@ -62,7 +62,8 @@ const seed = (boundAccountId = accountId) =>
     yield* sql`CREATE TABLE intents (
     intent_id text PRIMARY KEY, authority_generation_hash text, account_id text, policy_hash text,
     strategy_name text, side text, state text, updated_at timestamptz, risk_decision_id text, client_order_id text,
-    protection jsonb
+    symbol text, order_type text, time_in_force text, quantity_atoms numeric, notional_limit_micros numeric,
+    limit_price_micros numeric, protection jsonb
   )`
     yield* sql`CREATE TABLE risk_decisions (
     decision_id text PRIMARY KEY, intent_id text, outcome text, decided_at timestamptz, expires_at timestamptz
@@ -88,7 +89,7 @@ const seed = (boundAccountId = accountId) =>
   )`
     yield* sql`INSERT INTO intents VALUES (
     ${intentId}, ${generationHash}, ${boundAccountId}, ${policyHash}, 'jev', 'BUY', 'ACKNOWLEDGED',
-    '2026-01-01T00:00:00Z', ${'e'.repeat(64)}, ${clientOrderId}, NULL
+    '2026-01-01T00:00:00Z', ${'e'.repeat(64)}, ${clientOrderId}, 'AAPL', 'LIMIT', 'DAY', 1000000, 100000000, 100000000, NULL
   )`
     const material = {
       schemaVersion: legacyMutationEventSchemaVersion,

@@ -200,8 +200,6 @@ message Callback {
         // Opaque internal data.
         bytes data = 1;
     }
-
-    reserved 1; // For a generic callback mechanism to be added later.
     oneof variant {
         Nexus nexus = 2;
         Internal internal = 3;

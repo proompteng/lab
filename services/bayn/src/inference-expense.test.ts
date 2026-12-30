@@ -1,18 +1,34 @@
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
-import { canonicalHashV1Result } from './hash'
+import { canonicalHashV1Result, stableU128, stableU64 } from './hash'
 import { InferenceStage, InferenceUsageStatus } from './inference-costs'
 import {
   buildInferenceExpensePlan,
   decodeInferenceExpenseQuote,
   inferenceExpenseLedger,
+  inferenceExpensePosting,
+  inferenceExpenseRateCard,
+  inferenceExpenseSchemaVersion,
+  inferenceExpenseScope,
   InferenceExpenseCoverageIssue,
   makeInferenceExpenseQuote,
   makeInferenceExpenseQuoteDecoder,
+  makeInferenceExpenseQuotes,
   verifyInferenceExpenseQuote,
+  type InferenceExpenseQuote,
 } from './inference-expense'
 import { expenseCoverageFromEvidence, expenseRateFixture, expenseSourceFixture } from './inference-expense.test-support'
+import { stagedCheckpointFixture } from './jev/entry-inference.test-support'
+import { JevOutcome } from './jev/evidence'
+import { JevResolutionStatus, makeJevResolution } from './jev/resolution'
+import { entryEvaluationRequestFixture as stagedRequestFixture } from './jev/retained-jev.test-support'
+import {
+  conditionalEntryCompletionFixture as entryCompletionFixture,
+  conditionalEntryRequestFixture as entryEvaluationRequestFixture,
+  makeSequentialEvaluationReceipt as makeConditionalEvaluationReceipt,
+} from './jev/retained-sequential-entry.test-support'
+import type { LedgerAccountRecord, LedgerTransferRecord } from './ledger-plan/model'
 
 const quote = (options: Parameters<typeof expenseSourceFixture>[0] = {}) =>
   Result.getOrThrow(makeInferenceExpenseQuote(expenseSourceFixture(options), expenseRateFixture))
@@ -261,5 +277,271 @@ describe('inference expense quote and deterministic plan', () => {
     )
     expect(complete.claimedRequestCount).toBe(1)
     expect(complete.completeMeteredCoverage).toBe(true)
+  })
+
+  const referencePlan = (quotes: readonly InferenceExpenseQuote[]) => {
+    const accounts = new Map<bigint, LedgerAccountRecord>()
+    const transfers = new Map<bigint, LedgerTransferRecord>()
+    for (const current of quotes) {
+      const amount = current.line.estimatedCostPicoUsd
+      if (amount === null) continue
+      const posting = inferenceExpensePosting(
+        inferenceExpenseScope(current.accountBindingHash, current.sessionDate),
+        'stage' in current.line && current.line.stage === InferenceStage.Chart
+          ? `bayn.inference-expense.transfer.v2:${current.accountBindingHash}:${current.line.requestId}:CHART`
+          : 'stage' in current.line && current.line.stage === InferenceStage.BaseStart
+            ? `bayn.inference-expense.transfer.v3:${current.accountBindingHash}:${current.line.requestId}:BASE_START`
+            : `bayn.inference-expense.transfer.v1:${current.accountBindingHash}:${current.line.requestId}`,
+        current.quoteHash,
+        BigInt(amount),
+      )
+      for (const account of posting.accounts) accounts.set(account.id, account)
+      const transfer = posting.transfers[0]
+      if (transfer !== undefined) transfers.set(transfer.id, transfer)
+    }
+    return { accounts: [...accounts.values()], transfers: [...transfers.values()] }
+  }
+
+  const quoteForSession = (
+    sessionDate: `${number}-${number}-${number}`,
+    options: Parameters<typeof expenseSourceFixture>[0] = {},
+  ): InferenceExpenseQuote =>
+    Result.getOrThrow(makeInferenceExpenseQuote({ ...expenseSourceFixture(options), sessionDate }, expenseRateFixture))
+
+  test('matches per-quote postings across distinct accounts, sessions, duplicates, zero, and null quotes', () => {
+    const aDay1Priced1 = quoteForSession('1970-01-01', { accountId: 'account-a', key: '1' })
+    const aDay1Priced2 = quoteForSession('1970-01-01', { accountId: 'account-a', key: '2', inputTokens: 3 })
+    const aDay1ZeroNotDispatched = quoteForSession('1970-01-01', {
+      accountId: 'account-a',
+      key: '3',
+      notDispatched: true,
+    })
+    const aDay1Missing = quoteForSession('1970-01-01', { accountId: 'account-a', key: '4', missing: true })
+
+    // Scope whose first seen quote is 0n followed by a >0n quote.
+    const aDay2ZeroFirst = quoteForSession('1970-01-02', { accountId: 'account-a', key: '5', inputTokens: 0 })
+    const aDay2Priced = quoteForSession('1970-01-02', { accountId: 'account-a', key: '6', inputTokens: 2 })
+
+    const bDay1Priced = quoteForSession('1970-01-01', { accountId: 'account-b', key: '7' })
+    // Scope containing only a 0n quote (must emit accounts and zero transfers).
+    const bDay2ZeroOnly = quoteForSession('1970-01-02', { accountId: 'account-b', key: '8', inputTokens: 0 })
+    // Scope containing only null-amount quotes (must emit zero accounts and zero transfers).
+    const cDay3MissingOnly = quoteForSession('1970-01-03', { accountId: 'account-c', key: '9', missing: true })
+
+    const interleaved = [
+      cDay3MissingOnly,
+      aDay1Missing,
+      aDay2ZeroFirst,
+      bDay1Priced,
+      aDay1Priced1,
+      aDay2Priced,
+      aDay1Priced1,
+      aDay1ZeroNotDispatched,
+      bDay2ZeroOnly,
+      aDay1Priced2,
+      bDay1Priced,
+    ]
+    const plan = Result.getOrThrow(buildInferenceExpensePlan(interleaved))
+    const expected = referencePlan(interleaved)
+    expect(plan).toEqual(expected)
+    expect(plan.accounts).toHaveLength(8)
+    expect(plan.transfers).toHaveLength(4)
+    expect(new Set(plan.accounts.map((account) => account.id)).size).toBe(8)
+    expect(new Set(plan.accounts.map((account) => account.user_data_128)).size).toBe(4)
+    expect(new Set(plan.accounts.map((account) => account.user_data_64)).size).toBe(4)
+    expect(plan.accounts.map((account) => account.code)).toEqual([510, 230, 510, 230, 510, 230, 510, 230])
+    expect(
+      plan.transfers.every((transfer) =>
+        plan.accounts.some((account) => account.id === transfer.debit_account_id && account.code === 510),
+      ),
+    ).toBe(true)
+    expect(
+      plan.transfers.every((transfer) =>
+        plan.accounts.some((account) => account.id === transfer.credit_account_id && account.code === 230),
+      ),
+    ).toBe(true)
+  })
+
+  test('matches per-quote postings across openai and typesafe providers and CHART/BASE_START/JEV stages', () => {
+    const request = entryEvaluationRequestFixture()
+    const completion = entryCompletionFixture(request)
+    const receipt = Result.getOrThrow(
+      makeConditionalEvaluationReceipt(request, {
+        startedAt: request.observedAt,
+        completedAt: request.observedAt,
+        outcome: { status: JevOutcome.Completed, completion },
+      }),
+    )
+    const resolution = Result.getOrThrow(
+      makeJevResolution(request, receipt, {
+        schemaVersion: 'bayn.jev-evaluation-resolution.v1',
+        requestId: request.requestId,
+        status: JevResolutionStatus.Recorded,
+        receiptHash: receipt.receiptHash,
+      }),
+    )
+    const twoStage = Result.getOrThrow(
+      makeInferenceExpenseQuotes(
+        {
+          accountId: 'multi-provider-account',
+          sessionDate: '2026-10-25',
+          asOf: request.expiresAt,
+          requestId: request.requestId,
+          cycleId: request.cycleId,
+          authorityGenerationHash: request.authorityGenerationHash,
+          request,
+          receipt,
+          resolution,
+          handoff: completion.handoff,
+        },
+        inferenceExpenseRateCard,
+      ),
+    )
+
+    const stagedRequest = stagedRequestFixture()
+    const checkpoint = stagedCheckpointFixture(stagedRequest)
+    const baseStartQuote = Result.getOrThrow(
+      makeInferenceExpenseQuote(
+        {
+          accountId: 'multi-provider-account',
+          sessionDate: '2026-10-25',
+          asOf: stagedRequest.expiresAt,
+          requestId: stagedRequest.requestId,
+          cycleId: stagedRequest.cycleId,
+          authorityGenerationHash: stagedRequest.authorityGenerationHash,
+          request: stagedRequest,
+          receipt: null,
+          resolution: null,
+          handoff: null,
+          stagedCheckpoint: {
+            claims: checkpoint.claims,
+            terminals: checkpoint.terminals,
+            skips: [],
+          },
+        },
+        inferenceExpenseRateCard,
+        InferenceStage.BaseStart,
+      ),
+    )
+    const jev113Quote = quoteForSession('2026-10-25', { accountId: 'multi-provider-account', key: '9' })
+    const quotes = [...twoStage, baseStartQuote, jev113Quote]
+    expect(new Set(quotes.map((item) => item.rate?.provider))).toEqual(new Set(['openai', 'typesafe']))
+    expect(new Set(quotes.flatMap((item) => ('stage' in item.line ? [item.line.stage] : [])))).toEqual(
+      new Set([InferenceStage.Chart, InferenceStage.BaseStart, InferenceStage.Jev]),
+    )
+    expect(new Set(quotes.map((item) => item.line.model)).size).toBeGreaterThanOrEqual(2)
+
+    const plan = Result.getOrThrow(buildInferenceExpensePlan(quotes))
+    expect(plan).toEqual(referencePlan(quotes))
+    expect(plan.accounts).toHaveLength(2)
+    expect(plan.transfers).toHaveLength(4)
+  })
+
+  test('revalidates mutated quotes without caching by identity or aliasing returned accounts', () => {
+    const original = quote()
+    const firstPlan = Result.getOrThrow(buildInferenceExpensePlan([original]))
+    expect(firstPlan.accounts[0]?.code).toBe(510)
+    Object.assign(firstPlan.accounts[0]!, { code: 999 })
+
+    const secondPlan = Result.getOrThrow(buildInferenceExpensePlan([original]))
+    expect(secondPlan.accounts.map((account) => account.code)).toEqual([510, 230])
+
+    const tamperedAmount = structuredClone(original)
+    Object.assign(tamperedAmount.line, { estimatedCostPicoUsd: '99999' })
+    expect(Result.isFailure(buildInferenceExpensePlan([tamperedAmount]))).toBe(true)
+
+    const tamperedRate = structuredClone(original)
+    if (tamperedRate.rate === null) throw new Error('Expected a priced quote')
+    Object.assign(tamperedRate.rate, { source: 'tampered rate source' })
+    const { quoteHash: _hash, ...material } = tamperedRate
+    Object.assign(tamperedRate, { quoteHash: Result.getOrThrow(canonicalHashV1Result(material)) })
+
+    const sameBatchError = Result.getOrThrow(Result.flip(buildInferenceExpensePlan([original, tamperedRate])))
+    expect(sameBatchError.message).toContain('price differs')
+    const isolatedError = Result.getOrThrow(Result.flip(buildInferenceExpensePlan([tamperedRate])))
+    expect(isolatedError.message).toContain('price differs')
+  })
+
+  test('rejects cross-session and zero-vs-nonzero conflicts for the same request identity', () => {
+    const day1 = quoteForSession('1970-01-01', { key: 'a', inputTokens: 1 })
+    const day2 = quoteForSession('1970-01-02', { key: 'a', inputTokens: 1 })
+    expect(Result.getOrThrow(Result.flip(buildInferenceExpensePlan([day1, day2]))).message).toBe(
+      'Conflicting inference expense quotes share a request identity',
+    )
+
+    const zeroSameRequest = quoteForSession('1970-01-01', { key: 'a', inputTokens: 0 })
+    expect(Result.getOrThrow(Result.flip(buildInferenceExpensePlan([zeroSameRequest, day1]))).message).toBe(
+      'Conflicting inference expense quotes share a request identity',
+    )
+    expect(Result.getOrThrow(Result.flip(buildInferenceExpensePlan([day1, zeroSameRequest]))).message).toBe(
+      'Conflicting inference expense quotes share a request identity',
+    )
+
+    const zeroOtherRequest = quoteForSession('1970-01-01', { key: 'b', inputTokens: 0 })
+    const mixedPlan = Result.getOrThrow(buildInferenceExpensePlan([zeroOtherRequest, day1]))
+    expect(mixedPlan.accounts).toHaveLength(2)
+    expect(mixedPlan.transfers).toHaveLength(1)
+    expect(mixedPlan.transfers[0]?.amount).toBe(42000n)
+  })
+
+  test('inferenceExpensePosting returns exact fields and fresh non-aliased account records', () => {
+    const scope = inferenceExpenseScope('1'.repeat(64), '2026-10-25')
+    const transferIdentity = `bayn.inference-expense.transfer.v1:${'1'.repeat(64)}:${'2'.repeat(64)}`
+    const evidenceHash = '3'.repeat(64)
+
+    const paid = inferenceExpensePosting(scope, transferIdentity, evidenceHash, 42000n)
+    const zero = inferenceExpensePosting(scope, transferIdentity, evidenceHash, 0n)
+
+    expect(paid.accounts[0]).toEqual({
+      id: stableU128(`${scope}:account:510`),
+      debits_pending: 0n,
+      debits_posted: 0n,
+      credits_pending: 0n,
+      credits_posted: 0n,
+      user_data_128: stableU128(scope),
+      user_data_64: stableU64(scope),
+      user_data_32: inferenceExpenseSchemaVersion,
+      reserved: 0,
+      ledger: inferenceExpenseLedger,
+      code: 510,
+      flags: 1 << 3,
+      timestamp: 0n,
+    })
+    expect(paid.accounts[1]).toEqual({
+      id: stableU128(`${scope}:account:230`),
+      debits_pending: 0n,
+      debits_posted: 0n,
+      credits_pending: 0n,
+      credits_posted: 0n,
+      user_data_128: stableU128(scope),
+      user_data_64: stableU64(scope),
+      user_data_32: inferenceExpenseSchemaVersion,
+      reserved: 0,
+      ledger: inferenceExpenseLedger,
+      code: 230,
+      flags: 1 << 3,
+      timestamp: 0n,
+    })
+    expect(paid.transfers).toEqual([
+      {
+        id: stableU128(transferIdentity),
+        debit_account_id: stableU128(`${scope}:account:510`),
+        credit_account_id: stableU128(`${scope}:account:230`),
+        amount: 42000n,
+        pending_id: 0n,
+        user_data_128: stableU128(evidenceHash),
+        user_data_64: stableU64(scope),
+        user_data_32: inferenceExpenseSchemaVersion,
+        timeout: 0,
+        ledger: inferenceExpenseLedger,
+        code: 1,
+        flags: 0,
+        timestamp: 0n,
+      },
+    ])
+    expect(zero.accounts).toEqual(paid.accounts)
+    expect(zero.transfers).toEqual([])
+    expect(paid.accounts[0]).not.toBe(zero.accounts[0])
+    expect(paid.accounts[1]).not.toBe(zero.accounts[1])
   })
 })

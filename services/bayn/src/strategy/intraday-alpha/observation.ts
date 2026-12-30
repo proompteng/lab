@@ -33,12 +33,17 @@ import {
   intradayAlphaBenchmarkSymbol,
   intradayAlphaCandidateSymbols,
   intradayAlphaNoiseAreaSymbols,
+  intradayAlphaV4CandidateSymbols,
   intradayAlphaEquityMarketProfile,
 } from './policy'
 import { resolveAlphaRegularSession } from './signals'
 
 export const IntradayAlphaObservationSchema = Schema.Struct({
-  schemaVersion: Schema.Literals(['bayn.intraday-alpha-observation.v2', 'bayn.intraday-alpha-observation.v3']),
+  schemaVersion: Schema.Literals([
+    'bayn.intraday-alpha-observation.v2',
+    'bayn.intraday-alpha-observation.v3',
+    'bayn.intraday-alpha-observation.v4',
+  ]),
   cycleId: Sha256Schema,
   authorityGenerationHash: Sha256Schema,
   observedAt: UtcInstantSchema,
@@ -54,7 +59,8 @@ export const isIntradayAlphaObservation = (payload: {
   readonly schemaVersion: string
 }): payload is IntradayAlphaObservation =>
   payload.schemaVersion === 'bayn.intraday-alpha-observation.v2' ||
-  payload.schemaVersion === 'bayn.intraday-alpha-observation.v3'
+  payload.schemaVersion === 'bayn.intraday-alpha-observation.v3' ||
+  payload.schemaVersion === 'bayn.intraday-alpha-observation.v4'
 
 const fail = (message: string, cause?: unknown) =>
   Result.fail(new JevContractError({ message, ...(cause === undefined ? {} : { cause }) }))
@@ -85,9 +91,11 @@ const verifyAlphaObservation = (observation: IntradayAlphaObservation, snapshot:
     const observed = Date.parse(observation.observedAt)
     const end = jevSignalWindowEndMs(observed, protocol)
     const pureEtf = observation.schemaVersion === 'bayn.intraday-alpha-observation.v3'
+    const alphaV4 = observation.schemaVersion === 'bayn.intraday-alpha-observation.v4'
+    const strictCompletedCut = pureEtf || alphaV4
     const publications = manifest.streaming.barPublications ?? []
     if (
-      pureEtf &&
+      strictCompletedCut &&
       (publications.some(({ row }) => intradayAgeNanos(row.ingested_at, row.event_at) < millisecondsAsNanos(60_000)) ||
         snapshot.bars.some(
           (bar) =>
@@ -95,7 +103,11 @@ const verifyAlphaObservation = (observation: IntradayAlphaObservation, snapshot:
             intradayAgeNanos(manifest.rangeEndAt, bar.eventAt) < millisecondsAsNanos(60_000),
         ))
     )
-      return yield* fail('Pure ETF observation contains premature completed-bar evidence')
+      return yield* fail(
+        alphaV4
+          ? 'Intraday alpha v4 observation contains premature completed-bar evidence'
+          : 'Pure ETF observation contains premature completed-bar evidence',
+      )
     const ordered = (
       rows: readonly unknown[],
       records: readonly {
@@ -120,21 +132,33 @@ const verifyAlphaObservation = (observation: IntradayAlphaObservation, snapshot:
         )
       })
     if (
-      pureEtf &&
+      strictCompletedCut &&
       (!ordered(observation.rows.bars, snapshot.bars) ||
         !ordered(observation.rows.quotes, snapshot.quotes) ||
         !ordered(observation.rows.trades, snapshot.trades))
     )
-      return yield* fail('Pure ETF observation rows must match the canonical market cut order')
-    const expectedCandidates = pureEtf ? intradayAlphaNoiseAreaSymbols : intradayAlphaCandidateSymbols
+      return yield* fail(
+        alphaV4
+          ? 'Intraday alpha v4 observation rows must match the canonical market cut order'
+          : 'Pure ETF observation rows must match the canonical market cut order',
+      )
+    const expectedCandidates = alphaV4
+      ? intradayAlphaV4CandidateSymbols
+      : pureEtf
+        ? intradayAlphaNoiseAreaSymbols
+        : intradayAlphaCandidateSymbols
     if (
-      pureEtf &&
+      strictCompletedCut &&
       (trailingBaseline.lookbackSessions !== 14 ||
         Object.keys(trailingBaseline.symbols).some(
           (symbol) => !expectedCandidates.some((candidate) => symbol === candidate),
         ))
     )
-      return yield* fail('Pure ETF baseline must bind the 14-session QQQ/SMH evidence')
+      return yield* fail(
+        alphaV4
+          ? 'Intraday alpha v4 baseline must bind the 14-session candidate universe evidence'
+          : 'Pure ETF baseline must bind the 14-session QQQ/SMH evidence',
+      )
     const expectedSymbols = [...new Set([...expectedCandidates, intradayAlphaBenchmarkSymbol])].sort()
     if (
       manifest.universeId !== market.universeId ||

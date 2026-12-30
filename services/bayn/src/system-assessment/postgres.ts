@@ -39,7 +39,7 @@ import { readReplayExecutionReceipt, type ReplayExecutionReceiptSchema } from '.
 import { registeredNativeCashAccounts } from './equity-fee-cash'
 import { ledgerReceiptQuery, ledgerTransactionQuery } from '../forward-performance/postgres/queries'
 import { decodeReceipts, decodeTransactions } from '../forward-performance/postgres/model'
-import { accountingReceiptFromRow, accountingTransactionFromRow } from '../db/accounting-rows'
+import { accountingReceiptFromRow, accountingTransactionFromRow } from '../reconciliation/accounting-rows'
 import { decodeAccountingReceipt } from '../execution/contracts'
 import { verifyRetainedAccountLedgerPrefix } from './accounting-source'
 import { StoredCashSettlementSchema } from '../accounting/cash-settlement'

@@ -43,6 +43,7 @@ test('never trusts a returned score, legend or answer identity that violates the
   const key = 'a_setup_cleanliness'
   const invalid = [
     { ...good, model: 'jev-1.13.0' },
+    { ...good, model: 'jev-1.16.0' },
     { ...good, answers: {} },
     ...[{ score: 0 }, { legend: {} }, { type: 'choice' }].map((change) => ({
       ...good,

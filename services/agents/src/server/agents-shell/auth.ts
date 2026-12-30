@@ -2,6 +2,9 @@ import { createHash } from 'node:crypto'
 
 import { createRemoteJWKSet, decodeJwt, decodeProtectedHeader, jwtVerify, type JWTPayload } from 'jose'
 
+import { createKubernetesTokenReviewer } from '../../linear-mcp/identity'
+import { createKubernetesClient } from '../kube-types'
+import { verifyDeploymentIdentity } from '../mcp-deployment-identity'
 import { PROTECTED_RESOURCE_PATH } from './constants'
 import type { AgentsShellConfig } from './config'
 
@@ -40,9 +43,23 @@ export const oauthIdentityAllowed = (
   )
 }
 
-export const buildBearerChallenge = (config: AgentsShellConfig, error?: string, errorDescription?: string) => {
-  const metadataUrl = `${config.resource.replace(/\/$/, '')}${PROTECTED_RESOURCE_PATH}`
+export const protectedResourceMetadataPath = (resource: string) => {
+  const pathname = new URL(resource).pathname.replace(/\/+$/, '')
+  return pathname && pathname !== '/' ? `${PROTECTED_RESOURCE_PATH}${pathname}` : PROTECTED_RESOURCE_PATH
+}
+
+export const protectedResourceMetadataUrl = (resource: string) =>
+  `${new URL(resource).origin}${protectedResourceMetadataPath(resource)}`
+
+export const buildBearerChallenge = (
+  config: AgentsShellConfig,
+  error?: string,
+  errorDescription?: string,
+  scopes: readonly string[] = config.supportedScopes,
+) => {
+  const metadataUrl = protectedResourceMetadataUrl(config.resource)
   const parts = [`resource_metadata="${quoteAuthParam(metadataUrl)}"`]
+  if (scopes.length > 0) parts.push(`scope="${quoteAuthParam(scopes.join(' '))}"`)
   if (error) parts.push(`error="${error}"`)
   if (errorDescription) parts.push(`error_description="${quoteAuthParam(errorDescription)}"`)
   return `Bearer ${parts.join(', ')}`
@@ -139,12 +156,33 @@ export class AuthVerifier {
   readonly config: AgentsShellConfig
   private readonly jwks: ReturnType<typeof createRemoteJWKSet>
 
+  private readonly reviewToken
+  private readonly kube
+
   constructor(config: AgentsShellConfig) {
+    if (config.deployments.size) {
+      this.reviewToken = createKubernetesTokenReviewer()
+      this.kube = createKubernetesClient()
+    }
     this.config = config
     this.jwks = createRemoteJWKSet(new URL(config.jwksUrl))
   }
 
   async verify(token: string): Promise<AuthContext> {
+    // Unverified claims only select a verifier. TokenReview supplies the identity.
+    if (this.reviewToken && this.kube && this.config.deployments.has(decodeJwt(token).sub ?? '')) {
+      const { deployments, resource } = this.config
+      const review = await this.reviewToken(token, resource)
+      const { podName, podUid } = await verifyDeploymentIdentity(deployments, review, resource, this.kube)
+      if (!review.username) throw new Error('token is missing subject')
+      return {
+        subject: review.username,
+        username: podName,
+        email: null,
+        scopes: new Set(this.config.deploymentScopes.get(review.username)),
+        payload: { sub: review.username, aud: resource, podUid },
+      }
+    }
     const result = await jwtVerify(token, this.jwks, {
       issuer: this.config.issuer,
       audience: this.config.resource,
@@ -167,8 +205,8 @@ export class AuthVerifier {
   }
 }
 
-const scopesSatisfied = (auth: AuthContext, acceptedScopes: string[]) =>
-  acceptedScopes.some((scope) => auth.scopes.has(scope))
+export const scopesSatisfied = (auth: AuthContext, acceptedScopes: string[]) =>
+  !auth.authError && acceptedScopes.some((scope) => auth.scopes.has(scope))
 
 export const requireScopes = (auth: AuthContext, acceptedScopes: string[]) => {
   if (auth.authError) {
@@ -181,12 +219,3 @@ export const requireScopes = (auth: AuthContext, acceptedScopes: string[]) => {
     })
   }
 }
-
-export const anonymousAuthContext = (authError?: OAuthChallenge): AuthContext => ({
-  subject: 'unauthenticated',
-  email: null,
-  username: null,
-  scopes: new Set(),
-  payload: {},
-  authError,
-})

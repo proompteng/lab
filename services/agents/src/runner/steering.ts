@@ -17,6 +17,14 @@ import { waitWithSignal } from './shutdown'
 import type { SteeringRecoveryState } from './session-recovery'
 import { steeringMachine, type TerminalAck } from './steering-machine'
 import type { createRunnerTelemetry } from './telemetry'
+import {
+  createRunnerToolsTransport,
+  RunnerToolsRequestError,
+  STEERING_ACK_EFFECT_POLICY,
+  steeringAckLogicalStepId,
+  steeringAckOperationId,
+  type RunnerToolsTransportOptions,
+} from './tools-transport'
 
 const POLL_MS = 2_500
 const HTTP_TIMEOUT_MS = 2_000
@@ -29,13 +37,20 @@ export type SteeringTransport = {
   ack: (id: string, value: SteeringAck, signal: AbortSignal) => Promise<Directive>
 }
 
-class SteeringRequestError extends Error {
-  constructor(readonly status: number) {
-    super('Steering API returned HTTP ' + status)
+export class SteeringRequestError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code?: string,
+    cause?: unknown,
+  ) {
+    super('Steering API returned HTTP ' + status, cause !== undefined ? { cause } : undefined)
   }
 }
 
-export const createSteeringTransport = (env: NodeJS.ProcessEnv): SteeringTransport | undefined => {
+export const createSteeringTransport = (
+  env: NodeJS.ProcessEnv,
+  options: RunnerToolsTransportOptions = {},
+): SteeringTransport | undefined => {
   const {
     AGENTS_STEERING_RUNNER_URL: base,
     AGENTS_STEERING_TOKEN_PATH: tokenPath,
@@ -46,18 +61,23 @@ export const createSteeringTransport = (env: NodeJS.ProcessEnv): SteeringTranspo
     AGENTS_DURABLE_ATTEMPT_GENERATION: attemptGeneration,
   } = env
   if (!base || !tokenPath || !name || !namespace || !uid) return undefined
+  const getFetch = () => options.fetch ?? fetch
+  const httpTimeoutMs = options.timeoutMs ?? HTTP_TIMEOUT_MS
+  const tools = createRunnerToolsTransport(env, options)
+  const resolvedWorkspaceUid = tools?.fence.workspaceUid ?? workspaceUid?.trim()
+  const resolvedAttemptGeneration = tools ? String(tools.fence.attemptGeneration) : attemptGeneration?.trim()
   const request = async (path: string, signal: AbortSignal, body?: SteeringAck) => {
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(HTTP_TIMEOUT_MS)])
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(httpTimeoutMs)])
     // The kubelet rotates this Pod-bound token. Never log it or send it through a redirect.
     const token = (await readFile(tokenPath, { encoding: 'utf8', signal: deadline })).trim()
-    const response = await fetch(new URL(path, base), {
+    const response = await getFetch()(new URL(path, base), {
       method: body ? 'POST' : 'GET',
       headers: {
         authorization: `Bearer ${token}`,
         'content-type': 'application/json',
         'x-agent-run-uid': uid,
-        ...(workspaceUid?.trim() ? { [STEERING_WORKSPACE_UID_HEADER]: workspaceUid.trim() } : {}),
-        ...(attemptGeneration?.trim() ? { [STEERING_ATTEMPT_GENERATION_HEADER]: attemptGeneration.trim() } : {}),
+        ...(resolvedWorkspaceUid ? { [STEERING_WORKSPACE_UID_HEADER]: resolvedWorkspaceUid } : {}),
+        ...(resolvedAttemptGeneration ? { [STEERING_ATTEMPT_GENERATION_HEADER]: resolvedAttemptGeneration } : {}),
       },
       ...(body ? { body: JSON.stringify(body) } : {}),
       signal: deadline,
@@ -72,6 +92,34 @@ export const createSteeringTransport = (env: NodeJS.ProcessEnv): SteeringTranspo
       return steeringDirectivesSchema.parse(result.directives)
     },
     ack: async (id, ack, signal) => {
+      if (tools) {
+        try {
+          const outcome = await tools.executeWithRecovery(
+            {
+              operationId: steeringAckOperationId(id, ack.status),
+              logicalStepId: steeringAckLogicalStepId(id),
+              operation: 'steering.ack',
+              input: {
+                directiveId: id,
+                status: ack.status,
+                ...(ack.note !== undefined ? { note: ack.note } : {}),
+              },
+              expectedEffectPolicy: STEERING_ACK_EFFECT_POLICY,
+            },
+            { signal },
+          )
+          const payload =
+            typeof outcome.result === 'object' && outcome.result !== null
+              ? (outcome.result as Record<string, unknown>)
+              : null
+          return agentRunSteeringDirectiveSchema.parse(payload?.directive)
+        } catch (error) {
+          if (error instanceof RunnerToolsRequestError) {
+            throw new SteeringRequestError(error.status, error.code, error)
+          }
+          throw error
+        }
+      }
       const result = await request(steeringPath(name, namespace, `steering/${id}/ack`), signal, ack)
       return agentRunSteeringDirectiveSchema.parse(result.directive)
     },

@@ -1,7 +1,4 @@
 import { expect, test } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 
 import { Result } from 'effect'
 
@@ -317,36 +314,4 @@ test('missing feed coverage is distinct from zero admissions; invalid prices nev
     'unsupported quote feed at row 1',
   )
   expect(() => summarizeSpreadStarvation([sip], [...policies, ...policies])).toThrow('policy ids must be unique')
-})
-
-test('CLI reads external JSONL, emits a reproducible receipt, and fails on a malformed line', () => {
-  const directory = mkdtempSync(join(tmpdir(), 'bayn-spread-starvation-'))
-  const input = join(directory, 'observations.jsonl')
-  const policyFile = join(directory, 'policies.json')
-  const cli = join(import.meta.dir, '../../tools/bayn-spread-starvation-report.ts')
-  const rows = [sip, ...distorted]
-  const jsonl = rows.map((row) => JSON.stringify(row)).join('\n')
-  const run = (...args: string[]) => Bun.spawnSync([process.execPath, cli, input, ...args])
-  try {
-    writeFileSync(policyFile, JSON.stringify(policies))
-    writeFileSync(input, `${jsonl}\n`)
-    const first = run(policyFile)
-    const second = run(policyFile)
-    expect(first.exitCode, first.stderr.toString()).toBe(0)
-    expect(second.exitCode, second.stderr.toString()).toBe(0)
-    expect(first.stdout.toString()).toBe(second.stdout.toString())
-    expect(JSON.parse(first.stdout.toString())).toEqual(summarizeSpreadStarvation(rows, policies))
-    const defaults = run()
-    expect(defaults.exitCode, defaults.stderr.toString()).toBe(0)
-    expect(JSON.parse(defaults.stdout.toString())).toMatchObject({
-      policies: ['iex_15bps', 'iex_5bps', 'sip_5bps'].map((id) => ({ id })),
-    })
-    writeFileSync(input, `${jsonl}\n{broken-json}\n`)
-    const invalid = run(policyFile)
-    expect(invalid.exitCode).toBe(1)
-    expect(invalid.stdout.toString()).toBe('')
-    expect(invalid.stderr.toString()).toContain(`invalid JSON at observation line ${rows.length + 1}`)
-  } finally {
-    rmSync(directory, { recursive: true, force: true })
-  }
 })

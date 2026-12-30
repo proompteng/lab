@@ -305,10 +305,6 @@ message PollWorkflowTaskQueueRequest {
     temporal.api.common.v1.WorkerVersionCapabilities worker_version_capabilities = 5 [deprecated = true];
     // Worker deployment options that user has set in the worker.
     temporal.api.deployment.v1.WorkerDeploymentOptions deployment_options = 6;
-
-    // Removed in 1.55.0; was temporal.api.worker.v1.WorkerHeartbeat worker_heartbeat
-    reserved 7;
-    reserved "worker_heartbeat";
 }
 
 message PollWorkflowTaskQueueResponse {
@@ -535,10 +531,6 @@ message PollActivityTaskQueueRequest {
     temporal.api.common.v1.WorkerVersionCapabilities worker_version_capabilities = 5 [deprecated = true];
     // Worker deployment options that user has set in the worker.
     temporal.api.deployment.v1.WorkerDeploymentOptions deployment_options = 6;
-
-    // Removed in 1.55.0; was temporal.api.worker.v1.WorkerHeartbeat worker_heartbeat
-    reserved 7;
-    reserved "worker_heartbeat";
 }
 
 message PollActivityTaskQueueResponse {
@@ -861,7 +853,6 @@ message SignalWorkflowExecutionRequest {
     // Headers that are passed with the signal to the processing workflow.
     // These can include things like auth or tracing tokens.
     temporal.api.common.v1.Header header = 8;
-    reserved 9;
 
     // Links to be associated with the WorkflowExecutionSignaled event.
     repeated temporal.api.common.v1.Link links = 10;
@@ -922,7 +913,6 @@ message SignalWithStartWorkflowExecutionRequest {
     // and the rest of the delay period will be ignored, even if that request also had a delay.
     // Signal via SignalWorkflowExecution will not unblock the workflow.
     google.protobuf.Duration workflow_start_delay = 20;
-    reserved 21;
     // Metadata on the workflow if it is started. This is carried over to the WorkflowExecutionInfo
     // for use by user interfaces to display the fixed as-of-start summary and details of the
     // workflow.
@@ -1125,7 +1115,6 @@ message RespondQueryTaskCompletedRequest {
     // converter is used.
     // Mutually exclusive with `query_result`. Set when the query fails.
     string error_message = 4;
-    reserved 5;
     string namespace = 6;
     // The full reason for this query failure. This field is newer than `error_message` and can be
     // encoded by the SDK's failure converter to support E2E encryption of messages and stack
@@ -1625,8 +1614,6 @@ message UpdateWorkerBuildIdCompatibilityRequest {
 }
 // [cleanup-wv-pre-release]
 message UpdateWorkerBuildIdCompatibilityResponse {
-    reserved 1;
-    reserved "version_set_id";
 }
 
 // [cleanup-wv-pre-release]
@@ -2326,9 +2313,6 @@ message UnpauseActivityExecutionRequest {
 
     // The identity of the client who initiated this request.
     string identity = 5;
-
-    reserved 6, 7;
-    reserved "reset_attempts", "reset_heartbeat";
 
     // Reason to unpause the activity.
     string reason = 8;

@@ -38,6 +38,8 @@ import { OperationDeadlineClock } from '../operation-timeout'
 import { evaluate as evaluateRisk } from '../risk'
 import {
   decodeExecutionDecisionDocument,
+  executionDecisionPlannerInput,
+  executionRiskState,
   makeExecutionDecisionDocument,
   type ExecutionDecisionDocument,
 } from '../shadow-decision-contract'
@@ -63,6 +65,7 @@ import { readEquityExecutionTape } from './equity-execution-tape'
 import { equityExecutionTapeFixture } from './equity-execution-tape.test-support'
 import { nativeReplayPolicyIdentity } from './native-policy'
 import { validateBacktestSourceReceipt } from './source'
+import { resetPublicSchema } from '../testing/postgres-schema.test-support'
 
 const postgresTest = baynTestPostgresUrl === undefined ? test.skip : test
 
@@ -123,7 +126,9 @@ const withSchemaValidPeakEquity = (
             document.bindings.authorityGenerationHash,
           ),
         )
-        const state = { ...risk.facts.state, peakEquityMicros }
+        const entry = executionRiskState(risk.facts.state, executionDecisionPlannerInput(document))
+        if (entry === undefined) throw new Error('Missing risk orders')
+        const state = { ...entry, peakEquityMicros }
         const evaluation = Result.getOrThrow(
           evaluateRisk({
             intent,
@@ -490,8 +495,7 @@ postgresTest(
         const arrivalsPath = `${directory}/arrivals.ndjson.gz`
         yield* fs.writeFile(arrivalsPath, arrivalsBytes)
         const sql = yield* PgClient.PgClient
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
+        yield* resetPublicSchema(sql)
 
         const report = yield* runBacktest(
           prepared,

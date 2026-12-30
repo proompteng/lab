@@ -5,7 +5,7 @@ import { capitalGrantFailureDetails, type CapitalGrantAlgebraFailure } from '../
 import { ReconciliationStoreError } from '../reconciliation'
 import { WriterFenceError } from '../../execution/writer-fence'
 import { ExecutionStoreError } from './contract'
-import type { ExecutionStoreDecisionFailure } from './decisions'
+import type { ExecutionStoreDecisionFailure } from '../../execution/store-decisions'
 
 import { withObservedStage } from '../../telemetry'
 

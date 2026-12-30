@@ -74,7 +74,7 @@ export const alphaDecisionQuery = (
     AND generation.account_id = cycle.account_id AND generation.maximum = 'PAPER'
     AND COALESCE(generation.qualification_run_id, generation.research_plan_hash) = cycle.qualification_run_id
     AND COALESCE(generation.protocol_hash, generation.strategy_protocol_hash) = cycle.strategy_protocol_hash
-    AND generation.strategy_parameter_schema_version IN ('bayn.intraday-alpha-policy.v2', 'bayn.intraday-alpha-policy.v3')
+    AND generation.strategy_parameter_schema_version IN ('bayn.intraday-alpha-policy.v2', 'bayn.intraday-alpha-policy.v3', 'bayn.intraday-alpha-policy.v4')
   CROSS JOIN latest_reconciliation
   WHERE cycle.account_id = ${accountId}
     AND decision.schema_version IN ('bayn.paper-cycle-decision.v1', 'bayn.paper-cycle-decision.v2')

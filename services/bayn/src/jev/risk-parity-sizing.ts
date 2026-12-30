@@ -1,5 +1,6 @@
 import { Result, Schema } from 'effect'
 
+import { floorDivSigned } from '../fixed-point'
 import { canonicalHashV1Result } from '../hash'
 import { quantityScale } from '../quantity'
 import {
@@ -12,10 +13,12 @@ import {
   strictParseOptions,
 } from '../schemas'
 import { JevContractError } from './contract'
+import type { ShortLiquidityGatePolicyV2 } from './short-liquidity-gate'
 
 const BPS_SCALE = 10_000n
 const MAX_RISK_BUDGET_BPS = 1_000
 const MAX_WEIGHT_BPS = 10_000
+const MAX_LEVERAGED_WEIGHT_BPS = 40_000
 const MAX_STOP_FLOOR_BPS = 10_000
 
 export enum RiskParitySide {
@@ -44,17 +47,17 @@ export enum RiskParityBindingConstraint {
 const RiskBudgetBpsSchema = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(MAX_RISK_BUDGET_BPS))
 const MinWeightBpsSchema = NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(MAX_WEIGHT_BPS))
 const MaxWeightBpsSchema = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(MAX_WEIGHT_BPS))
+const LeveragedMinWeightBpsSchema = NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(MAX_LEVERAGED_WEIGHT_BPS))
+const LeveragedMaxWeightBpsSchema = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(MAX_LEVERAGED_WEIGHT_BPS))
 const StopFloorBpsSchema = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(MAX_STOP_FLOOR_BPS))
 
-export const RiskParitySizingPolicySchema = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.jev-risk-parity-sizing-policy.v1'),
-  riskBudgetBps: RiskBudgetBpsSchema,
-  minimumWeightBps: MinWeightBpsSchema,
-  maximumWeightBps: MaxWeightBpsSchema,
-  minimumPlanStopBps: StopFloorBpsSchema,
-  minimumEffectiveStopBps: StopFloorBpsSchema,
-}).check(
-  Schema.makeFilter((policy) => {
+const riskParityPolicyFilter = Schema.makeFilter(
+  (policy: {
+    readonly minimumWeightBps: number
+    readonly maximumWeightBps: number
+    readonly minimumEffectiveStopBps: number
+    readonly minimumPlanStopBps: number
+  }) => {
     const issues: Array<{ readonly path: readonly string[]; readonly issue: string }> = []
     if (policy.minimumWeightBps > policy.maximumWeightBps) {
       issues.push({
@@ -69,8 +72,32 @@ export const RiskParitySizingPolicySchema = Schema.Struct({
       })
     }
     return issues
-  }),
+  },
 )
+
+export const RiskParitySizingPolicyV1Schema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.jev-risk-parity-sizing-policy.v1'),
+  riskBudgetBps: RiskBudgetBpsSchema,
+  minimumWeightBps: MinWeightBpsSchema,
+  maximumWeightBps: MaxWeightBpsSchema,
+  minimumPlanStopBps: StopFloorBpsSchema,
+  minimumEffectiveStopBps: StopFloorBpsSchema,
+}).check(riskParityPolicyFilter)
+
+/** Versioned leveraged risk-parity sizing policy (`bayn.jev-risk-parity-sizing-policy.v2`, up to 4x Reg-T DTBP). */
+export const RiskParitySizingPolicyV2Schema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.jev-risk-parity-sizing-policy.v2'),
+  riskBudgetBps: RiskBudgetBpsSchema,
+  minimumWeightBps: LeveragedMinWeightBpsSchema,
+  maximumWeightBps: LeveragedMaxWeightBpsSchema,
+  minimumPlanStopBps: StopFloorBpsSchema,
+  minimumEffectiveStopBps: StopFloorBpsSchema,
+}).check(riskParityPolicyFilter)
+
+export const RiskParitySizingPolicySchema = Schema.Union([
+  RiskParitySizingPolicyV1Schema,
+  RiskParitySizingPolicyV2Schema,
+])
 export type RiskParitySizingPolicy = typeof RiskParitySizingPolicySchema.Type
 
 /**
@@ -105,11 +132,12 @@ export const defaultRiskParitySizingPolicy: RiskParitySizingPolicy = Object.free
  * enables inverse-stop-distance sizing with the >= 15 bps post-drift effective stop floor guard.
  */
 export type EntrySizingMode =
-  | { readonly mode: 'equal-notional' }
+  | { readonly mode: 'equal-notional'; readonly shortLiquidityGatePolicy?: ShortLiquidityGatePolicyV2 }
   | {
       readonly mode: 'risk-parity'
       readonly policy?: RiskParitySizingPolicy
       readonly positionMultiplierBps?: number
+      readonly shortLiquidityGatePolicy?: ShortLiquidityGatePolicyV2
     }
 
 export const defaultEntrySizingMode: EntrySizingMode = Object.freeze({ mode: 'equal-notional' })
@@ -178,6 +206,36 @@ export const RiskParitySizingDecisionSchema = Schema.Struct({
 )
 export type RiskParitySizingDecision = typeof RiskParitySizingDecisionSchema.Type
 
+const cachedRiskParityPolicies = new WeakMap<
+  object,
+  { readonly policy: RiskParitySizingPolicy; readonly policyHash: string }
+>()
+
+const decodeCachedRiskParityPolicy = (
+  input: unknown,
+): Result.Result<{ readonly policy: RiskParitySizingPolicy; readonly policyHash: string }, JevContractError> => {
+  if (typeof input === 'object' && input !== null && Object.isFrozen(input)) {
+    const cached = cachedRiskParityPolicies.get(input)
+    if (cached !== undefined) return Result.succeed(cached)
+  }
+  return decodeRiskParitySizingPolicy(input).pipe(
+    Result.flatMap((policy) =>
+      canonicalHashV1Result(policy).pipe(
+        Result.mapError(
+          (cause) => new JevContractError({ message: 'Unable to hash risk-parity sizing policy', cause }),
+        ),
+        Result.map((policyHash) => {
+          const entry = { policy, policyHash }
+          if (typeof input === 'object' && input !== null && Object.isFrozen(input)) {
+            cachedRiskParityPolicies.set(input, entry)
+          }
+          return entry
+        }),
+      ),
+    ),
+  )
+}
+
 export const decodeRiskParitySizingPolicy = (input: unknown): Result.Result<RiskParitySizingPolicy, JevContractError> =>
   Schema.decodeUnknownResult(
     RiskParitySizingPolicySchema,
@@ -197,21 +255,10 @@ export const decodeRiskParitySizingCandidate = (
   )
 
 export const riskParitySizingPolicyHash = (policy: RiskParitySizingPolicy): Result.Result<string, JevContractError> =>
-  Result.gen(function* () {
-    const valid = yield* decodeRiskParitySizingPolicy(policy)
-    return yield* canonicalHashV1Result(valid).pipe(
-      Result.mapError((cause) => new JevContractError({ message: 'Unable to hash risk-parity sizing policy', cause })),
-    )
-  })
+  decodeCachedRiskParityPolicy(policy).pipe(Result.map(({ policyHash }) => policyHash))
 
 const isValidPositiveBps = (value: number, max: number): boolean =>
   Number.isSafeInteger(value) && value > 0 && value <= max
-
-const floorDivSigned = (numerator: bigint, denominator: bigint): bigint => {
-  const quotient = numerator / denominator
-  const remainder = numerator % denominator
-  return remainder < 0n ? quotient - 1n : quotient
-}
 
 const minBigInt = (left: bigint, right: bigint): bigint => (left < right ? left : right)
 const maxBigInt = (left: bigint, right: bigint): bigint => (left > right ? left : right)
@@ -316,6 +363,213 @@ export const evaluateEffectiveStopFloorGuard = (input: {
 const quantizeDownAtoms = (numerator: bigint, denominator: bigint, incrementAtoms: bigint): bigint =>
   (numerator / (denominator * incrementAtoms)) * incrementAtoms
 
+interface RiskParitySizingCoreInput {
+  readonly side: RiskParitySide
+  readonly equityMicros: bigint
+  readonly plannedEntryPriceMicros: bigint
+  readonly effectiveEntryPriceMicros: bigint
+  readonly stopPriceMicros: bigint
+  readonly quantityIncrementAtoms: bigint
+  readonly displayedBidQuantityAtoms: bigint | undefined
+  readonly remainingGrossExposureMicros: bigint | undefined
+}
+
+const computeRiskParitySizingCore = (candidate: RiskParitySizingCoreInput, policy: RiskParitySizingPolicy) => {
+  const { equityMicros, plannedEntryPriceMicros, effectiveEntryPriceMicros, stopPriceMicros, quantityIncrementAtoms } =
+    candidate
+  const riskBudgetMicros = (equityMicros * BigInt(policy.riskBudgetBps)) / BPS_SCALE
+  const maxWeightNotionalMicros = (equityMicros * BigInt(policy.maximumWeightBps)) / BPS_SCALE
+
+  const effectiveStopGuard = evaluateEffectiveStopFloorGuard({
+    side: candidate.side,
+    plannedEntryPriceMicros,
+    effectiveEntryPriceMicros,
+    stopPriceMicros,
+    minimumPlanStopBps: policy.minimumPlanStopBps,
+    minimumEffectiveStopBps: policy.minimumEffectiveStopBps,
+  })
+
+  if (
+    !effectiveStopGuard.admitted ||
+    effectiveStopGuard.plannedStopDistanceMicros === null ||
+    effectiveStopGuard.effectiveStopDistanceMicros === null
+  ) {
+    return {
+      admitted: false,
+      rejectionReasons: [effectiveStopGuard.rejectionReason ?? RiskParityRejectionReason.InvalidBracketGeometry],
+      bindingConstraint: RiskParityBindingConstraint.None,
+      effectiveStopGuard,
+      riskBudgetMicros,
+      maxWeightNotionalMicros,
+      sizingStopDistanceMicros: null as bigint | null,
+      targetQuantityAtoms: 0n,
+      targetNotionalMicros: 0n,
+      targetWeightBpsFloor: 0n,
+      estimatedStopLossMicros: 0n,
+      estimatedStopRiskBpsFloor: 0n,
+      riskBudgetExceededByMinWeightFloor: false,
+    }
+  }
+
+  const plannedStopDistanceMicros = BigInt(effectiveStopGuard.plannedStopDistanceMicros)
+  const effectiveStopDistanceMicros = BigInt(effectiveStopGuard.effectiveStopDistanceMicros)
+  // Size against the wider of planned and live stop distances so inference drift toward the stop
+  // never scales position size upward while worst-case live stop loss remains bounded.
+  const sizingStopDistanceMicros = maxBigInt(plannedStopDistanceMicros, effectiveStopDistanceMicros)
+
+  const riskCappedQuantityAtoms = quantizeDownAtoms(
+    riskBudgetMicros * quantityScale,
+    sizingStopDistanceMicros,
+    quantityIncrementAtoms,
+  )
+  const maxWeightQuantityAtoms = quantizeDownAtoms(
+    maxWeightNotionalMicros * quantityScale,
+    effectiveEntryPriceMicros,
+    quantityIncrementAtoms,
+  )
+  const grossExposureQuantityAtoms =
+    candidate.remainingGrossExposureMicros !== undefined
+      ? quantizeDownAtoms(
+          candidate.remainingGrossExposureMicros * quantityScale,
+          effectiveEntryPriceMicros,
+          quantityIncrementAtoms,
+        )
+      : null
+  const shortBidQuantityAtoms =
+    candidate.side === RiskParitySide.Short && candidate.displayedBidQuantityAtoms !== undefined
+      ? (candidate.displayedBidQuantityAtoms / quantityIncrementAtoms) * quantityIncrementAtoms
+      : null
+
+  let hardUpperQuantityAtoms = maxWeightQuantityAtoms
+  let upperConstraint = RiskParityBindingConstraint.MaxWeight
+  if (grossExposureQuantityAtoms !== null && grossExposureQuantityAtoms < hardUpperQuantityAtoms) {
+    hardUpperQuantityAtoms = grossExposureQuantityAtoms
+    upperConstraint = RiskParityBindingConstraint.GrossExposure
+  }
+  if (shortBidQuantityAtoms !== null && shortBidQuantityAtoms < hardUpperQuantityAtoms) {
+    hardUpperQuantityAtoms = shortBidQuantityAtoms
+    upperConstraint = RiskParityBindingConstraint.ShortBidDepth
+  }
+
+  let targetQuantityAtoms = minBigInt(riskCappedQuantityAtoms, hardUpperQuantityAtoms)
+  let bindingConstraint =
+    riskCappedQuantityAtoms <= hardUpperQuantityAtoms ? RiskParityBindingConstraint.RiskBudget : upperConstraint
+
+  if (policy.minimumWeightBps > 0) {
+    const minWeightNotionalMicros = (equityMicros * BigInt(policy.minimumWeightBps)) / BPS_SCALE
+    const minWeightQuantityAtoms = quantizeDownAtoms(
+      minWeightNotionalMicros * quantityScale,
+      effectiveEntryPriceMicros,
+      quantityIncrementAtoms,
+    )
+    const flooredQuantityAtoms = minBigInt(
+      maxBigInt(targetQuantityAtoms, minWeightQuantityAtoms),
+      hardUpperQuantityAtoms,
+    )
+    if (flooredQuantityAtoms > targetQuantityAtoms) {
+      targetQuantityAtoms = flooredQuantityAtoms
+      bindingConstraint =
+        flooredQuantityAtoms === hardUpperQuantityAtoms ? upperConstraint : RiskParityBindingConstraint.MinWeightFloor
+    }
+  }
+
+  if (targetQuantityAtoms <= 0n) {
+    return {
+      admitted: false,
+      rejectionReasons: [RiskParityRejectionReason.ZeroAllocatedQuantity],
+      bindingConstraint: RiskParityBindingConstraint.None,
+      effectiveStopGuard,
+      riskBudgetMicros,
+      maxWeightNotionalMicros,
+      sizingStopDistanceMicros,
+      targetQuantityAtoms: 0n,
+      targetNotionalMicros: 0n,
+      targetWeightBpsFloor: 0n,
+      estimatedStopLossMicros: 0n,
+      estimatedStopRiskBpsFloor: 0n,
+      riskBudgetExceededByMinWeightFloor: false,
+    }
+  }
+
+  const targetNotionalMicros = (targetQuantityAtoms * effectiveEntryPriceMicros) / quantityScale
+  const targetWeightBpsFloor = (targetNotionalMicros * BPS_SCALE) / equityMicros
+  const estimatedStopLossMicros = (targetQuantityAtoms * effectiveStopDistanceMicros) / quantityScale
+  const estimatedStopRiskBpsFloor = (estimatedStopLossMicros * BPS_SCALE) / equityMicros
+
+  return {
+    admitted: true,
+    rejectionReasons: [] as RiskParityRejectionReason[],
+    bindingConstraint,
+    effectiveStopGuard,
+    riskBudgetMicros,
+    maxWeightNotionalMicros,
+    sizingStopDistanceMicros,
+    targetQuantityAtoms,
+    targetNotionalMicros,
+    targetWeightBpsFloor,
+    estimatedStopLossMicros,
+    estimatedStopRiskBpsFloor,
+    riskBudgetExceededByMinWeightFloor: estimatedStopLossMicros > riskBudgetMicros,
+  }
+}
+
+export interface PreparedRiskParityStopSizingResult {
+  readonly admitted: boolean
+  readonly rejectionReasons: readonly RiskParityRejectionReason[]
+  readonly targetQuantityAtoms: bigint
+}
+
+/**
+ * High-throughput exact BigInt risk-parity stop sizing evaluator for candidate screening.
+ * Reuses cached frozen policies and avoids per-candidate string conversion and decision hashing.
+ */
+export const evaluatePreparedRiskParityStopSizing = (
+  input: {
+    readonly side: RiskParitySide
+    readonly equityMicros: bigint
+    readonly plannedEntryPriceMicros: bigint
+    readonly effectiveEntryPriceMicros: bigint
+    readonly stopPriceMicros: bigint
+    readonly quantityIncrementAtoms: bigint
+    readonly displayedBidQuantityAtoms?: bigint
+    readonly remainingGrossExposureMicros?: bigint
+  },
+  policyInput: unknown = defaultRiskParitySizingPolicy,
+): Result.Result<PreparedRiskParityStopSizingResult, JevContractError> =>
+  Result.gen(function* () {
+    const { policy } = yield* decodeCachedRiskParityPolicy(policyInput)
+    if (
+      (input.side !== RiskParitySide.Long && input.side !== RiskParitySide.Short) ||
+      input.equityMicros <= 0n ||
+      input.plannedEntryPriceMicros <= 0n ||
+      input.effectiveEntryPriceMicros <= 0n ||
+      input.stopPriceMicros <= 0n ||
+      input.quantityIncrementAtoms <= 0n ||
+      (input.displayedBidQuantityAtoms !== undefined && input.displayedBidQuantityAtoms < 0n) ||
+      (input.remainingGrossExposureMicros !== undefined && input.remainingGrossExposureMicros < 0n)
+    ) {
+      return yield* Result.fail(new JevContractError({ message: 'Risk-parity sizing candidate is invalid' }))
+    }
+    const core = computeRiskParitySizingCore(
+      {
+        side: input.side,
+        equityMicros: input.equityMicros,
+        plannedEntryPriceMicros: input.plannedEntryPriceMicros,
+        effectiveEntryPriceMicros: input.effectiveEntryPriceMicros,
+        stopPriceMicros: input.stopPriceMicros,
+        quantityIncrementAtoms: input.quantityIncrementAtoms,
+        displayedBidQuantityAtoms: input.displayedBidQuantityAtoms,
+        remainingGrossExposureMicros: input.remainingGrossExposureMicros,
+      },
+      policy,
+    )
+    return {
+      admitted: core.admitted,
+      rejectionReasons: core.rejectionReasons,
+      targetQuantityAtoms: core.targetQuantityAtoms,
+    }
+  })
+
 /**
  * Composed, fail-closed, exact BigInt inverse-stop-distance risk-parity sizing evaluator.
  * Sizes each entry so worst-case stop loss is bounded by `riskBudgetBps` of equity while
@@ -328,178 +582,50 @@ export const evaluateRiskParityEntrySizing = (
   policyInput: unknown = defaultRiskParitySizingPolicy,
 ): Result.Result<RiskParitySizingDecision, JevContractError> =>
   Result.gen(function* () {
-    const policy = yield* decodeRiskParitySizingPolicy(policyInput)
+    const { policy, policyHash } = yield* decodeCachedRiskParityPolicy(policyInput)
     const candidate = yield* decodeRiskParitySizingCandidate(candidateInput)
-    const policyHash = yield* riskParitySizingPolicyHash(policy)
 
-    const equityMicros = BigInt(candidate.equityMicros)
-    const plannedEntryPriceMicros = BigInt(candidate.plannedEntryPriceMicros)
-    const effectiveEntryPriceMicros = BigInt(candidate.effectiveEntryPriceMicros)
-    const stopPriceMicros = BigInt(candidate.stopPriceMicros)
-    const incrementAtoms =
-      candidate.quantityIncrementAtoms !== undefined ? BigInt(candidate.quantityIncrementAtoms) : quantityScale
-
-    const riskBudgetMicros = (equityMicros * BigInt(policy.riskBudgetBps)) / BPS_SCALE
-    const maxWeightNotionalMicros = (equityMicros * BigInt(policy.maximumWeightBps)) / BPS_SCALE
-
-    const effectiveStopGuard = evaluateEffectiveStopFloorGuard({
-      side: candidate.side,
-      plannedEntryPriceMicros,
-      effectiveEntryPriceMicros,
-      stopPriceMicros,
-      minimumPlanStopBps: policy.minimumPlanStopBps,
-      minimumEffectiveStopBps: policy.minimumEffectiveStopBps,
-    })
-
-    const finalize = (payload: {
-      readonly admitted: boolean
-      readonly rejectionReasons: readonly RiskParityRejectionReason[]
-      readonly bindingConstraint: RiskParityBindingConstraint
-      readonly sizingStopDistanceMicros: bigint | null
-      readonly targetQuantityAtoms: bigint
-      readonly targetNotionalMicros: bigint
-      readonly targetWeightBpsFloor: bigint
-      readonly estimatedStopLossMicros: bigint
-      readonly estimatedStopRiskBpsFloor: bigint
-      readonly riskBudgetExceededByMinWeightFloor: boolean
-    }): Result.Result<RiskParitySizingDecision, JevContractError> => {
-      const material = {
-        schemaVersion: 'bayn.jev-risk-parity-sizing-decision.v1' as const,
-        policyHash,
-        candidate,
-        admitted: payload.admitted,
-        rejectionReasons: [...payload.rejectionReasons],
-        effectiveStopGuard,
-        bindingConstraint: payload.bindingConstraint,
-        riskBudgetMicros: riskBudgetMicros.toString(),
-        maxWeightNotionalMicros: maxWeightNotionalMicros.toString(),
-        sizingStopDistanceMicros: payload.sizingStopDistanceMicros?.toString() ?? null,
-        targetQuantityAtoms: payload.targetQuantityAtoms.toString(),
-        targetNotionalMicros: payload.targetNotionalMicros.toString(),
-        targetWeightBpsFloor: payload.targetWeightBpsFloor.toString(),
-        estimatedStopLossMicros: payload.estimatedStopLossMicros.toString(),
-        estimatedStopRiskBpsFloor: payload.estimatedStopRiskBpsFloor.toString(),
-        riskBudgetExceededByMinWeightFloor: payload.riskBudgetExceededByMinWeightFloor,
-      }
-      return canonicalHashV1Result(material).pipe(
-        Result.map((decisionHash) => ({ ...material, decisionHash })),
-        Result.mapError(
-          (cause) => new JevContractError({ message: 'Unable to hash risk-parity sizing decision', cause }),
-        ),
-      )
-    }
-
-    if (
-      !effectiveStopGuard.admitted ||
-      effectiveStopGuard.plannedStopDistanceMicros === null ||
-      effectiveStopGuard.effectiveStopDistanceMicros === null
-    ) {
-      return yield* finalize({
-        admitted: false,
-        rejectionReasons: [effectiveStopGuard.rejectionReason ?? RiskParityRejectionReason.InvalidBracketGeometry],
-        bindingConstraint: RiskParityBindingConstraint.None,
-        sizingStopDistanceMicros: null,
-        targetQuantityAtoms: 0n,
-        targetNotionalMicros: 0n,
-        targetWeightBpsFloor: 0n,
-        estimatedStopLossMicros: 0n,
-        estimatedStopRiskBpsFloor: 0n,
-        riskBudgetExceededByMinWeightFloor: false,
-      })
-    }
-
-    const plannedStopDistanceMicros = BigInt(effectiveStopGuard.plannedStopDistanceMicros)
-    const effectiveStopDistanceMicros = BigInt(effectiveStopGuard.effectiveStopDistanceMicros)
-    // Size against the wider of planned and live stop distances so inference drift toward the stop
-    // never scales position size upward while worst-case live stop loss remains bounded.
-    const sizingStopDistanceMicros = maxBigInt(plannedStopDistanceMicros, effectiveStopDistanceMicros)
-
-    const riskCappedQuantityAtoms = quantizeDownAtoms(
-      riskBudgetMicros * quantityScale,
-      sizingStopDistanceMicros,
-      incrementAtoms,
+    const core = computeRiskParitySizingCore(
+      {
+        side: candidate.side,
+        equityMicros: BigInt(candidate.equityMicros),
+        plannedEntryPriceMicros: BigInt(candidate.plannedEntryPriceMicros),
+        effectiveEntryPriceMicros: BigInt(candidate.effectiveEntryPriceMicros),
+        stopPriceMicros: BigInt(candidate.stopPriceMicros),
+        quantityIncrementAtoms:
+          candidate.quantityIncrementAtoms !== undefined ? BigInt(candidate.quantityIncrementAtoms) : quantityScale,
+        displayedBidQuantityAtoms:
+          candidate.displayedBidQuantityAtoms !== undefined ? BigInt(candidate.displayedBidQuantityAtoms) : undefined,
+        remainingGrossExposureMicros:
+          candidate.remainingGrossExposureMicros !== undefined
+            ? BigInt(candidate.remainingGrossExposureMicros)
+            : undefined,
+      },
+      policy,
     )
-    const maxWeightQuantityAtoms = quantizeDownAtoms(
-      maxWeightNotionalMicros * quantityScale,
-      effectiveEntryPriceMicros,
-      incrementAtoms,
+
+    const material = {
+      schemaVersion: 'bayn.jev-risk-parity-sizing-decision.v1' as const,
+      policyHash,
+      candidate,
+      admitted: core.admitted,
+      rejectionReasons: [...core.rejectionReasons],
+      effectiveStopGuard: core.effectiveStopGuard,
+      bindingConstraint: core.bindingConstraint,
+      riskBudgetMicros: core.riskBudgetMicros.toString(),
+      maxWeightNotionalMicros: core.maxWeightNotionalMicros.toString(),
+      sizingStopDistanceMicros: core.sizingStopDistanceMicros?.toString() ?? null,
+      targetQuantityAtoms: core.targetQuantityAtoms.toString(),
+      targetNotionalMicros: core.targetNotionalMicros.toString(),
+      targetWeightBpsFloor: core.targetWeightBpsFloor.toString(),
+      estimatedStopLossMicros: core.estimatedStopLossMicros.toString(),
+      estimatedStopRiskBpsFloor: core.estimatedStopRiskBpsFloor.toString(),
+      riskBudgetExceededByMinWeightFloor: core.riskBudgetExceededByMinWeightFloor,
+    }
+    return yield* canonicalHashV1Result(material).pipe(
+      Result.map((decisionHash) => ({ ...material, decisionHash })),
+      Result.mapError(
+        (cause) => new JevContractError({ message: 'Unable to hash risk-parity sizing decision', cause }),
+      ),
     )
-    const grossExposureQuantityAtoms =
-      candidate.remainingGrossExposureMicros !== undefined
-        ? quantizeDownAtoms(
-            BigInt(candidate.remainingGrossExposureMicros) * quantityScale,
-            effectiveEntryPriceMicros,
-            incrementAtoms,
-          )
-        : null
-    const shortBidQuantityAtoms =
-      candidate.side === RiskParitySide.Short && candidate.displayedBidQuantityAtoms !== undefined
-        ? (BigInt(candidate.displayedBidQuantityAtoms) / incrementAtoms) * incrementAtoms
-        : null
-
-    let hardUpperQuantityAtoms = maxWeightQuantityAtoms
-    let upperConstraint = RiskParityBindingConstraint.MaxWeight
-    if (grossExposureQuantityAtoms !== null && grossExposureQuantityAtoms < hardUpperQuantityAtoms) {
-      hardUpperQuantityAtoms = grossExposureQuantityAtoms
-      upperConstraint = RiskParityBindingConstraint.GrossExposure
-    }
-    if (shortBidQuantityAtoms !== null && shortBidQuantityAtoms < hardUpperQuantityAtoms) {
-      hardUpperQuantityAtoms = shortBidQuantityAtoms
-      upperConstraint = RiskParityBindingConstraint.ShortBidDepth
-    }
-
-    let targetQuantityAtoms = minBigInt(riskCappedQuantityAtoms, hardUpperQuantityAtoms)
-    let bindingConstraint =
-      riskCappedQuantityAtoms <= hardUpperQuantityAtoms ? RiskParityBindingConstraint.RiskBudget : upperConstraint
-
-    if (policy.minimumWeightBps > 0) {
-      const minWeightNotionalMicros = (equityMicros * BigInt(policy.minimumWeightBps)) / BPS_SCALE
-      const minWeightQuantityAtoms = quantizeDownAtoms(
-        minWeightNotionalMicros * quantityScale,
-        effectiveEntryPriceMicros,
-        incrementAtoms,
-      )
-      const flooredQuantityAtoms = minBigInt(
-        maxBigInt(targetQuantityAtoms, minWeightQuantityAtoms),
-        hardUpperQuantityAtoms,
-      )
-      if (flooredQuantityAtoms > targetQuantityAtoms) {
-        targetQuantityAtoms = flooredQuantityAtoms
-        bindingConstraint =
-          flooredQuantityAtoms === hardUpperQuantityAtoms ? upperConstraint : RiskParityBindingConstraint.MinWeightFloor
-      }
-    }
-
-    if (targetQuantityAtoms <= 0n) {
-      return yield* finalize({
-        admitted: false,
-        rejectionReasons: [RiskParityRejectionReason.ZeroAllocatedQuantity],
-        bindingConstraint: RiskParityBindingConstraint.None,
-        sizingStopDistanceMicros,
-        targetQuantityAtoms: 0n,
-        targetNotionalMicros: 0n,
-        targetWeightBpsFloor: 0n,
-        estimatedStopLossMicros: 0n,
-        estimatedStopRiskBpsFloor: 0n,
-        riskBudgetExceededByMinWeightFloor: false,
-      })
-    }
-
-    const targetNotionalMicros = (targetQuantityAtoms * effectiveEntryPriceMicros) / quantityScale
-    const targetWeightBpsFloor = (targetNotionalMicros * BPS_SCALE) / equityMicros
-    const estimatedStopLossMicros = (targetQuantityAtoms * effectiveStopDistanceMicros) / quantityScale
-    const estimatedStopRiskBpsFloor = (estimatedStopLossMicros * BPS_SCALE) / equityMicros
-
-    return yield* finalize({
-      admitted: true,
-      rejectionReasons: [],
-      bindingConstraint,
-      sizingStopDistanceMicros,
-      targetQuantityAtoms,
-      targetNotionalMicros,
-      targetWeightBpsFloor,
-      estimatedStopLossMicros,
-      estimatedStopRiskBpsFloor,
-      riskBudgetExceededByMinWeightFloor: estimatedStopLossMicros > riskBudgetMicros,
-    })
   })

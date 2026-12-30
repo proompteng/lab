@@ -8,6 +8,7 @@ import {
 } from '../strategy/intraday-alpha/observation'
 import { SystemAssessmentError } from './economics'
 import type { AlphaObservationEvidenceSchema, SystemSourceCut } from './source-cut'
+import { compareCodePoint } from '../compare'
 
 export const AlphaObservationWitnessSchema = Schema.Struct({
   registrationHash: Sha256Schema,
@@ -73,6 +74,13 @@ const selectWitness = (
     return first
   })
 
+/** Select the earliest valid witness for an observation already authenticated against `cut.asOf`. */
+export const earliestVerifiedAlphaObservationWitness = (
+  cut: Pick<SystemSourceCut, 'registrationHash' | 'asOf'>,
+  source: ObservationSource,
+  observations: readonly DurableObservation[],
+): Result.Result<AlphaObservationWitness | null, SystemAssessmentError> => selectWitness(cut, source, observations)
+
 /** A payload timestamp is not availability. Only the later committed controller witness supplies it. */
 export const earliestAlphaObservationWitness = (
   cut: SystemSourceCut,
@@ -124,6 +132,7 @@ export const deriveAlphaBaselineSources = (
     if ([...witnesses.keys()].some((hash) => !seen.has(hash)))
       return yield* invalid('Alpha observation witness has no retained payload')
     return sources.toSorted(
-      (a, b) => a.availableAt.localeCompare(b.availableAt) || a.observationHash.localeCompare(b.observationHash),
+      (a, b) =>
+        compareCodePoint(a.availableAt, b.availableAt) || compareCodePoint(a.observationHash, b.observationHash),
     )
   })

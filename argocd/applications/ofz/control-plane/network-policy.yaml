@@ -37,6 +37,17 @@ spec:
           podSelector:
             matchLabels:
               app.kubernetes.io/name: relay
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  - agents-provider-admission
+                  - agents-controllers
+                  - agents-swarm
       ports:
         - protocol: TCP
           port: 9443

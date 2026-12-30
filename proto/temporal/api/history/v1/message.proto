@@ -134,9 +134,6 @@ message WorkflowExecutionStartedEventAttributes {
     // Priority metadata
     temporal.api.common.v1.Priority priority = 35;
 
-    reserved 36;
-    reserved "parent_pinned_deployment_version";
-
 
     // If present, the new workflow should start on this version with pinned base behavior.
     // Child of pinned parent will inherit the parent's version if the Child's Task Queue belongs to that version.
@@ -205,9 +202,6 @@ message WorkflowExecutionStartedEventAttributes {
     // The configuration may be updated after start via UpdateWorkflowExecutionOptions, which
     // will be reflected in the WorkflowExecutionOptionsUpdatedEvent.
     temporal.api.common.v1.TimeSkippingConfig time_skipping_config = 41;
-
-    reserved 42;
-    reserved "initial_skipped_duration";
 
     // The time-skipping state propagated from a previous run of this workflow. This can be nil
     // if no time skipping has occurred or there is no previous run.
@@ -421,8 +415,6 @@ message ActivityTaskScheduledEventAttributes {
     // The worker/user assigned identifier for the activity
     string activity_id = 1;
     temporal.api.common.v1.ActivityType activity_type = 2;
-    // This used to be a `namespace` field which allowed to schedule activity in another namespace.
-    reserved 3;
     temporal.api.taskqueue.v1.TaskQueue task_queue = 4;
     temporal.api.common.v1.Header header = 5;
     temporal.api.common.v1.Payloads input = 6;
@@ -783,9 +775,6 @@ message StartChildWorkflowExecutionInitiatedEventAttributes {
 
     // The propagated time-skipping configuration for the child workflow.
     temporal.api.common.v1.TimeSkippingConfig time_skipping_config = 21;
-
-    reserved 22;
-    reserved "initial_skipped_duration";
 
     // The time-skipping state propagated from the parent workflow. This can be nil if no time skipping
     // has occurred or there is no previous run.

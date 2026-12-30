@@ -8,11 +8,19 @@ import {
 import type { NativeMarketFeature } from '../features/native-feature'
 import { sameBarMarketValues } from '../intraday/bar-publication'
 import { sha256 } from '../../hash'
+import { freezeEvidence, isFrozenEvidence } from '../../immutable-evidence'
 import { Result, Schema } from 'effect'
 import type { RawMarketEvent } from './raw-events'
 import type { TechnicalMarketFeature } from '../features/technical-contract'
 import { incorporateTechnicalRecord, type TechnicalInputRejection } from './technical-projection'
 import { emptyWebullProjection, incorporateWebullRecord, type WebullProjection } from './webull-projection'
+import { emptyTaSignalsProjection, incorporateTaSignalRecord, type TaSignalsProjection } from './ta-signals-projection'
+import {
+  emptyHftOfiProjection,
+  incorporateStreamingQuote,
+  incorporateStreamingTrade,
+  type HftOfiProjection,
+} from './hft-ofi-buckets'
 
 import { compareIntradayInstants, intradayInstantNanos } from '../intraday/time'
 import type { IntradayBar, IntradayQuote, IntradayTrade } from '../intraday/model'
@@ -48,6 +56,9 @@ export interface ObservedQuoteSource {
   readonly offset: string
   readonly availableAtMs: number
 }
+export interface ObservedTrade extends ObservedMarketValue<IntradayTrade> {
+  readonly executionId?: string
+}
 export interface ObservedBar extends ObservedMarketValue<IntradayBar> {
   readonly firstPublication?: ObservedMarketValue<IntradayBar>
 }
@@ -58,18 +69,26 @@ export interface ObservedFeature<A = NativeMarketFeature> extends ObservedMarket
 }
 export interface StreamingProjection {
   readonly webull: WebullProjection
+  readonly taSignals: TaSignalsProjection
+  readonly hftOfi: HftOfiProjection
   readonly availabilityMode: 'observed' | 'simulated'
   readonly epoch: string
   readonly sequence: number
   readonly sources: ReadonlyMap<string, StreamingUniverse>
   readonly offsets: ReadonlyMap<string, string>
+  /** Capture accepts valid bars even when they are too old to change the retained history. */
+  readonly lastUnretainedBarSequence: number
   readonly bars: ReadonlyMap<string, readonly ObservedBar[]>
   readonly quotes: ReadonlyMap<string, ObservedMarketValue<IntradayQuote>>
-  readonly trades: ReadonlyMap<string, ObservedMarketValue<IntradayTrade>>
+  readonly trades: ReadonlyMap<string, ObservedTrade>
   readonly quoteHistory: ReadonlyMap<string, readonly ObservedMarketValue<IntradayQuote>[]>
-  readonly tradeHistory: ReadonlyMap<string, readonly ObservedMarketValue<IntradayTrade>[]>
+  readonly tradeHistory: ReadonlyMap<string, readonly ObservedTrade[]>
   readonly minimumObservationMs: number
+  /** Oldest minute once a symbol fills its retained window. Survives worker transfers and compact cuts. */
+  readonly fullBarWindowStarts: ReadonlyMap<string, string>
   readonly minimumQuoteObservationMs: ReadonlyMap<string, number>
+  readonly minimumTradeObservationMs: ReadonlyMap<string, number>
+  readonly minimumBarRevisionObservationMs: ReadonlyMap<string, ReadonlyMap<string, number>>
   readonly features: ReadonlyMap<string, readonly ObservedFeature[]>
   /** The accepted feature for this disposition, including one too old for retained join history. */
   readonly featureArrival: ObservedFeature | null
@@ -79,6 +98,11 @@ export interface StreamingProjection {
   readonly technicalRejections: readonly TechnicalInputRejection[]
   readonly technicalRejectionsDiscardedThrough: Pick<TechnicalInputRejection, 'availableAtMs' | 'sequence'> | null
   readonly discardedRejectionsThroughMs: ReadonlyMap<string, number>
+  /** Bounded per-partition hashes for identical same-eventAt redeliveries kept out of active quote/trade histories. */
+  readonly duplicateRecordHashes: ReadonlyMap<
+    string,
+    readonly { readonly offset: string; readonly recordHash: string }[]
+  >
   readonly rejections: ReadonlyMap<
     string,
     readonly { readonly availableAtMs: number; readonly offset: string; readonly reason: string }[]
@@ -88,20 +112,27 @@ export const emptyStreamingProjection = (
   epoch: string,
   technicalTopic?: string,
   webullTopic?: string,
+  taSignalsTopic?: string,
 ): StreamingProjection => ({
   webull: emptyWebullProjection(webullTopic),
+  taSignals: emptyTaSignalsProjection(taSignalsTopic),
+  hftOfi: emptyHftOfiProjection(),
   availabilityMode: 'observed',
   epoch,
   sequence: 0,
   sources: new Map(),
   offsets: new Map(),
+  lastUnretainedBarSequence: 0,
   bars: new Map(),
   quotes: new Map(),
   trades: new Map(),
   quoteHistory: new Map(),
   tradeHistory: new Map(),
   minimumObservationMs: 0,
+  fullBarWindowStarts: new Map(),
   minimumQuoteObservationMs: new Map(),
+  minimumTradeObservationMs: new Map(),
+  minimumBarRevisionObservationMs: new Map(),
   features: new Map(),
   featureArrival: null,
   ...(technicalTopic === undefined ? {} : { technicalTopic }),
@@ -110,6 +141,7 @@ export const emptyStreamingProjection = (
   technicalRejections: [],
   technicalRejectionsDiscardedThrough: null,
   discardedRejectionsThroughMs: new Map(),
+  duplicateRecordHashes: new Map(),
   rejections: new Map(),
 })
 export const topicPartitionKey = (topic: string, partition: number): string => `${topic}:${partition}`
@@ -134,6 +166,47 @@ const compareOffsets = (a: string, b: string) => {
 const sameIntradayInstant = (left: string, right: string): boolean =>
   left === right || (left.length !== right.length && compareIntradayInstants(left, right) === 0)
 
+export const canonicalBarMinuteKey = (value: string): string => {
+  if (value.length === 30 && value.charCodeAt(19) === 46 && value.charCodeAt(29) === 90) return value
+  const withoutZulu = value.slice(0, -1)
+  const dot = withoutZulu.lastIndexOf('.')
+  if (dot === -1) return `${withoutZulu}.000000000Z`
+  return `${withoutZulu.slice(0, dot)}.${withoutZulu.slice(dot + 1).padEnd(9, '0')}Z`
+}
+
+const hasFullBarWindow = (bars: readonly ObservedBar[], limit: number): boolean => {
+  if (bars.length < limit) return false
+  let count = 0
+  let previousMinute: string | undefined
+  for (const entry of bars) {
+    const { eventAt } = entry.value
+    if (previousMinute !== undefined && sameIntradayInstant(eventAt, previousMinute)) continue
+    if (++count === limit) return true
+    previousMinute = eventAt
+  }
+  return false
+}
+
+const advanceFloor = (floors: ReadonlyMap<string, number>, key: string, instant: number | undefined) =>
+  instant !== undefined && instant > (floors.get(key) ?? -1) ? new Map(floors).set(key, instant) : floors
+
+const discardBarRevisionFloor = (
+  floors: StreamingProjection['minimumBarRevisionObservationMs'],
+  symbol: string,
+  minute: string | undefined,
+) => {
+  const prior = floors.get(symbol)
+  if (minute === undefined || prior === undefined || !prior.has(minute)) return floors
+  const next = new Map(floors)
+  if (prior.size === 1) next.delete(symbol)
+  else {
+    const retained = new Map(prior)
+    retained.delete(minute)
+    next.set(symbol, retained)
+  }
+  return next
+}
+
 export const compareBarRevisions = (a: IntradayBar, b: IntradayBar): number =>
   compareIntradayInstants(a.ingestedAt, b.ingestedAt) ||
   a.sourcePartition - b.sourcePartition ||
@@ -145,6 +218,42 @@ export const compareCurrentMarketRecord = (
   compareIntradayInstants(a.eventAt, b.eventAt) ||
   a.sourcePartition - b.sourcePartition ||
   compareOffsets(a.sourceOffset, b.sourceOffset)
+
+const sameQuoteOrTradeIdentity = (a: IntradayQuote | IntradayTrade, b: IntradayQuote | IntradayTrade): boolean =>
+  a.provider === b.provider &&
+  a.universeId === b.universeId &&
+  a.universeSymbolHash === b.universeSymbolHash &&
+  a.feed === b.feed &&
+  a.marketSession === b.marketSession &&
+  a.delayClass === b.delayClass &&
+  a.symbol === b.symbol &&
+  intradayInstantNanos(a.eventAt) === intradayInstantNanos(b.eventAt) &&
+  a.schemaVersion === b.schemaVersion &&
+  a.sourceTopic === b.sourceTopic
+
+export const sameQuoteMarketValues = (a: IntradayQuote, b: IntradayQuote): boolean =>
+  sameQuoteOrTradeIdentity(a, b) &&
+  Object.is(a.bidPrice, b.bidPrice) &&
+  Object.is(a.bidSize, b.bidSize) &&
+  Object.is(a.askPrice, b.askPrice) &&
+  Object.is(a.askSize, b.askSize)
+
+export const sameTradeMarketValues = (a: IntradayTrade, b: IntradayTrade): boolean =>
+  sameQuoteOrTradeIdentity(a, b) && Object.is(a.price, b.price) && Object.is(a.size, b.size)
+
+const findMatchingSameEventTrade = (
+  history: readonly ObservedTrade[] | undefined,
+  trade: IntradayTrade,
+  executionId: string,
+): ObservedTrade | undefined => {
+  if (history === undefined || history.length === 0) return undefined
+  for (let index = history.length - 1; index >= 0; index--) {
+    const entry = history[index]!
+    if (!sameIntradayInstant(entry.value.eventAt, trade.eventAt)) break
+    if (entry.executionId === executionId && sameTradeMarketValues(trade, entry.value)) return entry
+  }
+  return undefined
+}
 
 /** Copy a bounded immutable FIFO without triggering a second backing-store grow at capacity. */
 const appendBoundedHistory = <A>(previous: readonly A[] | undefined, entry: A, limit: number): readonly A[] => {
@@ -234,6 +343,32 @@ const findCoordinateInHistories = (
   return undefined
 }
 
+const recordDuplicateCoordinate = (state: StreamingProjection, record: KafkaMarketRecord): StreamingProjection => {
+  const key = topicPartitionKey(record.topic, record.partition)
+  const history = appendBoundedHistory(
+    state.duplicateRecordHashes.get(key),
+    { offset: record.offset, recordHash: sha256(record.value) },
+    512,
+  )
+  return {
+    ...state,
+    duplicateRecordHashes: new Map(state.duplicateRecordHashes).set(key, history),
+  }
+}
+
+const findDuplicateCoordinate = (
+  state: StreamingProjection,
+  record: KafkaMarketRecord,
+): { readonly recordHash: string } | undefined => {
+  const history = state.duplicateRecordHashes.get(topicPartitionKey(record.topic, record.partition))
+  if (history === undefined) return undefined
+  for (let index = history.length - 1; index >= 0; index--) {
+    const entry = history[index]!
+    if (entry.offset === record.offset) return entry
+  }
+  return undefined
+}
+
 const findRetainedCoordinate = (
   previous: StreamingProjection,
   record: KafkaMarketRecord,
@@ -253,6 +388,7 @@ const findRetainedCoordinate = (
     return (
       findCoordinateInValues(previous.quotes, topic, partition, offset) ??
       findCoordinateInHistories(previous.quoteHistory, topic, partition, offset) ??
+      findDuplicateCoordinate(previous, record) ??
       findCoordinateInHistories(previous.bars, topic, partition, offset, true) ??
       findCoordinateInValues(previous.trades, topic, partition, offset) ??
       findCoordinateInHistories(previous.tradeHistory, topic, partition, offset)
@@ -262,6 +398,7 @@ const findRetainedCoordinate = (
     return (
       findCoordinateInValues(previous.trades, topic, partition, offset) ??
       findCoordinateInHistories(previous.tradeHistory, topic, partition, offset) ??
+      findDuplicateCoordinate(previous, record) ??
       findCoordinateInHistories(previous.bars, topic, partition, offset, true) ??
       findCoordinateInValues(previous.quotes, topic, partition, offset) ??
       findCoordinateInHistories(previous.quoteHistory, topic, partition, offset)
@@ -272,7 +409,8 @@ const findRetainedCoordinate = (
     findCoordinateInValues(previous.quotes, topic, partition, offset) ??
     findCoordinateInValues(previous.trades, topic, partition, offset) ??
     findCoordinateInHistories(previous.quoteHistory, topic, partition, offset) ??
-    findCoordinateInHistories(previous.tradeHistory, topic, partition, offset)
+    findCoordinateInHistories(previous.tradeHistory, topic, partition, offset) ??
+    findDuplicateCoordinate(previous, record)
   )
 }
 
@@ -290,6 +428,8 @@ const incorporateDecodedRecord = (
     return incorporateWebullRecord(previous, record, universe, availableAtMs)
   if (universe.topics.technicalFeatures !== undefined && record.topic === universe.topics.technicalFeatures)
     return incorporateTechnicalRecord(previous, record, universe, availableAtMs, technicalRecordedAtMs)
+  if (universe.topics.taSignals !== undefined && record.topic === universe.topics.taSignals)
+    return incorporateTaSignalRecord(previous, record, universe, availableAtMs)
   if (
     !Number.isSafeInteger(record.partition) ||
     record.partition < 0 ||
@@ -386,8 +526,13 @@ const incorporateDecodedRecord = (
     return reject(state, record, availableAtMs, 'availability')
   switch (event.kind) {
     case RawMarketEventKind.Bar: {
-      const bar = event.value
+      const bar = isFrozenEvidence(event.value)
+        ? event.value
+        : freezeEvidence(Object.isFrozen(event.value) ? event.value : { ...event.value })
       const existing = state.bars.get(bar.symbol) ?? []
+      const fullWindowStart = state.fullBarWindowStarts.get(bar.symbol)
+      if (fullWindowStart !== undefined && compareIntradayInstants(bar.eventAt, fullWindowStart) < 0)
+        return { ...state, lastUnretainedBarSequence: sequence }
       const newest = existing[0]
       const cmpNewest = newest === undefined ? 1 : compareIntradayInstants(bar.eventAt, newest.value.eventAt)
       const newerMinute = cmpNewest > 0
@@ -426,10 +571,6 @@ const incorporateDecodedRecord = (
         recordHash: sha256(record.value),
         ...(firstPublication === undefined ? {} : { firstPublication }),
       }
-      const maximumMinutes = bar.feed === 'us' ? marketHistoryMinutes[MarketKind.Crypto] + 1 : equityRetainedBarMinutes
-      // A new minute cannot evict a revision, and below this bound it cannot evict a minute.
-      if (newerMinute && existing.length < maximumMinutes)
-        return { ...state, bars: new Map(state.bars).set(bar.symbol, [revision, ...existing]) }
       // Updating an existing minute never increases the retained minute count; splice only its revision group.
       if (current !== undefined) {
         let groupEnd = groupStart + 1
@@ -439,10 +580,16 @@ const incorporateDecodedRecord = (
         const groupCount = groupEnd - groupStart
         const bars = existing.slice()
         let minimumObservationMs = state.minimumObservationMs
+        let minimumBarRevisionObservationMs = state.minimumBarRevisionObservationMs
         if (groupCount < 4) {
           bars.splice(groupStart, 0, revision)
         } else {
-          minimumObservationMs = Math.max(minimumObservationMs, existing[groupStart + 2]!.availableAtMs)
+          const evictedAtMs = existing[groupStart + 2]!.availableAtMs
+          minimumObservationMs = Math.max(minimumObservationMs, evictedAtMs)
+          const prior = minimumBarRevisionObservationMs.get(bar.symbol)
+          const minutes = advanceFloor(prior ?? new Map(), canonicalBarMinuteKey(bar.eventAt), evictedAtMs)
+          if (minutes !== prior)
+            minimumBarRevisionObservationMs = new Map(minimumBarRevisionObservationMs).set(bar.symbol, minutes)
           if (groupCount === 4) {
             bars[groupStart + 3] = existing[groupStart + 2]!
             bars[groupStart + 2] = existing[groupStart + 1]!
@@ -459,45 +606,42 @@ const incorporateDecodedRecord = (
             )
           }
         }
-        return { ...state, minimumObservationMs, bars: new Map(state.bars).set(bar.symbol, bars) }
-      }
-      // Histories are already sorted and bounded by this reducer. Merge the new
-      // minute without sorting or mutating an earlier projection's history.
-      const bars: ObservedBar[] = []
-      let minimumObservationMs = state.minimumObservationMs
-      let incoming = true
-      let index = 0
-      let previousMinute: string | undefined
-      let minutes = 0
-      let revisions = 0
-      let earliestRetainedAtMs = availableAtMs
-      while (incoming || index < existing.length) {
-        const prior = existing[index]
-        let entry: ObservedBar
-        if (incoming && (prior === undefined || index === groupStart)) {
-          entry = revision
-          incoming = false
-        } else if (prior !== undefined) {
-          entry = prior
-          index++
-        } else break
-        // Recorded timestamps may have three fractional digits; raw rows have nine.
-        if (previousMinute === undefined || !sameIntradayInstant(entry.value.eventAt, previousMinute)) {
-          if (++minutes > maximumMinutes) break
-          previousMinute = entry.value.eventAt
-          revisions = 0
+        return {
+          ...state,
+          minimumObservationMs,
+          minimumBarRevisionObservationMs,
+          bars: new Map(state.bars).set(bar.symbol, bars),
         }
-        if (revisions++ < 4) {
-          bars.push(entry)
-          earliestRetainedAtMs = entry.availableAtMs
-        } else minimumObservationMs = Math.max(minimumObservationMs, earliestRetainedAtMs)
       }
-      return { ...state, minimumObservationMs, bars: new Map(state.bars).set(bar.symbol, bars) }
+      // A new minute added to a full window displaces the entire oldest revision group.
+      const bars = newerMinute ? [revision, ...existing] : existing.slice()
+      if (!newerMinute) bars.splice(groupStart, 0, revision)
+      const limit = bar.feed === 'us' ? marketHistoryMinutes[MarketKind.Crypto] + 1 : equityRetainedBarMinutes
+      if (fullWindowStart === undefined && !hasFullBarWindow(bars, limit))
+        return { ...state, bars: new Map(state.bars).set(bar.symbol, bars) }
+      if (fullWindowStart !== undefined) {
+        while (bars.length > 1 && sameIntradayInstant(bars[bars.length - 1]!.value.eventAt, fullWindowStart)) bars.pop()
+      }
+      const oldest = canonicalBarMinuteKey(bars[bars.length - 1]!.value.eventAt)
+      return {
+        ...state,
+        fullBarWindowStarts: new Map(state.fullBarWindowStarts).set(bar.symbol, oldest),
+        minimumBarRevisionObservationMs: discardBarRevisionFloor(
+          state.minimumBarRevisionObservationMs,
+          bar.symbol,
+          fullWindowStart,
+        ),
+        bars: new Map(state.bars).set(bar.symbol, bars),
+      }
     }
     case RawMarketEventKind.Quote: {
       const symbol = event.value.symbol
       const current = state.quotes.get(symbol)
       if (current !== undefined && compareCurrentMarketRecord(event.value, current.value) <= 0) return state
+      const duplicateValues = current !== undefined && sameQuoteMarketValues(event.value, current.value)
+      if (duplicateValues && compareIntradayInstants(event.value.ingestedAt, current.value.ingestedAt) > 0) {
+        return recordDuplicateCoordinate(state, record)
+      }
       const entry: ObservedMarketValue<IntradayQuote> = {
         value: event.value,
         availableAtMs,
@@ -511,19 +655,12 @@ const incorporateDecodedRecord = (
           ? previousHistory[previousHistory.length - 512]
           : undefined
       const history = appendBoundedHistory(previousHistory, entry, 512)
-      let minimumQuoteObservationMs = state.minimumQuoteObservationMs
-      if (evicted !== undefined) {
-        const previousMin = minimumQuoteObservationMs.get(symbol)
-        const nextMin = Math.max(previousMin ?? 0, evicted.availableAtMs)
-        if (previousMin === undefined || nextMin !== previousMin) {
-          minimumQuoteObservationMs = new Map(minimumQuoteObservationMs).set(symbol, nextMin)
-        }
-      }
       return {
         ...state,
+        hftOfi: duplicateValues ? state.hftOfi : incorporateStreamingQuote(state.hftOfi, event.value, availableAtMs),
         quoteHistory: new Map(state.quoteHistory).set(symbol, history),
         minimumObservationMs: Math.max(state.minimumObservationMs, evicted?.availableAtMs ?? 0),
-        minimumQuoteObservationMs,
+        minimumQuoteObservationMs: advanceFloor(state.minimumQuoteObservationMs, symbol, evicted?.availableAtMs),
         quotes: new Map(state.quotes).set(symbol, entry),
       }
     }
@@ -531,13 +668,25 @@ const incorporateDecodedRecord = (
       const symbol = event.value.symbol
       const current = state.trades.get(symbol)
       if (current !== undefined && compareCurrentMarketRecord(event.value, current.value) <= 0) return state
-      const entry: ObservedMarketValue<IntradayTrade> = {
+      const previousHistory = state.tradeHistory.get(symbol)
+      const matchedDuplicate =
+        event.executionId === undefined
+          ? undefined
+          : findMatchingSameEventTrade(previousHistory, event.value, event.executionId)
+      const duplicateValues = matchedDuplicate !== undefined
+      if (
+        matchedDuplicate !== undefined &&
+        compareIntradayInstants(event.value.ingestedAt, matchedDuplicate.value.ingestedAt) > 0
+      ) {
+        return recordDuplicateCoordinate(state, record)
+      }
+      const entry: ObservedTrade = {
         value: event.value,
         availableAtMs,
         sequence,
         recordHash: sha256(record.value),
+        ...(event.executionId === undefined ? {} : { executionId: event.executionId }),
       }
-      const previousHistory = state.tradeHistory.get(symbol)
       const evicted =
         previousHistory !== undefined && previousHistory.length >= 512
           ? previousHistory[previousHistory.length - 512]
@@ -545,8 +694,10 @@ const incorporateDecodedRecord = (
       const history = appendBoundedHistory(previousHistory, entry, 512)
       return {
         ...state,
+        hftOfi: duplicateValues ? state.hftOfi : incorporateStreamingTrade(state.hftOfi, event.value, availableAtMs),
         tradeHistory: new Map(state.tradeHistory).set(symbol, history),
         minimumObservationMs: Math.max(state.minimumObservationMs, evicted?.availableAtMs ?? 0),
+        minimumTradeObservationMs: advanceFloor(state.minimumTradeObservationMs, symbol, evicted?.availableAtMs),
         trades: new Map(state.trades).set(symbol, entry),
       }
     }

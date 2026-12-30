@@ -375,21 +375,21 @@ class Study:
         for name in TRIALS:
             self.build(name, self.scoring.dates, self.scoring.symbols, self.scoring.bars, self.masks[position])
 
-    def replay(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
+    def replay(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict]:
         tape = OpeningReplay(self.scoring.dates, self.scoring.bars)
-        full = np.stack(
-            [
-                tape.run(
-                    self.paths[label, self.masks[0].tobytes()][0],
-                    FEES,
-                    rebalance_mask=self.paths[label, self.masks[0].tobytes()][1],
-                    annual_borrow=BORROW,
-                    long_only=None,
-                    defer_unquoted=True,
-                ).returns
-                for label in TRIALS
-            ]
-        )
+        replays = [
+            tape.run(
+                self.paths[label, self.masks[0].tobytes()][0],
+                FEES,
+                rebalance_mask=self.paths[label, self.masks[0].tobytes()][1],
+                annual_borrow=BORROW,
+                long_only=None,
+                defer_unquoted=True,
+            )
+            for label in TRIALS
+        ]
+        full = np.stack([p.returns for p in replays])
+        turnover = np.stack([p.turnover[FEES.index(0)] for p in replays])
         train_sr, test_sr = [], []
         for position, fold in enumerate(self.folds, 1):
             paths = [self.paths[label, self.masks[position].tobytes()] for label in TRIALS]
@@ -429,7 +429,7 @@ class Study:
             sessions=len(differences),
             gpu_seconds=start.elapsed_time(end) / 1000,
         )
-        return full, torch.stack(train_sr).cpu().numpy(), torch.stack(test_sr).cpu().numpy(), stats
+        return full, turnover, torch.stack(train_sr).cpu().numpy(), torch.stack(test_sr).cpu().numpy(), stats
 
     def checkpoint(self, path: Path) -> dict:
         trial = TRIALS[PRIMARY]

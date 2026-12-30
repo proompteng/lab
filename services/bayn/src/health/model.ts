@@ -1,6 +1,7 @@
 import type { Effect } from 'effect'
 
 import type { BrokerReadShape } from '../broker/alpaca/model'
+import type { ObservedBrokerState } from '../broker/alpaca/observed-snapshot'
 import type { BrokerReadError } from '../broker/alpaca/failures'
 import type { RuntimeConfig } from '../config/model'
 import type { CycleOperationsProjection } from '../cycle/observability'
@@ -29,6 +30,8 @@ export type CycleObservationBinding =
 export interface BrokerHealthObservation {
   readonly accountId: string
   readonly permissionError: string | null
+  readonly cashFeesPendingError?: string | null
+  readonly projection?: ObservedBrokerState
 }
 
 export interface HealthProbeResults {

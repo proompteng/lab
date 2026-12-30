@@ -98,6 +98,16 @@ describe('classifyAgentsImageMode', () => {
     })
   })
 
+  it.each(['nix/images/openresearch-cli.nix', 'nix/images/openresearch.json'])(
+    'exercises shared agent images when %s changes',
+    (path) => {
+      expect(classifyAgentsImageMode([path])).toMatchObject({
+        tier: 'local-smoke',
+        imageTargets: ['control-plane', 'controller', 'runner', 'agents-shell'],
+      })
+    },
+  )
+
   it('rebuilds the runner when its toolchain or acceptance command changes', () => {
     for (const path of [
       'nix/images/agentrun-tools.nix',
@@ -111,13 +121,17 @@ describe('classifyAgentsImageMode', () => {
     }
   })
 
-  it('rebuilds every image that embeds shared MCP bridge sources', () => {
+  it('rebuilds every image that embeds shared runner sources', () => {
     for (const path of [
+      'services/agents/src/agy-model.ts',
       'services/agents/src/colab-mcp/bridge.ts',
       'services/agents/src/colab-mcp/config.ts',
+      'services/agents/src/deployment-mcp/bridge.ts',
+      'services/agents/src/deployment-mcp/config.ts',
       'services/agents/src/linear-mcp/bridge-auth.ts',
       'services/agents/src/linear-mcp/config.ts',
       'services/agents/src/linear-mcp/contract.ts',
+      'services/agents/src/server/projected-mcp-bridge.ts',
     ]) {
       expect(classifyAgentsImageMode([path]).imageTargets).toEqual(['control-plane', 'controller', 'runner'])
     }

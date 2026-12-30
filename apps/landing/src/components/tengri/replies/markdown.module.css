@@ -52,7 +52,7 @@
   align-items: center;
   justify-content: center;
   color: #c3c3cc;
-  cursor: pointer;
+  cursor: default;
   border-radius: 7px;
 }
 .toolbar [aria-pressed='true'] {
@@ -81,7 +81,7 @@ li.task {
 }
 .task input {
   vertical-align: middle;
-  cursor: pointer;
+  cursor: default;
 }
 .wrap {
   white-space: pre-wrap;
@@ -116,7 +116,7 @@ li.task {
   color: #c9c9d0;
 }
 .fallback summary {
-  cursor: pointer;
+  cursor: default;
 }
 .retry {
   display: inline-block;
@@ -126,7 +126,7 @@ li.task {
 }
 .retry button {
   color: #a8ccff;
-  cursor: pointer;
+  cursor: default;
   text-decoration: underline;
   text-underline-offset: 3px;
 }
@@ -212,7 +212,7 @@ a.source.source {
   gap: 8px;
 }
 .media button {
-  cursor: pointer;
+  cursor: default;
   min-width: 36px;
   min-height: 36px;
   display: flex;

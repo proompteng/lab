@@ -47,6 +47,14 @@ pub(crate) async fn scope_authority(
             return Err(Status::invalid_argument("duplicate connection action"));
         }
         let definition = catalog.action(action)?;
+        if !catalog
+            .resource(&definition.resource_kind)?
+            .workspace_scoped
+        {
+            return Err(Status::permission_denied(
+                "resource is not available for Relay connections",
+            ));
+        }
         let matching: Vec<_> = resources
             .iter()
             .filter(|resource| resource.kind == definition.resource_kind)

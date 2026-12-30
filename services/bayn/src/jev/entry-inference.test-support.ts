@@ -3,7 +3,7 @@ import { equityMacroContext } from './v47-equity-policy'
 import {
   hasBoxChartProtocol,
   hasRiskSymmetryProtocol,
-  isJevProtocolV47,
+  hasCompositeEntryProtocol,
   usesTimedAlphaFilter,
 } from './protocol-features'
 import { nativeChartInference as retainedChartInference } from './retained-chart.test-support'
@@ -48,7 +48,7 @@ export const entryEvaluationRequestFixture = (
 ) => {
   const windowEndAt = new Date(Math.floor(Date.parse(observedAt) / 60_000) * 60_000).toISOString()
   const bars = [
-    ...(isJevProtocolV47(protocol)
+    ...(hasCompositeEntryProtocol(protocol)
       ? [{ minuteBeforeWindowEnd: 5, open: 100, high: 101, low: 99, close: 100, volume: 100 }]
       : []),
     { minuteBeforeWindowEnd: 4, open: 100, high: 103, low: 97, close: 101, volume: 100 },
@@ -85,11 +85,13 @@ export const entryEvaluationRequestFixture = (
           maximumEntryLimitSlippageBps: hasRiskSymmetryProtocol(protocol) ? allowances.limitSlippageBps : 0,
         },
         task: { decisionPurpose: 'ENTRY' },
-        ...(isJevProtocolV47(protocol) ? { macro: Result.getOrThrow(equityMacroContext([], observedAt)) } : {}),
+        ...(hasCompositeEntryProtocol(protocol)
+          ? { macro: Result.getOrThrow(equityMacroContext([], observedAt)) }
+          : {}),
         candidate: {
           symbol,
           bars1m: bars,
-          ...(isJevProtocolV47(protocol) ? { priceWindow: { expectedBarCount: bars.length } } : {}),
+          ...(hasCompositeEntryProtocol(protocol) ? { priceWindow: { expectedBarCount: bars.length } } : {}),
         },
         session: { completedBarWindowEndsAt: windowEndAt },
       },

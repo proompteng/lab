@@ -12,6 +12,7 @@ import type { IntradayBar, IntradayQuote, IntradayTrade } from '../intraday/mode
 import { nativePayloadCanonicalJson } from '../native-json'
 import { instrumentMarket, MarketKind } from '../../instruments'
 import { Sha256Schema, StrictNonEmptyStringSchema, SymbolSchema } from '../../schemas'
+import { parseUtcMillis } from '../../time'
 
 export enum RawMarketEventKind {
   Bar = 'bar',
@@ -22,7 +23,7 @@ export enum RawMarketEventKind {
 export type RawMarketEvent =
   | { readonly kind: RawMarketEventKind.Bar; readonly value: IntradayBar }
   | { readonly kind: RawMarketEventKind.Quote; readonly value: IntradayQuote }
-  | { readonly kind: RawMarketEventKind.Trade; readonly value: IntradayTrade }
+  | { readonly kind: RawMarketEventKind.Trade; readonly value: IntradayTrade; readonly executionId?: string }
   | { readonly kind: RawMarketEventKind.Ignored }
 
 export const kafkaProducerClockSkewAllowanceMs = 5_000
@@ -45,6 +46,7 @@ export const MarketSourceSchema = Schema.Struct({
     features: StrictNonEmptyStringSchema,
     technicalFeatures: Schema.optionalKey(StrictNonEmptyStringSchema),
     webullBars: Schema.optionalKey(StrictNonEmptyStringSchema),
+    taSignals: Schema.optionalKey(StrictNonEmptyStringSchema),
   }),
 })
 export type MarketSource = typeof MarketSourceSchema.Type
@@ -80,6 +82,7 @@ export const isLiveMarketRoster = Schema.is(
       for (const source of sources) {
         const market = marketSourceKind(source)
         if (source.symbols.some((symbol) => instrumentMarket(symbol) !== market)) return false
+        if (market === MarketKind.Crypto && source.topics.taSignals !== undefined) return false
         if (market === MarketKind.Equity) equities += source.symbols.length
       }
       return equities <= basicIexSymbolLimit
@@ -92,6 +95,15 @@ export type MarketSources = typeof MarketSourcesSchema.Type
 
 export const marketSourceForTopic = (universe: MarketSources, topic: string): MarketSource | undefined =>
   universe.find((source) => Object.values(source.topics).includes(topic))
+
+export const isBase64MarketTopic = (source: MarketSource, topic: string): boolean =>
+  source.topics.taSignals !== undefined && source.topics.taSignals === topic
+
+export const base64MarketTopics = (sources: MarketSources): ReadonlySet<string> =>
+  new Set(sources.flatMap((source) => (source.topics.taSignals === undefined ? [] : [source.topics.taSignals])))
+
+export const expectedKafkaRecordValue = (rawBytes: Buffer, source: MarketSource | undefined, topic: string): string =>
+  source !== undefined && isBase64MarketTopic(source, topic) ? rawBytes.toString('base64') : rawBytes.toString('utf8')
 
 const EnvelopeSchema = Schema.Struct({
   provider: Schema.Literal('alpaca'),
@@ -131,7 +143,12 @@ const QuotePayloadSchema = Schema.Struct({
   as: Schema.Finite,
   t: Schema.String,
 })
-const TradePayloadSchema = Schema.Struct({ p: Schema.Finite, s: Schema.Finite, t: Schema.String })
+const TradePayloadSchema = Schema.Struct({
+  i: Schema.optional(Schema.NullOr(Schema.Union([Schema.Finite, Schema.String]))),
+  p: Schema.Finite,
+  s: Schema.Finite,
+  t: Schema.String,
+})
 const decodeEnvelope = Schema.decodeUnknownResult(EnvelopeSchema)
 const decodeBarPayload = Schema.decodeUnknownResult(BarPayloadSchema)
 const decodeQuotePayload = Schema.decodeUnknownResult(QuotePayloadSchema)
@@ -141,6 +158,54 @@ const decodeCryptoPayloadIdentity = Schema.decodeUnknownResult(
 )
 const fail = (message: string, cause?: unknown) =>
   new MarketFeatureFailure({ reason: 'schema', message, ...(cause === undefined ? {} : { cause }) })
+
+const extractPayloadTradeIdSource = (rawJson: string): string | undefined => {
+  const tokenMap = new Map<object, string>()
+  const reviver = function (
+    this: unknown,
+    key: string,
+    value: unknown,
+    context?: { readonly source?: string },
+  ): unknown {
+    if (
+      key === 'i' &&
+      typeof value === 'number' &&
+      typeof context?.source === 'string' &&
+      typeof this === 'object' &&
+      this !== null
+    ) {
+      tokenMap.set(this, context.source)
+    }
+    return value
+  }
+  const parsed = JSON.parse(rawJson, reviver as (this: unknown, key: string, value: unknown) => unknown) as {
+    readonly payload?: unknown
+  } | null
+  if (typeof parsed !== 'object' || parsed === null || typeof parsed.payload !== 'object' || parsed.payload === null) {
+    return undefined
+  }
+  return tokenMap.get(parsed.payload)
+}
+
+const decodeTradeExecutionId = (
+  rawJson: string,
+  rawId: number | string | null | undefined,
+): Result.Result<string | undefined, MarketFeatureFailure> => {
+  if (rawId === undefined || rawId === null) return Result.succeed(undefined)
+  if (typeof rawId === 'string') {
+    return /^\d+$/.test(rawId)
+      ? Result.succeed(rawId)
+      : Result.fail(fail('trade execution id must be a non-negative integer string'))
+  }
+  if (!Number.isInteger(rawId) || rawId < 0) {
+    return Result.fail(fail('trade execution id must be a non-negative integer'))
+  }
+  if (Number.isSafeInteger(rawId)) return Result.succeed(String(rawId))
+  const sourceToken = extractPayloadTradeIdSource(rawJson)
+  return sourceToken !== undefined && /^\d+$/.test(sourceToken)
+    ? Result.succeed(sourceToken)
+    : Result.fail(fail('unsafe trade execution id must be a canonical integer token'))
+}
 
 export const canonicalRawTimestamp = (value: string): Result.Result<string, MarketFeatureFailure> => {
   const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/.exec(value)
@@ -189,10 +254,12 @@ export const decodeRawMarketRecord = (
     const eventAt = yield* canonicalRawTimestamp(envelope.eventTs)
     const ingestedAt =
       envelope.ingestTs === envelope.eventTs ? eventAt : yield* canonicalRawTimestamp(envelope.ingestTs)
+    const ingestedAtMs = parseUtcMillis(ingestedAt)
     if (
       record.timestampMs !== undefined &&
       (!Number.isSafeInteger(record.timestampMs) ||
-        Math.abs(record.timestampMs - Date.parse(ingestedAt)) > kafkaProducerClockSkewAllowanceMs)
+        ingestedAtMs === undefined ||
+        Math.abs(record.timestampMs - ingestedAtMs) > kafkaProducerClockSkewAllowanceMs)
     )
       return yield* Result.fail(fail('Kafka timestamp violates the producer clock contract'))
     if (crypto) {
@@ -275,7 +342,10 @@ export const decodeRawMarketRecord = (
         )
         if (payload.t !== envelope.eventTs && (yield* canonicalRawTimestamp(payload.t)) !== eventAt)
           return yield* Result.fail(fail('quote payload timestamp differs from envelope'))
-        if (envelope.marketSession !== (crypto ? 'continuous' : intradayEquityClockSession(eventAt)))
+        if (
+          envelope.source === 'rest' ||
+          envelope.marketSession !== (crypto ? 'continuous' : intradayEquityClockSession(eventAt))
+        )
           return { kind: RawMarketEventKind.Ignored }
         const decoded = yield* decodeGeneratedIntradayQuoteRows([
           { ...identity, bid_price: payload.bp, bid_size: payload.bs, ask_price: payload.ap, ask_size: payload.as },
@@ -293,17 +363,21 @@ export const decodeRawMarketRecord = (
         )
         if (payload.t !== envelope.eventTs && (yield* canonicalRawTimestamp(payload.t)) !== eventAt)
           return yield* Result.fail(fail('trade payload timestamp differs from envelope'))
-        if (envelope.marketSession !== (crypto ? 'continuous' : intradayEquityClockSession(eventAt)))
+        if (
+          envelope.source === 'rest' ||
+          envelope.marketSession !== (crypto ? 'continuous' : intradayEquityClockSession(eventAt))
+        )
           return { kind: RawMarketEventKind.Ignored }
         const decoded = yield* decodeGeneratedIntradayTradeRows([
           { ...identity, price: payload.p, size: payload.s },
         ]).pipe(Result.mapError((cause) => fail('invalid raw trade row', cause)))
         const row = decoded[0]
         if (row === undefined) return yield* Result.fail(fail('decoded trade is missing'))
+        const executionId = yield* decodeTradeExecutionId(record.value, payload.i)
         const value = yield* normalizeTrade(row).pipe(
           Result.mapError((cause) => fail('invalid normalized trade', cause)),
         )
-        return { kind: RawMarketEventKind.Trade, value }
+        return { kind: RawMarketEventKind.Trade, value, ...(executionId === undefined ? {} : { executionId }) }
       }
     }
   })

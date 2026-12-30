@@ -47,6 +47,7 @@ export const TrailingBaselineQuerySchema = Schema.Struct({
       ),
     ),
   ),
+  includePrev2Close: Schema.optionalKey(Schema.Literal(true)),
   sourceContract: Schema.Struct({
     provider: Schema.Literal('alpaca'),
     feed: Schema.Literal('iex'),
@@ -136,8 +137,9 @@ export const reproduceTrailingBaselineAcquisition = (raw: unknown) =>
         return true
       })
     }
+    const strictPureEtf = query.checkpointMinutesFromOpen !== undefined && query.includePrev2Close !== true
     if (
-      (query.checkpointMinutesFromOpen === undefined) !== (inputs.historySessions === undefined) ||
+      strictPureEtf !== (inputs.historySessions !== undefined) ||
       (inputs.historySessions !== undefined && inputs.adjustedDailyFallback !== null)
     )
       return yield* invalid('Baseline source must use its matching history calendar and price lane')

@@ -20,6 +20,7 @@ import type { AutonomousCycle } from '../cycle/model'
 import { intradayLimits } from '../strategy/deterministic-intraday-core/model'
 import { openingStocks } from '../strategy/deterministic-intraday-core/sleeves/opening-hour-momentum'
 import { catchupGroups } from '../strategy/deterministic-intraday-core/sleeves/cross-asset-catchup'
+import { v52CandidateSymbols } from './v47-equity-policy'
 
 // The snapshot universe is larger than the single acknowledged IEX subscription.
 const v48Candidates = Object.freeze(
@@ -66,6 +67,10 @@ export const currentEquityMarketProfile = Object.freeze({
   universe: currentEquityUniverse.symbols,
   candidateSymbols: sp100EntrySymbols,
 })
+export const v52EquityMarketProfile = Object.freeze({
+  ...currentEquityMarketProfile,
+  candidateSymbols: v52CandidateSymbols,
+})
 export const equityMarketProfile = retainedEquityMarketProfile
 export const cryptoMarketProfile = Object.freeze({
   market: MarketKind.Crypto,
@@ -89,6 +94,7 @@ export const jevMarketProfiles = Object.freeze([retainedEquityMarketProfile, cry
 export type JevMarketProfile =
   | typeof retainedEquityMarketProfile
   | typeof currentEquityMarketProfile
+  | typeof v52EquityMarketProfile
   | typeof cryptoMarketProfile
 export const jevUniverse = Object.freeze(jevMarketProfiles.flatMap((profile) => profile.universe).sort())
 export const jevCandidateSymbols = Object.freeze(
@@ -106,6 +112,15 @@ export const EquityOnlyJevMarketProfilesSchema = Schema.declare<readonly JevMark
   (input): input is readonly JevMarketProfile[] => {
     const hash = canonicalHashV1Result(input)
     return Result.isSuccess(hash) && hash.success === equityProfilesHash
+  },
+)
+
+export const v52EquityOnlyJevMarketProfiles = Object.freeze([v52EquityMarketProfile])
+const v52EquityProfilesHash = Result.getOrThrow(canonicalHashV1Result(v52EquityOnlyJevMarketProfiles))
+export const V52EquityOnlyJevMarketProfilesSchema = Schema.declare<readonly JevMarketProfile[]>(
+  (input): input is readonly JevMarketProfile[] => {
+    const hash = canonicalHashV1Result(input)
+    return Result.isSuccess(hash) && hash.success === v52EquityProfilesHash
   },
 )
 

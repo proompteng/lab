@@ -302,4 +302,53 @@ describe('writer-owned prepared finalization', () => {
     expect(check.commands).toEqual([])
     expect(check.durable()).toEqual([])
   })
+
+  test('does not issue spurious ROLLBACK when BEGIN fails with a database error', async () => {
+    const check = fixture({
+      query: (command) =>
+        command === 'BEGIN'
+          ? Effect.fail(new Error('begin transport failed'))
+          : command === 'ROLLBACK'
+            ? Effect.fail(new Error('spurious rollback error'))
+            : Effect.void,
+    })
+    const result = await Effect.runPromiseExit(
+      Effect.flatMap(WriterFence, (fence) => fence.transaction(check.write('prepared'))).pipe(
+        Effect.provide(check.layer),
+      ),
+    )
+    expect(Exit.isFailure(result)).toBe(true)
+    expect(check.commands).toEqual(['BEGIN'])
+    expect(check.commands).not.toContain('ROLLBACK')
+    expect(check.released()).toBe(1)
+    if (Exit.isFailure(result)) {
+      const errors = result.cause.reasons.filter(Cause.isFailReason).map((reason) => reason.error)
+      expect(errors).toHaveLength(1)
+      expect(errors[0]).toMatchObject({ _tag: 'WriterFenceError', operation: 'transaction', failure: 'unavailable' })
+      expect(Cause.pretty(result.cause)).toContain('begin transport failed')
+      expect(Cause.pretty(result.cause)).not.toContain('spurious rollback error')
+    }
+  })
+
+  test('rejects a foreign outer sql.transactionService fail-closed without reserving a second connection', async () => {
+    const check = fixture()
+    const foreignConnection = {
+      executeValues: () => Effect.die(new Error('foreign connection must not acquire writer lease')),
+      executeUnprepared: () => Effect.die(new Error('foreign connection must not execute SQL')),
+    } as unknown as Connection
+    const result = await Effect.runPromiseExit(
+      Effect.flatMap(WriterFence, (fence) =>
+        fence
+          .transaction(check.write('nested'))
+          .pipe(Effect.provideService(check.client.transactionService, [foreignConnection, 0])),
+      ).pipe(Effect.provide(check.layer)),
+    )
+    expect(Exit.isFailure(result)).toBe(true)
+    expect(check.commands).toEqual([])
+    expect(check.leases).toEqual([])
+    expect(check.released()).toBe(0)
+    if (Exit.isFailure(result)) {
+      expect(Cause.pretty(result.cause)).toContain('Foreign ambient SQL transaction')
+    }
+  })
 })

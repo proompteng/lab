@@ -16,6 +16,7 @@ import { emptyStreamingProjection, incorporateMarketRecord } from '../market-dat
 import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import type { MarketSource } from '../market-data/streaming/raw-events'
+import { compareCodePoint } from '../compare'
 
 export const cryptoMarketFixture = (
   candidate: 'BTC/USD' | 'ETH/USD' | 'SOL/USD' = 'BTC/USD',
@@ -132,7 +133,7 @@ export const cryptoMarketFixture = (
     positions.push({ topic: source.topics.bars, partition, offset: String(fixture.records.length + 2) })
     positions.push({ topic: source.topics.features, partition: featurePartition, offset: '1' })
   }
-  positions.sort((left, right) => left.topic.localeCompare(right.topic) || left.partition - right.partition)
+  positions.sort((left, right) => compareCodePoint(left.topic, right.topic) || left.partition - right.partition)
   const cut = {
     projection,
     positions,

@@ -744,6 +744,8 @@ spec:
       value: ./out
     - name: imageRepo
       value: registry.ide-newton.ts.net/lab/arc-runner
+    - name: runnerImageRepo
+      value: ghcr.io/actions/actions-runner
   requestedFreight:
     - origin:
         kind: Warehouse
@@ -781,27 +783,27 @@ spec:
               - key: spec.sources.1.helm.valuesObject.template.spec.initContainers.0.image
                 value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
               - key: spec.sources.1.helm.valuesObject.template.spec.containers.0.image
-                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+                value: "${{ vars.runnerImageRepo }}@${{ imageFrom(vars.runnerImageRepo).Digest }}"
               - key: spec.sources.2.helm.valuesObject.template.spec.initContainers.0.image
                 value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
               - key: spec.sources.2.helm.valuesObject.template.spec.containers.0.image
-                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+                value: "${{ vars.runnerImageRepo }}@${{ imageFrom(vars.runnerImageRepo).Digest }}"
               - key: spec.sources.3.helm.valuesObject.template.spec.initContainers.0.image
                 value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
               - key: spec.sources.3.helm.valuesObject.template.spec.containers.0.image
-                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+                value: "${{ vars.runnerImageRepo }}@${{ imageFrom(vars.runnerImageRepo).Digest }}"
               - key: spec.sources.4.helm.valuesObject.template.spec.initContainers.0.image
                 value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
               - key: spec.sources.4.helm.valuesObject.template.spec.containers.0.image
-                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+                value: "${{ vars.runnerImageRepo }}@${{ imageFrom(vars.runnerImageRepo).Digest }}"
               - key: spec.sources.5.helm.valuesObject.template.spec.initContainers.0.image
                 value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
               - key: spec.sources.5.helm.valuesObject.template.spec.containers.0.image
-                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+                value: "${{ vars.runnerImageRepo }}@${{ imageFrom(vars.runnerImageRepo).Digest }}"
               - key: spec.sources.6.helm.valuesObject.template.spec.initContainers.0.image
                 value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
               - key: spec.sources.6.helm.valuesObject.template.spec.containers.0.image
-                value: "${{ vars.imageRepo }}@${{ imageFrom(vars.imageRepo).Digest }}"
+                value: "${{ vars.runnerImageRepo }}@${{ imageFrom(vars.runnerImageRepo).Digest }}"
         - uses: git-commit
           as: commit
           config:
@@ -1627,6 +1629,11 @@ spec:
                 sources:
                   - repoURL: https://github.com/proompteng/lab.git
                     desiredRevision: ${{ outputs.commit.commit }}
+              - name: openresearch
+                namespace: argocd
+                sources:
+                  - repoURL: https://github.com/proompteng/lab.git
+                    desiredRevision: ${{ outputs.commit.commit }}
   verification:
     analysisTemplates:
     - name: kargo-http-smoke
@@ -1974,6 +1981,7 @@ spec:
         - uses: git-clone
           config:
             repoURL: ${{ vars.gitRepo }}
+            blobless: true
             author:
               name: Kargo
               email: kargo@proompteng.ai
@@ -2534,6 +2542,97 @@ spec:
       value: deployment/ofz-api
     - name: image
       value: registry.ide-newton.ts.net/lab/ofz@${{ imageFrom('registry.ide-newton.ts.net/lab/ofz').Digest }}
+---
+apiVersion: kargo.akuity.io/v1alpha1
+kind: Stage
+metadata:
+  name: aranzal
+  namespace: aranzal-release
+  labels:
+    delivery.proompteng.ai/managed-by: kargo
+spec:
+  vars:
+    - name: gitRepo
+      value: git@github.com:proompteng/lab.git
+    - name: targetBranch
+      value: kargo/aranzal
+    - name: srcPath
+      value: ./src
+    - name: outPath
+      value: ./out
+    - name: imageRepo
+      value: registry.ide-newton.ts.net/lab/aranzal
+  requestedFreight:
+    - origin:
+        kind: Warehouse
+        name: aranzal
+      sources:
+        direct: true
+        autoPromotionOptions:
+          selectionPolicy: NewestFreight
+  promotionTemplate:
+    spec:
+      steps:
+        - uses: git-clone
+          config:
+            repoURL: ${{ vars.gitRepo }}
+            author:
+              name: Kargo
+              email: kargo@proompteng.ai
+            checkout:
+              - commit: ${{ imageFrom(vars.imageRepo).Annotations['org.opencontainers.image.revision'] }}
+                path: ${{ vars.srcPath }}
+              - branch: ${{ vars.targetBranch }}
+                create: true
+                path: ${{ vars.outPath }}
+        - uses: git-clear
+          config:
+            path: ${{ vars.outPath }}
+        - uses: copy
+          config:
+            inPath: ${{ vars.srcPath }}
+            outPath: ${{ vars.outPath }}
+        - uses: kustomize-set-image
+          config:
+            path: ./out/argocd/applications/aranzal
+            images:
+              - image: aranzal-main
+                newName: ${{ vars.imageRepo }}
+                digest: ${{ imageFrom(vars.imageRepo).Digest }}
+        - uses: git-commit
+          as: commit
+          config:
+            path: ${{ vars.outPath }}
+            message: |
+              kargo(aranzal): promote ${{ ctx.targetFreight.name }}
+
+              Source commit: ${{ imageFrom(vars.imageRepo).Annotations['org.opencontainers.image.revision'] }}
+        - uses: git-push
+          as: push
+          config:
+            path: ${{ vars.outPath }}
+            targetBranch: ${{ vars.targetBranch }}
+        - uses: argocd-update
+          as: deploy
+          retry:
+            timeout: 20m0s
+            errorThreshold: 3
+          config:
+            apps:
+              - name: aranzal
+                namespace: argocd
+                sources:
+                  - repoURL: https://github.com/proompteng/lab.git
+                    desiredRevision: ${{ outputs.commit.commit }}
+  verification:
+    analysisTemplates:
+    - name: kargo-http-smoke
+      kind: ClusterAnalysisTemplate
+    args:
+    - name: url
+      value: http://aranzal.aranzal.svc.cluster.local:8080/readyz
+    - name: pattern
+      value: '"ready"[[:space:]]*:[[:space:]]*true([[:space:]]*[,}])'
 ---
 apiVersion: kargo.akuity.io/v1alpha1
 kind: Stage

@@ -4,11 +4,13 @@ import { agentMessage, codexEvent, codexHistory, codexParams, completedTurn, run
 import {
   appendCodexEvent,
   codexEventAppPreview,
+  codexEventSubagent,
   codexEventStartsApp,
   codexEventOpensApp,
   appendCodexEventAfterRestore,
   codexAccountRefreshIsCurrent,
   codexThreadTurnState,
+  threadContextUsage,
   codexEventClientTurnIds,
   codexApprovalDecisions,
   codexEventDisplayText,
@@ -22,6 +24,7 @@ import {
   codexReconciledActiveTurnId,
   codexResumeCommitIsCurrent,
   codexTranscriptFromThread,
+  codexEventImageGeneration,
   parseCodexEvent,
   reconcileCodexEventsWithRestoredHistory,
   reconcileSubmittedPrompts,
@@ -90,6 +93,60 @@ test('only a completed same-thread preview command asks the desktop to reread th
   expect(codexEventOpensApp({ ...event, itemId: 'other' })).toBe(false)
   expect(codexEventOpensApp({ ...event, threadId: 'other' })).toBe(false)
   expect(codexEventOpensApp({ ...event, method: 'item/started' })).toBe(false)
+})
+
+test('keeps one subagent operation across kind changes, completion and reconnects', () => {
+  const item = {
+    id: event.itemId,
+    type: 'collabAgentToolCall',
+    tool: 'wait',
+    status: 'inProgress',
+    receiverThreadIds: ['other', 'reviewer'],
+  }
+  const started = makeEvent({ sequence: 1, kind: 'tool-call', method: 'item/started', rawJson: codexParams({ item }) })
+  const finished = {
+    ...item,
+    status: 'completed',
+    agentsStates: {
+      reviewer: { status: 'completed', message: 'All checks passed' },
+      other: { status: 'errored', message: 'Failed to start' },
+    },
+  }
+  const completed = makeEvent({
+    sequence: 2,
+    kind: 'tool-output',
+    method: 'item/completed',
+    rawJson: codexParams({ item: finished }),
+  })
+  const current = appendCodexEvent([started], completed)
+  expect(current).toHaveLength(1)
+  expect(appendCodexEvent(current, { ...started, sequence: 3 })).toBe(current)
+  expect(appendCodexEvent(current, { ...started, turnId: 'other', sequence: 4 })).toHaveLength(2)
+  const view = codexEventSubagent(current[0]!)
+  expect(view?.agents).toEqual([
+    { id: 'other', path: '', status: 'errored', message: 'Failed to start' },
+    { id: 'reviewer', path: '', status: 'completed', message: 'All checks passed' },
+  ])
+  expect(view).toEqual(codexTranscriptFromThread(codexHistory([{ items: [finished] }]))[0]?.subagent)
+  expect(codexEventSubagent({ ...completed, kind: 'user-message' })).toBeUndefined()
+  expect(codexEventSubagent({ ...completed, rawJson: '{}', text: 'Sub-agent: started: /root/other' })).toBeUndefined()
+})
+
+test('live and restored image cards address the same generated item', () => {
+  const path = '/home/nanoagent/.codex/generated_images/thread-cat/exec-cat.png'
+  const item = { type: 'imageGeneration', id: 'exec-cat', status: 'completed', savedPath: path }
+  const live = makeEvent({
+    turnId: 'turn-cat',
+    itemId: item.id,
+    kind: 'tool-output',
+    method: 'item/completed',
+    rawJson: codexParams({ item }),
+  })
+  const selected = { status: 'completed' as const, path, imageItem: { turnId: 'turn-cat', itemId: 'exec-cat' } }
+  expect(codexEventImageGeneration(live)).toEqual(selected)
+  expect(codexTranscriptFromThread(codexHistory([{ id: 'turn-cat', items: [item] }]))[0]?.imageGeneration).toEqual(
+    selected,
+  )
 })
 
 test('replaces native image progress with completion or failure without regressing on replay', () => {
@@ -549,6 +606,35 @@ describe('Codex event replay', () => {
     expect(combined?.text).toEndWith('… output truncated …')
   })
 
+  test('reports only the latest context for the selected thread, never lifetime tokens or an invented limit', () => {
+    const usage = (sequence: number, used: number, capacity: number | null) =>
+      makeEvent({
+        kind: 'usage',
+        method: 'thread/tokenUsage/updated',
+        itemId: '',
+        sequence,
+        threadId: 'one',
+        rawJson: codexParams({
+          threadId: 'one',
+          tokenUsage: { last: { totalTokens: used }, total: { totalTokens: 970000 }, modelContextWindow: capacity },
+        }),
+      })
+    const events = [usage(1, 47000, 258000), usage(3, 6000, 258000), usage(2, 49000, 258000)].reduce<
+      TengriCodexEvent[]
+    >((events, next) => appendCodexEvent(events, next), [])
+    expect(threadContextUsage(events, 'one')).toEqual({ used: 6000, capacity: 258000 })
+    expect(threadContextUsage(events, 'other')).toBeNull()
+    expect(threadContextUsage(events, '')).toBeNull()
+    for (const event of [
+      usage(1, 1, null),
+      usage(1, 1, 0),
+      usage(1, -1, 42000),
+      { ...usage(1, 47000, 258000), rawJson: '{}' },
+    ]) {
+      expect(threadContextUsage([event], 'one')).toBeNull()
+    }
+  })
+
   test('never stores or coalesces raw reasoning content deltas', () => {
     const raw = makeEvent({
       kind: 'reasoning-summary',
@@ -572,6 +658,23 @@ describe('Codex event replay', () => {
     expect(codexEventShouldRender(approval, approval.threadId, restoredItemIds)).toBe(true)
     expect(codexEventShouldRender(event, event.threadId, restoredItemIds)).toBe(false)
     expect(codexEventShouldRender(approval, 'thread-2', restoredItemIds)).toBe(false)
+  })
+
+  test('keeps late tool activity out of a new draft while allowing runtime notices', () => {
+    for (const kind of ['tool-call', 'tool-output', 'file-diff'] as const) {
+      const activity = makeEvent({ kind })
+      expect(codexEventMatchesThread(activity, event.threadId)).toBe(true)
+      expect(codexEventMatchesThread(activity, 'other')).toBe(false)
+      expect(codexEventMatchesThread(activity, '')).toBe(false)
+      expect(codexEventMatchesThread({ ...activity, threadId: '', turnId: '' }, '')).toBe(false)
+    }
+    const start = makeEvent({ threadId: '', kind: 'thread-state', method: 'turn/started' })
+    expect(codexEventMatchesThread(start, '')).toBe(false)
+    const notice = makeEvent({ threadId: '', turnId: '', itemId: '', method: 'error', kind: 'error' })
+    expect(codexEventShouldRender(notice, '', new Set(), 0)).toBe(true)
+    for (const kind of ['thread-state', 'unknown'] as const) {
+      expect(codexEventShouldRender(makeEvent({ kind }), event.threadId, new Set(), 0)).toBe(false)
+    }
   })
 
   test('keeps usage and developer deprecation notices out of the conversation during streaming and replay', () => {
@@ -1213,9 +1316,27 @@ describe('Codex thread restoration', () => {
       {
         id: 'collab-1',
         kind: 'tool-output',
+        subagent: {
+          action: 'spawnAgent',
+          status: 'completed',
+          model: '',
+          prompt: 'Review this change',
+          agents: [{ id: 'thread-child', path: '', status: '', message: '' }],
+        },
         text: 'Agent collaboration: spawnAgent: completed\nPrompt: Review this change\nAgents: thread-child',
       },
-      { id: 'subagent-1', kind: 'tool-call', text: 'Sub-agent: started: /root/reviewer' },
+      {
+        id: 'subagent-1',
+        kind: 'tool-call',
+        text: 'Sub-agent: started: /root/reviewer',
+        subagent: {
+          action: '',
+          status: 'started',
+          prompt: '',
+          model: '',
+          agents: [{ id: 'thread-child', path: '/root/reviewer', status: 'started', message: '' }],
+        },
+      },
     ])
   })
 

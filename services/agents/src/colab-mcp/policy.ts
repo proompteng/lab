@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 
-import type { McpRunIdentity } from '../server/mcp-run-identity'
+import type { ColabIdentity } from './identity'
 import { recordColabQueueDepth } from '../server/metrics'
 import { asRecord } from '../server/primitives'
 import { COLAB_DISCOVERY_TIMEOUT_MS, COLAB_QUOTA_WAIT_TIMEOUT_MS, COLAB_RATE_WINDOW_MS } from './config'
@@ -236,8 +236,11 @@ export const ownerPrefix = (caller: string): string => {
   return `run-${digest}-`
 }
 
-export const colabCaller = (identity: McpRunIdentity) => {
-  const parts = [identity.namespace.trim(), identity.agentRun.trim(), identity.agentRunUid.trim()]
+export const colabCaller = (identity: ColabIdentity) => {
+  const parts =
+    'podUid' in identity
+      ? [identity.namespace, 'pod', identity.podName.trim(), identity.podUid.trim()]
+      : [identity.namespace.trim(), identity.agentRun.trim(), identity.agentRunUid.trim()]
   return parts.every(Boolean) ? parts.join('/') : ''
 }
 

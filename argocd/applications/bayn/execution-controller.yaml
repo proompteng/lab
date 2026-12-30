@@ -92,7 +92,7 @@ spec:
             - name: BAYN_STRATEGY_BEHAVIOR_HASH
               value: "76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67"
             - name: BAYN_STRATEGY_PARAMETER_HASH
-              value: "d5b2f4be0b8fe985395b3921412d8550fc0ded9f799dae58a58e03909a69ce3c"
+              value: "50138e53385cebdbadb8c0f20bac8f2611ef1255a6275f42500f15eacd204825"
             - name: BAYN_BROKER_ACCESS
               value: read-only
             - name: BAYN_CAPITAL_AUTHORITY
@@ -132,6 +132,18 @@ spec:
               value: "30000"
             - name: BAYN_OPERATION_TIMEOUT_MS
               value: "30000"
+            - name: BAYN_FEATURE_FLAGS_ENABLED
+              value: "true"
+            - name: BAYN_FEATURE_FLAGS_URL
+              value: http://feature-flags.feature-flags.svc.cluster.local:8013
+            - name: BAYN_FEATURE_FLAGS_TIMEOUT_MS
+              value: "500"
+            - name: BAYN_FEATURE_FLAGS_NAMESPACE
+              value: default
+            - name: BAYN_FEATURE_FLAGS_ENTITY_ID
+              value: bayn-execution-controller
+            - name: BAYN_FEATURE_FLAGS_CACHE_TTL_MS
+              value: "15000"
             - name: BAYN_CLICKHOUSE_URL
               value: http://torghut-clickhouse.torghut.svc.cluster.local:8123
             - name: BAYN_CLICKHOUSE_USERNAME
@@ -191,6 +203,8 @@ spec:
               value: torghut.technical-features.v1
             - name: BAYN_KAFKA_WEBULL_BARS_TOPIC
               value: dorvud.webull.raw.v1
+            - name: BAYN_KAFKA_TA_SIGNALS_TOPIC
+              value: torghut.ta.signals.v1
             - name: BAYN_KAFKA_TIMESTAMP_POLICY
               value: dorvud.producer-clock.v1
             - name: BAYN_KAFKA_BOOTSTRAP_TIMEOUT_MS

@@ -95,8 +95,25 @@ def validate(targets):
         "tengri_supervisor": 24,
     }
     require(
-        roles.keys() == limits.keys(),
+        roles.keys() == set(limits.keys()) | {"greg"},
         "ofz: every control database caller needs its own role",
+    )
+    operator_role = roles["greg"]
+    require(
+        operator_role["login"] is True
+        and operator_role.get("disablePassword") is True
+        and "passwordSecret" not in operator_role
+        and all(
+            operator_role[key] is False
+            for key in [
+                "superuser",
+                "createdb",
+                "createrole",
+                "replication",
+                "bypassrls",
+            ]
+        ),
+        "ofz: interactive OIDC operator role exceeds least-privilege bounds",
     )
     for item in targets["ofz"]:
         if item and item["kind"] == "SealedSecret":
@@ -252,6 +269,47 @@ def validate(targets):
                         secret.get("items") == [{"key": "ca.crt", "path": "ca.crt"}],
                         "ofz: database callers must not mount the CA signing key",
                     )
+    ofz_api_pod = resource(targets, "ofz", "Deployment", "ofz-api")["spec"]["template"][
+        "spec"
+    ]
+    ofz_api_app = container(targets, "ofz", "Deployment", "ofz-api")
+    ofz_api_env = values(ofz_api_app)
+    result_key_env = ofz_api_env.get("OFZ_EXECUTION_RESULT_KEY_FILE")
+    result_key_volumes = [
+        volume
+        for volume in ofz_api_pod.get("volumes", [])
+        if volume.get("secret", {}).get("secretName") == "ofz-execution-result-key"
+    ]
+    result_key_sealed = [
+        item
+        for item in targets["ofz"]
+        if item
+        and item["kind"] == "SealedSecret"
+        and item["metadata"]["name"] == "ofz-execution-result-key"
+    ]
+    if result_key_env is not None or result_key_volumes or result_key_sealed:
+        require(
+            len(result_key_volumes) == 1 and len(result_key_sealed) == 1,
+            "ofz: OFZ_EXECUTION_RESULT_KEY_FILE requires both the ofz-execution-result-key Secret volume and wave -9 SealedSecret",
+        )
+        volume = result_key_volumes[0]
+        secret = volume["secret"]
+        require(
+            secret.get("defaultMode") == 0o440
+            and secret.get("items") == [{"key": "result_key", "path": "result_key"}],
+            "ofz: protected result key must mount only result_key with mode 0440",
+        )
+        mounts = [
+            mount
+            for mount in ofz_api_app.get("volumeMounts", [])
+            if mount["name"] == volume["name"]
+        ]
+        require(
+            len(mounts) == 1
+            and mounts[0].get("readOnly") is True
+            and result_key_env == f"{mounts[0]['mountPath'].rstrip('/')}/result_key",
+            "ofz: OFZ_EXECUTION_RESULT_KEY_FILE must point to the read-only mounted result_key file",
+        )
     ca_store = resource(targets, "ofz", "ClusterSecretStore", "ofz-database-ca")["spec"]
     require(
         ca_store["conditions"] == [{"namespaces": ["tengri"]}]
@@ -573,13 +631,14 @@ def validate(targets):
         "webauthnAuthenticate.js": "resources/js/webauthnAuthenticate.js",
         "webauthn-authenticate.ftl": "webauthn-authenticate.ftl",
         "template.ftl": "template.ftl",
-        "tengri.css": "resources/css/tengri.css",
+        "desktop.css": "resources/css/desktop.css",
         "messages_en.properties": "messages/messages_en.properties",
-        "fruit-pear.svg": "resources/img/fruit-pear.svg",
-        "wallpaper.webp": "resources/img/wallpaper.webp",
+        "cherries.svg": "resources/img/cherries.svg",
+        "circle-user-round.svg": "resources/img/circle-user-round.svg",
+        "desktop.webp": "resources/img/desktop.webp",
         "GeistSans.woff2": "resources/fonts/GeistSans.woff2",
         "OFL.txt": "resources/fonts/OFL.txt",
-        "pictogrammers-LICENSE.txt": "resources/img/pictogrammers-LICENSE.txt",
+        "lucide-LICENSE.txt": "resources/img/lucide-LICENSE.txt",
     }
     require(
         theme["items"]
@@ -587,8 +646,13 @@ def validate(targets):
         "keycloak: branded assets must use the paths imported by the login templates",
     )
     theme_root = Path("argocd/applications/keycloak/tengri/theme/login")
+    require(
+        (theme_root / "resources/img/desktop.webp").read_bytes()
+        == Path("apps/landing/public/tengri/wallpaper.webp").read_bytes(),
+        "keycloak: passkey screens must use the Tengri desktop wallpaper",
+    )
     theme_config = resource(targets, "keycloak", "ConfigMap", theme["name"])
-    binary_assets = {"wallpaper.webp", "GeistSans.woff2"}
+    binary_assets = {"desktop.webp", "GeistSans.woff2"}
     require(
         theme_config["data"]
         == {
@@ -648,7 +712,7 @@ def validate(targets):
         == {"method": "any", "number": 1, "dataDurability": "required"},
         "keycloak: synchronous durability required",
     )
-    checkpoint = resource(targets, "keycloak", "Backup", "keycloak-server-26-8-2")
+    checkpoint = resource(targets, "keycloak", "Backup", "keycloak-server-26-8-4")
     require(
         checkpoint["metadata"]["annotations"]
         == {
@@ -984,7 +1048,7 @@ def main():
         lambda data: resource(data, "keycloak", "Cluster", "keycloak-db")["spec"][
             "affinity"
         ].update(tolerations=[]),
-        lambda data: resource(data, "keycloak", "Backup", "keycloak-server-26-8-2")[
+        lambda data: resource(data, "keycloak", "Backup", "keycloak-server-26-8-4")[
             "metadata"
         ]["annotations"].update({"argocd.argoproj.io/sync-wave": "0"}),
         lambda data: resource(
@@ -1079,6 +1143,24 @@ def main():
                 if {"protocol": "TCP", "port": 8443} in rule.get("ports", [])
             )["to"][0]["podSelector"]["matchLabels"].update(
                 {"app.kubernetes.io/name": "wrong-identity-provider"}
+            ),
+            lambda data: container(data, "ofz", "Deployment", "ofz-api")["env"].append(
+                {
+                    "name": "OFZ_EXECUTION_RESULT_KEY_FILE",
+                    "value": "/var/run/ofz/result-key/result_key",
+                }
+            ),
+            lambda data: resource(data, "ofz", "Deployment", "ofz-api")["spec"][
+                "template"
+            ]["spec"]["volumes"].append(
+                {
+                    "name": "result-key",
+                    "secret": {
+                        "secretName": "ofz-execution-result-key",
+                        "defaultMode": 0o440,
+                        "items": [{"key": "result_key", "path": "result_key"}],
+                    },
+                }
             ),
         ]
     )

@@ -1,6 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
 
-import { jevModel, retainedJevModel } from './jev/contract'
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result, stableU128, stableU64 } from './hash'
@@ -25,6 +24,7 @@ import {
   type DecodedInferenceCostRequest,
   type InferenceCostEvidence,
 } from './inference-costs'
+import { JevRequestSchema } from './jev/contract'
 import type { LedgerAccountRecord, LedgerTransferRecord } from './ledger-plan/model'
 import { transferMetadataMatches } from './ledger-plan/verification'
 import {
@@ -44,6 +44,28 @@ export const inferenceExpenseCoverageFrom = '2026-10-05'
 export const inferenceExpenseRateCard = {
   schemaVersion: 'bayn.inference-rate-card.v1',
   rates: [
+    {
+      provider: 'typesafe',
+      model: 'jev-1.16.0',
+      currency: 'USD',
+      source:
+        'TypeSafe Jev 1.16 introductory rate through December 31 UTC, https://docs.typesafe.ai/models, verified 2026-12-19.',
+      effectiveFrom: '2026-12-16T00:00:00.000Z',
+      effectiveUntil: '2027-01-01T00:00:00.000Z',
+      inputMicrosPerMillionTokens: '21000',
+      outputMicrosPerMillionTokens: '0',
+    },
+    {
+      provider: 'typesafe',
+      model: 'jev-1.16.0',
+      currency: 'USD',
+      source:
+        'TypeSafe Jev 1.16 standard rate from January 1 UTC, https://docs.typesafe.ai/models, verified 2026-12-19.',
+      effectiveFrom: '2027-01-01T00:00:00.000Z',
+      effectiveUntil: '9999-12-31T23:59:59.999Z',
+      inputMicrosPerMillionTokens: '42000',
+      outputMicrosPerMillionTokens: '0',
+    },
     {
       provider: 'typesafe',
       model: 'jev-1.14.0',
@@ -360,7 +382,7 @@ const decodeQuoteWithRateHasher = (
         )
       if (
         quote.rate !== null &&
-        quote.rate.provider !== (line.model === jevModel || line.model === retainedJevModel ? 'typesafe' : 'openai')
+        quote.rate.provider !== (Schema.is(JevRequestSchema.fields.model)(line.model) ? 'typesafe' : 'openai')
       )
         return yield* Result.fail(new InferenceCostError({ message: 'Stage tariff belongs to another provider' }))
     }
@@ -798,20 +820,19 @@ export interface InferenceExpensePlan {
   readonly transfers: readonly LedgerTransferRecord[]
 }
 
-export const inferenceExpensePosting = (
-  scope: string,
-  transferIdentity: string,
-  evidenceHash: string,
-  amount: bigint,
-): InferenceExpensePlan => {
+type ExpenseAccounts = readonly [expense: LedgerAccountRecord, clearing: LedgerAccountRecord]
+
+const inferenceExpenseAccounts = (scope: string): ExpenseAccounts => {
+  const userData128 = stableU128(scope)
+  const userData64 = stableU64(scope)
   const account = (code: number): LedgerAccountRecord => ({
     id: stableU128(`${scope}:account:${code}`),
     debits_pending: 0n,
     debits_posted: 0n,
     credits_pending: 0n,
     credits_posted: 0n,
-    user_data_128: stableU128(scope),
-    user_data_64: stableU64(scope),
+    user_data_128: userData128,
+    user_data_64: userData64,
     user_data_32: inferenceExpenseSchemaVersion,
     reserved: 0,
     ledger: inferenceExpenseLedger,
@@ -819,30 +840,44 @@ export const inferenceExpensePosting = (
     flags: 1 << 3,
     timestamp: 0n,
   })
-  const expense = account(510)
-  const clearing = account(230)
+  return [account(510), account(230)]
+}
+
+const inferenceExpenseTransfer = (
+  [expense, clearing]: ExpenseAccounts,
+  transferIdentity: string,
+  evidenceHash: string,
+  amount: bigint,
+): LedgerTransferRecord | undefined =>
+  amount === 0n
+    ? undefined
+    : {
+        id: stableU128(transferIdentity),
+        debit_account_id: expense.id,
+        credit_account_id: clearing.id,
+        amount,
+        pending_id: 0n,
+        user_data_128: stableU128(evidenceHash),
+        user_data_64: expense.user_data_64,
+        user_data_32: inferenceExpenseSchemaVersion,
+        timeout: 0,
+        ledger: inferenceExpenseLedger,
+        code: 1,
+        flags: 0,
+        timestamp: 0n,
+      }
+
+export const inferenceExpensePosting = (
+  scope: string,
+  transferIdentity: string,
+  evidenceHash: string,
+  amount: bigint,
+): InferenceExpensePlan => {
+  const scopeAccounts = inferenceExpenseAccounts(scope)
+  const transfer = inferenceExpenseTransfer(scopeAccounts, transferIdentity, evidenceHash, amount)
   return {
-    accounts: [expense, clearing],
-    transfers:
-      amount === 0n
-        ? []
-        : [
-            {
-              id: stableU128(transferIdentity),
-              debit_account_id: expense.id,
-              credit_account_id: clearing.id,
-              amount,
-              pending_id: 0n,
-              user_data_128: stableU128(evidenceHash),
-              user_data_64: stableU64(scope),
-              user_data_32: inferenceExpenseSchemaVersion,
-              timeout: 0,
-              ledger: inferenceExpenseLedger,
-              code: 1,
-              flags: 0,
-              timestamp: 0n,
-            },
-          ],
+    accounts: scopeAccounts,
+    transfers: transfer === undefined ? [] : [transfer],
   }
 }
 
@@ -850,11 +885,13 @@ export const buildInferenceExpensePlan = (
   quotes: readonly InferenceExpenseQuote[],
 ): Result.Result<InferenceExpensePlan, InferenceCostError> =>
   Result.gen(function* () {
+    const decodeQuote = makeInferenceExpenseQuoteDecoder()
+    const accountsByScope = new Map<string, ExpenseAccounts>()
     const accounts = new Map<bigint, LedgerAccountRecord>()
     const transfers = new Map<bigint, LedgerTransferRecord>()
     const pricedRequests = new Map<string, string>()
     for (const input of quotes) {
-      const quote = yield* decodeInferenceExpenseQuote(input)
+      const quote = yield* decodeQuote(input)
       const amount = quote.line.estimatedCostPicoUsd
       if (amount === null) continue
       const requestKey = `${quote.accountBindingHash}:${inferenceStageKey(quote.line)}`
@@ -865,8 +902,14 @@ export const buildInferenceExpensePlan = (
         )
       pricedRequests.set(requestKey, quote.quoteHash)
       const scope = inferenceExpenseScope(quote.accountBindingHash, quote.sessionDate)
-      const posting = inferenceExpensePosting(
-        scope,
+      let scopeAccounts = accountsByScope.get(scope)
+      if (scopeAccounts === undefined) {
+        scopeAccounts = inferenceExpenseAccounts(scope)
+        accountsByScope.set(scope, scopeAccounts)
+        for (const account of scopeAccounts) accounts.set(account.id, account)
+      }
+      const transfer = inferenceExpenseTransfer(
+        scopeAccounts,
         'stage' in quote.line && quote.line.stage === InferenceStage.Chart
           ? `bayn.inference-expense.transfer.v2:${quote.accountBindingHash}:${quote.line.requestId}:CHART`
           : 'stage' in quote.line && quote.line.stage === InferenceStage.BaseStart
@@ -875,8 +918,6 @@ export const buildInferenceExpensePlan = (
         quote.quoteHash,
         BigInt(amount),
       )
-      for (const account of posting.accounts) accounts.set(account.id, account)
-      const transfer = posting.transfers[0]
       if (transfer === undefined) continue
       const previous = transfers.get(transfer.id)
       if (previous !== undefined && !transferMetadataMatches(previous, transfer))

@@ -1,10 +1,9 @@
 'use client'
 
-import { sleepDetail } from './settings-model'
 import { AppPublishing } from './app-publishing'
 
 import { zodResolver } from '@hookform/resolvers/zod'
-import { Bot, CircleAlert, CircleUserRound, Cloud, LoaderCircle, Moon, Play, RotateCw, Trash2 } from 'lucide-react'
+import { Bot, CircleAlert, CircleUserRound, Cloud, LoaderCircle, Play, RotateCw, Trash2 } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import type { ReactNode } from 'react'
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
@@ -21,7 +20,7 @@ import {
 } from '@/lib/tengri/desktop-gate'
 import type { TengriAgent, TengriDesktopSnapshot } from '@/lib/tengri/types'
 import { createAgentFormSchema, type CreateAgentFormValues } from '@/schemas/tengri-agent'
-import { getDesktopSnapshot, runTengriAction } from './client'
+import { getDesktopSnapshot, PendingWorkspaceDeletion, runTengriAction } from './client'
 import { CodeDraftRecoveryNotice } from './code-draft-recovery-notice'
 import { ConfirmationDialog } from './confirmation-dialog'
 import {
@@ -142,7 +141,7 @@ export default function DesktopOnboarding() {
   }, [pendingDeletionAgentCreatedAt, pendingDeletionAgentId, refresh])
   useEffect(() => {
     if (pendingDeletionAgentId) return
-    const nextRefreshDelay = () => (snapshotError ? 30_000 : desktopRefreshDelay(gate, Date.now()))
+    const nextRefreshDelay = () => (snapshotError ? 30_000 : desktopRefreshDelay(gate))
     const refreshDelay = nextRefreshDelay()
     if (refreshDelay === null) return
     let cancelled = false
@@ -178,17 +177,18 @@ export default function DesktopOnboarding() {
   return (
     <RecoveryOwnerContext value={recoveryOwnerId}>
       <main
+        data-tengri-gate
         className="font-geist relative min-h-[100svh] overflow-hidden bg-[#161827] text-white selection:bg-[#6da8ff]/35"
         style={gate.kind === 'loading' ? { fontFamily: 'system-ui, sans-serif' } : undefined}
       >
-        <div aria-hidden="true" className="absolute inset-0 bg-[url('/tengri/wallpaper.webp')] bg-cover bg-center" />
+        <div aria-hidden="true" className="absolute inset-0 tengri-wallpaper bg-cover bg-center" />
         <div aria-hidden="true" className="absolute inset-0 bg-black/10" />
         <header className="absolute inset-x-0 top-0 z-20 flex h-8 items-center justify-between border-b border-white/10 bg-white/[0.055] px-4 text-[12px] text-white/72 backdrop-blur-2xl">
           <div className="flex items-center gap-2 font-semibold text-white/90">
             <TengriMark />
             Tengri
           </div>
-          <span>{snapshot?.authenticated ? snapshot.user?.name || 'GitHub user' : 'Private workspace'}</span>
+          {snapshot?.authenticated ? <span>{snapshot.user?.name || 'GitHub user'}</span> : null}
         </header>
         <div className="relative z-10 grid min-h-[100svh] place-items-center px-5 pt-12 pb-8">
           <AnimatePresence mode="wait">
@@ -283,11 +283,21 @@ function DesktopGate({
       />
     )
   }
-  if (gate.kind === 'sleeping')
-    return <SleepingAgentWindow principalId={principalId} agent={gate.agent} onResumed={onAgentReady} />
+  if (gate.kind === 'opening') {
+    return (
+      <OpeningWorkspace
+        key={`${gate.agent.uid}/${gate.agent.runtimeEpoch}`}
+        principalId={principalId}
+        agent={gate.agent}
+        onReady={onAgentReady}
+        onDeleted={onAgentDeleted}
+        onRefresh={onRefresh}
+      />
+    )
+  }
   if (gate.kind === 'failed') {
     return (
-      <FailedAgentWindow
+      <AgentRecoveryWindow
         principalId={principalId}
         agent={gate.agent}
         onChanged={onRefresh}
@@ -425,56 +435,83 @@ function CreateAgentWindow({
   )
 }
 
-function SleepingAgentWindow({
+function OpeningWorkspace({
   principalId,
   agent,
-  onResumed,
+  onReady,
+  onDeleted,
+  onRefresh,
 }: {
   principalId?: string
   agent: TengriAgent
-  onResumed: (agent: TengriAgent, expected: ExpectedReadyAgent) => Promise<void>
+  onReady: (agent: TengriAgent, expected: ExpectedReadyAgent) => Promise<void>
+  onDeleted: (agent: TengriAgent) => void
+  onRefresh: () => Promise<void>
 }) {
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
+  const { id, uid, policyVersion } = agent
+  const [attempt, setAttempt] = useState(0)
+  const [error, setError] = useState<Error | null>(null)
+  const opening = useRef<Promise<TengriAgent> | null>(null)
 
-  async function resume() {
-    setBusy(true)
-    setError('')
-    try {
-      const ready = await runTengriAction<TengriAgent>(
-        { action: 'resume-agent', agentId: agent.id, workspaceUid: agent.uid },
-        { principalId },
-      )
-      await onResumed(ready, {
-        principalId,
-        id: agent.id,
-        uid: agent.uid,
-        minPolicyVersion: agent.policyVersion,
+  useEffect(() => {
+    let current = true
+    // Share one request across snapshot refreshes and React's effect replay.
+    opening.current ??= runTengriAction<TengriAgent>(
+      { action: 'start-agent', agentId: id, workspaceUid: uid },
+      { principalId },
+    )
+    void opening.current
+      .then((ready) => {
+        if (current) return onReady(ready, { principalId, id, uid, minPolicyVersion: policyVersion })
       })
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Agent could not be resumed')
-    } finally {
-      setBusy(false)
+      .catch((cause: unknown) => {
+        if (current) setError(cause instanceof Error ? cause : new Error('Please try again.'))
+      })
+    return () => {
+      current = false
     }
-  }
+  }, [attempt, id, onReady, policyVersion, principalId, uid])
 
+  if (!error) {
+    return (
+      <StatusWindow
+        icon={<LoaderCircle className="h-7 w-7 animate-spin text-[#8abfff]" />}
+        title="Opening your workspace"
+        detail="Connecting to your files and chats."
+        progress
+      />
+    )
+  }
+  if (error instanceof PendingWorkspaceDeletion) {
+    return (
+      <AgentRecoveryWindow
+        agent={agent}
+        principalId={principalId}
+        onChanged={onRefresh}
+        onDeleted={onDeleted}
+        pendingDeletion={error}
+      />
+    )
+  }
   return (
     <ActionWindow
-      icon={busy ? <LoaderCircle className="h-7 w-7 animate-spin" /> : <Moon className="h-7 w-7 text-[#b7a6ff]" />}
-      title={busy ? 'Waking your agent' : `${agent.displayName} is sleeping`}
-      detail={busy ? 'Your files and chat history are saved.' : sleepDetail(agent)}
-      error={error}
-      actionIcon={<Play aria-hidden="true" className="h-4 w-4 fill-current" />}
-      actionBusy={busy}
-      secondaryAction={<AppPublishing key={agent.uid} agentId={agent.id} principalId={principalId} disabled={busy} />}
-      actionLabel="Resume Agent"
-      onAction={() => void resume()}
+      icon={<CircleAlert className="h-7 w-7 text-amber-200" />}
+      title="Couldn’t open your workspace"
+      detail={error.message}
+      secondaryAction={<AppPublishing key={uid} agentId={id} principalId={principalId} />}
+      actionLabel="Try again"
+      onAction={() => {
+        opening.current = null
+        setError(null)
+        setAttempt((value) => value + 1)
+      }}
     />
   )
 }
 
-function FailedAgentWindow({
+function AgentRecoveryWindow({
   agent,
+  pendingDeletion,
   principalId,
   onChanged,
   onDeleted,
@@ -483,6 +520,7 @@ function FailedAgentWindow({
   principalId?: string
   onChanged: () => Promise<void>
   onDeleted: (agent: TengriAgent) => void
+  pendingDeletion?: PendingWorkspaceDeletion
 }) {
   const [deleteBusy, setDeleteBusy] = useState(false)
   const [error, setError] = useState('')
@@ -500,7 +538,7 @@ function FailedAgentWindow({
       publishDeletedDesktopState(agent.id)
       setConfirmOpen(false)
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'The failed agent could not be deleted')
+      setError(cause instanceof Error ? cause.message : 'Couldn’t delete this workspace.')
     } finally {
       setDeleteBusy(false)
     }
@@ -511,8 +549,13 @@ function FailedAgentWindow({
       <div aria-hidden={confirmOpen || undefined} inert={confirmOpen || undefined}>
         <ActionWindow
           icon={<CircleAlert className="h-7 w-7 text-red-200" />}
-          title="Agent could not start"
-          detail={agent.message || agent.conditions.at(-1)?.message || 'Tengri reported a guest startup failure.'}
+          title={pendingDeletion ? 'Deletion pending' : 'Agent could not start'}
+          detail={
+            pendingDeletion?.message ||
+            agent.message ||
+            agent.conditions.at(-1)?.message ||
+            'Tengri reported a guest startup failure.'
+          }
           error={error}
           actionBusy={deleteBusy}
           actionLabel="Refresh Status"
@@ -525,14 +568,14 @@ function FailedAgentWindow({
               className="inline-flex items-center gap-2 rounded-xl bg-red-700 px-4 py-2.5 text-sm font-semibold text-white outline-none transition hover:bg-red-600 focus-visible:ring-2 focus-visible:ring-red-200 disabled:opacity-40"
             >
               <Trash2 aria-hidden="true" className="h-4 w-4" />
-              Delete Failed Agent
+              {pendingDeletion ? 'Retry deletion' : 'Delete Failed Agent'}
             </button>
           }
         />
       </div>
       <ConfirmationDialog
         busy={deleteBusy}
-        description="This permanently deletes the failed workspace, its files and all its published apps. This cannot be undone."
+        description="This permanently deletes the workspace, including its files, chats and published apps. This cannot be undone."
         error={error}
         onCancel={() => setConfirmOpen(false)}
         onConfirm={() => void deleteAgent()}

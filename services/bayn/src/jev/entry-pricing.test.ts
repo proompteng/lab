@@ -21,6 +21,7 @@ import { JevBatchStore } from './batch-evaluation'
 import { JevClient } from './client'
 import { decideJevEntry } from './decision'
 import { JevEvaluationStore } from './evaluation'
+import { resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
 import { nativeJevBatchResult, nativeJevDecisionEvidence, nativeJevFixture } from './native.test-support'
 import {
   compileJevEntry,
@@ -469,5 +470,18 @@ describe('Jev entry execution quote eligibility', () => {
         Effect.provide(TestClock.layer()),
       ),
     )
+  })
+
+  test('the Xenon PAPER flags preserve v50 admissions and spread rejections', () => {
+    const featureFlags = resolveBaynFeatureFlagsOverride({
+      xenonTripleRisk: true,
+      xenonObservedRanking: true,
+    })
+    const { fixture, decision, pricing } = pricingFixture(99.88, 99.9)
+    const wide = pricingFixture(99, 101)
+    for (const options of [undefined, { featureFlags }]) {
+      expect(Result.isSuccess(compileJevEntry(decision, fixture.snapshot, pricing, options))).toBe(true)
+      expect(Result.isFailure(compileJevEntry(wide.decision, wide.fixture.snapshot, wide.pricing, options))).toBe(true)
+    }
   })
 })

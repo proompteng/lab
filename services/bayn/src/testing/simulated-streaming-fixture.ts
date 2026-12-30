@@ -10,6 +10,7 @@ import {
   createHistoricalMarketCursor,
   type HistoricalMarketCursor,
 } from '../market-data/streaming/historical'
+import { compareCodePoint } from '../compare'
 
 export const simulationFixture = (
   regeneratedAtMs?: number,
@@ -46,7 +47,7 @@ export const simulationFixture = (
   const events = input.arrivals.events.toSorted(
     (a, b) =>
       a.availableAtMs - b.availableAtMs ||
-      a.record.topic.localeCompare(b.record.topic) ||
+      compareCodePoint(a.record.topic, b.record.topic) ||
       a.record.partition - b.record.partition ||
       Number(BigInt(a.record.offset) - BigInt(b.record.offset)),
   )
@@ -127,7 +128,7 @@ export const nativeSimulationFixture = (
   for (const arrival of input.arrivals.events.toSorted(
     (a, b) =>
       a.availableAtMs - b.availableAtMs ||
-      a.record.topic.localeCompare(b.record.topic) ||
+      compareCodePoint(a.record.topic, b.record.topic) ||
       a.record.partition - b.record.partition ||
       Number(BigInt(a.record.offset) - BigInt(b.record.offset)),
   ))

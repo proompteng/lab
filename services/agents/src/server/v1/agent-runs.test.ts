@@ -1155,5 +1155,25 @@ describe('AgentRun v1 API', () => {
       deps,
     )
     expect(accepted.status).toBe(201)
+
+    const acceptedWorkflow = await postAgentRunsHandler(
+      buildRequest({
+        implementation: { text: 'Test valid durable workflow execution' },
+        runtime: { type: 'workflow', config: { execution: 'restate' } },
+        workflow: { steps: [{ name: 'step-1' }, { name: 'step-2' }] },
+      }),
+      deps,
+    )
+    expect(acceptedWorkflow.status).toBe(201)
+
+    const rejectedLoopedWorkflow = await postAgentRunsHandler(
+      buildRequest({
+        implementation: { text: 'Test unsupported looped durable workflow execution' },
+        runtime: { type: 'workflow', config: { execution: 'restate' } },
+        workflow: { steps: [{ name: 'step-1', loop: { maxIterations: 2 } }] },
+      }),
+      deps,
+    )
+    expect(rejectedLoopedWorkflow.status).toBe(400)
   })
 })

@@ -13,10 +13,13 @@ import {
 } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { ArrowUp, FileText, Folder, Pin, PinOff, RotateCw, X } from 'lucide-react'
+import { ArrowUp, FileText, Folder, GitPullRequest, Pin, PinOff, RotateCw, X } from 'lucide-react'
 import type { TengriFileEntry, TengriFileList } from '@/lib/tengri/types'
 import { remarkWorkspaceImageBudget } from './markdown-image-budget'
-import { isWorkspaceImagePath, parseCodexGeneratedImagePath } from '@/lib/tengri/codex-images'
+import { type CodexImageItem, isWorkspaceImagePath, parseCodexGeneratedImagePath } from '@/lib/tengri/codex-images'
+import { parseReviewLink, reviewKey } from '@/lib/tengri/review-target'
+import { usePins } from './review/storage'
+import { ReviewLinkContext } from './review/navigation'
 import { runTengriAction } from './client'
 import { FINDER_WORKSPACE_PATH, finderCanPreviewText } from './finder-model'
 import {
@@ -116,11 +119,33 @@ export function WorkspaceFileLinkProvider({
   )
 }
 
-export function WorkspacePinnedResources({ onOpen }: { onOpen: () => void }) {
-  const { pins, openFile, togglePin, storageAvailable } = useWorkspaceResources()
+export function WorkspacePinnedResources({ onOpen, userId }: { onOpen: () => void; userId: string }) {
+  const { agentId, pins, openFile, togglePin, storageAvailable } = useWorkspaceResources()
+  const openReview = useContext(ReviewLinkContext)
+  const reviews = usePins({ userId, agentId })
+  const items = [
+    ...(openReview
+      ? reviews.pins.map((pr) => ({
+          id: reviewKey(pr),
+          name: reviewKey(pr),
+          title: reviewKey(pr),
+          Icon: GitPullRequest,
+          open: () => openReview(pr),
+          unpin: () => reviews.toggle(pr),
+        }))
+      : []),
+    ...pins.map((file) => ({
+      id: file.path,
+      name: file.path.split('/').at(-1),
+      title: `${file.path}${file.line ? `:${file.line}${file.column ? `:${file.column}` : ''}` : ''}`,
+      Icon: FileText,
+      open: () => openFile(file),
+      unpin: () => togglePin(file),
+    })),
+  ]
   return (
     <>
-      {pins.length ? (
+      {items.length ? (
         <nav
           aria-label="Pinned resources"
           className="mb-1.5 flex max-h-[40%] shrink-0 flex-col border-b border-white/[0.06] pl-2.5"
@@ -128,28 +153,28 @@ export function WorkspacePinnedResources({ onOpen }: { onOpen: () => void }) {
           <h2 className="shrink-0 px-2 py-2 text-label-12 text-zinc-400">Pinned</h2>
           {/* Limit the scroll area to four rows. Keep the final focus ring inside the scroller. */}
           <ul className="tengri-chat-scrollbar box-content max-h-32 min-h-0 overflow-y-auto pb-1.5 [scrollbar-gutter:stable] [@media(pointer:coarse)]:max-h-44">
-            {pins.map((file) => (
+            {items.map(({ id, name, title, Icon, open, unpin }) => (
               <li
-                key={file.path}
+                key={id}
                 className="group flex w-[calc(100cqw-1.25rem)] max-w-full items-center rounded-lg hover:bg-white/5"
               >
                 <button
                   type="button"
-                  aria-label={`Open ${file.path}`}
-                  title={`${file.path}${file.line ? `:${file.line}${file.column ? `:${file.column}` : ''}` : ''}`}
+                  aria-label={`Open ${id}`}
+                  title={title}
                   onClick={() => {
-                    openFile(file)
+                    open()
                     onOpen()
                   }}
                   className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-2 text-left text-label-12 text-zinc-400 outline-none hover:text-zinc-100 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-blue-400 [@media(pointer:coarse)]:min-h-11"
                 >
-                  <FileText className="size-4 shrink-0" aria-hidden="true" />
-                  <span className="truncate">{file.path.split('/').at(-1)}</span>
+                  <Icon className="size-4 shrink-0" aria-hidden="true" />
+                  <span className="truncate">{name}</span>
                 </button>
                 <button
                   type="button"
-                  aria-label={`Unpin resource ${file.path}`}
-                  onClick={() => togglePin(file)}
+                  aria-label={`Unpin resource ${id}`}
+                  onClick={unpin}
                   className="mr-1 grid size-7 shrink-0 place-items-center rounded text-zinc-500 outline-none hover:bg-white/[0.06] hover:text-zinc-200 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-blue-400 [@media(pointer:coarse)]:size-11"
                 >
                   <PinOff className="size-3" aria-hidden="true" />
@@ -159,7 +184,7 @@ export function WorkspacePinnedResources({ onOpen }: { onOpen: () => void }) {
           </ul>
         </nav>
       ) : null}
-      {!storageAvailable ? (
+      {!storageAvailable || reviews.error ? (
         <p role="status" className="px-3 py-2 text-label-12 text-zinc-400">
           Pins and tabs will last until you close this window.
         </p>
@@ -581,6 +606,24 @@ export function WorkspaceFileLink({
 }) {
   const openFile = useContext(WorkspaceFileLinkContext)
   const agentId = useContext(WorkspaceAgentContext)
+  const openReview = useContext(ReviewLinkContext)
+  const review = href && openReview ? parseReviewLink(href) : null
+  if (review && openReview)
+    return (
+      <a
+        href={href}
+        title="Open pull request in Tengri"
+        target="_blank"
+        rel="noreferrer noopener"
+        onClick={(event) => {
+          if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || event.button !== 0) return
+          event.preventDefault()
+          openReview(review)
+        }}
+      >
+        {children}
+      </a>
+    )
   const image = href ? parseCodexGeneratedImagePath(href) : null
   if (image && agentId) {
     return (
@@ -598,7 +641,7 @@ export function WorkspaceFileLink({
     return (
       <button
         type="button"
-        className="inline cursor-pointer break-words text-left text-blue-300 underline decoration-blue-300/40 underline-offset-4 focus-visible:outline focus-visible:outline-blue-400"
+        className="inline cursor-default break-words text-left text-blue-300 underline decoration-blue-300/40 underline-offset-4 focus-visible:outline focus-visible:outline-blue-400"
         disabled={!openFile}
         title={`Preview ${file.path}${file.line ? `:${file.line}` : ''}`}
         onClick={() => openFile?.(file)}
@@ -619,11 +662,13 @@ export function WorkspaceFileLink({
 export function WorkspaceImage({
   src,
   alt,
+  imageItem,
   basePath,
   onZoom,
 }: {
   src?: string
   alt?: string
+  imageItem?: CodexImageItem
   basePath?: string
   onZoom?: (trigger: HTMLButtonElement) => void
 }) {
@@ -636,6 +681,10 @@ export function WorkspaceImage({
   if (!agentId || !path || (!generated && !isWorkspaceImagePath(path)))
     return <span>[Image{alt ? `: ${alt}` : ''}]</span>
   const query = new URLSearchParams({ agentId, path })
+  if (generated && imageItem) {
+    query.set('turnId', imageItem.turnId)
+    query.set('itemId', imageItem.itemId)
+  }
   if (attempt) query.set('attempt', String(attempt))
   const url = `/api/tengri/${generated ? 'generated-images' : 'attachments'}?${query}`
   if (failedSource === url)

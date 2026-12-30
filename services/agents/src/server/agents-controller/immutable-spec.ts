@@ -1,3 +1,4 @@
+import { rawAgentRunDeploymentScopeAnnotation } from '../../deployment-mcp/scope'
 import { asRecord } from '../primitives'
 
 import { parseStringList } from './env-config'
@@ -7,6 +8,7 @@ export const buildAgentRunImmutableSpecSnapshot = (agentRun: Record<string, unkn
   const spec = asRecord(agentRun.spec) ?? {}
   const secrets = parseStringList(spec.secrets).slice().sort()
   const systemPromptRaw = spec.systemPrompt
+  const deploymentScope = rawAgentRunDeploymentScopeAnnotation(agentRun)
   return {
     agentRef: asRecord(spec.agentRef) ?? null,
     implementationSpecRef: asRecord(spec.implementationSpecRef) ?? null,
@@ -19,6 +21,7 @@ export const buildAgentRunImmutableSpecSnapshot = (agentRun: Record<string, unkn
     systemPromptRef: asRecord(spec.systemPromptRef) ?? null,
     vcsRef: asRecord(spec.vcsRef) ?? null,
     memoryRef: asRecord(spec.memoryRef) ?? null,
+    ...(deploymentScope !== null ? { deploymentScope } : {}),
   }
 }
 
