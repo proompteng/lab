@@ -31,7 +31,7 @@ import type {
   ExecutionCapitalLimitContext,
   MutationAuthorityDependencies,
 } from './types'
-import { validateExecutionCapitalLimits } from './evaluation'
+import { validateExecutionCapitalLimits, type ExecutionCapitalPricing } from './evaluation'
 import { currentSubmissionMarketAllowed, validateCryptoEntryFeeCeiling } from './market-scope'
 import { boundedBrokerOrderNotional, priceOpenOrders } from './order-pricing'
 
@@ -119,6 +119,22 @@ export const validateExecutionBrokerSubmitSnapshot = (
 ): Result.Result<void, BrokerSubmitValidationFailure> => {
   const snapshotFreshness = validateBrokerStateFreshness(snapshot, observedAt, context.maxBrokerStateAgeMs)
   if (Result.isFailure(snapshotFreshness)) return Result.fail(snapshotFreshness.failure)
+  return validateExecutionCapitalLimits(
+    authority,
+    limits,
+    intent,
+    snapshot,
+    () => priceBrokerSubmission(intent, snapshot, observedAt, context),
+    context,
+  )
+}
+
+const priceBrokerSubmission = (
+  intent: Intent,
+  snapshot: ExecutionBrokerSubmitSnapshot,
+  observedAt: string,
+  context: ExecutionCapitalLimitContext & { readonly maximumCryptoEntryTakerFeeBps: CryptoTakerFeeBps | null },
+): Result.Result<ExecutionCapitalPricing, BrokerSubmitValidationFailure> => {
   if (
     intent.protection !== undefined &&
     instrumentMarket(intent.symbol) === MarketKind.Equity &&
@@ -200,7 +216,7 @@ export const validateExecutionBrokerSubmitSnapshot = (
       ...(stop === undefined || Result.isFailure(stop) ? {} : { stopPriceAtoms: stop.success }),
     },
   )
-  if (Result.isFailure(instrument)) return instrument
+  if (Result.isFailure(instrument)) return Result.fail(instrument.failure)
   if (
     instrumentMarket(intent.symbol) === MarketKind.Crypto &&
     (snapshot.account.cryptoStatus !== 'ACTIVE' || snapshot.account.nonMarginableBuyingPowerMicros === null)
@@ -218,7 +234,7 @@ export const validateExecutionBrokerSubmitSnapshot = (
     context.closeOnly,
     observedAt,
   )
-  if (Result.isFailure(entryFees)) return entryFees
+  if (Result.isFailure(entryFees)) return Result.fail(entryFees.failure)
   const marginEquityBuyingPower =
     instrumentMarket(intent.symbol) === MarketKind.Equity &&
     snapshot.account.shortingEnabled === true &&
@@ -234,24 +250,16 @@ export const validateExecutionBrokerSubmitSnapshot = (
       ]
         .map(BigInt)
         .reduce((minimum, value) => (value < minimum ? value : minimum))
-  const cashSnapshot = {
-    ...snapshot,
-    account: { ...snapshot.account, buyingPowerMicros: effectiveBuyingPower.toString() },
-  }
   const requestedNotional = boundedBrokerOrderNotional(intent)
   if (Result.isFailure(requestedNotional)) return Result.fail(requestedNotional.failure)
   const openOrderNotionals = priceOpenOrders(snapshot.openOrders)
   if (Result.isFailure(openOrderNotionals)) return Result.fail(openOrderNotionals.failure)
-  return validateExecutionCapitalLimits(
-    authority,
-    limits,
-    intent,
-    cashSnapshot,
-    BigInt(intent.notionalLimitMicros),
-    requestedNotional.success,
-    openOrderNotionals.success,
-    context,
-  )
+  return Result.succeed({
+    proposedExposureNotional: BigInt(intent.notionalLimitMicros),
+    proposedOrderNotional: requestedNotional.success,
+    openOrderNotionals: openOrderNotionals.success,
+    buyingPowerMicros: effectiveBuyingPower.toString(),
+  })
 }
 
 export const makeAuthorityGuardedBrokerMutation = (
