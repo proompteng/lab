@@ -256,7 +256,11 @@ const makeRawEntryCutWithFlow = (firstIngestedAt?: string) => {
   const raw = makeIntradayMomentumTestSnapshot(protocol, { ...query, archiveWatermarks })
   const quote = raw.quotes.find((row) => row.symbol === 'NVDA')!
   const trade = raw.trades.find((row) => row.symbol === 'NVDA')!
-  const first = { sourceOffset: '0', eventAt: '2026-09-04T13:31:54.500Z', ingestedAt: firstIngestedAt ?? observedAt }
+  const first = {
+    sourceOffset: '0',
+    eventAt: '2026-09-04T13:31:54.500Z',
+    ingestedAt: firstIngestedAt ?? '2026-09-04T13:31:54.600Z',
+  }
   const second = { sourceOffset: '1', eventAt: '2026-09-04T13:31:59.999999999Z', ingestedAt: query.rangeEndAt }
   const { cut } = streamingFixtureFromRaw(
     {
@@ -777,6 +781,9 @@ describe('V60 completed 5s order-flow Jev integration', () => {
     )
     expect(target.hftOfiGateDecisions).toBeUndefined()
     expect(target.selectedSymbols.length).toBeGreaterThan(0)
+    for (const sym of ['AMD', 'MSFT', 'QQQ'] as const) {
+      expect(target.entryPlanRejections?.[sym]).not.toBe('UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS')
+    }
     expect(
       Result.isSuccess(
         withVerifiedJevTargetCapture(() => Schema.decodeUnknownResult(JevEntryTargetSchema)(structuredClone(target)))
@@ -820,6 +827,102 @@ describe('V60 completed 5s order-flow Jev integration', () => {
     expect(strongDec.admitted).toBe(true)
     expect(adverseDec.admitted).toBe(false)
     expect(adverseDec.rejectionReason).toBe('BIMODAL_SCORE_RISK')
+
+    // Strict #17863 binding: symbol, side, question direction/version, and exact Score legend checks.
+    const wrongSymbolDec = evaluateV59XenonJevFilter({
+      protocol: candidateJevProtocolV60OrderFlowDocument,
+      admission: 'CONVICTION',
+      request: amdBuilt.jevRequest,
+      rawResponse: strongResp,
+      symbol: 'MSFT',
+      tag: 'P2_MID_SEMI',
+      side: 'LONG',
+    })
+    expect(wrongSymbolDec.admitted).toBe(false)
+    expect(wrongSymbolDec.rejectionReason).toBe('FAIL_CLOSED_API_ERROR')
+
+    const wrongSideDec = evaluateV59XenonJevFilter({
+      protocol: candidateJevProtocolV60OrderFlowDocument,
+      admission: 'CONVICTION',
+      request: amdBuilt.jevRequest,
+      rawResponse: strongResp,
+      symbol: 'AMD',
+      tag: 'P2_MID_SEMI',
+      side: 'SHORT',
+    })
+    expect(wrongSideDec.admitted).toBe(false)
+    expect(wrongSideDec.rejectionReason).toBe('FAIL_CLOSED_API_ERROR')
+
+    const wrongDirectionQuestionsReq = {
+      ...amdBuilt.jevRequest,
+      questions: buildV60OrderFlowXenonQuestions('SHORT', 'CHART_WITH_OBSERVED_MARKET'),
+    }
+    const wrongDirectionResp = makeV59Response(wrongDirectionQuestionsReq)
+    const wrongDirectionDec = evaluateV59XenonJevFilter({
+      protocol: candidateJevProtocolV60OrderFlowDocument,
+      admission: 'CONVICTION',
+      request: wrongDirectionQuestionsReq,
+      rawResponse: wrongDirectionResp,
+      symbol: 'AMD',
+      tag: 'P2_MID_SEMI',
+      side: 'LONG',
+    })
+    expect(wrongDirectionDec.admitted).toBe(false)
+    expect(wrongDirectionDec.rejectionReason).toBe('FAIL_CLOSED_API_ERROR')
+
+    const histBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(histReq.request.request))
+    const histResp = makeV59Response(histBuilt.jevRequest)
+    // Cross-version question mismatch: v60 observed-market questions under v60_order_flow and vice versa fail closed.
+    expect(
+      evaluateV59XenonJevFilter({
+        protocol: candidateJevProtocolV60OrderFlowDocument,
+        admission: 'CONVICTION',
+        request: histBuilt.jevRequest,
+        rawResponse: histResp,
+        symbol: histBuilt.jevRequest.state.symbol,
+        tag: 'P2_MID_SEMI',
+        side: histBuilt.jevRequest.state.candidate.direction,
+      }).rejectionReason,
+    ).toBe('FAIL_CLOSED_API_ERROR')
+    expect(
+      evaluateV59XenonJevFilter({
+        protocol: candidateJevProtocolV60Document,
+        admission: 'CONVICTION',
+        request: amdBuilt.jevRequest,
+        rawResponse: strongResp,
+        symbol: 'AMD',
+        tag: 'P2_MID_SEMI',
+        side: 'LONG',
+      }).rejectionReason,
+    ).toBe('FAIL_CLOSED_API_ERROR')
+
+    // Tampered Score legend on tapeQuality fails decode and filter closed.
+    const tapeAnswer = strongResp.answers[V59_XENON_QUESTION_NAMES.tapeQuality]!
+    if (tapeAnswer.type !== 'score' || tapeAnswer.legend === undefined) {
+      throw new Error('Expected score answer with legend')
+    }
+    const tamperedLegendResp = {
+      ...strongResp,
+      answers: {
+        ...strongResp.answers,
+        [V59_XENON_QUESTION_NAMES.tapeQuality]: {
+          ...tapeAnswer,
+          legend: { ...tapeAnswer.legend, '0': { what: 'Tampered criterion', examples: ['Forged'] } },
+        },
+      },
+    }
+    expect(Result.isFailure(decodeV59JevResponse(amdBuilt.jevRequest, tamperedLegendResp))).toBe(true)
+    const tamperedLegendDec = evaluateV59XenonJevFilter({
+      protocol: candidateJevProtocolV60OrderFlowDocument,
+      admission: 'CONVICTION',
+      request: amdBuilt.jevRequest,
+      rawResponse: tamperedLegendResp,
+      symbol: 'AMD',
+      tag: 'P2_MID_SEMI',
+      side: 'LONG',
+    })
+    expect(tamperedLegendDec.admitted).toBe(false)
+    expect(tamperedLegendDec.rejectionReason).toBe('FAIL_CLOSED_API_ERROR')
 
     // Tampering with completedOrderFlow or tapeContext fails verification.
     const tamperedFlow = structuredClone(amdReq.request.request) as EntryInferenceInput

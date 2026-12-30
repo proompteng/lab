@@ -1151,10 +1151,19 @@ export const matchesXenonQuestionsForDirection = (
 ): boolean => {
   const candidate = request.state.candidate
   const evidenceMode = resolveXenonV60EvidenceMode(candidate)
+  const tapeContext = candidate.tapeContext
   const expectedSet: XenonQuestionSetVersion | undefined =
     questionSet ?? (isOrderFlowCandidateState(candidate) ? 'v60_order_flow' : undefined)
   if (expectedSet === 'v60_order_flow') {
+    if (tapeContext !== undefined && !isTapeContextWithOrderFlow(tapeContext)) return false
     return isDeepStrictEqual(request.questions, buildV60OrderFlowQuestionsCached(side, evidenceMode, false))
+  }
+  if (expectedSet === 'v60') {
+    if (tapeContext !== undefined && isTapeContextWithOrderFlow(tapeContext)) return false
+    return (
+      isDeepStrictEqual(request.questions, buildV60Questions(side, evidenceMode, false)) ||
+      isDeepStrictEqual(request.questions, buildV59Questions(side, false))
+    )
   }
   if (expectedSet === 'v59') {
     return isDeepStrictEqual(request.questions, buildV59Questions(side, false))

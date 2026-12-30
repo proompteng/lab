@@ -63,6 +63,7 @@ export {
   decodeV59JevResponse,
   evaluateV59ChoiceOrderInvariance,
   lintV59XenonJevRequest,
+  matchesXenonQuestionsForDirection,
   resolveXenonQuestionSetVersion,
   resolveXenonV60EvidenceMode,
   reverseV59ChoiceOptions,
