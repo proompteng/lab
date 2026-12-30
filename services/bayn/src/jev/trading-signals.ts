@@ -35,7 +35,7 @@ import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-re
 import { tapeContextForCandidate, tapeContextWithOrderFlowForCandidate } from './xenon-tape-context'
 import { usesXenonCompletedOrderFlow } from './protocol-schema'
 import { buildCompleted5sOrderFlowEvidence } from './xenon-order-flow'
-import { marketContextForCandidate, observedEquityMacroContext } from './xenon-market-context'
+import { marketContextForCandidate, sessionMarketContext, observedEquityMacroContext } from './xenon-market-context'
 import {
   computeObservedMarketBarContext,
   observedMarketForCandidate,
@@ -1467,22 +1467,37 @@ const indexedXenonRequest = (
             buckets: observation.hftOfiBuckets?.[symbol],
           })
         : undefined
+    const prior = orderFlowEnabled ? observation.xenonHistory?.at(-1) : undefined
+    const prices = prior?.symbols[symbol]
+    const priorSessionPrices =
+      prior !== undefined &&
+      prices?.open !== undefined &&
+      prices.closingBars?.at(-1)?.[4] === prices.close &&
+      built.bars[0]?.minuteBeforeWindowEnd === ctx.signalMinute + 1
+        ? { sessionDate: prior.sessionDate, open: prices.open, close: prices.close }
+        : undefined
     const supplemental =
       latestIexBar === undefined
         ? {}
         : {
-            marketContext: marketContextForCandidate({
-              side: ctx.order.side,
-              symbol,
-              windowEndAt: snapshot.manifest.rangeEndAt,
-              observedAt: snapshot.manifest.observedAt,
-              iexLastBarAtMs: latestIexBar.barAtMs,
-              iexLastOpenMicros: latestIexBar.openMicros,
-              iexLastCloseMicros: latestIexBar.closeMicros,
-              iexLastVolume: latestIexBar.volume,
-              webullContext: material.numericalState.webullContext,
-              macro: material.numericalState.macro,
-            }),
+            marketContext: sessionMarketContext(
+              marketContextForCandidate({
+                side: ctx.order.side,
+                symbol,
+                windowEndAt: snapshot.manifest.rangeEndAt,
+                observedAt: snapshot.manifest.observedAt,
+                iexLastBarAtMs: latestIexBar.barAtMs,
+                iexLastOpenMicros: latestIexBar.openMicros,
+                iexLastCloseMicros: latestIexBar.closeMicros,
+                iexLastVolume: latestIexBar.volume,
+                webullContext: material.numericalState.webullContext,
+                macro: material.numericalState.macro,
+              }),
+              priorSessionPrices,
+              built.bars[0],
+              ctx.signalMinute,
+              snapshot.manifest.sessionDate,
+            ),
             tapeContext: orderFlowEnabled
               ? tapeContextWithOrderFlowForCandidate({
                   symbol,
@@ -1545,6 +1560,7 @@ const indexedXenonRequest = (
           ...built.context,
           featureInputs: { ...built.context.featureInputs, ...supplemental },
           ...(openingHistory === undefined ? {} : { openingHistory }),
+          ...(priorSessionPrices === undefined ? {} : { priorSessionPrices }),
         },
       },
     })
