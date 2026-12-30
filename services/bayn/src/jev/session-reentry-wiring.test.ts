@@ -9,7 +9,13 @@ import { BrokerEnvironment } from '../execution/authority'
 import { Authority, type Fill, OrderSide } from '../execution/contracts'
 import { legacyFillSchemaVersion } from '../execution/legacy-wire'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
-import { defaultBaynFeatureFlags, featureFlagValueFromSnapshot, type BaynFeatureFlags } from '../feature-flags/catalog'
+import {
+  defaultBaynFeatureFlags,
+  featureFlagValueFromSnapshot,
+  formatRecordedEntryFeatureFlags,
+  hasEnabledBaynFeatureFlag,
+  type BaynFeatureFlags,
+} from '../feature-flags/catalog'
 import { BaynFeatureFlagsService } from '../feature-flags/service'
 import { canonicalHashV1Result } from '../hash'
 import { prepareSignalStudyBatch, SignalScreenRule } from '../intraday-replay/signal-study'
@@ -33,7 +39,13 @@ import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/
 import { shortEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
 import { provenance } from '../testing/runtime-fixtures'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
-import { JevBatchPlanVersion, JevCandidatePlanStatus, JevCandidateResultStatus, makeJevBatchResult } from './batch'
+import {
+  JevBatchPlanVersion,
+  JevCandidatePlanStatus,
+  JevCandidateResultStatus,
+  makeJevBatchPlan,
+  makeJevBatchResult,
+} from './batch'
 import { JevBatchStore } from './batch-evaluation'
 import { JevClient } from './client'
 import { decideJevEntry, JevEntryTargetSchema } from './decision'
@@ -1084,5 +1096,226 @@ describe('V60 session reentry gate wiring, causal boundary, and replay binding',
         readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
       },
     })
+  })
+
+  test('records V60 entry featureFlags across all true/false combinations and preserves sessionReentry in study reproduction', () => {
+    const fx = makeXenonFixture({ minute: 90 })
+    const baseline = Result.getOrThrow(evaluateXenonPlanWithFullBasket(fx.owned.verified, { graceMinutes: 2 }))
+    const enterOrder = baseline.orders.find((order) => order.action === 'ENTER')!
+    const rangeEndMs = Date.parse(fx.snapshot.manifest.rangeEndAt)
+    const closedRoundTrips = [
+      {
+        symbol: enterOrder.symbol,
+        side: enterOrder.side,
+        netPnlMicros: '-1000000',
+        closedAt: new Date(rangeEndMs - 5 * 60_000).toISOString(),
+      },
+    ]
+    const combos: readonly BaynFeatureFlags[] = [
+      { xenonTripleRisk: false, xenonObservedRanking: false },
+      { xenonTripleRisk: true, xenonObservedRanking: false },
+      { xenonTripleRisk: false, xenonObservedRanking: true },
+      { xenonTripleRisk: true, xenonObservedRanking: true },
+    ]
+    for (const flags of combos) {
+      const ev = makeV59DecisionEvidence(fx, { featureFlags: flags, sessionClosedRoundTrips: closedRoundTrips })
+      const coldObs = JSON.parse(JSON.stringify(ev.evidence.observation))
+      const coldPlan = JSON.parse(JSON.stringify(ev.evidence.batchPlan))
+      if (hasEnabledBaynFeatureFlag(flags)) {
+        expect(coldPlan.featureFlags).toEqual(formatRecordedEntryFeatureFlags(flags))
+      } else {
+        expect(coldPlan.featureFlags).toBeUndefined()
+      }
+      expect(coldPlan.sessionReentry?.sessionClosedRoundTrips).toEqual(closedRoundTrips)
+
+      const study = Result.getOrThrow(reproduceJevStudyBatchEvidence(coldObs, coldPlan))
+      expect(study._tag).toBe('CURRENT')
+      if (study._tag !== 'CURRENT') throw new Error('Expected CURRENT study source')
+      expect(study.plan.batchId).toBe(coldPlan.batchId)
+      expect(study.recordedFeatureFlags).toEqual(
+        hasEnabledBaynFeatureFlag(flags) ? formatRecordedEntryFeatureFlags(flags) : undefined,
+      )
+      expect(study.signalOptions?.sessionClosedRoundTrips).toEqual(closedRoundTrips)
+      if (hasEnabledBaynFeatureFlag(flags)) {
+        expect(study.signalOptions?.featureFlags).toEqual(flags)
+        const flipped: BaynFeatureFlags = {
+          xenonTripleRisk: !flags.xenonTripleRisk,
+          xenonObservedRanking: flags.xenonObservedRanking,
+        }
+        expect(Result.isFailure(reproduceJevStudyBatchEvidence(coldObs, coldPlan, { featureFlags: flipped }))).toBe(
+          true,
+        )
+      }
+
+      // Admission verifier keeps strict explicit-flag and explicit-reentry checks.
+      if (hasEnabledBaynFeatureFlag(flags)) {
+        expect(
+          Result.isFailure(
+            reproduceJevTradingSignalBatchEvidence(coldObs, coldPlan, { sessionClosedRoundTrips: closedRoundTrips }),
+          ),
+        ).toBe(true)
+        const target = Result.getOrThrow(
+          decideJevEntry(ev.evidence, { featureFlags: flags, sessionClosedRoundTrips: closedRoundTrips }),
+        )
+        const coldTarget = JSON.parse(JSON.stringify(target))
+        expect(Result.isSuccess(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(coldTarget))).toBe(
+          true,
+        )
+        const strippedBoth = { ...coldTarget }
+        delete strippedBoth['featureFlags']
+        delete strippedBoth['sessionClosedRoundTrips']
+        expect(
+          Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(strippedBoth)),
+        ).toBe(true)
+      }
+    }
+  })
+
+  test('reproduces historical pre-PR V60 plan without plan.featureFlags when given recorded flags, while preserving reentry and rejecting corrupt options', () => {
+    const fx = makeXenonFixture({ minute: 90 })
+    const baseline = Result.getOrThrow(evaluateXenonPlanWithFullBasket(fx.owned.verified, { graceMinutes: 2 }))
+    const enterOrder = baseline.orders.find((order) => order.action === 'ENTER')!
+    const rangeEndMs = Date.parse(fx.snapshot.manifest.rangeEndAt)
+    const closedRoundTrips = [
+      {
+        symbol: enterOrder.symbol,
+        side: enterOrder.side,
+        netPnlMicros: '-2000000',
+        closedAt: new Date(rangeEndMs - 10 * 60_000).toISOString(),
+      },
+    ]
+    const recordedFlags: BaynFeatureFlags = { xenonTripleRisk: true, xenonObservedRanking: true }
+    const ev = makeV59DecisionEvidence(fx, {
+      featureFlags: recordedFlags,
+      sessionClosedRoundTrips: closedRoundTrips,
+    })
+    const { batchId: _id, featureFlags: _omitFlags, ...legacyMaterial } = ev.evidence.batchPlan
+    const legacyPlan = Result.getOrThrow(makeJevBatchPlan(legacyMaterial))
+    expect(legacyPlan.featureFlags).toBeUndefined()
+    expect(legacyPlan.sessionReentry?.sessionClosedRoundTrips).toEqual(closedRoundTrips)
+    const coldObs = JSON.parse(JSON.stringify(ev.evidence.observation))
+    const coldLegacyPlan = JSON.parse(JSON.stringify(legacyPlan))
+
+    // Without recorded flags, study reproduction fails closed.
+    expect(Result.isFailure(reproduceJevStudyBatchEvidence(coldObs, coldLegacyPlan))).toBe(true)
+    // Direct admission verifier with flags only still refuses to borrow sessionClosedRoundTrips.
+    expect(
+      Result.isFailure(
+        reproduceJevTradingSignalBatchEvidence(coldObs, coldLegacyPlan, { featureFlags: recordedFlags }),
+      ),
+    ).toBe(true)
+    // Study reproduction accepts both snapshot and v3 recorded flags and preserves sessionReentry.
+    const fromSnapshot = Result.getOrThrow(
+      reproduceJevStudyBatchEvidence(coldObs, coldLegacyPlan, { featureFlags: recordedFlags }),
+    )
+    const fromRecorded = Result.getOrThrow(
+      reproduceJevStudyBatchEvidence(coldObs, coldLegacyPlan, {
+        featureFlags: formatRecordedEntryFeatureFlags(recordedFlags),
+      }),
+    )
+    expect(fromSnapshot._tag === 'CURRENT' && fromSnapshot.signalOptions?.sessionClosedRoundTrips).toEqual(
+      closedRoundTrips,
+    )
+    expect(fromRecorded._tag === 'CURRENT' && fromRecorded.recordedFeatureFlags).toEqual(
+      formatRecordedEntryFeatureFlags(recordedFlags),
+    )
+
+    // prepareSignalStudyBatch accepts both new plans (no explicit featureFlags) and historical plans (with featureFlags).
+    const studyFx = makeXenonFixture({ minute: 1, requireBenchmark: true, trending: false })
+    const studyRangeEndMs = Date.parse(studyFx.snapshot.manifest.rangeEndAt)
+    const studyTrips = [
+      {
+        symbol: 'TSLA',
+        side: 'LONG' as const,
+        netPnlMicros: '-1000000',
+        closedAt: new Date(studyRangeEndMs - 30_000).toISOString(),
+      },
+    ]
+    const studyFlags: BaynFeatureFlags = { xenonTripleRisk: true, xenonObservedRanking: false }
+    const studyEv = makeV59DecisionEvidence(studyFx, {
+      featureFlags: studyFlags,
+      sessionClosedRoundTrips: studyTrips,
+    })
+    const { decidedAt: _d1, ...newSaved } = studyEv.evidence
+    const newScreen = Result.getOrThrow(prepareSignalStudyBatch(JSON.parse(JSON.stringify(newSaved))))
+    expect(newScreen.plan.batchId).toBe(studyEv.evidence.batchPlan.batchId)
+    expect(newScreen.modelStatus).toBe('AVAILABLE')
+    expect(newScreen.selected[SignalScreenRule.Jev]).toBe('SMH')
+    const { batchId: _studyId, featureFlags: _studyFlagsOmit, ...studyLegacyMaterial } = studyEv.evidence.batchPlan
+    const studyLegacyPlan = Result.getOrThrow(makeJevBatchPlan(studyLegacyMaterial))
+    const legacySaved = {
+      observation: JSON.parse(JSON.stringify(studyEv.evidence.observation)),
+      batchPlan: JSON.parse(JSON.stringify(studyLegacyPlan)),
+      batchResult: null,
+      featureFlags: formatRecordedEntryFeatureFlags(studyFlags),
+    }
+    const legacyScreen = Result.getOrThrow(prepareSignalStudyBatch(legacySaved))
+    expect(legacyScreen.plan.batchId).toBe(studyLegacyPlan.batchId)
+
+    // Corrupt options, mismatched hashes, and empty/all-excluded V60 batches.
+    expect(
+      Result.isFailure(
+        reproduceJevStudyBatchEvidence(coldObs, coldLegacyPlan, {
+          featureFlags: { xenonTripleRisk: 'true', xenonObservedRanking: true } as unknown as BaynFeatureFlags,
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        reproduceJevStudyBatchEvidence(
+          coldObs,
+          { ...coldLegacyPlan, batchId: '0'.repeat(64) },
+          {
+            featureFlags: recordedFlags,
+          },
+        ),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        prepareSignalStudyBatch({
+          ...legacySaved,
+          featureFlags: {
+            ...formatRecordedEntryFeatureFlags(studyFlags),
+            schemaVersion: 'bayn.jev-entry-feature-flags.v2',
+          },
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        prepareSignalStudyBatch({
+          ...JSON.parse(JSON.stringify(newSaved)),
+          featureFlags: formatRecordedEntryFeatureFlags({ xenonTripleRisk: false, xenonObservedRanking: true }),
+        }),
+      ),
+    ).toBe(true)
+
+    const allExcluded = makeV59DecisionEvidence(fx, {
+      featureFlags: recordedFlags,
+      sessionClosedRoundTrips: fx.snapshot.manifest.candidateSymbols!.flatMap((symbol) => [
+        {
+          symbol,
+          side: 'LONG' as const,
+          netPnlMicros: '-1000000',
+          closedAt: new Date(rangeEndMs - 5 * 60_000).toISOString(),
+        },
+        {
+          symbol,
+          side: 'SHORT' as const,
+          netPnlMicros: '-1000000',
+          closedAt: new Date(rangeEndMs - 5 * 60_000).toISOString(),
+        },
+      ]),
+    })
+    expect(allExcluded.batchPlan.candidates.every((c) => c.status === JevCandidatePlanStatus.Excluded)).toBe(true)
+    expect(
+      Result.getOrThrow(
+        reproduceJevStudyBatchEvidence(
+          JSON.parse(JSON.stringify(allExcluded.evidence.observation)),
+          JSON.parse(JSON.stringify(allExcluded.evidence.batchPlan)),
+        ),
+      ).plan.batchId,
+    ).toBe(allExcluded.batchPlan.batchId)
   })
 })

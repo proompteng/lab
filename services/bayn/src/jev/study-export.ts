@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto'
 import { PgClient } from '@effect/sql-pg'
 import { Data, Effect, FileSystem, Path, Result, Schema } from 'effect'
 
+import { DecisionDocumentPaths, jsonbText, jsonbValue } from '../db/jsonb-paths'
+import { RecordedEntryFeatureFlagsSchema } from '../feature-flags/catalog'
 import { canonicalHashV1Result, canonicalJsonV1Result } from '../hash'
 import {
   IsoDateSchema,
@@ -27,6 +29,7 @@ const RowSchema = Schema.Struct({
   observation: Schema.Unknown,
   plan: Schema.Unknown,
   result: Schema.NullOr(Schema.Unknown),
+  featureFlags: Schema.optionalKey(Schema.NullOr(RecordedEntryFeatureFlagsSchema)),
 })
 
 export const verifyJevStudyExportRow = (input: unknown, sessionDate: string, accountId: string) =>
@@ -35,9 +38,11 @@ export const verifyJevStudyExportRow = (input: unknown, sessionDate: string, acc
       RowSchema,
       strictParseOptions,
     )(input).pipe(Result.mapError(() => new JevStudyExportFailure({ message: 'Stored batch row is malformed' })))
-    const source = yield* reproduceJevStudyBatchEvidence(row.observation, row.plan).pipe(
-      Result.mapError(() => new JevStudyExportFailure({ message: `Batch ${row.batchId} does not reproduce` })),
-    )
+    const source = yield* reproduceJevStudyBatchEvidence(
+      row.observation,
+      row.plan,
+      row.featureFlags == null ? undefined : { featureFlags: row.featureFlags },
+    ).pipe(Result.mapError(() => new JevStudyExportFailure({ message: `Batch ${row.batchId} does not reproduce` })))
     const { observation, plan } = source
     if (
       observation.schemaVersion !== 'bayn.jev-observation.v1' ||
@@ -56,7 +61,15 @@ export const verifyJevStudyExportRow = (input: unknown, sessionDate: string, acc
         : yield* decodeJevStudyBatchResult(source, row.result).pipe(
             Result.mapError(() => new JevStudyExportFailure({ message: `Batch ${row.batchId} result is invalid` })),
           )
-    return { ...row, plan, result, purpose: observation.portfolio.purpose }
+    const { featureFlags: _rawFeatureFlags, ...baseRow } = row
+    const recordedFeatureFlags = source._tag === 'CURRENT' ? source.recordedFeatureFlags : undefined
+    return {
+      ...baseRow,
+      plan,
+      result,
+      purpose: observation.portfolio.purpose,
+      ...(recordedFeatureFlags === undefined ? {} : { featureFlags: recordedFeatureFlags }),
+    }
   })
 
 type StudyBatch = Result.Result.Success<ReturnType<typeof verifyJevStudyExportRow>>
@@ -174,8 +187,19 @@ export const exportJevStudySession = (
                 ORDER BY plan.batch_id COLLATE "C" LIMIT 1
               )
               SELECT plan.batch_id AS "batchId", plan.cycle_id AS "cycleId", plan.observation_hash AS "observationHash",
-                observation.payload AS observation, plan.payload AS plan, result.payload AS result
-              FROM selected JOIN jev_batch_plans AS plan USING (batch_id)
+                observation.payload AS observation, plan.payload AS plan, result.payload AS result,
+                CASE
+                  WHEN decision.decision_hash IS NOT NULL
+                    AND ${jsonbText('decision.document', DecisionDocumentPaths.strategySchemaVersion)} = 'bayn.jev-entry-target.v7'
+                    AND ${jsonbText('decision.document', DecisionDocumentPaths.strategyBatchId)} = plan.batch_id
+                  THEN ${jsonbValue('decision.document', DecisionDocumentPaths.strategyFeatureFlags)}
+                  ELSE NULL
+                END AS "featureFlags"
+              FROM selected
+              JOIN jev_batch_plans AS plan USING (batch_id)
+              JOIN autonomous_cycles AS cycle ON cycle.cycle_id = plan.cycle_id
+              LEFT JOIN autonomous_cycle_shadow_decisions AS decision
+                ON decision.cycle_id = cycle.cycle_id AND decision.decision_hash = cycle.decision_hash
               LEFT JOIN intraday_candidate_observations AS observation ON observation.content_hash = plan.observation_hash
               LEFT JOIN jev_batch_results AS result USING (batch_id)
             `
