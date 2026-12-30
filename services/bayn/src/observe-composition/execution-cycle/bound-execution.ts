@@ -659,6 +659,15 @@ export const executeBoundExecutionCycle = (
             Date.parse(refreshedNow) < jevBrokerEvidenceFreshUntilMs(refreshed.brokerState)
           ) {
             protection = yield* runWaitForCloseProtection(refreshed, false)
+          } else if (unconfirmedStopLimitGap) {
+            protection = {
+              _tag: 'Step',
+              step: {
+                _tag: 'Wait',
+                observedAt: refreshedNow,
+                waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION',
+              },
+            }
           }
         }
         const needsLiquidation =

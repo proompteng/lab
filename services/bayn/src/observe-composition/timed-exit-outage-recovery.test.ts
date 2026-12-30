@@ -12,6 +12,7 @@ import {
 } from '../broker/alpaca/model'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
+import { makeStrategyProtocolHashResult } from '../contracts'
 import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { TargetPlanStatus } from '../target-planner/index'
@@ -32,6 +33,8 @@ import { advanceExecutionOnce } from '../execution/advance'
 import { BrokerAccess, grantedCapitalAuthority, makeExecutionAuthority } from '../execution/authority'
 import { legacyRiskStateSchemaVersion } from '../execution/legacy-wire'
 import { bindCycleExecutionSession } from '../execution-session'
+import { regularEquitySessions } from '../market-hours'
+import { defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
@@ -3725,5 +3728,516 @@ describe('Jev timed-exit outage recovery and signaling', () => {
     expect(nonGap.refreshes).toBe(0)
     expect(nonGap.canceledIds).toEqual([])
     expect(nonGap.outcome).toMatchObject({ _tag: 'Wait', waitReason: 'JEV_POSITION_HELD' })
+  })
+
+  test('executeBoundExecutionCycle preserves exit priority on unconfirmed stop-limit gap coinciding with P2_EXIT and awaits on inexact refresh', async () => {
+    const f = makeHeldFixture(entryFillAt)
+    const session = regularEquitySessions(f.native.snapshot.manifest.calendar).find(
+      (entry) => entry.date === f.baseCycle.identity.executionSessionDate,
+    )!
+    const nowAt = utcInstantFromEpochMillis(Date.parse(session.openAt) + 330 * 60_000 + 32_000)
+    const p2EntryAt = utcInstantFromEpochMillis(Date.parse(nowAt) - 5 * 60_000)
+    const stopPriceMicros = BigInt(f.plan.levels.stopPriceMicros)
+    const stopLimitMicros = BigInt(f.plan.levels.stopLimitPriceMicros)
+    const stopPrice = Number(stopPriceMicros) / 1_000_000
+    const stopLimitPrice = Number(stopLimitMicros) / 1_000_000
+    const policyHash = Result.getOrThrow(canonicalHashV1Result(policy))
+    const p2Plan = {
+      ...f.plan,
+      levels: {
+        ...f.plan.levels,
+        maximumHoldingMinutes: defaultXenonIntradayCorePolicy.p2MidHoldMinutes,
+        source: {
+          setup: 'XENON_V2D' as const,
+          tag: 'P2_MID_SEMI' as const,
+          targetBasis: 'PROTECTIVE_BRACKET' as const,
+        },
+      },
+    }
+    const p2Protocol = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV59Document))
+    const p2Strategy = makeJevStrategyRuntime(p2Protocol, strategy.provenance)
+    const makePosAt = (observedAt: string, markMicros: bigint, quantityAtoms = qtyAtoms): Position => {
+      const base = makePosition(observedAt, entrySymbol, quantityAtoms)
+      const qty = BigInt(base.quantityAtoms)
+      const costBasis = (qty * BigInt(base.averageEntryPriceMicros)) / 1_000_000_000n
+      const value = (qty * markMicros) / 1_000_000_000n
+      return {
+        ...base,
+        costBasisMicros: costBasis.toString(),
+        marketPriceMicros: markMicros.toString(),
+        marketValueMicros: value.toString(),
+        unrealizedPnlMicros: (value - costBasis).toString(),
+      }
+    }
+    const safeMark = stopPriceMicros + 500_000n
+    const gappedMark = stopLimitMicros - 500_000n
+    const preGapRecon = makeReconciliationAt(nowAt, {
+      positions: [makePosAt(nowAt, safeMark)],
+      orders: [f.entryOrder, f.stopOrder, f.targetOrder].map((order) => ({ ...order, observedAt: nowAt })),
+    })
+    const postGapRecon = makeReconciliationAt(nowAt, {
+      positions: [makePosAt(nowAt, gappedMark)],
+      orders: [f.entryOrder, f.stopOrder, f.targetOrder].map((order) => ({ ...order, observedAt: nowAt })),
+    })
+    const inexactRecon = makeReconciliationAt(nowAt, {
+      positions: [makePosAt(nowAt, safeMark)],
+      orders: [f.entryOrder, f.stopOrder, f.targetOrder].map((order) => ({ ...order, observedAt: nowAt })),
+      accountingExact: false,
+    })
+    const p2ProtocolHash = Result.getOrThrow(makeStrategyProtocolHashResult(p2Strategy.provenance.strategy))
+    const { cycleId: _baseCycleId, ...baseIdentityMaterial } = f.baseCycle.identity
+    const p2ExecutionPolicy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(p2Protocol.executionModel))
+    const p2IdentityMaterial = {
+      ...baseIdentityMaterial,
+      strategyProtocolHash: p2ProtocolHash,
+      executionPolicy: p2ExecutionPolicy,
+    }
+    const p2CycleId = Result.getOrThrow(canonicalHashV1Result(p2IdentityMaterial))
+    const p2Cycle = Schema.decodeUnknownSync(
+      AutonomousCycleSchema,
+      strictParseOptions,
+    )({
+      ...f.baseCycle,
+      identity: {
+        ...p2IdentityMaterial,
+        cycleId: p2CycleId,
+      },
+      window: {
+        ...f.baseCycle.window,
+        submissionOpenAt: utcInstantFromEpochMillis(
+          Date.parse(f.baseCycle.window.executionOpenAt) + p2ExecutionPolicy.warmupAfterOpenMs,
+        ),
+        submissionCutoffAt: utcInstantFromEpochMillis(
+          Date.parse(f.baseCycle.window.executionCloseAt) - p2ExecutionPolicy.submissionCutoffBeforeCloseMs,
+        ),
+      },
+    })
+    const executionSession = Result.getOrThrow(
+      bindCycleExecutionSession({
+        cycle: p2Cycle,
+        executionSessionDate: p2Cycle.identity.executionSessionDate,
+        calendar: f.native.snapshot.manifest.calendar,
+        executionModel: p2Protocol.executionModel,
+        planningBrokerState: {
+          observedAt: p2EntryAt,
+          contentHash: preGapRecon.brokerState.reconciliation.contentHash,
+        },
+      }),
+    )
+    const p2ExitPolicy = {
+      ...(f.document as { readonly strategyDecision: { readonly exitPolicy: Record<string, unknown> } })
+        .strategyDecision.exitPolicy,
+      maximumHoldingMinutes: p2Plan.levels.maximumHoldingMinutes,
+      plans: { [entrySymbol]: p2Plan },
+    }
+    const doc = {
+      ...(f.document as Record<string, unknown>),
+      strategyDecision: {
+        ...(f.document as { readonly strategyDecision: Record<string, unknown> }).strategyDecision,
+        exitPolicy: p2ExitPolicy,
+      },
+      mode: Authority.Execution,
+      dispatchable: true,
+      createdAt: p2EntryAt,
+      submissionCutoffAt: p2Cycle.window.submissionCutoffAt,
+      expiresAt: p2Cycle.window.submissionCutoffAt,
+      targetPlan: {
+        status: TargetPlanStatus.Planned,
+        targets: [],
+        intentTargets: [],
+      },
+      bindings: {
+        accountId,
+        cycleId: p2Cycle.identity.cycleId,
+        qualificationRunId: p2Cycle.identity.qualificationRunId,
+        snapshotId: p2Cycle.bindings.snapshotId,
+        snapshotContentHash: 'c'.repeat(64),
+        snapshotFinalizedAt: p2EntryAt,
+        authorityGenerationHash: generationHash,
+        strategyProtocolHash: p2Cycle.identity.strategyProtocolHash,
+        strategyDecisionHash: f.entryDecisionHash,
+        policyHash,
+      },
+      executionSession,
+    } as never
+    const quoteMarket: IntradayMarketDataService = {
+      check: Effect.void,
+      verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
+      loadSnapshot: (query) =>
+        Effect.sync(() => {
+          const raw = makeIntradayMomentumTestSnapshot(
+            p2Protocol,
+            { ...query, archiveWatermarks: [] },
+            { [entrySymbol]: -0.02 },
+          )
+          return streamingFixtureFromRaw(
+            {
+              ...raw,
+              quotes: raw.quotes.map((quote) => ({
+                ...quote,
+                feed: 'iex' as const,
+                bidPrice: stopLimitPrice - 0.5,
+                askPrice: stopPrice + 1.0,
+                bidSize: 200,
+                askSize: 0,
+                eventAt: nowAt,
+                ingestedAt: nowAt,
+              })),
+            },
+            query,
+          ).snapshot
+        }),
+    }
+    const p2Prep: ObserveStartupPreparation = {
+      ...makePreparation(),
+      executionModel: p2Protocol.executionModel,
+    }
+    const runCase = async (refreshedRecon: ReconciliationPassResult, advanceOnRefreshMs = 0) => {
+      let refreshes = 0
+      const canceledReasons: (string | undefined)[] = []
+      const program = makeTestProgram({
+        cancelProtectionOrder: (_intentId, brokerOrderId, exitTarget) =>
+          Effect.sync(() => {
+            canceledReasons.push(exitTarget?.reason)
+            return {
+              _tag: 'Accepted' as const,
+              phase: 'Fresh' as const,
+              receipt: {
+                command: {
+                  intentId: f.protectionIntent.intentId,
+                  accountId,
+                  brokerOrderId,
+                  requestedAt: nowAt,
+                },
+                requestHash: 'a'.repeat(64),
+                evidence: {
+                  requestId: 'p2-gap-cancel',
+                  status: 204,
+                  contentHash: 'b'.repeat(64),
+                  observedAt: nowAt,
+                },
+              },
+            }
+          }),
+      })
+      const makePort = (recon: ReconciliationPassResult) => {
+        const base = f.makePortfolio(recon, { armed: true })
+        const hash = Result.getOrThrow(reconciledStateHash(recon.brokerState))
+        const decoded = Result.getOrThrow(
+          decodeJevPortfolio({
+            ...base,
+            exitPolicy: p2ExitPolicy,
+            entryFills: base.entryFills.map((fill) => ({ ...fill, occurredAt: p2EntryAt })),
+            brokerState: {
+              ...recon.brokerState,
+              reconciliation: {
+                ...recon.brokerState.reconciliation,
+                expectedHash: hash,
+                observedHash: hash,
+              },
+            },
+          }),
+        )
+        if (decoded.purpose !== JevPurpose.Manage) throw new Error('expected managed portfolio')
+        return decoded
+      }
+      const outcome = await Effect.runPromise(
+        TestClock.setTime(Date.parse(nowAt)).pipe(
+          Effect.andThen(
+            boundExecution.executeBoundExecutionCycle(
+              { ...makeDriverInput(quoteMarket), strategy: p2Strategy },
+              p2Prep,
+              policy,
+              p2Cycle,
+              doc,
+              {
+                read: Effect.succeed(preGapRecon),
+                refresh: Effect.gen(function* () {
+                  refreshes += 1
+                  if (advanceOnRefreshMs > 0) {
+                    yield* TestClock.adjust(advanceOnRefreshMs)
+                  }
+                  return refreshedRecon
+                }),
+              },
+              { _tag: 'Mutation', executionProgram: program },
+            ),
+          ),
+          withFixtureIntentStore({
+            read: (id) =>
+              Effect.succeed(Option.some(id === f.protectionIntent.intentId ? f.storedProtection : f.storedEntry)),
+            protectionForCycle: () => Effect.succeed([f.storedProtection]),
+          }),
+          withFixtureMutationStore({
+            latest: (id, op) =>
+              Effect.succeed(
+                op === MutationOperation.Submit
+                  ? id === f.entryIntent.intentId
+                    ? { ...f.submitEvent, intentId: f.entryIntent.intentId, brokerOrderId: f.entryOrder.brokerOrderId }
+                    : f.submitEvent
+                  : undefined,
+              ),
+          }),
+          Effect.provideService(JevPositionStore, {
+            read: ({ brokerState }) =>
+              Effect.succeed(makePort(brokerState === refreshedRecon.brokerState ? refreshedRecon : preGapRecon)),
+          }),
+          Effect.provideService(
+            BrokerRead,
+            makeBrokerReadFor(
+              () => nowAt,
+              () => Effect.die(new Error('unexpected BrokerRead')),
+            ),
+          ),
+          Effect.provideService(
+            CycleStore,
+            makeCycleStore(() => [p2Cycle]),
+          ),
+          Effect.provide(
+            makeExecutionStores(
+              () => Effect.die(new Error('unexpected reconcile')),
+              () => undefined,
+            )(() => nowAt),
+          ),
+          Effect.provide(makeUnusedJevServices()),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+      return { outcome, refreshes, canceledReasons }
+    }
+
+    // 1. Confirmed gap after 1x refresh -> ProtectiveStop wins over P2_EXIT.
+    const confirmed = await runCase(postGapRecon)
+    expect(confirmed.refreshes).toBe(1)
+    expect(confirmed.canceledReasons).toEqual([JevExitReason.ProtectiveStop])
+    expect(confirmed.outcome).toMatchObject({ _tag: 'PostMutationReconciliation' })
+
+    // 2. Noisy IEX spike (broker mark still safe after 1x refresh) -> falls through to P2_EXIT, never JEV_POSITION_HELD.
+    const noisy = await runCase(preGapRecon)
+    expect(noisy.refreshes).toBe(1)
+    expect(noisy.canceledReasons).toEqual([JevExitReason.XenonPhaseClose])
+    expect(noisy.outcome).toMatchObject({ _tag: 'PostMutationReconciliation' })
+
+    // 3. Inexact refresh after gap signal -> fails closed with JEV_POSITION_AWAITING_RECONCILIATION, never JEV_POSITION_HELD.
+    const inexact = await runCase(inexactRecon)
+    expect(inexact.refreshes).toBe(1)
+    expect(inexact.canceledReasons).toEqual([])
+    expect(inexact.outcome).toMatchObject({ _tag: 'Wait', waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION' })
+  })
+
+  test('executeBoundExecutionCycle never demotes overdue MaximumHold to JEV_POSITION_HELD when gap refresh crosses exit window', async () => {
+    const f = makeHeldFixture(entryFillAt)
+    const exitWindowMs = Date.parse(f.maximumHoldExitAt)
+    const startAt = utcInstantFromEpochMillis(exitWindowMs - 5)
+    const afterRefreshAt = utcInstantFromEpochMillis(exitWindowMs + 10)
+    const stopPriceMicros = BigInt(f.plan.levels.stopPriceMicros)
+    const stopLimitMicros = BigInt(f.plan.levels.stopLimitPriceMicros)
+    const stopPrice = Number(stopPriceMicros) / 1_000_000
+    const stopLimitPrice = Number(stopLimitMicros) / 1_000_000
+    const policyHash = Result.getOrThrow(canonicalHashV1Result(policy))
+    const makePosAt = (observedAt: string, markMicros: bigint): Position => {
+      const base = makePosition(observedAt, entrySymbol, qtyAtoms)
+      const qty = BigInt(base.quantityAtoms)
+      const costBasis = (qty * BigInt(base.averageEntryPriceMicros)) / 1_000_000_000n
+      const value = (qty * markMicros) / 1_000_000_000n
+      return {
+        ...base,
+        costBasisMicros: costBasis.toString(),
+        marketPriceMicros: markMicros.toString(),
+        marketValueMicros: value.toString(),
+        unrealizedPnlMicros: (value - costBasis).toString(),
+      }
+    }
+    const safeMark = stopPriceMicros + 500_000n
+    const preGapRecon = makeReconciliationAt(startAt, {
+      positions: [makePosAt(startAt, safeMark)],
+      orders: [f.entryOrder, f.stopOrder, f.targetOrder].map((order) => ({ ...order, observedAt: startAt })),
+    })
+    const refreshedSafeRecon = makeReconciliationAt(afterRefreshAt, {
+      positions: [makePosAt(afterRefreshAt, safeMark)],
+      orders: [f.entryOrder, f.stopOrder, f.targetOrder].map((order) => ({ ...order, observedAt: afterRefreshAt })),
+    })
+    const refreshedInexactRecon = makeReconciliationAt(afterRefreshAt, {
+      positions: [makePosAt(afterRefreshAt, safeMark)],
+      orders: [f.entryOrder, f.stopOrder, f.targetOrder].map((order) => ({ ...order, observedAt: afterRefreshAt })),
+      accountingExact: false,
+    })
+    const executionSession = Result.getOrThrow(
+      bindCycleExecutionSession({
+        cycle: f.baseCycle,
+        executionSessionDate: f.baseCycle.identity.executionSessionDate,
+        calendar: f.native.snapshot.manifest.calendar,
+        executionModel: f.native.protocol.executionModel,
+        planningBrokerState: {
+          observedAt: entryFillAt,
+          contentHash: preGapRecon.brokerState.reconciliation.contentHash,
+        },
+      }),
+    )
+    const doc = {
+      ...(f.document as Record<string, unknown>),
+      mode: Authority.Execution,
+      dispatchable: true,
+      createdAt: entryFillAt,
+      submissionCutoffAt: f.baseCycle.window.submissionCutoffAt,
+      expiresAt: f.baseCycle.window.submissionCutoffAt,
+      targetPlan: { status: TargetPlanStatus.Planned, targets: [], intentTargets: [] },
+      bindings: {
+        accountId,
+        cycleId: f.baseCycle.identity.cycleId,
+        qualificationRunId: f.baseCycle.identity.qualificationRunId,
+        snapshotId: f.baseCycle.bindings.snapshotId,
+        snapshotContentHash: 'c'.repeat(64),
+        snapshotFinalizedAt: entryFillAt,
+        authorityGenerationHash: generationHash,
+        strategyProtocolHash: f.baseCycle.identity.strategyProtocolHash,
+        strategyDecisionHash: f.entryDecisionHash,
+        policyHash,
+      },
+      executionSession,
+    } as never
+    const quoteMarket: IntradayMarketDataService = {
+      check: Effect.void,
+      verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
+      loadSnapshot: (query) =>
+        Effect.sync(() => {
+          const raw = makeIntradayMomentumTestSnapshot(
+            f.native.protocol,
+            { ...query, archiveWatermarks: [] },
+            { [entrySymbol]: -0.02 },
+          )
+          return streamingFixtureFromRaw(
+            {
+              ...raw,
+              quotes: raw.quotes.map((quote) => ({
+                ...quote,
+                feed: 'iex' as const,
+                bidPrice: stopLimitPrice - 0.5,
+                askPrice: stopPrice + 1.0,
+                bidSize: 200,
+                askSize: 0,
+                eventAt: startAt,
+                ingestedAt: startAt,
+              })),
+            },
+            query,
+          ).snapshot
+        }),
+    }
+    const runCase = async (refreshedRecon: ReconciliationPassResult) => {
+      let refreshes = 0
+      const canceledReasons: (string | undefined)[] = []
+      const program = makeTestProgram({
+        cancelProtectionOrder: (_intentId, brokerOrderId, exitTarget) =>
+          Effect.sync(() => {
+            canceledReasons.push(exitTarget?.reason)
+            return {
+              _tag: 'Accepted' as const,
+              phase: 'Fresh' as const,
+              receipt: {
+                command: {
+                  intentId: f.protectionIntent.intentId,
+                  accountId,
+                  brokerOrderId,
+                  requestedAt: afterRefreshAt,
+                },
+                requestHash: 'a'.repeat(64),
+                evidence: {
+                  requestId: 'maxhold-gap-cancel',
+                  status: 204,
+                  contentHash: 'b'.repeat(64),
+                  observedAt: afterRefreshAt,
+                },
+              },
+            }
+          }),
+      })
+      const makePort = (recon: ReconciliationPassResult) => {
+        const base = f.makePortfolio(recon, { armed: true })
+        const hash = Result.getOrThrow(reconciledStateHash(recon.brokerState))
+        const decoded = Result.getOrThrow(
+          decodeJevPortfolio({
+            ...base,
+            brokerState: {
+              ...recon.brokerState,
+              reconciliation: { ...recon.brokerState.reconciliation, expectedHash: hash, observedHash: hash },
+            },
+          }),
+        )
+        if (decoded.purpose !== JevPurpose.Manage) throw new Error('expected managed portfolio')
+        return decoded
+      }
+      const outcome = await Effect.runPromise(
+        TestClock.setTime(Date.parse(startAt)).pipe(
+          Effect.andThen(
+            boundExecution.executeBoundExecutionCycle(
+              makeDriverInput(quoteMarket),
+              makePreparation(),
+              policy,
+              f.baseCycle,
+              doc,
+              {
+                read: Effect.succeed(preGapRecon),
+                refresh: Effect.gen(function* () {
+                  refreshes += 1
+                  yield* TestClock.setTime(Date.parse(afterRefreshAt))
+                  return refreshedRecon
+                }),
+              },
+              { _tag: 'Mutation', executionProgram: program },
+            ),
+          ),
+          withFixtureIntentStore({
+            read: (id) =>
+              Effect.succeed(Option.some(id === f.protectionIntent.intentId ? f.storedProtection : f.storedEntry)),
+            protectionForCycle: () => Effect.succeed([f.storedProtection]),
+          }),
+          withFixtureMutationStore({
+            latest: (id, op) =>
+              Effect.succeed(
+                op === MutationOperation.Submit
+                  ? id === f.entryIntent.intentId
+                    ? { ...f.submitEvent, intentId: f.entryIntent.intentId, brokerOrderId: f.entryOrder.brokerOrderId }
+                    : f.submitEvent
+                  : undefined,
+              ),
+          }),
+          Effect.provideService(JevPositionStore, {
+            read: ({ brokerState }) =>
+              Effect.succeed(makePort(brokerState === refreshedRecon.brokerState ? refreshedRecon : preGapRecon)),
+          }),
+          Effect.provideService(
+            BrokerRead,
+            makeBrokerReadFor(
+              () => afterRefreshAt,
+              () => Effect.die(new Error('unexpected BrokerRead')),
+            ),
+          ),
+          Effect.provideService(
+            CycleStore,
+            makeCycleStore(() => [f.baseCycle]),
+          ),
+          Effect.provide(
+            makeExecutionStores(
+              () => Effect.die(new Error('unexpected reconcile')),
+              () => undefined,
+            )(() => afterRefreshAt),
+          ),
+          Effect.provide(makeUnusedJevServices()),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+      return { outcome, refreshes, canceledReasons }
+    }
+
+    const exact = await runCase(refreshedSafeRecon)
+    expect(exact.refreshes).toBe(1)
+    expect(exact.canceledReasons).toEqual([JevExitReason.MaximumHold])
+    expect(exact.outcome).toMatchObject({ _tag: 'PostMutationReconciliation' })
+
+    const inexact = await runCase(refreshedInexactRecon)
+    expect(inexact.refreshes).toBe(1)
+    expect(inexact.canceledReasons).toEqual([])
+    expect(inexact.outcome).toMatchObject({ _tag: 'Wait', waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION' })
   })
 })

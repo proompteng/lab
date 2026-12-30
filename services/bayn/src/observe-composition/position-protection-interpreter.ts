@@ -1191,11 +1191,11 @@ export const advancePositionProtection = (request: {
         )
         prices = { ...prices, stopLimitPriceMicros: resolvedAdaptiveStop.stopLimitPriceMicros }
       }
-      const action = decidePositionProtection({
+      const protectionDecisionInput = {
         ...(!be30 || group?.verifiedRatchet === undefined ? {} : { verifiedRatchet: group.verifiedRatchet }),
         plan,
         prices,
-        entry: { _tag: 'Settled' },
+        entry: { _tag: 'Settled' as const },
         quantityAtoms,
         protection,
         exitDue: request.closeDue,
@@ -1217,7 +1217,8 @@ export const advancePositionProtection = (request: {
         fillAnchored,
         observedAt,
         ...(regularCloseAt === undefined ? {} : { regularCloseAt }),
-      })
+      }
+      let action = decidePositionProtection(protectionDecisionInput)
       const openSymbolStopOrderCount = open.filter((order) => order.orderType === OrderType.StopLimit).length
       const be30Candidate: Be30Candidate | undefined =
         be30 &&
@@ -1236,12 +1237,6 @@ export const advancePositionProtection = (request: {
           ? { group, openSymbolStopOrderCount, hold: management.details.positionHold }
           : undefined
       if (action._tag === 'Wait' && action.reason === 'IEX_STOP_UNCONFIRMED' && management._tag === 'Exit') {
-        if (
-          protection._tag === 'Armed' &&
-          hasExecutableStopLimitGapBreach(management.target, plan, protection.stopLimitPriceMicros)
-        ) {
-          request.onUnconfirmedStopLimitGap?.()
-        }
         const targetPortfolio = management.target.evidence.portfolio
         const firstFill =
           targetPortfolio.purpose === JevPurpose.Manage
@@ -1259,20 +1254,60 @@ export const advancePositionProtection = (request: {
           firstFill !== undefined && targetPortfolio.purpose === JevPurpose.Manage
             ? jevMaximumHoldSchedule(firstFill.occurredAt, plan, protocol)
             : undefined
-        yield* Effect.logInfo('Holding armed native protection while IEX opposite quote stays clear of stop').pipe(
-          Effect.annotateLogs({
-            cycleId: cycle.identity.cycleId,
-            symbol: plan.levels.symbol,
-            exitSide,
-            protectionIntentId: protection._tag === 'Armed' ? protection.intentId : '',
-          }),
-        )
-        management = {
-          _tag: 'Wait',
-          details: {
-            waitReason: 'JEV_POSITION_HELD',
-            ...(schedule === undefined ? {} : { ...schedule, maximumHoldEvaluatedAt: management.target.observedAt }),
-          },
+        const exitAt = schedule?.maximumHoldExitAt ?? schedule?.maximumHoldDueAt
+        const maximumHoldNowDue = exitAt !== undefined && (yield* currentUtcInstant) >= exitAt
+        const gapBreach =
+          protection._tag === 'Armed' &&
+          hasExecutableStopLimitGapBreach(management.target, plan, protection.stopLimitPriceMicros)
+        let suppressDowngrade = false
+        if (!maximumHoldNowDue && gapBreach && request.onUnconfirmedStopLimitGap !== undefined) {
+          request.onUnconfirmedStopLimitGap()
+        } else if (
+          manageOpenPosition &&
+          !brokerManagedExits &&
+          input.intradayMarketData !== undefined &&
+          document.executionSession !== undefined
+        ) {
+          const fallback = yield* evaluateJevPositionManagement({
+            cycle,
+            entryDecisionHash: document.contentHash,
+            authorityGenerationHash: input.authorityGenerationHash,
+            protocol,
+            calendar: document.executionSession.calendar,
+            brokerState: state,
+            marketData: input.intradayMarketData,
+            symbol,
+            suppressProtectiveStop: true,
+          })
+          if (fallback._tag === 'Exit') {
+            management = fallback
+            action = decidePositionProtection({ ...protectionDecisionInput, exitTarget: fallback.target })
+            suppressDowngrade = true
+          } else if (fallback._tag === 'Wait' && fallback.details.waitReason !== 'JEV_POSITION_HELD') {
+            management = fallback
+            if (fallback.details.waitReason === 'JEV_POSITION_AWAITING_RECONCILIATION') {
+              pushWait(symbol, fallback.details)
+              continue
+            }
+            suppressDowngrade = true
+          }
+        }
+        if (!suppressDowngrade && management._tag === 'Exit') {
+          yield* Effect.logInfo('Holding armed native protection while IEX opposite quote stays clear of stop').pipe(
+            Effect.annotateLogs({
+              cycleId: cycle.identity.cycleId,
+              symbol: plan.levels.symbol,
+              exitSide,
+              protectionIntentId: protection._tag === 'Armed' ? protection.intentId : '',
+            }),
+          )
+          management = {
+            _tag: 'Wait',
+            details: {
+              waitReason: 'JEV_POSITION_HELD',
+              ...(schedule === undefined ? {} : { ...schedule, maximumHoldEvaluatedAt: management.target.observedAt }),
+            },
+          }
         }
       }
       // Even a terminal parent can leave children pending. Liquidation requires a new observation

@@ -369,15 +369,23 @@ export const settleCompletedBrokerObservationPoll = <R>(
 export const probePendingProtectionRelease = <E, R>(
   accountId: string,
   claimId: string,
-  probeCycle: (cycleId: string, claimId: string) => Effect.Effect<ProtectionReleaseProbeResult | undefined, E, R>,
+  probeCycle: (
+    cycleId: string,
+    claimId: string,
+    onRejection?: (reason: string) => void,
+  ) => Effect.Effect<ProtectionReleaseProbeResult | undefined, E, R>,
 ) =>
   Effect.gen(function* () {
     const retained = yield* readProtectionReleaseReferenceByClaim(accountId, claimId)
     if (retained !== undefined) return { cycleId: retained.cycleId, proof: retained }
     const cycleId = yield* readPendingProtectionReleaseCycleId(accountId)
     if (cycleId === undefined) return undefined
-    const result = yield* probeCycle(cycleId, claimId)
-    return { cycleId, ...result }
+    let rejectionReason: string | undefined
+    const result = yield* probeCycle(cycleId, claimId, (reason) => {
+      rejectionReason = reason
+    })
+    if (result !== undefined) return { cycleId, ...result }
+    return rejectionReason === 'cancel-pair' ? { cycleId } : undefined
   })
 
 export const runSourceEventProjectionWithFenceRetry = <A, E, R>(
@@ -513,7 +521,7 @@ export const acquireBrokerObservationRuntime = (
             : observationUnavailable('Durable Activity SSE storage is unavailable', cause),
         ),
       )
-    const probeProtectionCycle = (cycleId: string, claimId: string) =>
+    const probeProtectionCycle = (cycleId: string, claimId: string, onRejection?: (reason: string) => void) =>
       Effect.gen(function* () {
         const accountId = plan.config.alpaca.expectedAccountId
         const retained = yield* readProtectionReleaseReference(accountId, cycleId, claimId)
@@ -523,6 +531,7 @@ export const acquireBrokerObservationRuntime = (
           coalescingDelayMs,
           maximumReadMs,
           maximumAgeMs: config.maxAgeMs,
+          ...(onRejection === undefined ? {} : { onRejection }),
         })
         if (basis === undefined) return undefined
         const now = yield* Clock.currentTimeMillis

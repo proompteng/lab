@@ -421,6 +421,32 @@ const verifyPostReconciliationCancelEvents = (
       pendingOrderEventIds.add(row.eventId)
     }
 
+    const [fillViolation] = yield* sql`
+      SELECT 1 AS hit
+      FROM broker_events e
+      JOIN fills f ON f.event_id = e.event_id AND f.account_id = e.account_id
+      LEFT JOIN accounting_receipts r ON r.broker_event_id = f.event_id AND r.intent_id = f.intent_id
+      WHERE e.account_id = ${command.accountId}
+        AND e.observed_at >= ${state.reconciliation.reconciledAt}::timestamptz
+        AND (
+          e.observed_at > ${state.reconciliation.reconciledAt}::timestamptz
+          OR e.occurred_at > ${state.reconciliation.reconciledAt}::timestamptz
+          OR r.recorded_at IS NULL
+          OR r.recorded_at > ${command.requestedAt}::timestamptz
+          ${
+            input.readback === undefined
+              ? sql``
+              : sql`
+                OR e.occurred_at > ${input.readback.checkedAt}::timestamptz
+                OR e.observed_at > ${input.readback.checkedAt}::timestamptz
+                OR e.occurred_at > ${input.readback.root.evidence.observedAt}::timestamptz
+              `
+          }
+        )
+      LIMIT 1
+    `
+    if (fillViolation !== undefined) return brokerEvent('broker-fill')
+
     const notificationRows = yield* sql`
       SELECT s.event_kind AS "eventKind",
              s.notification::text AS notification,
@@ -588,6 +614,7 @@ export const readPendingProtectionReleaseCycleId = (accountId: string) =>
         AND e.reconciliation_id = lr.reconciliation_id
         AND e.content_hash = lc.exit_target #>> '{evidence,portfolio,brokerState,reconciliation,contentHash}'
       WHERE lc.exit_target IS NOT NULL
+        AND lc.requested_at < (lc.exit_target ->> 'commitDeadlineAt')::timestamptz
         AND NOT EXISTS (
           SELECT 1 FROM protection_release_proofs p
           WHERE p.intent_id = lc.intent_id
@@ -598,6 +625,52 @@ export const readPendingProtectionReleaseCycleId = (accountId: string) =>
           SELECT 1 FROM autonomous_cycle_paper_closures closure
           WHERE closure.cycle_id = lc.cycle_id
         )
+        AND NOT EXISTS (
+          SELECT 1 FROM broker_events be
+          WHERE be.account_id = lc.account_id
+            AND be.observed_at >= e.reconciled_at
+            AND (
+              (be.event_kind <> 'ORDER' AND (be.observed_at > e.reconciled_at OR be.occurred_at > e.reconciled_at))
+              OR EXISTS (
+                SELECT 1 FROM fills f
+                LEFT JOIN accounting_receipts ar ON ar.broker_event_id = f.event_id AND ar.intent_id = f.intent_id
+                WHERE f.event_id = be.event_id
+                  AND f.account_id = be.account_id
+                  AND (
+                    be.observed_at > e.reconciled_at
+                    OR be.occurred_at > e.reconciled_at
+                    OR ar.recorded_at IS NULL
+                    OR ar.recorded_at > lc.requested_at
+                  )
+              )
+            )
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM broker_activity_events bae
+          WHERE bae.account_id = lc.account_id
+            AND bae.recorded_at > e.reconciled_at
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM mutation_events me
+          JOIN intents mi USING (intent_id)
+          WHERE mi.account_id = lc.account_id
+            AND me.occurred_at >= e.reconciled_at
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM broker_source_events bse
+          LEFT JOIN broker_source_event_projections bsep USING (account_id, event_id)
+          WHERE bse.account_id = lc.account_id
+            AND bse.recorded_at >= e.reconciled_at
+            AND (
+              bse.event_kind <> 'TradeUpdate'
+              OR bsep.fill_event_id IS NOT NULL
+              OR (bsep.outcome IS NOT NULL AND bsep.outcome <> 'PROJECTED')
+              OR (
+                bsep.outcome IS NULL
+                AND COALESCE(bse.notification ->> 'frameJson', '') !~ '"event"[[:space:]]*:[[:space:]]*"(canceled|pending_cancel)"'
+              )
+            )
+        )
     `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(PendingProtectionCycleRows, strictParseOptions)))
     return row?.cycleId
   })
@@ -606,10 +679,18 @@ export const readPendingProtectionReleaseCycleId = (accountId: string) =>
 export const readProtectionReleaseBasis = (
   accountId: string,
   cycleId: string,
-  probe?: { readonly coalescingDelayMs: number; readonly maximumReadMs: number; readonly maximumAgeMs: number },
+  probe?: {
+    readonly coalescingDelayMs: number
+    readonly maximumReadMs: number
+    readonly maximumAgeMs: number
+    readonly onRejection?: (reason: string) => void
+  },
 ) =>
   Effect.gen(function* () {
-    const reject = (reason: string) => rejectProtectionProbe(reason, probe !== undefined)
+    const reject = (reason: string) => {
+      probe?.onRejection?.(reason)
+      return rejectProtectionProbe(reason, probe !== undefined)
+    }
     const sql = yield* PgClient.PgClient
     const [latch] = yield* sql`
       WITH latest AS (
