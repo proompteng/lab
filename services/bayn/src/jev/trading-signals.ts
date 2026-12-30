@@ -1237,8 +1237,12 @@ export const resolveXenonV59LiveSignalOptions = (
       graceMinutes: 2 as const,
       ...history,
       ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
-      peerIndexFor: (signalLookbackStartMinute: number) =>
-        indexedXenonPeers(snapshot, { signalLookbackStartMinute, signalMinute }, index),
+      ...(isV60PaperXenonProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true
+        ? {
+            peerIndexFor: (signalLookbackStartMinute: number) =>
+              indexedXenonPeers(snapshot, { signalLookbackStartMinute, signalMinute }, index),
+          }
+        : {}),
       eligibleCandidate: (symbol, side) =>
         filledSet.has(symbol)
           ? true

@@ -274,6 +274,45 @@ export const observedP2ContinuationRejection = (input: {
 const compareBenchmarks = (a: ObservedOpportunity, b: ObservedOpportunity) =>
   a.spreadBps - b.spreadBps || b.dvolUsd - a.dvolUsd || b.windowDollarVolumeUsd - a.windowDollarVolumeUsd || a.si - b.si
 
+export const selectObservedP2BasketLegs = (input: {
+  readonly side: 1 | -1
+  readonly rankedCoreCandidates: readonly XenonObservedRankedCandidate[]
+  readonly rankedEtfCandidates: readonly XenonObservedRankedCandidate[]
+  readonly preferIndependent?: XenonExposurePreference
+}): {
+  readonly coreLegs: readonly XenonObservedRankedCandidate[]
+  readonly etfLegs: readonly XenonObservedRankedCandidate[]
+} => {
+  const config = OBSERVED_P2_RANKING_CONFIG
+  let selected: XenonObservedRankedCandidate[] = []
+  const clusterCounts = new Map<XenonCluster, number>()
+  for (const candidate of input.rankedCoreCandidates) {
+    if (selected.length >= config.maxCoreLegs) break
+    const count = clusterCounts.get(candidate.cluster) ?? 0
+    if (count >= config.maxCoreLegsPerCluster) continue
+    selected.push(candidate)
+    clusterCounts.set(candidate.cluster, count + 1)
+  }
+
+  selected.push(...input.rankedEtfCandidates.slice(0, config.maxEtfLegs))
+  if (input.preferIndependent !== undefined) {
+    const orderSide: XenonOrderSide = input.side > 0 ? 'LONG' : 'SHORT'
+    const pinned = selected.filter((leg) => leg.pinned)
+    const held = pinned.map((leg) => ({ symbol: leg.sym, side: orderSide }))
+    const slots = selected
+      .filter((leg) => !leg.pinned)
+      .map((leader) => {
+        const pool = leader.cluster === 'BROAD_INDEX' ? input.rankedEtfCandidates : input.rankedCoreCandidates
+        const alternatives = pool.filter((leg) => leg.cluster === leader.cluster && !selected.includes(leg))
+        return { leader, alternatives }
+      })
+    selected = [...pinned, ...input.preferIndependent(slots, orderSide, held)]
+  }
+  const coreLegs = selected.filter((leg) => leg.cluster !== 'BROAD_INDEX').sort(compareRankedCandidates)
+  const etfLegs = selected.filter((leg) => leg.cluster === 'BROAD_INDEX')
+  return { coreLegs, etfLegs }
+}
+
 export const selectObservedP2Candidates = (input: {
   readonly policy: XenonIntradayCorePolicy
   readonly symbols: readonly XenonSymbolMeta[]
@@ -430,35 +469,15 @@ export const selectObservedP2Candidates = (input: {
 
   if (!admitted) return emptySelection(rqBps, rqBenchmarkAtr10Bps, shortEligibilitySymbols)
   const rankedCoreCandidates = corePool.sort(compareRankedCandidates)
-  let selected: XenonObservedRankedCandidate[] = []
-  const clusterCounts = new Map<XenonCluster, number>()
-  for (const candidate of rankedCoreCandidates) {
-    if (selected.length >= config.maxCoreLegs) break
-    const count = clusterCounts.get(candidate.cluster) ?? 0
-    if (count >= config.maxCoreLegsPerCluster) continue
-    selected.push(candidate)
-    clusterCounts.set(candidate.cluster, count + 1)
-  }
   const rankedEtfCandidates = etfPool.sort(compareRankedCandidates)
-
-  selected.push(...rankedEtfCandidates.slice(0, config.maxEtfLegs))
-  if (input.preferIndependent !== undefined) {
-    const orderSide: XenonOrderSide = side > 0 ? 'LONG' : 'SHORT'
-    const pinned = selected.filter((leg) => leg.pinned)
-    const held = pinned.map((leg) => ({ symbol: leg.sym, side: orderSide }))
-    const slots = selected
-      .filter((leg) => !leg.pinned)
-      .map((leader) => {
-        const pool = leader.cluster === 'BROAD_INDEX' ? rankedEtfCandidates : rankedCoreCandidates
-        const alternatives = pool.filter((leg) => leg.cluster === leader.cluster && !selected.includes(leg))
-        return { leader, alternatives }
-      })
-    selected = [...pinned, ...input.preferIndependent(slots, orderSide, held)]
-  }
-  const coreLegs = selected.filter((leg) => leg.cluster !== 'BROAD_INDEX').sort(compareRankedCandidates)
-  const etfLegs = selected.filter((leg) => leg.cluster === 'BROAD_INDEX')
+  const { coreLegs, etfLegs } = selectObservedP2BasketLegs({
+    side,
+    rankedCoreCandidates,
+    rankedEtfCandidates,
+    ...(input.preferIndependent === undefined ? {} : { preferIndependent: input.preferIndependent }),
+  })
   const netSignalBpsBySymbol = new Map<string, number>()
-  for (const leg of selected) {
+  for (const leg of [...coreLegs, ...etfLegs]) {
     if (!leg.pinned) netSignalBpsBySymbol.set(leg.sym, side * leg.netRet30Bps)
   }
 

@@ -560,7 +560,7 @@ export const selectFundedXenonBasket = (
       const window = plan.featureContexts[0]
       const directional = rolling || pending.every((order) => order.tag === 'F3_W1B_ETF')
       const allowed =
-        directional && window !== undefined
+        pending.length > 0 && directional && window !== undefined
           ? independentXenonChoices({
               choices,
               held: heldDirectionBySymbol,

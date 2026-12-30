@@ -55,6 +55,7 @@ import {
 } from './session-reentry-policy'
 import { portfolioRiskPolicyForProtocol, v52CandidateSymbols } from './v47-equity-policy'
 import { preferIndependentXenonLegs } from './xenon-concentration'
+import type { XenonExposurePreference } from '../strategy/xenon-intraday-core/observed-ranking'
 import { XenonHistorySchema, type XenonHistory } from './xenon-history'
 import type { PeerContextIndex } from './xenon-peer-context'
 
@@ -758,19 +759,30 @@ export const evaluateXenonPlanWithFullBasket = (
       ),
     )
   }
-  const peers =
-    observedRankingEnabled && originatingMinute !== 1 ? options?.peerIndexFor?.(signalLookbackStartMinute) : null
+  let peerResolved = false
+  let resolvedPrefer: XenonExposurePreference | null = null
+  const preferIndependent: XenonExposurePreference | undefined =
+    observedRankingEnabled && originatingMinute !== 1 && protocol !== undefined && options?.peerIndexFor !== undefined
+      ? (slots, side, held) => {
+          if (slots.length === 0) return []
+          if (!peerResolved) {
+            peerResolved = true
+            const peers = options.peerIndexFor!(signalLookbackStartMinute)
+            resolvedPrefer =
+              peers == null
+                ? null
+                : preferIndependentXenonLegs(
+                    peers,
+                    originatingMinute,
+                    phaseTwo,
+                    portfolioRiskPolicyForProtocol(protocol, riskMultiplier === XENON_TRIPLE_RISK_MULTIPLIER),
+                  )
+          }
+          return resolvedPrefer === null ? slots.map((slot) => slot.leader) : resolvedPrefer(slots, side, held)
+        }
+      : undefined
   const executionEligibility = {
-    ...(peers == null || protocol === undefined
-      ? {}
-      : {
-          preferIndependent: preferIndependentXenonLegs(
-            peers,
-            originatingMinute,
-            phaseTwo,
-            portfolioRiskPolicyForProtocol(protocol, riskMultiplier === XENON_TRIPLE_RISK_MULTIPLIER),
-          ),
-        }),
+    ...(preferIndependent === undefined ? {} : { preferIndependent }),
     ...(eligibleCandidate === undefined ? {} : { eligibleCandidate }),
     ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
   }
