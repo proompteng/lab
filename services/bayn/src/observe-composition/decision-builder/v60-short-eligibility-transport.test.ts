@@ -945,7 +945,13 @@ const verifyShortSubmitGuard = (
       maxDailyTradedNotionalMicros: policy.maxDailyTradedNotionalMicros,
       dayStartEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
       peakEquityMicros: overrides?.peakEquityMicrosOverride ?? PAPER_ACCOUNT_EQUITY_MICROS,
+      sessionDrawdown: {
+        highWaterEquityMicros: PAPER_ACCOUNT_EQUITY_MICROS,
+        maxDrawdownBpsFloor: 0,
+        priorDenial: false,
+      },
       maxDrawdownMicros: policy.maxDrawdownMicros,
+      committedShortBidMicros: BigInt(risk.facts!.state.referencePriceMicros),
       ...tripleRiskContext,
     },
   )
