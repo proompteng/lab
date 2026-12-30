@@ -452,6 +452,7 @@ const makeDurableHarness = () => {
       ) => ReturnType<typeof makeOpeningScenario>['equityShortEligibility']
       readonly admissionDeadlineAt?: number
       readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
+      readonly sessionIncompleteSymbols?: readonly string[]
       readonly xenonFilledSymbols?: readonly string[]
       readonly xenonWindowFills?: readonly {
         readonly cycleId: string
@@ -496,6 +497,9 @@ const makeDurableHarness = () => {
               ...(options.sessionClosedRoundTrips === undefined
                 ? {}
                 : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
+              ...(options.sessionIncompleteSymbols === undefined
+                ? {}
+                : { sessionIncompleteSymbols: options.sessionIncompleteSymbols }),
               ...(options.admissionDeadlineAt === undefined
                 ? {}
                 : { admissionDeadlineAt: options.admissionDeadlineAt }),
@@ -1646,5 +1650,162 @@ describe('opening precommit snapshot selection', () => {
       .map((c) => c.symbol)
     expect(requested.length).toBeGreaterThanOrEqual(1)
     expect(requested).not.toContain('AAPL')
+  })
+
+  test('opening precommit coordinates reentry history, partial short eligibility, and pinned F1 grace completion', async () => {
+    const megacapQuoteFor = (tightenMega?: string) => (sym: string, close: number, q: RawFixtureQuote) => {
+      if (sym === tightenMega) return wideQuote(close, q, 1.0)
+      return portfolioRiskClusterForSymbol(sym) === 'MEGACAP_TECH' ? wideQuote(close, q, 2.5) : q
+    }
+
+    const hIncomplete = makeDurableHarness()
+    const rIncomplete = await hIncomplete.run(makeOpeningScenario({ minute: 1, quoteFor: megacapQuoteFor() }), {
+      sessionIncompleteSymbols: [...MEGACAP_SYMBOLS].sort(),
+    })
+    expect(rIncomplete._tag).toBe('Success')
+    expect(hIncomplete.beginCalls).toBe(1)
+    expect(hIncomplete.providerCalls).toBe(0)
+    expect(hIncomplete.committedPlan!.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)).toEqual(
+      [],
+    )
+
+    const hPartial = makeDurableHarness()
+    const rPartial = await hPartial.run(
+      makeOpeningScenario({
+        minute: 1,
+        mutateShortEligibility: (base) =>
+          Object.fromEntries(
+            Object.entries(base)
+              .filter(([sym]) => sym !== 'MSFT')
+              .map(([sym, rec]) =>
+                portfolioRiskClusterForSymbol(sym) === 'MEGACAP_TECH'
+                  ? [sym, { ...rec, shortable: false, easyToBorrow: false }]
+                  : [sym, rec],
+              ),
+          ),
+      }),
+    )
+    expect(rPartial._tag).toBe('Failure')
+    if (rPartial._tag === 'Failure') {
+      expect(rPartial.failure).toMatchObject({
+        _tag: 'JevAwaitingEvidence',
+        readiness: DecisionReadinessReason.NoEligibleCandidate,
+      })
+    }
+    expect(hPartial.beginCalls).toBe(0)
+    expect(hPartial.providerCalls).toBe(0)
+
+    const hAllDenied = makeDurableHarness()
+    const rAllDenied = await hAllDenied.run(
+      makeOpeningScenario({
+        minute: 1,
+        mutateShortEligibility: (base) =>
+          Object.fromEntries(
+            Object.entries(base).map(([sym, rec]) =>
+              portfolioRiskClusterForSymbol(sym) === 'MEGACAP_TECH'
+                ? [sym, { ...rec, shortable: false, easyToBorrow: false }]
+                : [sym, rec],
+            ),
+          ),
+      }),
+    )
+    expect(rAllDenied._tag).toBe('Success')
+    expect(hAllDenied.beginCalls).toBe(1)
+    expect(hAllDenied.providerCalls).toBe(0)
+    expect(hAllDenied.committedPlan!.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)).toEqual(
+      [],
+    )
+
+    const windowFills = [
+      {
+        cycleId: 'other-cycle-id',
+        symbol: 'NVDA',
+        authorityGenerationHash: 'b'.repeat(64),
+        protectionIntentIds: ['1'.padStart(64, '0')],
+      },
+    ]
+    const hPinWide = makeDurableHarness()
+    const rPinWide = await hPinWide.run(
+      makeOpeningScenario({
+        minute: 2,
+        quoteFor: megacapQuoteFor(),
+        heldPositions: [{ symbol: 'NVDA', side: 'LONG' }],
+        xenonFilledSymbols: ['NVDA'],
+      }),
+      { xenonFilledSymbols: ['NVDA'], xenonWindowFills: windowFills },
+    )
+    expect(rPinWide._tag).toBe('Failure')
+    if (rPinWide._tag === 'Failure') {
+      expect(rPinWide.failure).toMatchObject({
+        _tag: 'JevAwaitingEvidence',
+        readiness: DecisionReadinessReason.NoEligibleCandidate,
+      })
+    }
+    expect(hPinWide.beginCalls).toBe(0)
+    expect(hPinWide.providerCalls).toBe(0)
+
+    const hPinMissingBorrow = makeDurableHarness()
+    const rPinMissingBorrow = await hPinMissingBorrow.run(
+      makeOpeningScenario({
+        minute: 2,
+        quoteFor: megacapQuoteFor('MSFT'),
+        heldPositions: [{ symbol: 'NVDA', side: 'LONG' }],
+        xenonFilledSymbols: ['NVDA'],
+        mutateShortEligibility: (base) => {
+          const copy = { ...base }
+          delete copy['MSFT']
+          return copy
+        },
+      }),
+      { xenonFilledSymbols: ['NVDA'], xenonWindowFills: windowFills },
+    )
+    expect(rPinMissingBorrow._tag).toBe('Failure')
+    if (rPinMissingBorrow._tag === 'Failure') {
+      expect(rPinMissingBorrow.failure).toMatchObject({
+        _tag: 'JevAwaitingEvidence',
+        readiness: DecisionReadinessReason.NoEligibleCandidate,
+      })
+    }
+    expect(hPinMissingBorrow.beginCalls).toBe(0)
+    expect(hPinMissingBorrow.providerCalls).toBe(0)
+
+    const hPinOk = makeDurableHarness()
+    const rPinOk = await hPinOk.run(
+      makeOpeningScenario({
+        minute: 2,
+        quoteFor: megacapQuoteFor('MSFT'),
+        heldPositions: [{ symbol: 'NVDA', side: 'LONG' }],
+        xenonFilledSymbols: ['NVDA'],
+      }),
+      { xenonFilledSymbols: ['NVDA'], xenonWindowFills: windowFills },
+    )
+    expect(rPinOk._tag).toBe('Success')
+    expect(hPinOk.beginCalls).toBe(1)
+    expect(
+      hPinOk
+        .committedPlan!.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)
+        .map((c) => c.symbol),
+    ).toEqual(['MSFT'])
+
+    const hPinBlocked = makeDurableHarness()
+    const rPinBlocked = await hPinBlocked.run(
+      makeOpeningScenario({
+        minute: 2,
+        quoteFor: megacapQuoteFor('MSFT'),
+        heldPositions: [{ symbol: 'NVDA', side: 'LONG' }],
+        xenonFilledSymbols: ['NVDA'],
+      }),
+      {
+        xenonFilledSymbols: ['NVDA'],
+        xenonWindowFills: windowFills,
+        sessionIncompleteSymbols: [...MEGACAP_SYMBOLS].sort(),
+      },
+    )
+    expect(rPinBlocked._tag).toBe('Success')
+    expect(hPinBlocked.beginCalls).toBe(1)
+    expect(hPinBlocked.providerCalls).toBe(0)
+    expect(hPinBlocked.committedPlan!.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)).toEqual(
+      [],
+    )
   })
 })

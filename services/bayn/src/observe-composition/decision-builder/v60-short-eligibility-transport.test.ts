@@ -54,7 +54,7 @@ import {
 import { BaynFeatureFlagsLive } from '../../feature-flags/service'
 import type { FliptFetch } from '../../feature-flags/client'
 import { canonicalHashV1Result } from '../../hash'
-import { JevBatchPlanVersion } from '../../jev/batch'
+import { JevBatchPlanVersion, JevCandidatePlanStatus } from '../../jev/batch'
 import { resolveXenonV59LiveSignalOptions } from '../../jev/trading-signals'
 import { prepareJevTradingSignalBatch } from '../../jev/trading-signals'
 import {
@@ -362,7 +362,16 @@ const makeShortTransportFixture = (options?: ShortFixtureOptions) => {
   const cycle = { ...makeInitialCycle(draft, observedAt), state: CycleState.Active }
   const strategy = makeJevStrategyRuntime(protocol, provenance)
 
-  const makePricingSnapshot = (symbols: readonly string[], pricingAt: string) => {
+  const makePricingSnapshot = (
+    symbols: readonly string[],
+    pricingAt: string,
+    quoteOverride?: {
+      readonly bidPrice: number
+      readonly askPrice: number
+      readonly bidSize: number
+      readonly askSize: number
+    },
+  ) => {
     const pricingQuery = Result.getOrThrow(
       jevPricingQuery(draft, protocol, calendar, pricingAt, symbols, IntradaySnapshotPurpose.EntryPricing),
     )
@@ -375,10 +384,10 @@ const makeShortTransportFixture = (options?: ShortFixtureOptions) => {
         ...quote,
         eventAt,
         ingestedAt: eventAt,
-        bidPrice: Number((mid - 0.01).toFixed(4)),
-        askPrice: Number((mid + 0.01).toFixed(4)),
-        bidSize: 5_000,
-        askSize: 5_000,
+        bidPrice: quoteOverride?.bidPrice ?? Number((mid - 0.01).toFixed(4)),
+        askPrice: quoteOverride?.askPrice ?? Number((mid + 0.01).toFixed(4)),
+        bidSize: quoteOverride?.bidSize ?? 5_000,
+        askSize: quoteOverride?.askSize ?? 5_000,
       }
     })
     const trades = symbols.flatMap((symbol) => {
@@ -602,6 +611,13 @@ const runShortPipeline = async (input: {
   readonly onBrokerRead?: (op: string, symbol?: string, at?: string) => void
   readonly brokerReadOverride?: BrokerReadShape
   readonly advanceBeforeConfirmMs?: number
+  readonly pricingQuoteOverride?: {
+    readonly bidPrice: number
+    readonly askPrice: number
+    readonly bidSize: number
+    readonly askSize: number
+  }
+  readonly onPricingSnapshot?: () => void
   readonly overrideInitialSnapshot?: ReturnType<typeof makeShortTransportFixture>['snapshot']
   readonly overrideReloadedSnapshot?: ReturnType<typeof makeShortTransportFixture>['snapshot']
 }) => {
@@ -686,7 +702,12 @@ const runShortPipeline = async (input: {
         Clock.currentTimeMillis.pipe(
           Effect.map((nowMs) => {
             if (query.purpose === IntradaySnapshotPurpose.EntryPricing) {
-              return fixture.makePricingSnapshot(query.symbols ?? query.universe, new Date(nowMs).toISOString())
+              input.onPricingSnapshot?.()
+              return fixture.makePricingSnapshot(
+                query.symbols ?? query.universe,
+                new Date(nowMs).toISOString(),
+                input.pricingQuoteOverride,
+              )
             }
             snapshotLoadCount += 1
             if (snapshotLoadCount === 1 && input.overrideInitialSnapshot !== undefined) {
@@ -1198,6 +1219,100 @@ describe('V60 short eligibility transport, freshness, and consistency', () => {
     expect(fetchedSymbols[1]).toContain('QQQ')
   })
 
+  test('V60 short eligibility catch-up excludes incomplete-history and losing-close peers while admitting lawful recovered peer', async () => {
+    const fixture = makeShortTransportFixture({ minute: 180, decliningP2: true, shortAllowed: true })
+    const probeObs = Result.getOrThrow(
+      makeJevObservation({
+        cycleId: fixture.draft.identity.cycleId,
+        authorityGenerationHash: 'b'.repeat(64),
+        portfolio: fixture.portfolio,
+        protocol: fixture.protocol,
+        snapshot: fixture.snapshot,
+        xenonHistory: fixture.xenonHistory,
+        equityShortEligibility: fixture.equityShortEligibility,
+      }),
+    )
+    const probePlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(Result.getOrThrow(ownJevObservation(probeObs.payload)).verified, {
+        graceMinutes: 2,
+        featureFlags: { xenonObservedRanking: true, xenonTripleRisk: false },
+      }),
+    )
+    const topShort = probePlan.fullOriginatingOrders.find((o) => o.action === 'ENTER' && o.side === 'SHORT')!.symbol
+    const otherShorts = fixture.query.candidateSymbols.filter((sym) => sym !== topShort && sym !== 'QQQ')
+    const incompleteSymbol = otherShorts.includes('MSFT') ? 'MSFT' : otherShorts[0]!
+    const losingSymbol = otherShorts.find((sym) => sym !== incompleteSymbol && sym !== 'NVDA')!
+    const lawfulRecovered = otherShorts.find((sym) => sym !== incompleteSymbol && sym !== losingSymbol)!
+
+    const wideInInitial = new Set(fixture.query.candidateSymbols.filter((sym) => sym !== topShort))
+    const initialSnapshot = fixture.buildSnapshot(fixture.observedAt, wideInInitial)
+    const reloadedSnapshot = fixture.buildSnapshot(fixture.observedAt, new Set())
+
+    const signalOptions = {
+      featureFlags: { xenonObservedRanking: true, xenonTripleRisk: false },
+      sessionIncompleteSymbols: [incompleteSymbol],
+      sessionClosedRoundTrips: [
+        {
+          symbol: losingSymbol,
+          side: 'SHORT' as const,
+          netPnlMicros: '-500000',
+          closedAt: new Date(fixture.openMs + 90 * 60_000).toISOString(),
+        },
+      ],
+    }
+
+    let snapshotCall = 0
+    const fetchedSymbols: string[][] = []
+    const loaded = await Effect.runPromise(
+      loadNativeEntryObservation(
+        {
+          cycleId: fixture.draft.identity.cycleId,
+          authorityGenerationHash: 'b'.repeat(64),
+          protocol: fixture.protocol,
+          portfolio: fixture.portfolio,
+          xenonHistory: fixture.xenonHistory,
+        },
+        fixture.snapshot.manifest.rangeEndAt,
+        Effect.sync(() => {
+          snapshotCall += 1
+          return snapshotCall === 1 ? initialSnapshot : reloadedSnapshot
+        }),
+        (symbols) => {
+          fetchedSymbols.push([...symbols])
+          return Effect.succeed(fixture.equityShortEligibility)
+        },
+        undefined,
+        signalOptions,
+      ).pipe(
+        Effect.provideService(CandidateObservationStore, {
+          record: () => Effect.die('unexpected write'),
+          latestJevWindowEnd: () => Effect.succeed(Option.none()),
+          readXenonWindow: () => Effect.succeed(null),
+        }),
+      ),
+    )
+
+    expect(fetchedSymbols.length).toBe(2)
+    expect(fetchedSymbols[0]).toContain(topShort)
+    expect(fetchedSymbols[0]).not.toContain(incompleteSymbol)
+    expect(fetchedSymbols[0]).not.toContain(losingSymbol)
+    expect(fetchedSymbols[1]).toContain(lawfulRecovered)
+    expect(fetchedSymbols[1]).not.toContain(incompleteSymbol)
+    expect(fetchedSymbols[1]).not.toContain(losingSymbol)
+
+    const expiresAt = new Date(fixture.observedAtMs + fixture.protocol.inferenceValidityMs).toISOString()
+    const batch = Result.getOrThrow(
+      prepareJevTradingSignalBatch(loaded.source, expiresAt, JevBatchPlanVersion.V8, signalOptions),
+    )
+    const requested = batch.plan.candidates
+      .filter((c) => c.status === JevCandidatePlanStatus.Requested)
+      .map((c) => c.symbol)
+    expect(requested.length).toBeGreaterThan(0)
+    expect(requested).not.toContain(incompleteSymbol)
+    expect(requested).not.toContain(losingSymbol)
+    expect(batch.plan.sessionReentry?.sessionIncompleteSymbols).toEqual([incompleteSymbol])
+  })
+
   test('V60 rejects actionable SHORT decision when borrow or account shorting is revoked during Jev inference', async () => {
     for (const revocation of ['hard_to_borrow', 'no_shorting', 'shorting_disabled'] as const) {
       const fixture = makeShortTransportFixture({ minute: 180, decliningP2: true, shortAllowed: true })
@@ -1232,6 +1347,93 @@ describe('V60 short eligibility transport, freshness, and consistency', () => {
           readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
         })
       }
+    }
+  })
+
+  test('V60 submit economics rejects deteriorated quotes before live borrow confirmation, then confirms live borrow and cold replays when healthy', async () => {
+    const runCase = async (options: {
+      readonly pricingQuote?: {
+        readonly bidPrice: number
+        readonly askPrice: number
+        readonly bidSize: number
+        readonly askSize: number
+      }
+      readonly revokeBorrowBeforeConfirm?: boolean
+    }) => {
+      const fixture = makeShortTransportFixture({ minute: 180, decliningP2: true, shortAllowed: true })
+      const policy = Result.getOrThrow(
+        strategyExecutionRiskPolicy(fixture.accountId, fixture.strategy, BrokerEnvironment.Sandbox),
+      )
+      const brokerState: DynamicBrokerState = {
+        shortingEnabled: true,
+        noShorting: false,
+        assetOverrides: {},
+      }
+      let pricingEntered = false
+      const postPricingAssetReads: string[] = []
+      const outcome = await runShortPipeline({
+        fixture,
+        policy,
+        brokerState,
+        pricingQuoteOverride: options.pricingQuote,
+        onPricingSnapshot: () => {
+          pricingEntered = true
+        },
+        onBrokerRead: (op, symbol) => {
+          if (pricingEntered && op === 'assetBySymbol' && symbol !== undefined) {
+            postPricingAssetReads.push(symbol)
+          }
+        },
+        onBeforeConfirm: () => {
+          if (options.revokeBorrowBeforeConfirm) {
+            for (const sym of fixture.query.candidateSymbols) {
+              brokerState.assetOverrides[sym] = { borrowStatus: 'hard_to_borrow' }
+            }
+          }
+        },
+      })
+      return { outcome, postPricingAssetReads, protocol: fixture.protocol }
+    }
+
+    const collapsedTob = await runCase({
+      pricingQuote: { bidPrice: 99.99, askPrice: 100.01, bidSize: 10, askSize: 5_000 },
+    })
+    expect(Result.isFailure(collapsedTob.outcome)).toBe(true)
+    if (Result.isFailure(collapsedTob.outcome)) {
+      expect(collapsedTob.outcome.failure).toMatchObject({
+        _tag: 'ObserveDecisionAwaitingSignal',
+        readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
+      })
+    }
+    expect(collapsedTob.postPricingAssetReads).toEqual([])
+
+    const wideSpread = await runCase({
+      pricingQuote: { bidPrice: 99.85, askPrice: 100.15, bidSize: 5_000, askSize: 5_000 },
+    })
+    expect(Result.isFailure(wideSpread.outcome)).toBe(true)
+    if (Result.isFailure(wideSpread.outcome)) {
+      expect(wideSpread.outcome.failure).toMatchObject({
+        _tag: 'ObserveDecisionAwaitingSignal',
+        readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
+      })
+    }
+    expect(wideSpread.postPricingAssetReads).toEqual([])
+
+    const revoked = await runCase({ revokeBorrowBeforeConfirm: true })
+    expect(Result.isFailure(revoked.outcome)).toBe(true)
+    if (Result.isFailure(revoked.outcome)) {
+      expect(revoked.outcome.failure).toMatchObject({
+        _tag: 'ObserveDecisionAwaitingSignal',
+        readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
+      })
+    }
+    expect(revoked.postPricingAssetReads.length).toBeGreaterThanOrEqual(1)
+
+    const healthy = await runCase({})
+    expect(Result.isSuccess(healthy.outcome)).toBe(true)
+    expect(healthy.postPricingAssetReads.length).toBeGreaterThanOrEqual(1)
+    if (Result.isSuccess(healthy.outcome)) {
+      verifyColdReplay(healthy.outcome.success.document, healthy.protocol)
     }
   })
 
