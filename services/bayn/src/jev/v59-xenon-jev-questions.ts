@@ -47,6 +47,7 @@ export {
   XENON_QUESTION_SET_VERSIONS,
   XENON_V60_EVIDENCE_MODES,
   XENON_V60_QUESTION_SET_SCHEMA_VERSION,
+  XENON_V60_ORDER_FLOW_QUESTION_SET_SCHEMA_VERSION,
   V59ChoiceCriterionSchema,
   V59ImageAssetSchema,
   V59ScoreCriterionSchema,
@@ -58,6 +59,7 @@ export {
   XenonQuestionSetVersionSchema,
   buildV59XenonJevRequest,
   buildV60XenonQuestions,
+  buildV60OrderFlowXenonQuestions,
   decodeV59JevResponse,
   evaluateV59ChoiceOrderInvariance,
   lintV59XenonJevRequest,
@@ -66,6 +68,8 @@ export {
   reverseV59ChoiceOptions,
   v60XenonQuestionSetFingerprint,
   v60XenonJevPolicyHash,
+  v60OrderFlowXenonQuestionSetFingerprint,
+  v60OrderFlowXenonJevPolicyHash,
   type PreparedV59XenonJevRequest,
   type V59ChoiceCriterion,
   type V59ChoiceOrderInvarianceReport,
@@ -94,3 +98,11 @@ export {
 } from './v59-xenon-filter'
 
 export { PeerContextSchema, type XenonPeerContext } from './xenon-peer-context'
+export {
+  SampledBucketCoverageSchema,
+  SampledDirectionalFlowSchema,
+  XenonOrderFlowSummarySchema,
+  type XenonOrderFlowSummary,
+  type XenonSampledBucketCoverage,
+  type XenonSampledDirectionalFlow,
+} from './xenon-order-flow'
