@@ -20,7 +20,7 @@ import {
   type ExecutionStageTiming,
 } from '../telemetry'
 import { streamingFixture } from '../testing/streaming-market-fixture'
-import { executionMarketDataBinding, isPendingSymbolQuoteFailure, loadIntradaySnapshot } from './intraday-market-data'
+import { executionMarketDataBinding, loadIntradaySnapshot } from './intraday-market-data'
 
 test.each([undefined, IntradaySnapshotPurpose.EntryPricing, IntradaySnapshotPurpose.Liquidation])(
   'loads the %s snapshot lazily with one measured source request',
@@ -149,7 +149,7 @@ const snapshotStageMetricCounts = (metrics: string) =>
         line.includes('operation="LIQUIDATION"'),
     )
 
-test('classifies only opted-in per-symbol not-ready quote waits as pending', async () => {
+test('always records snapshot failures as failed rather than pending', async () => {
   const fixture = streamingFixture()
   const query = { ...fixture.query, purpose: IntradaySnapshotPurpose.Liquidation }
   const symbolQuoteNotReady = retryableOperationalError({
@@ -198,8 +198,8 @@ test('classifies only opted-in per-symbol not-ready quote waits as pending', asy
     message: 'Kafka market projection is not ready',
   })
 
-  const optedInTimings = new Map<string, ExecutionStageTiming>()
-  const optedInMetrics = await Effect.runPromise(
+  const timings = new Map<string, ExecutionStageTiming>()
+  const metrics = await Effect.runPromise(
     Effect.gen(function* () {
       for (const failure of [symbolQuoteNotReady, projectionNotReady, rowsFailure, freshnessFailure, kafkaFailure]) {
         const marketData: IntradayMarketDataService = {
@@ -207,51 +207,22 @@ test('classifies only opted-in per-symbol not-ready quote waits as pending', asy
           verifyReference: () => Effect.die('Unexpected reference read'),
           loadSnapshot: () => Effect.fail(failure),
         }
-        const result = yield* loadIntradaySnapshot(marketData, query, {
-          isPendingError: isPendingSymbolQuoteFailure,
-        }).pipe(Effect.result)
+        const result = yield* loadIntradaySnapshot(marketData, query).pipe(Effect.result)
         expect(result).toEqual(Result.fail(failure))
       }
       return yield* PrometheusMetrics.format()
     }).pipe(
-      Effect.provideService(ExecutionStageTimings, optedInTimings),
+      Effect.provideService(ExecutionStageTimings, timings),
       Effect.provideService(Metric.MetricRegistry, new Map()),
       Effect.provide(Logger.layer([])),
     ),
   )
-  expect(optedInTimings.get('bayn.market-data.snapshot:LIQUIDATION')).toMatchObject({
+  expect(timings.get('bayn.market-data.snapshot:LIQUIDATION')).toMatchObject({
     count: 5,
-    failures: 4,
+    failures: 5,
     interruptions: 0,
   })
-  const optedInCounts = snapshotStageMetricCounts(optedInMetrics)
-  expect(optedInCounts).toHaveLength(2)
-  expect(optedInCounts.find((line) => line.includes('outcome="pending"'))).toMatch(/} 1$/)
-  expect(optedInCounts.find((line) => line.includes('outcome="failed"'))).toMatch(/} 4$/)
-
-  const strictTimings = new Map<string, ExecutionStageTiming>()
-  const strictMetrics = await Effect.runPromise(
-    Effect.gen(function* () {
-      const marketData: IntradayMarketDataService = {
-        check: Effect.void,
-        verifyReference: () => Effect.die('Unexpected reference read'),
-        loadSnapshot: () => Effect.fail(symbolQuoteNotReady),
-      }
-      const result = yield* loadIntradaySnapshot(marketData, query).pipe(Effect.result)
-      expect(result).toEqual(Result.fail(symbolQuoteNotReady))
-      return yield* PrometheusMetrics.format()
-    }).pipe(
-      Effect.provideService(ExecutionStageTimings, strictTimings),
-      Effect.provideService(Metric.MetricRegistry, new Map()),
-      Effect.provide(Logger.layer([])),
-    ),
-  )
-  expect(strictTimings.get('bayn.market-data.snapshot:LIQUIDATION')).toMatchObject({
-    count: 1,
-    failures: 1,
-    interruptions: 0,
-  })
-  const strictCounts = snapshotStageMetricCounts(strictMetrics)
-  expect(strictCounts).toHaveLength(1)
-  expect(strictCounts.find((line) => line.includes('outcome="failed"'))).toMatch(/} 1$/)
+  const counts = snapshotStageMetricCounts(metrics)
+  expect(counts).toHaveLength(1)
+  expect(counts[0]).toMatch(/outcome="failed".*} 5$/)
 })

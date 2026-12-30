@@ -31,8 +31,9 @@ import {
   type NativeArrivalCaptureDeadline,
   type NativeArrivalCaptureWindowSchedule,
 } from './kafka'
-import { IntradaySnapshotFailure, IntradaySnapshotPurpose } from '../intraday/model'
+import { IntradaySnapshotFailure, IntradaySnapshotPurpose, type ObservedPricingQuoteState } from '../intraday/model'
 import { compactStreamingProjection } from './query-cut'
+import { inspectStreamingPricingQuote } from './snapshot'
 import { snapshotCutMeasurement, snapshotFailureMeasurement } from './telemetry'
 import { NativeArrivalCaptureError, nativeArrivalCaptureId, type NativeArrivalEpoch } from './native-arrival'
 import { makeNativeArrivalJournal, type NativeArrivalCaptureFactory } from './native-arrival-journal'
@@ -88,6 +89,17 @@ export const serveProjectionWorker = (
                     id: request.id,
                     available: yield* projection.hasEntryFeature(request.query),
                   } satisfies ProjectionWorkerResponse
+                case 'pricing-quote': {
+                  if (stopping) return yield* stoppedFailure()
+                  const cut = yield* projection.readForLiquidation.pipe(Effect.result)
+                  return {
+                    _tag: 'PricingQuote',
+                    id: request.id,
+                    state: Result.isSuccess(cut)
+                      ? inspectStreamingPricingQuote(cut.success, request.query, request.sustainedStaleAfterMs)
+                      : ({ _tag: 'LoadSnapshot' } satisfies ObservedPricingQuoteState),
+                  } satisfies ProjectionWorkerResponse
+                }
                 case 'read': {
                   if (stopping) return yield* stoppedFailure()
                   const cut = yield* request.query.purpose === IntradaySnapshotPurpose.Liquidation

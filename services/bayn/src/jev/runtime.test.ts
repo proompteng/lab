@@ -6,9 +6,11 @@ import { PrometheusMetrics } from 'effect/observability'
 import { TestClock } from 'effect/testing'
 import { NodeServices } from '@effect/platform-node'
 
+import { canonicalHashV1Result } from '../hash'
 import { CycleState, type AutonomousCycle } from '../cycle/model'
 import { retryableOperationalError, type OperationalError } from '../errors'
 import { IntradaySnapshotFailure, type IntradayMarketDataService } from '../market-data/intraday/model'
+import { constructStreamingSnapshot, inspectStreamingPricingQuote } from '../market-data/streaming/snapshot'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
@@ -53,6 +55,8 @@ const scenario = (
     readonly brokerEvidenceAgeMs?: number
     readonly pricingUnavailable?: boolean
     readonly pricingFailure?: OperationalError
+    readonly streamingQuotesAt?: readonly number[]
+    readonly inspectFailure?: boolean
     readonly stalledPricing?: boolean
     readonly pricingCleanupDelayMs?: number
     readonly advanceMs?: number
@@ -134,9 +138,58 @@ const scenario = (
   }
   let pricing = 0
   let interrupted = 0
+  const buildStreamingCut = (query: Parameters<IntradayMarketDataService['loadSnapshot']>[0]) => {
+    const freshTemplate = makeIntradayMomentumTestSnapshot(
+      fixture.protocol,
+      { ...query, archiveWatermarks: [] },
+      { AAPL: options.premium ?? 0.002 },
+    )
+    const built = streamingFixtureFromRaw(freshTemplate, query).cut
+    if (options.streamingQuotesAt === undefined) return built
+    const symbol = options.symbol ?? 'AAPL'
+    const template = freshTemplate.quotes.find((entry) => entry.symbol === symbol) ?? freshTemplate.quotes[0]
+    const quoteHistory = new Map(built.projection.quoteHistory)
+    if (options.streamingQuotesAt.length === 0 || template === undefined) {
+      quoteHistory.delete(symbol)
+    } else {
+      quoteHistory.set(
+        symbol,
+        options.streamingQuotesAt.map((eventMs, index) => {
+          const at = new Date(eventMs).toISOString()
+          const value = {
+            ...template,
+            sourceOffset: index === 0 ? template.sourceOffset : String(Number(template.sourceOffset) + index),
+            eventAt: at,
+            ingestedAt: at,
+          }
+          return {
+            value,
+            availableAtMs: eventMs,
+            sequence: index + 1,
+            recordHash: Result.getOrThrow(canonicalHashV1Result(value)),
+          }
+        }),
+      )
+    }
+    return {
+      ...built,
+      projection: {
+        ...built.projection,
+        quoteHistory,
+      },
+    }
+  }
   const marketData: IntradayMarketDataService = {
     check: Effect.void,
     verifyReference: () => Effect.die('Unexpected reference read'),
+    ...(options.streamingQuotesAt === undefined && options.inspectFailure !== true
+      ? {}
+      : {
+          inspectPricingQuote: (query, sustainedStaleAfterMs) =>
+            options.inspectFailure
+              ? Effect.succeed({ _tag: 'LoadSnapshot' as const })
+              : Effect.sync(() => inspectStreamingPricingQuote(buildStreamingCut(query), query, sustainedStaleAfterMs)),
+        }),
     loadSnapshot: (query) =>
       Effect.gen(function* () {
         if (query.purpose === undefined)
@@ -158,6 +211,18 @@ const scenario = (
               }),
             ),
           )
+        if (options.streamingQuotesAt !== undefined) {
+          return yield* Effect.fromResult(constructStreamingSnapshot(buildStreamingCut(query), query)).pipe(
+            Effect.mapError((cause) =>
+              retryableOperationalError({
+                component: 'market-data',
+                operation: 'load',
+                message: 'Streaming snapshot verification failed',
+                cause,
+              }),
+            ),
+          )
+        }
         return streamingFixtureFromRaw(
           makeIntradayMomentumTestSnapshot(
             fixture.protocol,
@@ -279,38 +344,91 @@ describe('entry-bound native position exits', () => {
       },
     })
   })
-  test('held-position quote waits record pending only for per-symbol not-ready quotes', async () => {
-    const symbolQuoteNotReady = retryableOperationalError({
-      component: 'market-data',
-      operation: 'load',
-      message: 'Streaming snapshot verification failed',
-      cause: new IntradaySnapshotFailure({
-        reason: 'not-ready',
-        message: 'intraday snapshot lacks a post-range quote for every symbol',
-        facts: { symbol: 'AAPL' },
-      }),
-    })
-    const pendingCheck = await scenario({ pricingFailure: symbolQuoteNotReady }).runObserved()
-    expect(pendingCheck.result).toMatchObject({
+  test('transient sparse-tape quotes wait without failing while sustained, absent, and Kafka outages still fail', async () => {
+    const observedAtMs = Date.parse('2026-09-04T14:30:32.000Z')
+    const rangeEndMs = Math.floor(observedAtMs / 60_000) * 60_000
+    const liquidationCounts = (metrics: string) =>
+      metrics
+        .split('\n')
+        .filter(
+          (line) =>
+            line.startsWith('bayn_operation_duration_seconds_count{') &&
+            line.includes('stage="bayn.market-data.snapshot"') &&
+            line.includes('operation="LIQUIDATION"'),
+        )
+
+    // 1. Transient stale quotes (10s < age < 60s), both pre-range and post-range, avoid loadSnapshot errors.
+    for (const eventMs of [rangeEndMs - 2_000, observedAtMs - 15_000]) {
+      const transientScenario = scenario({ streamingQuotesAt: [eventMs] })
+      const transient = await transientScenario.runObserved()
+      expect(transientScenario.pricingCalls()).toBe(0)
+      expect(transient.result).toMatchObject({
+        _tag: 'Wait',
+        details: {
+          maximumHoldDueAt: '2026-09-04T15:12:32.000Z',
+          maximumHoldExitAt: '2026-09-04T15:12:02.000Z',
+          readiness: {
+            reason: 'SNAPSHOT_STALE',
+            symbol: 'AAPL',
+            eventAt: new Date(eventMs).toISOString(),
+          },
+        },
+      })
+      if (transient.result._tag === 'Wait') {
+        expect(transient.result.details.readiness?.availableAt).toBeUndefined()
+      }
+      expect(transient.timings.get('bayn.market-data.snapshot:LIQUIDATION')).toBeUndefined()
+      expect(liquidationCounts(transient.metrics)).toHaveLength(0)
+    }
+
+    // 2. A fresh quote arriving next immediately invokes loadSnapshot with zero delay.
+    const freshScenario = scenario({ streamingQuotesAt: [observedAtMs - 2_000] })
+    const fresh = await freshScenario.runObserved()
+    expect(freshScenario.pricingCalls()).toBe(1)
+    expect(fresh.result).toMatchObject({
       _tag: 'Wait',
-      details: { readiness: { reason: 'SNAPSHOT_UNAVAILABLE' } },
+      details: { waitReason: 'JEV_POSITION_HELD' },
     })
-    expect(pendingCheck.timings.get('bayn.market-data.snapshot:LIQUIDATION')).toMatchObject({
+    expect(fresh.timings.get('bayn.market-data.snapshot:LIQUIDATION')).toMatchObject({
       count: 1,
       failures: 0,
       interruptions: 0,
     })
-    const pendingCounts = pendingCheck.metrics
-      .split('\n')
-      .filter(
-        (line) =>
-          line.startsWith('bayn_operation_duration_seconds_count{') &&
-          line.includes('stage="bayn.market-data.snapshot"') &&
-          line.includes('operation="LIQUIDATION"'),
-      )
-    expect(pendingCounts).toHaveLength(1)
-    expect(pendingCounts[0]).toMatch(/outcome="pending".*} 1$/)
 
+    // 3. Sustained stale quote (>= 60s) falls through to loadSnapshot and fails loudly.
+    const sustainedScenario = scenario({ streamingQuotesAt: [observedAtMs - 60_000] })
+    const sustained = await sustainedScenario.runObserved()
+    expect(sustainedScenario.pricingCalls()).toBe(1)
+    expect(sustained.result).toMatchObject({
+      _tag: 'Wait',
+      details: { readiness: { reason: 'SNAPSHOT_UNAVAILABLE' } },
+    })
+    expect(sustained.timings.get('bayn.market-data.snapshot:LIQUIDATION')).toMatchObject({
+      count: 1,
+      failures: 1,
+      interruptions: 0,
+    })
+    expect(liquidationCounts(sustained.metrics)[0]).toMatch(/outcome="failed".*} 1$/)
+
+    // 4. Genuine absent quote falls through to loadSnapshot and fails on every pass.
+    const absentScenario = scenario({ streamingQuotesAt: [] })
+    const absentFirst = await absentScenario.runObserved()
+    const absentSecond = await absentScenario.runObserved()
+    expect(absentScenario.pricingCalls()).toBe(2)
+    for (const check of [absentFirst, absentSecond]) {
+      expect(check.result).toMatchObject({
+        _tag: 'Wait',
+        details: { readiness: { reason: 'SNAPSHOT_UNAVAILABLE' } },
+      })
+      expect(check.timings.get('bayn.market-data.snapshot:LIQUIDATION')).toMatchObject({
+        count: 1,
+        failures: 1,
+        interruptions: 0,
+      })
+      expect(liquidationCounts(check.metrics)[0]).toMatch(/outcome="failed".*} 1$/)
+    }
+
+    // 5. Projection / Kafka outage falls through and fails loudly.
     const projectionNotReady = retryableOperationalError({
       component: 'market-data',
       operation: 'load',
@@ -326,7 +444,7 @@ describe('entry-bound native position exits', () => {
       message: 'Kafka market projection is not ready',
     })
     for (const failure of [projectionNotReady, kafkaUnavailable]) {
-      const failedCheck = await scenario({ pricingFailure: failure }).runObserved()
+      const failedCheck = await scenario({ pricingFailure: failure, inspectFailure: true }).runObserved()
       expect(failedCheck.result).toMatchObject({
         _tag: 'Wait',
         details: { readiness: { reason: 'SNAPSHOT_UNAVAILABLE' } },
@@ -336,16 +454,7 @@ describe('entry-bound native position exits', () => {
         failures: 1,
         interruptions: 0,
       })
-      const failedCounts = failedCheck.metrics
-        .split('\n')
-        .filter(
-          (line) =>
-            line.startsWith('bayn_operation_duration_seconds_count{') &&
-            line.includes('stage="bayn.market-data.snapshot"') &&
-            line.includes('operation="LIQUIDATION"'),
-        )
-      expect(failedCounts).toHaveLength(1)
-      expect(failedCounts[0]).toMatch(/outcome="failed".*} 1$/)
+      expect(liquidationCounts(failedCheck.metrics)[0]).toMatch(/outcome="failed".*} 1$/)
     }
   })
   test('the maximum hold exits without price history or any model dependency', async () => {

@@ -4,7 +4,7 @@ import { canonicalHashV1Result } from '../hash'
 import { IntradaySnapshotPurpose, type IntradayMarketDataService } from '../market-data/intraday/model'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import type { MarketHours } from '../market-hours'
-import { isPendingSymbolQuoteFailure, loadIntradaySnapshot } from '../observe-composition/intraday-market-data'
+import { loadIntradaySnapshot } from '../observe-composition/intraday-market-data'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import { JevClient, JevError } from './client'
@@ -212,9 +212,7 @@ export const consultJevPositionExit = (input: {
     const pricing = yield* Effect.fromResult(
       jevPricingQuery(cycle, protocol, calendar, exitObservedAt, [symbol], IntradaySnapshotPurpose.Liquidation),
     )
-    const refreshed = yield* loadIntradaySnapshot(marketData, pricing, {
-      isPendingError: isPendingSymbolQuoteFailure,
-    }).pipe(Effect.timeoutOption(Duration.millis(750)))
+    const refreshed = yield* loadIntradaySnapshot(marketData, pricing).pipe(Effect.timeoutOption(Duration.millis(750)))
     if (Option.isNone(refreshed)) return
     const rows = yield* Effect.fromResult(persistIntradayRecordRows(refreshed.value))
     const target = yield* Effect.fromResult(

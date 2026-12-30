@@ -56,7 +56,7 @@ import {
 import { IntradaySnapshotPurpose, type IntradayMarketDataService } from '../market-data/intraday/model'
 import { isIntradaySnapshotPending } from '../market-data/intraday/pending'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
-import { isPendingSymbolQuoteFailure, loadIntradaySnapshot } from './intraday-market-data'
+import { loadIntradaySnapshot } from './intraday-market-data'
 import { canonicalHashV1Result } from '../hash'
 import type { ReconciliationPassResult } from '../reconciler'
 import type { Policy } from '../risk'
@@ -1184,9 +1184,7 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
                       IntradaySnapshotPurpose.Liquidation,
                     ),
                   )
-                  const pricing = yield* loadIntradaySnapshot(marketData, query, {
-                    isPendingError: isPendingSymbolQuoteFailure,
-                  })
+                  const pricing = yield* loadIntradaySnapshot(marketData, query)
                   const rows = yield* Effect.fromResult(persistIntradayRecordRows(pricing))
                   const checkedAt = yield* dependencies.now
                   if (Date.parse(checkedAt) >= freshUntil) return undefined
@@ -1294,9 +1292,7 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
                       IntradaySnapshotPurpose.Liquidation,
                     ),
                   )
-                  const pricing = yield* loadIntradaySnapshot(marketData, query, {
-                    isPendingError: isPendingSymbolQuoteFailure,
-                  })
+                  const pricing = yield* loadIntradaySnapshot(marketData, query)
                   const rows = yield* Effect.fromResult(persistIntradayRecordRows(pricing))
                   const checkedAt = yield* dependencies.now
                   if (Date.parse(checkedAt) >= freshUntil) return undefined

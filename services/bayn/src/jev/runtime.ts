@@ -118,7 +118,6 @@ import { JevInferenceWorkStore } from './inference-work'
 import {
   adverseQuotePrices,
   executionMarketDataBinding,
-  isPendingSymbolQuoteFailure,
   loadIntradaySnapshot,
 } from '../observe-composition/intraday-market-data'
 import type { EntryQuoteFreshness } from '../risk'
@@ -163,9 +162,13 @@ import { decideJevPositionHold, type JevPositionHold } from './hold'
 import { hasPostStopCooldownProtocol, hasShortBidDepthGateProtocol, type JevProtocol } from './protocol'
 import { jevEntryQuoteExclusion, jevStalePricingSymbols, prepareJevTradingSignalBatch } from './trading-signals'
 
+export const heldPositionSustainedQuoteStaleMs = 60_000 as const
+
 export class JevAwaitingEvidence extends Data.TaggedError('JevAwaitingEvidence')<{
   readonly message: string
   readonly availableAt?: string
+  readonly symbol?: string
+  readonly eventAt?: string
   readonly readiness: Exclude<DecisionReadinessReason, DecisionReadinessReason.ExecutionRiskExpired>
   readonly entryAbstention?: ProtectedEntryTarget
 }> {}
@@ -2040,9 +2043,20 @@ export const evaluateJevPositionManagement = (input: {
               IntradaySnapshotPurpose.Liquidation,
             ),
           )
-          const pricing = yield* loadIntradaySnapshot(input.marketData, pricingQuery, {
-            isPendingError: isPendingSymbolQuoteFailure,
-          })
+          if (input.marketData.inspectPricingQuote !== undefined) {
+            const inspected = yield* input.marketData.inspectPricingQuote(
+              pricingQuery,
+              heldPositionSustainedQuoteStaleMs,
+            )
+            if (inspected._tag === 'TransientStaleQuote')
+              return yield* new JevAwaitingEvidence({
+                message: 'Held position has no verified current quote',
+                readiness: DecisionReadinessReason.SnapshotStale,
+                symbol: inspected.symbol,
+                eventAt: inspected.eventAt,
+              })
+          }
+          const pricing = yield* loadIntradaySnapshot(input.marketData, pricingQuery)
           const quote = pricing.latestQuotes[position.symbol]
           if (quote === undefined || !jevProtectiveQuoteIsFresh(quote, observedAt, input.protocol.maximumQuoteAgeMs))
             return yield* new JevAwaitingEvidence({
@@ -2148,6 +2162,8 @@ export const evaluateJevPositionManagement = (input: {
               reason: cause.readiness,
               message: cause.message,
               ...(cause.availableAt === undefined ? {} : { availableAt: cause.availableAt }),
+              ...(cause.symbol === undefined ? {} : { symbol: cause.symbol }),
+              ...(cause.eventAt === undefined ? {} : { eventAt: cause.eventAt }),
             },
           }),
         OperationalError: (cause) =>
