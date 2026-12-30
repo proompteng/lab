@@ -186,6 +186,12 @@
 .tengri-window[data-app='tengri'] > header:has(+ div [data-chat-layout='sidebar']) {
   width: 236px;
 }
+.tengri-window[data-app='tengri'] > header:has(+ div [data-chat-layout='login']) {
+  width: 100%;
+}
+[data-chat-layout='login'] {
+  padding-top: 48px;
+}
 .tengri-window > header:has(+ div [data-chat-layout]) h2 {
   clip-path: inset(50%);
 }
