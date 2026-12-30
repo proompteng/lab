@@ -9,7 +9,7 @@ import { IntentStore } from '../../execution/intents/domain'
 import { decideExecutionMandateCycleTerminalization, executionCycleRestrictionSubject } from '../../execution/mandate'
 import { MutationStore } from '../../execution/mutations/model'
 import { SubmissionDenialReason } from '../../execution/submission-denial'
-import { jevBrokerEvidenceFreshUntilMs } from '../../jev/exit'
+import { jevBrokerEvidenceFreshUntilMs, jevProfitTargetHoldingDeadlineAt } from '../../jev/exit'
 import { quantityScale } from '../../quantity'
 import { regularEquitySessionCloseAt } from '../../market-hours'
 import type { ReconciliationPassResult } from '../../reconciler'
@@ -35,7 +35,11 @@ import type {
   ReconciliationRuntime,
   RecoveryFirstRuntime,
 } from '../model'
-import { mutationIntentReconciliationDelayMs, type PreparedMutationCycleStep } from '../mutation-decisions'
+import {
+  documentWorkingCloseCancelDueAt,
+  mutationIntentReconciliationDelayMs,
+  type PreparedMutationCycleStep,
+} from '../mutation-decisions'
 import {
   prepareMutationIntent,
   type MutationPreparationFacts,
@@ -245,10 +249,7 @@ export const executeBoundExecutionCycle = (
       document.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v3' ||
       (document.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v4' &&
         document.strategyDecision.phase === 'NOISE_AREA_TREND')
-    const closeDue =
-      observedAt >= closeWindow.startAt ||
-      (!isPerLegAlphaClosure &&
-        committedClosure?.document.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5')
+    const closeDue = observedAt >= closeWindow.startAt || (!isPerLegAlphaClosure && committedClosure !== undefined)
     const closeOnlyContainmentReason =
       document.targetPlan.status === TargetPlanStatus.Blocked &&
       (document.targetPlan.reason === TargetPlanReason.ShortPositionNotAllowed ||
@@ -352,6 +353,7 @@ export const executeBoundExecutionCycle = (
           capability,
           closeDue: true,
           closeExpiresAt: closeWindow.expiresAt,
+          closeSubmitCutoffAt: closeWindow.submitCutoffAt,
           ...(activeClosure === undefined ? {} : { committedClosure: activeClosure }),
         })
         phase = stepBoundCyclePhase(phase, {
@@ -426,20 +428,43 @@ export const executeBoundExecutionCycle = (
             }
           : entryPhaseInput
         const submissionObservedAt = yield* currentUtcInstant
-        step = yield* prepareNextMutationIntent({
+        const allowSubmit = executionMutationSubmissionAllowed({
+          capability: capability._tag,
+          phase: closeOnly ? 'CLOSE' : 'ENTRY',
+          submissionCutoffAt: closeOnly ? boundCloseWindow.submitCutoffAt : entrySubmissionCutoffAt,
+          observedAt: submissionObservedAt,
+        })
+        const nextStep = yield* prepareNextMutationIntent({
           input: phaseInput,
           preparation,
           policy,
           cycle,
           document: closeDocument ?? document,
           reconcile: closeReconciliation === undefined ? reconcile : Effect.succeed(closeReconciliation),
-          allowSubmit: executionMutationSubmissionAllowed({
-            capability: capability._tag,
-            phase: closeOnly ? 'CLOSE' : 'ENTRY',
-            submissionCutoffAt: closeOnly ? boundCloseWindow.submitCutoffAt : entrySubmissionCutoffAt,
-            observedAt: submissionObservedAt,
-          }),
+          allowSubmit,
         })
+        if (
+          closeDocument !== undefined &&
+          allowSubmit &&
+          nextStep._tag === 'Wait' &&
+          nextStep.waitReason === 'intent-nonterminal'
+        ) {
+          const profitTarget =
+            closeDocument.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5'
+              ? closeDocument.strategyDecision
+              : undefined
+          const profitHoldingDeadline = jevProfitTargetHoldingDeadlineAt(profitTarget)
+          const closeCancelDueAt = Result.isSuccess(profitHoldingDeadline)
+            ? documentWorkingCloseCancelDueAt(
+                closeDocument,
+                boundCloseWindow.submitCutoffAt,
+                profitHoldingDeadline.success,
+              )
+            : undefined
+          step = closeCancelDueAt === undefined ? nextStep : { ...nextStep, closeCancelDueAt }
+        } else {
+          step = nextStep
+        }
       }
     }
     if (step._tag !== 'Execute') {
@@ -594,20 +619,38 @@ export const executeBoundExecutionCycle = (
             executionCycleCloseSubmitCutoffAt: boundCloseWindow.submitCutoffAt,
             executionCycleCloseExpiresAt: boundCloseWindow.expiresAt,
           }
-          step = yield* prepareNextMutationIntent({
+          const allowSubmit = executionMutationSubmissionAllowed({
+            capability: capability._tag,
+            phase: 'CLOSE',
+            submissionCutoffAt: boundCloseWindow.submitCutoffAt,
+            observedAt: yield* currentUtcInstant,
+          })
+          const nextStep = yield* prepareNextMutationIntent({
             input: phaseInput,
             preparation,
             policy,
             cycle,
             document: closure.document,
             reconcile: closure.reconciliation === undefined ? reconcile : Effect.succeed(closure.reconciliation),
-            allowSubmit: executionMutationSubmissionAllowed({
-              capability: capability._tag,
-              phase: 'CLOSE',
-              submissionCutoffAt: boundCloseWindow.submitCutoffAt,
-              observedAt: yield* currentUtcInstant,
-            }),
+            allowSubmit,
           })
+          if (allowSubmit && nextStep._tag === 'Wait' && nextStep.waitReason === 'intent-nonterminal') {
+            const profitTarget =
+              closure.document.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5'
+                ? closure.document.strategyDecision
+                : undefined
+            const profitHoldingDeadline = jevProfitTargetHoldingDeadlineAt(profitTarget)
+            const closeCancelDueAt = Result.isSuccess(profitHoldingDeadline)
+              ? documentWorkingCloseCancelDueAt(
+                  closure.document,
+                  boundCloseWindow.submitCutoffAt,
+                  profitHoldingDeadline.success,
+                )
+              : undefined
+            step = closeCancelDueAt === undefined ? nextStep : { ...nextStep, closeCancelDueAt }
+          } else {
+            step = nextStep
+          }
           if (step._tag !== 'Execute') return step
           step = { ...step, observedAt: yield* currentUtcInstant }
           break

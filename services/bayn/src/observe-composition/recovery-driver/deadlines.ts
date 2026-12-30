@@ -283,6 +283,13 @@ export const computeExecutionAdvanceDeadline = (
           after(positionProtectionIntervalMs, ExecutionDeadlineReason.Protection)
         if (reason === 'POST_MUTATION_RECONCILIATION')
           after(advanced.nextDelayMs ?? mutationConsistencyDelayMs, ExecutionDeadlineReason.FinancialFreshness)
+        if (reason === 'intent-nonterminal' && result.closeCancelDueAt !== undefined) {
+          const cancelDueMs = Date.parse(result.closeCancelDueAt)
+          if (Number.isSafeInteger(cancelDueMs)) {
+            if (cancelDueMs > now) add(cancelDueMs, ExecutionDeadlineReason.Close)
+            else after(1, ExecutionDeadlineReason.Close)
+          }
+        }
         if (
           reason === 'MUTATION_RECOVERY_BACKOFF' ||
           reason === 'MUTATION_EVIDENCE_PENDING' ||

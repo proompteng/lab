@@ -160,6 +160,7 @@ const interpretBoundExecutionCycleOutcome = (
         observedAt: outcome.observedAt,
         cycle,
         ...(outcome.readiness === undefined ? { waitReason: outcome.waitReason } : { readiness: outcome.readiness }),
+        ...(outcome.closeCancelDueAt === undefined ? {} : { closeCancelDueAt: outcome.closeCancelDueAt }),
         ...(outcome.maximumHoldDueAt === undefined ? {} : { maximumHoldDueAt: outcome.maximumHoldDueAt }),
         ...(outcome.maximumHoldExitAt === undefined ? {} : { maximumHoldExitAt: outcome.maximumHoldExitAt }),
         ...(outcome.positionHold === undefined ? {} : { positionHold: outcome.positionHold }),
