@@ -44,7 +44,7 @@ const ingestBrokerEvents = (store: ReconciliationPersistence, normalized: Normal
         accountEventId: accountReceipt.eventId,
         cashReportingQuantumMicros: normalized.cashReportingQuantumMicros,
       })
-      yield* Effect.forEach(incompleteFills, store.accounting.account, { discard: true })
+      yield* store.accounting.accountMany(incompleteFills)
     }
     const valuation = yield* store.valuation.value({
       accountEventId: accountReceipt.eventId,

@@ -235,10 +235,10 @@ const makeStore = (control: StoreControl, hasAccountBaseline = true, at = observ
       control.writes += 1
       return { snapshotId: hash(input.sourceHash), eventIds: [], deduplicated: false }
     }),
-  account: () =>
+  accountMany: (inputs) =>
     Effect.sync(() => {
-      control.writes += 1
-      return receipt
+      control.writes += inputs.length
+      return inputs.map(() => receipt)
     }),
 
   value: () =>
@@ -1914,7 +1914,7 @@ describe('execution reconciliation loop', () => {
       retainCashReporting: (input) => insideTransaction(baseStore.retainCashReporting(input)),
       ingestPositions: (input) => insideTransaction(baseStore.ingestPositions(input)),
       completeHistory: (inputs) => insideTransaction(baseStore.completeHistory(inputs)),
-      account: (input) => insideTransaction(baseStore.account(input)),
+      accountMany: (inputs) => insideTransaction(baseStore.accountMany(inputs)),
       value: (input) => insideTransaction(baseStore.value(input)),
       hasAccountBaseline: (id) =>
         Effect.sync(() => expect(transactionDepth).toBe(0)).pipe(Effect.andThen(baseStore.hasAccountBaseline(id))),
