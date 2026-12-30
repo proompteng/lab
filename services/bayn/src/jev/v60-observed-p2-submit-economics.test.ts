@@ -702,7 +702,7 @@ describe('V60 observed P2 submit-snapshot economics preservation', () => {
         ...baseBasis,
         manifest: {
           ...baseBasis.manifest,
-          candidateExclusions: [{ symbol, reason: 'spread', message: 'excluded on basis snapshot' }],
+          candidateExclusions: [{ symbol, reason: 'not-ready', message: 'excluded on basis snapshot' }],
         },
       } as StrategyMarketSnapshot,
       featureFlags: OBSERVED_ON_FLAGS,
