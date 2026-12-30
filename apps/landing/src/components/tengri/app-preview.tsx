@@ -432,8 +432,10 @@ export function AppPreview({
       onChange(next)
       return
     }
-    setCurrent(next)
-    setNavigation((last) => ({ id: (last?.id ?? 0) + 1, destination: next.path + next.fragment }))
+    preview.navigateWhenReady(() => {
+      setCurrent(next)
+      setNavigation((last) => ({ id: (last?.id ?? 0) + 1, destination: next.path + next.fragment }))
+    })
   }
 
   // Keep client-side routing separate from the iframe's src. A pushState
