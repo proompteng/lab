@@ -28,6 +28,11 @@ mock.method(Consumer.prototype, 'joinGroup', function (_options, callback) {
   finishJoin = () => {
     this.memberId = 'test-member'
     if (mode === 'payloads') this.assignments = [{ topic: 'bars', partitions: [0] }]
+    if (mode === 'ta-signals-base64')
+      this.assignments = [
+        { topic: 'bars', partitions: [0] },
+        { topic: 'torghut.ta.signals.v1', partitions: [0] },
+      ]
     callback(null, this.memberId)
   }
 })
@@ -41,10 +46,20 @@ const transport = platformaticProjectionTransport(
     operationTimeoutMs: 100,
     bootstrapTimeoutMs: 100,
     timestampPolicy: KafkaBootstrapTimestampPolicy.ProducerClock,
+    ...(mode === 'ta-signals-base64' ? { taSignalsTopic: 'torghut.ta.signals.v1' } : {}),
   },
   'late-stream',
+  mode === 'ta-signals-base64',
+  mode === 'ta-signals-base64',
+  mode === 'ta-signals-base64' ? new Set(['torghut.ta.signals.v1']) : undefined,
 )
-const positions = [{ topic: 'bars', partition: 0, offset: '0' }]
+const positions =
+  mode === 'ta-signals-base64'
+    ? [
+        { topic: 'bars', partition: 0, offset: '0' },
+        { topic: 'torghut.ta.signals.v1', partition: 0, offset: '0' },
+      ]
+    : [{ topic: 'bars', partition: 0, offset: '0' }]
 const failures = []
 let progress = 0
 const progressed = () => {
@@ -71,15 +86,27 @@ if (mode === 'closed') {
     mode === 'construct' ||
       mode === 'shutdown' ||
       mode === 'payloads' ||
+      mode === 'ta-signals-base64' ||
       mode === 'coordinator-close' ||
       mode === 'coordinator-fatal-close',
   )
   const constructionError = new Error('offset refresh failed during construction')
   mock.method(Consumer.prototype, 'listOffsets', function (_options, callback) {
+    if (mode === 'ta-signals-base64') {
+      callback(
+        null,
+        new Map([
+          ['bars', [1n]],
+          ['torghut.ta.signals.v1', [1n]],
+        ]),
+      )
+      return
+    }
     callback(mode === 'construct' ? constructionError : null, new Map([['bars', [mode === 'payloads' ? 3n : 0n]]]))
   })
   const payloads = [Buffer.from('é'), Buffer.from([0x80]), Buffer.alloc(0)]
-  if (mode === 'payloads') {
+  const binaryTaFrame = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x09, 0x80, 0x81, 0xfe, 0xff, 0xc0, 0xaf, 0x00, 0x01])
+  if (mode === 'payloads' || mode === 'ta-signals-base64') {
     const originalConsume = Reflect.get(Consumer.prototype, 'consume')
     mock.method(Consumer.prototype, 'consume', function (options, callback) {
       return originalConsume.call(this, { ...options, maxFetches: 1 }, callback)
@@ -87,7 +114,12 @@ if (mode === 'closed') {
     mock.method(Consumer.prototype, 'metadata', (_options, callback) =>
       setImmediate(() =>
         callback(null, {
-          topics: new Map([['bars', { id: 'bar-id', partitions: [{ leader: 0, leaderEpoch: 1, replicas: [0] }] }]]),
+          topics: new Map([
+            ['bars', { id: 'bar-id', partitions: [{ leader: 0, leaderEpoch: 1, replicas: [0] }] }],
+            ...(mode === 'ta-signals-base64'
+              ? [['torghut.ta.signals.v1', { id: 'ta-id', partitions: [{ leader: 0, leaderEpoch: 1, replicas: [0] }] }]]
+              : []),
+          ]),
           brokers: new Map([[0, {}]]),
         }),
       ),
@@ -95,32 +127,72 @@ if (mode === 'closed') {
     mock.method(Consumer.prototype, 'fetch', (_options, callback) =>
       setImmediate(() =>
         callback(null, {
-          responses: [
-            {
-              topicId: 'bar-id',
-              partitions: [
-                {
-                  partitionIndex: 0,
-                  records: [
-                    {
-                      firstOffset: 0n,
-                      firstTimestamp: 0n,
-                      lastOffsetDelta: 2,
-                      attributes: 0,
-                      partitionLeaderEpoch: 1,
-                      records: payloads.map((value, offsetDelta) => ({
-                        value,
-                        offsetDelta,
-                        timestampDelta: 0n,
-                        key: null,
-                        headers: [],
-                      })),
-                    },
-                  ],
-                },
-              ],
-            },
-          ],
+          responses:
+            mode === 'ta-signals-base64'
+              ? [
+                  {
+                    topicId: 'bar-id',
+                    partitions: [
+                      {
+                        partitionIndex: 0,
+                        records: [
+                          {
+                            firstOffset: 0n,
+                            firstTimestamp: 0n,
+                            lastOffsetDelta: 0,
+                            attributes: 0,
+                            partitionLeaderEpoch: 1,
+                            records: [{ value: binaryTaFrame, offsetDelta: 0, timestampDelta: 0n, key: null, headers: [] }],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                  {
+                    topicId: 'ta-id',
+                    partitions: [
+                      {
+                        partitionIndex: 0,
+                        records: [
+                          {
+                            firstOffset: 0n,
+                            firstTimestamp: 0n,
+                            lastOffsetDelta: 0,
+                            attributes: 0,
+                            partitionLeaderEpoch: 1,
+                            records: [{ value: binaryTaFrame, offsetDelta: 0, timestampDelta: 0n, key: null, headers: [] }],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ]
+              : [
+                  {
+                    topicId: 'bar-id',
+                    partitions: [
+                      {
+                        partitionIndex: 0,
+                        records: [
+                          {
+                            firstOffset: 0n,
+                            firstTimestamp: 0n,
+                            lastOffsetDelta: 2,
+                            attributes: 0,
+                            partitionLeaderEpoch: 1,
+                            records: payloads.map((value, offsetDelta) => ({
+                              value,
+                              offsetDelta,
+                              timestampDelta: 0n,
+                              key: null,
+                              headers: [],
+                            })),
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
         }),
       ),
     )
@@ -143,6 +215,19 @@ if (mode === 'closed') {
       assert.equal(records[index].rawValue, undefined)
       assert.equal(records[index].rawValueSha256, undefined)
     })
+  } else if (mode === 'ta-signals-base64') {
+    const records = []
+    for await (const record of stream) records.push(record)
+    assert.equal(records.length, 2)
+    const barRecord = records.find((record) => record.topic === 'bars')
+    const taRecord = records.find((record) => record.topic === 'torghut.ta.signals.v1')
+    assert.ok(barRecord !== undefined && taRecord !== undefined)
+    assert.equal(barRecord.value, binaryTaFrame.toString('utf-8'))
+    assert.notEqual(barRecord.value, binaryTaFrame.toString('base64'))
+    assert.equal(taRecord.value, binaryTaFrame.toString('base64'))
+    assert.deepEqual(Buffer.from(taRecord.value, 'base64'), binaryTaFrame)
+    assert.deepEqual(Buffer.from(taRecord.rawValue), binaryTaFrame)
+    assert.equal(taRecord.rawByteLength, binaryTaFrame.byteLength)
   } else {
     await nextTurn()
     if (mode === 'coordinator-fatal-close') await assert.rejects(transport.close(), closeFailure)
