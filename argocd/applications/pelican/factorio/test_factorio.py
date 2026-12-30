@@ -197,15 +197,14 @@ class FactorioTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 64)
 
-    def test_provision_defaults_and_schedule(self):
+    def test_provision_defaults_and_legacy_schedule_cleanup(self):
         provision = (SOURCE / "provision.php").read_text()
         self.assertIn("@sha256:", provision)
         self.assertIn("'galactic-factorio'", provision)
         self.assertIn("->where('port', 34197)", provision)
         self.assertIn("'AUTO_UPDATE' => '1'", provision)
-        self.assertIn("'Daily Factorio update check'", provision)
-        self.assertIn("'only_when_online' => true", provision)
-        self.assertIn("'payload' => 'restart'", provision)
+        self.assertIn("$removeLegacyUpdateSchedule", provision)
+        self.assertNotIn("'payload' => 'restart'", provision)
         self.assertTrue(re.search(r"runtimeImage\s*=\s*'[^']+@sha256:[a-f0-9]{64}'", provision))
 
 

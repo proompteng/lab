@@ -92,6 +92,7 @@ const harness = (
     isSourceNotificationCovered: async () => false,
     isActivityEventCovered: async () => false,
     isActivityHeartbeatCovered: async () => false,
+    isMutationRefreshCovered: async () => false,
     project: async (_signal, eventId) => ({
       _tag: 'ReconcileRequired',
       eventId,
@@ -1873,4 +1874,246 @@ describe('event-driven Restate broker observation owner', () => {
     expect(String(failure)).toContain('database unavailable')
     expect(outage.invalidations()).toBe(0)
   })
+
+  test('skips stale queued mutation refresh when the latest published cut already covers it, preserving queued reconcile coverage', async () => {
+    const oldSnapshotHash = 'a'.repeat(64)
+    const newSnapshotHash = 'c'.repeat(64)
+    const evidence = '1'.repeat(64)
+    const cycleId = '2'.repeat(64)
+    const coveredNotif = '3'.repeat(64)
+    const refreshChecks: string[] = []
+    const sourceChecks: Array<{ snapshotHash: string; eventId: string }> = []
+    let probes = 0
+    const h = harness({
+      runtime: {
+        poll: async () => pollResult(publishedPoll(newSnapshotHash, evidence, initialNow + 17_000)),
+        isMutationRefreshCovered: async (_signal, snapshotHash) => {
+          refreshChecks.push(snapshotHash)
+          return true
+        },
+        isSourceNotificationCovered: async (_signal, snapshotHash, eventId) => {
+          sourceChecks.push({ snapshotHash, eventId })
+          return eventId === coveredNotif
+        },
+        probeProtection: async () => {
+          probes += 1
+          return undefined
+        },
+      },
+    })
+    const publishedState = await h.handlers.activate(h.context, { sourceRevision })
+    h.durable.set('pending-protection-release', { cycleId, remainingReconcileAttempts: 2 })
+
+    await h.handlers.refresh(h.context, {
+      sourceRevision,
+      cycleId,
+      supersededSnapshotHash: oldSnapshotHash,
+    })
+
+    expect(refreshChecks).toEqual([newSnapshotHash])
+    expect(h.runOptions.get('verify broker observation covers mutation refresh')).toEqual({
+      initialRetryInterval: 50,
+      maxRetryInterval: 1_000,
+    })
+    expect(h.invalidations()).toBe(0)
+    expect(probes).toBe(0)
+    expect(h.durable.has('pending-protection-release')).toBe(false)
+    expect(h.state()).toEqual(publishedState)
+    expect(h.durable.get('activity-evidence')).toEqual({
+      snapshotHash: newSnapshotHash,
+      activityEvidence: evidence,
+    })
+    expect(h.timers().map((delivery) => delivery.method)).toEqual(['freshness'])
+
+    // A queued reconcile behind the skipped refresh still sees lastSnapshotHash and avoids invalidation.
+    await h.handlers.reconcile(h.context, { eventId: coveredNotif })
+    expect(sourceChecks).toEqual([{ snapshotHash: newSnapshotHash, eventId: coveredNotif }])
+    expect(h.invalidations()).toBe(0)
+    expect(h.state()).toEqual(publishedState)
+  })
+
+  test('refresh still invalidates when uncovered, superseded, forced, pending notification, or checker missing', async () => {
+    const currentHash = 'c'.repeat(64)
+    const cycleId = '2'.repeat(64)
+
+    // 1. isMutationRefreshCovered returns false
+    let uncoveredProbes = 0
+    const uncovered = harness({
+      state: active({ lastSnapshotHash: currentHash }),
+      runtime: {
+        isMutationRefreshCovered: async () => false,
+        probeProtection: async () => {
+          uncoveredProbes += 1
+          return undefined
+        },
+      },
+    })
+    await uncovered.handlers.refresh(uncovered.context, { sourceRevision, cycleId })
+    expect(uncovered.invalidations()).toBe(1)
+    expect(uncoveredProbes).toBe(1)
+    expect(uncovered.timers().map((delivery) => delivery.method)).toEqual(['capture'])
+
+    // 2. supersededSnapshotHash === current.lastSnapshotHash skips coverage check
+    let supersededChecks = 0
+    const superseded = harness({
+      state: active({ lastSnapshotHash: currentHash }),
+      runtime: {
+        isMutationRefreshCovered: async () => {
+          supersededChecks += 1
+          return true
+        },
+      },
+    })
+    await superseded.handlers.refresh(superseded.context, {
+      sourceRevision,
+      supersededSnapshotHash: currentHash,
+    })
+    expect(supersededChecks).toBe(0)
+    expect(superseded.invalidations()).toBe(1)
+
+    // 3. forceRefresh: true skips coverage check
+    let forceChecks = 0
+    const forced = harness({
+      state: active({ lastSnapshotHash: currentHash }),
+      runtime: {
+        isMutationRefreshCovered: async () => {
+          forceChecks += 1
+          return true
+        },
+      },
+    })
+    await forced.handlers.refresh(forced.context, {
+      sourceRevision,
+      forceRefresh: true,
+    })
+    expect(forceChecks).toBe(0)
+    expect(forced.invalidations()).toBe(1)
+
+    // 4. pendingNotificationId set skips coverage check
+    let pendingChecks = 0
+    const pendingNotif = harness({
+      state: active({ lastSnapshotHash: currentHash, captureScheduled: true, pendingNotificationId: '9'.repeat(64) }),
+      runtime: {
+        isMutationRefreshCovered: async () => {
+          pendingChecks += 1
+          return true
+        },
+      },
+    })
+    await pendingNotif.handlers.refresh(pendingNotif.context, { sourceRevision })
+    expect(pendingChecks).toBe(0)
+    expect(pendingNotif.invalidations()).toBe(1)
+
+    // 5. runtime.isMutationRefreshCovered undefined fails closed
+    const runtimeWithoutChecker: BrokerObservationRuntime = {
+      verifyNotification: (candidate, nowMs) => verifyBrokerNotification(candidate, connection, nowMs),
+      probeProtection: async () => undefined,
+      recordNotification: async () => ({ covered: false }),
+      isNotificationCovered: async () => false,
+      isSourceNotificationCovered: async () => false,
+      isActivityHeartbeatCovered: async () => false,
+      project: async (_signal, eventId) => ({
+        _tag: 'ReconcileRequired',
+        eventId,
+        observedAt: new Date(initialNow).toISOString(),
+        reason: BrokerStreamReconciliationReason.SessionBoundary,
+      }),
+      invalidate: async () => {
+        missingInvalidations += 1
+      },
+      activate: async () => undefined,
+      poll: async () => pollResult(publishedPoll(currentHash)),
+    }
+    let missingInvalidations = 0
+    const missing = harness({
+      state: active({ lastSnapshotHash: currentHash }),
+      runtime: runtimeWithoutChecker,
+    })
+    await missing.handlers.refresh(missing.context, { sourceRevision })
+    expect(missingInvalidations).toBe(1)
+  })
+
+  test('stale refresh preserves a freshness-scheduled cut when covered', async () => {
+    const currentHash = 'c'.repeat(64)
+    const evidence = '1'.repeat(64)
+    const freshnessState = active({
+      lastSnapshotHash: currentHash,
+      captureScheduled: true,
+      nextCaptureNotBeforeMs: initialNow + 10_000,
+    })
+    const h = harness({
+      state: freshnessState,
+      runtime: {
+        isMutationRefreshCovered: async () => true,
+      },
+    })
+    h.durable.set('activity-evidence', { snapshotHash: currentHash, activityEvidence: evidence })
+    await h.handlers.refresh(h.context, { sourceRevision })
+    expect(h.invalidations()).toBe(0)
+    expect(h.state()).toEqual(freshnessState)
+    expect(h.durable.get('activity-evidence')).toEqual({ snapshotHash: currentHash, activityEvidence: evidence })
+    expect(h.timers()).toEqual([])
+  })
+
+  test.each([true, false] as const)(
+    'replayed mutation refresh coverage check reuses journaled result (%s) and retries DB outage without invalidating',
+    async (covered) => {
+      const runResults = new Map<string, unknown>()
+      let checks = 0
+      const initial = harness({
+        runResults,
+        runtime: {
+          poll: async () => pollResult(publishedPoll('c'.repeat(64), undefined, 0)),
+          isMutationRefreshCovered: async () => {
+            checks += 1
+            return covered
+          },
+        },
+      })
+      const state = await initial.handlers.activate(initial.context, { sourceRevision })
+      await initial.handlers.refresh(initial.context, { sourceRevision })
+      expect({ checks, invalidations: initial.invalidations() }).toEqual({ checks: 1, invalidations: covered ? 0 : 1 })
+
+      const replay = harness({
+        state,
+        runResults,
+        runtime: {
+          isMutationRefreshCovered: async () => {
+            throw new Error('must reuse journaled mutation refresh coverage decision')
+          },
+          invalidate: async () => {
+            throw new Error('must reuse journaled invalidation completion')
+          },
+        },
+      })
+      await replay.handlers.refresh(replay.context, { sourceRevision })
+      expect(replay.invalidations()).toBe(0)
+      expect(replay.state()?.captureScheduled).toBe(!covered)
+      expect(replay.timers().map((delivery) => delivery.method)).toEqual(covered ? [] : ['capture'])
+
+      const outage = harness({
+        state,
+        runtime: {
+          isMutationRefreshCovered: async () => {
+            throw new Error('database unavailable')
+          },
+        },
+      })
+      const failure = await outage.handlers.refresh(outage.context, { sourceRevision }).catch((cause: unknown) => cause)
+      expect(String(failure)).toContain('database unavailable')
+      expect(outage.invalidations()).toBe(0)
+      expect(outage.runOptions.get('verify broker observation covers mutation refresh')).toEqual({
+        initialRetryInterval: 50,
+        maxRetryInterval: 1_000,
+      })
+
+      for (const malformed of [
+        { sourceRevision, supersededSnapshotHash: 'not-a-sha256' },
+        { sourceRevision, forceRefresh: 'yes' },
+      ]) {
+        const invalid = await outage.handlers.refresh(outage.context, malformed).catch((cause: unknown) => cause)
+        expect(String(invalid)).toContain('command failed validation')
+      }
+    },
+  )
 })

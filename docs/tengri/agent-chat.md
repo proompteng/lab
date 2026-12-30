@@ -135,6 +135,39 @@ Check your profile and Codex connection, choose how Enter sends messages and tog
 These chat preferences stay in this browser. **Back to app** returns to the draft and tools.
 Use the desktop’s **System Settings** for workspace power, storage and other OS preferences.
 
+### Verify a release
+
+Open **Settings → Versions** in chat. This reads the current workspace through the authorized controller.
+It does not wake the guest, extend its idle timer or start an update. **Check again** requests a fresh observation.
+
+- **Desktop** compares the commit that served this tab to the one serving the check. Save drafts before reloading.
+- **Controller** compares the responding controller with the served desktop. The two can differ during a rollout.
+- **Guest** compares the assigned Nanoagent image digest to the controller’s default for new workspaces.
+  An unconfirmed runtime is labeled **Assigned guest**. Running status requires the controller to have observed
+  readiness for the current generation, runtime epoch and slot Pod.
+
+The comparison uses full identifiers. A match describes the observed release and cannot prove a particular PR
+shipped. Use **Copy report** to compare the full identifiers with the [promoted release](../release-automation.md).
+**Draft in chat** appends a question and the report to your current draft. You decide when to send it.
+The report omits workspace and account identifiers, file contents, prompts and drafts.
+
+The panel flags known active work and unsaved changes in this desktop. Check other sessions, terminal processes
+and pending work before an interruption. A guest keeps its image through sleep and wake. Changing a claimed
+image requires an operator and the [retained-home procedure](operations.md#replacing-a-claimed-guest-while-retaining-its-home).
+
+When the guest differs, you can save a **Recovery check** before planned maintenance.
+
+1. Finish active work, save your changes and reopen an existing conversation. Choose **Save recovery check**.
+   This stores the two image digests and hashes of the home binding, session and a restored message identifier
+   in this browser for your account and workspace. It saves no message text and starts no maintenance.
+2. After the operator completes the cold boot, reload the desktop in the same browser profile and reopen
+   that conversation. Load earlier messages if needed. Open **Settings → Versions** again.
+3. **Recovery check passed** requires a new session, the planned guest still matching the release, the same
+   home claim and the saved message in restored history. The desktop and controller must agree. This check
+   cannot verify every file or the contents of the disk. Confirm your files separately, then choose **Clear check**.
+
+Clearing browser storage removes the comparison. An ordinary sleep and wake retains the old image.
+
 ### Use the right pane
 
 Click **+** to open a new tab alongside the preview. Search for a workspace file or enter a web address.
@@ -166,13 +199,14 @@ location in the same tab. Use **… → Pin pull request** to keep a shortcut in
 - **Diff** shows the changes side by side when there is room. Switch to a unified view, wrap lines or
   open the file tree from the toolbar. Search filenames or patch text with Command+F or Ctrl+F while
   focused in the diff. Expand gaps to read unchanged lines from the reviewed file. The checkbox marks
-  a file viewed on this device for the current base and head commits. A new revision resets those marks.
+  a file as viewed and collapses its diff. Click its name to expand it while keeping the checkmark.
+  Unchecking the box also expands the file. The marks stay on this device and reset with each new revision.
 - **Review with Codex** appends a review request with the commit ID to your chat draft. Edit it before
   sending. Set reusable guidance under **Tengri settings → Code review** or with the gear in the inbox.
   The review stays in chat. You decide what feedback to send to GitHub.
 
-Signed-in Tengri users can read public PRs without connecting a workspace account. Choose **Connect
-workspace GitHub** to see pull requests assigned to you or your team, your own open PRs, and private
+You can open public pull requests without connecting. Choose **Connect to GitHub** to see requests
+assigned to you or your team, your own open PRs, and private
 repositories you can access. This uses the existing GitHub CLI in a temporary workspace terminal. If needed,
 run `gh auth login` in **Terminal** with the same GitHub account you use for Tengri. Each request verifies
 that the accounts match. GitHub credentials stay in the workspace. Disconnect in the inbox or close the pane
@@ -212,6 +246,35 @@ The special route and these conversations exist only in this development mode. T
 first sample, use `inspect_app` with `{"port":4173,"path":"/examples","selector":"[data-reply=checklist]","width":365,"height":780,"deviceScaleFactor":2}`.
 The scale controls screenshot density. Measurements still use CSS pixels. On older guests run
 `bun run --cwd apps/landing inspect:preview --examples --selector '[data-reply="cards"]' --scale 2`.
+
+Open `localhost:4173/examples/review` and select **Keep the horizon level** to try the review panel. In **Diff**,
+mark a file as viewed to collapse it. You can reopen the file without clearing its checkmark. The sample uses
+local data and cannot post feedback to GitHub.
+
+Open `localhost:4173/examples/versions` to rehearse a guest image mismatch. The release identifiers in this
+example are synthetic. Try **Draft in chat** to inspect the report without sending anything. Use the outer
+desktop’s **Settings → Versions** to check your own workspace.
+
+### Check the desktop before and after release
+
+With the development preview running, use `bun run --cwd apps/landing check:workspace`.
+Pass `--port 4174` if you used a different port. The command needs the Tengri Chromium runtime
+or Playwright Chromium. It checks the preview header first so a different local server is easy to spot.
+
+After [release promotion](../release-automation.md), run
+`bun run --cwd apps/landing check:workspace --release <full-merge-commit>` with the 40-character
+commit selected for the desktop. It checks the revision on the public HTML before, during and after
+the tests. A missing marker, a different revision or a skipped scenario fails the check.
+On failure, inspect the diagnostic directory printed by the command. Successful runs clean up their
+temporary results.
+
+Each scenario opens a fresh browser context. The runner reads desktop HTML and assets anonymously,
+then serves them to the browser on an isolated origin. The sign-in screens, retry after a hung login,
+recovered approval, generated image, publish dialog and review submission all run against test data.
+No external login, app publication or GitHub post takes place. The checks establish how the desktop
+handles those interactions. For the real gateway, guest and published files, also check the
+**Tengri desktop browser** workflow on the same merge commit. Its disposable guest publishes a test
+site, opens the built page and removes the publication.
 
 ## Interactive responses
 

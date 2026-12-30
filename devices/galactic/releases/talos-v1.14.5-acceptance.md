@@ -9,7 +9,7 @@ Kubernetes remains `v1.37.0`. Node UIDs, system UUIDs and PodCIDRs match the pre
 | Turin | amd64        | NVIDIA: 8       | QEMU, Cloud Hypervisor, Firecracker, Dragonball passed |
 | Altra | arm64        | NVIDIA: 1       | QEMU, Cloud Hypervisor, Firecracker, Dragonball passed |
 
-The [installer receipt](talos-v1.14.5.json) records the immutable per-architecture manifests, schematics,
+The [November installer receipt](https://github.com/proompteng/lab/blob/798a05d6587f6672e8a3d39e0682fbe3d8c096c9/devices/galactic/releases/talos-v1.14.5.json) records the immutable per-architecture manifests, schematics,
 signed extension catalog and unchanged Kata r6 artifact. All three `verify-installer.sh` gates passed before
 installation. The existing runtime verifier supplied all twelve guest and host proofs and removed its temporary
 Pods and bootstrap Secrets. The [release procedure](README.md#talos-1145-patch-upgrade) owns future execution.

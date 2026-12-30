@@ -2,8 +2,8 @@ import { describe, expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
 
 import { type Fill, OrderSide } from '../execution/contracts'
-import { defaultBaynFeatureFlags } from '../feature-flags/catalog'
 import { legacyFillSchemaVersion } from '../execution/legacy-wire'
+import { intradayExecutionModel } from '../strategy/intraday-market'
 import {
   SessionClosedRoundTripsSchema,
   canonicalizeSessionClosedRoundTrips,
@@ -11,7 +11,6 @@ import {
   defaultSessionReentryPolicyHash,
   deriveSessionClosedRoundTrips,
   evaluateSessionReentryGate,
-  isXenonSessionReentryGateEnabled,
   isXenonSessionReentryGateProtocol,
   resolveCausalSessionClosedRoundTrips,
 } from './session-reentry-policy'
@@ -370,23 +369,19 @@ describe('session-reentry-policy', () => {
     ]
     const trips = Result.getOrThrow(deriveSessionClosedRoundTrips({ fills, sessionDate: '2026-12-23' }))
     expect(trips).toHaveLength(2)
-    expect(trips[0]?.netPnlMicros).toBe('200001')
-    expect(trips[1]?.netPnlMicros).toBe('200001')
+    // 1 sh @ $100 -> $100.2000005 on 2026-12-23: gross +200_001 minus modeled SEC 10_000 + CAT 10_000 = 180_001.
+    expect(trips[0]?.netPnlMicros).toBe('180001')
+    expect(trips[1]?.netPnlMicros).toBe('180001')
   })
 
-  test('scopes reentry gate strictly to v59/v60+ Xenon PAPER protocols and fail-closed flag helper', () => {
-    expect(isXenonSessionReentryGateProtocol({ schemaVersion: 'bayn.jev.protocol.v59' })).toBe(true)
+  test('scopes reentry gate strictly to v60+ Xenon PAPER protocols', () => {
+    expect(isXenonSessionReentryGateProtocol({ schemaVersion: 'bayn.jev.protocol.v60' })).toBe(true)
+    expect(isXenonSessionReentryGateProtocol({ schemaVersion: 'bayn.jev.protocol.v59' })).toBe(false)
     expect(isXenonSessionReentryGateProtocol({ schemaVersion: 'bayn.jev.protocol.v58' })).toBe(false)
     expect(isXenonSessionReentryGateProtocol({ schemaVersion: 'bayn.jev.protocol.v57' })).toBe(false)
     expect(isXenonSessionReentryGateProtocol({ schemaVersion: 'bayn.jev.protocol.v52' })).toBe(false)
     expect(isXenonSessionReentryGateProtocol({ schemaVersion: 'bayn.jev.protocol.unknown' })).toBe(false)
     expect(isXenonSessionReentryGateProtocol(undefined)).toBe(false)
-
-    expect(isXenonSessionReentryGateEnabled(undefined)).toBe(false)
-    expect(isXenonSessionReentryGateEnabled(defaultBaynFeatureFlags)).toBe(false)
-    expect(isXenonSessionReentryGateEnabled({ ...defaultBaynFeatureFlags, xenonTripleRisk: true })).toBe(false)
-    expect(isXenonSessionReentryGateEnabled({ ...defaultBaynFeatureFlags, xenonSessionReentryGate: false })).toBe(false)
-    expect(isXenonSessionReentryGateEnabled({ ...defaultBaynFeatureFlags, xenonSessionReentryGate: true })).toBe(true)
   })
 
   test('resolveCausalSessionClosedRoundTrips propagates errors, prefers sessionFills, canonicalizes, and fails closed', () => {
@@ -443,7 +438,8 @@ describe('session-reentry-policy', () => {
       }),
     )
     expect(fromFills).toEqual([
-      { symbol: 'QQQ', side: 'LONG', netPnlMicros: '10000000', closedAt: '2026-12-23T16:00:00.000Z' },
+      // 10 sh QQQ @ $500 -> $501 on 2026-12-23: gross 10_000_000 minus modeled SEC 110_000 + CAT 10_000 = 9_880_000.
+      { symbol: 'QQQ', side: 'LONG', netPnlMicros: '9880000', closedAt: '2026-12-23T16:00:00.000Z' },
     ])
 
     const unsorted = [
@@ -530,6 +526,558 @@ describe('session-reentry-policy', () => {
           sessionDate: '2026-12-23',
           cutoffMinute: 90,
           sessionClosedRoundTrips: [{ symbol: 'NVDA', side: 'LONG', netPnlMicros: '100', closedMinute: 91 }],
+        }),
+      ),
+    ).toBe(true)
+  })
+
+  test('blocks reentry when zero-fee LONG or SHORT gross win becomes a net loss after production trading fees', () => {
+    // 100 sh NVDA @ $100.000 -> $100.001 on 2026-12-29 (Q4 TAF pause):
+    // gross +$0.10 (+100_000 micros), modeled SEC $0.21 + CAT $0.01 = $0.22 (220_000 micros), net -$0.12.
+    for (const side of ['LONG', 'SHORT'] as const) {
+      const openSide = side === 'LONG' ? OrderSide.Buy : OrderSide.Sell
+      const closeSide = side === 'LONG' ? OrderSide.Sell : OrderSide.Buy
+      const fills: readonly Fill[] = [
+        makeFill({
+          fillId: `gross-win-${side}-open`,
+          side: openSide,
+          shares: '100',
+          priceMicros: side === 'LONG' ? '100000000' : '100001000',
+          occurredAt: '2026-12-29T15:00:00.000Z',
+        }),
+        makeFill({
+          fillId: `gross-win-${side}-close`,
+          side: closeSide,
+          shares: '100',
+          priceMicros: side === 'LONG' ? '100001000' : '100000000',
+          occurredAt: '2026-12-29T15:10:00.000Z',
+        }),
+      ]
+      const trips = Result.getOrThrow(
+        deriveSessionClosedRoundTrips({ fills, sessionDate: '2026-12-29', asOf: '2026-12-29T15:15:00.000Z' }),
+      )
+      expect(trips).toEqual([
+        {
+          symbol: 'NVDA',
+          side,
+          netPnlMicros: '-120000',
+          closedAt: '2026-12-29T15:10:00.000Z',
+        },
+      ])
+      expect(
+        evaluateSessionReentryGate({
+          symbol: 'NVDA',
+          side,
+          evaluatedAt: '2026-12-29T15:15:00.000Z',
+          closedRoundTrips: trips,
+        }),
+      ).toMatchObject({
+        admitted: false,
+        reason: 'PRIOR_CLOSE_NON_POSITIVE',
+        lastClosedNetPnlMicros: '-120000',
+      })
+    }
+
+    // Exact break-even after fees (gross +$0.22 vs modeled $0.22) is blocked; +$0.23 is admitted.
+    const breakEvenFills: readonly Fill[] = [
+      makeFill({
+        fillId: 'be-open',
+        side: OrderSide.Buy,
+        shares: '100',
+        priceMicros: '100000000',
+        occurredAt: '2026-12-29T15:00:00.000Z',
+      }),
+      makeFill({
+        fillId: 'be-close',
+        side: OrderSide.Sell,
+        shares: '100',
+        priceMicros: '100002200',
+        occurredAt: '2026-12-29T15:10:00.000Z',
+      }),
+    ]
+    const beTrips = Result.getOrThrow(
+      deriveSessionClosedRoundTrips({ fills: breakEvenFills, sessionDate: '2026-12-29' }),
+    )
+    expect(beTrips[0]?.netPnlMicros).toBe('0')
+    expect(
+      evaluateSessionReentryGate({
+        symbol: 'NVDA',
+        side: 'LONG',
+        evaluatedAt: '2026-12-29T15:15:00.000Z',
+        closedRoundTrips: beTrips,
+      }),
+    ).toMatchObject({ admitted: false, reason: 'PRIOR_CLOSE_NON_POSITIVE' })
+
+    const netWinFills: readonly Fill[] = [
+      breakEvenFills[0]!,
+      makeFill({
+        fillId: 'win-close',
+        side: OrderSide.Sell,
+        shares: '100',
+        priceMicros: '100002300',
+        occurredAt: '2026-12-29T15:10:00.000Z',
+      }),
+    ]
+    const winTrips = Result.getOrThrow(deriveSessionClosedRoundTrips({ fills: netWinFills, sessionDate: '2026-12-29' }))
+    expect(winTrips[0]?.netPnlMicros).toBe('10000')
+    expect(
+      evaluateSessionReentryGate({
+        symbol: 'NVDA',
+        side: 'LONG',
+        evaluatedAt: '2026-12-29T15:15:00.000Z',
+        closedRoundTrips: winTrips,
+      }),
+    ).toMatchObject({ admitted: true, reason: null, lastClosedNetPnlMicros: '10000' })
+  })
+
+  test('aggregates same-order partial fills for per-order TAF cap and respects effective-dated schedules', () => {
+    // 60,000 sh sell split across two 30,000 sh partial fills sharing brokerOrderId on 2026-07-30:
+    // gross +$600, SEC $123.62, TAF capped once at $9.79 (not 2 x $5.85 = $11.70), CAT $0.36 -> total $133.77.
+    const partialCappedFills: readonly Fill[] = [
+      makeFill({
+        fillId: 'cap-open-1',
+        orderId: 'ord-open',
+        side: OrderSide.Buy,
+        shares: '25000',
+        priceMicros: '100000000',
+        occurredAt: '2026-07-30T14:00:00.000Z',
+      }),
+      makeFill({
+        fillId: 'cap-open-2',
+        orderId: 'ord-open',
+        side: OrderSide.Buy,
+        shares: '35000',
+        priceMicros: '100000000',
+        occurredAt: '2026-07-30T14:00:01.000Z',
+      }),
+      makeFill({
+        fillId: 'cap-close-1',
+        orderId: 'ord-close-shared',
+        side: OrderSide.Sell,
+        shares: '30000',
+        priceMicros: '100010000',
+        occurredAt: '2026-07-30T14:10:00.000Z',
+      }),
+      makeFill({
+        fillId: 'cap-close-2',
+        orderId: 'ord-close-shared',
+        side: OrderSide.Sell,
+        shares: '30000',
+        priceMicros: '100010000',
+        occurredAt: '2026-07-30T14:10:01.000Z',
+      }),
+    ]
+    const cappedTrips = Result.getOrThrow(
+      deriveSessionClosedRoundTrips({ fills: partialCappedFills, sessionDate: '2026-07-30' }),
+    )
+    expect(cappedTrips).toEqual([
+      {
+        symbol: 'NVDA',
+        side: 'LONG',
+        netPnlMicros: '466230000',
+        closedAt: '2026-07-30T14:10:01.000Z',
+      },
+    ])
+
+    // Effective-dated TAF schedule: active on 2026-07-30 and 2027-01-04, paused on 2026-12-29.
+    for (const [sessionDate, expectedNet] of [
+      ['2026-07-30', '260000'],
+      ['2026-12-29', '280000'],
+      ['2027-01-04', '260000'],
+    ] as const) {
+      const fills: readonly Fill[] = [
+        makeFill({
+          fillId: `date-${sessionDate}-open`,
+          side: OrderSide.Buy,
+          shares: '100',
+          priceMicros: '100000000',
+          occurredAt: `${sessionDate}T15:00:00.000Z`,
+        }),
+        makeFill({
+          fillId: `date-${sessionDate}-close`,
+          side: OrderSide.Sell,
+          shares: '100',
+          priceMicros: '100005000',
+          occurredAt: `${sessionDate}T15:10:00.000Z`,
+        }),
+      ]
+      const trips = Result.getOrThrow(deriveSessionClosedRoundTrips({ fills, sessionDate }))
+      expect(trips[0]?.netPnlMicros).toBe(expectedNet)
+    }
+  })
+
+  test('does not double-charge explicit fees, enforces modeled floor, and fails closed on missing/unsupported fee evidence', () => {
+    // Explicit fee >= modeled fee (500_000 > 220_000): deduct 500_000 once, not 720_000.
+    const explicitHigh: readonly Fill[] = [
+      makeFill({
+        fillId: 'eh-open',
+        side: OrderSide.Buy,
+        shares: '100',
+        priceMicros: '100000000',
+        feeMicros: '200000',
+        occurredAt: '2026-12-29T15:00:00.000Z',
+      }),
+      makeFill({
+        fillId: 'eh-close',
+        side: OrderSide.Sell,
+        shares: '100',
+        priceMicros: '100010000',
+        feeMicros: '300000',
+        occurredAt: '2026-12-29T15:10:00.000Z',
+      }),
+    ]
+    expect(
+      Result.getOrThrow(deriveSessionClosedRoundTrips({ fills: explicitHigh, sessionDate: '2026-12-29' }))[0]
+        ?.netPnlMicros,
+    ).toBe('500000')
+
+    // Partial/understated explicit fee (10_000 < 220_000): floor at modeled 220_000.
+    const explicitLow: readonly Fill[] = [
+      explicitHigh[0]!,
+      makeFill({
+        fillId: 'el-close',
+        side: OrderSide.Sell,
+        shares: '100',
+        priceMicros: '100001000',
+        feeMicros: '10000',
+        occurredAt: '2026-12-29T15:10:00.000Z',
+      }),
+    ]
+    const lowAdjusted = Result.getOrThrow(
+      deriveSessionClosedRoundTrips({
+        fills: [
+          makeFill({
+            fillId: 'el-open-0',
+            side: OrderSide.Buy,
+            shares: '100',
+            priceMicros: '100000000',
+            feeMicros: '0',
+            occurredAt: '2026-12-29T15:00:00.000Z',
+          }),
+          explicitLow[1]!,
+        ],
+        sessionDate: '2026-12-29',
+      }),
+    )
+    expect(lowAdjusted[0]?.netPnlMicros).toBe('-120000')
+
+    // Unsupported equity fee date fails closed.
+    const unsupportedFills: readonly Fill[] = [
+      makeFill({
+        fillId: 'u-open',
+        side: OrderSide.Buy,
+        shares: '100',
+        priceMicros: '100000000',
+        occurredAt: '2029-01-04T15:00:00.000Z',
+      }),
+      makeFill({
+        fillId: 'u-close',
+        side: OrderSide.Sell,
+        shares: '100',
+        priceMicros: '100010000',
+        occurredAt: '2029-01-04T15:10:00.000Z',
+      }),
+    ]
+    expect(
+      Result.isFailure(deriveSessionClosedRoundTrips({ fills: unsupportedFills, sessionDate: '2029-01-04' })),
+    ).toBe(true)
+
+    // Zeroed fee model with zero-fee fills fails closed (missing fees cannot imply a win).
+    const zeroFeeModel = {
+      fees: {
+        ...intradayExecutionModel.fees,
+        commissionBps: 0,
+        secSellBps: 0,
+        tafSellPerShareMicros: '0',
+        catPerShareMicros: '0',
+      },
+    }
+    expect(
+      Result.isFailure(
+        deriveSessionClosedRoundTrips({
+          fills: explicitHigh.map((fill) => ({ ...fill, feeMicros: '0' })),
+          sessionDate: '2026-12-29',
+          feeModel: zeroFeeModel,
+        }),
+      ),
+    ).toBe(true)
+
+    // Missing brokerOrderId fails closed.
+    expect(
+      Result.isFailure(
+        deriveSessionClosedRoundTrips({
+          fills: [
+            { ...explicitHigh[0]!, feeMicros: '0', brokerOrderId: '   ' },
+            { ...explicitHigh[1]!, feeMicros: '0' },
+          ],
+          sessionDate: '2026-12-29',
+        }),
+      ),
+    ).toBe(true)
+  })
+
+  test('fails closed on mixed accounts without accountId, cross-day asOf, and invalid UTC timestamps', () => {
+    const ownOpen = makeFill({
+      fillId: 'iso-own-open',
+      side: OrderSide.Buy,
+      shares: '10',
+      priceMicros: '100000000',
+      occurredAt: '2026-12-29T15:00:00.000Z',
+    })
+    const ownClose = makeFill({
+      fillId: 'iso-own-close',
+      side: OrderSide.Sell,
+      shares: '10',
+      priceMicros: '100500000',
+      occurredAt: '2026-12-29T15:10:00.000Z',
+    })
+    const foreignLossOpen: Fill = {
+      ...makeFill({
+        fillId: 'iso-foreign-open',
+        side: OrderSide.Buy,
+        shares: '10',
+        priceMicros: '100000000',
+        occurredAt: '2026-12-29T15:01:00.000Z',
+      }),
+      accountId: 'paper-account-2',
+    }
+    const foreignLossClose: Fill = {
+      ...makeFill({
+        fillId: 'iso-foreign-close',
+        side: OrderSide.Sell,
+        shares: '10',
+        priceMicros: '95000000',
+        occurredAt: '2026-12-29T15:11:00.000Z',
+      }),
+      accountId: 'paper-account-2',
+    }
+
+    // Omitting accountId with mixed-account fills on sessionDate must fail closed.
+    const mixedNoAccount = deriveSessionClosedRoundTrips({
+      fills: [ownOpen, ownClose, foreignLossOpen, foreignLossClose],
+      sessionDate: '2026-12-29',
+    })
+    expect(Result.isFailure(mixedNoAccount)).toBe(true)
+    if (Result.isFailure(mixedNoAccount)) {
+      expect(mixedNoAccount.failure.message).toContain('Mixed accountIds')
+    }
+
+    // asOf on a different ET trading date than sessionDate must fail closed.
+    expect(
+      Result.isFailure(
+        deriveSessionClosedRoundTrips({
+          fills: [ownOpen, ownClose],
+          sessionDate: '2026-12-29',
+          asOf: '2026-12-30T15:00:00.000Z',
+        }),
+      ),
+    ).toBe(true)
+
+    // Non-UTC / malformed timestamps must return Result.fail (never throw RangeError).
+    expect(
+      Result.isFailure(
+        deriveSessionClosedRoundTrips({
+          fills: [{ ...ownOpen, occurredAt: '2026-12-29T10:00:00-05:00' }, ownClose],
+          sessionDate: '2026-12-29',
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        deriveSessionClosedRoundTrips({
+          fills: [ownOpen, ownClose],
+          sessionDate: '2026-12-29',
+          asOf: 'not-a-timestamp',
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      evaluateSessionReentryGate({
+        symbol: 'NVDA',
+        side: 'LONG',
+        evaluatedAt: 'not-a-timestamp',
+        closedRoundTrips: [{ symbol: 'NVDA', side: 'LONG', netPnlMicros: '100', closedAt: '2026-12-29T15:10:00.000Z' }],
+      }),
+    ).toMatchObject({ admitted: false, reason: 'INVALID_REENTRY_INPUT' })
+  })
+
+  test('isolates ET trading day across UTC midnight boundaries', () => {
+    // 2026-12-29T04:30:00Z is 2026-12-28 23:30 EST (prior session).
+    // 2026-12-30T00:30:00Z is 2026-12-29 19:30 EST (same session 2026-12-29).
+    const fills: readonly Fill[] = [
+      makeFill({
+        fillId: 'prev-et-open',
+        side: OrderSide.Buy,
+        shares: '10',
+        priceMicros: '100000000',
+        occurredAt: '2026-12-29T04:00:00.000Z',
+      }),
+      makeFill({
+        fillId: 'prev-et-close',
+        side: OrderSide.Sell,
+        shares: '10',
+        priceMicros: '90000000',
+        occurredAt: '2026-12-29T04:30:00.000Z',
+      }),
+      makeFill({
+        fillId: 'cur-et-open',
+        side: OrderSide.Buy,
+        shares: '10',
+        priceMicros: '100000000',
+        occurredAt: '2026-12-29T20:00:00.000Z',
+      }),
+      makeFill({
+        fillId: 'cur-et-close',
+        side: OrderSide.Sell,
+        shares: '10',
+        priceMicros: '101000000',
+        occurredAt: '2026-12-30T00:30:00.000Z',
+      }),
+    ]
+    const trips = Result.getOrThrow(
+      deriveSessionClosedRoundTrips({ fills, sessionDate: '2026-12-29', asOf: '2026-12-30T01:00:00.000Z' }),
+    )
+    expect(trips).toHaveLength(1)
+    expect(trips[0]?.closedAt).toBe('2026-12-30T00:30:00.000Z')
+    expect(BigInt(trips[0]!.netPnlMicros) > 0n).toBe(true)
+  })
+
+  test('fails closed on ambiguous same-instant opposite-side fills and handles same-instant partials', () => {
+    const ambiguous = deriveSessionClosedRoundTrips({
+      fills: [
+        makeFill({
+          fillId: 'a-sell',
+          side: OrderSide.Sell,
+          shares: '10',
+          priceMicros: '101000000',
+          occurredAt: '2026-12-29T15:00:00.000Z',
+        }),
+        makeFill({
+          fillId: 'b-buy',
+          side: OrderSide.Buy,
+          shares: '10',
+          priceMicros: '100000000',
+          occurredAt: '2026-12-29T15:00:00.000Z',
+        }),
+      ],
+      sessionDate: '2026-12-29',
+    })
+    expect(Result.isFailure(ambiguous)).toBe(true)
+    if (Result.isFailure(ambiguous)) {
+      expect(ambiguous.failure.message).toContain('Ambiguous same-instant opposite-side fills')
+    }
+
+    // Same-instant same-side partial fills + partial exit + scale-in before flat close as one round trip.
+    const sameInstantPartials = Result.getOrThrow(
+      deriveSessionClosedRoundTrips({
+        fills: [
+          makeFill({
+            fillId: 'p-open-1',
+            orderId: 'ord-open',
+            side: OrderSide.Buy,
+            shares: '60',
+            priceMicros: '100000000',
+            occurredAt: '2026-12-29T15:00:00.000Z',
+          }),
+          makeFill({
+            fillId: 'p-open-2',
+            orderId: 'ord-open',
+            side: OrderSide.Buy,
+            shares: '40',
+            priceMicros: '100000000',
+            occurredAt: '2026-12-29T15:00:00.000Z',
+          }),
+          makeFill({
+            fillId: 'p-trim',
+            orderId: 'ord-trim',
+            side: OrderSide.Sell,
+            shares: '50',
+            priceMicros: '101000000',
+            occurredAt: '2026-12-29T15:05:00.000Z',
+          }),
+          makeFill({
+            fillId: 'p-add',
+            orderId: 'ord-add',
+            side: OrderSide.Buy,
+            shares: '20',
+            priceMicros: '100500000',
+            occurredAt: '2026-12-29T15:06:00.000Z',
+          }),
+          makeFill({
+            fillId: 'p-flat',
+            orderId: 'ord-flat',
+            side: OrderSide.Sell,
+            shares: '70',
+            priceMicros: '101000000',
+            occurredAt: '2026-12-29T15:10:00.000Z',
+          }),
+        ],
+        sessionDate: '2026-12-29',
+        asOf: '2026-12-29T15:15:00.000Z',
+      }),
+    )
+    expect(sameInstantPartials).toHaveLength(1)
+    expect(sameInstantPartials[0]?.closedAt).toBe('2026-12-29T15:10:00.000Z')
+    // Gross: -10000 + 5050 - 2010 + 7070 = +110.00 -> net positive after ~$0.25 fees.
+    expect(BigInt(sameInstantPartials[0]!.netPnlMicros) > 109_000_000n).toBe(true)
+  })
+
+  test('fails closed on mixed timestamps vs cutoffs and heterogeneous clocks per symbol', () => {
+    // cutoffAt without cutoffMinute + closedMinute-only trip must fail closed.
+    expect(
+      Result.isFailure(
+        resolveCausalSessionClosedRoundTrips({
+          sessionDate: '2026-12-29',
+          cutoffAt: '2026-12-29T16:00:00.000Z',
+          sessionClosedRoundTrips: [{ symbol: 'NVDA', side: 'LONG', netPnlMicros: '100', closedMinute: 30 }],
+        }),
+      ),
+    ).toBe(true)
+
+    // cutoffMinute without cutoffAt + closedAt-only trip must fail closed.
+    expect(
+      Result.isFailure(
+        resolveCausalSessionClosedRoundTrips({
+          sessionDate: '2026-12-29',
+          cutoffMinute: 90,
+          sessionClosedRoundTrips: [
+            { symbol: 'NVDA', side: 'LONG', netPnlMicros: '100', closedAt: '2026-12-29T15:00:00.000Z' },
+          ],
+        }),
+      ),
+    ).toBe(true)
+
+    // Both cutoffs set + trip with valid closedAt < cutoffAt AND future closedMinute > cutoffMinute must fail closed.
+    expect(
+      Result.isFailure(
+        resolveCausalSessionClosedRoundTrips({
+          sessionDate: '2026-12-29',
+          cutoffAt: '2026-12-29T16:00:00.000Z',
+          cutoffMinute: 90,
+          sessionClosedRoundTrips: [
+            {
+              symbol: 'NVDA',
+              side: 'LONG',
+              netPnlMicros: '100',
+              closedAt: '2026-12-29T15:00:00.000Z',
+              closedMinute: 91,
+            },
+          ],
+        }),
+      ),
+    ).toBe(true)
+
+    // Same symbol mixing closedAt-only and closedMinute-only trips must fail closed.
+    expect(
+      Result.isFailure(
+        resolveCausalSessionClosedRoundTrips({
+          sessionDate: '2026-12-29',
+          cutoffAt: '2026-12-29T16:00:00.000Z',
+          cutoffMinute: 90,
+          sessionClosedRoundTrips: [
+            { symbol: 'NVDA', side: 'LONG', netPnlMicros: '100', closedAt: '2026-12-29T15:00:00.000Z' },
+            { symbol: 'NVDA', side: 'LONG', netPnlMicros: '100', closedMinute: 45 },
+          ],
         }),
       ),
     ).toBe(true)

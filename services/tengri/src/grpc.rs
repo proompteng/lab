@@ -422,7 +422,13 @@ impl MicroVmControlPlane for ControlPlane {
         let agent = self
             .authorized_agent(&principal, &request.get_ref().id)
             .await?;
-        Ok(Response::new(agent_from_microvm(&agent)))
+        let mut response = agent_from_microvm(&agent);
+        response.versions = Some(workspace_versions(
+            &agent,
+            &self.default_image,
+            &std::env::var("APP_SOURCE_REVISION").unwrap_or_default(),
+        ));
+        Ok(Response::new(response))
     }
 
     type WatchAgentStream = Pin<Box<dyn Stream<Item = Result<Agent, Status>> + Send>>;
@@ -1606,10 +1612,55 @@ fn validate_desktop_window_id(value: &str) -> Result<(), Status> {
     Ok(())
 }
 
+fn workspace_versions(
+    agent: &MicroVM,
+    default_image: &str,
+    revision: &str,
+) -> proto::WorkspaceVersions {
+    // Only expose identifiers. Neither a registry path nor an arbitrary environment
+    // value belongs in a report that can be copied into a chat.
+    let controller_revision =
+        if revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+            revision.to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+    // The binding is stable across a retained-home cold boot, but cannot be
+    // correlated across workspaces. Do not include a PVC name or UID in the RPC.
+    let home_binding_sha256 = match (&agent.metadata.uid, &agent.spec.slot) {
+        (Some(uid), Some(slot)) if !uid.is_empty() && !slot.pvc_uid.is_empty() => {
+            let mut hash = Sha256::new();
+            hash.update(b"tengri-home-v1\0");
+            hash.update(uid.as_bytes());
+            hash.update([0]);
+            hash.update(slot.pvc_uid.as_bytes());
+            format!("{:x}", hash.finalize())
+        }
+        _ => String::new(),
+    };
+    proto::WorkspaceVersions {
+        home_binding_sha256,
+        controller_revision,
+        assigned_guest_sha256: validate_digest_pinned_image(&agent.spec.image)
+            .unwrap_or_default()
+            .to_owned(),
+        default_guest_sha256: validate_digest_pinned_image(default_image)
+            .unwrap_or_default()
+            .to_owned(),
+        guest_ready: agent.metadata.deletion_timestamp.is_none()
+            && agent.spec.desired_state == MicroVMDesiredState::Running
+            && agent.spec.slot.is_some()
+            && agent_ready_for_guest(agent)
+            && crate::activity::current_ready_at(agent).is_some(),
+        active_run_pin: crate::activity::has_active_run_pin(agent),
+    }
+}
+
 fn agent_from_microvm(microvm: &MicroVM) -> Agent {
     let status = microvm.status.as_ref();
     let resources = &microvm.spec.resources;
     Agent {
+        versions: None,
         id: microvm.name_any(),
         uid: microvm.uid().unwrap_or_default(),
         runtime_epoch: status
@@ -2848,7 +2899,7 @@ pub(crate) fn validate_preview_fragment(value: &str) -> Result<String, Status> {
     Ok(value.to_owned())
 }
 
-fn validate_digest_pinned_image(image: &str) -> anyhow::Result<()> {
+fn validate_digest_pinned_image(image: &str) -> anyhow::Result<&str> {
     let (repository, digest) = image
         .rsplit_once("@sha256:")
         .ok_or_else(|| anyhow::anyhow!("TENGRI_DEFAULT_IMAGE must be pinned by sha256 digest"))?;
@@ -2866,7 +2917,7 @@ fn validate_digest_pinned_image(image: &str) -> anyhow::Result<()> {
                 .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')),
         "TENGRI_DEFAULT_IMAGE has an invalid sha256 digest"
     );
-    Ok(())
+    Ok(digest)
 }
 
 fn json_string(value: &Value, pointers: &[&str]) -> String {
@@ -4088,6 +4139,93 @@ pub(crate) mod tests {
                 .map(String::as_str),
             Some(SINGLE_MOUNT_STORAGE_LAYOUT),
         );
+    }
+
+    #[test]
+    fn workspace_versions_only_report_a_ready_guest_for_the_reconciled_slot() {
+        let mut agent = provisional_terminal_test_agent(Utc::now());
+        let target = format!("internal.example/nanoagent@sha256:{}", "d".repeat(64));
+        let read = |agent: &MicroVM| workspace_versions(agent, &target, &"a".repeat(40));
+        assert!(agent_from_microvm(&agent).versions.is_none());
+        assert!(!read(&agent).guest_ready);
+        agent.metadata.generation = Some(2);
+        agent.spec.slot = Some(crate::crd::MicroVMSlot {
+            name: "slot".into(),
+            pod_uid: "pod".into(),
+            pvc_name: "home".into(),
+            pvc_uid: "claim".into(),
+            epoch: 1,
+        });
+        agent.status = Some(MicroVMStatus {
+            phase: MicroVMPhase::Ready,
+            guest_ready: true,
+            observed_generation: 2,
+            ready_at: Some(Utc::now().to_rfc3339()),
+            runtime_epoch: agent.spec.runtime_epoch.clone(),
+            pod_uid: Some("pod".into()),
+            ..Default::default()
+        });
+        let versions = read(&agent);
+        assert_eq!(versions.controller_revision, "a".repeat(40));
+        assert_eq!(versions.assigned_guest_sha256, "b".repeat(64));
+        assert_eq!(versions.default_guest_sha256, "d".repeat(64));
+        assert!(versions.guest_ready);
+        assert!(!versions.active_run_pin);
+        agent
+            .annotations_mut()
+            .insert(crate::activity::ACTIVE_RUN_ANNOTATION.into(), "run".into());
+        assert!(read(&agent).active_run_pin);
+        agent.metadata.generation = Some(3);
+        assert!(!read(&agent).guest_ready);
+        agent.metadata.generation = Some(2);
+        agent.spec.desired_state = MicroVMDesiredState::Sleeping;
+        assert!(!read(&agent).guest_ready);
+        agent.spec.desired_state = MicroVMDesiredState::Running;
+        agent.spec.slot.as_mut().unwrap().pod_uid = "successor".into();
+        assert!(!read(&agent).guest_ready);
+        agent.spec.slot.as_mut().unwrap().pod_uid = "pod".into();
+        agent.spec.runtime_epoch = "new epoch".into();
+        assert!(!read(&agent).guest_ready);
+    }
+
+    #[test]
+    fn home_binding_follows_the_retained_claim_across_pod_changes_only() {
+        let mut agent = provisional_terminal_test_agent(Utc::now());
+        let binding = |agent: &MicroVM| workspace_versions(agent, "", "").home_binding_sha256;
+        agent.spec.slot = None;
+        assert!(binding(&agent).is_empty());
+        agent.spec.slot = Some(crate::crd::MicroVMSlot {
+            name: "slot".into(),
+            pod_uid: "pod".into(),
+            pvc_name: "home".into(),
+            pvc_uid: "retained".into(),
+            epoch: 1,
+        });
+        let before = binding(&agent);
+        assert_eq!(before.len(), 64);
+        assert!(before.bytes().all(|b| b.is_ascii_hexdigit()));
+        agent.spec.slot.as_mut().unwrap().pod_uid = "successor".into();
+        agent.spec.runtime_epoch = "new epoch".into();
+        assert_eq!(binding(&agent), before);
+        agent.spec.slot.as_mut().unwrap().pvc_uid = "replacement".into();
+        assert_ne!(binding(&agent), before);
+        agent.spec.slot.as_mut().unwrap().pvc_uid.clear();
+        assert!(binding(&agent).is_empty());
+        agent.spec.slot.as_mut().unwrap().pvc_uid = "retained".into();
+        agent.metadata.uid = Some("different-workspace".into());
+        assert_ne!(binding(&agent), before);
+        agent.metadata.uid = None;
+        assert!(binding(&agent).is_empty());
+    }
+
+    #[test]
+    fn workspace_versions_never_include_unvalidated_values() {
+        let mut agent = provisional_terminal_test_agent(Utc::now());
+        agent.spec.image = "internal.example:tag".to_owned();
+        let versions = workspace_versions(&agent, "unexpected target", "development");
+        assert!(versions.controller_revision.is_empty());
+        assert!(versions.assigned_guest_sha256.is_empty());
+        assert!(versions.default_guest_sha256.is_empty());
     }
 
     #[test]

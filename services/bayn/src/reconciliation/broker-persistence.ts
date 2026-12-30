@@ -12,9 +12,9 @@ import {
   snapshotFailure,
 } from './broker-reconciler-model'
 import { prepareNormalizedSnapshot } from './broker-normalization'
-import { deriveSessionClosedRoundTrips } from '../jev/session-reentry-policy'
+import { deriveSessionClosedRoundTrips, extractCanonicalSessionFills } from '../jev/session-reentry-policy'
 import { deriveSessionStoppedSides } from '../jev/session-stop-cooldown'
-import { canonicalSessionFills } from '../jev/xenon-rolling-flags'
+import { intradayExecutionModel } from '../strategy/intraday-market'
 import { accountTradingDate } from '../time'
 
 const requireSnapshotTradingDate = (snapshot: BrokerSnapshot, checkedAt: string) => {
@@ -77,12 +77,22 @@ const makePassResult = (
       ? { protectiveStopIntentIds: persisted.protectiveStopIntentIds }
       : {}),
   })
-  const sessionFills = canonicalSessionFills(decision.snapshot.fills, sessionDate, decision.snapshot.reconciledAt)
-  const closedRoundTripsResult = deriveSessionClosedRoundTrips({
-    fills: sessionFills,
+  const extractedFills = extractCanonicalSessionFills({
+    fills: decision.snapshot.fills,
     sessionDate,
+    accountId: decision.snapshot.account.accountId,
     asOf: decision.snapshot.reconciledAt,
+    asOfInclusive: true,
   })
+  const closedRoundTripsResult = Result.isSuccess(extractedFills)
+    ? deriveSessionClosedRoundTrips({
+        fills: extractedFills.success,
+        sessionDate,
+        accountId: decision.snapshot.account.accountId,
+        asOf: decision.snapshot.reconciledAt,
+        feeModel: intradayExecutionModel,
+      })
+    : Result.fail(extractedFills.failure)
   return {
     report,
     brokerState: {
@@ -103,7 +113,7 @@ const makePassResult = (
         ? { sessionClosedRoundTrips: closedRoundTripsResult.success }
         : {}
       : { sessionClosedRoundTripsError: closedRoundTripsResult.failure }),
-    sessionFills,
+    ...(Result.isSuccess(extractedFills) ? { sessionFills: extractedFills.success } : {}),
   }
 }
 

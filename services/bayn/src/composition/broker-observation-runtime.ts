@@ -85,6 +85,7 @@ import {
   projectBrokerTradeUpdate,
   type BrokerSourceProjectionReceipt,
 } from '../broker/trade-update-projection'
+import { parseUtcMillis } from '../time'
 import { withObservedStage } from '../telemetry'
 import { ValkeyCache, ValkeyCacheError, ValkeyCacheInputError, ValkeyFailureCategory } from '../valkey-cache'
 import { currentOpenTelemetryParentSpan } from '../restate/restate-telemetry'
@@ -578,6 +579,11 @@ export const acquireBrokerObservationRuntime = (
             Effect.flatMap(store, (value) => value.isSourceNotificationCovered(snapshotHash, eventId)),
             { signal },
           ),
+        isMutationRefreshCovered: (signal, snapshotHash) =>
+          managed.runPromise(
+            Effect.flatMap(store, (value) => value.isMutationRefreshCovered(snapshotHash)),
+            { signal },
+          ),
         isActivityEventCovered: (signal, snapshotHash, eventId, activityEvidence) =>
           managed.runPromise(
             Effect.flatMap(store, (value) => value.isActivityEventCovered(snapshotHash, eventId, activityEvidence)),
@@ -712,7 +718,9 @@ export const acquireBrokerObservationRuntime = (
               const elapsed = now - Date.parse(basis.acceptedAt)
               if (elapsed < 0) return yield* rejectProtectionProbe('clock-skew')
               if (elapsed >= config.maxAgeMs) return yield* rejectProtectionProbe('expired-acceptance')
-              if (now >= Date.parse(basis.trigger.commitDeadlineAt))
+              const requestedAtMs = parseUtcMillis(basis.command.requestedAt)
+              const commitDeadlineMs = parseUtcMillis(basis.trigger.commitDeadlineAt)
+              if (requestedAtMs === undefined || commitDeadlineMs === undefined || requestedAtMs >= commitDeadlineMs)
                 return yield* rejectProtectionProbe('commit-deadline')
               const persistence = yield* store
               const paidAtMs = yield* persistence.reserveProtectionRead(

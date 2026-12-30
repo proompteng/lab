@@ -182,8 +182,12 @@ private fun decodeLatestSamples(
       return@mapNotNull null
     }
     if (message is AlpacaQuote) {
-      require(message.bidPrice <= message.askPrice) { "latest response has a crossed quote" }
-      require(message.bidPrice > 0 && message.askPrice > 0) { "latest response has a zero quote price" }
+      require((message.bidPrice > 0 || message.bidSize == 0.0) && (message.askPrice > 0 || message.askSize == 0.0)) {
+        "latest response has a zero quote price with non-zero size"
+      }
+      require(message.bidPrice == 0.0 || message.askPrice == 0.0 || message.bidPrice <= message.askPrice) {
+        "latest response has a crossed quote"
+      }
     }
     message
   }

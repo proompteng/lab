@@ -10,6 +10,7 @@ import type { OperationalError } from '../errors'
 import {
   guardEquityClosingQuote,
   type ExitPositionSide,
+  type GuardedExitPositionMark,
   type GuardedExitPricingPolicy,
 } from '../execution/exit-pricing'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
@@ -122,15 +123,21 @@ export const adverseQuotePrices = (
 
 export interface AdverseClosingQuoteOptions {
   readonly positionSides?: Readonly<Record<string, ExitPositionSide>>
+  readonly positionMarks?: Readonly<Record<string, GuardedExitPositionMark>>
   readonly policy?: GuardedExitPricingPolicy
 }
 
-export const adverseClosingQuotePrices = (
+export interface AdverseClosingQuotePrices extends AdverseQuotePrices {
+  readonly displayedSpreadBps: Readonly<Record<string, bigint>>
+}
+
+export const adverseClosingQuoteWithSpread = (
   snapshot: StrategyMarketSnapshot,
   symbols: readonly string[],
   options?: AdverseClosingQuoteOptions,
-): Result.Result<AdverseQuotePrices, IntradayMarketDataFailure> => {
+): Result.Result<AdverseClosingQuotePrices, IntradayMarketDataFailure> => {
   const maximumQuoteAge = millisecondsAsNanos(snapshot.manifest.maximumQuoteAgeMs)
+  const displayedSpreadBps: Record<string, bigint> = {}
   for (const symbol of [...new Set(symbols)].sort()) {
     const quote = snapshot.latestQuotes[symbol]
     if (quote === undefined) {
@@ -161,6 +168,7 @@ export const adverseClosingQuotePrices = (
       if (Result.isFailure(prices) || prices.success.bid <= 0n || prices.success.ask <= 0n) {
         return Result.fail(failure('prices', `quote for ${symbol} is outside the exact price domain`))
       }
+      const positionMark = options?.positionMarks?.[symbol]
       const guarded = guardEquityClosingQuote({
         symbol,
         positionSide: options?.positionSides?.[symbol] ?? 'LONG',
@@ -172,6 +180,9 @@ export const adverseClosingQuotePrices = (
           eventAt: quote.eventAt,
           ingestedAt: quote.ingestedAt,
         },
+        bidSize: quote.bidSize,
+        askSize: quote.askSize,
+        ...(positionMark === undefined ? {} : { positionMark }),
         trade: null,
         maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
         clockSkewAllowanceMs: marketFeatureClockSkewAllowanceMs,
@@ -188,7 +199,21 @@ export const adverseClosingQuotePrices = (
           }),
         )
       }
+      displayedSpreadBps[symbol] = guarded.success.displayedSpreadBps
     }
   }
-  return adverseQuotePrices(snapshot, symbols)
+  return Result.map(adverseQuotePrices(snapshot, symbols), (quoted) => ({
+    ...quoted,
+    displayedSpreadBps: Object.freeze(displayedSpreadBps),
+  }))
 }
+
+export const adverseClosingQuotePrices = (
+  snapshot: StrategyMarketSnapshot,
+  symbols: readonly string[],
+  options?: AdverseClosingQuoteOptions,
+): Result.Result<AdverseQuotePrices, IntradayMarketDataFailure> =>
+  Result.map(adverseClosingQuoteWithSpread(snapshot, symbols, options), ({ bidPriceMicros, askPriceMicros }) => ({
+    bidPriceMicros,
+    askPriceMicros,
+  }))

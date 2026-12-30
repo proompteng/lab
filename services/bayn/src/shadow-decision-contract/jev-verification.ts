@@ -1,7 +1,9 @@
+import { committedTripleRisk } from '../jev/xenon-capital'
 import { Result, type Schema } from 'effect'
 
 import { makeStrategyProtocolHashResult } from '../contracts'
 import { OrderSide } from '../execution/contracts'
+import { protectionReleaseCommitDeadlineAt } from '../execution/protection-close-basis'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { MarketKind, instrumentMarket } from '../instruments'
 import { defaultMinimumShortBidDepthCoverageBps } from '../jev/alpha-gates'
@@ -168,7 +170,7 @@ export const jevEntryEvidenceIssues = (
       ...(leveragedMaximumWeight === undefined ? {} : { maximumWeight: leveragedMaximumWeight }),
       ...(useRiskParity
         ? {
-            sizingMode: executionRiskParityMode(observation.protocol),
+            sizingMode: executionRiskParityMode(observation.protocol, committedTripleRisk(target)),
             ...(enforceTargetWeightCap ? { enforceTargetWeightCap: true } : {}),
           }
         : {}),
@@ -216,7 +218,7 @@ export const jevEntryEvidenceIssues = (
               : {}),
             ...(useRiskParity
               ? {
-                  sizingMode: executionRiskParityMode(observation.protocol),
+                  sizingMode: executionRiskParityMode(observation.protocol, committedTripleRisk(target)),
                   ...(enforceTargetWeightCap ? { enforceTargetWeightCap: true } : {}),
                 }
               : {}),
@@ -425,6 +427,11 @@ export const jevExitEvidenceIssues = (
       .filter(({ quantityAtoms }) => BigInt(quantityAtoms) !== 0n)
       .map((held) => [held.symbol, held] as const),
   )
+  const protectionClose = input?.protectionClose
+  const commitDeadlineAt =
+    protectionClose === undefined
+      ? target.commitDeadlineAt
+      : protectionReleaseCommitDeadlineAt(target, protectionClose.checkedAt)
   if (
     input === undefined ||
     position === undefined ||
@@ -456,7 +463,10 @@ export const jevExitEvidenceIssues = (
     target.sessionDate !== document.executionSession?.executionSession.date ||
     evidence.portfolio.brokerState.account.accountId !== document.bindings.accountId ||
     document.createdAt < target.observedAt ||
-    (document.replanGenerationHash === undefined && document.createdAt >= target.commitDeadlineAt) ||
+    (protectionClose !== undefined &&
+      (protectionClose.checkedAt < target.observedAt || document.createdAt < protectionClose.checkedAt)) ||
+    (document.replanGenerationHash === undefined &&
+      (commitDeadlineAt === undefined || document.createdAt >= commitDeadlineAt)) ||
     input.brokerState.reconciliation.reconciledAt < evidence.portfolio.brokerState.reconciliation.reconciledAt ||
     input.brokerState.positions.some((held) => {
       if (BigInt(held.quantityAtoms) === 0n) return false

@@ -59,7 +59,7 @@ import { protectiveStopLimitSlippageBps } from '../jev/v47-equity-policy'
 import { evaluateJevPositionManagement, jevPricingQuery, JevAwaitingEvidence } from '../jev/runtime'
 import {
   decideJevExit,
-  effectiveMaximumHoldScheduleFromEvidence,
+  jevMaximumHoldSchedule,
   oppositeAlphaBandCrossed,
   JevExitReason,
   type JevExitTarget,
@@ -96,58 +96,18 @@ import {
 } from './multi-symbol-protection-machine'
 import { compareCodePoint } from '../compare'
 
-const disposalRemainingAtoms = (order: Order, owned: readonly Order[]): bigint => {
-  const directRemaining = BigInt(order.quantityAtoms ?? '0') - BigInt(order.filledQuantityAtoms)
-  if (order.orderType !== OrderType.StopLimit || order.parentBrokerOrderId === undefined) return directRemaining
-  const siblingLimit = owned.find(
-    (candidate) =>
-      candidate.orderType === OrderType.Limit &&
-      candidate.accountId === order.accountId &&
-      candidate.intentId === order.intentId &&
-      (candidate.parentBrokerOrderId ?? candidate.brokerOrderId) === order.parentBrokerOrderId,
-  )
-  if (siblingLimit === undefined || BigInt(siblingLimit.filledQuantityAtoms) <= 0n) return directRemaining
-  const combinedRemaining =
-    BigInt(siblingLimit.quantityAtoms ?? '0') -
-    BigInt(siblingLimit.filledQuantityAtoms) -
-    BigInt(order.filledQuantityAtoms)
-  return combinedRemaining < directRemaining ? combinedRemaining : directRemaining
-}
+const sameProtectionGroupSiblingLimit = (candidate: Order, stop: Order): boolean =>
+  candidate.orderType === OrderType.Limit &&
+  stop.orderType === OrderType.StopLimit &&
+  stop.parentBrokerOrderId !== undefined &&
+  candidate.intentId !== undefined &&
+  candidate.intentId === stop.intentId &&
+  candidate.accountId === stop.accountId &&
+  candidate.symbol === stop.symbol &&
+  candidate.side === stop.side &&
+  (candidate.parentBrokerOrderId ?? candidate.brokerOrderId) === stop.parentBrokerOrderId
 
-// A broker may report an exit fill before it publishes the smaller position.
-// "Canceled" releases only the unfilled balance, including during mandatory close.
-const canReconcileExit = (
-  state: ReconciliationPassResult['brokerState'],
-  exits: ReconciliationPassResult['brokerState']['orders'],
-  disposals: ReconciliationPassResult['brokerState']['orders'],
-  owned: readonly Order[],
-  inventory: bigint,
-  now: number,
-  maxAgeMs: number,
-) => {
-  if (!freshExitEvidence(state, disposals, now, maxAgeMs)) return false
-  if (disposals.length === 0) return false
-  const active = exits.filter((o) => !terminal(o.status))
-  if (active.length > 1 || active.some((o) => !disposals.includes(o))) return false
-  // Once the position is gone or reversed, an outstanding exit can add exposure.
-  // Only the original protective order may be canceled. A closing sale is never admitted here.
-  if (inventory <= 0n)
-    return (
-      active.length === 1 &&
-      active[0]?.status === OrderStatus.PartiallyFilled &&
-      BigInt(active[0].quantityAtoms ?? '0') > BigInt(active[0].filledQuantityAtoms) &&
-      // An unresized stop can still be working after its sibling and its own fills exhaust the last shares.
-      (disposals.length === 1 || (inventory === 0n && disposalRemainingAtoms(active[0], owned) === 0n))
-    )
-  return disposals.every((order) => {
-    const remaining = disposalRemainingAtoms(order, owned)
-    return terminal(order.status)
-      ? inventory <= remaining
-      : order.status === OrderStatus.PartiallyFilled && inventory === remaining
-  })
-}
-
-const hasExactReplacementProtection = (input: {
+type ExitEvidence = {
   readonly closeDue: boolean
   readonly state: ReconciliationPassResult['brokerState']
   readonly exits: readonly Order[]
@@ -159,7 +119,77 @@ const hasExactReplacementProtection = (input: {
   readonly inventory: bigint
   readonly now: number
   readonly maxAgeMs: number
-}): boolean => {
+}
+
+const disposalRemainingAtoms = (order: Order, { owned, protective }: ExitEvidence) => {
+  const filled = BigInt(order.filledQuantityAtoms)
+  const directRemaining = BigInt(order.quantityAtoms ?? '0') - filled
+  const profit = owned.find((candidate) => sameProtectionGroupSiblingLimit(candidate, order))
+  if (profit === undefined || profit.filledQuantityAtoms === '0') return directRemaining
+  // Either leg may already have been resized for its sibling's fills. Only the intent retains the original size.
+  const owner = protective.find(({ intent }) => intent.intentId === order.intentId)
+  if (owner === undefined) return undefined
+  const profitFilled = BigInt(profit.filledQuantityAtoms)
+  const residual = BigInt(owner.intent.quantityAtoms) - filled - profitFilled
+  if (directRemaining < residual || BigInt(profit.quantityAtoms ?? '0') - profitFilled < residual) return undefined
+  return residual
+}
+
+// A broker may report an exit fill before it publishes the smaller position.
+// "Canceled" releases only the unfilled balance, including during mandatory close.
+const canReconcileExit = (input: ExitEvidence) => {
+  const { state, exits, disposals, owned, inventory, now, maxAgeMs } = input
+  if (disposals.length === 0) return false
+  const active = exits.filter((o) => !terminal(o.status))
+  if (!freshExitEvidence(state, [...disposals, ...active], now, maxAgeMs)) return false
+  const activeDisposals = active.filter((o) => disposals.includes(o))
+  const extraActive = active.filter((o) => !disposals.includes(o))
+  if (activeDisposals.length > 1 || extraActive.length > 1) return false
+  if (extraActive.length === 1) {
+    const sibling = extraActive[0]!
+    if (!owned.includes(sibling)) return false
+    const backingStop =
+      activeDisposals.length === 1
+        ? activeDisposals[0]
+        : disposals.find((o) => o.orderType === OrderType.StopLimit && BigInt(o.filledQuantityAtoms) > 0n)
+    if (
+      backingStop === undefined ||
+      backingStop.orderType !== OrderType.StopLimit ||
+      BigInt(backingStop.filledQuantityAtoms) <= 0n ||
+      (activeDisposals.length === 1 && backingStop.status !== OrderStatus.PartiallyFilled) ||
+      !sameProtectionGroupSiblingLimit(sibling, backingStop)
+    )
+      return false
+  }
+  // Once the position is gone or reversed, an outstanding exit can add exposure.
+  // Only the original protective order may be canceled. A closing sale is never admitted here.
+  if (inventory <= 0n) {
+    if (activeDisposals.length === 1) {
+      const activeDisposal = activeDisposals[0]!
+      return (
+        activeDisposal.status === OrderStatus.PartiallyFilled &&
+        BigInt(activeDisposal.quantityAtoms ?? '0') > BigInt(activeDisposal.filledQuantityAtoms) &&
+        // An unresized stop can still be working after its sibling and its own fills exhaust the last shares.
+        (disposals.length === 1 || (inventory === 0n && disposalRemainingAtoms(activeDisposal, input) === 0n))
+      )
+    }
+    if (activeDisposals.length === 0 && extraActive.length === 1) {
+      return (
+        disposals.length === 1 || (inventory === 0n && disposals.every((d) => disposalRemainingAtoms(d, input) === 0n))
+      )
+    }
+    return false
+  }
+  return disposals.every((order) => {
+    const remaining = disposalRemainingAtoms(order, input)
+    if (remaining === undefined) return false
+    return terminal(order.status)
+      ? inventory <= remaining
+      : order.status === OrderStatus.PartiallyFilled && inventory === remaining
+  })
+}
+
+const hasExactReplacementProtection = (input: ExitEvidence): boolean => {
   const { state, exits, disposals, owned, protective, symbol, exitSide, inventory, now, maxAgeMs } = input
   if (disposals.length === 0 || inventory <= 0n) return false
   const active = exits.filter((order) => !terminal(order.status))
@@ -189,8 +219,9 @@ const hasExactReplacementProtection = (input: {
     if (disposalRecord === undefined || disposalRecord.intent.state !== IntentState.Terminal) return false
     const disposalCreatedAtMs = Date.parse(disposalRecord.intent.createdAt)
     if (!Number.isFinite(disposalCreatedAtMs) || ownerCreatedAtMs < disposalCreatedAtMs) return false
-    const remaining = disposalRemainingAtoms(disposal, owned)
-    if (remaining <= 0n || inventory > remaining || ownerQuantityAtoms > remaining) return false
+    const remaining = disposalRemainingAtoms(disposal, input)
+    if (remaining === undefined || remaining <= 0n || inventory > remaining || ownerQuantityAtoms > remaining)
+      return false
   }
   if (
     active.some(
@@ -635,14 +666,8 @@ export const advancePositionProtection = (request: {
         )
       let partialTargetAwaitingReconciliation = false
       for (const profit of owned.filter((order) => isPartialTarget(order, isOwnedOcoParent(order)))) {
-        const groupParentId = profit.parentBrokerOrderId ?? profit.brokerOrderId
         const siblings = owned.filter(
-          (o) =>
-            o.orderType === OrderType.StopLimit &&
-            o.status !== OrderStatus.Replaced &&
-            o.accountId === profit.accountId &&
-            o.intentId === profit.intentId &&
-            o.parentBrokerOrderId === groupParentId,
+          (order) => order.status !== OrderStatus.Replaced && sameProtectionGroupSiblingLimit(profit, order),
         )
         const [stop] = siblings
         if (
@@ -668,21 +693,20 @@ export const advancePositionProtection = (request: {
       }
       const inventory = short ? -quantityAtoms : quantityAtoms
       const workingPartial = consumed.some((o) => !terminal(o.status))
-      const replacementProtected =
-        consumed.length > 0 &&
-        hasExactReplacementProtection({
-          closeDue: request.closeDue,
-          state,
-          exits,
-          disposals: consumed,
-          owned,
-          protective,
-          symbol,
-          exitSide,
-          inventory,
-          now: Date.parse(observedAt),
-          maxAgeMs: policy.maxBrokerStateAgeMs,
-        })
+      const exitEvidence = {
+        closeDue: request.closeDue,
+        state,
+        exits,
+        disposals: consumed,
+        owned,
+        protective,
+        symbol,
+        exitSide,
+        inventory,
+        now: Date.parse(observedAt),
+        maxAgeMs: policy.maxBrokerStateAgeMs,
+      }
+      const replacementProtected = consumed.length > 0 && hasExactReplacementProtection(exitEvidence)
       if (
         request.closeDue &&
         request.committedClosure !== undefined &&
@@ -729,7 +753,7 @@ export const advancePositionProtection = (request: {
         consumed.length > 0 &&
         (quantityAtoms !== 0n || workingPartial) &&
         !replacementProtected &&
-        !canReconcileExit(state, exits, consumed, owned, inventory, Date.parse(observedAt), policy.maxBrokerStateAgeMs)
+        !canReconcileExit(exitEvidence)
       ) {
         pushWait(symbol, { waitReason: 'PROTECTION_AWAITING_RECONCILIATION' })
         continue
@@ -765,7 +789,6 @@ export const advancePositionProtection = (request: {
           brokerState: state,
           marketData: input.intradayMarketData,
           symbol,
-          ...(input.brokerEnvironment === undefined ? {} : { brokerEnvironment: input.brokerEnvironment }),
         })
         if (management._tag === 'Wait' && management.details.waitReason === 'JEV_POSITION_AWAITING_RECONCILIATION') {
           pushWait(symbol, management.details)
@@ -863,6 +886,14 @@ export const advancePositionProtection = (request: {
         const ownerId = open[0]?.intentId
         const owner =
           ownerId === undefined ? undefined : protective.find((record) => record.intent.intentId === ownerId)
+        const stop = open.find((order) => order.orderType === OrderType.StopLimit)
+        const stopPartiallyFilled =
+          (stop !== undefined &&
+            (stop.status === OrderStatus.PartiallyFilled || BigInt(stop.filledQuantityAtoms) > 0n)) ||
+          (owner !== undefined &&
+            consumed.some(
+              (order) => order.orderType === OrderType.StopLimit && order.intentId === owner.intent.intentId,
+            ))
         let orphanBracket = false
         let deferredWait: CycleWaitReason | undefined
         if (owner !== undefined && isBracketProtection(owner.intent.protection)) {
@@ -899,7 +930,7 @@ export const advancePositionProtection = (request: {
                   exitRequested,
                 }),
               )
-              if (exitRequested || inventory <= 0n) {
+              if (exitRequested || inventory <= 0n || stopPartiallyFilled) {
                 orphanBracket = true
               } else {
                 deferredWait = 'PROTECTION_AWAITING_RECONCILIATION'
@@ -910,7 +941,7 @@ export const advancePositionProtection = (request: {
               orphanBracket = true
               break
             case 'PendingCancel':
-              if (exitRequested || inventory <= 0n) {
+              if (exitRequested || inventory <= 0n || stopPartiallyFilled) {
                 orphanBracket = true
               } else {
                 yield* Effect.logInfo('Bracket protection leg has cancellation pending').pipe(
@@ -926,7 +957,7 @@ export const advancePositionProtection = (request: {
               }
               break
             case 'PendingReplace':
-              if (exitRequested || inventory <= 0n) {
+              if (exitRequested || inventory <= 0n || stopPartiallyFilled) {
                 orphanBracket = true
               } else {
                 yield* Effect.logInfo(
@@ -967,14 +998,14 @@ export const advancePositionProtection = (request: {
                   exitRequested,
                 }),
               )
-              if (exitRequested || inventory <= 0n) {
+              if (exitRequested || inventory <= 0n || stopPartiallyFilled) {
                 orphanBracket = true
               } else {
                 deferredWait = 'PROTECTION_AWAITING_RECONCILIATION'
               }
               break
             case 'PendingCancel':
-              if (exitRequested || inventory <= 0n) {
+              if (exitRequested || inventory <= 0n || stopPartiallyFilled) {
                 orphanBracket = true
               } else {
                 yield* Effect.logInfo('OCO protection order has cancellation pending').pipe(
@@ -989,7 +1020,7 @@ export const advancePositionProtection = (request: {
               }
               break
             case 'PendingReplace':
-              if (exitRequested || inventory <= 0n) {
+              if (exitRequested || inventory <= 0n || stopPartiallyFilled) {
                 orphanBracket = true
               } else {
                 yield* Effect.logInfo('OCO protection order has pending broker transition').pipe(
@@ -1011,33 +1042,39 @@ export const advancePositionProtection = (request: {
           pushWait(symbol, { waitReason: deferredWait })
           continue
         }
-        const stop = open.find((order) => order.orderType === OrderType.StopLimit)
         if (orphanBracket && owner !== undefined) {
           protection = {
             _tag: 'Orphaned',
             intentId: owner.intent.intentId,
             bracketOwner: isBracketProtection(owner.intent.protection),
+            ...(stopPartiallyFilled ? { stopPartiallyFilled: true as const } : {}),
           }
         } else if (stop !== undefined && stop.intentId !== undefined) {
-          if (owner !== undefined && owner.intent.protection !== undefined)
-            protection = {
-              _tag: 'Armed',
-              intentId: stop.intentId,
-              method: isBracketProtection(owner.intent.protection)
-                ? 'BRACKET'
-                : isOcoProtection(owner.intent.protection)
-                  ? 'OCO'
-                  : 'STOP_LIMIT',
-              quantityAtoms: BigInt(stop.quantityAtoms ?? '0') - BigInt(stop.filledQuantityAtoms),
-              stopPriceMicros: BigInt(stop.stopPriceMicros ?? '0'),
-              stopLimitPriceMicros: BigInt(stop.limitPriceMicros ?? '0'),
-              profitLimitPriceMicros: isStopProtection(owner.intent.protection)
-                ? null
-                : BigInt(
-                    open.find((order) => order.intentId === stop.intentId && order.orderType === OrderType.Limit)
-                      ?.limitPriceMicros ?? '0',
-                  ),
+          if (owner !== undefined && owner.intent.protection !== undefined) {
+            const method = isBracketProtection(owner.intent.protection)
+              ? 'BRACKET'
+              : isOcoProtection(owner.intent.protection)
+                ? 'OCO'
+                : 'STOP_LIMIT'
+            const expectedTimeInForce = protectionTimeInForce(method === 'STOP_LIMIT' ? 'STOP_LIMIT' : 'OCO', symbol)
+            if (open.every((order) => order.timeInForce === expectedTimeInForce)) {
+              protection = {
+                _tag: 'Armed',
+                intentId: stop.intentId,
+                method,
+                quantityAtoms: BigInt(stop.quantityAtoms ?? '0') - BigInt(stop.filledQuantityAtoms),
+                stopPriceMicros: BigInt(stop.stopPriceMicros ?? '0'),
+                stopLimitPriceMicros: BigInt(stop.limitPriceMicros ?? '0'),
+                profitLimitPriceMicros: isStopProtection(owner.intent.protection)
+                  ? null
+                  : BigInt(
+                      open.find((order) => order.intentId === stop.intentId && order.orderType === OrderType.Limit)
+                        ?.limitPriceMicros ?? '0',
+                    ),
+                ...(stopPartiallyFilled ? { stopPartiallyFilled: true as const } : {}),
+              }
             }
+          }
         }
         if (protection._tag === 'Absent') {
           const orphan = open[0]
@@ -1049,6 +1086,7 @@ export const advancePositionProtection = (request: {
             _tag: 'Orphaned',
             intentId: orphan.intentId,
             bracketOwner: isBracketProtection(owner?.intent.protection),
+            ...(stopPartiallyFilled ? { stopPartiallyFilled: true as const } : {}),
           }
         }
       }
@@ -1193,7 +1231,7 @@ export const advancePositionProtection = (request: {
             : undefined
         const schedule =
           firstFill !== undefined && targetPortfolio.purpose === JevPurpose.Manage
-            ? effectiveMaximumHoldScheduleFromEvidence(management.target.evidence, firstFill.occurredAt, plan, protocol)
+            ? jevMaximumHoldSchedule(firstFill.occurredAt, plan, protocol)
             : undefined
         yield* Effect.logInfo('Holding armed native protection while IEX opposite quote stays clear of stop').pipe(
           Effect.annotateLogs({

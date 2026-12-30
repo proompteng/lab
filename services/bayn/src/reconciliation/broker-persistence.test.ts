@@ -24,7 +24,8 @@ import { ExecutionStoreError, type ReconciliationPersistence } from '../db/execu
 import { readIntentBindings } from '../db/intent-bindings'
 import type { BrokerSnapshot, ReconciliationWriteResult } from '../db/reconciliation'
 import { canonicalHashV1Result } from '../hash'
-import { ReconciliationStatus, type Valuation } from '../execution/contracts'
+import { OrderSide as ContractOrderSide, ReconciliationStatus, type Valuation } from '../execution/contracts'
+import { resolveCausalSessionClosedRoundTrips } from '../jev/session-reentry-policy'
 import { makeFeePageReader } from './broker-history'
 import { persistStableSnapshot } from './broker-persistence'
 import { runReconciliation } from './broker-reconciler-program'
@@ -686,7 +687,8 @@ test('persistStableSnapshot filters sessionFills and sessionClosedRoundTrips str
     {
       symbol: 'NVDA',
       side: 'LONG',
-      netPnlMicros: '30000000',
+      // 10 sh NVDA @ $100 -> $103 on 2026-07-30: gross 30_000_000 minus SEC 30_000 + TAF 10_000 + CAT 10_000.
+      netPnlMicros: '29950000',
       closedAt: sameSessionCloseAt,
     },
   ])
@@ -696,6 +698,247 @@ test('persistStableSnapshot filters sessionFills and sessionClosedRoundTrips str
     'f-eq-open',
     'f-eq-close',
   ])
+})
+
+test('persistStableSnapshot keeps raw Fill feeMicros at 0 while deducting effective-dated fees on LONG, SHORT, and partial fills', async () => {
+  const reconciledAt = '2026-12-29T16:00:00.000Z'
+  const makeOrder = (brokerOrderId: string, symbol: string, side: OrderSide, qty: string, at: string) => ({
+    value: {
+      accountId,
+      brokerOrderId,
+      clientOrderId: `client-${brokerOrderId}`,
+      assetId: `asset-${symbol.toLowerCase()}`,
+      symbol,
+      assetClass: AssetClass.UsEquity as const,
+      createdAt: at,
+      updatedAt: at,
+      submittedAt: at,
+      filledAt: at,
+      quantityAtoms: qty,
+      filledQuantityAtoms: qty,
+      filledAveragePriceMicros: '100000000',
+      orderClass: OrderClass.Simple,
+      orderType: OrderType.Limit,
+      side,
+      timeInForce: TimeInForce.Day,
+      limitPriceMicros: '100000000',
+      status: OrderStatus.Filled,
+      extendedHours: false,
+      observedAt: reconciledAt,
+    },
+    evidence: { ...evidence(`order-${brokerOrderId}`), observedAt: reconciledAt },
+  })
+  const makeFillRow = (
+    activityId: string,
+    brokerOrderId: string,
+    symbol: string,
+    side: OrderSide,
+    qty: string,
+    priceMicros: string,
+    transactionTime: string,
+  ) => ({
+    value: {
+      accountId,
+      activityId,
+      cumulativeQuantityAtoms: qty,
+      leavesQuantityAtoms: '0',
+      priceAtoms: `${priceMicros}000`,
+      quantityAtoms: qty,
+      side,
+      symbol,
+      transactionTime,
+      brokerOrderId,
+      type: TradeActivityType.Fill,
+      orderStatus: OrderStatus.Filled,
+    },
+    evidence: { ...evidence(`fill-${activityId}`), observedAt: reconciledAt },
+  })
+  const { snapshot: cut } = observedBrokerSnapshotFixture(accountId, reconciledAt, '2026-12-29T15:59:59.000000Z')
+  const costCut: StableBrokerSnapshot = {
+    ...cut,
+    account: {
+      value: { ...cut.account.value, observedAt: reconciledAt },
+      evidence: { ...evidence('acct-cost'), observedAt: reconciledAt },
+    },
+    positions: { value: [], evidence: { ...evidence('pos-cost'), observedAt: reconciledAt } },
+    history: {
+      orders: {
+        observedAt: reconciledAt,
+        rows: [
+          makeOrder('ord-long-open', 'NVDA', OrderSide.Buy, '100000000000', '2026-12-29T14:40:00.000Z'),
+          makeOrder('ord-long-close', 'NVDA', OrderSide.Sell, '100000000000', '2026-12-29T14:50:00.000Z'),
+          makeOrder('ord-short-open', 'QQQ', OrderSide.Sell, '100000000000', '2026-12-29T15:00:00.000Z'),
+          makeOrder('ord-short-close', 'QQQ', OrderSide.Buy, '100000000000', '2026-12-29T15:10:00.000Z'),
+        ],
+      },
+      fills: [
+        // LONG 100 sh NVDA (partial 40 + 60 close) @ $100.000 -> $100.001: gross +$0.10, fees $0.22 -> -$0.12
+        makeFillRow(
+          'f-l-open',
+          'ord-long-open',
+          'NVDA',
+          OrderSide.Buy,
+          '100000000000',
+          '100000000',
+          '2026-12-29T14:40:00.000Z',
+        ),
+        makeFillRow(
+          'f-l-close-1',
+          'ord-long-close',
+          'NVDA',
+          OrderSide.Sell,
+          '40000000000',
+          '100001000',
+          '2026-12-29T14:50:00.000Z',
+        ),
+        makeFillRow(
+          'f-l-close-2',
+          'ord-long-close',
+          'NVDA',
+          OrderSide.Sell,
+          '60000000000',
+          '100001000',
+          '2026-12-29T14:50:01.000Z',
+        ),
+        // SHORT 100 sh QQQ (partial 50 + 50 close) @ $100.001 -> $100.000: gross +$0.10, fees $0.22 -> -$0.12
+        makeFillRow(
+          'f-s-open',
+          'ord-short-open',
+          'QQQ',
+          OrderSide.Sell,
+          '100000000000',
+          '100001000',
+          '2026-12-29T15:00:00.000Z',
+        ),
+        makeFillRow(
+          'f-s-close-1',
+          'ord-short-close',
+          'QQQ',
+          OrderSide.Buy,
+          '50000000000',
+          '100000000',
+          '2026-12-29T15:10:00.000Z',
+        ),
+        makeFillRow(
+          'f-s-close-2',
+          'ord-short-close',
+          'QQQ',
+          OrderSide.Buy,
+          '50000000000',
+          '100000000',
+          '2026-12-29T15:10:01.000Z',
+        ),
+      ],
+      fees: [],
+    },
+  }
+  let currentValuationAsOf = reconciledAt
+  const costStore: ReconciliationPersistence = {
+    ...store,
+    events: {
+      ...store.events,
+      completeHistory: (events) => Effect.succeed(new Set(events.map((event) => event.sourceEventId))),
+    },
+    valuation: {
+      ...store.valuation,
+      hasAccountBaseline: () => Effect.succeed(true),
+      value: () => Effect.succeed({ ...valuation, asOf: currentValuationAsOf }),
+    },
+    reconciliation: {
+      ...store.reconciliation,
+      reconcile: (_, nextSnapshot) =>
+        nextSnapshot.pipe(Effect.map((persisted) => ({ snapshot: persisted, persisted: writeResult(persisted) }))),
+    },
+  }
+  const result = await Effect.runPromise(persistStableSnapshot(costStore, costCut, Effect.succeed(reconciledAt)))
+  expect(result.sessionClosedRoundTripsError).toBeUndefined()
+  expect(result.sessionFills?.every((fill) => fill.feeMicros === '0')).toBe(true)
+  expect(result.sessionClosedRoundTrips).toEqual([
+    {
+      symbol: 'NVDA',
+      side: 'LONG',
+      netPnlMicros: '-120000',
+      closedAt: '2026-12-29T14:50:01.000Z',
+    },
+    {
+      symbol: 'QQQ',
+      side: 'SHORT',
+      netPnlMicros: '-120000',
+      closedAt: '2026-12-29T15:10:01.000Z',
+    },
+  ])
+
+  // Unsupported equity fee date surfaces sessionClosedRoundTripsError rather than zero-fee win.
+  const unsupportedAt = '2029-01-04T16:00:00.000Z'
+  currentValuationAsOf = unsupportedAt
+  const { snapshot: unsupportedBase } = observedBrokerSnapshotFixture(
+    accountId,
+    unsupportedAt,
+    '2029-01-04T15:59:59.000000Z',
+  )
+  const unsupportedCut: StableBrokerSnapshot = {
+    ...unsupportedBase,
+    account: {
+      value: { ...unsupportedBase.account.value, observedAt: unsupportedAt },
+      evidence: { ...evidence('acct-u'), observedAt: unsupportedAt },
+    },
+    positions: { value: [], evidence: { ...evidence('pos-u'), observedAt: unsupportedAt } },
+    history: {
+      orders: {
+        observedAt: unsupportedAt,
+        rows: [
+          {
+            ...makeOrder('ord-u-open', 'NVDA', OrderSide.Buy, '100000000000', '2029-01-04T14:40:00.000Z'),
+            value: {
+              ...makeOrder('ord-u-open', 'NVDA', OrderSide.Buy, '100000000000', '2029-01-04T14:40:00.000Z').value,
+              observedAt: unsupportedAt,
+            },
+            evidence: { ...evidence('order-ord-u-open'), observedAt: unsupportedAt },
+          },
+          {
+            ...makeOrder('ord-u-close', 'NVDA', OrderSide.Sell, '100000000000', '2029-01-04T14:50:00.000Z'),
+            value: {
+              ...makeOrder('ord-u-close', 'NVDA', OrderSide.Sell, '100000000000', '2029-01-04T14:50:00.000Z').value,
+              observedAt: unsupportedAt,
+            },
+            evidence: { ...evidence('order-ord-u-close'), observedAt: unsupportedAt },
+          },
+        ],
+      },
+      fills: [
+        {
+          ...makeFillRow(
+            'f-u-open',
+            'ord-u-open',
+            'NVDA',
+            OrderSide.Buy,
+            '100000000000',
+            '100000000',
+            '2029-01-04T14:40:00.000Z',
+          ),
+          evidence: { ...evidence('fill-f-u-open'), observedAt: unsupportedAt },
+        },
+        {
+          ...makeFillRow(
+            'f-u-close',
+            'ord-u-close',
+            'NVDA',
+            OrderSide.Sell,
+            '100000000000',
+            '100010000',
+            '2029-01-04T14:50:00.000Z',
+          ),
+          evidence: { ...evidence('fill-f-u-close'), observedAt: unsupportedAt },
+        },
+      ],
+      fees: [],
+    },
+  }
+  const unsupportedResult = await Effect.runPromise(
+    persistStableSnapshot(costStore, unsupportedCut, Effect.succeed(unsupportedAt)),
+  )
+  expect(unsupportedResult.sessionClosedRoundTrips).toBeUndefined()
+  expect(unsupportedResult.sessionClosedRoundTripsError?._tag).toBe('SessionReentryError')
 })
 
 test('persistStableSnapshot surfaces sessionClosedRoundTripsError instead of swallowing cross-zero derivation failure to []', async () => {
@@ -783,4 +1026,202 @@ test('persistStableSnapshot surfaces sessionClosedRoundTripsError instead of swa
   expect(result.sessionClosedRoundTrips).toBeUndefined()
   expect(result.sessionClosedRoundTripsError?._tag).toBe('SessionReentryError')
   expect(result.sessionClosedRoundTripsError?.message).toContain('flips position across zero')
+})
+
+test('persistStableSnapshot retains exact reconciledAt fills for downstream resolution while keeping precomputed round trips strictly < reconciledAt and isolating foreign accounts', async () => {
+  const reconciledAt = '2026-12-29T15:10:00.000Z'
+  const { snapshot: base } = observedBrokerSnapshotFixture(accountId, reconciledAt, '2026-12-29T15:09:59.000000Z')
+  const makeOrder = (brokerOrderId: string, side: OrderSide, qty: string, at: string) => ({
+    value: {
+      accountId,
+      brokerOrderId,
+      clientOrderId: `client-${brokerOrderId}`,
+      assetId: 'asset-nvda',
+      symbol: 'NVDA',
+      assetClass: AssetClass.UsEquity as const,
+      createdAt: at,
+      updatedAt: at,
+      submittedAt: at,
+      filledAt: at,
+      quantityAtoms: qty,
+      filledQuantityAtoms: qty,
+      filledAveragePriceMicros: '100000000',
+      orderClass: OrderClass.Simple,
+      orderType: OrderType.Limit,
+      side,
+      timeInForce: TimeInForce.Day,
+      limitPriceMicros: '100000000',
+      status: OrderStatus.Filled,
+      extendedHours: false,
+      observedAt: reconciledAt,
+    },
+    evidence: { ...evidence(`order-${brokerOrderId}`), observedAt: reconciledAt },
+  })
+  const makeFillRow = (
+    activityId: string,
+    brokerOrderId: string,
+    side: OrderSide,
+    qty: string,
+    priceAtoms: string,
+    at: string,
+  ) => ({
+    value: {
+      accountId,
+      activityId,
+      cumulativeQuantityAtoms: qty,
+      leavesQuantityAtoms: '0',
+      priceAtoms,
+      quantityAtoms: qty,
+      side,
+      symbol: 'NVDA',
+      transactionTime: at,
+      brokerOrderId,
+      type: TradeActivityType.Fill,
+      orderStatus: OrderStatus.Filled,
+    },
+    evidence: { ...evidence(`fill-${activityId}`), observedAt: reconciledAt },
+  })
+  const foreignFill: BrokerSnapshot['fills'][number] = {
+    schemaVersion: 'bayn.fill.v2' as const,
+    accountId: 'foreign-account-99',
+    fillId: 'f-foreign-1',
+    brokerOrderId: 'ord-foreign-1',
+    clientOrderId: 'client-foreign-1',
+    symbol: 'NVDA',
+    side: ContractOrderSide.Sell,
+    quantityAtoms: '500000000000',
+    priceAtoms: '90000000000',
+    feeMicros: '0',
+    occurredAt: '2026-12-29T15:05:00.000Z',
+  }
+  const cut: StableBrokerSnapshot = {
+    ...base,
+    account: {
+      value: { ...base.account.value, observedAt: reconciledAt },
+      evidence: { ...evidence('acct-eq'), observedAt: reconciledAt },
+    },
+    positions: { value: [], evidence: { ...evidence('pos-eq'), observedAt: reconciledAt } },
+    history: {
+      orders: {
+        observedAt: reconciledAt,
+        rows: [
+          makeOrder('ord-eq-1', OrderSide.Buy, '100000000000', '2026-12-29T15:00:00.000Z'),
+          makeOrder('ord-eq-2', OrderSide.Sell, '100000000000', reconciledAt),
+        ],
+      },
+      fills: [
+        makeFillRow('f-eq-1', 'ord-eq-1', OrderSide.Buy, '100000000000', '100000000000', '2026-12-29T15:00:00.000Z'),
+        makeFillRow('f-eq-2', 'ord-eq-2', OrderSide.Sell, '100000000000', '100001000000', reconciledAt),
+      ],
+      fees: [],
+    },
+  }
+  const eqStore: ReconciliationPersistence = {
+    ...store,
+    events: {
+      ...store.events,
+      completeHistory: (events) => Effect.succeed(new Set(events.map((event) => event.sourceEventId))),
+    },
+    valuation: {
+      ...store.valuation,
+      hasAccountBaseline: () => Effect.succeed(true),
+      value: () => Effect.succeed({ ...valuation, asOf: reconciledAt }),
+    },
+    reconciliation: {
+      ...store.reconciliation,
+      reconcile: (_, nextSnapshot) =>
+        nextSnapshot.pipe(
+          Effect.map((persisted) => ({
+            snapshot: { ...persisted, fills: [...persisted.fills, foreignFill] },
+            persisted: writeResult(persisted),
+          })),
+        ),
+    },
+  }
+  const result = await Effect.runPromise(persistStableSnapshot(eqStore, cut, Effect.succeed(reconciledAt)))
+  expect(result.sessionClosedRoundTripsError).toBeUndefined()
+  expect(result.sessionFills).toBeDefined()
+  expect(result.sessionFills!.map((fill) => fill.fillId)).toEqual(['f-eq-1', 'f-eq-2'])
+  // Precomputed sessionClosedRoundTrips stays strictly `< reconciledAt`.
+  expect(result.sessionClosedRoundTrips).toBeUndefined()
+  // Stage 2 (inclusive cutoffAt === reconciledAt) and next observation (> reconciledAt) both derive the close.
+  const expected = [{ symbol: 'NVDA', side: 'LONG' as const, netPnlMicros: '-120000', closedAt: reconciledAt }]
+  expect(
+    Result.getOrThrow(
+      resolveCausalSessionClosedRoundTrips({
+        sessionDate: '2026-12-29',
+        accountId,
+        cutoffAt: reconciledAt,
+        cutoffInclusive: true,
+        sessionFills: result.sessionFills!,
+      }),
+    ),
+  ).toEqual(expected)
+  expect(
+    Result.getOrThrow(
+      resolveCausalSessionClosedRoundTrips({
+        sessionDate: '2026-12-29',
+        accountId,
+        cutoffAt: '2026-12-29T15:10:00.001Z',
+        sessionFills: result.sessionFills!,
+      }),
+    ),
+  ).toEqual(expected)
+})
+
+test('persistStableSnapshot fails closed instead of silently dropping corrupt negative-quantity fills', async () => {
+  const reconciledAt = '2026-12-29T15:10:00.000Z'
+  const { snapshot: base } = observedBrokerSnapshotFixture(accountId, reconciledAt, '2026-12-29T15:09:59.000000Z')
+  const cut: StableBrokerSnapshot = {
+    ...base,
+    account: {
+      value: { ...base.account.value, observedAt: reconciledAt },
+      evidence: { ...evidence('acct-bad'), observedAt: reconciledAt },
+    },
+    positions: { value: [], evidence: { ...evidence('pos-bad'), observedAt: reconciledAt } },
+    history: {
+      orders: { observedAt: reconciledAt, rows: [] },
+      fills: [],
+      fees: [],
+    },
+  }
+  const badFill: BrokerSnapshot['fills'][number] = {
+    schemaVersion: 'bayn.fill.v2' as const,
+    accountId,
+    fillId: 'f-bad-qty',
+    brokerOrderId: 'ord-bad',
+    clientOrderId: 'client-bad',
+    symbol: 'NVDA',
+    side: ContractOrderSide.Buy,
+    quantityAtoms: '-1000000000',
+    priceAtoms: '100000000000',
+    feeMicros: '0',
+    occurredAt: '2026-12-29T15:00:00.000Z',
+  }
+  const badStore: ReconciliationPersistence = {
+    ...store,
+    events: {
+      ...store.events,
+      completeHistory: (events) => Effect.succeed(new Set(events.map((event) => event.sourceEventId))),
+    },
+    valuation: {
+      ...store.valuation,
+      hasAccountBaseline: () => Effect.succeed(true),
+      value: () => Effect.succeed({ ...valuation, asOf: reconciledAt }),
+    },
+    reconciliation: {
+      ...store.reconciliation,
+      reconcile: (_, nextSnapshot) =>
+        nextSnapshot.pipe(
+          Effect.map((persisted) => ({
+            snapshot: { ...persisted, fills: [badFill] },
+            persisted: writeResult(persisted),
+          })),
+        ),
+    },
+  }
+  const result = await Effect.runPromise(persistStableSnapshot(badStore, cut, Effect.succeed(reconciledAt)))
+  expect(result.sessionFills).toBeUndefined()
+  expect(result.sessionClosedRoundTrips).toBeUndefined()
+  expect(result.sessionClosedRoundTripsError?._tag).toBe('SessionReentryError')
 })

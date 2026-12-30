@@ -1,29 +1,40 @@
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { Result, Schema } from 'effect'
 
 import { BrokerEnvironment } from '../broker/identity'
-import { compareCodePoint } from '../compare'
-import { OrderSide, type Fill, type Order } from '../execution/contracts'
-import type { IntradayBar } from '../market-data/intraday/model'
-import { compareIntradayInstants } from '../market-data/intraday/time'
+import type { Fill, Order } from '../execution/contracts'
+import type { IntradayBar, IntradayQuote } from '../market-data/intraday/model'
+import { intradayInstantNanos, isCanonicalIntradaySecond } from '../market-data/intraday/time'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { quantityScale } from '../quantity'
+import { isUtcSourceTimestamp } from '../schemas'
+import { scaledNumber } from '../strategy/execution-model/fixed-point'
+import {
+  computeObservedAtr10Bps,
+  observedP2ContinuationRejection,
+} from '../strategy/xenon-intraday-core/observed-ranking'
 import {
   defaultXenonFrozenRankingInputs,
   defaultXenonIntradayCorePolicy as policy,
-  rollingXenonSchedule,
+  effectiveXenonHoldMinutes,
   isRollingXenonMinute,
+  maxRollingXenonMinuteExclusive,
+  rollingXenonSchedule,
   XENON_BASE_RISK_MULTIPLIER,
-  XENON_TRIPLE_RISK_MULTIPLIER,
+  xenonFlattenMinute,
+  xenonP2ExitMinute,
   type XenonRiskMultiplier,
 } from '../strategy/xenon-intraday-core/policy'
-import { accountTradingDate, parseUtcMillis } from '../time'
-import { isJevProtocolV59, usesRollingXenon } from './protocol-features'
-import { usesReconciledXenonBaskets } from './protocol-schema'
+import { usesRollingXenon } from './protocol-features'
+import { resolveXenonRiskScaleSelection, usesReconciledXenonBaskets } from './protocol-schema'
 import {
   XenonIntradayCorePlanner,
+  type XenonObservedBarWindowStats,
+  type XenonObservedQuote,
   type XenonOpenPosition,
+  type XenonOrderSide,
   type XenonPlannedEnterOrder,
   type XenonPlannedOrder,
   usdToMicros,
@@ -33,42 +44,49 @@ import type { JevPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import {
   defaultSessionReentryPolicy,
-  evaluateSessionReentryGate,
-  isXenonSessionReentryGateEnabled,
+  evaluateResolvedSessionReentryGate,
   isXenonSessionReentryGateProtocol,
   resolveCausalSessionClosedRoundTrips,
   type SessionClosedRoundTrip,
   type SessionReentryError,
+  type SessionReentryFeeModel,
 } from './session-reentry-policy'
 import { v52CandidateSymbols } from './v47-equity-policy'
-import {
-  evaluateV59RollingOpportunityGate,
-  strongRollingV59OpportunityGatePolicy,
-} from './v59-rolling-opportunity-gate'
 import { XenonHistorySchema, type XenonHistory } from './xenon-history'
-import { isPaperRollingXenonProtocol } from './xenon-rolling-flags'
 
 const symbols = v52CandidateSymbols.map((symbol) => {
   const [baseHalfSpreadBps, tobUsd] = defaultXenonFrozenRankingInputs[symbol]
   return { symbol, baseHalfSpreadBps, tobUsd, cluster: portfolioRiskClusterForSymbol(symbol) ?? 'OTHER' } as const
 })
 
-type Bar = Pick<IntradayBar, 'symbol' | 'eventAt' | 'open' | 'close' | 'volume' | 'final'>
+type Bar = Pick<IntradayBar, 'symbol' | 'eventAt' | 'open' | 'close' | 'volume' | 'final'> &
+  Partial<Pick<IntradayBar, 'high' | 'low' | 'vwap' | 'ingestedAt' | 'marketSession'>>
+type ObservedSnapshotQuote = Pick<IntradayQuote, 'bidPrice' | 'bidSize' | 'askPrice' | 'askSize' | 'eventAt'> &
+  Partial<Pick<IntradayQuote, 'symbol' | 'ingestedAt'>>
 
 interface XenonObservation {
-  readonly protocol?: Parameters<typeof usesRollingXenon>[0] & Parameters<typeof usesReconciledXenonBaskets>[0]
+  readonly protocol?: Parameters<typeof usesRollingXenon>[0] &
+    Parameters<typeof usesReconciledXenonBaskets>[0] & {
+      readonly executionModel?: SessionReentryFeeModel
+      readonly maximumQuoteAgeMs?: number
+    }
   readonly snapshot: {
     readonly manifest: Pick<
       StrategyMarketSnapshot['manifest'],
       'calendar' | 'sessionDate' | 'rangeStartAt' | 'rangeEndAt'
     > & {
       readonly observedAt?: StrategyMarketSnapshot['manifest']['observedAt']
+      readonly maximumQuoteAgeMs?: StrategyMarketSnapshot['manifest']['maximumQuoteAgeMs']
+      readonly candidateExclusions?: StrategyMarketSnapshot['manifest']['candidateExclusions']
     }
     readonly bars: readonly Bar[]
+    readonly latestQuotes?: Readonly<Record<string, ObservedSnapshotQuote>>
   }
   readonly portfolio?: {
     readonly brokerState: {
-      readonly account: Pick<JevPortfolio['brokerState']['account'], 'equityMicros'>
+      readonly account: Pick<JevPortfolio['brokerState']['account'], 'equityMicros'> & {
+        readonly accountId?: JevPortfolio['brokerState']['account']['accountId']
+      }
       readonly positions: readonly Pick<
         JevPortfolio['brokerState']['positions'][number],
         'symbol' | 'quantityAtoms' | 'marketPriceMicros'
@@ -96,16 +114,13 @@ const invalid = (message: string) => Result.fail(new JevContractError({ message 
 export type XenonGraceMinutes = 0 | 2
 
 export const effectiveXenonRiskMultiplier = (
-  protocol: { readonly schemaVersion: string } | undefined,
+  protocol: Parameters<typeof resolveXenonRiskScaleSelection>[0] | undefined,
   featureFlags: BaynFeatureFlags | undefined,
   environment?: BrokerEnvironment,
 ): XenonRiskMultiplier =>
-  protocol !== undefined &&
-  isJevProtocolV59(protocol) &&
-  featureFlags?.xenonTripleRisk === true &&
-  (environment === undefined || environment === BrokerEnvironment.Sandbox)
-    ? XENON_TRIPLE_RISK_MULTIPLIER
-    : XENON_BASE_RISK_MULTIPLIER
+  protocol === undefined || (environment !== undefined && environment !== BrokerEnvironment.Sandbox)
+    ? XENON_BASE_RISK_MULTIPLIER
+    : resolveXenonRiskScaleSelection(protocol, featureFlags?.xenonTripleRisk).targetScaleFactor
 
 export interface XenonSignalOptions {
   readonly graceMinutes?: XenonGraceMinutes
@@ -114,10 +129,11 @@ export interface XenonSignalOptions {
   readonly sessionClosedRoundTripsError?: SessionReentryError
   readonly sessionFills?: readonly Fill[]
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
-  readonly eligibleCandidate?: (symbol: string) => boolean
+  readonly eligibleCandidate?: (symbol: string, side?: XenonOrderSide) => boolean
 }
 
 export interface XenonCandidateFeatureContext {
+  readonly observedRanking?: true
   readonly order: XenonPlannedEnterOrder
   readonly mac: number | null
   readonly bar0Sc: number | null
@@ -145,19 +161,36 @@ export const originatingXenonDecisionMinute = (
 ): number | null => {
   if (!Number.isInteger(minute) || minute < 0) return null
   if (totalMinutes !== undefined && minute >= totalMinutes) return null
+  const boundV60Session = isV60PaperXenonProtocol(protocol) && totalMinutes !== undefined
+  if (boundV60Session && (!Number.isInteger(totalMinutes) || totalMinutes <= 0)) return null
+  const flattenMin = boundV60Session ? xenonFlattenMinute(totalMinutes) : undefined
+  const rollingLimit = boundV60Session
+    ? Math.min(maxRollingXenonMinuteExclusive(totalMinutes), xenonP2ExitMinute(totalMinutes))
+    : undefined
+  if (flattenMin !== undefined && minute >= flattenMin - 1) return null
   if (protocol !== undefined && usesRollingXenon(protocol)) {
     const start = minute - (minute % rollingXenonSchedule.intervalMinutes)
-    if (isRollingXenonMinute(start, totalMinutes) && minute - start <= graceMinutes) return start
+    if (
+      isRollingXenonMinute(start, totalMinutes) &&
+      minute - start <= graceMinutes &&
+      (rollingLimit === undefined || minute < rollingLimit)
+    )
+      return start
   }
   const latestP2EntryExclusive =
     totalMinutes === undefined
       ? undefined
       : totalMinutes - policy.hardFlatBeforeCloseMinutes - rollingXenonSchedule.minimumMinutesBeforeFlatten
   for (const decisionMinute of xenonDecisionMinutes) {
+    if (flattenMin !== undefined) {
+      if (decisionMinute === 1 && 1 >= Math.min(150, flattenMin - 10)) continue
+      if (decisionMinute === 29 && flattenMin - 29 < 45) continue
+    }
     if (
       decisionMinute === policy.p2MidEntryMinute &&
-      latestP2EntryExclusive !== undefined &&
-      decisionMinute >= latestP2EntryExclusive
+      (rollingLimit !== undefined
+        ? decisionMinute >= rollingLimit || minute >= rollingLimit
+        : latestP2EntryExclusive !== undefined && decisionMinute >= latestP2EntryExclusive)
     )
       continue
     if (minute >= decisionMinute && minute <= decisionMinute + graceMinutes) return decisionMinute
@@ -189,144 +222,229 @@ const rawSignalValueForOrder = (
 
 const symbolIndexByName = new Map<string, number>(symbols.map(({ symbol }, index) => [symbol, index]))
 
-type SessionRollingOrder = Pick<
-  Order,
-  | 'brokerOrderId'
-  | 'clientOrderId'
-  | 'intentId'
-  | 'accountId'
-  | 'symbol'
-  | 'side'
-  | 'parentBrokerOrderId'
-  | 'filledQuantityAtoms'
->
+const parseUtcNanos = (value: string): bigint | null => {
+  if (!isUtcSourceTimestamp(value)) return null
+  if (!isCanonicalIntradaySecond(value.slice(0, 19))) return null
+  return intradayInstantNanos(value)
+}
 
-const parseFillAtoms = (value: string): bigint | null => {
-  if (!/^(?:0|[1-9][0-9]*)$/.test(value)) return null
-  try {
-    return BigInt(value)
-  } catch {
+const indexXenonBarsBySymbol = (
+  bars: readonly Bar[],
+  open: number,
+  openNanos: bigint,
+  minute: number,
+  cutoffNanos: bigint | null,
+): Result.Result<ReadonlyMap<string, ReadonlyMap<number, Bar>>, JevContractError> => {
+  const bySymbol = new Map<string, Map<number, Bar>>(symbols.map(({ symbol }) => [symbol, new Map()]))
+  const eventMinuteByString = new Map<string, number | null>()
+
+  for (const bar of bars) {
+    const byMinute = bySymbol.get(bar.symbol)
+    if (byMinute === undefined || !bar.final) continue
+    if (cutoffNanos !== null && bar.marketSession !== undefined && bar.marketSession !== 'regular') continue
+    let index = eventMinuteByString.get(bar.eventAt)
+    if (index === undefined) {
+      const parsedIndex = (Date.parse(bar.eventAt) - open) / 60_000
+      if (
+        !Number.isInteger(parsedIndex) ||
+        parsedIndex < 0 ||
+        parsedIndex > minute ||
+        // Date.parse truncates sub-millisecond fractions. Observed ranking requires an exact minute boundary.
+        (cutoffNanos !== null && parseUtcNanos(bar.eventAt) !== openNanos + BigInt(parsedIndex) * 60_000_000_000n)
+      ) {
+        index = null
+      } else {
+        index = parsedIndex
+      }
+      eventMinuteByString.set(bar.eventAt, index)
+    }
+    if (index === null) continue
+    if (cutoffNanos !== null && bar.ingestedAt !== undefined) {
+      const ingestedNanos = parseUtcNanos(bar.ingestedAt)
+      if (ingestedNanos === null || ingestedNanos > cutoffNanos) continue
+    }
+    if (byMinute.has(index)) return invalid('Duplicate Xenon bar for the same symbol and minute')
+    byMinute.set(index, bar)
+  }
+
+  return Result.succeed(bySymbol)
+}
+
+const extractObservedQuote = (
+  symbol: string,
+  quote: ObservedSnapshotQuote | undefined,
+  cutoffNanos: bigint,
+  sessionOpenNanos: bigint,
+  maximumQuoteAgeMs: number | undefined,
+  excluded: boolean,
+): XenonObservedQuote | null => {
+  if (excluded || quote === undefined) return null
+  if (quote.symbol !== undefined && quote.symbol !== symbol) return null
+  const { bidPrice, askPrice, bidSize, askSize } = quote
+  if (
+    !Number.isFinite(bidPrice) ||
+    bidPrice <= 0 ||
+    !Number.isFinite(askPrice) ||
+    askPrice < bidPrice ||
+    !Number.isFinite(bidSize) ||
+    bidSize <= 0 ||
+    !Number.isFinite(askSize) ||
+    askSize <= 0
+  ) {
     return null
   }
+  const eventNanos = parseUtcNanos(quote.eventAt)
+  if (eventNanos === null || eventNanos > cutoffNanos || eventNanos < sessionOpenNanos) return null
+  if (quote.ingestedAt !== undefined) {
+    const ingestedNanos = parseUtcNanos(quote.ingestedAt)
+    if (ingestedNanos === null || ingestedNanos > cutoffNanos) return null
+  }
+  if (maximumQuoteAgeMs !== undefined) {
+    if (!Number.isFinite(maximumQuoteAgeMs) || maximumQuoteAgeMs < 0) return null
+    const maxAgeNanos = Number.isInteger(maximumQuoteAgeMs)
+      ? BigInt(maximumQuoteAgeMs) * 1_000_000n
+      : BigInt(Math.floor(maximumQuoteAgeMs * 1_000_000))
+    if (cutoffNanos - eventNanos > maxAgeNanos) return null
+  }
+  const midPrice = 0.5 * (bidPrice + askPrice)
+  if (!Number.isFinite(midPrice) || midPrice <= 0) return null
+  const spreadBps = ((askPrice - bidPrice) / midPrice) * 10_000
+  const bidNotionalUsd = bidPrice * bidSize
+  const askNotionalUsd = askPrice * askSize
+  if (
+    !Number.isFinite(spreadBps) ||
+    spreadBps < 0 ||
+    !Number.isFinite(bidNotionalUsd) ||
+    bidNotionalUsd <= 0 ||
+    !Number.isFinite(askNotionalUsd) ||
+    askNotionalUsd <= 0
+  ) {
+    return null
+  }
+  return {
+    bidPrice,
+    askPrice,
+    midPrice,
+    spreadBps,
+    bidNotionalUsd,
+    askNotionalUsd,
+  }
 }
 
-/**
- * Counts prior rolling P2 entry baskets strictly before `asOf` from reconciled session fills.
- * Never falls back to polling-time `order.observedAt`. Excludes opening entries (`< firstMinute`),
- * closing exits, child protective orders (`parentBrokerOrderId !== undefined`), zero-fill orders,
- * prior-day fills, and fills at or after `asOf`.
- */
-export const countPriorRollingP2Baskets = (input: {
-  readonly fills: readonly Fill[]
-  readonly orders?: readonly SessionRollingOrder[]
-  readonly session: { readonly date: string; readonly openAt: string }
-  readonly currentOriginatingMinute: number
-  readonly asOf: string
-}): Result.Result<number, JevContractError> => {
-  const openMs = parseUtcMillis(input.session.openAt)
-  const asOfMs = parseUtcMillis(input.asOf)
-  if (openMs === undefined || asOfMs === undefined) {
-    return invalid('Invalid session open or cutoff timestamp for rolling P2 basket count')
-  }
-  const ordersById = new Map<string, SessionRollingOrder>()
-  for (const order of input.orders ?? []) {
-    if (ordersById.has(order.brokerOrderId)) {
-      return invalid(`Duplicate brokerOrderId in rolling P2 basket count: ${order.brokerOrderId}`)
-    }
-    ordersById.set(order.brokerOrderId, order)
-  }
-
-  const seenFillIds = new Set<string>()
-  const fillsBySymbol = new Map<string, Fill[]>()
-  for (const fill of input.fills) {
-    if (seenFillIds.has(fill.fillId)) {
-      return invalid(`Duplicate fillId in rolling P2 basket count: ${fill.fillId}`)
-    }
-    seenFillIds.add(fill.fillId)
-    const qty = parseFillAtoms(fill.quantityAtoms)
-    if (qty === null) {
-      return invalid(`Invalid quantityAtoms in rolling P2 basket count for fillId: ${fill.fillId}`)
-    }
-    if (qty === 0n) continue
-    if (accountTradingDate(fill.occurredAt) !== input.session.date) continue
-    if (compareIntradayInstants(fill.occurredAt, input.asOf) >= 0) continue
-
-    const order = ordersById.get(fill.brokerOrderId)
+const extractObservedWindowStats = (
+  byMinute: ReadonlyMap<number, Bar>,
+  startMinute: number,
+  endMinute: number,
+): XenonObservedBarWindowStats | null => {
+  if (!Number.isInteger(startMinute) || !Number.isInteger(endMinute) || endMinute < startMinute) return null
+  const volumeStartMinute = endMinute > startMinute ? startMinute + 1 : startMinute
+  let dollarVolumeUsd = 0
+  let vwapDollarVolumeUsd = 0
+  let totalVolume = 0
+  let vwapComplete = true
+  const closesInWindow: number[] = []
+  for (let t = startMinute; t <= endMinute; t++) {
+    const bar = byMinute.get(t)
+    if (bar === undefined) continue
     if (
-      order !== undefined &&
-      (order.clientOrderId !== fill.clientOrderId ||
-        order.intentId !== fill.intentId ||
-        order.accountId !== fill.accountId ||
-        order.symbol !== fill.symbol ||
-        order.side !== fill.side)
+      !Number.isFinite(bar.open) ||
+      bar.open <= 0 ||
+      !Number.isFinite(bar.close) ||
+      bar.close <= 0 ||
+      !Number.isFinite(bar.volume) ||
+      bar.volume < 0
     ) {
-      return invalid(`Session fill identity mismatch against order: ${fill.brokerOrderId}`)
+      return null
     }
-
-    const list = fillsBySymbol.get(fill.symbol)
-    if (list === undefined) fillsBySymbol.set(fill.symbol, [fill])
-    else list.push(fill)
-  }
-
-  const interval = rollingXenonSchedule.intervalMinutes
-  const buckets = new Set<number>()
-  for (const [symbol, symbolFills] of fillsBySymbol) {
-    symbolFills.sort((left, right) => {
-      const byTime = compareIntradayInstants(left.occurredAt, right.occurredAt)
-      return byTime !== 0 ? byTime : compareCodePoint(left.fillId, right.fillId)
-    })
-    let positionAtoms = 0n
-    for (const fill of symbolFills) {
-      const qty = parseFillAtoms(fill.quantityAtoms)!
-      const signedQty = fill.side === OrderSide.Buy ? qty : -qty
-      const order = ordersById.get(fill.brokerOrderId)
-      const isChildExit = order?.parentBrokerOrderId !== undefined
-      if (isChildExit) {
-        if (positionAtoms !== 0n) {
-          const nextPosition = positionAtoms + signedQty
-          if ((positionAtoms > 0n && nextPosition < 0n) || (positionAtoms < 0n && nextPosition > 0n)) {
-            return invalid(`Child exit fill flips position across zero for ${symbol} at fillId: ${fill.fillId}`)
-          }
-          positionAtoms = nextPosition
-        }
-        continue
-      }
-      if (positionAtoms === 0n) {
-        const fillMs = parseUtcMillis(fill.occurredAt)
-        if (fillMs === undefined) {
-          return invalid(`Invalid fill occurredAt timestamp for fillId: ${fill.fillId}`)
-        }
-        const fillMinute = Math.floor((fillMs - openMs) / 60_000)
-        if (Number.isSafeInteger(fillMinute) && fillMinute >= rollingXenonSchedule.firstMinute) {
-          buckets.add(Math.floor(fillMinute / interval))
-        }
-        positionAtoms = signedQty
+    if (
+      bar.low !== undefined &&
+      (!Number.isFinite(bar.low) || bar.low <= 0 || bar.low > Math.min(bar.open, bar.close))
+    ) {
+      return null
+    }
+    if (
+      bar.high !== undefined &&
+      (!Number.isFinite(bar.high) ||
+        bar.high <= 0 ||
+        bar.high < Math.max(bar.open, bar.close) ||
+        (bar.low !== undefined && bar.high < bar.low))
+    ) {
+      return null
+    }
+    if (
+      bar.vwap !== undefined &&
+      bar.vwap !== null &&
+      (!Number.isFinite(bar.vwap) ||
+        bar.vwap <= 0 ||
+        (bar.low !== undefined && bar.vwap < bar.low) ||
+        (bar.high !== undefined && bar.vwap > bar.high))
+    ) {
+      return null
+    }
+    if (bar.volume === 0) {
+      if (t === startMinute || t === endMinute) return null
+      continue
+    }
+    if (t >= volumeStartMinute) {
+      totalVolume += bar.volume
+      if (bar.vwap !== undefined && bar.vwap !== null) {
+        vwapDollarVolumeUsd += bar.vwap * bar.volume
+        dollarVolumeUsd += bar.vwap * bar.volume
       } else {
-        const nextPosition = positionAtoms + signedQty
-        if ((positionAtoms > 0n && nextPosition < 0n) || (positionAtoms < 0n && nextPosition > 0n)) {
-          return invalid(`Session fill flips position across zero for ${symbol} at fillId: ${fill.fillId}`)
-        }
-        positionAtoms = nextPosition
+        vwapComplete = false
+        dollarVolumeUsd += bar.close * bar.volume
+      }
+      if (!Number.isFinite(dollarVolumeUsd) || !Number.isFinite(vwapDollarVolumeUsd) || !Number.isFinite(totalVolume)) {
+        return null
       }
     }
+    closesInWindow.push(bar.close)
   }
-  return Result.succeed(buckets.size)
+  let retRecentBps: number | null = null
+  if (endMinute - 5 >= startMinute) {
+    const endBar = byMinute.get(endMinute)
+    const refBar = byMinute.get(endMinute - 5)
+    if (endBar !== undefined && refBar !== undefined && refBar.volume > 0) {
+      const ret = (endBar.close / refBar.close - 1) * 10_000
+      if (Number.isFinite(ret)) retRecentBps = ret
+    }
+  }
+  let pathEfficiency: number | null = null
+  const minBarsForPathEfficiency = Math.max(3, Math.ceil((endMinute - startMinute + 1) / 2))
+  if (
+    byMinute.get(startMinute) !== undefined &&
+    byMinute.get(endMinute) !== undefined &&
+    closesInWindow.length >= minBarsForPathEfficiency
+  ) {
+    const first = closesInWindow[0]
+    const last = closesInWindow[closesInWindow.length - 1]
+    if (first !== undefined && last !== undefined) {
+      let path = 0
+      for (let i = 1; i < closesInWindow.length; i++) {
+        const curr = closesInWindow[i]
+        const prev = closesInWindow[i - 1]
+        if (curr !== undefined && prev !== undefined) {
+          path += Math.abs(curr - prev)
+        }
+      }
+      const rawEff = path > 0 ? Math.abs(last - first) / path : 0
+      if (Number.isFinite(rawEff)) pathEfficiency = rawEff
+    }
+  }
+  const windowVwap = totalVolume > 0 && vwapComplete ? vwapDollarVolumeUsd / totalVolume : null
+  return {
+    retRecentBps,
+    windowVwap: windowVwap !== null && Number.isFinite(windowVwap) && windowVwap > 0 ? windowVwap : null,
+    windowDollarVolumeUsd: dollarVolumeUsd,
+    pathEfficiency,
+  }
 }
 
-const evaluateXenonPlan = (
-  { snapshot: { manifest, bars }, portfolio, xenonHistory, xenonFilledSymbols = [], protocol }: XenonObservation,
-  options?: XenonSignalOptions,
-): Result.Result<
-  {
-    readonly orders: readonly XenonPlannedOrder[]
-    readonly fullOriginatingOrders: readonly XenonPlannedOrder[]
-    readonly featureContexts: readonly XenonCandidateFeatureContext[]
-    readonly rqBps: number | null
-    readonly rqBenchmarkAtr10Bps: number | null
-  },
-  JevContractError
-> => {
-  const graceMinutes: XenonGraceMinutes = options?.graceMinutes ?? 0
+export const xenonDecisionWindow = (
+  manifest: XenonObservation['snapshot']['manifest'],
+  protocol: XenonObservation['protocol'],
+  graceMinutes: XenonGraceMinutes,
+) => {
   const { calendar, sessionDate } = manifest
   const session = isContinuousMarket(calendar)
     ? undefined
@@ -340,6 +458,169 @@ const evaluateXenonPlan = (
   if (!Number.isInteger(minute) || minute < 0 || minute >= totalMinutes)
     return invalid('Invalid Xenon completed minute')
   const originatingMinute = originatingXenonDecisionMinute(minute, graceMinutes, protocol, totalMinutes)
+  return Result.succeed({ session, open, totalMinutes, minute, originatingMinute })
+}
+
+export const rollingCloseRejection = (
+  symbol: string,
+  side: XenonOrderSide,
+  startClose: number | undefined,
+  endClose: number | undefined,
+): string | undefined => {
+  if (startClose === undefined || endClose === undefined)
+    return `Xenon target ${symbol} lacks completed rolling evidence`
+  const start = scaledNumber(startClose, 'rolling close', 1_000_000_000)
+  const end = scaledNumber(endClose, 'rolling close', 1_000_000_000)
+  if (Result.isFailure(start) || Result.isFailure(end) || start.success <= 0n || end.success <= 0n)
+    return `Xenon target ${symbol} has invalid or duplicate rolling evidence`
+  const move = side === 'SHORT' ? start.success - end.success : end.success - start.success
+  if (move * 10_000n < start.success * BigInt(policy.p2MidMinReturnBps))
+    return `Xenon target ${symbol} no longer confirms the ${policy.p2MidMinReturnBps}bp rolling signal during grace`
+  return undefined
+}
+
+export const observedRollingContinuationRejection = (input: {
+  readonly symbol: string
+  readonly side: XenonOrderSide
+  readonly protocol: XenonObservation['protocol']
+  readonly manifest: XenonObservation['snapshot']['manifest']
+  readonly bars: readonly Bar[]
+  readonly latestQuotes?: Readonly<Record<string, ObservedSnapshotQuote>>
+  readonly xenonHistory?: XenonHistory
+  readonly open: number
+  readonly minute: number
+  readonly originatingMinute: number
+}): string | undefined => {
+  const { symbol, side, protocol, manifest, bars, latestQuotes, xenonHistory, open, minute, originatingMinute } = input
+  const cutoffAt = manifest.observedAt ?? manifest.rangeEndAt
+  const cutoffNanos = parseUtcNanos(cutoffAt)
+  const rangeEndNanos = parseUtcNanos(manifest.rangeEndAt)
+  if (cutoffNanos === null || rangeEndNanos === null || cutoffNanos < rangeEndNanos) {
+    return `Xenon target ${symbol} lacks a valid observed cutoff timestamp during grace`
+  }
+  const openNanos = BigInt(open) * 1_000_000n
+  const byMinute = new Map<number, Bar>()
+  for (const bar of bars) {
+    if (bar.symbol !== symbol || !bar.final) continue
+    if (bar.marketSession !== undefined && bar.marketSession !== 'regular') continue
+    const parsedIndex = (Date.parse(bar.eventAt) - open) / 60_000
+    if (
+      !Number.isInteger(parsedIndex) ||
+      parsedIndex < 0 ||
+      parsedIndex > minute ||
+      parseUtcNanos(bar.eventAt) !== openNanos + BigInt(parsedIndex) * 60_000_000_000n
+    ) {
+      continue
+    }
+    if (bar.ingestedAt !== undefined) {
+      const ingestedNanos = parseUtcNanos(bar.ingestedAt)
+      if (ingestedNanos === null || ingestedNanos > cutoffNanos) continue
+    }
+    if (byMinute.has(parsedIndex)) {
+      return `Xenon target ${symbol} has invalid or duplicate rolling evidence`
+    }
+    byMinute.set(parsedIndex, bar)
+  }
+  const lookbackStartMinute = originatingMinute - rollingXenonSchedule.lookbackMinutes
+  const excluded = (manifest.candidateExclusions ?? []).some((entry) => entry.symbol === symbol)
+  const effectiveMaxQuoteAgeMs = manifest.maximumQuoteAgeMs ?? protocol?.maximumQuoteAgeMs
+  const quote = extractObservedQuote(
+    symbol,
+    latestQuotes?.[symbol],
+    cutoffNanos,
+    openNanos,
+    effectiveMaxQuoteAgeMs,
+    excluded,
+  )
+  const windowStats = extractObservedWindowStats(byMinute, lookbackStartMinute, minute)
+  let atrBps: number | undefined
+  if (validHistory(xenonHistory)) {
+    const ranges: number[] = []
+    let valid = true
+    for (const day of xenonHistory) {
+      if (day.sessionDate >= manifest.sessionDate) {
+        valid = false
+        break
+      }
+      const stats = day.symbols[symbol]
+      if (stats === undefined) {
+        valid = false
+        break
+      }
+      ranges.push(stats.rangeBps)
+    }
+    if (valid) atrBps = computeObservedAtr10Bps(ranges, policy.atrLookbackSessions)
+  }
+  return observedP2ContinuationRejection({
+    symbol,
+    side,
+    startClose: byMinute.get(lookbackStartMinute)?.close,
+    endClose: byMinute.get(minute)?.close,
+    quote,
+    windowStats,
+    atrBps,
+  })
+}
+
+export const evaluateXenonPlanWithFullBasket = (
+  observation: XenonObservation,
+  options?: XenonSignalOptions,
+): Result.Result<
+  {
+    readonly orders: readonly XenonPlannedOrder[]
+    readonly observedP2ShortPeers?: readonly string[]
+    readonly fullOriginatingOrders: readonly XenonPlannedOrder[]
+    readonly featureContexts: readonly XenonCandidateFeatureContext[]
+    readonly rqBps: number | null
+    readonly rqBenchmarkAtr10Bps: number | null
+  },
+  JevContractError
+> => {
+  const {
+    snapshot,
+    snapshot: { manifest, latestQuotes },
+    portfolio,
+    xenonHistory,
+    xenonFilledSymbols = [],
+    protocol,
+  } = observation
+  const graceMinutes: XenonGraceMinutes = options?.graceMinutes ?? 0
+  const { sessionDate } = manifest
+  const window = xenonDecisionWindow(manifest, protocol, graceMinutes)
+  if (Result.isFailure(window)) return Result.fail(window.failure)
+  const { open, totalMinutes, minute, originatingMinute } = window.success
+  const reentryCutoffAt = manifest.observedAt ?? manifest.rangeEndAt
+  let resolvedClosedRoundTrips: readonly SessionClosedRoundTrip[] = []
+  if (isXenonSessionReentryGateProtocol(protocol)) {
+    const accountId = portfolio?.brokerState.account.accountId
+    const resolved = resolveCausalSessionClosedRoundTrips({
+      sessionDate,
+      ...(accountId === undefined ? {} : { accountId }),
+      cutoffAt: reentryCutoffAt,
+      cutoffMinute: minute,
+      ...(protocol?.executionModel === undefined ? {} : { feeModel: protocol.executionModel }),
+      ...(options?.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
+      ...(options?.sessionClosedRoundTrips === undefined
+        ? {}
+        : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
+      ...(options?.sessionClosedRoundTripsError === undefined
+        ? {}
+        : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
+    })
+    if (Result.isFailure(resolved)) {
+      return invalid(`Session reentry round-trip resolution failed: ${resolved.failure.message}`)
+    }
+    resolvedClosedRoundTrips = resolved.success
+  }
+  const admitsReentry = (symbol: string, side: XenonOrderSide): boolean =>
+    evaluateResolvedSessionReentryGate({
+      closedRoundTrips: resolvedClosedRoundTrips,
+      symbol,
+      side,
+      evaluatedAt: reentryCutoffAt,
+      evaluatedMinute: minute,
+      policy: defaultSessionReentryPolicy,
+    }).admitted
   if (originatingMinute === null)
     return Result.succeed({
       orders: [],
@@ -397,15 +678,22 @@ const evaluateXenonPlan = (
     })
   }
 
-  const bySymbol = new Map<string, Map<number, Bar>>(symbols.map(({ symbol }) => [symbol, new Map()]))
-  for (const bar of bars) {
-    const byMinute = bySymbol.get(bar.symbol)
-    if (byMinute === undefined || !bar.final) continue
-    const index = (Date.parse(bar.eventAt) - open) / 60_000
-    if (!Number.isInteger(index) || index < 0 || index > minute) continue
-    if (byMinute.has(index)) return invalid('Duplicate Xenon bar for the same symbol and minute')
-    byMinute.set(index, bar)
+  const rollingEntry =
+    protocol !== undefined && usesRollingXenon(protocol) && isRollingXenonMinute(originatingMinute, totalMinutes)
+  const phaseTwo = rollingEntry || originatingMinute === policy.p2MidEntryMinute
+  const observedRankingEnabled =
+    isV60PaperXenonProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true
+  const observedP2Active = phaseTwo && observedRankingEnabled
+  const observedOpeningActive = !phaseTwo && observedRankingEnabled
+  const cutoffNanos = observedRankingEnabled ? parseUtcNanos(reentryCutoffAt) : null
+  const rangeEndNanos = observedRankingEnabled ? parseUtcNanos(manifest.rangeEndAt) : null
+  if (observedRankingEnabled && (cutoffNanos === null || rangeEndNanos === null || cutoffNanos < rangeEndNanos)) {
+    return invalid('Invalid cutoff timestamp for Xenon observed ranking')
   }
+  const openNanos = BigInt(open) * 1_000_000n
+  const indexedBars = indexXenonBarsBySymbol(snapshot.bars, open, openNanos, minute, cutoffNanos)
+  if (Result.isFailure(indexedBars)) return Result.fail(indexedBars.failure)
+  const bySymbol = indexedBars.success
   const rows = [...bySymbol.values()]
   const valid = (m: number) => rows.map((row) => row.has(m))
   const closes = (m: number) => rows.map((row) => row.get(m)?.close ?? null)
@@ -432,21 +720,68 @@ const evaluateXenonPlan = (
   let orders: readonly XenonPlannedOrder[]
   let fullOriginatingOrders: readonly XenonPlannedOrder[]
 
-  const rollingEntry =
-    protocol !== undefined && usesRollingXenon(protocol) && isRollingXenonMinute(originatingMinute, totalMinutes)
-  const paperRollingFlags = isPaperRollingXenonProtocol(protocol) ? options?.featureFlags : undefined
-  const phaseTwo = rollingEntry || originatingMinute === policy.p2MidEntryMinute
   const signalLookbackStartMinute = phaseTwo ? originatingMinute - rollingXenonSchedule.lookbackMinutes : 0
   const hasEligibilityFilter = options?.eligibleCandidate !== undefined || options?.eligibleF1Hedge !== undefined
-  const pinnedSymbols = hasEligibilityFilter && xenonFilledSymbols.length > 0 ? new Set(xenonFilledSymbols) : undefined
-  const executionEligibility =
-    options?.eligibleCandidate === undefined && pinnedSymbols === undefined
-      ? {}
-      : {
-          ...(options?.eligibleCandidate === undefined ? {} : { eligibleCandidate: options.eligibleCandidate }),
-          ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
+  const pinnedSymbols =
+    (hasEligibilityFilter || observedRankingEnabled) && xenonFilledSymbols.length > 0
+      ? new Set(xenonFilledSymbols)
+      : undefined
+  const baseEligibleCandidate = options?.eligibleCandidate
+  let eligibleCandidate = baseEligibleCandidate
+  let observedQuotes: readonly (XenonObservedQuote | null)[] | undefined
+  if (observedRankingEnabled && cutoffNanos !== null) {
+    const effectiveMaxQuoteAgeMs = manifest.maximumQuoteAgeMs ?? protocol?.maximumQuoteAgeMs
+    if (resolvedClosedRoundTrips.length > 0) {
+      eligibleCandidate = (symbol, side) => {
+        if (baseEligibleCandidate !== undefined && !baseEligibleCandidate(symbol, side)) return false
+        return side === undefined || xenonFilledSymbols.includes(symbol) || admitsReentry(symbol, side)
+      }
+    }
+    const excludedSymbols = new Set((manifest.candidateExclusions ?? []).map((entry) => entry.symbol))
+    observedQuotes = symbols.map(({ symbol }) =>
+      extractObservedQuote(
+        symbol,
+        latestQuotes?.[symbol],
+        cutoffNanos,
+        openNanos,
+        effectiveMaxQuoteAgeMs,
+        excludedSymbols.has(symbol),
+      ),
+    )
+  }
+  const executionEligibility = {
+    ...(eligibleCandidate === undefined ? {} : { eligibleCandidate }),
+    ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
+  }
+  const pinnedSides =
+    observedOpeningActive && pinnedSymbols !== undefined
+      ? new Map(
+          positions.filter((position) => pinnedSymbols.has(position.symbol)).map(({ symbol, side }) => [symbol, side]),
+        )
+      : undefined
+  const observedOpeningInput =
+    observedOpeningActive && observedQuotes !== undefined
+      ? {
+          observedOpeningQuotes: observedQuotes,
+          ...(pinnedSides === undefined ? {} : { pinnedSides }),
         }
+      : {}
   if (phaseTwo) {
+    let observedRankingInput:
+      | {
+          readonly quotes: readonly (XenonObservedQuote | null)[]
+          readonly windowStats: readonly (XenonObservedBarWindowStats | null)[]
+        }
+      | undefined
+    if (observedP2Active && observedQuotes !== undefined) {
+      const windowStats = symbols.map(({ symbol }) => {
+        const symbolBars = bySymbol.get(symbol)
+        return symbolBars === undefined
+          ? null
+          : extractObservedWindowStats(symbolBars, signalLookbackStartMinute, originatingMinute)
+      })
+      observedRankingInput = { quotes: observedQuotes, windowStats }
+    }
     const p2Current = current(originatingMinute)
     const c150 = closes(signalLookbackStartMinute)
     const val150 = valid(signalLookbackStartMinute)
@@ -456,60 +791,47 @@ const evaluateXenonPlan = (
       c150,
       val150,
       rollingEntry,
+      ...(observedRankingInput === undefined ? {} : { observedRanking: observedRankingInput }),
       ...executionEligibility,
     })
-    if (rollingEntry && paperRollingFlags?.xenonRetireRollingEntries === true) {
-      fullOriginatingOrders = fullOriginatingOrders.filter(
-        (order) => !(order.action === 'ENTER' && order.tag.startsWith('P2_MID')),
-      )
-    } else if (
-      rollingEntry &&
-      positions.length === 0 &&
-      xenonFilledSymbols.length === 0 &&
-      fullOriginatingOrders.some((order) => order.action === 'ENTER' && order.tag.startsWith('P2_MID'))
-    ) {
-      if (paperRollingFlags?.xenonStrongRollingGate === true) {
-        let completedP2Baskets: number
-        if (options?.sessionFills !== undefined) {
-          const counted = countPriorRollingP2Baskets({
-            fills: options.sessionFills,
-            ...(portfolio.brokerState.orders === undefined ? {} : { orders: portfolio.brokerState.orders }),
-            session,
-            currentOriginatingMinute: originatingMinute,
-            asOf: manifest.rangeEndAt,
-          })
-          if (Result.isFailure(counted)) {
-            return invalid(counted.failure.message)
-          }
-          completedP2Baskets = counted.success
-        } else if (
-          (portfolio.brokerState.orders ?? []).some((order) => {
-            const filled = parseFillAtoms(order.filledQuantityAtoms)
-            return filled === null || filled > 0n
-          })
-        ) {
-          return invalid(
-            'xenonStrongRollingGate requires verified session fills when reconciled broker orders contain fills',
+    orders = remainingReconciledBasketOrders(fullOriginatingOrders)
+    if (rollingEntry && isV60PaperXenonProtocol(protocol) && minute > originatingMinute) {
+      // Keep the checkpoint and any fills pinned. Only a pending leg needs
+      // to confirm again on this completed bar before requesting an answer.
+      if (observedP2Active) {
+        const observedAtr10Bps = planner.exportSignalMetrics().atr10Bps
+        orders = orders.filter((order) => {
+          if (order.action !== 'ENTER') return true
+          const bars = bySymbol.get(order.symbol)
+          const symbolIndex = symbolIndexByName.get(order.symbol)
+          return (
+            observedP2ContinuationRejection({
+              symbol: order.symbol,
+              side: order.side,
+              startClose: bars?.get(signalLookbackStartMinute)?.close,
+              endClose: bars?.get(minute)?.close,
+              quote: symbolIndex === undefined ? null : observedQuotes?.[symbolIndex],
+              windowStats:
+                bars === undefined ? null : extractObservedWindowStats(bars, signalLookbackStartMinute, minute),
+              atrBps: symbolIndex === undefined ? undefined : observedAtr10Bps[symbolIndex],
+            }) === undefined
           )
-        } else {
-          completedP2Baskets = 0
-        }
-        const { rqBps, rqBenchmarkAtr10Bps } = planner.exportSignalMetrics()
-        const gateDecision = evaluateV59RollingOpportunityGate(
-          {
-            completedP2Baskets,
-            rqBps,
-            benchmarkAtr10Bps: rqBenchmarkAtr10Bps,
-            signalMinute: originatingMinute,
-          },
-          strongRollingV59OpportunityGatePolicy,
-        )
-        if (!gateDecision.admitted) {
-          fullOriginatingOrders = []
-        }
+        })
+      } else {
+        orders = orders.filter((order) => {
+          if (order.action !== 'ENTER') return true
+          const bars = bySymbol.get(order.symbol)
+          return (
+            rollingCloseRejection(
+              order.symbol,
+              order.side,
+              bars?.get(signalLookbackStartMinute)?.close,
+              bars?.get(minute)?.close,
+            ) === undefined
+          )
+        })
       }
     }
-    orders = remainingReconciledBasketOrders(fullOriginatingOrders)
   } else {
     const opening = {
       o0: rows.map((row) => row.get(0)?.open ?? null),
@@ -525,6 +847,7 @@ const evaluateXenonPlan = (
         ? { eligibleF1Hedge: options.eligibleF1Hedge }
         : {}),
       ...(originatingMinute === 1 ? executionEligibility : {}),
+      ...(originatingMinute === 1 ? observedOpeningInput : {}),
     })
     bar0ScArray = planner.exportSessionState().bar0Sc
     if (originatingMinute === 1) {
@@ -569,6 +892,7 @@ const evaluateXenonPlan = (
           positions,
           closes0to29,
           ...executionEligibility,
+          ...observedOpeningInput,
         })
         orders = fullOriginatingOrders
       } else {
@@ -592,6 +916,7 @@ const evaluateXenonPlan = (
               positions: preWindowPositions,
               closes0to29,
               ...executionEligibility,
+              ...observedOpeningInput,
             })
             const reconciled = filledPositions.every((position) =>
               planned.some(
@@ -608,50 +933,30 @@ const evaluateXenonPlan = (
     }
   }
 
-  if (
-    isXenonSessionReentryGateEnabled(options?.featureFlags) &&
-    isXenonSessionReentryGateProtocol(protocol) &&
-    orders.some((order) => order.action === 'ENTER')
-  ) {
-    const cutoffAt = manifest.observedAt ?? manifest.rangeEndAt
-    const resolved = resolveCausalSessionClosedRoundTrips({
-      sessionDate,
-      cutoffAt,
-      cutoffMinute: minute,
-      ...(options?.sessionFills === undefined ? {} : { sessionFills: options.sessionFills }),
-      ...(options?.sessionClosedRoundTrips === undefined
-        ? {}
-        : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
-      ...(options?.sessionClosedRoundTripsError === undefined
-        ? {}
-        : { sessionClosedRoundTripsError: options.sessionClosedRoundTripsError }),
-    })
-    if (Result.isFailure(resolved)) {
-      return invalid(`Session reentry round-trip resolution failed: ${resolved.failure.message}`)
-    }
-    const closedRoundTrips = resolved.success
-    if (closedRoundTrips.length > 0) {
-      const admitsOrder = (order: XenonPlannedOrder): boolean => {
-        if (order.action !== 'ENTER' || xenonFilledSymbols.includes(order.symbol)) return true
-        const symbolTrips = closedRoundTrips.filter((trip) => trip.symbol === order.symbol)
-        if (symbolTrips.length === 0) return true
-        const useEvaluatedAt = symbolTrips.some((trip) => trip.closedAt !== undefined)
-        const useEvaluatedMinute = !useEvaluatedAt && symbolTrips.some((trip) => trip.closedMinute !== undefined)
-        return evaluateSessionReentryGate({
-          symbol: order.symbol,
-          side: order.side,
-          ...(useEvaluatedAt ? { evaluatedAt: cutoffAt } : {}),
-          ...(useEvaluatedMinute ? { evaluatedMinute: minute } : {}),
-          closedRoundTrips,
-          policy: defaultSessionReentryPolicy,
-        }).admitted
-      }
-      fullOriginatingOrders = fullOriginatingOrders.filter(admitsOrder)
-      orders = orders.filter(admitsOrder)
-    }
+  if (!observedP2Active && resolvedClosedRoundTrips.length > 0 && orders.some((order) => order.action === 'ENTER')) {
+    const admitsOrder = (order: XenonPlannedOrder): boolean =>
+      order.action !== 'ENTER' || xenonFilledSymbols.includes(order.symbol) || admitsReentry(order.symbol, order.side)
+    fullOriginatingOrders = fullOriginatingOrders.filter(admitsOrder)
+    orders = orders.filter(admitsOrder)
+  }
+
+  if (isV60PaperXenonProtocol(protocol)) {
+    const clampOrderHold = (list: readonly XenonPlannedOrder[]): readonly XenonPlannedOrder[] =>
+      list.flatMap((order): readonly XenonPlannedOrder[] => {
+        if (order.action !== 'ENTER') return [order]
+        const maxHoldMinutes = effectiveXenonHoldMinutes({
+          tag: order.tag,
+          effectiveMinute: minute,
+          totalMinutes,
+        })
+        return maxHoldMinutes > 0 ? [{ ...order, maxHoldMinutes }] : []
+      })
+    fullOriginatingOrders = clampOrderHold(fullOriginatingOrders)
+    orders = clampOrderHold(orders)
   }
 
   const signalMetrics = planner.exportSignalMetrics()
+  const observedP2 = planner.exportObservedP2()
   const featureContexts: XenonCandidateFeatureContext[] = []
   if (orders.some((order) => order.action === 'ENTER')) {
     const { mac, atr10Bps: atr, dvol10Usd: dvol, volScale, mktEr, rqBps } = signalMetrics
@@ -659,23 +964,42 @@ const evaluateXenonPlan = (
       if (order.action !== 'ENTER') continue
       const symbolIndex = symbolIndexByName.get(order.symbol)
       const meta = symbolIndex === undefined ? undefined : symbols[symbolIndex]
+      const atr10Bps = symbolIndex === undefined ? undefined : atr[symbolIndex]
       const originatingBar = bySymbol.get(order.symbol)?.get(originatingMinute)
-      if (symbolIndex === undefined || meta === undefined || originatingBar === undefined) {
+      if (symbolIndex === undefined || meta === undefined || atr10Bps === undefined || originatingBar === undefined) {
         return invalid(`Missing Xenon originating bar context for ${order.symbol}`)
       }
       const bar0ScRaw = bar0ScArray?.[symbolIndex]
       const bar0Sc = bar0ScRaw !== undefined && Number.isFinite(bar0ScRaw) ? bar0ScRaw : null
+      const isObservedP2Leg = observedP2Active && order.tag.startsWith('P2_MID')
+      let tobUsd = meta.tobUsd
+      let rawSignalValue = rawSignalValueForOrder(order.tag, { mac, bar0Sc, mktEr, rqBps })
+      if (observedRankingEnabled) {
+        const quote = observedQuotes?.[symbolIndex]
+        if (quote === null || quote === undefined) {
+          return invalid(`Missing verified observed quote for ${order.symbol} under observed ranking`)
+        }
+        tobUsd = order.side === 'LONG' ? quote.askNotionalUsd : quote.bidNotionalUsd
+        if (isObservedP2Leg) {
+          const netSignal = observedP2?.netSignalBpsBySymbol.get(order.symbol)
+          if (netSignal === undefined || !Number.isFinite(netSignal)) {
+            return invalid(`Missing observed signal for ${order.symbol} under observed ranking`)
+          }
+          rawSignalValue = netSignal
+        }
+      }
       featureContexts.push({
+        ...(observedRankingEnabled ? { observedRanking: true as const } : {}),
         order,
         mac,
         bar0Sc,
         mktEr,
         rqBps,
-        rawSignalValue: rawSignalValueForOrder(order.tag, { mac, bar0Sc, mktEr, rqBps }),
-        atr10Bps: atr[symbolIndex] ?? 240.0,
+        rawSignalValue,
+        atr10Bps,
         volScale,
         dvol10Usd: dvol[symbolIndex] ?? 0.0,
-        tobUsd: meta.tobUsd,
+        tobUsd,
         stopBps: order.bracketMicros.stopDistanceBps,
         signalLookbackStartMinute,
         signalMinute: minute,
@@ -689,30 +1013,17 @@ const evaluateXenonPlan = (
     orders,
     fullOriginatingOrders,
     featureContexts,
+    ...(observedP2Active ? { observedP2ShortPeers: observedP2?.shortEligibilitySymbols ?? [] } : {}),
     rqBps: signalMetrics.rqBps,
     rqBenchmarkAtr10Bps: signalMetrics.rqBenchmarkAtr10Bps,
   })
 }
 
-export const evaluateXenonPlanWithFullBasket = (
-  observation: XenonObservation,
-  options?: XenonSignalOptions,
-): Result.Result<
-  {
-    readonly orders: readonly XenonPlannedOrder[]
-    readonly fullOriginatingOrders: readonly XenonPlannedOrder[]
-    readonly featureContexts: readonly XenonCandidateFeatureContext[]
-    readonly rqBps: number | null
-    readonly rqBenchmarkAtr10Bps: number | null
-  },
-  JevContractError
-> => evaluateXenonPlan(observation, options)
-
 export const xenonOrders = (
   observation: XenonObservation,
   options?: XenonSignalOptions,
 ): Result.Result<readonly XenonPlannedOrder[], JevContractError> =>
-  evaluateXenonPlan(observation, options).pipe(Result.map(({ orders }) => orders))
+  evaluateXenonPlanWithFullBasket(observation, options).pipe(Result.map(({ orders }) => orders))
 
 export const xenonEntryOrders = (
   observation: XenonObservation,
@@ -726,4 +1037,4 @@ export const xenonEntryOrdersWithFeatures = (
   observation: XenonObservation,
   options?: XenonSignalOptions,
 ): Result.Result<readonly XenonCandidateFeatureContext[], JevContractError> =>
-  evaluateXenonPlan(observation, options).pipe(Result.map(({ featureContexts }) => featureContexts))
+  evaluateXenonPlanWithFullBasket(observation, options).pipe(Result.map(({ featureContexts }) => featureContexts))

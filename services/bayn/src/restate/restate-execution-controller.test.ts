@@ -15,6 +15,7 @@ import {
   decodeExecutionControllerState,
   decodeExecutionControllerTick,
   type ExecutionControllerState,
+  type ExecutionControllerTick,
 } from '../execution/controller'
 import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
 import { firstIntradayObservationAtMs, selectIntradayExecutionSession } from '../cycle/runner/calendar-decisions'
@@ -1293,12 +1294,56 @@ test.each(['POST_MUTATION_RECONCILIATION', 'PROTECTION_EXIT_COMMITTED'] as const
         service: 'BaynBrokerObservations',
         method: 'refresh',
         key: controllerKey,
-        parameter: { sourceRevision },
+        parameter:
+          waitReason === 'PROTECTION_EXIT_COMMITTED' ? { sourceRevision, forceRefresh: true } : { sourceRevision },
         idempotencyKey: 'bayn-post-mutation-refresh-1-4',
       }),
     ])
   },
 )
+
+test('POST_MUTATION_RECONCILIATION binds supersededSnapshotHash while PROTECTION_EXIT_COMMITTED forces refresh', async () => {
+  const lastBrokerSnapshotHash = 'e'.repeat(64)
+  for (const waitReason of ['POST_MUTATION_RECONCILIATION', 'PROTECTION_EXIT_COMMITTED'] as const) {
+    let state: ExecutionControllerState = { ...controllerStateFixture(), lastBrokerSnapshotHash }
+    const deliveries: unknown[] = []
+    const object = controllerFixture(config, {
+      advance: async () => ({
+        completedAt: '2026-08-13T18:00:01.000Z',
+        observation: {
+          result: 'SUCCESS',
+          outcome: 'RECOVERED',
+          recoveryAction: 'WAITING',
+          waitReason,
+          observedAt: '2026-08-13T18:00:01.000Z',
+        },
+        outcome: { _tag: ExecutionControllerOutcome.Waiting, receiptHash: 'd'.repeat(64), nextDelayMs: 1 },
+      }),
+    })
+    const context = mutableControllerContext(
+      () => state,
+      (next) => (state = next),
+      {
+        run: async <A>(_name: string, action: () => Promise<A>) => action(),
+        genericSend: (delivery: unknown) => deliveries.push(delivery),
+        request: () => ({ id: `refresh-${waitReason}`, attemptCompletedSignal: new AbortController().signal }),
+      },
+    )
+    await object.tick(context, { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: 4 })
+    expect(deliveries).toEqual([
+      expect.objectContaining({
+        service: 'BaynBrokerObservations',
+        method: 'refresh',
+        key: controllerKey,
+        parameter:
+          waitReason === 'PROTECTION_EXIT_COMMITTED'
+            ? { sourceRevision, forceRefresh: true }
+            : { sourceRevision, supersededSnapshotHash: lastBrokerSnapshotHash },
+        idempotencyKey: 'bayn-post-mutation-refresh-1-4',
+      }),
+    ])
+  }
+})
 
 test.each([
   { absoluteWake: true, replayed: false, liveAt: '2026-08-13T18:00:05.000Z', delay: 2_000 },
@@ -3005,6 +3050,7 @@ describe('native Restate execution controller', () => {
       const context = {
         key: controllerKey,
         get: async () => state,
+        set: () => undefined,
         genericSend: (delivery: Delivery) => deliveries.push(delivery),
         run: async <A>(_name: string, action: () => Promise<A>) => action(),
         date: { toJSON: async () => '2026-08-13T18:00:00.000Z' },
@@ -4285,5 +4331,880 @@ describe('native Restate execution controller', () => {
     })
     await fire({ ...initial, attempt: lastAttempt, issuedAt, retryWindowHash, recoveryWindow: 1 })
     expect(takeTick().delay).toBe(8_500)
+  })
+
+  test('ProtectionRelease wake preempts a delayed RetryAttempt backoff without idempotency collision or duplicate ticks', async () => {
+    const issuedAt = '2026-08-13T18:00:08.000Z'
+    const { controls, initial, messages, cancelled, send, fire, takeTick } = recoveryFixture(12, issuedAt, 60_000)
+    controls.invocationId = 'inv_initial'
+    await fire(initial)
+    const retry = takeTick()
+    expect(retry.delay).toBe(1_000)
+    expect(retry.parameter.attempt).toBe(1)
+    expect(retry.idempotencyKey).toBe('bayn-execution-controller-7-12-1')
+    expect((controls.state as unknown as { pendingRetry?: unknown }).pendingRetry).toEqual({
+      sequence: 12,
+      invocationId: retry.invocationId,
+      attempt: 1,
+      issuedAt,
+    })
+
+    // A non-ProtectionRelease MarketChanged wake during RetryAttempt (before any ProtectionRelease)
+    // retains its frontier, does not cancel the retry, and schedules zero duplicate ticks.
+    await send(marketChange(1))
+    expect(cancelled).toEqual([])
+    expect(messages).toHaveLength(0)
+    expect(controls.state.marketFrontier?.sequence).toBe(1)
+    expect(controls.state.wakeScheduledSequence).toBeUndefined()
+
+    const proofId = 'a'.repeat(64)
+    const cycleId = 'b'.repeat(64)
+    await send({
+      schemaVersion: 'bayn.execution-wakeup.v1',
+      _tag: 'ProtectionRelease',
+      sourceRevision,
+      eventId: proofId,
+      proofId,
+      cycleId,
+      checkedAt: '2026-08-13T18:00:08.000Z',
+    })
+    expect(cancelled).toEqual([retry.invocationId])
+    expect((controls.state as unknown as { pendingRetry?: unknown }).pendingRetry).toBeUndefined()
+    const immediate = takeTick()
+    expect(immediate.delay).toBe(0)
+    expect(immediate.idempotencyKey).toBe(`bayn-execution-protection-wake-7-12-${proofId}`)
+    expect(immediate.parameter).toEqual({
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: 7,
+      sequence: 12,
+      attempt: 1,
+      issuedAt,
+    })
+    expect(messages).toHaveLength(0)
+
+    // A second wake for the same proof AND a newer proof before execution do not schedule duplicate ticks.
+    await send({
+      schemaVersion: 'bayn.execution-wakeup.v1',
+      _tag: 'ProtectionRelease',
+      sourceRevision,
+      eventId: proofId,
+      proofId,
+      cycleId,
+      checkedAt: '2026-08-13T18:00:08.000Z',
+    })
+    const newerProofId = 'c'.repeat(64)
+    await send({
+      schemaVersion: 'bayn.execution-wakeup.v1',
+      _tag: 'ProtectionRelease',
+      sourceRevision,
+      eventId: newerProofId,
+      proofId: newerProofId,
+      cycleId,
+      checkedAt: '2026-08-13T18:00:09.000Z',
+    })
+    expect(messages).toHaveLength(0)
+    expect(cancelled).toEqual([retry.invocationId])
+    expect(controls.state.lastProtectionRelease?.proofId).toBe(newerProofId)
+
+    // If the preempted immediate tick fails, its next retry advances to attempt 2 with a distinct key.
+    controls.invocationId = immediate.invocationId
+    await fire(immediate.parameter)
+    const secondRetry = takeTick()
+    expect(secondRetry.delay).toBe(2_000)
+    expect(secondRetry.parameter.attempt).toBe(2)
+    expect(secondRetry.parameter.issuedAt).toBe(issuedAt)
+    expect(secondRetry.idempotencyKey).toBe('bayn-execution-controller-7-12-2')
+    expect(secondRetry.idempotencyKey).not.toBe(retry.idempotencyKey)
+
+    // A non-ProtectionRelease MarketChanged wake still does not preempt the subsequent RetryAttempt backoff.
+    cancelled.length = 0
+    await send(marketChange(2))
+    expect(cancelled).toEqual([])
+    expect(messages).toHaveLength(0)
+    expect(controls.state.marketFrontier?.sequence).toBe(2)
+  })
+
+  test('ProtectionRelease ignores absent or stale pendingRetry and preempts RetryAttempt inside a preempted recovery window', async () => {
+    const issuedAt = '2026-08-13T18:00:08.000Z'
+    const { controls, initial, privateState, messages, cancelled, send, fire, takeTick } = recoveryFixture(
+      12,
+      issuedAt,
+      60_000,
+    )
+    // Stale pendingRetry (sequence < nextSequence) is cancelled and stripped; normal wake path runs once.
+    controls.state = Result.getOrThrow(
+      decodeExecutionControllerState({
+        ...controls.state,
+        pendingRetry: {
+          sequence: 11,
+          invocationId: 'inv_stale_retry',
+          attempt: 1,
+          issuedAt,
+        },
+      }),
+    )
+    const proof1 = '1'.repeat(64)
+    const cycleId = '2'.repeat(64)
+    await send({
+      schemaVersion: 'bayn.execution-wakeup.v1',
+      _tag: 'ProtectionRelease',
+      sourceRevision,
+      eventId: proof1,
+      proofId: proof1,
+      cycleId,
+      checkedAt: '2026-08-13T18:00:08.000Z',
+    })
+    expect(cancelled.splice(0)).toEqual(['inv_stale_retry'])
+    expect((controls.state as unknown as { pendingRetry?: unknown }).pendingRetry).toBeUndefined()
+    expect(takeTick().idempotencyKey).toBe('bayn-execution-wake-7-12')
+
+    // Preempted recovery window with an active RetryAttempt: ProtectionRelease preempts it preserving window metadata.
+    const retryWindowHash = sha256('preempted-recovery')
+    privateState.delete('deadlineTick')
+    privateState.set('recoveryWaiting', {
+      sequence: 12,
+      invocationId: 'inv_preempt_root',
+      retryWindowHash,
+      preempted: true,
+      issuedAt,
+      recoveryWindow: 2,
+    })
+    const { wakeScheduledSequence: _wakeSeq, wakeAcceptedAt: _wakeAt, ...withoutWake } = controls.state
+    controls.state = withoutWake
+    controls.invocationId = 'inv_preempt_root'
+    await fire({ ...initial, attempt: 0, issuedAt, retryWindowHash, recoveryWindow: 2 })
+    const recoveryRetry = takeTick()
+    expect(recoveryRetry.parameter).toMatchObject({ attempt: 1, issuedAt, retryWindowHash, recoveryWindow: 2 })
+
+    const proof2 = '3'.repeat(64)
+    await send({
+      schemaVersion: 'bayn.execution-wakeup.v1',
+      _tag: 'ProtectionRelease',
+      sourceRevision,
+      eventId: proof2,
+      proofId: proof2,
+      cycleId,
+      checkedAt: '2026-08-13T18:00:09.000Z',
+    })
+    expect(cancelled.splice(0)).toEqual([recoveryRetry.invocationId])
+    const preemptedImmediate = takeTick()
+    expect(preemptedImmediate.delay).toBe(0)
+    expect(preemptedImmediate.idempotencyKey).toBe(`bayn-execution-protection-wake-7-12-${proof2}`)
+    expect(preemptedImmediate.parameter).toEqual({
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: 7,
+      sequence: 12,
+      attempt: 1,
+      issuedAt,
+      retryWindowHash,
+      recoveryWindow: 2,
+    })
+    expect(messages).toHaveLength(0)
+
+    // Non-recovery tick succeeding while a recovery-window pendingRetry is armed cancels it and clears recoveryWaiting.
+    controls.invocationId = preemptedImmediate.invocationId
+    await fire(preemptedImmediate.parameter)
+    const recoveryRetry2 = takeTick()
+    expect(recoveryRetry2.parameter.attempt).toBe(2)
+    controls.outcome = ExecutionControllerOutcome.Completed
+    controls.invocationId = 'inv_unrelated_success'
+    await fire(initial)
+    expect(cancelled.splice(0)).toEqual([recoveryRetry2.invocationId, 'inv_preempt_root'])
+    expect((controls.state as unknown as { pendingRetry?: unknown }).pendingRetry).toBeUndefined()
+    expect(privateState.has('recoveryWaiting')).toBe(false)
+  })
+
+  test('tick journal stays at exact 8 entries on first failure retry and idle completion with zero retryTick keys', async () => {
+    const controller = makeBaynExecutionController(
+      config,
+      {
+        advance: async (command) => {
+          if (command.sequence === 0 && !retried) {
+            retried = true
+            throw new Error('Injected first advance failure')
+          }
+          return {
+            completedAt: command.issuedAt,
+            observation: { result: 'SUCCESS', observedAt: command.issuedAt, outcome: 'WINDOW_CLOSED' },
+            outcome: { _tag: ExecutionControllerOutcome.Waiting, receiptHash: 'd'.repeat(64), nextDelayMs: 500 },
+          }
+        },
+        prepareActivation: () => Promise.resolve(),
+        projectState: () => Promise.resolve(),
+        log: () => Promise.resolve(),
+      },
+      undefined,
+      { currentTimeMillisUnsafe: () => Date.parse('2026-08-13T18:00:00.000Z') },
+    )
+    const { tick } = (controller as unknown as { object: ReturnType<typeof handlers> }).object
+    let retried = false
+    let state: ExecutionControllerState | null = controllerStateFixture({
+      epoch: 1,
+      initialSequence: 0,
+      nextSequence: 0,
+    })
+    delete (state as { nextDueAt?: string }).nextDueAt
+    const privateKeys = new Map<string, unknown>()
+    const records: Array<{ invocationId: string; entries: string[]; wroteState: boolean; retryTickOps: string[] }> = []
+    let sendCount = 0
+    const queued: Array<{ invocationId: string; parameter: unknown }> = []
+    const runTick = async (invocationId: string, parameter: unknown) => {
+      const entries: string[] = ['Command: Input']
+      const retryTickOps: string[] = []
+      let wroteState = false
+      const ctx = {
+        key: controllerKey,
+        get: async (key: string) => {
+          entries.push(`Command: GetEagerState(${key})`)
+          if (key === 'retryTick') retryTickOps.push('get')
+          return key === 'controller' ? state : (privateKeys.get(key) ?? null)
+        },
+        set: (key: string, value: unknown) => {
+          entries.push(`Command: SetState(${key})`)
+          wroteState = true
+          if (key === 'retryTick') retryTickOps.push('set')
+          if (key === 'controller') state = Result.getOrThrow(decodeExecutionControllerState(value))
+          else privateKeys.set(key, value)
+        },
+        clear: (key: string) => {
+          entries.push(`Command: ClearState(${key})`)
+          if (key === 'retryTick') retryTickOps.push('clear')
+          privateKeys.delete(key)
+        },
+        run: async <A>(_name: string, action: () => Promise<A>) => {
+          entries.push('Command: Run')
+          try {
+            const value = await action()
+            entries.push('Notification: Run')
+            return value
+          } catch (error) {
+            entries.push('Notification: Run')
+            throw error
+          }
+        },
+        invocation: (id: string) => ({
+          cancel: () => entries.push(`Command: CancelInvocation(${id})`),
+        }),
+        request: () => invocationRequest(invocationId),
+        genericSend: (delivery: Delivery) => {
+          entries.push('Command: OneWayCall')
+          const id = `inv_send_${++sendCount}`
+          queued.push({ invocationId: id, parameter: delivery.parameter })
+          return {
+            invocationId: new Promise((resolve) => {
+              entries.push('Notification: CallInvocationId')
+              resolve(InvocationIdParser.fromString(id))
+            }),
+          }
+        },
+      } as unknown as TestContext
+      await tick(ctx, parameter)
+      entries.push('Command: Output')
+      records.push({ invocationId, entries, wroteState, retryTickOps })
+    }
+
+    await runTick('inv_tick_0', { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: 0 })
+    expect(queued).toHaveLength(1)
+    await runTick(queued[0]!.invocationId, queued[0]!.parameter)
+    await runTick('inv_tick_idle', { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: 1 })
+
+    const setStateTicks = records.filter((record) => record.wroteState)
+    expect(setStateTicks).toHaveLength(3)
+    for (const record of setStateTicks) {
+      expect(record.retryTickOps).toEqual([])
+      expect(record.entries).toHaveLength(8)
+    }
+  })
+
+  test('activate, rotate, and deactivate cancel any armed pendingRetry invocation', async () => {
+    const issuedAt = '2026-08-13T18:00:00.000Z'
+    const baseState = (): ExecutionControllerState =>
+      Result.getOrThrow(
+        decodeExecutionControllerState({
+          ...controllerStateFixture({ epoch: 7, initialSequence: 4, nextSequence: 12 }),
+          pendingRetry: {
+            sequence: 12,
+            invocationId: 'inv_pending_retry',
+            attempt: 1,
+            issuedAt,
+          },
+        }),
+      )
+
+    for (const action of ['deactivate', 'rotate', 'activate'] as const) {
+      let state: ExecutionControllerState | null = baseState()
+      const cancelled: string[] = []
+      const object = controllerFixture(
+        {
+          ...config,
+          planHash: action === 'rotate' ? '8'.repeat(64) : config.planHash,
+          sourceRevision: action === 'rotate' ? '9'.repeat(40) : config.sourceRevision,
+        },
+        {
+          advance: () => Promise.reject(new Error('unexpected advance')),
+          projectState: () => Promise.resolve(),
+        },
+      )
+      const ctx = mutableControllerContext(
+        () => state,
+        (next) => {
+          state = next
+        },
+        {
+          run: async <A>(_name: string, fn: () => Promise<A>) => fn(),
+          genericSend: () => undefined,
+          invocation: (id: string) => ({ cancel: () => cancelled.push(String(id)) }),
+          request: () => invocationRequest(`inv_${action}`),
+        },
+      )
+      if (action === 'deactivate') {
+        await object.deactivate(ctx, {
+          schemaVersion: 'bayn.execution-controller-deactivation.v1',
+          controllerKey,
+          epoch: 7,
+          planHash: config.planHash,
+          sourceRevision: config.sourceRevision,
+        })
+      } else if (action === 'rotate') {
+        await object.rotate(ctx, {
+          schemaVersion: 'bayn.execution-controller-rotation.v1',
+          deployment: {
+            schemaVersion: 'bayn.execution-deployment-activation.v2',
+            controllerKey,
+            planHash: '8'.repeat(64),
+            sourceRevision: '9'.repeat(40),
+          },
+          predecessor: {
+            schemaVersion: 'bayn.execution-controller-deactivation.v1',
+            controllerKey,
+            epoch: 7,
+            planHash: config.planHash,
+            sourceRevision: config.sourceRevision,
+          },
+        })
+      } else {
+        state = { ...state, active: false, epoch: 8 }
+        await object.activate(ctx, {
+          schemaVersion: 'bayn.execution-controller-activation.v1',
+          controllerKey,
+          epoch: 8,
+          firstSequence: 12,
+          planHash: config.planHash,
+          sourceRevision: config.sourceRevision,
+        })
+      }
+      expect(cancelled).toContain('inv_pending_retry')
+      expect((state as unknown as { pendingRetry?: unknown }).pendingRetry).toBeUndefined()
+    }
+  })
+
+  const sameKeyRecoveryFixture = (sequence: number, at: string, dueIn: number) => {
+    const start = Date.parse(at)
+    const deadline = start + dueIn
+    const controls = {
+      now: start,
+      advanceDuration: 0,
+      advances: 0,
+      outcome: undefined as ExecutionControllerOutcome | undefined,
+      invocationId: 'inv_deadline',
+      state: controllerStateFixture({
+        epoch: 7,
+        initialSequence: sequence,
+        nextSequence: sequence,
+        nextDueAt: new Date(deadline).toISOString(),
+        lastBrokerSnapshotHash: '0'.repeat(64),
+      }),
+    }
+    const privateState = new Map<string, unknown>([['deadlineTick', 'inv_deadline']])
+    const invocationsByKey = new Map<string, string>()
+    const cancelledIds = new Set<string>()
+    const cancelled: string[] = []
+    const liveQueue: Array<Delivery & { parameter: ExecutionControllerTick; invocationId: string }> = []
+    const sent: Array<Delivery & { invocationId: string; deduplicated: boolean }> = []
+    const failures = new Map<string, TerminalError>()
+    const ctx = {
+      key: controllerKey,
+      get: async (key: string) => (key === 'controller' ? controls.state : (privateState.get(key) ?? null)),
+      set: (key: string, value: unknown) => {
+        if (key === 'controller') controls.state = Result.getOrThrow(decodeExecutionControllerState(value))
+        else privateState.set(key, value)
+      },
+      clear: (key: string) => privateState.delete(key),
+      run: async <A>(_name: string, action: () => Promise<A>) => {
+        const previous = failures.get(controls.invocationId)
+        if (previous) throw previous
+        try {
+          return await action()
+        } catch (error) {
+          if (error instanceof TerminalError) failures.set(controls.invocationId, error)
+          throw error
+        }
+      },
+      date: { now: async () => controls.now, toJSON: async () => new Date(controls.now).toISOString() },
+      request: () => invocationRequest(controls.invocationId),
+      invocation: (id: string) => ({
+        cancel: () => {
+          const text = String(id)
+          cancelled.push(text)
+          cancelledIds.add(text)
+          for (let index = liveQueue.length - 1; index >= 0; index -= 1) {
+            if (liveQueue[index]!.invocationId === text) liveQueue.splice(index, 1)
+          }
+        },
+      }),
+      genericSend: (message: Delivery) => {
+        const key = message.idempotencyKey
+        if (key === undefined) throw new Error('Expected a keyed tick')
+        const existing = invocationsByKey.get(key)
+        if (existing !== undefined) {
+          sent.push({ ...message, invocationId: existing, deduplicated: true })
+          return { invocationId: Promise.resolve(InvocationIdParser.fromString(existing)) }
+        }
+        const id = 'inv_send_' + (invocationsByKey.size + 1)
+        invocationsByKey.set(key, id)
+        const parameter = Result.getOrThrow(decodeExecutionControllerTick(message.parameter))
+        liveQueue.push({ ...message, parameter, invocationId: id })
+        sent.push({ ...message, invocationId: id, deduplicated: false })
+        return { invocationId: Promise.resolve(InvocationIdParser.fromString(id)) }
+      },
+    } as unknown as TestContext
+    const controller = makeBaynExecutionController(
+      config,
+      {
+        advance: async () => {
+          controls.advances++
+          controls.now += controls.advanceDuration
+          if (controls.outcome === undefined) throw new Error('transient outage')
+          const completedAt = new Date(controls.now).toISOString()
+          return {
+            completedAt,
+            observation: {
+              result: 'SUCCESS',
+              observedAt: completedAt,
+              outcome: 'RECOVERED',
+              recoveryAction: 'WAITING',
+              waitReason: 'JEV_POSITION_HELD',
+            },
+            outcome: {
+              _tag: controls.outcome,
+              receiptHash: 'e'.repeat(64),
+              nextDelayMs: 60_000,
+              ...(controls.outcome === ExecutionControllerOutcome.Waiting
+                ? { nextWakeAt: new Date(controls.now + 30_000).toISOString() }
+                : {}),
+            },
+          }
+        },
+      },
+      undefined,
+      { currentTimeMillisUnsafe: () => controls.now },
+    )
+    const { tick, wake } = (controller as unknown as { object: ReturnType<typeof handlers> }).object
+    const fire = (parameter: unknown) => tick(ctx, parameter)
+    const send = (event: unknown) => wake(ctx, event)
+    const drainLiveTick = () => {
+      const next = liveQueue.shift()
+      if (next === undefined) throw new Error('Expected a live queued tick')
+      return next
+    }
+    const initial: ExecutionControllerTick = {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: 7,
+      sequence,
+    }
+    return {
+      controls,
+      privateState,
+      cancelled,
+      cancelledIds,
+      liveQueue,
+      sent,
+      initial,
+      fire,
+      send,
+      drainLiveTick,
+    }
+  }
+
+  test('duplicate deadline attempt-0 failure preserves live retry under same-key Restate deduplication and allows ProtectionRelease takeover', async () => {
+    const issuedAt = '2026-08-13T18:00:08.000Z'
+
+    // Sub-path A: without ProtectionRelease, the preserved attempt-1 retry remains live and completes sequence 12.
+    {
+      const { controls, privateState, cancelled, liveQueue, sent, initial, fire, drainLiveTick } =
+        sameKeyRecoveryFixture(12, issuedAt, 60_000)
+      controls.invocationId = 'inv_early_wake'
+      await fire(initial)
+      expect(liveQueue).toHaveLength(1)
+      const retry1 = liveQueue[0]!
+      expect(retry1.idempotencyKey).toBe('bayn-execution-controller-7-12-1')
+      expect(retry1.parameter).toMatchObject({ attempt: 1, issuedAt })
+      expect(controls.state.pendingRetry).toEqual({
+        sequence: 12,
+        invocationId: retry1.invocationId,
+        attempt: 1,
+        issuedAt,
+      })
+
+      const sendsBeforeDuplicate = sent.length
+      controls.invocationId = 'inv_deadline'
+      await fire(initial)
+      expect(cancelled).toEqual([])
+      expect(sent).toHaveLength(sendsBeforeDuplicate)
+      expect(liveQueue).toHaveLength(1)
+      expect(liveQueue[0]!.invocationId).toBe(retry1.invocationId)
+      expect(controls.state.pendingRetry).toEqual({
+        sequence: 12,
+        invocationId: retry1.invocationId,
+        attempt: 1,
+        issuedAt,
+      })
+
+      const liveRetry = drainLiveTick()
+      controls.outcome = ExecutionControllerOutcome.Completed
+      controls.invocationId = liveRetry.invocationId
+      await fire(liveRetry.parameter)
+      expect(controls.state.nextSequence).toBe(13)
+      expect(controls.state.pendingRetry).toBeUndefined()
+      expect(privateState.has('deadlineTick')).toBe(false)
+    }
+
+    // Sub-path B: ProtectionRelease takes over sequence 12, late attempt-0 preserves attempt 2, and sequence 13 is isolated.
+    {
+      const { controls, cancelled, cancelledIds, liveQueue, sent, initial, fire, send, drainLiveTick } =
+        sameKeyRecoveryFixture(12, issuedAt, 60_000)
+      controls.invocationId = 'inv_early_wake'
+      await fire(initial)
+      const retry1 = liveQueue[0]!
+
+      controls.invocationId = 'inv_deadline'
+      await fire(initial)
+      expect(cancelled).toEqual([])
+      expect(liveQueue).toHaveLength(1)
+      expect(liveQueue[0]!.invocationId).toBe(retry1.invocationId)
+
+      const proofId = 'a'.repeat(64)
+      const cycleId = 'b'.repeat(64)
+      await send({
+        schemaVersion: 'bayn.execution-wakeup.v1',
+        _tag: 'ProtectionRelease',
+        sourceRevision,
+        eventId: proofId,
+        proofId,
+        cycleId,
+        checkedAt: '2026-08-13T18:00:08.000Z',
+      })
+      expect(cancelled).toEqual([retry1.invocationId])
+      expect(cancelledIds.has(retry1.invocationId)).toBe(true)
+      expect(controls.state.pendingRetry).toBeUndefined()
+      const immediate = drainLiveTick()
+      expect(immediate.delay).toBe(0)
+      expect(immediate.idempotencyKey).toBe(`bayn-execution-protection-wake-7-12-${proofId}`)
+      expect(immediate.parameter).toEqual({
+        schemaVersion: 'bayn.execution-controller-tick.v1',
+        epoch: 7,
+        sequence: 12,
+        attempt: 1,
+        issuedAt,
+      })
+
+      // Immediate attempt-1 fails -> enqueues live attempt-2 with distinct key.
+      controls.invocationId = immediate.invocationId
+      await fire(immediate.parameter)
+      const retry2 = liveQueue[0]!
+      expect(retry2.idempotencyKey).toBe('bayn-execution-controller-7-12-2')
+      expect(retry2.invocationId).not.toBe(retry1.invocationId)
+      expect(controls.state.pendingRetry).toEqual({
+        sequence: 12,
+        invocationId: retry2.invocationId,
+        attempt: 2,
+        issuedAt,
+      })
+
+      // Another late attempt-0 failure preserves live attempt-2 instead of cancelling it to re-send cancelled -1.
+      const sendsBeforeLateAttempt0 = sent.length
+      controls.invocationId = 'inv_deadline_late'
+      await fire(initial)
+      expect(cancelledIds.has(retry2.invocationId)).toBe(false)
+      expect(sent).toHaveLength(sendsBeforeLateAttempt0)
+      expect(liveQueue).toHaveLength(1)
+      expect(liveQueue[0]!.invocationId).toBe(retry2.invocationId)
+      expect(controls.state.pendingRetry?.attempt).toBe(2)
+
+      // Completing sequence 12 clears pendingRetry so sequence 13 ProtectionRelease uses a normal sequence-13 wake.
+      const liveRetry2 = drainLiveTick()
+      controls.outcome = ExecutionControllerOutcome.Completed
+      controls.invocationId = liveRetry2.invocationId
+      await fire(liveRetry2.parameter)
+      expect(controls.state.nextSequence).toBe(13)
+      expect(controls.state.pendingRetry).toBeUndefined()
+
+      const seq13ProofId = 'c'.repeat(64)
+      await send({
+        schemaVersion: 'bayn.execution-wakeup.v1',
+        _tag: 'ProtectionRelease',
+        sourceRevision,
+        eventId: seq13ProofId,
+        proofId: seq13ProofId,
+        cycleId,
+        checkedAt: '2026-08-13T18:00:10.000Z',
+      })
+      const seq13Wake = drainLiveTick()
+      expect(seq13Wake.idempotencyKey).toBe('bayn-execution-wake-7-13')
+      expect(seq13Wake.parameter).toEqual({
+        schemaVersion: 'bayn.execution-controller-tick.v1',
+        epoch: 7,
+        sequence: 13,
+      })
+    }
+  })
+
+  test('recovery retries, source catch-up probes, and RETIRE_ALL preserve same-key retry ownership', async () => {
+    const issuedAt = '2026-08-13T18:00:08.000Z'
+    const h1 = sha256('recovery-window-1')
+    const h2 = sha256('recovery-window-2')
+
+    // Preempted recovery window with pendingRetry at attempt 1.
+    {
+      const { controls, privateState, cancelled, cancelledIds, liveQueue, sent, initial, fire, send, drainLiveTick } =
+        sameKeyRecoveryFixture(12, issuedAt, 60_000)
+      privateState.delete('deadlineTick')
+      privateState.set('recoveryWaiting', {
+        sequence: 12,
+        invocationId: 'inv_preempt_1',
+        retryWindowHash: h1,
+        preempted: true,
+        issuedAt,
+        recoveryWindow: 1,
+      })
+      controls.invocationId = 'inv_preempt_1'
+      await fire({ ...initial, attempt: 0, issuedAt, retryWindowHash: h1, recoveryWindow: 1 })
+      const recoveryRetry1 = liveQueue[0]!
+      expect(recoveryRetry1.idempotencyKey).toBe(`bayn-execution-controller-7-12-recovery-${h1}-1`)
+      expect(controls.state.pendingRetry).toEqual({
+        sequence: 12,
+        invocationId: recoveryRetry1.invocationId,
+        attempt: 1,
+        issuedAt,
+        retryWindowHash: h1,
+        recoveryWindow: 1,
+      })
+
+      // Duplicate recovery attempt-0 with same H1 preserves live recovery retry.
+      const sendsBeforeDupRecovery = sent.length
+      controls.invocationId = 'inv_preempt_1_dup'
+      await fire({ ...initial, attempt: 0, issuedAt, retryWindowHash: h1, recoveryWindow: 1 })
+      expect(cancelled).toEqual([])
+      expect(sent).toHaveLength(sendsBeforeDupRecovery)
+      expect(liveQueue).toHaveLength(1)
+      expect(liveQueue[0]!.invocationId).toBe(recoveryRetry1.invocationId)
+
+      // Stale non-recovery attempt-0 (retryWindowHash: undefined) preserves live recovery retry.
+      controls.invocationId = 'inv_stale_normal'
+      await fire(initial)
+      expect(cancelled).toEqual([])
+      expect(sent).toHaveLength(sendsBeforeDupRecovery)
+      expect(liveQueue).toHaveLength(1)
+      expect(liveQueue[0]!.invocationId).toBe(recoveryRetry1.invocationId)
+      expect(controls.state.pendingRetry?.retryWindowHash).toBe(h1)
+
+      // ProtectionRelease inside preempted recovery window takes over the preserved recovery retry immediately.
+      const proofId = 'd'.repeat(64)
+      const cycleId = 'e'.repeat(64)
+      await send({
+        schemaVersion: 'bayn.execution-wakeup.v1',
+        _tag: 'ProtectionRelease',
+        sourceRevision,
+        eventId: proofId,
+        proofId,
+        cycleId,
+        checkedAt: '2026-08-13T18:00:09.000Z',
+      })
+      expect(cancelledIds.has(recoveryRetry1.invocationId)).toBe(true)
+      const immediate = drainLiveTick()
+      expect(immediate.delay).toBe(0)
+      expect(immediate.idempotencyKey).toBe(`bayn-execution-protection-wake-7-12-${proofId}`)
+      expect(immediate.parameter).toEqual({
+        schemaVersion: 'bayn.execution-controller-tick.v1',
+        epoch: 7,
+        sequence: 12,
+        attempt: 1,
+        issuedAt,
+        retryWindowHash: h1,
+        recoveryWindow: 1,
+      })
+    }
+
+    // Authoritative recovery tick H2 supersedes stale non-recovery pendingRetry because its key is distinct.
+    {
+      const { controls, privateState, cancelledIds, liveQueue, initial, fire } = sameKeyRecoveryFixture(
+        12,
+        issuedAt,
+        60_000,
+      )
+      controls.invocationId = 'inv_normal_0'
+      await fire(initial)
+      const normalRetry1 = liveQueue[0]!
+      expect(normalRetry1.idempotencyKey).toBe('bayn-execution-controller-7-12-1')
+
+      privateState.delete('deadlineTick')
+      privateState.set('recoveryWaiting', {
+        sequence: 12,
+        invocationId: 'inv_preempt_h2',
+        retryWindowHash: h2,
+        preempted: true,
+        issuedAt,
+        recoveryWindow: 2,
+      })
+      controls.invocationId = 'inv_preempt_h2'
+      await fire({ ...initial, attempt: 0, issuedAt, retryWindowHash: h2, recoveryWindow: 2 })
+      expect(cancelledIds.has(normalRetry1.invocationId)).toBe(true)
+      expect(liveQueue).toHaveLength(1)
+      expect(liveQueue[0]!.idempotencyKey).toBe(`bayn-execution-controller-7-12-recovery-${h2}-1`)
+      expect(controls.state.pendingRetry).toEqual({
+        sequence: 12,
+        invocationId: liveQueue[0]!.invocationId,
+        attempt: 1,
+        issuedAt,
+        retryWindowHash: h2,
+        recoveryWindow: 2,
+      })
+    }
+
+    // Source catch-up probe retries and exhaustion leave normal pendingRetry and recoveryWaiting intact.
+    {
+      const { controls, privateState, cancelled, liveQueue, initial, fire } = sameKeyRecoveryFixture(
+        12,
+        issuedAt,
+        60_000,
+      )
+      controls.invocationId = 'inv_normal_0'
+      await fire(initial)
+      const normalRetry1 = liveQueue[0]!
+      const waiting = {
+        sequence: 12,
+        invocationId: 'inv_recovery_wait',
+        retryWindowHash: h1,
+        preempted: false,
+        issuedAt,
+        recoveryWindow: 1,
+      }
+      privateState.set('recoveryWaiting', waiting)
+
+      controls.invocationId = 'inv_source_probe'
+      await fire({ ...initial, attempt: 0, sourceCatchUpRevision: sourceRevision })
+      expect(cancelled).toEqual([])
+      expect(liveQueue).toHaveLength(2)
+      expect(liveQueue[1]!.idempotencyKey).toBe(`bayn-execution-controller-7-12-source-${sourceRevision}-1`)
+      expect(controls.state.pendingRetry?.invocationId).toBe(normalRetry1.invocationId)
+      expect(privateState.get('recoveryWaiting')).toEqual(waiting)
+
+      controls.invocationId = 'inv_source_probe_last'
+      await fire({ ...initial, attempt: lastAttempt, sourceCatchUpRevision: sourceRevision })
+      expect(cancelled).toEqual([])
+      expect(controls.state.pendingRetry?.invocationId).toBe(normalRetry1.invocationId)
+      expect(privateState.get('recoveryWaiting')).toEqual(waiting)
+    }
+
+    // RETIRE_ALL on activate, rotate, and deactivate retires deadlineTick, recoveryTick, recoveryWaiting, and pendingRetry together.
+    const baseState = (): ExecutionControllerState =>
+      Result.getOrThrow(
+        decodeExecutionControllerState({
+          ...controllerStateFixture({ epoch: 7, initialSequence: 4, nextSequence: 12 }),
+          pendingRetry: {
+            sequence: 12,
+            invocationId: 'inv_pending_retry',
+            attempt: 1,
+            issuedAt,
+          },
+        }),
+      )
+    for (const action of ['deactivate', 'rotate', 'activate'] as const) {
+      let state: ExecutionControllerState | null = baseState()
+      const privateKeys = new Map<string, unknown>([
+        ['deadlineTick', 'inv_deadlineArmed'],
+        ['recoveryTick', sha256('recovery-probe')],
+        [
+          'recoveryWaiting',
+          {
+            sequence: 12,
+            invocationId: 'inv_recovery_waiting',
+            retryWindowHash: h1,
+            preempted: false,
+            recoveryWindow: 1,
+          },
+        ],
+      ])
+      const cancelled: string[] = []
+      const { object } = makeBaynExecutionController(
+        {
+          ...config,
+          planHash: action === 'rotate' ? '8'.repeat(64) : config.planHash,
+          sourceRevision: action === 'rotate' ? '9'.repeat(40) : config.sourceRevision,
+        },
+        {
+          prepareActivation: () => Promise.resolve(),
+          advance: () => Promise.reject(new Error('unexpected advance')),
+          projectState: () => Promise.resolve(),
+          log: () => Promise.resolve(),
+        },
+      ) as unknown as { object: ReturnType<typeof handlers> }
+      const ctx = {
+        key: controllerKey,
+        get: async (key: string) => (key === 'controller' ? state : (privateKeys.get(key) ?? null)),
+        set: (key: string, value: unknown) => {
+          if (key === 'controller') state = Result.getOrThrow(decodeExecutionControllerState(value))
+          else privateKeys.set(key, value)
+        },
+        clear: (key: string) => privateKeys.delete(key),
+        run: async <A>(_name: string, fn: () => Promise<A>) => fn(),
+        genericSend: () => undefined,
+        invocation: (id: string) => ({ cancel: () => cancelled.push(String(id)) }),
+        request: () => invocationRequest(`inv_${action}`),
+      } as unknown as TestContext
+      if (action === 'deactivate') {
+        await object.deactivate(ctx, {
+          schemaVersion: 'bayn.execution-controller-deactivation.v1',
+          controllerKey,
+          epoch: 7,
+          planHash: config.planHash,
+          sourceRevision: config.sourceRevision,
+        })
+      } else if (action === 'rotate') {
+        await object.rotate(ctx, {
+          schemaVersion: 'bayn.execution-controller-rotation.v1',
+          deployment: {
+            schemaVersion: 'bayn.execution-deployment-activation.v2',
+            controllerKey,
+            planHash: '8'.repeat(64),
+            sourceRevision: '9'.repeat(40),
+          },
+          predecessor: {
+            schemaVersion: 'bayn.execution-controller-deactivation.v1',
+            controllerKey,
+            epoch: 7,
+            planHash: config.planHash,
+            sourceRevision: config.sourceRevision,
+          },
+        })
+      } else {
+        state = { ...state, active: false, epoch: 8 }
+        await object.activate(ctx, {
+          schemaVersion: 'bayn.execution-controller-activation.v1',
+          controllerKey,
+          epoch: 8,
+          firstSequence: 12,
+          planHash: config.planHash,
+          sourceRevision: config.sourceRevision,
+        })
+      }
+      expect(cancelled).toContain('inv_deadlineArmed')
+      expect(cancelled).toContain('inv_recovery_waiting')
+      expect(cancelled).toContain('inv_pending_retry')
+      expect(privateKeys.has('deadlineTick')).toBe(false)
+      expect(privateKeys.has('recoveryTick')).toBe(false)
+      expect(privateKeys.has('recoveryWaiting')).toBe(false)
+      expect((state as unknown as { pendingRetry?: unknown }).pendingRetry).toBeUndefined()
+    }
   })
 })

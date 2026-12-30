@@ -18,6 +18,7 @@ import { clientOrderIdForIntentId } from '../execution/intents/domain'
 import { WriterFenceLive } from '../execution/writer-fence'
 import { IntentStoreLive } from '../execution/intents/postgres'
 import { MutationStoreLive } from '../execution/mutations/program'
+import { makeExecutionRiskPolicy } from '../execution/risk-policy'
 import { reconciledStateHash } from '../reconciliation/broker-model'
 import { ExecutionCycleClosureStoreLive } from './execution-cycle-closure-postgres'
 import { nativeJevFixture as fixtureForAccount } from '../jev/native.test-support'
@@ -443,8 +444,11 @@ export const describeNativeJevPostgres = (
               if (paper) {
                 const generation = nativeInput.authorityGenerationHash
                 const at = fixture.observation.payload.observedAt
-                const strategy = strategyFor(historical?.protocol ?? fixture.protocol)
+                const protocol = historical?.protocol ?? fixture.protocol
+                const strategy = strategyFor(protocol)
                 const protocolHash = Result.getOrThrow(makeStrategyProtocolHashResult(strategy))
+                const riskPolicy = Result.getOrThrow(makeExecutionRiskPolicy(replayAccountId, protocol.universe))
+                const riskPolicyHash = Result.getOrThrow(canonicalHashV1Result(riskPolicy))
                 yield* sql`INSERT INTO authority_generations (
                   generation_hash, schema_version, activation_schema_version, previous_generation_hash,
                   maximum, authority_version, activation_source_revision, activation_image_repository,
@@ -458,7 +462,7 @@ export const describeNativeJevPostgres = (
                   ${previous}, 'PAPER', 2, ${'3'.repeat(40)}, 'registry.example.test/lab/bayn',
                   ${'sha256:' + '4'.repeat(64)}, 'jev', ${strategy.behaviorHash}, ${strategy.parameterHash},
                   ${strategy.parameterSchemaVersion}, ${protocolHash}, ${replayAccountId},
-                  'bayn.broker-identity.v2', ${'8'.repeat(64)}, 'alpaca', 'sandbox', ${'9'.repeat(64)},
+                  'bayn.broker-identity.v2', ${'8'.repeat(64)}, 'alpaca', 'sandbox', ${riskPolicyHash},
                   ${'9'.repeat(64)}, ${r.reconciliationId}, ${r.contentHash}, ${'a'.repeat(64)}, ${at}
                 )`
                 yield* sql`INSERT INTO authority_state(schema_version,generation_hash,maximum,effective,kill_state,reason,version,updated_at)

@@ -45,7 +45,12 @@ const BudgetDeadlineSchema = Schema.Int.check(
 )
 export const brokerObservationJsonSerde = restate.serde.json.schema<unknown>({})
 const BindingSchema = Schema.Struct({ sourceRevision: GitSourceRevisionSchema })
-const RefreshSchema = Schema.Struct({ ...BindingSchema.fields, cycleId: Schema.optionalKey(Sha256Schema) })
+const RefreshSchema = Schema.Struct({
+  ...BindingSchema.fields,
+  cycleId: Schema.optionalKey(Sha256Schema),
+  supersededSnapshotHash: Schema.optionalKey(Sha256Schema),
+  forceRefresh: Schema.optionalKey(Schema.Boolean),
+})
 const TickSchema = Schema.Struct({
   sourceRevision: GitSourceRevisionSchema,
   epoch: Schema.Int.check(Schema.isGreaterThan(0)),
@@ -243,6 +248,7 @@ export interface BrokerObservationRuntime {
     eventId: string,
     activityEvidence: string,
   ) => Promise<boolean>
+  readonly isMutationRefreshCovered?: (signal: AbortSignal, snapshotHash: string) => Promise<boolean>
   readonly isActivityHeartbeatCovered: (
     signal: AbortSignal,
     snapshotHash: string,
@@ -689,11 +695,30 @@ export const makeBaynBrokerObservations = (
           if (binding.sourceRevision !== config.sourceRevision) return
           const current = await read(ctx)
           if (current === null || current.sourceRevision !== config.sourceRevision) return
+          const request = ctx.request()
+          const checkMutationRefreshCovered = runtime.isMutationRefreshCovered
+          if (
+            binding.forceRefresh !== true &&
+            current.pendingNotificationId === undefined &&
+            current.lastSnapshotHash !== undefined &&
+            binding.supersededSnapshotHash !== current.lastSnapshotHash &&
+            checkMutationRefreshCovered !== undefined
+          ) {
+            const snapshotHash = current.lastSnapshotHash
+            const covered = await ctx.run(
+              'verify broker observation covers mutation refresh',
+              () => checkMutationRefreshCovered(request.attemptCompletedSignal, snapshotHash),
+              persistenceRunOptions,
+            )
+            if (covered) {
+              ctx.clear(pendingProtectionKey)
+              return
+            }
+          }
           const ownerAfter = getNextSnapshot(brokerObservationOwnerMachine, reconstituteOwnerSnapshot(current), {
             type: 'MUTATION_REFRESH',
           })
           const receivedAt = await ctx.date.now()
-          const request = ctx.request()
           await ctx.run(
             'invalidate broker observation after execution mutation',
             () => runtime.invalidate(request.attemptCompletedSignal),

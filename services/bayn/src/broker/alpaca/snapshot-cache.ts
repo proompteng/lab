@@ -13,6 +13,7 @@ import { currentUtcInstant } from '../../time'
 import { pendingCashFees } from './activity-fees'
 import { makeSessionMarketCalendarRead } from './calendar-cache'
 import { BrokerPollFailureReason, BrokerReadError, BrokerReadErrorKind, configurationError } from './failures'
+import { invalidateEntryEligibilityCacheFor } from './http'
 import {
   OrderClass,
   OrderCollection,
@@ -880,7 +881,10 @@ export const makeProjectedBrokerRead = (
     const observations = yield* BrokerObservations
     const calendarCache = yield* makeSessionMarketCalendarRead(fresh.marketCalendar)
     const cached = observations.readState
-    const invalidate = calendarCache.invalidate.pipe(Effect.andThen(observations.invalidate.pipe(Effect.orDie)))
+    const invalidate = calendarCache.invalidate.pipe(
+      Effect.andThen(invalidateEntryEligibilityCacheFor(fresh)),
+      Effect.andThen(observations.invalidate.pipe(Effect.orDie)),
+    )
     return {
       ...fresh,
       marketCalendar: calendarCache.read,
