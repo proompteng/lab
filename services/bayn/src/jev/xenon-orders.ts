@@ -51,6 +51,7 @@ import {
   XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
 } from './v47-equity-policy'
 import { cappedMicros, xenonPaperEntryLimits } from './xenon-capital'
+import { conservativeXenonEntryEconomics, type ConservativeXenonEntryEconomics } from './xenon-economics'
 import { originatingXenonDecisionMinute } from './xenon-signals'
 
 export type XenonExecutionParityMode = 'v58_legacy' | 'v59_bundle_l1_l2t10_l3_g2'
@@ -106,109 +107,8 @@ export type FundedXenonEntry = {
   readonly shortLiquidityGateDecision?: ShortLiquidityGateDecision
   readonly tradeAnchoredEntryDecision?: TradeAnchoredEntryDecision
   readonly perOrderMaxShares?: bigint
+  readonly conservativeEconomics?: ConservativeXenonEntryEconomics
 }
-
-export type ConservativeXenonEntryEconomics = {
-  readonly quantityAtoms: bigint
-  readonly notionalMicros: bigint
-  readonly exposureNotionalMicros: bigint
-  readonly entryFeeMicros: bigint
-  readonly conservativeStopLossMicros: bigint
-  readonly requiredBuyingPowerMicros: bigint
-} & (
-  | {
-      readonly side: 'SHORT'
-      readonly saleNetProceedsMicros: bigint
-      readonly collateralMicros: bigint
-      readonly stopCoverCostMicros: bigint
-    }
-  | {
-      readonly side: 'LONG'
-      readonly acquisitionCostMicros: bigint
-      readonly stopExit: Result.Result.Success<ReturnType<typeof jevExitLimitValue>>
-    }
-)
-
-export const conservativeXenonEntryEconomics = (input: {
-  readonly protocol: JevProtocolMaterial
-  readonly symbol: string
-  readonly side: XenonPlannedEnterOrder['side']
-  readonly feeAt: string
-  readonly entryPriceMicros: bigint
-  readonly exposurePriceMicros: bigint
-  readonly stopLimitPriceMicros: bigint
-  readonly shares: bigint
-}) =>
-  Result.gen(function* () {
-    const short = input.side === 'SHORT'
-    const quantityAtoms = input.shares * quantityScale
-    const notionalMicros = input.shares * input.entryPriceMicros
-    const exposureNotionalMicros = input.shares * input.exposurePriceMicros
-    const entryFees = yield* calculateSessionFees(
-      [{ symbol: input.symbol, side: short ? 'sell' : 'buy', quantityAtoms, notionalMicros }],
-      input.protocol.executionModel,
-      1_000_000n,
-      cryptoMaximumTakerFeeBps,
-      input.feeAt,
-    )
-    if (short) {
-      const saleNetProceedsMicros = notionalMicros - entryFees.cashMicros
-      const collateralMicros = (notionalMicros * 3n + 1n) / 2n
-      const exposureCollateralMicros = (exposureNotionalMicros * 3n + 1n) / 2n
-      const stopCoverCostMicrosValue = yield* shortCoverCostMicros({
-        protocol: input.protocol,
-        symbol: input.symbol,
-        feeAt: input.feeAt,
-        quantityAtoms,
-        priceMicros: input.stopLimitPriceMicros,
-      })
-      const conservativeStopLossMicros =
-        stopCoverCostMicrosValue > saleNetProceedsMicros ? stopCoverCostMicrosValue - saleNetProceedsMicros : 0n
-      const requiredBuyingPowerMicros =
-        (collateralMicros > exposureCollateralMicros ? collateralMicros : exposureCollateralMicros) +
-        entryFees.cashMicros
-      const result: ConservativeXenonEntryEconomics = {
-        side: 'SHORT',
-        quantityAtoms,
-        notionalMicros,
-        exposureNotionalMicros,
-        entryFeeMicros: entryFees.cashMicros,
-        conservativeStopLossMicros,
-        requiredBuyingPowerMicros,
-        saleNetProceedsMicros,
-        collateralMicros,
-        stopCoverCostMicros: stopCoverCostMicrosValue,
-      }
-      return result
-    }
-    const acquisitionCostMicros = notionalMicros + entryFees.cashMicros
-    const stopExit = yield* jevExitLimitValue({
-      protocol: input.protocol,
-      symbol: input.symbol,
-      feeAt: input.feeAt,
-      quantityAtoms,
-      limitPriceMicros: input.stopLimitPriceMicros,
-    })
-    const conservativeStopLossMicros =
-      acquisitionCostMicros > stopExit.conservativeNetMicros
-        ? acquisitionCostMicros - stopExit.conservativeNetMicros
-        : 0n
-    const exposureWithFeesMicros = exposureNotionalMicros + entryFees.cashMicros
-    const requiredBuyingPowerMicros =
-      acquisitionCostMicros > exposureWithFeesMicros ? acquisitionCostMicros : exposureWithFeesMicros
-    const result: ConservativeXenonEntryEconomics = {
-      side: 'LONG',
-      quantityAtoms,
-      notionalMicros,
-      exposureNotionalMicros,
-      entryFeeMicros: entryFees.cashMicros,
-      conservativeStopLossMicros,
-      requiredBuyingPowerMicros,
-      acquisitionCostMicros,
-      stopExit,
-    }
-    return result
-  })
 
 export const evaluateXenonGraceAntiChaseGuard = (input: {
   readonly side: XenonPlannedEnterOrder['side']
@@ -486,6 +386,7 @@ export const fundXenonEntry = (
     side: XenonPlannedEnterOrder['side'],
     entryPriceMicros: bigint,
     stopLimitPriceMicros: bigint,
+    exposurePriceMicros?: bigint,
   ) => bigint,
   options?: XenonFundingOptions,
 ): Result.Result<FundedXenonEntry | null, JevContractError> =>
@@ -641,7 +542,6 @@ export const fundXenonEntry = (
       target = priced.target
       tradeAnchoredEntryDecision = priced.tradeAnchoredEntryDecision
 
-      const availableShares = availableSharesFor(side, entry, stopLimitPriceMicros)
       const requestedShares = order.notionalMicros / entry
       const maxSymbolWeightBps = BigInt(Math.round(protocol.maximumSymbolWeight * 10_000))
       const maxSymbolWeightShares = equity > 0n && entry > 0n ? (equity * maxSymbolWeightBps) / (10_000n * entry) : 0n
@@ -650,7 +550,7 @@ export const fundXenonEntry = (
         const riskScale = resolveXenonRiskScaleSelection(protocol, options?.featureFlags?.xenonTripleRisk)
         const tripleRisk = riskScale.targetScaleFactor === 3
         const paperLimits = xenonPaperEntryLimits(equity, tripleRisk)
-        const perOrderRiskBudgetMicros = (equity * BigInt(riskScale.entryRiskBudgetBps)) / 10_000n
+        const perOrderRiskBudgetMicros = paperLimits.maxOrderRiskMicros
         const effectiveRiskBudgetMicros =
           options?.remainingOpenRiskMicros !== undefined && options.remainingOpenRiskMicros < perOrderRiskBudgetMicros
             ? options.remainingOpenRiskMicros
@@ -672,7 +572,14 @@ export const fundXenonEntry = (
               : entry
         const minimumBuyNotionalMicros = BigInt(protocol.executionModel.precision.minimumBuyNotionalMicros)
         const perSharePriceRisk = short ? stopLimitPriceMicros - entry : entry - stopLimitPriceMicros
-        if (perSharePriceRisk <= 0n || effectiveRiskBudgetMicros <= 0n || effectiveBuyingPowerMicros <= 0n) return null
+        const availableShares = availableSharesFor(side, entry, stopLimitPriceMicros, exposurePriceMicros)
+        if (
+          perSharePriceRisk <= 0n ||
+          effectiveRiskBudgetMicros <= 0n ||
+          effectiveBuyingPowerMicros <= 0n ||
+          availableShares <= 0n
+        )
+          return null
 
         const entryPriceMicros = entry
         const evalAtShares = (candidateShares: bigint) =>
@@ -749,6 +656,7 @@ export const fundXenonEntry = (
           finalizedEconomics = aggregateFit.econ
         }
       } else {
+        const availableShares = availableSharesFor(side, entry, stopLimitPriceMicros)
         shares = requestedShares < availableShares ? requestedShares : availableShares
         if (maxSymbolWeightShares < shares) shares = maxSymbolWeightShares
         if (shares <= 0n || equity <= 0n) return null
@@ -861,6 +769,7 @@ export const fundXenonEntry = (
         ...(shortLiquidityGateDecision === undefined ? {} : { shortLiquidityGateDecision }),
         ...(tradeAnchoredEntryDecision === undefined ? {} : { tradeAnchoredEntryDecision }),
         ...(perOrderMaxShares === undefined ? {} : { perOrderMaxShares }),
+        ...(finalizedEconomics === undefined ? {} : { conservativeEconomics: finalizedEconomics }),
       }
     }
     const acquisitionCostMicros =
@@ -889,6 +798,7 @@ export const fundXenonEntry = (
       exitPlan,
       ...(tradeAnchoredEntryDecision === undefined ? {} : { tradeAnchoredEntryDecision }),
       ...(perOrderMaxShares === undefined ? {} : { perOrderMaxShares }),
+      ...(finalizedEconomics === undefined ? {} : { conservativeEconomics: finalizedEconomics }),
     }
   }).pipe(
     Result.mapError((cause) => new JevContractError({ message: 'Could not fund Xenon protective bracket', cause })),

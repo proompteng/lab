@@ -285,6 +285,29 @@ describe('Xenon v60 3x proportional basket funding', () => {
     expect(ratioDiff(actualHedgeRatio, plannedHedgeRatio)).toBeLessThan(0.01)
   })
 
+  test('a gross-capped F1 hedge must clear its own liquidity gate and leave the directional legs executable', async () => {
+    const execute = (barVolume: number) =>
+      executeBasketSequentially({
+        baseOptions: {
+          minute: 1,
+          shortAllowed: true,
+          barVolume,
+          equityMicros: '92547820000',
+          buyingPowerMicros: '370191280000',
+        },
+        dayStartEquityMicros: '93005280000',
+        peakEquityMicros: '100080975000',
+        trackCash: true,
+        maxLegs: 4,
+      })
+    const { executed } = await execute(3_000)
+    expect(executed.map(({ side }) => side)).toEqual(['SHORT', 'LONG', 'LONG', 'LONG'])
+    expect(executed[0]?.shares).toBe(659n)
+    expect(executed.reduce((sum, leg) => sum + leg.notionalMicros, 0n)).toBeLessThanOrEqual(277_643_460_000n)
+    // 250 shares of available volume cannot support the scaled hedge. Never send orphan longs.
+    expect((await execute(1_000)).executed).toEqual([])
+  })
+
   test('P2 SHORT 3-leg basket (4.32x equity BP > 4x DTBP) clips proportionally before leg 1 and fills all 3 legs', async () => {
     const baseOpts: ScaleFixtureOptions = {
       minute: 180,
