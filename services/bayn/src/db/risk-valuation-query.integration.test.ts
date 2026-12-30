@@ -278,6 +278,18 @@ describePostgres('native risk valuation index coverage', () => {
             expect(yield* read('2026-12-30T05:00Z')).toEqual([
               { session_drawdown: { highWaterEquityMicros: '94000000000', maxDrawdownBpsFloor: 0 } },
             ])
+            // First mark after open on a fresh account session establishes a 0bp anchor.
+            yield* sql`INSERT INTO valuations VALUES ('first-open', 'fresh', '2026-12-30T14:30Z', 100000000000)`
+            // Missing evidence before the first mark returns null (fails closed as EntryProtectionUnverified).
+            expect(yield* sessionDrawdownQuery(sql, 'fresh', '2026-12-30T05:00:01Z')).toEqual([
+              { session_drawdown: null },
+            ])
+            expect(yield* sessionDrawdownQuery(sql, 'fresh', '2026-12-30T14:29:59Z')).toEqual([
+              { session_drawdown: null },
+            ])
+            expect(yield* sessionDrawdownQuery(sql, 'fresh', '2026-12-30T14:30:00Z')).toEqual([
+              { session_drawdown: { highWaterEquityMicros: '100000000000', maxDrawdownBpsFloor: 0 } },
+            ])
           }),
         )
       }),
