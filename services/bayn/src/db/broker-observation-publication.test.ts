@@ -42,7 +42,7 @@ describe('Broker observation cache publication', () => {
     } as unknown as NodeRedis.NodeRedis['Service']['client']
     const sql = ((strings: TemplateStringsArray, ...values: unknown[]) =>
       Effect.sync(() => {
-        expect(strings.join('')).toContain('WITH published AS')
+        expect(strings.join('')).toContain('UPDATE broker_observations SET available = true')
         persistedSnapshotHash = values[strings.findIndex((part) => part.endsWith('snapshot_hash = '))]
         publications++
         return [{ account_id: 'publication-test' }]
