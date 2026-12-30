@@ -817,7 +817,12 @@ export const evaluateXenonPlanWithFullBasket = (
       c0: closes(0),
       val0: valid(0),
     }
-    planner.onBar(0, { ...opening, totalMinutes, positions: [] })
+    planner.onBar(0, {
+      ...opening,
+      totalMinutes,
+      positions: [],
+      ...(observedOpeningActive ? observedOpeningInput : {}),
+    })
     const first = planner.onBar(1, {
       ...opening,
       ...current(1),

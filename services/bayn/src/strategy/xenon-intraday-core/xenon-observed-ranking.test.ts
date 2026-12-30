@@ -1202,18 +1202,14 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     )
     expect(res.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.symbol}` : o.tag))).toEqual([
       'F3_W1A_L:COHR',
-      'F3_W1A_L:AAPL',
       'F3_W1A_S:AMD',
-      'F3_W1A_S:MSFT',
     ])
 
     // Pinned side retains committed fill even when live quote is missing.
     const pinnedRes = runF3(openingQuotes({ COHR: null, TSLA: null }), new Set(['COHR']), new Map([['COHR', 'LONG']]))
     expect(pinnedRes.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.symbol}` : o.tag))).toEqual([
       'F3_W1A_L:COHR',
-      'F3_W1A_L:AAPL',
       'F3_W1A_S:AMD',
-      'F3_W1A_S:MSFT',
     ])
   })
 
@@ -1247,7 +1243,14 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
           prevDay: { close: [...options.prevClose], rangeBps: symbols.map(() => 200) },
         })
       }
-      planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0: options.c0, val0: val })
+      planner.onBar(0, {
+        totalMinutes: 390,
+        positions: [],
+        o0,
+        c0: options.c0,
+        val0: val,
+        observedOpeningQuotes: options.quotes,
+      })
       const sc = planner.exportSessionState().bar0Sc!
       const orders = planner.onBar(1, {
         totalMinutes: 390,
@@ -1327,7 +1330,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     })
     expect(fmt(pinnedShortHigh.orders)).toEqual([`F3_W1A_L:${A}`, `F3_W1A_S:${B}`])
 
-    // 6b. Valid opposing pinned A(LONG) + B(SHORT) falls back to 1 pair when 2nd unpinned pair would cross.
+    // 6b. Valid opposing pinned A(LONG) + B(SHORT) emits the single valid pair even when others are eligible.
     const opposingPinnedFallback = runF3({
       c0: makeC0({ [A]: 101.0, [B]: 99.0, [C]: 100.5, [D]: 99.5 }),
       quotes: onlyQuotes({ [A]: null, [B]: null, [C]: shortOnlyQuote, [D]: longOnlyQuote }),
@@ -1359,6 +1362,16 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       pinnedSides: new Map([[A, 'LONG']]),
     })
     expect(fmt(strandedPinned.orders)).toEqual([`F3_W1A_L:${A}`, `F3_W1A_S:${C}`])
+
+    // 7. Equal-score candidates on the same side break ties by observed side liquidity.
+    const deepLong = makeQuote(100, 1.0, 4_000, 120_000)
+    const thinLong = makeQuote(100, 2.0, 4_000, 20_000)
+    const liqTie = runF3({
+      c0: makeC0({ [A]: 100.5, [B]: 100.5, [C]: 99.0 }),
+      quotes: onlyQuotes({ [A]: thinLong, [B]: deepLong, [C]: shortOnlyQuote }),
+    })
+    expect(liqTie.sc[tieIdxA]).toBe(liqTie.sc[tieIdxB])
+    expect(fmt(liqTie.orders)).toEqual([`F3_W1A_L:${B}`, `F3_W1A_S:${C}`])
   })
 
   test('F3_W1A observed pair selection matches exhaustive brute-force oracle across seeded admissible sets', () => {
@@ -1378,17 +1391,12 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       return (state >>> 0) / 0x1_0000_0000
     }
 
-    const subsets = (items: readonly number[], k: number): number[][] => {
-      if (k === 0) return [[]]
-      if (items.length < k) return []
-      const [head, ...rest] = items
-      return [...subsets(rest, k - 1).map((tail) => [head!, ...tail]), ...subsets(rest, k)]
-    }
-
     for (let trial = 0; trial < 80; trial++) {
       const c0 = symbols.map((s) => {
         const idx = pool.findIndex((p) => p.symbol === s.symbol)
         if (idx < 0) return 100
+        if (trial % 4 === 0) return 100
+        if (trial % 4 === 1) return idx % 2 === 0 ? 100.5 : 99.5
         return Number((98.5 + nextRand() * 3.0).toFixed(4))
       })
       const quotes: (XenonObservedQuote | null)[] = symbols.map(() => null)
@@ -1435,7 +1443,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       }
 
       const planner = makeOpeningPlanner(false)
-      planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val })
+      planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
       const sc = planner.exportSessionState().bar0Sc!
       const orders = planner.onBar(1, {
         totalMinutes: 390,
@@ -1454,38 +1462,25 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       const poolIdx = pool.map((m) => symbols.findIndex((s) => s.symbol === m.symbol))
       const lCands = poolIdx.filter((si) => allowL.get(si) === true && !pinS.includes(si))
       const sCands = poolIdx.filter((si) => allowS.get(si) === true && !pinL.includes(si))
-      const clusterOk = (arr: readonly number[]) => {
-        const counts = new Map<string, number>()
-        for (const si of arr) {
-          const cl = symbols[si]!.cluster
-          const c = (counts.get(cl) ?? 0) + 1
-          if (c > 2) return false
-          counts.set(cl, c)
-        }
-        return true
-      }
 
       let bestK = 0
       let bestSpread = Number.NEGATIVE_INFINITY
-      for (const k of [2, 1]) {
-        if (pinL.length > k || pinS.length > k) continue
-        const lOpts = subsets(lCands, k).filter((ls) => pinL.every((p) => ls.includes(p)) && clusterOk(ls))
-        const sOpts = subsets(sCands, k).filter((ss) => pinS.every((p) => ss.includes(p)) && clusterOk(ss))
-        for (const ls of lOpts) {
-          const lSet = new Set(ls)
-          const minL = Math.min(...ls.map((si) => sc[si]!))
-          for (const ss of sOpts) {
-            if (ss.some((si) => lSet.has(si))) continue
-            const maxS = Math.max(...ss.map((si) => sc[si]!))
-            if (!(minL > maxS)) continue
-            const spread = ls.reduce((sum, si) => sum + sc[si]!, 0) - ss.reduce((sum, si) => sum + sc[si]!, 0)
-            if (k > bestK || (k === bestK && spread > bestSpread + 1e-12)) {
-              bestK = k
+      if (pinL.length <= 1 && pinS.length <= 1) {
+        const lOpts = pinL.length === 1 ? [pinL[0]!] : lCands
+        const sOpts = pinS.length === 1 ? [pinS[0]!] : sCands
+        for (const li of lOpts) {
+          for (const si of sOpts) {
+            if (li === si) continue
+            const ls = sc[li]!
+            const ss = sc[si]!
+            if (!(ls > ss)) continue
+            const spread = ls - ss
+            if (bestK === 0 || spread > bestSpread + 1e-12) {
+              bestK = 1
               bestSpread = spread
             }
           }
         }
-        if (bestK > 0) break
       }
 
       const gotLongs = orders
@@ -1497,10 +1492,9 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       expect(gotLongs.length).toBe(bestK)
       expect(gotShorts.length).toBe(bestK)
       if (bestK > 0) {
-        const gotSpread =
-          gotLongs.reduce((sum, si) => sum + sc[si]!, 0) - gotShorts.reduce((sum, si) => sum + sc[si]!, 0)
+        const gotSpread = sc[gotLongs[0]!]! - sc[gotShorts[0]!]!
         expect(gotSpread).toBeCloseTo(bestSpread, 12)
-        expect(Math.min(...gotLongs.map((si) => sc[si]!))).toBeGreaterThan(Math.max(...gotShorts.map((si) => sc[si]!)))
+        expect(sc[gotLongs[0]!]!).toBeGreaterThan(sc[gotShorts[0]!]!)
         expect(pinL.every((p) => gotLongs.includes(p))).toBe(true)
         expect(pinS.every((p) => gotShorts.includes(p))).toBe(true)
       }
@@ -1544,6 +1538,93 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     // Both ETF quotes missing -> no ETF order emitted (zero frozen fallback).
     const missing = runW1b(openingQuotes({ QQQ: null, IWM: null }))
     expect(missing).toEqual([])
+  })
+
+  test('F3_W1A observed bar-0 shared ranks prevent array-index ordering on ties without inventing a threshold', () => {
+    const vm = symbols.map(() => 1_000)
+    const val = symbols.map(() => true)
+    const dualQuote = makeQuote(100, 1.5, 60_000, 60_000)
+    const allDual = symbols.map(() => dualQuote)
+
+    const run = (o0: readonly number[], c0: readonly number[], quotes: readonly (XenonObservedQuote | null)[]) => {
+      const planner = makeOpeningPlanner(false)
+      planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+      const sc = planner.exportSessionState().bar0Sc!
+      const orders = planner.onBar(1, {
+        totalMinutes: 390,
+        positions: [],
+        o0,
+        c0,
+        cm: c0,
+        vm,
+        val0: val,
+        valM: val,
+        observedOpeningQuotes: quotes,
+      })
+      return { sc, orders }
+    }
+
+    // 1. All 17 symbols flat at identical prior close 100 -> every score is 0 and zero orders emit.
+    const flat17 = run(
+      symbols.map(() => 100),
+      symbols.map(() => 100),
+      allDual,
+    )
+    expect(flat17.sc.every((s) => s === 0)).toBe(true)
+    expect(flat17.orders).toEqual([])
+
+    // 2. All 17 symbols gap uniformly from prior close 100 to 101 -> every score is 0 and zero orders emit.
+    const gap17 = run(
+      symbols.map(() => 101),
+      symbols.map(() => 101),
+      allDual,
+    )
+    expect(gap17.sc.every((s) => s === 0)).toBe(true)
+    expect(gap17.orders).toEqual([])
+
+    // 3. Subset tie: only AAPL and NVDA are eligible and share identical bar-0 move while others differ.
+    const subsetC0 = symbols.map((s) => (s.symbol === 'AMD' ? 102 : s.symbol === 'MSFT' ? 98 : 100))
+    const subsetQuotes = symbols.map((s) => (s.symbol === 'AAPL' || s.symbol === 'NVDA' ? dualQuote : null))
+    const subset = run(
+      symbols.map(() => 100),
+      subsetC0,
+      subsetQuotes,
+    )
+    const aaplIdx = symbols.findIndex((s) => s.symbol === 'AAPL')
+    const nvdaIdx = symbols.findIndex((s) => s.symbol === 'NVDA')
+    expect(subset.sc[aaplIdx]).toBe(subset.sc[nvdaIdx])
+    expect(subset.orders).toEqual([])
+
+    // 4. No invented tie threshold: genuine 1bp difference between AAPL (100.01) and NVDA (100.00) still pairs.
+    const tinyC0 = symbols.map((s) => (s.symbol === 'AAPL' ? 100.01 : 100))
+    const tiny = run(
+      symbols.map(() => 100),
+      tinyC0,
+      subsetQuotes,
+    )
+    expect(tiny.sc[aaplIdx]!).toBeGreaterThan(tiny.sc[nvdaIdx]!)
+    expect(tiny.orders.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.symbol}` : o.tag))).toEqual([
+      'F3_W1A_L:AAPL',
+      'F3_W1A_S:NVDA',
+    ])
+
+    // 5. When 4+ distinct eligible symbols exist, observed F3_W1A emits only the single best pair (max sc[L] - sc[S]).
+    const multiC0 = symbols.map((s) => {
+      if (s.symbol === 'COHR') return 101.2
+      if (s.symbol === 'AAPL') return 100.7
+      if (s.symbol === 'NVDA') return 99.5
+      if (s.symbol === 'TSLA') return 98.8
+      return 100
+    })
+    const multi = run(
+      symbols.map(() => 100),
+      multiC0,
+      allDual,
+    )
+    expect(multi.orders.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.symbol}` : o.tag))).toEqual([
+      'F3_W1A_L:COHR',
+      'F3_W1A_S:TSLA',
+    ])
   })
 })
 

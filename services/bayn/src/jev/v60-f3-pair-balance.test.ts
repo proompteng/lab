@@ -374,12 +374,12 @@ describe('V60 observed F3_W1A pair balance, borrow eligibility, and 1-pair fundi
         featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
       }),
     ).fullOriginatingOrders.filter((o) => o.action === 'ENTER')
-    expect(planned).toHaveLength(4)
+    expect(planned).toHaveLength(2)
 
     const batch = await buildBatchResultForFixture(fixture, OBSERVED_TRIPLE_RISK_FLAGS, {
       responseFor: (_sym, req) => makeV59Response(req, HIGH_QUALITY),
     })
-    expect(batch.calledSymbols).toHaveLength(4)
+    expect(batch.calledSymbols).toHaveLength(2)
 
     const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS }))
     expect(target.selectedSymbols).toHaveLength(1)
@@ -406,7 +406,7 @@ describe('V60 observed F3_W1A pair balance, borrow eligibility, and 1-pair fundi
     expect(firstLoss).toBeLessThanOrEqual(perOrderBudgetMicros)
     expect(firstLoss + perShareLoss).toBeGreaterThan(perOrderBudgetMicros)
 
-    // Backup still works: if the primary SHORT leg is Jev-vetoed, backup SHORT pairs cleanly.
+    // If the sole primary SHORT leg is Jev-vetoed, no orphan LONG is submitted.
     const primaryShort = planned.find((o) => o.tag === 'F3_W1A_S')!.symbol
     const backupBatch = await buildBatchResultForFixture(fixture, OBSERVED_TRIPLE_RISK_FLAGS, {
       vetoSymbols: new Set([primaryShort]),
@@ -414,9 +414,9 @@ describe('V60 observed F3_W1A pair balance, borrow eligibility, and 1-pair fundi
     const backupTarget = Result.getOrThrow(
       decideJevEntry(backupBatch.evidence, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS }),
     )
-    expect(backupTarget.selectedSymbols).toHaveLength(1)
+    expect(backupTarget.selectedSymbols).toEqual([])
 
-    // m=2 with firstSym filled completes the pair with full 1-pair size (no phantom L2/S2 shrinkage).
+    // m=2 with firstSym filled completes the pair with full 1-pair size and calls only the single missing leg.
     const m2Fixture = makeScaleFixture({
       ...opening,
       minute: 2,
@@ -436,6 +436,7 @@ describe('V60 observed F3_W1A pair balance, borrow eligibility, and 1-pair fundi
     const m2Batch = await buildBatchResultForFixture(m2Fixture, OBSERVED_TRIPLE_RISK_FLAGS, {
       responseFor: (_sym, req) => makeV59Response(req, HIGH_QUALITY),
     })
+    expect(m2Batch.calledSymbols).toEqual([primaryShort])
     const m2Target = Result.getOrThrow(decideJevEntry(m2Batch.evidence, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS }))
     expect(m2Target.selectedSymbols).toHaveLength(1)
     const secondSym = m2Target.selectedSymbols[0]!
@@ -588,5 +589,85 @@ describe('V60 observed F3_W1A pair balance, borrow eligibility, and 1-pair fundi
     })
     const v59Batch = await buildBatchResultForFixture(v59, OBSERVED_OFF_FLAGS)
     expect(v59Batch.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested).length).toBe(4)
+  })
+
+  test('all 17 tied opening closes at identical prior close emit 0 orders, 0 eligibility calls, and 0 Jev calls', async () => {
+    const fixture = buildCustomF3Fixture({
+      minute: 1,
+      prices: {},
+      defaultBar0Price: 100,
+      defaultEasyToBorrow: true,
+    })
+
+    const requestedShortSymbols: string[][] = []
+    await Effect.runPromise(
+      loadNativeEntryObservation(
+        {
+          cycleId: fixture.draft.identity.cycleId,
+          authorityGenerationHash: fixture.observation.payload.authorityGenerationHash,
+          protocol: fixture.protocol,
+          portfolio: fixture.portfolio,
+          xenonHistory: fixture.observation.payload.xenonHistory!,
+        },
+        fixture.snapshot.manifest.rangeEndAt,
+        Effect.succeed(fixture.snapshot),
+        (symbols) => {
+          requestedShortSymbols.push([...symbols])
+          return Effect.succeed(fixture.equityShortEligibility)
+        },
+        undefined,
+        { featureFlags: OBSERVED_ON_FLAGS },
+      ).pipe(
+        Effect.provideService(CandidateObservationStore, {
+          record: () => Effect.die('unexpected write'),
+          latestJevWindowEnd: () => Effect.succeed(Option.none()),
+          readXenonWindow: () => Effect.succeed(null),
+        }),
+      ),
+    )
+    expect(requestedShortSymbols).toEqual([])
+
+    const plan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(fixture.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: OBSERVED_ON_FLAGS,
+      }),
+    )
+    expect(plan.fullOriginatingOrders).toEqual([])
+
+    const batch = await buildBatchResultForFixture(fixture, OBSERVED_ON_FLAGS)
+    expect(batch.calledSymbols).toEqual([])
+    expect(
+      Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags: OBSERVED_ON_FLAGS })).selectedSymbols,
+    ).toEqual([])
+  })
+
+  test('observed F3_W1A selects single best pair and consumes zero extra Jev calls on unreachable cohort', async () => {
+    // COHR (+1.5%) and TSLA (-1.5%) form the unique best pair despite alphabetically earlier AAPL/AMD/AMZN.
+    const fixture = buildCustomF3Fixture({
+      minute: 1,
+      prices: { AAPL: 100.4, AMD: 100.2, AMZN: 99.8, COHR: 101.5, TSLA: 98.5 },
+      defaultBar0Price: 100,
+      defaultEasyToBorrow: true,
+    })
+    const planned = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(fixture.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+      }),
+    ).fullOriginatingOrders.filter((o) => o.action === 'ENTER')
+    expect(planned.map((o) => `${o.tag}:${o.symbol}`)).toEqual(['F3_W1A_L:COHR', 'F3_W1A_S:TSLA'])
+
+    const batch = await buildBatchResultForFixture(fixture, OBSERVED_TRIPLE_RISK_FLAGS, {
+      responseFor: (_sym, req) => makeV59Response(req, HIGH_QUALITY),
+    })
+    expect(batch.calledSymbols.toSorted()).toEqual(['COHR', 'TSLA'])
+
+    const vetoed = await buildBatchResultForFixture(fixture, OBSERVED_TRIPLE_RISK_FLAGS, {
+      vetoSymbols: new Set(['TSLA']),
+    })
+    expect(
+      Result.getOrThrow(decideJevEntry(vetoed.evidence, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS })).selectedSymbols,
+    ).toEqual([])
   })
 })

@@ -281,86 +281,54 @@ const meanFinite = (values: readonly number[]): number => {
 
 const clip = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x))
 
-const MAX_OBSERVED_F3_PAIRS = 2
-const MAX_OBSERVED_F3_PER_CLUSTER = 2
-
-const selectObservedF3Pairs = (input: {
-  readonly symbols: readonly XenonSymbolMeta[]
+const selectObservedF3Pair = (input: {
   readonly scores: readonly number[]
   readonly pinnedLongs: readonly number[]
   readonly pinnedShorts: readonly number[]
   readonly longElig: readonly number[]
   readonly shortElig: readonly number[]
+  readonly longLiqScores?: readonly number[]
+  readonly shortLiqScores?: readonly number[]
 }): { readonly longs: number[]; readonly shorts: number[] } => {
-  const { symbols, scores, pinnedLongs, pinnedShorts, longElig, shortElig } = input
-  if (pinnedLongs.length > MAX_OBSERVED_F3_PAIRS || pinnedShorts.length > MAX_OBSERVED_F3_PAIRS) {
+  const { scores, pinnedLongs, pinnedShorts, longElig, shortElig, longLiqScores, shortLiqScores } = input
+  if (pinnedLongs.length > 1 || pinnedShorts.length > 1) {
     return { longs: [], shorts: [] }
   }
   const sortByScDesc = (a: number, b: number) => {
     const sa = scores[a] ?? 0
     const sb = scores[b] ?? 0
-    return sb !== sa ? sb - sa : a - b
+    if (sb !== sa) return sb - sa
+    const la = longLiqScores?.[a] ?? 0
+    const lb = longLiqScores?.[b] ?? 0
+    return lb !== la ? lb - la : a - b
   }
   const sortByScAsc = (a: number, b: number) => {
     const sa = scores[a] ?? 0
     const sb = scores[b] ?? 0
-    return sa !== sb ? sa - sb : b - a
+    if (sa !== sb) return sa - sb
+    const la = shortLiqScores?.[a] ?? 0
+    const lb = shortLiqScores?.[b] ?? 0
+    return lb !== la ? lb - la : b - a
   }
-  const sortedPinnedLongs = [...pinnedLongs].sort(sortByScDesc)
-  const sortedPinnedShorts = [...pinnedShorts].sort(sortByScAsc)
-  const pinnedLongSet = new Set(sortedPinnedLongs)
-  const pinnedShortSet = new Set(sortedPinnedShorts)
-  const sortedLongElig = longElig.filter((si) => !pinnedShortSet.has(si)).sort(sortByScDesc)
-  const sortedShortElig = shortElig.filter((si) => !pinnedLongSet.has(si)).sort(sortByScAsc)
-
-  const pickSide = (pinned: readonly number[], elig: readonly number[], k: number): number[] => {
-    const chosen: number[] = []
-    const seen = new Set<number>()
-    const clusterCounts = new Map<string, number>()
-    for (const pool of [pinned, elig]) {
-      for (const si of pool) {
-        if (chosen.length >= k) return chosen
-        if (seen.has(si)) continue
-        const cl = symbols[si]?.cluster ?? 'OTHER'
-        const cnt = clusterCounts.get(cl) ?? 0
-        if (cnt < MAX_OBSERVED_F3_PER_CLUSTER) {
-          chosen.push(si)
-          seen.add(si)
-          clusterCounts.set(cl, cnt + 1)
-        }
-      }
-    }
-    return chosen
+  const pinnedLongSet = new Set(pinnedLongs)
+  const pinnedShortSet = new Set(pinnedShorts)
+  const longIdx = pinnedLongs[0] ?? longElig.filter((si) => !pinnedShortSet.has(si)).sort(sortByScDesc)[0]
+  const shortIdx = pinnedShorts[0] ?? shortElig.filter((si) => !pinnedLongSet.has(si)).sort(sortByScAsc)[0]
+  if (longIdx === undefined || shortIdx === undefined || longIdx === shortIdx) {
+    return { longs: [], shorts: [] }
   }
-
-  const minPairs = Math.max(1, sortedPinnedLongs.length, sortedPinnedShorts.length)
-  for (let k = MAX_OBSERVED_F3_PAIRS; k >= minPairs; k--) {
-    const longs = pickSide(sortedPinnedLongs, sortedLongElig, k)
-    const shorts = pickSide(sortedPinnedShorts, sortedShortElig, k)
-    if (longs.length !== k || shorts.length !== k) continue
-    let minLongSc = Number.POSITIVE_INFINITY
-    let maxShortSc = Number.NEGATIVE_INFINITY
-    for (const si of longs) {
-      const s = scores[si]
-      if (s === undefined || !Number.isFinite(s)) {
-        minLongSc = Number.NaN
-        break
-      }
-      if (s < minLongSc) minLongSc = s
-    }
-    for (const si of shorts) {
-      const s = scores[si]
-      if (s === undefined || !Number.isFinite(s)) {
-        maxShortSc = Number.NaN
-        break
-      }
-      if (s > maxShortSc) maxShortSc = s
-    }
-    if (Number.isFinite(minLongSc) && Number.isFinite(maxShortSc) && minLongSc > maxShortSc) {
-      return { longs, shorts }
-    }
+  const longSc = scores[longIdx]
+  const shortSc = scores[shortIdx]
+  if (
+    longSc === undefined ||
+    shortSc === undefined ||
+    !Number.isFinite(longSc) ||
+    !Number.isFinite(shortSc) ||
+    !(longSc > shortSc)
+  ) {
+    return { longs: [], shorts: [] }
   }
-  return { longs: [], shorts: [] }
+  return { longs: [longIdx], shorts: [shortIdx] }
 }
 
 const selectRankedLegs = <T extends { readonly sym: string }>(
@@ -424,7 +392,7 @@ const computeMedianReturnBps = (
  * equivalent) rather than NumPy's platform-dependent default unstable `quicksort` (did not alter
  * the replayed 182-session authentic order streams despite bar-0 ties on 2026-08-26 and 2026-10-20).
  */
-const rankNorm = (vals: readonly number[], ok: readonly boolean[]): number[] => {
+const rankNorm = (vals: readonly number[], ok: readonly boolean[], shareTies = false): number[] => {
   const n = vals.length
   const out = Array.from({ length: n }, (): number => Number.NaN)
   const idx: number[] = []
@@ -438,10 +406,28 @@ const rankNorm = (vals: readonly number[], ok: readonly boolean[]): number[] => 
     const vb = vals[b] ?? 0
     return va !== vb ? va - vb : a - b
   })
-  const step = 2.0 / (idx.length - 1)
-  for (let r = 0; r < idx.length; r++) {
-    const pos = idx[r]
-    if (pos !== undefined) out[pos] = r === idx.length - 1 ? 1.0 : -1.0 + step * r
+  const denom = idx.length - 1
+  if (!shareTies) {
+    const step = 2.0 / denom
+    for (let r = 0; r < idx.length; r++) {
+      const pos = idx[r]
+      if (pos !== undefined) out[pos] = r === denom ? 1.0 : -1.0 + step * r
+    }
+    return out
+  }
+  let start = 0
+  while (start < idx.length) {
+    const startVal = vals[idx[start]!]
+    let end = start
+    while (end + 1 < idx.length && vals[idx[end + 1]!] === startVal) {
+      end += 1
+    }
+    const sum = start + end
+    const score = sum === denom ? 0.0 : (sum - denom) / denom
+    for (let r = start; r <= end; r++) {
+      out[idx[r]!] = score
+    }
+    start = end + 1
   }
   return out
 }
@@ -575,6 +561,7 @@ export class XenonIntradayCorePlanner {
   private flattenMin = 385
 
   private bar0Sc: number[] | null = null
+  private observedBar0Sc: number[] | null = null
   private f1Fired = false
   private w1aScores = new Map<string, number>()
   private w1bDone = false
@@ -621,6 +608,7 @@ export class XenonIntradayCorePlanner {
 
   importSessionState(snapshot: XenonSessionStateSnapshot): void {
     this.bar0Sc = snapshot.bar0Sc === null ? null : [...snapshot.bar0Sc]
+    this.observedBar0Sc = null
     this.f1Fired = snapshot.f1Fired
     this.w1aScores = new Map<string, number>(Object.entries(snapshot.w1aScores))
     this.w1bDone = snapshot.w1bDone
@@ -711,6 +699,7 @@ export class XenonIntradayCorePlanner {
       input.totalMinutes - Math.max(input.flattenBeforeCloseMinutes, this.policy.hardFlatBeforeCloseMinutes),
     )
     this.bar0Sc = null
+    this.observedBar0Sc = null
     this.f1Fired = false
     this.w1aScores = new Map<string, number>()
     this.w1bDone = false
@@ -1047,9 +1036,16 @@ export class XenonIntradayCorePlanner {
 
       const ratio1 = c0Pc.map((v, i) => v / (pr[i] ?? 200.0))
       const ratio2 = b0.map((v, i) => v / (pr[i] ?? 200.0))
-      const rn1 = rankNorm(ratio1, ok0)
-      const rn2 = rankNorm(ratio2, ok0)
-      this.bar0Sc = rn1.map((v, i) => 0.5 * v + 0.5 * (rn2[i] ?? Number.NaN))
+      const obsRn1 = rankNorm(ratio1, ok0, true)
+      const obsRn2 = rankNorm(ratio2, ok0, true)
+      this.observedBar0Sc = obsRn1.map((v, i) => 0.5 * v + 0.5 * (obsRn2[i] ?? Number.NaN))
+      if (input.observedOpeningQuotes !== undefined) {
+        this.bar0Sc = this.observedBar0Sc
+      } else {
+        const rn1 = rankNorm(ratio1, ok0, false)
+        const rn2 = rankNorm(ratio2, ok0, false)
+        this.bar0Sc = rn1.map((v, i) => 0.5 * v + 0.5 * (rn2[i] ?? Number.NaN))
+      }
       return orders
     }
 
@@ -1260,7 +1256,7 @@ export class XenonIntradayCorePlanner {
       }
 
       if (this.bar0Sc !== null) {
-        const sc = this.bar0Sc
+        const sc = obsQuotes !== undefined ? (this.observedBar0Sc ?? this.bar0Sc) : this.bar0Sc
         const nonEtfAtrs: number[] = []
         for (let si = 0; si < nSym; si++) {
           const meta = this.symbols[si]
@@ -1287,6 +1283,8 @@ export class XenonIntradayCorePlanner {
           const pinnedShorts: number[] = []
           const longElig: number[] = []
           const shortElig: number[] = []
+          const longLiqScores = Array.from({ length: nSym }, (): number => 0)
+          const shortLiqScores = Array.from({ length: nSym }, (): number => 0)
           for (let si = 0; si < nSym; si++) {
             const meta = this.symbols[si]
             const scSi = sc[si]
@@ -1312,7 +1310,7 @@ export class XenonIntradayCorePlanner {
               pinnedShorts.push(si)
               continue
             }
-            if (atrSi > atrCap) continue
+            if (!(atrSi <= atrCap)) continue
             const px = cm[si]
             if (px === undefined || !Number.isFinite(px) || px <= 0) continue
             const longLiq = observedSideLiquidity(obsQuotes[si], 1)
@@ -1332,6 +1330,7 @@ export class XenonIntradayCorePlanner {
               ) !== null
             ) {
               longElig.push(si)
+              longLiqScores[si] = longLiq.sideTobUsd / Math.max(longLiq.halfSpreadBps, 0.2)
             }
             const shortLiq = observedSideLiquidity(obsQuotes[si], -1)
             if (
@@ -1350,15 +1349,17 @@ export class XenonIntradayCorePlanner {
               ) !== null
             ) {
               shortElig.push(si)
+              shortLiqScores[si] = shortLiq.sideTobUsd / Math.max(shortLiq.halfSpreadBps, 0.2)
             }
           }
-          ;({ longs, shorts } = selectObservedF3Pairs({
-            symbols: this.symbols,
+          ;({ longs, shorts } = selectObservedF3Pair({
             scores: sc,
             pinnedLongs,
             pinnedShorts,
             longElig,
             shortElig,
+            longLiqScores,
+            shortLiqScores,
           }))
         } else {
           const elig: number[] = []
@@ -1526,9 +1527,9 @@ export class XenonIntradayCorePlanner {
             const scoreFor = (sym: string): number => {
               const stored = this.w1aScores.get(sym)
               if (stored !== undefined) return stored
-              if (obsQuotes !== undefined && this.bar0Sc !== null) {
+              if (obsQuotes !== undefined && (this.observedBar0Sc ?? this.bar0Sc) !== null) {
                 const si = this.symbols.findIndex((meta) => meta.symbol === sym)
-                const raw = si >= 0 ? this.bar0Sc[si] : undefined
+                const raw = si >= 0 ? (this.observedBar0Sc ?? this.bar0Sc)?.[si] : undefined
                 if (raw !== undefined && Number.isFinite(raw)) return raw
               }
               return 0.0

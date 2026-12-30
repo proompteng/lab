@@ -581,7 +581,7 @@ export const selectFundedXenonBasket = (
           : undefined
       const maxF3PendingLegs =
         f3ObservedContext !== undefined && f3ObservedContext.originatingMinute === 1
-          ? Math.max(0, 3 - (f3ObservedContext.signalMinute - f3ObservedContext.originatingMinute))
+          ? Math.min(2, Math.max(0, 3 - (f3ObservedContext.signalMinute - f3ObservedContext.originatingMinute)))
           : undefined
       let fundedLegs: readonly XenonPlannedEnterOrder[] = []
       for (const choice of fundingChoices(ranked)) {
