@@ -5,7 +5,7 @@ One Pelican server runs the official Linux x64 Factorio headless server with the
 the existing Wings VM. The server uses 4 GiB RAM, up to four CPUs, 8 GiB storage,
 no swap, and UDP allocation `34197`. Gameplay stays private to the home LAN (`100.100.244.185:34197`) and tailnet
 (`pelican-games.ide-newton.ts.net:34197`; `visibility.public = false`,
-`visibility.lan = true`, `auto_pause = true`, generated 32-character `game_password`).
+`visibility.lan = true`, `auto_pause = true`, no `game_password`).
 
 ## Provision
 
@@ -39,10 +39,8 @@ home (`<1 ms` UDP, avoiding Tailscale DERP relaying):
 100.100.244.185:34197
 ```
 
-When playing remotely over Tailscale, use `<pelican-games tailnet IPv4>:34197`.
-
-Retrieve the generated `game_password` privately from `data/server-settings.json` in
-Pelican's file manager (`https://pelican.ide-newton.ts.net`).
+When playing remotely over Tailscale, use `<pelican-games tailnet IPv4>:34197`. No game
+password is required (access is restricted to the private LAN and tailnet).
 
 ## Validate
 

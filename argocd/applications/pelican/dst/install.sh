@@ -25,7 +25,6 @@ write_new() {
 }
 
 # Preserve configurations, credentials and saves across reinstall/update.
-password=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 shard_key=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 write_new "$cluster/cluster.ini" <<EOF
 [GAMEPLAY]
@@ -37,7 +36,7 @@ pause_when_empty = true
 [NETWORK]
 cluster_name = Galactic - Don't Starve Together
 cluster_description = Private forest and caves on the Galactic tailnet
-cluster_password = $password
+cluster_password =
 cluster_intention = cooperative
 lan_only_cluster = false
 offline_cluster = false
@@ -54,7 +53,7 @@ master_ip = 127.0.0.1
 master_port = 11001
 cluster_key = $shard_key
 EOF
-unset password shard_key
+unset shard_key
 
 write_new "$cluster/Master/server.ini" <<'EOF'
 [NETWORK]
