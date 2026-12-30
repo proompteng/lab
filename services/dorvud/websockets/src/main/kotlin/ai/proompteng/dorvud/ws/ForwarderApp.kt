@@ -75,6 +75,7 @@ import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -385,11 +386,26 @@ class ForwarderApp(
   private val coreMarketDataFeed = marketDataFeeds.single { it.config.core }
   private var iexRelay: IexRelay? = null
   private val supplementalWsSymbolsByChannel = AtomicReference<Map<String, Set<String>>>(emptyMap())
+  private val supplementalWsDeliveredAtMs = AtomicReference(ConcurrentHashMap<Pair<String, String>, Long>())
   private val barRecovery = BarRecovery(Duration.ofHours(config.barsBackfillLookbackHours))
   private val rest = AlpacaRestClient(config, this.httpClient)
   private val latestMarketData =
     config.latestMarketData?.let {
-      LatestMarketDataPoller(it, config.alpacaBaseUrl, rest, nowMs) { supplementalWsSymbolsByChannel.get() }
+      LatestMarketDataPoller(it, config.alpacaBaseUrl, rest, nowMs) {
+        val admitted = supplementalWsSymbolsByChannel.get()
+        if (admitted.isEmpty()) {
+          emptyMap()
+        } else {
+          val delivered = supplementalWsDeliveredAtMs.get()
+          admitted.mapValues { (channel, symbols) ->
+            buildMap {
+              for (symbol in symbols) {
+                delivered[channel to symbol]?.let { put(symbol, it) }
+              }
+            }
+          }
+        }
+      }
     }
   private val tradeUpdatesReconnectBackoff = ReconnectBackoff(config.reconnectBaseMs, config.reconnectMaxMs)
 
@@ -1199,7 +1215,14 @@ class ForwarderApp(
                     updateWsReady()
                   }
                 }
-                val channel = handleMessage(msg, producer, feed, trackChannelFreshness = primaryEvent)
+                val channel =
+                  handleMessage(
+                    msg,
+                    producer,
+                    feed,
+                    trackChannelFreshness = primaryEvent,
+                    recordSupplementalDelivery = share != null && !primaryEvent,
+                  )
                 if (feed.config.marketType == AlpacaMarketType.OPTIONS && channel in setOf("trade", "trades", "quote", "quotes")) {
                   lastOptionsMarketDataEventAt.set(Instant.ofEpochMilli(nowMs()))
                   starvationStatusPublished.set(false)
@@ -1225,7 +1248,10 @@ class ForwarderApp(
           }
         }
       } finally {
-        if (share != null) supplementalWsSymbolsByChannel.set(emptyMap())
+        if (share != null) {
+          supplementalWsSymbolsByChannel.set(emptyMap())
+          supplementalWsDeliveredAtMs.set(ConcurrentHashMap())
+        }
         tradesBackfill?.cancel()
         poller?.cancel()
         starvationMonitor?.cancel()
@@ -1694,6 +1720,7 @@ class ForwarderApp(
     producer: KafkaProducer<String, String>,
     feed: MarketDataFeedRuntimeState,
     trackChannelFreshness: Boolean = true,
+    recordSupplementalDelivery: Boolean = false,
   ): String? {
     if (msg is AlpacaCryptoMessage) {
       val event = msg.event
@@ -1763,7 +1790,17 @@ class ForwarderApp(
 
     val serializedSequence =
       if (trackChannelFreshness) feed.channelFreshness.recordSerializedEvent(env.channel, env.symbol) else null
-    sendKafka(producer, topic, env, env.channel, feed, serializedSequence, trackChannelFreshness)
+    val supplementalDeliveries = if (recordSupplementalDelivery) supplementalWsDeliveredAtMs.get() else null
+    sendKafka(
+      producer,
+      topic,
+      env,
+      env.channel,
+      feed,
+      serializedSequence,
+      trackChannelFreshness,
+      supplementalDeliveries = supplementalDeliveries,
+    )
     return env.channel
   }
 
@@ -1775,6 +1812,7 @@ class ForwarderApp(
     feed: MarketDataFeedRuntimeState? = null,
     serializedSequence: Long? = null,
     trackChannelFreshness: Boolean = true,
+    supplementalDeliveries: ConcurrentHashMap<Pair<String, String>, Long>? = null,
     onCompletion: ((Exception?) -> Unit)? = null,
   ) {
     val delivery = kafkaDeliveryObservation(env, marketDataChannel)
@@ -1807,6 +1845,14 @@ class ForwarderApp(
               serializedSequence,
               delivery.eventAt,
             )
+          }
+          if (supplementalDeliveries != null) {
+            delivery.channel?.let(::canonicalMarketDataChannel)?.let { canonicalChannel ->
+              val eventAtMs = delivery.eventAt.toEpochMilli()
+              supplementalDeliveries.merge(canonicalChannel to delivery.symbol, eventAtMs) { current, incoming ->
+                maxOf(current, incoming)
+              }
+            }
           }
           recordKafkaSuccess(feed)
         }

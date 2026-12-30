@@ -932,7 +932,11 @@ class LatestMarketDataTest {
           .getValue("trades")
           .jsonObject
       val requestedByChannel = mutableListOf<Pair<String, String>>()
-      val liveWs = mutableMapOf<String, Set<String>>("quotes" to setOf("AMD"), "trades" to setOf("AAPL"))
+      val liveWs =
+        mutableMapOf<String, Map<String, Long>>(
+          "quotes" to mapOf("AMD" to observedAt.toEpochMilli()),
+          "trades" to mapOf("AAPL" to observedAt.toEpochMilli()),
+        )
       val client =
         HttpClient(
           MockEngine { request ->
@@ -956,16 +960,18 @@ class LatestMarketDataTest {
           },
         )
       try {
+        var now = observedAt.toEpochMilli()
         val poller =
           LatestMarketDataPoller(
             requireNotNull(splitConfig.latestMarketData),
             splitConfig.alpacaBaseUrl,
             AlpacaRestClient(splitConfig, client),
-            nowMs = { observedAt.toEpochMilli() },
-            liveWebsocketSymbolsByChannel = { liveWs.toMap() },
+            nowMs = { now },
+            liveWebsocketEventAtMsByChannel = { liveWs.toMap() },
           )
         val delivered = mutableListOf<Envelope<JsonElement>>()
-        // Quotes channel is fully covered by supplemental WS so no HTTP request is issued; trades polls only AMD.
+        // Quotes channel is fully covered by a fresh Kafka-acked supplemental WS event so no HTTP request is issued;
+        // trades polls only AMD.
         poller.poll(SeqTracker()::next) { delivered += it }
         assertEquals(listOf("trades" to "AMD"), requestedByChannel)
         assertEquals(listOf("AMD"), delivered.map { it.symbol })
@@ -973,7 +979,20 @@ class LatestMarketDataTest {
         assertEquals(emptyList(), coveredState.unavailableSymbols["quotes"])
         assertEquals(emptyList(), coveredState.unavailableSymbols["trades"])
 
-        // When supplemental WS clears on disconnect, REST polling resumes immediately for AMD quote and AAPL trade.
+        // When a supplemental WS delivery ages past maximumAgeMs (10s), unavailability and REST polling resume.
+        now += 10_001
+        assertEquals(listOf("AMD"), poller.coverage().unavailableSymbols["quotes"])
+        assertEquals(listOf("AAPL", "AMD"), poller.coverage().unavailableSymbols["trades"])
+        requestedByChannel.clear()
+        poller.poll(SeqTracker()::next) { error("stale fixture sample must not publish") }
+        assertEquals(
+          listOf("quotes" to "AMD", "trades" to "AAPL,AMD"),
+          requestedByChannel.sortedBy { it.first },
+        )
+
+        // Reset clock to fixture time and clear supplemental WS deliveries (e.g. silent/never-delivered or disconnect):
+        // REST polling resumes immediately for AMD quote and AAPL trade.
+        now = observedAt.toEpochMilli()
         liveWs.clear()
         requestedByChannel.clear()
         delivered.clear()
