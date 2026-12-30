@@ -1156,7 +1156,13 @@ export const evaluateXenonPlanWithFullBasket = (
       const meta = symbolIndex === undefined ? undefined : symbols[symbolIndex]
       const atr10Bps = symbolIndex === undefined ? undefined : atr[symbolIndex]
       const originatingBar = bySymbol.get(order.symbol)?.get(originatingMinute)
-      if (symbolIndex === undefined || meta === undefined || atr10Bps === undefined || originatingBar === undefined) {
+      if (
+        symbolIndex === undefined ||
+        meta === undefined ||
+        atr10Bps === undefined ||
+        (observedRankingEnabled && (!Number.isFinite(atr10Bps) || atr10Bps <= 0)) ||
+        originatingBar === undefined
+      ) {
         return invalid(`Missing Xenon originating bar context for ${order.symbol}`)
       }
       const bar0ScRaw = bar0ScArray?.[symbolIndex]
