@@ -47,6 +47,7 @@ import {
   type XenonDirection,
   type XenonFeatureInputs,
 } from './v59-xenon-features'
+import { ObservedMarketSchema, type ObservedMarket } from './xenon-observed-market'
 import { UNAVAILABLE_PEER_CONTEXT } from './xenon-peer-context'
 import {
   UNAVAILABLE_TAPE_CONTEXT,
@@ -88,6 +89,51 @@ export const V59_SCORE_QUESTION_KEYS = Object.freeze([
   V59_XENON_QUESTION_NAMES.corridorClarity,
   V59_XENON_QUESTION_NAMES.tapeQuality,
 ] as const)
+
+export type V59XenonQuestionName = (typeof V59_XENON_QUESTION_NAMES)[keyof typeof V59_XENON_QUESTION_NAMES]
+
+/**
+ * Exhaustive, pairwise-disjoint mapping from every compact `candidate.observedMarket` field (27/27,
+ * covering all 14 `dorvud.technical-indicators-1m.v2` values plus price-window, quote, and volume context)
+ * to its single owning System One question in `v60_order_flow`.
+ */
+export const V60_ORDER_FLOW_OBSERVED_MARKET_FIELD_OWNER: Readonly<Record<keyof ObservedMarket, V59XenonQuestionName>> =
+  Object.freeze({
+    minuteBars: V59_XENON_QUESTION_NAMES.brokenTape,
+    technicalAvailability: V59_XENON_QUESTION_NAMES.brokenTape,
+    closeVsFastEma: V59_XENON_QUESTION_NAMES.favorableExcursion,
+    closeVsSlowEma: V59_XENON_QUESTION_NAMES.favorableExcursion,
+    fastVsSlowEma: V59_XENON_QUESTION_NAMES.favorableExcursion,
+    macdLevel: V59_XENON_QUESTION_NAMES.favorableExcursion,
+    macdVsSignal: V59_XENON_QUESTION_NAMES.favorableExcursion,
+    macdHistogram: V59_XENON_QUESTION_NAMES.favorableExcursion,
+    closeVsFiveMinuteWeightedClose: V59_XENON_QUESTION_NAMES.favorableExcursion,
+    closeVsSessionWeightedClose: V59_XENON_QUESTION_NAMES.favorableExcursion,
+    closeVsFiveMinuteVwap: V59_XENON_QUESTION_NAMES.vwapPosture,
+    closeVsSessionVwap: V59_XENON_QUESTION_NAMES.vwapPosture,
+    fiveMinuteVsSessionVwap: V59_XENON_QUESTION_NAMES.vwapPosture,
+    rsiRegime: V59_XENON_QUESTION_NAMES.exhaustionChase,
+    closeVsBollingerBands: V59_XENON_QUESTION_NAMES.exhaustionChase,
+    sessionRangeLocation: V59_XENON_QUESTION_NAMES.exhaustionChase,
+    bollingerBandwidth: V59_XENON_QUESTION_NAMES.tapeRegime,
+    realizedVolatility: V59_XENON_QUESTION_NAMES.tapeRegime,
+    lookbackPathEfficiency: V59_XENON_QUESTION_NAMES.tapeRegime,
+    recentFiveMinuteReturn: V59_XENON_QUESTION_NAMES.catalystConfirmed,
+    lookbackReturn: V59_XENON_QUESTION_NAMES.catalystConfirmed,
+    quoteVsLastClose: V59_XENON_QUESTION_NAMES.catalystConfirmed,
+    observedSpread: V59_XENON_QUESTION_NAMES.tapeQuality,
+    executionSideDepth: V59_XENON_QUESTION_NAMES.tapeQuality,
+    quoteDepthBalance: V59_XENON_QUESTION_NAMES.tapeQuality,
+    fiveMinuteVsEarlierTodayShareVolume: V59_XENON_QUESTION_NAMES.tapeQuality,
+    sessionVsHistoricalDollarVolume: V59_XENON_QUESTION_NAMES.tapeQuality,
+  })
+
+export const V60_ORDER_FLOW_OBSERVED_MARKET_QUESTION_NAMES: readonly V59XenonQuestionName[] = Object.freeze(
+  Array.from(new Set(Object.values(V60_ORDER_FLOW_OBSERVED_MARKET_FIELD_OWNER))),
+)
+const V60_ORDER_FLOW_OBSERVED_MARKET_QUESTION_SET: ReadonlySet<string> = new Set(
+  V60_ORDER_FLOW_OBSERVED_MARKET_QUESTION_NAMES,
+)
 
 export const XENON_QUESTION_SET_VERSIONS = Object.freeze(['v59', 'v60', 'v60_order_flow'] as const)
 export type XenonQuestionSetVersion = (typeof XENON_QUESTION_SET_VERSIONS)[number]
@@ -608,8 +654,11 @@ const buildV60OrderFlowQuestionsUncached = (
   reverseChoice: boolean,
 ): Record<string, V59XenonQuestion> => {
   const chart = '`chart`'
+  const candRef = '`candidate`'
   const observed = OBSERVED_MARKET_STATE_PATH
   const tape = '`candidate.tapeContext`'
+  const dirPhrase = side === 'LONG' ? 'upward long' : 'downward short'
+  const direction = side === 'LONG' ? 'upward' : 'downward'
   const names = V59_XENON_QUESTION_NAMES
   const questions = buildV60QuestionsUncached(side, evidenceMode, reverseChoice)
   if (side === 'SHORT') {
@@ -638,13 +687,82 @@ const buildV60OrderFlowQuestionsUncached = (
     }
   }
   if (evidenceMode === 'CHART_WITH_OBSERVED_MARKET') {
+    const regimeQ = questions[names.tapeRegime]
+    if (regimeQ?.type === 'choice') {
+      questions[names.tapeRegime] = {
+        ...regimeQ,
+        instructions: {
+          question: `Which tape regime best fits the latest completed candles in ${chart} given ${observed}?`,
+          inspect: [chart, observed],
+          focus:
+            'Use available band width, realized volatility, path efficiency, treating warming, gap, unavailable readings as unknown.',
+        },
+      }
+    }
+    const vwapQ = questions[names.vwapPosture]
+    if (vwapQ?.type === 'choice') {
+      questions[names.vwapPosture] = {
+        ...vwapQ,
+        instructions: {
+          question: `Which VWAP posture best fits the latest candles relative to the amber curve in ${chart} given ${observed}?`,
+          inspect: [chart, candRef, observed],
+          focus: `Use available short-window VWAP, session VWAP posture in ${observed}, treating missing, warming, zero-volume, gap readings as unknown.`,
+        },
+      }
+    }
+    const catalystQ = questions[names.catalystConfirmed]
+    if (catalystQ?.type === 'noul') {
+      questions[names.catalystConfirmed] = {
+        ...catalystQ,
+        instructions: {
+          question: `In ${chart}, do the latest completed candles confirm the ${dirPhrase} sleeve thesis in ${candRef} given ${observed}?`,
+          inspect: [chart, candRef, observed],
+          focus:
+            'Use available recent return, lookback return, latest quote relative to close, treating warming, gap, unavailable readings as unknown.',
+        },
+      }
+    }
+    const excursionQ = questions[names.favorableExcursion]
+    if (excursionQ?.type === 'noul') {
+      questions[names.favorableExcursion] = {
+        ...excursionQ,
+        instructions: {
+          question: `Does the current move in ${chart} show sustained ${direction} momentum in ${observed}?`,
+          inspect: [chart, observed],
+          focus:
+            'Use available moving averages, MACD trend, weighted closes, treating warming, zero-volume, gap, unavailable readings as unknown.',
+        },
+      }
+    }
+    const exhaustionQ = questions[names.exhaustionChase]
+    if (exhaustionQ?.type === 'noul') {
+      questions[names.exhaustionChase] = {
+        ...exhaustionQ,
+        instructions: {
+          question: `In ${chart}, is this ${dirPhrase} entry chasing an exhausted vertical move given ${observed}?`,
+          inspect: [chart, observed],
+          focus:
+            'Use available RSI stretch, Bollinger band position, session range extreme, treating warming, gap, unavailable readings as unknown.',
+        },
+      }
+    }
+    const brokenTapeQ = questions[names.brokenTape]
+    if (brokenTapeQ?.type === 'noul') {
+      questions[names.brokenTape] = {
+        ...brokenTapeQ,
+        instructions: {
+          ...brokenTapeQ.instructions,
+          focus: `Use minute bar coverage in ${observed}, excluding session boundaries, ignoring warming, partial, missing indicator availability.`,
+        },
+      }
+    }
     questions[names.tapeQuality] = {
       type: 'score',
       instructions: {
         question: `How strong is trading participation in ${chart} given ${tape} with ${observed}?`,
         inspect: [chart, tape, observed],
         focus:
-          'Weigh available volume, spread, executable depth, sampled venue order flow as partial context, treating missing flow as unknown, print placement as descriptive.',
+          'Weigh available recent share volume, session dollar volume, spread, executable depth, quote depth balance, sampled venue order flow as partial context, treating missing flow as unknown, print placement as descriptive.',
       },
       criteria: [
         { what: 'Almost no participation', examples: ['Isolated prints amid empty volume bars'] },
@@ -656,6 +774,58 @@ const buildV60OrderFlowQuestionsUncached = (
     }
   }
   return questions
+}
+
+const candidatePaths = ['observedMarket', 'tapeContext', 'marketContext', 'peerContext'] as const
+const referencesPath = (value: unknown, path: string): boolean => {
+  if (typeof value === 'string') return value.includes(path)
+  return typeof value === 'object' && value !== null && Object.values(value).some((item) => referencesPath(item, path))
+}
+
+const lintObservedMarketGrounding = (
+  questions: Readonly<Record<string, unknown>>,
+  checkStaticMap: boolean,
+  issues: SingleStageJaggednessLintIssue[],
+): void => {
+  if (checkStaticMap) {
+    for (const fieldKey of Object.keys(ObservedMarketSchema.fields)) {
+      if (!Object.hasOwn(V60_ORDER_FLOW_OBSERVED_MARKET_FIELD_OWNER, fieldKey)) {
+        issues.push({
+          code: 'observed_market_grounding',
+          path: `$.observedMarket.${fieldKey}`,
+          detail: `ObservedMarket field ${fieldKey} lacks an owning v60_order_flow question`,
+        })
+      }
+    }
+  }
+  for (const owner of V60_ORDER_FLOW_OBSERVED_MARKET_QUESTION_NAMES) {
+    const rawQ = questions[owner]
+    const inst =
+      typeof rawQ === 'object' && rawQ !== null && !Array.isArray(rawQ)
+        ? (rawQ as Record<string, unknown>)['instructions']
+        : undefined
+    const instObj =
+      typeof inst === 'object' && inst !== null && !Array.isArray(inst) ? (inst as Record<string, unknown>) : undefined
+    const inspect = instObj !== undefined && Array.isArray(instObj['inspect']) ? instObj['inspect'] : []
+    const focus = instObj !== undefined && typeof instObj['focus'] === 'string' ? instObj['focus'].trim() : ''
+    if (!inspect.includes(OBSERVED_MARKET_STATE_PATH) || focus.length === 0) {
+      issues.push({
+        code: 'observed_market_grounding',
+        path: `$.questions.${owner}`,
+        detail: `v60_order_flow owner ${owner} must inspect ${OBSERVED_MARKET_STATE_PATH} with non-empty focus`,
+      })
+    }
+  }
+  for (const [name, rawQ] of Object.entries(questions)) {
+    if (V60_ORDER_FLOW_OBSERVED_MARKET_QUESTION_SET.has(name)) continue
+    if (referencesPath(rawQ, OBSERVED_MARKET_STATE_PATH)) {
+      issues.push({
+        code: 'observed_market_overlap',
+        path: `$.questions.${name}`,
+        detail: `Non-owning v60_order_flow question ${name} must not reference ${OBSERVED_MARKET_STATE_PATH}`,
+      })
+    }
+  }
 }
 
 const memoizedV60OrderFlowQuestions = new Map<string, Record<string, V59XenonQuestion>>()
@@ -678,6 +848,9 @@ const buildV60OrderFlowQuestionsCached = (
     },
     issues,
   )
+  if (evidenceMode === 'CHART_WITH_OBSERVED_MARKET') {
+    lintObservedMarketGrounding(built, true, issues)
+  }
   if (issues.length > 0) {
     throw new Error(
       `Static v60_order_flow question template failed jaggedness lint: ${issues.map((i) => `${i.code}@${i.path}`).join(', ')}`,
@@ -724,10 +897,10 @@ export const v60OrderFlowXenonJevPolicyHash = Result.getOrThrow(
   }),
 )
 
-const candidatePaths = ['observedMarket', 'tapeContext', 'marketContext', 'peerContext'] as const
-const referencesPath = (value: unknown, path: string): boolean => {
-  if (typeof value === 'string') return value.includes(path)
-  return typeof value === 'object' && value !== null && Object.values(value).some((item) => referencesPath(item, path))
+const isOrderFlowCandidateRecord = (candidate: Record<string, unknown>): boolean => {
+  if (candidate['sleeveFamily'] === 'OPENING_MOMENTUM_PAIR') return true
+  const tape = candidate['tapeContext']
+  return typeof tape === 'object' && tape !== null && !Array.isArray(tape) && 'sampledQuoteFlowCoverage' in tape
 }
 
 export const lintV59XenonJevRequest = (request: unknown): readonly SingleStageJaggednessLintIssue[] => {
@@ -845,19 +1018,42 @@ export const lintV59XenonJevRequest = (request: unknown): readonly SingleStageJa
       : undefined
   const candidate =
     typeof candidateObj === 'object' && candidateObj !== null ? (candidateObj as Record<string, unknown>) : {}
-  if (typeof obj['questions'] === 'object' && obj['questions'] !== null) {
+  if (typeof obj['questions'] === 'object' && obj['questions'] !== null && !Array.isArray(obj['questions'])) {
+    const questionsObj = obj['questions'] as Record<string, unknown>
     for (const field of candidatePaths) {
       const value = candidate[field]
-      if (typeof value === 'object' && value !== null && !Array.isArray(value)) continue
-      for (const [name, rawQ] of Object.entries(obj['questions'])) {
-        if (referencesPath(rawQ, '`candidate.' + field + '`')) {
+      const token = '`candidate.' + field + '`'
+      const hasObject = typeof value === 'object' && value !== null && !Array.isArray(value)
+      for (const [name, rawQ] of Object.entries(questionsObj)) {
+        if (!hasObject && referencesPath(rawQ, token)) {
           issues.push({
             code: 'state_path',
             path: '$.questions.' + name,
             detail: 'Question references candidate.' + field + ' when state.candidate.' + field + ' is absent',
           })
         }
+        const inst =
+          typeof rawQ === 'object' && rawQ !== null && !Array.isArray(rawQ)
+            ? (rawQ as Record<string, unknown>)['instructions']
+            : undefined
+        if (typeof inst !== 'object' || inst === null || Array.isArray(inst)) continue
+        const instObj = inst as Record<string, unknown>
+        const textMentions =
+          (typeof instObj['question'] === 'string' && instObj['question'].includes(token)) ||
+          (typeof instObj['focus'] === 'string' && instObj['focus'].includes(token))
+        if (textMentions && (!Array.isArray(instObj['inspect']) || !instObj['inspect'].includes(token))) {
+          issues.push({
+            code: 'inspect_path',
+            path: '$.questions.' + name,
+            detail: 'Question text cites ' + token + ' without listing it in instructions.inspect',
+          })
+        }
       }
+    }
+    const observed = candidate['observedMarket']
+    const hasObserved = typeof observed === 'object' && observed !== null && !Array.isArray(observed)
+    if (hasObserved && isOrderFlowCandidateRecord(candidate)) {
+      lintObservedMarketGrounding(questionsObj, false, issues)
     }
   }
 
