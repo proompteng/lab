@@ -528,6 +528,9 @@ describe('Jev exit advice integration with position protection', () => {
           yield* TestClock.adjust(550)
           calls += 1
           const { request, requestHash } = Result.getOrThrow(prepareJevRequest(rawRequest))
+          expect(request.state).toHaveProperty('technical')
+          expect(request.state).toHaveProperty('tape')
+          expect(request.state).toHaveProperty('market')
           const raw = makeRawAdviceResponse(request)
           const decoded = Result.getOrThrow(decodeJevResponse(request, raw))
           const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
