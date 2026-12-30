@@ -1108,6 +1108,14 @@ export const makeKafkaMarketProjection = (
                 offset: record.offset,
               })
               Queue.offerUnsafe(progress, undefined)
+              if (projection.technicalRejections !== previousProjection.technicalRejections)
+                yield* Effect.logWarning('Kafka technical feature withheld', {
+                  epoch,
+                  topic: record.topic,
+                  partition: record.partition,
+                  offset: record.offset,
+                  rejection: projection.technicalRejections.at(-1),
+                })
               if (projection.webull.rejections !== previousProjection.webull.rejections)
                 yield* Effect.logWarning('Kafka Webull context withheld', {
                   epoch,
