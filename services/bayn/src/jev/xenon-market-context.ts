@@ -581,6 +581,7 @@ export const extractObservedBenchmarkTechnicalEvidence = (
       vwapSessionStatus: TechnicalReadiness.Ready,
     }
   }
+  if (!spyHasGaps && vwapSession.status === TechnicalReadiness.Ready) return unavailable()
   return {
     schemaVersion: XENON_BENCHMARK_TECHNICAL_EVIDENCE_SCHEMA_VERSION,
     symbol: 'SPY',
