@@ -48,6 +48,18 @@ test('exact time ties retain the final source row and other symbols cannot chang
   expect(latest(trades).state.latestTrade?.price).toBe(99)
 })
 
+test('a reordered raw bucket and the signal use the same source offset for simultaneous prints', () => {
+  const earlier = { ...trade('29:59.110', 102), sourceOffset: '99' }
+  const later = { ...trade('29:59.11', 104), sourceOffset: '100' }
+  for (const rows of [
+    [earlier, later],
+    [later, earlier],
+  ]) {
+    expect(latest(rows).state.latestTrade?.price).toBe(104)
+    expect(bucket(rows)?.closePriceMicros).toBe('104000000')
+  }
+})
+
 test('mutating a working tape cannot poison a frozen decision or a replay attachment', () => {
   const trades = mixed.slice(0, 1)
   const working = { ...snapshot, trades }

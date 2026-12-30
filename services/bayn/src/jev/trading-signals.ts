@@ -36,12 +36,12 @@ import { marketContextForCandidate } from './xenon-market-context'
 import {
   computeObservedMarketBarContext,
   observedMarketForCandidate,
+  parseUtcNanos,
   type ObservedMarketQuoteInput,
 } from './xenon-observed-market'
 import { buildPeerContextIndex, peerContextFromIndex, type PeerContextIndex } from './xenon-peer-context'
 import type { XenonOrderTag } from './v59-xenon-jev-questions'
 import { regularEquitySessions } from '../market-hours'
-import { exchangeSessions } from '../market-hours'
 import { effectiveCryptoFeeTier } from '../broker/crypto-fees'
 import type { Fill } from '../execution/contracts'
 import {
@@ -55,25 +55,34 @@ import {
 import { jevMarketForSymbol } from './markets'
 import { isContinuousMarket } from '../market-hours'
 import { rollingValues } from '../market-data/features/native-feature'
-import { compareIntradayInstants, intradayAgeNanos, intradayInstantNanos } from '../market-data/intraday/time'
+import { intradayInstantNanos, millisecondsAsNanos } from '../market-data/intraday/time'
+import { compareRecords } from '../market-data/intraday/verification'
 import { missingMinuteBars } from '../market-data/streaming/inputs'
 import { isCryptoMarketFeature } from '../market-data/features/crypto-contract'
 import { marketHistoryMinutes } from '../market-data/history'
 import { utcInstantFromEpochMillis } from '../time'
 import { createInternalSlot } from '../internal-brand'
 import { isFrozenEvidence } from '../immutable-evidence'
-import { BigDecimal, Result, Schema } from 'effect'
+import { Result, Schema } from 'effect'
 
-import { numberToMicros, priceNumberToMicros, scaledNumber } from '../strategy/execution-model/fixed-point'
+import {
+  matchesObservedIexSource,
+  signalIndicatorName,
+  signalPriceMicros,
+  signalWindowStatistics,
+} from './signal-window'
+import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { type StrategyMarketSnapshot, type VerifiedStrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 
 import {
   IntradayBenchmarkEvidencePolicy,
+  type IntradayRecordIdentity,
   usesCompletedBarBenchmark,
   usesOptionalSpyBars,
   usesWindowTradeEvidence,
   usesOptionalTradeEvidence,
 } from '../market-data/intraday/model'
+import { intradayAgeNanos } from '../market-data/intraday/time'
 import { canonicalHashV1Result } from '../hash'
 import { quantityFromNumber } from '../quantity'
 import { strictParseOptions } from '../schemas'
@@ -92,7 +101,7 @@ import {
   type PreparedJevBatchCandidate,
   type PreparedJevBatchPlan,
 } from './batch'
-import { prepareJevEvaluationRequest, type JevEvaluationRequest } from './evidence'
+import { decodeJevEvaluationRequest, prepareJevEvaluationRequest, type JevEvaluationRequest } from './evidence'
 import {
   isOwnedJevObservation,
   reproduceDecodedJevCandidateObservation,
@@ -168,6 +177,7 @@ interface SnapshotSignalIndex {
         JevContractError | Result.Result.Failure<ReturnType<typeof signalPriceMicros>>
       >
     | undefined
+  observedMacroContextResult: SnapshotSignalIndex['equityMacroContextResult']
   peerContextIndexes: Map<string, PeerContextIndex | null> | undefined
 }
 
@@ -209,6 +219,7 @@ const buildSnapshotSignalIndex = (snapshot: StrategyMarketSnapshot): SnapshotSig
     latestTradeBySymbol: undefined,
     webullBarsResult: undefined,
     equityMacroContextResult: undefined,
+    observedMacroContextResult: undefined,
     peerContextIndexes: undefined,
   }
 }
@@ -261,7 +272,7 @@ const indexedLatestTrades = (
   const latestTradeBySymbol = new Map<string, SnapshotTrade>()
   for (const trade of snapshot.trades) {
     const current = latestTradeBySymbol.get(trade.symbol)
-    if (current === undefined || compareIntradayInstants(current.eventAt, trade.eventAt) <= 0) {
+    if (current === undefined || compareRecords(current, trade) <= 0) {
       latestTradeBySymbol.set(trade.symbol, trade)
     }
   }
@@ -288,11 +299,45 @@ const signalIndexFor = (snapshot: StrategyMarketSnapshot): SnapshotSignalIndex =
   return built
 }
 
-const indexedEquityMacroContext = (snapshot: StrategyMarketSnapshot, index: SnapshotSignalIndex) => {
-  if (index.equityMacroContextResult !== undefined) return index.equityMacroContextResult
+const observedIexTime = (record: IntradayRecordIdentity, symbol: string, index: SnapshotSignalIndex): bigint | null => {
+  const manifest = index.manifestRef
+  const event = parseUtcNanos(record.eventAt)
+  const ingested = parseUtcNanos(record.ingestedAt)
+  const cutoff = millisecondsAsNanos(index.observedMs)
+  if (
+    record.symbol !== symbol ||
+    !index.symbols.has(symbol) ||
+    record.marketSession !== 'regular' ||
+    !matchesObservedIexSource(record, manifest) ||
+    event === null ||
+    event < millisecondsAsNanos(index.rangeStartMs) ||
+    event > cutoff ||
+    ingested === null ||
+    ingested > cutoff
+  )
+    return null
+  return event
+}
+
+const indexedEquityMacroContext = (snapshot: StrategyMarketSnapshot, index: SnapshotSignalIndex, observed: boolean) => {
+  const key = observed ? 'observedMacroContextResult' : 'equityMacroContextResult'
+  if (index[key] !== undefined) return index[key]
   const computed = Result.gen(function* () {
+    const spy = indexedBarsBySymbol(snapshot, index).get('SPY')?.bars ?? []
+    const causal = observed
+      ? spy.filter((bar) => {
+          const event = observedIexTime(bar, 'SPY', index)
+          return (
+            bar.final &&
+            event !== null &&
+            event % 60_000_000_000n === 0n &&
+            event < millisecondsAsNanos(index.rangeEndMs) &&
+            !index.excludedSymbolSet.has('SPY')
+          )
+        })
+      : spy
     const spyBars = yield* Result.all(
-      (indexedBarsBySymbol(snapshot, index).get('SPY')?.bars ?? []).map((bar) =>
+      causal.map((bar) =>
         signalPriceMicros(bar.close, 'SPY close').pipe(
           Result.map((close) => ({
             symbol: bar.symbol,
@@ -304,7 +349,7 @@ const indexedEquityMacroContext = (snapshot: StrategyMarketSnapshot, index: Snap
     )
     return yield* equityMacroContext(spyBars, snapshot.manifest.observedAt)
   })
-  index.equityMacroContextResult = computed
+  index[key] = computed
   return computed
 }
 
@@ -328,6 +373,7 @@ const indexedPeerContext = (
   let peerIndex = indexes.get(key)
   if (peerIndex === undefined && !indexes.has(key)) {
     peerIndex = buildPeerContextIndex({
+      source: snapshot.manifest,
       sessionOpenAt: params.sessionOpenAt,
       windowEndMs: index.rangeEndMs,
       observedAt: snapshot.manifest.observedAt,
@@ -354,13 +400,6 @@ const indexedWebullEntryContext = (snapshot: StrategyMarketSnapshot, index: Snap
     ),
   )
 }
-
-export const signalPriceMicros = (value: number, field: string) =>
-  Result.gen(function* () {
-    yield* numberToMicros(value, field)
-    const rounded = BigDecimal.round(BigDecimal.fromNumberUnsafe(value), { scale: 6, mode: 'half-ceil' })
-    return yield* scaledNumber(Number(BigDecimal.scale(rounded, 6).value), field, 1)
-  })
 
 export const jevEntryQuoteExclusion = (
   quote: NonNullable<StrategyMarketSnapshot['latestQuotes'][string]>,
@@ -468,7 +507,7 @@ const jevBarSignalFor = (
     const series = indexedBarsBySymbol(snapshot, index).get(symbol)
     if (!index.symbols.has(symbol) || rolling === undefined || series === undefined || series.bars.length === 0)
       return yield* unavailable('Jev benchmark requires verified rolling features and completed bars')
-    const { bars, eventMs, byEventMs } = series
+    const { bars, eventMs } = series
     const technical = index.technicalBySymbol.get(symbol)
     const recordedTechnicalValues = isCryptoMarketFeature(rolling.value)
       ? rolling.value.material.technical
@@ -478,10 +517,7 @@ const jevBarSignalFor = (
         ? null
         : Object.fromEntries(
             Object.entries(recordedTechnicalValues).map(([name, scalar]) => [
-              name
-                .replace(/PriceMicros$/, 'PriceUsd')
-                .replace('rsi14Micros', 'rsi14')
-                .replace('realizedVolatility60ReturnsPpm', 'realizedVolatility60ReturnsRatio'),
+              signalIndicatorName(name),
               { status: scalar.status, value: scalar.value === null ? null : Number(scalar.value) / 1_000_000 },
             ]),
           )
@@ -502,19 +538,6 @@ const jevBarSignalFor = (
     if (first === undefined || last === undefined) return yield* unavailable('Jev rolling signal window is empty')
     if (windowEventMs[windowBars.length - 1] !== rangeEndMs - 60_000)
       return yield* unavailable('Jev signals require the latest completed minute')
-    const returnsBps: Record<string, number | null> = {}
-    for (const minutes of [1, 5, 15, 30]) {
-      const reference = byEventMs.get(rangeEndMs - minutes * 60_000)
-      returnsBps[String(minutes)] = reference === undefined ? null : (last.close / reference.open - 1) * 10_000
-    }
-    const midpoint = rangeEndMs - 15 * 60_000
-    const earlyStart = midpoint - 15 * 60_000
-    let earlyCount = 0
-    let earlyVolume = 0
-    let recentCount = 0
-    let recentVolume = 0
-    const minuteReturns: number[] = []
-    let minuteReturnSum = 0
     const isCrypto = isCryptoMarketFeature(rolling.value)
     let cryptoHigh = -Infinity
     let cryptoLow = Infinity
@@ -522,19 +545,6 @@ const jevBarSignalFor = (
     const bars1m = Array.from({ length: windowBars.length }, (_, i) => {
       const bar = windowBars[i]!
       const ms = windowEventMs[i]!
-      if (ms >= earlyStart && ms < midpoint) {
-        earlyCount += 1
-        earlyVolume += bar.volume
-      }
-      if (ms >= midpoint) {
-        recentCount += 1
-        recentVolume += bar.volume
-      }
-      if (i > 0 && ms - windowEventMs[i - 1]! === 60_000) {
-        const ret = Math.log(bar.close / windowBars[i - 1]!.close)
-        minuteReturns.push(ret)
-        minuteReturnSum += ret
-      }
       if (isCrypto) {
         if (bar.high > cryptoHigh) cryptoHigh = bar.high
         if (bar.low < cryptoLow) cryptoLow = bar.low
@@ -551,13 +561,6 @@ const jevBarSignalFor = (
         tradeCount: bar.tradeCount,
       }
     })
-    let volatilityBps: number | null = null
-    if (minuteReturns.length > 0) {
-      const mean = minuteReturnSum / minuteReturns.length
-      let sqSum = 0
-      for (const value of minuteReturns) sqSum += (value - mean) ** 2
-      volatilityBps = Math.sqrt(sqSum / minuteReturns.length) * 10_000
-    }
     const values = isCrypto
       ? {
           reference: first.open,
@@ -588,19 +591,18 @@ const jevBarSignalFor = (
           rangeLow: values.low,
           totalVolume: values.volume,
         },
-        returnsBps,
-        minuteLogReturnVolatilityBps: volatilityBps,
-        recent15mVolumeToPrior15m:
-          earlyCount !== 15 || recentCount !== 15 || earlyVolume === 0 ? null : recentVolume / earlyVolume,
+        ...signalWindowStatistics(bars1m),
         technicalIndicators: technicalValues,
         technicalAvailability: recordedTechnicalValues === undefined ? 'UNAVAILABLE' : 'RECORDED',
       },
     }
   })
 
-export const jevSignalFor = (snapshot: StrategyMarketSnapshot, symbol: string) => {
-  const index = signalIndexFor(snapshot)
-  return Result.gen(function* () {
+export const jevSignalFor = (snapshot: StrategyMarketSnapshot, symbol: string) =>
+  indexedSignalFor(snapshot, symbol, signalIndexFor(snapshot))
+
+const indexedSignalFor = (snapshot: StrategyMarketSnapshot, symbol: string, index: SnapshotSignalIndex) =>
+  Result.gen(function* () {
     const manifest = snapshot.manifest
     if (index.exclusionsBySymbol.has(symbol))
       return yield* unavailable('Jev signal subject is excluded or outside the verified snapshot')
@@ -637,7 +639,6 @@ export const jevSignalFor = (snapshot: StrategyMarketSnapshot, symbol: string) =
       },
     }
   })
-}
 
 export const jevBenchmarkSignalFor = (snapshot: StrategyMarketSnapshot, symbol: string) =>
   Result.gen(function* () {
@@ -723,28 +724,40 @@ export const commonMomentumPrices = (
     }
   })
 
+interface TradingSignalSource {
+  readonly protocol: JevProtocol | typeof RetainedVisualJevProtocolSchema.Type
+  readonly equityShortEligibility?: Readonly<Record<string, EquityShortEligibility>>
+  readonly portfolio: JevPortfolio
+}
+
 // Shared deterministic material preserves v38 reconstruction; each caller applies its own strict version decoder.
 export const jevTradingSignalRequestMaterial = (
   snapshot: StrategyMarketSnapshot,
   symbol: string,
-  native: {
-    readonly protocol: JevProtocol | typeof RetainedVisualJevProtocolSchema.Type
-    readonly equityShortEligibility?: Readonly<Record<string, EquityShortEligibility>>
-    readonly portfolio: JevPortfolio
-  },
+  native: TradingSignalSource,
   selectionPolicy: EntryAblationSelection | null,
+) => indexedRequestMaterial(snapshot, symbol, native, selectionPolicy, signalIndexFor(snapshot), false)
+
+const indexedRequestMaterial = (
+  snapshot: StrategyMarketSnapshot,
+  symbol: string,
+  native: TradingSignalSource,
+  selectionPolicy: EntryAblationSelection | null,
+  index: SnapshotSignalIndex,
+  observedXenon: boolean,
 ) =>
   Result.gen(function* () {
     if (native.portfolio.purpose !== JevPurpose.Entry)
       return yield* unavailable(
         'Model inference is restricted to flat entry observations; held positions use their bound exit policy',
       )
-    const index = signalIndexFor(snapshot)
-    const candidate = yield* jevSignalFor(snapshot, symbol)
-    const continuous = isContinuousMarket(snapshot.manifest.calendar)
+    const candidate = yield* indexedSignalFor(snapshot, symbol, index)
+    const { calendar, sessionDate } = snapshot.manifest
+    const continuous = isContinuousMarket(calendar)
+    // Legacy request hashes include the wider IEX capture envelope.
     const session = continuous
       ? undefined
-      : exchangeSessions(snapshot.manifest.calendar).find((entry) => entry.date === snapshot.manifest.sessionDate)
+      : (observedXenon ? regularEquitySessions(calendar) : calendar.sessions).find(({ date }) => date === sessionDate)
     if (!continuous && session === undefined)
       return yield* unavailable('Jev signal snapshot has no matching market session')
     const observed = index.observedMs
@@ -833,7 +846,7 @@ export const jevTradingSignalRequestMaterial = (
           }
         : undefined
     const webullContext = yield* indexedWebullEntryContext(snapshot, index, symbol)
-    const macro = composite ? yield* indexedEquityMacroContext(snapshot, index) : undefined
+    const macro = composite ? yield* indexedEquityMacroContext(snapshot, index, observedXenon) : undefined
     return {
       ...(selectionPolicy === null
         ? { schemaVersion: 'bayn.entry-inference-input.v8' }
@@ -1218,7 +1231,12 @@ const openingHistoryFor = (
 export const xenonV59RequestFromObservation = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   ctx: XenonCandidateFeatureContext,
-  index: SignalIndex = signalIndexFor(observation.snapshot),
+) => indexedXenonRequest(observation, ctx, signalIndexFor(observation.snapshot))
+
+const indexedXenonRequest = (
+  observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
+  ctx: XenonCandidateFeatureContext,
+  index: SignalIndex,
   precomputedOpeningHistory?: ReturnType<typeof openingHistoryFor>,
 ) =>
   Result.gen(function* () {
@@ -1226,6 +1244,15 @@ export const xenonV59RequestFromObservation = (
     const { snapshot } = observation
     const quote = snapshot.latestQuotes[symbol]
     if (quote === undefined) return yield* unavailable('Xenon v59 requires a current quote for each candidate leg')
+    if (ctx.observedRanking === true) {
+      const trade = indexedLatestTrades(snapshot, index).get(symbol)
+      if (
+        observation.observedAt !== snapshot.manifest.observedAt ||
+        observedIexTime(quote, symbol, index) === null ||
+        (trade !== undefined && observedIexTime(trade, symbol, index) === null)
+      )
+        return yield* unavailable('Observed Xenon pricing does not belong to this IEX source cut')
+    }
     const wideRecovered = (yield* jevEntryQuoteExclusion(quote)) === JevEntryExclusion.Spread
     const spreadBps =
       quote.bidPrice > 0 && quote.askPrice >= quote.bidPrice
@@ -1236,7 +1263,7 @@ export const xenonV59RequestFromObservation = (
     const observedQuote: ObservedMarketQuoteInput | undefined =
       ctx.observedRanking === true
         ? {
-            symbol: quote.symbol ?? symbol,
+            symbol: quote.symbol,
             bidPrice: quote.bidPrice,
             askPrice: quote.askPrice,
             bidSize: quote.bidSize,
@@ -1259,10 +1286,15 @@ export const xenonV59RequestFromObservation = (
     const openingHistory = precomputedOpeningHistory ?? openingHistoryFor(observation, ctx, index)
     if (openingHistory === null)
       return yield* unavailable('Missing history or price discontinuity at the Xenon open for ' + symbol)
-    const material = yield* jevTradingSignalRequestMaterial(snapshot, symbol, observation, null)
-    const candidateState = material.numericalState['candidate']
-    if (typeof candidateState !== 'object' || candidateState === null)
-      return yield* unavailable(`Xenon v59 candidate state missing for ${symbol}`)
+    const material = yield* indexedRequestMaterial(
+      snapshot,
+      symbol,
+      observation,
+      null,
+      index,
+      ctx.observedRanking === true,
+    )
+    const candidateState = material.numericalState.candidate
     const { latestIexBar } = built
     const supplemental =
       latestIexBar === undefined
@@ -1295,7 +1327,13 @@ export const xenonV59RequestFromObservation = (
       chartSource: { ...material.chartSource, bars: built.bars },
       numericalState: {
         ...material.numericalState,
-        candidate: { ...(candidateState as Record<string, unknown>), bars1m: built.bars },
+        candidate: {
+          ...candidateState,
+          bars1m: built.bars,
+          ...(built.context.featureInputs.observedMarket?.technicalAvailability === 'MISSING'
+            ? { technicalIndicators: null, technicalAvailability: 'UNAVAILABLE' }
+            : {}),
+        },
         xenonCandidate: {
           ...built.context,
           featureInputs: { ...built.context.featureInputs, ...supplemental },
@@ -1342,7 +1380,6 @@ const buildXenonV59CandidateContext = (
       return yield* unavailable('Xenon v59 requires a regular equity session definition')
     const openMs = Date.parse(regularSession.openAt)
     const openNanos = ctx.observedRanking === true ? intradayInstantNanos(regularSession.openAt) : 0n
-    const observedAtNanos = ctx.observedRanking === true ? intradayInstantNanos(snapshot.manifest.observedAt) : 0n
     const series = indexedBarsBySymbol(snapshot, index).get(ctx.order.symbol)
     const symbolBars = series?.bars ?? []
     const symbolEventMs = series?.eventMs ?? []
@@ -1353,12 +1390,7 @@ const buildXenonV59CandidateContext = (
       const minuteIndex = (symbolEventMs[i]! - openMs) / 60_000
       if (!Number.isInteger(minuteIndex) || minuteIndex < 0 || minuteIndex > ctx.signalMinute) continue
       if (ctx.observedRanking === true) {
-        if (
-          bar.symbol !== ctx.order.symbol ||
-          bar.marketSession !== 'regular' ||
-          intradayInstantNanos(bar.eventAt) !== openNanos + BigInt(minuteIndex) * 60_000_000_000n ||
-          intradayInstantNanos(bar.ingestedAt) > observedAtNanos
-        ) {
+        if (observedIexTime(bar, ctx.order.symbol, index) !== openNanos + BigInt(minuteIndex) * 60_000_000_000n) {
           continue
         }
         if (byMinute.has(minuteIndex)) {
@@ -1546,7 +1578,7 @@ const xenonV59RequestForSymbol = (
     Result.flatMap((contexts) => {
       const ctx = contexts.find((entry) => entry.order.symbol === symbol)
       if (ctx === undefined) return unavailable(`No Xenon v2d candidate leg for ${symbol}`)
-      return xenonV59RequestFromObservation(observation, ctx, index)
+      return indexedXenonRequest(observation, ctx, index)
     }),
   )
 }
@@ -1571,11 +1603,14 @@ export const reproduceJevRequestFromObservation = (
   )
 
 export const reproduceJevRequestFromVerifiedObservation = (
-  request: JevEvaluationRequest,
+  inputRequest: JevEvaluationRequest,
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   options?: JevTradingSignalOptions,
 ) =>
   Result.gen(function* () {
+    const request = isV60PaperXenonProtocol(observation.protocol)
+      ? yield* decodeJevEvaluationRequest(inputRequest)
+      : inputRequest
     if (
       request.cycleId !== observation.cycleId ||
       request.authorityGenerationHash !== observation.authorityGenerationHash ||
@@ -1853,7 +1888,7 @@ const batchFromObservation = (
       }
       const finalPrepared =
         xenonJevFilter && xenonV59Context !== undefined
-          ? yield* xenonV59RequestFromObservation(observation, xenonV59Context, index, openingHistory)
+          ? yield* indexedXenonRequest(observation, xenonV59Context, index, openingHistory)
           : prepared
       if (finalPrepared === undefined) {
         candidates.push({
@@ -1921,7 +1956,7 @@ export interface PreparedJevBatch {
 // on a retry. Keep their original binding private to the in-memory preparation.
 const preparedBatchInputs = createInternalSlot<string | null>('bayn.jev.preparedBatch')
 
-export const isPreparedJevBatch = (batch: PreparedJevBatch) => preparedBatchInputs.has(batch)
+export const isPreparedJevBatch = (batch: unknown): batch is PreparedJevBatch => preparedBatchInputs.has(batch)
 
 const signalInputsHash = (options?: JevTradingSignalOptions) =>
   canonicalHashV1Result(pickJevTradingSignalOptions(options) ?? {}).pipe(

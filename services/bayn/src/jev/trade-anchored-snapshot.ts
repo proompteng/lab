@@ -1,6 +1,6 @@
 import { Result } from 'effect'
 
-import { compareIntradayInstants } from '../market-data/intraday/time'
+import { compareRecords } from '../market-data/intraday/verification'
 import { trailing5sTradeBucketsForSnapshot, type StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { JevContractError } from './contract'
@@ -20,7 +20,7 @@ export const trailing5sTradeBucketForSymbol = (
     let high = 0n
     let low = 0n
     let close = 0n
-    let closeAt: string | undefined
+    let latest: (typeof snapshot.trades)[number] | undefined
     let tradeCount = 0
     for (const trade of snapshot.trades) {
       if (trade.symbol !== symbol) continue
@@ -31,8 +31,8 @@ export const trailing5sTradeBucketForSymbol = (
       if (high === 0n || price > high) high = price
       if (low === 0n || price < low) low = price
       tradeCount++
-      if (closeAt === undefined || compareIntradayInstants(closeAt, trade.eventAt) <= 0) {
-        closeAt = trade.eventAt
+      if (latest === undefined || compareRecords(latest, trade) <= 0) {
+        latest = trade
         close = price
       }
     }

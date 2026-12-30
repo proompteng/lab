@@ -1,4 +1,4 @@
-import { BigDecimal, Result, Schema } from 'effect'
+import { Result, Schema } from 'effect'
 
 import type { IntradayBar } from '../market-data/intraday/model'
 import {
@@ -10,8 +10,10 @@ import { TechnicalReadiness } from '../market-data/features/feature-core'
 import {
   decodeTechnicalMarketFeature,
   technicalFeatureMatchesBars,
+  TechnicalMarketValuesSchema,
   type TechnicalMarketFeature,
 } from '../market-data/features/technical-contract'
+import { signalPriceMicros } from './signal-window'
 import { isUtcSourceTimestamp } from '../schemas'
 
 export const RANGE_LOCATION_LITERALS = [
@@ -160,22 +162,7 @@ type ParsedScalar =
   | { readonly ok: false; readonly status: NonReadyStatus }
 type MagnitudeStep = -3 | -2 | -1 | 0 | 1 | 2 | 3
 
-const TECHNICAL_KEYS: readonly (keyof TechnicalValues)[] = [
-  'ema12PriceMicros',
-  'ema26PriceMicros',
-  'macdPriceMicros',
-  'macdSignalPriceMicros',
-  'macdHistogramPriceMicros',
-  'rsi14Micros',
-  'bollingerMiddlePriceMicros',
-  'bollingerUpperPriceMicros',
-  'bollingerLowerPriceMicros',
-  'weightedClose5mPriceMicros',
-  'weightedCloseSessionPriceMicros',
-  'vwap5mPriceMicros',
-  'vwapSessionPriceMicros',
-  'realizedVolatility60ReturnsPpm',
-]
+const TECHNICAL_KEYS = Object.keys(TechnicalMarketValuesSchema.fields) as (keyof TechnicalValues)[]
 
 const STATUS_PRIORITY: Readonly<Record<NonReadyStatus, number>> = {
   UNAVAILABLE: 5,
@@ -565,25 +552,21 @@ export const computeObservedMarketBarContext = (input: {
   if (lookbackSpan < 3) {
     lookbackPathEfficiencyStatus = 'WARMING'
   } else if (startBar !== undefined && endBar !== undefined) {
-    const closes: number[] = []
-    let valid = true
+    // Endpoint returns survive an interior gap; total distance travelled does not.
+    let path = 0
+    let previous = startBar.close
     for (let m = lookbackStartMinute; m <= signalMinute; m++) {
       const bar = barsByMinute.get(m)
-      if (bar === undefined) continue
-      if (!Number.isFinite(bar.close) || bar.close <= 0) {
-        valid = false
+      if (bar === undefined || !Number.isFinite(bar.close) || bar.close <= 0) {
+        path = Number.NaN
         break
       }
-      closes.push(bar.close)
+      path += Math.abs(bar.close - previous)
+      previous = bar.close
     }
-    if (valid && closes.length >= Math.max(3, Math.ceil(lookbackSpan / 2))) {
-      let path = 0
-      for (let i = 1; i < closes.length; i++) path += Math.abs(closes[i]! - closes[i - 1]!)
-      const eff = path > 0 ? Math.abs(closes.at(-1)! - closes[0]!) / path : 0
-      if (Number.isFinite(eff)) {
-        lookbackPathEfficiency = eff
-        lookbackPathEfficiencyStatus = 'READY'
-      }
+    if (Number.isFinite(path)) {
+      lookbackPathEfficiency = path > 0 ? Math.abs(endBar.close - startBar.close) / path : 0
+      lookbackPathEfficiencyStatus = 'READY'
     }
   }
 
@@ -671,29 +654,25 @@ export const computeObservedMarketBarContext = (input: {
   }
 }
 
-const barCloseToMicros = (value: number): bigint | null => {
-  if (!Number.isFinite(value) || value <= 0) return null
-  const rounded = BigDecimal.round(BigDecimal.fromNumberUnsafe(value), { scale: 6, mode: 'half-ceil' })
-  const micros = BigDecimal.scale(rounded, 6).value
-  return micros > 0n ? micros : null
-}
-
-interface ObservedMarketInput {
-  readonly technical: TechnicalMarketFeature | undefined
-  readonly technicalAvailableAtMs?: number | undefined
+interface ObservedComparisons {
   readonly symbol: string
-  readonly sessionDate?: string | undefined
-  readonly windowStartMs?: number | undefined
   readonly windowEndMs: number
-  readonly observedAt?: string | undefined
   readonly observedAtMs: number
   readonly lastBarAtMs: number
   readonly lastCloseMicros: bigint
   readonly hasMinuteGaps: boolean
-  readonly bars?: readonly IntradayBar[] | undefined
   readonly side?: 'LONG' | 'SHORT'
   readonly quote?: ObservedMarketQuoteInput
   readonly barContext?: ObservedMarketBarContextInput
+}
+
+interface ObservedMarketInput extends ObservedComparisons {
+  readonly technical: TechnicalMarketFeature | undefined
+  readonly technicalAvailableAtMs?: number | undefined
+  readonly sessionDate?: string | undefined
+  readonly windowStartMs?: number | undefined
+  readonly observedAt?: string | undefined
+  readonly bars?: readonly IntradayBar[] | undefined
 }
 
 const verifiedTechnical = (input: ObservedMarketInput): TechnicalMarketFeature | undefined => {
@@ -757,20 +736,57 @@ const verifiedTechnical = (input: ObservedMarketInput): TechnicalMarketFeature |
     }
     const matched = technicalFeatureMatchesBars(verified, input.bars, matchWindowStartMs)
     if (Result.isFailure(matched) || !matched.success) return undefined
-    if (lastBar === undefined || barCloseToMicros(lastBar.close) !== lastCloseMicros) return undefined
+    if (lastBar === undefined) return undefined
+    const close = signalPriceMicros(lastBar.close, 'observed closing price')
+    if (Result.isFailure(close) || close.success !== lastCloseMicros) return undefined
   }
   return verified
 }
 
 /** Encode comparisons only after verifying the feature, observation clock and source bars. */
 export const observedMarketForCandidate = (input: ObservedMarketInput): ObservedMarket => {
-  const { windowEndMs, observedAtMs, lastBarAtMs, lastCloseMicros, barContext } = input
+  const { windowEndMs } = input
   const technical = verifiedTechnical(input)
   const gap =
     input.hasMinuteGaps ||
     (technical !== undefined &&
       technical.material.inputs.length * 60_000 !== windowEndMs - technical.material.windowStartMs)
-  const raw = technical?.material.values
+  return classifyObservedMarket(input, technical?.material.values, gap)
+}
+
+const marketKeys = Object.keys(ObservedMarketSchema.fields) as (keyof ObservedMarket)[]
+
+// Long sessions omit the chart prefix. Only the admitted observation can prove its
+// range, volumes and (without a recursive indicator) minute coverage.
+export const matchesObservedMarket = (
+  actual: ObservedMarket,
+  input: ObservedComparisons,
+  values: TechnicalValues | undefined,
+  fullSession: boolean,
+) => {
+  const technicalGap = values?.ema12PriceMicros.status === TechnicalReadiness.Gap
+  if (values !== undefined && (fullSession || input.hasMinuteGaps) && input.hasMinuteGaps !== technicalGap) return false
+  const expected = classifyObservedMarket(input, values, input.hasMinuteGaps || technicalGap)
+  for (const key of marketKeys) {
+    if (
+      !fullSession &&
+      (key === 'sessionRangeLocation' ||
+        key === 'fiveMinuteVsEarlierTodayShareVolume' ||
+        key === 'sessionVsHistoricalDollarVolume' ||
+        (key === 'minuteBars' && values === undefined && !input.hasMinuteGaps))
+    )
+      continue
+    if (actual[key] !== expected[key]) return false
+  }
+  return true
+}
+
+const classifyObservedMarket = (
+  input: ObservedComparisons,
+  raw: TechnicalValues | undefined,
+  gap: boolean,
+): ObservedMarket => {
+  const { windowEndMs, observedAtMs, lastBarAtMs, lastCloseMicros, barContext } = input
   const missing = { status: TechnicalReadiness.Gap, value: null } as const
   // Rolling values with a complete tail can survive earlier gaps. Recursive and full-session values cannot.
   const values =

@@ -2,7 +2,7 @@ import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import { isRollingXenonMinute } from '../strategy/xenon-intraday-core/policy'
-import { isFrozenEvidence } from '../immutable-evidence'
+import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { strictParseOptions } from '../schemas'
 import {
   computeXenonBoundedExcursionPrice,
@@ -14,7 +14,8 @@ import type { VisualBar } from './chart-evidence'
 import { JevContractError } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { isJevProtocolV60, usesXenonJevSystemOneFilter } from './protocol-features'
-import { MarketContextSchema, verifyXenonMarketContextAgainstEvidence } from './xenon-market-context'
+import { matchesObservedXenonEvidence } from './v60-xenon-evidence'
+import { MarketContextSchema } from './xenon-market-context'
 import { TapeContextSchema } from './xenon-tape-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
 import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
@@ -87,7 +88,7 @@ export interface BuiltV59XenonCandidateRequest {
 // Pure read-time memoization cache keyed ONLY by already-frozen EntryInferenceMaterial objects.
 const frozenBuiltV59Requests = new WeakMap<object, BuiltV59XenonCandidateRequest>()
 
-type XenonEvidenceInput = Pick<EntryInferenceMaterial, 'protocol' | 'chartSource' | 'numericalState'>
+type XenonEvidenceInput = Pick<EntryInferenceMaterial, 'protocol' | 'chartSource' | 'numericalState' | 'funding'>
 
 const extractXenonChartParameters = (
   input: XenonEvidenceInput,
@@ -148,31 +149,6 @@ const extractXenonChartParameters = (
           new JevContractError({ message: 'Supplemental facts require the matching observed Xenon window' }),
         )
     }
-    if (context.featureInputs.marketContext !== undefined) {
-      const session = input.numericalState['session']
-      const observedAt =
-        typeof session === 'object' &&
-        session !== null &&
-        'observedAt' in session &&
-        typeof session['observedAt'] === 'string'
-          ? session['observedAt']
-          : undefined
-      if (
-        !verifyXenonMarketContextAgainstEvidence({
-          marketContext: context.featureInputs.marketContext,
-          side: context.side,
-          symbol: input.chartSource.symbol,
-          windowEndAt: input.chartSource.windowEndAt,
-          observedAt,
-          webullContext: input.numericalState['webullContext'],
-          macro: input.numericalState['macro'],
-        })
-      ) {
-        return yield* Result.fail(
-          new JevContractError({ message: 'Market context differs from the verified supplemental or macro evidence' }),
-        )
-      }
-    }
     const bars = input.chartSource.bars
     if (bars.length < 1 || bars.length > 120) {
       return yield* Result.fail(
@@ -223,8 +199,13 @@ const extractXenonChartParameters = (
       const currentSpan = context.signalMinute + 1
       let firstInLookback = -1
       let lastInLookback = -1
+      let previousOffset = 121
       for (let i = 0; i < bars.length; i++) {
-        const offset = bars[i]!.minuteBeforeWindowEnd
+        const offset = bars[i]?.minuteBeforeWindowEnd
+        if (offset === undefined || !Number.isInteger(offset) || offset < 1 || offset >= previousOffset) {
+          return yield* Result.fail(new JevContractError({ message: 'Xenon v60 chart bar timestamps are invalid' }))
+        }
+        previousOffset = offset
         if (offset > currentSpan) {
           return yield* Result.fail(new JevContractError({ message: 'Xenon v60 chart bar precedes session open' }))
         }
@@ -237,6 +218,17 @@ const extractXenonChartParameters = (
       if (firstInLookback === -1 || lastInLookback === -1) {
         return yield* Result.fail(
           new JevContractError({ message: 'Xenon v60 chart contains no bars in lookback window' }),
+        )
+      }
+      if (
+        context.featureInputs.observedMarket !== undefined &&
+        (context.featureInputs.peerContext === undefined ||
+          typeof input.funding !== 'object' ||
+          input.funding === null ||
+          !matchesObservedXenonEvidence(input, context))
+      ) {
+        return yield* Result.fail(
+          new JevContractError({ message: 'Observed Xenon facts differ from the timestamped entry evidence' }),
         )
       }
       const prior =
@@ -336,10 +328,11 @@ export const prewarmV59XenonChartBatch = (inputs: readonly unknown[]) => {
     if (isFrozenEvidence(raw) && frozenBuiltV59Requests.has(raw)) continue
     const candidate = raw as EntryInferenceMaterial
     if (
-      candidate.protocol === undefined ||
-      candidate.numericalState === undefined ||
-      candidate.chartSource === undefined ||
-      !Array.isArray(candidate.chartSource.bars)
+      typeof candidate.protocol !== 'object' ||
+      candidate.protocol === null ||
+      typeof candidate.numericalState !== 'object' ||
+      candidate.numericalState === null ||
+      !Array.isArray(candidate.chartSource?.bars)
     )
       continue
     const extracted = extractXenonChartParameters(candidate)
@@ -381,7 +374,7 @@ export const buildV59XenonJevRequestFromEntryInput = (
       Result.mapError((cause) => new JevContractError({ message: 'Unable to hash Xenon v59 chart binding', cause })),
     )
     const result: BuiltV59XenonCandidateRequest = Object.freeze({
-      context,
+      context: freezeEvidence(context),
       jevRequest: prepared.request,
       jevRequestHash: prepared.requestHash,
       chartHash,
