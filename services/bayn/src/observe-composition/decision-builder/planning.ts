@@ -1,4 +1,5 @@
 import { cappedMicros, committedTripleRisk, xenonPaperEntryLimits } from '../../jev/xenon-capital'
+import { isV60PaperXenonProtocol } from '../../jev/xenon-rolling-flags'
 import { Effect, Result } from 'effect'
 
 import type { BrokerRead } from '../../broker/alpaca/model'
@@ -20,8 +21,14 @@ import { cashSpotLimitTimeInForce } from '../../execution/order-terms'
 import { isQuoteBoundExecutionModel } from '../../execution-model-contract'
 import { MarketKind } from '../../instruments'
 import { jevEntryPriceAllowances } from '../../jev/entry-economics'
+import { isJevProtocolV60 } from '../../jev/protocol-features'
 import { verifiedJevEntryTargetHash } from '../../jev/decision'
+import { quantityScale } from '../../quantity'
 import { internVerifiedFrozenOrders } from '../../reconciliation/broker-model'
+import { isShortExitPlan } from '../../strategy/funded-exit-plan'
+import { evaluateFundedF1Pair } from '../../strategy/xenon-intraday-core/opening-pair-economics'
+import { defaultXenonIntradayCorePolicy } from '../../strategy/xenon-intraday-core/policy'
+import { usdToNotionalMicros } from '../../strategy/xenon-intraday-core/signals'
 import type {
   CycleDecisionDocument,
   ExecutionDecisionDocument,
@@ -299,6 +306,10 @@ export function buildCompiledCycleDecision<R>(
       key: 'maxOrderNotionalMicros' | 'maxSymbolExposureMicros' | 'maxGrossExposureMicros' | 'maxNetExposureMicros',
     ) =>
       entryLimits === undefined ? BigInt(input.policy[key]) : cappedMicros(BigInt(input.policy[key]), entryLimits[key])
+    const isV60XenonEntry =
+      isProtectedEntryTarget(entryDecision) &&
+      !isIntradayAlphaTarget(entryDecision) &&
+      isV60PaperXenonProtocol(entryDecision.evidence.observation.protocol)
     const allTradeAnchored =
       isProtectedEntryTarget(entryDecision) &&
       entryDecision.selectedSymbols.length > 0 &&
@@ -307,7 +318,7 @@ export function buildCompiledCycleDecision<R>(
       requirements.documentMode === Authority.Execution
         ? isIntradayAlphaTarget(entryDecision)
           ? Math.min(input.policy.maxAdverseSlippageBps, entryDecision.policy.entryLimitSlippageBps)
-          : allTradeAnchored
+          : allTradeAnchored || isV60XenonEntry
             ? 0
             : isProtectedEntryTarget(entryDecision)
               ? Math.min(
@@ -595,6 +606,71 @@ export function buildCompiledCycleDecision<R>(
         protectedEntryShortEligibility(entryDecision),
       ),
     )
+    if (
+      requirements.authorityRequirement === Authority.Execution &&
+      entryDecision.schemaVersion === 'bayn.jev-entry-target.v7' &&
+      isJevProtocolV60(entryDecision.evidence.observation.protocol) &&
+      entryDecision.selectedSymbols.length === 1 &&
+      riskInputs.length === 1 &&
+      targetPlan.intentTargets.length === 1
+    ) {
+      const selectedSymbol = entryDecision.selectedSymbols[0]!
+      const selectedPlan = entryDecision.exitPolicy.plans[selectedSymbol]
+      const filledDirSymbols = entryDecision.evidence.observation.xenonFilledSymbols
+      if (
+        selectedPlan !== undefined &&
+        'tag' in selectedPlan.levels.source &&
+        selectedPlan.levels.source.tag === 'F1_MEGA_HEDGE' &&
+        filledDirSymbols !== undefined &&
+        filledDirSymbols.length > 0
+      ) {
+        const riskInput = riskInputs[0]!
+        const intentTarget = targetPlan.intentTargets[0]!
+        const hedgeSide = isShortExitPlan(selectedPlan) ? 'SHORT' : 'LONG'
+        const dirSide = hedgeSide === 'SHORT' ? 'LONG' : 'SHORT'
+        const heldDirSet = new Set(filledDirSymbols)
+        let heldDirExposureMicros = 0n
+        let wrongSide = false
+        for (const position of facts.reconciliation.brokerState.positions) {
+          if (position.symbol === selectedSymbol || !heldDirSet.has(position.symbol)) continue
+          const qty = BigInt(position.quantityAtoms)
+          if (qty === 0n) continue
+          if (hedgeSide === 'LONG' ? qty > 0n : qty < 0n) {
+            wrongSide = true
+            break
+          }
+          const mv = BigInt(position.marketValueMicros)
+          heldDirExposureMicros += mv < 0n ? -mv : mv
+        }
+        const hedgeNotionalMicros = BigInt(riskInput.notionalLimitMicros)
+        const refNotionalMicros =
+          (BigInt(intentTarget.quantityAtoms) * BigInt(riskInput.state.referencePriceMicros) + quantityScale - 1n) /
+          quantityScale
+        const hedgeExposureNotionalMicros =
+          hedgeSide === 'SHORT' && refNotionalMicros > hedgeNotionalMicros ? refNotionalMicros : hedgeNotionalMicros
+        const pair = wrongSide
+          ? { admitted: false as const, reason: 'WRONG_RELATIVE_DIRECTION' as const }
+          : evaluateFundedF1Pair({
+              hedgeSide,
+              dirSide,
+              hedgeNotionalMicros,
+              dirNotionalMicros: heldDirExposureMicros,
+              hedgeExposureNotionalMicros,
+              dirExposureNotionalMicros: heldDirExposureMicros,
+              unfilledHedgeNotionalMicros: hedgeNotionalMicros,
+              minOrderNotionalMicros: usdToNotionalMicros(defaultXenonIntradayCorePolicy.minOrderNotionalUsd),
+            })
+        if (!pair.admitted) {
+          const message = `Opening F1 hedge ${selectedSymbol} failed live pair non-reversal (${pair.reason ?? 'REJECTED'})`
+          return yield* new ObserveDecisionAwaitingSignal({
+            message,
+            observedAt: facts.evaluatedAt,
+            submissionCutoffAt: input.cycle.window.submissionCutoffAt,
+            readiness: { reason: DecisionReadinessReason.NoEligibleCandidate, message },
+          })
+        }
+      }
+    }
     const decisionMarketData = compiled.decisionMarketData ?? compiled.executionMarketData
     const decisionSnapshot =
       decisionMarketData === undefined

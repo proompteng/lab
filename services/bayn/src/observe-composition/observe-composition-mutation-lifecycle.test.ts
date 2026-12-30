@@ -471,7 +471,15 @@ describe('OBSERVE runtime composition — mutation lifecycle', () => {
       )
       expect(step).toEqual(
         timing === 'before-expiry'
-          ? { _tag: 'Wait', observedAt, waitReason: 'intent-nonterminal' }
+          ? {
+              _tag: 'Wait',
+              observedAt,
+              waitReason: 'intent-nonterminal',
+              entryExpiryDueAt: executionSubmitExpiresAt(
+                fixture.document.submissionCutoffAt,
+                fixture.document.deltaRisk[0]!.evaluation.decision.expiresAt,
+              ),
+            }
           : { _tag: 'Execute', action: 'CANCEL', intentId: fixture.intent.intentId, observedAt },
       )
     },
@@ -1385,7 +1393,15 @@ describe('OBSERVE runtime composition — mutation lifecycle', () => {
         reconciledOrders,
       })
       if (orderStatus === OrderStatus.New) {
-        expect(step).toEqual({ _tag: 'Wait', observedAt, waitReason: 'intent-nonterminal' })
+        expect(step).toEqual({
+          _tag: 'Wait',
+          observedAt,
+          waitReason: 'intent-nonterminal',
+          entryExpiryDueAt: executionSubmitExpiresAt(
+            fixture.document.submissionCutoffAt,
+            fixture.document.deltaRisk[0]!.evaluation.decision.expiresAt,
+          ),
+        })
         return
       }
       expect(step).toMatchObject({

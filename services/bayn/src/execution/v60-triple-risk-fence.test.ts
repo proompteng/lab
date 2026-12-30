@@ -64,7 +64,11 @@ import {
   type RiskDecision,
 } from './contracts'
 import { makeExecutionIntentFromDecodedPlan, type StoredIntent } from './intents/domain'
-import { validateExecutionCapitalLimits, type ExecutionCapitalLimitContext } from './mutation-authority'
+import {
+  validateExecutionBrokerSubmitSnapshot,
+  validateExecutionCapitalLimits,
+  type ExecutionCapitalLimitContext,
+} from './mutation-authority'
 import type { VerifiedProtectionReleaseSchema } from './protection-release'
 import { makeV7PaperExecutionRiskPolicy, makeV8PaperExecutionRiskPolicy } from './risk-policy'
 import { resolvePreparedExecutionAuthority, resolvePreparedExecutionPolicy } from './runtime-authority'
@@ -1563,6 +1567,58 @@ describe('v60 triple-risk final broker submit fence', () => {
         const result = await runFinalSubmit(defaultSandboxAuth, intent, setup.deps)
         expect(result.posts).toBe(0)
         expect(failureTag(result.exit)).toBe(expected)
+      }
+    })
+
+    test('does not latch a session denial on an off-hours equity bracket attempt', () => {
+      for (const offHoursAt of [
+        '2026-12-29T13:00:00.000Z', // 08:00:00 ET pre-market
+        '2026-12-30T04:59:59.999Z', // 23:59:59.999 ET right before NY midnight
+        '2026-12-30T05:05:00.000Z', // 00:05:00 ET after NY midnight
+      ]) {
+        const intent = makeBracketIntent({ createdAt: offHoursAt })
+        const snapshot = {
+          account: makeAccount({ equityMicros: '96000000000', observedAt: offHoursAt }),
+          asset: brokerAssetFixture(intent.symbol, offHoursAt),
+          positions: [],
+          openOrders: [],
+          accountObservedAt: offHoursAt,
+          positionsObservedAt: offHoursAt,
+          ordersObservedAt: offHoursAt,
+          positionsConfirmedAt: offHoursAt,
+          ordersConfirmedAt: offHoursAt,
+        }
+        const ctx = {
+          ...baseContext({
+            sessionDrawdown: { highWaterEquityMicros: '100000000000', priorDenial: false, maxDrawdownBpsFloor: 0 },
+          }),
+          maximumCryptoEntryTakerFeeBps: null,
+        }
+        const offHours = validateExecutionBrokerSubmitSnapshot(
+          defaultSandboxAuth,
+          v8Limits,
+          intent,
+          snapshot,
+          offHoursAt,
+          ctx,
+        )
+        expect(Result.isFailure(offHours)).toBe(true)
+        if (Result.isFailure(offHours)) {
+          expect(submissionDenialReason(offHours.failure)).toBe(SubmissionDenialReason.InstrumentError)
+        }
+        // Account mismatch still takes precedence over the session clock check.
+        const foreign = validateExecutionBrokerSubmitSnapshot(
+          defaultSandboxAuth,
+          v8Limits,
+          intent,
+          { ...snapshot, account: { ...snapshot.account, id: 'unrelated-account' } },
+          offHoursAt,
+          ctx,
+        )
+        expect(Result.isFailure(foreign)).toBe(true)
+        if (Result.isFailure(foreign)) {
+          expect(submissionDenialReason(foreign.failure)).toBe(SubmissionDenialReason.AccountMismatch)
+        }
       }
     })
 

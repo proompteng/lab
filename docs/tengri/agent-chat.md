@@ -78,11 +78,7 @@ resources and live updates require the server. A historical link alone never lau
   Describe the change and send when ready. The selection includes no page text or form values.
 - Hide the preview or return to chat to keep the page mounted. Closing the preview, switching conversations or
   signing out releases its browser session. Closing the pane leaves the development server running.
-- Clicking, tapping and typing in the app count as workspace activity. Automatic preview refreshes and background
-  connection renewals leave the idle timer unchanged. Open **Settings → Power & Sleep** to see the current
-  interval, last reported activity and next scheduled idle check. Work in progress can defer the check.
-  The sleeping screen reports inactivity only when the controller recorded an idle stop for this runtime.
-  A saved interval or a past deadline alone cannot establish why a workspace stopped.
+- Your workspace keeps running when idle. You can close the preview and return later.
 - Live changes use the development server's own hot reload support. For a static server, use **Reload preview**.
   If the server stops, the preview briefly retries the current route while you restart it. Choose **Retry preview**
   to try again immediately. If a local stylesheet or script fails to load, the page stays open with a reload option.
@@ -97,8 +93,7 @@ files. When no build is ready, **Ask Codex to prepare** sends a build request an
 The workspace owner controls publishing. **Live** opens the link and copy button. A new build from the
 same entry file offers **Update** and keeps the address. A failed or stale update leaves the current
 site online. To revoke the link, open **Live** or **Apps** and confirm **Unpublish**. Publishing
-again after removal creates a different address. The sleeping workspace screen also offers **Published apps**
-without waking the workspace. Sleep preserves published sites. Deleting the workspace removes its sites and files.
+again after removal creates a different address. Deleting the workspace removes its sites and files.
 
 For a standalone HTML document, call `tengri_preview.show_app` with `snapshot` as described above.
 For a multi-file app, run the production build and supply `buildDir` instead, for example
@@ -137,36 +132,28 @@ Use the desktop’s **System Settings** for workspace power, storage and other O
 
 ### Verify a release
 
-Open **Settings → Versions** in chat. This reads the current workspace through the authorized controller.
-It does not wake the guest, extend its idle timer or start an update. **Check again** requests a fresh observation.
+In chat, open **Settings → Versions**. **Check again** refreshes the comparison without changing your workspace.
 
-- **Desktop** compares the commit that served this tab to the one serving the check. Save drafts before reloading.
-- **Controller** compares the responding controller with the served desktop. The two can differ during a rollout.
-- **Guest** compares the assigned Nanoagent image digest to the controller’s default for new workspaces.
-  An unconfirmed runtime is labeled **Assigned guest**. Running status requires the controller to have observed
-  readiness for the current generation, runtime epoch and slot Pod.
+- **Desktop** compares this tab with the release currently served. Save drafts before reloading.
+- **Server** compares the controller with the desktop release. They can differ during a rollout.
+- **Workspace** compares your assigned image with the default for new workspaces. **Assigned version**
+  means the controller could not confirm the running image. A difference alone does not imply an upgrade.
 
-The comparison uses full identifiers. A match describes the observed release and cannot prove a particular PR
-shipped. Use **Copy report** to compare the full identifiers with the [promoted release](../release-automation.md).
-**Draft in chat** appends a question and the report to your current draft. You decide when to send it.
-The report omits workspace and account identifiers, file contents, prompts and drafts.
+**Copy report** includes the full build IDs and work status. It omits account and workspace identifiers,
+file contents, prompts and drafts. Compare the IDs with the [promoted release](../release-automation.md)
+to verify deployment. **Draft in chat** adds the report to your draft for you to review and send.
 
-The panel flags known active work and unsaved changes in this desktop. Check other sessions, terminal processes
-and pending work before an interruption. A guest keeps its image through sleep and wake. Changing a claimed
-image requires an operator and the [retained-home procedure](operations.md#replacing-a-claimed-guest-while-retaining-its-home).
+Before [planned maintenance](operations.md#replacing-a-claimed-guest-while-retaining-its-home),
+finish active work and save changes across sessions. To check a chat after an image change:
 
-When the guest differs, you can save a **Recovery check** before planned maintenance.
+1. Reopen a saved conversation. Expand **Chat recovery** and choose **Save check**.
+2. After maintenance, reload the desktop in the same browser profile. Reopen that chat and load earlier
+   messages if needed. Return to **Versions**.
+3. **Verified** means the new session found the saved message on the same storage with the expected image
+   and matching desktop and server versions. Check files separately, then choose **Clear check**.
 
-1. Finish active work, save your changes and reopen an existing conversation. Choose **Save recovery check**.
-   This stores the two image digests and hashes of the home binding, session and a restored message identifier
-   in this browser for your account and workspace. It saves no message text and starts no maintenance.
-2. After the operator completes the cold boot, reload the desktop in the same browser profile and reopen
-   that conversation. Load earlier messages if needed. Open **Settings → Versions** again.
-3. **Recovery check passed** requires a new session, the planned guest still matching the release, the same
-   home claim and the saved message in restored history. The desktop and controller must agree. This check
-   cannot verify every file or the contents of the disk. Confirm your files separately, then choose **Clear check**.
-
-Clearing browser storage removes the comparison. An ordinary sleep and wake retains the old image.
+The check stores image digests and hashes of the home binding, session and a message identifier locally.
+Clearing browser storage removes it. It saves no message content.
 
 ### Use the right pane
 
@@ -328,9 +315,8 @@ Terminal and Codex operate in a guest with a writable operating-system root and 
 filesystems, and configure guest networking. Codex uses `danger-full-access`; the Firecracker VM provides the isolation
 boundary around guest administration.
 
-The root filesystem has 1.5 GiB capacity. Snapshot sleep/resume preserves root changes and guest processes while releasing
-resident guest RAM. A fenced cold replacement resets the root from the image. Home and `/workspace` use the retained
-32 GiB PVC, including Codex credentials, threads, and installed tools. Ordinary sleep keeps the claimed runtime image.
+The root filesystem has 1.5 GiB capacity. A snapshot restore preserves root changes and guest processes. A fenced cold replacement resets the root from the image. Home and `/workspace` use the retained
+32 GiB PVC, including Codex credentials, threads, and installed tools.
 
 ## API path
 
@@ -358,8 +344,7 @@ The public browser surface uses strict action schemas rather than exposing arbit
 
 Caller-supplied IDs and prompts are bounded and validated at the BFF and control-plane boundaries. Accepted inputs
 and controls retain their UUID across retries. Restate owns their orchestration; the guest records native intent before
-IPC and returns the committed result for an identical retry. The worker waits for truthful guest readiness and never
-wakes an explicitly sleeping workspace. Image inputs are staged by content hash before admission and revalidated by the
+IPC and returns the committed result for an identical retry. The worker waits for an authorized, ready workspace. Image inputs are staged by content hash before admission and revalidated by the
 worker before native dispatch. A retry recovers an existing accepted run before contacting the guest.
 
 ## Concurrent conversation ownership
@@ -375,8 +360,8 @@ allows concurrent active turns, and Nanoagent already tracks active turns by thr
 key, while independent run workflows can execute concurrently; see the
 [Rust SDK object contract](https://docs.rs/restate-sdk/0.12.1/restate_sdk/attr.object.html).
 
-The workspace object now maps each conversation to its claim and submitting principal. Active-run recovery returns only the caller's runs, while other principals' claims still prevent duplicate work in their conversations. Stop is stored under its exact run ID, and the sleep
-fence holds all active run IDs under the existing resource-version CAS. Independent conversations therefore share
+The workspace object now maps each conversation to its claim and submitting principal. Active-run recovery returns only the caller's runs, while other principals' claims still prevent duplicate work in their conversations. Stop is stored under its exact run ID, and the run
+pin holds all active run IDs under the existing resource-version CAS. Independent conversations therefore share
 the workspace without sharing execution or cancellation ownership. They still share files under `/workspace`;
 concurrent edits to the same file have the same conflict risk as parallel terminals.
 
@@ -400,10 +385,9 @@ for protocol 10; draining old runs and pending-operation fences precedes the ret
 - Lost native acceptance is reconciled by the persisted Codex client message ID without resubmitting. An outcome that
   cannot be established remains `needs_reconciliation` and blocks another run in that conversation. A workflow cannot make opaque
   shell or browser effects transactional.
-- Active runs and automatic idle sleep compete through one UID/resourceVersion CAS. The sleep fence holds the set of
-  admitted run IDs; completing one removes only its own ID. The VM stays awake while any run remains.
-  Explicit sleep, removal and revocation retain authority. Snapshot sleep preserves the process, so Stop stays
-  pending until the resumed exact turn confirms interruption; completed Ofz removal can close an abandoned run.
+- The active run annotation records admitted run IDs. Each run removes only its own ID on completion.
+  During an access pause, Stop waits for the guest to confirm interruption of the same turn. Completed Ofz
+  removal can close an abandoned run.
 - Event sequence numbers are monotonic per Nanoagent process. The browser reconnects with its last accepted sequence.
 - Nanoagent retains a bounded replay window. Each thread snapshot carries the event sequence captured atomically when
   the app-server response is received. The browser drops snapshot-covered events and merges only events after that
@@ -516,8 +500,8 @@ The live acceptance path runs only after the GitOps rollout described in
 5. Exercise one advertised approval decision, steer or interrupt a running turn, and reload Chrome during a turn to
    prove replay and thread recovery.
 6. Read the changed file in Finder, Code, and Terminal to prove all surfaces share the same guest filesystem.
-7. Sleep and resume the agent; verify the VMM exited during sleep, then verify the same shell PID, Codex account,
-   thread, root edits, and home files. Measure authenticated creation/resume through file, terminal, and Codex readiness.
+7. Leave the workspace idle beyond the previous timeout. Reopen it and verify the same runtime epoch,
+   shell PID, Codex account, thread, root edits and home files. Verify an access pause separately.
 
 Do not substitute fixture output, a manually created Pod, a privileged launcher, or a permanent canary DaemonSet for
 this acceptance path.

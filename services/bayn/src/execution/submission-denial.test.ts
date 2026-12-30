@@ -44,6 +44,17 @@ describe('durable submission denial reasons', () => {
       SubmissionDenialReason.ProjectedEntryRiskExceeded,
     ],
     [{ _tag: 'EntryProtectionUnverified', symbol: 'AAPL' }, SubmissionDenialReason.EntryProtectionUnverified],
+    [
+      {
+        _tag: 'F1HedgeExposureReversal',
+        symbol: 'AAPL',
+        reason: 'HEDGE_REVERSES_OR_ZEROES_NET',
+        hedgeNotionalMicros: '100',
+        hedgeExposureNotionalMicros: '101',
+        heldDirExposureMicros: '100',
+      },
+      SubmissionDenialReason.NetExposureLimitExceeded,
+    ],
     [{ _tag: 'BrokerStateCacheUnavailable', reason: 'stale' }, SubmissionDenialReason.BrokerStateStale],
     [{ _tag: 'BrokerStateCacheUnavailable', reason: 'consumed' }, SubmissionDenialReason.BrokerStateConsumed],
     [{ _tag: 'IntentAuthorityGenerationMismatch' }, SubmissionDenialReason.IntentAuthorityGenerationMismatch],
