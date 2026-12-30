@@ -7,6 +7,7 @@ import {
   defaultGuardedExitPricingPolicy,
   defaultQuoteOnlyLiquidationExitPricingPolicy,
   deriveAdaptiveStopLimitCollar,
+  deriveClosingLimitSlippageBps,
   deriveGuardedExitPricing,
   deriveGuardedForcedCloseIntentPricing,
   exitUrgencyForCloseReason,
@@ -16,6 +17,7 @@ import {
   type GuardedExitPricingInput,
   type GuardedExitPricingRejectionReason,
 } from './exit-pricing'
+import { MarketKind } from '../instruments'
 import { v47EquityPolicyHash, v51EquityPolicyHash, v52EquityPolicyHash } from '../jev/v47-equity-policy'
 
 const NOW = '2026-12-18T15:32:54.000Z'
@@ -737,5 +739,290 @@ describe('live execution wiring helpers', () => {
         }),
       ),
     ).toBe(true)
+  })
+})
+
+describe('deriveClosingLimitSlippageBps', () => {
+  test('caps initial V7/V8 equity closing collars at 10bp, tapers wide quotes to 5bp floor, and escalates residual replans to 25bp', () => {
+    expect(
+      deriveClosingLimitSlippageBps({
+        market: MarketKind.Equity,
+        policyMaxAdverseSlippageBps: 25,
+        displayedSpreadBps: 2n,
+        isResidualReplan: false,
+      }),
+    ).toBe(10)
+    expect(
+      deriveClosingLimitSlippageBps({
+        market: MarketKind.Equity,
+        policyMaxAdverseSlippageBps: 25,
+        displayedSpreadBps: 5n,
+        isResidualReplan: false,
+      }),
+    ).toBe(10)
+    expect(
+      deriveClosingLimitSlippageBps({
+        market: MarketKind.Equity,
+        policyMaxAdverseSlippageBps: 25,
+        displayedSpreadBps: 13n,
+        isResidualReplan: false,
+      }),
+    ).toBe(6)
+    expect(
+      deriveClosingLimitSlippageBps({
+        market: MarketKind.Equity,
+        policyMaxAdverseSlippageBps: 25,
+        displayedSpreadBps: 18n,
+        isResidualReplan: false,
+      }),
+    ).toBe(5)
+    expect(
+      deriveClosingLimitSlippageBps({
+        market: MarketKind.Equity,
+        policyMaxAdverseSlippageBps: 25,
+        displayedSpreadBps: 20n,
+        isResidualReplan: false,
+      }),
+    ).toBe(5)
+    expect(
+      deriveClosingLimitSlippageBps({
+        market: MarketKind.Equity,
+        policyMaxAdverseSlippageBps: 25,
+        isResidualReplan: false,
+      }),
+    ).toBe(10)
+    expect(
+      deriveClosingLimitSlippageBps({
+        market: MarketKind.Equity,
+        policyMaxAdverseSlippageBps: 25,
+        displayedSpreadBps: 13n,
+        isResidualReplan: true,
+      }),
+    ).toBe(25)
+  })
+
+  test('never exceeds a 10bp policy cap and leaves crypto unchanged', () => {
+    expect(
+      deriveClosingLimitSlippageBps({
+        market: MarketKind.Equity,
+        policyMaxAdverseSlippageBps: 10,
+        displayedSpreadBps: 2n,
+        isResidualReplan: false,
+      }),
+    ).toBe(10)
+    expect(
+      deriveClosingLimitSlippageBps({
+        market: MarketKind.Equity,
+        policyMaxAdverseSlippageBps: 10,
+        displayedSpreadBps: 13n,
+        isResidualReplan: false,
+      }),
+    ).toBe(6)
+    expect(
+      deriveClosingLimitSlippageBps({
+        market: MarketKind.Equity,
+        policyMaxAdverseSlippageBps: 10,
+        isResidualReplan: false,
+      }),
+    ).toBe(10)
+    expect(
+      deriveClosingLimitSlippageBps({
+        market: MarketKind.Equity,
+        policyMaxAdverseSlippageBps: 10,
+        displayedSpreadBps: 2n,
+        isResidualReplan: true,
+      }),
+    ).toBe(10)
+    expect(
+      deriveClosingLimitSlippageBps({
+        market: MarketKind.Crypto,
+        policyMaxAdverseSlippageBps: 25,
+        displayedSpreadBps: 15n,
+        isResidualReplan: false,
+      }),
+    ).toBe(25)
+  })
+})
+
+describe('guardEquityClosingQuote size and asymmetric stub guards', () => {
+  test('rejects zero, negative, or non-finite displayed size on the executable closing side only', () => {
+    const blockedCases: Array<{
+      readonly positionSide: 'LONG' | 'SHORT'
+      readonly bidSize: number
+      readonly askSize: number
+    }> = [
+      { positionSide: 'LONG', bidSize: 0, askSize: 100 },
+      { positionSide: 'LONG', bidSize: -1, askSize: 100 },
+      { positionSide: 'LONG', bidSize: Number.NaN, askSize: 100 },
+      { positionSide: 'SHORT', bidSize: 100, askSize: 0 },
+      { positionSide: 'SHORT', bidSize: 100, askSize: -1 },
+      { positionSide: 'SHORT', bidSize: 100, askSize: Number.NaN },
+    ]
+    for (const c of blockedCases) {
+      const outcome = guardEquityClosingQuote({
+        symbol: 'AAPL',
+        positionSide: c.positionSide,
+        observedAt: NOW,
+        quote: {
+          bidPriceMicros: 199_990_000n,
+          askPriceMicros: 200_010_000n,
+          eventAt: FRESH_TS,
+          ingestedAt: FRESH_TS,
+        },
+        bidSize: c.bidSize,
+        askSize: c.askSize,
+      })
+      expect(Result.isFailure(outcome)).toBe(true)
+      if (Result.isFailure(outcome)) {
+        expect(outcome.failure.reason).toBe('ZERO_DISPLAYED_SIZE')
+      }
+    }
+
+    const allowedCases: Array<{
+      readonly positionSide: 'LONG' | 'SHORT'
+      readonly bidSize: number
+      readonly askSize: number
+    }> = [
+      { positionSide: 'LONG', bidSize: 10, askSize: 0 },
+      { positionSide: 'SHORT', bidSize: 0, askSize: 10 },
+    ]
+    for (const c of allowedCases) {
+      const outcome = guardEquityClosingQuote({
+        symbol: 'AAPL',
+        positionSide: c.positionSide,
+        observedAt: NOW,
+        quote: {
+          bidPriceMicros: 199_990_000n,
+          askPriceMicros: 200_010_000n,
+          eventAt: FRESH_TS,
+          ingestedAt: FRESH_TS,
+        },
+        bidSize: c.bidSize,
+        askSize: c.askSize,
+      })
+      expect(Result.isSuccess(outcome)).toBe(true)
+    }
+  })
+
+  test('rejects asymmetric one-sided IEX stub quotes enclosing a fresh consolidated mark', () => {
+    const longStub = guardEquityClosingQuote({
+      symbol: 'SMH',
+      positionSide: 'LONG',
+      observedAt: NOW,
+      quote: {
+        bidPriceMicros: 444_800_000n,
+        askPriceMicros: 445_650_000n,
+        eventAt: FRESH_TS,
+        ingestedAt: FRESH_TS,
+      },
+      bidSize: 100,
+      askSize: 100,
+      positionMark: { priceMicros: 445_600_000n, observedAt: FRESH_TS },
+    })
+    expect(Result.isFailure(longStub)).toBe(true)
+    if (Result.isFailure(longStub)) {
+      expect(longStub.failure.reason).toBe('ADVERSE_STUB_QUOTE')
+    }
+
+    const shortStub = guardEquityClosingQuote({
+      symbol: 'AAPL',
+      positionSide: 'SHORT',
+      observedAt: NOW,
+      quote: {
+        bidPriceMicros: 100_000_000n,
+        askPriceMicros: 100_190_000n,
+        eventAt: FRESH_TS,
+        ingestedAt: FRESH_TS,
+      },
+      bidSize: 100,
+      askSize: 100,
+      positionMark: { priceMicros: 100_010_000n, observedAt: FRESH_TS },
+    })
+    expect(Result.isFailure(shortStub)).toBe(true)
+    if (Result.isFailure(shortStub)) {
+      expect(shortStub.failure.reason).toBe('ADVERSE_STUB_QUOTE')
+    }
+  })
+
+  test('passes genuine selloff/squeeze past lagging mark, tight quotes, stale marks, and symmetric moderate quotes', () => {
+    const genuineSelloff = guardEquityClosingQuote({
+      symbol: 'SMH',
+      positionSide: 'LONG',
+      observedAt: NOW,
+      quote: {
+        bidPriceMicros: 444_200_000n,
+        askPriceMicros: 444_600_000n,
+        eventAt: FRESH_TS,
+        ingestedAt: FRESH_TS,
+      },
+      bidSize: 100,
+      askSize: 100,
+      positionMark: { priceMicros: 445_600_000n, observedAt: FRESH_TS },
+    })
+    expect(Result.isSuccess(genuineSelloff)).toBe(true)
+
+    const genuineSqueeze = guardEquityClosingQuote({
+      symbol: 'AAPL',
+      positionSide: 'SHORT',
+      observedAt: NOW,
+      quote: {
+        bidPriceMicros: 100_400_000n,
+        askPriceMicros: 100_500_000n,
+        eventAt: FRESH_TS,
+        ingestedAt: FRESH_TS,
+      },
+      bidSize: 100,
+      askSize: 100,
+      positionMark: { priceMicros: 100_010_000n, observedAt: FRESH_TS },
+    })
+    expect(Result.isSuccess(genuineSqueeze)).toBe(true)
+
+    const tightQuote = guardEquityClosingQuote({
+      symbol: 'QQQ',
+      positionSide: 'LONG',
+      observedAt: NOW,
+      quote: {
+        bidPriceMicros: 675_520_000n,
+        askPriceMicros: 675_660_000n,
+        eventAt: FRESH_TS,
+        ingestedAt: FRESH_TS,
+      },
+      bidSize: 100,
+      askSize: 100,
+      positionMark: { priceMicros: 676_500_000n, observedAt: FRESH_TS },
+    })
+    expect(Result.isSuccess(tightQuote)).toBe(true)
+
+    const staleMark = guardEquityClosingQuote({
+      symbol: 'SMH',
+      positionSide: 'LONG',
+      observedAt: NOW,
+      quote: {
+        bidPriceMicros: 444_800_000n,
+        askPriceMicros: 445_650_000n,
+        eventAt: FRESH_TS,
+        ingestedAt: FRESH_TS,
+      },
+      bidSize: 100,
+      askSize: 100,
+      positionMark: { priceMicros: 445_600_000n, observedAt: STALE_TS },
+    })
+    expect(Result.isSuccess(staleMark)).toBe(true)
+
+    const symmetricModerate = guardEquityClosingQuote({
+      symbol: 'AAPL',
+      positionSide: 'LONG',
+      observedAt: NOW,
+      quote: {
+        bidPriceMicros: 101_900_000n,
+        askPriceMicros: 102_080_000n,
+        eventAt: FRESH_TS,
+        ingestedAt: FRESH_TS,
+      },
+      bidSize: 100,
+      askSize: 100,
+      positionMark: { priceMicros: 102_000_000n, observedAt: FRESH_TS },
+    })
+    expect(Result.isSuccess(symmetricModerate)).toBe(true)
   })
 })

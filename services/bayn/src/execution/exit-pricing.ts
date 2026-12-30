@@ -123,6 +123,8 @@ export type GuardedExitPricingRejectionReason =
   | 'INVALID_QUOTE_CLOCK'
   | 'STALE_QUOTE'
   | 'CROSSED_QUOTE'
+  | 'ZERO_DISPLAYED_SIZE'
+  | 'ADVERSE_STUB_QUOTE'
   | 'MISSING_VERIFIED_ANCHOR'
   | 'STALE_TRADE'
   | 'INVALID_TRADE_CLOCK'
@@ -526,6 +528,38 @@ export const exitUrgencyForCloseReason = (reason?: GuardedCloseReason): ExitUrge
   return 'URGENT_CLOSE'
 }
 
+export interface GuardedExitPositionMark {
+  readonly priceMicros: bigint
+  readonly observedAt: string
+}
+
+export interface ClosingLimitSlippageInput {
+  readonly market: MarketKind
+  readonly policyMaxAdverseSlippageBps: number
+  readonly displayedSpreadBps?: bigint
+  readonly isResidualReplan: boolean
+  readonly policy?: GuardedExitPricingPolicy
+}
+
+/**
+ * Derives the effective closing limit slippage collar in bps.
+ * Caps initial equity urgent closes to `urgentCloseSlippageBps` (10 bps), tapers wide quotes
+ * above `tightSpreadThresholdBps` (5 bps) down to a 5 bps floor to prevent stacked wide-spread
+ * adverse fills, and escalates residual replans up to `min(policyCap, maximumExitCollarBps)` (25 bps).
+ */
+export const deriveClosingLimitSlippageBps = (input: ClosingLimitSlippageInput): number => {
+  const policyCap = Math.max(0, Math.trunc(input.policyMaxAdverseSlippageBps))
+  if (input.market !== MarketKind.Equity) return policyCap
+  const exitPolicy = input.policy ?? defaultGuardedExitPricingPolicy
+  if (input.isResidualReplan) return Math.min(policyCap, exitPolicy.maximumExitCollarBps)
+  const baseUrgentBps = Math.min(policyCap, exitPolicy.urgentCloseSlippageBps)
+  const tightThresholdBps = BigInt(exitPolicy.tightSpreadThresholdBps)
+  if (input.displayedSpreadBps === undefined || input.displayedSpreadBps <= tightThresholdBps) return baseUrgentBps
+  const excessHalfSpreadBps = Number((input.displayedSpreadBps - tightThresholdBps) / 2n)
+  const minimumMarketableBps = Math.min(baseUrgentBps, exitPolicy.tightSpreadThresholdBps)
+  return Math.max(minimumMarketableBps, baseUrgentBps - excessHalfSpreadBps)
+}
+
 export interface GuardEquityClosingQuoteInput {
   readonly symbol: string
   readonly positionSide: ExitPositionSide
@@ -533,6 +567,9 @@ export interface GuardEquityClosingQuoteInput {
   readonly quantityAtoms?: bigint
   readonly observedAt: string
   readonly quote: GuardedExitQuote
+  readonly bidSize?: number
+  readonly askSize?: number
+  readonly positionMark?: GuardedExitPositionMark
   readonly trade?: GuardedExitTrade | null
   readonly priorBarCloseMicros?: bigint
   readonly minimumSellPriceMicros?: bigint
@@ -585,11 +622,20 @@ export const guardEquityClosingQuote = (
         }
       : basePolicy
   const skewMs = input.clockSkewAllowanceMs ?? 0
+  const executableSideSize = input.positionSide === 'SHORT' ? input.askSize : input.bidSize
+  if (executableSideSize !== undefined && (!Number.isFinite(executableSideSize) || executableSideSize <= 0)) {
+    return failExit(
+      'ZERO_DISPLAYED_SIZE',
+      input.positionSide === 'SHORT'
+        ? 'SHORT closing quote requires positive displayed ask size'
+        : 'LONG closing quote requires positive displayed bid size',
+    )
+  }
   const normalizedQuote: GuardedExitQuote = {
     ...input.quote,
     ingestedAt: normalizeSkewedIngestedAt(input.quote.eventAt, input.quote.ingestedAt, input.observedAt, skewMs),
   }
-  return deriveGuardedExitPricing(
+  const result = deriveGuardedExitPricing(
     {
       symbol: input.symbol,
       positionSide: input.positionSide,
@@ -604,6 +650,54 @@ export const guardEquityClosingQuote = (
     },
     policy,
   )
+  if (
+    Result.isSuccess(result) &&
+    !hasSecondaryAnchor &&
+    input.positionMark !== undefined &&
+    input.positionMark.priceMicros > 0n &&
+    result.success.displayedSpreadBps > BigInt(defaultGuardedExitPricingPolicy.tightSpreadThresholdBps)
+  ) {
+    let markAgeNanos: bigint | null = null
+    try {
+      const observedNanos = intradayInstantNanos(input.observedAt)
+      const markNanos = intradayInstantNanos(input.positionMark.observedAt)
+      const skewNanos = millisecondsAsNanos(skewMs)
+      if (markNanos > observedNanos && markNanos - observedNanos <= skewNanos) {
+        markAgeNanos = 0n
+      } else if (markNanos <= observedNanos) {
+        markAgeNanos = observedNanos - markNanos
+      }
+    } catch {
+      markAgeNanos = null
+    }
+    if (markAgeNanos !== null && markAgeNanos <= millisecondsAsNanos(policy.maximumQuoteAgeMs)) {
+      const mark = input.positionMark.priceMicros
+      const maxAdverseDriftBps = BigInt(policy.urgentCloseSlippageBps)
+      if (
+        input.positionSide === 'LONG' &&
+        input.quote.bidPriceMicros < mark &&
+        mark <= input.quote.askPriceMicros &&
+        (mark - input.quote.bidPriceMicros) * EXIT_PRICING_BPS_SCALE > maxAdverseDriftBps * mark
+      ) {
+        return failExit(
+          'ADVERSE_STUB_QUOTE',
+          'Wide LONG closing quote bid drifts adversely beyond urgentCloseSlippageBps from fresh position mark',
+        )
+      }
+      if (
+        input.positionSide === 'SHORT' &&
+        input.quote.bidPriceMicros <= mark &&
+        mark < input.quote.askPriceMicros &&
+        (input.quote.askPriceMicros - mark) * EXIT_PRICING_BPS_SCALE > maxAdverseDriftBps * mark
+      ) {
+        return failExit(
+          'ADVERSE_STUB_QUOTE',
+          'Wide SHORT closing quote ask drifts adversely beyond urgentCloseSlippageBps from fresh position mark',
+        )
+      }
+    }
+  }
+  return result
 }
 
 export interface GuardedForcedCloseIntentPricing extends ExecutionIntentPricing {
