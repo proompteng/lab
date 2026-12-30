@@ -140,7 +140,6 @@ const verifyJevPortfolioSourcesWithOptions = (
       WHERE meta.cycle_id = ${cycleId}
         AND meta.decision_hash = ${portfolio.entryDecisionHash}
         AND meta.metadata_version >= 2
-        AND to_regclass('pg_temp.autonomous_cycle_shadow_decisions') IS NULL
         AND cycle.strategy_name = 'jev'
         AND cycle.account_id = ${state.account.accountId}
     ), target_decision AS MATERIALIZED (
@@ -452,15 +451,13 @@ export const readProtectionEvidence = (
             EXISTS (SELECT 1 FROM execution_shadow_decision_metadata m WHERE m.cycle_id = i.cycle_id
               AND m.decision_hash = c.exit_target ->> 'entryDecisionHash'
               AND m.metadata_version >= 2
-              AND to_regclass('pg_temp.autonomous_cycle_shadow_decisions') IS NULL
               AND m.strategy_exit_policy = c.exit_target #> '{evidence,portfolio,exitPolicy}'
               AND (c.exit_target #> '{evidence,portfolio,entryFeatureFlags}' IS NULL
                 OR m.strategy_feature_flags = c.exit_target #> '{evidence,portfolio,entryFeatureFlags}'))
             OR (
               NOT EXISTS (SELECT 1 FROM execution_shadow_decision_metadata m WHERE m.cycle_id = i.cycle_id
                 AND m.decision_hash = c.exit_target ->> 'entryDecisionHash'
-                AND m.metadata_version >= 2
-                AND to_regclass('pg_temp.autonomous_cycle_shadow_decisions') IS NULL)
+                AND m.metadata_version >= 2)
               AND EXISTS (SELECT 1 FROM autonomous_cycle_shadow_decisions d WHERE d.cycle_id = i.cycle_id
                 AND d.decision_hash = c.exit_target ->> 'entryDecisionHash'
                 AND ${jsonbValue('d.document', DecisionDocumentPaths.strategyExitPolicy)} = c.exit_target #> '{evidence,portfolio,exitPolicy}'
@@ -559,7 +556,6 @@ export const makeJevPositionStore = Effect.gen(function* () {
             WHERE meta.cycle_id = ${cycleId}
               AND meta.decision_hash = ${entryDecisionHash}
               AND meta.metadata_version >= 2
-              AND to_regclass('pg_temp.autonomous_cycle_shadow_decisions') IS NULL
           )
           SELECT * FROM entry_meta
           UNION ALL

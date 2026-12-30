@@ -556,7 +556,6 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             FROM execution_shadow_decision_metadata AS meta
             JOIN observed_cycle AS cycle ON cycle.cycle_id = meta.cycle_id
             WHERE meta.metadata_version >= 2
-              AND to_regclass('pg_temp.autonomous_cycle_shadow_decisions') IS NULL
             LIMIT 1
           ),
           observed_decision AS (
@@ -593,7 +592,6 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             WHERE cycle.account_id = (SELECT account_id FROM selected_account)
               AND cycle.state = 'NO_TRADE'
               AND meta.metadata_version >= 2
-              AND to_regclass('pg_temp.autonomous_cycle_shadow_decisions') IS NULL
           ),
           last_entry_allocation AS (
             SELECT facts FROM last_entry_allocation_meta WHERE facts IS NOT NULL
