@@ -280,7 +280,10 @@ const makeTradableFixture = (options: TradableFixtureOptions = {}) => {
     const retBps = retFor(symbol)
     if (barMinute <= startMin) return basePx
     const frac = Math.min(1, Math.max(0, (barMinute - startMin) / Math.max(1, origin - startMin)))
-    return Number((basePx * (1 + (retBps * frac) / 10_000)).toFixed(4))
+    const symIdx = query.candidateSymbols.indexOf(symbol)
+    const step = barMinute - startMin
+    const pulse = symIdx >= 0 && step === 1 + symIdx && barMinute < origin ? basePx * 0.0005 : 0
+    return Number((basePx * (1 + (retBps * frac) / 10_000) + pulse).toFixed(4))
   }
 
   const rawBars = raw.bars.map((bar) => {
