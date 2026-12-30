@@ -132,6 +132,12 @@ export const selectFundedXenonBasket = (
   Result.gen(function* () {
     const { equityMicros, heldSymbols } = capacity
     const entryPlanRejections: Record<string, 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' | 'NO_FUNDED_CANDIDATES'> = {}
+    if (
+      isV60PaperXenonProtocol(observation.protocol) &&
+      plan.fullOriginatingOrders.some((order) => order.action === 'EXIT' && order.tag === 'F3_W1B_DROP')
+    ) {
+      return { entryPlanRejections, selected: [] }
+    }
     const contextBySymbol = new Map(plan.featureContexts.map((ctx) => [ctx.order.symbol, ctx]))
     const filledSet = new Set(observation.xenonFilledSymbols ?? [])
     const heldDirectionBySymbol = new Map<string, 'LONG' | 'SHORT'>()

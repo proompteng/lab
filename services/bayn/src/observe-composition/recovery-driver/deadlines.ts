@@ -217,7 +217,11 @@ export const computeExecutionAdvanceDeadline = (
     } else if (result.outcome === 'RECOVERED') {
       const handoff = unusedEntryHandoffDelayMs(result, Number.MAX_SAFE_INTEGER, observedAt)
       if (handoff !== undefined) after(handoff, ExecutionDeadlineReason.StateTransition)
-      if (result.action === 'ACTIVATED' || result.action === 'BOUND_DECISION')
+      if (
+        result.action === 'ACTIVATED' ||
+        result.action === 'BOUND_DECISION' ||
+        ('hasRemainingActiveCycles' in result && result.hasRemainingActiveCycles === true)
+      )
         after(1, ExecutionDeadlineReason.StateTransition)
       if (result.action === 'WAITING') {
         const cycle = result.cycle
