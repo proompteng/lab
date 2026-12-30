@@ -279,7 +279,11 @@ export const v60RollingThesisExitEquityPolicyHash = Result.getOrThrow(
   canonicalHashV1Result(v60RollingThesisExitEquityPolicy),
 )
 
-export const reconciledXenonEquityPolicyHashes = Object.freeze([v59EquityPolicyHash, v60EquityPolicyHash] as const)
+export const reconciledXenonEquityPolicyHashes = Object.freeze([
+  v59EquityPolicyHash,
+  v60EquityPolicyHash,
+  v60RollingThesisExitEquityPolicyHash,
+] as const)
 
 interface XenonPolicyIdentity {
   readonly schemaVersion: string

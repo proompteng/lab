@@ -1,4 +1,4 @@
-import { Be30CommandSchema } from '../execution/be30'
+import { Be30CommandSchema, reproduceBe30Plan, type Be30Command } from '../execution/be30'
 import { recordedBe30Orders } from '../execution/be30-order-evidence'
 import { JevPositionExitPolicySchema } from './exit-policy'
 import { XenonHistorySchema } from './xenon-history'
@@ -364,6 +364,36 @@ export const JevPortfolioSchema = Base.check(
 
 export type JevPortfolio = typeof JevPortfolioSchema.Type
 export type JevManagedPortfolio = Extract<JevPortfolio, { readonly purpose: JevPurpose.Manage }>
+
+export const be30CommandForPlan = (
+  plan: {
+    readonly symbol: string
+    readonly positionSide?: 'SHORT'
+    readonly stopPriceMicros?: string
+    readonly stopLimitPriceMicros?: string
+  },
+  portfolio?: JevManagedPortfolio,
+): Be30Command | undefined => {
+  const command = portfolio?.be30Command
+  if (command === undefined || portfolio === undefined) return undefined
+  const reproduced = reproduceBe30Plan(command)
+  if (Result.isFailure(reproduced)) return undefined
+  const { snapshot } = reproduced.success
+  const expectedSide = plan.positionSide === 'SHORT' ? 'SHORT' : 'LONG'
+  if (
+    snapshot.symbol !== plan.symbol ||
+    snapshot.side !== expectedSide ||
+    command.entryDecisionHash !== portfolio.entryDecisionHash ||
+    command.accountId !== portfolio.brokerState.account.accountId ||
+    !portfolio.protectionIntentIds.includes(command.intentId) ||
+    (plan.stopPriceMicros !== undefined && snapshot.protection.stopPriceMicros.toString() !== plan.stopPriceMicros) ||
+    (plan.stopLimitPriceMicros !== undefined &&
+      snapshot.protection.stopLimitPriceMicros.toString() !== plan.stopLimitPriceMicros)
+  ) {
+    return undefined
+  }
+  return command
+}
 
 export const jevManagedExitPlan = (
   portfolio: JevManagedPortfolio,

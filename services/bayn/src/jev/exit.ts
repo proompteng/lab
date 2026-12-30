@@ -5,7 +5,7 @@ import { xenonOrders } from './xenon-signals'
 import { xenonEntryWindow } from './xenon-window'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from './observation-query'
 import { usesReconciledXenonBaskets } from './protocol-schema'
-import { OrderStatus, OrderType } from '../execution/contracts'
+import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
 import { jevMarketForSymbol } from './markets'
 import { isContinuousMarket } from '../market-hours'
 import { Result, Schema } from 'effect'
@@ -26,6 +26,7 @@ import { jevPositionExitPolicy } from './exit-policy'
 import { jevProfitTargetCrossed } from './profit-target'
 import { JevObservationSchema } from './observation-contract'
 import {
+  be30CommandForPlan,
   isTerminalJevOrder,
   type JevManagedPortfolio,
   JevPortfolioSchema,
@@ -119,10 +120,26 @@ export const jevProtectiveQuoteIsFresh = (
 
 export const jevProtectiveStopCrossed = (
   bidMicros: bigint,
-  plan: Pick<JevStrategyExitPlan, 'stopPriceMicros'> & { readonly positionSide?: 'SHORT' },
+  plan: Pick<JevStrategyExitPlan, 'stopPriceMicros'> & {
+    readonly symbol?: string
+    readonly stopLimitPriceMicros?: string
+    readonly positionSide?: 'SHORT'
+  },
   portfolio?: JevManagedPortfolio,
 ): boolean => {
-  const stop = BigInt(portfolio?.be30Command?.stopPriceMicros ?? plan.stopPriceMicros)
+  const legBe30 =
+    plan.symbol === undefined
+      ? undefined
+      : be30CommandForPlan(
+          {
+            symbol: plan.symbol,
+            stopPriceMicros: plan.stopPriceMicros,
+            ...(plan.stopLimitPriceMicros === undefined ? {} : { stopLimitPriceMicros: plan.stopLimitPriceMicros }),
+            ...(plan.positionSide === undefined ? {} : { positionSide: plan.positionSide }),
+          },
+          portfolio,
+        )
+  const stop = BigInt(legBe30?.stopPriceMicros ?? plan.stopPriceMicros)
   return plan.positionSide === 'SHORT' ? bidMicros >= stop : bidMicros <= stop
 }
 export const jevMaximumHoldDueAt = (firstFillAt: string, maximumHoldingMinutes: number): string =>
@@ -560,8 +577,15 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
       }
       case JevExitReason.XenonThesisInvalidation: {
         const snapshot = yield* reproduceStrategySnapshot(trigger.manifest, trigger.rows)
-        const symbolFills = portfolio.entryFills.filter((fill) => fill.symbol === position.symbol)
-        const firstFill = symbolFills[0] ?? portfolio.entryFills[0]
+        const expectedSide = isShortExitPlan(entryPlan) ? OrderSide.Sell : OrderSide.Buy
+        const symbolFills = portfolio.entryFills.filter(
+          (fill) =>
+            fill.symbol === position.symbol &&
+            fill.side === expectedSide &&
+            fill.occurredAt >= entryPlan.levels.sourceEndAt &&
+            fill.occurredAt.slice(0, 10) === evidence.sessionDate,
+        )
+        const firstFill = symbolFills[0]
         const firstFillOccurredMs = firstFill === undefined ? undefined : parseUtcMillis(firstFill.occurredAt)
         if (
           firstFill === undefined ||

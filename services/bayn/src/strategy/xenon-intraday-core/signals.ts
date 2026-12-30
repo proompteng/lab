@@ -563,6 +563,10 @@ export class XenonIntradayCorePlanner {
     return this.lastObservedP2
   }
 
+  exportObservedAtr10Bps(): number[] {
+    return this.observedAtr10Bps(this.symbols.length)
+  }
+
   private projectNum(arr: readonly (number | null)[] | undefined): number[] {
     if (arr === undefined || arr.length !== this.inputSymbolCount) return []
     return this.activeIndices.map((idx) => toNum(arr[idx]))

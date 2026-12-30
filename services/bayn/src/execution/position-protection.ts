@@ -4,7 +4,7 @@ import { getNextSnapshot, setup } from 'xstate'
 import { compareCodePoint } from '../compare'
 import { OrderStatus, OrderType, type Order } from './contracts'
 import type { VerifiedRatchetedProtectionGroup } from '../broker/alpaca/protection-group'
-import { JevPurpose } from '../jev/portfolio'
+import { be30CommandForPlan, JevPurpose } from '../jev/portfolio'
 import { JevExitReason, jevProtectiveStopCrossed, type JevExitTarget } from '../jev/exit'
 import { decodeIntradayQuoteRows } from '../market-data/intraday/rows'
 import { compareIntradayInstants } from '../market-data/intraday/time'
@@ -135,14 +135,11 @@ export const armedNativeProtectionRequiresStopCancellation = (
       return true
     }
   }
+  const legBe30 = be30CommandForPlan(plan.levels, portfolio.purpose === JevPurpose.Manage ? portfolio : undefined)
   const stopLimitMicros =
     armedStopLimitPriceMicros !== undefined && armedStopLimitPriceMicros > 0n
       ? armedStopLimitPriceMicros
-      : BigInt(
-          portfolio.purpose === JevPurpose.Manage && portfolio.be30Command !== undefined
-            ? portfolio.be30Command.stopLimitPriceMicros
-            : plan.levels.stopLimitPriceMicros,
-        )
+      : BigInt(legBe30?.stopLimitPriceMicros ?? plan.levels.stopLimitPriceMicros)
   if (stopLimitMicros <= 0n) return false
   const execSize = Number(short ? latest.ask_size : latest.bid_size)
   if (!Number.isFinite(execSize) || execSize <= 0) return false

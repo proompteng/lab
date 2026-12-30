@@ -1,14 +1,14 @@
 import { Result, Schema } from 'effect'
 
-import { OrderSide, OrderType } from '../execution/contracts'
+import { OrderSide, OrderType, type Fill } from '../execution/contracts'
 import { deriveExecutionIntentPricing } from '../execution/intent-pricing'
 import { cashSpotLimitTimeInForce } from '../execution/order-terms'
 import { instrumentMarket } from '../instruments'
 import type { IntradayQuote } from '../market-data/intraday/model'
-import { intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isContinuousMarket, regularEquitySessions, type MarketHours } from '../market-hours'
 import { quantityScale } from '../quantity'
+import { reportedPositionBasis } from '../reconciliation/position-cost-reporting'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { isShortExitPlan, type FundedEntryExitPlan } from '../strategy/funded-exit-plan'
 import {
@@ -24,9 +24,10 @@ import {
 } from '../strategy/xenon-intraday-core/policy'
 import { XenonIntradayCorePlanner, type XenonOrderSide } from '../strategy/xenon-intraday-core/signals'
 import { parseUtcMillis } from '../time'
+import { roundUnsignedHalfUp } from '../unsigned-round-half-up'
 import { JevContractError } from './contract'
 import { jevExitLimitValue, jevLiquidationValue } from './liquidation-economics'
-import type { JevManagedPortfolio } from './portfolio'
+import { be30CommandForPlan, isTerminalJevOrder, type JevManagedPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { usesXenonRollingThesisInvalidation } from './protocol-schema'
 import type { JevProtocolMaterial } from './retained-protocol-schemas'
@@ -69,6 +70,144 @@ const isXenonP2Plan = (plan: FundedEntryExitPlan): boolean => {
   return 'setup' in source && source.setup === 'XENON_V2D' && source.tag.startsWith('P2_')
 }
 
+const resolveHeldSymbolInventory = (
+  portfolio: JevManagedPortfolio,
+  plan: FundedEntryExitPlan,
+  sessionDate: string,
+  symbol: string,
+):
+  | {
+      readonly ok: true
+      readonly absQty: bigint
+      readonly absCostBasisMicros: bigint
+      readonly entryFeesMicros: bigint
+      readonly symbolFills: readonly Fill[]
+    }
+  | { readonly ok: false; readonly reason: string } => {
+  if (plan.levels.symbol !== symbol) return { ok: false, reason: 'plan-symbol-mismatch' }
+  const short = isShortExitPlan(plan)
+  const expectedEntrySide = short ? OrderSide.Sell : OrderSide.Buy
+  const position = portfolio.brokerState.positions.find(
+    (entry) => entry.symbol === symbol && BigInt(entry.quantityAtoms) !== 0n,
+  )
+  if (position === undefined) return { ok: false, reason: 'missing-held-position' }
+  const rawQty = BigInt(position.quantityAtoms)
+  if (short ? rawQty >= 0n : rawQty <= 0n) return { ok: false, reason: 'position-side-mismatch' }
+  const absQty = rawQty < 0n ? -rawQty : rawQty
+  const rawCostBasis = BigInt(position.costBasisMicros)
+  if (short ? rawCostBasis >= 0n : rawCostBasis <= 0n) return { ok: false, reason: 'invalid-cost-basis' }
+  const absCostBasisMicros = rawCostBasis < 0n ? -rawCostBasis : rawCostBasis
+
+  const symbolFills = portfolio.entryFills.filter((fill) => fill.symbol === symbol)
+  if (symbolFills.length === 0) return { ok: false, reason: 'missing-symbol-fills' }
+
+  const accountId = portfolio.brokerState.account.accountId
+  const positionsObservedAt = portfolio.brokerState.positionsObservedAt
+  for (const fill of symbolFills) {
+    if (
+      fill.accountId !== accountId ||
+      fill.side !== expectedEntrySide ||
+      fill.intentId === undefined ||
+      !portfolio.entryIntentIds.includes(fill.intentId) ||
+      fill.occurredAt < plan.levels.sourceEndAt ||
+      fill.occurredAt.slice(0, 10) !== sessionDate ||
+      fill.occurredAt > positionsObservedAt ||
+      BigInt(fill.quantityAtoms) <= 0n ||
+      BigInt(fill.priceAtoms) <= 0n ||
+      BigInt(fill.feeMicros) < 0n ||
+      !portfolio.brokerState.orders.some(
+        (order) =>
+          order.accountId === fill.accountId &&
+          order.intentId === fill.intentId &&
+          order.brokerOrderId === fill.brokerOrderId &&
+          order.clientOrderId === fill.clientOrderId &&
+          order.symbol === fill.symbol &&
+          order.side === fill.side,
+      )
+    ) {
+      return { ok: false, reason: 'invalid-symbol-fills' }
+    }
+  }
+
+  if (
+    portfolio.brokerState.orders.some(
+      (order) => !isTerminalJevOrder(order.status) && order.symbol === symbol && order.side === expectedEntrySide,
+    )
+  ) {
+    return { ok: false, reason: 'unsettled-entry-order' }
+  }
+
+  const totalFillQtyAtoms = symbolFills.reduce((sum, fill) => sum + BigInt(fill.quantityAtoms), 0n)
+  if (totalFillQtyAtoms <= 0n || absQty > totalFillQtyAtoms) {
+    return { ok: false, reason: 'fill-quantity-mismatch' }
+  }
+
+  let totalPlannedFillQty = 0n
+  let totalPlannedHeldQty = 0n
+  for (const plannedSymbol of Object.keys(portfolio.exitPolicy.plans)) {
+    const pFillQty = portfolio.entryFills
+      .filter((fill) => fill.symbol === plannedSymbol)
+      .reduce((sum, fill) => sum + BigInt(fill.quantityAtoms), 0n)
+    const heldEntry = portfolio.brokerState.positions.find(
+      (entry) => entry.symbol === plannedSymbol && BigInt(entry.quantityAtoms) !== 0n,
+    )
+    const rawHeld = heldEntry === undefined ? 0n : BigInt(heldEntry.quantityAtoms)
+    const pHeldQty = rawHeld < 0n ? -rawHeld : rawHeld
+    if (pHeldQty > pFillQty) return { ok: false, reason: 'inventory-mismatch' }
+    totalPlannedFillQty += pFillQty
+    totalPlannedHeldQty += pHeldQty
+  }
+  if (
+    totalPlannedFillQty -
+      BigInt(portfolio.entryInventoryDebit.quantityAtoms) -
+      BigInt(portfolio.protectionDisposals.quantityAtoms) !==
+    totalPlannedHeldQty
+  ) {
+    return { ok: false, reason: 'inventory-mismatch' }
+  }
+
+  let totalFillNotionalMicros = 0n
+  let weightedNumerator = 0n
+  let runningQty = 0n
+  let runningAvgMicros = 0n
+  for (const fill of symbolFills) {
+    const qty = BigInt(fill.quantityAtoms)
+    const price = BigInt(fill.priceAtoms)
+    const notional = roundUnsignedHalfUp(qty * price, 1_000_000_000_000n)
+    if (Result.isFailure(notional)) return { ok: false, reason: 'cost-basis-mismatch' }
+    totalFillNotionalMicros += notional.success
+    weightedNumerator += qty * price
+    const nextQty = runningQty + qty
+    const denominator = nextQty * 1_000n
+    const numerator = runningAvgMicros * runningQty * 1_000n + qty * price
+    runningAvgMicros = (numerator * 2n + denominator) / (denominator * 2n)
+    runningQty = nextQty
+  }
+  const expectedFillCostResult =
+    absQty === totalFillQtyAtoms
+      ? Result.succeed(totalFillNotionalMicros)
+      : roundUnsignedHalfUp(totalFillNotionalMicros * absQty, totalFillQtyAtoms)
+  if (Result.isFailure(expectedFillCostResult)) return { ok: false, reason: 'cost-basis-mismatch' }
+  const basis = reportedPositionBasis(weightedNumerator, totalFillQtyAtoms, absQty)
+  const seqBasis = reportedPositionBasis(runningAvgMicros * 1_000n, 1n, absQty)
+  const allowedCostBases = [
+    expectedFillCostResult.success,
+    basis.weightedCost,
+    basis.microAverageCost,
+    basis.atomAverageCost,
+    seqBasis.weightedCost,
+    seqBasis.microAverageCost,
+    seqBasis.atomAverageCost,
+  ]
+  if (!allowedCostBases.includes(absCostBasisMicros)) {
+    return { ok: false, reason: 'cost-basis-mismatch' }
+  }
+
+  const totalFillFeeMicros = symbolFills.reduce((sum, fill) => sum + BigInt(fill.feeMicros), 0n)
+  const entryFeesMicros = (totalFillFeeMicros * absQty) / totalFillQtyAtoms
+  return { ok: true, absQty, absCostBasisMicros, entryFeesMicros, symbolFills }
+}
+
 export const isEligibleXenonRollingThesisCheckpoint = (input: {
   readonly protocol: XenonRollingThesisProtocol
   readonly plan: FundedEntryExitPlan
@@ -106,72 +245,12 @@ export const isEligibleXenonRollingThesisCheckpoint = (input: {
   if (!Number.isInteger(totalMinutes) || totalMinutes <= 0) return false
   const minute = (rangeEndMs - openMs) / 60_000 - 1
   if (!isRollingXenonMinute(minute, totalMinutes)) return false
-  const symbolFills = portfolio.entryFills.filter((fill) => fill.symbol === symbol)
-  if (symbolFills.length === 0) return false
-  return symbolFills.every((fill) => {
+  const inventory = resolveHeldSymbolInventory(portfolio, plan, sessionDate, symbol)
+  if (!inventory.ok) return false
+  return inventory.symbolFills.every((fill) => {
     const fillMs = parseUtcMillis(fill.occurredAt)
     return fillMs !== undefined && fillMs < rangeEndMs
   })
-}
-
-const isFreshTwoSidedIexQuote = (
-  quote: IntradayQuote | undefined,
-  symbol: string,
-  observedAt: string,
-  sessionOpenAt: string,
-  maximumQuoteAgeMs: number,
-  excluded: boolean,
-): quote is IntradayQuote => {
-  if (excluded || quote === undefined || quote.symbol !== symbol || quote.feed !== 'iex') return false
-  const { bidPrice, askPrice, bidSize, askSize } = quote
-  if (
-    !Number.isFinite(bidPrice) ||
-    bidPrice <= 0 ||
-    !Number.isFinite(askPrice) ||
-    askPrice < bidPrice ||
-    !Number.isFinite(bidSize) ||
-    bidSize <= 0 ||
-    !Number.isFinite(askSize) ||
-    askSize <= 0
-  ) {
-    return false
-  }
-  const cutoffNanos = parseUtcNanos(observedAt)
-  const openNanos = parseUtcNanos(sessionOpenAt)
-  const eventNanos = parseUtcNanos(quote.eventAt)
-  const ingestedNanos = parseUtcNanos(quote.ingestedAt)
-  if (cutoffNanos === null || openNanos === null || eventNanos === null || ingestedNanos === null) return false
-  if (eventNanos < openNanos || ingestedNanos > cutoffNanos) return false
-  const ageNanos = intradayAgeNanos(observedAt, quote.eventAt)
-  return ageNanos >= 0n && ageNanos <= millisecondsAsNanos(maximumQuoteAgeMs)
-}
-
-const computeObservedAtr10Bps = (
-  histRanges: readonly (readonly number[])[],
-  lookback: number,
-  symbolCount: number,
-): number[] => {
-  const tail = histRanges.slice(-lookback)
-  const out = Array.from({ length: symbolCount }, () => Number.NaN)
-  if (tail.length !== lookback || tail.some((row) => row.length !== symbolCount)) return out
-  const latest = tail.at(-1)
-  for (let si = 0; si < symbolCount; si++) {
-    const last = latest?.[si]
-    if (last === undefined || !Number.isFinite(last) || last <= 0) continue
-    const ranges: number[] = []
-    for (const row of tail) {
-      const value = row[si]
-      if (value !== undefined && Number.isFinite(value) && value > 0) ranges.push(value)
-    }
-    if (ranges.length < Math.ceil(lookback / 2)) continue
-    ranges.sort((a, b) => a - b)
-    const mid = Math.floor(ranges.length / 2)
-    const hi = ranges[mid]
-    const lo = ranges[mid - 1]
-    const med = hi === undefined ? Number.NaN : ranges.length % 2 === 1 ? hi : lo === undefined ? hi : 0.5 * (lo + hi)
-    if (Number.isFinite(med) && med > 20) out[si] = med
-  }
-  return out
 }
 
 export const evaluateXenonRollingThesisInvalidation = (input: {
@@ -291,19 +370,6 @@ export const evaluateXenonRollingThesisInvalidation = (input: {
 
     const excludedSymbols = new Set((manifest.candidateExclusions ?? []).map((entry) => entry.symbol))
     const rawSymbolQuote = snapshot.latestQuotes[symbol]
-    if (
-      !isFreshTwoSidedIexQuote(
-        rawSymbolQuote,
-        symbol,
-        observedAt,
-        session.openAt,
-        protocol.maximumQuoteAgeMs,
-        excludedSymbols.has(symbol),
-      )
-    ) {
-      return noExit('unverified-symbol-quote')
-    }
-
     const observedQuotes: (XenonObservedQuote | null)[] = symbols.map((meta) => {
       const candidateQuote = snapshot.latestQuotes[meta.symbol]
       if (candidateQuote !== undefined && candidateQuote.feed !== 'iex') return null
@@ -316,6 +382,16 @@ export const evaluateXenonRollingThesisInvalidation = (input: {
         excludedSymbols.has(meta.symbol),
       )
     })
+    const targetIndex = symbols.findIndex((meta) => meta.symbol === symbol)
+    if (
+      targetIndex < 0 ||
+      rawSymbolQuote === undefined ||
+      rawSymbolQuote.feed !== 'iex' ||
+      rawSymbolQuote.symbol !== symbol ||
+      observedQuotes[targetIndex] === null
+    ) {
+      return noExit('unverified-symbol-quote')
+    }
     const windowStats: (XenonObservedBarWindowStats | null)[] = symbols.map((meta) => {
       const bars = bySymbol.get(meta.symbol)
       return bars === undefined ? null : extractObservedWindowStats(bars, lookbackStartMinute, minute)
@@ -343,7 +419,7 @@ export const evaluateXenonRollingThesisInvalidation = (input: {
       c150: rows.map((row) => row?.get(lookbackStartMinute)?.close ?? Number.NaN),
       valM: rows.map((row) => row?.has(minute) === true),
       val150: rows.map((row) => row?.has(lookbackStartMinute) === true),
-      atr: computeObservedAtr10Bps(histRanges, policy.atrLookbackSessions, symbols.length),
+      atr: planner.exportObservedAtr10Bps(),
       dvol: signalMetrics.dvol10Usd,
       observed: { quotes: observedQuotes, windowStats },
     })
@@ -351,27 +427,13 @@ export const evaluateXenonRollingThesisInvalidation = (input: {
       return noExit(counterEvaluation.reason ?? 'counter-direction-not-qualified')
     }
 
-    const position = portfolio.brokerState.positions.find(
-      (entry) => entry.symbol === symbol && BigInt(entry.quantityAtoms) !== 0n,
-    )
-    if (position === undefined) return noExit('missing-held-position')
-    const rawQty = BigInt(position.quantityAtoms)
-    if (short ? rawQty >= 0n : rawQty <= 0n) return noExit('position-side-mismatch')
-    const absQty = rawQty < 0n ? -rawQty : rawQty
-    const rawCostBasis = BigInt(position.costBasisMicros)
-    if (short ? rawCostBasis >= 0n : rawCostBasis <= 0n) return noExit('invalid-cost-basis')
-    const absCostBasisMicros = rawCostBasis < 0n ? -rawCostBasis : rawCostBasis
+    const inventory = resolveHeldSymbolInventory(portfolio, plan, sessionDate, symbol)
+    if (!inventory.ok) return noExit(inventory.reason)
+    const { absQty, absCostBasisMicros, entryFeesMicros } = inventory
 
-    const symbolFills = portfolio.entryFills.filter((fill) => fill.symbol === symbol)
-    const totalFillQtyAtoms = symbolFills.reduce((sum, fill) => sum + BigInt(fill.quantityAtoms), 0n)
-    if (totalFillQtyAtoms <= 0n || totalFillQtyAtoms < absQty) return noExit('fill-quantity-mismatch')
-    const totalFillFeeMicros = symbolFills.reduce((sum, fill) => sum + BigInt(fill.feeMicros), 0n)
-    const entryFeesMicros = (totalFillFeeMicros * absQty) / totalFillQtyAtoms
-
-    const activeStopPriceMicros = BigInt(portfolio.be30Command?.stopPriceMicros ?? plan.levels.stopPriceMicros)
-    const activeStopLimitPriceMicros = BigInt(
-      portfolio.be30Command?.stopLimitPriceMicros ?? plan.levels.stopLimitPriceMicros,
-    )
+    const legBe30 = be30CommandForPlan(plan.levels, portfolio)
+    const activeStopPriceMicros = BigInt(legBe30?.stopPriceMicros ?? plan.levels.stopPriceMicros)
+    const activeStopLimitPriceMicros = BigInt(legBe30?.stopLimitPriceMicros ?? plan.levels.stopLimitPriceMicros)
     const fullProtocol = {
       executionModel: protocol.executionModel,
       maximumEntryLimitSlippageBps: protocol.maximumEntryLimitSlippageBps,

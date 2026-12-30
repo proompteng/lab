@@ -261,6 +261,7 @@ describeNativeJevPostgres((postgres) => {
                 expect((yield* admit(position.quantityAtoms))._tag).toBe('NotEligible')
                 expect((yield* admit('1000000000'))._tag).toBe('NotEligible')
                 expect((yield* admit('1000000000', JevExitReason.XenonPhaseClose))._tag).toBe('NotEligible')
+                expect((yield* admit('1000000000', JevExitReason.XenonThesisInvalidation))._tag).toBe('NotEligible')
                 expect((yield* admit('-1000000000', JevExitReason.XenonRebalance))._tag).toBe('NotEligible')
                 expect(yield* sql`SELECT count(*)::int AS n FROM native_protection_cancel_commands`).toEqual([{ n: 1 }])
                 expect((yield* admit('0'))._tag).toBe('New')
