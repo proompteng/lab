@@ -1838,7 +1838,9 @@ describePostgres('PostgreSQL execution persistence', () => {
           const accounting = yield* FillAccountingStore
           const base = fillEvent('rounded-crypto-buy', OrderSide.Buy, '1000000000', priceMicros)
           const fill = { ...base.fill, symbol: 'BTC/USD', feeMicros: '0' }
-          yield* accounting.accountMany([{ ...base, fill, contentHash: Result.getOrThrow(canonicalHashV1Result(fill)) }])
+          yield* accounting.accountMany([
+            { ...base, fill, contentHash: Result.getOrThrow(canonicalHashV1Result(fill)) },
+          ])
           const original =
             yield* sql`SELECT transaction_id,content_hash,cash_delta_micros::text AS cash_delta_micros,ledger_plan_hash
         FROM accounting_transactions`

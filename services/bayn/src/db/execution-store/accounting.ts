@@ -167,7 +167,9 @@ export const makeAccountingInterpreter = (
             WHERE broker_event_id = ANY(${replayedEventIds}::text[])
           `.pipe(
             Effect.flatMap(decodeTransactionRows),
-            Effect.flatMap((rows) => Effect.all(rows.map((row) => decodeTransaction(accountingTransactionFromRow(row))))),
+            Effect.flatMap((rows) =>
+              Effect.all(rows.map((row) => decodeTransaction(accountingTransactionFromRow(row)))),
+            ),
           )
           const grouped = new Map<string, AccountingTransaction[]>()
           for (const tx of txRows) {
@@ -234,7 +236,15 @@ export const makeAccountingInterpreter = (
         const baseBySymbol = new Map<string, { readonly qty: bigint; readonly cost: bigint }>()
         const tailBySymbol = new Map<
           string,
-          Map<string, { readonly sourceTimestamp: string; readonly fillId: string; readonly qtyDelta: bigint; readonly costDelta: bigint }>
+          Map<
+            string,
+            {
+              readonly sourceTimestamp: string
+              readonly fillId: string
+              readonly qtyDelta: bigint
+              readonly costDelta: bigint
+            }
+          >
         >()
         for (const row of positionRows) {
           if (row.kind === 'BASE') {
@@ -350,10 +360,7 @@ export const makeAccountingInterpreter = (
               : (intentProtectionByKey.get(`${input.fill.intentId}\0${input.fill.symbol}`) ?? undefined)
           // Signed prior inventory comes from the posted accounting chain, never a raw broker position.
           const inventorySide =
-            qty < 0n ||
-            tag === 'EquityShortBracket' ||
-            tag === 'EquityShortOco' ||
-            tag === 'EquityShortStopLimit'
+            qty < 0n || tag === 'EquityShortBracket' || tag === 'EquityShortOco' || tag === 'EquityShortStopLimit'
               ? AccountingInventorySide.Short
               : AccountingInventorySide.Long
 

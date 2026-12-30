@@ -596,16 +596,35 @@ describePostgres('accounting batch store', () => {
         yield* events.ingest(makeAccountEvent('adv-open', '1000000000000', '1000000000000', openingAt))
 
         const crossAccount = yield* accounting
-          .accountMany([f1, makeFillEvent('adv-other', 'AAPL', OrderSide.Buy, '1000000000', '100000000000', '2026-12-29T15:02:02.000Z', { account: 'foreign-account' })])
+          .accountMany([
+            f1,
+            makeFillEvent(
+              'adv-other',
+              'AAPL',
+              OrderSide.Buy,
+              '1000000000',
+              '100000000000',
+              '2026-12-29T15:02:02.000Z',
+              { account: 'foreign-account' },
+            ),
+          ])
           .pipe(Effect.flip)
         expect(crossAccount).toMatchObject({ operation: 'account', failure: 'invariant' })
 
         const reusedInBatch = yield* accounting
           .accountMany([
             f1,
-            makeFillEvent('adv-1-mut', 'AAPL', OrderSide.Buy, '2000000000', '100000000000', '2026-12-29T15:02:01.000Z', {
-              sourceEventId: f1.sourceEventId,
-            }),
+            makeFillEvent(
+              'adv-1-mut',
+              'AAPL',
+              OrderSide.Buy,
+              '2000000000',
+              '100000000000',
+              '2026-12-29T15:02:01.000Z',
+              {
+                sourceEventId: f1.sourceEventId,
+              },
+            ),
           ])
           .pipe(Effect.flip)
         expect(reusedInBatch).toMatchObject({ operation: 'ingest', failure: 'conflict' })
@@ -638,19 +657,43 @@ describePostgres('accounting batch store', () => {
 
         const reusedVsDb = yield* accounting
           .accountMany([
-            makeFillEvent('adv-1-alt', 'AAPL', OrderSide.Buy, '2000000000', '100000000000', '2026-12-29T15:02:01.000Z', {
-              sourceEventId: f1.sourceEventId,
-            }),
+            makeFillEvent(
+              'adv-1-alt',
+              'AAPL',
+              OrderSide.Buy,
+              '2000000000',
+              '100000000000',
+              '2026-12-29T15:02:01.000Z',
+              {
+                sourceEventId: f1.sourceEventId,
+              },
+            ),
           ])
           .pipe(Effect.flip)
         expect(reusedVsDb).toMatchObject({ operation: 'ingest', failure: 'conflict' })
 
-        const preparedSucc = makeFillEvent('adv-succ', 'MSFT', OrderSide.Buy, '1000000000', '100000000000', '2026-12-29T15:02:10.000Z')
-        const earlierOnSym = makeFillEvent('adv-pred', 'MSFT', OrderSide.Buy, '1000000000', '100000000000', '2026-12-29T15:02:09.000Z')
+        const preparedSucc = makeFillEvent(
+          'adv-succ',
+          'MSFT',
+          OrderSide.Buy,
+          '1000000000',
+          '100000000000',
+          '2026-12-29T15:02:10.000Z',
+        )
+        const earlierOnSym = makeFillEvent(
+          'adv-pred',
+          'MSFT',
+          OrderSide.Buy,
+          '1000000000',
+          '100000000000',
+          '2026-12-29T15:02:09.000Z',
+        )
         yield* accounting.accountMany([preparedSucc])
         const successorConflict = yield* accounting.accountMany([earlierOnSym]).pipe(Effect.flip)
         expect(successorConflict).toMatchObject({ operation: 'account', failure: 'conflict' })
-        expect(successorConflict.message).toContain('a later fill was already accounted before this economic predecessor')
+        expect(successorConflict.message).toContain(
+          'a later fill was already accounted before this economic predecessor',
+        )
       }),
     )
   })
@@ -683,7 +726,9 @@ describePostgres('accounting batch store', () => {
               })
               yield* accounting.accountMany([f1, f2])
               const posHash = hash('rb-pos')
-              const posSnap = yield* events.ingestPositions(makePositionSnapshot(posHash, '2026-12-29T15:03:03.000Z', []))
+              const posSnap = yield* events.ingestPositions(
+                makePositionSnapshot(posHash, '2026-12-29T15:03:03.000Z', []),
+              )
               const valuation = yield* valuations.value({
                 accountEventId: accReceipt.eventId,
                 positionSnapshotId: posSnap.snapshotId,
@@ -724,8 +769,22 @@ describePostgres('accounting batch store', () => {
             })
             yield* accounting.accountMany([f1, f2])
             const posHash = hash('rb-pos')
-            const p1 = makePositionEvent(posHash, 'AMD', '1000000000', '100000000', '100000000', '2026-12-29T15:03:03.000Z')
-            const p2 = makePositionEvent(posHash, 'NVDA', '1000000000', '100000000', '100000000', '2026-12-29T15:03:03.000Z')
+            const p1 = makePositionEvent(
+              posHash,
+              'AMD',
+              '1000000000',
+              '100000000',
+              '100000000',
+              '2026-12-29T15:03:03.000Z',
+            )
+            const p2 = makePositionEvent(
+              posHash,
+              'NVDA',
+              '1000000000',
+              '100000000',
+              '100000000',
+              '2026-12-29T15:03:03.000Z',
+            )
             const posSnap = yield* events.ingestPositions(
               makePositionSnapshot(posHash, '2026-12-29T15:03:03.000Z', [p1, p2]),
             )
@@ -758,7 +817,14 @@ describePostgres('accounting batch store', () => {
   })
 
   test('fails closed on stored transaction or receipt tampering during replay', async () => {
-    const f1 = makeFillEvent('tamper-1', 'AAPL', OrderSide.Buy, '1000000000', '100000000000', '2026-12-29T15:04:01.000Z')
+    const f1 = makeFillEvent(
+      'tamper-1',
+      'AAPL',
+      OrderSide.Buy,
+      '1000000000',
+      '100000000000',
+      '2026-12-29T15:04:01.000Z',
+    )
     const badHash = '0'.repeat(64)
 
     await runtime.runPromise(
