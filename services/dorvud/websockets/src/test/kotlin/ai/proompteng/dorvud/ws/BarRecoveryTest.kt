@@ -253,4 +253,29 @@ class BarRecoveryTest {
       assertEquals(1, second.seeded)
       assertEquals(0, second.published)
     }
+
+  @Test
+  fun `rechecks delivered revision before each batch during paced multi-batch recovery`() =
+    runBlocking {
+      val firstBar = bar("2026-09-18T19:57:00Z").copy(close = 100.1)
+      val secondBar = bar("2026-09-18T19:58:00Z").copy(close = 100.2)
+      val liveSecond = secondBar.copy(close = 101.5)
+      val sent = mutableListOf<AlpacaBar>()
+      val recovery = BarRecovery(Duration.ofHours(12), publishBatchSize = 1, batchPacingMs = 0L)
+      val result =
+        recovery.reconcileBatch(
+          now = now,
+          symbols = setOf("SPY"),
+          fetch = { listOf(firstBar, secondBar) },
+          publishBatch = { batch ->
+            sent += batch
+            if (batch.single().timestamp == firstBar.timestamp) {
+              // Simulate a live bar acknowledged while batch 1 is in flight.
+              recovery.acknowledge(liveSecond, BarRevision(now, 0, 99L))
+            }
+          },
+        )
+      assertEquals(1, result.published)
+      assertEquals(listOf(firstBar), sent)
+    }
 }

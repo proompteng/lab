@@ -11,6 +11,7 @@ import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -105,12 +106,43 @@ class RetainedTradesTest {
         )
       // Prior watermark stays at T-10m even though latest_rest (T-5s) and live post-start WS (T+4s) exist.
       assertEquals(priorTradeAt, seed.latestPriorEventBySymbol["NVDA"])
-      assertTrue(seed.isKnown(AlpacaTrade(symbol = "NVDA", id = 101L, price = 140.0, size = 100.0, timestamp = priorTradeAt.toString())))
       assertTrue(
-        seed.isKnown(AlpacaTrade(symbol = "NVDA", id = 103L, price = 140.0, size = 100.0, timestamp = liveAfterStartAt.toString())),
+        seed.isKnown(
+          AlpacaTrade(
+            symbol = "NVDA",
+            id = 101L,
+            price = 140.0,
+            size = 100.0,
+            timestamp = priorTradeAt.toString(),
+            exchange = "V",
+          ),
+        ),
+      )
+      assertTrue(
+        seed.isKnown(
+          AlpacaTrade(
+            symbol = "NVDA",
+            id = 103L,
+            price = 140.0,
+            size = 100.0,
+            timestamp = liveAfterStartAt.toString(),
+            exchange = "V",
+          ),
+        ),
       )
       // latest_rest trade is excluded so continuous recovery still backfills the real trade.
-      assertFalse(seed.isKnown(AlpacaTrade(symbol = "NVDA", id = 102L, price = 140.0, size = 100.0, timestamp = latestSampleAt.toString())))
+      assertFalse(
+        seed.isKnown(
+          AlpacaTrade(
+            symbol = "NVDA",
+            id = 102L,
+            price = 140.0,
+            size = 100.0,
+            timestamp = latestSampleAt.toString(),
+            exchange = "V",
+          ),
+        ),
+      )
     }
 
   @Test
@@ -162,6 +194,46 @@ class RetainedTradesTest {
           pollPacingMs = 0L,
         )
       assertEquals(quietAt, seed.latestPriorEventBySymbol["NVDA"])
+      assertEquals(2, seed.scannedRecords)
+    }
+
+  @Test
+  fun `provider trade identity includes trading date and exchange`() {
+    val dayOne = Instant.parse("2026-12-29T18:00:00Z")
+    val dayTwo = Instant.parse("2026-12-30T18:00:00Z")
+    val base = AlpacaTrade(symbol = "NVDA", id = 42L, price = 140.0, size = 10.0, timestamp = dayOne.toString(), exchange = "V")
+    val same = AlpacaTrade(symbol = "nvda", id = 42L, price = 140.0, size = 10.0, timestamp = dayOne.plusSeconds(1).toString(), exchange = "v")
+    val otherDay = base.copy(timestamp = dayTwo.toString())
+    val otherExchange = base.copy(exchange = "Q")
+    assertEquals(TradeIdentity.from(base), TradeIdentity.from(same))
+    assertNotEquals(TradeIdentity.from(base), TradeIdentity.from(otherDay))
+    assertNotEquals(TradeIdentity.from(base), TradeIdentity.from(otherExchange))
+  }
+
+  @Test
+  fun `widening probe resumes paused partition to locate quiet symbols`() =
+    runBlocking {
+      val processStartedAt = Instant.parse("2026-12-30T20:56:20Z")
+      val now = processStartedAt.plusSeconds(10)
+      val quietAt = now.minus(Duration.ofHours(1))
+      val recentAt = processStartedAt.minusSeconds(20)
+      val records =
+        listOf(
+          tradeRecord("MSFT", quietAt, quietAt.plusMillis(10), offset = 0L, id = 1L),
+          tradeRecord("NVDA", recentAt, recentAt.plusMillis(10), offset = 1L, id = 2L),
+        )
+      val seed =
+        readRetainedTradesForRecovery(
+          consumerFactory = { retainedTopicConsumer("torghut.trades.v1", 1, records) },
+          source = source,
+          lookbackWindow = AlpacaBarsBackfillWindow(now.minus(Duration.ofHours(120)), now),
+          processStartedAt = processStartedAt,
+          symbols = setOf("NVDA", "MSFT"),
+          json = json,
+          pollPacingMs = 0L,
+        )
+      assertEquals(recentAt, seed.latestPriorEventBySymbol["NVDA"])
+      assertEquals(quietAt, seed.latestPriorEventBySymbol["MSFT"])
       assertEquals(2, seed.scannedRecords)
     }
 

@@ -108,8 +108,10 @@ internal fun retainedTopicConsumer(
     }
   }
   every { consumer.assign(any<Collection<TopicPartition>>()) } answers {
-    assigned = firstArg<Collection<TopicPartition>>().toSet()
-    paused.clear()
+    val next = firstArg<Collection<TopicPartition>>().toSet()
+    // Match Kafka 4.1: preserve paused state across unchanged manual assignments.
+    paused.retainAll(next)
+    assigned = next
   }
   every { consumer.seek(any<TopicPartition>(), any<Long>()) } answers {
     positions[firstArg()] = secondArg()
@@ -119,6 +121,9 @@ internal fun retainedTopicConsumer(
   }
   every { consumer.pause(any<Collection<TopicPartition>>()) } answers {
     paused.addAll(firstArg<Collection<TopicPartition>>())
+  }
+  every { consumer.resume(any<Collection<TopicPartition>>()) } answers {
+    paused.removeAll(firstArg<Collection<TopicPartition>>().toSet())
   }
   every { consumer.poll(any<Duration>()) } answers {
     val out = mutableMapOf<TopicPartition, List<ConsumerRecord<String, String>>>()

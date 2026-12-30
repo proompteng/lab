@@ -14,9 +14,12 @@ import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.common.errors.InterruptException
 import java.time.Duration
 import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import java.time.format.DateTimeParseException
 
 private val logger = KotlinLogging.logger {}
+private val tradeSessionZoneId: ZoneId = ZoneId.of("America/New_York")
 private val tradeReadTimeout = Duration.ofSeconds(15)
 private val tradePollInterval = Duration.ofMillis(250)
 private const val MAX_RETAINED_TRADE_RECORDS = 100_000
@@ -31,6 +34,7 @@ private val progressiveTradeLookbacks =
 internal data class TradeIdentity(
   val symbol: String,
   val tradeId: Long?,
+  val tradingDate: LocalDate?,
   val eventAt: Instant?,
   val priceBits: Long,
   val sizeBits: Long,
@@ -41,25 +45,32 @@ internal data class TradeIdentity(
     fun from(trade: AlpacaTrade): TradeIdentity? {
       val symbol = trade.symbol.trim().uppercase()
       if (symbol.isEmpty()) return null
+      val eventAt = parseAlpacaEventInstant(trade.timestamp) ?: return null
+      val normalizedExchange =
+        trade.exchange
+          ?.trim()
+          ?.uppercase()
+          ?.takeIf { it.isNotEmpty() }
       if (trade.id != null) {
         return TradeIdentity(
           symbol = symbol,
           tradeId = trade.id,
+          tradingDate = eventAt.atZone(tradeSessionZoneId).toLocalDate(),
           eventAt = null,
           priceBits = 0L,
           sizeBits = 0L,
-          exchange = null,
+          exchange = normalizedExchange,
           conditions = emptyList(),
         )
       }
-      val eventAt = parseAlpacaEventInstant(trade.timestamp) ?: return null
       return TradeIdentity(
         symbol = symbol,
         tradeId = null,
+        tradingDate = null,
         eventAt = eventAt,
         priceBits = normalizeZero(trade.price).toRawBits(),
         sizeBits = normalizeZero(trade.size).toRawBits(),
-        exchange = trade.exchange,
+        exchange = normalizedExchange,
         conditions = trade.conditions.orEmpty(),
       )
     }
@@ -186,7 +197,11 @@ private fun readRetainedTrades(
   var invalid = 0
 
   for (probe in probeWindows) {
-    val sinceMs = lookbackWindow.end.minus(probe).toEpochMilli().coerceAtLeast(0L)
+    val sinceMs =
+      lookbackWindow.end
+        .minus(probe)
+        .toEpochMilli()
+        .coerceAtLeast(0L)
     val offsets = consumer.offsetsForTimes(nonEmpty.associateWith { sinceMs }, remaining())
     val starts =
       offsets
@@ -211,6 +226,8 @@ private fun readRetainedTrades(
     invalid = 0
 
     consumer.assign(starts.keys)
+    // Kafka 4.1 retains paused state across unchanged manual assignments; resume before widening the probe.
+    consumer.resume(starts.keys)
     starts.forEach(consumer::seek)
     val pending = starts.keys.toMutableSet()
     while (pending.isNotEmpty()) {

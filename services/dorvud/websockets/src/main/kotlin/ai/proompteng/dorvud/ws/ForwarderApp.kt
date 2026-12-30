@@ -1555,7 +1555,7 @@ class ForwarderApp(
     if (coreMarketDataFeed.tradesBackfillDone.get()) return
 
     backfillMutex.withLock {
-      if (!coreMarketDataFeed.tradesBackfillDone.compareAndSet(false, true)) return
+      if (coreMarketDataFeed.tradesBackfillDone.get()) return
       try {
         withContext(backfillDispatcher) {
           val requestNow = Instant.ofEpochMilli(nowMs())
@@ -1599,6 +1599,7 @@ class ForwarderApp(
             }
           val trades = fetchBackfillTrades(normalizedSymbols, effectiveStart, requestNow)
           if (trades.isEmpty()) {
+            coreMarketDataFeed.tradesBackfillDone.set(true)
             startupLiveTrades.clear()
             deliveredBackfillTrades.clear()
             logger.warn {
@@ -1608,22 +1609,33 @@ class ForwarderApp(
             }
             return@withContext
           }
-          val pending =
-            trades
-              .filter { trade ->
-                val identity = TradeIdentity.from(trade)
-                !seed.isKnown(trade) &&
-                  (identity == null || (identity !in startupLiveTrades && identity !in deliveredBackfillTrades))
-              }.sortedWith(compareBy({ parseAlpacaEventInstant(it.timestamp) ?: Instant.EPOCH }, { it.id ?: Long.MIN_VALUE }))
-          val chunks = pending.chunked(TRADE_BACKFILL_BATCH_SIZE)
+          val candidates =
+            trades.sortedWith(
+              compareBy(
+                { parseAlpacaEventInstant(it.timestamp) ?: Instant.EPOCH },
+                { it.id ?: Long.MIN_VALUE },
+              ),
+            )
           var published = 0
-          for ((index, chunk) in chunks.withIndex()) {
+          var cursor = 0
+          while (cursor < candidates.size) {
             currentCoroutineContext().ensureActive()
+            val chunk = ArrayList<Pair<AlpacaTrade, TradeIdentity?>>(minOf(TRADE_BACKFILL_BATCH_SIZE, candidates.size - cursor))
+            while (cursor < candidates.size && chunk.size < TRADE_BACKFILL_BATCH_SIZE) {
+              val trade = candidates[cursor++]
+              val identity = TradeIdentity.from(trade)
+              // Recheck live/delivered sets right before enqueueing so WS trades acked mid-recovery are not duplicated.
+              if (!seed.isKnown(trade) &&
+                (identity == null || (identity !in startupLiveTrades && identity !in deliveredBackfillTrades))
+              ) {
+                chunk += trade to identity
+              }
+            }
+            if (chunk.isEmpty()) continue
             val deliveries = ArrayList<CompletableDeferred<Unit>>(chunk.size)
-            for (trade in chunk) {
+            for ((trade, identity) in chunk) {
               currentCoroutineContext().ensureActive()
               val eventTime = Instant.parse(trade.timestamp)
-              val identity = TradeIdentity.from(trade)
               val env =
                 Envelope(
                   ingestTs = Instant.ofEpochMilli(nowMs()),
@@ -1667,10 +1679,11 @@ class ForwarderApp(
             }
             if (firstFailure != null) throw firstFailure
             published += chunk.size
-            if (backfillBatchPacingMs > 0 && index + 1 < chunks.size) {
+            if (backfillBatchPacingMs > 0 && cursor < candidates.size) {
               delay(backfillBatchPacingMs)
             }
           }
+          coreMarketDataFeed.tradesBackfillDone.set(true)
           startupLiveTrades.clear()
           deliveredBackfillTrades.clear()
           logger.info {
@@ -1680,7 +1693,6 @@ class ForwarderApp(
           }
         }
       } catch (e: Exception) {
-        coreMarketDataFeed.tradesBackfillDone.set(false)
         currentCoroutineContext().ensureActive()
         logger.warn(e) { "trades backfill failed; will retry when symbols refresh" }
       }

@@ -177,23 +177,29 @@ internal class BarRecovery(
           if (eventAt >= start && eventAt < end) BarIdentity(bar.symbol, eventAt) to bar else null
         }
       require(bars.map { it.first }.toSet().size == bars.size) { "bar recovery returned duplicate minutes" }
-      val pendingBars =
+      val candidates =
         bars
-          .filter { (identity, bar) ->
-            val payload = BarMarketPayload.from(bar)
-            val current = delivered[identity]
-            // A scan in progress can carry a snapshot older than a newly observed WebSocket bar.
-            current == null || (current.payload != payload && current.revision.ingestTs < now)
-          }.sortedWith(compareBy({ it.first.eventAt }, { it.first.symbol }))
-          .map { it.second }
+          .sortedWith(compareBy({ it.first.eventAt }, { it.first.symbol }))
       var published = 0
-      val chunks = pendingBars.chunked(publishBatchSize)
-      for ((index, batch) in chunks.withIndex()) {
+      var cursor = 0
+      while (cursor < candidates.size) {
         currentCoroutineContext().ensureActive()
-        publishBatch(batch)
-        published += batch.size
-        if (batchPacingMs > 0 && index + 1 < chunks.size) {
-          delay(batchPacingMs)
+        val batch = ArrayList<AlpacaBar>(minOf(publishBatchSize, candidates.size - cursor))
+        while (cursor < candidates.size && batch.size < publishBatchSize) {
+          val (identity, bar) = candidates[cursor++]
+          val payload = BarMarketPayload.from(bar)
+          val current = delivered[identity]
+          // Recheck immediately before each batch so a newer live bar acknowledged during pacing is not overwritten.
+          if (current == null || (current.payload != payload && current.revision.ingestTs < now)) {
+            batch += bar
+          }
+        }
+        if (batch.isNotEmpty()) {
+          publishBatch(batch)
+          published += batch.size
+          if (batchPacingMs > 0 && cursor < candidates.size) {
+            delay(batchPacingMs)
+          }
         }
       }
       completed = CompletedScan(end, if (full) now else previous.fullScanAt, symbols.toSet())

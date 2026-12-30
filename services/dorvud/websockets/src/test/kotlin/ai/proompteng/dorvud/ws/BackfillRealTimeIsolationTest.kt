@@ -314,7 +314,8 @@ class BackfillRealTimeIsolationTest {
               }
             }
             get("/v2/stocks/quotes/latest") {
-              val syms = call.request.queryParameters["symbols"].orEmpty().split(",").filter { it.isNotEmpty() }
+              val raw = call.request.queryParameters["symbols"].orEmpty()
+              val syms = raw.split(",").filter { it.isNotEmpty() }
               val ts = Instant.now().toString()
               val body =
                 syms.joinToString(",") { sym ->
@@ -323,7 +324,8 @@ class BackfillRealTimeIsolationTest {
               call.respondText("""{"quotes":{$body}}""")
             }
             get("/v2/stocks/trades/latest") {
-              val syms = call.request.queryParameters["symbols"].orEmpty().split(",").filter { it.isNotEmpty() }
+              val raw = call.request.queryParameters["symbols"].orEmpty()
+              val syms = raw.split(",").filter { it.isNotEmpty() }
               val ts = Instant.now().toString()
               val body =
                 syms.joinToString(",") { sym ->
