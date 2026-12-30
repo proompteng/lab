@@ -109,7 +109,10 @@ const barsEvidenceKey = (manifest: StrategyMarketSnapshot['manifest']): string |
     .join(',')}`
 }
 
-const hasFutureAvailableStreamingRecord = (manifest: StrategyMarketSnapshot['manifest'], observedMs: number): boolean => {
+const hasFutureAvailableStreamingRecord = (
+  manifest: StrategyMarketSnapshot['manifest'],
+  observedMs: number,
+): boolean => {
   const { streaming } = manifest
   for (const record of streaming.records) {
     if (record.availableAtMs > observedMs) return true

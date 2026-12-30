@@ -147,7 +147,12 @@ const buildScenarioHold = (options: {
   readonly closes?: readonly number[]
 }) => {
   const symbol = options.symbol ?? 'AAPL'
-  const native = nativeJevFixture(JevPurpose.Manage, options.fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
+  const native = nativeJevFixture(
+    JevPurpose.Manage,
+    options.fillAt,
+    accountId,
+    candidateJevProtocolV60OrderFlowDocument,
+  )
   if (native.portfolio.purpose !== JevPurpose.Manage) throw new Error('expected managed portfolio')
   const baseSymbol = native.portfolio.entryFills[0]!.symbol
   const basePlan = native.portfolio.exitPolicy.plans[baseSymbol]!
@@ -158,8 +163,7 @@ const buildScenarioHold = (options: {
   const baseQtyAtomsBig = BigInt(basePos.quantityAtoms)
   const absBaseQtyAtomsBig = baseQtyAtomsBig < 0n ? -baseQtyAtomsBig : baseQtyAtomsBig
   const qtyShares = options.quantityShares ?? Number(absBaseQtyAtomsBig / 1_000_000_000n)
-  const qtyAtomsBig =
-    baseQtyAtomsBig < 0n ? -BigInt(qtyShares) * 1_000_000_000n : BigInt(qtyShares) * 1_000_000_000n
+  const qtyAtomsBig = baseQtyAtomsBig < 0n ? -BigInt(qtyShares) * 1_000_000_000n : BigInt(qtyShares) * 1_000_000_000n
   const qtyAtoms = qtyAtomsBig.toString()
   const absQtyAtomsBig = qtyAtomsBig < 0n ? -qtyAtomsBig : qtyAtomsBig
   const exitPlan: FundedEntryExitPlan =
@@ -176,9 +180,7 @@ const buildScenarioHold = (options: {
           levels: {
             ...basePlan.levels,
             symbol,
-            ...(options.activeStopPriceMicros === undefined
-              ? {}
-              : { stopPriceMicros: options.activeStopPriceMicros }),
+            ...(options.activeStopPriceMicros === undefined ? {} : { stopPriceMicros: options.activeStopPriceMicros }),
           },
         } as FundedEntryExitPlan)
   const positions = [
@@ -290,7 +292,11 @@ const buildScenarioHold = (options: {
   const manifest =
     options.barsOffset !== undefined || options.epochOverride !== undefined
       ? (() => {
-          const { contentHash: _c, snapshotId: _s, ...material } = {
+          const {
+            contentHash: _c,
+            snapshotId: _s,
+            ...material
+          } = {
             ...builtPricing.manifest,
             streaming: {
               ...builtPricing.manifest.streaming,
@@ -354,7 +360,10 @@ const makeMarketData = (options: {
   readonly failNext?: () => boolean
   readonly barIngestedAt?: (bar: IntradayBar, query: Parameters<IntradayMarketDataService['loadSnapshot']>[0]) => string
   readonly dropLatestMinuteBar?: () => boolean
-}): { readonly service: IntradayMarketDataService; readonly queries: Parameters<IntradayMarketDataService['loadSnapshot']>[0][] } => {
+}): {
+  readonly service: IntradayMarketDataService
+  readonly queries: Parameters<IntradayMarketDataService['loadSnapshot']>[0][]
+} => {
   const queries: Parameters<IntradayMarketDataService['loadSnapshot']>[0][] = []
   const service: IntradayMarketDataService = {
     check: Effect.void,
@@ -401,7 +410,9 @@ const makeMarketData = (options: {
             : { ...next, ingestedAt: options.barIngestedAt(next, query) }
         })
         if (options.dropLatestMinuteBar?.() === true) {
-          bars = bars.filter((bar) => !(bar.symbol === options.symbol && Date.parse(bar.eventAt) + 60_000 === rangeEndMs))
+          bars = bars.filter(
+            (bar) => !(bar.symbol === options.symbol && Date.parse(bar.eventAt) + 60_000 === rangeEndMs),
+          )
         }
         const qOverride = options.quoteBidAsk(query.observedAt)
         const quotes = raw.quotes.map((q) =>
@@ -696,7 +707,9 @@ describe('consultJevPositionExit causality, churn suppression, and boundary isol
       const fillAt = '2026-09-04T14:31:00.000Z'
       const base = fixtureEntryMeta(fillAt)
       const fav = base.short ? -1 : 1
-      const mults = [0, 0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.006, 0.0055, 0.005, 0.0045, 0.004, 0.0035, 0.003, 0.0027, 0.0025]
+      const mults = [
+        0, 0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.006, 0.0055, 0.005, 0.0045, 0.004, 0.0035, 0.003, 0.0027, 0.0025,
+      ]
       const closes = mults.map((m) => base.entryPrice * (1 + fav * m))
       const holdPx = base.entryPrice * (1 + fav * 0.005)
       const pullbackPx = base.entryPrice * (1 + fav * 0.002)
@@ -742,7 +755,10 @@ describe('consultJevPositionExit causality, churn suppression, and boundary isol
       const fillAt = '2026-09-04T14:31:00.000Z'
       const base = fixtureEntryMeta(fillAt)
       const fav = base.short ? -1 : 1
-      const mults = [0, 0.001, 0.002, 0.003, 0.004, 0.0042, 0.0042, 0.004, 0.0038, 0.0036, 0.0034, 0.0032, 0.0031, 0.003, 0.003, 0.003]
+      const mults = [
+        0, 0.001, 0.002, 0.003, 0.004, 0.0042, 0.0042, 0.004, 0.0038, 0.0036, 0.0034, 0.0032, 0.0031, 0.003, 0.003,
+        0.003,
+      ]
       const closes = mults.map((m) => base.entryPrice * (1 + fav * m))
       const px = base.entryPrice * (1 + fav * 0.002)
       let depth = 1
@@ -1004,7 +1020,14 @@ describe('consultJevPositionExit causality, churn suppression, and boundary isol
     })
 
     const scBase = buildScenarioHold({ fillAt, observedAt: obsAt, bidPrice: px - 0.01, askPrice: px + 0.01 })
-    await runConsult({ cycle: scBase.cycle, hold: scBase.hold, marketData: md.service, store: db.store, client, beforeMs })
+    await runConsult({
+      cycle: scBase.cycle,
+      hold: scBase.hold,
+      marketData: md.service,
+      store: db.store,
+      client,
+      beforeMs,
+    })
     expect(md.queries.length).toBe(1)
 
     // Changed authorityGenerationHash -> cache miss
@@ -1015,13 +1038,18 @@ describe('consultJevPositionExit causality, churn suppression, and boundary isol
       askPrice: px + 0.01,
       generationHash: '2'.repeat(64),
     })
-    await runConsult({ cycle: scAuth.cycle, hold: scAuth.hold, marketData: md.service, store: db.store, client, beforeMs })
+    await runConsult({
+      cycle: scAuth.cycle,
+      hold: scAuth.hold,
+      marketData: md.service,
+      store: db.store,
+      client,
+      beforeMs,
+    })
     expect(md.queries.length).toBe(2)
 
     // Changed activeStopPriceMicros (position state boundary) -> cache miss
-    const shiftedStop = (
-      BigInt(base.stopPriceMicros) + (base.short ? 10_000n : -10_000n)
-    ).toString()
+    const shiftedStop = (BigInt(base.stopPriceMicros) + (base.short ? 10_000n : -10_000n)).toString()
     const scStop = buildScenarioHold({
       fillAt,
       observedAt: obsAt,
@@ -1029,7 +1057,14 @@ describe('consultJevPositionExit causality, churn suppression, and boundary isol
       askPrice: px + 0.01,
       activeStopPriceMicros: shiftedStop,
     })
-    await runConsult({ cycle: scStop.cycle, hold: scStop.hold, marketData: md.service, store: db.store, client, beforeMs })
+    await runConsult({
+      cycle: scStop.cycle,
+      hold: scStop.hold,
+      marketData: md.service,
+      store: db.store,
+      client,
+      beforeMs,
+    })
     expect(md.queries.length).toBe(3)
 
     // Changed deadline (beforeMs) -> cache miss
