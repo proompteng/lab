@@ -212,6 +212,7 @@ export const consultJevPositionExit = (input: {
   readonly marketData: IntradayMarketDataService
   readonly hold: JevPositionHold
   readonly beforeMs: number
+  readonly passDeadlineMs?: number
 }) =>
   Effect.gen(function* () {
     const { hold, cycle, calendar, marketData } = input
@@ -244,13 +245,16 @@ export const consultJevPositionExit = (input: {
     const phaseCloseMs = xenonPhaseCloseAtMs(protocol, entryPlan, calendar, sessionDate)
     const mandatoryAtMs = Math.min(input.beforeMs, Date.parse(exitAt), phaseCloseMs ?? Number.POSITIVE_INFINITY)
     if (!Number.isFinite(mandatoryAtMs) || mandatoryAtMs - observedMs < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS) return
+    // Preserve this position's horizon while reserving time for the earliest mandatory close.
+    const safetyDeadlineMs = Math.min(mandatoryAtMs, input.passDeadlineMs ?? mandatoryAtMs)
+    if (!Number.isFinite(safetyDeadlineMs)) return
     const effectiveExitAt = utcInstantFromEpochMillis(mandatoryAtMs)
     const expiresAtMs = observedMs + protocol.inferenceValidityMs
     const expiresAt = utcInstantFromEpochMillis(expiresAtMs)
     const remaining = (now: number) =>
       computeJevExitAdviceInferenceBudgetMs({
         protocolInferenceValidityMs: expiresAtMs - now,
-        remainingHoldMs: mandatoryAtMs - now,
+        remainingHoldMs: safetyDeadlineMs - now,
         brokerFreshRemainingMs: holdValidUntilMs - now,
       })
     if (remaining(Date.parse(yield* currentUtcInstant)) < JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS) return
@@ -456,7 +460,11 @@ export const consultJevPositionExit = (input: {
     )
     if (Result.isFailure(response) || decision?.action !== 'EXIT') return
     const exitObservedAt = yield* currentUtcInstant
-    if (exitObservedAt >= hold.validUntil || exitObservedAt >= expiresAt || Date.parse(exitObservedAt) >= mandatoryAtMs)
+    if (
+      exitObservedAt >= hold.validUntil ||
+      exitObservedAt >= expiresAt ||
+      Date.parse(exitObservedAt) >= safetyDeadlineMs
+    )
       return
     const pricing = yield* Effect.fromResult(
       jevPricingQuery(cycle, protocol, calendar, exitObservedAt, [symbol], IntradaySnapshotPurpose.Liquidation),
@@ -496,7 +504,7 @@ export const consultJevPositionExit = (input: {
       }),
     )
     const now = yield* currentUtcInstant
-    if (now >= hold.validUntil || now >= target.commitDeadlineAt || Date.parse(now) >= mandatoryAtMs) return
+    if (now >= hold.validUntil || now >= target.commitDeadlineAt || Date.parse(now) >= safetyDeadlineMs) return
     return target
   }).pipe(
     Effect.catch((cause) =>

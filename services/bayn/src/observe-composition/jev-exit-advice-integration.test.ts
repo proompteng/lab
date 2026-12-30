@@ -1074,7 +1074,7 @@ describe('Jev exit advice integration with position protection', () => {
     expect(adviceDb.claimedSlots.size).toBe(0)
   })
 
-  test('one held symbol nearing MAXIMUM_HOLD does not block Jev consultation for another symbol', async () => {
+  const runMultiSymbolHoldScenario = async (checkAt: string) => {
     const nflx = await buildScenario({
       accountId: 'v60-exit-advice-multi',
       symbol: 'NFLX',
@@ -1086,8 +1086,6 @@ describe('Jev exit advice integration with position protection', () => {
     const intcTpMicros = priceWithBps(intcMicros, v58SafetyTakeProfitBps)
     const nflxEntryAt = '2026-09-04T16:00:00.000Z'
     const intcEntryAt = '2026-09-04T15:00:00.000Z'
-    // At 16:58:10Z: INTC (119m hold, -30s buffer) ends at 16:58:30Z (20s left < 120s), NFLX ends at 17:58:30Z (60m+ left).
-    const checkAt = '2026-09-04T16:58:10.000Z'
     const nflxPlan = nflx.plan
     const intcPlan = {
       ...nflxPlan,
@@ -1253,11 +1251,13 @@ describe('Jev exit advice integration with position protection', () => {
     const intcEntry = Number(intcMicros) / 1_000_000
     const nflxCloses = Array.from({ length: 59 }, (_, i) => nflxEntry * (1 - i * 0.0001))
     const nflxLast = nflxCloses.at(-1)!
+    let contextLoads = 0
     const marketData: IntradayMarketDataService = {
       check: Effect.void,
       verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
       loadSnapshot: (query) =>
         Effect.sync(() => {
+          if ((query.symbols?.length ?? 0) > 1) contextLoads += 1
           const raw = makeIntradayMomentumTestSnapshot(v60, { ...query, archiveWatermarks: [] }, { NFLX: 0, INTC: 0 })
           const nflxStartMs = Math.floor(Date.parse(nflxEntryAt) / 60_000) * 60_000
           const bars = raw.bars.map((bar) => {
@@ -1324,10 +1324,13 @@ describe('Jev exit advice integration with position protection', () => {
     const adviceDb = makeInMemoryExitAdviceStore()
     const consultedSymbols: string[] = []
     const cancels: string[] = []
+    const canceledReasons: (JevExitReason | undefined)[] = []
+    const budgets: (number | undefined)[] = []
     const jevClient: JevClient['Service'] = {
-      evaluate: (rawRequest) =>
+      evaluate: (rawRequest, budget) =>
         Effect.sync(() => {
           const { request, requestHash } = Result.getOrThrow(prepareJevRequest(rawRequest))
+          budgets.push(budget)
           consultedSymbols.push((request.state as { symbol: string }).symbol)
           const raw = makeRawAdviceResponse(request)
           const decoded = Result.getOrThrow(decodeJevResponse(request, raw))
@@ -1342,7 +1345,7 @@ describe('Jev exit advice integration with position protection', () => {
         }),
     }
 
-    await Effect.runPromise(
+    const outcome = await Effect.runPromise(
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(checkAt))
         return yield* advancePositionProtection({
@@ -1364,9 +1367,10 @@ describe('Jev exit advice integration with position protection', () => {
             _tag: 'Mutation',
             executionProgram: {
               ...sandboxExecutionProgram(nflx.fx.generationHash),
-              cancelProtectionOrder: (intentId, brokerOrderId) =>
+              cancelProtectionOrder: (intentId, brokerOrderId, exitTarget) =>
                 Effect.sync(() => {
                   cancels.push(`${intentId}:${brokerOrderId}`)
+                  canceledReasons.push(exitTarget?.reason)
                   return {
                     _tag: 'Accepted' as const,
                     phase: 'Fresh' as const,
@@ -1406,8 +1410,46 @@ describe('Jev exit advice integration with position protection', () => {
       ),
     )
 
-    expect(consultedSymbols).toEqual(['NFLX'])
-    expect(cancels).toEqual([`${nflx.protective[0]!.intent.intentId}:${nflxOrders.profit.brokerOrderId}`])
+    return {
+      outcome,
+      consultedSymbols,
+      budgets,
+      cancels,
+      canceledReasons,
+      nflxCancelKey: `${nflx.protective[0]!.intent.intentId}:${nflxOrders.profit.brokerOrderId}`,
+      intcCancelKey: `${intcEntryIntent.intentId}:${intcProfit.brokerOrderId}`,
+      contextLoads,
+    }
+  }
+
+  test('one held symbol nearing MAXIMUM_HOLD does not block Jev consultation for another symbol', async () => {
+    // At 16:57:05Z: INTC (119m hold, -30s buffer) ends at 16:58:30Z (85s left: >= 30s reserve, < 120s), NFLX ends at 17:58:30Z.
+    const result = await runMultiSymbolHoldScenario('2026-09-04T16:57:05.000Z')
+    expect(result.consultedSymbols).toEqual(['NFLX'])
+    expect(result.cancels).toEqual([result.nflxCancelKey])
+  })
+
+  test('limits advisory inference to the time remaining before a sibling closing reserve', async () => {
+    const result = await runMultiSymbolHoldScenario('2026-09-04T16:57:59.250Z')
+    expect(result.consultedSymbols).toEqual(['NFLX'])
+    expect(result.budgets).toEqual([750])
+  })
+
+  test.each(['16:58:10', '16:58:15'])('skips advisory work inside the sibling closing reserve at %s', async (time) => {
+    const imminent = await runMultiSymbolHoldScenario(`2026-09-04T${time}.000Z`)
+    expect(imminent.consultedSymbols).toEqual([])
+    expect(imminent.cancels).toEqual([])
+    expect(imminent.contextLoads).toBe(0)
+    expect(imminent.outcome).toMatchObject({ _tag: 'Step', step: { _tag: 'Wait', waitReason: 'JEV_POSITION_HELD' } })
+  })
+
+  test('closes the due position immediately even with another position eligible for advice', async () => {
+    // At 16:58:30Z: INTC MAXIMUM_HOLD is due now -> cancels INTC immediately without consulting Jev.
+    const dueNow = await runMultiSymbolHoldScenario('2026-09-04T16:58:30.000Z')
+    expect(dueNow.consultedSymbols).toEqual([])
+    expect(dueNow.contextLoads).toBe(0)
+    expect(dueNow.cancels).toEqual([dueNow.intcCancelKey])
+    expect(dueNow.canceledReasons).toEqual([JevExitReason.MaximumHold])
   })
 
   test('repeated multi-position passes suppress repeat scans for non-actionable symbol while keeping mandatory close independent', async () => {
