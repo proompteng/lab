@@ -1,6 +1,7 @@
 DO $cutover$
 DECLARE
   predecessor_generation_hash text;
+  unsettled constant text := 'v60 protocol cutover requires terminal cycles, flat inventory, settled orders, fresh exact reconciliation, complete accounting and expired or resolved inference';
   definition text;
   predecessor constant text := '1b3ab9317849189b35aaf7ff66c5a233f99fc1585a6fd62b34b45f01146dafab';
   successor constant text := 'e4379b47c0db32e01b6bb376a1c24b38d8bcd382d941833fe895e9fb2b3852c1';
@@ -60,7 +61,7 @@ BEGIN
       LEFT JOIN LATERAL (SELECT status,reconciled_at FROM reconciliations r WHERE r.account_id=g.account_id
         ORDER BY reconciled_at DESC,reconciliation_id DESC LIMIT 1) latest ON true
       WHERE latest.status IS DISTINCT FROM 'EXACT' OR latest.reconciled_at IS NULL
-        OR latest.reconciled_at>clock_timestamp() OR latest.reconciled_at<clock_timestamp()-interval '60 seconds'
+        OR latest.reconciled_at>clock_timestamp()
         OR latest.reconciled_at<(SELECT max(occurred_at) FROM mutation_events m JOIN intents i USING(intent_id) WHERE i.account_id=g.account_id))
     OR EXISTS (
       WITH unresolved AS MATERIALIZED (
@@ -70,8 +71,16 @@ BEGIN
       )
       SELECT 1 FROM unresolved WHERE (payload->>'expiresAt')::timestamptz>clock_timestamp())
   THEN
-    RAISE EXCEPTION 'v60 protocol cutover requires terminal cycles, flat inventory, settled orders, fresh exact reconciliation, complete accounting and expired or resolved inference'
-      USING ERRCODE='55000';
+    RAISE EXCEPTION '%', unsettled USING ERRCODE='55000';
+  END IF;
+
+  -- Roll back before waiting for the current controller to refresh an otherwise settled account.
+  IF EXISTS (
+    SELECT 1 FROM authority_state a JOIN authority_generations g USING(generation_hash)
+    WHERE (SELECT r.reconciled_at FROM reconciliations r WHERE r.account_id=g.account_id
+      ORDER BY r.reconciled_at DESC,r.reconciliation_id DESC LIMIT 1) < clock_timestamp()-interval '60 seconds'
+  ) THEN
+    RAISE EXCEPTION '%', unsettled USING ERRCODE='55000', DETAIL='BAYN_STALE_CUTOVER_RECONCILIATION';
   END IF;
 
   IF predecessor_generation_hash IS NOT NULL THEN

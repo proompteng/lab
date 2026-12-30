@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient, PgMigrator } from '@effect/sql-pg'
-import { Effect, Layer, ManagedRuntime, Redacted, Result } from 'effect'
+import { Deferred, Effect, Fiber, Layer, ManagedRuntime, Redacted, Result } from 'effect'
+import { TestClock } from 'effect/testing'
 
 import v38ObserveCutover from '../../migrations/0183_effective_entry_observe_cutover'
 import v39ObserveCutover from '../../migrations/0186_jev114_observe_cutover'
@@ -70,8 +71,10 @@ import { nativeJevCycleDraft } from '../jev/native.test-support'
 import { streamingFixtureRequest } from '../testing/streaming-market-fixture'
 import { preparedAlphaRegistrationFixture } from '../system-assessment/prepared-alpha-registration.test-support'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
+import { databaseError } from './database-error'
 import { makeAuthorityPostgres } from './execution-store/authority-shared'
 import { makeObserveAuthorityInterpreter } from './execution-store/observe-authority'
+import { withMigrationDeadline } from './migration-deadline'
 import { migrationLoader } from './migrations'
 import { migratePostgresSchemaWhere, resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
 import { prepareClonedPostgres, type PostgresTestTemplate } from '../testing/postgres-template.test-support'
@@ -1356,15 +1359,63 @@ integration('bayn.jev.protocol.v60 migration 271 cutover guards and V8 risk admi
     },
   ]
 
+  const prepareOrderFlowCutover = `UPDATE authority_generations SET strategy_parameter_schema_version='bayn.jev.protocol.v60',
+        strategy_parameter_hash='${v60ParamHash}', strategy_protocol_hash='${v60ProtocolHash}';`
   const guardedCutovers = [
     { label: '271', cutover: v60ProtocolCutover, prepare: '' },
     {
       label: '274',
       cutover: v60OrderFlowCutover,
-      prepare: `UPDATE authority_generations SET strategy_parameter_schema_version='bayn.jev.protocol.v60',
-        strategy_parameter_hash='${v60ParamHash}', strategy_protocol_hash='${v60ProtocolHash}';`,
+      prepare: prepareOrderFlowCutover,
     },
   ]
+  test('startup releases migration locks while waiting for fresh reconciliation and rechecks every blocker', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const rolledBack = yield* Deferred.make<void>()
+        let attempts = 0
+        const attempt = Effect.suspend(() => {
+          attempts++
+          const seed =
+            attempts === 1
+              ? "UPDATE reconciliations SET reconciled_at=clock_timestamp()-interval '61 seconds'"
+              : "INSERT INTO autonomous_cycles VALUES ('ACTIVE')"
+          return withV60GuardFixture(
+            prepareOrderFlowCutover + seed,
+            PgMigrator.run({
+              loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id === 274))),
+              table: 'flow_cutover_attempt',
+            }),
+          )
+        }).pipe(
+          Effect.asVoid,
+          Effect.tapError(() => Deferred.succeed(rolledBack, undefined)),
+          Effect.mapError((cause) =>
+            databaseError({ failure: 'migration', operation: 'migrate', message: 'migration failed', cause }),
+          ),
+        )
+        const execution = yield* withMigrationDeadline(attempt, 90_000).pipe(
+          Effect.result,
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* Deferred.await(rolledBack)
+        yield* TestClock.adjust('1 second')
+        expect(attempts).toBe(1)
+        expect(
+          yield* sql`SELECT count(*)::int AS held FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory' AND classid=1111588959 AND objid=1`,
+        ).toEqual([{ held: 0 }])
+        yield* TestClock.adjust('21 seconds')
+        const result = yield* Fiber.join(execution)
+        expect(attempts).toBe(2)
+        expect(result).toMatchObject({
+          _tag: 'Failure',
+          failure: { cause: { kind: 'Failed', cause: { reason: { cause: { code: '55000' } } } } },
+        })
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
   test.each(guardedCutovers.flatMap((change) => v60Blockers.map((blocker) => ({ ...change, ...blocker }))))(
     'rejects migration $label with $name without mutating authority',
     async ({ prepare, seed, cutover }) => {
