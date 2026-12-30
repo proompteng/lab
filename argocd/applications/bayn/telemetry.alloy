@@ -18,8 +18,93 @@ otelcol.processor.memory_limiter "bayn" {
   limit          = "384MiB"
   spike_limit    = "64MiB"
   output {
-    traces = [otelcol.exporter.otlphttp.tempo.input]
+    traces = [otelcol.processor.filter.bayn.input]
   }
+}
+
+// Drop healthy infrastructure probe spans so Tempo traces stay focused on trading and controller work.
+otelcol.processor.filter "bayn" {
+  error_mode = "ignore"
+  traces {
+    span = [
+      `status.code != STATUS_CODE_ERROR and (attributes["http.route"] == "/livez" or attributes["http.route"] == "/readyz" or attributes["http.route"] == "/status-readyz" or attributes["http.route"] == "/metrics" or attributes["http.route"] == "/startup-ready" or attributes["url.path"] == "/livez" or attributes["url.path"] == "/readyz" or attributes["url.path"] == "/status-readyz" or attributes["url.path"] == "/metrics" or attributes["url.path"] == "/startup-ready")`,
+    ]
+  }
+  output {
+    traces = [otelcol.processor.transform.bayn.input]
+  }
+}
+
+// Normalize high-cardinality Restate keys, derive semantic PostgreSQL span names,
+// bound SQL text below Tempo's 2 KiB distributor attribute limit, and keep expected
+// pending waits out of error searches.
+otelcol.processor.transform "bayn" {
+  error_mode = "ignore"
+  trace_statements {
+    context = "span"
+    statements = [
+      `replace_pattern(span.name, "[0-9a-f]{64}", "{key}")`,
+      `set(span.status.code, STATUS_CODE_UNSET) where span.attributes["bayn.stage.outcome"] == "pending"`,
+      `set(span.attributes["db.system"], "postgresql") where span.attributes["db.system.name"] == "postgresql" and span.attributes["db.system"] == nil`,
+      `set(span.name, "PG execution_controller_status") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?i)\\bexecution_controller_status\\b")`,
+      `set(span.name, "PG generation_settlement") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?i)\\bcurrent_generation\\b")`,
+      `set(span.name, "PG broker_events") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?i)\\bbroker_events\\b")`,
+      `set(span.name, "PG shadow_decisions") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?i)\\b(autonomous_cycle_shadow_decisions|execution_shadow_decision_metadata)\\b")`,
+      `set(span.name, "PG autonomous_cycles") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?i)\\bautonomous_cycles\\b")`,
+      `set(span.name, "PG reconciliations") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?i)\\breconciliations\\b")`,
+      `set(span.name, "PG intents") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?i)\\bintents\\b")`,
+      `set(span.name, "PG jev_batch_plans") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?i)\\bjev_batch_(plans|results)\\b")`,
+      `set(span.name, "PG authority_state") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?i)\\bauthority_(state|generations)\\b")`,
+      `set(span.name, "PG SELECT") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?is)^\\s*select\\b")`,
+      `set(span.name, "PG INSERT") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?is)^\\s*insert\\b")`,
+      `set(span.name, "PG UPDATE") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?is)^\\s*update\\b")`,
+      `set(span.name, "PG DELETE") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?is)^\\s*delete\\b")`,
+      `set(span.name, "PG WITH") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?is)^\\s*with\\b")`,
+      `set(span.name, "PG TX") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?is)^\\s*(begin|commit|rollback|savepoint|release)\\b")`,
+      `set(span.attributes["db.query.text"], Substring(span.attributes["db.query.text"], 0, 512)) where span.attributes["db.query.text"] != nil and Len(span.attributes["db.query.text"]) > 512`,
+    ]
+  }
+  output {
+    traces = [
+      otelcol.exporter.otlphttp.tempo.input,
+      otelcol.connector.spanmetrics.bayn.input,
+      otelcol.connector.servicegraph.bayn.input,
+    ]
+  }
+}
+
+// Emit bounded Tempo-compatible RED and service-graph metrics to Mimir so Grafana
+// Tempo Service Map and tracesToMetrics work without adding Tempo metrics-generator state.
+otelcol.connector.spanmetrics "bayn" {
+  namespace               = "traces.spanmetrics"
+  metrics_flush_interval  = "30s"
+  metrics_expiration      = "15m"
+  dimensions_cache_size   = 500
+  aggregation_temporality = "CUMULATIVE"
+  histogram {
+    explicit {
+      buckets = ["5ms", "25ms", "100ms", "500ms", "2s", "10s"]
+    }
+  }
+  output {
+    metrics = [otelcol.exporter.prometheus.bayn.input]
+  }
+}
+
+otelcol.connector.servicegraph "bayn" {
+  latency_histogram_buckets = ["5ms", "25ms", "100ms", "500ms", "2s", "10s"]
+  metrics_flush_interval    = "30s"
+  store {
+    ttl       = "2s"
+    max_items = 1000
+  }
+  output {
+    metrics = [otelcol.exporter.prometheus.bayn.input]
+  }
+}
+
+otelcol.exporter.prometheus "bayn" {
+  forward_to = [prometheus.remote_write.mimir.receiver]
 }
 
 otelcol.exporter.otlphttp "tempo" {
