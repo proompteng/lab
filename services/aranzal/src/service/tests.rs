@@ -551,6 +551,7 @@ async fn recreate_disconnect_recovers_quickly_seals_interrupted_segment_and_pres
     let post_grant_status = Arc::new(Mutex::new(None::<Value>));
     let conn1_live_status = Arc::new(Mutex::new(None::<Value>));
     let first_disconnect_delay = Arc::new(Mutex::new(None::<Duration>));
+    let first_disconnect_reason = Arc::new(Mutex::new(None::<&'static str>));
 
     let dial = {
         let clock = clock.clone();
@@ -602,11 +603,21 @@ async fn recreate_disconnect_recovers_quickly_seals_interrupted_segment_and_pres
                         wait_for_checkpoint(&view, 2).await;
                         let snap = view.lock().unwrap().snapshot(start_ns + 1);
                         *conn1_live_status.lock().unwrap() = Some(snap);
-                        // Advance to 20:56:07.964Z and simulate torghut-ws Recreate disconnect
+                        // Stream continuously (< 90s spacing) from 13:16Z until 20:56:07.964Z
+                        // so the sustained session ends via transport Close, not Fault::Idle.
+                        let mut t = start_ns + 60 * SECOND;
+                        while t < disconnect_ns {
+                            clock.store(t, std::sync::atomic::Ordering::SeqCst);
+                            send(&mut server, quote_frame("SPY", t)).await;
+                            ping_processed(&mut server).await;
+                            t += 60 * SECOND;
+                        }
                         clock.store(disconnect_ns, std::sync::atomic::Ordering::SeqCst);
-                        send(&mut server, quote_frame("SPY", disconnect_ns - 10 * SECOND)).await;
+                        send(&mut server, quote_frame("SPY", disconnect_ns - SECOND)).await;
                         ping_processed(&mut server).await;
-                        let _ = server.close(None).await;
+                        // Abrupt TCP EOF without a Close handshake mirrors IexRelay.stop()
+                        // (tungstenite reports ResetWithoutClosingHandshake).
+                        drop(server);
                     });
                     server_tasks.lock().unwrap().push(task);
                     return Ok(client);
@@ -665,15 +676,20 @@ async fn recreate_disconnect_recovers_quickly_seals_interrupted_segment_and_pres
         let delays = delays.clone();
         let stop = stop.clone();
         let first_disconnect_delay = first_disconnect_delay.clone();
+        let first_disconnect_reason = first_disconnect_reason.clone();
         move |delay: Duration| {
             let clock = clock.clone();
             let view = view.clone();
             let delays = delays.clone();
             let stop = stop.clone();
             let first_disconnect_delay = first_disconnect_delay.clone();
+            let first_disconnect_reason = first_disconnect_reason.clone();
             async move {
                 let now = clock.load(std::sync::atomic::Ordering::SeqCst);
-                let phase = view.lock().unwrap().phase;
+                let (phase, reason) = {
+                    let s = view.lock().unwrap();
+                    (s.phase, s.reason)
+                };
                 if phase == "market_closed" {
                     stop.notify_one();
                     future::pending::<()>().await;
@@ -682,6 +698,7 @@ async fn recreate_disconnect_recovers_quickly_seals_interrupted_segment_and_pres
                     let mut first = first_disconnect_delay.lock().unwrap();
                     if first.is_none() {
                         *first = Some(delay);
+                        *first_disconnect_reason.lock().unwrap() = reason;
                     }
                 }
                 delays.lock().unwrap().push((now, delay));
@@ -705,10 +722,14 @@ async fn recreate_disconnect_recovers_quickly_seals_interrupted_segment_and_pres
 
     let tasks: Vec<_> = server_tasks.lock().unwrap().drain(..).collect();
     for task in tasks {
-        let _ = task.await;
+        task.await.unwrap();
     }
 
-    // Backoff after sustained conn1 disconnect must reset to 1s (not 480s).
+    // Disconnect must be a clean transport closure (not Fault::Idle) and reset backoff to 1s.
+    assert_eq!(
+        *first_disconnect_reason.lock().unwrap(),
+        Some("disconnected")
+    );
     assert_eq!(
         *first_disconnect_delay.lock().unwrap(),
         Some(Duration::from_secs(1))
@@ -881,7 +902,7 @@ async fn premarket_disconnect_recovers_before_open_for_complete_regular_session(
     .unwrap();
     let tasks: Vec<_> = server_tasks.lock().unwrap().drain(..).collect();
     for task in tasks {
-        let _ = task.await;
+        task.await.unwrap();
     }
 
     let files = dir_files(&dir);
@@ -1002,7 +1023,7 @@ async fn idle_timeout_seals_prior_prefix_without_gap_and_flaps_stay_bounded() {
     .unwrap();
     let tasks: Vec<_> = server_tasks.lock().unwrap().drain(..).collect();
     for task in tasks {
-        let _ = task.await;
+        task.await.unwrap();
     }
 
     // Repeated short disconnects escalate smoothly and cap at 15s without exhaustion.
@@ -1154,6 +1175,99 @@ async fn non_clean_fault_and_primary_only_disconnect_preserve_boundaries() {
         assert_eq!(header["replayable"], false);
         let hash = format!("{:x}", Sha256::digest(&data));
         assert!(aranzal::iex::Capture::new(data.as_slice(), &hash).is_err());
+        cleanup(&dir);
+    }
+
+    // 3. WebSocket protocol / UTF-8 / capacity failures stay Fault::Protocol and leave .iex.partial.
+    {
+        use tokio_tungstenite::tungstenite::{
+            Error as WsError,
+            error::{CapacityError, ProtocolError},
+        };
+        assert_eq!(
+            socket::receive_error(WsError::Protocol(
+                ProtocolError::ResetWithoutClosingHandshake
+            )),
+            Fault::Disconnected
+        );
+        assert_eq!(
+            socket::receive_error(WsError::Protocol(ProtocolError::InvalidOpcode(3))),
+            Fault::Protocol
+        );
+        assert_eq!(
+            socket::receive_error(WsError::Capacity(CapacityError::MessageTooLong {
+                size: 3 << 20,
+                max_size: 2 << 20,
+            })),
+            Fault::Protocol
+        );
+        assert_eq!(
+            socket::receive_error(WsError::ConnectionClosed),
+            Fault::Disconnected
+        );
+        assert_eq!(
+            socket::receive_error(WsError::AlreadyClosed),
+            Fault::Disconnected
+        );
+
+        let session = Session::new("2026-12-30", 16).unwrap();
+        let start = session.open + 60 * SECOND;
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(start));
+        let view = Arc::new(Mutex::new(Status {
+            configured: true,
+            phase: "starting",
+            preflight: "passed",
+            ..Default::default()
+        }));
+        let dir = directory("ws-protocol-fault");
+        let mut observer = Observer {
+            clock: {
+                let c = clock.clone();
+                move || c.load(std::sync::atomic::Ordering::SeqCst)
+            },
+            view: view.clone(),
+            directory: dir.clone(),
+            recorder: None,
+        };
+        let (raw_client, raw_server) = duplex(256 << 10);
+        let client = WebSocketStream::from_raw_socket(
+            raw_client,
+            Role::Client,
+            Some(
+                tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+                    .max_message_size(Some(2 << 20))
+                    .max_frame_size(Some(2 << 20)),
+            ),
+        )
+        .await;
+        let task = tokio::spawn(async move {
+            let mut server = WebSocketStream::from_raw_socket(raw_server, Role::Server, None).await;
+            send(&mut server, ack()).await;
+            send(&mut server, quote_frame("SPY", start)).await;
+            ping_processed(&mut server).await;
+            let mut raw_server = server.into_inner();
+            // Invalid unmasked server frame with reserved opcode 0x3 triggers Error::Protocol.
+            raw_server.write_all(&[0x83, 0x00]).await.unwrap();
+        });
+        let mut client_opt = Some(client);
+        let result = observer
+            .monitor_with(
+                || {
+                    let ws = client_opt.take().unwrap();
+                    async move { Ok(ws) }
+                },
+                |_| future::pending(),
+            )
+            .await;
+        task.await.unwrap();
+        assert_eq!(result, Err(Fault::Protocol));
+        let snap = view.lock().unwrap().snapshot(start);
+        assert_eq!(snap["sealed_segments"], 0);
+        assert_eq!(snap["interrupted_segments"], 0);
+        assert_eq!(snap["partial_segments"], 1);
+        let files = dir_files(&dir);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].extension().unwrap(), "partial");
         cleanup(&dir);
     }
 }
