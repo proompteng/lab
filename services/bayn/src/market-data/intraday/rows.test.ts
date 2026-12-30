@@ -134,6 +134,14 @@ describe('intraday archive row decoding', () => {
       size: 5,
     }
 
+    const hideTopicAndAddExtra = (row: object) =>
+      Object.defineProperty({ ...row, extra: true }, 'source_topic', { enumerable: false })
+    const watermark = { source_topic: identity.source_topic, source_partition: '0', inclusive_last_offset: '42' }
+    expect(Result.isFailure(decodeIntradayBarRows([hideTopicAndAddExtra(bar)]))).toBe(true)
+    expect(Result.isFailure(decodeIntradayQuoteRows([hideTopicAndAddExtra(quote)]))).toBe(true)
+    expect(Result.isFailure(decodeIntradayTradeRows([hideTopicAndAddExtra(trade)]))).toBe(true)
+    expect(Result.isFailure(decodeIntradayArchiveWatermarkRows([hideTopicAndAddExtra(watermark)]))).toBe(true)
+
     // Detached copy: mutating input does not mutate decoded output.
     const snapshots = [bar, { ...bar, native_payload: '{}' }]
     const reads: string[] = []
