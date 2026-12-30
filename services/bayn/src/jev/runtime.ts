@@ -19,7 +19,11 @@ import {
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
-import { originatingXenonDecisionMinute, evaluateXenonPlanWithFullBasket } from './xenon-signals'
+import {
+  evaluateObservedP2SubmitEconomics,
+  evaluateXenonPlanWithFullBasket,
+  originatingXenonDecisionMinute,
+} from './xenon-signals'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { defaultXenonFrozenRankingInputs, defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import { xenonEntryWindow } from './xenon-window'
@@ -51,6 +55,7 @@ import {
   pickJevTradingSignalOptions,
   prior1mBarVolumeWholeShares,
   resolveXenonV59LiveSignalOptions,
+  xenonLiveSignalOptionsForPreparedBatch,
   type JevTradingSignalOptions,
 } from './trading-signals'
 import {
@@ -60,6 +65,7 @@ import {
 } from './entry-invalidation'
 import { evaluateXenonGraceAntiChaseGuard, isXenonPaperParityV2Protocol } from './xenon-orders'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { classifyXenonOpeningBatchWait, classifyXenonOpeningPreflightWait } from './opening-precommit'
 import { jevMaximumEntryAskMicros } from './entry-economics'
 import { jevMarketForSymbol } from './markets'
 import { instrumentMarket, MarketKind } from '../instruments'
@@ -504,6 +510,21 @@ export const loadNativeEntryObservation = <E, R>(
             readiness: DecisionReadinessReason.DecisionPending,
           })
         }
+        if (canScopeXenon) {
+          const precommitWait = classifyXenonOpeningPreflightWait({
+            observation: preflightObservation,
+            planned: planned.success,
+            resolvedOptions: v60PreflightOptions,
+            signalOptions,
+          })
+          if (precommitWait._tag === 'Wait') {
+            return yield* new JevAwaitingEvidence({
+              message: precommitWait.message,
+              readiness: precommitWait.readiness,
+              ...(precommitWait.availableAt === undefined ? {} : { availableAt: precommitWait.availableAt }),
+            })
+          }
+        }
         const heldSymbols =
           input.portfolio.concurrentDisjointPositions === true
             ? new Set(
@@ -519,18 +540,32 @@ export const loadNativeEntryObservation = <E, R>(
         const cooldownWindow = checkPostStopCooldown
           ? postStopCooldownWindowForProtocol(input.protocol, initialSnapshot.manifest.observedAt)
           : undefined
-        const shortSymbolSet = new Set(planned.success.observedP2ShortPeers)
-        if (!concurrentCapacityReached && planned.success.observedP2ShortPeers === undefined) {
+        const shortSymbolSet = new Set<string>()
+        const addPlannedShortSymbols = (
+          plan: typeof planned.success,
+          targetSnapshot: StrategyMarketSnapshot,
+          preflightOpts: typeof v60PreflightOptions,
+        ) => {
+          if (concurrentCapacityReached) return
+          if (plan.observedP2ShortPeers !== undefined) {
+            for (const symbol of plan.observedP2ShortPeers) {
+              shortSymbolSet.add(symbol)
+            }
+            return
+          }
+          const targetCooldownWindow = checkPostStopCooldown
+            ? postStopCooldownWindowForProtocol(input.protocol, targetSnapshot.manifest.observedAt)
+            : cooldownWindow
           const isShortAllowedByCooldown = (symbol: string) =>
             !(
               checkPostStopCooldown &&
-              isSideInPostStopCooldown(input.portfolio.sessionStoppedSides, symbol, 'SHORT', cooldownWindow)
+              isSideInPostStopCooldown(input.portfolio.sessionStoppedSides, symbol, 'SHORT', targetCooldownWindow)
             )
           let needObservedShortPeers = false
           let needShortMegaHedgePeers = false
           let needShortSemiPeers = false
           let needShortEtfPeers = false
-          for (const ctx of planned.success.featureContexts) {
+          for (const ctx of plan.featureContexts) {
             const { symbol, side, tag } = ctx.order
             if (heldSymbols?.has(symbol) === true) continue
             if (side === 'SHORT') {
@@ -544,7 +579,7 @@ export const loadNativeEntryObservation = <E, R>(
               side === 'SHORT' ||
               (!isV60 &&
                 checkPostStopCooldown &&
-                isSideInPostStopCooldown(input.portfolio.sessionStoppedSides, symbol, 'LONG', cooldownWindow))
+                isSideInPostStopCooldown(input.portfolio.sessionStoppedSides, symbol, 'LONG', targetCooldownWindow))
             ) {
               shortSymbolSet.add(symbol)
             }
@@ -553,18 +588,18 @@ export const loadNativeEntryObservation = <E, R>(
             usesXenonJevSystemOneFilter(input.protocol) &&
             (needObservedShortPeers || needShortMegaHedgePeers || needShortSemiPeers || needShortEtfPeers)
           ) {
-            const candidates = initialSnapshot.manifest.candidateSymbols ?? input.protocol.candidateSymbols
+            const candidates = targetSnapshot.manifest.candidateSymbols ?? input.protocol.candidateSymbols
             const frozenInputs: Readonly<Record<string, readonly [number, number]>> = defaultXenonFrozenRankingInputs
             for (const symbol of candidates) {
               if (
                 heldSymbols?.has(symbol) === true ||
                 !isShortAllowedByCooldown(symbol) ||
-                v60PreflightOptions?.eligibleCandidate?.(symbol, 'SHORT') === false
+                preflightOpts?.eligibleCandidate?.(symbol, 'SHORT') === false
               )
                 continue
               // Observed ranking can replace a blocked short across the whole eligible universe.
               if (needObservedShortPeers) {
-                if (v60PreflightOptions?.eligibleCandidate?.(symbol, 'SHORT') === true) shortSymbolSet.add(symbol)
+                if (preflightOpts?.eligibleCandidate?.(symbol, 'SHORT') === true) shortSymbolSet.add(symbol)
                 continue
               }
               const cluster = portfolioRiskClusterForSymbol(symbol)
@@ -591,6 +626,7 @@ export const loadNativeEntryObservation = <E, R>(
             }
           }
         }
+        addPlannedShortSymbols(planned.success, initialSnapshot, v60PreflightOptions)
         const shortSymbols = [...shortSymbolSet].sort()
         if (shortSymbols.length === 0) {
           equityShortEligibility = undefined
@@ -598,6 +634,22 @@ export const loadNativeEntryObservation = <E, R>(
         } else {
           equityShortEligibility = yield* loadEligibility(shortSymbols)
           snapshot = yield* loadSnapshot
+          if (isV60 && !concurrentCapacityReached && snapshot.manifest.rangeEndAt === rangeEndAt) {
+            const catchUpObservation = { ...preflightObservation, snapshot }
+            const catchUpOptions = yield* Effect.fromResult(
+              resolveXenonV59LiveSignalOptions(catchUpObservation, undefined, signalOptions, 'preflight'),
+            )
+            const replanned = evaluateXenonPlanWithFullBasket(catchUpObservation, catchUpOptions)
+            if (reentryGateActive && Result.isFailure(replanned)) return yield* replanned.failure
+            if (Result.isSuccess(replanned)) {
+              const previousSize = shortSymbolSet.size
+              addPlannedShortSymbols(replanned.success, snapshot, catchUpOptions)
+              if (shortSymbolSet.size > previousSize) {
+                equityShortEligibility = yield* loadEligibility([...shortSymbolSet].sort())
+                snapshot = yield* loadSnapshot
+              }
+            }
+          }
         }
       } else {
         const fallbackSymbols = [...(initialSnapshot.manifest.candidateSymbols ?? input.protocol.candidateSymbols)]
@@ -840,6 +892,19 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
         return yield* new JevAwaitingEvidence({
           message: 'Entry admission expired before Jev provider dispatch',
           readiness: DecisionReadinessReason.DecisionPending,
+        })
+      }
+      const openingBatchWait = classifyXenonOpeningBatchWait({
+        observation: source.verified,
+        plan: batch.plan,
+        resolvedOptions: xenonLiveSignalOptionsForPreparedBatch(batch),
+        signalOptions,
+      })
+      if (openingBatchWait._tag === 'Wait') {
+        return yield* new JevAwaitingEvidence({
+          message: openingBatchWait.message,
+          readiness: openingBatchWait.readiness,
+          ...(openingBatchWait.availableAt === undefined ? {} : { availableAt: openingBatchWait.availableAt }),
         })
       }
       const saved = yield* evaluateJevBatch(batch, options).pipe(
@@ -1638,6 +1703,49 @@ export const compileJevEntry = (
               }),
             )
           }
+        }
+      }
+    }
+    if (
+      !isIntradayAlpha &&
+      isV60PaperXenonProtocol(protocol) &&
+      isXenonPaperParityV2Protocol(protocol) &&
+      featureFlags?.xenonObservedRanking === true
+    ) {
+      for (const symbol of symbols) {
+        const plan = decision.exitPolicy.plans[symbol]
+        if (plan === undefined || !isXenonMiddayContinuationPlan(plan)) continue
+        const quote = pricingSnapshot.latestQuotes[symbol]
+        const maximumAgeMs =
+          quote === undefined
+            ? pricingSnapshot.manifest.maximumQuoteAgeMs
+            : jevEntryQuoteMaximumAgeMs(decision, quote.eventAt, pricingSnapshot.manifest.maximumQuoteAgeMs)
+        const submitEconomics = evaluateObservedP2SubmitEconomics({
+          symbol,
+          side: isShortExitPlan(plan) ? 'SHORT' : 'LONG',
+          protocol,
+          decisionManifest: decisionSnapshot.manifest,
+          decisionBars: decisionSnapshot.bars,
+          pricingManifest: pricingSnapshot.manifest,
+          pricingQuote: quote,
+          maximumQuoteAgeMs: maximumAgeMs,
+          ...(decision.evidence.observation.xenonHistory === undefined
+            ? {}
+            : { xenonHistory: decision.evidence.observation.xenonHistory }),
+        })
+        if (!submitEconomics.admitted) {
+          if (submitEconomics.category === 'contract') {
+            return yield* Result.fail(new JevContractError({ message: submitEconomics.message }))
+          }
+          return yield* Result.fail(
+            new JevAwaitingEvidence({
+              message: submitEconomics.message,
+              readiness:
+                submitEconomics.category === 'stale'
+                  ? DecisionReadinessReason.SnapshotStale
+                  : DecisionReadinessReason.NoEligibleCandidate,
+            }),
+          )
         }
       }
     }

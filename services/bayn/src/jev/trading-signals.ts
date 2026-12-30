@@ -1213,12 +1213,14 @@ export const resolveXenonV59LiveSignalOptions = (
       originatingMinute === 29
     const openNanos = observedW1b ? intradayInstantNanos(regularSession.openAt) : 0n
     const marketEligible = new Map<string, ReadonlyMap<XenonOrderSide, PricedXenonEntry | null>>()
+    const structuralSymbols = new Set<string>()
 
     for (const symbol of manifest.candidateSymbols ?? protocol.candidateSymbols) {
       if (filledSet.has(symbol)) continue
-      if (concurrentCapacityReached || heldSymbols?.has(symbol) === true || index.exclusionsBySymbol.has(symbol))
-        continue
-      if (snapshot.latestQuotes[symbol] === undefined) continue
+      if (concurrentCapacityReached || heldSymbols?.has(symbol) === true) continue
+      const hasOpeningHistory = hasOpeningHistoryForSymbol(observation, symbol, originatingMinute, signalMinute, index)
+      if (hasOpeningHistory) structuralSymbols.add(symbol)
+      if (index.exclusionsBySymbol.has(symbol) || snapshot.latestQuotes[symbol] === undefined) continue
       const entryExclusion = yield* jevTradeAnchoredQuoteExclusion({ snapshot, symbol, policy: entryPolicy }).pipe(
         Result.mapError((cause) =>
           cause instanceof JevContractError
@@ -1228,7 +1230,7 @@ export const resolveXenonV59LiveSignalOptions = (
       )
       if (
         entryExclusion !== null ||
-        !hasOpeningHistoryForSymbol(observation, symbol, originatingMinute, signalMinute, index) ||
+        !hasOpeningHistory ||
         (observedW1b && !hasObservedW1bCurrentBars(snapshot, index, symbol, openNanos, originatingMinute, signalMinute))
       )
         continue
@@ -1250,9 +1252,13 @@ export const resolveXenonV59LiveSignalOptions = (
     const regularCloseAt = regularEquitySessionCloseAt(manifest.calendar, manifest.sessionDate)
     const isRegularSession = equityClockSession(manifest.observedAt, regularCloseAt) === 'regular'
     const shortEligibility = observation.equityShortEligibility
+    const accountShortBlocked =
+      shortEligibility !== undefined &&
+      Object.values(shortEligibility).some(
+        (entry) => !entry.accountActive || entry.shortingEnabled !== true || entry.noShorting !== false,
+      )
 
-    const isSymbolSideEligible = (symbol: string, side: XenonOrderSide): boolean => {
-      if (marketEligible.get(symbol)?.has(side) !== true) return false
+    const isSymbolSidePolicyEligible = (symbol: string, side: XenonOrderSide, requireLoadedShort: boolean): boolean => {
       if (isV60) {
         if (
           cooldownWindow !== undefined &&
@@ -1276,15 +1282,26 @@ export const resolveXenonV59LiveSignalOptions = (
       }
       if (side === 'SHORT') {
         if (!isRegularSession) return false
-        if (
-          (shortEligibility !== undefined || (observedP2 && stage === 'verified')) &&
-          !equityShortIsEligible(shortEligibility?.[symbol], accountId, symbol, manifest.observedAt)
+        if (requireLoadedShort) {
+          if (
+            (shortEligibility !== undefined || (isV60 && stage === 'verified')) &&
+            !equityShortIsEligible(shortEligibility?.[symbol], accountId, symbol, manifest.observedAt)
+          ) {
+            return false
+          }
+        } else if (
+          accountShortBlocked ||
+          (shortEligibility !== undefined &&
+            Object.hasOwn(shortEligibility, symbol) &&
+            !equityShortIsEligible(shortEligibility[symbol], accountId, symbol, manifest.observedAt))
         ) {
           return false
         }
       }
       return true
     }
+    const isSymbolSideEligible = (symbol: string, side: XenonOrderSide): boolean =>
+      marketEligible.get(symbol)?.has(side) === true && isSymbolSidePolicyEligible(symbol, side, true)
 
     const observedP2OrderEligibility = (() => {
       if (!observedP2) return undefined
@@ -1338,6 +1355,10 @@ export const resolveXenonV59LiveSignalOptions = (
       eligibleF1Hedge: (order) =>
         pinnedMega !== undefined ? order.symbol === pinnedMega : isSymbolSideEligible(order.symbol, order.side),
       ...(observedP2OrderEligibility === undefined ? {} : { eligibleObservedP2Order: observedP2OrderEligibility }),
+      structuralEligibleCandidate: (symbol, side) =>
+        filledSet.has(symbol)
+          ? true
+          : structuralSymbols.has(symbol) && (side === undefined || isSymbolSidePolicyEligible(symbol, side, false)),
     }
   })
 
@@ -2013,7 +2034,7 @@ const batchFromObservation = (
       candidates.push({ symbol, status: JevCandidatePlanStatus.Requested, request })
     }
     const { sessionClosedRoundTrips = [], sessionIncompleteSymbols = [] } = resolvedLiveOptions ?? {}
-    return yield* prepareJevBatchPlan(
+    const prepared = yield* prepareJevBatchPlan(
       {
         ...(sessionClosedRoundTrips.length > 0 || sessionIncompleteSymbols.length > 0
           ? { sessionReentry: { sessionClosedRoundTrips, sessionIncompleteSymbols } }
@@ -2031,6 +2052,10 @@ const batchFromObservation = (
       },
       candidates,
     )
+    if (resolvedLiveOptions !== undefined) {
+      preparedBatchXenonLiveOptions.set(prepared, resolvedLiveOptions)
+    }
+    return prepared
   })
 
 export const makeJevTradingSignalBatch = (input: {
@@ -2058,6 +2083,10 @@ export interface PreparedJevBatch {
 // The source is frozen, but V60 flags and session history arrive separately
 // on a retry. Keep their original binding private to the in-memory preparation.
 const preparedBatchInputs = createInternalSlot<string | null>('bayn.jev.preparedBatch')
+const preparedBatchXenonLiveOptions = new WeakMap<PreparedJevBatchPlan, XenonSignalOptions>()
+
+export const xenonLiveSignalOptionsForPreparedBatch = (batch: PreparedJevBatch): XenonSignalOptions | undefined =>
+  preparedBatchXenonLiveOptions.get(batch.preparedPlan)
 
 export const isPreparedJevBatch = (batch: unknown): batch is PreparedJevBatch => preparedBatchInputs.has(batch)
 
