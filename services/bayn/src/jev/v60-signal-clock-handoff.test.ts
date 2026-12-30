@@ -193,7 +193,7 @@ const makeRebuildFixture = async (
     },
     query,
   )
-  const { xenonHistory, equityShortEligibility } = v59SessionFixture(
+  const { equityShortEligibility } = v59SessionFixture(
     query.candidateSymbols,
     base.portfolio.brokerState.account.accountId,
     base.observedAt,
@@ -208,7 +208,7 @@ const makeRebuildFixture = async (
       portfolio: base.portfolio,
       protocol: base.protocol,
       snapshot,
-      xenonHistory,
+      xenonHistory: base.observation.payload.xenonHistory!,
       equityShortEligibility,
       ...(baseOptions.xenonFilledSymbols === undefined || baseOptions.xenonFilledSymbols.length === 0
         ? {}
@@ -275,7 +275,7 @@ const makeLateScaleFixture = async (minute: number, offsetInsideMinuteMs: number
   const portfolio = Result.getOrThrow(
     decodeJevPortfolio({ purpose: JevPurpose.Entry, brokerState, concurrentDisjointPositions: true }),
   )
-  const { xenonHistory, equityShortEligibility } = v59SessionFixture(
+  const { equityShortEligibility } = v59SessionFixture(
     query.candidateSymbols,
     brokerState.account.accountId,
     lateObservedAt,
@@ -290,7 +290,7 @@ const makeLateScaleFixture = async (minute: number, offsetInsideMinuteMs: number
       portfolio,
       protocol: base.protocol,
       snapshot,
-      xenonHistory,
+      xenonHistory: base.observation.payload.xenonHistory!,
       equityShortEligibility,
     }),
   )

@@ -310,7 +310,7 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
     },
     query,
   )
-  const { xenonHistory, equityShortEligibility } = v59SessionFixture(
+  const { xenonHistory: baseXenonHistory, equityShortEligibility } = v59SessionFixture(
     query.candidateSymbols,
     accountId,
     observedAt,
@@ -318,6 +318,38 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
     shortAllowed,
     trending,
   )
+  const recurringWindow =
+    origin >= 45 && origin < 329 ? { entryMinute: origin + 1, exitMinute: Math.min(origin + 149, 329) } : null
+  const recurringSign = decliningP2 ? -1 : 1
+  const recurringBaseRetBySymbol: Readonly<Record<string, number>> = {
+    NVDA: 45,
+    INTC: 40,
+    MSFT: 42,
+    AAPL: 35,
+    QQQ: 36,
+    IWM: 32,
+  }
+  const xenonHistory =
+    recurringWindow === null
+      ? baseXenonHistory
+      : baseXenonHistory.map((day) => {
+          const symbols: Record<
+            string,
+            (typeof day.symbols)[string] & { readonly recurringWindowPrices?: readonly (readonly [number, number])[] }
+          > = {}
+          for (const symbol of query.candidateSymbols) {
+            const baseSym = day.symbols[symbol]!
+            const retBps = recurringSign * (recurringBaseRetBySymbol[symbol] ?? 0)
+            symbols[symbol] = {
+              ...baseSym,
+              recurringWindowPrices: [
+                [recurringWindow.entryMinute, 100] as const,
+                [recurringWindow.exitMinute, 100 * (1 + retBps / 10_000)] as const,
+              ],
+            }
+          }
+          return { ...day, sessionMinutes: 390, symbols }
+        })
   const draft = nativeJevCycleDraft(protocol, calendar, accountId, 'a'.repeat(64))
   const makePricingSnapshot = (symbols: readonly string[], pricingAt: string) => {
     const pricingQuery = Result.getOrThrow(

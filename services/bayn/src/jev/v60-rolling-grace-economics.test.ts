@@ -217,25 +217,24 @@ describe('V60 observed P2 rolling grace economics', () => {
       async ({ side, minute }) => {
         const sign: 1 | -1 = side === 'SHORT' ? -1 : 1
         const origin = minute - (minute % 15)
-        // AMD starts at +22bp gross with 4bp spread (~14bp net >= 10bp, volNorm ~0.078 >= 0.05).
-        // At grace minute it fades to +14bp gross (>= 3bp legacy rule), leaving only ~6bp net < 10bp.
+        // AMD recurring signal is +20bp centered (25 - 5 default) with 4bp spread at origin (12bp net >= 10bp).
+        // At grace minute spread widens to 6bp (2*6 = 12bp cost), leaving 8bp net < 10bp.
         // NVDA (same cluster) stays strong enough to be a substitute only if code erroneously re-ranks.
-        const originRet = { QQQ: 35, AMD: 22, MSFT: 40, NVDA: 17 }
-        const graceRet = { AMD: 14 }
-        const spreadBps = { AMD: 4 }
+        const originRet = { QQQ: 35, AMD: 25, MSFT: 40, NVDA: 15 }
+        const originSpreadBps = { AMD: 4 }
+        const graceSpreadBps = { AMD: 6 }
         const closeAt = makeGraceBarClose({
           sign,
           origin,
           minute,
           originRetBySymbol: originRet,
-          graceRetBySymbol: graceRet,
           plateauFromOffset: 8,
         })
         const quoteMidOverride = { AMD: closeAt('AMD', minute) }
         const fixture = makeObservedEntryFixture({
           minute,
           closeAtMinute: closeAt,
-          transformQuote: makeSpreadQuote({ spreadBpsBySymbol: spreadBps, midOverrideBySymbol: quoteMidOverride }),
+          transformQuote: makeSpreadQuote({ spreadBpsBySymbol: graceSpreadBps, midOverrideBySymbol: quoteMidOverride }),
           tradePrice: (sym) => quoteMidOverride[sym as keyof typeof quoteMidOverride] ?? closeAt(sym, origin),
         })
 
@@ -249,7 +248,7 @@ describe('V60 observed P2 rolling grace economics', () => {
             originRetBySymbol: originRet,
             plateauFromOffset: 8,
           }),
-          transformQuote: makeSpreadQuote({ spreadBpsBySymbol: spreadBps }),
+          transformQuote: makeSpreadQuote({ spreadBpsBySymbol: originSpreadBps }),
           tradePrice: (sym) => closeAt(sym, origin),
         })
         const originPlan = Result.getOrThrow(
@@ -272,7 +271,7 @@ describe('V60 observed P2 rolling grace economics', () => {
         expect(batch.requestedSymbols).not.toContain('NVDA')
 
         // Matching handoff gate also rejects an AMD target against the deteriorated grace snapshot.
-        const { target } = await makeTargetForOrigin(side, minute, originRet, spreadBps, featureFlags, {
+        const { target } = await makeTargetForOrigin(side, minute, originRet, originSpreadBps, featureFlags, {
           targetSymbol: 'AMD',
           plateauFromOffset: 8,
         })
@@ -289,26 +288,24 @@ describe('V60 observed P2 rolling grace economics', () => {
       const sign: 1 | -1 = side === 'SHORT' ? -1 : 1
       const minute = 61
       const origin = 60
-      // Origin +31bp gross with 10bp spread -> +11bp net (>= 10bp, volNorm ~0.061).
-      // Grace +15bp gross with 10bp spread -> -5bp net (< 0bp). Quote sits at +21.5bp
-      // so drift vs grace bar is +6.5bp (favorable, <= 35bp) and drift vs origin bar is -9.5bp (>= -10bp).
+      // AMD recurring signal is +26bp centered (31 - 5 default).
+      // Origin 7bp spread -> +12bp net (>= 10bp); grace 14bp spread -> -2bp net (< 0bp).
       const originRet = { QQQ: 35, AMD: 31, MSFT: 45 }
-      const graceRet = { AMD: 15 }
-      const spreadBps = { AMD: 10 }
+      const originSpreadBps = { AMD: 7 }
+      const graceSpreadBps = { AMD: 14 }
       const closeAt = makeGraceBarClose({
         sign,
         origin,
         minute,
         originRetBySymbol: originRet,
-        graceRetBySymbol: graceRet,
         plateauFromOffset: 8,
       })
-      const amdQuoteMid = 100 * (1 + (sign * 21.5) / 10_000)
+      const amdQuoteMid = closeAt('AMD', minute)
       const fixture = makeObservedEntryFixture({
         minute,
         closeAtMinute: closeAt,
         transformQuote: makeSpreadQuote({
-          spreadBpsBySymbol: spreadBps,
+          spreadBpsBySymbol: graceSpreadBps,
           midOverrideBySymbol: { AMD: amdQuoteMid },
         }),
         tradePrice: (sym) => (sym === 'AMD' ? amdQuoteMid : closeAt(sym, origin)),
@@ -319,7 +316,7 @@ describe('V60 observed P2 rolling grace economics', () => {
       )
       expect(plan.orders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)).toEqual(['MSFT', 'QQQ'])
 
-      const { target } = await makeTargetForOrigin(side, minute, originRet, spreadBps, OBSERVED_ON_FLAGS, {
+      const { target } = await makeTargetForOrigin(side, minute, originRet, originSpreadBps, OBSERVED_ON_FLAGS, {
         targetSymbol: 'AMD',
         plateauFromOffset: 8,
       })
@@ -334,17 +331,16 @@ describe('V60 observed P2 rolling grace economics', () => {
     const minute = 61
     const origin = 60
     // High-ATR symbol (300bp) needs >= 15bp net to meet minVolNormNetSignal = 0.05.
-    // Origin: +22bp gross, 2bp spread -> 18bp net, volNorm = 0.06 >= 0.05 (admitted).
-    // Grace: +16bp gross, 2bp spread -> 12bp net (>= 10bp), but volNorm = 0.04 < 0.05 (rejected).
-    const originRet = { QQQ: 35, AMD: 22, MSFT: 40 }
-    const graceRet = { AMD: 16 }
-    const spreadBps = { AMD: 2 }
+    // AMD centered signal = 20bp (25 - 5 default). Origin 2bp spread -> 16bp net (volNorm = 0.0533 >= 0.05, admitted).
+    // Grace 4bp spread -> 12bp net (>= 10bp), but volNorm = 12/300 = 0.04 < 0.05 (rejected).
+    const originRet = { QQQ: 35, AMD: 25, MSFT: 40 }
+    const originSpreadBps = { AMD: 2 }
+    const graceSpreadBps = { AMD: 4 }
     const closeAt = makeGraceBarClose({
       sign: 1,
       origin,
       minute,
       originRetBySymbol: originRet,
-      graceRetBySymbol: graceRet,
       plateauFromOffset: 8,
     })
     const fixture = setHistoryRangeBps(
@@ -352,7 +348,7 @@ describe('V60 observed P2 rolling grace economics', () => {
         minute,
         closeAtMinute: closeAt,
         transformQuote: makeSpreadQuote({
-          spreadBpsBySymbol: spreadBps,
+          spreadBpsBySymbol: graceSpreadBps,
           midOverrideBySymbol: { AMD: closeAt('AMD', minute) },
         }),
         tradePrice: (sym) => (sym === 'AMD' ? closeAt('AMD', minute) : closeAt(sym, origin)),
@@ -366,7 +362,7 @@ describe('V60 observed P2 rolling grace economics', () => {
     )
     expect(plan.orders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)).toEqual(['MSFT', 'QQQ'])
 
-    const { target } = await makeTargetForOrigin('LONG', minute, originRet, spreadBps, OBSERVED_ON_FLAGS, {
+    const { target } = await makeTargetForOrigin('LONG', minute, originRet, originSpreadBps, OBSERVED_ON_FLAGS, {
       rangeBpsBySymbol: { AMD: 300 },
       targetSymbol: 'AMD',
       plateauFromOffset: 8,
@@ -375,14 +371,13 @@ describe('V60 observed P2 rolling grace economics', () => {
     expect(rollingEntryRejection(target, fixture.snapshot)).toContain('volatility')
   })
 
-  test('rejects recent 5m reversal and adverse window VWAP break on grace bar', async () => {
+  test('enforces adverse quote drift during grace and ignores legacy trailing-30m VWAP/5m reversal', async () => {
     const minute = 61
     const origin = 60
     const openMs = Date.parse('2026-09-04T13:30:00.000Z')
     const originRet = { QQQ: 35, AMD: 25, MSFT: 40 }
     const spreadBps = { AMD: 2 }
-    // Sharp recent reversal: plateau at +25bp through bar 56, grace bar pulls back to +16bp (-9bp < -8bp limit).
-    // Net return is still +12bp >= 10bp and volNorm is 12/180 = 0.067 >= 0.05!
+    // Intraday 5m pullback does NOT reject a healthy recurring time-of-day signal when quote stays tight/aligned.
     const reversalClose = makeGraceBarClose({
       sign: 1,
       origin,
@@ -406,29 +401,34 @@ describe('V60 observed P2 rolling grace economics', () => {
         featureFlags: OBSERVED_ON_FLAGS,
       }),
     )
-    expect(reversalPlan.orders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)).toEqual(['MSFT', 'QQQ'])
+    expect(reversalPlan.orders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)).toContain('AMD')
 
     const { target } = await makeTargetForOrigin('LONG', minute, originRet, spreadBps, OBSERVED_ON_FLAGS, {
       targetSymbol: 'AMD',
       plateauFromOffset: 8,
     })
     expect(target.selectedSymbols).toEqual(['AMD'])
-    expect(rollingEntryRejection(target, reversalFixture.snapshot)).toContain('reversal')
+    expect(rollingEntryRejection(target, reversalFixture.snapshot)).toBeUndefined()
 
-    // Adverse VWAP break: bar 61 close = 100.18 (+18bp, net +14bp), window VWAP lifted to 100.25 (-7bp < -5bp limit).
-    const vwapClose = makeGraceBarClose({
-      sign: 1,
-      origin,
+    // Adverse quote drift > 10bp vs grace bar close rejects AMD even with strong recurring signal.
+    const adverseMid = reversalClose('AMD', minute) * (1 - 15 / 10_000)
+    const adverseFixture = makeObservedEntryFixture({
       minute,
-      originRetBySymbol: originRet,
-      graceRetBySymbol: { AMD: 18 },
-      plateauFromOffset: 8,
+      closeAtMinute: reversalClose,
+      transformQuote: makeSpreadQuote({
+        spreadBpsBySymbol: spreadBps,
+        midOverrideBySymbol: { AMD: adverseMid },
+      }),
+      tradePrice: (sym) => (sym === 'AMD' ? adverseMid : reversalClose(sym, origin)),
     })
+    expect(rollingEntryRejection(target, adverseFixture.snapshot)).toContain('adverse quote drift')
+
+    // Legacy window VWAP offset does not reject a valid recurring signal with aligned quote.
     const vwapFixture = makeObservedEntryFixture({
       minute,
-      closeAtMinute: vwapClose,
+      closeAtMinute: reversalClose,
       transformBar: (bar: RawFixtureBar, t: number): RawFixtureBar => {
-        const close = vwapClose(bar.symbol, t)
+        const close = reversalClose(bar.symbol, t)
         const vwap = bar.symbol === 'AMD' && t >= 31 && t <= minute ? 100.25 : close
         return {
           ...bar,
@@ -442,22 +442,12 @@ describe('V60 observed P2 rolling grace economics', () => {
       },
       transformQuote: makeSpreadQuote({
         spreadBpsBySymbol: spreadBps,
-        midOverrideBySymbol: { AMD: vwapClose('AMD', minute) },
+        midOverrideBySymbol: { AMD: reversalClose('AMD', minute) },
       }),
-      tradePrice: (sym) => (sym === 'AMD' ? vwapClose('AMD', minute) : vwapClose(sym, origin)),
+      tradePrice: (sym) => (sym === 'AMD' ? reversalClose('AMD', minute) : reversalClose(sym, origin)),
     })
-    // Confirm origin bar close vs vwap still passes at 100.25 (0bp offset) while grace bar fails (-7bp offset).
-    expect(rollingEntryRejection(target, vwapFixture.snapshot)).toContain('VWAP')
-    const baseSnapshot = vwapFixture.snapshot
-    const cleanVwap = {
-      ...baseSnapshot,
-      bars: baseSnapshot.bars.map((bar) =>
-        bar.symbol === 'AMD' && Date.parse(bar.eventAt) >= openMs + 31 * MINUTE_MS
-          ? { ...bar, vwap: bar.close, high: bar.close + 0.05, low: bar.close - 0.05 }
-          : bar,
-      ),
-    }
-    expect(rollingEntryRejection(target, cleanVwap)).toBeUndefined()
+    expect(rollingEntryRejection(target, vwapFixture.snapshot)).toBeUndefined()
+    void openMs
   })
 
   test('fails closed at rollingEntryRejection on degraded quote, missing/stale/excluded quote, and invalid grace bars', async () => {
@@ -523,7 +513,7 @@ describe('V60 observed P2 rolling grace economics', () => {
         target,
         withReplacedBar(fixture.snapshot, 'AMD', minute, openMs, (bar) => ({ ...bar, final: false })),
       ),
-    ).toContain('lacks completed')
+    ).toContain('lacks valid completed')
     // Future-ingested grace bar
     const futureIngestedAt = new Date(Date.parse(fixture.snapshot.manifest.observedAt) + 5_000).toISOString()
     expect(
@@ -531,7 +521,7 @@ describe('V60 observed P2 rolling grace economics', () => {
         target,
         withReplacedBar(fixture.snapshot, 'AMD', minute, openMs, (bar) => ({ ...bar, ingestedAt: futureIngestedAt })),
       ),
-    ).toContain('lacks completed')
+    ).toContain('lacks valid completed')
     // Duplicate grace bar
     const dupBar = fixture.snapshot.bars.find(
       (bar) => bar.symbol === 'AMD' && bar.eventAt === new Date(openMs + minute * MINUTE_MS).toISOString(),
@@ -551,26 +541,21 @@ describe('V60 observed P2 rolling grace economics', () => {
         const sign: 1 | -1 = side === 'SHORT' ? -1 : 1
         const minute = 62
         const origin = 60
-        const originRet = { QQQ: 35, AMD: 22, MSFT: 45, NVDA: 17 }
-        const graceRet = { AMD: 14 }
+        const originRet = { QQQ: 35, AMD: 25, MSFT: 45, NVDA: 17 }
         const spreadBps = { AMD: 4, MSFT: 2, QQQ: 2 }
         const closeAt = makeGraceBarClose({
           sign,
           origin,
           minute,
           originRetBySymbol: originRet,
-          graceRetBySymbol: graceRet,
+          graceRetBySymbol: { AMD: 40 },
           plateauFromOffset: 8,
         })
-        const amdGraceMid = closeAt('AMD', minute)
         const fixture = makeObservedEntryFixture({
           minute,
           closeAtMinute: closeAt,
-          transformQuote: makeSpreadQuote({
-            spreadBpsBySymbol: spreadBps,
-            midOverrideBySymbol: { AMD: amdGraceMid },
-          }),
-          tradePrice: (sym) => (sym === 'AMD' ? amdGraceMid : closeAt(sym, origin)),
+          transformQuote: makeSpreadQuote({ spreadBpsBySymbol: spreadBps }),
+          tradePrice: (sym) => closeAt(sym, origin),
           xenonFilledSymbols: ['MSFT'],
           heldPosition: { symbol: 'MSFT', side },
         })

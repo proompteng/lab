@@ -485,6 +485,36 @@ export const makeObservedEntryFixture = (options: ObservedEntryFixtureOptions = 
       : options.mutateShortEligibility !== undefined
         ? options.mutateShortEligibility(baseSession.equityShortEligibility)
         : baseSession.equityShortEligibility
+  const window =
+    origin >= 45 && origin < 329 ? { entryMinute: origin + 1, exitMinute: Math.min(origin + 149, 329) } : null
+  const enrichedHistory =
+    window === null
+      ? baseSession.xenonHistory
+      : baseSession.xenonHistory.map((day) => {
+          const symbols: Record<
+            string,
+            (typeof day.symbols)[string] & { readonly recurringWindowPrices?: readonly (readonly [number, number])[] }
+          > = {}
+          for (const symbol of query.candidateSymbols) {
+            const baseSym = day.symbols[symbol]!
+            const startPx = closeAt(symbol, Math.max(0, origin - 30), origin)
+            const originPx = closeAt(symbol, origin, origin)
+            const retBps = startPx > 0 && originPx > 0 ? (originPx / startPx - 1) * 10_000 : retFor(symbol)
+            const exitPx = 100 * (1 + retBps / 10_000)
+            symbols[symbol] = {
+              ...baseSym,
+              recurringWindowPrices: [
+                [window.entryMinute, 100] as const,
+                [window.exitMinute, exitPx > 0 && Number.isFinite(exitPx) ? exitPx : 100] as const,
+              ],
+            }
+          }
+          return {
+            ...day,
+            sessionMinutes: 390,
+            symbols,
+          }
+        })
   const observation = Result.getOrThrow(
     makeJevObservation({
       cycleId: draft.identity.cycleId,
@@ -492,7 +522,7 @@ export const makeObservedEntryFixture = (options: ObservedEntryFixtureOptions = 
       portfolio,
       protocol,
       snapshot,
-      xenonHistory: baseSession.xenonHistory,
+      xenonHistory: enrichedHistory,
       ...(equityShortEligibility === undefined ? {} : { equityShortEligibility }),
       ...(options.xenonFilledSymbols === undefined || options.xenonFilledSymbols.length === 0
         ? {}

@@ -24,8 +24,23 @@ export const ClosingBarsSchema = Schema.Array(ClosingMinuteSchema).check(
   ),
 )
 
+export const RecurringWindowPriceSchema = Schema.Tuple([
+  Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThan(390)),
+  PositiveFiniteSchema,
+])
+
+export const RecurringWindowPricesSchema = Schema.Array(RecurringWindowPriceSchema).check(
+  Schema.isBetweenLength(1, 32),
+  Schema.makeFilter((entries) => entries.every(([minute], i) => i === 0 || entries[i - 1]![0] < minute), {
+    expected: 'recurring P2 boundary prices in strictly increasing minute offset order',
+  }),
+)
+
 const session = Schema.Struct({
   sessionDate: IsoDateSchema,
+  sessionMinutes: Schema.optionalKey(
+    Schema.Int.check(Schema.isGreaterThanOrEqualTo(60), Schema.isLessThanOrEqualTo(480)),
+  ),
   symbols: Schema.Record(
     SymbolSchema,
     Schema.Struct({
@@ -33,6 +48,7 @@ const session = Schema.Struct({
       rangeBps: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
       volume: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
       closingBars: Schema.optionalKey(ClosingBarsSchema),
+      recurringWindowPrices: Schema.optionalKey(RecurringWindowPricesSchema),
     }),
   ),
 })

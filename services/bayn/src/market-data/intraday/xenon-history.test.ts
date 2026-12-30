@@ -47,6 +47,9 @@ const calendar =
     })
   }
 
+const makeSessionBars = (barCount: number, close: number): readonly (readonly [number, number, number])[] =>
+  Array.from({ length: barCount }, (_, minute) => [minute, close - 0.5, minute === barCount - 1 ? close : close - 0.25])
+
 const fixture = () => {
   const rows = dates.slice(-10).flatMap((session_date) => {
     const openSec = Date.parse(`${session_date}T14:30:00Z`) / 1000
@@ -65,6 +68,7 @@ const fixture = () => {
         [2, 345, 346, 344, 345, 250],
         [1, 345, 346, 344, 345.25, 500],
       ] as readonly (readonly [number, number, number, number, number, number])[],
+      session_bars: makeSessionBars(bar_count, 345.25),
     }))
   })
   const windows: number[][] = []
@@ -93,8 +97,16 @@ test('Xenon uses the last ten regular sessions, including early closes, and reus
   expect(f.reads()).toBe(1)
   expect(first).toBe(second)
   expect(first.map((row) => String(row.sessionDate))).toEqual(dates.slice(-10))
+  expect(first[0]?.sessionMinutes).toBe(390)
+  const earlyClose = first.find((row) => row.sessionDate === '2026-11-27')
+  expect(earlyClose?.sessionMinutes).toBe(210)
+  expect(earlyClose?.symbols['NVDA']?.recurringWindowPrices?.every(([m]) => m < 210)).toBe(true)
+  expect(earlyClose?.symbols['NVDA']?.recurringWindowPrices?.some(([m]) => m === 200)).toBe(true)
   expect(Object.keys(first[0]?.symbols ?? {})).toHaveLength(17)
-  expect(first[0]?.symbols['NVDA']).toEqual({ close: 345.25, rangeBps: 154, volume: 345000 })
+  expect(first[0]?.symbols['NVDA']?.close).toBe(345.25)
+  expect(first[0]?.symbols['NVDA']?.rangeBps).toBe(154)
+  expect(first[0]?.symbols['NVDA']?.volume).toBe(345000)
+  expect(first[0]?.symbols['NVDA']?.recurringWindowPrices?.length).toBeGreaterThan(0)
   expect(first.at(-1)?.symbols['NVDA']?.closingBars).toEqual(f.rows.at(-1)?.closing_bars)
   expect(f.windows[0]?.[1]).toBe(Date.parse('2026-11-27T14:30:00Z') / 1000)
   expect(f.windows[1]?.[1]).toBe(Date.parse('2026-11-27T18:00:00Z') / 1000)

@@ -207,8 +207,9 @@ describe('V60 Jev evidence priority through basket funding', () => {
         const peer = second!.symbol
         const answers = (symbol: string, req: V59XenonJevRequest) =>
           makeV59Response(req, symbol === best ? HIGH_QUALITY : symbol === peer ? MID_QUALITY : BASE_QUALITY)
-        // The original 20bp move has faded to 2bp on just the leading leg.
-        const faded = short ? 100.18 : 100.02
+        // Trigger >10bp adverse quote drift relative to the grace bar close on just the leading leg
+        // (LONG quote=100.20 vs close=100.35 -> -15bp; SHORT quote=100.00 vs close=99.85 -> -15bp).
+        const faded = short ? 99.85 : 100.35
         const fixture = makeScaleFixture({ ...options, graceCloses: { [best]: faded } })
         const batch = await buildCustomBatch(fixture, featureFlags, answers)
         const target = await assertFundedShare(fixture, batch, featureFlags, peer, side)

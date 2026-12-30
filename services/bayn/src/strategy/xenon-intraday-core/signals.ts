@@ -4,10 +4,10 @@ import {
   OBSERVED_P2_RANKING_CONFIG,
   observedSideLiquidity,
   selectObservedP2Candidates,
-  type XenonObservedBarWindowStats,
   type XenonObservedP2Input,
   type XenonObservedP2Selection,
   type XenonObservedQuote,
+  type XenonRecurringPriorSession,
 } from './observed-ranking'
 import {
   isRollingXenonMinute,
@@ -19,7 +19,7 @@ import {
   type XenonRiskMultiplier,
 } from './policy'
 
-export type { XenonObservedBarWindowStats, XenonObservedP2Input, XenonObservedQuote }
+export type { XenonObservedP2Input, XenonObservedQuote, XenonRecurringPriorSession }
 
 export type XenonCluster = PortfolioRiskCluster | 'OTHER'
 export type XenonOrderSide = 'LONG' | 'SHORT'
@@ -1510,48 +1510,50 @@ export class XenonIntradayCorePlanner {
     ) {
       const cm = this.projectNum(input.cm)
       const vm = this.projectNum(input.vm)
-      const c150 = this.projectNum(input.c150)
       const valM = this.projectBool(input.valM)
-      const val150 = this.projectBool(input.val150)
-      if (cm.length !== nSym || c150.length !== nSym || valM.length !== nSym || val150.length !== nSym) return orders
-      // Preserve the P2 exit latch even on rolling checkpoints so P2_EXIT fires at the phase cutoff;
-      // the entry guard above already bypasses `this.p2Done` when `rollingEntry === true`.
-      this.p2Done = true
-
-      this.lastObservedAtr10Bps = input.observedRanking === undefined ? null : this.observedAtr10Bps(nSym)
-      const atr = this.lastObservedAtr10Bps ?? this.atr10Bps(nSym)
-      const dv = this.dvol10(nSym)
-      const vsc = this.volScale(atr)
-      this.lastObservedP2 = undefined
+      if (cm.length !== nSym || valM.length !== nSym) return orders
 
       if (input.observedRanking !== undefined) {
+        // Preserve the P2 exit latch even on rolling checkpoints so P2_EXIT fires at the phase cutoff;
+        // the entry guard above already bypasses `this.p2Done` when `rollingEntry === true`.
+        this.p2Done = true
+        this.lastObservedAtr10Bps = this.observedAtr10Bps(nSym)
+        const atr = this.lastObservedAtr10Bps
+        const vsc = this.volScale(atr)
+        this.lastObservedP2 = undefined
+
         const obsQuotes = this.projectObserved(input.observedRanking.quotes)
-        const obsStats = this.projectObserved(input.observedRanking.windowStats)
-        if (obsQuotes.length !== nSym || obsStats.length !== nSym) return orders
+        if (obsQuotes.length !== nSym) return orders
+        const recurringPriorSessions: XenonRecurringPriorSession[] = []
+        for (const prior of input.observedRanking.recurringPriorSessions) {
+          const projected = this.projectObserved(prior.windowPricesBySymbol)
+          if (projected.length !== nSym) return orders
+          recurringPriorSessions.push({ sessionMinutes: prior.sessionMinutes, windowPricesBySymbol: projected })
+        }
         const selected = selectObservedP2Candidates({
           policy: this.policy,
           symbols: this.symbols,
+          originatingMinute: m,
+          totalMinutes: input.totalMinutes,
           cm,
-          c150,
           valM,
-          val150,
           atr,
-          dvol: dv,
-          observed: { quotes: obsQuotes, windowStats: obsStats },
+          observed: { quotes: obsQuotes, recurringPriorSessions },
           ...(input.eligibleCandidate === undefined ? {} : { eligibleCandidate: input.eligibleCandidate }),
           ...(input.pinnedSymbols === undefined ? {} : { pinnedSymbols: input.pinnedSymbols }),
+          ...(input.pinnedSides === undefined ? {} : { pinnedSides: input.pinnedSides }),
         })
         this.lastRqBps = selected.rqBps
         this.lastRqBenchmarkAtr10Bps = selected.rqBenchmarkAtr10Bps
         this.lastObservedP2 = selected
-        if (selected.side !== null) {
+        if (selected.coreLegs.length > 0 || selected.etfLegs.length > 0) {
           const budget = this.sizing.p2NetBudgetEquityFraction * this.equityUsd
           let used = 0.0
           for (const leg of selected.coreLegs) {
             const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - used)
             const o = this.makeEnterOrder(
               leg.sym,
-              selected.side,
+              leg.side,
               nU,
               leg.px,
               this.policy.p2MidHoldMinutes,
@@ -1567,7 +1569,7 @@ export class XenonIntradayCorePlanner {
             const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - used)
             const o = this.makeEnterOrder(
               etf.sym,
-              selected.side,
+              etf.side,
               nU,
               etf.px,
               this.policy.p2MidHoldMinutes,
@@ -1582,6 +1584,19 @@ export class XenonIntradayCorePlanner {
         }
         return orders
       }
+
+      const c150 = this.projectNum(input.c150)
+      const val150 = this.projectBool(input.val150)
+      if (c150.length !== nSym || val150.length !== nSym) return orders
+      // Preserve the P2 exit latch even on rolling checkpoints so P2_EXIT fires at the phase cutoff;
+      // the entry guard above already bypasses `this.p2Done` when `rollingEntry === true`.
+      this.p2Done = true
+
+      this.lastObservedAtr10Bps = null
+      const atr = this.atr10Bps(nSym)
+      const dv = this.dvol10(nSym)
+      const vsc = this.volScale(atr)
+      this.lastObservedP2 = undefined
 
       const etfs = this.rankEtfs(cm, vm, valM, dv)
 

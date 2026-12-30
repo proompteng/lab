@@ -44,7 +44,7 @@ import {
   OBSERVED_ON_FLAGS,
   OBSERVED_TRIPLE_RISK_FLAGS,
 } from './xenon-risk.test-support'
-import { xenonEntryOrdersWithFeatures, xenonOrders } from './xenon-signals'
+import { evaluateXenonPlanWithFullBasket, xenonEntryOrdersWithFeatures, xenonOrders } from './xenon-signals'
 
 const { calendar, sessionDate, openAt: open, openMs, at } = xenonTestSession
 
@@ -244,16 +244,37 @@ const makeObservation = (options: {
         ? options.protocol
         : { ...options.protocol, maximumQuoteAgeMs: options.protocolMaxQuoteAgeMs }
 
+  const recurringWindow =
+    originEnd >= 45 && originEnd < 329
+      ? { entryMinute: originEnd + 1, exitMinute: Math.min(originEnd + 149, 329) }
+      : null
   return {
     ...(protocol === undefined ? {} : { protocol }),
     ...(options.xenonFilledSymbols === undefined ? {} : { xenonFilledSymbols: options.xenonFilledSymbols }),
     xenonHistory: priorDates.map((date, index) => ({
       sessionDate: date,
+      sessionMinutes: 390,
       symbols: Object.fromEntries(
-        v52CandidateSymbols.map((symbol) => [
-          symbol,
-          { close: trending ? 91 + index : 100, rangeBps: 200, volume: symbol === 'QQQ' ? 20_000 : 10_000 },
-        ]),
+        v52CandidateSymbols.map((symbol) => {
+          const retBps = options.ret30Bps?.[symbol] ?? defaultRet
+          const exitPx = 100 * (1 + retBps / 10_000)
+          return [
+            symbol,
+            {
+              close: trending ? 91 + index : 100,
+              rangeBps: 200,
+              volume: symbol === 'QQQ' ? 20_000 : 10_000,
+              ...(recurringWindow === null
+                ? {}
+                : {
+                    recurringWindowPrices: [
+                      [recurringWindow.entryMinute, 100] as const,
+                      [recurringWindow.exitMinute, exitPx > 0 && Number.isFinite(exitPx) ? exitPx : 100] as const,
+                    ],
+                  }),
+            },
+          ]
+        }),
       ),
     })),
     portfolio: {
@@ -383,7 +404,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
       minute: 180,
       protocol: candidateJevProtocolV60Document,
       maximumQuoteAgeMs: 10_000,
-      ret30Bps: { QQQ: 30, AMD: 100, NVDA: 85, AVGO: 70, MSFT: 90, AAPL: 65, AMZN: 60, GOOGL: 55, INTC: 40 },
+      ret30Bps: { QQQ: 30, AMD: 100, NVDA: 85, AVGO: -70, MSFT: 90, AAPL: 65, AMZN: -60, GOOGL: 55, INTC: 40 },
       quoteEventAt: {
         AMD: at(181, 2_000), // future eventAt > observedAt (at(181, 1_000))
         NVDA: at(180, 0), // stale (> 10_000ms)
@@ -444,7 +465,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     const base = makeObservation({
       minute: 180,
       protocol: candidateJevProtocolV60Document,
-      ret30Bps: { QQQ: 30, AMD: 100, MSFT: 90 },
+      ret30Bps: { QQQ: 30, AMD: 100, MSFT: 90, NVDA: 40 },
     })
     const flags = OBSERVED_ON_FLAGS
     const initial = Result.getOrThrow(xenonEntryOrdersWithFeatures(base, { featureFlags: flags }))
@@ -588,124 +609,120 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     expect(Result.getOrThrow(xenonEntryOrdersWithFeatures(rot3, { featureFlags: flags }))).toEqual([])
   })
 
-  test('never substitutes an older or newer bar when the exact 5m bar is missing', () => {
+  test('scores recurring prior sessions independently of today trailing 30m return', () => {
     const flags = OBSERVED_ON_FLAGS
 
-    // 1. Missing bar 175 (endMinute - 5) with a sharp jump at bar 179 (-30bp from 179->180):
-    // must NOT substitute 179; retRecentBps must stay null so AMD is preserved.
-    const missingExactWithNewer = makeObservation({
+    // Huge +300bp same-day trailing 30m surge with flat prior-session recurring history yields [].
+    const flatHistoryObs = makeObservation({
       minute: 180,
       protocol: candidateJevProtocolV60Document,
-      ret30Bps: { QQQ: 30, AMD: 100, MSFT: 80, NVDA: 50 },
-      omitBarMinutes: { AMD: [175] },
-      barOverrides: [{ symbol: 'AMD', minute: 179, close: 101.35 }],
+      defaultRet30Bps: 0,
+      barOverrides: v52CandidateSymbols.map((symbol) => ({
+        symbol,
+        minute: 180,
+        close: 103,
+        volume: 1_000,
+      })),
     })
-    const res1 = Result.getOrThrow(xenonEntryOrdersWithFeatures(missingExactWithNewer, { featureFlags: flags }))
-    expect(res1.map((c) => c.order.symbol)).toEqual(['AMD', 'MSFT', 'QQQ'])
+    expect(Result.getOrThrow(xenonEntryOrdersWithFeatures(flatHistoryObs, { featureFlags: flags }))).toEqual([])
 
-    // 2. Missing bars 175..179 with a spike at bar 170 (endMinute - 10):
-    // must NOT substitute 170 for retRecentBps; AMD stays selected (path efficiency reflects the real bar-170 spike).
-    const missingExactWithOlder = makeObservation({
+    // Strong prior-session recurring history still fires when today's trailing 30m move is flat/negative.
+    const recurringObs = makeObservation({
       minute: 180,
       protocol: candidateJevProtocolV60Document,
-      ret30Bps: { QQQ: 30, AMD: 100, MSFT: 80, NVDA: 50 },
-      omitBarMinutes: { AMD: [175, 176, 177, 178, 179] },
-      barOverrides: [{ symbol: 'AMD', minute: 170, close: 101.35 }],
+      ret30Bps: { QQQ: 30, AMD: 100, MSFT: 80 },
+      barOverrides: v52CandidateSymbols.flatMap((symbol) => [
+        { symbol, minute: 150, close: 100, volume: 1_000 },
+        { symbol, minute: 180, close: 99.5, volume: 1_000 },
+      ]),
+      quoteOverrides: Object.fromEntries(
+        v52CandidateSymbols.map((symbol) => [symbol, makeQuote(symbol, 99.5, 2, 600, 600, at(181, 500), at(181, 500))]),
+      ),
     })
-    const res2 = Result.getOrThrow(xenonEntryOrdersWithFeatures(missingExactWithOlder, { featureFlags: flags }))
-    expect(res2.map((c) => c.order.symbol)).toEqual(['MSFT', 'AMD', 'QQQ'])
+    expect(
+      Result.getOrThrow(xenonEntryOrdersWithFeatures(recurringObs, { featureFlags: flags })).map((c) => c.order.symbol),
+    ).toEqual(['AMD', 'MSFT', 'QQQ'])
   })
 
-  test('never fill-forwards missing 30m endpoint bars for SMH or QQQ and rotates honestly', () => {
+  test('enforces strict prior-session causality and skips shorter early-close prior sessions', () => {
     const flags = OBSERVED_ON_FLAGS
-
-    // QQQ misses bar 180 (has 179), SMH misses bar 150 (has 149): neither may fill-forward.
-    const gappedEndpoints = makeObservation({
+    const base = makeObservation({
       minute: 180,
       protocol: candidateJevProtocolV60Document,
-      ret30Bps: { QQQ: 30, IWM: 45, SMH: 120, AMD: 95, MSFT: 80 },
-      omitBarMinutes: {
-        QQQ: [180],
-        SMH: [150],
-      },
+      ret30Bps: { QQQ: 30, AMD: 100, MSFT: 80 },
     })
-    const res = Result.getOrThrow(xenonEntryOrdersWithFeatures(gappedEndpoints, { featureFlags: flags }))
-    expect(res.map((c) => [c.order.symbol, c.order.side])).toEqual([
-      ['AMD', 'LONG'],
-      ['MSFT', 'LONG'],
-      ['IWM', 'LONG'],
-    ])
-  })
 
-  test('does not let a severely gapped sparse window inflate pathEfficiency to 1.0', () => {
-    const flags = OBSERVED_ON_FLAGS
-
-    // AMD has only 3 bars (150, 165, 180) with same +80bp return as complete-bar NVDA.
-    // Give NVDA a gentle zigzag so its true pathEfficiency is ~0.75 (effFactor = 0.875).
-    // A 3-bar AMD would falsely get pathEfficiency = 1.0 (effFactor = 1.0) and beat NVDA!
-    const zigzagOverrides: { symbol: string; minute: number; close: number }[] = []
-    for (let t = 151; t < 180; t++) {
-      const base = 100 * (1 + (80 * (t - 150)) / 30 / 10_000)
-      const wobble = t % 2 === 0 ? 0.004 : -0.004
-      zigzagOverrides.push({ symbol: 'NVDA', minute: t, close: base + wobble })
-    }
-    const omitAmdMiddle: number[] = []
-    for (let t = 151; t < 180; t++) {
-      if (t !== 165) omitAmdMiddle.push(t)
-    }
-
-    const obs = makeObservation({
-      minute: 180,
-      protocol: candidateJevProtocolV60Document,
-      ret30Bps: { QQQ: 30, AMD: 80, NVDA: 80, MSFT: 70 },
-      omitBarMinutes: { AMD: omitAmdMiddle },
-      barOverrides: zigzagOverrides,
-    })
-    const res = Result.getOrThrow(xenonEntryOrdersWithFeatures(obs, { featureFlags: flags }))
-    expect(res.map((c) => c.order.symbol)).toEqual(['NVDA', 'MSFT', 'QQQ'])
-  })
-
-  test('zero-volume bars cannot make up a path or provide a return endpoint', () => {
-    const observation = makeObservation({
-      minute: 45,
-      protocol: candidateJevProtocolV60Document,
-      ret30Bps: { QQQ: 40, IWM: 35, AMD: 120, NVDA: 110, MRVL: 95, MSFT: 85, META: 75 },
-      barVolumeOverrides: [
-        { symbol: 'QQQ', minute: 45, volume: 0 },
-        { symbol: 'AMD', minute: 15, volume: 0 },
-        ...Array.from({ length: 16 }, (_, i) => ({ symbol: 'NVDA', minute: 16 + i, volume: 0 })),
-        { symbol: 'MSFT', minute: 45, volume: 0 },
+    // Including today's sessionDate (or any date >= today) fails closed loudly.
+    const futureHistory = {
+      ...base,
+      xenonHistory: [
+        ...base.xenonHistory.slice(0, -1),
+        { ...base.xenonHistory.at(-1)!, sessionDate: base.snapshot.manifest.sessionDate },
       ],
-    })
-    const contexts = Result.getOrThrow(xenonEntryOrdersWithFeatures(observation, { featureFlags: OBSERVED_ON_FLAGS }))
-    expect(contexts.map((c) => c.order.symbol)).toEqual(['MRVL', 'META', 'IWM'])
-    expect(contexts[0]?.rqBps).toBeCloseTo(35, 6)
+    }
+    expect(Result.isFailure(xenonEntryOrdersWithFeatures(futureHistory, { featureFlags: flags }))).toBe(true)
+
+    // For originatingMinute=180, exitMinute=329; 6 early-close sessions (sessionMinutes=240) leave only 4 (< 5).
+    const tooFewFullSessions = {
+      ...base,
+      xenonHistory: base.xenonHistory.map((day, idx) => (idx < 6 ? { ...day, sessionMinutes: 240 } : day)),
+    }
+    expect(Result.getOrThrow(xenonEntryOrdersWithFeatures(tooFewFullSessions, { featureFlags: flags }))).toEqual([])
+
+    // Exactly 5 full prior sessions still satisfies minPriorSessions=5.
+    const fiveFullSessions = {
+      ...base,
+      xenonHistory: base.xenonHistory.map((day, idx) => (idx < 5 ? { ...day, sessionMinutes: 240 } : day)),
+    }
+    expect(
+      Result.getOrThrow(xenonEntryOrdersWithFeatures(fiveFullSessions, { featureFlags: flags })).map(
+        (c) => c.order.symbol,
+      ),
+    ).toEqual(['AMD', 'MSFT', 'QQQ'])
   })
 
-  test('fails closed per symbol on malformed bar price/volume and ignores sub-millisecond non-boundary bars', () => {
+  test('shrinks noisy prior sessions to zero and rejects signals weaker than spread costs', () => {
     const flags = OBSERVED_ON_FLAGS
-
-    const obs = makeObservation({
+    const base = makeObservation({
       minute: 180,
       protocol: candidateJevProtocolV60Document,
-      ret30Bps: { QQQ: 30, AMD: 120, NVDA: 110, AVGO: 100, INTC: 90, MSFT: 80, AAPL: 70 },
-      barVolumeOverrides: [
-        { symbol: 'AMD', minute: 170, volume: -10 },
-        { symbol: 'NVDA', minute: 170, volume: Number.NaN },
-      ],
-      barOpenOverrides: [{ symbol: 'AVGO', minute: 170, open: 0 }],
-      // Sub-millisecond non-boundary timestamp for MSFT bar 180 -> must be ignored, not snapped to minute 180
-      barEventAtOverrides: {
-        MSFT: {
-          180: new Date(openMs + 180 * 60_000)
-            .toISOString()
-            .replace('Z', '')
-            .replace(/\.000$/, '.000500000Z'),
-        },
-      },
+      ret30Bps: { QQQ: 30, AMD: 100, MSFT: 80 },
     })
-    const res = Result.getOrThrow(xenonEntryOrdersWithFeatures(obs, { featureFlags: flags }))
-    expect(res.map((c) => c.order.symbol)).toEqual(['INTC', 'AAPL', 'QQQ'])
+
+    // Alternating +/- prior-session returns have mean ~0 and high sampling variance -> lambda = 0 -> [].
+    const noisyHistory = {
+      ...base,
+      xenonHistory: base.xenonHistory.map((day, idx) => {
+        const sign = idx % 2 === 0 ? 1 : -1
+        return {
+          ...day,
+          symbols: Object.fromEntries(
+            Object.entries(day.symbols).map(([symbol, entry]) => {
+              const mag = symbol === 'AMD' ? 60 : symbol === 'MSFT' ? 40 : symbol === 'QQQ' ? 25 : 0
+              return [
+                symbol,
+                {
+                  ...entry,
+                  recurringWindowPrices: [[181, 100] as const, [329, 100 * (1 + (sign * mag) / 10_000)] as const],
+                },
+              ]
+            }),
+          ),
+        }
+      }),
+    }
+    expect(Result.getOrThrow(xenonEntryOrdersWithFeatures(noisyHistory, { featureFlags: flags }))).toEqual([])
+
+    // Consistent AMD at +25bp (default +15bp -> centered +10bp) minus 2*2bp spread = +6bp net < 10bp floor -> rejected.
+    const weakNetObs = makeObservation({
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      ret30Bps: { QQQ: 30, AMD: 25, MSFT: 80 },
+      spreadBps: { AMD: 2, MSFT: 2, QQQ: 2 },
+    })
+    expect(
+      Result.getOrThrow(xenonEntryOrdersWithFeatures(weakNetObs, { featureFlags: flags })).map((c) => c.order.symbol),
+    ).toEqual(['MSFT', 'QQQ'])
   })
 
   test('enforces nanosecond causality, session-open lower bound, quote-age fallback, share units, and one-sided rejection in extractObservedQuote', () => {
@@ -720,7 +737,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
       minute: 180,
       protocol: candidateJevProtocolV60Document,
       observedAt: cutoffIso,
-      ret30Bps: { QQQ: 30, AMD: 120, NVDA: 115, AVGO: 110, INTC: 105, MU: 100, MRVL: 95, MSFT: 90 },
+      ret30Bps: { QQQ: 30, AMD: 120, NVDA: 115, AVGO: 110, INTC: 105, MU: -100, MRVL: 95, MSFT: 90, COHR: 35 },
       quoteOverrides: {
         AMD: makeQuote('AMD', 101.2, 2, 600, 600, futureNs, cutoffIso),
         NVDA: makeQuote('NVDA', 101.15, 2, 600, 600, at(181, 500), futureNs),
@@ -786,137 +803,49 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     expect(Result.isFailure(xenonEntryOrdersWithFeatures(nonCausal, { featureFlags: flags }))).toBe(true)
   })
 
-  test('uses reported bar.vwap over close*volume, preserves null honestly, fails closed on malformed vwap, and enforces exact 30m window and causality', () => {
+  test('emits mixed-side cross-sectional basket with side-aware tobUsd and SHORT-only preflight list', () => {
+    const obs = makeObservation({
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      ret30Bps: { QQQ: 40, AMD: 100, MSFT: -80 },
+      askSize: { AMD: 400, QQQ: 900, MSFT: 10 },
+      bidSize: { AMD: 10, QQQ: 10, MSFT: 500 },
+    })
+    const plan = Result.getOrThrow(evaluateXenonPlanWithFullBasket(obs, { featureFlags: OBSERVED_ON_FLAGS }))
+    expect(plan.featureContexts.map((c) => [c.order.symbol, c.order.side])).toEqual([
+      ['MSFT', 'SHORT'],
+      ['AMD', 'LONG'],
+      ['QQQ', 'LONG'],
+    ])
+    for (const ctx of plan.featureContexts) {
+      const q = obs.snapshot.latestQuotes[ctx.order.symbol]!
+      const expectedTob = ctx.order.side === 'LONG' ? q.askPrice * q.askSize : q.bidPrice * q.bidSize
+      expect(ctx.tobUsd).toBeCloseTo(expectedTob, 6)
+    }
+    expect(plan.observedP2ShortPeers).toEqual(['MSFT'])
+  })
+
+  test('excludes originating minute bar with sub-millisecond timestamp, non-regular session, or future ingestedAt', () => {
     const flags = OBSERVED_ON_FLAGS
-    const ret30Bps = { QQQ: 30, AMD: 100, NVDA: 90, AVGO: 80, INTC: 70, MU: 60, MRVL: 50, MSFT: 85 }
-    const closeAt = (ret: number, t: number) => 100 * (1 + (ret * Math.min(1, Math.max(0, (t - 150) / 30))) / 10_000)
-
-    // 1. AMD: close is ABOVE sum(close*volume)/sum(volume) (~100.50), but reported bar.vwap is near the high (~101.20),
-    //    so close (101.00) is ~20bp BELOW true reported VWAP (>5bp adverse) -> AMD must be rejected.
-    //    NVDA: positive-volume bar has vwap: null -> windowVwap must stay null (no close substitution).
-    //    AVGO: zero-volume bar has vwap: null -> does not taint windowVwap.
-    const amdVwapOverrides = Array.from({ length: 30 }, (_, i) => {
-      const t = 151 + i
-      const c = closeAt(100, t)
-      return {
-        symbol: 'AMD',
-        minute: t,
-        open: c * 0.9999,
-        high: 101.4,
-        low: Math.min(c * 0.9999, 100),
-        close: c,
-        volume: 1_000,
-        vwap: 101.2,
-      }
-    })
-    const avgoZeroVol = {
-      symbol: 'AVGO',
-      minute: 165,
-      close: closeAt(80, 165),
-      volume: 0,
-      vwap: null as number | null,
-    }
-    const nvdaNullVwap = {
-      symbol: 'NVDA',
-      minute: 165,
-      close: closeAt(90, 165),
-      volume: 1_000,
-      vwap: null as number | null,
-    }
-    const vwapObs = makeObservation({
+    const obs = makeObservation({
       minute: 180,
       protocol: candidateJevProtocolV60Document,
-      ret30Bps,
-      barOverrides: [...amdVwapOverrides, nvdaNullVwap, avgoZeroVol],
-    })
-    expect(
-      Result.getOrThrow(xenonEntryOrdersWithFeatures(vwapObs, { featureFlags: flags })).map((c) => c.order.symbol),
-    ).toEqual(['NVDA', 'MSFT', 'QQQ'])
-
-    // 2. When AMD's positive-volume bar has vwap: null at minute 165 (rest above close), windowVwap is null rather than substituting close.
-    //    NVDA has true reported vwap below close (admitted).
-    //    Also test malformed vwap (<= 0, NaN, outside [low, high]) fails closed per symbol.
-    const malformedVwapObs = makeObservation({
-      minute: 180,
-      protocol: candidateJevProtocolV60Document,
-      ret30Bps,
-      barOverrides: [
-        { symbol: 'AMD', minute: 170, close: closeAt(100, 170), vwap: 0 },
-        { symbol: 'NVDA', minute: 170, close: closeAt(90, 170), vwap: Number.NaN },
-        {
-          symbol: 'AVGO',
-          minute: 170,
-          open: 100.6,
-          high: 100.8,
-          low: 100.4,
-          close: closeAt(80, 170),
-          vwap: 101.0, // > high
+      ret30Bps: { QQQ: 30, AMD: 120, NVDA: 110, AVGO: 100, INTC: 90, MSFT: 80 },
+      barEventAtOverrides: {
+        AMD: {
+          180: new Date(openMs + 180 * 60_000)
+            .toISOString()
+            .replace('Z', '')
+            .replace(/\.000$/, '.000500000Z'),
         },
-        // Non-regular session bar at minute 180 for INTC -> ignored
-        { symbol: 'INTC', minute: 180, close: closeAt(70, 180), marketSession: 'pre' },
-        // Lookahead bar (ingestedAt > observedAt) at minute 180 for MU -> ignored
-        { symbol: 'MU', minute: 180, close: closeAt(60, 180), ingestedAt: at(181, 2_000) },
+      },
+      barOverrides: [
+        { symbol: 'NVDA', minute: 180, close: 101.1, marketSession: 'pre' },
+        { symbol: 'AVGO', minute: 180, close: 101.0, ingestedAt: at(181, 2_000) },
       ],
     })
-    expect(
-      Result.getOrThrow(xenonEntryOrdersWithFeatures(malformedVwapObs, { featureFlags: flags })).map(
-        (c) => c.order.symbol,
-      ),
-    ).toEqual(['MSFT', 'MRVL', 'QQQ'])
-
-    // 3. Exact 30m trading window duration (151..180): bar 150 reference bar's huge volume and adverse vwap must NOT leak into windowVwap.
-    const refLeakObs = makeObservation({
-      minute: 180,
-      protocol: candidateJevProtocolV60Document,
-      ret30Bps: { QQQ: 30, AMD: 100, NVDA: 80, MSFT: 85 },
-      barOverrides: [
-        {
-          symbol: 'AMD',
-          minute: 150,
-          open: 100,
-          high: 105,
-          low: 100,
-          close: 100,
-          volume: 100_000_000,
-          vwap: 104,
-        },
-        ...Array.from({ length: 30 }, (_, i) => {
-          const t = 151 + i
-          const c = closeAt(100, t)
-          return {
-            symbol: 'AMD',
-            minute: t,
-            open: c * 0.9999,
-            high: c * 1.0005,
-            low: c * 0.9995,
-            close: c,
-            volume: 1_000,
-            vwap: c,
-          }
-        }),
-      ],
-    })
-    expect(
-      Result.getOrThrow(xenonEntryOrdersWithFeatures(refLeakObs, { featureFlags: flags })).map((c) => c.order.symbol),
-    ).toEqual(['AMD', 'MSFT', 'QQQ'])
-
-    // 4. Positive-volume bar at minute 150 with zero volume in (151..180]: windowDollarVolumeUsd must be 0 so AMD is excluded.
-    const zeroTradingVolObs = makeObservation({
-      minute: 180,
-      protocol: candidateJevProtocolV60Document,
-      ret30Bps: { QQQ: 30, AMD: 100, NVDA: 80, MSFT: 85 },
-      barOverrides: Array.from({ length: 30 }, (_, i) => ({
-        symbol: 'AMD',
-        minute: 151 + i,
-        close: closeAt(100, 151 + i),
-        volume: 0,
-      })),
-    })
-    expect(
-      Result.getOrThrow(xenonEntryOrdersWithFeatures(zeroTradingVolObs, { featureFlags: flags })).map(
-        (c) => c.order.symbol,
-      ),
-    ).toEqual(['MSFT', 'NVDA', 'QQQ'])
+    const res = Result.getOrThrow(xenonEntryOrdersWithFeatures(obs, { featureFlags: flags }))
+    expect(res.map((c) => c.order.symbol)).toEqual(['INTC', 'MSFT', 'QQQ'])
   })
 
   test('threads real verified TechnicalMarketFeature from source bars into Jev observedMarket and preserves V59 replay', () => {
@@ -1179,7 +1108,7 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
     })
 
     test(`keeps both ${side} core requests after the benchmark ETF fills and replays the continuation`, () => {
-      const returns: Readonly<Record<string, number>> = { QQQ: 35, IWM: -30, AMD: 110, MSFT: 80 }
+      const returns: Readonly<Record<string, number>> = { QQQ: 40, IWM: -20, AMD: 110, MSFT: 80 }
       const basket = (filled: boolean) =>
         makeObservedEntryFixture({
           minute: filled ? 46 : 45,
@@ -1451,7 +1380,7 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
     const inputs = {
       minute: 45,
       retFor: (symbol: string) =>
-        symbol === 'AMZN' ? 100 : symbol === 'NVDA' || symbol === 'AVGO' ? -105 : -(peerReturns[symbol] ?? 5),
+        symbol === 'AMZN' ? 5 : symbol === 'NVDA' || symbol === 'AVGO' ? -105 : -(peerReturns[symbol] ?? 5),
       sessionStoppedSides: [{ symbol: 'NVDA', side: 'SHORT' as const, stoppedAt: at(40) }],
     }
     const first = makeObservedEntryFixture(inputs)
@@ -1476,17 +1405,20 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
     expect(replay.plan.batchId).toEqual(batch.plan.batchId)
   })
 
-  test('confirms a contrary SHORT benchmark even when it vetoes every provisional order', async () => {
+  test('preflights contrary SHORT ETF legs independently in a mixed-side recurring P2 basket', async () => {
     const fixture = makeObservedEntryFixture({
       minute: 45,
       retFor: (symbol) => (symbol === 'IWM' || symbol === 'QQQ' ? -30 : LONG_LEADER_RET_FOR(symbol)),
     })
     const { events, batch } = await observedIntake(fixture)
     expect(events).toEqual(['snapshot', ['IWM', 'QQQ'], 'snapshot'])
-    expect(batch.requestedSymbols).toEqual([])
+    expect(batch.requestedSymbols).toEqual(['AMD', 'IWM', 'MSFT'])
+    expect(batch.builtBySymbol.get('AMD')?.context.side).toBe('LONG')
+    expect(batch.builtBySymbol.get('MSFT')?.context.side).toBe('LONG')
+    expect(batch.builtBySymbol.get('IWM')?.context.side).toBe('SHORT')
   })
 
-  test('resolves a flat benchmark when only its SHORT side could still veto the request', async () => {
+  test('omits a flat ETF from SHORT preflight without blocking independent recurring P2 legs', async () => {
     const fixture = (sign: 1 | -1, shortable: boolean) =>
       makeObservedEntryFixture({
         minute: 45,
@@ -1496,10 +1428,11 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
         mutateShortEligibility: (facts) => ({ ...facts, QQQ: { ...facts['QQQ']!, shortable } }),
       })
     const veto = await observedIntake(fixture(1, true))
-    expect(veto.events).toEqual(['snapshot', ['QQQ'], 'snapshot'])
-    expect(veto.batch.requestedSymbols).toEqual([])
+    expect(veto.events).toEqual(['snapshot'])
+    expect(veto.batch.requestedSymbols).toEqual(['AMD', 'IWM', 'META'])
+    for (const { context } of veto.batch.builtBySymbol.values()) expect(context.side).toBe('LONG')
     const fallback = await observedIntake(fixture(-1, false))
-    expect(fallback.events).toEqual(['snapshot', ['AMD', 'IWM', 'META', 'MRVL', 'QQQ', 'TSLA'], 'snapshot'])
+    expect(fallback.events).toEqual(['snapshot', ['AMD', 'IWM', 'META', 'MRVL', 'TSLA'], 'snapshot'])
     expect(fallback.batch.requestedSymbols).toEqual(['AMD', 'IWM', 'META'])
     for (const { context } of fallback.batch.builtBySymbol.values()) expect(context.side).toBe('SHORT')
   })
@@ -1507,7 +1440,7 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
   test('a weak provisional ETF does not hide SHORT peers when only the alternate benchmark can be borrowed', async () => {
     const fixture = makeObservedEntryFixture({
       minute: 45,
-      retFor: (symbol) => (symbol === 'QQQ' ? -5 : -(peerReturns[symbol] ?? 5)),
+      retFor: (symbol) => (symbol === 'QQQ' ? -25 : -(peerReturns[symbol] ?? 5)),
       mutateShortEligibility: (facts) => ({ ...facts, QQQ: { ...facts['QQQ']!, shortable: false } }),
     })
     const { events, batch } = await observedIntake(fixture)

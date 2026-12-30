@@ -13,7 +13,9 @@ import { isUtcSourceTimestamp } from '../schemas'
 import { scaledNumber } from '../strategy/execution-model/fixed-point'
 import {
   computeObservedAtr10Bps,
+  computeRecurringTimeOfDayScores,
   observedP2ContinuationRejection,
+  p2HoldingWindow,
 } from '../strategy/xenon-intraday-core/observed-ranking'
 import {
   defaultXenonFrozenRankingInputs,
@@ -27,12 +29,12 @@ import { usesRollingXenon } from './protocol-features'
 import { resolveXenonRiskScaleSelection, usesReconciledXenonBaskets } from './protocol-schema'
 import {
   XenonIntradayCorePlanner,
-  type XenonObservedBarWindowStats,
   type XenonObservedQuote,
   type XenonOpenPosition,
   type XenonOrderSide,
   type XenonPlannedEnterOrder,
   type XenonPlannedOrder,
+  type XenonRecurringPriorSession,
   usdToMicros,
 } from '../strategy/xenon-intraday-core/signals'
 import { JevContractError } from './contract'
@@ -310,113 +312,22 @@ const extractObservedQuote = (
   }
 }
 
-const extractObservedWindowStats = (
-  byMinute: ReadonlyMap<number, Bar>,
-  startMinute: number,
-  endMinute: number,
-): XenonObservedBarWindowStats | null => {
-  if (!Number.isInteger(startMinute) || !Number.isInteger(endMinute) || endMinute < startMinute) return null
-  const volumeStartMinute = endMinute > startMinute ? startMinute + 1 : startMinute
-  let dollarVolumeUsd = 0
-  let vwapDollarVolumeUsd = 0
-  let totalVolume = 0
-  let vwapComplete = true
-  const closesInWindow: number[] = []
-  for (let t = startMinute; t <= endMinute; t++) {
-    const bar = byMinute.get(t)
-    if (bar === undefined) continue
-    if (
-      !Number.isFinite(bar.open) ||
-      bar.open <= 0 ||
-      !Number.isFinite(bar.close) ||
-      bar.close <= 0 ||
-      !Number.isFinite(bar.volume) ||
-      bar.volume < 0
-    ) {
-      return null
-    }
-    if (
-      bar.low !== undefined &&
-      (!Number.isFinite(bar.low) || bar.low <= 0 || bar.low > Math.min(bar.open, bar.close))
-    ) {
-      return null
-    }
-    if (
-      bar.high !== undefined &&
-      (!Number.isFinite(bar.high) ||
-        bar.high <= 0 ||
-        bar.high < Math.max(bar.open, bar.close) ||
-        (bar.low !== undefined && bar.high < bar.low))
-    ) {
-      return null
-    }
-    if (
-      bar.vwap !== undefined &&
-      bar.vwap !== null &&
-      (!Number.isFinite(bar.vwap) ||
-        bar.vwap <= 0 ||
-        (bar.low !== undefined && bar.vwap < bar.low) ||
-        (bar.high !== undefined && bar.vwap > bar.high))
-    ) {
-      return null
-    }
-    if (bar.volume === 0) {
-      if (t === startMinute || t === endMinute) return null
-      continue
-    }
-    if (t >= volumeStartMinute) {
-      totalVolume += bar.volume
-      if (bar.vwap !== undefined && bar.vwap !== null) {
-        vwapDollarVolumeUsd += bar.vwap * bar.volume
-        dollarVolumeUsd += bar.vwap * bar.volume
-      } else {
-        vwapComplete = false
-        dollarVolumeUsd += bar.close * bar.volume
-      }
-      if (!Number.isFinite(dollarVolumeUsd) || !Number.isFinite(vwapDollarVolumeUsd) || !Number.isFinite(totalVolume)) {
-        return null
-      }
-    }
-    closesInWindow.push(bar.close)
+const extractRecurringPriorSessions = (
+  xenonHistory: XenonHistory,
+  sessionDate: string,
+): readonly XenonRecurringPriorSession[] => {
+  const priorSessions: XenonRecurringPriorSession[] = []
+  for (const day of xenonHistory) {
+    if (day.sessionDate >= sessionDate) continue
+    const sessionMinutes = day.sessionMinutes ?? 390
+    const windowPricesBySymbol = symbols.map(({ symbol }): ReadonlyMap<number, number> | null => {
+      const entries = day.symbols[symbol]?.recurringWindowPrices
+      if (entries === undefined || entries.length === 0) return null
+      return new Map(entries)
+    })
+    priorSessions.push({ sessionMinutes, windowPricesBySymbol })
   }
-  let retRecentBps: number | null = null
-  if (endMinute - 5 >= startMinute) {
-    const endBar = byMinute.get(endMinute)
-    const refBar = byMinute.get(endMinute - 5)
-    if (endBar !== undefined && refBar !== undefined && refBar.volume > 0) {
-      const ret = (endBar.close / refBar.close - 1) * 10_000
-      if (Number.isFinite(ret)) retRecentBps = ret
-    }
-  }
-  let pathEfficiency: number | null = null
-  const minBarsForPathEfficiency = Math.max(3, Math.ceil((endMinute - startMinute + 1) / 2))
-  if (
-    byMinute.get(startMinute) !== undefined &&
-    byMinute.get(endMinute) !== undefined &&
-    closesInWindow.length >= minBarsForPathEfficiency
-  ) {
-    const first = closesInWindow[0]
-    const last = closesInWindow[closesInWindow.length - 1]
-    if (first !== undefined && last !== undefined) {
-      let path = 0
-      for (let i = 1; i < closesInWindow.length; i++) {
-        const curr = closesInWindow[i]
-        const prev = closesInWindow[i - 1]
-        if (curr !== undefined && prev !== undefined) {
-          path += Math.abs(curr - prev)
-        }
-      }
-      const rawEff = path > 0 ? Math.abs(last - first) / path : 0
-      if (Number.isFinite(rawEff)) pathEfficiency = rawEff
-    }
-  }
-  const windowVwap = totalVolume > 0 && vwapComplete ? vwapDollarVolumeUsd / totalVolume : null
-  return {
-    retRecentBps,
-    windowVwap: windowVwap !== null && Number.isFinite(windowVwap) && windowVwap > 0 ? windowVwap : null,
-    windowDollarVolumeUsd: dollarVolumeUsd,
-    pathEfficiency,
-  }
+  return priorSessions
 }
 
 export const xenonDecisionWindow = (
@@ -469,8 +380,21 @@ export const observedRollingContinuationRejection = (input: {
   readonly open: number
   readonly minute: number
   readonly originatingMinute: number
+  readonly totalMinutes: number
 }): string | undefined => {
-  const { symbol, side, protocol, manifest, bars, latestQuotes, xenonHistory, open, minute, originatingMinute } = input
+  const {
+    symbol,
+    side,
+    protocol,
+    manifest,
+    bars,
+    latestQuotes,
+    xenonHistory,
+    open,
+    minute,
+    originatingMinute,
+    totalMinutes,
+  } = input
   const cutoffAt = manifest.observedAt ?? manifest.rangeEndAt
   const cutoffNanos = parseUtcNanos(cutoffAt)
   const rangeEndNanos = parseUtcNanos(manifest.rangeEndAt)
@@ -500,7 +424,6 @@ export const observedRollingContinuationRejection = (input: {
     }
     byMinute.set(parsedIndex, bar)
   }
-  const lookbackStartMinute = originatingMinute - rollingXenonSchedule.lookbackMinutes
   const excluded = (manifest.candidateExclusions ?? []).some((entry) => entry.symbol === symbol)
   const effectiveMaxQuoteAgeMs = manifest.maximumQuoteAgeMs ?? protocol?.maximumQuoteAgeMs
   const quote = extractObservedQuote(
@@ -511,8 +434,10 @@ export const observedRollingContinuationRejection = (input: {
     effectiveMaxQuoteAgeMs,
     excluded,
   )
-  const windowStats = extractObservedWindowStats(byMinute, lookbackStartMinute, minute)
   let atrBps: number | undefined
+  let shrunkenSignalBps: number | null = null
+  const window = p2HoldingWindow(originatingMinute, totalMinutes)
+  const symbolIndex = symbolIndexByName.get(symbol)
   if (validHistory(xenonHistory)) {
     const ranges: number[] = []
     let valid = true
@@ -528,16 +453,27 @@ export const observedRollingContinuationRejection = (input: {
       }
       ranges.push(stats.rangeBps)
     }
-    if (valid) atrBps = computeObservedAtr10Bps(ranges, policy.atrLookbackSessions)
+    if (valid) {
+      atrBps = computeObservedAtr10Bps(ranges, policy.atrLookbackSessions)
+      if (window !== null && symbolIndex !== undefined) {
+        const recurring = computeRecurringTimeOfDayScores({
+          policy,
+          symbols,
+          priorSessions: extractRecurringPriorSessions(xenonHistory, manifest.sessionDate),
+          entryMinute: window.entryMinute,
+          exitMinute: window.exitMinute,
+        })
+        shrunkenSignalBps = recurring.scoresBySymbol[symbolIndex]?.shrunkenSignalBps ?? null
+      }
+    }
   }
   return observedP2ContinuationRejection({
     symbol,
     side,
-    startClose: byMinute.get(lookbackStartMinute)?.close,
     endClose: byMinute.get(minute)?.close,
     quote,
-    windowStats,
     atrBps,
+    shrunkenSignalBps,
   })
 }
 
@@ -733,7 +669,7 @@ export const evaluateXenonPlanWithFullBasket = (
     ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
   }
   const pinnedSides =
-    observedOpeningActive && pinnedSymbols !== undefined
+    observedRankingEnabled && pinnedSymbols !== undefined
       ? new Map(
           positions.filter((position) => pinnedSymbols.has(position.symbol)).map(({ symbol, side }) => [symbol, side]),
         )
@@ -749,17 +685,13 @@ export const evaluateXenonPlanWithFullBasket = (
     let observedRankingInput:
       | {
           readonly quotes: readonly (XenonObservedQuote | null)[]
-          readonly windowStats: readonly (XenonObservedBarWindowStats | null)[]
+          readonly recurringPriorSessions: readonly XenonRecurringPriorSession[]
         }
       | undefined
+    let recurringPriorSessions: readonly XenonRecurringPriorSession[] | undefined
     if (observedP2Active && observedQuotes !== undefined) {
-      const windowStats = symbols.map(({ symbol }) => {
-        const symbolBars = bySymbol.get(symbol)
-        return symbolBars === undefined
-          ? null
-          : extractObservedWindowStats(symbolBars, signalLookbackStartMinute, originatingMinute)
-      })
-      observedRankingInput = { quotes: observedQuotes, windowStats }
+      recurringPriorSessions = extractRecurringPriorSessions(xenonHistory, sessionDate)
+      observedRankingInput = { quotes: observedQuotes, recurringPriorSessions }
     }
     const p2Current = current(originatingMinute)
     const c150 = closes(signalLookbackStartMinute)
@@ -772,6 +704,7 @@ export const evaluateXenonPlanWithFullBasket = (
       rollingEntry,
       ...(observedRankingInput === undefined ? {} : { observedRanking: observedRankingInput }),
       ...executionEligibility,
+      ...(observedP2Active && pinnedSides !== undefined ? { pinnedSides } : {}),
     })
     orders = remainingReconciledBasketOrders(fullOriginatingOrders)
     if (rollingEntry && isV60PaperXenonProtocol(protocol) && minute > originatingMinute) {
@@ -779,20 +712,33 @@ export const evaluateXenonPlanWithFullBasket = (
       // to confirm again on this completed bar before requesting an answer.
       if (observedP2Active) {
         const observedAtr10Bps = planner.exportSignalMetrics().atr10Bps
+        const window = p2HoldingWindow(originatingMinute, totalMinutes)
+        const recurringScores =
+          window !== null && recurringPriorSessions !== undefined
+            ? computeRecurringTimeOfDayScores({
+                policy,
+                symbols,
+                priorSessions: recurringPriorSessions,
+                entryMinute: window.entryMinute,
+                exitMinute: window.exitMinute,
+              })
+            : null
         orders = orders.filter((order) => {
           if (order.action !== 'ENTER') return true
           const bars = bySymbol.get(order.symbol)
           const symbolIndex = symbolIndexByName.get(order.symbol)
+          const shrunkenSignalBps =
+            recurringScores !== null && symbolIndex !== undefined
+              ? (recurringScores.scoresBySymbol[symbolIndex]?.shrunkenSignalBps ?? null)
+              : null
           return (
             observedP2ContinuationRejection({
               symbol: order.symbol,
               side: order.side,
-              startClose: bars?.get(signalLookbackStartMinute)?.close,
               endClose: bars?.get(minute)?.close,
               quote: symbolIndex === undefined ? null : observedQuotes?.[symbolIndex],
-              windowStats:
-                bars === undefined ? null : extractObservedWindowStats(bars, signalLookbackStartMinute, minute),
               atrBps: symbolIndex === undefined ? undefined : observedAtr10Bps[symbolIndex],
+              shrunkenSignalBps,
             }) === undefined
           )
         })

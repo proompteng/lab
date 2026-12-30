@@ -13,6 +13,7 @@ import {
 } from '../../jev/xenon-history'
 import { marketHoursAreCanonical, regularEquitySessions } from '../../market-hours'
 import { IsoDateSchema, PositiveFiniteSchema, SymbolSchema, strictParseOptions } from '../../schemas'
+import { extractRecurringWindowPrices } from '../../strategy/xenon-intraday-core/observed-ranking'
 import { withObservedStage } from '../../telemetry'
 import { utcInstantFromEpochMillis } from '../../time'
 import { pureEtfFullSessionMinimumBars } from './trailing-baseline'
@@ -22,6 +23,11 @@ const minimumSessionBoundarySymbols = Math.ceil(market.candidateSymbols.length /
 // Measured IEX quiet opens (e.g. COHR 2026-08-03 at 09:31, 2026-08-27 at 09:32) start 1-2m after 09:30 ET.
 // Keep the session close strictly exact per symbol so a stale close never feeds histCloses or prevDay.close.
 const maxSymbolOpenGapSeconds = 5 * 60
+const SessionBarTupleSchema = Schema.Tuple([
+  Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThan(480)),
+  PositiveFiniteSchema,
+  PositiveFiniteSchema,
+])
 const rowSchema = Schema.Struct({
   session_date: IsoDateSchema,
   symbol: SymbolSchema,
@@ -32,6 +38,7 @@ const rowSchema = Schema.Struct({
   last_bar_ts: Schema.Int.check(Schema.isGreaterThan(0)),
   bar_count: Schema.Int.check(Schema.isGreaterThan(0)),
   closing_bars: Schema.Array(ClosingMinuteSchema),
+  session_bars: Schema.Array(SessionBarTupleSchema),
 })
 
 const unavailable = (message: string, cause?: unknown) =>
@@ -130,6 +137,7 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
               return yield* unavailable('Xenon requires ten prior regular sessions from the broker calendar')
             const calendarDoneAt = yield* Clock.currentTimeMillis
 
+            const sessionDates = sessions.map((s) => s.date)
             const opens = sessions.map((s) => Date.parse(s.openAt) / 1000)
             const closes = sessions.map((s) => Date.parse(s.closeAt) / 1000)
             const lastClose = Math.max(...closes)
@@ -159,7 +167,15 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
                 arrayReverseSort(b -> b.1, groupArrayIf(tuple(
                   toInt32((${sql.param('UInt32', lastClose)} - toUnixTimestamp(ts)) / 60),
                   toFloat64(bar.1), toFloat64(bar.2), toFloat64(bar.3), toFloat64(bar.4), toFloat64(bar.5)),
-                  ts >= toDateTime(${sql.param('UInt32', lastClose - openingContextMinutes * 60)}))) AS closing_bars
+                  ts >= toDateTime(${sql.param('UInt32', lastClose - openingContextMinutes * 60)}))) AS closing_bars,
+                arraySort(b -> b.1, groupArray(tuple(
+                  toInt32((toInt64(toUnixTimestamp(ts)) - toInt64(transform(
+                    toString(toDate(ts, 'America/New_York')),
+                    ${sql.param('Array(String)', sessionDates)},
+                    ${sql.param('Array(UInt32)', opens)},
+                    toUInt32(0)))) / 60),
+                  toFloat64(bar.1),
+                  toFloat64(bar.4)))) AS session_bars
               FROM minutes GROUP BY symbol, session_date
               HAVING count() > 0
             `
@@ -173,6 +189,7 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
               const openSec = Date.parse(session.openAt) / 1000
               const closeSec = Date.parse(session.closeAt) / 1000
               const durationSec = closeSec - openSec
+              const sessionMinutes = durationSec / 60
               const isLatestSession = session === sessions.at(-1)
               let openBoundaryHits = 0
               const symbols: Record<string, XenonHistory[number]['symbols'][string]> = {}
@@ -189,16 +206,18 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
                 if (row.first_bar_ts - openSec > maxSymbolOpenGapSeconds)
                   return yield* unavailable(`Incomplete Xenon opening boundary for ${symbol} on ${session.date}`)
                 if (row.first_bar_ts === openSec) openBoundaryHits += 1
+                const recurringWindowPrices = extractRecurringWindowPrices(row.session_bars, sessionMinutes)
                 symbols[symbol] = {
                   close: row.close,
                   rangeBps: row.range_bps,
                   volume: row.volume,
                   ...(isLatestSession ? { closingBars: row.closing_bars } : {}),
+                  ...(recurringWindowPrices.length > 0 ? { recurringWindowPrices } : {}),
                 }
               }
               if (openBoundaryHits < minimumSessionBoundarySymbols)
                 return yield* unavailable(`Incomplete archive opening boundary coverage on ${session.date}`)
-              days.push({ sessionDate: session.date, symbols })
+              days.push({ sessionDate: session.date, sessionMinutes, symbols })
             }
             const history = freezeEvidence(
               yield* Schema.decodeUnknownEffect(XenonHistorySchema, strictParseOptions)(days),

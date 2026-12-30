@@ -46,6 +46,7 @@ export const rollingEntryRejection = (
         open,
         minute,
         originatingMinute,
+        totalMinutes,
       })
       if (rejection !== undefined) return rejection
       continue
