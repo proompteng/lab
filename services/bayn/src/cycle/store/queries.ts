@@ -8,6 +8,7 @@ import { peakEquityQuery } from '../../db/risk-valuation-query'
 import { PositiveMicrosSchema } from '../../execution/contracts'
 import type { SimulatedExecutionClock } from '../../intraday-replay/clock'
 
+import { serializeJsonWithCachedFrozenSubtrees } from '../../hash'
 import { createInternalSlot } from '../../internal-brand'
 import { createBoundedLruMap } from '../../lru'
 import { legacyExecutionAuthorityToken } from '../../execution/legacy-wire'
@@ -47,10 +48,12 @@ export interface PersistedDecisionWithEvidence {
   readonly tupleVersion: string | null
   readonly documentBytes: number | null
   readonly foldedSnapshotReferenceDiverged?: boolean
+  readonly foldedPricingSnapshotReferenceDiverged?: boolean
 }
 
 export interface PersistDecisionWithEvidenceOptions {
   readonly foldedStreamingSnapshotReference?: StreamingVerifiedSnapshotReference
+  readonly foldedPricingSnapshotReference?: StreamingVerifiedSnapshotReference
 }
 
 type PersistDecisionWithEvidenceFn = (
@@ -73,6 +76,7 @@ const CombinedDecisionInsertRowsSchema = Schema.Tuple([
     decision_hash: Schema.NullOr(Sha256Schema),
     tuple_version: Schema.NullOr(StrictNonEmptyStringSchema),
     snapshot_ref_matched: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
+    pricing_ref_matched: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
   }),
 ])
 const decodeCombinedDecisionInsertRows = Schema.decodeUnknownEffect(
@@ -599,6 +603,7 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
     document: CycleDecisionDocument,
     documentJsonbExpr?: Fragment,
     foldedStreamingSnapshotId?: string,
+    foldedPricingSnapshotId?: string,
   ): Fragment => {
     const executionMarketData = document.bindings.executionMarketData
     const decisionMarketData = document.bindings.decisionMarketData ?? executionMarketData
@@ -726,7 +731,16 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
               AND ${document.bindings.snapshotFinalizedAt} = ${decisionMarketData.observedAt}
               AND snapshot_ref_check.matched
             `
-            : sql`
+            : decisionMarketData.schemaVersion === 'bayn.execution-market-data-binding.v3' &&
+                foldedPricingSnapshotId !== undefined &&
+                decisionMarketData.snapshotId === foldedPricingSnapshotId
+              ? sql`
+              ${document.bindings.snapshotId} = ${decisionMarketData.snapshotId}
+              AND ${document.bindings.snapshotContentHash} = ${decisionMarketData.contentHash}
+              AND ${document.bindings.snapshotFinalizedAt} = ${decisionMarketData.observedAt}
+              AND pricing_ref_check.matched
+            `
+              : sql`
               ${document.bindings.snapshotId} = ${decisionMarketData.snapshotId}
               AND ${document.bindings.snapshotContentHash} = ${decisionMarketData.contentHash}
               AND ${document.bindings.snapshotFinalizedAt} = ${decisionMarketData.observedAt}
@@ -746,16 +760,20 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
     const pricing = document.bindings.executionMarketData
     const pricingEvidence =
       pricing?.schemaVersion === 'bayn.execution-market-data-binding.v3' &&
-      foldedStreamingSnapshotId !== undefined &&
-      pricing.snapshotId === foldedStreamingSnapshotId
-        ? sql`snapshot_ref_check.matched`
-        : pricing?.schemaVersion === 'bayn.execution-market-data-binding.v3' ||
-            pricing?.schemaVersion === 'bayn.execution-market-data-binding.v4'
-          ? sql`EXISTS (SELECT 1 FROM ${sql(pricing.schemaVersion === 'bayn.execution-market-data-binding.v4' ? 'simulated_snapshot_references' : 'streaming_snapshot_references')} AS snapshot
+      foldedPricingSnapshotId !== undefined &&
+      pricing.snapshotId === foldedPricingSnapshotId
+        ? sql`pricing_ref_check.matched`
+        : pricing?.schemaVersion === 'bayn.execution-market-data-binding.v3' &&
+            foldedStreamingSnapshotId !== undefined &&
+            pricing.snapshotId === foldedStreamingSnapshotId
+          ? sql`snapshot_ref_check.matched`
+          : pricing?.schemaVersion === 'bayn.execution-market-data-binding.v3' ||
+              pricing?.schemaVersion === 'bayn.execution-market-data-binding.v4'
+            ? sql`EXISTS (SELECT 1 FROM ${sql(pricing.schemaVersion === 'bayn.execution-market-data-binding.v4' ? 'simulated_snapshot_references' : 'streaming_snapshot_references')} AS snapshot
           WHERE snapshot.snapshot_id = ${pricing.snapshotId}
             AND snapshot.content_hash = ${pricing.contentHash}
             AND snapshot.observed_at = ${pricing.observedAt}::timestamptz)`
-          : sql`true`
+            : sql`true`
     const jev =
       document.mode === legacyExecutionAuthorityToken && isChartEntryTarget(document.strategyDecision)
         ? document.strategyDecision.evidence
@@ -840,11 +858,15 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
     )
 
   const persistDecisionWithEvidence: PersistDecisionWithEvidenceFn = (cycleId, document, options) => {
-    const documentJson = JSON.stringify(document)
-    const documentBytes = Buffer.byteLength(documentJson, 'utf8')
+    const serialized = serializeJsonWithCachedFrozenSubtrees(document)
+    const documentJson = serialized.json
+    const documentBytes = serialized.bytes
     const foldedRef = options?.foldedStreamingSnapshotReference
+    const foldedPricingRef = options?.foldedPricingSnapshotReference
+    const pricingManifestJson =
+      foldedPricingRef === undefined ? undefined : serializeJsonWithCachedFrozenSubtrees(foldedPricingRef.manifest).json
     const query =
-      foldedRef === undefined
+      foldedRef === undefined && foldedPricingRef === undefined
         ? sql<Record<string, unknown>>`
             WITH decision_input AS MATERIALIZED (
               SELECT ${documentJson}::jsonb AS document
@@ -887,7 +909,8 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
             FROM evidence_check
             LEFT JOIN inserted ON true
           `
-        : sql<Record<string, unknown>>`
+        : foldedRef !== undefined && foldedPricingRef === undefined
+          ? sql<Record<string, unknown>>`
             WITH decision_input AS MATERIALIZED (
               SELECT ${documentJson}::jsonb AS document
             ), snapshot_ref_inserted AS (
@@ -961,6 +984,122 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
             CROSS JOIN snapshot_ref_check
             LEFT JOIN inserted ON true
           `
+          : sql<Record<string, unknown>>`
+            WITH decision_input AS MATERIALIZED (
+              SELECT ${documentJson}::jsonb AS document
+            )${
+              foldedRef === undefined
+                ? sql``
+                : sql`, snapshot_ref_inserted AS (
+              INSERT INTO streaming_snapshot_references (
+                snapshot_id, schema_version, content_hash, observed_at, manifest
+              )
+              SELECT
+                ${foldedRef.manifest.snapshotId},
+                ${foldedRef.schemaVersion},
+                ${foldedRef.manifest.contentHash},
+                ${foldedRef.manifest.observedAt}::timestamptz,
+                decision_input.document #> '{strategyDecision,evidence,observation,manifest}'
+              FROM decision_input
+              ON CONFLICT (snapshot_id) DO NOTHING
+              RETURNING snapshot_id
+            ), snapshot_ref_check AS MATERIALIZED (
+              SELECT
+                CASE
+                  WHEN EXISTS (SELECT 1 FROM snapshot_ref_inserted WHERE snapshot_id = ${foldedRef.manifest.snapshotId}) THEN true
+                  ELSE EXISTS (
+                    SELECT 1
+                    FROM streaming_snapshot_references AS reference
+                    CROSS JOIN decision_input
+                    WHERE reference.snapshot_id = ${foldedRef.manifest.snapshotId}
+                      AND reference.schema_version = ${foldedRef.schemaVersion}
+                      AND reference.content_hash = ${foldedRef.manifest.contentHash}
+                      AND reference.observed_at = ${foldedRef.manifest.observedAt}::timestamptz
+                      AND reference.manifest = (decision_input.document #> '{strategyDecision,evidence,observation,manifest}')
+                  )
+                END AS matched
+            )`
+            }${
+              foldedPricingRef === undefined || pricingManifestJson === undefined
+                ? sql``
+                : sql`, pricing_ref_candidate AS MATERIALIZED (
+              SELECT ${pricingManifestJson}::jsonb AS manifest
+            ), pricing_ref_inserted AS (
+              INSERT INTO streaming_snapshot_references (
+                snapshot_id, schema_version, content_hash, observed_at, manifest
+              )
+              SELECT
+                ${foldedPricingRef.manifest.snapshotId},
+                ${foldedPricingRef.schemaVersion},
+                ${foldedPricingRef.manifest.contentHash},
+                ${foldedPricingRef.manifest.observedAt}::timestamptz,
+                pricing_ref_candidate.manifest
+              FROM pricing_ref_candidate
+              ON CONFLICT (snapshot_id) DO NOTHING
+              RETURNING snapshot_id
+            ), pricing_ref_check AS MATERIALIZED (
+              SELECT
+                CASE
+                  WHEN EXISTS (SELECT 1 FROM pricing_ref_inserted WHERE snapshot_id = ${foldedPricingRef.manifest.snapshotId}) THEN true
+                  ELSE EXISTS (
+                    SELECT 1
+                    FROM streaming_snapshot_references AS reference
+                    CROSS JOIN pricing_ref_candidate
+                    WHERE reference.snapshot_id = ${foldedPricingRef.manifest.snapshotId}
+                      AND reference.schema_version = ${foldedPricingRef.schemaVersion}
+                      AND reference.content_hash = ${foldedPricingRef.manifest.contentHash}
+                      AND reference.observed_at = ${foldedPricingRef.manifest.observedAt}::timestamptz
+                      AND reference.manifest = pricing_ref_candidate.manifest
+                  )
+                END AS matched
+            )`
+            }, evidence_check AS MATERIALIZED (
+              SELECT ${buildDecisionEvidenceMismatchCase(document, sql`decision_input.document`, foldedRef?.manifest.snapshotId, foldedPricingRef?.manifest.snapshotId)} AS mismatch
+              FROM decision_input
+              ${foldedRef === undefined ? sql`` : sql`CROSS JOIN snapshot_ref_check`}
+              ${foldedPricingRef === undefined ? sql`` : sql`CROSS JOIN pricing_ref_check`}
+              LEFT JOIN reconciliations AS reconciliation
+                ON reconciliation.reconciliation_id = ${document.bindings.reconciliationId}
+                AND reconciliation.account_id = ${document.bindings.accountId}
+                AND reconciliation.expected_hash = ${document.bindings.planningBrokerStateHash}
+                AND reconciliation.observed_hash = ${document.bindings.planningBrokerStateHash}
+                AND reconciliation.content_hash = ${document.bindings.reconciliationHash}
+                AND reconciliation.status = 'EXACT'
+                AND reconciliation.reconciled_at <= ${document.createdAt}
+            ), inserted AS (
+              INSERT INTO autonomous_cycle_shadow_decisions (
+                cycle_id,
+                schema_version,
+                document,
+                created_at
+              ) SELECT
+                ${cycleId},
+                ${document.schemaVersion},
+                decision_input.document,
+                ${document.createdAt}
+              FROM decision_input
+              JOIN evidence_check ON evidence_check.mismatch IS NULL
+              ${foldedRef === undefined ? sql`` : sql`JOIN snapshot_ref_check ON snapshot_ref_check.matched`}
+              ${foldedPricingRef === undefined ? sql`` : sql`JOIN pricing_ref_check ON pricing_ref_check.matched`}
+              RETURNING
+                decision_hash,
+                tableoid::text || ':' ||
+                pg_relation_filenode(tableoid)::text || ':' ||
+                ctid::text || ':' ||
+                xmin::text || ':' ||
+                cmin::text AS tuple_version
+            )
+            SELECT
+              evidence_check.mismatch,
+              inserted.decision_hash,
+              inserted.tuple_version${
+                foldedRef === undefined ? sql`` : sql`, snapshot_ref_check.matched AS snapshot_ref_matched`
+              }${foldedPricingRef === undefined ? sql`` : sql`, pricing_ref_check.matched AS pricing_ref_matched`}
+            FROM evidence_check
+            ${foldedRef === undefined ? sql`` : sql`CROSS JOIN snapshot_ref_check`}
+            ${foldedPricingRef === undefined ? sql`` : sql`CROSS JOIN pricing_ref_check`}
+            LEFT JOIN inserted ON true
+          `
     return query.pipe(
       Effect.flatMap(decodeCombinedDecisionInsertRows),
       Effect.map(([row]) => ({
@@ -970,6 +1109,9 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
         documentBytes: row.decision_hash === null ? null : documentBytes,
         ...(foldedRef !== undefined && row.snapshot_ref_matched === false
           ? { foldedSnapshotReferenceDiverged: true }
+          : {}),
+        ...(foldedPricingRef !== undefined && row.pricing_ref_matched === false
+          ? { foldedPricingSnapshotReferenceDiverged: true }
           : {}),
       })),
     )

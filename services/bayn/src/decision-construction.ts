@@ -4,6 +4,7 @@ import { Context, Effect, Exit, Layer, Match, Semaphore } from 'effect'
 
 import { isOwnedJevEntryTarget, verifiedJevEntryTargetHash, type JevEntryTarget } from './jev/decision'
 import { canonicalJsonEqualV1, canonicalUtf8BytesV1Result, sha256 } from './hash'
+import { isFrozenEvidence } from './immutable-evidence'
 import { ShadowDecisionError, type ExecutionDecisionInput, type ObserveShadowDecisionInput } from './shadow-decision'
 import {
   retainVerifiedCycleDocument,
@@ -159,6 +160,50 @@ const filterRowsForSymbols = (
   }
 }
 
+const manifestsHaveEqualStreamingRef = (
+  sourceManifest: Record<string, unknown>,
+  observationManifest: Record<string, unknown>,
+): boolean => {
+  if (sourceManifest === observationManifest) return true
+  const streamingA = sourceManifest['streaming']
+  if (
+    streamingA === observationManifest['streaming'] &&
+    typeof streamingA === 'object' &&
+    streamingA !== null &&
+    !types.isProxy(streamingA) &&
+    isFrozenEvidence(streamingA)
+  ) {
+    const keysA = Object.keys(sourceManifest)
+    const keysB = Object.keys(observationManifest)
+    if (keysA.length === keysB.length) {
+      let allSame = true
+      for (const key of keysA) {
+        if (key === 'streaming') continue
+        if (!canonicalJsonEqualV1(sourceManifest[key], observationManifest[key])) {
+          allSame = false
+          break
+        }
+      }
+      if (allSame) return true
+    }
+  }
+  return canonicalJsonEqualV1(sourceManifest, observationManifest)
+}
+
+const makeTransferableCopy = (bytes: Uint8Array): Uint8Array => {
+  if (
+    !(bytes instanceof Buffer) &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength &&
+    bytes.buffer instanceof ArrayBuffer
+  ) {
+    return bytes
+  }
+  const copy = new Uint8Array(bytes.byteLength)
+  copy.set(bytes)
+  return copy
+}
+
 const prepareWorkerJob = (
   id: number,
   request: DecisionConstructionRequest,
@@ -290,7 +335,7 @@ const prepareWorkerJob = (
       if (
         ownedTargetTransport !== undefined &&
         sourceManifest !== undefined &&
-        canonicalJsonEqualV1(sourceManifest, observation.manifest) &&
+        manifestsHaveEqualStreamingRef(sourceManifest, observation.manifest) &&
         'streaming' in rawDecisionMarketData &&
         isPlainRecord(rawDecisionMarketData.streaming) &&
         isPlainRecord(observation.manifest['streaming'])
@@ -484,7 +529,28 @@ export const makeDecisionConstruction = (
                   if (prepared.ownedTarget !== undefined) preparedRef.ownedTarget = prepared.ownedTarget
                   if (prepared.ownedDecisionMarketData !== undefined)
                     preparedRef.ownedDecisionMarketData = prepared.ownedDecisionMarketData
-                  worker.postMessage(prepared.job)
+                  const transferList: ArrayBuffer[] = []
+                  let job = prepared.job
+                  if (job.ownedTargetTransport !== undefined) {
+                    const bytes = makeTransferableCopy(job.ownedTargetTransport.canonicalBytes)
+                    transferList.push(bytes.buffer as ArrayBuffer)
+                    job = {
+                      ...job,
+                      ownedTargetTransport: { ...job.ownedTargetTransport, canonicalBytes: bytes },
+                    }
+                  }
+                  if (job.ownedDecisionMarketDataTransport !== undefined) {
+                    const bytes = makeTransferableCopy(job.ownedDecisionMarketDataTransport.canonicalBytes)
+                    transferList.push(bytes.buffer as ArrayBuffer)
+                    job = {
+                      ...job,
+                      ownedDecisionMarketDataTransport: {
+                        ...job.ownedDecisionMarketDataTransport,
+                        canonicalBytes: bytes,
+                      },
+                    }
+                  }
+                  worker.postMessage(job, transferList)
                 }
               } catch (cause) {
                 settle(Effect.fail(failed('Decision construction worker could not receive the request', cause)))
