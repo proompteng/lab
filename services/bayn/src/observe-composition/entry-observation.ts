@@ -115,11 +115,11 @@ export const observeChartEntry = (
     const featureFlags = context.featureFlags ?? defaultBaynFeatureFlags
     const evaluated = yield* evaluateJevObservationFromSnapshot<
       OperationalError | ObserveDecisionAwaitingSignal | JevAwaitingEvidence,
-      CandidateObservationStore | BrokerRead
+      CandidateObservationStore | BrokerRead,
+      OperationalError,
+      BrokerRead
     >(
-      isXenonProtocol(context.observation.protocol)
-        ? { ...context.observation, xenonHistory: yield* loadXenonHistory(context.sessionDate) }
-        : context.observation,
+      context.observation,
       context.query.rangeEndAt,
       context.loadSnapshot(context.query),
       version,
@@ -127,6 +127,9 @@ export const observeChartEntry = (
         admissionDeadlineAt: context.admissionExpiresAt,
         sessionContext: { calendar: context.calendar, sessionDate: context.sessionDate },
         featureFlags,
+        ...(isXenonProtocol(context.observation.protocol)
+          ? { loadXenonHistory: loadXenonHistory(context.sessionDate) }
+          : {}),
         ...pickSessionReentrySourceOptions(context),
       },
       loadEligibility,
