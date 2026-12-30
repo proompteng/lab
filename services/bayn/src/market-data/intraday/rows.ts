@@ -216,7 +216,7 @@ const tradeFieldCount = Object.keys(IntradayTradeRowSchema.fields).length
 const watermarkFieldCount = Object.keys(IntradayArchiveWatermarkRowSchema.fields).length
 
 const hasStrictOwnKeys = (row: Record<string, unknown>, expectedCount: number): boolean =>
-  Object.keys(row).length === expectedCount && Object.getOwnPropertySymbols(row).length === 0
+  Object.getOwnPropertyNames(row).length === expectedCount && Object.getOwnPropertySymbols(row).length === 0
 
 const fastDecodeBarRow = (raw: unknown, strict: boolean): IntradayBarRow | undefined => {
   if (!isPlainObject(raw)) return undefined
