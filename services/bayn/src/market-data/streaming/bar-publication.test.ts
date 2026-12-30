@@ -254,6 +254,7 @@ test('Dorvud REST updatedBars correction preserves earlier cuts, accepts timely 
   const target = raw.bars.findLast((bar) => bar.symbol === 'AAPL')
   if (target === undefined) throw new Error('Missing AAPL completion bar')
   const eventMs = Date.parse(target.eventAt)
+  const targetAt = intradayInstantNanos(target.eventAt)
   const originalValues = {
     open: 86.89,
     high: 87.08,
@@ -462,15 +463,22 @@ test('Dorvud REST updatedBars correction preserves earlier cuts, accepts timely 
   const afterCut = cutForPositions(afterProjection, afterPositions)
   const afterSnapshot = Result.getOrThrow(constructStreamingSnapshot(afterCut, afterQuery))
   expect(afterSnapshot.manifest.candidateExclusions).toEqual([])
-  expect(afterSnapshot.bars.find((bar) => bar.symbol === 'AAPL' && bar.eventAt === target.eventAt)).toMatchObject({
+  expect(
+    afterSnapshot.bars.find((bar) => bar.symbol === 'AAPL' && intradayInstantNanos(bar.eventAt) === targetAt),
+  ).toMatchObject({
     channel: 'updatedBars',
     close: correctedValues.close,
     volume: correctedValues.volume,
     tradeCount: correctedValues.tradeCount,
     sourceOffset: correctionOffset,
   })
-  const spyBefore = beforeSnapshot.bars.find((bar) => bar.symbol === 'SPY' && bar.eventAt === target.eventAt)
-  const spyAfter = afterSnapshot.bars.find((bar) => bar.symbol === 'SPY' && bar.eventAt === target.eventAt)
+  const spyBefore = beforeSnapshot.bars.find(
+    (bar) => bar.symbol === 'SPY' && intradayInstantNanos(bar.eventAt) === targetAt,
+  )
+  expect(spyBefore).toBeDefined()
+  const spyAfter = afterSnapshot.bars.find(
+    (bar) => bar.symbol === 'SPY' && intradayInstantNanos(bar.eventAt) === targetAt,
+  )
   expect(spyAfter?.sourceOffset).toBe(spyBefore?.sourceOffset)
 
   // Earlier point-in-time cut remains intact and reproduces identically.
@@ -560,8 +568,9 @@ test('Dorvud REST updatedBars correction preserves earlier cuts, accepts timely 
   expect(lateCompletion.manifest.candidateExclusions?.map((entry) => entry.symbol)).toEqual(['AAPL'])
 
   const nextMinuteEndMs = Date.parse(query.rangeEndAt) + 60_000
+  const nextMinuteStartMs = Date.parse(query.rangeStartAt) + 60_000
   const nextMinuteBars = [
-    ...lateRaw.bars,
+    ...lateRaw.bars.filter((bar) => Date.parse(bar.eventAt) >= nextMinuteStartMs),
     ...universe.symbols.map((symbol, index) => {
       const base = lateRaw.bars.findLast((bar) => bar.symbol === symbol) ?? target
       return {
@@ -590,12 +599,15 @@ test('Dorvud REST updatedBars correction preserves earlier cuts, accepts timely 
     { bars: nextMinuteBars, quotes: nextMinuteQuotes, trades: nextMinuteTrades },
     {
       ...query,
+      rangeStartAt: new Date(nextMinuteStartMs).toISOString(),
       rangeEndAt: new Date(nextMinuteEndMs).toISOString(),
       observedAt: new Date(nextMinuteEndMs + 5_000).toISOString(),
     },
   ).snapshot
   expect(historicalAccepted.manifest.candidateExclusions).toEqual([])
-  expect(historicalAccepted.bars.find((bar) => bar.symbol === 'AAPL' && bar.eventAt === target.eventAt)).toMatchObject({
+  expect(
+    historicalAccepted.bars.find((bar) => bar.symbol === 'AAPL' && intradayInstantNanos(bar.eventAt) === targetAt),
+  ).toMatchObject({
     channel: 'updatedBars',
     close: correctedValues.close,
     volume: correctedValues.volume,
