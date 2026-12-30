@@ -6,7 +6,7 @@ import { protectionReleaseCommitDeadlineAt } from '../execution/protection-close
 import { WriterFence } from '../execution/writer-fence'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { currentUtcInstant } from '../time'
-import { verifyJevPortfolioSources } from './jev-position-postgres'
+import { hasCloseBindingMetadata, verifyJevPortfolioSources } from './jev-position-postgres'
 import { ClosureDocumentPaths, jsonbValue } from './jsonb-paths'
 import { deriveProtectionCloseBasis, withCurrentProtectionReleaseProof } from './protection-release'
 import {
@@ -371,7 +371,10 @@ const makeStore = Effect.gen(function* () {
     read: (cycleId) => readByCycleId(sql, cycleId),
     readLatestReplan: (cycleId) => readLatestReplanByCycleId(sql, cycleId),
     containsIntent: (intentId) =>
-      sql<{ readonly contains: boolean }>`
+      hasCloseBindingMetadata(sql).pipe(
+        Effect.flatMap((useMetadata) =>
+          useMetadata
+            ? sql<{ readonly contains: boolean }>`
         SELECT EXISTS (
           SELECT 1
           FROM intents AS target
@@ -414,7 +417,27 @@ const makeStore = Effect.gen(function* () {
           WHERE to_regclass('pg_temp.autonomous_cycle_paper_close_replans') IS NOT NULL
             AND target.intent_id = ${intentId} AND intent.value = target.intent_id
         ) AS contains
-      `.pipe(
+      `
+            : sql<{ readonly contains: boolean }>`
+        SELECT EXISTS (
+          SELECT 1
+          FROM intents AS target
+          JOIN autonomous_cycle_paper_closures AS closure ON closure.cycle_id = target.cycle_id
+          CROSS JOIN LATERAL jsonb_array_elements_text(
+            ${jsonbValue('closure.document', ClosureDocumentPaths.orderedIntentIds)}
+          ) AS intent(value)
+          WHERE target.intent_id = ${intentId} AND intent.value = target.intent_id
+        ) OR EXISTS (
+          SELECT 1
+          FROM intents AS target
+          JOIN autonomous_cycle_paper_close_replans AS replan ON replan.cycle_id = target.cycle_id
+          CROSS JOIN LATERAL jsonb_array_elements_text(
+            ${jsonbValue('replan.document', ClosureDocumentPaths.orderedIntentIds)}
+          ) AS intent(value)
+          WHERE target.intent_id = ${intentId} AND intent.value = target.intent_id
+        ) AS contains
+      `,
+        ),
         Effect.flatMap((rows) => {
           const row = rows[0]
           return row === undefined
@@ -536,7 +559,10 @@ const makeStore = Effect.gen(function* () {
                 )
               }
               if (protection !== undefined) {
-                yield* sql`SELECT EXISTS(
+                const useMetadata = yield* hasCloseBindingMetadata(sql)
+                yield* (
+                  useMetadata
+                    ? sql`SELECT EXISTS(
                   SELECT 1
                   FROM protection_release_close_plans AS plan
                   LEFT JOIN execution_cycle_closure_metadata AS cm
@@ -562,7 +588,16 @@ const makeStore = Effect.gen(function* () {
                         ELSE fb.doc_matches
                       END
                     )
-                ) AS matches`.pipe(
+                ) AS matches`
+                    : sql`SELECT EXISTS(
+                  SELECT 1
+                  FROM protection_release_close_plans AS plan
+                  JOIN autonomous_cycle_paper_closures AS c ON c.cycle_id = ${closure.cycleId}
+                  WHERE plan.proof_id = ${protection.proofId}
+                    AND system_evidence_source_committed(plan.xmin)
+                    AND plan.document = c.document
+                ) AS matches`
+                ).pipe(
                   Effect.flatMap(
                     Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ matches: Schema.Literal(true) })])),
                   ),

@@ -31,6 +31,27 @@ import {
   jsonbValue,
 } from './jsonb-paths'
 
+const closeMetadataReadyClients = new WeakSet<PgClient.PgClient>()
+
+export const hasCloseBindingMetadata = (sql: PgClient.PgClient) =>
+  Effect.suspend(() => {
+    if (closeMetadataReadyClients.has(sql)) return Effect.succeed(true)
+    return sql<{ readonly ready: boolean }>`
+      SELECT (
+        to_regclass('public.execution_shadow_decision_metadata') IS NOT NULL
+        AND to_regclass('public.execution_cycle_closure_metadata') IS NOT NULL
+        AND to_regclass('public.execution_cycle_close_replan_metadata') IS NOT NULL
+        AND to_regclass('public.protection_release_close_plan_metadata') IS NOT NULL
+      ) AS ready
+    `.pipe(
+      Effect.map((rows) => {
+        const ready = rows[0]?.ready === true
+        if (ready) closeMetadataReadyClients.add(sql)
+        return ready
+      }),
+    )
+  })
+
 const requireMatch = Schema.decodeUnknownEffect(
   Schema.Tuple([Schema.Struct({ matches: Schema.Literal(true) })]),
   strictParseOptions,
@@ -80,10 +101,12 @@ const verifyJevPortfolioSourcesWithOptions = (
         message: 'Concurrent open order is missing its durable intent identity',
       })
     }
+    const useMetadata = yield* hasCloseBindingMetadata(sql)
     const verifiedExternalIntentIds = externalOpenIntentIds.filter((id): id is string => id !== undefined).sort()
     if (verifiedExternalIntentIds.length > 0) {
       yield* requireMatch(
-        yield* sql`
+        yield* useMetadata
+          ? sql`
       SELECT (
         SELECT count(*)::integer FROM intents i
         WHERE i.account_id = ${state.account.accountId}
@@ -139,6 +162,32 @@ const verifyJevPortfolioSourcesWithOptions = (
             )
           )
       ) = ${verifiedExternalIntentIds.length} AS matches
+    `
+          : sql`
+      SELECT (
+        SELECT count(*)::integer FROM intents i
+        WHERE i.account_id = ${state.account.accountId}
+          AND i.intent_id = ANY(${verifiedExternalIntentIds}::text[])
+          AND (
+            i.protection IS NOT NULL
+            OR (
+              i.order_type = 'LIMIT'
+              AND EXISTS (
+                SELECT 1 FROM (
+                  SELECT cycle_id, document FROM autonomous_cycle_paper_closures
+                  UNION ALL
+                  SELECT cycle_id, document FROM autonomous_cycle_paper_close_replans
+                ) cl
+                JOIN autonomous_cycles c ON c.cycle_id = cl.cycle_id
+                WHERE cl.cycle_id = i.cycle_id
+                  AND c.account_id = i.account_id
+                  AND c.state = 'ACTIVE'
+                  AND c.cycle_id <> ${cycleId}
+                  AND ${jsonbValue('cl.document', ClosureDocumentPaths.orderedIntentIds)} ? i.intent_id
+              )
+            )
+          )
+      ) = ${verifiedExternalIntentIds.length} AS matches
     `,
       )
     }
@@ -155,7 +204,8 @@ const verifyJevPortfolioSourcesWithOptions = (
       })
     const sortedEntryIntentIdsJson = JSON.stringify([...portfolio.entryIntentIds].sort())
     yield* requireMatch(
-      yield* sql`
+      yield* useMetadata
+        ? sql`
     WITH target_decision AS MATERIALIZED (
       SELECT
         cycle.account_id,
@@ -204,6 +254,59 @@ const verifyJevPortfolioSourcesWithOptions = (
         AND cycle.strategy_name = 'jev'
         AND cycle.account_id = ${state.account.accountId}
         AND (meta.cycle_id IS NOT NULL OR fb.matched IS TRUE)
+    )
+    SELECT EXISTS (
+      SELECT 1 FROM target_decision AS td
+      WHERE td.binding_account_id = td.account_id
+        AND td.strategy_decision_schema_version IN ('bayn.jev-entry-target.v7', 'bayn.entry-ablation-target.v1', 'bayn.repeated-momentum-target.v1', 'bayn.intraday-alpha-target.v1', 'bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
+        AND td.strategy_exit_policy = ${JSON.stringify(portfolio.exitPolicy)}::jsonb
+        AND (${portfolio.xenonOpeningEntryOnly !== true} OR
+             td.protocol_equity_policy_hash = ANY(${reconciledXenonEquityPolicyHashes}::text[]))
+        AND td.strategy_xenon_history
+            IS NOT DISTINCT FROM ${portfolio.xenonHistory === undefined ? null : JSON.stringify(portfolio.xenonHistory)}::jsonb
+        AND td.strategy_feature_flags
+            IS NOT DISTINCT FROM ${portfolio.entryFeatureFlags === undefined ? null : JSON.stringify(portfolio.entryFeatureFlags)}::jsonb
+        AND NOT EXISTS (
+          SELECT 1 FROM intents AS intent WHERE intent.cycle_id = ${cycleId} AND td.ordered_intent_ids ? intent.intent_id
+            AND (intent.account_id <> td.account_id OR intent.strategy_name <> 'jev'
+              OR intent.decision_hash IS DISTINCT FROM td.strategy_decision_hash
+              OR intent.authority_generation_hash IS DISTINCT FROM td.authority_generation_hash)
+        )
+        AND td.created_at <= ${portfolio.entryFills[0]?.occurredAt ?? r.reconciledAt}::timestamptz
+        AND ARRAY(SELECT value FROM jsonb_array_elements_text(td.ordered_intent_ids) AS item(value) ORDER BY value COLLATE "C")
+          = ARRAY(SELECT jsonb_array_elements_text(${sortedEntryIntentIdsJson}::jsonb))
+    ) AND ARRAY(
+      SELECT i.intent_id FROM intents i JOIN target_decision AS td ON true
+      WHERE i.cycle_id = ${cycleId}
+        AND td.ordered_intent_ids ? i.intent_id ORDER BY i.intent_id COLLATE "C"
+    ) = ARRAY(SELECT jsonb_array_elements_text(${sortedEntryIntentIdsJson}::jsonb)) AS matches
+  `
+        : sql`
+    WITH target_decision AS MATERIALIZED (
+      SELECT
+        cycle.account_id,
+        doc."bindings" ->> 'accountId' AS binding_account_id,
+        doc."bindings" ->> 'authorityGenerationHash' AS authority_generation_hash,
+        doc."bindings" ->> 'strategyDecisionHash' AS strategy_decision_hash,
+        doc."strategyDecision" ->> 'schemaVersion' AS strategy_decision_schema_version,
+        doc."strategyDecision" -> 'exitPolicy' AS strategy_exit_policy,
+        doc."strategyDecision" #>> '{evidence,observation,protocol,equityPolicyHash}' AS protocol_equity_policy_hash,
+        doc."strategyDecision" #> '{evidence,observation,xenonHistory}' AS strategy_xenon_history,
+        doc."strategyDecision" -> 'featureFlags' AS strategy_feature_flags,
+        (doc."createdAt")::timestamptz AS created_at,
+        doc."orderedIntentIds" AS ordered_intent_ids
+      FROM autonomous_cycle_shadow_decisions AS decision
+      JOIN autonomous_cycles AS cycle ON cycle.cycle_id = decision.cycle_id
+      CROSS JOIN LATERAL jsonb_to_record(decision.document) AS doc(
+        "bindings" jsonb,
+        "strategyDecision" jsonb,
+        "createdAt" text,
+        "orderedIntentIds" jsonb
+      )
+      WHERE decision.cycle_id = ${cycleId}
+        AND decision.decision_hash = ${portfolio.entryDecisionHash}
+        AND cycle.strategy_name = 'jev'
+        AND cycle.account_id = ${state.account.accountId}
     )
     SELECT EXISTS (
       SELECT 1 FROM target_decision AS td
@@ -470,6 +573,7 @@ export const readProtectionEvidence = (
     FROM requests
   `,
     )
+    const useMetadata = yield* hasCloseBindingMetadata(sql)
     const [request] = yield* Schema.decodeUnknownEffect(
       Schema.Array(
         Schema.Struct({
@@ -480,7 +584,8 @@ export const readProtectionEvidence = (
       ),
       strictParseOptions,
     )(
-      yield* sql`
+      yield* useMetadata
+        ? sql`
       SELECT c.exit_target AS target,
         to_char(c.requested_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "requestedAt",
         (c.exit_target IS NULL OR (c.exit_target ->> 'cycleId' = i.cycle_id
@@ -516,6 +621,27 @@ export const readProtectionEvidence = (
         AND (${managedSymbol ?? null}::text IS NULL OR i.symbol = ${managedSymbol ?? null})
         AND (${cutoff}::timestamptz IS NULL OR c.requested_at < ${cutoff}::timestamptz)
       ORDER BY c.requested_at, c.broker_order_id COLLATE "C" LIMIT 1
+    `
+        : sql`
+      SELECT c.exit_target AS target,
+        to_char(c.requested_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "requestedAt",
+        (c.exit_target IS NULL OR (c.exit_target ->> 'cycleId' = i.cycle_id
+          AND c.exit_target #>> '{evidence,portfolio,brokerState,account,accountId}' = c.account_id
+          AND EXISTS (
+            SELECT 1 FROM autonomous_cycle_shadow_decisions d
+            WHERE d.cycle_id = i.cycle_id
+              AND d.decision_hash = c.exit_target ->> 'entryDecisionHash'
+              AND ${jsonbValue('d.document', DecisionDocumentPaths.strategyExitPolicy)}
+                = c.exit_target #> '{evidence,portfolio,exitPolicy}'
+              AND (c.exit_target #> '{evidence,portfolio,entryFeatureFlags}' IS NULL
+                OR ${jsonbValue('d.document', DecisionDocumentPaths.strategyFeatureFlags)}
+                  = c.exit_target #> '{evidence,portfolio,entryFeatureFlags}')
+          ))) AS bound
+      FROM native_protection_cancel_commands c JOIN intents i USING (intent_id)
+      WHERE i.cycle_id = ${cycleId} AND NOT c.reanchor
+        AND (${managedSymbol ?? null}::text IS NULL OR i.symbol = ${managedSymbol ?? null})
+        AND (${cutoff}::timestamptz IS NULL OR c.requested_at < ${cutoff}::timestamptz)
+      ORDER BY c.requested_at, c.broker_order_id COLLATE "C" LIMIT 1
     `,
     )
     if (
@@ -534,7 +660,8 @@ export const readProtectionEvidence = (
       Schema.Tuple([JevInventoryDebitSchema]),
       strictParseOptions,
     )(
-      yield* sql`
+      yield* useMetadata
+        ? sql`
     SELECT COALESCE(sum(abs(t.quantity_delta_atoms)),0)::text AS "quantityAtoms", COALESCE(sum(abs(t.cost_basis_delta_micros)),0)::text AS "costBasisMicros"
     FROM accounting_transactions t JOIN accounting_receipts receipt ON receipt.broker_event_id = t.broker_event_id AND receipt.intent_id = t.intent_id JOIN intents i ON i.intent_id = t.intent_id
     JOIN broker_events fill_event ON fill_event.event_id = t.broker_event_id
@@ -587,6 +714,26 @@ export const readProtectionEvidence = (
           WHERE close_plan.entry_decision_hash = ${entryDecisionHash}
             AND close_plan.ordered_intent_ids ? i.intent_id
         )))
+  `
+        : sql`
+    SELECT COALESCE(sum(abs(t.quantity_delta_atoms)),0)::text AS "quantityAtoms", COALESCE(sum(abs(t.cost_basis_delta_micros)),0)::text AS "costBasisMicros"
+    FROM accounting_transactions t JOIN accounting_receipts receipt ON receipt.broker_event_id = t.broker_event_id AND receipt.intent_id = t.intent_id JOIN intents i ON i.intent_id = t.intent_id
+    JOIN broker_events fill_event ON fill_event.event_id = t.broker_event_id
+    WHERE i.cycle_id = ${cycleId}
+      AND (${cutoff}::timestamptz IS NULL OR (t.occurred_at <= ${cutoff}::timestamptz
+        AND receipt.recorded_at <= ${cutoff}::timestamptz AND fill_event.observed_at <= ${cutoff}::timestamptz))
+      AND ((i.protection IS NOT NULL AND
+        t.side = CASE WHEN ${jsonbText('i.protection', ProtectionJsonbPaths.tag)} IN ('EquityShortBracket','EquityShortOco','EquityShortStopLimit') THEN 'BUY' ELSE 'SELL' END)
+        OR (${managedSymbol ?? null}::text IS NOT NULL AND i.protection IS NULL AND EXISTS (
+          SELECT 1 FROM (
+            SELECT cycle_id, document FROM autonomous_cycle_paper_closures
+            UNION ALL
+            SELECT cycle_id, document FROM autonomous_cycle_paper_close_replans
+          ) close_plan
+          WHERE close_plan.cycle_id = i.cycle_id
+            AND ${jsonbText('close_plan.document', ClosureDocumentPaths.entryDecisionHash)} = ${entryDecisionHash}
+            AND ${jsonbValue('close_plan.document', ClosureDocumentPaths.orderedIntentIds)} ? i.intent_id
+        )))
   `,
     )
     return {
@@ -613,6 +760,7 @@ export const makeJevPositionStore = Effect.gen(function* () {
     read: ({ cycleId, entryDecisionHash, brokerState, managedSymbol }) =>
       Effect.gen(function* () {
         // Extract all needed fields from the potentially multi-MB TOASTed decision document in one pass.
+        const useMetadata = yield* hasCloseBindingMetadata(sql)
         const [entry] = yield* Schema.decodeUnknownEffect(
           Schema.Tuple([
             Schema.Struct({
@@ -626,7 +774,8 @@ export const makeJevPositionStore = Effect.gen(function* () {
           ]),
           strictParseOptions,
         )(
-          yield* sql`
+          yield* useMetadata
+            ? sql`
           SELECT
             CASE WHEN meta.cycle_id IS NOT NULL THEN meta.ordered_intent_ids ELSE fb.ordered_intent_ids END AS "orderedIntentIds",
             CASE WHEN meta.cycle_id IS NOT NULL THEN meta.strategy_exit_policy ELSE fb.strategy_exit_policy END AS "exitPolicy",
@@ -661,6 +810,21 @@ export const makeJevPositionStore = Effect.gen(function* () {
           ) AS fb ON meta.cycle_id IS NULL
           WHERE cycle.cycle_id = ${cycleId}
             AND (meta.cycle_id IS NOT NULL OR fb.matched IS TRUE)
+        `
+            : sql`
+          SELECT
+            doc."orderedIntentIds" AS "orderedIntentIds",
+            doc."strategyDecision" -> 'exitPolicy' AS "exitPolicy",
+            doc."strategyDecision" #> '{evidence,observation,xenonHistory}' AS "xenonHistory",
+            doc."strategyDecision" -> 'featureFlags' AS "entryFeatureFlags",
+            doc."strategyDecision" #>> '{evidence,observation,protocol,schemaVersion}' AS "protocolVersion",
+            doc."strategyDecision" #>> '{evidence,observation,protocol,equityPolicyHash}' AS "equityPolicyHash"
+          FROM autonomous_cycle_shadow_decisions AS decision
+          CROSS JOIN LATERAL jsonb_to_record(decision.document) AS doc(
+            "orderedIntentIds" jsonb,
+            "strategyDecision" jsonb
+          )
+          WHERE decision.cycle_id = ${cycleId} AND decision.decision_hash = ${entryDecisionHash}
         `,
         )
         const intents = yield* Schema.decodeUnknownEffect(

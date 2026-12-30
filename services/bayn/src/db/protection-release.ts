@@ -30,6 +30,7 @@ import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { createBoundedLruMap } from '../lru'
 import { JevExitTargetSchema, type JevExitTarget } from '../jev/exit'
 import { compareIntradayInstants } from '../market-data/intraday/time'
+import { hasCloseBindingMetadata } from './jev-position-postgres'
 import { currentAccountPostingBasis, readReconciliationRiskContext } from './reconciliation'
 import { ClosureDocumentPaths, jsonbInteger, jsonbText, jsonbValue } from './jsonb-paths'
 import { currentUtcInstant, parseUtcMillis } from '../time'
@@ -1114,7 +1115,10 @@ export const readProtectionSubmit = (
 ) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
-    const [row] = yield* sql`
+    const useMetadata = yield* hasCloseBindingMetadata(sql)
+    const [row] = yield* (
+      useMetadata
+        ? sql`
       SELECT i.account_id AS "accountId", i.cycle_id AS "cycleId",
         i.authority_generation_hash AS "authorityGenerationHash",
         i.symbol, i.side, i.order_type AS "orderType", i.quantity_atoms::text AS "quantityAtoms",
@@ -1152,7 +1156,31 @@ export const readProtectionSubmit = (
           WHERE m.intent_id = i.intent_id AND m.event_type = 'SUBMIT_STARTED'
             AND a.decision_id = (CASE WHEN cm.cycle_id IS NOT NULL THEN cm.close_decision_hash ELSE fb.content_hash END)
         ))
-    `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(ProtectionSubmitRows, strictParseOptions)))
+    `
+        : sql`
+      SELECT i.account_id AS "accountId", i.cycle_id AS "cycleId",
+        i.authority_generation_hash AS "authorityGenerationHash",
+        i.symbol, i.side, i.order_type AS "orderType", i.quantity_atoms::text AS "quantityAtoms",
+        ${jsonbValue('c.document', ClosureDocumentPaths.protectionClose)} AS "protectionClose",
+        ${jsonbInteger('c.document', ClosureDocumentPaths.maximumInputAgeMs)} AS "maximumAgeMs",
+        ${jsonbText('c.document', ClosureDocumentPaths.expiresAt)} AS "expiresAt",
+        to_char(execution_account_commit_now(i.account_id) AT TIME ZONE 'UTC',
+          'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "databaseAt"
+      FROM intents i
+      JOIN autonomous_cycle_paper_closures c USING (cycle_id)
+      WHERE i.intent_id = ${intentId} AND i.protection IS NULL AND i.order_type = 'LIMIT'
+        AND i.state = ${phase === 'admission' ? IntentState.Approved : IntentState.IoStarted}
+        AND ${jsonbValue('c.document', ClosureDocumentPaths.orderedIntentIds)} = jsonb_build_array(i.intent_id)
+        AND ${jsonbText('c.document', ClosureDocumentPaths.strategyDecisionHash)} = i.decision_hash
+        AND ${jsonbText('c.document', ClosureDocumentPaths.firstDeltaRiskDecisionId)} = i.risk_decision_id
+        AND ${jsonbText('c.document', ClosureDocumentPaths.protectionCloseProofId)} = ${proofId}
+        AND (${phase === 'admission'} OR EXISTS (
+          SELECT 1 FROM mutation_events m JOIN execution_decision_admissions a USING (event_id)
+          WHERE m.intent_id = i.intent_id AND m.event_type = 'SUBMIT_STARTED'
+            AND a.decision_id = ${jsonbText('c.document', ClosureDocumentPaths.contentHash)}
+        ))
+    `
+    ).pipe(Effect.flatMap(Schema.decodeUnknownEffect(ProtectionSubmitRows, strictParseOptions)))
     if (
       row === undefined ||
       !protectionCloseReducesPosition(row.protectionClose, row) ||
