@@ -230,6 +230,10 @@ export interface ProtectionReleaseProbeResult {
   readonly nextPollNotBeforeMs?: number
 }
 
+export interface PendingProtectionReleaseProbeResult extends ProtectionReleaseProbeResult {
+  readonly cycleId?: string
+}
+
 export interface BrokerObservationRuntime {
   readonly verifyNotification: (
     candidate: unknown,
@@ -265,6 +269,10 @@ export interface BrokerObservationRuntime {
     cycleId: string,
     claimId: string,
   ) => Promise<ProtectionReleaseProbeResult | undefined>
+  readonly probePendingProtection?: (
+    signal: AbortSignal,
+    claimId: string,
+  ) => Promise<PendingProtectionReleaseProbeResult | undefined>
   readonly poll: (
     signal: AbortSignal,
     reservation: {
@@ -331,6 +339,44 @@ export const makeBaynBrokerObservations = (
       idempotencyKey: `broker-observations:${method}:${state.sourceRevision}:${state.epoch}:${state.sequence}`,
     })
   }
+  const settleProtectionProbe = (
+    ctx: restate.ObjectContext,
+    currentState: State,
+    probe: ProtectionReleaseProbeResult | null,
+    threw: boolean,
+  ): {
+    readonly state: State
+    readonly probe: ProtectionReleaseProbeResult | null
+    readonly threw: boolean
+  } => {
+    let state = currentState
+    const nextPollNotBeforeMs = probe?.nextPollNotBeforeMs
+    if (
+      nextPollNotBeforeMs !== undefined &&
+      Number.isSafeInteger(nextPollNotBeforeMs) &&
+      nextPollNotBeforeMs > state.nextCaptureNotBeforeMs
+    ) {
+      state = { ...state, nextCaptureNotBeforeMs: nextPollNotBeforeMs }
+      ctx.set(key, state)
+    }
+    const proof = probe?.proof
+    if (proof !== undefined)
+      ctx.genericSend({
+        service: executionServiceName('controller', config.servicePrefix),
+        method: 'wake',
+        key: ctx.key,
+        parameter: {
+          schemaVersion: 'bayn.execution-wakeup.v1',
+          _tag: 'ProtectionRelease',
+          sourceRevision: state.sourceRevision,
+          eventId: proof.proofId,
+          ...proof,
+        } satisfies ExecutionWakeup,
+        inputSerde: brokerObservationJsonSerde,
+        idempotencyKey: `broker-protection-proof:${proof.proofId}`,
+      })
+    return { state, probe, threw }
+  }
   const runProtectionProbe = async (
     ctx: restate.ObjectContext,
     currentState: State,
@@ -362,33 +408,37 @@ export const makeBaynBrokerObservations = (
         errorMessage,
       })
     }
-    let state = currentState
-    const nextPollNotBeforeMs = probe?.nextPollNotBeforeMs
-    if (
-      nextPollNotBeforeMs !== undefined &&
-      Number.isSafeInteger(nextPollNotBeforeMs) &&
-      nextPollNotBeforeMs > state.nextCaptureNotBeforeMs
-    ) {
-      state = { ...state, nextCaptureNotBeforeMs: nextPollNotBeforeMs }
-      ctx.set(key, state)
-    }
-    const proof = probe?.proof
-    if (proof !== undefined)
-      ctx.genericSend({
-        service: executionServiceName('controller', config.servicePrefix),
-        method: 'wake',
-        key: ctx.key,
-        parameter: {
-          schemaVersion: 'bayn.execution-wakeup.v1',
-          _tag: 'ProtectionRelease',
-          sourceRevision: state.sourceRevision,
-          eventId: proof.proofId,
-          ...proof,
-        } satisfies ExecutionWakeup,
-        inputSerde: brokerObservationJsonSerde,
-        idempotencyKey: `broker-protection-proof:${proof.proofId}`,
+    return settleProtectionProbe(ctx, currentState, probe, threw)
+  }
+  const runPendingProtectionProbe = async (
+    ctx: restate.ObjectContext,
+    currentState: State,
+    claimId: string,
+    probePending: NonNullable<BrokerObservationRuntime['probePendingProtection']>,
+  ): Promise<{
+    readonly state: State
+    readonly probe: PendingProtectionReleaseProbeResult | null
+    readonly threw: boolean
+  }> => {
+    const request = ctx.request()
+    let probe: PendingProtectionReleaseProbeResult | null = null
+    let threw = false
+    try {
+      probe = await ctx.run(
+        'read and record pending protective release',
+        async () => (await probePending(request.attemptCompletedSignal, claimId)) ?? null,
+        { maxRetryAttempts: 2, initialRetryInterval: 75 },
+      )
+    } catch (cause: unknown) {
+      threw = true
+      if (cause instanceof restate.TerminalError && cause.code >= 400 && cause.code < 500) throw cause
+      const errorMessage = cause instanceof Error ? cause.message : String(cause)
+      ctx.console.warn('Pending protective release read failed before the next complete broker capture', {
+        captureId: claimId,
+        errorMessage,
       })
-    return { state, probe, threw }
+    }
+    return settleProtectionProbe(ctx, currentState, probe, threw)
   }
   const sample = async (
     ctx: restate.ObjectContext,
@@ -824,13 +874,33 @@ export const makeBaynBrokerObservations = (
           const ownerAfter = getNextSnapshot(brokerObservationOwnerMachine, reconstituteOwnerSnapshot(current), {
             type: 'FRESHNESS_DUE',
           })
-          const state: State = {
+          let state: State = {
             ...current,
             sequence: current.sequence + 1,
             captureScheduled: !ownerAfter.matches('Idle'),
           }
           ctx.set(key, state)
           ctx.clear(activityEvidenceKey)
+          if ('rejectedSnapshotHash' in request && runtime.probePendingProtection !== undefined) {
+            const probed = await runPendingProtectionProbe(
+              ctx,
+              state,
+              `${ctx.request().id}:freshness`,
+              runtime.probePendingProtection,
+            )
+            state = probed.state
+            if (
+              !probed.threw &&
+              probed.probe !== null &&
+              probed.probe.proof === undefined &&
+              probed.probe.nextPollNotBeforeMs === undefined &&
+              probed.probe.cycleId !== undefined
+            ) {
+              ctx.set(pendingProtectionKey, { cycleId: probed.probe.cycleId, remainingReconcileAttempts: 2 })
+            } else if (probed.threw || probed.probe !== null) {
+              ctx.clear(pendingProtectionKey)
+            }
+          }
           await schedule(ctx, 'capture', state, Math.max(await ctx.date.now(), state.nextCaptureNotBeforeMs))
         },
       ),

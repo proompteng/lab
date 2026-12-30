@@ -444,7 +444,11 @@ export const makeCaptureLeaseStore = (
       }),
     )
 
-  const failed = (ticket: BrokerObservationTicket, nextPollNotBeforeMs: number) =>
+  const failed = (
+    ticket: BrokerObservationTicket,
+    nextPollNotBeforeMs: number,
+    protectionAllowance?: ProtectionReadAllowance,
+  ) =>
     runBrokerObservationStore(
       sql`
     WITH failed AS (
@@ -452,6 +456,12 @@ export const makeCaptureLeaseStore = (
       available = CASE WHEN generation = ${ticket.generation} THEN false ELSE available END,
       poll_started_at = CASE WHEN generation = ${ticket.generation} THEN ${ticket.startedAt}::timestamptz ELSE poll_started_at END,
       completed_at = CASE WHEN generation = ${ticket.generation} THEN NULL ELSE completed_at END,
+      protection_read_expires_at = CASE WHEN protection_read_claim_id IS NULL
+        THEN to_timestamp(${protectionAllowance?.expiresAtMs ?? null}::double precision / 1000.0)
+        ELSE protection_read_expires_at END,
+      protection_read_cost_ms = CASE WHEN protection_read_claim_id IS NULL
+        THEN ${protectionAllowance?.requestCostMs ?? null}::integer
+        ELSE protection_read_cost_ms END,
       next_poll_not_before = to_timestamp(${nextPollNotBeforeMs}::double precision / 1000.0)
     WHERE account_id = ${accountId} AND source_revision = ${sourceRevision} AND quota_generation = ${ticket.generation}
     RETURNING account_id
