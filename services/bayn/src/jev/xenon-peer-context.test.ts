@@ -57,6 +57,22 @@ type TestBar = {
   readonly marketSession?: string
 }
 
+const iexSource = {
+  universeId: 'peer-fixture',
+  universeSymbolHash: 'a'.repeat(64),
+  feed: 'iex',
+  delayClass: 'real_time_exchange_only',
+} as const
+
+const toPeerBars = (bars: readonly TestBar[]) =>
+  bars.map((b) => ({
+    ...iexSource,
+    provider: 'alpaca',
+    ...b,
+    ingestedAt: b.ingestedAt ?? new Date(Date.parse(b.eventAt) + 60_000).toISOString(),
+    marketSession: b.marketSession ?? 'regular',
+  }))
+
 const seriesFromLogSteps = (
   symbol: string,
   steps: readonly number[],
@@ -170,11 +186,8 @@ const derive = (
     endMinute: overrides?.endMinute ?? END_MIN,
     eligibleSymbols: overrides?.eligibleSymbols ?? ELIGIBLE_UNIVERSE,
     ...(overrides?.excludedSymbols === undefined ? {} : { excludedSymbols: overrides.excludedSymbols }),
-    bars: bars.map((b) => ({
-      ...b,
-      ingestedAt: b.ingestedAt ?? new Date(Date.parse(b.eventAt) + 60_000).toISOString(),
-      marketSession: b.marketSession ?? 'regular',
-    })),
+    source: iexSource,
+    bars: toPeerBars(bars),
   })
 
 describe('xenon-peer-context derivation', () => {
@@ -329,6 +342,11 @@ describe('xenon-peer-context derivation', () => {
     expect(derive(fullBars.map((b) => (b.symbol === 'SPY' ? { ...b, marketSession: 'pre' } : b)))).toEqual(absent)
     expect(derive(fullBars.map((b) => (b.symbol === 'NVDA' ? { ...b, ingestedAt: later } : b)))).toEqual(
       UNAVAILABLE_PEER_CONTEXT,
+    )
+
+    expect(derive(fullBars, { excludedSymbols: new Set(['NVDA']) })).toEqual(UNAVAILABLE_PEER_CONTEXT)
+    expect(derive(fullBars.filter((bar) => !(bar.symbol === 'SPY' && bar.eventAt === at(END_MIN - 5)))).coverage).toBe(
+      'SPARSE',
     )
 
     // Missing SPY -> SPARSE coverage, broad/group still computed
@@ -565,12 +583,6 @@ describe('xenon-peer-context causal index parity and cache safety', () => {
       ...seriesFromLogSteps('IWM', buildTrendSteps(8, { oscAmpBps: 6, oscPeriod: 'pair', tailStepBps: 1 })),
       ...seriesFromLogSteps('MSFT', buildTrendSteps(12, { oscAmpBps: 6, oscPeriod: 'pair', tailStepBps: 2 })),
     ]
-    const toPeerBars = (bars: readonly TestBar[]) =>
-      bars.map((b) => ({
-        ...b,
-        ingestedAt: b.ingestedAt ?? new Date(Date.parse(b.eventAt) + 60_000).toISOString(),
-        marketSession: b.marketSession ?? 'regular',
-      }))
     const cutoff = new Date(OBSERVED_AT_MS).toISOString()
     const later = cutoff.replace('Z', '000001Z')
 
@@ -641,6 +653,7 @@ describe('xenon-peer-context causal index parity and cache safety', () => {
         endMinute: END_MIN,
         eligibleSymbols: scenario.eligibleSymbols ?? ELIGIBLE_UNIVERSE,
         ...(scenario.excludedSymbols === undefined ? {} : { excludedSymbols: scenario.excludedSymbols }),
+        source: iexSource,
         bars: toPeerBars(scenario.bars),
       }
       const index = buildPeerContextIndex(common)
@@ -662,6 +675,7 @@ describe('xenon-peer-context causal index parity and cache safety', () => {
       startMinute: START_MIN,
       endMinute: END_MIN,
       eligibleSymbols: ELIGIBLE_UNIVERSE,
+      source: iexSource,
       bars: toPeerBars(outsideDup.bars),
     })
     expect(peerContextFromIndex(outsideIdx, 'NVDA', 'LONG').coverage).toBe('FULL')
