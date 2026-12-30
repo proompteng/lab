@@ -6,6 +6,7 @@ import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { Data, Effect, FileSystem, Layer, Logger, Result, Schedule, Schema, Stdio, Stream } from 'effect'
 import { SnapshotManifestFields } from './market-data/streaming/manifest-schema'
 import { diagnoseStreamingInputs } from './market-data/streaming/inputs'
+import { readStreamingHftOfiBuckets } from './market-data/streaming/snapshot'
 import { SymbolSchema, strictParseOptions } from './schemas'
 import { verifyIntradaySnapshotQuery } from './market-data/intraday/verification'
 import type { IntradaySnapshotQuery } from './market-data/intraday/model'
@@ -24,6 +25,10 @@ class StreamingDiagnosticsFailure extends Data.TaggedError('StreamingDiagnostics
 }> {}
 
 export const summarizeStreamingSymbol = (projection: StreamingProjection, symbol: string, observedAtMs: number) => {
+  const flow = readStreamingHftOfiBuckets(projection, symbol, new Date(observedAtMs).toISOString(), {
+    observedAtMs,
+    bucketDurationMs: 5_000,
+  })
   const allBars = (projection.bars.get(symbol) ?? []).filter((entry) => entry.availableAtMs <= observedAtMs)
   const features = (projection.features.get(symbol) ?? []).filter((entry) => entry.availableAtMs <= observedAtMs)
   const technicalFeatures = (projection.technicalFeatures.get(symbol) ?? []).filter(
@@ -108,6 +113,10 @@ export const summarizeStreamingSymbol = (projection: StreamingProjection, symbol
     latestTradeAt:
       projection.tradeHistory.get(symbol)?.findLast((entry) => entry.availableAtMs <= observedAtMs)?.value.eventAt ??
       null,
+    completed5sOrderFlow: {
+      quoteBucketStarts: flow.quoteBuckets.map((bucket) => bucket.bucketStartAt),
+      tradeBucketStarts: flow.tradeBuckets.map((bucket) => bucket.bucketStartAt),
+    },
     matchedFeatures: matches.map(({ value, availableAtMs }) => ({
       featureId: value.featureId,
       windowEndMs: value.material.windowEndMs,
