@@ -51,13 +51,13 @@ Keep the token out of Git, terminal output and chat. The initial install stays s
 until activation. An attempted online start without the file exits with a clear error;
 there is no automatic fallback to offline authentication.
 
-The generated game password is the `cluster_password` value in the adjacent `cluster.ini`.
-Retrieve it privately in the file manager. Start the server, then connect using DST's
-console — prefer the direct LAN MetalLB address (`100.100.244.185`) when at home for
-`<1 ms` UDP, or the `pelican-games` tailnet IPv4 when remote:
+No game password is set (access is restricted to the private LAN and tailnet). Start the
+server, then connect using DST's console — prefer the direct LAN MetalLB address
+(`100.100.244.185`) when at home for `<1 ms` UDP, or the `pelican-games` tailnet IPv4
+when remote:
 
 ```lua
-c_connect("100.100.244.185", 10999, "<cluster_password>")
+c_connect("100.100.244.185", 10999)
 ```
 
 Changing world generation after a world exists does not regenerate its saves. Preserve
