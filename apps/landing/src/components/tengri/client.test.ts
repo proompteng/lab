@@ -312,6 +312,17 @@ test('clears retired power actions without losing a pending creation or deletion
   expect(JSON.parse(storage.getItem(key)!)).toEqual(pending.slice(0, 2))
 })
 
+test('retires an automatic start blocked by a deletion in another browser without deleting anything', async () => {
+  const requests = captureLifecycleRequests(() =>
+    Response.json({ error: 'Deletion pending', code: 'workspace_deletion_pending' }, { status: 409 }),
+  )
+  const start = { action: 'start-agent' as const, agentId: 'agent-test', workspaceUid: crypto.randomUUID() }
+  const outcome = await runTengriAction(start, fixtureOptions).catch((error: unknown) => error)
+  expect(outcome).toBeInstanceOf(PendingWorkspaceDeletion)
+  expect(requests.map((request) => request.action)).toEqual(['start-agent'])
+  expect(storage.getItem('tengri.pending-lifecycle.v2/fixture-human')).toBe('[]')
+})
+
 test('keeps a stopped workspace closed during an uncertain deletion and retires its pending start', async () => {
   const requests = captureLifecycleRequests((_request, recorded) =>
     recorded.length < 3 ? Response.json({ error: 'Unavailable' }, { status: 503 }) : lifecycleResult(),

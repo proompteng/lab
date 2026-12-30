@@ -170,6 +170,14 @@ async function postTengriAction<Result>(
     await pending.complete('committed')
     return payload.result
   } catch (error) {
+    if (
+      action.action === 'start-agent' &&
+      error instanceof TengriRequestError &&
+      error.code === 'workspace_deletion_pending'
+    ) {
+      await pending.complete('superseded')
+      throw new PendingWorkspaceDeletion()
+    }
     if (error instanceof TengriRequestError && error.code === 'lifecycle_superseded') {
       await pending.complete('superseded')
       if (
@@ -332,6 +340,7 @@ function requestFailure(payload: unknown, status: number, traceId?: string | nul
     ((status === 404 && record.code === 'conversation_not_found') ||
       (status === 409 && record.code === 'file_conflict') ||
       (status === 409 && record.code === 'lifecycle_superseded') ||
+      (status === 409 && record.code === 'workspace_deletion_pending') ||
       (status === 409 && record.code === 'control_not_dispatched') ||
       (status === 412 && record.code === 'runtime_upgrade_required') ||
       (status === 502 && record.code === 'model_catalog_invalid') ||

@@ -231,7 +231,27 @@ export async function startAgent(
   operationId: string,
   signal?: AbortSignal,
 ) {
-  return setRuntime(identity, id, workspaceUid, { operationId, action: 'start', agentId: id, workspaceUid }, signal)
+  try {
+    return await setRuntime(
+      identity,
+      id,
+      workspaceUid,
+      { operationId, action: 'start', agentId: id, workspaceUid },
+      signal,
+    )
+  } catch (error) {
+    if (
+      error instanceof OfzError &&
+      error.status === 422 &&
+      error.cause instanceof Error &&
+      'metadata' in error.cause &&
+      error.cause.metadata instanceof grpc.Metadata &&
+      error.cause.metadata.get('x-ofz-workspace-state')[0] === 'deleting'
+    ) {
+      throw new TengriUnavailableError('Deletion pending', 409, 'workspace_deletion_pending')
+    }
+    throw error
+  }
 }
 
 async function setRuntime(

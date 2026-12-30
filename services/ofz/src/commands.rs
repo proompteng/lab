@@ -770,7 +770,12 @@ pub(crate) async fn prepare(
                 .await
                 .map_err(sql_error)?;
             if c.running && row.get::<_, bool>(3) {
-                return Err(Status::failed_precondition("workspace deletion pending"));
+                let mut pending = Status::failed_precondition("workspace deletion pending");
+                pending.metadata_mut().insert(
+                    "x-ofz-workspace-state",
+                    tonic::metadata::MetadataValue::from_static("deleting"),
+                );
+                return Err(pending);
             }
             if c.running && row.get::<_, String>(1) != "active" {
                 return Err(Status::failed_precondition("workspace quarantined"));

@@ -68,6 +68,7 @@ let ofzDatabaseClockOffsetMs = 0
 const lifecycleReceipts = new Map<string, Record<string, unknown>>()
 const lifecycleHashes = new Map<string, Buffer>()
 let lifecycleVersion = 10
+let startRejection: grpc.ServiceError | undefined
 let createdReservation = ''
 let reservationFailure: { code: number; operationIds: string[] } | undefined
 
@@ -226,6 +227,10 @@ beforeAll(async () => {
       const runtime = call.request.setWorkspaceRuntime as
         | { running: boolean; runtimeEpoch: string; workspaceUid: string; forRemoval: boolean }
         | undefined
+      if (runtime?.running && startRejection) {
+        callback(startRejection, null)
+        return
+      }
       if (runtime && delayedRuntimeReads) {
         for (let index = 0; index < delayedRuntimeReads; index += 1) staleAgents.push(runtimeAgent('agent-test'))
         delayedRuntimeReads = 0
@@ -1212,6 +1217,24 @@ describe('Tengri gRPC BFF transport', () => {
       expect((await createAgent(identity, 'New creation', randomUUID())).displayName).toBe('New creation')
     },
   )
+
+  test('only offers deletion recovery for a start blocked by a confirmed deletion', async () => {
+    runtimePhase = 'AGENT_PHASE_STOPPED'
+    const before = lifecycleReceipts.size
+    try {
+      startRejection = serviceError(grpc.status.FAILED_PRECONDITION, 'workspace deletion pending')
+      await expectFailure(client.startAgent(identity, agentId, workspaceUid, randomUUID()), { status: 422 })
+      startRejection.metadata.set('x-ofz-workspace-state', 'deleting')
+      await expectFailure(client.startAgent(identity, agentId, workspaceUid, randomUUID()), {
+        status: 409,
+        code: 'workspace_deletion_pending',
+      })
+      expect(lifecycleReceipts.size).toBe(before)
+    } finally {
+      startRejection = undefined
+      runtimePhase = 'AGENT_PHASE_READY'
+    }
+  })
 
   test('keeps individual policy and controller requests bounded during lifecycle polling', async () => {
     runtimePhase = 'AGENT_PHASE_STOPPED'

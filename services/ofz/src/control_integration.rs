@@ -1287,7 +1287,10 @@ async fn verify_removal_blocks_other_browsers(
         .await
         .unwrap_err();
     assert_eq!(denied.code(), Code::FailedPrecondition);
-    assert_eq!(denied.message(), "workspace deletion pending");
+    assert_eq!(
+        denied.metadata().get("x-ofz-workspace-state").unwrap(),
+        "deleting"
+    );
     assert!(!runtime_state(service, database, owner, uid).await.running);
 }
 

@@ -10,6 +10,7 @@ export type TengriErrorCode =
   | 'file_conflict'
   | 'capacity_full'
   | 'lifecycle_superseded'
+  | 'workspace_deletion_pending'
   | 'model_catalog_invalid'
   | 'runtime_upgrade_required'
   | 'connection_access_denied'

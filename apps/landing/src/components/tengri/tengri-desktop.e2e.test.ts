@@ -2510,6 +2510,28 @@ test('a second tab cannot reopen a stopped workspace during deletion and retries
   }
 })
 
+test('another browser can confirm a pending deletion without the original browser’s storage', async ({ page }) => {
+  const mock = await mockTengri(page, { agent: { ...readyAgent, phase: 'stopped' } })
+  let starts = 0
+  await routeTengriAction(page, 'start-agent', (_request, route) => {
+    starts += 1
+    return replyWithError(route, 409, 'Deletion pending', 'workspace_deletion_pending')
+  })
+  await page.goto('/')
+  const pending = page.getByRole('dialog', { name: 'Deletion pending' })
+  await expect(pending).toBeVisible()
+  await expect(exactButton(pending, 'Try again')).toHaveCount(0)
+  const confirm = page.getByRole('alertdialog', { name: /Delete “Tengri”/ })
+  await exactButton(pending, 'Retry deletion').click()
+  await exactButton(confirm, 'Cancel').click()
+  expect(mock.calls('delete-agent')).toHaveLength(0)
+  await exactButton(pending, 'Retry deletion').click()
+  await exactButton(confirm, 'Delete Agent').click()
+  await expect(page.getByRole('dialog', { name: 'Create your agent' })).toBeVisible()
+  expect(mock.calls('delete-agent')).toHaveLength(1)
+  expect(starts).toBe(1)
+})
+
 test('keeps a committed delete transition gated when snapshot refresh fails', async ({ page }) => {
   await visitDesktop(page, { failSnapshotAfterAction: 'delete-agent' })
 
