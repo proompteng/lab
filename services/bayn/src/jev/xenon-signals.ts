@@ -25,6 +25,7 @@ import {
   XENON_BASE_RISK_MULTIPLIER,
   xenonFlattenMinute,
   xenonP2ExitMinute,
+  XENON_TRIPLE_RISK_MULTIPLIER,
   type XenonRiskMultiplier,
 } from '../strategy/xenon-intraday-core/policy'
 import { usesRollingXenon } from './protocol-features'
@@ -52,8 +53,10 @@ import {
   type SessionReentryFeeModel,
   type SessionReentrySourceOptions,
 } from './session-reentry-policy'
-import { v52CandidateSymbols } from './v47-equity-policy'
+import { portfolioRiskPolicyForProtocol, v52CandidateSymbols } from './v47-equity-policy'
+import { preferIndependentXenonLegs } from './xenon-concentration'
 import { XenonHistorySchema, type XenonHistory } from './xenon-history'
+import type { PeerContextIndex } from './xenon-peer-context'
 
 const symbols = v52CandidateSymbols.map((symbol) => {
   const [baseHalfSpreadBps, tobUsd] = defaultXenonFrozenRankingInputs[symbol]
@@ -132,6 +135,7 @@ export interface XenonSignalOptions extends SessionReentrySourceOptions {
     order: XenonPlannedEnterOrder,
     pinnedOrders?: readonly XenonPlannedEnterOrder[],
   ) => Result.Result<boolean, JevContractError>
+  readonly peerIndexFor?: (signalLookbackStartMinute: number) => PeerContextIndex | null
 }
 
 export interface XenonCandidateFeatureContext {
@@ -754,7 +758,19 @@ export const evaluateXenonPlanWithFullBasket = (
       ),
     )
   }
+  const peers =
+    observedRankingEnabled && originatingMinute !== 1 ? options?.peerIndexFor?.(signalLookbackStartMinute) : null
   const executionEligibility = {
+    ...(peers == null || protocol === undefined
+      ? {}
+      : {
+          preferIndependent: preferIndependentXenonLegs(
+            peers,
+            originatingMinute,
+            phaseTwo,
+            portfolioRiskPolicyForProtocol(protocol, riskMultiplier === XENON_TRIPLE_RISK_MULTIPLIER),
+          ),
+        }),
     ...(eligibleCandidate === undefined ? {} : { eligibleCandidate }),
     ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
   }

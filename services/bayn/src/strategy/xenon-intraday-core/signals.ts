@@ -4,6 +4,7 @@ import {
   OBSERVED_P2_RANKING_CONFIG,
   observedSideLiquidity,
   selectObservedP2Candidates,
+  type XenonExposurePreference,
   type XenonObservedBarWindowStats,
   type XenonObservedP2Input,
   type XenonObservedP2Selection,
@@ -164,6 +165,7 @@ export interface XenonBarInput {
     order: XenonPlannedEnterOrder,
     pinnedOrders?: readonly XenonPlannedEnterOrder[],
   ) => boolean
+  readonly preferIndependent?: XenonExposurePreference
   readonly pinnedSymbols?: ReadonlySet<string>
   readonly totalMinutes: number
   readonly positions: readonly XenonOpenPosition[]
@@ -1515,15 +1517,20 @@ export class XenonIntradayCorePlanner {
             obsQuotes === undefined || input.eligibleCandidate === undefined
               ? input.eligibleCandidate
               : (sym: string) => input.eligibleCandidate!(sym, dAm > 0 ? 'LONG' : 'SHORT')
+          const ranked = this.rankEtfs(cm29, vm, valM, dv, obsQuotes, dAm, input.pinnedSymbols).filter(
+            (e) => !activeBySym.has(e.sym),
+          )
+          const prefer = input.pinnedSymbols === undefined ? input.preferIndependent : undefined
           const etfs = selectRankedLegs(
-            this.rankEtfs(cm29, vm, valM, dv, obsQuotes, dAm, input.pinnedSymbols).filter(
-              (e) => !activeBySym.has(e.sym),
-            ),
-            1,
+            ranked,
+            prefer === undefined ? 1 : ranked.length,
             sideEligible,
             input.pinnedSymbols,
           )
-          const topEtf = etfs[0]
+          const topEtf =
+            prefer !== undefined && etfs[0] !== undefined
+              ? prefer([{ leader: etfs[0], alternatives: etfs.slice(1) }], dAm > 0 ? 'LONG' : 'SHORT', positions)[0]
+              : etfs[0]
           if (topEtf !== undefined) {
             const qNot = Math.min(this.sizing.etfCapUsd, remG, remN)
             const o = this.makeEnterOrder(
@@ -1581,6 +1588,7 @@ export class XenonIntradayCorePlanner {
           atr,
           dvol: dv,
           observed: { quotes: obsQuotes, windowStats: obsStats },
+          ...(input.preferIndependent === undefined ? {} : { preferIndependent: input.preferIndependent }),
           ...(input.eligibleCandidate === undefined ? {} : { eligibleCandidate: input.eligibleCandidate }),
           ...(input.pinnedSymbols === undefined ? {} : { pinnedSymbols: input.pinnedSymbols }),
         })
