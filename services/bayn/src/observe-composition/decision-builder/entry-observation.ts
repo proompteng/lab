@@ -14,7 +14,8 @@ import {
 } from '../../execution-session'
 import { readBaynFeatureFlagsSnapshot } from '../../feature-flags/service'
 import { rollingEntryRejection } from '../../jev/rolling-entry-confirmation'
-import { jevSignalDueAtMs, jevSignalIntervalMs } from '../../jev/observation-query'
+import { jevSignalDueAtMs, jevSignalIntervalMs, jevSignalWindowEndMs } from '../../jev/observation-query'
+import { isV60PaperXenonProtocol } from '../../jev/xenon-rolling-flags'
 import { hasPostStopCooldownProtocol, isXenonProtocol } from '../../jev/protocol-features'
 import { nextXenonEntryWindowDueAtMs } from '../../jev/xenon-window'
 import { decodeJevPortfolio, JevPurpose, type JevPortfolio } from '../../jev/portfolio'
@@ -641,6 +642,11 @@ export const compileObserveStrategyDecision = <R>(
       requireEntryTurnoverCapacity(input, { reconciliation, evaluatedAt: pricingAt }, requiredAuthority),
     )
     const sourceExpiresAt = protectedEntryExpiresAtMs(decision)
+    const snapshotRangeEndMs = Date.parse(snapshot.manifest.rangeEndAt)
+    const signalWindowRolledAt = (at: number) =>
+      isV60PaperXenonProtocol(protocol) &&
+      decision.selectedSymbols.length > 0 &&
+      jevSignalWindowEndMs(at, protocol) > snapshotRangeEndMs
     const brokerHeadroomExhaustedAt = (at: number) =>
       pricingReconciliation?.freshUntil !== undefined &&
       at + protocol.maximumQuoteAgeMs >= pricingReconciliation.freshUntil
@@ -656,6 +662,12 @@ export const compileObserveStrategyDecision = <R>(
           !brokerHeadroomExhaustedAt(Date.parse(pricingAt))
             ? DecisionReadinessReason.InferenceExpired
             : DecisionReadinessReason.InferenceUnavailable,
+      })
+    if (signalWindowRolledAt(Date.parse(pricingAt)))
+      return yield* new JevAwaitingEvidence({
+        message:
+          'Jev decision snapshot crossed into the next completed signal minute before execution pricing completed',
+        readiness: DecisionReadinessReason.InferenceExpired,
       })
     if (reentryGateActive && decision.selectedSymbols.length > 0) {
       const refreshedHasFilledOrders = hasPositiveFilledBrokerOrders(reconciliation.brokerState.orders)
@@ -739,6 +751,12 @@ export const compileObserveStrategyDecision = <R>(
           !brokerHeadroomExhaustedAt(Date.parse(evaluatedAt))
             ? DecisionReadinessReason.InferenceExpired
             : DecisionReadinessReason.InferenceUnavailable,
+      })
+    if (signalWindowRolledAt(Date.parse(evaluatedAt)))
+      return yield* new JevAwaitingEvidence({
+        message:
+          'Jev decision snapshot crossed into the next completed signal minute before execution pricing completed',
+        readiness: DecisionReadinessReason.InferenceExpired,
       })
     const compiled = yield* Effect.fromResult(compileJevEntry(decision, snapshot, pricingSnapshot, { featureFlags }))
     if (pricingQuery !== undefined) {
