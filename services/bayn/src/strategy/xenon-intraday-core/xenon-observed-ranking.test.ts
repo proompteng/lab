@@ -10,6 +10,7 @@ import {
 } from './policy'
 import {
   computeObservedAtr10Bps,
+  computeObservedRawAtr10Bps,
   OBSERVED_P2_RANKING_CONFIG,
   observedP2ContinuationRejection,
   selectObservedP2Candidates,
@@ -814,7 +815,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     expect(sel.rqBps).toBeCloseTo(30, 6)
   })
 
-  test('checks a benchmark on its own side before it can veto the rest of the universe', () => {
+  test('keeps a valid contrary benchmark veto active despite account blocks while market failures rotate it', () => {
     for (const dir of [1, -1] as const) {
       const s = baseScenario({
         defaultRet30Bps: dir * 5,
@@ -828,6 +829,13 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
         eligibleCandidate: (sym, side) => sym !== 'QQQ' || side === blocked,
       })
       expect(unblocked.side).toBeNull()
+      const accountBlocked = selectObservedP2Candidates({
+        ...input,
+        eligibleCandidate: (sym, side) => sym !== 'QQQ' || side !== blocked,
+      })
+      expect(accountBlocked.rqBps).toBeCloseTo(-dir * 35, 6)
+      expect(accountBlocked.side).toBeNull()
+      expect(accountBlocked.shortEligibilitySymbols).toEqual([])
       const qqq = v52CandidateSymbols.indexOf('QQQ')
       const invalidStats = (stats: Partial<XenonObservedBarWindowStats>) => ({
         observed: {
@@ -835,8 +843,9 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
           windowStats: s.windowStats.with(qqq, makeStats({ retRecentBps: null, windowVwap: null, ...stats })),
         },
       })
+      const thinMoveSide = dir === 1 ? makeQuote(100 - 0.35, 1, 4_000, 80_000) : makeQuote(100 + 0.35, 1, 80_000, 4_000)
       for (const override of [
-        { eligibleCandidate: (sym: string, side: string) => sym !== 'QQQ' || side !== blocked },
+        { observed: { quotes: s.quotes.with(qqq, thinMoveSide), windowStats: s.windowStats } },
         { atr: s.atr.with(qqq, 0) },
         invalidStats({ pathEfficiency: null }),
         invalidStats({ retRecentBps: dir * 25 }),
@@ -885,7 +894,7 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     }
   })
 
-  test('only preflights ETF borrow that can still affect a basket with a filled SHORT benchmark', () => {
+  test('does not preflight ETF borrow when a weak benchmark already vetoes a pinned SHORT basket', () => {
     const s = baseScenario({
       defaultRet30Bps: -5,
       ret30Bps: { QQQ: -35, IWM: -5, AMD: -110, MSFT: -80 },
@@ -897,11 +906,12 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       ...input,
       observed: { ...s, quotes: s.quotes.with(v52CandidateSymbols.indexOf('IWM'), makeQuote(99.95, 1)) },
     })
+    expect(weakFirst.rqBps).toBeCloseTo(-5, 6)
     expect(weakFirst.side).toBeNull()
-    expect(weakFirst.shortEligibilitySymbols.toSorted()).toEqual(['AMD', 'IWM', 'MSFT'])
+    expect(weakFirst.shortEligibilitySymbols).toEqual([])
   })
 
-  test('a flat ETF needs depth and permission on the same side to count as evidence', () => {
+  test('a flat ETF needs market depth on either side, not account permission, to count as benchmark evidence', () => {
     for (const side of ['LONG', 'SHORT'] as const) {
       const quote = side === 'LONG' ? makeQuote(100, 1, 500, 50_000) : makeQuote(100, 1, 50_000, 500)
       const s = baseScenario({ ret30Bps: { QQQ: 0, IWM: 30 }, quotes: { QQQ: quote } })
@@ -909,13 +919,19 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       const flat = selectObservedP2Candidates(input)
       expect(flat.rqBps).toBe(0)
       expect(flat.side).toBeNull()
-      expect(flat.shortEligibilitySymbols).toEqual(side === 'SHORT' ? ['QQQ'] : [])
+      expect(flat.shortEligibilitySymbols).toEqual([])
       const blocked = selectObservedP2Candidates({
         ...input,
         eligibleCandidate: (sym, proposed) => sym !== 'QQQ' || proposed !== side,
       })
-      expect(blocked.rqBps).toBeCloseTo(30, 6)
+      expect(blocked.rqBps).toBe(0)
+      expect(blocked.side).toBeNull()
     }
+    const bothThin = baseScenario({
+      ret30Bps: { QQQ: 0, IWM: 30 },
+      quotes: { QQQ: makeQuote(100, 1, 500, 500) },
+    })
+    expect(selectObservedP2Candidates({ ...bothThin, policy, symbols, observed: bothThin }).rqBps).toBeCloseTo(30, 6)
   })
 
   test('accepts the exact signed return and net thresholds but not prices a tick below', () => {
@@ -1626,6 +1642,402 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
       'F3_W1A_S:TSLA',
     ])
   })
+
+  const makeCustomOpeningPlanner = (options: {
+    readonly trending: boolean
+    readonly histRanges: number[][]
+    readonly histDvols?: number[][]
+    readonly prevDay?: {
+      readonly close: readonly (number | null)[] | null
+      readonly rangeBps: readonly (number | null)[] | null
+    } | null
+    readonly hasPrevDay?: boolean
+  }) => {
+    const planner = new XenonIntradayCorePlanner(policy, { riskMultiplier: XENON_BASE_RISK_MULTIPLIER })
+    planner.importHistory({
+      histCloses: Array.from({ length: 10 }, (_, d) => symbols.map(() => (options.trending ? 91 + d : 100))),
+      histRanges: options.histRanges,
+      histDvols:
+        options.histDvols ??
+        Array.from({ length: 10 }, () =>
+          symbols.map((s) => (s.symbol === 'QQQ' ? 500_000_000 : s.symbol === 'IWM' ? 300_000_000 : 100_000_000)),
+        ),
+      lastSymbols: v52CandidateSymbols,
+    })
+    planner.onSessionStart({
+      date: '2026-09-04',
+      equityUsd: 93_005.28,
+      totalMinutes: 390,
+      flattenBeforeCloseMinutes: 5,
+      symbols,
+      hasPrevDay: options.hasPrevDay ?? true,
+      prevDay:
+        options.prevDay === undefined
+          ? {
+              close: symbols.map(() => 100),
+              rangeBps: options.histRanges.at(-1) ?? null,
+            }
+          : options.prevDay,
+    })
+    return planner
+  }
+
+  test('F1 opening excludes missing/flat/corrupt range history instead of fabricating 240 or inflating volScale', () => {
+    const o0 = symbols.map(() => 100)
+    const c0 = symbols.map(() => 100.1)
+    const cm = symbols.map((s) => (s.cluster === 'MEGACAP_TECH' ? 99.85 : 100.2))
+    const vm = symbols.map(() => 1_000)
+    const val = symbols.map(() => true)
+    const quotes = openingQuotes({}, 1.0, 60_000, 60_000)
+
+    // 9 symbols have flat/missing history (zero across 10 days -> legacy fabricates 240, inflating volScale from 0.625 to 1.0).
+    // AVGO has only 4/10 valid days; NVDA has 6/10 valid days with healthy latest day (control).
+    const flatAllTen = new Set(['AAPL', 'AMZN', 'GOOGL', 'MSFT', 'NFLX', 'TSLA', 'AMD', 'COHR', 'MRVL'])
+    const histRanges = Array.from({ length: 10 }, (_, day) =>
+      symbols.map(({ symbol }) => {
+        if (flatAllTen.has(symbol)) return 0
+        if (symbol === 'AVGO' && day < 6) return Number.NaN
+        if (symbol === 'NVDA' && day < 4) return 0
+        return 400
+      }),
+    )
+
+    const obsPlanner = makeCustomOpeningPlanner({ trending: true, histRanges })
+    obsPlanner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+    const obsOrders = obsPlanner.onBar(1, {
+      totalMinutes: 390,
+      positions: [],
+      o0,
+      c0,
+      cm,
+      vm,
+      val0: val,
+      valM: val,
+      observedOpeningQuotes: quotes,
+    })
+    const obsMetrics = obsPlanner.exportSignalMetrics()
+    // True median ATR across healthy symbols is 400 -> volScale = 250 / 400 = 0.625 (not inflated to 1.0 by fake 240s).
+    expect(obsMetrics.volScale).toBe(0.625)
+    expect(obsMetrics.atr10Bps[v52CandidateSymbols.indexOf('NVDA')]).toBe(400)
+    expect(obsMetrics.atr10Bps[v52CandidateSymbols.indexOf('AMD')]).toBeNaN()
+    expect(obsMetrics.atr10Bps[v52CandidateSymbols.indexOf('AVGO')]).toBeNaN()
+    expect(obsOrders.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.symbol}` : o.tag))).toEqual([
+      'F1_MEGA_HEDGE:META',
+      'F1_DIR_SEMI:INTC',
+      'F1_DIR_SEMI:MU',
+      'F1_DIR_ETF:QQQ',
+    ])
+
+    // Single missing latest day on AMD/AAPL/QQQ excludes them under observed mode.
+    const latestZeroRanges = Array.from({ length: 10 }, (_, day) =>
+      symbols.map(({ symbol }) => (day === 9 && ['AMD', 'AAPL', 'QQQ'].includes(symbol) ? 0 : 400)),
+    )
+    const latestZeroPlanner = makeCustomOpeningPlanner({ trending: true, histRanges: latestZeroRanges })
+    latestZeroPlanner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+    const latestZeroOrders = latestZeroPlanner.onBar(1, {
+      totalMinutes: 390,
+      positions: [],
+      o0,
+      c0,
+      cm,
+      vm,
+      val0: val,
+      valM: val,
+      observedOpeningQuotes: quotes,
+    })
+    const latestSyms = latestZeroOrders.map((o) => (o.action === 'ENTER' ? o.symbol : ''))
+    expect(latestSyms).not.toContain('AMD')
+    expect(latestSyms).not.toContain('AAPL')
+    expect(latestSyms).not.toContain('QQQ')
+    expect(latestSyms).toContain('IWM')
+
+    // Legacy path remains untouched (still fabricates 240 and inflates volScale to 1.0).
+    const legacyPlanner = makeCustomOpeningPlanner({ trending: true, histRanges })
+    legacyPlanner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val })
+    legacyPlanner.onBar(1, { totalMinutes: 390, positions: [], o0, c0, cm, vm, val0: val, valM: val })
+    expect(legacyPlanner.exportSignalMetrics().volScale).toBe(1.0)
+    expect(legacyPlanner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('AMD')]).toBe(240)
+  })
+
+  test('observed F1 preserves valid raw low ranges (0 < med <= 20) while P2 enforces > 20bp and admits real CALM ranges', () => {
+    const quotes = openingQuotes({}, 1.0, 60_000, 60_000)
+    const lowRanges = Array.from({ length: 10 }, () =>
+      symbols.map(({ symbol }) => (symbol === 'INTC' || symbol === 'QQQ' ? 18 : 120)),
+    )
+
+    // 1. Observed F1 keeps INTC=18 (scoring with 50bp floor > NVDA's 120bp), never inflating INTC to 240.
+    const o0 = symbols.map(() => 100)
+    const c0 = symbols.map(() => 100.1)
+    const cm = symbols.map((s) => (s.cluster === 'MEGACAP_TECH' ? 99.85 : 100.2))
+    const vm = symbols.map(() => 1_000)
+    const val = symbols.map(() => true)
+    const f1Planner = makeCustomOpeningPlanner({ trending: true, histRanges: lowRanges })
+    f1Planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+    const f1Orders = f1Planner.onBar(1, {
+      totalMinutes: 390,
+      positions: [],
+      o0,
+      c0,
+      cm,
+      vm,
+      val0: val,
+      valM: val,
+      observedOpeningQuotes: quotes,
+    })
+    expect(f1Planner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('INTC')]).toBe(18)
+    expect(f1Planner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('QQQ')]).toBe(18)
+    const semiSyms = f1Orders.filter((o) => o.action === 'ENTER' && o.tag === 'F1_DIR_SEMI').map((o) => o.symbol)
+    expect(semiSyms[0]).toBe('INTC')
+
+    // 2. Observed F3_W1A also preserves valid raw 55.3bp ranges (never 240).
+    const calmRanges = Array.from({ length: 10 }, () => symbols.map(() => 55.3))
+    const f3Planner = makeCustomOpeningPlanner({ trending: false, histRanges: calmRanges })
+    f3Planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+    f3Planner.onBar(1, {
+      totalMinutes: 390,
+      positions: [],
+      o0,
+      c0,
+      cm: c0,
+      vm,
+      val0: val,
+      valM: val,
+      observedOpeningQuotes: quotes,
+    })
+    expect(f3Planner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('INTC')]).toBe(55.3)
+    expect(f3Planner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('QQQ')]).toBe(55.3)
+
+    // 3. Observed P2 rejects 15bp, 18bp, and 20bp (NaN atr10Bps, excluded from P2 selection).
+    const runP2WithRanges = (histRanges: number[][]) => {
+      const p2 = baseScenario({
+        ret30Bps: { QQQ: 35, IWM: 30, INTC: 95, MSFT: 85, AMD: 40 },
+      })
+      const p2Planner = p2.makePlanner()
+      p2Planner.importHistory({ ...p2Planner.exportHistory(), histRanges })
+      p2Planner.onSessionStart({
+        date: '2026-09-04',
+        equityUsd: 93_005.28,
+        totalMinutes: 390,
+        flattenBeforeCloseMinutes: 5,
+        symbols,
+        hasPrevDay: true,
+        prevDay: { close: symbols.map(() => 99), rangeBps: histRanges.at(-1)! },
+      })
+      const p2Orders = p2Planner.onBar(180, {
+        ...p2,
+        totalMinutes: 390,
+        positions: [],
+        rollingEntry: true,
+        observedRanking: p2,
+      })
+      return { p2Planner, p2Orders }
+    }
+    for (const belowFloor of [15, 18, 20]) {
+      const subFloorRanges = Array.from({ length: 10 }, () =>
+        symbols.map(({ symbol }) => (symbol === 'INTC' || symbol === 'QQQ' ? belowFloor : 120)),
+      )
+      const { p2Planner, p2Orders } = runP2WithRanges(subFloorRanges)
+      expect(p2Planner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('QQQ')]).toBeNaN()
+      expect(p2Planner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('INTC')]).toBeNaN()
+      expect(p2Orders.map((o) => (o.action === 'ENTER' ? o.symbol : ''))).not.toContain('INTC')
+      expect(p2Orders.map((o) => (o.action === 'ENTER' ? o.symbol : ''))).not.toContain('QQQ')
+    }
+
+    // 4. Observed P2 admits real CALM ranges strictly > 20bp (55.3bp / 60bp) without fabricating 240.
+    const realCalmRanges = Array.from({ length: 10 }, () =>
+      symbols.map(({ symbol }) => (symbol === 'QQQ' ? 55.3 : symbol === 'INTC' ? 60 : 120)),
+    )
+    const { p2Planner, p2Orders } = runP2WithRanges(realCalmRanges)
+    expect(p2Planner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('QQQ')]).toBe(55.3)
+    expect(p2Planner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('INTC')]).toBe(60)
+    expect(p2Orders.map((o) => (o.action === 'ENTER' ? o.symbol : ''))).toEqual(['INTC', 'MSFT', 'QQQ'])
+  })
+
+  test('F3_W1A isolates corrupt prevDay/range history from atrCap and bar0Sc rankNorm', () => {
+    const o0 = symbols.map(() => 100)
+    const c0 = symbols.map((s) => {
+      if (s.symbol === 'NVDA') return 101.2 // high-vol outlier (350 bps) that must be rejected when healthy atrCap=195
+      if (s.symbol === 'AAPL') return 100.8
+      if (s.symbol === 'MSFT') return 100.6
+      if (s.symbol === 'AMD') return 99.2
+      if (s.symbol === 'INTC') return 99.4
+      if (s.symbol === 'META') return 100.9 // corrupt range=0
+      if (s.symbol === 'AMZN') return 99.1 // corrupt range=0
+      return 100
+    })
+    const vm = symbols.map(() => 1_000)
+    const val = symbols.map(() => true)
+    const quotes = openingQuotes({}, 1.0, 60_000, 60_000)
+
+    const corrupt = new Set(['META', 'AMZN', 'COHR', 'MRVL', 'GOOGL', 'NFLX', 'TSLA', 'MU', 'AVGO'])
+    const histRanges = Array.from({ length: 10 }, () =>
+      symbols.map(({ symbol }) => (corrupt.has(symbol) ? 0 : symbol === 'NVDA' ? 350 : 100)),
+    )
+    const planner = makeCustomOpeningPlanner({ trending: false, histRanges })
+    planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+    const state = planner.exportSessionState()
+    // Corrupt symbols are excluded from ok0 / bar0Sc instead of shifting healthy peers via fabricated pr=200.
+    expect(state.bar0Sc?.[v52CandidateSymbols.indexOf('META')]).toBeNaN()
+    expect(Number.isFinite(state.bar0Sc?.[v52CandidateSymbols.indexOf('AAPL')])).toBe(true)
+
+    const orders = planner.onBar(1, {
+      totalMinutes: 390,
+      positions: [],
+      o0,
+      c0,
+      cm: c0,
+      vm,
+      val0: val,
+      valM: val,
+      observedOpeningQuotes: quotes,
+    })
+    const syms = orders.map((o) => (o.action === 'ENTER' ? o.symbol : ''))
+    // Healthy non-ETF median ATR is 100 -> atrCap = 195, rejecting NVDA (350) and all corrupt symbols (META/AMZN).
+    expect(syms).not.toContain('NVDA')
+    expect(syms).not.toContain('META')
+    expect(syms).not.toContain('AMZN')
+  })
+
+  test('F3_W1B exports observed ATR and dvol10 while excluding zero-range ETFs', () => {
+    const o0 = symbols.map(() => 100)
+    const c0 = symbols.map(() => 100)
+    const vm = symbols.map(() => 1_000)
+    const val = symbols.map(() => true)
+    const closes0to29 = symbols.map(() => Array.from({ length: 30 }, (_, t) => 100 + (0.3 * (t + 1)) / 30))
+    const quotes = openingQuotes({}, 0.8, 90_000, 90_000)
+
+    const histRanges = Array.from({ length: 10 }, (_, day) =>
+      symbols.map(({ symbol }) => (symbol === 'QQQ' && day === 9 ? 0 : 200)),
+    )
+    const histDvols = Array.from({ length: 10 }, (_, day) =>
+      symbols.map(({ symbol }) =>
+        symbol === 'QQQ' ? (day === 9 ? 0 : 500_000_000) : symbol === 'IWM' ? 300_000_000 : 100_000_000,
+      ),
+    )
+
+    const planner = makeCustomOpeningPlanner({ trending: false, histRanges, histDvols })
+    planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+    planner.onBar(1, { totalMinutes: 390, positions: [], o0, c0, cm: c0, vm, val0: val, valM: val })
+    const orders = planner.onBar(29, {
+      totalMinutes: 390,
+      positions: [],
+      o0,
+      closes0to29,
+      vm,
+      val0: val,
+      valM: val,
+      observedOpeningQuotes: quotes,
+    })
+    expect(orders.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.side}:${o.symbol}` : o.tag))).toEqual([
+      'F3_W1B_ETF:SHORT:IWM',
+    ])
+    const metrics = planner.exportSignalMetrics()
+    expect(metrics.atr10Bps[v52CandidateSymbols.indexOf('QQQ')]).toBeNaN()
+    expect(metrics.atr10Bps[v52CandidateSymbols.indexOf('IWM')]).toBe(200)
+    expect(metrics.dvol10Usd[v52CandidateSymbols.indexOf('QQQ')]).toBe(0)
+    expect(metrics.dvol10Usd[v52CandidateSymbols.indexOf('IWM')]).toBe(300_000_000)
+  })
+
+  test('observed opening retains an already-filled pinned pair with sides and zero unpinned additions on missing history', () => {
+    const o0 = symbols.map(() => 100)
+    const c0 = symbols.map(() => 100.1)
+    const cm = symbols.map((s) => (s.cluster === 'MEGACAP_TECH' ? 99.85 : 100.2))
+    const vm = symbols.map(() => 1_000)
+    const val = symbols.map(() => true)
+    const quotes = openingQuotes({}, 1.0, 60_000, 60_000)
+    const fullRanges = Array.from({ length: 10 }, () => symbols.map(() => 200))
+
+    for (const histRanges of [[], fullRanges.slice(-1)]) {
+      const paired = makeCustomOpeningPlanner({ trending: true, histRanges })
+      paired.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+      const orders = paired.onBar(1, {
+        totalMinutes: 390,
+        positions: [],
+        o0,
+        c0,
+        cm,
+        vm,
+        val0: val,
+        valM: val,
+        observedOpeningQuotes: quotes,
+        pinnedSymbols: new Set(['META', 'NVDA']),
+        pinnedSides: new Map([
+          ['META', 'SHORT'],
+          ['NVDA', 'LONG'],
+        ]),
+      })
+      expect(orders.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.side}:${o.symbol}` : o.tag))).toEqual([
+        'F1_MEGA_HEDGE:SHORT:META',
+        'F1_DIR_SEMI:LONG:NVDA',
+      ])
+
+      const reversed = makeCustomOpeningPlanner({ trending: true, histRanges })
+      reversed.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+      expect(
+        reversed.onBar(1, {
+          totalMinutes: 390,
+          positions: [],
+          o0,
+          c0,
+          cm,
+          vm,
+          val0: val,
+          valM: val,
+          observedOpeningQuotes: quotes,
+          pinnedSymbols: new Set(['META', 'NVDA']),
+          pinnedSides: new Map([
+            ['META', 'LONG'],
+            ['NVDA', 'SHORT'],
+          ]),
+        }),
+      ).toEqual([])
+    }
+  })
+
+  test('observed opening emits no lone newly tradable orphan from incomplete history', () => {
+    const o0 = symbols.map(() => 100)
+    const c0 = symbols.map(() => 100.1)
+    const cm = symbols.map((s) => (s.cluster === 'MEGACAP_TECH' ? 99.85 : 100.2))
+    const vm = symbols.map(() => 1_000)
+    const val = symbols.map(() => true)
+    const quotes = openingQuotes({}, 1.0, 60_000, 60_000)
+    const fullRanges = Array.from({ length: 10 }, () => symbols.map(() => 200))
+    const runUnpinned = (histRanges: number[][]) => {
+      const planner = makeCustomOpeningPlanner({ trending: true, histRanges })
+      planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+      return planner.onBar(1, {
+        totalMinutes: 390,
+        positions: [],
+        o0,
+        c0,
+        cm,
+        vm,
+        val0: val,
+        valM: val,
+        observedOpeningQuotes: quotes,
+      })
+    }
+
+    for (const histRanges of [[], fullRanges.slice(-1)]) {
+      expect(runUnpinned(histRanges)).toEqual([])
+    }
+
+    // All MEGACAP_TECH corrupt while semis/ETFs are healthy -> no fresh unhedged directional orphan.
+    const corruptMegas = fullRanges.map((row, day) =>
+      day !== 9 ? row : row.map((v, si) => (symbols[si]!.cluster === 'MEGACAP_TECH' ? 0 : v)),
+    )
+    expect(runUnpinned(corruptMegas)).toEqual([])
+
+    // All SEMICONDUCTORS and BROAD_INDEX corrupt while megacaps are healthy -> no fresh standalone hedge orphan.
+    const corruptDirs = fullRanges.map((row, day) =>
+      day !== 9
+        ? row
+        : row.map((v, si) =>
+            symbols[si]!.cluster === 'SEMICONDUCTORS' || symbols[si]!.cluster === 'BROAD_INDEX' ? 0 : v,
+          ),
+    )
+    expect(runUnpinned(corruptDirs)).toEqual([])
+  })
 })
 
 describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries', () => {
@@ -1641,8 +2053,23 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
     expect(computeObservedAtr10Bps([180, 180, 180, 180, 180, 180, 180, 180, 180, 0], 10)).toBeUndefined()
     expect(computeObservedAtr10Bps([0, 0, 0, 0, 0, 0, 180, 180, 180, 180], 10)).toBeUndefined()
     expect(computeObservedAtr10Bps([0, 0, 0, 0, 0, 180, 180, 180, 180, 180], 10)).toBe(180)
+    expect(computeObservedAtr10Bps([0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 10)).toBeUndefined()
+    expect(computeObservedAtr10Bps([15, 15, 15, 15, 15, 15, 15, 15, 15, 15], 10)).toBeUndefined()
+    expect(computeObservedAtr10Bps([18, 18, 18, 18, 18, 18, 18, 18, 18, 18], 10)).toBeUndefined()
     expect(computeObservedAtr10Bps([20, 20, 20, 20, 20, 20, 20, 20, 20, 20], 10)).toBeUndefined()
+    expect(computeObservedAtr10Bps([20.01, 20.01, 20.01, 20.01, 20.01, 20.01, 20.01, 20.01, 20.01, 20.01], 10)).toBe(
+      20.01,
+    )
+    expect(computeObservedAtr10Bps([55.3, 55.3, 55.3, 55.3, 55.3, 55.3, 55.3, 55.3, 55.3, 55.3], 10)).toBe(55.3)
     expect(computeObservedAtr10Bps([100, 120, 140, 160, 180, 200, 220, 240, 260, 280], 10)).toBe(190)
+    expect(computeObservedRawAtr10Bps([180, 180, 180], 10)).toBeUndefined()
+    expect(computeObservedRawAtr10Bps([180, 180, 180, 180, 180, 180, 180, 180, 180, 0], 10)).toBeUndefined()
+    expect(computeObservedRawAtr10Bps([0, 0, 0, 0, 0, 0, 180, 180, 180, 180], 10)).toBeUndefined()
+    expect(computeObservedRawAtr10Bps([0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 10)).toBeUndefined()
+    expect(computeObservedRawAtr10Bps([15, 15, 15, 15, 15, 15, 15, 15, 15, 15], 10)).toBe(15)
+    expect(computeObservedRawAtr10Bps([18, 18, 18, 18, 18, 18, 18, 18, 18, 18], 10)).toBe(18)
+    expect(computeObservedRawAtr10Bps([20, 20, 20, 20, 20, 20, 20, 20, 20, 20], 10)).toBe(20)
+    expect(computeObservedRawAtr10Bps([55.3, 55.3, 55.3, 55.3, 55.3, 55.3, 55.3, 55.3, 55.3, 55.3], 10)).toBe(55.3)
   })
 
   test('enforces exact LONG and SHORT boundaries from OBSERVED_P2_RANKING_CONFIG', () => {
@@ -1719,6 +2146,32 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         atrBps: 301,
       }),
     ).toContain('volatility')
+    for (const subFloorAtr of [15, 20]) {
+      expect(
+        observedP2ContinuationRejection({
+          symbol: 'AMD',
+          side: 'LONG',
+          startClose: 100,
+          endClose: 100.19,
+          quote: makeQuote(100.19, 2, 10_000, 10_000),
+          windowStats: { ...validStats, windowVwap: 100.19 },
+          atrBps: subFloorAtr,
+        }),
+      ).toContain('volatility')
+    }
+    for (const validLowAtr of [20.01, 55.3]) {
+      expect(
+        observedP2ContinuationRejection({
+          symbol: 'AMD',
+          side: 'LONG',
+          startClose: 100,
+          endClose: 100.19,
+          quote: makeQuote(100.19, 2, 10_000, 10_000),
+          windowStats: { ...validStats, windowVwap: 100.19 },
+          atrBps: validLowAtr,
+        }),
+      ).toBeUndefined()
+    }
 
     // Cross-multiplied exact 25bp spread: 23.97 / 24.03 is exactly 25bp (passes spread check).
     const exactSpreadQuote: XenonObservedQuote = {
@@ -1818,5 +2271,300 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
         atrBps: 180,
       }),
     ).toContain('VWAP')
+  })
+
+  test('keeps Dec 29 P2 rqBps anchored at QQQ (+3.4bp) across own cooldown and borrow blocks', () => {
+    const s = baseScenario({
+      defaultRet30Bps: 8.2,
+      ret30Bps: { QQQ: 3.4, IWM: -13.5 },
+    })
+    const input = { ...s, policy, symbols, observed: s }
+    const clean = selectObservedP2Candidates(input)
+    const qqqLongBlocked = selectObservedP2Candidates({
+      ...input,
+      eligibleCandidate: (symbol, side) => !(symbol === 'QQQ' && side === 'LONG'),
+    })
+    const qqqAndIwmBlocked = selectObservedP2Candidates({
+      ...input,
+      eligibleCandidate: (symbol, side) =>
+        !(symbol === 'QQQ' && side === 'LONG') && !(symbol === 'IWM' && side === 'SHORT'),
+    })
+
+    for (const result of [clean, qqqLongBlocked, qqqAndIwmBlocked]) {
+      expect(result.rqBps).toBeCloseTo(3.4, 6)
+      expect(result.side).toBeNull()
+      expect(result.coreLegs).toEqual([])
+      expect(result.etfLegs).toEqual([])
+      expect(result.shortEligibilitySymbols).toEqual([])
+    }
+  })
+
+  test('keeps P2 market axis invariant to account eligibility while honoring benchmark vetoes and market failures', () => {
+    // 1. Headwind veto: QQQ -35bp vetoes +25bp IWM even when QQQ SHORT is blocked by account/borrow.
+    const vetoScenario = baseScenario({
+      defaultRet30Bps: 5,
+      ret30Bps: { QQQ: -35, IWM: 25, MU: 80, TSLA: 75 },
+      quotes: { QQQ: makeQuote(99.65, 1) },
+    })
+    const vetoInput = { ...vetoScenario, policy, symbols, observed: vetoScenario }
+    const vetoBaseline = selectObservedP2Candidates(vetoInput)
+    const vetoShortBlocked = selectObservedP2Candidates({
+      ...vetoInput,
+      eligibleCandidate: (symbol, side) => !(symbol === 'QQQ' && side === 'SHORT'),
+    })
+    expect(vetoBaseline.rqBps).toBeCloseTo(-35, 6)
+    expect(vetoBaseline.side).toBeNull()
+    expect(vetoShortBlocked.rqBps).toBeCloseTo(-35, 6)
+    expect(vetoShortBlocked.rqBenchmarkAtr10Bps).toBe(vetoBaseline.rqBenchmarkAtr10Bps)
+    expect(vetoShortBlocked.side).toBeNull()
+    expect(vetoShortBlocked.shortEligibilitySymbols).toEqual([])
+
+    // 2. Admitted SHORT: unshortable QQQ keeps rqBps/ATR/direction anchored to QQQ and substitutes IWM as ETF leg.
+    const shortScenario = baseScenario({
+      defaultRet30Bps: -15,
+      ret30Bps: { QQQ: -35, IWM: -25, AMD: -110, MSFT: -95 },
+    })
+    const qqqIdx = symbols.findIndex((meta) => meta.symbol === 'QQQ')
+    const shortAtr = shortScenario.atr.with(qqqIdx, 180)
+    const shortInput = { ...shortScenario, atr: shortAtr, policy, symbols, observed: shortScenario }
+    const shortQqqBlocked = selectObservedP2Candidates({
+      ...shortInput,
+      eligibleCandidate: (symbol, side) => !(symbol === 'QQQ' && side === 'SHORT'),
+    })
+    expect(shortQqqBlocked.rqBps).toBeCloseTo(-35, 6)
+    expect(shortQqqBlocked.rqBenchmarkAtr10Bps).toBe(180)
+    expect(shortQqqBlocked.side).toBe(-1)
+    expect(shortQqqBlocked.coreLegs.map((leg) => leg.sym)).toEqual(['AMD', 'MSFT'])
+    expect(shortQqqBlocked.etfLegs.map((leg) => leg.sym)).toEqual(['IWM'])
+    expect(shortQqqBlocked.shortEligibilitySymbols).not.toContain('QQQ')
+    expect(shortQqqBlocked.shortEligibilitySymbols).toContain('IWM')
+
+    const shortBothEtfsBlocked = selectObservedP2Candidates({
+      ...shortInput,
+      eligibleCandidate: (symbol, side) => !(side === 'SHORT' && (symbol === 'QQQ' || symbol === 'IWM')),
+    })
+    expect(shortBothEtfsBlocked.rqBps).toBeCloseTo(-35, 6)
+    expect(shortBothEtfsBlocked.rqBenchmarkAtr10Bps).toBe(180)
+    expect(shortBothEtfsBlocked.side).toBe(-1)
+    expect(shortBothEtfsBlocked.coreLegs.map((leg) => leg.sym)).toEqual(['AMD', 'MSFT'])
+    expect(shortBothEtfsBlocked.etfLegs).toEqual([])
+    expect(shortBothEtfsBlocked.shortEligibilitySymbols).not.toContain('QQQ')
+    expect(shortBothEtfsBlocked.shortEligibilitySymbols).not.toContain('IWM')
+
+    // 3. Negative market-failure cases STILL disqualify QQQ as benchmark.
+    const posThin = baseScenario({
+      defaultRet30Bps: -15,
+      ret30Bps: { QQQ: 35, IWM: -20, AMD: -80, MSFT: -70 },
+      quotes: { QQQ: makeQuote(100.35, 2, 80_000, 4_999) },
+    })
+    expect(selectObservedP2Candidates({ ...posThin, policy, symbols, observed: posThin }).rqBps).toBeCloseTo(-20, 6)
+
+    const negThin = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: -35, IWM: 20, AMD: 80, MSFT: 70 },
+      quotes: { QQQ: makeQuote(99.65, 2, 4_999, 80_000) },
+    })
+    expect(selectObservedP2Candidates({ ...negThin, policy, symbols, observed: negThin }).rqBps).toBeCloseTo(20, 6)
+
+    const flatBothThin = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 0, IWM: 30, AMD: 80, MSFT: 70 },
+      quotes: { QQQ: makeQuote(100, 2, 4_999, 4_999) },
+    })
+    expect(selectObservedP2Candidates({ ...flatBothThin, policy, symbols, observed: flatBothThin }).rqBps).toBeCloseTo(
+      30,
+      6,
+    )
+  })
+})
+
+describe('selectObservedP2Candidates technical completeness preference', () => {
+  test('prefers complete (14/14) suitable peers over higher-scoring gapped or unobserved peers without moving Pass 1 benchmark', () => {
+    // AMD outscores AVGO in SEMICONDUCTORS; QQQ outscores IWM in BROAD_INDEX.
+    const s = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, IWM: 25, AMD: 110, AVGO: 60, MSFT: 90 },
+    })
+    const baseline = selectObservedP2Candidates({ ...s, policy, symbols, observed: s })
+    expect(baseline.rqBps).toBeCloseTo(35, 6)
+    expect(baseline.side).toBe(1)
+    expect(baseline.coreLegs.map((l) => l.sym)).toEqual(['AMD', 'MSFT'])
+    expect(baseline.etfLegs.map((l) => l.sym)).toEqual(['QQQ'])
+
+    // Dec 29 style: QQQ has 2/14, AMD has 5/14, MSFT unobserved (null), AVGO & IWM have 14/14.
+    const technicalCompleteness = symbols.map(({ symbol }) => {
+      if (symbol === 'AVGO' || symbol === 'IWM') return { readyCount: 14, expectedCount: 14 }
+      if (symbol === 'AMD') return { readyCount: 5, expectedCount: 14 }
+      if (symbol === 'QQQ') return { readyCount: 2, expectedCount: 14 }
+      return null
+    })
+    const treated = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      observed: { ...s, technicalCompleteness },
+    })
+    // Pass 1 benchmark/direction is strictly unchanged (still QQQ at +35bp).
+    expect(treated.rqBps).toBeCloseTo(baseline.rqBps!, 6)
+    expect(treated.rqBenchmarkAtr10Bps).toBe(baseline.rqBenchmarkAtr10Bps)
+    expect(treated.side).toBe(baseline.side)
+    // Pass 2 picks AVGO (14/14) over AMD (5/14) in semis, MSFT (unobserved, top mega) in mega, and IWM (14/14) over QQQ (2/14).
+    expect(treated.coreLegs.map((l) => l.sym)).toEqual(['AVGO', 'MSFT'])
+    expect(treated.etfLegs.map((l) => l.sym)).toEqual(['IWM'])
+    // Gapped/unobserved peers are NOT vetoed — they remain in ranked pools behind complete peers.
+    expect(treated.rankedCoreCandidates.map((l) => l.sym)).toContain('AMD')
+    expect(treated.rankedEtfCandidates.map((l) => l.sym)).toEqual(['IWM', 'QQQ'])
+  })
+
+  test('orders partial completeness monotonically (14/14 > 6/14 > 5/14 > 2/14 > 0/14) and ties by score', () => {
+    const s = baseScenario({
+      defaultRet30Bps: 15,
+      // Give higher raw return to worse-completeness semis so only completeness can invert order.
+      ret30Bps: { QQQ: 35, IWM: 30, NVDA: 130, AMD: 110, AVGO: 90, INTC: 70, MU: 50 },
+    })
+    const counts: Readonly<Record<string, { readonly readyCount: number; readonly expectedCount: number } | null>> = {
+      MU: { readyCount: 14, expectedCount: 14 },
+      INTC: { readyCount: 6, expectedCount: 14 },
+      AVGO: { readyCount: 5, expectedCount: 14 },
+      AMD: { readyCount: 2, expectedCount: 14 },
+      NVDA: null,
+    }
+    const technicalCompleteness = symbols.map(({ symbol }) => counts[symbol] ?? null)
+    const result = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      observed: { ...s, technicalCompleteness },
+    })
+    const semiOrder = result.rankedCoreCandidates.filter((l) => l.cluster === 'SEMICONDUCTORS').map((l) => l.sym)
+    expect(semiOrder.slice(0, 5)).toEqual(['MU', 'INTC', 'AVGO', 'AMD', 'NVDA'])
+  })
+
+  test('protects early all-available warmup (13/13) over gapped (5/13) and unobserved (0/13), breaking ties by score', () => {
+    const s = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, IWM: 30, AMD: 120, AVGO: 80, INTC: 100 },
+    })
+    // At m=45, RV60 is legitimately WARMING so expectedCount is 13.
+    const technicalCompleteness = symbols.map(({ symbol }) => {
+      if (symbol === 'INTC' || symbol === 'AVGO') return { readyCount: 13, expectedCount: 13 }
+      if (symbol === 'AMD') return { readyCount: 5, expectedCount: 13 }
+      return null
+    })
+    const result = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      observed: { ...s, technicalCompleteness },
+    })
+    const semiOrder = result.rankedCoreCandidates.filter((l) => l.cluster === 'SEMICONDUCTORS').map((l) => l.sym)
+    // Both INTC and AVGO are 13/13 (all available ready); INTC wins tie by score (100bp > 80bp), both beat AMD (5/13).
+    expect(semiOrder.slice(0, 3)).toEqual(['INTC', 'AVGO', 'AMD'])
+    expect(result.coreLegs[0]?.sym).toBe('INTC')
+  })
+
+  test('preserves SHORT direction, Pass 1 benchmark, and full shortEligibilitySymbols including gapped fallbacks', () => {
+    const s = baseScenario({
+      defaultRet30Bps: -15,
+      ret30Bps: { QQQ: -35, IWM: -25, AMD: -120, AVGO: -70, MSFT: -95 },
+    })
+    const technicalCompleteness = symbols.map(({ symbol }) => {
+      if (symbol === 'AVGO' || symbol === 'IWM') return { readyCount: 14, expectedCount: 14 }
+      if (symbol === 'AMD') return { readyCount: 5, expectedCount: 14 }
+      if (symbol === 'QQQ') return { readyCount: 2, expectedCount: 14 }
+      return null
+    })
+    const result = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      observed: { ...s, technicalCompleteness },
+    })
+    expect(result.rqBps).toBeCloseTo(-35, 6)
+    expect(result.side).toBe(-1)
+    expect(result.coreLegs.map((l) => l.sym)).toEqual(['AVGO', 'MSFT'])
+    expect(result.etfLegs.map((l) => l.sym)).toEqual(['IWM'])
+    // Short borrow fallback list must include BOTH complete and gapped/unobserved eligible peers.
+    expect(result.shortEligibilitySymbols).toContain('AVGO')
+    expect(result.shortEligibilitySymbols).toContain('AMD')
+    expect(result.shortEligibilitySymbols).toContain('IWM')
+    expect(result.shortEligibilitySymbols).toContain('QQQ')
+  })
+
+  test('adds no vetoes when all peers lack technicals, when complete peer is ineligible, or when gapped peer is pinned', () => {
+    const s = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, IWM: 25, AMD: 110, AVGO: 60, MSFT: 90 },
+    })
+    const baseline = selectObservedP2Candidates({ ...s, policy, symbols, observed: s })
+
+    // All null -> identical to baseline.
+    const allNull = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      observed: { ...s, technicalCompleteness: symbols.map(() => null) },
+    })
+    expect(allNull.coreLegs.map((l) => l.sym)).toEqual(baseline.coreLegs.map((l) => l.sym))
+    expect(allNull.etfLegs.map((l) => l.sym)).toEqual(baseline.etfLegs.map((l) => l.sym))
+
+    // Complete peer AVGO fails eligibleCandidate -> gapped AMD fills slot.
+    const technicalCompleteness = symbols.map(({ symbol }) => {
+      if (symbol === 'AVGO') return { readyCount: 14, expectedCount: 14 }
+      if (symbol === 'AMD') return { readyCount: 5, expectedCount: 14 }
+      return null
+    })
+    const avgoIneligible = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      observed: { ...s, technicalCompleteness },
+      eligibleCandidate: (sym) => sym !== 'AVGO',
+    })
+    expect(avgoIneligible.coreLegs.map((l) => l.sym)).toEqual(['AMD', 'MSFT'])
+
+    // Pinned gapped AMD is never displaced by complete AVGO.
+    const amdPinned = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      observed: { ...s, technicalCompleteness },
+      pinnedSymbols: new Set(['AMD']),
+    })
+    expect(amdPinned.coreLegs.map((l) => l.sym)).toEqual(['AMD', 'MSFT'])
+    expect(amdPinned.rankedCoreCandidates[0]?.pinned).toBe(true)
+    expect(amdPinned.rankedCoreCandidates[0]?.sym).toBe('AMD')
+  })
+
+  test('normalizes malformed technicalCompleteness to unobserved and rejects length mismatch', () => {
+    const s = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, IWM: 25, AMD: 110, AVGO: 60, MSFT: 90, INTC: 50, MU: 45, NVDA: 40 },
+    })
+    const malformed = symbols.map(({ symbol }) => {
+      if (symbol === 'AVGO') return { readyCount: 15, expectedCount: 14 } // ready > expected
+      if (symbol === 'INTC') return { readyCount: -1, expectedCount: 14 } // negative
+      if (symbol === 'MU') return { readyCount: Number.NaN, expectedCount: 14 } // NaN
+      if (symbol === 'NVDA') return { readyCount: 15, expectedCount: 15 } // expected > 14
+      return null
+    })
+    const result = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      observed: { ...s, technicalCompleteness: malformed },
+    })
+    expect(result.coreLegs.map((l) => l.sym)).toEqual(['AMD', 'MSFT'])
+
+    const mismatched = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      observed: { ...s, technicalCompleteness: malformed.slice(0, -1) },
+    })
+    expect(mismatched.rqBps).toBeNull()
+    expect(mismatched.side).toBeNull()
+    expect(mismatched.coreLegs).toEqual([])
+    expect(mismatched.etfLegs).toEqual([])
   })
 })

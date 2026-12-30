@@ -6,8 +6,16 @@ import { loadNativeEntryObservation } from './runtime'
 import { OrderSide, type Fill } from '../execution/contracts'
 import { legacyFillSchemaVersion } from '../execution/legacy-wire'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
-import { TechnicalReadiness } from '../market-data/features/technical-contract'
+import { canonicalHashV1Result } from '../hash'
+import { featureBarContentHash } from '../market-data/features/contract'
+import technicalFixture from '../market-data/features/fixtures/technical-indicators-v1.json'
+import {
+  decodeTechnicalMarketFeature,
+  TechnicalReadiness,
+  type TechnicalMarketFeature,
+} from '../market-data/features/technical-contract'
 import type { IntradayBar } from '../market-data/intraday/model'
+import { incorporateMarketRecord } from '../market-data/streaming/projection'
 import { quantityScale } from '../quantity'
 import { JevCandidatePlanStatus, JevEntryExclusion, prepareJevBatchPlan } from './batch'
 import { prepareJevEvaluationRequest } from './evidence'
@@ -18,6 +26,8 @@ import {
   candidateJevProtocolV59Document,
   candidateJevProtocolV60Document,
 } from './protocol'
+import { rollingEntryRejection } from './rolling-entry-confirmation'
+import { compileJevEntry } from './runtime'
 import {
   reproduceJevRequestFromObservation,
   reproduceJevTradingSignalBatchEvidence,
@@ -27,24 +37,39 @@ import {
 } from './trading-signals'
 import { v52CandidateSymbols } from './v47-equity-policy'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
+import { makeV59Response } from './v59-xenon-cutover.test-support'
 import { lintV59XenonJevRequest } from './v59-xenon-jev-questions'
-import { ObservedMarketSchema, type ObservedMarket } from './xenon-observed-market'
+import {
+  computeObservedTechnicalCompleteness,
+  ObservedMarketSchema,
+  type ObservedMarket,
+} from './xenon-observed-market'
 import {
   attachTechnicalFeatureToCut,
   buildObservedCandidateRequest,
+  DEFAULT_ABLATION_TECHNICAL_VALUES,
   makeObservedEntryFixture,
   prepareObservedBatchRequests,
   requestedCandidateSymbols,
+  TECHNICAL_FEATURES_TOPIC,
   xenonTestSession,
   type RawFixtureQuote,
+  type StreamingFixtureCut,
 } from './xenon-observed.test-support'
 import {
   buildBatchResultForFixture,
+  makeScaleFixture,
   OBSERVED_OFF_FLAGS,
   OBSERVED_ON_FLAGS,
   OBSERVED_TRIPLE_RISK_FLAGS,
 } from './xenon-risk.test-support'
-import { xenonEntryOrdersWithFeatures, xenonOrders } from './xenon-signals'
+import {
+  evaluateObservedP2SubmitEconomics,
+  evaluateXenonPlanWithFullBasket,
+  observedRollingContinuationRejection,
+  xenonEntryOrdersWithFeatures,
+  xenonOrders,
+} from './xenon-signals'
 
 const { calendar, sessionDate, openAt: open, openMs, at } = xenonTestSession
 
@@ -1490,17 +1515,17 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
     expect(replay.plan.batchId).toEqual(batch.plan.batchId)
   })
 
-  test('confirms a contrary SHORT benchmark even when it vetoes every provisional order', async () => {
+  test('keeps a contrary SHORT benchmark veto active without fetching borrow eligibility', async () => {
     const fixture = makeObservedEntryFixture({
       minute: 45,
       retFor: (symbol) => (symbol === 'IWM' || symbol === 'QQQ' ? -30 : LONG_LEADER_RET_FOR(symbol)),
     })
     const { events, batch } = await observedIntake(fixture)
-    expect(events).toEqual(['snapshot', ['IWM', 'QQQ'], 'snapshot'])
+    expect(events).toEqual(['snapshot'])
     expect(batch.requestedSymbols).toEqual([])
   })
 
-  test('resolves a flat benchmark when only its SHORT side could still veto the request', async () => {
+  test('keeps a flat benchmark veto active regardless of own stop cooldown or borrow eligibility', async () => {
     const fixture = (sign: 1 | -1, shortable: boolean) =>
       makeObservedEntryFixture({
         minute: 45,
@@ -1510,23 +1535,22 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
         mutateShortEligibility: (facts) => ({ ...facts, QQQ: { ...facts['QQQ']!, shortable } }),
       })
     const veto = await observedIntake(fixture(1, true))
-    expect(veto.events).toEqual(['snapshot', ['QQQ'], 'snapshot'])
+    expect(veto.events).toEqual(['snapshot'])
     expect(veto.batch.requestedSymbols).toEqual([])
-    const fallback = await observedIntake(fixture(-1, false))
-    expect(fallback.events).toEqual(['snapshot', ['AMD', 'IWM', 'META', 'MRVL', 'QQQ', 'TSLA'], 'snapshot'])
-    expect(fallback.batch.requestedSymbols).toEqual(['AMD', 'IWM', 'META'])
-    for (const { context } of fallback.batch.builtBySymbol.values()) expect(context.side).toBe('SHORT')
+    const blocked = await observedIntake(fixture(-1, false))
+    expect(blocked.events).toEqual(['snapshot'])
+    expect(blocked.batch.requestedSymbols).toEqual([])
   })
 
-  test('a weak provisional ETF does not hide SHORT peers when only the alternate benchmark can be borrowed', async () => {
+  test('keeps a weak provisional ETF veto active without fetching borrow eligibility even when unshortable', async () => {
     const fixture = makeObservedEntryFixture({
       minute: 45,
       retFor: (symbol) => (symbol === 'QQQ' ? -5 : -(peerReturns[symbol] ?? 5)),
       mutateShortEligibility: (facts) => ({ ...facts, QQQ: { ...facts['QQQ']!, shortable: false } }),
     })
     const { events, batch } = await observedIntake(fixture)
-    expect(batch.requestedSymbols).toEqual(['AMD', 'IWM', 'META'])
-    expect(events).toEqual(['snapshot', ['AMD', 'IWM', 'META', 'MRVL', 'QQQ', 'TSLA'], 'snapshot'])
+    expect(batch.requestedSymbols).toEqual([])
+    expect(events).toEqual(['snapshot'])
   })
 
   test('does not read borrow eligibility on a LONG-only cut', async () => {
@@ -1957,6 +1981,1011 @@ describe('V60 observedMarket across F1/F3/P2, technical ablation, and V59 contro
         protocol: candidateJevProtocolV59Document,
       }
       expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(injected))).toBe(true)
+    }
+  })
+
+  test('observed opening preserves valid low range (18bp -> CALM) and fails closed on corrupt range/volume history', () => {
+    const lowRangeFixture = makeObservedEntryFixture({
+      minute: 1,
+      retFor: (sym) => (sym === 'META' ? -15 : 20),
+    })
+    const lowRangeHistory = lowRangeFixture.observation.payload.xenonHistory!.map((day) => ({
+      ...day,
+      symbols: Object.fromEntries(Object.entries(day.symbols).map(([sym, stats]) => [sym, { ...stats, rangeBps: 18 }])),
+    }))
+    const lowRangeObs = { ...lowRangeFixture.owned.verified, xenonHistory: lowRangeHistory }
+    const lowOn = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(lowRangeObs, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(lowOn.length).toBeGreaterThan(0)
+    for (const ctx of lowOn) {
+      expect(ctx.atr10Bps).toBe(18)
+      const entryInput = Result.getOrThrow(xenonV59RequestFromObservation(lowRangeObs, ctx))
+      const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(entryInput.input))
+      expect(built.jevRequest.state.candidate.volatilityRegime).toBe('CALM')
+    }
+    const lowOff = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(lowRangeObs, { graceMinutes: 2, featureFlags: OBSERVED_OFF_FLAGS }),
+    )
+    expect(lowOff.length).toBeGreaterThan(0)
+    expect(lowOff[0]!.atr10Bps).toBe(240)
+
+    // Corrupt latest session rangeBps=0 on AAPL/AMD/QQQ and volume=0 on META must exclude corrupt range names and zero dvol10Usd.
+    const corruptHistory = lowRangeFixture.observation.payload.xenonHistory!.map((day, i) =>
+      i !== 9
+        ? day
+        : {
+            ...day,
+            symbols: Object.fromEntries(
+              Object.entries(day.symbols).map(([sym, stats]) => [
+                sym,
+                {
+                  ...stats,
+                  rangeBps: ['AAPL', 'AMD', 'QQQ'].includes(sym) ? 0 : 200,
+                  volume: sym === 'META' ? 0 : stats.volume,
+                },
+              ]),
+            ),
+          },
+    )
+    const corruptObs = { ...lowRangeFixture.owned.verified, xenonHistory: corruptHistory }
+    const corruptOn = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(corruptObs, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    const syms = corruptOn.map((c) => c.order.symbol)
+    expect(syms).not.toContain('AAPL')
+    expect(syms).not.toContain('AMD')
+    expect(syms).not.toContain('QQQ')
+    expect(syms).toContain('IWM')
+    for (const ctx of corruptOn) {
+      expect(Number.isFinite(ctx.atr10Bps) && ctx.atr10Bps > 0).toBe(true)
+      if (ctx.order.symbol === 'META') {
+        expect(ctx.dvol10Usd).toBe(0)
+        const entryInput = Result.getOrThrow(xenonV59RequestFromObservation(corruptObs, ctx))
+        const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(entryInput.input))
+        expect(built.jevRequest.state.candidate.observedMarket?.sessionVsHistoricalDollarVolume).toBe('UNAVAILABLE')
+      }
+    }
+  })
+
+  test('proven fills never become phantom pending orders on corrupt history and P2 enforces >20bp floor while admitting CALM', () => {
+    const metaShort = {
+      symbol: 'META',
+      quantityAtoms: (-100n * quantityScale).toString(),
+      marketPriceMicros: '100200000',
+      stopPriceMicros: '101700000',
+      stopLimitPriceMicros: '101900000',
+      profitLimitPriceMicros: '97200000',
+    } as const
+    const nvdaLong = {
+      symbol: 'NVDA',
+      quantityAtoms: (100n * quantityScale).toString(),
+      marketPriceMicros: '100200000',
+      stopPriceMicros: '98700000',
+      stopLimitPriceMicros: '98500000',
+      profitLimitPriceMicros: '103200000',
+    } as const
+    const zeroLatestFor =
+      (predicate: (sym: string) => boolean) =>
+      (history: NonNullable<ReturnType<typeof makeScaleFixture>['observation']['payload']['xenonHistory']>) =>
+        history.map((day, idx) =>
+          idx !== history.length - 1
+            ? day
+            : {
+                ...day,
+                symbols: Object.fromEntries(
+                  Object.entries(day.symbols).map(([sym, stats]) => [
+                    sym,
+                    { ...stats, rangeBps: predicate(sym) ? 0 : 200 },
+                  ]),
+                ),
+              },
+        )
+
+    // 1. Proven already-filled F1 pair on all-corrupt range history preserves exact held lineage with zero pending orders.
+    const pairFixture = makeScaleFixture({
+      minute: 2,
+      trending: true,
+      initialHalfSpreadUsd: 0.01,
+      heldPositions: [metaShort, nvdaLong],
+      xenonFilledSymbols: ['META', 'NVDA'],
+    })
+    const pairObs = {
+      ...pairFixture.owned.verified,
+      xenonHistory: zeroLatestFor(() => true)(pairFixture.observation.payload.xenonHistory!),
+    }
+    const pairPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(pairObs, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(
+      pairPlan.fullOriginatingOrders.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.side}:${o.symbol}` : o.tag)),
+    ).toEqual(['F1_MEGA_HEDGE:SHORT:META', 'F1_DIR_SEMI:LONG:NVDA'])
+    expect(pairPlan.orders).toEqual([])
+    expect(pairPlan.featureContexts).toEqual([])
+
+    // 2. Partial proven fill (META SHORT with corrupt range, healthy unpinned peers) keeps META pinned and never re-emits it as pending.
+    const partialFixture = makeScaleFixture({
+      minute: 2,
+      trending: true,
+      initialHalfSpreadUsd: 0.01,
+      heldPositions: [metaShort],
+      xenonFilledSymbols: ['META'],
+    })
+    const partialObs = {
+      ...partialFixture.owned.verified,
+      xenonHistory: zeroLatestFor((sym) => sym === 'META')(partialFixture.observation.payload.xenonHistory!),
+    }
+    const partialPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(partialObs, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(
+      partialPlan.fullOriginatingOrders.some(
+        (o) => o.action === 'ENTER' && o.tag === 'F1_MEGA_HEDGE' && o.side === 'SHORT' && o.symbol === 'META',
+      ),
+    ).toBe(true)
+    expect(partialPlan.orders.map((o) => (o.action === 'ENTER' ? o.symbol : ''))).not.toContain('META')
+    expect(partialPlan.orders.length).toBeGreaterThan(0)
+    expect(partialPlan.featureContexts.map((c) => c.order.symbol)).not.toContain('META')
+    for (const ctx of partialPlan.featureContexts) {
+      expect(Number.isFinite(ctx.atr10Bps) && ctx.atr10Bps > 0).toBe(true)
+    }
+
+    // 3. Lone held directional on all-corrupt history emits zero fresh/phantom orders and zero unpinned additions
+    // (compatible with #17892 preserving held lineage without creating new orphan exposure).
+    const loneFixture = makeScaleFixture({
+      minute: 2,
+      trending: true,
+      initialHalfSpreadUsd: 0.01,
+      heldPositions: [nvdaLong],
+      xenonFilledSymbols: ['NVDA'],
+    })
+    const loneObs = {
+      ...loneFixture.owned.verified,
+      xenonHistory: zeroLatestFor(() => true)(loneFixture.observation.payload.xenonHistory!),
+    }
+    const lonePlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(loneObs, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(lonePlan.orders).toEqual([])
+    expect(lonePlan.featureContexts).toEqual([])
+    expect(
+      lonePlan.fullOriginatingOrders.every((o) => o.action === 'ENTER' && o.symbol === 'NVDA' && o.side === 'LONG'),
+    ).toBe(true)
+
+    // 3b. Unpinned opening with only megacaps corrupt or only directional names corrupt emits zero orphan orders.
+    const unpinnedFixture = makeScaleFixture({
+      minute: 1,
+      trending: true,
+      initialHalfSpreadUsd: 0.01,
+    })
+    for (const corruptPred of [
+      (sym: string) => portfolioRiskClusterForSymbol(sym) === 'MEGACAP_TECH',
+      (sym: string) => {
+        const cluster = portfolioRiskClusterForSymbol(sym)
+        return cluster === 'SEMICONDUCTORS' || cluster === 'BROAD_INDEX'
+      },
+    ]) {
+      const obs = {
+        ...unpinnedFixture.owned.verified,
+        xenonHistory: zeroLatestFor(corruptPred)(unpinnedFixture.observation.payload.xenonHistory!),
+      }
+      const plan = Result.getOrThrow(
+        evaluateXenonPlanWithFullBasket(obs, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+      )
+      expect(plan.fullOriginatingOrders).toEqual([])
+      expect(plan.orders).toEqual([])
+      expect(plan.featureContexts).toEqual([])
+    }
+
+    // 4. P2 plan, grace plan, and rolling continuation enforce >20bp floor (reject 0/15/18/20bp) and admit real CALM ranges (55.3bp -> CALM).
+    const withUniformRange = (
+      history: NonNullable<ReturnType<typeof makeScaleFixture>['observation']['payload']['xenonHistory']>,
+      rangeBps: number,
+    ) =>
+      history.map((day) => ({
+        ...day,
+        symbols: Object.fromEntries(Object.entries(day.symbols).map(([sym, stats]) => [sym, { ...stats, rangeBps }])),
+      }))
+    const p2PlanFixture = makeObservedEntryFixture({
+      minute: 60,
+      retFor: (sym) => (sym === 'AMD' || sym === 'QQQ' ? 20 : 15),
+    })
+    const p2GraceFixture = makeObservedEntryFixture({
+      minute: 61,
+      retFor: (sym) => (sym === 'AMD' || sym === 'QQQ' ? 20 : 15),
+    })
+    const graceInput = {
+      symbol: 'AMD',
+      side: 'LONG' as const,
+      protocol: p2GraceFixture.protocol,
+      manifest: p2GraceFixture.snapshot.manifest,
+      bars: p2GraceFixture.snapshot.bars,
+      latestQuotes: p2GraceFixture.snapshot.latestQuotes,
+      open: openMs,
+      minute: 61,
+      originatingMinute: 60,
+    }
+    for (const rejectedRange of [0, 15, 18, 20]) {
+      const rejectedHistory = withUniformRange(p2GraceFixture.observation.payload.xenonHistory!, rejectedRange)
+      expect(observedRollingContinuationRejection({ ...graceInput, xenonHistory: rejectedHistory })).toContain(
+        'volatility',
+      )
+      const rejectedPlan = Result.getOrThrow(
+        evaluateXenonPlanWithFullBasket(
+          { ...p2PlanFixture.owned.verified, xenonHistory: rejectedHistory },
+          { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS },
+        ),
+      )
+      expect(rejectedPlan.orders).toEqual([])
+      const rejectedGrace = Result.getOrThrow(
+        evaluateXenonPlanWithFullBasket(
+          { ...p2GraceFixture.owned.verified, xenonHistory: rejectedHistory },
+          { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS },
+        ),
+      )
+      expect(rejectedGrace.orders).toEqual([])
+    }
+    const realCalmHistory = withUniformRange(p2GraceFixture.observation.payload.xenonHistory!, 55.3)
+    const zeroHistory = zeroLatestFor((sym) => sym === 'AMD')(realCalmHistory)
+    expect(observedRollingContinuationRejection({ ...graceInput, xenonHistory: realCalmHistory })).toBeUndefined()
+    expect(observedRollingContinuationRejection({ ...graceInput, xenonHistory: zeroHistory })).toContain('volatility')
+    const calmP2PlanObs = { ...p2PlanFixture.owned.verified, xenonHistory: realCalmHistory }
+    const calmP2Plan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(calmP2PlanObs, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(calmP2Plan.orders.length).toBeGreaterThan(0)
+    for (const ctx of calmP2Plan.featureContexts) {
+      expect(ctx.atr10Bps).toBe(55.3)
+      const entryInput = Result.getOrThrow(xenonV59RequestFromObservation(calmP2PlanObs, ctx))
+      const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(entryInput.input))
+      expect(built.jevRequest.state.candidate.volatilityRegime).toBe('CALM')
+    }
+    const calmP2Grace = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(
+        { ...p2GraceFixture.owned.verified, xenonHistory: realCalmHistory },
+        { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS },
+      ),
+    )
+    expect(calmP2Grace.orders.length).toBeGreaterThan(0)
+  })
+
+  test('Dec 29 preflight keeps rqBps at QQQ (+3.4bp) across fill history, cooldown, held exposure, and borrow failure', async () => {
+    const retFor = (symbol: string) => (symbol === 'QQQ' ? 3.4 : symbol === 'IWM' ? -13.5 : 8.2)
+    const tighterQqq = (quote: RawFixtureQuote, close: number) => {
+      const half = quote.symbol === 'IWM' ? 0.02 : 0.01
+      return { ...quote, bidPrice: close - half, askPrice: close + half, bidSize: 500, askSize: 700 }
+    }
+    const variants: readonly {
+      readonly label: string
+      readonly fixture: ReturnType<typeof makeObservedEntryFixture>
+      readonly options: JevTradingSignalOptions
+    }[] = [
+      {
+        label: 'clean',
+        fixture: makeObservedEntryFixture({ minute: 180, retFor, transformQuote: tighterQqq }),
+        options: { featureFlags: OBSERVED_ON_FLAGS },
+      },
+      {
+        label: 'losing QQQ LONG fill history',
+        fixture: makeObservedEntryFixture({ minute: 180, retFor, transformQuote: tighterQqq }),
+        options: {
+          featureFlags: OBSERVED_ON_FLAGS,
+          sessionClosedRoundTrips: [{ symbol: 'QQQ', side: 'LONG', netPnlMicros: '-25000000', closedAt: at(120) }],
+        },
+      },
+      {
+        label: 'QQQ LONG post-stop cooldown',
+        fixture: makeObservedEntryFixture({
+          minute: 180,
+          retFor,
+          transformQuote: tighterQqq,
+          sessionStoppedSides: [{ symbol: 'QQQ', side: 'LONG', stoppedAt: at(120) }],
+        }),
+        options: { featureFlags: OBSERVED_ON_FLAGS },
+      },
+      {
+        label: 'QQQ open exposure',
+        fixture: makeObservedEntryFixture({
+          minute: 180,
+          retFor,
+          transformQuote: tighterQqq,
+          heldPosition: { symbol: 'QQQ', side: 'LONG' },
+        }),
+        options: { featureFlags: OBSERVED_ON_FLAGS },
+      },
+      {
+        label: 'QQQ cooldown plus IWM borrow failure',
+        fixture: makeObservedEntryFixture({
+          minute: 180,
+          retFor,
+          transformQuote: tighterQqq,
+          sessionStoppedSides: [{ symbol: 'QQQ', side: 'LONG', stoppedAt: at(120) }],
+          mutateShortEligibility: (facts) => ({
+            ...facts,
+            IWM: { ...facts['IWM']!, easyToBorrow: false },
+          }),
+        }),
+        options: { featureFlags: OBSERVED_ON_FLAGS },
+      },
+    ]
+
+    for (const { label, fixture, options } of variants) {
+      const preOpts = Result.getOrThrow(
+        resolveXenonV59LiveSignalOptions(fixture.owned.verified, undefined, options, 'preflight'),
+      )
+      const prePlan = Result.getOrThrow(
+        evaluateXenonPlanWithFullBasket(fixture.owned.verified, { ...preOpts, featureFlags: OBSERVED_ON_FLAGS }),
+      )
+      expect(prePlan.rqBps, label).toBeCloseTo(3.4, 6)
+      expect(prePlan.orders, label).toEqual([])
+      expect(prePlan.observedP2ShortPeers, label).toEqual([])
+
+      const verifiedOpts = Result.getOrThrow(
+        resolveXenonV59LiveSignalOptions(fixture.owned.verified, undefined, options, 'verified'),
+      )
+      const verifiedPlan = Result.getOrThrow(
+        evaluateXenonPlanWithFullBasket(fixture.owned.verified, { ...verifiedOpts, featureFlags: OBSERVED_ON_FLAGS }),
+      )
+      expect(verifiedPlan.rqBps, label).toBeCloseTo(3.4, 6)
+      expect(verifiedPlan.orders, label).toEqual([])
+
+      const events: (string | readonly string[])[] = []
+      const loaded = await Effect.runPromise(
+        loadNativeEntryObservation(
+          {
+            cycleId: fixture.observation.payload.cycleId,
+            authorityGenerationHash: fixture.observation.payload.authorityGenerationHash,
+            protocol: fixture.protocol,
+            portfolio: fixture.portfolio,
+            xenonHistory: fixture.observation.payload.xenonHistory!,
+          },
+          fixture.snapshot.manifest.rangeEndAt,
+          Effect.sync(() => {
+            events.push('snapshot')
+            return fixture.snapshot
+          }),
+          (symbols) => {
+            events.push(symbols)
+            const facts = fixture.observation.payload.equityShortEligibility
+            return Effect.succeed(
+              facts === undefined
+                ? undefined
+                : Object.fromEntries(Object.entries(facts).filter(([symbol]) => symbols.includes(symbol))),
+            )
+          },
+          undefined,
+          options,
+        ).pipe(
+          Effect.provideService(CandidateObservationStore, {
+            record: () => Effect.die('unexpected write'),
+            latestJevWindowEnd: () => Effect.succeed(Option.none()),
+            readXenonWindow: () => Effect.succeed(null),
+          }),
+        ),
+      )
+      expect(events, label).toEqual(['snapshot'])
+      const batch = prepareObservedBatchRequests({ ...fixture, owned: loaded.source }, options)
+      expect(batch.requestedSymbols, label).toEqual([])
+    }
+  }, 30_000)
+
+  test('unshortable QQQ keeps admitted SHORT rqBps anchored at QQQ, substitutes IWM, and replays cleanly', () => {
+    const retFor = (symbol: string) =>
+      symbol === 'QQQ' ? -35 : symbol === 'IWM' ? -25 : symbol === 'AMD' ? -110 : symbol === 'MSFT' ? -95 : -15
+    const tighterQqq = (quote: RawFixtureQuote, close: number) => {
+      const half = quote.symbol === 'IWM' ? 0.02 : 0.01
+      return { ...quote, bidPrice: close - half, askPrice: close + half, bidSize: 500, askSize: 700 }
+    }
+    const fixture = makeObservedEntryFixture({
+      minute: 180,
+      retFor,
+      shortAllowed: true,
+      transformQuote: tighterQqq,
+      mutateShortEligibility: (facts) => ({
+        ...facts,
+        QQQ: { ...facts['QQQ']!, easyToBorrow: false },
+      }),
+    })
+    const opts: JevTradingSignalOptions = { featureFlags: OBSERVED_ON_FLAGS }
+    const preOpts = Result.getOrThrow(
+      resolveXenonV59LiveSignalOptions(fixture.owned.verified, undefined, opts, 'preflight'),
+    )
+    const prePlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(fixture.owned.verified, { ...preOpts, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(prePlan.rqBps).toBeCloseTo(-35, 6)
+    expect(prePlan.observedP2ShortPeers).toContain('IWM')
+
+    const verifiedOpts = Result.getOrThrow(
+      resolveXenonV59LiveSignalOptions(fixture.owned.verified, undefined, opts, 'verified'),
+    )
+    const verifiedPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(fixture.owned.verified, { ...verifiedOpts, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(verifiedPlan.rqBps).toBeCloseTo(-35, 6)
+    expect(verifiedPlan.orders.map((order) => order.symbol)).toEqual(['AMD', 'MSFT', 'IWM'])
+
+    const batch = prepareObservedBatchRequests(fixture, opts)
+    expect(batch.requestedSymbols).toEqual(['AMD', 'IWM', 'MSFT'])
+    expect(batch.requestedSymbols).not.toContain('QQQ')
+    const replay = Result.getOrThrow(
+      reproduceJevTradingSignalBatchEvidence(fixture.observation.payload, batch.plan, opts),
+    )
+    expect(replay.plan.batchId).toBe(batch.plan.batchId)
+  })
+
+  test('stale, future, and excluded QQQ quotes still disqualify QQQ as the observed P2 benchmark', () => {
+    const baseOpts = {
+      minute: 180,
+      protocol: candidateJevProtocolV60Document,
+      defaultRet30Bps: -15,
+      ret30Bps: { QQQ: 35, IWM: -20, AMD: -80, MSFT: -70 },
+    } as const
+    const cases: readonly { readonly label: string; readonly obs: ReturnType<typeof makeObservation> }[] = [
+      {
+        label: 'stale QQQ quote',
+        obs: makeObservation({
+          ...baseOpts,
+          maximumQuoteAgeMs: 5_000,
+          quoteEventAt: { QQQ: at(180, 50_000) },
+          quoteIngestedAt: { QQQ: at(180, 50_000) },
+        }),
+      },
+      {
+        label: 'future QQQ eventAt',
+        obs: makeObservation({
+          ...baseOpts,
+          quoteEventAt: { QQQ: at(181, 2_000) },
+          quoteIngestedAt: { QQQ: at(181, 500) },
+        }),
+      },
+      {
+        label: 'future QQQ ingestedAt',
+        obs: makeObservation({
+          ...baseOpts,
+          quoteEventAt: { QQQ: at(181, 500) },
+          quoteIngestedAt: { QQQ: at(181, 2_000) },
+        }),
+      },
+      {
+        label: 'excluded QQQ candidate',
+        obs: makeObservation({
+          ...baseOpts,
+          candidateExclusions: [{ symbol: 'QQQ', reason: 'freshness', message: 'stale quote' }],
+        }),
+      },
+    ]
+
+    for (const { label, obs } of cases) {
+      const plan = Result.getOrThrow(
+        evaluateXenonPlanWithFullBasket(obs, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+      )
+      expect(plan.rqBps, label).toBeCloseTo(-20, 6)
+      expect(
+        plan.orders.map((order) => order.symbol),
+        label,
+      ).toEqual(['AMD', 'MSFT', 'IWM'])
+    }
+  })
+})
+
+describe('V60 observed P2 technical completeness ranking end-to-end', () => {
+  const gapScalar = { status: TechnicalReadiness.Gap, value: null } as const
+  const warmingScalar = { status: TechnicalReadiness.Warming, value: null } as const
+
+  const partialTechnicalValues = (
+    kind: 'complete' | 'five-ready' | 'two-ready' | 'warmup-13',
+  ): TechnicalMarketFeature['material']['values'] => {
+    if (kind === 'complete') return DEFAULT_ABLATION_TECHNICAL_VALUES
+    if (kind === 'warmup-13') {
+      return {
+        ...DEFAULT_ABLATION_TECHNICAL_VALUES,
+        realizedVolatility60ReturnsPpm: warmingScalar,
+      }
+    }
+    if (kind === 'five-ready') {
+      return {
+        ...DEFAULT_ABLATION_TECHNICAL_VALUES,
+        ema12PriceMicros: gapScalar,
+        ema26PriceMicros: gapScalar,
+        macdPriceMicros: gapScalar,
+        macdSignalPriceMicros: gapScalar,
+        macdHistogramPriceMicros: gapScalar,
+        rsi14Micros: gapScalar,
+        weightedCloseSessionPriceMicros: gapScalar,
+        vwapSessionPriceMicros: gapScalar,
+        realizedVolatility60ReturnsPpm: warmingScalar,
+      }
+    }
+    return {
+      ...DEFAULT_ABLATION_TECHNICAL_VALUES,
+      ema12PriceMicros: gapScalar,
+      ema26PriceMicros: gapScalar,
+      macdPriceMicros: gapScalar,
+      macdSignalPriceMicros: gapScalar,
+      macdHistogramPriceMicros: gapScalar,
+      rsi14Micros: gapScalar,
+      bollingerMiddlePriceMicros: gapScalar,
+      bollingerUpperPriceMicros: gapScalar,
+      bollingerLowerPriceMicros: gapScalar,
+      weightedClose5mPriceMicros: gapScalar,
+      vwap5mPriceMicros: gapScalar,
+      weightedCloseSessionPriceMicros: gapScalar,
+      vwapSessionPriceMicros: gapScalar,
+      realizedVolatility60ReturnsPpm: warmingScalar,
+    }
+  }
+
+  const attachMultipleTechnical =
+    (
+      entries: readonly {
+        readonly symbol: string
+        readonly values: TechnicalMarketFeature['material']['values']
+        readonly barSlice?: (bars: readonly IntradayBar[]) => readonly IntradayBar[]
+        readonly computedAtOffsetMs?: number
+        readonly availableAtOffsetMs?: number
+      }[],
+    ): NonNullable<Parameters<typeof makeObservedEntryFixture>[0]>['patchCut'] & {} =>
+    (cut: StreamingFixtureCut, { query, bars, endMs, observedAt }) => {
+      let projection: StreamingFixtureCut['projection'] = {
+        ...cut.projection,
+        technicalTopic: TECHNICAL_FEATURES_TOPIC,
+      }
+      const rollingTopic = cut.projection.features.get(entries[0]!.symbol)![0]!.topic
+      const baseMs = Date.parse(observedAt)
+      for (const [idx, entry] of entries.entries()) {
+        const rawSymbolBars = bars.filter((b) => b.symbol === entry.symbol).map((b) => ({ ...b }))
+        const selectedBars = (entry.barSlice ? entry.barSlice(rawSymbolBars) : rawSymbolBars).toSorted(
+          (left, right) => Date.parse(left.eventAt) - Date.parse(right.eventAt),
+        )
+        const symbolBars = cut.projection.bars
+          .get(entry.symbol)!
+          .filter((row) => selectedBars.some((sb) => Date.parse(sb.eventAt) === Date.parse(row.value.eventAt)))
+          .map((row) => row.value)
+          .toSorted((left, right) => Date.parse(left.eventAt) - Date.parse(right.eventAt))
+        const computedAtMs = baseMs + (entry.computedAtOffsetMs ?? 0)
+        const availableAtMs = baseMs + (entry.availableAtOffsetMs ?? 0)
+        const material = {
+          ...technicalFixture.material,
+          symbol: entry.symbol,
+          universeId: query.universeId,
+          universeSymbolHash: query.universeSymbolHash,
+          sessionDate: query.sessionDate,
+          windowStartMs: openMs,
+          windowEndMs: endMs,
+          inputs: symbolBars.map((bar) => ({
+            eventTimeNanos: String(BigInt(Date.parse(bar.eventAt)) * 1_000_000n),
+            ingestionTimeNanos: String(BigInt(Date.parse(bar.ingestedAt)) * 1_000_000n),
+            sourceTopic: bar.sourceTopic,
+            sourcePartition: bar.sourcePartition,
+            sourceOffset: bar.sourceOffset,
+            contentHash: Result.getOrThrow(featureBarContentHash(bar)),
+          })),
+          values: entry.values,
+        }
+        const feature = Result.getOrThrow(
+          decodeTechnicalMarketFeature({
+            material,
+            featureId: Result.getOrThrow(canonicalHashV1Result(material)),
+            producerRevision: `techearly-${idx}`,
+            computedAtMs,
+          }),
+        )
+        projection = incorporateMarketRecord(
+          projection,
+          {
+            topic: TECHNICAL_FEATURES_TOPIC,
+            partition: 0,
+            offset: String(idx),
+            value: JSON.stringify(feature),
+          },
+          {
+            universeId: query.universeId,
+            universeSymbolHash: query.universeSymbolHash,
+            symbols: query.universe,
+            topics: { ...query.sourceTopics, features: rollingTopic, technicalFeatures: TECHNICAL_FEATURES_TOPIC },
+          },
+          availableAtMs,
+        )
+      }
+      const endOffset = String(entries.length)
+      return {
+        ...cut,
+        projection,
+        positions: [...cut.positions, { topic: TECHNICAL_FEATURES_TOPIC, partition: 0, offset: endOffset }].toSorted(
+          (a, b) => a.topic.localeCompare(b.topic),
+        ),
+        bootstrap: {
+          ...cut.bootstrap,
+          partitions: [
+            ...cut.bootstrap.partitions,
+            { topic: TECHNICAL_FEATURES_TOPIC, partition: 0, logStartOffset: '0', startOffset: '0', endOffset },
+          ].toSorted((a, b) => a.topic.localeCompare(b.topic)),
+        },
+      }
+    }
+
+  const TWO_READY_VALUES: TechnicalMarketFeature['material']['values'] = {
+    ...DEFAULT_ABLATION_TECHNICAL_VALUES,
+    ema12PriceMicros: gapScalar,
+    ema26PriceMicros: gapScalar,
+    macdPriceMicros: gapScalar,
+    macdSignalPriceMicros: gapScalar,
+    macdHistogramPriceMicros: gapScalar,
+    rsi14Micros: gapScalar,
+    bollingerMiddlePriceMicros: gapScalar,
+    bollingerUpperPriceMicros: gapScalar,
+    bollingerLowerPriceMicros: gapScalar,
+    weightedCloseSessionPriceMicros: gapScalar,
+    vwapSessionPriceMicros: gapScalar,
+    realizedVolatility60ReturnsPpm: gapScalar,
+  }
+
+  // Same tape: AMD (110bp) > AVGO (60bp) in semis, QQQ (35bp) > IWM (25bp) in ETFs, MSFT (90bp) in megas.
+  const TECHARLY_RET = (symbol: string): number => {
+    if (symbol === 'AMD') return 110
+    if (symbol === 'AVGO') return 60
+    if (symbol === 'MSFT') return 90
+    if (symbol === 'QQQ') return 35
+    if (symbol === 'IWM') return 25
+    return 15
+  }
+
+  test('same tape selects COMPLETE AVGO/IWM before Jev when AMD/QQQ have gapped or missing technicals, preserving rqBps and cold replay', () => {
+    const opts: JevTradingSignalOptions = { featureFlags: OBSERVED_ON_FLAGS }
+    const control = makeObservedEntryFixture({ minute: 180, retFor: TECHARLY_RET })
+    const controlBatch = prepareObservedBatchRequests(control, opts)
+    expect(controlBatch.requestedSymbols.toSorted()).toEqual(['AMD', 'MSFT', 'QQQ'])
+
+    const treated = makeObservedEntryFixture({
+      minute: 180,
+      retFor: TECHARLY_RET,
+      // Real bar gaps: AMD drops m=170 (inside 20m tail, outside 5m tail -> 2/14 ready); QQQ drops m=175 (exact 5m tail -> 2/14 ready).
+      filterBars: (bar) => {
+        const m = Math.round((Date.parse(bar.eventAt) - openMs) / 60_000)
+        if (bar.symbol === 'AMD' && m === 170) return false
+        if (bar.symbol === 'QQQ' && m === 175) return false
+        return true
+      },
+      patchCut: attachMultipleTechnical([
+        { symbol: 'AVGO', values: partialTechnicalValues('complete') },
+        { symbol: 'IWM', values: partialTechnicalValues('complete') },
+        {
+          symbol: 'AMD',
+          values: TWO_READY_VALUES,
+        },
+        { symbol: 'QQQ', values: TWO_READY_VALUES },
+      ]),
+    })
+    // Confirm real technical completeness helper matches our expectations.
+    const treatedPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(treated.owned.verified, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(treatedPlan.rqBps).toBeCloseTo(35, 6)
+    expect(treatedPlan.orders.map((o) => o.symbol)).toEqual(['AVGO', 'MSFT', 'IWM'])
+
+    const treatedBatch = prepareObservedBatchRequests(treated, opts)
+    expect(treatedBatch.requestedSymbols.toSorted()).toEqual(['AVGO', 'IWM', 'MSFT'])
+    for (const sym of ['AVGO', 'IWM'] as const) {
+      const req = treatedBatch.builtBySymbol.get(sym)!.jevRequest
+      expect(lintV59XenonJevRequest(req)).toEqual([])
+      const obs = (req.state.candidate as { readonly observedMarket?: ObservedMarket }).observedMarket
+      expect(obs?.technicalAvailability).toBe('COMPLETE')
+    }
+    const replayedBatch = Result.getOrThrow(
+      reproduceJevTradingSignalBatchEvidence(treated.observation.payload, treatedBatch.plan, opts),
+    )
+    expect(replayedBatch.plan.batchId).toBe(treatedBatch.plan.batchId)
+    for (const candidate of treatedBatch.plan.candidates) {
+      if (candidate.status !== JevCandidatePlanStatus.Requested) continue
+      const replayedReq = Result.getOrThrow(
+        reproduceJevRequestFromObservation(candidate.request, treated.observation.payload, opts),
+      )
+      expect(replayedReq.requestHash).toBe(candidate.request.requestHash)
+    }
+
+    // All-COMPLETE control restores pure score ranking (AMD/MSFT/QQQ).
+    const allComplete = makeObservedEntryFixture({
+      minute: 180,
+      retFor: TECHARLY_RET,
+      patchCut: attachMultipleTechnical([
+        { symbol: 'AMD', values: partialTechnicalValues('complete') },
+        { symbol: 'AVGO', values: partialTechnicalValues('complete') },
+        { symbol: 'QQQ', values: partialTechnicalValues('complete') },
+        { symbol: 'IWM', values: partialTechnicalValues('complete') },
+      ]),
+    })
+    const allCompleteBatch = prepareObservedBatchRequests(allComplete, opts)
+    expect(allCompleteBatch.requestedSymbols.toSorted()).toEqual(['AMD', 'MSFT', 'QQQ'])
+  })
+
+  test('early warmup (m=45) prefers 13/13 PARTIAL_WARMING AVGO over gapped AMD while keeping RV60 honestly WARMING', () => {
+    const opts: JevTradingSignalOptions = { featureFlags: OBSERVED_ON_FLAGS }
+    const fixture = makeObservedEntryFixture({
+      minute: 45,
+      retFor: TECHARLY_RET,
+      filterBars: (bar) => {
+        const m = Math.round((Date.parse(bar.eventAt) - openMs) / 60_000)
+        // Drop bar 40 on AMD so rolling 20m Bollinger and recursive indicators are GAP.
+        return !(bar.symbol === 'AMD' && m === 40)
+      },
+      patchCut: attachMultipleTechnical([
+        { symbol: 'AVGO', values: partialTechnicalValues('warmup-13') },
+        {
+          symbol: 'AMD',
+          values: {
+            ...DEFAULT_ABLATION_TECHNICAL_VALUES,
+            ema12PriceMicros: gapScalar,
+            ema26PriceMicros: gapScalar,
+            macdPriceMicros: gapScalar,
+            macdSignalPriceMicros: gapScalar,
+            macdHistogramPriceMicros: gapScalar,
+            rsi14Micros: gapScalar,
+            bollingerMiddlePriceMicros: gapScalar,
+            bollingerUpperPriceMicros: gapScalar,
+            bollingerLowerPriceMicros: gapScalar,
+            weightedCloseSessionPriceMicros: gapScalar,
+            vwapSessionPriceMicros: gapScalar,
+            realizedVolatility60ReturnsPpm: warmingScalar,
+          },
+        },
+      ]),
+    })
+    const batch = prepareObservedBatchRequests(fixture, opts)
+    expect(batch.requestedSymbols).toContain('AVGO')
+    expect(batch.requestedSymbols).not.toContain('AMD')
+    const avgoObs = (
+      batch.builtBySymbol.get('AVGO')!.jevRequest.state.candidate as { readonly observedMarket?: ObservedMarket }
+    ).observedMarket
+    expect(avgoObs?.technicalAvailability).toBe('PARTIAL_WARMING')
+    expect(avgoObs?.realizedVolatility).toBe('WARMING')
+  })
+
+  test('future-dated or mismatched technical receipt fails closed to unobserved and cannot displace AMD', () => {
+    // Future computedAtMs (+1000ms past observedAt) must be rejected by verifiedTechnical -> AVGO is null -> AMD wins.
+    const futureComputed = makeObservedEntryFixture({
+      minute: 180,
+      retFor: TECHARLY_RET,
+      patchCut: attachMultipleTechnical([
+        { symbol: 'AVGO', values: partialTechnicalValues('complete'), computedAtOffsetMs: 1_000 },
+      ]),
+    })
+    const futurePlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(futureComputed.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: OBSERVED_ON_FLAGS,
+      }),
+    )
+    expect(futurePlan.orders.map((o) => o.symbol)).toEqual(['AMD', 'MSFT', 'QQQ'])
+
+    // Future availableAtMs (+1000ms past observedAt) excludes receipt from streaming cut -> AMD wins.
+    const futureAvailable = makeObservedEntryFixture({
+      minute: 180,
+      retFor: TECHARLY_RET,
+      patchCut: attachMultipleTechnical([
+        { symbol: 'AVGO', values: partialTechnicalValues('complete'), availableAtOffsetMs: 1_000 },
+      ]),
+    })
+    const availPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(futureAvailable.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: OBSERVED_ON_FLAGS,
+      }),
+    )
+    expect(availPlan.orders.map((o) => o.symbol)).toEqual(['AMD', 'MSFT', 'QQQ'])
+
+    // Direct helper check: bar close mismatch fails closed to null.
+    const validFx = makeObservedEntryFixture({
+      minute: 180,
+      retFor: TECHARLY_RET,
+      attachTechnicalSymbol: 'AVGO',
+    })
+    const avgoBars = validFx.snapshot.bars.filter((b) => b.symbol === 'AVGO')
+    const avgoReceipt = validFx.snapshot.manifest.streaming.technical!.features[0]!
+    const tamperedBars = avgoBars.map((b, i) => (i === avgoBars.length - 1 ? { ...b, close: b.close + 0.5 } : b))
+    expect(
+      computeObservedTechnicalCompleteness({
+        technical: avgoReceipt.value,
+        technicalAvailableAtMs: avgoReceipt.availableAtMs,
+        symbol: 'AVGO',
+        sessionDate,
+        windowStartMs: openMs,
+        windowEndMs: Date.parse(validFx.snapshot.manifest.rangeEndAt),
+        observedAt: validFx.snapshot.manifest.observedAt,
+        observedAtMs: Date.parse(validFx.snapshot.manifest.observedAt),
+        lastBarAtMs: Date.parse(avgoBars.at(-1)!.eventAt),
+        lastCloseMicros: BigInt(Math.round(avgoBars.at(-1)!.close * 1_000_000)),
+        hasMinuteGaps: false,
+        bars: tamperedBars,
+      }),
+    ).toBeNull()
+  })
+
+  test('SHORT side preflight includes both complete and gapped borrow peers, and unshortable complete peer falls back to gapped peer', () => {
+    const shortRet = (symbol: string): number => -TECHARLY_RET(symbol)
+    const opts: JevTradingSignalOptions = { featureFlags: OBSERVED_ON_FLAGS }
+    const tighterQqq = (quote: RawFixtureQuote, close: number) =>
+      quote.symbol === 'QQQ'
+        ? { ...quote, bidPrice: close - 0.005, askPrice: close + 0.005, bidSize: 500, askSize: 700 }
+        : { ...quote, bidPrice: close - 0.01, askPrice: close + 0.01, bidSize: 500, askSize: 700 }
+    const techPatch = attachMultipleTechnical([
+      { symbol: 'AVGO', values: partialTechnicalValues('complete') },
+      { symbol: 'IWM', values: partialTechnicalValues('complete') },
+    ])
+    // Before borrow facts are loaded, preflight must include BOTH complete (AVGO, IWM) and gapped (AMD, QQQ) peers.
+    const preFixture = makeObservedEntryFixture({
+      minute: 180,
+      retFor: shortRet,
+      omitShortEligibility: true,
+      transformQuote: tighterQqq,
+      patchCut: techPatch,
+    })
+    const preOpts = Result.getOrThrow(
+      resolveXenonV59LiveSignalOptions(preFixture.owned.verified, undefined, opts, 'preflight'),
+    )
+    const prePlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(preFixture.owned.verified, { ...preOpts, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(prePlan.rqBps).toBeCloseTo(-35, 6)
+    expect(prePlan.observedP2ShortPeers).toContain('AVGO')
+    expect(prePlan.observedP2ShortPeers).toContain('AMD')
+    expect(prePlan.observedP2ShortPeers).toContain('IWM')
+    expect(prePlan.observedP2ShortPeers).toContain('QQQ')
+
+    const fixture = makeObservedEntryFixture({
+      minute: 180,
+      retFor: shortRet,
+      shortAllowed: true,
+      transformQuote: tighterQqq,
+      mutateShortEligibility: (facts) => ({
+        ...facts,
+        AVGO: { ...facts['AVGO']!, easyToBorrow: false },
+      }),
+      patchCut: techPatch,
+    })
+    const verifiedOpts = Result.getOrThrow(
+      resolveXenonV59LiveSignalOptions(fixture.owned.verified, undefined, opts, 'verified'),
+    )
+    const verifiedPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(fixture.owned.verified, { ...verifiedOpts, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(verifiedPlan.rqBps).toBeCloseTo(-35, 6)
+    // AVGO is unshortable so gapped AMD fills the semi slot; complete IWM fills the ETF slot.
+    expect(verifiedPlan.orders.map((o) => o.symbol)).toEqual(['AMD', 'MSFT', 'IWM'])
+  })
+
+  test('grace minute pins filled gapped leg, uses fresh m=61 technicals for unfilled slots, and adds no continuation/submit veto', async () => {
+    const opts: JevTradingSignalOptions = { featureFlags: OBSERVED_ON_FLAGS }
+    const fixture = makeObservedEntryFixture({
+      minute: 61,
+      retFor: TECHARLY_RET,
+      xenonFilledSymbols: ['AMD'],
+      heldPosition: { symbol: 'AMD', side: 'LONG' },
+      patchCut: attachMultipleTechnical([
+        { symbol: 'AVGO', values: partialTechnicalValues('complete') },
+        { symbol: 'IWM', values: partialTechnicalValues('complete') },
+      ]),
+    })
+    const batch = prepareObservedBatchRequests(fixture, opts)
+    // AMD is already filled/pinned so not re-requested; IWM (14/14) beats QQQ (missing) for unfilled ETF slot.
+    expect(batch.requestedSymbols).toEqual(['IWM', 'MSFT'])
+    expect(batch.requestedSymbols).not.toContain('QQQ')
+
+    const batchResult = await buildBatchResultForFixture(
+      {
+        ...fixture,
+        makePricingSnapshot: (_syms: readonly string[], observedAt: string) => ({
+          ...fixture.snapshot,
+          manifest: {
+            ...fixture.snapshot.manifest,
+            observedAt,
+            candidateExclusions: [],
+          },
+        }),
+      } as unknown as ReturnType<typeof makeScaleFixture>,
+      OBSERVED_ON_FLAGS,
+      {
+        responseFor: (_symbol, req) => makeV59Response(req, { catalyst: 0.9, excursion: 0.9 }),
+      },
+    )
+    const target = Result.getOrThrow(decideJevEntry(batchResult.evidence, { featureFlags: OBSERVED_ON_FLAGS }))
+    // No new veto on continuation or submit economics for gapped/missing technicals.
+    expect(rollingEntryRejection(target, fixture.snapshot)).toBeUndefined()
+    for (const sym of target.selectedSymbols) {
+      const submit = evaluateObservedP2SubmitEconomics({
+        symbol: sym,
+        side: 'LONG',
+        protocol: fixture.protocol,
+        decisionManifest: fixture.snapshot.manifest,
+        decisionBars: fixture.snapshot.bars,
+        pricingManifest: fixture.snapshot.manifest,
+        pricingQuote: fixture.snapshot.latestQuotes[sym],
+        ...(fixture.observation.payload.xenonHistory === undefined
+          ? {}
+          : { xenonHistory: fixture.observation.payload.xenonHistory }),
+      })
+      expect(submit.admitted).toBe(true)
+    }
+    const pricing = fixture.snapshot
+    expect(
+      Result.isSuccess(compileJevEntry(target, fixture.snapshot, pricing, { featureFlags: OBSERVED_ON_FLAGS })),
+    ).toBe(true)
+  })
+
+  test('keeps xenonObservedRanking=false, V59 PAPER, and V60 opening sleeves unaffected in selection order by asymmetric technicals', () => {
+    const patch = attachMultipleTechnical([
+      { symbol: 'AVGO', values: partialTechnicalValues('complete') },
+      { symbol: 'IWM', values: partialTechnicalValues('complete') },
+    ])
+    // 1. V60 with xenonObservedRanking=false: selection order and featureContexts identical
+    const v60NoTech = makeObservedEntryFixture({ minute: 180, retFor: TECHARLY_RET })
+    const v60WithTech = makeObservedEntryFixture({ minute: 180, retFor: TECHARLY_RET, patchCut: patch })
+    const offOpts: JevTradingSignalOptions = { featureFlags: OBSERVED_OFF_FLAGS }
+    expect(
+      Result.getOrThrow(xenonEntryOrdersWithFeatures(v60WithTech.owned.verified, { graceMinutes: 2, ...offOpts })),
+    ).toEqual(
+      Result.getOrThrow(xenonEntryOrdersWithFeatures(v60NoTech.owned.verified, { graceMinutes: 2, ...offOpts })),
+    )
+    expect(prepareObservedBatchRequests(v60WithTech, offOpts).requestedSymbols).toEqual(
+      prepareObservedBatchRequests(v60NoTech, offOpts).requestedSymbols,
+    )
+
+    // 2. V59 PAPER with xenonObservedRanking=true: selection order and featureContexts identical
+    const v59NoTech = makeObservedEntryFixture({
+      minute: 180,
+      retFor: TECHARLY_RET,
+      protocolDocument: candidateJevProtocolV59Document,
+    })
+    const v59WithTech = makeObservedEntryFixture({
+      minute: 180,
+      retFor: TECHARLY_RET,
+      protocolDocument: candidateJevProtocolV59Document,
+      patchCut: patch,
+    })
+    const onOpts: JevTradingSignalOptions = { featureFlags: OBSERVED_ON_FLAGS }
+    expect(
+      Result.getOrThrow(xenonEntryOrdersWithFeatures(v59WithTech.owned.verified, { graceMinutes: 2, ...onOpts })),
+    ).toEqual(Result.getOrThrow(xenonEntryOrdersWithFeatures(v59NoTech.owned.verified, { graceMinutes: 2, ...onOpts })))
+    expect(prepareObservedBatchRequests(v59WithTech, onOpts).requestedSymbols).toEqual(
+      prepareObservedBatchRequests(v59NoTech, onOpts).requestedSymbols,
+    )
+
+    // 3. V60 opening sleeves (m=1, m=29): selection order unaffected by valid warming technicals
+    const openingValues = (barCount: number): TechnicalMarketFeature['material']['values'] => ({
+      ema12PriceMicros: barCount >= 12 ? DEFAULT_ABLATION_TECHNICAL_VALUES.ema12PriceMicros : warmingScalar,
+      ema26PriceMicros: barCount >= 26 ? DEFAULT_ABLATION_TECHNICAL_VALUES.ema26PriceMicros : warmingScalar,
+      macdPriceMicros: barCount >= 34 ? DEFAULT_ABLATION_TECHNICAL_VALUES.macdPriceMicros : warmingScalar,
+      macdSignalPriceMicros: barCount >= 34 ? DEFAULT_ABLATION_TECHNICAL_VALUES.macdSignalPriceMicros : warmingScalar,
+      macdHistogramPriceMicros:
+        barCount >= 34 ? DEFAULT_ABLATION_TECHNICAL_VALUES.macdHistogramPriceMicros : warmingScalar,
+      rsi14Micros: barCount >= 15 ? DEFAULT_ABLATION_TECHNICAL_VALUES.rsi14Micros : warmingScalar,
+      bollingerMiddlePriceMicros:
+        barCount >= 20 ? DEFAULT_ABLATION_TECHNICAL_VALUES.bollingerMiddlePriceMicros : warmingScalar,
+      bollingerUpperPriceMicros:
+        barCount >= 20 ? DEFAULT_ABLATION_TECHNICAL_VALUES.bollingerUpperPriceMicros : warmingScalar,
+      bollingerLowerPriceMicros:
+        barCount >= 20 ? DEFAULT_ABLATION_TECHNICAL_VALUES.bollingerLowerPriceMicros : warmingScalar,
+      weightedClose5mPriceMicros:
+        barCount >= 5 ? DEFAULT_ABLATION_TECHNICAL_VALUES.weightedClose5mPriceMicros : warmingScalar,
+      weightedCloseSessionPriceMicros: DEFAULT_ABLATION_TECHNICAL_VALUES.weightedCloseSessionPriceMicros,
+      vwap5mPriceMicros: barCount >= 5 ? DEFAULT_ABLATION_TECHNICAL_VALUES.vwap5mPriceMicros : warmingScalar,
+      vwapSessionPriceMicros: DEFAULT_ABLATION_TECHNICAL_VALUES.vwapSessionPriceMicros,
+      realizedVolatility60ReturnsPpm: warmingScalar,
+    })
+    for (const minute of [1, 29] as const) {
+      const openPatch = attachMultipleTechnical([
+        { symbol: 'AVGO', values: openingValues(minute + 1) },
+        { symbol: 'IWM', values: openingValues(minute + 1) },
+      ])
+      const openNoTech = makeObservedEntryFixture({ minute, retFor: TECHARLY_RET })
+      const openWithTech = makeObservedEntryFixture({ minute, retFor: TECHARLY_RET, patchCut: openPatch })
+      const noTechSyms = Result.getOrThrow(
+        xenonOrders(openNoTech.owned.verified, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+      ).map((o) => o.symbol)
+      const withTechSyms = Result.getOrThrow(
+        xenonOrders(openWithTech.owned.verified, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+      ).map((o) => o.symbol)
+      expect(withTechSyms).toEqual(noTechSyms)
     }
   })
 })
