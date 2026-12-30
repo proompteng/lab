@@ -251,19 +251,43 @@ test('evaluates input-window gates, replica identity, de-duplication and alert d
   const premarket = group.rules.find(({ alert }) => alert === 'BaynPremarketReplayMissing')
   if (!premarket) throw new Error('Missing premarket alert')
   selected.push(premarket)
-  for (const [outcome, fires] of [
-    ['missing', true],
-    ['failure', true],
-    ['success', false],
+  for (const [name, jobSeries, fires] of [
+    ['missing', null, true],
+    [
+      'failure',
+      'ci_jobs_completed{workflow="bayn-premarket.yml",job_family="replay",event="workflow_dispatch",window="1h",outcome="failure"}',
+      true,
+    ],
+    [
+      'skipped',
+      'ci_jobs_completed{workflow="bayn-premarket.yml",job_family="replay",event="workflow_dispatch",window="1h",outcome="skipped"}',
+      true,
+    ],
+    [
+      'diagnostic-replay success cannot clear alert',
+      'ci_jobs_completed{workflow="bayn-premarket.yml",job_family="diagnostic-replay",event="workflow_dispatch",window="1h",outcome="success"}',
+      true,
+    ],
+    [
+      'preflight success cannot clear alert',
+      'ci_jobs_completed{workflow="bayn-premarket.yml",job_family="preflight",event="workflow_dispatch",window="1h",outcome="success"}',
+      true,
+    ],
+    [
+      'success',
+      'ci_jobs_completed{workflow="bayn-premarket.yml",job_family="replay",event="workflow_dispatch",window="1h",outcome="success"}',
+      false,
+    ],
   ] as const) {
     const values = series({ sessionOpen: '360+0x12' })
-    if (outcome !== 'missing')
+    if (jobSeries !== null) {
       values.push({
-        series: `ci_workflows_completed{workflow="bayn-premarket.yml",event="schedule",window="1h",outcome="${outcome}"}`,
+        series: jobSeries,
         values: '1+0x12',
       })
+    }
     cases.push({
-      name: `premarket run ${outcome}`,
+      name: `premarket run ${name}`,
       interval: '30s',
       input_series: values,
       alert_rule_test: [

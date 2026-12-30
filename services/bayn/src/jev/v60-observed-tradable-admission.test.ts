@@ -24,7 +24,9 @@ import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } f
 import { makeJevObservation, ownJevObservation } from './observation'
 import { decodeJevPortfolio, JevPurpose } from './portfolio'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
+import { isJevProtocolV60 } from './protocol-features'
 import { compileJevEntry, jevPricingQuery } from './runtime'
+import { v8PaperLimits } from '../risk/paper-limits'
 import {
   prepareJevTradingSignalBatch,
   reproduceJevRequestFromObservation,
@@ -253,6 +255,22 @@ const makeTradableFixture = (options: TradableFixtureOptions = {}) => {
     decodeJevPortfolio({
       purpose: JevPurpose.Entry,
       concurrentDisjointPositions: true,
+      ...(isJevProtocolV60(document)
+        ? {
+            entryRiskBudget: {
+              sessionDrawdown: {
+                highWaterEquityMicros: equityMicros,
+                maxDrawdownBpsFloor: 0,
+                priorDenial: false,
+              },
+              dayStartEquityMicros: equityMicros,
+              peakEquityMicros: equityMicros,
+              maxDailyLossMicros: v8PaperLimits.maxDailyLossMicros.toString(),
+              maxDrawdownMicros: v8PaperLimits.maxDrawdownMicros.toString(),
+              lastEquityMicros: equityMicros,
+            },
+          }
+        : {}),
       brokerState: {
         ...brokerStateBase,
         reconciliation: {
@@ -465,7 +483,9 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
   )
 
   test('promotes AAPL runner-up when pinned earlier fill leaves ~$11 remaining 3x open risk', async () => {
-    const fixture = makeTradableFixture({
+    // Original 1,045 sh AVGO (~$10.45k held stop risk) exceeds the $3,720.21 400bp session ceiling:
+    // pre-Jev returns zero Jev calls instead of wasting inference on an unexecutable account state.
+    const overSessionFixture = makeTradableFixture({
       minute: 181,
       shortAllowed: false,
       xenonFilledSymbols: ['AVGO'],
@@ -473,6 +493,27 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
         {
           symbol: 'AVGO',
           quantityAtoms: (1_045n * quantityScale).toString(),
+          marketPriceMicros: '100000000',
+          stopPriceMicros: '90200000',
+          stopLimitPriceMicros: '90000000',
+          profitLimitPriceMicros: '120000000',
+        },
+      ],
+      priceFor: (s) => (s === 'NFLX' ? 950 : s === 'AAPL' ? 180 : 100),
+      retFor: (s) => (s === 'AVGO' ? 130 : s === 'NFLX' ? 120 : s === 'AAPL' ? 95 : s === 'QQQ' ? 35 : 15),
+    })
+    expect(entryCapacity(overSessionFixture.owned.verified, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS })).toBeNull()
+    expect(requestedCandidateSymbols(prepareBatch(overSessionFixture).plan)).toEqual([])
+
+    // Feasible 400bp session boundary: 371 sh AVGO (~$3,710.07 held stop risk) leaves ~$10.14 remaining headroom.
+    const fixture = makeTradableFixture({
+      minute: 181,
+      shortAllowed: false,
+      xenonFilledSymbols: ['AVGO'],
+      held: [
+        {
+          symbol: 'AVGO',
+          quantityAtoms: (371n * quantityScale).toString(),
           marketPriceMicros: '100000000',
           stopPriceMicros: '90200000',
           stopLimitPriceMicros: '90000000',

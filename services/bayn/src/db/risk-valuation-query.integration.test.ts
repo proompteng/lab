@@ -41,7 +41,7 @@ import { canonicalHashV1Result } from '../hash'
 import { v59EquityPolicyHash, v60EquityPolicyHash, v60OrderFlowEquityPolicyHash } from '../jev/protocol-schema'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { postedOpeningCashFees } from './fee-posting'
-import { readFinalExecutionRiskContext } from './reconciliation/risk-context'
+import { readFinalExecutionRiskContext, readReconciliationRiskContext } from './reconciliation/risk-context'
 import { firstSessionEquityQuery, peakEquityQuery, sessionDrawdownQuery } from './risk-valuation-query'
 
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -787,11 +787,11 @@ describePostgres('native risk valuation index coverage', () => {
               exchange: AssetExchange.Nasdaq,
               assetClass: AssetClass.UsEquity,
               side: PositionSide.Long,
-              quantityAtoms: '1000000000000',
+              quantityAtoms: '760000000000',
               averageEntryPriceMicros: '100000000',
-              costBasisMicros: '100000000000',
+              costBasisMicros: '76000000000',
               marketPriceMicros: '100000000',
-              marketValueMicros: '100000000000',
+              marketValueMicros: '76000000000',
               unrealizedPnlMicros: '0',
               observedAt,
             }
@@ -806,7 +806,7 @@ describePostgres('native risk valuation index coverage', () => {
                 assetId: 'asset-nvda',
                 symbol: 'NVDA',
                 assetClass: AssetClass.UsEquity,
-                quantityAtoms: '1000000000000',
+                quantityAtoms: '760000000000',
                 filledQuantityAtoms: '0',
                 orderClass: OrderClass.Bracket,
                 orderType: BrokerOrderType.StopLimit,
@@ -815,7 +815,7 @@ describePostgres('native risk valuation index coverage', () => {
                 status: OrderStatus.Held,
                 extendedHours: false,
                 stopPriceMicros: '95100000',
-                limitPriceMicros: '95000000', // $5,000 open risk == 500bp (> 375bp V7, < 1125bp V8)
+                limitPriceMicros: '95000000', // $3,800 open risk == 380bp (> 375bp V7, < 400bp 3x session)
                 observedAt,
               },
               {
@@ -828,7 +828,7 @@ describePostgres('native risk valuation index coverage', () => {
                 assetId: 'asset-nvda',
                 symbol: 'NVDA',
                 assetClass: AssetClass.UsEquity,
-                quantityAtoms: '1000000000000',
+                quantityAtoms: '760000000000',
                 filledQuantityAtoms: '0',
                 orderClass: OrderClass.Bracket,
                 orderType: BrokerOrderType.Limit,
@@ -1255,6 +1255,73 @@ describePostgres('native risk valuation index coverage', () => {
             expect(Exit.isFailure(restart)).toBe(true)
             if (Exit.isFailure(restart))
               expect(Cause.squash(restart.cause)).toMatchObject({ _tag: 'SessionDrawdownHalted' })
+          }),
+        )
+      }),
+    )
+  })
+
+  test('readReconciliationRiskContext returns sessionDrawdown and never latches on PROJECTED_ENTRY_RISK_EXCEEDED', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`CREATE TEMP TABLE valuations (
+              valuation_id text PRIMARY KEY, account_id text NOT NULL, as_of timestamptz NOT NULL,
+              equity_micros numeric NOT NULL
+            ) ON COMMIT DROP`
+            yield* sql`CREATE TEMP TABLE accounting_transactions (
+              account_id text NOT NULL, occurred_at timestamptz NOT NULL, notional_micros numeric NOT NULL
+            ) ON COMMIT DROP`
+            yield* sql`CREATE TEMP TABLE authority_state (
+              singleton boolean PRIMARY KEY,
+              schema_version text,
+              generation_hash text,
+              maximum text,
+              effective text,
+              kill_state text,
+              reason text,
+              version bigint,
+              updated_at timestamptz
+            ) ON COMMIT DROP`
+            yield* sql`CREATE TEMP TABLE intents (
+              intent_id text PRIMARY KEY,
+              account_id text NOT NULL
+            ) ON COMMIT DROP`
+            yield* sql`CREATE TEMP TABLE mutation_events (
+              intent_id text NOT NULL,
+              occurred_at timestamptz NOT NULL,
+              event_type text NOT NULL,
+              denial_reason text
+            ) ON COMMIT DROP`
+            yield* sql`SET LOCAL search_path TO pg_temp, public`
+
+            const accountId = 'paper-rc-account'
+            const reconciledAt = '2026-12-30T16:00:00.000Z'
+            yield* sql`INSERT INTO valuations VALUES
+              ('v1', ${accountId}, '2026-12-30T14:30:00.000Z', 100000000000),
+              ('v2', ${accountId}, '2026-12-30T15:30:00.000Z', 98000000000)`
+            yield* sql`INSERT INTO intents VALUES ('i1', ${accountId})`
+            // A projected refusal MUST NOT latch priorDenial.
+            yield* sql`INSERT INTO mutation_events VALUES
+              ('i1', '2026-12-30T15:45:00.000Z', 'SUBMIT_DENIED', 'PROJECTED_ENTRY_RISK_EXCEEDED')`
+            const clock = { now: sql`${reconciledAt}::timestamptz` }
+            const afterProjected = yield* readReconciliationRiskContext(sql, clock, accountId, reconciledAt, 0)
+            expect(afterProjected.sessionDrawdown).toEqual({
+              highWaterEquityMicros: '100000000000',
+              maxDrawdownBpsFloor: 200,
+              priorDenial: false,
+            })
+            // A real SESSION_DRAWDOWN_HALTED denial latches priorDenial.
+            yield* sql`INSERT INTO mutation_events VALUES
+              ('i1', '2026-12-30T15:50:00.000Z', 'SUBMIT_DENIED', 'SESSION_DRAWDOWN_HALTED')`
+            const afterHalt = yield* readReconciliationRiskContext(sql, clock, accountId, reconciledAt, 0)
+            expect(afterHalt.sessionDrawdown).toEqual({
+              highWaterEquityMicros: '100000000000',
+              maxDrawdownBpsFloor: 200,
+              priorDenial: true,
+            })
           }),
         )
       }),

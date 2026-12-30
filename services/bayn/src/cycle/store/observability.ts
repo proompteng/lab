@@ -548,10 +548,19 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
               (SELECT account_id FROM last_cycle)
             ) AS account_id
           ),
+          observed_decision_meta AS (
+            SELECT meta.cycle_id, meta.observability_decision
+            FROM execution_shadow_decision_metadata AS meta
+            JOIN observed_cycle AS cycle ON cycle.cycle_id = meta.cycle_id
+            WHERE meta.metadata_version >= 2
+              AND to_regclass('pg_temp.autonomous_cycle_shadow_decisions') IS NULL
+            LIMIT 1
+          ),
           observed_decision_row AS (
             SELECT decision.cycle_id, decision.created_at, decision.document
             FROM autonomous_cycle_shadow_decisions AS decision
             JOIN observed_cycle AS cycle ON cycle.cycle_id = decision.cycle_id
+            WHERE NOT EXISTS (SELECT 1 FROM observed_decision_meta)
             LIMIT 1
           ),
           observed_decision AS (
@@ -897,13 +906,16 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             ORDER BY reconciled_at DESC, reconciliation_id DESC
             LIMIT 1
           ),
+          non_terminal_intents AS MATERIALIZED (
+            SELECT intent_id, state FROM intents
+            WHERE account_id = (SELECT account_id FROM selected_account)
+              AND state <> 'TERMINAL'
+          ),
           nonterminal_intent_summary AS (
             SELECT
               count(*) FILTER (WHERE state = 'APPROVED')::integer AS approved_intent_count,
               count(*) FILTER (WHERE state = 'ACKNOWLEDGED')::integer AS acknowledged_intent_count
-            FROM intents
-            WHERE account_id = (SELECT account_id FROM selected_account)
-              AND state <> 'TERMINAL'
+            FROM non_terminal_intents
           ),
           account_mutation_summary AS (
             SELECT
@@ -933,10 +945,7 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
                 )
               ) AS is_unresolved
             FROM mutation_events AS events
-            JOIN intents AS intents
-              ON intents.intent_id = events.intent_id
-              AND intents.account_id = (SELECT account_id FROM selected_account)
-              AND intents.state <> 'TERMINAL'
+            JOIN non_terminal_intents AS intents ON intents.intent_id = events.intent_id
           ),
           mutation_event_streaks AS (
             SELECT
@@ -1080,6 +1089,7 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             (SELECT latest_occurred_at FROM account_mutation_summary) AS latest_mutation_at,
             jsonb_build_object(
               'decision', CASE
+                WHEN decision_meta.cycle_id IS NOT NULL THEN decision_meta.observability_decision
                 WHEN decision.cycle_id IS NULL THEN NULL
                 ELSE jsonb_build_object(
                   'createdAt', to_char(decision.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
@@ -1257,6 +1267,7 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
           LEFT JOIN authority_state AS authority ON authority.singleton
           LEFT JOIN latest_reconciliation AS reconciliation ON true
           LEFT JOIN observed_decision AS decision ON true
+          LEFT JOIN observed_decision_meta AS decision_meta ON true
         `.pipe(
             Effect.mapError((cause) =>
               isSqlError(cause)

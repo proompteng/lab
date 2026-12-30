@@ -27,10 +27,4 @@ export default Effect.gen(function* () {
     ON autonomous_cycles (qualification_run_id, account_id, terminal_at DESC)
     WHERE terminal_at IS NOT NULL
   `
-
-  yield* sql`
-    CREATE INDEX IF NOT EXISTS intents_account_nonterminal_idx
-    ON intents (account_id, intent_id)
-    WHERE state <> 'TERMINAL'
-  `
 })

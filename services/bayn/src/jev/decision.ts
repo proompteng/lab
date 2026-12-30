@@ -34,8 +34,8 @@ import {
   attachVerifiedFrozenCanonicalBytes,
   canonicalHashV1Result,
   canonicalJsonEqualV1,
-  canonicalUtf8BytesV1Result,
   sha256,
+  warmFrozenCanonicalHashV1Result,
 } from '../hash'
 import { entryCapacity } from './entry-capacity'
 import { deriveAdaptiveStopLimitCollar, type AdaptiveStopCollarPolicy } from '../execution/exit-pricing'
@@ -1388,9 +1388,7 @@ export const verifiedJevEntryTargetHash = (value: unknown): string | undefined =
     return slotted
   }
   if (!isOwnedJevEntryTarget(value)) return undefined
-  const bytes = canonicalUtf8BytesV1Result(value)
-  if (Result.isFailure(bytes)) return undefined
-  const hashed = canonicalHashV1Result(value)
+  const hashed = warmFrozenCanonicalHashV1Result(value)
   if (Result.isFailure(hashed)) return undefined
   recordVerifiedEntryTargetHash(hashed.success)
   return hashed.success
