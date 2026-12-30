@@ -198,12 +198,12 @@ const normalizeTechnicalCompleteness = (
 const compareRankedCandidates = (a: XenonObservedRankedCandidate, b: XenonObservedRankedCandidate): number => {
   if (a.pinned) return b.pinned ? a.si - b.si : -1
   if (b.pinned) return 1
-  if (a.technicalAllAvailable !== b.technicalAllAvailable) return a.technicalAllAvailable ? -1 : 1
-  if (b.technicalReadyCount !== a.technicalReadyCount) return b.technicalReadyCount - a.technicalReadyCount
   if (b.score !== a.score) return b.score - a.score
   if (b.netRet30Bps !== a.netRet30Bps) return b.netRet30Bps - a.netRet30Bps
   if (a.spreadBps !== b.spreadBps) return a.spreadBps - b.spreadBps
   if (b.sideTobUsd !== a.sideTobUsd) return b.sideTobUsd - a.sideTobUsd
+  if (a.technicalAllAvailable !== b.technicalAllAvailable) return a.technicalAllAvailable ? -1 : 1
+  if (b.technicalReadyCount !== a.technicalReadyCount) return b.technicalReadyCount - a.technicalReadyCount
   return a.si - b.si
 }
 
