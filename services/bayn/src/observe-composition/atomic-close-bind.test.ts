@@ -11,7 +11,7 @@ import {
   makeExecutionCycleClosure,
   type ExecutionCycleClosure,
 } from '../db/execution-cycle-closure'
-import { IntentState, OrderSide, TerminalOutcome, type Position } from '../execution/contracts'
+import { IntentState, TerminalOutcome, type Position } from '../execution/contracts'
 import { IntentStoreError, type IntentStoreService, type StoredIntent } from '../execution/intents/domain'
 import { MutationEventType, type MutationEvent } from '../execution/mutations/model'
 import type { ExecutionProgram } from '../execution/runtime-program'
@@ -491,14 +491,14 @@ describe('atomic close bind and commitClosing coalescing', () => {
     expect(Exit.isFailure(outcome)).toBe(true)
   })
 
-  test('ignores malformed side-effect-free wrapper fallback when makeExecutionCycleClosure succeeds on replay', async () => {
+  test('leaves losing close intents uncommitted when another closure wins the durable bind', async () => {
     const fixture = await executionLifecycleFixture()
     const services = makeExactReconciliationServices()
     const at = utcInstantFromEpochMillis(Date.parse(fixture.boundCycle.window.executionCloseAt) - 239_000)
     const position: Position = heldPosition({ symbol: fixture.intent.symbol, observedAt: at })
     const records = seedFilledEntries(fixture, at)
     const tracker = makeTrackingWriterFence()
-    let existingClosure: ExecutionCycleClosure | undefined
+    const attemptedClosures: ExecutionCycleClosure[] = []
     let commitClosingCalls = 0
     const closingIntentStore: IntentStoreService = intentStoreFixture({
       ...noProtection,
@@ -516,7 +516,6 @@ describe('atomic close bind and commitClosing coalescing', () => {
       read: (id) => Effect.succeed(Option.fromUndefinedOr(records.get(id))),
     })
 
-    // First make sure makeExecutionCycleClosure returns a valid distinct replay closure.
     const replayClosure = Result.getOrThrow(
       makeExecutionCycleClosure({
         schemaVersion: 'bayn.paper-cycle-closure.v1',
@@ -527,19 +526,20 @@ describe('atomic close bind and commitClosing coalescing', () => {
         expiresAt: fixture.document.expiresAt,
       }),
     )
-    expect(replayClosure.contentHash).toBeDefined()
-    expect(OrderSide.Sell).toBe(OrderSide.Sell)
 
-    // When store.bind returns a different contentHash (concurrent winner), commitClosing is NOT called.
     const outcome = await Effect.runPromise(
       atTestTime(Date.parse(at), () =>
         executeBoundExecutionCycle(
           {
             ...fixture.input,
             executionCycleClosureStore: {
-              read: () => Effect.succeed(Option.fromUndefinedOr(existingClosure)),
+              read: () => Effect.succeed(Option.none()),
               readLatestReplan: () => Effect.succeed(Option.none()),
-              bind: () => Effect.succeed(replayClosure),
+              bind: (closure) =>
+                Effect.sync(() => {
+                  attemptedClosures.push(closure)
+                  return replayClosure
+                }),
               bindReplan: () => Effect.die('unexpected bindReplan'),
               containsIntent: () => Effect.succeed(false),
             },
@@ -570,6 +570,13 @@ describe('atomic close bind and commitClosing coalescing', () => {
       ),
     )
 
+    expect(attemptedClosures).toHaveLength(1)
+    const attempted = attemptedClosures[0]!
+    expect(attempted.cycleId).toBe(replayClosure.cycleId)
+    expect(attempted.contentHash).not.toBe(replayClosure.contentHash)
+    expect(attempted.document.orderedIntentIds.length).toBeGreaterThan(0)
+    expect(attempted.document.orderedIntentIds).not.toEqual(replayClosure.document.orderedIntentIds)
+    expect(tracker.counts()).toEqual({ began: 1, committed: 1, rolledBack: 0 })
     expect(commitClosingCalls).toBe(0)
     expect(Exit.isSuccess(outcome)).toBe(true)
     if (Exit.isSuccess(outcome)) {
