@@ -6,6 +6,7 @@ import { PgClient } from '@effect/sql-pg'
 import { Effect, Layer, Option, Result, Schema } from 'effect'
 
 import { operationalError } from '../errors'
+import { formatRecordedEntryFeatureFlags } from '../feature-flags/catalog'
 import {
   CandidateObservationStore,
   type CandidateObservation,
@@ -298,6 +299,8 @@ const confirmedUnfilledAttempt = (
   )
 )`
 
+const waterfillFeatureFlags = formatRecordedEntryFeatureFlags({ xenonTripleRisk: true, xenonObservedRanking: true })
+
 const readXenonWindowQuery = (
   sql: PgClient.PgClient,
   { cycleId, session }: XenonWindowRead,
@@ -321,8 +324,7 @@ const readXenonWindowQuery = (
           SELECT SUM(f.quantity_atoms) FROM fills f WHERE f.intent_id = entry.intent_id AND f.side = entry.side
             AND f.account_id = entry.account_id AND f.symbol = entry.symbol
         ), 0) = entry.quantity_atoms
-        AND ${jsonbText('d.document', DecisionDocumentPaths.strategyFeatureFlagXenonTripleRisk)} = 'true'
-        AND ${jsonbText('d.document', DecisionDocumentPaths.strategyFeatureFlagXenonObservedRanking)} = 'true'
+        AND ${jsonbValue('d.document', DecisionDocumentPaths.strategyFeatureFlags)} = ${sql.json(waterfillFeatureFlags)}
       THEN entry.quantity_atoms::text END AS "waterfillAllocatedQuantityAtoms",
       ARRAY(
         SELECT i.intent_id FROM intents i
