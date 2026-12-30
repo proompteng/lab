@@ -17,6 +17,7 @@ import org.apache.flink.metrics.Counter
 import org.apache.flink.metrics.groups.OperatorMetricGroup
 import org.apache.flink.runtime.metrics.util.InterceptingOperatorMetricGroup
 import org.apache.flink.streaming.api.functions.co.KeyedCoProcessFunction
+import org.apache.flink.streaming.api.operators.StreamFlatMap
 import org.apache.flink.streaming.api.operators.co.KeyedCoProcessOperator
 import org.apache.flink.streaming.api.watermark.Watermark
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord
@@ -770,6 +771,180 @@ class OneSecondSignalCausalityTest {
       assertEquals(expected.map { it.eventTs }, actual.map { it.eventTs })
       assertEquals(expected.map { it.payload }, actual.map { it.payload })
       assertEquals(0, restored.numProcessingTimeTimers())
+    }
+  }
+
+  @Test
+  fun `sparse IEX websocket trades warm up all 1s indicators, reset on long quiet gaps, and recover from legacy contiguous false`() {
+    val parser = OneInputStreamOperatorTestHarness(StreamFlatMap(ParseRecordedTrade()))
+    val cfg = FlinkTaConfig.fromEnv().copy(quoteStaleAfterMs = 15_000L)
+    val micro =
+      KeyedOneInputStreamOperatorTestHarness(
+        MicrobarOperator(),
+        KeySelector<RecordedTrade, String> { it.envelope.symbol },
+        Types.STRING,
+      )
+    val signalHarness = {
+      KeyedTwoInputStreamOperatorTestHarness(
+        KeyedCoProcessOperator(
+          TaSignalsFunction(cfg, Duration.ofSeconds(1), SignalBarTimestampAnchor.END, false),
+        ),
+        KeySelector<Envelope<MicroBarPayload>, String> { it.symbol },
+        KeySelector<Envelope<QuotePayload>, String> { it.symbol },
+        Types.STRING,
+      )
+    }
+
+    val rawRecords = mutableListOf<ArchiveKafkaRecord>()
+    var offset = 0L
+    var elapsed = 0L
+    for (index in 0..39) {
+      elapsed += if (index == 0) 0L else 3L + (index % 5)
+      val ts = dec30Open.plusSeconds(elapsed).minusMillis(200)
+      val price = 25.0 + index * 0.02
+      val body =
+        """{"ingestTs":"${ts.plusMillis(20)}","eventTs":"$ts","feed":"iex","channel":"trades","symbol":"INTC","seq":$offset,""" +
+          """"payload":{"p":$price,"s":100,"t":"$ts"},"source":"ws"}"""
+      rawRecords += ArchiveKafkaRecord("torghut.trades.v1", 0, offset++, body)
+    }
+    // REST latest point sample must still be excluded from trade-volume microbars.
+    val latestTs = dec30Open.plusSeconds(elapsed + 1L).minusMillis(200)
+    rawRecords +=
+      ArchiveKafkaRecord(
+        "torghut.trades.v1",
+        0,
+        offset++,
+        """{"ingestTs":"${latestTs.plusMillis(100)}","eventTs":"$latestTs","feed":"iex",""" +
+          """"channel":"trades","symbol":"INTC","seq":$offset,""" +
+          """"payload":{"p":99.0,"s":500,"t":"$latestTs"},"source":"rest_latest"}""",
+      )
+
+    val parsedTrades =
+      parser.use { p ->
+        p.open()
+        rawRecords.forEach { p.processElement(StreamRecord(it)) }
+        p.extractOutputValues()
+      }
+    assertEquals(40, parsedTrades.size)
+    assertTrue(parsedTrades.all { it.envelope.source == "ws" })
+
+    val initialSnapshot =
+      micro.use { mh ->
+        signalHarness().use { sh ->
+          mh.open()
+          sh.open()
+          parsedTrades.forEach { trade ->
+            mh.processElement(StreamRecord(trade))
+            val qTs = trade.envelope.eventTs
+            val quote =
+              Envelope(
+                ingestTs = qTs.plusMillis(5),
+                eventTs = qTs,
+                feed = "iex",
+                channel = "quotes",
+                symbol = "INTC",
+                seq = trade.offset,
+                payload = QuotePayload(bp = 25.0, bs = 300.0, ap = 25.02, `as` = 100.0, t = qTs),
+                isFinal = true,
+                source = "ws",
+                version = 2,
+              )
+            sh.processElement2(StreamRecord(quote))
+          }
+          val lastEnd = dec30Open.plusSeconds(elapsed + 1L)
+          mh.processWatermark(Watermark(lastEnd.toEpochMilli()))
+          val bars = mh.extractOutputValues()
+          assertEquals(40, bars.size)
+          bars.forEach { bar ->
+            sh.setProcessingTime(bar.eventTs.plusSeconds(2).toEpochMilli())
+            sh.processElement1(StreamRecord(bar))
+          }
+          val warmed = sh.extractOutputValues().last().payload
+          assertNotNull(warmed.ema)
+          assertNotNull(warmed.macd)
+          assertNotNull(warmed.rsi14)
+          assertNotNull(warmed.boll)
+          assertNotNull(warmed.vwap?.session)
+          assertNotNull(warmed.vwap?.w5m)
+          assertNotNull(warmed.vol_realized)
+          assertNotNull(warmed.imbalance)
+
+          // >30s quiet gap clears recursive/tail indicators while keeping session VWAP.
+          val gapTime = lastEnd.plusSeconds(31)
+          sh.setProcessingTime(gapTime.plusSeconds(2).toEpochMilli())
+          sh.processElement1(StreamRecord(oneSecondBar(gapTime, 26.5, seq = 1000L, symbol = "INTC")))
+          val afterGap = sh.extractOutputValues().last().payload
+          assertNull(afterGap.ema)
+          assertNull(afterGap.macd)
+          assertNull(afterGap.rsi14)
+          assertNull(afterGap.boll)
+          assertNull(afterGap.vol_realized)
+          assertNotNull(afterGap.vwap?.session)
+          assertNotNull(afterGap.vwap?.w5m)
+
+          sh.snapshot(1, gapTime.plusSeconds(3).toEpochMilli())
+        }
+      }
+
+    // Legacy savepoint state with contiguous=false recovers all 1s indicators after post-gap warm-up.
+    val legacySeeder =
+      object : KeyedCoProcessFunction<String, Envelope<MicroBarPayload>, Envelope<QuotePayload>, Envelope<TaSignalsPayload>>() {
+        override fun processElement1(
+          value: Envelope<MicroBarPayload>,
+          ctx: Context,
+          out: Collector<Envelope<TaSignalsPayload>>,
+        ) {
+          val ns = "canonical-v3-${signalStateNamespace(Duration.ofSeconds(1), SignalBarTimestampAnchor.END)}"
+          val date = value.eventTs.minusSeconds(1).toString().take(10)
+          runtimeContext.getState(ValueStateDescriptor("$ns-date", String::class.java)).update(date)
+          val acc =
+            IndicatorAccumulator(
+              count = 100,
+              recent = listOf(value.payload),
+              ema12 = 10.0,
+              ema26 = 10.0,
+              volume = 100.0,
+              closeVolume = 2_500.0,
+              contiguous = false,
+            )
+          runtimeContext.getState(ValueStateDescriptor("$ns-indicators", IndicatorAccumulator::class.java)).update(acc)
+        }
+
+        override fun processElement2(
+          value: Envelope<QuotePayload>,
+          ctx: Context,
+          out: Collector<Envelope<TaSignalsPayload>>,
+        ) = Unit
+      }
+    val legacySnapshot =
+      KeyedTwoInputStreamOperatorTestHarness(
+        KeyedCoProcessOperator(legacySeeder),
+        KeySelector<Envelope<MicroBarPayload>, String> { it.symbol },
+        KeySelector<Envelope<QuotePayload>, String> { it.symbol },
+        Types.STRING,
+      ).use { h ->
+        h.open()
+        h.processElement1(StreamRecord(oneSecondBar(dec30Open, 25.0, seq = 1L, symbol = "QQQ")))
+        h.snapshot(1, dec30Open.plusSeconds(2).toEpochMilli())
+      }
+    assertNotNull(initialSnapshot)
+    signalHarness().use { restored ->
+      restored.initializeState(legacySnapshot)
+      restored.open()
+      var t = 0L
+      for (i in 1..35) {
+        t += 4L
+        val ts = dec30Open.plusSeconds(t)
+        restored.setProcessingTime(ts.plusSeconds(2).toEpochMilli())
+        restored.processElement1(StreamRecord(oneSecondBar(ts, 500.0 + i * 0.05, seq = 10L + i, symbol = "QQQ")))
+      }
+      val recovered = restored.extractOutputValues().last().payload
+      assertNotNull(recovered.ema)
+      assertNotNull(recovered.macd)
+      assertNotNull(recovered.rsi14)
+      assertNotNull(recovered.boll)
+      assertNotNull(recovered.vol_realized)
+      assertNotNull(recovered.vwap?.session)
     }
   }
 }

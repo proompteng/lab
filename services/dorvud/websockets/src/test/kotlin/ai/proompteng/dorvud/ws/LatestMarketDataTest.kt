@@ -902,4 +902,92 @@ class LatestMarketDataTest {
         client.close()
       }
     }
+
+  @Test
+  fun `live supplemental websocket symbols skip duplicate REST polls and resume immediately on disconnect`() =
+    runBlocking {
+      val splitConfig =
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "SYMBOLS" to "AAPL,AMD,SPY",
+            "ALPACA_MARKET_DATA_QUOTES_SYMBOLS" to "AAPL,SPY",
+            "ALPACA_MARKET_DATA_TRADES_SYMBOLS" to "SPY",
+            "ALPACA_LATEST_QUOTE_SYMBOLS" to "AMD",
+            "ALPACA_LATEST_TRADE_SYMBOLS" to "AAPL,AMD",
+          ),
+        )
+      val quotes =
+        fixture
+          .getValue("quotesResponse")
+          .jsonObject
+          .getValue("quotes")
+          .jsonObject
+      val amdQuoteOnly = JsonObject(mapOf("quotes" to JsonObject(mapOf("AMD" to quotes.getValue("AMD"))))).toString()
+      val trades =
+        fixture
+          .getValue("tradesResponse")
+          .jsonObject
+          .getValue("trades")
+          .jsonObject
+      val requestedByChannel = mutableListOf<Pair<String, String>>()
+      val liveWs = mutableMapOf<String, Set<String>>("quotes" to setOf("AMD"), "trades" to setOf("AAPL"))
+      val client =
+        HttpClient(
+          MockEngine { request ->
+            val channel = request.url.encodedPath.split('/')[3]
+            val symbols = requireNotNull(request.url.parameters["symbols"])
+            requestedByChannel += channel to symbols
+            if (channel == "quotes") {
+              respond(amdQuoteOnly)
+            } else {
+              val body =
+                JsonObject(
+                  mapOf(
+                    "trades" to
+                      JsonObject(
+                        symbols.split(",").associateWith { trades.getValue(it) },
+                      ),
+                  ),
+                ).toString()
+              respond(body)
+            }
+          },
+        )
+      try {
+        val poller =
+          LatestMarketDataPoller(
+            requireNotNull(splitConfig.latestMarketData),
+            splitConfig.alpacaBaseUrl,
+            AlpacaRestClient(splitConfig, client),
+            nowMs = { observedAt.toEpochMilli() },
+            liveWebsocketSymbolsByChannel = { liveWs.toMap() },
+          )
+        val delivered = mutableListOf<Envelope<JsonElement>>()
+        // Quotes channel is fully covered by supplemental WS so no HTTP request is issued; trades polls only AMD.
+        poller.poll(SeqTracker()::next) { delivered += it }
+        assertEquals(listOf("trades" to "AMD"), requestedByChannel)
+        assertEquals(listOf("AMD"), delivered.map { it.symbol })
+        val coveredState = poller.coverage()
+        assertEquals(emptyList(), coveredState.unavailableSymbols["quotes"])
+        assertEquals(emptyList(), coveredState.unavailableSymbols["trades"])
+
+        // When supplemental WS clears on disconnect, REST polling resumes immediately for AMD quote and AAPL trade.
+        liveWs.clear()
+        requestedByChannel.clear()
+        delivered.clear()
+        poller.poll(SeqTracker()::next) { delivered += it }
+        assertEquals(
+          listOf("quotes" to "AMD", "trades" to "AAPL,AMD"),
+          requestedByChannel.sortedBy { it.first },
+        )
+        assertEquals(
+          listOf("quotes" to "AMD", "trades" to "AAPL"),
+          delivered.map { it.channel to it.symbol }.sortedWith(compareBy({ it.first }, { it.second })),
+        )
+      } finally {
+        client.close()
+      }
+    }
 }
