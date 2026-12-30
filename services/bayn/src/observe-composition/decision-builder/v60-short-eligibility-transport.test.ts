@@ -1927,51 +1927,59 @@ describe('Tuesday 10:16–10:18 ET V60 P2 short eligibility (both flags, real tr
     }
   })
 
-  test('explicit denied controls: weak benchmark veto vs substitution, strongest leg denial, null borrow_status, and HTTP 500 failure', async () => {
-    // (1) Weak benchmark veto (QQQ -5 bps allowed -> vetoes) vs denied QQQ (hard_to_borrow -> IWM substitutes, AMZN executes).
-    const weakBenchRet: Readonly<Record<string, number>> = { ...TUESDAY_1016_RET, QQQ: -5 }
-    const weakFixture = makeShortTransportFixture({
+  test.each([false, true])(
+    'a weak QQQ veto precedes every asset lookup and Jev call even when borrow would be denied (%s)',
+    async (denied) => {
+      const fixture = makeShortTransportFixture({
+        minute: 45,
+        ret30Bps: { ...TUESDAY_1016_RET, QQQ: -5 },
+        shortAllowed: true,
+        accountIdOverride: TUESDAY_PAPER_ACCOUNT_ID,
+      })
+      const policy = Result.getOrThrow(
+        strategyExecutionRiskPolicy(fixture.accountId, fixture.strategy, BrokerEnvironment.Sandbox),
+      )
+      const assets: string[] = []
+      const meta: string[] = []
+      const jev: string[] = []
+      const brokerState: DynamicBrokerState = {
+        shortingEnabled: true,
+        noShorting: false,
+        assetOverrides: denied ? { QQQ: { borrowStatus: 'hard_to_borrow' } } : {},
+      }
+      const brokerReadOverride = await Effect.runPromise(
+        makeAlpacaProjectedBrokerRead(fixture, brokerState, assets, meta).pipe(
+          Effect.provide(TestClock.layer()),
+          Effect.provide(Logger.layer([])),
+        ),
+      )
+      const outcome = await runShortPipeline({
+        fixture,
+        policy,
+        brokerState,
+        brokerReadOverride,
+        flags: BOTH_V60_FLAGS,
+        onJevRequest: (sym) => jev.push(sym),
+      })
+      expect(assets).toEqual([])
+      expect(jev).toEqual([])
+      if (Result.isFailure(outcome)) throw outcome.failure
+      expect(outcome.success.document.targetPlan.status).toBe(TargetPlanStatus.NoTrade)
+      expect(outcome.success.document.targetPlan.intentTargets).toEqual([])
+      verifyColdReplay(outcome.success.document, fixture.protocol)
+    },
+  )
+
+  test('a strong market can still fund a short when QQQ borrow is denied', async () => {
+    const strongFixture = makeShortTransportFixture({
       minute: 45,
-      ret30Bps: weakBenchRet,
+      ret30Bps: TUESDAY_1016_RET,
       shortAllowed: true,
       accountIdOverride: TUESDAY_PAPER_ACCOUNT_ID,
     })
-    const weakPolicy = Result.getOrThrow(
-      strategyExecutionRiskPolicy(weakFixture.accountId, weakFixture.strategy, BrokerEnvironment.Sandbox),
+    const strongPolicy = Result.getOrThrow(
+      strategyExecutionRiskPolicy(strongFixture.accountId, strongFixture.strategy, BrokerEnvironment.Sandbox),
     )
-    const vetoAssets: string[] = []
-    const vetoMeta: string[] = []
-    const vetoJev: string[] = []
-    const vetoProjected = await Effect.runPromise(
-      makeAlpacaProjectedBrokerRead(
-        weakFixture,
-        { shortingEnabled: true, noShorting: false, assetOverrides: {} },
-        vetoAssets,
-        vetoMeta,
-      ).pipe(Effect.provide(TestClock.layer()), Effect.provide(Logger.layer([]))),
-    )
-    const vetoResult = await runShortPipeline({
-      fixture: weakFixture,
-      policy: weakPolicy,
-      brokerState: { shortingEnabled: true, noShorting: false, assetOverrides: {} },
-      brokerReadOverride: vetoProjected,
-      flags: BOTH_V60_FLAGS,
-      onJevRequest: (sym) => vetoJev.push(sym),
-    })
-    expect(vetoAssets).toContain('QQQ')
-    expect(vetoAssets).toContain('IWM')
-    expect(vetoAssets).toContain('AMZN')
-    expect(vetoJev).toEqual([])
-    if (Result.isFailure(vetoResult)) {
-      expect(vetoResult.failure).toMatchObject({
-        _tag: 'ObserveDecisionAwaitingSignal',
-        readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
-      })
-    } else {
-      expect(vetoResult.success.document.targetPlan.intentTargets).toEqual([])
-      expect(vetoResult.success.document.targetPlan.status).toBe(TargetPlanStatus.NoTrade)
-    }
-
     const subBenchAssets: string[] = []
     const subBenchMeta: string[] = []
     const subBenchJev: string[] = []
@@ -1981,14 +1989,14 @@ describe('Tuesday 10:16–10:18 ET V60 P2 short eligibility (both flags, real tr
       assetOverrides: { QQQ: { borrowStatus: 'hard_to_borrow' } },
     }
     const subBenchProjected = await Effect.runPromise(
-      makeAlpacaProjectedBrokerRead(weakFixture, subBenchState, subBenchAssets, subBenchMeta).pipe(
+      makeAlpacaProjectedBrokerRead(strongFixture, subBenchState, subBenchAssets, subBenchMeta).pipe(
         Effect.provide(TestClock.layer()),
         Effect.provide(Logger.layer([])),
       ),
     )
     const subBenchResult = await runShortPipeline({
-      fixture: weakFixture,
-      policy: weakPolicy,
+      fixture: strongFixture,
+      policy: strongPolicy,
       brokerState: subBenchState,
       brokerReadOverride: subBenchProjected,
       flags: BOTH_V60_FLAGS,
@@ -2000,9 +2008,10 @@ describe('Tuesday 10:16–10:18 ET V60 P2 short eligibility (both flags, real tr
     expect(subBenchAssets).toContain('AMZN')
     expect(subBenchJev).not.toContain('QQQ')
     expect(subBenchResult.success.document.targetPlan.intentTargets[0]!.side).toBe(OrderSide.Sell)
-    verifyColdReplay(subBenchResult.success.document, weakFixture.protocol)
+    verifyColdReplay(subBenchResult.success.document, strongFixture.protocol)
+  })
 
-    // (2) Strongest leg denials across m=45 (hard_to_borrow), m=46 (null borrow_status + legacy true), m=47 (HTTP 500).
+  test('denied or unavailable borrow excludes the strongest leg at each short opportunity', async () => {
     const denialCases = [
       {
         minute: 45,
