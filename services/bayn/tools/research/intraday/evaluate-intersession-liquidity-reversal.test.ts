@@ -1,4 +1,9 @@
 import { describe, expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { gzipSync } from 'node:zlib'
 
 import {
   defaultIntersessionLiquidityReversalPolicy,
@@ -9,6 +14,7 @@ import {
 import {
   computeBlockBootstrap,
   computeDeflatedSharpe,
+  forEachGzipLine,
   computeEffectiveDatedRegulatoryFeeUsd,
   iexUniversePriority,
   isMaskedSymbolDate,
@@ -22,6 +28,23 @@ import {
 } from './evaluate-intersession-liquidity-reversal'
 
 describe('evaluate-intersession-liquidity-reversal helpers', () => {
+  test('reads complete compressed evidence and rejects a mismatched receipt', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'bayn-islr-'))
+    const path = join(directory, 'test.tsv.gz')
+    const rows: string[] = []
+    try {
+      const compressed = gzipSync('symbol\tvalue\nAAPL\t1\nNVDA\t2')
+      writeFileSync(path, compressed)
+      const file = { path, bytes: compressed.length, sha256: createHash('sha256').update(compressed).digest('hex') }
+      await forEachGzipLine(file, true, (row) => rows.push(row))
+      expect(rows).toEqual(['AAPL\t1', 'NVDA\t2'])
+      await expect(forEachGzipLine({ ...file, bytes: file.bytes + 1 }, false, () => {})).rejects.toThrow()
+      await expect(forEachGzipLine({ ...file, sha256: '0'.repeat(64) }, false, () => {})).rejects.toThrow()
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
   test('converts America/New_York EST, EDT, and half-day close bounds exactly', () => {
     const winter = parseSessionBounds({ date: '2026-01-15', open: '09:30', close: '16:00' })
     expect(new Date(winter.openEpochSec * 1000).toISOString()).toBe('2026-01-15T14:30:00.000Z')

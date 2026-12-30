@@ -1,11 +1,10 @@
-import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createReadStream, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
+import { countArchiveLines, readGzipLines } from '../../research-lib/s3-archive'
 import { compareCodePoint } from '../../../src/compare'
 import {
   defaultIntersessionLiquidityReversalPolicy,
@@ -180,78 +179,61 @@ export const sha256File = async (filePath: string): Promise<string> =>
     stream.on('end', () => resolvePromise(hash.digest('hex')))
   })
 
-export const verifyManifest = async (vaultDir: string): Promise<{ readonly verified: number; readonly total: number }> => {
-  const manifestPath = join(vaultDir, 'MANIFEST.json')
-  if (!existsSync(manifestPath)) {
-    throw new Error(`Missing MANIFEST.json in ${vaultDir}`)
-  }
-  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as ManifestJson
-  let verified = 0
-  for (const file of manifest.files) {
-    const fullPath = join(vaultDir, file.path)
-    if (!existsSync(fullPath)) {
-      throw new Error(`Missing vault file: ${fullPath}`)
-    }
-    const digest = await sha256File(fullPath)
-    if (digest !== file.sha256) {
-      throw new Error(`SHA-256 mismatch for ${fullPath}: got ${digest}, expected ${file.sha256}`)
-    }
-    verified += 1
-  }
-  return { verified, total: manifest.files.length }
+// The v1 five-minute object includes a non-tape trailer. Bind the entire object
+// before exposing the first member, matching the ETF and noise-area studies.
+const fiveMinuteTape = {
+  sha256: 'b077755a745238dad9e64234e9ca4cde63b08808aeb9fef4cf74210af349b141',
+  memberBytes: 174_597_176,
+  rows: 8_641_719,
 }
 
-/**
- * Streams a `.tsv.gz` file line-by-line via `gzip -dc` (handles concatenated/trailing-byte archives).
- */
-const forEachGzipLine = async (
-  filePath: string,
+const verifyManifest = async (vaultDir: string, expected: string) => {
+  const raw = readFileSync(join(vaultDir, 'MANIFEST.json'))
+  const digest = createHash('sha256').update(raw).digest('hex')
+  if (digest !== expected) throw new Error('Unexpected manifest in ' + vaultDir)
+  const manifest = JSON.parse(raw.toString('utf8')) as ManifestJson
+  const files = new Map<string, ManifestFile>()
+  for (const file of manifest.files) {
+    const path = join(vaultDir, file.path)
+    if (files.has(file.path) || (await sha256File(path)) !== file.sha256)
+      throw new Error('Invalid file receipt for ' + file.path)
+    files.set(file.path, { ...file, path })
+  }
+  return {
+    receipt: { verified: files.size, total: manifest.files.length, manifestSha256: digest },
+    file: (name: string) => {
+      const entry = files.get(name)
+      if (entry === undefined) throw new Error('Unbound file ' + name)
+      return entry
+    },
+  }
+}
+
+export const forEachGzipLine = async (
+  file: ManifestFile,
   hasHeader: boolean,
   onLine: (line: string) => void,
 ): Promise<void> => {
-  await new Promise<void>((resolvePromise, rejectPromise) => {
-    const child = spawn('gzip', ['-dc', filePath], { stdio: ['ignore', 'pipe', 'pipe'] })
-    let stderr = ''
-    child.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8')
-    })
-    child.on('error', rejectPromise)
-    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
-    let skippedHeader = !hasHeader
-    rl.on('line', (line: string) => {
-      if (!skippedHeader) {
-        skippedHeader = true
-        return
-      }
-      if (line.length > 0) onLine(line)
-    })
-    rl.on('error', rejectPromise)
-    child.on('close', (code) => {
-      if (code !== 0) {
-        rejectPromise(new Error(`gzip -dc ${filePath} exited with ${String(code)}: ${stderr}`))
-      } else {
-        resolvePromise()
-      }
-    })
-  })
+  const dev = file.sha256 === fiveMinuteTape.sha256
+  const count = await readGzipLines(
+    Bun.file(file.path).stream(),
+    {
+      key: file.path,
+      bytes: file.bytes,
+      sha256: file.sha256,
+      ...(dev ? { memberBytes: fiveMinuteTape.memberBytes } : {}),
+    },
+    new AbortController().signal,
+    countArchiveLines((line, index) => {
+      if ((!hasHeader || index > 0) && line.length > 0) onLine(line)
+    }),
+  )
+  if (dev && count !== fiveMinuteTape.rows + 1) throw new Error('Incomplete five-minute tape')
 }
 
-const forEachPlainLine = async (filePath: string, hasHeader: boolean, onLine: (line: string) => void): Promise<void> => {
-  await new Promise<void>((resolvePromise, rejectPromise) => {
-    const stream = createReadStream(filePath, { encoding: 'utf8' })
-    const rl = createInterface({ input: stream, crlfDelay: Infinity })
-    let skippedHeader = !hasHeader
-    rl.on('line', (line: string) => {
-      if (!skippedHeader) {
-        skippedHeader = true
-        return
-      }
-      if (line.length > 0) onLine(line)
-    })
-    rl.on('error', rejectPromise)
-    stream.on('error', rejectPromise)
-    rl.on('close', () => resolvePromise())
-  })
+const forEachPlainLine = (file: ManifestFile, hasHeader: boolean, onLine: (line: string) => void) => {
+  const lines = readFileSync(file.path, 'utf8').split(/\r?\n/u)
+  for (const line of lines.slice(hasHeader ? 1 : 0)) if (line.length > 0) onLine(line)
 }
 
 export interface CompactSessionBars {
@@ -292,7 +274,7 @@ export interface LoadedPanel {
 const barKey = (dayIdx: number, sym: string): string => `${String(dayIdx)}|${sym}`
 
 const loadSipPanel = async (
-  filePath: string,
+  filePath: ManifestFile,
   hasHeader: boolean,
   calendarBounds: readonly SessionBounds[],
   barMinutes: number,
@@ -346,10 +328,13 @@ const loadSipPanel = async (
 }
 
 const loadIexPanel = async (
-  filePath: string,
+  filePath: ManifestFile,
   calMap: ReadonlyMap<string, ExchangeCalendarEntry>,
 ): Promise<LoadedPanel> => {
-  const rawByDateSym = new Map<string, Map<number, { prio: number; o: number; h: number; l: number; c: number; v: number }>>()
+  const rawByDateSym = new Map<
+    string,
+    Map<number, { prio: number; o: number; h: number; l: number; c: number; v: number }>
+  >()
   const boundsByDate = new Map<string, SessionBounds>()
   const datesSet = new Set<string>()
 
@@ -432,7 +417,7 @@ interface QuoteObs {
 }
 
 const loadQuotes1m = async (
-  filePath: string,
+  filePath: ManifestFile,
   boundsByDate: ReadonlyMap<string, SessionBounds>,
 ): Promise<Map<string, QuoteObs>> => {
   const out = new Map<string, QuoteObs>()
@@ -471,8 +456,8 @@ interface Hft5sTrade {
 }
 
 const loadHft5s = async (
-  quotesPath: string,
-  tradesPath: string,
+  quotesPath: ManifestFile,
+  tradesPath: ManifestFile,
   boundsByDate: ReadonlyMap<string, SessionBounds>,
 ): Promise<{ readonly quotes: Map<string, Hft5sQuote>; readonly trades: Map<string, Hft5sTrade> }> => {
   const quotes = new Map<string, Hft5sQuote>()
@@ -546,7 +531,7 @@ const sessionSummaryFromCompact = (date: string, b: CompactSessionBars): Complet
 }
 
 const toMinuteBarSlice = (b: CompactSessionBars): IntersessionMinuteBar[] => {
-  const out: IntersessionMinuteBar[] = new Array(b.nBars)
+  const out: IntersessionMinuteBar[] = []
   for (let i = 0; i < b.nBars; i++) {
     out[i] = {
       open: b.opens[i] ?? Number.NaN,
@@ -591,9 +576,14 @@ const normCdf = (x: number): number => {
 
 // Rational approximation for inverse standard normal (Peter Acklam)
 export const normInvCdf = (p: number): number => {
-  const a = [-39.69683028665376, 220.9460984245205, -275.9285104469687, 138.357751867269, -30.66479806614716, 2.506628277459239]
+  const a = [
+    -39.69683028665376, 220.9460984245205, -275.9285104469687, 138.357751867269, -30.66479806614716, 2.506628277459239,
+  ]
   const b = [-54.47609879822406, 161.5858368580409, -155.6989798598866, 66.80131188771972, -13.28068155288572]
-  const c = [-0.007784894002430293, -0.3223964580411365, -2.400758277161838, -2.549732539343734, 4.374664141464968, 2.938163982698783]
+  const c = [
+    -0.007784894002430293, -0.3223964580411365, -2.400758277161838, -2.549732539343734, 4.374664141464968,
+    2.938163982698783,
+  ]
   const d = [0.007784695709041462, 0.3224671290700398, 2.445134137142996, 3.754408661907416]
   const plow = 0.02425
   const phigh = 1 - plow
@@ -693,7 +683,12 @@ export const computeBlockBootstrap = (
 export const computeDeflatedSharpe = (
   returns: readonly number[],
   nTrials = 75,
-): { readonly sharpeAnnualized: number; readonly dsr: number; readonly skewness: number; readonly kurtosis: number } => {
+): {
+  readonly sharpeAnnualized: number
+  readonly dsr: number
+  readonly skewness: number
+  readonly kurtosis: number
+} => {
   const n = returns.length
   const mu = mean(returns)
   const sd = stdSample(returns)
@@ -764,7 +759,12 @@ export interface BacktestSummary {
   readonly longGrossBps: number
   readonly shortGrossBps: number
   readonly costGrid: Readonly<Record<string, CostTierStats>>
-  readonly yearlyAt2bp: Readonly<Record<string, { readonly sessions: number; readonly totalUsd: number; readonly dailyUsd: number; readonly sharpe: number }>>
+  readonly yearlyAt2bp: Readonly<
+    Record<
+      string,
+      { readonly sessions: number; readonly totalUsd: number; readonly dailyUsd: number; readonly sharpe: number }
+    >
+  >
   readonly yearlyAt5bp: Readonly<Record<string, { readonly totalUsd: number; readonly dailyUsd: number }>>
   readonly bootstrap2bp: ReturnType<typeof computeBlockBootstrap>
   readonly bootstrap5bp: ReturnType<typeof computeBlockBootstrap>
@@ -849,7 +849,8 @@ export const runBacktest = (opts: RunBacktestOptions): BacktestSummary => {
     const date = panel.dates[di]
     const b = panel.bounds[di]
     if (date === undefined || b === undefined) continue
-    const inRange = (opts.dateMin === undefined || date >= opts.dateMin) && (opts.dateMax === undefined || date <= opts.dateMax)
+    const inRange =
+      (opts.dateMin === undefined || date >= opts.dateMin) && (opts.dateMax === undefined || date <= opts.dateMax)
 
     if (inRange) {
       const flatBar = Math.round(b.sessionMinutes / panel.barMinutes) - flatOffsetBars
@@ -921,12 +922,16 @@ export const runBacktest = (opts: RunBacktestOptions): BacktestSummary => {
             epx = entry.side === 'LONG' ? qIn.ask : qIn.bid
             spreadsIn.push(((qIn.ask - qIn.bid) / (0.5 * (qIn.ask + qIn.bid))) * 10_000)
           } else if (quoteMode === 'hft_5s_tob') {
-            const q5 = opts.hft5sQuotes?.get(`${entry.symbol}|${date}|300`) ?? opts.hft5sQuotes?.get(`${entry.symbol}|${date}|305`)
+            const q5 =
+              opts.hft5sQuotes?.get(`${entry.symbol}|${date}|300`) ??
+              opts.hft5sQuotes?.get(`${entry.symbol}|${date}|305`)
             if (q5 === undefined || q5.bid <= 0 || q5.ask <= 0) continue
             epx = entry.side === 'LONG' ? q5.ask : q5.bid
             spreadsIn.push(((q5.ask - q5.bid) / (0.5 * (q5.ask + q5.bid))) * 10_000)
           } else if (quoteMode === 'hft_5s_vwap') {
-            const t5 = opts.hft5sTrades?.get(`${entry.symbol}|${date}|300`) ?? opts.hft5sTrades?.get(`${entry.symbol}|${date}|305`)
+            const t5 =
+              opts.hft5sTrades?.get(`${entry.symbol}|${date}|300`) ??
+              opts.hft5sTrades?.get(`${entry.symbol}|${date}|305`)
             if (t5 === undefined || t5.vwap <= 0) continue
             epx = t5.vwap
           }
@@ -1020,7 +1025,8 @@ export const runBacktest = (opts: RunBacktestOptions): BacktestSummary => {
 
       const spyBars = panel.barsByDaySym.get(barKey(di, 'SPY'))
       const spyO0 = spyBars?.opens[0] ?? Number.NaN
-      const spyOf = spyBars !== undefined && flatBar < spyBars.nBars ? (spyBars.opens[flatBar] ?? Number.NaN) : Number.NaN
+      const spyOf =
+        spyBars !== undefined && flatBar < spyBars.nBars ? (spyBars.opens[flatBar] ?? Number.NaN) : Number.NaN
       spyIntraday.push(Number.isFinite(spyO0) && spyO0 > 0 && Number.isFinite(spyOf) ? spyOf / spyO0 - 1 : 0)
 
       evalDates.push(date)
@@ -1053,7 +1059,9 @@ export const runBacktest = (opts: RunBacktestOptions): BacktestSummary => {
       return [...dailyQuoteNet]
     }
     if (bps === 0) return [...dailyGross]
-    return dailyGross.map((g, i) => g - (dailyTurn[i] ?? 0) * bps * 1e-4 - (dailyFees[i] ?? 0) - (dailyStopSlip[i] ?? 0))
+    return dailyGross.map(
+      (g, i) => g - (dailyTurn[i] ?? 0) * bps * 1e-4 - (dailyFees[i] ?? 0) - (dailyStopSlip[i] ?? 0),
+    )
   }
 
   const costGrid: Record<string, CostTierStats> = {}
@@ -1090,7 +1098,10 @@ export const runBacktest = (opts: RunBacktestOptions): BacktestSummary => {
 
   const n2 = netSeriesForBps(2)
   const n5 = netSeriesForBps(5)
-  const yearlyAt2bp: Record<string, { readonly sessions: number; readonly totalUsd: number; readonly dailyUsd: number; readonly sharpe: number }> = {}
+  const yearlyAt2bp: Record<
+    string,
+    { readonly sessions: number; readonly totalUsd: number; readonly dailyUsd: number; readonly sharpe: number }
+  > = {}
   const yearlyAt5bp: Record<string, { readonly totalUsd: number; readonly dailyUsd: number }> = {}
   for (const y of uniqueYears) {
     const s2: number[] = []
@@ -1127,17 +1138,13 @@ export const runBacktest = (opts: RunBacktestOptions): BacktestSummary => {
   for (const [sym, trCount] of symTrades.entries()) {
     if (trCount <= 0) continue
     const sn =
-      (symGross.get(sym) ?? 0) -
-      (symTurn.get(sym) ?? 0) * 2e-4 -
-      (symFees.get(sym) ?? 0) -
-      (symStopSlip.get(sym) ?? 0)
+      (symGross.get(sym) ?? 0) - (symTurn.get(sym) ?? 0) * 2e-4 - (symFees.get(sym) ?? 0) - (symStopSlip.get(sym) ?? 0)
     if (sn > 0) posSyms += 1
     if (D > 0) minLoso = Math.min(minLoso, (totalNet2 - sn) / D)
   }
 
   const desc = [...n2].sort((a, b) => b - a)
-  const exTop = (k: number): number =>
-    desc.length > k ? roundTo(mean(desc.slice(k)), 2) : 0
+  const exTop = (k: number): number => (desc.length > k ? roundTo(mean(desc.slice(k)), 2) : 0)
 
   const rolling10: number[] = []
   for (let i = 0; i + 10 <= n2.length; i++) {
@@ -1241,9 +1248,9 @@ const stripDailySeries = (summary: BacktestSummary): Omit<BacktestSummary, 'dail
   return rest
 }
 
-const readLivePaperReference = async (compoundDir: string) => {
-  const fillsPath = join(compoundDir, 'live-pg/fills_live.tsv.gz')
-  const feesPath = join(compoundDir, 'live-pg/broker_fees_daily.tsv')
+const readLivePaperReference = async (compound: Awaited<ReturnType<typeof verifyManifest>>) => {
+  const fillsPath = compound.file('live-pg/fills_live.tsv.gz')
+  const feesPath = compound.file('live-pg/broker_fees_daily.tsv')
   let fillRows = 0
   const fillDates = new Set<string>()
   const fillSymbols = new Map<string, number>()
@@ -1258,7 +1265,7 @@ const readLivePaperReference = async (compoundDir: string) => {
   })
   let totalFeesMicros = 0n
   let feeDays = 0
-  await forEachPlainLine(feesPath, true, (line) => {
+  forEachPlainLine(feesPath, true, (line) => {
     const p = line.split('\t')
     if (p[2] !== undefined && p[2].length > 0) {
       totalFeesMicros += BigInt(p[2])
@@ -1266,7 +1273,7 @@ const readLivePaperReference = async (compoundDir: string) => {
     }
   })
   const sortedDates = [...fillDates].sort(compareCodePoint)
-  const ledger = JSON.parse(readFileSync(join(compoundDir, 'compounding-ledger.json'), 'utf8')) as {
+  const ledger = JSON.parse(readFileSync(compound.file('compounding-ledger.json').path, 'utf8')) as {
     readonly reconciledBaseline: Record<string, unknown>
   }
   return {
@@ -1334,11 +1341,11 @@ const main = async () => {
   const outDir = resolve(values['out-dir'])
   mkdirSync(outDir, { recursive: true })
 
-  const compoundCheck = await verifyManifest(compoundDir)
-  const hftCheck = await verifyManifest(hftDir)
+  const compound = await verifyManifest(compoundDir, 'e5fcd1adc2f1e1c9e3fc6b9341780127ec5e5cdd1d9c56968a95cebe01a2cd17')
+  const hft = await verifyManifest(hftDir, '28e2d5c81a1f7f890e2db52a13e3552bfa4e51d3931f872e2e0a48ffc6b688ee')
 
-  const calDevRaw = JSON.parse(readFileSync(join(compoundDir, 'sip-multiyear/calendar_2016_2023.json'), 'utf8'))
-  const calOosRaw = JSON.parse(readFileSync(join(compoundDir, 'sip-multiyear/calendar_2024_2026.json'), 'utf8'))
+  const calDevRaw = JSON.parse(readFileSync(compound.file('sip-multiyear/calendar_2016_2023.json').path, 'utf8'))
+  const calOosRaw = JSON.parse(readFileSync(compound.file('sip-multiyear/calendar_2024_2026.json').path, 'utf8'))
   const calDev = parseCalendarFile(calDevRaw).map(parseSessionBounds)
   const calOosEntries = parseCalendarFile(calOosRaw).filter((e) => e.date <= '2026-11-25')
   const calOos = calOosEntries.map(parseSessionBounds)
@@ -1348,7 +1355,7 @@ const main = async () => {
 
   // Tier 1: DEV 2016-2023 (5m SIP)
   const devPanel = await loadSipPanel(
-    join(compoundDir, 'sip-multiyear/alpaca_sip_5m_rth_exact62_20160104_20231229.tsv.gz'),
+    compound.file('sip-multiyear/alpaca_sip_5m_rth_exact62_20160104_20231229.tsv.gz'),
     true,
     calDev,
     5,
@@ -1360,7 +1367,7 @@ const main = async () => {
 
   // Tier 2: Blind OOS 2024-2026 (1m SIP) + 5m-resampled parity + Tight-9
   const oosPanel1m = await loadSipPanel(
-    join(compoundDir, 'sip-multiyear/alpaca_sip_1m_rth_bayn21_20240102_20261125.tsv.gz'),
+    compound.file('sip-multiyear/alpaca_sip_1m_rth_bayn21_20240102_20261125.tsv.gz'),
     false,
     calOos,
     1,
@@ -1382,17 +1389,17 @@ const main = async () => {
   const oos1mVs5mCorr = roundTo(pearsonCorr(oos17.dailyNet2bp, oos17Resampled5m.dailyNet2bp), 6)
 
   // Tier 3 & Tier 4: Live IEX 1m bars, 1m quotes, 5s HFT TOB & VWAP
-  const iexPanel = await loadIexPanel(join(compoundDir, 'live-ch/iex_1m_bars_20260824_20261218.tsv.gz'), calMap)
+  const iexPanel = await loadIexPanel(compound.file('live-ch/iex_1m_bars_20260824_20261218.tsv.gz'), calMap)
   const iexBoundsByDate = new Map<string, SessionBounds>()
   for (const b of iexPanel.bounds) iexBoundsByDate.set(b.date, b)
 
   const quotes1m = await loadQuotes1m(
-    join(compoundDir, 'sip-multiyear/quotes_1m_spreads_20260824_20261125.tsv.gz'),
+    compound.file('sip-multiyear/quotes_1m_spreads_20260824_20261125.tsv.gz'),
     iexBoundsByDate,
   )
   const hft5s = await loadHft5s(
-    join(hftDir, 'hft_5s_quotes_ofi_20261111_20261218.tsv.gz'),
-    join(hftDir, 'hft_5s_trades_20261111_20261218.tsv.gz'),
+    hft.file('hft_5s_quotes_ofi_20261111_20261218.tsv.gz'),
+    hft.file('hft_5s_trades_20261111_20261218.tsv.gz'),
     iexBoundsByDate,
   )
 
@@ -1459,7 +1466,7 @@ const main = async () => {
     hft5sQuotes: hft5s.quotes,
   })
 
-  const realizedReference = await readLivePaperReference(compoundDir)
+  const realizedReference = await readLivePaperReference(compound)
   const identity = Result.getOrThrow(intersessionLiquidityReversalIdentity(defaultIntersessionLiquidityReversalPolicy))
 
   const payload = {
@@ -1468,8 +1475,8 @@ const main = async () => {
     equityUsd: EQUITY_USD,
     identity,
     manifestsVerified: {
-      jevCompoundV1: compoundCheck,
-      jevHftPackV1: hftCheck,
+      jevCompoundV1: compound.receipt,
+      jevHftPackV1: hft.receipt,
     },
     oos1mVs5mDailyCorr: oos1mVs5mCorr,
     tiers: {
