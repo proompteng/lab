@@ -19,8 +19,9 @@ import {
 import { usdToMicros } from '../strategy/xenon-intraday-core/signals'
 import { computeCausalSessionVwap } from './annotated-chart-renderer'
 import type { VisualBar } from './chart-evidence'
-import { buildV60EntryExecutionContext, jevV60EntryEconomics } from './entry-economics'
+import { buildV60EntryExecutionContext, jevEntryEconomics, jevV60EntryEconomics } from './entry-economics'
 import type { EntryInferenceMaterial } from './entry-inference-input'
+import { jevMarketForSymbol } from './markets'
 import { jevSignalWindowEndMs } from './observation-query'
 import { signalIndicatorName, signalPriceMicros, signalWindowStatistics } from './signal-window'
 import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
@@ -418,26 +419,173 @@ const isJsonRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 const POSITIVE_INT_STRING_PATTERN = /^[1-9][0-9]*$/
 
+export type V60EntrySemanticsKind = 'active' | 'retained_pre_economics' | 'invalid'
+
+const hasOwnKey = (value: Record<string, unknown>, key: string): boolean => Object.hasOwn(value, key)
+
+export const classifyV60EntrySemantics = (
+  input: Pick<EntryInferenceMaterial, 'numericalState'>,
+  context?: Pick<XenonV59CandidateNumericalContext, 'featureInputs'>,
+): V60EntrySemanticsKind => {
+  const state = input.numericalState
+  const rawEconomics = state['entryEconomics']
+  const rawExecution = state['execution']
+  const rawXenonCandidate = state['xenonCandidate']
+  const rawFeatureInputs =
+    context?.featureInputs ?? (isJsonRecord(rawXenonCandidate) ? rawXenonCandidate['featureInputs'] : undefined)
+  const featureInputs = isJsonRecord(rawFeatureInputs) ? rawFeatureInputs : undefined
+
+  const hasActiveEconomics =
+    isJsonRecord(rawEconomics) && rawEconomics['schemaVersion'] === 'bayn.v60-entry-economics.v1'
+  const hasActiveExecution =
+    isJsonRecord(rawExecution) && rawExecution['schemaVersion'] === 'bayn.v60-entry-execution.v1'
+  const hasSpreadMode = featureInputs !== undefined && featureInputs['spreadAdmissionMode'] !== undefined
+  const hasEffectiveHold = featureInputs !== undefined && featureInputs['effectiveHoldMinutes'] !== undefined
+  const hasPolicyBaseHold = featureInputs !== undefined && featureInputs['policyBaseHoldMinutes'] !== undefined
+
+  const hasAnyActiveMarker =
+    hasActiveEconomics || hasActiveExecution || hasSpreadMode || hasEffectiveHold || hasPolicyBaseHold
+  const hasAllActiveMarkers =
+    hasActiveEconomics && hasActiveExecution && hasSpreadMode && hasEffectiveHold && hasPolicyBaseHold
+  const hasAnySchemaVersion =
+    (isJsonRecord(rawEconomics) && hasOwnKey(rawEconomics, 'schemaVersion')) ||
+    (isJsonRecord(rawExecution) && hasOwnKey(rawExecution, 'schemaVersion'))
+
+  if (hasAllActiveMarkers) return 'active'
+  if (!hasAnyActiveMarker && !hasAnySchemaVersion) return 'retained_pre_economics'
+  return 'invalid'
+}
+
+const resolveExpectedV60HoldMinutes = (
+  input: Pick<EntryInferenceMaterial, 'chartSource'>,
+  context: XenonV59CandidateNumericalContext,
+  session: typeof V60EntrySessionSchema.Type,
+  task: typeof V60EntryTaskSchema.Type,
+  candidateHoldMinutes?: number,
+): number | null => {
+  const regularOpenMs = Date.parse(input.chartSource.windowEndAt) - (context.signalMinute + 1) * 60_000
+  const observedMs = Date.parse(session.observedAt)
+  const dataOpenMs = observedMs - session.minutesSinceOpen * 60_000
+  const dataCloseMs = observedMs + session.minutesUntilClose * 60_000
+  if (!Number.isFinite(regularOpenMs) || !Number.isFinite(dataOpenMs) || !Number.isFinite(dataCloseMs)) return null
+
+  if (context.featureInputs.observedMarket !== undefined || Math.abs(dataOpenMs - regularOpenMs) < 1_000) {
+    const totalSessionMinutes = Math.round(session.minutesSinceOpen + session.minutesUntilClose)
+    const expectedHoldMinutes = effectiveXenonHoldMinutes({
+      tag: context.tag,
+      effectiveMinute: context.signalMinute,
+      totalMinutes: totalSessionMinutes,
+    })
+    if (
+      expectedHoldMinutes <= 0 ||
+      task.horizonMinutes !== expectedHoldMinutes ||
+      (candidateHoldMinutes !== undefined && candidateHoldMinutes !== expectedHoldMinutes)
+    ) {
+      return null
+    }
+    return expectedHoldMinutes
+  }
+
+  // Non-observed V60 inputs record the wider IEX data envelope (e.g. 08:00-17:00 ET) in session minutes.
+  const maxRegularTotalMinutes = Math.min(390, Math.round((dataCloseMs - regularOpenMs) / 60_000))
+  if (!Number.isInteger(maxRegularTotalMinutes) || maxRegularTotalMinutes <= 0) return null
+  const allowedTotals = maxRegularTotalMinutes > 210 ? [maxRegularTotalMinutes, 210] : [maxRegularTotalMinutes]
+  const matching = allowedTotals
+    .map((totalMinutes) =>
+      effectiveXenonHoldMinutes({
+        tag: context.tag,
+        effectiveMinute: context.signalMinute,
+        totalMinutes,
+      }),
+    )
+    .find((hold) => hold > 0 && hold === task.horizonMinutes)
+  if (matching === undefined || (candidateHoldMinutes !== undefined && candidateHoldMinutes !== matching)) {
+    return null
+  }
+  return matching
+}
+
 /**
  * Verifies V60 side-aware `entryEconomics`, honest `execution`, and `featureInputs` metadata
  * against the source quote, session clock, and native protocol. Retained pre-migration V60 records
- * carrying none of the new markers continue to verify under legacy invariants.
+ * carrying none of the new markers are strictly validated against legacy `jevEntryEconomics`,
+ * `execution`, `wideRecovered`, and effective hold rules.
  */
 export const matchesV60EntrySemantics = (
   input: Pick<EntryInferenceMaterial, 'chartSource' | 'numericalState' | 'protocol' | 'funding'>,
   context: XenonV59CandidateNumericalContext,
 ): boolean => {
+  const kind = classifyV60EntrySemantics(input, context)
+  if (kind === 'invalid') return false
+
   const state = input.numericalState
   const rawEconomics = state['entryEconomics']
   const rawExecution = state['execution']
+  const session = state['session']
+  const task = state['task']
   const { featureInputs } = context
-  const hasNewMarker =
-    (isJsonRecord(rawEconomics) && rawEconomics['schemaVersion'] === 'bayn.v60-entry-economics.v1') ||
-    (isJsonRecord(rawExecution) && rawExecution['schemaVersion'] === 'bayn.v60-entry-execution.v1') ||
-    featureInputs.spreadAdmissionMode !== undefined ||
-    featureInputs.effectiveHoldMinutes !== undefined ||
-    featureInputs.policyBaseHoldMinutes !== undefined
-  if (!hasNewMarker) return true
+
+  if (kind === 'retained_pre_economics') {
+    // Allow minimal chart-only prompt unit test materials that omit session/task/economics/execution entirely.
+    if (session === undefined && task === undefined && rawEconomics === undefined && rawExecution === undefined) {
+      return true
+    }
+    if (
+      typeof input.funding !== 'object' ||
+      input.funding === null ||
+      !POSITIVE_INT_STRING_PATTERN.test(input.funding.bidMicros) ||
+      !POSITIVE_INT_STRING_PATTERN.test(input.funding.askMicros) ||
+      !POSITIVE_INT_STRING_PATTERN.test(input.funding.capitalMicros) ||
+      !isV60EntrySession(session) ||
+      !isV60EntryTask(task)
+    ) {
+      return false
+    }
+    const bidMicros = BigInt(input.funding.bidMicros)
+    const askMicros = BigInt(input.funding.askMicros)
+    if (askMicros < bidMicros) return false
+
+    const expectedHoldMinutes = resolveExpectedV60HoldMinutes(input, context, session, task)
+    if (expectedHoldMinutes === null) return false
+
+    const market = jevMarketForSymbol(input.chartSource.symbol)
+    const expectedWideRecovered =
+      (askMicros - bidMicros) * 20_000n > BigInt(market.maximumEntrySpreadBps) * (askMicros + bidMicros)
+    if (featureInputs.wideRecovered !== expectedWideRecovered) return false
+
+    const legacyEconResult = jevEntryEconomics({
+      feeAt: session.observedAt,
+      cryptoFeeTier: input.funding.cryptoFeeTier,
+      protocol: input.protocol,
+      symbol: input.chartSource.symbol,
+      bidMicros,
+      askMicros,
+      capitalMicros: input.funding.capitalMicros,
+    })
+    if (Result.isFailure(legacyEconResult)) return false
+    const expectedEconomics =
+      legacyEconResult.success === null
+        ? null
+        : {
+            ...legacyEconResult.success,
+            maximumHoldingMinutes: expectedHoldMinutes,
+          }
+    if (!isDeepStrictEqual(rawEconomics, expectedEconomics)) return false
+
+    const entryFeeBps = legacyEconResult.success?.entryTakerFeeBps ?? market.estimatedTakerFeeBps
+    const exitFeeBps = market.estimatedTakerFeeBps
+    const expectedExecution = {
+      orderType: 'LIMIT',
+      timeInForce: 'DAY',
+      extendedHours: true,
+      sizingPolicy: input.protocol.entrySizingPolicy,
+      maximumEntrySpreadBps: market.maximumEntrySpreadBps,
+      maximumEntryFeeBps: entryFeeBps,
+      maximumExitFeeBps: exitFeeBps,
+      estimatedRoundTripFeesBps: entryFeeBps + exitFeeBps,
+    }
+    return isDeepStrictEqual(rawExecution, expectedExecution)
+  }
 
   if (
     featureInputs.wideRecovered !== false ||
@@ -454,8 +602,6 @@ export const matchesV60EntrySemantics = (
   ) {
     return false
   }
-  const session = state['session']
-  const task = state['task']
   if (!isV60EntrySession(session) || !isV60EntryTask(task)) return false
 
   const bidMicros = BigInt(input.funding.bidMicros)
@@ -478,19 +624,15 @@ export const matchesV60EntrySemantics = (
     return false
   }
 
-  const totalSessionMinutes = Math.round(session.minutesSinceOpen + session.minutesUntilClose)
-  const expectedHoldMinutes = effectiveXenonHoldMinutes({
-    tag: context.tag,
-    effectiveMinute: context.signalMinute,
-    totalMinutes: totalSessionMinutes,
-  })
+  const expectedHoldMinutes = resolveExpectedV60HoldMinutes(
+    input,
+    context,
+    session,
+    task,
+    featureInputs.effectiveHoldMinutes,
+  )
   const expectedBaseHold = xenonWaveBaseHoldMinutes(context.tag)
-  if (
-    expectedHoldMinutes <= 0 ||
-    featureInputs.effectiveHoldMinutes !== expectedHoldMinutes ||
-    featureInputs.policyBaseHoldMinutes !== expectedBaseHold ||
-    task.horizonMinutes !== expectedHoldMinutes
-  ) {
+  if (expectedHoldMinutes === null || featureInputs.policyBaseHoldMinutes !== expectedBaseHold) {
     return false
   }
 

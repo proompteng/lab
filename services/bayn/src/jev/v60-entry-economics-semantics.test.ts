@@ -2,9 +2,17 @@ import { describe, expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
 
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
+import { defaultBaynFeatureFlags } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
-import { makeJevBatchPlan, JevBatchPlanVersion, JevCandidatePlanStatus } from './batch'
+import {
+  makeJevBatchPlan,
+  makeJevBatchResult,
+  JevBatchPlanVersion,
+  JevCandidatePlanStatus,
+  JevCandidateResultStatus,
+} from './batch'
 import { prepareJevRequest } from './contract'
+import { decideJevEntry } from './decision'
 import {
   buildV60EntryExecutionContext,
   jevEntryEconomics,
@@ -15,6 +23,9 @@ import {
 import { prepareClaimedEntry } from './entry-inference'
 import { decodeEntryHandoff } from './entry-inference-evidence'
 import { prepareEntryInferenceInput, type EntryInferenceInput } from './entry-inference-input'
+import { JevOutcome, makeJevEvaluationReceipt } from './evidence'
+import { jevMarketForSymbol } from './markets'
+import { JevObservationSchema } from './observation-contract'
 import {
   candidateJevProtocolV59Document,
   candidateJevProtocolV60Document,
@@ -24,9 +35,16 @@ import {
   v60EquityPolicyHash,
   v60OrderFlowEquityPolicyHash,
 } from './protocol'
+import { JevResolutionStatus, makeJevResolution } from './resolution'
+import { reproduceJevStudyBatchEvidence } from './study-evidence'
+import { verifyJevStudyExportRow } from './study-export'
 import {
   prepareJevTradingSignalBatch,
+  reproduceDecodedJevTradingSignalBatchEvidence,
+  reproduceJevRequestFromObservation,
+  reproduceJevTradingSignalBatch,
   reproduceJevTradingSignalBatchEvidence,
+  reproducePreparedJevTradingSignalBatchEvidence,
   xenonV59RequestFromObservation,
 } from './trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
@@ -40,6 +58,7 @@ import {
   lintV59XenonJevRequest,
   resolveXenonV60SessionWindow,
 } from './v59-xenon-jev-questions'
+import { classifyV60EntrySemantics } from './v60-xenon-evidence'
 import {
   buildObservedCandidateRequest,
   makeObservedEntryFixture,
@@ -47,7 +66,7 @@ import {
   sampleXenonChart,
   xenonTestSession,
 } from './xenon-observed.test-support'
-import { OBSERVED_ON_FLAGS } from './xenon-risk.test-support'
+import { OBSERVED_OFF_FLAGS, OBSERVED_ON_FLAGS } from './xenon-risk.test-support'
 import { xenonEntryOrdersWithFeatures } from './xenon-signals'
 import { extractV59CandidateAttribution } from '../../tools/jev/receipt-observability-pairing'
 
@@ -574,17 +593,25 @@ describe('V60 side-aware entry economics and honest Jev System One state', () =>
     delete legacyFi['spreadAdmissionMode']
     delete legacyFi['effectiveHoldMinutes']
     delete legacyFi['policyBaseHoldMinutes']
+    const legacyMarket = jevMarketForSymbol(legacyV60.chartSource.symbol)
+    const legacyBid = BigInt(legacyV60.funding.bidMicros)
+    const legacyAsk = BigInt(legacyV60.funding.askMicros)
+    legacyFi['wideRecovered'] =
+      (legacyAsk - legacyBid) * 20_000n > BigInt(legacyMarket.maximumEntrySpreadBps) * (legacyAsk + legacyBid)
+    const legacyEntryFee = legacyEcon.entryTakerFeeBps ?? legacyMarket.estimatedTakerFeeBps
+    const legacyExitFee = legacyMarket.estimatedTakerFeeBps
     legacyState['execution'] = {
       orderType: 'LIMIT',
       timeInForce: 'DAY',
-      extendedHours: false,
+      extendedHours: true,
       sizingPolicy: legacyV60.protocol.entrySizingPolicy,
-      maximumEntrySpreadBps: 5,
-      maximumEntryFeeBps: 0,
-      maximumExitFeeBps: 0,
-      estimatedRoundTripFeesBps: 0,
+      maximumEntrySpreadBps: legacyMarket.maximumEntrySpreadBps,
+      maximumEntryFeeBps: legacyEntryFee,
+      maximumExitFeeBps: legacyExitFee,
+      estimatedRoundTripFeesBps: legacyEntryFee + legacyExitFee,
     }
     const preparedLegacy = Result.getOrThrow(prepareEntryInferenceInput(legacyV60))
+    expect(classifyV60EntrySemantics(preparedLegacy.input)).toBe('retained_pre_economics')
     const builtLegacy = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(preparedLegacy.input))
     expect(builtLegacy.jevRequest.state.candidate.sessionWindow).toBe('MIDDAY_SESSION')
     expect(builtLegacy.jevRequest.state.candidate.holdingHorizon).toBeUndefined()
@@ -614,6 +641,19 @@ describe('V60 side-aware entry economics and honest Jev System One state', () =>
       ),
     ).toBe(true)
 
+    // Live inference claim rejects retained pre-migration V60 inputs.
+    expect(
+      Result.isFailure(
+        prepareClaimedEntry({
+          requestId: 'b'.repeat(64),
+          input: preparedLegacy.input,
+          observedAt: v60Fixture.observedAt,
+          expiresAt,
+          claimedAt: v60Fixture.observedAt,
+        }),
+      ),
+    ).toBe(true)
+
     // Non-V60 rejects new V60 semantic marker fields.
     const pollutedV59 = structuredClone(v59Input.input)
     record(record(pollutedV59.numericalState['xenonCandidate'])['featureInputs'])['spreadAdmissionMode'] =
@@ -622,5 +662,446 @@ describe('V60 side-aware entry economics and honest Jev System One state', () =>
 
     // Suppress unused helper lint warning if any.
     expect(typeof makeJevBatchPlan).toBe('function')
+  })
+
+  test('replays pre-migration V60 batches, requests, study export, and non-observed data-envelope calendars while failing closed on tamper and downgrade', () => {
+    const buildRetainedRequestFromActive = (
+      activeReq: Extract<
+        Result.Result.Success<ReturnType<typeof prepareJevTradingSignalBatch>>['plan']['candidates'][number],
+        { status: JevCandidatePlanStatus.Requested }
+      >['request'],
+      observedAt: string,
+    ) => {
+      const legacyInput = structuredClone(activeReq.request)
+      const legacyMarket = jevMarketForSymbol(legacyInput.chartSource.symbol)
+      const bidMicros = BigInt(legacyInput.funding.bidMicros)
+      const askMicros = BigInt(legacyInput.funding.askMicros)
+      const legacyEcon = Result.getOrThrow(
+        jevEntryEconomics({
+          feeAt: observedAt,
+          cryptoFeeTier: legacyInput.funding.cryptoFeeTier,
+          protocol: legacyInput.protocol,
+          symbol: legacyInput.chartSource.symbol,
+          bidMicros,
+          askMicros,
+          capitalMicros: legacyInput.funding.capitalMicros,
+        }),
+      )
+      if (legacyEcon === null) throw new Error('Expected legacy economics')
+      const state = legacyInput.numericalState as Record<string, Schema.Json>
+      const task = record(state['task'])
+      const holdMinutes = Number(task['horizonMinutes'])
+      state['entryEconomics'] = {
+        ...legacyEcon,
+        maximumHoldingMinutes: holdMinutes,
+      } as unknown as Schema.Json
+      const entryFeeBps = legacyEcon.entryTakerFeeBps ?? legacyMarket.estimatedTakerFeeBps
+      const exitFeeBps = legacyMarket.estimatedTakerFeeBps
+      state['execution'] = {
+        orderType: 'LIMIT',
+        timeInForce: 'DAY',
+        extendedHours: true,
+        sizingPolicy: legacyInput.protocol.entrySizingPolicy,
+        maximumEntrySpreadBps: legacyMarket.maximumEntrySpreadBps,
+        maximumEntryFeeBps: entryFeeBps,
+        maximumExitFeeBps: exitFeeBps,
+        estimatedRoundTripFeesBps: entryFeeBps + exitFeeBps,
+      }
+      const fi = record(record(state['xenonCandidate'])['featureInputs'])
+      delete fi['spreadAdmissionMode']
+      delete fi['effectiveHoldMinutes']
+      delete fi['policyBaseHoldMinutes']
+      fi['wideRecovered'] =
+        (askMicros - bidMicros) * 20_000n > BigInt(legacyMarket.maximumEntrySpreadBps) * (askMicros + bidMicros)
+
+      const prepared = Result.getOrThrow(prepareEntryInferenceInput(legacyInput))
+      const { requestId: _id, ...material } = activeReq
+      const updatedMaterial = { ...material, requestHash: prepared.requestHash, request: prepared.input }
+      return {
+        ...updatedMaterial,
+        requestId: Result.getOrThrow(canonicalHashV1Result(updatedMaterial)),
+      }
+    }
+
+    const bothFlags = { ...OBSERVED_ON_FLAGS, xenonTripleRisk: true }
+    const fixture = makeObservedEntryFixture({
+      minute: 225,
+      retFor: (symbol) =>
+        symbol === 'META' ? -95 : symbol === 'AMD' ? -85 : symbol === 'MSFT' ? -90 : symbol === 'QQQ' ? -35 : -15,
+      transformQuote: (quote, close) => {
+        if (quote.symbol === 'META') {
+          const half = close * (11.77 / 20_000)
+          return { ...quote, bidPrice: close - half, askPrice: close + half, bidSize: 600, askSize: 600 }
+        }
+        if (quote.symbol === 'MSFT') {
+          const half = close * (8.05 / 20_000)
+          return { ...quote, bidPrice: close - half, askPrice: close + half, bidSize: 600, askSize: 600 }
+        }
+        return { ...quote, bidPrice: close - 0.01, askPrice: close + 0.01, bidSize: 600, askSize: 600 }
+      },
+    })
+    const expiresAt = new Date(
+      Date.parse(fixture.observedAt) + candidateJevProtocolV60Document.inferenceValidityMs,
+    ).toISOString()
+    const activeBatch = Result.getOrThrow(
+      prepareJevTradingSignalBatch(fixture.owned, expiresAt, JevBatchPlanVersion.V8, {
+        featureFlags: bothFlags,
+      }),
+    )
+    const activeRequested = activeBatch.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)
+    expect(activeRequested.length).toBeGreaterThanOrEqual(2)
+
+    const retainedCandidates = activeBatch.plan.candidates.map((candidate) =>
+      candidate.status === JevCandidatePlanStatus.Requested
+        ? { ...candidate, request: buildRetainedRequestFromActive(candidate.request, fixture.observedAt) }
+        : candidate,
+    )
+    const { batchId: _activeBatchId, ...planMaterial } = activeBatch.plan
+    const retainedPlan = Result.getOrThrow(
+      makeJevBatchPlan({
+        ...planMaterial,
+        candidates: retainedCandidates,
+      }),
+    )
+    expect(retainedPlan.batchId).not.toBe(activeBatch.plan.batchId)
+
+    const serializedObs = JSON.parse(JSON.stringify(fixture.owned.payload)) as unknown
+    const serializedRetainedPlan = JSON.parse(JSON.stringify(retainedPlan)) as typeof retainedPlan
+    const sessionDate = fixture.owned.verified.snapshot.manifest.sessionDate
+    const accountId = fixture.owned.verified.portfolio.brokerState.account.accountId
+
+    // 1) Replay works for both requested candidates and full batch with both flags.
+    for (const candidate of serializedRetainedPlan.candidates) {
+      if (candidate.status !== JevCandidatePlanStatus.Requested) continue
+      expect(classifyV60EntrySemantics(candidate.request.request)).toBe('retained_pre_economics')
+      expect(
+        Result.getOrThrow(
+          reproduceJevRequestFromObservation(candidate.request, serializedObs, { featureFlags: bothFlags }),
+        ).requestHash,
+      ).toBe(candidate.request.requestHash)
+    }
+    const replayedEvidence = Result.getOrThrow(
+      reproduceJevTradingSignalBatchEvidence(serializedObs, serializedRetainedPlan, { featureFlags: bothFlags }),
+    )
+    expect(replayedEvidence.plan.batchId).toBe(retainedPlan.batchId)
+    expect(
+      Result.getOrThrow(
+        reproduceJevTradingSignalBatch(serializedObs, serializedRetainedPlan, { featureFlags: bothFlags }),
+      ).batchId,
+    ).toBe(retainedPlan.batchId)
+    const decodedObs = Result.getOrThrow(Schema.decodeUnknownResult(JevObservationSchema)(serializedObs))
+    expect(
+      Result.getOrThrow(
+        reproduceDecodedJevTradingSignalBatchEvidence(decodedObs, replayedEvidence.plan, {
+          featureFlags: bothFlags,
+        }),
+      ).plan.batchId,
+    ).toBe(retainedPlan.batchId)
+
+    // Build signed result for decideJevEntry and study export.
+    const startedMs = Date.parse(fixture.observedAt)
+    const decidedAt = new Date(startedMs + 200).toISOString()
+    const resultCandidates = retainedPlan.candidates.map((candidate) => {
+      if (candidate.status === JevCandidatePlanStatus.Excluded) {
+        return { status: JevCandidateResultStatus.Excluded as const, symbol: candidate.symbol }
+      }
+      const req = candidate.request
+      const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(req.request))
+      const resp = makeV59Response(built.jevRequest)
+      const handoffMaterial = {
+        schemaVersion: 'bayn.entry-handoff.v6' as const,
+        requestId: req.requestId,
+        inputHash: req.requestHash,
+        visualRequestHash: built.chartHash,
+        recordedAt: new Date(startedMs + 20).toISOString(),
+        disposition: {
+          status: 'READY' as const,
+          jevRequest: built.jevRequest,
+          jevRequestHash: built.jevRequestHash,
+        },
+      }
+      const handoff = {
+        ...handoffMaterial,
+        handoffHash: Result.getOrThrow(canonicalHashV1Result(handoffMaterial)),
+      }
+      const receipt = Result.getOrThrow(
+        makeJevEvaluationReceipt(req, {
+          schemaVersion: 'bayn.jev-evaluation-receipt.v3',
+          requestId: req.requestId,
+          startedAt: new Date(startedMs + 10).toISOString(),
+          completedAt: new Date(startedMs + 150).toISOString(),
+          outcome: {
+            status: JevOutcome.Completed,
+            completion: {
+              handoff,
+              completedAt: new Date(startedMs + 140).toISOString(),
+              jev: {
+                status: 'RECEIVED' as const,
+                inference: {
+                  requestHash: built.jevRequestHash,
+                  responseHash: Result.getOrThrow(canonicalHashV1Result(resp)),
+                  startedAt: new Date(startedMs + 30).toISOString(),
+                  completedAt: new Date(startedMs + 130).toISOString(),
+                  response: resp,
+                },
+              },
+            },
+          },
+        }),
+      )
+      const resolution = Result.getOrThrow(
+        makeJevResolution(req, receipt, {
+          schemaVersion: 'bayn.jev-evaluation-resolution.v1',
+          requestId: req.requestId,
+          status: JevResolutionStatus.Recorded,
+          receiptHash: receipt.receiptHash,
+        }),
+      )
+      return {
+        status: JevCandidateResultStatus.Resolved as const,
+        symbol: candidate.symbol,
+        requestId: req.requestId,
+        receipt,
+        resolution,
+      }
+    })
+    const retainedBatchResult = Result.getOrThrow(
+      makeJevBatchResult(retainedPlan, {
+        schemaVersion: 'bayn.jev-batch-result.v1',
+        batchId: retainedPlan.batchId,
+        completedAt: decidedAt,
+        candidates: resultCandidates,
+      }),
+    )
+    const decided = Result.getOrThrow(
+      decideJevEntry(
+        {
+          observation: serializedObs,
+          batchPlan: serializedRetainedPlan,
+          batchResult: JSON.parse(JSON.stringify(retainedBatchResult)),
+          decidedAt,
+        },
+        { featureFlags: bothFlags },
+      ),
+    )
+    expect(decided.schemaVersion).toBe('bayn.jev-entry-target.v7')
+
+    // 2) Non-observed V60 with defaultBaynFeatureFlags & wider 08:00-17:00 ET data-envelope calendar (540m data vs 390m regular).
+    const dataEnvelopeCalendar = Result.getOrThrow(
+      normalizeMarketCalendarResult(
+        [
+          {
+            date: xenonTestSession.sessionDate,
+            session_open: '0400',
+            session_close: '2000',
+            open: '09:30',
+            close: '16:00',
+          },
+        ],
+        { start: xenonTestSession.sessionDate, end: xenonTestSession.sessionDate },
+      ),
+    )
+    const nonObservedFixture = makeObservedEntryFixture({
+      minute: 225,
+      calendar: dataEnvelopeCalendar,
+    })
+    const nonObsExpiresAt = new Date(
+      Date.parse(nonObservedFixture.observedAt) + candidateJevProtocolV60Document.inferenceValidityMs,
+    ).toISOString()
+    const nonObsActiveBatch = Result.getOrThrow(
+      prepareJevTradingSignalBatch(nonObservedFixture.owned, nonObsExpiresAt, JevBatchPlanVersion.V8, {
+        featureFlags: defaultBaynFeatureFlags,
+      }),
+    )
+    const nonObsActiveRequested = nonObsActiveBatch.plan.candidates.filter(
+      (c) => c.status === JevCandidatePlanStatus.Requested,
+    )
+    expect(nonObsActiveRequested.length).toBeGreaterThan(0)
+    const nonObsFirst = nonObsActiveRequested[0]!
+    expect(record(nonObsFirst.request.request.numericalState['session'])['minutesSinceOpen']).toBeGreaterThan(300)
+    expect(record(nonObsFirst.request.request.numericalState['task'])['horizonMinutes']).toBe(104)
+    expect(
+      Result.getOrThrow(
+        reproduceJevTradingSignalBatchEvidence(
+          JSON.parse(JSON.stringify(nonObservedFixture.owned.payload)),
+          JSON.parse(JSON.stringify(nonObsActiveBatch.plan)),
+        ),
+      ).plan.batchId,
+    ).toBe(nonObsActiveBatch.plan.batchId)
+
+    const nonObsRetainedCandidates = nonObsActiveBatch.plan.candidates.map((candidate) =>
+      candidate.status === JevCandidatePlanStatus.Requested
+        ? { ...candidate, request: buildRetainedRequestFromActive(candidate.request, nonObservedFixture.observedAt) }
+        : candidate,
+    )
+    const { batchId: _nonObsBatchId, ...nonObsMaterial } = nonObsActiveBatch.plan
+    const nonObsRetainedPlan = Result.getOrThrow(
+      makeJevBatchPlan({
+        ...nonObsMaterial,
+        candidates: nonObsRetainedCandidates,
+      }),
+    )
+    const nonObsSerialized = JSON.parse(JSON.stringify(nonObservedFixture.owned.payload)) as unknown
+    const nonObsRetainedSerialized = JSON.parse(JSON.stringify(nonObsRetainedPlan)) as typeof nonObsRetainedPlan
+    expect(
+      Result.getOrThrow(reproduceJevStudyBatchEvidence(nonObsSerialized, nonObsRetainedSerialized)).plan.batchId,
+    ).toBe(nonObsRetainedPlan.batchId)
+    const nonObsAccountId = nonObservedFixture.owned.verified.portfolio.brokerState.account.accountId
+    const nonObsRow = {
+      batchId: nonObsRetainedPlan.batchId,
+      cycleId: nonObsRetainedPlan.cycleId,
+      observationHash: nonObsRetainedPlan.observationHash,
+      observation: nonObsSerialized,
+      plan: nonObsRetainedSerialized,
+      result: null,
+    }
+    expect(
+      Result.getOrThrow(verifyJevStudyExportRow(nonObsRow, xenonTestSession.sessionDate, nonObsAccountId)).batchId,
+    ).toBe(nonObsRetainedPlan.batchId)
+
+    // 3) Mixed batch (1 active + 1 retained candidate, rehashed) MUST fail closed.
+    let flippedOne = false
+    const mixedCandidates = activeBatch.plan.candidates.map((candidate) => {
+      if (!flippedOne && candidate.status === JevCandidatePlanStatus.Requested) {
+        flippedOne = true
+        return { ...candidate, request: buildRetainedRequestFromActive(candidate.request, fixture.observedAt) }
+      }
+      return candidate
+    })
+    const mixedPlan = Result.getOrThrow(makeJevBatchPlan({ ...planMaterial, candidates: mixedCandidates }))
+    expect(
+      Result.isFailure(reproduceJevTradingSignalBatchEvidence(serializedObs, mixedPlan, { featureFlags: bothFlags })),
+    ).toBe(true)
+
+    // 4) Tampered legacy economics, execution, and wideRecovered MUST fail closed everywhere.
+    const firstRetained = retainedPlan.candidates.find((c) => c.status === JevCandidatePlanStatus.Requested)!
+    const tamperLegacy = (label: string, mutate: (input: EntryInferenceInput) => void) => {
+      const copy = structuredClone(firstRetained.request.request)
+      mutate(copy)
+      expectRejectedEverywhere(copy, label)
+      const { requestId: _id, ...rm } = firstRetained.request
+      const tamperedHash = Result.getOrThrow(canonicalHashV1Result(copy))
+      const resealedReq = {
+        ...rm,
+        requestHash: tamperedHash,
+        request: copy,
+      }
+      const forgedReq = { ...resealedReq, requestId: Result.getOrThrow(canonicalHashV1Result(resealedReq)) }
+      expect(
+        Result.isFailure(reproduceJevRequestFromObservation(forgedReq, serializedObs, { featureFlags: bothFlags })),
+        `reproduceReq: ${label}`,
+      ).toBe(true)
+      const forgedCandidates = retainedPlan.candidates.map((c) =>
+        c.symbol === firstRetained.symbol && c.status === JevCandidatePlanStatus.Requested
+          ? { ...c, request: forgedReq }
+          : c,
+      )
+      expect(
+        Result.isFailure(makeJevBatchPlan({ ...planMaterial, candidates: forgedCandidates })),
+        `makeJevBatchPlan: ${label}`,
+      ).toBe(true)
+      const forgedBatchMaterial = { ...planMaterial, candidates: forgedCandidates }
+      const forgedBatch = {
+        ...forgedBatchMaterial,
+        batchId: Result.getOrThrow(canonicalHashV1Result(forgedBatchMaterial)),
+      }
+      expect(
+        Result.isFailure(
+          reproduceJevTradingSignalBatchEvidence(serializedObs, forgedBatch, { featureFlags: bothFlags }),
+        ),
+        `reproduceBatch: ${label}`,
+      ).toBe(true)
+      expect(
+        Result.isFailure(
+          verifyJevStudyExportRow(
+            {
+              batchId: forgedBatch.batchId,
+              cycleId: forgedBatch.cycleId,
+              observationHash: forgedBatch.observationHash,
+              observation: serializedObs,
+              plan: forgedBatch,
+              result: null,
+            },
+            sessionDate,
+            accountId,
+          ),
+        ),
+        `studyExport: ${label}`,
+      ).toBe(true)
+    }
+
+    tamperLegacy('legacy holdingExitRequiredBidRiseBps', (input) => {
+      record(input.numericalState['entryEconomics'])['holdingExitRequiredBidRiseBps'] = 999
+    })
+    tamperLegacy('legacy maximumHoldingMinutes', (input) => {
+      record(input.numericalState['entryEconomics'])['maximumHoldingMinutes'] = 149
+    })
+    tamperLegacy('legacy execution extendedHours=false', (input) => {
+      record(input.numericalState['execution'])['extendedHours'] = false
+    })
+    tamperLegacy('legacy execution spread cap', (input) => {
+      record(input.numericalState['execution'])['maximumEntrySpreadBps'] = 25
+    })
+    tamperLegacy('legacy wideRecovered flipped', (input) => {
+      const fi = record(record(input.numericalState['xenonCandidate'])['featureInputs'])
+      fi['wideRecovered'] = !fi['wideRecovered']
+    })
+    tamperLegacy('legacy unknown schemaVersion', (input) => {
+      record(input.numericalState['entryEconomics'])['schemaVersion'] = 'bayn.v60-entry-economics.v99'
+    })
+
+    // 5) Tampered active V60 batch MUST fail closed without retrying pre-migration mode.
+    const activeFirst = activeRequested[0]!
+    const tamperedActiveInput = structuredClone(activeFirst.request.request)
+    record(tamperedActiveInput.numericalState['entryEconomics'])['preallocationEstimatedShares'] = 1
+    const { requestId: _aid, ...activeRm } = activeFirst.request
+    const activeTamperedBase = {
+      ...activeRm,
+      requestHash: Result.getOrThrow(canonicalHashV1Result(tamperedActiveInput)),
+      request: tamperedActiveInput,
+    }
+    const forgedActiveReq = {
+      ...activeTamperedBase,
+      requestId: Result.getOrThrow(canonicalHashV1Result(activeTamperedBase)),
+    }
+    const forgedActiveCandidates = activeBatch.plan.candidates.map((c) =>
+      c.symbol === activeFirst.symbol && c.status === JevCandidatePlanStatus.Requested
+        ? { ...c, request: forgedActiveReq }
+        : c,
+    )
+    expect(Result.isFailure(makeJevBatchPlan({ ...planMaterial, candidates: forgedActiveCandidates }))).toBe(true)
+    const forgedActiveMaterial = { ...planMaterial, candidates: forgedActiveCandidates }
+    const forgedActiveBatch = {
+      ...forgedActiveMaterial,
+      batchId: Result.getOrThrow(canonicalHashV1Result(forgedActiveMaterial)),
+    }
+    expect(
+      Result.isFailure(
+        reproduceJevTradingSignalBatchEvidence(serializedObs, forgedActiveBatch, { featureFlags: bothFlags }),
+      ),
+    ).toBe(true)
+
+    // 6) In-memory PreparedJevBatch retry rejects downgrading to retained pre-migration semantics.
+    const downgradedPrepared = Object.create(Object.getPrototypeOf(activeBatch)) as typeof activeBatch
+    Object.assign(downgradedPrepared, activeBatch, { plan: retainedPlan })
+    expect(
+      Result.isFailure(
+        reproducePreparedJevTradingSignalBatchEvidence(downgradedPrepared, {
+          featureFlags: OBSERVED_ON_FLAGS,
+        }),
+      ),
+    ).toBe(true)
+
+    // Also verify live active PreparedJevBatch rejects a different flag cut that changes batchId.
+    expect(
+      Result.isFailure(
+        reproducePreparedJevTradingSignalBatchEvidence(activeBatch, {
+          featureFlags: OBSERVED_OFF_FLAGS,
+        }),
+      ),
+    ).toBe(true)
+
+    // Study export row rejects non-observed active batch mismatched against session date.
+    expect(Result.isFailure(verifyJevStudyExportRow(nonObsRow, '2026-01-01', nonObsAccountId))).toBe(true)
   })
 })
