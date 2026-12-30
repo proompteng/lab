@@ -324,31 +324,29 @@ export const consultJevPositionExit = (input: {
     if (
       context.value.manifest.rangeEndAt !== checkpointMinuteEndAt ||
       context.value.manifest.observedAt !== observedAt ||
+      (context.value.manifest.candidateExclusions ?? []).some(
+        (entry) => entry.symbol === symbol && entry.reason === 'not-ready',
+      ) ||
       hasFutureAvailableStreamingRecord(context.value.manifest, observedMs)
     )
       return
     const facts = mark.withMarketContext(context.value)
-    if (
-      facts.postFillBarCount < JEV_EXIT_ADVICE_MIN_POST_FILL_BARS ||
-      !isActionableExitAdviceZone(facts.actionableZone)
-    ) {
-      if (windowKey !== null && facts.postFillBarCount >= JEV_EXIT_ADVICE_MIN_POST_FILL_BARS) {
-        const inspection = inspectSymbolWindowBars({
-          bars: context.value.bars,
-          symbol,
-          positionSide: mark.quoteState.positionSide,
-          fillBasisPriceMicros: mark.quoteState.fillBasisPriceMicros,
-          estimatedRoundTripFeeBps: facts.estimatedRoundTripFeeBps,
-          firstFillMs: fillMs,
-          observedAt,
-          checkpointMinuteEndMs,
-        })
+    if (facts.postFillBarCount < JEV_EXIT_ADVICE_MIN_POST_FILL_BARS) return
+    const inspection = inspectSymbolWindowBars({
+      bars: context.value.bars,
+      symbol,
+      positionSide: mark.quoteState.positionSide,
+      fillBasisPriceMicros: mark.quoteState.fillBasisPriceMicros,
+      estimatedRoundTripFeeBps: facts.estimatedRoundTripFeeBps,
+      firstFillMs: fillMs,
+      observedAt,
+      checkpointMinuteEndMs,
+    })
+    if (!inspection.hasLatestMinuteBar || inspection.hasFutureIngestedSymbolBar) return
+    if (!isActionableExitAdviceZone(facts.actionableZone)) {
+      if (windowKey !== null) {
         const pendingBarRevisions = pendingBarRevisionAvailableAtForSnapshot(context.value)
-        if (
-          pendingBarRevisions !== undefined &&
-          inspection.hasLatestMinuteBar &&
-          !inspection.hasFutureIngestedSymbolBar
-        ) {
+        if (pendingBarRevisions !== undefined) {
           const validBeforeObservedMs = pendingBarRevisions[symbol] ?? null
           if (validBeforeObservedMs === null || validBeforeObservedMs > observedMs) {
             setCachedWindow(observedWindows, windowKey, {

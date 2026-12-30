@@ -559,7 +559,7 @@ describe('consultJevPositionExit causality, churn suppression, and boundary isol
     expect(db2.claims[0]?.checkpointMinuteEndAt).toBe('2026-09-04T15:51:00.000Z')
   })
 
-  test('rejects future availableAt, mismatched rangeEndAt, and stale observedAt snapshots without caching', async () => {
+  test('retries incomplete or noncausal observations without a Jev claim on an actionable reversal', async () => {
     const fillAt = '2026-09-04T14:31:00.000Z'
     const obsAt = '2026-09-04T14:47:10.000Z'
     const base = fixtureEntryMeta(fillAt)
@@ -569,7 +569,13 @@ describe('consultJevPositionExit causality, churn suppression, and boundary isol
     const sc = buildScenarioHold({ fillAt, observedAt: obsAt, bidPrice: last - 0.01, askPrice: last + 0.01 })
     const beforeMs = Date.parse('2026-09-04T19:00:00.000Z')
 
-    for (const mode of ['futureAvailableAt', 'wrongRangeEnd', 'staleObservedAt'] as const) {
+    for (const mode of [
+      'missingLatest',
+      'heldNotReady',
+      'futureAvailableAt',
+      'wrongRangeEnd',
+      'staleObservedAt',
+    ] as const) {
       const db = makeTrackingStore()
       let jevCalls = 0
       let badOnce = true
@@ -578,9 +584,20 @@ describe('consultJevPositionExit causality, churn suppression, and boundary isol
         fillAt,
         closesForQuery: () => closes,
         quoteBidAsk: () => ({ bid: last - 0.01, ask: last + 0.01 }),
+        dropLatestMinuteBar: () => mode === 'missingLatest' && badOnce,
         customizeSnapshot: (snap) => {
           if (!badOnce) return snap
           badOnce = false
+          if (mode === 'missingLatest') return snap
+          if (mode === 'heldNotReady') {
+            return {
+              ...snap,
+              manifest: {
+                ...snap.manifest,
+                candidateExclusions: [{ symbol: sc.symbol, reason: 'not-ready', message: 'missing rolling feature' }],
+              },
+            }
+          }
           if (mode === 'futureAvailableAt') {
             return {
               ...snap,
