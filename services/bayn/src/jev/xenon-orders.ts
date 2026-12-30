@@ -441,7 +441,7 @@ export const priceXenonEntry = (input: {
         return null
       const minStopBps = BigInt(tradeAnchoredPolicy.minimumEffectiveStopDistanceBps)
       if (short) {
-        entry = quoteLimit()
+        entry = isV60 ? quantizeInstrumentPriceMicros(symbol, bid, 'DOWN') : quoteLimit()
         if (
           entry <= 0n ||
           entry >= stopPriceMicros ||
@@ -453,10 +453,11 @@ export const priceXenonEntry = (input: {
           (stopPriceMicros - bid) * 10_000n < minStopBps * bid
         )
           return null
-        antiChaseReferenceMicros = bid
+        antiChaseReferenceMicros = isV60 ? entry : bid
       } else {
-        entry = quoteLimit()
+        entry = isV60 ? quantizeInstrumentPriceMicros(symbol, ask, 'UP') : quoteLimit()
         if (
+          entry <= 0n ||
           entry <= stopPriceMicros ||
           ask <= stopPriceMicros ||
           (isV60 && bid <= stopPriceMicros) ||
@@ -466,7 +467,7 @@ export const priceXenonEntry = (input: {
           (ask - stopPriceMicros) * 10_000n < minStopBps * ask
         )
           return null
-        antiChaseReferenceMicros = ask
+        antiChaseReferenceMicros = isV60 ? entry : ask
       }
     }
 
