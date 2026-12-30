@@ -986,8 +986,10 @@ describePostgres('PostgreSQL dispatch latency invariants', () => {
         `
         const plan = explain.map((r) => r['QUERY PLAN']).join('\n')
         expect(plan).toContain("state <> 'TERMINAL'::text")
-        expect(plan).toMatch(/intents_non_terminal_idx|Rows Removed by Filter: 200/)
-        expect(plan).toMatch(/->\s+Sort\b[\s\S]*actual time=[^\n]*rows=1\b/)
+        expect(plan).toContain('intents_account_nonterminal_idx')
+        expect(plan).toMatch(
+          /(?:Bitmap Heap Scan on intents intent|Index(?: Only)? Scan[^\n]*intents_account_nonterminal_idx)[^\n]*rows=1(?:\.00)?\b/,
+        )
 
         // Using real makeBrokerObservationStore verifies readForSubmit rejects when another active intent is unresolved
         const store = makeBrokerObservationStore(
@@ -1005,7 +1007,7 @@ describePostgres('PostgreSQL dispatch latency invariants', () => {
     )
   })
 
-  test('readFinalExecutionRiskContext avoids TOAST reads on v2 metadata and matches pre-0277 fallback', async () => {
+  test('readFinalExecutionRiskContext avoids TOAST reads on v2 metadata and matches pre-0278 fallback', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
@@ -1064,7 +1066,7 @@ describePostgres('PostgreSQL dispatch latency invariants', () => {
         expect(fromMetadata.committedEntryReferencePriceMicros).toBe('200000000')
         expect(fromMetadata.committedF1HedgeHeldDirSymbols).toEqual(['NVDA'])
 
-        // Verify exact parity when falling back to autonomous_cycle_shadow_decisions (pre-0277 metadata_version = 1).
+        // Verify exact parity when falling back to autonomous_cycle_shadow_decisions (pre-0278 metadata_version = 1).
         yield* sql`ALTER TABLE public.execution_shadow_decision_metadata DISABLE TRIGGER execution_shadow_decision_metadata_append_only`
         yield* sql`UPDATE public.execution_shadow_decision_metadata SET metadata_version = 1 WHERE cycle_id = ${fixture.cycleId}`
         yield* sql`ALTER TABLE public.execution_shadow_decision_metadata ENABLE TRIGGER execution_shadow_decision_metadata_append_only`

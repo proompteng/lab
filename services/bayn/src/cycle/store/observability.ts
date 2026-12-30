@@ -15,7 +15,7 @@ import {
 } from '../observability'
 import { CycleState, CycleTerminalReason, ExecutionCalendarObservationMaterialSchema } from '../model'
 import { describeEntryAllocation, EntryAllocationFactsSchema } from '../entry-allocation-observation'
-import { lastEntryAllocationQuery } from './entry-allocation-query'
+import { entryAllocationDocumentColumns, entryAllocationFactsProjection } from './entry-allocation-query'
 import { releasedStopQuery } from './released-stop-query'
 import { Authority, KillState, NativeProtectionSchema, ReconciliationStatus } from '../../execution/contracts'
 import {
@@ -511,15 +511,11 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
       ]).pipe(
         Effect.flatMap(([runId, expectedAccountId]) =>
           sql<Record<string, unknown>>`
-          WITH scoped_cycles AS (
+          WITH unfinished_cycles AS (
             SELECT *
             FROM autonomous_cycles
             WHERE qualification_run_id = ${runId}
-          ),
-          unfinished_cycles AS (
-            SELECT *
-            FROM scoped_cycles
-            WHERE state IN ('PENDING', 'ACTIVE')
+              AND state IN ('PENDING', 'ACTIVE')
           ),
           current_cycle AS (
             SELECT *
@@ -529,8 +525,9 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
           ),
           last_cycle AS (
             SELECT *
-            FROM scoped_cycles
-            WHERE state IN ('COMPLETED', 'NO_TRADE', 'BLOCKED')
+            FROM autonomous_cycles
+            WHERE qualification_run_id = ${runId}
+              AND state IN ('COMPLETED', 'NO_TRADE', 'BLOCKED')
             ORDER BY execution_session_date DESC, terminal_at DESC, cycle_id
             LIMIT 1
           ),
@@ -558,55 +555,116 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             WHERE meta.metadata_version >= 2
             LIMIT 1
           ),
-          observed_decision AS (
+          observed_decision_row AS (
             SELECT decision.cycle_id, decision.created_at, decision.document
             FROM autonomous_cycle_shadow_decisions AS decision
             JOIN observed_cycle AS cycle ON cycle.cycle_id = decision.cycle_id
             WHERE NOT EXISTS (SELECT 1 FROM observed_decision_meta)
             LIMIT 1
           ),
-          last_entry_allocation_meta AS (
+          observed_decision AS (
+            -- Extract every required field in one JSON_TABLE pass to avoid repeated TOAST detoasts.
             SELECT
-              CASE
-                WHEN meta.account_id = cycle.account_id AND meta.entry_allocation_facts IS NOT NULL
-                THEN meta.entry_allocation_facts || jsonb_build_object(
-                  'priorRecordedTurnoverMicros', (
-                    SELECT coalesce(sum(transaction.notional_micros), 0)::text
-                    FROM accounting_transactions AS transaction
-                    WHERE transaction.account_id = cycle.account_id
-                      AND transaction.occurred_at <= meta.created_at
-                      AND transaction.occurred_at >= (cycle.execution_session_date::timestamp AT TIME ZONE 'America/New_York')
-                      AND transaction.occurred_at < ((cycle.execution_session_date + 1)::timestamp AT TIME ZONE 'America/New_York')
-                      AND EXISTS (
-                        SELECT 1 FROM accounting_receipts AS receipt
-                        WHERE receipt.intent_id = transaction.intent_id
-                          AND receipt.broker_event_id = transaction.broker_event_id
-                          AND receipt.recorded_at <= meta.created_at
-                      )
-                  )
-                )
-                ELSE NULL::jsonb
-              END AS facts
-            FROM last_cycle AS cycle
-            JOIN execution_shadow_decision_metadata AS meta ON meta.cycle_id = cycle.cycle_id
-            WHERE cycle.account_id = (SELECT account_id FROM selected_account)
-              AND cycle.state = 'NO_TRADE'
-              AND meta.metadata_version >= 2
+              decision.cycle_id,
+              decision.created_at,
+              jt.*
+            FROM observed_decision_row AS decision
+            LEFT JOIN LATERAL JSON_TABLE(
+              decision.document,
+              '$'
+              COLUMNS (
+                market_data_observed_at text PATH '$.bindings.executionMarketData.observedAt',
+                bar_count jsonb PATH '$.bindings.executionMarketData.barCount',
+                quote_count jsonb PATH '$.bindings.executionMarketData.quoteCount',
+                trade_count jsonb PATH '$.bindings.executionMarketData.tradeCount',
+                target_plan_reason text PATH '$.targetPlan.reason',
+                target_plan_targets jsonb PATH '$.targetPlan.targets',
+                strategy_decision_schema_version text PATH '$.strategyDecision.schemaVersion',
+                batch_result_candidates jsonb PATH '$.strategyDecision.evidence.batchResult.candidates',
+                batch_plan_candidates jsonb PATH '$.strategyDecision.evidence.batchPlan.candidates',
+                entry_plan_rejections jsonb PATH '$.strategyDecision.entryPlanRejections',
+                ordered_intent_ids jsonb PATH '$.orderedIntentIds',
+                dispatchable jsonb PATH '$.dispatchable',
+                risk_block_reason_codes jsonb PATH '$.riskBlock.reasonCodes',
+                ${entryAllocationDocumentColumns(sql)}
+              )
+            ) AS jt ON true
           ),
           last_entry_allocation AS (
-            SELECT facts FROM last_entry_allocation_meta WHERE facts IS NOT NULL
-            UNION ALL
-            SELECT fallback.facts
-            FROM (
-              ${lastEntryAllocationQuery(sql)}
-            ) AS fallback
-            WHERE NOT EXISTS (SELECT 1 FROM last_entry_allocation_meta)
+            ${entryAllocationFactsProjection(
+              sql,
+              sql`
+                SELECT
+                  cycle.account_id,
+                  cycle.execution_session_date,
+                  decision.created_at,
+                  decision.target_plan_status,
+                  decision.target_weights,
+                  decision.allocation_capital_micros,
+                  decision.max_daily_traded_notional_micros,
+                  decision.entry_restriction,
+                  decision.planner_input,
+                  decision.bindings_account_id,
+                  decision.planner_broker_state,
+                  decision.strategy_obs_purpose,
+                  decision.strategy_obs_broker_state
+                FROM last_cycle AS cycle
+                JOIN observed_decision AS decision ON decision.cycle_id = cycle.cycle_id
+                WHERE cycle.account_id = (SELECT account_id FROM selected_account)
+                  AND cycle.state = 'NO_TRADE'
+                UNION ALL
+                SELECT
+                  cycle.account_id,
+                  cycle.execution_session_date,
+                  decision.created_at,
+                  jt.target_plan_status,
+                  jt.target_weights,
+                  jt.allocation_capital_micros,
+                  jt.max_daily_traded_notional_micros,
+                  jt.entry_restriction,
+                  jt.planner_input,
+                  jt.bindings_account_id,
+                  jt.planner_broker_state,
+                  jt.strategy_obs_purpose,
+                  jt.strategy_obs_broker_state
+                FROM last_cycle AS cycle
+                JOIN autonomous_cycle_shadow_decisions AS decision ON decision.cycle_id = cycle.cycle_id
+                LEFT JOIN LATERAL JSON_TABLE(
+                  decision.document,
+                  '$'
+                  COLUMNS (
+                    ${entryAllocationDocumentColumns(sql)}
+                  )
+                ) AS jt ON true
+                WHERE cycle.account_id = (SELECT account_id FROM selected_account)
+                  AND cycle.state = 'NO_TRADE'
+                  AND NOT EXISTS (SELECT 1 FROM observed_decision AS observed WHERE observed.cycle_id = cycle.cycle_id)
+              `,
+            )}
           ),
           cycle_intents AS (
             SELECT intent.*
             FROM intents AS intent
             JOIN observed_cycle AS cycle ON cycle.cycle_id = intent.cycle_id
             WHERE intent.account_id = (SELECT account_id FROM selected_account)
+          ),
+          cycle_intent_summary AS (
+            SELECT
+              count(*)::integer AS intent_count,
+              count(*) FILTER (WHERE state = 'PLANNED')::integer AS planned_intent_count,
+              count(*) FILTER (WHERE state = 'APPROVED')::integer AS approved_intent_count,
+              count(*) FILTER (WHERE state = 'IO_STARTED')::integer AS io_started_intent_count,
+              count(*) FILTER (WHERE state = 'ACKNOWLEDGED')::integer AS acknowledged_intent_count,
+              count(*) FILTER (WHERE state = 'UNKNOWN')::integer AS unknown_intent_count,
+              count(*) FILTER (WHERE state = 'TERMINAL')::integer AS terminal_intent_count,
+              count(*) FILTER (WHERE state = 'RECOVERED')::integer AS recovered_intent_count,
+              count(*) FILTER (WHERE terminal_outcome = 'FILLED')::integer AS filled_intent_count,
+              count(*) FILTER (WHERE terminal_outcome = 'CANCELED')::integer AS canceled_intent_count,
+              count(*) FILTER (WHERE terminal_outcome = 'EXPIRED')::integer AS expired_intent_count,
+              count(*) FILTER (WHERE terminal_outcome = 'REJECTED')::integer AS rejected_intent_count,
+              count(*) FILTER (WHERE terminal_outcome = 'BLOCKED')::integer AS blocked_intent_count,
+              to_char(max(created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS latest_intent_at
+            FROM cycle_intents
           ),
           cycle_order_events AS (
             SELECT
@@ -625,6 +683,17 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             FROM cycle_order_events
             ORDER BY broker_order_id, source_sequence DESC, observed_at DESC, event_id DESC
           ),
+          cycle_order_summary AS (
+            SELECT
+              count(*)::integer AS order_count,
+              count(*) FILTER (WHERE status IN ('NEW', 'PARTIALLY_FILLED', 'PENDING'))::integer AS open_order_count,
+              count(*) FILTER (WHERE status = 'FILLED')::integer AS filled_order_count,
+              count(*) FILTER (WHERE status = 'CANCELED')::integer AS canceled_order_count,
+              count(*) FILTER (WHERE status = 'EXPIRED')::integer AS expired_order_count,
+              count(*) FILTER (WHERE status = 'REJECTED')::integer AS rejected_order_count,
+              to_char(max(observed_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS latest_order_at
+            FROM latest_cycle_orders
+          ),
           first_cycle_orders AS (
             SELECT DISTINCT ON (broker_order_id) *
             FROM cycle_order_events
@@ -640,6 +709,15 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             JOIN cycle_intents AS intents
               ON intents.intent_id = fills.intent_id
               AND intents.account_id = fills.account_id
+          ),
+          cycle_fill_summary AS (
+            SELECT
+              count(*)::integer AS fill_count,
+              count(DISTINCT broker_order_id)::integer AS executed_order_count,
+              count(*) FILTER (WHERE side = 'BUY')::integer AS buy_fill_count,
+              count(*) FILTER (WHERE side = 'SELL')::integer AS sell_fill_count,
+              to_char(max(observed_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS latest_fill_at
+            FROM cycle_fills
           ),
           cycle_submit_timings AS (
             SELECT intent.intent_id, intent.created_at,
@@ -668,6 +746,17 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
               ('fillIngestion', fill.observed_at - fill.source_timestamp::timestamptz)
             ) AS sample(name, duration)
           ),
+          cycle_latency_summary AS (
+            SELECT
+              round(max(milliseconds) FILTER (WHERE name = 'intentToSubmit' AND milliseconds >= 0))::bigint AS max_intent_to_submit_ms,
+              round(max(milliseconds) FILTER (WHERE name = 'acknowledgement' AND milliseconds >= 0))::bigint AS max_acknowledgement_ms,
+              round(max(milliseconds) FILTER (WHERE name = 'orderObservation' AND milliseconds >= 0))::bigint AS max_order_observation_ms,
+              round(max(milliseconds) FILTER (WHERE name = 'intentToBrokerFill' AND milliseconds >= 0))::bigint AS max_intent_to_broker_fill_ms,
+              round(max(milliseconds) FILTER (WHERE name = 'fillObservation' AND milliseconds >= 0))::bigint AS max_fill_observation_ms,
+              round(max(milliseconds) FILTER (WHERE name = 'fillIngestion' AND milliseconds >= 0))::bigint AS max_fill_ingestion_ms,
+              count(*) FILTER (WHERE milliseconds < 0)::integer AS clock_regression_count
+            FROM cycle_latency_samples
+          ),
           latest_account_snapshot_candidate AS (
             SELECT snapshot.*, events.observed_at, events.source_sequence
             FROM account_snapshots AS snapshot
@@ -680,7 +769,7 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             LIMIT 1
           ),
           account_snapshot_clock_regressed AS (
-            -- Scalar bounds from the same snapshot let PostgreSQL use the account/time index.
+            -- Scalar bounds from the same snapshot let PostgreSQL use broker_events_account_snapshot_clock_idx.
             SELECT EXISTS (
               SELECT 1
               FROM broker_events AS previous
@@ -720,7 +809,7 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
               AND NOT snapshot.ingestion_order_trusted
           ),
           trusted_position_snapshot_clock_regressed AS (
-            -- Scalar bounds from the same snapshot let PostgreSQL use the account/time index.
+            -- Scalar bounds let PostgreSQL use both position_snapshots partial/ordered indexes.
             SELECT EXISTS (
               SELECT 1
               FROM position_snapshots AS previous
@@ -731,9 +820,11 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
                 AND previous.observed_at > (SELECT observed_at FROM latest_trusted_position_snapshot)
               UNION ALL
               SELECT 1
-              FROM latest_legacy_position_snapshot_time AS legacy
-              JOIN latest_trusted_position_snapshot AS latest
-                ON legacy.observed_at > latest.observed_at
+              FROM position_snapshots AS legacy
+              WHERE legacy.account_id = (SELECT account_id FROM latest_trusted_position_snapshot)
+                AND NOT legacy.ingestion_order_trusted
+                AND legacy.observed_at <= CURRENT_TIMESTAMP
+                AND legacy.observed_at > (SELECT observed_at FROM latest_trusted_position_snapshot)
             ) AS regressed
           ),
           latest_position_snapshot AS (
@@ -752,14 +843,43 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             JOIN latest_position_snapshot AS snapshot ON snapshot.snapshot_id = position.snapshot_id
           ),
           selected_fills AS (
-            SELECT fill.*
+            SELECT fill.event_id
             FROM fills AS fill
             WHERE fill.account_id = (SELECT account_id FROM selected_account)
           ),
           selected_accounting_transactions AS (
-            SELECT transaction.*
+            SELECT
+              transaction.transaction_id,
+              transaction.broker_event_id,
+              transaction.schema_version,
+              transaction.side,
+              transaction.realized_pnl_micros,
+              transaction.fee_micros
             FROM accounting_transactions AS transaction
             WHERE transaction.account_id = (SELECT account_id FROM selected_account)
+          ),
+          accounting_summary AS (
+            SELECT
+              count(*)::integer AS transaction_count,
+              count(receipt.receipt_id)::integer AS receipt_count,
+              count(*) FILTER (
+                WHERE transaction.side = CASE WHEN transaction.schema_version = ${equityShortAccountingSchemaVersion} THEN 'BUY' ELSE 'SELL' END
+              )::integer AS realized_close_count,
+              count(*) FILTER (WHERE receipt.receipt_id IS NULL)::integer AS unreceipted_transaction_count,
+              coalesce(sum(transaction.realized_pnl_micros), 0) AS gross_realized_pnl_micros,
+              coalesce(sum(transaction.fee_micros), 0) AS fee_micros,
+              coalesce(sum(transaction.realized_pnl_micros - transaction.fee_micros), 0) AS net_realized_pnl_micros
+            FROM selected_accounting_transactions AS transaction
+            LEFT JOIN accounting_receipts AS receipt
+              ON receipt.broker_event_id = transaction.broker_event_id
+          ),
+          fill_summary AS (
+            SELECT
+              count(*)::integer AS fill_count,
+              count(*) FILTER (WHERE transaction.transaction_id IS NULL)::integer AS unaccounted_fill_count
+            FROM selected_fills AS fill
+            LEFT JOIN selected_accounting_transactions AS transaction
+              ON transaction.broker_event_id = fill.event_id
           ),
           selected_broker_fee_cash AS (
             SELECT coalesce(sum(fee.cash_delta_micros), 0) AS net_amount_micros,
@@ -768,12 +888,6 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             WHERE fee.account_id = (SELECT account_id FROM selected_account)
               AND fee.effective_at <= CURRENT_TIMESTAMP
               AND fee.posted_at <= CURRENT_TIMESTAMP
-          ),
-          selected_accounting_receipts AS (
-            SELECT receipt.*
-            FROM accounting_receipts AS receipt
-            JOIN selected_accounting_transactions AS transaction
-              ON transaction.broker_event_id = receipt.broker_event_id
           ),
           latest_performance_receipt AS (
             SELECT receipt.authority_generation_hash, receipt.created_at, receipt.document -> 'receipt' AS document
@@ -791,41 +905,29 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             ORDER BY reconciled_at DESC, reconciliation_id DESC
             LIMIT 1
           ),
-          account_intents AS (
-            SELECT intent_id
-            FROM intents
-            WHERE account_id = (SELECT account_id FROM selected_account)
-          ),
           non_terminal_intents AS MATERIALIZED (
-            SELECT intent_id, state
-            FROM intents
+            SELECT intent_id, state FROM intents
             WHERE account_id = (SELECT account_id FROM selected_account)
               AND state <> 'TERMINAL'
           ),
-          account_mutation_summary AS MATERIALIZED (
+          nonterminal_intent_summary AS (
+            SELECT
+              count(*) FILTER (WHERE state = 'APPROVED')::integer AS approved_intent_count,
+              count(*) FILTER (WHERE state = 'ACKNOWLEDGED')::integer AS acknowledged_intent_count
+            FROM non_terminal_intents
+          ),
+          account_mutation_summary AS (
             SELECT
               count(*)::integer AS event_count,
               count(*) FILTER (WHERE events.event_type = 'RECOVERY_FOUND')::integer AS recovery_found_count,
               max(events.occurred_at) AS latest_occurred_at
             FROM mutation_events AS events
-            JOIN account_intents AS intents ON intents.intent_id = events.intent_id
+            JOIN intents AS intents ON intents.intent_id = events.intent_id
+            WHERE intents.account_id = (SELECT account_id FROM selected_account)
           ),
-          selected_accounting_summary AS MATERIALIZED (
+          nonterminal_mutation_events AS (
             SELECT
-              count(*)::integer AS transaction_count,
-              count(*) FILTER (
-                WHERE side = CASE WHEN schema_version = ${equityShortAccountingSchemaVersion} THEN 'BUY' ELSE 'SELL' END
-              )::integer AS realized_close_count,
-              coalesce(sum(realized_pnl_micros), 0) AS gross_realized_pnl_micros,
-              coalesce(sum(fee_micros), 0) AS total_fee_micros,
-              coalesce(sum(realized_pnl_micros - fee_micros), 0) AS net_realized_pnl_micros
-            FROM selected_accounting_transactions
-          ),
-          classified_mutation_events AS (
-            SELECT
-              events.mutation_id,
-              events.sequence,
-              events.occurred_at,
+              events.*,
               (
                 events.event_type IN (
                   'SUBMIT_STARTED',
@@ -846,16 +948,13 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
           ),
           mutation_event_streaks AS (
             SELECT
-              events.mutation_id,
-              events.sequence,
-              events.occurred_at,
-              events.is_unresolved,
+              events.*,
               count(*) FILTER (WHERE NOT events.is_unresolved) OVER (
                 PARTITION BY events.mutation_id
                 ORDER BY events.sequence
                 ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
               ) AS resolved_epoch
-            FROM classified_mutation_events AS events
+            FROM nonterminal_mutation_events AS events
           ),
           latest_mutations AS (
             SELECT DISTINCT ON (events.mutation_id)
@@ -929,7 +1028,7 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
               )
             ) AS account_mismatch,
             (SELECT count(*)::integer FROM unfinished_cycles) AS unfinished_cycle_count,
-            (${releasedStopQuery(sql)}) AS released_stop_gap,
+            (${releasedStopQuery(sql, runId)}) AS released_stop_gap,
             -- Only the newest attempt may still be looking for an entry. Every other
             -- cycle must own protected orders on distinct symbols in this same session.
             CASE WHEN (SELECT count(*) FROM unfinished_cycles)
@@ -982,16 +1081,8 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             END AS reconciliation_covers_latest_mutation,
             (SELECT event_count FROM account_mutation_summary) AS mutation_event_count,
             (SELECT recovery_found_count FROM account_mutation_summary) AS mutation_recovery_found_count,
-            (
-              SELECT count(*)::integer
-              FROM non_terminal_intents
-              WHERE state = 'APPROVED'
-            ) AS approved_intent_count,
-            (
-              SELECT count(*)::integer
-              FROM non_terminal_intents
-              WHERE state = 'ACKNOWLEDGED'
-            ) AS acknowledged_intent_count,
+            (SELECT approved_intent_count FROM nonterminal_intent_summary) AS approved_intent_count,
+            (SELECT acknowledged_intent_count FROM nonterminal_intent_summary) AS acknowledged_intent_count,
             (SELECT count(*)::integer FROM unresolved_mutations) AS unresolved_mutation_count,
             (SELECT min(occurred_at) FROM unresolved_mutations) AS oldest_unresolved_mutation_at,
             (SELECT latest_occurred_at FROM account_mutation_summary) AS latest_mutation_at,
@@ -1001,18 +1092,15 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
                 WHEN decision.cycle_id IS NULL THEN NULL
                 ELSE jsonb_build_object(
                   'createdAt', to_char(decision.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
-                  'marketDataObservedAt', CASE
-                    WHEN decision.document #>> '{bindings,executionMarketData,observedAt}' IS NULL THEN NULL
-                    ELSE decision.document #>> '{bindings,executionMarketData,observedAt}'
-                  END,
-                  'barCount', coalesce((decision.document #>> '{bindings,executionMarketData,barCount}')::integer, 0),
-                  'quoteCount', coalesce((decision.document #>> '{bindings,executionMarketData,quoteCount}')::integer, 0),
-                  'tradeCount', coalesce((decision.document #>> '{bindings,executionMarketData,tradeCount}')::integer, 0),
-                  'targetPlanStatus', decision.document #>> '{targetPlan,status}',
+                  'marketDataObservedAt', decision.market_data_observed_at,
+                  'barCount', coalesce((decision.bar_count #>> '{}')::integer, 0),
+                  'quoteCount', coalesce((decision.quote_count #>> '{}')::integer, 0),
+                  'tradeCount', coalesce((decision.trade_count #>> '{}')::integer, 0),
+                  'targetPlanStatus', decision.target_plan_status,
                   'candidateScreen', CASE
-                    WHEN decision.document #>> '{strategyDecision,schemaVersion}' = 'bayn.jev-entry-target.v7'
-                      AND jsonb_typeof(decision.document #> '{strategyDecision,evidence,batchResult,candidates}') = 'array'
-                      AND jsonb_typeof(decision.document #> '{strategyDecision,evidence,batchPlan,candidates}') = 'array'
+                    WHEN decision.strategy_decision_schema_version = 'bayn.jev-entry-target.v7'
+                      AND jsonb_typeof(decision.batch_result_candidates) = 'array'
+                      AND jsonb_typeof(decision.batch_plan_candidates) = 'array'
                     THEN (
                       SELECT jsonb_build_object(
                         'screenedCount', count(*),
@@ -1022,112 +1110,80 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
                           FILTER (WHERE candidate->>'status' = 'EXCLUDED'), '{}'::jsonb),
                         'receivedSymbols', (
                           SELECT coalesce(jsonb_agg(result->>'symbol' ORDER BY result->>'symbol'), '[]'::jsonb)
-                          FROM jsonb_array_elements(decision.document #> '{strategyDecision,evidence,batchResult,candidates}') result
+                          FROM jsonb_array_elements(decision.batch_result_candidates) result
                           WHERE result #>> '{receipt,outcome,completion,jev,status}' = 'RECEIVED'
                         )
                       )
-                      FROM jsonb_array_elements(decision.document #> '{strategyDecision,evidence,batchPlan,candidates}') candidate
+                      FROM jsonb_array_elements(decision.batch_plan_candidates) candidate
                     )
                   END,
                   'targetPlanReason', CASE
-                    WHEN decision.document #>> '{targetPlan,status}' = 'NO_TRADE'
-                      AND decision.document #>> '{plannerInput,entryRestriction}' = 'P2_SHADOW_ONLY'
+                    WHEN decision.target_plan_status = 'NO_TRADE'
+                      AND decision.entry_restriction = 'P2_SHADOW_ONLY'
                     THEN 'P2_SHADOW_ONLY'
-                    WHEN decision.document #>> '{targetPlan,status}' = 'NO_TRADE'
-                      AND decision.document #>> '{strategyDecision,schemaVersion}' IN ('bayn.jev-entry-target.v6', 'bayn.jev-entry-target.v7', 'bayn.entry-ablation-target.v1', 'bayn.repeated-momentum-target.v1', 'bayn.intraday-alpha-target.v1', 'bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
-                      AND decision.document #> '{strategyDecision,entryPlanRejections}' <> '{}'::jsonb
+                    WHEN decision.target_plan_status = 'NO_TRADE'
+                      AND decision.strategy_decision_schema_version IN ('bayn.jev-entry-target.v6', 'bayn.jev-entry-target.v7', 'bayn.entry-ablation-target.v1', 'bayn.repeated-momentum-target.v1', 'bayn.intraday-alpha-target.v1', 'bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3', 'bayn.intraday-alpha-target.v4')
+                      AND decision.entry_plan_rejections <> '{}'::jsonb
                     THEN CASE
                       WHEN EXISTS (
-                        SELECT 1 FROM jsonb_each_text(decision.document #> '{strategyDecision,entryPlanRejections}') reason
+                        SELECT 1 FROM jsonb_each_text(decision.entry_plan_rejections) reason
                         WHERE reason.value IS NULL OR reason.value NOT IN (
                           'MODEL_WAIT', 'MODEL_AVOID', 'MODEL_SETUP_UNSUPPORTED', 'NO_FUNDED_CANDIDATES', 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
                         )
                       ) THEN NULL
                       WHEN EXISTS (
-                        SELECT 1 FROM jsonb_each_text(decision.document #> '{strategyDecision,entryPlanRejections}') reason
+                        SELECT 1 FROM jsonb_each_text(decision.entry_plan_rejections) reason
                         WHERE reason.value IN ('MODEL_WAIT', 'MODEL_AVOID', 'MODEL_SETUP_UNSUPPORTED', 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS')
                       ) THEN 'JEV_MODEL_ABSTAINED'
                       ELSE 'JEV_NO_FUNDED_CANDIDATES'
                     END
-                    ELSE decision.document #>> '{targetPlan,reason}'
+                    ELSE decision.target_plan_reason
                   END,
                   'targetCount', (
                     SELECT count(*)::integer
-                    FROM jsonb_array_elements(coalesce(decision.document #> '{targetPlan,targets}', '[]'::jsonb)) AS target
+                    FROM jsonb_array_elements(coalesce(decision.target_plan_targets, '[]'::jsonb)) AS target
                     WHERE (target ->> 'currentQuantityAtoms')::numeric <>
                       (target ->> 'targetQuantityAtoms')::numeric
                   ),
-                  'orderedIntentCount', coalesce(jsonb_array_length(decision.document -> 'orderedIntentIds'), 0),
-                  'dispatchable', coalesce((decision.document ->> 'dispatchable')::boolean, false),
-                  'riskBlockReason', decision.document #>> '{riskBlock,reasonCodes,0}',
-                  'riskBlockReasonCount', coalesce(jsonb_array_length(decision.document #> '{riskBlock,reasonCodes}'), 0)
+                  'orderedIntentCount', coalesce(jsonb_array_length(decision.ordered_intent_ids), 0),
+                  'dispatchable', coalesce((decision.dispatchable #>> '{}')::boolean, false),
+                  'riskBlockReason', decision.risk_block_reason_codes ->> 0,
+                  'riskBlockReasonCount', coalesce(jsonb_array_length(decision.risk_block_reason_codes), 0)
                 )
               END,
-              'intentCount', (SELECT count(*)::integer FROM cycle_intents),
-              'plannedIntentCount', (SELECT count(*)::integer FROM cycle_intents WHERE state = 'PLANNED'),
-              'approvedIntentCount', (SELECT count(*)::integer FROM cycle_intents WHERE state = 'APPROVED'),
-              'ioStartedIntentCount', (SELECT count(*)::integer FROM cycle_intents WHERE state = 'IO_STARTED'),
-              'acknowledgedIntentCount', (SELECT count(*)::integer FROM cycle_intents WHERE state = 'ACKNOWLEDGED'),
-              'unknownIntentCount', (SELECT count(*)::integer FROM cycle_intents WHERE state = 'UNKNOWN'),
-              'terminalIntentCount', (SELECT count(*)::integer FROM cycle_intents WHERE state = 'TERMINAL'),
-              'recoveredIntentCount', (SELECT count(*)::integer FROM cycle_intents WHERE state = 'RECOVERED'),
-              'filledIntentCount', (SELECT count(*)::integer FROM cycle_intents WHERE terminal_outcome = 'FILLED'),
-              'canceledIntentCount', (SELECT count(*)::integer FROM cycle_intents WHERE terminal_outcome = 'CANCELED'),
-              'expiredIntentCount', (SELECT count(*)::integer FROM cycle_intents WHERE terminal_outcome = 'EXPIRED'),
-              'rejectedIntentCount', (SELECT count(*)::integer FROM cycle_intents WHERE terminal_outcome = 'REJECTED'),
-              'blockedIntentCount', (SELECT count(*)::integer FROM cycle_intents WHERE terminal_outcome = 'BLOCKED'),
-              'orderCount', (SELECT count(*)::integer FROM latest_cycle_orders),
-              'openOrderCount', (
-                SELECT count(*)::integer FROM latest_cycle_orders
-                WHERE status IN ('NEW', 'PARTIALLY_FILLED', 'PENDING')
-              ),
-              'filledOrderCount', (SELECT count(*)::integer FROM latest_cycle_orders WHERE status = 'FILLED'),
-              'executedOrderCount', (SELECT count(DISTINCT broker_order_id)::integer FROM cycle_fills),
-              'canceledOrderCount', (SELECT count(*)::integer FROM latest_cycle_orders WHERE status = 'CANCELED'),
-              'expiredOrderCount', (SELECT count(*)::integer FROM latest_cycle_orders WHERE status = 'EXPIRED'),
-              'rejectedOrderCount', (SELECT count(*)::integer FROM latest_cycle_orders WHERE status = 'REJECTED'),
-              'fillCount', (SELECT count(*)::integer FROM cycle_fills),
-              'buyFillCount', (SELECT count(*)::integer FROM cycle_fills WHERE side = 'BUY'),
-              'sellFillCount', (SELECT count(*)::integer FROM cycle_fills WHERE side = 'SELL'),
-              'latestIntentAt', (
-                SELECT to_char(max(created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
-                FROM cycle_intents
-              ),
-              'latestOrderAt', (
-                SELECT to_char(max(observed_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
-                FROM latest_cycle_orders
-              ),
-              'latestFillAt', (
-                SELECT to_char(max(observed_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
-                FROM cycle_fills
-              ),
-              'maximumIntentToSubmitLatencyMs', (
-                SELECT round(max(milliseconds))::bigint FROM cycle_latency_samples
-                WHERE name = 'intentToSubmit' AND milliseconds >= 0
-              ),
-              'maximumOrderAcknowledgementLatencyMs', (
-                SELECT round(max(milliseconds))::bigint FROM cycle_latency_samples
-                WHERE name = 'acknowledgement' AND milliseconds >= 0
-              ),
-              'maximumOrderObservationLatencyMs', (
-                SELECT round(max(milliseconds))::bigint FROM cycle_latency_samples
-                WHERE name = 'orderObservation' AND milliseconds >= 0
-              ),
-              'maximumIntentToBrokerFillLatencyMs', (
-                SELECT round(max(milliseconds))::bigint FROM cycle_latency_samples
-                WHERE name = 'intentToBrokerFill' AND milliseconds >= 0
-              ),
-              'maximumFillLatencyMs', (
-                SELECT round(max(milliseconds))::bigint FROM cycle_latency_samples
-                WHERE name = 'fillObservation' AND milliseconds >= 0
-              ),
-              'maximumFillIngestionLatencyMs', (
-                SELECT round(max(milliseconds))::bigint FROM cycle_latency_samples
-                WHERE name = 'fillIngestion' AND milliseconds >= 0
-              ),
-              'latencyClockRegressionCount', (
-                SELECT count(*)::integer FROM cycle_latency_samples WHERE milliseconds < 0
-              ),
+              'intentCount', (SELECT intent_count FROM cycle_intent_summary),
+              'plannedIntentCount', (SELECT planned_intent_count FROM cycle_intent_summary),
+              'approvedIntentCount', (SELECT approved_intent_count FROM cycle_intent_summary),
+              'ioStartedIntentCount', (SELECT io_started_intent_count FROM cycle_intent_summary),
+              'acknowledgedIntentCount', (SELECT acknowledged_intent_count FROM cycle_intent_summary),
+              'unknownIntentCount', (SELECT unknown_intent_count FROM cycle_intent_summary),
+              'terminalIntentCount', (SELECT terminal_intent_count FROM cycle_intent_summary),
+              'recoveredIntentCount', (SELECT recovered_intent_count FROM cycle_intent_summary),
+              'filledIntentCount', (SELECT filled_intent_count FROM cycle_intent_summary),
+              'canceledIntentCount', (SELECT canceled_intent_count FROM cycle_intent_summary),
+              'expiredIntentCount', (SELECT expired_intent_count FROM cycle_intent_summary),
+              'rejectedIntentCount', (SELECT rejected_intent_count FROM cycle_intent_summary),
+              'blockedIntentCount', (SELECT blocked_intent_count FROM cycle_intent_summary),
+              'orderCount', (SELECT order_count FROM cycle_order_summary),
+              'openOrderCount', (SELECT open_order_count FROM cycle_order_summary),
+              'filledOrderCount', (SELECT filled_order_count FROM cycle_order_summary),
+              'executedOrderCount', (SELECT executed_order_count FROM cycle_fill_summary),
+              'canceledOrderCount', (SELECT canceled_order_count FROM cycle_order_summary),
+              'expiredOrderCount', (SELECT expired_order_count FROM cycle_order_summary),
+              'rejectedOrderCount', (SELECT rejected_order_count FROM cycle_order_summary),
+              'fillCount', (SELECT fill_count FROM cycle_fill_summary),
+              'buyFillCount', (SELECT buy_fill_count FROM cycle_fill_summary),
+              'sellFillCount', (SELECT sell_fill_count FROM cycle_fill_summary),
+              'latestIntentAt', (SELECT latest_intent_at FROM cycle_intent_summary),
+              'latestOrderAt', (SELECT latest_order_at FROM cycle_order_summary),
+              'latestFillAt', (SELECT latest_fill_at FROM cycle_fill_summary),
+              'maximumIntentToSubmitLatencyMs', (SELECT max_intent_to_submit_ms FROM cycle_latency_summary),
+              'maximumOrderAcknowledgementLatencyMs', (SELECT max_acknowledgement_ms FROM cycle_latency_summary),
+              'maximumOrderObservationLatencyMs', (SELECT max_order_observation_ms FROM cycle_latency_summary),
+              'maximumIntentToBrokerFillLatencyMs', (SELECT max_intent_to_broker_fill_ms FROM cycle_latency_summary),
+              'maximumFillLatencyMs', (SELECT max_fill_observation_ms FROM cycle_latency_summary),
+              'maximumFillIngestionLatencyMs', (SELECT max_fill_ingestion_ms FROM cycle_latency_summary),
+              'latencyClockRegressionCount', (SELECT clock_regression_count FROM cycle_latency_summary),
               'positionSnapshotObservedAt', (
                 SELECT to_char(observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
                 FROM latest_position_snapshot
@@ -1160,30 +1216,18 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
               'equityMicros', (SELECT equity_micros::text FROM latest_account_snapshot),
               'buyingPowerMicros', (SELECT buying_power_micros::text FROM latest_account_snapshot)
             ) AS execution_funnel,
-            (SELECT count(*)::integer FROM selected_fills) AS accounting_fill_count,
-            (SELECT transaction_count FROM selected_accounting_summary) AS accounting_transaction_count,
-            (SELECT count(*)::integer FROM selected_accounting_receipts) AS accounting_receipt_count,
-            (SELECT realized_close_count FROM selected_accounting_summary) AS accounting_realized_close_count,
-            (
-              SELECT count(*)::integer
-              FROM selected_fills AS fill
-              LEFT JOIN selected_accounting_transactions AS transaction
-                ON transaction.broker_event_id = fill.event_id
-              WHERE transaction.transaction_id IS NULL
-            ) AS unaccounted_fill_count,
-            (
-              SELECT count(*)::integer
-              FROM selected_accounting_transactions AS transaction
-              LEFT JOIN selected_accounting_receipts AS receipt
-                ON receipt.broker_event_id = transaction.broker_event_id
-              WHERE receipt.receipt_id IS NULL
-            ) AS unreceipted_transaction_count,
-            (SELECT gross_realized_pnl_micros FROM selected_accounting_summary)::text
+            (SELECT fill_count FROM fill_summary) AS accounting_fill_count,
+            (SELECT transaction_count FROM accounting_summary) AS accounting_transaction_count,
+            (SELECT receipt_count FROM accounting_summary) AS accounting_receipt_count,
+            (SELECT realized_close_count FROM accounting_summary) AS accounting_realized_close_count,
+            (SELECT unaccounted_fill_count FROM fill_summary) AS unaccounted_fill_count,
+            (SELECT unreceipted_transaction_count FROM accounting_summary) AS unreceipted_transaction_count,
+            (SELECT gross_realized_pnl_micros FROM accounting_summary)::text
               AS accounting_gross_realized_pnl_micros,
-            ((SELECT total_fee_micros FROM selected_accounting_summary)
+            ((SELECT fee_micros FROM accounting_summary)
               - (SELECT net_amount_micros FROM selected_broker_fee_cash) + (SELECT coin_cost_micros FROM selected_broker_fee_cash))::text
               AS accounting_execution_fees_micros,
-            ((SELECT net_realized_pnl_micros FROM selected_accounting_summary)
+            ((SELECT net_realized_pnl_micros FROM accounting_summary)
               + (SELECT net_amount_micros FROM selected_broker_fee_cash) - (SELECT coin_cost_micros FROM selected_broker_fee_cash))::text
               AS accounting_net_realized_pnl_after_execution_fees_micros,
             (SELECT created_at FROM latest_performance_receipt) AS performance_receipt_created_at,
@@ -1221,8 +1265,8 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
           LEFT JOIN last_cycle AS last ON true
           LEFT JOIN authority_state AS authority ON authority.singleton
           LEFT JOIN latest_reconciliation AS reconciliation ON true
-          LEFT JOIN observed_decision_meta AS decision_meta ON true
           LEFT JOIN observed_decision AS decision ON true
+          LEFT JOIN observed_decision_meta AS decision_meta ON true
         `.pipe(
             Effect.mapError((cause) =>
               isSqlError(cause)

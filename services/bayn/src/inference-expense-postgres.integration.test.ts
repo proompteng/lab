@@ -25,7 +25,7 @@ import expenseSourceQueue from '../migrations/0173_inference_expense_source_queu
 import inferenceWork from '../migrations/0195_jev_inference_work'
 import researchMigration from '../migrations/0093_research_inference'
 import expenseWakeups from '../migrations/0197_inference_expense_wakeups'
-import expenseQueueScope from '../migrations/0276_inference_expense_queue_scope'
+import expenseQueueScope from '../migrations/0277_inference_expense_queue_scope'
 import {
   buildInferenceExpensePlan,
   inferenceExpenseBatchSize,

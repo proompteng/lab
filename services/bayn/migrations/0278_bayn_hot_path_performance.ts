@@ -10,7 +10,7 @@ import { SqlClient } from 'effect/sql'
 // 3. Metadata v2 columns on execution_shadow_decision_metadata (single JSON_TABLE pass)
 //    eliminating multi-MB TOAST detoasts on live entry submit risk-context, Jev position
 //    management verification, and cycle observability reads, while keeping full fallback
-//    to autonomous_cycle_shadow_decisions for pre-0277 rows.
+//    to autonomous_cycle_shadow_decisions for pre-0278 rows.
 export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient
 
@@ -35,10 +35,6 @@ export default Effect.gen(function* () {
 
   yield* sql`CREATE INDEX IF NOT EXISTS native_protection_cancel_receipts_account_observed_at_idx
     ON public.native_protection_cancel_receipts (account_id, observed_at DESC)`
-
-  yield* sql`CREATE INDEX IF NOT EXISTS intents_non_terminal_idx
-    ON public.intents (account_id, intent_id)
-    WHERE state <> 'TERMINAL'`
 
   // 2. Trigger-maintained unprojected broker source event backlog queue.
   yield* sql`CREATE TABLE IF NOT EXISTS public.broker_source_events_pending (
