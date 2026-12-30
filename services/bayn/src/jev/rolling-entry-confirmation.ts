@@ -1,11 +1,15 @@
 import { Result } from 'effect'
 
+import { equityShortIsEligible } from '../execution/equity-short'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import { isRollingXenonMinute, rollingXenonSchedule } from '../strategy/xenon-intraday-core/policy'
 import { isXenonMiddayContinuationPlan } from './entry-invalidation'
+import { JevPurpose } from './portfolio'
+import { hasPostStopCooldownProtocol } from './protocol'
 import { usesRollingXenon } from './protocol-features'
+import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
 import { isXenonPaperParityV2Protocol } from './xenon-orders'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { observedRollingContinuationRejection, rollingCloseRejection, xenonDecisionWindow } from './xenon-signals'
@@ -33,6 +37,39 @@ export const rollingEntryRejection = (
 
     const side = isShortExitPlan(plan) ? 'SHORT' : 'LONG'
     if (observedRankingEnabled) {
+      const obs = decision.evidence.observation
+      const graceAt = snapshot.manifest.observedAt ?? snapshot.manifest.rangeEndAt
+      const cooldownWindow =
+        hasPostStopCooldownProtocol(protocol) && obs.portfolio.purpose === JevPurpose.Entry
+          ? postStopCooldownWindowForProtocol(protocol, graceAt)
+          : undefined
+      const sessionStoppedSides =
+        obs.portfolio.purpose === JevPurpose.Entry ? obs.portfolio.sessionStoppedSides : undefined
+      const pinnedSymbols =
+        obs.xenonFilledSymbols !== undefined && obs.xenonFilledSymbols.length > 0
+          ? new Set(obs.xenonFilledSymbols)
+          : undefined
+      const eligibleCandidate = (candidateSymbol: string, candidateSide: 'LONG' | 'SHORT'): boolean => {
+        if (
+          cooldownWindow !== undefined &&
+          isSideInPostStopCooldown(sessionStoppedSides, candidateSymbol, candidateSide, cooldownWindow)
+        ) {
+          return false
+        }
+        if (
+          candidateSide === 'SHORT' &&
+          obs.equityShortEligibility !== undefined &&
+          !equityShortIsEligible(
+            obs.equityShortEligibility[candidateSymbol],
+            obs.portfolio.brokerState.account.accountId,
+            candidateSymbol,
+            obs.observedAt,
+          )
+        ) {
+          return false
+        }
+        return true
+      }
       const rejection = observedRollingContinuationRejection({
         symbol,
         side,
@@ -40,12 +77,12 @@ export const rollingEntryRejection = (
         manifest: snapshot.manifest,
         bars: snapshot.bars,
         ...(snapshot.latestQuotes === undefined ? {} : { latestQuotes: snapshot.latestQuotes }),
-        ...(decision.evidence.observation.xenonHistory === undefined
-          ? {}
-          : { xenonHistory: decision.evidence.observation.xenonHistory }),
+        ...(obs.xenonHistory === undefined ? {} : { xenonHistory: obs.xenonHistory }),
         open,
         minute,
         originatingMinute,
+        eligibleCandidate,
+        ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
       })
       if (rejection !== undefined) return rejection
       continue

@@ -12,11 +12,15 @@ import {
 } from '../strategy/xenon-intraday-core/observed-ranking'
 import { defaultXenonFrozenRankingInputs, defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import type { XenonSymbolMeta } from '../strategy/xenon-intraday-core/signals'
+import { decideJevEntry } from './decision'
 import { makeJevObservation, ownJevObservation } from './observation'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
+import { rollingEntryRejection } from './rolling-entry-confirmation'
+import { makeV59Response } from './v59-xenon-cutover.test-support'
 import { v52CandidateSymbols } from './v47-equity-policy'
-import { makeObservedEntryFixture, xenonTestSession } from './xenon-observed.test-support'
+import { makeObservedEntryFixture, type RawFixtureQuote, xenonTestSession } from './xenon-observed.test-support'
+import { buildBatchResultForFixture } from './xenon-risk.test-support'
 import { evaluateXenonPlanWithFullBasket, observedRollingContinuationRejection } from './xenon-signals'
 
 const OBSERVED_ON = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
@@ -538,5 +542,222 @@ describe('V60 observed P2 opening-gap vs regular-session repricing (TDD)', () =>
       benchRthRetBps: 40,
     })
     expect(missingOk).toBeUndefined()
+  })
+
+  test('grace reuses entry benchmark depth eligibility so disqualified QQQ does not reject MSFT (LONG)', async () => {
+    const closeAt = (sign: 1 | -1) => (sym: string, t: number) => {
+      const targetRet = sym === 'QQQ' ? 100 : sym === 'MSFT' ? 60 : sym === 'IWM' ? 20 : 15
+      if (t <= 150) return 100
+      const frac = Math.min(1, (t - 150) / 30)
+      return 100 * (1 + (sign * targetRet * frac) / 10_000)
+    }
+    const transformQuote = (quote: RawFixtureQuote, close: number): RawFixtureQuote => {
+      if (quote.symbol === 'QQQ') {
+        return {
+          ...quote,
+          bidPrice: close - 0.01,
+          askPrice: close + 0.01,
+          bidSize: 39,
+          askSize: 39,
+        }
+      }
+      const halfSpread = quote.symbol === 'IWM' ? 0.02 : 0.01
+      return {
+        ...quote,
+        bidPrice: close - halfSpread,
+        askPrice: close + halfSpread,
+        bidSize: 500,
+        askSize: 500,
+      }
+    }
+    const originFixture = makeObservedEntryFixture({
+      minute: 180,
+      closeAtMinute: closeAt(1),
+      transformQuote,
+      tradePrice: (sym) => closeAt(1)(sym, 180),
+    })
+    const graceFixture = makeObservedEntryFixture({
+      minute: 181,
+      closeAtMinute: closeAt(1),
+      transformQuote,
+      tradePrice: (sym) => closeAt(1)(sym, 180),
+    })
+    const originPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(originFixture.owned.verified, { graceMinutes: 2, featureFlags: OBSERVED_ON }),
+    )
+    expect(originPlan.orders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)).toContain('MSFT')
+    expect(originPlan.orders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)).not.toContain('QQQ')
+
+    const gracePlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(graceFixture.owned.verified, { graceMinutes: 2, featureFlags: OBSERVED_ON }),
+    )
+    expect(gracePlan.orders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)).toContain('MSFT')
+
+    expect(
+      observedRollingContinuationRejection({
+        symbol: 'MSFT',
+        side: 'LONG',
+        protocol: graceFixture.owned.verified.protocol,
+        manifest: graceFixture.owned.verified.snapshot.manifest,
+        bars: graceFixture.owned.verified.snapshot.bars,
+        latestQuotes: graceFixture.owned.verified.snapshot.latestQuotes,
+        ...(graceFixture.owned.verified.xenonHistory === undefined
+          ? {}
+          : { xenonHistory: graceFixture.owned.verified.xenonHistory }),
+        open: xenonTestSession.openMs,
+        minute: 181,
+        originatingMinute: 180,
+      }),
+    ).toBeUndefined()
+
+    const batch = await buildBatchResultForFixture(originFixture, OBSERVED_ON, {
+      responseFor: (sym, req) =>
+        makeV59Response(
+          req,
+          sym === 'MSFT'
+            ? {
+                catalyst: 0.96,
+                excursion: 0.95,
+                exhaustionChase: 0.03,
+                adverseReversal: 0.03,
+                brokenTape: 0.02,
+                scoreProbs: { '0': 0.0, '1': 0.01, '2': 0.04, '3': 0.25, '4': 0.7 },
+              }
+            : {
+                catalyst: 0.76,
+                excursion: 0.75,
+                exhaustionChase: 0.12,
+                adverseReversal: 0.1,
+                brokenTape: 0.08,
+                scoreProbs: { '0': 0.02, '1': 0.04, '2': 0.22, '3': 0.56, '4': 0.16 },
+              },
+        ),
+    })
+    const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags: OBSERVED_ON }))
+    expect(target.selectedSymbols).toContain('MSFT')
+    expect(rollingEntryRejection(target, graceFixture.snapshot)).toBeUndefined()
+  })
+
+  test('grace reuses entry benchmark short eligibility so unshortable QQQ does not reject MSFT (SHORT)', async () => {
+    const closeAt = (sym: string, t: number) => {
+      const targetRet = sym === 'QQQ' ? 100 : sym === 'MSFT' ? 60 : sym === 'IWM' ? 20 : 15
+      if (t <= 150) return 100
+      const frac = Math.min(1, (t - 150) / 30)
+      return 100 * (1 - (targetRet * frac) / 10_000)
+    }
+    const transformQuote = (quote: RawFixtureQuote, close: number): RawFixtureQuote => {
+      const halfSpread = quote.symbol === 'IWM' ? 0.02 : 0.01
+      return {
+        ...quote,
+        bidPrice: close - halfSpread,
+        askPrice: close + halfSpread,
+        bidSize: 500,
+        askSize: 500,
+      }
+    }
+    const mutateShortEligibility: NonNullable<Parameters<typeof makeObservedEntryFixture>[0]>['mutateShortEligibility'] = (
+      base,
+    ) => ({
+      ...base,
+      QQQ: { ...base['QQQ']!, shortable: false },
+    })
+    const eligibleCandidate = (sym: string, side?: 'LONG' | 'SHORT') => !(side === 'SHORT' && sym === 'QQQ')
+
+    const originFixture = makeObservedEntryFixture({
+      minute: 180,
+      closeAtMinute: closeAt,
+      transformQuote,
+      tradePrice: (sym) => closeAt(sym, 180),
+      mutateShortEligibility,
+    })
+    const graceFixture = makeObservedEntryFixture({
+      minute: 181,
+      closeAtMinute: closeAt,
+      transformQuote,
+      tradePrice: (sym) => closeAt(sym, 180),
+      mutateShortEligibility,
+    })
+    const originPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(originFixture.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: OBSERVED_ON,
+        eligibleCandidate,
+      }),
+    )
+    expect(originPlan.orders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)).toContain('MSFT')
+    expect(originPlan.orders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)).not.toContain('QQQ')
+
+    const gracePlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(graceFixture.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: OBSERVED_ON,
+        eligibleCandidate,
+      }),
+    )
+    expect(gracePlan.orders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)).toContain('MSFT')
+
+    // With eligibility filter, IWM (-20bp) is benchmark and MSFT (-60bp) stays admitted.
+    expect(
+      observedRollingContinuationRejection({
+        symbol: 'MSFT',
+        side: 'SHORT',
+        protocol: graceFixture.owned.verified.protocol,
+        manifest: graceFixture.owned.verified.snapshot.manifest,
+        bars: graceFixture.owned.verified.snapshot.bars,
+        latestQuotes: graceFixture.owned.verified.snapshot.latestQuotes,
+        ...(graceFixture.owned.verified.xenonHistory === undefined
+          ? {}
+          : { xenonHistory: graceFixture.owned.verified.xenonHistory }),
+        open: xenonTestSession.openMs,
+        minute: 181,
+        originatingMinute: 180,
+        eligibleCandidate: (sym, side) => !(side === 'SHORT' && sym === 'QQQ'),
+      }),
+    ).toBeUndefined()
+
+    // Negative control: without the eligibility filter, QQQ (-100bp) wins and rejects MSFT.
+    expect(
+      observedRollingContinuationRejection({
+        symbol: 'MSFT',
+        side: 'SHORT',
+        protocol: graceFixture.owned.verified.protocol,
+        manifest: graceFixture.owned.verified.snapshot.manifest,
+        bars: graceFixture.owned.verified.snapshot.bars,
+        latestQuotes: graceFixture.owned.verified.snapshot.latestQuotes,
+        ...(graceFixture.owned.verified.xenonHistory === undefined
+          ? {}
+          : { xenonHistory: graceFixture.owned.verified.xenonHistory }),
+        open: xenonTestSession.openMs,
+        minute: 181,
+        originatingMinute: 180,
+      }),
+    ).toContain('benchmark')
+
+    const batch = await buildBatchResultForFixture(originFixture, OBSERVED_ON, {
+      responseFor: (sym, req) =>
+        makeV59Response(
+          req,
+          sym === 'MSFT'
+            ? {
+                catalyst: 0.96,
+                excursion: 0.95,
+                exhaustionChase: 0.03,
+                adverseReversal: 0.03,
+                brokenTape: 0.02,
+                scoreProbs: { '0': 0.0, '1': 0.01, '2': 0.04, '3': 0.25, '4': 0.7 },
+              }
+            : {
+                catalyst: 0.76,
+                excursion: 0.75,
+                exhaustionChase: 0.12,
+                adverseReversal: 0.1,
+                brokenTape: 0.08,
+                scoreProbs: { '0': 0.02, '1': 0.04, '2': 0.22, '3': 0.56, '4': 0.16 },
+              },
+        ),
+    })
+    const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags: OBSERVED_ON }))
+    expect(target.selectedSymbols).toContain('MSFT')
+    expect(rollingEntryRejection(target, graceFixture.snapshot)).toBeUndefined()
   })
 })

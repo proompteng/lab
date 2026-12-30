@@ -549,7 +549,7 @@ export const observedP2ContinuationRejection = (input: {
 const compareBenchmarks = (a: ObservedOpportunity, b: ObservedOpportunity) =>
   a.spreadBps - b.spreadBps || b.dvolUsd - a.dvolUsd || b.windowDollarVolumeUsd - a.windowDollarVolumeUsd || a.si - b.si
 
-export const selectObservedP2Candidates = (input: {
+type ObservedP2SelectionInput = {
   readonly policy: XenonIntradayCorePolicy
   readonly symbols: readonly XenonSymbolMeta[]
   readonly cm: readonly number[]
@@ -561,7 +561,9 @@ export const selectObservedP2Candidates = (input: {
   readonly observed: XenonObservedP2Input
   readonly eligibleCandidate?: (symbol: string, side: XenonOrderSide) => boolean
   readonly pinnedSymbols?: ReadonlySet<string>
-}): XenonObservedP2Selection => {
+}
+
+const scanObservedP2Universe = (input: ObservedP2SelectionInput) => {
   const { policy, symbols, cm, c150, valM, val150, atr, dvol, observed, eligibleCandidate, pinnedSymbols } = input
   const nSym = symbols.length
   if (
@@ -577,7 +579,7 @@ export const selectObservedP2Candidates = (input: {
     observed.windowStats.length !== nSym ||
     observed.sessionPaths.length !== nSym
   ) {
-    return emptySelection(null, null)
+    return null
   }
 
   const config = OBSERVED_P2_RANKING_CONFIG
@@ -593,7 +595,7 @@ export const selectObservedP2Candidates = (input: {
 
   for (const [si, meta] of symbols.entries()) {
     if (meta.candidateSymbol === false || !approved.has(meta.symbol)) continue
-    if (seen.has(meta.symbol)) return emptySelection(null, null)
+    if (seen.has(meta.symbol)) return null
     seen.add(meta.symbol)
     const px = cm[si]
     if (valM[si] !== true || px === undefined || !Number.isFinite(px) || px <= 0) continue
@@ -673,12 +675,12 @@ export const selectObservedP2Candidates = (input: {
     if (!pinned) opportunities.push(opportunity)
   }
 
-  if (validReturns.length < config.minValidUniverseSymbols) return emptySelection(null, null)
-  if (validRthReturns.length < config.minValidUniverseSymbols) return emptySelection(null, null)
+  if (validReturns.length < config.minValidUniverseSymbols) return null
+  if (validRthReturns.length < config.minValidUniverseSymbols) return null
   const universeMedianRetBps = medianFinite(validReturns)
   const universeMedianRthRetBps = medianFinite(validRthReturns)
   if (!Number.isFinite(universeMedianRetBps) || !Number.isFinite(universeMedianRthRetBps)) {
-    return emptySelection(null, null)
+    return null
   }
   const universeMedianGapBps =
     validGaps.length >= config.minValidUniverseSymbols ? medianFinite(validGaps) : null
@@ -686,7 +688,49 @@ export const selectObservedP2Candidates = (input: {
   const rqBps = benchmark?.retBps ?? universeMedianRetBps
   const rqBenchmarkAtr10Bps = benchmark?.atrBps ?? null
   const benchRthRetBps = benchmark?.rthRetBps ?? universeMedianRthRetBps
-  const benchGapBps = benchmark?.gapBps ?? (universeMedianGapBps !== null && Number.isFinite(universeMedianGapBps) ? universeMedianGapBps : null)
+  const benchGapBps =
+    benchmark?.gapBps ?? (universeMedianGapBps !== null && Number.isFinite(universeMedianGapBps) ? universeMedianGapBps : null)
+  return {
+    benchmarks,
+    opportunities,
+    corePool,
+    etfPool,
+    universeMedianRetBps,
+    universeMedianRthRetBps,
+    benchmark,
+    rqBps,
+    rqBenchmarkAtr10Bps,
+    benchRthRetBps,
+    benchGapBps,
+  }
+}
+
+export const resolveObservedP2BenchmarkContext = (
+  input: ObservedP2SelectionInput,
+): { readonly benchGapBps: number | null; readonly benchRthRetBps: number | null } => {
+  const scan = scanObservedP2Universe(input)
+  if (scan === null) return { benchGapBps: null, benchRthRetBps: null }
+  return { benchGapBps: scan.benchGapBps, benchRthRetBps: scan.benchRthRetBps }
+}
+
+export const selectObservedP2Candidates = (input: ObservedP2SelectionInput): XenonObservedP2Selection => {
+  const { policy, pinnedSymbols } = input
+  const scan = scanObservedP2Universe(input)
+  if (scan === null) return emptySelection(null, null)
+  const {
+    benchmarks,
+    opportunities,
+    corePool,
+    etfPool,
+    universeMedianRetBps,
+    universeMedianRthRetBps,
+    benchmark,
+    rqBps,
+    rqBenchmarkAtr10Bps,
+    benchRthRetBps,
+    benchGapBps,
+  } = scan
+  const config = OBSERVED_P2_RANKING_CONFIG
   const benchVolBps = Math.max(benchmark?.atrBps ?? 150, 50)
   const minBenchBps = Math.max(policy.p2MidMinReturnBps, config.minBenchmarkReturnBps)
   const side = rqBps > 0 ? 1 : -1
