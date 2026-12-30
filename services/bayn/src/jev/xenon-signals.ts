@@ -44,10 +44,6 @@ import {
   type SessionReentryFeeModel,
 } from './session-reentry-policy'
 import { v52CandidateSymbols } from './v47-equity-policy'
-import {
-  admitsXenonPlannedOrderUnderConversionPolicy,
-  type XenonConversionPolicy,
-} from './xenon-conversion-policy'
 import { XenonHistorySchema, type XenonHistory } from './xenon-history'
 
 const symbols = v52CandidateSymbols.map((symbol) => {
@@ -126,7 +122,6 @@ export interface XenonSignalOptions {
   readonly sessionFills?: readonly Fill[]
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
   readonly eligibleCandidate?: (symbol: string, side?: XenonOrderSide) => boolean
-  readonly conversionPolicy?: XenonConversionPolicy
 }
 
 export interface XenonCandidateFeatureContext {
@@ -578,20 +573,6 @@ export const evaluateXenonPlanWithFullBasket = (
   const rollingEntry =
     protocol !== undefined && usesRollingXenon(protocol) && isRollingXenonMinute(originatingMinute, totalMinutes)
   const phaseTwo = rollingEntry || originatingMinute === policy.p2MidEntryMinute
-  const conversionPolicy = options?.conversionPolicy
-  if (
-    conversionPolicy !== undefined &&
-    ((phaseTwo && conversionPolicy.retireP2Mid) ||
-      (!phaseTwo && originatingMinute === 29 && conversionPolicy.retireMorningRebalance))
-  ) {
-    return Result.succeed({
-      orders: [],
-      fullOriginatingOrders: [],
-      featureContexts: [],
-      rqBps: null,
-      rqBenchmarkAtr10Bps: null,
-    })
-  }
   const observedRankingEnabled =
     isV60PaperXenonProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true
   const observedP2Active = phaseTwo && observedRankingEnabled
@@ -828,13 +809,6 @@ export const evaluateXenonPlanWithFullBasket = (
       order.action !== 'ENTER' || xenonFilledSymbols.includes(order.symbol) || admitsReentry(order.symbol, order.side)
     fullOriginatingOrders = fullOriginatingOrders.filter(admitsOrder)
     orders = orders.filter(admitsOrder)
-  }
-
-  if (conversionPolicy !== undefined) {
-    const admitsConversion = (order: XenonPlannedOrder): boolean =>
-      admitsXenonPlannedOrderUnderConversionPolicy(order, conversionPolicy).admitted
-    fullOriginatingOrders = fullOriginatingOrders.filter(admitsConversion)
-    orders = orders.filter(admitsConversion)
   }
 
   const signalMetrics = planner.exportSignalMetrics()

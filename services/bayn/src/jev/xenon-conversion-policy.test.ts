@@ -1,12 +1,12 @@
 import { describe, expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
 
-import { MarketCalendarObservationSchema } from '../broker/alpaca/model'
-import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
-import { BAYN_FEATURE_FLAG_CATALOG } from '../feature-flags/catalog'
-import type { FundedEntryExitPlan } from '../strategy/funded-exit-plan'
-import { streamingFixtureRequest } from '../testing/streaming-market-fixture'
-import { JevExitReason, evaluateXenonMaximumHoldConversion, xenonExitCheckpoint } from './exit'
+import { MarketCalendarObservationSchema } from '@/src/broker/alpaca/model'
+import { normalizeMarketCalendarResult } from '@/src/broker/alpaca/normalizers'
+import { BAYN_FEATURE_FLAG_CATALOG } from '@/src/feature-flags/catalog'
+import type { FundedEntryExitPlan } from '@/src/strategy/funded-exit-plan'
+import { streamingFixtureRequest } from '@/src/testing/streaming-market-fixture'
+import { JevExitReason, xenonExitCheckpoint } from './exit'
 import { candidateJevProtocolV60Document, candidateJevProtocolV60Identity, decodeJevProtocol } from './protocol'
 import { v59EquityPolicyHash, v60EquityPolicyHash } from './protocol-schema'
 import { v52CandidateSymbols } from './v47-equity-policy'
@@ -15,6 +15,9 @@ import {
   admitsXenonPlannedOrderUnderConversionPolicy,
   decodeXenonConversionPolicy,
   evaluateXenonWinnerHoldAtMaxHold,
+  evaluateXenonMaximumHoldConversion,
+  evaluateXenonConversionBasket,
+  xenonConversionCheckpoint,
   filterXenonPlannedOrdersByConversionPolicy,
   legacyV60XenonConversionPolicy,
   legacyV60XenonConversionPolicyHash,
@@ -78,7 +81,15 @@ const makeEquityCalendar = (date: string, close = '16:00') =>
   Schema.decodeUnknownSync(MarketCalendarObservationSchema)(
     Result.getOrThrow(
       normalizeMarketCalendarResult(
-        [{ session_open: '0400', session_close: '2000', date: date as `${number}-${number}-${number}`, open: '09:30', close }],
+        [
+          {
+            session_open: '0400',
+            session_close: '2000',
+            date: date as `${number}-${number}-${number}`,
+            open: '09:30',
+            close,
+          },
+        ],
         { start: date as `${number}-${number}-${number}`, end: date as `${number}-${number}-${number}` },
       ),
     ),
@@ -217,17 +228,24 @@ describe('bayn.xenon-conversion-policy.v1', () => {
       'F1_MEGA_HEDGE',
       'F3_W1A_L',
       'F3_W1A_S',
+      'P2_EXIT',
     ])
     expect(openingFiltered.suppressionCounts).toEqual({
-      P2_MID_RETIRED: 4,
+      P2_MID_RETIRED: 3,
       MORNING_REBALANCE_RETIRED: 2,
     })
     expect(
-      admitsXenonPlannedOrderUnderConversionPolicy({ action: 'ENTER', tag: 'F3_W1B_ETF' }, openingCoreWinnerHoldConversionPolicy),
+      admitsXenonPlannedOrderUnderConversionPolicy(
+        { action: 'ENTER', tag: 'F3_W1B_ETF' },
+        openingCoreWinnerHoldConversionPolicy,
+      ),
     ).toEqual({ admitted: false, reason: 'MORNING_REBALANCE_RETIRED' })
     expect(
-      admitsXenonPlannedOrderUnderConversionPolicy({ action: 'EXIT', tag: 'P2_EXIT' }, openingCoreWinnerHoldConversionPolicy),
-    ).toEqual({ admitted: false, reason: 'P2_MID_RETIRED' })
+      admitsXenonPlannedOrderUnderConversionPolicy(
+        { action: 'EXIT', tag: 'P2_EXIT' },
+        openingCoreWinnerHoldConversionPolicy,
+      ),
+    ).toEqual({ admitted: true, reason: 'ADMITTED' })
   })
 
   test('evaluates Winner-Hold strictly in bigint micros and fails closed on every safety boundary', () => {
@@ -238,7 +256,7 @@ describe('bayn.xenon-conversion-policy.v1', () => {
       entryPriceMicros: 100_000_000n,
       closingMarkPriceMicros: 100_010_000n,
       quoteFresh: true,
-      maximumHoldDueAt: '2026-09-04T15:31:00.000Z',
+      checkpointAt: '2026-09-04T15:31:00.000Z',
       observedAt: '2026-09-04T15:31:00.000Z',
       sessionCloseAt: '2026-09-04T20:00:00.000Z',
       flattenBeforeCloseMinutes: 5,
@@ -302,7 +320,7 @@ describe('bayn.xenon-conversion-policy.v1', () => {
     expect(
       evaluateXenonWinnerHoldAtMaxHold({
         ...base,
-        maximumHoldDueAt: '2026-12-24T16:31:00.000Z',
+        checkpointAt: '2026-12-24T16:31:00.000Z',
         observedAt: '2026-12-24T16:31:00.000Z',
         sessionCloseAt: '2026-12-24T18:00:00.000Z',
       }),
@@ -315,7 +333,7 @@ describe('bayn.xenon-conversion-policy.v1', () => {
     expect(
       evaluateXenonWinnerHoldAtMaxHold({
         ...base,
-        maximumHoldDueAt: '2026-12-24T16:31:00.000Z',
+        checkpointAt: '2026-12-24T16:31:00.000Z',
         observedAt: '2026-12-24T17:55:00.000Z',
         sessionCloseAt: '2026-12-24T18:00:00.000Z',
       }).reason,
@@ -336,6 +354,9 @@ describe('bayn.xenon-conversion-policy.v1', () => {
     expect(evaluateXenonWinnerHoldAtMaxHold({ ...base, tag: 'F3_W1B_ETF' }).reason).toBe('INELIGIBLE_TAG')
     expect(evaluateXenonWinnerHoldAtMaxHold({ ...base, setup: 'OTHER' }).reason).toBe('INELIGIBLE_TAG')
 
+    expect(evaluateXenonWinnerHoldAtMaxHold({ ...base, tag: 'F1_UNREGISTERED' }).reason).toBe('INELIGIBLE_TAG')
+
+    expect(evaluateXenonWinnerHoldAtMaxHold({ ...base, tag: 'F3_W1A_S' }).reason).toBe('INELIGIBLE_TAG')
     // Exact minimumUnrealizedPnlBps boundary: == threshold fails closed, +1 micro extends
     const minBpsPolicy = Result.getOrThrow(
       decodeXenonConversionPolicy({
@@ -361,7 +382,7 @@ describe('bayn.xenon-conversion-policy.v1', () => {
     const openObs = makeXenonFixture(1, true, candidateJevProtocolV60Document)
     const defaultOpen = Result.getOrThrow(evaluateXenonPlanWithFullBasket(openObs))
     const convertedOpen = Result.getOrThrow(
-      evaluateXenonPlanWithFullBasket(openObs, { conversionPolicy: openingCoreWinnerHoldConversionPolicy }),
+      evaluateXenonConversionBasket(openObs, openingCoreWinnerHoldConversionPolicy),
     )
     expect(convertedOpen.orders).toEqual(defaultOpen.orders)
     expect(convertedOpen.orders.map((o) => o.tag)).toEqual([
@@ -372,21 +393,25 @@ describe('bayn.xenon-conversion-policy.v1', () => {
     ])
 
     // m=29 F3_W1B rebalance is emitted by default, suppressed when retireMorningRebalance=true
-    const f3Open = Result.getOrThrow(evaluateXenonPlanWithFullBasket(makeXenonFixture(1, false, candidateJevProtocolV60Document)))
+    const f3Open = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(makeXenonFixture(1, false, candidateJevProtocolV60Document)),
+    )
     const w1bObs = makeXenonFixture(29, false, candidateJevProtocolV60Document)
     const w1bWithPositions = {
       ...w1bObs,
       portfolio: {
         brokerState: {
           ...w1bObs.portfolio.brokerState,
-          positions: f3Open.orders.map((o) => (o.action === 'ENTER' ? heldPos(o.symbol, o.side === 'SHORT') : heldPos(o.symbol))),
+          positions: f3Open.orders.map((o) =>
+            o.action === 'ENTER' ? heldPos(o.symbol, o.side === 'SHORT') : heldPos(o.symbol),
+          ),
         },
       },
     }
     const defaultW1b = Result.getOrThrow(evaluateXenonPlanWithFullBasket(w1bWithPositions))
     expect(defaultW1b.orders.map((o) => o.tag)).toEqual(['F3_W1B_DROP', 'F3_W1B_ETF'])
     const retiredW1b = Result.getOrThrow(
-      evaluateXenonPlanWithFullBasket(w1bWithPositions, { conversionPolicy: openingCoreWinnerHoldConversionPolicy }),
+      evaluateXenonConversionBasket(w1bWithPositions, openingCoreWinnerHoldConversionPolicy),
     )
     expect(retiredW1b.orders).toEqual([])
     expect(retiredW1b.fullOriginatingOrders).toEqual([])
@@ -397,11 +422,62 @@ describe('bayn.xenon-conversion-policy.v1', () => {
       const defaultP2 = Result.getOrThrow(evaluateXenonPlanWithFullBasket(p2Obs))
       expect(defaultP2.orders.length).toBeGreaterThan(0)
       expect(defaultP2.orders.every((o) => o.tag.startsWith('P2_MID'))).toBe(true)
-      const retiredP2 = Result.getOrThrow(
-        evaluateXenonPlanWithFullBasket(p2Obs, { conversionPolicy: openingCoreWinnerHoldConversionPolicy }),
-      )
+      const retiredP2 = Result.getOrThrow(evaluateXenonConversionBasket(p2Obs, openingCoreWinnerHoldConversionPolicy))
       expect(retiredP2.orders).toEqual([])
       expect(retiredP2.fullOriginatingOrders).toEqual([])
+      expect(retiredP2.featureContexts).toEqual([])
+    }
+  })
+
+  test('requires the position, closing depth and received quote at the first scheduled exit', () => {
+    const protocol = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV60Document))
+    const quote = {
+      symbol: 'NVDA',
+      eventAt: '2026-09-04T15:30:29.000Z',
+      ingestedAt: '2026-09-04T15:30:29.500Z',
+      bidPrice: 100.25,
+      bidSize: 100,
+      askPrice: 100.27,
+      askSize: 110,
+    }
+    const input = {
+      protocol,
+      plan: makeExitPlan('NVDA', 'F1_DIR_SEMI', 'LONG', 119),
+      position: { symbol: 'NVDA', quantityAtoms: '100000000000', averageEntryPriceMicros: '100000000' },
+      calendar: makeEquityCalendar('2026-09-04'),
+      sessionDate: '2026-09-04',
+      firstFillAt: '2026-09-04T13:32:00.000Z',
+      observedAt: '2026-09-04T15:30:30.000Z',
+      conversionPolicy: openingCoreWinnerHoldConversionPolicy,
+      closingQuote: quote,
+    }
+    expect(() => evaluateXenonMaximumHoldConversion({ ...input, firstFillAt: 'invalid' })).toThrow(
+      'Invalid first fill timestamp',
+    )
+    const valid = evaluateXenonMaximumHoldConversion(input)
+    expect(valid.schedule.maximumHoldExitAt).toBe(input.observedAt)
+    expect(valid.decision.action).toBe('EXTEND_TO_FLATTEN')
+    for (const bad of [
+      { closingQuote: { ...quote, bidSize: 99 } },
+      { closingQuote: { ...quote, bidPrice: 116, askPrice: 117 } },
+      { protocol: { ...protocol, schemaVersion: 'bayn.jev.protocol.v59' } },
+
+      { closingQuote: { ...quote, askSize: 0 } },
+      { closingQuote: { ...quote, symbol: 'MSFT' } },
+      { closingQuote: { ...quote, eventAt: 'invalid' } },
+      { closingQuote: { ...quote, ingestedAt: '2026-09-04T15:30:30.000000001Z' } },
+      { closingQuote: { ...quote, ingestedAt: '2026-09-04T15:30:28.999Z' } },
+      { position: { ...input.position, quantityAtoms: '-100000000000' } },
+      { position: { ...input.position, quantityAtoms: '0' } },
+      { position: { ...input.position, symbol: 'MSFT' } },
+      { position: { ...input.position, quantityAtoms: '100000000001' } },
+      { firstFillAt: '2026-09-03T13:32:00.000Z' },
+      { observedAt: '2026-09-04T15:30:30.001Z' },
+      { observedAt: '2026-09-04T15:30:30.000000001Z' },
+    ]) {
+      const result = evaluateXenonMaximumHoldConversion({ ...input, ...bad })
+      expect(result.decision.action).toBe('EXIT_MAXIMUM_HOLD')
+      expect(result.effectiveMaximumHoldDueAt).toBe(result.schedule.maximumHoldDueAt)
     }
   })
 
@@ -416,44 +492,44 @@ describe('bayn.xenon-conversion-policy.v1', () => {
       JevExitReason.XenonRebalance,
     )
     expect(
-      xenonExitCheckpoint(
+      xenonConversionCheckpoint(
+        openingCoreWinnerHoldConversionPolicy,
         v60,
         f3Plan,
         regularCal,
         '2026-09-04',
         '2026-09-04T14:00:00.000Z',
-        undefined,
-        openingCoreWinnerHoldConversionPolicy,
       ),
     ).toBeUndefined()
 
-    // P2_EXIT checkpoint suppressed only when conversionPolicy.retireP2Mid=true
+    // Retiring new entries must preserve an existing position’s scheduled exit.
     expect(xenonExitCheckpoint(v60, p2Plan, regularCal, '2026-09-04', '2026-09-04T19:00:00.000Z')).toBe(
       JevExitReason.XenonPhaseClose,
     )
     expect(
-      xenonExitCheckpoint(
+      xenonConversionCheckpoint(
+        openingCoreWinnerHoldConversionPolicy,
         v60,
         p2Plan,
         regularCal,
         '2026-09-04',
         '2026-09-04T19:00:00.000Z',
-        undefined,
-        openingCoreWinnerHoldConversionPolicy,
       ),
-    ).toBeUndefined()
+    ).toBe(JevExitReason.XenonPhaseClose)
 
     // Managed LONG winner extends to 19:55:00Z
     const longWin = evaluateXenonMaximumHoldConversion({
       protocol: v60,
       plan: makeExitPlan('NVDA', 'F1_DIR_SEMI', 'LONG', 119),
-      position: { averageEntryPriceMicros: '100000000' },
+      position: { symbol: 'NVDA', quantityAtoms: '100000000000', averageEntryPriceMicros: '100000000' },
       calendar: regularCal,
       sessionDate: '2026-09-04',
       firstFillAt: '2026-09-04T13:32:00.000Z',
-      observedAt: '2026-09-04T15:31:00.000Z',
+      observedAt: '2026-09-04T15:30:30.000Z',
       closingQuote: {
-        eventAt: '2026-09-04T15:30:59.000Z',
+        symbol: 'NVDA',
+        ingestedAt: '2026-09-04T15:30:29.500Z',
+        eventAt: '2026-09-04T15:30:29.000Z',
         bidPrice: 100.25,
         bidSize: 100,
         askPrice: 100.27,
@@ -468,13 +544,15 @@ describe('bayn.xenon-conversion-policy.v1', () => {
     const shortWin = evaluateXenonMaximumHoldConversion({
       protocol: v60,
       plan: makeExitPlan('NVDA', 'F3_W1A_S', 'SHORT', 119),
-      position: { averageEntryPriceMicros: '100000000' },
+      position: { symbol: 'NVDA', quantityAtoms: '-100000000000', averageEntryPriceMicros: '100000000' },
       calendar: regularCal,
       sessionDate: '2026-09-04',
       firstFillAt: '2026-09-04T13:32:00.000Z',
-      observedAt: '2026-09-04T15:31:00.000Z',
+      observedAt: '2026-09-04T15:30:30.000Z',
       closingQuote: {
-        eventAt: '2026-09-04T15:30:59.000Z',
+        symbol: 'NVDA',
+        ingestedAt: '2026-09-04T15:30:29.500Z',
+        eventAt: '2026-09-04T15:30:29.000Z',
         bidPrice: 99.85,
         bidSize: 100,
         askPrice: 99.9,
@@ -489,13 +567,15 @@ describe('bayn.xenon-conversion-policy.v1', () => {
     const crossedLong = evaluateXenonMaximumHoldConversion({
       protocol: v60,
       plan: makeExitPlan('NVDA', 'F1_DIR_SEMI', 'LONG', 119),
-      position: { averageEntryPriceMicros: '100000000' },
+      position: { symbol: 'NVDA', quantityAtoms: '100000000000', averageEntryPriceMicros: '100000000' },
       calendar: regularCal,
       sessionDate: '2026-09-04',
       firstFillAt: '2026-09-04T13:32:00.000Z',
-      observedAt: '2026-09-04T15:31:00.000Z',
+      observedAt: '2026-09-04T15:30:30.000Z',
       closingQuote: {
-        eventAt: '2026-09-04T15:30:59.000Z',
+        symbol: 'NVDA',
+        ingestedAt: '2026-09-04T15:30:29.500Z',
+        eventAt: '2026-09-04T15:30:29.000Z',
         bidPrice: 100.3,
         bidSize: 100,
         askPrice: 100.2,
@@ -508,13 +588,15 @@ describe('bayn.xenon-conversion-policy.v1', () => {
     const zeroBidSize = evaluateXenonMaximumHoldConversion({
       protocol: v60,
       plan: makeExitPlan('NVDA', 'F1_DIR_SEMI', 'LONG', 119),
-      position: { averageEntryPriceMicros: '100000000' },
+      position: { symbol: 'NVDA', quantityAtoms: '100000000000', averageEntryPriceMicros: '100000000' },
       calendar: regularCal,
       sessionDate: '2026-09-04',
       firstFillAt: '2026-09-04T13:32:00.000Z',
-      observedAt: '2026-09-04T15:31:00.000Z',
+      observedAt: '2026-09-04T15:30:30.000Z',
       closingQuote: {
-        eventAt: '2026-09-04T15:30:59.000Z',
+        symbol: 'NVDA',
+        ingestedAt: '2026-09-04T15:30:29.500Z',
+        eventAt: '2026-09-04T15:30:29.000Z',
         bidPrice: 100.25,
         bidSize: 0,
         askPrice: 100.27,
@@ -527,12 +609,14 @@ describe('bayn.xenon-conversion-policy.v1', () => {
     const staleQuote = evaluateXenonMaximumHoldConversion({
       protocol: v60,
       plan: makeExitPlan('NVDA', 'F1_DIR_SEMI', 'LONG', 119),
-      position: { averageEntryPriceMicros: '100000000' },
+      position: { symbol: 'NVDA', quantityAtoms: '100000000000', averageEntryPriceMicros: '100000000' },
       calendar: regularCal,
       sessionDate: '2026-09-04',
       firstFillAt: '2026-09-04T13:32:00.000Z',
-      observedAt: '2026-09-04T15:31:00.000Z',
+      observedAt: '2026-09-04T15:30:30.000Z',
       closingQuote: {
+        symbol: 'NVDA',
+        ingestedAt: '2026-09-04T15:30:29.500Z',
         eventAt: '2026-09-04T15:30:00.000Z',
         bidPrice: 100.25,
         bidSize: 100,
@@ -547,13 +631,15 @@ describe('bayn.xenon-conversion-policy.v1', () => {
     const badEntry = evaluateXenonMaximumHoldConversion({
       protocol: v60,
       plan: makeExitPlan('NVDA', 'F1_DIR_SEMI', 'LONG', 119),
-      position: { averageEntryPriceMicros: 'not-a-number' },
+      position: { symbol: 'NVDA', quantityAtoms: '100000000000', averageEntryPriceMicros: 'not-a-number' },
       calendar: regularCal,
       sessionDate: '2026-09-04',
       firstFillAt: '2026-09-04T13:32:00.000Z',
-      observedAt: '2026-09-04T15:31:00.000Z',
+      observedAt: '2026-09-04T15:30:30.000Z',
       closingQuote: {
-        eventAt: '2026-09-04T15:30:59.000Z',
+        symbol: 'NVDA',
+        ingestedAt: '2026-09-04T15:30:29.500Z',
+        eventAt: '2026-09-04T15:30:29.000Z',
         bidPrice: 100.25,
         bidSize: 100,
         askPrice: 100.27,
@@ -568,13 +654,15 @@ describe('bayn.xenon-conversion-policy.v1', () => {
     const halfDayWin = evaluateXenonMaximumHoldConversion({
       protocol: v60,
       plan: makeExitPlan('NVDA', 'F1_DIR_SEMI', 'LONG', 119),
-      position: { averageEntryPriceMicros: '100000000' },
+      position: { symbol: 'NVDA', quantityAtoms: '100000000000', averageEntryPriceMicros: '100000000' },
       calendar: halfDayCal,
       sessionDate: '2026-12-24',
       firstFillAt: '2026-12-24T14:32:00.000Z',
-      observedAt: '2026-12-24T16:31:00.000Z',
+      observedAt: '2026-12-24T16:30:30.000Z',
       closingQuote: {
-        eventAt: '2026-12-24T16:30:59.000Z',
+        symbol: 'NVDA',
+        ingestedAt: '2026-12-24T16:30:29.500Z',
+        eventAt: '2026-12-24T16:30:29.000Z',
         bidPrice: 100.25,
         bidSize: 100,
         askPrice: 100.27,
