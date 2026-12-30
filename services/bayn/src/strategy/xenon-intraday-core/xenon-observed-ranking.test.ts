@@ -2389,7 +2389,11 @@ describe('selectObservedP2Candidates technical completeness tie-breaking', () =>
         IWM: makeQuote(100.25, 8, 60_000, 60_000),
       },
     })
-    for (const leaderCompleteness of [{ readyCount: 13, expectedCount: 14 }, { readyCount: 5, expectedCount: 14 }, null]) {
+    for (const leaderCompleteness of [
+      { readyCount: 13, expectedCount: 14 },
+      { readyCount: 5, expectedCount: 14 },
+      null,
+    ]) {
       const technicalCompleteness = symbols.map(({ symbol }) => {
         if (symbol === 'AVGO' || symbol === 'IWM') return { readyCount: 14, expectedCount: 14 }
         if (symbol === 'AMD' || symbol === 'QQQ') return leaderCompleteness
