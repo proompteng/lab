@@ -2084,9 +2084,10 @@ function AgentChatView({
     setSelectionWarning(persisted ? '' : 'Browser storage is unavailable. This selection lasts until the tab closes.')
   }
 
+  const loginLayout = sidebarWide && !settings.panel ? 'login' : undefined
   if (!account) {
     return (
-      <div className="grid h-full place-items-center bg-zinc-950 p-8">
+      <div ref={rootRef} data-chat-layout={loginLayout} className="grid h-full place-items-center bg-zinc-950 p-8">
         <div className="max-w-sm text-center">
           {error ? (
             <p className="text-copy-14 text-red-200" role="alert">
@@ -2117,6 +2118,8 @@ function AgentChatView({
       <>
         {settings.panel}
         <div
+          ref={rootRef}
+          data-chat-layout={loginLayout}
           className="flex h-full flex-col bg-zinc-950 text-zinc-100"
           hidden={!!settings.panel}
           inert={!!settings.panel}
