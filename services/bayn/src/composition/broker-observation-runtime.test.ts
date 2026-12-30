@@ -59,6 +59,11 @@ interface DisposalPayload {
   readonly reservations?: number
   readonly probeNextPollNotBeforeMs?: number | null
   readonly restoredAllowanceMs?: number | null
+  readonly firstProofId?: string | null
+  readonly secondProofId?: string | null
+  readonly wrongClaimProofId?: string | null
+  readonly pendingDiscoveryCallsAfterRetry?: number
+  readonly pendingDiscoveryCalls?: number
   readonly capturesBeforeBackoffEnds?: number
   readonly capturesAfterBackoff?: number
   readonly pollTag?: string
@@ -182,6 +187,7 @@ beforeAll(async () => {
         'probe-late-request',
         'invalidated-allowance',
         'transport-no-allowance',
+        'pending-probe-retry',
       ],
       'DISPOSAL_PROBE_BATCH=',
     ),
@@ -859,6 +865,16 @@ test('invalidated capture restores attested protection allowance for immediate p
   expect(invalidated?.probeNextPollNotBeforeMs).not.toBeNull()
   expect(transport?.pollTag).toBe('Unavailable')
   expect(transport?.restoredAllowanceMs).toBeNull()
+})
+
+test('probePendingProtection recovers committed claim proof on retry without rediscovering pending cycle or leaking across claims', () => {
+  const retry = disposalBatch['pending-probe-retry']
+  expect(retry?.firstProofId).toBe('1'.repeat(64))
+  expect(retry?.secondProofId).toBe('1'.repeat(64))
+  expect(retry?.wrongClaimProofId).toBeNull()
+  expect(retry?.pendingDiscoveryCallsAfterRetry).toBe(1)
+  expect(retry?.pendingDiscoveryCalls).toBe(2)
+  expect(retry?.reservations).toBe(1)
 })
 
 test('runSourceEventProjectionWithFenceRetry retries transient pre-entry contention and succeeds', async () => {

@@ -752,18 +752,44 @@ export const readProtectionReleaseBasis = (
 
 type RetainedReleaseBasis = NonNullable<Effect.Success<ReturnType<typeof readProtectionReleaseBasis>>>
 
-export const readProtectionReleaseReference = (accountId: string, cycleId: string, claimId: string) =>
+/** Recover an already-committed release proof bound to this exact account and single-use read claim. */
+export const readProtectionReleaseReferenceByClaim = (accountId: string, claimId: string) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
     const [reference] = yield* sql`
-      SELECT proof_id AS "proofId", i.cycle_id AS "cycleId", evidence #>> '{readback,checkedAt}' AS "checkedAt"
-      FROM protection_release_proofs p JOIN intents i USING (intent_id)
-      WHERE i.account_id = ${accountId} AND i.cycle_id = ${cycleId} AND p.read_claim_id = ${claimId}
+      SELECT p.proof_id AS "proofId", i.cycle_id AS "cycleId", p.evidence #>> '{readback,checkedAt}' AS "checkedAt"
+      FROM protection_release_proofs p
+      JOIN protection_release_read_claims rc
+        ON rc.claim_id = p.read_claim_id
+        AND rc.intent_id = p.intent_id
+        AND rc.broker_order_id = p.broker_order_id
+        AND rc.requested_at = p.requested_at
+      JOIN native_protection_cancel_commands c
+        ON c.intent_id = p.intent_id
+        AND c.account_id = ${accountId}
+        AND c.broker_order_id = p.broker_order_id
+        AND c.requested_at = p.requested_at
+      JOIN intents i
+        ON i.intent_id = p.intent_id
+        AND i.account_id = c.account_id
+      JOIN autonomous_cycles ac
+        ON ac.cycle_id = i.cycle_id
+        AND ac.account_id = i.account_id
+      WHERE p.read_claim_id = ${claimId}
+        AND NOT c.reanchor
+        AND c.exit_target IS NOT NULL
+        AND p.evidence->>'cycleId' = i.cycle_id
+        AND p.evidence #>> '{readback,command,accountId}' = ${accountId}
     `.pipe(
       Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(ProtectionReleaseReferenceSchema), strictParseOptions)),
     )
     return reference
   })
+
+export const readProtectionReleaseReference = (accountId: string, cycleId: string, claimId: string) =>
+  readProtectionReleaseReferenceByClaim(accountId, claimId).pipe(
+    Effect.map((reference) => (reference?.cycleId === cycleId ? reference : undefined)),
+  )
 
 const withProtectionWriter = <A, E, R>(work: Effect.Effect<A, E, R>) =>
   Effect.flatMap(WriterFence, (fence) => protectionWrite(fence, work))

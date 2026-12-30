@@ -54,6 +54,7 @@ import {
   readPendingProtectionReleaseCycleId,
   readProtectionReleaseBasis,
   readProtectionReleaseReference,
+  readProtectionReleaseReferenceByClaim,
   recordProtectionReleaseProof,
   rejectProtectionProbe,
 } from '../db/protection-release'
@@ -72,6 +73,7 @@ import {
   maximumOrderPageHints,
   type BrokerObservationPoll,
   type BrokerObservationRuntime,
+  type ProtectionReleaseProbeResult,
 } from '../restate/restate-broker-observations'
 import { verifyBrokerNotification } from '../broker/notifications'
 import {
@@ -363,6 +365,20 @@ export const settleCompletedBrokerObservationPoll = <R>(
       })
     }),
   )
+
+export const probePendingProtectionRelease = <E, R>(
+  accountId: string,
+  claimId: string,
+  probeCycle: (cycleId: string, claimId: string) => Effect.Effect<ProtectionReleaseProbeResult | undefined, E, R>,
+) =>
+  Effect.gen(function* () {
+    const retained = yield* readProtectionReleaseReferenceByClaim(accountId, claimId)
+    if (retained !== undefined) return { cycleId: retained.cycleId, proof: retained }
+    const cycleId = yield* readPendingProtectionReleaseCycleId(accountId)
+    if (cycleId === undefined) return undefined
+    const result = yield* probeCycle(cycleId, claimId)
+    return { cycleId, ...result }
+  })
 
 export const runSourceEventProjectionWithFenceRetry = <A, E, R>(
   fence: WriterFenceService,
@@ -781,12 +797,11 @@ export const acquireBrokerObservationRuntime = (
         probePendingProtection: (signal, claimId) => {
           if (plan.config.alpaca.environment !== BrokerEnvironment.Sandbox) return Promise.resolve(undefined)
           const parent = currentOpenTelemetryParentSpan()
-          const effect = Effect.gen(function* () {
-            const cycleId = yield* readPendingProtectionReleaseCycleId(plan.config.alpaca.expectedAccountId)
-            if (cycleId === undefined) return undefined
-            const result = yield* probeProtectionCycle(cycleId, claimId)
-            return { cycleId, ...result }
-          })
+          const effect = probePendingProtectionRelease(
+            plan.config.alpaca.expectedAccountId,
+            claimId,
+            probeProtectionCycle,
+          )
           return managed.runPromise(parent === undefined ? effect : effect.pipe(Effect.withParentSpan(parent)), {
             signal,
           })

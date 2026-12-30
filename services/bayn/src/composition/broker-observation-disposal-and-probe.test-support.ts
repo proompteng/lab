@@ -31,6 +31,9 @@ let state = {
   startedAt: '',
   generation: 0,
   restoredAllowanceMs: null as number | null,
+  pendingDiscoveryCalls: 0,
+  committedClaimId: null as string | null,
+  committedProof: null as { readonly proofId: string; readonly cycleId: string; readonly checkedAt: string } | null,
 }
 
 const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
@@ -85,7 +88,38 @@ await mock.module('../db/postgres-client', () => ({
 
 await mock.module('../db/protection-release', () => ({
   ...actualProtectionReleaseDb,
-  readProtectionReleaseReference: () => Effect.void,
+  readPendingProtectionReleaseCycleId: () => {
+    const s = state
+    s.pendingDiscoveryCalls++
+    if (s.mode === 'pending-probe-retry') {
+      return Effect.succeed(s.committedProof === null ? 'cycle-1' : undefined)
+    }
+    return Effect.succeed('cycle-1')
+  },
+  readProtectionReleaseReferenceByClaim: (accountId: string, claimId: string) => {
+    const s = state
+    if (
+      s.mode === 'pending-probe-retry' &&
+      accountId === 'test-account' &&
+      s.committedClaimId === claimId &&
+      s.committedProof !== null
+    ) {
+      return Effect.succeed(s.committedProof)
+    }
+    return Effect.void
+  },
+  readProtectionReleaseReference: (accountId: string, cycleId: string, claimId: string) => {
+    const s = state
+    if (
+      s.mode === 'pending-probe-retry' &&
+      accountId === 'test-account' &&
+      s.committedClaimId === claimId &&
+      s.committedProof?.cycleId === cycleId
+    ) {
+      return Effect.succeed(s.committedProof)
+    }
+    return Effect.void
+  },
   readProtectionReleaseBasis: () => {
     const s = state
     const requestedAt = s.mode === 'probe-late-request' ? '2026-11-09T14:30:10.000Z' : startIso
@@ -104,13 +138,24 @@ await mock.module('../db/protection-release', () => ({
       },
     })
   },
-  recordProtectionReleaseProof: () => Effect.void,
+  recordProtectionReleaseProof: (_basis: unknown, _proof: unknown, _maxAgeMs: number, claimId: string) => {
+    const s = state
+    if (s.mode === 'pending-probe-retry') {
+      const proofId = '1'.repeat(64)
+      s.committedClaimId = claimId
+      s.committedProof = { proofId, cycleId: 'cycle-1', checkedAt: startIso }
+      return Effect.succeed(proofId)
+    }
+    return Effect.void
+  },
 }))
 
 await mock.module('../execution/protection-release', () => ({
   ...actualProtectionRelease,
   readProtectionRelease: (read: { account: Effect.Effect<unknown, unknown> }) =>
-    read.account.pipe(Effect.ignore, Effect.as({ _tag: 'PendingProtectionRelease' as const })),
+    state.mode === 'pending-probe-retry'
+      ? read.account.pipe(Effect.ignore, Effect.as({ _tag: 'VerifiedProtectionRelease' as const, checkedAt: startIso }))
+      : read.account.pipe(Effect.ignore, Effect.as({ _tag: 'PendingProtectionRelease' as const })),
 }))
 
 await mock.module('../broker/alpaca/http', () => ({
@@ -119,7 +164,11 @@ await mock.module('../broker/alpaca/http', () => ({
     Layer.succeed(
       HttpClient.HttpClient,
       HttpClient.make((request) => {
-        if (state.mode === 'invalidated-allowance' || state.mode === 'transport-no-allowance') {
+        if (
+          state.mode === 'invalidated-allowance' ||
+          state.mode === 'transport-no-allowance' ||
+          state.mode === 'pending-probe-retry'
+        ) {
           return Effect.succeed(
             HttpClientResponse.fromWeb(
               request,
@@ -234,6 +283,9 @@ for (const mode of modes) {
     startedAt: '',
     generation: 0,
     restoredAllowanceMs: null,
+    pendingDiscoveryCalls: 0,
+    committedClaimId: null,
+    committedProof: null,
   }
   const s = state
   const result = await Effect.runPromise(
@@ -298,6 +350,23 @@ for (const mode of modes) {
             restoredAllowanceMs: s.restoredAllowanceMs,
             reservations: s.reservations,
             probeNextPollNotBeforeMs: probe?.nextPollNotBeforeMs ?? null,
+          }
+        }
+        if (s.mode === 'pending-probe-retry') {
+          const probePending = runtime.probePendingProtection
+          if (probePending === undefined) throw new Error('Expected probePendingProtection')
+          const first = yield* Effect.promise(() => probePending(new AbortController().signal, 'claim-pending-retry'))
+          const second = yield* Effect.promise(() => probePending(new AbortController().signal, 'claim-pending-retry'))
+          const pendingDiscoveryCallsAfterRetry = s.pendingDiscoveryCalls
+          const wrongClaim = yield* Effect.promise(() => probePending(new AbortController().signal, 'claim-other'))
+          return {
+            mode: s.mode,
+            firstProofId: first?.proof?.proofId ?? null,
+            secondProofId: second?.proof?.proofId ?? null,
+            wrongClaimProofId: wrongClaim?.proof?.proofId ?? null,
+            pendingDiscoveryCallsAfterRetry,
+            pendingDiscoveryCalls: s.pendingDiscoveryCalls,
+            reservations: s.reservations,
           }
         }
         if (s.mode === 'probe-slow-cancel' || s.mode === 'probe-stale-acceptance' || s.mode === 'probe-late-request') {

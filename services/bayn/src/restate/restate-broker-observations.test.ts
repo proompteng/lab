@@ -2236,4 +2236,60 @@ describe('event-driven Restate broker observation owner', () => {
     await busy.handlers.freshness(busy.context, { sourceRevision, rejectedSnapshotHash })
     expect(skippedCalls).toBe(0)
   })
+
+  test('rejected freshness retries pending probe before journal commit and wakes only for matched claim proof', async () => {
+    const cycleId = '2'.repeat(64)
+    const proof = { proofId: '3'.repeat(64), cycleId, checkedAt: new Date(initialNow).toISOString() }
+    const rejectedSnapshotHash = 'c'.repeat(64)
+    const proofsByClaim = new Map<string, typeof proof>()
+    let pendingDiscovered = true
+    let attempts = 0
+    const h = harness({
+      state: active({ lastSnapshotHash: rejectedSnapshotHash, nextCaptureNotBeforeMs: 0 }),
+      runtime: {
+        probePendingProtection: async (_signal, claimId) => {
+          attempts += 1
+          const retained = proofsByClaim.get(claimId)
+          if (retained !== undefined) return { cycleId: retained.cycleId, proof: retained }
+          if (!pendingDiscovered) return undefined
+          pendingDiscovered = false
+          proofsByClaim.set(claimId, proof)
+          throw new Error('interrupted after proof commit before ctx.run returned')
+        },
+      },
+    })
+    h.durable.set('pending-protection-release', { cycleId, remainingReconcileAttempts: 2 })
+    const originalRun = h.context.run
+    const retryContext = {
+      ...h.context,
+      run: async (name: string, action: () => Promise<unknown>, options?: RunOptions<unknown>) => {
+        if (name === 'read and record pending protective release') {
+          try {
+            return await action()
+          } catch {
+            return await action()
+          }
+        }
+        return options === undefined ? originalRun(name, action) : originalRun(name, action, options)
+      },
+    } as unknown as ObjectContext
+    await h.handlers.freshness(retryContext, { sourceRevision, rejectedSnapshotHash })
+    expect(attempts).toBe(2)
+    expect(h.durable.has('pending-protection-release')).toBe(false)
+    expect(h.deliveries.filter((d) => d.method === 'wake')).toMatchObject([
+      {
+        service: 'BaynExecutionController',
+        method: 'wake',
+        idempotencyKey: `broker-protection-proof:${proof.proofId}`,
+        parameter: { _tag: 'ProtectionRelease', sourceRevision, eventId: proof.proofId, ...proof },
+      },
+    ])
+
+    // Unmatched claim on a subsequent request never sees the committed proof.
+    h.nextRequest()
+    h.durable.set('observation', active({ lastSnapshotHash: rejectedSnapshotHash, nextCaptureNotBeforeMs: 0 }))
+    const beforeWakes = h.deliveries.filter((d) => d.method === 'wake').length
+    await h.handlers.freshness(retryContext, { sourceRevision, rejectedSnapshotHash })
+    expect(h.deliveries.filter((d) => d.method === 'wake')).toHaveLength(beforeWakes)
+  })
 })
