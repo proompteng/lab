@@ -9,12 +9,14 @@ import type { AnyReplayAlphaBaselineUse } from './alpha-baseline-use'
 import { makeCandidateObservationStore } from '../db/candidate-observation-postgres'
 import { makeJevBatchStore } from '../db/jev-batch-postgres'
 import { makeJevEvaluationStore } from '../db/jev-evaluation-postgres'
+import { makeJevExitAdviceStore } from '../db/jev-exit-advice-postgres'
 import { makeEntryInferenceJournal } from '../db/entry-inference-postgres'
 import { makeJevPositionStore } from '../db/jev-position-postgres'
 import { JevBatchStore } from '../jev/batch-evaluation'
 import { JevClient } from '../jev/client'
 import { EntryInferenceJournal } from '../jev/entry-inference'
 import { JevEvaluationStore } from '../jev/evaluation'
+import { JevExitAdviceStore } from '../jev/exit-advice'
 import { JevPositionStore } from '../jev/portfolio'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
 import { PgClient } from '@effect/sql-pg'
@@ -308,6 +310,7 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
     const jevClient = yield* JevClient
     const entryInferenceJournal = yield* makeEntryInferenceJournal
     const jevEvaluations = yield* makeJevEvaluationStore
+    const jevExitAdviceStore = yield* makeJevExitAdviceStore
     const latency = makeReplayDecisionLatency(
       input.currentUtcInstant,
       input.decisionLatencyStress,
@@ -410,6 +413,7 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
       Context.add(JevClient, jevClient),
       Context.add(EntryInferenceJournal, entryInferenceJournal),
       Context.add(JevEvaluationStore, jevEvaluations),
+      Context.add(JevExitAdviceStore, jevExitAdviceStore),
       Context.add(JevBatchStore, jevBatches),
       Context.add(JevPositionStore, jevPositions),
       Context.add(CycleStore, cycleStore),

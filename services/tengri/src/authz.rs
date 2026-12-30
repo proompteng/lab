@@ -134,15 +134,17 @@ impl WorkspaceAuthorization {
     pub(crate) fn agent_access(
         &self,
         principal: &Principal,
-        agent: &MicroVM,
+        metadata: &kube::api::ObjectMeta,
+        runtime_epoch: &str,
         target: &str,
     ) -> Result<WorkspaceAccess, Status> {
         self.access(
             principal,
-            &agent
-                .uid()
+            metadata
+                .uid
+                .as_deref()
                 .ok_or_else(|| Status::unavailable("workspace UID unavailable"))?,
-            &agent.spec.runtime_epoch,
+            runtime_epoch,
             target,
         )
     }

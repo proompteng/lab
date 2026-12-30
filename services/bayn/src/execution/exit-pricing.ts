@@ -519,6 +519,7 @@ export type GuardedCloseReason =
   | 'PROTECTIVE_STOP'
   | 'PROTECTION_RELEASED'
   | 'OPPOSITE_BAND_EXIT'
+  | 'JEV_EXIT_ADVICE'
   | 'SESSION_CLOSE'
 
 export const exitUrgencyForCloseReason = (reason?: GuardedCloseReason): ExitUrgency => {

@@ -155,9 +155,9 @@ preserving writeback and dirty data. Artifact staging has a separate 3 GiB limit
 exhaust a 128 MiB container through charged file pages. The namespace quota covers all six runners, supervisors, and
 the controller.
 
-Sleep freezes and snapshots the guest, flushes its disks, stops and reaps the VMM, and evicts the snapshot's file pages
-before acknowledging completion. The stable slot Pod, home PVC, TAP, and small host supervisor remain. Kubernetes
-resource requests still reserve resume capacity even while resident guest RAM is released.
+Workspaces stay running when idle. The runner can still save a snapshot when access pauses. It freezes and
+snapshots the guest, flushes its disks, reaps the VMM and evicts the snapshot's file pages. The slot Pod, home
+PVC, TAP and host supervisor remain. Kubernetes resource requests still reserve capacity for recovery.
 
 This source uses one runtime. The previous Kata Pod lifecycle and guest SPIRE/token-refresh implementation are
 removed. The authorized hard cutover deleted the old workspaces and homes. Retire the old unclaimed prepared pool
@@ -238,7 +238,7 @@ admission capacity remain in force.
 Deletion of a claimed slot persists proof of VMM termination before deleting the slot Pod, then removes only matching assets with UID
 and resourceVersion preconditions. A retry after Pod deletion uses the durable receipt. No stop proof means no disk
 or finalizer removal for an owned slot. A replacement slot always gets a fresh Pod, home, token, and snapshot. Image updates recycle
-only unused slots; claimed guests retain their runtime through ordinary sleep/resume.
+only unused slots. Claimed guests keep their assigned image across access pauses and recovery.
 
 ## Host and guest boundaries
 
@@ -474,8 +474,8 @@ Workspaces keep running when idle. The desktop opens an existing stopped workspa
 identity and retained home. Ofz checks access, capacity and runtime ownership before execution. A temporary
 access pause preserves running intent. Quarantine and deletion can still stop execution.
 
-The controller no longer schedules idle stops or accepts power settings. When upgrading, it clears retired
-`idle-sleep/` reservations with a UID and resource-version check and leaves active run IDs intact.
+Only the run worker writes the active-run annotation. It contains the set of pinned run IDs.
+The controller leaves those IDs intact when pausing or resuming a workspace.
 Guest control admission still checks the current workspace identity and records activity before issuing guest
 authority. Admission serializes per workspace. Concurrent updates retry with jitter for up to one second.
 Retained homes have no expiry or automatic deletion deadline.
@@ -489,9 +489,10 @@ replace live allow/deny, stream revocation, recovery, history and fleet qualific
 
 Normal delivery uses the paired image publisher, Kargo, and Argo. Native AMD64/ARM64 guest artifacts contain the
 checksummed kernel/root disk. The controller image also supplies the host runner, supervisor, TAP script, and pinned
-Firecracker. Keep the paired source revision and immutable image digests together. Withhold discoverable Kargo aliases
-until real KVM acceptance passes. See the [operations runbook](../../docs/tengri/operations.md) for the permission
-review, fresh-workspace acceptance, release boundary, and recovery procedure. Do not run historical node-mutating spikes.
+Firecracker. Keep the paired source revision and immutable image digests together. Keep Kargo aliases on hold until
+live KVM acceptance passes. The publisher also checks the prepared-slot guest API version. See the
+[operations runbook](../../docs/tengri/operations.md) for permission review, deployment and recovery. Do not run
+historical node-mutating spikes.
 
 ## Validation
 
@@ -499,27 +500,19 @@ review, fresh-workspace acceptance, release boundary, and recovery procedure. Do
 cargo fmt --manifest-path services/tengri/Cargo.toml --check
 cargo clippy --manifest-path services/tengri/Cargo.toml --locked --all-targets -- -D warnings
 cargo test --manifest-path services/tengri/Cargo.toml --locked --all-targets
+bash services/tengri/test-runtime.sh
 bash services/tengri/test-rpc-interop.sh
 cargo run --manifest-path services/tengri/Cargo.toml --locked --quiet --bin crdgen > /tmp/tengri-crd.yaml
 diff -u /tmp/tengri-crd.yaml services/tengri/crd.yaml
 diff -u /tmp/tengri-crd.yaml argocd/applications/tengri/crd.yaml
-shellcheck services/tengri/network.sh services/tengri/test-kvm*.sh
+shellcheck services/tengri/network.sh
 ```
 
-The ignored Linux KVM test requires explicitly authorized device grants and native paired boot/test images.
-Pull requests run source, authorization, database, browser, and editor validation. The Ofz, Tengri, Nanoagent,
-and Proompteng release images build only from `main`. PRs do not build unused native image archives or export
-PR-specific registry caches. Main publication retains both native architectures, paired guest checksum validation,
-and the KVM lifecycle gates before exposing either image to Kargo.
-Each architecture builds its guest and controller through the standalone BuildKit worker. The production image
-builds retain their source unit tests and guest filesystem checks. The native build job verifies the guest kernel and
-root filesystem against the checksum manifest by exporting image contents with Crane. Container-based KVM lifecycle
-qualification, runtime image loading, and fixture-only image stages have been removed.
-
-Publication requires both native builds, the complete controller and Nanoagent source validation jobs, paired image
-checksums, signed immutable indexes, and successful release-artifact uploads before exposing either image to Kargo.
-These gates no longer prove guest sleep/resume, snapshot page eviction, runtime editor latency, live KVM device
-behavior, or the removed fixture's performance bounds.
+The [validation workflow](../../.github/workflows/tengri-validation.yml) checks the controller, guest and
+generated CRD. On `main`, the [image workflow](../../.github/workflows/tengri-images.yml) builds both native
+architectures, verifies the paired boot artifacts, signs the image indexes and retains them before exposing
+both images to Kargo. Live KVM checks require explicit device grants and paired images. Follow the
+[acceptance procedure](../../docs/tengri/operations.md#validation-and-acceptance).
 
 ## Editor sessions
 
@@ -599,6 +592,8 @@ keeps it attached through the one-minute authorization wait. Reconnect or Stop c
 wins, the worker checks the same promise for a response that arrived during replay before starting another wait.
 Stop retains authorization and reconciliation states instead
 of masking them as cancellation. Neither action releases a conversation whose effects remain unknown.
+If the worker cannot deliver Stop or read the outcome, it retains the turn in `needs_reconciliation`
+and backs off. A confirmed outcome takes precedence even if the interrupt failed.
 Drain old active workflows before changing the workflow journal or snapshot contract. Keep their journals on the
 workers that started them and preserve any native terminal receipts.
 
@@ -637,7 +632,10 @@ of the preserved turn. Ofz's completed-removal record proves permanent workspace
 runs; a missing Kubernetes object supplies no such proof. Unknown outcomes retain that conversation claim. The desktop
 displays waiting, recovery, approval, cancellation, and reconciliation states. Before dispatch, the worker records active run IDs
 in a MicroVM annotation. Terminal cleanup removes only its own ID
-using MicroVM UID and resource-version preconditions.
+using MicroVM UID and resource-version preconditions. Guest access reads only the runtime epoch, desired state,
+slot binding and readiness fields from the MicroVM. Pin cleanup reads and patches only metadata. A worker
+pinned to an earlier release can finish after the controller removes unrelated fields. Drain or rebind
+active runs before changing the fields in `GuestRuntime`.
 
 Runs have a 24-hour execution budget and a 30-minute approval wait budget. Expiry requests Stop and still requires a
 terminal outcome or permanent removal receipt. Restate retains completed run and control workflows for seven days.

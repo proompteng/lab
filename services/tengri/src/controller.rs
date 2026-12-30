@@ -326,9 +326,7 @@ pub async fn converge(
             MicroVMDesiredState::Sleeping
         }
     };
-    let remove_idle_marker = crate::activity::legacy_idle_marker(&microvm);
-    let microvm = if remove_idle_marker
-        || microvm.spec.desired_state != desired
+    let microvm = if microvm.spec.desired_state != desired
         || microvm.spec.runtime_epoch != authority.runtime_epoch
         || microvm.spec.owner_hash != authority.owner_id
         || microvm.spec.policy_version != authority.policy_version
@@ -343,18 +341,6 @@ pub async fn converge(
             "spec": {"desiredState": desired, "runtimeEpoch": authority.runtime_epoch,
                     "policyVersion": authority.policy_version, "ownerHash": authority.owner_id},
         });
-        if remove_idle_marker {
-            // Compare and swap the observed object. A concurrent run may have
-            // replaced this marker with real run IDs since our last read.
-            patch["metadata"]["uid"] = json!(microvm.uid().context("missing workspace UID")?);
-            patch["metadata"]["resourceVersion"] = json!(
-                microvm
-                    .resource_version()
-                    .context("missing workspace version")?
-            );
-            patch["metadata"]["annotations"][crate::activity::ACTIVE_RUN_ANNOTATION] =
-                serde_json::Value::Null;
-        }
         if intent == RuntimeIntent::Resume {
             let now = Utc::now();
             patch["metadata"]["annotations"][crate::activity::RESUME_STARTED_AT_ANNOTATION] =
@@ -371,7 +357,6 @@ pub async fn converge(
             .await?;
         ensure!(
             updated.uid() == microvm.uid()
-                && !crate::activity::legacy_idle_marker(&updated)
                 && updated.spec.slot == microvm.spec.slot
                 && updated.spec.desired_state == desired
                 && updated.spec.runtime_epoch == authority.runtime_epoch
@@ -2521,10 +2506,6 @@ mod tests {
             claim: claim_for(&vm).unwrap(),
             snapshot: crate::slot::Snapshot { generation: 1 },
         };
-        assert_eq!(status_for(&vm, &pod, &sleeping, false).conditions.len(), 1);
-        let claim = format!("idle-sleep/{}", vm.spec.runtime_epoch);
-        vm.annotations_mut()
-            .insert(crate::activity::ACTIVE_RUN_ANNOTATION.into(), claim);
         let status = status_for(&vm, &pod, &sleeping, false);
         assert_eq!(status.conditions.len(), 1);
         assert_eq!(status.conditions[0].reason, "GuestStopped");
@@ -2719,7 +2700,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_intent_ignores_legacy_idle_claims_and_respects_current_authority() {
+    fn runtime_intent_respects_current_authority_with_an_active_run() {
         use RuntimeIntent::*;
         let mut vm = agent();
         let mut authority = crate::ofz::proto::GetWorkspaceStateResponse {
@@ -2733,9 +2714,10 @@ mod tests {
         vm.spec.desired_state = MicroVMDesiredState::Sleeping;
         assert_eq!(runtime_intent(&vm, &authority), Resume);
         vm.spec.desired_state = MicroVMDesiredState::Running;
-        let claim = format!("idle-sleep/{}", vm.spec.runtime_epoch);
-        vm.annotations_mut()
-            .insert(crate::activity::ACTIVE_RUN_ANNOTATION.into(), claim);
+        vm.annotations_mut().insert(
+            crate::activity::ACTIVE_RUN_ANNOTATION.into(),
+            json!(["running"]).to_string(),
+        );
         assert_eq!(runtime_intent(&vm, &authority), Run);
         authority.runtime_epoch = "next".into();
         assert_eq!(runtime_intent(&vm, &authority), Resume);
@@ -2919,20 +2901,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migration_never_stops_work_or_removes_concurrent_run_pins() {
-        for (mode, desired) in [
-            (6, MicroVMDesiredState::Running),
-            (10, MicroVMDesiredState::Sleeping),
-        ] {
+    async fn pausing_a_workspace_does_not_overwrite_concurrent_run_pins() {
+        for mode in [10, 12] {
             let mut microvm = agent();
-            microvm.spec.desired_state = desired;
             microvm.status = Some(MicroVMStatus {
                 pod_uid: Some("original-pod".into()),
                 ..Default::default()
             });
             microvm.metadata.annotations.get_or_insert_default().insert(
                 crate::activity::ACTIVE_RUN_ANNOTATION.into(),
-                format!("idle-sleep/{}", microvm.spec.runtime_epoch),
+                json!(["running"]).to_string(),
             );
             let allocation = claim_for(&microvm).unwrap().allocation();
             let lease = json!({"apiVersion":"coordination.k8s.io/v1","kind":"Lease",
@@ -2949,8 +2927,8 @@ mod tests {
                     code: 409,
                     response: json!({"apiVersion":"v1","kind":"Status","reason":"Conflict","message":"pins changed","code":409}),
                     body: Some(json!({
-                        "metadata": {"uid":microvm.uid(), "resourceVersion":"10","annotations":{crate::activity::ACTIVE_RUN_ANNOTATION:null}},
-                        "spec":{"desiredState":desired,"runtimeEpoch":microvm.spec.runtime_epoch,"policyVersion":microvm.spec.policy_version,"ownerHash": microvm.spec.owner_hash}
+                        "metadata": {"resourceVersion":"10"},
+                        "spec":{"desiredState":"Sleeping","runtimeEpoch":microvm.spec.runtime_epoch,"policyVersion":microvm.spec.policy_version,"ownerHash": microvm.spec.owner_hash}
                     })),
                 },
             ]);
@@ -2967,7 +2945,7 @@ mod tests {
             assert_eq!(
                 authority.load(std::sync::atomic::Ordering::SeqCst),
                 mode,
-                "migration must not change the authorized intent"
+                "a conflicting update must not change the authorized intent"
             );
         }
     }
@@ -4664,7 +4642,7 @@ mod tests {
         microvm.metadata.generation = Some(2);
         microvm.annotations_mut().insert(
             crate::activity::ACTIVE_RUN_ANNOTATION.into(),
-            "idle-sleep/stale".into(),
+            json!(["running"]).to_string(),
         );
         microvm.status = Some(MicroVMStatus {
             phase: MicroVMPhase::Sleeping,
@@ -4673,16 +4651,11 @@ mod tests {
             ..Default::default()
         });
 
-        // Mode 8 returns a new runtime_epoch ("22222222-...") with running=true, runtime_allowed=true,
-        // proving sleep racing resume clears the stale idle-sleep claim and restores in one reconcile.
         let mut updated = microvm.clone();
         updated.spec.desired_state = MicroVMDesiredState::Running;
         updated.spec.runtime_epoch = "22222222-2222-4222-8222-222222222222".into();
         updated.metadata.generation = Some(3);
         updated.metadata.resource_version = Some("11".into());
-        updated
-            .annotations_mut()
-            .remove(crate::activity::ACTIVE_RUN_ANNOTATION);
 
         let previous_claim = claim_for(&microvm).unwrap();
         let next_claim = claim_for(&updated).unwrap();

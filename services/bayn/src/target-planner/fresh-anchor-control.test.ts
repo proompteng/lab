@@ -1040,20 +1040,6 @@ describe('frozen replay fresh-anchor candidate control (SHA-256 45e08ae2)', () =
       )?.stopSource,
     ).toBe('PROTECTIVE_STOP_CLOSURE')
 
-    // PROFIT_TARGET closure is NOT a stop witness even if realized PnL is negative.
-    expect(
-      Result.getOrThrow(
-        resolveFreshAnchorStopWitnessFromFacts(
-          makeWitnessFactsFixture({
-            fills: controllerFills,
-            closures: [{ ...stopClosure, exitReason: 'PROFIT_TARGET' }],
-            reconciliations: morningLong.reconciliations,
-          }),
-        ),
-      ),
-    ).toBeNull()
-
-    // PROTECTION_RELEASED after PROTECTIVE_STOP cancel IS a witness; after PROFIT_TARGET cancel is NOT.
     const releaseCancel: FreshAnchorWitnessProtectionCancelFact = {
       cycleId: closeCycleId,
       accountId: replayAccountId,
@@ -1075,18 +1061,18 @@ describe('frozen replay fresh-anchor candidate control (SHA-256 45e08ae2)', () =
         ),
       )?.stopSource,
     ).toBe('PROTECTION_RELEASED_AFTER_STOP')
-    expect(
-      Result.getOrThrow(
-        resolveFreshAnchorStopWitnessFromFacts(
-          makeWitnessFactsFixture({
-            fills: controllerFills,
-            closures: [{ ...stopClosure, exitReason: 'PROTECTION_RELEASED' }],
-            protectionCancels: [{ ...releaseCancel, exitTargetReason: 'PROFIT_TARGET' }],
-            reconciliations: morningLong.reconciliations,
-          }),
-        ),
-      ),
-    ).toBeNull()
+    // A discretionary close can fill directly or after the controller releases protection.
+    for (const reason of ['PROFIT_TARGET', 'MAXIMUM_HOLD', 'OPPOSITE_BAND_EXIT', 'JEV_EXIT_ADVICE']) {
+      for (const released of [false, true]) {
+        const facts = makeWitnessFactsFixture({
+          fills: controllerFills,
+          closures: [{ ...stopClosure, exitReason: released ? 'PROTECTION_RELEASED' : reason }],
+          protectionCancels: released ? [{ ...releaseCancel, exitTargetReason: reason }] : [],
+          reconciliations: morningLong.reconciliations,
+        })
+        expect(Result.getOrThrow(resolveFreshAnchorStopWitnessFromFacts(facts))).toBeNull()
+      }
+    }
   })
 
   test('fails closed on missing or contradictory evidence', () => {

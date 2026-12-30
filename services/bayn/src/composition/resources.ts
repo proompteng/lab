@@ -8,6 +8,7 @@ import { brokerSnapshotCacheConfig } from '../broker/alpaca/snapshot-cache'
 import { CandidateObservationStoreLive } from '../db/candidate-observation-postgres'
 import { NativeAlphaBaselinePreparationLive } from '../db/alpha-baseline-preparation-postgres'
 import { JevBatchStoreLive } from '../db/jev-batch-postgres'
+import { JevExitAdviceStoreLive } from '../db/jev-exit-advice-postgres'
 import { JevInferenceWorkStoreLive } from '../db/jev-inference-work-postgres'
 import { JevPositionStoreLive } from '../db/jev-position-postgres'
 import { JevEvaluationStoreLive } from '../db/jev-evaluation-postgres'
@@ -215,6 +216,7 @@ export const JevRuntimeResourcesLive = (plan: ApplicationPlan) =>
   Layer.mergeAll(
     BaynFeatureFlagsLive(plan.config.featureFlags),
     JevBatchStoreLive.pipe(Layer.provideMerge(JevEvaluationStoreLive)),
+    JevExitAdviceStoreLive,
     JevInferenceWorkStoreLive,
     EntryInferenceJournalLive,
     plan.config.jevKey === undefined

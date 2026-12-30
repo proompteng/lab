@@ -5,6 +5,7 @@ import { readFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { agentMessage, codexHistory, codexParams, completedTurn } from './codex.fixture'
 import {
+  afterPaint,
   composerInput,
   desktopDock,
   desktopOrigin,
@@ -1068,6 +1069,56 @@ test('a transient dev-server restart automatically recovers the requested route 
   await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5173/demo')
   expect(requests).toHaveLength(1)
 })
+
+for (const stage of ['request', 'confirmation'] as const) {
+  test(`reload keeps the current preview until renewal finishes during ${stage}`, async ({ page }) => {
+    await page.clock.install()
+    const { window, frame, requests } = await setup(page)
+    await announce(page)
+    const cart = frame.getByRole('button')
+    await expect(cart).toBeVisible()
+    const started = Promise.withResolvers<void>()
+    const finish = Promise.withResolvers<void>()
+    const pause = async () => {
+      started.resolve()
+      await finish.promise
+    }
+    if (stage === 'request') {
+      await routeTengriAction(page, 'preview-session', async (_, route) => {
+        await pause()
+        await route.fallback()
+      })
+    } else {
+      await page.route('**/_tengri/preview/open?__tengri_renew=*', async (route) => {
+        await pause()
+        await route.fallback()
+      })
+    }
+    let loads = 0
+    await page.route('**/cart', (route) => {
+      loads++
+      return route.fallback()
+    })
+    try {
+      await page.clock.fastForward(31_000)
+      await cart.click()
+      await started.promise
+      await cart.evaluate(() => history.pushState(null, '', '/cart'))
+      await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5173/cart')
+      const reload = exactButton(window, 'Reload preview')
+      await reload.click()
+      await afterPaint(page)
+      expect(loads).toBe(0)
+      await expect(cart).toHaveText('Added')
+    } finally {
+      finish.resolve()
+    }
+    await expect(cart).toHaveText('Add to cart')
+    await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5173/cart')
+    expect(loads).toBe(1)
+    expect(requests).toHaveLength(2)
+  })
+}
 
 test('input during a passive lease rotation is counted once without reloading the app', async ({ page }) => {
   await page.clock.install()
