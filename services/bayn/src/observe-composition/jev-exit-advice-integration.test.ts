@@ -22,6 +22,8 @@ import { JevClient, JevError } from '../jev/client'
 import { authenticateJevResponse, decodeJevResponse, JevFailure, jevModel, prepareJevRequest } from '../jev/contract'
 import { JevExitReason, type JevExitTarget } from '../jev/exit'
 import {
+  isJevExitAdviceCooldownElapsed,
+  JEV_EXIT_ADVICE_EVIDENCE_GAP_RETRY_MS,
   JEV_EXIT_ADVICE_QUESTION_NAMES,
   JevExitAdviceStore,
   verifyJevExitAdviceTrigger,
@@ -124,30 +126,35 @@ const makeRawAdviceResponse = (
 
 const makeInMemoryExitAdviceStore = () => {
   const claimedSlots = new Set<string>()
+  const claimsByPosition = new Map<string, string[]>()
   const recorded: JevExitAdviceStoreRecordOutcomeInput[] = []
+  let readCount = 0
+  const historyFor = (cycleId: string, entryDecisionHash: string, symbol: string): JevExitAdvicePositionHistory => {
+    const posKey = `${cycleId}:${entryDecisionHash}:${symbol}`
+    const slots = claimsByPosition.get(posKey) ?? []
+    const latest = slots.toSorted().at(-1)
+    return {
+      evaluationCount: slots.length,
+      latestCheckpointMinuteEndAt: latest ?? null,
+    }
+  }
   const store: JevExitAdviceStore['Service'] = {
     readPositionHistory: (input): Effect.Effect<JevExitAdvicePositionHistory> =>
       Effect.sync(() => {
-        const positionRows = recorded.filter(
-          (r) =>
-            r.request.cycleId === input.cycleId &&
-            r.entryDecisionHash === input.entryDecisionHash &&
-            r.request.symbol === input.symbol,
-        )
-        const latest = positionRows
-          .map((r) => r.checkpointMinuteEndAt)
-          .toSorted()
-          .at(-1)
-        return {
-          evaluationCount: positionRows.length,
-          latestCheckpointMinuteEndAt: latest ?? null,
-        }
+        readCount += 1
+        return historyFor(input.cycleId, input.entryDecisionHash, input.symbol)
       }),
     claimRequest: (input) =>
       Effect.sync(() => {
-        const slotKey = `${input.request.cycleId}:${input.entryDecisionHash}:${input.request.symbol}:${input.checkpointMinuteEndAt}`
+        const posKey = `${input.request.cycleId}:${input.entryDecisionHash}:${input.request.symbol}`
+        const slotKey = `${posKey}:${input.checkpointMinuteEndAt}`
         if (claimedSlots.has(slotKey)) return 'DUPLICATE' as const
+        const history = historyFor(input.request.cycleId, input.entryDecisionHash, input.request.symbol)
+        if (!isJevExitAdviceCooldownElapsed(history, input.checkpointMinuteEndAt)) return 'DUPLICATE' as const
         claimedSlots.add(slotKey)
+        const list = claimsByPosition.get(posKey) ?? []
+        list.push(input.checkpointMinuteEndAt)
+        claimsByPosition.set(posKey, list)
         return 'CLAIMED' as const
       }),
     recordOutcome: (input) =>
@@ -155,7 +162,14 @@ const makeInMemoryExitAdviceStore = () => {
         recorded.push(input)
       }),
   }
-  return { store, recorded, claimedSlots }
+  return {
+    store,
+    recorded,
+    claimedSlots,
+    get readCount() {
+      return readCount
+    },
+  }
 }
 
 const makeMarketService = (
@@ -1073,7 +1087,7 @@ describe('Jev exit advice integration with position protection', () => {
     expect(adviceDb.claimedSlots.size).toBe(0)
   })
 
-  test('one held symbol nearing MAXIMUM_HOLD does not block Jev consultation for another symbol', async () => {
+  const runMultiSymbolHoldScenario = async (checkAt: string) => {
     const nflx = await buildScenario({
       accountId: 'v60-exit-advice-multi',
       symbol: 'NFLX',
@@ -1085,8 +1099,6 @@ describe('Jev exit advice integration with position protection', () => {
     const intcTpMicros = priceWithBps(intcMicros, v58SafetyTakeProfitBps)
     const nflxEntryAt = '2026-09-04T16:00:00.000Z'
     const intcEntryAt = '2026-09-04T15:00:00.000Z'
-    // At 16:58:10Z: INTC (119m hold, -30s buffer) ends at 16:58:30Z (20s left < 120s), NFLX ends at 17:58:30Z (60m+ left).
-    const checkAt = '2026-09-04T16:58:10.000Z'
     const nflxPlan = nflx.plan
     const intcPlan = {
       ...nflxPlan,
@@ -1252,11 +1264,13 @@ describe('Jev exit advice integration with position protection', () => {
     const intcEntry = Number(intcMicros) / 1_000_000
     const nflxCloses = Array.from({ length: 59 }, (_, i) => nflxEntry * (1 - i * 0.0001))
     const nflxLast = nflxCloses.at(-1)!
+    let contextLoads = 0
     const marketData: IntradayMarketDataService = {
       check: Effect.void,
       verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
       loadSnapshot: (query) =>
         Effect.sync(() => {
+          if ((query.symbols?.length ?? 0) > 1) contextLoads += 1
           const raw = makeIntradayMomentumTestSnapshot(v60, { ...query, archiveWatermarks: [] }, { NFLX: 0, INTC: 0 })
           const nflxStartMs = Math.floor(Date.parse(nflxEntryAt) / 60_000) * 60_000
           const bars = raw.bars.map((bar) => {
@@ -1323,6 +1337,7 @@ describe('Jev exit advice integration with position protection', () => {
     const adviceDb = makeInMemoryExitAdviceStore()
     const consultedSymbols: string[] = []
     const cancels: string[] = []
+    const canceledReasons: (JevExitReason | undefined)[] = []
     const jevClient: JevClient['Service'] = {
       evaluate: (rawRequest) =>
         Effect.sync(() => {
@@ -1341,7 +1356,7 @@ describe('Jev exit advice integration with position protection', () => {
         }),
     }
 
-    await Effect.runPromise(
+    const outcome = await Effect.runPromise(
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(checkAt))
         return yield* advancePositionProtection({
@@ -1363,9 +1378,10 @@ describe('Jev exit advice integration with position protection', () => {
             _tag: 'Mutation',
             executionProgram: {
               ...sandboxExecutionProgram(nflx.fx.generationHash),
-              cancelProtectionOrder: (intentId, brokerOrderId) =>
+              cancelProtectionOrder: (intentId, brokerOrderId, exitTarget) =>
                 Effect.sync(() => {
                   cancels.push(`${intentId}:${brokerOrderId}`)
+                  canceledReasons.push(exitTarget?.reason)
                   return {
                     _tag: 'Accepted' as const,
                     phase: 'Fresh' as const,
@@ -1405,7 +1421,386 @@ describe('Jev exit advice integration with position protection', () => {
       ),
     )
 
-    expect(consultedSymbols).toEqual(['NFLX'])
-    expect(cancels).toEqual([`${nflx.protective[0]!.intent.intentId}:${nflxOrders.profit.brokerOrderId}`])
+    return {
+      outcome,
+      consultedSymbols,
+      cancels,
+      canceledReasons,
+      nflxCancelKey: `${nflx.protective[0]!.intent.intentId}:${nflxOrders.profit.brokerOrderId}`,
+      intcCancelKey: `${intcEntryIntent.intentId}:${intcProfit.brokerOrderId}`,
+      get contextLoads() {
+        return contextLoads
+      },
+    }
+  }
+
+  test('one held symbol nearing MAXIMUM_HOLD does not block Jev consultation for another symbol', async () => {
+    // At 16:57:05Z: INTC (119m hold, -30s buffer) ends at 16:58:30Z (85s left: >= 30s reserve, < 120s), NFLX ends at 17:58:30Z.
+    const result = await runMultiSymbolHoldScenario('2026-09-04T16:57:05.000Z')
+    expect(result.consultedSymbols).toEqual(['NFLX'])
+    expect(result.cancels).toEqual([result.nflxCancelKey])
+  })
+
+  test('multi-position mandatory close is never delayed when another symbol is eligible for Jev exit advice', async () => {
+    // At 16:58:15Z: INTC has 15s left (< 30s safety reserve) -> must not call Jev or run full-session context scans.
+    const imminent = await runMultiSymbolHoldScenario('2026-09-04T16:58:15.000Z')
+    expect(imminent.consultedSymbols).toEqual([])
+    expect(imminent.cancels).toEqual([])
+    expect(imminent.contextLoads).toBe(0)
+    expect(imminent.outcome).toMatchObject({ _tag: 'Step', step: { _tag: 'Wait', waitReason: 'JEV_POSITION_HELD' } })
+
+    // At 16:58:30Z: INTC MAXIMUM_HOLD is due now -> cancels INTC immediately without consulting Jev.
+    const dueNow = await runMultiSymbolHoldScenario('2026-09-04T16:58:30.000Z')
+    expect(dueNow.consultedSymbols).toEqual([])
+    expect(dueNow.contextLoads).toBe(0)
+    expect(dueNow.cancels).toEqual([dueNow.intcCancelKey])
+    expect(dueNow.canceledReasons).toEqual([JevExitReason.MaximumHold])
+  })
+
+  test('1Hz replay bounds history reads and full-session scans on smooth winners and across cooldown', async () => {
+    const sc = await buildScenario({ accountId: 'v60-exit-advice-bounded' })
+    const entryPrice = Number(sc.entryMicros) / 1_000_000
+    // Smooth winner: steady climb to +40bp with zero giveback (IWM-like)
+    const smoothCloses = Array.from({ length: 30 }, (_, i) => entryPrice * (1 + Math.min(i, 20) * 0.0002))
+    const smoothLast = smoothCloses.at(-1)!
+    let contextLoads = 0
+    const makeTickMarket = (at: string): IntradayMarketDataService => ({
+      check: Effect.void,
+      verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
+      loadSnapshot: (query) =>
+        Effect.sync(() => {
+          if ((query.symbols?.length ?? 0) > 1) contextLoads += 1
+          return Effect.runSync(
+            makeMarketService(
+              sc.symbol,
+              sc.entryAt,
+              at,
+              smoothCloses,
+              smoothLast - 0.01,
+              smoothLast + 0.01,
+            ).loadSnapshot(query),
+          )
+        }),
+    })
+    const adviceDb = makeInMemoryExitAdviceStore()
+    let jevCalls = 0
+    const jevClient: JevClient['Service'] = {
+      evaluate: () => {
+        jevCalls += 1
+        return Effect.die(new Error('smooth winner must not invoke Jev'))
+      },
+    }
+
+    // 3 completed minutes * 60 1Hz ticks = 180 ticks (14:47:01..14:49:59)
+    const startMs = Date.parse('2026-09-04T14:47:01.000Z')
+    for (let sec = 0; sec < 180; sec++) {
+      const at = utcInstantFromEpochMillis(startMs + sec * 1_000)
+      const tickOrders = sc.makeBracketOrders(at)
+      await runWithAdvice({
+        sc,
+        at,
+        orders: [tickOrders.parent, tickOrders.profit, tickOrders.stop],
+        marketData: makeTickMarket(at),
+        jevClient,
+        adviceStore: adviceDb.store,
+        cancels: [],
+      })
+    }
+    expect(jevCalls).toBe(0)
+    expect(adviceDb.readCount).toBeLessThanOrEqual(3)
+    expect(contextLoads).toBeLessThanOrEqual(3)
+
+    // Repeated HOLDs across a 5-minute cooldown at 1Hz: 0 DB reads and 0 context scans during cooldown.
+    const holdDb = makeInMemoryExitAdviceStore()
+    const failedCloses = Array.from({ length: 30 }, (_, i) => entryPrice * (1 - i * 0.0003))
+    const failedLast = failedCloses.at(-1)!
+    let holdContextLoads = 0
+    let holdJevCalls = 0
+    const makeHoldClient = (at: string): JevClient['Service'] => ({
+      evaluate: (rawRequest) =>
+        Effect.sync(() => {
+          holdJevCalls += 1
+          const { request, requestHash } = Result.getOrThrow(prepareJevRequest(rawRequest))
+          const raw = makeRawAdviceResponse(request, {
+            thesisIntact: 0.8,
+            adverseReversalConfirmed: 0.1,
+            continuationLikely: 0.7,
+            regime: {
+              favorable_continuation: 0.5,
+              orderly_pullback: 0.3,
+              stalled_drift: 0.1,
+              adverse_reversal: 0.1,
+            },
+          })
+          const decoded = Result.getOrThrow(decodeJevResponse(request, raw))
+          const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
+          return {
+            requestHash,
+            responseHash,
+            startedAt: at,
+            completedAt: at,
+            response: authenticateJevResponse(requestHash, responseHash, decoded),
+          }
+        }),
+    })
+    const makeHoldMarket = (at: string): IntradayMarketDataService => ({
+      check: Effect.void,
+      verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
+      loadSnapshot: (query) =>
+        Effect.sync(() => {
+          if ((query.symbols?.length ?? 0) > 1) holdContextLoads += 1
+          return Effect.runSync(
+            makeMarketService(
+              sc.symbol,
+              sc.entryAt,
+              at,
+              failedCloses,
+              failedLast - 0.01,
+              failedLast + 0.01,
+            ).loadSnapshot(query),
+          )
+        }),
+    })
+    for (let sec = 0; sec < 301; sec += 1) {
+      const at = utcInstantFromEpochMillis(startMs + sec * 1_000)
+      const tickOrders = sc.makeBracketOrders(at)
+      await runWithAdvice({
+        sc,
+        at,
+        orders: [tickOrders.parent, tickOrders.profit, tickOrders.stop],
+        marketData: makeHoldMarket(at),
+        jevClient: makeHoldClient(at),
+        adviceStore: holdDb.store,
+        cancels: [],
+      })
+      if (sec === 299) {
+        expect(holdJevCalls).toBe(1)
+        expect(holdDb.readCount).toBe(1)
+        expect(holdContextLoads).toBe(1)
+      }
+    }
+    expect(holdJevCalls).toBe(2)
+    expect(holdDb.readCount).toBe(2)
+    expect(holdContextLoads).toBe(2)
+  }, 30_000)
+
+  test('fresh quote rechecks within the same window trigger Jev with zero extra full-session scans', async () => {
+    const sc = await buildScenario({ accountId: 'v60-exit-advice-fresh-quote' })
+    const entryPrice = Number(sc.entryMicros) / 1_000_000
+    const px = (bps: number) => entryPrice * (1 + bps / 10_000)
+    // Sustained peak +45bp (2 bars at +45bp), last bar closed at +25bp -> bar-confirmed giveback ~20bp
+    const closes = [0, 10, 20, 30, 40, 45, 45, 40, 36, 32, 30, 28, 27, 26, 25, 25].map(px)
+    const adviceDb = makeInMemoryExitAdviceStore()
+    let contextLoads = 0
+    let pricingLoads = 0
+    let jevCalls = 0
+    const makeDynamicMarket = (at: string, quoteBps: number): IntradayMarketDataService => ({
+      check: Effect.void,
+      verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
+      loadSnapshot: (query) =>
+        Effect.sync(() => {
+          if ((query.symbols?.length ?? 0) === 1) pricingLoads += 1
+          else contextLoads += 1
+          const p = px(quoteBps)
+          return Effect.runSync(
+            makeMarketService(sc.symbol, sc.entryAt, at, closes, p - 0.01, p + 0.01).loadSnapshot(query),
+          )
+        }),
+    })
+    const jevClient: JevClient['Service'] = {
+      evaluate: (rawRequest) =>
+        Effect.sync(() => {
+          jevCalls += 1
+          const { request, requestHash } = Result.getOrThrow(prepareJevRequest(rawRequest))
+          const raw = makeRawAdviceResponse(request, {
+            thesisIntact: 0.2,
+            adverseReversalConfirmed: 0.85,
+            continuationLikely: 0.15,
+            winnerExhaustion: 0.8,
+            regime: {
+              favorable_continuation: 0.05,
+              orderly_pullback: 0.1,
+              stalled_drift: 0.2,
+              adverse_reversal: 0.65,
+            },
+          })
+          const decoded = Result.getOrThrow(decodeJevResponse(request, raw))
+          const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
+          const t = '2026-09-04T14:47:20.000Z'
+          return {
+            requestHash,
+            responseHash,
+            startedAt: t,
+            completedAt: t,
+            response: authenticateJevResponse(requestHash, responseHash, decoded),
+          }
+        }),
+    }
+
+    // Tick 1 at 14:47:01Z: quote at +38bp (giveback ~7bp < 15bp) -> NEUTRAL, caches window snapshot
+    const t1 = '2026-09-04T14:47:01.000Z'
+    const o1 = sc.makeBracketOrders(t1)
+    await runWithAdvice({
+      sc,
+      at: t1,
+      orders: [o1.parent, o1.profit, o1.stop],
+      marketData: makeDynamicMarket(t1, 38),
+      jevClient,
+      adviceStore: adviceDb.store,
+      cancels: [],
+    })
+    expect(contextLoads).toBe(1)
+    expect(jevCalls).toBe(0)
+
+    // Tick 20 at 14:47:20Z: fresh quote drops to +20bp (giveback ~25bp) -> reuses window snapshot, calls Jev, cancels!
+    const t2 = '2026-09-04T14:47:20.000Z'
+    const o2 = sc.makeBracketOrders(t2)
+    const cancels: string[] = []
+    await runWithAdvice({
+      sc,
+      at: t2,
+      orders: [o2.parent, o2.profit, o2.stop],
+      marketData: makeDynamicMarket(t2, 20),
+      jevClient,
+      adviceStore: adviceDb.store,
+      cancels,
+    })
+    expect(contextLoads).toBe(1)
+    expect(pricingLoads).toBe(3)
+    expect(jevCalls).toBe(1)
+    expect(cancels).toEqual([`${sc.protective[0]!.intent.intentId}:${o2.profit.brokerOrderId}`])
+  })
+
+  test('truthfully backs off and retries on stale rangeEndAt evidence gaps and binds causal minute boundary', async () => {
+    const sc = await buildScenario({ accountId: 'v60-exit-advice-gap-boundary' })
+    const entryPrice = Number(sc.entryMicros) / 1_000_000
+    const closes = Array.from({ length: 16 }, (_, i) => entryPrice * (1 - i * 0.0003))
+    const lastClose = closes.at(-1)!
+    const adviceDb = makeInMemoryExitAdviceStore()
+    let contextLoads = 0
+    const requestedRangeEnds: string[] = []
+    const makeGapMarket = (at: string, mode: 'stale' | 'fresh'): IntradayMarketDataService => ({
+      check: Effect.void,
+      verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
+      loadSnapshot: (query) =>
+        Effect.sync(() => {
+          if ((query.symbols?.length ?? 0) > 1) {
+            contextLoads += 1
+            requestedRangeEnds.push(query.rangeEndAt)
+          }
+          const snap = Effect.runSync(
+            makeMarketService(sc.symbol, sc.entryAt, at, closes, lastClose - 0.01, lastClose + 0.01).loadSnapshot(
+              query,
+            ),
+          )
+          if (mode === 'stale' && (query.symbols?.length ?? 0) > 1) {
+            return {
+              ...snap,
+              manifest: {
+                ...snap.manifest,
+                rangeEndAt: utcInstantFromEpochMillis(Date.parse(query.rangeEndAt) - 60_000),
+              },
+            } as typeof snap
+          }
+          return snap
+        }),
+    })
+    let jevCalls = 0
+    const makeClient = (at: string): JevClient['Service'] => ({
+      evaluate: (rawRequest) =>
+        Effect.sync(() => {
+          jevCalls += 1
+          const { request, requestHash } = Result.getOrThrow(prepareJevRequest(rawRequest))
+          const raw = makeRawAdviceResponse(request)
+          const decoded = Result.getOrThrow(decodeJevResponse(request, raw))
+          const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
+          return {
+            requestHash,
+            responseHash,
+            startedAt: at,
+            completedAt: at,
+            response: authenticateJevResponse(requestHash, responseHash, decoded),
+          }
+        }),
+    })
+
+    // 1. Stale rangeEndAt at 14:47:01Z triggers backoff (never marks 14:47:00Z against 14:46:00Z bars)
+    const t0 = '2026-09-04T14:47:01.000Z'
+    const o0 = sc.makeBracketOrders(t0)
+    await runWithAdvice({
+      sc,
+      at: t0,
+      orders: [o0.parent, o0.profit, o0.stop],
+      marketData: makeGapMarket(t0, 'stale'),
+      jevClient: makeClient(t0),
+      adviceStore: adviceDb.store,
+      cancels: [],
+    })
+    expect(contextLoads).toBe(1)
+    expect(requestedRangeEnds).toEqual(['2026-09-04T14:47:00.000Z'])
+    expect(jevCalls).toBe(0)
+
+    // 2. Within backoff (14:47:03Z): 0 extra snapshot loads
+    const tBackoff = utcInstantFromEpochMillis(Date.parse(t0) + 2_000)
+    const oBackoff = sc.makeBracketOrders(tBackoff)
+    await runWithAdvice({
+      sc,
+      at: tBackoff,
+      orders: [oBackoff.parent, oBackoff.profit, oBackoff.stop],
+      marketData: makeGapMarket(tBackoff, 'fresh'),
+      jevClient: makeClient(tBackoff),
+      adviceStore: adviceDb.store,
+      cancels: [],
+    })
+    expect(contextLoads).toBe(1)
+    expect(jevCalls).toBe(0)
+
+    // 3. After retry backoff (+5s = 14:47:06Z): truthfully retries and dispatches EXIT on 14:47:00Z
+    const tRetry = utcInstantFromEpochMillis(Date.parse(t0) + JEV_EXIT_ADVICE_EVIDENCE_GAP_RETRY_MS)
+    const oRetry = sc.makeBracketOrders(tRetry)
+    const cancels: string[] = []
+    await runWithAdvice({
+      sc,
+      at: tRetry,
+      orders: [oRetry.parent, oRetry.profit, oRetry.stop],
+      marketData: makeGapMarket(tRetry, 'fresh'),
+      jevClient: makeClient(tRetry),
+      adviceStore: adviceDb.store,
+      cancels,
+    })
+    expect(contextLoads).toBe(2)
+    expect(jevCalls).toBe(1)
+    expect(adviceDb.recorded[0]?.checkpointMinuteEndAt).toBe('2026-09-04T14:47:00.000Z')
+    expect(cancels).toEqual([`${sc.protective[0]!.intent.intentId}:${oRetry.profit.brokerOrderId}`])
+
+    // 4. Separate position at 14:47:00.500Z (decisionDelaySeconds=1) claims 14:46:00.000Z, never 14:47:00.000Z
+    const boundaryDb = makeInMemoryExitAdviceStore()
+    const boundaryRanges: string[] = []
+    const tHalf = '2026-09-04T14:47:00.500Z'
+    const oHalf = sc.makeBracketOrders(tHalf)
+    const boundaryMarket: IntradayMarketDataService = {
+      check: Effect.void,
+      verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
+      loadSnapshot: (query) =>
+        Effect.sync(() => {
+          if ((query.symbols?.length ?? 0) > 1) boundaryRanges.push(query.rangeEndAt)
+          return Effect.runSync(
+            makeMarketService(sc.symbol, sc.entryAt, tHalf, closes, lastClose - 0.01, lastClose + 0.01).loadSnapshot(
+              query,
+            ),
+          )
+        }),
+    }
+    await runWithAdvice({
+      sc,
+      at: tHalf,
+      orders: [oHalf.parent, oHalf.profit, oHalf.stop],
+      marketData: boundaryMarket,
+      jevClient: makeClient(tHalf),
+      adviceStore: boundaryDb.store,
+      cancels: [],
+    })
+    expect(boundaryRanges).toEqual(['2026-09-04T14:46:00.000Z'])
+    expect(boundaryDb.recorded[0]?.checkpointMinuteEndAt).toBe('2026-09-04T14:46:00.000Z')
   })
 })

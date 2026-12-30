@@ -198,6 +198,26 @@ describe('Jev exit advice questions and policy', () => {
     })
   })
 
+  test('resolveJevExitAdviceCheckpointSlot binds to jevSignalWindowEndMs with decisionDelaySeconds', () => {
+    const fillAt = '2026-12-30T14:31:05.000Z'
+    // With decisionDelaySeconds=1, HH:MM:00.500Z only has completed bars through HH:(MM-1):00.000Z
+    expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T14:37:00.500Z', 1)).toBeNull()
+    expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T14:37:00.999Z', 1)).toBeNull()
+    expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T14:37:01.000Z', 1)).toEqual({
+      checkpointMinute: 5,
+      checkpointMinuteEndAt: '2026-12-30T14:37:00.000Z',
+    })
+    expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T14:47:00.500Z', 1)).toEqual({
+      checkpointMinute: 14,
+      checkpointMinuteEndAt: '2026-12-30T14:46:00.000Z',
+    })
+    expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T14:47:01.000Z', 1)).toEqual({
+      checkpointMinute: 15,
+      checkpointMinuteEndAt: '2026-12-30T14:47:00.000Z',
+    })
+    expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T14:47:01.000Z', -1)).toBeNull()
+  })
+
   test('progressive cooldown spans the hold window and enforces the 12-call hard cap', () => {
     expect(jevExitAdviceCooldownMinutes(0)).toBe(0)
     expect(jevExitAdviceCooldownMinutes(1)).toBe(5)
@@ -655,6 +675,42 @@ describe('Jev exit advice fact computation and truth table', () => {
         }),
       ),
     ).toBe(true)
+
+    // With decisionDelaySeconds=1: 14:47:10.000Z passes, 14:47:00.500Z claiming 14:47:00.000Z fails
+    expect(
+      Result.isSuccess(
+        verifyJevExitAdviceTrigger({
+          cycleId,
+          entryDecisionHash: native.portfolio.entryDecisionHash,
+          symbol,
+          positionSide: facts.positionSide,
+          firstFillOccurredAt: fillAt,
+          exitObservedAt: '2026-09-04T14:47:10.400Z',
+          inferenceValidityMs: v60.inferenceValidityMs,
+          decisionDelaySeconds: 1,
+          advice,
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        verifyJevExitAdviceTrigger({
+          cycleId,
+          entryDecisionHash: native.portfolio.entryDecisionHash,
+          symbol,
+          positionSide: facts.positionSide,
+          firstFillOccurredAt: fillAt,
+          exitObservedAt: '2026-09-04T14:47:00.900Z',
+          inferenceValidityMs: v60.inferenceValidityMs,
+          decisionDelaySeconds: 1,
+          advice: {
+            ...advice,
+            factsObservedAt: '2026-09-04T14:47:00.500Z',
+            checkpointMinuteEndAt: '2026-09-04T14:47:00.000Z',
+          },
+        }),
+      ),
+    ).toBe(true)
   })
 
   test('Dec 30 MSFT SHORT replay catches reversal inside (6bp,15bp) net zone and verifies receipt', () => {
@@ -916,5 +972,36 @@ describe('Jev exit advice fact computation and truth table', () => {
     expect(exitAdviceStillApplies(activeFacts, activeQuote)).toBe(true)
     expect(exitAdviceStillApplies(activeFacts, makeQuote(symbol, px(55) - 0.01, px(55) + 0.01, at))).toBe(false)
     expect(exitAdviceStillApplies(activeFacts, makeQuote(symbol, px(36) - 0.01, px(36) + 0.01, at))).toBe(false)
+
+    // 5. Non-consecutive single-bar spike never produces a sustained peak or giveback anchor
+    const gappedBars = [
+      makeBars(symbol, '2026-09-04T14:35:00.000Z', [px(80)], { highOffset: 0.01, lowOffset: 0.01 })[0]!,
+      makeBars(symbol, '2026-09-04T14:38:00.000Z', [px(20)], { highOffset: 0.01, lowOffset: 0.01 })[0]!,
+      makeBars(symbol, '2026-09-04T14:41:00.000Z', [px(15)], { highOffset: 0.01, lowOffset: 0.01 })[0]!,
+    ]
+    const gappedQuote = makeQuote(symbol, px(15) - 0.01, px(15) + 0.01, at)
+    const gappedFacts = Result.getOrThrow(
+      prepareJevExitAdviceQuote({
+        portfolio: native.portfolio,
+        exitPlan,
+        protocol: v60,
+        symbol,
+        observedAt: at,
+        exitAt: '2026-09-04T17:00:00.000Z',
+        quote: gappedQuote,
+      }),
+    ).withMarketContext({
+      bars: gappedBars,
+      quotes: [gappedQuote],
+      trades: [],
+      latestQuotes: { [symbol]: gappedQuote },
+      manifest: { rangeEndAt: '2026-09-04T14:47:00.000Z', snapshotId: '5'.repeat(64) },
+    } as unknown as StrategyMarketSnapshot)
+    expect(gappedFacts.sustainedPeakFavorableExcursionBps).toBeNull()
+    expect(gappedFacts.givebackFromPeakBps).toBeNull()
+    expect(gappedFacts.barConfirmedGivebackBps).toBeNull()
+    expect(gappedFacts.reachedSustainedWinner30bp).toBe(false)
+    expect(gappedFacts.actionableZone).toBe('NEUTRAL')
+    expect(exitAdviceStillApplies(gappedFacts, gappedQuote)).toBe(false)
   })
 })

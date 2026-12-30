@@ -17,6 +17,7 @@ import {
   buildJevExitAdviceRequest,
   prepareJevExitAdviceQuote,
   computeJevExitAdviceSnapshotId,
+  jevExitAdviceCooldownMinutes,
   JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION,
   JEV_EXIT_ADVICE_QUESTION_NAMES,
   jevExitAdvicePolicyHash,
@@ -364,9 +365,45 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
         expect(quote.line.model).toBe(jevModel)
         expect(quote.line.inputTokens).toBe('420')
 
-        // Fill remaining 11 distinct slots with FAILED outcome to verify FAILED receipts and 12-call cap
+        // Transactional cooldown rejects premature claims (+1m and +4m after claim 1)
+        for (const offsetMinutes of [1, 4]) {
+          const earlyMs = Date.parse(slot1Minute) + offsetMinutes * 60_000
+          const earlySlot = buildRequestForSlot(
+            native,
+            cycleId,
+            utcInstantFromEpochMillis(earlyMs),
+            utcInstantFromEpochMillis(earlyMs + 10_000),
+          )
+          expect(
+            yield* store.claimRequest({
+              request: earlySlot.evalRequest,
+              entryDecisionHash: earlySlot.entryDecisionHash,
+              checkpointMinuteEndAt: utcInstantFromEpochMillis(earlyMs),
+            }),
+          ).toBe('DUPLICATE')
+        }
+
+        // Fill remaining 11 slots spaced by progressive cooldown (5m/10m/15m) and verify premature rejection at each tier
+        let latestMinuteMs = Date.parse(slot1Minute)
         for (let i = 1; i < JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION; i++) {
-          const minuteMs = Date.parse(slot1Minute) + i * 60_000
+          const cooldownMinutes = jevExitAdviceCooldownMinutes(i)
+          if (i === 4 || i === 8) {
+            const tooSoonMs = latestMinuteMs + (cooldownMinutes - 1) * 60_000
+            const tooSoonSlot = buildRequestForSlot(
+              native,
+              cycleId,
+              utcInstantFromEpochMillis(tooSoonMs),
+              utcInstantFromEpochMillis(tooSoonMs + 10_000),
+            )
+            expect(
+              yield* store.claimRequest({
+                request: tooSoonSlot.evalRequest,
+                entryDecisionHash: tooSoonSlot.entryDecisionHash,
+                checkpointMinuteEndAt: utcInstantFromEpochMillis(tooSoonMs),
+              }),
+            ).toBe('DUPLICATE')
+          }
+          const minuteMs = latestMinuteMs + cooldownMinutes * 60_000
           const slotMinute = utcInstantFromEpochMillis(minuteMs)
           const obsAt = utcInstantFromEpochMillis(minuteMs + 10_000)
           const slot = buildRequestForSlot(native, cycleId, slotMinute, obsAt)
@@ -376,6 +413,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
             checkpointMinuteEndAt: slotMinute,
           })
           expect(claimed).toBe('CLAIMED')
+          latestMinuteMs = minuteMs
           const failedReceipt = Result.getOrThrow(
             makeJevExitAdviceEvaluationReceipt(slot.evalRequest, {
               startedAt: utcInstantFromEpochMillis(minuteMs + 10_050),
@@ -403,8 +441,8 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
           })
         }
 
-        // 13th distinct slot must hit the durable 12-call cap
-        const capMinuteMs = Date.parse(slot1Minute) + JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION * 60_000
+        // 13th distinct slot past cooldown must still hit the durable 12-call cap
+        const capMinuteMs = latestMinuteMs + jevExitAdviceCooldownMinutes(12) * 60_000
         const capSlot = buildRequestForSlot(
           native,
           cycleId,
