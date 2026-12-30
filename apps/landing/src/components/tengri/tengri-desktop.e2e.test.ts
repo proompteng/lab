@@ -1405,7 +1405,11 @@ for (const { status, close } of [
 for (const recovery of ['button', 'focus', 'online'] as const) {
   test(`recovers both chat reads with one notice via ${recovery} and keeps unsent text`, async ({ page }) => {
     const mock = await mockTengri(page, {
-      threadStore: { threads: [savedChat('thread-existing', 'Current chat', 1)] },
+      threadStore: {
+        threads: [savedChat('thread-existing', 'Current chat', 2), savedChat('thread-other', 'Other chat', 1)],
+      },
+      resumeThreadRawJson:
+        recovery === 'online' ? codexHistory([runningTurn('turn-active')], { id: 'thread-existing' }) : undefined,
     })
     await selectSavedThread(page, 'thread-existing')
     let blocked = false
@@ -1422,6 +1426,7 @@ for (const recovery of ['button', 'focus', 'online'] as const) {
     const chat = desktopWindow(page, 'Tengri')
     const sidebar = page.getByTestId('agent-conversation-sidebar')
     const draft = composerInput(chat)
+    if (recovery === 'online') await expect(chat.getByLabel('Steer the current turn')).toBeEnabled()
     await draft.fill('Don’t send this yet')
     await expect(exactButton(sidebar, 'Current chat')).toBeVisible()
     await expect(page.getByTestId('agent-event-stream')).toHaveAttribute('data-state', 'connected')
@@ -1457,6 +1462,15 @@ for (const recovery of ['button', 'focus', 'online'] as const) {
     await expect(reload).toHaveCount(0)
     await expect.poll(() => mock.calls('list-threads')).toHaveLength(2)
     expect(mock.calls('resume-thread')).toHaveLength(2)
+    if (recovery === 'button') {
+      await exactButton(sidebar, 'Other chat').click()
+      await expect(draft).toHaveValue('')
+      await exactButton(sidebar, 'Current chat').click()
+      await expect(draft).toHaveValue('Don’t send this yet')
+      await expect(draft).toBeEditable()
+      await expect(chat.getByText('Event replay needs a fresh snapshot')).toHaveCount(0)
+    }
+    if (recovery === 'online') await expect(chat.getByLabel('Steer the current turn')).toBeEnabled()
     expect(mock.calls('create-thread', 'send-turn', 'steer-turn')).toHaveLength(0)
   })
 }

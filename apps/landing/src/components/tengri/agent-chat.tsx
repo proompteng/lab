@@ -1146,6 +1146,11 @@ function AgentChatView({
       const currentThread = threadIdRef.current
       const event = codexEventWithThread(parsed, currentThread)
       lastEventSequence.current = Math.max(lastEventSequence.current, event.sequence)
+      // A replay gap requests a fresh snapshot. Keep it out of retained chat history.
+      if (event.method === 'tengri/replayWarning') {
+        if (codexEventMatchesThread(event, currentThread)) recoverThreadState()
+        return
+      }
       if (codexEventIsReplayOmission(event)) {
         if (codexEventMatchesThread(event, currentThread) && event.sequence > restoredHistorySequenceRef.current) {
           if (replayRecoveryRef.current) {
@@ -1186,11 +1191,6 @@ function AgentChatView({
           return
         }
         if (!codexLoginCompletionMatches(event, activeLoginId)) return
-      }
-      // A replay gap is a signal to restore the transcript, not a message.
-      if (event.method === 'tengri/replayWarning') {
-        recoverThreadState()
-        return
       }
       pending.push(event)
       if (pending.length >= 100) flush()
