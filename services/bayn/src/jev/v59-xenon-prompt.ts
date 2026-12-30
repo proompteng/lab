@@ -616,32 +616,17 @@ const buildV60OrderFlowQuestionsUncached = (
     questions[names.tapeQuality] = {
       type: 'score',
       instructions: {
-        question: `How strong is directional trading participation in ${chart} given ${tape} with ${observed}?`,
+        question: `How strong is trading participation in ${chart} given ${tape} with ${observed}?`,
         inspect: [chart, tape, observed],
         focus:
-          'Weigh available volume, spread, executable depth, recent prints, sampled directional order flow, treating unavailable flow as unknown.',
+          'Weigh available volume, spread, executable depth, recent prints, sampled venue order flow as partial context, treating missing flow as unknown without treating opposing flow alone as weak participation.',
       },
       criteria: [
-        {
-          what: 'Weak opposing participation',
-          examples: ['Isolated prints with opposing sampled order flow'],
-        },
-        {
-          what: 'Thin sporadic participation',
-          examples: ['Widely spaced bursts with adverse sampled flow'],
-        },
-        {
-          what: 'Mixed participation',
-          examples: ['Ordinary volume with balanced sampled flow'],
-        },
-        {
-          what: 'Steady directional participation',
-          examples: ['Continuous prints with favorable sampled order flow'],
-        },
-        {
-          what: 'Strong sustained directional participation',
-          examples: ['Consecutive high volume bars with strong favorable order flow'],
-        },
+        { what: 'Almost no participation', examples: ['Isolated prints amid empty volume bars'] },
+        { what: 'Thin sporadic participation', examples: ['Widely spaced bursts with quiet stretches'] },
+        { what: 'Mixed participation', examples: ['Ordinary volume interspersed with quieter bars'] },
+        { what: 'Steady participation', examples: ['Continuous prints on several substantial volume bars'] },
+        { what: 'Strong sustained participation', examples: ['Consecutive high volume bars throughout the move'] },
       ],
     }
   }

@@ -10,8 +10,8 @@ import {
   parseUtcNanos,
 } from './xenon-observed-market'
 import {
-  DirectionalFlowSchema,
-  OrderFlowCoverageSchema,
+  SampledBucketCoverageSchema,
+  SampledDirectionalFlowSchema,
   UNAVAILABLE_ORDER_FLOW_SUMMARY,
   classifyCompleted5sOrderFlow,
   type Completed5sOrderFlowEvidence,
@@ -70,9 +70,10 @@ export const UNAVAILABLE_TAPE_CONTEXT: XenonTapeContext = Object.freeze({
 
 export const TapeContextWithOrderFlowSchema = Schema.Struct({
   ...TapeContextSchema.fields,
-  orderFlowCoverage: OrderFlowCoverageSchema,
-  quoteOrderFlow: DirectionalFlowSchema,
-  signedTradeFlow: DirectionalFlowSchema,
+  sampledQuoteFlowCoverage: SampledBucketCoverageSchema,
+  sampledTradeFlowCoverage: SampledBucketCoverageSchema,
+  sampledQuoteOrderFlow: SampledDirectionalFlowSchema,
+  sampledTradeTickFlow: SampledDirectionalFlowSchema,
 })
 
 export type XenonTapeContextWithOrderFlow = typeof TapeContextWithOrderFlowSchema.Type
@@ -81,7 +82,7 @@ export const XenonTapeContextAnySchema = Schema.Union([TapeContextWithOrderFlowS
 export type XenonTapeContextAny = typeof XenonTapeContextAnySchema.Type
 
 export const isTapeContextWithOrderFlow = (value: XenonTapeContextAny): value is XenonTapeContextWithOrderFlow =>
-  'orderFlowCoverage' in value
+  'sampledQuoteFlowCoverage' in value
 
 export const UNAVAILABLE_TAPE_CONTEXT_WITH_ORDER_FLOW: XenonTapeContextWithOrderFlow = Object.freeze({
   ...UNAVAILABLE_TAPE_CONTEXT,

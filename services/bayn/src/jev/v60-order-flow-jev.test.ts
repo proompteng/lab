@@ -8,8 +8,15 @@ import { quantityScale } from '../quantity'
 import { JevCandidatePlanStatus, jevBatchQuestionSetHash } from './batch'
 import { decideJevEntry, JevEntryTargetSchema, withVerifiedJevTargetCapture } from './decision'
 import { prepareEntryInferenceInput, type EntryInferenceInput } from './entry-inference-input'
-import { evaluateHftOfiGate, HftOfiSide, type HftOfiQuoteBucket, type HftOfiTradeBucket } from './hft-ofi-gate'
+import {
+  evaluateHftOfiGate,
+  HftOfiMissingDataBehavior,
+  HftOfiSide,
+  type HftOfiQuoteBucket,
+  type HftOfiTradeBucket,
+} from './hft-ofi-gate'
 import { makeOwnedJevObservation, reproduceJevCandidateObservation } from './observation'
+import { hftOfiGatePolicyForProtocol } from './v47-equity-policy'
 import {
   candidateJevProtocolV59Document,
   candidateJevProtocolV60Document,
@@ -45,13 +52,13 @@ import {
 import {
   XENON_COMPLETED_ORDER_FLOW_SCHEMA_VERSION,
   XENON_ORDER_FLOW_BUCKET_DURATION_MS,
-  XENON_ORDER_FLOW_GATE_POLICY,
   XENON_ORDER_FLOW_LOOKBACK_BUCKETS,
   buildCompleted5sOrderFlowEvidence,
   classifyCompleted5sOrderFlow,
   compactCompleted5sSymbolBuckets,
   verifyCompleted5sOrderFlowEvidence,
 } from './xenon-order-flow'
+import { TAPE_CONTEXT_MAX_BYTES } from './xenon-tape-context'
 import { OBSERVED_OFF_FLAGS, OBSERVED_ON_FLAGS } from './xenon-risk.test-support'
 import { captureXenonWire } from './xenon-wire.test-support'
 import { makeJevEntryQuery } from './observation-query'
@@ -131,6 +138,7 @@ const buildCompactedFlowCut = (
       {
         readonly direction: 'UP' | 'DOWN' | 'FLAT'
         readonly sizeMultiplier?: number
+        readonly quotesOnly?: boolean
       }
     >
   >,
@@ -186,6 +194,10 @@ const buildCompactedFlowCut = (
     const spec = symbolTicks[t.symbol]
     if (spec === undefined) return [{ ...t, sourceOffset: String(nextTradeOffset++) }]
     const mult = spec.sizeMultiplier ?? 1
+    if (spec.quotesOnly === true) {
+      const openBucketAt = new Date(observedMs - 500).toISOString()
+      return [{ ...t, sourceOffset: String(nextTradeOffset++), eventAt: openBucketAt, ingestedAt: openBucketAt }]
+    }
     const t0 = new Date(endMs - 14_500).toISOString()
     const t1 = new Date(endMs - 9_500).toISOString()
     const t2 = new Date(endMs - 4_500).toISOString()
@@ -283,6 +295,7 @@ describe('V60 completed 5s order-flow Jev integration', () => {
     expect(candidateJevProtocolV60OrderFlowIdentity.protocolHash).not.toBe(
       Result.getOrThrow(canonicalHashV1Result(candidateJevProtocolV60Document)),
     )
+    expect(hftOfiGatePolicyForProtocol(candidateJevProtocolV60OrderFlowDocument)).toBeUndefined()
 
     const { baseInput, snapshot } = makeRawEntryCutWithFlow()
     expect(snapshot.quotes).toHaveLength(1)
@@ -499,14 +512,16 @@ describe('V60 completed 5s order-flow Jev integration', () => {
     const longSummary = classifyCompleted5sOrderFlow({ quoteBuckets: [q1, q2], tradeBuckets: [t1, t2] }, 'LONG')
     const shortSummary = classifyCompleted5sOrderFlow({ quoteBuckets: [q1, q2], tradeBuckets: [t1, t2] }, 'SHORT')
     expect(longSummary).toEqual({
-      orderFlowCoverage: 'SAMPLED_MULTI_BUCKET',
-      quoteOrderFlow: 'STRONG_FAVORABLE',
-      signedTradeFlow: 'STRONG_FAVORABLE',
+      sampledQuoteFlowCoverage: 'MULTI_BUCKET',
+      sampledTradeFlowCoverage: 'MULTI_BUCKET',
+      sampledQuoteOrderFlow: 'FAVORABLE',
+      sampledTradeTickFlow: 'FAVORABLE',
     })
     expect(shortSummary).toEqual({
-      orderFlowCoverage: 'SAMPLED_MULTI_BUCKET',
-      quoteOrderFlow: 'STRONG_ADVERSE',
-      signedTradeFlow: 'STRONG_ADVERSE',
+      sampledQuoteFlowCoverage: 'MULTI_BUCKET',
+      sampledTradeFlowCoverage: 'MULTI_BUCKET',
+      sampledQuoteOrderFlow: 'ADVERSE',
+      sampledTradeTickFlow: 'ADVERSE',
     })
 
     // Exact BigInt scale invariance with quantityScale (1e9).
@@ -550,29 +565,45 @@ describe('V60 completed 5s order-flow Jev integration', () => {
     )
     expect(scaledLong).toEqual(longSummary)
 
-    // Parity with evaluateHftOfiGate normalized bps.
+    // Parity with legacy evaluateHftOfiGate normalized bps formulas (no gate active for V60).
     const gate = evaluateHftOfiGate(
       { symbol, side: HftOfiSide.Long, evaluatedAt, quoteBuckets: [q1, q2], tradeBuckets: [t1, t2] },
-      XENON_ORDER_FLOW_GATE_POLICY,
+      {
+        schemaVersion: 'bayn.jev-hft-ofi-gate-policy.v1',
+        bucketDurationMs: XENON_ORDER_FLOW_BUCKET_DURATION_MS,
+        lookbackBuckets: XENON_ORDER_FLOW_LOOKBACK_BUCKETS,
+        minimumQuoteBuckets: 1,
+        maximumQuoteAgeMs: XENON_ORDER_FLOW_BUCKET_DURATION_MS * XENON_ORDER_FLOW_LOOKBACK_BUCKETS,
+        missingDataBehavior: HftOfiMissingDataBehavior.NeutralPassthrough,
+      },
     )
     expect(gate.alignedOfiNormalizedBps).toBe('3750')
     expect(gate.alignedTradeAggressionBps).toBe('6500')
 
-    // Missing/partial and zero-tick-only honesty.
+    // Missing/partial and zero-tick-only honesty across real 19-day IEX sparsity profiles.
     expect(classifyCompleted5sOrderFlow({ quoteBuckets: [], tradeBuckets: [] }, 'LONG')).toEqual({
-      orderFlowCoverage: 'UNAVAILABLE',
-      quoteOrderFlow: 'UNAVAILABLE',
-      signedTradeFlow: 'UNAVAILABLE',
+      sampledQuoteFlowCoverage: 'UNAVAILABLE',
+      sampledTradeFlowCoverage: 'UNAVAILABLE',
+      sampledQuoteOrderFlow: 'UNAVAILABLE',
+      sampledTradeTickFlow: 'UNAVAILABLE',
     })
-    expect(classifyCompleted5sOrderFlow({ quoteBuckets: [q1], tradeBuckets: [] }, 'LONG')).toEqual({
-      orderFlowCoverage: 'QUOTES_ONLY',
-      quoteOrderFlow: 'STRONG_FAVORABLE',
-      signedTradeFlow: 'UNAVAILABLE',
+    expect(classifyCompleted5sOrderFlow({ quoteBuckets: [q1, q2], tradeBuckets: [t1] }, 'LONG')).toEqual({
+      sampledQuoteFlowCoverage: 'MULTI_BUCKET',
+      sampledTradeFlowCoverage: 'SINGLE_BUCKET',
+      sampledQuoteOrderFlow: 'FAVORABLE',
+      sampledTradeTickFlow: 'FAVORABLE',
+    })
+    expect(classifyCompleted5sOrderFlow({ quoteBuckets: [q1, q2], tradeBuckets: [] }, 'LONG')).toEqual({
+      sampledQuoteFlowCoverage: 'MULTI_BUCKET',
+      sampledTradeFlowCoverage: 'UNAVAILABLE',
+      sampledQuoteOrderFlow: 'FAVORABLE',
+      sampledTradeTickFlow: 'UNAVAILABLE',
     })
     expect(classifyCompleted5sOrderFlow({ quoteBuckets: [], tradeBuckets: [t1] }, 'SHORT')).toEqual({
-      orderFlowCoverage: 'TRADES_ONLY',
-      quoteOrderFlow: 'UNAVAILABLE',
-      signedTradeFlow: 'STRONG_ADVERSE',
+      sampledQuoteFlowCoverage: 'UNAVAILABLE',
+      sampledTradeFlowCoverage: 'SINGLE_BUCKET',
+      sampledQuoteOrderFlow: 'UNAVAILABLE',
+      sampledTradeTickFlow: 'ADVERSE',
     })
     expect(
       classifyCompleted5sOrderFlow(
@@ -580,9 +611,10 @@ describe('V60 completed 5s order-flow Jev integration', () => {
         'LONG',
       ),
     ).toEqual({
-      orderFlowCoverage: 'SAMPLED_SPARSE',
-      quoteOrderFlow: 'STRONG_FAVORABLE',
-      signedTradeFlow: 'UNAVAILABLE',
+      sampledQuoteFlowCoverage: 'SINGLE_BUCKET',
+      sampledTradeFlowCoverage: 'SINGLE_BUCKET',
+      sampledQuoteOrderFlow: 'FAVORABLE',
+      sampledTradeTickFlow: 'UNAVAILABLE',
     })
     expect(
       classifyCompleted5sOrderFlow(
@@ -593,9 +625,10 @@ describe('V60 completed 5s order-flow Jev integration', () => {
         'LONG',
       ),
     ).toEqual({
-      orderFlowCoverage: 'SAMPLED_SPARSE',
-      quoteOrderFlow: 'BALANCED',
-      signedTradeFlow: 'BALANCED',
+      sampledQuoteFlowCoverage: 'SINGLE_BUCKET',
+      sampledTradeFlowCoverage: 'SINGLE_BUCKET',
+      sampledQuoteOrderFlow: 'BALANCED',
+      sampledTradeTickFlow: 'BALANCED',
     })
   })
 
@@ -640,15 +673,20 @@ describe('V60 completed 5s order-flow Jev integration', () => {
     expect(lintV59XenonJevRequest(amdBuilt.jevRequest)).toEqual([])
     expect(lintV59XenonJevRequest(msftBuilt.jevRequest)).toEqual([])
     expect(Buffer.byteLength(JSON.stringify(amdBuilt.jevRequest.state))).toBeLessThan(SINGLE_STAGE_MAX_STATE_BYTES)
+    expect(Buffer.byteLength(JSON.stringify(amdBuilt.jevRequest.state.candidate.tapeContext))).toBeLessThan(
+      TAPE_CONTEXT_MAX_BYTES,
+    )
     expect(amdBuilt.jevRequest.state.candidate.tapeContext).toMatchObject({
-      orderFlowCoverage: 'SAMPLED_MULTI_BUCKET',
-      quoteOrderFlow: 'FAVORABLE',
-      signedTradeFlow: 'STRONG_FAVORABLE',
+      sampledQuoteFlowCoverage: 'MULTI_BUCKET',
+      sampledTradeFlowCoverage: 'MULTI_BUCKET',
+      sampledQuoteOrderFlow: 'FAVORABLE',
+      sampledTradeTickFlow: 'FAVORABLE',
     })
     expect(msftBuilt.jevRequest.state.candidate.tapeContext).toMatchObject({
-      orderFlowCoverage: 'SAMPLED_MULTI_BUCKET',
-      quoteOrderFlow: 'ADVERSE',
-      signedTradeFlow: 'STRONG_ADVERSE',
+      sampledQuoteFlowCoverage: 'MULTI_BUCKET',
+      sampledTradeFlowCoverage: 'MULTI_BUCKET',
+      sampledQuoteOrderFlow: 'ADVERSE',
+      sampledTradeTickFlow: 'ADVERSE',
     })
     expect(amdBuilt.policyHash).toBe(v60OrderFlowXenonJevPolicyHash)
     const reversed = Result.getOrThrow(reverseV59ChoiceOptions(amdBuilt.jevRequest))
@@ -660,12 +698,28 @@ describe('V60 completed 5s order-flow Jev integration', () => {
     expect(reversed.wireOrderHash).not.toBe(forwardWireOrderHash)
 
     const q = buildV60OrderFlowXenonQuestions('LONG', 'CHART_WITH_OBSERVED_MARKET')
-    expect(q[V59_XENON_QUESTION_NAMES.tapeQuality]?.instructions.question).toContain(
-      'directional trading participation',
-    )
-    expect(q[V59_XENON_QUESTION_NAMES.tapeQuality]?.instructions.focus).toContain(
-      'treating unavailable flow as unknown',
-    )
+    const tapeQualityQ = q[V59_XENON_QUESTION_NAMES.tapeQuality]!
+    expect(tapeQualityQ.instructions.question).toContain('How strong is trading participation')
+    expect(tapeQualityQ.instructions.focus).toContain('sampled venue order flow as partial context')
+    expect(tapeQualityQ.instructions.focus).toContain('treating missing flow as unknown')
+    if (tapeQualityQ.type !== 'score') throw new Error('Expected score question for tapeQuality')
+    const criteriaText = tapeQualityQ.criteria.map((c) => `${c.what} ${c.examples.join(' ')}`).join('\n')
+    expect(criteriaText).not.toMatch(/opposing|adverse|order flow/i)
+    const bannedPatterns = [
+      /likely to touch/i,
+      /how liquid/i,
+      /tape readability/i,
+      /\bpredict\b/i,
+      /\bforecast\b/i,
+      /[0-9]/,
+    ]
+    for (const text of [
+      tapeQualityQ.instructions.question,
+      tapeQualityQ.instructions.focus ?? '',
+      ...tapeQualityQ.criteria.flatMap((c) => [c.what, ...c.examples]),
+    ]) {
+      for (const pattern of bannedPatterns) expect(pattern.test(text)).toBe(false)
+    }
 
     // Mixed batch fail-closed rejection.
     const historicalFixture = makeObservedEntryFixture({
@@ -699,6 +753,7 @@ describe('V60 completed 5s order-flow Jev integration', () => {
         { featureFlags: OBSERVED_ON_FLAGS },
       ),
     )
+    expect(target.hftOfiGateDecisions).toBeUndefined()
     expect(target.selectedSymbols.length).toBeGreaterThan(0)
     expect(
       Result.isSuccess(
@@ -756,7 +811,7 @@ describe('V60 completed 5s order-flow Jev integration', () => {
       ...(record(record(amdReq.request.request.numericalState['xenonCandidate'])['featureInputs'])[
         'tapeContext'
       ] as object),
-      quoteOrderFlow: 'STRONG_ADVERSE',
+      sampledQuoteOrderFlow: 'ADVERSE',
     }
     expect(Result.isFailure(prepareEntryInferenceInput(tamperedTape))).toBe(true)
 
@@ -809,13 +864,72 @@ describe('V60 completed 5s order-flow Jev integration', () => {
     const flow = record(record(entryInput.input.numericalState['candidate'])['completedOrderFlow'])
     expect(flow['symbol']).toBe('AAPL')
     expect(built.jevRequest.state.candidate.tapeContext).toMatchObject({
-      orderFlowCoverage: 'SAMPLED_MULTI_BUCKET',
-      quoteOrderFlow: 'FAVORABLE',
-      signedTradeFlow: 'STRONG_FAVORABLE',
+      sampledQuoteFlowCoverage: 'MULTI_BUCKET',
+      sampledTradeFlowCoverage: 'MULTI_BUCKET',
+      sampledQuoteOrderFlow: 'FAVORABLE',
+      sampledTradeTickFlow: 'FAVORABLE',
     })
     expect(JSON.stringify(entryInput.input.numericalState['candidate'])).not.toContain('"NVDA"')
     expect(JSON.stringify(entryInput.input.numericalState['candidate'])).not.toContain('"AMD"')
     expect(JSON.stringify(entryInput.input.numericalState['candidate'])).not.toContain('"AVGO"')
     expect(Buffer.byteLength(JSON.stringify(built.jevRequest.state))).toBeLessThan(SINGLE_STAGE_MAX_STATE_BYTES)
   })
+
+  test('quotes-only streaming cut (0 trade buckets) yields explicit UNAVAILABLE trade flow with no gate or veto', async () => {
+    const fixture = makeObservedFlowFixture({
+      protocolDocument: candidateJevProtocolV60OrderFlowDocument,
+      minute: 180,
+      extraBuckets: ({ cut, query, observedAt, bars }) =>
+        buildCompactedFlowCut(cut, query, observedAt, bars, {
+          AMD: { direction: 'UP', quotesOnly: true },
+          MSFT: { direction: 'DOWN', quotesOnly: true },
+        }),
+    })
+    expect(fixture.observation.payload.hftOfiBuckets?.['AMD']?.quoteBuckets.length).toBeGreaterThanOrEqual(2)
+    expect(fixture.observation.payload.hftOfiBuckets?.['AMD']?.tradeBuckets).toEqual([])
+    expect(fixture.observation.payload.hftOfiBuckets?.['MSFT']?.quoteBuckets.length).toBeGreaterThanOrEqual(2)
+    expect(fixture.observation.payload.hftOfiBuckets?.['MSFT']?.tradeBuckets).toEqual([])
+
+    const { prepared, plan } = prepareObservedBatchRequests(fixture, { featureFlags: OBSERVED_ON_FLAGS })
+    const amdReq = plan.candidates.find((c) => c.symbol === 'AMD')!
+    const msftReq = plan.candidates.find((c) => c.symbol === 'MSFT')!
+    if (amdReq.status !== JevCandidatePlanStatus.Requested || msftReq.status !== JevCandidatePlanStatus.Requested) {
+      throw new Error('Expected AMD and MSFT requested')
+    }
+    const amdBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(amdReq.request.request))
+    const msftBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(msftReq.request.request))
+    expect(lintV59XenonJevRequest(amdBuilt.jevRequest)).toEqual([])
+    expect(lintV59XenonJevRequest(msftBuilt.jevRequest)).toEqual([])
+    expect(Buffer.byteLength(JSON.stringify(amdBuilt.jevRequest.state.candidate.tapeContext))).toBeLessThan(
+      TAPE_CONTEXT_MAX_BYTES,
+    )
+    expect(amdBuilt.jevRequest.state.candidate.tapeContext).toMatchObject({
+      sampledQuoteFlowCoverage: 'MULTI_BUCKET',
+      sampledTradeFlowCoverage: 'UNAVAILABLE',
+      sampledQuoteOrderFlow: 'FAVORABLE',
+      sampledTradeTickFlow: 'UNAVAILABLE',
+    })
+    expect(msftBuilt.jevRequest.state.candidate.tapeContext).toMatchObject({
+      sampledQuoteFlowCoverage: 'MULTI_BUCKET',
+      sampledTradeFlowCoverage: 'UNAVAILABLE',
+      sampledQuoteOrderFlow: 'ADVERSE',
+      sampledTradeTickFlow: 'UNAVAILABLE',
+    })
+
+    const coldObs = Result.getOrThrow(
+      reproduceJevCandidateObservation(JSON.parse(JSON.stringify(fixture.observation.payload))),
+    )
+    expect(coldObs.contentHash).toBe(fixture.owned.verified.contentHash)
+
+    const { outcome } = await captureXenonWire(prepared)
+    const batchResult = Result.getOrThrow(outcome).result!
+    const target = Result.getOrThrow(
+      decideJevEntry(
+        { observation: fixture.observation.payload, batchPlan: plan, batchResult, decidedAt: batchResult.completedAt },
+        { featureFlags: OBSERVED_ON_FLAGS },
+      ),
+    )
+    expect(target.hftOfiGateDecisions).toBeUndefined()
+    expect(target.selectedSymbols).toContain('AMD')
+  }, 30_000)
 })
