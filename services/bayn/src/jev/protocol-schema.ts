@@ -2,14 +2,17 @@ import { BAYN_XENON_OBSERVED_RANKING_FLAG_KEY, BAYN_XENON_TRIPLE_RISK_FLAG_KEY }
 import { OBSERVED_P2_RANKING_CONFIG } from '../strategy/xenon-intraday-core/observed-ranking'
 import { defaultSessionReentryPolicy } from './session-reentry-policy'
 import {
+  BENCHMARK_SESSION_VWAP_NEUTRAL_BAND_BPS,
   MarketContextSchema,
-  SessionMarketContextSchema,
+  MarketContextWithBenchmarkTechnicalSchema,
   WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS,
+  XENON_BENCHMARK_TECHNICAL_EVIDENCE_SCHEMA_VERSION,
 } from './xenon-market-context'
 import { TapeContextSchema, TapeContextWithOrderFlowSchema } from './xenon-tape-context'
 import { PeerContextSchema, PEER_CONTEXT_CONFIG } from './xenon-peer-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
 import { XENON_COMPLETED_ORDER_FLOW_SCHEMA_VERSION } from './xenon-order-flow'
+import { TaSignalsContextSchema, XENON_TA_SIGNALS_EVIDENCE_SCHEMA_VERSION } from './xenon-ta-signals'
 import { Result, Schema } from 'effect'
 
 import { BrokerEnvironment } from '../broker/identity'
@@ -281,12 +284,16 @@ export const v60OrderFlowEquityPolicy = Object.freeze({
   schemaVersion: 'bayn.v60-equity-policy.v2-order-flow' as const,
   xenonJevFilterPolicyHash: v60OrderFlowXenonJevPolicyHash,
   candidateContext: Object.freeze({
-    market: Object.freeze(Object.keys(SessionMarketContextSchema.fields).sort()),
+    market: Object.freeze(Object.keys(MarketContextWithBenchmarkTechnicalSchema.fields).sort()),
     closeToleranceBps: Number(WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS),
+    benchmarkVwapNeutralBandBps: Number(BENCHMARK_SESSION_VWAP_NEUTRAL_BAND_BPS),
+    benchmarkTechnicalSchemaVersion: XENON_BENCHMARK_TECHNICAL_EVIDENCE_SCHEMA_VERSION,
     tape: Object.freeze(Object.keys(TapeContextWithOrderFlowSchema.fields).sort()),
     tapeSemantics: 'DIRECTIONAL_DISJOINT_ORDERED_PRINT_WITH_SAMPLED_5S_FLOW_V1' as const,
     openingPairSleeveFamily: 'OPENING_MOMENTUM_PAIR' as const,
     orderFlowSchemaVersion: XENON_COMPLETED_ORDER_FLOW_SCHEMA_VERSION,
+    taSignals: Object.freeze(Object.keys(TaSignalsContextSchema.fields).sort()),
+    taSignalsEvidenceSchemaVersion: XENON_TA_SIGNALS_EVIDENCE_SCHEMA_VERSION,
     peers: Object.freeze(Object.keys(PeerContextSchema.fields).sort()),
     peerSelection: PEER_CONTEXT_CONFIG,
   }),

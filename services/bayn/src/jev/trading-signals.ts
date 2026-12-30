@@ -35,7 +35,14 @@ import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-re
 import { tapeContextForCandidate, tapeContextWithOrderFlowForCandidate } from './xenon-tape-context'
 import { usesXenonCompletedOrderFlow } from './protocol-schema'
 import { buildCompleted5sOrderFlowEvidence } from './xenon-order-flow'
-import { marketContextForCandidate, sessionMarketContext, observedEquityMacroContext } from './xenon-market-context'
+import { buildObservedTaSignalEvidenceFromManifest, classifyTaSignalsContext } from './xenon-ta-signals'
+import {
+  extractObservedBenchmarkTechnicalEvidence,
+  marketContextForCandidate,
+  marketContextWithBenchmarkTechnicalForCandidate,
+  observedEquityMacroContext,
+  sessionMarketContext,
+} from './xenon-market-context'
 import {
   computeObservedMarketBarContext,
   observedMarketForCandidate,
@@ -1467,6 +1474,45 @@ const indexedXenonRequest = (
             buckets: observation.hftOfiBuckets?.[symbol],
           })
         : undefined
+    const benchmarkTechnical =
+      orderFlowEnabled && regularSession !== undefined
+        ? extractObservedBenchmarkTechnicalEvidence({
+            bars: indexedBarsBySymbol(snapshot, index).get('SPY')?.bars ?? [],
+            source: snapshot.manifest,
+            eligibleSymbols: index.symbols,
+            excludedSymbols: index.excludedSymbolSet,
+            sessionDate: snapshot.manifest.sessionDate,
+            sessionOpenAt: regularSession.openAt,
+            sessionCloseAt: regularSession.closeAt,
+            rangeEndAt: snapshot.manifest.rangeEndAt,
+            observedAt: snapshot.manifest.observedAt,
+            technical: index.technicalBySymbol.get('SPY')?.value,
+            technicalAvailableAtMs: index.technicalBySymbol.get('SPY')?.availableAtMs,
+          })
+        : undefined
+    const taSignalEvidence =
+      orderFlowEnabled && regularSession !== undefined
+        ? yield* buildObservedTaSignalEvidenceFromManifest({
+            feed: snapshot.manifest.feed,
+            symbol,
+            sessionOpenAt: regularSession.openAt,
+            sessionCloseAt: regularSession.closeAt,
+            windowEndAt: snapshot.manifest.rangeEndAt,
+            observedAt: snapshot.manifest.observedAt,
+            manifestTaSignals: snapshot.manifest.streaming.taSignals,
+          })
+        : undefined
+    const taSignals =
+      orderFlowEnabled && taSignalEvidence !== undefined && latestIexBar !== undefined
+        ? classifyTaSignalsContext({
+            evidence: taSignalEvidence,
+            side: ctx.order.side,
+            referencePrice:
+              quote.bidPrice > 0 && quote.askPrice >= quote.bidPrice
+                ? 0.5 * (quote.bidPrice + quote.askPrice)
+                : latestIexBar.close,
+          })
+        : undefined
     const prior = orderFlowEnabled ? observation.xenonHistory?.at(-1) : undefined
     const prices = prior?.symbols[symbol]
     const priorSessionPrices =
@@ -1480,24 +1526,40 @@ const indexedXenonRequest = (
       latestIexBar === undefined
         ? {}
         : {
-            marketContext: sessionMarketContext(
-              marketContextForCandidate({
-                side: ctx.order.side,
-                symbol,
-                windowEndAt: snapshot.manifest.rangeEndAt,
-                observedAt: snapshot.manifest.observedAt,
-                iexLastBarAtMs: latestIexBar.barAtMs,
-                iexLastOpenMicros: latestIexBar.openMicros,
-                iexLastCloseMicros: latestIexBar.closeMicros,
-                iexLastVolume: latestIexBar.volume,
-                webullContext: material.numericalState.webullContext,
-                macro: material.numericalState.macro,
-              }),
-              priorSessionPrices,
-              built.bars[0],
-              ctx.signalMinute,
-              snapshot.manifest.sessionDate,
-            ),
+            ...(taSignals === undefined ? {} : { taSignals }),
+            marketContext: orderFlowEnabled
+              ? sessionMarketContext(
+                  marketContextWithBenchmarkTechnicalForCandidate({
+                    side: ctx.order.side,
+                    symbol,
+                    windowEndAt: snapshot.manifest.rangeEndAt,
+                    observedAt: snapshot.manifest.observedAt,
+                    iexLastBarAtMs: latestIexBar.barAtMs,
+                    iexLastOpenMicros: latestIexBar.openMicros,
+                    iexLastCloseMicros: latestIexBar.closeMicros,
+                    iexLastVolume: latestIexBar.volume,
+                    webullContext: material.numericalState.webullContext,
+                    macro: material.numericalState.macro,
+                    candidateCloseVsSessionVwap: built.context.featureInputs.observedMarket?.closeVsSessionVwap,
+                    benchmarkTechnical,
+                  }),
+                  priorSessionPrices,
+                  built.bars[0],
+                  ctx.signalMinute,
+                  snapshot.manifest.sessionDate,
+                )
+              : marketContextForCandidate({
+                  side: ctx.order.side,
+                  symbol,
+                  windowEndAt: snapshot.manifest.rangeEndAt,
+                  observedAt: snapshot.manifest.observedAt,
+                  iexLastBarAtMs: latestIexBar.barAtMs,
+                  iexLastOpenMicros: latestIexBar.openMicros,
+                  iexLastCloseMicros: latestIexBar.closeMicros,
+                  iexLastVolume: latestIexBar.volume,
+                  webullContext: material.numericalState.webullContext,
+                  macro: material.numericalState.macro,
+                }),
             tapeContext: orderFlowEnabled
               ? tapeContextWithOrderFlowForCandidate({
                   symbol,
@@ -1535,6 +1597,7 @@ const indexedXenonRequest = (
       chartSource: { ...material.chartSource, bars: built.bars },
       numericalState: {
         ...material.numericalState,
+        ...(benchmarkTechnical === undefined ? {} : { benchmarkTechnical }),
         ...(v60HoldMinutes === undefined
           ? {}
           : {
@@ -1552,6 +1615,7 @@ const indexedXenonRequest = (
           ...candidateState,
           bars1m: built.bars,
           ...(completedOrderFlow === undefined ? {} : { completedOrderFlow }),
+          ...(taSignalEvidence === undefined ? {} : { taSignalEvidence }),
           ...(built.context.featureInputs.observedMarket?.technicalAvailability === 'MISSING'
             ? { technicalIndicators: null, technicalAvailability: 'UNAVAILABLE' }
             : {}),
