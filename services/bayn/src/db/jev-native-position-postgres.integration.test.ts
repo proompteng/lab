@@ -93,6 +93,94 @@ import {
 setDefaultTimeout(30_000)
 
 describeNativeJevPostgres((postgres) => {
+  test('beginProtectionCancel enforces stored strategyDecision.featureFlags equality against exitTarget portfolio', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const { portfolio, managed } = yield* seedManagedPosition({ nativeProtection: 'strategy' })
+        const sql = yield* PgClient.PgClient
+        const observedOnly = {
+          schemaVersion: 'bayn.jev-entry-feature-flags.v3' as const,
+          xenonTripleRisk: false,
+          xenonObservedRanking: true,
+        }
+        const tripleOnly = {
+          schemaVersion: 'bayn.jev-entry-feature-flags.v3' as const,
+          xenonTripleRisk: true,
+          xenonObservedRanking: false,
+        }
+        yield* sql`UPDATE autonomous_cycle_shadow_decisions
+          SET document = jsonb_set(document, '{strategyDecision,featureFlags}', ${JSON.stringify(observedOnly)}::jsonb)
+          WHERE cycle_id = ${nativeInput.cycleId} AND decision_hash = ${portfolio.entryDecisionHash}`
+        const cycle = Option.getOrThrow(yield* (yield* CycleStore).read(nativeInput.cycleId))
+        const management = yield* evaluateJevPositionManagement({
+          cycle,
+          entryDecisionHash: portfolio.entryDecisionHash,
+          authorityGenerationHash: nativeInput.authorityGenerationHash,
+          protocol: fixture.protocol,
+          calendar: managed.snapshot.manifest.calendar,
+          brokerState: portfolio.brokerState,
+          marketData: {
+            check: Effect.void,
+            verifyReference: fixtureStreamingReference,
+            loadSnapshot: (query: Parameters<IntradayMarketDataService['loadSnapshot']>[0]) =>
+              Effect.succeed(
+                streamingFixtureFromRaw(
+                  makeIntradayMomentumTestSnapshot(
+                    fixture.protocol,
+                    { ...query, archiveWatermarks: [] },
+                    { AAPL: 0.08 },
+                  ),
+                  query,
+                ).snapshot,
+              ),
+          },
+        })
+        if (management._tag !== 'Exit') throw new Error('Expected verified exit trigger')
+        if (management.target.evidence.portfolio.purpose !== JevPurpose.Manage)
+          throw new Error('Expected managed exit portfolio')
+        expect(management.target.evidence.portfolio.entryFeatureFlags).toEqual(observedOnly)
+        const intentId = portfolio.entryIntentIds[0]
+        const levels = portfolio.exitPolicy.plans['AAPL']?.levels
+        if (intentId === undefined || levels === undefined) throw new Error('Expected immutable protection')
+        const eventId = '7'.repeat(64)
+        const brokerOrderId = 'protective-child-flags'
+        const observedAt = management.target.observedAt
+        const providerUpdatedAt = Result.getOrThrow(sourceTimestamp(observedAt))
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`INSERT INTO broker_events(event_id,schema_version,content_hash,event_kind,broker,account_id,
+              source_event_id,source_sequence,occurred_at,observed_at)
+              VALUES(${eventId},'bayn.paper-broker-event.v1',${eventId},'ORDER','ALPACA',${replayAccountId},
+                ${`order:${brokerOrderId}:${providerUpdatedAt}`},100,${observedAt},${observedAt})`
+            yield* sql`INSERT INTO orders(event_id,account_id,schema_version,broker_order_id,client_order_id,intent_id,
+              symbol,side,order_type,time_in_force,quantity_atoms,filled_quantity_atoms,limit_price_micros,stop_price_micros,status,
+              broker_updated_at)
+              VALUES(${eventId},${replayAccountId},'bayn.order.v3',${brokerOrderId},'protective-child-flags-client',${intentId},
+                'AAPL','SELL','STOP_LIMIT','DAY',5000000000,0,${levels.stopLimitPriceMicros},${levels.stopPriceMicros},'NEW',
+                ${providerUpdatedAt})`
+          }),
+        )
+        const store = yield* IntentStore
+        const { entryFeatureFlags: _omitted, ...withoutFlags } = management.target.evidence.portfolio
+        const missing = yield* store.beginProtectionCancel(intentId, brokerOrderId, observedAt, {
+          ...management.target,
+          evidence: { ...management.target.evidence, portfolio: withoutFlags },
+        })
+        expect(missing._tag).toBe('NotEligible')
+        const swapped = yield* store.beginProtectionCancel(intentId, brokerOrderId, observedAt, {
+          ...management.target,
+          evidence: {
+            ...management.target.evidence,
+            portfolio: { ...management.target.evidence.portfolio, entryFeatureFlags: tripleOnly },
+          },
+        })
+        expect(swapped._tag).toBe('NotEligible')
+        const matched = yield* store.beginProtectionCancel(intentId, brokerOrderId, observedAt, management.target)
+        expect(matched._tag).toBe('New')
+      }),
+    )
+  })
+
   test('native broker terms persist only when they match the immutable pre-entry strategy plan', async () => {
     await postgres.runtime.runPromise(
       Effect.gen(function* () {
