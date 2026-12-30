@@ -527,6 +527,7 @@ export function buildCompiledCycleDecision<R>(
         allocationCapitalMicros,
         equityMicros: BigInt(facts.reconciliation.brokerState.account.equityMicros),
         protocolSchemaVersion: input.strategy.definition.parameters.schemaVersion,
+        riskPolicySchemaVersion: input.policy.schemaVersion,
         maxDailyLossMicros: input.policy.maxDailyLossMicros,
         maxDrawdownMicros: input.policy.maxDrawdownMicros,
         reconciliation: facts.reconciliation,

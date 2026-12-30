@@ -1209,13 +1209,29 @@ describe('V60 upstream stopped and reentry suppression', () => {
       const initialRecBase = reconciliationResultAt(evaluatedAt, 0, 0, [], [], Authority.Execution)
       const initialRec = {
         ...initialRecBase,
-        riskContext: { ...initialRecBase.riskContext, tradingDate: sessionDate },
+        riskContext: {
+          ...initialRecBase.riskContext,
+          tradingDate: sessionDate,
+          sessionDrawdown: {
+            highWaterEquityMicros: initialRecBase.brokerState.account.equityMicros,
+            maxDrawdownBpsFloor: 0,
+            priorDenial: false,
+          },
+        },
         ...(opts.initialError === undefined ? {} : { sessionClosedRoundTripsError: opts.initialError }),
       }
       const refreshedRecBase = reconciliationResultAt(refreshedAt, 0, 0, [], [], Authority.Execution)
       const refreshedRec = {
         ...refreshedRecBase,
-        riskContext: { ...refreshedRecBase.riskContext, tradingDate: sessionDate },
+        riskContext: {
+          ...refreshedRecBase.riskContext,
+          tradingDate: sessionDate,
+          sessionDrawdown: {
+            highWaterEquityMicros: refreshedRecBase.brokerState.account.equityMicros,
+            maxDrawdownBpsFloor: 0,
+            priorDenial: false,
+          },
+        },
         ...(opts.refreshedError === undefined ? {} : { sessionClosedRoundTripsError: opts.refreshedError }),
         ...(opts.refreshedFills === undefined ? {} : { sessionFills: opts.refreshedFills }),
       }

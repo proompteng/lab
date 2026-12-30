@@ -17,7 +17,11 @@ import {
 } from '../execution/contracts'
 import { legacyFillSchemaVersion, legacyOrderV2SchemaVersion } from '../execution/legacy-wire'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
-import { defaultBaynFeatureFlags, featureFlagValueFromSnapshot } from '../feature-flags/catalog'
+import {
+  defaultBaynFeatureFlags,
+  featureFlagValueFromSnapshot,
+  resolveBaynFeatureFlagsOverride,
+} from '../feature-flags/catalog'
 import { BaynFeatureFlagsService } from '../feature-flags/service'
 import { canonicalHashV1Result } from '../hash'
 import { regularEquitySessions } from '../market-hours'
@@ -406,7 +410,8 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
   test('compileObserveStrategyDecision enforces inclusive pricingAt fill, late fee update, and fails closed when sessionFills missing with filled orders', async () => {
     const fx = makeFixture({ minute: 90, shortAllowed: false })
     const baseline = runBatchAndEvidence(fx)
-    const selectedTarget = Result.getOrThrow(decideJevEntry(baseline.evidence))
+    const normalizedFlags = resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true })
+    const selectedTarget = Result.getOrThrow(decideJevEntry(baseline.evidence, { featureFlags: normalizedFlags }))
     const selectedSymbol = selectedTarget.selectedSymbols[0]!
     const selectedPlan = selectedTarget.exitPolicy.plans[selectedSymbol]!
     const selectedSide: 'LONG' | 'SHORT' = isShortExitPlan(selectedPlan) ? 'SHORT' : 'LONG'
@@ -447,7 +452,15 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
       const initialRec = {
         ...(opts.stopped === 'initial' || opts.stopped === 'retained' ? { sessionStoppedSides } : {}),
         ...initialRecBase,
-        riskContext: { ...initialRecBase.riskContext, tradingDate: sessionDate },
+        riskContext: {
+          ...initialRecBase.riskContext,
+          tradingDate: sessionDate,
+          sessionDrawdown: {
+            highWaterEquityMicros: initialRecBase.brokerState.account.equityMicros,
+            maxDrawdownBpsFloor: 0,
+            priorDenial: false,
+          },
+        },
         ...(opts.initialFills === undefined ? {} : { sessionFills: opts.initialFills }),
       }
       const refreshedRecBase = reconciliationResultAt(
@@ -474,7 +487,15 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
             }
           : {}),
         ...refreshedRecBase,
-        riskContext: { ...refreshedRecBase.riskContext, tradingDate: sessionDate },
+        riskContext: {
+          ...refreshedRecBase.riskContext,
+          tradingDate: sessionDate,
+          sessionDrawdown: {
+            highWaterEquityMicros: refreshedRecBase.brokerState.account.equityMicros,
+            maxDrawdownBpsFloor: 0,
+            priorDenial: false,
+          },
+        },
         ...(opts.refreshedFills === undefined ? {} : { sessionFills: opts.refreshedFills }),
       }
       const input = {

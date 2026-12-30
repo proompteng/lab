@@ -62,18 +62,30 @@ import {
   type ReconciliationStoreError,
 } from './types'
 
+const SessionDrawdownRowSchema = Schema.Struct({
+  highWaterEquityMicros: SignedMicrosSchema,
+  maxDrawdownBpsFloor: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 10_000 })),
+})
+
+const priorSessionHaltQuery = (sql: PgClient.PgClient, accountId: string, observedAt: string) => sql`
+  EXISTS (
+    SELECT 1 FROM mutation_events AS event
+    JOIN intents AS intent ON intent.intent_id = event.intent_id
+    WHERE intent.account_id = ${accountId}
+      AND event.event_type = 'SUBMIT_DENIED'
+      AND event.denial_reason = 'SESSION_DRAWDOWN_HALTED'
+      AND event.occurred_at >= (boundary.trading_date::timestamp AT TIME ZONE 'America/New_York')
+      AND event.occurred_at <= ${observedAt}::timestamptz
+  )
+`
+
 const FinalExecutionRiskContextRow = Schema.Tuple([
   Schema.Struct({
     daily_traded_notional_micros: UnsignedMicrosSchema,
     day_start_equity_micros: Schema.NullOr(SignedMicrosSchema),
     peak_equity_micros: Schema.NullOr(SignedMicrosSchema),
     prior_session_halt: Schema.Boolean,
-    session_drawdown: Schema.NullOr(
-      Schema.Struct({
-        highWaterEquityMicros: SignedMicrosSchema,
-        maxDrawdownBpsFloor: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 10_000 })),
-      }),
-    ),
+    session_drawdown: Schema.NullOr(SessionDrawdownRowSchema),
     committed_xenon_triple_risk: Schema.Boolean,
     committed_entry_reference_price_micros: Schema.NullOr(PositiveMicrosSchema),
     committed_f1_hedge_held_dir_symbols: Schema.NullOr(Schema.Array(NonEmptyString)),
@@ -95,6 +107,8 @@ const ReconciliationRiskContextRow = Schema.Tuple([
     daily_traded_notional_micros: UnsignedMicrosSchema,
     day_start_equity_micros: SignedMicrosSchema,
     peak_equity_micros: SignedMicrosSchema,
+    prior_session_halt: Schema.Boolean,
+    session_drawdown: Schema.NullOr(SessionDrawdownRowSchema),
   }),
 ])
 
@@ -200,17 +214,7 @@ export const readFinalExecutionRiskContext = (
       // The final account read may have breached between persisted valuations.
       // A dedicated receipt keeps that halt distinct from the lifetime dollar limit.
       const priorSessionHalt =
-        committedEntryIntentId === undefined
-          ? sql`false`
-          : sql`EXISTS (
-              SELECT 1 FROM mutation_events AS event
-              JOIN intents AS intent ON intent.intent_id = event.intent_id
-              WHERE intent.account_id = ${accountId}
-                AND event.event_type = 'SUBMIT_DENIED'
-                AND event.denial_reason = 'SESSION_DRAWDOWN_HALTED'
-                AND event.occurred_at >= (boundary.trading_date::timestamp AT TIME ZONE 'America/New_York')
-                AND event.occurred_at <= ${observedAt}::timestamptz
-            )`
+        committedEntryIntentId === undefined ? sql`false` : priorSessionHaltQuery(sql, accountId, observedAt)
       // The bid used to approve a short is distinct from its discounted sell limit.
       // Read the exact approved leg at either scale, never a sibling's quote.
       const committedEntryQuery =
@@ -489,7 +493,11 @@ export const readReconciliationRiskContext = (
           ) AS day_start_equity_micros,
           (
             ${peakEquityQuery(sql, accountId, reconciledAt, replayOpening?.peakEquityMicros)}
-          ) AS peak_equity_micros
+          ) AS peak_equity_micros,
+          ${priorSessionHaltQuery(sql, accountId, reconciledAt)} AS prior_session_halt,
+          (
+            ${sessionDrawdownQuery(sql, accountId, reconciledAt, replayOpening?.firstSession)}
+          ) AS session_drawdown
         FROM boundary
         LEFT JOIN authority_state AS authority ON authority.singleton
       `.pipe(Effect.flatMap(decodeRiskContext))

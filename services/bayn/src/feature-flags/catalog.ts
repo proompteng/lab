@@ -5,12 +5,6 @@ export const BAYN_XENON_OBSERVED_RANKING_FLAG_KEY = 'bayn_xenon_observed_ranking
 
 export const BAYN_FEATURE_FLAG_CATALOG = [
   {
-    field: 'xenonTripleRisk',
-    flagKey: BAYN_XENON_TRIPLE_RISK_FLAG_KEY,
-    defaultValue: false,
-    description: 'Enables 3x PAPER Xenon strategy sizing and risk budget scaling in Bayn.',
-  },
-  {
     field: 'xenonObservedRanking',
     flagKey: BAYN_XENON_OBSERVED_RANKING_FLAG_KEY,
     defaultValue: false,
@@ -20,17 +14,16 @@ export const BAYN_FEATURE_FLAG_CATALOG = [
 
 export type BaynFeatureFlagCatalogEntry = (typeof BAYN_FEATURE_FLAG_CATALOG)[number]
 export type BaynFeatureFlagKey = BaynFeatureFlagCatalogEntry['flagKey']
-export type BaynFeatureFlagField = BaynFeatureFlagCatalogEntry['field']
+export type BaynFeatureFlagField = 'xenonTripleRisk' | 'xenonObservedRanking'
 
-const snapshotFields = Object.fromEntries(
-  BAYN_FEATURE_FLAG_CATALOG.map(({ field }) => [field, Schema.Boolean]),
-) as Record<BaynFeatureFlagField, typeof Schema.Boolean>
-
-export const BaynFeatureFlagsSchema = Schema.Struct(snapshotFields)
+// Pin snapshot and persisted schemas independently of the runtime Flipt catalog.
+// xenonTripleRisk remains on v3 records so historical 1x/3x receipts replay identically.
+export const BaynFeatureFlagsSchema = Schema.Struct({
+  xenonTripleRisk: Schema.Boolean,
+  xenonObservedRanking: Schema.Boolean,
+})
 export type BaynFeatureFlags = typeof BaynFeatureFlagsSchema.Type
 
-// Pin persisted schema independently of the mutable Flipt catalog.
-// Decisions with active V60 PAPER switches persist exact two-field v3 only.
 export const entryFeatureFlagsVersion = 'bayn.jev-entry-feature-flags.v3' as const
 
 const recordedEntryV3Fields = {
@@ -48,23 +41,24 @@ const fieldByFlagKey = new Map<BaynFeatureFlagKey, BaynFeatureFlagField>(
   BAYN_FEATURE_FLAG_CATALOG.map((entry) => [entry.flagKey, entry.field]),
 )
 
-const buildSnapshot = (read: (entry: BaynFeatureFlagCatalogEntry) => boolean): BaynFeatureFlags => {
-  const snapshot: Partial<Record<BaynFeatureFlagField, boolean>> = {}
-  for (const entry of BAYN_FEATURE_FLAG_CATALOG) {
-    snapshot[entry.field] = read(entry)
-  }
-  return Object.freeze(snapshot as BaynFeatureFlags)
-}
-
-export const defaultBaynFeatureFlags: BaynFeatureFlags = buildSnapshot((entry) => entry.defaultValue)
+export const defaultBaynFeatureFlags: BaynFeatureFlags = Object.freeze({
+  xenonTripleRisk: false,
+  xenonObservedRanking: false,
+})
 
 export const resolveBaynFeatureFlagsOverride = (partial?: Partial<BaynFeatureFlags>): BaynFeatureFlags => {
   if (partial === undefined) return defaultBaynFeatureFlags
-  return buildSnapshot((entry) => partial[entry.field] ?? entry.defaultValue)
+  return Object.freeze({
+    xenonTripleRisk: partial.xenonTripleRisk ?? false,
+    xenonObservedRanking: partial.xenonObservedRanking ?? false,
+  })
 }
 
 export const baynFeatureFlagsFromEvaluations = (values: ReadonlyMap<BaynFeatureFlagKey, boolean>): BaynFeatureFlags =>
-  buildSnapshot((entry) => values.get(entry.flagKey) ?? entry.defaultValue)
+  Object.freeze({
+    xenonTripleRisk: false,
+    xenonObservedRanking: values.get(BAYN_XENON_OBSERVED_RANKING_FLAG_KEY) ?? false,
+  })
 
 export const featureFlagValueFromSnapshot = (flags: BaynFeatureFlags, flagKey: BaynFeatureFlagKey): boolean => {
   const field = fieldByFlagKey.get(flagKey)
@@ -72,13 +66,8 @@ export const featureFlagValueFromSnapshot = (flags: BaynFeatureFlags, flagKey: B
   return flags[field] === true
 }
 
-export const hasEnabledBaynFeatureFlag = (flags: BaynFeatureFlags | undefined): flags is BaynFeatureFlags => {
-  if (flags === undefined) return false
-  for (const entry of BAYN_FEATURE_FLAG_CATALOG) {
-    if (flags[entry.field] === true) return true
-  }
-  return false
-}
+export const hasEnabledBaynFeatureFlag = (flags: BaynFeatureFlags | undefined): flags is BaynFeatureFlags =>
+  flags !== undefined && (flags.xenonTripleRisk === true || flags.xenonObservedRanking === true)
 
 export const recordedEntryFeatureFlagsToSnapshot = (recorded: RecordedEntryFeatureFlags): BaynFeatureFlags =>
   resolveBaynFeatureFlagsOverride({

@@ -1,15 +1,17 @@
 import { Result } from 'effect'
 
-import { OrderClass as BrokerOrderClass, type Order } from '../../broker/alpaca/model'
+import { OrderClass as BrokerOrderClass, type Order, type Position } from '../../broker/alpaca/model'
 import {
   alpacaOrderSideToContract,
   alpacaOrderTypeToContract,
+  alpacaProtectionActivity,
   isUnboundedAlpacaOrderType,
 } from '../../broker/alpaca/wire-adapters'
 import { orderPriceBoundaryMicros } from '../../broker/alpaca-mutations/decisions'
+import { MarketKind, instrumentMarket } from '../../instruments'
 import { quantityScale } from '../../quantity'
 import { OrderSide as IntentOrderSide, OrderType, type Intent } from '../contracts'
-import { sumGroupedWorstCase } from '../pending-exposure'
+import { sumGroupedWorstCase, type PendingOrderAmount } from '../pending-exposure'
 import type { ExecutionCapitalLimitFailure, ExecutionCapitalSnapshot } from './types'
 
 const microsPerUnit = 1_000_000_000n
@@ -190,8 +192,174 @@ export const symbolQuantityEnvelopeAfterPendingOrders = (
   })
 }
 
+export const flattenOpenOrders = (
+  openOrders: readonly Order[],
+): Result.Result<
+  readonly Order[],
+  Extract<ExecutionCapitalLimitFailure, { readonly _tag: 'EntryProtectionUnverified' }>
+> => {
+  const flat: Order[] = []
+  const seen = new Set<string>()
+  const push = (
+    order: Order,
+  ): Result.Result<void, Extract<ExecutionCapitalLimitFailure, { readonly _tag: 'EntryProtectionUnverified' }>> => {
+    const { legs, ...leaf } = order
+    if (seen.has(leaf.brokerOrderId)) {
+      return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: leaf.symbol })
+    }
+    seen.add(leaf.brokerOrderId)
+    flat.push(leaf)
+    if (legs !== undefined) {
+      for (const leg of legs) {
+        const nested = push(leg)
+        if (Result.isFailure(nested)) return nested
+      }
+    }
+    return Result.succeed(undefined)
+  }
+  for (const order of openOrders) {
+    const added = push(order)
+    if (Result.isFailure(added)) return Result.fail(added.failure)
+  }
+  return Result.succeed(flat)
+}
+
+export interface WorkingOpeningBracketSets {
+  readonly parentIds: ReadonlySet<string>
+  readonly shortParentIds: ReadonlySet<string>
+  readonly contingentChildIds: ReadonlySet<string>
+}
+
+const parsePositiveMicrosOrAtoms = (value: string | undefined): bigint | null => {
+  if (value === undefined || !/^[1-9][0-9]*$/.test(value)) return null
+  return BigInt(value)
+}
+
+const parseNonNegativeAtoms = (value: string): bigint | null => {
+  if (!/^(?:0|[1-9][0-9]*)$/.test(value)) return null
+  return BigInt(value)
+}
+
+export const verifiedWorkingOpeningBracketSets = (flatOrders: readonly Order[]): WorkingOpeningBracketSets => {
+  const parentIds = new Set<string>()
+  const shortParentIds = new Set<string>()
+  const contingentChildIds = new Set<string>()
+  const byId = new Map<string, Order>()
+  const childrenByParent = new Map<string, Order[]>()
+  for (const order of flatOrders) {
+    if (byId.has(order.brokerOrderId)) return { parentIds, shortParentIds, contingentChildIds }
+    byId.set(order.brokerOrderId, order)
+    if (order.parentBrokerOrderId === undefined) continue
+    const list = childrenByParent.get(order.parentBrokerOrderId) ?? []
+    list.push(order)
+    childrenByParent.set(order.parentBrokerOrderId, list)
+  }
+  for (const [parentId, children] of childrenByParent) {
+    const parent = byId.get(parentId)
+    if (parent === undefined) continue
+    const qty = parsePositiveMicrosOrAtoms(parent.quantityAtoms)
+    const filled = parseNonNegativeAtoms(parent.filledQuantityAtoms)
+    const entryLimit = parsePositiveMicrosOrAtoms(parent.limitPriceMicros)
+    if (
+      parent.parentBrokerOrderId !== undefined ||
+      parent.orderClass !== BrokerOrderClass.Bracket ||
+      alpacaOrderTypeToContract(parent.orderType) !== OrderType.Limit ||
+      alpacaProtectionActivity(parent.status) !== 'WORKING' ||
+      qty === null ||
+      filled === null ||
+      filled >= qty ||
+      entryLimit === null ||
+      children.length !== 2
+    ) {
+      continue
+    }
+    const parentSide = alpacaOrderSideToContract(parent.side)
+    const oppositeSide = parentSide === IntentOrderSide.Buy ? IntentOrderSide.Sell : IntentOrderSide.Buy
+    const stop = children.find((child) => alpacaOrderTypeToContract(child.orderType) === OrderType.StopLimit)
+    const profit = children.find((child) => alpacaOrderTypeToContract(child.orderType) === OrderType.Limit)
+    if (stop === undefined || profit === undefined || stop === profit) continue
+    let childrenValid = true
+    for (const child of [stop, profit]) {
+      const childQty = parsePositiveMicrosOrAtoms(child.quantityAtoms)
+      const childFilled = parseNonNegativeAtoms(child.filledQuantityAtoms)
+      const activity = alpacaProtectionActivity(child.status)
+      if (
+        child.symbol !== parent.symbol ||
+        alpacaOrderSideToContract(child.side) !== oppositeSide ||
+        childQty !== qty ||
+        childFilled !== 0n ||
+        (activity !== 'WORKING' && activity !== 'HELD')
+      ) {
+        childrenValid = false
+        break
+      }
+    }
+    if (!childrenValid) continue
+    const stopTrigger = parsePositiveMicrosOrAtoms(stop.stopPriceMicros)
+    const stopLimit = parsePositiveMicrosOrAtoms(stop.limitPriceMicros)
+    const profitLimit = parsePositiveMicrosOrAtoms(profit.limitPriceMicros)
+    const sign = parentSide === IntentOrderSide.Buy ? 1n : -1n
+    if (
+      stopTrigger === null ||
+      stopLimit === null ||
+      profitLimit === null ||
+      sign * (stopTrigger - stopLimit) < 0n ||
+      sign * (entryLimit - stopTrigger) <= 0n ||
+      sign * (entryLimit - stopLimit) <= 0n ||
+      sign * (profitLimit - entryLimit) <= 0n
+    ) {
+      continue
+    }
+    parentIds.add(parent.brokerOrderId)
+    if (parentSide === IntentOrderSide.Sell && instrumentMarket(parent.symbol) === MarketKind.Equity) {
+      shortParentIds.add(parent.brokerOrderId)
+    }
+    contingentChildIds.add(stop.brokerOrderId)
+    contingentChildIds.add(profit.brokerOrderId)
+  }
+  return { parentIds, shortParentIds, contingentChildIds }
+}
+
+const isCoveredExitOrders = (orders: readonly PendingOrderAmount[], coveringAtoms: bigint): boolean => {
+  if (orders.length === 0 || coveringAtoms <= 0n) return false
+  const quantities: { readonly group: string | undefined; readonly amount: bigint }[] = []
+  for (const { group, remainingAtoms } of orders) {
+    if (remainingAtoms === undefined || remainingAtoms <= 0n) return false
+    quantities.push({ group, amount: remainingAtoms })
+  }
+  return sumGroupedWorstCase(quantities) <= coveringAtoms
+}
+
+export const existingOpeningOrderFundingMicros = (
+  positions: readonly Pick<Position, 'symbol' | 'quantityAtoms'>[],
+  orders: readonly PendingOrderAmount[],
+): bigint => {
+  const bySymbol = new Map<string, { buys: PendingOrderAmount[]; sells: PendingOrderAmount[] }>()
+  for (const order of orders) {
+    const bucket = bySymbol.get(order.symbol) ?? { buys: [], sells: [] }
+    if (order.side === 'BUY') bucket.buys.push(order)
+    else bucket.sells.push(order)
+    bySymbol.set(order.symbol, bucket)
+  }
+  let funding = 0n
+  for (const [symbol, bucket] of bySymbol) {
+    const held = positions.filter((position) => position.symbol === symbol)
+    const heldPosition = held.length === 1 ? held[0] : undefined
+    const heldAtoms = heldPosition === undefined ? 0n : BigInt(heldPosition.quantityAtoms)
+    if (bucket.buys.length > 0 && !isCoveredExitOrders(bucket.buys, -heldAtoms)) {
+      funding += sumGroupedWorstCase(bucket.buys)
+    }
+    if (bucket.sells.length > 0 && !isCoveredExitOrders(bucket.sells, heldAtoms)) {
+      const openingShortNotional = sumGroupedWorstCase(bucket.sells)
+      funding += (openingShortNotional * 3n + 1n) / 2n
+    }
+  }
+  return funding
+}
+
 export const validatePendingSellCoverage = (
   snapshot: ExecutionCapitalSnapshot,
+  options?: { readonly allowOpeningShortBrackets?: boolean },
 ): Result.Result<
   void,
   Extract<
@@ -201,14 +369,21 @@ export const validatePendingSellCoverage = (
     | { readonly _tag: 'PendingSellUncovered' }
   >
 > => {
+  const flattened = flattenOpenOrders(snapshot.openOrders)
+  const ordersToInspect = Result.isSuccess(flattened) ? flattened.success : snapshot.openOrders
+  const openingBrackets = Result.isSuccess(flattened)
+    ? verifiedWorkingOpeningBracketSets(flattened.success)
+    : { parentIds: new Set<string>(), shortParentIds: new Set<string>(), contingentChildIds: new Set<string>() }
   const currentBySymbol = new Map<string, bigint>()
   for (const position of snapshot.positions) {
     currentBySymbol.set(position.symbol, (currentBySymbol.get(position.symbol) ?? 0n) + BigInt(position.quantityAtoms))
   }
   const pendingSellsBySymbol = new Map<string, { readonly group: string | undefined; readonly amount: bigint }[]>()
-  for (const order of snapshot.openOrders.filter(
+  for (const order of ordersToInspect.filter(
     (candidate) => alpacaOrderSideToContract(candidate.side) === IntentOrderSide.Sell,
   )) {
+    if (openingBrackets.contingentChildIds.has(order.brokerOrderId)) continue
+    if (options?.allowOpeningShortBrackets === true && openingBrackets.shortParentIds.has(order.brokerOrderId)) continue
     const remaining = unfilledOrderQuantity(order)
     if (Result.isFailure(remaining)) return Result.fail(remaining.failure)
     if (remaining.success === undefined) {
