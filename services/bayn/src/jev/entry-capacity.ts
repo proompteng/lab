@@ -2,7 +2,8 @@ import { Result } from 'effect'
 
 import { resolveXenonRiskScaleSelection } from './protocol-schema'
 import { cappedMicros, xenonPaperEntryLimits } from './xenon-capital'
-import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
+import { OrderSide, OrderType } from '../execution/contracts'
+import { normalizedProtectionActivity } from '../execution/reconciled-protection-orders'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { heldStopRisk } from './held-stop-risk'
 import { isTerminalJevOrder, JevPurpose, type JevPortfolio } from './portfolio'
@@ -25,8 +26,9 @@ export const entryCapacity = (
     options?.featureFlags?.xenonTripleRisk,
   ).flagEnabled
   const portfolioRiskPolicy = portfolioRiskPolicyForProtocol(observation.protocol, tripleRisk)
-  const state =
-    v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry ? observation.portfolio.brokerState : undefined
+  const portfolio =
+    v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry ? observation.portfolio : undefined
+  const state = portfolio?.brokerState
   const heldPositions = state?.positions.filter((position) => BigInt(position.quantityAtoms) !== 0n) ?? []
   const heldSymbols = new Set(heldPositions.map((position) => position.symbol))
   const openPositions = heldSymbols.size
@@ -44,6 +46,7 @@ export const entryCapacity = (
   if (state !== undefined && equityMicros > 0n) {
     const openOrders = state.orders
     if (isV60) {
+      const activity = portfolio?.protectionActivity
       const risk = heldStopRisk(
         heldPositions,
         openOrders
@@ -51,8 +54,7 @@ export const entryCapacity = (
           .map((order) => ({
             ...order,
             group: order.parentBrokerOrderId ?? order.brokerOrderId,
-            working: order.status === OrderStatus.New || order.status === OrderStatus.PartiallyFilled,
-            held: order.status === OrderStatus.Pending,
+            activity: activity?.[order.brokerOrderId] ?? normalizedProtectionActivity(order.status),
           })),
         { protocol: observation.protocol, feeAt: state.account.observedAt },
       )

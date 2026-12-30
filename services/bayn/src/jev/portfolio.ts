@@ -27,7 +27,13 @@ import {
   defaultXenonIntradayCorePolicy as xenon,
   xenonWaveBaseHoldMinutes,
 } from '../strategy/xenon-intraday-core/policy'
-import { Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import {
+  Sha256Schema,
+  StrictNonEmptyStringSchema,
+  SymbolSchema,
+  UtcInstantSchema,
+  strictParseOptions,
+} from '../schemas'
 import { JevContractError } from './contract'
 import { SessionStoppedSidesSchema } from './session-stop-cooldown'
 import {
@@ -64,6 +70,9 @@ const Base = Schema.Union([
   Schema.Struct({
     purpose: Schema.Literal(JevPurpose.Entry),
     brokerState: ReconciledStateSchema,
+    protectionActivity: Schema.optionalKey(
+      Schema.Record(StrictNonEmptyStringSchema, Schema.Literals(['WORKING', 'HELD', 'INACTIVE'])),
+    ),
     concurrentDisjointPositions: Schema.optionalKey(Schema.Literal(true)),
     sessionStoppedSides: Schema.optionalKey(SessionStoppedSidesSchema),
   }),
@@ -160,6 +169,18 @@ export const JevPortfolioSchema = Base.check(
     )
       issues.push({ path: ['brokerState'], issue: 'requires an exact reconciliation of these broker-state bytes' })
     const held = state.positions.filter((position) => BigInt(position.quantityAtoms) !== 0n)
+    if (context.purpose === JevPurpose.Entry && context.protectionActivity !== undefined) {
+      const activity = context.protectionActivity
+      const ambiguous = state.orders.filter(
+        (order) => order.status === OrderStatus.Pending || order.status === OrderStatus.PartiallyFilled,
+      )
+      if (
+        ambiguous.length === 0 ||
+        ambiguous.length !== Object.keys(activity).length ||
+        ambiguous.some((order) => !Object.hasOwn(activity, order.brokerOrderId))
+      )
+        issues.push({ path: ['protectionActivity'], issue: 'requires the exact set of pending or partial order IDs' })
+    }
     const heldBySymbol = new Map(held.map((position) => [position.symbol, BigInt(position.quantityAtoms)] as const))
     const successor = context.purpose === JevPurpose.Manage ? verifiedStopSuccessor(context) : undefined
     if (context.purpose === JevPurpose.Manage && context.be30Command !== undefined && successor === undefined)

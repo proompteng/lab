@@ -1508,6 +1508,7 @@ describe('v60 triple-risk final broker submit fence', () => {
               stopPriceMicros: delta.protection.stopPriceMicros,
               stopLimitPriceMicros: delta.protection.stopLimitPriceMicros,
               profitLimitPriceMicros: delta.protection.profitLimitPriceMicros,
+              profitStatus: flags.xenonTripleRisk ? OrderStatus.Accepted : OrderStatus.New,
             })
           }
         }

@@ -1,9 +1,14 @@
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
+import { OrderStatus as BrokerOrderStatus } from '../broker/alpaca/model'
 import { OrderSide, OrderStatus, OrderType, type Order } from '../execution/contracts'
+import { heldBracketRisk } from '../execution/mutation-authority/bracket-risk'
+import { reconciledProtectionActivity } from '../execution/reconciled-protection-orders'
 import { quantityScale } from '../quantity'
 import { entryCapacity } from './entry-capacity'
+import { restoreJevObservation } from './observation'
+import { decodeJevPortfolio } from './portfolio'
 import { candidateJevProtocolV59Document } from './protocol'
 import { fundV59Order, selectFundedXenonBasket } from './xenon-basket'
 import {
@@ -26,6 +31,38 @@ const held = (short: boolean): HeldPositionSpec => ({
 })
 
 describe('V60 held and reserved orders', () => {
+  test('keeps accepted profit siblings distinct from inactive orders through cold replay and submission', () => {
+    for (const [stopStatus, profitStatus, working] of [
+      [BrokerOrderStatus.Held, BrokerOrderStatus.Accepted, true],
+      [BrokerOrderStatus.Held, BrokerOrderStatus.PendingNew, false],
+      [BrokerOrderStatus.PendingCancel, BrokerOrderStatus.New, false],
+    ] as const) {
+      const { observation, protectionGroups } = makeScaleFixture({
+        equityMicros,
+        heldPositions: [{ ...held(false), stopStatus, profitStatus }],
+      })
+      const restored = Result.getOrThrow(restoreJevObservation(JSON.parse(JSON.stringify(observation.payload))))
+      const state = restored.observation.portfolio.brokerState
+      const exits = protectionGroups![0]!.parent.value.legs!
+      const brokerRisk = heldBracketRisk(state.positions, exits, state.account.observedAt)
+      const capacity = entryCapacity(restored.observation, { featureFlags: TRIPLE_RISK_FLAGS })
+      if (working) {
+        expect(state.orders.filter(({ status }) => status === OrderStatus.Pending)).toHaveLength(2)
+        expect(Result.getOrThrow(brokerRisk)).toBe(170_242_498n)
+        expect(capacity?.heldOpenRiskMicros).toBe(170_242_498n)
+        const { portfolio, protocol } = restored.observation
+        expect(
+          Result.isFailure(decodeJevPortfolio({ ...portfolio, protectionActivity: { unrelated: 'WORKING' } })),
+        ).toBe(true)
+        const unverified = { ...portfolio, ...reconciledProtectionActivity({ brokerState: state }) }
+        expect(entryCapacity({ protocol, portfolio: unverified })).toBeNull()
+      } else {
+        expect(Result.isFailure(brokerRisk)).toBe(true)
+        expect(capacity).toBeNull()
+      }
+    }
+  })
+
   for (const short of [false, true]) {
     test(`requires exact residual protection and consumes only ${short ? 'short' : 'long'} exits`, () => {
       const { protocol, portfolio } = makeScaleFixture({ equityMicros, heldPositions: [held(short)] })

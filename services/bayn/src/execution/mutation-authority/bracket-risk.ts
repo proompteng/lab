@@ -3,8 +3,7 @@ import type { Order, Position } from '../../broker/alpaca/model'
 import {
   alpacaOrderSideToContract,
   alpacaOrderTypeToContract,
-  isAlpacaActiveRawOrderStatus,
-  isAlpacaHeldOrderStatus,
+  alpacaProtectionActivity,
 } from '../../broker/alpaca/wire-adapters'
 import { heldStopRisk } from '../../jev/held-stop-risk'
 import { candidateJevProtocolV60Document } from '../../jev/protocol'
@@ -89,8 +88,7 @@ export const heldBracketRisk = (
       side: alpacaOrderSideToContract(order.side),
       orderType: alpacaOrderTypeToContract(order.orderType),
       group: ocoOrderGroupKey(order),
-      working: isAlpacaActiveRawOrderStatus(order.status),
-      held: isAlpacaHeldOrderStatus(order.status),
+      activity: alpacaProtectionActivity(order.status),
     })),
     v60FeeAt === undefined ? undefined : { protocol: candidateJevProtocolV60Document, feeAt: v60FeeAt },
   )

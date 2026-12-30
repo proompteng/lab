@@ -7,6 +7,7 @@ import { DecisionReadinessReason, snapshotReadiness } from '../../cycle/runner/r
 import { OperationalError, operationalError } from '../../errors'
 import { Authority } from '../../execution/contracts'
 import { equityShortIsEligible } from '../../execution/equity-short'
+import { reconciledProtectionActivity } from '../../execution/reconciled-protection-orders'
 import {
   bindCycleExecutionSession,
   type ExecutionSessionBinding,
@@ -281,6 +282,9 @@ export const readObserveDecisionFacts = <R>(
       decodeJevPortfolio({
         purpose: JevPurpose.Entry,
         brokerState: reconciliation.brokerState,
+        ...(isV60PaperXenonProtocol(input.strategy.definition.parameters)
+          ? reconciledProtectionActivity(reconciliation)
+          : {}),
         ...(concurrentEntry ? { concurrentDisjointPositions: true as const } : {}),
         ...(stoppedSides.length > 0 ? { sessionStoppedSides: stoppedSides } : {}),
       }),

@@ -25,8 +25,7 @@ type ProtectionOrder = Pick<
 > & {
   readonly orderType: OrderType | undefined
   readonly group: string | undefined
-  readonly working: boolean
-  readonly held: boolean
+  readonly activity: 'WORKING' | 'HELD' | 'INACTIVE'
 }
 
 const remaining = (order: ProtectionOrder) => {
@@ -47,7 +46,7 @@ const consumeProtection = (stop: ProtectionOrder, outstanding: Map<string, Prote
         other.side === stop.side &&
         other.orderType === OrderType.Limit &&
         other.group === parent &&
-        other.working &&
+        other.activity === 'WORKING' &&
         remaining(other) === remaining(stop)
       ) {
         sibling = other
@@ -55,7 +54,7 @@ const consumeProtection = (stop: ProtectionOrder, outstanding: Map<string, Prote
       }
     }
   }
-  if (!stop.working && !(stop.held && sibling !== undefined)) return false
+  if (stop.activity !== 'WORKING' && !(stop.activity === 'HELD' && sibling !== undefined)) return false
   if (sibling !== undefined) outstanding.delete(sibling.brokerOrderId)
   return outstanding.delete(stop.brokerOrderId)
 }

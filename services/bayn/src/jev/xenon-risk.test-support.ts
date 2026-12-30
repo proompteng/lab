@@ -7,6 +7,7 @@ import { makeInitialCycle } from '../cycle/store/decisions'
 import { DecisionConstruction } from '../decision-construction'
 import { Authority, KillState } from '../execution/contracts'
 import { legacyAuthorityStateSchemaVersion } from '../execution/legacy-wire'
+import { reconciledProtectionActivity } from '../execution/reconciled-protection-orders'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { defaultBaynFeatureFlags, resolveBaynFeatureFlagsOverride, type BaynFeatureFlags } from '../feature-flags'
 import { canonicalHashV1Result } from '../hash'
@@ -38,6 +39,7 @@ import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-req
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 import { type V59XenonJevRequest } from './v59-xenon-jev-questions'
 import { originatingXenonDecisionMinute } from './xenon-signals'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 
 export const PAPER_ACCOUNT_EQUITY_MICROS = '93005280000' // $93,005.28
 export const PAPER_ACCOUNT_BP_MICROS = '372021120000' // 4x DTBP ($372,021.12)
@@ -54,6 +56,8 @@ export interface HeldPositionSpec {
   readonly stopPriceMicros: string
   readonly stopLimitPriceMicros: string
   readonly profitLimitPriceMicros: string
+  readonly stopStatus?: BrokerOrderStatus
+  readonly profitStatus?: BrokerOrderStatus
 }
 
 export interface ScaleFixtureOptions {
@@ -134,7 +138,7 @@ export const normalizedXenonHoldings = (held: readonly HeldPositionSpec[], accou
               symbol: p.symbol,
               side: exitSide,
               quantityAtoms: absQty,
-              status: j === 0 ? BrokerOrderStatus.Held : BrokerOrderStatus.New,
+              status: j === 0 ? (p.stopStatus ?? BrokerOrderStatus.Held) : (p.profitStatus ?? BrokerOrderStatus.New),
               limitPriceMicros: j === 0 ? p.stopLimitPriceMicros : p.profitLimitPriceMicros,
               ...(j === 0 ? { stopPriceMicros: p.stopPriceMicros } : {}),
               createdAt: observedAt,
@@ -241,6 +245,9 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
     decodeJevPortfolio({
       purpose: JevPurpose.Entry,
       brokerState,
+      ...(isV60PaperXenonProtocol(document) && protectionGroups !== undefined
+        ? reconciledProtectionActivity({ brokerState, protectionGroups })
+        : {}),
       concurrentDisjointPositions: true,
       ...(options?.sessionStoppedSides === undefined || options.sessionStoppedSides.length === 0
         ? {}
