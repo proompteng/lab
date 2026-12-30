@@ -852,4 +852,33 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
       expect(evalRes.failure.message).toBe('synthetic observed funding failure')
     }
   })
+
+  test('applies pinned underfilled ETF fill ceiling before checking pending core SHORT funding eligibility', () => {
+    const fixture = makeTradableFixture({
+      minute: 181,
+      shortAllowed: true,
+      xenonFilledSymbols: ['QQQ'],
+      held: [
+        {
+          symbol: 'QQQ',
+          quantityAtoms: (-10n * quantityScale).toString(),
+          marketPriceMicros: '99650000',
+          averageEntryPriceMicros: '99650000',
+          stopPriceMicros: '104000000',
+          stopLimitPriceMicros: '104200000',
+          profitLimitPriceMicros: '85000000',
+        },
+      ],
+      priceFor: () => 100,
+      retFor: (s) => -(s === 'AMD' ? 120 : s === 'NVDA' ? 95 : s === 'MSFT' ? 90 : s === 'QQQ' ? 35 : 15),
+      volumeFor: (s) => (s === 'AMD' ? 100 : 50_000),
+    })
+
+    const batch = prepareBatch(fixture, OBSERVED_TRIPLE_RISK_FLAGS)
+    const requested = requestedCandidateSymbols(batch.plan)
+    expect(requested).not.toContain('QQQ')
+    expect(requested).toContain('AMD')
+    expect(requested).toContain('MSFT')
+    expect(requested).not.toContain('NVDA')
+  })
 })

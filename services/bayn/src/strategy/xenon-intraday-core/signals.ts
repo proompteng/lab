@@ -1592,6 +1592,78 @@ export class XenonIntradayCorePlanner {
             const clusterCounts = new Map<XenonCluster, number>()
             const testedCoreEligibility = new Map<string, boolean>()
 
+            // Assemble pinned orders (including pinned ETFs) before evaluating pending core legs
+            // so held-fill scale ceilings match fundV60Basket for every pinned leg in the basket.
+            let pinnedCoreUsed = 0.0
+            let pinnedCoreCount = 0
+            const pinnedCoreClusters = new Map<XenonCluster, number>()
+            for (const leg of selected.rankedCoreCandidates) {
+              if (pinnedCoreCount >= OBSERVED_P2_RANKING_CONFIG.maxCoreLegs) break
+              if (!leg.pinned) continue
+              const count = pinnedCoreClusters.get(leg.cluster) ?? 0
+              if (count >= OBSERVED_P2_RANKING_CONFIG.maxCoreLegsPerCluster) continue
+              const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - pinnedCoreUsed)
+              const o = this.makeEnterOrder(
+                leg.sym,
+                selected.side,
+                nU,
+                leg.px,
+                this.policy.p2MidHoldMinutes,
+                leg.cluster === 'MEGACAP_TECH' ? 'P2_MID_MEGA' : 'P2_MID_SEMI',
+                this.policy.p2StopBps,
+              )
+              if (o === null) continue
+              pinnedOrders.push(o)
+              pinnedCoreUsed += o.notionalUsd
+              pinnedCoreCount += 1
+              pinnedCoreClusters.set(leg.cluster, count + 1)
+            }
+            if (selected.rankedEtfCandidates.some((etf) => etf.pinned)) {
+              let projectedCoreUsed = pinnedCoreUsed
+              let projectedCoreCount = pinnedCoreCount
+              const projectedCoreClusters = new Map(pinnedCoreClusters)
+              for (const leg of selected.rankedCoreCandidates) {
+                if (projectedCoreCount >= OBSERVED_P2_RANKING_CONFIG.maxCoreLegs) break
+                if (leg.pinned) continue
+                const count = projectedCoreClusters.get(leg.cluster) ?? 0
+                if (count >= OBSERVED_P2_RANKING_CONFIG.maxCoreLegsPerCluster) continue
+                const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - projectedCoreUsed)
+                const o = this.makeEnterOrder(
+                  leg.sym,
+                  selected.side,
+                  nU,
+                  leg.px,
+                  this.policy.p2MidHoldMinutes,
+                  leg.cluster === 'MEGACAP_TECH' ? 'P2_MID_MEGA' : 'P2_MID_SEMI',
+                  this.policy.p2StopBps,
+                )
+                if (o === null) continue
+                projectedCoreUsed += o.notionalUsd
+                projectedCoreCount += 1
+                projectedCoreClusters.set(leg.cluster, count + 1)
+              }
+              let pinnedEtfUsed = projectedCoreUsed
+              let pinnedEtfCount = 0
+              for (const etf of selected.rankedEtfCandidates) {
+                if (pinnedEtfCount >= OBSERVED_P2_RANKING_CONFIG.maxEtfLegs) break
+                if (!etf.pinned) continue
+                const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - pinnedEtfUsed)
+                const o = this.makeEnterOrder(
+                  etf.sym,
+                  selected.side,
+                  nU,
+                  etf.px,
+                  this.policy.p2MidHoldMinutes,
+                  'P2_MID_ETF',
+                  this.policy.etfStopBps,
+                )
+                if (o === null) continue
+                pinnedOrders.push(o)
+                pinnedEtfUsed += o.notionalUsd
+                pinnedEtfCount += 1
+              }
+            }
+
             for (const leg of selected.rankedCoreCandidates) {
               if (admittedCoreLegs.length >= OBSERVED_P2_RANKING_CONFIG.maxCoreLegs) break
               const count = clusterCounts.get(leg.cluster) ?? 0
@@ -1614,8 +1686,6 @@ export class XenonIntradayCorePlanner {
                 const ok = eligibleOrder(o, pinnedOrders)
                 testedCoreEligibility.set(leg.sym, ok)
                 if (!ok) continue
-              } else {
-                pinnedOrders.push(o)
               }
               orders.push(o)
               used += o.notionalUsd
