@@ -645,8 +645,21 @@ export const observedRollingContinuationRejection = (input: {
   readonly open: number
   readonly minute: number
   readonly originatingMinute: number
+  readonly totalMinutes?: number
 }): string | undefined => {
-  const { symbol, side, protocol, manifest, bars, latestQuotes, xenonHistory, open, minute, originatingMinute } = input
+  const {
+    symbol,
+    side,
+    protocol,
+    manifest,
+    bars,
+    latestQuotes,
+    xenonHistory,
+    open,
+    minute,
+    originatingMinute,
+    totalMinutes,
+  } = input
   const cutoffAt = manifest.observedAt ?? manifest.rangeEndAt
   const cutoffNanos = parseUtcNanos(cutoffAt)
   const rangeEndNanos = parseUtcNanos(manifest.rangeEndAt)
@@ -714,6 +727,16 @@ export const observedRollingContinuationRejection = (input: {
     quote,
     windowStats,
     atrBps,
+    ...(totalMinutes === undefined
+      ? {}
+      : {
+          remainingHoldMinutes: effectiveXenonHoldMinutes({
+            tag: 'P2_MID_SEMI',
+            effectiveMinute: minute,
+            totalMinutes,
+          }),
+          baseHoldMinutes: policy.p2MidHoldMinutes,
+        }),
   })
 }
 
@@ -1037,6 +1060,12 @@ export const evaluateXenonPlanWithFullBasket = (
               windowStats:
                 bars === undefined ? null : extractObservedWindowStats(bars, signalLookbackStartMinute, minute),
               atrBps: symbolIndex === undefined ? undefined : observedAtr10Bps[symbolIndex],
+              remainingHoldMinutes: effectiveXenonHoldMinutes({
+                tag: order.tag,
+                effectiveMinute: minute,
+                totalMinutes,
+              }),
+              baseHoldMinutes: policy.p2MidHoldMinutes,
             }) === undefined
           )
         })
@@ -1365,7 +1394,7 @@ export const evaluateObservedP2SubmitEconomics = (input: {
   if (Result.isFailure(window)) {
     return { admitted: false, category: 'contract', kind: 'INVALID_WINDOW', message: window.failure.message }
   }
-  const { open, totalMinutes, originatingMinute } = window.success
+  const { open, totalMinutes, minute, originatingMinute } = window.success
   if (
     originatingMinute === null ||
     (!isRollingXenonMinute(originatingMinute, totalMinutes) && originatingMinute !== policy.p2MidEntryMinute)
@@ -1550,6 +1579,12 @@ export const evaluateObservedP2SubmitEconomics = (input: {
     endClose: endBar.close,
     quote: observedQuote,
     atrBps,
+    remainingHoldMinutes: effectiveXenonHoldMinutes({
+      tag: 'P2_MID_SEMI',
+      effectiveMinute: minute,
+      totalMinutes,
+    }),
+    baseHoldMinutes: policy.p2MidHoldMinutes,
   })
   if (!evaluation.admitted) {
     return {

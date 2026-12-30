@@ -6,7 +6,12 @@ import { quantityScale } from '../quantity'
 import { strictParseOptions } from '../schemas'
 import { decideJevEntry, JevEntryTargetSchema } from './decision'
 import { makeJevObservation, ownJevObservation } from './observation'
-import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
+import {
+  candidateJevProtocolV59Document,
+  candidateJevProtocolV60Document,
+  jevBehaviorHash,
+  v60EquityPolicyHash,
+} from './protocol'
 import { rollingEntryRejection } from './rolling-entry-confirmation'
 import { compileJevEntry } from './runtime'
 import { makeV59Response } from './v59-xenon-cutover.test-support'
@@ -23,7 +28,11 @@ import {
   OBSERVED_TRIPLE_RISK_FLAGS,
   TRIPLE_RISK_FLAGS,
 } from './xenon-risk.test-support'
-import { evaluateXenonPlanWithFullBasket, xenonEntryOrdersWithFeatures } from './xenon-signals'
+import {
+  evaluateObservedP2SubmitEconomics,
+  evaluateXenonPlanWithFullBasket,
+  xenonEntryOrdersWithFeatures,
+} from './xenon-signals'
 
 const MINUTE_MS = 60_000
 const LOOKBACK = 30
@@ -586,8 +595,8 @@ describe('V60 observed P2 rolling grace economics', () => {
         )
         expect(plan.fullOriginatingOrders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)).toEqual([
           'MSFT',
-          'AMD',
           'QQQ',
+          'AMD',
         ])
         expect(plan.orders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)).toEqual(['QQQ'])
 
@@ -704,5 +713,207 @@ describe('V60 observed P2 rolling grace economics', () => {
     )
     expect(v59On).toEqual(v59Off)
     expect(candidateJevProtocolV60Document.schemaVersion).toBe('bayn.jev.protocol.v60')
+  })
+
+  test('breaks Jev compositeQualityMicros ties in favor of tighter cost-adjusted ETF and preserves strict Jev ordering', async () => {
+    const minute = 180
+    const origin = 180
+    const originRet = { QQQ: 50, AMD: 58, MSFT: 40 }
+    const spreadBps = { QQQ: 1, AMD: 20, MSFT: 12 }
+    const closeAt = makeGraceBarClose({ sign: 1, origin, minute, originRetBySymbol: originRet })
+    const fixture = makeObservedEntryFixture({
+      minute,
+      closeAtMinute: closeAt,
+      transformQuote: makeSpreadQuote({
+        spreadBpsBySymbol: spreadBps,
+        bidSizeBySymbol: { QQQ: 1_500 },
+        askSizeBySymbol: { QQQ: 1_500 },
+      }),
+      tradePrice: (sym) => closeAt(sym, origin),
+    })
+
+    const plan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(fixture.owned.verified, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(plan.orders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)).toEqual(['QQQ', 'AMD', 'MSFT'])
+
+    // Tied Jev quality across all three admitted candidates selects the cost-adjusted leader (QQQ) first.
+    const tiedBatch = await buildBatchResultForFixture(fixture, OBSERVED_ON_FLAGS, {
+      responseFor: (_sym, req) =>
+        makeV59Response(req, {
+          catalyst: 0.86,
+          excursion: 0.85,
+          exhaustionChase: 0.06,
+          adverseReversal: 0.06,
+          brokenTape: 0.04,
+          scoreProbs: { '0': 0.01, '1': 0.02, '2': 0.1, '3': 0.45, '4': 0.42 },
+        }),
+    })
+    const tiedTarget = Result.getOrThrow(decideJevEntry(tiedBatch.evidence, { featureFlags: OBSERVED_ON_FLAGS }))
+    expect(tiedTarget.selectedSymbols).toEqual(['QQQ'])
+
+    const coldTied = Result.getOrThrow(
+      Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(JSON.parse(JSON.stringify(tiedTarget))),
+    )
+    const compiledTied = Result.getOrThrow(
+      compileJevEntry(coldTied, fixture.snapshot, buildPricingSnapshot(fixture, 'QQQ', closeAt('QQQ', origin), 1), {
+        featureFlags: OBSERVED_ON_FLAGS,
+      }),
+    )
+    expect(compiledTied.decision.selectedSymbols).toEqual(['QQQ'])
+
+    // Strict higher Jev quality on a core leg (AMD) still overrides cost-adjusted tie order.
+    const corePreferredBatch = await buildBatchResultForFixture(fixture, OBSERVED_ON_FLAGS, {
+      responseFor: (sym, req) =>
+        makeV59Response(
+          req,
+          sym === 'AMD'
+            ? {
+                catalyst: 0.96,
+                excursion: 0.95,
+                exhaustionChase: 0.03,
+                adverseReversal: 0.03,
+                brokenTape: 0.02,
+                scoreProbs: { '0': 0.0, '1': 0.01, '2': 0.04, '3': 0.25, '4': 0.7 },
+              }
+            : {
+                catalyst: 0.76,
+                excursion: 0.75,
+                exhaustionChase: 0.12,
+                adverseReversal: 0.1,
+                brokenTape: 0.08,
+                scoreProbs: { '0': 0.02, '1': 0.04, '2': 0.22, '3': 0.56, '4': 0.16 },
+              },
+        ),
+    })
+    const corePreferredTarget = Result.getOrThrow(
+      decideJevEntry(corePreferredBatch.evidence, { featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(corePreferredTarget.selectedSymbols).toEqual(['AMD'])
+  })
+
+  test('enforces horizon-scaled floors at late truncated-hold P2 minute 300 while preserving strong breakouts and policy hashes', async () => {
+    expect(v60EquityPolicyHash).toBe('1b3ab9317849189b35aaf7ff66c5a233f99fc1585a6fd62b34b45f01146dafab')
+    expect(jevBehaviorHash).toBe('76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67')
+
+    const minute = 300
+    const origin = 300
+    // At m=300 on a 390m regular session, remaining hold = 29m (scale = sqrt(29/149) ~= 0.4412, req >= ~22.67bp net).
+    const originRet = { QQQ: 39, AMD: 20, MSFT: 40 }
+    const spreadBps = { QQQ: 2, AMD: 2, MSFT: 2 }
+    const closeAt = makeGraceBarClose({ sign: 1, origin, minute, originRetBySymbol: originRet })
+    const fixture = makeObservedEntryFixture({
+      minute,
+      closeAtMinute: closeAt,
+      transformQuote: makeSpreadQuote({ spreadBpsBySymbol: spreadBps }),
+      tradePrice: (sym) => closeAt(sym, origin),
+    })
+
+    const plan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(fixture.owned.verified, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    const symbols = plan.orders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)
+    expect(symbols).toContain('MSFT')
+    expect(symbols).toContain('QQQ')
+    expect(symbols).not.toContain('AMD')
+
+    // Strong late breakout completes decideJevEntry -> cold replay -> compileJevEntry.
+    const strongBatch = await buildBatchResultForFixture(fixture, OBSERVED_ON_FLAGS, {
+      responseFor: (sym, req) =>
+        makeV59Response(
+          req,
+          sym === 'MSFT'
+            ? {
+                catalyst: 0.96,
+                excursion: 0.95,
+                exhaustionChase: 0.03,
+                adverseReversal: 0.03,
+                brokenTape: 0.02,
+                scoreProbs: { '0': 0.0, '1': 0.01, '2': 0.04, '3': 0.25, '4': 0.7 },
+              }
+            : {
+                catalyst: 0.76,
+                excursion: 0.75,
+                exhaustionChase: 0.12,
+                adverseReversal: 0.1,
+                brokenTape: 0.08,
+                scoreProbs: { '0': 0.02, '1': 0.04, '2': 0.22, '3': 0.56, '4': 0.16 },
+              },
+        ),
+    })
+    const strongTarget = Result.getOrThrow(decideJevEntry(strongBatch.evidence, { featureFlags: OBSERVED_ON_FLAGS }))
+    expect(strongTarget.selectedSymbols).toEqual(['MSFT'])
+
+    const coldStrong = Result.getOrThrow(
+      Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(JSON.parse(JSON.stringify(strongTarget))),
+    )
+    const compiledStrong = Result.getOrThrow(
+      compileJevEntry(coldStrong, fixture.snapshot, buildPricingSnapshot(fixture, 'MSFT', closeAt('MSFT', origin), 2), {
+        featureFlags: OBSERVED_ON_FLAGS,
+      }),
+    )
+    expect(compiledStrong.decision.selectedSymbols).toEqual(['MSFT'])
+
+    // Direct submit-economics check rejects weak AMD at m=300 and admits strong MSFT at m=300.
+    const amdPricing = buildPricingSnapshot(fixture, 'AMD', closeAt('AMD', origin), 2)
+    expect(
+      evaluateObservedP2SubmitEconomics({
+        symbol: 'AMD',
+        side: 'LONG',
+        protocol: fixture.protocol,
+        decisionManifest: fixture.snapshot.manifest,
+        decisionBars: fixture.snapshot.bars,
+        pricingManifest: amdPricing.manifest,
+        pricingQuote: amdPricing.latestQuotes['AMD'],
+        ...(fixture.observation.payload.xenonHistory === undefined
+          ? {}
+          : { xenonHistory: fixture.observation.payload.xenonHistory }),
+      }),
+    ).toMatchObject({ admitted: false, category: 'ineligible', kind: 'NET_RETURN_BELOW_MIN' })
+
+    const msftPricing = buildPricingSnapshot(fixture, 'MSFT', closeAt('MSFT', origin), 2)
+    expect(
+      evaluateObservedP2SubmitEconomics({
+        symbol: 'MSFT',
+        side: 'LONG',
+        protocol: fixture.protocol,
+        decisionManifest: fixture.snapshot.manifest,
+        decisionBars: fixture.snapshot.bars,
+        pricingManifest: msftPricing.manifest,
+        pricingQuote: msftPricing.latestQuotes['MSFT'],
+        ...(fixture.observation.payload.xenonHistory === undefined
+          ? {}
+          : { xenonHistory: fixture.observation.payload.xenonHistory }),
+      }),
+    ).toEqual({ admitted: true })
+
+    // Grace continuation at m=301 rejects faded weak AMD (16bp net < 23.06bp required for 28m hold).
+    const graceCloseAt = makeGraceBarClose({
+      sign: 1,
+      origin: 300,
+      minute: 301,
+      originRetBySymbol: { QQQ: 39, AMD: 35, MSFT: 40 },
+      graceRetBySymbol: { AMD: 20 },
+      plateauFromOffset: 8,
+    })
+    const graceFixture = makeObservedEntryFixture({
+      minute: 301,
+      closeAtMinute: graceCloseAt,
+      transformQuote: makeSpreadQuote({
+        spreadBpsBySymbol: spreadBps,
+        midOverrideBySymbol: { AMD: graceCloseAt('AMD', 301) },
+      }),
+      tradePrice: (sym) => (sym === 'AMD' ? graceCloseAt('AMD', 301) : graceCloseAt(sym, 300)),
+    })
+    const { target: lateGraceTarget } = await makeTargetForOrigin(
+      'LONG',
+      301,
+      { QQQ: 39, AMD: 35, MSFT: 40 },
+      spreadBps,
+      OBSERVED_ON_FLAGS,
+      { targetSymbol: 'AMD', plateauFromOffset: 8 },
+    )
+    expect(lateGraceTarget.selectedSymbols).toEqual(['AMD'])
+    expect(rollingEntryRejection(lateGraceTarget, graceFixture.snapshot)).toContain('net')
   })
 })

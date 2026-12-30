@@ -1,4 +1,4 @@
-import type { XenonIntradayCorePolicy } from './policy'
+import { defaultXenonIntradayCorePolicy, type XenonIntradayCorePolicy } from './policy'
 import type { XenonCluster, XenonOpenPosition, XenonOrderSide, XenonSymbolMeta } from './signals'
 
 export type XenonExposurePreference = <T extends { readonly sym: string }>(
@@ -207,6 +207,38 @@ const compareRankedCandidates = (a: XenonObservedRankedCandidate, b: XenonObserv
   return a.si - b.si
 }
 
+export const observedP2CostAdjustedScore = (candidate: XenonObservedRankedCandidate): number => {
+  if (candidate.pinned) return Number.POSITIVE_INFINITY
+  const grossRet30Bps = candidate.netRet30Bps + 2 * candidate.spreadBps
+  const costSurvival = grossRet30Bps > 0 ? candidate.netRet30Bps / grossRet30Bps : 0
+  return candidate.score * costSurvival
+}
+
+export const compareObservedP2Priority = (a: XenonObservedRankedCandidate, b: XenonObservedRankedCandidate): number => {
+  if (a.pinned) return b.pinned ? a.si - b.si : -1
+  if (b.pinned) return 1
+  const diff = observedP2CostAdjustedScore(b) - observedP2CostAdjustedScore(a)
+  if (diff !== 0) return diff
+  return compareRankedCandidates(a, b)
+}
+
+export const observedP2HorizonScale = (
+  remainingHoldMinutes: number | undefined,
+  baseHoldMinutes: number = defaultXenonIntradayCorePolicy.p2MidHoldMinutes,
+): number => {
+  if (remainingHoldMinutes === undefined) return 1
+  if (
+    !Number.isFinite(remainingHoldMinutes) ||
+    !Number.isFinite(baseHoldMinutes) ||
+    baseHoldMinutes <= 0 ||
+    remainingHoldMinutes <= 0
+  ) {
+    return 0
+  }
+  if (remainingHoldMinutes >= baseHoldMinutes) return 1
+  return Math.sqrt(remainingHoldMinutes / baseHoldMinutes)
+}
+
 const emptySelection = (
   rqBps: number | null,
   rqBenchmarkAtr10Bps: number | null,
@@ -251,8 +283,11 @@ export const observedP2ContinuationRejection = (input: {
   readonly quote: XenonObservedQuote | null | undefined
   readonly windowStats: XenonObservedBarWindowStats | null | undefined
   readonly atrBps: number | undefined
+  readonly remainingHoldMinutes?: number
+  readonly baseHoldMinutes?: number
 }): string | undefined => {
-  const { symbol, side, startClose, endClose, quote, windowStats, atrBps } = input
+  const { symbol, side, startClose, endClose, quote, windowStats, atrBps, remainingHoldMinutes, baseHoldMinutes } =
+    input
   if (startClose === undefined || endClose === undefined) {
     return `Xenon target ${symbol} lacks completed rolling evidence`
   }
@@ -289,12 +324,18 @@ export const observedP2ContinuationRejection = (input: {
   if (atrBps === undefined || !Number.isFinite(atrBps) || atrBps <= OBSERVED_P2_MIN_ATR10_BPS) {
     return `Xenon target ${symbol} lacks valid volatility evidence during grace`
   }
-  const netRetBps = sideSign * retBps - 2 * quote.spreadBps
-  if (!Number.isFinite(netRetBps) || netRetBps < config.minNetSignalBps) {
+  const horizonScale = observedP2HorizonScale(remainingHoldMinutes, baseHoldMinutes)
+  const { horizonScaledNetRet30Bps, horizonScaledVolNormNetSignal } = computeObservedP2NetSignal(
+    sideSign,
+    retBps,
+    quote.spreadBps,
+    atrBps,
+    horizonScale,
+  )
+  if (!Number.isFinite(horizonScaledNetRet30Bps) || horizonScaledNetRet30Bps < config.minNetSignalBps) {
     return `Xenon target ${symbol} no longer confirms the ${config.minNetSignalBps}bp net rolling signal during grace`
   }
-  const volNormNetSignal = netRetBps / Math.max(atrBps, 50)
-  if (!Number.isFinite(volNormNetSignal) || volNormNetSignal < config.minVolNormNetSignal) {
+  if (!Number.isFinite(horizonScaledVolNormNetSignal) || horizonScaledVolNormNetSignal < config.minVolNormNetSignal) {
     return `Xenon target ${symbol} net signal falls below volatility floor during grace`
   }
   if (!isValidObservedWindowStats(windowStats)) {
@@ -365,11 +406,25 @@ export const selectObservedP2Candidates = (input: {
   readonly atr: readonly number[]
   readonly dvol: readonly number[]
   readonly observed: XenonObservedP2Input
+  readonly remainingHoldMinutes?: number
   readonly eligibleCandidate?: (symbol: string, side: XenonOrderSide) => boolean
   readonly pinnedSymbols?: ReadonlySet<string>
   readonly preferIndependent?: XenonExposurePreference
 }): XenonObservedP2Selection => {
-  const { policy, symbols, cm, c150, valM, val150, atr, dvol, observed, eligibleCandidate, pinnedSymbols } = input
+  const {
+    policy,
+    symbols,
+    cm,
+    c150,
+    valM,
+    val150,
+    atr,
+    dvol,
+    observed,
+    remainingHoldMinutes,
+    eligibleCandidate,
+    pinnedSymbols,
+  } = input
   const nSym = symbols.length
   if (
     !Number.isFinite(policy.minOrderNotionalUsd) ||
@@ -475,6 +530,7 @@ export const selectObservedP2Candidates = (input: {
   const pinnedClusters = new Set(corePool.map((leg) => leg.cluster))
   const pinnedEtfCount = etfPool.length
   const logDenom = Math.log1p(config.liqRefMultiple)
+  const horizonScale = observedP2HorizonScale(remainingHoldMinutes, policy.p2MidHoldMinutes)
   for (const {
     si,
     sym,
@@ -488,9 +544,10 @@ export const selectObservedP2Candidates = (input: {
     technicalAllAvailable,
     technicalReadyCount,
   } of opportunities) {
-    const { netRet30Bps, volBps, volNormNetSignal } = computeObservedP2NetSignal(side, retBps, spreadBps, atrBps)
-    if (netRet30Bps < config.minNetSignalBps) continue
-    if (volNormNetSignal < config.minVolNormNetSignal) continue
+    const { netRet30Bps, volBps, volNormNetSignal, horizonScaledNetRet30Bps, horizonScaledVolNormNetSignal } =
+      computeObservedP2NetSignal(side, retBps, spreadBps, atrBps, horizonScale)
+    if (horizonScaledNetRet30Bps < config.minNetSignalBps) continue
+    if (horizonScaledVolNormNetSignal < config.minVolNormNetSignal) continue
 
     const etf = cluster === 'BROAD_INDEX'
     const relativeStrength = etf ? 0 : side * (retBps - universeMedianRetBps)
@@ -550,11 +607,19 @@ export const exceedsObservedSpreadCap = (quote: Pick<XenonObservedQuote, 'bidPri
   quote.askPrice * (20_000 - OBSERVED_P2_RANKING_CONFIG.maxObservedSpreadBps) >
   quote.bidPrice * (20_000 + OBSERVED_P2_RANKING_CONFIG.maxObservedSpreadBps)
 
-const computeObservedP2NetSignal = (sideSign: 1 | -1, retBps: number, spreadBps: number, atrBps: number) => {
+const computeObservedP2NetSignal = (
+  sideSign: 1 | -1,
+  retBps: number,
+  spreadBps: number,
+  atrBps: number,
+  horizonScale = 1,
+) => {
   const netRet30Bps = sideSign * retBps - 2 * spreadBps
   const volBps = Math.max(atrBps, 50)
   const volNormNetSignal = netRet30Bps / volBps
-  return { netRet30Bps, volBps, volNormNetSignal }
+  const horizonScaledNetRet30Bps = netRet30Bps * horizonScale
+  const horizonScaledVolNormNetSignal = volNormNetSignal * horizonScale
+  return { netRet30Bps, volBps, volNormNetSignal, horizonScaledNetRet30Bps, horizonScaledVolNormNetSignal }
 }
 
 export type ObservedP2LegEconomicsRejectionKind =
@@ -591,8 +656,10 @@ export const evaluateObservedP2LegEconomics = (input: {
   readonly endClose: number | undefined
   readonly quote: XenonObservedQuote | null | undefined
   readonly atrBps: number | undefined
+  readonly remainingHoldMinutes?: number
+  readonly baseHoldMinutes?: number
 }): ObservedP2LegEconomicsResult => {
-  const { symbol, side, startClose, endClose, quote, atrBps } = input
+  const { symbol, side, startClose, endClose, quote, atrBps, remainingHoldMinutes, baseHoldMinutes } = input
   if (
     startClose === undefined ||
     endClose === undefined ||
@@ -661,15 +728,17 @@ export const evaluateObservedP2LegEconomics = (input: {
       reason: `Xenon target ${symbol} lacks valid volatility evidence`,
     }
   }
-  const { netRet30Bps, volNormNetSignal } = computeObservedP2NetSignal(sideSign, retBps, quote.spreadBps, atrBps)
-  if (!Number.isFinite(netRet30Bps) || netRet30Bps < config.minNetSignalBps) {
+  const horizonScale = observedP2HorizonScale(remainingHoldMinutes, baseHoldMinutes)
+  const { netRet30Bps, volNormNetSignal, horizonScaledNetRet30Bps, horizonScaledVolNormNetSignal } =
+    computeObservedP2NetSignal(sideSign, retBps, quote.spreadBps, atrBps, horizonScale)
+  if (!Number.isFinite(horizonScaledNetRet30Bps) || horizonScaledNetRet30Bps < config.minNetSignalBps) {
     return {
       admitted: false,
       kind: 'NET_RETURN_BELOW_MIN',
       reason: `Xenon target ${symbol} no longer confirms the ${config.minNetSignalBps}bp net rolling signal`,
     }
   }
-  if (!Number.isFinite(volNormNetSignal) || volNormNetSignal < config.minVolNormNetSignal) {
+  if (!Number.isFinite(horizonScaledVolNormNetSignal) || horizonScaledVolNormNetSignal < config.minVolNormNetSignal) {
     return {
       admitted: false,
       kind: 'VOL_NORM_NET_BELOW_MIN',

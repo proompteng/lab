@@ -9,10 +9,14 @@ import {
   XENON_TRIPLE_RISK_MULTIPLIER,
 } from './policy'
 import {
+  compareObservedP2Priority,
   computeObservedAtr10Bps,
   computeObservedRawAtr10Bps,
+  evaluateObservedP2LegEconomics,
   OBSERVED_P2_RANKING_CONFIG,
   observedP2ContinuationRejection,
+  observedP2CostAdjustedScore,
+  observedP2HorizonScale,
   selectObservedP2Candidates,
   type XenonObservedBarWindowStats,
   type XenonObservedQuote,
@@ -2526,7 +2530,7 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
       expect(selection.side).toBe(-1)
     }
     expect(variants[1]!.orders.map((order) => order.symbol)).toEqual(['AMD', 'MSFT', 'IWM'])
-    expect(variants[2]!.orders.map((order) => order.symbol)).toEqual(['AMD', 'MSFT', 'QQQ'])
+    expect(variants[2]!.orders.map((order) => order.symbol)).toEqual(['QQQ', 'AMD', 'MSFT'])
     expect(variants[3]!.orders.map((order) => order.symbol)).toEqual(['AMD', 'MSFT', 'IWM'])
   })
 })
@@ -2850,5 +2854,299 @@ describe('selectObservedP2Candidates technical completeness tie-breaking', () =>
     expect(mismatched.side).toBeNull()
     expect(mismatched.coreLegs).toEqual([])
     expect(mismatched.etfLegs).toEqual([])
+  })
+})
+
+describe('V60 observed P2 cost-adjusted cross-role priority and horizon-scaled floors', () => {
+  test('emits tighter-spread higher cost-adjusted ETF before wider core leg while preserving notionals and pinned priority', () => {
+    const scenario = baseScenario({
+      defaultRet30Bps: 15,
+      defaultSpreadBps: 2,
+      ret30Bps: {
+        QQQ: 50,
+        IWM: 16,
+        AMD: 58, // 58 - 2*20 = 18bp net, very high cost drag (costSurvival = 18/58 = 0.31)
+        MSFT: 40, // 40 - 2*12 = 16bp net, high cost drag (costSurvival = 16/40 = 0.40)
+      },
+      quotes: {
+        QQQ: makeQuote(100.5, 1, 150_000, 150_000), // 50 - 2*1 = 48bp net (costSurvival = 0.96)
+        AMD: makeQuote(100.58, 20, 60_000, 60_000),
+        MSFT: makeQuote(100.4, 12, 60_000, 60_000),
+      },
+    })
+
+    const obsPlanner = scenario.makePlanner()
+    const obsOrders = obsPlanner
+      .onBar(180, {
+        totalMinutes: 390,
+        positions: [],
+        cm: scenario.cm,
+        vm: scenario.vm,
+        c150: scenario.c150,
+        valM: scenario.valM,
+        val150: scenario.val150,
+        observedRanking: { quotes: scenario.quotes, windowStats: scenario.windowStats },
+      })
+      .filter((o) => o.action === 'ENTER')
+
+    expect(obsOrders.map((o) => o.symbol)).toEqual(['QQQ', 'AMD', 'MSFT'])
+    const selected = obsPlanner.exportObservedP2()!
+    expect(selected.coreLegs.map((l) => l.sym)).toEqual(['AMD', 'MSFT'])
+    expect(selected.etfLegs.map((l) => l.sym)).toEqual(['QQQ'])
+
+    // Verify cost-adjusted scores match the emitted priority order.
+    const etfLeg = selected.etfLegs[0]!
+    const firstCore = selected.coreLegs[0]!
+    const secondCore = selected.coreLegs[1]!
+    expect(observedP2CostAdjustedScore(etfLeg)).toBeGreaterThan(observedP2CostAdjustedScore(firstCore))
+    expect(observedP2CostAdjustedScore(firstCore)).toBeGreaterThan(observedP2CostAdjustedScore(secondCore))
+
+    // Verify notional allocation remains unchanged (core legs sized before ETF budget remainder).
+    const qqqOrder = obsOrders.find((o) => o.symbol === 'QQQ')!
+    const amdOrder = obsOrders.find((o) => o.symbol === 'AMD')!
+    const msftOrder = obsOrders.find((o) => o.symbol === 'MSFT')!
+    const budget = 0.96 * 93_005.28
+    expect(amdOrder.notionalUsd).toBeLessThanOrEqual(36_000)
+    expect(msftOrder.notionalUsd).toBeLessThanOrEqual(36_000)
+    expect(qqqOrder.notionalUsd).toBeLessThanOrEqual(45_000)
+    expect(amdOrder.notionalUsd + msftOrder.notionalUsd + qqqOrder.notionalUsd).toBeLessThanOrEqual(budget + 0.01)
+    expect(qqqOrder.notionalUsd).toBeCloseTo(budget - amdOrder.notionalUsd - msftOrder.notionalUsd, 0)
+
+    // Pinned core leg always stays ahead of higher cost-adjusted ETF.
+    const pinnedOrders = scenario
+      .makePlanner()
+      .onBar(180, {
+        totalMinutes: 390,
+        positions: [],
+        cm: scenario.cm,
+        vm: scenario.vm,
+        c150: scenario.c150,
+        valM: scenario.valM,
+        val150: scenario.val150,
+        pinnedSymbols: new Set(['MSFT']),
+        observedRanking: { quotes: scenario.quotes, windowStats: scenario.windowStats },
+      })
+      .filter((o) => o.action === 'ENTER')
+    expect(pinnedOrders[0]!.symbol).toBe('MSFT')
+    expect(pinnedOrders[1]!.symbol).toBe('QQQ')
+
+    // Direct comparator orders tighter-spread candidate ahead of equal-raw-score wider-spread candidate.
+    const tightCore = {
+      si: 1,
+      sym: 'NVDA',
+      cluster: 'SEMICONDUCTORS' as const,
+      px: 100,
+      pinned: false as const,
+      score: 0.25,
+      netRet30Bps: 20,
+      spreadBps: 1, // costSurvival = 20/22 = 0.909
+      sideTobUsd: 50_000,
+      technicalAllAvailable: true,
+      technicalReadyCount: 14,
+    }
+    const wideCore = {
+      ...tightCore,
+      si: 0,
+      sym: 'AMD',
+      spreadBps: 10, // costSurvival = 20/40 = 0.500
+    }
+    expect(compareObservedP2Priority(tightCore, wideCore)).toBeLessThan(0)
+    expect(compareObservedP2Priority(wideCore, tightCore)).toBeGreaterThan(0)
+  })
+
+  test('scales net-edge and volatility floors by sqrt(remainingHold / 149) for late truncated-hold P2 checkpoints', () => {
+    expect(observedP2HorizonScale(undefined)).toBe(1)
+    expect(observedP2HorizonScale(149)).toBe(1)
+    expect(observedP2HorizonScale(200)).toBe(1)
+    expect(observedP2HorizonScale(0)).toBe(0)
+    expect(observedP2HorizonScale(-5)).toBe(0)
+    expect(observedP2HorizonScale(44)).toBeCloseTo(Math.sqrt(44 / 149), 12)
+    expect(observedP2HorizonScale(29)).toBeCloseTo(Math.sqrt(29 / 149), 12)
+    expect(observedP2HorizonScale(14)).toBeCloseTo(Math.sqrt(14 / 149), 12)
+
+    // At m=300 on a 390m regular session, remainingHold = 329 - 300 = 29m.
+    // Threshold scales by 1 / sqrt(29 / 149) ~= 2.2667 -> requires >= ~22.67bp net.
+    const lateScenario = baseScenario({
+      defaultRet30Bps: 15,
+      defaultSpreadBps: 2,
+      ret30Bps: {
+        QQQ: 39, // 35bp net -> 35 * sqrt(29/149) = 15.44bp >= 10bp (ADMIT)
+        AMD: 20, // 16bp net -> 16 * sqrt(29/149) = 7.06bp < 10bp (REJECT)
+        MSFT: 40, // 36bp net -> 36 * sqrt(29/149) = 15.88bp >= 10bp (ADMIT)
+      },
+    })
+
+    // Full hold (m=180, remainingHold=149m) admits AMD, MSFT, and QQQ.
+    const fullHold = selectObservedP2Candidates({
+      policy,
+      symbols,
+      cm: lateScenario.cm,
+      c150: lateScenario.c150,
+      valM: lateScenario.valM,
+      val150: lateScenario.val150,
+      atr: lateScenario.atr,
+      dvol: lateScenario.dvol,
+      observed: { quotes: lateScenario.quotes, windowStats: lateScenario.windowStats },
+      remainingHoldMinutes: 149,
+    })
+    expect(fullHold.coreLegs.map((l) => l.sym)).toEqual(['MSFT', 'AMD'])
+    expect(fullHold.etfLegs.map((l) => l.sym)).toEqual(['QQQ'])
+
+    // Truncated hold (m=300, remainingHold=29m) rejects weak AMD while admitting strong MSFT & QQQ with unscaled netRet30Bps.
+    const lateHold = selectObservedP2Candidates({
+      policy,
+      symbols,
+      cm: lateScenario.cm,
+      c150: lateScenario.c150,
+      valM: lateScenario.valM,
+      val150: lateScenario.val150,
+      atr: lateScenario.atr,
+      dvol: lateScenario.dvol,
+      observed: { quotes: lateScenario.quotes, windowStats: lateScenario.windowStats },
+      remainingHoldMinutes: 29,
+    })
+    expect(lateHold.coreLegs.map((l) => l.sym)).toEqual(['MSFT'])
+    expect(lateHold.etfLegs.map((l) => l.sym)).toEqual(['QQQ'])
+    expect(lateHold.netSignalBpsBySymbol.get('MSFT')).toBeCloseTo(36, 4)
+    expect(lateHold.netSignalBpsBySymbol.get('QQQ')).toBeCloseTo(35, 4)
+
+    // Planner on m=300 (390m regular session) enforces the same horizon-scaled rejection automatically.
+    const lateOrders = lateScenario
+      .makePlanner()
+      .onBar(300, {
+        totalMinutes: 390,
+        positions: [],
+        cm: lateScenario.cm,
+        vm: lateScenario.vm,
+        c150: lateScenario.c150,
+        valM: lateScenario.valM,
+        val150: lateScenario.val150,
+        rollingEntry: true,
+        observedRanking: { quotes: lateScenario.quotes, windowStats: lateScenario.windowStats },
+      })
+      .filter((o) => o.action === 'ENTER')
+    expect(lateOrders.map((o) => o.symbol)).toEqual(['MSFT', 'QQQ'])
+
+    // Early-close session (210m total, p2Exit = 200): m=180 has remainingHold=20m -> requires >= ~27.3bp net.
+    const earlyClosePlanner = new XenonIntradayCorePlanner(policy, { riskMultiplier: XENON_BASE_RISK_MULTIPLIER })
+    earlyClosePlanner.importHistory({
+      histCloses: Array.from({ length: 10 }, (_, d) => symbols.map(() => 90 + d)),
+      histRanges: Array.from({ length: 10 }, () => [...lateScenario.atr]),
+      histDvols: Array.from({ length: 10 }, () => [...lateScenario.dvol]),
+      lastSymbols: v52CandidateSymbols,
+    })
+    earlyClosePlanner.onSessionStart({
+      date: '2026-11-27',
+      equityUsd: 93_005.28,
+      totalMinutes: 210,
+      flattenBeforeCloseMinutes: 5,
+      symbols,
+      hasPrevDay: true,
+      prevDay: { close: symbols.map(() => 99), rangeBps: [...lateScenario.atr] },
+    })
+    const earlyCloseOrders = earlyClosePlanner
+      .onBar(165, {
+        totalMinutes: 210,
+        positions: [],
+        cm: lateScenario.cm,
+        vm: lateScenario.vm,
+        c150: lateScenario.c150,
+        valM: lateScenario.valM,
+        val150: lateScenario.val150,
+        rollingEntry: true,
+        observedRanking: { quotes: lateScenario.quotes, windowStats: lateScenario.windowStats },
+      })
+      .filter((o) => o.action === 'ENTER')
+    // At m=165 on 210m session, remainingHold = 200 - 165 = 35m -> AMD (16bp net -> 7.75bp scaled) rejected, MSFT/QQQ admitted.
+    expect(earlyCloseOrders.map((o) => o.symbol)).toEqual(['MSFT', 'QQQ'])
+
+    // Continuation & submit economics match identically and remain backward-compatible when remainingHoldMinutes is omitted.
+    const weakQuote = makeQuote(100.2, 2, 60_000, 60_000)
+    const strongQuote = makeQuote(100.39, 2, 60_000, 60_000)
+    const weakStats = makeStats({ retRecentBps: 5, windowVwap: 100.05 })
+    const strongStats = makeStats({ retRecentBps: 10, windowVwap: 100.1 })
+
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100,
+        endClose: 100.2,
+        quote: weakQuote,
+        windowStats: weakStats,
+        atrBps: 200,
+      }),
+    ).toBeUndefined()
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'AMD',
+        side: 'LONG',
+        startClose: 100,
+        endClose: 100.2,
+        quote: weakQuote,
+        windowStats: weakStats,
+        atrBps: 200,
+        remainingHoldMinutes: 29,
+      }),
+    ).toContain('net')
+    expect(
+      observedP2ContinuationRejection({
+        symbol: 'MSFT',
+        side: 'LONG',
+        startClose: 100,
+        endClose: 100.39,
+        quote: strongQuote,
+        windowStats: strongStats,
+        atrBps: 200,
+        remainingHoldMinutes: 29,
+      }),
+    ).toBeUndefined()
+
+    const submitOmitted = evaluateObservedP2LegEconomics({
+      symbol: 'AMD',
+      side: 'LONG',
+      startClose: 100,
+      endClose: 100.2,
+      quote: weakQuote,
+      atrBps: 200,
+    })
+    expect(submitOmitted.admitted).toBe(true)
+
+    const submitWeakLate = evaluateObservedP2LegEconomics({
+      symbol: 'AMD',
+      side: 'LONG',
+      startClose: 100,
+      endClose: 100.2,
+      quote: weakQuote,
+      atrBps: 200,
+      remainingHoldMinutes: 29,
+    })
+    expect(submitWeakLate).toMatchObject({ admitted: false, kind: 'NET_RETURN_BELOW_MIN' })
+
+    const submitStrongLate = evaluateObservedP2LegEconomics({
+      symbol: 'MSFT',
+      side: 'LONG',
+      startClose: 100,
+      endClose: 100.39,
+      quote: strongQuote,
+      atrBps: 200,
+      remainingHoldMinutes: 29,
+    })
+    expect(submitStrongLate.admitted).toBe(true)
+    if (submitStrongLate.admitted) {
+      expect(submitStrongLate.netRet30Bps).toBeCloseTo(35, 3)
+    }
+
+    // Also verify vol-normalized net floor scales at late truncated hold when raw net >= 23bp.
+    const submitHighAtrLate = evaluateObservedP2LegEconomics({
+      symbol: 'AMD',
+      side: 'LONG',
+      startClose: 100,
+      endClose: 100.3, // 30 - 4 = 26bp net -> scaled = 11.47bp >= 10bp, but volNorm = 26/300 * 0.441 = 0.038 < 0.05
+      quote: makeQuote(100.3, 2, 60_000, 60_000),
+      atrBps: 300,
+      remainingHoldMinutes: 29,
+    })
+    expect(submitHighAtrLate).toMatchObject({ admitted: false, kind: 'VOL_NORM_NET_BELOW_MIN' })
   })
 })
