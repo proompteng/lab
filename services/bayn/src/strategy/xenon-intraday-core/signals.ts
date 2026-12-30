@@ -1,5 +1,6 @@
 import { quantizeInstrumentPriceMicros } from '../../broker/alpaca-price'
 import type { PortfolioRiskCluster } from '../../jev/portfolio-risk-allocator'
+import { computeObservedF3OpeningScores, selectObservedF3ValuePair } from './f3-value-pair'
 import {
   OBSERVED_P2_RANKING_CONFIG,
   observedSideLiquidity,
@@ -1189,8 +1190,7 @@ export class XenonIntradayCorePlanner {
         return orders
       }
 
-      if (this.bar0Sc !== null) {
-        const sc = this.bar0Sc
+      if (this.bar0Sc !== null || obsQuotes !== undefined) {
         const nonEtfAtrs: number[] = []
         for (let si = 0; si < nSym; si++) {
           const meta = this.symbols[si]
@@ -1205,22 +1205,24 @@ export class XenonIntradayCorePlanner {
           }
         }
         const atrCap = nonEtfAtrs.length > 0 ? this.policy.f3AtrMultiplier * medianFinite(nonEtfAtrs) : 500.0
-        const sortByScDesc = (a: number, b: number) => {
-          const sa = sc[a] ?? 0
-          const sb = sc[b] ?? 0
-          return sb !== sa ? sb - sa : a - b
-        }
-        let longs: number[] = []
-        let shorts: number[] = []
         if (obsQuotes !== undefined) {
+          const { scores } = computeObservedF3OpeningScores({
+            symbols: this.symbols,
+            prevClose: this.prevDay?.close ?? null,
+            cm,
+            okOpen,
+            atr,
+          })
+          this.bar0Sc = [...scores]
           const pinnedLongs: number[] = []
           const pinnedShorts: number[] = []
           const longElig: number[] = []
           const shortElig: number[] = []
-          const distinctElig = new Set<number>()
+          const longLiqScores = Array.from({ length: nSym }, (): number => 0)
+          const shortLiqScores = Array.from({ length: nSym }, (): number => 0)
           for (let si = 0; si < nSym; si++) {
             const meta = this.symbols[si]
-            const scSi = sc[si]
+            const scSi = scores[si]
             const atrSi = atr[si]
             if (
               meta === undefined ||
@@ -1237,91 +1239,103 @@ export class XenonIntradayCorePlanner {
               input.pinnedSymbols?.has(meta.symbol) === true ? input.pinnedSides?.get(meta.symbol) : undefined
             if (pinnedSide === 'LONG') {
               pinnedLongs.push(si)
-              distinctElig.add(si)
               continue
             }
             if (pinnedSide === 'SHORT') {
               pinnedShorts.push(si)
-              distinctElig.add(si)
               continue
             }
-            if (atrSi > atrCap) continue
+            if (!(atrSi <= atrCap)) continue
+            const px = cm[si]
+            if (px === undefined || !Number.isFinite(px) || px <= 0) continue
             const longLiq = observedSideLiquidity(obsQuotes[si], 1)
             if (
               longLiq !== null &&
               longLiq.halfSpreadBps <= this.policy.maxF3HalfSpreadBps &&
               longLiq.sideTobUsd >= this.policy.minTobUsd &&
-              (input.eligibleCandidate === undefined || input.eligibleCandidate(meta.symbol, 'LONG'))
+              (input.eligibleCandidate === undefined || input.eligibleCandidate(meta.symbol, 'LONG')) &&
+              this.makeEnterOrder(
+                meta.symbol,
+                1,
+                this.sizing.f3EquityCapUsd,
+                px,
+                this.policy.preNoonHoldMinutes,
+                'F3_W1A_L',
+                this.policy.f3StopBps,
+              ) !== null
             ) {
               longElig.push(si)
-              distinctElig.add(si)
+              longLiqScores[si] = longLiq.sideTobUsd / Math.max(longLiq.halfSpreadBps, 0.2)
             }
             const shortLiq = observedSideLiquidity(obsQuotes[si], -1)
             if (
               shortLiq !== null &&
               shortLiq.halfSpreadBps <= this.policy.maxF3HalfSpreadBps &&
               shortLiq.sideTobUsd >= this.policy.minTobUsd &&
-              (input.eligibleCandidate === undefined || input.eligibleCandidate(meta.symbol, 'SHORT'))
+              (input.eligibleCandidate === undefined || input.eligibleCandidate(meta.symbol, 'SHORT')) &&
+              this.makeEnterOrder(
+                meta.symbol,
+                -1,
+                this.sizing.f3EquityCapUsd,
+                px,
+                this.policy.preNoonHoldMinutes,
+                'F3_W1A_S',
+                this.policy.f3StopBps,
+              ) !== null
             ) {
               shortElig.push(si)
-              distinctElig.add(si)
+              shortLiqScores[si] = shortLiq.sideTobUsd / Math.max(shortLiq.halfSpreadBps, 0.2)
             }
           }
-          if (distinctElig.size >= 4) {
-            pinnedLongs.sort(sortByScDesc)
-            pinnedShorts.sort(sortByScDesc)
-            longElig.sort(sortByScDesc)
-            shortElig.sort(sortByScDesc)
-            const pinnedShortSet = new Set(pinnedShorts)
-            const clL = new Map<string, number>()
-            const clS = new Map<string, number>()
-            for (const si of pinnedLongs) {
-              if (longs.length >= 2) break
-              const cl = this.symbols[si]?.cluster ?? 'OTHER'
-              const cnt = clL.get(cl) ?? 0
-              if (cnt < 2) {
-                longs.push(si)
-                clL.set(cl, cnt + 1)
+          const { longs, shorts } = selectObservedF3ValuePair({
+            scores,
+            pinnedLongs,
+            pinnedShorts,
+            longElig,
+            shortElig,
+            longLiqScores,
+            shortLiqScores,
+          })
+          if (longs.length > 0 && longs.length === shorts.length) {
+            const builtLongs: XenonPlannedEnterOrder[] = []
+            const builtShorts: XenonPlannedEnterOrder[] = []
+            const groups: readonly (readonly [1 | -1, readonly number[], XenonOrderTag, XenonPlannedEnterOrder[]])[] = [
+              [1, longs, 'F3_W1A_L', builtLongs],
+              [-1, shorts, 'F3_W1A_S', builtShorts],
+            ]
+            for (const [sd, arr, tag, bucket] of groups) {
+              for (const si of arr) {
+                const sym = this.symbols[si]?.symbol
+                const px = cm[si]
+                if (sym === undefined || px === undefined) continue
+                const o = this.makeEnterOrder(
+                  sym,
+                  sd,
+                  this.sizing.f3EquityCapUsd,
+                  px,
+                  this.policy.preNoonHoldMinutes,
+                  tag,
+                  this.policy.f3StopBps,
+                )
+                if (o !== null) bucket.push(o)
               }
             }
-            for (const si of longElig) {
-              if (longs.length >= 2) break
-              if (pinnedShortSet.has(si)) continue
-              const cl = this.symbols[si]?.cluster ?? 'OTHER'
-              const cnt = clL.get(cl) ?? 0
-              if (cnt < 2) {
-                longs.push(si)
-                clL.set(cl, cnt + 1)
+            if (builtLongs.length === longs.length && builtShorts.length === shorts.length) {
+              for (const si of [...longs, ...shorts]) {
+                const sym = this.symbols[si]?.symbol
+                const scSi = scores[si]
+                if (sym !== undefined && scSi !== undefined) this.w1aScores.set(sym, scSi)
               }
-            }
-            const lset = new Set(longs)
-            const sset = new Set<number>()
-            for (let idx = pinnedShorts.length - 1; idx >= 0; idx--) {
-              const si = pinnedShorts[idx]
-              if (si === undefined || lset.has(si)) continue
-              if (shorts.length >= 2) break
-              const cl = this.symbols[si]?.cluster ?? 'OTHER'
-              const cnt = clS.get(cl) ?? 0
-              if (cnt < 2) {
-                shorts.push(si)
-                sset.add(si)
-                clS.set(cl, cnt + 1)
-              }
-            }
-            for (let idx = shortElig.length - 1; idx >= 0; idx--) {
-              const si = shortElig[idx]
-              if (si === undefined || lset.has(si) || sset.has(si)) continue
-              if (shorts.length >= 2) break
-              const cl = this.symbols[si]?.cluster ?? 'OTHER'
-              const cnt = clS.get(cl) ?? 0
-              if (cnt < 2) {
-                shorts.push(si)
-                sset.add(si)
-                clS.set(cl, cnt + 1)
-              }
+              orders.push(...builtLongs, ...builtShorts)
             }
           }
-        } else {
+        } else if (this.bar0Sc !== null) {
+          const sc = this.bar0Sc
+          const sortByScDesc = (a: number, b: number) => {
+            const sa = sc[a] ?? 0
+            const sb = sc[b] ?? 0
+            return sb !== sa ? sb - sa : a - b
+          }
           const elig: number[] = []
           for (let si = 0; si < nSym; si++) {
             const meta = this.symbols[si]
@@ -1342,6 +1356,8 @@ export class XenonIntradayCorePlanner {
               elig.push(si)
             }
           }
+          const longs: number[] = []
+          const shorts: number[] = []
           if (elig.length >= 4) {
             elig.sort(sortByScDesc)
             const clL = new Map<string, number>()
@@ -1368,29 +1384,29 @@ export class XenonIntradayCorePlanner {
               if (shorts.length === 2) break
             }
           }
-        }
-        if (longs.length === 2 && shorts.length === 2) {
-          const groups: readonly (readonly [1 | -1, readonly number[], XenonOrderTag])[] = [
-            [1, longs, 'F3_W1A_L'],
-            [-1, shorts, 'F3_W1A_S'],
-          ]
-          for (const [sd, arr, tag] of groups) {
-            for (const si of arr) {
-              const sym = this.symbols[si]?.symbol
-              const px = cm[si]
-              const scSi = sc[si]
-              if (sym === undefined || px === undefined || scSi === undefined) continue
-              this.w1aScores.set(sym, scSi)
-              const o = this.makeEnterOrder(
-                sym,
-                sd,
-                this.sizing.f3EquityCapUsd,
-                px,
-                this.policy.preNoonHoldMinutes,
-                tag,
-                this.policy.f3StopBps,
-              )
-              if (o !== null) orders.push(o)
+          if (longs.length === 2 && shorts.length === 2) {
+            const groups: readonly (readonly [1 | -1, readonly number[], XenonOrderTag])[] = [
+              [1, longs, 'F3_W1A_L'],
+              [-1, shorts, 'F3_W1A_S'],
+            ]
+            for (const [sd, arr, tag] of groups) {
+              for (const si of arr) {
+                const sym = this.symbols[si]?.symbol
+                const px = cm[si]
+                const scSi = sc[si]
+                if (sym === undefined || px === undefined || scSi === undefined) continue
+                this.w1aScores.set(sym, scSi)
+                const o = this.makeEnterOrder(
+                  sym,
+                  sd,
+                  this.sizing.f3EquityCapUsd,
+                  px,
+                  this.policy.preNoonHoldMinutes,
+                  tag,
+                  this.policy.f3StopBps,
+                )
+                if (o !== null) orders.push(o)
+              }
             }
           }
         }

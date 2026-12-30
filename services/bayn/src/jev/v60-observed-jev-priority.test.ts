@@ -263,6 +263,7 @@ describe('V60 Jev evidence priority through basket funding', () => {
         minute: 1,
         trending: false,
         flatWithDrift: 'up',
+        f3ObservedSpread: true,
         initialHalfSpreadUsd: 0.02,
         barVolume: 50_000,
         buyingPowerMicros: '300000000',
@@ -275,13 +276,9 @@ describe('V60 Jev evidence priority through basket funding', () => {
         makeV59Response(req, symbol === long || symbol === short ? HIGH_QUALITY : BASE_QUALITY)
 
       const batch = await buildCustomBatch(fixture, featureFlags, answers)
-      expect(batch.calledSymbols).toHaveLength(4)
+      expect(batch.calledSymbols).toHaveLength(2)
       const target = await assertFundedShare(fixture, batch, featureFlags, long, 'LONG')
-      expect(target.entryPlanRejections).toEqual(
-        Object.fromEntries(
-          batch.calledSymbols.filter((s) => s !== long && s !== short).map((s) => [s, 'NO_FUNDED_CANDIDATES']),
-        ),
-      )
+      expect(target.entryPlanRejections).toEqual({})
       const oneLeg = makeScaleFixture({ ...opening, buyingPowerMicros: '160000000' })
       const unfunded = await buildCustomBatch(oneLeg, featureFlags, answers)
       expect(Result.getOrThrow(decideJevEntry(unfunded.evidence, { featureFlags })).selectedSymbols).toEqual([])
@@ -291,26 +288,26 @@ describe('V60 Jev evidence priority through basket funding', () => {
       expect(fresh.calledSymbols).toEqual([])
       const retry = makeScaleFixture({
         ...lastTick,
-        xenonFilledSymbols: [long],
+        xenonFilledSymbols: [short],
         heldPositions: [
           {
-            symbol: long,
-            quantityAtoms: quantityScale.toString(),
-            marketPriceMicros: '100290000',
-            stopPriceMicros: '98700000',
-            stopLimitPriceMicros: '98200000',
-            profitLimitPriceMicros: '104000000',
+            symbol: short,
+            quantityAtoms: (-quantityScale).toString(),
+            marketPriceMicros: '100690000',
+            stopPriceMicros: '103720000',
+            stopLimitPriceMicros: '103930000',
+            profitLimitPriceMicros: '95000000',
           },
         ],
       })
       const completion = await buildCustomBatch(retry, featureFlags, answers)
       expect(completion.calledSymbols).toEqual(
         orders
-          .filter((o) => o.side === 'SHORT')
+          .filter((o) => o.side === 'LONG')
           .map((o) => o.symbol)
           .toSorted(),
       )
-      await assertFundedShare(retry, completion, featureFlags, short, 'SHORT')
+      await assertFundedShare(retry, completion, featureFlags, long, 'LONG')
     })
 
     test(`paired LONG swap selects highest compositeQualityMicros across core and ETF legs (${label})`, async () => {
@@ -609,6 +606,7 @@ describe('V60 Jev evidence priority through basket funding', () => {
       shortAllowed: true,
       trending: false,
       flatWithDrift: 'up',
+      f3ObservedSpread: true,
       barVolume: 50_000,
     }
     const f3Fixture = makeScaleFixture(f3Opts)

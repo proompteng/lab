@@ -64,6 +64,7 @@ export interface ScaleFixtureOptions {
   readonly decliningStart?: number
   readonly graceCloses?: Readonly<Record<string, number>>
   readonly flatWithDrift?: 'up' | 'down'
+  readonly f3ObservedSpread?: boolean
   readonly barVolume?: number
   readonly equityMicros?: string
   readonly cashMicros?: string
@@ -84,6 +85,7 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
   const trending = options?.trending ?? true
   const decliningP2 = options?.decliningP2 ?? false
   const flatWithDrift = options?.flatWithDrift
+  const f3ObservedSpread = options?.f3ObservedSpread === true
   const quotePriceUsd = options?.quotePriceUsd ?? (decliningP2 ? 100.0 : 100.2)
   const { calendar, sessionDate } = streamingFixtureRequest()
   const open = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!.openAt
@@ -261,9 +263,12 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
       const sign = flatWithDrift === 'up' ? 1 : -1
       const symIdx = query.candidateSymbols.indexOf(bar.symbol)
       const spread = (symIdx - 8) * 0.05
+      const applyM1Spread = f3ObservedSpread && minute <= 3 && (barMinute === 1 || barMinute === minute)
       openPx = 100.0
       close = Number((100.0 + sign * Math.max(0, barMinute) * 0.01 + (barMinute === 0 ? spread : 0)).toFixed(4))
-      if (barMinute === minute) close = Number((100.0 + sign * 29 * 0.01).toFixed(4))
+      if (barMinute === minute || applyM1Spread) {
+        close = Number((100.0 + sign * 29 * 0.01 + (applyM1Spread ? spread : 0)).toFixed(4))
+      }
     } else {
       close = Date.parse(bar.eventAt) === openMs + (origin - 30) * 60_000 ? 100 : 100.2
     }
@@ -280,12 +285,14 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
       volume: options?.barVolume ?? 50_000,
     }
   })
+  const flatDriftPx = (symbol: string): number => {
+    const sign = flatWithDrift === 'up' ? 1 : -1
+    const spread = f3ObservedSpread && minute <= 3 ? (query.candidateSymbols.indexOf(symbol) - 8) * 0.05 : 0
+    return Number((100.0 + sign * 29 * 0.01 + spread).toFixed(2))
+  }
   const initialHalfSpreadUsd = options?.initialHalfSpreadUsd ?? 0.02
   const rawQuotes = raw.quotes.map((quote) => {
-    const px =
-      flatWithDrift !== undefined
-        ? Number((100.0 + (flatWithDrift === 'up' ? 1 : -1) * 29 * 0.01).toFixed(2))
-        : quotePriceUsd
+    const px = flatWithDrift !== undefined ? flatDriftPx(quote.symbol) : quotePriceUsd
     return {
       ...quote,
       bidPrice: Number((px - initialHalfSpreadUsd).toFixed(2)),
@@ -295,10 +302,7 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
     }
   })
   const rawTrades = raw.trades.map((trade) => {
-    const px =
-      flatWithDrift !== undefined
-        ? Number((100.0 + (flatWithDrift === 'up' ? 1 : -1) * 29 * 0.01).toFixed(2))
-        : quotePriceUsd
+    const px = flatWithDrift !== undefined ? flatDriftPx(trade.symbol) : quotePriceUsd
     return { ...trade, price: px }
   })
   const { snapshot } = streamingFixtureFromRaw(
@@ -324,11 +328,8 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
       jevPricingQuery(draft, protocol, calendar, pricingAt, symbols, IntradaySnapshotPurpose.EntryPricing),
     )
     const endMs = Date.parse(pricingQuery.rangeEndAt)
-    const px =
-      flatWithDrift !== undefined
-        ? Number((100.0 + (flatWithDrift === 'up' ? 1 : -1) * 29 * 0.01).toFixed(2))
-        : quotePriceUsd
     const quotes = symbols.map((symbol) => {
+      const px = flatWithDrift !== undefined ? flatDriftPx(symbol) : quotePriceUsd
       const quote = snapshot.latestQuotes[symbol]!
       const eventAt = new Date(endMs).toISOString()
       return {
@@ -342,6 +343,7 @@ export const makeScaleFixture = (options?: ScaleFixtureOptions) => {
       }
     })
     const trades = symbols.flatMap((symbol) => {
+      const px = flatWithDrift !== undefined ? flatDriftPx(symbol) : quotePriceUsd
       const trade = snapshot.trades.find((entry) => entry.symbol === symbol)!
       const print = (offset: number, relativeMs: number, price: number) => {
         const eventAt = new Date(endMs + relativeMs).toISOString()

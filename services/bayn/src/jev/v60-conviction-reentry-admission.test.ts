@@ -171,6 +171,8 @@ interface FixtureOptions {
   readonly trending?: boolean
   readonly decliningP2?: boolean
   readonly flatWithDrift?: 'up' | 'down'
+  readonly initialHalfSpreadUsd?: number
+  readonly quoteSizeOverrides?: Readonly<Record<string, number>>
   readonly barVolume?: number
   readonly equityMicros?: string
   readonly buyingPowerMicros?: string
@@ -295,17 +297,19 @@ const makeFixture = (options?: FixtureOptions) => {
       volume: options?.barVolume ?? 50_000,
     }
   })
+  const halfSpreadUsd = options?.initialHalfSpreadUsd ?? 0.02
   const rawQuotes = raw.quotes.map((quote) => {
     const px =
       flatWithDrift !== undefined
         ? Number((100.0 + (flatWithDrift === 'up' ? 1 : -1) * 29 * 0.01).toFixed(2))
         : quotePriceUsd
+    const sz = options?.quoteSizeOverrides?.[quote.symbol] ?? 5_000
     return {
       ...quote,
-      bidPrice: Number((px - 0.02).toFixed(2)),
-      askPrice: Number((px + 0.02).toFixed(2)),
-      bidSize: 5_000,
-      askSize: 5_000,
+      bidPrice: Number((px - halfSpreadUsd).toFixed(2)),
+      askPrice: Number((px + halfSpreadUsd).toFixed(2)),
+      bidSize: sz,
+      askSize: sz,
     }
   })
   const rawTrades = raw.trades.map((trade) => {
@@ -560,7 +564,13 @@ const makeWinFills = (input: {
 
 describe('V60 upstream stopped and reentry suppression', () => {
   test('a retained opening batch cannot supply answers for different requests on the same four symbols', async () => {
-    const fixture = makeFixture({ minute: 1, shortAllowed: true, trending: false })
+    const fixture = makeFixture({
+      minute: 1,
+      shortAllowed: true,
+      trending: true,
+      initialHalfSpreadUsd: 0.01,
+      quoteSizeOverrides: { INTC: 8_000, NVDA: 8_000 },
+    })
     const observed = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true, xenonTripleRisk: true })
     const batch = await runBatch(fixture, (_symbol, req) => Effect.succeed(makeV59Response(req)), {
       featureFlags: observed,

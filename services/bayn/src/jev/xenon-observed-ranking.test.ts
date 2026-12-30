@@ -1783,15 +1783,15 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
       const barOverrides = v52CandidateSymbols.flatMap((symbol) => {
         const px =
           symbol === 'COHR'
-            ? 100.9
+            ? 99.1
             : symbol === 'AAPL'
-              ? 100.7
+              ? 99.3
               : symbol === 'TSLA'
-                ? 99.1
+                ? 100.9
                 : symbol === 'AMD'
-                  ? 99.3
+                  ? 100.7
                   : symbol === 'MSFT'
-                    ? 99.5
+                    ? 100.5
                     : 100
         return [
           { symbol, minute: 0, close: px },
@@ -1810,21 +1810,16 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
         positions: filled.map((symbol) => ({
           symbol,
           quantityAtoms: '100000000000',
-          marketPriceMicros: '100900000',
+          marketPriceMicros: '99100000',
         })),
       })
     }
     const initial = Result.getOrThrow(xenonEntryOrdersWithFeatures(makeF3Obs(1), { featureFlags: OBSERVED_ON_FLAGS }))
-    expect(initial.map((c) => `${c.order.tag}:${c.order.symbol}`)).toEqual([
-      'F3_W1A_L:COHR',
-      'F3_W1A_L:AAPL',
-      'F3_W1A_S:AMD',
-      'F3_W1A_S:MSFT',
-    ])
+    expect(initial.map((c) => `${c.order.tag}:${c.order.symbol}`)).toEqual(['F3_W1A_L:COHR', 'F3_W1A_S:AMD'])
     const continued = Result.getOrThrow(
       xenonEntryOrdersWithFeatures(makeF3Obs(2, ['COHR']), { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
     )
-    expect(continued.map((c) => `${c.order.tag}:${c.order.symbol}`)).toEqual(['F3_W1A_S:AMD', 'F3_W1A_S:MSFT'])
+    expect(continued.map((c) => `${c.order.tag}:${c.order.symbol}`)).toEqual(['F3_W1A_S:AMD'])
     for (const ctx of continued) {
       expect(ctx.observedRanking).toBe(true)
     }

@@ -1155,13 +1155,16 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
 
   test('F3 opening pair uses side-aware observed quotes, admits live COHR, and honors pinnedSides', () => {
     const o0 = symbols.map(() => 100)
+    // Reversal value-pair scores (prevClose=100, median=0, atr=200):
+    // COHR 99.1 (+0.45 LONG), AAPL 99.3 (+0.35), NVDA 99.5 (+0.25),
+    // TSLA 100.9 (-0.45 SHORT), AMD 100.7 (-0.35), MSFT 100.5 (-0.25).
     const c0 = symbols.map((s) => {
-      if (s.symbol === 'COHR') return 100.9
-      if (s.symbol === 'AAPL') return 100.7
-      if (s.symbol === 'NVDA') return 100.5
-      if (s.symbol === 'TSLA') return 99.1
-      if (s.symbol === 'AMD') return 99.3
-      if (s.symbol === 'MSFT') return 99.5
+      if (s.symbol === 'COHR') return 99.1
+      if (s.symbol === 'AAPL') return 99.3
+      if (s.symbol === 'NVDA') return 99.5
+      if (s.symbol === 'TSLA') return 100.9
+      if (s.symbol === 'AMD') return 100.7
+      if (s.symbol === 'MSFT') return 100.5
       return 100
     })
     const cm = c0
@@ -1202,18 +1205,14 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     )
     expect(res.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.symbol}` : o.tag))).toEqual([
       'F3_W1A_L:COHR',
-      'F3_W1A_L:AAPL',
       'F3_W1A_S:AMD',
-      'F3_W1A_S:MSFT',
     ])
 
     // Pinned side retains committed fill even when live quote is missing.
     const pinnedRes = runF3(openingQuotes({ COHR: null, TSLA: null }), new Set(['COHR']), new Map([['COHR', 'LONG']]))
     expect(pinnedRes.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.symbol}` : o.tag))).toEqual([
       'F3_W1A_L:COHR',
-      'F3_W1A_L:AAPL',
       'F3_W1A_S:AMD',
-      'F3_W1A_S:MSFT',
     ])
   })
 
