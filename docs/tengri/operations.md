@@ -526,9 +526,12 @@ It does not exercise a live guest. Confirm that reopening the desktop preserves 
 history. If a workspace was stopped under the old idle policy, check that an authorized visit opens it directly.
 Do not stop a running workspace to test this.
 
-Measure the authenticated product path before reporting latency. Include authentication, Kubernetes and
-storage allocation. Keep fresh starts and recovery separate. A claim of p95 below one second requires at
-least 50 prepared creations and 50 cold-cache restores. Verify six concurrent guests separately.
+For isolated KVM acceptance, check ownership, file continuity, certificate rotation and memory release.
+Save the timings and logs from the guest and host. Remove only the test's private container and volumes.
+
+Measure at least 50 fresh prepared creations and 50 cold-cache resumes through the authenticated desktop
+before claiming p95 below one second. Include authentication, Kubernetes and storage allocation. Report
+creation and recovery times separately. Also verify that six guests can run at once.
 
 Use [the chat acceptance contract](agent-chat.md) for authenticated account, turn/event, approval, editor, and preview
 proof. Infrastructure health, unit tests, or a fast Firecracker API call do not establish usable end-to-end latency.

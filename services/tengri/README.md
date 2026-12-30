@@ -489,10 +489,10 @@ replace live allow/deny, stream revocation, recovery, history and fleet qualific
 
 Normal delivery uses the paired image publisher, Kargo, and Argo. Native AMD64/ARM64 guest artifacts contain the
 checksummed kernel/root disk. The controller image also supplies the host runner, supervisor, TAP script, and pinned
-Firecracker. Keep the paired source revision and immutable image digests together. The publisher withholds both Kargo
-aliases until the configured prepared-slot version matches the guest API version. See the
-[operations runbook](../../docs/tengri/operations.md) for permission review, fresh-workspace acceptance, delivery
-and recovery. Do not run historical node-mutating spikes.
+Firecracker. Keep the paired source revision and immutable image digests together. Keep Kargo aliases on hold until
+live KVM acceptance passes. The publisher also checks the prepared-slot guest API version. See the
+[operations runbook](../../docs/tengri/operations.md) for permission review, deployment and recovery. Do not run
+historical node-mutating spikes.
 
 ## Validation
 
