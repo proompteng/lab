@@ -11,7 +11,8 @@ import java.time.ZoneId
 import kotlin.math.abs
 import kotlin.math.floor
 
-internal const val TECHNICAL_FEATURE_DEFINITION = "dorvud.technical-indicators-1m.v2"
+internal const val TECHNICAL_FEATURE_DEFINITION_V2 = "dorvud.technical-indicators-1m.v2"
+internal const val TECHNICAL_FEATURE_DEFINITION = "dorvud.technical-indicators-1m.v3"
 internal const val TECHNICAL_FEATURE_SCHEMA = "dorvud.technical-feature.v1"
 private val technicalZone = ZoneId.of("America/New_York")
 private val technicalInterval = Duration.ofMinutes(1)
@@ -82,6 +83,28 @@ data class TechnicalFeatureTransition(
   val rejection: String? = null,
 )
 
+internal fun technicalFeatureDefinitionHashV2(): String =
+  featureHash(
+    JsonArray(
+      listOf(
+        TECHNICAL_FEATURE_DEFINITION_V2,
+        FEATURE_SESSION_POLICY,
+        "PT1M;IEX-clock-segments:08:00-09:30,09:30-16:00,16:00-17:00;canonical-session-recompute;no-synthetic-bars",
+        "EMA:12,26;alpha:2/(n+1);seed:first-close;ready:12,26",
+        "MACD:EMA12-EMA26;signal:9;seed:zero;ready:34",
+        "RSI:14;gain-loss-alpha:1/14;seed:zero;ready:15;flat:0",
+        "Bollinger:20;population-standard-deviation;2-sigma",
+        "weighted-close:5m,session;source-VWAP:5m,session;zero-volume:unavailable",
+        "volatility:60-log-returns;population-standard-deviation;not-annualized",
+        "recursive-and-session:complete-from-open;rolling:contiguous-tail",
+        "binary64-times-1000000-round-half-positive-infinity;safe-signed-integer-string",
+        "RSI:percentage-point-micros;volatility:ratio-ppm;prices:micros",
+        "bar-winner:ingestion-nanos,partition,offset;raw-content:binary64-hex-v1",
+        "cross-host-clock-skew-ms:$FEATURE_MAX_CLOCK_SKEW_MS",
+      ).map(::JsonPrimitive),
+    ),
+  )
+
 internal fun technicalFeatureDefinitionHash(): String =
   featureHash(
     JsonArray(
@@ -95,7 +118,7 @@ internal fun technicalFeatureDefinitionHash(): String =
         "Bollinger:20;population-standard-deviation;2-sigma",
         "weighted-close:5m,session;source-VWAP:5m,session;zero-volume:unavailable",
         "volatility:60-log-returns;population-standard-deviation;not-annualized",
-        "recursive-and-session:complete-from-open;rolling:contiguous-tail",
+        "recursive:reset-after-gap;session:complete-from-open;rolling:contiguous-tail",
         "binary64-times-1000000-round-half-positive-infinity;safe-signed-integer-string",
         "RSI:percentage-point-micros;volatility:ratio-ppm;prices:micros",
         "bar-winner:ingestion-nanos,partition,offset;raw-content:binary64-hex-v1",
@@ -118,8 +141,14 @@ private fun technicalValues(
   sessionOpenMs: Long,
 ): TechnicalMarketValues {
   val payloads = bars.map { MicroBarPayload(it.open, it.high, it.low, it.close, it.volume, it.vwap, it.tradeCount ?: 0, it.eventTime) }
-  val state = payloads.fold(IndicatorAccumulator()) { state, bar -> advanceIndicators(state, bar, technicalInterval, 61) }
-  val complete = bars.first().eventTime.toEpochMilli() == sessionOpenMs && state.contiguous
+  var suffixStart = payloads.lastIndex
+  while (suffixStart > 0 && payloads[suffixStart - 1].t.plus(technicalInterval) == payloads[suffixStart].t) {
+    suffixStart -= 1
+  }
+  val contiguousSuffix = payloads.subList(suffixStart, payloads.size)
+  val state = contiguousSuffix.fold(IndicatorAccumulator()) { acc, bar -> advanceIndicators(acc, bar, technicalInterval, 61) }
+  val complete = suffixStart == 0 && payloads.first().t.toEpochMilli() == sessionOpenMs
+  val elapsedMinutes = (bars.last().eventTime.toEpochMilli() + 60_000L - sessionOpenMs) / 60_000L
 
   fun value(
     status: TechnicalReadiness,
@@ -127,24 +156,11 @@ private fun technicalValues(
   ): TechnicalFeatureValue =
     TechnicalFeatureValue(status, if (status == TechnicalReadiness.READY) technicalMicros(requireNotNull(number)) else null)
 
-  fun recursive(
-    count: Int,
-    number: Double?,
-  ): TechnicalFeatureValue =
-    value(
-      when {
-        !complete -> TechnicalReadiness.GAP
-        bars.size < count -> TechnicalReadiness.WARMING
-        else -> TechnicalReadiness.READY
-      },
-      number,
-    )
-
-  fun tailStatus(count: Int): TechnicalReadiness =
+  fun windowedStatus(count: Int): TechnicalReadiness =
     when {
-      bars.size < count -> TechnicalReadiness.WARMING
-      contiguousIndicatorTail(payloads, count, technicalInterval) == null -> TechnicalReadiness.GAP
-      else -> TechnicalReadiness.READY
+      contiguousSuffix.size >= count -> TechnicalReadiness.READY
+      elapsedMinutes < count -> TechnicalReadiness.WARMING
+      else -> TechnicalReadiness.GAP
     }
 
   fun weighted(
@@ -155,24 +171,24 @@ private fun technicalValues(
       if (session) {
         if (complete) TechnicalReadiness.READY else TechnicalReadiness.GAP
       } else {
-        tailStatus(5)
+        windowedStatus(5)
       }
     if (status != TechnicalReadiness.READY) return value(status, null)
-    val selected = if (session) payloads else payloads.takeLast(5)
+    val selected = if (session) payloads else contiguousSuffix.takeLast(5)
     if (selected.sumOf { it.v } == 0.0) return value(TechnicalReadiness.ZERO_VOLUME, null)
     if (sourceVwap && selected.any { it.v > 0 && it.vwap == null }) return value(TechnicalReadiness.SOURCE_MISSING, null)
     return value(TechnicalReadiness.READY, indicatorWeightedPrice(selected, sourceVwap))
   }
   val macd = state.ema12 - state.ema26
   val bands = indicatorBollinger(state, technicalInterval)
-  val bandsStatus = tailStatus(20)
+  val bandsStatus = windowedStatus(20)
   return TechnicalMarketValues(
-    recursive(12, state.ema12),
-    recursive(26, state.ema26),
-    recursive(34, macd),
-    recursive(34, state.macdSignal),
-    recursive(34, macd - state.macdSignal),
-    recursive(15, indicatorRsi(state)),
+    value(windowedStatus(12), state.ema12),
+    value(windowedStatus(26), state.ema26),
+    value(windowedStatus(34), macd),
+    value(windowedStatus(34), state.macdSignal),
+    value(windowedStatus(34), macd - state.macdSignal),
+    value(windowedStatus(15), indicatorRsi(state)),
     value(bandsStatus, bands?.mid),
     value(bandsStatus, bands?.upper),
     value(bandsStatus, bands?.lower),
@@ -180,7 +196,7 @@ private fun technicalValues(
     weighted(true, false),
     weighted(false, true),
     weighted(true, true),
-    value(tailStatus(61), indicatorVolatility(state, 60, technicalInterval)),
+    value(windowedStatus(61), indicatorVolatility(state, 60, technicalInterval)),
   )
 }
 

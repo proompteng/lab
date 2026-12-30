@@ -154,6 +154,7 @@ export class ObserveDecisionAwaitingSignal extends Data.TaggedError('ObserveDeci
   readonly observedAt: string
   readonly submissionCutoffAt: string
   readonly entryAbstention?: ProtectedEntryTarget
+  readonly awaitingDurableInferenceResult?: true
 }> {}
 
 export class ExecutionCloseAwaitingMarketData extends Data.TaggedError('ExecutionCloseAwaitingMarketData')<{
@@ -401,6 +402,9 @@ export const decisionBuildError = (cause: ObserveDecisionFailure): CycleDecision
         message: cause.message,
         readiness: cause.readiness,
         ...(cause.entryAbstention === undefined ? {} : { entryAbstention: cause.entryAbstention }),
+        ...(cause.awaitingDurableInferenceResult === undefined
+          ? {}
+          : { awaitingDurableInferenceResult: cause.awaitingDurableInferenceResult }),
         cause,
       })
     case 'ObserveDecisionCompositionFailure':

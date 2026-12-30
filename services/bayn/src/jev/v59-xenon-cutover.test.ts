@@ -636,6 +636,8 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     const buckets = stored.executionMarketDataRows.trailing5sTradeBuckets
     expect(buckets).toEqual({
       [symbol]: {
+        bucketStartAt: new Date(Date.parse(query.rangeEndAt) - 5_000).toISOString(),
+        bucketEndAt: new Date(Date.parse(query.rangeEndAt)).toISOString(),
         highPriceMicros: '100200000',
         lowPriceMicros: '100100000',
         closePriceMicros: '100200000',
@@ -647,15 +649,35 @@ describe('bayn.jev.protocol.v59 consolidated Xenon + Jev System One cutover', ()
     expect(Result.isSuccess(decodeExecutionDecisionDocument(JSON.parse(JSON.stringify(missing))))).toBe(true)
 
     const rows = stored.executionMarketDataRows
+    const bucketEndMs = Date.parse(buckets[symbol].bucketEndAt)
     for (const invalid of [
       {},
       { ...buckets, EXTRA: null },
       { [symbol]: { ...buckets[symbol], closePriceMicros: '100300000' } },
       { [symbol]: { ...buckets[symbol], lowPriceMicros: '98000000' } },
+      { [symbol]: { ...buckets[symbol], bucketStartAt: new Date(bucketEndMs - 4_000).toISOString() } },
+      {
+        [symbol]: {
+          ...buckets[symbol],
+          bucketStartAt: new Date(bucketEndMs + 5_000).toISOString(),
+          bucketEndAt: new Date(bucketEndMs + 10_000).toISOString(),
+        },
+      },
+      {
+        [symbol]: {
+          ...buckets[symbol],
+          bucketStartAt: new Date(bucketEndMs - 40_000).toISOString(),
+          bucketEndAt: new Date(bucketEndMs - 35_000).toISOString(),
+        },
+      },
     ]) {
       rows.trailing5sTradeBuckets = invalid
       expect(streamingPricingEvidenceIssues(stored)).toHaveLength(1)
     }
+    // Legacy signed historical receipt omitting bucketStartAt/bucketEndAt remains valid.
+    const { bucketStartAt: _s, bucketEndAt: _e, ...untimedBucket } = buckets[symbol]
+    rows.trailing5sTradeBuckets = { [symbol]: untimedBucket }
+    expect(streamingPricingEvidenceIssues(stored)).toEqual([])
     delete rows.trailing5sTradeBuckets
     expect(Result.isFailure(decodeExecutionDecisionDocument(stored))).toBe(true)
     rows.trailing5sTradeBuckets = buckets

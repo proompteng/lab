@@ -1,7 +1,18 @@
 import { Result, Schema } from 'effect'
 
-import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import {
+  BaynFeatureFlagsSchema,
+  formatRecordedEntryFeatureFlags,
+  hasEnabledBaynFeatureFlag,
+  RecordedEntryFeatureFlagsSchema,
+  recordedEntryFeatureFlagsToSnapshot,
+  type BaynFeatureFlags,
+  type RecordedEntryFeatureFlags,
+} from '../feature-flags/catalog'
+import { isContinuousMarket, regularEquitySessions } from '../market-hours'
+import { strictParseOptions } from '../schemas'
+import {
+  decodeJevBatchPlan,
   decodeJevBatchResult,
   JevBatchPlanSchema,
   JevBatchPlanVersion,
@@ -20,20 +31,82 @@ import {
   retainedJevV38BatchInferencesAt,
   RetainedJevBatchPlanSchema,
 } from './retained-jev-trading-signals'
-import { reproduceJevTradingSignalBatchEvidence } from './trading-signals'
+import { recordedJevBatchPlanSignalOptions, reproduceJevTradingSignalBatchEvidence } from './trading-signals'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 
 // Development studies read committed evidence; these unions never enter execution admission.
 export const JevStudyObservationSchema = Schema.Union([JevObservationSchema, RetainedJevObservationSchema])
 export const JevStudyBatchPlanSchema = Schema.Union([JevBatchPlanSchema, RetainedJevBatchPlanSchema])
 
-export const reproduceJevStudyBatchEvidence = (inputObservation: unknown, inputPlan: unknown) =>
+export interface JevStudyBatchEvidenceOptions {
+  readonly featureFlags?: RecordedEntryFeatureFlags | BaynFeatureFlags
+}
+
+const StudyEvidenceOptionsSchema = Schema.Struct({
+  featureFlags: Schema.optionalKey(Schema.Union([RecordedEntryFeatureFlagsSchema, BaynFeatureFlagsSchema])),
+})
+
+const sameBaynFeatureFlags = (left: BaynFeatureFlags, right: BaynFeatureFlags): boolean =>
+  Boolean(left.xenonTripleRisk) === Boolean(right.xenonTripleRisk) &&
+  Boolean(left.xenonObservedRanking) === Boolean(right.xenonObservedRanking)
+
+const toSnapshotFlags = (flags: RecordedEntryFeatureFlags | BaynFeatureFlags): BaynFeatureFlags =>
+  'schemaVersion' in flags ? recordedEntryFeatureFlagsToSnapshot(flags) : flags
+
+export const reproduceJevStudyBatchEvidence = (
+  inputObservation: unknown,
+  inputPlan: unknown,
+  options?: JevStudyBatchEvidenceOptions,
+) =>
   Result.gen(function* () {
+    const validatedOptions =
+      options === undefined
+        ? undefined
+        : yield* Schema.decodeUnknownResult(
+            StudyEvidenceOptionsSchema,
+            strictParseOptions,
+          )(options).pipe(
+            Result.mapError((cause) => new JevContractError({ message: 'Invalid study evidence options', cause })),
+          )
+    const explicitFlags =
+      validatedOptions?.featureFlags === undefined ? undefined : toSnapshotFlags(validatedOptions.featureFlags)
     if (Schema.is(RetainedJevObservationSchema)(inputObservation)) {
+      if (hasEnabledBaynFeatureFlag(explicitFlags))
+        return yield* Result.fail(
+          new JevContractError({ message: 'Entry feature flags apply only to V60 paper entry batches' }),
+        )
       const { observation, plan } = yield* reproduceRetainedJevTradingSignalBatchEvidence(inputObservation, inputPlan)
       return { _tag: 'RETAINED_V38' as const, observation, plan }
     }
-    const current = yield* reproduceJevTradingSignalBatchEvidence(inputObservation, inputPlan)
-    return { _tag: 'CURRENT' as const, ...current }
+    const plan = yield* decodeJevBatchPlan(inputPlan).pipe(
+      Result.mapError((cause) => new JevContractError({ message: 'Stored Jev batch plan is invalid', cause })),
+    )
+    const planFlags =
+      plan.featureFlags === undefined ? undefined : recordedEntryFeatureFlagsToSnapshot(plan.featureFlags)
+    if (planFlags !== undefined && explicitFlags !== undefined && !sameBaynFeatureFlags(explicitFlags, planFlags))
+      return yield* Result.fail(new JevContractError({ message: 'Feature flags differ from the admitted batch' }))
+    const effectiveFlags = explicitFlags ?? planFlags
+    const signalOptions = recordedJevBatchPlanSignalOptions(plan, effectiveFlags)
+    const current = yield* reproduceJevTradingSignalBatchEvidence(inputObservation, plan, signalOptions)
+    if (
+      hasEnabledBaynFeatureFlag(effectiveFlags) &&
+      !(
+        isV60PaperXenonProtocol(current.observation.protocol) &&
+        current.observation.portfolio.purpose === JevPurpose.Entry
+      )
+    )
+      return yield* Result.fail(
+        new JevContractError({ message: 'Entry feature flags apply only to V60 paper entry batches' }),
+      )
+    const recordedFeatureFlags = hasEnabledBaynFeatureFlag(effectiveFlags)
+      ? formatRecordedEntryFeatureFlags(effectiveFlags)
+      : undefined
+    return {
+      _tag: 'CURRENT' as const,
+      ...current,
+      ...(recordedFeatureFlags === undefined ? {} : { recordedFeatureFlags }),
+      ...(signalOptions === undefined ? {} : { signalOptions }),
+    }
   })
 
 type StudyEvidence = Result.Result.Success<ReturnType<typeof reproduceJevStudyBatchEvidence>>

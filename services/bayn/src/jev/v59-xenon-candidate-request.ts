@@ -28,11 +28,13 @@ import {
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { PeerContextSchema } from './xenon-peer-context'
 import { TaSignalsContextSchema } from './xenon-ta-signals'
+import { WebullTapeContextSchema } from './xenon-webull-tape'
 import {
   v59XenonJevPolicyHash,
   v60OrderFlowXenonJevPolicyHash,
   v60XenonJevPolicyHash,
   V59_XENON_ORDER_TAGS,
+  type XenonChartScaleLayout,
   type XenonFeatureInputs,
 } from './v59-xenon-jev-questions'
 import {
@@ -65,6 +67,7 @@ export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
     tapeContext: Schema.optionalKey(XenonTapeContextAnySchema),
     peerContext: Schema.optionalKey(PeerContextSchema),
     taSignals: Schema.optionalKey(TaSignalsContextSchema),
+    webullTape: Schema.optionalKey(WebullTapeContextSchema),
     symbol: Schema.NonEmptyString,
     tag: Schema.Literals(V59_XENON_ORDER_TAGS),
     side: Schema.Literals(['LONG', 'SHORT']),
@@ -96,11 +99,14 @@ export interface BuiltV59XenonCandidateRequest {
 
 // Pure read-time memoization cache keyed ONLY by already-frozen EntryInferenceMaterial objects.
 const frozenBuiltV59Requests = new WeakMap<object, BuiltV59XenonCandidateRequest>()
+const frozenBuiltRetainedV60Requests = new WeakMap<object, BuiltV59XenonCandidateRequest>()
+const frozenBuiltRetainedV60FocusedLegacyLegendRequests = new WeakMap<object, BuiltV59XenonCandidateRequest>()
 
 type XenonEvidenceInput = Pick<EntryInferenceMaterial, 'protocol' | 'chartSource' | 'numericalState' | 'funding'>
 
 const extractXenonChartParameters = (
   input: XenonEvidenceInput,
+  v60Geometry: 'v60_focused' | 'v60' = 'v60_focused',
 ): Result.Result<
   {
     readonly context: XenonV59CandidateNumericalContext
@@ -152,6 +158,9 @@ const extractXenonChartParameters = (
     if (context.featureInputs.taSignals !== undefined && questionSet !== 'v60_order_flow') {
       return yield* Result.fail(new JevContractError({ message: `Xenon ${questionSet} rejects taSignals context` }))
     }
+    if (context.featureInputs.webullTape !== undefined && questionSet !== 'v60_order_flow') {
+      return yield* Result.fail(new JevContractError({ message: `Xenon ${questionSet} rejects webullTape context` }))
+    }
     if (
       context.priorSessionPrices !== undefined &&
       (questionSet !== 'v60_order_flow' ||
@@ -175,7 +184,8 @@ const extractXenonChartParameters = (
       context.featureInputs.marketContext !== undefined ||
       context.featureInputs.tapeContext !== undefined ||
       context.featureInputs.peerContext !== undefined ||
-      context.featureInputs.taSignals !== undefined
+      context.featureInputs.taSignals !== undefined ||
+      context.featureInputs.webullTape !== undefined
     ) {
       if (context.featureInputs.observedMarket === undefined)
         return yield* Result.fail(
@@ -306,7 +316,7 @@ const extractXenonChartParameters = (
           lookbackStartIndex: prior.length + firstInLookback,
           lookbackEndIndex: prior.length + lastInLookback,
           favorableExcursionPrice,
-          geometry: 'v60',
+          geometry: v60Geometry,
           windowMinutes,
           lookbackStartMinuteBeforeWindowEnd: currentSpan - context.lookbackStartMinute,
           lookbackEndMinuteBeforeWindowEnd: currentSpan - context.lookbackEndMinute,
@@ -386,23 +396,35 @@ export const prewarmV59XenonChartBatch = (inputs: readonly unknown[]) => {
  * Deterministically renders the `XENON_CANDIDATE` 4-bit indexed PNG chart and builds the
  * jaggedness-linted 12-question `jev-1.16.0` System One request from an `EntryInferenceMaterial`.
  */
-export const buildV59XenonJevRequestFromEntryInput = (
+const buildXenonJevRequestFromEntryInputWithGeometry = (
   input: XenonEvidenceInput,
+  v60Geometry: 'v60_focused' | 'v60',
+  cache: WeakMap<object, BuiltV59XenonCandidateRequest>,
+  includeSplitScaleLegend = true,
 ): Result.Result<BuiltV59XenonCandidateRequest, JevContractError> => {
   const frozen = isFrozenEvidence(input)
   if (frozen) {
-    const cached = frozenBuiltV59Requests.get(input)
+    const cached = cache.get(input)
     if (cached !== undefined) return Result.succeed(cached)
   }
   return Result.gen(function* () {
-    const { context, bars, chartInput, questionSet } = yield* extractXenonChartParameters(input)
+    const { context, bars, chartInput, questionSet } = yield* extractXenonChartParameters(input, v60Geometry)
     const rendered = yield* renderXenonCandidateChart(bars, chartInput)
     const features: XenonFeatureInputs = context.featureInputs
+    const chartScaleLayout: XenonChartScaleLayout | undefined =
+      includeSplitScaleLegend && rendered.projection.bracketPanel !== undefined
+        ? {
+            mode: 'split_bracket_inset',
+            stopInMainPane: rendered.projection.stopPriceY !== null,
+            targetInMainPane: rendered.projection.targetPriceY !== null,
+          }
+        : undefined
     const prepared = yield* buildV59XenonJevRequestCompact({
       features,
       pngBase64: rendered.dataBase64,
       pngHash: rendered.pngHash,
       questionSet,
+      ...(chartScaleLayout === undefined ? {} : { chartScaleLayout }),
     })
     const policyHash =
       questionSet === 'v60_order_flow'
@@ -431,8 +453,50 @@ export const buildV59XenonJevRequestFromEntryInput = (
       policyHash,
     })
     if (frozen) {
-      frozenBuiltV59Requests.set(input, result)
+      cache.set(input, result)
     }
     return result
   })
+}
+
+export const buildV59XenonJevRequestFromEntryInput = (
+  input: XenonEvidenceInput,
+): Result.Result<BuiltV59XenonCandidateRequest, JevContractError> =>
+  buildXenonJevRequestFromEntryInputWithGeometry(input, 'v60_focused', frozenBuiltV59Requests, true)
+
+/**
+ * Verifies retained historical V60 PAPER handoffs signed with the original unified `v60` chart geometry
+ * and legacy 6-key `V59_XENON_CHART_LEGEND`. Never used for new live V60 requests.
+ */
+export const buildRetainedV60XenonJevRequestFromEntryInput = (
+  input: XenonEvidenceInput,
+): Result.Result<BuiltV59XenonCandidateRequest, JevContractError> => {
+  if (!isV60PaperXenonProtocol(input.protocol)) {
+    return Result.fail(
+      new JevContractError({ message: 'Retained v60 geometry verification requires bayn.jev.protocol.v60 PAPER' }),
+    )
+  }
+  return buildXenonJevRequestFromEntryInputWithGeometry(input, 'v60', frozenBuiltRetainedV60Requests, false)
+}
+
+/**
+ * Verifies retained V60 PAPER handoffs signed with `v60_focused` geometry and the legacy 6-key
+ * `V59_XENON_CHART_LEGEND` prior to split-scale legend documentation. Never used for new live V60 requests.
+ */
+export const buildRetainedV60FocusedLegacyLegendXenonJevRequestFromEntryInput = (
+  input: XenonEvidenceInput,
+): Result.Result<BuiltV59XenonCandidateRequest, JevContractError> => {
+  if (!isV60PaperXenonProtocol(input.protocol)) {
+    return Result.fail(
+      new JevContractError({
+        message: 'Retained v60_focused legacy legend verification requires bayn.jev.protocol.v60 PAPER',
+      }),
+    )
+  }
+  return buildXenonJevRequestFromEntryInputWithGeometry(
+    input,
+    'v60_focused',
+    frozenBuiltRetainedV60FocusedLegacyLegendRequests,
+    false,
+  )
 }

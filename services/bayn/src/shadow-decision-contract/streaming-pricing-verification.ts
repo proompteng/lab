@@ -11,7 +11,9 @@ import { isMegaCapShortLiquidityTierSymbol } from '../jev/short-liquidity-gate'
 import {
   TradeAnchoredEntrySide,
   evaluateTradeAnchoredEntryPrice,
+  evaluateTrailing5sTradeBucketTiming,
   isTradeAnchoredEntryPolicyV2,
+  isValidTrailing5sTradeBucketValues,
 } from '../jev/trade-anchored-entry'
 import { jevEntryQuoteExclusion, prior1mBarVolumeWholeShares } from '../jev/trading-signals'
 import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from '../jev/v47-equity-policy'
@@ -299,16 +301,26 @@ export const streamingPricingEvidenceIssues = (
             const bucket = buckets?.[symbol]
             if (useV2 && buckets !== undefined) {
               expectedBucketCount++
-              if (
-                bucket === undefined ||
-                (bucket !== null &&
-                  (bucket.tradeCount < 1 ||
-                    BigInt(bucket.lowPriceMicros) > BigInt(bucket.closePriceMicros) ||
-                    BigInt(bucket.closePriceMicros) > BigInt(bucket.highPriceMicros)))
-              )
+              if (bucket === undefined) {
                 return yield* Result.fail(
                   new JevContractError({ message: `Invalid execution trade range for ${symbol}` }),
                 )
+              }
+              if (bucket !== null) {
+                const timing = evaluateTrailing5sTradeBucketTiming(
+                  bucket,
+                  snapshot.manifest.observedAt,
+                  policy.maximumTradeAgeMs,
+                )
+                if (
+                  !isValidTrailing5sTradeBucketValues(bucket) ||
+                  (timing.status !== 'FRESH' && timing.status !== 'UNTIMED')
+                ) {
+                  return yield* Result.fail(
+                    new JevContractError({ message: `Invalid execution trade range for ${symbol}` }),
+                  )
+                }
+              }
             }
             const anchored = yield* Result.try({
               try: () =>

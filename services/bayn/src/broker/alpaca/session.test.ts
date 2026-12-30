@@ -14,6 +14,7 @@ import { makeBrokerObservationCapture } from './snapshot-cache'
 import { makeBrokerObservationBudget } from './poll-budget'
 import {
   alpacaProxyAgentOptions,
+  alpacaProxyConnectTimeoutMs,
   alpacaProxyKeepAliveMaxTimeoutMs,
   alpacaProxyKeepAliveTimeoutMs,
   make as makeBrokerRead,
@@ -330,8 +331,11 @@ describe('Alpaca broker session acquisition retry', () => {
     )
   })
 
-  test('proxy agent keep-alive exceeds the 60s bar cadence and projected read caches marketCalendar until invalidated', async () => {
+  test('proxy agent bounds connect timeout between Squid (4s) and read attempt (5s) and keeps tunnels warm', async () => {
     const agentOptions = alpacaProxyAgentOptions(new URL('http://bayn-egress-proxy:3128'))
+    expect(agentOptions.connectTimeout).toBe(alpacaProxyConnectTimeoutMs)
+    expect(alpacaProxyConnectTimeoutMs).toBeGreaterThan(4_000)
+    expect(alpacaProxyConnectTimeoutMs).toBeLessThan(5_000)
     expect(agentOptions.keepAliveTimeout).toBe(alpacaProxyKeepAliveTimeoutMs)
     expect(agentOptions.keepAliveMaxTimeout).toBe(alpacaProxyKeepAliveMaxTimeoutMs)
     expect(alpacaProxyKeepAliveTimeoutMs).toBeGreaterThan(60_000)

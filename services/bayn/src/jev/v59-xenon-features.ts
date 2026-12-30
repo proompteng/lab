@@ -10,12 +10,14 @@ import { XenonTapeContextAnySchema } from './xenon-tape-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
 import { PeerContextSchema } from './xenon-peer-context'
 import { TaSignalsContextSchema } from './xenon-ta-signals'
+import { WebullTapeContextSchema } from './xenon-webull-tape'
 import { MEGA_CAP_ADV_TIER_SYMBOLS } from './short-liquidity-gate'
 import {
   SINGLE_STAGE_JEV_MODEL,
   SINGLE_STAGE_SCALE,
   SINGLE_STAGE_SCORE_LEVEL_KEYS,
   SingleStageChartLegendSchema,
+  type SingleStageChartLegend,
 } from './single-stage-kernel'
 
 export const V59_XENON_JEV_MODEL = SINGLE_STAGE_JEV_MODEL
@@ -183,6 +185,41 @@ export const V59_XENON_CHART_LEGEND = Object.freeze({
   directional_arrow: 'right margin arrow showing intended trade direction',
 })
 
+export type XenonChartScaleLayout =
+  | { readonly mode: 'unified' }
+  | {
+      readonly mode: 'split_bracket_inset'
+      readonly stopInMainPane: boolean
+      readonly targetInMainPane: boolean
+    }
+
+const memoizedSplitBracketLegends = new Map<string, SingleStageChartLegend>()
+
+export const resolveXenonChartLegend = (scaleLayout?: XenonChartScaleLayout): SingleStageChartLegend => {
+  if (scaleLayout === undefined || scaleLayout.mode === 'unified') return V59_XENON_CHART_LEGEND
+  const key = `${scaleLayout.stopInMainPane ? 1 : 0}:${scaleLayout.targetInMainPane ? 1 : 0}`
+  const existing = memoizedSplitBracketLegends.get(key)
+  if (existing !== undefined) return existing
+  const built: SingleStageChartLegend = Object.freeze({
+    price_scale_layout:
+      'split vertical scale: left candle pane zooms into recent prices, right inset uses a separate wider full-bracket scale; vertical positions are not shared across the split',
+    right_bracket_inset:
+      'compressed full-bracket inset: diagonal callout lines and gray shaded box map the entire left pane onto the dark candle range bar, showing true proportional stop and excursion corridor distance',
+    blue_dashed_line: 'proposed entry reference price (in both left candle pane and right bracket inset)',
+    amber_solid_line: 'intraday session VWAP curve (left candle pane scale)',
+    crimson_dashed_line: scaleLayout.stopInMainPane
+      ? 'exact protective stop invalidation level (in both left candle pane and right bracket inset)'
+      : 'exact protective stop invalidation level (off-scale beyond left candle pane; shown only in right bracket inset)',
+    emerald_dashed_line: scaleLayout.targetInMainPane
+      ? 'bounded favorable excursion reference level (in both left candle pane and right bracket inset)'
+      : 'bounded favorable excursion reference level (off-scale beyond left candle pane; shown only in right bracket inset)',
+    blue_shaded_band: 'causal signal lookback candle span (left candle pane)',
+    directional_arrow: 'right margin arrow showing intended trade direction (right bracket inset scale)',
+  })
+  memoizedSplitBracketLegends.set(key, built)
+  return built
+}
+
 const TAG_SEMANTICS: Readonly<
   Record<
     XenonOrderTag,
@@ -246,6 +283,7 @@ export interface XenonFeatureInputs {
   readonly tapeContext?: typeof XenonTapeContextAnySchema.Type
   readonly peerContext?: typeof PeerContextSchema.Type
   readonly taSignals?: typeof TaSignalsContextSchema.Type
+  readonly webullTape?: typeof WebullTapeContextSchema.Type
   readonly symbol: string
   readonly tag: XenonOrderTag
   readonly side: XenonDirection
@@ -346,6 +384,7 @@ export const XenonJevCandidateStateSchema = Schema.Struct({
     tapeContext: Schema.optionalKey(XenonTapeContextAnySchema),
     peerContext: Schema.optionalKey(PeerContextSchema),
     taSignals: Schema.optionalKey(TaSignalsContextSchema),
+    webullTape: Schema.optionalKey(WebullTapeContextSchema),
   }),
 })
 export type XenonJevCandidateState = typeof XenonJevCandidateStateSchema.Type
@@ -353,7 +392,10 @@ export type XenonJevCandidateState = typeof XenonJevCandidateStateSchema.Type
 export const buildXenonCandidateState = (
   input: XenonFeatureInputs,
   chartAssetKey: string,
-  options?: { readonly openingMomentumPairLabel?: boolean },
+  options?: {
+    readonly openingMomentumPairLabel?: boolean
+    readonly chartScaleLayout?: XenonChartScaleLayout
+  },
 ): Result.Result<XenonJevCandidateState, JevContractError> =>
   Result.gen(function* () {
     if (!V59_CHART_ASSET_KEY_PATTERN.test(chartAssetKey)) {
@@ -384,7 +426,7 @@ export const buildXenonCandidateState = (
     const sectorCluster: XenonSectorCluster = portfolioRiskClusterForSymbol(input.symbol) ?? 'OTHER'
     const candidateState = {
       symbol: input.symbol,
-      legend: V59_XENON_CHART_LEGEND,
+      legend: resolveXenonChartLegend(options?.chartScaleLayout),
       chart: chartAssetKey,
       candidate: {
         direction: input.side,
@@ -402,6 +444,7 @@ export const buildXenonCandidateState = (
         ...(input.tapeContext === undefined ? {} : { tapeContext: input.tapeContext }),
         ...(input.peerContext === undefined ? {} : { peerContext: input.peerContext }),
         ...(input.taSignals === undefined ? {} : { taSignals: input.taSignals }),
+        ...(input.webullTape === undefined ? {} : { webullTape: input.webullTape }),
       },
     }
     return yield* Schema.decodeUnknownResult(

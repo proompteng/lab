@@ -278,7 +278,10 @@ export const priceXenonEntry = (input: {
     let tradeAnchoredEntryDecision: TradeAnchoredEntryDecision | undefined
     let antiChaseReferenceMicros: bigint | undefined
     if (latestTrade !== undefined && tradeMicros !== undefined) {
-      const trailing5sTradeBucket = yield* trailing5sTradeBucketForSymbol(snapshot, symbol)
+      const trailing5sTradeBucket = yield* trailing5sTradeBucketForSymbol(snapshot, symbol, {
+        evaluatedAt: observedAt,
+        maximumAgeMs: tradeAnchoredPolicy.maximumTradeAgeMs,
+      })
       const decision = yield* Result.try({
         try: () =>
           evaluateTradeAnchoredEntryPrice({

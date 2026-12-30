@@ -79,6 +79,7 @@ export const DecisionDocumentPaths = {
   strategySelectedSymbols: ['strategyDecision', 'selectedSymbols'],
   strategyFirstSelectedSymbol: ['strategyDecision', 'selectedSymbols', '0'],
   strategyObservationHash: ['strategyDecision', 'evidence', 'batchPlan', 'observationHash'],
+  strategyBatchId: ['strategyDecision', 'evidence', 'batchPlan', 'batchId'],
   strategyObservationObservedAt: ['strategyDecision', 'evidence', 'observation', 'observedAt'],
   strategyObservationProtocolVersion: ['strategyDecision', 'evidence', 'observation', 'protocol', 'schemaVersion'],
   strategyObservationEquityPolicyHash: ['strategyDecision', 'evidence', 'observation', 'protocol', 'equityPolicyHash'],

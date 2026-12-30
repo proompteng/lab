@@ -28,7 +28,7 @@ export const JevObservationSchema = Schema.Struct({
   ),
   xenonFilledWaterfillQuantities: Schema.optionalKey(Schema.Record(SymbolSchema, PositiveMicrosSchema)),
   hftOfiBuckets: Schema.optionalKey(Schema.Record(SymbolSchema, JevHftOfiSymbolBucketsSchema)),
-  trailing5sTradeBuckets: Schema.optionalKey(Schema.Record(SymbolSchema, Trailing5sTradeBucketSchema)),
+  trailing5sTradeBuckets: Schema.optionalKey(Schema.Record(SymbolSchema, Schema.NullOr(Trailing5sTradeBucketSchema))),
   manifest: Schema.Record(Schema.String, Schema.Unknown),
   rows: Schema.Struct({
     bars: Schema.Array(Schema.Unknown),
