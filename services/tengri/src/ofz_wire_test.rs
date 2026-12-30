@@ -366,6 +366,7 @@ async fn ofz_wire_runtime_lifecycle_and_authority() {
         &bff,
         &context,
         Command::SetWorkspaceRuntime(SetWorkspaceRuntime {
+            for_removal: false,
             workspace_uid: uid.clone(),
             runtime_epoch: epoch.clone(),
             running: true,
@@ -539,6 +540,7 @@ async fn ofz_wire_runtime_lifecycle_and_authority() {
     let mut guarded = access.guard_stream(source);
     assert!(guarded.next().await.unwrap().is_ok());
     let stop = Command::SetWorkspaceRuntime(SetWorkspaceRuntime {
+        for_removal: false,
         workspace_uid: uid.clone(),
         runtime_epoch: epoch,
         running: false,

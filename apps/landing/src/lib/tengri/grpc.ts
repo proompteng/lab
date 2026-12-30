@@ -244,8 +244,9 @@ async function setRuntime(
 ) {
   if (signal?.aborted) throw abortedRequestError()
   const running = intent.action !== 'delete'
-  // These phase names are part of the durable operation IDs for creation and deletion.
-  const phase = running ? 'resume' : 'sleep'
+  // Creation keeps its durable phase. An old stop receipt cannot prove the
+  // controller is fenced against a different browser reopening this workspace.
+  const phase = running ? 'resume' : 'stop-for-removal'
   let receipt = await recoverLifecycleCommand(identity, intent, phase, workspaceUid)
   if (!receipt) {
     if (signal?.aborted) throw abortedRequestError()
@@ -280,7 +281,7 @@ async function setRuntime(
       phase,
       {
         case: 'setWorkspaceRuntime',
-        value: { workspaceUid, running, runtimeEpoch: epoch },
+        value: { workspaceUid, running, runtimeEpoch: epoch, forRemoval: intent.action === 'delete' },
       },
       workspaceUid,
       agent.runtimeEpoch,
@@ -290,6 +291,7 @@ async function setRuntime(
     !receipt.runtimeIntent ||
     receipt.runtimeIntent.workspaceUid !== workspaceUid ||
     receipt.runtimeIntent.running !== running ||
+    receipt.runtimeIntent.forRemoval !== (intent.action === 'delete') ||
     !z.uuid().safeParse(receipt.runtimeIntent.runtimeEpoch).success
   ) {
     throw new TengriUnavailableError('Ofz returned an invalid workspace transition receipt.', 503)

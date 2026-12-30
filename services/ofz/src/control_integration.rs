@@ -432,6 +432,7 @@ async fn verify_runtime_removal(
         database,
         owner,
         Command::SetWorkspaceRuntime(SetWorkspaceRuntime {
+            for_removal: false,
             workspace_uid: uid.into(),
             runtime_epoch: runtime_epoch.into(),
             running: false,
@@ -1251,6 +1252,45 @@ async fn verify_maintenance_state_during_audit(fixture: &ControlFixture) {
     acknowledge_fixture_archive(&fixture.admin).await;
 }
 
+async fn verify_removal_blocks_other_browsers(
+    fixture: &ControlFixture,
+    owner: &(String, String),
+    uid: &str,
+) {
+    let ControlFixture {
+        admin,
+        database,
+        native,
+        service,
+        ..
+    } = fixture;
+    let epoch = Uuid::new_v4().to_string();
+    let runtime = |running, for_removal| {
+        Command::SetWorkspaceRuntime(SetWorkspaceRuntime {
+            workspace_uid: uid.to_string(),
+            runtime_epoch: epoch.clone(),
+            running,
+            for_removal,
+        })
+    };
+
+    // An ordinary retained workspace still opens, including one stopped before migration.
+    execute(database, native, owner, runtime(true, false)).await;
+    execute(database, native, owner, runtime(false, false)).await;
+    execute(database, native, owner, runtime(true, false)).await;
+    execute(database, native, owner, runtime(false, true)).await;
+    let other = Uuid::new_v4();
+    seed_session(&admin.pool.get().await.unwrap(), other, &owner.0, "7").await;
+    let browser = (owner.0.clone(), other.to_string());
+    let start = request(database, &browser, runtime(true, false)).await;
+    let denied = commands::execute(database, native, BFF_ID, start)
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), Code::FailedPrecondition);
+    assert_eq!(denied.message(), "workspace deletion pending");
+    assert!(!runtime_state(service, database, owner, uid).await.running);
+}
+
 async fn verify_offboarding_preserves_removal(fixture: &ControlFixture) {
     let ControlFixture {
         admin,
@@ -1348,6 +1388,7 @@ async fn verify_offboarding_preserves_removal(fixture: &ControlFixture) {
         Command::EmergencyAccess(emergency),
     )
     .await;
+    verify_removal_blocks_other_browsers(fixture, &owner, &workspace_uid).await;
     execute(
         database,
         native,
@@ -4237,6 +4278,7 @@ async fn verify_runtime_transfer(fixture: &ControlFixture, workspace: &Workspace
         native,
         owner,
         Command::SetWorkspaceRuntime(SetWorkspaceRuntime {
+            for_removal: false,
             workspace_uid: uid.clone(),
             runtime_epoch: runtime_epoch.clone(),
             running: true,
@@ -4247,6 +4289,7 @@ async fn verify_runtime_transfer(fixture: &ControlFixture, workspace: &Workspace
         database,
         owner,
         Command::SetWorkspaceRuntime(SetWorkspaceRuntime {
+            for_removal: false,
             workspace_uid: uid.clone(),
             runtime_epoch: Uuid::new_v4().to_string(),
             running: true,
@@ -4282,6 +4325,7 @@ async fn verify_runtime_transfer(fixture: &ControlFixture, workspace: &Workspace
         native,
         owner,
         Command::SetWorkspaceRuntime(SetWorkspaceRuntime {
+            for_removal: false,
             workspace_uid: uid.clone(),
             runtime_epoch: runtime_epoch.clone(),
             running: true,

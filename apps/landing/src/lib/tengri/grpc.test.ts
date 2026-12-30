@@ -224,7 +224,7 @@ beforeAll(async () => {
         return
       }
       const runtime = call.request.setWorkspaceRuntime as
-        | { running: boolean; runtimeEpoch: string; workspaceUid: string }
+        | { running: boolean; runtimeEpoch: string; workspaceUid: string; forRemoval: boolean }
         | undefined
       if (runtime && delayedRuntimeReads) {
         for (let index = 0; index < delayedRuntimeReads; index += 1) staleAgents.push(runtimeAgent('agent-test'))
@@ -1340,7 +1340,11 @@ describe('Tengri gRPC BFF transport', () => {
     const { createAgent, deleteAgent } = client
     await createAgent(identity, 'Delete fixture', randomUUID())
     const operationId = randomUUID()
+    const before = lifecycleReceipts.size
     await deleteAgent(identity, agentId, workspaceUid, operationId)
+    const commands = [...lifecycleReceipts.values()].slice(before)
+    expect(commands).toHaveLength(2)
+    expect(commands[0]).toMatchObject({ runtimeIntent: { workspaceUid, running: false, forRemoval: true } })
     const count = lifecycleReceipts.size
     const reads = agentReads
     await deleteAgent(identity, agentId, workspaceUid, operationId)

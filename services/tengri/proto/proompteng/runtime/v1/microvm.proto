@@ -181,8 +181,6 @@ message Agent {
   string created_at = 10;
   string ready_at = 11;
   string last_activity_at = 12;
-  reserved 13, 17;
-  reserved "idle_deadline", "idle_timeout_minutes";
   repeated AgentCondition conditions = 15;
   // Immutable MicroVM metadata UID, used by every Ofz workspace policy.
   string uid = 18;
