@@ -49,7 +49,7 @@ export const makeJevDispatch = (input: { readonly request: JevEvaluationRequest;
     const prepared = {
       ...entry,
       claim: { ...entry.claim, input: entry.prepared.input },
-      request: { ...request, request: entry.prepared.input },
+      request: request.request === entry.prepared.input ? request : { ...request, request: entry.prepared.input },
     }
     let consumed = false
     const dispatch = {
