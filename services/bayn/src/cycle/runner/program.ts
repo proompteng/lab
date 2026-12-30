@@ -223,16 +223,18 @@ export const discoverAutonomousCyclePass = <R>(
       effectiveExisting.value.state === CycleState.Blocked &&
       context.authorityGenerationHash !== undefined
     ) {
-      const prior = yield* store.readDecisionDocument(effectiveExisting.value.identity.cycleId).pipe(
-        Effect.mapError((cause) =>
-          runnerError({
-            operation: 'read-authority-slot',
-            failure: 'store',
-            message: 'blocked cycle authority binding read failed',
-            cause,
-          }),
-        ),
-      )
+      const prior = yield* store
+        .readDecisionDocument(effectiveExisting.value.identity.cycleId, { includeStoreEvidence: false })
+        .pipe(
+          Effect.mapError((cause) =>
+            runnerError({
+              operation: 'read-authority-slot',
+              failure: 'store',
+              message: 'blocked cycle authority binding read failed',
+              cause,
+            }),
+          ),
+        )
       recoveredBlockedCycle = Option.isNone(prior)
         ? canRearmUnusedCycle(effectiveExisting.value, candidate, hours, executionSession, observedAt)
         : prior.value.mode === Authority.Execution &&
@@ -556,7 +558,9 @@ const recoverCycle = <R>(
     case 'READ_DECISION':
       return pipe(
         CycleStore,
-        Effect.flatMap((store) => store.readDecisionDocument(selection.cycle.identity.cycleId)),
+        Effect.flatMap((store) =>
+          store.readDecisionDocument(selection.cycle.identity.cycleId, { includeStoreEvidence: false }),
+        ),
         Effect.mapError((cause) =>
           runnerError({
             operation: 'recover-cycle',
