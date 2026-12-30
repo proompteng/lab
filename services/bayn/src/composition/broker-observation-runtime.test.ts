@@ -58,6 +58,7 @@ interface DisposalPayload {
   readonly acquisitions?: number
   readonly reservations?: number
   readonly probeNextPollNotBeforeMs?: number | null
+  readonly restoredAllowanceMs?: number | null
   readonly capturesBeforeBackoffEnds?: number
   readonly capturesAfterBackoff?: number
   readonly pollTag?: string
@@ -172,7 +173,16 @@ beforeAll(async () => {
     ),
     runSupportScript<Record<string, DisposalPayload>>(
       'broker-observation-disposal-and-probe.test-support.ts',
-      ['--batch', 'hung-disposal', 'probe-429', 'probe-slow-cancel', 'probe-stale-acceptance', 'probe-late-request'],
+      [
+        '--batch',
+        'hung-disposal',
+        'probe-429',
+        'probe-slow-cancel',
+        'probe-stale-acceptance',
+        'probe-late-request',
+        'invalidated-allowance',
+        'transport-no-allowance',
+      ],
       'DISPOSAL_PROBE_BATCH=',
     ),
     runSupportScript<PublicationPayload>('broker-observation-publication.test-support.ts', [], 'PUBLICATION_RESULT='),
@@ -838,6 +848,17 @@ test('probeProtection accepts slow cancel past trigger deadline while rejecting 
   expect(staleAcceptance?.probeNextPollNotBeforeMs).toBeNull()
   expect(lateRequest?.reservations).toBe(0)
   expect(lateRequest?.probeNextPollNotBeforeMs).toBeNull()
+})
+
+test('invalidated capture restores attested protection allowance for immediate probe while transport failure clears it', () => {
+  const invalidated = disposalBatch['invalidated-allowance']
+  const transport = disposalBatch['transport-no-allowance']
+  expect(invalidated?.pollTag).toBe('Invalidated')
+  expect(invalidated?.restoredAllowanceMs).not.toBeNull()
+  expect(invalidated?.reservations).toBe(1)
+  expect(invalidated?.probeNextPollNotBeforeMs).not.toBeNull()
+  expect(transport?.pollTag).toBe('Unavailable')
+  expect(transport?.restoredAllowanceMs).toBeNull()
 })
 
 test('runSourceEventProjectionWithFenceRetry retries transient pre-entry contention and succeeds', async () => {

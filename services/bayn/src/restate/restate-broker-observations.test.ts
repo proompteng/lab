@@ -2116,4 +2116,124 @@ describe('event-driven Restate broker observation owner', () => {
       }
     },
   )
+
+  test('rejected freshness probes pending protection release once, wakes on proof, and arms reconcile retries only when unspent', async () => {
+    const cycleId = '2'.repeat(64)
+    const proof = { proofId: '1'.repeat(64), cycleId, checkedAt: new Date(initialNow).toISOString() }
+    const rejectedSnapshotHash = 'c'.repeat(64)
+    const settledDeadline = initialNow + 2_400
+    const runResults = new Map<string, unknown>()
+
+    // 1. Verified proof wakes controller, updates quota deadline, clears pending key, and replays without re-probing.
+    let pendingCalls = 0
+    const withProof = harness({
+      state: active({ lastSnapshotHash: rejectedSnapshotHash, nextCaptureNotBeforeMs: 0 }),
+      runResults,
+      runtime: {
+        probePendingProtection: async (_signal, claimId) => {
+          pendingCalls += 1
+          expect(claimId).toMatch(/:freshness$/)
+          return { cycleId, proof, nextPollNotBeforeMs: settledDeadline }
+        },
+      },
+    })
+    withProof.durable.set('pending-protection-release', { cycleId, remainingReconcileAttempts: 1 })
+    await withProof.handlers.freshness(withProof.context, { sourceRevision, rejectedSnapshotHash })
+    expect(pendingCalls).toBe(1)
+    expect(withProof.durable.has('pending-protection-release')).toBe(false)
+    expect(withProof.state()?.nextCaptureNotBeforeMs).toBe(settledDeadline)
+    expect(withProof.deliveries).toMatchObject([
+      {
+        service: 'BaynExecutionController',
+        method: 'wake',
+        parameter: { _tag: 'ProtectionRelease', sourceRevision, eventId: proof.proofId, ...proof },
+      },
+      {
+        service: 'BaynBrokerObservations',
+        method: 'capture',
+        delay: { milliseconds: 2_400 },
+      },
+    ])
+    const replay = harness({
+      state: active({ lastSnapshotHash: rejectedSnapshotHash, nextCaptureNotBeforeMs: 0 }),
+      runResults,
+      runtime: {
+        probePendingProtection: async () => {
+          throw new Error('must reuse journaled pending protection probe result')
+        },
+      },
+    })
+    await replay.handlers.freshness(replay.context, { sourceRevision, rejectedSnapshotHash })
+    expect(replay.deliveries.filter((d) => d.method === 'wake')).toHaveLength(1)
+
+    // 2. Acknowledged cancel present without quota spend (e.g., cancel-pair) arms reconcile retries.
+    let reconcileProbes = 0
+    const deferredPair = harness({
+      state: active({ lastSnapshotHash: rejectedSnapshotHash }),
+      runtime: {
+        probePendingProtection: async () => ({ cycleId }),
+        probeProtection: async (_signal, id) => {
+          reconcileProbes += 1
+          expect(id).toBe(cycleId)
+          return { proof }
+        },
+      },
+    })
+    await deferredPair.handlers.freshness(deferredPair.context, { sourceRevision, rejectedSnapshotHash })
+    expect(deferredPair.durable.get('pending-protection-release')).toEqual({
+      cycleId,
+      remainingReconcileAttempts: 2,
+    })
+    await deferredPair.handlers.reconcile(deferredPair.context, { eventId: 'd'.repeat(64) })
+    expect(reconcileProbes).toBe(1)
+    expect(deferredPair.durable.has('pending-protection-release')).toBe(false)
+
+    // 3. Quota spent and unproven updates nextCaptureNotBeforeMs without arming reconcile retries.
+    const spent = harness({
+      state: active({ lastSnapshotHash: rejectedSnapshotHash, nextCaptureNotBeforeMs: 0 }),
+      runtime: {
+        probePendingProtection: async () => ({ cycleId, nextPollNotBeforeMs: settledDeadline }),
+      },
+    })
+    await spent.handlers.freshness(spent.context, { sourceRevision, rejectedSnapshotHash })
+    expect(spent.state()?.nextCaptureNotBeforeMs).toBe(settledDeadline)
+    expect(spent.durable.has('pending-protection-release')).toBe(false)
+    expect(spent.timers()[0]).toMatchObject({ method: 'capture', delay: { milliseconds: 2_400 } })
+
+    // 4. Undefined result (no acknowledged cancel / timeout-unknown / post-receipt) never arms reconcile retries.
+    const none = harness({
+      state: active({ lastSnapshotHash: rejectedSnapshotHash, nextCaptureNotBeforeMs: 0 }),
+      runtime: {
+        probePendingProtection: async () => undefined,
+      },
+    })
+    await none.handlers.freshness(none.context, { sourceRevision, rejectedSnapshotHash })
+    expect(none.durable.has('pending-protection-release')).toBe(false)
+    expect(none.timers()[0]).toMatchObject({ method: 'capture', delay: { milliseconds: 0 } })
+
+    // 5. Routine freshness tick and already-scheduled rejection never invoke probePendingProtection.
+    let skippedCalls = 0
+    const routine = harness({
+      state: active({ lastSnapshotHash: rejectedSnapshotHash }),
+      runtime: {
+        probePendingProtection: async () => {
+          skippedCalls += 1
+          return undefined
+        },
+      },
+    })
+    await routine.handlers.freshness(routine.context, tick(active()))
+    expect(skippedCalls).toBe(0)
+    const busy = harness({
+      state: active({ lastSnapshotHash: rejectedSnapshotHash, captureScheduled: true }),
+      runtime: {
+        probePendingProtection: async () => {
+          skippedCalls += 1
+          return undefined
+        },
+      },
+    })
+    await busy.handlers.freshness(busy.context, { sourceRevision, rejectedSnapshotHash })
+    expect(skippedCalls).toBe(0)
+  })
 })

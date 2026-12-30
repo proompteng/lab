@@ -554,6 +554,54 @@ const verifyPostReconciliationCancelEvents = (
     return Result.succeed(allowedLegs.every((leg) => canceledLegIds.has(leg.brokerOrderId)))
   })
 
+const PendingProtectionCycleRows = Schema.Array(Schema.Struct({ cycleId: Sha256Schema }))
+
+/** Return the active cycle waiting on an acknowledged, unproved cancel on the latest EXACT reconciliation. */
+export const readPendingProtectionReleaseCycleId = (accountId: string) =>
+  Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient
+    const [row] = yield* sql`
+      WITH latest_reconciliation AS (
+        SELECT reconciliation_id
+        FROM reconciliations
+        WHERE account_id = ${accountId}
+        ORDER BY reconciled_at DESC, reconciliation_id COLLATE "C" DESC
+        LIMIT 1
+      ), latest_cancel AS (
+        SELECT c.intent_id, c.account_id, c.broker_order_id, c.requested_at, c.exit_target, i.cycle_id
+        FROM native_protection_cancel_commands c
+        JOIN intents i USING (intent_id, account_id)
+        JOIN autonomous_cycles ac ON ac.cycle_id = i.cycle_id AND ac.account_id = i.account_id AND ac.state = 'ACTIVE'
+        WHERE c.account_id = ${accountId} AND NOT c.reanchor
+        ORDER BY c.requested_at DESC, c.intent_id, c.broker_order_id
+        LIMIT 1
+      )
+      SELECT lc.cycle_id AS "cycleId"
+      FROM latest_cancel lc
+      JOIN native_protection_cancel_receipts r
+        USING (intent_id, account_id, broker_order_id, requested_at)
+      JOIN latest_reconciliation lr
+        ON lr.reconciliation_id = lc.exit_target #>> '{evidence,portfolio,brokerState,reconciliation,reconciliationId}'
+      JOIN reconciliations e
+        ON e.account_id = lc.account_id
+        AND e.status = 'EXACT'
+        AND e.reconciliation_id = lr.reconciliation_id
+        AND e.content_hash = lc.exit_target #>> '{evidence,portfolio,brokerState,reconciliation,contentHash}'
+      WHERE lc.exit_target IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM protection_release_proofs p
+          WHERE p.intent_id = lc.intent_id
+            AND p.broker_order_id = lc.broker_order_id
+            AND p.requested_at = lc.requested_at
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM autonomous_cycle_paper_closures closure
+          WHERE closure.cycle_id = lc.cycle_id
+        )
+    `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(PendingProtectionCycleRows, strictParseOptions)))
+    return row?.cycleId
+  })
+
 /** Read the latest accepted cancellation and the signed fill basis that was already posted at that command. */
 export const readProtectionReleaseBasis = (
   accountId: string,

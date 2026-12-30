@@ -30,6 +30,7 @@ let state = {
   reservations: 0,
   startedAt: '',
   generation: 0,
+  restoredAllowanceMs: null as number | null,
 }
 
 const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
@@ -37,11 +38,15 @@ const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
     const s = state
     const query = strings.join('')
     if (query.includes('WITH eligible AS MATERIALIZED')) {
+      if (s.mode === 'invalidated-allowance' && s.restoredAllowanceMs === null) {
+        return []
+      }
       s.reservations++
       return [{ paidAtMs: (yield* Clock.currentTimeMillis) + 2_400 }]
     }
     if (query.includes('RETURNING broker_observations.generation')) {
       s.generation++
+      s.restoredAllowanceMs = null
       s.startedAt = new Date(yield* Clock.currentTimeMillis).toISOString()
       return [
         {
@@ -55,8 +60,18 @@ const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
     if (query.includes('WITH failed AS')) {
       s.settlements++
       s.events.push('persistence.failed')
+      const idx = strings.findIndex((part) => part.includes('protection_read_expires_at'))
+      if (idx >= 0) {
+        const expiresAt = values[idx]
+        s.restoredAllowanceMs = typeof expiresAt === 'number' ? expiresAt : null
+      } else {
+        s.restoredAllowanceMs = null
+      }
     }
     if (query.includes('WITH published AS')) {
+      if (s.mode === 'invalidated-allowance') {
+        return []
+      }
       s.publications++
       return [{ account_id: 'test-account' }]
     }
@@ -103,8 +118,24 @@ await mock.module('../broker/alpaca/http', () => ({
   alpacaHttpLayer: () =>
     Layer.succeed(
       HttpClient.HttpClient,
-      HttpClient.make((request) =>
-        Effect.succeed(
+      HttpClient.make((request) => {
+        if (state.mode === 'invalidated-allowance' || state.mode === 'transport-no-allowance') {
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              new Response('{"id":"test-account"}', {
+                status: 200,
+                headers: {
+                  'x-ratelimit-limit': '200',
+                  'x-ratelimit-remaining': '180',
+                  'x-ratelimit-reset': String(Math.floor((Date.parse(startIso) + 60_000) / 1_000)),
+                  'x-request-id': 'attested-headroom',
+                },
+              }),
+            ),
+          )
+        }
+        return Effect.succeed(
           HttpClientResponse.fromWeb(
             request,
             new Response('{"code":42910000,"message":"rate limited"}', {
@@ -112,8 +143,8 @@ await mock.module('../broker/alpaca/http', () => ({
               headers: { 'retry-after': '45', 'x-request-id': 'probe-429' },
             }),
           ),
-        ),
-      ),
+        )
+      }),
     ),
   make: () =>
     Effect.gen(function* () {
@@ -129,33 +160,53 @@ await mock.module('../broker/alpaca/session', () => ({
   layer: () =>
     Layer.effect(
       actualSession.BrokerSession,
-      Effect.acquireRelease(
-        Effect.sync(() => {
-          state.acquisitions++
-          return { read: {} } as unknown as actualSession.BrokerSession['Service']
-        }),
-        () =>
-          Effect.suspend(() => {
-            const s = state
-            s.events.push(`pool.dispose.start:${s.acquisitions}`)
-            if (s.mode === 'hung-disposal' && s.acquisitions === 1) {
-              // Simulate a permanently hung Undici ProxyAgent.destroy() socket!
-              return Effect.never
-            }
-            s.events.push(`pool.dispose.done:${s.acquisitions}`)
-            return Effect.void
+      Effect.gen(function* () {
+        const http = yield* HttpClient.HttpClient
+        return yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            state.acquisitions++
+            return {
+              read: {
+                account: http.get('https://paper-api.alpaca.markets/v2/account'),
+              },
+            } as unknown as actualSession.BrokerSession['Service']
           }),
-      ),
+          () =>
+            Effect.suspend(() => {
+              const s = state
+              s.events.push(`pool.dispose.start:${s.acquisitions}`)
+              if (s.mode === 'hung-disposal' && s.acquisitions === 1) {
+                // Simulate a permanently hung Undici ProxyAgent.destroy() socket!
+                return Effect.never
+              }
+              s.events.push(`pool.dispose.done:${s.acquisitions}`)
+              return Effect.void
+            }),
+        )
+      }),
     ),
 }))
 
 await mock.module('../broker/alpaca/snapshot-cache', () => ({
   ...actualCapture,
   makeBrokerObservationCapture: () =>
-    Effect.succeed(() =>
+    Effect.succeed((read: { account: Effect.Effect<unknown, unknown> }) =>
       Effect.gen(function* () {
         const s = state
         s.captures++
+        if (s.mode === 'invalidated-allowance') {
+          yield* read.account.pipe(Effect.ignore)
+          return observedBrokerSnapshotFixture('test-account', s.startedAt)
+        }
+        if (s.mode === 'transport-no-allowance') {
+          yield* read.account.pipe(Effect.ignore)
+          return yield* new BrokerReadError({
+            operation: 'positions',
+            kind: BrokerReadErrorKind.Transport,
+            retryable: true,
+            message: 'synthetic transport failure',
+          })
+        }
         if (s.mode === 'hung-disposal' && s.captures === 1) {
           return yield* new BrokerReadError({
             operation: 'positions',
@@ -182,6 +233,7 @@ for (const mode of modes) {
     reservations: 0,
     startedAt: '',
     generation: 0,
+    restoredAllowanceMs: null,
   }
   const s = state
   const result = await Effect.runPromise(
@@ -228,6 +280,24 @@ for (const mode of modes) {
             settlements: s.settlements,
             publications: s.publications,
             acquisitions: s.acquisitions,
+          }
+        }
+        if (s.mode === 'invalidated-allowance' || s.mode === 'transport-no-allowance') {
+          const poll = yield* Effect.promise(() =>
+            runtime.poll(new AbortController().signal, { captureId: `claim-${s.mode}` }),
+          )
+          const probe =
+            s.mode === 'invalidated-allowance'
+              ? yield* Effect.promise(() =>
+                  runtime.probeProtection(new AbortController().signal, 'cycle-1', 'after-invalidated'),
+                )
+              : undefined
+          return {
+            mode: s.mode,
+            pollTag: poll.poll._tag,
+            restoredAllowanceMs: s.restoredAllowanceMs,
+            reservations: s.reservations,
+            probeNextPollNotBeforeMs: probe?.nextPollNotBeforeMs ?? null,
           }
         }
         if (s.mode === 'probe-slow-cancel' || s.mode === 'probe-stale-acceptance' || s.mode === 'probe-late-request') {

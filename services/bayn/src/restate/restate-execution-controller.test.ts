@@ -1346,6 +1346,74 @@ test('POST_MUTATION_RECONCILIATION binds supersededSnapshotHash while PROTECTION
 })
 
 test.each([
+  { waitReason: 'PROTECTION_PUBLICATION_PENDING' as const, nextDelayMs: 5_000, expectFreshness: true },
+  { waitReason: 'PROTECTION_CANCEL_PENDING' as const, nextDelayMs: 5_000, expectFreshness: true },
+  { waitReason: 'BROKER_OBSERVATION_PENDING' as const, nextDelayMs: 1_000, expectFreshness: true },
+  { waitReason: 'BROKER_OBSERVATION_PENDING' as const, nextDelayMs: 30_000, expectFreshness: false },
+  { waitReason: 'JEV_POSITION_HELD' as const, nextDelayMs: 5_000, expectFreshness: false },
+])(
+  'post-cancel wait $waitReason (nextDelayMs=$nextDelayMs) sends rejected freshness only when actionable',
+  async ({ waitReason, nextDelayMs, expectFreshness }) => {
+    const lastBrokerSnapshotHash = 'e'.repeat(64)
+    for (const hasSnapshot of [true, false] as const) {
+      let state: ExecutionControllerState = controllerStateFixture(hasSnapshot ? { lastBrokerSnapshotHash } : {})
+      const deliveries: Delivery[] = []
+      const object = controllerFixture(config, {
+        advance: async () => ({
+          completedAt: '2026-08-13T18:00:01.000Z',
+          observation:
+            waitReason === 'BROKER_OBSERVATION_PENDING'
+              ? {
+                  result: 'SUCCESS',
+                  outcome: 'WAITING',
+                  waitReason,
+                  observedAt: '2026-08-13T18:00:01.000Z',
+                }
+              : {
+                  result: 'SUCCESS',
+                  outcome: 'RECOVERED',
+                  recoveryAction: 'WAITING',
+                  waitReason,
+                  observedAt: '2026-08-13T18:00:01.000Z',
+                },
+          outcome: {
+            _tag: ExecutionControllerOutcome.Waiting,
+            receiptHash: 'd'.repeat(64),
+            nextDelayMs,
+          },
+        }),
+      })
+      const context = mutableControllerContext(
+        () => state,
+        (next) => (state = next),
+        {
+          run: async <A>(_name: string, action: () => Promise<A>) => action(),
+          genericSend: (delivery: Delivery) => deliveries.push(delivery),
+          request: () => ({ id: `post-cancel-${waitReason}`, attemptCompletedSignal: new AbortController().signal }),
+          date: { now: async () => Date.parse('2026-08-13T18:00:01.000Z') },
+        },
+      )
+      const tick = { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: 4 }
+      await object.tick(context, tick)
+      await object.tick(context, tick)
+      expect(deliveries.filter(({ method }) => method !== 'tick')).toEqual(
+        expectFreshness && hasSnapshot
+          ? [
+              expect.objectContaining({
+                service: 'BaynBrokerObservations',
+                method: 'freshness',
+                key: controllerKey,
+                parameter: { sourceRevision, rejectedSnapshotHash: lastBrokerSnapshotHash },
+                idempotencyKey: `broker-rejected:${sourceRevision}:${lastBrokerSnapshotHash}`,
+              }),
+            ]
+          : [],
+      )
+    }
+  },
+)
+
+test.each([
   { absoluteWake: true, replayed: false, liveAt: '2026-08-13T18:00:05.000Z', delay: 2_000 },
   { absoluteWake: true, replayed: true, liveAt: '2026-08-13T18:00:05.000Z', delay: 2_000 },
   { absoluteWake: true, replayed: true, liveAt: '2026-08-13T18:01:00.000Z', delay: 1 },

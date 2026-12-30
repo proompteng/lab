@@ -51,6 +51,7 @@ import { BrokerObservationClaimStatus, makeBrokerObservationStore } from '../db/
 import { BrokerProjectionStoreLive } from '../db/execution-store'
 import { BrokerEventStore, ExecutionStoreError, IntentBindingStore } from '../db/execution-store/contract'
 import {
+  readPendingProtectionReleaseCycleId,
   readProtectionReleaseBasis,
   readProtectionReleaseReference,
   recordProtectionReleaseProof,
@@ -496,6 +497,75 @@ export const acquireBrokerObservationRuntime = (
             : observationUnavailable('Durable Activity SSE storage is unavailable', cause),
         ),
       )
+    const probeProtectionCycle = (cycleId: string, claimId: string) =>
+      Effect.gen(function* () {
+        const accountId = plan.config.alpaca.expectedAccountId
+        const retained = yield* readProtectionReleaseReference(accountId, cycleId, claimId)
+        if (retained !== undefined) return { proof: retained }
+        const maximumReadMs = Math.min(1_800, captureTimeoutMs)
+        const basis = yield* readProtectionReleaseBasis(accountId, cycleId, {
+          coalescingDelayMs,
+          maximumReadMs,
+          maximumAgeMs: config.maxAgeMs,
+        })
+        if (basis === undefined) return undefined
+        const now = yield* Clock.currentTimeMillis
+        const elapsed = now - Date.parse(basis.acceptedAt)
+        if (elapsed < 0) return yield* rejectProtectionProbe('clock-skew')
+        if (elapsed >= config.maxAgeMs) return yield* rejectProtectionProbe('expired-acceptance')
+        const requestedAtMs = parseUtcMillis(basis.command.requestedAt)
+        const commitDeadlineMs = parseUtcMillis(basis.trigger.commitDeadlineAt)
+        if (requestedAtMs === undefined || commitDeadlineMs === undefined || requestedAtMs >= commitDeadlineMs)
+          return yield* rejectProtectionProbe('commit-deadline')
+        const persistence = yield* store
+        const paidAtMs = yield* persistence.reserveProtectionRead(
+          basis.command,
+          claimId,
+          maximumReadMs,
+          basis.retainedIntents.length,
+        )
+        if (paidAtMs === undefined) return yield* rejectProtectionProbe('reservation-unavailable')
+        const brokerBackoff = yield* Ref.make(0)
+        const readback = Effect.gen(function* () {
+          const http = yield* HttpClient.HttpClient
+          const client = HttpClient.transform(http, (response) =>
+            response.pipe(
+              Effect.tap((value) =>
+                budget.observeExternal(value).pipe(
+                  Effect.andThen(Clock.currentTimeMillis),
+                  Effect.flatMap((now) =>
+                    Ref.update(brokerBackoff, (until) => Math.max(until, brokerReadBackoffUntil(value, now))),
+                  ),
+                ),
+              ),
+            ),
+          )
+          const read = yield* makeAlpacaRead({ ...plan.config.alpaca, retryAttempts: 0 }).pipe(
+            Effect.provideService(HttpClient.HttpClient, client),
+          )
+          return yield* readProtectionRelease(read, basis, config.maxAgeMs)
+        })
+        const observed = yield* Effect.promise((readSignal) =>
+          protectionHttp.runPromiseExit(readback, { signal: readSignal }),
+        ).pipe(Effect.timeoutOption(maximumReadMs))
+        // Even a lost response is paid for by the durable reservation of all requested reads.
+        const nextPollNotBeforeMs = Math.ceil(Math.max(paidAtMs, yield* Ref.get(brokerBackoff)))
+        yield* persistence.settleProtectionRead(claimId, nextPollNotBeforeMs)
+        if (
+          Option.isNone(observed) ||
+          Exit.isFailure(observed.value) ||
+          observed.value.value._tag !== 'VerifiedProtectionRelease'
+        )
+          return { nextPollNotBeforeMs }
+        const proof = observed.value.value
+        const proofId = yield* recordProtectionReleaseProof(basis, proof, config.maxAgeMs, claimId)
+        return proofId === undefined
+          ? { nextPollNotBeforeMs }
+          : {
+              proof: { proofId, cycleId: basis.trigger.cycleId, checkedAt: proof.checkedAt },
+              nextPollNotBeforeMs,
+            }
+      }).pipe(withObservedStage('bayn.broker.observation.protection-probe', { dependency: 'broker' }))
     const sandboxActivity =
       plan.config.alpaca.environment === BrokerEnvironment.Sandbox
         ? {
@@ -700,79 +770,27 @@ export const acquireBrokerObservationRuntime = (
             Effect.flatMap(store, (value) => value.invalidate),
             { signal },
           ),
-        probeProtection: (signal, cycleId, claimId) =>
-          managed.runPromise(
-            Effect.gen(function* () {
-              if (plan.config.alpaca.environment !== BrokerEnvironment.Sandbox) return undefined
-              const accountId = plan.config.alpaca.expectedAccountId
-              const retained = yield* readProtectionReleaseReference(accountId, cycleId, claimId)
-              if (retained !== undefined) return { proof: retained }
-              const maximumReadMs = Math.min(1_800, captureTimeoutMs)
-              const basis = yield* readProtectionReleaseBasis(accountId, cycleId, {
-                coalescingDelayMs,
-                maximumReadMs,
-                maximumAgeMs: config.maxAgeMs,
-              })
-              if (basis === undefined) return undefined
-              const now = yield* Clock.currentTimeMillis
-              const elapsed = now - Date.parse(basis.acceptedAt)
-              if (elapsed < 0) return yield* rejectProtectionProbe('clock-skew')
-              if (elapsed >= config.maxAgeMs) return yield* rejectProtectionProbe('expired-acceptance')
-              const requestedAtMs = parseUtcMillis(basis.command.requestedAt)
-              const commitDeadlineMs = parseUtcMillis(basis.trigger.commitDeadlineAt)
-              if (requestedAtMs === undefined || commitDeadlineMs === undefined || requestedAtMs >= commitDeadlineMs)
-                return yield* rejectProtectionProbe('commit-deadline')
-              const persistence = yield* store
-              const paidAtMs = yield* persistence.reserveProtectionRead(
-                basis.command,
-                claimId,
-                maximumReadMs,
-                basis.retainedIntents.length,
-              )
-              if (paidAtMs === undefined) return yield* rejectProtectionProbe('reservation-unavailable')
-              const brokerBackoff = yield* Ref.make(0)
-              const readback = Effect.gen(function* () {
-                const http = yield* HttpClient.HttpClient
-                const client = HttpClient.transform(http, (response) =>
-                  response.pipe(
-                    Effect.tap((value) =>
-                      budget.observeExternal(value).pipe(
-                        Effect.andThen(Clock.currentTimeMillis),
-                        Effect.flatMap((now) =>
-                          Ref.update(brokerBackoff, (until) => Math.max(until, brokerReadBackoffUntil(value, now))),
-                        ),
-                      ),
-                    ),
-                  ),
-                )
-                const read = yield* makeAlpacaRead({ ...plan.config.alpaca, retryAttempts: 0 }).pipe(
-                  Effect.provideService(HttpClient.HttpClient, client),
-                )
-                return yield* readProtectionRelease(read, basis, config.maxAgeMs)
-              })
-              const observed = yield* Effect.promise((readSignal) =>
-                protectionHttp.runPromiseExit(readback, { signal: readSignal }),
-              ).pipe(Effect.timeoutOption(maximumReadMs))
-              // Even a lost response is paid for by the durable reservation of all requested reads.
-              const nextPollNotBeforeMs = Math.ceil(Math.max(paidAtMs, yield* Ref.get(brokerBackoff)))
-              yield* persistence.settleProtectionRead(claimId, nextPollNotBeforeMs)
-              if (
-                Option.isNone(observed) ||
-                Exit.isFailure(observed.value) ||
-                observed.value.value._tag !== 'VerifiedProtectionRelease'
-              )
-                return { nextPollNotBeforeMs }
-              const proof = observed.value.value
-              const proofId = yield* recordProtectionReleaseProof(basis, proof, config.maxAgeMs, claimId)
-              return proofId === undefined
-                ? { nextPollNotBeforeMs }
-                : {
-                    proof: { proofId, cycleId: basis.trigger.cycleId, checkedAt: proof.checkedAt },
-                    nextPollNotBeforeMs,
-                  }
-            }).pipe(withObservedStage('bayn.broker.observation.protection-probe', { dependency: 'broker' })),
-            { signal },
-          ),
+        probeProtection: (signal, cycleId, claimId) => {
+          if (plan.config.alpaca.environment !== BrokerEnvironment.Sandbox) return Promise.resolve(undefined)
+          const parent = currentOpenTelemetryParentSpan()
+          const effect = probeProtectionCycle(cycleId, claimId)
+          return managed.runPromise(parent === undefined ? effect : effect.pipe(Effect.withParentSpan(parent)), {
+            signal,
+          })
+        },
+        probePendingProtection: (signal, claimId) => {
+          if (plan.config.alpaca.environment !== BrokerEnvironment.Sandbox) return Promise.resolve(undefined)
+          const parent = currentOpenTelemetryParentSpan()
+          const effect = Effect.gen(function* () {
+            const cycleId = yield* readPendingProtectionReleaseCycleId(plan.config.alpaca.expectedAccountId)
+            if (cycleId === undefined) return undefined
+            const result = yield* probeProtectionCycle(cycleId, claimId)
+            return { cycleId, ...result }
+          })
+          return managed.runPromise(parent === undefined ? effect : effect.pipe(Effect.withParentSpan(parent)), {
+            signal,
+          })
+        },
         activate: (signal, nextPollNotBeforeMs) =>
           managed.runPromise(
             Effect.flatMap(store, (value) => value.activate(nextPollNotBeforeMs)),
@@ -1003,8 +1021,9 @@ export const acquireBrokerObservationRuntime = (
                       classified.failureReason,
                       classified.operation,
                     )
+                    const protectionAllowance = resetPool ? undefined : yield* budget.protectionReadAllowance
                     const failExit = yield* persistence
-                      .failed(ticket, yield* budget.nextPollNotBeforeMs)
+                      .failed(ticket, yield* budget.nextPollNotBeforeMs, protectionAllowance)
                       .pipe(Effect.exit)
                     if (resetPool) yield* runPoolReset
                     if (Exit.isFailure(failExit)) return yield* Effect.failCause(failExit.cause)
@@ -1026,8 +1045,9 @@ export const acquireBrokerObservationRuntime = (
                   }
                   const { snapshot, activityEvidence } = captureExit.value
                   const nextPollNotBeforeMs = yield* budget.nextPollNotBeforeMs
+                  const protectionAllowance = yield* budget.protectionReadAllowance
                   const publication = yield* persistence
-                    .publish(ticket, snapshot, nextPollNotBeforeMs, yield* budget.protectionReadAllowance)
+                    .publish(ticket, snapshot, nextPollNotBeforeMs, protectionAllowance)
                     .pipe(
                       withObservedStage('bayn.broker.observation.publish', { dependency: 'postgresql' }),
                       Effect.result,
@@ -1038,7 +1058,7 @@ export const acquireBrokerObservationRuntime = (
                       BrokerObservationCaptureFailureReason.Publication,
                       'none',
                     )
-                    yield* persistence.failed(ticket, nextPollNotBeforeMs)
+                    yield* persistence.failed(ticket, nextPollNotBeforeMs, protectionAllowance)
                     yield* Effect.logWarning('Broker observation publication failed').pipe(
                       Effect.annotateLogs(brokerPublicationFailureAnnotations(publication.failure)),
                     )
@@ -1051,7 +1071,7 @@ export const acquireBrokerObservationRuntime = (
                       BrokerObservationCaptureFailureReason.None,
                       'none',
                     )
-                    yield* persistence.failed(ticket, nextPollNotBeforeMs)
+                    yield* persistence.failed(ticket, nextPollNotBeforeMs, protectionAllowance)
                     return { _tag: 'Invalidated', nextPollNotBeforeMs } as const
                   }
                   yield* recordCapture(
