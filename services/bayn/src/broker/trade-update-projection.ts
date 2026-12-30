@@ -191,8 +191,9 @@ const paperBracketCancel = (
     order.order_class !== 'bracket' ||
     order.group_id == null ||
     order.asset_class !== 'us_equity' ||
-    order.side !== 'sell' ||
-    (order.position_intent !== undefined && order.position_intent !== 'sell_to_close') ||
+    (order.side !== 'sell' && order.side !== 'buy') ||
+    (order.position_intent !== undefined &&
+      order.position_intent !== (order.side === 'buy' ? 'buy_to_close' : 'sell_to_close')) ||
     order.extended_hours ||
     order.time_in_force !== 'day' ||
     order.type !== order.order_type ||

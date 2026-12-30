@@ -216,7 +216,9 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
     const mandatoryExit =
       source === 'reconciled-position' &&
       target !== undefined &&
-      (target.reason === JevExitReason.ProtectionReleased || target.reason === JevExitReason.MaximumHold) &&
+      (target.reason === JevExitReason.ProtectionReleased ||
+        target.reason === JevExitReason.MaximumHold ||
+        target.reason === JevExitReason.ProtectiveStop) &&
       Result.isSuccess(Schema.decodeUnknownResult(JevExitTargetSchema, strictParseOptions)(target)) &&
       target.evidence.portfolio.purpose === JevPurpose.Manage &&
       target.cycleId === cycle.identity.cycleId &&
@@ -255,6 +257,7 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
         portfolio?.purpose === JevPurpose.Manage &&
         mandatoryExit.observedAt <= observedAt &&
         ((effectiveHoldDueAt !== undefined && observedAt >= effectiveHoldDueAt) ||
+          mandatoryExit.reason === JevExitReason.ProtectiveStop ||
           (mandatoryExit.reason === JevExitReason.ProtectionReleased &&
             portfolio.exitRequestedAt !== null &&
             !portfolio.profitExitRequested))
