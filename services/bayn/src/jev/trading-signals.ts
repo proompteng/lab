@@ -27,7 +27,11 @@ import {
   type XenonSignalOptions,
 } from './xenon-signals'
 import { usdToMicros, type XenonOrderSide } from '../strategy/xenon-intraday-core/signals'
-import { defaultXenonIntradayCorePolicy, isRollingXenonMinute } from '../strategy/xenon-intraday-core/policy'
+import {
+  defaultXenonIntradayCorePolicy,
+  isRollingXenonMinute,
+  xenonWaveBaseHoldMinutes,
+} from '../strategy/xenon-intraday-core/policy'
 import { canFundV60ObservedOrder, priceXenonEntry, type PricedXenonEntry } from './xenon-orders'
 import { entryCapacity } from './entry-capacity'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
@@ -125,7 +129,12 @@ import {
   type JevProtocolMaterial,
   type RetainedVisualJevProtocolSchema,
 } from './protocol'
-import { jevEntryEconomics } from './entry-economics'
+import {
+  buildV60EntryExecutionContext,
+  jevEntryEconomics,
+  jevV60EntryEconomics,
+  type V60SpreadAdmissionMode,
+} from './entry-economics'
 import { jevEntryQuoteIsFresh } from './exit'
 import {
   isSideInPostStopCooldown,
@@ -1410,7 +1419,19 @@ const indexedXenonRequest = (
       )
         return yield* unavailable('Observed Xenon pricing does not belong to this IEX source cut')
     }
-    const wideRecovered = (yield* jevEntryQuoteExclusion(quote)) === JevEntryExclusion.Spread
+    const isV60 = isV60PaperXenonProtocol(observation.protocol)
+    const entryPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
+    const baselineCap = entryPolicy.baselineFlatSpreadCapBps ?? 5
+    const bidMicros = yield* priceNumberToMicros(quote.bidPrice, 'bid', 'DOWN')
+    const askMicros = yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
+    const spreadAdmissionMode: V60SpreadAdmissionMode | undefined = isV60
+      ? (askMicros - bidMicros) * 20_000n > BigInt(baselineCap) * (askMicros + bidMicros)
+        ? 'TRADE_ANCHORED_ACTIVE_TAPE_BYPASS'
+        : 'TIGHT_NATIVE'
+      : undefined
+    const v60HoldMinutes = isV60 ? ctx.order.maxHoldMinutes : undefined
+    const policyBaseHoldMinutes = isV60 ? xenonWaveBaseHoldMinutes(ctx.order.tag) : undefined
+    const wideRecovered = isV60 ? false : (yield* jevEntryQuoteExclusion(quote)) === JevEntryExclusion.Spread
     const spreadBps =
       quote.bidPrice > 0 && quote.askPrice >= quote.bidPrice
         ? ((quote.askPrice - quote.bidPrice) / ((quote.askPrice + quote.bidPrice) / 2)) * 10_000
@@ -1437,8 +1458,15 @@ const indexedXenonRequest = (
       ctx,
       wideRecovered,
       spreadBps,
-      isV60PaperXenonProtocol(observation.protocol),
+      isV60,
       observedQuote,
+      spreadAdmissionMode !== undefined && v60HoldMinutes !== undefined && policyBaseHoldMinutes !== undefined
+        ? {
+            spreadAdmissionMode,
+            effectiveHoldMinutes: v60HoldMinutes,
+            policyBaseHoldMinutes,
+          }
+        : undefined,
     )
     const openingHistory = precomputedOpeningHistory ?? openingHistoryFor(observation, ctx, index)
     if (openingHistory === null)
@@ -1591,7 +1619,39 @@ const indexedXenonRequest = (
                   candidate: candidateState,
                 }),
           }
-    const v60HoldMinutes = isV60PaperXenonProtocol(observation.protocol) ? ctx.order.maxHoldMinutes : undefined
+    const v60Economics =
+      isV60 && v60HoldMinutes !== undefined && policyBaseHoldMinutes !== undefined
+        ? yield* jevV60EntryEconomics({
+            feeAt: snapshot.manifest.observedAt,
+            protocol: observation.protocol,
+            symbol,
+            side: ctx.order.side,
+            bidMicros: BigInt(material.funding.bidMicros),
+            askMicros: BigInt(material.funding.askMicros),
+            capitalMicros: material.funding.capitalMicros,
+            preallocationPlannedNotionalMicros: ctx.order.notionalMicros,
+            maximumHoldingMinutes: v60HoldMinutes,
+            policyBaseHoldingMinutes: policyBaseHoldMinutes,
+          })
+        : undefined
+    if (isV60 && v60Economics === null) {
+      return yield* unavailable(`V60 entry economics cannot size a preallocation estimate for ${symbol}`)
+    }
+    const v60Execution =
+      isV60 && v60HoldMinutes !== undefined && policyBaseHoldMinutes !== undefined && spreadAdmissionMode !== undefined
+        ? yield* buildV60EntryExecutionContext({
+            feeAt: snapshot.manifest.observedAt,
+            protocol: observation.protocol,
+            symbol,
+            side: ctx.order.side,
+            tag: ctx.order.tag,
+            stopBps: ctx.stopBps,
+            observedRanking: ctx.observedRanking === true,
+            spreadAdmissionMode,
+            effectiveHoldingMinutes: v60HoldMinutes,
+            policyBaseHoldingMinutes: policyBaseHoldMinutes,
+          })
+        : undefined
     return yield* prepareEntryInferenceInput({
       ...material,
       chartSource: { ...material.chartSource, bars: built.bars },
@@ -1602,14 +1662,8 @@ const indexedXenonRequest = (
           ? {}
           : {
               task: { ...material.numericalState.task, horizonMinutes: v60HoldMinutes },
-              ...(material.numericalState.entryEconomics === null
-                ? {}
-                : {
-                    entryEconomics: {
-                      ...material.numericalState.entryEconomics,
-                      maximumHoldingMinutes: v60HoldMinutes,
-                    },
-                  }),
+              ...(v60Economics === undefined ? {} : { entryEconomics: v60Economics }),
+              ...(v60Execution === undefined ? {} : { execution: v60Execution }),
             }),
         candidate: {
           ...candidateState,
@@ -1638,6 +1692,11 @@ const buildXenonV59CandidateContext = (
   spreadBps: number,
   preserveRealTimestamps: boolean,
   observedQuote: ObservedMarketQuoteInput | undefined,
+  v60Metadata?: {
+    readonly spreadAdmissionMode: V60SpreadAdmissionMode
+    readonly effectiveHoldMinutes: number
+    readonly policyBaseHoldMinutes: number
+  },
 ): Result.Result<
   {
     readonly context: XenonV59CandidateNumericalContext
@@ -1820,6 +1879,7 @@ const buildXenonV59CandidateContext = (
         spreadBps,
         wideRecovered,
         stopBps: ctx.stopBps,
+        ...(v60Metadata === undefined ? {} : v60Metadata),
       },
     }
     return latestIexBar === undefined ? { context, bars: visibleBars } : { context, bars: visibleBars, latestIexBar }

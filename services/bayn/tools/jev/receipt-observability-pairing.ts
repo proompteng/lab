@@ -604,13 +604,15 @@ export const extractV59CandidateAttribution = (
     tag,
     side,
     sleeveFamily:
+      (jevStateCandidate !== null ? asNonEmptyString(jevStateCandidate['sleeveFamily']) : null) ??
       semantics?.sleeveFamily ??
-      (jevStateCandidate !== null ? asNonEmptyString(jevStateCandidate['sleeveFamily']) : null),
+      null,
     basketRole:
       semantics?.basketRole ?? (jevStateCandidate !== null ? asNonEmptyString(jevStateCandidate['basketRole']) : null),
     sessionWindow:
+      (jevStateCandidate !== null ? asNonEmptyString(jevStateCandidate['sessionWindow']) : null) ??
       semantics?.sessionWindow ??
-      (jevStateCandidate !== null ? asNonEmptyString(jevStateCandidate['sessionWindow']) : null),
+      null,
     sectorCluster: jevStateCandidate !== null ? asNonEmptyString(jevStateCandidate['sectorCluster']) : null,
     originatingMinute,
     signalMinute,

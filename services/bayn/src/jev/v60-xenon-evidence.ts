@@ -14,14 +14,17 @@ import {
   rollingXenonSchedule,
   xenonFlattenMinute,
   xenonP2ExitMinute,
+  xenonWaveBaseHoldMinutes,
 } from '../strategy/xenon-intraday-core/policy'
 import { usdToMicros } from '../strategy/xenon-intraday-core/signals'
 import { computeCausalSessionVwap } from './annotated-chart-renderer'
 import type { VisualBar } from './chart-evidence'
+import { buildV60EntryExecutionContext, jevV60EntryEconomics } from './entry-economics'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { jevSignalWindowEndMs } from './observation-query'
 import { signalIndicatorName, signalPriceMicros, signalWindowStatistics } from './signal-window'
-import { MacroContextSchema } from './v47-equity-policy'
+import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
+import { MacroContextSchema, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
 import {
   isObservedWebullContext,
@@ -399,4 +402,131 @@ export const matchesObservedXenonEvidence = (
     candidate,
   })
   return isDeepStrictEqual(featureInputs.marketContext, market) && isDeepStrictEqual(featureInputs.tapeContext, tape)
+}
+
+const V60EntrySessionSchema = Schema.Struct({
+  observedAt: UtcInstantSchema,
+  minutesSinceOpen: positive,
+  minutesUntilClose: positive,
+})
+const V60EntryTaskSchema = Schema.Struct({
+  horizonMinutes: positive,
+})
+const isV60EntrySession = Schema.is(V60EntrySessionSchema)
+const isV60EntryTask = Schema.is(V60EntryTaskSchema)
+const isJsonRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+const POSITIVE_INT_STRING_PATTERN = /^[1-9][0-9]*$/
+
+/**
+ * Verifies V60 side-aware `entryEconomics`, honest `execution`, and `featureInputs` metadata
+ * against the source quote, session clock, and native protocol. Retained pre-migration V60 records
+ * carrying none of the new markers continue to verify under legacy invariants.
+ */
+export const matchesV60EntrySemantics = (
+  input: Pick<EntryInferenceMaterial, 'chartSource' | 'numericalState' | 'protocol' | 'funding'>,
+  context: XenonV59CandidateNumericalContext,
+): boolean => {
+  const state = input.numericalState
+  const rawEconomics = state['entryEconomics']
+  const rawExecution = state['execution']
+  const { featureInputs } = context
+  const hasNewMarker =
+    (isJsonRecord(rawEconomics) && rawEconomics['schemaVersion'] === 'bayn.v60-entry-economics.v1') ||
+    (isJsonRecord(rawExecution) && rawExecution['schemaVersion'] === 'bayn.v60-entry-execution.v1') ||
+    featureInputs.spreadAdmissionMode !== undefined ||
+    featureInputs.effectiveHoldMinutes !== undefined ||
+    featureInputs.policyBaseHoldMinutes !== undefined
+  if (!hasNewMarker) return true
+
+  if (
+    featureInputs.wideRecovered !== false ||
+    featureInputs.spreadAdmissionMode === undefined ||
+    featureInputs.effectiveHoldMinutes === undefined ||
+    featureInputs.policyBaseHoldMinutes === undefined ||
+    !isJsonRecord(rawEconomics) ||
+    !isJsonRecord(rawExecution) ||
+    typeof input.funding !== 'object' ||
+    input.funding === null ||
+    !POSITIVE_INT_STRING_PATTERN.test(input.funding.bidMicros) ||
+    !POSITIVE_INT_STRING_PATTERN.test(input.funding.askMicros) ||
+    !POSITIVE_INT_STRING_PATTERN.test(input.funding.capitalMicros)
+  ) {
+    return false
+  }
+  const session = state['session']
+  const task = state['task']
+  if (!isV60EntrySession(session) || !isV60EntryTask(task)) return false
+
+  const bidMicros = BigInt(input.funding.bidMicros)
+  const askMicros = BigInt(input.funding.askMicros)
+  if (askMicros < bidMicros) return false
+
+  const tradeAnchoredPolicy = tradeAnchoredEntryPolicyForProtocol(input.protocol)
+  const baselineFlatSpreadCapBps = tradeAnchoredPolicy.baselineFlatSpreadCapBps ?? 5
+  const exceedsBaseline = (askMicros - bidMicros) * 20_000n > BigInt(baselineFlatSpreadCapBps) * (askMicros + bidMicros)
+  const expectedSpreadMode = exceedsBaseline ? 'TRADE_ANCHORED_ACTIVE_TAPE_BYPASS' : 'TIGHT_NATIVE'
+  const bypassEligible =
+    isTradeAnchoredEntryPolicyV2(tradeAnchoredPolicy) &&
+    tradeAnchoredPolicy.allowSpreadBypassOnActiveTape &&
+    tradeAnchoredPolicy.megaCapAdvTierSymbols.includes(input.chartSource.symbol) &&
+    !tradeAnchoredPolicy.excludedSparseSymbols.includes(input.chartSource.symbol)
+  if (
+    featureInputs.spreadAdmissionMode !== expectedSpreadMode ||
+    (exceedsBaseline && (input.funding.tradeAnchoredContext === undefined || !bypassEligible))
+  ) {
+    return false
+  }
+
+  const totalSessionMinutes = Math.round(session.minutesSinceOpen + session.minutesUntilClose)
+  const expectedHoldMinutes = effectiveXenonHoldMinutes({
+    tag: context.tag,
+    effectiveMinute: context.signalMinute,
+    totalMinutes: totalSessionMinutes,
+  })
+  const expectedBaseHold = xenonWaveBaseHoldMinutes(context.tag)
+  if (
+    expectedHoldMinutes <= 0 ||
+    featureInputs.effectiveHoldMinutes !== expectedHoldMinutes ||
+    featureInputs.policyBaseHoldMinutes !== expectedBaseHold ||
+    task.horizonMinutes !== expectedHoldMinutes
+  ) {
+    return false
+  }
+
+  const expectedExecution = buildV60EntryExecutionContext({
+    feeAt: session.observedAt,
+    protocol: input.protocol,
+    symbol: input.chartSource.symbol,
+    side: context.side,
+    tag: context.tag,
+    stopBps: context.stopBps,
+    observedRanking: featureInputs.observedMarket !== undefined,
+    spreadAdmissionMode: expectedSpreadMode,
+    effectiveHoldingMinutes: expectedHoldMinutes,
+    policyBaseHoldingMinutes: expectedBaseHold,
+  })
+  if (Result.isFailure(expectedExecution) || !isDeepStrictEqual(rawExecution, expectedExecution.success)) {
+    return false
+  }
+
+  const rawPlanned = rawEconomics['preallocationPlannedNotionalMicros']
+  if (typeof rawPlanned !== 'string' || !POSITIVE_INT_STRING_PATTERN.test(rawPlanned)) return false
+  const expectedEconomics = jevV60EntryEconomics({
+    feeAt: session.observedAt,
+    protocol: input.protocol,
+    symbol: input.chartSource.symbol,
+    side: context.side,
+    bidMicros,
+    askMicros,
+    capitalMicros: input.funding.capitalMicros,
+    preallocationPlannedNotionalMicros: BigInt(rawPlanned),
+    maximumHoldingMinutes: expectedHoldMinutes,
+    policyBaseHoldingMinutes: expectedBaseHold,
+  })
+  return (
+    Result.isSuccess(expectedEconomics) &&
+    expectedEconomics.success !== null &&
+    isDeepStrictEqual(rawEconomics, expectedEconomics.success)
+  )
 }

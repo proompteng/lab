@@ -12,9 +12,10 @@ import {
 } from './annotated-chart-renderer'
 import type { VisualBar } from './chart-evidence'
 import { JevContractError } from './contract'
+import { V60SpreadAdmissionModeSchema } from './entry-economics'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { usesXenonJevSystemOneFilter } from './protocol-features'
-import { matchesObservedXenonEvidence } from './v60-xenon-evidence'
+import { matchesObservedXenonEvidence, matchesV60EntrySemantics } from './v60-xenon-evidence'
 import { XenonMarketContextAnySchema, isMarketContextWithBenchmarkTechnical } from './xenon-market-context'
 import { XenonTapeContextAnySchema, isTapeContextWithOrderFlow } from './xenon-tape-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
@@ -76,6 +77,9 @@ export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
     spreadBps: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
     wideRecovered: Schema.Boolean,
     stopBps: Schema.Finite.check(Schema.isGreaterThan(0)),
+    spreadAdmissionMode: Schema.optionalKey(V60SpreadAdmissionModeSchema),
+    effectiveHoldMinutes: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThan(0))),
+    policyBaseHoldMinutes: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThan(0))),
   }),
 })
 
@@ -216,6 +220,15 @@ const extractXenonChartParameters = (
       )
     }
     const v60Chart = isV60PaperXenonProtocol(input.protocol)
+    const hasV60SemanticFields =
+      context.featureInputs.spreadAdmissionMode !== undefined ||
+      context.featureInputs.effectiveHoldMinutes !== undefined ||
+      context.featureInputs.policyBaseHoldMinutes !== undefined
+    if (!v60Chart && hasV60SemanticFields) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'V60 entry semantics fields require bayn.jev.protocol.v60 PAPER' }),
+      )
+    }
     const referencePrice = Number(context.entryPriceMicros) / 1_000_000
     const stopPrice = Number(context.stopPriceMicros) / 1_000_000
     const favorableExcursionPrice = computeXenonBoundedExcursionPrice(referencePrice, context.side, context.stopBps)
@@ -258,6 +271,11 @@ const extractXenonChartParameters = (
       if (firstInLookback === -1 || lastInLookback === -1) {
         return yield* Result.fail(
           new JevContractError({ message: 'Xenon v60 chart contains no bars in lookback window' }),
+        )
+      }
+      if (!matchesV60EntrySemantics(input, context)) {
+        return yield* Result.fail(
+          new JevContractError({ message: 'V60 entry economics, execution, or state semantics do not reproduce' }),
         )
       }
       if (
@@ -403,6 +421,7 @@ export const buildV59XenonJevRequestFromEntryInput = (
       pngBase64: rendered.dataBase64,
       pngHash: rendered.pngHash,
       questionSet,
+      signalMinute: context.signalMinute,
     })
     const policyHash =
       questionSet === 'v60_order_flow'
