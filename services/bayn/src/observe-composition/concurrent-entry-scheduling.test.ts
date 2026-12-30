@@ -11,7 +11,9 @@ import {
   PositionSide,
   type BrokerReadShape,
 } from '../broker/alpaca/model'
+import { compareOpeningCash } from '../reconciliation/algebra'
 import { readStableBrokerSnapshot } from '../reconciliation/broker-history'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { BrokerEnvironment } from '../broker/identity'
 import { makeRuntimeProvenanceResult } from '../contracts'
@@ -22,18 +24,26 @@ import { CycleDecisionBuildError } from '../cycle/runner/model'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { CycleStore, type CycleStoreShape } from '../cycle/store/model'
 import { advanceExecutionOnce } from '../execution/advance'
-import { Authority } from '../execution/contracts'
 import {
-  decideExecutionControllerActivation,
-  type ExecutionControllerState,
-} from '../execution/controller'
-import {
-  ExecutionControllerOutcome,
-} from '../execution/controller-status'
+  Authority,
+  KillState,
+  OrderSide,
+  OrderStatus,
+  OrderType,
+  ReconciliationStatus,
+  TimeInForce,
+} from '../execution/contracts'
+import { decideExecutionControllerActivation, type ExecutionControllerState } from '../execution/controller'
+import { ExecutionControllerOutcome } from '../execution/controller-status'
 import { MarketChangeReason, marketChangedEventId } from '../execution/events'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { WriterFence } from '../execution/writer-fence'
-import { defaultBaynFeatureFlags, resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
+import {
+  defaultBaynFeatureFlags,
+  resolveBaynFeatureFlagsOverride,
+  type BaynFeatureFlags,
+} from '../feature-flags/catalog'
+import { BaynFeatureFlagsService } from '../feature-flags/service'
 import { canonicalHashV1Result } from '../hash'
 import { JevBatchPlanVersion } from '../jev/batch'
 import { JevBatchStore } from '../jev/batch-evaluation'
@@ -248,7 +258,11 @@ describe('concurrent entry deferral predicates', () => {
     }
   })
 
-  test('caps active-unbound deferral at unusedEntryExpiresAt and invalidates on state/broker/authority changes', () => {
+  test('caps active-unbound deferral at unusedEntryExpiresAt and invalidates on state/broker/authority/flag changes', () => {
+    const baseFlagsKey = jevAbstentionFeatureFlagsKey(defaultBaynFeatureFlags)
+    const flippedFlagsKey = jevAbstentionFeatureFlagsKey(
+      resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true }),
+    )
     const deferral = deriveConcurrentEntryDeferral({
       kind: 'active-unbound',
       cycle: activeCycle,
@@ -260,10 +274,12 @@ describe('concurrent entry deferral predicates', () => {
       observedAt: '2026-12-30T15:31:15.000Z',
       boundCycles: [boundCycle],
       reconciliation: baseRecon,
+      expectedAuthorityGenerationHash: generationHash,
+      featureFlagsKey: baseFlagsKey,
     })
     expect(deferral).toBeDefined()
     expect(deferral!.wakeAt).toBe(utcInstantFromEpochMillis(unusedEntryExpiresAt(activeCycle)))
-    const recon = reconciliationDeferralContext(baseRecon)!
+    const recon = reconciliationDeferralContext(baseRecon, generationHash)!
     const validInput = {
       nowMs: Date.parse('2026-12-30T15:31:30.000Z'),
       cycleId: activeCycle.identity.cycleId,
@@ -271,19 +287,139 @@ describe('concurrent entry deferral predicates', () => {
       unboundExpiresAtMs: unusedEntryExpiresAt(activeCycle),
       boundCycleKey: `${boundCycle.identity.cycleId}:${boundCycle.stateVersion}`,
       reconciliation: recon,
+      featureFlagsKey: baseFlagsKey,
     }
     expect(isConcurrentEntryDeferralValid(deferral, validInput)).toBe(true)
     expect(isConcurrentEntryDeferralValid(deferral, { ...validInput, nowMs: deferral!.wakeAtMs })).toBe(false)
+    expect(isConcurrentEntryDeferralValid(deferral, { ...validInput, unboundExpiresAtMs: validInput.nowMs })).toBe(
+      false,
+    )
+    expect(isConcurrentEntryDeferralValid(deferral, { ...validInput, unboundExpiresAtMs: Number.NaN })).toBe(false)
     expect(isConcurrentEntryDeferralValid(deferral, { ...validInput, cycleStateVersion: 2 })).toBe(false)
     expect(isConcurrentEntryDeferralValid(deferral, { ...validInput, boundCycleKey: 'changed' })).toBe(false)
+    expect(isConcurrentEntryDeferralValid(deferral, { ...validInput, featureFlagsKey: flippedFlagsKey })).toBe(false)
     expect(
-      isConcurrentEntryDeferralValid(deferral, { ...validInput, reconciliation: { ...recon, brokerStateHash: 'f'.repeat(64) } }),
+      isConcurrentEntryDeferralValid(deferral, {
+        ...validInput,
+        reconciliation: { ...recon, brokerStateHash: 'f'.repeat(64) },
+      }),
     ).toBe(false)
     expect(
-      isConcurrentEntryDeferralValid(deferral, { ...validInput, reconciliation: { ...recon, authorityVersion: recon.authorityVersion + 1 } }),
+      isConcurrentEntryDeferralValid(deferral, {
+        ...validInput,
+        reconciliation: { ...recon, authorityVersion: recon.authorityVersion + 1 },
+      }),
+    ).toBe(false)
+    expect(
+      isConcurrentEntryDeferralValid(deferral, {
+        ...validInput,
+        reconciliation: { ...recon, authorityUpdatedAt: '2026-12-30T15:31:20.000Z' },
+      }),
     ).toBe(false)
 
-    // Timestamp-only broker refreshes preserve brokerStateHash; economic changes invalidate it.
+    // Bound or non-Active cycles cannot derive an active-unbound deferral.
+    expect(
+      deriveConcurrentEntryDeferral({
+        kind: 'active-unbound',
+        cycle: boundCycle,
+        readiness: {
+          reason: DecisionReadinessReason.SignalWindowObserved,
+          message: 'bound',
+          availableAt: '2026-12-30T15:46:01.000Z',
+        },
+        observedAt: '2026-12-30T15:31:15.000Z',
+        boundCycles: [],
+        reconciliation: baseRecon,
+      }),
+    ).toBeUndefined()
+    expect(
+      deriveConcurrentEntryDeferral({
+        kind: 'active-unbound',
+        cycle: { ...activeCycle, state: CycleState.Blocked },
+        readiness: {
+          reason: DecisionReadinessReason.SignalWindowObserved,
+          message: 'blocked',
+          availableAt: '2026-12-30T15:46:01.000Z',
+        },
+        observedAt: '2026-12-30T15:31:15.000Z',
+        boundCycles: [],
+        reconciliation: baseRecon,
+      }),
+    ).toBeUndefined()
+
+    // Non-exact, inexact accounting, unknown counts, and non-execution/killed/mismatched authority return undefined.
+    const authority = baseRecon.riskContext.authority!
+    const authorityObservedAt = baseRecon.riskContext.authorityObservedAt!
+    const invalidCases: readonly (typeof baseRecon)[] = [
+      {
+        ...baseRecon,
+        report: {
+          ...baseRecon.report,
+          reconciliation: { ...baseRecon.report.reconciliation, status: ReconciliationStatus.Discrepancy },
+        },
+      },
+      {
+        ...baseRecon,
+        brokerState: {
+          ...baseRecon.brokerState,
+          reconciliation: { ...baseRecon.brokerState.reconciliation, status: ReconciliationStatus.Discrepancy },
+        },
+      },
+      {
+        ...baseRecon,
+        report: { ...baseRecon.report, metrics: { ...baseRecon.report.metrics, accountingExact: false } },
+      },
+      {
+        ...baseRecon,
+        riskContext: { ...baseRecon.riskContext, unknownMutationCount: 1 },
+      },
+      {
+        ...baseRecon,
+        brokerState: { ...baseRecon.brokerState, unknownOrderCount: 1 },
+      },
+      {
+        ...baseRecon,
+        riskContext: {
+          tradingDate: baseRecon.riskContext.tradingDate,
+          unknownMutationCount: baseRecon.riskContext.unknownMutationCount,
+          dailyTradedNotionalMicros: baseRecon.riskContext.dailyTradedNotionalMicros,
+          dayStartEquityMicros: baseRecon.riskContext.dayStartEquityMicros,
+          peakEquityMicros: baseRecon.riskContext.peakEquityMicros,
+          authority: null,
+          authorityObservedAt: null,
+        },
+      },
+      {
+        ...baseRecon,
+        riskContext: {
+          tradingDate: baseRecon.riskContext.tradingDate,
+          unknownMutationCount: baseRecon.riskContext.unknownMutationCount,
+          dailyTradedNotionalMicros: baseRecon.riskContext.dailyTradedNotionalMicros,
+          dayStartEquityMicros: baseRecon.riskContext.dayStartEquityMicros,
+          peakEquityMicros: baseRecon.riskContext.peakEquityMicros,
+          authorityObservedAt,
+          authority: { ...authority, effective: Authority.Observe, kill: KillState.Active, reason: 'stopped' },
+        },
+      },
+      {
+        ...baseRecon,
+        riskContext: {
+          tradingDate: baseRecon.riskContext.tradingDate,
+          unknownMutationCount: baseRecon.riskContext.unknownMutationCount,
+          dailyTradedNotionalMicros: baseRecon.riskContext.dailyTradedNotionalMicros,
+          dayStartEquityMicros: baseRecon.riskContext.dayStartEquityMicros,
+          peakEquityMicros: baseRecon.riskContext.peakEquityMicros,
+          authorityObservedAt,
+          authority: { ...authority, maximum: Authority.Observe, effective: Authority.Observe },
+        },
+      },
+    ]
+    for (const invalid of invalidCases) {
+      expect(reconciliationDeferralContext(invalid, generationHash)).toBeUndefined()
+    }
+    expect(reconciliationDeferralContext(baseRecon, '0'.repeat(64))).toBeUndefined()
+
+    // Timestamp-only broker refreshes preserve brokerStateHash; every economic/control key invalidates it.
     const timestampRefreshed = reconciliationResultAt(
       '2026-12-30T15:31:25.000Z',
       0,
@@ -293,23 +429,111 @@ describe('concurrent entry deferral predicates', () => {
       Authority.Execution,
     )
     expect(reconciliationDeferralContext(timestampRefreshed)!.brokerStateHash).toBe(recon.brokerStateHash)
-    const equityChanged = {
-      ...timestampRefreshed,
-      brokerState: {
-        ...timestampRefreshed.brokerState,
-        account: { ...timestampRefreshed.brokerState.account, equityMicros: '1001000000' },
+    const mutations = [
+      {
+        ...timestampRefreshed,
+        brokerState: {
+          ...timestampRefreshed.brokerState,
+          account: { ...timestampRefreshed.brokerState.account, equityMicros: '1001000000' },
+        },
       },
+      {
+        ...timestampRefreshed,
+        brokerState: {
+          ...timestampRefreshed.brokerState,
+          account: { ...timestampRefreshed.brokerState.account, buyingPowerMicros: '999000000' },
+        },
+      },
+      {
+        ...timestampRefreshed,
+        brokerState: {
+          ...timestampRefreshed.brokerState,
+          account: { ...timestampRefreshed.brokerState.account, cashMicros: '999000000' },
+        },
+      },
+      reconciliationResultAt(
+        '2026-12-30T15:31:25.000Z',
+        0,
+        0,
+        [heldPosition({ symbol: 'MSFT', quantityAtoms: '2000000000', observedAt: '2026-12-30T15:31:25.000Z' })],
+        [],
+        Authority.Execution,
+      ),
+      reconciliationResultAt(
+        '2026-12-30T15:31:25.000Z',
+        0,
+        0,
+        [
+          heldPosition({
+            symbol: 'MSFT',
+            quantityAtoms: '1000000000',
+            marketPriceMicros: '101000000',
+            observedAt: '2026-12-30T15:31:25.000Z',
+          }),
+        ],
+        [],
+        Authority.Execution,
+      ),
+      reconciliationResultAt(
+        '2026-12-30T15:31:25.000Z',
+        0,
+        0,
+        [heldPosition({ symbol: 'MSFT', quantityAtoms: '1000000000', observedAt: '2026-12-30T15:31:25.000Z' })],
+        [
+          {
+            schemaVersion: 'bayn.order.v3',
+            accountId,
+            brokerOrderId: 'order-1',
+            clientOrderId: 'client-1',
+            intentId: '5'.repeat(64),
+            symbol: 'MSFT',
+            side: OrderSide.Sell,
+            orderType: OrderType.StopLimit,
+            timeInForce: TimeInForce.Day,
+            quantityAtoms: '1000000000',
+            filledQuantityAtoms: '0',
+            limitPriceMicros: '95000000',
+            stopPriceMicros: '96000000',
+            status: OrderStatus.New,
+            observedAt: '2026-12-30T15:31:25.000Z',
+          },
+        ],
+        Authority.Execution,
+      ),
+      {
+        ...timestampRefreshed,
+        brokerState: { ...timestampRefreshed.brokerState, accountingHash: '9'.repeat(64) },
+      },
+      {
+        ...timestampRefreshed,
+        riskContext: { ...timestampRefreshed.riskContext, dayStartEquityMicros: '999000000' },
+      },
+      {
+        ...timestampRefreshed,
+        riskContext: { ...timestampRefreshed.riskContext, peakEquityMicros: '1005000000' },
+      },
+      {
+        ...timestampRefreshed,
+        riskContext: { ...timestampRefreshed.riskContext, dailyTradedNotionalMicros: '1000000' },
+      },
+      {
+        ...timestampRefreshed,
+        sessionStoppedSides: [{ symbol: 'NVDA', side: 'LONG' as const }],
+      },
+      {
+        ...timestampRefreshed,
+        sessionIncompleteSymbols: ['NVDA'],
+      },
+      {
+        ...timestampRefreshed,
+        sessionClosedRoundTripsError: { _tag: 'SessionReentryError' as const, message: 'missing fill' },
+      },
+    ]
+    for (const mutated of mutations) {
+      const ctx = reconciliationDeferralContext(mutated)
+      expect(ctx).toBeDefined()
+      expect(ctx!.brokerStateHash).not.toBe(recon.brokerStateHash)
     }
-    expect(reconciliationDeferralContext(equityChanged)!.brokerStateHash).not.toBe(recon.brokerStateHash)
-    const positionChanged = reconciliationResultAt(
-      '2026-12-30T15:31:25.000Z',
-      0,
-      0,
-      [heldPosition({ symbol: 'MSFT', quantityAtoms: '2000000000', observedAt: '2026-12-30T15:31:25.000Z' })],
-      [],
-      Authority.Execution,
-    )
-    expect(reconciliationDeferralContext(positionChanged)!.brokerStateHash).not.toBe(recon.brokerStateHash)
   })
 })
 
@@ -375,10 +599,7 @@ describe('Jev runtime abstention consumption, lazy Xenon history, and checkpoint
     const native = nativeJevFixture(JevPurpose.Entry, utcInstantFromEpochMillis(nowMs))
     let historyLoads = 0
     const tracker = makeConsumedJevAbstentionTracker()
-    const runWith = (options: {
-      readonly pendingIds?: readonly string[]
-      readonly admissionDeadlineAt: number
-    }) => {
+    const runWith = (options: { readonly pendingIds?: readonly string[]; readonly admissionDeadlineAt: number }) => {
       const pendingPlan = {
         batchId: 'f'.repeat(64),
         cycleId: native.input.cycleId,
@@ -652,7 +873,10 @@ describe('Jev runtime abstention consumption, lazy Xenon history, and checkpoint
     )
     expect(Exit.isFailure(exit)).toBe(true)
     if (Exit.isSuccess(exit)) throw new Error('Co-held abstention must stay armed')
-    const error = exit.cause.reasons.length === 1 && exit.cause.reasons[0]?._tag === 'Fail' ? exit.cause.reasons[0].error : undefined
+    const error =
+      exit.cause.reasons.length === 1 && exit.cause.reasons[0]?._tag === 'Fail'
+        ? exit.cause.reasons[0].error
+        : undefined
     expect(error).toMatchObject({
       _tag: 'ObserveDecisionAwaitingSignal',
       readiness: {
@@ -660,9 +884,9 @@ describe('Jev runtime abstention consumption, lazy Xenon history, and checkpoint
         availableAt: nextGraceDueAt,
       },
     })
-    expect(tracker.isConsumed(batchId, jevAbstentionFeatureFlagsKey(defaultBaynFeatureFlags), decidedAtMs + 1_000)).toBe(
-      true,
-    )
+    expect(
+      tracker.isConsumed(batchId, jevAbstentionFeatureFlagsKey(defaultBaynFeatureFlags), decidedAtMs + 1_000),
+    ).toBe(true)
   })
 
   test('does not mark a completed Jev batch consumed when selectedSymbols is non-empty and hits a transient wait', async () => {
@@ -784,9 +1008,9 @@ describe('Jev runtime abstention consumption, lazy Xenon history, and checkpoint
       ),
     )
     expect(Exit.isFailure(exit)).toBe(true)
-    expect(tracker.isConsumed(batchId, jevAbstentionFeatureFlagsKey(defaultBaynFeatureFlags), decidedAtMs + 1_000)).toBe(
-      false,
-    )
+    expect(
+      tracker.isConsumed(batchId, jevAbstentionFeatureFlagsKey(defaultBaynFeatureFlags), decidedAtMs + 1_000),
+    ).toBe(false)
   })
 })
 
@@ -801,6 +1025,11 @@ describe('real recovery driver + Restate controller concurrent entry scheduling'
     readonly firstAvailableAt?: string
     readonly awaitingDurableInferenceResult?: true
     readonly mutateBrokerAfterTick?: number
+    readonly mutateBuyingPowerAfterTick?: number
+    readonly mutateAuthorityVersionAfterTick?: number
+    readonly mutateAccountingHashAfterTick?: number
+    readonly triggerDrawdownAfterTick?: number
+    readonly flipFeatureFlagAfterTick?: number
     readonly triggerProtectionExitAfterTick?: number
     readonly discoveryOnly?: boolean
   }) => {
@@ -858,13 +1087,23 @@ describe('real recovery driver + Restate controller concurrent entry scheduling'
           updatedAt: options.unboundCreatedAt,
         })
     let nowMs = Date.parse(options.unboundCreatedAt) + 2_000
-    let equityMicros = 100_000_000_000
+    const initialEquityMicros = 100_000_000_000
+    const openingCashMicros = '50000000000'
+    let equityMicros = initialEquityMicros
+    let buyingPowerMicros = 100_000_000_000
+    let openingCashObservedAt = '2026-12-30T14:00:00.000Z'
+    let authorityVersion = 1
+    let currentFeatureFlags: BaynFeatureFlags = defaultBaynFeatureFlags
     let buildDecisionCalls = 0
     let acquireCalls = 0
     let blockedIds: string[] = []
     let protectionChecks = 0
     let protectionExitTriggered = false
     let latestWindowEndCalls = 0
+    let readAuthoritySlotCalls = 0
+    let reconcileCalls = 0
+    const distinctReconciledStateHashes = new Set<string>()
+    const distinctAccountingHashes = new Set<string>()
     const observations: unknown[] = []
     let lastAdvanceError: string | undefined
     const services = makeExactReconciliationServices(Authority.Execution)
@@ -882,12 +1121,26 @@ describe('real recovery driver + Restate controller concurrent entry scheduling'
         ...base,
         brokerState: {
           ...base.brokerState,
-          account: { ...base.brokerState.account, equityMicros: String(equityMicros) },
+          account: {
+            ...base.brokerState.account,
+            cashMicros: openingCashMicros,
+            equityMicros: String(equityMicros),
+            buyingPowerMicros: String(buyingPowerMicros),
+          },
         },
-        riskContext: { ...base.riskContext, tradingDate: isoDate('2026-12-30') },
+        riskContext: {
+          ...base.riskContext,
+          tradingDate: isoDate('2026-12-30'),
+          dayStartEquityMicros: String(initialEquityMicros),
+          peakEquityMicros: String(initialEquityMicros),
+          authority: {
+            ...base.riskContext.authority!,
+            version: authorityVersion,
+          },
+        },
       }
     }
-    let lastCutEquityMicros = equityMicros
+    let lastCutRevision = 1
     let cutGeneration = 1
     const baseAccountRead = services.brokerRead.account
     const executionStore: typeof services.executionStore = {
@@ -898,36 +1151,113 @@ describe('real recovery driver + Restate controller concurrent entry scheduling'
           valuationId: '3'.repeat(64),
           accountId,
           sourceHash: '4'.repeat(64),
-          cashMicros: '1000000000',
-          longMarketValueMicros: '400000000',
+          cashMicros: openingCashMicros,
+          longMarketValueMicros: String(equityMicros - Number(openingCashMicros)),
           shortMarketValueMicros: '0',
           equityMicros: String(equityMicros),
           asOf: utcInstantFromEpochMillis(nowMs),
         })),
       readAuthorityState: Effect.sync(() => currentReconciliation().riskContext.authority!),
-      reconcile: (id, snapshot) =>
-        services.executionStore.reconcile(id, snapshot).pipe(
-          Effect.map((result) => ({
-            ...result,
-            persisted: {
-              ...result.persisted,
-              reconciliation: {
-                ...result.persisted.reconciliation,
-                reconciledAt: utcInstantFromEpochMillis(nowMs),
-              },
-              riskContext: {
-                ...result.persisted.riskContext,
-                tradingDate: isoDate('2026-12-30'),
-              },
-            },
-          })),
+      reconcile: (_id, snapshotEffect) =>
+        snapshotEffect.pipe(
+          Effect.flatMap((snapshot) =>
+            Effect.gen(function* () {
+              reconcileCalls += 1
+              const stateHash = yield* Effect.fromResult(
+                reconciledStateHash({
+                  account: snapshot.account,
+                  positions: snapshot.positions,
+                  positionsObservedAt: snapshot.positionsObservedAt,
+                  orders: snapshot.orders,
+                  ordersObservedAt: snapshot.ordersObservedAt,
+                  accountingHash: '0'.repeat(64),
+                }),
+              )
+              distinctReconciledStateHashes.add(stateHash)
+              const evaluated = yield* Effect.fromResult(
+                compareOpeningCash({
+                  accountId,
+                  openingCash: { cash_micros: openingCashMicros, observed_at: openingCashObservedAt },
+                  transactions: [],
+                  fillExecutionTimes: new Map(),
+                  fees: [],
+                  brokerFeeAccruals: [],
+                  cashReportingOffsetMicros: '0',
+                  cashSettlementDeltaMicros: '0',
+                  brokerCashSettlements: [],
+                  brokerFeeCashDeltaMicros: '0',
+                  receipts: [],
+                  ledgerExact: true,
+                  snapshot,
+                  intents: [],
+                  durableFills: [],
+                  projectedPositions: [{ symbol: 'MSFT', quantityAtoms: '1000000000', costBasisMicros: '400000000' }],
+                }),
+              )
+              distinctAccountingHashes.add(evaluated.accountingHash)
+              const status =
+                evaluated.comparison.discrepancies.length === 0 && evaluated.comparison.metrics.accountingExact
+                  ? ReconciliationStatus.Exact
+                  : ReconciliationStatus.Discrepancy
+              const reconciledAtInstant = utcInstantFromEpochMillis(nowMs)
+              const authority = currentReconciliation().riskContext.authority!
+              const reconciliationId = Result.getOrThrow(
+                canonicalHashV1Result({
+                  reconciliationId: reconcileCalls,
+                  stateHash: evaluated.comparison.observedHash,
+                }),
+              )
+              const contentHash = Result.getOrThrow(
+                canonicalHashV1Result({
+                  reconciliationId,
+                  expectedHash: evaluated.comparison.expectedHash,
+                  observedHash: evaluated.comparison.observedHash,
+                  status,
+                  reconciledAt: reconciledAtInstant,
+                }),
+              )
+              return {
+                snapshot,
+                persisted: {
+                  equityFees: [],
+                  reentryFills: [],
+                  accountingHash: evaluated.accountingHash,
+                  reconciliation: {
+                    schemaVersion: 'bayn.paper-reconciliation.v1' as const,
+                    reconciliationId,
+                    accountId,
+                    status,
+                    expectedHash: evaluated.comparison.expectedHash,
+                    observedHash: evaluated.comparison.observedHash,
+                    contentHash,
+                    discrepancies: [],
+                    reconciledAt: reconciledAtInstant,
+                  },
+                  metrics: evaluated.comparison.metrics,
+                  riskContext: {
+                    tradingDate: isoDate('2026-12-30'),
+                    authority,
+                    authorityObservedAt: reconciledAtInstant,
+                    unknownMutationCount: 0,
+                    dailyTradedNotionalMicros: '0',
+                    dayStartEquityMicros: String(initialEquityMicros),
+                    peakEquityMicros: String(initialEquityMicros),
+                  },
+                },
+              }
+            }).pipe(Effect.orDie),
+          ),
         ),
     }
     const doc = makeV60BoundDoc(policyHash, calendar, utcInstantFromEpochMillis(openMs + 61 * 60_000))
     const store: CycleStoreShape = cycleStoreFixture({
       readDecisionDocument: (id) =>
         Effect.succeed(id === heldCycle.identity.cycleId ? Option.some(doc as never) : Option.none()),
-      readAuthoritySlot: () => Effect.succeed(Option.some(entryCycle ?? heldCycle)),
+      readAuthoritySlot: () =>
+        Effect.sync(() => {
+          readAuthoritySlotCalls += 1
+          return Option.some(entryCycle ?? heldCycle)
+        }),
       readUnfinished: () => Effect.succeed(entryCycle === undefined ? [heldCycle] : [heldCycle, entryCycle]),
       acquire: (acquired, at) =>
         Effect.sync(() => {
@@ -964,7 +1294,10 @@ describe('real recovery driver + Restate controller concurrent entry scheduling'
           ...res,
           value: {
             ...res.value,
+            cashMicros: openingCashMicros,
             equityMicros: String(equityMicros),
+            lastEquityMicros: String(initialEquityMicros),
+            buyingPowerMicros: String(buyingPowerMicros),
             observedAt: utcInstantFromEpochMillis(nowMs),
           },
           evidence: { ...res.evidence, observedAt: utcInstantFromEpochMillis(nowMs) },
@@ -984,9 +1317,9 @@ describe('real recovery driver + Restate controller concurrent entry scheduling'
               quantityAtoms: '1000000000',
               averageEntryPriceMicros: '400000000',
               costBasisMicros: '400000000',
-              marketPriceMicros: '400000000',
-              marketValueMicros: '400000000',
-              unrealizedPnlMicros: '0',
+              marketPriceMicros: String(equityMicros - Number(openingCashMicros)),
+              marketValueMicros: String(equityMicros - Number(openingCashMicros)),
+              unrealizedPnlMicros: String(equityMicros - Number(openingCashMicros) - 400_000_000),
               observedAt: utcInstantFromEpochMillis(nowMs),
             },
           ],
@@ -1040,7 +1373,7 @@ describe('real recovery driver + Restate controller concurrent entry scheduling'
           Effect.catchTag('ReconciliationError', (cause) => Effect.die(cause)),
           Effect.map((snapshot) => {
             const gen = cutGeneration
-            lastCutEquityMicros = equityMicros
+            lastCutRevision = gen
             return {
               snapshot,
               cut: {
@@ -1051,8 +1384,12 @@ describe('real recovery driver + Restate controller concurrent entry scheduling'
             }
           }),
         ),
-        isReconciliationCurrent: () => Effect.sync(() => equityMicros === lastCutEquityMicros),
+        isReconciliationCurrent: () => Effect.sync(() => cutGeneration === lastCutRevision),
       },
+    }
+    const featureFlagsClient = {
+      evaluateBoolean: () => Effect.succeed(false),
+      snapshot: Effect.sync(() => currentFeatureFlags),
     }
     const mockBound = spyOn(boundExecutionModule, 'executeBoundExecutionCycle')
     mockBound.mockImplementation(() => {
@@ -1096,7 +1433,10 @@ describe('real recovery driver + Restate controller concurrent entry scheduling'
           strategyProtocolHash: heldCycle.identity.strategyProtocolHash,
         },
         policy,
-        { _tag: 'Mutation', executionProgram: { recordReconciliation: () => Effect.void, invalidateBrokerState: Effect.void } as never },
+        {
+          _tag: 'Mutation',
+          executionProgram: { recordReconciliation: () => Effect.void, invalidateBrokerState: Effect.void } as never,
+        },
         () =>
           Effect.gen(function* () {
             buildDecisionCalls += 1
@@ -1160,6 +1500,7 @@ describe('real recovery driver + Restate controller concurrent entry scheduling'
       const driverInstance = await Effect.runPromise(
         driver.pipe(
           Effect.provideService(BrokerRead, brokerRead),
+          Effect.provideService(BaynFeatureFlagsService, featureFlagsClient),
           Effect.provideService(CycleStore, store),
           withExecutionStores(executionStore),
           withFixtureIntentStore(noProtection),
@@ -1193,6 +1534,7 @@ describe('real recovery driver + Restate controller concurrent entry scheduling'
                     }),
                   ),
                   Effect.provideService(BrokerRead, brokerRead),
+                  Effect.provideService(BaynFeatureFlagsService, featureFlagsClient),
                   Effect.provideService(CycleStore, store),
                   withExecutionStores(executionStore),
                   withFixtureIntentStore(noProtection),
@@ -1258,6 +1600,34 @@ describe('real recovery driver + Restate controller concurrent entry scheduling'
           cutGeneration += 1
         }
         if (
+          options.mutateBuyingPowerAfterTick !== undefined &&
+          state.nextSequence === options.mutateBuyingPowerAfterTick
+        ) {
+          buyingPowerMicros -= 1_000_000
+          cutGeneration += 1
+        }
+        if (
+          options.mutateAuthorityVersionAfterTick !== undefined &&
+          state.nextSequence === options.mutateAuthorityVersionAfterTick
+        ) {
+          authorityVersion += 1
+          cutGeneration += 1
+        }
+        if (
+          options.mutateAccountingHashAfterTick !== undefined &&
+          state.nextSequence === options.mutateAccountingHashAfterTick
+        ) {
+          openingCashObservedAt = '2026-12-30T14:00:01.000Z'
+          cutGeneration += 1
+        }
+        if (options.triggerDrawdownAfterTick !== undefined && state.nextSequence === options.triggerDrawdownAfterTick) {
+          equityMicros = initialEquityMicros - Number(policy.maxDrawdownMicros) - 1_000_000
+          cutGeneration += 1
+        }
+        if (options.flipFeatureFlagAfterTick !== undefined && state.nextSequence === options.flipFeatureFlagAfterTick) {
+          currentFeatureFlags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
+        }
+        if (
           options.triggerProtectionExitAfterTick !== undefined &&
           state.nextSequence === options.triggerProtectionExitAfterTick
         ) {
@@ -1318,6 +1688,10 @@ describe('real recovery driver + Restate controller concurrent entry scheduling'
         getBlockedIds: () => blockedIds,
         getProtectionChecks: () => protectionChecks,
         getLatestWindowEndCalls: () => latestWindowEndCalls,
+        getReadAuthoritySlotCalls: () => readAuthoritySlotCalls,
+        getReconcileCalls: () => reconcileCalls,
+        getDistinctReconciledStateHashCount: () => distinctReconciledStateHashes.size,
+        getDistinctAccountingHashCount: () => distinctAccountingHashes.size,
         getObservations: () => observations,
         entryCycleId: entryCycle?.identity.cycleId,
         openMs,
@@ -1449,7 +1823,7 @@ describe('real recovery driver + Restate controller concurrent entry scheduling'
     }
   })
 
-  test('concurrent discovery defers redundant ALREADY_TERMINAL checks until boundary then acquires', async () => {
+  test('concurrent discovery defers redundant ALREADY_TERMINAL checks across real repeated reconciliation then acquires', async () => {
     const calendar = equityCalendar('2026-12-30', '16:00')
     const openMs = Date.parse(regularEquitySessions(calendar)[0]!.openAt)
     const createdAt = utcInstantFromEpochMillis(openMs + 61 * 60_000 + 1_000)
@@ -1468,11 +1842,127 @@ describe('real recovery driver + Restate controller concurrent entry scheduling'
       }
       expect(discovery.getAcquireCalls()).toBe(0)
       expect(discovery.getProtectionChecks()).toBe(6)
+      expect(discovery.getReconcileCalls()).toBe(6)
+      expect(discovery.getDistinctReconciledStateHashCount()).toBe(6)
+      expect(discovery.getDistinctAccountingHashCount()).toBe(1)
+      expect(discovery.getReadAuthoritySlotCalls()).toBe(1)
       expect(discovery.getLatestWindowEndCalls()).toBe(1)
       await discovery.runTick(53_000) // 15:32:01Z -> boundary reached, acquires!
       expect(discovery.getAcquireCalls()).toBe(1)
+      expect(discovery.getReadAuthoritySlotCalls()).toBe(2)
     } finally {
       discovery.restore()
+    }
+  })
+
+  test('buying-power, accountingHash, authority version, drawdown, and feature-flag changes invalidate deferral immediately', async () => {
+    const calendar = equityCalendar('2026-12-30', '16:00')
+    const openMs = Date.parse(regularEquitySessions(calendar)[0]!.openAt)
+    const createdAt = utcInstantFromEpochMillis(openMs + 61 * 60_000 + 1_000)
+    const nextDue = utcInstantFromEpochMillis(openMs + 62 * 60_000 + 1_000)
+
+    const buyingPower = await runControllerReplay({
+      unboundCreatedAt: createdAt,
+      firstReadinessReason: DecisionReadinessReason.SignalWindowObserved,
+      firstAvailableAt: nextDue,
+      discoveryOnly: true,
+      mutateBuyingPowerAfterTick: 2,
+    })
+    try {
+      await buyingPower.runTick(0)
+      await buyingPower.runTick(1_000, 1)
+      expect(buyingPower.getLatestWindowEndCalls()).toBe(1)
+      await buyingPower.runTick(1_000, 2)
+      expect(buyingPower.getLatestWindowEndCalls()).toBe(2)
+      expect(buyingPower.getReadAuthoritySlotCalls()).toBe(2)
+    } finally {
+      buyingPower.restore()
+    }
+
+    const accountingChanged = await runControllerReplay({
+      unboundCreatedAt: createdAt,
+      firstReadinessReason: DecisionReadinessReason.SignalWindowObserved,
+      firstAvailableAt: nextDue,
+      discoveryOnly: true,
+      mutateAccountingHashAfterTick: 2,
+    })
+    try {
+      await accountingChanged.runTick(0)
+      await accountingChanged.runTick(1_000, 1)
+      expect(accountingChanged.getLatestWindowEndCalls()).toBe(1)
+      await accountingChanged.runTick(1_000, 2)
+      expect(accountingChanged.getDistinctAccountingHashCount()).toBe(2)
+      expect(accountingChanged.getLatestWindowEndCalls()).toBe(2)
+    } finally {
+      accountingChanged.restore()
+    }
+
+    const authorityBumped = await runControllerReplay({
+      unboundCreatedAt: createdAt,
+      firstReadinessReason: DecisionReadinessReason.SignalWindowObserved,
+      firstAvailableAt: nextDue,
+      discoveryOnly: true,
+      mutateAuthorityVersionAfterTick: 2,
+    })
+    try {
+      await authorityBumped.runTick(0)
+      await authorityBumped.runTick(1_000, 1)
+      expect(authorityBumped.getLatestWindowEndCalls()).toBe(1)
+      await authorityBumped.runTick(1_000, 2)
+      expect(authorityBumped.getLatestWindowEndCalls()).toBe(2)
+    } finally {
+      authorityBumped.restore()
+    }
+
+    const drawdown = await runControllerReplay({
+      unboundCreatedAt: createdAt,
+      firstReadinessReason: DecisionReadinessReason.NoEligibleCandidate,
+      firstAvailableAt: nextDue,
+      triggerDrawdownAfterTick: 2,
+    })
+    try {
+      await drawdown.runTick(0)
+      await drawdown.runTick(1_000, 1)
+      expect(drawdown.getBuildDecisionCalls()).toBe(1)
+      await drawdown.runTick(1_000, 2)
+      expect(drawdown.getBuildDecisionCalls()).toBe(2)
+    } finally {
+      drawdown.restore()
+    }
+
+    const discoveryDrawdown = await runControllerReplay({
+      unboundCreatedAt: createdAt,
+      firstReadinessReason: DecisionReadinessReason.SignalWindowObserved,
+      firstAvailableAt: nextDue,
+      discoveryOnly: true,
+      triggerDrawdownAfterTick: 2,
+    })
+    try {
+      await discoveryDrawdown.runTick(0)
+      await discoveryDrawdown.runTick(1_000, 1)
+      expect(discoveryDrawdown.getLatestWindowEndCalls()).toBe(1)
+      await discoveryDrawdown.runTick(1_000, 2)
+      // Protected account admission blocks discovery immediately without reusing deferral.
+      expect(discoveryDrawdown.getLatestWindowEndCalls()).toBe(1)
+      expect(discoveryDrawdown.getObservations().at(-1)).toMatchObject({ waitReason: 'JEV_POSITION_HELD' })
+    } finally {
+      discoveryDrawdown.restore()
+    }
+
+    const flagFlipped = await runControllerReplay({
+      unboundCreatedAt: createdAt,
+      firstReadinessReason: DecisionReadinessReason.NoEligibleCandidate,
+      firstAvailableAt: nextDue,
+      flipFeatureFlagAfterTick: 2,
+    })
+    try {
+      await flagFlipped.runTick(0)
+      await flagFlipped.runTick(1_000, 1)
+      expect(flagFlipped.getBuildDecisionCalls()).toBe(1)
+      await flagFlipped.runTick(1_000, 2)
+      expect(flagFlipped.getBuildDecisionCalls()).toBe(2)
+    } finally {
+      flagFlipped.restore()
     }
   })
 })

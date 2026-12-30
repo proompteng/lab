@@ -14,8 +14,10 @@ import { executionMandateFailureRestrictionPrefix } from '../../execution/mandat
 import { WriterFence } from '../../execution/writer-fence'
 import type { ReconciliationPassResult } from '../../reconciler'
 import type { Policy } from '../../risk'
+import { readBaynFeatureFlagsSnapshot } from '../../feature-flags/service'
 import { jevSignalWindowEndMs } from '../../jev/observation-query'
 import { isXenonProtocol } from '../../jev/protocol-features'
+import { jevAbstentionFeatureFlagsKey } from '../../jev/runtime'
 import { xenonEntryWindow } from '../../jev/xenon-window'
 import { isContinuousMarket, regularEquitySessions } from '../../market-hours'
 import { maximumConcurrentCycles, strategyTradingProtocol, supportsConcurrentDisjointPositions } from '../../strategy'
@@ -466,6 +468,7 @@ export const runRecoveryFirstCyclePass = (
     }
     const rawConcurrentMode = boundCycles.length > 0 && boundCycles.length < maximumConcurrentCycles(input.strategy)
     const selectionObservedAt = yield* currentUtcInstant
+    const featureFlagsKey = jevAbstentionFeatureFlagsKey(yield* readBaynFeatureFlagsSnapshot)
     const unboundSelection = selectUnboundCycleCandidate({
       unboundCycles,
       capability: capability._tag,
@@ -477,13 +480,24 @@ export const runRecoveryFirstCyclePass = (
       earliestHeld !== undefined &&
       capability._tag === 'Mutation' &&
       concurrentEntryDeferral !== undefined &&
-      (unboundSelection._tag === 'Active' || (unboundSelection._tag === 'None' && rawConcurrentMode))
+      (unboundSelection._tag === 'Active' || (unboundSelection._tag === 'None' && rawConcurrentMode)) &&
+      protectedAccountAdmission(
+        preflight,
+        policy,
+        input.authorityGenerationHash,
+        selectionObservedAt,
+        rawConcurrentMode,
+      ) === undefined
     ) {
       const savedDeferral = yield* concurrentEntryDeferral.read
-      const reconContext = reconciliationDeferralContext(preflight)
+      const reconContext = reconciliationDeferralContext(preflight, input.authorityGenerationHash)
       const activeCycle = unboundSelection._tag === 'Active' ? unboundSelection.cycle : undefined
       const nowMs = Date.parse(selectionObservedAt)
       if (
+        (activeCycle === undefined ||
+          (activeCycle.state === CycleState.Active &&
+            activeCycle.bindings.snapshotId === undefined &&
+            activeCycle.bindings.decisionHash === undefined)) &&
         isConcurrentEntryDeferralValid(savedDeferral, {
           nowMs,
           cycleId: activeCycle?.identity.cycleId,
@@ -491,6 +505,7 @@ export const runRecoveryFirstCyclePass = (
           unboundExpiresAtMs: activeCycle === undefined ? undefined : unusedEntryExpiresAt(activeCycle),
           boundCycleKey: boundCycleDeferralKey(boundCycles),
           reconciliation: reconContext,
+          featureFlagsKey,
         })
       ) {
         return {
@@ -534,6 +549,7 @@ export const runRecoveryFirstCyclePass = (
     let pass = startCyclePass()
     while (true) {
       if (cycle !== undefined && mutationBound(cycle)) {
+        yield* clearDeferral
         return yield* recoverBoundMutationCycle(input, policy, cycle, context, reconciliation, capability)
       }
       const observedAt = yield* currentUtcInstant
@@ -543,8 +559,10 @@ export const runRecoveryFirstCyclePass = (
           observedAt,
           cycle,
         })
-        if (terminalReason !== undefined)
+        if (terminalReason !== undefined) {
+          yield* clearDeferral
           return yield* terminalizeUnboundMutationCycle(cycle, terminalReason, observedAt)
+        }
       }
       if (capability._tag !== 'Mutation') {
         yield* clearDeferral
@@ -593,6 +611,8 @@ export const runRecoveryFirstCyclePass = (
                   observedAt: result.observedAt,
                   boundCycles,
                   reconciliation: preflight,
+                  expectedAuthorityGenerationHash: input.authorityGenerationHash,
+                  featureFlagsKey,
                 })
           yield* concurrentEntryDeferral?.write(nextDeferral) ?? Effect.void
           return wakeAt === undefined ? earliestHeld : { ...earliestHeld, concurrentAdmissionWakeAt: wakeAt }
@@ -614,6 +634,8 @@ export const runRecoveryFirstCyclePass = (
                   observedAt: result.observedAt,
                   boundCycles,
                   reconciliation: preflight,
+                  expectedAuthorityGenerationHash: input.authorityGenerationHash,
+                  featureFlagsKey,
                 })
           yield* concurrentEntryDeferral?.write(nextDeferral) ?? Effect.void
           trackWait(result)
