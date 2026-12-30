@@ -9,8 +9,8 @@ import kotlin.test.assertTrue
 
 class IexSharingTest {
   private val bars = "AAPL AMD AMZN AVGO COHR CRDO GOOGL INTC IWM LITE META MRVL MSFT MU NFLX NVDA QQQ SMH SNDK SPY TSLA WDC".split(" ")
-  private val quotes = "AAPL AMZN GOOGL META MSFT NVDA QQQ".split(" ")
-  private val trades = listOf("NVDA")
+  private val quotes = "AAPL AMD AMZN AVGO GOOGL INTC META MSFT NVDA QQQ SPY".split(" ")
+  private val trades = "AAPL AMD AMZN AVGO GOOGL INTC META MSFT NVDA QQQ SPY".split(" ")
   private val plan = mapOf("bars" to bars, "trades" to trades, "quotes" to quotes)
 
   @Test
@@ -21,8 +21,11 @@ class IexSharingTest {
     assertEquals(26, (want + bars).size)
     val additions = requireNotNull(sharing.afterPrimaryAck())
     assertEquals(setOf("trades", "quotes", "statuses", "lulds"), additions.keys)
-    assertEquals(29, (want + quotes).size + (want + trades).size)
-    assertNull(IexSharing(plan + ("trades" to trades + listOf("IWM", "QQQ"))).afterPrimaryAck())
+    assertEquals(15, (want + quotes).size)
+    assertEquals(15, (want + trades).size)
+    assertEquals(30, (want + quotes).size + (want + trades).size)
+    assertNull(IexSharing(plan + ("trades" to trades + "IWM")).afterPrimaryAck())
+    assertNull(IexSharing(plan + ("quotes" to quotes + "IWM")).afterPrimaryAck())
     assertTrue(sharing.pending)
     assertEquals(want - quotes, additions.getValue("quotes").toSet())
     assertEquals(want - trades, additions.getValue("trades").toSet())
@@ -47,7 +50,7 @@ class IexSharingTest {
       )
     assertEquals(primary, sharing.forPrimary(union))
     assertFalse(sharing.rejectedAddition(405))
-    assertEquals(emptyList(), sharing.forPrimary(union.copy(trades = listOf("SPY"))).trades)
+    assertEquals(emptyList(), sharing.forPrimary(union.copy(trades = listOf("CSCO", "JPM", "BAC", "CVX"))).trades)
 
     fun accepts(
       tag: String,

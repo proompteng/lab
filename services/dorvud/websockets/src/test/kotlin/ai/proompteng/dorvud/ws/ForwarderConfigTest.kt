@@ -560,32 +560,144 @@ class ForwarderConfigTest {
   }
 
   @Test
-  fun `rejects a core feed over its symbol-channel subscription budget`() {
-    val symbols = (1..8).map { "S$it" }
-
+  fun `accepts production iex-all-bars-v5 allocation and enforces shared Aranzal relay budget`() {
+    val symbols = "AAPL,AMD,AMZN,AVGO,COHR,CRDO,GOOGL,INTC,IWM,LITE,META,MRVL,MSFT,MU,NFLX,NVDA,QQQ,SMH,SNDK,SPY,TSLA,WDC"
+    val streamed = "AAPL,AMD,AMZN,AVGO,GOOGL,INTC,META,MSFT,NVDA,QQQ,SPY"
+    val latest = "COHR,CRDO,IWM,LITE,MRVL,MU,NFLX,SMH,SNDK,TSLA,WDC"
+    val base =
+      mapOf(
+        "ALPACA_KEY_ID" to "key",
+        "ALPACA_SECRET_KEY" to "secret",
+        "SYMBOLS" to symbols,
+        "ALPACA_MARKET_DATA_CHANNELS" to "trades,quotes,bars",
+        "ALPACA_MARKET_DATA_BARS_SYMBOLS" to symbols,
+        "ALPACA_MARKET_DATA_QUOTES_SYMBOLS" to streamed,
+        "ALPACA_MARKET_DATA_TRADES_SYMBOLS" to streamed,
+        "ALPACA_LATEST_QUOTE_SYMBOLS" to latest,
+        "ALPACA_LATEST_TRADE_SYMBOLS" to latest,
+        "ALPACA_LATEST_POLL_INTERVAL_MS" to "1000",
+        "ARANZAL_IEX_RELAY" to "true",
+      )
+    val parsed = ForwarderConfig.fromEnv(base)
+    val channels = parsed.marketDataFeedConfigs().single().desiredSymbolsByChannel(parsed.staticSymbols)
+    val primaryUsage = iexSubscriptionBudgetUsage(channels)
+    assertEquals(22, primaryUsage.distinctSymbolCount)
+    assertEquals(22, primaryUsage.countedChannelSubscriptions)
+    assertEquals(mapOf("quotes" to 11, "trades" to 11), primaryUsage.symbolCountsByChannel)
+    val sharedUsage = iexSubscriptionBudgetUsage(channels, IexRelay.symbols)
+    assertEquals(26, sharedUsage.distinctSymbolCount)
+    assertEquals(30, sharedUsage.countedChannelSubscriptions)
+    assertEquals(mapOf("quotes" to 15, "trades" to 15), sharedUsage.symbolCountsByChannel)
     assertEquals(
-      "market-data feed iex requires 32 symbol-channel subscriptions " +
-        "(bars=8,quotes=8,trades=8,updatedBars=8); maximum is 30",
+      "shared IEX feed with Aranzal relay requires 31 non-bar symbol-channel subscriptions " +
+        "(quotes=15,trades=16); maximum is 30",
       assertFailsWith<IllegalStateException> {
         ForwarderConfig.fromEnv(
-          mapOf(
-            "ALPACA_KEY_ID" to "key",
-            "ALPACA_SECRET_KEY" to "secret",
-            "SYMBOLS" to symbols.joinToString(","),
-            "SYMBOLS_ALLOWLIST" to symbols.joinToString(","),
-          ),
+          base +
+            mapOf(
+              "ALPACA_MARKET_DATA_TRADES_SYMBOLS" to "$streamed,IWM",
+              "ALPACA_LATEST_TRADE_SYMBOLS" to "COHR,CRDO,LITE,MRVL,MU,NFLX,SMH,SNDK,TSLA,WDC",
+            ),
+        )
+      }.message,
+    )
+    assertEquals(
+      "shared IEX feed with Aranzal relay requires 31 non-bar symbol-channel subscriptions " +
+        "(quotes=16,trades=15); maximum is 30",
+      assertFailsWith<IllegalStateException> {
+        ForwarderConfig.fromEnv(
+          base +
+            mapOf(
+              "ALPACA_MARKET_DATA_QUOTES_SYMBOLS" to "$streamed,IWM",
+              "ALPACA_LATEST_QUOTE_SYMBOLS" to "COHR,CRDO,LITE,MRVL,MU,NFLX,SMH,SNDK,TSLA,WDC",
+            ),
+        )
+      }.message,
+    )
+    val expandedBars = "$symbols,ONE,TWO,THREE,FOUR,FIVE"
+    assertEquals(
+      "shared IEX feed with Aranzal relay requires 31 distinct symbols; maximum is 30",
+      assertFailsWith<IllegalStateException> {
+        ForwarderConfig.fromEnv(
+          base +
+            mapOf(
+              "SYMBOLS" to expandedBars,
+              "ALPACA_MARKET_DATA_BARS_SYMBOLS" to expandedBars,
+            ),
         )
       }.message,
     )
   }
 
   @Test
+  fun `rejects a core feed over its symbol-channel subscription budget`() {
+    val elevenSymbols = (1..11).map { "S$it" }
+    assertEquals(
+      "market-data feed iex requires 33 non-bar symbol-channel subscriptions " +
+        "(quotes=11,trades=11,updatedBars=11); maximum is 30",
+      assertFailsWith<IllegalStateException> {
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "SYMBOLS" to elevenSymbols.joinToString(","),
+            "SYMBOLS_ALLOWLIST" to elevenSymbols.joinToString(","),
+          ),
+        )
+      }.message,
+    )
+    val sixteenSymbols = (1..16).map { "S$it" }
+    assertEquals(
+      "market-data feed iex requires 32 non-bar symbol-channel subscriptions " +
+        "(quotes=16,trades=16); maximum is 30",
+      assertFailsWith<IllegalStateException> {
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "ALPACA_MARKET_DATA_CHANNELS" to "trades,quotes,bars",
+            "SYMBOLS" to sixteenSymbols.joinToString(","),
+          ),
+        )
+      }.message,
+    )
+    val thirtyOneSymbols = (1..31).map { "S$it" }
+    assertEquals(
+      "market-data feed iex requires 31 distinct symbols; maximum is 30",
+      assertFailsWith<IllegalStateException> {
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "ALPACA_MARKET_DATA_CHANNELS" to "bars",
+            "SYMBOLS" to thirtyOneSymbols.joinToString(","),
+          ),
+        )
+      }.message,
+    )
+    val duplicatedFifteen = ((1..15).map { "S$it" } + "S1").joinToString(",")
+    val deduped =
+      ForwarderConfig.fromEnv(
+        mapOf(
+          "ALPACA_KEY_ID" to "key",
+          "ALPACA_SECRET_KEY" to "secret",
+          "ALPACA_MARKET_DATA_CHANNELS" to "trades,quotes,bars",
+          "SYMBOLS" to duplicatedFifteen,
+        ),
+      )
+    val dedupedUsage =
+      iexSubscriptionBudgetUsage(deduped.marketDataFeedConfigs().single().desiredSymbolsByChannel(deduped.staticSymbols))
+    assertEquals(15, dedupedUsage.distinctSymbolCount)
+    assertEquals(30, dedupedUsage.countedChannelSubscriptions)
+  }
+
+  @Test
   fun `rejects a dynamic allowlist over its symbol-channel subscription budget`() {
-    val symbols = (1..8).map { "S$it" }
+    val symbols = (1..11).map { "S$it" }
 
     assertEquals(
-      "market-data feed iex requires 32 symbol-channel subscriptions " +
-        "(bars=8,quotes=8,trades=8,updatedBars=8); maximum is 30",
+      "market-data feed iex requires 33 non-bar symbol-channel subscriptions " +
+        "(quotes=11,trades=11,updatedBars=11); maximum is 30",
       assertFailsWith<IllegalStateException> {
         ForwarderConfig.fromEnv(
           mapOf(

@@ -364,9 +364,25 @@ data class ForwarderConfig(
           observationSymbols = observationSymbols,
           hasVersionedUniverse = universeContract != null,
         )
+      val aranzalIexRelay = mergedEnv["ARANZAL_IEX_RELAY"]?.toBooleanStrict() ?: false
+      val coreSymbols =
+        when {
+          jangarSymbolsUrl != null && symbolAllowlist.isNotEmpty() -> symbolAllowlist
+          jangarSymbolsUrl != null -> emptySet()
+          else -> staticSymbolSet
+        }
       val coreSubscriptionCount =
         if (jangarSymbolsUrl != null && symbolAllowlist.isNotEmpty()) symbolAllowlist.size else staticSymbols.size
-      if (alpacaMarketType != AlpacaMarketType.CRYPTO) {
+      if (alpacaMarketType == AlpacaMarketType.EQUITY && alpacaFeed == EquityFeed.Iex.id) {
+        requireIexSubscriptionBudget(
+          symbolsByChannel =
+            alpacaMarketDataChannels.associateWith { channel ->
+              alpacaMarketDataSymbolOverrides[channel] ?: coreSymbols
+            },
+          maximum = maxSymbolChannels,
+          sharedObserverSymbols = if (aranzalIexRelay && jangarSymbolsUrl == null) IexRelay.symbols else emptyList(),
+        )
+      } else if (alpacaMarketType != AlpacaMarketType.CRYPTO) {
         requireMarketDataSubscriptionBudget(
           alpacaFeed,
           alpacaMarketDataChannels.associateWith { channel ->
@@ -505,7 +521,7 @@ data class ForwarderConfig(
         healthPort = mergedEnv["HEALTH_PORT"]?.toIntOrNull() ?: 8080,
         metricsPort = mergedEnv["METRICS_PORT"]?.toIntOrNull() ?: 9090,
         healthNotReadyKillAfterMs = healthNotReadyKillAfterMs,
-        aranzalIexRelay = mergedEnv["ARANZAL_IEX_RELAY"]?.toBooleanStrict() ?: false,
+        aranzalIexRelay = aranzalIexRelay,
         marketDataChannelFreshnessMaxMs = marketDataChannelFreshnessMaxMs,
         marketDataChannelFreshnessWarmupMs = marketDataChannelFreshnessWarmupMs,
         marketDataReadIdleTimeoutMs = marketDataReadIdleTimeoutMs.coerceAtLeast(30_000),
@@ -606,6 +622,47 @@ data class ForwarderConfig(
         error("market-data feed topics must be unique: ${duplicateTopics.sorted().joinToString(",")}")
       }
       return feeds
+    }
+
+    private fun requireIexSubscriptionBudget(
+      symbolsByChannel: Map<String, Collection<String>>,
+      maximum: Int = BASIC_SYMBOL_CHANNEL_LIMIT,
+      sharedObserverSymbols: Collection<String> = emptyList(),
+    ) {
+      val primaryUsage = iexSubscriptionBudgetUsage(symbolsByChannel)
+      if (primaryUsage.distinctSymbolCount > maximum) {
+        error(
+          "market-data feed iex requires ${primaryUsage.distinctSymbolCount} distinct symbols; maximum is $maximum",
+        )
+      }
+      if (primaryUsage.countedChannelSubscriptions > maximum) {
+        val detail =
+          primaryUsage.symbolCountsByChannel.entries
+            .sortedBy { it.key }
+            .joinToString(",") { (channel, count) -> "$channel=$count" }
+        error(
+          "market-data feed iex requires ${primaryUsage.countedChannelSubscriptions} non-bar symbol-channel subscriptions " +
+            "($detail); maximum is $maximum",
+        )
+      }
+      if (sharedObserverSymbols.isNotEmpty()) {
+        val sharedUsage = iexSubscriptionBudgetUsage(symbolsByChannel, sharedObserverSymbols)
+        if (sharedUsage.distinctSymbolCount > maximum) {
+          error(
+            "shared IEX feed with Aranzal relay requires ${sharedUsage.distinctSymbolCount} distinct symbols; maximum is $maximum",
+          )
+        }
+        if (sharedUsage.countedChannelSubscriptions > maximum) {
+          val detail =
+            sharedUsage.symbolCountsByChannel.entries
+              .sortedBy { it.key }
+              .joinToString(",") { (channel, count) -> "$channel=$count" }
+          error(
+            "shared IEX feed with Aranzal relay requires ${sharedUsage.countedChannelSubscriptions} " +
+              "non-bar symbol-channel subscriptions ($detail); maximum is $maximum",
+          )
+        }
+      }
     }
 
     private fun requireMarketDataSubscriptionBudget(

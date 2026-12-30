@@ -52,14 +52,34 @@ _WEBSOCKET_BAR_UNIVERSE = (
 )
 _WEBSOCKET_QUOTE_UNIVERSE = (
     "AAPL",
+    "AMD",
     "AMZN",
+    "AVGO",
     "GOOGL",
+    "INTC",
     "META",
     "MSFT",
     "NVDA",
     "QQQ",
+    "SPY",
 )
-_WEBSOCKET_TRADE_UNIVERSE = ("NVDA",)
+_WEBSOCKET_TRADE_UNIVERSE = _WEBSOCKET_QUOTE_UNIVERSE
+_ARANZAL_IEX_RELAY_UNIVERSE = (
+    "SPY",
+    "AAPL",
+    "MSFT",
+    "NVDA",
+    "AMZN",
+    "GOOGL",
+    "META",
+    "AVGO",
+    "AMD",
+    "INTC",
+    "CSCO",
+    "JPM",
+    "BAC",
+    "CVX",
+)
 _CHIP_UNIVERSE_SYMBOLS = set(_RESEARCHED_CHIP_TECH_UNIVERSE)
 _LIVE_EXECUTION_CHIP_UNIVERSE_SYMBOLS = set(_LIVE_EXECUTION_CHIP_TECH_UNIVERSE)
 
@@ -311,7 +331,14 @@ def _assert_exact_shared_market_data_universes(
         {"trades", "quotes", "bars"},
         "only the reviewed WS channels may consume subscription units",
     )
-    subscription_units = len(streamed_bars)
+    test_case.assertLessEqual(
+        len(shared_symbols),
+        30,
+        "the shared source must respect Alpaca Basic's 30 distinct-symbol cap",
+    )
+    tick_units = 0
+    shared_tick_units = 0
+    relay_symbols = set(_ARANZAL_IEX_RELAY_UNIVERSE)
     for channel, expected_streamed, latest_env in (
         ("QUOTES", _WEBSOCKET_QUOTE_UNIVERSE, "ALPACA_LATEST_QUOTE_SYMBOLS"),
         ("TRADES", _WEBSOCKET_TRADE_UNIVERSE, "ALPACA_LATEST_TRADE_SYMBOLS"),
@@ -328,11 +355,22 @@ def _assert_exact_shared_market_data_universes(
             sorted(set(shared_symbols) - set(streamed)),
             f"REST observations must cover exactly the remaining {channel.lower()} symbols",
         )
-        subscription_units += len(streamed)
+        tick_units += len(streamed)
+        shared_tick_units += len(set(streamed) | relay_symbols)
     test_case.assertEqual(
-        subscription_units,
+        tick_units,
+        22,
+        "the primary source must use 11 streamed quotes and 11 streamed trades",
+    )
+    test_case.assertEqual(
+        len(set(shared_symbols) | relay_symbols),
+        26,
+        "the shared source with Aranzal relay must stay at 26 distinct symbols",
+    )
+    test_case.assertEqual(
+        shared_tick_units,
         30,
-        "the shared source must preserve the WS subscription budget",
+        "the shared source with Aranzal relay must use all 30 quote+trade units",
     )
     test_case.assertTrue(
         set(_QUOTE_COVERED_PAPER_STRATEGY_UNIVERSE).issubset(shared_symbols),

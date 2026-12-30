@@ -270,7 +270,7 @@ class TestMarketDataAndRecovery(_TestLiveConfigManifestContractBase):
                 {
                     "ALPACA_LATEST_QUOTE_SYMBOLS": str(
                         data["ALPACA_LATEST_QUOTE_SYMBOLS"]
-                    ).replace("SPY,", "")
+                    ).replace("TSLA,", "")
                 },
                 "remaining quotes symbols",
             ),
@@ -278,7 +278,7 @@ class TestMarketDataAndRecovery(_TestLiveConfigManifestContractBase):
                 {
                     "ALPACA_LATEST_TRADE_SYMBOLS": str(
                         data["ALPACA_LATEST_TRADE_SYMBOLS"]
-                    ).replace("SPY,", "")
+                    ).replace("TSLA,", "")
                 },
                 "remaining trades symbols",
             ),

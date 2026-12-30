@@ -32,6 +32,42 @@ enum class EquityFeed(
 
 internal const val BASIC_SYMBOL_CHANNEL_LIMIT = 30
 private const val SIP_SYMBOL_CHANNEL_CEILING = 400
+private val IEX_TICK_BUDGET_CHANNELS = setOf("trades", "quotes", "updatedBars")
+
+internal data class IexSubscriptionBudgetUsage(
+  val distinctSymbolCount: Int,
+  val countedChannelSubscriptions: Int,
+  val symbolCountsByChannel: Map<String, Int>,
+)
+
+internal fun iexSubscriptionBudgetUsage(
+  symbolsByChannel: Map<String, Collection<String>>,
+  sharedObserverSymbols: Collection<String> = emptyList(),
+): IexSubscriptionBudgetUsage {
+  val observer = sharedObserverSymbols.map { it.trim().uppercase() }.filter { it.isNotEmpty() }.toSet()
+  val normalizedByChannel =
+    symbolsByChannel.entries
+      .mapNotNull { (channel, symbols) ->
+        val canonical = canonicalMarketDataChannel(channel) ?: return@mapNotNull null
+        canonical to symbols.map { it.trim().uppercase() }.filter { it.isNotEmpty() }.toSet()
+      }.groupBy(keySelector = { it.first }, valueTransform = { it.second })
+      .mapValues { (_, sets) -> sets.flatten().toSet() }
+      .toMutableMap()
+  if (observer.isNotEmpty()) {
+    normalizedByChannel["quotes"] = normalizedByChannel["quotes"].orEmpty() + observer
+    normalizedByChannel["trades"] = normalizedByChannel["trades"].orEmpty() + observer
+  }
+  val distinctSymbolCount = (normalizedByChannel.values.flatten() + observer).toSet().size
+  val countedByChannel =
+    normalizedByChannel
+      .filterKeys { it in IEX_TICK_BUDGET_CHANNELS }
+      .mapValues { (_, symbols) -> symbols.size }
+  return IexSubscriptionBudgetUsage(
+    distinctSymbolCount = distinctSymbolCount,
+    countedChannelSubscriptions = countedByChannel.values.sum(),
+    symbolCountsByChannel = countedByChannel,
+  )
+}
 
 internal fun marketDataSubscriptionLimit(
   env: Map<String, String>,

@@ -168,9 +168,12 @@ class IexRelayTest {
   fun `only an explicit supplemental 405 exposes the exact primary subset`() {
     val relay = IexRelay()
     val bars = "AAPL AMD AMZN AVGO COHR CRDO GOOGL INTC IWM LITE META MRVL MSFT MU NFLX NVDA QQQ SMH SNDK SPY TSLA WDC".split(" ")
+    val primary = "AAPL AMD AMZN AVGO GOOGL INTC META MSFT NVDA QQQ SPY".split(" ")
+    val primaryJson = JsonArray(primary.map(::JsonPrimitive))
     val initial =
-      """[{"T":"subscription","trades":["NVDA"],"quotes":["AAPL","AMZN","GOOGL","META","MSFT","NVDA","QQQ"],""" +
-        """"bars":${JsonArray(bars.map(::JsonPrimitive))},"corrections":["NVDA"],"cancelErrors":["NVDA"],"statuses":[],"lulds":[]}]"""
+      """[{"T":"subscription","trades":$primaryJson,"quotes":$primaryJson,""" +
+        """"bars":${JsonArray(bars.map(::JsonPrimitive))},"corrections":$primaryJson,""" +
+        """"cancelErrors":$primaryJson,"statuses":[],"lulds":[]}]"""
     val declined = """[{"T":"error","code":405,"msg":"private"}]"""
 
     fun refuse(raw: String = declined) = relay.offer(Frame.Text(raw), Json.parseToJsonElement(raw), pending = true)
@@ -200,13 +203,16 @@ class IexRelayTest {
     assertEquals(initial, sub.ack.decodeToString())
     val aapl = quote.replace("SPY", "AAPL")
     val other = quote.replace("SPY", "QQQ")
-    val outsideTrade = trade.replace("NVDA", "AAPL")
+    val jpmQuote = quote.replace("SPY", "JPM")
+    val aaplTrade = trade.replace("NVDA", "AAPL")
+    val qqqTrade = trade.replace("NVDA", "QQQ")
+    val jpmTrade = trade.replace("NVDA", "JPM")
     val band = """{"T":"l","S":"NVDA"}"""
-    val cancel = """{"T":"x","S":"NVDA"}"""
+    val cancel = """{"T":"x","S":"SPY"}"""
     val correction = """{"T":"c","S":"NVDA"}"""
-    relay.accept("[$quote,$trade,$band,$aapl,$outsideTrade,$other,$cancel,$correction]")
+    relay.accept("[$quote,$trade,$band,$aapl,$aaplTrade,$qqqTrade,$jpmQuote,$jpmTrade,$other,$cancel,$correction]")
     assertEquals(
-      "[$trade,$aapl,$cancel,$correction]",
+      "[$quote,$trade,$aapl,$aaplTrade,$cancel,$correction]",
       sub.pending
         .tryReceive()
         .getOrThrow()

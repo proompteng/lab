@@ -37,7 +37,9 @@ internal class IexRelay {
       setOf("SPY", "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "AVGO", "AMD", "INTC", "CSCO", "JPM", "BAC", "CVX")
 
     private val logger = KotlinLogging.logger {}
-    private val primaryQuotes = setOf("AAPL", "AMZN", "GOOGL", "META", "MSFT", "NVDA", "QQQ")
+    private val primaryQuotes =
+      setOf("AAPL", "AMD", "AMZN", "AVGO", "GOOGL", "INTC", "META", "MSFT", "NVDA", "QQQ", "SPY")
+    private val primaryTrades = primaryQuotes
     private val primaryBars =
       setOf(
         "AAPL",
@@ -208,8 +210,10 @@ internal class IexRelay {
               acknowledgement = primary
               primary != null
             }
+          val diagQuotes = if (available) primaryQuotes.count { it in symbols } else 0
+          val diagTrades = if (available) primaryTrades.count { it in symbols } else 0
           logger.warn {
-            "IEX relay supplemental_code=405 diagnostic_quotes=${if (available) 6 else 0} diagnostic_trades=${if (available) 1 else 0}"
+            "IEX relay supplemental_code=405 diagnostic_quotes=$diagQuotes diagnostic_trades=$diagTrades"
           }
         } else {
           val complete = coverage(first)
@@ -264,10 +268,10 @@ internal class IexRelay {
         .flatten()
         .toSet()
         .size
-    require(count <= 30 && quotes.size + trades.size <= 30)
+    require(count <= BASIC_SYMBOL_CHANNEL_LIMIT && quotes.size + trades.size <= BASIC_SYMBOL_CHANNEL_LIMIT)
     val complete = channels.all { plan.getValue(it).containsAll(symbols) }
     if (!complete) {
-      require(bars == primaryBars && quotes == primaryQuotes && trades == setOf("NVDA"))
+      require(bars == primaryBars && quotes == primaryQuotes && trades == primaryTrades)
       require(plan["corrections"] == trades && plan["cancelErrors"] == trades)
       require(plan.getValue("statuses").isEmpty() && plan.getValue("lulds").isEmpty())
     }
@@ -291,7 +295,7 @@ internal class IexRelay {
       !diagnostic ||
         when (tag) {
           "q" -> symbol in primaryQuotes
-          "t", "c", "x" -> symbol == "NVDA"
+          "t", "c", "x" -> symbol in primaryTrades
           else -> false
         }
     val allowed = if (admitted && symbol in symbols) fields[tag] else null
