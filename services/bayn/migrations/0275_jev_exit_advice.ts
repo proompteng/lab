@@ -17,15 +17,20 @@ export default Effect.gen(function* () {
     EXECUTE format($check$
       ALTER TABLE public.jev_evaluation_requests DROP CONSTRAINT jev_evaluation_requests_check,
         ADD CONSTRAINT jev_evaluation_requests_check CHECK (
-          (%s) OR (
+          (%s) OR COALESCE(
             jsonb_typeof(payload) = 'object'
             AND payload->>'schemaVersion' = 'bayn.jev-evaluation-request.v1'
             AND payload->>'requestId' = request_id
             AND payload->>'cycleId' = cycle_id
             AND payload->>'authorityGenerationHash' = authority_generation_hash
             AND payload #>> '{request,model}' = 'jev-1.16.0'
+            AND payload #>> '{request,state,schemaVersion}' = 'bayn.jev-exit-advice-state.v1'
+            AND payload #>> '{request,state,symbol}' = payload->>'symbol'
+            AND (payload->>'requestHash') ~ '^[0-9a-f]{64}$'
+            AND jsonb_typeof(payload #> '{request,questions}') = 'object'
+            AND (payload->>'expiresAt')::timestamptz > (payload->>'observedAt')::timestamptz
             AND payload #>> '{request,state,task,decisionPurpose}' = 'MANAGE'
-          )
+          , false)
         ) NOT VALID
     $check$, previous_check);
   END $migration$`
@@ -40,13 +45,13 @@ export default Effect.gen(function* () {
     EXECUTE format($check$
       ALTER TABLE public.jev_evaluation_receipts DROP CONSTRAINT jev_evaluation_receipts_check,
         ADD CONSTRAINT jev_evaluation_receipts_check CHECK (
-          (%s) OR (
+          (%s) OR COALESCE(
             jsonb_typeof(payload) = 'object'
             AND payload->>'schemaVersion' = 'bayn.jev-evaluation-receipt.v1'
             AND payload->>'requestId' = request_id
             AND payload->>'receiptHash' = receipt_hash
             AND payload #>> '{outcome,status}' IN ('RECEIVED', 'FAILED')
-          )
+          , false)
         ) NOT VALID
     $check$, previous_check);
   END $migration$`
@@ -67,6 +72,10 @@ export default Effect.gen(function* () {
           JOIN autonomous_cycles cycle ON cycle.cycle_id = NEW.cycle_id
           WHERE generation.generation_hash = NEW.authority_generation_hash
             AND generation.strategy_name = 'jev'
+            AND generation.strategy_parameter_schema_version = 'bayn.jev.protocol.v60'
+            AND generation.maximum = 'PAPER'
+            AND generation.broker_environment = 'sandbox'
+            AND generation.broker_provider = 'alpaca'
             AND cycle.strategy_name = 'jev'
             AND generation.strategy_protocol_hash = cycle.strategy_protocol_hash
             AND generation.account_id = cycle.account_id
@@ -130,31 +139,30 @@ export default Effect.gen(function* () {
       RETURN NEW;
     END $function$`
 
-  yield* sql`CREATE TABLE jev_exit_advice_evaluations (
+  yield* sql`CREATE TABLE jev_exit_advice_claims (
     cycle_id text NOT NULL REFERENCES autonomous_cycles(cycle_id),
-    entry_decision_hash text NOT NULL,
+    entry_decision_hash text NOT NULL CHECK (entry_decision_hash ~ '^[0-9a-f]{64}$'),
     symbol text NOT NULL,
     checkpoint_minute_end_at timestamptz NOT NULL,
     request_id text NOT NULL UNIQUE REFERENCES jev_evaluation_requests(request_id),
+    PRIMARY KEY (cycle_id, entry_decision_hash, symbol, checkpoint_minute_end_at)
+  )`
+  yield* sql`CREATE TABLE jev_exit_advice_evaluations (
+    request_id text PRIMARY KEY REFERENCES jev_exit_advice_claims(request_id)
+      REFERENCES jev_evaluation_receipts(request_id) REFERENCES jev_evaluation_resolutions(request_id),
     facts_hash text NOT NULL CHECK (facts_hash ~ '^[0-9a-f]{64}$'),
     policy_hash text NOT NULL CHECK (policy_hash ~ '^[0-9a-f]{64}$'),
     action text NOT NULL CHECK (action IN ('HOLD', 'EXIT')),
     subreason text CHECK (
       (action = 'HOLD' AND subreason IS NULL)
-      OR (action = 'EXIT' AND subreason IN ('FAILED_THESIS', 'PROTECT_WINNER'))
+      OR (action = 'EXIT' AND subreason IS NOT NULL AND subreason IN ('FAILED_THESIS', 'PROTECT_WINNER'))
     ),
-    evaluated_at timestamptz NOT NULL,
-    PRIMARY KEY (cycle_id, entry_decision_hash, symbol, checkpoint_minute_end_at)
+    evaluated_at timestamptz NOT NULL
   )`
-
-  yield* sql`CREATE INDEX jev_exit_advice_evaluations_position_idx
-    ON jev_exit_advice_evaluations (cycle_id, entry_decision_hash, symbol)`
-
+  yield* sql`CREATE TRIGGER jev_exit_advice_claims_immutable
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON jev_exit_advice_claims
+    FOR EACH STATEMENT EXECUTE FUNCTION reject_evidence_mutation()`
   yield* sql`CREATE TRIGGER jev_exit_advice_evaluations_immutable
-    BEFORE UPDATE OR DELETE ON jev_exit_advice_evaluations
-    FOR EACH ROW EXECUTE FUNCTION reject_evidence_mutation()`
-
-  yield* sql`CREATE TRIGGER jev_exit_advice_evaluations_reject_truncate
-    BEFORE TRUNCATE ON jev_exit_advice_evaluations
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON jev_exit_advice_evaluations
     FOR EACH STATEMENT EXECUTE FUNCTION reject_evidence_mutation()`
 })

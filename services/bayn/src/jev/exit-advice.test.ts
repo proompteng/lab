@@ -180,6 +180,10 @@ describe('Jev exit advice questions and policy', () => {
       checkpointMinute: 5,
       checkpointMinuteEndAt: '2026-12-30T14:37:00.000Z',
     })
+    expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T14:40:59.000Z')).toEqual({
+      checkpointMinute: 5,
+      checkpointMinuteEndAt: '2026-12-30T14:37:00.000Z',
+    })
     expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T14:47:10.000Z')).toEqual({
       checkpointMinute: 15,
       checkpointMinuteEndAt: '2026-12-30T14:47:00.000Z',
@@ -253,6 +257,47 @@ describe('Jev exit advice fact computation and truth table', () => {
     )
     return { native: { ...native, portfolio: native.portfolio }, symbol, exitPlan, facts, fillAt, at, contextSnapshot }
   }
+
+  test('ignores partially held minutes, isolated wicks, delayed bars and unfinished bars', () => {
+    const { native, symbol, exitPlan, contextSnapshot, at } = buildFailedTradeScenario()
+    const basis =
+      Number(native.portfolio.brokerState.positions.find((p) => p.symbol === symbol)!.averageEntryPriceMicros) /
+      1_000_000
+    const good = basis * (isShortExitPlan(exitPlan) ? 0.995 : 1.005)
+    const after = new Date(Date.parse(at) + 1).toISOString()
+    const bars = contextSnapshot.bars.map((bar, index) => ({
+      ...bar,
+      high: Math.max(good, bar.high),
+      low: Math.min(good, bar.low),
+      ...(index === 0 || index === 1 || index === 2 ? { close: good } : {}),
+      ...(index === 2 ? { ingestedAt: after } : {}),
+      ...(index === 15 ? { final: false } : {}),
+    }))
+    const args = {
+      portfolio: {
+        ...native.portfolio,
+        entryFills: native.portfolio.entryFills.map((f) => ({ ...f, occurredAt: '2026-09-04T14:31:01.000Z' })),
+      },
+      exitPlan,
+      protocol: v60,
+      symbol,
+      observedAt: at,
+      exitAt: '2026-09-04T17:00:00.000Z',
+      quote: contextSnapshot.quotes[0]!,
+      contextSnapshot: { ...contextSnapshot, bars },
+    }
+    const facts = Result.getOrThrow(computeJevExitAdviceFacts(args))
+    expect(facts.postFillBarCount).toBe(13)
+    expect(facts.peakFavorableExcursionBps).toBe(50)
+    expect(facts.reachedSustainedWinner30bp).toBe(false)
+    expect(
+      Result.isFailure(computeJevExitAdviceFacts({ ...args, portfolio: { ...args.portfolio, entryFills: [] } })),
+    ).toBe(true)
+    const stale = new Date(Date.parse(at) - v60.maximumQuoteAgeMs - 1).toISOString()
+    expect(Result.isFailure(computeJevExitAdviceFacts({ ...args, quote: { ...args.quote, eventAt: stale } }))).toBe(
+      true,
+    )
+  })
 
   test('Priority 1 FAILED_THESIS dispatches EXIT on confirmed reversal and fails closed on low identifiability', () => {
     const { facts } = buildFailedTradeScenario()
@@ -358,7 +403,7 @@ describe('Jev exit advice fact computation and truth table', () => {
         cycleId,
         entryDecisionHash: native.portfolio.entryDecisionHash,
         symbol,
-        checkpointMinuteEndAt: '2026-09-04T14:47:00.000Z',
+        checkpointMinuteEndAt: '2026-09-04T14:46:00.000Z',
         contextSnapshotId: contextSnapshot.manifest.snapshotId,
         factsHash,
       }),
@@ -389,8 +434,8 @@ describe('Jev exit advice fact computation and truth table', () => {
     }
     const receipt = Result.getOrThrow(
       makeJevExitAdviceEvaluationReceipt(evalReq, {
-        startedAt,
-        completedAt,
+        startedAt: new Date(Date.parse(startedAt) - 1).toISOString(),
+        completedAt: new Date(Date.parse(completedAt) + 1).toISOString(),
         outcome: { status: 'RECEIVED', inference },
       }),
     )
@@ -405,7 +450,7 @@ describe('Jev exit advice fact computation and truth table', () => {
       symbol,
       positionSide: facts.positionSide,
       factsObservedAt: at,
-      checkpointMinuteEndAt: '2026-09-04T14:47:00.000Z',
+      checkpointMinuteEndAt: '2026-09-04T14:46:00.000Z',
       contextSnapshotId: contextSnapshot.manifest.snapshotId,
       facts,
       request: evalReq.request,

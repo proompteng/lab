@@ -12,9 +12,12 @@ import { Effect, Option, Schema } from 'effect'
 import { JevProtectionExitOriginSchema } from '../cycle/runner/pass-observation'
 
 import { mutationConsistencyDelayMs } from '../broker/alpaca/model'
+import { BrokerEnvironment } from '../broker/identity'
 import { BrokerMutationError, MutationOperation } from '../broker/alpaca-mutations/model'
 import type { AutonomousCycle } from '../cycle/model'
 import {
+  Authority,
+  KillState,
   intentPlanSchemaVersion,
   IntentState,
   OrderSide,
@@ -53,6 +56,8 @@ import {
 import { instrumentMarket, MarketKind } from '../instruments'
 import { regularEquitySessionCloseAt } from '../market-hours'
 import { canonicalHashV1Result } from '../hash'
+import { consultJevPositionExit } from '../jev/exit-consultation'
+import { JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS } from '../jev/exit-advice'
 import type { JevPositionHold } from '../jev/hold'
 import { JevPositionStore, JevPurpose } from '../jev/portfolio'
 import type { JevProtocol } from '../jev/protocol'
@@ -319,8 +324,7 @@ type Be30Candidate = {
 
 type ExitAdviceCandidate = {
   readonly symbol: string
-  readonly plan: FundedEntryExitPlan
-  readonly prices: FundedEntryExitPlan['levels']
+  readonly hold: JevPositionHold
   readonly protectionDecisionInput: Parameters<typeof decidePositionProtection>[0]
   readonly open: readonly Order[]
 }
@@ -1485,6 +1489,10 @@ export const advancePositionProtection = (request: {
           !request.closeDue &&
           !brokerManagedExits &&
           manageOpenPosition &&
+          !workingPartial &&
+          input.brokerEnvironment === BrokerEnvironment.Sandbox &&
+          reconciliation.riskContext.authority?.effective === Authority.Execution &&
+          reconciliation.riskContext.authority.kill === KillState.Clear &&
           isV60PaperXenonProtocol(protocol) &&
           capability._tag === 'Mutation' &&
           action.reason === 'PROTECTED' &&
@@ -1495,8 +1503,7 @@ export const advancePositionProtection = (request: {
           document.executionSession !== undefined
             ? {
                 symbol,
-                plan,
-                prices,
+                hold: management.details.positionHold,
                 protectionDecisionInput,
                 open,
               }
@@ -1725,7 +1732,17 @@ export const advancePositionProtection = (request: {
               if (be30Outcome._tag === 'Triggered') return be30Outcome.reconciliation
             }
           }
+          const earliestWakeDetails =
+            resolution.earliestWaitWakePayload?._tag === 'Wait' ? resolution.earliestWaitWakePayload.details : undefined
+          const mergedDetails = mergeWaitHoldTiming(winner.details, earliestWakeDetails)
+          const nextDeadline = maximumHoldWakeAt(mergedDetails)
+          const beforeMs = Math.min(
+            Date.parse(request.closeExpiresAt),
+            Date.parse(request.closeSubmitCutoffAt ?? request.closeExpiresAt),
+            Date.parse(nextDeadline ?? request.closeExpiresAt),
+          )
           if (
+            beforeMs - Date.parse(observedAt) >= JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS &&
             winner.details.waitReason === 'JEV_POSITION_HELD' &&
             !request.closeDue &&
             isV60PaperXenonProtocol(protocol) &&
@@ -1741,23 +1758,19 @@ export const advancePositionProtection = (request: {
               )
               .toSorted((left, right) => compareCodePoint(left.symbol, right.symbol))
             for (const candidate of exitAdviceCandidates) {
-              const advised = yield* evaluateJevPositionManagement({
+              const advised = yield* consultJevPositionExit({
                 cycle,
-                entryDecisionHash: document.contentHash,
-                authorityGenerationHash: input.authorityGenerationHash,
-                protocol,
+                hold: candidate.hold,
                 calendar: document.executionSession.calendar,
-                brokerState: state,
                 marketData: input.intradayMarketData,
-                symbol: candidate.symbol,
-                consultExitAdvice: true,
+                beforeMs,
               })
-              if (advised._tag !== 'Exit') continue
-              const advisedObservedAt = advised.target.observedAt
+              if (advised === undefined) continue
+              const advisedObservedAt = advised.observedAt
               const rechecked = decidePositionProtection({
                 ...candidate.protectionDecisionInput,
                 observedAt: advisedObservedAt,
-                exitTarget: advised.target,
+                exitTarget: advised,
               })
               if (rechecked._tag === 'CancelProtection' || rechecked._tag === 'ReanchorProtection') {
                 const order = selectProtectionCancelOrder(candidate.open, rechecked.intentId)
@@ -1766,20 +1779,17 @@ export const advancePositionProtection = (request: {
                   {
                     _tag: 'CancelProtection',
                     order: { ...order, intentId: order.intentId },
-                    exitTarget: advised.target,
+                    exitTarget: advised,
                     reanchor: rechecked._tag === 'ReanchorProtection',
                   },
                   advisedObservedAt,
                 )
               }
               if (rechecked._tag === 'Liquidate') {
-                return { _tag: 'Ready', exitTarget: advised.target } as const
+                return { _tag: 'Ready', exitTarget: advised } as const
               }
             }
           }
-          const earliestWakeDetails =
-            resolution.earliestWaitWakePayload?._tag === 'Wait' ? resolution.earliestWaitWakePayload.details : undefined
-          const mergedDetails = mergeWaitHoldTiming(winner.details, earliestWakeDetails)
           return { _tag: 'Step', step: { _tag: 'Wait', observedAt, ...mergedDetails } } as const
         }
       }

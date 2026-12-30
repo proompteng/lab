@@ -46,7 +46,12 @@ import { evaluateIntradayRegimeFlipExit, IntradayRegimeSide } from './intraday-r
 import { intradayRegimePolicyForProtocol } from './v47-equity-policy'
 import { computeSnapshotBreadth } from './v55-gates'
 
-import { JevExitAdviceEvidenceSchema, verifyJevExitAdviceTrigger } from './exit-advice'
+import {
+  exitAdviceStillApplies,
+  JevExitAdviceEvidenceSchema,
+  JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS,
+  verifyJevExitAdviceTrigger,
+} from './exit-advice'
 
 export enum JevExitReason {
   ProfitTarget = 'PROFIT_TARGET',
@@ -664,21 +669,41 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
       }
       case JevExitReason.JevExitAdvice: {
         const short = isShortExitPlan(entryPlan)
-        const { quote, snapshot } = yield* verifiedPositionQuote(
-          {
-            ...evidence,
-            symbol: position.symbol,
-            ...(short ? { positionSide: 'SHORT' as const } : {}),
-          },
+        const firstFill = portfolio.entryFills.find((fill) => fill.symbol === position.symbol)
+        const { inferenceValidityMs } = protocol
+        const { advice } = trigger
+        const { facts } = advice
+        if (
+          protocol.schemaVersion === undefined ||
+          !isV60PaperXenonProtocol({ schemaVersion: protocol.schemaVersion }) ||
+          inferenceValidityMs === undefined ||
+          firstFill === undefined ||
+          portfolio.exitRequestedAt !== null ||
+          evidence.symbol !== position.symbol ||
+          facts.quantityAtoms !== position.quantityAtoms ||
+          facts.fillBasisPriceMicros !== position.averageEntryPriceMicros ||
+          facts.activeStopPriceMicros !==
+            (portfolio.be30Command?.stopPriceMicros ?? entryPlan.levels.stopPriceMicros) ||
+          facts.profitLimitPriceMicros !== entryPlan.levels.profitLimitPriceMicros
+        )
+          return yield* invalid('Exit advice differs from the active V60 position')
+        const { quote, snapshot, ask, bid } = yield* verifiedPositionQuote(
+          { ...evidence, symbol: position.symbol, ...(short ? { positionSide: 'SHORT' as const } : {}) },
           trigger,
         )
-        if (!validXenonPlanHoldForSession(protocol, entryPlan, snapshot.manifest.calendar, evidence.sessionDate))
-          return yield* invalid('Exit plan maximumHoldingMinutes does not match the effective session horizon')
-        const symbolFills = portfolio.entryFills.filter((fill) => fill.symbol === position.symbol)
-        const firstFill = symbolFills[0] ?? portfolio.entryFills[0]
-        if (firstFill === undefined || !('advice' in trigger))
-          return yield* invalid('Exit advice requires the held fill basis and advice payload')
-        const inferenceValidityMs = protocol.inferenceValidityMs ?? 10_000
+        const { calendar } = snapshot.manifest
+        const phase = xenonPhaseCloseAtMs(protocol, entryPlan, calendar, evidence.sessionDate)
+        const mandatoryAt = Math.min(Date.parse(exitAt), phase ?? Infinity)
+        const price = short ? ask : bid
+        if (
+          !validXenonPlanHoldForSession(protocol, entryPlan, calendar, evidence.sessionDate) ||
+          mandatoryAt - Date.parse(advice.factsObservedAt) < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS ||
+          now >= mandatoryAt ||
+          !exitAdviceStillApplies(facts, quote) ||
+          jevProtectiveStopCrossed(price, entryPlan.levels, portfolio) ||
+          (yield* jevProfitTargetCrossed(portfolio, price, position.symbol))
+        )
+          return yield* invalid('Discretionary exit no longer matches the executable quote or holding window')
         yield* verifyJevExitAdviceTrigger({
           cycleId: evidence.cycleId,
           entryDecisionHash: portfolio.entryDecisionHash,
@@ -690,8 +715,15 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
           advice: trigger.advice,
         })
         const quoteDeadlineMs = Date.parse(quote.eventAt) + protocol.maximumQuoteAgeMs
-        const inferenceDeadlineMs = Date.parse(trigger.advice.inference.completedAt) + inferenceValidityMs
-        commitDeadlineAt = new Date(Math.min(quoteDeadlineMs, inferenceDeadlineMs)).toISOString()
+        const inferenceDeadlineMs = Date.parse(advice.factsObservedAt) + inferenceValidityMs
+        commitDeadlineAt = new Date(
+          Math.min(
+            quoteDeadlineMs,
+            inferenceDeadlineMs,
+            mandatoryAt,
+            jevBrokerEvidenceFreshUntilMs(portfolio.brokerState),
+          ),
+        ).toISOString()
         break
       }
       case JevExitReason.ProtectiveStop:

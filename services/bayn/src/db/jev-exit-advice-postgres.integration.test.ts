@@ -34,7 +34,7 @@ import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { resetAndMigratePostgresSchema } from '../testing/postgres-schema.test-support'
 import { fixtureRuntime } from '../testing/runtime-fixtures'
 import { utcInstantFromEpochMillis } from '../time'
-import { makeJevExitAdviceStore } from './jev-exit-advice-postgres'
+import { makeJevExitAdviceStore, recordedExitAuthorization } from './jev-exit-advice-postgres'
 
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
 const v60 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV60OrderFlowDocument))
@@ -289,6 +289,15 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
           checkpointMinuteEndAt: slot1Minute,
         })
         expect(dup).toBe('DUPLICATE')
+        const afterTimeout = buildRequestForSlot(native, cycleId, slot1Minute, '2026-09-04T14:47:34.000Z')
+        expect(afterTimeout.evalRequest.requestId).not.toBe(slot1.evalRequest.requestId)
+        expect(
+          yield* store.claimRequest({
+            request: afterTimeout.evalRequest,
+            entryDecisionHash: slot1.entryDecisionHash,
+            checkpointMinuteEndAt: slot1Minute,
+          }),
+        ).toBe('DUPLICATE')
 
         const decoded = Result.getOrThrow(decodeJevResponse(slot1.evalRequest.request, slot1.rawResponse))
         const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
@@ -309,6 +318,23 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
           }),
         )
         const resolution1 = Result.getOrThrow(makeJevExitAdviceResolution(slot1.evalRequest, receipt1))
+        const binding = {
+          cycleId,
+          symbol: slot1.evalRequest.symbol,
+          authorityGenerationHash: generationHash,
+          entryDecisionHash: slot1.entryDecisionHash,
+          checkpointMinuteEndAt: slot1Minute,
+          requestId: slot1.evalRequest.requestId,
+          receiptHash: receipt1.receiptHash,
+          factsHash: slot1.factsHash,
+          policyHash: jevExitAdvicePolicyHash,
+          subreason: 'FAILED_THESIS',
+        }
+        const mayRelease = (key: typeof binding) =>
+          sql<{ allowed: boolean }>`SELECT ${recordedExitAuthorization(sql, key)} AS allowed`.pipe(
+            Effect.map((rows) => rows[0]?.allowed),
+          )
+        expect(yield* mayRelease(binding)).toBe(false)
         yield* store.recordOutcome({
           request: slot1.evalRequest,
           receipt: receipt1,
@@ -320,6 +346,13 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
           action: 'EXIT',
           subreason: 'FAILED_THESIS',
         })
+
+        expect(yield* mayRelease(binding)).toBe(true)
+        expect(yield* mayRelease({ ...binding, symbol: 'OTHER' })).toBe(false)
+        expect(yield* mayRelease({ ...binding, receiptHash: '0'.repeat(64) })).toBe(false)
+        expect(yield* mayRelease({ ...binding, authorityGenerationHash: parentGenerationHash })).toBe(false)
+        expect(yield* mayRelease({ ...binding, entryDecisionHash: '0'.repeat(64) })).toBe(false)
+        expect(yield* mayRelease({ ...binding, factsHash: '0'.repeat(64) })).toBe(false)
 
         // Verify enqueue_inference_expense_source() queued v1 request and expenseStore freezes v1 quote with purpose MANAGE
         const sources = yield* expenseStore.newSources
@@ -419,6 +452,15 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
             VALUES (${wrongPurposeId}, ${cycleId}, ${generationHash}, ${sql.json(wrongPurpose)})`,
         )
         expect(wrongPurposeErr._tag).toBe('Failure')
+        const missingPurpose = {
+          ...wrongPurpose,
+          request: { ...wrongPurpose.request, state: { ...wrongPurpose.request.state, task: {} } },
+        }
+        const missing = yield* Effect.exit(
+          sql`INSERT INTO jev_evaluation_requests (request_id, cycle_id, authority_generation_hash, payload)
+            VALUES (${wrongPurposeId}, ${cycleId}, ${generationHash}, ${sql.json(missingPurpose)})`,
+        )
+        expect(missing._tag).toBe('Failure')
       }),
     )
   })

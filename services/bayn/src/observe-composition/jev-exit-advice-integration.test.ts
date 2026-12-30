@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { Effect, Option, Result } from 'effect'
+import { Effect, Option, Redacted, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 
 import { BrokerEnvironment } from '../broker/identity'
@@ -138,11 +138,9 @@ const makeInMemoryExitAdviceStore = () => {
           .map((r) => r.checkpointMinuteEndAt)
           .toSorted()
           .at(-1)
-        const slotKey = `${input.cycleId}:${input.entryDecisionHash}:${input.symbol}:${input.checkpointMinuteEndAt}`
         return {
           evaluationCount: positionRows.length,
           latestCheckpointMinuteEndAt: latest ?? null,
-          hasActiveSlotRequest: claimedSlots.has(slotKey),
         }
       }),
     claimRequest: (input) =>
@@ -221,7 +219,7 @@ const makeMarketService = (
 
 const buildScenario = async (options: {
   readonly accountId: string
-  readonly protocol?: typeof v60 | typeof v59
+  readonly protocol?: typeof v60
   readonly symbol?: 'NFLX' | 'INTC'
   readonly entryPriceMicros?: bigint
 }) => {
@@ -433,11 +431,18 @@ const runWithAdvice = async (params: {
   readonly adviceStore: JevExitAdviceStore['Service']
   readonly closeDue?: boolean
   readonly recoveryOnly?: boolean
+  readonly killed?: boolean
   readonly cancels?: string[]
   readonly canceledTargets?: (JevExitTarget | undefined)[]
 }) => {
   const { sc, at, cancels, canceledTargets } = params
-  const recon = sc.makeRecon(at, params.orders)
+  const base = sc.makeRecon(at, params.orders)
+  const recon = params.killed
+    ? {
+        ...base,
+        riskContext: { ...base.riskContext, authority: { ...base.riskContext.authority, kill: KillState.Active } },
+      }
+    : base
   const portfolio = sc.makePortfolio(recon)
   return Effect.runPromise(
     Effect.gen(function* () {
@@ -518,7 +523,8 @@ describe('Jev exit advice integration with position protection', () => {
     let calls = 0
     const jevClient: JevClient['Service'] = {
       evaluate: (rawRequest) =>
-        Effect.sync(() => {
+        Effect.gen(function* () {
+          yield* TestClock.adjust(550)
           calls += 1
           const { request, requestHash } = Result.getOrThrow(prepareJevRequest(rawRequest))
           const raw = makeRawAdviceResponse(request)
@@ -527,8 +533,8 @@ describe('Jev exit advice integration with position protection', () => {
           return {
             requestHash,
             responseHash,
-            startedAt: sc.checkAt,
-            completedAt: sc.checkAt,
+            startedAt: new Date(Date.parse(sc.checkAt) + 1).toISOString(),
+            completedAt: new Date(Date.parse(sc.checkAt) + 548).toISOString(),
             response: authenticateJevResponse(requestHash, responseHash, decoded),
           }
         }),
@@ -718,6 +724,46 @@ describe('Jev exit advice integration with position protection', () => {
     expect(adviceDb.recorded[0]?.action).toBe('HOLD')
   })
 
+  test('preserves verified metering on rejected responses without storing the rejected body', async () => {
+    const sc = await buildScenario({ accountId: 'v60-advice-metering' })
+    const orders = sc.makeBracketOrders(sc.checkAt)
+    const closes = Array.from({ length: 16 }, (_, i) => (Number(sc.entryMicros) / 1_000_000) * (1 - i * 0.0003))
+    const price = closes.at(-1)!
+    const rejected = { model: jevModel, usage: { input_tokens: 421, output_tokens: 18 }, detail: 'invalid questions' }
+    const db = makeInMemoryExitAdviceStore()
+    const cancels: string[] = []
+    await runWithAdvice({
+      sc,
+      at: sc.checkAt,
+      orders: [orders.parent, orders.profit, orders.stop],
+      cancels,
+      adviceStore: db.store,
+      marketData: makeMarketService(sc.symbol, sc.entryAt, sc.checkAt, closes, price - 0.01, price + 0.01),
+      jevClient: {
+        evaluate: (input) =>
+          Effect.fail(
+            new JevError({
+              failure: JevFailure.Response,
+              message: 'unexpected response',
+              requestHash: Result.getOrThrow(prepareJevRequest(input)).requestHash,
+              responseHash: Result.getOrThrow(canonicalHashV1Result(rejected)),
+              rejectedResponse: Redacted.make(rejected),
+            }),
+          ),
+      },
+    })
+    expect(cancels).toEqual([])
+    const projected = { model: jevModel, usage: rejected.usage }
+    expect(db.recorded[0]?.receipt.outcome).toEqual({
+      status: 'FAILED',
+      failure: JevFailure.Response,
+      httpStatus: null,
+      rejectedResponse: projected,
+      responseHash: Result.getOrThrow(canonicalHashV1Result(projected)),
+    })
+    expect(db.recorded[0]?.action).toBe('HOLD')
+  })
+
   test('closeDue, RecoveryOnly, and non-V60 (v59) never invoke JevClient', async () => {
     const v60Sc = await buildScenario({ accountId: 'v60-exit-advice-bypass', protocol: v60 })
     const v59Sc = await buildScenario({ accountId: 'v59-exit-advice-bypass', protocol: v59 })
@@ -741,6 +787,18 @@ describe('Jev exit advice integration with position protection', () => {
     }
     const orders60 = v60Sc.makeBracketOrders(v60Sc.checkAt)
     const cancels: string[] = []
+    await runWithAdvice({
+      sc: v60Sc,
+      at: v60Sc.checkAt,
+      orders: [orders60.parent, orders60.profit, orders60.stop],
+      marketData,
+      jevClient,
+      adviceStore: makeInMemoryExitAdviceStore().store,
+      killed: true,
+      cancels,
+    })
+    expect(calls).toBe(0)
+    expect(cancels).toEqual([])
     await runWithAdvice({
       sc: v60Sc,
       at: v60Sc.checkAt,

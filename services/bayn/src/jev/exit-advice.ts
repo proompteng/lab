@@ -38,8 +38,7 @@ import {
   type JevRequest,
 } from './contract'
 import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
-import type { JevPositionHold } from './hold'
-import { JevPurpose, type JevManagedPortfolio } from './portfolio'
+import type { JevManagedPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { JevProtocol } from './protocol'
 import {
@@ -52,7 +51,7 @@ import {
   type SingleStageJaggednessLintIssue,
   type SingleStageQuestion,
 } from './single-stage-kernel'
-import { JevResolutionStatus, type JevResolution } from './resolution'
+import { JevResolutionStatus, makeJevResolution, type JevResolution } from './resolution'
 import { classifyVolumeRatioValue } from './xenon-observed-market'
 
 export const JEV_EXIT_ADVICE_CHECKPOINT_MINUTES = Object.freeze([
@@ -106,7 +105,6 @@ export const jevExitAdvicePolicy = Object.freeze({
   failedThesisZoneStallMaxNetBps: 0,
   winnerZoneMinNetBps: 15,
   winnerZoneMinGivebackBps: 15,
-  winnerZoneHighPeakBps: 60,
   failedThesisMaxThesisIntactMicros: 300_000n,
   failedThesisMaxContinuationMicros: 350_000n,
   failedThesisMinAdverseConfirmedMicros: 700_000n,
@@ -152,6 +150,7 @@ export const JevExitAdviceFactsSchema = Schema.Struct({
   positionSide: DirectionSchema,
   entryTag: StrictNonEmptyStringSchema,
   sectorCluster: Schema.Literals(['SEMICONDUCTORS', 'MEGACAP_TECH', 'BROAD_INDEX', 'OTHER']),
+  quantityAtoms: Schema.String.check(Schema.isPattern(/^-?[1-9][0-9]*$/)),
   fillBasisPriceMicros: UnsignedMicrosSchema,
   activeStopPriceMicros: UnsignedMicrosSchema,
   profitLimitPriceMicros: UnsignedMicrosSchema,
@@ -276,7 +275,6 @@ export type JevExitAdviceEvaluationReceipt = typeof JevExitAdviceEvaluationRecei
 export interface JevExitAdvicePositionHistory {
   readonly evaluationCount: number
   readonly latestCheckpointMinuteEndAt: string | null
-  readonly hasActiveSlotRequest: boolean
 }
 
 export interface JevExitAdviceStoreRecordOutcomeInput {
@@ -298,8 +296,6 @@ export class JevExitAdviceStore extends Context.Service<
       readonly cycleId: string
       readonly entryDecisionHash: string
       readonly symbol: string
-      readonly checkpointMinuteEndAt: string
-      readonly nowIso: string
     }) => Effect.Effect<JevExitAdvicePositionHistory, OperationalError>
     readonly claimRequest: (input: {
       readonly request: JevExitAdviceEvaluationRequest
@@ -485,7 +481,6 @@ const policyHashResult = canonicalHashV1Result({
     failedThesisZoneStallMaxNetBps: jevExitAdvicePolicy.failedThesisZoneStallMaxNetBps,
     winnerZoneMinNetBps: jevExitAdvicePolicy.winnerZoneMinNetBps,
     winnerZoneMinGivebackBps: jevExitAdvicePolicy.winnerZoneMinGivebackBps,
-    winnerZoneHighPeakBps: jevExitAdvicePolicy.winnerZoneHighPeakBps,
     failedThesisMaxThesisIntactMicros: jevExitAdvicePolicy.failedThesisMaxThesisIntactMicros.toString(),
     failedThesisMaxContinuationMicros: jevExitAdvicePolicy.failedThesisMaxContinuationMicros.toString(),
     failedThesisMinAdverseConfirmedMicros: jevExitAdvicePolicy.failedThesisMinAdverseConfirmedMicros.toString(),
@@ -541,7 +536,7 @@ export const resolveJevExitAdviceCheckpointSlot = (
   if (matched === null) return null
   return {
     checkpointMinute: matched,
-    checkpointMinuteEndAt: utcInstantFromEpochMillis(minuteEndMs),
+    checkpointMinuteEndAt: utcInstantFromEpochMillis((Math.ceil(fillMs / 60_000) + matched) * 60_000),
   }
 }
 
@@ -553,30 +548,26 @@ const classifyActionableZone = (input: {
   readonly netUnrealizedBps: number
   readonly elapsedHoldMinutes: number
   readonly givebackFromPeakBps: number | null
-  readonly peakFavorableExcursionBps: number | null
 }): JevExitAdviceFacts['actionableZone'] => {
   if (
-    !input.reachedSustainedWinner30bp &&
-    (input.netUnrealizedBps <= jevExitAdvicePolicy.failedThesisZoneMaxNetBps ||
-      (input.elapsedHoldMinutes >= jevExitAdvicePolicy.failedThesisZoneStallMinutes &&
-        input.netUnrealizedBps <= jevExitAdvicePolicy.failedThesisZoneStallMaxNetBps))
+    input.netUnrealizedBps <= jevExitAdvicePolicy.failedThesisZoneMaxNetBps ||
+    (input.elapsedHoldMinutes >= jevExitAdvicePolicy.failedThesisZoneStallMinutes &&
+      input.netUnrealizedBps <= jevExitAdvicePolicy.failedThesisZoneStallMaxNetBps)
   ) {
     return 'FAILED_TRADE'
   }
   if (
     input.reachedSustainedWinner30bp &&
     input.netUnrealizedBps >= jevExitAdvicePolicy.winnerZoneMinNetBps &&
-    ((input.givebackFromPeakBps !== null &&
-      input.givebackFromPeakBps >= jevExitAdvicePolicy.winnerZoneMinGivebackBps) ||
-      (input.peakFavorableExcursionBps !== null &&
-        input.peakFavorableExcursionBps >= jevExitAdvicePolicy.winnerZoneHighPeakBps))
+    input.givebackFromPeakBps !== null &&
+    input.givebackFromPeakBps >= jevExitAdvicePolicy.winnerZoneMinGivebackBps
   ) {
     return 'SUSTAINED_WINNER'
   }
   return 'NEUTRAL'
 }
 
-const computeSpreadBps = (bid: number, ask: number): number => {
+export const computeExitSpreadBps = (bid: number, ask: number): number => {
   if (!Number.isFinite(bid) || !Number.isFinite(ask) || bid <= 0 || ask < bid) return Number.POSITIVE_INFINITY
   const mid = 0.5 * (bid + ask)
   return mid > 0 ? ((ask - bid) / mid) * 10_000 : Number.POSITIVE_INFINITY
@@ -589,14 +580,35 @@ const computeDirectionalReturnBps = (entryPrice: number, exitPrice: number, side
     : ((entryPrice - exitPrice) / entryPrice) * 10_000
 }
 
+export const exitAdviceStillApplies = (facts: JevExitAdviceFacts, quote: IntradayQuote) => {
+  const short = facts.positionSide === 'SHORT'
+  const depth = short ? quote.askSize : quote.bidSize
+  const spread = computeExitSpreadBps(quote.bidPrice, quote.askPrice)
+  if (quote.symbol !== facts.symbol || depth <= 0 || spread > JEV_EXIT_ADVICE_MAX_SPREAD_BPS) return false
+  if (spread > 20 && facts.spreadCondition !== 'WIDE') return false
+  if (depth * Number(quantityScale) < Math.abs(Number(facts.quantityAtoms)) && facts.depthCondition !== 'THIN')
+    return false
+  const executable = short ? quote.askPrice : quote.bidPrice
+  const gross = roundBps(
+    computeDirectionalReturnBps(Number(facts.fillBasisPriceMicros) / 1_000_000, executable, facts.positionSide),
+  )
+  return (
+    classifyActionableZone({
+      ...facts,
+      netUnrealizedBps: roundBps(gross - facts.estimatedRoundTripFeeBps),
+      givebackFromPeakBps:
+        facts.peakFavorableExcursionBps === null ? null : roundBps(facts.peakFavorableExcursionBps - gross),
+    }) === facts.actionableZone
+  )
+}
+
 const computeCausalVwapAtEnd = (bars: readonly IntradayBar[]): number | null => {
   let pv = 0
   let v = 0
   for (const bar of bars) {
-    if (bar.volume > 0 && Number.isFinite(bar.close) && bar.close > 0) {
-      const typical =
-        bar.vwap !== null && Number.isFinite(bar.vwap) && bar.vwap > 0 ? bar.vwap : (bar.high + bar.low + bar.close) / 3
-      pv += typical * bar.volume
+    if (bar.volume > 0) {
+      if (bar.vwap === null || !Number.isFinite(bar.vwap) || bar.vwap <= 0) return null
+      pv += bar.vwap * bar.volume
       v += bar.volume
     }
   }
@@ -664,7 +676,7 @@ const classifyPeerAlignment = (
     if (bar.symbol === symbol || !bar.final) continue
     if (portfolioRiskClusterForSymbol(bar.symbol) !== cluster) continue
     const barMs = Date.parse(bar.eventAt)
-    if (barMs + 60_000 <= firstFillMs) continue
+    if (barMs < firstFillMs) continue
     const list = bySymbol.get(bar.symbol) ?? []
     list.push(bar)
     bySymbol.set(bar.symbol, list)
@@ -692,7 +704,7 @@ const classifySpyAlignment = (
   firstFillMs: number,
 ): JevExitAdviceFacts['spyBenchmarkAlignment'] => {
   const spyBars = bars
-    .filter((b) => b.symbol === 'SPY' && b.final && Date.parse(b.eventAt) + 60_000 > firstFillMs)
+    .filter((b) => b.symbol === 'SPY' && b.final && Date.parse(b.eventAt) >= firstFillMs)
     .toSorted((a, b) => compareIntradayInstants(a.eventAt, b.eventAt))
   if (spyBars.length < 2) return 'UNAVAILABLE'
   const retBps = computeDirectionalReturnBps(spyBars[0]!.open, spyBars.at(-1)!.close, side)
@@ -716,8 +728,7 @@ export const computeJevExitAdviceFacts = (input: {
     const position = portfolio.brokerState.positions.find(
       (entry) => entry.symbol === symbol && BigInt(entry.quantityAtoms) !== 0n,
     )
-    const symbolFills = portfolio.entryFills.filter((fill) => fill.symbol === symbol)
-    const firstFill = symbolFills[0] ?? portfolio.entryFills[0]
+    const firstFill = portfolio.entryFills.find((fill) => fill.symbol === symbol)
     if (position === undefined || firstFill === undefined) {
       return yield* Result.fail(
         new JevContractError({ message: 'Exit advice requires a held position and fill basis' }),
@@ -726,6 +737,21 @@ export const computeJevExitAdviceFacts = (input: {
     const short = isShortExitPlan(exitPlan)
     const positionSide: 'LONG' | 'SHORT' = short ? 'SHORT' : 'LONG'
     const fillBasisMicros = BigInt(position.averageEntryPriceMicros)
+    if (
+      quote.symbol !== symbol ||
+      exitPlan.levels.symbol !== symbol ||
+      short !== BigInt(position.quantityAtoms) < 0n ||
+      fillBasisMicros <= 0n ||
+      quote.askPrice < quote.bidPrice ||
+      (short ? quote.askSize : quote.bidSize) <= 0 ||
+      intradayAgeNanos(observedAt, quote.ingestedAt) < 0n ||
+      intradayAgeNanos(observedAt, quote.eventAt) < 0n ||
+      intradayAgeNanos(observedAt, quote.eventAt) > millisecondsAsNanos(protocol.maximumQuoteAgeMs)
+    ) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Exit advice requires the held side, fill and fresh executable quote' }),
+      )
+    }
     const activeStopMicros = BigInt(portfolio.be30Command?.stopPriceMicros ?? exitPlan.levels.stopPriceMicros)
     const profitLimitMicros = BigInt(exitPlan.levels.profitLimitPriceMicros)
     const bidMicros = yield* priceNumberToMicros(quote.bidPrice, 'bid', 'DOWN').pipe(
@@ -738,7 +764,7 @@ export const computeJevExitAdviceFacts = (input: {
     const oppositeMicros = short ? bidMicros : askMicros
     const executablePrice = Number(executableMicros) / 1_000_000
     const fillBasisPrice = Number(fillBasisMicros) / 1_000_000
-    const spreadBps = roundBps(computeSpreadBps(quote.bidPrice, quote.askPrice))
+    const spreadBps = roundBps(computeExitSpreadBps(quote.bidPrice, quote.askPrice))
     if (!Number.isFinite(spreadBps)) {
       return yield* Result.fail(new JevContractError({ message: 'Exit advice quote spread is non-finite' }))
     }
@@ -746,7 +772,7 @@ export const computeJevExitAdviceFacts = (input: {
       BigInt(position.quantityAtoms) < 0n ? -BigInt(position.quantityAtoms) : BigInt(position.quantityAtoms)
     const entryNotionalMicros = (absQtyAtoms * fillBasisMicros) / quantityScale
     const exitNotionalMicros = (absQtyAtoms * executableMicros) / quantityScale
-    const feeResult = calculateSessionFees(
+    const fees = yield* calculateSessionFees(
       [
         {
           symbol,
@@ -765,18 +791,27 @@ export const computeJevExitAdviceFacts = (input: {
       1_000_000n,
       cryptoMaximumTakerFeeBps,
       observedAt,
+    ).pipe(
+      Result.mapError(
+        (cause) => new JevContractError({ message: 'Exit advice cannot establish round-trip fees', cause }),
+      ),
     )
-    const estimatedRoundTripFeeBps =
-      Result.isSuccess(feeResult) && entryNotionalMicros > 0n
-        ? roundBps((Number(feeResult.success.totalMicros) / Number(entryNotionalMicros)) * 10_000)
-        : 0
+    if (entryNotionalMicros <= 0n)
+      return yield* Result.fail(new JevContractError({ message: 'Exit advice requires positive entry notional' }))
+    const estimatedRoundTripFeeBps = roundBps((Number(fees.totalMicros) / Number(entryNotionalMicros)) * 10_000)
     const grossUnrealizedBps = roundBps(computeDirectionalReturnBps(fillBasisPrice, executablePrice, positionSide))
     const netUnrealizedBps = roundBps(grossUnrealizedBps - estimatedRoundTripFeeBps)
 
     const firstFillMs = parseUtcMillis(firstFill.occurredAt)
     const observedMs = parseUtcMillis(observedAt)
     const exitAtMs = parseUtcMillis(exitAt)
-    if (firstFillMs === undefined || observedMs === undefined || exitAtMs === undefined) {
+    if (
+      firstFillMs === undefined ||
+      observedMs === undefined ||
+      exitAtMs === undefined ||
+      observedMs <= firstFillMs ||
+      observedMs >= exitAtMs
+    ) {
       return yield* Result.fail(new JevContractError({ message: 'Exit advice timestamps are invalid' }))
     }
     const elapsedHoldMinutes = Math.max(0, roundBps((observedMs - firstFillMs) / 60_000))
@@ -787,35 +822,33 @@ export const computeJevExitAdviceFacts = (input: {
       Math.min(1, Math.round(((observedMs - firstFillMs) / totalHoldMs) * 10_000) / 10_000),
     )
 
-    const allBars = contextSnapshot?.bars ?? []
-    const windowEndMs =
-      contextSnapshot !== undefined
-        ? Date.parse(contextSnapshot.manifest.rangeEndAt)
-        : Math.floor(observedMs / 60_000) * 60_000
+    const windowEndMs = Math.min(observedMs, Date.parse(contextSnapshot?.manifest.rangeEndAt ?? observedAt))
+    const allBars = (contextSnapshot?.bars ?? []).filter(
+      (bar) =>
+        bar.final &&
+        Date.parse(bar.eventAt) + 60_000 <= windowEndMs &&
+        intradayAgeNanos(observedAt, bar.ingestedAt) >= 0n,
+    )
     const sessionSymbolBars = allBars
-      .filter((bar) => bar.symbol === symbol && bar.final && Date.parse(bar.eventAt) < windowEndMs)
+      .filter((bar) => bar.symbol === symbol)
       .toSorted((a, b) => compareIntradayInstants(a.eventAt, b.eventAt))
-      .slice(-120)
-    const postFillBars = sessionSymbolBars.filter((bar) => Date.parse(bar.eventAt) + 60_000 > firstFillMs)
-
-    let peakFavorableExcursionBps: number | null = null
-    let maxAdverseExcursionBps: number | null = null
-    if (postFillBars.length > 0 && fillBasisPrice > 0) {
-      for (const bar of postFillBars) {
-        const fav = short ? bar.low : bar.high
-        const adv = short ? bar.high : bar.low
-        const favBps = computeDirectionalReturnBps(fillBasisPrice, fav, positionSide)
-        const advBps = computeDirectionalReturnBps(fillBasisPrice, adv, positionSide)
-        peakFavorableExcursionBps =
-          peakFavorableExcursionBps === null ? favBps : Math.max(peakFavorableExcursionBps, favBps)
-        maxAdverseExcursionBps = maxAdverseExcursionBps === null ? advBps : Math.min(maxAdverseExcursionBps, advBps)
-      }
-      peakFavorableExcursionBps = roundBps(peakFavorableExcursionBps!)
-      maxAdverseExcursionBps = roundBps(maxAdverseExcursionBps!)
-    }
+    const postFillBars = sessionSymbolBars.filter((bar) => Date.parse(bar.eventAt) >= firstFillMs)
+    const returns = postFillBars.map((bar) => computeDirectionalReturnBps(fillBasisPrice, bar.close, positionSide))
+    const peakFavorableExcursionBps = returns.length === 0 ? null : roundBps(Math.max(0, ...returns))
+    const maxAdverseExcursionBps = returns.length === 0 ? null : roundBps(Math.min(0, ...returns))
+    const reachedSustainedWinner30bp = returns.some((gain, index) => {
+      const previous = postFillBars[index - 1]
+      const current = postFillBars[index]
+      return (
+        gain >= 30 &&
+        (returns[index - 1] ?? 0) >= 30 &&
+        previous !== undefined &&
+        current !== undefined &&
+        Date.parse(current.eventAt) - Date.parse(previous.eventAt) === 60_000
+      )
+    })
     const givebackFromPeakBps =
       peakFavorableExcursionBps === null ? null : roundBps(Math.max(0, peakFavorableExcursionBps - grossUnrealizedBps))
-    const reachedSustainedWinner30bp = peakFavorableExcursionBps !== null && peakFavorableExcursionBps >= 30
 
     const vwap = computeCausalVwapAtEnd(sessionSymbolBars)
     const vwapPosture: JevExitAdviceFacts['vwapPosture'] =
@@ -828,14 +861,23 @@ export const computeJevExitAdviceFacts = (input: {
             : 'ADVERSE'
 
     const latestTrade = contextSnapshot?.trades
-      .filter((t) => t.symbol === symbol)
+      .filter(
+        (t) =>
+          t.symbol === symbol &&
+          intradayAgeNanos(observedAt, t.ingestedAt) >= 0n &&
+          intradayAgeNanos(observedAt, t.eventAt) >= 0n,
+      )
       .toSorted((a, b) => compareIntradayInstants(a.eventAt, b.eventAt))
       .at(-1)
     const executableDepthShares = short ? quote.askSize : quote.bidSize
     const spreadCondition: JevExitAdviceFacts['spreadCondition'] =
       spreadBps <= 8 ? 'TIGHT' : spreadBps <= 20 ? 'NORMAL' : 'WIDE'
     const depthCondition: JevExitAdviceFacts['depthCondition'] =
-      executableDepthShares < 100 ? 'THIN' : executableDepthShares < 500 ? 'ADEQUATE' : 'DEEP'
+      executableDepthShares * Number(quantityScale) < Number(absQtyAtoms)
+        ? 'THIN'
+        : executableDepthShares < 500
+          ? 'ADEQUATE'
+          : 'DEEP'
 
     const rawStopBps = Math.abs(
       computeDirectionalReturnBps(fillBasisPrice, Number(activeStopMicros) / 1_000_000, positionSide),
@@ -876,20 +918,29 @@ export const computeJevExitAdviceFacts = (input: {
       'setup' in exitPlan.levels.source && exitPlan.levels.source.setup === 'XENON_V2D'
         ? exitPlan.levels.source.tag
         : 'JEV_POSITION'
-    const actionableZone = classifyActionableZone({
+    const lastCloseBps = returns.at(-1)
+    const thinOrWide = depthCondition === 'THIN' || spreadCondition === 'WIDE'
+    const zone = classifyActionableZone({
       reachedSustainedWinner30bp,
       netUnrealizedBps,
       elapsedHoldMinutes,
       givebackFromPeakBps,
-      peakFavorableExcursionBps,
     })
 
+    const confirmedByBars =
+      zone === 'FAILED_TRADE'
+        ? lastCloseBps !== undefined && lastCloseBps < 0 && (returns.at(-2) ?? 0) < 0
+        : lastCloseBps !== undefined &&
+          peakFavorableExcursionBps !== null &&
+          peakFavorableExcursionBps - lastCloseBps >= jevExitAdvicePolicy.protectWinnerMinGivebackBps
+    const actionableZone = thinOrWide && !confirmedByBars ? 'NEUTRAL' : zone
     return {
       schemaVersion: 'bayn.jev-exit-advice-facts.v1',
       symbol,
       positionSide,
       entryTag,
       sectorCluster: portfolioRiskClusterForSymbol(symbol) ?? 'OTHER',
+      quantityAtoms: position.quantityAtoms,
       fillBasisPriceMicros: fillBasisMicros.toString(),
       activeStopPriceMicros: activeStopMicros.toString(),
       profitLimitPriceMicros: profitLimitMicros.toString(),
@@ -1005,6 +1056,7 @@ export const buildJevExitAdviceRequest = (
       },
       position: {
         side: facts.positionSide,
+        entrySetup: facts.entryTag,
         sectorCluster: facts.sectorCluster,
         actionableZone: facts.actionableZone,
         pnlBucket: bucketNetPnl(facts.netUnrealizedBps),
@@ -1030,7 +1082,7 @@ export const buildJevExitAdviceRequest = (
         : {
             legend: {
               blue_dashed_line: 'Entry fill basis reference price',
-              amber_solid_line: 'Session volume weighted average price',
+              amber_solid_line: 'Volume weighted average price over the displayed bars',
               crimson_dashed_line: 'Active protective stop invalidation level',
               emerald_dashed_line: 'Bounded favorable excursion reference',
               blue_shaded_band: 'Post-fill price candle span',
@@ -1156,7 +1208,6 @@ export const evaluateJevExitAdviceResponse = (input: {
   // Priority 1: Failed/stalling trade before the timer.
   if (
     facts.actionableZone === 'FAILED_TRADE' &&
-    !facts.reachedSustainedWinner30bp &&
     thesisIntactMicros <= jevExitAdvicePolicy.failedThesisMaxThesisIntactMicros &&
     continuationLikelyMicros <= jevExitAdvicePolicy.failedThesisMaxContinuationMicros
   ) {
@@ -1278,8 +1329,8 @@ export const makeJevExitAdviceEvaluationReceipt = (
       const material = {
         schemaVersion: 'bayn.jev-evaluation-receipt.v1' as const,
         requestId: request.requestId,
-        startedAt: input.startedAt,
-        completedAt: input.completedAt,
+        startedAt: inference.startedAt,
+        completedAt: inference.completedAt,
         outcome: { status: 'RECEIVED' as const, inference: { ...inference, response: authenticated } },
       }
       const receiptHash = yield* canonicalHashV1Result(material).pipe(
@@ -1330,9 +1381,8 @@ export const makeJevExitAdviceResolution = (
     status: JevResolutionStatus.Recorded as const,
     receiptHash: receipt.receiptHash,
   }
-  return canonicalHashV1Result(material).pipe(
-    Result.map((resolutionHash) => freezeEvidence({ ...material, resolutionHash })),
-    Result.mapError((cause) => new JevContractError({ message: 'Unable to hash exit advice resolution', cause })),
+  return makeJevResolution(request, receipt, material).pipe(
+    Result.mapError((cause) => new JevContractError({ message: 'Unable to resolve exit advice evidence', cause })),
   )
 }
 
@@ -1409,7 +1459,9 @@ export const verifyJevExitAdviceTrigger = (input: {
       completedMs === undefined ||
       t2Ms === undefined ||
       !(fillMs < cpMs && cpMs <= t0Ms && t0Ms <= startedMs && startedMs <= completedMs && completedMs <= t2Ms) ||
-      t2Ms - completedMs > input.inferenceValidityMs
+      resolveJevExitAdviceCheckpointSlot(input.firstFillOccurredAt, advice.factsObservedAt)?.checkpointMinuteEndAt !==
+        advice.checkpointMinuteEndAt ||
+      t2Ms - t0Ms >= input.inferenceValidityMs
     ) {
       return yield* Result.fail(
         new JevContractError({ message: 'Exit advice causal timestamps are invalid or expired' }),
@@ -1484,27 +1536,3 @@ export const verifyJevExitAdviceTrigger = (input: {
     }
     return true as const
   })
-
-export const validateExitAdviceEligibility = (input: {
-  readonly hold: JevPositionHold
-  readonly exitAt: string
-  readonly observedAt: string
-  readonly quoteSpreadBps: number
-}):
-  | { readonly eligible: true; readonly checkpointMinute: number; readonly checkpointMinuteEndAt: string }
-  | { readonly eligible: false } => {
-  const { portfolio, symbol } = input.hold.evidence
-  if (portfolio.purpose !== JevPurpose.Manage || portfolio.exitRequestedAt !== null) return { eligible: false }
-  const firstFill = portfolio.entryFills.find((fill) => fill.symbol === symbol) ?? portfolio.entryFills[0]
-  if (firstFill === undefined) return { eligible: false }
-  const nowMs = parseUtcMillis(input.observedAt)
-  const exitAtMs = parseUtcMillis(input.exitAt)
-  if (nowMs === undefined || exitAtMs === undefined) return { eligible: false }
-  if (exitAtMs - nowMs < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS) return { eligible: false }
-  if (!Number.isFinite(input.quoteSpreadBps) || input.quoteSpreadBps > JEV_EXIT_ADVICE_MAX_SPREAD_BPS) {
-    return { eligible: false }
-  }
-  const slot = resolveJevExitAdviceCheckpointSlot(firstFill.occurredAt, input.observedAt)
-  if (slot === null) return { eligible: false }
-  return { eligible: true, checkpointMinute: slot.checkpointMinute, checkpointMinuteEndAt: slot.checkpointMinuteEndAt }
-}
