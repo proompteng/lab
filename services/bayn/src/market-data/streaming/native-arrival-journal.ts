@@ -408,6 +408,7 @@ export const makeNativeArrivalJournal = (
         Queue.offerUnsafe(space, undefined)
       }
     })
+    const drainForClose = drain.pipe(Effect.catchTag('NativeArrivalCaptureError', reportFailure))
     const worker = yield* Effect.forever(
       Queue.take(wake).pipe(
         Effect.andThen(drain),
@@ -464,21 +465,21 @@ export const makeNativeArrivalJournal = (
         yield* Fiber.interrupt(ticker)
         if (compressors.length > 0) yield* Fiber.interruptAll(compressors)
         yield* Fiber.interrupt(worker)
-        if (!appendFailed) yield* drain
+        if (!appendFailed) yield* drainForClose
         if (journalState.matches('DrainingForClose')) {
           if (failIncomplete) {
             yield* compressRemainingStaged
-            if (!appendFailed) yield* drain
+            if (!appendFailed) yield* drainForClose
             if (journalState.matches('DrainingForClose')) {
               yield* buffer.withPermit(flushStaged(true))
               yield* compressRemainingStaged
             }
             if (failure !== undefined && !reportedFailure) yield* reportFailure(failure)
-            if (!appendFailed) yield* drain
+            if (!appendFailed) yield* drainForClose
           } else {
             yield* buffer.withPermit(flushBackpressure(true))
             if (failure !== undefined && !reportedFailure) yield* reportFailure(failure)
-            if (!appendFailed) yield* drain
+            if (!appendFailed) yield* drainForClose
           }
         } else if (failure !== undefined && !reportedFailure) {
           yield* reportFailure(failure)
