@@ -1160,4 +1160,269 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
     }
     verifyColdReplay(v59Run.document, v59Fixture.protocol)
   })
+
+  test('never promotes V60 + V8 entries without verified Execution authority and matching account binding', async () => {
+    const fixture = makeAdmissionFixture(candidateJevProtocolV60Document)
+    const policy = Result.getOrThrow(
+      strategyExecutionRiskPolicy(fixture.accountId, fixture.strategy, BrokerEnvironment.Sandbox),
+    )
+    expect(policy.schemaVersion).toBe('bayn.execution-risk-policy.v8')
+
+    const validRec = fixture.makeReconciliation(fixture.observedAt)
+    const otherAccountId = '00000000-0000-4000-8000-000000000099'
+    const baseBrokerReads = shortEntryBrokerReads(validRec.brokerState.account, fixture.observedAt)
+    const brokerReadService = {
+      ...baseBrokerReads,
+      marketCalendar: (query: Parameters<BrokerRead['Service']['marketCalendar']>[0]) =>
+        Effect.succeed({
+          value: fixture.calendar,
+          evidence: {
+            requestId: 'cal-fixture-entitlement',
+            status: 200,
+            contentHash: 'f'.repeat(64),
+            observedAt: fixture.observedAt,
+            query,
+          },
+        }),
+    } as unknown as BrokerRead['Service']
+
+    const jevHttpClient = HttpClient.make((request) =>
+      Effect.gen(function* () {
+        if (request.body._tag !== 'Uint8Array') throw new Error('Expected Uint8Array body')
+        const raw =
+          request.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(request.body.body) : request.body.body
+        const parsed = JSON.parse(Buffer.from(raw).toString('utf8')) as V59XenonJevRequest
+        yield* TestClock.adjust('10 millis')
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(JSON.stringify(makeV59Response(parsed)), { status: 200 }),
+        )
+      }),
+    )
+
+    const cases: readonly {
+      readonly label: string
+      readonly requiredAuthority: Authority.Observe | Authority.Execution
+      readonly authorityGenerationHash?: string
+      readonly mutateRec?: (rec: ReconciliationPassResult) => ReconciliationPassResult
+      readonly mutatePortfolioAccountId?: string
+    }[] = [
+      {
+        label: 'OBSERVE requiredAuthority with OBSERVE authority',
+        requiredAuthority: Authority.Observe,
+        mutateRec: (rec) => {
+          if (rec.riskContext.authority === null) throw new Error('expected authority')
+          return {
+            ...rec,
+            riskContext: {
+              ...rec.riskContext,
+              authority: {
+                ...rec.riskContext.authority,
+                maximum: Authority.Observe,
+                effective: Authority.Observe,
+              },
+            },
+          }
+        },
+      },
+      {
+        label: 'OBSERVE requiredAuthority even with Execution authority',
+        requiredAuthority: Authority.Observe,
+      },
+      {
+        label: 'missing reconciliation authority',
+        requiredAuthority: Authority.Execution,
+        mutateRec: (rec) => ({
+          ...rec,
+          riskContext: {
+            ...rec.riskContext,
+            authority: null,
+            authorityObservedAt: null,
+          },
+        }),
+      },
+      {
+        label: 'degraded effective authority',
+        requiredAuthority: Authority.Execution,
+        mutateRec: (rec) => {
+          if (rec.riskContext.authority === null) throw new Error('expected authority')
+          return {
+            ...rec,
+            riskContext: {
+              ...rec.riskContext,
+              authority: {
+                ...rec.riskContext.authority,
+                maximum: Authority.Execution,
+                effective: Authority.Observe,
+              },
+            },
+          }
+        },
+      },
+      {
+        label: 'wrong authorityGenerationHash',
+        requiredAuthority: Authority.Execution,
+        authorityGenerationHash: 'd'.repeat(64),
+      },
+      {
+        label: 'mismatched reconciliation account',
+        requiredAuthority: Authority.Execution,
+        mutateRec: (rec) => ({
+          ...rec,
+          brokerState: {
+            ...rec.brokerState,
+            account: { ...rec.brokerState.account, accountId: otherAccountId },
+          },
+        }),
+      },
+      {
+        label: 'mismatched portfolio account',
+        requiredAuthority: Authority.Execution,
+        mutatePortfolioAccountId: otherAccountId,
+      },
+    ]
+
+    for (const testCase of cases) {
+      const storedBatches = new Map<string, JevBatchEvidence>()
+      const capturedFlags: unknown[] = []
+      const flipt = makeControlledFliptTransport(true, true)
+      const batchStore: JevBatchStore['Service'] = {
+        read: (batchId) => Effect.succeed(storedBatches.get(batchId) ?? null),
+        pending: () => Effect.succeed([]),
+        begin: (batch) =>
+          Effect.gen(function* () {
+            const claimedAt = new Date(yield* Clock.currentTimeMillis).toISOString()
+            const dispatches = batch.plan.candidates
+              .filter((candidate) => candidate.status === 'REQUESTED')
+              .map((candidate) => Result.getOrThrow(makeJevDispatch({ request: candidate.request, claimedAt })))
+            const evidence = retainJevBatchPreparation({ plan: batch.plan, result: null }, batch)
+            storedBatches.set(batch.plan.batchId, evidence)
+            return { ...evidence, dispatches, admissionKind: 'ClaimedForLocalEvaluation' as const }
+          }),
+        finish: () => Effect.die('unexpected finish'),
+        complete: (plan, _obs, result) =>
+          Effect.sync(() => {
+            const started = storedBatches.get(plan.batchId)
+            const prepared = started && retainedJevBatchPreparation(started)
+            if (!prepared) throw new Error('Expected the admitted batch')
+            const evidence = retainJevBatchPreparation({ plan, result }, prepared)
+            storedBatches.set(plan.batchId, evidence)
+            return evidence
+          }),
+      }
+      const workStore: JevInferenceWorkStore['Service'] = {
+        pending: () => Effect.succeed([]),
+        settleExpired: () => Effect.succeed({ sealed: 0, failed: 0, remaining: false }),
+        read: () => Effect.succeed(null),
+        claim: () => Effect.die('unexpected claim'),
+        resume: () => Effect.succeed(null),
+      }
+      const layers = Layer.mergeAll(
+        Logger.layer([]),
+        entryInferenceFixtureLayer,
+        BaynFeatureFlagsLive(fliptConfig, flipt.transport),
+        Layer.succeed(BrokerRead, brokerReadService),
+        Layer.succeed(XenonHistorySource, { load: () => Effect.succeed(fixture.xenonHistory) }),
+        Layer.succeed(CandidateObservationStore, {
+          record: () => Effect.void,
+          latestJevWindowEnd: () => Effect.succeed(Option.none()),
+        }),
+        Layer.succeed(JevEvaluationStore, {
+          read: () => Effect.succeed(null),
+          abandon: () => Effect.die('unused'),
+          recordAll: () => Effect.succeed(new Map()),
+        }),
+        Layer.succeed(JevBatchStore, batchStore),
+        Layer.succeed(JevInferenceWorkStore, workStore),
+        JevClientLive(Redacted.make('test-key-never-logged'), 10_000).pipe(
+          Layer.provide(Layer.succeed(HttpClient.HttpClient, jevHttpClient)),
+        ),
+        Layer.succeed(DecisionConstruction, {
+          observe: constructObserveShadowDecision,
+          execution: constructExecutionDecision,
+        }),
+      )
+      const validInput = {
+        authorityGenerationHash: 'b'.repeat(64),
+        cycle: fixture.cycle,
+        executionModel: fixture.protocol.executionModel,
+        policy,
+        strategy: fixture.strategy,
+        reconcile: Effect.succeed(fixture.makeReconciliation(fixture.observedAt)),
+        reconcileForPricing: () =>
+          Effect.gen(function* () {
+            yield* TestClock.adjust('10 millis')
+            const nowMs = yield* Clock.currentTimeMillis
+            const at = new Date(nowMs).toISOString()
+            return { reconciliation: fixture.makeReconciliation(at), freshUntil: nowMs + 30_000 }
+          }),
+        intradayMarketData: {
+          check: Effect.void,
+          loadSnapshot: (query: IntradaySnapshotQuery) =>
+            Clock.currentTimeMillis.pipe(
+              Effect.map((nowMs) =>
+                query.purpose === IntradaySnapshotPurpose.EntryPricing
+                  ? fixture.makePricingSnapshot(query.symbols ?? query.universe, new Date(nowMs).toISOString())
+                  : fixture.snapshot,
+              ),
+            ),
+          verifyReference: () => Effect.die('unused'),
+        },
+      }
+      const outcome = await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(fixture.observedAtMs)
+          const prep = yield* Effect.fromResult(prepareObserveDecisionReads(validInput))
+          const read = yield* readObserveDecisionFacts(validInput, prep, Authority.Execution)
+          const sessionBinding = yield* Effect.fromResult(prepareExecutionSessionBinding(validInput, read.facts))
+          const mutatedRec = testCase.mutateRec
+            ? testCase.mutateRec(read.facts.reconciliation)
+            : read.facts.reconciliation
+          const mutatedFacts = { ...read.facts, reconciliation: mutatedRec }
+          const mutatedPortfolio =
+            testCase.mutatePortfolioAccountId === undefined
+              ? read.portfolio
+              : {
+                  ...read.portfolio,
+                  brokerState: {
+                    ...read.portfolio.brokerState,
+                    account: {
+                      ...read.portfolio.brokerState.account,
+                      accountId: testCase.mutatePortfolioAccountId,
+                    },
+                  },
+                }
+          const compileInput = {
+            ...validInput,
+            ...(testCase.authorityGenerationHash === undefined
+              ? {}
+              : { authorityGenerationHash: testCase.authorityGenerationHash }),
+          }
+          return yield* compileObserveStrategyDecision(
+            compileInput,
+            mutatedFacts,
+            sessionBinding,
+            testCase.requiredAuthority,
+            mutatedPortfolio,
+            (context) => {
+              capturedFlags.push(context.featureFlags)
+              return observeNativeEntry(context)
+            },
+          )
+        }).pipe(Effect.result, Effect.provide(layers), Effect.provide(TestClock.layer())),
+      )
+      expect(capturedFlags, testCase.label).toEqual([defaultBaynFeatureFlags])
+      if (Result.isSuccess(outcome)) {
+        const { compiled } = outcome.success
+        expect(compiled.featureFlags, testCase.label).toEqual(defaultBaynFeatureFlags)
+        if (compiled.decision.schemaVersion === 'bayn.jev-entry-target.v7') {
+          expect(compiled.decision.featureFlags, testCase.label).toBeUndefined()
+        }
+      } else {
+        expect(outcome.failure._tag, testCase.label).toBe(
+          testCase.mutatePortfolioAccountId === undefined ? 'ObserveDecisionCompositionFailure' : 'OperationalError',
+        )
+      }
+    }
+  })
 })

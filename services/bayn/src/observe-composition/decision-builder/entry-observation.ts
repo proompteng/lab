@@ -56,7 +56,7 @@ import {
   type MarketHours,
 } from '../../market-hours'
 import type { ReconciliationPassResult } from '../../reconciler'
-import { accountEntryProtectionReasons, entryQuoteExpiresAtMillis, type Policy } from '../../risk'
+import { accountEntryProtectionReasons, BrokerMode, entryQuoteExpiresAtMillis, type Policy } from '../../risk'
 import { reconciledStateHash } from '../../reconciliation/broker-model'
 import { isIntradayAlphaRuntime, supportsConcurrentDisjointPositions } from '../../strategy'
 import { isShortExitPlan } from '../../strategy/funded-exit-plan'
@@ -389,12 +389,25 @@ const classifyIntradayEntrySnapshotFailure = (
     })
   })
 
-// The execution policy is bound to the sandbox strategy at startup. Only exact sealed V60 PAPER
-// protocols under the v8 execution policy receive the normalized 210bp sizing profile.
-const admitsV60PaperSizing = (protocol: JevProtocolMaterial, policyVersion: string): boolean =>
-  protocol.schemaVersion === 'bayn.jev.protocol.v60' &&
-  policyVersion === 'bayn.execution-risk-policy.v8' &&
-  canSelectXenonTripleRisk(protocol)
+// Only exact sealed V60 PAPER protocols under an execution-mode v8 policy with verified
+// Execution authority and matching account binding receive the normalized 210bp sizing profile.
+const admitsV60PaperSizing = (input: {
+  readonly protocol: JevProtocolMaterial
+  readonly policy: Policy
+  readonly reconciliation: ReconciliationPassResult
+  readonly portfolio: JevPortfolio
+  readonly authorityGenerationHash: string
+  readonly requiredAuthority: DecisionAuthorityRequirement
+}): boolean =>
+  input.requiredAuthority === Authority.Execution &&
+  input.protocol.schemaVersion === 'bayn.jev.protocol.v60' &&
+  canSelectXenonTripleRisk(input.protocol) &&
+  input.policy.schemaVersion === 'bayn.execution-risk-policy.v8' &&
+  input.policy.brokerMode === BrokerMode.Execution &&
+  input.portfolio.brokerState.account.accountId === input.policy.accountId &&
+  Result.isSuccess(
+    requireDecisionAuthority(input.reconciliation, input.policy, input.authorityGenerationHash, Authority.Execution),
+  )
 
 const resolveReconciledReentry = (
   reconciliation: ReconciliationPassResult,
@@ -482,7 +495,14 @@ export const compileObserveStrategyDecision = <R>(
         ),
       )
     const requestedFlags = yield* readBaynFeatureFlagsSnapshot
-    const v60PaperEntitled = admitsV60PaperSizing(protocol, input.policy.schemaVersion)
+    const v60PaperEntitled = admitsV60PaperSizing({
+      protocol,
+      policy: input.policy,
+      reconciliation: initialFacts.reconciliation,
+      portfolio,
+      authorityGenerationHash: input.authorityGenerationHash,
+      requiredAuthority,
+    })
     const featureFlags = v60PaperEntitled
       ? Object.freeze({
           xenonTripleRisk: true,
