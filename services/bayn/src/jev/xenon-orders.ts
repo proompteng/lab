@@ -719,7 +719,7 @@ export const fundXenonEntry = (
         if (perOrderMaxExposureShares < perOrderUpperShares) perOrderUpperShares = perOrderMaxExposureShares
         const perOrderRiskUpperShares = perOrderRiskBudgetMicros / perSharePriceRisk
         if (perOrderRiskUpperShares < perOrderUpperShares) perOrderUpperShares = perOrderRiskUpperShares
-        if (short) {
+        if (short && order.tag.startsWith('P2_MID')) {
           let shortLiquidityMaxShares: bigint
           if (isMegaCapShortLiquidityTierSymbol(symbol, shortLiquidityGatePolicy)) {
             shortLiquidityMaxShares = maxShortSharesForMegaCapLiquidity({

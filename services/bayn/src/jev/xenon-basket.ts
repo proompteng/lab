@@ -1,6 +1,6 @@
 import { xenonPaperEntryLimits } from './xenon-capital'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
-import { quantityFromNumber, quantityScale } from '../quantity'
+import { quantityScale } from '../quantity'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { XENON_TRIPLE_RISK_MULTIPLIER } from '../strategy/xenon-intraday-core/policy'
 import {
@@ -33,7 +33,6 @@ import {
   type FundedXenonEntry,
   type XenonFundingObservation,
 } from './xenon-orders'
-import { isMegaCapShortLiquidityTierSymbol, maxShortSharesForMegaCapLiquidity } from './short-liquidity-gate'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
 import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
@@ -269,7 +268,6 @@ export const selectFundedXenonBasket = (
       // Derive held-fill scale ceiling so subsequent legs match already-filled notional ratios
       // instead of re-enlarging when equity or buying power changes between fills.
       const isP2Plan = admittedOrders.every((order) => order.tag.startsWith('P2_MID'))
-      const shortLiquidityGatePolicy = shortLiquidityGatePolicyForProtocol(observation.protocol)
       let heldCapPpb = BASKET_SCALE_DENOM
       const admDirMicros = isF1Plan
         ? admittedOrders
@@ -301,36 +299,6 @@ export const selectFundedXenonBasket = (
               : unitPriceMicros - order.bracketMicros.stopLimitPriceMicros
           if (perShareStopRisk > 0n) {
             maxExecutableShares = minBigInt(maxExecutableShares, capacity.perOrderRiskBudgetMicros / perShareStopRisk)
-          }
-          if (order.side === 'SHORT' && shortLiquidityGatePolicy !== undefined) {
-            if (isMegaCapShortLiquidityTierSymbol(order.symbol, shortLiquidityGatePolicy)) {
-              const lastBar = observation.snapshot.bars.findLast(
-                (bar) =>
-                  bar.symbol === order.symbol &&
-                  bar.final &&
-                  Date.parse(bar.eventAt) === Date.parse(observation.snapshot.manifest.rangeEndAt) - 60_000,
-              )
-              const prior1mVolumeShares =
-                lastBar !== undefined && Number.isFinite(lastBar.volume) && lastBar.volume > 0
-                  ? BigInt(Math.floor(lastBar.volume))
-                  : 0n
-              const liqCap = maxShortSharesForMegaCapLiquidity({
-                symbol: order.symbol,
-                entryPriceMicros: unitPriceMicros,
-                prior1mVolumeShares,
-                policy: shortLiquidityGatePolicy,
-              })
-              if (liqCap > 0n) maxExecutableShares = minBigInt(maxExecutableShares, liqCap)
-            } else {
-              const quote = observation.snapshot.latestQuotes[order.symbol]
-              if (quote !== undefined) {
-                const bidQty = quantityFromNumber(quote.bidSize)
-                if (Result.isSuccess(bidQty)) {
-                  const liqCap = bidQty.success / quantityScale
-                  if (liqCap > 0n) maxExecutableShares = minBigInt(maxExecutableShares, liqCap)
-                }
-              }
-            }
           }
           if (heldWholeShares < maxExecutableShares && perShareStopRisk > 0n) {
             const nextEcon = conservativeXenonEntryEconomics({

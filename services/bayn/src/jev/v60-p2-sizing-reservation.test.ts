@@ -948,4 +948,142 @@ describe('V60 P2 sizing and reservation correctness', () => {
         : BigInt(docPlan.acquisitionCostMicros) - BigInt(docPlan.estimatedStopNetMicros)
     expect(docLoss).toBeLessThanOrEqual((80_000_000_000n * 210n) / 10_000n)
   })
+
+  test('F1 short hedge is not independently clipped under thin short liquidity, and held P2 SHORT partial fill stays capped under falling volume', async () => {
+    // 1. P1 regression: V60 F1_MEGA_HEDGE SHORT exceeding prior-1m liquidity must fail closed in fundXenonEntry
+    // rather than independently shrinking the hedge leg against unscaled long siblings.
+    const f1Fix = makeScaleFixture({
+      minute: 1,
+      shortAllowed: true,
+      barVolume: 50_000,
+    })
+    const f1Plan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(f1Fix.owned.verified, { graceMinutes: 2, featureFlags: TRIPLE_RISK_FLAGS }),
+    )
+    const f1Hedge = f1Plan.fullOriginatingOrders.find(
+      (o): o is Extract<typeof o, { readonly action: 'ENTER' }> => o.action === 'ENTER' && o.tag === 'F1_MEGA_HEDGE',
+    )!
+    expect(f1Hedge.side).toBe('SHORT')
+    const thinF1Obs = {
+      ...makeFundingObs(f1Fix),
+      snapshot: {
+        ...f1Fix.snapshot,
+        bars: f1Fix.snapshot.bars.map((b) => (b.symbol === f1Hedge.symbol ? { ...b, volume: 1_200 } : b)),
+      },
+    }
+    const f1Cap = entryCapacity(
+      { protocol: f1Fix.protocol, portfolio: f1Fix.portfolio },
+      { featureFlags: TRIPLE_RISK_FLAGS },
+    )!
+    const thinF1Result = Result.getOrThrow(
+      fundXenonEntry(thinF1Obs, f1Hedge, f1Cap.availableSharesFor, {
+        executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+        minute: 1,
+        originatingMinute: 1,
+        originatingBarCloseMicros: usdToMicros(100.2),
+        featureFlags: TRIPLE_RISK_FLAGS,
+        remainingOpenRiskMicros: f1Cap.remainingOpenRiskMicros,
+        buyingPowerMicros: f1Cap.buyingPowerMicros,
+      }),
+    )
+    expect(thinF1Result).toBeNull()
+
+    // 2. P2 regression: a 50% partial fill on a held P2 SHORT leg keeps its heldCapPpb ceiling
+    // even when latest bar volume falls on a follow-on grace bar (no live liquidity drift).
+    const baseShortFix = makeScaleFixture({
+      minute: 180,
+      shortAllowed: true,
+      decliningP2: true,
+      barVolume: 50_000,
+    })
+    const shortPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(baseShortFix.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: TRIPLE_RISK_FLAGS,
+      }),
+    )
+    expect(shortPlan.featureContexts.length).toBeGreaterThanOrEqual(2)
+    const [leaderCtx, siblingCtx] = shortPlan.featureContexts
+    const leaderOrder = leaderCtx!.order
+    const siblingOrder = siblingCtx!.order
+    expect(leaderOrder.side).toBe('SHORT')
+    expect(siblingOrder.side).toBe('SHORT')
+
+    const shortFlatCap = entryCapacity(
+      { protocol: baseShortFix.protocol, portfolio: baseShortFix.portfolio },
+      { featureFlags: TRIPLE_RISK_FLAGS },
+    )!
+    const leaderFull = Result.getOrThrow(
+      fundXenonEntry(makeFundingObs(baseShortFix), leaderOrder, shortFlatCap.availableSharesFor, {
+        executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+        minute: 180,
+        originatingMinute: 180,
+        originatingBarCloseMicros: usdToMicros(100),
+        featureFlags: TRIPLE_RISK_FLAGS,
+        remainingOpenRiskMicros: shortFlatCap.remainingOpenRiskMicros,
+        buyingPowerMicros: shortFlatCap.buyingPowerMicros,
+      }),
+    )!
+    const siblingFull = Result.getOrThrow(
+      fundXenonEntry(makeFundingObs(baseShortFix), siblingOrder, shortFlatCap.availableSharesFor, {
+        executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+        minute: 180,
+        originatingMinute: 180,
+        originatingBarCloseMicros: usdToMicros(100),
+        featureFlags: TRIPLE_RISK_FLAGS,
+        remainingOpenRiskMicros: shortFlatCap.remainingOpenRiskMicros,
+        buyingPowerMicros: shortFlatCap.buyingPowerMicros,
+      }),
+    )!
+    const leaderHalfShares = sharesOf(leaderFull) / 2n
+    const leaderEntry = entryPriceOf(leaderFull)
+    const heldShortFollowFix = makeScaleFixture({
+      minute: 180,
+      shortAllowed: true,
+      decliningP2: true,
+      barVolume: 50_000,
+      heldPositions: [
+        {
+          symbol: leaderOrder.symbol,
+          quantityAtoms: (-(leaderHalfShares * quantityScale)).toString(),
+          marketPriceMicros: leaderEntry.toString(),
+          averageEntryPriceMicros: leaderEntry.toString(),
+          stopPriceMicros: leaderFull.exitPlan.levels.stopPriceMicros,
+          stopLimitPriceMicros: leaderFull.exitPlan.levels.stopLimitPriceMicros,
+          profitLimitPriceMicros: leaderFull.exitPlan.levels.profitLimitPriceMicros,
+        },
+      ],
+      xenonFilledSymbols: [leaderOrder.symbol],
+    })
+    const fallenVolumeObs = {
+      ...makeFundingObs(heldShortFollowFix),
+      snapshot: {
+        ...heldShortFollowFix.snapshot,
+        bars: heldShortFollowFix.snapshot.bars.map((b) =>
+          b.symbol === leaderOrder.symbol ? { ...b, volume: 400 } : b,
+        ),
+      },
+    }
+    const followCap = entryCapacity(
+      { protocol: heldShortFollowFix.protocol, portfolio: heldShortFollowFix.portfolio },
+      { featureFlags: TRIPLE_RISK_FLAGS },
+    )!
+    const followBatch = await buildBatchResultForFixture(heldShortFollowFix, TRIPLE_RISK_FLAGS)
+    const twoLegPlan = {
+      ...shortPlan,
+      fullOriginatingOrders: [leaderOrder, siblingOrder],
+      featureContexts: [leaderCtx!, siblingCtx!],
+    }
+    const followRes = Result.getOrThrow(
+      selectFundedXenonBasket(fallenVolumeObs, followCap, twoLegPlan, customLookupFromBatch(followBatch), {
+        featureFlags: TRIPLE_RISK_FLAGS,
+      }),
+    )
+    expect(followRes.selected).toHaveLength(1)
+    expect(followRes.selected[0]!.symbol).toBe(siblingOrder.symbol)
+    const siblingShares = BigInt(followRes.selected[0]!.exitPlan.maximumQuantityAtoms) / quantityScale
+    // Must stay scaled near ~50% of standalone sibling shares, not erased by falling leader bar volume.
+    expect(siblingShares).toBeLessThanOrEqual((sharesOf(siblingFull) * 55n) / 100n)
+    expect(siblingShares).toBeGreaterThan((sharesOf(siblingFull) * 45n) / 100n)
+  })
 })
