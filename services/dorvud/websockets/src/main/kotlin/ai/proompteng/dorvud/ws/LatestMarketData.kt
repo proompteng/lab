@@ -214,6 +214,7 @@ internal class LatestMarketDataPoller(
     rest: AlpacaRestClient,
     nowMs: () -> Long,
   ) : this(config, baseUrl, rest, nowMs, { emptyMap() })
+
   private val acknowledged = ConcurrentHashMap<Pair<String, String>, Envelope<JsonElement>>()
 
   private fun symbols(channel: LatestMarketDataChannel): List<String> =
