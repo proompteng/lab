@@ -4,7 +4,10 @@ import { canonicalHashV1Result } from '../hash'
 import { IntradaySnapshotPurpose, type IntradayMarketDataService } from '../market-data/intraday/model'
 import { compareIntradayInstants, intradayAgeNanos } from '../market-data/intraday/time'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
-import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
+import {
+  pendingBarRevisionAvailableAtForSnapshot,
+  type StrategyMarketSnapshot,
+} from '../market-data/streaming/snapshot'
 import type { MarketHours } from '../market-hours'
 import { loadIntradaySnapshot } from '../observe-composition/intraday-market-data'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
@@ -46,15 +49,21 @@ import { jevObservationQuery, jevPricingQuery } from './runtime'
 
 const MAX_OBSERVED_WINDOWS = 128
 
+interface ObservedWindowEntry {
+  readonly summary: JevExitAdviceWindowBarSummary
+  readonly validFromObservedMs: number
+  readonly validBeforeObservedMs: number | null
+}
+
 const observedWindowsByStore = new WeakMap<
   JevExitAdviceStore['Service'],
-  WeakMap<IntradayMarketDataService, Map<string, JevExitAdviceWindowBarSummary>>
+  WeakMap<IntradayMarketDataService, Map<string, ObservedWindowEntry>>
 >()
 
 const getObservedWindows = (
   store: JevExitAdviceStore['Service'],
   marketData: IntradayMarketDataService,
-): Map<string, JevExitAdviceWindowBarSummary> => {
+): Map<string, ObservedWindowEntry> => {
   let byMarketData = observedWindowsByStore.get(store)
   if (byMarketData === undefined) {
     byMarketData = new WeakMap()
@@ -68,10 +77,7 @@ const getObservedWindows = (
   return windows
 }
 
-const getCachedWindow = (
-  windows: Map<string, JevExitAdviceWindowBarSummary>,
-  key: string,
-): JevExitAdviceWindowBarSummary | undefined => {
+const getCachedWindow = (windows: Map<string, ObservedWindowEntry>, key: string): ObservedWindowEntry | undefined => {
   const existing = windows.get(key)
   if (existing === undefined) return undefined
   windows.delete(key)
@@ -79,18 +85,14 @@ const getCachedWindow = (
   return existing
 }
 
-const setCachedWindow = (
-  windows: Map<string, JevExitAdviceWindowBarSummary>,
-  key: string,
-  summary: JevExitAdviceWindowBarSummary,
-): void => {
+const setCachedWindow = (windows: Map<string, ObservedWindowEntry>, key: string, entry: ObservedWindowEntry): void => {
   if (windows.has(key)) {
     windows.delete(key)
   } else if (windows.size >= MAX_OBSERVED_WINDOWS) {
     const oldest = windows.keys().next()
     if (oldest.done !== true) windows.delete(oldest.value)
   }
-  windows.set(key, summary)
+  windows.set(key, entry)
 }
 
 const barsEvidenceKey = (manifest: StrategyMarketSnapshot['manifest']): string | null => {
@@ -295,9 +297,16 @@ export const consultJevPositionExit = (input: {
           ].join('|')
     if (windowKey !== null) {
       const cached = getCachedWindow(observedWindows, windowKey)
-      if (cached !== undefined && cached.estimatedRoundTripFeeBps === mark.quoteState.estimatedRoundTripFeeBps) {
-        const recheckedZone = recheckJevExitAdviceActionableZone(cached, mark.quoteState)
-        if (!isActionableExitAdviceZone(recheckedZone)) return
+      if (cached !== undefined) {
+        if (cached.validBeforeObservedMs !== null && observedMs >= cached.validBeforeObservedMs) {
+          observedWindows.delete(windowKey)
+        } else if (
+          observedMs >= cached.validFromObservedMs &&
+          cached.summary.estimatedRoundTripFeeBps === mark.quoteState.estimatedRoundTripFeeBps
+        ) {
+          const recheckedZone = recheckJevExitAdviceActionableZone(cached.summary, mark.quoteState)
+          if (!isActionableExitAdviceZone(recheckedZone)) return
+        }
       }
     }
     const history = yield* store.value.readPositionHistory(position)
@@ -330,15 +339,27 @@ export const consultJevPositionExit = (input: {
           observedAt,
           checkpointMinuteEndMs,
         })
-        if (inspection.hasLatestMinuteBar && !inspection.hasFutureIngestedSymbolBar) {
-          setCachedWindow(observedWindows, windowKey, {
-            postFillBarCount: facts.postFillBarCount,
-            reachedSustainedWinner30bp: facts.reachedSustainedWinner30bp,
-            effectivePeakNetBps: facts.sustainedPeakFavorableExcursionBps ?? facts.peakFavorableExcursionBps,
-            barConfirmedGivebackBps: facts.barConfirmedGivebackBps,
-            failedConfirmedByBars: inspection.failedConfirmedByBars,
-            estimatedRoundTripFeeBps: facts.estimatedRoundTripFeeBps,
-          })
+        const pendingBarRevisions = pendingBarRevisionAvailableAtForSnapshot(context.value)
+        if (
+          pendingBarRevisions !== undefined &&
+          inspection.hasLatestMinuteBar &&
+          !inspection.hasFutureIngestedSymbolBar
+        ) {
+          const validBeforeObservedMs = pendingBarRevisions[symbol] ?? null
+          if (validBeforeObservedMs === null || validBeforeObservedMs > observedMs) {
+            setCachedWindow(observedWindows, windowKey, {
+              summary: {
+                postFillBarCount: facts.postFillBarCount,
+                reachedSustainedWinner30bp: facts.reachedSustainedWinner30bp,
+                effectivePeakNetBps: facts.sustainedPeakFavorableExcursionBps ?? facts.peakFavorableExcursionBps,
+                barConfirmedGivebackBps: facts.barConfirmedGivebackBps,
+                failedConfirmedByBars: inspection.failedConfirmedByBars,
+                estimatedRoundTripFeeBps: facts.estimatedRoundTripFeeBps,
+              },
+              validFromObservedMs: observedMs,
+              validBeforeObservedMs,
+            })
+          }
         }
       }
       return

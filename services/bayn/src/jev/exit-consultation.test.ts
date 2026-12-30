@@ -6,7 +6,25 @@ import { canonicalHashV1Result } from '../hash'
 import { reconciledStateHash } from '../reconciliation/broker-model'
 import type { IntradayBar, IntradayMarketDataService, IntradayQuote } from '../market-data/intraday/model'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
+import {
+  decodeRollingMarketFeature,
+  featureBarContentHash,
+  MarketFeatureContract,
+  MarketFeatureDefinition,
+  MarketFeatureSessionPolicy,
+} from '../market-data/features/contract'
+import { intradayInstantNanos } from '../market-data/intraday/time'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
+import { KafkaBootstrapTimestampPolicy } from '../market-data/streaming/bootstrap'
+import {
+  emptyStreamingProjection,
+  incorporateMarketRecord,
+  incorporateRecordedMarketValue,
+} from '../market-data/streaming/projection'
+import { constructStreamingSnapshot, pendingBarRevisionAvailableAtForSnapshot } from '../market-data/streaming/snapshot'
+import { retainedEquityMarketProfile } from './markets'
+import { numberToMicros } from '../strategy/execution-model/fixed-point'
+import { intradayMomentumFeatureTopic } from '../strategy/intraday-momentum/protocol'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
 import { utcInstantFromEpochMillis } from '../time'
@@ -24,7 +42,7 @@ import { decideJevPositionHold, type JevPositionHold } from './hold'
 import { nativeJevCycleDraft, nativeJevFixture } from './native.test-support'
 import { JevPurpose } from './portfolio'
 import { candidateJevProtocolV60OrderFlowDocument, decodeJevProtocol } from './protocol'
-import { jevPricingQuery } from './runtime'
+import { jevObservationQuery, jevPricingQuery } from './runtime'
 import { isShortExitPlan, type FundedEntryExitPlan } from '../strategy/funded-exit-plan'
 
 const v60 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV60OrderFlowDocument))
@@ -1257,5 +1275,382 @@ describe('consultJevPositionExit causality, churn suppression, and boundary isol
       '2026-09-04T14:47:00.000Z',
       '2026-09-04T14:52:00.000Z',
     ])
+  })
+
+  test('expires cached window when a hidden bar revision becomes available at identical streaming offsets', async () => {
+    const fillAt = '2026-09-04T15:30:00.000Z'
+    const t0 = '2026-09-04T15:51:01.000Z'
+    const t1 = '2026-09-04T15:51:02.000Z'
+    const tMid = '2026-09-04T15:51:10.000Z'
+    const tAvail = '2026-09-04T15:51:20.000Z'
+    const tAvailMs = Date.parse(tAvail)
+    const beforeMs = Date.parse('2026-09-04T19:00:00.000Z')
+    const base = fixtureEntryMeta(fillAt)
+    const sign = base.short ? 1 : -1
+    const adversePrice = base.entryPrice * (1 + sign * 0.0005)
+    const neutralPrice = base.entryPrice * (1 - sign * 0.001)
+    const bid = adversePrice - 0.01
+    const ask = adversePrice + 0.01
+
+    const buildHold = (observedAt: string) =>
+      buildScenarioHold({
+        fillAt,
+        observedAt,
+        bidPrice: bid,
+        askPrice: ask,
+        bidSize: 1,
+        askSize: 1,
+      })
+
+    const scSeed = buildHold(t1)
+    const seedQuery = Result.getOrThrow(
+      jevObservationQuery(scSeed.cycle, v60, baseCalendar, t1, JevPurpose.Manage, v60.candidateSymbols),
+    )
+    const raw = makeIntradayMomentumTestSnapshot(v60, { ...seedQuery, archiveWatermarks: [] }, { [base.symbol]: 0 })
+    const startMs = Math.floor(Date.parse(fillAt) / 60_000) * 60_000
+    const latestMinuteMs = Date.parse(seedQuery.rangeEndAt) - 60_000
+    const prevMinuteMs = latestMinuteMs - 60_000
+
+    const adjustedBars = raw.bars.map((bar) => {
+      if (bar.symbol !== base.symbol) return bar
+      const barMs = Date.parse(bar.eventAt)
+      if (barMs < startMs) return bar
+      const close = barMs === prevMinuteMs ? adversePrice : neutralPrice
+      return {
+        ...bar,
+        open: close,
+        high: close + 0.01,
+        low: close - 0.01,
+        close,
+        volume: 1000,
+        vwap: close,
+        ingestedAt: '2026-09-04T15:51:00.200Z',
+      }
+    })
+    const latestBar = adjustedBars.find(
+      (bar) => bar.symbol === base.symbol && Date.parse(bar.eventAt) === latestMinuteMs,
+    )
+    if (latestBar === undefined) throw new Error('expected latest minute bar in fixture')
+    const maxBarOffset = raw.bars.reduce(
+      (max, bar) => (BigInt(bar.sourceOffset) > max ? BigInt(bar.sourceOffset) : max),
+      0n,
+    )
+    const revisedLatestBar: IntradayBar = {
+      ...latestBar,
+      sourceOffset: (maxBarOffset + 1n).toString(),
+      open: neutralPrice,
+      high: Math.max(neutralPrice, adversePrice) + 0.01,
+      low: Math.min(neutralPrice, adversePrice) - 0.01,
+      close: adversePrice,
+      vwap: adversePrice,
+      ingestedAt: '2026-09-04T15:51:19.500Z',
+    }
+    const universe = {
+      universeId: seedQuery.universeId,
+      universeSymbolHash: seedQuery.universeSymbolHash,
+      symbols: seedQuery.universe,
+      topics: { ...seedQuery.sourceTopics, features: intradayMomentumFeatureTopic },
+    }
+    const baseAvailableMs = Date.parse('2026-09-04T15:51:00.500Z')
+    const quoteTimes = [t0, t1, tMid, tAvail]
+    const maxQuoteOffset = raw.quotes.reduce(
+      (max, row) => (BigInt(row.sourceOffset) > max ? BigInt(row.sourceOffset) : max),
+      0n,
+    )
+    let nextQuoteOffset = maxQuoteOffset + 1n
+    const extraQuotes = quoteTimes.flatMap((observedAt) =>
+      raw.quotes.map((q) => ({
+        ...q,
+        sourceOffset: (nextQuoteOffset++).toString(),
+        eventAt: observedAt,
+        ingestedAt: observedAt,
+      })),
+    )
+
+    let projection = emptyStreamingProjection('hidden-revision-epoch')
+    for (const record of [...adjustedBars, ...raw.quotes, ...raw.trades].sort(
+      (a, b) => a.sourceTopic.localeCompare(b.sourceTopic) || Number(BigInt(a.sourceOffset) - BigInt(b.sourceOffset)),
+    )) {
+      projection = incorporateRecordedMarketValue(projection, record, universe, baseAvailableMs)
+    }
+    for (const extraQuote of extraQuotes) {
+      projection = incorporateRecordedMarketValue(projection, extraQuote, universe, Date.parse(extraQuote.eventAt))
+    }
+    // Incorporate the revised bar into the projection with availableAtMs strictly after t1/tMid.
+    projection = incorporateRecordedMarketValue(projection, revisedLatestBar, universe, tAvailMs)
+
+    const expectedFeatureStartMs = Math.max(
+      Date.parse(seedQuery.rangeEndAt) - 30 * 60_000,
+      Date.parse(seedQuery.rangeStartAt),
+    )
+    let featureOffset = 0
+    const addFeatureForBars = (symbol: string, barsForSymbol: readonly IntradayBar[], availableAtMs: number) => {
+      const windowBars = barsForSymbol.filter((bar) => Date.parse(bar.eventAt) >= expectedFeatureStartMs)
+      if (
+        windowBars.length === 0 ||
+        !windowBars.some((bar) => Date.parse(bar.eventAt) === Date.parse(seedQuery.rangeEndAt) - 60_000)
+      )
+        return
+      const material = {
+        schemaVersion: MarketFeatureContract.V1,
+        definitionId: MarketFeatureDefinition.ObservedPriceWindow,
+        definitionHash: retainedEquityMarketProfile.streamingInput.requiredDefinitionHash,
+        provider: 'alpaca',
+        feed: 'iex',
+        delayClass: 'real_time_exchange_only',
+        universeId: seedQuery.universeId,
+        universeSymbolHash: seedQuery.universeSymbolHash,
+        symbol,
+        sessionDate: seedQuery.sessionDate,
+        sessionPolicy: MarketFeatureSessionPolicy.IexClockSegments,
+        windowStartMs: expectedFeatureStartMs,
+        windowEndMs: Date.parse(seedQuery.rangeEndAt),
+        inputs: windowBars.map((bar) => ({
+          eventTimeNanos: intradayInstantNanos(bar.eventAt).toString(),
+          ingestionTimeNanos: intradayInstantNanos(bar.ingestedAt).toString(),
+          sourceTopic: bar.sourceTopic,
+          sourcePartition: bar.sourcePartition,
+          sourceOffset: bar.sourceOffset,
+          contentHash: Result.getOrThrow(featureBarContentHash(bar)),
+        })),
+        values: {
+          referencePriceMicros: Result.getOrThrow(numberToMicros(windowBars[0]!.open, 'open')).toString(),
+          rangeHighPriceMicros: Result.getOrThrow(
+            numberToMicros(Math.max(...windowBars.map((bar) => bar.high)), 'high'),
+          ).toString(),
+          rangeLowPriceMicros: Result.getOrThrow(
+            numberToMicros(Math.min(...windowBars.map((bar) => bar.low)), 'low'),
+          ).toString(),
+          lastClosePriceMicros: Result.getOrThrow(numberToMicros(windowBars.at(-1)!.close, 'close')).toString(),
+          totalVolumeMicros: Result.getOrThrow(
+            numberToMicros(
+              windowBars.reduce((total, bar) => total + bar.volume, 0),
+              'volume',
+            ),
+          ).toString(),
+        },
+      }
+      const feature = Result.getOrThrow(
+        decodeRollingMarketFeature({
+          material,
+          featureId: Result.getOrThrow(canonicalHashV1Result(material)),
+          computedAtMs: availableAtMs,
+          producerRevision: 'fixture',
+        }),
+      )
+      projection = incorporateMarketRecord(
+        projection,
+        {
+          topic: intradayMomentumFeatureTopic,
+          partition: 0,
+          offset: String(featureOffset++),
+          value: JSON.stringify(feature),
+        },
+        universe,
+        availableAtMs,
+      )
+    }
+    for (const symbol of seedQuery.symbols ?? []) {
+      addFeatureForBars(
+        symbol,
+        adjustedBars.filter((bar) => bar.symbol === symbol),
+        baseAvailableMs,
+      )
+    }
+    addFeatureForBars(
+      base.symbol,
+      adjustedBars
+        .filter((bar) => bar.symbol === base.symbol)
+        .map((bar) => (Date.parse(bar.eventAt) === latestMinuteMs ? revisedLatestBar : bar)),
+      tAvailMs,
+    )
+
+    const positions = Object.values(universe.topics)
+      .sort()
+      .map((topic) => ({
+        topic,
+        partition: 0,
+        offset: String(BigInt(projection.offsets.get(`${topic}:0`) ?? '-1') + 1n),
+      }))
+    const cut = {
+      projection,
+      consumerSequence:
+        adjustedBars.length + raw.quotes.length + raw.trades.length + extraQuotes.length + featureOffset + 1,
+      positions,
+      deliveredPositions: positions,
+      bootstrap: {
+        schemaVersion: 'bayn.kafka-bootstrap.v1' as const,
+        epoch: projection.epoch,
+        observedAtMs: baseAvailableMs - 1000,
+        lowerTimestampMs: Date.parse(seedQuery.rangeStartAt) - 5000,
+        timestampPolicy: KafkaBootstrapTimestampPolicy.ProducerClock,
+        partitions: positions.map((position) => ({
+          topic: position.topic,
+          partition: position.partition,
+          logStartOffset: '0',
+          startOffset: '0',
+          endOffset: position.offset,
+        })),
+      },
+    }
+
+    let snapshotLoads = 0
+    let pricingRefreshes = 0
+    const seenBarPositions: string[] = []
+    const observedPendingMaps: (Readonly<Record<string, number>> | undefined)[] = []
+    const marketData: IntradayMarketDataService = {
+      check: Effect.void,
+      verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
+      loadSnapshot: (query) =>
+        Effect.sync(() => {
+          const snap = Result.getOrThrow(constructStreamingSnapshot(cut, query))
+          if (query.purpose === IntradaySnapshotPurpose.Liquidation) {
+            pricingRefreshes += 1
+            return snap
+          }
+          snapshotLoads += 1
+          const barPos = snap.manifest.streaming.positions
+            .filter((pos) => pos.topic === snap.manifest.sourceTopics.bars)
+            .map((pos) => `${pos.partition}:${pos.offset}`)
+            .join(',')
+          seenBarPositions.push(barPos)
+          observedPendingMaps.push(pendingBarRevisionAvailableAtForSnapshot(snap))
+          return snap
+        }),
+    }
+
+    const tracking = makeTrackingStore()
+    let jevCalls = 0
+    const makeClient = (at: string) => ({
+      evaluate: (req: Parameters<typeof makeAdviceResponse>[0]) => {
+        jevCalls += 1
+        return Effect.sync(() => makeAdviceResponse(req, at, 'EXIT'))
+      },
+    })
+
+    // t1: neutral revision 1 visible; revision 2 hidden until tAvail -> caches [t1, tAvail).
+    const r1 = await runConsult({
+      cycle: scSeed.cycle,
+      hold: scSeed.hold,
+      marketData,
+      store: tracking.store,
+      client: makeClient(t1),
+      beforeMs,
+    })
+    expect(r1).toBeUndefined()
+    expect(jevCalls).toBe(0)
+    expect(tracking.historyReads).toBe(1)
+    expect(snapshotLoads).toBe(1)
+    expect(observedPendingMaps[0]?.[base.symbol]).toBe(tAvailMs)
+
+    // tMid < tAvail: cache hits (0 extra DB reads or snapshot loads).
+    const scMid = buildHold(tMid)
+    const rMid = await runConsult({
+      cycle: scMid.cycle,
+      hold: scMid.hold,
+      marketData,
+      store: tracking.store,
+      client: makeClient(tMid),
+      beforeMs,
+    })
+    expect(rMid).toBeUndefined()
+    expect(jevCalls).toBe(0)
+    expect(tracking.historyReads).toBe(1)
+    expect(snapshotLoads).toBe(1)
+
+    // t0 < t1 (backward replay in same minute): must NOT hit entry cached at t1.
+    const scBack = buildHold(t0)
+    const rBack = await runConsult({
+      cycle: scBack.cycle,
+      hold: scBack.hold,
+      marketData,
+      store: tracking.store,
+      client: makeClient(t0),
+      beforeMs,
+    })
+    expect(rBack).toBeUndefined()
+    expect(jevCalls).toBe(0)
+    expect(tracking.historyReads).toBe(2)
+    expect(snapshotLoads).toBe(2)
+
+    // t2 === tAvail with IDENTICAL streaming.positions: cache expires, reloads revision 2, consults Jev -> EXIT.
+    const scAvail = buildHold(tAvail)
+    const r2 = await runConsult({
+      cycle: scAvail.cycle,
+      hold: scAvail.hold,
+      marketData,
+      store: tracking.store,
+      client: makeClient(tAvail),
+      beforeMs,
+    })
+    expect(r2?.reason).toBe(JevExitReason.JevExitAdvice)
+    expect(jevCalls).toBe(1)
+    expect(tracking.historyReads).toBe(3)
+    expect(snapshotLoads).toBe(3)
+    expect(pricingRefreshes).toBe(1)
+    expect(observedPendingMaps[2]?.[base.symbol]).toBeUndefined()
+    expect(seenBarPositions[0]).toBe(seenBarPositions[2])
+  })
+
+  test('fails closed and skips window caching for unowned snapshot copies lacking pending revision metadata', async () => {
+    const fillAt = '2026-09-04T14:30:00.000Z'
+    const t1 = '2026-09-04T14:46:10.000Z'
+    const t2 = '2026-09-04T14:46:20.000Z'
+    const beforeMs = Date.parse('2026-09-04T19:00:00.000Z')
+    const base = fixtureEntryMeta(fillAt)
+    const sign = base.short ? 1 : -1
+    const closes = Array.from({ length: 22 }, (_, i) => base.entryPrice * (1 - sign * (0.0005 + i * 0.00005)))
+    const last = closes.at(-1)!
+    const md = makeMarketData({
+      symbol: base.symbol,
+      fillAt,
+      closesForQuery: () => closes,
+      quoteBidAsk: () => ({ bid: last - 0.01, ask: last + 0.01, bidSize: 1, askSize: 1 }),
+      // Shallow copy drops internal brand slots, simulating an unowned mock snapshot.
+      customizeSnapshot: (snap) => ({ ...snap }),
+    })
+    const tracking = makeTrackingStore()
+    let jevCalls = 0
+    const client = {
+      evaluate: (req: Parameters<typeof makeAdviceResponse>[0]) => {
+        jevCalls += 1
+        return Effect.sync(() => makeAdviceResponse(req, t1, 'HOLD'))
+      },
+    }
+    const sc1 = buildScenarioHold({
+      fillAt,
+      observedAt: t1,
+      bidPrice: last - 0.01,
+      askPrice: last + 0.01,
+      bidSize: 1,
+      askSize: 1,
+    })
+    const sc2 = buildScenarioHold({
+      fillAt,
+      observedAt: t2,
+      bidPrice: last - 0.01,
+      askPrice: last + 0.01,
+      bidSize: 1,
+      askSize: 1,
+    })
+    await runConsult({
+      cycle: sc1.cycle,
+      hold: sc1.hold,
+      marketData: md.service,
+      store: tracking.store,
+      client,
+      beforeMs,
+    })
+    await runConsult({
+      cycle: sc2.cycle,
+      hold: sc2.hold,
+      marketData: md.service,
+      store: tracking.store,
+      client,
+      beforeMs,
+    })
+    expect(jevCalls).toBe(0)
+    expect(tracking.historyReads).toBe(2)
+    expect(md.queries.length).toBe(2)
   })
 })

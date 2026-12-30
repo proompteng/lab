@@ -118,6 +118,9 @@ const streamingSnapshotHftOfiBucketsSlot = createInternalSlot<Readonly<Record<st
 const streamingSnapshotTrailing5sTradeBucketsSlot = createInternalSlot<Readonly<Record<string, Trailing5sTradeBucket>>>(
   'bayn.marketData.streamingSnapshotTrailing5sTradeBuckets',
 )
+const streamingSnapshotPendingBarRevisionsSlot = createInternalSlot<Readonly<Record<string, number>>>(
+  'bayn.marketData.streamingSnapshotPendingBarRevisions',
+)
 
 export const isOwnedMarketSnapshot = (snapshot: StrategyMarketSnapshot): snapshot is VerifiedStrategyMarketSnapshot =>
   isFrozenEvidence(snapshot) && ownedSnapshotFlag.has(snapshot)
@@ -135,6 +138,16 @@ export const trailing5sTradeBucketsForSnapshot = (
   snapshot: StrategyMarketSnapshot,
 ): Readonly<Record<string, Trailing5sTradeBucket>> | undefined =>
   streamingSnapshotTrailing5sTradeBucketsSlot.get(snapshot)
+
+/**
+ * Read side-channel map of symbol -> earliest `availableAtMs` among already-incorporated bar
+ * revisions in `[rangeStartAt, rangeEndAt)` that were hidden at `observedAt`. Always returns a
+ * frozen object (empty when none exist) for owned snapshots, or `undefined` for unowned copies.
+ * Never alters the snapshot manifest or content hashes.
+ */
+export const pendingBarRevisionAvailableAtForSnapshot = (
+  snapshot: StrategyMarketSnapshot,
+): Readonly<Record<string, number>> | undefined => streamingSnapshotPendingBarRevisionsSlot.get(snapshot)
 
 // Replay must not mutate a shared snapshot or grant live snapshot ownership.
 export const replayWithTrailing5sTradeBuckets = (
@@ -170,6 +183,32 @@ const computeTrailing5sTradeBuckets = (
   return hasAny ? Object.freeze(rangeBySymbol) : undefined
 }
 
+const computePendingBarRevisionAvailableAt = (
+  state: Pick<StreamingProjection, 'bars'>,
+  request: IntradaySnapshotQuery,
+): Readonly<Record<string, number>> => {
+  const observedAtMs = Date.parse(request.observedAt)
+  const startNanos = intradayInstantNanos(request.rangeStartAt)
+  const endNanos = intradayInstantNanos(request.rangeEndAt)
+  const targetSymbols = [...new Set(request.symbols ?? request.universe)].sort()
+  const pending: Record<string, number> = {}
+  for (const symbol of targetSymbols) {
+    let earliest: number | undefined
+    for (const entry of state.bars.get(symbol) ?? []) {
+      if (entry.availableAtMs <= observedAtMs) continue
+      const minute = intradayInstantNanos(entry.value.eventAt)
+      if (minute < startNanos || minute >= endNanos) continue
+      if (earliest === undefined || entry.availableAtMs < earliest) {
+        earliest = entry.availableAtMs
+      }
+    }
+    if (earliest !== undefined) {
+      pending[symbol] = earliest
+    }
+  }
+  return Object.freeze(pending)
+}
+
 const decodeGeneratedManifest = Schema.decodeUnknownResult(StrategySnapshotManifestSchema)
 const decodeStrictManifest = Schema.decodeUnknownResult(StrategySnapshotManifestSchema, strictParseOptions)
 
@@ -178,6 +217,7 @@ const ownSnapshot = <A extends VerifiedStrategyMarketSnapshot>(
   attachments?: {
     readonly hftOfiBuckets?: Readonly<Record<string, HftOfiSymbolBuckets>> | undefined
     readonly trailing5sTradeBuckets?: Readonly<Record<string, Trailing5sTradeBucket>> | undefined
+    readonly pendingBarRevisions?: Readonly<Record<string, number>> | undefined
   },
 ) =>
   Result.gen(function* () {
@@ -197,6 +237,9 @@ const ownSnapshot = <A extends VerifiedStrategyMarketSnapshot>(
     }
     if (attachments?.trailing5sTradeBuckets !== undefined) {
       streamingSnapshotTrailing5sTradeBucketsSlot.attach(snapshot, attachments.trailing5sTradeBuckets)
+    }
+    if (attachments?.pendingBarRevisions !== undefined) {
+      streamingSnapshotPendingBarRevisionsSlot.attach(snapshot, attachments.pendingBarRevisions)
     }
     return freezeEvidence(snapshot)
   })
@@ -351,9 +394,10 @@ export const constructStreamingSnapshot = (
       }
     }
     const trailing5sTradeBuckets = computeTrailing5sTradeBuckets(state, request)
+    const pendingBarRevisions = computePendingBarRevisionAvailableAt(state, request)
     return yield* ownSnapshot(
       { ...snapshot, [StreamingVerifiedSnapshotTypeId]: true as const },
-      { hftOfiBuckets, trailing5sTradeBuckets },
+      { hftOfiBuckets, trailing5sTradeBuckets, pendingBarRevisions },
     )
   })
 
@@ -615,9 +659,10 @@ export const constructSimulatedSnapshot = (
       streaming: { schemaVersion: 'bayn.simulated-input-cut.v2', ...structuredClone(provenance) },
     })
     const trailing5sTradeBuckets = computeTrailing5sTradeBuckets(state, request)
+    const pendingBarRevisions = computePendingBarRevisionAvailableAt(state, request)
     return yield* ownSnapshot(
       { ...snapshot, [SimulatedVerifiedSnapshotTypeId]: true as const },
-      { trailing5sTradeBuckets },
+      { trailing5sTradeBuckets, pendingBarRevisions },
     )
   })
 
