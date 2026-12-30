@@ -709,7 +709,12 @@ export const evaluateXenonPlanWithFullBasket = (
       c0: closes(0),
       val0: valid(0),
     }
-    planner.onBar(0, { ...opening, totalMinutes, positions: [] })
+    planner.onBar(0, {
+      ...opening,
+      totalMinutes,
+      positions: [],
+      ...(observedOpeningActive ? observedOpeningInput : {}),
+    })
     const first = planner.onBar(1, {
       ...opening,
       ...current(1),
@@ -822,7 +827,13 @@ export const evaluateXenonPlanWithFullBasket = (
       const meta = symbolIndex === undefined ? undefined : symbols[symbolIndex]
       const atr10Bps = symbolIndex === undefined ? undefined : atr[symbolIndex]
       const originatingBar = bySymbol.get(order.symbol)?.get(originatingMinute)
-      if (symbolIndex === undefined || meta === undefined || atr10Bps === undefined || originatingBar === undefined) {
+      if (
+        symbolIndex === undefined ||
+        meta === undefined ||
+        atr10Bps === undefined ||
+        (observedRankingEnabled && (!Number.isFinite(atr10Bps) || atr10Bps <= 0)) ||
+        originatingBar === undefined
+      ) {
         return invalid(`Missing Xenon originating bar context for ${order.symbol}`)
       }
       const bar0ScRaw = bar0ScArray?.[symbolIndex]

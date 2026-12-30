@@ -1946,4 +1946,68 @@ describe('V60 observedMarket across F1/F3/P2, technical ablation, and V59 contro
       expect(Result.isFailure(buildV59XenonJevRequestFromEntryInput(injected))).toBe(true)
     }
   })
+
+  test('observed opening preserves valid low range (18bp -> CALM) and fails closed on corrupt range/volume history', () => {
+    const lowRangeFixture = makeObservedEntryFixture({
+      minute: 1,
+      retFor: (sym) => (sym === 'META' ? -15 : 20),
+    })
+    const lowRangeHistory = lowRangeFixture.observation.payload.xenonHistory!.map((day) => ({
+      ...day,
+      symbols: Object.fromEntries(Object.entries(day.symbols).map(([sym, stats]) => [sym, { ...stats, rangeBps: 18 }])),
+    }))
+    const lowRangeObs = { ...lowRangeFixture.owned.verified, xenonHistory: lowRangeHistory }
+    const lowOn = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(lowRangeObs, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(lowOn.length).toBeGreaterThan(0)
+    for (const ctx of lowOn) {
+      expect(ctx.atr10Bps).toBe(18)
+      const entryInput = Result.getOrThrow(xenonV59RequestFromObservation(lowRangeObs, ctx))
+      const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(entryInput.input))
+      expect(built.jevRequest.state.candidate.volatilityRegime).toBe('CALM')
+    }
+    const lowOff = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(lowRangeObs, { graceMinutes: 2, featureFlags: OBSERVED_OFF_FLAGS }),
+    )
+    expect(lowOff.length).toBeGreaterThan(0)
+    expect(lowOff[0]!.atr10Bps).toBe(240)
+
+    // Corrupt latest session rangeBps=0 on AAPL/AMD/QQQ and volume=0 on META must exclude corrupt range names and zero dvol10Usd.
+    const corruptHistory = lowRangeFixture.observation.payload.xenonHistory!.map((day, i) =>
+      i !== 9
+        ? day
+        : {
+            ...day,
+            symbols: Object.fromEntries(
+              Object.entries(day.symbols).map(([sym, stats]) => [
+                sym,
+                {
+                  ...stats,
+                  rangeBps: ['AAPL', 'AMD', 'QQQ'].includes(sym) ? 0 : 200,
+                  volume: sym === 'META' ? 0 : stats.volume,
+                },
+              ]),
+            ),
+          },
+    )
+    const corruptObs = { ...lowRangeFixture.owned.verified, xenonHistory: corruptHistory }
+    const corruptOn = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(corruptObs, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    const syms = corruptOn.map((c) => c.order.symbol)
+    expect(syms).not.toContain('AAPL')
+    expect(syms).not.toContain('AMD')
+    expect(syms).not.toContain('QQQ')
+    expect(syms).toContain('IWM')
+    for (const ctx of corruptOn) {
+      expect(Number.isFinite(ctx.atr10Bps) && ctx.atr10Bps > 0).toBe(true)
+      if (ctx.order.symbol === 'META') {
+        expect(ctx.dvol10Usd).toBe(0)
+        const entryInput = Result.getOrThrow(xenonV59RequestFromObservation(corruptObs, ctx))
+        const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(entryInput.input))
+        expect(built.jevRequest.state.candidate.observedMarket?.sessionVsHistoricalDollarVolume).toBe('UNAVAILABLE')
+      }
+    }
+  })
 })

@@ -1253,4 +1253,306 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     const missing = runW1b(openingQuotes({ QQQ: null, IWM: null }))
     expect(missing).toEqual([])
   })
+
+  const makeCustomOpeningPlanner = (options: {
+    readonly trending: boolean
+    readonly histRanges: number[][]
+    readonly histDvols?: number[][]
+    readonly prevDay?: {
+      readonly close: readonly (number | null)[] | null
+      readonly rangeBps: readonly (number | null)[] | null
+    } | null
+    readonly hasPrevDay?: boolean
+  }) => {
+    const planner = new XenonIntradayCorePlanner(policy, { riskMultiplier: XENON_BASE_RISK_MULTIPLIER })
+    planner.importHistory({
+      histCloses: Array.from({ length: 10 }, (_, d) => symbols.map(() => (options.trending ? 91 + d : 100))),
+      histRanges: options.histRanges,
+      histDvols:
+        options.histDvols ??
+        Array.from({ length: 10 }, () =>
+          symbols.map((s) => (s.symbol === 'QQQ' ? 500_000_000 : s.symbol === 'IWM' ? 300_000_000 : 100_000_000)),
+        ),
+      lastSymbols: v52CandidateSymbols,
+    })
+    planner.onSessionStart({
+      date: '2026-09-04',
+      equityUsd: 93_005.28,
+      totalMinutes: 390,
+      flattenBeforeCloseMinutes: 5,
+      symbols,
+      hasPrevDay: options.hasPrevDay ?? true,
+      prevDay:
+        options.prevDay === undefined
+          ? {
+              close: symbols.map(() => 100),
+              rangeBps: options.histRanges.at(-1) ?? null,
+            }
+          : options.prevDay,
+    })
+    return planner
+  }
+
+  test('F1 opening excludes missing/flat/corrupt range history instead of fabricating 240 or inflating volScale', () => {
+    const o0 = symbols.map(() => 100)
+    const c0 = symbols.map(() => 100.1)
+    const cm = symbols.map((s) => (s.cluster === 'MEGACAP_TECH' ? 99.85 : 100.2))
+    const vm = symbols.map(() => 1_000)
+    const val = symbols.map(() => true)
+    const quotes = openingQuotes({}, 1.0, 60_000, 60_000)
+
+    // 9 symbols have flat/missing history (zero across 10 days -> legacy fabricates 240, inflating volScale from 0.625 to 1.0).
+    // AVGO has only 4/10 valid days; NVDA has 6/10 valid days with healthy latest day (control).
+    const flatAllTen = new Set(['AAPL', 'AMZN', 'GOOGL', 'MSFT', 'NFLX', 'TSLA', 'AMD', 'COHR', 'MRVL'])
+    const histRanges = Array.from({ length: 10 }, (_, day) =>
+      symbols.map(({ symbol }) => {
+        if (flatAllTen.has(symbol)) return 0
+        if (symbol === 'AVGO' && day < 6) return Number.NaN
+        if (symbol === 'NVDA' && day < 4) return 0
+        return 400
+      }),
+    )
+
+    const obsPlanner = makeCustomOpeningPlanner({ trending: true, histRanges })
+    obsPlanner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+    const obsOrders = obsPlanner.onBar(1, {
+      totalMinutes: 390,
+      positions: [],
+      o0,
+      c0,
+      cm,
+      vm,
+      val0: val,
+      valM: val,
+      observedOpeningQuotes: quotes,
+    })
+    const obsMetrics = obsPlanner.exportSignalMetrics()
+    // True median ATR across healthy symbols is 400 -> volScale = 250 / 400 = 0.625 (not inflated to 1.0 by fake 240s).
+    expect(obsMetrics.volScale).toBe(0.625)
+    expect(obsMetrics.atr10Bps[v52CandidateSymbols.indexOf('NVDA')]).toBe(400)
+    expect(obsMetrics.atr10Bps[v52CandidateSymbols.indexOf('AMD')]).toBeNaN()
+    expect(obsMetrics.atr10Bps[v52CandidateSymbols.indexOf('AVGO')]).toBeNaN()
+    expect(obsOrders.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.symbol}` : o.tag))).toEqual([
+      'F1_MEGA_HEDGE:META',
+      'F1_DIR_SEMI:INTC',
+      'F1_DIR_SEMI:MU',
+      'F1_DIR_ETF:QQQ',
+    ])
+
+    // Single missing latest day on AMD/AAPL/QQQ excludes them under observed mode.
+    const latestZeroRanges = Array.from({ length: 10 }, (_, day) =>
+      symbols.map(({ symbol }) => (day === 9 && ['AMD', 'AAPL', 'QQQ'].includes(symbol) ? 0 : 400)),
+    )
+    const latestZeroPlanner = makeCustomOpeningPlanner({ trending: true, histRanges: latestZeroRanges })
+    latestZeroPlanner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+    const latestZeroOrders = latestZeroPlanner.onBar(1, {
+      totalMinutes: 390,
+      positions: [],
+      o0,
+      c0,
+      cm,
+      vm,
+      val0: val,
+      valM: val,
+      observedOpeningQuotes: quotes,
+    })
+    const latestSyms = latestZeroOrders.map((o) => (o.action === 'ENTER' ? o.symbol : ''))
+    expect(latestSyms).not.toContain('AMD')
+    expect(latestSyms).not.toContain('AAPL')
+    expect(latestSyms).not.toContain('QQQ')
+    expect(latestSyms).toContain('IWM')
+
+    // Legacy path remains untouched (still fabricates 240 and inflates volScale to 1.0).
+    const legacyPlanner = makeCustomOpeningPlanner({ trending: true, histRanges })
+    legacyPlanner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val })
+    legacyPlanner.onBar(1, { totalMinutes: 390, positions: [], o0, c0, cm, vm, val0: val, valM: val })
+    expect(legacyPlanner.exportSignalMetrics().volScale).toBe(1.0)
+    expect(legacyPlanner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('AMD')]).toBe(240)
+  })
+
+  test('observed F1, F3_W1A, and P2 preserve valid low ranges (0 < med <= 20) instead of fabricating 240 or dropping them', () => {
+    const quotes = openingQuotes({}, 1.0, 60_000, 60_000)
+    const histRanges = Array.from({ length: 10 }, () =>
+      symbols.map(({ symbol }) => (symbol === 'INTC' || symbol === 'QQQ' ? 18 : 120)),
+    )
+
+    // 1. Observed F1 keeps INTC=18 (scoring with 50bp floor > NVDA's 120bp), never inflating INTC to 240.
+    const o0 = symbols.map(() => 100)
+    const c0 = symbols.map(() => 100.1)
+    const cm = symbols.map((s) => (s.cluster === 'MEGACAP_TECH' ? 99.85 : 100.2))
+    const vm = symbols.map(() => 1_000)
+    const val = symbols.map(() => true)
+    const f1Planner = makeCustomOpeningPlanner({ trending: true, histRanges })
+    f1Planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+    const f1Orders = f1Planner.onBar(1, {
+      totalMinutes: 390,
+      positions: [],
+      o0,
+      c0,
+      cm,
+      vm,
+      val0: val,
+      valM: val,
+      observedOpeningQuotes: quotes,
+    })
+    expect(f1Planner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('INTC')]).toBe(18)
+    expect(f1Planner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('QQQ')]).toBe(18)
+    const semiSyms = f1Orders.filter((o) => o.action === 'ENTER' && o.tag === 'F1_DIR_SEMI').map((o) => o.symbol)
+    expect(semiSyms[0]).toBe('INTC')
+
+    // 2. Observed P2 keeps QQQ=18 and INTC=18 instead of dropping them to NaN via med > 20.
+    const p2 = baseScenario({
+      ret30Bps: { QQQ: 35, IWM: 30, INTC: 95, MSFT: 85, AMD: 40 },
+    })
+    const p2Planner = p2.makePlanner()
+    p2Planner.importHistory({ ...p2Planner.exportHistory(), histRanges })
+    p2Planner.onSessionStart({
+      date: '2026-09-04',
+      equityUsd: 93_005.28,
+      totalMinutes: 390,
+      flattenBeforeCloseMinutes: 5,
+      symbols,
+      hasPrevDay: true,
+      prevDay: { close: symbols.map(() => 99), rangeBps: histRanges.at(-1)! },
+    })
+    const p2Orders = p2Planner.onBar(180, {
+      ...p2,
+      totalMinutes: 390,
+      positions: [],
+      rollingEntry: true,
+      observedRanking: p2,
+    })
+    expect(p2Planner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('QQQ')]).toBe(18)
+    expect(p2Planner.exportSignalMetrics().atr10Bps[v52CandidateSymbols.indexOf('INTC')]).toBe(18)
+    expect(p2Orders.map((o) => (o.action === 'ENTER' ? o.symbol : ''))).toEqual(['INTC', 'MSFT', 'QQQ'])
+  })
+
+  test('F3_W1A isolates corrupt prevDay/range history from atrCap and bar0Sc rankNorm', () => {
+    const o0 = symbols.map(() => 100)
+    const c0 = symbols.map((s) => {
+      if (s.symbol === 'NVDA') return 101.2 // high-vol outlier (350 bps) that must be rejected when healthy atrCap=195
+      if (s.symbol === 'AAPL') return 100.8
+      if (s.symbol === 'MSFT') return 100.6
+      if (s.symbol === 'AMD') return 99.2
+      if (s.symbol === 'INTC') return 99.4
+      if (s.symbol === 'META') return 100.9 // corrupt range=0
+      if (s.symbol === 'AMZN') return 99.1 // corrupt range=0
+      return 100
+    })
+    const vm = symbols.map(() => 1_000)
+    const val = symbols.map(() => true)
+    const quotes = openingQuotes({}, 1.0, 60_000, 60_000)
+
+    const corrupt = new Set(['META', 'AMZN', 'COHR', 'MRVL', 'GOOGL', 'NFLX', 'TSLA', 'MU', 'AVGO'])
+    const histRanges = Array.from({ length: 10 }, () =>
+      symbols.map(({ symbol }) => (corrupt.has(symbol) ? 0 : symbol === 'NVDA' ? 350 : 100)),
+    )
+    const planner = makeCustomOpeningPlanner({ trending: false, histRanges })
+    planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+    const state = planner.exportSessionState()
+    // Corrupt symbols are excluded from ok0 / bar0Sc instead of shifting healthy peers via fabricated pr=200.
+    expect(state.bar0Sc?.[v52CandidateSymbols.indexOf('META')]).toBeNaN()
+    expect(Number.isFinite(state.bar0Sc?.[v52CandidateSymbols.indexOf('AAPL')])).toBe(true)
+
+    const orders = planner.onBar(1, {
+      totalMinutes: 390,
+      positions: [],
+      o0,
+      c0,
+      cm: c0,
+      vm,
+      val0: val,
+      valM: val,
+      observedOpeningQuotes: quotes,
+    })
+    const syms = orders.map((o) => (o.action === 'ENTER' ? o.symbol : ''))
+    // Healthy non-ETF median ATR is 100 -> atrCap = 195, rejecting NVDA (350) and all corrupt symbols (META/AMZN).
+    expect(syms).not.toContain('NVDA')
+    expect(syms).not.toContain('META')
+    expect(syms).not.toContain('AMZN')
+  })
+
+  test('F3_W1B exports observed ATR and dvol10 while excluding zero-range ETFs', () => {
+    const o0 = symbols.map(() => 100)
+    const c0 = symbols.map(() => 100)
+    const vm = symbols.map(() => 1_000)
+    const val = symbols.map(() => true)
+    const closes0to29 = symbols.map(() => Array.from({ length: 30 }, (_, t) => 100 + (0.3 * (t + 1)) / 30))
+    const quotes = openingQuotes({}, 0.8, 90_000, 90_000)
+
+    const histRanges = Array.from({ length: 10 }, (_, day) =>
+      symbols.map(({ symbol }) => (symbol === 'QQQ' && day === 9 ? 0 : 200)),
+    )
+    const histDvols = Array.from({ length: 10 }, (_, day) =>
+      symbols.map(({ symbol }) =>
+        symbol === 'QQQ' ? (day === 9 ? 0 : 500_000_000) : symbol === 'IWM' ? 300_000_000 : 100_000_000,
+      ),
+    )
+
+    const planner = makeCustomOpeningPlanner({ trending: false, histRanges, histDvols })
+    planner.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+    planner.onBar(1, { totalMinutes: 390, positions: [], o0, c0, cm: c0, vm, val0: val, valM: val })
+    const orders = planner.onBar(29, {
+      totalMinutes: 390,
+      positions: [],
+      o0,
+      closes0to29,
+      vm,
+      val0: val,
+      valM: val,
+      observedOpeningQuotes: quotes,
+    })
+    expect(orders.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.side}:${o.symbol}` : o.tag))).toEqual([
+      'F3_W1B_ETF:SHORT:IWM',
+    ])
+    const metrics = planner.exportSignalMetrics()
+    expect(metrics.atr10Bps[v52CandidateSymbols.indexOf('QQQ')]).toBeNaN()
+    expect(metrics.atr10Bps[v52CandidateSymbols.indexOf('IWM')]).toBe(200)
+    expect(metrics.dvol10Usd[v52CandidateSymbols.indexOf('QQQ')]).toBe(0)
+    expect(metrics.dvol10Usd[v52CandidateSymbols.indexOf('IWM')]).toBe(300_000_000)
+  })
+
+  test('observed opening rejects empty/short history for unpinned orders while retaining pinned fills', () => {
+    const o0 = symbols.map(() => 100)
+    const c0 = symbols.map(() => 100.1)
+    const cm = symbols.map((s) => (s.cluster === 'MEGACAP_TECH' ? 99.85 : 100.2))
+    const vm = symbols.map(() => 1_000)
+    const val = symbols.map(() => true)
+    const quotes = openingQuotes({}, 1.0, 60_000, 60_000)
+    const fullRanges = Array.from({ length: 10 }, () => symbols.map(() => 200))
+
+    for (const histRanges of [[], fullRanges.slice(-1)]) {
+      const unpinned = makeCustomOpeningPlanner({ trending: true, histRanges })
+      unpinned.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+      expect(
+        unpinned.onBar(1, {
+          totalMinutes: 390,
+          positions: [],
+          o0,
+          c0,
+          cm,
+          vm,
+          val0: val,
+          valM: val,
+          observedOpeningQuotes: quotes,
+        }),
+      ).toEqual([])
+
+      const pinned = makeCustomOpeningPlanner({ trending: true, histRanges })
+      pinned.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+      const orders = pinned.onBar(1, {
+        totalMinutes: 390,
+        positions: [],
+        o0,
+        c0,
+        cm,
+        vm,
+        val0: val,
+        valM: val,
+        observedOpeningQuotes: quotes,
+        pinnedSymbols: new Set(['NVDA']),
+      })
+      expect(orders.map((o) => (o.action === 'ENTER' ? o.symbol : ''))).toEqual(['NVDA'])
+    }
+  })
 })
