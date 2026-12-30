@@ -365,3 +365,125 @@ def test_fixed_pair_charges_round_each_type_to_cents():
     assert study._fee_scenario(100, 100) == 0.24
     assert study._fee_scenario(100, 105) == 0.25
     assert study._fee_scenario(1, 100) == 0.03
+
+
+def test_cap_limits_reserved_shares_before_depth_and_keeps_the_real_exit(monkeypatch):
+    session, start, quotes, _, book, trades = _one_decision(monkeypatch, qty_usd=30_000)
+    key = ("QQQ", session.date)
+    quotes[start + 135000] = book(135, 99.0, 99.01, size=100)
+
+    def replay(cap):
+        return study.simulate_conversion_arm(
+            [session],
+            study.ARMS[5],
+            panel_name="BOOK",
+            q_panels={key: quotes},
+            t_panels={key: trades},
+            max_planned_order_usd=cap,
+        )
+
+    assert not replay(None).entries
+    result = replay(10_000)
+    assert result.entries[0].shares == 100
+    assert result.entries[0].entry_price == 99.01
+    assert result.trades[0].shares == 100
+    assert result.capped_attempts == 1
+    assert study.summarize_replay(result)["maxPlannedOrderUsd"] == 10_000
+    quotes[start + 135000] = book(135, 99.0, 99.01, size=99)
+    assert not replay(10_000).entries
+    quotes[start + 135000] = book(135, 99.0, 99.01, size=100)
+    quotes[start + (205 * 60 + 15) * 1000] = book(205 * 60 + 15, 100.79, 100.80, size=99)
+    missing = replay(10_000)
+    assert missing.coverage["EXIT_DEPTH"] == 1
+    assert missing.unresolved_dates == (session.date,)
+    assert study.summarize_replay(missing)["costs"] == {}
+
+
+def test_short_cap_uses_completed_price_and_cannot_raise_risk_or_waive_the_floor(monkeypatch):
+    session, *_ = _one_decision(monkeypatch, side="SHORT", qty_usd=30_000)
+    session.bars_by_sym["QQQ"][2] = _make_bar(100.5)
+
+    def replay(cap):
+        return study.simulate_conversion_arm(
+            [session],
+            study.ARMS[0],
+            panel_name="SHORT",
+            max_planned_order_usd=cap,
+        )
+
+    assert replay(10_000).entries[0].shares == 100
+    assert replay(10_000).entries[0].entry_price == 100.5
+    assert not replay(2_999).entries
+    assert replay(1_000_000).entries == replay(None).entries
+    assert replay(1_000_000).capped_attempts == 0
+
+
+def test_only_compare_arms_with_the_same_cap_and_equity():
+    sessions = _build_synthetic_sessions(num_days=10)
+
+    def replay(arm, cap, equity=study.DEFAULT_EQUITY_USD):
+        return study.simulate_conversion_arm(
+            sessions,
+            study.ARMS[arm],
+            panel_name="SIZING",
+            max_planned_order_usd=cap,
+            equity_usd=equity,
+        )
+
+    branch = replay(3, 10_000)
+    assert branch.trades
+    assert study.summarize_replay(branch, replay(0, 10_000))["pairedDeltaAt3bp"] is not None
+    assert study.summarize_replay(branch, replay(0, None))["pairedDeltaAt3bp"] is None
+    assert study.summarize_replay(branch, replay(0, 10_000, 110_000))["pairedDeltaAt3bp"] is None
+
+
+def test_reject_invalid_planned_caps_before_reading_archives(monkeypatch):
+    import pytest
+
+    for cap in (0, -1, False, 1.5, float("inf")):
+        with pytest.raises(ValueError, match="planned order"):
+            study.simulate_conversion_arm([], study.ARMS[0], panel_name="BAD", max_planned_order_usd=cap)
+    monkeypatch.setattr(study.rxe, "verify_vaults", lambda *_: pytest.fail("read archives with invalid sizing"))
+    with pytest.raises(ValueError, match="planned order"):
+        study.main(["--max-planned-order-usd", "0"])
+
+
+def test_cap_and_equity_apply_to_all_arms_and_the_causality_check(monkeypatch, tmp_path):
+    sessions = _build_synthetic_sessions(num_days=15)
+    calls = []
+    original = study.simulate_conversion_arm
+
+    def capture(*args, **kwargs):
+        calls.append((kwargs.get("max_planned_order_usd"), kwargs.get("equity_usd")))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(study, "simulate_conversion_arm", capture)
+    monkeypatch.setattr(study.rxe, "verify_vaults", lambda *_: {})
+    monkeypatch.setattr(study, "_load_panel", lambda *_: (sessions, False, None, None, None))
+    result = tmp_path / "sizing.json"
+    report = tmp_path / "sizing.md"
+    assert (
+        study.main(
+            [
+                "--panels",
+                "CHRON_SIP_1M_2026",
+                "--equity-usd",
+                "110000",
+                "--max-planned-order-usd",
+                "10000",
+                "--causality-self-test",
+                "--out-json",
+                str(result),
+                "--out-md",
+                str(report),
+            ]
+        )
+        == 0
+    )
+    data = json.loads(result.read_text())
+    assert data["maxPlannedOrderUsd"] == 10_000
+    assert len(calls) == len(study.ARMS) + 4
+    assert set(calls) == {(10_000, 110_000.0)}
+    assert data["causalitySelfTest"]["ok"]
+    assert all(row["cappedAttempts"] > 0 for row in data["panels"]["CHRON_SIP_1M_2026"])
+    assert "$10,000" in report.read_text()

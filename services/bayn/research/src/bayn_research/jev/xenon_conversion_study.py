@@ -15,6 +15,7 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from copy import copy
 from dataclasses import asdict, dataclass, replace
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -153,6 +154,9 @@ class ConversionReplayResult:
     entries: tuple[EntrySnapshot, ...]
     unresolved_dates: tuple[str, ...]
     missing_quote_dates: tuple[str, ...]
+    equity_usd: float
+    max_planned_order_usd: int | None
+    capped_attempts: int
 
 
 def _get_session_bar(sess: xur.XenonSessionData, symbol: str, minute: int) -> Any | None:
@@ -237,6 +241,13 @@ def _fee_scenario(shares: int, sell_price: float) -> float:
     return (sec_cents + taf_cents + cat_cents) / 100
 
 
+def _validate_sizing(equity_usd: float, max_planned_order_usd: int | None) -> None:
+    if not math.isfinite(equity_usd) or equity_usd <= 0:
+        raise ValueError("Expected positive finite reference equity")
+    if max_planned_order_usd is not None and (type(max_planned_order_usd) is not int or max_planned_order_usd <= 0):
+        raise ValueError("Expected a positive whole-dollar planned order cap")
+
+
 def simulate_conversion_arm(
     sessions: Sequence[xur.XenonSessionData],
     spec: ConversionArmSpec,
@@ -247,10 +258,10 @@ def simulate_conversion_arm(
     q_panels: Mapping[tuple[str, str], Mapping[int, HftQuoteBucket5s]] | None = None,
     t_panels: Mapping[tuple[str, str], Mapping[int, HftTradeBucket5s]] | None = None,
     equity_usd: float = DEFAULT_EQUITY_USD,
+    max_planned_order_usd: int | None = None,
 ) -> ConversionReplayResult:
     """Replay the pre-selection signal sequence at constant reference equity."""
-    if not math.isfinite(equity_usd) or equity_usd <= 0:
-        raise ValueError("Expected positive finite reference equity")
+    _validate_sizing(equity_usd, max_planned_order_usd)
     if (q_panels is None) != (t_panels is None) or (is_5m and q_panels is not None):
         raise ValueError("Quote replay needs both five-second archives and a one-minute panel")
     dates = [d.date for d in sessions]
@@ -289,6 +300,7 @@ def simulate_conversion_arm(
 
     use_hft = q_panels is not None and t_panels is not None and not is_5m
     hft_fills = 0
+    capped_attempts = 0
     hft_attempts = 0
     trades: list[ConversionTrade] = []
     scored_set = scored_dates if scored_dates is not None else frozenset(s.date for s in sessions)
@@ -464,7 +476,7 @@ def simulate_conversion_arm(
             fill_m: int,
             first_m: int,
         ) -> bool:
-            nonlocal hft_fills, hft_attempts, submitted
+            nonlocal hft_fills, hft_attempts, submitted, capped_attempts
             sym = order.symbol
             if (
                 sym in open_pos
@@ -518,6 +530,14 @@ def simulate_conversion_arm(
             rem_bp_notl = max(0.0, (bp_total - cur_bp) / side_bp_ratio)
             max_notl = min(order.notional_usd * spec.risk_mult, rem_gross, rem_net, rem_bp_notl, max_per_sym)
             shares = min(math.floor(eff_risk / per_sh_risk), math.floor(max_notl / reserve))
+            # Reserve at the completed close or limit, whichever is higher. Never use
+            # a favorable next open or displayed size at arrival to expand the order.
+            if max_planned_order_usd is not None and max_notl > max_planned_order_usd:
+                allowed = int(Decimal(max_planned_order_usd) // Decimal(str(reserve)))
+                if allowed < shares:
+                    shares = allowed
+                    if is_scored:
+                        capped_attempts += 1
             if shares <= 0 or shares * reserve < MIN_ORDER_NOTIONAL_USD:
                 return False
             submitted = True
@@ -802,6 +822,9 @@ def simulate_conversion_arm(
         entries=tuple(entries),
         unresolved_dates=tuple(sorted(unresolved)),
         missing_quote_dates=tuple(sorted(missing_quotes)),
+        equity_usd=equity_usd,
+        max_planned_order_usd=max_planned_order_usd,
+        capped_attempts=capped_attempts,
     )
 
 
@@ -832,6 +855,9 @@ def summarize_replay(
         "missingQuoteDates": list(result.missing_quote_dates),
         "scope": "PRICED_PAIRS_ONLY" if result.trades else "NO_PRICED_PAIRS",
     }
+    if result.max_planned_order_usd is not None:
+        summary["maxPlannedOrderUsd"] = result.max_planned_order_usd
+        summary["cappedAttempts"] = result.capped_attempts
     if not result.trades:
         return {**summary, "costs": {}, "pairedDeltaAt3bp": None}
 
@@ -870,6 +896,8 @@ def summarize_replay(
     if (
         baseline is not None
         and baseline.dates == result.dates
+        and baseline.equity_usd == result.equity_usd
+        and baseline.max_planned_order_usd == result.max_planned_order_usd
         and baseline.trades
         and not (
             baseline.unresolved_dates
@@ -897,12 +925,23 @@ def summarize_replay(
     }
 
 
-def verify_causality_invariance(sessions: Sequence[xur.XenonSessionData]) -> dict[str, Any]:
+def verify_causality_invariance(
+    sessions: Sequence[xur.XenonSessionData],
+    *,
+    equity_usd: float = DEFAULT_EQUITY_USD,
+    max_planned_order_usd: int | None = None,
+) -> dict[str, Any]:
     """Perturb bars strictly after (target_date, cutoff) and confirm earlier trades are invariant."""
     if not sessions:
         return {"ok": False, "error": "empty sessions", "cutoffs": {}}
     spec = ARMS[3]  # A3_OPENING_CORE_WH119_1X
-    baseline = simulate_conversion_arm(sessions, spec, panel_name="CAUSALITY_BASE")
+
+    def replay(rows: Sequence[xur.XenonSessionData], name: str) -> ConversionReplayResult:
+        return simulate_conversion_arm(
+            rows, spec, panel_name=name, equity_usd=equity_usd, max_planned_order_usd=max_planned_order_usd
+        )
+
+    baseline = replay(sessions, "CAUSALITY_BASE")
     active = {x.session_date for x in baseline.entries if x.minute <= 60}
     indices = [i for i, s in enumerate(sessions) if s.date in active]
     if not indices:
@@ -932,7 +971,7 @@ def verify_causality_invariance(sessions: Sequence[xur.XenonSessionData]) -> dic
                         new_sym[m] = bar
                 new_bars[sym] = new_sym
             perturbed.append(replace(sess, bars_by_sym=new_bars))
-        check = simulate_conversion_arm(perturbed, spec, panel_name=f"CAUSALITY_CUT_{cutoff}")
+        check = replay(perturbed, f"CAUSALITY_CUT_{cutoff}")
         base_prefix = [
             asdict(t)
             for t in baseline.trades
@@ -1039,6 +1078,15 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         "availability, borrow, capital depletion and operating costs could change the outcome.",
         "",
     ]
+    if "maxPlannedOrderUsd" in report:
+        lines.extend(
+            [
+                f"Limit planned orders to ${report['maxPlannedOrderUsd']:,} using the greater of the prior close "
+                "and the order limit. A short sale can execute above that price. The JSON counts every attempt "
+                "where sizing reduced shares, including retries and orders that missed the minimum or lacked depth.",
+                "",
+            ]
+        )
     if "causalitySelfTest" in report:
         result = report["causalitySelfTest"]
         status = "passed" if result["ok"] else "failed"
@@ -1079,14 +1127,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out-json", type=Path, default=DEFAULT_OUT_JSON)
     parser.add_argument("--out-md", type=Path, default=DEFAULT_OUT_MD)
     parser.add_argument("--equity-usd", type=float, default=DEFAULT_EQUITY_USD)
+    parser.add_argument(
+        "--max-planned-order-usd",
+        type=int,
+        help="Cap reserved notional per order in whole USD before checking fill prices or size.",
+    )
     parser.add_argument("--causality-self-test", action="store_true")
     args = parser.parse_args(argv)
 
     panel_list = list(ALL_PANELS) if args.panels == "all" else [p.strip() for p in args.panels.split(",") if p.strip()]
     if not panel_list or len(set(panel_list)) != len(panel_list) or not set(panel_list).issubset(ALL_PANELS):
         raise ValueError("Expected distinct named panels")
-    if not math.isfinite(args.equity_usd) or args.equity_usd <= 0:
-        raise ValueError("Expected positive finite reference equity")
+    _validate_sizing(args.equity_usd, args.max_planned_order_usd)
     if args.out_json.resolve() == args.out_md.resolve():
         raise ValueError("JSON and Markdown need separate destinations")
     report: dict[str, Any] = {
@@ -1100,6 +1152,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "headlineCostBps": HEADLINE_COST_BPS,
         "panels": {},
     }
+
+    if args.max_planned_order_usd is not None:
+        report["maxPlannedOrderUsd"] = args.max_planned_order_usd
 
     causality_sessions: list[xur.XenonSessionData] | None = None
     for panel_name in panel_list:
@@ -1118,6 +1173,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 q_panels=q_panels,
                 t_panels=t_panels,
                 equity_usd=args.equity_usd,
+                max_planned_order_usd=args.max_planned_order_usd,
             )
             results_by_id[spec.arm_id] = res
             base_id = "B0_V60_BASE_3X" if spec.risk_mult >= 3.0 else "B0_V60_BASE_1X"
@@ -1128,7 +1184,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.causality_self_test:
         if causality_sessions is None:
             raise RuntimeError("Causality self-test requires at least one 1m panel with >= 15 sessions.")
-        causality = verify_causality_invariance(causality_sessions)
+        causality = verify_causality_invariance(
+            causality_sessions, equity_usd=args.equity_usd, max_planned_order_usd=args.max_planned_order_usd
+        )
         report["causalitySelfTest"] = causality
         if not causality["ok"]:
             sys.stderr.write("CAUSALITY_SELF_TEST=FAIL\n")
