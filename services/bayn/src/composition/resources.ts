@@ -8,6 +8,7 @@ import { brokerSnapshotCacheConfig } from '../broker/alpaca/snapshot-cache'
 import { CandidateObservationStoreLive } from '../db/candidate-observation-postgres'
 import { NativeAlphaBaselinePreparationLive } from '../db/alpha-baseline-preparation-postgres'
 import { JevBatchStoreLive } from '../db/jev-batch-postgres'
+import { JevExitAdviceStoreLive } from '../db/jev-exit-advice-postgres'
 import { JevInferenceWorkStoreLive } from '../db/jev-inference-work-postgres'
 import { JevPositionStoreLive } from '../db/jev-position-postgres'
 import { JevEvaluationStoreLive } from '../db/jev-evaluation-postgres'
@@ -71,7 +72,7 @@ const BrokerSessionResourceLive = (config: Extract<LoadedRuntimeConfig, { readon
 
 const ApplicationPlatformLive = Layer.merge(NodeServices.layer, NodeHttpClient.layerNodeHttp)
 
-const workerStreamingUniverse = (plan: ApplicationIdentity): MarketSources => [
+export const workerStreamingUniverse = (plan: ApplicationIdentity): MarketSources => [
   {
     universeId: equityMarketProfile.universeId,
     universeSymbolHash: equityMarketProfile.universeSymbolHash,
@@ -83,6 +84,7 @@ const workerStreamingUniverse = (plan: ApplicationIdentity): MarketSources => [
         ? {}
         : { technicalFeatures: plan.config.kafka.technicalFeaturesTopic }),
       ...(plan.config.kafka?.webullBarsTopic === undefined ? {} : { webullBars: plan.config.kafka.webullBarsTopic }),
+      ...(plan.config.kafka?.taSignalsTopic === undefined ? {} : { taSignals: plan.config.kafka.taSignalsTopic }),
     },
   },
   {
@@ -214,6 +216,7 @@ export const JevRuntimeResourcesLive = (plan: ApplicationPlan) =>
   Layer.mergeAll(
     BaynFeatureFlagsLive(plan.config.featureFlags),
     JevBatchStoreLive.pipe(Layer.provideMerge(JevEvaluationStoreLive)),
+    JevExitAdviceStoreLive,
     JevInferenceWorkStoreLive,
     EntryInferenceJournalLive,
     plan.config.jevKey === undefined

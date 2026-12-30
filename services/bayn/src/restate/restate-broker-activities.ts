@@ -122,7 +122,8 @@ export const makeBaynBrokerActivities = (
               receipt.completionHash !== null &&
               receipt.projection !== 'CanonicalOnly' &&
               receipt.projection !== 'ReconcileRequired'
-            reconcile(ctx, receipt.eventId, activityEventCovered ? { activityEvent: true } : undefined)
+            const reconcileEventId = result.reconcileEventId ?? receipt.eventId
+            reconcile(ctx, reconcileEventId, activityEventCovered ? { activityEvent: true } : undefined)
           }
           return receipt
         },

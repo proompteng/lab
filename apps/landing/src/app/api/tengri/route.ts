@@ -34,17 +34,15 @@ import {
   resolveCodexApproval,
   revokeDesktopPreviews,
   revokePreviewSession,
-  resumeAgent,
+  startAgent,
   resumeCodexThread,
   searchFiles,
   sendCodexTurn,
   setCodexThreadArchived,
-  sleepAgent,
   statFile,
   startCodexLogin,
   steerCodexTurn,
   terminateTerminal,
-  updatePowerSettings,
   writeFile,
 } from '@/lib/tengri/grpc'
 import {
@@ -120,14 +118,8 @@ async function runAction(request: Request) {
         await deleteAgent(identity, action.agentId, action.workspaceUid, action.operationId)
         result = null
         break
-      case 'sleep-agent':
-        result = await sleepAgent(identity, action.agentId, action.workspaceUid, action.operationId, request.signal)
-        break
-      case 'resume-agent':
-        result = await resumeAgent(identity, action.agentId, action.workspaceUid, action.operationId, request.signal)
-        break
-      case 'update-power-settings':
-        result = await updatePowerSettings(identity, action.agentId, action.power)
+      case 'start-agent':
+        result = await startAgent(identity, action.agentId, action.workspaceUid, action.operationId, request.signal)
         break
       case 'workspace-versions':
         result = await getWorkspaceVersions(identity, action.agentId, action.workspaceUid, request.signal)

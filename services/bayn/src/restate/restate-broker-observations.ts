@@ -253,6 +253,7 @@ export interface BrokerObservationRuntime {
     activityEvidence: string,
   ) => Promise<boolean>
   readonly isMutationRefreshCovered?: (signal: AbortSignal, snapshotHash: string) => Promise<boolean>
+  readonly isSnapshotAvailable?: (signal: AbortSignal, snapshotHash: string) => Promise<boolean>
   readonly isActivityHeartbeatCovered: (
     signal: AbortSignal,
     snapshotHash: string,
@@ -829,6 +830,24 @@ export const makeBaynBrokerObservations = (
             ctx.clear(activityEvidenceKey)
             ctx.clear(pendingProtectionKey)
             ctx.clear('dirty-requeue')
+          } else if (
+            current !== null &&
+            !current.captureScheduled &&
+            current.lastSnapshotHash !== undefined &&
+            runtime.isSnapshotAvailable !== undefined
+          ) {
+            const snapshotHash = current.lastSnapshotHash
+            const checkSnapshotAvailable = runtime.isSnapshotAvailable
+            const signal = ctx.request().attemptCompletedSignal
+            const available = await ctx.run(
+              'verify current broker observation cut',
+              () => checkSnapshotAvailable(signal, snapshotHash),
+              persistenceRunOptions,
+            )
+            if (available) {
+              ctx.clear(previousKey)
+              return current
+            }
           }
           const ownerStarted = getNextSnapshot(
             brokerObservationOwnerMachine,

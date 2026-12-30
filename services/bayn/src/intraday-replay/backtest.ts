@@ -469,6 +469,9 @@ const prepareDecodedReplayInput = (
             ? {}
             : { technicalFeatures: source.topics.technicalFeatures }),
           ...(source.topics.webullBars === undefined ? {} : { webullBars: source.topics.webullBars }),
+          ...(source.topics.taSignals === undefined || profile.universeId !== equityMarketProfile.universeId
+            ? {}
+            : { taSignals: source.topics.taSignals }),
         },
       }
       if ((yield* canonicalHashV1Result(universe)) !== (yield* canonicalHashV1Result(source)))

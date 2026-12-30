@@ -2073,17 +2073,19 @@ export const makeBaynExecutionController = (
           }
           // A failed initial capture already schedules a serial broker poll. Let that owner recover before
           // rotating the controller. Status proves progress, so confirm recovery with a fresh exclusive capture.
+          let readySnapshotHash: string | undefined
           while (phase.matches('AwaitingBrokerReady')) {
             const brokerReadinessDeadline =
               (await ctx.date.now()) + executionControllerDeploymentRotationBoundMs(config.operationTimeoutMs)
             for (let attempt = 1; attempt <= maximumAttempts; attempt += 1) {
               const observation = await observeBroker(attempt === 1 ? 'activate' : 'status')
-              if (
-                observation.lastSnapshotHash !== undefined &&
-                (attempt === 1 || (await observeBroker('activate')).lastSnapshotHash !== undefined)
-              ) {
-                phase = getNextSnapshot(deploymentActivationMachine, phase, { type: 'BROKER_READY' })
-                break
+              if (observation.lastSnapshotHash !== undefined) {
+                const confirmed = attempt === 1 ? observation : await observeBroker('activate')
+                if (confirmed.lastSnapshotHash !== undefined) {
+                  readySnapshotHash = confirmed.lastSnapshotHash
+                  phase = getNextSnapshot(deploymentActivationMachine, phase, { type: 'BROKER_READY' })
+                  break
+                }
               }
               if (attempt === maximumAttempts || (await ctx.date.now()) >= brokerReadinessDeadline) break
               await ctx.sleep({ milliseconds: executionControllerDeploymentCompletionPollIntervalMs })
@@ -2136,6 +2138,7 @@ export const makeBaynExecutionController = (
                   schemaVersion: 'bayn.execution-controller-rotation.v1',
                   deployment: request,
                   predecessor: decision.deactivation,
+                  ...(readySnapshotHash === undefined ? {} : { brokerSnapshotHash: readySnapshotHash }),
                 })
               : await client.activate(bindDeploymentActivation(decision.state, request, config))
           phase = getNextSnapshot(deploymentActivationMachine, phase, { type: 'TRANSITION_APPLIED' })

@@ -1,6 +1,5 @@
 use std::{path::Path, sync::Arc};
 
-use kube::ResourceExt;
 use prost::Message;
 use tengri::guest_authorization::{
     GuestActor, GuestContext, GuestProof, GuestSigner, MaintenancePurpose, ObservationBudget,
@@ -12,7 +11,6 @@ use uuid::Uuid;
 use crate::{
     authz::{WorkspaceAccess, WorkspaceAuthorization},
     control::{Database, Fence},
-    crd::MicroVM,
     ofz::{
         self,
         proto::{self as authz, actor::Identity},
@@ -37,7 +35,6 @@ enum AuthorityDatabase {
 
 #[derive(Clone)]
 enum Source {
-    Probe,
     User(Arc<WorkspaceAccess>),
     Cleanup {
         terminal_id: String,
@@ -87,13 +84,6 @@ impl GuestAuthority {
         }
     }
 
-    pub(crate) fn probe(&self) -> GuestAuthorization {
-        GuestAuthorization {
-            authority: self.clone(),
-            source: Source::Probe,
-        }
-    }
-
     pub(crate) fn cleanup(&self, terminal_id: &str) -> GuestAuthorization {
         GuestAuthorization {
             authority: self.clone(),
@@ -129,30 +119,14 @@ impl GuestAuthority {
 }
 
 impl GuestAuthorization {
-    pub(super) fn bind(self, agent: &MicroVM) -> Result<GuestRequestIssuer, Status> {
-        let claim = crate::slot::client::claim_for(agent)
-            .map_err(|_| Status::unavailable("guest runtime claim unavailable"))?;
-        let pod_uid = agent
-            .spec
-            .slot
-            .as_ref()
-            .ok_or_else(|| Status::unavailable("guest slot unavailable"))?
-            .pod_uid
-            .clone();
-        if agent.uid().as_deref() != Some(&claim.microvm_uid)
-            || agent.spec.runtime_epoch != claim.runtime_epoch
-        {
-            return Err(Status::permission_denied(
-                "guest runtime differs from its workspace",
-            ));
-        }
-        Ok(GuestRequestIssuer {
+    pub(super) fn bind(self, target: &super::pool::GuestTarget) -> GuestRequestIssuer {
+        GuestRequestIssuer {
             activity: None,
             authority: self.authority,
             source: self.source,
-            claim,
-            pod_uid,
-        })
+            claim: target.claim.clone(),
+            pod_uid: target.pod_uid.clone(),
+        }
     }
 
     #[cfg(test)]
@@ -258,27 +232,6 @@ impl GuestRequestIssuer {
             Source::User(access) => {
                 decision = access
                     .probe(&self.claim.microvm_uid, &self.claim.runtime_epoch)
-                    .await?;
-                actor = GuestActor::Workload {
-                    subject: ofz::CONTROLLER_ID.into(),
-                    purpose: MaintenancePurpose::Probe,
-                };
-            }
-            Source::Probe => {
-                if !probe {
-                    return Err(Status::permission_denied(
-                        "probe cannot authorize guest content",
-                    ));
-                }
-                decision = self
-                    .authority
-                    .authorization
-                    .guest_maintenance(
-                        &self.claim.microvm_uid,
-                        &self.claim.runtime_epoch,
-                        authz::GuestMaintenancePurpose::Probe,
-                        "",
-                    )
                     .await?;
                 actor = GuestActor::Workload {
                     subject: ofz::CONTROLLER_ID.into(),
@@ -400,17 +353,6 @@ impl GuestRequestIssuer {
         }
         match &self.source {
             Source::User(access) => access.require().await,
-            Source::Probe => self
-                .authority
-                .authorization
-                .guest_maintenance(
-                    &self.claim.microvm_uid,
-                    &self.claim.runtime_epoch,
-                    authz::GuestMaintenancePurpose::Probe,
-                    "",
-                )
-                .await
-                .map(|_| ()),
             Source::Cleanup { terminal_id } => self
                 .authority
                 .authorization

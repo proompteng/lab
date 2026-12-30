@@ -5,6 +5,7 @@ import { readFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { agentMessage, codexHistory, codexParams, completedTurn } from './codex.fixture'
 import {
+  afterPaint,
   composerInput,
   desktopDock,
   desktopOrigin,
@@ -235,7 +236,10 @@ test('a narrow public link preserves its domain and offers the complete URL when
       },
     }),
   )
-  await mockTengri(page, { agent: { ...readyAgent, phase: 'sleeping' } })
+  await mockTengri(page, { agent: { ...readyAgent, phase: 'stopped' } })
+  await routeTengriAction(page, 'start-agent', async (_, route) =>
+    replyWithError(route, 503, 'The workspace is unavailable.'),
+  )
   await routeTengriAction(page, 'get-app-publications', async (_, route) =>
     replyWithResult(route, { prepared: null, published: [publication] }),
   )
@@ -270,23 +274,11 @@ test('an unprepared app stays private until an explicit build request', async ({
   expect(publishes).toBe(0)
 })
 
-test('manages an app while sleeping without resuming the workspace', async ({ page }) => {
-  await mockTengri(page, {
-    agent: {
-      ...readyAgent,
-      phase: 'sleeping',
-      power: { idleTimeoutMinutes: 60 },
-      conditions: [
-        {
-          type: 'AutomaticSleep',
-          status: 'True',
-          reason: 'IdleTimeout',
-          message: '',
-          lastTransitionAt: readyAgent.idleDeadline,
-        },
-      ],
-    },
-  })
+test('manages a published app even if opening the workspace fails', async ({ page }) => {
+  await mockTengri(page, { agent: { ...readyAgent, phase: 'stopped' } })
+  await routeTengriAction(page, 'start-agent', async (_, route) =>
+    replyWithError(route, 503, 'The workspace is unavailable.'),
+  )
   let removed = false
   await routeTengriAction(page, 'get-app-publications', async (action, route) => {
     expect(action.preview).toBeUndefined()
@@ -298,7 +290,7 @@ test('manages an app while sleeping without resuming the workspace', async ({ pa
     await replyWithResult(route, null)
   })
   await page.goto('/')
-  await expect(page.getByText(/Tengri went to sleep after inactivity.*1 hour/)).toBeVisible()
+  await expect(page.getByText('The workspace is unavailable.')).toBeVisible()
   await page.getByRole('button', { name: 'Published apps' }).click()
   const dialog = page.getByRole('dialog', { name: 'Published apps' })
   await dialog.getByRole('button', { name: 'Unpublish' }).click()
@@ -310,7 +302,7 @@ test('manages an app while sleeping without resuming the workspace', async ({ pa
   await dialog.getByRole('button', { name: 'Confirm unpublish' }).click()
   await expect(dialog.getByText('Beacon Bay is no longer public.')).toBeVisible()
   await page.keyboard.press('Escape')
-  await expect(page.getByRole('button', { name: 'Resume Agent' })).toBeEnabled()
+  await expect(page.getByRole('button', { name: 'Try again' })).toBeEnabled()
   expect(removed).toBeTruthy()
 })
 
@@ -1077,6 +1069,56 @@ test('a transient dev-server restart automatically recovers the requested route 
   await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5173/demo')
   expect(requests).toHaveLength(1)
 })
+
+for (const stage of ['request', 'confirmation'] as const) {
+  test(`reload keeps the current preview until renewal finishes during ${stage}`, async ({ page }) => {
+    await page.clock.install()
+    const { window, frame, requests } = await setup(page)
+    await announce(page)
+    const cart = frame.getByRole('button')
+    await expect(cart).toBeVisible()
+    const started = Promise.withResolvers<void>()
+    const finish = Promise.withResolvers<void>()
+    const pause = async () => {
+      started.resolve()
+      await finish.promise
+    }
+    if (stage === 'request') {
+      await routeTengriAction(page, 'preview-session', async (_, route) => {
+        await pause()
+        await route.fallback()
+      })
+    } else {
+      await page.route('**/_tengri/preview/open?__tengri_renew=*', async (route) => {
+        await pause()
+        await route.fallback()
+      })
+    }
+    let loads = 0
+    await page.route('**/cart', (route) => {
+      loads++
+      return route.fallback()
+    })
+    try {
+      await page.clock.fastForward(31_000)
+      await cart.click()
+      await started.promise
+      await cart.evaluate(() => history.pushState(null, '', '/cart'))
+      await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5173/cart')
+      const reload = exactButton(window, 'Reload preview')
+      await reload.click()
+      await afterPaint(page)
+      expect(loads).toBe(0)
+      await expect(cart).toHaveText('Added')
+    } finally {
+      finish.resolve()
+    }
+    await expect(cart).toHaveText('Add to cart')
+    await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5173/cart')
+    expect(loads).toBe(1)
+    expect(requests).toHaveLength(2)
+  })
+}
 
 test('input during a passive lease rotation is counted once without reloading the app', async ({ page }) => {
   await page.clock.install()

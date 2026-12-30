@@ -375,7 +375,7 @@ fn editor_fixture_client() -> Client {
     let agent = Arc::new(std::sync::Mutex::new(
         json!({"apiVersion":"runtime.proompteng.ai/v1alpha1","kind":"MicroVM","metadata":{"name":"editor-fixture","uid":"11111111-1111-4111-8111-111111111111","generation":1,"resourceVersion":"1"},"spec":{
                 "reservationId":"55555555-5555-4555-8555-555555555555","policyVersion":1,"runtimeEpoch":"22222222-2222-4222-8222-222222222222","displayName":"Editor fixture","ownerHash":"a".repeat(64),"desiredState":"Running","image":"test","architecture":"amd64",
-                "resources":{"cpuMillis":4000,"memoryMib":8192,"workspaceGib":32},"createdAt":"2026-09-08T00:00:00Z","idleDeadline":"2099-01-01T00:00:00Z",
+                "resources":{"cpuMillis":4000,"memoryMib":8192,"workspaceGib":32},"createdAt":"2026-09-08T00:00:00Z",
                 "slot":{"name":"editor-fixture","podUid":"33333333-3333-4333-8333-333333333333","pvcName":"editor-fixture-home","pvcUid":"editor-fixture-home-incarnation","epoch":7}
             },"status":{"phase":"Ready","guestReady":true,"observedGeneration":1,"podIp":"127.0.0.1","podUid":"33333333-3333-4333-8333-333333333333"}}),
     ));
@@ -441,7 +441,7 @@ fn editor_fixture_client() -> Client {
 }
 
 #[tokio::test]
-async fn editor_fixture_models_control_activity_and_idle_sleep_cas() {
+async fn editor_activity_preserves_concurrent_run_pins_and_rejects_stale_claims() {
     let client = editor_fixture_client();
     let api = kube::Api::<crate::crd::MicroVM>::namespaced(client.clone(), "tengri");
     let before = api.get("editor-fixture").await.unwrap();
@@ -457,18 +457,36 @@ async fn editor_fixture_models_control_activity_and_idle_sleep_cas() {
         current.metadata.resource_version
     );
     assert!(crate::activity::last_activity_at(&current).unwrap() > before.spec.created_at);
-    assert!(
-        crate::activity::claim_idle_sleep(client.clone(), "tengri", &before)
-            .await
-            .is_err(),
-        "stale idle decisions must conflict with admitted control"
-    );
-    crate::activity::claim_idle_sleep(client, "tengri", &current)
+    let pins = json!(["22222222-2222-4222-8222-222222222222"]).to_string();
+    let pin_patch = |vm: &crate::crd::MicroVM| {
+        kube::api::Patch::Merge(json!({"metadata":{
+            "uid":vm.metadata.uid,
+            "resourceVersion":vm.metadata.resource_version,
+            "annotations":{crate::activity::ACTIVE_RUN_ANNOTATION:pins}
+        }}))
+    };
+    let params = kube::api::PatchParams::default();
+    assert!(matches!(
+        api.patch("editor-fixture", &params, &pin_patch(&before)).await,
+        Err(kube::Error::Api(err)) if err.code == 409
+    ));
+    api.patch("editor-fixture", &params, &pin_patch(&current))
         .await
         .unwrap();
+    tracker
+        .admit_control(&claim, crate::activity::ControlActivity::Interaction)
+        .await
+        .unwrap();
+    let updated = api.get("editor-fixture").await.unwrap();
+    assert_eq!(
+        updated.metadata.annotations.unwrap()[crate::activity::ACTIVE_RUN_ANNOTATION],
+        pins
+    );
+    let mut stale = claim;
+    stale.runtime_epoch = uuid::Uuid::new_v4().to_string();
     assert_eq!(
         tracker
-            .admit_control(&claim, crate::activity::ControlActivity::Interaction)
+            .admit_control(&stale, crate::activity::ControlActivity::Interaction)
             .await
             .unwrap_err()
             .code(),

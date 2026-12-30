@@ -82,7 +82,7 @@ test('checks the assigned guest on demand and drafts a redacted report without s
   expect(text).toContain(digest)
   for (const value of [user.email, user.id, readyAgent.uid, readyAgent.id, 'private host'])
     expect(text).not.toContain(value)
-  expect(mock.calls('send-turn', 'sleep-agent', 'resume-agent', 'create-thread', 'delete-agent')).toHaveLength(0)
+  expect(mock.calls('send-turn', 'start-agent', 'create-thread', 'delete-agent')).toHaveLength(0)
 })
 
 test('rechecks the release after a rollout and removes stale results after a failed read', async ({ page }) => {
@@ -343,8 +343,7 @@ test('checks a saved chat only after a new session restores it on the planned gu
   await exactButton(settings, 'Clear check').click()
   await expect(passed).toHaveCount(0)
   expect(await read()).toHaveLength(0)
-  expect(mock.calls('sleep-agent')).toHaveLength(0)
-  expect(mock.calls('resume-agent')).toHaveLength(0)
+  expect(mock.calls('start-agent')).toHaveLength(0)
   expect(mock.calls('send-turn')).toHaveLength(0)
 })
 

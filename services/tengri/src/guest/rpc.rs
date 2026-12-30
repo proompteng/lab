@@ -213,7 +213,7 @@ impl RpcClient {
         Ok(response)
     }
 
-    pub async fn codex_activity(&self) -> Result<proto::CodexActivity, GuestError> {
+    pub async fn verify_identity(&self, pod_uid: &str) -> Result<(), GuestError> {
         let info = self
             .call(
                 "GetInfo",
@@ -223,21 +223,17 @@ impl RpcClient {
                 |mut client, request| async move { client.get_info(request).await },
             )
             .await
-            .map_err(rpc_error)?
-            .into_inner();
-        info.codex_activity.ok_or_else(|| GuestError::Api {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: "Agent work state cannot be confirmed; automatic sleep deferred".into(),
-        })
-    }
-
-    pub async fn verify_identity(&self, pod_uid: &str) -> Result<(), GuestError> {
-        let info = self.call("GetInfo", "", proto::Empty {}, Some(GUEST_UNARY_TIMEOUT), |mut client, request| async move { client.get_info(request).await })
-            .await
             .map_err(|error| {
                 if error.code() == tonic::Code::Unimplemented {
-                    GuestError::Api { status: StatusCode::SERVICE_UNAVAILABLE, message: "Nanoagent requires gRPC. Sleep and resume the agent to use the current guest image.".into() }
-                } else { rpc_error(error) }
+                    GuestError::Api {
+                        status: StatusCode::SERVICE_UNAVAILABLE,
+                        message:
+                            "This workspace needs a Nanoagent update. Contact your administrator."
+                                .into(),
+                    }
+                } else {
+                    rpc_error(error)
+                }
             })?
             .into_inner();
         if info.microvm_id != pod_uid {

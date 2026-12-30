@@ -56,7 +56,6 @@ fn production_crd() -> anyhow::Result<CustomResourceDefinition> {
 
     for pointer in [
         "/spec/versions/0/schema/openAPIV3Schema/properties/spec/properties/createdAt",
-        "/spec/versions/0/schema/openAPIV3Schema/properties/spec/properties/idleDeadline",
         "/spec/versions/0/schema/openAPIV3Schema/properties/status/properties/readyAt",
         "/spec/versions/0/schema/openAPIV3Schema/properties/status/properties/lastActivityAt",
         "/spec/versions/0/schema/openAPIV3Schema/properties/status/properties/podSandboxTransitionAt",
@@ -109,12 +108,6 @@ fn production_crd() -> anyhow::Result<CustomResourceDefinition> {
     )?;
 
     let resources = "/spec/versions/0/schema/openAPIV3Schema/properties/spec/properties/resources";
-    insert(
-        &mut crd,
-        "/spec/versions/0/schema/openAPIV3Schema/properties/spec/properties/power/properties/idleTimeoutMinutes",
-        "maximum",
-        json!(1440),
-    )?;
     for (field, allowed) in [
         ("cpuMillis", json!([crd::CPU_MILLIS])),
         ("memoryMib", json!([crd::MEMORY_MIB])),

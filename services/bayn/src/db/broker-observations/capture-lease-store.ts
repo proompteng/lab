@@ -639,6 +639,27 @@ export const makeCaptureLeaseStore = (
       }).pipe(withObservedStage('bayn.broker.observation.fence', { dependency: 'postgresql' })),
     )
 
+  const isSnapshotAvailable = (snapshotHash: string) =>
+    runBrokerObservationStore(
+      Effect.gen(function* () {
+        const now = yield* currentUtcInstant
+        const [row] = yield* sql`
+          SELECT EXISTS (
+            SELECT 1 FROM broker_observations
+            WHERE ${freshAvailableProjection(ctx, snapshotHash, now)}
+          ) AS available
+        `.pipe(
+          Effect.flatMap(
+            Schema.decodeUnknownEffect(
+              Schema.Tuple([Schema.Struct({ available: Schema.Boolean })]),
+              strictParseOptions,
+            ),
+          ),
+        )
+        return row.available
+      }),
+    )
+
   const isMutationRefreshCovered = (snapshotHash: string) =>
     runBrokerObservationStore(
       Effect.gen(function* () {
@@ -768,6 +789,7 @@ export const makeCaptureLeaseStore = (
     failed,
     interrupt: recoverUnfinished,
     invalidate,
+    isSnapshotAvailable,
     isMutationRefreshCovered,
     isReconciliationCurrent,
     read,

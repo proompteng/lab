@@ -10,8 +10,9 @@ import {
   candidateJevProtocolV58Identity,
   candidateJevProtocolV59Document,
   candidateJevProtocolV59Identity,
-  candidateJevProtocolV60Document,
+  candidateJevProtocolV60OrderFlowDocument,
   candidateJevProtocolV60Identity,
+  candidateJevProtocolV60OrderFlowIdentity,
   decodeJevProtocol,
   hasShortBidDepthGateProtocol,
   jevDocumentsByVersion,
@@ -68,9 +69,9 @@ describe('active strategy composition', () => {
 
     const runtime = makeJevStrategyRuntime(protocol, provenance)
 
-    expect(parameterHash).toBe(candidateJevProtocolV60Identity.parameterHash)
+    expect(parameterHash).toBe(candidateJevProtocolV60OrderFlowIdentity.parameterHash)
     expect(Result.getOrThrow(makeStrategyProtocolHashResult(provenance.strategy))).toBe(
-      candidateJevProtocolV60Identity.protocolHash,
+      candidateJevProtocolV60OrderFlowIdentity.protocolHash,
     )
     expect(runtime.definition.name).toBe('jev')
     expect(runtime.definition.holdingPeriod).toBe('INTRADAY')
@@ -87,7 +88,7 @@ describe('active strategy composition', () => {
 
   test('binds the two-phase Xenon 3x policy to the paper protocol and retains v58/v59 immutability', () => {
     const protocol = Result.getOrThrow(loadActiveStrategyProtocol())
-    expect(protocol).toEqual(candidateJevProtocolV60Document)
+    expect(protocol).toEqual(candidateJevProtocolV60OrderFlowDocument)
     expect(protocol).toEqual(jevDocumentsByVersion['bayn.jev.protocol.v60'])
     // Pin v58 and v59 hashes byte-for-byte immutable.
     expect(candidateJevProtocolV58Identity).toMatchObject({
@@ -100,7 +101,10 @@ describe('active strategy composition', () => {
       parameterHash: 'e43431d317651d08b12cca7eea5b574910208163f952bc5584f98cb70dfdae72',
       protocolHash: 'f6b0f64f33020871a350e2e053285d614e4d85f695616bf78362b6578673d452',
     })
-    expect(matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV60Identity.protocolHash)).toBe(true)
+    expect(matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV60OrderFlowIdentity.protocolHash)).toBe(
+      true,
+    )
+    expect(matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV60Identity.protocolHash)).toBe(false)
     expect(matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV59Identity.protocolHash)).toBe(false)
     expect(matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV58Identity.protocolHash)).toBe(false)
     expect(matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV57Identity.protocolHash)).toBe(false)
