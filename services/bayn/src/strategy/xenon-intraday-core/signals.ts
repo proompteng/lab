@@ -9,6 +9,7 @@ import {
   type XenonObservedP2Selection,
   type XenonObservedQuote,
 } from './observed-ranking'
+import { selectObservedP2ReversalPair, type P2ReversalPairSelection, type XenonP2Mode } from './p2-reversal-pair'
 import {
   isRollingXenonMinute,
   resolveXenonEffectiveSizingLimits,
@@ -480,6 +481,7 @@ const arraysEqual = (a: readonly string[] | null, b: readonly string[]): boolean
 export class XenonIntradayCorePlanner {
   readonly policy: XenonIntradayCorePolicy
   private readonly sizing: XenonEffectiveSizingLimits
+  private readonly p2Mode: XenonP2Mode
   private readonly candidateSymbolSet: ReadonlySet<string>
   private histCloses: number[][] = []
   private histRanges: number[][] = []
@@ -502,10 +504,15 @@ export class XenonIntradayCorePlanner {
   private lastRqBenchmarkAtr10Bps: number | null = null
   private lastObservedAtr10Bps: readonly number[] | null = null
   private lastObservedP2: XenonObservedP2Selection | undefined
+  private lastObservedP2Reversal: P2ReversalPairSelection | undefined
 
-  constructor(policy: XenonIntradayCorePolicy, options?: { readonly riskMultiplier?: XenonRiskMultiplier }) {
+  constructor(
+    policy: XenonIntradayCorePolicy,
+    options?: { readonly riskMultiplier?: XenonRiskMultiplier; readonly p2Mode?: XenonP2Mode },
+  ) {
     this.policy = policy
     this.sizing = resolveXenonEffectiveSizingLimits(policy, options?.riskMultiplier ?? XENON_BASE_RISK_MULTIPLIER)
+    this.p2Mode = options?.p2Mode ?? 'continuation'
     this.candidateSymbolSet = new Set(policy.candidateSymbols)
   }
 
@@ -561,6 +568,10 @@ export class XenonIntradayCorePlanner {
 
   exportObservedP2(): XenonObservedP2Selection | undefined {
     return this.lastObservedP2
+  }
+
+  exportObservedP2Reversal(): P2ReversalPairSelection | undefined {
+    return this.lastObservedP2Reversal
   }
 
   private projectNum(arr: readonly (number | null)[] | undefined): number[] {
@@ -638,6 +649,7 @@ export class XenonIntradayCorePlanner {
     this.lastRqBenchmarkAtr10Bps = null
     this.lastObservedAtr10Bps = null
     this.lastObservedP2 = undefined
+    this.lastObservedP2Reversal = undefined
   }
 
   onSessionEnd(summary: XenonSessionEndInput): void {
@@ -1535,11 +1547,90 @@ export class XenonIntradayCorePlanner {
       const dv = this.dvol10(nSym)
       const vsc = this.volScale(atr)
       this.lastObservedP2 = undefined
+      this.lastObservedP2Reversal = undefined
 
       if (input.observedRanking !== undefined) {
         const obsQuotes = this.projectObserved(input.observedRanking.quotes)
         const obsStats = this.projectObserved(input.observedRanking.windowStats)
         if (obsQuotes.length !== nSym || obsStats.length !== nSym) return orders
+        if (this.p2Mode === 'reversal_pair') {
+          const selected = selectObservedP2ReversalPair({
+            policy: this.policy,
+            symbols: this.symbols,
+            cm,
+            c150,
+            valM,
+            val150,
+            atr,
+            observed: { quotes: obsQuotes, windowStats: obsStats },
+            ...(input.eligibleCandidate === undefined ? {} : { eligibleCandidate: input.eligibleCandidate }),
+            ...(input.pinnedSymbols === undefined ? {} : { pinnedSymbols: input.pinnedSymbols }),
+            ...(input.pinnedSides === undefined ? {} : { pinnedSides: input.pinnedSides }),
+          })
+          this.lastRqBps = selected.universeMedianRetBps
+          this.lastRqBenchmarkAtr10Bps = null
+          this.lastObservedP2Reversal = selected
+          this.lastObservedP2 = {
+            rqBps: selected.universeMedianRetBps,
+            rqBenchmarkAtr10Bps: null,
+            side: null,
+            coreLegs: [],
+            etfLegs: [],
+            shortEligibilitySymbols: selected.shortEligibilitySymbols,
+            netSignalBpsBySymbol: selected.netSignalBpsBySymbol,
+          }
+          if (selected.longLeg !== null && selected.shortLeg !== null) {
+            const halfBudget = (this.sizing.p2NetBudgetEquityFraction * this.equityUsd) / 2
+            const legCap = Math.min(this.sizing.p2EquityCapUsd * vsc, halfBudget)
+            const longTag = selected.longLeg.cluster === 'MEGACAP_TECH' ? 'P2_MID_MEGA' : 'P2_MID_SEMI'
+            const shortTag = selected.shortLeg.cluster === 'MEGACAP_TECH' ? 'P2_MID_MEGA' : 'P2_MID_SEMI'
+            let longOrder = this.makeEnterOrder(
+              selected.longLeg.sym,
+              1,
+              legCap,
+              selected.longLeg.px,
+              this.policy.p2MidHoldMinutes,
+              longTag,
+              this.policy.p2StopBps,
+            )
+            let shortOrder = this.makeEnterOrder(
+              selected.shortLeg.sym,
+              -1,
+              legCap,
+              selected.shortLeg.px,
+              this.policy.p2MidHoldMinutes,
+              shortTag,
+              this.policy.p2StopBps,
+            )
+            if (longOrder !== null && shortOrder !== null) {
+              if (longOrder.notionalMicros !== shortOrder.notionalMicros) {
+                const equalCap = Math.min(longOrder.notionalUsd, shortOrder.notionalUsd)
+                longOrder = this.makeEnterOrder(
+                  selected.longLeg.sym,
+                  1,
+                  equalCap,
+                  selected.longLeg.px,
+                  this.policy.p2MidHoldMinutes,
+                  longTag,
+                  this.policy.p2StopBps,
+                )
+                shortOrder = this.makeEnterOrder(
+                  selected.shortLeg.sym,
+                  -1,
+                  equalCap,
+                  selected.shortLeg.px,
+                  this.policy.p2MidHoldMinutes,
+                  shortTag,
+                  this.policy.p2StopBps,
+                )
+              }
+              if (longOrder !== null && shortOrder !== null) {
+                orders.push(longOrder, shortOrder)
+              }
+            }
+          }
+          return orders
+        }
         const selected = selectObservedP2Candidates({
           policy: this.policy,
           symbols: this.symbols,

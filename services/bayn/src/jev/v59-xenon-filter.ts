@@ -1,5 +1,6 @@
 import { Result } from 'effect'
 
+import { isPairedP2EnterOrders } from '../strategy/xenon-intraday-core/p2-reversal-pair'
 import { defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import {
   notionalMicrosToUsd,
@@ -426,6 +427,7 @@ export const applyV59BasketHedgePolicy = (input: {
 
   const isF1 = enters.some((order) => order.tag.startsWith('F1_'))
   const isF3W1a = enters.some((order) => order.tag.startsWith('F3_W1A_'))
+  const isPairedP2 = isPairedP2EnterOrders(enters)
 
   const droppedReasons: Record<string, string> = {}
   const rawAdmitted: XenonPlannedEnterOrder[] = []
@@ -606,6 +608,41 @@ export const applyV59BasketHedgePolicy = (input: {
       droppedReasons[extraShort.symbol] = 'VETO_UNPAIRED_F3_EXCESS_SHORT'
     }
     // Execution submits one order per decision. Finish the current pair before starting the next.
+    const admittedOrders =
+      input.reconciledFills === undefined
+        ? [...admLongs.slice(0, k), ...admShorts.slice(0, k)]
+        : admLongs.slice(0, k).flatMap((long, index) => [long, admShorts[index]!])
+    return {
+      admittedOrders,
+      droppedReasons,
+      orphanHedgeDropped: false,
+      unhedgedEmitted: false,
+    }
+  }
+
+  if (isPairedP2) {
+    const compare = (a: XenonPlannedEnterOrder, b: XenonPlannedEnterOrder) =>
+      compareF3LegPriority(a, b, input.decisionsBySymbol, input.reconciledFills)
+    const admLongs = rawAdmitted.filter((o) => o.side === 'LONG').toSorted(compare)
+    const admShorts = rawAdmitted.filter((o) => o.side === 'SHORT').toSorted(compare)
+    const k = Math.min(admLongs.length, admShorts.length)
+    if (k === 0) {
+      for (const order of rawAdmitted) {
+        droppedReasons[order.symbol] = 'VETO_UNPAIRED_P2_REVERSAL_PAIR'
+      }
+      return {
+        admittedOrders: [],
+        droppedReasons,
+        orphanHedgeDropped: false,
+        unhedgedEmitted: false,
+      }
+    }
+    for (const extraLong of admLongs.slice(k)) {
+      droppedReasons[extraLong.symbol] = 'VETO_UNPAIRED_P2_EXCESS_LONG'
+    }
+    for (const extraShort of admShorts.slice(k)) {
+      droppedReasons[extraShort.symbol] = 'VETO_UNPAIRED_P2_EXCESS_SHORT'
+    }
     const admittedOrders =
       input.reconciledFills === undefined
         ? [...admLongs.slice(0, k), ...admShorts.slice(0, k)]

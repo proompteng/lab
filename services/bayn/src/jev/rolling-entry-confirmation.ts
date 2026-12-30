@@ -4,17 +4,24 @@ import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import { isRollingXenonMinute, rollingXenonSchedule } from '../strategy/xenon-intraday-core/policy'
+import type { XenonP2Mode } from '../strategy/xenon-intraday-core/p2-reversal-pair'
 import { isXenonMiddayContinuationPlan } from './entry-invalidation'
 import { usesRollingXenon } from './protocol-features'
 import { isXenonPaperParityV2Protocol } from './xenon-orders'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
-import { observedRollingContinuationRejection, rollingCloseRejection, xenonDecisionWindow } from './xenon-signals'
+import {
+  observedRollingContinuationRejection,
+  observedRollingReversalRejection,
+  rollingCloseRejection,
+  xenonDecisionWindow,
+} from './xenon-signals'
 
 // Keep the originating checkpoint's lookback fixed. Only the end of the return
 // advances while a leg waits for admission. Never use a later pricing snapshot.
 export const rollingEntryRejection = (
   decision: ProtectedEntryTarget,
   snapshot: Pick<StrategyMarketSnapshot, 'manifest' | 'bars'> & Partial<Pick<StrategyMarketSnapshot, 'latestQuotes'>>,
+  options?: { readonly p2Mode?: XenonP2Mode },
 ): string | undefined => {
   if (decision.schemaVersion !== 'bayn.jev-entry-target.v7' || decision.selectedSymbols.length === 0) return undefined
   const protocol = decision.evidence.observation.protocol
@@ -33,7 +40,9 @@ export const rollingEntryRejection = (
 
     const side = isShortExitPlan(plan) ? 'SHORT' : 'LONG'
     if (observedRankingEnabled) {
-      const rejection = observedRollingContinuationRejection({
+      const rejectFn =
+        options?.p2Mode === 'reversal_pair' ? observedRollingReversalRejection : observedRollingContinuationRejection
+      const rejection = rejectFn({
         symbol,
         side,
         protocol,

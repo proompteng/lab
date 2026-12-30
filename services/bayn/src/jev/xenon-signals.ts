@@ -16,6 +16,11 @@ import {
   observedP2ContinuationRejection,
 } from '../strategy/xenon-intraday-core/observed-ranking'
 import {
+  observedP2ReversalGraceRejection,
+  P2_REVERSAL_PAIR_SPEC,
+  type XenonP2Mode,
+} from '../strategy/xenon-intraday-core/p2-reversal-pair'
+import {
   defaultXenonFrozenRankingInputs,
   defaultXenonIntradayCorePolicy as policy,
   effectiveXenonHoldMinutes,
@@ -126,6 +131,7 @@ export const effectiveXenonRiskMultiplier = (
 export interface XenonSignalOptions extends SessionReentrySourceOptions {
   readonly graceMinutes?: XenonGraceMinutes
   readonly featureFlags?: BaynFeatureFlags
+  readonly p2Mode?: XenonP2Mode
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
   readonly eligibleCandidate?: (symbol: string, side?: XenonOrderSide) => boolean
 }
@@ -560,6 +566,111 @@ export const observedRollingContinuationRejection = (input: {
   })
 }
 
+const computeNonEtfUniverseMedianRetBps = (
+  bySymbol: ReadonlyMap<string, ReadonlyMap<number, Bar>>,
+  startMinute: number,
+  endMinute: number,
+): number | null => {
+  const rets: number[] = []
+  for (const meta of symbols) {
+    if (meta.cluster === 'BROAD_INDEX') continue
+    const byMinute = bySymbol.get(meta.symbol)
+    const startBar = byMinute?.get(startMinute)
+    const endBar = byMinute?.get(endMinute)
+    if (
+      startBar === undefined ||
+      endBar === undefined ||
+      !Number.isFinite(startBar.close) ||
+      startBar.close <= 0 ||
+      !Number.isFinite(endBar.close) ||
+      endBar.close <= 0 ||
+      startBar.volume <= 0 ||
+      endBar.volume <= 0
+    ) {
+      continue
+    }
+    const ret = (endBar.close / startBar.close - 1) * 10_000
+    if (Number.isFinite(ret)) rets.push(ret)
+  }
+  if (rets.length < P2_REVERSAL_PAIR_SPEC.minValidUniverseSymbols) return null
+  rets.sort((a, b) => a - b)
+  const mid = Math.floor(rets.length / 2)
+  const hi = rets[mid]
+  if (hi === undefined) return null
+  if (rets.length % 2 === 1) return hi
+  const lo = rets[mid - 1]
+  return lo === undefined ? hi : 0.5 * (lo + hi)
+}
+
+export const observedRollingReversalRejection = (input: {
+  readonly symbol: string
+  readonly side: XenonOrderSide
+  readonly protocol: XenonObservation['protocol']
+  readonly manifest: XenonObservation['snapshot']['manifest']
+  readonly bars: readonly Bar[]
+  readonly latestQuotes?: Readonly<Record<string, ObservedSnapshotQuote>>
+  readonly xenonHistory?: XenonHistory
+  readonly open: number
+  readonly minute: number
+  readonly originatingMinute: number
+}): string | undefined => {
+  const { symbol, side, protocol, manifest, bars, latestQuotes, xenonHistory, open, minute, originatingMinute } = input
+  const cutoffAt = manifest.observedAt ?? manifest.rangeEndAt
+  const cutoffNanos = parseUtcNanos(cutoffAt)
+  const rangeEndNanos = parseUtcNanos(manifest.rangeEndAt)
+  if (cutoffNanos === null || rangeEndNanos === null || cutoffNanos < rangeEndNanos) {
+    return `Xenon reversal target ${symbol} lacks a valid observed cutoff timestamp during grace`
+  }
+  const openNanos = BigInt(open) * 1_000_000n
+  const indexed = indexXenonBarsBySymbol(bars, open, openNanos, minute, cutoffNanos)
+  if (Result.isFailure(indexed)) {
+    return `Xenon reversal target ${symbol} has invalid or duplicate rolling evidence`
+  }
+  const bySymbol = indexed.success
+  const byMinute = bySymbol.get(symbol)
+  const lookbackStartMinute = originatingMinute - rollingXenonSchedule.lookbackMinutes
+  const universeMedianRetBps = computeNonEtfUniverseMedianRetBps(bySymbol, lookbackStartMinute, minute)
+  const excluded = (manifest.candidateExclusions ?? []).some((entry) => entry.symbol === symbol)
+  const effectiveMaxQuoteAgeMs = manifest.maximumQuoteAgeMs ?? protocol?.maximumQuoteAgeMs
+  const quote = extractObservedQuote(
+    symbol,
+    latestQuotes?.[symbol],
+    cutoffNanos,
+    openNanos,
+    effectiveMaxQuoteAgeMs,
+    excluded,
+  )
+  const windowStats = byMinute === undefined ? null : extractObservedWindowStats(byMinute, lookbackStartMinute, minute)
+  let atrBps: number | undefined
+  if (validHistory(xenonHistory)) {
+    const ranges: number[] = []
+    let valid = true
+    for (const day of xenonHistory) {
+      if (day.sessionDate >= manifest.sessionDate) {
+        valid = false
+        break
+      }
+      const stats = day.symbols[symbol]
+      if (stats === undefined) {
+        valid = false
+        break
+      }
+      ranges.push(stats.rangeBps)
+    }
+    if (valid) atrBps = computeObservedAtr10Bps(ranges, policy.atrLookbackSessions)
+  }
+  return observedP2ReversalGraceRejection({
+    symbol,
+    side,
+    startClose: byMinute?.get(lookbackStartMinute)?.close,
+    endClose: byMinute?.get(minute)?.close,
+    universeMedianRetBps,
+    quote,
+    windowStats,
+    atrBps,
+  })
+}
+
 export const evaluateXenonPlanWithFullBasket = (
   observation: XenonObservation,
   options?: XenonSignalOptions,
@@ -648,7 +759,8 @@ export const evaluateXenonPlanWithFullBasket = (
     histDvols.push(dollarVolumes)
   }
   const riskMultiplier = effectiveXenonRiskMultiplier(protocol, options?.featureFlags)
-  const planner = new XenonIntradayCorePlanner(policy, { riskMultiplier })
+  const p2Mode: XenonP2Mode = options?.p2Mode ?? 'continuation'
+  const planner = new XenonIntradayCorePlanner(policy, { riskMultiplier, p2Mode })
   planner.importHistory({ histCloses, histRanges, histDvols, lastSymbols: v52CandidateSymbols })
   planner.onSessionStart({
     date: sessionDate,
@@ -678,6 +790,7 @@ export const evaluateXenonPlanWithFullBasket = (
   const observedRankingEnabled =
     isV60PaperXenonProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true
   const observedP2Active = phaseTwo && observedRankingEnabled
+  const observedP2ReversalActive = observedP2Active && p2Mode === 'reversal_pair'
   const observedOpeningActive = !phaseTwo && observedRankingEnabled
   const cutoffNanos = observedRankingEnabled ? parseUtcNanos(reentryCutoffAt) : null
   const rangeEndNanos = observedRankingEnabled ? parseUtcNanos(manifest.rangeEndAt) : null
@@ -748,7 +861,7 @@ export const evaluateXenonPlanWithFullBasket = (
     ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
   }
   const pinnedSides =
-    observedOpeningActive && pinnedSymbols !== undefined
+    (observedOpeningActive || observedP2ReversalActive) && pinnedSymbols !== undefined
       ? new Map(
           positions.filter((position) => pinnedSymbols.has(position.symbol)).map(({ symbol, side }) => [symbol, side]),
         )
@@ -786,13 +899,47 @@ export const evaluateXenonPlanWithFullBasket = (
       val150,
       rollingEntry,
       ...(observedRankingInput === undefined ? {} : { observedRanking: observedRankingInput }),
+      ...(observedP2ReversalActive && pinnedSides !== undefined ? { pinnedSides } : {}),
       ...executionEligibility,
     })
     orders = remainingReconciledBasketOrders(fullOriginatingOrders)
     if (rollingEntry && isV60PaperXenonProtocol(protocol) && minute > originatingMinute) {
       // Keep the checkpoint and any fills pinned. Only a pending leg needs
       // to confirm again on this completed bar before requesting an answer.
-      if (observedP2Active) {
+      if (observedP2ReversalActive) {
+        const lastTick = minute === originatingMinute + graceMinutes
+        if (positions.length === 0 && lastTick) {
+          orders = []
+        } else if (positions.length > 0) {
+          const imbalance = positions.reduce((net, position) => net + (position.side === 'LONG' ? 1 : -1), 0)
+          if (imbalance !== 0) {
+            const missingSide = imbalance > 0 ? 'SHORT' : 'LONG'
+            orders = orders.filter((order) => order.action === 'ENTER' && order.side === missingSide)
+          }
+        }
+        if (orders.some((order) => order.action === 'ENTER')) {
+          const observedAtr10Bps = planner.exportSignalMetrics().atr10Bps
+          const universeMedianRetBps = computeNonEtfUniverseMedianRetBps(bySymbol, signalLookbackStartMinute, minute)
+          orders = orders.filter((order) => {
+            if (order.action !== 'ENTER') return true
+            const bars = bySymbol.get(order.symbol)
+            const symbolIndex = symbolIndexByName.get(order.symbol)
+            return (
+              observedP2ReversalGraceRejection({
+                symbol: order.symbol,
+                side: order.side,
+                startClose: bars?.get(signalLookbackStartMinute)?.close,
+                endClose: bars?.get(minute)?.close,
+                universeMedianRetBps,
+                quote: symbolIndex === undefined ? null : observedQuotes?.[symbolIndex],
+                windowStats:
+                  bars === undefined ? null : extractObservedWindowStats(bars, signalLookbackStartMinute, minute),
+                atrBps: symbolIndex === undefined ? undefined : observedAtr10Bps[symbolIndex],
+              }) === undefined
+            )
+          })
+        }
+      } else if (observedP2Active) {
         const observedAtr10Bps = planner.exportSignalMetrics().atr10Bps
         orders = orders.filter((order) => {
           if (order.action !== 'ENTER') return true

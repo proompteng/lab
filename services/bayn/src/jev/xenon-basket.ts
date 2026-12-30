@@ -29,6 +29,13 @@ import {
   type XenonCandidateFeatureContext,
 } from './xenon-signals'
 import { evaluateFundedF1Pair } from '../strategy/xenon-intraday-core/opening-pair-economics'
+import {
+  isP2ReversalPairOrder,
+  isPairedP2EnterOrders,
+  planP2ReversalBalancedPairShares,
+  planP2ReversalPartnerShares,
+  type P2PairLegCandidate,
+} from '../strategy/xenon-intraday-core/p2-reversal-pair'
 import { fundXenonEntry, type FundedXenonEntry, type XenonFundingObservation } from './xenon-orders'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
@@ -188,6 +195,7 @@ export const selectFundedXenonBasket = (
 
     const fullOriginatingEnters = plan.fullOriginatingOrders.filter((order) => order.action === 'ENTER')
     const isF1Plan = fullOriginatingEnters.some((order) => order.tag.startsWith('F1_'))
+    const isPairedP2Plan = fullOriginatingEnters.length === 2 && isPairedP2EnterOrders(fullOriginatingEnters)
     const filteredF1DirNotionalMicros = isF1Plan
       ? fullOriginatingEnters
           .filter((order) => order.tag !== 'F1_MEGA_HEDGE')
@@ -248,7 +256,215 @@ export const selectFundedXenonBasket = (
 
     const isHeld = (order: XenonPlannedEnterOrder) => filledSet.has(order.symbol) || heldSymbols.has(order.symbol)
 
+    function* fundV60PairedP2Basket(admittedOrders: readonly XenonPlannedEnterOrder[]) {
+      const heldBasketOrders = admittedOrders.filter(isHeld)
+      const unfilledBasketOrders = admittedOrders.filter((order) => !isHeld(order))
+      if (unfilledBasketOrders.length === 0) return undefined
+      if (heldSymbols.size + unfilledBasketOrders.length > observation.protocol.maximumPositions) return undefined
+      if (!admittedOrders.every(isP2ReversalPairOrder)) return undefined
+
+      let heldLongExposureMicros = 0n
+      let heldShortExposureMicros = 0n
+      for (const order of heldBasketOrders) {
+        const pos = heldPositionBySymbol.get(order.symbol)
+        if (pos === undefined) return undefined
+        const absMv = absBigInt(BigInt(pos.marketValueMicros))
+        if (order.side === 'LONG') heldLongExposureMicros += absMv
+        else heldShortExposureMicros += absMv
+      }
+
+      const probes: (P2PairLegCandidate & { readonly order: XenonPlannedEnterOrder })[] = []
+      for (const order of unfilledBasketOrders) {
+        const ctx = contextBySymbol.get(order.symbol)
+        const probe =
+          ctx === undefined ? null : yield* fundV59Order(observation, capacity, order, ctx, featureFlagOption)
+        if (probe === null) return undefined
+        const entryPriceMicros = fundedEntryPriceMicros(probe)
+        const quoteRefMicros = quoteExposureReferenceMicros(observation, order, entryPriceMicros)
+        const touchPriceMicros =
+          probe.tradeAnchoredEntryDecision?.recoveredFromWideIexSpread === true
+            ? entryPriceMicros
+            : maxBigInt(entryPriceMicros, quoteRefMicros)
+        const maxShares = probe.perOrderMaxShares ?? BigInt(probe.exitPlan.maximumQuantityAtoms) / quantityScale
+        if (entryPriceMicros <= 0n || touchPriceMicros <= 0n || maxShares <= 0n) return undefined
+        probes.push({
+          order,
+          symbol: order.symbol,
+          side: order.side,
+          tag: order.tag as 'P2_MID_SEMI' | 'P2_MID_MEGA',
+          plannedNotionalMicros: order.notionalMicros,
+          entryPriceMicros,
+          touchPriceMicros,
+          maxExecutableShares: maxShares,
+        })
+      }
+
+      const evaluateSharePlan = (sharesBySymbol: ReadonlyMap<string, bigint>) =>
+        Result.gen(function* () {
+          const entries: FundedXenonEntry[] = []
+          let sumExposure = 0n
+          let sumBp = 0n
+          let sumOpenRisk = 0n
+          let netAtEntry = heldNetMicros
+          let netAtExposure = heldNetMicros
+          let fitsPrefixNet = true
+          let fitsPerSymbol = true
+
+          for (const leg of probes) {
+            const targetShares = sharesBySymbol.get(leg.symbol)
+            if (targetShares === undefined || targetShares <= 0n) return { fits: false as const, entries }
+            const targetNotionalMicros =
+              ((targetShares * leg.entryPriceMicros + CENT_MICROS - 1n) / CENT_MICROS) * CENT_MICROS
+            const cappedNotionalMicros = minBigInt(leg.plannedNotionalMicros, targetNotionalMicros)
+            const scaledOrder: XenonPlannedEnterOrder = {
+              ...leg.order,
+              notionalMicros: cappedNotionalMicros,
+              notionalUsd: notionalMicrosToUsd(cappedNotionalMicros),
+            }
+            const ctx = contextBySymbol.get(leg.symbol)
+            const funded =
+              ctx === undefined ? null : yield* fundV59Order(observation, capacity, scaledOrder, ctx, featureFlagOption)
+            if (funded === null) return { fits: false as const, entries }
+            const actualShares = BigInt(funded.exitPlan.maximumQuantityAtoms) / quantityScale
+            if (actualShares !== targetShares) return { fits: false as const, entries }
+            const entryPriceMicros = fundedEntryPriceMicros(funded)
+            const legEntryNotional = actualShares * entryPriceMicros
+            const legExposure = actualShares * leg.touchPriceMicros
+            if (legExposure < f1MinOrderNotionalMicros || legExposure > effectiveMaxPerSymbolMicros) {
+              fitsPerSymbol = false
+            }
+
+            let legBp: bigint
+            let legOpenRisk: bigint
+            if ('collateralMicros' in funded.exitPlan) {
+              const sellFees = clampNonNegative(legEntryNotional - BigInt(funded.exitPlan.saleNetProceedsMicros))
+              legBp = maxBigInt(BigInt(funded.exitPlan.collateralMicros), (legExposure * 3n + 1n) / 2n) + sellFees
+              legOpenRisk = clampNonNegative(-BigInt(funded.exitPlan.estimatedStopPnlMicros))
+            } else {
+              const buyFees = clampNonNegative(BigInt(funded.exitPlan.acquisitionCostMicros) - legEntryNotional)
+              legBp = maxBigInt(BigInt(funded.exitPlan.acquisitionCostMicros), legExposure + buyFees)
+              legOpenRisk = clampNonNegative(
+                BigInt(funded.exitPlan.acquisitionCostMicros) - BigInt(funded.exitPlan.estimatedStopNetMicros),
+              )
+            }
+            if (capacity.perOrderRiskBudgetMicros !== undefined && legOpenRisk > capacity.perOrderRiskBudgetMicros) {
+              fitsPerSymbol = false
+            }
+            sumExposure += legExposure
+            sumBp += legBp
+            sumOpenRisk += legOpenRisk
+            netAtEntry += leg.side === 'SHORT' ? -legEntryNotional : legEntryNotional
+            netAtExposure += leg.side === 'SHORT' ? -legExposure : legExposure
+            if (absBigInt(netAtEntry) > effectiveMaxNetMicros || absBigInt(netAtExposure) > effectiveMaxNetMicros) {
+              fitsPrefixNet = false
+            }
+            entries.push(funded)
+          }
+
+          const fits =
+            entries.length === probes.length &&
+            fitsPerSymbol &&
+            fitsPrefixNet &&
+            heldGrossMicros + sumExposure <= effectiveMaxGrossMicros &&
+            sumBp <= capacity.buyingPowerMicros &&
+            sumOpenRisk <= capacity.remainingOpenRiskMicros
+          return { fits, entries }
+        })
+
+      const searchByCap = (
+        lowCents: bigint,
+        highCents: bigint,
+        makePlan: (capMicros: bigint) => ReadonlyMap<string, bigint> | null,
+      ) =>
+        Result.gen(function* () {
+          if (highCents < lowCents) return undefined
+          const loPlan = makePlan(lowCents * CENT_MICROS)
+          if (loPlan === null) return undefined
+          const loEval = yield* evaluateSharePlan(loPlan)
+          if (!loEval.fits) return undefined
+          let lo = lowCents
+          let hi = highCents
+          let best = loEval.entries[0]
+          while (lo < hi) {
+            const mid = (lo + hi + 1n) / 2n
+            const midPlan = makePlan(mid * CENT_MICROS)
+            if (midPlan === null) {
+              hi = mid - 1n
+              continue
+            }
+            const midEval = yield* evaluateSharePlan(midPlan)
+            if (midEval.fits) {
+              lo = mid
+              best = midEval.entries[0]
+            } else {
+              hi = mid - 1n
+            }
+          }
+          return best
+        })
+
+      if (probes.length === 1) {
+        const leg = probes[0]!
+        const initialPlan = planP2ReversalPartnerShares({
+          heldLongExposureMicros,
+          heldShortExposureMicros,
+          unfilledLeg: leg,
+          minOrderNotionalMicros: f1MinOrderNotionalMicros,
+        })
+        if (initialPlan === null) return undefined
+        const initialEval = yield* evaluateSharePlan(initialPlan)
+        if (initialEval.fits) return initialEval.entries[0]
+        const maxCap = minBigInt(leg.plannedNotionalMicros, leg.maxExecutableShares * leg.touchPriceMicros)
+        return yield* searchByCap(f1MinOrderNotionalMicros / CENT_MICROS, maxCap / CENT_MICROS - 1n, (capMicros) =>
+          planP2ReversalPartnerShares({
+            heldLongExposureMicros,
+            heldShortExposureMicros,
+            unfilledLeg: leg,
+            minOrderNotionalMicros: f1MinOrderNotionalMicros,
+            totalCapMicros: capMicros,
+          }),
+        )
+      }
+
+      const longLeg = probes.find((leg) => leg.side === 'LONG')
+      const shortLeg = probes.find((leg) => leg.side === 'SHORT')
+      if (longLeg === undefined || shortLeg === undefined) return undefined
+      const initialPlan = planP2ReversalBalancedPairShares({
+        heldLongExposureMicros,
+        heldShortExposureMicros,
+        longLeg,
+        shortLeg,
+        minOrderNotionalMicros: f1MinOrderNotionalMicros,
+      })
+      if (initialPlan === null) return undefined
+      const initialEval = yield* evaluateSharePlan(initialPlan)
+      if (initialEval.fits) return initialEval.entries[0]
+      const maxLongCap =
+        heldLongExposureMicros +
+        minBigInt(longLeg.plannedNotionalMicros, longLeg.maxExecutableShares * longLeg.touchPriceMicros)
+      const maxShortCap =
+        heldShortExposureMicros +
+        minBigInt(shortLeg.plannedNotionalMicros, shortLeg.maxExecutableShares * shortLeg.touchPriceMicros)
+      const maxSideTarget = minBigInt(maxLongCap, maxShortCap)
+      return yield* searchByCap(
+        f1MinOrderNotionalMicros / CENT_MICROS,
+        maxSideTarget / CENT_MICROS - 1n,
+        (sideTargetCapMicros) =>
+          planP2ReversalBalancedPairShares({
+            heldLongExposureMicros,
+            heldShortExposureMicros,
+            longLeg,
+            shortLeg,
+            minOrderNotionalMicros: f1MinOrderNotionalMicros,
+            sideTargetCapMicros,
+          }),
+      )
+    }
+
     function* fundV60Basket(admittedOrders: readonly XenonPlannedEnterOrder[]) {
+      if (isPairedP2Plan) {
+        return yield* fundV60PairedP2Basket(admittedOrders)
+      }
       const heldBasketOrders = admittedOrders.filter(isHeld)
       const unfilledBasketOrders = admittedOrders.filter((order) => !isHeld(order))
 
@@ -579,6 +795,7 @@ export const selectFundedXenonBasket = (
         // Always start from unscaled orders. Recheck the pair and rescale the
         // hedge against the original plan; a prior fill cannot be dropped.
         const candidates = [...held, ...choice]
+        if (isPairedP2Plan && candidates.length !== 2) continue
         const { admittedOrders } = selectBasket(candidates)
         if (admittedOrders.length !== candidates.length) continue
         funded = yield* fundV60Basket(admittedOrders)
