@@ -6,6 +6,7 @@ import { TapeContextSchema, TapeContextWithOrderFlowSchema } from './xenon-tape-
 import { PeerContextSchema, PEER_CONTEXT_CONFIG } from './xenon-peer-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
 import { XENON_COMPLETED_ORDER_FLOW_SCHEMA_VERSION } from './xenon-order-flow'
+import { TaSignalsContextSchema, XENON_TA_SIGNALS_EVIDENCE_SCHEMA_VERSION } from './xenon-ta-signals'
 import { Result, Schema } from 'effect'
 
 import { BrokerEnvironment } from '../broker/identity'
@@ -283,6 +284,8 @@ export const v60OrderFlowEquityPolicy = Object.freeze({
     tapeSemantics: 'DIRECTIONAL_DISJOINT_ORDERED_PRINT_WITH_SAMPLED_5S_FLOW_V1' as const,
     openingPairSleeveFamily: 'OPENING_MOMENTUM_PAIR' as const,
     orderFlowSchemaVersion: XENON_COMPLETED_ORDER_FLOW_SCHEMA_VERSION,
+    taSignals: Object.freeze(Object.keys(TaSignalsContextSchema.fields).sort()),
+    taSignalsEvidenceSchemaVersion: XENON_TA_SIGNALS_EVIDENCE_SCHEMA_VERSION,
     peers: Object.freeze(Object.keys(PeerContextSchema.fields).sort()),
     peerSelection: PEER_CONTEXT_CONFIG,
   }),

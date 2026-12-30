@@ -165,6 +165,9 @@ export const evaluateV59XenonJevFilter = (input: {
 
   const v60 = isV60PaperXenonProtocol(input.protocol)
   const orderFlow = input.protocol !== undefined && usesXenonCompletedOrderFlow(input.protocol)
+  if (input.protocol !== undefined && !orderFlow && input.request.state?.candidate?.taSignals !== undefined) {
+    return failClosed()
+  }
   if (v60) {
     const candidate = input.request.state?.candidate
     const expectedQuestionSet: XenonQuestionSetVersion = orderFlow ? 'v60_order_flow' : 'v60'

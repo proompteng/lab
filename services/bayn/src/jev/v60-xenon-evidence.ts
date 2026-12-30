@@ -27,6 +27,7 @@ import { isObservedWebullContext, marketContextForCandidate } from './xenon-mark
 import { computeObservedMarketBarContext, matchesObservedMarket, parseUtcNanos } from './xenon-observed-market'
 import { usesXenonCompletedOrderFlow } from './protocol-schema'
 import { verifyCompleted5sOrderFlowEvidence } from './xenon-order-flow'
+import { classifyTaSignalsContext, verifyObservedTaSignalEvidence } from './xenon-ta-signals'
 import { tapeContextForCandidate, tapeContextWithOrderFlowFromEvidence } from './xenon-tape-context'
 
 const positive = Schema.Finite.check(Schema.isGreaterThan(0))
@@ -72,6 +73,7 @@ const observedState = Schema.Struct({
     quote: Schema.Struct({ bid: positive, ask: positive, bidSize: positive, askSize: positive, ageMs: age }),
     latestTrade: Schema.NullOr(Schema.Struct({ price: positive, size: positive, ageMs: age })),
     completedOrderFlow: Schema.optionalKey(Schema.Unknown),
+    taSignalEvidence: Schema.optionalKey(Schema.Unknown),
   }),
   macro: MacroContextSchema,
   webullContext: Schema.Unknown,
@@ -304,14 +306,30 @@ export const matchesObservedXenonEvidence = (
     const totalSessionMinutes = Math.round(session.minutesSinceOpen + session.minutesUntilClose)
     if (!Number.isInteger(totalSessionMinutes) || totalSessionMinutes <= 0 || totalSessionMinutes > 390) return false
     const sessionCloseMs = sessionStartMs + totalSessionMinutes * 60_000
+    const sessionOpenAt = new Date(sessionStartMs).toISOString()
+    const sessionCloseAt = new Date(sessionCloseMs).toISOString()
     const completedOrderFlow = verifyCompleted5sOrderFlowEvidence(candidate.completedOrderFlow, {
       symbol,
       feed: session.feed,
       observedAt,
-      sessionOpenAt: new Date(sessionStartMs).toISOString(),
-      sessionCloseAt: new Date(sessionCloseMs).toISOString(),
+      sessionOpenAt,
+      sessionCloseAt,
     })
     if (completedOrderFlow === undefined) return false
+    const taSignalEvidence = verifyObservedTaSignalEvidence(candidate.taSignalEvidence, {
+      feed: session.feed,
+      symbol,
+      sessionOpenAt,
+      sessionCloseAt,
+      windowEndAt,
+      observedAt,
+    })
+    if (taSignalEvidence === undefined) return false
+    const expectedTaSignals = classifyTaSignalsContext({
+      evidence: taSignalEvidence,
+      side,
+      referencePrice: 0.5 * (quote.bid + quote.ask),
+    })
     const tape = tapeContextWithOrderFlowFromEvidence({
       side,
       observedAt,
@@ -323,9 +341,14 @@ export const matchesObservedXenonEvidence = (
       latestTrade: candidate.latestTrade,
       completedOrderFlow,
     })
-    return isDeepStrictEqual(featureInputs.marketContext, market) && isDeepStrictEqual(featureInputs.tapeContext, tape)
+    return (
+      isDeepStrictEqual(featureInputs.marketContext, market) &&
+      isDeepStrictEqual(featureInputs.tapeContext, tape) &&
+      isDeepStrictEqual(featureInputs.taSignals, expectedTaSignals)
+    )
   }
   if (candidate.completedOrderFlow !== undefined) return false
+  if (candidate.taSignalEvidence !== undefined || featureInputs.taSignals !== undefined) return false
   const tape = tapeContextForCandidate({
     symbol,
     windowEndAt,

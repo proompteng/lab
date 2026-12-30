@@ -34,6 +34,11 @@ import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-re
 import { tapeContextForCandidate, tapeContextWithOrderFlowForCandidate } from './xenon-tape-context'
 import { usesXenonCompletedOrderFlow } from './protocol-schema'
 import { buildCompleted5sOrderFlowEvidence } from './xenon-order-flow'
+import {
+  buildObservedTaSignalEvidenceFromManifest,
+  classifyTaSignalsContext,
+  type TaSignalDecoder,
+} from './xenon-ta-signals'
 import { marketContextForCandidate, observedEquityMacroContext } from './xenon-market-context'
 import {
   computeObservedMarketBarContext,
@@ -1248,6 +1253,7 @@ const indexedXenonRequest = (
   ctx: XenonCandidateFeatureContext,
   index: SignalIndex,
   precomputedOpeningHistory?: ReturnType<typeof openingHistoryFor>,
+  decodeTaSignal?: TaSignalDecoder,
 ) =>
   Result.gen(function* () {
     const { symbol } = ctx.order
@@ -1327,10 +1333,36 @@ const indexedXenonRequest = (
             buckets: observation.hftOfiBuckets?.[symbol],
           })
         : undefined
+    const manifestTaSignals = (snapshot.manifest.streaming as { readonly taSignals?: unknown }).taSignals
+    const taSignalEvidence =
+      orderFlowEnabled && regularSession !== undefined
+        ? yield* buildObservedTaSignalEvidenceFromManifest({
+            feed: snapshot.manifest.feed,
+            symbol,
+            sessionOpenAt: regularSession.openAt,
+            sessionCloseAt: regularSession.closeAt,
+            windowEndAt: snapshot.manifest.rangeEndAt,
+            observedAt: snapshot.manifest.observedAt,
+            manifestTaSignals,
+            ...(decodeTaSignal === undefined ? {} : { decodeTaSignal }),
+          })
+        : undefined
+    const taSignals =
+      orderFlowEnabled && taSignalEvidence !== undefined && latestIexBar !== undefined
+        ? classifyTaSignalsContext({
+            evidence: taSignalEvidence,
+            side: ctx.order.side,
+            referencePrice:
+              quote.bidPrice > 0 && quote.askPrice >= quote.bidPrice
+                ? 0.5 * (quote.bidPrice + quote.askPrice)
+                : latestIexBar.close,
+          })
+        : undefined
     const supplemental =
       latestIexBar === undefined
         ? {}
         : {
+            ...(taSignals === undefined ? {} : { taSignals }),
             marketContext: marketContextForCandidate({
               side: ctx.order.side,
               symbol,
@@ -1397,6 +1429,7 @@ const indexedXenonRequest = (
           ...candidateState,
           bars1m: built.bars,
           ...(completedOrderFlow === undefined ? {} : { completedOrderFlow }),
+          ...(taSignalEvidence === undefined ? {} : { taSignalEvidence }),
           ...(built.context.featureInputs.observedMarket?.technicalAvailability === 'MISSING'
             ? { technicalIndicators: null, technicalAvailability: 'UNAVAILABLE' }
             : {}),
@@ -1647,7 +1680,7 @@ const xenonV59RequestForSymbol = (
     Result.flatMap((contexts) => {
       const ctx = contexts.find((entry) => entry.order.symbol === symbol)
       if (ctx === undefined) return unavailable(`No Xenon v2d candidate leg for ${symbol}`)
-      return indexedXenonRequest(observation, ctx, index)
+      return indexedXenonRequest(observation, ctx, index, undefined, options?.decodeTaSignal)
     }),
   )
 }
@@ -1715,6 +1748,7 @@ export interface JevTradingSignalOptions {
   readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
   readonly sessionClosedRoundTripsError?: SessionReentryError
   readonly sessionFills?: readonly Fill[]
+  readonly decodeTaSignal?: TaSignalDecoder
 }
 
 export const pickJevTradingSignalOptions = (options?: JevTradingSignalOptions): JevTradingSignalOptions | undefined => {
@@ -1957,7 +1991,7 @@ const batchFromObservation = (
       }
       const finalPrepared =
         xenonJevFilter && xenonV59Context !== undefined
-          ? yield* indexedXenonRequest(observation, xenonV59Context, index, openingHistory)
+          ? yield* indexedXenonRequest(observation, xenonV59Context, index, openingHistory, options?.decodeTaSignal)
           : prepared
       if (finalPrepared === undefined) {
         candidates.push({
