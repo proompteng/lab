@@ -881,6 +881,7 @@ class LatestMarketDataTest {
 
         // Same race when the superseded poll fails with HTTP 503 (null comparison):
         // it must not clear the valid proof installed on the newer epoch.
+        now += 1_000
         mode = "suspend_fail"
         val failedInFlight = async { poll() }
         withTimeout(5_000) { failedInFlightEntered.await() }
