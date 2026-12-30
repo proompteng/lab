@@ -243,9 +243,12 @@ async fn only_data_is_recorded_and_faults_do_not_publish() {
         let (r, ()) = tokio::join!(receiver, sender);
         if good {
             r.unwrap();
-            observer.seal().unwrap();
+            observer.seal().await.unwrap();
         } else {
-            assert_eq!(observer.interrupt(r.unwrap_err()), Fault::Provider(409));
+            assert_eq!(
+                observer.interrupt(r.unwrap_err()).await,
+                Fault::Provider(409)
+            );
         }
         let files = dir
             .read_dir()
@@ -390,21 +393,768 @@ async fn preflight_verifies_exact_roster_then_closes_without_recording() {
 }
 
 #[test]
-fn occupied_preopen_stream_reserves_regular_hours_without_more_connections() {
-    let day = Session::new("2026-12-28", 16).unwrap();
-    let start = day.open - START_EARLY;
-    for first in [Fault::Provider(406), Fault::Disconnected] {
-        let mut at = start;
-        let mut minutes = vec![0];
-        for attempt in 1..MAX_ATTEMPTS {
-            let delay = retry_delay(first, attempt, day, at);
-            at += delay.as_nanos() as u64;
-            minutes.push((at - start) / (60 * SECOND));
+fn private_relay_backoff_recovers_quickly_caps_flaps_and_clamps_to_close() {
+    let day = Session::new("2026-12-30", 16).unwrap();
+    let mid = day.open + 3600 * SECOND;
+    let transient = (1..=7)
+        .map(|s| retry_delay(Fault::Disconnected, s, day, mid).as_secs())
+        .collect::<Vec<_>>();
+    assert_eq!(transient, [1, 2, 3, 5, 8, 15, 15]);
+    assert_eq!(
+        retry_delay(Fault::Connect, 1, day, mid),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        retry_delay(Fault::Idle, 2, day, mid),
+        Duration::from_secs(2)
+    );
+    let limited = (1..=5)
+        .map(|s| retry_delay(Fault::Provider(406), s, day, mid).as_secs())
+        .collect::<Vec<_>>();
+    assert_eq!(limited, [5, 10, 20, 30, 30]);
+    assert_eq!(
+        retry_delay(Fault::Disconnected, 6, day, day.close - 4 * SECOND),
+        Duration::from_secs(4)
+    );
+    assert_eq!(
+        retry_delay(Fault::Provider(406), 4, day, day.close),
+        Duration::ZERO
+    );
+    assert_eq!(
+        retry_delay(Fault::Disconnected, 1, day, day.close + SECOND),
+        Duration::ZERO
+    );
+}
+
+fn rfc3339_ns(ns: u64) -> String {
+    DateTime::from_timestamp_nanos(ns as i64).to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
+fn status_grant_frame(ts_ns: u64) -> Value {
+    let t = rfc3339_ns(ts_ns);
+    Value::Array(
+        STREAM_SYMBOLS
+            .iter()
+            .map(|&sym| {
+                if sym == "SPY" {
+                    json!({"T":"s","S":sym,"t":t,"z":"B","sc":"3","sm":"Resume","rc":"","rm":""})
+                } else {
+                    json!({"T":"s","S":sym,"t":t,"z":"C","sc":"T","sm":"Trading Resumption","rc":"","rm":""})
+                }
+            })
+            .collect(),
+    )
+}
+
+fn quote_frame(sym: &str, ts_ns: u64) -> Value {
+    let z = if sym == "SPY" { "B" } else { "C" };
+    json!([{"T":"q","S":sym,"t":rfc3339_ns(ts_ns),"z":z,"c":["R"],"bx":"V","ax":"V","bp":100.0,"ap":100.01,"bs":200,"as":100}])
+}
+
+async fn ping_processed(server: &mut Memory) {
+    server.send(Message::Ping(vec![7].into())).await.unwrap();
+    assert!(matches!(
+        timeout(
+            Duration::from_secs(5),
+            futures_util::StreamExt::next(server)
+        )
+        .await
+        .unwrap(),
+        Some(Ok(Message::Pong(_)))
+    ));
+}
+
+async fn wait_for_checkpoint(view: &View, min_frames: u64) {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if view.lock().unwrap().frames >= min_frames {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
         }
-        assert_eq!(at, day.open + 60 * SECOND);
-        if first == Fault::Provider(406) {
-            assert_eq!(minutes, [0, 1, 3, 7, 90, 92]);
+    })
+    .await
+    .unwrap();
+}
+
+fn replay_segment(path: &std::path::Path) -> (Value, String) {
+    let bytes = fs::read(path).unwrap();
+    let sha = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(&bytes))
+    };
+    let capture = aranzal::iex::Capture::new(bytes.as_slice(), &sha).unwrap();
+    let gate = Gate::load("rules", &[], capture.session(), 120).unwrap();
+    let params = aranzal::replay::Experiment {
+        capital: 100_000 * aranzal::USD,
+        delay_ns: 100 * aranzal::MS,
+        report_ns: 50 * aranzal::MS,
+        stress: false,
+    };
+    let mut out = Vec::new();
+    let report = aranzal::replay::replay(capture, &mut out, params, gate, Arm::Union).unwrap();
+    (report, sha)
+}
+
+fn dir_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut files = dir
+        .read_dir()
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect::<Vec<_>>();
+    files.sort();
+    files
+}
+
+fn cleanup(dir: &std::path::Path) {
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn recreate_disconnect_recovers_quickly_seals_interrupted_segment_and_preserves_cold_grants()
+{
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::sync::Notify;
+
+    let session = Session::new("2026-12-30", 16).unwrap();
+    // 2026-12-30 20:56:07.964Z = close (21:00:00Z) - (3*60 + 52)s - 36ms
+    let disconnect_ns = session.close - 232 * SECOND - 36 * aranzal::MS;
+    // torghut-ws Recreate starts listening before full relay ACK at 20:56:24.061Z
+    let relay_listening_ns = session.close - 222 * SECOND;
+    let relay_ack_ns = session.close - 216 * SECOND + 61 * aranzal::MS;
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(
+        session.open - 90 * 60 * SECOND,
+    ));
+    let clock_get = {
+        let c = clock.clone();
+        move || c.load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let view = Arc::new(Mutex::new(Status {
+        configured: true,
+        phase: "starting",
+        preflight: "passed",
+        ..Default::default()
+    }));
+    let dir = directory("recreate-1230");
+    let mut observer = Observer {
+        clock: clock_get,
+        view: view.clone(),
+        directory: dir.clone(),
+        recorder: None,
+    };
+
+    let delays = Arc::new(Mutex::new(Vec::<(u64, Duration)>::new()));
+    let dial_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stop = Arc::new(Notify::new());
+    let server_tasks = Arc::new(Mutex::new(Vec::<tokio::task::JoinHandle<()>>::new()));
+    let pre_reconnect_status = Arc::new(Mutex::new(None::<Value>));
+    let post_grant_status = Arc::new(Mutex::new(None::<Value>));
+    let conn1_live_status = Arc::new(Mutex::new(None::<Value>));
+    let first_disconnect_delay = Arc::new(Mutex::new(None::<Duration>));
+
+    let dial = {
+        let clock = clock.clone();
+        let view = view.clone();
+        let dial_count = dial_count.clone();
+        let server_tasks = server_tasks.clone();
+        let conn1_live_status = conn1_live_status.clone();
+        let pre_reconnect_status = pre_reconnect_status.clone();
+        let post_grant_status = post_grant_status.clone();
+        move || {
+            let n = dial_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let now = clock.load(std::sync::atomic::Ordering::SeqCst);
+            let clock = clock.clone();
+            let view = view.clone();
+            let server_tasks = server_tasks.clone();
+            let conn1_live_status = conn1_live_status.clone();
+            let pre_reconnect_status = pre_reconnect_status.clone();
+            let post_grant_status = post_grant_status.clone();
+            async move {
+                // Attempts 1..=4: premarket transient interruptions (13:00Z..13:15Z)
+                if n <= 4 {
+                    clock.store(
+                        session.open - (90 - n as u64 * 3) * 60 * SECOND,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    let (client, mut server) = pair().await;
+                    let task = tokio::spawn(async move {
+                        let _ = server
+                            .close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Again,
+                                reason: "unavailable".into(),
+                            }))
+                            .await;
+                    });
+                    server_tasks.lock().unwrap().push(task);
+                    return Ok(client);
+                }
+                // Attempt 5: sustained session from 13:16Z until 20:56:07.964Z Recreate disconnect
+                if n == 5 {
+                    let start_ns = session.open - 74 * 60 * SECOND;
+                    clock.store(start_ns, std::sync::atomic::Ordering::SeqCst);
+                    let (client, mut server) = pair().await;
+                    let task = tokio::spawn(async move {
+                        send(&mut server, ack()).await;
+                        send(&mut server, status_grant_frame(start_ns)).await;
+                        clock.store(start_ns + 1, std::sync::atomic::Ordering::SeqCst);
+                        send(&mut server, quote_frame("SPY", start_ns + 1)).await;
+                        ping_processed(&mut server).await;
+                        wait_for_checkpoint(&view, 2).await;
+                        let snap = view.lock().unwrap().snapshot(start_ns + 1);
+                        *conn1_live_status.lock().unwrap() = Some(snap);
+                        // Advance to 20:56:07.964Z and simulate torghut-ws Recreate disconnect
+                        clock.store(disconnect_ns, std::sync::atomic::Ordering::SeqCst);
+                        send(&mut server, quote_frame("SPY", disconnect_ns - 10 * SECOND)).await;
+                        ping_processed(&mut server).await;
+                        let _ = server.close(None).await;
+                    });
+                    server_tasks.lock().unwrap().push(task);
+                    return Ok(client);
+                }
+                // Between 20:56:07.964Z and 20:56:18Z: relay pod is down (Connect failure)
+                if now < relay_listening_ns {
+                    return Err(Fault::Connect);
+                }
+                // Between 20:56:18Z and 20:56:24.061Z: relay returns TRY_AGAIN_LATER
+                if now < relay_ack_ns {
+                    let (client, mut server) = pair().await;
+                    let task = tokio::spawn(async move {
+                        let _ = server
+                            .close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Again,
+                                reason: "unavailable".into(),
+                            }))
+                            .await;
+                    });
+                    server_tasks.lock().unwrap().push(task);
+                    return Ok(client);
+                }
+                // At/after 20:56:24.061Z: new relay serves full ACK and cold stream until close
+                let (client, mut server) = pair().await;
+                let task = tokio::spawn(async move {
+                    send(&mut server, ack()).await;
+                    // Quote-only frame before any status grant on conn2: grants must stay cold
+                    send(&mut server, quote_frame("SPY", now)).await;
+                    ping_processed(&mut server).await;
+                    wait_for_checkpoint(&view, 1).await;
+                    *pre_reconnect_status.lock().unwrap() =
+                        Some(view.lock().unwrap().snapshot(now));
+                    // Now send fresh explicit status grants + quote frame
+                    let grant_ns = now + SECOND;
+                    clock.store(grant_ns, std::sync::atomic::Ordering::SeqCst);
+                    send(&mut server, status_grant_frame(grant_ns)).await;
+                    clock.store(grant_ns + 1, std::sync::atomic::Ordering::SeqCst);
+                    send(&mut server, quote_frame("SPY", grant_ns + 1)).await;
+                    ping_processed(&mut server).await;
+                    wait_for_checkpoint(&view, 3).await;
+                    *post_grant_status.lock().unwrap() =
+                        Some(view.lock().unwrap().snapshot(grant_ns + 1));
+                    // Advance to regular close (21:00:00Z)
+                    clock.store(session.close, std::sync::atomic::Ordering::SeqCst);
+                    send(&mut server, quote_frame("SPY", session.close - 1)).await;
+                });
+                server_tasks.lock().unwrap().push(task);
+                Ok(client)
+            }
         }
+    };
+
+    let wait = {
+        let clock = clock.clone();
+        let view = view.clone();
+        let delays = delays.clone();
+        let stop = stop.clone();
+        let first_disconnect_delay = first_disconnect_delay.clone();
+        move |delay: Duration| {
+            let clock = clock.clone();
+            let view = view.clone();
+            let delays = delays.clone();
+            let stop = stop.clone();
+            let first_disconnect_delay = first_disconnect_delay.clone();
+            async move {
+                let now = clock.load(std::sync::atomic::Ordering::SeqCst);
+                let phase = view.lock().unwrap().phase;
+                if phase == "market_closed" {
+                    stop.notify_one();
+                    future::pending::<()>().await;
+                }
+                if now >= disconnect_ns {
+                    let mut first = first_disconnect_delay.lock().unwrap();
+                    if first.is_none() {
+                        *first = Some(delay);
+                    }
+                }
+                delays.lock().unwrap().push((now, delay));
+                clock.store(
+                    now + delay.as_nanos() as u64,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }
+        }
+    };
+
+    let run_result = timeout(Duration::from_secs(15), async {
+        tokio::select! {
+            r = observer.monitor_with(dial, wait) => Err(format!("monitor exited early: {r:?}")),
+            _ = stop.notified() => Ok(()),
+        }
+    })
+    .await
+    .unwrap();
+    run_result.unwrap();
+
+    let tasks: Vec<_> = server_tasks.lock().unwrap().drain(..).collect();
+    for task in tasks {
+        let _ = task.await;
+    }
+
+    // Backoff after sustained conn1 disconnect must reset to 1s (not 480s).
+    assert_eq!(
+        *first_disconnect_delay.lock().unwrap(),
+        Some(Duration::from_secs(1))
+    );
+    let post_disconnect_delays: Vec<u64> = delays
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(t, _)| *t >= disconnect_ns)
+        .map(|(_, d)| d.as_secs())
+        .collect();
+    assert_eq!(post_disconnect_delays, [1, 2, 3, 5, 8]);
+    assert_eq!(post_disconnect_delays.iter().sum::<u64>(), 19);
+
+    // Verify conn1 was live with explicit grants and no trading/order authority.
+    let c1 = conn1_live_status.lock().unwrap().clone().unwrap();
+    assert_eq!(c1["subscribed"], true);
+    assert_eq!(c1["capture_ready"], true);
+    assert_eq!(c1["spy_trading_confirmed"], true);
+    assert_eq!(c1["trading_confirmed"], 14);
+    assert_eq!(c1["trading_enabled"], false);
+    assert_eq!(c1["orders_enabled"], false);
+
+    // Verify conn2 started cold without carrying over conn1's status grants.
+    let pre = pre_reconnect_status.lock().unwrap().clone().unwrap();
+    assert_eq!(pre["subscribed"], true);
+    assert_eq!(pre["capture_ready"], true);
+    assert_eq!(pre["spy_trading_confirmed"], false);
+    assert_eq!(pre["trading_confirmed"], 0);
+    assert_eq!(pre["warm"], false);
+    assert_eq!(pre["trading_enabled"], false);
+    assert_eq!(pre["orders_enabled"], false);
+
+    // Verify conn2 regained grants only after fresh explicit status messages.
+    let post = post_grant_status.lock().unwrap().clone().unwrap();
+    assert_eq!(post["spy_trading_confirmed"], true);
+    assert_eq!(post["trading_confirmed"], 14);
+    assert_eq!(post["trading_enabled"], false);
+    assert_eq!(post["orders_enabled"], false);
+
+    // Final observer status: 2 separate sealed segments (1 interrupted), 0 partial.
+    let final_snap = view.lock().unwrap().snapshot(session.close);
+    assert_eq!(final_snap["phase"], "market_closed");
+    assert_eq!(final_snap["sealed_segments"], 2);
+    assert_eq!(final_snap["interrupted_segments"], 1);
+    assert_eq!(final_snap["partial_segments"], 0);
+    assert_eq!(final_snap["trading_enabled"], false);
+    assert_eq!(final_snap["orders_enabled"], false);
+
+    // Verify directory/file permissions and separate honest incomplete replays.
+    assert_eq!(
+        fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let files = dir_files(&dir);
+    assert_eq!(files.len(), 2);
+    for file in &files {
+        assert_eq!(file.extension().unwrap(), "jsonl");
+        assert_eq!(
+            fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let (report, _) = replay_segment(file);
+        assert_eq!(report["capture"]["complete"], false);
+        assert_eq!(report["complete"], false);
+        assert!(report["pnl_micros"].is_null());
+        assert!(report["spy_session_bps"].is_null());
+    }
+    cleanup(&dir);
+}
+
+#[tokio::test]
+async fn premarket_disconnect_recovers_before_open_for_complete_regular_session() {
+    use tokio::sync::Notify;
+
+    let session = Session::new("2026-12-30", 16).unwrap();
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(
+        session.open - 75 * 60 * SECOND,
+    ));
+    let clock_get = {
+        let c = clock.clone();
+        move || c.load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let view = Arc::new(Mutex::new(Status {
+        configured: true,
+        phase: "starting",
+        preflight: "passed",
+        ..Default::default()
+    }));
+    let dir = directory("premarket-recover");
+    let mut observer = Observer {
+        clock: clock_get,
+        view: view.clone(),
+        directory: dir.clone(),
+        recorder: None,
+    };
+    let dial_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stop = Arc::new(Notify::new());
+    let server_tasks = Arc::new(Mutex::new(Vec::<tokio::task::JoinHandle<()>>::new()));
+
+    let dial = {
+        let clock = clock.clone();
+        let dial_count = dial_count.clone();
+        let server_tasks = server_tasks.clone();
+        move || {
+            let n = dial_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let clock = clock.clone();
+            let server_tasks = server_tasks.clone();
+            async move {
+                let (client, mut server) = pair().await;
+                let now = clock.load(std::sync::atomic::Ordering::SeqCst);
+                let task = tokio::spawn(async move {
+                    send(&mut server, ack()).await;
+                    if n == 1 {
+                        send(&mut server, quote_frame("SPY", now)).await;
+                        ping_processed(&mut server).await;
+                        let _ = server.close(None).await;
+                    } else {
+                        // Feed frames spaced <= 60s (< 90s idle limit) from pre-open to final second of RTH
+                        let end = session.close - 500 * aranzal::MS;
+                        let mut t = now;
+                        while t < end {
+                            clock.store(t, std::sync::atomic::Ordering::SeqCst);
+                            send(&mut server, quote_frame("SPY", t)).await;
+                            ping_processed(&mut server).await;
+                            t += 60 * SECOND;
+                        }
+                        clock.store(end, std::sync::atomic::Ordering::SeqCst);
+                        send(&mut server, quote_frame("SPY", end)).await;
+                        ping_processed(&mut server).await;
+                        clock.store(session.close, std::sync::atomic::Ordering::SeqCst);
+                        send(&mut server, quote_frame("SPY", session.close - 1)).await;
+                    }
+                });
+                server_tasks.lock().unwrap().push(task);
+                Ok(client)
+            }
+        }
+    };
+
+    let wait = {
+        let clock = clock.clone();
+        let view = view.clone();
+        let stop = stop.clone();
+        move |delay: Duration| {
+            let clock = clock.clone();
+            let view = view.clone();
+            let stop = stop.clone();
+            async move {
+                if view.lock().unwrap().phase == "market_closed" {
+                    stop.notify_one();
+                    future::pending::<()>().await;
+                }
+                let now = clock.load(std::sync::atomic::Ordering::SeqCst);
+                clock.store(
+                    now + delay.as_nanos() as u64,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }
+        }
+    };
+
+    timeout(Duration::from_secs(15), async {
+        tokio::select! {
+            r = observer.monitor_with(dial, wait) => panic!("monitor exited early: {r:?}"),
+            _ = stop.notified() => {}
+        }
+    })
+    .await
+    .unwrap();
+    let tasks: Vec<_> = server_tasks.lock().unwrap().drain(..).collect();
+    for task in tasks {
+        let _ = task.await;
+    }
+
+    let files = dir_files(&dir);
+    assert_eq!(files.len(), 2);
+    let (seg1, _) = replay_segment(&files[0]);
+    let (seg2, _) = replay_segment(&files[1]);
+    assert_eq!(seg1["capture"]["complete"], false);
+    assert_eq!(seg2["capture"]["complete"], true);
+    assert_eq!(
+        view.lock().unwrap().snapshot(session.close)["sealed_segments"],
+        2
+    );
+    assert_eq!(
+        view.lock().unwrap().snapshot(session.close)["interrupted_segments"],
+        1
+    );
+    assert_eq!(
+        view.lock().unwrap().snapshot(session.close)["partial_segments"],
+        0
+    );
+    cleanup(&dir);
+}
+
+#[tokio::test]
+async fn idle_timeout_seals_prior_prefix_without_gap_and_flaps_stay_bounded() {
+    use tokio::sync::Notify;
+
+    let session = Session::new("2026-12-30", 16).unwrap();
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(
+        session.open + 60 * SECOND,
+    ));
+    let clock_get = {
+        let c = clock.clone();
+        move || c.load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let view = Arc::new(Mutex::new(Status {
+        configured: true,
+        phase: "starting",
+        preflight: "passed",
+        ..Default::default()
+    }));
+    let dir = directory("idle-and-flaps");
+    let mut observer = Observer {
+        clock: clock_get,
+        view: view.clone(),
+        directory: dir.clone(),
+        recorder: None,
+    };
+    let dial_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let delays = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let stop = Arc::new(Notify::new());
+    let server_tasks = Arc::new(Mutex::new(Vec::<tokio::task::JoinHandle<()>>::new()));
+
+    let dial = {
+        let clock = clock.clone();
+        let dial_count = dial_count.clone();
+        let server_tasks = server_tasks.clone();
+        move || {
+            let n = dial_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let clock = clock.clone();
+            let server_tasks = server_tasks.clone();
+            async move {
+                let (client, mut server) = pair().await;
+                let now = clock.load(std::sync::atomic::Ordering::SeqCst);
+                let task = tokio::spawn(async move {
+                    send(&mut server, ack()).await;
+                    send(&mut server, quote_frame("SPY", now)).await;
+                    ping_processed(&mut server).await;
+                    if n == 1 {
+                        // Advance clock by 90s before sending next frame to trigger Fault::Idle
+                        let gap_ns = now + aranzal::session::MAX_IDLE_NS;
+                        clock.store(gap_ns, std::sync::atomic::Ordering::SeqCst);
+                        send(&mut server, quote_frame("SPY", gap_ns)).await;
+                    } else {
+                        let _ = server.close(None).await;
+                    }
+                });
+                server_tasks.lock().unwrap().push(task);
+                Ok(client)
+            }
+        }
+    };
+
+    let wait = {
+        let clock = clock.clone();
+        let delays = delays.clone();
+        let stop = stop.clone();
+        move |delay: Duration| {
+            let clock = clock.clone();
+            let delays = delays.clone();
+            let stop = stop.clone();
+            async move {
+                let done = {
+                    let mut list = delays.lock().unwrap();
+                    list.push(delay.as_secs());
+                    list.len() == 8
+                };
+                if done {
+                    stop.notify_one();
+                    future::pending::<()>().await;
+                }
+                let now = clock.load(std::sync::atomic::Ordering::SeqCst);
+                clock.store(
+                    now + delay.as_nanos() as u64,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }
+        }
+    };
+
+    timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            r = observer.monitor_with(dial, wait) => panic!("monitor exited early: {r:?}"),
+            _ = stop.notified() => {}
+        }
+    })
+    .await
+    .unwrap();
+    let tasks: Vec<_> = server_tasks.lock().unwrap().drain(..).collect();
+    for task in tasks {
+        let _ = task.await;
+    }
+
+    // Repeated short disconnects escalate smoothly and cap at 15s without exhaustion.
+    assert_eq!(*delays.lock().unwrap(), [1, 2, 3, 5, 8, 15, 15, 15]);
+    assert_eq!(dial_count.load(std::sync::atomic::Ordering::SeqCst), 8);
+
+    // Every segment sealed only the pre-gap frame (1 frame each, never bridging the 90s gap).
+    let files = dir_files(&dir);
+    assert_eq!(files.len(), 8);
+    let (seg1, _) = replay_segment(&files[0]);
+    assert_eq!(seg1["capture"]["frames"], 1);
+    assert_eq!(seg1["capture"]["complete"], false);
+    assert_eq!(view.lock().unwrap().sealed, 8);
+    assert_eq!(view.lock().unwrap().interrupted, 8);
+    assert_eq!(view.lock().unwrap().partial, 0);
+    cleanup(&dir);
+}
+
+#[tokio::test]
+async fn non_clean_fault_and_primary_only_disconnect_preserve_boundaries() {
+    // 1. Provider 409 error leaves .iex.partial, never seals, blocks monitor.
+    {
+        let session = Session::new("2026-12-30", 16).unwrap();
+        let start = session.open + 60 * SECOND;
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(start));
+        let view = Arc::new(Mutex::new(Status {
+            configured: true,
+            phase: "starting",
+            preflight: "passed",
+            ..Default::default()
+        }));
+        let dir = directory("fault-409");
+        let mut observer = Observer {
+            clock: {
+                let c = clock.clone();
+                move || c.load(std::sync::atomic::Ordering::SeqCst)
+            },
+            view: view.clone(),
+            directory: dir.clone(),
+            recorder: None,
+        };
+        let (client, mut server) = pair().await;
+        let task = tokio::spawn(async move {
+            send(&mut server, ack()).await;
+            send(&mut server, quote_frame("SPY", start)).await;
+            ping_processed(&mut server).await;
+            send(
+                &mut server,
+                json!([{"T":"error","code":409,"msg":"entitlement"}]),
+            )
+            .await;
+        });
+        let mut client_opt = Some(client);
+        let result = observer
+            .monitor_with(
+                || {
+                    let ws = client_opt.take().unwrap();
+                    async move { Ok(ws) }
+                },
+                |_| future::pending(),
+            )
+            .await;
+        task.await.unwrap();
+        assert_eq!(result, Err(Fault::Provider(409)));
+        let snap = view.lock().unwrap().snapshot(start);
+        assert_eq!(snap["sealed_segments"], 0);
+        assert_eq!(snap["interrupted_segments"], 0);
+        assert_eq!(snap["partial_segments"], 1);
+        let files = dir_files(&dir);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].extension().unwrap(), "partial");
+        cleanup(&dir);
+    }
+
+    // 2. Clean disconnect during primary_only seals .iex-primary.jsonl (never replayable).
+    {
+        use sha2::{Digest, Sha256};
+        use tokio::sync::Notify;
+
+        let session = Session::new("2026-12-30", 16).unwrap();
+        let start = session.open + 60 * SECOND;
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(start));
+        let view = Arc::new(Mutex::new(Status {
+            configured: true,
+            phase: "starting",
+            preflight: "primary_only",
+            ..Default::default()
+        }));
+        let dir = directory("primary-disconnect");
+        let mut observer = Observer {
+            clock: {
+                let c = clock.clone();
+                move || c.load(std::sync::atomic::Ordering::SeqCst)
+            },
+            view: view.clone(),
+            directory: dir.clone(),
+            recorder: None,
+        };
+        let (client, mut server) = pair().await;
+        let task = tokio::spawn(async move {
+            send(&mut server, limited_ack()).await;
+            send(&mut server, quote_frame("NVDA", start)).await;
+            ping_processed(&mut server).await;
+            let _ = server.close(None).await;
+        });
+        let mut client_opt = Some(client);
+        let stop = Arc::new(Notify::new());
+        timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                r = observer.monitor_with(
+                    || {
+                        let ws = client_opt.take().unwrap();
+                        async move { Ok(ws) }
+                    },
+                    |_| {
+                        let s = stop.clone();
+                        async move {
+                            s.notify_one();
+                            future::pending::<()>().await;
+                        }
+                    },
+                ) => panic!("monitor exited early: {r:?}"),
+                _ = stop.notified() => {}
+            }
+        })
+        .await
+        .unwrap();
+        task.await.unwrap();
+        let snap = view.lock().unwrap().snapshot(start);
+        assert_eq!(snap["sealed_segments"], 1);
+        assert_eq!(snap["interrupted_segments"], 1);
+        assert_eq!(snap["partial_segments"], 0);
+        assert_eq!(snap["subscribed"], false);
+        assert_eq!(snap["capture_ready"], false);
+        let files = dir_files(&dir);
+        assert_eq!(files.len(), 1);
+        assert!(
+            files[0]
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .ends_with(".iex-primary.jsonl")
+        );
+        let data = fs::read(&files[0]).unwrap();
+        let header: Value =
+            serde_json::from_slice(data.split(|&b| b == b'\n').next().unwrap()).unwrap();
+        assert_eq!(header["format"], "aranzal-iex-primary-1");
+        assert_eq!(header["replayable"], false);
+        let hash = format!("{:x}", Sha256::digest(&data));
+        assert!(aranzal::iex::Capture::new(data.as_slice(), &hash).is_err());
+        cleanup(&dir);
     }
 }
 
