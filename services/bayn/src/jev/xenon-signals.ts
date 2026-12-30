@@ -126,6 +126,8 @@ export interface XenonSignalOptions {
   readonly sessionFills?: readonly Fill[]
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
   readonly eligibleCandidate?: (symbol: string, side?: XenonOrderSide) => boolean
+  readonly structuralEligibleCandidate?: (symbol: string, side?: XenonOrderSide) => boolean
+  readonly assumeOpeningQuotesLiquid?: boolean
 }
 
 export interface XenonCandidateFeatureContext {
@@ -718,14 +720,27 @@ export const evaluateXenonPlanWithFullBasket = (
     }
     const excludedSymbols = new Set((manifest.candidateExclusions ?? []).map((entry) => entry.symbol))
     observedQuotes = symbols.map(({ symbol }) =>
-      extractObservedQuote(
-        symbol,
-        latestQuotes?.[symbol],
-        cutoffNanos,
-        openNanos,
-        effectiveMaxQuoteAgeMs,
-        excludedSymbols.has(symbol),
-      ),
+      options?.assumeOpeningQuotesLiquid === true && observedOpeningActive
+        ? (() => {
+            const close = bySymbol.get(symbol)?.get(originatingMinute)?.close
+            if (close === undefined || !Number.isFinite(close) || close <= 0) return null
+            return {
+              bidPrice: close,
+              askPrice: close,
+              midPrice: close,
+              spreadBps: 0,
+              bidNotionalUsd: 1_000_000,
+              askNotionalUsd: 1_000_000,
+            }
+          })()
+        : extractObservedQuote(
+            symbol,
+            latestQuotes?.[symbol],
+            cutoffNanos,
+            openNanos,
+            effectiveMaxQuoteAgeMs,
+            excludedSymbols.has(symbol),
+          ),
     )
   }
   const executionEligibility = {

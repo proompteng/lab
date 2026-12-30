@@ -68,6 +68,7 @@ import { evaluateJevObservationFromSnapshot } from './runtime'
 import { reproduceJevTradingSignalBatch, type PreparedJevBatch } from './trading-signals'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
+import type { SessionClosedRoundTrip } from './session-reentry-policy'
 import type { SessionStoppedSide } from './session-stop-cooldown'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { xenonTestSession, type RawFixtureQuote } from './xenon-observed.test-support'
@@ -338,7 +339,6 @@ const makeDurableHarness = () => {
           committedPlan = plan
           committedObservation = source.payload
           observations.set(plan.observationHash, source.payload)
-          latestRangeEndAt = plan.observedAt
           const obsRangeEndAt = source.verified.snapshot.manifest.rangeEndAt
           latestRangeEndAt =
             latestRangeEndAt === null || obsRangeEndAt > latestRangeEndAt ? obsRangeEndAt : latestRangeEndAt
@@ -451,6 +451,7 @@ const makeDurableHarness = () => {
         symbols: readonly string[],
       ) => ReturnType<typeof makeOpeningScenario>['equityShortEligibility']
       readonly admissionDeadlineAt?: number
+      readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
       readonly xenonFilledSymbols?: readonly string[]
       readonly xenonWindowFills?: readonly {
         readonly cycleId: string
@@ -492,6 +493,9 @@ const makeDurableHarness = () => {
                 sessionDate: scenario.snapshot.manifest.sessionDate,
               },
               featureFlags: flags,
+              ...(options.sessionClosedRoundTrips === undefined
+                ? {}
+                : { sessionClosedRoundTrips: options.sessionClosedRoundTrips }),
               ...(options.admissionDeadlineAt === undefined
                 ? {}
                 : { admissionDeadlineAt: options.admissionDeadlineAt }),
@@ -1174,7 +1178,7 @@ describe('opening precommit snapshot selection', () => {
     expect(hUnattributed.beginCalls).toBe(1)
     expect(hUnattributed.providerCalls).toBe(0)
 
-    // Hedge eligible, ALL directional legs permanently missing opening history -> no paid Jev call, defer to next window
+    // Hedge eligible, ALL directional legs permanently missing opening history -> no standalone hedge submitted or billed
     const hOrphanPerm = makeDurableHarness()
     const orphanPerm = makeOpeningScenario({
       minute: 1,
@@ -1182,16 +1186,74 @@ describe('opening precommit snapshot selection', () => {
       missingOpeningHistorySymbols: [...ALL_SEMI_SYMBOLS, 'QQQ', 'IWM'],
     })
     const rOrphan = await hOrphanPerm.run(orphanPerm)
-    expect(rOrphan._tag).toBe('Failure')
-    if (rOrphan._tag === 'Failure') {
+    expect(hOrphanPerm.providerCalls).toBe(0)
+    if (rOrphan._tag === 'Success') {
+      // With #17864 pair invariants in signals.ts, orphan hedge is suppressed at the planner and commits 0-candidate no-trade.
+      expect(hOrphanPerm.beginCalls).toBe(1)
+      expect(
+        hOrphanPerm.committedPlan!.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested),
+      ).toEqual([])
+      const followUp = await hOrphanPerm.run(
+        makeOpeningScenario({
+          minute: 1,
+          offsetMs: 20_000,
+          missingOpeningHistorySymbols: [...ALL_SEMI_SYMBOLS, 'QQQ', 'IWM'],
+        }),
+      )
+      expect(followUp._tag).toBe('Failure')
+      if (followUp._tag === 'Failure') {
+        expect(followUp.failure).toMatchObject({
+          _tag: 'JevAwaitingFreshWindow',
+          availableAt: xenonTestSession.at(3, 1_000),
+        })
+      }
+      expect(hOrphanPerm.beginCalls).toBe(1)
+      expect(hOrphanPerm.providerCalls).toBe(0)
+    } else {
+      // Pre-#17864 planner still emits the orphan hedge; precommit defers to the next window without billing or committing it.
       expect(rOrphan.failure).toMatchObject({
         _tag: 'JevAwaitingEvidence',
         readiness: DecisionReadinessReason.NoEligibleCandidate,
         availableAt: xenonTestSession.at(3, 1_000),
       })
+      expect(hOrphanPerm.beginCalls).toBe(0)
     }
-    expect(hOrphanPerm.beginCalls).toBe(0)
-    expect(hOrphanPerm.providerCalls).toBe(0)
+
+    // All megacaps blocked by shared session reentry gate -> commits timely no-trade immediately even with wide quotes
+    const hReentryBlocked = makeDurableHarness()
+    const reentryBlocked = makeOpeningScenario({
+      minute: 1,
+      offsetMs: 1_000,
+      quoteFor: (sym, close, q) =>
+        portfolioRiskClusterForSymbol(sym) === 'MEGACAP_TECH' ? wideQuote(close, q, 2.5) : q,
+    })
+    const blockedTrips: readonly SessionClosedRoundTrip[] = MEGACAP_SYMBOLS.map((symbol) => ({
+      symbol,
+      side: 'SHORT',
+      netPnlMicros: '-1000000',
+      closedAt: xenonTestSession.at(1, 0),
+    }))
+    const rReentryBlocked = await hReentryBlocked.run(reentryBlocked, { sessionClosedRoundTrips: blockedTrips })
+    expect(rReentryBlocked._tag).toBe('Success')
+    expect(hReentryBlocked.beginCalls).toBe(1)
+    expect(hReentryBlocked.providerCalls).toBe(0)
+
+    // F3_W1A permanently blocked SHORT side -> commits timely no-trade immediately
+    const hF3ShortBlocked = makeDurableHarness()
+    const f3ShortBlocked = makeOpeningScenario({
+      minute: 1,
+      offsetMs: 1_000,
+      retFor: makeF3RetFor,
+      quoteFor: (_sym, _close, q) => ({ ...q, bidSize: 50, askSize: 500 }),
+      sessionStoppedSides: [...MEGACAP_SYMBOLS, ...ALL_SEMI_SYMBOLS].toSorted().map((symbol) => ({
+        symbol,
+        side: 'SHORT' as const,
+        stoppedAt: xenonTestSession.at(1, 0),
+      })),
+    })
+    expect((await hF3ShortBlocked.run(f3ShortBlocked))._tag).toBe('Success')
+    expect(hF3ShortBlocked.beginCalls).toBe(1)
+    expect(hF3ShortBlocked.providerCalls).toBe(0)
 
     // Lease tail -> existing DecisionPending handoff
     const hLeaseTail = makeDurableHarness()
@@ -1535,5 +1597,54 @@ describe('opening precommit snapshot selection', () => {
     )
     expect(abstentionReconciliations).toBe(2)
     expect(abstentionIsCurrentCalls).toBe(0)
+  })
+
+  test('F3_W1A grace minute partial fill waits for eligible SHORT quote and commits completing leg', async () => {
+    const harness = makeDurableHarness()
+    const windowFills = [
+      {
+        cycleId: 'other-cycle-id',
+        symbol: 'AAPL',
+        authorityGenerationHash: 'b'.repeat(64),
+        protectionIntentIds: ['1'.padStart(64, '0')],
+      },
+    ]
+    const thinBids = makeOpeningScenario({
+      minute: 2,
+      offsetMs: 1_000,
+      retFor: makeF3RetFor,
+      heldPositions: [{ symbol: 'AAPL', side: 'LONG' }],
+      xenonFilledSymbols: ['AAPL'],
+      quoteFor: (_sym, _close, q) => ({ ...q, bidSize: 50, askSize: 500 }),
+    })
+    const rWait = await harness.run(thinBids, { xenonFilledSymbols: ['AAPL'], xenonWindowFills: windowFills })
+    expect(rWait._tag).toBe('Failure')
+    if (rWait._tag === 'Failure') {
+      expect(rWait.failure).toMatchObject({
+        _tag: 'JevAwaitingEvidence',
+        readiness: DecisionReadinessReason.NoEligibleCandidate,
+      })
+      if (rWait.failure._tag === 'JevAwaitingEvidence') {
+        expect(rWait.failure.availableAt).toBeUndefined()
+      }
+    }
+    expect(harness.beginCalls).toBe(0)
+    expect(harness.providerCalls).toBe(0)
+
+    const deepened = makeOpeningScenario({
+      minute: 2,
+      offsetMs: 15_000,
+      retFor: makeF3RetFor,
+      heldPositions: [{ symbol: 'AAPL', side: 'LONG' }],
+      xenonFilledSymbols: ['AAPL'],
+    })
+    const rOk = await harness.run(deepened, { xenonFilledSymbols: ['AAPL'], xenonWindowFills: windowFills })
+    expect(rOk._tag).toBe('Success')
+    expect(harness.beginCalls).toBe(1)
+    const requested = harness
+      .committedPlan!.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)
+      .map((c) => c.symbol)
+    expect(requested.length).toBeGreaterThanOrEqual(1)
+    expect(requested).not.toContain('AAPL')
   })
 })

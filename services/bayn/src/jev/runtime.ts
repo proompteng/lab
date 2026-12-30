@@ -52,6 +52,7 @@ import {
   prior1mBarVolumeWholeShares,
   resolveXenonV59LiveSignalOptions,
   usesObservedP2,
+  xenonLiveSignalOptionsForPreparedBatch,
   type JevTradingSignalOptions,
 } from './trading-signals'
 import {
@@ -518,6 +519,7 @@ export const loadNativeEntryObservation = <E, R>(
           const precommitWait = classifyXenonOpeningPreflightWait({
             observation: preflightObservation,
             planned: planned.success,
+            resolvedOptions: v60PreflightOptions,
             signalOptions,
           })
           if (precommitWait._tag === 'Wait') {
@@ -864,6 +866,7 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
       const openingBatchWait = classifyXenonOpeningBatchWait({
         observation: source.verified,
         plan: batch.plan,
+        resolvedOptions: xenonLiveSignalOptionsForPreparedBatch(batch),
         signalOptions,
       })
       if (openingBatchWait._tag === 'Wait') {

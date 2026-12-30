@@ -1,32 +1,20 @@
 import { Result } from 'effect'
 
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
-import { equityClockSession } from '../equity-hours'
-import { equityShortIsEligible, type EquityShortEligibility } from '../execution/equity-short'
-import { defaultBaynFeatureFlags } from '../feature-flags/catalog'
 import { intradayAgeNanos, intradayInstantNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
-import { isContinuousMarket, regularEquitySessionCloseAt, regularEquitySessions } from '../market-hours'
-import { defaultXenonFrozenRankingInputs, defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
-import type { XenonOrderSide } from '../strategy/xenon-intraday-core/signals'
+import { isContinuousMarket } from '../market-hours'
+import type { XenonOrderSide, XenonPlannedEnterOrder } from '../strategy/xenon-intraday-core/signals'
 import { utcInstantFromEpochMillis } from '../time'
 import { JevCandidatePlanStatus, type JevBatchPlan } from './batch'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from './observation-query'
 import { JevPurpose, type JevPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { JevProtocol } from './protocol'
-import { hasPostStopCooldownProtocol } from './protocol-features'
-import {
-  defaultSessionReentryPolicy,
-  evaluateResolvedSessionReentryGate,
-  isXenonSessionReentryGateProtocol,
-  resolveCausalSessionClosedRoundTrips,
-} from './session-reentry-policy'
-import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
-import { hasOpeningHistoryForSymbol, type JevTradingSignalOptions } from './trading-signals'
+import type { JevTradingSignalOptions } from './trading-signals'
 import type { XenonHistory } from './xenon-history'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
-import { evaluateXenonPlanWithFullBasket, xenonDecisionWindow } from './xenon-signals'
+import { evaluateXenonPlanWithFullBasket, xenonDecisionWindow, type XenonSignalOptions } from './xenon-signals'
 
 export type XenonOpeningPrecommitDecision =
   | { readonly _tag: 'Proceed' }
@@ -48,10 +36,9 @@ interface OpeningPrecommitObservation {
   readonly portfolio: JevPortfolio
   readonly xenonHistory?: XenonHistory | undefined
   readonly xenonFilledSymbols?: readonly string[] | undefined
-  readonly equityShortEligibility?: Readonly<Record<string, EquityShortEligibility>> | undefined
 }
 
-interface LiveOpeningLeg {
+interface OpeningLeg {
   readonly symbol: string
   readonly tag: string
   readonly side: XenonOrderSide
@@ -60,8 +47,8 @@ interface LiveOpeningLeg {
 const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
   typeof value === 'object' && value !== null
 
-const liveOpeningLegsFromPlan = (plan: JevBatchPlan): LiveOpeningLeg[] => {
-  const legs: LiveOpeningLeg[] = []
+const liveOpeningLegsFromPlan = (plan: JevBatchPlan): OpeningLeg[] => {
+  const legs: OpeningLeg[] = []
   for (const candidate of plan.candidates) {
     if (candidate.status !== JevCandidatePlanStatus.Requested) continue
     const xenonCandidate = candidate.request.request.numericalState['xenonCandidate']
@@ -71,32 +58,6 @@ const liveOpeningLegsFromPlan = (plan: JevBatchPlan): LiveOpeningLeg[] => {
     legs.push({ symbol: candidate.symbol, tag, side })
   }
   return legs
-}
-
-const indexOpeningBars = (
-  snapshot: StrategyMarketSnapshot,
-  openMs: number,
-  observedAtNanos: bigint,
-  signalMinute: number,
-): ReadonlyMap<string, ReadonlySet<number>> => {
-  const validMinutesBySymbol = new Map<string, Set<number>>()
-  for (const bar of snapshot.bars) {
-    if (!bar.final) continue
-    if (bar.marketSession !== undefined && bar.marketSession !== 'regular') continue
-    if (bar.ingestedAt !== undefined && intradayInstantNanos(bar.ingestedAt) > observedAtNanos) continue
-    if (!Number.isFinite(bar.open) || bar.open <= 0 || !Number.isFinite(bar.close) || bar.close <= 0) {
-      continue
-    }
-    const minuteIndex = (Date.parse(bar.eventAt) - openMs) / 60_000
-    if (minuteIndex !== 0 && minuteIndex !== 1 && minuteIndex !== signalMinute) continue
-    let set = validMinutesBySymbol.get(bar.symbol)
-    if (set === undefined) {
-      set = new Set<number>()
-      validMinutesBySymbol.set(bar.symbol, set)
-    }
-    set.add(minuteIndex)
-  }
-  return validMinutesBySymbol
 }
 
 const classifyMissingSymbolsReadiness = (
@@ -127,15 +88,40 @@ const classifyMissingSymbolsReadiness = (
   return DecisionReadinessReason.NoEligibleCandidate
 }
 
+const evaluateF1Pairing = (legs: readonly OpeningLeg[], hedgeHeld: boolean, dirHeld: boolean) => {
+  const hasHedge = legs.some((leg) => leg.tag === 'F1_MEGA_HEDGE')
+  const hasDir = legs.some((leg) => leg.tag.startsWith('F1_') && leg.tag !== 'F1_MEGA_HEDGE')
+  return {
+    pairable: (hasHedge || hasDir) && (hedgeHeld || hasHedge) && (dirHeld || hasDir),
+    needHedge: !hedgeHeld && !hasHedge,
+    needDir: !dirHeld && !hasDir,
+  }
+}
+
+const evaluateF3Pairing = (legs: readonly OpeningLeg[], filledLongs: number, filledShorts: number) => {
+  const longs = legs.filter((leg) => leg.tag.startsWith('F3_W1A_') && leg.side === 'LONG').length
+  const shorts = legs.filter((leg) => leg.tag.startsWith('F3_W1A_') && leg.side === 'SHORT').length
+  const needLong = filledLongs <= filledShorts && longs === 0
+  const needShort = filledShorts <= filledLongs && shorts === 0
+  return {
+    pairable: longs + shorts > 0 && !needLong && !needShort,
+    needLong,
+    needShort,
+  }
+}
+
 const classifyOpeningWait = (input: {
   readonly observation: OpeningPrecommitObservation
-  readonly liveLegs: readonly LiveOpeningLeg[]
+  readonly liveLegs: readonly OpeningLeg[]
+  readonly resolvedOptions?: XenonSignalOptions | undefined
   readonly signalOptions?: JevTradingSignalOptions | undefined
 }): XenonOpeningPrecommitDecision => {
-  const { observation, signalOptions } = input
-  const { protocol, snapshot, portfolio, xenonHistory, xenonFilledSymbols = [], equityShortEligibility } = observation
+  const { observation, resolvedOptions, signalOptions } = input
+  const { protocol, snapshot, portfolio, xenonFilledSymbols = [] } = observation
   const { manifest } = snapshot
+  const structuralEligible = resolvedOptions?.structuralEligibleCandidate
   if (
+    structuralEligible === undefined ||
     !isV60PaperXenonProtocol(protocol) ||
     portfolio.purpose !== JevPurpose.Entry ||
     isContinuousMarket(manifest.calendar)
@@ -144,7 +130,7 @@ const classifyOpeningWait = (input: {
   }
   const window = xenonDecisionWindow(manifest, protocol, 2)
   if (Result.isFailure(window) || window.success.originatingMinute !== 1) return proceed
-  const { open, minute: signalMinute, originatingMinute } = window.success
+  const { minute: signalMinute, originatingMinute } = window.success
   const heldPositions = portfolio.brokerState.positions.filter((position) => BigInt(position.quantityAtoms) !== 0n)
   const heldSymbols =
     portfolio.concurrentDisjointPositions === true
@@ -156,254 +142,68 @@ const classifyOpeningWait = (input: {
   if (heldPositions.length !== filledSet.size || heldPositions.some((p) => !filledSet.has(p.symbol))) {
     return proceed
   }
-  const lastTick = signalMinute === originatingMinute + 2
-  if (filledSet.size === 0 && lastTick) return proceed
+  if (filledSet.size === 0 && signalMinute === originatingMinute + 2) return proceed
 
-  // Evaluate immutable bar-level opening regime with a flat portfolio so live quote filtering
-  // or observed-ranking partial fills (e.g. META/AMD) never mask whether F1/F3_W1A fired on bars 0 & 1.
-  const barLevelFlags = {
-    ...(signalOptions?.featureFlags ?? defaultBaynFeatureFlags),
-    xenonObservedRanking: false,
+  const pinnedMega = xenonFilledSymbols.find((symbol) => portfolioRiskClusterForSymbol(symbol) === 'MEGACAP_TECH')
+  const hedgeHeld = pinnedMega !== undefined
+  const dirHeld = xenonFilledSymbols.some((symbol) => portfolioRiskClusterForSymbol(symbol) !== 'MEGACAP_TECH')
+  let filledLongs = 0
+  let filledShorts = 0
+  for (const pos of heldPositions) {
+    if (BigInt(pos.quantityAtoms) > 0n) filledLongs += 1
+    else filledShorts += 1
   }
-  const barLevelPlan = evaluateXenonPlanWithFullBasket(
+
+  const liveLegs = input.liveLegs.filter((leg) => !filledSet.has(leg.symbol) && heldSymbols?.has(leg.symbol) !== true)
+  if (liveLegs.length > 0) {
+    const hasF1 = liveLegs.some((leg) => leg.tag.startsWith('F1_'))
+    const hasF3 = liveLegs.some((leg) => leg.tag.startsWith('F3_W1A_'))
+    if (!hasF1 && !hasF3) return proceed
+    if (hasF1 && evaluateF1Pairing(liveLegs, hedgeHeld, dirHeld).pairable) return proceed
+    if (hasF3 && evaluateF3Pairing(liveLegs, filledLongs, filledShorts).pairable) return proceed
+  }
+
+  // Probe structural feasibility through the real planner with quote-neutral opening liquidity,
+  // reusing already-resolved reentry, cooldown, history, and short-eligibility policy.
+  const structuralPlan = evaluateXenonPlanWithFullBasket(
     {
       protocol,
       snapshot,
-      portfolio: {
-        ...portfolio,
-        brokerState: {
-          ...portfolio.brokerState,
-          positions: [],
-        },
-      },
-      ...(xenonHistory === undefined ? {} : { xenonHistory }),
-      xenonFilledSymbols: [],
+      portfolio,
+      ...(observation.xenonHistory === undefined ? {} : { xenonHistory: observation.xenonHistory }),
+      xenonFilledSymbols,
     },
     {
-      graceMinutes: 2,
-      featureFlags: barLevelFlags,
-      ...(signalOptions?.sessionClosedRoundTrips === undefined
-        ? {}
-        : { sessionClosedRoundTrips: signalOptions.sessionClosedRoundTrips }),
-      ...(signalOptions?.sessionClosedRoundTripsError === undefined
-        ? {}
-        : { sessionClosedRoundTripsError: signalOptions.sessionClosedRoundTripsError }),
-      ...(signalOptions?.sessionFills === undefined ? {} : { sessionFills: signalOptions.sessionFills }),
+      ...resolvedOptions,
+      ...(signalOptions?.featureFlags === undefined ? {} : { featureFlags: signalOptions.featureFlags }),
+      assumeOpeningQuotesLiquid: true,
+      eligibleCandidate: structuralEligible,
+      eligibleF1Hedge: (order) =>
+        pinnedMega !== undefined ? order.symbol === pinnedMega : structuralEligible(order.symbol, order.side),
     },
   )
-  if (Result.isFailure(barLevelPlan)) return proceed
-  const fullEnters = barLevelPlan.success.fullOriginatingOrders.filter((order) => order.action === 'ENTER')
-  if (fullEnters.length === 0) return proceed
+  if (Result.isFailure(structuralPlan)) return proceed
 
-  const isF1 = fullEnters.some((order) => order.tag.startsWith('F1_'))
-  const isF3W1a = !isF1 && fullEnters.some((order) => order.tag.startsWith('F3_W1A_'))
+  const structuralEnters = structuralPlan.success.orders.filter(
+    (order): order is XenonPlannedEnterOrder => order.action === 'ENTER',
+  )
+  const structuralFullEnters = structuralPlan.success.fullOriginatingOrders.filter(
+    (order): order is XenonPlannedEnterOrder => order.action === 'ENTER',
+  )
+  const isF1 =
+    structuralFullEnters.some((order) => order.tag.startsWith('F1_')) ||
+    liveLegs.some((leg) => leg.tag.startsWith('F1_'))
+  const isF3W1a =
+    !isF1 &&
+    (structuralFullEnters.some((order) => order.tag.startsWith('F3_W1A_')) ||
+      liveLegs.some((leg) => leg.tag.startsWith('F3_W1A_')))
   if (!isF1 && !isF3W1a) return proceed
 
-  const liveLegs = input.liveLegs.filter((leg) => !filledSet.has(leg.symbol) && heldSymbols?.has(leg.symbol) !== true)
-  const observedRanking = signalOptions?.featureFlags?.xenonObservedRanking === true
+  const structuralPairable = isF1
+    ? evaluateF1Pairing(structuralEnters, hedgeHeld, dirHeld).pairable
+    : evaluateF3Pairing(structuralEnters, filledLongs, filledShorts).pairable
 
-  let hedgeSide: XenonOrderSide | undefined
-  let dirSide: XenonOrderSide | undefined
-  let needHedge = false
-  let needDir = false
-  let needLong = false
-  let needShort = false
-
-  if (isF1) {
-    const barHedge = fullEnters.find((order) => order.tag === 'F1_MEGA_HEDGE')
-    const barDir = fullEnters.find((order) => order.tag !== 'F1_MEGA_HEDGE')
-    hedgeSide = barHedge?.side ?? (barDir === undefined ? undefined : barDir.side === 'SHORT' ? 'LONG' : 'SHORT')
-    if (hedgeSide === undefined) return proceed
-    dirSide = hedgeSide === 'SHORT' ? 'LONG' : 'SHORT'
-    const pinnedMega = xenonFilledSymbols.find((symbol) => portfolioRiskClusterForSymbol(symbol) === 'MEGACAP_TECH')
-    const hedgeHeld = pinnedMega !== undefined
-    const dirHeld = xenonFilledSymbols.some((symbol) => portfolioRiskClusterForSymbol(symbol) !== 'MEGACAP_TECH')
-    const liveHedges = liveLegs.filter((leg) => leg.tag === 'F1_MEGA_HEDGE')
-    const liveDirs = liveLegs.filter(
-      (leg) => leg.tag.startsWith('F1_') && leg.tag !== 'F1_MEGA_HEDGE' && leg.side === dirSide,
-    )
-    const pairable =
-      liveHedges.length + liveDirs.length > 0 &&
-      (hedgeHeld || liveHedges.length > 0) &&
-      (dirHeld || liveDirs.length > 0) &&
-      (!dirHeld || hedgeHeld || liveHedges.length > 0) &&
-      (!hedgeHeld || dirHeld || liveDirs.length > 0)
-    if (pairable) return proceed
-    needHedge = !hedgeHeld && (liveHedges.length === 0 || (dirHeld && !hedgeHeld))
-    needDir = !dirHeld && (liveDirs.length === 0 || (hedgeHeld && !dirHeld))
-  } else {
-    let filledLongs = 0
-    let filledShorts = 0
-    for (const pos of heldPositions) {
-      if (!filledSet.has(pos.symbol)) continue
-      if (BigInt(pos.quantityAtoms) > 0n) filledLongs += 1
-      else filledShorts += 1
-    }
-    const liveLongs = liveLegs.filter((leg) => leg.tag.startsWith('F3_W1A_') && leg.side === 'LONG')
-    const liveShorts = liveLegs.filter((leg) => leg.tag.startsWith('F3_W1A_') && leg.side === 'SHORT')
-    const pairable =
-      liveLongs.length + liveShorts.length > 0 &&
-      filledLongs + liveLongs.length >= 1 &&
-      filledShorts + liveShorts.length >= 1 &&
-      (filledLongs <= filledShorts || liveShorts.length >= 1) &&
-      (filledShorts <= filledLongs || liveLongs.length >= 1)
-    if (pairable) return proceed
-    needLong = filledLongs + liveLongs.length === 0 || (filledShorts > filledLongs && liveLongs.length === 0)
-    needShort = filledShorts + liveShorts.length === 0 || (filledLongs > filledShorts && liveShorts.length === 0)
-  }
-
-  const accountId = portfolio.brokerState.account.accountId
-  const resolvedRoundTrips = isXenonSessionReentryGateProtocol(protocol)
-    ? resolveCausalSessionClosedRoundTrips({
-        sessionDate: manifest.sessionDate,
-        accountId,
-        cutoffAt: manifest.observedAt,
-        cutoffMinute: signalMinute,
-        feeModel: protocol.executionModel,
-        ...(signalOptions?.sessionFills === undefined ? {} : { sessionFills: signalOptions.sessionFills }),
-        ...(signalOptions?.sessionClosedRoundTrips === undefined
-          ? {}
-          : { sessionClosedRoundTrips: signalOptions.sessionClosedRoundTrips }),
-        ...(signalOptions?.sessionClosedRoundTripsError === undefined
-          ? {}
-          : { sessionClosedRoundTripsError: signalOptions.sessionClosedRoundTripsError }),
-      })
-    : undefined
-  if (resolvedRoundTrips !== undefined && Result.isFailure(resolvedRoundTrips)) return proceed
-
-  const regularSession = regularEquitySessions(manifest.calendar).find((entry) => entry.date === manifest.sessionDate)
-  if (regularSession === undefined) return proceed
-  const regularCloseAt = regularEquitySessionCloseAt(manifest.calendar, manifest.sessionDate)
-  const isRegularSession = equityClockSession(manifest.observedAt, regularCloseAt) === 'regular'
-  const cooldownWindow = hasPostStopCooldownProtocol(protocol)
-    ? postStopCooldownWindowForProtocol(protocol, manifest.observedAt)
-    : undefined
-  const validMinutesBySymbol = indexOpeningBars(snapshot, open, intradayInstantNanos(manifest.observedAt), signalMinute)
-  const accountShortBlocked =
-    equityShortEligibility !== undefined &&
-    Object.values(equityShortEligibility).some(
-      (entry) => !entry.accountActive || entry.shortingEnabled !== true || entry.noShorting !== false,
-    )
-  const candidates = manifest.candidateSymbols ?? protocol.candidateSymbols
-  const frozenInputs: Readonly<Record<string, readonly [number, number]>> = defaultXenonFrozenRankingInputs
-
-  const isStructurallyEligible = (symbol: string, side: XenonOrderSide): boolean => {
-    if (heldSymbols?.has(symbol) === true || filledSet.has(symbol)) return false
-    const mins = validMinutesBySymbol.get(symbol)
-    if (mins === undefined || !mins.has(0) || !mins.has(1) || !mins.has(signalMinute)) return false
-    if (!hasOpeningHistoryForSymbol(observation, symbol, 1, signalMinute)) return false
-    if (
-      cooldownWindow !== undefined &&
-      isSideInPostStopCooldown(portfolio.sessionStoppedSides, symbol, side, cooldownWindow)
-    ) {
-      return false
-    }
-    if (
-      resolvedRoundTrips !== undefined &&
-      resolvedRoundTrips.success.length > 0 &&
-      !evaluateResolvedSessionReentryGate({
-        closedRoundTrips: resolvedRoundTrips.success,
-        symbol,
-        side,
-        evaluatedAt: manifest.observedAt,
-        evaluatedMinute: signalMinute,
-        policy: defaultSessionReentryPolicy,
-      }).admitted
-    ) {
-      return false
-    }
-    if (side === 'SHORT') {
-      if (!isRegularSession || accountShortBlocked) return false
-      if (
-        equityShortEligibility !== undefined &&
-        Object.hasOwn(equityShortEligibility, symbol) &&
-        !equityShortIsEligible(equityShortEligibility[symbol], accountId, symbol, manifest.observedAt)
-      ) {
-        return false
-      }
-    }
-    return true
-  }
-
-  let structurallyFeasible = false
-  let readiness:
-    | DecisionReadinessReason.NoEligibleCandidate
-    | DecisionReadinessReason.SnapshotStale
-    | DecisionReadinessReason.SnapshotUnavailable = DecisionReadinessReason.NoEligibleCandidate
-  let message = ''
-
-  if (isF1 && hedgeSide !== undefined && dirSide !== undefined) {
-    const structHedges: string[] = []
-    const structDirs: string[] = []
-    for (const symbol of candidates) {
-      const cluster = portfolioRiskClusterForSymbol(symbol)
-      const frozen = frozenInputs[symbol]
-      if (
-        cluster === 'MEGACAP_TECH' &&
-        (observedRanking ||
-          (frozen !== undefined &&
-            frozen[0] <= defaultXenonIntradayCorePolicy.maxMegaHalfSpreadBps &&
-            frozen[1] >= defaultXenonIntradayCorePolicy.minTobUsd)) &&
-        isStructurallyEligible(symbol, hedgeSide)
-      ) {
-        structHedges.push(symbol)
-      }
-      if (
-        ((cluster === 'SEMICONDUCTORS' &&
-          (observedRanking ||
-            (frozen !== undefined &&
-              frozen[0] <= defaultXenonIntradayCorePolicy.maxSemiHalfSpreadBps &&
-              frozen[1] >= defaultXenonIntradayCorePolicy.minTobUsd))) ||
-          cluster === 'BROAD_INDEX') &&
-        isStructurallyEligible(symbol, dirSide)
-      ) {
-        structDirs.push(symbol)
-      }
-    }
-    structurallyFeasible =
-      (!needHedge || structHedges.length > 0) &&
-      (!needDir || structDirs.length > 0) &&
-      (structHedges.length > 0 || structDirs.length > 0)
-    const hedgeReadiness = needHedge
-      ? classifyMissingSymbolsReadiness(snapshot, structHedges)
-      : DecisionReadinessReason.NoEligibleCandidate
-    const dirReadiness = needDir
-      ? classifyMissingSymbolsReadiness(snapshot, structDirs)
-      : DecisionReadinessReason.NoEligibleCandidate
-    // signals.ts returns [] before evaluating directional legs whenever no F1 megacap hedge qualifies,
-    // so classify a stale/unavailable hedge side directly rather than diluting it with unrelated fresh dirs.
-    readiness = hedgeReadiness !== DecisionReadinessReason.NoEligibleCandidate ? hedgeReadiness : dirReadiness
-    message = needHedge
-      ? 'Opening F1 window is waiting for an eligible megacap hedge quote'
-      : 'Opening F1 window is waiting for an eligible paired directional quote'
-  } else {
-    const structLongs: string[] = []
-    const structShorts: string[] = []
-    for (const symbol of candidates) {
-      const cluster = portfolioRiskClusterForSymbol(symbol)
-      if (cluster === undefined || cluster === 'BROAD_INDEX') continue
-      const frozen = frozenInputs[symbol]
-      const passesStatic =
-        observedRanking ||
-        (frozen !== undefined &&
-          frozen[0] <= defaultXenonIntradayCorePolicy.maxF3HalfSpreadBps &&
-          frozen[1] >= defaultXenonIntradayCorePolicy.minTobUsd)
-      if (!passesStatic) continue
-      if (isStructurallyEligible(symbol, 'LONG')) structLongs.push(symbol)
-      if (isStructurallyEligible(symbol, 'SHORT')) structShorts.push(symbol)
-    }
-    structurallyFeasible = (!needLong || structLongs.length > 0) && (!needShort || structShorts.length > 0)
-    const longReadiness = needLong
-      ? classifyMissingSymbolsReadiness(snapshot, structLongs)
-      : DecisionReadinessReason.NoEligibleCandidate
-    const shortReadiness = needShort
-      ? classifyMissingSymbolsReadiness(snapshot, structShorts)
-      : DecisionReadinessReason.NoEligibleCandidate
-    readiness = longReadiness !== DecisionReadinessReason.NoEligibleCandidate ? longReadiness : shortReadiness
-    message = 'Opening F3_W1A window is waiting for eligible paired LONG and SHORT quotes'
-  }
-
-  if (!structurallyFeasible) {
+  if (!structuralPairable) {
     if (liveLegs.length === 0) return proceed
     return {
       _tag: 'Wait',
@@ -417,16 +217,71 @@ const classifyOpeningWait = (input: {
     }
   }
 
+  const candidates = manifest.candidateSymbols ?? protocol.candidateSymbols
+  const isUnheldCandidate = (symbol: string) => !filledSet.has(symbol) && heldSymbols?.has(symbol) !== true
+
+  if (isF1) {
+    const { needHedge, needDir } = evaluateF1Pairing(liveLegs, hedgeHeld, dirHeld)
+    const barHedge = structuralFullEnters.find((order) => order.tag === 'F1_MEGA_HEDGE')
+    const barDir = structuralFullEnters.find((order) => order.tag !== 'F1_MEGA_HEDGE')
+    const hedgeSide = barHedge?.side ?? (barDir === undefined ? undefined : barDir.side === 'SHORT' ? 'LONG' : 'SHORT')
+    if (hedgeSide === undefined) return proceed
+    const dirSide: XenonOrderSide = hedgeSide === 'SHORT' ? 'LONG' : 'SHORT'
+    const structHedges = needHedge
+      ? candidates.filter(
+          (symbol) =>
+            isUnheldCandidate(symbol) &&
+            portfolioRiskClusterForSymbol(symbol) === 'MEGACAP_TECH' &&
+            structuralEligible(symbol, hedgeSide),
+        )
+      : []
+    const structDirs = needDir
+      ? candidates.filter((symbol) => {
+          if (!isUnheldCandidate(symbol)) return false
+          const cluster = portfolioRiskClusterForSymbol(symbol)
+          return (cluster === 'SEMICONDUCTORS' || cluster === 'BROAD_INDEX') && structuralEligible(symbol, dirSide)
+        })
+      : []
+    const hedgeReadiness = needHedge
+      ? classifyMissingSymbolsReadiness(snapshot, structHedges)
+      : DecisionReadinessReason.NoEligibleCandidate
+    const dirReadiness = needDir
+      ? classifyMissingSymbolsReadiness(snapshot, structDirs)
+      : DecisionReadinessReason.NoEligibleCandidate
+    return {
+      _tag: 'Wait',
+      readiness: hedgeReadiness !== DecisionReadinessReason.NoEligibleCandidate ? hedgeReadiness : dirReadiness,
+      message: needHedge
+        ? 'Opening F1 window is waiting for an eligible megacap hedge quote'
+        : 'Opening F1 window is waiting for an eligible paired directional quote',
+    }
+  }
+
+  const { needLong, needShort } = evaluateF3Pairing(liveLegs, filledLongs, filledShorts)
+  const nonEtfCandidates = candidates.filter((symbol) => {
+    if (!isUnheldCandidate(symbol)) return false
+    const cluster = portfolioRiskClusterForSymbol(symbol)
+    return cluster !== undefined && cluster !== 'BROAD_INDEX'
+  })
+  const structLongs = needLong ? nonEtfCandidates.filter((symbol) => structuralEligible(symbol, 'LONG')) : []
+  const structShorts = needShort ? nonEtfCandidates.filter((symbol) => structuralEligible(symbol, 'SHORT')) : []
+  const longReadiness = needLong
+    ? classifyMissingSymbolsReadiness(snapshot, structLongs)
+    : DecisionReadinessReason.NoEligibleCandidate
+  const shortReadiness = needShort
+    ? classifyMissingSymbolsReadiness(snapshot, structShorts)
+    : DecisionReadinessReason.NoEligibleCandidate
   return {
     _tag: 'Wait',
-    readiness,
-    message,
+    readiness: longReadiness !== DecisionReadinessReason.NoEligibleCandidate ? longReadiness : shortReadiness,
+    message: 'Opening F3_W1A window is waiting for eligible paired LONG and SHORT quotes',
   }
 }
 
 export const classifyXenonOpeningPreflightWait = (input: {
   readonly observation: OpeningPrecommitObservation
   readonly planned: Result.Result.Success<ReturnType<typeof evaluateXenonPlanWithFullBasket>>
+  readonly resolvedOptions?: XenonSignalOptions | undefined
   readonly signalOptions?: JevTradingSignalOptions | undefined
 }): XenonOpeningPrecommitDecision =>
   classifyOpeningWait({
@@ -436,16 +291,19 @@ export const classifyXenonOpeningPreflightWait = (input: {
       tag: order.tag,
       side: order.side,
     })),
+    resolvedOptions: input.resolvedOptions,
     signalOptions: input.signalOptions,
   })
 
 export const classifyXenonOpeningBatchWait = (input: {
   readonly observation: OpeningPrecommitObservation
   readonly plan: JevBatchPlan
+  readonly resolvedOptions?: XenonSignalOptions | undefined
   readonly signalOptions?: JevTradingSignalOptions | undefined
 }): XenonOpeningPrecommitDecision =>
   classifyOpeningWait({
     observation: input.observation,
     liveLegs: liveOpeningLegsFromPlan(input.plan),
+    resolvedOptions: input.resolvedOptions,
     signalOptions: input.signalOptions,
   })
