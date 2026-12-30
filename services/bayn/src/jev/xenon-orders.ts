@@ -352,6 +352,11 @@ export const priceXenonEntry = (input: {
       (ask - bid) * 20_000n <= BigInt(tradeAnchoredPolicy.baselineFlatSpreadCapBps) * (ask + bid)
 
     const isV60 = isJevProtocolV60(protocol)
+    const offsetBps = BigInt(tradeAnchoredPolicy.maximumEntryLimitOffsetBps)
+    const quoteLimit = () =>
+      short
+        ? quantizeInstrumentPriceMicros(symbol, (bid * (10_000n - offsetBps) + 9_999n) / 10_000n, 'UP')
+        : quantizeInstrumentPriceMicros(symbol, (ask * (10_000n + offsetBps)) / 10_000n, 'DOWN')
     let entry: bigint | undefined
     let tradeAnchoredEntryDecision: TradeAnchoredEntryDecision | undefined
     let antiChaseReferenceMicros: bigint | undefined
@@ -401,34 +406,20 @@ export const priceXenonEntry = (input: {
         entry = BigInt(decision.entryLimitPriceMicros)
         if (isV60 && !decision.recoveredFromWideIexSpread) {
           if (!quoteFresh) return null
-          const quantizedBid = quantizeInstrumentPriceMicros(symbol, bid, 'DOWN')
-          const quantizedAsk = quantizeInstrumentPriceMicros(symbol, ask, 'UP')
+          const touch = quantizeInstrumentPriceMicros(symbol, short ? bid : ask, short ? 'DOWN' : 'UP')
+          if (touch <= 0n || (!decision.clampedToDisplayedQuote && (short ? touch < entry : touch > entry))) return null
           const minStopBps = BigInt(tradeAnchoredPolicy.minimumEffectiveStopDistanceBps)
-          if (short) {
-            if (quantizedBid <= 0n || (!decision.clampedToDisplayedQuote && quantizedBid < entry)) return null
-            if (entry !== quantizedBid) entry = quantizedBid
-            if (
-              entry >= stopPriceMicros ||
-              ask >= stopPriceMicros ||
-              entry <= target ||
-              bid <= target ||
-              (stopPriceMicros - entry) * 10_000n < minStopBps * entry
-            )
-              return null
-            antiChaseReferenceMicros = quantizedBid
-          } else {
-            if (quantizedAsk <= 0n || (!decision.clampedToDisplayedQuote && quantizedAsk > entry)) return null
-            if (entry !== quantizedAsk) entry = quantizedAsk
-            if (
-              entry <= stopPriceMicros ||
-              bid <= stopPriceMicros ||
-              entry >= target ||
-              ask >= target ||
-              (entry - stopPriceMicros) * 10_000n < minStopBps * entry
-            )
-              return null
-            antiChaseReferenceMicros = quantizedAsk
-          }
+          const stopDistance = short ? stopPriceMicros - touch : touch - stopPriceMicros
+          if (stopDistance * 10_000n < minStopBps * touch || (short ? ask >= stopPriceMicros : bid <= stopPriceMicros))
+            return null
+          // A small pullback can leave the last print just outside the spread. Retain only
+          // the overlap of the trade and quote limits. A displaced print cannot buy room.
+          const cap = quoteLimit()
+          const anchor = BigInt(decision.anchorPriceMicros)
+          const outside = short ? anchor < cap || cap > touch : anchor > cap || cap < touch
+          if (decision.clampedToDisplayedQuote || outside) entry = touch
+          else if (short ? entry < cap : entry > cap) entry = cap
+          antiChaseReferenceMicros = touch
         } else {
           antiChaseReferenceMicros =
             tradeAnchoredPolicy.clampTightQuoteToDisplayedTouch === false && !decision.recoveredFromWideIexSpread
@@ -446,10 +437,9 @@ export const priceXenonEntry = (input: {
         snapshot.manifest.feed !== tradeAnchoredPolicy.feed
       )
         return null
-      const offsetBps = BigInt(tradeAnchoredPolicy.maximumEntryLimitOffsetBps)
       const minStopBps = BigInt(tradeAnchoredPolicy.minimumEffectiveStopDistanceBps)
       if (short) {
-        entry = quantizeInstrumentPriceMicros(symbol, (bid * (10_000n - offsetBps) + 9_999n) / 10_000n, 'UP')
+        entry = quoteLimit()
         if (
           entry <= 0n ||
           entry >= stopPriceMicros ||
@@ -463,7 +453,7 @@ export const priceXenonEntry = (input: {
           return null
         antiChaseReferenceMicros = bid
       } else {
-        entry = quantizeInstrumentPriceMicros(symbol, (ask * (10_000n + offsetBps)) / 10_000n, 'DOWN')
+        entry = quoteLimit()
         if (
           entry <= stopPriceMicros ||
           ask <= stopPriceMicros ||

@@ -390,6 +390,35 @@ describe('V60 fundXenonEntry executable price and stop integrity', () => {
     ).toBeNull()
   })
 
+  test('retains a marketable limit inside both the trade and current quote budgets on a small pullback', () => {
+    for (const side of ['LONG', 'SHORT'] as const) {
+      const short = side === 'SHORT'
+      const fixture = makeV60Fixture({
+        minute: 180,
+        priceUsd: 100,
+        decliningP2: short,
+        bidPrice: short ? 100 : 99.98,
+        askPrice: short ? 100.02 : 100,
+        tradePrice: short ? 99.99 : 100.01,
+        tradeAgeMs: 2_000,
+      })
+      const order = makeOrder({ protocol: fixture.protocol, symbol: 'QQQ', side, refPriceUsd: 100, stopBps: 150 })
+      const funded = Result.getOrThrow(
+        fundXenonEntry(fundingObs(fixture), order, () => 1_000n, {
+          executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
+          minute: fixture.minute,
+          originatingMinute: fixture.origin,
+          originatingBarCloseMicros: usdToMicros(100),
+          featureFlags: TRIPLE_RISK_FLAGS,
+          remainingOpenRiskMicros: 5_000_000_000n,
+          buyingPowerMicros: BigInt(PAPER_ACCOUNT_BP_MICROS),
+        }),
+      )
+      expect(funded).not.toBeNull()
+      expect(entryPriceOf(funded!)).toBe(short ? 99_900_000n : 100_100_000n)
+    }
+  })
+
   test('admits favorable pullback on tight quote with out-of-envelope trade clamped to live executable touch', () => {
     const longFixture = makeV60Fixture({
       minute: 180,
