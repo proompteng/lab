@@ -962,12 +962,12 @@ type XenonLiveSignalObservation = {
   readonly xenonFilledSymbols?: readonly string[] | undefined
 }
 
-const hasOpeningHistoryForSymbol = (
+export const hasOpeningHistoryForSymbol = (
   observation: XenonLiveSignalObservation,
   symbol: string,
   originatingMinute: number,
   signalMinute: number,
-  index: SignalIndex,
+  index: SignalIndex = signalIndexFor(observation.snapshot),
 ): boolean => {
   if (!usesXenonVetoes(observation.protocol) || originatingMinute !== 1) return true
   const prior = observation.xenonHistory?.at(-1)?.symbols[symbol]
