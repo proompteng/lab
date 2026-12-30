@@ -71,7 +71,7 @@ const BrokerSessionResourceLive = (config: Extract<LoadedRuntimeConfig, { readon
 
 const ApplicationPlatformLive = Layer.merge(NodeServices.layer, NodeHttpClient.layerNodeHttp)
 
-const workerStreamingUniverse = (plan: ApplicationIdentity): MarketSources => [
+export const workerStreamingUniverse = (plan: ApplicationIdentity): MarketSources => [
   {
     universeId: equityMarketProfile.universeId,
     universeSymbolHash: equityMarketProfile.universeSymbolHash,
@@ -83,6 +83,7 @@ const workerStreamingUniverse = (plan: ApplicationIdentity): MarketSources => [
         ? {}
         : { technicalFeatures: plan.config.kafka.technicalFeaturesTopic }),
       ...(plan.config.kafka?.webullBarsTopic === undefined ? {} : { webullBars: plan.config.kafka.webullBarsTopic }),
+      ...(plan.config.kafka?.taSignalsTopic === undefined ? {} : { taSignals: plan.config.kafka.taSignalsTopic }),
     },
   },
   {

@@ -44,6 +44,7 @@ import {
 } from './projection'
 import { technicalFeatureMatchesBars, type TechnicalMarketFeature } from '../features/technical-contract'
 import { technicalReceiptAvailableAt } from './technical-projection'
+import { taSignalsSnapshotEvidence } from './ta-signals-projection'
 import { webullSnapshotEvidence } from './webull-projection'
 import type { StreamingFeatureReceipt } from './snapshot'
 
@@ -261,6 +262,7 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
     const symbols = request.symbols ?? request.universe
     const source = state.sources.get(request.universeId)
     const technicalTopic = source?.topics.technicalFeatures
+    const taSignalsTopic = source?.topics.taSignals
     const inputTopics = Object.values(source?.topics ?? request.sourceTopics)
     const observationEvicted = hasEvictedObservation(state, request, symbols, observedAtMs)
     if (
@@ -350,12 +352,14 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
           barPublications.push(publication)
         }
       }
-      if (usesOptionalSpyBars(request, symbol)) continue
-      if (quote !== undefined && intradayInstantNanos(quote.value.eventAt) >= start) entries.push(quote)
+      const optionalSpy = usesOptionalSpyBars(request, symbol)
+      if (!optionalSpy && quote !== undefined && intradayInstantNanos(quote.value.eventAt) >= start) entries.push(quote)
       if (request.purpose !== undefined) continue
-      const trade = state.tradeHistory.get(symbol)?.findLast((entry) => observedWithin(entry, observedAtMs))
-      if (trade !== undefined && intradayInstantNanos(trade.value.eventAt) >= start) entries.push(trade)
-      if (technicalTopic !== undefined) {
+      if (!optionalSpy) {
+        const trade = state.tradeHistory.get(symbol)?.findLast((entry) => observedWithin(entry, observedAtMs))
+        if (trade !== undefined && intradayInstantNanos(trade.value.eventAt) >= start) entries.push(trade)
+      }
+      if (technicalTopic !== undefined && (!optionalSpy || bars.length > 0)) {
         for (const candidate of state.technicalFeatures.get(symbol) ?? []) {
           if (
             candidate.topic !== technicalTopic ||
@@ -382,6 +386,7 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
           break
         }
       }
+      if (optionalSpy) continue
       let selected: StreamingFeatureReceipt | undefined
       for (const candidate of state.features.get(symbol) ?? []) {
         if (candidate.availableAtMs > observedAtMs) continue
@@ -519,6 +524,12 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
               (symbol) => !technicalFeatures.some((feature) => feature.value.material.symbol === symbol),
             ),
           }
+    const taSignalSymbols =
+      request.purpose === undefined && request.feed === 'iex'
+        ? request.candidateEvidencePolicy === undefined
+          ? symbols.filter((symbol) => !excluded.has(symbol))
+          : symbols
+        : []
     return {
       request,
       symbols,
@@ -526,6 +537,16 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
       featureReceipts,
       barPublications,
       technical,
+      taSignals:
+        taSignalsTopic === undefined
+          ? undefined
+          : taSignalsSnapshotEvidence(
+              state.taSignals.topic === taSignalsTopic
+                ? state.taSignals
+                : { ...state.taSignals, topic: taSignalsTopic },
+              request,
+              taSignalSymbols,
+            ),
       webull:
         source?.topics.webullBars === undefined
           ? undefined

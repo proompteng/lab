@@ -13,17 +13,24 @@ import {
 import type { VisualBar } from './chart-evidence'
 import { JevContractError } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
-import { isJevProtocolV60, usesXenonJevSystemOneFilter } from './protocol-features'
+import { usesXenonJevSystemOneFilter } from './protocol-features'
 import { matchesObservedXenonEvidence } from './v60-xenon-evidence'
-import { MarketContextSchema } from './xenon-market-context'
-import { TapeContextSchema } from './xenon-tape-context'
+import { XenonMarketContextAnySchema, isMarketContextWithBenchmarkTechnical } from './xenon-market-context'
+import { XenonTapeContextAnySchema, isTapeContextWithOrderFlow } from './xenon-tape-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
-import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
-import { ClosingBarsSchema, maximumUnverifiedGap, openingContextMinutes } from './xenon-history'
+import { usesReconciledXenonBaskets, usesXenonVetoes, xenonQuestionSetForProtocol } from './protocol-schema'
+import {
+  PriorSessionPricesSchema,
+  ClosingBarsSchema,
+  maximumUnverifiedGap,
+  openingContextMinutes,
+} from './xenon-history'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { PeerContextSchema } from './xenon-peer-context'
+import { TaSignalsContextSchema } from './xenon-ta-signals'
 import {
   v59XenonJevPolicyHash,
+  v60OrderFlowXenonJevPolicyHash,
   v60XenonJevPolicyHash,
   V59_XENON_ORDER_TAGS,
   type XenonFeatureInputs,
@@ -46,6 +53,7 @@ export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
   originatingMinute: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   signalMinute: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   originatingBarCloseMicros: Schema.String.check(Schema.isPattern(/^[1-9][0-9]*$/)),
+  priorSessionPrices: Schema.optionalKey(PriorSessionPricesSchema),
   openingHistory: Schema.optionalKey(ClosingBarsSchema),
   visibleSessionVwap: Schema.Array(Schema.Finite.check(Schema.isGreaterThan(0))).check(
     Schema.isMinLength(1),
@@ -53,9 +61,10 @@ export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
   ),
   featureInputs: Schema.Struct({
     observedMarket: Schema.optionalKey(ObservedMarketSchema),
-    marketContext: Schema.optionalKey(MarketContextSchema),
-    tapeContext: Schema.optionalKey(TapeContextSchema),
+    marketContext: Schema.optionalKey(XenonMarketContextAnySchema),
+    tapeContext: Schema.optionalKey(XenonTapeContextAnySchema),
     peerContext: Schema.optionalKey(PeerContextSchema),
+    taSignals: Schema.optionalKey(TaSignalsContextSchema),
     symbol: Schema.NonEmptyString,
     tag: Schema.Literals(V59_XENON_ORDER_TAGS),
     side: Schema.Literals(['LONG', 'SHORT']),
@@ -107,9 +116,9 @@ const extractXenonChartParameters = (
         new JevContractError({ message: 'Xenon v59 single-stage builder requires bayn.jev.protocol.v59' }),
       )
     }
-    const questionSet: XenonQuestionSetVersion = isJevProtocolV60(input.protocol) ? 'v60' : 'v59'
+    const questionSet = xenonQuestionSetForProtocol(input.protocol)
     if (
-      questionSet === 'v60' &&
+      (questionSet === 'v60' || questionSet === 'v60_order_flow') &&
       !('equityPolicyHash' in input.protocol && usesReconciledXenonBaskets(input.protocol))
     ) {
       return yield* Result.fail(
@@ -124,6 +133,36 @@ const extractXenonChartParameters = (
         (cause) => new JevContractError({ message: 'Xenon v59 candidate numerical context is invalid', cause }),
       ),
     )
+    if (context.featureInputs.tapeContext !== undefined) {
+      const expectsOrderFlow = questionSet === 'v60_order_flow'
+      if (isTapeContextWithOrderFlow(context.featureInputs.tapeContext) !== expectsOrderFlow) {
+        return yield* Result.fail(
+          new JevContractError({ message: `Xenon ${questionSet} rejects incompatible tapeContext schema` }),
+        )
+      }
+    }
+    if (context.featureInputs.marketContext !== undefined) {
+      const expectsOrderFlow = questionSet === 'v60_order_flow'
+      if (isMarketContextWithBenchmarkTechnical(context.featureInputs.marketContext) !== expectsOrderFlow) {
+        return yield* Result.fail(
+          new JevContractError({ message: `Xenon ${questionSet} rejects incompatible marketContext schema` }),
+        )
+      }
+    }
+    if (context.featureInputs.taSignals !== undefined && questionSet !== 'v60_order_flow') {
+      return yield* Result.fail(new JevContractError({ message: `Xenon ${questionSet} rejects taSignals context` }))
+    }
+    if (
+      context.priorSessionPrices !== undefined &&
+      (questionSet !== 'v60_order_flow' ||
+        context.featureInputs.observedMarket === undefined ||
+        (context.openingHistory !== undefined &&
+          context.openingHistory.at(-1)?.[4] !== context.priorSessionPrices.close))
+    ) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Prior session prices require consistent observed opening evidence' }),
+      )
+    }
     if (context.featureInputs.observedMarket !== undefined && !isV60PaperXenonProtocol(input.protocol)) {
       return yield* Result.fail(
         new JevContractError({ message: 'Observed market facts require bayn.jev.protocol.v60 PAPER' }),
@@ -135,7 +174,8 @@ const extractXenonChartParameters = (
     if (
       context.featureInputs.marketContext !== undefined ||
       context.featureInputs.tapeContext !== undefined ||
-      context.featureInputs.peerContext !== undefined
+      context.featureInputs.peerContext !== undefined ||
+      context.featureInputs.taSignals !== undefined
     ) {
       if (context.featureInputs.observedMarket === undefined)
         return yield* Result.fail(
@@ -364,9 +404,19 @@ export const buildV59XenonJevRequestFromEntryInput = (
       pngHash: rendered.pngHash,
       questionSet,
     })
-    const policyHash = questionSet === 'v60' ? v60XenonJevPolicyHash : v59XenonJevPolicyHash
+    const policyHash =
+      questionSet === 'v60_order_flow'
+        ? v60OrderFlowXenonJevPolicyHash
+        : questionSet === 'v60'
+          ? v60XenonJevPolicyHash
+          : v59XenonJevPolicyHash
     const chartHash = yield* canonicalHashV1Result({
-      schemaVersion: questionSet === 'v60' ? 'bayn.xenon-v60-chart-binding.v1' : 'bayn.xenon-v59-chart-binding.v1',
+      schemaVersion:
+        questionSet === 'v60_order_flow'
+          ? 'bayn.xenon-v60-order-flow-chart-binding.v1'
+          : questionSet === 'v60'
+            ? 'bayn.xenon-v60-chart-binding.v1'
+            : 'bayn.xenon-v59-chart-binding.v1',
       pngHash: rendered.pngHash,
       policyHash,
       assetKey: prepared.assetKey,
