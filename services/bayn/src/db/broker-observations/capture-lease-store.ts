@@ -100,6 +100,65 @@ const decodeLatestProjection = Schema.decodeUnknownEffect(
   strictParseOptions,
 )
 
+const protectionReleaseProofStillLive = (sql: BrokerObservationStoreContext['sql']) => sql`
+  (
+    (
+      SELECT r.reconciliation_id
+      FROM reconciliations r
+      WHERE r.account_id = owner.account_id
+      ORDER BY r.reconciled_at DESC, r.reconciliation_id COLLATE "C" DESC
+      LIMIT 1
+    ) = (proof.evidence ->> 'baselineReconciliationId')
+    AND NOT EXISTS (
+      SELECT 1 FROM broker_events be
+      WHERE be.account_id = owner.account_id
+        AND be.event_kind <> 'ORDER'
+        AND (
+          be.observed_at > (proof.evidence ->> 'baselineReconciledAt')::timestamptz
+          OR be.occurred_at > (proof.evidence ->> 'baselineReconciledAt')::timestamptz
+        )
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM fills f
+      JOIN broker_events be ON be.event_id = f.event_id AND be.account_id = f.account_id
+      LEFT JOIN accounting_receipts ar ON ar.broker_event_id = f.event_id AND ar.intent_id = f.intent_id
+      WHERE f.account_id = owner.account_id
+        AND (
+          be.observed_at > (proof.evidence ->> 'baselineReconciledAt')::timestamptz
+          OR be.occurred_at > (proof.evidence ->> 'baselineReconciledAt')::timestamptz
+          OR ar.recorded_at IS NULL
+          OR ar.recorded_at > (proof.evidence #>> '{readback,command,requestedAt}')::timestamptz
+          OR be.occurred_at > (proof.evidence #>> '{readback,checkedAt}')::timestamptz
+          OR be.observed_at > (proof.evidence #>> '{readback,checkedAt}')::timestamptz
+          OR be.occurred_at > (proof.evidence #>> '{readback,root,evidence,observedAt}')::timestamptz
+        )
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM broker_activity_events bae
+      WHERE bae.account_id = owner.account_id
+        AND (
+          bae.recorded_at >= (proof.evidence ->> 'baselineReconciledAt')::timestamptz
+          OR bae.received_at >= (proof.evidence ->> 'baselineReconciledAt')::timestamptz
+        )
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM broker_source_events bse
+      LEFT JOIN broker_source_event_projections bsep USING (account_id, event_id)
+      WHERE bse.account_id = owner.account_id
+        AND bse.recorded_at >= (proof.evidence ->> 'baselineReconciledAt')::timestamptz
+        AND (
+          bse.event_kind <> 'TradeUpdate'
+          OR bsep.fill_event_id IS NOT NULL
+          OR (bsep.outcome IS NOT NULL AND bsep.outcome <> 'PROJECTED')
+          OR (
+            bsep.outcome IS NULL
+            AND COALESCE(bse.notification ->> 'frameJson', '') !~ '"event"[[:space:]]*:[[:space:]]*"(canceled|pending_cancel)"'
+          )
+        )
+    )
+  )
+`
+
 const requireSettled = (pending: boolean) =>
   pending
     ? Effect.fail(
@@ -228,6 +287,7 @@ export const makeCaptureLeaseStore = (
           AND ${jsonbValue('closure.document', ClosureDocumentPaths.orderedIntentIds)} = jsonb_build_array(intent.intent_id)
           AND owner.source_revision IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationSourceRevision}')
           AND owner.quota_generation IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationQuotaGeneration}')::bigint
+          AND ${protectionReleaseProofStillLive(sql)}
         UNION ALL
         SELECT active.deadline
         FROM owner
@@ -252,6 +312,7 @@ export const makeCaptureLeaseStore = (
         WHERE NOT EXISTS (SELECT 1 FROM autonomous_cycle_paper_closures c WHERE c.cycle_id = cycle.cycle_id)
           AND owner.source_revision IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationSourceRevision}')
           AND owner.quota_generation IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationQuotaGeneration}')::bigint
+          AND ${protectionReleaseProofStillLive(sql)}
         UNION ALL
         SELECT active.deadline
         FROM owner
@@ -279,6 +340,7 @@ export const makeCaptureLeaseStore = (
           AND NOT EXISTS (SELECT 1 FROM protection_release_close_plans p WHERE p.proof_id = proof.proof_id)
           AND owner.source_revision IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationSourceRevision}')
           AND owner.quota_generation IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationQuotaGeneration}')::bigint
+          AND ${protectionReleaseProofStillLive(sql)}
       ) AS pending
       CROSS JOIN owner
       WHERE pending.deadline > execution_account_commit_now(owner.account_id)

@@ -85,9 +85,25 @@ await mock.module('../db/postgres-client', () => ({
 
 await mock.module('../db/protection-release', () => ({
   ...actualProtectionReleaseDb,
+  readPendingProtectionReleaseCycleId: () =>
+    Effect.succeed(
+      state.mode === 'pending-permanent-reject' || state.mode === 'pending-cancel-pair' ? 'cycle-1' : undefined,
+    ),
   readProtectionReleaseReference: () => Effect.void,
-  readProtectionReleaseBasis: () => {
+  readProtectionReleaseBasis: (
+    _accountId: string,
+    _cycleId: string,
+    probe?: { readonly onRejection?: (reason: string) => void },
+  ) => {
     const s = state
+    if (s.mode === 'pending-permanent-reject') {
+      probe?.onRejection?.('broker-fill')
+      return Effect.void
+    }
+    if (s.mode === 'pending-cancel-pair') {
+      probe?.onRejection?.('cancel-pair')
+      return Effect.void
+    }
     const requestedAt = s.mode === 'probe-late-request' ? '2026-11-09T14:30:10.000Z' : startIso
     return Effect.succeed({
       acceptedAt: s.mode === 'probe-slow-cancel' ? '2026-11-09T14:30:07.300Z' : startIso,
@@ -298,6 +314,18 @@ for (const mode of modes) {
             restoredAllowanceMs: s.restoredAllowanceMs,
             reservations: s.reservations,
             probeNextPollNotBeforeMs: probe?.nextPollNotBeforeMs ?? null,
+          }
+        }
+        if (s.mode === 'pending-permanent-reject' || s.mode === 'pending-cancel-pair') {
+          const pending = yield* Effect.promise(
+            () =>
+              runtime.probePendingProtection?.(new AbortController().signal, `claim-${s.mode}`) ??
+              Promise.resolve(undefined),
+          )
+          return {
+            mode: s.mode,
+            reservations: s.reservations,
+            pendingResult: pending ?? null,
           }
         }
         if (s.mode === 'probe-slow-cancel' || s.mode === 'probe-stale-acceptance' || s.mode === 'probe-late-request') {

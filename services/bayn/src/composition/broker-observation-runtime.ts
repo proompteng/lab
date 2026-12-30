@@ -497,7 +497,7 @@ export const acquireBrokerObservationRuntime = (
             : observationUnavailable('Durable Activity SSE storage is unavailable', cause),
         ),
       )
-    const probeProtectionCycle = (cycleId: string, claimId: string) =>
+    const probeProtectionCycle = (cycleId: string, claimId: string, onRejection?: (reason: string) => void) =>
       Effect.gen(function* () {
         const accountId = plan.config.alpaca.expectedAccountId
         const retained = yield* readProtectionReleaseReference(accountId, cycleId, claimId)
@@ -507,6 +507,7 @@ export const acquireBrokerObservationRuntime = (
           coalescingDelayMs,
           maximumReadMs,
           maximumAgeMs: config.maxAgeMs,
+          ...(onRejection === undefined ? {} : { onRejection }),
         })
         if (basis === undefined) return undefined
         const now = yield* Clock.currentTimeMillis
@@ -784,8 +785,12 @@ export const acquireBrokerObservationRuntime = (
           const effect = Effect.gen(function* () {
             const cycleId = yield* readPendingProtectionReleaseCycleId(plan.config.alpaca.expectedAccountId)
             if (cycleId === undefined) return undefined
-            const result = yield* probeProtectionCycle(cycleId, claimId)
-            return { cycleId, ...result }
+            let rejectionReason: string | undefined
+            const result = yield* probeProtectionCycle(cycleId, claimId, (reason) => {
+              rejectionReason = reason
+            })
+            if (result !== undefined) return { cycleId, ...result }
+            return rejectionReason === 'cancel-pair' ? { cycleId } : undefined
           })
           return managed.runPromise(parent === undefined ? effect : effect.pipe(Effect.withParentSpan(parent)), {
             signal,

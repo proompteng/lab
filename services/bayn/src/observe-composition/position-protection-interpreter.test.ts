@@ -38,7 +38,7 @@ import { makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
 import { BaynFeatureFlagsStatic } from '../feature-flags/service'
 import { canonicalHashV1Result } from '../hash'
 import { decideAccountProtection } from '../jev/account-protection'
-import { decideJevExit, JevExitReason } from '../jev/exit'
+import { decideJevExit, JevExitReason, type JevExitTarget } from '../jev/exit'
 import { jevPositionExitPolicy } from '../jev/exit-policy'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { decodeJevPortfolio, JevPositionStore, JevPurpose, jevManagedExitPlan } from '../jev/portfolio'
@@ -787,7 +787,9 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
         maximumHoldingMinutes:
           options.xenonTag === undefined
             ? v60.maximumHoldingMinutes
-            : defaultXenonIntradayCorePolicy.preNoonHoldMinutes,
+            : options.xenonTag.startsWith('P2_')
+              ? defaultXenonIntradayCorePolicy.p2MidHoldMinutes
+              : defaultXenonIntradayCorePolicy.preNoonHoldMinutes,
         stopPriceMicros: stopPriceMicros.toString(),
         stopLimitPriceMicros: stopLimitPriceMicros.toString(),
         profitLimitPriceMicros: profitLimitPriceMicros.toString(),
@@ -1011,9 +1013,10 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
     }
     readonly commits?: Intent[]
     readonly cancels?: string[]
+    readonly canceledTargets?: (JevExitTarget | undefined)[]
     readonly onUnconfirmedStopLimitGap?: () => void
   }) => {
-    const { sc, at, recon, protective, commits, cancels } = params
+    const { sc, at, recon, protective, commits, cancels, canceledTargets } = params
     return Effect.runPromise(
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(at))
@@ -1036,10 +1039,11 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
             _tag: 'Mutation',
             executionProgram: {
               ...sandboxExecutionProgram(sc.fx.generationHash),
-              cancelProtectionOrder: (intentId, brokerOrderId) =>
+              cancelProtectionOrder: (intentId, brokerOrderId, exitTarget) =>
                 Effect.sync(() => {
                   if (!cancels) throw new Error('unexpected protection cancel')
                   cancels.push(`${intentId}:${brokerOrderId}`)
+                  canceledTargets?.push(exitTarget)
                   return {
                     _tag: 'Accepted' as const,
                     phase: 'Fresh' as const,
@@ -1838,6 +1842,69 @@ describe('PAPER v60 3-leg V8 execution protection invariants', () => {
       expect(confirmedRes).toMatchObject({ _tag: 'PostMutationReconciliation' })
     },
   )
+
+  test('unconfirmed IEX stop crossing coinciding with P2_EXIT falls through and cancels with P2_EXIT', async () => {
+    const sc = await buildV60Scenario({
+      symbol: 'NFLX',
+      totalShares: 100,
+      filledShares: 100,
+      accountId: 'v60-iex-p2-priority',
+      entryPriceMicros: 250_000_000n,
+      xenonTag: 'P2_MID_SEMI',
+    })
+    const calendar = sc.fx.native.snapshot.manifest.calendar
+    const session = regularEquitySessions(calendar).find(
+      (day) => day.date === sc.fx.cycle.identity.executionSessionDate,
+    )!
+    const p2At = utcInstantFromEpochMillis(Date.parse(session.openAt) + 330 * 60_000 + 32_000)
+    const entryAt = utcInstantFromEpochMillis(Date.parse(p2At) - 5 * 60_000)
+    const { parent: entryOrder, profit, stop } = sc.makeBracketOrders(p2At, 100)
+    const stopPx = Number(sc.stopPriceMicros) / 1_000_000
+    const limitPx = Number(sc.stopLimitPriceMicros) / 1_000_000
+    const recon = sc.makeReconV8(
+      p2At,
+      [makePositionRecord(sc.fx.accountId, sc.symbol, 100, sc.entryMicros, p2At)],
+      [entryOrder, profit, stop],
+    )
+    const basePortfolio = sc.makePortfolioFor(recon, 100, [sc.entryIntent.intentId])
+    const portfolio = {
+      ...basePortfolio,
+      entryFills: basePortfolio.entryFills.map((fill) => ({ ...fill, occurredAt: entryAt })),
+    }
+    const protective: StoredIntent[] = [
+      {
+        intent: sc.entryIntent,
+        decision: { ...sc.fx.entryDecision, intentId: sc.entryIntent.intentId, policyHash: sc.v8PolicyHash },
+        stateVersion: 1,
+        updatedAt: entryAt,
+      },
+    ]
+
+    for (const [label, bidPrice, askPrice] of [
+      ['between-stop-and-limit', stopPx - 0.05, stopPx + 0.5],
+      ['past-stop-limit-no-refresh-callback', limitPx - 0.5, stopPx + 1.0],
+    ] as const) {
+      const cancels: string[] = []
+      const canceledTargets: (JevExitTarget | undefined)[] = []
+      const res = await runAdvance({
+        sc,
+        at: p2At,
+        recon,
+        protective,
+        portfolio,
+        marketData: makeMarketService(sc.symbol, bidPrice, askPrice, p2At, {
+          sessionOpenAt: session.openAt,
+          barClose: 250,
+        }),
+        flags: { xenonTripleRisk: true },
+        cancels,
+        canceledTargets,
+      })
+      expect(cancels, label).toEqual([`${sc.entryIntent.intentId}:${profit.brokerOrderId}`])
+      expect(canceledTargets[0]?.reason, label).toBe(JevExitReason.XenonPhaseClose)
+      expect(res, label).toMatchObject({ _tag: 'PostMutationReconciliation' })
+    }
+  })
 
   test('readProtectionRelease fails closed on conflicting partial fill, GTC bracket leg, and standalone GTC stop', async () => {
     const accountId = 'v60-release-guard'
