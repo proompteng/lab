@@ -3601,9 +3601,7 @@ describe('Kafka bootstrap and scoped consumption', () => {
           value: '{',
         })
         yield* TestClock.adjust('1 second')
-        expect(logs.some((entry) => Array.isArray(entry) && entry[0] === 'Kafka technical feature withheld')).toBe(
-          true,
-        )
+        expect(logs.some((entry) => Array.isArray(entry) && entry[0] === 'Kafka technical feature withheld')).toBe(true)
       }).pipe(Effect.provide(Logger.layer([logger]))),
     )
     expect(transport.closeCount).toBe(1)

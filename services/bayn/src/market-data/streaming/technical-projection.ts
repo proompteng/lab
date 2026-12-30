@@ -1,11 +1,7 @@
 import { createHash } from 'node:crypto'
-import { Result, Schema } from 'effect'
+import { Result } from 'effect'
 import { marketFeatureClockSkewAllowanceMs } from '../features/contract'
-import {
-  decodeTechnicalMarketFeature,
-  TechnicalFeatureDefinition,
-  type TechnicalMarketFeature,
-} from '../features/technical-contract'
+import { decodeTechnicalMarketFeature, type TechnicalMarketFeature } from '../features/technical-contract'
 import type { KafkaMarketRecord, StreamingUniverse } from './raw-events'
 import type { ObservedFeature, StreamingProjection } from './projection'
 
@@ -20,10 +16,6 @@ export interface TechnicalInputRejection {
 
 const maxTechnicalRevisionsPerWindow = 4
 const maxTechnicalFeaturesPerSymbol = 64
-
-const decodeTechnicalDefinitionIdentity = Schema.decodeUnknownResult(
-  Schema.Struct({ material: Schema.Struct({ definitionId: Schema.NonEmptyString }) }),
-)
 
 type TechnicalInput = TechnicalMarketFeature['material']['inputs'][number]
 
@@ -187,12 +179,9 @@ export const incorporateTechnicalRecord = (
     technicalTopic: record.topic,
     offsets: new Map(previous.offsets).set(key, record.offset),
   }
-  const document = Result.try({ try: (): unknown => JSON.parse(record.value), catch: () => 'invalid-json' })
-  if (Result.isFailure(document)) return rejectTechnical(state, record, availableAtMs, 'invalid-technical-feature')
-  const identity = decodeTechnicalDefinitionIdentity(document.success)
-  if (Result.isFailure(identity)) return rejectTechnical(state, record, availableAtMs, 'invalid-technical-feature')
-  if (identity.success.material.definitionId !== TechnicalFeatureDefinition.Indicators1m) return state
-  const parsed = decodeTechnicalMarketFeature(document.success)
+  const parsed = Result.try({ try: (): unknown => JSON.parse(record.value), catch: () => 'invalid-json' }).pipe(
+    Result.flatMap(decodeTechnicalMarketFeature),
+  )
   if (Result.isFailure(parsed)) return rejectTechnical(state, record, availableAtMs, 'invalid-technical-feature')
   const feature = parsed.success,
     material = feature.material

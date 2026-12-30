@@ -641,7 +641,7 @@ test('newer-window revision bursts cannot evict the prior exact decision window'
   )
 })
 
-test('foreign technical definitionId on shared topic does not poison v2 receipts while invalid payloads still reject', () => {
+test('only the pinned v2 technical definition can validate a receipt for the equity topic', () => {
   const ready = incorporateMarketRecord(initial(), record('0', feature), universe, end + 2200)
   const foreignMaterial = { ...feature.material, definitionId: 'dorvud.technical-indicators-1m.v1' }
   const afterForeign = incorporateMarketRecord(
@@ -654,17 +654,19 @@ test('foreign technical definitionId on shared topic does not poison v2 receipts
     universe,
     end + 2300,
   )
-  expect(afterForeign.technicalRejections).toHaveLength(0)
-  expect(select(afterForeign).technical?.features[0]?.value.featureId).toBe(feature.featureId)
+  expect(afterForeign.technicalRejections).toHaveLength(1)
+  expect(select(afterForeign).technical?.features).toHaveLength(0)
+  expect(select(afterForeign).featureReceipts).toEqual(select(ready).featureReceipts)
 
   for (const [offset, payload] of [
     ['2', '{'],
     ['3', JSON.stringify({ broken: true })],
     ['4', JSON.stringify({ material: { definitionId: '' } })],
     ['5', JSON.stringify({ ...feature, featureId: 'bad' })],
+    ['6', JSON.stringify({ material: { definitionId: 'garbage' } })],
   ] as const) {
     const rejected = incorporateMarketRecord(
-      afterForeign,
+      ready,
       { topic, partition: 0, offset, timestampMs: feature.computedAtMs, value: payload },
       universe,
       end + 2400,
