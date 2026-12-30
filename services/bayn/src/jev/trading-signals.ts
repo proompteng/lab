@@ -1018,6 +1018,57 @@ export const usesObservedP2 = (observation: XenonLiveSignalObservation, options?
   )
 }
 
+const isValidObservedW1bTradedBar = (bar: SnapshotBar): boolean => {
+  if (
+    !Number.isFinite(bar.open) ||
+    bar.open <= 0 ||
+    !Number.isFinite(bar.close) ||
+    bar.close <= 0 ||
+    !Number.isFinite(bar.volume) ||
+    bar.volume <= 0 ||
+    !Number.isFinite(bar.low) ||
+    bar.low <= 0 ||
+    bar.low > Math.min(bar.open, bar.close) ||
+    !Number.isFinite(bar.high) ||
+    bar.high <= 0 ||
+    bar.high < Math.max(bar.open, bar.close) ||
+    bar.high < bar.low
+  ) {
+    return false
+  }
+  if (bar.vwap !== null && (!Number.isFinite(bar.vwap) || bar.vwap <= 0 || bar.vwap < bar.low || bar.vwap > bar.high)) {
+    return false
+  }
+  return true
+}
+
+const hasObservedW1bCurrentBars = (
+  snapshot: StrategyMarketSnapshot,
+  index: SignalIndex,
+  symbol: string,
+  openNanos: bigint,
+  originatingMinute: number,
+  signalMinute: number,
+): boolean => {
+  const required = originatingMinute === signalMinute ? [originatingMinute] : [originatingMinute, signalMinute]
+  const found = new Map<number, SnapshotBar>()
+  for (const bar of indexedBarsBySymbol(snapshot, index).get(symbol)?.bars ?? []) {
+    if (!bar.final) continue
+    const eventNanos = observedIexTime(bar, symbol, index)
+    if (eventNanos === null) continue
+    const delta = eventNanos - openNanos
+    if (delta < 0n || delta % 60_000_000_000n !== 0n) continue
+    const m = Number(delta / 60_000_000_000n)
+    if (!required.includes(m)) continue
+    if (found.has(m)) return false
+    found.set(m, bar)
+  }
+  return required.every((m) => {
+    const bar = found.get(m)
+    return bar !== undefined && isValidObservedW1bTradedBar(bar)
+  })
+}
+
 const pricedP2Sides = (
   observation: XenonLiveSignalObservation,
   index: SignalIndex,
@@ -1137,6 +1188,11 @@ export const resolveXenonV59LiveSignalOptions = (
     const concurrentCapacityReached = heldSymbols !== undefined && heldSymbols.size >= protocol.maximumPositions
     const entryPolicy = tradeAnchoredEntryPolicyForProtocol(protocol)
     const observedP2 = usesObservedP2(observation, options)
+    const observedW1b =
+      isV60PaperXenonProtocol(protocol) &&
+      options?.featureFlags?.xenonObservedRanking === true &&
+      originatingMinute === 29
+    const openNanos = observedW1b ? intradayInstantNanos(regularSession.openAt) : 0n
     const marketEligible = new Map<string, readonly XenonOrderSide[]>()
 
     for (const symbol of manifest.candidateSymbols ?? protocol.candidateSymbols) {
@@ -1153,7 +1209,8 @@ export const resolveXenonV59LiveSignalOptions = (
       )
       if (
         entryExclusion !== null ||
-        !hasOpeningHistoryForSymbol(observation, symbol, originatingMinute, signalMinute, index)
+        !hasOpeningHistoryForSymbol(observation, symbol, originatingMinute, signalMinute, index) ||
+        (observedW1b && !hasObservedW1bCurrentBars(snapshot, index, symbol, openNanos, originatingMinute, signalMinute))
       )
         continue
       const sides = observedP2
