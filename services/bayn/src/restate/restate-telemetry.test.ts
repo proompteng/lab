@@ -1,13 +1,16 @@
 import { describe, expect, test } from 'bun:test'
 import { createServer } from 'node:http'
 
-import type { Request as RestateRequest } from '@restatedev/restate-sdk'
+import type { LogMetadata, LogSource, Request as RestateRequest, RestateLogLevel } from '@restatedev/restate-sdk'
+import type { ReadableSpan, SpanExporter } from '@opentelemetry/sdk-trace-node'
 import { Effect, Option } from 'effect'
 
 import {
   acquireRestateTelemetry,
+  createRestateLoggerTransport,
   currentOpenTelemetryLogAnnotations,
   currentOpenTelemetryParentSpan,
+  makeObservedSpanExporter,
 } from './restate-telemetry'
 
 const fakeRequest = {
@@ -116,5 +119,122 @@ describe('Bayn Restate telemetry', () => {
         server.close((cause) => (cause === undefined ? resolve() : reject(cause))),
       )
     }
+  })
+
+  test('Restate logger transport emits structured JSON with trace context and suppresses per-invocation INFO chatter', () => {
+    const emitted: Array<{ readonly level: string; readonly payload: Record<string, unknown> }> = []
+    const transport = createRestateLoggerTransport('bayn-execution-controller', (level, line) => {
+      emitted.push({ level, payload: JSON.parse(line) as Record<string, unknown> })
+    })
+    const ctx = {
+      invocationId: 'inv_123',
+      serviceName: 'BaynExecutionController',
+      handlerName: 'marketChanged',
+      key: 'key',
+      invocationTarget: 'BaynExecutionController/key/marketChanged',
+    } as NonNullable<LogMetadata['context']>
+    const meta = (
+      source: `${LogSource}`,
+      level: `${RestateLogLevel}`,
+      replaying: boolean,
+      context?: LogMetadata['context'],
+    ): LogMetadata => ({
+      source: source as LogSource,
+      level: level as RestateLogLevel,
+      replaying,
+      ...(context === undefined ? {} : { context }),
+    })
+
+    // Routine per-invocation SYSTEM/JOURNAL INFO logs are suppressed.
+    transport(meta('SYSTEM', 'info', false, ctx), 'Starting invocation.')
+    transport(meta('SYSTEM', 'info', false, ctx), 'Invocation completed successfully.')
+    transport(meta('JOURNAL', 'debug', false, ctx), 'Journal entry')
+    // Replay INFO logs are suppressed.
+    transport(meta('USER', 'info', true, ctx), 'replayed')
+    expect(emitted).toHaveLength(0)
+
+    // Startup non-invocation INFO, WARN/ERROR, and non-replaying USER logs are emitted as JSON.
+    transport(meta('SYSTEM', 'info', false), 'Validating requests')
+    transport(meta('SYSTEM', 'warn', false, ctx), 'Transient failure:', new Error('connection reset'))
+    transport(meta('USER', 'info', false, ctx), 'User note')
+
+    expect(emitted).toHaveLength(3)
+    expect(emitted[0]).toMatchObject({
+      level: 'INFO',
+      payload: {
+        level: 'INFO',
+        message: 'Validating requests',
+        annotations: { service: 'bayn-execution-controller', restateSource: 'SYSTEM' },
+      },
+    })
+    expect(emitted[1]).toMatchObject({
+      level: 'WARN',
+      payload: {
+        level: 'WARN',
+        message: 'Transient failure: Error: connection reset',
+        annotations: {
+          service: 'bayn-execution-controller',
+          restateSource: 'SYSTEM',
+          invocationId: 'inv_123',
+        },
+      },
+    })
+    expect(emitted[2]).toMatchObject({
+      level: 'INFO',
+      payload: {
+        level: 'INFO',
+        message: 'User note',
+        annotations: { service: 'bayn-execution-controller', restateSource: 'USER', invocationId: 'inv_123' },
+      },
+    })
+  })
+
+  test('observed Restate span exporter logs structured warnings on failure and recovery on success', () => {
+    const lines: Array<Record<string, unknown>> = []
+    let nextCode: 0 | 1 = 1
+    const delegate: SpanExporter = {
+      export(_spans: ReadableSpan[], resultCallback) {
+        resultCallback(nextCode === 0 ? { code: 0 } : { code: 1, error: new Error('ECONNREFUSED') })
+      },
+      shutdown: () => Promise.resolve(),
+    }
+    const observed = makeObservedSpanExporter(
+      delegate,
+      { serviceName: 'bayn-execution-controller', serviceVersion: 'rev123' },
+      (line) => {
+        lines.push(JSON.parse(line) as Record<string, unknown>)
+      },
+    )
+    observed.export([], () => undefined)
+    observed.export([], () => undefined)
+    nextCode = 0
+    observed.export([], () => undefined)
+    observed.export([], () => undefined)
+
+    expect(lines).toHaveLength(3)
+    expect(lines[0]).toMatchObject({
+      level: 'WARN',
+      annotations: {
+        stage: 'bayn.telemetry.export',
+        signal: 'traces',
+        serviceName: 'bayn-execution-controller',
+        sourceRevision: 'rev123',
+        consecutiveFailedAttempts: 1,
+        detail: 'ECONNREFUSED',
+      },
+    })
+    expect(lines[1]).toMatchObject({
+      level: 'WARN',
+      annotations: { consecutiveFailedAttempts: 2 },
+    })
+    expect(lines[2]).toMatchObject({
+      level: 'INFO',
+      annotations: {
+        stage: 'bayn.telemetry.export',
+        signal: 'traces',
+        serviceName: 'bayn-execution-controller',
+        failedAttempts: 2,
+      },
+    })
   })
 })

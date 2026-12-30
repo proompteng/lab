@@ -189,6 +189,7 @@ const finalBrokerAuthorization = (
     )
     const protectedRiskContext = protectionProofId === undefined ? undefined : yield* readRiskContext
     let snapshot: ExecutionBrokerSubmitSnapshot
+    let riskContext: FinalExecutionRiskContext
     let entryCryptoFeeBound: CryptoTakerFeeBps | null = null
     if (protectionProofId === undefined) {
       const cached = yield* dependencies.brokerStateCache.take(
@@ -200,9 +201,17 @@ const finalBrokerAuthorization = (
         intent.intentId,
         !closeOnly && intent.side === OrderSide.Buy && instrumentMarket(intent.symbol) === MarketKind.Crypto,
       )
-      snapshot = yield* confirmExecutionBrokerState(cached, intent, dependencies.brokerRead).pipe(
-        withObservedStage('bayn.execution.broker-state-confirmation', { dependency: 'broker' }),
+      const [confirmedSnapshot, loadedRiskContext] = yield* Effect.all(
+        [
+          confirmExecutionBrokerState(cached, intent, dependencies.brokerRead).pipe(
+            withObservedStage('bayn.execution.broker-state-confirmation', { dependency: 'broker' }),
+          ),
+          readRiskContext,
+        ],
+        { concurrency: 2 },
       )
+      snapshot = confirmedSnapshot
+      riskContext = loadedRiskContext
     } else {
       if (
         !closeOnly ||
@@ -227,8 +236,8 @@ const finalBrokerAuthorization = (
         positionsConfirmedAt: proof.positions.evidence.observedAt,
         ordersConfirmedAt: proof.openOrders.evidence.observedAt,
       }
+      riskContext = protectedRiskContext!
     }
-    const riskContext = protectedRiskContext ?? (yield* readRiskContext)
     const openingShort = shouldReadCommittedEntry && intent.protection?._tag === 'EquityShortBracket'
     const reference = riskContext.committedEntryReferencePriceMicros
     const observedAt = yield* dependencies.currentUtcInstant
