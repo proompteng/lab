@@ -2,7 +2,7 @@ import { v60EntryDriftPolicy } from './v47-equity-policy'
 import { Result } from 'effect'
 
 import { JevContractError } from './contract'
-import { jevProtectiveQuoteIsFresh, reproducePositionQuote } from './exit'
+import { jevEntryQuoteIsFresh, jevProtectiveQuoteIsFresh, reproducePositionQuote } from './exit'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import { JevEntryExclusion } from './batch'
@@ -16,6 +16,7 @@ export type JevEntryEvidenceDriftFailureKind =
   | 'POST_OBSERVATION_CHASE'
   | 'POST_OBSERVATION_REVERSAL'
   | 'SIGNAL_BAR_REVERSAL'
+  | 'MISSING_DRIFT_ANCHOR'
 
 export type JevEntryEvidenceDriftAnchorKind = 'tight-quote-midpoint' | 'fresh-trade'
 
@@ -29,18 +30,25 @@ export interface JevEntryEvidenceDriftEvaluation {
 
 const isNonNegativeSafeInteger = (value: number): boolean => Number.isSafeInteger(value) && value >= 0
 
-const tightQuoteMidpointDoubleMicros = (
+const tightQuoteBounds = (
   quote: IntradayQuote,
   maximumSpreadBps: number,
-): Result.Result<bigint | null, JevContractError> =>
+  freshness?: { readonly observedAt: string; readonly maximumQuoteAgeMs: number },
+): Result.Result<
+  { readonly bid: bigint; readonly ask: bigint; readonly doubledMid: bigint } | null,
+  JevContractError
+> =>
   Result.gen(function* () {
     if (quote.bidSize <= 0 || quote.askSize <= 0) return null
+    if (freshness !== undefined && !jevEntryQuoteIsFresh(quote, freshness.observedAt, freshness.maximumQuoteAgeMs)) {
+      return null
+    }
     const bid = yield* priceNumberToMicros(quote.bidPrice, 'bid', 'DOWN')
     const ask = yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
     if (bid <= 0n || ask < bid) return null
     const doubledMid = bid + ask
     // Spread in bps is 2 * (ask - bid) * 10_000 / (bid + ask), so compare against 20_000n.
-    return (ask - bid) * 20_000n <= BigInt(maximumSpreadBps) * doubledMid ? doubledMid : null
+    return (ask - bid) * 20_000n <= BigInt(maximumSpreadBps) * doubledMid ? { bid, ask, doubledMid } : null
   }).pipe(Result.mapError((cause) => new JevContractError({ message: 'Entry drift quote price is invalid', cause })))
 
 export const isXenonMiddayContinuationPlan = (plan: { readonly levels: { readonly source: unknown } }): boolean => {
@@ -103,37 +111,65 @@ export const evaluateJevEntryEvidenceDrift = (input: {
   readonly pricingAnchorMicros?: bigint
   readonly signalBarCloseMicros?: bigint
   readonly maximumTightQuoteSpreadBps?: number
+  readonly observationObservedAt?: string
+  readonly observationMaximumQuoteAgeMs?: number
+  readonly pricingObservedAt?: string
+  readonly pricingMaximumQuoteAgeMs?: number
+  readonly requireAnchors?: boolean
+  readonly enforcePricingExecutableChase?: boolean
 }): Result.Result<JevEntryEvidenceDriftEvaluation, JevContractError> =>
   Result.gen(function* () {
     const tightMaxSpreadBps = input.maximumTightQuoteSpreadBps ?? v60EntryDriftPolicy.maximumTightQuoteSpreadBps
     if (
       (input.maximumChaseDriftBps !== null && !isNonNegativeSafeInteger(input.maximumChaseDriftBps)) ||
       (input.maximumReversalDriftBps !== null && !isNonNegativeSafeInteger(input.maximumReversalDriftBps)) ||
-      !isNonNegativeSafeInteger(tightMaxSpreadBps)
+      !isNonNegativeSafeInteger(tightMaxSpreadBps) ||
+      (input.observationMaximumQuoteAgeMs !== undefined &&
+        !isNonNegativeSafeInteger(input.observationMaximumQuoteAgeMs)) ||
+      (input.pricingMaximumQuoteAgeMs !== undefined && !isNonNegativeSafeInteger(input.pricingMaximumQuoteAgeMs))
     ) {
       return yield* Result.fail(
         new JevContractError({ message: 'Entry drift thresholds must be non-negative safe integers' }),
       )
     }
 
-    const obsTight = yield* tightQuoteMidpointDoubleMicros(input.observationQuote, tightMaxSpreadBps)
+    const obsFreshness =
+      input.observationObservedAt !== undefined && input.observationMaximumQuoteAgeMs !== undefined
+        ? { observedAt: input.observationObservedAt, maximumQuoteAgeMs: input.observationMaximumQuoteAgeMs }
+        : undefined
+    const curFreshness =
+      input.pricingObservedAt !== undefined && input.pricingMaximumQuoteAgeMs !== undefined
+        ? { observedAt: input.pricingObservedAt, maximumQuoteAgeMs: input.pricingMaximumQuoteAgeMs }
+        : undefined
+
+    const obsTight = yield* tightQuoteBounds(input.observationQuote, tightMaxSpreadBps, obsFreshness)
     const obsAnchor: { readonly kind: JevEntryEvidenceDriftAnchorKind; readonly doubledMicros: bigint } | null =
       obsTight !== null
-        ? { kind: 'tight-quote-midpoint', doubledMicros: obsTight }
+        ? { kind: 'tight-quote-midpoint', doubledMicros: obsTight.doubledMid }
         : input.observationTradeMicros !== undefined && input.observationTradeMicros > 0n
           ? { kind: 'fresh-trade', doubledMicros: input.observationTradeMicros * 2n }
           : null
 
-    const curTight = yield* tightQuoteMidpointDoubleMicros(input.pricingQuote, tightMaxSpreadBps)
+    const curTight = yield* tightQuoteBounds(input.pricingQuote, tightMaxSpreadBps, curFreshness)
     const curAnchor: { readonly kind: JevEntryEvidenceDriftAnchorKind; readonly doubledMicros: bigint } | null =
       curTight !== null
-        ? { kind: 'tight-quote-midpoint', doubledMicros: curTight }
+        ? { kind: 'tight-quote-midpoint', doubledMicros: curTight.doubledMid }
         : input.pricingAnchorMicros !== undefined && input.pricingAnchorMicros > 0n
           ? { kind: 'fresh-trade', doubledMicros: input.pricingAnchorMicros * 2n }
           : null
 
     const observationAnchorKind = obsAnchor?.kind ?? null
     const pricingAnchorKind = curAnchor?.kind ?? null
+
+    if (input.requireAnchors === true && (obsAnchor === null || curAnchor === null)) {
+      return {
+        valid: false,
+        kind: 'MISSING_DRIFT_ANCHOR',
+        reason: 'Jev entry drift anchor unavailable',
+        observationAnchorKind,
+        pricingAnchorKind,
+      }
+    }
 
     if (input.maximumChaseDriftBps !== null && obsAnchor !== null && curAnchor !== null) {
       const adverse = input.short
@@ -146,6 +182,24 @@ export const evaluateJevEntryEvidenceDrift = (input: {
           reason: 'Xenon entry quote drift',
           observationAnchorKind,
           pricingAnchorKind,
+        }
+      }
+      if (input.enforcePricingExecutableChase === true && obsAnchor.kind === 'fresh-trade' && curTight !== null) {
+        const executableDoubled = (input.short ? curTight.bid : curTight.ask) * 2n
+        const executableAdverse = input.short
+          ? obsAnchor.doubledMicros - executableDoubled
+          : executableDoubled - obsAnchor.doubledMicros
+        if (
+          executableAdverse > 0n &&
+          executableAdverse * 10_000n > obsAnchor.doubledMicros * BigInt(input.maximumChaseDriftBps)
+        ) {
+          return {
+            valid: false,
+            kind: 'POST_OBSERVATION_CHASE',
+            reason: 'Xenon entry quote drift',
+            observationAnchorKind,
+            pricingAnchorKind,
+          }
         }
       }
     }
