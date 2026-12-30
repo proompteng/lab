@@ -1811,6 +1811,7 @@ export class XenonIntradayCorePlanner {
           } else {
             const eligibleOrder = input.eligibleObservedP2Order
             const probeCap = Math.min(this.sizing.p2EquityCapUsd * vsc, budget)
+            const etfProbeCap = Math.min(this.sizing.etfCapUsd * vsc, budget)
             const pinnedCoreOrders: XenonPlannedEnterOrder[] = []
             let pinnedCoreUsed = 0.0
             let pinnedCoreCount = 0
@@ -1859,6 +1860,7 @@ export class XenonIntradayCorePlanner {
               readonly passEtfOrders: XenonPlannedEnterOrder[]
               readonly passEtfLegs: XenonObservedRankedCandidate[]
               readonly passTested: Map<string, boolean>
+              readonly passTestedEtf: Map<string, boolean>
               readonly passCoreUsed: number
               readonly passUsed: number
             }
@@ -1869,6 +1871,7 @@ export class XenonIntradayCorePlanner {
             const runSelectedPass = (pinnedOrders: readonly XenonPlannedEnterOrder[]): SelectedPassResult => {
               const excluded = new Set<string>()
               const passTested = new Map<string, boolean>()
+              const passTestedEtf = new Map<string, boolean>()
               const memo = new Map<string, boolean>()
               const checkEligible = (order: XenonPlannedEnterOrder): boolean => {
                 const key = `${order.symbol}:${order.notionalMicros.toString()}`
@@ -1921,12 +1924,17 @@ export class XenonIntradayCorePlanner {
                     const o = makeEtfOrder(etf, nU)
                     if (o === null) {
                       if (etf.pinned) continue
+                      if (nU === etfProbeCap) passTestedEtf.set(etf.sym, false)
                       failedSym = etf.sym
                       break
                     }
-                    if (!etf.pinned && !checkEligible(o)) {
-                      failedSym = etf.sym
-                      break
+                    if (!etf.pinned) {
+                      const ok = checkEligible(o)
+                      if (ok || nU === etfProbeCap) passTestedEtf.set(etf.sym, ok)
+                      if (!ok) {
+                        failedSym = etf.sym
+                        break
+                      }
                     }
                     passEtfOrders.push(o)
                     passEtfLegs.push(etf)
@@ -1941,6 +1949,7 @@ export class XenonIntradayCorePlanner {
                     passEtfOrders,
                     passEtfLegs,
                     passTested,
+                    passTestedEtf,
                     passCoreUsed,
                     passUsed,
                   }
@@ -1953,6 +1962,7 @@ export class XenonIntradayCorePlanner {
                 passEtfOrders: [],
                 passEtfLegs: [],
                 passTested,
+                passTestedEtf,
                 passCoreUsed: 0.0,
                 passUsed: 0.0,
               }
@@ -1985,6 +1995,7 @@ export class XenonIntradayCorePlanner {
                   const stableCoreOrders: XenonPlannedEnterOrder[] = []
                   const stableCoreLegs: XenonObservedRankedCandidate[] = []
                   const stableTested = new Map(prior.chosen.passTested)
+                  const stableTestedEtf = new Map(prior.chosen.passTestedEtf)
                   let stableCoreUsed = 0.0
                   for (let idx = 0; idx < prior.chosen.passCoreOrders.length; idx++) {
                     const leg = prior.chosen.passCoreLegs[idx]!
@@ -2005,8 +2016,15 @@ export class XenonIntradayCorePlanner {
                   for (const etf of prior.chosen.passEtfLegs) {
                     const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - stableTotalUsed)
                     const o = makeEtfOrder(etf, nU)
-                    if (o === null) continue
-                    if (!etf.pinned && !eligibleOrder(o, stablePinned.pinnedOrders)) continue
+                    if (o === null) {
+                      if (!etf.pinned && nU === etfProbeCap) stableTestedEtf.set(etf.sym, false)
+                      continue
+                    }
+                    if (!etf.pinned) {
+                      const ok = eligibleOrder(o, stablePinned.pinnedOrders)
+                      if (ok || nU === etfProbeCap) stableTestedEtf.set(etf.sym, ok)
+                      if (!ok) continue
+                    }
                     stableEtfOrders.push(o)
                     stableEtfLegs.push(etf)
                     stableTotalUsed += o.notionalUsd
@@ -2018,6 +2036,7 @@ export class XenonIntradayCorePlanner {
                     passEtfOrders: stableEtfOrders,
                     passEtfLegs: stableEtfLegs,
                     passTested: stableTested,
+                    passTestedEtf: stableTestedEtf,
                     passCoreUsed: stableCoreUsed,
                     passUsed: stableTotalUsed,
                   }
@@ -2032,6 +2051,7 @@ export class XenonIntradayCorePlanner {
             const admittedCoreLegs = chosen.passCoreLegs
             const admittedEtfLegs = chosen.passEtfLegs
             const testedCoreEligibility = chosen.passTested
+            const testedEtfEligibility = chosen.passTestedEtf
             const pinnedOrders = chosenPinned.pinnedOrders
             for (const o of chosen.passCoreOrders) orders.push(o)
             for (const o of chosen.passEtfOrders) orders.push(o)
@@ -2044,15 +2064,27 @@ export class XenonIntradayCorePlanner {
             let shortEligibilitySymbols = selected.shortEligibilitySymbols
             if (side < 0) {
               const coreBySym = new Map(selected.rankedCoreCandidates.map((leg) => [leg.sym, leg]))
+              const etfBySym = new Map(selected.rankedEtfCandidates.map((leg) => [leg.sym, leg]))
               const admittedCoreSyms = new Set(admittedCoreLegs.map((leg) => leg.sym))
+              const admittedEtfSyms = new Set(admittedEtfLegs.map((leg) => leg.sym))
               shortEligibilitySymbols = selected.shortEligibilitySymbols.filter((sym) => {
                 const leg = coreBySym.get(sym)
-                if (leg === undefined) return true
-                if (admittedCoreSyms.has(sym)) return true
-                const tested = testedCoreEligibility.get(sym)
-                if (tested !== undefined) return tested
-                const probeOrder = makeCoreOrder(leg, probeCap)
-                return probeOrder !== null && eligibleOrder(probeOrder, pinnedOrders)
+                if (leg !== undefined) {
+                  if (admittedCoreSyms.has(sym)) return true
+                  const tested = testedCoreEligibility.get(sym)
+                  if (tested !== undefined) return tested
+                  const probeOrder = makeCoreOrder(leg, probeCap)
+                  return probeOrder !== null && eligibleOrder(probeOrder, pinnedOrders)
+                }
+                const etf = etfBySym.get(sym)
+                if (etf !== undefined) {
+                  if (admittedEtfSyms.has(sym)) return true
+                  const tested = testedEtfEligibility.get(sym)
+                  if (tested !== undefined) return tested
+                  const probeOrder = makeEtfOrder(etf, etfProbeCap)
+                  return probeOrder !== null && eligibleOrder(probeOrder, pinnedOrders)
+                }
+                return true
               })
             }
             this.lastObservedP2 = {
