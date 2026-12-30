@@ -132,11 +132,11 @@ class TechnicalMarketFeaturesTest {
     assertEquals(TechnicalReadiness.GAP, values.weightedCloseSessionPriceMicros.status)
     assertEquals(TechnicalReadiness.READY, values.bollingerMiddlePriceMicros.status)
     assertEquals(TechnicalReadiness.READY, values.realizedVolatility60ReturnsPpm.status)
-    val postGapSegment = calculate(source.drop(4).map { it.copy(eventTime = it.eventTime) })
-    assertEquals(postGapSegment.feature?.material?.values?.ema12PriceMicros, values.ema12PriceMicros)
-    assertEquals(postGapSegment.feature?.material?.values?.ema26PriceMicros, values.ema26PriceMicros)
-    assertEquals(postGapSegment.feature?.material?.values?.macdPriceMicros, values.macdPriceMicros)
-    assertEquals(postGapSegment.feature?.material?.values?.rsi14Micros, values.rsi14Micros)
+    val postGapValues = assertNotNull(calculate(source.drop(4)).feature).material.values
+    assertEquals(postGapValues.ema12PriceMicros, values.ema12PriceMicros)
+    assertEquals(postGapValues.ema26PriceMicros, values.ema26PriceMicros)
+    assertEquals(postGapValues.macdPriceMicros, values.macdPriceMicros)
+    assertEquals(postGapValues.rsi14Micros, values.rsi14Micros)
     val repaired = advanceTechnicalFeature(incomplete.state, source[3], computed, "a".repeat(40))
     assertEquals(calculate(source), repaired)
     assertNotEquals(
@@ -636,12 +636,24 @@ class TechnicalMarketFeaturesTest {
     }
 
     val ta4jSeries = org.ta4j.core.BaseBarSeries("post-gap-reference")
-    val close = org.ta4j.core.indicators.helpers.ClosePriceIndicator(ta4jSeries)
-    val ema12 = org.ta4j.core.indicators.EMAIndicator(close, 12)
-    val ema26 = org.ta4j.core.indicators.EMAIndicator(close, 26)
-    val macd = org.ta4j.core.indicators.MACDIndicator(close, 12, 26)
-    val signal = org.ta4j.core.indicators.EMAIndicator(macd, 9)
-    val rsi = org.ta4j.core.indicators.RSIIndicator(close, 14)
+    val close =
+      org.ta4j.core.indicators.helpers
+        .ClosePriceIndicator(ta4jSeries)
+    val ema12 =
+      org.ta4j.core.indicators
+        .EMAIndicator(close, 12)
+    val ema26 =
+      org.ta4j.core.indicators
+        .EMAIndicator(close, 26)
+    val macd =
+      org.ta4j.core.indicators
+        .MACDIndicator(close, 12, 26)
+    val signal =
+      org.ta4j.core.indicators
+        .EMAIndicator(macd, 9)
+    val rsi =
+      org.ta4j.core.indicators
+        .RSIIndicator(close, 14)
     series.drop(gapIndex + 1).forEachIndexed { offset, bar ->
       ta4jSeries.addBar(
         org.ta4j.core.BaseBar(
@@ -695,11 +707,13 @@ class TechnicalMarketFeaturesTest {
     val gappedV3 = assertNotNull(calculate(gappedBars, winterComputed).feature)
     assertArchivedTechnicalFeatureValid(gappedV3, "META", gappedV3.computedAtMs + 100)
 
-    fun rehash(feature: TechnicalMarketFeature, material: TechnicalMarketFeatureMaterial) =
-      feature.copy(
-        material = material,
-        featureId = featureHash(archiveJson.encodeToJsonElement(TechnicalMarketFeatureMaterial.serializer(), material)),
-      )
+    fun rehash(
+      feature: TechnicalMarketFeature,
+      material: TechnicalMarketFeatureMaterial,
+    ) = feature.copy(
+      material = material,
+      featureId = featureHash(archiveJson.encodeToJsonElement(TechnicalMarketFeatureMaterial.serializer(), material)),
+    )
     val forgedV2Ready =
       rehash(
         gappedV3,
