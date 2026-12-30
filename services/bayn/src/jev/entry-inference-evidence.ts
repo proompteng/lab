@@ -1,6 +1,7 @@
 import { types } from 'node:util'
 import { hasBoxChartProtocol, usesXenonJevSystemOneFilter } from './protocol-features'
 import {
+  buildRetainedV60FocusedLegacyLegendXenonJevRequestFromEntryInput,
   buildRetainedV60XenonJevRequestFromEntryInput,
   buildV59XenonJevRequestFromEntryInput,
   type BuiltV59XenonCandidateRequest,
@@ -366,12 +367,18 @@ const decodeXenonV59EntryHandoff = (
       isV60PaperXenonProtocol(source.input.protocol) &&
       typeof input === 'object' &&
       input !== null &&
-      'visualRequestHash' in input &&
-      input.visualRequestHash !== built.chartHash
+      'visualRequestHash' in input
     ) {
-      const retained = yield* buildRetainedV60XenonJevRequestFromEntryInput(source.input)
-      if (input.visualRequestHash === retained.chartHash) {
-        return yield* verifyXenonV59HandoffAgainstBuilt(source, input, inputHash, retained)
+      if (input.visualRequestHash !== built.chartHash) {
+        const retained = yield* buildRetainedV60XenonJevRequestFromEntryInput(source.input)
+        if (input.visualRequestHash === retained.chartHash) {
+          return yield* verifyXenonV59HandoffAgainstBuilt(source, input, inputHash, retained)
+        }
+      } else if (built.jevRequest.state.legend.price_scale_layout !== undefined) {
+        const retainedLegacyLegend = yield* buildRetainedV60FocusedLegacyLegendXenonJevRequestFromEntryInput(
+          source.input,
+        )
+        return yield* verifyXenonV59HandoffAgainstBuilt(source, input, inputHash, retainedLegacyLegend)
       }
     }
     return yield* primary

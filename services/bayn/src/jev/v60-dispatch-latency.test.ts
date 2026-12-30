@@ -38,12 +38,13 @@ import {
 import { JevResolutionStatus, makeJevResolution } from './resolution'
 import { prepareJevTradingSignalBatch } from './trading-signals'
 import {
+  buildRetainedV60FocusedLegacyLegendXenonJevRequestFromEntryInput,
   buildRetainedV60XenonJevRequestFromEntryInput,
   buildV59XenonJevRequestFromEntryInput,
 } from './v59-xenon-candidate-request'
 import { lintV59XenonJevRequest } from './v59-xenon-prompt'
 import { makeV59Response } from './v59-xenon-cutover.test-support'
-import type { V59XenonJevRequest } from './v59-xenon-jev-questions'
+import { V59_XENON_CHART_LEGEND, type V59XenonJevRequest } from './v59-xenon-jev-questions'
 import { makeScaleFixture, OBSERVED_TRIPLE_RISK_FLAGS } from './xenon-risk.test-support'
 import { captureXenonWire } from './xenon-wire.test-support'
 
@@ -418,15 +419,26 @@ describe('V60 PAPER dispatch and serialization critical path', () => {
     }
   })
 
-  test('verifies both live v60_focused and retained historical v60 handoffs and receipts while rejecting tampering', () => {
+  test('verifies live v60_focused split-legend, retained v60 unified, and retained v60_focused legacy-legend handoffs and receipts while rejecting tampering', () => {
     const { requests, observedAt } = buildV60Batch(120)
     const req = requests[0]!
     const liveBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(req.request))
     const retainedBuilt = Result.getOrThrow(buildRetainedV60XenonJevRequestFromEntryInput(req.request))
+    const retainedFocusedLegacyBuilt = Result.getOrThrow(
+      buildRetainedV60FocusedLegacyLegendXenonJevRequestFromEntryInput(req.request),
+    )
     expect(lintV59XenonJevRequest(liveBuilt.jevRequest)).toEqual([])
+    expect(liveBuilt.jevRequest.state.legend.price_scale_layout).toContain('separate wider full-bracket scale')
+    expect(liveBuilt.jevRequest.state.legend.right_bracket_inset).toContain('diagonal callout lines')
+    expect(retainedBuilt.jevRequest.state.legend).toEqual(V59_XENON_CHART_LEGEND)
+    expect(retainedFocusedLegacyBuilt.jevRequest.state.legend).toEqual(V59_XENON_CHART_LEGEND)
     expect(liveBuilt.policyHash).toBe(retainedBuilt.policyHash)
+    expect(liveBuilt.policyHash).toBe(retainedFocusedLegacyBuilt.policyHash)
     expect(liveBuilt.chartHash).not.toBe(retainedBuilt.chartHash)
+    expect(liveBuilt.chartHash).toBe(retainedFocusedLegacyBuilt.chartHash)
     expect(liveBuilt.jevRequestHash).not.toBe(retainedBuilt.jevRequestHash)
+    expect(liveBuilt.jevRequestHash).not.toBe(retainedFocusedLegacyBuilt.jevRequestHash)
+    expect(retainedBuilt.jevRequestHash).not.toBe(retainedFocusedLegacyBuilt.jevRequestHash)
 
     const source = {
       requestId: req.requestId,
@@ -479,15 +491,21 @@ describe('V60 PAPER dispatch and serialization critical path', () => {
 
     const liveHandoff = makeSealedHandoff(liveBuilt)
     const retainedHandoff = makeSealedHandoff(retainedBuilt)
+    const retainedFocusedLegacyHandoff = makeSealedHandoff(retainedFocusedLegacyBuilt)
     expect(Result.isSuccess(decodeEntryHandoff(source, liveHandoff))).toBe(true)
     expect(Result.isSuccess(decodeEntryHandoff(source, retainedHandoff))).toBe(true)
+    expect(Result.isSuccess(decodeEntryHandoff(source, retainedFocusedLegacyHandoff))).toBe(true)
 
     const liveReceipt = Result.getOrThrow(makeSealedReceipt(liveBuilt, liveHandoff))
     const retainedReceipt = Result.getOrThrow(makeSealedReceipt(retainedBuilt, retainedHandoff))
+    const retainedFocusedLegacyReceipt = Result.getOrThrow(
+      makeSealedReceipt(retainedFocusedLegacyBuilt, retainedFocusedLegacyHandoff),
+    )
     expect(Result.isSuccess(decodeJevEvaluationReceipt(req, cloneJson(liveReceipt)))).toBe(true)
     expect(Result.isSuccess(decodeJevEvaluationReceipt(req, cloneJson(retainedReceipt)))).toBe(true)
+    expect(Result.isSuccess(decodeJevEvaluationReceipt(req, cloneJson(retainedFocusedLegacyReceipt)))).toBe(true)
 
-    // Cross-mixing retained chartHash with live jevRequest fails closed.
+    // Cross-mixing retained unified chartHash with live jevRequest fails closed.
     const mixedMaterial = {
       ...liveHandoff,
       visualRequestHash: retainedBuilt.chartHash,
@@ -496,6 +514,67 @@ describe('V60 PAPER dispatch and serialization critical path', () => {
     expect(
       Result.isFailure(
         decodeEntryHandoff(source, { ...mixedBody, handoffHash: Result.getOrThrow(canonicalHashV1Result(mixedBody)) }),
+      ),
+    ).toBe(true)
+
+    // Tampered legend text on live split-scale handoff fails closed even with recomputed hashes.
+    const liveClone = cloneJson(liveBuilt.jevRequest)
+    const tamperedReq = {
+      ...liveClone,
+      state: {
+        ...liveClone.state,
+        legend: { ...liveClone.state.legend, price_scale_layout: 'unified scale' },
+      },
+    }
+    const tamperedReqHash = Result.getOrThrow(canonicalHashV1Result(tamperedReq))
+    const tamperedBody = {
+      schemaVersion: 'bayn.entry-handoff.v6' as const,
+      requestId: req.requestId,
+      inputHash: req.requestHash,
+      visualRequestHash: liveBuilt.chartHash,
+      recordedAt: observedAt,
+      disposition: {
+        status: 'READY' as const,
+        jevRequest: tamperedReq,
+        jevRequestHash: tamperedReqHash,
+      },
+    }
+    expect(
+      Result.isFailure(
+        decodeEntryHandoff(source, {
+          ...tamperedBody,
+          handoffHash: Result.getOrThrow(canonicalHashV1Result(tamperedBody)),
+        }),
+      ),
+    ).toBe(true)
+
+    // Cross-mixing retained unified v60 PNG with split-scale legend fails closed.
+    const retainedClone = cloneJson(retainedBuilt.jevRequest)
+    const unifiedWithSplitLegendReq = {
+      ...retainedClone,
+      state: {
+        ...retainedClone.state,
+        legend: cloneJson(liveBuilt.jevRequest.state.legend),
+      },
+    }
+    const unifiedWithSplitLegendBody = {
+      schemaVersion: 'bayn.entry-handoff.v6' as const,
+      requestId: req.requestId,
+      inputHash: req.requestHash,
+      visualRequestHash: retainedBuilt.chartHash,
+      recordedAt: observedAt,
+      disposition: {
+        status: 'READY' as const,
+        jevRequest: unifiedWithSplitLegendReq,
+        jevRequestHash: Result.getOrThrow(canonicalHashV1Result(unifiedWithSplitLegendReq)),
+      },
+    }
+    expect(
+      Result.isFailure(
+        decodeEntryHandoff(source, {
+          ...unifiedWithSplitLegendBody,
+          handoffHash: Result.getOrThrow(canonicalHashV1Result(unifiedWithSplitLegendBody)),
+        }),
       ),
     ).toBe(true)
   })
