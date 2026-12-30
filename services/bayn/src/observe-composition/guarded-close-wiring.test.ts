@@ -23,17 +23,24 @@ import {
   TimeInForce,
   type Intent,
 } from '../execution/contracts'
-import { deriveAdaptiveStopLimitCollar } from '../execution/exit-pricing'
+import {
+  defaultAdaptiveStopCollarPolicy,
+  defaultGuardedExitPricingPolicy,
+  deriveAdaptiveStopLimitCollar,
+  adaptiveStopCollarPolicyHash,
+  guardedExitPricingPolicyHash,
+} from '../execution/exit-pricing'
 import { decidePositionProtection } from '../execution/position-protection'
 import { planExecutionIntent, type StoredIntent } from '../execution/intents/domain'
-import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
+import { makeV8PaperExecutionRiskPolicy, strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { canonicalHashV1Result } from '../hash'
 import { JevBatchStore } from '../jev/batch-evaluation'
 import { JevClient } from '../jev/client'
 import { entryInferenceFixtureLayer, entryProviderFixture } from '../jev/entry-inference.test-support'
 import { JevEvaluationStore } from '../jev/evaluation'
+import { decideJevExit, JevExitReason } from '../jev/exit'
 import { nativeJevBatchResult, nativeJevFixture } from '../jev/native.test-support'
-import { JevPositionStore, JevPurpose } from '../jev/portfolio'
+import { decodeJevPortfolio, JevPositionStore, JevPurpose } from '../jev/portfolio'
 import {
   v47EquityPolicyHash,
   v51EquityPolicyHash,
@@ -69,6 +76,7 @@ import {
   buildMutationShadowCycleDecision,
   ExecutionCloseAwaitingMarketData,
   prepareClosingExecutionCycleDecision,
+  prepareProtectionClosingExecutionCycleDecision,
 } from './decision-builder'
 import { adverseClosingQuotePrices } from './intraday-market-data'
 import { readFreshBoundMutationDocument, withPassCycleDecisionDocumentRead } from './execution-cycle'
@@ -343,6 +351,7 @@ const makeQuoteMarket = (
   bidPrice: number,
   askPrice: number,
   onLoad?: () => void,
+  sizes?: { readonly bidSize?: number; readonly askSize?: number },
 ): IntradayMarketDataService => ({
   check: Effect.void,
   loadSnapshot: (query) =>
@@ -357,7 +366,17 @@ const makeQuoteMarket = (
       return streamingFixtureFromRaw(
         {
           ...raw,
-          quotes: raw.quotes.map((quote) => (quote.symbol === symbol ? { ...quote, bidPrice, askPrice } : quote)),
+          quotes: raw.quotes.map((quote) =>
+            quote.symbol === symbol
+              ? {
+                  ...quote,
+                  bidPrice,
+                  askPrice,
+                  ...(sizes?.bidSize === undefined ? {} : { bidSize: sizes.bidSize }),
+                  ...(sizes?.askSize === undefined ? {} : { askSize: sizes.askSize }),
+                }
+              : quote,
+          ),
         },
         query,
       ).snapshot
@@ -1214,5 +1233,515 @@ describe('advancePositionProtection opt-in adaptive stop-limit collar wiring', (
     expect(Result.getOrThrow(canonicalHashV1Result(fixtureRuntime.definition.parameters))).toBe(
       fixtureRuntime.provenance.strategy.parameterHash,
     )
+    expect(guardedExitPricingPolicyHash(defaultGuardedExitPricingPolicy)).toMatch(/^[a-f0-9]{64}$/)
+    expect(adaptiveStopCollarPolicyHash(defaultAdaptiveStopCollarPolicy)).toMatch(/^[a-f0-9]{64}$/)
+    const v8Policy = Result.getOrThrow(
+      makeV8PaperExecutionRiskPolicy(accountId, fixtureRuntime.definition.parameters.universe),
+    )
+    expect(v8Policy.maxAdverseSlippageBps).toBe(25)
+    expect(Result.getOrThrow(canonicalHashV1Result(v8Policy))).toMatch(/^[a-f0-9]{64}$/)
+  })
+})
+
+describe('V8 bounded closing collars, zero-size, asymmetric stub, and post-release close regressions', () => {
+  let aaplFixture: Awaited<ReturnType<typeof makeEntryFixture>>
+  let amznFixture: Awaited<ReturnType<typeof makeEntryFixture>>
+
+  beforeAll(async () => {
+    aaplFixture = await makeEntryFixture('AAPL')
+    amznFixture = await makeEntryFixture('AMZN')
+  })
+
+  const v8Policy = () =>
+    Result.getOrThrow(makeV8PaperExecutionRiskPolicy(accountId, fixtureRuntime.definition.parameters.universe))
+
+  test('Tuesday QQQ and SMH V8 timed exits cap adverse close collars to 10bp / 6bp instead of 25bp', async () => {
+    const policy = v8Policy()
+    const outsideCloseMs = Date.parse(at) + 60_000
+
+    const qqq = await runWithConstruction(
+      atTestTime(outsideCloseMs, () =>
+        prepareClosingExecutionCycleDecision({
+          ...aaplFixture,
+          policy,
+          input: { ...aaplFixture.input, intradayMarketData: makeQuoteMarket('QQQ', 675.52, 675.66) },
+          reconcile: currentUtcInstant.pipe(Effect.map((now) => makeHeldFacts(now, 'QQQ', '46000000000', '675520000'))),
+        }),
+      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    )
+    expect(qqq.document.closeLimitSlippageBps).toBe(10)
+    expect(qqq.document.deltaRisk[0]?.limitPriceMicros).toBe('674850000')
+    const decodedQqq = decodeExecutionDecisionDocument(JSON.parse(JSON.stringify(qqq.document)))
+    expect(Result.isSuccess(decodedQqq)).toBe(true)
+    if (Result.isSuccess(decodedQqq)) {
+      expect(decodedQqq.success.contentHash).toBe(qqq.document.contentHash)
+    }
+
+    const smh = await runWithConstruction(
+      atTestTime(outsideCloseMs, () =>
+        prepareClosingExecutionCycleDecision({
+          ...aaplFixture,
+          policy,
+          input: { ...aaplFixture.input, intradayMarketData: makeQuoteMarket('SMH', 445.22, 445.82) },
+          reconcile: currentUtcInstant.pipe(Effect.map((now) => makeHeldFacts(now, 'SMH', '64000000000', '445220000'))),
+        }),
+      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    )
+    expect(smh.document.closeLimitSlippageBps).toBe(6)
+    expect(smh.document.deltaRisk[0]?.limitPriceMicros).toBe('444960000')
+  })
+
+  test('V8 reconciled-position mark fallback uses 10bp initially and escalates residual replans to 25bp', async () => {
+    const policy = v8Policy()
+    const closeWindowMs =
+      Date.parse(amznFixture.cycle.window.executionCloseAt) - native.protocol.flattenBeforeCloseMinutes * 60_000 + 2_000
+    const initial = await runWithConstruction(
+      atTestTime(closeWindowMs, () =>
+        prepareClosingExecutionCycleDecision({
+          ...amznFixture,
+          policy,
+          input: { ...amznFixture.input, intradayMarketData: makeQuoteMarket('AMZN', 254.47, 267.4) },
+          reconcile: currentUtcInstant.pipe(
+            Effect.map((now) => makeHeldFacts(now, 'AMZN', '70000000000', '267300000')),
+          ),
+        }),
+      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    )
+    expect(initial.document.bindings.executionMarketData?.schemaVersion).toBe(
+      'bayn.reconciled-position-liquidation-binding.v1',
+    )
+    expect(initial.document.closeLimitSlippageBps).toBe(10)
+    expect(initial.document.deltaRisk[0]?.limitPriceMicros).toBe('267040000')
+
+    const replan = await runWithConstruction(
+      atTestTime(closeWindowMs, () =>
+        prepareClosingExecutionCycleDecision({
+          ...amznFixture,
+          policy,
+          replanGenerationHash: initial.document.contentHash,
+          input: { ...amznFixture.input, intradayMarketData: makeQuoteMarket('AMZN', 254.47, 267.4) },
+          reconcile: currentUtcInstant.pipe(
+            Effect.map((now) => makeHeldFacts(now, 'AMZN', '70000000000', '267300000')),
+          ),
+        }),
+      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    )
+    expect(replan.document.closeLimitSlippageBps).toBe(25)
+    expect(replan.document.deltaRisk[0]?.limitPriceMicros).toBe('266640000')
+  })
+
+  test('V8 rejects asymmetric stub quotes on both LONG and SHORT while passing genuine selloffs and squeezes', async () => {
+    const policy = v8Policy()
+    const outsideCloseMs = Date.parse(at) + 60_000
+    const closeWindowMs =
+      Date.parse(aaplFixture.cycle.window.executionCloseAt) - native.protocol.flattenBeforeCloseMinutes * 60_000 + 2_000
+
+    const longBlocked = await runWithConstruction(
+      Effect.flip(
+        atTestTime(outsideCloseMs, () =>
+          prepareClosingExecutionCycleDecision({
+            ...aaplFixture,
+            policy,
+            input: { ...aaplFixture.input, intradayMarketData: makeQuoteMarket('SMH', 444.8, 445.65) },
+            reconcile: currentUtcInstant.pipe(
+              Effect.map((now) => makeHeldFacts(now, 'SMH', '64000000000', '445600000')),
+            ),
+          }),
+        ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+      ),
+    )
+    expect(longBlocked).toBeInstanceOf(ExecutionCloseAwaitingMarketData)
+    expect(longBlocked.message).toContain('ADVERSE_STUB_QUOTE')
+    expect((longBlocked as ExecutionCloseAwaitingMarketData).quotePending).toBe(true)
+
+    const longFallback = await runWithConstruction(
+      atTestTime(closeWindowMs, () =>
+        prepareClosingExecutionCycleDecision({
+          ...aaplFixture,
+          policy,
+          input: { ...aaplFixture.input, intradayMarketData: makeQuoteMarket('SMH', 444.8, 445.65) },
+          reconcile: currentUtcInstant.pipe(Effect.map((now) => makeHeldFacts(now, 'SMH', '64000000000', '445600000'))),
+        }),
+      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    )
+    expect(longFallback.document.bindings.executionMarketData?.schemaVersion).toBe(
+      'bayn.reconciled-position-liquidation-binding.v1',
+    )
+    expect(longFallback.document.closeLimitSlippageBps).toBe(10)
+    expect(longFallback.document.deltaRisk[0]?.limitPriceMicros).toBe('445160000')
+
+    const shortDoc = structuredClone(await Effect.runPromise(makePersistenceDocumentFixture(accountId, 1, true)))
+    const shortFixture = {
+      ...aaplFixture,
+      entryDocument: shortDoc,
+      cycle: {
+        ...aaplFixture.cycle,
+        bindings: { snapshotId: shortDoc.bindings.snapshotId, decisionHash: shortDoc.contentHash },
+      },
+    }
+    const shortBlocked = await runWithConstruction(
+      Effect.flip(
+        atTestTime(outsideCloseMs, () =>
+          prepareClosingExecutionCycleDecision({
+            ...shortFixture,
+            policy,
+            input: { ...shortFixture.input, intradayMarketData: makeQuoteMarket('AAPL', 100.0, 100.19) },
+            reconcile: currentUtcInstant.pipe(
+              Effect.map((now) => makeHeldFacts(now, 'AAPL', '-5000000000', '100010000')),
+            ),
+          }),
+        ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+      ),
+    )
+    expect(shortBlocked).toBeInstanceOf(ExecutionCloseAwaitingMarketData)
+    expect(shortBlocked.message).toContain('ADVERSE_STUB_QUOTE')
+    expect((shortBlocked as ExecutionCloseAwaitingMarketData).quotePending).toBe(true)
+
+    const shortFallback = await runWithConstruction(
+      atTestTime(closeWindowMs, () =>
+        prepareClosingExecutionCycleDecision({
+          ...shortFixture,
+          policy,
+          input: { ...shortFixture.input, intradayMarketData: makeQuoteMarket('AAPL', 100.0, 100.19) },
+          reconcile: currentUtcInstant.pipe(
+            Effect.map((now) => makeHeldFacts(now, 'AAPL', '-5000000000', '100010000')),
+          ),
+        }),
+      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    )
+    expect(shortFallback.document.bindings.executionMarketData?.schemaVersion).toBe(
+      'bayn.reconciled-position-liquidation-binding.v1',
+    )
+    expect(shortFallback.document.closeLimitSlippageBps).toBe(10)
+    expect(shortFallback.document.deltaRisk[0]?.limitPriceMicros).toBe('100110000')
+
+    let selloffReads = 0
+    const selloff = await runWithConstruction(
+      atTestTime(outsideCloseMs, () =>
+        prepareClosingExecutionCycleDecision({
+          ...aaplFixture,
+          policy,
+          input: { ...aaplFixture.input, intradayMarketData: makeQuoteMarket('SMH', 444.2, 444.6) },
+          reconcile: currentUtcInstant.pipe(
+            Effect.map((now) => {
+              selloffReads += 1
+              return makeHeldFacts(now, 'SMH', '64000000000', '445600000')
+            }),
+          ),
+        }),
+      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    )
+    expect(selloffReads).toBe(1)
+    expect(selloff.document.targetPlan.executionTerms?.priceReference).toBe('verified-adverse-quote-boundary')
+
+    let squeezeReads = 0
+    const squeeze = await runWithConstruction(
+      atTestTime(outsideCloseMs, () =>
+        prepareClosingExecutionCycleDecision({
+          ...shortFixture,
+          policy,
+          input: { ...shortFixture.input, intradayMarketData: makeQuoteMarket('AAPL', 100.4, 100.5) },
+          reconcile: currentUtcInstant.pipe(
+            Effect.map((now) => {
+              squeezeReads += 1
+              return makeHeldFacts(now, 'AAPL', '-5000000000', '100010000')
+            }),
+          ),
+        }),
+      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    )
+    expect(squeezeReads).toBe(1)
+    expect(squeeze.document.targetPlan.executionTerms?.priceReference).toBe('verified-adverse-quote-boundary')
+  })
+
+  test('rejects zero-size closing quotes outside window and falls back to consolidated mark inside window', async () => {
+    const policy = v8Policy()
+    const outsideCloseMs = Date.parse(at) + 60_000
+    const closeWindowMs =
+      Date.parse(aaplFixture.cycle.window.executionCloseAt) - native.protocol.flattenBeforeCloseMinutes * 60_000 + 2_000
+
+    const blocked = await runWithConstruction(
+      Effect.flip(
+        atTestTime(outsideCloseMs, () =>
+          prepareClosingExecutionCycleDecision({
+            ...aaplFixture,
+            policy,
+            input: {
+              ...aaplFixture.input,
+              intradayMarketData: makeQuoteMarket('AAPL', 199.99, 200.01, undefined, { bidSize: 0 }),
+            },
+            reconcile: currentUtcInstant.pipe(
+              Effect.map((now) => makeHeldFacts(now, 'AAPL', '5000000000', '200000000')),
+            ),
+          }),
+        ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+      ),
+    )
+    expect(blocked).toBeInstanceOf(ExecutionCloseAwaitingMarketData)
+    expect(blocked.message).toContain('ZERO_DISPLAYED_SIZE')
+    expect((blocked as ExecutionCloseAwaitingMarketData).quotePending).toBe(true)
+
+    const fallback = await runWithConstruction(
+      atTestTime(closeWindowMs, () =>
+        prepareClosingExecutionCycleDecision({
+          ...aaplFixture,
+          policy,
+          input: {
+            ...aaplFixture.input,
+            intradayMarketData: makeQuoteMarket('AAPL', 199.99, 200.01, undefined, { bidSize: 0 }),
+          },
+          reconcile: currentUtcInstant.pipe(Effect.map((now) => makeHeldFacts(now, 'AAPL', '5000000000', '200000000'))),
+        }),
+      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    )
+    expect(fallback.document.bindings.executionMarketData?.schemaVersion).toBe(
+      'bayn.reconciled-position-liquidation-binding.v1',
+    )
+    expect(fallback.document.closeLimitSlippageBps).toBe(10)
+  })
+
+  test('post-release protection close uses guarded V8 collar on clean quotes and preserves quotePending on zero-size or stub quotes', async () => {
+    const policy = v8Policy()
+    const doc = aaplFixture.entryDocument
+    const target = doc.strategyDecision
+    if (target?.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('Expected Jev entry target')
+    const plan = target.exitPolicy.plans['AAPL']
+    if (plan === undefined || plan.levels.schemaVersion === 'bayn.jev-short-strategy-exit-plan.v1') {
+      throw new Error('Expected long AAPL exit plan')
+    }
+    const releaseAt = new Date(Date.parse(doc.createdAt) + 60_000).toISOString()
+    const entryIntentId = doc.orderedIntentIds[0]!
+    const protectionIntentId = '1'.repeat(64)
+    const entryPrice = plan.levels.maximumEntryPriceMicros
+    const qty = '5000000000'
+    const baseFacts = makeHeldFacts(releaseAt, 'AAPL', qty, '200000000', entryPrice)
+    const entryOrder = {
+      schemaVersion: 'bayn.order.v3' as const,
+      accountId,
+      brokerOrderId: 'entry-order-1',
+      clientOrderId: 'entry-client-1',
+      intentId: entryIntentId,
+      symbol: 'AAPL',
+      side: OrderSide.Buy,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: qty,
+      filledQuantityAtoms: qty,
+      limitPriceMicros: entryPrice,
+      status: OrderStatus.Filled,
+      observedAt: releaseAt,
+    }
+    const stopLeg = {
+      schemaVersion: 'bayn.order.v3' as const,
+      accountId,
+      brokerOrderId: 'prot-leg-1',
+      clientOrderId: 'prot-leg-1-client',
+      intentId: protectionIntentId,
+      symbol: 'AAPL',
+      side: OrderSide.Sell,
+      orderType: OrderType.StopLimit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: qty,
+      filledQuantityAtoms: '0',
+      stopPriceMicros: plan.levels.stopPriceMicros,
+      limitPriceMicros: plan.levels.stopLimitPriceMicros,
+      status: OrderStatus.New,
+      observedAt: releaseAt,
+    }
+    const profitLeg = {
+      schemaVersion: 'bayn.order.v3' as const,
+      accountId,
+      brokerOrderId: 'prot-leg-2',
+      clientOrderId: 'prot-leg-2-client',
+      intentId: protectionIntentId,
+      symbol: 'AAPL',
+      side: OrderSide.Sell,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: qty,
+      filledQuantityAtoms: '0',
+      limitPriceMicros: plan.levels.profitLimitPriceMicros,
+      status: OrderStatus.Canceled,
+      observedAt: releaseAt,
+    }
+    const releaseRecon = withBrokerCut(baseFacts, {
+      ...baseFacts.brokerState,
+      orders: [entryOrder, profitLeg, stopLeg].sort((a, b) => (a.brokerOrderId < b.brokerOrderId ? -1 : 1)),
+      ordersObservedAt: releaseAt,
+    })
+    const releasePortfolio = Result.getOrThrow(
+      decodeJevPortfolio({
+        purpose: JevPurpose.Manage,
+        entryDecisionHash: doc.contentHash,
+        exitPolicy: target.exitPolicy,
+        brokerState: releaseRecon.brokerState,
+        protectionIntentIds: [protectionIntentId],
+        entryIntentIds: [entryIntentId],
+        entryFills: [
+          {
+            schemaVersion: 'bayn.fill.v2',
+            accountId,
+            fillId: 'fill-1',
+            brokerOrderId: 'entry-order-1',
+            clientOrderId: 'entry-client-1',
+            intentId: entryIntentId,
+            symbol: 'AAPL',
+            side: OrderSide.Buy,
+            quantityAtoms: qty,
+            priceAtoms: String(BigInt(entryPrice) * 1000n),
+            feeMicros: '0',
+            occurredAt: doc.createdAt,
+          },
+        ],
+        entryInventoryDebit: { quantityAtoms: '0', costBasisMicros: '0' },
+        protectionDisposals: { quantityAtoms: '0', costBasisMicros: '0' },
+        exitRequestedAt: releaseAt,
+        profitExitRequested: false,
+      }),
+    )
+    const releaseTrigger = Result.getOrThrow(
+      decideJevExit({
+        cycleId: aaplFixture.cycle.identity.cycleId,
+        sessionDate: aaplFixture.cycle.identity.executionSessionDate,
+        protocol: fixtureRuntime.definition.parameters,
+        portfolio: releasePortfolio,
+        observedAt: releaseAt,
+        trigger: { reason: JevExitReason.ProtectionReleased },
+      }),
+    )
+    const protectionClose = {
+      proofId: '2'.repeat(64),
+      accountId,
+      cycleId: aaplFixture.cycle.identity.cycleId,
+      reconciliationId: releaseRecon.brokerState.reconciliation.reconciliationId,
+      authorityGenerationHash: generationHash,
+      protectionIntentId,
+      symbol: 'AAPL',
+      signedQuantityAtoms: qty,
+      checkedAt: releaseAt,
+      releasedOrderIds: ['prot-leg-1', 'prot-leg-2'] as [string, string],
+    }
+
+    const clean = await runWithConstruction(
+      atTestTime(Date.parse(releaseAt), () =>
+        prepareProtectionClosingExecutionCycleDecision(
+          {
+            ...aaplFixture,
+            policy,
+            exitTarget: releaseTrigger,
+            input: { ...aaplFixture.input, intradayMarketData: makeQuoteMarket('AAPL', 199.98, 200.02) },
+          },
+          { _tag: 'ProtectionRelease', reconciliation: releaseRecon, protectionClose },
+        ),
+      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    )
+    expect(clean.document.closeLimitSlippageBps).toBe(10)
+    expect(clean.document.deltaRisk[0]?.limitPriceMicros).toBe('199790000')
+    expect(Result.isSuccess(decodeExecutionDecisionDocument(JSON.parse(JSON.stringify(clean.document))))).toBe(true)
+
+    const zeroSize = await runWithConstruction(
+      Effect.flip(
+        atTestTime(Date.parse(releaseAt), () =>
+          prepareProtectionClosingExecutionCycleDecision(
+            {
+              ...aaplFixture,
+              policy,
+              exitTarget: releaseTrigger,
+              input: {
+                ...aaplFixture.input,
+                intradayMarketData: makeQuoteMarket('AAPL', 199.98, 200.02, undefined, { bidSize: 0 }),
+              },
+            },
+            { _tag: 'ProtectionRelease', reconciliation: releaseRecon, protectionClose },
+          ),
+        ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+      ),
+    )
+    expect(zeroSize).toBeInstanceOf(ExecutionCloseAwaitingMarketData)
+    expect(zeroSize.message).toContain('ZERO_DISPLAYED_SIZE')
+    expect((zeroSize as ExecutionCloseAwaitingMarketData).quotePending).toBe(true)
+
+    const stub = await runWithConstruction(
+      Effect.flip(
+        atTestTime(Date.parse(releaseAt), () =>
+          prepareProtectionClosingExecutionCycleDecision(
+            {
+              ...aaplFixture,
+              policy,
+              exitTarget: releaseTrigger,
+              input: { ...aaplFixture.input, intradayMarketData: makeQuoteMarket('AAPL', 199.64, 200.02) },
+            },
+            { _tag: 'ProtectionRelease', reconciliation: releaseRecon, protectionClose },
+          ),
+        ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+      ),
+    )
+    expect(stub).toBeInstanceOf(ExecutionCloseAwaitingMarketData)
+    expect(stub.message).toContain('ADVERSE_STUB_QUOTE')
+    expect((stub as ExecutionCloseAwaitingMarketData).quotePending).toBe(true)
+  })
+
+  test('V8 multi-symbol close uses the widest leg spread so a tight quote cannot bypass the wide-quote taper', async () => {
+    const policy = v8Policy()
+    const outsideCloseMs = Date.parse(at) + 60_000
+    const quotesBySymbol = new Map<string, { readonly bidPrice: number; readonly askPrice: number }>([
+      ['QQQ', { bidPrice: 675.52, askPrice: 675.66 }],
+      ['SMH', { bidPrice: 445.0, askPrice: 445.82 }],
+    ])
+    const multiMarket: IntradayMarketDataService = {
+      check: Effect.void,
+      loadSnapshot: (query) =>
+        Effect.sync(() => {
+          const raw = makeJevMarketTestSnapshot(
+            native.protocol,
+            { ...query, archiveWatermarks: [] },
+            { QQQ: 0.02, SMH: 0.02 },
+            10,
+          )
+          return streamingFixtureFromRaw(
+            {
+              ...raw,
+              quotes: raw.quotes.map((quote) => {
+                const override = quotesBySymbol.get(quote.symbol)
+                return override === undefined ? quote : { ...quote, ...override }
+              }),
+            },
+            query,
+          ).snapshot
+        }),
+      verifyReference: fixtureStreamingReference,
+    }
+    const multiReconcile = currentUtcInstant.pipe(
+      Effect.map((observedAt) => {
+        const qqqFacts = makeHeldFacts(observedAt, 'QQQ', '46000000000', '675590000')
+        const smhFacts = makeHeldFacts(observedAt, 'SMH', '64000000000', '445410000')
+        return withBrokerCut(qqqFacts, {
+          ...qqqFacts.brokerState,
+          positions: [...qqqFacts.brokerState.positions, ...smhFacts.brokerState.positions],
+        })
+      }),
+    )
+
+    const result = await runWithConstruction(
+      atTestTime(outsideCloseMs, () =>
+        prepareClosingExecutionCycleDecision({
+          ...aaplFixture,
+          policy,
+          input: { ...aaplFixture.input, intradayMarketData: multiMarket },
+          reconcile: multiReconcile,
+        }),
+      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    )
+
+    expect(result.document.closeLimitSlippageBps).toBe(5)
+    const bySymbol = new Map(
+      result.document.targetPlan.intentTargets.map((target, index) => [
+        target.symbol,
+        result.document.deltaRisk[index]?.limitPriceMicros,
+      ]),
+    )
+    expect(bySymbol.size).toBe(2)
+    expect(bySymbol.get('QQQ')).toBe('675190000')
+    expect(bySymbol.get('SMH')).toBe('444780000')
   })
 })
