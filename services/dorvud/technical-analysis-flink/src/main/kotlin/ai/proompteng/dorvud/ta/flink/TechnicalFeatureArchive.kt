@@ -19,10 +19,13 @@ internal fun decodeArchivedTechnicalFeature(
   }
   val feature = json.decodeFromJsonElement(TechnicalMarketFeature.serializer(), document)
   val material = feature.material
-  require(
-    material.schemaVersion == TECHNICAL_FEATURE_SCHEMA && material.definitionId == TECHNICAL_FEATURE_DEFINITION &&
-      material.definitionHash == technicalFeatureDefinitionHash(),
-  ) { "unknown technical contract" }
+  val isV2 =
+    material.definitionId == TECHNICAL_FEATURE_DEFINITION_V2 &&
+      material.definitionHash == technicalFeatureDefinitionHashV2()
+  val isV3 =
+    material.definitionId == TECHNICAL_FEATURE_DEFINITION &&
+      material.definitionHash == technicalFeatureDefinitionHash()
+  require(material.schemaVersion == TECHNICAL_FEATURE_SCHEMA && (isV2 || isV3)) { "unknown technical contract" }
   require(feature.featureId == featureHash(json.encodeToJsonElement(TechnicalMarketFeatureMaterial.serializer(), material))) {
     "technical content hash mismatch"
   }
@@ -98,7 +101,14 @@ internal fun decodeArchivedTechnicalFeature(
         .divide(1_000_000L.toBigInteger())
         .toLong()
     }
-  val complete = times.first() == material.windowStartMs && times.zipWithNext().all { (a, b) -> b - a == 60_000L }
+  var suffixStart = times.lastIndex
+  while (suffixStart > 0 && times[suffixStart] - times[suffixStart - 1] == 60_000L) {
+    suffixStart -= 1
+  }
+  val contiguousSuffixLength = times.size - suffixStart
+  val elapsedMinutes = (material.windowEndMs - material.windowStartMs) / 60_000L
+  val complete = suffixStart == 0 && times.first() == material.windowStartMs
+  val sessionFields = setOf("weightedCloseSessionPriceMicros", "vwapSessionPriceMicros")
   val recursiveHorizons =
     mapOf(
       "ema12PriceMicros" to 12,
@@ -126,11 +136,20 @@ internal fun decodeArchivedTechnicalFeature(
     val recursive = recursiveHorizons[name]
     val horizon = recursive ?: rollingHorizons.getValue(name)
     val expected =
-      when {
-        recursive != null && !complete -> TechnicalReadiness.GAP
-        times.size < horizon -> TechnicalReadiness.WARMING
-        times.takeLast(horizon).zipWithNext().any { (a, b) -> b - a != 60_000L } -> TechnicalReadiness.GAP
-        else -> TechnicalReadiness.READY
+      if (isV3) {
+        when {
+          name in sessionFields -> if (complete) TechnicalReadiness.READY else TechnicalReadiness.GAP
+          contiguousSuffixLength >= horizon -> TechnicalReadiness.READY
+          elapsedMinutes < horizon -> TechnicalReadiness.WARMING
+          else -> TechnicalReadiness.GAP
+        }
+      } else {
+        when {
+          recursive != null && !complete -> TechnicalReadiness.GAP
+          times.size < horizon -> TechnicalReadiness.WARMING
+          times.takeLast(horizon).zipWithNext().any { (a, b) -> b - a != 60_000L } -> TechnicalReadiness.GAP
+          else -> TechnicalReadiness.READY
+        }
       }
     val weighted = name.startsWith("weightedClose") || name.startsWith("vwap")
     require(

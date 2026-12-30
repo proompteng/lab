@@ -5,10 +5,26 @@ import { PgClient } from '@effect/sql-pg'
 import { Context, Effect, FileSystem, Layer, Path, Redacted, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result, sha256 } from '../hash'
-import { nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
+import { formatRecordedEntryFeatureFlags, type BaynFeatureFlags } from '../feature-flags/catalog'
+import { JevBatchPlanVersion, makeJevBatchPlan } from '../jev/batch'
+import {
+  nativeJevCycleDraft,
+  nativeJevDecisionEvidence,
+  nativeJevFixture,
+  nativeJevMarketInputs,
+  xenonOpeningPortfolioAt,
+} from '../jev/native.test-support'
+import { makeJevObservation, ownJevObservation } from '../jev/observation'
 import { JevPurpose } from '../jev/portfolio'
-import { defaultJevProtocolDocument } from '../jev/protocol'
+import { candidateJevProtocolV60Document, defaultJevProtocolDocument } from '../jev/protocol'
+import { reproduceJevStudyBatchEvidence } from '../jev/study-evidence'
 import { exportJevStudySession } from '../jev/study-export'
+import { prepareJevTradingSignalBatch } from '../jev/trading-signals'
+import { v59SessionFixture } from '../jev/v59-xenon-cutover.test-support'
+import { evaluateXenonPlanWithFullBasket, originatingXenonDecisionMinute } from '../jev/xenon-signals'
+import { regularEquitySessions } from '../market-hours'
+import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
+import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
 import { readJevStudyProtectionIntents } from '../jev/study-opportunities-postgres'
 import { JevStudyIntentSchema } from '../jev/study-opportunities'
 import { verifyJevStudyInventory } from '../jev/study-inventory'
@@ -692,8 +708,210 @@ postgresTest(
       ).pipe(
         Effect.provide(
           PostgresClientLive(
-            { operationTimeoutMs: 30_000, postgres },
+            {
+              operationTimeoutMs: 30_000,
+              postgres,
+            },
             { maxConnections: 1, applicationName: `bayn-study-writer-${schema}` },
+          ).pipe(Layer.provideMerge(NodeServices.layer)),
+        ),
+      ),
+    )
+  },
+  30_000,
+)
+
+postgresTest(
+  'exports V60 plans with plan.featureFlags and historical pre-PR plans bound to committed shadow decisions without cross-batch leak',
+  async () => {
+    if (testUrl === undefined) throw new Error('PostgreSQL test URL is unavailable')
+    const url = new URL(testUrl)
+    if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) || !url.pathname.endsWith('_test'))
+      throw new Error('Study export tests require a local _test database')
+    const schema = `study_v60_flags_${randomUUID().replaceAll('-', '')}`
+    url.searchParams.set('options', `-c search_path=${schema}`)
+    const minute = 90
+    const document = candidateJevProtocolV60Document
+    const origin = originatingXenonDecisionMinute(minute, 2, document) ?? minute
+    const { calendar, sessionDate } = streamingFixtureRequest()
+    const openMs = Date.parse(regularEquitySessions(calendar).find((e) => e.date === sessionDate)!.openAt)
+    const observedAt = new Date(openMs + (minute + 1) * 60_000 + 2_000).toISOString()
+    const portfolio = xenonOpeningPortfolioAt(observedAt)
+    const accountId = portfolio.brokerState.account.accountId
+    const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, document)
+    const perSymbol = <T>(get: (symbol: string) => T) =>
+      Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
+    const raw = makeIntradayMomentumTestSnapshot(
+      protocol,
+      query,
+      perSymbol(() => 0.002),
+      100,
+      perSymbol(() => 1_000),
+    )
+    const { snapshot } = streamingFixtureFromRaw(
+      {
+        ...raw,
+        bars: raw.bars.map((bar) => ({
+          ...bar,
+          close: Date.parse(bar.eventAt) === openMs + (origin - 30) * 60_000 ? 100 : 100.2,
+        })),
+      },
+      query,
+    )
+    const { xenonHistory, equityShortEligibility } = v59SessionFixture(
+      query.candidateSymbols,
+      accountId,
+      observedAt,
+      openMs,
+      true,
+      true,
+    )
+    const draft = nativeJevCycleDraft(protocol, calendar, accountId, 'a'.repeat(64))
+    const observation = Result.getOrThrow(
+      makeJevObservation({
+        cycleId: draft.identity.cycleId,
+        authorityGenerationHash: 'b'.repeat(64),
+        portfolio,
+        protocol,
+        snapshot,
+        xenonHistory,
+        equityShortEligibility,
+      }),
+    )
+    const owned = Result.getOrThrow(ownJevObservation(observation.payload))
+    const baseline = Result.getOrThrow(evaluateXenonPlanWithFullBasket(owned.verified, { graceMinutes: 2 }))
+    const enterOrder = baseline.orders.find((o) => o.action === 'ENTER')!
+    const closedAt = new Date(Date.parse(snapshot.manifest.rangeEndAt) - 5 * 60_000).toISOString()
+    const flags: BaynFeatureFlags = { xenonTripleRisk: true, xenonObservedRanking: true }
+    const recordedFlags = formatRecordedEntryFeatureFlags(flags)
+    const expiresAt = new Date(Date.parse(observedAt) + protocol.inferenceValidityMs).toISOString()
+
+    const newBatch = Result.getOrThrow(
+      prepareJevTradingSignalBatch(owned, expiresAt, JevBatchPlanVersion.V8, {
+        featureFlags: flags,
+        sessionClosedRoundTrips: [
+          { symbol: enterOrder.symbol, side: enterOrder.side, netPnlMicros: '-1000000', closedAt },
+        ],
+      }),
+    )
+    const { batchId: _id, featureFlags: _omit, ...legacyMaterial } = newBatch.plan
+    const legacyPlan = Result.getOrThrow(makeJevBatchPlan(legacyMaterial))
+    const decisionHash = 'd'.repeat(64)
+    const legacyCycleId = legacyPlan.cycleId
+    const otherCycleId = 'e'.repeat(64)
+    const otherObs = Result.getOrThrow(
+      makeJevObservation({
+        cycleId: otherCycleId,
+        authorityGenerationHash: 'b'.repeat(64),
+        portfolio,
+        protocol,
+        snapshot,
+        xenonHistory,
+        equityShortEligibility,
+      }),
+    )
+    const otherOwned = Result.getOrThrow(ownJevObservation(otherObs.payload))
+    const otherNewBatch = Result.getOrThrow(
+      prepareJevTradingSignalBatch(otherOwned, expiresAt, JevBatchPlanVersion.V8, {
+        featureFlags: flags,
+        sessionClosedRoundTrips: [
+          { symbol: enterOrder.symbol, side: enterOrder.side, netPnlMicros: '-1000000', closedAt },
+        ],
+      }),
+    )
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          const fs = yield* FileSystem.FileSystem
+          const paths = yield* Path.Path
+          const directory = yield* fs.makeTempDirectoryScoped({ prefix: 'bayn-study-v60-' })
+          yield* sql.unsafe(`CREATE SCHEMA ${schema}`)
+          yield* Effect.addFinalizer(() => sql.unsafe(`DROP SCHEMA ${schema} CASCADE`).pipe(Effect.orDie))
+          yield* createStudyExportTables(sql)
+          yield* sql`INSERT INTO intraday_candidate_observations VALUES
+            (${observation.contentHash}, ${sql.json(observation.payload)}),
+            (${otherObs.contentHash}, ${sql.json(otherObs.payload)})`
+          yield* sql`INSERT INTO autonomous_cycles VALUES
+            (${legacyCycleId}, ${accountId}, ${sessionDate}::date, 'jev', ${draft.identity.strategyProtocolHash}, 'BLOCKED', ${decisionHash}),
+            (${otherCycleId}, ${accountId}, ${sessionDate}::date, 'jev', ${draft.identity.strategyProtocolHash}, 'BLOCKED', NULL)`
+          yield* sql`INSERT INTO autonomous_cycle_shadow_decisions VALUES (
+            ${legacyCycleId}, ${decisionHash},
+            ${sql.json({
+              strategyDecision: {
+                schemaVersion: 'bayn.jev-entry-target.v7',
+                featureFlags: recordedFlags,
+                evidence: { batchPlan: { batchId: legacyPlan.batchId } },
+              },
+            })},
+            ${observedAt}::timestamptz, 'bayn.paper-cycle-decision.v2'
+          )`
+          yield* sql`INSERT INTO jev_batch_plans VALUES
+            (${legacyPlan.batchId}, ${legacyCycleId}, ${legacyPlan.observationHash}, ${sql.json(legacyPlan)}),
+            (${otherNewBatch.plan.batchId}, ${otherCycleId}, ${otherNewBatch.plan.observationHash}, ${sql.json(otherNewBatch.plan)})`
+          // Exported batches.ndjson must verify both legacy (decision-bound) and new (plan-bound) V60 batches.
+          // Companion opportunity export rejects the minimal synthetic shadow doc, which proves batches.ndjson lines were verified & written first.
+          const outDir = paths.join(directory, 'v60')
+          yield* Effect.result(exportJevStudySession(sql, accountId, sessionDate, outDir))
+          const lines = (yield* fs.readFileString(paths.join(outDir, 'batches.ndjson')))
+            .trimEnd()
+            .split('\n')
+            .map((line) => JSON.parse(line))
+          expect(lines).toHaveLength(3)
+          for (const exportedRow of lines.slice(1)) {
+            expect(exportedRow.featureFlags).toEqual(recordedFlags)
+            const reproduced = Result.getOrThrow(
+              reproduceJevStudyBatchEvidence(exportedRow.observation, exportedRow.plan, {
+                featureFlags: exportedRow.featureFlags,
+              }),
+            )
+            expect(reproduced.plan.batchId).toBe(exportedRow.batchId)
+          }
+
+          // Cross-batch isolation: a different legacy batch in the same cycle must NOT inherit decision.featureFlags.
+          yield* sql`DELETE FROM jev_batch_plans WHERE batch_id = ${otherNewBatch.plan.batchId}`
+          yield* sql`DELETE FROM autonomous_cycles WHERE cycle_id = ${otherCycleId}`
+          const crossObs = Result.getOrThrow(
+            makeJevObservation({
+              cycleId: legacyCycleId,
+              authorityGenerationHash: 'c'.repeat(64),
+              portfolio,
+              protocol,
+              snapshot,
+              xenonHistory,
+              equityShortEligibility,
+            }),
+          )
+          const crossOwned = Result.getOrThrow(ownJevObservation(crossObs.payload))
+          const crossBatch = Result.getOrThrow(
+            prepareJevTradingSignalBatch(crossOwned, expiresAt, JevBatchPlanVersion.V8, {
+              featureFlags: flags,
+              sessionClosedRoundTrips: [
+                { symbol: enterOrder.symbol, side: enterOrder.side, netPnlMicros: '-1000000', closedAt },
+              ],
+            }),
+          )
+          const { batchId: _cb, featureFlags: _cf, ...crossMaterial } = crossBatch.plan
+          const otherLegacy = Result.getOrThrow(makeJevBatchPlan(crossMaterial))
+          expect(otherLegacy.batchId).not.toBe(legacyPlan.batchId)
+          yield* sql`INSERT INTO intraday_candidate_observations VALUES (${crossObs.contentHash}, ${sql.json(crossObs.payload)})`
+          yield* sql`INSERT INTO jev_batch_plans VALUES
+            (${otherLegacy.batchId}, ${legacyCycleId}, ${otherLegacy.observationHash}, ${sql.json(otherLegacy)})`
+          const crossDir = paths.join(directory, 'v60-cross')
+          expect(
+            Result.isFailure(yield* Effect.result(exportJevStudySession(sql, accountId, sessionDate, crossDir))),
+          ).toBe(true)
+          expect(yield* fs.exists(paths.join(crossDir, 'receipt.json'))).toBe(false)
+        }),
+      ).pipe(
+        Effect.provide(
+          PostgresClientLive(
+            {
+              operationTimeoutMs: 30_000,
+              postgres: { url: Redacted.make(url.toString()), tls: false, caPath: '/unused' },
+            },
+            { maxConnections: 1, applicationName: `bayn-study-v60-${schema}` },
           ).pipe(Layer.provideMerge(NodeServices.layer)),
         ),
       ),

@@ -3606,6 +3606,132 @@ describe('Kafka bootstrap and scoped consumption', () => {
     )
     expect(transport.closeCount).toBe(1)
   })
+
+  test('Webull MQTT tick and quote arrivals are accepted without emitting MarketChangeReason.Data wakeups', async () => {
+    const webullTopic = 'dorvud.webull.raw.v1'
+    const sessionId = '44444444-4444-4444-8444-444444444444'
+    const webullUniverse: StreamingUniverse = {
+      ...universe,
+      topics: { ...universe.topics, webullBars: webullTopic },
+    }
+    const encodeVarint = (value: number | bigint): number[] => {
+      let remaining = BigInt(value)
+      const out: number[] = []
+      while (remaining >= 0x80n) {
+        out.push(Number((remaining & 0x7fn) | 0x80n))
+        remaining >>= 7n
+      }
+      out.push(Number(remaining))
+      return out
+    }
+    const pbBytes = (fieldNumber: number, payload: Uint8Array): Buffer =>
+      Buffer.concat([
+        Buffer.from(encodeVarint((fieldNumber << 3) | 2)),
+        Buffer.from(encodeVarint(payload.byteLength)),
+        Buffer.from(payload),
+      ])
+    const pbString = (fieldNumber: number, value: string): Buffer => pbBytes(fieldNumber, Buffer.from(value, 'utf-8'))
+    const mqttRecord = (offset: string, topic: 'tick' | 'quote', providerMessageAtMs: number, receivedAtMs: number) => {
+      const basic = Buffer.concat([
+        pbString(1, 'AAPL'),
+        pbString(2, 'inst-AAPL'),
+        pbString(3, String(providerMessageAtMs)),
+        pbString(4, 'RTH'),
+      ])
+      const level = (fieldNumber: number, pair: readonly [string, string]) =>
+        pbBytes(fieldNumber, Buffer.concat([pbString(1, pair[0]), pbString(2, pair[1])]))
+      const payload =
+        topic === 'tick'
+          ? Buffer.concat([
+              pbBytes(1, basic),
+              pbString(2, '10:30:00'),
+              pbString(3, '100.50'),
+              pbString(4, '200'),
+              pbString(5, 'B'),
+            ])
+          : Buffer.concat([pbBytes(1, basic), level(2, ['100.55', '100']), level(3, ['100.50', '300'])])
+      return {
+        topic: webullTopic,
+        partition: 0,
+        offset,
+        timestampMs: receivedAtMs,
+        leaderEpoch: 1,
+        value: JSON.stringify({
+          version: 1,
+          provider: 'webull',
+          feed: 'nasdaq_basic',
+          captureId: `8e8cfeb4-538f-42bd-b2bf-${offset.padStart(12, '0')}`,
+          receivedAt: new Date(receivedAtMs).toISOString(),
+          source: { type: 'mqtt', sessionId, topic },
+          payloadBase64: payload.toString('base64'),
+          payloadSha256: sha256(payload),
+        }),
+      }
+    }
+    const baseMs = Date.parse('2026-09-11T14:30:05.000Z')
+    const bounds = [...positions('0'), { topic: webullTopic, partition: 0, offset: '0' }]
+    const transport = new FakeTransport()
+    transport.offsets = async (topics) => bounds.filter((position) => topics.includes(position.topic))
+    transport.drained = bounds
+    const captured: NativeArrivalObservation[] = []
+    const reasons: MarketChangeReason[] = []
+    await program(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(baseMs)
+        const ready = yield* Deferred.make<void>()
+        const projection = yield* makeKafkaMarketProjection(
+          config,
+          [webullUniverse],
+          () => transport,
+          undefined,
+          () =>
+            Effect.succeed({
+              flush: Effect.void,
+              observe: (observation) =>
+                Effect.sync(() => {
+                  captured.push(observation)
+                }),
+              status: () => ({
+                captureId: '0'.repeat(64),
+                status: 'RECORDING',
+                observedConsumerSequence: captured.length,
+                durableConsumerSequence: 0,
+                queuedCompressedBytes: 0,
+                failure: null,
+                failureSnapshot: null,
+              }),
+            }),
+          {
+            changed: (reason) =>
+              Effect.sync(() => {
+                reasons.push(reason)
+                if (reason === MarketChangeReason.Ready) Deferred.doneUnsafe(ready, Exit.void)
+              }),
+          },
+        )
+        yield* TestClock.adjust('1 second')
+        yield* Deferred.await(ready)
+        const nowMs = yield* Clock.currentTimeMillis
+        transport.send(mqttRecord('0', 'tick', nowMs - 200, nowMs - 100))
+        transport.send(mqttRecord('1', 'quote', nowMs - 150, nowMs - 50))
+        transport.drained = bounds.map((position) =>
+          position.topic === webullTopic ? { ...position, offset: '2' } : position,
+        )
+        yield* TestClock.adjust('1 second')
+        while (captured.length < 2) yield* Effect.yieldNow
+        expect(captured.map((item) => item.disposition)).toEqual([
+          CaptureDisposition.Accepted,
+          CaptureDisposition.Accepted,
+        ])
+        expect(reasons.filter((reason) => reason === MarketChangeReason.Data)).toHaveLength(0)
+        const cut = yield* projection.read
+        const aaplMqtt = cut.projection.webull.mqtt.get('AAPL')
+        expect(aaplMqtt?.ticks).toHaveLength(1)
+        expect(aaplMqtt?.quotes).toHaveLength(1)
+      }),
+    )
+    expect(transport.closeCount).toBe(1)
+  })
 })
 
 test('startup bootstrap paces fail-incomplete capture on slow progressing appends while live Ready never blocks reads', async () => {

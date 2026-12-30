@@ -27,12 +27,16 @@ import { validateResearchApprovalKey } from '../research-inference/approval'
 import { hashResearch, ResearchError, ResearchPolicySchema } from '../research-inference/contract'
 import { makeResearchRunner } from '../research-inference/runner'
 import { makeResearchStore } from '../research-inference/store'
-import { makeConfiguredTelemetryRuntimeLayer, telemetryRuntimeConfig } from '../telemetry'
+import { decodeOtlpMetricsEndpoint, makeConfiguredTelemetryRuntimeLayer, telemetryRuntimeConfig } from '../telemetry'
 import { acquireRestateHttp2Server } from './restate-http2-server'
 import { decodeRestateRequestIdentityKeys } from './restate-identity'
 import { bootstrapJevRehearsal, makeBaynJevRehearsal } from './restate-jev-rehearsal'
 import { makeBaynResearchRun } from './restate-research-run'
-import { acquireRestateTelemetry, currentOpenTelemetryParentSpan } from './restate-telemetry'
+import {
+  acquireRestateTelemetry,
+  createRestateLoggerTransport,
+  currentOpenTelemetryParentSpan,
+} from './restate-telemetry'
 
 export const researchServerConfig = Config.all({
   port: Config.Port('PORT').pipe(Config.withDefault(9080)),
@@ -93,6 +97,21 @@ export const configuredJevRehearsal = (sourceRevision: string) =>
       return yield* new ResearchError({ message: 'Jev rehearsal requires the existing provider identity' })
     return makeJevRehearsalProbe(key, proxy)
   })
+
+export const researchMetricsEndpoint = (candidate: string | undefined) => {
+  const endpoint = decodeOtlpMetricsEndpoint(candidate)
+  if (endpoint._tag === 'Invalid') {
+    return Effect.logWarning('Bayn research OTLP metrics are disabled because their endpoint is invalid').pipe(
+      Effect.annotateLogs({ reason: endpoint.reason }),
+      Effect.as(undefined),
+    )
+  }
+  return Effect.succeed(
+    endpoint._tag === 'Configured'
+      ? endpoint.url
+      : 'http://observability-mimir-gateway.observability.svc.cluster.local/otlp/v1/metrics',
+  )
+}
 
 export const researchServerProgram = Effect.gen(function* () {
   const config = yield* researchServerConfig
@@ -174,29 +193,38 @@ export const researchServerProgram = Effect.gen(function* () {
       telemetry.hooks,
     )
     yield* acquireRestateHttp2Server(
-      createServer(restate.createEndpointHandler({ services: [workflow, rehearsal], identityKeys: [...identityKeys] })),
+      createServer(
+        restate.createEndpointHandler({
+          services: [workflow, rehearsal],
+          identityKeys: [...identityKeys],
+          logger: createRestateLoggerTransport('bayn-research'),
+        }),
+      ),
       config.port,
     )
     if (probe !== null)
       yield* bootstrapJevRehearsal(config.ingressOrigin, config.sourceRevision).pipe(Effect.forkScoped)
     return yield* Effect.never
   })
+  const metricsUrl = yield* researchMetricsEndpoint(telemetryConfig.metricsEndpoint)
   return yield* serve.pipe(
     // @effect-diagnostics-next-line strictEffectProvide:off -- isolated server owns its HTTP and database resource scopes
     Effect.provide(
       Layer.mergeAll(
-        OtlpMetrics.layer({
-          url: 'http://observability-mimir-gateway.observability.svc.cluster.local/otlp/v1/metrics',
-          resource: {
-            serviceName: 'bayn-research',
-            serviceVersion: config.sourceRevision,
-            ...(telemetryConfig.instanceId === undefined
-              ? {}
-              : { attributes: { 'service.instance.id': telemetryConfig.instanceId } }),
-          },
-          exportInterval: '30 seconds',
-          shutdownTimeout: '3 seconds',
-        }).pipe(Layer.provide(Layer.mergeAll(NodeHttpClient.layerNodeHttp, OtlpSerialization.layerProtobuf))),
+        metricsUrl === undefined
+          ? Layer.empty
+          : OtlpMetrics.layer({
+              url: metricsUrl,
+              resource: {
+                serviceName: 'bayn-research',
+                serviceVersion: config.sourceRevision,
+                ...(telemetryConfig.instanceId === undefined
+                  ? {}
+                  : { attributes: { 'service.instance.id': telemetryConfig.instanceId } }),
+              },
+              exportInterval: '30 seconds',
+              shutdownTimeout: '3 seconds',
+            }).pipe(Layer.provide(Layer.mergeAll(NodeHttpClient.layerNodeHttp, OtlpSerialization.layerProtobuf))),
         NodeHttpClient.layerNodeHttp,
         NodeServices.layer,
         PostgresClientLive(

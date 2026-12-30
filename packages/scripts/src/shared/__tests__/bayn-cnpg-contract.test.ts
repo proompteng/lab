@@ -176,6 +176,7 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
     effective_cache_size: '6GB',
     work_mem: '16MB',
     random_page_cost: '1.5',
+    min_wal_size: '4GB',
     max_wal_size: '12GB',
     checkpoint_timeout: '15min',
     checkpoint_completion_target: '0.9',

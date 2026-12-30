@@ -2105,4 +2105,47 @@ describe('execution with the native reconciliation cache', () => {
     expect(cancelled).toBe(true)
     expect(posts).toBe(0)
   })
+  test('overlaps broker confirmation and final risk-context read concurrently inside the writer fence', async () => {
+    const { fixture, cache, deps } = setup()
+    await Effect.runPromise(cache.record(nativeBrokerStateFixture(cachedBrokerStateFixture(brokerAccount()))))
+    let posts = 0
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const brokerEntered = yield* Deferred.make<void>()
+        const riskEntered = yield* Deferred.make<void>()
+        const baseProjection = submissionProjectionFixture(deps.brokerRead).projection!
+        const exit = yield* authorizeCachedFinalBrokerSubmit(
+          fixture.authority,
+          fixture.intent,
+          Effect.sync(() => {
+            posts += 1
+          }),
+          {
+            ...deps,
+            brokerRead: {
+              ...deps.brokerRead,
+              projection: {
+                ...baseProjection,
+                fresh: {
+                  ...baseProjection.fresh,
+                  assetBySymbol: (symbol, purpose) =>
+                    Deferred.succeed(brokerEntered, undefined).pipe(
+                      Effect.andThen(Deferred.await(riskEntered)),
+                      Effect.andThen(baseProjection.fresh.assetBySymbol(symbol, purpose)),
+                    ),
+                },
+              },
+            },
+            readFinalExecutionRiskContext: (at, committedIntentId) =>
+              Deferred.succeed(riskEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(brokerEntered)),
+                Effect.andThen(deps.readFinalExecutionRiskContext(at, committedIntentId)),
+              ),
+          },
+        ).pipe(Effect.timeout('2 seconds'), Effect.exit)
+        expect(Exit.isSuccess(exit)).toBe(true)
+      }),
+    )
+    expect(posts).toBe(1)
+  })
 })
