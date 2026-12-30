@@ -1,5 +1,6 @@
 import { quantizeInstrumentPriceMicros } from '../../broker/alpaca-price'
 import type { PortfolioRiskCluster } from '../../jev/portfolio-risk-allocator'
+import { allocateF1NeutralRiskBasket, type F1JointLegInput } from './f1-neutral-risk-allocation'
 import {
   OBSERVED_P2_RANKING_CONFIG,
   observedSideLiquidity,
@@ -23,6 +24,7 @@ export type { XenonObservedBarWindowStats, XenonObservedP2Input, XenonObservedQu
 
 export type XenonCluster = PortfolioRiskCluster | 'OTHER'
 export type XenonOrderSide = 'LONG' | 'SHORT'
+export type XenonF1AllocationMode = 'legacy_fixed' | 'neutral_risk'
 
 export const XENON_ORDER_TAGS = Object.freeze([
   'F1_DIR_SEMI',
@@ -480,6 +482,8 @@ const arraysEqual = (a: readonly string[] | null, b: readonly string[]): boolean
 export class XenonIntradayCorePlanner {
   readonly policy: XenonIntradayCorePolicy
   private readonly sizing: XenonEffectiveSizingLimits
+  private readonly f1AllocationMode: XenonF1AllocationMode
+  private readonly f1GrossCapUsd: number | undefined
   private readonly candidateSymbolSet: ReadonlySet<string>
   private histCloses: number[][] = []
   private histRanges: number[][] = []
@@ -503,9 +507,18 @@ export class XenonIntradayCorePlanner {
   private lastObservedAtr10Bps: readonly number[] | null = null
   private lastObservedP2: XenonObservedP2Selection | undefined
 
-  constructor(policy: XenonIntradayCorePolicy, options?: { readonly riskMultiplier?: XenonRiskMultiplier }) {
+  constructor(
+    policy: XenonIntradayCorePolicy,
+    options?: {
+      readonly riskMultiplier?: XenonRiskMultiplier
+      readonly f1AllocationMode?: XenonF1AllocationMode
+      readonly f1GrossCapUsd?: number
+    },
+  ) {
     this.policy = policy
     this.sizing = resolveXenonEffectiveSizingLimits(policy, options?.riskMultiplier ?? XENON_BASE_RISK_MULTIPLIER)
+    this.f1AllocationMode = options?.f1AllocationMode ?? 'legacy_fixed'
+    this.f1GrossCapUsd = options?.f1GrossCapUsd
     this.candidateSymbolSet = new Set(policy.candidateSymbols)
   }
 
@@ -1185,6 +1198,78 @@ export class XenonIntradayCorePlanner {
           !orders.some((order) => order.action === 'ENTER' && order.tag !== 'F1_MEGA_HEDGE')
         ) {
           return []
+        }
+        if (this.f1AllocationMode === 'neutral_risk') {
+          const enters = orders.filter((order): order is XenonPlannedEnterOrder => order.action === 'ENTER')
+          const hasEnterHedge = enters.some((order) => order.tag === 'F1_MEGA_HEDGE')
+          const hasEnterDir = enters.some((order) => order.tag !== 'F1_MEGA_HEDGE')
+          if (hasEnterHedge && hasEnterDir) {
+            const symIdxByName = new Map<string, number>(this.symbols.map((meta, idx) => [meta.symbol, idx]))
+            const jointInputs: F1JointLegInput[] = []
+            let canBuildInputs = true
+            for (const enter of enters) {
+              const si = symIdxByName.get(enter.symbol)
+              const meta = si === undefined ? undefined : this.symbols[si]
+              const px = si === undefined ? undefined : cm[si]
+              if (si === undefined || meta === undefined || px === undefined || !Number.isFinite(px) || px <= 0) {
+                canBuildInputs = false
+                break
+              }
+              const obsLiq = obsQuotes === undefined ? null : observedSideLiquidity(obsQuotes[si], enter.side === 'LONG' ? 1 : -1)
+              const halfSpreadBps = obsLiq !== null ? obsLiq.halfSpreadBps : meta.baseHalfSpreadBps
+              const stopPct = enter.bracketMicros.stopDistanceBps / 10_000
+              const maxNotionalUsd = ((this.sizing.riskBudgetBps / 10_000) * this.equityUsd) / stopPct
+              jointInputs.push({
+                symbol: enter.symbol,
+                tag: enter.tag,
+                side: enter.side,
+                baselineNotionalUsd: enter.notionalUsd,
+                maxNotionalUsd,
+                atr10Bps: atr[si] ?? 240.0,
+                halfSpreadBps,
+                priorCloses: this.histCloses.map((row) => row[si] ?? null),
+              })
+            }
+            if (canBuildInputs) {
+              const grossBudgetUsd = Math.min(
+                this.sizing.f1GrossBudgetEquityFraction * this.equityUsd,
+                this.f1GrossCapUsd ?? Number.POSITIVE_INFINITY,
+              )
+              const allocated = allocateF1NeutralRiskBasket({
+                legs: jointInputs,
+                netBudgetUsd: this.sizing.f1NetBudgetEquityFraction * this.equityUsd,
+                grossBudgetUsd,
+                minOrderNotionalUsd: this.policy.minOrderNotionalUsd,
+              })
+              if (allocated.applied) {
+                const rebuilt: XenonPlannedOrder[] = []
+                let allBuilt = true
+                for (let i = 0; i < enters.length; i++) {
+                  const enter = enters[i]!
+                  const legAlloc = allocated.legs[i]!
+                  const si = symIdxByName.get(enter.symbol)!
+                  const px = cm[si]!
+                  const rebuiltOrder = this.makeEnterOrder(
+                    enter.symbol,
+                    enter.side === 'LONG' ? 1 : -1,
+                    legAlloc.allocatedNotionalUsd,
+                    px,
+                    enter.maxHoldMinutes,
+                    enter.tag,
+                    enter.bracketMicros.stopDistanceBps,
+                  )
+                  if (rebuiltOrder === null) {
+                    allBuilt = false
+                    break
+                  }
+                  rebuilt.push(rebuiltOrder)
+                }
+                if (allBuilt && rebuilt.length === enters.length) {
+                  return rebuilt
+                }
+              }
+            }
+          }
         }
         return orders
       }

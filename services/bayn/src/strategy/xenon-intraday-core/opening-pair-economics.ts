@@ -21,6 +21,8 @@ export const evaluateFundedF1Pair = (input: {
   readonly dirSide: 'LONG' | 'SHORT'
   readonly hedgeNotionalMicros: bigint
   readonly dirNotionalMicros: bigint
+  readonly hedgeExposureNotionalMicros?: bigint | undefined
+  readonly dirExposureNotionalMicros?: bigint | undefined
   readonly unfilledHedgeNotionalMicros?: bigint | undefined
   readonly minOrderNotionalMicros?: bigint | undefined
 }): FundedF1PairEvaluation => {
@@ -29,6 +31,8 @@ export const evaluateFundedF1Pair = (input: {
     dirSide,
     hedgeNotionalMicros,
     dirNotionalMicros,
+    hedgeExposureNotionalMicros,
+    dirExposureNotionalMicros,
     unfilledHedgeNotionalMicros,
     minOrderNotionalMicros,
   } = input
@@ -38,7 +42,15 @@ export const evaluateFundedF1Pair = (input: {
   if (hedgeNotionalMicros <= 0n || dirNotionalMicros <= 0n) {
     return { admitted: false, reason: 'ABSENT_OR_ORPHAN_LEG' }
   }
-  if (hedgeNotionalMicros >= dirNotionalMicros) {
+  const worstHedge =
+    hedgeExposureNotionalMicros !== undefined && hedgeExposureNotionalMicros > hedgeNotionalMicros
+      ? hedgeExposureNotionalMicros
+      : hedgeNotionalMicros
+  const worstDir =
+    dirExposureNotionalMicros !== undefined && dirExposureNotionalMicros < dirNotionalMicros
+      ? dirExposureNotionalMicros
+      : dirNotionalMicros
+  if (hedgeNotionalMicros >= dirNotionalMicros || worstHedge >= worstDir) {
     return { admitted: false, reason: 'HEDGE_REVERSES_OR_ZEROES_NET' }
   }
   if (

@@ -326,12 +326,14 @@ export const selectFundedXenonBasket = (
               }
             }
           }
-        } else if (
-          heldDirAnyUnderfilled &&
-          heldDirPlannedMicros > 0n &&
-          heldDirFillNotionalMicros < heldDirPlannedMicros
-        ) {
-          heldCapPpb = minBigInt(heldCapPpb, (heldDirFillNotionalMicros * BASKET_SCALE_DENOM) / heldDirPlannedMicros)
+        } else if (heldDirOrders.length > 0 && heldDirPlannedMicros > 0n) {
+          const effectiveHeldDirMicros = minBigInt(heldDirFillNotionalMicros, heldDirExposureMicros)
+          if (
+            (heldDirAnyUnderfilled && heldDirFillNotionalMicros < heldDirPlannedMicros) ||
+            (heldDirExposureMicros < heldDirFillNotionalMicros && effectiveHeldDirMicros < heldDirPlannedMicros)
+          ) {
+            heldCapPpb = minBigInt(heldCapPpb, (effectiveHeldDirMicros * BASKET_SCALE_DENOM) / heldDirPlannedMicros)
+          }
         }
       } else {
         for (const order of heldBasketOrders) {
@@ -401,6 +403,8 @@ export const selectFundedXenonBasket = (
           let sumOpenRisk = 0n
           let fundedHedgeNotionalMicros = 0n
           let fundedDirNotionalMicros = 0n
+          let fundedHedgeExposureMicros = 0n
+          let fundedDirExposureMicros = 0n
           let prefixNetAtEntry = heldNetMicros
           let prefixNetAtExposure = heldNetMicros
           let fitsPrefixNet = true
@@ -472,8 +476,13 @@ export const selectFundedXenonBasket = (
             sumBp += legBpMicros
             sumOpenRisk += legOpenRiskMicros
             if (isF1Plan) {
-              if (order.tag === 'F1_MEGA_HEDGE') fundedHedgeNotionalMicros += legEntryNotionalMicros
-              else fundedDirNotionalMicros += legEntryNotionalMicros
+              if (order.tag === 'F1_MEGA_HEDGE') {
+                fundedHedgeNotionalMicros += legEntryNotionalMicros
+                fundedHedgeExposureMicros += maxBigInt(legEntryNotionalMicros, legExposureMicros)
+              } else {
+                fundedDirNotionalMicros += legEntryNotionalMicros
+                fundedDirExposureMicros += minBigInt(legEntryNotionalMicros, legExposureMicros)
+              }
             }
             prefixNetAtEntry += order.side === 'SHORT' ? -legEntryNotionalMicros : legEntryNotionalMicros
             prefixNetAtExposure += order.side === 'SHORT' ? -legExposureMicros : legExposureMicros
@@ -502,6 +511,8 @@ export const selectFundedXenonBasket = (
             fitsAggregate,
             fundedHedgeNotionalMicros,
             fundedDirNotionalMicros,
+            fundedHedgeExposureMicros,
+            fundedDirExposureMicros,
           }
         })
 
@@ -509,6 +520,8 @@ export const selectFundedXenonBasket = (
       const f1PairAdmitted = (candidate: {
         readonly fundedHedgeNotionalMicros: bigint
         readonly fundedDirNotionalMicros: bigint
+        readonly fundedHedgeExposureMicros: bigint
+        readonly fundedDirExposureMicros: bigint
       }) =>
         !isF1Plan ||
         (f1HedgeOrder !== undefined &&
@@ -519,6 +532,8 @@ export const selectFundedXenonBasket = (
             dirSide: f1DirSide,
             hedgeNotionalMicros: heldHedgeExposureMicros + candidate.fundedHedgeNotionalMicros,
             dirNotionalMicros: heldDirExposureMicros + candidate.fundedDirNotionalMicros,
+            hedgeExposureNotionalMicros: heldHedgeExposureMicros + candidate.fundedHedgeExposureMicros,
+            dirExposureNotionalMicros: heldDirExposureMicros + candidate.fundedDirExposureMicros,
             ...(isHeld(f1HedgeOrder)
               ? {}
               : {

@@ -23,6 +23,7 @@ import {
   maxRollingXenonMinuteExclusive,
   rollingXenonSchedule,
   XENON_BASE_RISK_MULTIPLIER,
+  XENON_TRIPLE_RISK_MULTIPLIER,
   xenonFlattenMinute,
   xenonP2ExitMinute,
   type XenonRiskMultiplier,
@@ -31,6 +32,7 @@ import { usesRollingXenon } from './protocol-features'
 import { resolveXenonRiskScaleSelection, usesReconciledXenonBaskets } from './protocol-schema'
 import {
   XenonIntradayCorePlanner,
+  type XenonF1AllocationMode,
   type XenonObservedBarWindowStats,
   type XenonObservedQuote,
   type XenonOpenPosition,
@@ -39,6 +41,7 @@ import {
   type XenonPlannedOrder,
   usdToMicros,
 } from '../strategy/xenon-intraday-core/signals'
+import { xenonPaperEntryLimits } from './xenon-capital'
 import { JevContractError } from './contract'
 import type { JevPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
@@ -126,6 +129,7 @@ export const effectiveXenonRiskMultiplier = (
 export interface XenonSignalOptions extends SessionReentrySourceOptions {
   readonly graceMinutes?: XenonGraceMinutes
   readonly featureFlags?: BaynFeatureFlags
+  readonly f1AllocationMode?: XenonF1AllocationMode
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
   readonly eligibleCandidate?: (symbol: string, side?: XenonOrderSide) => boolean
 }
@@ -648,7 +652,20 @@ export const evaluateXenonPlanWithFullBasket = (
     histDvols.push(dollarVolumes)
   }
   const riskMultiplier = effectiveXenonRiskMultiplier(protocol, options?.featureFlags)
-  const planner = new XenonIntradayCorePlanner(policy, { riskMultiplier })
+  const planner =
+    options?.f1AllocationMode === 'neutral_risk'
+      ? new XenonIntradayCorePlanner(policy, {
+          riskMultiplier,
+          f1AllocationMode: 'neutral_risk',
+          f1GrossCapUsd:
+            Number(
+              xenonPaperEntryLimits(
+                BigInt(portfolio.brokerState.account.equityMicros),
+                riskMultiplier === XENON_TRIPLE_RISK_MULTIPLIER,
+              ).maxGrossExposureMicros,
+            ) / 1_000_000,
+        })
+      : new XenonIntradayCorePlanner(policy, { riskMultiplier })
   planner.importHistory({ histCloses, histRanges, histDvols, lastSymbols: v52CandidateSymbols })
   planner.onSessionStart({
     date: sessionDate,
