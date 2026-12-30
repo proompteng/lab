@@ -303,7 +303,8 @@ export const validateResearchCapitalRiskPolicy = (
       request.riskPolicyHash,
     )
     if (Result.isFailure(policy)) {
-      const contract = makeBuildContractRiskPolicy(strategyTradingProtocol(plan.strategy).universe).pipe(
+      const tradingProtocol = strategyTradingProtocol(plan.strategy)
+      const contract = makeBuildContractRiskPolicy(tradingProtocol.universe, tradingProtocol).pipe(
         Result.flatMap(canonicalHashV1Result),
       )
       return yield* capitalActivationOperationalError(

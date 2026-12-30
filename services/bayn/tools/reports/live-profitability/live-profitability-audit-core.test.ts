@@ -1240,7 +1240,13 @@ test('attributes Xenon v2d per-tag P&L, pre/post-submit skip reasons, and 6-stag
   expect(missingStart.sessions[0]?.entries.every((entry) => !('riskRemainingAtSubmitStartMs' in entry))).toBe(true)
   expect(session.byTag).toEqual(
     expect.arrayContaining([
-      expect.objectContaining({ tag: 'F1_DIR_SEMI', entries: 1, fills: 2, netRealizedMicros: '19500000' }),
+      expect.objectContaining({
+        tag: 'F1_DIR_SEMI',
+        entries: 1,
+        fills: 2,
+        afterDirectFeesMicros: '19500000',
+        netRealizedMicros: null,
+      }),
       expect.objectContaining({ tag: 'F3_W1B_ETF', entries: 1, fills: 0 }),
     ]),
   )
@@ -1580,7 +1586,7 @@ test('computes Dec 23-shaped Xenon matched-decision attribution, concentration, 
         realizedMicros: '-188340000',
       }),
     ],
-    postedFeeDebitMicros: '250000',
+    postedFeeDebitMicros: '2390000',
     pendingFees: 0,
     market: { bars: [], quotes: [] },
   }
@@ -1588,6 +1594,27 @@ test('computes Dec 23-shaped Xenon matched-decision attribution, concentration, 
   const audit = analyzeProfitability(wrap(dec23Session))
   const s = audit.sessions[0]!
   expect(s.metrics.realizedMicros).toBe('671520000')
+  expect(s.metrics.netRealizedMicros).toBe('669130000')
+  expect(s.xenonAttribution?.byBasket).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        family: 'P2_MID',
+        entryKind: 'SAME_SIDE_REENTRY',
+        grossRealizedMicros: '583440000',
+        policy: null,
+      }),
+      expect.objectContaining({
+        family: 'P2_MID',
+        entryKind: 'OPPOSITE_SIDE_REENTRY',
+        grossRealizedMicros: '-188340000',
+        policy: null,
+      }),
+      expect.objectContaining({ family: 'F1', entryKind: 'NO_FILL', entries: 1, fills: 0, grossRealizedMicros: '0' }),
+    ]),
+  )
+  expect(s.xenonAttribution?.byPolicy).toMatchObject([
+    { policy: null, entries: 5, fills: 8, grossRealizedMicros: '671520000' },
+  ])
   expect(s.xenonAttribution?.byPhase.openingBasket).toMatchObject({
     grossRealizedMicros: '238700000',
     filledEntries: 1,
@@ -1719,42 +1746,73 @@ test('propagates sorted unique strategyProtocolHashes and omits when absent', ()
   expect(Result.isFailure(decodeAuditInput(wrap({ ...session, strategyProtocolHashes: [hashA, hashA] })))).toBe(true)
 })
 
-test('decodes legacy AuditInput shadow fields and strips them from emitted AuditReceipt', () => {
-  const legacySession: Session = {
-    ...session,
-    entries: [
-      {
-        id: 'e-legacy-shadow',
-        sleeve: 'JEV_V59',
-        symbol: 'NVDA',
-        side: OrderSide.Buy,
-        quantityAtoms: atoms(10),
-        signalMicros: '139030000',
-        referenceMicros: '139040000',
-        holdMinutes: 149,
-        xenonTag: 'P2_MID_SEMI',
-        barCloseAt: '2026-11-27T15:00:00.000Z',
-        decidedAt: '2026-11-27T15:00:01.000Z',
-        p2SingleLegShadowSelected: true,
-        p2SingleLegShadowPolicyHash: 'a'.repeat(64),
-        p2SingleLegShadowRevisitedFilledWindow: false,
-        evidenceDriftShadow: {
-          candidateId: 'jev-v59-evidence-drift-p2-reversal.v1',
-          policyHash: 'b'.repeat(64),
-          comparisonHash: 'c'.repeat(64),
-          admitted: true,
-          rejectionKind: null,
-          rejectedSymbol: null,
-          observationAnchorKind: 'tight-quote-midpoint',
-          pricingAnchorKind: 'tight-quote-midpoint',
-          originatingSignalMinute: null,
-        },
-      },
-    ],
+test('rejects retired shadow fields in AuditInput and AuditReceipt under strictParseOptions', () => {
+  const baseEntry = {
+    id: 'e-retired-shadow',
+    sleeve: 'JEV_V59' as const,
+    symbol: 'NVDA',
+    side: OrderSide.Buy,
+    quantityAtoms: atoms(10),
+    signalMicros: '139030000',
+    referenceMicros: '139040000',
+    holdMinutes: 149,
+    xenonTag: 'P2_MID_SEMI' as const,
+    barCloseAt: '2026-11-27T15:00:00.000Z',
+    decidedAt: '2026-11-27T15:00:01.000Z',
   }
-  const decodedInput = Result.getOrThrow(decodeAuditInput(wrap(legacySession)))
+  const retiredEntryFields: readonly Record<string, unknown>[] = [
+    { p2SingleLegShadowSelected: true },
+    { p2SingleLegShadowPolicyHash: 'a'.repeat(64) },
+    { p2SingleLegShadowRevisitedFilledWindow: false },
+    {
+      evidenceDriftShadow: {
+        candidateId: 'jev-v59-evidence-drift-p2-reversal.v1',
+        policyHash: 'b'.repeat(64),
+        comparisonHash: 'c'.repeat(64),
+        admitted: true,
+        rejectionKind: null,
+        rejectedSymbol: null,
+        observationAnchorKind: 'tight-quote-midpoint',
+        pricingAnchorKind: 'tight-quote-midpoint',
+        originatingSignalMinute: null,
+      },
+    },
+  ]
+  for (const field of retiredEntryFields) {
+    expect(Result.isFailure(decodeAuditInput(wrap({ ...session, entries: [{ ...baseEntry, ...field }] })))).toBe(true)
+  }
+
+  const baseEval = {
+    id: 'j-retired-shadow',
+    cycleId: 'c1',
+    decisionHash: 'd'.repeat(64),
+    decisionStatus: 'NO_TRADE' as const,
+    symbol: 'NVDA',
+    side: OrderSide.Buy,
+    xenonTag: 'P2_MID_SEMI' as const,
+    admissionMode: 'VETO_ONLY' as const,
+    usable: true,
+    activeAdmitted: true,
+    activeReason: null,
+    convictionAdmitted: false,
+    convictionReason: 'BOTH_CORE_UNCERTAIN',
+    basketDroppedReason: null,
+    decidedAt: '2026-11-27T15:00:01.000Z',
+  }
+  for (const field of [
+    { p2SingleLegShadowSelected: true },
+    { p2SingleLegShadowPolicyHash: 'a'.repeat(64) },
+    { p2SingleLegShadowRevisitedFilledWindow: false },
+  ]) {
+    expect(Result.isFailure(decodeAuditInput(wrap({ ...session, jevEvaluations: [{ ...baseEval, ...field }] })))).toBe(
+      true,
+    )
+  }
+
+  const decodedInput = Result.getOrThrow(decodeAuditInput(wrap({ ...session, entries: [baseEntry] })))
   const report = analyzeProfitability(decodedInput)
-  const receipt = Result.getOrThrow(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(report))
+  const decodeReceipt = Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)
+  const receipt = Result.getOrThrow(decodeReceipt(report))
   const entry = receipt.sessions[0]!.entries[0]!
   expect('p2SingleLegShadowSelected' in entry).toBe(false)
   expect('p2SingleLegShadowPolicyHash' in entry).toBe(false)
@@ -1763,4 +1821,104 @@ test('decodes legacy AuditInput shadow fields and strips them from emitted Audit
   expect('evidenceDriftShadow' in receipt.sessions[0]!).toBe(false)
   expect('p2SingleLegShadow' in (receipt.sessions[0]!.xenonAttribution ?? {})).toBe(false)
   expect('realizedPairShadow' in (receipt.sessions[0]!.xenonAttribution ?? {})).toBe(false)
+
+  for (const field of retiredEntryFields) {
+    expect(
+      Result.isFailure(
+        decodeReceipt({
+          ...report,
+          sessions: [{ ...report.sessions[0]!, entries: [{ ...entry, ...field }] }],
+        }),
+      ),
+    ).toBe(true)
+  }
+  expect(
+    Result.isFailure(
+      decodeReceipt({
+        ...report,
+        sessions: [
+          { ...report.sessions[0]!, evidenceDriftShadow: { basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY' } },
+        ],
+      }),
+    ),
+  ).toBe(true)
+  const xenonSession = analyzeProfitability(
+    wrap({
+      ...session,
+      entries: [baseEntry],
+      jevEvaluations: [baseEval],
+    }),
+  )
+  expect(
+    Result.isFailure(
+      decodeReceipt({
+        ...xenonSession,
+        sessions: [
+          {
+            ...xenonSession.sessions[0]!,
+            xenonAttribution: {
+              ...xenonSession.sessions[0]!.xenonAttribution!,
+              p2SingleLegShadow: { basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY' },
+            },
+          },
+        ],
+      }),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(
+      decodeReceipt({
+        ...xenonSession,
+        sessions: [
+          {
+            ...xenonSession.sessions[0]!,
+            xenonAttribution: {
+              ...xenonSession.sessions[0]!.xenonAttribution!,
+              realizedPairShadow: { basis: 'ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY' },
+            },
+          },
+        ],
+      }),
+    ),
+  ).toBe(true)
+})
+
+test('builds xenonAttribution and skipAttribution for a skip-only JEV_V60 session', () => {
+  const day = '2026-12-29'
+  const ts = (hhmm: string) => `${day}T${hhmm}:00.000Z`
+  const audit = analyzeProfitability(
+    wrap({
+      ...session,
+      date: day,
+      dayStartAt: ts('05:00'),
+      asOf: ts('21:10'),
+      calendar: { openAt: ts('14:30'), closeAt: ts('21:00') },
+      controller: [pass(ts('15:00'))],
+      entries: [],
+      orders: [],
+      fills: [],
+      market: { bars: [], quotes: [] },
+      skippedEntries: [
+        {
+          id: 'skip-v60-1',
+          sleeve: 'JEV_V60',
+          symbol: 'NVDA',
+          side: OrderSide.Buy,
+          xenonTag: 'P2_MID_SEMI',
+          reason: EntrySkipReason.InsufficientHeadroom,
+          plannedNotionalMicros: '45000000000',
+          barCloseAt: ts('15:00'),
+          decidedAt: ts('15:00'),
+          detail: 'Portfolio position or open-risk capacity reached',
+        },
+      ],
+    }),
+  )
+  const s = audit.sessions[0]!
+  expect(s.skipAttribution).toMatchObject({
+    totalSkipped: 1,
+    byReason: { [EntrySkipReason.InsufficientHeadroom]: 1 },
+  })
+  expect(s.xenonAttribution).toBeDefined()
+  expect(s.xenonAttribution?.byPhase.rolling.entries).toBe(0)
 })

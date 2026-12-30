@@ -51,7 +51,11 @@ export const summarizeStreamingSymbol = (projection: StreamingProjection, symbol
       observedAtMs,
     ).map((entry) => entry.value)
     if (bars.length !== 30) return false
-    const match = technicalFeatureMatchesBars(value, bars)
+    const match = technicalFeatureMatchesBars(
+      value,
+      bars,
+      Math.max(value.material.windowStartMs, value.material.windowEndMs - 30 * 60_000),
+    )
     return Result.isSuccess(match) && match.success
   })
   return {

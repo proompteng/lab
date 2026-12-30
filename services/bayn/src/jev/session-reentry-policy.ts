@@ -2,14 +2,15 @@ import { Result, Schema } from 'effect'
 
 import { cryptoMaximumTakerFeeBps, type CryptoTakerFeeBps } from '../broker/crypto-fees'
 import { compareCodePoint } from '../compare'
-import { type Fill, OrderSide } from '../execution/contracts'
+import { type Fill, type Order, OrderSide } from '../execution/contracts'
 import type { ExecutionModel } from '../execution-model-contract'
-import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { compareIntradayInstants } from '../market-data/intraday/time'
 import { quantityScale } from '../quantity'
 import {
+  isIsoDate,
+  isUtcSourceTimestamp,
   NonNegativeIntegerSchema,
   PositiveIntegerSchema,
   SignedMicrosSchema,
@@ -18,11 +19,17 @@ import {
 } from '../schemas'
 import { calculateSessionFees, type FeeInput } from '../strategy/execution-model/fees'
 import { intradayExecutionModel } from '../strategy/intraday-market'
-import { accountTradingDate } from '../time'
+import { newYorkDateFromEpochMillis, parseUtcMillis } from '../time'
 import { roundUnsignedHalfUp } from '../unsigned-round-half-up'
-import { jevProtocolDescriptor } from './protocol-registry'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 
 export type SessionReentryFeeModel = Pick<ExecutionModel, 'fees'>
+
+export interface SessionReentrySourceOptions {
+  readonly sessionFills?: readonly Fill[]
+  readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
+  readonly sessionClosedRoundTripsError?: SessionReentryError
+}
 
 export const SESSION_REENTRY_POLICY_SCHEMA_VERSION = 'bayn.jev-session-reentry-policy.v1' as const
 
@@ -83,22 +90,8 @@ export const SessionClosedRoundTripSchema = Schema.Struct({
 })
 export type SessionClosedRoundTrip = typeof SessionClosedRoundTripSchema.Type
 
-export const isXenonSessionReentryGateEnabled = (flags: BaynFeatureFlags | undefined): boolean =>
-  flags?.xenonSessionReentryGate === true
-
-export const isXenonSessionReentryGateProtocol = (
-  protocol: { readonly schemaVersion: string } | undefined,
-): boolean => {
-  if (protocol === undefined) return false
-  const descriptor = jevProtocolDescriptor(protocol)
-  return (
-    descriptor !== undefined &&
-    descriptor.sandboxOnly === true &&
-    descriptor.capabilities.xenon === true &&
-    descriptor.capabilities.xenonJevSystemOneFilter === true &&
-    descriptor.versionNumber >= 59
-  )
-}
+export const isXenonSessionReentryGateProtocol = (protocol: { readonly schemaVersion: string } | undefined): boolean =>
+  isV60PaperXenonProtocol(protocol)
 
 export const compareSessionClosedRoundTrips = (left: SessionClosedRoundTrip, right: SessionClosedRoundTrip): number => {
   const bySymbol = compareCodePoint(left.symbol, right.symbol)
@@ -149,6 +142,7 @@ export interface SessionReentryGateDecision {
 
 const CASH_DENOMINATOR = quantityScale * 1_000n
 const SIGNED_INT_PATTERN = /^-?(?:0|[1-9][0-9]*)$/
+const UNSIGNED_INT_PATTERN = /^(?:0|[1-9][0-9]*)$/
 
 const parseBigIntStrict = (value: string): bigint | null => {
   if (!SIGNED_INT_PATTERN.test(value)) return null
@@ -159,8 +153,127 @@ const parseBigIntStrict = (value: string): bigint | null => {
   }
 }
 
+const parseUnsignedBigIntStrict = (value: string): bigint | null => {
+  if (!UNSIGNED_INT_PATTERN.test(value)) return null
+  try {
+    return BigInt(value)
+  } catch {
+    return null
+  }
+}
+
+const parseCausalInstant = (value: string): { readonly millis: number; readonly tradingDate: string } | null => {
+  if (!isUtcSourceTimestamp(value)) return null
+  const millis = parseUtcMillis(value)
+  if (millis === undefined) return null
+  return { millis, tradingDate: newYorkDateFromEpochMillis(millis) }
+}
+
+const compareFillsCanonical = (left: Fill, right: Fill): number => {
+  const byTime = compareIntradayInstants(left.occurredAt, right.occurredAt)
+  return byTime !== 0 ? byTime : compareCodePoint(left.fillId, right.fillId)
+}
+
 const fail = (message: string): Result.Result<never, SessionReentryError> =>
   Result.fail({ _tag: 'SessionReentryError', message })
+
+/**
+ * Returns true when any broker order records a positive (or unparseable) filled quantity,
+ * so live V60 entry compilation fails closed rather than treating unloaded `sessionFills` as empty.
+ */
+export const hasPositiveFilledBrokerOrders = (
+  orders: readonly Pick<Order, 'filledQuantityAtoms'>[] | undefined,
+): boolean => {
+  if (orders === undefined) return false
+  for (const order of orders) {
+    const filled = parseUnsignedBigIntStrict(order.filledQuantityAtoms)
+    if (filled === null || filled > 0n) return true
+  }
+  return false
+}
+
+/**
+ * Extract, validate, isolate, and canonically sort positive-quantity broker fills
+ * for `sessionDate` (ET trading day). Fails closed on malformed timestamps, invalid
+ * numeric fields, duplicate `fillId`s, cross-day cutoffs, or mixed accounts when
+ * `accountId` is omitted.
+ */
+export const extractCanonicalSessionFills = (input: {
+  readonly fills: readonly Fill[]
+  readonly sessionDate: string
+  readonly accountId?: string
+  readonly asOf?: string
+  readonly asOfInclusive?: boolean
+}): Result.Result<readonly Fill[], SessionReentryError> => {
+  if (!isIsoDate(input.sessionDate)) {
+    return fail(`Invalid sessionDate for session fill extraction: ${input.sessionDate}`)
+  }
+  if (input.accountId !== undefined && input.accountId.trim().length === 0) {
+    return fail('Invalid empty accountId for session fill extraction')
+  }
+  if (input.asOf !== undefined) {
+    const parsedAsOf = parseCausalInstant(input.asOf)
+    if (parsedAsOf === null) {
+      return fail(`Invalid asOf UTC timestamp for session fill extraction: ${input.asOf}`)
+    }
+    if (parsedAsOf.tradingDate !== input.sessionDate) {
+      return fail(`asOf timestamp ${input.asOf} is outside session ${input.sessionDate}`)
+    }
+  }
+
+  const seenFillIds = new Set<string>()
+  let seenSessionAccountId: string | undefined
+  const selected: Fill[] = []
+
+  for (const fill of input.fills) {
+    if (fill.fillId.trim().length === 0) {
+      return fail('Missing fillId in session fill extraction')
+    }
+    if (seenFillIds.has(fill.fillId)) {
+      return fail(`Duplicate fillId in session round-trip derivation: ${fill.fillId}`)
+    }
+    seenFillIds.add(fill.fillId)
+
+    if (fill.accountId.trim().length === 0) {
+      return fail(`Missing accountId for fillId: ${fill.fillId}`)
+    }
+    if (fill.brokerOrderId.trim().length === 0) {
+      return fail(`Missing brokerOrderId for fillId: ${fill.fillId}`)
+    }
+
+    const parsedOccurred = parseCausalInstant(fill.occurredAt)
+    if (parsedOccurred === null) {
+      return fail(`Invalid occurredAt UTC timestamp for fillId: ${fill.fillId}`)
+    }
+
+    const qty = parseUnsignedBigIntStrict(fill.quantityAtoms)
+    const price = parseUnsignedBigIntStrict(fill.priceAtoms)
+    const fee = parseUnsignedBigIntStrict(fill.feeMicros)
+    if (qty === null || price === null || fee === null || price <= 0n) {
+      return fail(`Invalid fill numeric fields for fillId: ${fill.fillId}`)
+    }
+    if (qty === 0n) continue
+    if (parsedOccurred.tradingDate !== input.sessionDate) continue
+
+    if (input.accountId !== undefined) {
+      if (fill.accountId !== input.accountId) continue
+    } else if (seenSessionAccountId === undefined) {
+      seenSessionAccountId = fill.accountId
+    } else if (fill.accountId !== seenSessionAccountId) {
+      return fail(`Mixed accountIds in session fills without explicit accountId: ${fill.fillId}`)
+    }
+
+    if (input.asOf !== undefined) {
+      const cmp = compareIntradayInstants(fill.occurredAt, input.asOf)
+      if (input.asOfInclusive === true ? cmp > 0 : cmp >= 0) continue
+    }
+
+    selected.push(fill)
+  }
+
+  selected.sort(compareFillsCanonical)
+  return Result.succeed(selected)
+}
 
 interface RoundTripFeeLeg {
   readonly brokerOrderId: string
@@ -224,35 +337,25 @@ const buildRoundTripFeeInputs = (legs: readonly RoundTripFeeLeg[]): readonly Fee
 export const deriveSessionClosedRoundTrips = (input: {
   readonly fills: readonly Fill[]
   readonly sessionDate: string
+  readonly accountId?: string
   readonly asOf?: string
+  readonly asOfInclusive?: boolean
   readonly feeModel?: SessionReentryFeeModel
   readonly cryptoTakerFeeBps?: CryptoTakerFeeBps
 }): Result.Result<readonly SessionClosedRoundTrip[], SessionReentryError> => {
   const feeModel = input.feeModel ?? intradayExecutionModel
   const takerFeeBps = input.cryptoTakerFeeBps ?? cryptoMaximumTakerFeeBps
-  const seenFillIds = new Set<string>()
+  const extracted = extractCanonicalSessionFills({
+    fills: input.fills,
+    sessionDate: input.sessionDate,
+    ...(input.accountId === undefined ? {} : { accountId: input.accountId }),
+    ...(input.asOf === undefined ? {} : { asOf: input.asOf }),
+    ...(input.asOfInclusive === undefined ? {} : { asOfInclusive: input.asOfInclusive }),
+  })
+  if (Result.isFailure(extracted)) return Result.fail(extracted.failure)
+
   const fillsBySymbol = new Map<string, Fill[]>()
-
-  for (const fill of input.fills) {
-    if (seenFillIds.has(fill.fillId)) {
-      return fail(`Duplicate fillId in session round-trip derivation: ${fill.fillId}`)
-    }
-    seenFillIds.add(fill.fillId)
-
-    if (fill.brokerOrderId.trim().length === 0) {
-      return fail(`Missing brokerOrderId for fillId: ${fill.fillId}`)
-    }
-
-    const qty = parseBigIntStrict(fill.quantityAtoms)
-    const price = parseBigIntStrict(fill.priceAtoms)
-    const fee = parseBigIntStrict(fill.feeMicros)
-    if (qty === null || price === null || fee === null || qty < 0n || price <= 0n || fee < 0n) {
-      return fail(`Invalid fill numeric fields for fillId: ${fill.fillId}`)
-    }
-    if (qty === 0n) continue
-    if (accountTradingDate(fill.occurredAt) !== input.sessionDate) continue
-    if (input.asOf !== undefined && compareIntradayInstants(fill.occurredAt, input.asOf) >= 0) continue
-
+  for (const fill of extracted.success) {
     const list = fillsBySymbol.get(fill.symbol)
     if (list === undefined) fillsBySymbol.set(fill.symbol, [fill])
     else list.push(fill)
@@ -263,10 +366,26 @@ export const deriveSessionClosedRoundTrips = (input: {
 
   for (const symbol of orderedSymbols) {
     const symbolFills = fillsBySymbol.get(symbol)!
-    symbolFills.sort((left, right) => {
-      const byTime = compareIntradayInstants(left.occurredAt, right.occurredAt)
-      return byTime !== 0 ? byTime : compareCodePoint(left.fillId, right.fillId)
-    })
+    let groupStart = 0
+    while (groupStart < symbolFills.length) {
+      const groupFirst = symbolFills[groupStart]!
+      let sawBuy = groupFirst.side === OrderSide.Buy
+      let sawSell = groupFirst.side === OrderSide.Sell
+      let groupEnd = groupStart + 1
+      while (
+        groupEnd < symbolFills.length &&
+        compareIntradayInstants(symbolFills[groupEnd]!.occurredAt, groupFirst.occurredAt) === 0
+      ) {
+        const side = symbolFills[groupEnd]!.side
+        if (side === OrderSide.Buy) sawBuy = true
+        else sawSell = true
+        groupEnd += 1
+      }
+      if (sawBuy && sawSell) {
+        return fail(`Ambiguous same-instant opposite-side fills for ${symbol} at ${groupFirst.occurredAt}`)
+      }
+      groupStart = groupEnd
+    }
 
     let positionAtoms = 0n
     let openingSide: SessionReentrySide | null = null
@@ -361,14 +480,32 @@ export const deriveSessionClosedRoundTrips = (input: {
  */
 export const resolveCausalSessionClosedRoundTrips = (input: {
   readonly sessionDate: string
+  readonly accountId?: string
   readonly cutoffAt?: string
+  readonly cutoffInclusive?: boolean
   readonly cutoffMinute?: number
+  readonly requireSource?: boolean
   readonly sessionFills?: readonly Fill[]
   readonly sessionClosedRoundTrips?: readonly SessionClosedRoundTrip[]
   readonly sessionClosedRoundTripsError?: SessionReentryError
   readonly feeModel?: SessionReentryFeeModel
   readonly cryptoTakerFeeBps?: CryptoTakerFeeBps
 }): Result.Result<readonly SessionClosedRoundTrip[], SessionReentryError> => {
+  if (!isIsoDate(input.sessionDate)) {
+    return fail(`Invalid sessionDate for session round-trip resolution: ${input.sessionDate}`)
+  }
+  if (input.cutoffAt !== undefined) {
+    const parsedCutoff = parseCausalInstant(input.cutoffAt)
+    if (parsedCutoff === null) {
+      return fail(`Invalid cutoffAt UTC timestamp for session round-trip resolution: ${input.cutoffAt}`)
+    }
+    if (parsedCutoff.tradingDate !== input.sessionDate) {
+      return fail(`cutoffAt timestamp ${input.cutoffAt} is outside session ${input.sessionDate}`)
+    }
+  }
+  if (input.cutoffMinute !== undefined && (!Number.isInteger(input.cutoffMinute) || input.cutoffMinute < 0)) {
+    return fail(`Invalid cutoffMinute for session round-trip resolution: ${input.cutoffMinute}`)
+  }
   if (input.sessionClosedRoundTripsError !== undefined) {
     return Result.fail(input.sessionClosedRoundTripsError)
   }
@@ -376,35 +513,66 @@ export const resolveCausalSessionClosedRoundTrips = (input: {
     return deriveSessionClosedRoundTrips({
       fills: input.sessionFills,
       sessionDate: input.sessionDate,
+      ...(input.accountId === undefined ? {} : { accountId: input.accountId }),
       ...(input.cutoffAt === undefined ? {} : { asOf: input.cutoffAt }),
+      ...(input.cutoffInclusive === undefined ? {} : { asOfInclusive: input.cutoffInclusive }),
       ...(input.feeModel === undefined ? {} : { feeModel: input.feeModel }),
       ...(input.cryptoTakerFeeBps === undefined ? {} : { cryptoTakerFeeBps: input.cryptoTakerFeeBps }),
     }).pipe(Result.map(canonicalizeSessionClosedRoundTrips))
   }
   if (input.sessionClosedRoundTrips !== undefined) {
+    const clockKindBySymbol = new Map<string, 'at' | 'minute'>()
     for (const trip of input.sessionClosedRoundTrips) {
       if (parseBigIntStrict(trip.netPnlMicros) === null) {
         return fail(`Invalid netPnlMicros in session closed round trip for ${trip.symbol}`)
       }
-      if (trip.closedAt !== undefined) {
-        if (accountTradingDate(trip.closedAt) !== input.sessionDate) {
+      const hasClosedAt = trip.closedAt !== undefined
+      const hasClosedMinute = trip.closedMinute !== undefined
+      if (hasClosedAt) {
+        const parsedClosed = parseCausalInstant(trip.closedAt!)
+        if (parsedClosed === null) {
+          return fail(`Invalid closedAt UTC timestamp in session closed round trip for ${trip.symbol}`)
+        }
+        if (parsedClosed.tradingDate !== input.sessionDate) {
           return fail(`Session closed round trip for ${trip.symbol} is outside session ${input.sessionDate}`)
         }
-        if (input.cutoffAt !== undefined && compareIntradayInstants(trip.closedAt, input.cutoffAt) >= 0) {
-          return fail(`Non-causal session closed round trip for ${trip.symbol} at ${trip.closedAt}`)
+        if (input.cutoffAt !== undefined) {
+          const cmp = compareIntradayInstants(trip.closedAt!, input.cutoffAt)
+          if (input.cutoffInclusive === true ? cmp > 0 : cmp >= 0) {
+            return fail(`Non-causal session closed round trip for ${trip.symbol} at ${trip.closedAt}`)
+          }
         }
-      } else if (trip.closedMinute !== undefined) {
-        if (!Number.isInteger(trip.closedMinute) || trip.closedMinute < 0) {
+      }
+      if (hasClosedMinute) {
+        if (!Number.isInteger(trip.closedMinute) || trip.closedMinute! < 0) {
           return fail(`Invalid closedMinute in session closed round trip for ${trip.symbol}`)
         }
-        if (input.cutoffMinute !== undefined && trip.closedMinute > input.cutoffMinute) {
+        if (input.cutoffMinute !== undefined && trip.closedMinute! > input.cutoffMinute) {
           return fail(`Non-causal session closed round trip for ${trip.symbol} at minute ${trip.closedMinute}`)
         }
-      } else if (input.cutoffAt !== undefined || input.cutoffMinute !== undefined) {
+      }
+      if (input.cutoffAt !== undefined && input.cutoffMinute === undefined && !hasClosedAt) {
+        return fail(`Missing closedAt timestamp in session closed round trip for ${trip.symbol}`)
+      }
+      if (input.cutoffMinute !== undefined && input.cutoffAt === undefined && !hasClosedMinute) {
+        return fail(`Missing closedMinute in session closed round trip for ${trip.symbol}`)
+      }
+      if ((input.cutoffAt !== undefined || input.cutoffMinute !== undefined) && !hasClosedAt && !hasClosedMinute) {
         return fail(`Missing causal close timestamp in session closed round trip for ${trip.symbol}`)
+      }
+      if (hasClosedAt || hasClosedMinute) {
+        const clockKind: 'at' | 'minute' = hasClosedAt ? 'at' : 'minute'
+        const priorKind = clockKindBySymbol.get(trip.symbol)
+        if (priorKind !== undefined && priorKind !== clockKind) {
+          return fail(`Mixed closedAt and closedMinute timestamps for ${trip.symbol}`)
+        }
+        clockKindBySymbol.set(trip.symbol, clockKind)
       }
     }
     return Result.succeed(canonicalizeSessionClosedRoundTrips(input.sessionClosedRoundTrips))
+  }
+  if (input.requireSource === true) {
+    return fail(`Missing causal session history for ${input.sessionDate}`)
   }
   return Result.succeed([])
 }
@@ -435,12 +603,16 @@ export const evaluateSessionReentryGate = (input: {
   readonly symbol: string
   readonly side: SessionReentrySide
   readonly evaluatedAt?: string
+  readonly allowEqualEvaluatedAt?: boolean
   readonly evaluatedMinute?: number
   readonly closedRoundTrips: readonly SessionClosedRoundTrip[]
   readonly policy?: SessionReentryPolicy
 }): SessionReentryGateDecision => {
   const policy = input.policy ?? defaultSessionReentryPolicy
   if (!Number.isInteger(policy.maxClosedRoundTripsPerSymbol) || policy.maxClosedRoundTripsPerSymbol < 1) {
+    return rejectDecision('INVALID_REENTRY_INPUT', 0, null, null)
+  }
+  if (input.evaluatedAt !== undefined && parseCausalInstant(input.evaluatedAt) === null) {
     return rejectDecision('INVALID_REENTRY_INPUT', 0, null, null)
   }
   if (input.evaluatedMinute !== undefined && (!Number.isInteger(input.evaluatedMinute) || input.evaluatedMinute < 0)) {
@@ -453,11 +625,15 @@ export const evaluateSessionReentryGate = (input: {
     if (parseBigIntStrict(trip.netPnlMicros) === null) {
       return rejectDecision('INVALID_REENTRY_INPUT', symbolTrips.length, null, null)
     }
+    if (trip.closedAt !== undefined && parseCausalInstant(trip.closedAt) === null) {
+      return rejectDecision('INVALID_REENTRY_INPUT', symbolTrips.length, null, null)
+    }
     if (input.evaluatedAt !== undefined) {
       if (trip.closedAt === undefined) {
         return rejectDecision('NON_CAUSAL_PRIOR_CLOSE', symbolTrips.length, null, null)
       }
-      if (compareIntradayInstants(trip.closedAt, input.evaluatedAt) >= 0) {
+      const cmp = compareIntradayInstants(trip.closedAt, input.evaluatedAt)
+      if (input.allowEqualEvaluatedAt === true ? cmp > 0 : cmp >= 0) {
         return rejectDecision('NON_CAUSAL_PRIOR_CLOSE', symbolTrips.length, null, null)
       }
     }
@@ -481,12 +657,7 @@ export const evaluateSessionReentryGate = (input: {
     }
   }
 
-  const orderedTrips =
-    input.evaluatedAt !== undefined
-      ? symbolTrips.toSorted((left, right) => compareIntradayInstants(left.closedAt!, right.closedAt!))
-      : input.evaluatedMinute !== undefined
-        ? symbolTrips.toSorted((left, right) => left.closedMinute! - right.closedMinute!)
-        : symbolTrips
+  const orderedTrips = symbolTrips.toSorted(compareSessionClosedRoundTrips)
 
   const last = orderedTrips.at(-1)!
   const lastNet = BigInt(last.netPnlMicros)
@@ -508,4 +679,56 @@ export const evaluateSessionReentryGate = (input: {
     lastClosedSide: last.side,
     lastClosedNetPnlMicros: last.netPnlMicros,
   }
+}
+
+/**
+ * Shared reentry gate evaluator for callers holding already-resolved closed round trips
+ * alongside an instant and/or minute cutoff. Enforces per-symbol clock homogeneity and
+ * fails closed if no supplied cutoff matches the symbol's recorded close clock.
+ */
+export const evaluateResolvedSessionReentryGate = (input: {
+  readonly closedRoundTrips: readonly SessionClosedRoundTrip[]
+  readonly symbol: string
+  readonly side: SessionReentrySide
+  readonly evaluatedAt?: string
+  readonly allowEqualEvaluatedAt?: boolean
+  readonly evaluatedMinute?: number
+  readonly policy?: SessionReentryPolicy
+}): SessionReentryGateDecision => {
+  const symbolTrips = input.closedRoundTrips.filter((trip) => trip.symbol === input.symbol)
+  if (symbolTrips.length === 0) {
+    return {
+      admitted: true,
+      reason: null,
+      closedRoundTripCount: 0,
+      lastClosedSide: null,
+      lastClosedNetPnlMicros: null,
+    }
+  }
+  const hasClosedAt = symbolTrips.every((trip) => trip.closedAt !== undefined)
+  const hasClosedMinute = symbolTrips.every((trip) => trip.closedMinute !== undefined)
+  const hasMixedClocks = symbolTrips.some((trip) => trip.closedAt !== undefined) && !hasClosedAt
+  if (hasMixedClocks) {
+    return rejectDecision('NON_CAUSAL_PRIOR_CLOSE', symbolTrips.length, null, null)
+  }
+  const useEvaluatedAt = hasClosedAt && input.evaluatedAt !== undefined
+  const useEvaluatedMinute = !useEvaluatedAt && hasClosedMinute && input.evaluatedMinute !== undefined
+  if (
+    (input.evaluatedAt !== undefined || input.evaluatedMinute !== undefined) &&
+    !useEvaluatedAt &&
+    !useEvaluatedMinute
+  ) {
+    return rejectDecision('NON_CAUSAL_PRIOR_CLOSE', symbolTrips.length, null, null)
+  }
+  return evaluateSessionReentryGate({
+    symbol: input.symbol,
+    side: input.side,
+    closedRoundTrips: symbolTrips,
+    ...(useEvaluatedAt ? { evaluatedAt: input.evaluatedAt } : {}),
+    ...(useEvaluatedAt && input.allowEqualEvaluatedAt !== undefined
+      ? { allowEqualEvaluatedAt: input.allowEqualEvaluatedAt }
+      : {}),
+    ...(useEvaluatedMinute ? { evaluatedMinute: input.evaluatedMinute } : {}),
+    ...(input.policy === undefined ? {} : { policy: input.policy }),
+  })
 }

@@ -207,13 +207,42 @@ export const v59XenonTradeAnchoredEntryPolicy: TradeAnchoredEntryPolicyV2 = Obje
 })
 
 /**
- * The tight-quote flag for Xenon PAPER execution preserves strict trade-anchored pricing on
- * wide single-venue IEX spreads (> 5bp), while avoiding pre-Jev touch clamping on tight spreads
- * (<= 5bp) so the configured 10bp entry limit offset remains intact across Jev/dispatch latency.
+ * PAPER-only 3x Xenon risk successor (`bayn.jev.protocol.v60`) portfolio and sizing profiles.
+ * Retains v59 cluster caps, maxConcurrentPositions=4, maxPerPositionWeightBps=15,000, and hardHaltDrawdownBps=400,
+ * while raising gross/net to 30,000bp, aggregate open stop risk to 1,125bp (3x375bp), and risk budget to 210bp (3x70bp).
  */
-export const v59MarketableTightTradeAnchoredEntryPolicy: TradeAnchoredEntryPolicyV2 = Object.freeze({
-  ...v59XenonTradeAnchoredEntryPolicy,
-  clampTightQuoteToDisplayedTouch: false,
+export const v60MaximumPositions = 4 as const
+export const v60MaximumGrossWeight = 3.0
+export const v60MaximumSymbolWeight = 1.5
+export const v60PortfolioRiskPolicy: PortfolioRiskPolicy = Object.freeze({
+  schemaVersion: 'bayn.jev-portfolio-risk-policy.v2',
+  maxConcurrentPositions: v60MaximumPositions,
+  maxPortfolioGrossWeightBps: 30_000,
+  maxPortfolioNetDirectionalWeightBps: 30_000,
+  maxAggregateOpenRiskBps: 1_125,
+  maxPerPositionWeightBps: 15_000,
+  maxSameDirectionPerCluster: 2,
+  riskBudgetBps: 210,
+  hardHaltDrawdownBps: 400,
+})
+export const v60RiskParityPolicy = Object.freeze({
+  ...defaultRiskParitySizingPolicy,
+  schemaVersion: 'bayn.jev-risk-parity-sizing-policy.v2' as const,
+  riskBudgetBps: 210,
+  maximumWeightBps: 15_000,
+})
+export const v60EntryDriftPolicy = Object.freeze({
+  maximumTightQuoteSpreadBps: 15,
+  maximumChaseDriftBps: 10,
+  maximumReversalDriftBps: 10,
+  reversalScope: 'xenon_p2_midday_only',
+  enforceOriginatingSignalBarReversal: true,
+} as const)
+
+const v60ExecutionRiskParityMode: EntrySizingMode = Object.freeze({
+  mode: 'risk-parity' as const,
+  policy: v60RiskParityPolicy,
+  shortLiquidityGatePolicy: v57ShortLiquidityGatePolicy,
 })
 
 const portfolioRiskPoliciesByProfile: Readonly<Record<JevPortfolioRiskProfile, PortfolioRiskPolicy>> = Object.freeze({
@@ -221,6 +250,7 @@ const portfolioRiskPoliciesByProfile: Readonly<Record<JevPortfolioRiskProfile, P
   v53: v53PortfolioRiskPolicy,
   v54: v54PortfolioRiskPolicy,
   v56: v56PortfolioRiskPolicy,
+  v60: v60PortfolioRiskPolicy,
 })
 
 export const shortLiquidityGatePolicyForProtocol = (protocol: {
@@ -245,8 +275,13 @@ export const flowExhaustionGatePolicyForProtocol = (protocol: { readonly schemaV
 export const intradayRegimePolicyForProtocol = (protocol: { readonly schemaVersion: string }) =>
   jevProtocolDescriptor(protocol)?.capabilities.intradayRegime === true ? v52BreadthRegimeUnchokedPolicy : undefined
 
-export const portfolioRiskPolicyForProtocol = (protocol: { readonly schemaVersion: string }): PortfolioRiskPolicy =>
-  portfolioRiskPoliciesByProfile[jevProtocolDescriptor(protocol)?.policyProfiles.portfolioRisk ?? 'v52']
+export const portfolioRiskPolicyForProtocol = (
+  protocol: { readonly schemaVersion: string },
+  tripleRiskEnabled = false,
+): PortfolioRiskPolicy => {
+  const profile = jevProtocolDescriptor(protocol)?.policyProfiles.portfolioRisk ?? 'v52'
+  return profile === 'v60' && !tripleRiskEnabled ? v56PortfolioRiskPolicy : portfolioRiskPoliciesByProfile[profile]
+}
 
 export const be30BufferBps = 5
 export const be30LimitSlippageBps = 5
@@ -662,6 +697,7 @@ const riskParityPoliciesByProfile: Readonly<Record<Exclude<JevRiskParityProfile,
     v53: v53RiskParityPolicy,
     v54: v54RiskParityPolicy,
     v56: v56RiskParityPolicy,
+    v60: v60RiskParityPolicy,
   })
 
 export const equityRiskParityMode = (
@@ -672,13 +708,18 @@ export const equityRiskParityMode = (
   if (profile === 'none') return { mode: 'risk-parity' }
   return {
     mode: 'risk-parity',
-    policy: riskParityPoliciesByProfile[profile],
+    policy: riskParityPoliciesByProfile[profile === 'v60' ? 'v56' : profile],
     ...(macro === undefined ? {} : { positionMultiplierBps: macro.multiplierBps }),
   }
 }
 
-export const executionRiskParityMode = (protocol: { readonly schemaVersion: string }): EntrySizingMode => {
+export const executionRiskParityMode = (
+  protocol: { readonly schemaVersion: string },
+  tripleRiskEnabled = false,
+): EntrySizingMode => {
   switch (jevProtocolDescriptor(protocol)?.policyProfiles.executionRiskParity ?? 'inherit') {
+    case 'v60':
+      return tripleRiskEnabled ? v60ExecutionRiskParityMode : v57ExecutionRiskParityMode
     case 'v57':
       return v57ExecutionRiskParityMode
     case 'v56':

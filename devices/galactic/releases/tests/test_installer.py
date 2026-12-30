@@ -1,10 +1,12 @@
 import importlib.util
 import json
+import os
+import subprocess
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import call, patch
 from urllib.error import HTTPError
 
 spec = importlib.util.spec_from_file_location("installer", Path(__file__).resolve().parents[1] / "installer.py")
@@ -15,6 +17,8 @@ SCHEMATIC = "a" * 64
 INDEX = "sha256:" + "b" * 64
 KATA = "sha256:" + "c" * 64
 OTHER = "sha256:" + "d" * 64
+REGISTRY = "e" * 64
+POD = {"metadata": {"name": "worker", "uid": "uid"}, "spec": {"nodeName": "turin"}}
 
 
 def asset(arch, request="build", extension=KATA):
@@ -95,6 +99,102 @@ class InstallerProofTests(TestCase):
                         installer.manifest("localhost/test", "v1")
 
 
+class NucCopyTests(TestCase):
+    # Exercise the script sent over SSH with no cluster, registry or port listeners.
+    commands = r"""
+docker() {
+  case "$1" in
+    compose) echo "$CONTAINER" ;;
+    inspect) echo '{"Ports":{"5000/tcp":null},"Networks":{"bridge":{"IPAddress":"172.22.0.2"}}}' ;;
+    run) printf '%s\n' "$*" ;;
+    *) exit 3 ;;
+  esac
+}
+ip() { echo "$ROUTE"; }
+kubectl() {
+  [[ "$*" == *"--context galactic -n talos-image-factory --server=https://$API:6443 --tls-server-name=kubernetes.default.svc"* ]] || exit 4
+  case "$*" in
+    *"config view"*) echo "$CONFIG" ;;
+    *"get pod/worker"*) echo "$POD" ;;
+    *"port-forward --address=127.0.0.1 pod/worker :8080")
+      echo 'Forwarding from 127.0.0.1:31001 -> 8080'
+      exec sleep 10 ;;
+    *) exit 5 ;;
+  esac
+}
+curl() { printf 'pinned key'; }
+"""
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        factory = self.home / "image-factory"
+        factory.mkdir()
+        installer.save(factory / "release.json", {"talos": installer.VERSION})
+
+    def invoke(self, action, *args, node="turin", api="100.100.244.190", **env):
+        pod = {
+            "metadata": {"uid": "uid", "labels": {"app": "talos-image-factory"}},
+            "spec": {"nodeName": node},
+            "status": {"hostIP": api, "conditions": [{"type": "Ready", "status": "True"}]},
+        }
+        settings = {
+            "HOME": str(self.home),
+            "CONTAINER": REGISTRY,
+            "ROUTE": '[{"dev":"eno1","prefsrc":"100.100.244.148"}]',
+            "CONFIG": '{"clusters":[{"cluster":{}}]}',
+            "API": api,
+            "POD": json.dumps(pod),
+        }
+        target = ["worker", "uid", node, installer.sha(b"pinned key")] if action == "stage" else list(args)
+        return subprocess.run(
+            ["bash", "-s", "--", action, REGISTRY, SCHEMATIC, INDEX, *target],
+            env={**os.environ, **settings, **env},
+            input=self.commands + (installer.HERE / "copy-installer.sh").read_text(),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+
+    def test_both_direct_endpoints_stage_only_the_index_and_signature(self):
+        src = f"127.0.0.1:31001/metal-installer/{SCHEMATIC}"
+        dst = f"172.22.0.2:5000/image-factory/installers/metal-installer/{SCHEMATIC}"
+        signature = INDEX.replace(":", "-") + ".sig"
+        for node, ip in [("turin", "100.100.244.190"), ("talos-192-168-1-85", "100.100.244.142")]:
+            with self.subTest(node=node):
+                result = self.invoke("stage", node=node, api=ip)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                copies = result.stdout.splitlines()
+                self.assertEqual(
+                    [c.split()[-2:] for c in copies],
+                    [[f"{src}@{INDEX}", f"{dst}@{INDEX}"], [f"{src}:{signature}", f"{dst}:{signature}"]],
+                )
+                self.assertTrue(all("--no-clobber" in cmd for cmd in copies))
+        result = self.invoke("promote", installer.VERSION)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--no-clobber", result.stdout)
+        self.assertEqual(result.stdout.split()[-2:], [f"{dst}@{INDEX}", f"{dst}:{installer.VERSION}"])
+
+    def test_no_copy_on_route_identity_or_version_drift(self):
+        for override, expected in [
+            ({"ROUTE": '[{"dev":"tailscale0","prefsrc":"100.100.244.148"}]'}, "direct Ethernet"),
+            ({"ROUTE": '[{"dev":"eno1","prefsrc":"100.100.244.148","gateway":"100.100.244.129"}]'}, "direct Ethernet"),
+            ({"CONFIG": '{"clusters":[{"cluster":{"proxy-url":"https://proxy"}}]}'}, "direct Kubernetes"),
+            ({"POD": '{"metadata":{"uid":"replacement"}}'}, "same ready worker"),
+            ({"CONTAINER": "f" * 64}, "registry changed"),
+            ({"node": "ryzen"}, "Unexpected worker"),
+        ]:
+            with self.subTest(override=override):
+                result = self.invoke("stage", **override)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+                self.assertEqual(result.stdout, "")
+        result = self.invoke("promote", "v1.14.999")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+
+
 class InstallerPublicationTests(TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
@@ -132,35 +232,54 @@ class InstallerPublicationTests(TestCase):
         registry.assert_not_called()
 
     def test_tag_is_last_and_signature_failure_stops_promotion(self):
-        writes = []
-
-        def copy(*command, **kwargs):
-            self.assertIn("--no-clobber", command)
-            writes.append(command[-1])
-
-        with patch.object(installer, "run", side_effect=copy), patch.object(installer, "signed_index") as check:
+        stage = call(
+            "stage", REGISTRY, SCHEMATIC, INDEX, "worker", "uid", "turin", installer.RECEIPT["factorySigningKeyDigest"]
+        )
+        with (
+            patch.object(installer, "nuc") as remote,
+            patch.object(installer, "signed_index") as check,
+            patch("builtins.print"),
+        ):
             check.side_effect = ValueError("signature failure")
             with self.assertRaisesRegex(ValueError, "signature failure"):
-                installer.transfer("staging", "nuc", SCHEMATIC, INDEX, self.out)
-            self.assertEqual(writes, [f"nuc@{INDEX}", f"nuc:{INDEX.replace(':', '-')}.sig"])
+                installer.transfer(POD, REGISTRY, "nuc", SCHEMATIC, INDEX, self.out)
+            check.assert_called_once_with("nuc", SCHEMATIC, INDEX, self.out)
+            self.assertEqual(remote.call_args_list, [stage])
+            remote.reset_mock()
             check.side_effect = None
             with patch.object(installer, "manifest", side_effect=[None, INDEX]):
-                installer.transfer("staging", "nuc", SCHEMATIC, INDEX, self.out)
-            self.assertEqual(writes[-1], f"nuc:{installer.VERSION}")
+                installer.transfer(POD, REGISTRY, "nuc", SCHEMATIC, INDEX, self.out)
+            self.assertEqual(
+                remote.call_args_list, [stage, call("promote", REGISTRY, SCHEMATIC, INDEX, installer.VERSION)]
+            )
+
+    def test_lan_failure_does_not_retry_via_workstation(self):
+        with (
+            patch.object(installer, "nuc", side_effect=OSError("LAN unavailable")) as remote,
+            patch.object(installer, "run") as local,
+            patch.object(installer, "signed_index") as check,
+            self.assertRaisesRegex(OSError, "LAN unavailable"),
+        ):
+            installer.transfer(POD, REGISTRY, "nuc", SCHEMATIC, INDEX, self.out)
+        remote.assert_called_once()
+        local.assert_not_called()
+        check.assert_not_called()
 
     def test_conflict_during_copy_does_not_promote(self):
         with (
-            patch.object(installer, "run") as copy,
+            patch.object(installer, "nuc") as remote,
             patch.object(installer, "signed_index"),
             patch.object(installer, "manifest", return_value=OTHER),
+            patch("builtins.print"),
             self.assertRaisesRegex(ValueError, "changed"),
         ):
-            installer.transfer("staging", "nuc", SCHEMATIC, INDEX, self.out)
-        self.assertEqual(copy.call_count, 2)
+            installer.transfer(POD, REGISTRY, "nuc", SCHEMATIC, INDEX, self.out)
+        remote.assert_called_once()
+        self.assertEqual(remote.call_args.args[0], "stage")
 
     def test_existing_publication_never_writes_and_conflicting_digest_fails(self):
         with (
-            patch.object(installer, "registry", return_value=nullcontext("localhost")),
+            patch.object(installer, "registry", return_value=nullcontext(("localhost", REGISTRY))),
             patch.object(installer, "manifest", side_effect=[INDEX, OTHER]),
             patch.object(installer, "worker") as worker,
             patch.object(installer, "verify_nuc") as verify,
@@ -175,7 +294,7 @@ class InstallerPublicationTests(TestCase):
     def test_missing_tag_stops_before_a_nuc_request(self):
         receipt = installer.RECEIPT["profiles"]["turin"]
         with (
-            patch.object(installer, "registry", return_value=nullcontext("localhost")),
+            patch.object(installer, "registry", return_value=nullcontext(("localhost", REGISTRY))),
             patch.object(installer, "manifest", return_value=None),
             patch.object(installer, "get") as get,
             self.assertRaisesRegex(ValueError, "missing"),

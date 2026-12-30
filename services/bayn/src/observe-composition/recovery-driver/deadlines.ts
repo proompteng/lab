@@ -5,6 +5,7 @@ import { unusedEntryExpiresAt } from '../../cycle/entry-admission'
 import { CycleState, CycleTerminalReason } from '../../cycle/model'
 import { firstIntradayObservationAtMs, selectIntradayExecutionSession } from '../../cycle/runner/calendar-decisions'
 import { CycleRunnerError, type CycleRunResult } from '../../cycle/runner/model'
+import { DecisionReadinessReason } from '../../cycle/runner/readiness'
 import { positionProtectionIntervalMs } from '../../jev/exit-policy'
 import { continuousExecutionPolicy } from '../../market-hours'
 import { operationCurrentTimeMillis, operationTimeoutOrElse } from '../../operation-timeout'
@@ -217,11 +218,15 @@ export const computeExecutionAdvanceDeadline = (
       after(brokerObservationDelayMs, ExecutionDeadlineReason.FinancialFreshness)
   } else {
     const result = advanced.result
-    if (result.outcome === 'WINDOW_CLOSED' && result.closedEntryWindow !== undefined) {
-      const evidence = result.closedEntryWindow
-      const session = selectIntradayExecutionSession(evidence.calendar, evidence.executionPolicy, observedAt)
-      if (session !== undefined) {
-        add(firstIntradayObservationAtMs(session, evidence.executionPolicy), ExecutionDeadlineReason.Eligibility)
+    if (result.outcome === 'WINDOW_CLOSED') {
+      if (result.closedEntryWindow !== undefined) {
+        const evidence = result.closedEntryWindow
+        const session = selectIntradayExecutionSession(evidence.calendar, evidence.executionPolicy, observedAt)
+        if (session !== undefined) {
+          add(firstIntradayObservationAtMs(session, evidence.executionPolicy), ExecutionDeadlineReason.Eligibility)
+        }
+      } else if (result.readiness !== undefined) {
+        add(Date.parse(result.readiness.availableAt), ExecutionDeadlineReason.Eligibility)
       }
     } else if (result.outcome === 'ALREADY_TERMINAL' && result.readiness !== undefined) {
       add(Date.parse(result.readiness.availableAt), ExecutionDeadlineReason.Eligibility)
@@ -243,6 +248,33 @@ export const computeExecutionAdvanceDeadline = (
           add(unusedEntryExpiresAt(cycle), ExecutionDeadlineReason.Expiry)
         const eligibility = decisionReadinessDelayMs(result, Number.MAX_SAFE_INTEGER, observedAt)
         if (eligibility !== undefined) after(eligibility, ExecutionDeadlineReason.Eligibility)
+        if (
+          !bound &&
+          cycle.state === CycleState.Active &&
+          eligibility === undefined &&
+          result.readiness?.reason === DecisionReadinessReason.NoEligibleCandidate &&
+          result.readiness.availableAt !== undefined
+        ) {
+          const availableAtMs = Date.parse(result.readiness.availableAt)
+          if (
+            Number.isSafeInteger(availableAtMs) &&
+            availableAtMs > now &&
+            availableAtMs < unusedEntryExpiresAt(cycle) &&
+            availableAtMs < Date.parse(cycle.window.submissionCutoffAt)
+          ) {
+            add(availableAtMs, ExecutionDeadlineReason.Eligibility)
+          }
+        }
+        if ('concurrentAdmissionWakeAt' in result && typeof result.concurrentAdmissionWakeAt === 'string') {
+          const wakeAtMs = Date.parse(result.concurrentAdmissionWakeAt)
+          if (
+            Number.isSafeInteger(wakeAtMs) &&
+            wakeAtMs > now &&
+            wakeAtMs < Date.parse(cycle.window.submissionCutoffAt)
+          ) {
+            add(wakeAtMs, ExecutionDeadlineReason.Eligibility)
+          }
+        }
         const protection = protectionContinuationDelayMs(result, observedAt)
         if (protection !== undefined) after(protection, ExecutionDeadlineReason.Protection)
         if (bound) {

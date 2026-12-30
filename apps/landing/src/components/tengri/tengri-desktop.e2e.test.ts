@@ -6477,11 +6477,17 @@ test('keeps the composer stable while typing and resizing multiline drafts', asy
         (window as typeof window & { __composerResizeState: { observations: number } }).__composerResizeState
           .observations,
     )
-  await expect.poll(observationCount).toBeGreaterThan(0)
+  const nativeSizing = await page.evaluate(() => CSS.supports('field-sizing: content'))
+  if (nativeSizing) expect(await observationCount()).toBe(0)
+  else await expect.poll(observationCount).toBeGreaterThan(0)
   const observations = await observationCount()
   await prompt.pressSequentially('A draft that stays in place', { delay: 20 })
   await expect(prompt).toBeFocused()
   await expect(prompt).toHaveValue('A draft that stays in place')
+  if (nativeSizing) {
+    await expect(prompt).toHaveCSS('field-sizing', 'content')
+    expect(await prompt.evaluate((node) => node.style.height)).toBe('')
+  }
   expect(await observationCount()).toBe(observations)
   await prompt.fill('Line of a long draft\n'.repeat(16))
   await expect(prompt).toHaveCSS('height', '160px')
@@ -6499,6 +6505,35 @@ test('keeps the composer stable while typing and resizing multiline drafts', asy
   await prompt.pressSequentially(' more', { delay: 20 })
   await expect(prompt).toBeFocused()
   expect(await observationCount()).toBe(observations)
+})
+
+test('sizes and sends the latest draft when the browser needs measured textarea heights', async ({ page }) => {
+  const mock = await mockTengri(page)
+  await page.addInitScript(() => {
+    const supports = CSS.supports.bind(CSS)
+    CSS.supports = (property: string, value?: string) => {
+      if (property.startsWith('field-sizing')) return false
+      return value === undefined ? supports(property) : supports(property, value)
+    }
+  })
+  await page.goto('/')
+  await page.addStyleTag({ content: 'textarea { field-sizing: fixed !important; }' })
+  const win = desktopWindow(page, 'Tengri')
+  const prompt = composerInput(win)
+  await expect(prompt).toBeEditable()
+  await prompt.fill('First line\n'.repeat(14))
+  await expect(prompt).toHaveCSS('height', '160px')
+  await prompt.fill('   ')
+  await expect(prompt).toHaveCSS('height', '48px')
+  await expect(exactButton(win, 'Send message')).toBeDisabled()
+  await prompt.fill('First')
+  await prompt.press('Shift+Enter')
+  await prompt.pressSequentially('second')
+  await expect(exactButton(win, 'Send message')).toBeEnabled()
+  await prompt.press('Enter')
+  await expect.poll(() => mock.calls('send-turn').length).toBe(1)
+  expect(mock.calls('send-turn')[0]).toMatchObject({ text: 'First\nsecond' })
+  await expect(prompt).toHaveValue('')
 })
 
 test('batches streamed updates without rebuilding scroll observers', async ({ page }, testInfo) => {
@@ -7671,7 +7706,9 @@ test('keeps replayed logging diagnostics out of chat while retaining ordinary wa
   await expect(chat.getByRole('alert')).toContainText('This turn failed')
 })
 
-test('shows native image generation live and restores its inline preview and link', async ({ page }) => {
+test('shows native image generation live and restores its inline preview and link @workspace-image', async ({
+  page,
+}) => {
   const path = '/home/nanoagent/.codex/generated_images/thread-cat/exec-cat.png'
   const png = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
@@ -8341,7 +8378,9 @@ for (const resolution of ['local response', 'server event'] as const) {
   }
 }
 
-test('recovers the exact durable run and pending approval with empty browser storage', async ({ page }) => {
+test('recovers the exact durable run and pending approval with empty browser storage @workspace-restore', async ({
+  page,
+}) => {
   const runId = '33333333-3333-4333-8333-333333333333'
   const mock = await mockTengri(page, {
     durableRun: codexRun(runId, 'thread-recovered', {

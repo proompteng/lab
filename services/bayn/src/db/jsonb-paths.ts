@@ -58,6 +58,7 @@ export const jsonbInteger = (column: string, path: JsonbPathSegments): Statement
 /** Canonical JSONB paths inside `autonomous_cycle_shadow_decisions.document`. */
 export const DecisionDocumentPaths = {
   mode: ['mode'],
+  dispatchable: ['dispatchable'],
   createdAt: ['createdAt'],
   orderedIntentIds: ['orderedIntentIds'],
   entryDecisionHash: ['entryDecisionHash'],
@@ -65,8 +66,11 @@ export const DecisionDocumentPaths = {
   bindingsAuthorityGenerationHash: ['bindings', 'authorityGenerationHash'],
   bindingsQualificationRunId: ['bindings', 'qualificationRunId'],
   bindingsStrategyDecisionHash: ['bindings', 'strategyDecisionHash'],
+  bindingsPolicyHash: ['bindings', 'policyHash'],
+  riskPolicySchemaVersion: ['riskPolicy', 'schemaVersion'],
   strategySchemaVersion: ['strategyDecision', 'schemaVersion'],
   strategyPolicySchemaVersion: ['strategyDecision', 'policy', 'schemaVersion'],
+  strategyFeatureFlags: ['strategyDecision', 'featureFlags'],
   strategyPhase: ['strategyDecision', 'phase'],
   strategyExitPolicy: ['strategyDecision', 'exitPolicy'],
   strategySelectedSymbols: ['strategyDecision', 'selectedSymbols'],
@@ -129,6 +133,7 @@ export const ClosureDocumentPaths = {
   strategyProtocolMaximumQuoteAgeMs: ['document', 'strategyDecision', 'evidence', 'protocol', 'maximumQuoteAgeMs'],
   strategyDecisionHash: ['document', 'bindings', 'strategyDecisionHash'],
   firstDeltaRiskDecisionId: ['document', 'deltaRisk', '0', 'evaluation', 'decision', 'decisionId'],
+  firstDeltaRiskDecisionExpiresAt: ['document', 'deltaRisk', '0', 'evaluation', 'decision', 'expiresAt'],
   maximumInputAgeMs: ['document', 'plannerInput', 'maximumInputAgeMs'],
   protectionClose: ['document', 'plannerInput', 'protectionClose'],
   protectionCloseProofId: ['document', 'plannerInput', 'protectionClose', 'proofId'],

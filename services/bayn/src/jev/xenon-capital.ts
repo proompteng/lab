@@ -1,0 +1,33 @@
+import { v7PaperLimits, v8PaperLimits } from '../risk/paper-limits'
+import type { RecordedProtectedEntryTarget } from '../strategy/runtime-decision'
+import { canSelectXenonTripleRisk } from './protocol-schema'
+import { v56PortfolioRiskPolicy, v60PortfolioRiskPolicy } from './v47-equity-policy'
+
+export const committedTripleRisk = (decision: RecordedProtectedEntryTarget): boolean =>
+  decision.schemaVersion === 'bayn.jev-entry-target.v7' &&
+  'featureFlags' in decision &&
+  decision.featureFlags?.xenonTripleRisk === true &&
+  canSelectXenonTripleRisk(decision.evidence.observation.protocol)
+
+export const cappedMicros = (approved: bigint, upper: bigint): bigint => (approved < upper ? approved : upper)
+
+export const xenonPaperEntryLimits = (equityMicros: bigint, tripleRisk: boolean) => {
+  const portfolio = tripleRisk ? v60PortfolioRiskPolicy : v56PortfolioRiskPolicy
+  const limits = tripleRisk ? v8PaperLimits : v7PaperLimits
+  const weightLimit = (bps: number) => (equityMicros > 0n ? (equityMicros * BigInt(bps)) / 10_000n : 0n)
+  return {
+    ...limits,
+    maxSymbolExposureMicros: cappedMicros(
+      limits.maxSymbolExposureMicros,
+      weightLimit(portfolio.maxPerPositionWeightBps),
+    ),
+    maxGrossExposureMicros: cappedMicros(
+      limits.maxGrossExposureMicros,
+      weightLimit(portfolio.maxPortfolioGrossWeightBps),
+    ),
+    maxNetExposureMicros: cappedMicros(
+      limits.maxNetExposureMicros,
+      weightLimit(portfolio.maxPortfolioNetDirectionalWeightBps),
+    ),
+  }
+}

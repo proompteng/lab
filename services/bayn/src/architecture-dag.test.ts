@@ -312,6 +312,12 @@ describe('architecture DAG and layering invariants', () => {
       'compounding/scorecard-bridge.ts',
       'jev/rolling-xenon-cost-shadow.ts',
       'jev/v59-shadow-context.ts',
+      'jev/v59-rolling-opportunity-gate.ts',
+      'jev/exit-economics.ts',
+      'jev/opening-admission.ts',
+      'intraday-replay/registered-checkout.ts',
+      '../tools/jev/rolling-xenon.ts',
+      '../tools/reports/scorecard/opening-observe.ts',
     ]
     for (const relPath of retiredShadowPaths) {
       expect(existsSync(join(srcRoot, relPath))).toBe(false)

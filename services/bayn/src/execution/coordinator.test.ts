@@ -12,6 +12,7 @@ import {
   MutationFailure,
   MutationOperation,
   invalidRequest,
+  unknownOutcome,
   type BrokerMutationShape,
   type MutationEvidence,
   type PartialMutationEvidence,
@@ -1222,6 +1223,7 @@ interface HarnessOptions {
   readonly lookupFailureOnceAfterMs?: number
   readonly notFoundOnce?: boolean
   readonly unknownSubmit?: boolean
+  readonly unknownCancel?: boolean
   readonly submitError?: BrokerMutationError
   readonly submittedOrder?: Order
   readonly lookupOrder?: Order
@@ -1590,6 +1592,8 @@ const makeHarness = (options: HarnessOptions = {}) => {
     },
     cancel: (brokerOrderId) => {
       cancelCalls += 1
+      if (options.unknownCancel)
+        return Effect.fail(unknownOutcome({ operation: MutationOperation.Cancel, message: 'lost cancel response' }))
       const response = evidence(204, '1970-01-01T00:00:01.100Z')
       return Effect.succeed({
         requestHash: Result.getOrThrow(prepareCancel(brokerOrderId)).requestHash,
@@ -1825,19 +1829,41 @@ describe('execution coordinator', () => {
     expect(harness.calls()).toEqual({ submit: 0, cancel: 0, lookup: 0 })
   })
 
-  test('keeps a post-dispatch unknown outcome uncertain after a logically advanced start', async () => {
-    const harness = makeHarness({
-      storedUpdatedAt: '1970-01-01T00:00:00.001Z',
-      afterBeginSubmit: TestClock.adjust(3),
-      unknownSubmit: true,
-    })
-    const unknown = await Effect.runPromise(harness.provide(submit(intentId, 1_000)))
-    expect(unknown).toMatchObject({
-      eventType: MutationEventType.SubmitUnknown,
-      occurredAt: '1970-01-01T00:00:00.003Z',
-    })
-    expect(harness.state()).toBe(IntentState.Unknown)
-    expect(harness.calls()).toEqual({ submit: 1, cancel: 0, lookup: 0 })
+  test.each([0, 3])(
+    'records a lost submit response after a logically advanced start (elapsed=%i ms)',
+    async (elapsed) => {
+      const harness = makeHarness({
+        storedUpdatedAt: '1970-01-01T00:00:00.001Z',
+        afterBeginSubmit: TestClock.adjust(elapsed),
+        unknownSubmit: true,
+      })
+      const unknown = await Effect.runPromise(harness.provide(submit(intentId, 1_000)))
+      expect(unknown).toMatchObject({
+        eventType: MutationEventType.SubmitUnknown,
+        occurredAt: elapsed === 0 ? '1970-01-01T00:00:00.002Z' : '1970-01-01T00:00:00.003Z',
+      })
+      expect(harness.state()).toBe(IntentState.Unknown)
+      expect(harness.calls()).toEqual({ submit: 1, cancel: 0, lookup: 0 })
+    },
+  )
+
+  test('a lost cancel response cannot precede the cancel start or allow another cancel', async () => {
+    const harness = makeHarness({ unknownCancel: true })
+    await Effect.runPromise(
+      harness.provide(
+        Effect.gen(function* () {
+          const accepted = yield* submit(intentId, 1_000)
+          yield* TestClock.setTime(Date.parse(accepted.occurredAt))
+          const unknown = yield* cancel(intentId, 1_000)
+          expect(unknown).toMatchObject({
+            eventType: MutationEventType.CancelUnknown,
+            occurredAt: utcInstantFromEpochMillis(Date.parse(accepted.occurredAt) + 1),
+          })
+          expect(yield* cancel(intentId, 1_000)).toEqual(unknown)
+        }),
+      ),
+    )
+    expect(harness.calls()).toEqual({ submit: 1, cancel: 1, lookup: 0 })
   })
 
   test('does not move provider evidence forward to satisfy a logically advanced start', async () => {

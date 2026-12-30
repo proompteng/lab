@@ -222,8 +222,23 @@ the worker through a loopback port forward. It checks the signed index, both pla
 and the worker's actual extension inputs. A cache hit needs the original build record in that
 pod's logs. If the worker or proof is gone, build again on a fresh worker before publishing.
 
-`publish` copies the immutable index and both architectures through an SSH tunnel to the NUC's
-private registry. It copies and verifies the completion signature before making the version
+`publish` sends [the copy helper](copy-installer.sh) to the NUC over SSH. The NUC pulls both
+architectures and the completion signature directly from the worker through its Kubernetes
+API on the provider LAN. SSH carries commands and verification metadata. The installer layers
+stay on the LAN even if the workstation reaches the NUC through a Tailscale relay.
+
+The NUC needs its existing `galactic` kubectl identity, Docker Compose, jq, curl and the
+[established API reply rules](../../nuc/pihole/README.md). The helper selects the API for the
+pod's node, Turin (`100.100.244.190`) or Altra (`100.100.244.142`). It requires a direct
+`eno1` route from `100.100.244.148` and verifies TLS as `kubernetes.default.svc`. These settings
+apply to the command only. The helper confirms the same ready pod UID and signing key, forwards
+on NUC loopback, and runs digest-pinned Crane against the private Compose registry.
+
+If staging fails, check `ip route get <worker-ip>` and `sudo iptables -nvxL galactic-dns-in`
+on the NUC. Look for the matching TCP 6443 reply counter to increase during a transfer. A
+proxy, indirect route or changed worker stops publication. Restore the direct path before retrying.
+
+The operator verifies the staged index and signature before the NUC makes the version
 tag visible. A retry checks the existing digest. A conflicting tag stops publication. Keep the
 original image for rollback and follow the [replacement procedure](../../nuc/image-factory/README.md#rebuild-exactly-one-cached-installer).
 An interruption before the final tag write leaves the version unpublished. Retry with the same

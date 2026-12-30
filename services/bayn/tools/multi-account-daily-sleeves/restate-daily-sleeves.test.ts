@@ -74,6 +74,10 @@ const emptyDay = (date: IntradayResult['date'], scheduledFor: string): IntradayR
   entries: 0,
   fills: 0,
   realizedMicros: '0',
+  directFeesMicros: '0',
+  strategyProtocolHashes: [],
+  feeSettlementStatus: 'SETTLED_NO_POSTED_FEES',
+  lastCashFeePostedAt: null,
   netRealizedMicros: '0',
   tradedNotionalMicros: '0',
   unallocatedPostedFeesMicros: '0',
@@ -87,6 +91,8 @@ const emptyDay = (date: IntradayResult['date'], scheduledFor: string): IntradayR
     missingFillEvents: 0,
     openingEquityMicros: '1000000',
     pendingFees: 0,
+    feeSettlementStatus: 'SETTLED_NO_POSTED_FEES',
+    modeledSessionDateFeesMicros: '0',
     positionEvidence: true,
     positionsAt: scheduledFor,
     reconciliationAt: scheduledFor,
@@ -143,6 +149,8 @@ describe('versioned schedule bootstrap', () => {
         const fiber = yield* bootstrapSchedule('http://ingress.test', sourceRevision, async (_url, init) => {
           const key = new Headers(init.headers).get('idempotency-key')
           if (key === null || key.length === 0) throw new Error('Missing schedule bootstrap key')
+          expect(key.startsWith('bayn-daily-scorecard-')).toBe(true)
+          expect(key).not.toContain('bayn-intraday-shadow')
           expect(observedKeys.has(key)).toBe(false)
           observedKeys.add(key)
           const old = incompatible[attempts++]

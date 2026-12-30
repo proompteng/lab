@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -92,25 +93,37 @@ def worker():
     print(f"Using {pod['metadata']['name']} on {node}", flush=True)
     port = free_port()
     command = [*KUBE, "port-forward", "--address=127.0.0.1", "pod/" + pod["metadata"]["name"], f"{port}:8080"]
-    return pod["metadata"]["name"], forward(command, port)
+    return pod, forward(command, port)
 
 
+def nuc(action, *args):
+    # SSH carries the helper and metadata. The NUC pulls both architectures directly.
+    timeout = 3600 if action == "stage" else 120
+    command = shlex.join(["timeout", str(timeout), "bash", "-s", "--", action, *args])
+    output = subprocess.check_output(
+        [*SSH, "-T", "nuc", command], input=(HERE / "copy-installer.sh").read_bytes(), timeout=timeout + 15
+    )
+    return output.decode().strip()
+
+
+@contextmanager
 def registry():
     # The backing Distribution registry has no published port or public credentials.
-    address = run(
-        *SSH,
-        "nuc",
-        """cd "$HOME/image-factory" &&
-        docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
-        "$(docker compose --env-file .env ps --status running -q registry)" """,
-    )
+    address, container = nuc("registry").split()
     ip = ipaddress.IPv4Address(address)
     require(ip.is_private and not ip.is_loopback and not ip.is_link_local, "unexpected NUC registry address")
     port = free_port()
-    return forward(
-        [*SSH, "-oExitOnForwardFailure=yes", "-oControlPath=none", "-NT", "-L", f"127.0.0.1:{port}:{ip}:5000", "nuc"],
-        port,
-    )
+    command = [
+        *SSH,
+        "-oExitOnForwardFailure=yes",
+        "-oControlPath=none",
+        "-NT",
+        "-L",
+        f"127.0.0.1:{port}:{ip}:5000",
+        "nuc",
+    ]
+    with forward(command, port) as local:
+        yield local, container
 
 
 def check_key(factory):
@@ -247,7 +260,7 @@ def build_record(events, schematic, digest, extensions):
 
 
 def proof(pod, schematic, digest, extensions):
-    logs = run(*KUBE, "logs", pod, "-c", "image-factory")
+    logs = run(*KUBE, "logs", pod["metadata"]["name"], "-c", "image-factory")
     events = [json.loads(line) for line in logs.splitlines() if line.startswith("{")]
     return build_record(events, schematic, digest, extensions)
 
@@ -265,7 +278,10 @@ def build(schematic, out, extensions):
         digest = sha(index)
         arches = signed_index(f"{address}/metal-installer/{schematic}", schematic, digest, out)
         record = proof(pod, schematic, digest, extensions)
-        save(out / "build.json", {**record, "platforms": arches, "pod": pod, "seconds": round(elapsed, 2)})
+        save(
+            out / "build.json",
+            {**record, "platforms": arches, "pod": pod["metadata"]["name"], "seconds": round(elapsed, 2)},
+        )
     print(f"Worker returned {schematic} in {elapsed:.2f}s: {digest}")
 
 
@@ -283,18 +299,25 @@ def manifest(repo, tag):
         raise
 
 
-def transfer(src, dst, schematic, digest, out):
-    # Copy the immutable index (including both children), then its completion signature.
+def transfer(pod, container, dst, schematic, digest, out):
     # The version tag must be the final write, as in stock PublishInstallerIndex.
-    signature = digest.replace(":", "-") + ".sig"
-    copy = ["crane", "copy", "--insecure", "--no-clobber", "--jobs=4"]
-    run(*copy, f"{src}@{digest}", f"{dst}@{digest}", timeout=3600)
-    run(*copy, f"{src}:{signature}", f"{dst}:{signature}")
+    start = time.monotonic()
+    nuc(
+        "stage",
+        container,
+        schematic,
+        digest,
+        pod["metadata"]["name"],
+        pod["metadata"]["uid"],
+        pod["spec"]["nodeName"],
+        RECEIPT["factorySigningKeyDigest"],
+    )
+    print(f"NUC staged both platforms and signature over LAN in {time.monotonic() - start:.2f}s", flush=True)
     signed_index(dst, schematic, digest, out)
     # An independent publisher may have completed while we copied the blobs.
     current = manifest(dst, VERSION)
     if current is None:
-        run(*copy, f"{dst}@{digest}", f"{dst}:{VERSION}")
+        nuc("promote", container, schematic, digest, VERSION)
     else:
         require(current == digest, f"NUC tag changed during transfer: {current}")
     require(manifest(dst, VERSION) == digest, "NUC tag differs after publication")
@@ -310,7 +333,7 @@ def publish(schematic, out, extensions):
         and DIGEST.fullmatch(digest),
         "staged inputs changed",
     )
-    with registry() as address:
+    with registry() as (address, container):
         dst = f"{address}/image-factory/installers/metal-installer/{schematic}"
         existing = manifest(dst, VERSION)
         require(existing is None or existing == digest, f"refusing to replace existing NUC index {existing}")
@@ -322,7 +345,7 @@ def publish(schematic, out, extensions):
                 record = proof(pod, schematic, digest, extensions)
                 require(record["factoryRequestId"] == staged["factoryRequestId"], "worker build changed")
                 signed_index(src, schematic, digest, out)
-                transfer(src, dst, schematic, digest, out)
+            transfer(pod, container, dst, schematic, digest, out)
     verify_nuc(schematic, digest, out)
     print(f"Verified NUC publication {schematic}: {digest}")
 
@@ -341,7 +364,7 @@ def verify(profile, out, extensions):
         receipt["factoryRequestId"] and sorted(receipt["extensionDigests"]) == sorted(extensions),
         "resolved extensions differ from the release receipt",
     )
-    with registry() as address:
+    with registry() as (address, _):
         stored = manifest(f"{address}/image-factory/installers/metal-installer/{schematic}", VERSION)
         require(stored == digest, f"NUC tag missing or changed: {stored}")
     arches = verify_nuc(schematic, digest, out)
