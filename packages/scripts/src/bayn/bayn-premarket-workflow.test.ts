@@ -30,6 +30,7 @@ interface WorkflowJob {
 }
 
 interface WorkflowDocument {
+  readonly 'run-name'?: string
   readonly on: {
     readonly schedule?: readonly { readonly cron: string; readonly timezone: string }[]
     readonly workflow_dispatch?: {
@@ -43,6 +44,10 @@ interface WorkflowDocument {
       }
     }
   }
+  readonly concurrency?: {
+    readonly group?: string
+    readonly 'cancel-in-progress'?: boolean
+  }
   readonly permissions?: Record<string, unknown>
   readonly env?: Record<string, string>
   readonly jobs: Record<string, WorkflowJob>
@@ -50,6 +55,7 @@ interface WorkflowDocument {
 
 interface GateContext {
   readonly status: 'success' | 'failure'
+  readonly ref: string
   readonly eventName: 'schedule' | 'workflow_dispatch'
   readonly mode: 'preopen' | 'diagnostic'
   readonly preflightResult: 'success' | 'failure' | 'cancelled' | 'skipped'
@@ -72,7 +78,13 @@ const testSessionScript = readFileSync(join(repoRoot, 'services/bayn/scripts/tes
 const preflight = workflow.jobs.preflight
 const replaySession = workflow.jobs['replay-session']
 const replay = workflow.jobs.replay
-if (preflight === undefined || replaySession === undefined || replay === undefined) {
+const diagnosticReplay = workflow.jobs['diagnostic-replay']
+if (
+  preflight === undefined ||
+  replaySession === undefined ||
+  replay === undefined ||
+  diagnosticReplay === undefined
+) {
   throw new Error('Missing expected jobs in bayn-premarket.yml')
 }
 
@@ -80,12 +92,18 @@ const replaySessionStep = replaySession.steps.find(
   (step) => step.name === 'Replay deployed BAYN session group with an isolated broker',
 )
 const replayGateStep = replay.steps.find((step) => step.name === 'Verify full premarket replay completion and deadline')
-if (replaySessionStep?.run === undefined || replayGateStep?.run === undefined) {
+const diagnosticGateStep = diagnosticReplay.steps.find((step) => step.name === 'Record diagnostic replay completion')
+if (
+  replaySessionStep?.run === undefined ||
+  replayGateStep?.run === undefined ||
+  diagnosticGateStep?.run === undefined
+) {
   throw new Error('Missing expected replay step scripts in bayn-premarket.yml')
 }
 
 const sessionScript = replaySessionStep.run
 const gateScript = replayGateStep.run
+const diagnosticGateScript = diagnosticGateStep.run
 
 const revision = 'a61cd8cd3fcc8380060d321113101eb97923e975'
 const otherRevision = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
@@ -142,6 +160,8 @@ const evaluateIfExpression = (expression: string, ctx: GateContext): boolean => 
 
   const lookup = (name: string): string => {
     switch (name) {
+      case 'github.ref':
+        return ctx.ref
       case 'github.event_name':
         return ctx.eventName
       case 'inputs.mode':
@@ -253,7 +273,12 @@ const extractExpectedScenariosFromTestSession = (): readonly string[] => {
 }
 
 test('premarket workflow splits late and short concurrently with full scenario parity and no partial pass labels', () => {
-  expect(workflow.on.schedule).toEqual([{ cron: '45 8 * * 1-5', timezone: 'America/New_York' }])
+  expect(workflow['run-name']).toBe("BAYN premarket (${{ inputs.mode || 'preopen' }})")
+  expect(workflow.on.schedule).toBeUndefined()
+  expect(workflow.concurrency).toEqual({
+    group: "bayn-premarket-${{ inputs.mode || 'preopen' }}-${{ github.ref }}",
+    'cancel-in-progress': false,
+  })
   expect(workflow.permissions).toEqual({ contents: 'read' })
   expect(workflow.on.workflow_dispatch?.inputs?.mode).toMatchObject({
     type: 'choice',
@@ -261,7 +286,7 @@ test('premarket workflow splits late and short concurrently with full scenario p
     default: 'preopen',
     options: ['preopen', 'diagnostic'],
   })
-  expect(workflow.env?.BAYN_PREMARKET_MODE).toBe("${{ github.event_name == 'schedule' && 'preopen' || inputs.mode }}")
+  expect(workflow.env?.BAYN_PREMARKET_MODE).toBe('${{ inputs.mode }}')
 
   expect(replaySession.needs).toBe('preflight')
   expect(replaySession['runs-on']).toBe('ubuntu-latest')
@@ -288,6 +313,18 @@ test('premarket workflow splits late and short concurrently with full scenario p
     ref: '${{ needs.preflight.outputs.revision }}',
     'persist-credentials': false,
   })
+  expect(gateScript).not.toContain('DIAGNOSTIC_REPLAY_PASS')
+
+  expect(diagnosticReplay.needs).toEqual(['preflight', 'replay-session'])
+  expect(diagnosticReplay['runs-on']).toBe('ubuntu-latest')
+  expect(diagnosticReplay['timeout-minutes']).toBe(20)
+  expect(diagnosticReplay.permissions).toBeUndefined()
+  expect(diagnosticReplay.steps[0]?.uses).toBe('actions/checkout@v5')
+  expect(diagnosticReplay.steps[0]?.with).toMatchObject({
+    ref: '${{ needs.preflight.outputs.revision }}',
+    'persist-credentials': false,
+  })
+  expect(diagnosticGateScript).not.toContain('SIMULATED_REPLAY_PASS')
 
   const ciMatrix = baynCi.jobs['market-data-replay']?.strategy?.matrix?.group ?? []
   const ciSessionGroups = ciMatrix
@@ -307,16 +344,18 @@ test('premarket workflow splits late and short concurrently with full scenario p
   expect(combined.sort()).toEqual([...extractExpectedScenariosFromTestSession()])
 })
 
-test('replay-session and replay gates enforce preflight truth table and block partial replays', () => {
+test('replay-session, replay, and diagnostic-replay gates enforce preflight truth table and isolate modes', () => {
   const sessionIf = replaySession.if
   const replayIf = replay.if
-  if (sessionIf === undefined || replayIf === undefined) {
+  const diagnosticIf = diagnosticReplay.if
+  if (sessionIf === undefined || replayIf === undefined || diagnosticIf === undefined) {
     throw new Error('Missing if expressions on replay jobs')
   }
 
   const base: GateContext = {
     status: 'success',
-    eventName: 'schedule',
+    ref: 'refs/heads/main',
+    eventName: 'workflow_dispatch',
     mode: 'preopen',
     preflightResult: 'success',
     replaySessionResult: 'success',
@@ -331,50 +370,68 @@ test('replay-session and replay gates enforce preflight truth table and block pa
     readonly ctx: GateContext
     readonly expectSession: boolean
     readonly expectReplay: boolean
+    readonly expectDiagnostic: boolean
   }[] = [
     {
-      name: 'scheduled preopen PASS',
+      name: 'dispatched preopen PASS on main',
       ctx: base,
       expectSession: true,
       expectReplay: true,
+      expectDiagnostic: false,
     },
     {
-      name: 'dispatched preopen PASS',
-      ctx: { ...base, eventName: 'workflow_dispatch' },
+      name: 'dispatched preopen PASS off main cannot run strict replay',
+      ctx: { ...base, ref: 'refs/heads/codex/other' },
       expectSession: true,
-      expectReplay: true,
+      expectReplay: false,
+      expectDiagnostic: false,
     },
     {
-      name: 'dispatched diagnostic PASS',
-      ctx: { ...base, eventName: 'workflow_dispatch', mode: 'diagnostic' },
+      name: 'legacy schedule event cannot run strict replay or diagnostic',
+      ctx: { ...base, eventName: 'schedule' },
       expectSession: true,
-      expectReplay: true,
+      expectReplay: false,
+      expectDiagnostic: false,
+    },
+    {
+      name: 'dispatched diagnostic PASS runs only diagnostic-replay',
+      ctx: { ...base, mode: 'diagnostic' },
+      expectSession: true,
+      expectReplay: false,
+      expectDiagnostic: true,
+    },
+    {
+      name: 'dispatched diagnostic PASS off main cannot run diagnostic-replay',
+      ctx: { ...base, ref: 'refs/heads/codex/other', mode: 'diagnostic' },
+      expectSession: true,
+      expectReplay: false,
+      expectDiagnostic: false,
     },
     {
       name: 'dispatched diagnostic UNVERIFIED with both replay groups passed',
       ctx: {
         ...base,
         status: 'failure',
-        eventName: 'workflow_dispatch',
         mode: 'diagnostic',
         preflightResult: 'failure',
         providerTransport: 'UNVERIFIED',
       },
       expectSession: true,
-      expectReplay: true,
+      expectReplay: false,
+      expectDiagnostic: true,
     },
     {
       name: 'preopen partial replay failure blocks final gate',
       ctx: { ...base, replaySessionResult: 'failure' },
       expectSession: true,
       expectReplay: false,
+      expectDiagnostic: false,
     },
     {
       name: 'diagnostic UNVERIFIED partial replay failure blocks final gate',
       ctx: {
         ...base,
         status: 'failure',
-        eventName: 'workflow_dispatch',
         mode: 'diagnostic',
         preflightResult: 'failure',
         replaySessionResult: 'failure',
@@ -382,25 +439,27 @@ test('replay-session and replay gates enforce preflight truth table and block pa
       },
       expectSession: true,
       expectReplay: false,
+      expectDiagnostic: false,
     },
     {
       name: 'preopen cancelled replay-session blocks final gate',
       ctx: { ...base, replaySessionResult: 'cancelled' },
       expectSession: true,
       expectReplay: false,
+      expectDiagnostic: false,
     },
     {
       name: 'preopen skipped replay-session blocks final gate',
       ctx: { ...base, replaySessionResult: 'skipped' },
       expectSession: true,
       expectReplay: false,
+      expectDiagnostic: false,
     },
     {
       name: 'diagnostic UNVERIFIED cancelled replay-session blocks final gate',
       ctx: {
         ...base,
         status: 'failure',
-        eventName: 'workflow_dispatch',
         mode: 'diagnostic',
         preflightResult: 'failure',
         replaySessionResult: 'cancelled',
@@ -408,32 +467,33 @@ test('replay-session and replay gates enforce preflight truth table and block pa
       },
       expectSession: true,
       expectReplay: false,
+      expectDiagnostic: false,
     },
     {
       name: 'preopen failed preflight with UNVERIFIED transport runs nothing',
       ctx: {
         ...base,
         status: 'failure',
-        eventName: 'workflow_dispatch',
         mode: 'preopen',
         preflightResult: 'failure',
         providerTransport: 'UNVERIFIED',
       },
       expectSession: false,
       expectReplay: false,
+      expectDiagnostic: false,
     },
     {
       name: 'CLOSED holiday with empty revision and session runs nothing',
       ctx: { ...base, revision: '', session: '' },
       expectSession: false,
       expectReplay: false,
+      expectDiagnostic: false,
     },
     {
       name: 'diagnostic failed preflight with execution_readiness FAIL runs nothing',
       ctx: {
         ...base,
         status: 'failure',
-        eventName: 'workflow_dispatch',
         mode: 'diagnostic',
         preflightResult: 'failure',
         executionReadiness: 'FAIL',
@@ -441,26 +501,26 @@ test('replay-session and replay gates enforce preflight truth table and block pa
       },
       expectSession: false,
       expectReplay: false,
+      expectDiagnostic: false,
     },
     {
       name: 'diagnostic failed preflight with provider_transport FAIL runs nothing',
       ctx: {
         ...base,
         status: 'failure',
-        eventName: 'workflow_dispatch',
         mode: 'diagnostic',
         preflightResult: 'failure',
         providerTransport: 'FAIL',
       },
       expectSession: false,
       expectReplay: false,
+      expectDiagnostic: false,
     },
     {
       name: 'diagnostic failed preflight with empty revision runs nothing',
       ctx: {
         ...base,
         status: 'failure',
-        eventName: 'workflow_dispatch',
         mode: 'diagnostic',
         preflightResult: 'failure',
         revision: '',
@@ -468,13 +528,13 @@ test('replay-session and replay gates enforce preflight truth table and block pa
       },
       expectSession: false,
       expectReplay: false,
+      expectDiagnostic: false,
     },
     {
       name: 'diagnostic failed preflight with empty session runs nothing',
       ctx: {
         ...base,
         status: 'failure',
-        eventName: 'workflow_dispatch',
         mode: 'diagnostic',
         preflightResult: 'failure',
         session: '',
@@ -482,12 +542,14 @@ test('replay-session and replay gates enforce preflight truth table and block pa
       },
       expectSession: false,
       expectReplay: false,
+      expectDiagnostic: false,
     },
   ]
 
   for (const tc of cases) {
     expect(evaluateIfExpression(sessionIf, tc.ctx), `${tc.name} (replay-session)`).toBe(tc.expectSession)
     expect(evaluateIfExpression(replayIf, tc.ctx), `${tc.name} (replay)`).toBe(tc.expectReplay)
+    expect(evaluateIfExpression(diagnosticIf, tc.ctx), `${tc.name} (diagnostic-replay)`).toBe(tc.expectDiagnostic)
   }
 })
 
@@ -624,16 +686,19 @@ exit 42
   }
 })
 
-test('final replay gate verifies revision, provider status, and 09:25 New York deadline across DST', async () => {
+test('final replay and diagnostic gates enforce revision, mode, provider, and 09:25 ET deadline', async () => {
   const fixture = await initTempRepo('bayn-premarket-gate-')
   const dateBin = Bun.which('gdate') ?? 'date'
-  const runGate = async (params: {
-    readonly mode: 'preopen' | 'diagnostic'
-    readonly session: string
-    readonly expectedRevision: string
-    readonly providerTransport: string
-    readonly nowEpochSeconds: number
-  }) => {
+  const runScript = async (
+    script: string,
+    params: {
+      readonly mode: 'preopen' | 'diagnostic'
+      readonly session: string
+      readonly expectedRevision: string
+      readonly providerTransport: string
+      readonly nowEpochSeconds: number
+    },
+  ) => {
     await writeFile(fixture.summaryPath, '')
     const child = Bun.spawn(
       [
@@ -644,7 +709,7 @@ test('final replay gate verifies revision, provider status, and 09:25 New York d
   else command "${dateBin}" "$@"
   fi
 }
-${gateScript}`,
+${script}`,
       ],
       {
         cwd: fixture.repo,
@@ -675,7 +740,7 @@ ${gateScript}`,
       const session = deadline.slice(0, 10)
       const deadlineEpoch = Date.parse(deadline) / 1000
       for (const delta of [-1, 0, 1]) {
-        const res = await runGate({
+        const res = await runScript(gateScript, {
           mode: 'preopen',
           session,
           expectedRevision: fixture.head,
@@ -694,7 +759,29 @@ ${gateScript}`,
       }
     }
 
-    const diagPass = await runGate({
+    const strictDiagMode = await runScript(gateScript, {
+      mode: 'diagnostic',
+      session: '2026-12-22',
+      expectedRevision: fixture.head,
+      providerTransport: 'PASS',
+      nowEpochSeconds: Date.parse('2026-12-22T14:20:00Z') / 1000,
+    })
+    expect(strictDiagMode.exitCode).toBe(1)
+    expect(strictDiagMode.summaryLines).toEqual([])
+    expect(strictDiagMode.stderr).toContain('Unexpected premarket mode')
+
+    const strictUnverified = await runScript(gateScript, {
+      mode: 'preopen',
+      session: '2026-12-22',
+      expectedRevision: fixture.head,
+      providerTransport: 'UNVERIFIED',
+      nowEpochSeconds: Date.parse('2026-12-22T14:20:00Z') / 1000,
+    })
+    expect(strictUnverified.exitCode).toBe(1)
+    expect(strictUnverified.summaryLines).toEqual([])
+    expect(strictUnverified.stderr).toContain('Provider transport must be PASS')
+
+    const diagPass = await runScript(diagnosticGateScript, {
       mode: 'diagnostic',
       session: '2026-12-29',
       expectedRevision: fixture.head,
@@ -704,7 +791,7 @@ ${gateScript}`,
     expect(diagPass.exitCode).toBe(0)
     expect(diagPass.summaryLines).toEqual([{ strategyEvidence: 'DIAGNOSTIC_REPLAY_PASS' }])
 
-    const diagUnverified = await runGate({
+    const diagUnverified = await runScript(diagnosticGateScript, {
       mode: 'diagnostic',
       session: '2026-12-29',
       expectedRevision: fixture.head,
@@ -717,7 +804,7 @@ ${gateScript}`,
       { strategyEvidence: 'DIAGNOSTIC_REPLAY_PASS' },
     ])
 
-    const revMismatch = await runGate({
+    const revMismatch = await runScript(gateScript, {
       mode: 'preopen',
       session: '2026-12-22',
       expectedRevision: otherRevision,
@@ -732,11 +819,33 @@ ${gateScript}`,
   }
 })
 
+test('bayn_premarket_dispatch CronJob Python unit suite passes', () => {
+  const result = Bun.spawnSync(
+    [
+      'python3',
+      '-m',
+      'unittest',
+      'discover',
+      '-s',
+      'argocd/applications/observability/ci',
+      '-p',
+      'test_bayn_premarket_dispatch.py',
+    ],
+    { cwd: repoRoot, stdout: 'pipe', stderr: 'pipe' },
+  )
+  expect({ exitCode: result.exitCode, stderr: result.stderr.toString() }).toMatchObject({
+    exitCode: 0,
+  })
+}, 30_000)
+
 test('changed files do not introduce new bayn-build-push release triggers', () => {
   const pushPaths = baynBuildPush.on.push.paths
   for (const path of [
     '.github/workflows/bayn-premarket.yml',
     'argocd/applications/observability/ci/workflows.json',
+    'argocd/applications/observability/ci/bayn-premarket-dispatch.yaml',
+    'argocd/applications/observability/ci/bayn_premarket_dispatch.py',
+    'argocd/applications/observability/ci/test_bayn_premarket_dispatch.py',
     'packages/scripts/src/bayn/bayn-premarket-workflow.test.ts',
   ]) {
     expect(matchesPaths(path, pushPaths), path).toBe(false)
