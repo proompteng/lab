@@ -260,6 +260,17 @@ export const computeExecutionAdvanceDeadline = (
         }
         const hold = maximumHoldContinuationDelayMs(result, Number.MAX_SAFE_INTEGER, observedAt)
         if (hold !== undefined) after(hold, ExecutionDeadlineReason.Protection)
+        if (result.entryExpiryDueAt !== undefined) {
+          const entryExpiryMs = Date.parse(result.entryExpiryDueAt)
+          const resultObservedMs = Date.parse(result.observedAt)
+          if (Number.isFinite(entryExpiryMs)) {
+            if (entryExpiryMs > now) {
+              add(entryExpiryMs, ExecutionDeadlineReason.Expiry)
+            } else if (Number.isFinite(resultObservedMs) && resultObservedMs < entryExpiryMs) {
+              add(now + 1, ExecutionDeadlineReason.Expiry)
+            }
+          }
+        }
         const protection = executionEvidenceContinuationDelayMs(result, Number.MAX_SAFE_INTEGER, observedAt)
         if (protection !== undefined) after(protection, ExecutionDeadlineReason.Protection)
         if (bound) {
