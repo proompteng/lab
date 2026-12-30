@@ -60,7 +60,7 @@ def seed(args):
         config = "".join(
             f"{key} = {json.dumps(value)}\n" for key, value in selected.items()
         )
-        config += "\n[agents]\nenabled = false\n"
+        config += "\n[agents]\nenabled = true\n"
         run(
             [
                 *ssh,

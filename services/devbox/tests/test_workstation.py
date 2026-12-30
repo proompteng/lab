@@ -31,7 +31,7 @@ class Workstation(unittest.TestCase):
             self.assertEqual(list(pin["files"]), ["SKILL.md"])
             seed = ["bash", install.HERE.parent / "seed-home.sh", image, home]
             subprocess.run(seed, check=True)
-            self.assertIn("enabled = false", (home / ".codex/config.toml").read_text())
+            self.assertIn("enabled = true", (home / ".codex/config.toml").read_text())
             self.assertEqual(
                 (home / ".codex/AGENTS.md").read_bytes(),
                 (install.HERE / "agreement.md").read_bytes(),

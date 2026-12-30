@@ -122,7 +122,7 @@ verified Dragonball image through Kargo; the broken old runtime is not a fallbac
 ## Restore the Codex tools
 
 New devbox images include the pinned pstack skills, working agreement,
-single-agent default and diagnostic commands. The image build checks both
+native subagent support and diagnostic commands. The image build checks both
 upstream archive digests before extraction, generates a per-file manifest
 and verifies skill discovery using a disposable Codex home. Boot refreshes
 the managed commands. Existing instructions, configuration and skill
@@ -140,7 +140,7 @@ python3 -m unittest discover -s ~/.local/share/pstack/p0 -p checks.py
 
 The installer targets `~/.codex`. It refuses to overwrite a different
 pstack bundle. Back up any previous bundle outside skill discovery before
-switching versions. New homes use `[agents]` with `enabled = false`.
+switching versions. New homes use `[agents]` with `enabled = true`.
 On an existing home, check the effective setting with `pstack-doctor` and
 compare personal instructions to [agreement.md](workstation/agreement.md).
 The optional `--online` diagnostic checks GitHub, the Agents Shell deployment
