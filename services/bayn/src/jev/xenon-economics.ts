@@ -381,17 +381,53 @@ export const allocateV60P2WaterfillShares = (input: {
         }
       })
 
-    // Phase 1: Risk water-filling across standalone executable ceilings.
+    // Reserve each leg's minimum viable whole-share floor before splitting surplus budgets
+    // so differently priced legs (e.g. $500 + $100 with $650 BP) never falsely drop to 0 shares.
+    const minSharesByIdx: bigint[] = []
+    const minEconByIdx: ConservativeXenonEntryEconomics[] = []
+    let floorRiskSum = 0n
+    let floorExposureSum = 0n
+    let floorBpSum = 0n
+    for (const leg of legs) {
+      const minShares =
+        side === 'SHORT' || leg.entryPriceMicros >= leg.minimumBuyNotionalMicros
+          ? 1n
+          : (leg.minimumBuyNotionalMicros + leg.entryPriceMicros - 1n) / leg.entryPriceMicros
+      if (minShares <= 0n || minShares > leg.maxShares) return null
+      const minEcon = yield* evalLegAt(leg, minShares)
+      if (
+        minEcon.conservativeStopLossMicros > leg.perOrderRiskBudgetMicros ||
+        minEcon.exposureNotionalMicros > leg.maxSymbolExposureMicros ||
+        (minEcon.side === 'SHORT' && minEcon.saleNetProceedsMicros <= 0n)
+      ) {
+        return null
+      }
+      minSharesByIdx.push(minShares)
+      minEconByIdx.push(minEcon)
+      floorRiskSum += minEcon.conservativeStopLossMicros
+      floorExposureSum += minEcon.exposureNotionalMicros
+      floorBpSum += minEcon.requiredBuyingPowerMicros
+    }
+    if (floorRiskSum > riskBudgetMicros || floorExposureSum > exposureBudgetMicros || floorBpSum > buyingPowerMicros) {
+      return null
+    }
+
+    // Phase 1: Risk water-filling across standalone executable ceilings with floor reservation.
     let active = legs.map((_, idx) => idx)
     let remRisk = riskBudgetMicros
     while (active.length > 0) {
       let totalW = 0n
-      for (const i of active) totalW += legs[i]!.weightMicros
-      if (totalW <= 0n || remRisk <= 0n) return null
+      let activeFloorRisk = 0n
+      for (const i of active) {
+        totalW += legs[i]!.weightMicros
+        activeFloorRisk += minEconByIdx[i]!.conservativeStopLossMicros
+      }
+      if (totalW <= 0n || remRisk < activeFloorRisk) return null
+      const surplusRisk = remRisk - activeFloorRisk
       const saturated: number[] = []
       for (const i of active) {
         const leg = legs[i]!
-        const targetRisk = (remRisk * leg.weightMicros) / totalW
+        const targetRisk = minEconByIdx[i]!.conservativeStopLossMicros + (surplusRisk * leg.weightMicros) / totalW
         if (leg.standaloneEcon.conservativeStopLossMicros <= targetRisk) {
           saturated.push(i)
         }
@@ -399,10 +435,13 @@ export const allocateV60P2WaterfillShares = (input: {
       if (saturated.length === 0) {
         for (const i of active) {
           const leg = legs[i]!
-          const targetRisk = (remRisk * leg.weightMicros) / totalW
+          const targetRisk = minEconByIdx[i]!.conservativeStopLossMicros + (surplusRisk * leg.weightMicros) / totalW
           const fitted = yield* fitLeg(leg, leg.maxShares, targetRisk, leg.maxSymbolExposureMicros, buyingPowerMicros)
-          if (fitted.shares <= 0n || fitted.econ === undefined) return null
-          results[i] = { shares: fitted.shares, econ: fitted.econ }
+          if (fitted.shares < minSharesByIdx[i]! || fitted.econ === undefined) {
+            results[i] = { shares: minSharesByIdx[i]!, econ: minEconByIdx[i]! }
+          } else {
+            results[i] = { shares: fitted.shares, econ: fitted.econ }
+          }
         }
         break
       }
@@ -419,7 +458,7 @@ export const allocateV60P2WaterfillShares = (input: {
     yield* sweepResiduals(legs.map((l) => l.maxShares))
 
     // Phase 2: Water-fill any violated exposure or buying-power aggregate constraint
-    // without shrinking legs that already fit inside their proportional share.
+    // with minimum viable floor reservation and without shrinking already-fitting legs.
     const metricOf = (econ: ConservativeXenonEntryEconomics, kind: 'exposure' | 'bp'): bigint =>
       kind === 'exposure' ? econ.exposureNotionalMicros : econ.requiredBuyingPowerMicros
 
@@ -436,12 +475,17 @@ export const allocateV60P2WaterfillShares = (input: {
       let remBudget = limit
       while (activeIdx.length > 0) {
         let totalW = 0n
-        for (const i of activeIdx) totalW += legs[i]!.weightMicros
-        if (totalW <= 0n || remBudget <= 0n) return null
+        let activeFloor = 0n
+        for (const i of activeIdx) {
+          totalW += legs[i]!.weightMicros
+          activeFloor += metricOf(minEconByIdx[i]!, kind)
+        }
+        if (totalW <= 0n || remBudget < activeFloor) return null
+        const surplusBudget = remBudget - activeFloor
         const saturated: number[] = []
         for (const i of activeIdx) {
           const leg = legs[i]!
-          const target = (remBudget * leg.weightMicros) / totalW
+          const target = metricOf(minEconByIdx[i]!, kind) + (surplusBudget * leg.weightMicros) / totalW
           if (metricOf(currentEcons[i]!, kind) <= target) {
             saturated.push(i)
           }
@@ -449,7 +493,7 @@ export const allocateV60P2WaterfillShares = (input: {
         if (saturated.length === 0) {
           for (const i of activeIdx) {
             const leg = legs[i]!
-            const target = (remBudget * leg.weightMicros) / totalW
+            const target = metricOf(minEconByIdx[i]!, kind) + (surplusBudget * leg.weightMicros) / totalW
             const fitted = yield* fitLeg(
               leg,
               upperSharesByIdx[i]!,
@@ -457,8 +501,11 @@ export const allocateV60P2WaterfillShares = (input: {
               kind === 'exposure' ? target : leg.maxSymbolExposureMicros,
               kind === 'bp' ? target : buyingPowerMicros,
             )
-            if (fitted.shares <= 0n || fitted.econ === undefined) return null
-            results[i] = { shares: fitted.shares, econ: fitted.econ }
+            if (fitted.shares < minSharesByIdx[i]! || fitted.econ === undefined) {
+              results[i] = { shares: minSharesByIdx[i]!, econ: minEconByIdx[i]! }
+            } else {
+              results[i] = { shares: fitted.shares, econ: fitted.econ }
+            }
           }
           break
         }

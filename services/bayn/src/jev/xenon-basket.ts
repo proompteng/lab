@@ -513,14 +513,12 @@ export const selectFundedXenonBasket = (
         heldOrders: heldBasketOrders,
         useExecutableRiskCap: true,
         snapshot: observation.snapshot,
+        ...(observation.portfolio === undefined ? {} : { orders: observation.portfolio.brokerState.orders }),
         ...(windowMinutes === undefined ? {} : { windowMinutes }),
       })
       if (heldCapPpb <= 0n) return undefined
 
-      const p2BasketRiskBudgetMicros =
-        capacity.remainingSessionRiskMicros > 0n
-          ? minBigInt(capacity.remainingOpenRiskMicros, capacity.remainingSessionRiskMicros)
-          : capacity.remainingOpenRiskMicros
+      const p2BasketRiskBudgetMicros = minBigInt(capacity.remainingOpenRiskMicros, capacity.remainingSessionRiskMicros)
       if (p2BasketRiskBudgetMicros <= 0n) return undefined
 
       let heldP2ExposureMicros = 0n
@@ -903,6 +901,7 @@ export const selectFundedXenonBasket = (
             heldOrders: heldBasketOrders,
             useExecutableRiskCap: isP2Plan,
             snapshot: observation.snapshot,
+            ...(observation.portfolio === undefined ? {} : { orders: observation.portfolio.brokerState.orders }),
           }),
         )
       }

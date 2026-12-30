@@ -27,6 +27,7 @@ import { v60EquityPolicyHash } from './protocol-schema'
 import { compileJevEntry, jevPricingQuery } from './runtime'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 import { v60PortfolioRiskPolicy } from './v47-equity-policy'
+import { selectFundedXenonBasket } from './xenon-basket'
 import {
   allocateV60P2WaterfillShares,
   computeV60P2LegAllocationWeight,
@@ -34,7 +35,13 @@ import {
   expectedV60P2NetDollarsMicros,
   maxExecutableV60Shares,
 } from './xenon-economics'
-import { fundXenonEntry, v60HeldP2ScaleCapPpb, type FundedXenonEntry } from './xenon-orders'
+import {
+  canFundV60ObservedOrder,
+  fundXenonEntry,
+  priceXenonEntry,
+  v60HeldP2ScaleCapPpb,
+  type FundedXenonEntry,
+} from './xenon-orders'
 import {
   buildAndDecodeExecutionDoc,
   buildBatchResultForFixture,
@@ -850,5 +857,205 @@ describe('V60 P2 water-filling allocation and exposure-aligned short weights', (
       ).toBeGreaterThan(0n)
     }
     expect(beatUniformCount).toBeGreaterThan(0)
+  })
+
+  test('fails closed when remainingSessionRiskMicros === 0n while remainingOpenRiskMicros > 0n', async () => {
+    const fix = makeWaterfillFixture({
+      minute: 181,
+      shortAllowed: false,
+      xenonFilledSymbols: ['AVGO'],
+      held: [
+        {
+          symbol: 'AVGO',
+          quantityAtoms: (500n * quantityScale).toString(),
+          marketPriceMicros: '100000000',
+          stopPriceMicros: '90200000',
+          stopLimitPriceMicros: '90000000',
+          profitLimitPriceMicros: '120000000',
+        },
+      ],
+      priceFor: () => 100,
+      retFor: (s) => (s === 'AVGO' ? 130 : s === 'MSFT' ? 95 : s === 'QQQ' ? 35 : 10),
+    })
+    const cap = entryCapacity(fix.owned.verified, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS })!
+    expect(cap.remainingSessionRiskMicros).toBe(0n)
+    expect(cap.remainingOpenRiskMicros).toBeGreaterThan(0n)
+
+    const plan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(fix.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+      }),
+    )
+    const batch = await buildBatchResultForFixture(fix, OBSERVED_TRIPLE_RISK_FLAGS, {
+      responseFor: (_sym, req) => makeV59Response(req, HIGH_QUALITY),
+    })
+    expect(batch.calledSymbols).toEqual([])
+    const basket = Result.getOrThrow(
+      selectFundedXenonBasket(
+        fix.owned.verified,
+        cap,
+        plan,
+        (sym) => {
+          const req = batch.requestsBySymbol.get(sym)
+          return req === undefined ? undefined : { request: req, rawResponse: batch.responsesBySymbol.get(sym) }
+        },
+        { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS },
+      ),
+    )
+    expect(basket.selected).toEqual([])
+
+    // Direct screening check on canFundV60ObservedOrder also rejects immediately.
+    const flatFix = makeWaterfillFixture({ minute: 181, shortAllowed: false, priceFor: () => 100, retFor: () => 95 })
+    const flatPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(flatFix.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+      }),
+    )
+    const candidateCtx = flatPlan.featureContexts[0]!
+    const lastBar = flatFix.snapshot.bars.findLast(
+      (b) =>
+        b.symbol === candidateCtx.order.symbol &&
+        b.final &&
+        Date.parse(b.eventAt) === Date.parse(flatFix.snapshot.manifest.rangeEndAt) - 60_000,
+    )!
+    const priced = Result.getOrThrow(
+      priceXenonEntry({
+        symbol: candidateCtx.order.symbol,
+        side: candidateCtx.order.side,
+        protocol: flatFix.protocol,
+        snapshot: flatFix.snapshot,
+        lastBar,
+        originatingBarCloseMicros: candidateCtx.originatingBarCloseMicros,
+        minute: candidateCtx.signalMinute,
+        originatingMinute: candidateCtx.originatingMinute,
+        stopBps: candidateCtx.order.bracketMicros.stopDistanceBps,
+      }),
+    )!
+    expect(
+      Result.getOrThrow(
+        canFundV60ObservedOrder({
+          observation: flatFix.owned.verified,
+          order: candidateCtx.order,
+          priced,
+          capacity: { ...cap, heldSymbols: new Set() },
+          stage: 'verified',
+          featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+        }),
+      ),
+    ).toBe(false)
+  })
+
+  test('grace-window thinner bar cannot disguise a partial fill on an originating thicker bar as full', () => {
+    const fix = makeWaterfillFixture({
+      minute: 181,
+      shortAllowed: true,
+      priceFor: (s) => (s === 'INTC' ? 57.25 : 100),
+      retFor: (s) => -(s === 'INTC' ? 95 : s === 'MSFT' ? 80 : s === 'QQQ' ? 35 : 10),
+      volumeFor: () => 50_000,
+    })
+    const openMs = fix.openMs
+    const patchedSnapshot = {
+      ...fix.snapshot,
+      bars: fix.snapshot.bars.map((b) => {
+        if (b.symbol !== 'INTC') return b
+        const m = Math.round((Date.parse(b.eventAt) - openMs) / 60_000)
+        if (m === 180) return { ...b, volume: 4_000 } // cap = 1,000 shares on originating bar
+        if (m === 181) return { ...b, volume: 2_000 } // cap = 500 shares on later grace bar
+        return b
+      }),
+    }
+    const plan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(fix.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+      }),
+    )
+    const intcOrder = plan.fullOriginatingOrders.find(
+      (o): o is XenonPlannedEnterOrder => o.action === 'ENTER' && o.symbol === 'INTC',
+    )!
+    const cap = entryCapacity(fix.owned.verified, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS })!
+    const positions = [
+      {
+        schemaVersion: 'bayn.position.v2' as const,
+        accountId: fix.portfolio.brokerState.account.accountId,
+        symbol: 'INTC',
+        quantityAtoms: (-500n * quantityScale).toString(),
+        averageEntryPriceMicros: intcOrder.bracketMicros.entryLimitPriceMicros.toString(),
+        costBasisMicros: (-500n * intcOrder.bracketMicros.entryLimitPriceMicros).toString(),
+        marketPriceMicros: intcOrder.bracketMicros.entryLimitPriceMicros.toString(),
+        marketValueMicros: (-500n * intcOrder.bracketMicros.entryLimitPriceMicros).toString(),
+        unrealizedPnlMicros: '0',
+        observedAt: fix.observedAt,
+      },
+    ]
+    const scaleCap = Result.getOrThrow(
+      v60HeldP2ScaleCapPpb({
+        protocol: fix.protocol,
+        feeAt: patchedSnapshot.manifest.rangeEndAt,
+        equityMicros: cap.equityMicros,
+        maxSymbolExposureMicros: cap.maxSymbolExposureMicros!,
+        perOrderRiskBudgetMicros: cap.perOrderRiskBudgetMicros,
+        positions,
+        heldOrders: [intcOrder],
+        useExecutableRiskCap: true,
+        snapshot: patchedSnapshot,
+        windowMinutes: { originatingMinute: 180, signalMinute: 181 },
+      }),
+    )
+    expect(scaleCap).toBeLessThan(600_000_000n)
+  })
+
+  test('allocateV60P2WaterfillShares reserves viable minimum whole shares before splitting tight BP', () => {
+    const fix = makeWaterfillFixture({ minute: 180, shortAllowed: false })
+    const feeAt = fix.snapshot.manifest.rangeEndAt
+    const minBuy = BigInt(fix.protocol.executionModel.precision.minimumBuyNotionalMicros)
+    const makeLeg = (symbol: string, pxDollars: bigint, maxShares: bigint) => {
+      const entryPriceMicros = pxDollars * 1_000_000n
+      const stopLimitPriceMicros = (entryPriceMicros * 983n) / 1_000n
+      const fit = Result.getOrThrow(
+        maxExecutableV60Shares({
+          protocol: fix.protocol,
+          symbol,
+          side: 'LONG',
+          feeAt,
+          entryPriceMicros,
+          exposurePriceMicros: entryPriceMicros,
+          stopLimitPriceMicros,
+          upperShares: maxShares,
+          maxSymbolExposureMicros: 100_000_000_000n,
+          riskBudgetMicros: 2_000_000_000n,
+          minimumBuyNotionalMicros: minBuy,
+        }),
+      )
+      return {
+        symbol,
+        entryPriceMicros,
+        exposurePriceMicros: entryPriceMicros,
+        stopLimitPriceMicros,
+        maxShares: fit.shares,
+        standaloneEcon: fit.econ!,
+        maxSymbolExposureMicros: 100_000_000_000n,
+        perOrderRiskBudgetMicros: 2_000_000_000n,
+        minimumBuyNotionalMicros: minBuy,
+        weightMicros: 10_000n,
+      }
+    }
+    const legs = [makeLeg('MSFT', 500n, 1n), makeLeg('INTC', 100n, 6n)]
+    const allocated = Result.getOrThrow(
+      allocateV60P2WaterfillShares({
+        protocol: fix.protocol,
+        feeAt,
+        side: 'LONG',
+        legs,
+        riskBudgetMicros: 4_000_000_000n,
+        buyingPowerMicros: 650_000_000n,
+        exposureBudgetMicros: 10_000_000_000n,
+      }),
+    )
+    expect(allocated).not.toBeNull()
+    expect(allocated!.get('MSFT')?.shares).toBe(1n)
+    expect(allocated!.get('INTC')?.shares).toBe(1n)
   })
 })

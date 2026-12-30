@@ -3,6 +3,7 @@ import { Result, Schema } from 'effect'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
 import { equityClockSession } from '../equity-hours'
+import { OrderSide } from '../execution/contracts'
 import { equityShortIsEligible, type EquityShortEligibility } from '../execution/equity-short'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
@@ -436,11 +437,13 @@ const isHeldP2LiquidityCappedFullFill = (input: {
   readonly heldEntryPriceMicros: bigint
   readonly heldWholeShares: bigint
   readonly execFitShares: bigint
+  readonly orders?: readonly NonNullable<XenonFundingObservation['portfolio']>['brokerState']['orders'][number][]
   readonly snapshot?: Pick<XenonFundingObservation['snapshot'], 'bars' | 'latestQuotes' | 'manifest'>
   readonly windowMinutes?: { readonly originatingMinute: number; readonly signalMinute: number }
 }): Result.Result<boolean, JevContractError> =>
   Result.gen(function* () {
-    const { protocol, order, heldEntryPriceMicros, heldWholeShares, execFitShares, snapshot, windowMinutes } = input
+    const { protocol, order, heldEntryPriceMicros, heldWholeShares, execFitShares, orders, snapshot, windowMinutes } =
+      input
     if (
       snapshot === undefined ||
       order.side !== 'SHORT' ||
@@ -449,6 +452,23 @@ const isHeldP2LiquidityCappedFullFill = (input: {
       heldWholeShares >= execFitShares
     )
       return false
+    if (orders !== undefined) {
+      const expectedEntrySide = order.side === 'SHORT' ? OrderSide.Sell : OrderSide.Buy
+      const matchingEntries = orders.filter(
+        (o) =>
+          o.parentBrokerOrderId === undefined &&
+          o.symbol === order.symbol &&
+          o.side === expectedEntrySide &&
+          BigInt(o.filledQuantityAtoms) > 0n,
+      )
+      if (
+        matchingEntries.some(
+          (o) => o.quantityAtoms === undefined || BigInt(o.filledQuantityAtoms) < BigInt(o.quantityAtoms),
+        )
+      ) {
+        return false
+      }
+    }
     const policy = shortLiquidityGatePolicyForProtocol(protocol)
     if (policy === undefined) return false
     if (isMegaCapShortLiquidityTierSymbol(order.symbol, policy)) {
@@ -457,31 +477,29 @@ const isHeldP2LiquidityCappedFullFill = (input: {
       if (!Number.isFinite(rangeStartMs) || !Number.isFinite(rangeEndMs) || rangeEndMs <= rangeStartMs) return false
       const derivedSignalMinute = (rangeEndMs - rangeStartMs) / 60_000 - 1
       const signalMinute = windowMinutes?.signalMinute ?? derivedSignalMinute
-      const originatingMinute =
+      const targetBarMinute =
         windowMinutes?.originatingMinute ?? originatingXenonDecisionMinute(signalMinute, 2, protocol) ?? signalMinute
-      for (const bar of snapshot.bars) {
-        if (bar.symbol !== order.symbol || !bar.final || !Number.isFinite(bar.volume) || bar.volume <= 0) continue
-        const barMs = Date.parse(bar.eventAt)
-        if (!Number.isFinite(barMs)) continue
-        const barMinute = Math.round((barMs - rangeStartMs) / 60_000)
-        if (barMinute < originatingMinute || barMinute > signalMinute) continue
-        const prior1mVolumeShares = BigInt(Math.floor(bar.volume))
-        const liqCapShares = maxShortSharesForMegaCapLiquidity({
-          symbol: order.symbol,
-          entryPriceMicros: heldEntryPriceMicros,
-          prior1mVolumeShares,
-          policy,
-        })
-        if (
-          liqCapShares > 0n &&
-          liqCapShares < execFitShares &&
-          heldWholeShares >= liqCapShares - 1n &&
-          heldWholeShares <= liqCapShares
-        ) {
-          return true
-        }
-      }
-      return false
+      // Bind strictly to the originating bar's liquidity cap so a later thinner bar
+      // during a grace retry cannot disguise a partial fill as complete.
+      const bar = snapshot.bars.findLast((b) => {
+        if (b.symbol !== order.symbol || !b.final || !Number.isFinite(b.volume) || b.volume <= 0) return false
+        const barMs = Date.parse(b.eventAt)
+        return Number.isFinite(barMs) && Math.round((barMs - rangeStartMs) / 60_000) === targetBarMinute
+      })
+      if (bar === undefined) return false
+      const prior1mVolumeShares = BigInt(Math.floor(bar.volume))
+      const liqCapShares = maxShortSharesForMegaCapLiquidity({
+        symbol: order.symbol,
+        entryPriceMicros: heldEntryPriceMicros,
+        prior1mVolumeShares,
+        policy,
+      })
+      return (
+        liqCapShares > 0n &&
+        liqCapShares < execFitShares &&
+        heldWholeShares >= liqCapShares - 1n &&
+        heldWholeShares <= liqCapShares
+      )
     }
     const quote = snapshot.latestQuotes[order.symbol]
     if (quote === undefined || !Number.isFinite(quote.bidSize) || quote.bidSize <= 0) return false
@@ -508,6 +526,7 @@ export const v60HeldP2ScaleCapPpb = (input: {
   readonly positions: readonly NonNullable<XenonFundingObservation['portfolio']>['brokerState']['positions'][number][]
   readonly heldOrders: readonly XenonPlannedEnterOrder[]
   readonly useExecutableRiskCap: boolean
+  readonly orders?: readonly NonNullable<XenonFundingObservation['portfolio']>['brokerState']['orders'][number][]
   readonly snapshot?: Pick<XenonFundingObservation['snapshot'], 'bars' | 'latestQuotes' | 'manifest'>
   readonly windowMinutes?: { readonly originatingMinute: number; readonly signalMinute: number }
 }) =>
@@ -560,6 +579,7 @@ export const v60HeldP2ScaleCapPpb = (input: {
             heldEntryPriceMicros,
             heldWholeShares,
             execFitShares: execFit.shares,
+            ...(input.orders === undefined ? {} : { orders: input.orders }),
             ...(input.snapshot === undefined ? {} : { snapshot: input.snapshot }),
             ...(input.windowMinutes === undefined ? {} : { windowMinutes: input.windowMinutes }),
           })
@@ -870,6 +890,7 @@ export const canFundV60ObservedOrder = (input: {
             positions: portfolio.brokerState.positions,
             heldOrders: pinnedOrders,
             useExecutableRiskCap: true,
+            orders: portfolio.brokerState.orders,
             snapshot,
           })
         : BASKET_SCALE_DENOM
@@ -884,10 +905,10 @@ export const canFundV60ObservedOrder = (input: {
       scaledNotionalMicros === order.notionalMicros
         ? order
         : { ...order, notionalMicros: scaledNotionalMicros, notionalUsd: notionalMicrosToUsd(scaledNotionalMicros) }
-    const effectiveRemainingOpenRiskMicros =
-      capacity.isTripleRisk && capacity.remainingSessionRiskMicros > 0n
-        ? minBigInt(remainingOpenRiskMicros, capacity.remainingSessionRiskMicros)
-        : remainingOpenRiskMicros
+    const effectiveRemainingOpenRiskMicros = capacity.isTripleRisk
+      ? minBigInt(remainingOpenRiskMicros, capacity.remainingSessionRiskMicros)
+      : remainingOpenRiskMicros
+    if (effectiveRemainingOpenRiskMicros <= 0n) return false
     const sized = yield* sizeAndValidateV60XenonEntry({
       observation,
       order: scaledOrder,
