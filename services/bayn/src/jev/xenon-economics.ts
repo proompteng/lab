@@ -6,6 +6,8 @@ import { calculateSessionFees } from '../strategy/execution-model/fees'
 import { jevExitLimitValue } from './liquidation-economics'
 import type { JevProtocolMaterial } from './protocol'
 import { shortCoverCostMicros } from './short-entry'
+import type { ShortFundedExitPlan } from './short-exit-plan'
+import type { JevFundedExitPlan } from './strategy-exit-plan'
 
 export type ConservativeXenonEntryEconomics = {
   readonly quantityAtoms: bigint
@@ -217,3 +219,99 @@ export const maxExecutableV60Shares = (input: {
     }
     return finalize(bestShares, bestEcon)
   })
+
+/** Executable net-dollar and stop-loss summary for one funded leg or an aggregated basket choice. */
+export interface XenonExecutableExpectancy {
+  readonly shares: bigint
+  readonly fillableShares: bigint
+  readonly stopLossMicros: bigint
+  readonly targetNetMicros: bigint
+  readonly crossingSpreadMicros: bigint
+  readonly executableNetMicros: bigint
+}
+
+/**
+ * Exact BigInt executable net dollars after crossing observed spread, scaled by
+ * immediately fillable top-of-book depth (`min(shares, displayedSideShares) / shares`),
+ * paired with conservative stop-limit loss at stop. Zero floats, zero tuned parameters.
+ */
+export const xenonExecutableExpectancy = (input: {
+  readonly exitPlan: JevFundedExitPlan | ShortFundedExitPlan
+  readonly bidMicros: bigint
+  readonly askMicros: bigint
+  readonly displayedSideShares: bigint
+}): XenonExecutableExpectancy | null => {
+  const shares = BigInt(input.exitPlan.maximumQuantityAtoms) / quantityScale
+  if (shares <= 0n) return null
+  let stopLossMicros: bigint
+  let targetNetMicros: bigint
+  if ('collateralMicros' in input.exitPlan) {
+    stopLossMicros = -BigInt(input.exitPlan.estimatedStopPnlMicros)
+    targetNetMicros = BigInt(input.exitPlan.estimatedTargetPnlMicros)
+  } else {
+    const acquisitionCostMicros = BigInt(input.exitPlan.acquisitionCostMicros)
+    stopLossMicros = acquisitionCostMicros - BigInt(input.exitPlan.estimatedStopNetMicros)
+    targetNetMicros = BigInt(input.exitPlan.estimatedTargetNetMicros) - acquisitionCostMicros
+  }
+  if (stopLossMicros <= 0n || targetNetMicros <= 0n) return null
+  const spreadPerShareMicros = input.askMicros > input.bidMicros ? input.askMicros - input.bidMicros : 0n
+  const crossingSpreadMicros = shares * spreadPerShareMicros
+  const netAfterSpreadMicros = targetNetMicros > crossingSpreadMicros ? targetNetMicros - crossingSpreadMicros : 0n
+  const clampedDisplayed = input.displayedSideShares > 0n ? input.displayedSideShares : 0n
+  const fillableShares = shares < clampedDisplayed ? shares : clampedDisplayed
+  const executableNetMicros = (netAfterSpreadMicros * fillableShares) / shares
+  return {
+    shares,
+    fillableShares,
+    stopLossMicros,
+    targetNetMicros,
+    crossingSpreadMicros,
+    executableNetMicros,
+  }
+}
+
+export const aggregateXenonExecutableExpectancy = (
+  legs: readonly XenonExecutableExpectancy[],
+): XenonExecutableExpectancy | null => {
+  if (legs.length === 0) return null
+  let shares = 0n
+  let fillableShares = 0n
+  let stopLossMicros = 0n
+  let targetNetMicros = 0n
+  let crossingSpreadMicros = 0n
+  let executableNetMicros = 0n
+  for (const leg of legs) {
+    shares += leg.shares
+    fillableShares += leg.fillableShares
+    stopLossMicros += leg.stopLossMicros
+    targetNetMicros += leg.targetNetMicros
+    crossingSpreadMicros += leg.crossingSpreadMicros
+    executableNetMicros += leg.executableNetMicros
+  }
+  if (stopLossMicros <= 0n) return null
+  return {
+    shares,
+    fillableShares,
+    stopLossMicros,
+    targetNetMicros,
+    crossingSpreadMicros,
+    executableNetMicros,
+  }
+}
+
+/**
+ * Exact cross-multiplied comparison of executable net dollars per unit stop loss
+ * (`executableNet / stopLoss`), breaking exact ratio ties by `executableNetMicros`.
+ */
+export const compareXenonExecutableExpectancy = (
+  left: XenonExecutableExpectancy,
+  right: XenonExecutableExpectancy,
+): number => {
+  const leftCross = left.executableNetMicros * right.stopLossMicros
+  const rightCross = right.executableNetMicros * left.stopLossMicros
+  if (leftCross !== rightCross) return leftCross > rightCross ? 1 : -1
+  if (left.executableNetMicros !== right.executableNetMicros) {
+    return left.executableNetMicros > right.executableNetMicros ? 1 : -1
+  }
+  return 0
+}

@@ -1174,8 +1174,9 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
       )
       expect(replay.plan.batchId).toBe(batch.plan.batchId)
       const decision = Result.getOrThrow(decideJevEntry(batch.evidence, observedOptions))
-      expect(decision.selectedSymbols).toEqual(['MRVL'])
-      expect(sign * decision.targetWeights['MRVL']!).toBeGreaterThan(0)
+      const expectedSelected = side === 'LONG' ? 'MRVL' : 'TSLA'
+      expect(decision.selectedSymbols).toEqual([expectedSelected])
+      expect(sign * decision.targetWeights[expectedSelected]!).toBeGreaterThan(0)
     })
 
     test(`keeps both ${side} core requests after the benchmark ETF fills and replays the continuation`, () => {
@@ -1402,8 +1403,8 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
     const shortBatch = await buildBatchResultForFixture(shortStopped, OBSERVED_ON_FLAGS)
     expect(requestedCandidateSymbols(shortBatch.plan)).toEqual(['MSFT', 'NVDA', 'QQQ'])
     const shortDecision = Result.getOrThrow(decideJevEntry(shortBatch.evidence, { featureFlags: OBSERVED_ON_FLAGS }))
-    expect(shortDecision.selectedSymbols).toEqual(['NVDA'])
-    expect(shortDecision.targetWeights['NVDA']!).toBeLessThan(0)
+    expect(shortDecision.selectedSymbols).toEqual(['MSFT'])
+    expect(shortDecision.targetWeights['MSFT']!).toBeLessThan(0)
 
     const oppStopped = makeObservedEntryFixture({
       minute: 180,
@@ -1611,8 +1612,8 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
     expect(postRequested).not.toContain('AVGO')
 
     const postDecision = Result.getOrThrow(decideJevEntry(postBatch.evidence, { featureFlags: OBSERVED_ON_FLAGS }))
-    expect(postDecision.selectedSymbols).toEqual(['NVDA'])
-    expect(postDecision.targetWeights['NVDA']!).toBeLessThan(0)
+    expect(postDecision.selectedSymbols).toEqual(['MSFT'])
+    expect(postDecision.targetWeights['MSFT']!).toBeLessThan(0)
 
     const replayed = Result.getOrThrow(
       reproduceJevTradingSignalBatchEvidence(confirmedShort.observation.payload, postBatch.evidence.batchPlan, {

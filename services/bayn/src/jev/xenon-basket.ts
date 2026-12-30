@@ -1,5 +1,6 @@
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
-import { quantityScale } from '../quantity'
+import { quantityFromNumber, quantityScale } from '../quantity'
+import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import {
   CENT_MICROS,
@@ -36,7 +37,14 @@ import {
   type XenonFundingObservation,
 } from './xenon-orders'
 import { indexedXenonPeers } from './trading-signals'
+import { JevContractError } from './contract'
 import { independentXenonChoices } from './xenon-concentration'
+import {
+  aggregateXenonExecutableExpectancy,
+  compareXenonExecutableExpectancy,
+  xenonExecutableExpectancy,
+  type XenonExecutableExpectancy,
+} from './xenon-economics'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
 import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
@@ -467,10 +475,13 @@ export const selectFundedXenonBasket = (
       )
     }
 
-    function* fundV60Basket(admittedOrders: readonly XenonPlannedEnterOrder[]) {
-      if (isF3W1aPlan) {
-        return yield* fundV60F3W1aBasket(admittedOrders)
-      }
+    type FundedBasketEntry = {
+      readonly order: XenonPlannedEnterOrder
+      readonly funded: FundedXenonEntry
+      readonly entryPriceMicros: bigint
+    }
+
+    function* fundV60BasketEntries(admittedOrders: readonly XenonPlannedEnterOrder[]) {
       const heldBasketOrders = admittedOrders.filter(isHeld)
       const unfilledBasketOrders = admittedOrders.filter((order) => !isHeld(order))
       if (unfilledBasketOrders.length === 0) return undefined
@@ -754,11 +765,11 @@ export const selectFundedXenonBasket = (
       let bestEval: typeof probe
       if (probe.fitsAggregate) {
         if (probePpb >= maxScalePpb) {
-          return f1PairAdmitted(probe) ? probe.entries[0]?.funded : undefined
+          return f1PairAdmitted(probe) ? probe.entries : undefined
         }
         const full = yield* evaluateScaledBasket(maxScalePpb)
         if (full.fitsAggregate) {
-          return f1PairAdmitted(full) ? full.entries[0]?.funded : undefined
+          return f1PairAdmitted(full) ? full.entries : undefined
         }
         low = probePpb
         high = maxScalePpb - 1n
@@ -767,7 +778,7 @@ export const selectFundedXenonBasket = (
         const boundEval = probe.complete || probePpb >= maxScalePpb ? probe : yield* evaluateScaledBasket(maxScalePpb)
         if (!boundEval.complete) return undefined
         if (boundEval.fitsAggregate) {
-          return f1PairAdmitted(boundEval) ? boundEval.entries[0]?.funded : undefined
+          return f1PairAdmitted(boundEval) ? boundEval.entries : undefined
         }
         low = minOneSharePpbFor(boundEval.entries)
         high = (boundEval === probe ? probePpb : maxScalePpb) - 1n
@@ -785,7 +796,46 @@ export const selectFundedXenonBasket = (
           high = mid - 1n
         }
       }
-      return f1PairAdmitted(bestEval) ? bestEval.entries[0]?.funded : undefined
+      return f1PairAdmitted(bestEval) ? bestEval.entries : undefined
+    }
+
+    function* fundV60Basket(admittedOrders: readonly XenonPlannedEnterOrder[]) {
+      if (isF3W1aPlan) {
+        return yield* fundV60F3W1aBasket(admittedOrders)
+      }
+      const entries = yield* fundV60BasketEntries(admittedOrders)
+      return entries?.[0]?.funded
+    }
+
+    const fundedEntryExpectancy = (
+      entry: FundedBasketEntry,
+    ): Result.Result<XenonExecutableExpectancy | null, JevContractError> =>
+      Result.gen(function* () {
+        const quote = observation.snapshot.latestQuotes[entry.order.symbol]
+        if (quote === undefined) return null
+        const bidMicros = yield* priceNumberToMicros(quote.bidPrice, 'bid', 'DOWN')
+        const askMicros = yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
+        const rawSideSize = entry.order.side === 'SHORT' ? quote.bidSize : quote.askSize
+        const displayedSideShares = (yield* quantityFromNumber(rawSideSize)) / quantityScale
+        return xenonExecutableExpectancy({
+          exitPlan: entry.funded.exitPlan,
+          bidMicros,
+          askMicros,
+          displayedSideShares,
+        })
+      }).pipe(
+        Result.mapError(
+          (cause) => new JevContractError({ message: 'Could not compute Xenon executable expectancy', cause }),
+        ),
+      )
+
+    const compareOptionalExpectancy = (
+      left: XenonExecutableExpectancy | null,
+      right: XenonExecutableExpectancy | null,
+    ): number => {
+      if (left === null) return right === null ? 0 : -1
+      if (right === null) return 1
+      return compareXenonExecutableExpectancy(left, right)
     }
 
     let funded: FundedXenonEntry | undefined
@@ -797,7 +847,7 @@ export const selectFundedXenonBasket = (
         for (const leg of pending) entryPlanRejections[leg.symbol] = 'NO_FUNDED_CANDIDATES'
         return { entryPlanRejections, selected: [] }
       }
-      const rolling = pending.every((order) => order.tag.startsWith('P2_MID'))
+      const rolling = pending.length > 0 && pending.every((order) => order.tag.startsWith('P2_MID'))
       const observedQuality =
         rolling && options?.featureFlags?.xenonObservedRanking === true
           ? (order: XenonPlannedEnterOrder) => decisionsBySymbol[order.symbol]!.compositeQualityMicros
@@ -831,17 +881,90 @@ export const selectFundedXenonBasket = (
           ? Math.min(2, Math.max(0, 3 - (f3ObservedContext.signalMinute - f3ObservedContext.originatingMinute)))
           : undefined
       let fundedLegs: readonly XenonPlannedEnterOrder[] = []
-      for (const choice of allowed) {
-        if (maxF3PendingLegs !== undefined && choice.length > maxF3PendingLegs) continue
-        // Always start from unscaled orders. Recheck the pair and rescale the
-        // hedge against the original plan; a prior fill cannot be dropped.
-        const candidates = [...held, ...choice]
-        const { admittedOrders } = selectBasket(candidates)
-        if (admittedOrders.length !== candidates.length) continue
-        funded = yield* fundV60Basket(admittedOrders)
-        if (funded === undefined) continue
-        fundedLegs = choice
-        break
+      if (observedQuality === undefined || isF3W1aPlan) {
+        for (const choice of allowed) {
+          if (maxF3PendingLegs !== undefined && choice.length > maxF3PendingLegs) continue
+          // Always start from unscaled orders. Recheck the pair and rescale the
+          // hedge against the original plan; a prior fill cannot be dropped.
+          const candidates = [...held, ...choice]
+          const { admittedOrders } = selectBasket(candidates)
+          if (admittedOrders.length !== candidates.length) continue
+          funded = yield* fundV60Basket(admittedOrders)
+          if (funded === undefined) continue
+          fundedLegs = choice
+          break
+        }
+      } else {
+        const compareSupport = (
+          left: readonly XenonPlannedEnterOrder[],
+          right: readonly XenonPlannedEnterOrder[],
+        ): number => {
+          const topLeft = observedQuality(left[0]!)
+          const topRight = observedQuality(right[0]!)
+          if (topLeft !== topRight) return topLeft > topRight ? 1 : -1
+          if (left.length !== right.length) return left.length > right.length ? 1 : -1
+          for (let i = 1; i < left.length; i++) {
+            const qLeft = observedQuality(left[i]!)
+            const qRight = observedQuality(right[i]!)
+            if (qLeft !== qRight) return qLeft > qRight ? 1 : -1
+          }
+          return 0
+        }
+        let bestChoice:
+          | {
+              readonly choice: readonly XenonPlannedEnterOrder[]
+              readonly entries: readonly FundedBasketEntry[]
+              readonly legExpectancies: readonly (XenonExecutableExpectancy | null)[]
+              readonly expectancy: XenonExecutableExpectancy | null
+            }
+          | undefined
+        for (const choice of allowed) {
+          if (bestChoice !== undefined && compareSupport(choice, bestChoice.choice) < 0) continue
+          const candidates = [...held, ...choice]
+          const { admittedOrders } = selectBasket(candidates)
+          if (admittedOrders.length !== candidates.length) continue
+          const entries = yield* fundV60BasketEntries(admittedOrders)
+          if (entries === undefined || entries.length === 0) continue
+          const legExpectancies: (XenonExecutableExpectancy | null)[] = []
+          const nonNullExpectancies: XenonExecutableExpectancy[] = []
+          let allValid = true
+          for (const entry of entries) {
+            const exp = yield* fundedEntryExpectancy(entry)
+            legExpectancies.push(exp)
+            if (exp === null) allValid = false
+            else nonNullExpectancies.push(exp)
+          }
+          const expectancy = allValid ? aggregateXenonExecutableExpectancy(nonNullExpectancies) : null
+          const supportCmp = bestChoice === undefined ? 1 : compareSupport(choice, bestChoice.choice)
+          if (
+            bestChoice === undefined ||
+            supportCmp > 0 ||
+            (supportCmp === 0 && compareOptionalExpectancy(expectancy, bestChoice.expectancy) > 0)
+          ) {
+            bestChoice = { choice, entries, legExpectancies, expectancy }
+          }
+        }
+        if (bestChoice !== undefined) {
+          let bestLead = bestChoice.entries[0]!
+          let bestLeadQuality = observedQuality(bestLead.order)
+          let bestLeadExpectancy = bestChoice.legExpectancies[0] ?? null
+          for (let i = 1; i < bestChoice.entries.length; i++) {
+            const candidate = bestChoice.entries[i]!
+            const candidateQuality = observedQuality(candidate.order)
+            if (candidateQuality < bestLeadQuality) continue
+            const candidateExpectancy = bestChoice.legExpectancies[i] ?? null
+            if (
+              candidateQuality > bestLeadQuality ||
+              compareOptionalExpectancy(candidateExpectancy, bestLeadExpectancy) > 0
+            ) {
+              bestLead = candidate
+              bestLeadQuality = candidateQuality
+              bestLeadExpectancy = candidateExpectancy
+            }
+          }
+          funded = bestLead.funded
+          fundedLegs = bestChoice.choice
+        }
       }
       for (const leg of pending) {
         if (!fundedLegs.includes(leg)) entryPlanRejections[leg.symbol] = 'NO_FUNDED_CANDIDATES'

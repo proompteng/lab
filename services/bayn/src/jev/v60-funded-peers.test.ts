@@ -384,9 +384,9 @@ describe('V60 unified funded P2 and peer-independence selection', () => {
 
     const { calledSymbols, target, doc } = await fundSingleWinner(fixture, OBSERVED_TRIPLE_RISK_FLAGS)
     expect(calledSymbols).toEqual(['AMZN', 'IWM'])
-    expect(target.selectedSymbols).toEqual(['AMZN'])
-    const plan = target.exitPolicy.plans['AMZN']!
-    const intent = doc.targetPlan.intentTargets.find((t) => t.symbol === 'AMZN')!
+    expect(target.selectedSymbols).toEqual(['IWM'])
+    const plan = target.exitPolicy.plans['IWM']!
+    const intent = doc.targetPlan.intentTargets.find((t) => t.symbol === 'IWM')!
     expect(BigInt(intent.quantityAtoms) / quantityScale).toBeGreaterThan(0n)
     const entryMicros = BigInt(
       'maximumEntryPriceMicros' in plan.levels
@@ -574,12 +574,12 @@ describe('V60 unified funded P2 and peer-independence selection', () => {
     const fundableBatch = prepareBatch(fundable, OBSERVED_TRIPLE_RISK_FLAGS)
     expect(requestedCandidateSymbols(fundableBatch.plan)).toEqual(['AVGO', 'MSFT'])
     const fundableRes = await fundSingleWinner(fundable, OBSERVED_TRIPLE_RISK_FLAGS)
-    expect(fundableRes.target.selectedSymbols).toEqual(['AVGO'])
-    const avgoShares = BigInt(fundableRes.target.exitPolicy.plans['AVGO']!.maximumQuantityAtoms) / quantityScale
-    expect(avgoShares).toBeGreaterThan(0n)
+    expect(fundableRes.target.selectedSymbols).toEqual(['MSFT'])
+    const fundableMsftShares = BigInt(fundableRes.target.exitPolicy.plans['MSFT']!.maximumQuantityAtoms) / quantityScale
+    expect(fundableMsftShares).toBeGreaterThan(0n)
     // QQQ (-10 shares @ $99.65 = $996.50) vs ~$51.8k planned ETF cap yields heldCapPpb ≈ 1.9%,
-    // scaling the ~$108k core AVGO target down to ~$2,075 (~20 shares @ $99.00).
-    expect(avgoShares).toBeLessThanOrEqual(21n)
+    // scaling the ~$108k core MSFT target down to ~$2,075 (~20 shares @ $99.09).
+    expect(fundableMsftShares).toBeLessThanOrEqual(21n)
 
     // When AVGO ($2,500) exceeds the reconciled heldCapPpb cap (~$2,075) with QQQ (-10 shares),
     // AVGO must be excluded without evicting fundable MSFT (or other legs).
