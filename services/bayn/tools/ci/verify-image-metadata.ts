@@ -16,7 +16,7 @@ const identity = Result.getOrThrow(
       parameterHash,
       parameterSchemaVersion: protocol.schemaVersion,
     })
-    const riskPolicy = yield* makeBuildContractRiskPolicy(protocol.universe)
+    const riskPolicy = yield* makeBuildContractRiskPolicy(protocol.universe, protocol)
     return {
       strategyBehaviorHash: activeStrategyBehaviorHash,
       strategyParameterHash: parameterHash,

@@ -191,7 +191,11 @@ const unwrapBoundDocument = (
 export const readBoundMutationDocument = (
   cycle: AutonomousCycle,
 ): Effect.Effect<CycleDecisionDocument, CycleRunnerError, CycleStore> =>
-  CycleStore.pipe(Effect.flatMap((store) => unwrapBoundDocument(store.readDecisionDocument(cycle.identity.cycleId))))
+  CycleStore.pipe(
+    Effect.flatMap((store) =>
+      unwrapBoundDocument(store.readDecisionDocument(cycle.identity.cycleId, { includeStoreEvidence: false })),
+    ),
+  )
 
 /** Bypass the per-pass cache when checking live database-derived completion evidence. */
 export const readFreshBoundMutationDocument = (
@@ -200,7 +204,7 @@ export const readFreshBoundMutationDocument = (
   CycleStore.pipe(
     Effect.flatMap((store) => {
       const read = rawReadDecisionDocumentSlot.get(store) ?? store.readDecisionDocument
-      return unwrapBoundDocument(read(cycle.identity.cycleId))
+      return unwrapBoundDocument(read(cycle.identity.cycleId, { includeStoreEvidence: true }))
     }),
   )
 
@@ -212,17 +216,34 @@ export const withPassCycleDecisionDocumentRead = <A, E, R>(effect: Effect.Effect
       return yield* effect
     }
     const rawRead = store.readDecisionDocument
-    const cached = new Map<string, CycleDecisionDocument>()
+    const cachedDocumentOnly = new Map<string, CycleDecisionDocument>()
+    const cachedWithEvidence = new Map<string, CycleDecisionDocument>()
     const cachedStore: typeof store = {
       ...store,
-      readDecisionDocument: (cycleId) => {
-        const hit = cached.get(cycleId)
+      readDecisionDocument: (cycleId, options) => {
+        if (options?.includeStoreEvidence === true) {
+          return rawRead(cycleId, options)
+        }
+        if (options?.includeStoreEvidence === false) {
+          const hit = cachedDocumentOnly.get(cycleId) ?? cachedWithEvidence.get(cycleId)
+          if (hit !== undefined) return Effect.succeed(Option.some(hit))
+          return rawRead(cycleId, options).pipe(
+            Effect.tap((result) =>
+              Effect.sync(() => {
+                if (Option.isSome(result)) {
+                  cachedDocumentOnly.set(cycleId, result.value)
+                }
+              }),
+            ),
+          )
+        }
+        const hit = cachedWithEvidence.get(cycleId)
         if (hit !== undefined) return Effect.succeed(Option.some(hit))
         return rawRead(cycleId).pipe(
           Effect.tap((result) =>
             Effect.sync(() => {
               if (Option.isSome(result)) {
-                cached.set(cycleId, result.value)
+                cachedWithEvidence.set(cycleId, result.value)
               }
             }),
           ),
@@ -232,7 +253,8 @@ export const withPassCycleDecisionDocumentRead = <A, E, R>(effect: Effect.Effect
         store.bindDecision(cycleId, document, observedAt, evidence).pipe(
           Effect.ensuring(
             Effect.sync(() => {
-              cached.delete(cycleId)
+              cachedDocumentOnly.delete(cycleId)
+              cachedWithEvidence.delete(cycleId)
             }),
           ),
         ),

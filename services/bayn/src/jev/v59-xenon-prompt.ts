@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result, sha256 } from '../hash'
@@ -42,9 +43,12 @@ import {
   buildXenonCandidateState,
   v59XenonJevPolicy,
   v59XenonJevPolicyHash,
+  v59XenonJevCompletePolicyHash,
   type XenonDirection,
   type XenonFeatureInputs,
 } from './v59-xenon-features'
+import { UNAVAILABLE_PEER_CONTEXT } from './xenon-peer-context'
+import { UNAVAILABLE_TAPE_CONTEXT } from './xenon-tape-context'
 
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 
@@ -80,6 +84,37 @@ export const V59_SCORE_QUESTION_KEYS = Object.freeze([
   V59_XENON_QUESTION_NAMES.corridorClarity,
   V59_XENON_QUESTION_NAMES.tapeQuality,
 ] as const)
+
+export const XENON_QUESTION_SET_VERSIONS = Object.freeze(['v59', 'v60'] as const)
+export type XenonQuestionSetVersion = (typeof XENON_QUESTION_SET_VERSIONS)[number]
+export const XenonQuestionSetVersionSchema = Schema.Literals(XENON_QUESTION_SET_VERSIONS)
+
+export const XENON_V60_EVIDENCE_MODES = Object.freeze(['CHART_ONLY', 'CHART_WITH_OBSERVED_MARKET'] as const)
+export type XenonV60EvidenceMode = (typeof XENON_V60_EVIDENCE_MODES)[number]
+
+export const XENON_V60_QUESTION_SET_SCHEMA_VERSION = 'bayn.xenon-jev-v60-questions.v1' as const
+const OBSERVED_MARKET_STATE_PATH = '`candidate.observedMarket`'
+
+export const resolveXenonQuestionSetVersion = (protocol?: {
+  readonly schemaVersion: string
+}): XenonQuestionSetVersion => (protocol?.schemaVersion === 'bayn.jev.protocol.v60' ? 'v60' : 'v59')
+
+export const resolveXenonV60EvidenceMode = (candidate: { readonly observedMarket?: unknown }): XenonV60EvidenceMode =>
+  candidate.observedMarket !== undefined ? 'CHART_WITH_OBSERVED_MARKET' : 'CHART_ONLY'
+
+const parseQuestionSet = (
+  questionSet: XenonQuestionSetVersion | undefined,
+): Result.Result<XenonQuestionSetVersion, JevContractError> => {
+  if (questionSet === undefined) return Result.succeed('v59')
+  return Schema.decodeUnknownResult(
+    XenonQuestionSetVersionSchema,
+    strictParseOptions,
+  )(questionSet).pipe(
+    Result.mapError(
+      (cause) => new JevContractError({ message: `Unsupported Xenon Jev questionSet: ${String(questionSet)}`, cause }),
+    ),
+  )
+}
 
 export const V59StructuredInstructionsSchema = SingleStageStructuredInstructionsSchema
 export type V59StructuredInstructions = SingleStageStructuredInstructions
@@ -389,11 +424,185 @@ const buildV59Questions = (side: XenonDirection, reverseChoice: boolean): Record
   return built
 }
 
-/**
- * Full TypeScript port of `lint_v59_xenon_jev_request` enforcing all `SINGLE_STAGE_JAGGEDNESS_RULES`,
- * zero `box` questions, verified `bayn_chart_image_<sha256>` asset binding, and companion
- * presence/identifiability Noul enforcement for every Choice question.
- */
+const buildV60QuestionsUncached = (
+  side: XenonDirection,
+  evidenceMode: XenonV60EvidenceMode,
+  reverseChoice: boolean,
+): Record<string, V59XenonQuestion> => {
+  const chart = '`chart`'
+  const observed = OBSERVED_MARKET_STATE_PATH
+  const tape = '`candidate.tapeContext`'
+  const market = '`candidate.marketContext`'
+  const peers = '`candidate.peerContext`'
+  const withReadings = evidenceMode === 'CHART_WITH_OBSERVED_MARKET'
+  const direction = side === 'LONG' ? 'upward' : 'downward'
+  const favorable = side === 'LONG' ? 'upper' : 'lower'
+  const opposing = side === 'LONG' ? 'red bearish' : 'green bullish'
+  const names = V59_XENON_QUESTION_NAMES
+  // Keep the visual confirmation, regime, VWAP and exhaustion questions stable.
+  const questions = buildV59QuestionsUncached(side, reverseChoice)
+  questions[names.favorableExcursion] = {
+    type: 'noul',
+    instructions: withReadings
+      ? {
+          question: `Does the current move in ${chart} show sustained ${direction} momentum in ${observed}?`,
+          inspect: [chart, observed],
+          focus:
+            'Use available moving averages, MACD, RSI, price bands, VWAP, weighted closes, ignoring warming, missing, gap readings.',
+        }
+      : {
+          question: `Do recent candle bodies in ${chart} hold the ${favorable} side of the blue dashed line?`,
+          inspect: [chart],
+        },
+    criteria: {
+      true: `Successive closes hold the ${favorable} side with continued ${direction} progress`,
+      false: `Prominent ${opposing} bodies reverse the move through the blue dashed line`,
+    },
+  }
+  questions[names.tapeQuality] = {
+    type: 'score',
+    instructions: withReadings
+      ? {
+          question: `How strong is trading participation in ${chart} given ${tape} with ${observed}?`,
+          inspect: [chart, tape, observed],
+          focus: 'Use available volume, spread, executable depth, recent prints.',
+        }
+      : {
+          question: `How sustained is trading participation in the recent volume bars of ${chart}?`,
+          inspect: [chart],
+        },
+    criteria: [
+      { what: 'Almost no participation', examples: ['Isolated prints amid empty volume bars'] },
+      { what: 'Thin sporadic participation', examples: ['Widely spaced bursts with quiet stretches'] },
+      { what: 'Mixed participation', examples: ['Ordinary volume interspersed with quieter bars'] },
+      { what: 'Steady participation', examples: ['Continuous prints on several substantial volume bars'] },
+      { what: 'Strong sustained participation', examples: ['Consecutive high volume bars throughout the move'] },
+    ],
+  }
+  if (!withReadings) return questions
+  questions[names.brokenTape] = {
+    type: 'noul',
+    instructions: {
+      question: `Do recent completed bars in ${chart} show severe gaps in trading activity?`,
+      inspect: [chart, observed],
+      focus: `Use minute coverage in ${observed}, excluding the session boundary, ignoring warming indicators.`,
+    },
+    criteria: {
+      true: 'Repeated empty intervals separate isolated price jumps with sparse prints',
+      false: 'Price bars continue through the session with regular prints',
+    },
+  }
+  questions[names.adverseReversal] = {
+    type: 'noul',
+    instructions: {
+      question: `Is the ${direction} move visibly reversing in ${chart}?`,
+      inspect: [chart, market],
+      focus: `Use an available Webull bar in ${market} for corroboration without treating benchmark headwinds alone as a reversal.`,
+    },
+    criteria: {
+      true: `Strong ${opposing} bodies engulf recent progress with rejection wicks`,
+      false: 'Recent closes hold the move despite brief opposing wicks',
+    },
+  }
+  questions[names.directionalConviction] = {
+    type: 'score',
+    instructions: {
+      question: `How strong is the candidate's own ${direction} follow-through in ${chart} relative to ${peers}?`,
+      inspect: [chart, peers],
+      focus:
+        'Weigh group leadership against peer reversals only with full coverage, otherwise use visible candles alone.',
+    },
+    criteria: [
+      { what: 'The move has reversed', examples: [`Large ${opposing} bodies erase progress`] },
+      { what: 'Weak follow-through', examples: ['A lagging passenger stalls as its group turns'] },
+      { what: 'Mixed follow-through', examples: ['Overlapping candles drift with the group'] },
+      { what: 'Firm follow-through', examples: ['Successive directional closes keep pace with confirming peers'] },
+      { what: 'Distinct leadership', examples: ['Clean directional closes persist while peers stall'] },
+    ],
+  }
+  return questions
+}
+
+const freezeDeep = <T>(value: T): T => {
+  if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value)
+    for (const child of Object.values(value as Record<string, unknown>)) freezeDeep(child)
+  }
+  return value
+}
+
+const memoizedV60Questions = new Map<string, Record<string, V59XenonQuestion>>()
+const buildV60Questions = (
+  side: XenonDirection,
+  evidenceMode: XenonV60EvidenceMode,
+  reverseChoice: boolean,
+): Record<string, V59XenonQuestion> => {
+  const key = `${side}:${evidenceMode}:${reverseChoice ? 'r' : 'f'}`
+  const existing = memoizedV60Questions.get(key)
+  if (existing !== undefined) return existing
+  const built = buildV60QuestionsUncached(side, evidenceMode, reverseChoice)
+  const issues: SingleStageJaggednessLintIssue[] = []
+  lintSingleStageQuestions(
+    built,
+    {
+      maxQuestions: 32,
+      boxForbiddenDetail: 'v60 forbids Box questions',
+      choiceCompanionNouls: V59_CHOICE_COMPANION_NOULS,
+    },
+    issues,
+  )
+  if (issues.length > 0) {
+    throw new Error(
+      `Static v60 question template failed jaggedness lint: ${issues.map((i) => `${i.code}@${i.path}`).join(', ')}`,
+    )
+  }
+  const frozen = freezeDeep(built)
+  memoizedV60Questions.set(key, frozen)
+  return frozen
+}
+
+/** Returns a frozen, jaggedness-linted V60 Xenon System One question map for the given direction and evidence mode. */
+export const buildV60XenonQuestions = (
+  side: XenonDirection,
+  evidenceMode: XenonV60EvidenceMode,
+  reverseChoice = false,
+): Record<string, V59XenonQuestion> => buildV60Questions(side, evidenceMode, reverseChoice)
+
+const computedV60Fingerprint = canonicalHashV1Result({
+  schemaVersion: XENON_V60_QUESTION_SET_SCHEMA_VERSION,
+  model: V59_XENON_JEV_MODEL,
+  questionNames: V59_XENON_QUESTION_NAMES,
+  choiceCompanionNouls: V59_CHOICE_COMPANION_NOULS,
+  variants: {
+    LONG_CHART_ONLY: buildV60Questions('LONG', 'CHART_ONLY', false),
+    SHORT_CHART_ONLY: buildV60Questions('SHORT', 'CHART_ONLY', false),
+    LONG_CHART_WITH_OBSERVED_MARKET: buildV60Questions('LONG', 'CHART_WITH_OBSERVED_MARKET', false),
+    SHORT_CHART_WITH_OBSERVED_MARKET: buildV60Questions('SHORT', 'CHART_WITH_OBSERVED_MARKET', false),
+  },
+})
+if (Result.isFailure(computedV60Fingerprint)) {
+  throw new Error('Failed to compute canonical v60 Xenon question set fingerprint')
+}
+export const v60XenonQuestionSetFingerprint: string = computedV60Fingerprint.success
+
+export const v60XenonJevPolicyHash = Result.getOrThrow(
+  canonicalHashV1Result({
+    schemaVersion: 'bayn.xenon-v60-jev-policy.v1',
+    scoring: v59XenonJevCompletePolicyHash,
+    questions: v60XenonQuestionSetFingerprint,
+    chart: 'ELAPSED_MINUTES_WITH_SESSION_BREAK',
+    choice: 'IDENTIFIABLE_ADVERSE_MASS',
+    admission: 'CORE_AND_LOWER_TAIL_VETO',
+    priority: 'ROLLING_COMPOSITE_QUALITY',
+  }),
+)
+
+const candidatePaths = ['observedMarket', 'tapeContext', 'marketContext', 'peerContext'] as const
+const referencesPath = (value: unknown, path: string): boolean => {
+  if (typeof value === 'string') return value.includes(path)
+  return typeof value === 'object' && value !== null && Object.values(value).some((item) => referencesPath(item, path))
+}
+
 export const lintV59XenonJevRequest = (request: unknown): readonly SingleStageJaggednessLintIssue[] => {
   const issues: SingleStageJaggednessLintIssue[] = []
   if (typeof request !== 'object' || request === null || Array.isArray(request)) {
@@ -503,7 +712,47 @@ export const lintV59XenonJevRequest = (request: unknown): readonly SingleStageJa
     issues,
   )
 
+  const candidateObj =
+    typeof state === 'object' && state !== null && !Array.isArray(state)
+      ? (state as Record<string, unknown>)['candidate']
+      : undefined
+  const candidate =
+    typeof candidateObj === 'object' && candidateObj !== null ? (candidateObj as Record<string, unknown>) : {}
+  if (typeof obj['questions'] === 'object' && obj['questions'] !== null) {
+    for (const field of candidatePaths) {
+      const value = candidate[field]
+      if (typeof value === 'object' && value !== null && !Array.isArray(value)) continue
+      for (const [name, rawQ] of Object.entries(obj['questions'])) {
+        if (referencesPath(rawQ, '`candidate.' + field + '`')) {
+          issues.push({
+            code: 'state_path',
+            path: '$.questions.' + name,
+            detail: 'Question references candidate.' + field + ' when state.candidate.' + field + ' is absent',
+          })
+        }
+      }
+    }
+  }
+
   return issues
+}
+
+const buildQuestionState = (features: XenonFeatureInputs, assetKey: string, version: XenonQuestionSetVersion) => {
+  if (version !== 'v60' || features.observedMarket === undefined) return buildXenonCandidateState(features, assetKey)
+  return buildXenonCandidateState(
+    {
+      ...features,
+      marketContext: features.marketContext ?? {
+        webullBarDirection: 'UNAVAILABLE',
+        webullCloseVsIex: 'UNAVAILABLE',
+        webullBarAgreement: 'UNAVAILABLE',
+        benchmarkRegime: 'UNAVAILABLE',
+      },
+      tapeContext: features.tapeContext ?? UNAVAILABLE_TAPE_CONTEXT,
+      peerContext: features.peerContext ?? UNAVAILABLE_PEER_CONTEXT,
+    },
+    assetKey,
+  )
 }
 
 export interface PreparedV59XenonJevRequest {
@@ -522,7 +771,7 @@ const finalizeV59Request = (
   rawRequest: unknown,
   assetKey: string,
   pngHash: string,
-  options?: { readonly includeWireOrder?: boolean },
+  policyHash: string,
 ): Result.Result<PreparedV59XenonJevRequest, JevContractError> =>
   Result.gen(function* () {
     const decoded = yield* Schema.decodeUnknownResult(
@@ -542,20 +791,17 @@ const finalizeV59Request = (
     }
 
     const prepared = yield* prepareJevRequest(decoded)
-    const includeWireOrder = options?.includeWireOrder !== false
     // Preserve Choice option insertion order in wireBody so forward vs reversed probes never collide.
-    const wireBody = includeWireOrder ? JSON.stringify(decoded) : ''
-    const wireOrderHash = includeWireOrder
-      ? yield* canonicalHashV1Result({ wireBody }).pipe(
-          Result.mapError((cause) => new JevContractError({ message: 'Unable to hash v59 wire payload', cause })),
-        )
-      : ''
+    const wireBody = JSON.stringify(decoded)
+    const wireOrderHash = yield* canonicalHashV1Result({ wireBody }).pipe(
+      Result.mapError((cause) => new JevContractError({ message: 'Unable to hash v59 wire payload', cause })),
+    )
 
     return {
       request: prepared.request as V59XenonJevRequest,
       requestHash: prepared.requestHash,
       canonicalHash: prepared.requestHash,
-      policyHash: v59XenonJevPolicyHash,
+      policyHash,
       wireBody,
       wireOrderHash,
       questionCount: Object.keys(decoded.questions).length,
@@ -573,6 +819,7 @@ export const buildV59XenonJevRequestCompact = (input: {
   readonly features: XenonFeatureInputs
   readonly pngBase64: string
   readonly pngHash?: string
+  readonly questionSet?: XenonQuestionSetVersion
 }): Result.Result<
   {
     readonly request: V59XenonJevRequest
@@ -583,15 +830,16 @@ export const buildV59XenonJevRequestCompact = (input: {
   JevContractError
 > =>
   Result.gen(function* () {
+    const questionSet = yield* parseQuestionSet(input.questionSet)
     const { pngHash, assetKey } = yield* decodeAndVerifyPngBase64(input.pngBase64, input.pngHash)
-    const state = yield* buildXenonCandidateState(input.features, assetKey)
+    const state = yield* buildQuestionState(input.features, assetKey, questionSet)
     const stateIssues: SingleStageJaggednessLintIssue[] = []
     const stateStrings = new Set<string>()
     const stateBytes = Buffer.byteLength(JSON.stringify(state), 'utf8')
     if (stateBytes > SINGLE_STAGE_MAX_STATE_BYTES) {
       return yield* Result.fail(
         new JevContractError({
-          message: `v59 Xenon Jev state ${stateBytes} bytes exceeds ${SINGLE_STAGE_MAX_STATE_BYTES}`,
+          message: `${questionSet} Xenon Jev state ${stateBytes} bytes exceeds ${SINGLE_STAGE_MAX_STATE_BYTES}`,
         }),
       )
     }
@@ -605,11 +853,14 @@ export const buildV59XenonJevRequestCompact = (input: {
     if (stateIssues.length > 0) {
       return yield* Result.fail(
         new JevContractError({
-          message: `v59 Xenon Jev request failed jaggedness lint: ${stateIssues.map((i) => `${i.code}@${i.path}`).join(', ')}`,
+          message: `${questionSet} Xenon Jev request failed jaggedness lint: ${stateIssues.map((i) => `${i.code}@${i.path}`).join(', ')}`,
         }),
       )
     }
-    const questions = buildV59Questions(input.features.side, false)
+    const questions =
+      questionSet === 'v60'
+        ? buildV60Questions(input.features.side, resolveXenonV60EvidenceMode(state.candidate), false)
+        : buildV59Questions(input.features.side, false)
     const rawRequest = {
       model: V59_XENON_JEV_MODEL,
       state,
@@ -621,6 +872,14 @@ export const buildV59XenonJevRequestCompact = (input: {
           data_base64: input.pngBase64,
         },
       },
+    }
+    const wireBytes = Buffer.byteLength(JSON.stringify(rawRequest), 'utf8')
+    if (wireBytes > SINGLE_STAGE_MAX_WIRE_BYTES) {
+      return yield* Result.fail(
+        new JevContractError({
+          message: `${questionSet} Xenon Jev payload ${wireBytes} bytes exceeds ${SINGLE_STAGE_MAX_WIRE_BYTES}`,
+        }),
+      )
     }
     const prepared = yield* prepareJevRequest(rawRequest)
     return {
@@ -632,7 +891,7 @@ export const buildV59XenonJevRequestCompact = (input: {
   })
 
 /**
- * Builds the single-stage Wave 4A `v59` Xenon -> `jev-1.16.0` System One request:
+ * Builds the single-stage Xenon -> `jev-1.16.0` System One request:
  * - 12 questions (`7 noul`, `2 choice`, `3 score`, `0 box`)
  * - Pure categorical `XenonJevCandidateState` (zero raw numbers/hashes/macro noise)
  * - Verified `bayn_chart_image_<sha256>` PNG asset compatible with `JevClient.evaluate`
@@ -642,11 +901,20 @@ export const buildV59XenonJevRequest = (input: {
   readonly pngBase64: string
   readonly pngHash?: string
   readonly reverseChoiceOptions?: boolean
+  readonly questionSet?: XenonQuestionSetVersion
 }): Result.Result<PreparedV59XenonJevRequest, JevContractError> =>
   Result.gen(function* () {
+    const questionSet = yield* parseQuestionSet(input.questionSet)
     const { pngHash, assetKey } = yield* decodeAndVerifyPngBase64(input.pngBase64, input.pngHash)
-    const state = yield* buildXenonCandidateState(input.features, assetKey)
-    const questions = buildV59Questions(input.features.side, input.reverseChoiceOptions === true)
+    const state = yield* buildQuestionState(input.features, assetKey, questionSet)
+    const questions =
+      questionSet === 'v60'
+        ? buildV60Questions(
+            input.features.side,
+            resolveXenonV60EvidenceMode(state.candidate),
+            input.reverseChoiceOptions === true,
+          )
+        : buildV59Questions(input.features.side, input.reverseChoiceOptions === true)
     const rawRequest = {
       model: V59_XENON_JEV_MODEL,
       state,
@@ -659,7 +927,12 @@ export const buildV59XenonJevRequest = (input: {
         },
       },
     }
-    return yield* finalizeV59Request(rawRequest, assetKey, pngHash)
+    return yield* finalizeV59Request(
+      rawRequest,
+      assetKey,
+      pngHash,
+      questionSet === 'v60' ? v60XenonJevPolicyHash : v59XenonJevPolicyHash,
+    )
   })
 
 /**
@@ -671,6 +944,11 @@ export const reverseV59ChoiceOptions = (
 ): Result.Result<PreparedV59XenonJevRequest, JevContractError> => {
   const assetKey = request.state.chart
   const pngHash = assetKey.slice(V59_XENON_CHART_ASSET_PREFIX.length)
+  const v60 = buildV60Questions(
+    request.state.candidate.direction,
+    resolveXenonV60EvidenceMode(request.state.candidate),
+    false,
+  )
   return finalizeV59Request(
     {
       model: request.model,
@@ -680,6 +958,7 @@ export const reverseV59ChoiceOptions = (
     },
     assetKey,
     pngHash,
+    isDeepStrictEqual(request.questions, v60) ? v60XenonJevPolicyHash : v59XenonJevPolicyHash,
   )
 }
 
@@ -696,6 +975,14 @@ export const evaluateV59ChoiceOrderInvariance = (
     roundDriftToMicros: true,
     tolerance: 1e-12,
   })
+
+export const matchesXenonQuestionsForDirection = (request: V59XenonJevRequest, side: XenonDirection): boolean => {
+  const evidenceMode = resolveXenonV60EvidenceMode(request.state.candidate)
+  return (
+    isDeepStrictEqual(request.questions, buildV60Questions(side, evidenceMode, false)) ||
+    isDeepStrictEqual(request.questions, buildV59Questions(side, false))
+  )
+}
 
 export const decodeV59JevResponse = (
   request: V59XenonJevRequest,

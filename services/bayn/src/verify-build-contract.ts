@@ -74,7 +74,7 @@ const program = Effect.gen(function* () {
       }),
     ),
   )
-  const riskPolicy = yield* Effect.fromResult(makeBuildContractRiskPolicy(protocol.universe)).pipe(
+  const riskPolicy = yield* Effect.fromResult(makeBuildContractRiskPolicy(protocol.universe, protocol)).pipe(
     Effect.mapError((cause) =>
       operationalError({
         component: 'strategy',

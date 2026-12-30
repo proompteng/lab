@@ -487,7 +487,7 @@ integration('native equity short PostgreSQL execution', () => {
             const post = (inputs: readonly FillEventInput[]) =>
               Effect.gen(function* () {
                 const persistence = yield* makeExecutionPersistence(config)
-                for (const event of inputs) yield* persistence.accounting.account(event)
+                yield* persistence.accounting.accountMany(inputs)
               }).pipe(Effect.provide(JournalLive(config)))
             // Close and reopen the real ledger client after the opening and first partial cover.
             yield* post(events.slice(0, 2))

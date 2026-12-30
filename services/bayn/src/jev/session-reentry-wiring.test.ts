@@ -6,14 +6,14 @@ import { BrokerRead, MarketCalendarObservationSchema } from '../broker/alpaca/mo
 import { AutonomousCycleSchema, CycleState } from '../cycle/model'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { BrokerEnvironment } from '../execution/authority'
-import { Authority, type Fill, OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/contracts'
-import { legacyFillSchemaVersion, legacyOrderV2SchemaVersion } from '../execution/legacy-wire'
+import { Authority, type Fill, OrderSide } from '../execution/contracts'
+import { legacyFillSchemaVersion } from '../execution/legacy-wire'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { defaultBaynFeatureFlags, featureFlagValueFromSnapshot, type BaynFeatureFlags } from '../feature-flags/catalog'
 import { BaynFeatureFlagsService } from '../feature-flags/service'
 import { canonicalHashV1Result } from '../hash'
+import { prepareSignalStudyBatch, SignalScreenRule } from '../intraday-replay/signal-study'
 import { regularEquitySessions } from '../market-hours'
-import { reconciledStateHash } from '../reconciliation/broker-model'
 import { XenonHistorySource } from '../market-data/intraday/xenon-history'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
 import { prepareObserveDecisionReads, readObserveDecisionFacts } from '../observe-composition/decision-builder'
@@ -42,23 +42,28 @@ import { JevEvaluationStore } from './evaluation'
 import { JevOutcome, makeJevEvaluationReceipt } from './evidence'
 import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } from './native.test-support'
 import { makeJevObservation, ownJevObservation } from './observation'
-import { JevPurpose, decodeJevPortfolio } from './portfolio'
-import { candidateJevProtocolV58Document, candidateJevProtocolV59Document } from './protocol'
+import { JevPurpose } from './portfolio'
+import {
+  candidateJevProtocolV58Document,
+  candidateJevProtocolV59Document,
+  candidateJevProtocolV60Document,
+} from './protocol'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
+import { reproduceJevStudyBatchEvidence } from './study-evidence'
 import { prepareJevTradingSignalBatch, reproduceJevTradingSignalBatchEvidence } from './trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 import type { V59XenonJevRequest } from './v59-xenon-jev-questions'
 import { evaluateXenonPlanWithFullBasket, originatingXenonDecisionMinute } from './xenon-signals'
 
-const reentryFlagsOn: BaynFeatureFlags = {
+const tripleRiskFlagsOn: BaynFeatureFlags = {
   ...defaultBaynFeatureFlags,
-  xenonSessionReentryGate: true,
+  xenonTripleRisk: true,
 }
 
 const makeFill = (overrides: {
   readonly fillId: string
-  readonly accountId?: string
+  readonly accountId: string
   readonly symbol: string
   readonly side: OrderSide
   readonly shares: string
@@ -66,7 +71,7 @@ const makeFill = (overrides: {
   readonly occurredAt: string
 }): Fill => ({
   schemaVersion: legacyFillSchemaVersion,
-  accountId: overrides.accountId ?? harnessAccountId,
+  accountId: overrides.accountId,
   fillId: overrides.fillId,
   brokerOrderId: `order-${overrides.fillId}`,
   clientOrderId: `client-${overrides.fillId}`,
@@ -79,6 +84,7 @@ const makeFill = (overrides: {
 })
 
 const makeClosedRoundTripFills = (input: {
+  readonly accountId: string
   readonly prefix: string
   readonly symbol: string
   readonly side: 'LONG' | 'SHORT'
@@ -93,6 +99,7 @@ const makeClosedRoundTripFills = (input: {
     input.side === 'LONG' ? (input.winner ? '102000000' : '98000000') : input.winner ? '98000000' : '102000000'
   return [
     makeFill({
+      accountId: input.accountId,
       fillId: `${input.prefix}-open`,
       symbol: input.symbol,
       side: openSide,
@@ -101,6 +108,7 @@ const makeClosedRoundTripFills = (input: {
       occurredAt: input.openAt,
     }),
     makeFill({
+      accountId: input.accountId,
       fillId: `${input.prefix}-close`,
       symbol: input.symbol,
       side: closeSide,
@@ -112,11 +120,16 @@ const makeClosedRoundTripFills = (input: {
 }
 
 const makeXenonFixture = (options?: {
-  readonly protocolDocument?: typeof candidateJevProtocolV59Document | typeof candidateJevProtocolV58Document
+  readonly protocolDocument?:
+    | typeof candidateJevProtocolV60Document
+    | typeof candidateJevProtocolV59Document
+    | typeof candidateJevProtocolV58Document
   readonly minute?: number
+  readonly requireBenchmark?: boolean
+  readonly trending?: boolean
 }) => {
   const minute = options?.minute ?? 90
-  const document = options?.protocolDocument ?? candidateJevProtocolV59Document
+  const document = options?.protocolDocument ?? candidateJevProtocolV60Document
   const origin = originatingXenonDecisionMinute(minute, 2, document) ?? minute
   const { calendar, sessionDate } = streamingFixtureRequest()
   const open = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!.openAt
@@ -124,7 +137,9 @@ const makeXenonFixture = (options?: {
   const observedAt = new Date(openMs + (minute + 1) * 60_000 + 2_000).toISOString()
   const portfolio = xenonOpeningPortfolioAt(observedAt)
   const accountId = portfolio.brokerState.account.accountId
-  const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, document)
+  const { protocol, query: entryQuery } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, document)
+  const { benchmarkSymbols: _symbols, benchmarkEvidencePolicy: _policy, ...momentumQuery } = entryQuery
+  const query = options?.requireBenchmark === true ? momentumQuery : entryQuery
   const perSymbol = <T>(get: (symbol: string) => T) =>
     Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
   const raw = makeIntradayMomentumTestSnapshot(
@@ -150,7 +165,7 @@ const makeXenonFixture = (options?: {
     observedAt,
     openMs,
     true,
-    true,
+    options?.trending ?? true,
   )
   const draft = nativeJevCycleDraft(protocol, calendar, accountId, 'a'.repeat(64))
   const observation = Result.getOrThrow(
@@ -277,14 +292,15 @@ const makeV59DecisionEvidence = (
   }
 }
 
-describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', () => {
-  test('flag OFF is a strict no-op even with losing trips or derivation error', () => {
-    const fx = makeXenonFixture({ minute: 90 })
+describe('V60 session reentry gate wiring, causal boundary, and replay binding', () => {
+  test('v59 is a strict no-op even with losing trips or derivation error', () => {
+    const fx = makeXenonFixture({ protocolDocument: candidateJevProtocolV59Document, minute: 90 })
     const baseline = Result.getOrThrow(evaluateXenonPlanWithFullBasket(fx.owned.verified, { graceMinutes: 2 }))
     const enterOrder = baseline.orders.find((order) => order.action === 'ENTER')!
     const openAt = new Date(Date.parse(fx.snapshot.manifest.rangeEndAt) - 15 * 60_000).toISOString()
     const closeAt = new Date(Date.parse(fx.snapshot.manifest.rangeEndAt) - 5 * 60_000).toISOString()
     const losingFills = makeClosedRoundTripFills({
+      accountId: fx.portfolio.brokerState.account.accountId,
       prefix: 'off',
       symbol: enterOrder.symbol,
       side: enterOrder.side,
@@ -304,7 +320,7 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
     expect(withLossOff.orders.some((order) => order.symbol === enterOrder.symbol)).toBe(true)
   })
 
-  test('flag ON does not affect non-v59/v60 Xenon v58 protocol', () => {
+  test('does not affect Xenon v58 protocol', () => {
     const fx = makeXenonFixture({ protocolDocument: candidateJevProtocolV58Document, minute: 1 })
     const baseline = Result.getOrThrow(evaluateXenonPlanWithFullBasket(fx.owned.verified, { graceMinutes: 2 }))
     const enterOrder = baseline.orders.find((order) => order.action === 'ENTER')
@@ -313,7 +329,6 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
     const withFlagOnV58 = Result.getOrThrow(
       evaluateXenonPlanWithFullBasket(fx.owned.verified, {
         graceMinutes: 2,
-        featureFlags: reentryFlagsOn,
         sessionClosedRoundTrips: [
           {
             symbol: enterOrder!.symbol,
@@ -343,7 +358,6 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
     const winInWindow = Result.getOrThrow(
       evaluateXenonPlanWithFullBasket(fx.owned.verified, {
         graceMinutes: 2,
-        featureFlags: reentryFlagsOn,
         sessionClosedRoundTrips: [
           {
             symbol: enterOrder.symbol,
@@ -360,8 +374,8 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
     const lossInWindow = Result.getOrThrow(
       evaluateXenonPlanWithFullBasket(fx.owned.verified, {
         graceMinutes: 2,
-        featureFlags: reentryFlagsOn,
         sessionFills: makeClosedRoundTripFills({
+          accountId: fx.portfolio.brokerState.account.accountId,
           prefix: 'between-loss',
           symbol: enterOrder.symbol,
           side: enterOrder.side,
@@ -377,7 +391,6 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
     const oppositeInWindow = Result.getOrThrow(
       evaluateXenonPlanWithFullBasket(fx.owned.verified, {
         graceMinutes: 2,
-        featureFlags: reentryFlagsOn,
         sessionClosedRoundTrips: [
           {
             symbol: enterOrder.symbol,
@@ -394,7 +407,6 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
     const twoWinsInWindow = Result.getOrThrow(
       evaluateXenonPlanWithFullBasket(fx.owned.verified, {
         graceMinutes: 2,
-        featureFlags: reentryFlagsOn,
         sessionClosedRoundTrips: [
           {
             symbol: enterOrder.symbol,
@@ -416,7 +428,6 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
     // Close >= manifest.observedAt fails closed when supplied as round trips.
     const futureClose = evaluateXenonPlanWithFullBasket(fx.owned.verified, {
       graceMinutes: 2,
-      featureFlags: reentryFlagsOn,
       sessionClosedRoundTrips: [
         {
           symbol: enterOrder.symbol,
@@ -436,7 +447,6 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
     }
     const barOnlyFuture = evaluateXenonPlanWithFullBasket(barOnlyObs, {
       graceMinutes: 2,
-      featureFlags: reentryFlagsOn,
       sessionClosedRoundTrips: [
         {
           symbol: enterOrder.symbol,
@@ -455,14 +465,12 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
 
     const signalRes = evaluateXenonPlanWithFullBasket(fx.owned.verified, {
       graceMinutes: 2,
-      featureFlags: reentryFlagsOn,
       sessionClosedRoundTripsError: error,
     })
     expect(Result.isFailure(signalRes)).toBe(true)
 
     const ev = makeV59DecisionEvidence(fx)
     const decideRes = decideJevEntry(ev.evidence, {
-      featureFlags: reentryFlagsOn,
       sessionClosedRoundTripsError: error,
     })
     expect(Result.isFailure(decideRes)).toBe(true)
@@ -474,6 +482,7 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
     const enterOrder = baseline.orders.find((order) => order.action === 'ENTER')!
     const rangeEndMs = Date.parse(fx.snapshot.manifest.rangeEndAt)
     const losingFills = makeClosedRoundTripFills({
+      accountId: fx.portfolio.brokerState.account.accountId,
       prefix: 'replay-loss',
       symbol: enterOrder.symbol,
       side: enterOrder.side,
@@ -482,7 +491,7 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
       winner: false,
     })
 
-    const typedFlags = reentryFlagsOn
+    const typedFlags = defaultBaynFeatureFlags
     const ev = makeV59DecisionEvidence(fx, { featureFlags: typedFlags, sessionFills: losingFills })
     const target = Result.getOrThrow(
       decideJevEntry(ev.evidence, { featureFlags: typedFlags, sessionFills: losingFills }),
@@ -521,6 +530,12 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
       }),
     )
     expect(replayBatch.plan.batchId).toBe(coldTarget.evidence.batchPlan.batchId)
+
+    const { observation, batchPlan } = coldTarget.evidence
+    const study = Result.getOrThrow(reproduceJevStudyBatchEvidence(observation, batchPlan))
+    expect(study.plan.batchId).toBe(batchPlan.batchId)
+    expect(Result.getOrThrow(reproduceJevTradingSignalBatchEvidence(observation, batchPlan)).plan).toEqual(batchPlan)
+    expect(Result.isFailure(decideJevEntry(coldTarget.evidence))).toBe(true)
 
     const replayedTarget = Result.getOrThrow(
       decideJevEntry(coldTarget.evidence, {
@@ -578,10 +593,31 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
     expect(Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(nonCausal))).toBe(true)
   })
 
+  test('a completed signal study keeps the eligible long after an earlier loss', () => {
+    const fx = makeXenonFixture({ minute: 1, requireBenchmark: true, trending: false })
+    const rangeEndMs = Date.parse(fx.snapshot.manifest.rangeEndAt)
+    const sessionFills = makeClosedRoundTripFills({
+      accountId: fx.portfolio.brokerState.account.accountId,
+      prefix: 'study-loss',
+      symbol: 'TSLA',
+      side: 'LONG',
+      openAt: new Date(rangeEndMs - 60_000).toISOString(),
+      closeAt: new Date(rangeEndMs + 500).toISOString(),
+      winner: false,
+    })
+    const { evidence } = makeV59DecisionEvidence(fx, { sessionFills })
+    const decision = Result.getOrThrow(decideJevEntry(evidence, { sessionFills }))
+    expect(decision.selectedSymbols).toEqual(['SMH'])
+    const { decidedAt: _decidedAt, ...saved } = evidence
+    const screen = Result.getOrThrow(prepareSignalStudyBatch(JSON.parse(JSON.stringify(saved))))
+    expect(screen.modelStatus).toBe('AVAILABLE')
+    expect(screen.selected[SignalScreenRule.Jev]).toBe('SMH')
+  })
+
   test('observeChartEntry and compileObserveStrategyDecision propagate reentry error and post-inference gate', async () => {
     const fx = makeXenonFixture({ minute: 90 })
     const calendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(fx.snapshot.manifest.calendar)
-    const strategy = makeJevStrategyRuntime(candidateJevProtocolV59Document, provenance)
+    const strategy = makeJevStrategyRuntime(candidateJevProtocolV60Document, provenance)
     const policy = Result.getOrThrow(strategyExecutionRiskPolicy(harnessAccountId, strategy, BrokerEnvironment.Sandbox))
     const evaluatedAtMs = Date.parse(fx.observedAt)
     const evaluatedAt = fx.observedAt
@@ -592,7 +628,7 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
     expect(selectedSymbol).toBeDefined()
     const selectedPlan = selectedTarget.exitPolicy.plans[selectedSymbol!]!
     const selectedSide: 'LONG' | 'SHORT' = isShortExitPlan(selectedPlan) ? 'SHORT' : 'LONG'
-    const typedFlags = { ...reentryFlagsOn, xenonTripleRisk: true }
+    const typedFlags = tripleRiskFlagsOn
     const admittedFlags: BaynFeatureFlags[] = []
 
     // observeChartEntry threads reentry error from EntryObservationContext and fails closed.
@@ -704,7 +740,7 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
       const input = {
         authorityGenerationHash: 'a'.repeat(64),
         cycle: testCycle,
-        executionModel: candidateJevProtocolV59Document.executionModel,
+        executionModel: candidateJevProtocolV60Document.executionModel,
         policy,
         strategy,
         reconcile: Effect.succeed(initialRec),
@@ -825,9 +861,9 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
         },
       ],
     })
-    // A misconfigured Flipt value cannot increase V59 sizing, even with another switch active.
+    // V60 admits the configured Flipt triple-risk switch cleanly while preserving post-win reentry.
     expect(admittedFlags.length).toBeGreaterThan(0)
-    expect(admittedFlags.every((flags) => flags.xenonSessionReentryGate && !flags.xenonTripleRisk)).toBe(true)
+    expect(admittedFlags.every((flags) => flags.xenonTripleRisk)).toBe(true)
     expect(Result.isFailure(postWin) && postWin.failure.message.includes('blocked by same-session reentry gate')).toBe(
       false,
     )
@@ -846,6 +882,7 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
     // modeled SEC $0.21 + TAF $0.02 + CAT $0.01 = $0.24 (240_000), net -$0.14 (-140_000).
     const grossWinNetLossFills: readonly Fill[] = [
       makeFill({
+        accountId: fx.portfolio.brokerState.account.accountId,
         fillId: 'gwnl-open',
         symbol: enterOrder.symbol,
         side: openSide,
@@ -854,6 +891,7 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
         occurredAt: openAt,
       }),
       makeFill({
+        accountId: fx.portfolio.brokerState.account.accountId,
         fillId: 'gwnl-close',
         symbol: enterOrder.symbol,
         side: closeSide,
@@ -863,31 +901,28 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
       }),
     ]
 
-    // Flag OFF leaves entry untouched.
-    const flagOff = Result.getOrThrow(
-      evaluateXenonPlanWithFullBasket(fx.owned.verified, {
+    // v59 leaves entry untouched.
+    const v59Fx = makeXenonFixture({ protocolDocument: candidateJevProtocolV59Document, minute: 90 })
+    const v59Noop = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(v59Fx.owned.verified, {
         graceMinutes: 2,
-        featureFlags: defaultBaynFeatureFlags,
         sessionFills: grossWinNetLossFills,
       }),
     )
-    expect(flagOff.orders.some((order) => order.symbol === enterOrder.symbol)).toBe(true)
+    expect(v59Noop.orders.some((order) => order.symbol === enterOrder.symbol)).toBe(true)
 
-    // Flag ON blocks reentry in evaluateXenonPlanWithFullBasket.
-    const flagOn = Result.getOrThrow(
+    // v60 blocks reentry unconditionally in evaluateXenonPlanWithFullBasket.
+    const v60Blocked = Result.getOrThrow(
       evaluateXenonPlanWithFullBasket(fx.owned.verified, {
         graceMinutes: 2,
-        featureFlags: reentryFlagsOn,
         sessionFills: grossWinNetLossFills,
       }),
     )
-    expect(flagOn.orders.some((order) => order.symbol === enterOrder.symbol)).toBe(false)
+    expect(v60Blocked.orders.some((order) => order.symbol === enterOrder.symbol)).toBe(false)
 
     // Reentry-only decideJevEntry binds negative cost-adjusted round trip and rejects tampering to gross gain.
-    const reentryEv = makeV59DecisionEvidence(fx, { featureFlags: reentryFlagsOn, sessionFills: grossWinNetLossFills })
-    const reentryTarget = Result.getOrThrow(
-      decideJevEntry(reentryEv.evidence, { featureFlags: reentryFlagsOn, sessionFills: grossWinNetLossFills }),
-    )
+    const reentryEv = makeV59DecisionEvidence(fx, { sessionFills: grossWinNetLossFills })
+    const reentryTarget = Result.getOrThrow(decideJevEntry(reentryEv.evidence, { sessionFills: grossWinNetLossFills }))
     expect(reentryTarget.selectedSymbols.includes(enterOrder.symbol)).toBe(false)
     expect(reentryTarget.sessionClosedRoundTrips).toEqual([
       {
@@ -916,94 +951,9 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
       Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(tamperedGrossWin)),
     ).toBe(true)
 
-    // Combined strong rolling + reentry persists zero-fee sessionFills without sessionClosedRoundTrips,
-    // blocks reentry, and reproduces identically on cold JSON replay through JevEntryTargetSchema.
-    const combinedFlags: BaynFeatureFlags = {
-      ...defaultBaynFeatureFlags,
-      xenonStrongRollingGate: true,
-      xenonSessionReentryGate: true,
-    }
-    const orderFromFill = (fill: Fill) => ({
-      schemaVersion: legacyOrderV2SchemaVersion,
-      accountId: fill.accountId,
-      brokerOrderId: fill.brokerOrderId,
-      clientOrderId: fill.clientOrderId,
-      symbol: fill.symbol,
-      side: fill.side,
-      orderType: OrderType.Limit,
-      timeInForce: TimeInForce.Day,
-      quantityAtoms: fill.quantityAtoms,
-      filledQuantityAtoms: fill.quantityAtoms,
-      limitPriceMicros: '100000000',
-      status: OrderStatus.Filled,
-      observedAt: fill.occurredAt,
-    })
-    const fxWithOrders = makeXenonFixture({ minute: 90 })
-    const fxAccountId = fxWithOrders.portfolio.brokerState.account.accountId
-    const combinedFills = grossWinNetLossFills.map((fill) => ({ ...fill, accountId: fxAccountId }))
-    const rawState = {
-      ...fxWithOrders.portfolio.brokerState,
-      orders: [...fxWithOrders.portfolio.brokerState.orders, ...combinedFills.map(orderFromFill)],
-    }
-    const stateHash = Result.getOrThrow(reconciledStateHash(rawState))
-    const portfolioWithOrders = Result.getOrThrow(
-      decodeJevPortfolio({
-        purpose: JevPurpose.Entry,
-        ...(fxWithOrders.portfolio.concurrentDisjointPositions === true
-          ? { concurrentDisjointPositions: true as const }
-          : {}),
-        brokerState: {
-          ...rawState,
-          reconciliation: {
-            ...rawState.reconciliation,
-            expectedHash: stateHash,
-            observedHash: stateHash,
-          },
-        },
-      }),
-    )
-    const obsWithOrders = Result.getOrThrow(
-      makeJevObservation({
-        cycleId: fxWithOrders.draft.identity.cycleId,
-        authorityGenerationHash: 'b'.repeat(64),
-        portfolio: portfolioWithOrders,
-        protocol: fxWithOrders.protocol,
-        snapshot: fxWithOrders.snapshot,
-        xenonHistory: fxWithOrders.xenonHistory,
-        equityShortEligibility: v59SessionFixture(
-          fxWithOrders.snapshot.manifest.candidateSymbols!,
-          portfolioWithOrders.brokerState.account.accountId,
-          fxWithOrders.observedAt,
-          fxWithOrders.openMs,
-          true,
-          true,
-        ).equityShortEligibility,
-      }),
-    )
-    const fxCombined = {
-      ...fxWithOrders,
-      portfolio: portfolioWithOrders,
-      observation: obsWithOrders,
-      owned: Result.getOrThrow(ownJevObservation(obsWithOrders.payload)),
-    }
-    const combinedEv = makeV59DecisionEvidence(fxCombined, {
-      featureFlags: combinedFlags,
-      sessionFills: combinedFills,
-    })
-    const combinedTarget = Result.getOrThrow(
-      decideJevEntry(combinedEv.evidence, { featureFlags: combinedFlags, sessionFills: combinedFills }),
-    )
-    expect(combinedTarget.selectedSymbols.includes(enterOrder.symbol)).toBe(false)
-    expect(combinedTarget.sessionClosedRoundTrips).toBeUndefined()
-    expect(combinedTarget.sessionFills?.every((fill) => fill.feeMicros === '0')).toBe(true)
-    const coldCombined = JSON.parse(JSON.stringify(combinedTarget)) as Record<string, unknown>
-    expect(Result.isSuccess(Schema.decodeUnknownResult(JevEntryTargetSchema, strictParseOptions)(coldCombined))).toBe(
-      true,
-    )
-
     // Post-inference compileObserveStrategyDecision blocks reentry from refreshed zero-fee sessionFills.
     const calendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(fx.snapshot.manifest.calendar)
-    const strategy = makeJevStrategyRuntime(candidateJevProtocolV59Document, provenance)
+    const strategy = makeJevStrategyRuntime(candidateJevProtocolV60Document, provenance)
     const policy = Result.getOrThrow(strategyExecutionRiskPolicy(harnessAccountId, strategy, BrokerEnvironment.Sandbox))
     const evaluatedAtMs = Date.parse(fx.observedAt)
     const evaluatedAt = fx.observedAt
@@ -1015,6 +965,7 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
     const selectedSide: 'LONG' | 'SHORT' = isShortExitPlan(selectedPlan) ? 'SHORT' : 'LONG'
     const refreshedFills: readonly Fill[] = [
       makeFill({
+        accountId: harnessAccountId,
         fillId: 'pi-gwnl-open',
         symbol: selectedSymbol,
         side: selectedSide === 'LONG' ? OrderSide.Buy : OrderSide.Sell,
@@ -1023,6 +974,7 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
         occurredAt: new Date(evaluatedAtMs - 10 * 60_000).toISOString(),
       }),
       makeFill({
+        accountId: harnessAccountId,
         fillId: 'pi-gwnl-close',
         symbol: selectedSymbol,
         side: selectedSide === 'LONG' ? OrderSide.Sell : OrderSide.Buy,
@@ -1056,7 +1008,7 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
     const compileInput = {
       authorityGenerationHash: 'a'.repeat(64),
       cycle: testCycle,
-      executionModel: candidateJevProtocolV59Document.executionModel,
+      executionModel: candidateJevProtocolV60Document.executionModel,
       policy,
       strategy,
       reconcile: Effect.succeed(initialRec),
@@ -1118,8 +1070,8 @@ describe('xenonSessionReentryGate wiring, causal boundary, and replay binding', 
         }),
         Effect.provideService(JevClient, { evaluate: () => Effect.die('unexpected') }),
         Effect.provideService(BaynFeatureFlagsService, {
-          evaluateBoolean: (flagKey) => Effect.succeed(featureFlagValueFromSnapshot(reentryFlagsOn, flagKey)),
-          snapshot: Effect.succeed(reentryFlagsOn),
+          evaluateBoolean: (flagKey) => Effect.succeed(featureFlagValueFromSnapshot(defaultBaynFeatureFlags, flagKey)),
+          snapshot: Effect.succeed(defaultBaynFeatureFlags),
         }),
         Effect.provide(TestClock.layer()),
         Effect.provide(Logger.layer([])),

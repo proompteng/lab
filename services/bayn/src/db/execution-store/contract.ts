@@ -61,7 +61,9 @@ export interface BrokerEventStoreShape {
 }
 
 export interface FillAccountingStoreShape {
-  readonly account: (input: FillEventInput) => Effect.Effect<AccountingReceipt, ExecutionStoreError>
+  readonly accountMany: (
+    inputs: readonly FillEventInput[],
+  ) => Effect.Effect<readonly AccountingReceipt[], ExecutionStoreError>
 }
 
 export interface ValuationStoreShape {

@@ -1,6 +1,7 @@
 import { Result, Schema } from 'effect'
 
 import { GitSourceRevisionSchema, IsoDateSchema, strictParseOptions } from '@/src/schemas'
+import { dollars } from '@/tools/reports/live-profitability/render'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import {
   analyzeJevCohort,
@@ -9,10 +10,14 @@ import {
   jevSlippage,
   sessionJevProgram,
   summarizeJevProtocolCohorts,
+  xenonSystemOneProtocols,
   type JevProgram,
-  type JevProtocolCohortSummary,
 } from '@/tools/reports/scorecard/jev-cohort'
-import { intradayLedger, intradaySymbols } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
+import {
+  intradayLedger,
+  intradaySymbols,
+  renderProtocolCohorts,
+} from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import {
   AuditReceipt,
   AuditVerdict,
@@ -33,7 +38,6 @@ export enum AttributionStatus {
 const liveBudgetBps = AuditReceipt.fields.sessions.value.fields.slippageGate.fields.promotionBps.literal
 const tradingDaysPerYear = 252
 const minimumSharpeSessions = 5
-const micros = 1_000_000
 const oneDayMs = 86_400_000
 const mean = (values: readonly number[]) => values.reduce((total, value) => total + value, 0) / values.length
 const nz = (quantity: string | null) => quantity !== null && /[1-9]/.test(quantity)
@@ -102,12 +106,12 @@ const scopeIsV3 = (audit: AuditSession) => {
   )
 }
 
-const intradayObservation = (audit: AuditSession, jev?: JevProgram) => {
+const intradayObservation = (audit: AuditSession, jev: JevProgram | undefined, protocolBound: boolean) => {
   const { evidence: e, metrics, slippageGate: gate } = audit
   const openingEquity = money(e.openingEquityMicros)
   const inScope = jev === undefined ? scopeIsV3(audit) : inJevScope(audit, jev)
   const completeFills = inScope && e.missingFillEvents === 0 && e.unresolvedFills === 0 && e.unverifiedDecisions === 0
-  const finalized = inScope && intradayLedger(audit).settled
+  const finalized = inScope && protocolBound && intradayLedger(audit).settled
   const day: Day = {
     openingEquity,
     net: finalized ? money(metrics.netRealizedMicros) : null,
@@ -196,7 +200,16 @@ export const buildWeeklyAttributionReport = (input: unknown) =>
       )
         return yield* reject('Audit samples or net P&L do not reconcile', 'InvalidAuditTotals')
       dates.add(date)
-      audits.set(date, intradayObservation(session, jev === undefined ? undefined : sessionJevProgram(session, jev)))
+      const program = jev === undefined ? undefined : sessionJevProgram(session, jev)
+      // An older Jev receipt can borrow an exact daily binding only for its own digest-checked date.
+      const boundByScorecard =
+        reported?.strategyProtocol === program?.strategyProtocol &&
+        scorecard?.sessions.some((row) => row.date === date && row.auditSessionSha256 !== null) === true
+      const protocolBound =
+        program === undefined ||
+        session.strategyProtocolHashes?.length === 1 ||
+        (!mixedJevProtocols && (boundByScorecard || !xenonSystemOneProtocols.includes(program.strategyProtocol)))
+      audits.set(date, intradayObservation(session, program, protocolBound))
     }
 
     const binding = accountEvidence?.intraday
@@ -314,36 +327,26 @@ export type WeeklyAttributionReport = Result.Result.Success<ReturnType<typeof bu
 
 export const renderWeeklyAttributionJson = (report: WeeklyAttributionReport) => JSON.stringify(report, null, 2)
 
-const cohortLabel = (cohort: JevProtocolCohortSummary) =>
-  cohort.strategyProtocol !== null
-    ? cohort.strategyProtocol.slice(0, 12)
-    : cohort.strategyProtocolHashes.length > 1
-      ? `MIXED (${cohort.strategyProtocolHashes.map((h) => h.slice(0, 12)).join(', ')})`
-      : 'UNVERIFIED'
-
 export const renderWeeklyAttributionMarkdown = ({ week, status, accounts, scorecard }: WeeklyAttributionReport) => {
   const { slippage, identityBound } = accounts.intraday
   const protocolCohorts = 'protocolCohorts' in accounts.intraday ? accounts.intraday.protocolCohorts : undefined
-  const showCohorts =
-    protocolCohorts !== undefined &&
-    (protocolCohorts.length > 1 || protocolCohorts.some((row) => row.strategyProtocol === null))
   const decimal = (n: number | null, scale = 1, suffix = '') =>
     n === null ? '—' : `${(n * scale).toFixed(4)}${suffix}`
-  const usd = (n: string | null) => (n === null ? '—' : `$${(Number(n) / micros).toFixed(2)}`)
   const label = slippage.budgetBps === null ? `#1 ${jevPrograms[slippage.cohort].label}` : '#1 Intraday v3 (QQQ + SMH)'
-  const cohortLines = showCohorts
-    ? [
-        '',
-        '- Pooled weekly totals and slippage are withheld because the week spans distinct or mixed protocol histories. Trading net excludes operating/inference costs.',
-        '',
-        '| Protocol | Sessions (0-fill) | Fills | Gross | Fees | Trading net | Traded notional | RT mean bp (n) | Dates |',
-        '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |',
-        ...protocolCohorts.map(
-          (row) =>
-            `| ${cohortLabel(row)} | ${row.sessions} (${row.zeroFillSessions}) | ${row.fills} | ${usd(row.grossRealizedMicros)} | ${usd(row.feesMicros)} | ${usd(row.netRealizedMicros)} | ${usd(row.tradedNotionalMicros)} | ${decimal(row.slippage.meanBps)} (${row.slippage.samples}) | ${row.dates.join(', ')} |`,
-        ),
-      ]
-    : []
+  const cohortLines =
+    protocolCohorts !== undefined && protocolCohorts.length > 0
+      ? [
+          '',
+          ...(protocolCohorts.length > 1 || protocolCohorts.some((row) => row.strategyProtocol === null)
+            ? [
+                '- Pooled weekly totals and slippage are withheld because the week spans distinct or mixed protocol histories.',
+              ]
+            : []),
+          '- Trading net excludes operating/inference costs. Where settlement is incomplete, net is provisional and only the settled subtotal is shown.',
+          '',
+          ...renderProtocolCohorts(protocolCohorts),
+        ]
+      : []
   return [
     '# Bayn weekly attribution',
     '',
@@ -351,7 +354,7 @@ export const renderWeeklyAttributionMarkdown = ({ week, status, accounts, scorec
     '',
     '| Account | Status | Net P&L | Annualized Sharpe | Max drawdown | Traded notional | Weekly turnover | P&L sessions |',
     '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |',
-    `| ${label} | **${accounts.intraday.status}** | ${usd(accounts.intraday.netPnlMicros)} | ${decimal(accounts.intraday.annualizedSharpe)} | ${decimal(accounts.intraday.maxDrawdown, 100, '%')} | ${usd(accounts.intraday.tradedNotionalMicros)} | ${decimal(accounts.intraday.turnover, 100, '%')} | ${accounts.intraday.sessionsWithNetPnl}/${week.sessions.length} |`,
+    `| ${label} | **${accounts.intraday.status}** | ${dollars(accounts.intraday.netPnlMicros)} | ${decimal(accounts.intraday.annualizedSharpe)} | ${decimal(accounts.intraday.maxDrawdown, 100, '%')} | ${dollars(accounts.intraday.tradedNotionalMicros)} | ${decimal(accounts.intraday.turnover, 100, '%')} | ${accounts.intraday.sessionsWithNetPnl}/${week.sessions.length} |`,
     ...cohortLines,
     '',
     slippage.budgetBps === null

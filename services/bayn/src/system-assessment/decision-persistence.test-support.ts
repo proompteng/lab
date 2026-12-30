@@ -14,6 +14,7 @@ import { makeStrategyProtocolHashResult } from '../contracts'
 import {
   candidateJevProtocolV58Document,
   candidateJevProtocolV59Document,
+  candidateJevProtocolV60Document,
   defaultJevProtocolDocument,
   jevBehaviorHash,
 } from '../jev/protocol'
@@ -42,7 +43,9 @@ export const makePersistenceDocumentFixture = (
       ? Object.fromEntries(v52CandidateSymbols.map((sym) => [sym, short ? -0.002 : 0.002]))
       : undefined
     const xenon =
-      protocolDocument === candidateJevProtocolV58Document || protocolDocument === candidateJevProtocolV59Document
+      protocolDocument === candidateJevProtocolV58Document ||
+      protocolDocument === candidateJevProtocolV59Document ||
+      protocolDocument === candidateJevProtocolV60Document
     const shortFixture =
       short && !xenon ? Result.getOrThrow(shortNativeEntryFixture(accountId, protocolDocument)) : undefined
     const native = xenon

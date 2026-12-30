@@ -95,14 +95,12 @@ class DstTests(unittest.TestCase):
             (self.root / ".steam/sdk64/steamclient.so").read_bytes(), b"new-sdk-64"
         )
 
-    def test_provision_defaults_to_auto_update_and_daily_restart_schedule(self):
+    def test_provision_defaults_to_auto_update_and_cleans_legacy_daily_schedule(self):
         provision = (SOURCE / "provision.php").read_text()
         self.assertIn("'Update on restart', 'AUTO_UPDATE', '1'", provision)
         self.assertIn("'AUTO_UPDATE' => '1'", provision)
-        self.assertIn("'Daily DST update check'", provision)
-        self.assertIn("'only_when_online' => true", provision)
-        self.assertIn("'action' => 'power'", provision)
-        self.assertIn("'payload' => 'restart'", provision)
+        self.assertIn("$removeLegacyUpdateSchedule", provision)
+        self.assertNotIn("'payload' => 'restart'", provision)
 
     def test_install_preserves_world_configuration(self):
         config_script = (
