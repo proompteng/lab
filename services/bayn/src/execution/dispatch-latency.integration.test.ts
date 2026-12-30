@@ -21,7 +21,10 @@ import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker
 import { makeBrokerObservationStore } from '../db/broker-observations'
 import { PostgresClientLive } from '../db/postgres-client'
 import { postgresMigrations } from '../db/postgres-migrations'
+import { readFinalExecutionRiskContext } from '../db/reconciliation/risk-context'
+import { entryFeatureFlagsVersion } from '../feature-flags/catalog'
 import { canonicalHashV1Result, sha256 } from '../hash'
+import { v60EquityPolicyHashes } from '../jev/protocol-schema'
 import { BrokerMode, type Policy } from '../risk'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import {
@@ -131,6 +134,7 @@ const seedLargeShadowDecisionFixture = (
     readonly withHistoricalTerminalIntents?: number
     readonly targetPlanStatus?: string
     readonly mode?: string
+    readonly extraDocFields?: Record<string, unknown>
     readonly bigRowCount?: number
   },
 ) =>
@@ -188,12 +192,16 @@ const seedLargeShadowDecisionFixture = (
         {
           evaluation: {
             input: { intentId },
-            decision: { decisionId: riskDecId, outcome: 'APPROVED' },
+            decision: { intentId, decisionId: riskDecId, outcome: 'APPROVED' },
+          },
+          facts: {
+            state: { referencePriceMicros: '200000000' },
           },
         },
       ],
       decisionMarketDataRows: bigRows,
       createdAt: now,
+      ...opts.extraDocFields,
     }
     const docContentHash = sha256(JSON.stringify(baseDoc))
     const doc: Record<string, unknown> = { ...baseDoc, contentHash: docContentHash }
@@ -978,7 +986,8 @@ describePostgres('PostgreSQL dispatch latency invariants', () => {
         `
         const plan = explain.map((r) => r['QUERY PLAN']).join('\n')
         expect(plan).toContain("state <> 'TERMINAL'::text")
-        expect(plan).toContain('Rows Removed by Filter: 200')
+        expect(plan).toMatch(/intents_non_terminal_idx|Rows Removed by Filter: 200/)
+        expect(plan).toMatch(/->\s+Sort\b[\s\S]*actual time=[^\n]*rows=1\b/)
 
         // Using real makeBrokerObservationStore verifies readForSubmit rejects when another active intent is unresolved
         const store = makeBrokerObservationStore(
@@ -992,6 +1001,81 @@ describePostgres('PostgreSQL dispatch latency invariants', () => {
         const selfRead = yield* store.readForSubmit(fixture.intentId).pipe(Effect.exit)
         expect(selfRead._tag).toBe('Failure')
         expect(JSON.stringify(selfRead)).not.toContain('unresolved')
+      }),
+    )
+  })
+
+  test('readFinalExecutionRiskContext avoids TOAST reads on v2 metadata and matches pre-0277 fallback', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fixture = yield* seedLargeShadowDecisionFixture(sql, {
+          label: 'risk-ctx-zero-toast',
+          bigRowCount: 20_000,
+          extraDocFields: {
+            riskPolicy: { schemaVersion: 'bayn.execution-risk-policy.v8' },
+            strategyDecision: {
+              schemaVersion: 'bayn.jev-entry-target.v7',
+              featureFlags: {
+                schemaVersion: entryFeatureFlagsVersion,
+                xenonTripleRisk: true,
+                xenonObservedRanking: true,
+              },
+              exitPolicy: {
+                plans: {
+                  AAPL: { levels: { source: { tag: 'F1_MEGA_HEDGE' } } },
+                },
+              },
+              evidence: {
+                observation: {
+                  protocol: {
+                    schemaVersion: 'bayn.jev.protocol.v60',
+                    equityPolicyHash: v60EquityPolicyHashes[0]!,
+                  },
+                  xenonFilledSymbols: ['NVDA'],
+                },
+              },
+            },
+          },
+        })
+
+        // Seed durable valuation so peak equity is available for final risk authorization.
+        yield* sql`
+          INSERT INTO valuations (
+            valuation_id, schema_version, account_id, source_hash,
+            cash_micros, long_market_value_micros, short_market_value_micros, equity_micros, as_of
+          ) VALUES (
+            ${sha256('val-risk-ctx-zero-toast')}, 'bayn.paper-valuation.v1', ${fixture.accountId},
+            ${sha256('val-src-risk-ctx')}, 100000000000, 0, 0, 100000000000, ${fixture.now}
+          )
+        `
+
+        const toastBefore = yield* readToastBlocks(sql)
+        const fromMetadata = yield* readFinalExecutionRiskContext(
+          sql,
+          fixture.accountId,
+          fixture.now3,
+          undefined,
+          fixture.intentId,
+        )
+        const toastAfter = yield* readToastBlocks(sql)
+        expect(toastAfter - toastBefore).toBe(0)
+        expect(fromMetadata.committedXenonTripleRisk).toBe(true)
+        expect(fromMetadata.committedEntryReferencePriceMicros).toBe('200000000')
+        expect(fromMetadata.committedF1HedgeHeldDirSymbols).toEqual(['NVDA'])
+
+        // Verify exact parity when falling back to autonomous_cycle_shadow_decisions (pre-0277 metadata_version = 1).
+        yield* sql`ALTER TABLE public.execution_shadow_decision_metadata DISABLE TRIGGER execution_shadow_decision_metadata_append_only`
+        yield* sql`UPDATE public.execution_shadow_decision_metadata SET metadata_version = 1 WHERE cycle_id = ${fixture.cycleId}`
+        yield* sql`ALTER TABLE public.execution_shadow_decision_metadata ENABLE TRIGGER execution_shadow_decision_metadata_append_only`
+        const fromFallback = yield* readFinalExecutionRiskContext(
+          sql,
+          fixture.accountId,
+          fixture.now3,
+          undefined,
+          fixture.intentId,
+        )
+        expect(fromFallback).toEqual(fromMetadata)
       }),
     )
   })

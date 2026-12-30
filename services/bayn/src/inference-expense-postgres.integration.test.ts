@@ -25,6 +25,7 @@ import expenseSourceQueue from '../migrations/0173_inference_expense_source_queu
 import inferenceWork from '../migrations/0195_jev_inference_work'
 import researchMigration from '../migrations/0093_research_inference'
 import expenseWakeups from '../migrations/0197_inference_expense_wakeups'
+import expenseQueueScope from '../migrations/0276_inference_expense_queue_scope'
 import {
   buildInferenceExpensePlan,
   inferenceExpenseBatchSize,
@@ -111,6 +112,7 @@ describePostgres('immutable inference expense PostgreSQL queue', () => {
           yield* expenseSourceQueue
           yield* researchMigration
           yield* expenseWakeups
+          yield* expenseQueueScope
         }
       }),
     )
@@ -310,6 +312,7 @@ describePostgres('immutable inference expense PostgreSQL queue', () => {
         )
         yield* inferenceRequestVersion
         yield* expenseSourceQueue
+        yield* expenseQueueScope
         expect(yield* evidence()).toEqual(before)
         expect(
           yield* sql`SELECT request_id FROM jev_evaluation_requests

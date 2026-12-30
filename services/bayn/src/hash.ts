@@ -986,7 +986,7 @@ export const canonicalUtf8BytesV1Result = (value: unknown): Result.Result<Uint8A
   const immutable = typeof value === 'object' && value !== null && isFrozenEvidence(value)
   if (immutable) {
     const cached = frozenCanonicalBytes.get(value)
-    if (cached !== undefined) return Result.succeed(Uint8Array.from(cached))
+    if (cached !== undefined) return Result.succeed(new Uint8Array(cached))
   }
   try {
     const builder = makeUtf8BufferBuilder()
@@ -995,13 +995,44 @@ export const canonicalUtf8BytesV1Result = (value: unknown): Result.Result<Uint8A
     if (immutable) {
       frozenCanonicalBytes.set(value, buffer)
       verifiedFrozenCanonical.add(value)
-      return Result.succeed(Uint8Array.from(buffer))
+      return Result.succeed(new Uint8Array(buffer))
     }
     return Result.succeed(buffer)
   } catch (cause) {
     if (cause instanceof CanonicalJsonError || cause instanceof CanonicalHashError) return Result.fail(cause.failure)
     throw cause
   }
+}
+
+export const warmFrozenCanonicalHashV1Result = (value: unknown): Result.Result<string, CanonicalHashFailure> => {
+  if (typeof value === 'object' && value !== null && isFrozenEvidence(value)) {
+    const cachedHash = frozenCanonicalHashes.get(value)
+    if (cachedHash !== undefined && frozenCanonicalBytes.has(value)) return Result.succeed(cachedHash)
+    let buffer = frozenCanonicalBytes.get(value)
+    if (buffer === undefined) {
+      try {
+        const builder = makeUtf8BufferBuilder()
+        serializeCanonicalValue(value, makeCanonicalContext(), builder.writer)
+        buffer = builder.finish()
+        frozenCanonicalBytes.set(value, buffer)
+        verifiedFrozenCanonical.add(value)
+      } catch (cause) {
+        if (cause instanceof CanonicalJsonError || cause instanceof CanonicalHashError)
+          return Result.fail(cause.failure)
+        throw cause
+      }
+    }
+    if (cachedHash !== undefined) return Result.succeed(cachedHash)
+    try {
+      const digest = hashStep(() => sha256(buffer))
+      frozenCanonicalHashes.set(value, digest)
+      return Result.succeed(digest)
+    } catch (cause) {
+      if (cause instanceof CanonicalJsonError || cause instanceof CanonicalHashError) return Result.fail(cause.failure)
+      throw cause
+    }
+  }
+  return canonicalHashV1Result(value)
 }
 
 export const attachVerifiedFrozenCanonicalBytes = (value: object, bytes: Uint8Array, digest?: string): boolean => {

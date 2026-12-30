@@ -551,14 +551,58 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
               (SELECT account_id FROM last_cycle)
             ) AS account_id
           ),
-          observed_decision AS (
-            SELECT decision.*
-            FROM autonomous_cycle_shadow_decisions AS decision
-            JOIN observed_cycle AS cycle ON cycle.cycle_id = decision.cycle_id
+          observed_decision_meta AS (
+            SELECT meta.cycle_id, meta.observability_decision
+            FROM execution_shadow_decision_metadata AS meta
+            JOIN observed_cycle AS cycle ON cycle.cycle_id = meta.cycle_id
+            WHERE meta.metadata_version >= 2
+              AND to_regclass('pg_temp.autonomous_cycle_shadow_decisions') IS NULL
             LIMIT 1
           ),
+          observed_decision AS (
+            SELECT decision.cycle_id, decision.created_at, decision.document
+            FROM autonomous_cycle_shadow_decisions AS decision
+            JOIN observed_cycle AS cycle ON cycle.cycle_id = decision.cycle_id
+            WHERE NOT EXISTS (SELECT 1 FROM observed_decision_meta)
+            LIMIT 1
+          ),
+          last_entry_allocation_meta AS (
+            SELECT
+              CASE
+                WHEN meta.account_id = cycle.account_id AND meta.entry_allocation_facts IS NOT NULL
+                THEN meta.entry_allocation_facts || jsonb_build_object(
+                  'priorRecordedTurnoverMicros', (
+                    SELECT coalesce(sum(transaction.notional_micros), 0)::text
+                    FROM accounting_transactions AS transaction
+                    WHERE transaction.account_id = cycle.account_id
+                      AND transaction.occurred_at <= meta.created_at
+                      AND transaction.occurred_at >= (cycle.execution_session_date::timestamp AT TIME ZONE 'America/New_York')
+                      AND transaction.occurred_at < ((cycle.execution_session_date + 1)::timestamp AT TIME ZONE 'America/New_York')
+                      AND EXISTS (
+                        SELECT 1 FROM accounting_receipts AS receipt
+                        WHERE receipt.intent_id = transaction.intent_id
+                          AND receipt.broker_event_id = transaction.broker_event_id
+                          AND receipt.recorded_at <= meta.created_at
+                      )
+                  )
+                )
+                ELSE NULL::jsonb
+              END AS facts
+            FROM last_cycle AS cycle
+            JOIN execution_shadow_decision_metadata AS meta ON meta.cycle_id = cycle.cycle_id
+            WHERE cycle.account_id = (SELECT account_id FROM selected_account)
+              AND cycle.state = 'NO_TRADE'
+              AND meta.metadata_version >= 2
+              AND to_regclass('pg_temp.autonomous_cycle_shadow_decisions') IS NULL
+          ),
           last_entry_allocation AS (
-            ${lastEntryAllocationQuery(sql)}
+            SELECT facts FROM last_entry_allocation_meta WHERE facts IS NOT NULL
+            UNION ALL
+            SELECT fallback.facts
+            FROM (
+              ${lastEntryAllocationQuery(sql)}
+            ) AS fallback
+            WHERE NOT EXISTS (SELECT 1 FROM last_entry_allocation_meta)
           ),
           cycle_intents AS (
             SELECT intent.*
@@ -638,15 +682,15 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             LIMIT 1
           ),
           account_snapshot_clock_regressed AS (
+            -- Scalar bounds from the same snapshot let PostgreSQL use the account/time index.
             SELECT EXISTS (
               SELECT 1
               FROM broker_events AS previous
-              JOIN latest_account_snapshot_candidate AS latest
-                ON previous.account_id = latest.account_id
-              WHERE previous.event_kind = 'ACCOUNT'
-                AND previous.source_sequence < latest.source_sequence
+              WHERE previous.account_id = (SELECT account_id FROM latest_account_snapshot_candidate)
+                AND previous.event_kind = 'ACCOUNT'
+                AND previous.source_sequence < (SELECT source_sequence FROM latest_account_snapshot_candidate)
                 AND previous.observed_at <= CURRENT_TIMESTAMP
-                AND previous.observed_at > latest.observed_at
+                AND previous.observed_at > (SELECT observed_at FROM latest_account_snapshot_candidate)
             ) AS regressed
           ),
           latest_account_snapshot AS (
@@ -750,20 +794,40 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             LIMIT 1
           ),
           account_intents AS (
-            SELECT intent_id, state
+            SELECT intent_id
             FROM intents
             WHERE account_id = (SELECT account_id FROM selected_account)
           ),
-          account_mutation_events AS (
+          non_terminal_intents AS MATERIALIZED (
+            SELECT intent_id, state
+            FROM intents
+            WHERE account_id = (SELECT account_id FROM selected_account)
+              AND state <> 'TERMINAL'
+          ),
+          account_mutation_summary AS MATERIALIZED (
             SELECT
-              events.*,
-              intents.state
+              count(*)::integer AS event_count,
+              count(*) FILTER (WHERE events.event_type = 'RECOVERY_FOUND')::integer AS recovery_found_count,
+              max(events.occurred_at) AS latest_occurred_at
             FROM mutation_events AS events
             JOIN account_intents AS intents ON intents.intent_id = events.intent_id
           ),
+          selected_accounting_summary AS MATERIALIZED (
+            SELECT
+              count(*)::integer AS transaction_count,
+              count(*) FILTER (
+                WHERE side = CASE WHEN schema_version = ${equityShortAccountingSchemaVersion} THEN 'BUY' ELSE 'SELL' END
+              )::integer AS realized_close_count,
+              coalesce(sum(realized_pnl_micros), 0) AS gross_realized_pnl_micros,
+              coalesce(sum(fee_micros), 0) AS total_fee_micros,
+              coalesce(sum(realized_pnl_micros - fee_micros), 0) AS net_realized_pnl_micros
+            FROM selected_accounting_transactions
+          ),
           classified_mutation_events AS (
             SELECT
-              events.*,
+              events.mutation_id,
+              events.sequence,
+              events.occurred_at,
               (
                 events.event_type IN (
                   'SUBMIT_STARTED',
@@ -779,11 +843,15 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
                   AND events.event_type = 'RECOVERY_FOUND'
                 )
               ) AS is_unresolved
-            FROM account_mutation_events AS events
+            FROM mutation_events AS events
+            JOIN non_terminal_intents AS intents ON intents.intent_id = events.intent_id
           ),
           mutation_event_streaks AS (
             SELECT
-              events.*,
+              events.mutation_id,
+              events.sequence,
+              events.occurred_at,
+              events.is_unresolved,
               count(*) FILTER (WHERE NOT events.is_unresolved) OVER (
                 PARTITION BY events.mutation_id
                 ORDER BY events.sequence
@@ -794,9 +862,6 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
           latest_mutations AS (
             SELECT DISTINCT ON (events.mutation_id)
               events.mutation_id,
-              events.event_type,
-              events.operation,
-              events.state,
               events.is_unresolved,
               events.resolved_epoch
             FROM mutation_event_streaks AS events
@@ -811,8 +876,7 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
               ON events.mutation_id = latest.mutation_id
               AND events.resolved_epoch = latest.resolved_epoch
               AND events.is_unresolved
-            WHERE latest.state <> 'TERMINAL'
-              AND latest.is_unresolved
+            WHERE latest.is_unresolved
             GROUP BY latest.mutation_id
           )
           SELECT
@@ -915,30 +979,27 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             reconciliation.reconciled_at,
             CASE
               WHEN reconciliation.reconciliation_id IS NULL THEN NULL
-              WHEN NOT EXISTS (SELECT 1 FROM account_mutation_events) THEN true
-              ELSE reconciliation.reconciled_at > (SELECT max(occurred_at) FROM account_mutation_events)
+              WHEN (SELECT event_count FROM account_mutation_summary) = 0 THEN true
+              ELSE reconciliation.reconciled_at > (SELECT latest_occurred_at FROM account_mutation_summary)
             END AS reconciliation_covers_latest_mutation,
-            (SELECT count(*)::integer FROM account_mutation_events) AS mutation_event_count,
+            (SELECT event_count FROM account_mutation_summary) AS mutation_event_count,
+            (SELECT recovery_found_count FROM account_mutation_summary) AS mutation_recovery_found_count,
             (
               SELECT count(*)::integer
-              FROM account_mutation_events
-              WHERE event_type = 'RECOVERY_FOUND'
-            ) AS mutation_recovery_found_count,
-            (
-              SELECT count(*)::integer
-              FROM account_intents
+              FROM non_terminal_intents
               WHERE state = 'APPROVED'
             ) AS approved_intent_count,
             (
               SELECT count(*)::integer
-              FROM account_intents
+              FROM non_terminal_intents
               WHERE state = 'ACKNOWLEDGED'
             ) AS acknowledged_intent_count,
             (SELECT count(*)::integer FROM unresolved_mutations) AS unresolved_mutation_count,
             (SELECT min(occurred_at) FROM unresolved_mutations) AS oldest_unresolved_mutation_at,
-            (SELECT max(occurred_at) FROM account_mutation_events) AS latest_mutation_at,
+            (SELECT latest_occurred_at FROM account_mutation_summary) AS latest_mutation_at,
             jsonb_build_object(
               'decision', CASE
+                WHEN decision_meta.cycle_id IS NOT NULL THEN decision_meta.observability_decision
                 WHEN decision.cycle_id IS NULL THEN NULL
                 ELSE jsonb_build_object(
                   'createdAt', to_char(decision.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
@@ -1102,13 +1163,9 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
               'buyingPowerMicros', (SELECT buying_power_micros::text FROM latest_account_snapshot)
             ) AS execution_funnel,
             (SELECT count(*)::integer FROM selected_fills) AS accounting_fill_count,
-            (SELECT count(*)::integer FROM selected_accounting_transactions) AS accounting_transaction_count,
+            (SELECT transaction_count FROM selected_accounting_summary) AS accounting_transaction_count,
             (SELECT count(*)::integer FROM selected_accounting_receipts) AS accounting_receipt_count,
-            (
-              SELECT count(*)::integer
-              FROM selected_accounting_transactions
-              WHERE side = CASE WHEN schema_version = ${equityShortAccountingSchemaVersion} THEN 'BUY' ELSE 'SELL' END
-            ) AS accounting_realized_close_count,
+            (SELECT realized_close_count FROM selected_accounting_summary) AS accounting_realized_close_count,
             (
               SELECT count(*)::integer
               FROM selected_fills AS fill
@@ -1123,12 +1180,12 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
                 ON receipt.broker_event_id = transaction.broker_event_id
               WHERE receipt.receipt_id IS NULL
             ) AS unreceipted_transaction_count,
-            coalesce((SELECT sum(realized_pnl_micros) FROM selected_accounting_transactions), 0)::text
+            (SELECT gross_realized_pnl_micros FROM selected_accounting_summary)::text
               AS accounting_gross_realized_pnl_micros,
-            (coalesce((SELECT sum(fee_micros) FROM selected_accounting_transactions), 0)
+            ((SELECT total_fee_micros FROM selected_accounting_summary)
               - (SELECT net_amount_micros FROM selected_broker_fee_cash) + (SELECT coin_cost_micros FROM selected_broker_fee_cash))::text
               AS accounting_execution_fees_micros,
-            (coalesce((SELECT sum(realized_pnl_micros - fee_micros) FROM selected_accounting_transactions), 0)
+            ((SELECT net_realized_pnl_micros FROM selected_accounting_summary)
               + (SELECT net_amount_micros FROM selected_broker_fee_cash) - (SELECT coin_cost_micros FROM selected_broker_fee_cash))::text
               AS accounting_net_realized_pnl_after_execution_fees_micros,
             (SELECT created_at FROM latest_performance_receipt) AS performance_receipt_created_at,
@@ -1166,6 +1223,7 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
           LEFT JOIN last_cycle AS last ON true
           LEFT JOIN authority_state AS authority ON authority.singleton
           LEFT JOIN latest_reconciliation AS reconciliation ON true
+          LEFT JOIN observed_decision_meta AS decision_meta ON true
           LEFT JOIN observed_decision AS decision ON true
         `.pipe(
             Effect.mapError((cause) =>

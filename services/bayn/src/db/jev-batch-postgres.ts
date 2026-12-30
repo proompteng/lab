@@ -1065,7 +1065,8 @@ export const settleExpiredTerminalJevBatches = (
           WITH metadata_candidates AS MATERIALIZED (
             SELECT plan.batch_id, cycle.terminal_at AS terminal_at_sort,
               to_char(cycle.terminal_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS terminal_at
-            FROM jev_batch_plans AS plan
+            FROM jev_batch_plans_unresolved AS unresolved_plan
+            JOIN jev_batch_plans AS plan ON plan.batch_id = unresolved_plan.batch_id
             JOIN autonomous_cycles AS cycle ON cycle.cycle_id = plan.cycle_id
             WHERE cycle.account_id = ${accountId}
               AND cycle.strategy_name = 'jev'

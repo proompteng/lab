@@ -69,14 +69,16 @@ export const makeInferenceExpenseStore = (
   // delete a newer revision that became visible while acquiring the cleanup lock.
   const retireCoveredSources = (requestIds?: readonly string[]) =>
     sql`
-    WITH covered AS MATERIALIZED (
+    WITH scoped AS MATERIALIZED (
       SELECT pending.request_id, pending.revision
       FROM inference_expense_source_pending AS pending
-      JOIN jev_evaluation_requests AS request ON request.request_id = pending.request_id
-      JOIN autonomous_cycles AS cycle ON cycle.cycle_id = request.cycle_id
-      WHERE cycle.account_id = ${accountId} AND cycle.execution_session_date >= ${coverageFrom}::date
+      WHERE pending.account_id = ${accountId}
+        AND pending.execution_session_date >= ${coverageFrom}::date
         AND ${requestIds === undefined ? sql`TRUE` : sql`pending.request_id = ANY(${requestIds}::text[])`}
-        AND NOT inference_expense_source_needs_quotes(pending.request_id)
+    ), covered AS MATERIALIZED (
+      SELECT scoped.request_id, scoped.revision
+      FROM scoped
+      WHERE NOT inference_expense_source_needs_quotes(scoped.request_id)
     ), unlocked AS MATERIALIZED (
       SELECT covered.request_id, covered.revision
       FROM covered JOIN inference_expense_source_pending AS current_source USING (request_id, revision)
@@ -89,11 +91,10 @@ export const makeInferenceExpenseStore = (
     retireCoveredSources(),
     sql<Record<string, unknown>>`
     WITH changed_sources AS MATERIALIZED (
-      SELECT request.request_id
+      SELECT pending.request_id
       FROM inference_expense_source_pending AS pending
-      JOIN jev_evaluation_requests AS request ON request.request_id = pending.request_id
-      JOIN autonomous_cycles AS cycle ON cycle.cycle_id = request.cycle_id
-      WHERE cycle.account_id = ${accountId} AND cycle.execution_session_date >= ${coverageFrom}::date
+      WHERE pending.account_id = ${accountId}
+        AND pending.execution_session_date >= ${coverageFrom}::date
     ), pending_requests AS MATERIALIZED (
       SELECT request_id FROM changed_sources WHERE inference_expense_source_needs_quotes(request_id)
       ORDER BY request_id COLLATE "C" LIMIT ${inferenceExpenseBatchSize}
@@ -221,22 +222,25 @@ export const makeInferenceExpenseStore = (
       yield* sql`WITH unresolved AS MATERIALIZED (
         SELECT GREATEST((plan.payload->>'expiresAt')::timestamptz,
           CASE WHEN work.batch_id IS NOT NULL THEN recovery.next_attempt_at END) AS wake_at
-        FROM jev_batch_plans AS plan
+        FROM jev_batch_plans_unresolved AS unresolved_plan
+        JOIN jev_batch_plans AS plan ON plan.batch_id = unresolved_plan.batch_id
         JOIN autonomous_cycles AS cycle ON cycle.cycle_id = plan.cycle_id
-        LEFT JOIN jev_inference_work AS work USING (batch_id)
+        LEFT JOIN jev_inference_work AS work ON work.batch_id = plan.batch_id
         LEFT JOIN jev_inference_recovery_cursor AS recovery ON recovery.account_id = cycle.account_id
         WHERE cycle.account_id = ${accountId}
           AND NOT EXISTS (SELECT 1 FROM jev_batch_results AS result WHERE result.batch_id = plan.batch_id)
           AND (work.batch_id IS NOT NULL OR (
             cycle.strategy_name = 'jev' AND cycle.state IN ('COMPLETED', 'NO_TRADE', 'BLOCKED')
             AND cycle.terminal_at IS NOT NULL))
+      ), scoped_pending_sources AS MATERIALIZED (
+        SELECT pending.request_id
+        FROM inference_expense_source_pending AS pending
+        WHERE pending.account_id = ${accountId}
+          AND pending.execution_session_date >= ${coverageFrom}::date
       )
       SELECT EXISTS (
-        SELECT 1 FROM inference_expense_source_pending AS pending
-        JOIN jev_evaluation_requests AS request ON request.request_id = pending.request_id
-        JOIN autonomous_cycles AS cycle ON cycle.cycle_id = request.cycle_id
-        WHERE cycle.account_id = ${accountId} AND cycle.execution_session_date >= ${coverageFrom}::date
-          AND inference_expense_source_needs_quotes(pending.request_id)
+        SELECT 1 FROM scoped_pending_sources AS pending
+        WHERE inference_expense_source_needs_quotes(pending.request_id)
       ) OR EXISTS (
         SELECT 1 FROM inference_expense_quotes AS quote
         JOIN jev_evaluation_requests AS request ON request.request_id = quote.request_id
