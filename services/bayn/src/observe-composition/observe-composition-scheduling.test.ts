@@ -1455,6 +1455,7 @@ test('source-wait reuse rejects an observation whose freshness expires during cu
             : {
                 ...result,
                 persisted: {
+                  ...result.persisted,
                   reconciliation: refreshed.report.reconciliation,
                   metrics: refreshed.report.metrics,
                   accountingHash: refreshed.brokerState.accountingHash,

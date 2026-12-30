@@ -8,6 +8,8 @@ import { evaluateIntradayDrawdownThrottle } from '../../jev/portfolio-risk-alloc
 import { isJevProtocolV52OrNewer, isJevProtocolV60 } from '../../jev/protocol-features'
 import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
 import { cappedMicros, xenonPaperEntryLimits } from '../../jev/xenon-capital'
+import { quantityScale } from '../../quantity'
+import { divideUp } from '../../risk/account-protection'
 import type { ExecutionCapitalLimits, MutationExecutionAuthority } from '../authority'
 import {
   OrderSide as IntentOrderSide,
@@ -91,15 +93,15 @@ export const validateExecutionCapitalLimits = <E>(
   const protocol = { schemaVersion: authority.strategy.parameterSchemaVersion }
   const isJevV60 = authority.strategy.name === 'jev' && isJevProtocolV60(protocol)
   const isV8RiskPolicy = context.riskPolicySchemaVersion === 'bayn.execution-risk-policy.v8'
-  const v60PaperEntry =
+  const isV8PaperEntry =
     !context.closeOnly &&
     isJevV60 &&
     isV8RiskPolicy &&
     authority.brokerIdentity.environment === BrokerEnvironment.Sandbox
-  const tripleRiskActive = v60PaperEntry && context.committedXenonTripleRisk === true
+  const tripleRiskActive = isV8PaperEntry && context.committedXenonTripleRisk === true
   // A verified entry balance can recover before the next valuation. Record
   // a halt before pricing or any other order check can mask the breach.
-  if (v60PaperEntry) {
+  if (isV8PaperEntry) {
     const recorded = context.sessionDrawdown
     if (recorded === undefined) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
     const policy = portfolioRiskPolicyForProtocol(protocol, tripleRiskActive)
@@ -131,7 +133,12 @@ export const validateExecutionCapitalLimits = <E>(
 
   const pricing = price(snapshot)
   if (Result.isFailure(pricing)) return Result.fail(pricing.failure)
-  const { proposedExposureNotional, proposedOrderNotional, openOrderNotionals, buyingPowerMicros } = pricing.success
+  const {
+    proposedExposureNotional: intentExposureNotional,
+    proposedOrderNotional: brokerOrderNotional,
+    openOrderNotionals,
+    buyingPowerMicros,
+  } = pricing.success
   if (!context.closeOnly) {
     const pendingSellCoverage = validatePendingSellCoverage(snapshot)
     if (Result.isFailure(pendingSellCoverage)) return Result.fail(pendingSellCoverage.failure)
@@ -178,6 +185,13 @@ export const validateExecutionCapitalLimits = <E>(
   if (Result.isFailure(quantityEnvelope)) return Result.fail(quantityEnvelope.failure)
   const envelope = quantityEnvelope.success
   const { currentQuantityAtoms, signedIntentQuantityAtoms } = envelope
+  // A short can fill at the higher bid. Its lower sell limit still bounds proceeds
+  // for stop loss, but cannot buy room under the grant or collateral ceilings.
+  const bid =
+    isV8PaperEntry && intent.protection?._tag === 'EquityShortBracket' ? context.committedShortBidMicros : undefined
+  const bidNotional = bid === undefined ? 0n : divideUp(bid * BigInt(intent.quantityAtoms), quantityScale)
+  const proposedExposureNotional = bidNotional > intentExposureNotional ? bidNotional : intentExposureNotional
+  const proposedOrderNotional = bidNotional > brokerOrderNotional ? bidNotional : brokerOrderNotional
   const symbolValue = currentBySymbol.get(intent.symbol) ?? 0n
   const pendingForIntent = pendingBySymbol.get(intent.symbol) ?? emptyPendingSymbolExposure
   const proposedSignedNotional = signedIntentNotional(intent, proposedExposureNotional)
@@ -275,8 +289,18 @@ export const validateExecutionCapitalLimits = <E>(
   const existingOpeningFunding = enforceV60Fence
     ? existingOpeningOrderFundingMicros(snapshot.positions, pendingOrders)
     : 0n
+  const v60PaperEntry =
+    isJevV60 && authority.brokerIdentity.environment === BrokerEnvironment.Sandbox && paperLimits !== undefined
+  if (v60PaperEntry && !isBracketProtection(intent.protection))
+    return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
+  // V60 prices both opening sides with their actual bracket and fees in validateBracketRisk.
   const requiredBuyFunding = existingOpeningFunding + proposedOrderNotional
-  if (!exposureReducingClose && intent.side === IntentOrderSide.Buy && requiredBuyFunding > BigInt(buyingPowerMicros)) {
+  if (
+    !exposureReducingClose &&
+    !v60PaperEntry &&
+    intent.side === IntentOrderSide.Buy &&
+    requiredBuyFunding > BigInt(buyingPowerMicros)
+  ) {
     return Result.fail({
       _tag: 'BuyingPowerExceeded',
       availableMicros: buyingPowerMicros,
@@ -292,7 +316,7 @@ export const validateExecutionCapitalLimits = <E>(
     instrumentMarket(intent.symbol) === MarketKind.Equity
   const collateral = (proposedOrderNotional * 3n + 1n) / 2n
   const requiredShortFunding = existingOpeningFunding + collateral
-  if (openingShort && requiredShortFunding > BigInt(buyingPowerMicros))
+  if (openingShort && !v60PaperEntry && requiredShortFunding > BigInt(buyingPowerMicros))
     return Result.fail({
       _tag: 'BuyingPowerExceeded',
       availableMicros: buyingPowerMicros,
@@ -381,7 +405,7 @@ export const validateExecutionCapitalLimits = <E>(
       const dailyAnchorEquityMicros = dayStartEquityMicros > lastEquityMicros ? dayStartEquityMicros : lastEquityMicros
       const { maxAggregateOpenRiskBps } = portfolioRiskPolicyForProtocol(protocol, tripleRiskActive)
       return validateBracketRisk(
-        snapshot,
+        { ...snapshot, account: { ...snapshot.account, buyingPowerMicros } },
         intent,
         intent.protection,
         jevBracketRiskBudgets({
@@ -392,6 +416,13 @@ export const validateExecutionCapitalLimits = <E>(
           maxDrawdownMicros: effectiveMaxDrawdownMicros,
           peakEquityMicros: BigInt(context.peakEquityMicros),
         }),
+        v60PaperEntry
+          ? {
+              maxOrderRiskMicros: paperLimits.maxOrderRiskMicros,
+              openingFundingMicros: existingOpeningFunding,
+              referencePriceMicros: bid,
+            }
+          : undefined,
       )
     }
   }

@@ -37,6 +37,15 @@ const RequestMaterialSchema = Schema.Struct({
   requestHash: Sha256Schema,
   request: EntryInferenceInputSchema,
 })
+const RequestMaterialEnvelopeSchema = Schema.Struct({
+  ...RequestBindingSchema.fields,
+  requestHash: Sha256Schema,
+  request: Schema.Unknown,
+})
+const JevEvaluationRequestEnvelopeSchema = Schema.Struct({
+  ...RequestMaterialEnvelopeSchema.fields,
+  requestId: Sha256Schema,
+})
 export const JevEvaluationRequestSchema = Schema.Struct({ ...RequestMaterialSchema.fields, requestId: Sha256Schema })
 export type JevEvaluationRequest = typeof JevEvaluationRequestSchema.Type
 
@@ -113,7 +122,16 @@ export const isVerifiedJevEvaluationReceipt = (requestId: string, value: unknown
 export const isPreparedJevEvaluationRequest = (value: unknown): value is PreparedJevEvaluationRequest =>
   preparedJevEvaluationRequestFlag.has(value)
 
-const sealJevEvaluationRequest = (material: typeof RequestMaterialSchema.Type, prepared: PreparedEntryInferenceInput) =>
+export const isPreparedJevEvaluationRequestObject = (value: unknown): value is JevEvaluationRequest => {
+  if (!isFrozenEvidence(value)) return false
+  const existing = preparedEvaluationRequestByRequestSlot.get(value)
+  return existing !== undefined && existing.request === value
+}
+
+const sealJevEvaluationRequest = (
+  material: typeof RequestMaterialEnvelopeSchema.Type,
+  prepared: PreparedEntryInferenceInput,
+) =>
   Result.gen(function* () {
     const source = yield* preparedEntryInferenceSource(prepared)
     const expiresAtMs = parseUtcMillis(material.expiresAt)
@@ -128,10 +146,10 @@ const sealJevEvaluationRequest = (material: typeof RequestMaterialSchema.Type, p
       expiresAtMs - observedAtMs !== source.input.protocol.inferenceValidityMs
     )
       return yield* invalid('Entry evaluation request has a mismatched source, hash or original validity interval')
+    const requestMaterial = { ...material, request: source.input }
     const request: JevEvaluationRequest = {
-      ...material,
-      request: source.input,
-      requestId: yield* canonicalHashV1Result(material),
+      ...requestMaterial,
+      requestId: yield* canonicalHashV1Result(requestMaterial),
     }
     const evaluation: PreparedJevEvaluationRequest = {
       [PreparedJevEvaluationRequestTypeId]: true,
@@ -165,7 +183,7 @@ export const prepareJevEvaluationRequest = (
 
 export const makeJevEvaluationRequest = (input: unknown) =>
   Result.gen(function* () {
-    const material = yield* Schema.decodeUnknownResult(RequestMaterialSchema, strictParseOptions)(input)
+    const material = yield* Schema.decodeUnknownResult(RequestMaterialEnvelopeSchema, strictParseOptions)(input)
     const prepared = yield* prepareEntryInferenceInput(material.request)
     return (yield* sealJevEvaluationRequest(material, prepared)).request
   }).pipe(Result.mapError(invalidRequest))
@@ -177,7 +195,7 @@ export const decodePreparedJevEvaluationRequest = (input: unknown) => {
   }
   return Result.gen(function* () {
     const { requestId, ...material } = yield* Schema.decodeUnknownResult(
-      JevEvaluationRequestSchema,
+      JevEvaluationRequestEnvelopeSchema,
       strictParseOptions,
     )(input)
     const prepared = yield* prepareEntryInferenceInput(material.request)
@@ -192,6 +210,23 @@ export const decodePreparedJevEvaluationRequest = (input: unknown) => {
 export const decodeJevEvaluationRequest = (input: unknown) =>
   Result.map(decodePreparedJevEvaluationRequest(input), ({ request }) => request)
 
+const ReceiptEnvelopeMaterialSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.jev-evaluation-receipt.v3'),
+  requestId: Sha256Schema,
+  startedAt: UtcInstantSchema,
+  completedAt: UtcInstantSchema,
+  outcome: Schema.Union([
+    Schema.Struct({
+      status: Schema.Literal(JevOutcome.Completed),
+      completion: Schema.Unknown,
+    }),
+    Schema.Struct({ status: Schema.Literal(JevOutcome.Failed), failure: Schema.Enum(JevFailure) }),
+  ]),
+})
+const ReceiptEnvelopeSchema = Schema.Struct({
+  ...ReceiptEnvelopeMaterialSchema.fields,
+  receiptHash: Sha256Schema,
+})
 const PreparedCompletedReceiptMaterialSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.jev-evaluation-receipt.v3'),
   requestId: Sha256Schema,
@@ -217,7 +252,7 @@ const completionBinding = (request: JevEvaluationRequest) => ({
 
 const sealJevEvaluationReceipt = (
   request: JevEvaluationRequest,
-  material: typeof ReceiptMaterialSchema.Type,
+  material: typeof ReceiptEnvelopeMaterialSchema.Type,
   prepared?: PreparedEntryInferenceSource,
 ) =>
   Result.gen(function* () {
@@ -227,6 +262,7 @@ const sealJevEvaluationReceipt = (
       material.completedAt < material.startedAt
     )
       return yield* invalid('Entry receipt has a mismatched request or regressed clock')
+    let sealedMaterial: typeof ReceiptMaterialSchema.Type
     if (material.outcome.status === JevOutcome.Completed) {
       const authenticated = isAuthenticatedEntryInferenceCompletion(
         completionBinding(request),
@@ -250,13 +286,20 @@ const sealJevEvaluationReceipt = (
           completion.handoff.disposition.visual.startedAt < material.startedAt)
       )
         return yield* invalid('Entry receipt precedes its provider evidence or dispatch claim')
-    } else if (
-      material.outcome.failure === JevFailure.NotDispatched &&
-      (material.startedAt >= request.expiresAt || material.completedAt < request.expiresAt)
-    ) {
-      return yield* invalid('Undispatched entry evidence must prove expiry after a valid original claim')
+      sealedMaterial = { ...material, outcome: { status: JevOutcome.Completed, completion } }
+    } else {
+      if (
+        material.outcome.failure === JevFailure.NotDispatched &&
+        (material.startedAt >= request.expiresAt || material.completedAt < request.expiresAt)
+      ) {
+        return yield* invalid('Undispatched entry evidence must prove expiry after a valid original claim')
+      }
+      sealedMaterial = { ...material, outcome: material.outcome }
     }
-    const receipt: JevEvaluationReceipt = { ...material, receiptHash: yield* canonicalHashV1Result(material) }
+    const receipt: JevEvaluationReceipt = {
+      ...sealedMaterial,
+      receiptHash: yield* canonicalHashV1Result(sealedMaterial),
+    }
     verifiedEvaluationReceiptSlot.attach(receipt, { requestId: request.requestId, receipt })
     return freezeEvidence(receipt)
   })
@@ -295,7 +338,7 @@ const decodeReceipt = (request: JevEvaluationRequest, input: unknown, prepared?:
   if (isVerifiedJevEvaluationReceipt(request.requestId, input)) return Result.succeed(input)
   return Result.gen(function* () {
     const { receiptHash, ...material } = yield* Schema.decodeUnknownResult(
-      JevEvaluationReceiptSchema,
+      ReceiptEnvelopeSchema,
       strictParseOptions,
     )(input)
     const receipt = yield* sealJevEvaluationReceipt(request, material, prepared)

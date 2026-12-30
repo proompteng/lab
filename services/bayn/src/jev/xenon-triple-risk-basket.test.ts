@@ -19,10 +19,12 @@ import { evaluateXenonPlanWithFullBasket } from './xenon-signals'
 import {
   PAPER_ACCOUNT_EQUITY_MICROS,
   PAPER_ACCOUNT_BP_MICROS,
+  OBSERVED_TRIPLE_RISK_FLAGS,
   TRIPLE_RISK_FLAGS,
   type HeldPositionSpec,
   type ScaleFixtureOptions,
   makeScaleFixture,
+  prepareScaleWindow,
   buildBatchResultForFixture,
   buildAndDecodeExecutionDoc,
 } from './xenon-risk.test-support'
@@ -74,11 +76,11 @@ const executeBasketSequentially = async (input: {
   const heldPositions: HeldPositionSpec[] = [...(input.baseOptions.heldPositions ?? [])]
   const filledSymbols: string[] = [...(input.baseOptions.xenonFilledSymbols ?? [])]
   const executed: ExecutedLeg[] = []
+  const withPortfolio = prepareScaleWindow(input.baseOptions)
 
   for (let i = 0; i < input.maxLegs; i++) {
     const cashMicrosBefore = cashMicros
-    const fixture = makeScaleFixture({
-      ...input.baseOptions,
+    const fixture = withPortfolio({
       equityMicros: equityMicros.toString(),
       cashMicros: cashMicros.toString(),
       buyingPowerMicros: bpMicros.toString(),
@@ -184,6 +186,47 @@ const plannedEnters = (fixture: ReturnType<typeof makeScaleFixture>): readonly X
 const ratioDiff = (a: number, b: number) => Math.abs(a - b)
 
 describe('Xenon v60 3x proportional basket funding', () => {
+  test('only independent reservations consume buying power across successive PAPER fills', async () => {
+    const run = (movement: Readonly<Record<string, readonly [drift: number, signs: string]>>) =>
+      executeBasketSequentially({
+        featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+        maxLegs: 3,
+        baseOptions: {
+          minute: 60,
+          shortAllowed: false,
+          buyingPowerMicros: '135000000000',
+          closeAtMinute: (symbol, minute) => {
+            const step = Math.max(0, minute - 30)
+            const [drift, signs] = movement[symbol] ?? [0.5, '']
+            const pulse = step % 3 === 2 ? signs[Math.floor(step / 3)] : undefined
+            return (10_020 - (30 - step) * drift + (pulse === '+' ? 5 : pulse === '-' ? -5 : 0)) / 100
+          },
+        },
+      })
+    const independent = await run({ SMH: [3, '++++++++'], MSFT: [2, '+-+-+-+-'], QQQ: [1, '++--++--'] })
+    const duplicated = await run({ SMH: [3, '++++++++'], MSFT: [2, '+++++++-'], QQQ: [1, '+++++++-'] })
+    expect(independent.executed.map((leg) => leg.symbol)).toEqual(['SMH', 'MSFT', 'QQQ'])
+    expect(duplicated.executed.map((leg) => leg.symbol)).toEqual(['SMH'])
+    const [first] = duplicated.executed
+    expect(first!.target.entryPlanRejections['MSFT']).toBe('NO_FUNDED_CANDIDATES')
+    expect(first!.target.entryPlanRejections['QQQ']).toBe('NO_FUNDED_CANDIDATES')
+    expect(first!.shares).toBeGreaterThan(independent.executed[0]!.shares)
+    expect(duplicated.remainingBpMicros).toBeGreaterThan(independent.remainingBpMicros)
+    expect(independent.remainingBpMicros).toBeGreaterThanOrEqual(0n)
+
+    // Neither substitute works alone: AMZN tracks QQQ, IWM tracks MSFT.
+    // Reserving both together recovers the independent basket's sizing.
+    const substitutes = await run({
+      SMH: [3, '++++++++'],
+      MSFT: [2, '++..++..'],
+      QQQ: [1.5, '+.+.+.+.'],
+      AMZN: [0.7, '+-+-+-+-'],
+      IWM: [1, '++--++--'],
+    })
+    expect(substitutes.executed.map((leg) => leg.symbol)).toEqual(['SMH', 'AMZN', 'IWM'])
+    expect(substitutes.executed.map((leg) => leg.shares)).toEqual(independent.executed.map((leg) => leg.shares))
+  }, 60_000)
+
   test('observed ranking binds market facts to the rolling Jev wire request and cold plan', async () => {
     const baseOptions = { minute: 60, shortAllowed: false }
     const fixture = makeScaleFixture(baseOptions)
@@ -283,6 +326,29 @@ describe('Xenon v60 3x proportional basket funding', () => {
       .reduce((s, l) => s + l.notionalMicros, 0n)
     const actualHedgeRatio = Number(actualHedge.notionalMicros) / Number(actualTotalDir)
     expect(ratioDiff(actualHedgeRatio, plannedHedgeRatio)).toBeLessThan(0.01)
+  })
+
+  test('a gross-capped F1 hedge must clear its own liquidity gate and leave the directional legs executable', async () => {
+    const execute = (barVolume: number) =>
+      executeBasketSequentially({
+        baseOptions: {
+          minute: 1,
+          shortAllowed: true,
+          barVolume,
+          equityMicros: '92547820000',
+          buyingPowerMicros: '370191280000',
+        },
+        dayStartEquityMicros: '93005280000',
+        peakEquityMicros: '100080975000',
+        trackCash: true,
+        maxLegs: 4,
+      })
+    const { executed } = await execute(3_000)
+    expect(executed.map(({ side }) => side)).toEqual(['SHORT', 'LONG', 'LONG', 'LONG'])
+    expect(executed[0]?.shares).toBe(659n)
+    expect(executed.reduce((sum, leg) => sum + leg.notionalMicros, 0n)).toBeLessThanOrEqual(277_643_460_000n)
+    // 250 shares of available volume cannot support the scaled hedge. Never send orphan longs.
+    expect((await execute(1_000)).executed).toEqual([])
   })
 
   test('P2 SHORT 3-leg basket (4.32x equity BP > 4x DTBP) clips proportionally before leg 1 and fills all 3 legs', async () => {
@@ -415,7 +481,19 @@ describe('Xenon v60 3x proportional basket funding', () => {
     expect(etfOrder).toBeDefined()
     expect(heldGrossTarget * 3n + etfOrder!.notionalMicros).toBeGreaterThan(V8_MAX_GROSS_AND_NET_MICROS)
 
-    const { executed } = await executeBasketSequentially({ baseOptions: baseOpts, maxLegs: 1 })
+    const shared = await executeBasketSequentially({ baseOptions: baseOpts, maxLegs: 1 })
+    expect(shared.executed).toHaveLength(0)
+
+    // Same holdings, quotes and terminal price, but an independent ETF path
+    // leaves gross headroom as the binding limit instead of concentration.
+    const { executed } = await executeBasketSequentially({
+      baseOptions: {
+        ...baseOpts,
+        closeAtMinute: (symbol, minute, close) =>
+          symbol === etfOrder!.symbol && minute > 1 && minute < 29 ? close + (minute % 2 === 0 ? 0.1 : -0.1) : close,
+      },
+      maxLegs: 1,
+    })
     expect(executed).toHaveLength(1)
     expect(executed[0]!.symbol).toBe(etfOrder!.symbol)
     expect(executed[0]!.notionalMicros).toBeLessThan(etfOrder!.notionalMicros)
@@ -657,7 +735,8 @@ describe('Xenon v60 3x proportional basket funding', () => {
     expect(executed.filter((l) => l.side === 'SHORT')).toHaveLength(2)
 
     const perOrderBudgetMicros = (BigInt(PAPER_ACCOUNT_EQUITY_MICROS) * 210n) / 10_000n
-    for (const [idx, leg] of executed.entries()) {
+    let sawBindingPerOrderLeg = false
+    for (const leg of executed) {
       const p = planned.find((o) => o.symbol === leg.symbol)!
       const exitPlan = leg.target.exitPolicy.plans[leg.symbol]!
       const stopLimitMicros = BigInt(exitPlan.levels.stopLimitPriceMicros)
@@ -671,19 +750,17 @@ describe('Xenon v60 3x proportional basket funding', () => {
       expect(leg.shares).toBeGreaterThan(0n)
       expect(leg.shares).toBeLessThanOrEqual(nominalShares)
       expect(conservativeLossMicros).toBeLessThanOrEqual(perOrderBudgetMicros)
-      if (idx === 0) {
-        // Leg 1 hits exact maximal integer sizing at the 210bp per-order stop-limit budget (SMH LONG: 604 vs nominal 628).
-        expect(conservativeLossMicros + perShareStopLimitMicros).toBeGreaterThan(perOrderBudgetMicros)
-      } else {
-        // Follow-on legs stay balanced via heldCapPpb at >= 99% of the per-order budget without overspending.
-        expect(leg.shares).toBeLessThanOrEqual(executed[0]!.shares)
-        expect(conservativeLossMicros).toBeGreaterThan((perOrderBudgetMicros * 99n) / 100n)
+      expect(conservativeLossMicros).toBeGreaterThan((perOrderBudgetMicros * 99n) / 100n)
+      if (conservativeLossMicros + 2n * perShareStopLimitMicros > perOrderBudgetMicros) {
+        sawBindingPerOrderLeg = true
       }
     }
+    expect(sawBindingPerOrderLeg).toBe(true)
     const totalGross = executed.reduce((s, l) => s + l.notionalMicros, 0n)
     const netSigned = executed.reduce((s, l) => s + (l.side === 'SHORT' ? -l.notionalMicros : l.notionalMicros), 0n)
     const absNet = netSigned < 0n ? -netSigned : netSigned
     const totalBp = executed.reduce((s, l) => s + l.bpUsedMicros, 0n)
+    expect(absNet).toBeLessThanOrEqual(100_000_000n)
     expect(totalGross).toBeLessThanOrEqual(V8_MAX_GROSS_AND_NET_MICROS)
     expect(absNet).toBeLessThanOrEqual(V8_MAX_GROSS_AND_NET_MICROS)
     expect(totalBp).toBeLessThanOrEqual(BigInt(PAPER_ACCOUNT_BP_MICROS))

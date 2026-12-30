@@ -23,8 +23,8 @@ const PersistedChunk = Schema.Struct({
 const error = (cause: unknown) =>
   new NativeArrivalCaptureError({ message: 'Native arrival PostgreSQL evidence write failed', cause })
 const CannotConnectNow = Schema.Struct({ code: Schema.Literal('57P03') })
-const transientAppendSqlError = (cause: unknown): SqlError | undefined => {
-  if (cause instanceof NativeArrivalCaptureError) return transientAppendSqlError(cause.cause)
+const transientNativeArrivalSqlError = (cause: unknown): SqlError | undefined => {
+  if (cause instanceof NativeArrivalCaptureError) return transientNativeArrivalSqlError(cause.cause)
   if (!isSqlError(cause)) return undefined
   return cause.reason._tag === 'ConnectionError' ||
     cause.reason._tag === 'StatementTimeoutError' ||
@@ -32,10 +32,34 @@ const transientAppendSqlError = (cause: unknown): SqlError | undefined => {
     ? cause
     : undefined
 }
-const retryableAppendFailure = (cause: unknown): boolean => transientAppendSqlError(cause) !== undefined
+const retryableNativeArrivalFailure = (cause: unknown): boolean => transientNativeArrivalSqlError(cause) !== undefined
 const appendRecoverySchedule = Schedule.exponential('1 second').pipe(
   Schedule.modifyDelay(({ duration }) => Effect.succeed(Duration.min(duration, Duration.seconds(30)))),
 )
+// End seals run inside the journal's 5-second finalizer deadline, so transient retries start faster than append.
+const endRecoverySchedule = Schedule.exponential('100 millis').pipe(
+  Schedule.modifyDelay(({ duration }) => Effect.succeed(Duration.min(duration, Duration.seconds(5)))),
+)
+const recoverTransientSqlWrite =
+  <O, SE>(schedule: Schedule.Schedule<O, unknown, SE, never>) =>
+  <A, E, R>(effect: Effect.Effect<A, E | SqlError, R>) =>
+    effect.pipe(
+      // A lost or timed-out COMMIT acknowledgement may follow a committed write. Only promote when every
+      // reason in the cause is a retryable SQL transport/timeout/startup-refusal error.
+      Effect.catchCause((cause): Effect.Effect<never, E | SqlError> => {
+        const errors = cause.reasons.map((reason) =>
+          reason._tag === 'Fail' ? reason.error : reason._tag === 'Die' ? reason.defect : undefined,
+        )
+        const first = transientNativeArrivalSqlError(errors[0])
+        return first !== undefined && errors.every(retryableNativeArrivalFailure)
+          ? Effect.fail(first)
+          : Effect.failCause(cause)
+      }),
+      Effect.retry({
+        schedule,
+        while: retryableNativeArrivalFailure,
+      }),
+    )
 const matches = Schema.decodeUnknownEffect(
   Schema.Tuple([Schema.Struct({ matches: Schema.Literal(true) })]),
   strictParseOptions,
@@ -137,23 +161,9 @@ export const makeNativeArrivalStore = (sql: PgClient.PgClient): NativeArrivalSto
         }),
       )
     }).pipe(
-      // A lost or timed-out COMMIT acknowledgement may follow a committed write. Reconcile the same immutable
-      // ordinals before retrying, including the synchronous durability barrier when every ordinal already exists.
-      Effect.catchCause((cause) => {
-        const errors = cause.reasons.map((reason) =>
-          reason._tag === 'Fail' ? reason.error : reason._tag === 'Die' ? reason.defect : undefined,
-        )
-        const first = transientAppendSqlError(errors[0])
-        return first !== undefined && errors.every(retryableAppendFailure)
-          ? Effect.fail(first)
-          : Effect.failCause(cause)
-      }),
-      Effect.retry({
-        // Transient append recovery has no total retry deadline. Each attempt retains its SQL/socket deadline,
-        // and the existing compressed byte bound backpressures ingestion while this exact batch waits.
-        schedule: appendRecoverySchedule,
-        while: retryableAppendFailure,
-      }),
+      // Transient append recovery has no total retry deadline. Each attempt retains its SQL/socket deadline,
+      // and the existing compressed byte bound backpressures ingestion while this exact batch waits.
+      recoverTransientSqlWrite(appendRecoverySchedule),
       Effect.mapError(error),
       withObservedStage('bayn.native-arrival.append', { dependency: 'postgresql', slowAfterMs: 1_000 }),
       Effect.annotateLogs({
@@ -175,9 +185,29 @@ export const makeNativeArrivalStore = (sql: PgClient.PgClient): NativeArrivalSto
           yield* matches(
             yield* sql`SELECT payload=${sql.json(end)} AS matches FROM native_arrival_ends WHERE capture_id=${end.captureId}`,
           )
+          if (prior.length > 0) {
+            const endDigest = yield* Effect.fromResult(canonicalHashV1Result(end))
+            // A visible prior COMMIT may still be waiting for its synchronous standby. Transactional WAL
+            // makes this acknowledgement wait for the configured durability even when the seal already exists.
+            yield* matches(
+              yield* sql`SELECT pg_logical_emit_message(true,'bayn.native-arrival-end-ack.v1',
+                ${endDigest}) > '0/0'::pg_lsn AS matches`,
+            )
+          }
         }),
       )
-      .pipe(Effect.mapError(error), Effect.asVoid),
+      .pipe(
+        recoverTransientSqlWrite(endRecoverySchedule),
+        Effect.mapError(error),
+        withObservedStage('bayn.native-arrival.end', { dependency: 'postgresql', slowAfterMs: 1_000 }),
+        Effect.annotateLogs({
+          captureId: end.captureId,
+          endStatus: end.status,
+          observedConsumerSequence: end.observedConsumerSequence,
+          durableConsumerSequence: end.durableConsumerSequence,
+        }),
+        Effect.asVoid,
+      ),
 })
 
 export const readNativeArrivalEpoch = (sql: PgClient.PgClient, captureId: string) =>

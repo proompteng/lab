@@ -6,6 +6,7 @@ import { verifyProtectionGroup, type RatchetedStopLineage } from '../broker/alpa
 import {
   alpacaOrderStatusToContract,
   alpacaOrderTypeToContract,
+  alpacaProtectionActivity,
   isAlpacaHeldOrderStatus,
 } from '../broker/alpaca/wire-adapters'
 import { orderObservation } from '../broker/observations'
@@ -32,13 +33,43 @@ const pending = (order: Order) =>
   order.status === OrderStatus.Pending ||
   order.status === OrderStatus.PartiallyFilled
 
+type ProtectionSnapshot = Pick<ReconciliationPassResult, 'brokerState' | 'protectionGroups'>
+
+export const normalizedProtectionActivity = (status: OrderStatus) =>
+  status === OrderStatus.Pending
+    ? 'HELD'
+    : status === OrderStatus.New || status === OrderStatus.PartiallyFilled
+      ? 'WORKING'
+      : 'INACTIVE'
+
+// Normalization collapses accepted, held and cancel-pending statuses. Preserve the
+// verified distinction in the entry observation without rewriting ledger orders.
+export const reconciledProtectionActivity = (result: ProtectionSnapshot) => {
+  const ambiguous = result.brokerState.orders.filter(
+    (order) => order.status === OrderStatus.Pending || order.status === OrderStatus.PartiallyFilled,
+  )
+  if (ambiguous.length === 0) return {}
+  const verified = new Map(
+    reconciledOpenProtectionOrders(result)?.map(
+      (order) => [order.brokerOrderId, alpacaProtectionActivity(order.status)] as const,
+    ),
+  )
+  if (ambiguous.every((order) => verified.get(order.brokerOrderId) === normalizedProtectionActivity(order.status)))
+    return {}
+  return {
+    protectionActivity: Object.fromEntries(
+      ambiguous.map(({ brokerOrderId }) => [brokerOrderId, verified.get(brokerOrderId) ?? 'INACTIVE'] as const),
+    ),
+  }
+}
+
 /**
  * Reconciliation proves economics; the original nested read and immutable intent prove child identity.
  * Reproduce every admitted order against that same reconciled state before carrying its actual raw
  * exposure into the existing fresh-snapshot and capital checks. Unknown or incomplete groups stay blocked.
  */
 export const reconciledOpenProtectionOrders = (
-  result: ReconciliationPassResult,
+  result: ProtectionSnapshot,
   options?: ReconciledProtectionOrdersOptions,
 ): readonly BrokerOrder[] | null => {
   const { brokerState } = result

@@ -739,3 +739,160 @@ describe('live execution wiring helpers', () => {
     ).toBe(true)
   })
 })
+
+describe('guardEquityClosingQuote executable-side size and shipped quote-only policy guards', () => {
+  test('rejects zero, negative, or non-finite displayed size on the executable closing side only', () => {
+    const blockedCases: Array<{
+      readonly positionSide: 'LONG' | 'SHORT'
+      readonly bidSize: number
+      readonly askSize: number
+    }> = [
+      { positionSide: 'LONG', bidSize: 0, askSize: 100 },
+      { positionSide: 'LONG', bidSize: -1, askSize: 100 },
+      { positionSide: 'LONG', bidSize: Number.NaN, askSize: 100 },
+      { positionSide: 'SHORT', bidSize: 100, askSize: 0 },
+      { positionSide: 'SHORT', bidSize: 100, askSize: -1 },
+      { positionSide: 'SHORT', bidSize: 100, askSize: Number.NaN },
+    ]
+    for (const c of blockedCases) {
+      const outcome = guardEquityClosingQuote({
+        symbol: 'AAPL',
+        positionSide: c.positionSide,
+        observedAt: NOW,
+        quote: {
+          bidPriceMicros: 199_990_000n,
+          askPriceMicros: 200_010_000n,
+          eventAt: FRESH_TS,
+          ingestedAt: FRESH_TS,
+        },
+        bidSize: c.bidSize,
+        askSize: c.askSize,
+      })
+      expect(Result.isFailure(outcome)).toBe(true)
+      if (Result.isFailure(outcome)) {
+        expect(outcome.failure.reason).toBe('ZERO_DISPLAYED_SIZE')
+      }
+    }
+
+    const allowedCases: Array<{
+      readonly positionSide: 'LONG' | 'SHORT'
+      readonly bidSize: number
+      readonly askSize: number
+    }> = [
+      { positionSide: 'LONG', bidSize: 10, askSize: 0 },
+      { positionSide: 'SHORT', bidSize: 0, askSize: 10 },
+    ]
+    for (const c of allowedCases) {
+      const outcome = guardEquityClosingQuote({
+        symbol: 'AAPL',
+        positionSide: c.positionSide,
+        observedAt: NOW,
+        quote: {
+          bidPriceMicros: 199_990_000n,
+          askPriceMicros: 200_010_000n,
+          eventAt: FRESH_TS,
+          ingestedAt: FRESH_TS,
+        },
+        bidSize: c.bidSize,
+        askSize: c.askSize,
+      })
+      expect(Result.isSuccess(outcome)).toBe(true)
+    }
+  })
+
+  test('passes marketable adverse quotes within shipped 20bp quote-only policy and rejects >20bp, stale, and crossed quotes', () => {
+    const longModerate = guardEquityClosingQuote({
+      symbol: 'SMH',
+      positionSide: 'LONG',
+      observedAt: NOW,
+      quote: {
+        bidPriceMicros: 444_800_000n,
+        askPriceMicros: 445_650_000n,
+        eventAt: FRESH_TS,
+        ingestedAt: FRESH_TS,
+      },
+      bidSize: 100,
+      askSize: 100,
+    })
+    expect(Result.isSuccess(longModerate)).toBe(true)
+    if (Result.isSuccess(longModerate)) {
+      expect(longModerate.success.displayedSpreadBps).toBe(19n)
+      expect(longModerate.success.anchorSource).toBe('quote-touch')
+    }
+
+    const shortModerate = guardEquityClosingQuote({
+      symbol: 'AAPL',
+      positionSide: 'SHORT',
+      observedAt: NOW,
+      quote: {
+        bidPriceMicros: 100_000_000n,
+        askPriceMicros: 100_190_000n,
+        eventAt: FRESH_TS,
+        ingestedAt: FRESH_TS,
+      },
+      bidSize: 100,
+      askSize: 100,
+    })
+    expect(Result.isSuccess(shortModerate)).toBe(true)
+    if (Result.isSuccess(shortModerate)) {
+      expect(shortModerate.success.displayedSpreadBps).toBe(18n)
+      expect(shortModerate.success.anchorSource).toBe('quote-touch')
+    }
+
+    const wideStub = guardEquityClosingQuote({
+      symbol: 'SMH',
+      positionSide: 'LONG',
+      observedAt: NOW,
+      quote: {
+        bidPriceMicros: 444_500_000n,
+        askPriceMicros: 445_600_000n,
+        eventAt: FRESH_TS,
+        ingestedAt: FRESH_TS,
+      },
+      bidSize: 100,
+      askSize: 100,
+      maximumQuoteAgeMs: 10_000,
+    })
+    expect(Result.isFailure(wideStub)).toBe(true)
+    if (Result.isFailure(wideStub)) {
+      expect(wideStub.failure.reason).toBe('MISSING_VERIFIED_ANCHOR')
+    }
+
+    const stale = guardEquityClosingQuote({
+      symbol: 'SMH',
+      positionSide: 'LONG',
+      observedAt: NOW,
+      quote: {
+        bidPriceMicros: 444_800_000n,
+        askPriceMicros: 445_650_000n,
+        eventAt: STALE_TS,
+        ingestedAt: STALE_TS,
+      },
+      bidSize: 100,
+      askSize: 100,
+      maximumQuoteAgeMs: 10_000,
+    })
+    expect(Result.isFailure(stale)).toBe(true)
+    if (Result.isFailure(stale)) {
+      expect(stale.failure.reason).toBe('STALE_QUOTE')
+    }
+
+    const crossed = guardEquityClosingQuote({
+      symbol: 'SMH',
+      positionSide: 'LONG',
+      observedAt: NOW,
+      quote: {
+        bidPriceMicros: 445_700_000n,
+        askPriceMicros: 445_650_000n,
+        eventAt: FRESH_TS,
+        ingestedAt: FRESH_TS,
+      },
+      bidSize: 100,
+      askSize: 100,
+    })
+    expect(Result.isFailure(crossed)).toBe(true)
+    if (Result.isFailure(crossed)) {
+      expect(crossed.failure.reason).toBe('CROSSED_QUOTE')
+    }
+  })
+})
