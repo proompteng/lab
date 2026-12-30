@@ -148,6 +148,7 @@ import {
   xenonExitCheckpoint,
   jevBrokerEvidenceFreshUntilMs,
   jevMaximumHoldSchedule,
+  jevEntryQuoteIsFresh,
   jevProtectiveQuoteIsFresh,
   jevProtectiveStopCrossed,
   JevExitReason,
@@ -1385,12 +1386,28 @@ export const compileJevEntry = (
         pricingSnapshot.manifest.maximumQuoteAgeMs,
       )
       if (
-        pricingSnapshot.manifest.purpose === IntradaySnapshotPurpose.EntryPricing &&
-        !jevProtectiveQuoteIsFresh(quote, pricingSnapshot.manifest.observedAt, maximumAgeMs)
+        isV60DriftGuarded
+          ? !jevEntryQuoteIsFresh(quote, pricingSnapshot.manifest.observedAt, maximumAgeMs)
+          : pricingSnapshot.manifest.purpose === IntradaySnapshotPurpose.EntryPricing &&
+            !jevProtectiveQuoteIsFresh(quote, pricingSnapshot.manifest.observedAt, maximumAgeMs)
       )
         return yield* Result.fail(
           new JevAwaitingEvidence({
             message: `Jev target ${symbol} has no fresh execution quote`,
+            readiness: DecisionReadinessReason.SnapshotStale,
+          }),
+        )
+      if (
+        isV60DriftGuarded &&
+        !jevEntryQuoteIsFresh(
+          originalQuote,
+          decisionSnapshot.manifest.observedAt,
+          decisionSnapshot.manifest.maximumQuoteAgeMs,
+        )
+      )
+        return yield* Result.fail(
+          new JevAwaitingEvidence({
+            message: `Jev target ${symbol} has no fresh observation quote`,
             readiness: DecisionReadinessReason.SnapshotStale,
           }),
         )
@@ -1444,6 +1461,24 @@ export const compileJevEntry = (
                   )
                 ? 'profit target already reached'
                 : null)
+        if (ineligibleReason === null && isV60DriftGuarded && v60TradePolicy !== undefined) {
+          const stopMicros = BigInt(plan.levels.stopPriceMicros)
+          const targetMicros = BigInt(plan.levels.profitLimitPriceMicros)
+          const executableEntryMicros = BigInt(
+            (short ? quotePrices.bidPriceMicros : quotePrices.askPriceMicros)[symbol]!,
+          )
+          const minStopBps = BigInt(v60TradePolicy.minimumEffectiveStopDistanceBps)
+          const effectiveStopDistance = short ? stopMicros - executableEntryMicros : executableEntryMicros - stopMicros
+          if (short ? executableEntryMicros <= targetMicros : executableEntryMicros >= targetMicros) {
+            ineligibleReason = 'profit target already reached'
+          } else if (
+            executableEntryMicros <= 0n ||
+            effectiveStopDistance <= 0n ||
+            effectiveStopDistance * 10_000n < minStopBps * executableEntryMicros
+          ) {
+            ineligibleReason = 'effective stop distance below minimum'
+          }
+        }
       }
       if (
         ineligibleReason === null &&
@@ -1566,6 +1601,12 @@ export const compileJevEntry = (
           observationQuote: originalQuote,
           pricingQuote: quote,
           maximumTightQuoteSpreadBps: driftPolicy.maximumTightQuoteSpreadBps,
+          observationObservedAt: decisionSnapshot.manifest.observedAt,
+          observationMaximumQuoteAgeMs: decisionSnapshot.manifest.maximumQuoteAgeMs,
+          pricingObservedAt: pricingSnapshot.manifest.observedAt,
+          pricingMaximumQuoteAgeMs: entryQuotes[symbol]!.maximumAgeMs,
+          requireAnchors: true,
+          enforcePricingExecutableChase: true,
           ...(observationTradeMicros === undefined ? {} : { observationTradeMicros }),
           ...(pricingAnchorMicros === undefined ? {} : { pricingAnchorMicros }),
           ...(checkSignalBarReversal && originatingBarCloseMicros !== undefined
