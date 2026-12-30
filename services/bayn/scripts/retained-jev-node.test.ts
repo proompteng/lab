@@ -86,7 +86,13 @@ test('production Nix Node replays original v38 and v39 entry and exit bytes thro
       ])
       expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: '' })
       const proof: unknown = JSON.parse(stdout)
-      expect(proof).toMatchObject({ status: 'VERIFIED', caseCount: 14 })
+      expect(proof).toMatchObject({
+        status: 'VERIFIED',
+        caseCount: 14,
+        xenonBytes: 1050,
+        v60XenonPngSha256: '789bcd1fbb8a89c91a008f08988e798202f5ffd2c9ab15391325ee714ddbd0ef',
+        xenonPngSha256: 'd82121b669f49be549de772e9d772eadcc113a350583bb0862f36a6d111bf88d',
+      })
       process.stdout.write(`Retained Jev production runtime: ${stdout}\n`)
     } finally {
       if (child.exitCode === null) child.kill('SIGKILL')

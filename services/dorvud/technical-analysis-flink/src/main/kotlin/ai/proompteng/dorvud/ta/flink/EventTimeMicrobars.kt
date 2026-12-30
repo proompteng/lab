@@ -5,6 +5,12 @@ import ai.proompteng.dorvud.platform.LATEST_REST_SOURCE
 import ai.proompteng.dorvud.ta.stream.MicroBarPayload
 import ai.proompteng.dorvud.ta.stream.TradePayload
 import kotlinx.serialization.json.Json
+import org.apache.flink.api.common.eventtime.SerializableTimestampAssigner
+import org.apache.flink.api.common.eventtime.Watermark
+import org.apache.flink.api.common.eventtime.WatermarkGenerator
+import org.apache.flink.api.common.eventtime.WatermarkGeneratorSupplier
+import org.apache.flink.api.common.eventtime.WatermarkOutput
+import org.apache.flink.api.common.eventtime.WatermarkStrategy
 import org.apache.flink.api.common.functions.OpenContext
 import org.apache.flink.api.common.functions.RichFlatMapFunction
 import org.apache.flink.metrics.Counter
@@ -100,3 +106,132 @@ private data class TradeSourceKey(
 )
 
 private fun RecordedTrade.sourceKey() = TradeSourceKey(topic, partition, offset)
+
+internal fun tradeWindowEndMillis(timestamp: Instant): Long = Math.multiplyExact(Math.addExact(timestamp.epochSecond, 1L), 1_000L)
+
+internal fun tradeWatermarkStrategy(
+  maxOutOfOrderMs: Long,
+  idleTimeoutMs: Long,
+): WatermarkStrategy<RecordedTrade> =
+  WatermarkStrategy
+    .forGenerator<RecordedTrade>(PartitionedTradeWatermarkSupplier(maxOutOfOrderMs, idleTimeoutMs))
+    .withTimestampAssigner(
+      SerializableTimestampAssigner<RecordedTrade> { event, _ ->
+        event.envelope.eventTs.toEpochMilli()
+      },
+    )
+
+private class PartitionedTradeWatermarkSupplier(
+  private val maxOutOfOrderMs: Long,
+  private val idleTimeoutMs: Long,
+) : WatermarkGeneratorSupplier<RecordedTrade> {
+  override fun createWatermarkGenerator(context: WatermarkGeneratorSupplier.Context): WatermarkGenerator<RecordedTrade> {
+    val clock = context.inputActivityClock
+    return PartitionedTradeWatermarkGenerator(
+      maxOutOfOrderMs = maxOutOfOrderMs,
+      idleTimeoutMs = idleTimeoutMs,
+      nowMillis = clock::relativeTimeMillis,
+    )
+  }
+}
+
+internal class PartitionedTradeWatermarkGenerator(
+  private val maxOutOfOrderMs: Long,
+  private val idleTimeoutMs: Long,
+  private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+) : WatermarkGenerator<RecordedTrade> {
+  init {
+    require(maxOutOfOrderMs >= 0L) { "maxOutOfOrderMs must be non-negative" }
+    require(idleTimeoutMs > 0L) { "idleTimeoutMs must be positive" }
+  }
+
+  private val partitions = LinkedHashMap<TradePartitionKey, PartitionWatermarkState>()
+  private var lastEmittedWatermark = Long.MIN_VALUE
+  private var startedAtMs: Long? = null
+  private var markedIdle = false
+
+  override fun onEvent(
+    event: RecordedTrade,
+    eventTimestamp: Long,
+    output: WatermarkOutput,
+  ) {
+    val now = nowMillis()
+    if (startedAtMs == null) {
+      startedAtMs = now
+    }
+    if (tradeWindowEndMillis(event.envelope.payload.t) <= lastEmittedWatermark) {
+      return
+    }
+    val key = TradePartitionKey(event.topic, event.partition)
+    val existing = partitions[key]
+    if (existing == null) {
+      partitions[key] = PartitionWatermarkState(eventTimestamp, now, idle = false)
+    } else {
+      existing.maxTimestamp = maxOf(existing.maxTimestamp, eventTimestamp)
+      existing.lastActivityMs = now
+      existing.idle = false
+    }
+    if (markedIdle) {
+      output.markActive()
+      markedIdle = false
+    }
+  }
+
+  override fun onPeriodicEmit(output: WatermarkOutput) {
+    val now = nowMillis()
+    val start = startedAtMs ?: now.also { startedAtMs = it }
+    if (partitions.isEmpty()) {
+      if (now - start >= idleTimeoutMs && !markedIdle) {
+        markedIdle = true
+        output.markIdle()
+      }
+      return
+    }
+    var minActiveWatermark = Long.MAX_VALUE
+    var hasActive = false
+    for (state in partitions.values) {
+      if (!state.idle && now - state.lastActivityMs >= idleTimeoutMs) {
+        state.idle = true
+      }
+      if (!state.idle) {
+        hasActive = true
+        val candidate = boundedOutOfOrderWatermark(state.maxTimestamp, maxOutOfOrderMs)
+        if (candidate < minActiveWatermark) {
+          minActiveWatermark = candidate
+        }
+      }
+    }
+    if (!hasActive) {
+      if (!markedIdle) {
+        markedIdle = true
+        output.markIdle()
+      }
+      return
+    }
+    if (minActiveWatermark > lastEmittedWatermark) {
+      lastEmittedWatermark = minActiveWatermark
+      output.emitWatermark(Watermark(minActiveWatermark))
+    }
+  }
+}
+
+private data class TradePartitionKey(
+  val topic: String,
+  val partition: Int,
+)
+
+private class PartitionWatermarkState(
+  var maxTimestamp: Long,
+  var lastActivityMs: Long,
+  var idle: Boolean,
+)
+
+private fun boundedOutOfOrderWatermark(
+  maxTimestamp: Long,
+  maxOutOfOrderMs: Long,
+): Long =
+  if (maxTimestamp <= Long.MIN_VALUE + maxOutOfOrderMs + 1L) {
+    Long.MIN_VALUE
+  } else {
+    maxTimestamp - maxOutOfOrderMs - 1L
+  }

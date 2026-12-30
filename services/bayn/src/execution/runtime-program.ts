@@ -1,10 +1,10 @@
-import { hasBreakevenRatchetProtocol, isJevProtocolV55OrNewer } from '../jev/protocol-features'
+import { hasBreakevenRatchetProtocol, isJevProtocolV55OrNewer, isJevProtocolV60 } from '../jev/protocol-features'
 import { be30Config, be30ConfigForProtocol } from './be30'
-import { Cause, Effect, Result } from 'effect'
+import { Cause, Effect, Exit, Result } from 'effect'
 import { getNextSnapshot, initialTransition, setup } from 'xstate'
 import type { CryptoTakerFeeBps } from '../broker/crypto-fees'
 import { instrumentMarket, MarketKind } from '../instruments'
-import { OrderSide } from './contracts'
+import { IntentState, OrderSide } from './contracts'
 import type { JevExitTarget } from '../jev/exit'
 import { BrokerEnvironment } from '../broker/identity'
 import type { VerifiedProtectionReleaseSchema } from './protection-release'
@@ -20,6 +20,7 @@ import {
   type ExecuteProtectionGroupRatchetInput,
 } from './breakeven-ratchet'
 import type { PersistedCapitalGrantStoreShape } from '../db/persisted-capital-grant'
+import type { FinalExecutionRiskContext } from '../db/reconciliation/types'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import type { Policy } from '../risk'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
@@ -41,7 +42,12 @@ import {
   type MutationExecutionAuthority,
 } from './authority'
 import { IntentStore, type IntentStoreService, type StoredIntent } from './intents/domain'
-import { MutationStore, type ExpiredEntryCancellationAdmission, type MutationStoreShape } from './mutations/model'
+import {
+  MutationEventType,
+  MutationStore,
+  type ExpiredEntryCancellationAdmission,
+  type MutationStoreShape,
+} from './mutations/model'
 import {
   makeAuthorityGuardedBrokerMutation,
   constrainExecutionCapitalLimits,
@@ -74,10 +80,8 @@ export interface ExecutionProgramDependencies {
   readonly riskPolicy: Policy
   readonly readFinalExecutionRiskContext: (
     observedAt: string,
-  ) => Effect.Effect<
-    { readonly dailyTradedNotionalMicros: string; readonly peakEquityMicros: string },
-    FinalSubmitAuthorizationFailure
-  >
+    committedEntryIntentId?: string,
+  ) => Effect.Effect<FinalExecutionRiskContext, FinalSubmitAuthorizationFailure>
   readonly currentUtcInstant: Effect.Effect<string, FinalSubmitAuthorizationFailure>
   /** The reviewed entry lease, checked at the final writer fence. */
   readonly entrySubmitExpiresAt?: string
@@ -99,11 +103,19 @@ interface FinalExecutionCapitalAuthorization {
   readonly persistedAuthority?: GrantedCapitalAuthority
 }
 
+const isV60Paper = (authority: MutationExecutionAuthority) =>
+  authority.brokerIdentity.environment === BrokerEnvironment.Sandbox &&
+  authority.strategy.name === 'jev' &&
+  isJevProtocolV60({ schemaVersion: authority.strategy.parameterSchemaVersion })
+
 const executionPolicyLimits = (
   authority: MutationExecutionAuthority,
   intent: Intent,
   dependencies: ExecutionProgramDependencies,
 ): Result.Result<ExecutionCapitalLimits, FinalSubmitAuthorizationFailure> => {
+  if (dependencies.riskPolicy.schemaVersion === 'bayn.execution-risk-policy.v8' && !isV60Paper(authority)) {
+    return Result.fail({ _tag: 'ExecutionRiskPolicyInvalid' as const })
+  }
   const policyHash = canonicalHashV1Result(dependencies.riskPolicy)
   if (Result.isFailure(policyHash)) {
     return Result.fail({ _tag: 'ExecutionRiskPolicyInvalid' as const })
@@ -165,8 +177,15 @@ const finalBrokerAuthorization = (
   FinalSubmitAuthorizationFailure
 > => {
   return Effect.gen(function* () {
+    const shouldReadCommittedEntry =
+      !closeOnly &&
+      protectionProofId === undefined &&
+      isV60Paper(authority) &&
+      dependencies.riskPolicy.schemaVersion === 'bayn.execution-risk-policy.v8'
     const readRiskContext = dependencies.currentUtcInstant.pipe(
-      Effect.flatMap(dependencies.readFinalExecutionRiskContext),
+      Effect.flatMap((observedAt) =>
+        dependencies.readFinalExecutionRiskContext(observedAt, shouldReadCommittedEntry ? intent.intentId : undefined),
+      ),
     )
     const protectedRiskContext = protectionProofId === undefined ? undefined : yield* readRiskContext
     let snapshot: ExecutionBrokerSubmitSnapshot
@@ -191,7 +210,10 @@ const finalBrokerAuthorization = (
         dependencies.readProtectionSubmit === undefined
       )
         return yield* Effect.fail({ _tag: 'ProtectionReleaseUnavailable' as const })
-      const asset = yield* dependencies.brokerRead.assetBySymbol(intent.symbol, AssetReadPurpose.ExecutionAuthorization)
+      const asset = yield* (dependencies.brokerRead.projection?.fresh ?? dependencies.brokerRead).assetBySymbol(
+        intent.symbol,
+        AssetReadPurpose.ExecutionAuthorization,
+      )
       const proof = yield* dependencies.readProtectionSubmit(intent.intentId, protectionProofId)
       if (proof === undefined) return yield* Effect.fail({ _tag: 'BrokerStateStale' as const, protectionProofId })
       snapshot = {
@@ -207,6 +229,8 @@ const finalBrokerAuthorization = (
       }
     }
     const riskContext = protectedRiskContext ?? (yield* readRiskContext)
+    const openingShort = shouldReadCommittedEntry && intent.protection?._tag === 'EquityShortBracket'
+    const reference = riskContext.committedEntryReferencePriceMicros
     const observedAt = yield* dependencies.currentUtcInstant
     const refreshedAuthority =
       capital.persistedAuthority === undefined
@@ -226,10 +250,20 @@ const finalBrokerAuthorization = (
         maxNetExposureMicros: dependencies.riskPolicy.maxNetExposureMicros,
         currentDailyTradedNotionalMicros: riskContext.dailyTradedNotionalMicros,
         maxDailyTradedNotionalMicros: dependencies.riskPolicy.maxDailyTradedNotionalMicros,
+        dayStartEquityMicros: riskContext.dayStartEquityMicros,
         peakEquityMicros: riskContext.peakEquityMicros,
         maxDrawdownMicros: dependencies.riskPolicy.maxDrawdownMicros,
         ...(capital.hardCloseLimits === undefined ? {} : { hardCloseLimits: capital.hardCloseLimits }),
         ...(regularEquityCloseAt === undefined ? {} : { regularEquityCloseAt }),
+        riskPolicySchemaVersion: dependencies.riskPolicy.schemaVersion,
+        ...(riskContext.sessionDrawdown === undefined ? {} : { sessionDrawdown: riskContext.sessionDrawdown }),
+        committedXenonTripleRisk: shouldReadCommittedEntry && riskContext.committedXenonTripleRisk === true,
+        ...(openingShort && reference !== undefined ? { committedShortBidMicros: BigInt(reference) } : {}),
+        ...(shouldReadCommittedEntry &&
+        riskContext.committedF1HedgeHeldDirSymbols !== undefined &&
+        riskContext.committedF1HedgeHeldDirSymbols.length > 0
+          ? { committedF1HedgeHeldDirSymbols: riskContext.committedF1HedgeHeldDirSymbols }
+          : {}),
       },
     )
     if (Result.isFailure(validation)) return yield* Effect.fail(validation.failure)
@@ -300,6 +334,17 @@ export const authorizeFinalBrokerSubmit = <A, E, R>(
           const startedIntent = yield* readFinalSubmitRisk(intent.intentId, dependencies)
           if (protectionProofId !== undefined && !canonicalJsonEqualV1(intent, startedIntent.intent))
             return yield* Effect.fail({ _tag: 'ProtectionCloseIntentChanged' as const })
+          // A committed risk flag belongs to one executable order, not just its decision hash.
+          // Only the transition from Approved to IoStarted may differ at this boundary.
+          if (
+            !closeOnly &&
+            isV60Paper(authority) &&
+            !canonicalJsonEqualV1(
+              intent.state === IntentState.Approved ? { ...intent, state: IntentState.IoStarted } : intent,
+              startedIntent.intent,
+            )
+          )
+            return yield* Effect.fail({ _tag: 'InvalidRiskDecision' as const, operationLabel: 'V60 entry submit' })
           yield* validateFinalSubmitTime(startedIntent, dependencies, closeOnly)
           const capital = yield* finalExecutionGrantAuthorization(authority, intent, dependencies)
           yield* validateFinalSubmitTime(startedIntent, dependencies, closeOnly)
@@ -605,10 +650,34 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
           ),
         ),
       ),
-    recover: (intentId: string, operation: MutationOperation) =>
-      dependencies.brokerStateCache.invalidate.pipe(
-        Effect.andThen(provideCoordinatorDependencies(recover(intentId, operation), defaultCoordinatorDependencies)),
-      ),
+    recover: (
+      intentId: string,
+      operation: MutationOperation,
+      options?: { readonly preserveBrokerStateCache?: boolean },
+    ) => {
+      const runRecover = provideCoordinatorDependencies(recover(intentId, operation), defaultCoordinatorDependencies)
+      if (options?.preserveBrokerStateCache !== true) {
+        return dependencies.brokerStateCache.invalidate.pipe(Effect.andThen(runRecover))
+      }
+      return runRecover.pipe(
+        Effect.tap((event) => {
+          const readOnlyRecoveryFound =
+            event.operation === MutationOperation.Submit &&
+            event.eventType === MutationEventType.RecoveryFound &&
+            event.brokerOrderId !== undefined
+          if (!readOnlyRecoveryFound) return dependencies.brokerStateCache.invalidate
+          const healthSnapshot = dependencies.brokerRead.projection?.healthSnapshot
+          if (healthSnapshot === undefined) return Effect.void
+          return healthSnapshot.pipe(
+            Effect.result,
+            Effect.flatMap((health) =>
+              Result.isSuccess(health) ? Effect.void : dependencies.brokerStateCache.invalidate,
+            ),
+          )
+        }),
+        Effect.onExit((exit) => (Exit.isFailure(exit) ? dependencies.brokerStateCache.invalidate : Effect.void)),
+      )
+    },
   })
 }
 

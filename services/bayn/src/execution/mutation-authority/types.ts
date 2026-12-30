@@ -9,6 +9,9 @@ import type {
 } from '../../broker/alpaca/model'
 import type { BrokerMutationShape } from '../../broker/alpaca-mutations/model'
 import type { InstrumentError } from '../../instruments'
+import type { SessionDrawdown } from '../../risk/account-protection'
+import type { FundedF1PairRejection } from '../../strategy/xenon-intraday-core/opening-pair-economics'
+import type { Policy } from '../../risk'
 import type {
   ExecutionAuthorityConstructionFailure,
   ExecutionCapitalLimits,
@@ -144,6 +147,29 @@ export type ExecutionCapitalLimitFailure =
       readonly observedMicros: string
     }
   | {
+      readonly _tag: 'SessionDrawdownHalted'
+      readonly limitBps: number
+      readonly observedBpsFloor: number | null
+    }
+  | {
+      readonly _tag: 'EntryProtectionUnverified'
+      readonly symbol: string
+    }
+  | {
+      readonly _tag: 'ProjectedEntryRiskExceeded'
+      readonly budget: 'order' | 'open' | 'daily' | 'drawdown'
+      readonly remainingMicros: string
+      readonly projectedMicros: string
+    }
+  | {
+      readonly _tag: 'F1HedgeExposureReversal'
+      readonly symbol: string
+      readonly reason: FundedF1PairRejection
+      readonly hedgeNotionalMicros: string
+      readonly hedgeExposureNotionalMicros: string
+      readonly heldDirExposureMicros: string
+    }
+  | {
       readonly _tag: 'OpenOrderLimitExceeded'
       readonly limit: number
       readonly observed: number
@@ -224,11 +250,17 @@ export interface ExecutionCapitalLimitContext {
   readonly maxBrokerStateAgeMs: number
   readonly maxNetExposureMicros: string
   readonly currentDailyTradedNotionalMicros: string
+  readonly dayStartEquityMicros: string | null
   readonly maxDailyTradedNotionalMicros: string | null
   readonly peakEquityMicros: string
   readonly maxDrawdownMicros: string
   readonly hardCloseLimits?: Pick<ExecutionCapitalLimits, 'maxOrderNotionalMicros' | 'maxDailyLossMicros'>
   readonly regularEquityCloseAt?: string
+  readonly riskPolicySchemaVersion?: Policy['schemaVersion']
+  readonly sessionDrawdown?: SessionDrawdown
+  readonly committedXenonTripleRisk?: boolean
+  readonly committedShortBidMicros?: bigint
+  readonly committedF1HedgeHeldDirSymbols?: readonly string[]
 }
 
 export type PersistedCapitalGrantRefreshFailure =

@@ -22,7 +22,7 @@ import {
   jevProfitTargetLimitFloors,
   type JevExitTarget,
 } from '../../jev/exit'
-import { JevPurpose } from '../../jev/portfolio'
+import { JevPurpose, type JevPortfolio } from '../../jev/portfolio'
 import { JevAwaitingEvidence, jevPricingQuery } from '../../jev/runtime'
 import { IntradaySnapshotFailure, IntradaySnapshotPurpose } from '../../market-data/intraday/model'
 import { isIntradaySnapshotPending } from '../../market-data/intraday/pending'
@@ -185,6 +185,32 @@ type ClosePlanningEvidence =
     }
 type ClosePlanningRequest = Omit<BuildClosingExecutionCycleDecisionInput, 'reconcile' | 'initialReconciliation'>
 
+/**
+ * Compute the hold deadline strictly from matching per-symbol entry fills so an unrelated sibling fill
+ * can never authorize an early timed close or shift another symbol's CLOSE_QUOTE_PENDING wake deadline.
+ */
+export const managedExitHoldDueAt = (
+  portfolio: JevPortfolio | undefined,
+  symbols: readonly string[] | undefined,
+): string | undefined => {
+  if (portfolio?.purpose !== JevPurpose.Manage || symbols === undefined || symbols.length === 0) return undefined
+  let latestDueAt: string | undefined
+  for (const symbol of symbols) {
+    let earliestFillAt: string | undefined
+    for (const fill of portfolio.entryFills) {
+      if (fill.symbol !== symbol) continue
+      if (earliestFillAt === undefined || fill.occurredAt < earliestFillAt) earliestFillAt = fill.occurredAt
+    }
+    if (earliestFillAt === undefined) return undefined
+    const dueAt = jevMaximumHoldDueAt(
+      earliestFillAt,
+      portfolio.exitPolicy.plans[symbol]?.levels.maximumHoldingMinutes ?? portfolio.exitPolicy.maximumHoldingMinutes,
+    )
+    if (latestDueAt === undefined || dueAt > latestDueAt) latestDueAt = dueAt
+  }
+  return latestDueAt
+}
+
 const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends ClosePlanningEvidence>(
   request: ClosePlanningRequest,
   source: 'archive' | 'reconciled-position',
@@ -216,7 +242,9 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
     const mandatoryExit =
       source === 'reconciled-position' &&
       target !== undefined &&
-      (target.reason === JevExitReason.ProtectionReleased || target.reason === JevExitReason.MaximumHold) &&
+      (target.reason === JevExitReason.ProtectionReleased ||
+        target.reason === JevExitReason.MaximumHold ||
+        target.reason === JevExitReason.ProtectiveStop) &&
       Result.isSuccess(Schema.decodeUnknownResult(JevExitTargetSchema, strictParseOptions)(target)) &&
       target.evidence.portfolio.purpose === JevPurpose.Manage &&
       target.cycleId === cycle.identity.cycleId &&
@@ -230,28 +258,15 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
     const requireFallbackWindow = (observedAt: string) => {
       const observed = Date.parse(observedAt)
       const portfolio = mandatoryExit?.evidence.portfolio
-      const targetSymbol = mandatoryExit?.symbols[0]
-      const firstFill =
-        portfolio?.purpose === JevPurpose.Manage
-          ? (portfolio.entryFills.find((fill) => targetSymbol === undefined || fill.symbol === targetSymbol) ??
-            portfolio.entryFills[0])
-          : undefined
-      const managedPlan =
-        portfolio?.purpose === JevPurpose.Manage && targetSymbol !== undefined
-          ? portfolio.exitPolicy.plans[targetSymbol]
-          : undefined
+      const effectiveHoldDueAt = managedExitHoldDueAt(portfolio, mandatoryExit?.symbols)
       // The sealed first-fill deadline authorizes a timed exit independently of any price trigger.
       // Before it elapses, a mark may only resume an already committed non-profit exit.
       const resumeMandatoryExit =
         mandatoryExit !== undefined &&
         portfolio?.purpose === JevPurpose.Manage &&
         mandatoryExit.observedAt <= observedAt &&
-        ((firstFill !== undefined &&
-          observedAt >=
-            jevMaximumHoldDueAt(
-              firstFill.occurredAt,
-              managedPlan?.levels.maximumHoldingMinutes ?? portfolio.exitPolicy.maximumHoldingMinutes,
-            )) ||
+        ((effectiveHoldDueAt !== undefined && observedAt >= effectiveHoldDueAt) ||
+          mandatoryExit.reason === JevExitReason.ProtectiveStop ||
           (mandatoryExit.reason === JevExitReason.ProtectionReleased &&
             portfolio.exitRequestedAt !== null &&
             !portfolio.profitExitRequested))
@@ -400,6 +415,7 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
           bidPriceMicros: referencePrices.bidPriceMicros,
           askPriceMicros: referencePrices.askPriceMicros,
           decisionMarketDataRows: undefined,
+          displayedSpreadBps: undefined,
         }
       }
       if (symbols.some((symbol) => !intradayParameters.universe.includes(symbol))) {

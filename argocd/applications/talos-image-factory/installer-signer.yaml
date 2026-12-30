@@ -1,0 +1,13 @@
+apiVersion: bitnami.com/v1alpha1
+kind: SealedSecret
+metadata:
+  name: installer-signer
+  namespace: talos-image-factory
+spec:
+  encryptedData:
+    cache-signing-key.key: AgCr/JfxG3lpRX9FcSd1WD343Wu6KU+IfwaPZqnaV06AtysCcZagXgwTmuSIzl9xFypXXtmZ22mGQ1NdoQ9EMujlb7eV/OP0r3RB0RupaOPWvaqAwd89xvyr519NVVjKYkafXIMXd5v8Wo1l+fztaJ0ZSb29tP0aV24ogZVBp8MSbarvgB8BowaeSaU41HYNaSMVwng7fgINNXnGFm2LVRArTTVv2cwYTBLR0pbJ61MCii0iz7neQdhXRlQxqOw3UcPdsytzNDI1MLcMqMw5dPFi5CZtBWab60fCGhEcrAlk2edTjHJy3cxrAujfuce5Y0CNdD1AT91Q4oaKQEWcOAvbNqXJyRlnCTxV8osB4kWKj4RxVJ+9hKyXB1DMlljerV+UI79JAnDiFeDsROXcGAyXrT+crQk0qctuC8McRN0idXvurXvbvgsxrJ2V+3DCL5wSOUVNLAFC3VjU1A2I8nMMPAKFHog7Mr5DhuWy3lsfk6w9fdqq/JzpDtUWxJPlrWFjnVLiMjQe1nbEChpVb86U8DR8WHKv6mXJQGVR2iFuDdtfd1JUYHJxUFq+ILZMvOv0DcOZJjqvhc5jshFKIYvUXclgIrzkT1RuZ4C5p+AUwWwsKMTom85Ju1H0AiEKyBB8Vy5z33wipkfPpiHr9Fz8uYYCmp4DXwQPdgzE2pCf85VWM7S5Iw/KB17b1gTxlKsjhKDihHRuQKjiJ/AJd7PfuBr+Oj1a8JQXGhh7gt8si3We1mQqx+C+cfDF7zztbEHajbWeglvYPDh+clpO5CiYFoJwB/8/pVE6iqBvo//wPO8mHwSvnz9XS5vGC+HbjHVt+8PY8/VoaVU1pdSOPcK0+RydN4+kGyn1NYEt6j1iljL+lDChcY8d+e1GW0f23G/VocNRFAXCHEtAQ6pmh1QUVyzLVd7t6m34UAAU9vETEnj97vcCQZHEUvOEYsY4jHRm38lks+OYFQ+SmF4rma2uDvA2VsFXSNFLPoVPahZnlGfA2A==
+  template:
+    metadata:
+      name: installer-signer
+      namespace: talos-image-factory
+    type: Opaque

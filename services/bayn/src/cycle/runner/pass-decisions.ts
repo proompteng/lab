@@ -88,7 +88,8 @@ export const retainAutonomousCyclePassObservation = (
     // Admission evidence was recognized at the result clock; pass completion may cross its original boundary.
     observedAt:
       observation.result.outcome === 'ADMISSION_WAITING' ||
-      (observation.result.outcome === 'ALREADY_TERMINAL' && observation.result.readiness !== undefined)
+      ((observation.result.outcome === 'ALREADY_TERMINAL' || observation.result.outcome === 'WINDOW_CLOSED') &&
+        observation.result.readiness !== undefined)
         ? observation.result.observedAt
         : observation.observedAt,
     outcome: observation.result.outcome,
@@ -98,7 +99,8 @@ export const retainAutonomousCyclePassObservation = (
     ...(observation.result.outcome === 'ADMISSION_WAITING'
       ? { readiness: observation.result.readiness, admissionProtection: observation.result.admissionProtection }
       : {}),
-    ...(observation.result.outcome === 'ALREADY_TERMINAL' && observation.result.readiness !== undefined
+    ...((observation.result.outcome === 'ALREADY_TERMINAL' || observation.result.outcome === 'WINDOW_CLOSED') &&
+    observation.result.readiness !== undefined
       ? { readiness: observation.result.readiness }
       : {}),
     ...(observation.result.outcome === 'RECOVERED'
@@ -167,7 +169,11 @@ export const cyclePassLogFacts = (observation: CyclePassObservation): CyclePassL
       return {
         level: 'INFO',
         message: 'Bayn intraday execution window is closed',
-        annotations: { outcome: result.outcome, observedAt: result.observedAt },
+        annotations: {
+          outcome: result.outcome,
+          observedAt: result.observedAt,
+          ...(result.readiness === undefined ? {} : { readiness: JSON.stringify(result.readiness) }),
+        },
       }
     case 'ACQUIRED':
     case 'REACQUIRED':

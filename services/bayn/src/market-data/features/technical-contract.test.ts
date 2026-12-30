@@ -3,9 +3,14 @@ import { Result } from 'effect'
 import fixture from './fixtures/technical-indicators-v1.json'
 import { canonicalHashV1Result } from '../../hash'
 import type { IntradayBar } from '../intraday/model'
-import { decodeTechnicalMarketFeature, technicalFeatureMatchesBars, TechnicalReadiness } from './technical-contract'
+import {
+  decodeTechnicalMarketFeature,
+  technicalFeatureMatchesBars,
+  TechnicalReadiness,
+  type TechnicalMarketFeature,
+} from './technical-contract'
 
-const rehash = (material: typeof fixture.material) => ({
+const rehash = (material: typeof fixture.material | TechnicalMarketFeature['material']) => ({
   ...fixture,
   material,
   featureId: Result.getOrThrow(canonicalHashV1Result(material)),
@@ -117,4 +122,48 @@ test('gaps make recursive values unavailable while a contiguous tail can remain 
       }),
     ),
   ).toBe(true)
+})
+
+test('window-bounded provenance match rejects sparse windows missing prefix bars and orders fractional instants chronologically', () => {
+  const feature = Result.getOrThrow(decodeTechnicalMarketFeature(fixture))
+  const windowStartMs = feature.material.windowEndMs - 30 * 60_000
+  const last30 = rawBars().slice(-30)
+  // Full 30-minute window matches exactly when windowStartMs is supplied.
+  expect(Result.getOrThrow(technicalFeatureMatchesBars(feature, last30, windowStartMs))).toBe(true)
+  // Dropping the first bar inside [windowStartMs, windowEndMs) must NOT silently suffix-match.
+  expect(Result.getOrThrow(technicalFeatureMatchesBars(feature, last30.slice(1), windowStartMs))).toBe(false)
+
+  // A genuinely sparse feature where BOTH bars and material.inputs omit minute 0 matches cleanly.
+  const gap = { status: TechnicalReadiness.Gap, value: null }
+  const sparseMaterial = {
+    ...feature.material,
+    inputs: feature.material.inputs.slice(1),
+    values: {
+      ...feature.material.values,
+      ema12PriceMicros: gap,
+      ema26PriceMicros: gap,
+      macdPriceMicros: gap,
+      macdSignalPriceMicros: gap,
+      macdHistogramPriceMicros: gap,
+      rsi14Micros: gap,
+      weightedCloseSessionPriceMicros: gap,
+      vwapSessionPriceMicros: gap,
+      realizedVolatility60ReturnsPpm: { status: TechnicalReadiness.Warming, value: null },
+    },
+  }
+  const sparseFeature = Result.getOrThrow(decodeTechnicalMarketFeature(rehash(sparseMaterial)))
+  const sparseBars = rawBars().slice(1)
+  expect(Result.getOrThrow(technicalFeatureMatchesBars(sparseFeature, sparseBars, sparseMaterial.windowStartMs))).toBe(
+    true,
+  )
+  expect(
+    Result.getOrThrow(technicalFeatureMatchesBars(sparseFeature, sparseBars.slice(1), sparseMaterial.windowStartMs)),
+  ).toBe(false)
+
+  // Mixed fractional-second ISO strings ('...00Z' vs '...00.000Z') must still match chronologically.
+  const mixedIsoBars = last30.map((bar, index) => ({
+    ...bar,
+    eventAt: index % 2 === 0 ? bar.eventAt.replace('.000Z', 'Z') : bar.eventAt.replace('.000Z', '.000000000Z'),
+  }))
+  expect(Result.getOrThrow(technicalFeatureMatchesBars(feature, mixedIsoBars.toReversed(), windowStartMs))).toBe(true)
 })

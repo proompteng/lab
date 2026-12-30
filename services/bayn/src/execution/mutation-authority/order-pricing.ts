@@ -9,6 +9,7 @@ import {
 import { orderPriceBoundaryMicros } from '../../broker/alpaca-mutations/decisions'
 import { quantityScale } from '../../quantity'
 import { OrderSide as IntentOrderSide, OrderType, type Intent } from '../contracts'
+import { sumGroupedWorstCase } from '../pending-exposure'
 import type { ExecutionCapitalLimitFailure, ExecutionCapitalSnapshot } from './types'
 
 const microsPerUnit = 1_000_000_000n
@@ -26,7 +27,10 @@ export const boundedBrokerOrderNotional = (intent: Intent): Result.Result<bigint
       symbol: intent.symbol,
     })
   }
-  return Result.succeed((BigInt(intent.quantityAtoms) * price.success + quantityScale - 1n) / quantityScale)
+  // The per-order grant must also cover a short OCO's higher buy-stop limit.
+  const boundary =
+    intent.protection?._tag === 'EquityShortOco' ? BigInt(intent.protection.stopLimitPriceMicros) : price.success
+  return Result.succeed((BigInt(intent.quantityAtoms) * boundary + quantityScale - 1n) / quantityScale)
 }
 
 const orderHasUnboundedExecutionPrice = (order: Order): boolean =>
@@ -139,33 +143,17 @@ export const ocoOrderGroupKey = (
       ? order.brokerOrderId
       : undefined
 
-export const sumGroupedWorstCase = (
-  entries: readonly { readonly group: string | undefined; readonly amount: bigint }[],
-): bigint => {
-  const byGroup = new Map<string, bigint>()
-  let ungrouped = 0n
-  for (const { group, amount } of entries) {
-    if (group === undefined) {
-      ungrouped += amount
-    } else {
-      const current = byGroup.get(group) ?? 0n
-      if (amount > current) byGroup.set(group, amount)
-    }
-  }
-  let total = ungrouped
-  for (const value of byGroup.values()) total += value
-  return total
-}
-
 export const symbolQuantityEnvelopeAfterPendingOrders = (
   intent: Intent,
   snapshot: ExecutionCapitalSnapshot,
 ): Result.Result<
   {
-    readonly beforeIntentMinimumMicros: bigint
-    readonly beforeIntentMaximumMicros: bigint
-    readonly afterIntentMinimumMicros: bigint
-    readonly afterIntentMaximumMicros: bigint
+    readonly currentQuantityAtoms: bigint
+    readonly signedIntentQuantityAtoms: bigint
+    readonly beforeIntentMinimumAtoms: bigint
+    readonly beforeIntentMaximumAtoms: bigint
+    readonly afterIntentMinimumAtoms: bigint
+    readonly afterIntentMaximumAtoms: bigint
   },
   Extract<ExecutionCapitalLimitFailure, { readonly _tag: 'OpenOrderQuantityUnavailable' | 'OpenOrderQuantityInvalid' }>
 > => {
@@ -188,15 +176,17 @@ export const symbolQuantityEnvelopeAfterPendingOrders = (
     if (alpacaOrderSideToContract(order.side) === IntentOrderSide.Buy) pendingBuys.push(entry)
     else pendingSells.push(entry)
   }
-  const beforeIntentMinimumMicros = currentQuantityAtoms - sumGroupedWorstCase(pendingSells)
-  const beforeIntentMaximumMicros = currentQuantityAtoms + sumGroupedWorstCase(pendingBuys)
+  const beforeIntentMinimumAtoms = currentQuantityAtoms - sumGroupedWorstCase(pendingSells)
+  const beforeIntentMaximumAtoms = currentQuantityAtoms + sumGroupedWorstCase(pendingBuys)
   const signedIntentQuantityAtoms =
     intent.side === IntentOrderSide.Buy ? BigInt(intent.quantityAtoms) : -BigInt(intent.quantityAtoms)
   return Result.succeed({
-    beforeIntentMinimumMicros,
-    beforeIntentMaximumMicros,
-    afterIntentMinimumMicros: beforeIntentMinimumMicros + signedIntentQuantityAtoms,
-    afterIntentMaximumMicros: beforeIntentMaximumMicros + signedIntentQuantityAtoms,
+    currentQuantityAtoms,
+    signedIntentQuantityAtoms,
+    beforeIntentMinimumAtoms,
+    beforeIntentMaximumAtoms,
+    afterIntentMinimumAtoms: beforeIntentMinimumAtoms + signedIntentQuantityAtoms,
+    afterIntentMaximumAtoms: beforeIntentMaximumAtoms + signedIntentQuantityAtoms,
   })
 }
 

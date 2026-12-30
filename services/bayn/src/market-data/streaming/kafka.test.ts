@@ -15,8 +15,14 @@ import { AuthenticationError, Consumer, ProtocolError } from '@platformatic/kafk
 import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
 import { decodeRollingMarketFeature, featureBarContentHash } from '../features/contract'
+import rollingFixture from '../features/fixtures/observed-price-window-v1.json'
 import technicalFixture from '../features/fixtures/technical-indicators-v1.json'
 import { decodeTechnicalMarketFeature } from '../features/technical-contract'
+import { observedMarketForCandidate } from '../../jev/xenon-observed-market'
+import { withProviderSessions } from '../../testing/market-calendar-fixture'
+import { canonicalHashV1Result } from '../../hash'
+import type { IntradaySnapshotQuery } from '../intraday/model'
+import { compactStreamingProjection } from './query-cut'
 import { TestClock } from 'effect/testing'
 
 import { provideTestLayer } from '../../effect-test-support'
@@ -33,6 +39,7 @@ import {
 import { makeNativeArrivalJournal, type NativeArrivalCapture, type NativeArrivalEnd } from './native-arrival-journal'
 import { advanceHistoricalMarketCursor, createHistoricalMarketCursor, type HistoricalMarketCursor } from './historical'
 import { nativeArrivalEpochFixture } from './native-arrival.test-support'
+import { intradayEquityClockSession } from '../intraday/time'
 import { persistIntradayRecordRows } from '../intraday/verification'
 import { reproduceStreamingSnapshot } from './replay'
 import { constructStreamingSnapshot } from './snapshot'
@@ -3261,5 +3268,342 @@ describe('Kafka bootstrap and scoped consumption', () => {
       Consumer.prototype.consume = originalConsume
       Consumer.prototype.close = originalClose
     }
+  })
+
+  test('historical bars preserve durable dispositions and only changes to retained bars wake readers', async () => {
+    await program(
+      Effect.gen(function* () {
+        const rthOpen = Date.parse('2026-09-11T13:30:00.000Z')
+        const availableMs = rthOpen + 400 * 60_000
+        yield* TestClock.setTime(availableMs)
+        const barRecord = (offset: number, eventMs: number, ingestMs: number): KafkaConsumedRecord => {
+          const eventTs = new Date(eventMs).toISOString()
+          return {
+            topic: universe.topics.bars,
+            partition: 0,
+            offset: String(offset),
+            timestampMs: ingestMs,
+            leaderEpoch: 1,
+            ...decodeKafkaTransportValue(
+              Buffer.from(
+                JSON.stringify({
+                  provider: 'alpaca',
+                  feed: 'iex',
+                  delayClass: 'real_time_exchange_only',
+                  marketSession: intradayEquityClockSession(eventTs),
+                  channel: 'bars',
+                  symbol: 'AAPL',
+                  eventTs,
+                  ingestTs: new Date(ingestMs).toISOString(),
+                  version: 2,
+                  isFinal: true,
+                  payload: { o: 100, h: 101, l: 99, c: 100.5, v: 10, vw: 100, n: 1, t: eventTs },
+                }),
+                'utf8',
+              ),
+              true,
+              true,
+            ),
+          }
+        }
+        const seedBars = Array.from({ length: 391 }, (_, minute) =>
+          barRecord(minute, rthOpen + minute * 60_000, rthOpen + minute * 60_000 + 61_000),
+        )
+        const priorDayOpen = Date.parse('2026-09-10T13:30:00.000Z')
+        const droppedBars = Array.from({ length: 10 }, (_, minute) =>
+          barRecord(391 + minute, priorDayOpen + minute * 60_000, availableMs),
+        )
+        const transport = new FakeTransport()
+        const bounds = positions('0').map((position) =>
+          position.topic === universe.topics.bars ? { ...position, offset: '402' } : position,
+        )
+        transport.offsets = async (topics, timestamp) =>
+          (timestamp === -1n ? bounds : positions('0')).filter((position) => topics.includes(position.topic))
+        transport.drained = bounds
+        const captured: NativeArrivalObservation[] = []
+        const reasons: MarketChangeReason[] = []
+        const ready = yield* Deferred.make<void>()
+        const retainedRevision = barRecord(401, rthOpen, availableMs)
+        for (const record of [...seedBars, ...droppedBars, droppedBars[9]!, retainedRevision]) transport.send(record)
+        const projection = yield* makeKafkaMarketProjection(
+          config,
+          [universe],
+          () => transport,
+          undefined,
+          () =>
+            Effect.succeed({
+              flush: Effect.void,
+              observe: (observation) =>
+                Effect.sync(() => {
+                  captured.push(observation)
+                }),
+              status: () => ({
+                captureId: '0'.repeat(64),
+                status: 'RECORDING',
+                observedConsumerSequence: captured.length,
+                durableConsumerSequence: 0,
+                queuedCompressedBytes: 0,
+                failure: null,
+                failureSnapshot: null,
+              }),
+            }),
+          {
+            changed: (reason) =>
+              Effect.sync(() => {
+                reasons.push(reason)
+                if (reason === MarketChangeReason.Ready) Deferred.doneUnsafe(ready, Exit.void)
+              }),
+          },
+        )
+        yield* Deferred.await(ready)
+        while (captured.length < 403) yield* Effect.yieldNow
+        expect(captured.slice(0, 401).every((item) => item.disposition === CaptureDisposition.Accepted)).toBe(true)
+        expect(captured[401]).toMatchObject({ disposition: CaptureDisposition.Ignored, projectionSequence: 401 })
+        expect(captured[402]).toMatchObject({ disposition: CaptureDisposition.Accepted, projectionSequence: 402 })
+        expect(reasons.filter((reason) => reason === MarketChangeReason.Data)).toHaveLength(392)
+        const cut = yield* projection.read
+        expect(cut.projection.bars.get('AAPL')).toHaveLength(392)
+        expect(cut.projection.offsets.get(`${universe.topics.bars}:0`)).toBe('401')
+      }),
+    )
+  })
+
+  test('restart bootstrap retains exact-window technical receipt across stale delivery, compaction, replay, and observedMarket, and logs malformed withhold', async () => {
+    const technicalTopic = 'torghut.technical-features.v1'
+    const feature = Result.getOrThrow(
+      decodeTechnicalMarketFeature({ ...technicalFixture, computedAtMs: technicalFixture.material.windowEndMs + 1000 }),
+    )
+    const sessionStartMs = feature.material.windowStartMs
+    const windowEndMs = feature.material.windowEndMs
+    const bootAtMs = windowEndMs + 10_000
+    const techUniverse: StreamingUniverse = {
+      universeId: feature.material.universeId,
+      universeSymbolHash: feature.material.universeSymbolHash,
+      symbols: ['AAPL'],
+      topics: {
+        bars: 'torghut.bars.1m.v1',
+        quotes: 'torghut.quotes.v1',
+        trades: 'torghut.trades.v1',
+        features: 'torghut.market-features.v1',
+        technicalFeatures: technicalTopic,
+      },
+    }
+    const calendar = withProviderSessions({
+      schemaVersion: 'bayn.alpaca-market-calendar-observation.v2' as const,
+      source: 'alpaca-v2-calendar' as const,
+      requestedRange: { start: '2026-09-11', end: '2026-09-11' },
+      timeZone: 'UTC' as const,
+      sessions: [{ date: '2026-09-11', openAt: '2026-09-11T13:30:00.000Z', closeAt: '2026-09-11T20:00:00.000Z' }],
+    })
+    const correctedMaterial = {
+      ...feature.material,
+      inputs: feature.material.inputs.map((input, index) =>
+        index === feature.material.inputs.length - 1 ? { ...input, sourceOffset: '9999' } : input,
+      ),
+    }
+    const correctedFeature = Result.getOrThrow(
+      decodeTechnicalMarketFeature({
+        ...feature,
+        material: correctedMaterial,
+        featureId: Result.getOrThrow(canonicalHashV1Result(correctedMaterial)),
+      }),
+    )
+    const barRecords: KafkaConsumedRecord[] = correctedMaterial.inputs.map((input) => {
+      const eventAt = new Date(Number(BigInt(input.eventTimeNanos) / 1_000_000n)).toISOString()
+      const ingestAt = new Date(Number(BigInt(input.ingestionTimeNanos) / 1_000_000n)).toISOString()
+      return {
+        topic: input.sourceTopic,
+        partition: input.sourcePartition,
+        offset: input.sourceOffset,
+        timestampMs: Date.parse(ingestAt),
+        leaderEpoch: 1,
+        value: JSON.stringify({
+          provider: 'alpaca',
+          feed: 'iex',
+          delayClass: 'real_time_exchange_only',
+          marketSession: 'regular',
+          channel: 'bars',
+          isFinal: true,
+          symbol: 'AAPL',
+          eventTs: eventAt,
+          ingestTs: ingestAt,
+          version: 2,
+          payload: { o: 100, h: 101, l: 99, c: 100, v: 2, vw: 99.5, n: 2, t: eventAt },
+        }),
+      }
+    })
+    const rollingMaterial = {
+      ...rollingFixture.material,
+      windowStartMs: windowEndMs - 30 * 60_000,
+      windowEndMs,
+      inputs: correctedMaterial.inputs.slice(-30),
+      values: {
+        referencePriceMicros: '100000000',
+        rangeHighPriceMicros: '101000000',
+        rangeLowPriceMicros: '99000000',
+        lastClosePriceMicros: '100000000',
+        totalVolumeMicros: '60000000',
+      },
+    }
+    const rolling = Result.getOrThrow(
+      decodeRollingMarketFeature({
+        ...rollingFixture,
+        material: rollingMaterial,
+        featureId: Result.getOrThrow(canonicalHashV1Result(rollingMaterial)),
+        computedAtMs: windowEndMs + 1000,
+      }),
+    )
+    const bounds: readonly KafkaPartitionPosition[] = [
+      { topic: techUniverse.topics.bars, partition: 0, offset: '10000' },
+      { topic: techUniverse.topics.quotes, partition: 0, offset: '1' },
+      { topic: techUniverse.topics.trades, partition: 0, offset: '1' },
+      { topic: techUniverse.topics.features, partition: 0, offset: '1' },
+      { topic: technicalTopic, partition: 0, offset: '2' },
+    ]
+    const logs: unknown[] = []
+    const logger = Logger.make(({ message }) => logs.push(message))
+    const transport = new FakeTransport()
+    const seeks: { topics: readonly string[]; timestamp: bigint }[] = []
+    transport.offsets = async (topics, timestamp) => {
+      if (timestamp >= 0n) seeks.push({ topics: [...topics], timestamp })
+      return bounds
+        .filter((position) => topics.includes(position.topic))
+        .map((position) => ({ ...position, offset: timestamp === -1n ? position.offset : '0' }))
+    }
+    transport.drained = undefined
+    transport.queue = [
+      ...barRecords,
+      {
+        topic: techUniverse.topics.features,
+        partition: 0,
+        offset: '0',
+        timestampMs: rolling.computedAtMs,
+        leaderEpoch: 1,
+        value: JSON.stringify(rolling),
+      },
+      {
+        topic: technicalTopic,
+        partition: 0,
+        offset: '0',
+        timestampMs: correctedFeature.computedAtMs,
+        leaderEpoch: 1,
+        value: JSON.stringify(correctedFeature),
+      },
+      {
+        topic: technicalTopic,
+        partition: 0,
+        offset: '1',
+        timestampMs: feature.computedAtMs,
+        leaderEpoch: 1,
+        value: JSON.stringify(feature),
+      },
+    ]
+    const makeTick = (channel: 'quotes' | 'trades', atMs: number, offset: string): KafkaConsumedRecord => {
+      const at = new Date(atMs).toISOString()
+      return {
+        topic: techUniverse.topics[channel],
+        partition: 0,
+        offset,
+        timestampMs: atMs,
+        leaderEpoch: 1,
+        value: JSON.stringify({
+          provider: 'alpaca',
+          feed: 'iex',
+          delayClass: 'real_time_exchange_only',
+          marketSession: 'regular',
+          channel,
+          symbol: 'AAPL',
+          eventTs: at,
+          ingestTs: at,
+          version: 2,
+          payload: {
+            t: at,
+            ...(channel === 'quotes' ? { bp: 100, ap: 100.01, bs: 100, as: 100 } : { p: 100, s: 100 }),
+          },
+        }),
+      }
+    }
+    await program(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(bootAtMs)
+        const projection = yield* makeKafkaMarketProjection(config, [techUniverse], () => transport)
+        yield* TestClock.adjust('1 second')
+        expect(
+          seeks.some(
+            (seek) =>
+              seek.topics.includes(technicalTopic) &&
+              seek.timestamp === BigInt(Math.floor((bootAtMs - 2000) / 60_000) * 60_000 - 30 * 60_000 - 5000),
+          ),
+        ).toBe(true)
+        const tickAtMs = yield* Clock.currentTimeMillis
+        transport.send(makeTick('quotes', tickAtMs, '0'))
+        transport.send(makeTick('trades', tickAtMs, '0'))
+        transport.drained = bounds
+        yield* TestClock.adjust('1 second')
+        const cut = yield* projection.read
+        const observedAtMs = yield* Clock.currentTimeMillis
+        const query: IntradaySnapshotQuery = {
+          sessionDate: '2026-09-11',
+          calendar: { ...calendar, normalizedResponseHash: Result.getOrThrow(canonicalHashV1Result(calendar)) },
+          rangeStartAt: new Date(windowEndMs - 30 * 60_000).toISOString(),
+          rangeEndAt: new Date(windowEndMs).toISOString(),
+          observedAt: new Date(observedAtMs).toISOString(),
+          universeId: techUniverse.universeId,
+          universeSymbolHash: techUniverse.universeSymbolHash,
+          universe: techUniverse.symbols,
+          symbols: techUniverse.symbols,
+          feed: 'iex',
+          delayClass: 'real_time_exchange_only',
+          sourceTopics: {
+            bars: techUniverse.topics.bars,
+            quotes: techUniverse.topics.quotes,
+            trades: techUniverse.topics.trades,
+          },
+          maximumQuoteAgeMs: 2000,
+          minimumWatermarkLagMs: 2000,
+        }
+        expect(
+          Result.isFailure(
+            constructStreamingSnapshot(cut, { ...query, observedAt: new Date(bootAtMs + 500).toISOString() }),
+          ),
+        ).toBe(true)
+        const compact = Result.getOrThrow(compactStreamingProjection(cut, query))
+        const snapshot = Result.getOrThrow(constructStreamingSnapshot({ ...cut, projection: compact }, query))
+        const technicalReceipt = snapshot.manifest.streaming.technical?.features[0]
+        expect(snapshot.manifest.streaming.technical?.unavailableSymbols).toEqual([])
+        expect(technicalReceipt?.value.featureId).toBe(correctedFeature.featureId)
+        expect(technicalReceipt?.availableAtMs).toBeGreaterThanOrEqual(bootAtMs)
+        const rows = Result.getOrThrow(persistIntradayRecordRows(snapshot))
+        expect(Result.getOrThrow(reproduceStreamingSnapshot(snapshot.manifest, rows)).manifest).toEqual(
+          snapshot.manifest,
+        )
+        const observedMarket = observedMarketForCandidate({
+          technical: technicalReceipt?.value,
+          technicalAvailableAtMs: technicalReceipt?.availableAtMs,
+          symbol: 'AAPL',
+          sessionDate: '2026-09-11',
+          windowStartMs: sessionStartMs,
+          windowEndMs,
+          observedAt: query.observedAt,
+          observedAtMs,
+          lastBarAtMs: windowEndMs - 60_000,
+          lastCloseMicros: 100_000_000n,
+          hasMinuteGaps: false,
+        })
+        expect(observedMarket.technicalAvailability).toBe('COMPLETE')
+
+        transport.send({
+          topic: technicalTopic,
+          partition: 0,
+          offset: '2',
+          timestampMs: observedAtMs,
+          leaderEpoch: 1,
+          value: '{',
+        })
+        yield* TestClock.adjust('1 second')
+        expect(logs.some((entry) => Array.isArray(entry) && entry[0] === 'Kafka technical feature withheld')).toBe(true)
+      }).pipe(Effect.provide(Logger.layer([logger]))),
+    )
+    expect(transport.closeCount).toBe(1)
   })
 })

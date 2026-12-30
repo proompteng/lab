@@ -266,6 +266,7 @@ describe('architecture DAG and layering invariants', () => {
       'db/cash-settlements.ts',
       'db/fee-accruals.ts',
       'db/intent-bindings.ts',
+      'db/jev-evaluation-read.ts',
       'hash.ts',
       'immutable-evidence.ts',
       'jev/chart-evidence.ts',
@@ -274,11 +275,15 @@ describe('architecture DAG and layering invariants', () => {
       'jev/intraday-regime-policy.ts',
       'jev/probability-calibration.ts',
       'jev/risk-parity-sizing.ts',
+      // Only complete frozen fill projections and their exact prior/current split.
+      // Order, position and fee checks run again for every reentry decision.
+      'jev/session-reentry-policy.ts',
       'jev/short-liquidity-gate.ts',
       'jev/trade-anchored-entry.ts',
       'jev/trading-signals.ts',
       'jev/v59-xenon-candidate-request.ts',
       'market-data/intraday/verification.ts',
+      'observe-composition/intraday-market-data.ts',
       'reconciliation/algebra.ts',
       'reconciliation/broker-model.ts',
       'reconciliation/broker-normalization.ts',
@@ -301,20 +306,24 @@ describe('architecture DAG and layering invariants', () => {
     expect(existsSync(join(srcRoot, 'simulation-reconciliation'))).toBe(false)
   })
 
-  test('v4-shadow runtime modules contain zero "as unknown as" double assertions', () => {
-    const v4ShadowRoot = resolve(srcRoot, '../tools/multi-account-daily-sleeves/v4-shadow')
-    const v4ShadowFiles = [
-      resolve(srcRoot, '../tools/multi-account-daily-sleeves/v4-shadow.ts'),
-      ...(existsSync(v4ShadowRoot) ? collectSourceFiles(v4ShadowRoot) : []),
+  test('retired counterfactual shadow modules stay deleted', () => {
+    const retiredShadowPaths = [
+      'forward-performance/xenon-parity-shadow.ts',
+      'forward-performance/prospective-shadow-challenger.ts',
+      'forward-performance/v53-ct50-shadow.ts',
+      'compounding/shadow-advisor.ts',
+      'compounding/scorecard-bridge.ts',
+      'jev/rolling-xenon-cost-shadow.ts',
+      'jev/v59-shadow-context.ts',
+      'jev/v59-rolling-opportunity-gate.ts',
+      'jev/exit-economics.ts',
+      'jev/opening-admission.ts',
+      'intraday-replay/registered-checkout.ts',
+      '../tools/jev/rolling-xenon.ts',
+      '../tools/reports/scorecard/opening-observe.ts',
     ]
-    const violations: string[] = []
-    for (const file of v4ShadowFiles) {
-      if (!existsSync(file)) continue
-      const source = readFileSync(file, 'utf8')
-      if (/\bas\s+unknown\s+as\b/.test(source)) {
-        violations.push(relative(resolve(srcRoot, '..'), file))
-      }
+    for (const relPath of retiredShadowPaths) {
+      expect(existsSync(join(srcRoot, relPath))).toBe(false)
     }
-    expect(violations).toEqual([])
   })
 })

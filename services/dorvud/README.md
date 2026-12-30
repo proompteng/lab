@@ -238,6 +238,13 @@ exclusive with `ALPACA_LATEST_SYMBOLS`, allowing asymmetric WebSocket quote and 
 bars + 7 quotes + 1 trade within the 30-unit IEX Basic limit). The configuration requires one shard and the existing
 IEX feed. Absent symbol lists disable polling.
 
+During IEX premarket and postmarket, the existing latest-quote request can also check quiet WebSocket symbols.
+The forwarder reports `market_data_channel_provider_quiet` only when each provider timestamp exactly matches
+a WebSocket quote acknowledged by Kafka on this subscription and streamed bars remain current. The comparison
+expires after `ALPACA_LATEST_MAX_AGE_MS`. These checks leave the reported quote age and fresh symbol count intact.
+They never publish a quote, advance a sequence or relax regular-session readiness. Missing evidence, a changed
+quote or an outstanding delivery keeps the stale channel unhealthy.
+
 `ALPACA_LATEST_POLL_INTERVAL_MS` defaults to 2,000 ms and accepts values from 1,000 to 60,000 ms. Each pass requests both
 channels and pipelines Kafka sends per channel before awaiting broker acknowledgements; the next pass starts after the
 current pass finishes and any remaining interval from pass start elapses. `ALPACA_LATEST_MAX_AGE_MS`
@@ -275,10 +282,10 @@ required beyond Kafka's configured retention period.
 
 Roll out the TA sample exclusions and the producer implementation first. Verify the deployed TA image contains the
 exclusion before adding latest REST observation settings through GitOps. The shared IEX plan streams completed bars for all
-22 source symbols, plus live WebSocket quotes for `AAPL,AMZN,GOOGL,META,MSFT,NVDA,TSLA` and WebSocket trades for `NVDA`,
+22 source symbols, plus live WebSocket quotes for `AAPL,AMZN,GOOGL,META,MSFT,NVDA,QQQ` and WebSocket trades for `NVDA`,
 within the existing 30-unit admission budget (`22 bars + 7 quotes + 1 trade = 30`). The remaining 15 quote symbols and 21
 trade symbols (including benchmark `SPY`) use 1,000 ms split latest REST polling (`ALPACA_LATEST_QUOTE_SYMBOLS` and
-`ALPACA_LATEST_TRADE_SYMBOLS`). Bayn's entry candidates and the retained Torghut candidate configuration keep their quote/trade paths. `IWM,QQQ,SMH` retain native streamed bars but receive sampled quotes/trades;
+`ALPACA_LATEST_TRADE_SYMBOLS`). Bayn's entry candidates and the retained Torghut candidate configuration keep their quote/trade paths. `IWM,SMH,TSLA` retain native streamed bars but receive sampled quotes/trades (`QQQ` streams native quotes and bars with sampled trades);
 their trade-derived microbars are no longer populated from the stream, so do not admit them to an execution universe
 requiring tick-volume evidence without reviewing this source allocation.
 

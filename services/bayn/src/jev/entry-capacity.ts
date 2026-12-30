@@ -1,59 +1,93 @@
-import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
-import { JevPurpose, type JevPortfolio } from './portfolio'
+import { Result } from 'effect'
+
+import { resolveXenonRiskScaleSelection } from './protocol-schema'
+import { cappedMicros, xenonPaperEntryLimits } from './xenon-capital'
+import { OrderSide, OrderType } from '../execution/contracts'
+import { normalizedProtectionActivity } from '../execution/reconciled-protection-orders'
+import type { BaynFeatureFlags } from '../feature-flags/catalog'
+import { heldStopRisk } from './held-stop-risk'
+import { isTerminalJevOrder, JevPurpose, type JevPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { JevProtocolMaterial } from './protocol'
-import { isJevProtocolV52OrNewer } from './protocol-features'
+import { isJevProtocolV60, isJevProtocolV52OrNewer } from './protocol-features'
 import { portfolioRiskPolicyForProtocol } from './v47-equity-policy'
 
-export const entryCapacity = (observation: {
-  readonly protocol: JevProtocolMaterial
-  readonly portfolio?: JevPortfolio
-}) => {
+export const entryCapacity = (
+  observation: {
+    readonly protocol: JevProtocolMaterial
+    readonly portfolio?: JevPortfolio
+  },
+  options?: { readonly featureFlags?: BaynFeatureFlags },
+) => {
   const v52Concurrent = isJevProtocolV52OrNewer(observation.protocol)
-  const portfolioRiskPolicy = portfolioRiskPolicyForProtocol(observation.protocol)
-  const heldPositions =
-    v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry
-      ? observation.portfolio.brokerState.positions.filter((position) => BigInt(position.quantityAtoms) !== 0n)
-      : []
+  const isV60 = isJevProtocolV60(observation.protocol)
+  const tripleRisk = resolveXenonRiskScaleSelection(
+    observation.protocol,
+    options?.featureFlags?.xenonTripleRisk,
+  ).flagEnabled
+  const portfolioRiskPolicy = portfolioRiskPolicyForProtocol(observation.protocol, tripleRisk)
+  const portfolio =
+    v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry ? observation.portfolio : undefined
+  const state = portfolio?.brokerState
+  const heldPositions = state?.positions.filter((position) => BigInt(position.quantityAtoms) !== 0n) ?? []
   const heldSymbols = new Set(heldPositions.map((position) => position.symbol))
   const openPositions = heldSymbols.size
   if (v52Concurrent && openPositions >= observation.protocol.maximumPositions) {
     return null
   }
-  const equityMicros =
-    v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry
-      ? BigInt(observation.portfolio.brokerState.account.equityMicros)
-      : 0n
-  const buyingPowerMicros =
-    v52Concurrent && observation.portfolio?.purpose === JevPurpose.Entry
-      ? BigInt(observation.portfolio.brokerState.account.buyingPowerMicros)
-      : 0n
+  const equityMicros = BigInt(state?.account.equityMicros ?? 0)
+  const buyingPowerMicros = BigInt(state?.account.buyingPowerMicros ?? 0)
+  const paperLimits = xenonPaperEntryLimits(equityMicros, tripleRisk)
+  const perOrderRiskBudgetMicros = paperLimits.maxOrderRiskMicros
   let heldGrossMicros = 0n
   let heldNetMicros = 0n
   let heldOpenRiskMicros = 0n
   const heldClusterDirectionCounts = new Map<string, number>()
-  if (v52Concurrent && equityMicros > 0n) {
-    const openOrders = observation.portfolio?.brokerState.orders ?? []
+  if (state !== undefined && equityMicros > 0n) {
+    const openOrders = state.orders
+    if (isV60) {
+      const activity = portfolio?.protectionActivity
+      const risk = heldStopRisk(
+        heldPositions,
+        openOrders
+          .filter((order) => !isTerminalJevOrder(order.status))
+          .map((order) => ({
+            ...order,
+            group: order.parentBrokerOrderId ?? order.brokerOrderId,
+            activity: activity?.[order.brokerOrderId] ?? normalizedProtectionActivity(order.status),
+          })),
+        { protocol: observation.protocol, feeAt: state.account.observedAt },
+      )
+      if (Result.isFailure(risk)) return null
+      heldOpenRiskMicros = risk.success
+    }
     for (const position of heldPositions) {
       const mv = BigInt(position.marketValueMicros)
       const absMv = mv < 0n ? -mv : mv
       const qtyAtoms = BigInt(position.quantityAtoms)
-      const absQty = qtyAtoms < 0n ? -qtyAtoms : qtyAtoms
       const direction = qtyAtoms < 0n ? 'SHORT' : 'LONG'
-      const expectedExitSide = direction === 'SHORT' ? OrderSide.Buy : OrderSide.Sell
       heldGrossMicros += absMv
       heldNetMicros += direction === 'SHORT' ? -absMv : absMv
+      const cluster = portfolioRiskClusterForSymbol(position.symbol)
+      if (cluster !== undefined) {
+        const key = `${cluster}:${direction}`
+        heldClusterDirectionCounts.set(key, (heldClusterDirectionCounts.get(key) ?? 0) + 1)
+      }
+      if (isV60) continue
+
+      const absQty = qtyAtoms < 0n ? -qtyAtoms : qtyAtoms
+      const expectedExitSide = direction === 'SHORT' ? OrderSide.Buy : OrderSide.Sell
+      let coveredAtoms = 0n
+      let remainingCoveredRiskMicros = 0n
+      const activeStopOrders = openOrders.filter(
+        (order) =>
+          order.symbol === position.symbol &&
+          order.side === expectedExitSide &&
+          order.orderType === OrderType.StopLimit &&
+          !isTerminalJevOrder(order.status),
+      )
       const avgEntryMicros = BigInt(position.averageEntryPriceMicros)
-      const matchingStops = openOrders
-        .filter(
-          (order) =>
-            order.symbol === position.symbol &&
-            order.side === expectedExitSide &&
-            order.orderType === OrderType.StopLimit &&
-            (order.status === OrderStatus.New ||
-              order.status === OrderStatus.Pending ||
-              order.status === OrderStatus.PartiallyFilled),
-        )
+      const matchingStops = activeStopOrders
         .map((order) => {
           const stopMarkStr = order.stopPriceMicros ?? order.limitPriceMicros
           const remainingAtoms =
@@ -81,8 +115,6 @@ export const entryCapacity = (observation: {
         )
       const unrealizedPnlMicros = BigInt(position.unrealizedPnlMicros)
       const underwaterLossMicros = unrealizedPnlMicros < 0n ? -unrealizedPnlMicros : 0n
-      let coveredAtoms = 0n
-      let remainingCoveredRiskMicros = 0n
       for (const stop of matchingStops) {
         if (coveredAtoms >= absQty) break
         const allocAtoms = absQty - coveredAtoms < stop.remainingAtoms ? absQty - coveredAtoms : stop.remainingAtoms
@@ -99,44 +131,31 @@ export const entryCapacity = (observation: {
       const uncoveredRiskMicros =
         uncoveredAtoms > 0n ? (fallbackPositionRiskMicros * uncoveredAtoms + absQty - 1n) / absQty : 0n
       heldOpenRiskMicros += remainingCoveredRiskMicros + uncoveredRiskMicros
-      const cluster = portfolioRiskClusterForSymbol(position.symbol)
-      if (cluster !== undefined) {
-        const key = `${cluster}:${direction}`
-        heldClusterDirectionCounts.set(key, (heldClusterDirectionCounts.get(key) ?? 0) + 1)
-      }
     }
   }
-  const maxAggregateOpenRiskMicros =
-    v52Concurrent && equityMicros > 0n
-      ? (equityMicros * BigInt(portfolioRiskPolicy.maxAggregateOpenRiskBps)) / 10_000n
-      : 0n
+  const weightLimit = (bps: number) => (equityMicros > 0n ? (equityMicros * BigInt(bps)) / 10_000n : 0n)
+  const maxAggregateOpenRiskMicros = weightLimit(portfolioRiskPolicy.maxAggregateOpenRiskBps)
   const remainingOpenRiskMicros =
-    v52Concurrent && equityMicros > 0n
-      ? maxAggregateOpenRiskMicros > heldOpenRiskMicros
-        ? maxAggregateOpenRiskMicros - heldOpenRiskMicros
-        : 0n
-      : 0n
+    maxAggregateOpenRiskMicros > heldOpenRiskMicros ? maxAggregateOpenRiskMicros - heldOpenRiskMicros : 0n
   if (v52Concurrent && equityMicros > 0n && remainingOpenRiskMicros <= 0n) {
     return null
   }
-  const maxPortfolioGrossMicros =
-    v52Concurrent && equityMicros > 0n
-      ? (equityMicros * BigInt(portfolioRiskPolicy.maxPortfolioGrossWeightBps)) / 10_000n
-      : 0n
-  const maxPortfolioNetMicros =
-    v52Concurrent && equityMicros > 0n
-      ? (equityMicros * BigInt(portfolioRiskPolicy.maxPortfolioNetDirectionalWeightBps)) / 10_000n
-      : 0n
+  const maxSymbolExposureMicros = isV60
+    ? cappedMicros(paperLimits.maxOrderNotionalMicros, paperLimits.maxSymbolExposureMicros)
+    : undefined
+  const maxPortfolioGrossMicros = isV60
+    ? paperLimits.maxGrossExposureMicros
+    : weightLimit(portfolioRiskPolicy.maxPortfolioGrossWeightBps)
+  const maxPortfolioNetMicros = isV60
+    ? paperLimits.maxNetExposureMicros
+    : weightLimit(portfolioRiskPolicy.maxPortfolioNetDirectionalWeightBps)
   const remainingGrossMicros =
-    v52Concurrent && equityMicros > 0n
-      ? maxPortfolioGrossMicros > heldGrossMicros
-        ? maxPortfolioGrossMicros - heldGrossMicros
-        : 0n
-      : 0n
+    maxPortfolioGrossMicros > heldGrossMicros ? maxPortfolioGrossMicros - heldGrossMicros : 0n
   const availableSharesFor = (
     direction: 'LONG' | 'SHORT',
     entryPriceMicros: bigint,
     stopPriceMicros: bigint,
+    exposurePriceMicros = entryPriceMicros,
   ): bigint => {
     const netHeadroomMicros =
       direction === 'LONG'
@@ -149,14 +168,21 @@ export const entryCapacity = (observation: {
     const bpNotionalHeadroomMicros =
       buyingPowerMicros <= 0n ? 0n : direction === 'SHORT' ? (buyingPowerMicros * 2n) / 3n : buyingPowerMicros
     const grossNetHeadroomMicros = remainingGrossMicros < netHeadroomMicros ? remainingGrossMicros : netHeadroomMicros
-    const exposureHeadroomMicros =
+    const baseExposureHeadroomMicros =
       grossNetHeadroomMicros < bpNotionalHeadroomMicros ? grossNetHeadroomMicros : bpNotionalHeadroomMicros
+    const exposureHeadroomMicros =
+      maxSymbolExposureMicros !== undefined && maxSymbolExposureMicros < baseExposureHeadroomMicros
+        ? maxSymbolExposureMicros
+        : baseExposureHeadroomMicros
     if (exposureHeadroomMicros <= 0n) return 0n
     const perShareRiskMicros =
       direction === 'SHORT' ? stopPriceMicros - entryPriceMicros : entryPriceMicros - stopPriceMicros
-    if (perShareRiskMicros <= 0n || entryPriceMicros <= 0n) return 0n
-    const maxRiskShares = remainingOpenRiskMicros / perShareRiskMicros
-    const maxExposureShares = exposureHeadroomMicros / entryPriceMicros
+    if (perShareRiskMicros <= 0n || entryPriceMicros <= 0n || exposurePriceMicros < entryPriceMicros) return 0n
+    const effectiveRiskMicros =
+      isV60 && perOrderRiskBudgetMicros < remainingOpenRiskMicros ? perOrderRiskBudgetMicros : remainingOpenRiskMicros
+    const maxRiskShares = effectiveRiskMicros / perShareRiskMicros
+    // A discounted short limit increases stop loss, but must not buy more room against the higher bid.
+    const maxExposureShares = exposureHeadroomMicros / exposurePriceMicros
     return maxRiskShares < maxExposureShares ? maxRiskShares : maxExposureShares
   }
   return {
@@ -165,10 +191,15 @@ export const entryCapacity = (observation: {
     heldSymbols,
     equityMicros,
     buyingPowerMicros,
+    heldGrossMicros,
     heldNetMicros,
     heldClusterDirectionCounts,
+    heldOpenRiskMicros,
+    perOrderRiskBudgetMicros,
     remainingOpenRiskMicros,
+    maxPortfolioGrossMicros,
     maxPortfolioNetMicros,
+    maxSymbolExposureMicros,
     remainingGrossMicros,
     availableSharesFor,
   }

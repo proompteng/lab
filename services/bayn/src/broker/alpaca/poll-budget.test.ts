@@ -5,7 +5,7 @@ import { TestClock } from 'effect/testing'
 
 import { UtcInstantSchema } from '../../schemas'
 import { utcInstantFromEpochMillis } from '../../time'
-import { brokerReadBackoffUntil, makeBrokerObservationBudget } from './poll-budget'
+import { brokerReadBackoffUntil, makeBrokerObservationBudget, protectionReleaseReadCount } from './poll-budget'
 
 const url = 'https://paper-api.alpaca.markets/v2/account'
 const run = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(effect.pipe(Effect.provide(TestClock.layer())))
@@ -26,11 +26,17 @@ const transport = (
 }
 
 describe('broker observation HTTP budget', () => {
+  test('charges every retained root and held stop without admitting a fifth position', () => {
+    expect([0, 1, 2, 3].map(protectionReleaseReadCount)).toEqual([4, 6, 8, 10])
+    for (const count of [-1, 0.5, 4, Number.NaN]) expect(() => protectionReleaseReadCount(count)).toThrow(RangeError)
+  })
   test.each([
-    { remaining: 57, allowed: true },
+    { remaining: 61, allowed: true },
+    { remaining: 60, allowed: false },
+    { remaining: 57, allowed: false },
     { remaining: 56, allowed: false },
   ])(
-    'reserves up to six protective reads while charging unattested responses ($remaining)',
+    'reserves up to ten protective reads while charging unattested responses ($remaining)',
     async ({ remaining, allowed }) =>
       run(
         Effect.gen(function* () {
@@ -533,6 +539,51 @@ describe('broker observation HTTP budget', () => {
         yield* budget.observeExternal(response429)
         expect(yield* budget.protectionReadAllowance).toBeUndefined()
         expect(yield* budget.nextPollNotBeforeMs).toBe(55_000)
+      }),
+    )
+  })
+
+  test('canSpendAdditionalReads enforces 25% reserve floor, unattested in-flight reads, and quota resets', async () => {
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(10_000)
+        const budget = yield* makeBrokerObservationBudget
+        expect(yield* budget.canSpendAdditionalReads(-1)).toBe(false)
+        expect(yield* budget.canSpendAdditionalReads(1.5)).toBe(false)
+        // Before any quota headers are observed, additional reads are permitted.
+        expect(yield* budget.canSpendAdditionalReads(10)).toBe(true)
+
+        let remaining = '65'
+        const source = transport(() => ({
+          headers: {
+            'x-ratelimit-limit': '200',
+            'x-ratelimit-remaining': remaining,
+            'x-ratelimit-reset': '70',
+          },
+        }))
+        const client = budget.decorate(source.client)
+        yield* budget.beginCapture
+        yield* client.get(url)
+        // Reserve floor is 50 (25% of 200). 65 - 14 = 51 > 50 (allowed), 65 - 15 = 50 <= 50 (denied).
+        expect(yield* budget.canSpendAdditionalReads(14)).toBe(true)
+        expect(yield* budget.canSpendAdditionalReads(15)).toBe(false)
+
+        // An unattested response reduces available headroom further.
+        const unattested = budget.decorate(transport(() => ({})).client)
+        yield* unattested.get(url)
+        expect(yield* budget.canSpendAdditionalReads(14)).toBe(false)
+        expect(yield* budget.canSpendAdditionalReads(13)).toBe(true)
+
+        // A 429 reset window blocks additional reads until reset passes.
+        yield* budget.observeExternal(
+          HttpClientResponse.fromWeb(
+            HttpClientRequest.get(url),
+            new Response('{}', { status: 429, headers: { 'retry-after': '20' } }),
+          ),
+        )
+        expect(yield* budget.canSpendAdditionalReads(1)).toBe(false)
+        yield* TestClock.adjust(20_000)
+        expect(yield* budget.canSpendAdditionalReads(1)).toBe(true)
       }),
     )
   })

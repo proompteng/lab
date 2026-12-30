@@ -1,12 +1,60 @@
+import { feesSettled, type XenonPolicy } from '@/tools/reports/live-profitability/evidence'
 import type { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
+import type { SessionTrading } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
 type Report = ReturnType<typeof analyzeProfitability>
 export const renderAuditJson = (report: Report) => JSON.stringify(report, null, 2)
-const money = (micros: string | null) => (micros === null ? '—' : (Number(micros) / 1_000_000).toFixed(2))
+const money = (micros: string | null, unit = '') => {
+  if (micros === null) return '—'
+  const value = BigInt(micros)
+  const cents = ((value < 0n ? -value : value) + 5_000n) / 10_000n
+  return `${value < 0n ? '-' : ''}${unit}${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`
+}
+export const dollars = (micros: string | null) => money(micros, '$')
 const bps = (value: number | null) => (value === null ? '—' : value.toFixed(2))
 const pct = (value: number | null) => (value === null ? '—' : `${(value * 100).toFixed(1)}%`)
 
 const ms = (value: number | null) => (value === null ? '—' : value.toFixed(1))
+
+const policyLabel = (policy: XenonPolicy | null) =>
+  policy === null
+    ? 'UNVERIFIED'
+    : `${policy.strategyProtocol.slice(0, 12)} / ${policy.admissionMode} / ${policy.riskMultiplier}x / ${policy.observedRanking ? 'observed' : 'baseline'}`
+
+export const renderXenonTrading = (
+  date: string,
+  { byBasket, byPolicy }: Pick<typeof SessionTrading.Type, 'byBasket' | 'byPolicy'>,
+) => {
+  if ((byBasket === undefined || byBasket.length === 0) && (byPolicy === undefined || byPolicy.length === 0)) return []
+  const amounts = (row: NonNullable<typeof byBasket>[number] | NonNullable<typeof byPolicy>[number]) =>
+    `${row.filledEntries} / ${row.entries} (${row.partiallyFilledEntries}) | ${row.fills} | ${money(row.grossRealizedMicros)} | ${money(row.directFeesMicros)} | ${money(row.afterDirectFeesMicros)} | ${money(row.tradedNotionalMicros)} |`
+  return [
+    '',
+    `### ${date} — actual trade contributions`,
+    'Basket and policy tables describe the same fills. Do not add them together. Neither allocates session cash fees.',
+    ...(byBasket === undefined || byBasket.length === 0
+      ? []
+      : [
+          '',
+          '| Basket (minute) | Tags | Entry | Protocol / admission / risk / ranking | Filled / entries (partial) | Fills | Gross $ | Direct $ | After direct $ | Traded $ |',
+          '| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |',
+          ...byBasket.map(
+            (row) =>
+              `| ${row.family} (${row.originatingMinute ?? '—'}) | ${row.tags.length === 0 ? '—' : row.tags.join(', ')} | ${row.entryKind} | ${policyLabel(row.policy)} | ${amounts(row)}`,
+          ),
+        ]),
+    ...(byPolicy === undefined || byPolicy.length === 0
+      ? []
+      : [
+          '',
+          '| Protocol / admission / risk / ranking | Admitted / evaluated | Filled / entries (partial) | Fills | Gross $ | Direct $ | After direct $ | Traded $ |',
+          '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+          ...byPolicy.map(
+            (row) => `| ${policyLabel(row.policy)} | ${row.activeAdmitted} / ${row.evaluations} | ${amounts(row)}`,
+          ),
+        ]),
+  ]
+}
 
 export const renderAuditMarkdown = ({ sessions }: Report) =>
   [
@@ -24,16 +72,30 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
         ...session.bySleeve.map((row) => ({ name: row.sleeve, ...row })),
         ...session.bySymbol.map((row) => ({ name: row.symbol, ...row })),
       ]
+      const protocols = session.strategyProtocolHashes
+      const protocolSuffix =
+        protocols !== undefined && protocols.length > 0
+          ? `; protocol${protocols.length === 1 ? '' : 's'}: ${protocols.map((h) => h.slice(0, 12)).join(', ')}`
+          : ''
       return [
         '',
         `## ${session.date} — ${session.verdict}`,
-        `Cut: ${session.asOf}; regular close: ${session.calendar?.closeAt ?? 'unknown'}.`,
+        `Cut: ${session.asOf}; regular close: ${session.calendar?.closeAt ?? 'unknown'}${protocolSuffix}.`,
         '',
-        '| Scope | Gross $ | Net $ | EOD unreal. $ | Fees $ | Traded $ | Ann. turnover | Entry filled / collar missed | Entry bp signal / ref / limit (median) | Stop filled / observed triggers | Gaps |',
-        '| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | ---: |',
+        ...(feesSettled(evidence.feeSettlementStatus)
+          ? []
+          : [`**Trading net is provisional (${evidence.feeSettlementStatus}).** The booked result is not final.`, '']),
+        ...(session.xenonAttribution === undefined
+          ? []
+          : [
+              `Ledger results deduct posted cash once at session level; last cash posting: ${evidence.lastCashFeePostedAt ?? '—'}. Operating and inference costs excluded.`,
+              '',
+            ]),
+        '| Scope | Gross $ | After direct $ | Booked result $ | EOD unreal. $ | Fees $ | Traded $ | Ann. turnover | Entry filled / collar missed | Entry bp signal / ref / limit (median) | Stop filled / observed triggers | Gaps |',
+        '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | ---: |',
         ...rows.map(
           (row) =>
-            `| ${row.name} | ${money(row.realizedMicros)} | ${money(row.netRealizedMicros)} | ${money(row.eodUnrealizedMicros)} | ${money((BigInt(row.directFeesMicros) + BigInt(row.unallocatedPostedFeesMicros)).toString())} | ${money(row.tradedNotionalMicros)} | ${pct(row.annualizedTurnoverContribution)} | ${pct(row.entryFillRate)} / ${pct(row.collarMissRate)} | ${bps(row.entryVsSignal.medianBps)} / ${bps(row.entryVsReference.medianBps)} / ${bps(row.entryVsLimit.medianBps)} | ${pct(row.stopLimitFillRate)} / ${row.observedStopCrosses} | ${row.gapThroughIncidents} |`,
+            `| ${row.name} | ${money(row.realizedMicros)} | ${money(row.afterDirectFeesMicros ?? null)} | ${money(row.netRealizedMicros)} | ${money(row.eodUnrealizedMicros)} | ${money((BigInt(row.directFeesMicros) + BigInt(row.unallocatedPostedFeesMicros)).toString())} | ${money(row.tradedNotionalMicros)} | ${pct(row.annualizedTurnoverContribution)} | ${pct(row.entryFillRate)} / ${pct(row.collarMissRate)} | ${bps(row.entryVsSignal.medianBps)} / ${bps(row.entryVsReference.medianBps)} / ${bps(row.entryVsLimit.medianBps)} | ${pct(row.stopLimitFillRate)} / ${row.observedStopCrosses} | ${row.gapThroughIncidents} |`,
         ),
         '',
         `- **${gate.cohort}** RT mean / median: ${bps(gate.meanBps)} / ${bps(gate.medianBps)} bp (${gate.samples} measured, ${gate.unmeasuredRoundTrips} unmeasured, ${gate.unmatchedFilledEntries} unmatched filled entries); < ${gate.promotionBps} bp: **${gate.promotion}**; ${gate.fullPeriodBreakevenBps} bp full-period breakeven: **${gate.fullPeriodBreakeven}**; ${gate.recentBreakevenBps} bp recent: **${gate.recentBreakeven}**.`,
@@ -46,6 +108,7 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
         `- Passes with NO_ADMISSIBLE_CUT (${session.controller.noAdmissibleCut}), CLOSE_MARKET_DATA_UNAVAILABLE (${session.controller.closeMarketDataUnavailable}) or CLOSE_WINDOW_EXPIRED (${session.controller.closeWindowExpired}).`,
         `- Alerts: ${session.alerts.join(', ') || 'none observed'}.`,
         `- Reconciliation: ${evidence.reconciliationExact === null ? 'unavailable' : evidence.reconciliationExact ? 'exact' : 'discrepancy'} at ${evidence.reconciliationAt ?? 'unknown'}; broker positions: ${evidence.brokerPositionCount ?? 'unknown'} at ${evidence.positionsAt ?? 'unknown'}; fresh EOD position evidence: ${evidence.eodEvidence ? 'yes' : 'no'}; pending fees: ${evidence.pendingFees}; working orders: ${evidence.unresolvedOrders}; unverified decisions / missing fill events / unresolved fills: ${evidence.unverifiedDecisions} / ${evidence.missingFillEvents} / ${evidence.unresolvedFills}.`,
+        `- Session fee settlement is ${evidence.feeSettlementStatus}. ${evidence.modeledSessionDateFeesMicros == null ? 'No fee estimate is available.' : `The modeled session fee estimate is $${money(evidence.modeledSessionDateFeesMicros)}.`} Ledger totals use recorded debits only.`,
         ...session.positions
           .filter(
             (row) =>
@@ -88,11 +151,11 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
               '',
               '### Xenon v2d Per-Tag Attribution',
               '',
-              '| Tag | Gross $ | Net $ | Fees $ | Traded $ | Entry filled / collar missed | Entry bp signal / ref / limit (median) | RT median bp |',
+              '| Tag | Gross $ | After direct $ | Direct fees $ | Traded $ | Entry filled / collar missed | Entry bp signal / ref / limit (median) | RT median bp |',
               '| --- | ---: | ---: | ---: | ---: | --- | --- | ---: |',
               ...session.byTag.map(
                 (row) =>
-                  `| ${row.tag} | ${money(row.realizedMicros)} | ${money(row.netRealizedMicros)} | ${money((BigInt(row.directFeesMicros) + BigInt(row.unallocatedPostedFeesMicros)).toString())} | ${money(row.tradedNotionalMicros)} | ${pct(row.entryFillRate)} / ${pct(row.collarMissRate)} | ${bps(row.entryVsSignal.medianBps)} / ${bps(row.entryVsReference.medianBps)} / ${bps(row.entryVsLimit.medianBps)} | ${bps(row.roundTrip.medianBps)} |`,
+                  `| ${row.tag} | ${money(row.realizedMicros)} | ${money(row.afterDirectFeesMicros ?? null)} | ${money(row.directFeesMicros)} | ${money(row.tradedNotionalMicros)} | ${pct(row.entryFillRate)} / ${pct(row.collarMissRate)} | ${bps(row.entryVsSignal.medianBps)} / ${bps(row.entryVsReference.medianBps)} / ${bps(row.entryVsLimit.medianBps)} | ${bps(row.roundTrip.medianBps)} |`,
               ),
             ]
           : []),
@@ -117,8 +180,7 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
           : []),
         ...(session.xenonAttribution !== undefined
           ? (() => {
-              const { byPhase, concentration, fees, jevFilter, p2SingleLegShadow, realizedPairShadow, cancellations } =
-                session.xenonAttribution
+              const { byPhase, concentration, fees, jevFilter, cancellations } = session.xenonAttribution
               const phaseRow = (label: string, p: typeof byPhase.morningOverlay) =>
                 `| ${label} | ${money(p.grossRealizedMicros)} | ${p.fills} | ${p.filledEntries} / ${p.canceledZeroFillEntries} / ${p.expiredZeroFillEntries} | ${p.uniqueSignals} (${p.entries}) | ${money(p.tradedNotionalMicros)} |`
               const unhedged = byPhase.openingBasket.unhedgedOpeningLegs
@@ -126,7 +188,7 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
                 concentration.topSymbol === null
                   ? 'unavailable'
                   : `${concentration.topSymbol} $${money(concentration.topSymbolGrossMicros)} (${pct(concentration.topSymbolShareOfGross)} of gross); ex-${concentration.topSymbol} gross $${money(concentration.grossExcludingTopSymbolMicros)}`
-              const feeText = `direct $${money(fees.directFeesMicros)}, unallocated posted $${money(fees.unallocatedPostedFeesMicros)}, pending ${fees.pendingFees} (${fees.feeSettlementStatus}); modeled session fees $${money(fees.modeledSessionDateFeesMicros)}, 2027 resumed-TAF fees $${money(fees.modeledResumedTaf2027FeesMicros)}, gross minus 2027 fees $${money(fees.grossMinusModeled2027FeesMicros)}${fees.subScopeNetExcludesUnallocatedFees ? ' — note: symbol/tag/phase rows exclude unallocated posted/pending fees' : ''}`
+              const feeText = `direct $${money(fees.directFeesMicros)}, unallocated posted $${money(fees.unallocatedPostedFeesMicros)}, pending ${fees.pendingFees} (${fees.feeSettlementStatus}); modeled session fee estimate $${money(fees.modeledSessionDateFeesMicros)}, 2027 resumed-TAF fee estimate $${money(fees.modeledResumedTaf2027FeesMicros)}, gross minus 2027 fee estimate $${money(fees.grossMinusModeled2027FeesMicros)}${fees.subScopeNetExcludesUnallocatedFees ? ' — note: symbol/tag/phase rows exclude unallocated posted/pending fees' : ''}`
               const cancelText = `${cancellations.submittedEntryOrders} submitted, ${cancellations.filledEntryOrders} filled, ${cancellations.canceledZeroFillEntryOrders} canceled zero-fill, ${cancellations.expiredZeroFillEntryOrders} expired, ${cancellations.rejectedEntryOrders} rejected${
                 cancellations.bySymbol.length === 0
                   ? ''
@@ -136,54 +198,6 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
                 jevFilter === null
                   ? 'no Jev evaluations recorded'
                   : `${jevFilter.uniqueEvaluations} unique (${jevFilter.rawEvaluations} raw), ${jevFilter.usableAnswers} usable / ${jevFilter.unusableAnswers} unusable; active ${jevFilter.activePolicy}: ${jevFilter.activeAdmitted} admitted / ${jevFilter.activeRejected} rejected; counterfactual CONVICTION: ${jevFilter.counterfactualConvictionAdmitted} admitted / ${jevFilter.counterfactualConvictionRejected} rejected; basket-hedge dropped: ${jevFilter.basketDropped}`
-              const pairLines =
-                realizedPairShadow === undefined
-                  ? []
-                  : (() => {
-                      const armRow = (label: string, arm: typeof realizedPairShadow.p2Only) =>
-                        `| ${label} | ${arm.droppedEntries} (${arm.droppedFilledEntries}/${arm.droppedUnfilledEntries}) | ${money(arm.avoidedLossGrossMicros)} | ${money(arm.foregoneGainGrossMicros)} | ${money(arm.counterfactualGrossRealizedMicros)} (${money(arm.counterfactualGrossDeltaMicros)}) | ${money(arm.counterfactualModeledSessionFeesMicros)} (${money(arm.modeledSessionFeesSavedMicros)}) | ${money(arm.counterfactualNetAfterModeledSessionFeesMicros)} | ${money(arm.counterfactualNetHoldingPostedFeesMicros)} | ${money(arm.counterfactualGrossExcludingDominantWinnerMicros)} |`
-                      const diagParts = [
-                        ...(realizedPairShadow.missingDecidedAtEntries > 0
-                          ? [`missingDecidedAt=${realizedPairShadow.missingDecidedAtEntries}`]
-                          : []),
-                        ...(realizedPairShadow.unevaluatedP2Entries > 0
-                          ? [`unevaluatedP2=${realizedPairShadow.unevaluatedP2Entries}`]
-                          : []),
-                        ...(realizedPairShadow.nonCausalDecisionEntries > 0
-                          ? [`nonCausalDecision=${realizedPairShadow.nonCausalDecisionEntries}`]
-                          : []),
-                        ...(realizedPairShadow.priorSessionCarryPositions > 0
-                          ? [`priorCarry=${realizedPairShadow.priorSessionCarryPositions}`]
-                          : []),
-                        ...(realizedPairShadow.residualOpenPositions > 0
-                          ? [`residualOpen=${realizedPairShadow.residualOpenPositions}`]
-                          : []),
-                        ...(realizedPairShadow.unattributedFills > 0
-                          ? [`unattributedFills=${realizedPairShadow.unattributedFills}`]
-                          : []),
-                        ...(realizedPairShadow.roundTripDerivationFailed ? ['roundTripDerivationFailed=true'] : []),
-                        ...(realizedPairShadow.preventedReentryUnblockedEntries > 0
-                          ? [`preventedReentryUnblocked=${realizedPairShadow.preventedReentryUnblockedEntries}`]
-                          : []),
-                        ...(realizedPairShadow.p2ReentryWindowInteractionEntries > 0
-                          ? [`p2ReentryWindowInteraction=${realizedPairShadow.p2ReentryWindowInteractionEntries}`]
-                          : []),
-                      ]
-                      const domWin =
-                        realizedPairShadow.dominantWinner.entryId === null
-                          ? 'none'
-                          : `${realizedPairShadow.dominantWinner.symbol} $${money(realizedPairShadow.dominantWinner.grossRealizedMicros)}`
-                      return [
-                        '',
-                        '| Arm | Dropped (filled/unfilled) | Avoided loss $ | Foregone gain $ | CF Gross $ (delta $) | CF Mod. Fee $ (saved $) | CF Net (Mod.) $ | CF Net (Hold Posted) $ | Ex-Dom-Winner Gross $ |',
-                        '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
-                        armRow('P2 single-leg', realizedPairShadow.p2Only),
-                        armRow('Reentry gate', realizedPairShadow.reentryOnly),
-                        armRow('Joint', realizedPairShadow.joint),
-                        '',
-                        `- **Realized P2 + reentry pair shadow (${realizedPairShadow.basis}):** overlap ${realizedPairShadow.overlap.entries} entries (${realizedPairShadow.overlap.filledEntries} filled, gross $${money(realizedPairShadow.overlap.actualGrossRealizedMicros)}); incremental net delta (modeled session fees): joint−P2 $${money(realizedPairShadow.incrementalModeledSessionNetDeltaMicros.jointOverP2)}, joint−reentry $${money(realizedPairShadow.incrementalModeledSessionNetDeltaMicros.jointOverReentry)}; dominant winner: ${domWin}${diagParts.length === 0 ? '' : `; diagnostics: ${diagParts.join(', ')}`}.`,
-                      ]
-                    })()
               return [
                 '',
                 '### Xenon Matched-Decision Attribution',
@@ -198,34 +212,8 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
                 `- **Concentration:** ${concText}.`,
                 `- **Fees & later settlement:** ${feeText}.`,
                 `- **Jev filter (matched decisions):** ${jevText}.`,
-                ...(p2SingleLegShadow === undefined
-                  ? []
-                  : [
-                      `- **P2 single-leg shadow (${p2SingleLegShadow.basis}):** ${p2SingleLegShadow.retainedEntries} retained / ${p2SingleLegShadow.droppedEntries} dropped (${p2SingleLegShadow.revisitedFilledWindowDroppedEntries} revisiting filled window, ${p2SingleLegShadow.droppedFilledEntries} filled${p2SingleLegShadow.droppedSymbols.length === 0 ? '' : `: ${p2SingleLegShadow.droppedSymbols.join(', ')}`}); actual gross $${money(p2SingleLegShadow.actualGrossRealizedMicros)}, dropped fills gross $${money(p2SingleLegShadow.droppedActualGrossRealizedMicros)}, matched counterfactual gross $${money(p2SingleLegShadow.matchedCounterfactualGrossRealizedMicros)} (delta $${money(p2SingleLegShadow.matchedCounterfactualGrossDeltaMicros)}, direct fees saved $${money(p2SingleLegShadow.matchedCounterfactualDirectFeesSavedMicros)})${p2SingleLegShadow.unevaluatedV59Entries > 0 || p2SingleLegShadow.unattributedDroppedFilledEntries > 0 ? `; unevaluated v59 entries: ${p2SingleLegShadow.unevaluatedV59Entries}, unattributed dropped fills: ${p2SingleLegShadow.unattributedDroppedFilledEntries}` : ''}.`,
-                    ]),
-                ...pairLines,
                 `- **Entry order cancellations:** ${cancelText}.`,
-              ]
-            })()
-          : []),
-        ...(session.evidenceDriftShadow !== undefined
-          ? (() => {
-              const drift = session.evidenceDriftShadow
-              const kinds = Object.entries(drift.rejectedByKind)
-                .map(([k, v]) => `${k}=${v}`)
-                .join(', ')
-              const warnings = [
-                ...(drift.unevaluatedEligibleEntries > 0
-                  ? [`unevaluated eligible: ${drift.unevaluatedEligibleEntries}`]
-                  : []),
-                ...(drift.unattributedRejectedFilledEntries > 0
-                  ? [`unattributed rejected filled: ${drift.unattributedRejectedFilledEntries}`]
-                  : []),
-                ...(drift.missingAnchorEntries > 0 ? [`missing anchors: ${drift.missingAnchorEntries}`] : []),
-              ]
-              const rate = drift.matchRate === null ? '—' : pct(drift.matchRate)
-              return [
-                `- **Evidence drift shadow (${drift.basis}, ${drift.candidateId ?? 'MIXED'}):** match ${drift.evaluatedEntries}/${drift.eligibleEntries} (${rate}); ${drift.admittedEntries} admitted (${drift.admittedUnfilledEntries} unfilled) / ${drift.rejectedEntries} rejected (${drift.rejectedFilledEntries} filled, ${drift.rejectedUnfilledEntries} unfilled${kinds === '' ? '' : `; ${kinds}`}${drift.rejectedSymbols.length === 0 ? '' : `; symbols: ${drift.rejectedSymbols.join(', ')}`}); actual gross $${money(drift.actualGrossRealizedMicros)}, rejected fills gross $${money(drift.rejectedActualGrossRealizedMicros)}, matched counterfactual gross $${money(drift.matchedCounterfactualGrossRealizedMicros)} (delta $${money(drift.matchedCounterfactualGrossDeltaMicros)}, direct fees saved $${money(drift.matchedCounterfactualDirectFeesSavedMicros)}, unallocated posted fees $${money(drift.unallocatedSessionPostedFeesMicros)})${warnings.length === 0 ? '' : `; ${warnings.join(', ')}`}.`,
+                ...renderXenonTrading(session.date, session.xenonAttribution),
               ]
             })()
           : []),

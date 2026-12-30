@@ -697,11 +697,14 @@ type InitialFillClassification =
 const isShortProtectionTag = (tag: FreshAnchorWitnessProtection['_tag']): boolean =>
   tag === 'EquityShortBracket' || tag === 'EquityShortOco' || tag === 'EquityShortStopLimit'
 
-const isPrimaryNonStopCancelReason = (reason: string): boolean =>
-  reason === 'PROFIT_TARGET' || reason === 'MAXIMUM_HOLD' || reason === 'OPPOSITE_BAND_EXIT'
+const isPrimaryNonStopReason = (reason: string | null): boolean =>
+  reason === 'PROFIT_TARGET' ||
+  reason === 'MAXIMUM_HOLD' ||
+  reason === 'OPPOSITE_BAND_EXIT' ||
+  reason === 'JEV_EXIT_ADVICE'
 
 const isKnownCancelReason = (reason: string): boolean =>
-  reason === 'PROTECTIVE_STOP' || reason === 'PROTECTION_RELEASED' || isPrimaryNonStopCancelReason(reason)
+  reason === 'PROTECTIVE_STOP' || reason === 'PROTECTION_RELEASED' || isPrimaryNonStopReason(reason)
 
 const maxInstantByNanos = (values: readonly string[]): string => {
   let latest = values[0] ?? ''
@@ -887,13 +890,10 @@ const classifyInitialFill = (
       `Closing fill ${fill.eventId} has unsupported closing strategy schema ${closure.strategySchemaVersion ?? '<null>'}`,
     )
   }
+  if (isPrimaryNonStopReason(closure.exitReason)) return Result.succeed('NON_STOP')
   switch (closure.exitReason) {
     case 'PROTECTIVE_STOP':
       return Result.succeed('PROTECTIVE_STOP_CLOSURE')
-    case 'PROFIT_TARGET':
-    case 'MAXIMUM_HOLD':
-    case 'OPPOSITE_BAND_EXIT':
-      return Result.succeed('NON_STOP')
     case 'PROTECTION_RELEASED':
       return Result.succeed('PENDING_PROTECTION_RELEASE')
     default:
@@ -946,7 +946,7 @@ const classifyProtectionReleasedFill = (
     )
   }
   const hasExplicitStopCancel = reasons.has('PROTECTIVE_STOP')
-  const nonStopReasons = [...reasons].filter(isPrimaryNonStopCancelReason)
+  const nonStopReasons = [...reasons].filter(isPrimaryNonStopReason)
   if ((hasExplicitStopCancel || hasPrecedingNativeStop) && nonStopReasons.length > 0) {
     return Result.fail(
       `PROTECTION_RELEASED closing fill ${fill.eventId} has conflicting stop and non-stop cancel reasons (${[...reasons].join(',')})`,

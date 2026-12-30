@@ -37,7 +37,6 @@ let
     "src/inference-cost-command.ts"
     "src/streaming-diagnostics-command.ts"
     "src/glitchtip-smoke-command.ts"
-    "src/jev-rehearsal-command.ts"
     "src/valkey-command.ts"
   ];
   runtimeCommands = map (entrypoint: lib.removeSuffix ".ts" (builtins.baseNameOf entrypoint)) runtimeEntrypoints ++ [
@@ -64,14 +63,14 @@ let
   ];
   # SHA-256 identity for bayn.candidate-chart-entry.behavior.v1, verified by the production executable.
   strategyBehaviorHash = "76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67";
-  # Canonical hash of the compiled bayn.jev.protocol.v59 document.
-  strategyParameterHash = "e43431d317651d08b12cca7eea5b574910208163f952bc5584f98cb70dfdae72";
+  # Canonical hash of the compiled bayn.jev.protocol.v60 document.
+  strategyParameterHash = "50138e53385cebdbadb8c0f20bac8f2611ef1255a6275f42500f15eacd204825";
   strategyName = "jev";
   # Canonical bayn.strategy-protocol.v1 identity: name, behavior, parameters, and parameter schema.
-  strategyProtocolHash = "f6b0f64f33020871a350e2e053285d614e4d85f695616bf78362b6578673d452";
-  # Canonical existing sandbox risk envelope (bayn.execution-risk-policy.v7, V7_2.5X_CAPPED) for the build-contract sentinel.
+  strategyProtocolHash = "d1a99ff4ca0bc68559b28197e59d17a96127c3ac6a9b17ada781cd490c41f95a";
+  # Canonical sandbox risk envelope (bayn.execution-risk-policy.v8) for the build-contract sentinel.
   # This records availability; runtime separately selects and verifies the account-bound activation policy.
-  executionRiskPolicyHash = "c073e713f357c757a4cbaf86e85a04d9a3473dabf7cb46b6e1465f41c03d198a";
+  executionRiskPolicyHash = "96363befba281f354faa8d9491fd104315ff29343a554c3a253dbb9df1d6f779";
   forwardPerformanceCommand = pkgs.writeShellScriptBin "bayn-forward-performance" ''
     set -eu
     root="''${BAYN_IMAGE_ROOT:-}"

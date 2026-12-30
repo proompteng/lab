@@ -360,6 +360,18 @@ const executionFunnelMetrics = (
   return [
     ...(cycleObservationAvailable
       ? [
+          ...(state.cycle.releasedStopGap === undefined
+            ? []
+            : [
+                labeledGauge(
+                  'bayn_cycle_released_stop_gap_seconds',
+                  'Oldest unconfirmed stop replacement or longest broker-timed gap completed in the last two minutes.',
+                  [
+                    { labels: { evidence: 'awaiting' }, value: state.cycle.releasedStopGap.awaitingMs / 1000 },
+                    { labels: { evidence: 'confirmed' }, value: state.cycle.releasedStopGap.confirmedMs / 1000 },
+                  ],
+                ),
+              ]),
           counter(
             'bayn_mutation_events_total',
             'Durable broker mutation event count.',

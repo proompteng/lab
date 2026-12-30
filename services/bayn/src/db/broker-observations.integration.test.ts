@@ -6,7 +6,20 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import type { ObjectContext, ObjectSharedContext } from '@restatedev/restate-sdk'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
-import { Clock, Deferred, Effect, Fiber, Layer, ManagedRuntime, Redacted, Ref, Result, Schema, Tracer } from 'effect'
+import {
+  Clock,
+  Deferred,
+  Effect,
+  Fiber,
+  Layer,
+  ManagedRuntime,
+  Redacted,
+  Ref,
+  Result,
+  Schedule,
+  Schema,
+  Tracer,
+} from 'effect'
 import { TestClock } from 'effect/testing'
 import { CurrentTransformer, type Statement } from 'effect/sql/Statement'
 
@@ -50,7 +63,7 @@ import {
   type PostgresTestTemplate,
 } from '../testing/postgres-template.test-support'
 import { config as runtimeConfig, provenance as runtimeProvenance } from '../testing/runtime-fixtures'
-import { BrokerReadErrorKind, type BrokerReadError } from '../broker/alpaca/failures'
+import { BrokerPollFailureReason, BrokerReadErrorKind, type BrokerReadError } from '../broker/alpaca/failures'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import {
   Authority,
@@ -542,7 +555,7 @@ const rolloutReadiness = (sql: PgClient.PgClient, store: ReturnType<typeof makeB
       freshness,
     }
   })
-const reserve = (sql: PgClient.PgClient, id: string, at: string) =>
+const reserve = (sql: PgClient.PgClient, id: string, at: string, occurredAt = at) =>
   Effect.gen(function* () {
     yield* sql`INSERT INTO authority_generations (generation_hash, schema_version, maximum, authority_version, activated_at)
     VALUES (${generationHash}, 'bayn.authority-generation-history.v1', 'OBSERVE', 1, ${at}) ON CONFLICT DO NOTHING`
@@ -559,7 +572,7 @@ const reserve = (sql: PgClient.PgClient, id: string, at: string) =>
     )
     yield* sql`UPDATE intents SET state = 'IO_STARTED', state_version = 3, updated_at = updated_at + interval '1 millisecond' WHERE intent_id = ${id}`
     yield* sql`INSERT INTO mutation_events (event_id, schema_version, mutation_id, intent_id, sequence, operation, event_type, request_hash, consistency_delay_ms, occurred_at)
-    VALUES (${id}, 'bayn.paper-mutation-event.v1', ${id}, ${id}, 1, 'SUBMIT', 'SUBMIT_STARTED', ${'f'.repeat(64)}, 1000, ${at})`
+    VALUES (${id}, 'bayn.paper-mutation-event.v1', ${id}, ${id}, 1, 'SUBMIT', 'SUBMIT_STARTED', ${'f'.repeat(64)}, 1000, ${occurredAt})`
   })
 
 describePostgres('Durable per-account broker observations', () => {
@@ -1171,11 +1184,11 @@ describePostgres('Durable per-account broker observations', () => {
           activeSourceRevision: revision,
         })
       } else if (blocker === 'cursor mismatch') {
-        expect(
-          Result.isFailure(
-            yield* store.recordActivityHeartbeat(activityHeartbeat(activityCursor(9))).pipe(Effect.result),
-          ),
-        ).toBe(true)
+        const mismatch = activityHeartbeat(activityCursor(9))
+        expect(yield* store.recordActivityHeartbeat(mismatch)).toEqual({
+          _tag: 'HeartbeatConflict',
+          eventId: mismatch.eventId,
+        })
       } else {
         expect(
           accepted<BrokerActivityHeartbeatReceipt>(yield* store.recordActivityHeartbeat(heartbeat)).fillFeeComplete,
@@ -1185,6 +1198,158 @@ describePostgres('Durable per-account broker observations', () => {
       expect(Result.isFailure(yield* store.readAccountActivity.pipe(Effect.result))).toBe(true)
     }),
   )
+
+  test('rejects pre-catchup, stale, and poisoned heartbeats terminally without retrying or mutating healthy state and recovers after restart', async () =>
+    run(function* (sql, store) {
+      yield* store.activate(0)
+      const identityHash = activitySession.identityHash
+      const invokeHeartbeat = (heartbeat: BrokerActivityHeartbeat) => {
+        let attempts = 0
+        const deliveries: unknown[] = []
+        const obj = makeBaynBrokerActivities(
+          {
+            controllerKey: identityHash,
+            sourceRevision: revision,
+            maxAgeMs: 60_000,
+            freshnessLeadMs: 30_000,
+            operationTimeoutMs: 30_000,
+          },
+          {
+            verify: (candidate) => Result.succeed(candidate as BrokerActivityHeartbeat),
+            cursor: () => runtime.runPromise(store.readActivityCursor),
+            record: () => Promise.reject(new Error('unexpected record')),
+            completeCatchup: () => Promise.reject(new Error('unexpected catchup')),
+            heartbeat: (_signal, ev) => runtime.runPromise(store.recordActivityHeartbeat(ev)),
+          },
+        )
+        const handlers = (
+          obj as unknown as {
+            object: { heartbeat: (ctx: ObjectContext, candidate: unknown) => Promise<unknown> }
+          }
+        ).object
+        const ctx = {
+          key: identityHash,
+          request: () => ({ attemptCompletedSignal: new AbortController().signal }),
+          run: async (name: string, action: () => Promise<unknown>) => {
+            if (name === 'retain broker activity heartbeat') attempts += 1
+            return action()
+          },
+          genericSend: (delivery: unknown) => deliveries.push(delivery),
+        } as unknown as ObjectContext
+        return Effect.tryPromise(() => handlers.heartbeat(ctx, heartbeat)).pipe(
+          Effect.result,
+          Effect.map((outcome) => ({ outcome, attempts, deliveries })),
+        )
+      }
+      const heartbeatFor = (cursor: string | null, sessionId: string, requestId: string): BrokerActivityHeartbeat => {
+        const base = activityHeartbeat(cursor)
+        return {
+          ...base,
+          session: { ...base.session, sessionId, requestId },
+          eventId: sha256(
+            `${base.session.identityHash}\nactivity-heartbeat\n${sessionId}\n${cursor ?? 'empty'}\n${base.receivedAt}`,
+          ),
+        }
+      }
+
+      // Case A1: absent cursor row
+      const absentHb = heartbeatFor(null, 'session-0', 'request-0')
+      const absent = yield* invokeHeartbeat(absentHb)
+      expect(absent.attempts).toBe(1)
+      expect(absent.deliveries).toEqual([])
+      expect(Result.isFailure(absent.outcome)).toBe(true)
+      if (Result.isFailure(absent.outcome)) {
+        expect(absent.outcome.failure.cause).toMatchObject({
+          code: 409,
+          message: 'broker activity heartbeat does not cover a caught-up durable cursor',
+        })
+      }
+      expect(
+        yield* sql`SELECT count(*)::integer AS count FROM broker_activity_cursors WHERE account_id = ${accountId}`,
+      ).toEqual([{ count: 0 }])
+
+      // Case A2: UNPROVEN after first activity before catchup
+      const e1 = activityEvent(1, 1, 'fill')
+      accepted<BrokerActivityReceipt>(yield* store.recordActivity(e1, projectBrokerActivity(e1)))
+      const unprovenHb = heartbeatFor(e1.sourceEventId, 'session-1', 'request-1')
+      const unproven = yield* invokeHeartbeat(unprovenHb)
+      expect(unproven.attempts).toBe(1)
+      expect(unproven.deliveries).toEqual([])
+      expect(Result.isFailure(unproven.outcome)).toBe(true)
+      if (Result.isFailure(unproven.outcome)) {
+        expect(unproven.outcome.failure.cause).toMatchObject({
+          code: 409,
+          message: 'broker activity heartbeat does not cover a caught-up durable cursor',
+        })
+      }
+      expect(
+        yield* sql`SELECT coverage_status, session_id, request_id, heartbeat_at FROM broker_activity_cursors WHERE account_id = ${accountId}`,
+      ).toEqual([{ coverage_status: 'UNPROVEN', session_id: null, request_id: null, heartbeat_at: null }])
+
+      // Catchup E1, activate S1, advance to E2 on S2, publish broker observation cut
+      accepted<BrokerActivityCursorState>(yield* store.recordActivityCatchup(activityCatchup([e1])))
+      const s1Hb = heartbeatFor(e1.sourceEventId, 'session-1', 'request-1')
+      expect(accepted<BrokerActivityHeartbeatReceipt>(yield* store.recordActivityHeartbeat(s1Hb)).activated).toBe(true)
+
+      const e2 = activityEvent(2, 2, 'fill')
+      accepted<BrokerActivityReceipt>(yield* store.recordActivity(e2, projectBrokerActivity(e2)))
+      const s2Hb = heartbeatFor(e2.sourceEventId, 'session-2', 'request-2')
+      expect(accepted<BrokerActivityHeartbeatReceipt>(yield* store.recordActivityHeartbeat(s2Hb)).activated).toBe(true)
+
+      const ticket = yield* claim(store)
+      yield* advanceToTicket(ticket)
+      expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBeDefined()
+      const [obsBefore] = yield* sql<{ generation: number; available: boolean }>`
+        SELECT generation, available FROM broker_observations WHERE account_id = ${accountId}`
+      const [cursorBefore] = yield* sql`
+        SELECT last_source_event_id, session_id, request_id, heartbeat_at, fill_fee_complete, coverage_status
+        FROM broker_activity_cursors WHERE account_id = ${accountId}`
+
+      // Case B: delayed stale heartbeat (S1, E1) does not disturb S2 or broker observations
+      const stale = yield* invokeHeartbeat(heartbeatFor(e1.sourceEventId, 'session-1', 'request-1'))
+      expect(stale.attempts).toBe(1)
+      expect(stale.deliveries).toEqual([])
+      expect(Result.isFailure(stale.outcome)).toBe(true)
+      if (Result.isFailure(stale.outcome)) {
+        expect(stale.outcome.failure.cause).toMatchObject({
+          code: 409,
+          message: 'broker activity heartbeat does not cover a caught-up durable cursor',
+        })
+      }
+      expect(yield* sql`SELECT generation, available FROM broker_observations WHERE account_id = ${accountId}`).toEqual(
+        [obsBefore],
+      )
+      expect(
+        yield* sql`SELECT last_source_event_id, session_id, request_id, heartbeat_at, fill_fee_complete, coverage_status
+          FROM broker_activity_cursors WHERE account_id = ${accountId}`,
+      ).toEqual([cursorBefore])
+      expect((yield* store.readAccountActivity).fills).toHaveLength(2)
+
+      // Case C: poisoned coverage rejects queued heartbeat terminally, then restart recovery restores readiness
+      const validCatchup = activityCatchup([e1, e2])
+      expect(
+        (yield* store.recordActivityCatchup({ ...validCatchup, eventId: 'f'.repeat(64), prefixHash: 'f'.repeat(64) }))
+          ._tag,
+      ).toBe('CoverageConflict')
+      const poisoned = yield* invokeHeartbeat(heartbeatFor(e2.sourceEventId, 'session-2', 'request-2'))
+      expect(poisoned.attempts).toBe(1)
+      expect(poisoned.deliveries).toEqual([])
+      expect(Result.isFailure(poisoned.outcome)).toBe(true)
+      if (Result.isFailure(poisoned.outcome)) {
+        expect(poisoned.outcome.failure.cause).toMatchObject({
+          code: 409,
+          message: 'broker activity heartbeat does not cover a caught-up durable cursor',
+        })
+      }
+
+      const recoveryCursor = accepted<BrokerActivityCursorState>(yield* store.readActivityCursor)
+      expect(recoveryCursor.caughtUp).toBe(false)
+      expect(recoveryCursor.cursor).toBe(e2.sourceEventId)
+      accepted<BrokerActivityCursorState>(yield* store.recordActivityCatchup(validCatchup))
+      const s3Hb = heartbeatFor(e2.sourceEventId, 'session-3', 'request-3')
+      expect(accepted<BrokerActivityHeartbeatReceipt>(yield* store.recordActivityHeartbeat(s3Hb)).activated).toBe(true)
+      expect((yield* store.readAccountActivity).fills).toHaveLength(2)
+    }))
 
   test('retains authenticated source equivocation, poisons readiness once and preserves the original event', async () =>
     run(function* (sql, store) {
@@ -1529,7 +1694,7 @@ describePostgres('Durable per-account broker observations', () => {
 
       // Owner activation flips broker_observations.source_revision to successor without waiting on the feed.
       yield* successor.activate(0)
-      expect(yield* successor.activityHandoffPending).toBe(true)
+      expect(yield* successor.activityHandoffStatus).toBe('AwaitReconnect')
 
       // Immediately after owner activation, successor cursor succeeds, inclusive ingest replays cleanly, and
       // heartbeat completes handoff while predecessor cursor and writes fail closed with RetiredRevision.
@@ -1558,7 +1723,7 @@ describePostgres('Durable per-account broker observations', () => {
         session: successorEvent.session,
       }
       yield* Effect.promise(() => successorActivities.heartbeat(makeCtx(), successorHeartbeat))
-      expect(yield* successor.activityHandoffPending).toBe(false)
+      expect(yield* successor.activityHandoffStatus).toBe('Ready')
       expect(yield* predecessor.readActivityCursor).toEqual({
         _tag: 'RetiredRevision',
         activeSourceRevision: successorRevision,
@@ -1698,7 +1863,7 @@ describePostgres('Durable per-account broker observations', () => {
       // Before Wave 1 broker-feed sends a heartbeat for the successor revision, full activity cut is unavailable,
       // but retained active fee witnesses still preserve feeTwo (-0.02) and feeCorrection (-0.05), excluding reversed feeOne.
       expect(Result.isFailure(yield* successor.readAccountActivity.pipe(Effect.result))).toBe(true)
-      expect(yield* successor.activityHandoffPending).toBe(true)
+      expect(yield* successor.activityHandoffStatus).toBe('AwaitReconnect')
       const rolloverState = yield* successor.readAccountActivityState
       expect(rolloverState._tag).toBe('RetainedFeesOnly')
       if (rolloverState._tag !== 'RetainedFeesOnly') throw new Error('expected RetainedFeesOnly during rollover')
@@ -1719,7 +1884,7 @@ describePostgres('Durable per-account broker observations', () => {
         },
       }
       accepted<BrokerActivityHeartbeatReceipt>(yield* successor.recordActivityHeartbeat(successorHeartbeat))
-      expect(yield* successor.activityHandoffPending).toBe(false)
+      expect(yield* successor.activityHandoffStatus).toBe('Ready')
       const readyState = yield* successor.readAccountActivityState
       expect(readyState._tag).toBe('Ready')
       if (readyState._tag !== 'Ready') throw new Error('expected Ready after successor heartbeat')
@@ -1730,9 +1895,160 @@ describePostgres('Durable per-account broker observations', () => {
       yield* sql`UPDATE broker_activity_cursors
         SET heartbeat_at = clock_timestamp() - interval '60 seconds'
         WHERE account_id = ${accountId}`
-      expect(yield* successor.activityHandoffPending).toBe(true)
+      expect(yield* successor.activityHandoffStatus).toBe('AwaitHeartbeat')
       const staleState = yield* successor.readAccountActivityState
       expect(staleState).toEqual(rolloverState)
+    }))
+
+  test('omits sessionEvidence when a second PostgreSQL session changes heartbeat during cold REPEATABLE READ materialization', async () =>
+    run(function* (sql, store) {
+      const fill = activityEvent(1, 1, 'fill')
+      const fee = nonTradeActivityEvent(2, 2, 'FEE')
+      accepted<BrokerActivityReceipt>(yield* store.recordActivity(fill, projectBrokerActivity(fill)))
+      accepted<BrokerActivityReceipt>(yield* store.recordActivity(fee, projectBrokerActivity(fee)))
+      const catchup = activityCatchup([fill, fee])
+      accepted<BrokerActivityCursorState>(yield* store.recordActivityCatchup(catchup))
+      accepted<BrokerActivityHeartbeatReceipt>(
+        yield* store.recordActivityHeartbeat(activityHeartbeat(fee.sourceEventId)),
+      )
+
+      const fillReadCompleted = yield* Deferred.make<void>()
+      const releaseTx = yield* Deferred.make<void>()
+      let intercepted = false
+      const interceptedSql = new Proxy(sql, {
+        apply: (target, thisArg, args: readonly unknown[]) => {
+          const strings = args[0] as TemplateStringsArray
+          const query = strings.join('')
+          const result = Reflect.apply(target, thisArg, args) as Effect.Effect<readonly unknown[], unknown>
+          if (!intercepted && query.includes("projection.outcome = 'FILL'")) {
+            intercepted = true
+            return result.pipe(
+              Effect.tap(() =>
+                Deferred.succeed(fillReadCompleted, undefined).pipe(Effect.andThen(Deferred.await(releaseTx))),
+              ),
+            )
+          }
+          return result
+        },
+      })
+      const reader = observationStore(interceptedSql)
+      const secondRuntime = makeRuntime(database.url)
+      try {
+        const readFiber = yield* reader.readAccountActivity.pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.await(fillReadCompleted)
+
+        const reconnectedSession = {
+          ...activitySession,
+          sessionId: 'reconnected-activity-session',
+          requestId: 'reconnected-activity-request',
+        }
+        const receivedAt = new Date().toISOString()
+        const reconnectedHeartbeat: BrokerActivityHeartbeat = {
+          _tag: 'Heartbeat',
+          schemaVersion: brokerActivityVersion,
+          eventId: sha256(
+            `${reconnectedSession.identityHash}\nactivity-heartbeat\n${reconnectedSession.sessionId}\n${fee.sourceEventId}\n${receivedAt}`,
+          ),
+          session: reconnectedSession,
+          receivedAt,
+          cursor: fee.sourceEventId,
+        }
+        yield* Effect.promise(() =>
+          secondRuntime.runPromise(
+            Effect.gen(function* () {
+              const otherSql = yield* PgClient.PgClient
+              accepted<BrokerActivityHeartbeatReceipt>(
+                yield* observationStore(otherSql).recordActivityHeartbeat(reconnectedHeartbeat),
+              )
+            }),
+          ),
+        )
+        yield* Deferred.succeed(releaseTx, undefined)
+
+        const cold = yield* Fiber.join(readFiber)
+        expect(intercepted).toBe(true)
+        expect(cold.fills).toHaveLength(1)
+        expect([...cold.feeCounts]).toEqual([['["FEE","2026-11-21","-20000","0"]', 1]])
+        expect(cold.sessionEvidence).toBeUndefined()
+
+        const warm = yield* reader.readAccountActivity
+        expect(warm.version).toBe(cold.version)
+        expect(warm.sessionEvidence).toBe(
+          brokerActivitySessionEvidence({
+            sourceRevision: revision,
+            cursor: fee.sourceEventId,
+            completionHash: catchup.completionHash,
+            sessionId: reconnectedSession.sessionId,
+            requestId: reconnectedSession.requestId,
+          }),
+        )
+      } finally {
+        yield* Effect.promise(() => secondRuntime.dispose())
+      }
+    }))
+
+  test('rejects cold REPEATABLE READ materialization with SnapshotRejected when a second PostgreSQL session advances the cursor', async () =>
+    run(function* (sql, store) {
+      const firstFill = activityEvent(1, 1, 'fill')
+      const secondFill = activityEvent(2, 2, 'fill')
+      accepted<BrokerActivityReceipt>(yield* store.recordActivity(firstFill, projectBrokerActivity(firstFill)))
+      accepted<BrokerActivityCursorState>(yield* store.recordActivityCatchup(activityCatchup([firstFill])))
+      accepted<BrokerActivityHeartbeatReceipt>(
+        yield* store.recordActivityHeartbeat(activityHeartbeat(firstFill.sourceEventId)),
+      )
+
+      const fillReadCompleted = yield* Deferred.make<void>()
+      const releaseTx = yield* Deferred.make<void>()
+      let intercepted = false
+      const interceptedSql = new Proxy(sql, {
+        apply: (target, thisArg, args: readonly unknown[]) => {
+          const strings = args[0] as TemplateStringsArray
+          const query = strings.join('')
+          const result = Reflect.apply(target, thisArg, args) as Effect.Effect<readonly unknown[], unknown>
+          if (!intercepted && query.includes("projection.outcome = 'FILL'")) {
+            intercepted = true
+            return result.pipe(
+              Effect.tap(() =>
+                Deferred.succeed(fillReadCompleted, undefined).pipe(Effect.andThen(Deferred.await(releaseTx))),
+              ),
+            )
+          }
+          return result
+        },
+      })
+      const reader = observationStore(interceptedSql)
+      const secondRuntime = makeRuntime(database.url)
+      try {
+        const readFiber = yield* reader.readAccountActivity.pipe(
+          Effect.result,
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* Deferred.await(fillReadCompleted)
+
+        yield* Effect.promise(() =>
+          secondRuntime.runPromise(
+            Effect.gen(function* () {
+              const otherSql = yield* PgClient.PgClient
+              accepted<BrokerActivityReceipt>(
+                yield* observationStore(otherSql).recordActivity(secondFill, projectBrokerActivity(secondFill)),
+              )
+            }),
+          ),
+        )
+        yield* Deferred.succeed(releaseTx, undefined)
+
+        const coldResult = yield* Fiber.join(readFiber)
+        expect(intercepted).toBe(true)
+        expect(Result.isFailure(coldResult)).toBe(true)
+        if (Result.isFailure(coldResult)) {
+          expect(coldResult.failure.pollFailureReason).toBe(BrokerPollFailureReason.SnapshotRejected)
+        }
+
+        const recovered = yield* reader.readAccountActivity
+        expect(recovered.fills).toHaveLength(2)
+      } finally {
+        yield* Effect.promise(() => secondRuntime.dispose())
+      }
     }))
 
   test('anchors startup sequence 1-3 across Wave 0 rollover, Wave 1 feed invalidation, and valid preopen', async () =>
@@ -3619,7 +3935,15 @@ describePostgres('Durable per-account broker observations', () => {
               "SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND NOT granted AND classid=$1 AND objid=$2 AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))",
               [1_111_578_958, 1],
             )
-            .pipe(Effect.repeat({ until: (rows) => rows[0]?.[0] === true, times: 100 }))
+            .pipe(
+              // Let the other connection reach PostgreSQL while the test's domain clock stays frozen.
+              Effect.repeat({
+                until: (rows) => rows[0]?.[0] === true,
+                times: 100,
+                schedule: Schedule.spaced('5 millis'),
+              }),
+              TestClock.withLive,
+            )
           expect(waiting).toEqual([[true]])
           yield* owner.executeUnprepared('COMMIT', [], undefined)
           expect(yield* Fiber.join(renewal)).toEqual({
@@ -3777,7 +4101,7 @@ describePostgres('Durable per-account broker observations', () => {
         probeProtection: async () => undefined,
         poll: async (_signal: AbortSignal, reservation: { readonly captureId: string; readonly handoff?: boolean }) => {
           if (reservation.handoff === true) {
-            expect(await runEffect(successor.activityHandoffPending)).toBe(true)
+            expect(await runEffect(successor.activityHandoffStatus)).toBe('AwaitReconnect')
             for (const notif of queuedNotifications) {
               await obsHandlers.notify(
                 makeCtx(obsDurable, `notify-${notif.eventId.slice(0, 4)}`) as unknown as ObjectSharedContext,
@@ -3789,7 +4113,7 @@ describePostgres('Durable per-account broker observations', () => {
             }
             if (mode === 'ready-handoff') {
               await runEffect(sendHeartbeatOnce())
-              expect(await runEffect(successor.activityHandoffPending)).toBe(false)
+              expect(await runEffect(successor.activityHandoffStatus)).toBe('Ready')
             }
           }
           const startedAtMs = Date.now()
@@ -4403,6 +4727,127 @@ describePostgres('Durable per-account broker observations', () => {
       })
     }))
 
+  test('representation-equivalent activity replay reconciles under original transport_event_id and preserves cut while invalid/poisoned/expired/foreign cuts fail closed', async () =>
+    run(function* (sql, predecessor) {
+      const scenario = yield* runActivityHandoverScenario(sql, predecessor, 'ready-handoff')
+      const session = scenario.successorHeartbeat.session
+      const original: BrokerActivityEvent = { ...activityEvent(2, 2, 'fill', undefined, 102), session }
+      const captureForFill = yield* scenario.deliverActivity(original, 'fill2-orig')
+      expect({ invalidations: scenario.invalidations(), hasCapture: captureForFill !== undefined }).toEqual({
+        invalidations: 1,
+        hasCapture: true,
+      })
+      const filledAt = '2026-11-21T16:00:02.123456789Z'
+      const rawOrder = Result.getOrThrow(
+        decodeOrder(filledOrderResponse(activityRef(102), 'buy', '1', filledAt, '102')),
+      )
+      yield* scenario.completeCapture(captureForFill!, 'fill2-cut', [
+        Result.getOrThrow(normalizeOrderResult(rawOrder, accountId, filledAt)),
+      ])
+      const replayedJson = JSON.stringify(
+        Object.fromEntries(Object.entries(JSON.parse(original.activityJson) as Record<string, unknown>).reverse()),
+      )
+      const replay: BrokerActivityEvent = { ...activityWithJson(original, replayedJson), session }
+      expect(replay.eventId).not.toBe(original.eventId)
+      expect(replay.contentHash).not.toBe(original.contentHash)
+
+      const reconcileDeliveries: Array<{ idempotencyKey: string; parameter: unknown }> = []
+      const runEffect = Effect.runPromiseWith(yield* Effect.context<never>())
+      const actObj = (
+        makeBaynBrokerActivities(
+          {
+            controllerKey: session.identityHash,
+            sourceRevision: session.sourceRevision,
+            maxAgeMs: 60_000,
+            freshnessLeadMs: 30_000,
+            operationTimeoutMs: 30_000,
+          },
+          {
+            verify: (candidate) => Result.succeed(candidate as BrokerActivityEvent),
+            cursor: () => runEffect(scenario.successor.readActivityCursor),
+            record: (_signal, ev) => runEffect(scenario.successor.recordActivity(ev, projectBrokerActivity(ev))),
+            completeCatchup: () => Promise.reject(new Error('unexpected catchup')),
+            heartbeat: () => Promise.reject(new Error('unexpected heartbeat')),
+          },
+        ) as unknown as { object: { ingest: (ctx: ObjectContext, candidate: unknown) => Promise<{ eventId: string }> } }
+      ).object
+      const ingestReceipt = yield* Effect.promise(() =>
+        actObj.ingest(
+          {
+            key: session.identityHash,
+            request: () => ({ id: 'act-replay-dec30', attemptCompletedSignal: new AbortController().signal }),
+            run: async (_name: string, fn: () => Promise<unknown>) => fn(),
+            genericSend: (delivery: { idempotencyKey: string; parameter: unknown }) =>
+              reconcileDeliveries.push(delivery),
+          } as unknown as ObjectContext,
+          replay,
+        ),
+      )
+      expect(ingestReceipt.eventId).toBe(replay.eventId)
+      expect(reconcileDeliveries).toEqual([
+        expect.objectContaining({
+          idempotencyKey: `broker-activity-reconcile:${original.eventId}`,
+          parameter: { eventId: original.eventId, activityEvent: true },
+        }),
+      ])
+
+      const redundantCapture = yield* scenario.drainReconcile(reconcileDeliveries[0]!.parameter, 'queued-replay')
+      const [obsRow] = yield* sql<{ snapshotHash: string }>`
+        SELECT snapshot_hash AS "snapshotHash" FROM broker_observations WHERE account_id = ${accountId}`
+      expect({
+        redundantCapture,
+        invalidations: scenario.invalidations(),
+        available: yield* scenario.successor.isSnapshotAvailable(obsRow!.snapshotHash),
+        readOk: Result.isSuccess(yield* Effect.result(scenario.successor.readForReconciliation)),
+        foreignAvailable: yield* predecessor.isSnapshotAvailable(obsRow!.snapshotHash),
+      }).toEqual({
+        redundantCapture: undefined,
+        invalidations: 1,
+        available: true,
+        readOk: true,
+        foreignAvailable: false,
+      })
+
+      // Poisoned receipt referencing the original delivery fails closed on replay.
+      yield* sql`INSERT INTO broker_activity_coverage_receipts(
+        account_id,transport_event_id,source_revision,session_id,request_id,received_at,cursor,
+        replay_from_id,replay_until_id,event_count,prefix_hash,range_request_hash,completion_hash,
+        observed_cursor,observed_event_count,observed_prefix_hash,observed_range_request_hash,
+        observed_completion_hash,status,reason
+      ) VALUES (
+        ${accountId},${original.eventId},${session.sourceRevision},${session.sessionId},${session.requestId},
+        ${original.receivedAt}::timestamptz,${original.sourceEventId},'00000000000000000000000000',
+        ${original.sourceEventId},1,${'1'.repeat(64)},${'2'.repeat(64)},${'3'.repeat(64)},
+        ${original.sourceEventId},1,${'1'.repeat(64)},${'2'.repeat(64)},${'3'.repeat(64)},
+        'POISONED','LATE_PUBLICATION'
+      )`
+      expect(yield* scenario.successor.recordActivity(replay, projectBrokerActivity(replay))).toEqual({
+        _tag: 'CoverageConflict',
+        eventId: replay.eventId,
+      })
+
+      // Expired cut and genuinely new post-publish activity both fail closed.
+      const [{ observedAt: originalObservedAt }] = yield* sql<{ observedAt: string }>`
+        SELECT observed_at::text AS "observedAt" FROM broker_observations WHERE account_id = ${accountId}`
+      yield* sql`UPDATE broker_observations SET observed_at = clock_timestamp() - interval '61 seconds'
+        WHERE account_id = ${accountId}`
+      expect(yield* scenario.successor.isSnapshotAvailable(obsRow!.snapshotHash)).toBe(false)
+      yield* sql`UPDATE broker_observations SET observed_at = ${originalObservedAt}::timestamptz
+        WHERE account_id = ${accountId}`
+      expect(yield* scenario.successor.isSnapshotAvailable(obsRow!.snapshotHash)).toBe(true)
+      const newFill: BrokerActivityEvent = { ...activityEvent(3, 3, 'fill', undefined, 103), session }
+      const newCapture = yield* scenario.deliverActivity(newFill, 'new-fill-after-replay')
+      expect({
+        invalidations: scenario.invalidations(),
+        hasCapture: newCapture !== undefined,
+        available: yield* scenario.successor.isSnapshotAvailable(obsRow!.snapshotHash),
+      }).toEqual({
+        invalidations: 2,
+        hasCapture: true,
+        available: false,
+      })
+    }))
+
   test('protection-probe quota reservation propagates through refresh into first-attempt capture without QuotaWait', async () =>
     run(function* (sql, store) {
       yield* store.activate(0)
@@ -4488,7 +4933,7 @@ describePostgres('Durable per-account broker observations', () => {
             project: () => Promise.reject(new Error('unexpected project')),
             invalidate: () => runEffect(store.invalidate),
             probeProtection: async (_signal, _cycleId, claimId) => {
-              const paidAtMs = await runEffect(store.reserveProtectionRead(command, claimId, 1_800, false))
+              const paidAtMs = await runEffect(store.reserveProtectionRead(command, claimId, 1_800, 0))
               if (paidAtMs === undefined) return undefined
               observedPaidAtMs = paidAtMs
               await runEffect(store.settleProtectionRead(claimId, paidAtMs))
@@ -4735,6 +5180,99 @@ describePostgres('Durable per-account broker observations', () => {
       expect(afterActivity.kind).toBe(BrokerReadErrorKind.ObservationPending)
       expect(afterActivity.observationFailure).toBeUndefined()
     }))
+
+  test.each([
+    'invalidate',
+    'mutation_events',
+    'jev_be30_commands',
+    'native_protection_cancel_commands',
+    'broker_events',
+    'broker_source_events',
+    'broker_activity_events',
+  ] as const)('isTicketUnfenced matches publish fence condition: %s', async (scenario) =>
+    run(function* (sql, store) {
+      yield* store.activate(0)
+      const cycleId = '2'.repeat(64)
+      const be30IntentId = 'a'.repeat(64)
+      const cancelIntentId = 'b'.repeat(64)
+      const setupAt = utcInstantFromEpochMillis(Date.now() - 10_000)
+      yield* sql`INSERT INTO authority_generations (generation_hash, schema_version, maximum, authority_version, activated_at)
+        VALUES (${generationHash}, 'bayn.authority-generation-history.v1', 'OBSERVE', 1, ${setupAt}) ON CONFLICT DO NOTHING`
+      for (const [intentId, clientOrderId] of [
+        [be30IntentId, 'unfenced-be30-client'],
+        [cancelIntentId, 'unfenced-cancel-client'],
+      ] as const) {
+        yield* sql`INSERT INTO intents (
+          intent_id, schema_version, authority_generation_hash, strategy_name, cycle_id,
+          decision_hash, policy_hash, account_id, client_order_id, symbol, side, order_type,
+          time_in_force, quantity_atoms, notional_limit_micros, limit_price_micros, state,
+          created_at, updated_at
+        ) VALUES (
+          ${intentId}, 'bayn.execution-intent.v5', ${generationHash}, 'jev', ${cycleId},
+          ${intentId}, ${'4'.repeat(64)}, ${accountId}, ${clientOrderId}, 'NVDA', 'BUY', 'LIMIT',
+          'DAY', 10000000000, 1000000000, 100000000, 'PLANNED', ${setupAt}::timestamptz, ${setupAt}::timestamptz
+        )`
+      }
+
+      const ticket = yield* claim(store)
+      yield* advanceToTicket(ticket)
+      expect(yield* store.isTicketUnfenced(ticket), `${scenario}: initially unfenced`).toBe(true)
+
+      const at = utcInstantFromEpochMillis(Date.parse(ticket.startedAt) + 10)
+      if (scenario === 'invalidate') {
+        yield* store.invalidate
+      } else if (scenario === 'mutation_events') {
+        yield* reserve(sql, '9'.repeat(64), setupAt, at)
+      } else if (scenario === 'jev_be30_commands') {
+        const command = {
+          schemaVersion: 'bayn.jev-be30.v1',
+          intentId: be30IntentId,
+          accountId,
+          requestHash: 'e'.repeat(64),
+          replacementClientOrderId: 'unfenced-be30',
+          stopPriceMicros: '100050000',
+          stopLimitPriceMicros: '100000000',
+          validUntil: utcInstantFromEpochMillis(Date.parse(at) + 5_000),
+          snapshot: { protection: { identity: { brokerOrderId: 'unfenced-stop-1' } } },
+        }
+        yield* sql`INSERT INTO jev_be30_commands (intent_id, account_id, command_hash, command, admitted_at)
+          VALUES (${be30IntentId}, ${accountId}, ${'f'.repeat(64)}, ${sql.json(command)}, ${at}::timestamptz)`
+      } else if (scenario === 'native_protection_cancel_commands') {
+        yield* sql`INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, reanchor)
+          VALUES (${cancelIntentId}, ${accountId}, 'unfenced-cancel-stop', ${ticket.startedAt}::timestamptz + interval '10 milliseconds', false)`
+      } else if (scenario === 'broker_events') {
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`INSERT INTO broker_events (event_id, schema_version, content_hash, event_kind, broker, account_id,
+              source_event_id, source_sequence, occurred_at, observed_at)
+              VALUES (${'7'.repeat(64)}, 'bayn.paper-broker-event.v1', ${'7'.repeat(64)}, 'FILL', 'ALPACA',
+              ${accountId}, 'unfenced-fill', 1, ${at}, ${at})`
+            yield* sql`INSERT INTO fills (event_id, account_id, schema_version, fill_id, broker_order_id, client_order_id,
+              symbol, side, quantity_atoms, price_atoms, fee_micros, source_timestamp)
+              VALUES (${'7'.repeat(64)}, ${accountId}, 'bayn.fill.v2', 'unfenced-fill', 'unfenced-order', 'unfenced-client',
+              'NVDA', 'BUY', '1000000000', '100000000000', '0', ${at.replace('Z', '000000Z')})`
+          }),
+        )
+      } else if (scenario === 'broker_source_events') {
+        yield* sql`INSERT INTO broker_source_events (account_id, event_id, source_revision, received_at, recorded_at, event_kind)
+          VALUES (${accountId}, ${'8'.repeat(64)}, ${revision}, ${at}::timestamptz, clock_timestamp() + interval '10 milliseconds', 'LEGACY_RECEIPT')`
+      } else {
+        const act = activityEvent(19, 19, 'fill')
+        yield* sql`INSERT INTO broker_activity_events (
+          account_id, source_event_id, transport_event_id, source_event_hash, source_revision,
+          ref_id, previous_ref_id, activity_type, session_id, request_id, received_at, recorded_at, activity_json
+        ) VALUES (
+          ${accountId}, ${act.sourceEventId}, ${act.eventId}, ${act.contentHash}, ${revision},
+          ${act.refId}, NULL, ${act.activityType}, ${act.session.sessionId}, ${act.session.requestId},
+          ${act.receivedAt}::timestamptz, clock_timestamp() + interval '10 milliseconds', ${act.activityJson}
+        )`
+      }
+
+      expect(yield* store.isTicketUnfenced(ticket), `${scenario}: fenced after event`).toBe(false)
+      expect(yield* store.publish(ticket, snapshot(ticket), 0), `${scenario}: publish rejected`).toBeUndefined()
+      yield* store.failed(ticket, 0)
+    }),
+  )
 
   test.each([
     'terminal-submit-accepted',
@@ -5032,7 +5570,8 @@ describePostgres('Durable per-account broker observations', () => {
         // Place a non-exempt mutation BETWEEN poll_started_at and the exempt terminal RECOVERY_FOUND
         // so the ordered DESC LIMIT 1 probe must skip the exempt newest row and still reject.
         const otherIntentId = '9'.repeat(64)
-        yield* reserve(sql, otherIntentId, afterPoll)
+        // Only the mutation belongs after the poll. Its risk decision must already be valid on the database clock.
+        yield* reserve(sql, otherIntentId, setupAt, afterPoll)
       }
 
       const [obsAfter] = yield* sql<{ available: boolean }>`
@@ -5066,4 +5605,468 @@ describePostgres('Durable per-account broker observations', () => {
       expect(err.kind).toBe(BrokerReadErrorKind.ObservationPending)
     }),
   )
+
+  test('Dec 29 race: queued refresh and source reconciles preserve a fresh covering cut behind quota wait', async () =>
+    run(function* (sql, store) {
+      yield* store.activate(0)
+      const generationHash = '8'.repeat(64)
+      const cycleId = '2'.repeat(64)
+      const intentId = 'a'.repeat(64)
+      const oldSnapshotHash = 'b'.repeat(64)
+      const setupAt = utcInstantFromEpochMillis(Date.now() - 10_000)
+      const cancelAt = utcInstantFromEpochMillis(Date.now() - 3_000)
+      const receiptAt = utcInstantFromEpochMillis(Date.now() - 1_500)
+      yield* sql`INSERT INTO authority_generations (generation_hash, schema_version, maximum, authority_version, activated_at)
+        VALUES (${generationHash}, 'bayn.authority-generation-history.v1', 'OBSERVE', 1, ${setupAt}::timestamptz)`
+      yield* sql`INSERT INTO intents (
+        intent_id, schema_version, authority_generation_hash, strategy_name, cycle_id,
+        decision_hash, policy_hash, account_id, client_order_id, symbol, side, order_type,
+        time_in_force, quantity_atoms, notional_limit_micros, limit_price_micros, state,
+        created_at, updated_at
+      ) VALUES (
+        ${intentId}, 'bayn.execution-intent.v5', ${generationHash}, 'jev', ${cycleId},
+        ${intentId}, ${'4'.repeat(64)}, ${accountId}, 'dec29-smh-cancel', 'SMH', 'SELL', 'LIMIT',
+        'DAY', 10000000000, 1000000000, 100000000, 'PLANNED', ${setupAt}::timestamptz, ${setupAt}::timestamptz
+      )`
+      yield* sql`INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, reanchor)
+        VALUES (${intentId}, ${accountId}, 'dec29-stop-order', ${cancelAt}::timestamptz, false)`
+      yield* sql`INSERT INTO native_protection_cancel_receipts (
+        intent_id, account_id, broker_order_id, requested_at,
+        request_hash, request_id, response_status, response_content_hash, observed_at
+      ) VALUES (
+        ${intentId}, ${accountId}, 'dec29-stop-order', ${cancelAt}::timestamptz,
+        ${'5'.repeat(64)}, 'dec29-cancel-req', 204, ${'6'.repeat(64)}, ${receiptAt}::timestamptz
+      )`
+      const notif1 = { eventId: '1'.repeat(64), receivedAt: cancelAt }
+      const notif2 = { eventId: '2'.repeat(64), receivedAt: receiptAt }
+      for (const notif of [notif1, notif2]) {
+        yield* sql`INSERT INTO broker_source_events (
+          account_id, event_id, source_revision, received_at, recorded_at, event_kind, session_id, notification
+        ) VALUES (
+          ${accountId}, ${notif.eventId}, ${revision}, ${notif.receivedAt}::timestamptz,
+          ${notif.receivedAt}::timestamptz, 'TradeUpdate', 'dec29-session', '{}'::jsonb
+        )`
+      }
+
+      const futureQuotaMs = Date.now() + 17_000
+      const freshTicket = yield* claim(store)
+      yield* advanceToTicket(freshTicket)
+      const freshValue = snapshot(freshTicket)
+      const freshHash = yield* store.publish(freshTicket, freshValue, futureQuotaMs)
+      expect(freshHash).toBeDefined()
+      if (freshHash === undefined) throw new Error('expected fresh publication')
+      expect(yield* store.isMutationRefreshCovered(freshHash)).toBe(true)
+
+      const controllerKey = activitySession.identityHash
+      const runEffect = Effect.runPromiseWith(yield* Effect.context<never>())
+      let invalidations = 0
+      const deliveries: Array<{ service: string; method: string }> = []
+      const durable = new Map<string, unknown>([
+        [
+          'observation',
+          {
+            sourceRevision: revision,
+            epoch: 1,
+            sequence: 1,
+            captureScheduled: false,
+            nextCaptureNotBeforeMs: futureQuotaMs,
+            lastSnapshotHash: freshHash,
+            lastObservedAt: freshTicket.startedAt,
+          },
+        ],
+      ])
+      const obsHandlers = (
+        makeBaynBrokerObservations(
+          {
+            controllerKey,
+            sourceRevision: revision,
+            maxAgeMs: 60_000,
+            freshnessLeadMs: 30_000,
+            operationTimeoutMs: 30_000,
+          },
+          {
+            verifyNotification: () => {
+              throw new Error('unexpected verifyNotification')
+            },
+            activate: () => Promise.reject(new Error('unexpected activate')),
+            recordNotification: () => Promise.reject(new Error('unexpected recordNotification')),
+            isNotificationCovered: (signal, eventId) =>
+              runEffect(store.isNotificationCovered(eventId)).then((v) => {
+                void signal
+                return v
+              }),
+            isSourceNotificationCovered: (_signal, snapshotHash, eventId) =>
+              runEffect(store.isSourceNotificationCovered(snapshotHash, eventId)),
+            isMutationRefreshCovered: (_signal, snapshotHash) =>
+              runEffect(store.isMutationRefreshCovered(snapshotHash)),
+            isActivityHeartbeatCovered: async () => false,
+            project: () => Promise.reject(new Error('unexpected project')),
+            invalidate: () => {
+              invalidations += 1
+              return runEffect(store.invalidate)
+            },
+            probeProtection: async () => undefined,
+            poll: () => Promise.reject(new Error('unexpected poll')),
+          },
+        ) as unknown as {
+          object: {
+            refresh: (ctx: unknown, input: unknown) => Promise<void>
+            reconcile: (ctx: unknown, input: unknown) => Promise<void>
+          }
+        }
+      ).object
+      let req = 0
+      const ctx = {
+        key: controllerKey,
+        date: { now: async () => Date.now() },
+        console: { warn: () => undefined },
+        request: () => ({ id: `dec29-req-${++req}`, attemptCompletedSignal: new AbortController().signal }),
+        get: async (key: string) => durable.get(key) ?? null,
+        set: (key: string, value: unknown) => durable.set(key, value),
+        clear: (key: string) => durable.delete(key),
+        run: async (_name: string, action: () => Promise<unknown>) => action(),
+        sleep: async () => undefined,
+        genericSend: (delivery: { service: string; method: string }) => deliveries.push(delivery),
+      }
+
+      yield* Effect.promise(() =>
+        obsHandlers.refresh(ctx, { sourceRevision: revision, cycleId, supersededSnapshotHash: oldSnapshotHash }),
+      )
+      yield* Effect.promise(() => obsHandlers.reconcile(ctx, { eventId: notif1.eventId }))
+      yield* Effect.promise(() => obsHandlers.reconcile(ctx, { eventId: notif2.eventId }))
+
+      expect(invalidations).toBe(0)
+      expect(deliveries).toEqual([])
+      expect(yield* store.readState).toEqual(observedBrokerState(snapshot(freshTicket)))
+      const rec = yield* store.readForReconciliation
+      expect(rec.cut.snapshotHash).toBe(freshHash)
+    }))
+
+  test('isMutationRefreshCovered checks hash, availability, revision, expiry, and admits readOnlyTerminalSubmitRecovery', async () =>
+    run(function* (sql, store) {
+      yield* store.activate(0)
+      const { ticket: freshTicket, value: freshValue } = yield* publishFresh(store)
+      const freshHash = Result.getOrThrow(canonicalHashV1Result(freshValue))
+      expect(yield* store.isMutationRefreshCovered(freshHash)).toBe(true)
+      expect(yield* store.isMutationRefreshCovered('f'.repeat(64))).toBe(false)
+
+      // available = false
+      yield* sql`UPDATE broker_observations SET available = false WHERE account_id = ${accountId}`
+      expect(yield* store.isMutationRefreshCovered(freshHash)).toBe(false)
+      yield* sql`UPDATE broker_observations SET available = true WHERE account_id = ${accountId}`
+      expect(yield* store.isMutationRefreshCovered(freshHash)).toBe(true)
+
+      // foreign sourceRevision
+      const foreignStore = makeBrokerObservationStore(sql, accountId, 'f'.repeat(40), 60_000, valkeyFixture().cache)
+      expect(yield* foreignStore.isMutationRefreshCovered(freshHash)).toBe(false)
+
+      // expired cut
+      yield* sql`UPDATE broker_observations SET observed_at = clock_timestamp() - interval '61 seconds'
+        WHERE account_id = ${accountId}`
+      expect(yield* store.isMutationRefreshCovered(freshHash)).toBe(false)
+      yield* sql`UPDATE broker_observations SET observed_at = ${freshTicket.startedAt}::timestamptz
+        WHERE account_id = ${accountId}`
+      expect(yield* store.isMutationRefreshCovered(freshHash)).toBe(true)
+
+      // Exempt readOnlyTerminalSubmitRecovery RECOVERY_FOUND mutation keeps isMutationRefreshCovered = true.
+      const [obsFence] = yield* sql<{ notification_fence_at: Date }>`
+        SELECT notification_fence_at FROM broker_observations WHERE account_id = ${accountId}
+      `
+      const wellBefore = utcInstantFromEpochMillis(obsFence!.notification_fence_at.getTime() - 5_000)
+      const orderObservedAt = utcInstantFromEpochMillis(obsFence!.notification_fence_at.getTime() - 2_000)
+      const afterComplete = utcInstantFromEpochMillis(Date.parse(freshTicket.startedAt) + 5_000)
+      const intentId = 'a'.repeat(64)
+      yield* reserve(sql, intentId, wellBefore, wellBefore)
+      yield* sql`UPDATE intents SET state = 'ACKNOWLEDGED', state_version = 4,
+        updated_at = updated_at + interval '1 millisecond' WHERE intent_id = ${intentId}`
+      yield* sql`UPDATE intents SET state = 'TERMINAL', terminal_outcome = 'FILLED', state_version = 5,
+        updated_at = updated_at + interval '1 millisecond' WHERE intent_id = ${intentId}`
+      yield* sql`INSERT INTO mutation_events (
+        event_id, schema_version, intent_id, mutation_id, sequence, operation, event_type,
+        request_hash, consistency_delay_ms, broker_order_id, occurred_at
+      ) VALUES (
+        ${'4'.padStart(64, 'a')}, 'bayn.paper-mutation-event.v1', ${intentId}, ${intentId}, 2, 'SUBMIT', 'SUBMIT_ACCEPTED',
+        ${'f'.repeat(64)}, 1000, 'cov-order-1', ${wellBefore}::timestamptz
+      )`
+      const orderEventId = 'b'.padStart(64, 'c')
+      const canonicalOrderUpdatedAt = orderObservedAt.replace(/\.(\d{3})Z$/, '.$1000000Z')
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* sql`INSERT INTO broker_events (
+            event_id, schema_version, content_hash, normalized_content_hash, event_kind, broker,
+            account_id, source_event_id, source_sequence, occurred_at, observed_at
+          ) VALUES (
+            ${orderEventId}, 'bayn.paper-broker-event.v1', ${orderEventId}, ${orderEventId},
+            'ORDER', 'ALPACA', ${accountId}, ${`order:cov-order-1:${orderObservedAt}`}, 100,
+            ${orderObservedAt}::timestamptz, ${orderObservedAt}::timestamptz
+          )`
+          yield* sql`INSERT INTO orders (
+            event_id, account_id, schema_version, broker_order_id, client_order_id, intent_id, symbol, side,
+            order_type, time_in_force, quantity_atoms, filled_quantity_atoms, limit_price_micros,
+            parent_broker_order_id, status, broker_updated_at
+          ) VALUES (
+            ${orderEventId}, ${accountId}, 'bayn.order.v3', 'cov-order-1', ${intentId.slice(0, 32)}, ${intentId},
+            'AAPL', 'BUY', 'LIMIT', 'DAY', 1000000, 1000000, 1000000000000, NULL, 'FILLED', ${canonicalOrderUpdatedAt}
+          )`
+        }),
+      )
+      yield* sql`UPDATE broker_observations SET financial_reconciliation_fence_at = notification_fence_at
+        WHERE account_id = ${accountId}`
+      yield* sql`INSERT INTO mutation_events (
+        event_id, schema_version, intent_id, mutation_id, sequence, operation, event_type,
+        request_hash, consistency_delay_ms, broker_order_id, occurred_at
+      ) VALUES (
+        ${'c'.padStart(64, 'd')}, 'bayn.paper-mutation-event.v1', ${intentId}, ${intentId}, 3, 'SUBMIT', 'RECOVERY_FOUND',
+        ${'f'.repeat(64)}, 1000, 'cov-order-1', ${afterComplete}::timestamptz
+      )`
+      expect(yield* store.isMutationRefreshCovered(freshHash)).toBe(true)
+    }))
+
+  test.each([
+    'near-mutation',
+    'near-be30',
+    'near-cancel-command',
+    'near-cancel-receipt',
+    'newer-broker-event',
+    'newer-source-event',
+    'newer-activity-event',
+  ] as const)('isMutationRefreshCovered rejects uncovered cut when %s exists', async (scenario) =>
+    run(function* (sql, store) {
+      yield* store.activate(0)
+      const { ticket: freshTicket, value: freshValue } = yield* publishFresh(store)
+      const freshHash = Result.getOrThrow(canonicalHashV1Result(freshValue))
+      expect(yield* store.isMutationRefreshCovered(freshHash)).toBe(true)
+
+      const [obsFence] = yield* sql<{ notification_fence_at: Date }>`
+        SELECT notification_fence_at FROM broker_observations WHERE account_id = ${accountId}
+      `
+      const nearFenceAt = utcInstantFromEpochMillis(obsFence!.notification_fence_at.getTime() - 500)
+      const wellBefore = utcInstantFromEpochMillis(obsFence!.notification_fence_at.getTime() - 5_000)
+      const afterComplete = utcInstantFromEpochMillis(Date.parse(freshTicket.startedAt) + 5_000)
+      const intentId = 'a'.repeat(64)
+
+      if (scenario === 'near-mutation') {
+        yield* reserve(sql, intentId, wellBefore, nearFenceAt)
+      } else if (scenario === 'near-be30') {
+        yield* reserve(sql, intentId, wellBefore, wellBefore)
+        const be30Command = {
+          schemaVersion: 'bayn.jev-be30.v1',
+          intentId,
+          accountId,
+          requestHash: 'c'.repeat(64),
+          replacementClientOrderId: 'cov-be30-replace',
+          stopPriceMicros: '100050000',
+          stopLimitPriceMicros: '100000000',
+          validUntil: utcInstantFromEpochMillis(Date.parse(nearFenceAt) + 5_000),
+          snapshot: { protection: { identity: { brokerOrderId: 'cov-be30-stop-1' } } },
+        }
+        yield* sql`INSERT INTO jev_be30_commands (intent_id, account_id, command_hash, command, admitted_at)
+          VALUES (${intentId}, ${accountId}, ${'6'.repeat(64)}, ${sql.json(be30Command)}, ${nearFenceAt}::timestamptz)`
+      } else if (scenario === 'near-cancel-command') {
+        yield* reserve(sql, intentId, wellBefore, wellBefore)
+        yield* sql`INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, reanchor)
+          VALUES (${intentId}, ${accountId}, 'cov-stop-1', ${nearFenceAt}::timestamptz, false)`
+      } else if (scenario === 'near-cancel-receipt') {
+        yield* reserve(sql, intentId, wellBefore, wellBefore)
+        yield* sql`INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, reanchor)
+          VALUES (${intentId}, ${accountId}, 'cov-stop-1', ${wellBefore}::timestamptz, false)`
+        yield* sql`INSERT INTO native_protection_cancel_receipts (
+          intent_id, account_id, broker_order_id, requested_at,
+          request_hash, request_id, response_status, response_content_hash, observed_at
+        ) VALUES (
+          ${intentId}, ${accountId}, 'cov-stop-1', ${wellBefore}::timestamptz,
+          ${'7'.repeat(64)}, 'cov-cancel-req', 204, ${'8'.repeat(64)}, ${nearFenceAt}::timestamptz
+        )`
+      } else if (scenario === 'newer-broker-event') {
+        yield* reserve(sql, intentId, wellBefore, wellBefore)
+        const newerEventId = '9'.padStart(64, 'a')
+        const canonicalNewerUpdatedAt = afterComplete.replace(/\.(\d{3})Z$/, '.$1000000Z')
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`INSERT INTO broker_events (
+              event_id, schema_version, content_hash, normalized_content_hash, event_kind, broker,
+              account_id, source_event_id, source_sequence, occurred_at, observed_at
+            ) VALUES (
+              ${newerEventId}, 'bayn.paper-broker-event.v1', ${newerEventId}, ${newerEventId},
+              'ORDER', 'ALPACA', ${accountId}, ${`order:cov-newer-order:${afterComplete}`}, 99, ${afterComplete}::timestamptz, ${afterComplete}::timestamptz
+            )`
+            yield* sql`INSERT INTO orders (
+              event_id, account_id, schema_version, broker_order_id, client_order_id, intent_id, symbol, side,
+              order_type, time_in_force, quantity_atoms, filled_quantity_atoms, limit_price_micros,
+              parent_broker_order_id, status, broker_updated_at
+            ) VALUES (
+              ${newerEventId}, ${accountId}, 'bayn.order.v3', 'cov-newer-order', ${intentId.slice(0, 32)}, ${intentId},
+              'AAPL', 'BUY', 'LIMIT', 'DAY', 1000000, 0, 1000000000000, NULL, 'NEW', ${canonicalNewerUpdatedAt}
+            )`
+          }),
+        )
+      } else if (scenario === 'newer-source-event') {
+        yield* sql`INSERT INTO broker_source_events (
+          account_id, event_id, source_revision, received_at, recorded_at, event_kind, session_id, notification
+        ) VALUES (
+          ${accountId}, ${'a'.padStart(64, 'b')}, ${revision}, ${afterComplete}::timestamptz,
+          ${afterComplete}::timestamptz, 'TradeUpdate', 'cov-session', '{}'::jsonb
+        )`
+      } else {
+        const act = activityEvent(7, 7, 'fill')
+        yield* sql`INSERT INTO broker_activity_events (
+          account_id, source_event_id, transport_event_id, source_event_hash, source_revision,
+          ref_id, previous_ref_id, activity_type, session_id, request_id, received_at, recorded_at, activity_json
+        ) VALUES (
+          ${accountId}, ${act.sourceEventId}, ${act.eventId}, ${act.contentHash}, ${revision},
+          ${act.refId}, NULL, ${act.activityType}, ${act.session.sessionId}, ${act.session.requestId},
+          ${act.receivedAt}::timestamptz, ${afterComplete}::timestamptz, ${act.activityJson}
+        )`
+      }
+
+      expect(yield* store.isMutationRefreshCovered(freshHash)).toBe(false)
+    }),
+  )
+
+  test('native_protection_cancel_receipts.observed_at fences begin, publish, availableProjection, and isMutationRefreshCovered', async () =>
+    run(function* (sql, store) {
+      yield* store.activate(0)
+      const generationHash = '8'.repeat(64)
+      const cycleId = '2'.repeat(64)
+      const intentId = 'a'.repeat(64)
+      const oldCmdAt = utcInstantFromEpochMillis(Date.now() - 5_000)
+      yield* sql`INSERT INTO authority_generations (generation_hash, schema_version, maximum, authority_version, activated_at)
+        VALUES (${generationHash}, 'bayn.authority-generation-history.v1', 'OBSERVE', 1, ${oldCmdAt}::timestamptz)`
+      yield* sql`INSERT INTO intents (
+        intent_id, schema_version, authority_generation_hash, strategy_name, cycle_id,
+        decision_hash, policy_hash, account_id, client_order_id, symbol, side, order_type,
+        time_in_force, quantity_atoms, notional_limit_micros, limit_price_micros, state,
+        created_at, updated_at
+      ) VALUES (
+        ${intentId}, 'bayn.execution-intent.v5', ${generationHash}, 'jev', ${cycleId},
+        ${intentId}, ${'4'.repeat(64)}, ${accountId}, 'rcpt-fence-client', 'SMH', 'SELL', 'LIMIT',
+        'DAY', 10000000000, 1000000000, 100000000, 'PLANNED', ${oldCmdAt}::timestamptz, ${oldCmdAt}::timestamptz
+      )`
+      yield* sql`INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, reanchor)
+        VALUES (${intentId}, ${accountId}, 'rcpt-stop-1', ${oldCmdAt}::timestamptz, false)`
+
+      const inFlight = yield* claim(store)
+      yield* advanceToTicket(inFlight)
+      const receiptAt = utcInstantFromEpochMillis(Date.parse(inFlight.startedAt) + 10)
+      yield* sql`INSERT INTO native_protection_cancel_receipts (
+        intent_id, account_id, broker_order_id, requested_at,
+        request_hash, request_id, response_status, response_content_hash, observed_at
+      ) VALUES (
+        ${intentId}, ${accountId}, 'rcpt-stop-1', ${oldCmdAt}::timestamptz,
+        ${'5'.repeat(64)}, 'rcpt-fence-req', 204, ${'6'.repeat(64)}, ${receiptAt}::timestamptz
+      )`
+
+      // In-flight capture claimed before receipt observed_at cannot publish.
+      expect(yield* store.publish(inFlight, snapshot(inFlight), 0)).toBeUndefined()
+
+      // begin() must wait until receipt.observed_at + mutationConsistencyDelayMs even though requested_at is 5s old.
+      const waitingBegin = yield* store.begin(`rcpt-wait-${randomUUID()}`, 0)
+      expect(waitingBegin.status).toBe(BrokerObservationClaimStatus.QuotaWait)
+      if (waitingBegin.status === BrokerObservationClaimStatus.QuotaWait) {
+        expect(waitingBegin.nextPollNotBeforeMs).toBeGreaterThanOrEqual(Date.parse(receiptAt) + 1_000)
+      }
+
+      // Wait past receipt.observed_at + mutationConsistencyDelayMs, then publish a cut whose
+      // poll_started_at <= receipt.observed_at; it must be rejected as ObservationPending and
+      // isMutationRefreshCovered must return false.
+      yield* sql`SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM
+        ${receiptAt}::timestamptz + interval '1020 milliseconds' - clock_timestamp())))`
+      const { ticket: freshTicket, value: freshValue } = yield* publishFresh(store)
+      const freshHash = Result.getOrThrow(canonicalHashV1Result(freshValue))
+      void freshTicket
+      yield* sql`UPDATE broker_observations
+        SET poll_started_at = ${receiptAt}::timestamptz - interval '5 milliseconds'
+        WHERE account_id = ${accountId}`
+      const stateErr = yield* Effect.flip(store.readState)
+      expect(stateErr.kind).toBe(BrokerReadErrorKind.ObservationPending)
+      const recErr = yield* Effect.flip(store.readForReconciliation)
+      expect(recErr.kind).toBe(BrokerReadErrorKind.ObservationPending)
+      expect(yield* store.isMutationRefreshCovered(freshHash)).toBe(false)
+    }))
+
+  test('failed restores attested protection allowance across invalidation while keeping single-use and generation guards', async () =>
+    run(function* (sql, store) {
+      yield* store.activate(0)
+      const expiresAtMs = Date.now() + 60_000
+      const allowance = { expiresAtMs, requestCostMs: 600 }
+      const generationHash = '8'.repeat(64)
+      const cycleId = '2'.repeat(64)
+      const command = {
+        intentId: 'a'.repeat(64),
+        accountId,
+        brokerOrderId: 'stop-restore-1',
+        requestedAt: utcInstantFromEpochMillis(Date.now() - 1_000),
+      }
+      yield* sql`INSERT INTO authority_generations (generation_hash, schema_version, maximum, authority_version, activated_at)
+        VALUES (${generationHash}, 'bayn.authority-generation-history.v1', 'OBSERVE', 1, ${command.requestedAt}::timestamptz)`
+      yield* sql`INSERT INTO intents (
+        intent_id, schema_version, authority_generation_hash, strategy_name, cycle_id,
+        decision_hash, policy_hash, account_id, client_order_id, symbol, side, order_type,
+        time_in_force, quantity_atoms, notional_limit_micros, limit_price_micros, state,
+        created_at, updated_at
+      ) VALUES (
+        ${command.intentId}, 'bayn.execution-intent.v5', ${generationHash}, 'jev', ${cycleId},
+        ${command.intentId}, ${'4'.repeat(64)}, ${accountId}, 'restore-allowance-client', 'SMH', 'SELL', 'LIMIT',
+        'DAY', 10000000000, 1000000000, 100000000, 'PLANNED', ${command.requestedAt}::timestamptz, ${command.requestedAt}::timestamptz
+      )`
+      yield* sql`INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, reanchor)
+        VALUES (${command.intentId}, ${accountId}, ${command.brokerOrderId}, ${command.requestedAt}::timestamptz, false)`
+      yield* sql`INSERT INTO native_protection_cancel_receipts (
+        intent_id, account_id, broker_order_id, requested_at,
+        request_hash, request_id, response_status, response_content_hash, observed_at
+      ) VALUES (
+        ${command.intentId}, ${accountId}, ${command.brokerOrderId}, ${command.requestedAt}::timestamptz,
+        ${'5'.repeat(64)}, 'restore-allowance-req', 204, ${'6'.repeat(64)}, ${command.requestedAt}::timestamptz
+      )`
+
+      // 1. Concurrent invalidation bumps generation while leaving quota_generation equal to the failed ticket.
+      const invalidatedTicket = yield* claim(store)
+      yield* store.invalidate
+      yield* store.failed(invalidatedTicket, Date.now() + 18_000, allowance)
+      const [restoredRow] = yield* sql<{ readonly expires_at: Date | null; readonly cost_ms: number | null }>`
+        SELECT protection_read_expires_at AS expires_at, protection_read_cost_ms AS cost_ms
+        FROM broker_observations WHERE account_id = ${accountId}
+      `
+      expect(restoredRow?.expires_at?.getTime()).toBe(expiresAtMs)
+      expect(restoredRow?.cost_ms).toBe(600)
+
+      // Single-use claim succeeds once and rejects a duplicate claim.
+      const firstPaidAt = yield* store.reserveProtectionRead(command, 'restore-claim-1', 1_800, 0)
+      expect(firstPaidAt).toBeDefined()
+      expect(yield* store.reserveProtectionRead(command, 'restore-claim-2', 1_800, 0)).toBeUndefined()
+
+      // 2. While protection_read_claim_id is held, failed() never overwrites the allowance fields.
+      yield* store.failed(invalidatedTicket, Date.now() + 19_000, {
+        expiresAtMs: expiresAtMs + 5_000,
+        requestCostMs: 700,
+      })
+      const [heldRow] = yield* sql<{ readonly expires_at: Date | null; readonly claim_id: string | null }>`
+        SELECT protection_read_expires_at AS expires_at, protection_read_claim_id AS claim_id
+        FROM broker_observations WHERE account_id = ${accountId}
+      `
+      expect(heldRow?.expires_at).toBeNull()
+      expect(heldRow?.claim_id).toBe('restore-claim-1')
+      yield* store.settleProtectionRead('restore-claim-1', Date.now() + 19_000)
+
+      // 3. Omitting protectionAllowance leaves allowance NULL (fails closed).
+      yield* sql`UPDATE broker_observations SET next_poll_not_before = date_trunc('milliseconds', clock_timestamp()) - interval '1 second'
+        WHERE account_id = ${accountId}`
+      const secondTicket = yield* claim(store)
+      yield* store.failed(secondTicket, Date.now() + 20_000)
+      const [clearedRow] = yield* sql<{ readonly expires_at: Date | null }>`
+        SELECT protection_read_expires_at AS expires_at FROM broker_observations WHERE account_id = ${accountId}
+      `
+      expect(clearedRow?.expires_at).toBeNull()
+
+      // 4. Stale quota_generation from an older ticket cannot restore allowance after a newer capture begins.
+      yield* sql`UPDATE broker_observations SET next_poll_not_before = date_trunc('milliseconds', clock_timestamp()) - interval '1 second'
+        WHERE account_id = ${accountId}`
+      const newerTicket = yield* claim(store)
+      expect(newerTicket.generation).toBeGreaterThan(secondTicket.generation)
+      yield* store.failed(secondTicket, Date.now() + 21_000, allowance)
+      const [staleRow] = yield* sql<{ readonly expires_at: Date | null }>`
+        SELECT protection_read_expires_at AS expires_at FROM broker_observations WHERE account_id = ${accountId}
+      `
+      expect(staleRow?.expires_at).toBeNull()
+    }))
 })

@@ -11,7 +11,11 @@ const cashChangesAt = (history: Parameters<typeof indexCashHistory>[0], at: stri
 
 import type { ForwardPerformanceEvidenceInput } from '../forward-performance/model'
 import { JevResearchPolicy, retainedJevResearchPolicies } from '../jev/acceptance'
-import { captureForwardFinancialEvidence as captureFinancial, type DecisionSessionBinding } from './forward-evidence'
+import {
+  captureForwardFinancialEvidence as captureFinancial,
+  retainedFinancialMarks,
+  type DecisionSessionBinding,
+} from './forward-evidence'
 import { nativeRegistrationFixture, registrationFixture, testHash } from './fixtures.test-support'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { nativeBrokerRecoveryClose } from './policy'
@@ -982,5 +986,139 @@ describe('registered financial capture', () => {
       expect(captured.sessions).toHaveLength(20)
       expect(captured.sessions.every((session) => session.facts === null)).toBe(true)
     }
+  })
+
+  test('an unattributed fill in accountTransactions inside the registered window withholds session facts', () => {
+    const policy = JevResearchPolicy.Candidate
+    const { registration, forward } = fixture(policy)
+    const first = registration.calendar.sessions[0]
+    const second = registration.calendar.sessions[1]
+    if (first === undefined || second === undefined) throw new Error('Missing sessions')
+    const betweenAt = new Date(Date.parse(first.closeAt) + 60_000).toISOString()
+    const duringAt = new Date(Date.parse(first.openAt) + 1_000).toISOString()
+    for (const [label, occurredAt] of [
+      ['inter-session', betweenAt],
+      ['other-generation-in-session', duringAt],
+    ] as const) {
+      const rogueFill = Result.getOrThrow(
+        prepareAccounting(
+          testHash(`rogue-${label}`),
+          {
+            schemaVersion: 'bayn.fill.v2',
+            accountId: forward.account.accountId,
+            intentId: testHash(`rogue-intent-${label}`),
+            fillId: `rogue-fill-${label}`,
+            brokerOrderId: `rogue-order-${label}`,
+            clientOrderId: `rogue-client-${label}`,
+            symbol: 'AAPL',
+            side: OrderSide.Buy,
+            quantityAtoms: '1000000000',
+            priceAtoms: '100000000000',
+            feeMicros: '0',
+            occurredAt,
+          },
+          { quantityAtoms: '0', costMicros: '0' },
+          7001,
+        ),
+      ).transaction
+      const captured = Result.getOrThrow(
+        captureForwardFinancialEvidence(
+          registration,
+          policy,
+          {
+            ...forward,
+            accountTransactions: [rogueFill],
+            accountCashSettlements: cashSettlements([rogueFill]),
+            transactions: [],
+            openPositionCount: 1,
+            accountPositionCounts: {
+              postgres: 1,
+              ledger: 1,
+              exact: true,
+              reconciledAt: forward.reconciliation?.reconciledAt ?? '',
+            },
+          },
+          [],
+        ),
+      )
+      expect(captured.sessions.every((session) => session.facts === null)).toBe(true)
+    }
+  })
+
+  test('exact nanosecond bounds exclude fills and marks +1ns after session close', () => {
+    const policy = JevResearchPolicy.Candidate
+    const { registration, forward } = fixture(policy)
+    const first = registration.calendar.sessions[0]
+    if (first === undefined) throw new Error('Missing first session')
+    const definition = registration.policies.find((entry) => entry.policy === policy)
+    if (definition === undefined) throw new Error('Missing candidate definition')
+    const afterCloseNano = first.closeAt.replace('.000Z', '.000000001Z')
+    const exactCloseNano = first.closeAt.replace('.000Z', '.000000000Z')
+    const marks = retainedFinancialMarks(
+      [
+        {
+          accountBindingHash: definition.accountBindingHash,
+          at: exactCloseNano,
+          availableAt: exactCloseNano,
+          cashMicros: '0',
+          sourceHash: testHash('exact-close-mark'),
+          valuation: { inventorySourceHash: testHash('exact-inv'), positions: [] },
+        },
+        {
+          accountBindingHash: definition.accountBindingHash,
+          at: afterCloseNano,
+          availableAt: afterCloseNano,
+          cashMicros: '0',
+          sourceHash: testHash('after-close-nano-mark'),
+          valuation: { inventorySourceHash: testHash('after-inv'), positions: [] },
+        },
+      ],
+      {
+        accountBindingHash: definition.accountBindingHash,
+        openAt: first.openAt,
+        closeAt: first.closeAt,
+        asOf: afterCloseNano,
+      },
+    )
+    expect(marks.map((mark) => mark.at)).toEqual([exactCloseNano])
+
+    const trade = Result.getOrThrow(
+      prepareAccounting(
+        testHash('nano-close-trade'),
+        {
+          schemaVersion: 'bayn.fill.v2',
+          accountId: forward.account.accountId,
+          intentId: testHash('nano-close-intent'),
+          fillId: 'nano-close-fill',
+          brokerOrderId: 'nano-close-order',
+          clientOrderId: 'nano-close-client',
+          symbol: 'AAPL',
+          side: OrderSide.Buy,
+          quantityAtoms: '1000000000',
+          priceAtoms: '100000000000',
+          feeMicros: '0',
+          occurredAt: first.closeAt,
+        },
+        { quantityAtoms: '0', costMicros: '0' },
+        7002,
+      ),
+    ).transaction
+    const captured = Result.getOrThrow(
+      captureFinancial(
+        registration,
+        policy,
+        {
+          ...forward,
+          accountTransactions: [trade],
+          accountCashSettlements: cashSettlements([trade]),
+          transactions: [{ ...trade, cycleId: testHash('nano-close-cycle') }],
+        },
+        {
+          decisions: [],
+          fills: [{ fillId: trade.brokerEventId, occurredAt: afterCloseNano }],
+        },
+      ),
+    )
+    expect(captured.sessions[0]?.facts).toBeNull()
   })
 })

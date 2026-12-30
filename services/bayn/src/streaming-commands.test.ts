@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 import { canonicalJsonV1Result } from './hash'
-import { emptyStreamingProjection } from './market-data/streaming/projection'
+import { emptyStreamingProjection, incorporateRecordedMarketValue } from './market-data/streaming/projection'
+import { emptyTaSignalsProjection } from './market-data/streaming/ta-signals-projection'
 import {
   decodeStreamingDiagnosticQuery,
   parseStreamingDiagnosticsArgs,
@@ -51,9 +52,32 @@ test('streaming diagnostics serialize explicit missing coverage for a configured
         retainedFeatures: 0,
         latestQuoteAt: null,
         latestTradeAt: null,
+        completed5sOrderFlow: { quoteBucketStarts: [], tradeBucketStarts: [] },
         matchedFeatures: [],
       },
     ],
+  })
+})
+
+test('order flow diagnostics show separate quote and trade gaps without partial or late buckets', () => {
+  const { cut, query, snapshot } = streamingFixture()
+  const source = cut.projection.sources.get(query.universeId)
+  const quote = snapshot.latestQuotes['AAPL']
+  if (source === undefined || quote === undefined) throw new Error('Missing AAPL fixture')
+  const start = Date.parse(query.rangeEndAt)
+  const later = new Date(start + 10_000).toISOString()
+  const projection = incorporateRecordedMarketValue(
+    cut.projection,
+    { ...quote, eventAt: later, ingestedAt: later, sourceOffset: '1001' },
+    source,
+    start + 15_001,
+  )
+  const coverage = (ms: number) => summarizeStreamingSymbol(projection, 'AAPL', start + ms).completed5sOrderFlow
+  expect(coverage(4_999)).toEqual({ quoteBucketStarts: [], tradeBucketStarts: [] })
+  expect(coverage(15_000)).toEqual({ quoteBucketStarts: [query.rangeEndAt], tradeBucketStarts: [query.rangeEndAt] })
+  expect(coverage(15_001)).toEqual({
+    quoteBucketStarts: [query.rangeEndAt, later],
+    tradeBucketStarts: [query.rangeEndAt],
   })
 })
 
@@ -136,5 +160,65 @@ test('historical diagnostic counts and latest records exclude arrivals after the
     technical: { retainedFeatures: 2 },
     latestQuoteAt: later,
     latestTradeAt: later,
+  })
+})
+
+test('streaming diagnostics report taSignals topic before first packet and filter counts causally', () => {
+  const empty = emptyStreamingProjection('diag-ta-empty', undefined, undefined, 'torghut.ta.signals.v1')
+  expect(summarizeStreamingSymbol(empty, 'AAPL', 1_000)).toMatchObject({
+    taSignals: { topic: 'torghut.ta.signals.v1', retainedPt1s: 0, retainedPt1m: 0 },
+  })
+  const base = emptyStreamingProjection('diag-ta-causal')
+  expect('taSignals' in summarizeStreamingSymbol(base, 'AAPL', 1_000)).toBe(false)
+
+  const { cut, query } = streamingFixture()
+  const at = Date.parse(query.observedAt)
+  const symbol = 'AAPL'
+  const baseTa = emptyTaSignalsProjection('torghut.ta.signals.v1')
+  const makeEntry = (windowSize: 'PT1S' | 'PT1M', availableAtMs: number, offset: string) => ({
+    value: {} as never,
+    rawValue: '',
+    recordHash: '0'.repeat(64),
+    topic: 'torghut.ta.signals.v1',
+    partition: 0,
+    offset,
+    sequence: Number(offset) + 1,
+    availableAtMs,
+    windowSize,
+    windowStartMs: at - (windowSize === 'PT1M' ? 60_000 : 1_000),
+    windowEndMs: at,
+    windowStartNanos: BigInt(at - (windowSize === 'PT1M' ? 60_000 : 1_000)) * 1_000_000n,
+    windowEndNanos: BigInt(at) * 1_000_000n,
+    ingestNanos: BigInt(availableAtMs) * 1_000_000n,
+  })
+  const withTa = {
+    ...cut.projection,
+    taSignals: {
+      ...baseTa,
+      symbols: new Map([
+        [
+          symbol,
+          {
+            pt1s: [makeEntry('PT1S', at - 1, '0'), makeEntry('PT1S', at + 1, '1')],
+            pt1m: [makeEntry('PT1M', at, '2')],
+          },
+        ],
+      ]),
+    },
+  }
+  expect(summarizeStreamingSymbol(withTa, symbol, at - 2).taSignals).toEqual({
+    topic: 'torghut.ta.signals.v1',
+    retainedPt1s: 0,
+    retainedPt1m: 0,
+  })
+  expect(summarizeStreamingSymbol(withTa, symbol, at).taSignals).toEqual({
+    topic: 'torghut.ta.signals.v1',
+    retainedPt1s: 1,
+    retainedPt1m: 1,
+  })
+  expect(summarizeStreamingSymbol(withTa, symbol, at + 1).taSignals).toEqual({
+    topic: 'torghut.ta.signals.v1',
+    retainedPt1s: 2,
+    retainedPt1m: 1,
   })
 })

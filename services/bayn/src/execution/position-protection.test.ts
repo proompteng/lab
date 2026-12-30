@@ -16,6 +16,7 @@ import {
   alpacaEntryProtectionMethod,
   decidePositionProtection,
   entryBracketProtection,
+  hasExecutableStopLimitGapBreach,
   positionProtectionMachine,
   protectionLookupAllowed,
   resolveEntryBracketProtection,
@@ -519,6 +520,141 @@ test('selectProtectionCancelOrder deterministically prioritizes partial fills th
   // Orphaned limit-only leg or unrelated intent.
   expect(selectProtectionCancelOrder([limitLow], 'intent-1')?.brokerOrderId).toBe('0000-limit')
   expect(selectProtectionCancelOrder([limitLow, stopHigh], 'other-intent')).toBeUndefined()
+
+  // When LIMIT is Pending (e.g. PendingCancel/Held) and StopLimit is active New, cancel StopLimit first.
+  const pendingLimit = { ...limitLow, status: OrderStatus.Pending }
+  const pendingStop = { ...stopHigh, status: OrderStatus.Pending }
+  expect(selectProtectionCancelOrder([pendingLimit, stopHigh], 'intent-1')?.brokerOrderId).toBe('ffff-stop')
+  expect(selectProtectionCancelOrder([stopHigh, pendingLimit], 'intent-1')?.brokerOrderId).toBe('ffff-stop')
+  // Preserve LIMIT-first when both are active New or both are Pending.
+  expect(selectProtectionCancelOrder([limitLow, pendingStop], 'intent-1')?.brokerOrderId).toBe('0000-limit')
+  expect(selectProtectionCancelOrder([pendingLimit, pendingStop], 'intent-1')?.brokerOrderId).toBe('0000-limit')
+})
+
+test('partially filled StopLimit is never reported Armed/PROTECTED, IEX_STOP_UNCONFIRMED, or ReanchorProtection', () => {
+  const shortOpening = Result.getOrThrow(shortNativeEntryFixture('short-partial-stop-protection-test'))
+  const shortPlan = shortOpening.decision.exitPolicy.plans['AAPL']
+  if (shortPlan?.schemaVersion !== 'bayn.jev-short-funded-exit-plan.v1') throw new Error('Expected short exit plan')
+  const held = nativeJevFixture(JevPurpose.Manage, '2026-09-04T14:30:32.000Z')
+  if (held.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
+  const heldPlan = Result.getOrThrow(jevManagedExitPlan(held.portfolio))
+  const triggerAt = held.observation.payload.observedAt
+  const query = Result.getOrThrow(
+    jevPricingQuery(
+      held.draft,
+      held.protocol,
+      held.snapshot.manifest.calendar,
+      triggerAt,
+      ['AAPL'],
+      IntradaySnapshotPurpose.Liquidation,
+    ),
+  )
+  const raw = makeIntradayMomentumTestSnapshot(held.protocol, { ...query, archiveWatermarks: [] }, { AAPL: -0.02 })
+  const stopPrice = Number(heldPlan.levels.stopPriceMicros) / 1_000_000
+  const iexSingleSided = streamingFixtureFromRaw(
+    {
+      ...raw,
+      quotes: raw.quotes.map((quote) => ({
+        ...quote,
+        feed: 'iex' as const,
+        bidPrice: stopPrice - 0.1,
+        askPrice: stopPrice + 0.1,
+        bidSize: 100,
+        askSize: 100,
+      })),
+    },
+    query,
+  ).snapshot
+  const iexExitTarget = Result.getOrThrow(
+    decideJevExit({
+      cycleId: held.draft.identity.cycleId,
+      sessionDate: held.snapshot.manifest.sessionDate,
+      protocol: held.protocol,
+      portfolio: held.portfolio,
+      observedAt: triggerAt,
+      trigger: {
+        reason: JevExitReason.ProtectiveStop,
+        manifest: iexSingleSided.manifest,
+        rows: Result.getOrThrow(persistIntradayRecordRows(iexSingleSided)),
+      },
+    }),
+  )
+
+  for (const [label, currentPlan, qty] of [
+    ['LONG', heldPlan, 3n * quantityScale],
+    ['SHORT', shortPlan, -3n * quantityScale],
+  ] as const) {
+    const absQty = qty < 0n ? -qty : qty
+    for (const method of ['BRACKET', 'OCO', 'STOP_LIMIT'] as const) {
+      const partialArmed: ProtectionOrderState = {
+        _tag: 'Armed',
+        intentId: 'partial-stop-intent',
+        method,
+        quantityAtoms: absQty,
+        stopPriceMicros: BigInt(currentPlan.levels.stopPriceMicros),
+        stopLimitPriceMicros: BigInt(currentPlan.levels.stopLimitPriceMicros),
+        profitLimitPriceMicros: method === 'STOP_LIMIT' ? null : BigInt(currentPlan.levels.profitLimitPriceMicros),
+        stopPartiallyFilled: true,
+      }
+      expect(
+        decidePositionProtection({
+          plan: currentPlan,
+          entry: { _tag: 'Settled' },
+          quantityAtoms: qty,
+          protection: partialArmed,
+          exitDue: false,
+          observedAt,
+        }),
+        `${label} ${method} must cancel stalled partial stop instead of Wait(PROTECTED)`,
+      ).toEqual({ _tag: 'CancelProtection', intentId: 'partial-stop-intent' })
+
+      expect(
+        decidePositionProtection({
+          plan: currentPlan,
+          entry: { _tag: 'Settled' },
+          quantityAtoms: qty,
+          protection: partialArmed,
+          exitDue: false,
+          exitTarget: iexExitTarget,
+          observedAt,
+        }),
+        `${label} ${method} must cancel stalled partial stop instead of Wait(IEX_STOP_UNCONFIRMED)`,
+      ).toEqual({ _tag: 'CancelProtection', intentId: 'partial-stop-intent' })
+
+      if (method === 'BRACKET') {
+        expect(
+          decidePositionProtection({
+            plan: currentPlan,
+            entry: { _tag: 'Settled' },
+            quantityAtoms: qty,
+            protection: partialArmed,
+            fillAnchored: true,
+            exitDue: false,
+            observedAt,
+          }),
+          `${label} fillAnchored BRACKET must cancel stalled partial stop instead of ReanchorProtection`,
+        ).toEqual({ _tag: 'CancelProtection', intentId: 'partial-stop-intent' })
+      }
+    }
+    const partialOrphan: ProtectionOrderState = {
+      _tag: 'Orphaned',
+      intentId: 'partial-orphan-intent',
+      bracketOwner: true,
+      stopPartiallyFilled: true,
+    }
+    expect(
+      decidePositionProtection({
+        plan: currentPlan,
+        entry: { _tag: 'Settled' },
+        quantityAtoms: qty,
+        protection: partialOrphan,
+        fillAnchored: true,
+        exitDue: false,
+        observedAt,
+      }),
+      `${label} fillAnchored Orphaned must cancel stalled partial stop instead of ReanchorProtection`,
+    ).toEqual({ _tag: 'CancelProtection', intentId: 'partial-orphan-intent' })
+  }
 })
 
 test('early regular close disables native equity protection before 16:00 ET and forces stale RTH brackets to cancel', () => {
@@ -552,4 +688,213 @@ test('early regular close disables native equity protection before 16:00 ET and 
       protection: armed,
     }),
   ).toEqual({ _tag: 'CancelProtection', intentId: 'protection' })
+})
+
+test('hasExecutableStopLimitGapBreach detects strict executable-side stop-limit breaches for LONG and SHORT', () => {
+  const buildLong = (bidPrice: number, askPrice: number, bidSize = 100, askSize = 0) => {
+    const held = nativeJevFixture(JevPurpose.Manage, '2026-09-04T14:30:32.000Z')
+    if (held.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
+    const heldPlan = Result.getOrThrow(jevManagedExitPlan(held.portfolio))
+    const triggerAt = held.observation.payload.observedAt
+    const query = Result.getOrThrow(
+      jevPricingQuery(
+        held.draft,
+        held.protocol,
+        held.snapshot.manifest.calendar,
+        triggerAt,
+        ['AAPL'],
+        IntradaySnapshotPurpose.Liquidation,
+      ),
+    )
+    const raw = makeIntradayMomentumTestSnapshot(held.protocol, { ...query, archiveWatermarks: [] }, { AAPL: -0.02 })
+    const snapshot = streamingFixtureFromRaw(
+      {
+        ...raw,
+        quotes: raw.quotes.map((quote) => ({
+          ...quote,
+          feed: 'iex' as const,
+          bidPrice,
+          askPrice,
+          bidSize,
+          askSize,
+        })),
+      },
+      query,
+    ).snapshot
+    const target = Result.getOrThrow(
+      decideJevExit({
+        cycleId: held.draft.identity.cycleId,
+        sessionDate: held.snapshot.manifest.sessionDate,
+        protocol: held.protocol,
+        portfolio: held.portfolio,
+        observedAt: triggerAt,
+        trigger: {
+          reason: JevExitReason.ProtectiveStop,
+          manifest: snapshot.manifest,
+          rows: Result.getOrThrow(persistIntradayRecordRows(snapshot)),
+        },
+      }),
+    )
+    return { plan: heldPlan, target, query, raw, held, triggerAt }
+  }
+
+  const longRef = nativeJevFixture(JevPurpose.Manage, '2026-09-04T14:30:32.000Z')
+  if (longRef.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
+  const longPlan = Result.getOrThrow(jevManagedExitPlan(longRef.portfolio))
+  const longStopMicros = BigInt(longPlan.levels.stopPriceMicros)
+  const longLimitMicros = BigInt(longPlan.levels.stopLimitPriceMicros)
+  const longStop = Number(longStopMicros) / 1_000_000
+  const longLimit = Number(longLimitMicros) / 1_000_000
+
+  const longGap = buildLong(longLimit - 0.05, longStop + 1.0, 100, 0)
+  expect(hasExecutableStopLimitGapBreach(longGap.target, longGap.plan)).toBe(true)
+  expect(hasExecutableStopLimitGapBreach(longGap.target, longGap.plan, longLimitMicros - 100_000n)).toBe(false)
+  expect(hasExecutableStopLimitGapBreach(longGap.target, longGap.plan, longLimitMicros)).toBe(true)
+
+  const longAtLimit = buildLong(longLimit, longStop + 1.0, 100, 0)
+  expect(hasExecutableStopLimitGapBreach(longAtLimit.target, longAtLimit.plan)).toBe(false)
+  expect(hasExecutableStopLimitGapBreach(longAtLimit.target, longAtLimit.plan, longLimitMicros + 10_000n)).toBe(true)
+
+  const longGapTrigger = longGap.target.evidence.trigger
+  if (longGapTrigger.reason !== JevExitReason.ProtectiveStop) throw new Error('Expected protective stop trigger')
+  const longZeroBid = {
+    ...longGap.target,
+    evidence: {
+      ...longGap.target.evidence,
+      trigger: {
+        ...longGapTrigger,
+        rows: {
+          ...longGapTrigger.rows,
+          quotes: longGapTrigger.rows.quotes.map((row) => ({ ...(row as Record<string, unknown>), bid_size: 0 })),
+        },
+      },
+    },
+  }
+  expect(hasExecutableStopLimitGapBreach(longZeroBid, longGap.plan)).toBe(false)
+
+  const nonStopTarget = Result.getOrThrow(
+    decideJevExit({
+      ...longGap.target.evidence,
+      portfolio: { ...longRef.portfolio, exitRequestedAt: longGap.triggerAt },
+      trigger: { reason: JevExitReason.ProtectionReleased },
+    }),
+  )
+  expect(hasExecutableStopLimitGapBreach(nonStopTarget, longGap.plan)).toBe(false)
+
+  const shortOpening = Result.getOrThrow(shortNativeEntryFixture('short-gap-breach-helper-test'))
+  const shortPlan = shortOpening.decision.exitPolicy.plans['AAPL']
+  if (shortPlan?.schemaVersion !== 'bayn.jev-short-funded-exit-plan.v1') throw new Error('Expected short exit plan')
+  const shortLimitMicros = BigInt(shortPlan.levels.stopLimitPriceMicros)
+  const shortStop = Number(shortPlan.levels.stopPriceMicros) / 1_000_000
+  const shortLimit = Number(shortLimitMicros) / 1_000_000
+  const shortAt = new Date(Date.parse(shortOpening.observation.observedAt) + 60_000).toISOString()
+  const shortBase = nativeJevFixture(JevPurpose.Manage, shortAt)
+  if (shortBase.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
+  const shortEntryPrice = BigInt(shortPlan.levels.minimumEntryPriceMicros)
+  const shortVal = shortEntryPrice * 5n
+  const shortPrev = shortBase.portfolio.brokerState
+  const shortState = {
+    ...shortPrev,
+    account: { ...shortPrev.account, cashMicros: (BigInt(shortPrev.account.equityMicros) + shortVal).toString() },
+    positions: shortPrev.positions.map((pos) => ({
+      ...pos,
+      quantityAtoms: '-5000000000',
+      averageEntryPriceMicros: shortEntryPrice.toString(),
+      costBasisMicros: (-shortVal).toString(),
+      marketPriceMicros: shortEntryPrice.toString(),
+      marketValueMicros: (-shortVal).toString(),
+      unrealizedPnlMicros: '0',
+    })),
+    orders: shortPrev.orders.map((ord) => ({ ...ord, side: OrderSide.Sell })),
+  }
+  const { canonicalHashV1Result } = require('../hash') as typeof import('../hash')
+  const { reconciledStateHash } =
+    require('../reconciliation/broker-model') as typeof import('../reconciliation/broker-model')
+  const { decodeJevPortfolio } = require('../jev/portfolio') as typeof import('../jev/portfolio')
+  const shortHash = Result.getOrThrow(reconciledStateHash(shortState))
+  const shortPortfolio = Result.getOrThrow(
+    decodeJevPortfolio({
+      ...shortBase.portfolio,
+      entryDecisionHash: Result.getOrThrow(canonicalHashV1Result(shortOpening.decision)),
+      exitPolicy: shortOpening.decision.exitPolicy,
+      entryFills: shortBase.portfolio.entryFills.map((fill) => ({
+        ...fill,
+        side: OrderSide.Sell,
+        priceAtoms: (shortEntryPrice * 1000n).toString(),
+        occurredAt: shortOpening.observation.observedAt,
+      })),
+      brokerState: {
+        ...shortState,
+        reconciliation: { ...shortPrev.reconciliation, expectedHash: shortHash, observedHash: shortHash },
+      },
+    }),
+  )
+  const buildShort = (bidPrice: number, askPrice: number, askSize = 100) => {
+    const query = Result.getOrThrow(
+      jevPricingQuery(
+        shortBase.draft,
+        shortBase.protocol,
+        shortBase.snapshot.manifest.calendar,
+        shortAt,
+        ['AAPL'],
+        IntradaySnapshotPurpose.Liquidation,
+      ),
+    )
+    const raw = makeIntradayMomentumTestSnapshot(
+      shortBase.protocol,
+      { ...query, archiveWatermarks: [] },
+      { AAPL: 0.05 },
+    )
+    const snapshot = streamingFixtureFromRaw(
+      {
+        ...raw,
+        quotes: raw.quotes.map((quote) => ({
+          ...quote,
+          feed: 'iex' as const,
+          bidPrice,
+          askPrice,
+          bidSize: 0,
+          askSize,
+        })),
+      },
+      query,
+    ).snapshot
+    return Result.getOrThrow(
+      decideJevExit({
+        cycleId: shortBase.draft.identity.cycleId,
+        sessionDate: shortBase.snapshot.manifest.sessionDate,
+        protocol: shortBase.protocol,
+        portfolio: shortPortfolio,
+        observedAt: shortAt,
+        trigger: {
+          reason: JevExitReason.ProtectiveStop,
+          manifest: snapshot.manifest,
+          rows: Result.getOrThrow(persistIntradayRecordRows(snapshot)),
+        },
+      }),
+    )
+  }
+  const shortGap = buildShort(shortStop - 1.0, shortLimit + 0.05, 100)
+  expect(hasExecutableStopLimitGapBreach(shortGap, shortPlan)).toBe(true)
+  expect(hasExecutableStopLimitGapBreach(shortGap, shortPlan, shortLimitMicros + 100_000n)).toBe(false)
+  expect(hasExecutableStopLimitGapBreach(shortGap, shortPlan, shortLimitMicros)).toBe(true)
+  const shortAtLimit = buildShort(shortStop - 1.0, shortLimit, 100)
+  expect(hasExecutableStopLimitGapBreach(shortAtLimit, shortPlan)).toBe(false)
+  expect(hasExecutableStopLimitGapBreach(shortAtLimit, shortPlan, shortLimitMicros - 10_000n)).toBe(true)
+  const shortGapTrigger = shortGap.evidence.trigger
+  if (shortGapTrigger.reason !== JevExitReason.ProtectiveStop) throw new Error('Expected protective stop trigger')
+  const shortZeroAsk = {
+    ...shortGap,
+    evidence: {
+      ...shortGap.evidence,
+      trigger: {
+        ...shortGapTrigger,
+        rows: {
+          ...shortGapTrigger.rows,
+          quotes: shortGapTrigger.rows.quotes.map((row) => ({ ...(row as Record<string, unknown>), ask_size: 0 })),
+        },
+      },
+    },
+  }
+  expect(hasExecutableStopLimitGapBreach(shortZeroAsk, shortPlan)).toBe(false)
 })

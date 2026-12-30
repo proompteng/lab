@@ -56,7 +56,6 @@ function runtimeAgent(id: unknown) {
     cpuMillis: 2000,
     memoryMib: 4096,
     workspaceGib: 32,
-    idleTimeoutMinutes: 60,
     conditions: runtimeConditions,
   }
 }
@@ -64,10 +63,12 @@ let ofzServer: grpc.Server
 let receivedCommandDeadline = 0
 let receivedCreateDeadline = 0
 const receivedTerminalDeadlines = new Map<string, number>()
+const receivedLoginDeadlines = new Map<string, number>()
 let ofzDatabaseClockOffsetMs = 0
 const lifecycleReceipts = new Map<string, Record<string, unknown>>()
 const lifecycleHashes = new Map<string, Buffer>()
 let lifecycleVersion = 10
+let startRejection: grpc.ServiceError | undefined
 let createdReservation = ''
 let reservationFailure: { code: number; operationIds: string[] } | undefined
 
@@ -224,8 +225,12 @@ beforeAll(async () => {
         return
       }
       const runtime = call.request.setWorkspaceRuntime as
-        | { running: boolean; runtimeEpoch: string; workspaceUid: string }
+        | { running: boolean; runtimeEpoch: string; workspaceUid: string; forRemoval: boolean }
         | undefined
+      if (runtime?.running && startRejection) {
+        callback(startRejection, null)
+        return
+      }
       if (runtime && delayedRuntimeReads) {
         for (let index = 0; index < delayedRuntimeReads; index += 1) staleAgents.push(runtimeAgent('agent-test'))
         delayedRuntimeReads = 0
@@ -242,7 +247,7 @@ beforeAll(async () => {
       lifecycleHashes.set(id, Buffer.from(call.request.clientRequestHash as Uint8Array))
       if (runtime) {
         runtimeEpoch = runtime.runtimeEpoch
-        runtimePhase = runtime.running ? 'AGENT_PHASE_READY' : 'AGENT_PHASE_SLEEPING'
+        runtimePhase = runtime.running ? 'AGENT_PHASE_READY' : 'AGENT_PHASE_STOPPED'
         runtimePolicyVersion = lifecycleVersion
         if (supersedeRuntimeCommand) {
           supersedeRuntimeCommand = false
@@ -313,31 +318,10 @@ beforeAll(async () => {
       removedAgent = false
       if (createdReservation !== String(call.request.reservationId)) {
         runtimeEpoch = ''
-        runtimePhase = 'AGENT_PHASE_SLEEPING'
+        runtimePhase = 'AGENT_PHASE_STOPPED'
         createdReservation = String(call.request.reservationId)
       }
-      callback(null, {
-        ...runtimeAgent('agent-test'),
-        ...(call.request.displayName === 'Old runtime' ? { idleTimeoutMinutes: undefined } : {}),
-      })
-    },
-    updatePowerSettings(call: UnaryCall, callback: UnaryCallback) {
-      receivedMetadata = call.metadata
-      receivedRequest = call.request
-      if (call.request.id === 'sleep-committed') {
-        callback(serviceError(grpc.status.FAILED_PRECONDITION, 'automatic sleep already committed'))
-        return
-      }
-      callback(null, {
-        id: call.request.id,
-        displayName: 'Tengri',
-        uid: workspaceUid,
-        runtimeEpoch,
-        policyVersion: String(runtimePolicyVersion),
-        phase: 'AGENT_PHASE_READY',
-        architecture: 'ARCHITECTURE_ARM64',
-        idleTimeoutMinutes: call.request.idleTimeoutMinutes,
-      })
+      callback(null, runtimeAgent('agent-test'))
     },
     listAgents(_call: UnaryCall, callback: UnaryCallback) {
       callback(null, { agents: [runtimeAgent('agent-test')] })
@@ -478,6 +462,7 @@ beforeAll(async () => {
       callback(null, { id: 'turn-selected', threadId: call.request.threadId })
     },
     getCodexAccount(call: UnaryCall, callback: UnaryCallback) {
+      receivedLoginDeadlines.set('account', Number(call.getDeadline()))
       if (call.request.agentId === 'codex-account-cancel') {
         holdUntilCancelled(call, callback, 5_000)
         return
@@ -485,6 +470,7 @@ beforeAll(async () => {
       callback(null, { authenticated: true, email: 'ada@example.test', plan: 'pro' })
     },
     getCodexLogin(call: UnaryCall, callback: UnaryCallback) {
+      receivedLoginDeadlines.set('status', Number(call.getDeadline()))
       if (call.request.agentId === 'no-active-login') {
         callback(serviceError(grpc.status.NOT_FOUND, 'no Codex device login is active'), null)
         return
@@ -497,6 +483,7 @@ beforeAll(async () => {
       })
     },
     readFile(call: UnaryCall, callback: UnaryCallback) {
+      receivedMetadata = call.metadata
       receivedRequest = call.request
       if (call.request.download) {
         const data = Buffer.from('demo')
@@ -620,6 +607,14 @@ beforeAll(async () => {
     },
     publishApp(call: UnaryCall, callback: UnaryCallback) {
       receivedRequest = call.request
+      if (call.request.agentId === 'agent-timeout') {
+        callback(serviceError(grpc.status.DEADLINE_EXCEEDED, 'Publication file transfer cancelled'), null)
+        return
+      }
+      if (call.request.agentId === 'agent-lost-reply') {
+        callback(serviceError(grpc.status.UNAVAILABLE, 'internal error details'), null)
+        return
+      }
       callback(null, {
         appKey: 'a'.repeat(64),
         name: 'Bay',
@@ -706,9 +701,9 @@ beforeAll(async () => {
       call.write({
         part: 'CODEX_HISTORY_PART_ITEMS',
         rawJson: JSON.stringify({
-          olderCursor: generated && !call.request.cursor ? 'image-window' : null,
+          olderCursor: generated && !call.request.imageItem && !call.request.cursor ? 'image-window' : null,
           data:
-            generated && call.request.cursor === 'image-window'
+            generated && (call.request.imageItem || call.request.cursor === 'image-window')
               ? [
                   {
                     turnId: 'turn-1',
@@ -909,24 +904,28 @@ describe('Tengri gRPC BFF transport', () => {
     })
   })
 
-  test('carries model and reasoning choices over protobuf for new and subsequent turns', async () => {
-    const { createCodexThread, sendCodexTurn } = client
-    const options = {
-      model: 'gpt-6.3-astra',
-      reasoningEffort: 'high',
-    } satisfies import('./codex-models').TengriCodexOptions
-    await createCodexThread(identity, 'agent-test', options)
-    expect(receivedRequest).toMatchObject({ agentId: 'agent-test', ...options })
-    await sendCodexTurn(
-      identity,
-      'agent-test',
-      'thread-selected',
-      '11111111-1111-4111-8111-111111111111',
-      'Read the workspace',
-      options,
-    )
-    expect(receivedRequest).toMatchObject({ agentId: 'agent-test', threadId: 'thread-selected', ...options })
-  })
+  test.each([true, false])(
+    'carries model, reasoning and fastMode=%s over protobuf on threads and turns',
+    async (fastMode) => {
+      const { createCodexThread, sendCodexTurn } = client
+      const options = {
+        model: 'gpt-6.3-astra',
+        reasoningEffort: 'high',
+        fastMode,
+      } satisfies import('./codex-models').TengriCodexOptions
+      await createCodexThread(identity, 'agent-test', options)
+      expect(receivedRequest).toMatchObject({ agentId: 'agent-test', ...options })
+      await sendCodexTurn(
+        identity,
+        'agent-test',
+        'thread-selected',
+        '11111111-1111-4111-8111-111111111111',
+        'Read the workspace',
+        options,
+      )
+      expect(receivedRequest).toMatchObject({ agentId: 'agent-test', threadId: 'thread-selected', ...options })
+    },
+  )
 
   test('carries binary images through owner-signed mTLS for sends and steering', async () => {
     const { sendCodexTurn, steerCodexTurn } = client
@@ -1219,29 +1218,50 @@ describe('Tengri gRPC BFF transport', () => {
     },
   )
 
+  test('only offers deletion recovery for a start blocked by a confirmed deletion', async () => {
+    runtimePhase = 'AGENT_PHASE_STOPPED'
+    const before = lifecycleReceipts.size
+    try {
+      startRejection = serviceError(grpc.status.FAILED_PRECONDITION, 'workspace deletion pending')
+      await expectFailure(client.startAgent(identity, agentId, workspaceUid, randomUUID()), { status: 422 })
+      startRejection.metadata.set('x-ofz-workspace-state', 'deleting')
+      await expectFailure(client.startAgent(identity, agentId, workspaceUid, randomUUID()), {
+        status: 409,
+        code: 'workspace_deletion_pending',
+      })
+      expect(lifecycleReceipts.size).toBe(before)
+    } finally {
+      startRejection = undefined
+      runtimePhase = 'AGENT_PHASE_READY'
+    }
+  })
+
   test('keeps individual policy and controller requests bounded during lifecycle polling', async () => {
+    runtimePhase = 'AGENT_PHASE_STOPPED'
     const started = Date.now()
-    expect((await client.resumeAgent(identity, agentId, workspaceUid, randomUUID())).id).toBe('agent-test')
+    expect((await client.startAgent(identity, agentId, workspaceUid, randomUUID())).id).toBe('agent-test')
     expect(receivedCommandDeadline).toBeLessThanOrEqual(Date.now() + 30_000)
     expect(receivedCommandDeadline).toBeGreaterThan(started)
   })
 
-  test('waits for the controller to observe the committed version before acknowledging an already ready guest', async () => {
+  test('waits for the controller to observe the committed version before acknowledging a newly started guest', async () => {
+    runtimePhase = 'AGENT_PHASE_STOPPED'
     const reads = agentReads
     delayedRuntimeReads = 2
-    const agent = await client.resumeAgent(identity, agentId, workspaceUid, randomUUID())
+    const agent = await client.startAgent(identity, agentId, workspaceUid, randomUUID())
     expect(agentReads - reads).toBe(4)
     expect(agent.policyVersion).toBe(String(lifecycleVersion))
   })
 
   test('cancels in-flight lifecycle waiting when the caller signal aborts', async () => {
+    runtimePhase = 'AGENT_PHASE_STOPPED'
     const controller = new AbortController()
     delayedRuntimeReads = 20
     const readsBefore = agentReads
-    const pending = client.resumeAgent(identity, agentId, workspaceUid, randomUUID(), controller.signal)
+    const pending = client.startAgent(identity, agentId, workspaceUid, randomUUID(), controller.signal)
     // Abort after the first stale poll during the 250ms retry wait.
     setTimeout(() => controller.abort(), 30)
-    const error = await withDeadline(rejection(pending), 1_000, 'Aborted resume wait did not reject promptly')
+    const error = await withDeadline(rejection(pending), 1_000, 'Aborted startup wait did not reject promptly')
     expect(error).toMatchObject({ name: 'AbortError', message: 'Tengri request was canceled' })
     const readsAtAbort = agentReads
     await new Promise((resolve) => setTimeout(resolve, 350))
@@ -1250,24 +1270,26 @@ describe('Tengri gRPC BFF transport', () => {
     staleAgents.length = 0
   })
 
-  test('rejects a superseded resume receipt after a later sleep and new epoch without executing it again', async () => {
-    const { resumeAgent, sleepAgent } = client
+  test('rejects a superseded start receipt after a new epoch without executing it again', async () => {
+    runtimePhase = 'AGENT_PHASE_STOPPED'
+    const { startAgent } = client
     const originalId = randomUUID()
-    const original = await resumeAgent(identity, agentId, workspaceUid, originalId)
-    await sleepAgent(identity, agentId, workspaceUid, randomUUID())
-    const next = await resumeAgent(identity, agentId, workspaceUid, randomUUID())
+    const original = await startAgent(identity, agentId, workspaceUid, originalId)
+    runtimePhase = 'AGENT_PHASE_STOPPED'
+    runtimePolicyVersion = ++lifecycleVersion
+    const next = await startAgent(identity, agentId, workspaceUid, randomUUID())
     expect(next.runtimeEpoch).not.toBe(original.runtimeEpoch)
     const count = lifecycleReceipts.size
-    await expectFailure(resumeAgent(identity, agentId, workspaceUid, originalId), {
+    await expectFailure(startAgent(identity, agentId, workspaceUid, originalId), {
       status: 409,
       code: 'lifecycle_superseded',
     })
     expect(lifecycleReceipts.size).toBe(count)
   })
 
-  test('does not acknowledge sleep when reconciliation has already observed a newer resume', async () => {
+  test('does not remove a workspace when a newer start superseded the required stop', async () => {
     supersedeRuntimeCommand = true
-    await expectFailure(client.sleepAgent(identity, agentId, workspaceUid, randomUUID()), {
+    await expectFailure(client.deleteAgent(identity, agentId, workspaceUid, randomUUID()), {
       status: 409,
       code: 'lifecycle_superseded',
     })
@@ -1275,20 +1297,22 @@ describe('Tengri gRPC BFF transport', () => {
   })
 
   test('accepts a newer observed version when the requested epoch and phase still match', async () => {
-    const { resumeAgent } = client
+    runtimePhase = 'AGENT_PHASE_STOPPED'
+    const { startAgent } = client
     const operationId = randomUUID()
-    const original = await resumeAgent(identity, agentId, workspaceUid, operationId)
+    const original = await startAgent(identity, agentId, workspaceUid, operationId)
     runtimePolicyVersion = ++lifecycleVersion
-    const recovered = await resumeAgent(identity, agentId, workspaceUid, operationId)
+    const recovered = await startAgent(identity, agentId, workspaceUid, operationId)
     expect(recovered.runtimeEpoch).toBe(original.runtimeEpoch)
     expect(recovered.phase).toBe('ready')
   })
 
   test('recovers a committed runtime command after the reply is lost and rejects a changed external payload', async () => {
-    const { createAgent, sleepAgent } = client
+    runtimePhase = 'AGENT_PHASE_STOPPED'
+    const { createAgent, startAgent } = client
     const before = lifecycleReceipts.size
     loseCommandResponse = true
-    await sleepAgent(identity, agentId, workspaceUid, randomUUID())
+    await startAgent(identity, agentId, workspaceUid, randomUUID())
     expect(lifecycleReceipts.size).toBe(before + 1)
     const operationId = randomUUID()
     await createAgent(identity, 'Original name', operationId)
@@ -1339,7 +1363,11 @@ describe('Tengri gRPC BFF transport', () => {
     const { createAgent, deleteAgent } = client
     await createAgent(identity, 'Delete fixture', randomUUID())
     const operationId = randomUUID()
+    const before = lifecycleReceipts.size
     await deleteAgent(identity, agentId, workspaceUid, operationId)
+    const commands = [...lifecycleReceipts.values()].slice(before)
+    expect(commands).toHaveLength(2)
+    expect(commands[0]).toMatchObject({ runtimeIntent: { workspaceUid, running: false, forRemoval: true } })
     const count = lifecycleReceipts.size
     const reads = agentReads
     await deleteAgent(identity, agentId, workspaceUid, operationId)
@@ -1450,25 +1478,23 @@ describe('Tengri gRPC BFF transport', () => {
     })
   })
 
-  test('persists power settings through the signed gRPC contract, including disabled automatic sleep', async () => {
-    const agent = await client.updatePowerSettings(identity, 'agent-test', {
-      idleTimeoutMinutes: 0,
-    })
-    expect(receivedRequest).toEqual({
-      id: 'agent-test',
-      idleTimeoutMinutes: 0,
-      _idleTimeoutMinutes: 'idleTimeoutMinutes',
-    })
-    expect(agent.power).toEqual({ idleTimeoutMinutes: 0 })
-    expect(metadataContext().sessionId).toBe(identity.session.id)
-    expectSignedRequest('UpdatePowerSettings')
-  })
-
-  test('does not report a saved timeout after automatic sleep has committed', async () => {
-    await expectFailure(client.updatePowerSettings(identity, 'sleep-committed', { idleTimeoutMinutes: 60 }), {
-      status: 409,
-      message: 'The agent has started sleeping. Resume it, then change this setting.',
-    })
+  test('does not request a new epoch for a ready, paused, or terminating workspace', async () => {
+    const previousPhase = runtimePhase
+    const before = lifecycleReceipts.size
+    try {
+      runtimePhase = 'AGENT_PHASE_READY'
+      expect((await client.startAgent(identity, agentId, workspaceUid, randomUUID())).phase).toBe('ready')
+      runtimePhase = 'AGENT_PHASE_STOPPED'
+      runtimeConditions = [{ type: 'Ready', status: 'False', reason: 'AuthorizationPaused' }]
+      await expectFailure(client.startAgent(identity, agentId, workspaceUid, randomUUID()), { status: 409 })
+      runtimeConditions = []
+      runtimePhase = 'AGENT_PHASE_TERMINATING'
+      await expectFailure(client.startAgent(identity, agentId, workspaceUid, randomUUID()), { status: 409 })
+      expect(lifecycleReceipts.size).toBe(before)
+    } finally {
+      runtimeConditions = []
+      runtimePhase = previousPhase
+    }
   })
 
   test('reports uncertain runtime readiness as unavailable without inventing a failed agent', async () => {
@@ -1489,11 +1515,14 @@ describe('Tengri gRPC BFF transport', () => {
     }
   })
 
-  test('rejects an old runtime response rather than inventing its power settings', async () => {
-    await expectFailure(client.createAgent(identity, 'Old runtime', randomUUID()), {
-      status: 503,
-      message: 'The runtime returned invalid power settings. Update Tengri and refresh.',
-    })
+  test('reads workspace status without a timer and signs workspace requests', async () => {
+    const agent = await client.getAgent(identity, agentId)
+    expect(agent).not.toHaveProperty('power')
+    expect(agent).not.toHaveProperty('idleDeadline')
+    expect(runtimeService).not.toHaveProperty('UpdatePowerSettings')
+    await client.readFile(identity, agentId, '/workspace/revision.txt')
+    expect(metadataContext().sessionId).toBe(identity.session.id)
+    expectSignedRequest('ReadFile')
   })
 
   test('verifies file content revisions and rejects a mismatched read receipt', async () => {
@@ -1569,6 +1598,30 @@ describe('Tengri gRPC BFF transport', () => {
     const remove = { agentId, appKey: current.appKey, expectedVersion: current.version }
     await client.unpublishApp(identity, { action: 'unpublish-app', ...remove }, signal)
     expect(receivedRequest).toEqual(remove)
+  })
+
+  test('distinguishes a cancelled file transfer from a lost publish reply', async () => {
+    const publish = (agentId: string) =>
+      client.publishApp(
+        identity,
+        {
+          action: 'publish-app',
+          agentId,
+          registrationId: 'thread-1',
+          port: 5173,
+          revision: 'b'.repeat(64),
+          expectedVersion: '',
+        },
+        new AbortController().signal,
+      )
+    await expectFailure(publish('agent-timeout'), {
+      status: 504,
+      message: 'Saving the app files timed out. Refresh and try publishing again.',
+    })
+    await expectFailure(publish('agent-lost-reply'), {
+      status: 503,
+      message: 'Couldn’t confirm publication. Refresh to check the live version before trying again.',
+    })
   })
 
   test('reads a saved build page without selecting a chat or preview', async () => {
@@ -1721,6 +1774,17 @@ describe('Tengri gRPC BFF transport', () => {
     )
   })
 
+  test('bounds both Codex login reads independently of long workspace actions', async () => {
+    receivedLoginDeadlines.clear()
+    const start = Date.now()
+    expect(await client.getCodexAccount(identity, 'agent-test')).toMatchObject({ authenticated: true })
+    expect(await client.getCodexLogin(identity, 'no-active-login')).toBeNull()
+    for (const method of ['account', 'status']) {
+      expect(receivedLoginDeadlines.get(method)).toBeGreaterThanOrEqual(start + 5_000)
+      expect(receivedLoginDeadlines.get(method)).toBeLessThanOrEqual(Date.now() + 8_000)
+    }
+  })
+
   test('restores an active Codex device login without creating another attempt', async () => {
     const { getCodexLogin } = client
     expect(await getCodexLogin(identity, 'agent-test')).toEqual({
@@ -1732,6 +1796,40 @@ describe('Tengri gRPC BFF transport', () => {
     expect(await getCodexLogin(identity, 'no-active-login')).toBeNull()
   })
 
+  test('reads only workspace versions through GetAgent and rejects a changed workspace', async () => {
+    const versions = {
+      controllerRevision: 'a'.repeat(40),
+      assignedGuestSha256: 'b'.repeat(64),
+      defaultGuestSha256: 'c'.repeat(64),
+      guestReady: true,
+      homeBindingSha256: 'd'.repeat(64),
+      activeRunPin: false,
+    }
+    const original = process.env.APP_SOURCE_REVISION
+    const signal = new AbortController().signal
+    const reads = agentReads
+    try {
+      process.env.APP_SOURCE_REVISION = 'd'.repeat(40)
+      const checkedEpoch = randomUUID()
+      staleAgents.push({ ...runtimeAgent(agentId), runtimeEpoch: checkedEpoch, nodeName: 'private node', versions })
+      expect(await client.getWorkspaceVersions(identity, agentId, workspaceUid, signal)).toEqual({
+        desktopRevision: 'd'.repeat(40),
+        runtimeEpoch: checkedEpoch,
+        ...versions,
+      })
+      expect(agentReads).toBe(reads + 1)
+      await expectFailure(client.getWorkspaceVersions(identity, agentId, randomUUID(), signal), { status: 409 })
+      expect(await client.getWorkspaceVersions(identity, agentId, workspaceUid, signal)).toMatchObject({
+        guestReady: null,
+        homeBindingSha256: null,
+        activeRunPin: null,
+      })
+    } finally {
+      if (original === undefined) delete process.env.APP_SOURCE_REVISION
+      else process.env.APP_SOURCE_REVISION = original
+    }
+  })
+
   test('preserves a leading UTF-8 BOM for lossless editor round trips', async () => {
     const file = await client.readFile(identity, 'agent-test', '/workspace/bom.txt')
 
@@ -1739,19 +1837,19 @@ describe('Tengri gRPC BFF transport', () => {
   })
 
   test('rejects legacy key bundles and reads a replaced single key for the next request', async () => {
-    const { getAgent, updatePowerSettings } = client
+    const { getAgent, readFile } = client
     process.env.TENGRI_INTERNAL_HMAC_SECRET = `${secret},${secret}`
     try {
       await expectFailure(getAgent(identity, 'agent-test'), { status: 503 })
       process.env.TENGRI_INTERNAL_HMAC_SECRET = '6e'.repeat(32)
-      await updatePowerSettings(identity, 'agent-test', { idleTimeoutMinutes: 60 })
+      await readFile(identity, 'agent-test', '/workspace/revision.txt')
       expect(receivedMetadata?.get('x-tengri-signature-previous')).toEqual([])
       expect(receivedMetadata?.get('x-tengri-subject')).toEqual([])
       expect(receivedMetadata?.get('x-tengri-timestamp')).toEqual([])
       expect(metadataValue('x-tengri-signature')).toBe(
         expectedSignature(
-          runtimeService.UpdatePowerSettings,
-          { id: 'agent-test', idleTimeoutMinutes: 60 },
+          runtimeService.ReadFile,
+          { agentId: 'agent-test', path: '/workspace/revision.txt' },
           '6e'.repeat(32),
         ),
       )
@@ -1806,7 +1904,7 @@ describe('Tengri gRPC BFF transport', () => {
 
   test('preserves the atomic event cursor returned with a resumed thread snapshot', async () => {
     const thread = await restoredThread('thread-test')
-    expect(receivedRequest).toEqual({ agentId: 'agent-test', threadId: 'thread-test', cursor: '' })
+    expect(receivedRequest).toEqual({ agentId: 'agent-test', threadId: 'thread-test', cursor: '', imageItem: null })
     expect(thread).toEqual({
       id: 'thread-test',
       rawJson: '{"thread":{"id":"thread-test","historyMode":"paginated","turns":[]}}',
@@ -1823,13 +1921,31 @@ describe('Tengri gRPC BFF transport', () => {
     })
   })
 
+  test('requests only the selected image and rechecks its turn, item, and exact saved path', async () => {
+    const path = '/home/nanoagent/.codex/generated_images/thread-generated/exec-cat.png'
+    const signal = new AbortController().signal
+    const imageItem = { turnId: 'turn-1', itemId: 'exec-cat' }
+    const read = (id: typeof imageItem, source = path) =>
+      client.readCodexGeneratedImage(identity, 'agent-test', source, signal, id)
+    expect((await read(imageItem)).mediaType).toBe('image/png')
+    expect(receivedRequest).toEqual({ agentId: 'agent-test', threadId: 'thread-generated', cursor: '', imageItem })
+    await expectFailure(read({ ...imageItem, itemId: 'other' }), { status: 404 })
+    await expectFailure(read({ ...imageItem, turnId: 'turn-2' }), { status: 404 })
+    await expectFailure(read(imageItem, path.replace('exec-cat', 'other')), { status: 404 })
+  })
+
   test('finds generated image bytes in an older authorized history window', async () => {
     const { readCodexGeneratedImage } = client
     const path = '/home/nanoagent/.codex/generated_images/thread-generated/exec-cat.png'
     const image = await readCodexGeneratedImage(identity, 'agent-test', path, new AbortController().signal)
     expect(image.mediaType).toBe('image/png')
     expect(image.content.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
-    expect(receivedRequest).toEqual({ agentId: 'agent-test', threadId: 'thread-generated', cursor: 'image-window' })
+    expect(receivedRequest).toEqual({
+      agentId: 'agent-test',
+      threadId: 'thread-generated',
+      cursor: 'image-window',
+      imageItem: null,
+    })
     await expectFailure(
       readCodexGeneratedImage(identity, 'agent-test', path.replace('exec-cat', 'other'), new AbortController().signal),
       { status: 404 },

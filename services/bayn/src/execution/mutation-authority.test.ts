@@ -5,11 +5,13 @@ import { SubmissionDenialReason } from './submission-denial'
 import { brokerAssetFixture, cachedBrokerStateFixture, submissionProjectionFixture } from './broker-state-cache.fixture'
 
 import { Cause, Clock, Effect, Exit, Fiber, Result } from 'effect'
+import { fixedCapitalPricing } from '../testing/execution-capital.test-support'
 import { TestClock } from 'effect/testing'
 
 import {
   AccountStatus,
   AssetClass,
+  AssetReadPurpose,
   AssetStatus,
   AssetExchange,
   OrderClass,
@@ -42,6 +44,7 @@ import {
   type ExecutionCapitalLimits,
   type MutationExecutionAuthority,
 } from './authority'
+import { bracketEntryRisk } from './mutation-authority/bracket-risk'
 import {
   isPersistedGrantExecutionAuthority,
   makeAuthorityGuardedBrokerMutation,
@@ -185,13 +188,14 @@ const identity = (environment: BrokerEnvironment) =>
 const persistedGrantRecord = (
   limits: ExecutionCapitalLimits = defaultLimits,
   environment: BrokerEnvironment = BrokerEnvironment.Live,
+  grantStrategy: ExecutionStrategyIdentity = strategy,
 ) =>
   Result.getOrThrow(
     makeCapitalGrantRecord({
       schemaVersion: 'bayn.capital-grant.v2',
       brokerIdentity: identity(environment),
       authorityGenerationHash,
-      strategy,
+      strategy: grantStrategy,
       limits,
       validFrom: '2026-07-28T07:00:00.000Z',
       validUntil: '2026-07-28T09:00:00.000Z',
@@ -203,12 +207,13 @@ const persistedGrantRecord = (
 const mutationAuthority = (
   environment: BrokerEnvironment,
   capitalAuthority: GrantedCapitalAuthority,
+  grantStrategy: ExecutionStrategyIdentity = strategy,
 ): MutationExecutionAuthority => {
   const constructed = makeExecutionAuthority({
     brokerIdentity: identity(environment),
     brokerAccess: BrokerAccess.Mutation,
     capitalAuthority,
-    strategy,
+    strategy: grantStrategy,
     observedAt: activeAt,
   })
   if (Result.isFailure(constructed) || constructed.success.brokerAccess !== BrokerAccess.Mutation) {
@@ -391,6 +396,7 @@ const runLiveSubmit = async (input: ScenarioInput = {}) => {
           observedAt,
           {
             closeOnly: input.closeOnly ?? false,
+            hardCloseLimits: freshAuthority.success.capitalAuthority.persistedGrant.grant.limits,
             maximumCryptoEntryTakerFeeBps:
               input.maximumCryptoEntryTakerFeeBps === undefined ? 25 : input.maximumCryptoEntryTakerFeeBps,
             maxBrokerStateAgeMs: 300_000,
@@ -398,6 +404,7 @@ const runLiveSubmit = async (input: ScenarioInput = {}) => {
             currentDailyTradedNotionalMicros: input.currentDailyTradedNotionalMicros ?? '0',
             maxDailyTradedNotionalMicros:
               input.maxDailyTradedNotionalMicros === undefined ? '1000000000' : input.maxDailyTradedNotionalMicros,
+            dayStartEquityMicros: '1000000000',
             peakEquityMicros: input.peakEquityMicros ?? '1000000000',
             maxDrawdownMicros: input.maxDrawdownMicros ?? '1000000000',
           },
@@ -422,6 +429,7 @@ const failureTag = (exit: Awaited<ReturnType<typeof runLiveSubmit>>['exit']): st
 
 test.each([
   'eligible',
+  'covered-long',
   'borrow-revoked',
   'shorting-disabled',
   'configuration-disabled',
@@ -442,7 +450,11 @@ test.each([
   const refreshAccount =
     scenario === 'fresh-account-with-older-projection' || scenario === 'cash-changed-after-projection'
   const projectedAt = refreshAccount ? '2026-07-28T14:29:27.976Z' : scenario === 'stale-account' ? stale : at
-  const expectedSubmit = scenario === 'eligible' || scenario === 'fresh-account-with-older-projection' || covering
+  const expectedSubmit =
+    scenario === 'eligible' ||
+    scenario === 'covered-long' ||
+    scenario === 'fresh-account-with-older-projection' ||
+    covering
   const observed = await runLiveSubmit({
     environment: BrokerEnvironment.Sandbox,
     grant,
@@ -488,6 +500,41 @@ test.each([
         scenario === 'stale-asset' ? stale : at,
       ),
     ),
+    ...(scenario === 'covered-long'
+      ? {
+          positions: [position({ symbol: 'NVDA', observedAt: at })],
+          maxNetExposureMicros: '100000000',
+          openOrders: [
+            order(
+              {
+                symbol: 'NVDA',
+                side: BrokerOrderSide.Sell,
+                brokerOrderId: 'profit',
+                parentBrokerOrderId: 'parent',
+                orderType: BrokerOrderType.Limit,
+                limitPriceMicros: '115000000',
+                observedAt: at,
+              },
+              ['notionalMicros'],
+            ),
+            order(
+              {
+                symbol: 'NVDA',
+                side: BrokerOrderSide.Sell,
+                brokerOrderId: 'stop',
+                clientOrderId: 'stop',
+                parentBrokerOrderId: 'parent',
+                orderType: BrokerOrderType.StopLimit,
+                status: OrderStatus.Held,
+                stopPriceMicros: '98000000',
+                limitPriceMicros: '97000000',
+                observedAt: at,
+              },
+              ['notionalMicros'],
+            ),
+          ],
+        }
+      : {}),
     ...(covering
       ? {
           positions: [
@@ -737,6 +784,54 @@ describe('final broker mutation authority', () => {
     expect(reads).toBe(1)
   })
 
+  test('confirms non-short equity instrument from projection.fresh rather than outer brokerRead', async () => {
+    const unusedRead = Effect.die('unexpected read')
+    let outerAssetCalls = 0
+    const freshPurposes: AssetReadPurpose[] = []
+    const fresh: BrokerReadShape = {
+      account: unusedRead,
+      positions: unusedRead,
+      orders: () => unusedRead,
+      accountConfiguration: unusedRead,
+      assetBySymbol: (symbol, purpose) =>
+        Effect.sync(() => {
+          freshPurposes.push(purpose)
+          return readResult({ ...brokerAssetFixture(symbol, activeAt), tradable: false })
+        }),
+      orderById: () => unusedRead,
+      orderByClientId: () => unusedRead,
+      fillActivities: () => unusedRead,
+      feeActivities: () => unusedRead,
+      marketCalendar: () => unusedRead,
+    }
+    const cached: BrokerReadShape = {
+      ...fresh,
+      assetBySymbol: (symbol) =>
+        Effect.sync(() => {
+          outerAssetCalls += 1
+          return readResult({ ...brokerAssetFixture(symbol, activeAt), tradable: true })
+        }),
+      projection: {
+        fresh,
+        reconciliationSnapshot: unusedRead,
+        invalidate: Effect.void,
+        withMutation: (effect) => effect,
+        submissionSnapshot: () =>
+          Effect.succeed({
+            account: readResult(account()),
+            positions: readResult([position()]),
+            openOrders: readResult([]),
+          }),
+      },
+    }
+    const snapshot = await Effect.runPromise(
+      confirmExecutionBrokerState(cachedBrokerStateFixture(account(), [position()]), intent(), cached),
+    )
+    expect(outerAssetCalls).toBe(0)
+    expect(freshPurposes).toEqual([AssetReadPurpose.ExecutionAuthorization])
+    expect(snapshot.asset.tradable).toBe(false)
+  })
+
   test('denies submission when its observation projection is absent', async () => {
     const raw = submissionProjectionFixture({} as BrokerReadShape).projection!.fresh
     const failure = await Effect.runPromise(
@@ -955,6 +1050,56 @@ describe('final broker mutation authority', () => {
     expect(observed.submits).toBe(0)
   })
 
+  test.each([false, true])(
+    'a covered short closes to flat at any exit price without consuming extra buying power (OCO=%s)',
+    async (oco) => {
+      const held = position({
+        symbol: 'NVDA',
+        side: PositionSide.Short,
+        quantityAtoms: '-1000000000',
+        marketValueMicros: '-100000000',
+        costBasisMicros: '-100000000',
+      })
+      const profit = order(
+        {
+          symbol: held.symbol,
+          brokerOrderId: 'tp',
+          orderType: BrokerOrderType.Limit,
+          ...(oco ? { orderClass: OrderClass.OneCancelsOther } : { parentBrokerOrderId: 'parent' }),
+          limitPriceMicros: '85000000',
+        },
+        ['notionalMicros'],
+      )
+      const stop = order(
+        {
+          symbol: held.symbol,
+          brokerOrderId: 'sl',
+          clientOrderId: 'stop',
+          orderType: BrokerOrderType.StopLimit,
+          parentBrokerOrderId: oco ? 'tp' : 'parent',
+          status: OrderStatus.Held,
+          limitPriceMicros: '103000000',
+          stopPriceMicros: '102000000',
+        },
+        ['notionalMicros'],
+      )
+      const input = {
+        environment: BrokerEnvironment.Sandbox,
+        brokerAccount: account({ buyingPowerMicros: '100000000', shortingEnabled: true }),
+        assetOverrides: { equityShort: { marginable: true, shortable: true, easyToBorrow: true } },
+        positions: [held],
+        openOrders: [profit, stop],
+        maxNetExposureMicros: '100000000',
+      }
+      expect((await runLiveSubmit(input)).submits).toBe(1)
+      const aboveCap = await runLiveSubmit({ ...input, maxNetExposureMicros: '99999999' })
+      expect(failureTag(aboveCap.exit)).toBe('NetExposureLimitExceeded')
+      expect(aboveCap.submits).toBe(0)
+      const noFunding = await runLiveSubmit({ ...input, brokerAccount: account({ buyingPowerMicros: '99999999' }) })
+      expect(failureTag(noFunding.exit)).toBe('BuyingPowerExceeded')
+    },
+  )
+
   test('keeps a reducing sell eligible when refreshed broker buying power is exhausted', async () => {
     const observed = await runLiveSubmit({
       brokerAccount: account({ buyingPowerMicros: '0' }),
@@ -1009,8 +1154,7 @@ describe('final broker mutation authority', () => {
   })
 
   test('keeps a gross-reducing hard close eligible for a mixed-sign account above ordinary caps', async () => {
-    const observed = await runLiveSubmit({
-      grant: persistedGrantRecord({ ...defaultLimits, maxOrderNotionalMicros: '99999999' }),
+    const close: ScenarioInput = {
       brokerAccount: account({
         buyingPowerMicros: '0',
         equityMicros: '899999999',
@@ -1035,10 +1179,21 @@ describe('final broker mutation authority', () => {
       peakEquityMicros: '1000000000',
       maxDrawdownMicros: '100000000',
       closeOnly: true,
-    })
-
-    expect(observed.exit._tag).toBe('Success')
-    expect(observed.submits).toBe(1)
+    }
+    const submit = (maxOrderNotionalMicros: string, maxDailyLossMicros: string) =>
+      runLiveSubmit({
+        ...close,
+        grant: persistedGrantRecord({ ...defaultLimits, maxOrderNotionalMicros, maxDailyLossMicros }),
+      })
+    const overOrder = await submit('99999999', '100000000')
+    expect(failureTag(overOrder.exit)).toBe('OrderNotionalLimitExceeded')
+    expect(overOrder.submits).toBe(0)
+    const overLoss = await submit('100000000', '100000000')
+    expect(failureTag(overLoss.exit)).toBe('DailyLossLimitExceeded')
+    expect(overLoss.submits).toBe(0)
+    const atGrant = await submit('100000000', '100000001')
+    expect(atGrant.exit._tag).toBe('Success')
+    expect(atGrant.submits).toBe(1)
   })
 
   test('keeps a gross-reducing hedge close eligible when temporary net exposure exceeds the cap', async () => {
@@ -1069,6 +1224,46 @@ describe('final broker mutation authority', () => {
     expect(observed.exit._tag).toBe('Success')
     expect(observed.submits).toBe(1)
   })
+
+  test.each([OrderSide.Sell, OrderSide.Buy])(
+    'a %s close preserves every possible fill of a pending partial exit',
+    async (side) => {
+      const covering = side === OrderSide.Buy
+      const pending = order(
+        {
+          side: covering ? BrokerOrderSide.Buy : BrokerOrderSide.Sell,
+          orderType: BrokerOrderType.Limit,
+          quantityAtoms: '2000000000',
+          filledQuantityAtoms: '1000000000',
+          status: OrderStatus.PartiallyFilled,
+          limitPriceMicros: '110000000',
+        },
+        ['notionalMicros'],
+      )
+      const submit = (shares: bigint) =>
+        runLiveSubmit({
+          closeOnly: true,
+          positions: [
+            position({
+              side: covering ? PositionSide.Short : PositionSide.Long,
+              quantityAtoms: covering ? '-2000000000' : '2000000000',
+              marketPriceMicros: '40000000',
+              marketValueMicros: covering ? '-80000000' : '80000000',
+            }),
+          ],
+          openOrders: [pending],
+          proposedIntent: intent({
+            side,
+            quantityAtoms: (shares * 1_000_000_000n).toString(),
+            notionalLimitMicros: (shares * 100_000_000n).toString(),
+          }),
+        })
+      expect((await submit(1n)).submits).toBe(1)
+      const overshoot = await submit(2n)
+      expect(failureTag(overshoot.exit)).toBe('CloseOnlyOrderNotReducing')
+      expect(overshoot.submits).toBe(0)
+    },
+  )
 
   test('rejects a close-only buy that is not a strictly reducing short cover', async () => {
     const observed = await runLiveSubmit({
@@ -1648,15 +1843,14 @@ test.each(['Bracket', 'Oco'] as const)('final capital limits reserve every order
     defaultLimits,
     requested,
     { account: account(), positions: kind === 'Oco' ? [position()] : [], openOrders: existing },
-    BigInt(requested.notionalLimitMicros),
-    BigInt(requested.notionalLimitMicros),
-    new Map(),
+    fixedCapitalPricing(BigInt(requested.notionalLimitMicros), BigInt(requested.notionalLimitMicros), new Map()),
     {
       closeOnly: kind === 'Oco',
       maxBrokerStateAgeMs: 300000,
       maxNetExposureMicros: '1000000000',
       currentDailyTradedNotionalMicros: '0',
       maxDailyTradedNotionalMicros: '1000000000',
+      dayStartEquityMicros: '1000000000',
       peakEquityMicros: '1000000000',
       maxDrawdownMicros: '1000000000',
     },
@@ -1711,6 +1905,7 @@ test('multi-leg openingShort allows co-held positions on other symbols while sti
     maxNetExposureMicros: '1000000000',
     currentDailyTradedNotionalMicros: '0',
     maxDailyTradedNotionalMicros: null,
+    dayStartEquityMicros: '1000000000',
     peakEquityMicros: '1000000000',
     maxDrawdownMicros: '1000000000',
   } as const
@@ -1721,9 +1916,7 @@ test('multi-leg openingShort allows co-held positions on other symbols while sti
     shortLimits,
     shortIntent,
     { account: marginAccount, positions: [coHeldPosition], openOrders: [coHeldOrder] },
-    100_000_000n,
-    100_000_000n,
-    new Map([['smh-prot', -110_000_000n]]),
+    fixedCapitalPricing(100_000_000n, 100_000_000n, new Map([['smh-prot', -110_000_000n]])),
     baseInput,
   )
   expect(Result.isSuccess(allowed)).toBe(true)
@@ -1740,9 +1933,7 @@ test('multi-leg openingShort allows co-held positions on other symbols while sti
     shortLimits,
     shortIntent,
     { account: marginAccount, positions: [coHeldPosition, existingShortMu], openOrders: [] },
-    100_000_000n,
-    100_000_000n,
-    new Map(),
+    fixedCapitalPricing(100_000_000n, 100_000_000n, new Map()),
     baseInput,
   )
   expect(Result.isFailure(blocked)).toBe(true)
@@ -1804,18 +1995,21 @@ test('OCO child legs sharing parentBrokerOrderId are grouped instead of double-c
       positions: [heldLong],
       openOrders: [ocoTakeProfit, ocoStopLoss],
     },
-    100_000_000n,
-    100_000_000n,
-    new Map([
-      ['oco-tp', -108_000_000n],
-      ['oco-sl', -94_900_000n],
-    ]),
+    fixedCapitalPricing(
+      100_000_000n,
+      100_000_000n,
+      new Map([
+        ['oco-tp', -108_000_000n],
+        ['oco-sl', -94_900_000n],
+      ]),
+    ),
     {
       closeOnly: false,
       maxBrokerStateAgeMs: 300000,
       maxNetExposureMicros: '1000000000',
       currentDailyTradedNotionalMicros: '0',
       maxDailyTradedNotionalMicros: null,
+      dayStartEquityMicros: '1000000000',
       peakEquityMicros: '1000000000',
       maxDrawdownMicros: '1000000000',
     },
@@ -1865,6 +2059,7 @@ test('validateExecutionBrokerSubmitSnapshot rejects native equity protection aft
     maxNetExposureMicros: '1000000000',
     currentDailyTradedNotionalMicros: '0',
     maxDailyTradedNotionalMicros: '1000000000',
+    dayStartEquityMicros: '4000000000',
     peakEquityMicros: '4000000000',
     maxDrawdownMicros: '1000000000',
     maximumCryptoEntryTakerFeeBps: null,
@@ -1941,4 +2136,751 @@ test('validateExecutionBrokerSubmitSnapshot rejects native equity protection aft
     { ...commonContext, closeOnly: true },
   )
   expect(allowedClose).toMatchObject({ _tag: 'Success' })
+})
+
+describe('Jev concurrent entry loss budget at the broker fence', () => {
+  const jev = { ...strategy, name: 'jev', parameterSchemaVersion: 'bayn.jev.protocol.v59' }
+  const authority = mutationAuthority(
+    BrokerEnvironment.Sandbox,
+    grantedCapitalAuthority(persistedGrantRecord(defaultLimits, BrokerEnvironment.Sandbox, jev)),
+    jev,
+  )
+  const bracket = intent({
+    symbol: 'MU',
+    strategyName: jev.name,
+    protection: {
+      _tag: 'Bracket',
+      profitLimitPriceMicros: '115000000',
+      stopPriceMicros: '99000000',
+      stopLimitPriceMicros: '98000000',
+    },
+  })
+  const stop = order(
+    {
+      brokerOrderId: 'protect',
+      parentBrokerOrderId: 'entry',
+      orderClass: OrderClass.Bracket,
+      orderType: BrokerOrderType.StopLimit,
+      side: BrokerOrderSide.Sell,
+      status: OrderStatus.Held,
+      stopPriceMicros: '96000000',
+      limitPriceMicros: '95000000',
+    },
+    ['notionalMicros'],
+  )
+  const profit = order(
+    {
+      brokerOrderId: 'target',
+      parentBrokerOrderId: 'entry',
+      orderClass: OrderClass.Bracket,
+      orderType: BrokerOrderType.Limit,
+      side: BrokerOrderSide.Sell,
+      limitPriceMicros: '140000000',
+    },
+    ['notionalMicros'],
+  )
+  const check = (
+    held: Position[],
+    orders: Order[],
+    balances: Partial<Account> = {},
+    peak = '1000000000',
+    proposed = bracket,
+    closeOnly = false,
+    dayStartEquityMicros: string | null = '1000000000',
+  ) =>
+    validateExecutionCapitalLimits(
+      authority,
+      defaultLimits,
+      proposed,
+      { account: account(balances), positions: held, openOrders: orders },
+      fixedCapitalPricing(
+        BigInt(proposed.notionalLimitMicros),
+        BigInt(proposed.notionalLimitMicros),
+        new Map(
+          orders.map((o) => [
+            o.brokerOrderId,
+            (o.side === BrokerOrderSide.Sell ? -1n : 1n) * BigInt(o.limitPriceMicros!),
+          ]),
+        ),
+      ),
+      {
+        closeOnly,
+        maxBrokerStateAgeMs: 300000,
+        maxNetExposureMicros: '1000000000',
+        currentDailyTradedNotionalMicros: '0',
+        maxDailyTradedNotionalMicros: null,
+        dayStartEquityMicros,
+        peakEquityMicros: peak,
+        maxDrawdownMicros: '200000000',
+      },
+    )
+  test('reserves the current mark through the stop limit, including unrealized gains, exactly once', () => {
+    // $1,000 equity × 375 bp = $37.50. At a $130.50 mark the held leg risks $35.50 and MU risks $2.
+    const held = (mark: string) =>
+      position({
+        marketPriceMicros: mark,
+        marketValueMicros: mark,
+        unrealizedPnlMicros: (BigInt(mark) - 100_000_000n).toString(),
+      })
+    expect(Result.isSuccess(check([held('130500000')], [profit, stop]))).toBe(true)
+    expect(check([held('130500001')], [stop, profit])).toMatchObject({
+      _tag: 'Failure',
+      failure: {
+        _tag: 'ProjectedEntryRiskExceeded',
+        budget: 'open',
+        remainingMicros: '37500000',
+        projectedMicros: '37500001',
+      },
+    })
+  })
+  test('checks the tighter remaining daily loss and high-water drawdown without double charging unrealized losses', () => {
+    const held = position({
+      marketPriceMicros: '98000000',
+      marketValueMicros: '98000000',
+      unrealizedPnlMicros: '-2000000',
+    })
+    const orders = [profit, stop]
+    expect(Result.isSuccess(check([held], orders, { lastEquityMicros: '1095000000' }, '1195000000'))).toBe(true)
+    for (const [lastEquityMicros, peak, budget] of [
+      ['1095000001', '1195000000', 'daily'],
+      ['1095000000', '1195000001', 'drawdown'],
+    ] as const)
+      expect(check([held], orders, { lastEquityMicros }, peak)).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'ProjectedEntryRiskExceeded', budget, remainingMicros: '4999999', projectedMicros: '5000000' },
+      })
+  })
+  test('uses the tighter of session opening equity and broker prior close only for new risk', () => {
+    const admit = (opening: string | null) => check([], [], {}, '1100000000', bracket, false, opening)
+    expect(Result.isSuccess(admit('1098000000'))).toBe(true)
+    expect(admit('1098000001')).toMatchObject({
+      _tag: 'Failure',
+      failure: {
+        _tag: 'ProjectedEntryRiskExceeded',
+        budget: 'daily',
+        remainingMicros: '1999999',
+        projectedMicros: '2000000',
+      },
+    })
+    expect(admit(null)).toMatchObject({ _tag: 'Failure', failure: { _tag: 'EntryProtectionUnverified' } })
+    const close = intent({ strategyName: jev.name, side: OrderSide.Sell })
+    expect(Result.isSuccess(check([position()], [], {}, '1000000000', close, true, null))).toBe(true)
+  })
+  test('mirrors the remaining distance for short exposures and rejects crossed stops', () => {
+    const held = position({
+      side: PositionSide.Short,
+      quantityAtoms: '-1000000000',
+      marketValueMicros: '-100000000',
+      costBasisMicros: '-100000000',
+    })
+    const buy = { ...stop, side: BrokerOrderSide.Buy, stopPriceMicros: '104000000', limitPriceMicros: '105000000' }
+    const pair = { ...profit, side: BrokerOrderSide.Buy, limitPriceMicros: '85000000' }
+    const short = intent({
+      symbol: 'MU',
+      strategyName: jev.name,
+      side: OrderSide.Sell,
+      protection: {
+        _tag: 'EquityShortBracket',
+        stopPriceMicros: '101000000',
+        stopLimitPriceMicros: '102000000',
+        profitLimitPriceMicros: '85000000',
+      },
+    })
+    expect(Result.isSuccess(check([held], [buy, pair], {}, '1193000000', short))).toBe(true)
+    expect(check([held], [buy, pair], {}, '1193000001', short)).toMatchObject({
+      _tag: 'Failure',
+      failure: { _tag: 'ProjectedEntryRiskExceeded', budget: 'drawdown', projectedMicros: '7000000' },
+    })
+    expect(check([held], [{ ...buy, stopPriceMicros: '106000000' }, pair])).toMatchObject({
+      _tag: 'Failure',
+      failure: { _tag: 'EntryProtectionUnverified' },
+    })
+  })
+  test('an unfilled or partial buy cannot spend the same remaining loss budget twice', () => {
+    const pending = order(
+      {
+        brokerOrderId: 'opening',
+        symbol: 'NVDA',
+        side: BrokerOrderSide.Buy,
+        orderType: BrokerOrderType.Limit,
+        orderClass: OrderClass.Simple,
+        limitPriceMicros: '100000000',
+      },
+      ['notionalMicros', 'stopPriceMicros'],
+    )
+    for (const opening of [
+      pending,
+      { ...pending, status: OrderStatus.PartiallyFilled, filledQuantityAtoms: '500000000' },
+    ]) {
+      expect(check([], [opening], {}, '1198000000')).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'EntryProtectionUnverified', symbol: 'NVDA' },
+      })
+    }
+    const activeStop = { ...stop, status: OrderStatus.New }
+    expect(Result.isSuccess(check([position()], [activeStop]))).toBe(true)
+    expect(check([position()], [activeStop, { ...pending, symbol: stop.symbol }])).toMatchObject({
+      _tag: 'Failure',
+      failure: { _tag: 'EntryProtectionUnverified', symbol: stop.symbol },
+    })
+  })
+
+  test('unknown protection and through-limit marks cannot free new entry capacity', () => {
+    for (const orders of [
+      [],
+      [profit],
+      [stop],
+      [profit, { ...stop, status: OrderStatus.PendingCancel }],
+      [{ ...profit, status: OrderStatus.PendingCancel }, stop],
+      [
+        { ...stop, status: OrderStatus.New },
+        { ...stop, status: OrderStatus.New, brokerOrderId: 'another-stop' },
+      ],
+
+      [profit, { ...stop, filledQuantityAtoms: '1' }],
+    ]) {
+      expect(check([position()], orders)).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'EntryProtectionUnverified', symbol: 'AMD' },
+      })
+    }
+    expect(
+      check([position({ marketPriceMicros: '94000000', marketValueMicros: '94000000' })], [profit, stop]),
+    ).toMatchObject({
+      _tag: 'Failure',
+      failure: { _tag: 'EntryProtectionUnverified', symbol: 'AMD' },
+    })
+    for (const orders of [
+      [{ ...profit, parentBrokerOrderId: 'other' }, stop],
+      [profit, { ...stop, quantityAtoms: '1000000001' }],
+    ]) {
+      expect(check([position()], orders)).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'PendingSellUncovered', symbol: 'AMD' },
+      })
+    }
+    const close = intent({ strategyName: jev.name, side: OrderSide.Sell })
+    expect(Result.isSuccess(check([position()], [], {}, '1000000000', close, true))).toBe(true)
+  })
+
+  test('admits Alpaca Accepted status on profit sibling and stop leg for long and short positions', () => {
+    const acceptedProfit = { ...profit, status: OrderStatus.Accepted }
+    const acceptedStop = { ...stop, status: OrderStatus.Accepted }
+    // Long: Accepted profit sibling paired with Held stop, and Accepted active stop alone.
+    expect(Result.isSuccess(check([position()], [acceptedProfit, stop]))).toBe(true)
+    expect(Result.isSuccess(check([position()], [acceptedProfit, acceptedStop]))).toBe(true)
+    expect(Result.isSuccess(check([position()], [acceptedStop]))).toBe(true)
+
+    // Short: mirrored Accepted profit sibling paired with Held stop, and Accepted active stop.
+    const shortHeld = position({
+      side: PositionSide.Short,
+      quantityAtoms: '-1000000000',
+      marketValueMicros: '-100000000',
+      costBasisMicros: '-100000000',
+    })
+    const shortStop = {
+      ...stop,
+      side: BrokerOrderSide.Buy,
+      stopPriceMicros: '104000000',
+      limitPriceMicros: '105000000',
+    }
+    const shortProfit = {
+      ...profit,
+      side: BrokerOrderSide.Buy,
+      limitPriceMicros: '85000000',
+    }
+    expect(Result.isSuccess(check([shortHeld], [{ ...shortProfit, status: OrderStatus.Accepted }, shortStop]))).toBe(
+      true,
+    )
+    expect(Result.isSuccess(check([shortHeld], [{ ...shortStop, status: OrderStatus.Accepted }]))).toBe(true)
+
+    // Still rejects PendingCancel, PendingNew, Held profit leg, and crossed new-entry stop trigger/limit.
+    for (const orders of [
+      [{ ...profit, status: OrderStatus.PendingNew }, stop],
+      [profit, { ...stop, status: OrderStatus.PendingNew }],
+      [{ ...profit, status: OrderStatus.PendingCancel }, stop],
+      [{ ...profit, status: OrderStatus.Held }, stop],
+    ]) {
+      expect(check([position()], orders)).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'EntryProtectionUnverified', symbol: 'AMD' },
+      })
+    }
+    const crossedLong = intent({
+      symbol: 'MU',
+      strategyName: jev.name,
+      protection: {
+        _tag: 'Bracket',
+        profitLimitPriceMicros: '115000000',
+        stopPriceMicros: '97000000',
+        stopLimitPriceMicros: '98000000',
+      },
+    })
+    expect(check([], [], {}, '1000000000', crossedLong)).toMatchObject({
+      _tag: 'Failure',
+      failure: { _tag: 'EntryProtectionUnverified', symbol: 'MU' },
+    })
+    const crossedShort = intent({
+      symbol: 'MU',
+      strategyName: jev.name,
+      side: OrderSide.Sell,
+      protection: {
+        _tag: 'EquityShortBracket',
+        profitLimitPriceMicros: '85000000',
+        stopPriceMicros: '103000000',
+        stopLimitPriceMicros: '102000000',
+      },
+    })
+    expect(check([], [], {}, '1000000000', crossedShort)).toMatchObject({
+      _tag: 'Failure',
+      failure: { _tag: 'EntryProtectionUnverified', symbol: 'MU' },
+    })
+  })
+
+  test('credits unrealized gains above the daily anchor in the daily floor budget without weakening losing days', () => {
+    const dailyLimits: ExecutionCapitalLimits = { ...defaultLimits, maxDailyLossMicros: '10000000' }
+    const dailyAuth = mutationAuthority(
+      BrokerEnvironment.Sandbox,
+      grantedCapitalAuthority(persistedGrantRecord(dailyLimits, BrokerEnvironment.Sandbox, jev)),
+      jev,
+    )
+    const checkDaily = (
+      held: Position[],
+      orders: Order[],
+      balances: Partial<Account>,
+      peak: string,
+      proposed: Intent,
+    ) =>
+      validateExecutionCapitalLimits(
+        dailyAuth,
+        dailyLimits,
+        proposed,
+        { account: account(balances), positions: held, openOrders: orders },
+        fixedCapitalPricing(
+          BigInt(proposed.notionalLimitMicros),
+          BigInt(proposed.notionalLimitMicros),
+          new Map(
+            orders.map((o) => [
+              o.brokerOrderId,
+              (o.side === BrokerOrderSide.Sell ? -1n : 1n) * BigInt(o.limitPriceMicros!),
+            ]),
+          ),
+        ),
+        {
+          closeOnly: false,
+          maxBrokerStateAgeMs: 300000,
+          maxNetExposureMicros: '1000000000',
+          currentDailyTradedNotionalMicros: '0',
+          maxDailyTradedNotionalMicros: null,
+          dayStartEquityMicros: '1000000000',
+          peakEquityMicros: peak,
+          maxDrawdownMicros: '200000000',
+        },
+      )
+
+    // Day anchor = $1,000, maxDailyLoss = $10 -> daily floor is $990.
+    // Winning day: equity = $1,015 (+$15 unrealized gain on held AMD at $115 mark).
+    // Held AMD mark-to-stop-limit ($115 -> $95) = $20.
+    // Exact daily remaining = $10 + ($1,015 - $1,000) = $25.
+    const heldWinner = position({
+      marketPriceMicros: '115000000',
+      marketValueMicros: '115000000',
+      unrealizedPnlMicros: '15000000',
+    })
+    const winningBalances = { equityMicros: '1015000000', lastEquityMicros: '1000000000' }
+    expect(Result.isSuccess(checkDaily([heldWinner], [profit, stop], winningBalances, '1015000000', bracket))).toBe(
+      true,
+    )
+
+    const exactFit = intent({
+      ...bracket,
+      protection: {
+        _tag: 'Bracket',
+        profitLimitPriceMicros: '115000000',
+        stopPriceMicros: '96000000',
+        stopLimitPriceMicros: '95000000',
+      },
+    })
+    expect(Result.isSuccess(checkDaily([heldWinner], [profit, stop], winningBalances, '1015000000', exactFit))).toBe(
+      true,
+    )
+    const oneMicroOver = intent({
+      ...bracket,
+      protection: {
+        _tag: 'Bracket',
+        profitLimitPriceMicros: '115000000',
+        stopPriceMicros: '96000000',
+        stopLimitPriceMicros: '94999999',
+      },
+    })
+    expect(checkDaily([heldWinner], [profit, stop], winningBalances, '1015000000', oneMicroOver)).toMatchObject({
+      _tag: 'Failure',
+      failure: {
+        _tag: 'ProjectedEntryRiskExceeded',
+        budget: 'daily',
+        remainingMicros: '25000000',
+        projectedMicros: '25000001',
+      },
+    })
+
+    // Losing day: equity $995 < anchor $1,000 -> daily room is $10 - $5 = $5.
+    const losingBalances = { equityMicros: '995000000', lastEquityMicros: '1000000000' }
+    const heldLoser = position({
+      marketPriceMicros: '98000000',
+      marketValueMicros: '98000000',
+      unrealizedPnlMicros: '-2000000',
+    })
+    expect(Result.isSuccess(checkDaily([heldLoser], [profit, stop], losingBalances, '1000000000', bracket))).toBe(true)
+    const losingOver = intent({
+      ...bracket,
+      protection: {
+        _tag: 'Bracket',
+        profitLimitPriceMicros: '115000000',
+        stopPriceMicros: '99000000',
+        stopLimitPriceMicros: '97999999',
+      },
+    })
+    expect(checkDaily([heldLoser], [profit, stop], losingBalances, '1000000000', losingOver)).toMatchObject({
+      _tag: 'Failure',
+      failure: {
+        _tag: 'ProjectedEntryRiskExceeded',
+        budget: 'daily',
+        remainingMicros: '5000000',
+        projectedMicros: '5000001',
+      },
+    })
+
+    // Winning short day: equity $1,015, short held mark $85 (gain +$15), stop-limit $105 (risk $20).
+    const shortWinner = position({
+      side: PositionSide.Short,
+      quantityAtoms: '-1000000000',
+      marketPriceMicros: '85000000',
+      marketValueMicros: '-85000000',
+      costBasisMicros: '-100000000',
+      unrealizedPnlMicros: '15000000',
+    })
+    const shortStop = {
+      ...stop,
+      side: BrokerOrderSide.Buy,
+      stopPriceMicros: '104000000',
+      limitPriceMicros: '105000000',
+    }
+    const shortProfit = {
+      ...profit,
+      side: BrokerOrderSide.Buy,
+      limitPriceMicros: '70000000',
+    }
+    expect(
+      Result.isSuccess(checkDaily([shortWinner], [shortProfit, shortStop], winningBalances, '1015000000', exactFit)),
+    ).toBe(true)
+  })
+
+  test('prices ungrouped covered simple exit orders at held mark value without phantom opposite-side net exposure', () => {
+    const simpleLimits: ExecutionCapitalLimits = {
+      ...defaultLimits,
+      maxGrossNotionalMicros: '300000000',
+      maxPositionNotionalMicros: '200000000',
+      maxOpenOrders: 10,
+    }
+    const simpleAuthority = mutationAuthority(
+      BrokerEnvironment.Sandbox,
+      grantedCapitalAuthority(persistedGrantRecord(simpleLimits, BrokerEnvironment.Sandbox)),
+    )
+    // Held long 1 NVDA at $100 with an ungrouped simple SELL limit at $150 (no parentBrokerOrderId, OrderClass.Simple).
+    // If mispriced as opening sell, pending sell would be -$150 -> net lower bound = $100 - $150 = -$50 (phantom short).
+    // With net cap = $100 and proposing short MU $60:
+    //   correct: held $100, pending sell covers $100 -> lower bound = $0 - $60 = -$60 (|net| = $60 <= $100).
+    //   buggy:   held $100, pending sell $150 -> lower bound = -$50 - $60 = -$110 (|net| = $110 > $100 -> REJECTED).
+    const heldNvda = position({
+      symbol: 'NVDA',
+      side: PositionSide.Long,
+      quantityAtoms: '1000000000',
+      marketPriceMicros: '100000000',
+      marketValueMicros: '100000000',
+    })
+    const simpleSell = order(
+      {
+        brokerOrderId: 'simple-sell',
+        symbol: 'NVDA',
+        side: BrokerOrderSide.Sell,
+        orderType: BrokerOrderType.Limit,
+        orderClass: OrderClass.Simple,
+        quantityAtoms: '1000000000',
+        limitPriceMicros: '150000000',
+      },
+      ['notionalMicros', 'stopPriceMicros'],
+    )
+    const shortMu = intent({
+      symbol: 'MU',
+      side: OrderSide.Sell,
+      quantityAtoms: '600000000',
+      limitPriceMicros: '100000000',
+      notionalLimitMicros: '60000000',
+      protection: {
+        _tag: 'EquityShortBracket',
+        stopPriceMicros: '104000000',
+        stopLimitPriceMicros: '105000000',
+        profitLimitPriceMicros: '85000000',
+      },
+    })
+    const res = validateExecutionCapitalLimits(
+      simpleAuthority,
+      simpleLimits,
+      shortMu,
+      { account: account({ buyingPowerMicros: '1000000000' }), positions: [heldNvda], openOrders: [simpleSell] },
+      fixedCapitalPricing(60_000_000n, 60_000_000n, new Map([['simple-sell', -150_000_000n]])),
+      {
+        closeOnly: false,
+        maxBrokerStateAgeMs: 300000,
+        maxNetExposureMicros: '100000000',
+        currentDailyTradedNotionalMicros: '0',
+        maxDailyTradedNotionalMicros: null,
+        dayStartEquityMicros: '1000000000',
+        peakEquityMicros: '1000000000',
+        maxDrawdownMicros: '200000000',
+      },
+    )
+    expect(Result.isSuccess(res)).toBe(true)
+
+    // Multiple ungrouped sells summing above held quantity still fail PendingSellUncovered on non-closeOnly.
+    const secondSell = { ...simpleSell, brokerOrderId: 'simple-sell-2', clientOrderId: 'simple-sell-2-c' }
+    const uncovered = validateExecutionCapitalLimits(
+      simpleAuthority,
+      simpleLimits,
+      shortMu,
+      {
+        account: account({ buyingPowerMicros: '1000000000' }),
+        positions: [heldNvda],
+        openOrders: [simpleSell, secondSell],
+      },
+      fixedCapitalPricing(
+        60_000_000n,
+        60_000_000n,
+        new Map([
+          ['simple-sell', -150_000_000n],
+          ['simple-sell-2', -150_000_000n],
+        ]),
+      ),
+      {
+        closeOnly: false,
+        maxBrokerStateAgeMs: 300000,
+        maxNetExposureMicros: '100000000',
+        currentDailyTradedNotionalMicros: '0',
+        maxDailyTradedNotionalMicros: null,
+        dayStartEquityMicros: '1000000000',
+        peakEquityMicros: '1000000000',
+        maxDrawdownMicros: '200000000',
+      },
+    )
+    expect(uncovered).toMatchObject({
+      _tag: 'Failure',
+      failure: { _tag: 'PendingSellUncovered', symbol: 'NVDA' },
+    })
+  })
+
+  test('closeOnly flatten on one symbol succeeds despite an open short opening sell on another symbol', () => {
+    const closeLimits: ExecutionCapitalLimits = {
+      ...defaultLimits,
+      maxGrossNotionalMicros: '500000000',
+      maxPositionNotionalMicros: '200000000',
+      maxOpenOrders: 10,
+    }
+    const closeAuthority = mutationAuthority(
+      BrokerEnvironment.Sandbox,
+      grantedCapitalAuthority(persistedGrantRecord(closeLimits, BrokerEnvironment.Sandbox)),
+    )
+    const heldNvda = position({
+      symbol: 'NVDA',
+      side: PositionSide.Long,
+      quantityAtoms: '1000000000',
+      marketPriceMicros: '100000000',
+      marketValueMicros: '100000000',
+    })
+    const openShortQqq = order(
+      {
+        brokerOrderId: 'qqq-short-open',
+        symbol: 'QQQ',
+        side: BrokerOrderSide.Sell,
+        orderType: BrokerOrderType.Limit,
+        orderClass: OrderClass.Bracket,
+        quantityAtoms: '1000000000',
+        limitPriceMicros: '100000000',
+      },
+      ['notionalMicros', 'stopPriceMicros'],
+    )
+    const flattenNvda = intent({
+      symbol: 'NVDA',
+      side: OrderSide.Sell,
+      quantityAtoms: '1000000000',
+      limitPriceMicros: '99000000',
+      notionalLimitMicros: '99000000',
+    })
+    const allowedClose = validateExecutionCapitalLimits(
+      closeAuthority,
+      closeLimits,
+      flattenNvda,
+      { account: account(), positions: [heldNvda], openOrders: [openShortQqq] },
+      fixedCapitalPricing(99_000_000n, 99_000_000n, new Map([['qqq-short-open', -100_000_000n]])),
+      {
+        closeOnly: true,
+        maxBrokerStateAgeMs: 300000,
+        maxNetExposureMicros: '500000000',
+        currentDailyTradedNotionalMicros: '0',
+        maxDailyTradedNotionalMicros: null,
+        dayStartEquityMicros: '1000000000',
+        peakEquityMicros: '1000000000',
+        maxDrawdownMicros: '200000000',
+      },
+    )
+    expect(Result.isSuccess(allowedClose)).toBe(true)
+
+    // Partial short on QQQ with remaining opening sell: buy-to-cover on QQQ also passes closeOnly.
+    const partialShortQqq = position({
+      symbol: 'QQQ',
+      side: PositionSide.Short,
+      quantityAtoms: '-400000000',
+      marketPriceMicros: '100000000',
+      marketValueMicros: '-40000000',
+      costBasisMicros: '-40000000',
+    })
+    const partialOpenShortQqq = {
+      ...openShortQqq,
+      status: OrderStatus.PartiallyFilled,
+      filledQuantityAtoms: '400000000',
+    }
+    const coverQqq = intent({
+      symbol: 'QQQ',
+      side: OrderSide.Buy,
+      quantityAtoms: '400000000',
+      limitPriceMicros: '101000000',
+      notionalLimitMicros: '40400000',
+    })
+    const allowedCover = validateExecutionCapitalLimits(
+      closeAuthority,
+      closeLimits,
+      coverQqq,
+      { account: account(), positions: [partialShortQqq], openOrders: [partialOpenShortQqq] },
+      fixedCapitalPricing(40_400_000n, 40_400_000n, new Map([['qqq-short-open', -60_000_000n]])),
+      {
+        closeOnly: true,
+        maxBrokerStateAgeMs: 300000,
+        maxNetExposureMicros: '500000000',
+        currentDailyTradedNotionalMicros: '0',
+        maxDailyTradedNotionalMicros: null,
+        dayStartEquityMicros: '1000000000',
+        peakEquityMicros: '1000000000',
+        maxDrawdownMicros: '200000000',
+      },
+    )
+    expect(Result.isSuccess(allowedCover)).toBe(true)
+
+    // Overselling NVDA on closeOnly is still rejected by CloseOnlyOrderNotReducing.
+    const oversellNvda = intent({
+      symbol: 'NVDA',
+      side: OrderSide.Sell,
+      quantityAtoms: '1000000001',
+      limitPriceMicros: '99000000',
+      notionalLimitMicros: '99000000',
+    })
+    const deniedOversell = validateExecutionCapitalLimits(
+      closeAuthority,
+      closeLimits,
+      oversellNvda,
+      { account: account(), positions: [heldNvda], openOrders: [openShortQqq] },
+      fixedCapitalPricing(99_000_000n, 99_000_000n, new Map([['qqq-short-open', -100_000_000n]])),
+      {
+        closeOnly: true,
+        maxBrokerStateAgeMs: 300000,
+        maxNetExposureMicros: '500000000',
+        currentDailyTradedNotionalMicros: '0',
+        maxDailyTradedNotionalMicros: null,
+        dayStartEquityMicros: '1000000000',
+        peakEquityMicros: '1000000000',
+        maxDrawdownMicros: '200000000',
+      },
+    )
+    expect(deniedOversell).toMatchObject({
+      _tag: 'Failure',
+      failure: { _tag: 'CloseOnlyOrderNotReducing', symbol: 'NVDA' },
+    })
+  })
+
+  test('bracketEntryRisk rejects non-positive quantity or entry limit micros and closeOnly allows ungrouped covered exit', () => {
+    const validProtection = {
+      _tag: 'Bracket' as const,
+      stopPriceMicros: '99000000',
+      stopLimitPriceMicros: '98000000',
+      profitLimitPriceMicros: '115000000',
+    }
+    for (const bad of [
+      { symbol: 'MU', quantityAtoms: '0', limitPriceMicros: '100000000' },
+      { symbol: 'MU', quantityAtoms: '-1', limitPriceMicros: '100000000' },
+      { symbol: 'MU', quantityAtoms: '1000000000', limitPriceMicros: '0' },
+      { symbol: 'MU', quantityAtoms: '1000000000', limitPriceMicros: '-1000000' },
+    ]) {
+      expect(bracketEntryRisk(bad, validProtection)).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'EntryProtectionUnverified', symbol: 'MU' },
+      })
+    }
+    expect(
+      bracketEntryRisk({ symbol: 'MU', quantityAtoms: '1000000000', limitPriceMicros: '100000000' }, validProtection),
+    ).toEqual(Result.succeed(2_000_000n))
+
+    const shortProtection = {
+      _tag: 'EquityShortBracket' as const,
+      stopPriceMicros: '101000000',
+      stopLimitPriceMicros: '102000000',
+      profitLimitPriceMicros: '85000000',
+    }
+    expect(
+      bracketEntryRisk({ symbol: 'MU', quantityAtoms: '0', limitPriceMicros: '100000000' }, shortProtection),
+    ).toMatchObject({
+      _tag: 'Failure',
+      failure: { _tag: 'EntryProtectionUnverified', symbol: 'MU' },
+    })
+    expect(
+      bracketEntryRisk({ symbol: 'MU', quantityAtoms: '1000000000', limitPriceMicros: '100000000' }, shortProtection),
+    ).toEqual(Result.succeed(2_000_000n))
+
+    // closeOnly flatten on NVDA succeeds alongside an ungrouped covered simple SELL on AMD with Accepted status.
+    const heldNvda = position({
+      symbol: 'NVDA',
+      side: PositionSide.Long,
+      quantityAtoms: '1000000000',
+      marketPriceMicros: '100000000',
+      marketValueMicros: '100000000',
+    })
+    const heldAmd = position({
+      symbol: 'AMD',
+      side: PositionSide.Long,
+      quantityAtoms: '1000000000',
+      marketPriceMicros: '100000000',
+      marketValueMicros: '100000000',
+    })
+    const acceptedSimpleSell = order(
+      {
+        brokerOrderId: 'amd-simple-sell',
+        symbol: 'AMD',
+        side: BrokerOrderSide.Sell,
+        orderType: BrokerOrderType.Limit,
+        orderClass: OrderClass.Simple,
+        status: OrderStatus.Accepted,
+        quantityAtoms: '1000000000',
+        limitPriceMicros: '110000000',
+      },
+      ['notionalMicros', 'stopPriceMicros'],
+    )
+    const flattenNvda = intent({
+      symbol: 'NVDA',
+      strategyName: jev.name,
+      side: OrderSide.Sell,
+      quantityAtoms: '1000000000',
+      limitPriceMicros: '99000000',
+      notionalLimitMicros: '99000000',
+    })
+    expect(
+      Result.isSuccess(check([heldNvda, heldAmd], [acceptedSimpleSell], {}, '1000000000', flattenNvda, true)),
+    ).toBe(true)
+  })
 })

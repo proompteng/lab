@@ -282,6 +282,30 @@ describe('durable broker activity owner', () => {
     expect(h.deliveries).toEqual([])
   })
 
+  test('rejects mismatched heartbeat with 409 without retrying or reconciling', async () => {
+    const heartbeat: BrokerActivityHeartbeat = {
+      _tag: 'Heartbeat',
+      schemaVersion: brokerActivityVersion,
+      eventId: '4'.repeat(64),
+      session: event.session,
+      receivedAt: at,
+      cursor: event.sourceEventId,
+    }
+    let heartbeatCalls = 0
+    const h = harness(true, heartbeat, undefined, {
+      heartbeat: async () => {
+        heartbeatCalls += 1
+        return { _tag: 'HeartbeatConflict', eventId: heartbeat.eventId }
+      },
+    })
+    expect(await h.heartbeat(h.context, heartbeat).catch((error: unknown) => error)).toMatchObject({
+      code: 409,
+      message: 'broker activity heartbeat does not cover a caught-up durable cursor',
+    })
+    expect(heartbeatCalls).toBe(1)
+    expect(h.deliveries).toEqual([])
+  })
+
   test('keeps clean range completion separate from liveness and attaches heartbeat activity evidence only when complete', async () => {
     const replayFromId = '00000000000000000000000000'
     const replayUntilId = '00000000000000000000000009'
@@ -374,5 +398,55 @@ describe('durable broker activity owner', () => {
     nextReceipt = { ...nextReceipt, fillFeeComplete: true, activated: false }
     await h.heartbeat(h.context, impairedHb)
     expect(h.deliveries).toHaveLength(2)
+  })
+
+  test('uses canonical retained reconcileEventId on replay while returning the delivery eventId', async () => {
+    const originalEventId = '9'.repeat(64)
+    const replayedReceipt: BrokerActivityReceipt = {
+      accepted: true,
+      eventId: event.eventId,
+      cursor: event.sourceEventId,
+      caughtUp: true,
+      replayFromId: '00000000000000000000000000',
+      replayUntilId: event.sourceEventId,
+      completionHash: 'f'.repeat(64),
+      fillFeeComplete: true,
+      sourceRevision,
+      replayed: true,
+      projection: 'Fill',
+      projectionContract: brokerActivityProjectionContract,
+    }
+    const covered = harness(true, event, {
+      _tag: 'Accepted',
+      reconcileEventId: originalEventId,
+      receipt: replayedReceipt,
+    })
+    expect(await covered.ingest(covered.context, event)).toEqual(replayedReceipt)
+    expect(covered.deliveries).toEqual([
+      expect.objectContaining({
+        service: 'BaynBrokerObservations',
+        method: 'reconcile',
+        idempotencyKey: `broker-activity-reconcile:${originalEventId}`,
+        parameter: { eventId: originalEventId, activityEvent: true },
+      }),
+    ])
+
+    const canonicalOnly = harness(true, event, {
+      _tag: 'Accepted',
+      reconcileEventId: originalEventId,
+      receipt: { ...replayedReceipt, projection: 'CanonicalOnly' },
+    })
+    expect(await canonicalOnly.ingest(canonicalOnly.context, event)).toEqual({
+      ...replayedReceipt,
+      projection: 'CanonicalOnly',
+    })
+    expect(canonicalOnly.deliveries).toEqual([
+      expect.objectContaining({
+        service: 'BaynBrokerObservations',
+        method: 'reconcile',
+        idempotencyKey: `broker-activity-reconcile:${originalEventId}`,
+        parameter: { eventId: originalEventId },
+      }),
+    ])
   })
 })

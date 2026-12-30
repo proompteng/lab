@@ -606,4 +606,56 @@ describe('Jev inference transport', () => {
     expect(inferenceSpan?.attributes.get('jev.output_tokens')).toBe(0)
     expect(typeof inferenceSpan?.attributes.get('jev.latency_ms')).toBe('number')
   })
+
+  test('annotates bayn.jev.inference span with non-sensitive contract error and question on score contradiction', async () => {
+    const spans: Tracer.NativeSpan[] = []
+    const tracer = Tracer.make({
+      span: (options) => {
+        const span = new Tracer.NativeSpan(options)
+        spans.push(span)
+        return span
+      },
+    })
+    const scoreRequest = {
+      model: jevModel,
+      state: { symbol: 'NVDA' },
+      questions: {
+        directional_conviction: {
+          type: 'score' as const,
+          instructions: { question: 'How decisive?', inspect: 'symbol' },
+          criteria: ['weak', 'strong'],
+        },
+      },
+    }
+    const contradictingResponse = {
+      model: jevModel,
+      answers: {
+        directional_conviction: {
+          type: 'score',
+          score: 0.99,
+          confidence: 0.8,
+          probabilities: { '0': 0.9, '1': 0.1 },
+          legend: { '0': 'weak', '1': 'strong' },
+        },
+      },
+      usage: { input_tokens: 100, output_tokens: 0 },
+    }
+    const result = await Effect.runPromise(
+      run(
+        Effect.result(JevClient.pipe(Effect.flatMap((client) => client.evaluate(scoreRequest, 1000)))),
+        responseClient(contradictingResponse),
+      ).pipe(Effect.provideService(Tracer.Tracer, tracer)),
+    )
+    expect(Result.isFailure(result)).toBe(true)
+    if (Result.isFailure(result)) {
+      expect(result.failure.failure).toBe(JevFailure.Response)
+      expect(result.failure.message).toBe('Jev score contradicts its probability distribution')
+    }
+    const inferenceSpan = spans.find((span) => span.name === 'bayn.jev.inference')
+    expect(inferenceSpan).toBeDefined()
+    expect(inferenceSpan?.attributes.get('jev.contract_error')).toBe(
+      'Jev score contradicts its probability distribution',
+    )
+    expect(inferenceSpan?.attributes.get('jev.contract_error_question')).toBe('directional_conviction')
+  })
 })

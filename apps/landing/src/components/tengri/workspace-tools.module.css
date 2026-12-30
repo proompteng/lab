@@ -175,7 +175,7 @@
 }
 .cards {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 8px;
 }
 .cards button {
@@ -316,9 +316,10 @@
   overscroll-behavior: contain;
   overflow-wrap: anywhere;
 }
-.page textarea:focus-visible {
-  outline: 1px solid #56565a;
-  outline-offset: -1px;
+@media (forced-colors: none) {
+  .page textarea {
+    outline: none;
+  }
 }
 .reading :is(p, h1, h2, h3, ul, ol, pre, blockquote) {
   margin-bottom: 0.75em;
@@ -361,6 +362,14 @@
 @container preview (width < 490px) {
   .cards {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .cards button:last-child {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    justify-content: flex-start;
+    align-items: center;
+    min-height: 42px;
+    gap: 9px;
   }
   .cards button {
     min-height: 80px;

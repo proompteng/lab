@@ -134,15 +134,17 @@ impl WorkspaceAuthorization {
     pub(crate) fn agent_access(
         &self,
         principal: &Principal,
-        agent: &MicroVM,
+        metadata: &kube::api::ObjectMeta,
+        runtime_epoch: &str,
         target: &str,
     ) -> Result<WorkspaceAccess, Status> {
         self.access(
             principal,
-            &agent
-                .uid()
+            metadata
+                .uid
+                .as_deref()
                 .ok_or_else(|| Status::unavailable("workspace UID unavailable"))?,
-            &agent.spec.runtime_epoch,
+            runtime_epoch,
             target,
         )
     }
@@ -355,6 +357,7 @@ impl WorkspaceAuthorization {
                     .command(
                         &ofz::operation_id(&uid, &format!("stop/{}", agent.spec.runtime_epoch)),
                         Command::SetWorkspaceRuntime(SetWorkspaceRuntime {
+                            for_removal: false,
                             workspace_uid: uid,
                             running: false,
                             runtime_epoch: agent.spec.runtime_epoch.clone(),

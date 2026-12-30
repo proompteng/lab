@@ -14,33 +14,14 @@ import { InternalHttpOriginSchema } from '@/src/restate/restate-invocation-clien
 import { acquireRestateTelemetry, currentOpenTelemetryParentSpan } from '@/src/restate/restate-telemetry'
 import { GitSourceRevisionSchema, NonNegativeIntegerSchema, UtcSourceTimestampSchema } from '@/src/schemas'
 import { makeConfiguredTelemetryRuntimeLayer, telemetryRuntimeConfig } from '@/src/telemetry'
+
+import { dailyScorecard } from './paper-results'
 import {
   baynDailySleevesName,
   makeBaynDailySleeves,
   type DailySleevesRuntime,
   type ScorecardRecord,
-} from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves'
-import {
-  openingHistory,
-  shadowBars,
-  shadowCloses,
-  shadowCalendar,
-  v4ShadowDailyOhlc,
-  v4ShadowNoiseHistory,
-  v4ShadowOneMinBars,
-  v4ShadowShortableAssets,
-} from './intraday-shadow/market'
-import {
-  shadowAuditQuotes,
-  shadowIndications,
-  shadowQuotes,
-  v4ShadowAuditQuotes,
-  v4ShadowIndications,
-  v4ShadowQuotes,
-} from './intraday-shadow/quotes'
-import { makeIntradayShadow } from './intraday-shadow/runtime'
-import { makeV4Shadow } from './v4-shadow'
-import { dailyScorecard } from './paper-results'
+} from './restate-daily-sleeves'
 
 export class DailySleevesServerError extends Data.TaggedError('DailySleevesServerError')<{
   readonly message: string
@@ -87,8 +68,6 @@ const liveScorecardTimeoutMs = 180_000
 
 const makeLiveDailySleevesRuntime = (sourceRevision: string): DailySleevesRuntime => ({
   sourceRevision,
-  readOpeningHistory: (date, signal) =>
-    runWithLayer(openingHistory(date), AbortSignal.any([signal, AbortSignal.timeout(20_000)])),
   runScorecard: async (receipts, signal): Promise<ScorecardRecord> => {
     const ranAt = new Date().toISOString()
     try {
@@ -135,7 +114,7 @@ export const bootstrapSchedule = (
             method: 'POST',
             headers: {
               'content-type': 'application/json',
-              'idempotency-key': `bayn-intraday-shadow-${sourceRevision}-${generation}`,
+              'idempotency-key': `bayn-daily-scorecard-${sourceRevision}-${generation}`,
             },
             body: '{}',
             signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
@@ -185,54 +164,15 @@ export const dailySleevesServerProgram = Effect.gen(function* () {
     })
   }
   const identityKeys = yield* Effect.fromResult(decodeRestateRequestIdentityKeys(config.identityKeys))
-  const telemetryConfig = yield* telemetryRuntimeConfig('bayn-intraday-shadow')
+  const telemetryConfig = yield* telemetryRuntimeConfig('bayn-daily-scorecard')
   const telemetry = yield* acquireRestateTelemetry({
     ...telemetryConfig,
     serviceVersion: config.sourceRevision,
   })
   const runtime = makeLiveDailySleevesRuntime(config.sourceRevision)
   const dailySleeves = makeBaynDailySleeves(runtime, telemetry.hooks)
-  const readBudget = (signal: AbortSignal) => AbortSignal.any([signal, AbortSignal.timeout(12_000)])
-  const shadow = makeIntradayShadow(
-    {
-      revision: config.sourceRevision,
-      calendar: (start, end, signal) => runWithLayer(shadowCalendar(start, end), readBudget(signal)),
-      closes: (start, end, signal) => runWithLayer(shadowCloses(start, end), readBudget(signal)),
-      bars: (day, after, through, signal) => {
-        const read = shadowBars(day, after, through)
-        // Historical warmup can request two panels per day. Keep it below the shared read limit.
-        return runWithLayer(through === day.minutes - 1 ? read.pipe(Effect.delay(750)) : read, readBudget(signal))
-      },
-      audit: (symbols, after, through, signal) =>
-        runWithLayer(shadowAuditQuotes(symbols, after, through), readBudget(signal)),
-      indications: (names, signal) => runWithLayer(shadowIndications(names), readBudget(signal)),
-      quotes: (symbols, after, through, signal, use) =>
-        runWithLayer(shadowQuotes(symbols, after, through, use), readBudget(signal)),
-    },
-    telemetry.hooks,
-  )
-  const v4Shadow = makeV4Shadow(
-    {
-      revision: config.sourceRevision,
-      calendar: (start, end, signal) => runWithLayer(shadowCalendar(start, end), readBudget(signal)),
-      dailyOhlc: (symbols, start, end, signal) =>
-        runWithLayer(v4ShadowDailyOhlc(symbols, start, end), readBudget(signal)),
-      noiseHistory: (priorSessions, signal) => runWithLayer(v4ShadowNoiseHistory(priorSessions), readBudget(signal)),
-      bars: (day, symbols, after, through, signal) =>
-        runWithLayer(v4ShadowOneMinBars(day, symbols, after, through), readBudget(signal)),
-      shortableAssets: (symbols, signal) => runWithLayer(v4ShadowShortableAssets(symbols), readBudget(signal)),
-      indications: (names, signal) => runWithLayer(v4ShadowIndications(names), readBudget(signal)),
-      quotes: (symbols, after, through, signal, use) =>
-        runWithLayer(v4ShadowQuotes(symbols, after, through, use), readBudget(signal)),
-      audit: (symbols, after, through, signal) =>
-        runWithLayer(v4ShadowAuditQuotes(symbols, after, through), readBudget(signal)),
-    },
-    telemetry.hooks,
-  )
   yield* acquireRestateHttp2Server(
-    createServer(
-      restate.createEndpointHandler({ services: [dailySleeves, shadow, v4Shadow], identityKeys: [...identityKeys] }),
-    ),
+    createServer(restate.createEndpointHandler({ services: [dailySleeves], identityKeys: [...identityKeys] })),
     config.port,
   )
   yield* bootstrapSchedule(config.ingressOrigin, config.sourceRevision).pipe(Effect.forkScoped)
@@ -240,12 +180,12 @@ export const dailySleevesServerProgram = Effect.gen(function* () {
 }).pipe(Effect.scoped)
 
 if (import.meta.main) {
-  initializeErrorTracking('bayn-intraday-shadow')
+  initializeErrorTracking('bayn-daily-scorecard')
   NodeRuntime.runMain(
     Layer.effectDiscard(dailySleevesServerProgram).pipe(
-      Layer.provide(makeConfiguredTelemetryRuntimeLayer('bayn-intraday-shadow')),
+      Layer.provide(makeConfiguredTelemetryRuntimeLayer('bayn-daily-scorecard')),
       Layer.launch,
-      reportTerminalFailure('bayn-intraday-shadow'),
+      reportTerminalFailure('bayn-daily-scorecard'),
     ),
   )
 }

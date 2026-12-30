@@ -185,6 +185,7 @@ export interface CycleOperationsProjection {
   readonly last: CycleOperationsSnapshot | null
   readonly unfinishedCycleCount: number
   readonly concurrentCyclesVerified?: true
+  readonly releasedStopGap?: { readonly awaitingMs: number; readonly confirmedMs: number }
   readonly authority: DurableAuthorityObservation | null
   readonly reconciliation: ReconciliationObservation | null
   readonly mutations: MutationObservation

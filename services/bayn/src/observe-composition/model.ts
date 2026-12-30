@@ -4,6 +4,7 @@ import type { BrokerEnvironment } from '../broker/identity'
 import type { readCurrentProtectionClose } from '../db/protection-release'
 import type { ProtectionReleaseReference } from '../execution/events'
 import { BrokerRead } from '../broker/alpaca/model'
+import type { JevProtectionExitOrigin } from '../cycle/runner/pass-observation'
 import type { CycleExecutionPolicy } from '../cycle/model'
 import type { CycleRunnerError, CycleRunResult } from '../cycle/runner/model'
 import { CycleStore } from '../cycle/store/model'
@@ -139,6 +140,7 @@ export type PostMutationReconciliation = {
   /** Only ordinary durable cancel intents support lookup-only confirmation before reconciliation. */
   readonly cancellationConfirmationIntentId?: string | undefined
   readonly protectionReleaseCycleId?: string
+  readonly protectionExitOrigin?: JevProtectionExitOrigin
   readonly brokerRefreshRequired?: false
 }
 
@@ -149,9 +151,17 @@ export type RecoveryFirstWaitingCycleResult = Extract<
   { readonly outcome: 'RECOVERED'; readonly action: 'WAITING' }
 > & {
   readonly maximumHoldCycleId?: string
+  readonly concurrentAdmissionWakeAt?: string
+}
+
+export type RecoveryFirstActionableCycleResult = Exclude<
+  CycleRunResult,
+  { readonly outcome: 'RECOVERED'; readonly action: 'WAITING' }
+> & {
+  readonly hasRemainingActiveCycles?: true
 }
 
 export type RecoveryFirstCyclePassResult =
-  | Exclude<CycleRunResult, { readonly outcome: 'RECOVERED'; readonly action: 'WAITING' }>
+  | RecoveryFirstActionableCycleResult
   | RecoveryFirstWaitingCycleResult
   | PostMutationReconciliation

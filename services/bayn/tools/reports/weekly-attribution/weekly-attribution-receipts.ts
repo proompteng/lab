@@ -7,7 +7,6 @@ import {
   Sha256Schema,
   StrictNonEmptyStringSchema,
   SymbolSchema,
-  UnsignedMicrosSchema,
 } from '@/src/schemas'
 import { jevProgramForHash, jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import { Gate } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
@@ -15,6 +14,7 @@ import {
   AccountId,
   AuditReceipt,
   Micros,
+  SessionTrading,
   UnsignedMicros,
 } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
@@ -65,7 +65,17 @@ const ExecutionQualityScorecardSummary = Schema.Struct({
   observedSessions: Count,
   firstSession: Schema.NullOr(Date),
   lastSession: Schema.NullOr(Date),
-  summary: Schema.Struct(ExecutionQualityMetrics),
+  summary: Schema.Struct({
+    ...ExecutionQualityMetrics,
+    postedFeeDebitMicros: Schema.optionalKey(Money),
+    postedCoinCostMicros: Schema.optionalKey(Money),
+    pendingPostedFeeCount: Schema.optionalKey(Schema.NullOr(Count)),
+    unverifiedFeeDateCount: Schema.optionalKey(Schema.NullOr(Count)),
+    observedFeeMicros: Schema.optionalKey(Money),
+    cryptoCashAccrualsUnverified: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
+    totalFeeMicros: Schema.optionalKey(Money),
+    avgTotalFeeBps: Schema.optionalKey(FiniteOrNull),
+  }),
   byStrategySymbol: Schema.Array(
     Schema.Struct({
       strategyName: Schema.NullOr(Text),
@@ -81,20 +91,24 @@ const XenonDiagnosticsStageSummary = Schema.Struct({
   maxP95Ms: LatencyMs,
   meanP95Ms: LatencyMs,
 })
+const tagDiagnostics = {
+  tag: Text,
+  sessions: Count,
+  entries: Count,
+  fills: Count,
+  tradedNotionalMicros: UnsignedMicros,
+  directFeesMicros: UnsignedMicros,
+  collarMissRate: FiniteOrNull,
+  avgEntryVsSignalMedianBps: FiniteOrNull,
+  avgRoundTripMedianBps: FiniteOrNull,
+}
 const XenonDiagnosticsScorecardSummary = Schema.Struct({
   byTag: Schema.Array(
-    Schema.Struct({
-      tag: Text,
-      sessions: Count,
-      entries: Count,
-      fills: Count,
-      netRealizedMicros: Money,
-      tradedNotionalMicros: UnsignedMicros,
-      directFeesMicros: UnsignedMicros,
-      collarMissRate: FiniteOrNull,
-      avgEntryVsSignalMedianBps: FiniteOrNull,
-      avgRoundTripMedianBps: FiniteOrNull,
-    }),
+    Schema.Union([
+      Schema.Struct({ ...tagDiagnostics, afterDirectFeesMicros: Money }),
+      // Retained v1 scorecards named tag contributions "net". Weekly net comes only from the bound audit.
+      Schema.Struct({ ...tagDiagnostics, netRealizedMicros: Money }),
+    ]),
   ),
   skips: Schema.Struct({
     totalSkipped: Count,
@@ -141,6 +155,7 @@ const XenonDiagnosticsScorecardSummary = Schema.Struct({
       modeledResumedTaf2027FeesMicros: Money,
       jevFilter: Schema.NullOr(
         Schema.Struct({
+          activePolicy: Schema.optionalKey(Schema.Literals(['VETO_ONLY', 'CONVICTION', 'MIXED'])),
           rawEvaluations: Count,
           uniqueEvaluations: Count,
           usableAnswers: Count,
@@ -155,43 +170,29 @@ const XenonDiagnosticsScorecardSummary = Schema.Struct({
     }),
   ),
 })
-const ShadowChallengerComparisonRowSchema = Schema.Struct({
-  challengerId: Text,
-  strategyName: Text,
-  protocolSchemaVersion: Schema.NullOr(Text),
-  matchedSessions: Count,
-  incompleteSessions: Count,
-  cumulativeLiveNetMicros: Micros,
-  cumulativeChallengerNetMicros: Micros,
-  cumulativeExcessNetMicros: Micros,
-  netExcludingBestThreeMicros: Money,
-  excessExcludingBestThreeMicros: Money,
-  meanDailyExcessBps: FiniteOrNull,
-  entryFillRateDelta: FiniteOrNull,
-  entryVsSignalSlippageDeltaBps: FiniteOrNull,
-  roundTripSlippageDeltaBps: FiniteOrNull,
-  eProcessWealth: UnsignedMicrosSchema,
-  eProcessInitialWealth: UnsignedMicrosSchema,
-  qualified: Bool,
-  decayed: Bool,
-  firstSelectionStep: Schema.NullOr(Count),
-  status: Schema.Literals(['PROMOTED_SIGNAL', 'DECAYED', 'CONTINUE', 'INSUFFICIENT_DATA']),
-})
-const ShadowComparisonScorecardSummary = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.prospective-shadow-comparison.v2'),
-  mode: Schema.Literal('shadow'),
-  grantsLiveCapitalAuthority: Schema.Literal(false),
-  cohortId: Text,
-  totalLiveSessions: Count,
-  challengers: Schema.Array(ShadowChallengerComparisonRowSchema),
-  contentHash: Sha256Schema,
-})
 
 const KnownJevCohort = Schema.Literals(Object.keys(jevPrograms) as (keyof typeof jevPrograms)[])
 const FutureJevCohort = Schema.String.check(Schema.isPattern(/^JEV_V(?:6\d|[7-9]\d|\d{3,})$/))
+const JevCohortId = Schema.Union([KnownJevCohort, FutureJevCohort])
+const ProtocolCohortSummary = Schema.Struct({
+  cohort: JevCohortId,
+  strategyProtocol: Schema.NullOr(Sha256Schema),
+  strategyProtocolHashes: Schema.Array(Sha256Schema),
+  dates: Schema.Array(Date),
+  sessions: Count,
+  zeroFillSessions: Count,
+  settledSessions: Count,
+  settledNetMicros: Schema.optionalKey(Money),
+  fills: Count,
+  grossRealizedMicros: Money,
+  feesMicros: Money,
+  netRealizedMicros: Money,
+  tradedNotionalMicros: UnsignedMicros,
+  slippage: Distribution,
+})
 const JevCohortSlippage = Schema.Struct({
   ...Distribution.fields,
-  cohort: Schema.Union([KnownJevCohort, FutureJevCohort]),
+  cohort: JevCohortId,
   strategyProtocol: Schema.NullOr(Sha256Schema),
 }).check(
   Schema.makeFilter(
@@ -233,13 +234,15 @@ export const ScorecardReceipt = Schema.Struct({
   }),
   executionQuality: Schema.optionalKey(Schema.NullOr(ExecutionQualityScorecardSummary)),
   xenonDiagnostics: Schema.optionalKey(Schema.NullOr(XenonDiagnosticsScorecardSummary)),
-  shadowComparison: Schema.optionalKey(Schema.NullOr(ShadowComparisonScorecardSummary)),
+  protocolCohorts: Schema.optionalKey(Schema.Array(ProtocolCohortSummary)),
   sessions: Schema.Array(
     Schema.Struct({
       date: Date,
       registered: Bool,
       auditSessionSha256: Schema.NullOr(Sha256Schema),
       paperProofSha256: Schema.NullOr(Sha256Schema),
+      strategyProtocolHashes: Schema.optionalKey(Schema.Array(Sha256Schema)),
+      trading: Schema.optionalKey(SessionTrading),
       critical: Schema.Array(Text),
       missing: Schema.Array(Text),
       intradayPeakGrossMicros: Money,

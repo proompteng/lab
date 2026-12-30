@@ -13,11 +13,11 @@ import { nativeJevDecisionEvidence, nativeJevFixture } from '@/src/jev/native.te
 import {
   ChartRuntimeCompatibilityError,
   checkPinnedChartPngRuntime,
-  entryTimingExportUsage,
   pinnedChartPngGolden,
-  runEntryTimingExportCommand,
+  pinnedXenonPng,
   type ChartRuntimeProbe,
-} from '@/tools/research/execution/entry-timing-export'
+} from '@/src/jev/chart-runtime'
+import { entryTimingExportUsage, runEntryTimingExportCommand } from '@/tools/research/execution/entry-timing-export'
 
 const sourceRevision = 'a'.repeat(40)
 
@@ -36,6 +36,7 @@ const chromiumProbe = (): ChartRuntimeProbe => ({
     zlib: officialProvenance.build.versions.zlib,
     sharedZlib: officialProvenance.build.sharedZlib,
   },
+  xenon: { bytes: 1056, pngSha256: '7d2f0a0bd044701d16dafadf8389d59fe1b28046f31e141537d1ed674f2eb50f' },
   pngSha256: officialProvenance.png.pngHash,
   bytes: officialProvenance.png.pngBytes,
 })
@@ -50,6 +51,7 @@ const pinnedNixProbe = (): ChartRuntimeProbe => ({
     zlib: nixProvenance.build.versions.zlib,
     sharedZlib: nixProvenance.build.sharedZlib,
   },
+  xenon: pinnedXenonPng,
   pngSha256: nixProvenance.png.pngHash,
   bytes: nixProvenance.png.pngBytes,
 })
@@ -141,6 +143,7 @@ test('PNG runtime compatibility checks actual compressed output rather than a bl
   // Scoped isolated standard zlib reproduces pinned PNG bytes even when process metadata reports bundled zlib.
   const isolatedStandardZlib = checkPinnedChartPngRuntime(() => ({
     ...chromiumProbe(),
+    xenon: pinnedXenonPng,
     pngSha256: pinnedChartPngGolden.pngSha256,
     bytes: pinnedChartPngGolden.bytes,
   }))
@@ -152,6 +155,18 @@ test('PNG runtime compatibility checks actual compressed output rather than a bl
     pngSha256: '0'.repeat(64),
   }))
   expect(Result.isFailure(divergedSharedZlib)).toBe(true)
+
+  const wrongXenon = checkPinnedChartPngRuntime(() => ({ ...pinnedNixProbe(), xenon: chromiumProbe().xenon }))
+  expect(wrongXenon).toMatchObject({
+    _tag: 'Failure',
+    failure: {
+      message: expect.stringContaining('Xenon V59'),
+      actualBytes: 1056,
+      expectedBytes: 1050,
+      actualPngSha256: chromiumProbe().xenon.pngSha256,
+      expectedPngSha256: pinnedXenonPng.pngSha256,
+    },
+  })
 })
 
 test('entry-timing-export --help succeeds without requiring the pinned PNG runtime', async () => {

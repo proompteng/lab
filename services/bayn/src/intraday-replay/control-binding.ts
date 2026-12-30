@@ -5,7 +5,16 @@ import { AccountStatus, Authority, KillState } from '../execution/contracts'
 import { resolveExecutionRiskPolicy } from '../execution/risk-policy'
 import { canonicalHashV1Result, canonicalJsonEqualV1, sha256 } from '../hash'
 import { AccountProtectionInputsSchema } from '../jev/account-protection'
-import { defaultJevProtocolDocument } from '../jev/protocol'
+import {
+  defaultJevProtocolDocument,
+  jevBehaviorHash,
+  jevDocumentsByVersion,
+  candidateJevProtocolV60Document,
+  retainedMorningV59Document,
+  retainedRollingV59Document,
+  retainedVetoV59Document,
+} from '../jev/protocol'
+import { jevProtocolDescriptor, jevProtocolExecutionRiskEnvelope } from '../jev/protocol-registry'
 import { nativeArrivalCaptureId } from '../market-data/streaming/native-arrival'
 import { PolicySchema } from '../risk'
 import { Sha256Schema, PositiveMicrosSchema, UnsignedMicrosSchema, strictParseOptions } from '../schemas'
@@ -82,6 +91,21 @@ export type ControlStudyBinding = typeof ControlStudyBindingSchema.Type
 
 const fail = (message: string) => Result.fail(new ControlStudyFailure({ message }))
 
+const sourceJevProtocolsByParameterHash = new Map<
+  string,
+  { readonly schemaVersion: string; readonly universe: readonly string[] }
+>()
+for (const protocol of [
+  ...Object.values(jevDocumentsByVersion),
+  candidateJevProtocolV60Document,
+  retainedMorningV59Document,
+  retainedRollingV59Document,
+  retainedVetoV59Document,
+]) {
+  const hash = canonicalHashV1Result(protocol)
+  if (Result.isSuccess(hash)) sourceJevProtocolsByParameterHash.set(hash.success, protocol)
+}
+
 export const verifyControlStudyOpening = (
   opening: typeof ControlStudyOpeningSchema.Type,
   candidate: typeof ControlStudyPlanSchema.Type.candidate,
@@ -91,11 +115,23 @@ export const verifyControlStudyOpening = (
     const { inputs } = opening
     const { brokerState } = inputs.portfolio
     const policyHash = yield* canonicalHashV1Result(candidate.riskPolicy)
+    const matchedProtocol =
+      opening.build.strategyBehaviorHash === jevBehaviorHash
+        ? sourceJevProtocolsByParameterHash.get(opening.build.strategyParameterHash)
+        : undefined
+    const descriptor = matchedProtocol === undefined ? undefined : jevProtocolDescriptor(matchedProtocol)
+    const envelope = jevProtocolExecutionRiskEnvelope(matchedProtocol)
+    if (envelope === 'v8' && descriptor?.sandboxOnly !== true)
+      return yield* fail('V8 paper execution risk policy requires a sandbox-only protocol')
+    if (descriptor?.capabilities.xenon === true && candidate.broker.environment !== BrokerEnvironment.Sandbox)
+      return yield* fail('Xenon protocol requires the sandbox broker environment')
     const nativePolicy = yield* resolveExecutionRiskPolicy(
       candidate.broker.accountId,
-      defaultJevProtocolDocument.universe,
+      matchedProtocol?.universe ?? defaultJevProtocolDocument.universe,
       candidate.broker.environment,
       policyHash,
+      false,
+      envelope,
     )
     if (
       candidate.broker.identityHash !== opening.broker.identityHash ||

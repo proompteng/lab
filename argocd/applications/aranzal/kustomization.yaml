@@ -11,4 +11,4 @@ resources:
 images:
 - name: aranzal-main
   newName: registry.ide-newton.ts.net/lab/aranzal
-  digest: sha256:ca987d45022eb6005b1dcfd8228933826de5cb3ef62830f2704f2fb9ccf85135
+  digest: sha256:08a942f6b6e204fb9ae26c4a2b8f2602b145a35e7f8e209e23e31fa098d5d5fe

@@ -15,38 +15,17 @@ $eggUuid = '8f3c6a12-4b7e-4d9a-9c51-7e2a8b6f3401';
 $node = App\Models\Node::where('name', 'galactic-turin')->sole();
 $owner = App\Models\User::where('username', 'greg')->sole();
 
-$ensureUpdateSchedule = static function (App\Models\Server $server): array {
-    $schedule = App\Models\Schedule::firstOrNew([
-        'server_id' => $server->id,
-        'name' => 'Daily Factorio update check',
-    ]);
-    $createdSchedule = !$schedule->exists;
-    if ($createdSchedule) {
-        $schedule->fill([
-            'cron_minute' => '30',
-            'cron_hour' => '12',
-            'cron_day_of_month' => '*',
-            'cron_month' => '*',
-            'cron_day_of_week' => '*',
-            'timezone' => 'UTC',
-            'is_active' => true,
-            'is_processing' => false,
-            'only_when_online' => true,
-        ]);
-        $schedule->next_run_at = $schedule->getNextRunDate();
-        $schedule->save();
+$removeLegacyUpdateSchedule = static function (App\Models\Server $server): array {
+    $removed = 0;
+    $schedules = App\Models\Schedule::where('server_id', $server->id)
+        ->where('name', 'Daily Factorio update check')
+        ->get();
+    foreach ($schedules as $schedule) {
+        $schedule->tasks()->delete();
+        $schedule->delete();
+        $removed++;
     }
-    App\Models\Task::firstOrCreate(
-        ['schedule_id' => $schedule->id, 'sequence_id' => 1],
-        [
-            'action' => 'power',
-            'payload' => 'restart',
-            'time_offset' => 0,
-            'is_queued' => false,
-            'continue_on_failure' => false,
-        ],
-    );
-    return ['schedule_id' => $schedule->id, 'schedule_created' => $createdSchedule];
+    return ['legacy_schedules_removed' => $removed];
 };
 
 $existing = App\Models\Server::where('external_id', $externalId)->first();
@@ -54,7 +33,7 @@ if ($existing) {
     if ($existing->node_id !== $node->id || $existing->owner_id !== $owner->id || $existing->egg->uuid !== $eggUuid) {
         throw new RuntimeException('Existing Factorio ownership or template differs; inspect before changing it.');
     }
-    $scheduleInfo = $ensureUpdateSchedule($existing);
+    $scheduleInfo = $removeLegacyUpdateSchedule($existing);
     echo json_encode([
         'existing' => true, 'id' => $existing->id, 'uuid' => $existing->uuid,
         'status' => $existing->status, ...$scheduleInfo,
@@ -76,7 +55,7 @@ foreach (['memory' => 4096, 'disk' => 8192, 'cpu' => 400] as $field => $required
 }
 
 $runtimeImage = 'ghcr.io/pelican-eggs/yolks:debian@sha256:f3581b726059847d7b8f3f6b060e35c226aedd8d0b66970371b279f4777ce726';
-$installerImage = 'ghcr.io/pelican-eggs/installers:debian@sha256:9c394a48db589e66796d72b058def5e9caf0df8750dc45ef221e653b2a7c3e07';
+$installerImage = 'ghcr.io/pelican-eggs/yolks:debian@sha256:f3581b726059847d7b8f3f6b060e35c226aedd8d0b66970371b279f4777ce726';
 $launcher = file_get_contents(__DIR__ . '/start.sh');
 $install = file_get_contents(__DIR__ . '/install.sh');
 if ($launcher === false || $install === false || substr_count($install, '__FACTORIO_LAUNCHER__') !== 1) {
@@ -154,8 +133,7 @@ $server = app(App\Services\Servers\ServerCreationService::class)->handle([
     ],
     'start_on_completion' => false,
 ]);
-$scheduleInfo = $ensureUpdateSchedule($server);
 echo json_encode([
     'created' => true, 'id' => $server->id, 'uuid' => $server->uuid,
-    'status' => $server->status, ...$scheduleInfo,
+    'status' => $server->status,
 ]), PHP_EOL;

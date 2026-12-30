@@ -1,129 +1,28 @@
+import { v59XenonTradeAnchoredEntryPolicy, v60EntryDriftPolicy } from './v47-equity-policy'
 import { Result } from 'effect'
 
-import { canonicalHashV1Result } from '../hash'
 import { JevContractError } from './contract'
-import { jevProtectiveQuoteIsFresh, reproducePositionQuote } from './exit'
+import { jevEntryQuoteIsFresh, jevProtectiveQuoteIsFresh, reproducePositionQuote } from './exit'
+import { verifiedObservationSnapshot } from './observation'
+import { jevSignalWindowEndMs } from './observation-query'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import { JevEntryExclusion } from './batch'
 import { isJevProtocolV52OrNewer } from './protocol-features'
 import { jevEntryQuoteExclusion } from './trading-signals'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { originatingXenonDecisionMinute } from './xenon-signals'
+import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import type { IntradayQuote, IntradayTrade } from '../market-data/intraday/model'
+import { reproduceStrategySnapshot } from '../market-data/streaming/replay'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
 import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
-
-export const JEV_ENTRY_DRIFT_TIGHT_QUOTE_MAX_SPREAD_BPS = 15 as const
-export const JEV_ENTRY_EVIDENCE_SHADOW_CANDIDATE_SCHEMA_VERSION = 'bayn.jev-entry-evidence-shadow-candidate.v1' as const
-export const JEV_ENTRY_EVIDENCE_SHADOW_COMPARISON_SCHEMA_VERSION =
-  'bayn.jev-entry-evidence-shadow-comparison.v1' as const
-
-export type JevEntryEvidenceShadowCandidateId =
-  | 'jev-v59-evidence-drift-p2-reversal.v1'
-  | 'jev-composite-reversal-drift.v1'
-
-export type JevEntryEvidenceShadowTargetScope = 'v59_xenon' | 'composite_non_xenon'
-
-export type JevEntryEvidenceShadowReversalScope = 'xenon_p2_midday_only' | 'all_target_plans'
-
-export interface JevEntryEvidenceShadowCandidateSpec {
-  readonly schemaVersion: typeof JEV_ENTRY_EVIDENCE_SHADOW_CANDIDATE_SCHEMA_VERSION
-  readonly candidateId: JevEntryEvidenceShadowCandidateId
-  readonly mode: 'shadow'
-  readonly grantsLiveCapitalAuthority: false
-  readonly targetScope: JevEntryEvidenceShadowTargetScope
-  readonly maximumTightQuoteSpreadBps: number
-  readonly enforceSpreadImmuneChase: boolean
-  readonly maximumChaseDriftBps: number | null
-  readonly reversalScope: JevEntryEvidenceShadowReversalScope
-  readonly maximumReversalDriftBps: number | null
-  readonly enforceOriginatingSignalBarReversal: boolean
-}
-
-export interface JevEntryEvidenceShadowCandidate extends JevEntryEvidenceShadowCandidateSpec {
-  readonly policyHash: string
-}
-
-const makeShadowCandidate = (spec: JevEntryEvidenceShadowCandidateSpec): JevEntryEvidenceShadowCandidate =>
-  Object.freeze({
-    ...spec,
-    policyHash: Result.getOrThrow(canonicalHashV1Result(spec)),
-  })
-
-export const v59EvidenceDriftP2ReversalShadowCandidate = makeShadowCandidate({
-  schemaVersion: JEV_ENTRY_EVIDENCE_SHADOW_CANDIDATE_SCHEMA_VERSION,
-  candidateId: 'jev-v59-evidence-drift-p2-reversal.v1',
-  mode: 'shadow',
-  grantsLiveCapitalAuthority: false,
-  targetScope: 'v59_xenon',
-  maximumTightQuoteSpreadBps: JEV_ENTRY_DRIFT_TIGHT_QUOTE_MAX_SPREAD_BPS,
-  enforceSpreadImmuneChase: true,
-  maximumChaseDriftBps: 10,
-  reversalScope: 'xenon_p2_midday_only',
-  maximumReversalDriftBps: 10,
-  enforceOriginatingSignalBarReversal: true,
-})
-
-export const compositeReversalDriftShadowCandidate = makeShadowCandidate({
-  schemaVersion: JEV_ENTRY_EVIDENCE_SHADOW_CANDIDATE_SCHEMA_VERSION,
-  candidateId: 'jev-composite-reversal-drift.v1',
-  mode: 'shadow',
-  grantsLiveCapitalAuthority: false,
-  targetScope: 'composite_non_xenon',
-  maximumTightQuoteSpreadBps: JEV_ENTRY_DRIFT_TIGHT_QUOTE_MAX_SPREAD_BPS,
-  enforceSpreadImmuneChase: false,
-  maximumChaseDriftBps: null,
-  reversalScope: 'all_target_plans',
-  maximumReversalDriftBps: 10,
-  enforceOriginatingSignalBarReversal: false,
-})
-
-export const jevEntryEvidenceShadowCandidates = Object.freeze({
-  [v59EvidenceDriftP2ReversalShadowCandidate.candidateId]: v59EvidenceDriftP2ReversalShadowCandidate,
-  [compositeReversalDriftShadowCandidate.candidateId]: compositeReversalDriftShadowCandidate,
-})
-
-export const verifyJevEntryEvidenceShadowCandidate = (
-  candidate: JevEntryEvidenceShadowCandidate,
-): Result.Result<JevEntryEvidenceShadowCandidate, JevContractError> =>
-  Result.gen(function* () {
-    if (candidate.schemaVersion !== JEV_ENTRY_EVIDENCE_SHADOW_CANDIDATE_SCHEMA_VERSION) {
-      return yield* Result.fail(
-        new JevContractError({ message: 'Entry evidence shadow candidate schemaVersion is invalid' }),
-      )
-    }
-    if (candidate.mode !== 'shadow' || candidate.grantsLiveCapitalAuthority !== false) {
-      return yield* Result.fail(
-        new JevContractError({ message: 'Entry evidence shadow candidate must be shadow-only without live authority' }),
-      )
-    }
-    const registered = (
-      jevEntryEvidenceShadowCandidates as Readonly<Record<string, JevEntryEvidenceShadowCandidate | undefined>>
-    )[candidate.candidateId]
-    if (registered === undefined) {
-      return yield* Result.fail(
-        new JevContractError({ message: `Unknown entry evidence shadow candidate: ${candidate.candidateId}` }),
-      )
-    }
-    const { policyHash, ...spec } = candidate
-    const hashed = yield* canonicalHashV1Result(spec).pipe(
-      Result.mapError(
-        (cause) => new JevContractError({ message: 'Failed to hash entry evidence shadow candidate', cause }),
-      ),
-    )
-    if (hashed !== policyHash || hashed !== registered.policyHash) {
-      return yield* Result.fail(
-        new JevContractError({
-          message: `Entry evidence shadow candidate ${candidate.candidateId} failed policyHash verification`,
-        }),
-      )
-    }
-    return registered
-  })
 
 export type JevEntryEvidenceDriftFailureKind =
   | 'POST_OBSERVATION_CHASE'
   | 'POST_OBSERVATION_REVERSAL'
   | 'SIGNAL_BAR_REVERSAL'
+  | 'MISSING_DRIFT_ANCHOR'
 
 export type JevEntryEvidenceDriftAnchorKind = 'tight-quote-midpoint' | 'fresh-trade'
 
@@ -137,18 +36,25 @@ export interface JevEntryEvidenceDriftEvaluation {
 
 const isNonNegativeSafeInteger = (value: number): boolean => Number.isSafeInteger(value) && value >= 0
 
-const tightQuoteMidpointDoubleMicros = (
+const tightQuoteBounds = (
   quote: IntradayQuote,
   maximumSpreadBps: number,
-): Result.Result<bigint | null, JevContractError> =>
+  freshness?: { readonly observedAt: string; readonly maximumQuoteAgeMs: number },
+): Result.Result<
+  { readonly bid: bigint; readonly ask: bigint; readonly doubledMid: bigint } | null,
+  JevContractError
+> =>
   Result.gen(function* () {
     if (quote.bidSize <= 0 || quote.askSize <= 0) return null
+    if (freshness !== undefined && !jevEntryQuoteIsFresh(quote, freshness.observedAt, freshness.maximumQuoteAgeMs)) {
+      return null
+    }
     const bid = yield* priceNumberToMicros(quote.bidPrice, 'bid', 'DOWN')
     const ask = yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
     if (bid <= 0n || ask < bid) return null
     const doubledMid = bid + ask
     // Spread in bps is 2 * (ask - bid) * 10_000 / (bid + ask), so compare against 20_000n.
-    return (ask - bid) * 20_000n <= BigInt(maximumSpreadBps) * doubledMid ? doubledMid : null
+    return (ask - bid) * 20_000n <= BigInt(maximumSpreadBps) * doubledMid ? { bid, ask, doubledMid } : null
   }).pipe(Result.mapError((cause) => new JevContractError({ message: 'Entry drift quote price is invalid', cause })))
 
 export const isXenonMiddayContinuationPlan = (plan: { readonly levels: { readonly source: unknown } }): boolean => {
@@ -211,37 +117,65 @@ export const evaluateJevEntryEvidenceDrift = (input: {
   readonly pricingAnchorMicros?: bigint
   readonly signalBarCloseMicros?: bigint
   readonly maximumTightQuoteSpreadBps?: number
+  readonly observationObservedAt?: string
+  readonly observationMaximumQuoteAgeMs?: number
+  readonly pricingObservedAt?: string
+  readonly pricingMaximumQuoteAgeMs?: number
+  readonly requireAnchors?: boolean
+  readonly enforcePricingExecutableChase?: boolean
 }): Result.Result<JevEntryEvidenceDriftEvaluation, JevContractError> =>
   Result.gen(function* () {
-    const tightMaxSpreadBps = input.maximumTightQuoteSpreadBps ?? JEV_ENTRY_DRIFT_TIGHT_QUOTE_MAX_SPREAD_BPS
+    const tightMaxSpreadBps = input.maximumTightQuoteSpreadBps ?? v60EntryDriftPolicy.maximumTightQuoteSpreadBps
     if (
       (input.maximumChaseDriftBps !== null && !isNonNegativeSafeInteger(input.maximumChaseDriftBps)) ||
       (input.maximumReversalDriftBps !== null && !isNonNegativeSafeInteger(input.maximumReversalDriftBps)) ||
-      !isNonNegativeSafeInteger(tightMaxSpreadBps)
+      !isNonNegativeSafeInteger(tightMaxSpreadBps) ||
+      (input.observationMaximumQuoteAgeMs !== undefined &&
+        !isNonNegativeSafeInteger(input.observationMaximumQuoteAgeMs)) ||
+      (input.pricingMaximumQuoteAgeMs !== undefined && !isNonNegativeSafeInteger(input.pricingMaximumQuoteAgeMs))
     ) {
       return yield* Result.fail(
         new JevContractError({ message: 'Entry drift thresholds must be non-negative safe integers' }),
       )
     }
 
-    const obsTight = yield* tightQuoteMidpointDoubleMicros(input.observationQuote, tightMaxSpreadBps)
+    const obsFreshness =
+      input.observationObservedAt !== undefined && input.observationMaximumQuoteAgeMs !== undefined
+        ? { observedAt: input.observationObservedAt, maximumQuoteAgeMs: input.observationMaximumQuoteAgeMs }
+        : undefined
+    const curFreshness =
+      input.pricingObservedAt !== undefined && input.pricingMaximumQuoteAgeMs !== undefined
+        ? { observedAt: input.pricingObservedAt, maximumQuoteAgeMs: input.pricingMaximumQuoteAgeMs }
+        : undefined
+
+    const obsTight = yield* tightQuoteBounds(input.observationQuote, tightMaxSpreadBps, obsFreshness)
     const obsAnchor: { readonly kind: JevEntryEvidenceDriftAnchorKind; readonly doubledMicros: bigint } | null =
       obsTight !== null
-        ? { kind: 'tight-quote-midpoint', doubledMicros: obsTight }
+        ? { kind: 'tight-quote-midpoint', doubledMicros: obsTight.doubledMid }
         : input.observationTradeMicros !== undefined && input.observationTradeMicros > 0n
           ? { kind: 'fresh-trade', doubledMicros: input.observationTradeMicros * 2n }
           : null
 
-    const curTight = yield* tightQuoteMidpointDoubleMicros(input.pricingQuote, tightMaxSpreadBps)
+    const curTight = yield* tightQuoteBounds(input.pricingQuote, tightMaxSpreadBps, curFreshness)
     const curAnchor: { readonly kind: JevEntryEvidenceDriftAnchorKind; readonly doubledMicros: bigint } | null =
       curTight !== null
-        ? { kind: 'tight-quote-midpoint', doubledMicros: curTight }
+        ? { kind: 'tight-quote-midpoint', doubledMicros: curTight.doubledMid }
         : input.pricingAnchorMicros !== undefined && input.pricingAnchorMicros > 0n
           ? { kind: 'fresh-trade', doubledMicros: input.pricingAnchorMicros * 2n }
           : null
 
     const observationAnchorKind = obsAnchor?.kind ?? null
     const pricingAnchorKind = curAnchor?.kind ?? null
+
+    if (input.requireAnchors === true && (obsAnchor === null || curAnchor === null)) {
+      return {
+        valid: false,
+        kind: 'MISSING_DRIFT_ANCHOR',
+        reason: 'Jev entry drift anchor unavailable',
+        observationAnchorKind,
+        pricingAnchorKind,
+      }
+    }
 
     if (input.maximumChaseDriftBps !== null && obsAnchor !== null && curAnchor !== null) {
       const adverse = input.short
@@ -254,6 +188,24 @@ export const evaluateJevEntryEvidenceDrift = (input: {
           reason: 'Xenon entry quote drift',
           observationAnchorKind,
           pricingAnchorKind,
+        }
+      }
+      if (input.enforcePricingExecutableChase === true && obsAnchor.kind === 'fresh-trade' && curTight !== null) {
+        const executableDoubled = (input.short ? curTight.bid : curTight.ask) * 2n
+        const executableAdverse = input.short
+          ? obsAnchor.doubledMicros - executableDoubled
+          : executableDoubled - obsAnchor.doubledMicros
+        if (
+          executableAdverse > 0n &&
+          executableAdverse * 10_000n > obsAnchor.doubledMicros * BigInt(input.maximumChaseDriftBps)
+        ) {
+          return {
+            valid: false,
+            kind: 'POST_OBSERVATION_CHASE',
+            reason: 'Xenon entry quote drift',
+            observationAnchorKind,
+            pricingAnchorKind,
+          }
         }
       }
     }
@@ -351,7 +303,7 @@ export const jevPendingEntryBoundaryCrossed = (
       return yield* Result.fail(new JevContractError({ message: 'Pending entry requires its selected funded plan' }))
     const protocol = target.evidence.observation.protocol
     const short = isShortExitPlan(plan)
-    const { quote } = yield* reproducePositionQuote(
+    const { quote, snapshot } = yield* reproducePositionQuote(
       {
         protocol,
         sessionDate: target.sessionDate,
@@ -370,5 +322,96 @@ export const jevPendingEntryBoundaryCrossed = (
         new JevContractError({ message: 'Pending entry cancellation evidence cannot precede its decision or quote' }),
       )
     if (!jevProtectiveQuoteIsFresh(quote, evaluatedAt, protocol.maximumQuoteAgeMs)) return false
-    return yield* jevEligibleEntryBoundaryCrossed({ ...plan.levels, short }, quote, isJevProtocolV52OrNewer(protocol))
+    if (yield* jevEligibleEntryBoundaryCrossed({ ...plan.levels, short }, quote, isJevProtocolV52OrNewer(protocol))) {
+      return true
+    }
+    if (!isV60PaperXenonProtocol(protocol)) return false
+    const obsRangeEndMs = Date.parse(String(target.evidence.observation.manifest['rangeEndAt']))
+    const evaluatedAtMs = Date.parse(evaluatedAt)
+    if (!Number.isFinite(obsRangeEndMs) || !Number.isFinite(evaluatedAtMs)) {
+      return yield* Result.fail(new JevContractError({ message: 'Pending entry observation window is invalid' }))
+    }
+    if (jevSignalWindowEndMs(evaluatedAtMs, protocol) > obsRangeEndMs) return true
+    const observationSnapshot =
+      verifiedObservationSnapshot(target.evidence.observation) ??
+      (yield* reproduceStrategySnapshot(target.evidence.observation.manifest, target.evidence.observation.rows).pipe(
+        Result.mapError(
+          (cause) =>
+            new JevContractError({
+              message: 'Pending entry observation snapshot could not be reproduced',
+              cause,
+            }),
+        ),
+      ))
+    const originalQuote = observationSnapshot.latestQuotes[symbol]
+    if (originalQuote === undefined) {
+      return yield* Result.fail(
+        new JevContractError({ message: `Pending entry observation lacks quote for ${symbol}` }),
+      )
+    }
+    const maxTradeAgeMs = v59XenonTradeAnchoredEntryPolicy.maximumTradeAgeMs
+    const observationTradeMicros = yield* latestFreshTradeMicros(
+      observationSnapshot.trades,
+      symbol,
+      observationSnapshot.manifest.observedAt,
+      maxTradeAgeMs,
+    )
+    const pricingAnchorMicros = yield* latestFreshTradeMicros(
+      snapshot.trades,
+      symbol,
+      snapshot.manifest.observedAt,
+      maxTradeAgeMs,
+    )
+    const isP2Mid = isXenonMiddayContinuationPlan(plan)
+    const checkSignalBarReversal = isP2Mid && v60EntryDriftPolicy.enforceOriginatingSignalBarReversal
+    const startMs = Date.parse(observationSnapshot.manifest.rangeStartAt)
+    const endMs = Date.parse(observationSnapshot.manifest.rangeEndAt)
+    const session = isContinuousMarket(observationSnapshot.manifest.calendar)
+      ? undefined
+      : regularEquitySessions(observationSnapshot.manifest.calendar).find(
+          (day) => day.date === observationSnapshot.manifest.sessionDate,
+        )
+    const openMs = session === undefined ? startMs : Date.parse(session.openAt)
+    const totalMinutes = session === undefined ? undefined : (Date.parse(session.closeAt) - openMs) / 60_000
+    const minute = (endMs - openMs) / 60_000 - 1
+    const originatingMinute = Number.isInteger(minute)
+      ? originatingXenonDecisionMinute(minute, 2, protocol, totalMinutes)
+      : null
+    const expectedOriginatingBarMs = originatingMinute === null ? endMs - 60_000 : openMs + originatingMinute * 60_000
+    const originatingBar = checkSignalBarReversal
+      ? observationSnapshot.bars.findLast(
+          (entry) => entry.symbol === symbol && entry.final && Date.parse(entry.eventAt) === expectedOriginatingBarMs,
+        )
+      : undefined
+    const originatingBarCloseMicros =
+      originatingBar !== undefined && Number.isFinite(originatingBar.close) && originatingBar.close > 0
+        ? yield* priceNumberToMicros(originatingBar.close, `bar close for ${symbol}`, 'NEAREST').pipe(
+            Result.mapError(
+              (cause) =>
+                new JevContractError({
+                  message: `Entry drift signal bar close for ${symbol} is invalid`,
+                  cause,
+                }),
+            ),
+          )
+        : undefined
+    const evaluation = yield* evaluateJevEntryEvidenceDrift({
+      short,
+      maximumChaseDriftBps: v60EntryDriftPolicy.maximumChaseDriftBps,
+      maximumReversalDriftBps: isP2Mid ? v60EntryDriftPolicy.maximumReversalDriftBps : null,
+      observationQuote: originalQuote,
+      pricingQuote: quote,
+      maximumTightQuoteSpreadBps: v60EntryDriftPolicy.maximumTightQuoteSpreadBps,
+      observationObservedAt: observationSnapshot.manifest.observedAt,
+      observationMaximumQuoteAgeMs: observationSnapshot.manifest.maximumQuoteAgeMs,
+      pricingObservedAt: snapshot.manifest.observedAt,
+      pricingMaximumQuoteAgeMs: protocol.maximumQuoteAgeMs,
+      enforcePricingExecutableChase: true,
+      ...(observationTradeMicros === undefined ? {} : { observationTradeMicros }),
+      ...(pricingAnchorMicros === undefined ? {} : { pricingAnchorMicros }),
+      ...(checkSignalBarReversal && originatingBarCloseMicros !== undefined
+        ? { signalBarCloseMicros: originatingBarCloseMicros }
+        : {}),
+    })
+    return !evaluation.valid
   })

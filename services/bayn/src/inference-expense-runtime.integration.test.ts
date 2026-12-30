@@ -22,6 +22,11 @@ const makeRuntime = () =>
       Layer.provideMerge(NodeServices.layer),
     ),
   )
+const ownerConfig = (operationTimeoutMs: number, applicationName: string) =>
+  PgClient.PgClient.pipe(
+    Effect.map((sql) => sql.config),
+    Effect.provide(PostgresClientLive({ ...config, operationTimeoutMs }, { maxConnections: 1, applicationName })),
+  )
 const BackendRows = Schema.Tuple([Schema.Struct({ pid: Schema.Int })])
 const backendPid = (sql: PgClient.PgClient) =>
   sql`SELECT pg_backend_pid()::integer AS pid`.pipe(
@@ -88,7 +93,7 @@ describePostgres('inference expense projection session ownership', () => {
     expect(finalizations).toBe(1)
   })
 
-  test('commits ordinary statements before external work and permits bounded inner transactions', async () => {
+  test('commits before external work and retains ownership across a transaction and query cancellation', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const observer = yield* PgClient.PgClient
@@ -100,6 +105,13 @@ describePostgres('inference expense projection session ownership', () => {
             expect(
               yield* observer`SELECT state, xact_start IS NULL AS autocommit FROM pg_stat_activity WHERE pid=${pid}`,
             ).toEqual([{ state: 'idle', autocommit: true }])
+            // PostgreSQL closes a separate CancelRequest socket. The lock and owner PID must survive it.
+            const canceled = yield* sql`SELECT pg_sleep(5)`.pipe(Effect.timeoutOption('100 millis'))
+            expect(canceled._tag).toBe('None')
+            expect(yield* backendPid(sql)).toBe(pid)
+            expect(
+              yield* withInferenceExpenseOwner(observer.config, projection, () => Effect.succeed('duplicate')),
+            ).toBeUndefined()
             return pid
           }),
         )
@@ -114,15 +126,7 @@ describePostgres('inference expense projection session ownership', () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const observer = yield* PgClient.PgClient
-        const postgres = yield* PgClient.PgClient.pipe(
-          Effect.map((sql) => sql.config),
-          Effect.provide(
-            PostgresClientLive(
-              { ...config, operationTimeoutMs: 2_000 },
-              { maxConnections: 1, applicationName: 'bayn-expense-owner-long-ledger' },
-            ),
-          ),
-        )
+        const postgres = yield* ownerConfig(2_000, 'bayn-expense-owner-long-ledger')
         const projection = `account:${crypto.randomUUID()}`
         const pid = yield* withInferenceExpenseOwner(postgres, projection, (sql) =>
           Effect.gen(function* () {
@@ -143,23 +147,26 @@ describePostgres('inference expense projection session ownership', () => {
     )
   }, 10_000)
 
-  test('interrupts external work when the ownership session is lost and allows a replacement', async () => {
+  const interruptOnSessionLoss = async (operationTimeoutMs: number) => {
     let finalizations = 0
+    let completions = 0
     await runtime.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
           const observer = yield* PgClient.PgClient
+          const postgres = yield* ownerConfig(operationTimeoutMs, 'bayn-expense-owner-loss')
           const projection = `account:${crypto.randomUUID()}`
           const started = yield* Deferred.make<number>()
-          const owner = yield* withInferenceExpenseOwner(observer.config, projection, (sql) =>
+          const owner = yield* withInferenceExpenseOwner(postgres, projection, (sql) =>
             backendPid(sql).pipe(
               Effect.flatMap((pid) => Deferred.succeed(started, pid)),
-              Effect.andThen(Effect.never),
+              Effect.andThen(Effect.sleep('2 seconds')),
+              Effect.andThen(Effect.sync(() => completions++)),
               Effect.ensuring(Effect.sync(() => finalizations++)),
             ),
           ).pipe(Effect.forkScoped)
           const pid = yield* Deferred.await(started).pipe(Effect.raceFirst(Fiber.join(owner)))
-          yield* observer`SELECT pg_terminate_backend(${pid})`
+          expect(yield* observer`SELECT pg_terminate_backend(${pid}) AS terminated`).toEqual([{ terminated: true }])
           const exit = yield* Fiber.await(owner).pipe(Effect.timeout('3 seconds'))
           expect(Exit.isFailure(exit)).toBe(true)
           if (Exit.isFailure(exit)) {
@@ -172,12 +179,18 @@ describePostgres('inference expense projection session ownership', () => {
               })
           }
           expect(finalizations).toBe(1)
-          expect(yield* afterRelease(observer.config, projection)).toBe('replacement')
+          expect(completions).toBe(0)
+          expect(yield* afterRelease(postgres, projection)).toBe('replacement')
           expect(yield* observer`SELECT pid FROM pg_stat_activity WHERE pid=${pid}`).toEqual([])
         }),
       ),
     )
-  })
+  }
+  // At the deployed 30s budget the next heartbeat is 12.5s away. Socket loss must still interrupt immediately.
+  test.each([5_000, 30_000])(
+    'interrupts external work when the ownership session is lost and allows a replacement (%d ms budget)',
+    interruptOnSessionLoss,
+  )
 
   for (const failure of ['typed', 'defect', 'timeout'] as const)
     test(`closes the physical session and retains a ${failure} failure`, async () => {

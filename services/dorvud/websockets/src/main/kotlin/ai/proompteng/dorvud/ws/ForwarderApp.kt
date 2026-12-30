@@ -100,6 +100,7 @@ private class SipAdmissionRejected(
 internal data class KafkaDeliveryObservation(
   val channel: String?,
   val symbol: String,
+  val eventAt: Instant,
 )
 
 internal fun kafkaDeliveryObservation(
@@ -109,6 +110,7 @@ internal fun kafkaDeliveryObservation(
   KafkaDeliveryObservation(
     channel = marketDataFreshnessChannelFor(env, marketDataChannel),
     symbol = env.symbol,
+    eventAt = env.eventTs,
   )
 
 internal fun alpacaMarketDataStreamUrl(config: ForwarderConfig): String =
@@ -264,6 +266,13 @@ internal fun barDedupKey(
     is AlpacaUpdatedBar -> listOfNotNull(feed, "updatedBars", "${message.timestamp}-${message.symbol}").joinToString(":")
     else -> null
   }
+
+internal fun quoteDedupKey(
+  message: AlpacaQuote,
+  feed: String,
+): String =
+  "$feed:quotes:${message.symbol}:${message.timestamp}:${message.bidPrice}:${message.bidSize}:" +
+    "${message.askPrice}:${message.askSize}"
 
 @Serializable
 internal data class AlpacaBarsResponse(
@@ -1345,7 +1354,7 @@ class ForwarderApp(
   }
 
   internal suspend fun pollLatestMarketData(producer: KafkaProducer<String, String>) {
-    latestMarketData?.pollBatch(coreMarketDataFeed.sequence::next) { envelopes, onAcknowledged ->
+    latestMarketData?.pollBatch(coreMarketDataFeed.sequence::next, coreMarketDataFeed.channelFreshness) { envelopes, onAcknowledged ->
       // Enqueue all envelopes for the channel before awaiting broker acks so Kafka batches across partitions
       // in a single linger window instead of paying KAFKA_LINGER_MS serially per symbol.
       val deliveries = ArrayList<Pair<Envelope<JsonElement>, CompletableDeferred<Unit>>>(envelopes.size)
@@ -1710,13 +1719,7 @@ class ForwarderApp(
         }
       }
       is AlpacaQuote -> {
-        val dedupKey =
-          if (feed.config.marketType == AlpacaMarketType.OPTIONS) {
-            "${feed.config.feed}:quotes:${msg.symbol}:${msg.timestamp}:${msg.bidPrice}:${msg.bidSize}:" +
-              "${msg.askPrice}:${msg.askSize}"
-          } else {
-            "${feed.config.feed}:quotes:${msg.timestamp}-${msg.symbol}"
-          }
+        val dedupKey = quoteDedupKey(msg, feed.config.feed)
         if (feed.quotesDedup.isDuplicate(dedupKey)) {
           metrics.recordMarketDataDedup(feed.config.feed, "quotes")
           return null
@@ -1788,6 +1791,7 @@ class ForwarderApp(
             delivery.channel,
             delivery.symbol,
             serializedSequence,
+            delivery.eventAt,
           )
           recordKafkaSuccess(feed)
         }

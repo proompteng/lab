@@ -19,11 +19,21 @@ Input image verification stays enabled. The factory accepts only:
 
 The generated ECDSA key signs cached assets and custom installers. It lives at
 `/var/lib/image-factory/secrets/cache-signing-key.key`, mode `0600`, and must be included in encrypted NUC backups.
-The local registry and Image Factory temporary build storage also live below `/var/lib/image-factory`.
+The [Galactic worker](../../../argocd/applications/talos-image-factory/README.md) mounts the same
+key from its dedicated, namespace-bound SealedSecret. Restore this key and the persistent registry
+from backup together. Regenerating the key invalidates the existing installer signatures.
+The local registry and temporary storage live under `/var/lib/image-factory`.
+
+During [publication](../../galactic/releases/README.md#building-and-publishing-an-installer), the NUC uses
+its existing `galactic` kubectl identity to pull installers over `eno1` from the worker's API on TCP 6443.
+Install the [provider firewall rules](../pihole/README.md) before publishing. The copy helper runs on
+demand over SSH. Keep the registry port private and the worker port forward bound to loopback.
+Serving and verifying a cached installer work independently of the cluster.
 
 ## Bootstrap and deploy
 
-Run from the NUC checkout/copy of this directory:
+The operator command expects the NUC's Compose project in `~/image-factory`. For recovery, restore
+the existing key and registry before starting the factory. Run from that directory on the NUC.
 
 ```bash
 cp .env.example .env
@@ -32,7 +42,13 @@ cp .env.example .env
 
 `bootstrap.sh` is idempotent: it creates the persistent directories and signing key once, validates that the NUC owns
 `100.100.244.148/25`, pulls the digest-pinned images, starts both services, and verifies the Talos 1.14 catalog and
-installer. Include `release.json` when syncing this directory. Docker Buildx is required for the catalog digest check.
+smoke installer. Include `release.json` when syncing this directory. Docker Buildx is required for the catalog digest check.
+
+On an empty registry, verification stops with a smoke schematic ID. Run the
+[builder and publisher](../../galactic/releases/README.md#building-and-publishing-an-installer)
+with that ID on the operator workstation, then rerun `./verify.sh`. A new factory key requires a
+reviewed public-key pin and an updated SealedSecret before the worker can publish. During a cluster outage
+recover the NUC registry from backup so prebuilt images remain available.
 
 Only after `verify.sh` passes, deploy the updated `devices/nuc/omni/omni.yaml` and restart the Omni container. Confirm
 that Omni reports `http://100.100.244.148:8081/` as its primary Image Factory before changing any machine extensions.
@@ -63,7 +79,9 @@ curl -fsS "$FACTORY/version/$TALOS_VERSION/extensions/official" \
 ```
 
 `verify.sh` requires the published Talos 1.14 catalog digest and the factory's resolved Kata digest to match
-`release.json`, then builds a Talos 1.14 smoke installer for both amd64 and arm64. It also requires the retained
+`release.json`. It registers the Kata and Tailscale smoke schematic, checks the private registry tag,
+verifies its local signature and reads the two-platform index by digest. It never requests a version build.
+The NUC check also requires the retained
 Talos 1.13.9 version to remain discoverable. It does not prove that every existing per-machine
 installer cache entry was rebuilt. A schematic ID hashes the ordered customization request, not the resolved extension
 image contents. Publishing a new digest under the catalog tag, restarting Image Factory, and receiving the same
@@ -78,61 +96,16 @@ the current [artifact identity gate](../../galactic/releases/README.md#artifact-
 
 ### Rebuild exactly one cached installer
 
-Run this only on the NUC, only for the reviewed target schematic, and only after recording the current manifest digest.
-The expected-digest comparison prevents deleting a different or newly rebuilt manifest. The registry deletion removes
-one top-level installer index; its shared blobs and every other schematic remain intact.
+Build on the [cluster worker](../../galactic/releases/README.md#building-and-publishing-an-installer)
+with the reviewed schematic. Keep the old version tag while staging. Compare both extension lists,
+the completion proofs and both indexes. If the digest already matches, publication only verifies
+the existing image.
 
-```bash
-export SCHEMATIC_ID='<64-character target schematic ID>'
-export TALOS_VERSION="$(jq -er .talos release.json)"
-export EXPECTED_OLD_INSTALLER_DIGEST='sha256:<64-character current index digest>'
-export EXPECTED_KATA_DIGEST="$(jq -er '.kataCatalogEntry | split("@") | .[1]' release.json)"
-export FACTORY='http://100.100.244.148:8081'
-
-[[ "$SCHEMATIC_ID" =~ ^[0-9a-f]{64}$ ]]
-[[ "$TALOS_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-[[ "$EXPECTED_OLD_INSTALLER_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
-
-registry_container="$(docker compose --env-file .env ps -q registry)"
-test -n "$registry_container"
-registry_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
-  "$registry_container")"
-test -n "$registry_ip"
-repository="image-factory/installers/metal-installer/$SCHEMATIC_ID"
-manifest_url="http://${registry_ip}:5000/v2/${repository}/manifests/${TALOS_VERSION}"
-
-current_digest="$(
-  curl -fsSI \
-    -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
-    "$manifest_url" \
-    | tr -d '\r' \
-    | awk -F': ' 'tolower($1) == "docker-content-digest" { print $2 }'
-)"
-test "$current_digest" = "$EXPECTED_OLD_INSTALLER_DIGEST"
-
-curl -fsS -X DELETE \
-  "http://${registry_ip}:5000/v2/${repository}/manifests/${current_digest}"
-curl -fsS -o /dev/null \
-  "$FACTORY/v2/metal-installer/$SCHEMATIC_ID/manifests/$TALOS_VERSION"
-
-rebuilt_digest="$(
-  curl -fsSI \
-    -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
-    "$manifest_url" \
-    | tr -d '\r' \
-    | awk -F': ' 'tolower($1) == "docker-content-digest" { print $2 }'
-)"
-test -n "$rebuilt_digest"
-test "$rebuilt_digest" != "$EXPECTED_OLD_INSTALLER_DIGEST"
-docker compose --env-file .env logs image-factory \
-  | rg -F -e "amd64-$EXPECTED_KATA_DIGEST" -e "arm64-$EXPECTED_KATA_DIGEST"
-printf 'rebuilt installer: %s\n' "$rebuilt_digest"
-```
-
-Retain the old and new index digests, the selected architecture child digest and config creation time, and the matching
-factory log line. If the schematic and Talos version did not change, continue with the same-schematic replacement
-[procedure for the current release](../../galactic/releases/README.md#same-schematic-artifact-replacement);
-Omni will correctly report the machine as up to date and will not reinstall it.
+A conflicting version is a separate replacement requiring approval. Preserve a verified recovery copy
+by immutable digest, including the completion signature, before any tag change. Never delete the old
+index to force a factory build. The normal publisher refuses to overwrite a different version tag.
+After a reviewed replacement, follow the [same-schematic procedure](../../galactic/releases/README.md#same-schematic-artifact-replacement).
+Omni cannot detect a digest change alone.
 
 ## Omni handoff
 

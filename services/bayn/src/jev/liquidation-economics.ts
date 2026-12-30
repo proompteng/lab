@@ -6,7 +6,7 @@ import { deriveExecutionIntentPricing } from '../execution/intent-pricing'
 import { cashSpotLimitTimeInForce } from '../execution/order-terms'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { quantityScale } from '../quantity'
-import { calculateSessionFees, cryptoTakerFeeSchedule } from '../strategy/execution-model/fees'
+import { calculateSessionFees, cryptoTakerFeeSchedule, equityFeeScheduleAt } from '../strategy/execution-model/fees'
 import { scaledNumber } from '../strategy/execution-model/fixed-point'
 import { JevContractError } from './contract'
 import type { JevProtocolMaterial } from './protocol'
@@ -31,8 +31,10 @@ export const jevExitLimitValue = (input: LiquidationInput & { readonly limitPric
       cryptoMaximumTakerFeeBps,
       input.feeAt,
     )
-    const schedule = input.protocol.executionModel.fees
     const crypto = instrumentMarket(input.symbol) === MarketKind.Crypto
+    const schedule = crypto
+      ? input.protocol.executionModel.fees
+      : yield* equityFeeScheduleAt(input.protocol.executionModel, input.feeAt)
     const variableRate = crypto
       ? BigInt(cryptoTakerFeeSchedule.takerBps) * 1_000_000n
       : (yield* scaledNumber(schedule.commissionBps, 'commission bps')) +

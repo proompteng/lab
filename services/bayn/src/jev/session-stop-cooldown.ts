@@ -1,18 +1,24 @@
 import { Schema } from 'effect'
 
-import { usesTimedAlphaFilter } from './protocol-features'
+import { compareCodePoint } from '../compare'
 import { type Fill, type Order, OrderSide, OrderType } from '../execution/contracts'
 import { compareIntradayInstants } from '../market-data/intraday/time'
 import { SymbolSchema, UtcSourceTimestampSchema } from '../schemas'
-import { accountTradingDate } from '../time'
+import { newYorkDateFromEpochMillis, parseUtcMillis } from '../time'
 import { evaluateTimedPostStopCooldownGate, timedCooldownIntradayAlphaFilterPolicy } from './intraday-alpha-filter'
-import { compareCodePoint } from '../compare'
+import { usesTimedAlphaFilter } from './protocol-features'
 
 export type CooldownPositionSide = 'LONG' | 'SHORT'
 
 export interface PostStopCooldownWindow {
   readonly evaluatedAt: string
-  readonly cooldownMs: number
+  readonly cooldownMs?: number
+  readonly sessionDate?: string
+}
+
+const tradingDateForTimestamp = (timestamp: string): string | undefined => {
+  const millis = parseUtcMillis(timestamp)
+  return millis === undefined ? undefined : newYorkDateFromEpochMillis(millis)
 }
 
 export const SessionStoppedSideSchema = Schema.Struct({
@@ -40,22 +46,28 @@ export const SessionStoppedSidesSchema = Schema.Array(SessionStoppedSideSchema).
 )
 
 /**
- * Derive `(symbol, side)` pairs that already experienced a protective `STOP_LIMIT` fill
+ * Derive `(symbol, side)` pairs that already experienced a protective stop fill
+ * (native `STOP_LIMIT` or a Bayn-initiated `PROTECTIVE_STOP` / stop-release `LIMIT` intent)
  * during the current Eastern Time trading session (`sessionDate`), recording the latest
  * same-session stop fill timestamp (`stoppedAt`) per `(symbol, side)`.
  *
- * A `SELL STOP_LIMIT` fill closes a `LONG` position and places `(symbol, 'LONG')` in cooldown;
- * a `BUY STOP_LIMIT` fill closes a `SHORT` position and places `(symbol, 'SHORT')` in cooldown.
- * Profit-target (`LIMIT`) and time-stop (`LIMIT`) exits never trigger post-stop cooldown.
+ * A `SELL` stop fill closes a `LONG` position and places `(symbol, 'LONG')` in cooldown;
+ * a `BUY` stop fill closes a `SHORT` position and places `(symbol, 'SHORT')` in cooldown.
+ * Non-stop profit-target, time-stop, and phase-close `LIMIT` exits never trigger cooldown.
  */
 export const deriveSessionStoppedSides = (input: {
   readonly orders: readonly Order[]
   readonly fills: readonly Fill[]
   readonly sessionDate: string
+  readonly protectiveStopIntentIds?: Iterable<string>
 }): readonly SessionStoppedSide[] => {
+  const stopIntentIds = input.protectiveStopIntentIds === undefined ? undefined : new Set(input.protectiveStopIntentIds)
   const stopOrdersById = new Map<string, Order>()
   for (const order of input.orders) {
-    if (order.orderType === OrderType.StopLimit) {
+    if (
+      order.orderType === OrderType.StopLimit ||
+      (stopIntentIds !== undefined && order.intentId !== undefined && stopIntentIds.has(order.intentId))
+    ) {
       stopOrdersById.set(order.brokerOrderId, order)
     }
   }
@@ -66,7 +78,9 @@ export const deriveSessionStoppedSides = (input: {
     if (BigInt(fill.quantityAtoms) <= 0n) continue
     const stopOrder = stopOrdersById.get(fill.brokerOrderId)
     if (stopOrder === undefined) continue
-    if (accountTradingDate(fill.occurredAt) !== input.sessionDate) continue
+    if (fill.accountId !== stopOrder.accountId || fill.symbol !== stopOrder.symbol || fill.side !== stopOrder.side)
+      continue
+    if (tradingDateForTimestamp(fill.occurredAt) !== input.sessionDate) continue
     const side: CooldownPositionSide = stopOrder.side === OrderSide.Sell ? 'LONG' : 'SHORT'
     const key = `${stopOrder.symbol}|${side}`
     const existing = latestByKey.get(key)
@@ -86,13 +100,36 @@ export const deriveSessionStoppedSides = (input: {
   return stopped
 }
 
+/**
+ * Retain only post-stop cooldown entries that belong to `sessionDate` (or legacy entries
+ * without `stoppedAt`, or unparseable timestamps which fail closed). Stale entries from
+ * prior trading sessions are dropped so eligible opportunities are not blocked across rollover.
+ */
+export const filterSessionStoppedSidesForSession = (
+  stoppedSides: readonly SessionStoppedSide[] | undefined,
+  sessionDate: string,
+): readonly SessionStoppedSide[] => {
+  if (stoppedSides === undefined || stoppedSides.length === 0) return []
+  return stoppedSides.filter((entry) => {
+    if (entry.stoppedAt === undefined) return true
+    const stoppedDate = tradingDateForTimestamp(entry.stoppedAt)
+    return stoppedDate === undefined || stoppedDate === sessionDate
+  })
+}
+
 export const postStopCooldownWindowForProtocol = (
   protocol: { readonly schemaVersion: string },
   evaluatedAt: string,
-): PostStopCooldownWindow | undefined =>
-  usesTimedAlphaFilter(protocol)
-    ? { evaluatedAt, cooldownMs: timedCooldownIntradayAlphaFilterPolicy.postStopCooldownMs }
-    : undefined
+): PostStopCooldownWindow => {
+  const sessionDate = tradingDateForTimestamp(evaluatedAt)
+  return {
+    evaluatedAt,
+    ...(sessionDate === undefined ? {} : { sessionDate }),
+    ...(usesTimedAlphaFilter(protocol)
+      ? { cooldownMs: timedCooldownIntradayAlphaFilterPolicy.postStopCooldownMs }
+      : {}),
+  }
+}
 
 export const isSideInPostStopCooldown = (
   stoppedSides: readonly SessionStoppedSide[] | undefined,
@@ -104,6 +141,13 @@ export const isSideInPostStopCooldown = (
   const entry = stoppedSides.find((candidate) => candidate.symbol === symbol && candidate.side === side)
   if (entry === undefined) return false
   if (window === undefined) return true
+  const effectiveSessionDate = window.sessionDate ?? tradingDateForTimestamp(window.evaluatedAt)
+  if (entry.stoppedAt !== undefined && effectiveSessionDate !== undefined) {
+    const stoppedDate = tradingDateForTimestamp(entry.stoppedAt)
+    if (stoppedDate === undefined) return true
+    if (stoppedDate !== effectiveSessionDate) return false
+  }
+  if (window.cooldownMs === undefined) return true
   if (entry.stoppedAt === undefined) return true
   return !evaluateTimedPostStopCooldownGate({
     evaluatedAt: window.evaluatedAt,

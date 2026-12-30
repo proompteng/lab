@@ -6,6 +6,7 @@ import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { Data, Effect, FileSystem, Layer, Logger, Result, Schedule, Schema, Stdio, Stream } from 'effect'
 import { SnapshotManifestFields } from './market-data/streaming/manifest-schema'
 import { diagnoseStreamingInputs } from './market-data/streaming/inputs'
+import { readStreamingHftOfiBuckets } from './market-data/streaming/snapshot'
 import { SymbolSchema, strictParseOptions } from './schemas'
 import { verifyIntradaySnapshotQuery } from './market-data/intraday/verification'
 import type { IntradaySnapshotQuery } from './market-data/intraday/model'
@@ -15,8 +16,9 @@ import { canonicalJsonV1Result } from './hash'
 import { technicalFeatureMatchesBars } from './market-data/features/technical-contract'
 import { technicalReceiptAvailableAt } from './market-data/streaming/technical-projection'
 import { selectWebullBars } from './market-data/streaming/webull-projection'
-import { makeKafkaMarketProjection } from './market-data/streaming/kafka'
+import { makeKafkaMarketProjection, type KafkaMarketConfig } from './market-data/streaming/kafka'
 import { kafkaBootstrapDeadlineMs } from './market-data/streaming/bootstrap'
+import type { MarketSource } from './market-data/streaming/raw-events'
 
 class StreamingDiagnosticsFailure extends Data.TaggedError('StreamingDiagnosticsFailure')<{
   readonly message: string
@@ -24,6 +26,10 @@ class StreamingDiagnosticsFailure extends Data.TaggedError('StreamingDiagnostics
 }> {}
 
 export const summarizeStreamingSymbol = (projection: StreamingProjection, symbol: string, observedAtMs: number) => {
+  const flow = readStreamingHftOfiBuckets(projection, symbol, new Date(observedAtMs).toISOString(), {
+    observedAtMs,
+    bucketDurationMs: 5_000,
+  })
   const allBars = (projection.bars.get(symbol) ?? []).filter((entry) => entry.availableAtMs <= observedAtMs)
   const features = (projection.features.get(symbol) ?? []).filter((entry) => entry.availableAtMs <= observedAtMs)
   const technicalFeatures = (projection.technicalFeatures.get(symbol) ?? []).filter(
@@ -51,7 +57,11 @@ export const summarizeStreamingSymbol = (projection: StreamingProjection, symbol
       observedAtMs,
     ).map((entry) => entry.value)
     if (bars.length !== 30) return false
-    const match = technicalFeatureMatchesBars(value, bars)
+    const match = technicalFeatureMatchesBars(
+      value,
+      bars,
+      Math.max(value.material.windowStartMs, value.material.windowEndMs - 30 * 60_000),
+    )
     return Result.isSuccess(match) && match.success
   })
   return {
@@ -96,6 +106,19 @@ export const summarizeStreamingSymbol = (projection: StreamingProjection, symbol
             })),
           },
         }),
+    ...(projection.taSignals.topic === undefined
+      ? {}
+      : {
+          taSignals: {
+            topic: projection.taSignals.topic,
+            retainedPt1s: (projection.taSignals.symbols.get(symbol)?.pt1s ?? []).filter(
+              (entry) => entry.availableAtMs <= observedAtMs,
+            ).length,
+            retainedPt1m: (projection.taSignals.symbols.get(symbol)?.pt1m ?? []).filter(
+              (entry) => entry.availableAtMs <= observedAtMs,
+            ).length,
+          },
+        }),
     retainedBars: allBars.length,
     retainedFeatures: features.length,
     latestQuoteAt:
@@ -104,6 +127,10 @@ export const summarizeStreamingSymbol = (projection: StreamingProjection, symbol
     latestTradeAt:
       projection.tradeHistory.get(symbol)?.findLast((entry) => entry.availableAtMs <= observedAtMs)?.value.eventAt ??
       null,
+    completed5sOrderFlow: {
+      quoteBucketStarts: flow.quoteBuckets.map((bucket) => bucket.bucketStartAt),
+      tradeBucketStarts: flow.tradeBuckets.map((bucket) => bucket.bucketStartAt),
+    },
     matchedFeatures: matches.map(({ value, availableAtMs }) => ({
       featureId: value.featureId,
       windowEndMs: value.material.windowEndMs,
@@ -178,6 +205,24 @@ const print = (value: string) =>
     const stdio = yield* Stdio.Stdio
     yield* Stream.run(Stream.make(`${value}\n`), stdio.stdout())
   })
+export const streamingDiagnosticMarketSource = (
+  query: IntradaySnapshotQuery,
+  config: Pick<KafkaMarketConfig, 'technicalFeaturesTopic' | 'webullBarsTopic' | 'taSignalsTopic'>,
+): MarketSource => ({
+  universeId: query.universeId,
+  universeSymbolHash: query.universeSymbolHash,
+  symbols: query.universe,
+  topics: {
+    ...query.sourceTopics,
+    features: jevMarketForFeed(query.feed).streamingInput.featureTopic,
+    ...(query.feed === 'us' || config.technicalFeaturesTopic === undefined
+      ? {}
+      : { technicalFeatures: config.technicalFeaturesTopic }),
+    ...(query.feed === 'us' || config.webullBarsTopic === undefined ? {} : { webullBars: config.webullBarsTopic }),
+    ...(query.feed === 'us' || config.taSignalsTopic === undefined ? {} : { taSignals: config.taSignalsTopic }),
+  },
+})
+
 const main = (args: ReturnType<typeof parseStreamingDiagnosticsArgs>) =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -211,23 +256,7 @@ const main = (args: ReturnType<typeof parseStreamingDiagnosticsArgs>) =>
         })
       const market = yield* makeKafkaMarketProjection(
         { ...config, bootstrapTimeoutMs: args.bootstrapTimeoutMs },
-        [
-          {
-            universeId: query.universeId,
-            universeSymbolHash: query.universeSymbolHash,
-            symbols: query.universe,
-            topics: {
-              ...query.sourceTopics,
-              features: jevMarketForFeed(query.feed).streamingInput.featureTopic,
-              ...(query.feed === 'us' || config.technicalFeaturesTopic === undefined
-                ? {}
-                : { technicalFeatures: config.technicalFeaturesTopic }),
-              ...(query.feed === 'us' || config.webullBarsTopic === undefined
-                ? {}
-                : { webullBars: config.webullBarsTopic }),
-            },
-          },
-        ],
+        [streamingDiagnosticMarketSource(query, config)],
         undefined,
         Date.parse(query.rangeStartAt),
       )
@@ -256,6 +285,9 @@ const main = (args: ReturnType<typeof parseStreamingDiagnosticsArgs>) =>
             ...(cut.projection.technicalTopic === undefined
               ? {}
               : { technicalRejections: cut.projection.technicalRejections }),
+            ...(cut.projection.taSignals.topic === undefined
+              ? {}
+              : { taSignalRejections: cut.projection.taSignals.rejections }),
             symbols,
           }),
         ),

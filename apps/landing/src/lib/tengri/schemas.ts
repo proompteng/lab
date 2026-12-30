@@ -15,12 +15,6 @@ export const MAX_EDITABLE_FILE_BYTES = 4 * 1024 * 1024
 export const MAX_CODEX_PROMPT_BYTES = 64 * 1024
 export const MAX_FILE_SEARCH_QUERY_BYTES = 256
 
-export const tengriPowerSettingsSchema = z.strictObject({
-  idleTimeoutMinutes: z.number().int().min(0).max(1440),
-})
-
-export type TengriPowerSettings = z.infer<typeof tengriPowerSettingsSchema>
-
 export const workspaceFilePathSchema = z
   .string()
   .regex(/^\/workspace(?:\/[^/]+)*$/)
@@ -73,6 +67,7 @@ const codexId = z
 const codexOptions = {
   model: codexModelIdSchema.optional(),
   reasoningEffort: codexReasoningEffortSchema.optional(),
+  fastMode: z.boolean().optional(),
 }
 const terminalCreationId = z
   .string()
@@ -113,9 +108,8 @@ export const tengriCreateAgentSchema = z.strictObject({
 export const tengriActionSchema = z.discriminatedUnion('action', [
   tengriCreateAgentSchema,
   z.strictObject({ action: z.literal('delete-agent'), operationId: z.uuid(), workspaceUid: z.uuid(), agentId }),
-  z.strictObject({ action: z.literal('sleep-agent'), operationId: z.uuid(), workspaceUid: z.uuid(), agentId }),
-  z.strictObject({ action: z.literal('resume-agent'), operationId: z.uuid(), workspaceUid: z.uuid(), agentId }),
-  z.strictObject({ action: z.literal('update-power-settings'), agentId, power: tengriPowerSettingsSchema }),
+  z.strictObject({ action: z.literal('start-agent'), operationId: z.uuid(), workspaceUid: z.uuid(), agentId }),
+  z.strictObject({ action: z.literal('workspace-versions'), agentId, workspaceUid: z.uuid() }),
   z.strictObject({ action: z.literal('stat-file'), agentId, path: workspaceFilePathSchema }),
   z.strictObject({ action: z.literal('list-files'), agentId, path: workspaceFilePathSchema }),
   z.strictObject({ action: z.literal('read-file'), agentId, path: workspaceFilePathSchema }),

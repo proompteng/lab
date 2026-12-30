@@ -7,9 +7,10 @@ import { isSqlError } from 'effect/sql/SqlError'
 import type { Fragment } from 'effect/sql/Statement'
 import { JevPurpose } from '../../jev/portfolio'
 import { JevExitReason, type JevExitTarget } from '../../jev/exit'
+import { recordedExitAuthorization } from '../../db/jev-exit-advice-postgres'
 import { onlyOpeningEntryFills } from '../../db/xenon-opening'
-import { DecisionDocumentPaths, jsonbText } from '../../db/jsonb-paths'
-import { v59EquityPolicyHash } from '../../jev/protocol-schema'
+import { DecisionDocumentPaths, jsonbText, jsonbValue } from '../../db/jsonb-paths'
+import { reconciledXenonEquityPolicyHashes } from '../../jev/protocol-schema'
 import { MutationOperation, type CancelReceipt } from '../../broker/alpaca-mutations/model'
 import { canonicalHashV1Result } from '../../hash'
 
@@ -51,6 +52,48 @@ import {
 } from './domain'
 
 const decodeIntentIdResult = Schema.decodeUnknownResult(Sha256, strictParseOptions)
+
+const exitAdviceAuthorization = (sql: PgClient.PgClient, target: JevExitTarget | undefined) => {
+  if (target?.reason !== JevExitReason.JevExitAdvice) return sql`true`
+  const trigger = target.evidence.trigger
+  if (trigger.reason !== JevExitReason.JevExitAdvice || trigger.advice.decision.subreason === null) return sql`false`
+  const facts = canonicalHashV1Result(trigger.advice.facts)
+  if (Result.isFailure(facts)) return sql`false`
+  return recordedExitAuthorization(sql, {
+    ...trigger.advice,
+    cycleId: target.cycleId,
+    entryDecisionHash: target.entryDecisionHash,
+    factsHash: facts.success,
+    subreason: trigger.advice.decision.subreason,
+  })
+}
+
+// Keep protection on other holdings while an earlier release still has inventory.
+// The command survives a lost acknowledgement. Its owner can retry, and protective
+// stops, hard holding deadlines and mandatory liquidation do not wait behind it.
+const scheduledReleaseGuard = (sql: PgClient.PgClient, target: JevExitTarget | undefined) => {
+  if (
+    target === undefined ||
+    !(
+      target.reason === JevExitReason.XenonPhaseClose ||
+      target.reason === JevExitReason.XenonRebalance ||
+      target.reason === JevExitReason.JevExitAdvice ||
+      (target.reason === JevExitReason.MaximumHold && target.evidence.maximumHoldExitAt !== undefined)
+    )
+  )
+    return sql`true`
+  const held = target.evidence.portfolio.brokerState.positions
+    .filter((position) => position.symbol !== target.symbols[0] && BigInt(position.quantityAtoms) !== 0n)
+    .map((position) => position.symbol)
+  if (held.length === 0) return sql`true`
+  return sql`prior.requested_at IS NOT NULL OR NOT EXISTS (
+    SELECT 1 FROM autonomous_cycles active
+    JOIN intents sibling USING (account_id, cycle_id)
+    JOIN native_protection_cancel_commands command USING (account_id, intent_id)
+    WHERE active.account_id = i.account_id AND active.state = 'ACTIVE'
+      AND sibling.symbol IN ${sql.in(held)} AND NOT command.reanchor
+  )`
+}
 
 const nativeProtectionCancelRowSchema = Schema.Struct({
   intent_id: Sha256,
@@ -117,8 +160,7 @@ export const protectionCancelCommandScopeMatches = (
   )
 }
 
-const selectRows = (sql: PgClient.PgClient, predicate: Fragment) => sql`
-  SELECT
+const storedIntentColumns = (sql: PgClient.PgClient) => sql`
     intent.schema_version,
     intent.intent_id,
     intent.risk_decision_id,
@@ -150,6 +192,10 @@ const selectRows = (sql: PgClient.PgClient, predicate: Fragment) => sql`
     decision.reason_codes,
     to_char(decision.decided_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS decided_at,
     to_char(decision.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS expires_at
+`
+
+const selectRows = (sql: PgClient.PgClient, predicate: Fragment) => sql`
+  SELECT ${storedIntentColumns(sql)}
   FROM intents AS intent
   LEFT JOIN risk_decisions AS decision ON decision.intent_id = intent.intent_id
   WHERE ${predicate}
@@ -646,24 +692,28 @@ const insertRiskDecision = (sql: PgClient.PgClient, decision: RiskDecision) =>
     Effect.mapError((cause) => classifyIntentCause('commit', cause)),
   )
 
-const transitionIntent = (sql: PgClient.PgClient, intent: Intent, decision: RiskDecision) => {
+const transitionAndReadIntent = (sql: PgClient.PgClient, intent: Intent, decision: RiskDecision) => {
   const next = decideRiskTransition(intent, decision)
   if (next === undefined)
     return Effect.fail(storeError('invariant', 'commit', 'only a planned intent can accept a risk decision'))
-  return sql`
-    UPDATE intents
+  return sql<Record<string, unknown>>`
+    UPDATE intents AS intent
     SET
       risk_decision_id = ${decision.decisionId},
       state = ${next.state},
       terminal_outcome = ${next.terminalOutcome},
-      state_version = state_version + 1,
+      state_version = intent.state_version + 1,
       updated_at = CASE
-        WHEN ${decision.decidedAt}::timestamptz = created_at
-          THEN created_at + interval '1 millisecond'
+        WHEN ${decision.decidedAt}::timestamptz = intent.created_at
+          THEN intent.created_at + interval '1 millisecond'
         ELSE ${decision.decidedAt}::timestamptz
       END
-    WHERE intent_id = ${intent.intentId} AND state = ${intent.state}
-    RETURNING intent_id
+    FROM risk_decisions AS decision
+    WHERE intent.intent_id = ${intent.intentId}
+      AND intent.state = ${intent.state}
+      AND decision.decision_id = ${decision.decisionId}
+      AND decision.intent_id = intent.intent_id
+    RETURNING ${storedIntentColumns(sql)}
   `.pipe(
     Effect.mapError((cause) => {
       const expired = expiredRiskClockRejection(cause, {
@@ -747,15 +797,15 @@ const persistDecision = (
     yield* Effect.fromResult(decideRiskCommit(decisionRows, prepared.decision.decisionId)).pipe(
       Effect.mapError(writeDispositionError),
     )
-    const transitionRows = yield* transitionIntent(sql, prepared.intent, prepared.decision)
-    yield* Effect.fromResult(decideIntentTransition(transitionRows, prepared.intent.intentId)).pipe(
-      Effect.mapError(writeDispositionError),
-    )
-    const stored = yield* readById(sql, 'commit', prepared.intent.intentId)
-    if (Option.isNone(stored)) {
-      return yield* storeError('invariant', 'commit', 'committed intent cannot be read back')
-    }
-    const verified = yield* Effect.fromResult(classifyExistingCommit([stored.value], prepared)).pipe(
+    const transitionRows = yield* transitionAndReadIntent(sql, prepared.intent, prepared.decision)
+    yield* Effect.fromResult(
+      decideIntentTransition(
+        transitionRows.map((row) => ({ intent_id: row['intent_id'] })),
+        prepared.intent.intentId,
+      ),
+    ).pipe(Effect.mapError(writeDispositionError))
+    const records = yield* decodeStoredEffect('commit', transitionRows)
+    const verified = yield* Effect.fromResult(classifyExistingCommit(records, prepared)).pipe(
       Effect.mapError(existingCommitError),
     )
     if (verified._tag !== 'ExactReplay') {
@@ -866,6 +916,8 @@ const makeStore = Effect.gen(function* () {
         ) prior ON true
         WHERE i.intent_id = ${intentId} AND i.protection IS NOT NULL
           AND ${openingGuard ?? sql`${!unmatched}`}
+          AND (${scheduledReleaseGuard(sql, exitTarget)})
+          AND (${exitAdviceAuthorization(sql, exitTarget)})
           AND ${observedAt}::timestamptz <= clock.admitted_at
           AND latest.observed_at <= clock.admitted_at
           AND latest.side = CASE
@@ -875,8 +927,10 @@ const makeStore = Effect.gen(function* () {
           AND (${exitTarget === undefined} OR (i.cycle_id = ${exitTarget?.cycleId ?? null}
             AND EXISTS (SELECT 1 FROM autonomous_cycle_shadow_decisions d WHERE d.cycle_id = i.cycle_id
               AND d.decision_hash = ${exitTarget?.entryDecisionHash ?? null}
-              AND (${!unmatched} OR ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ${v59EquityPolicyHash})
-              AND d.document #> '{strategyDecision,exitPolicy}' = ${portfolio?.purpose === JevPurpose.Manage ? JSON.stringify(portfolio.exitPolicy) : null}::jsonb)
+              AND (${!unmatched} OR ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ANY(${reconciledXenonEquityPolicyHashes}::text[]))
+              AND d.document #> '{strategyDecision,exitPolicy}' = ${portfolio?.purpose === JevPurpose.Manage ? JSON.stringify(portfolio.exitPolicy) : null}::jsonb
+              AND ${jsonbValue('d.document', DecisionDocumentPaths.strategyFeatureFlags)}
+                  IS NOT DISTINCT FROM ${portfolio?.purpose === JevPurpose.Manage && portfolio.entryFeatureFlags !== undefined ? JSON.stringify(portfolio.entryFeatureFlags) : null}::jsonb)
             AND i.account_id = ${exitTarget?.evidence.portfolio.brokerState.account.accountId ?? null}
             AND i.symbol = ${exitTarget?.symbols[0] ?? null}
             AND ${exitTarget?.observedAt ?? observedAt}::timestamptz <= ${observedAt}::timestamptz

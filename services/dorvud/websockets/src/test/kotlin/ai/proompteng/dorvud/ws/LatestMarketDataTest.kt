@@ -31,6 +31,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
@@ -43,12 +44,12 @@ class LatestMarketDataTest {
       at: String,
       high: Int = 102,
     ) = """{"bars":{"AAPL":{"t":"$at","o":100,"h":$high,"l":99,"c":101,"v":1234,"n":34,"vw":100.5}}}"""
-    val decoded = decodeLatestMarketData(body("2026-11-13T14:59:00Z"), LatestMarketDataChannel.Bars, setOf("AAPL"), now, 10_000)
+    val decoded = decodeLatestMarketData(body("2026-11-13T14:59:00Z"), LatestMarketDataChannel.Bars, setOf("AAPL"), now, 10_000).messages
     val bar = assertIs<AlpacaBar>(decoded.single())
     assertEquals("2026-11-13T14:59:00Z", bar.timestamp)
     assertEquals(1234.0, bar.volume)
     for (at in listOf("2026-11-13T15:00:00Z", "2026-11-13T14:58:00Z")) {
-      assertTrue(decodeLatestMarketData(body(at), LatestMarketDataChannel.Bars, setOf("AAPL"), now, 10_000).isEmpty())
+      assertTrue(decodeLatestMarketData(body(at), LatestMarketDataChannel.Bars, setOf("AAPL"), now, 10_000).messages.isEmpty())
     }
     for (invalid in listOf(body("2026-11-13T14:59:01Z"), body("2026-11-13T14:59:00Z", 98))) {
       assertFailsWith<IllegalArgumentException> {
@@ -277,7 +278,7 @@ class LatestMarketDataTest {
       symbol: String = "AAPL",
     ) = JsonObject(mapOf("quotes" to JsonObject(mapOf(symbol to value)))).toString()
 
-    fun decode(value: String) = decodeLatestMarketData(value, LatestMarketDataChannel.Quotes, setOf("AAPL"), observedAt, 10_000)
+    fun decode(value: String) = decodeLatestMarketData(value, LatestMarketDataChannel.Quotes, setOf("AAPL"), observedAt, 10_000).messages
     assertEquals(emptyList(), decode("""{"quotes":{}}"""))
     for (at in listOf(observedAt.minusSeconds(11), observedAt.plusNanos(1))) {
       assertEquals(emptyList(), decode(response(JsonObject(quote + ("t" to JsonPrimitive(at.toString()))))))
@@ -289,6 +290,7 @@ class LatestMarketDataTest {
       response(JsonObject(quote + ("T" to JsonPrimitive("t")))),
       response(JsonObject(quote + ("t" to JsonPrimitive("invalid")))),
       response(JsonObject(quote + ("bp" to JsonPrimitive(0)))),
+      response(JsonObject(quote + ("ap" to JsonPrimitive(0)))),
       response(JsonObject(quote + ("bs" to JsonPrimitive(-1)))),
       response(JsonObject(quote - "t")),
       response(JsonObject(quote + ("bp" to JsonPrimitive(999)))),
@@ -296,6 +298,31 @@ class LatestMarketDataTest {
       response(JsonPrimitive("invalid")),
     )) {
       assertFailsWith<Exception> { decode(invalid) }
+    }
+  }
+
+  @Test
+  fun `fresh withdrawn quote side stays observable without dropping healthy peers`() {
+    val quotes =
+      fixture
+        .getValue("quotesResponse")
+        .jsonObject
+        .getValue("quotes")
+        .jsonObject
+    val withdrawnBid =
+      JsonObject(
+        quotes.getValue("AAPL").jsonObject +
+          mapOf("bp" to JsonPrimitive(0), "bs" to JsonPrimitive(0), "t" to JsonPrimitive(observedAt.toString())),
+      )
+    val withdrawnAsk =
+      JsonObject(
+        quotes.getValue("AAPL").jsonObject +
+          mapOf("ap" to JsonPrimitive(0), "as" to JsonPrimitive(0), "t" to JsonPrimitive(observedAt.toString())),
+      )
+    for (withdrawn in listOf(withdrawnBid, withdrawnAsk)) {
+      val body = JsonObject(mapOf("quotes" to JsonObject(quotes + ("AAPL" to withdrawn)))).toString()
+      val decoded = decodeLatestMarketData(body, LatestMarketDataChannel.Quotes, setOf("AAPL", "AMD"), observedAt, 10_000).messages
+      assertEquals(listOf("AAPL", "AMD"), decoded.filterIsInstance<AlpacaQuote>().map { it.symbol })
     }
   }
 
@@ -314,7 +341,7 @@ class LatestMarketDataTest {
             mapOf("ap" to JsonPrimitive(0), "as" to JsonPrimitive(0), "t" to JsonPrimitive(at.toString())),
         )
       val body = JsonObject(mapOf("quotes" to JsonObject(quotes + ("AAPL" to expired)))).toString()
-      val decoded = decodeLatestMarketData(body, LatestMarketDataChannel.Quotes, setOf("AAPL", "AMD"), observedAt, 10_000)
+      val decoded = decodeLatestMarketData(body, LatestMarketDataChannel.Quotes, setOf("AAPL", "AMD"), observedAt, 10_000).messages
       assertEquals("AMD", assertIs<AlpacaQuote>(decoded.single()).symbol)
     }
   }
@@ -527,6 +554,350 @@ class LatestMarketDataTest {
         assertEquals(listOf("AAPL", "AMD"), coverage.tradeSymbols)
         assertEquals(setOf("trades"), coverage.unavailableSymbols.keys)
         assertEquals(emptyList(), coverage.unavailableSymbols["trades"])
+      } finally {
+        client.close()
+      }
+    }
+
+  @Test
+  fun `postmarket silence requires the same IEX quotes and active streamed bars without republishing quotes`() =
+    runBlocking {
+      val close = Instant.parse("2026-12-28T21:00:03.584808Z")
+      val first = Instant.parse("2026-12-28T21:00:00.012057Z")
+      var now = close.toEpochMilli()
+      val tracker =
+        MarketDataChannelFreshnessTracker(
+          listOf("quotes", "bars"),
+          180_000,
+          0,
+          { now },
+          AlpacaMarketType.EQUITY,
+          equityFeed = EquityFeed.Iex,
+        )
+      tracker.recordSubscriptionByChannel(mapOf("quotes" to listOf("AAPL", "NVDA"), "bars" to listOf("QQQ")))
+      for ((symbol, timestamp) in mapOf("AAPL" to first, "NVDA" to close)) {
+        tracker.recordProviderEvent("quotes", symbol)
+        tracker.recordKafkaSuccess("quotes", symbol, tracker.recordSerializedEvent("quotes", symbol), timestamp)
+      }
+      now += 181_000
+      tracker.recordProviderEvent("bars", "QQQ")
+      tracker.recordKafkaSuccess("bars", "QQQ", tracker.recordSerializedEvent("bars", "QQQ"))
+      assertFalse(tracker.ready())
+      val requested = mutableListOf<String>()
+      val sent = mutableListOf<String>()
+      val sequence = SeqTracker()
+
+      fun quote(at: Instant) = """{"t":"$at","ap":131,"as":100,"ax":"V","bp":130,"bs":100,"bx":"V","c":["R"],"z":"C"}"""
+
+      var diagnostic = ""","AAPL":${quote(first)},"NVDA":${quote(close)}"""
+      val client =
+        HttpClient(
+          MockEngine { request ->
+            requested += requireNotNull(request.url.parameters["symbols"])
+            respond("""{"quotes":{"QQQ":${quote(Instant.ofEpochMilli(now))}$diagnostic}}""")
+          },
+        )
+      try {
+        val poller =
+          LatestMarketDataPoller(
+            LatestMarketDataConfig(listOf("QQQ"), 1_000, 10_000, tradeSymbols = emptyList()),
+            config.alpacaBaseUrl,
+            AlpacaRestClient(config, client) { now },
+          ) { now }
+
+        suspend fun poll() =
+          poller.pollBatch(sequence::next, tracker) { envelopes, acknowledge ->
+            for (envelope in envelopes) {
+              sent += envelope.symbol
+              acknowledge(envelope)
+            }
+          }
+
+        poll()
+        val status = tracker.snapshot().first { it.channel == "quotes" }
+        assertTrue(status.ready, status.toString())
+        assertEquals("market_data_channel_provider_quiet", status.reason)
+        assertEquals(181_000L, status.lagMs)
+        assertEquals(0, status.freshSymbolCount)
+        assertEquals(listOf("QQQ,AAPL,NVDA"), requested)
+        assertEquals(listOf("QQQ"), sent)
+        assertEquals(setOf("QQQ"), poller.coverage().acknowledgedEventAtMs["quotes"]?.keys)
+        now += 10_001
+        assertFalse(tracker.ready())
+        poll()
+        assertTrue(tracker.ready())
+        val both = diagnostic
+        val incomplete = ""","AAPL":${quote(first)}"""
+        val invalid =
+          listOf(
+            "",
+            incomplete,
+            """$incomplete,"NVDA":${quote(close.plusNanos(1))}""",
+            """$incomplete,"NVDA":${quote(Instant.ofEpochMilli(now))}""",
+            """$incomplete,"NVDA":{"t":"$close"}""",
+          )
+        for (other in invalid) {
+          diagnostic = other
+          now += 1_000
+          poll()
+          assertFalse(tracker.ready())
+          assertEquals(requested.size, sent.size)
+          assertTrue(sent.all { it == "QQQ" })
+          diagnostic = both
+          now += 1_000
+          poll()
+          assertTrue(tracker.ready())
+        }
+        now += 180_001
+        poll()
+        assertFalse(tracker.ready())
+      } finally {
+        client.close()
+      }
+    }
+
+  @Test
+  fun `premarket 1-of-7 IEX quotes verify quiet state on the existing batch without publishing diagnostic quotes`() =
+    runBlocking {
+      val subscribedAt = Instant.parse("2026-12-30T13:15:36Z")
+      val nvdaQuoteAt = Instant.parse("2026-12-30T13:51:00Z")
+      val preStart = subscribedAt.minusMillis(1)
+      val symbols = listOf("AAPL", "AMZN", "GOOGL", "META", "MSFT", "NVDA", "QQQ")
+      val unacked = symbols - "NVDA"
+      var now = subscribedAt.toEpochMilli()
+      val tracker =
+        MarketDataChannelFreshnessTracker(
+          listOf("quotes", "bars"),
+          180_000,
+          120_000,
+          { now },
+          AlpacaMarketType.EQUITY,
+          equityFeed = EquityFeed.Iex,
+        )
+      tracker.recordSubscriptionByChannel(mapOf("quotes" to symbols, "bars" to listOf("SPY")))
+      now = nvdaQuoteAt.toEpochMilli()
+      tracker.recordProviderEvent("quotes", "NVDA")
+      tracker.recordKafkaSuccess("quotes", "NVDA", tracker.recordSerializedEvent("quotes", "NVDA"), nvdaQuoteAt)
+      now = nvdaQuoteAt.toEpochMilli() + 749_571L
+      tracker.recordProviderEvent("bars", "SPY")
+      tracker.recordKafkaSuccess("bars", "SPY", tracker.recordSerializedEvent("bars", "SPY"))
+      assertFalse(tracker.ready())
+
+      fun quote(
+        at: String,
+        bid: Int = 130,
+        ask: Int = 131,
+        bidSize: Int = 100,
+        extra: String = "",
+      ) = """{"t":"$at","ap":$ask,"as":100,"ax":"V","bp":$bid,"bs":$bidSize,"bx":"V","c":["R"],"z":"C"$extra}"""
+
+      fun diagnosticEntries(
+        aapl: String? = quote(preStart.toString()),
+        nvda: String? = quote(nvdaQuoteAt.toString()),
+      ): String =
+        buildList {
+          if (aapl != null) add(""""AAPL":$aapl""")
+          for (sym in listOf("AMZN", "GOOGL", "META", "MSFT", "QQQ")) {
+            add(""""$sym":${quote(preStart.toString())}""")
+          }
+          if (nvda != null) add(""""NVDA":$nvda""")
+        }.joinToString(",")
+
+      val requested = mutableListOf<String>()
+      val sent = mutableListOf<String>()
+      val sequence = SeqTracker()
+      var diagnostic = diagnosticEntries()
+      var responseStatus = HttpStatusCode.OK
+      val client =
+        HttpClient(
+          MockEngine { request ->
+            requested += requireNotNull(request.url.parameters["symbols"])
+            val body =
+              if (responseStatus == HttpStatusCode.OK) {
+                """{"quotes":{"TSLA":${quote(Instant.ofEpochMilli(now).toString())},$diagnostic}}"""
+              } else {
+                "unavailable"
+              }
+            respond(body, responseStatus)
+          },
+        )
+      try {
+        val poller =
+          LatestMarketDataPoller(
+            LatestMarketDataConfig(listOf("TSLA"), 1_000, 10_000, tradeSymbols = emptyList()),
+            config.alpacaBaseUrl,
+            AlpacaRestClient(config, client) { now },
+          ) { now }
+
+        suspend fun poll() =
+          poller.pollBatch(sequence::next, tracker) { envelopes, acknowledge ->
+            for (envelope in envelopes) {
+              sent += envelope.symbol
+              acknowledge(envelope)
+            }
+          }
+
+        poll()
+        val status = tracker.snapshot().single { it.channel == "quotes" }
+        assertTrue(status.ready, status.toString())
+        assertEquals("market_data_channel_provider_quiet", status.reason)
+        assertEquals(749_571L, status.lagMs)
+        assertEquals(1, status.observedSymbolCount)
+        assertEquals(0, status.freshSymbolCount)
+        assertEquals(unacked, status.missingSymbols)
+        assertEquals(listOf("TSLA," + symbols.joinToString(",")), requested)
+        assertEquals(listOf("TSLA"), sent)
+        assertEquals(setOf("TSLA"), poller.coverage().acknowledgedEventAtMs["quotes"]?.keys)
+
+        val invalidDiagnostics =
+          listOf(
+            diagnosticEntries(aapl = null),
+            diagnosticEntries(aapl = """{"t":"$preStart"}"""),
+            diagnosticEntries(aapl = quote(preStart.toString(), extra = ""","S":"MSFT"""")),
+            diagnosticEntries(aapl = quote(preStart.toString(), extra = ""","T":"t"""")),
+            diagnosticEntries(aapl = quote(preStart.toString(), bid = -1)),
+            diagnosticEntries(aapl = quote(preStart.toString(), bidSize = -1)),
+            diagnosticEntries(aapl = quote("2026-12-30T08:15:35-05:00")),
+            diagnosticEntries(aapl = quote(Instant.ofEpochMilli(now).plusNanos(1).toString())),
+            diagnosticEntries(aapl = quote(subscribedAt.toString())),
+            diagnosticEntries(aapl = quote(subscribedAt.plusNanos(1).toString())),
+            diagnosticEntries(nvda = quote(nvdaQuoteAt.plusNanos(1).toString())),
+            diagnosticEntries(nvda = quote(nvdaQuoteAt.minusNanos(1).toString())),
+          )
+        for (bad in invalidDiagnostics) {
+          diagnostic = bad
+          now += 1_000
+          poll()
+          assertFalse(tracker.snapshot().single { it.channel == "quotes" }.ready, "bad=$bad")
+          assertTrue(sent.all { it == "TSLA" })
+          diagnostic = diagnosticEntries()
+          now += 1_000
+          poll()
+          assertTrue(tracker.snapshot().single { it.channel == "quotes" }.ready)
+        }
+
+        responseStatus = HttpStatusCode.ServiceUnavailable
+        now += 1_000
+        poll()
+        assertFalse(tracker.snapshot().single { it.channel == "quotes" }.ready)
+        assertTrue(sent.all { it == "TSLA" })
+      } finally {
+        client.close()
+      }
+    }
+
+  @Test
+  fun `slow latest quote check expires from request start and cannot cross a reconnect`() =
+    runBlocking {
+      val t0 = Instant.parse("2026-12-30T13:15:36Z")
+      val preStart = t0.minusMillis(1)
+      var now = t0.toEpochMilli()
+      val tracker =
+        MarketDataChannelFreshnessTracker(
+          listOf("quotes", "bars"),
+          180_000,
+          0,
+          { now },
+          AlpacaMarketType.EQUITY,
+          equityFeed = EquityFeed.Iex,
+        )
+      tracker.recordSubscriptionByChannel(mapOf("quotes" to listOf("AAPL"), "bars" to listOf("SPY")))
+      now = t0.toEpochMilli() + 200_000
+      tracker.recordProviderEvent("bars", "SPY")
+      tracker.recordKafkaSuccess("bars", "SPY", tracker.recordSerializedEvent("bars", "SPY"))
+
+      fun quote(at: Instant) = """{"t":"$at","ap":131,"as":100,"ax":"V","bp":130,"bs":100,"bx":"V","c":["R"],"z":"C"}"""
+
+      val requestStartedAt = now
+      val inFlightEntered = CompletableDeferred<Unit>()
+      val releaseInFlight = CompletableDeferred<Unit>()
+      val failedInFlightEntered = CompletableDeferred<Unit>()
+      val releaseFailedInFlight = CompletableDeferred<Unit>()
+      var staleQuoteAt = preStart
+      var mode = "slow"
+      val client =
+        HttpClient(
+          MockEngine {
+            when (mode) {
+              "slow" -> {
+                now = requestStartedAt + 6_000
+                respond("""{"quotes":{"TSLA":${quote(Instant.ofEpochMilli(now))},"AAPL":${quote(preStart)}}}""")
+              }
+              "suspend_ok" -> {
+                inFlightEntered.complete(Unit)
+                releaseInFlight.await()
+                respond("""{"quotes":{"TSLA":${quote(Instant.ofEpochMilli(now))},"AAPL":${quote(staleQuoteAt)}}}""")
+              }
+              else -> {
+                failedInFlightEntered.complete(Unit)
+                releaseFailedInFlight.await()
+                respond("unavailable", HttpStatusCode.ServiceUnavailable)
+              }
+            }
+          },
+        )
+      try {
+        val poller =
+          LatestMarketDataPoller(
+            LatestMarketDataConfig(listOf("TSLA"), 1_000, 10_000, tradeSymbols = emptyList()),
+            config.alpacaBaseUrl,
+            AlpacaRestClient(config, client) { now },
+          ) { now }
+        val sequence = SeqTracker()
+
+        suspend fun poll() =
+          poller.pollBatch(sequence::next, tracker) { envelopes, acknowledge ->
+            envelopes.forEach(acknowledge)
+          }
+
+        poll()
+        assertTrue(tracker.snapshot().single { it.channel == "quotes" }.ready)
+        // Expires at requestStartedAt + 10_000, not responseTime + 10_000 (requestStartedAt + 16_000).
+        now = requestStartedAt + 10_000
+        assertTrue(tracker.snapshot().single { it.channel == "quotes" }.ready)
+        now = requestStartedAt + 10_001
+        assertFalse(tracker.snapshot().single { it.channel == "quotes" }.ready)
+
+        // Start an in-flight poll on epoch 1, disconnect and install a valid proof on epoch 2,
+        // then let the epoch 1 poll complete with a quote timestamp invalid on epoch 2;
+        // epoch 2's proof must stay untouched.
+        mode = "suspend_ok"
+        val inFlight = async { poll() }
+        withTimeout(5_000) { inFlightEntered.await() }
+        now += 1_000
+        tracker.clearSubscription()
+        now += 1_000
+        val t1 = Instant.ofEpochMilli(now)
+        staleQuoteAt = t1
+        tracker.recordSubscriptionByChannel(mapOf("quotes" to listOf("AAPL"), "bars" to listOf("SPY")))
+        tracker.recordProviderEvent("bars", "SPY")
+        tracker.recordKafkaSuccess("bars", "SPY", tracker.recordSerializedEvent("bars", "SPY"))
+        tracker.recordQuoteCheck(IexQuoteComparison(now, now + 10_000, mapOf("AAPL" to t1.minusMillis(1))))
+        assertTrue(tracker.snapshot().single { it.channel == "quotes" }.ready)
+
+        releaseInFlight.complete(Unit)
+        withTimeout(5_000) { inFlight.await() }
+        assertTrue(tracker.snapshot().single { it.channel == "quotes" }.ready)
+
+        // Same race when the superseded poll fails with HTTP 503 (null comparison):
+        // it must not clear the valid proof installed on the newer epoch.
+        now += 1_000
+        mode = "suspend_fail"
+        val failedInFlight = async { poll() }
+        withTimeout(5_000) { failedInFlightEntered.await() }
+        now += 1_000
+        tracker.clearSubscription()
+        now += 1_000
+        val t2 = Instant.ofEpochMilli(now)
+        tracker.recordSubscriptionByChannel(mapOf("quotes" to listOf("AAPL"), "bars" to listOf("SPY")))
+        tracker.recordProviderEvent("bars", "SPY")
+        tracker.recordKafkaSuccess("bars", "SPY", tracker.recordSerializedEvent("bars", "SPY"))
+        tracker.recordQuoteCheck(IexQuoteComparison(now, now + 10_000, mapOf("AAPL" to t2.minusMillis(1))))
+        assertTrue(tracker.snapshot().single { it.channel == "quotes" }.ready)
+
+        releaseFailedInFlight.complete(Unit)
+        withTimeout(5_000) { failedInFlight.await() }
+        assertTrue(tracker.snapshot().single { it.channel == "quotes" }.ready)
       } finally {
         client.close()
       }

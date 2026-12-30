@@ -1,7 +1,7 @@
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Match } from 'effect'
 
-import { CycleState, type AutonomousCycle, type CycleTerminalReason } from '../model'
+import { CycleState, CycleTerminalReason, type AutonomousCycle } from '../model'
 import { decideBlock, validateBlockedDecision, type BlockDecision } from './decisions'
 import {
   exactlyOneCycle,
@@ -82,10 +82,24 @@ export const makeCycleMutationPrimitives = (sql: PgClient.PgClient, queries: Cyc
         Replay: ({ cycle }) => Effect.succeed({ cycle, changed: false }),
         Persist: ({ cycle, reason }) => persistBlockedCycle(operation, cycle, reason, observedAt),
         VerifyDecision: (verification) =>
-          queries.selectDecisionDocuments(verification.cycle.identity.cycleId).pipe(
-            Effect.flatMap((documents) =>
-              liftCycleDecision(operation, validateBlockedDecision(verification, documents)),
-            ),
+          queries.selectDecisionDocuments(verification.cycle.identity.cycleId, { includeStoreEvidence: false }).pipe(
+            Effect.flatMap((documents) => {
+              const document = documents[0]
+              if (
+                verification.reason !== CycleTerminalReason.ProvenanceMismatch ||
+                document === undefined ||
+                document.mode !== 'PAPER'
+              ) {
+                return liftCycleDecision(operation, validateBlockedDecision(verification, documents))
+              }
+              return queries
+                .executionGenerationIsSuperseded(document)
+                .pipe(
+                  Effect.flatMap((superseded) =>
+                    liftCycleDecision(operation, validateBlockedDecision(verification, documents, superseded)),
+                  ),
+                )
+            }),
             Effect.andThen(persistBlockedCycle(operation, verification.cycle, verification.reason, observedAt)),
           ),
       }),

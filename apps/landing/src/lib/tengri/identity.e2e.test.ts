@@ -924,8 +924,17 @@ identityTest(
     const checkTheme = async (screen: string) => {
       await browserExpect(page).toHaveTitle('Sign in to Tengri')
       await browserExpect(page.locator('.tengri-brand')).toHaveText('Tengri')
-      await browserExpect(page.locator('.tengri-mark img')).toBeVisible()
-      await browserExpect(page.locator('link[rel="icon"]')).toHaveAttribute('href', /\/img\/fruit-pear\.svg$/)
+      await browserExpect(page.locator('.tengri-menubar')).toHaveText('Tengri')
+      await browserExpect(page.locator('.tengri-titlebar')).toHaveText('Sign in to Tengri')
+      await browserExpect(page.locator('link[rel="icon"]')).toHaveAttribute('href', /\/img\/cherries\.svg$/)
+      await browserExpect(page.locator('.tengri-brand img')).toHaveAttribute('src', /\/img\/cherries\.svg$/)
+      await browserExpect(page.locator('.tengri-mark img')).toHaveAttribute('src', /\/img\/circle-user-round\.svg$/)
+      await browserExpect(page.locator('.tengri-window')).toHaveCSS('border-radius', '22px')
+      await browserExpect(page.locator('body')).toHaveCSS('background-image', /\/img\/desktop\.webp/)
+      if (screen !== 'error') {
+        const action = screen === 'setup' ? page.locator('#registerWebAuthn') : verifyPasskey
+        await browserExpect(action).toHaveCSS('cursor', 'default')
+      }
       for (const viewport of [
         { width: 1280, height: 900 },
         { width: 320, height: 740 },
@@ -939,11 +948,12 @@ identityTest(
         expect(await page.locator('body').evaluate((element) => getComputedStyle(element).fontFamily)).toContain(
           'Geist',
         )
-        expect(
-          await page
-            .locator('.tengri-mark img')
-            .evaluate((element) => element instanceof HTMLImageElement && element.naturalWidth > 0),
-        ).toBe(true)
+        for (const selector of ['.tengri-brand img', '.tengri-mark img']) {
+          await browserExpect(page.locator(selector)).toBeVisible()
+          expect(
+            await page.locator(selector).evaluate((img) => img instanceof HTMLImageElement && img.naturalWidth > 0),
+          ).toBe(true)
+        }
         expect(await page.locator('body').evaluate((element) => element.scrollWidth <= window.innerWidth)).toBe(true)
         await browserExpect(page.locator('.tengri-window')).toBeInViewport()
         const accessibility = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa']).analyze()

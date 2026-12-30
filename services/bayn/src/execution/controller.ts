@@ -24,6 +24,10 @@ export const nextExecutionControllerRecoveryWindow = (current: number): number =
 const RecoveryWindowSchema = Schema.Int.check(
   Schema.isBetween({ minimum: 1, maximum: executionControllerMaximumRecoveryWindow }),
 )
+const PendingRetryInvocationSchema = Schema.String.check(Schema.isPattern(/^inv_[A-Za-z0-9_]+$/))
+const PendingRetryAttemptSchema = Schema.Int.check(
+  Schema.isBetween({ minimum: 1, maximum: executionControllerMaximumDeliveryAttempt }),
+)
 const decodeUtcInstant = Schema.decodeUnknownResult(UtcInstantSchema, strictParseOptions)
 
 export const ExecutionControllerActivationSchema = Schema.Struct({
@@ -69,6 +73,7 @@ export const ExecutionControllerRotationSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.execution-controller-rotation.v1'),
   deployment: ExecutionDeploymentActivationSchema,
   predecessor: ExecutionControllerDeactivationSchema,
+  brokerSnapshotHash: Schema.optionalKey(Sha256Schema),
 })
 export type ExecutionControllerRotation = typeof ExecutionControllerRotationSchema.Type
 
@@ -102,6 +107,16 @@ export const ExecutionControllerStateSchema = Schema.Struct({
   lastBrokerSnapshotHash: Schema.optionalKey(Sha256Schema),
   lastProtectionRelease: Schema.optionalKey(
     Schema.Struct({ ...ProtectionReleaseReferenceSchema.fields, sequence: CounterSchema }),
+  ),
+  pendingRetry: Schema.optionalKey(
+    Schema.Struct({
+      sequence: CounterSchema,
+      invocationId: PendingRetryInvocationSchema,
+      attempt: PendingRetryAttemptSchema,
+      issuedAt: Schema.optionalKey(UtcInstantSchema),
+      retryWindowHash: Schema.optionalKey(Sha256Schema),
+      recoveryWindow: Schema.optionalKey(RecoveryWindowSchema),
+    }),
   ),
 })
 export type ExecutionControllerState = typeof ExecutionControllerStateSchema.Type
@@ -369,6 +384,7 @@ export const completeExecutionControllerTick = (
     marketDataWakeSuppressed: _previousMarketSuppression,
     wakeScheduledSequence: _previousWake,
     wakeAcceptedAt: _previousWakeAcceptedAt,
+    pendingRetry: _previousPendingRetry,
     ...completedState
   } = state
   return Result.succeed({
@@ -428,16 +444,21 @@ export const executionControllerSuccessorSchedule = (
   }
   const brokerObservationPending =
     result.observation?.result === 'SUCCESS' && result.observation.waitReason === 'BROKER_OBSERVATION_PENDING'
+  const closeQuotePending =
+    result.observation?.result === 'SUCCESS' && result.observation.waitReason === 'CLOSE_QUOTE_PENDING'
   // An early broker or control wake can revalidate and still wait. Keep its existing future obligation instead
   // of restarting the backoff; a pass completing at or after that deadline establishes a new one.
   const dueAt =
-    (reconciliationOrAuthorityRetry || brokerObservationPending) &&
+    (reconciliationOrAuthorityRetry || brokerObservationPending || closeQuotePending) &&
     state.nextDueAt !== undefined &&
     state.nextDueAt > result.completedAt &&
     decodedNextDueAt.success !== undefined &&
     state.nextDueAt < decodedNextDueAt.success
       ? state.nextDueAt
       : decodedNextDueAt.success
+  const hasHeldPositionEvidence =
+    result.observation?.result === 'SUCCESS' &&
+    (result.observation.positionMarks !== undefined || result.observation.positionHold !== undefined)
   // Market data cannot repair broker reconciliation or an authority-context restriction. Honor its deadline
   // without inventing polling from a legacy delay; broker and control events can still wake promptly.
   const availableAt = reconciliationOrAuthorityRetry
@@ -449,7 +470,9 @@ export const executionControllerSuccessorSchedule = (
           result.observation.waitReason === 'CLOSE_MARKET_DATA_UNAVAILABLE' ||
           result.observation.waitReason === 'POST_MUTATION_RECONCILIATION'
         ? dueAt
-        : result.observation.readiness?.availableAt
+        : hasHeldPositionEvidence
+          ? undefined
+          : result.observation.readiness?.availableAt
   return Result.succeed({
     ...(dueAt === undefined ? {} : { nextDueAt: dueAt }),
     ...(availableAt !== undefined && availableAt > result.completedAt ? { marketEligibleAt: availableAt } : {}),
@@ -483,7 +506,7 @@ export const decideExecutionControllerDeactivation = (
       }),
     )
   }
-  const { nextDueAt: _nextDueAt, ...inactiveState } = state
+  const { nextDueAt: _nextDueAt, pendingRetry: _pendingRetry, ...inactiveState } = state
   return Result.succeed({
     _tag: 'Deactivated',
     state: {
@@ -506,15 +529,27 @@ export const decideExecutionControllerRotation = (
   if (state === null || !snapshot.matches('Active'))
     return conflict('activate', 'execution controller rotation cannot resume a deactivated predecessor')
   // Derive the existing fenced transition without ever persisting its inactive intermediate state.
-  return Result.flatMap(decideExecutionControllerDeactivation(state, request.predecessor), ({ state: inactive }) =>
-    decideExecutionControllerActivation(inactive, {
-      schemaVersion: 'bayn.execution-controller-activation.v1',
-      controllerKey: request.deployment.controllerKey,
-      epoch: inactive.epoch,
-      firstSequence: inactive.nextSequence,
-      planHash: request.deployment.planHash,
-      sourceRevision: request.deployment.sourceRevision,
-    }),
+  return Result.map(
+    Result.flatMap(decideExecutionControllerDeactivation(state, request.predecessor), ({ state: inactive }) =>
+      decideExecutionControllerActivation(inactive, {
+        schemaVersion: 'bayn.execution-controller-activation.v1',
+        controllerKey: request.deployment.controllerKey,
+        epoch: inactive.epoch,
+        firstSequence: inactive.nextSequence,
+        planHash: request.deployment.planHash,
+        sourceRevision: request.deployment.sourceRevision,
+      }),
+    ),
+    (decision) =>
+      decision._tag === 'Activated' && request.brokerSnapshotHash !== undefined
+        ? {
+            ...decision,
+            state: {
+              ...decision.state,
+              lastBrokerSnapshotHash: request.brokerSnapshotHash,
+            },
+          }
+        : decision,
   )
 }
 

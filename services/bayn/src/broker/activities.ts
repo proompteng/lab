@@ -376,13 +376,18 @@ export type BrokerActivityPersistenceResult<A> =
   | { readonly _tag: 'RetiredRevision'; readonly activeSourceRevision: string | null }
 
 export type BrokerActivityRecordResult =
-  | BrokerActivityPersistenceResult<BrokerActivityReceipt>
+  | { readonly _tag: 'Accepted'; readonly receipt: BrokerActivityReceipt; readonly reconcileEventId?: string }
+  | { readonly _tag: 'RetiredRevision'; readonly activeSourceRevision: string | null }
   | { readonly _tag: 'SourceConflict'; readonly eventId: string }
   | { readonly _tag: 'CoverageConflict'; readonly eventId: string }
 
 export type BrokerActivityCatchupResult =
   | BrokerActivityPersistenceResult<BrokerActivityCursorState>
   | { readonly _tag: 'CoverageConflict'; readonly eventId: string }
+
+export type BrokerActivityHeartbeatResult =
+  | BrokerActivityPersistenceResult<BrokerActivityHeartbeatReceipt>
+  | { readonly _tag: 'HeartbeatConflict'; readonly eventId: string }
 
 export interface BrokerActivityCursorDecisionState {
   readonly cursor: string | null
@@ -498,17 +503,31 @@ export type BrokerActivityReadyCursorState = Omit<
   readonly fresh: true
 }
 
-export const brokerActivityCursorIsReady = (
+const hasFreshActivitySession = (
   current: BrokerActivityReadableCursorState,
-  sourceRevision: string,
 ): current is BrokerActivityReadyCursorState =>
-  current.sourceRevision === sourceRevision &&
   current.caughtUp &&
   current.completionHash !== null &&
   current.fillFeeComplete &&
   current.sessionId !== null &&
   current.requestId !== null &&
   current.fresh
+
+export const brokerActivityCursorIsReady = (
+  current: BrokerActivityReadableCursorState,
+  sourceRevision: string,
+): current is BrokerActivityReadyCursorState =>
+  current.sourceRevision === sourceRevision && hasFreshActivitySession(current)
+
+// Scheduling only. The capture must independently recheck readiness for its own revision.
+export const brokerActivityHandoffStatus = (
+  cursor: BrokerActivityReadableCursorState | undefined,
+  sourceRevision: string,
+) => {
+  if (cursor === undefined || !cursor.caughtUp || !cursor.fillFeeComplete) return 'RestFallback'
+  if (!hasFreshActivitySession(cursor)) return 'AwaitHeartbeat'
+  return cursor.sourceRevision === sourceRevision ? 'Ready' : 'AwaitReconnect'
+}
 
 export const brokerActivitySessionEvidence = (input: {
   readonly sourceRevision: string

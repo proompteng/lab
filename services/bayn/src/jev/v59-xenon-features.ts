@@ -5,6 +5,11 @@ import { StrictNonEmptyStringSchema, SymbolSchema, strictParseOptions } from '..
 import { XENON_ORDER_TAGS, type XenonOrderTag } from '../strategy/xenon-intraday-core/signals'
 import { JevContractError } from './contract'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
+import { XenonMarketContextAnySchema } from './xenon-market-context'
+import { XenonTapeContextAnySchema } from './xenon-tape-context'
+import { ObservedMarketSchema } from './xenon-observed-market'
+import { PeerContextSchema } from './xenon-peer-context'
+import { TaSignalsContextSchema } from './xenon-ta-signals'
 import { MEGA_CAP_ADV_TIER_SYMBOLS } from './short-liquidity-gate'
 import {
   SINGLE_STAGE_JEV_MODEL,
@@ -29,6 +34,7 @@ export type XenonSectorCluster = 'SEMICONDUCTORS' | 'MEGACAP_TECH' | 'BROAD_INDE
 export type XenonSleeveFamily =
   | 'OPENING_TREND_BASKET'
   | 'OPENING_MEAN_REVERSION_PAIR'
+  | 'OPENING_MOMENTUM_PAIR'
   | 'MORNING_EFFICIENCY_OVERLAY'
   | 'MIDDAY_CONTINUATION_BASKET'
 export type XenonBasketRole = 'DIRECTIONAL_CORE' | 'INDEX_ANCHOR' | 'COUNTER_HEDGE' | 'NEUTRAL_PAIR_LEG'
@@ -41,7 +47,6 @@ export type XenonStopWidthBucket = 'MODERATE' | 'WIDE'
 export type V59NoulBand = 'NO' | 'UNCERTAIN' | 'YES'
 export type V59ConvictionTier = 'HIGH_CONVICTION' | 'STANDARD_CONVICTION' | 'CAUTIOUS_STANDARD'
 export type V59BasketHedgeMode = 'INDEPENDENT_PER_LEG' | 'STRICT_HEDGE_PRESERVING' | 'NET_CAPPED_HEDGE_PRESERVING'
-export type V59P2ConcentrationPolicy = 'UNBOUNDED' | 'SINGLE_LEG_PER_WINDOW'
 
 export type V59RejectionReason =
   | 'FAIL_CLOSED_API_ERROR'
@@ -169,25 +174,6 @@ if (Result.isFailure(computedPolicyHash)) {
 export const v59XenonJevPolicyHash: string = computedPolicyHash.success
 export const v59XenonJevCompletePolicyHash: string = deriveCanonicalV59XenonJevPolicyHash(v59XenonJevPolicy)
 
-export const V59_P2_SINGLE_LEG_SELECTION_POLICY_SCHEMA_VERSION =
-  'bayn.xenon-jev-p2-single-leg-selection-policy.v1' as const
-
-export const v59P2SingleLegSelectionPolicy = Object.freeze({
-  schemaVersion: V59_P2_SINGLE_LEG_SELECTION_POLICY_SCHEMA_VERSION,
-  mode: 'SHADOW_AND_REPLAY_ONLY' as const,
-  grantsLiveCapitalAuthority: false as const,
-  baseV59PolicyHash: v59XenonJevPolicyHash,
-  p2ConcentrationPolicy: 'SINGLE_LEG_PER_WINDOW' as const,
-  maximumUnhedgedP2LegsPerWindow: 1 as const,
-  rejectionReason: 'VETO_UNHEDGED_P2_CONCENTRATION' as const,
-})
-
-const computedP2SingleLegSelectionPolicyHash = canonicalHashV1Result(v59P2SingleLegSelectionPolicy)
-if (Result.isFailure(computedP2SingleLegSelectionPolicyHash)) {
-  throw new Error('Failed to compute canonical v59 P2 single-leg selection policy hash')
-}
-export const v59P2SingleLegSelectionPolicyHash: string = computedP2SingleLegSelectionPolicyHash.success
-
 export const V59_XENON_CHART_LEGEND = Object.freeze({
   blue_dashed_line: 'proposed entry reference price',
   amber_solid_line: 'intraday session VWAP curve',
@@ -242,6 +228,11 @@ const TAG_SEMANTICS: Readonly<
     basketRole: 'DIRECTIONAL_CORE',
     sessionWindow: 'MIDDAY_SESSION',
   },
+  P2_MID_MEGA: {
+    sleeveFamily: 'MIDDAY_CONTINUATION_BASKET',
+    basketRole: 'DIRECTIONAL_CORE',
+    sessionWindow: 'MIDDAY_SESSION',
+  },
   P2_MID_ETF: {
     sleeveFamily: 'MIDDAY_CONTINUATION_BASKET',
     basketRole: 'INDEX_ANCHOR',
@@ -250,6 +241,11 @@ const TAG_SEMANTICS: Readonly<
 })
 
 export interface XenonFeatureInputs {
+  readonly observedMarket?: typeof ObservedMarketSchema.Type
+  readonly marketContext?: typeof XenonMarketContextAnySchema.Type
+  readonly tapeContext?: typeof XenonTapeContextAnySchema.Type
+  readonly peerContext?: typeof PeerContextSchema.Type
+  readonly taSignals?: typeof TaSignalsContextSchema.Type
   readonly symbol: string
   readonly tag: XenonOrderTag
   readonly side: XenonDirection
@@ -265,6 +261,7 @@ export interface XenonFeatureInputs {
 
 export const mapXenonTagToSemantics = (
   tag: string,
+  options?: { readonly openingMomentumPairLabel?: boolean },
 ): Result.Result<
   {
     readonly sleeveFamily: XenonSleeveFamily
@@ -276,7 +273,11 @@ export const mapXenonTagToSemantics = (
   if (!Object.hasOwn(TAG_SEMANTICS, tag)) {
     return Result.fail(new JevContractError({ message: `Unknown Xenon order tag: ${tag}` }))
   }
-  return Result.succeed(TAG_SEMANTICS[tag as XenonOrderTag])
+  const base = TAG_SEMANTICS[tag as XenonOrderTag]
+  if (options?.openingMomentumPairLabel === true && base.sleeveFamily === 'OPENING_MEAN_REVERSION_PAIR') {
+    return Result.succeed({ ...base, sleeveFamily: 'OPENING_MOMENTUM_PAIR' })
+  }
+  return Result.succeed(base)
 }
 
 export const bucketXenonSignalStrength = (
@@ -287,7 +288,7 @@ export const bucketXenonSignalStrength = (
   if (sleeveFamily === 'OPENING_TREND_BASKET') {
     return mag < 20 ? 'MODEST' : mag < 40 ? 'MODERATE' : mag < 80 ? 'STRONG' : 'EXTREME'
   }
-  if (sleeveFamily === 'OPENING_MEAN_REVERSION_PAIR') {
+  if (sleeveFamily === 'OPENING_MEAN_REVERSION_PAIR' || sleeveFamily === 'OPENING_MOMENTUM_PAIR') {
     return mag < 0.35 ? 'MODEST' : mag < 0.6 ? 'MODERATE' : mag < 0.85 ? 'STRONG' : 'EXTREME'
   }
   if (sleeveFamily === 'MORNING_EFFICIENCY_OVERLAY') {
@@ -329,6 +330,7 @@ export const XenonJevCandidateStateSchema = Schema.Struct({
     sleeveFamily: Schema.Literals([
       'OPENING_TREND_BASKET',
       'OPENING_MEAN_REVERSION_PAIR',
+      'OPENING_MOMENTUM_PAIR',
       'MORNING_EFFICIENCY_OVERLAY',
       'MIDDAY_CONTINUATION_BASKET',
     ]),
@@ -339,6 +341,11 @@ export const XenonJevCandidateStateSchema = Schema.Struct({
     liquidityTier: Schema.Literals(['DEEP_MEGA_CAP', 'STANDARD_LIQUID', 'THIN_SPARSE']),
     spreadCondition: Schema.Literals(['TIGHT', 'NORMAL', 'WIDE_RECOVERED']),
     stopWidthBucket: Schema.Literals(['MODERATE', 'WIDE']),
+    observedMarket: Schema.optionalKey(ObservedMarketSchema),
+    marketContext: Schema.optionalKey(XenonMarketContextAnySchema),
+    tapeContext: Schema.optionalKey(XenonTapeContextAnySchema),
+    peerContext: Schema.optionalKey(PeerContextSchema),
+    taSignals: Schema.optionalKey(TaSignalsContextSchema),
   }),
 })
 export type XenonJevCandidateState = typeof XenonJevCandidateStateSchema.Type
@@ -346,6 +353,7 @@ export type XenonJevCandidateState = typeof XenonJevCandidateStateSchema.Type
 export const buildXenonCandidateState = (
   input: XenonFeatureInputs,
   chartAssetKey: string,
+  options?: { readonly openingMomentumPairLabel?: boolean },
 ): Result.Result<XenonJevCandidateState, JevContractError> =>
   Result.gen(function* () {
     if (!V59_CHART_ASSET_KEY_PATTERN.test(chartAssetKey)) {
@@ -372,7 +380,7 @@ export const buildXenonCandidateState = (
         new JevContractError({ message: 'v59 Xenon feature inputs must be finite and within domain bounds' }),
       )
     }
-    const { sleeveFamily, basketRole, sessionWindow } = yield* mapXenonTagToSemantics(input.tag)
+    const { sleeveFamily, basketRole, sessionWindow } = yield* mapXenonTagToSemantics(input.tag, options)
     const sectorCluster: XenonSectorCluster = portfolioRiskClusterForSymbol(input.symbol) ?? 'OTHER'
     const candidateState = {
       symbol: input.symbol,
@@ -389,6 +397,11 @@ export const buildXenonCandidateState = (
         liquidityTier: bucketXenonLiquidityTier(input.symbol, input.dvol10Usd, input.tobUsd),
         spreadCondition: bucketXenonSpreadCondition(input.spreadBps, input.wideRecovered),
         stopWidthBucket: bucketXenonStopWidth(input.stopBps),
+        ...(input.observedMarket === undefined ? {} : { observedMarket: input.observedMarket }),
+        ...(input.marketContext === undefined ? {} : { marketContext: input.marketContext }),
+        ...(input.tapeContext === undefined ? {} : { tapeContext: input.tapeContext }),
+        ...(input.peerContext === undefined ? {} : { peerContext: input.peerContext }),
+        ...(input.taSignals === undefined ? {} : { taSignals: input.taSignals }),
       },
     }
     return yield* Schema.decodeUnknownResult(

@@ -12,6 +12,45 @@ import {
 import { strictParseOptions } from '../../schemas'
 
 export const xenonIntradayCoreStrategyName = 'xenon-intraday-core' as const
+export const XENON_BASE_RISK_MULTIPLIER = 1 as const
+export const XENON_TRIPLE_RISK_MULTIPLIER = 3 as const
+export type XenonRiskMultiplier = typeof XENON_BASE_RISK_MULTIPLIER | typeof XENON_TRIPLE_RISK_MULTIPLIER
+
+export interface XenonEffectiveSizingLimits {
+  readonly riskMultiplier: XenonRiskMultiplier
+  readonly riskBudgetBps: number
+  readonly f1EquityCapUsd: number
+  readonly p2EquityCapUsd: number
+  readonly f3EquityCapUsd: number
+  readonly etfCapUsd: number
+  readonly f1NetBudgetEquityFraction: number
+  readonly f1GrossBudgetEquityFraction: number
+  readonly f3W1bGrossBudgetEquityFraction: number
+  readonly f3W1bNetBudgetEquityFraction: number
+  readonly p2NetBudgetEquityFraction: number
+}
+
+/**
+ * Resolves non-compounding runtime sizing limits once from an immutable base policy.
+ * Historical policy objects, schemas, and hashes remain unchanged.
+ */
+export const resolveXenonEffectiveSizingLimits = (
+  policy: XenonIntradayCorePolicy,
+  riskMultiplier: XenonRiskMultiplier = XENON_BASE_RISK_MULTIPLIER,
+): XenonEffectiveSizingLimits =>
+  Object.freeze({
+    riskMultiplier,
+    riskBudgetBps: policy.riskBudgetBps * riskMultiplier,
+    f1EquityCapUsd: policy.f1EquityCapUsd * riskMultiplier,
+    p2EquityCapUsd: policy.p2EquityCapUsd * riskMultiplier,
+    f3EquityCapUsd: policy.f3EquityCapUsd * riskMultiplier,
+    etfCapUsd: policy.etfCapUsd * riskMultiplier,
+    f1NetBudgetEquityFraction: 0.96 * riskMultiplier,
+    f1GrossBudgetEquityFraction: 1.75 * riskMultiplier,
+    f3W1bGrossBudgetEquityFraction: 1.75 * riskMultiplier,
+    f3W1bNetBudgetEquityFraction: 0.95 * riskMultiplier,
+    p2NetBudgetEquityFraction: 0.96 * riskMultiplier,
+  })
 export const rollingXenonSchedule = Object.freeze({
   firstMinute: 45,
   intervalMinutes: 15,
@@ -84,6 +123,30 @@ export const isRollingXenonMinute = (minute: number, totalMinutes?: number) =>
   minute >= rollingXenonSchedule.firstMinute &&
   minute < maxRollingXenonMinuteExclusive(totalMinutes) &&
   minute % rollingXenonSchedule.intervalMinutes === 0
+
+export const xenonFlattenMinute = (totalMinutes: number): number =>
+  totalMinutes - commonRules.hardFlatBeforeCloseMinutes
+
+export const xenonP2ExitMinute = (totalMinutes: number): number =>
+  Math.min(commonRules.p2MidExitMinute, xenonFlattenMinute(totalMinutes) - 5)
+
+export const xenonWaveBaseHoldMinutes = (tag: string): number =>
+  tag === 'F3_W1B_ETF' ? 90 : tag.startsWith('P2_') ? commonRules.p2MidHoldMinutes : commonRules.preNoonHoldMinutes
+
+export const effectiveXenonHoldMinutes = (input: {
+  readonly tag: string
+  readonly effectiveMinute: number
+  readonly totalMinutes: number
+}): number => {
+  const baseHold = xenonWaveBaseHoldMinutes(input.tag)
+  if (!Number.isInteger(input.effectiveMinute) || !Number.isInteger(input.totalMinutes) || input.totalMinutes <= 0) {
+    return 0
+  }
+  const exitMinute = input.tag.startsWith('P2_')
+    ? xenonP2ExitMinute(input.totalMinutes)
+    : xenonFlattenMinute(input.totalMinutes) - 1
+  return Math.max(0, Math.min(baseHold, exitMinute - input.effectiveMinute))
+}
 
 const expectedCandidateSymbols = v52EquityMarketProfile.candidateSymbols
 

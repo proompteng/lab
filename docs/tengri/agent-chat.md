@@ -22,9 +22,11 @@ signed GitHub subject and the server-owned `MicroVM` owner hash.
 ## User flow
 
 1. The desktop opens the Tengri window for the active microVM.
-2. The BFF reads the guest's Codex account state. If the user is not authenticated, it also reads any active
-   ChatGPT device-code login from Nanoagent. A browser reconnect keeps the same code and original expiry; only an
-   explicit restart invalidates that attempt.
+2. The BFF reads the guest's Codex account state without forcing a token refresh. **Retry** appears after two
+   seconds and cancels the previous check. Each login status read has a seven-second gRPC deadline and a
+   nine-second browser deadline. A timeout on the initial check leaves the user on the retry screen. If Codex reports a signed-out
+   account, Tengri looks for an active ChatGPT device login in Nanoagent. Reconnecting or retrying preserves
+   the original device code and expiry. Only an explicit restart invalidates that attempt.
 3. Nanoagent persists the resulting Codex login under the PVC-backed user home. Tengri does not inject or share an
    `OPENAI_API_KEY`.
 4. The first message creates a thread. The browser keeps the selected thread ID in `tengri-thread:${agentId}`;
@@ -76,11 +78,7 @@ resources and live updates require the server. A historical link alone never lau
   Describe the change and send when ready. The selection includes no page text or form values.
 - Hide the preview or return to chat to keep the page mounted. Closing the preview, switching conversations or
   signing out releases its browser session. Closing the pane leaves the development server running.
-- Clicking, tapping and typing in the app count as workspace activity. Automatic preview refreshes and background
-  connection renewals leave the idle timer unchanged. Open **Settings → Power & Sleep** to see the current
-  interval, last reported activity and next scheduled idle check. Work in progress can defer the check.
-  The sleeping screen reports inactivity only when the controller recorded an idle stop for this runtime.
-  A saved interval or a past deadline alone cannot establish why a workspace stopped.
+- Your workspace keeps running when idle. You can close the preview and return later.
 - Live changes use the development server's own hot reload support. For a static server, use **Reload preview**.
   If the server stops, the preview briefly retries the current route while you restart it. Choose **Retry preview**
   to try again immediately. If a local stylesheet or script fails to load, the page stays open with a reload option.
@@ -95,8 +93,7 @@ files. When no build is ready, **Ask Codex to prepare** sends a build request an
 The workspace owner controls publishing. **Live** opens the link and copy button. A new build from the
 same entry file offers **Update** and keeps the address. A failed or stale update leaves the current
 site online. To revoke the link, open **Live** or **Apps** and confirm **Unpublish**. Publishing
-again after removal creates a different address. The sleeping workspace screen also offers **Published apps**
-without waking the workspace. Sleep preserves published sites. Deleting the workspace removes its sites and files.
+again after removal creates a different address. Deleting the workspace removes its sites and files.
 
 For a standalone HTML document, call `tengri_preview.show_app` with `snapshot` as described above.
 For a multi-file app, run the production build and supply `buildDir` instead, for example
@@ -133,6 +130,31 @@ Check your profile and Codex connection, choose how Enter sends messages and tog
 These chat preferences stay in this browser. **Back to app** returns to the draft and tools.
 Use the desktop’s **System Settings** for workspace power, storage and other OS preferences.
 
+### Verify a release
+
+In chat, open **Settings → Versions**. **Check again** refreshes the comparison without changing your workspace.
+
+- **Desktop** compares this tab with the release currently served. Save drafts before reloading.
+- **Server** compares the controller with the desktop release. They can differ during a rollout.
+- **Workspace** compares your assigned image with the default for new workspaces. **Assigned version**
+  means the controller could not confirm the running image. A difference alone does not imply an upgrade.
+
+**Copy report** includes the full build IDs and work status. It omits account and workspace identifiers,
+file contents, prompts and drafts. Compare the IDs with the [promoted release](../release-automation.md)
+to verify deployment. **Draft in chat** adds the report to your draft for you to review and send.
+
+Before [planned maintenance](operations.md#replacing-a-claimed-guest-while-retaining-its-home),
+finish active work and save changes across sessions. To check a chat after an image change:
+
+1. Reopen a saved conversation. Expand **Chat recovery** and choose **Save check**.
+2. After maintenance, reload the desktop in the same browser profile. Reopen that chat and load earlier
+   messages if needed. Return to **Versions**.
+3. **Verified** means the new session found the saved message on the same storage with the expected image
+   and matching desktop and server versions. Check files separately, then choose **Clear check**.
+
+The check stores image digests and hashes of the home binding, session and a message identifier locally.
+Clearing browser storage removes it. It saves no message content.
+
 ### Use the right pane
 
 Click **+** to open a new tab alongside the preview. Search for a workspace file or enter a web address.
@@ -143,6 +165,7 @@ browser without entering a URL or checks for running apps again.
 - **Terminal** starts a shell in this workspace. Switching tabs keeps the session running.
 - **Side chat** starts a separate conversation with the same agent. Returning to the original tab preserves its draft.
 - **Page** edits a Markdown file. Preview it before saving to the workspace. Saving checks for changes on disk.
+- **Code review** opens the GitHub review inbox. Paste a pull request link or enter `owner/repo#123`.
 - **Files** opens a reader alongside the conversation. Expand folders in **All files** or filter the
   workspace by name. Selecting a file opens it in a tab. Use the folder button to hide or reopen the tree.
   Read highlighted source, switch Markdown between source and preview, or inspect images and media.
@@ -151,6 +174,37 @@ browser without entering a URL or checks for running apps again.
 
 Switch tools with the arrow keys on the tab strip. Close a selected tab with Delete or the **×** inside
 its tab. Use the outer **×** to close the pane and its sessions. Hide it from the chat header to keep them open.
+
+### Review a GitHub pull request
+
+Choose the **Code review** icon between **Apps** and **Settings**, use **+** in the right pane or click a GitHub pull request link in a
+message. Each pull request opens in its own tab. Links to a file, line, discussion or checks return to that
+location in the same tab. Use **… → Pin pull request** to keep a shortcut in the sidebar and inbox.
+
+- **Overview** shows the description, activity, reviewers, checks, labels and related pull requests.
+  Use the comment count to focus on discussion. Search or filter activity to find a decision or a commit.
+- **Diff** shows the changes side by side when there is room. Switch to a unified view, wrap lines or
+  open the file tree from the toolbar. Search filenames or patch text with Command+F or Ctrl+F while
+  focused in the diff. Expand gaps to read unchanged lines from the reviewed file. The checkbox marks
+  a file as viewed and collapses its diff. Click its name to expand it while keeping the checkmark.
+  Unchecking the box also expands the file. The marks stay on this device and reset with each new revision.
+- **Review with Codex** appends a review request with the commit ID to your chat draft. Edit it before
+  sending. Set reusable guidance under **Tengri settings → Code review** or with the gear in the inbox.
+  The review stays in chat. You decide what feedback to send to GitHub.
+
+You can open public pull requests without connecting. Choose **Connect to GitHub** to see requests
+assigned to you or your team, your own open PRs, and private
+repositories you can access. This uses the existing GitHub CLI in a temporary workspace terminal. If needed,
+run `gh auth login` in **Terminal** with the same GitHub account you use for Tengri. Each request verifies
+that the accounts match. GitHub credentials stay in the workspace. Disconnect in the inbox or close the pane
+to end the connection.
+
+To post, use **Leave a comment**, the line comment control, **Reply** or **Submit review**. The last one
+lets eligible reviewers approve or request changes. Review decisions and new line comments check the
+head commit again before sending. If it changed, refresh and recheck the diff first. After an interrupted
+submission, check GitHub before sending again. Reactions and label actions also update GitHub.
+Unsent comments are kept in the open tab. Pins, viewed markers and instructions are saved in this
+browser for the current account and workspace.
 
 ### Develop Tengri inside Tengri
 
@@ -171,12 +225,43 @@ the same control again. Stop the development preview with Ctrl+C.
 
 To exercise real chat rendering with local sample history, start
 `bun run --cwd apps/landing dev:preview 4173 --examples` and open `localhost:4173/examples`.
-Choose **Preview and publish**, **Build report** or **Interactive replies** in the inner sidebar.
+Choose **Preview and publish**, **Build report**, **Interactive replies** or **Review a pull request** in the inner sidebar.
+The review example opens `studio/sunrise#42` with a discussion, a failed check and a two-file diff. Use it
+to check the review UI, including unsent replies, without a live repository or a GitHub CLI session.
 Open **Files** and select `beacon-bay/src/light.ts` to try the reader with a sample project.
-The special route and the three conversations exist only in this development mode. To inspect the
+The special route and these conversations exist only in this development mode. To inspect the
 first sample, use `inspect_app` with `{"port":4173,"path":"/examples","selector":"[data-reply=checklist]","width":365,"height":780,"deviceScaleFactor":2}`.
 The scale controls screenshot density. Measurements still use CSS pixels. On older guests run
 `bun run --cwd apps/landing inspect:preview --examples --selector '[data-reply="cards"]' --scale 2`.
+
+Open `localhost:4173/examples/review` and select **Keep the horizon level** to try the review panel. In **Diff**,
+mark a file as viewed to collapse it. You can reopen the file without clearing its checkmark. The sample uses
+local data and cannot post feedback to GitHub.
+
+Open `localhost:4173/examples/versions` to rehearse a guest image mismatch. The release identifiers in this
+example are synthetic. Try **Draft in chat** to inspect the report without sending anything. Use the outer
+desktop’s **Settings → Versions** to check your own workspace.
+
+### Check the desktop before and after release
+
+With the development preview running, use `bun run --cwd apps/landing check:workspace`.
+Pass `--port 4174` if you used a different port. The command needs the Tengri Chromium runtime
+or Playwright Chromium. It checks the preview header first so a different local server is easy to spot.
+
+After [release promotion](../release-automation.md), run
+`bun run --cwd apps/landing check:workspace --release <full-merge-commit>` with the 40-character
+commit selected for the desktop. It checks the revision on the public HTML before, during and after
+the tests. A missing marker, a different revision or a skipped scenario fails the check.
+On failure, inspect the diagnostic directory printed by the command. Successful runs clean up their
+temporary results.
+
+Each scenario opens a fresh browser context. The runner reads desktop HTML and assets anonymously,
+then serves them to the browser on an isolated origin. The sign-in screens, retry after a hung login,
+recovered approval, generated image, publish dialog and review submission all run against test data.
+No external login, app publication or GitHub post takes place. The checks establish how the desktop
+handles those interactions. For the real gateway, guest and published files, also check the
+**Tengri desktop browser** workflow on the same merge commit. Its disposable guest publishes a test
+site, opens the built page and removes the publication.
 
 ## Interactive responses
 
@@ -230,9 +315,8 @@ Terminal and Codex operate in a guest with a writable operating-system root and 
 filesystems, and configure guest networking. Codex uses `danger-full-access`; the Firecracker VM provides the isolation
 boundary around guest administration.
 
-The root filesystem has 1.5 GiB capacity. Snapshot sleep/resume preserves root changes and guest processes while releasing
-resident guest RAM. A fenced cold replacement resets the root from the image. Home and `/workspace` use the retained
-32 GiB PVC, including Codex credentials, threads, and installed tools. Ordinary sleep keeps the claimed runtime image.
+The root filesystem has 1.5 GiB capacity. A snapshot restore preserves root changes and guest processes. A fenced cold replacement resets the root from the image. Home and `/workspace` use the retained
+32 GiB PVC, including Codex credentials, threads, and installed tools.
 
 ## API path
 
@@ -260,8 +344,7 @@ The public browser surface uses strict action schemas rather than exposing arbit
 
 Caller-supplied IDs and prompts are bounded and validated at the BFF and control-plane boundaries. Accepted inputs
 and controls retain their UUID across retries. Restate owns their orchestration; the guest records native intent before
-IPC and returns the committed result for an identical retry. The worker waits for truthful guest readiness and never
-wakes an explicitly sleeping workspace. Image inputs are staged by content hash before admission and revalidated by the
+IPC and returns the committed result for an identical retry. The worker waits for an authorized, ready workspace. Image inputs are staged by content hash before admission and revalidated by the
 worker before native dispatch. A retry recovers an existing accepted run before contacting the guest.
 
 ## Concurrent conversation ownership
@@ -277,8 +360,8 @@ allows concurrent active turns, and Nanoagent already tracks active turns by thr
 key, while independent run workflows can execute concurrently; see the
 [Rust SDK object contract](https://docs.rs/restate-sdk/0.12.1/restate_sdk/attr.object.html).
 
-The workspace object now maps each conversation to its claim and submitting principal. Active-run recovery returns only the caller's runs, while other principals' claims still prevent duplicate work in their conversations. Stop is stored under its exact run ID, and the sleep
-fence holds all active run IDs under the existing resource-version CAS. Independent conversations therefore share
+The workspace object now maps each conversation to its claim and submitting principal. Active-run recovery returns only the caller's runs, while other principals' claims still prevent duplicate work in their conversations. Stop is stored under its exact run ID, and the run
+pin holds all active run IDs under the existing resource-version CAS. Independent conversations therefore share
 the workspace without sharing execution or cancellation ownership. They still share files under `/workspace`;
 concurrent edits to the same file have the same conflict risk as parallel terminals.
 
@@ -302,10 +385,9 @@ for protocol 10; draining old runs and pending-operation fences precedes the ret
 - Lost native acceptance is reconciled by the persisted Codex client message ID without resubmitting. An outcome that
   cannot be established remains `needs_reconciliation` and blocks another run in that conversation. A workflow cannot make opaque
   shell or browser effects transactional.
-- Active runs and automatic idle sleep compete through one UID/resourceVersion CAS. The sleep fence holds the set of
-  admitted run IDs; completing one removes only its own ID. The VM stays awake while any run remains.
-  Explicit sleep, removal and revocation retain authority. Snapshot sleep preserves the process, so Stop stays
-  pending until the resumed exact turn confirms interruption; completed Ofz removal can close an abandoned run.
+- The active run annotation records admitted run IDs. Each run removes only its own ID on completion.
+  During an access pause, Stop waits for the guest to confirm interruption of the same turn. Completed Ofz
+  removal can close an abandoned run.
 - Event sequence numbers are monotonic per Nanoagent process. The browser reconnects with its last accepted sequence.
 - Nanoagent retains a bounded replay window. Each thread snapshot carries the event sequence captured atomically when
   the app-server response is received. The browser drops snapshot-covered events and merges only events after that
@@ -418,8 +500,8 @@ The live acceptance path runs only after the GitOps rollout described in
 5. Exercise one advertised approval decision, steer or interrupt a running turn, and reload Chrome during a turn to
    prove replay and thread recovery.
 6. Read the changed file in Finder, Code, and Terminal to prove all surfaces share the same guest filesystem.
-7. Sleep and resume the agent; verify the VMM exited during sleep, then verify the same shell PID, Codex account,
-   thread, root edits, and home files. Measure authenticated creation/resume through file, terminal, and Codex readiness.
+7. Leave the workspace idle beyond the previous timeout. Reopen it and verify the same runtime epoch,
+   shell PID, Codex account, thread, root edits and home files. Verify an access pause separately.
 
 Do not substitute fixture output, a manually created Pod, a privileged launcher, or a permanent canary DaemonSet for
 this acceptance path.

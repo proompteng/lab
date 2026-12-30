@@ -104,12 +104,19 @@ disabled. Absent both `BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL` and `BAYN_NATIVE_ARRIV
 runs until worker shutdown. Historical research can use original delivery files that were exported from these tables,
 preserving consumer order, bytes, and availability times.
 
-The projection retains 391 equity bar minutes (121 for crypto), 512
-quote/trade updates and 64 feature revisions per symbol, plus 256 rejections per partition. Discarded rejection cutoffs
-remain partition-specific: liquidation checks quote partitions, while entry and feature selection check all partitions.
-Windows that need the applicable discarded rejection history fail verification. Liquidation checks quote retention
-for its requested held symbols independently of other symbols and bar/trade history; an observation older than a
-required symbol's retained quote history fails.
+The projection retains 391 equity bar minutes (121 for crypto), four revisions per minute, 512 quote and trade updates
+each, and 64 feature revisions per symbol. Valid historical bars older than a full window advance the consumer offset
+and keep their accepted capture disposition for exact replay. They leave the retained bars unchanged and trigger no
+data wakeup. A query starting before the oldest minute in a full window cannot distinguish discarded observations
+from genuine IEX gaps. It fails verification even when sparse bars are allowed.
+
+Eviction checks follow the requested symbols and inputs. Liquidation requires quote history. Entry pricing checks
+quotes and trades. Protection, breadth and checkpoint queries check bar revisions within the requested range and
+non-optional quotes. Entry decisions also check trade history. An observation between a discarded tick and the first
+retained arrival cannot recover the original evidence. Unrelated evictions leave the cut usable.
+
+Rejections retain the latest 256 records per partition. Liquidation checks quote partitions, while entry and feature
+selection check all input partitions. A query overlapping discarded rejection history fails verification.
 Reassignment discards the old projection. One scoped supervisor owns the client. Connection attempts are bounded;
 after exhaustion it retries after a 30-second cooldown without waiting for a strategy read. Reads and status checks
 cannot launch a client. Scope closure cancels both consumption and scheduled reconnection, then closes the client.
@@ -171,6 +178,15 @@ remain unavailable at the requested observation. A fresh diagnostic consumer can
 arrival times; use retained original capture evidence for historical availability claims. The image
 check loads this command with `--help` and runs `--codecs` to round-trip gzip, Snappy, LZ4 and Zstd from the
 finished image without network access.
+
+Each symbol's `completed5sOrderFlow` lists quote and trade bucket starts separately. A bucket must have closed,
+and all ticks used by its deltas (including the previous quote or trade) must have been ingested and delivered by
+the observation. The projection retains at most 12 nonempty buckets per side, including any open bucket. Missing
+intervals stay missing. These timestamps show coverage of observed updates, not a complete exchange feed.
+
+The live candidate snapshot carries this flow outside its manifest. Jev v59 (Xenon) records the trailing trade
+range for entry pricing when available, but does not automatically record `hftOfiBuckets`. A missing field alone
+does not establish a stream outage. The compacted latest rows cannot reconstruct the original order flow.
 
 Historical probes may need to consume a large retained backfill whose Kafka timestamps reflect recent publication.
 Use `--bootstrap-timeout-seconds 7200` with `--query` to allow two hours for that read-only bootstrap. The default
@@ -281,7 +297,7 @@ Bar history retains at most four winning revisions for each of 391 equity minute
 ## Technical indicator evidence
 
 `BAYN_KAFKA_TECHNICAL_FEATURES_TOPIC=torghut.technical-features.v1` subscribes the same scoped consumer to Dorvud's
-`dorvud.technical-feature.v1` messages. The definition is `dorvud.technical-indicators-1m.v1`. The producer publishes
+`dorvud.technical-feature.v1` messages. The definition is `dorvud.technical-indicators-1m.v2`. The producer publishes
 EMA 12/26, MACD/signal/histogram, RSI 14, Bollinger bands 20, five-minute/session weighted close and source VWAP,
 and volatility over 60 log returns. Each scalar carries its own readiness and explicit units. Bayn validates the
 versioned definition, payload hash, identity, session bounds, source references, readiness and numeric domains.
@@ -295,16 +311,16 @@ snapshot. Recorded live and simulated snapshots reproduce this evidence and reje
 The selected market source owns the optional topic. Sharing a consumer with equities does not attach their technical
 topic to a crypto snapshot or its bootstrap evidence.
 
-An observed replacement supersedes an older technical receipt for the same session and window, even if its raw
-correction has not arrived yet. Selection and diagnostics leave that window unavailable until the replacement
-matches; earlier observations still use only the revisions available at that time.
+Bayn compares revisions for the same session and minute using the input bars' ingestion times, partitions and offsets.
+An older replay or a subset of the same inputs cannot displace a correction. A genuine replacement whose raw bars
+have yet to arrive leaves the window unavailable. Earlier decisions retain the evidence available at their cutoff.
+The projection keeps up to four revisions per minute and up to 64 receipts per symbol.
 
-Missing, late, mismatched or malformed technical input remains unavailable. It cannot authorize a baseline entry or
-invalidate otherwise accepted raw and rolling inputs. A technical rejection invalidates older optional receipts until
-a later distinct valid snapshot arrives. Optional receipt and rejection retention is bounded. The existing strategy,
-thresholds, ranking, risk policy and behavior/parameter hashes remain unchanged; these indicators are retained evidence
-for subsequent strategy research, not a new claimed trading edge. The original input-cut shape is retained when the
-optional topic is unconfigured.
+Unsupported or malformed records invalidate older technical receipts until a distinct valid receipt arrives.
+The raw and rolling inputs remain independent. A missing scalar stays unknown. The optional SPY benchmark uses
+completed bars, so its absence from the candidate receipt list is expected. The Jev order-flow protocol uses
+the verified candidate readings in its compact observed market context. It keeps incomplete indicator coverage
+separate from broken bars. The original input shape is retained when the optional topic is unconfigured.
 
 Frozen replay sources can include `universe.topics.technicalFeatures`. That topic and its retained source bytes are
 bound to the run and reproduced cut. Raw, rolling and technical topics must be distinct. Rolling regeneration binds

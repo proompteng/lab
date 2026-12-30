@@ -1,6 +1,9 @@
 'use client'
 
-import { ChevronLeft, Expand, Minimize, X } from 'lucide-react'
+import { ChevronLeft, Expand, Minimize, X, GitMerge, GitPullRequest, GitPullRequestClosed } from 'lucide-react'
+import dynamic from 'next/dynamic'
+import type { TengriUser } from '@/lib/tengri/types'
+import type { ReviewConnection } from './review/client'
 import { useCallback, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import type { AppPreviewTarget } from '@/lib/tengri/app-preview'
 import { ChromeApp } from './chrome-app'
@@ -17,6 +20,14 @@ import { WorkspacePage } from './workspace-page'
 import type { BrowserNavigation, SideTool, WorkspaceTab } from './workspace-tools-model'
 import styles from './workspace-tools.module.css'
 
+const ReviewPanel = dynamic(() => import('./review/panel').then((module) => module.ReviewPanel), {
+  loading: () => (
+    <div className="m-auto text-sm text-zinc-400" role="status">
+      Opening code review…
+    </div>
+  ),
+})
+
 export function WorkspaceTools(props: Parameters<typeof ToolPanels>[0]) {
   return (
     <WorkspaceFileLinkProvider key={props.agentId} agentId={props.agentId} rememberTabs={false}>
@@ -26,6 +37,9 @@ export function WorkspaceTools(props: Parameters<typeof ToolPanels>[0]) {
 }
 
 function ToolPanels({
+  user,
+  onDraftReview,
+  onPageDirty,
   onOpenCode,
   onSettings,
   changes,
@@ -44,6 +58,9 @@ function ToolPanels({
   children,
   sideChat,
 }: {
+  user: TengriUser
+  onDraftReview: (text: string) => void
+  onPageDirty: (dirty: boolean) => void
   onOpenCode?: (path: string) => void
   onSettings: OpenSettings
   changes: ReadonlyMap<string, string>
@@ -63,6 +80,8 @@ function ToolPanels({
   sideChat: (active: boolean) => ReactNode
 }) {
   const { tab, setTab } = preview
+  const { reviews, openReview } = preview
+  const [connection, setConnection] = useState<ReviewConnection>()
   const [tools, setTools] = useState<SideTool[]>([])
   const [navigation, setNavigation] = useState<BrowserNavigation>()
   const { openFile, closeFile, files, activePath } = useWorkspaceResources()
@@ -146,6 +165,40 @@ function ToolPanels({
       })
     }
   }
+  for (const review of reviews.tabs) {
+    const selected = tab === 'review' && reviews.selected === review.id
+    const Icon =
+      review.status === 'Merged' ? GitMerge : review.status === 'Closed' ? GitPullRequestClosed : GitPullRequest
+    tabs.push({
+      id: 'review:' + review.id,
+      label: review.title,
+      title: review.pr ? review.id + ' · ' + review.title : review.title,
+      icon: (
+        <Icon
+          aria-hidden
+          color={
+            review.status === 'Merged'
+              ? '#c89afd'
+              : review.status === 'Closed'
+                ? '#ff827e'
+                : review.status === 'Open'
+                  ? '#70d779'
+                  : undefined
+          }
+        />
+      ),
+      active: selected,
+      select: () => openReview(review.pr),
+      close: () => {
+        reviews.close(review.id)
+        if (!selected) return
+        const index = tabs.findIndex((item) => item.active)
+        const neighbor = tabs[index + 1] ?? tabs[index - 1]
+        if (neighbor) neighbor.select()
+        else choose('start')
+      },
+    })
+  }
   if (tab === 'start') add('start')
   return (
     <>
@@ -190,6 +243,7 @@ function ToolPanels({
           onApp={onApp}
           onSettings={onSettings}
           onOpen={open}
+          onReview={openReview}
           onFile={(entry) => {
             if (entry.directory) {
               setFolder({ path: entry.path })
@@ -200,6 +254,33 @@ function ToolPanels({
         />
       )}
       {preview.target && <div className={tab === 'app' ? styles.panel : 'hidden'}>{children(browse)}</div>}
+      {reviews.tabs.map((review) => (
+        <div
+          key={review.id}
+          className={tab === 'review' && reviews.selected === review.id ? styles.panel : 'hidden'}
+          role="region"
+          aria-label="Code review panel"
+        >
+          <ReviewPanel
+            tab={review}
+            selected={tab === 'review' && reviews.selected === review.id}
+            agentId={agentId}
+            user={user}
+            onDescribe={reviews.describe}
+            onOpen={openReview}
+            connection={connection}
+            onConnect={(account) => {
+              setConnection(account)
+              if (!account) {
+                // Clear private data and the tab titles when signing out.
+                reviews.clear()
+                openReview()
+              }
+            }}
+            onDraft={onDraftReview}
+          />
+        </div>
+      ))}
       {tools.map((tool) => {
         const focused = active && preview.visible && tab === tool
         return (
@@ -221,7 +302,7 @@ function ToolPanels({
             ) : tool === 'chat' ? (
               sideChat(focused)
             ) : tool === 'page' ? (
-              <WorkspacePage agentId={agentId} />
+              <WorkspacePage agentId={agentId} onDirty={onPageDirty} />
             ) : (
               <ChromeApp
                 agentId={agentId}

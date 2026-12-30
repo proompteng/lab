@@ -28,7 +28,7 @@ import {
 import { makeNativeArrivalStore, streamNativeArrivalChunkPage, readNativeArrivalEpoch } from './native-arrival-postgres'
 import { nativeArrivalPostgresFailure } from './native-arrival-postgres.test-support'
 import { PostgresClientLive } from './postgres-client'
-import { postgresMigrations } from './postgres-migrations'
+import { PostgresMigrationsLive, postgresMigrations } from './postgres-migrations'
 import { readValuationQuotes } from '../system-assessment/valuation-quotes'
 import { registrationFixture } from '../system-assessment/fixtures.test-support'
 import { resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
@@ -44,12 +44,10 @@ const readNativeArrivalChunks = (sql: PgClient.PgClient, captureId: string, afte
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn@127.0.0.1:55436/bayn_native_arrival_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
+const postgres = (url: string) => ({ url: Redacted.make(url), tls: false, caPath: '/unused' })
 const makeRuntime = (url: string, operationTimeoutMs: number) =>
   ManagedRuntime.make(
-    PostgresClientLive({
-      operationTimeoutMs,
-      postgres: { url: Redacted.make(url), tls: false, caPath: '/unused' },
-    }).pipe(Layer.provideMerge(NodeServices.layer)),
+    PostgresClientLive({ operationTimeoutMs, postgres: postgres(url) }).pipe(Layer.provideMerge(NodeServices.layer)),
   )
 const chunk = (ordinal: number, previousHash: string | null) =>
   Result.getOrThrow(
@@ -61,14 +59,15 @@ describePostgres('PostgreSQL native arrival retention', () => {
   let database: PostgresTestDatabase
   let runtime: ReturnType<typeof makeRuntime>
   beforeAll(async () => {
-    template = await prepareClonedPostgres(testUrl, async (url) => {
-      const initializer = makeRuntime(url, 5000)
-      try {
-        await initializer.runPromise(postgresMigrations)
-      } finally {
-        await initializer.dispose()
-      }
-    })
+    // Run schema setup on the startup connection and reserve part of the 15s hook for teardown.
+    template = await prepareClonedPostgres(testUrl, (url) =>
+      Effect.runPromise(
+        Effect.void.pipe(
+          Effect.provide(PostgresMigrationsLive({ postgres: postgres(url) }).pipe(Layer.provide(NodeServices.layer))),
+          Effect.timeout('10 seconds'),
+        ),
+      ),
+    )
   })
   beforeEach(async () => {
     database = await template.clone()
@@ -379,6 +378,240 @@ describePostgres('PostgreSQL native arrival retention', () => {
           expect(end?.['payload']).toMatchObject({ status: 'STOPPED', durableConsumerSequence: 2 })
         }),
       )
+    },
+  )
+
+  test.each([
+    ['connection', 'pre-commit'],
+    ['connection', 'post-commit'],
+    ['statement-timeout', 'pre-commit'],
+    ['statement-timeout', 'post-commit'],
+    ['57P03', 'pre-commit'],
+    ['57P03', 'post-commit'],
+  ] as const)(
+    'a lost %s %s end seal recovers within the 5-second finalizer deadline and seals STOPPED',
+    async (failure, phase) => {
+      let endAttempts = 0
+      const capture = await runtime.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const sql = yield* PgClient.PgClient
+            const disconnected =
+              failure === '57P03'
+                ? yield* nativeArrivalPostgresFailure(failure)
+                : new SqlError({
+                    reason:
+                      failure === 'connection'
+                        ? new ConnectionError({
+                            cause: new Error('PostgreSQL connection exceeded its inactivity deadline'),
+                            message: 'PgConnection: Socket error',
+                            operation: 'query',
+                          })
+                        : new StatementTimeoutError({
+                            cause: new Error('canceling statement due to statement timeout'),
+                            message: 'PgConnection: Query failed',
+                            operation: 'query',
+                          }),
+                  })
+            const baseStore = makeNativeArrivalStore(sql)
+            const flakyEndSql = new Proxy(sql, {
+              get(target, property, receiver) {
+                if (property !== 'withTransaction') return Reflect.get(target, property, receiver)
+                return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+                  Effect.suspend(() => {
+                    if (endAttempts === 0 && phase === 'pre-commit') {
+                      endAttempts++
+                      return Effect.fail(disconnected)
+                    }
+                    return target.withTransaction(effect).pipe(
+                      Effect.tap(() =>
+                        Effect.suspend(() => {
+                          endAttempts++
+                          return endAttempts === 1 && phase === 'post-commit' ? Effect.die(disconnected) : Effect.void
+                        }),
+                      ),
+                    )
+                  })
+              },
+            })
+            const flakyEndStore = makeNativeArrivalStore(flakyEndSql)
+            const capture = yield* makeNativeArrivalJournal(
+              epoch,
+              {
+                begin: baseStore.begin,
+                append: baseStore.append,
+                end: flakyEndStore.end,
+              },
+              { chunkBytes: 1, queueBytes: 1024 * 1024 },
+            )
+            const durable = (sequence: number) =>
+              Effect.gen(function* () {
+                while (capture.status().durableConsumerSequence < sequence) {
+                  expect(capture.status()).toMatchObject({ status: 'RECORDING', failure: null })
+                  yield* Effect.sleep('10 millis')
+                }
+              }).pipe(Effect.timeout('2 seconds'))
+            yield* capture.observe(observation(1))
+            yield* durable(1)
+            yield* capture.observe(observation(2))
+            yield* durable(2)
+            expect(endAttempts).toBe(0)
+            return capture
+          }),
+        ),
+      )
+      expect(endAttempts).toBe(2)
+      expect(capture.status()).toMatchObject({
+        status: 'STOPPED',
+        observedConsumerSequence: 2,
+        durableConsumerSequence: 2,
+        failure: null,
+      })
+      await runtime.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          const first = chunk(0, null)
+          const second = chunk(1, first.contentHash)
+          const [end] = yield* sql`SELECT payload FROM native_arrival_ends WHERE capture_id=${epoch.captureId}`
+          expect(end?.['payload']).toMatchObject({
+            status: 'STOPPED',
+            observedConsumerSequence: 2,
+            durableConsumerSequence: 2,
+            lastChunkHash: second.contentHash,
+          })
+        }),
+      )
+    },
+  )
+
+  test('a PostgreSQL statement timeout rolls back the first end seal, retries, and emits transactional WAL on identical retry', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        let attempts = 0
+        const acknowledgements: { readonly xid: string | null; readonly walAdvanced: boolean }[] = []
+        const timedOut = new Proxy(sql, {
+          get(target, property, receiver) {
+            if (property !== 'withTransaction') return Reflect.get(target, property, receiver)
+            return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+              target.withTransaction(
+                Effect.gen(function* () {
+                  yield* target`SET LOCAL statement_timeout='50ms'`
+                  const [before] = yield* target`SELECT pg_current_wal_insert_lsn()::text AS lsn`.pipe(
+                    Effect.flatMap(Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ lsn: Schema.String })]))),
+                  )
+                  const result = yield* effect
+                  if (++attempts === 1) yield* target`SELECT pg_sleep(0.2)`
+                  const [after] = yield* target`
+                    SELECT pg_current_xact_id_if_assigned()::text AS xid,
+                      pg_current_wal_insert_lsn() > ${before.lsn}::pg_lsn AS "walAdvanced"
+                  `.pipe(
+                    Effect.flatMap(
+                      Schema.decodeUnknownEffect(
+                        Schema.Tuple([
+                          Schema.Struct({ xid: Schema.NullOr(Schema.String), walAdvanced: Schema.Boolean }),
+                        ]),
+                      ),
+                    ),
+                  )
+                  acknowledgements.push(after)
+                  return result
+                }),
+              )
+          },
+        })
+        const first = chunk(0, null)
+        const baseStore = makeNativeArrivalStore(sql)
+        yield* baseStore.begin(epoch)
+        yield* baseStore.append([first])
+        const end = {
+          captureId: epoch.captureId,
+          status: 'STOPPED',
+          observedConsumerSequence: 1,
+          durableConsumerSequence: 1,
+          lastChunkHash: first.contentHash,
+          reason: null,
+          consumerScopeCompleted: true,
+        } as const
+        const store = makeNativeArrivalStore(timedOut)
+        yield* store.end(end)
+        expect(attempts).toBe(2)
+        yield* store.end(end)
+        expect(attempts).toBe(3)
+        expect(acknowledgements).toHaveLength(2)
+        for (const acknowledgement of acknowledgements) {
+          expect(acknowledgement.xid).not.toBeNull()
+          expect(acknowledgement.walAdvanced).toBe(true)
+        }
+        const [stored] = yield* sql`SELECT payload FROM native_arrival_ends WHERE capture_id=${epoch.captureId}`
+        expect(stored?.['payload']).toMatchObject(end)
+      }),
+    )
+  })
+
+  test.each(['prefix-mismatch', 'defect', 'mixed', 'interruption'] as const)(
+    'end recovery fails closed on attempt 1 for non-transient %s',
+    async (failure) => {
+      const first = chunk(0, null)
+      const disconnected = new SqlError({
+        reason: new ConnectionError({
+          cause: new Error('fixture socket disconnected'),
+          message: 'fixture connection lost',
+          operation: 'query',
+        }),
+      })
+      const unrelated = new Error('unrelated seal defect')
+      let attempts = 0
+      const exit = await runtime.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          const baseStore = makeNativeArrivalStore(sql)
+          yield* baseStore.begin(epoch)
+          yield* baseStore.append([first])
+          const broken =
+            failure === 'prefix-mismatch'
+              ? sql
+              : new Proxy(sql, {
+                  get(target, property, receiver) {
+                    if (property !== 'withTransaction') return Reflect.get(target, property, receiver)
+                    return () =>
+                      Effect.suspend(() => {
+                        attempts++
+                        return failure === 'interruption'
+                          ? Effect.interrupt
+                          : failure === 'mixed'
+                            ? Effect.failCause(
+                                Cause.fromReasons([Cause.makeDieReason(disconnected), Cause.makeDieReason(unrelated)]),
+                              )
+                            : Effect.die(unrelated)
+                      })
+                  },
+                })
+          const end = {
+            captureId: epoch.captureId,
+            status: 'STOPPED',
+            observedConsumerSequence: 1,
+            durableConsumerSequence: failure === 'prefix-mismatch' ? 0 : 1,
+            lastChunkHash: first.contentHash,
+            reason: null,
+            consumerScopeCompleted: true,
+          } as const
+          const result = yield* Effect.exit(makeNativeArrivalStore(broken).end(end))
+          expect(yield* sql`SELECT count(*)::int AS count FROM native_arrival_ends`).toEqual([{ count: 0 }])
+          return result
+        }),
+      )
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (failure === 'prefix-mismatch') {
+        expect(attempts).toBe(0)
+      } else {
+        expect(attempts).toBe(1)
+        if (Exit.isFailure(exit)) {
+          if (failure === 'interruption') expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+          if (failure === 'defect' || failure === 'mixed')
+            expect(exit.cause.reasons.some((reason) => reason._tag === 'Die' && reason.defect === unrelated)).toBe(true)
+        }
+      }
     },
   )
 

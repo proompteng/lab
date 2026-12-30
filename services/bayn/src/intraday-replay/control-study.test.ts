@@ -17,7 +17,12 @@ import { OrderSide } from '../execution/contracts'
 import { sha256, canonicalHashV1Result } from '../hash'
 import { nativeJevFixture, nativeJevInference } from '../jev/native.test-support'
 import { JevPurpose } from '../jev/portfolio'
-import { makeExecutionRiskPolicy } from '../execution/risk-policy'
+import {
+  makeExecutionRiskPolicy,
+  makeV7PaperExecutionRiskPolicy,
+  makeV8PaperExecutionRiskPolicy,
+} from '../execution/risk-policy'
+import { activeJevProtocolDocument, jevBehaviorHash } from '../jev/protocol'
 import { ControlExit, ControlPolicy } from './control-portfolio'
 import { EntryTurnoverPolicy } from '../execution/turnover-reserve'
 import { residualShockDefinition } from './residual-shock'
@@ -880,6 +885,46 @@ test('active-build frozen-source control runner produces reproducible hashed inc
       const directory = yield* fs.makeTempDirectoryScoped()
       const arrivals = `${directory}/arrivals.ndjson.gz`
       yield* fs.writeFile(arrivals, compressedControlFixture(retained.body))
+      const inputText = JSON.stringify(input)
+      const receiptText = JSON.stringify({
+        schemaVersion: 'bayn.replay-source-capture.v2',
+        capturedAt: new Date(source.coverageEndMs + 1).toISOString(),
+        origin: 'Independently frozen deterministic capture fixture',
+        coverageStartMs: source.coverageStartMs,
+        coverageEndMs: source.coverageEndMs,
+        marketSources: source.marketSources,
+        positions: source.positions,
+      })
+      yield* fs.writeFileString(`${directory}/input.json`, inputText)
+      yield* fs.writeFileString(`${directory}/receipt.json`, receiptText)
+      const args = [
+        'bun',
+        new URL('../control-study-command.ts', import.meta.url).pathname,
+        '--input',
+        `${directory}/input.json`,
+        '--input-sha256',
+        sha256(inputText),
+        '--arrivals',
+        arrivals,
+        '--source-receipt',
+        `${directory}/receipt.json`,
+        '--source-receipt-sha256',
+        sha256(receiptText),
+        '--output',
+        `${directory}/report.json`,
+      ]
+      const child = yield* Effect.acquireRelease(
+        Effect.sync(() => Bun.spawn(args, { stdout: 'pipe', stderr: 'pipe' })),
+        (process) =>
+          Effect.sync(() => {
+            process.kill()
+          }).pipe(Effect.andThen(Effect.promise(() => process.exited))),
+      )
+      const cliPromise = Promise.all([
+        child.exited,
+        new Response(child.stderr).text(),
+        new Response(child.stdout).text(),
+      ])
       const report = yield* runControlStudy(input, arrivals, receipt, { mode: ControlManagementMode.Mechanical })
       expect(report.risk.maxDailyTradedNotionalMicros).toBe('200000000000')
       expect(report.risk.maxDrawdownMicros).toBe('5000000000')
@@ -951,49 +996,7 @@ test('active-build frozen-source control runner produces reproducible hashed inc
           ),
         ),
       ).toBeTrue()
-      const inputText = JSON.stringify(input)
-      const receiptText = JSON.stringify({
-        schemaVersion: 'bayn.replay-source-capture.v2',
-        capturedAt: new Date(source.coverageEndMs + 1).toISOString(),
-        origin: 'Independently frozen deterministic capture fixture',
-        coverageStartMs: source.coverageStartMs,
-        coverageEndMs: source.coverageEndMs,
-        marketSources: source.marketSources,
-        positions: source.positions,
-      })
-      yield* fs.writeFileString(`${directory}/input.json`, inputText)
-      yield* fs.writeFileString(`${directory}/receipt.json`, receiptText)
-      const args = [
-        'bun',
-        new URL('../control-study-command.ts', import.meta.url).pathname,
-        '--input',
-        `${directory}/input.json`,
-        '--input-sha256',
-        sha256(inputText),
-        '--arrivals',
-        arrivals,
-        '--source-receipt',
-        `${directory}/receipt.json`,
-        '--source-receipt-sha256',
-        sha256(receiptText),
-        '--output',
-        `${directory}/report.json`,
-      ]
-      const child = yield* Effect.acquireRelease(
-        Effect.sync(() => Bun.spawn(args, { stdout: 'pipe', stderr: 'pipe' })),
-        (process) =>
-          Effect.sync(() => {
-            process.kill()
-          }).pipe(Effect.andThen(Effect.promise(() => process.exited))),
-      )
-      const [status, error] = yield* Effect.all(
-        [
-          Effect.promise(() => child.exited),
-          Effect.promise(() => new Response(child.stderr).text()),
-          Effect.promise(() => new Response(child.stdout).text()),
-        ],
-        { concurrency: 3 },
-      )
+      const [status, error] = yield* Effect.promise(() => cliPromise)
       expect({ status, error }).toEqual({ status: 0, error: '' })
       const written = yield* fs.readFileString(`${directory}/report.json`)
       expect(written).toBe(`${JSON.stringify(report, null, 2)}\n`)
@@ -1084,3 +1087,45 @@ test.each([ControlManagementMode.Mechanical])(
   },
   30_000,
 )
+
+test('prepareControlStudy binds v60 strictly to V8 Sandbox and rejects V7, Live, and V8 on legacy v50', () => {
+  const base = frozenControlFixture()
+  const accountId = 'control-study-v60-test'
+  const universe = activeJevProtocolDocument.universe
+  const v8 = Result.getOrThrow(makeV8PaperExecutionRiskPolicy(accountId, universe))
+  const v7 = Result.getOrThrow(makeV7PaperExecutionRiskPolicy(accountId, universe))
+  const v60Build = {
+    ...base.input.backtest.build,
+    strategyBehaviorHash: jevBehaviorHash,
+    strategyParameterHash: Result.getOrThrow(canonicalHashV1Result(activeJevProtocolDocument)),
+  }
+  const v60Input = {
+    ...base.input,
+    riskEnvironment: BrokerEnvironment.Sandbox,
+    backtest: { ...base.input.backtest, build: v60Build },
+  }
+
+  // Omitted riskPolicy on v60 Sandbox resolves V8.
+  const preparedDefault = Result.getOrThrow(prepareControlStudy(v60Input, base.receipt))
+  expect(preparedDefault.risk).toEqual({ ...v8, accountId: preparedDefault.prepared.identity.accountId })
+
+  // Explicit V8 riskPolicy on v60 Sandbox resolves V8.
+  const preparedExplicit = Result.getOrThrow(prepareControlStudy({ ...v60Input, riskPolicy: v8 }, base.receipt))
+  expect(preparedExplicit.risk).toEqual({ ...v8, accountId: preparedExplicit.prepared.identity.accountId })
+
+  // Negatives: v60 rejects V7 and Live; legacy v50 rejects V8.
+  expect(Result.isFailure(prepareControlStudy({ ...v60Input, riskPolicy: v7 }, base.receipt))).toBe(true)
+  expect(
+    Result.isFailure(prepareControlStudy({ ...v60Input, riskEnvironment: BrokerEnvironment.Live }, base.receipt)),
+  ).toBe(true)
+  expect(
+    Result.isFailure(
+      prepareControlStudy({ ...v60Input, riskEnvironment: BrokerEnvironment.Live, riskPolicy: v8 }, base.receipt),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(
+      prepareControlStudy({ ...base.input, riskEnvironment: BrokerEnvironment.Sandbox, riskPolicy: v8 }, base.receipt),
+    ),
+  ).toBe(true)
+})

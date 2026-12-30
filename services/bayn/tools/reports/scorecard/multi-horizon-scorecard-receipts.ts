@@ -12,10 +12,13 @@ import {
 } from '@/src/schemas'
 import {
   AuditEntrySleeve,
-  EntryEvidenceDriftShadowSchema,
   EntrySkipReasonSchema,
-  EvidenceDriftShadowCandidateIdSchema,
+  type FeeSettlementStatus,
+  FeeSettlementStatusSchema,
+  feesSettled,
+  unpostedFeeStatus,
   XenonEntryTagSchema,
+  XenonPolicy,
 } from '@/tools/reports/live-profitability/evidence'
 
 export const AccountId = Schema.String.check(Schema.isPattern(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/))
@@ -58,11 +61,63 @@ export enum AuditAlert {
 const sleeve = Schema.Union([AuditEntrySleeve, Schema.Literal('UNATTRIBUTED')])
 const distribution = { samples: Count, meanBps: bps, medianBps: bps }
 const Distribution = Schema.Struct(distribution)
+const contribution = {
+  policy: Schema.NullOr(XenonPolicy),
+  entries: Count,
+  filledEntries: Count,
+  partiallyFilledEntries: Count,
+  fills: Count,
+  grossRealizedMicros: money,
+  directFeesMicros: UnsignedMicros,
+  afterDirectFeesMicros: money,
+  tradedNotionalMicros: UnsignedMicros,
+}
+const xenonTrading = {
+  byBasket: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        ...contribution,
+        family: Schema.Literals(['F1', 'F3_W1A', 'F3_W1B', 'P2_MID', 'UNATTRIBUTED']),
+        originatingMinute: Schema.NullOr(Count),
+        tags: Schema.Array(XenonEntryTagSchema),
+        entryKind: Schema.Literals([
+          'FIRST_ENTRY',
+          'SAME_SIDE_REENTRY',
+          'OPPOSITE_SIDE_REENTRY',
+          'NO_FILL',
+          'UNATTRIBUTED',
+        ]),
+      }),
+    ),
+  ),
+  byPolicy: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        ...contribution,
+        evaluations: Count,
+        activeAdmitted: Count,
+        activeRejected: Count,
+      }),
+    ),
+  ),
+}
+export const SessionTrading = Schema.Struct({
+  ...xenonTrading,
+  entries: Count,
+  fills: Count,
+  grossRealizedMicros: money,
+  directFeesMicros: UnsignedMicros,
+  unallocatedPostedFeesMicros: Micros,
+  pendingFees: Count,
+  lastCashFeePostedAt: Schema.NullOr(At),
+  feeSettlementStatus: FeeSettlementStatusSchema,
+})
 const metrics = {
   fills: Count,
   realizedMicros: money,
   eodUnrealizedMicros: money,
   directFeesMicros: UnsignedMicros,
+  afterDirectFeesMicros: Schema.optionalKey(money),
   unallocatedPostedFeesMicros: Micros,
   netRealizedMicros: money,
   tradedNotionalMicros: UnsignedMicros,
@@ -154,6 +209,7 @@ const XenonPhaseSummary = Schema.Struct({
   fills: Count,
   grossRealizedMicros: money,
   directFeesMicros: UnsignedMicros,
+  afterDirectFeesMicros: Schema.optionalKey(money),
   tradedNotionalMicros: UnsignedMicros,
 })
 const XenonOpeningPhaseSummary = Schema.Struct({
@@ -185,114 +241,8 @@ const XenonJevFilterSummary = Schema.Struct({
   basketDropped: Count,
   basketDroppedByReason: Schema.Record(StrictNonEmptyStringSchema, Count),
 })
-const XenonP2SingleLegShadowSummary = Schema.Struct({
-  basis: Schema.Literal('ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY'),
-  policyHash: Schema.NullOr(Id),
-  evaluatedEntries: Count,
-  unevaluatedV59Entries: Count,
-  retainedEntries: Count,
-  droppedEntries: Count,
-  revisitedFilledWindowDroppedEntries: Count,
-  revisitedFilledWindowEvaluations: Count,
-  droppedFilledEntries: Count,
-  unattributedDroppedFilledEntries: Count,
-  droppedSymbols: symbols,
-  actualGrossRealizedMicros: money,
-  droppedActualGrossRealizedMicros: money,
-  matchedCounterfactualGrossRealizedMicros: money,
-  matchedCounterfactualGrossDeltaMicros: money,
-  matchedCounterfactualDirectFeesSavedMicros: Schema.NullOr(UnsignedMicros),
-})
-const XenonRealizedPairArmSummary = Schema.Struct({
-  computable: Bool,
-  retainedEntries: Count,
-  droppedEntries: Count,
-  droppedFilledEntries: Count,
-  droppedUnfilledEntries: Count,
-  unattributedDroppedFilledEntries: Count,
-  droppedSymbols: symbols,
-  droppedActualGrossRealizedMicros: money,
-  avoidedLossGrossMicros: Schema.NullOr(UnsignedMicros),
-  foregoneGainGrossMicros: Schema.NullOr(UnsignedMicros),
-  counterfactualGrossRealizedMicros: money,
-  counterfactualGrossDeltaMicros: money,
-  directFeesSavedMicros: Schema.NullOr(UnsignedMicros),
-  counterfactualModeledSessionFeesMicros: Schema.NullOr(UnsignedMicros),
-  modeledSessionFeesSavedMicros: money,
-  counterfactualModeled2027FeesMicros: Schema.NullOr(UnsignedMicros),
-  modeled2027FeesSavedMicros: money,
-  counterfactualNetHoldingPostedFeesMicros: money,
-  counterfactualNetAfterModeledSessionFeesMicros: money,
-  counterfactualNetAfterModeled2027FeesMicros: money,
-  counterfactualGrossExcludingDominantWinnerMicros: money,
-  counterfactualGrossExcludingTopSymbolMicros: money,
-})
-const XenonRealizedPairDeltas = Schema.Struct({
-  p2OverControl: money,
-  reentryOverControl: money,
-  jointOverControl: money,
-  jointOverP2: money,
-  jointOverReentry: money,
-})
-const XenonRealizedPairShadowSummary = Schema.Struct({
-  basis: Schema.Literal('ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY'),
-  p2PolicyHash: Schema.NullOr(Id),
-  reentryPolicyHash: Id,
-  evaluatedV59Entries: Count,
-  missingDecidedAtEntries: Count,
-  unevaluatedP2Entries: Count,
-  nonCausalDecisionEntries: Count,
-  priorSessionCarryPositions: Count,
-  residualOpenPositions: Count,
-  unattributedFills: Count,
-  roundTripDerivationFailed: Bool,
-  preventedReentryUnblockedEntries: Count,
-  p2ReentryWindowInteractionEntries: Count,
-  reentryRejectionByReason: Schema.Record(StrictNonEmptyStringSchema, Count),
-  dominantWinner: Schema.Struct({
-    entryId: Schema.NullOr(Id),
-    symbol: Schema.NullOr(SymbolSchema),
-    grossRealizedMicros: money,
-  }),
-  actualGrossRealizedMicros: money,
-  controlModeledSessionNetMicros: money,
-  overlap: Schema.Struct({
-    entries: Count,
-    filledEntries: Count,
-    symbols,
-    actualGrossRealizedMicros: money,
-  }),
-  p2Only: XenonRealizedPairArmSummary,
-  reentryOnly: XenonRealizedPairArmSummary,
-  joint: XenonRealizedPairArmSummary,
-  incrementalGrossDeltaMicros: XenonRealizedPairDeltas,
-  incrementalModeledSessionNetDeltaMicros: XenonRealizedPairDeltas,
-})
-const EvidenceDriftShadowSummary = Schema.Struct({
-  basis: Schema.Literal('ACTUAL_RECORDED_FILLS_DROPPED_SUBSET_ONLY'),
-  candidateId: Schema.NullOr(EvidenceDriftShadowCandidateIdSchema),
-  policyHash: Schema.NullOr(Id),
-  eligibleEntries: Count,
-  evaluatedEntries: Count,
-  unevaluatedEligibleEntries: Count,
-  matchRate: Schema.NullOr(Finite),
-  admittedEntries: Count,
-  rejectedEntries: Count,
-  rejectedByKind: Schema.Record(StrictNonEmptyStringSchema, Count),
-  rejectedFilledEntries: Count,
-  rejectedUnfilledEntries: Count,
-  admittedUnfilledEntries: Count,
-  unattributedRejectedFilledEntries: Count,
-  missingAnchorEntries: Count,
-  rejectedSymbols: symbols,
-  actualGrossRealizedMicros: money,
-  rejectedActualGrossRealizedMicros: money,
-  matchedCounterfactualGrossRealizedMicros: money,
-  matchedCounterfactualGrossDeltaMicros: money,
-  matchedCounterfactualDirectFeesSavedMicros: Schema.NullOr(UnsignedMicros),
-  unallocatedSessionPostedFeesMicros: Micros,
-})
 const XenonAttributionSummary = Schema.Struct({
+  ...xenonTrading,
   byPhase: Schema.Struct({
     openingBasket: XenonOpeningPhaseSummary,
     morningOverlay: XenonPhaseSummary,
@@ -311,14 +261,12 @@ const XenonAttributionSummary = Schema.Struct({
     unallocatedPostedFeesMicros: Micros,
     pendingFees: Count,
     subScopeNetExcludesUnallocatedFees: Bool,
-    feeSettlementStatus: Schema.Literals(['PENDING', 'UNSETTLED_EOD', 'SETTLED_NO_POSTED_FEES', 'SETTLED_POSTED_FEES']),
+    feeSettlementStatus: FeeSettlementStatusSchema,
     modeledSessionDateFeesMicros: money,
     modeledResumedTaf2027FeesMicros: money,
     grossMinusModeled2027FeesMicros: money,
   }),
   jevFilter: Schema.NullOr(XenonJevFilterSummary),
-  p2SingleLegShadow: Schema.optionalKey(XenonP2SingleLegShadowSummary),
-  realizedPairShadow: Schema.optionalKey(XenonRealizedPairShadowSummary),
   cancellations: Schema.Struct({
     submittedEntryOrders: Count,
     filledEntryOrders: Count,
@@ -349,14 +297,13 @@ const Entry = Schema.Struct({
   planEntryLimitMicros: Schema.optionalKey(price),
   holdMinutes: Schema.NullOr(Count),
   xenonTag: Schema.optionalKey(XenonEntryTagSchema),
+  xenonPolicy: Schema.optionalKey(XenonPolicy),
+  originatingMinute: Schema.optionalKey(Count),
   barCloseAt: Schema.optionalKey(At),
   decidedAt: Schema.optionalKey(At),
-  p2SingleLegShadowSelected: Schema.optionalKey(Bool),
-  p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
-  p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Bool),
   intentTerminalOutcome: Schema.optionalKey(Schema.NullOr(Schema.Enum(TerminalOutcome))),
-  evidenceDriftShadow: Schema.optionalKey(EntryEvidenceDriftShadowSchema),
   skipReason: Schema.optionalKey(EntrySkipReasonSchema),
+  riskRemainingAtSubmitStartMs: Schema.optionalKey(Finite),
   latenciesMs: Schema.optionalKey(EntryLatencies),
   orderIds: ids,
   filledQuantityAtoms: UnsignedMicros,
@@ -407,6 +354,13 @@ const AuditSession = Schema.Struct({
   date: Date,
   asOf: At,
   calendar: Schema.NullOr(Schema.Struct(calendar)),
+  strategyProtocolHashes: Schema.optionalKey(
+    Schema.NonEmptyArray(Sha256Schema).check(
+      Schema.makeFilter((hashes) => new Set(hashes).size === hashes.length, {
+        expected: 'unique strategy protocol hashes',
+      }),
+    ),
+  ),
   verdict: Schema.Enum(AuditVerdict),
   metrics: Schema.Struct(metrics),
   extraCostSensitivity: Schema.Struct({
@@ -434,7 +388,6 @@ const AuditSession = Schema.Struct({
   skipAttribution: Schema.optionalKey(SkipAttribution),
   executionLatency: Schema.optionalKey(ExecutionLatencySummary),
   xenonAttribution: Schema.optionalKey(XenonAttributionSummary),
-  evidenceDriftShadow: Schema.optionalKey(EvidenceDriftShadowSummary),
   slippageGate: Schema.Struct({
     cohort: Schema.Literal('B0 (QQQ+SMH 1.4x)'),
     unmatchedFilledEntries: Count,
@@ -483,6 +436,9 @@ const AuditSession = Schema.Struct({
   evidence: Schema.Struct({
     openingEquityMicros: price,
     pendingFees: Count,
+    lastCashFeePostedAt: Schema.optionalKey(At),
+    feeSettlementStatus: Schema.optionalKey(FeeSettlementStatusSchema),
+    modeledSessionDateFeesMicros: Schema.optionalKey(Schema.NullOr(UnsignedMicros)),
     missingFillEvents: Count,
     unresolvedFills: Count,
     unverifiedDecisions: Count,
@@ -503,6 +459,24 @@ export const AuditReceipt = Schema.Struct({
   sessions: Schema.Array(AuditSession),
 })
 export type AuditSession = typeof AuditSession.Type
+
+export const auditFeeStatus = ({ evidence, metrics, xenonAttribution }: AuditSession): FeeSettlementStatus => {
+  const fees = xenonAttribution?.fees
+  if (evidence.pendingFees > 0 || (fees?.pendingFees ?? 0) > 0) return 'PENDING'
+  // A provisional receipt in either view rules out a final net in both daily and weekly reports.
+  for (const status of [evidence.feeSettlementStatus, fees?.feeSettlementStatus]) {
+    if (status !== undefined && !feesSettled(status)) return status
+  }
+  if (BigInt(metrics.directFeesMicros) !== 0n || BigInt(metrics.unallocatedPostedFeesMicros) !== 0n)
+    return 'SETTLED_POSTED_FEES'
+  // Older receipts did not distinguish a missing estimate or an unposted fee from a verified zero.
+  return unpostedFeeStatus(
+    metrics.fills,
+    evidence.modeledSessionDateFeesMicros ?? fees?.modeledSessionDateFeesMicros ?? null,
+  )
+}
+
+export const auditFeesUnverified = (audit: AuditSession) => !feesSettled(auditFeeStatus(audit))
 
 const NullableId = Schema.NullOr(Id)
 export const ExecutionQualityFillSlippageRow = Schema.Struct({
@@ -566,11 +540,31 @@ export const ExecutionQualityWindowFilledIntents = Schema.Struct({
 })
 export type ExecutionQualityWindowFilledIntents = typeof ExecutionQualityWindowFilledIntents.Type
 
+export const ExecutionQualityPostedFeeRow = Schema.Struct({
+  sessionDate: Date,
+  postedFeeDebitMicros: Micros,
+  postedCoinCostMicros: UnsignedMicros,
+  pendingFeeCount: Count,
+  // An accrual or missing source time leaves the crypto count for a New York execution date unknown.
+  cryptoFeeCount: Schema.NullOr(Count),
+})
+export type ExecutionQualityPostedFeeRow = typeof ExecutionQualityPostedFeeRow.Type
+
+const uniqueSessionDates = (rows: readonly { readonly sessionDate: string }[]) =>
+  new Set(rows.map(({ sessionDate }) => sessionDate)).size === rows.length
+
 export const ExecutionQualityInput = Schema.Struct({
   windowSessions: Count,
   fillSlippage: Schema.Array(ExecutionQualityFillSlippageRow),
   orderChurn: Schema.Array(ExecutionQualityOrderChurnRow),
   windowFilledIntents: Schema.optionalKey(ExecutionQualityWindowFilledIntents),
+  postedFees: Schema.optionalKey(
+    Schema.Array(ExecutionQualityPostedFeeRow).check(
+      Schema.makeFilter(uniqueSessionDates, {
+        expected: 'unique sessionDate posted fee rows',
+      }),
+    ),
+  ),
 })
 export type ExecutionQualityInput = typeof ExecutionQualityInput.Type
 
@@ -615,29 +609,6 @@ export const SipReceipt = Schema.Struct({
   bySymbol: Schema.Array(Schema.Struct({ symbol: SymbolSchema, ...feedReports, medianSpreadCompressionBps: bps })),
 })
 export type SipReceipt = typeof SipReceipt.Type
-
-export const ShadowChallengerSessionReceipt = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.shadow-challenger-session.v1'),
-  mode: Schema.Literal('shadow'),
-  grantsLiveCapitalAuthority: Schema.Literal(false),
-  challengerId: Id,
-  strategyName: Id,
-  protocolSchemaVersion: NullableId,
-  sessionDate: Date,
-  status: Schema.Literals(['MEASURED', 'NO_FILLS', 'INCOMPLETE']),
-  entries: Count,
-  fills: Count,
-  grossPnlMicros: money,
-  feesMicros: UnsignedMicros,
-  netPnlMicros: money,
-  tradedNotionalMicros: UnsignedMicros,
-  entryFillRate: bps,
-  entryVsSignalMedianBps: bps,
-  entryVsReferenceMedianBps: bps,
-  roundTrip: Distribution,
-  contentHash: Sha256Schema,
-})
-export type ShadowChallengerSessionReceipt = typeof ShadowChallengerSessionReceipt.Type
 
 export const QualificationFile = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.multi-horizon-qualification-evidence.v1'),

@@ -5,13 +5,14 @@ import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { createInternalSlot } from '../internal-brand'
 import {
   JevCandidatePlanStatus,
+  isVerifiedJevBatchPlan,
   JevCandidateResultStatus,
   makeJevBatchResult,
   preserveVerifiedJevBatchResult,
   type JevBatchPlan,
   type JevBatchResult,
 } from './batch'
-import { JevEvaluationStore, type JevDispatch, type JevEvaluationRecord } from './evaluation'
+import { JevEvaluationStore, isJevDispatch, type JevDispatch, type JevEvaluationRecord } from './evaluation'
 import { evaluateClaimedEntryInferences, type EntryInferenceEvaluationOptions } from './entry-inference-batch'
 
 export type JevBatchAdmissionKind = 'DeferredToDurableWorker' | 'ClaimedForLocalEvaluation' | 'AlreadyCompleted'
@@ -42,14 +43,30 @@ export const retainedJevBatchPreparation = (evidence: JevBatchEvidence) => batch
 const ClaimedJevSourceTypeId: unique symbol = Symbol('ClaimedJevSource')
 export type ClaimedJevSource = { readonly [ClaimedJevSourceTypeId]: true }
 
-const claimedSourceSlot = createInternalSlot<{ readonly plan: JevBatchPlan; readonly seal: string }>(
-  'bayn.jev.claimedSource',
-)
+export interface ClaimedJevSourcePins {
+  readonly planTupleVersion: string
+  readonly observationTupleVersion: string
+  readonly observationBindingsVerified: boolean
+}
+
+const claimedSourceSlot = createInternalSlot<{
+  readonly plan: JevBatchPlan
+  readonly seal: string
+  readonly pins?: ClaimedJevSourcePins
+}>('bayn.jev.claimedSource')
 const verifiedCompletionSlot = createInternalSlot<JevBatchPlan>('bayn.jev.verifiedCompletion')
 
-export const makeClaimedJevSource = (plan: JevBatchPlan, seal: string): ClaimedJevSource => {
+export const makeClaimedJevSource = (
+  plan: JevBatchPlan,
+  seal: string,
+  pins?: ClaimedJevSourcePins,
+): ClaimedJevSource => {
   const source: ClaimedJevSource = { [ClaimedJevSourceTypeId]: true }
-  claimedSourceSlot.attach(source, { plan: freezeEvidence(plan), seal })
+  claimedSourceSlot.attach(source, {
+    plan: freezeEvidence(plan),
+    seal,
+    ...(pins === undefined ? {} : { pins: Object.freeze({ ...pins }) }),
+  })
   return Object.freeze(source)
 }
 
@@ -153,13 +170,13 @@ export const evaluateJevBatch = (batch: PreparedJevBatch, options: JevBatchEvalu
     const saved = yield* store.begin(batch, options)
     const disposition = classifyJevBatchAdmission(saved)
     if (disposition.kind === 'AlreadyCompleted') return { plan: disposition.plan, result: disposition.result }
-    return yield* evaluateAdmittedJevBatch(saved, batch.source.payload, options)
+    return yield* evaluateAdmittedJevBatch(saved, batch, options)
   })
 
 /** The same admitted cohort is used by local replay and the provider-only durable worker. */
 export const evaluateAdmittedJevBatch = (
   saved: JevBatchAdmission,
-  observation: unknown,
+  source: PreparedJevBatch | ClaimedJevSource,
   options: JevBatchEvaluationOptions = {},
 ) =>
   Effect.gen(function* () {
@@ -173,18 +190,41 @@ export const evaluateAdmittedJevBatch = (
       case 'ClaimedForLocalEvaluation':
         break
     }
-    const { dispatches, requiresFinishRecovery } = disposition
-    if (requiresFinishRecovery) return yield* store.finish(saved.plan.batchId)
+    const { plan, requiresFinishRecovery } = disposition
+    if (requiresFinishRecovery) return yield* store.finish(plan.batchId)
+    // The chart cannot reconstruct cross-symbol or full-session facts. Bind every dispatch
+    // to the original verified cohort before releasing any provider request.
+    // The local control journal reconstructs a new, independently sealed copy.
+    const local = isPreparedJevBatch(source)
+    const claimed = local ? undefined : readClaimedJevSource(source)
+    if (
+      !isVerifiedJevBatchPlan(plan) ||
+      (local
+        ? source.plan.batchId !== plan.batchId
+        : claimed?.plan !== plan || claimed.pins?.observationBindingsVerified !== true)
+    )
+      return yield* new JevEvidenceError({ message: 'Jev batch differs from its admitted observation' })
+    const dispatches = [...disposition.dispatches]
+    const expected = new Set(
+      plan.candidates.flatMap((entry) => (entry.status === JevCandidatePlanStatus.Requested ? [entry.request] : [])),
+    )
+    if (
+      dispatches.some((dispatch) => !isJevDispatch(dispatch) || !expected.delete(dispatch.request)) ||
+      expected.size !== 0
+    ) {
+      return yield* new JevEvidenceError({ message: 'Jev dispatches do not match the admitted requests' })
+    }
+    const observation = local ? source.source.payload : source
     const completions = yield* evaluateClaimedEntryInferences(dispatches, options).pipe(
       Effect.catchTag('EntryInferenceError', () => Effect.succeed(null)),
     )
-    if (completions === null) return yield* store.finish(saved.plan.batchId)
+    if (completions === null) return yield* store.finish(plan.batchId)
     const byRequest = new Map(completions.map((completion) => [completion.handoff.requestId, completion]))
     const dispatchByRequest = new Map(dispatches.map((item) => [item.request.requestId, item]))
     const records: JevEvaluationRecord[] = []
     return yield* Effect.gen(function* () {
       const candidates: JevBatchResult['candidates'][number][] = []
-      for (const candidate of saved.plan.candidates) {
+      for (const candidate of plan.candidates) {
         if (candidate.status === JevCandidatePlanStatus.Excluded) {
           candidates.push({ symbol: candidate.symbol, status: JevCandidateResultStatus.Excluded })
           continue
@@ -221,18 +261,15 @@ export const evaluateAdmittedJevBatch = (
         })
       }
       const result = yield* Effect.fromResult(
-        makeJevBatchResult(saved.plan, {
+        makeJevBatchResult(plan, {
           schemaVersion: 'bayn.jev-batch-result.v1',
-          batchId: saved.plan.batchId,
+          batchId: plan.batchId,
           completedAt: utcInstantFromEpochMillis(yield* Clock.currentTimeMillis),
           candidates,
         }),
       )
-      const verifiedResult =
-        readClaimedJevSource(observation)?.plan === saved.plan
-          ? attachVerifiedJevCompletion(saved.plan, result)
-          : result
-      const completed = yield* store.complete(saved.plan, observation, verifiedResult)
+      const verifiedResult = claimed !== undefined ? attachVerifiedJevCompletion(plan, result) : result
+      const completed = yield* store.complete(plan, observation, verifiedResult)
       return completed
     }).pipe(
       Effect.onExit((exit) =>

@@ -23,12 +23,21 @@ import {
   type V59BasketHedgeMode,
   type V59ConvictionTier,
   type V59NoulBand,
-  type V59P2ConcentrationPolicy,
   type V59RejectionReason,
   type XenonDirection,
   type XenonOrderTag,
 } from './v59-xenon-features'
-import { V59_XENON_QUESTION_NAMES, decodeV59JevResponse, type V59XenonJevRequest } from './v59-xenon-prompt'
+import { usesXenonCompletedOrderFlow } from './protocol-schema'
+import {
+  V59_XENON_QUESTION_NAMES,
+  decodeV59JevResponse,
+  matchesXenonQuestionsForDirection,
+  type V59XenonJevRequest,
+  type XenonQuestionSetVersion,
+} from './v59-xenon-prompt'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isMarketContextWithBenchmarkTechnical } from './xenon-market-context'
+import { isTapeContextWithOrderFlow } from './xenon-tape-context'
 
 export const bandForV59NoulMicros = (valueMicros: bigint): V59NoulBand =>
   valueMicros <= v59XenonJevPolicy.noulNoAtMostMicros
@@ -124,8 +133,11 @@ export const hasOpposingScorePeaks = (probabilities: Readonly<Record<string, num
   return a + b >= limit && c + d >= limit && middle < (a > b ? a : b) && middle < (c > d ? c : d)
 }
 
+export type V59XenonAdmissionMode = 'VETO_ONLY' | 'CONVICTION'
+
 export const evaluateV59XenonJevFilter = (input: {
-  readonly admission?: 'VETO_ONLY' | 'CONVICTION'
+  readonly protocol?: { readonly schemaVersion: string; readonly equityPolicyHash?: string }
+  readonly admission?: V59XenonAdmissionMode
   readonly request: V59XenonJevRequest
   readonly rawResponse: unknown
   readonly symbol: string
@@ -150,6 +162,42 @@ export const evaluateV59XenonJevFilter = (input: {
   const decoded = decodeV59JevResponse(input.request, input.rawResponse)
   if (Result.isFailure(decoded)) {
     return failClosed()
+  }
+
+  const v60 = isV60PaperXenonProtocol(input.protocol)
+  const orderFlow = input.protocol !== undefined && usesXenonCompletedOrderFlow(input.protocol)
+  if (
+    input.protocol !== undefined &&
+    !orderFlow &&
+    (input.request.state?.candidate?.taSignals !== undefined ||
+      (input.request.state?.candidate?.marketContext !== undefined &&
+        isMarketContextWithBenchmarkTechnical(input.request.state.candidate.marketContext)))
+  ) {
+    return failClosed()
+  }
+  if (v60) {
+    const candidate = input.request.state?.candidate
+    const expectedQuestionSet: XenonQuestionSetVersion = orderFlow ? 'v60_order_flow' : 'v60'
+    const isOpeningPair = input.tag === 'F3_W1A_L' || input.tag === 'F3_W1A_S'
+    const hasCompatibleMarket =
+      candidate?.marketContext === undefined ||
+      isMarketContextWithBenchmarkTechnical(candidate.marketContext) === orderFlow
+    const hasCompatibleTape =
+      candidate?.tapeContext === undefined || isTapeContextWithOrderFlow(candidate.tapeContext) === orderFlow
+    const hasCompatibleSleeve = orderFlow
+      ? candidate?.sleeveFamily !== 'OPENING_MEAN_REVERSION_PAIR' &&
+        (!isOpeningPair || candidate?.sleeveFamily === 'OPENING_MOMENTUM_PAIR')
+      : candidate?.sleeveFamily !== 'OPENING_MOMENTUM_PAIR'
+    if (
+      input.request.state?.symbol !== input.symbol ||
+      candidate?.direction !== input.side ||
+      !hasCompatibleMarket ||
+      !hasCompatibleTape ||
+      !hasCompatibleSleeve ||
+      !matchesXenonQuestionsForDirection(input.request, input.side, expectedQuestionSet)
+    ) {
+      return failClosed()
+    }
   }
 
   const { answers } = decoded.success
@@ -208,8 +256,14 @@ export const evaluateV59XenonJevFilter = (input: {
   const convMicros = shrinkV59ScoreToMicros(conviction.score, conviction.confidence)
   const corrMicros = shrinkV59ScoreToMicros(corridor.score, corridor.confidence)
   const tapeMicros = shrinkV59ScoreToMicros(tape.score, tape.confidence)
-  const regimeQualityMicros = computeV59RegimeQualityMicros(chartIdMicros, regime.probabilities)
-  const vwapQualityMicros = computeV59VwapQualityMicros(vwapIdMicros, vwap.probabilities)
+  // Choice always returns a distribution. Without an identifiable subject it contributes neutral quality.
+  const regimePresent = chartIdMicros >= v59XenonJevPolicy.regimeIdentifiableAtLeastMicros
+  const vwapPresent = vwapIdMicros >= v59XenonJevPolicy.regimeIdentifiableAtLeastMicros
+  const regimeQualityMicros = computeV59RegimeQualityMicros(
+    v60 && !regimePresent ? 0n : chartIdMicros,
+    regime.probabilities,
+  )
+  const vwapQualityMicros = computeV59VwapQualityMicros(v60 && !vwapPresent ? 0n : vwapIdMicros, vwap.probabilities)
 
   const w = v59XenonJevPolicy.weights
   const compositeQualityMicros =
@@ -247,16 +301,30 @@ export const evaluateV59XenonJevFilter = (input: {
   if (chartIdMicros <= v59XenonJevPolicy.chartUnreadableAtMostMicros) {
     return reject('UNREADABLE_CHART')
   }
-  if (
-    chartIdMicros >= v59XenonJevPolicy.regimeIdentifiableAtLeastMicros &&
-    exhaustRegimeMicros >= v59XenonJevPolicy.regimeExhaustionRejectAtLeastMicros
-  ) {
+  if (v60) {
+    // Group answers by economic direction. A split between two adverse labels still counts as adverse.
+    const adverseRegime = regimePresent
+      ? exhaustRegimeMicros + roundUnitToMicros(regime.probabilities['erratic_whipsaw'] ?? 0)
+      : 0n
+    const adverseVwap = vwapPresent
+      ? roundUnitToMicros(vwap.probabilities['aligned_adverse'] ?? 0) +
+        roundUnitToMicros(vwap.probabilities['slicing_whipsaw'] ?? 0)
+      : 0n
+    if (adverseRegime >= v59XenonJevPolicy.regimeExhaustionRejectAtLeastMicros) return reject('REGIME_EXHAUSTION')
+    if (adverseVwap >= v59XenonJevPolicy.regimeExhaustionRejectAtLeastMicros) return reject('THESIS_UNSUPPORTED')
+    if (adverseRegime >= SINGLE_STAGE_HALF_SCALE || adverseVwap >= SINGLE_STAGE_HALF_SCALE)
+      return reject('MIDDLE_BAND_UNCERTAIN')
+  } else if (regimePresent && exhaustRegimeMicros >= v59XenonJevPolicy.regimeExhaustionRejectAtLeastMicros) {
     return reject('REGIME_EXHAUSTION')
   }
-  if (input.admission === 'VETO_ONLY') {
-    if ([conviction, corridor, tape].some((score) => hasOpposingScorePeaks(score.probabilities))) {
+  if (v60 || input.admission !== 'VETO_ONLY') {
+    if (maxScoreLowerTailMicros >= v59XenonJevPolicy.bimodalLowerTailP0P1RejectAtLeastMicros)
       return reject('BIMODAL_SCORE_RISK')
-    }
+    if (catalystBand === 'NO' || excursionBand === 'NO') return reject('THESIS_UNSUPPORTED')
+  } else if ([conviction, corridor, tape].some((score) => hasOpposingScorePeaks(score.probabilities))) {
+    return reject('BIMODAL_SCORE_RISK')
+  }
+  if (input.admission === 'VETO_ONLY') {
     return {
       symbol: input.symbol,
       tag: input.tag,
@@ -271,12 +339,6 @@ export const evaluateV59XenonJevFilter = (input: {
       maxScoreLowerTailMicros,
       compositeQualityMicros,
     }
-  }
-  if (maxScoreLowerTailMicros >= v59XenonJevPolicy.bimodalLowerTailP0P1RejectAtLeastMicros) {
-    return reject('BIMODAL_SCORE_RISK')
-  }
-  if (catalystBand === 'NO' || excursionBand === 'NO') {
-    return reject('THESIS_UNSUPPORTED')
   }
   if (catalystBand === 'UNCERTAIN' && excursionBand === 'UNCERTAIN') {
     return reject('BOTH_CORE_UNCERTAIN')
@@ -363,7 +425,7 @@ export const applyV59BasketHedgePolicy = (input: {
   readonly decisionsBySymbol: Readonly<Record<string, BasketLegDecision>>
   readonly reconciledFills?: ReadonlySet<string>
   readonly mode?: V59BasketHedgeMode
-  readonly p2ConcentrationPolicy?: V59P2ConcentrationPolicy
+  readonly plannedF1DirNotionalMicros?: bigint
   readonly equityMicros?: bigint
   readonly equityUsd?: number
   readonly minOrderNotionalMicros?: bigint
@@ -499,7 +561,12 @@ export const applyV59BasketHedgePolicy = (input: {
 
     const out: XenonPlannedEnterOrder[] = []
     if (admHedge.length > 0) {
-      const origDirMicros = plannedDir.reduce((sum, o) => sum + o.notionalMicros, 0n)
+      const filteredDirMicros = plannedDir.reduce((sum, o) => sum + o.notionalMicros, 0n)
+      const suppliedDirMicros =
+        input.plannedF1DirNotionalMicros !== undefined && input.plannedF1DirNotionalMicros > 0n
+          ? input.plannedF1DirNotionalMicros
+          : 0n
+      const origDirMicros = suppliedDirMicros > filteredDirMicros ? suppliedDirMicros : filteredDirMicros
       const admDirMicros = admDir.reduce((sum, o) => sum + o.notionalMicros, 0n)
       const ratioNum = admDirMicros < origDirMicros ? admDirMicros : origDirMicros
       for (const ho of admHedge) {
@@ -581,34 +648,6 @@ export const applyV59BasketHedgePolicy = (input: {
     }
   }
 
-  // F3_W1B and P2_MID are inherently single-sided directional sleeves.
-  const isP2Mid = enters.some((order) => order.tag.startsWith('P2_'))
-  if (isP2Mid && input.p2ConcentrationPolicy === 'SINGLE_LEG_PER_WINDOW') {
-    const filledP2 = rawAdmitted.filter((order) => input.reconciledFills?.has(order.symbol) === true)
-    if (filledP2.length > 0) {
-      for (const order of rawAdmitted) {
-        if (input.reconciledFills?.has(order.symbol) !== true) {
-          droppedReasons[order.symbol] = 'VETO_UNHEDGED_P2_CONCENTRATION'
-        }
-      }
-      return {
-        admittedOrders: filledP2,
-        droppedReasons,
-        orphanHedgeDropped: false,
-        unhedgedEmitted: false,
-      }
-    }
-    const first = rawAdmitted[0]
-    for (const extra of rawAdmitted.slice(1)) {
-      droppedReasons[extra.symbol] = 'VETO_UNHEDGED_P2_CONCENTRATION'
-    }
-    return {
-      admittedOrders: first === undefined ? [] : [first],
-      droppedReasons,
-      orphanHedgeDropped: false,
-      unhedgedEmitted: false,
-    }
-  }
   return {
     admittedOrders: rawAdmitted,
     droppedReasons,

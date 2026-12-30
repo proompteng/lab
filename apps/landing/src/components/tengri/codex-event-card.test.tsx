@@ -29,12 +29,13 @@ describe('Codex event rows', () => {
       {
         kind: 'tool-output',
         text: path,
-        imageGeneration: { status: 'completed', path },
+        imageGeneration: { status: 'completed', path, imageItem: { turnId: 'turn-cat', itemId: 'exec-cat' } },
       },
       { kind: 'assistant-text', text: `[Preview the cat image](${path})` },
     )
     expect(html).toContain('Generating image…')
     expect(html).toContain('alt="Generated image"')
+    expect(html).toContain('turnId=turn-cat&amp;itemId=exec-cat')
     expect(html).toContain('/api/tengri/generated-images?')
     expect(html).toContain('href="/api/tengri/generated-images?')
     expect(html).not.toContain('<pre')

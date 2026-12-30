@@ -268,6 +268,12 @@ export const makeRuntimeScenarioContext = (flags: RuntimeScenarioFlags, prepared
         .pipe(Effect.orDie)
     })
 
+    const wrapAssetBySymbol = (next: typeof broker.read.assetBySymbol) => (symbol: string, purpose: AssetReadPurpose) =>
+      Ref.getAndSet(injectProtectionTransmissionRace, false).pipe(
+        Effect.flatMap((inject) => (inject ? recordRacingNotification : Effect.void)),
+        Effect.andThen(next(symbol, purpose)),
+      )
+
     const runtimeInput = {
       decisionLatencyStress: latencyStress
         ? {
@@ -287,13 +293,13 @@ export const makeRuntimeScenarioContext = (flags: RuntimeScenarioFlags, prepared
         ...broker,
         read: {
           ...broker.read,
-          assetBySymbol: (symbol: string, purpose: AssetReadPurpose) =>
-            Ref.getAndSet(injectProtectionTransmissionRace, false).pipe(
-              Effect.flatMap((inject) => (inject ? recordRacingNotification : Effect.void)),
-              Effect.andThen(broker.read.assetBySymbol(symbol, purpose)),
-            ),
+          assetBySymbol: wrapAssetBySymbol(broker.read.assetBySymbol),
           projection: {
             ...broker.read.projection,
+            fresh: {
+              ...broker.read.projection.fresh,
+              assetBySymbol: wrapAssetBySymbol(broker.read.projection.fresh.assetBySymbol),
+            },
             reconciliationSnapshot: Ref.get(stallReconciliation).pipe(
               Effect.flatMap((stall) =>
                 stall

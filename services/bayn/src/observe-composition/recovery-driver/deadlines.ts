@@ -5,12 +5,14 @@ import { unusedEntryExpiresAt } from '../../cycle/entry-admission'
 import { CycleState, CycleTerminalReason } from '../../cycle/model'
 import { firstIntradayObservationAtMs, selectIntradayExecutionSession } from '../../cycle/runner/calendar-decisions'
 import { CycleRunnerError, type CycleRunResult } from '../../cycle/runner/model'
+import { DecisionReadinessReason } from '../../cycle/runner/readiness'
 import { positionProtectionIntervalMs } from '../../jev/exit-policy'
 import { continuousExecutionPolicy } from '../../market-hours'
 import { operationCurrentTimeMillis, operationTimeoutOrElse } from '../../operation-timeout'
 import { ActiveExecutionStages, type ActiveExecutionStage, withObservedStage } from '../../telemetry'
+import { utcInstantFromEpochMillis } from '../../time'
 import { mutationCyclePassTimeoutError } from '../decision-builder'
-import type { RecoveryFirstCycleAdvance } from '../model'
+import type { RecoveryFirstCycleAdvance, RecoveryFirstWaitingCycleResult } from '../model'
 
 export const runRestateAdvanceWithinTimeout = <A, E, R>(
   operationPermit: Semaphore.Semaphore,
@@ -142,6 +144,26 @@ export const maximumHoldContinuationDelayMs = (
   return evaluatedAt < dueAt && evaluatedAt <= Date.parse(observedAt) ? 1 : undefined
 }
 
+const protectionContinuationDelayMs = (
+  wait: RecoveryFirstWaitingCycleResult,
+  observedAt: string,
+): number | undefined => {
+  const evidence = executionEvidenceContinuationDelayMs(wait, positionProtectionIntervalMs, observedAt)
+  return maximumHoldContinuationDelayMs(wait, evidence ?? positionProtectionIntervalMs, observedAt) ?? evidence
+}
+
+export const earliestProtectionWakeAt = (
+  waits: readonly RecoveryFirstWaitingCycleResult[],
+  observedAt: string,
+): string | undefined => {
+  let earliestMs: number | undefined
+  for (const wait of waits) {
+    const delayMs = protectionContinuationDelayMs(wait, observedAt)
+    if (delayMs !== undefined && (earliestMs === undefined || delayMs < earliestMs)) earliestMs = delayMs
+  }
+  return earliestMs === undefined ? undefined : utcInstantFromEpochMillis(Date.parse(observedAt) + earliestMs)
+}
+
 export enum ExecutionDeadlineReason {
   Eligibility = 'Eligibility',
   Expiry = 'Expiry',
@@ -196,12 +218,15 @@ export const computeExecutionAdvanceDeadline = (
       after(brokerObservationDelayMs, ExecutionDeadlineReason.FinancialFreshness)
   } else {
     const result = advanced.result
-    if (result.outcome === 'WINDOW_CLOSED' && result.closedEntryWindow !== undefined) {
-      const evidence = result.closedEntryWindow
-      const session = selectIntradayExecutionSession(evidence.calendar, evidence.executionPolicy, observedAt)
-      if (session !== undefined) {
-        const eligibleAt = firstIntradayObservationAtMs(session, evidence.executionPolicy)
-        if (eligibleAt > now) add(eligibleAt, ExecutionDeadlineReason.Eligibility)
+    if (result.outcome === 'WINDOW_CLOSED') {
+      if (result.closedEntryWindow !== undefined) {
+        const evidence = result.closedEntryWindow
+        const session = selectIntradayExecutionSession(evidence.calendar, evidence.executionPolicy, observedAt)
+        if (session !== undefined) {
+          add(firstIntradayObservationAtMs(session, evidence.executionPolicy), ExecutionDeadlineReason.Eligibility)
+        }
+      } else if (result.readiness !== undefined) {
+        add(Date.parse(result.readiness.availableAt), ExecutionDeadlineReason.Eligibility)
       }
     } else if (result.outcome === 'ALREADY_TERMINAL' && result.readiness !== undefined) {
       add(Date.parse(result.readiness.availableAt), ExecutionDeadlineReason.Eligibility)
@@ -213,7 +238,11 @@ export const computeExecutionAdvanceDeadline = (
     } else if (result.outcome === 'RECOVERED') {
       const handoff = unusedEntryHandoffDelayMs(result, Number.MAX_SAFE_INTEGER, observedAt)
       if (handoff !== undefined) after(handoff, ExecutionDeadlineReason.StateTransition)
-      if (result.action === 'ACTIVATED' || result.action === 'BOUND_DECISION')
+      if (
+        result.action === 'ACTIVATED' ||
+        result.action === 'BOUND_DECISION' ||
+        ('hasRemainingActiveCycles' in result && result.hasRemainingActiveCycles === true)
+      )
         after(1, ExecutionDeadlineReason.StateTransition)
       if (result.action === 'WAITING') {
         const cycle = result.cycle
@@ -223,9 +252,45 @@ export const computeExecutionAdvanceDeadline = (
           add(unusedEntryExpiresAt(cycle), ExecutionDeadlineReason.Expiry)
         const eligibility = decisionReadinessDelayMs(result, Number.MAX_SAFE_INTEGER, observedAt)
         if (eligibility !== undefined) after(eligibility, ExecutionDeadlineReason.Eligibility)
-        const hold = maximumHoldContinuationDelayMs(result, Number.MAX_SAFE_INTEGER, observedAt)
-        if (hold !== undefined) after(hold, ExecutionDeadlineReason.Protection)
-        const protection = executionEvidenceContinuationDelayMs(result, Number.MAX_SAFE_INTEGER, observedAt)
+        if (
+          !bound &&
+          cycle.state === CycleState.Active &&
+          eligibility === undefined &&
+          result.readiness?.reason === DecisionReadinessReason.NoEligibleCandidate &&
+          result.readiness.availableAt !== undefined
+        ) {
+          const availableAtMs = Date.parse(result.readiness.availableAt)
+          if (
+            Number.isSafeInteger(availableAtMs) &&
+            availableAtMs > now &&
+            availableAtMs < unusedEntryExpiresAt(cycle) &&
+            availableAtMs < Date.parse(cycle.window.submissionCutoffAt)
+          ) {
+            add(availableAtMs, ExecutionDeadlineReason.Eligibility)
+          }
+        }
+        if ('concurrentAdmissionWakeAt' in result && typeof result.concurrentAdmissionWakeAt === 'string') {
+          const wakeAtMs = Date.parse(result.concurrentAdmissionWakeAt)
+          if (
+            Number.isSafeInteger(wakeAtMs) &&
+            wakeAtMs > now &&
+            wakeAtMs < Date.parse(cycle.window.submissionCutoffAt)
+          ) {
+            add(wakeAtMs, ExecutionDeadlineReason.Eligibility)
+          }
+        }
+        if (result.entryExpiryDueAt !== undefined) {
+          const entryExpiryMs = Date.parse(result.entryExpiryDueAt)
+          const resultObservedMs = Date.parse(result.observedAt)
+          if (Number.isFinite(entryExpiryMs)) {
+            if (entryExpiryMs > now) {
+              add(entryExpiryMs, ExecutionDeadlineReason.Expiry)
+            } else if (Number.isFinite(resultObservedMs) && resultObservedMs < entryExpiryMs) {
+              add(now + 1, ExecutionDeadlineReason.Expiry)
+            }
+          }
+        }
+        const protection = protectionContinuationDelayMs(result, observedAt)
         if (protection !== undefined) after(protection, ExecutionDeadlineReason.Protection)
         if (bound) {
           const closeStartAt =
@@ -252,6 +317,13 @@ export const computeExecutionAdvanceDeadline = (
           after(positionProtectionIntervalMs, ExecutionDeadlineReason.Protection)
         if (reason === 'POST_MUTATION_RECONCILIATION')
           after(advanced.nextDelayMs ?? mutationConsistencyDelayMs, ExecutionDeadlineReason.FinancialFreshness)
+        if (reason === 'intent-nonterminal' && result.closeCancelDueAt !== undefined) {
+          const cancelDueMs = Date.parse(result.closeCancelDueAt)
+          if (Number.isSafeInteger(cancelDueMs)) {
+            if (cancelDueMs > now) add(cancelDueMs, ExecutionDeadlineReason.Close)
+            else after(1, ExecutionDeadlineReason.Close)
+          }
+        }
         if (
           reason === 'MUTATION_RECOVERY_BACKOFF' ||
           reason === 'MUTATION_EVIDENCE_PENDING' ||

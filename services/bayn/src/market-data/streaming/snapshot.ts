@@ -8,6 +8,7 @@ import {
   type TechnicalSnapshotEvidenceSchema,
 } from './evidence-schema'
 import { strictParseOptions } from '../../schemas'
+import type { TaSignalsSnapshotEvidence } from './ta-signals-projection'
 import type { WebullSnapshotEvidence } from './webull-projection'
 import type { HistoricalMarketCursor } from './historical'
 
@@ -78,6 +79,7 @@ export interface StreamingSnapshotEvidence {
   readonly features: readonly StreamingFeatureReceipt[]
   readonly barPublications?: (typeof StreamingSnapshotEvidenceSchema.Type)['barPublications']
   readonly webull?: WebullSnapshotEvidence
+  readonly taSignals?: TaSignalsSnapshotEvidence
   readonly technical?: typeof TechnicalSnapshotEvidenceSchema.Type
 }
 export interface StreamingSnapshotManifest extends Omit<
@@ -118,7 +120,7 @@ const streamingSnapshotTrailing5sTradeBucketsSlot = createInternalSlot<Readonly<
 )
 
 export const isOwnedMarketSnapshot = (snapshot: StrategyMarketSnapshot): snapshot is VerifiedStrategyMarketSnapshot =>
-  ownedSnapshotFlag.has(snapshot)
+  isFrozenEvidence(snapshot) && ownedSnapshotFlag.has(snapshot)
 
 /** Read side-channel completed 5s CKS OFI & trade buckets captured with a live streaming snapshot. */
 export const hftOfiBucketsForSnapshot = (
@@ -331,15 +333,12 @@ export const constructStreamingSnapshot = (
           bucketDurationMs: 5_000,
         })
         if (buckets.quoteBuckets.length > 0 || buckets.tradeBuckets.length > 0) {
-          bucketsBySymbol[symbol] = Object.freeze({
-            quoteBuckets: Object.freeze(buckets.quoteBuckets),
-            tradeBuckets: Object.freeze(buckets.tradeBuckets),
-          })
+          bucketsBySymbol[symbol] = buckets
           hasAnyBucket = true
         }
       }
       if (hasAnyBucket) {
-        hftOfiBuckets = Object.freeze(bucketsBySymbol)
+        hftOfiBuckets = freezeEvidence(bucketsBySymbol)
       }
     }
     const trailing5sTradeBuckets = computeTrailing5sTradeBuckets(state, request)
@@ -374,6 +373,7 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
       featureReceipts,
       barPublications,
       technical,
+      taSignals,
       webull,
       bars,
       quotes,
@@ -429,6 +429,15 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
       })),
       ...featureReceipts,
       ...(technical?.features ?? []),
+      ...(taSignals === undefined
+        ? []
+        : taSignals.records.map((record) => ({
+            topic: taSignals.topic,
+            partition: record.partition,
+            offset: record.offset,
+            sequence: record.sequence,
+            availableAtMs: record.availableAtMs,
+          }))),
       ...(webull?.captures ?? []).map(({ record, sequence, availableAtMs }) => ({
         ...record,
         sequence,
@@ -510,6 +519,7 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
         ...streaming,
         barPublicationPolicy: BarPublicationPolicy.ObservedHistory,
         ...(technical === undefined ? {} : { technical: structuredClone(technical) }),
+        ...(taSignals === undefined ? {} : { taSignals: structuredClone(taSignals) }),
         ...(webull === undefined ? {} : { webull: structuredClone(webull) }),
         ...(barPublications.length === 0
           ? {}

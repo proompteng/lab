@@ -7,6 +7,7 @@ import { defaultJevProtocolDocument, JevProtocolSchema, type JevProtocol } from 
 import { jevInstructions } from '../jev/instructions'
 import { retainedBoxEntryInstructions } from '../jev/retained-entry-instructions'
 import { hasCompositeEntryProtocol } from '../jev/protocol-features'
+import { jevProtocolExecutionRiskEnvelope } from '../jev/protocol-registry'
 import { decodeJevBatchPlan, decodeJevBatchResult } from '../jev/batch'
 import { ReplayEntrySizingControlSchema } from '../target-planner/entry-sizing-control'
 import { ReplayFreshAnchorControlSchema } from '../target-planner/fresh-anchor-control'
@@ -337,18 +338,46 @@ export const backtestComparisonInput = (input: typeof BacktestInputSchema.Type) 
   return comparison
 }
 
+const decodeBacktestInput = Schema.decodeUnknownResult(BacktestInputSchema, strictParseOptions)
+
 const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt, registeredProtocol?: JevProtocol) =>
+  decodeBacktestInput(input).pipe(
+    Result.flatMap((supplied) => prepareDecodedReplayInput(supplied, sourceReceipt, registeredProtocol)),
+  )
+
+const prepareDecodedReplayInput = (
+  supplied: typeof BacktestInputSchema.Type,
+  sourceReceipt: BacktestSourceReceipt,
+  registeredProtocol?: JevProtocol,
+) =>
   Result.gen(function* () {
-    const supplied = yield* Schema.decodeUnknownResult(BacktestInputSchema, strictParseOptions)(input)
-    const baselineProtocol = registeredProtocol ?? (yield* loadSharedJevProtocol())
-    if (supplied.inference.models.jev !== baselineProtocol.model)
-      return yield* Result.fail(
-        new ReplayBrokerFailure({ message: 'Replay inference model differs from its protocol' }),
-      )
     const strategyBinding =
       supplied.schemaVersion !== 'bayn.backtest.v11'
         ? yield* validateResearchStrategyBinding(supplied.strategyBinding)
         : null
+    const baselineProtocol = yield* Result.gen(function* () {
+      if (registeredProtocol !== undefined) return registeredProtocol
+      const activeProtocol = yield* loadActiveStrategyProtocol()
+      const activeParameterHash = yield* canonicalHashV1Result(activeProtocol)
+      if (strategyBinding !== null) {
+        if (
+          strategyBinding.engine === ResearchStrategyEngine.Jev &&
+          (yield* canonicalHashV1Result(strategyBinding.parameters)) === activeParameterHash
+        )
+          return activeProtocol
+      } else if (
+        (supplied.policy === JevResearchPolicy.Candidate || supplied.policy === JevResearchPolicy.Incumbent) &&
+        supplied.build.strategyBehaviorHash === activeStrategyBehaviorHash &&
+        supplied.build.strategyParameterHash === activeParameterHash
+      ) {
+        return activeProtocol
+      }
+      return yield* loadSharedJevProtocol()
+    })
+    if (supplied.inference.models.jev !== baselineProtocol.model)
+      return yield* Result.fail(
+        new ReplayBrokerFailure({ message: 'Replay inference model differs from its protocol' }),
+      )
     const policyIdentity =
       strategyBinding === null
         ? yield* nativeReplayPolicyIdentity(supplied.policy, baselineProtocol)
@@ -440,6 +469,9 @@ const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt
             ? {}
             : { technicalFeatures: source.topics.technicalFeatures }),
           ...(source.topics.webullBars === undefined ? {} : { webullBars: source.topics.webullBars }),
+          ...(source.topics.taSignals === undefined || profile.universeId !== equityMarketProfile.universeId
+            ? {}
+            : { taSignals: source.topics.taSignals }),
         },
       }
       if ((yield* canonicalHashV1Result(universe)) !== (yield* canonicalHashV1Result(source)))
@@ -633,6 +665,8 @@ const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt
             protocol.universe,
             BrokerEnvironment.Sandbox,
             retained.policyHash,
+            policyIdentity.strategy.parameterSchemaVersion === 'bayn.intraday-alpha-policy.v3',
+            jevProtocolExecutionRiskEnvelope({ schemaVersion: policyIdentity.strategy.parameterSchemaVersion }),
           ).pipe(
             Result.flatMap((policy) => canonicalHashV1Result({ ...policy, accountId: identity.accountId })),
             Result.map((riskPolicyHash) => ({
@@ -683,9 +717,11 @@ const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt
     }
   })
 
-export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceReceipt) =>
+const finalizePreparedBacktest = (
+  preparedWithProvenance: Result.Result.Success<ReturnType<typeof prepareDecodedReplayInput>>,
+) =>
   Result.gen(function* () {
-    const { provenance, ...prepared } = yield* prepareReplayInput(input, sourceReceipt)
+    const { provenance, ...prepared } = preparedWithProvenance
     const {
       protocol,
       strategyBinding,
@@ -700,7 +736,7 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
               engine: ResearchStrategyEngine.PureEtf,
               parameters: yield* loadPureEtfPolicy(),
             }),
-            protocol,
+            yield* loadSharedJevProtocol(),
           )
     const allowedEmbeddedBuilds = [
       yield* canonicalHashV1Result({
@@ -745,6 +781,13 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
             : makeJevStrategyRuntime(protocol, provenance),
     }
   })
+
+export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceReceipt) =>
+  prepareReplayInput(input, sourceReceipt).pipe(Result.flatMap(finalizePreparedBacktest))
+
+/** Internal fast path for callers that just decoded `BacktestInputSchema` with `strictParseOptions`. */
+export const prepareDecodedBacktest = (input: typeof BacktestInputSchema.Type, sourceReceipt: BacktestSourceReceipt) =>
+  prepareDecodedReplayInput(input, sourceReceipt).pipe(Result.flatMap(finalizePreparedBacktest))
 export type PreparedBacktest = Result.Result.Success<ReturnType<typeof prepareBacktest>>
 
 type BacktestBrokerInput = Pick<PreparedBacktest, 'input' | 'runId' | 'protocol' | 'assets'>

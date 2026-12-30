@@ -1,21 +1,23 @@
-import { Effect, Result } from 'effect'
+import { Effect, Option, Result } from 'effect'
 
 import { BrokerEnvironment } from '../../broker/identity'
 import type { AutonomousCycle } from '../../cycle/model'
 import type { CycleRunnerError } from '../../cycle/runner/model'
-import { makeExecutionCycleClosure } from '../../db/execution-cycle-closure'
+import { makeExecutionCycleClosure, type ExecutionCycleClosure } from '../../db/execution-cycle-closure'
 import { AuthorityGenerationStore } from '../../db/execution-store/contract'
 import type { ProtectionReleaseReference } from '../../execution/events'
 import { IntentStore } from '../../execution/intents/domain'
 import { legacyCycleClosureSchemaVersion } from '../../execution/legacy-wire'
 import { executionAuthorityDisposition } from '../../execution/mandate'
 import { MutationStoreError } from '../../execution/mutations/model'
+import { protectionReleaseCommitDeadlineAt } from '../../execution/protection-close-basis'
 import type { Policy } from '../../risk'
 import { strategyTradingProtocol } from '../../strategy'
 import { isBrokerManagedAlphaTarget } from '../../strategy/runtime-decision'
 import { withObservedStage } from '../../telemetry'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../../time'
-import { prepareProtectionClosingExecutionCycleDecision } from '../decision-builder'
+import { executionCloseMarketDataDiagnostics } from '../decision-builder/contracts'
+import { managedExitHoldDueAt, prepareProtectionClosingExecutionCycleDecision } from '../decision-builder'
 import type {
   ExecutionCapability,
   ObserveAutonomousCycleInput,
@@ -81,8 +83,83 @@ export const executeProtectionReleaseClose = (
     )
     const observedAt = yield* currentUtcInstant
     const window = yield* closeWindowForCycle(cycle, entryDocument, strategyTradingProtocol(input.strategy), observedAt)
-    const cutoff = executionSubmitExpiresAt(window.submitCutoffAt, evidence.trigger.commitDeadlineAt)
+    const commitDeadlineAt = protectionReleaseCommitDeadlineAt(evidence.trigger, evidence.protectionClose.checkedAt)
+    if (commitDeadlineAt === undefined) return undefined
+    const cutoff = executionSubmitExpiresAt(window.submitCutoffAt, commitDeadlineAt)
     if (observedAt >= cutoff) return undefined
+    const commitClosing = (yield* IntentStore).commitClosing
+    if (commitClosing === undefined) return undefined
+    const submitPreparedClose = (
+      closure: ExecutionCycleClosure,
+      target: { readonly intent: Parameters<typeof commitClosing>[0] },
+      approval: Parameters<typeof commitClosing>[1],
+      submitExpiresAt: string,
+    ) =>
+      executePreparedMutationCycleStep(
+        cycle,
+        { _tag: 'Execute', action: 'SUBMIT', intentId: target.intent.intentId, observedAt, submitExpiresAt },
+        capability,
+        true,
+        {
+          proofId: reference.proofId,
+          submitExpiresAt,
+          intent: target.intent,
+          riskDecisionId: approval.decisionId,
+          approvedAt:
+            approval.decidedAt === target.intent.createdAt
+              ? utcInstantFromEpochMillis(Date.parse(approval.decidedAt) + 1)
+              : approval.decidedAt,
+          bind: store.bind(closure).pipe(
+            Effect.andThen(commitClosing(target.intent, approval)),
+            Effect.asVoid,
+            Effect.mapError(
+              (cause) =>
+                new MutationStoreError({
+                  operation: 'begin-submit',
+                  failure: 'authority',
+                  message: 'could not bind the protected close and its approved intent',
+                  cause,
+                }),
+            ),
+          ),
+        },
+      ).pipe(
+        Effect.catchIf(
+          ({ cause }) =>
+            cause instanceof MutationStoreError && cause.operation === 'begin-submit' && cause.failure === 'authority',
+          () => Effect.void,
+        ),
+      )
+    if (store.readStagedProtectionClose !== undefined) {
+      const stagedExisting = yield* store
+        .readStagedProtectionClose(reference.proofId, cycle.identity.cycleId)
+        .pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning('Staged protection close plan read failed; rebuilding', cause).pipe(
+              Effect.as(Option.none<ExecutionCycleClosure>()),
+            ),
+          ),
+        )
+      if (
+        Option.isSome(stagedExisting) &&
+        stagedExisting.value.cycleId === reference.cycleId &&
+        stagedExisting.value.entryDecisionHash === entryDocument.contentHash &&
+        stagedExisting.value.document.plannerInput?.protectionClose?.proofId === reference.proofId &&
+        decideExecutionCycleCloseDocument(stagedExisting.value.document)._tag === 'Bind'
+      ) {
+        const [stagedTarget] = yield* readPreparedExecutionIntents(stagedExisting.value.document)
+        if (stagedTarget !== undefined && stagedTarget.stored === undefined) {
+          const stagedApproval = stagedTarget.riskBinding.evaluation.decision
+          const stagedSubmitExpiresAt = executionSubmitExpiresAt(
+            executionSubmitExpiresAt(cutoff, stagedExisting.value.expiresAt),
+            stagedApproval.expiresAt,
+          )
+          if ((yield* currentUtcInstant) < stagedSubmitExpiresAt) {
+            return yield* submitPreparedClose(stagedExisting.value, stagedTarget, stagedApproval, stagedSubmitExpiresAt)
+          }
+        }
+      }
+    }
     const prepared = yield* prepareProtectionClosingExecutionCycleDecision(
       {
         input,
@@ -96,18 +173,41 @@ export const executeProtectionReleaseClose = (
       evidence,
     ).pipe(
       Effect.catchTags({
-        ExecutionCloseAwaitingMarketData: () => Effect.void,
+        ExecutionCloseAwaitingMarketData: (failure) =>
+          Effect.gen(function* () {
+            const now = yield* currentUtcInstant
+            if (failure.quotePending !== true || now >= cutoff) return undefined
+            let nextWakeAt = cutoff
+            const holdDueAt = managedExitHoldDueAt(evidence.trigger.evidence.portfolio, [
+              evidence.protectionClose.symbol,
+            ])
+            if (holdDueAt !== undefined && holdDueAt > now && holdDueAt < nextWakeAt) {
+              nextWakeAt = holdDueAt
+            }
+            yield* Effect.logInfo('Execution close awaits market data').pipe(
+              Effect.annotateLogs({
+                cycleId: reference.cycleId,
+                ...executionCloseMarketDataDiagnostics(failure),
+              }),
+            )
+            return {
+              _tag: 'Wait' as const,
+              observedAt: failure.observedAt,
+              waitReason: 'CLOSE_QUOTE_PENDING' as const,
+              nextWakeAt,
+            }
+          }),
         ExecutionCloseAwaitingReconciliation: () => Effect.void,
       }),
     )
-    if (prepared === undefined || decideExecutionCycleCloseDocument(prepared.document)._tag !== 'Bind') return undefined
+    if (prepared === undefined) return undefined
+    if ('_tag' in prepared) return prepared
+    if (decideExecutionCycleCloseDocument(prepared.document)._tag !== 'Bind') return undefined
     const [target] = yield* readPreparedExecutionIntents(prepared.document)
     if (target === undefined || target.stored !== undefined) return undefined
     const approval = target.riskBinding.evaluation.decision
     const submitExpiresAt = executionSubmitExpiresAt(cutoff, approval.expiresAt)
     if ((yield* currentUtcInstant) >= submitExpiresAt) return undefined
-    const commitClosing = (yield* IntentStore).commitClosing
-    if (commitClosing === undefined) return undefined
     const closure = yield* Effect.fromResult(
       makeExecutionCycleClosure({
         schemaVersion: legacyCycleClosureSchemaVersion,
@@ -134,41 +234,7 @@ export const executeProtectionReleaseClose = (
       return undefined
     }
     if (!staged.success) return undefined
-    return yield* executePreparedMutationCycleStep(
-      cycle,
-      { _tag: 'Execute', action: 'SUBMIT', intentId: target.intent.intentId, observedAt, submitExpiresAt },
-      capability,
-      true,
-      {
-        proofId: reference.proofId,
-        submitExpiresAt,
-        intent: target.intent,
-        riskDecisionId: approval.decisionId,
-        approvedAt:
-          approval.decidedAt === target.intent.createdAt
-            ? utcInstantFromEpochMillis(Date.parse(approval.decidedAt) + 1)
-            : approval.decidedAt,
-        bind: store.bind(closure).pipe(
-          Effect.andThen(commitClosing(target.intent, approval)),
-          Effect.asVoid,
-          Effect.mapError(
-            (cause) =>
-              new MutationStoreError({
-                operation: 'begin-submit',
-                failure: 'authority',
-                message: 'could not bind the protected close and its approved intent',
-                cause,
-              }),
-          ),
-        ),
-      },
-    ).pipe(
-      Effect.catchIf(
-        ({ cause }) =>
-          cause instanceof MutationStoreError && cause.operation === 'begin-submit' && cause.failure === 'authority',
-        () => Effect.void,
-      ),
-    )
+    return yield* submitPreparedClose(closure, target, approval, submitExpiresAt)
   }).pipe(withObservedStage('bayn.execution.protection-close'))
 
 export const recoverExpiredEntryBeforeReconciliation = (
@@ -176,6 +242,10 @@ export const recoverExpiredEntryBeforeReconciliation = (
   cycle: AutonomousCycle | undefined,
   policy: Policy,
   capability: ExecutionCapability,
+  options?: {
+    readonly skipOrderIds?: ReadonlySet<string>
+    readonly onConfirmedTerminal?: (orderKey: string) => void
+  },
 ): Effect.Effect<RecoveryFirstCyclePassResult | undefined, CycleRunnerError, RecoveryFirstRuntime> =>
   Effect.gen(function* () {
     if (capability._tag === 'RecoveryOnly') return undefined
@@ -216,6 +286,7 @@ export const recoverExpiredEntryBeforeReconciliation = (
       yield* currentUtcInstant,
       policy.maxBrokerStateAgeMs,
       authority.version,
+      options,
     )
     // Optional containment cannot replace ordinary reconciliation while a lookup is backed off.
     if (step === undefined || step._tag === 'Wait') return undefined

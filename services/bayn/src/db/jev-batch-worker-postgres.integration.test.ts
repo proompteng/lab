@@ -3,8 +3,10 @@ import { entryProviderFixture } from '../jev/entry-inference.test-support'
 import { EntryInferenceJournal } from '../jev/entry-inference'
 import { expect, setDefaultTimeout, test } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
-import { Clock, Context, Deferred, Effect, ManagedRuntime, Result } from 'effect'
+import { Clock, Context, Deferred, Effect, Fiber, Layer, ManagedRuntime, Redacted, Result } from 'effect'
 import { TestClock } from 'effect/testing'
+import { NodeServices } from '@effect/platform-node'
+import { PostgresClientLive } from './postgres-client'
 import { makeExecutionCycleDriverLive, makeNativeEntryInferenceRuntime } from '../composition/native-execution-runtime'
 import { operationalError } from '../errors'
 import { Authority, KillState } from '../execution/contracts'
@@ -414,7 +416,74 @@ describeJevBatchPostgres((postgres) => {
             s.includes("LEFT JOIN jev_evaluation_receipts receipt ON receipt.request_id=candidate->>'requestId'"),
           ),
         ).toEqual([])
+        expect(statements.filter((s) => s.includes('INSERT INTO jev_evaluation_receipts'))).toHaveLength(1)
+        expect(statements.filter((s) => s.includes('INSERT INTO jev_evaluation_resolutions'))).toHaveLength(1)
         expect((yield* batches.read(plan.batchId))?.result?.resultHash).toBe(evaluated.result?.resultHash)
+      }).pipe(Effect.provideService(JevClient, entryProviderFixture(successful)), atObservation),
+    )
+  })
+
+  test('warm reads reject changed plan and observation payloads', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const batches = yield* JevBatchStore
+        const work = yield* JevInferenceWorkStore
+        yield* beginRecordedJevBatch(batches, plan, fixture.observation.payload, {
+          deferProviderDispatch: true,
+          sourceReference: streamingSnapshotReference(fixture.snapshot),
+        })
+        const claimed = yield* work.claim(plan.batchId)
+        if (claimed === null) throw new Error('Expected durable claim')
+        const evaluated = yield* evaluateAdmittedJevBatch(claimed.admission, claimed.completionSource)
+        expect(evaluated.result).not.toBeNull()
+        expect((yield* batches.read(plan.batchId))?.result?.resultHash).toBe(evaluated.result?.resultHash)
+        const [origPlan] = yield* sql<{ payload: unknown }>`
+          SELECT payload FROM jev_batch_plans WHERE batch_id = ${plan.batchId}`
+        yield* sql`ALTER TABLE jev_batch_plans DISABLE TRIGGER jev_batch_plans_immutable`
+        yield* sql`UPDATE jev_batch_plans
+          SET payload = jsonb_set(payload, '{snapshotId}', to_jsonb(${'0'.repeat(64)}::text))
+          WHERE batch_id = ${plan.batchId}`
+        const tamperedPlanRead = yield* batches.read(plan.batchId).pipe(Effect.result)
+        expect(Result.isFailure(tamperedPlanRead)).toBe(true)
+        yield* sql`UPDATE jev_batch_plans SET payload = ${sql.json(origPlan!.payload)} WHERE batch_id = ${plan.batchId}`
+        yield* sql`ALTER TABLE jev_batch_plans ENABLE TRIGGER jev_batch_plans_immutable`
+        // Restoring original payload recovers cleanly on the next read.
+        expect((yield* batches.read(plan.batchId))?.result?.resultHash).toBe(evaluated.result?.resultHash)
+        const [origObs] = yield* sql<{ payload: unknown }>`
+          SELECT payload FROM intraday_candidate_observations WHERE content_hash = ${plan.observationHash}`
+        yield* sql`ALTER TABLE intraday_candidate_observations DISABLE TRIGGER intraday_candidate_observations_immutable`
+        yield* sql`UPDATE intraday_candidate_observations
+          SET payload = jsonb_set(payload, '{authorityGenerationHash}', to_jsonb(${'0'.repeat(64)}::text))
+          WHERE content_hash = ${plan.observationHash}`
+        const tamperedObsRead = yield* batches.read(plan.batchId).pipe(Effect.result)
+        expect(Result.isFailure(tamperedObsRead)).toBe(true)
+        yield* sql`UPDATE intraday_candidate_observations SET payload = ${sql.json(origObs!.payload)} WHERE content_hash = ${plan.observationHash}`
+        yield* sql`ALTER TABLE intraday_candidate_observations ENABLE TRIGGER intraday_candidate_observations_immutable`
+      }).pipe(Effect.provideService(JevClient, entryProviderFixture(successful)), atObservation),
+    )
+  })
+
+  test('a plan changed between claim and completion cannot commit', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const batches = yield* JevBatchStore
+        const work = yield* JevInferenceWorkStore
+        yield* beginRecordedJevBatch(batches, plan, fixture.observation.payload, {
+          deferProviderDispatch: true,
+          sourceReference: streamingSnapshotReference(fixture.snapshot),
+        })
+        const claimed = yield* work.claim(plan.batchId)
+        if (claimed === null) throw new Error('Expected durable claim')
+        yield* sql`CREATE TEMP TABLE jev_batch_plans (LIKE public.jev_batch_plans INCLUDING DEFAULTS)`
+        yield* sql`INSERT INTO jev_batch_plans (batch_id, cycle_id, authority_generation_hash, observation_hash, snapshot_id, payload)
+          SELECT batch_id, cycle_id, authority_generation_hash, observation_hash, snapshot_id,
+            jsonb_set(payload, '{snapshotId}', to_jsonb(${'0'.repeat(64)}::text))
+          FROM public.jev_batch_plans WHERE batch_id = ${plan.batchId}`
+        const result = yield* evaluateAdmittedJevBatch(claimed.admission, claimed.completionSource).pipe(Effect.result)
+        expect(Result.isFailure(result)).toBe(true)
+        yield* sql`DROP TABLE pg_temp.jev_batch_plans`
       }).pipe(Effect.provideService(JevClient, entryProviderFixture(successful)), atObservation),
     )
   })
@@ -498,6 +567,118 @@ describeJevBatchPostgres((postgres) => {
           Effect.provideService(JevClient, { evaluate: () => Effect.die('Withdrawn authority cannot spend') }),
         ),
       )
+    },
+  )
+
+  test('executeJevInferenceWork skips job-read before claim and falls back fail-closed on tuple tampering', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const batches = yield* JevBatchStore
+        const work = yield* JevInferenceWorkStore
+        const sql = yield* PgClient.PgClient
+        yield* beginRecordedJevBatch(batches, plan, fixture.observation.payload, {
+          deferProviderDispatch: true,
+          sourceReference: streamingSnapshotReference(fixture.snapshot),
+        })
+        const calls: string[] = []
+        const completed = yield* executeJevInferenceWork(plan.batchId).pipe(
+          Effect.provideService(JevInferenceWorkStore, {
+            ...work,
+            read: (jobId) =>
+              Effect.sync(() => {
+                calls.push('read')
+              }).pipe(Effect.andThen(work.read(jobId))),
+            claim: (jobId, controller) =>
+              Effect.sync(() => {
+                calls.push('claim')
+              }).pipe(Effect.andThen(work.claim(jobId, controller))),
+          }),
+        )
+        expect(completed?.status).toBe('Completed')
+        expect(calls).toEqual(['claim'])
+
+        const resumed = yield* work.resume(plan.cycleId, plan.authorityGenerationHash)
+        expect(resumed?.batchId).toBe(plan.batchId)
+        const loaded = yield* batches.read(plan.batchId)
+        expect(loaded?.result).not.toBeNull()
+
+        // Mutating either immutable table invalidates its MVCC tuple version and fails closed via fallback.
+        yield* sql`ALTER TABLE intraday_candidate_observations DISABLE TRIGGER intraday_candidate_observations_immutable`
+        yield* sql`UPDATE intraday_candidate_observations SET payload = payload || '{"sourceChanged": true}'::jsonb
+          WHERE content_hash = ${plan.observationHash}`
+        yield* sql`ALTER TABLE intraday_candidate_observations ENABLE TRIGGER intraday_candidate_observations_immutable`
+        expect(yield* work.resume(plan.cycleId, plan.authorityGenerationHash).pipe(Effect.result)).toMatchObject({
+          _tag: 'Failure',
+        })
+        expect(yield* batches.read(plan.batchId).pipe(Effect.result)).toMatchObject({ _tag: 'Failure' })
+      }).pipe(Effect.provideService(JevClient, entryProviderFixture(successful)), atObservation),
+    )
+  })
+
+  test.each(['intraday_candidate_observations', 'jev_batch_plans'] as const)(
+    'table rewrite of %s between claim and complete preserves canonical plan->request lock order',
+    async (tableName) => {
+      const writerRuntime = ManagedRuntime.make(
+        PostgresClientLive({
+          operationTimeoutMs: 5000,
+          postgres: { url: Redacted.make(postgres.database.url), tls: false, caPath: '/unused' },
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      )
+      try {
+        await postgres.runtime.runPromise(
+          Effect.gen(function* () {
+            const batches = yield* JevBatchStore
+            const work = yield* JevInferenceWorkStore
+            const sql = yield* PgClient.PgClient
+            yield* beginRecordedJevBatch(batches, plan, fixture.observation.payload, {
+              deferProviderDispatch: true,
+              sourceReference: streamingSnapshotReference(fixture.snapshot),
+            })
+            const claimed = yield* work.claim(plan.batchId)
+            if (claimed === null) throw new Error('Expected claimed batch')
+            if (tableName === 'intraday_candidate_observations') {
+              yield* sql`VACUUM FULL intraday_candidate_observations`
+            } else {
+              yield* sql`VACUUM FULL jev_batch_plans`
+            }
+
+            const requestIds = plan.candidates.flatMap((c) =>
+              c.status === JevCandidatePlanStatus.Requested ? [c.request.requestId] : [],
+            )
+            let resolvePlanLocked!: () => void
+            const planLocked = new Promise<void>((resolve) => {
+              resolvePlanLocked = resolve
+            })
+
+            const writerFiber = yield* Effect.promise(() =>
+              writerRuntime.runPromise(
+                Effect.gen(function* () {
+                  const writerSql = yield* PgClient.PgClient
+                  yield* writerSql.withTransaction(
+                    Effect.gen(function* () {
+                      yield* writerSql`SELECT batch_id FROM jev_batch_plans WHERE batch_id = ${plan.batchId} FOR NO KEY UPDATE`
+                      yield* Effect.sync(resolvePlanLocked)
+                      // Give complete() time to execute its fast path and fall back to full SQL lock acquisition.
+                      // If the fast path locked requests while locked_plan was empty, the next FOR UPDATE deadlocks.
+                      yield* Effect.sleep('250 millis')
+                      yield* writerSql`SELECT request_id FROM jev_evaluation_requests
+                        WHERE request_id IN ${writerSql.in(requestIds)} ORDER BY request_id COLLATE "C" FOR UPDATE`
+                    }),
+                  )
+                }),
+              ),
+            ).pipe(Effect.forkChild({ startImmediately: true }))
+
+            yield* Effect.promise(() => planLocked)
+            const evaluated = yield* evaluateAdmittedJevBatch(claimed.admission, claimed.completionSource)
+            yield* Fiber.join(writerFiber)
+            expect(evaluated.result).not.toBeNull()
+            expect((yield* batches.read(plan.batchId))?.result).not.toBeNull()
+          }).pipe(Effect.provideService(JevClient, entryProviderFixture(successful)), atObservation),
+        )
+      } finally {
+        await writerRuntime.dispose()
+      }
     },
   )
 })

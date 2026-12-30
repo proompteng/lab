@@ -52,11 +52,6 @@
   },
   {
     "surface": "controller",
-    "operation": "UpdatePowerSettings",
-    "action": "ACTION_WORKSPACE_POWER_CONFIGURE"
-  },
-  {
-    "surface": "controller",
     "operation": "StatFile",
     "action": "ACTION_FILES_OBSERVE"
   },
@@ -449,18 +444,13 @@
   },
   {
     "surface": "bff",
-    "operation": "sleep-agent",
-    "action": "ACTION_WORKSPACE_SLEEP"
-  },
-  {
-    "surface": "bff",
-    "operation": "resume-agent",
+    "operation": "start-agent",
     "action": "ACTION_WORKSPACE_RESUME"
   },
   {
     "surface": "bff",
-    "operation": "update-power-settings",
-    "action": "ACTION_WORKSPACE_POWER_CONFIGURE"
+    "operation": "workspace-versions",
+    "action": "ACTION_WORKSPACE_METADATA_READ"
   },
   {
     "surface": "bff",
@@ -881,6 +871,12 @@
     "surface": "bff_http",
     "operation": "POST /api/tengri",
     "dispatch": "bff",
+    "action": "ACTION_PLATFORM_ADMIT"
+  },
+  {
+    "surface": "bff_http",
+    "operation": "POST /api/tengri/reviews",
+    "dispatch": "Signed-in platform session. Read public GitHub pull request data without workspace or provider credentials.",
     "action": "ACTION_PLATFORM_ADMIT"
   },
   {

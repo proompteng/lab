@@ -88,6 +88,7 @@ export class JevInferenceWorkStore extends Context.Service<
       {
         readonly admission: JevBatchAdmission
         readonly completionSource: ClaimedJevSource
+        readonly job?: JevInferenceJob
       } | null,
       OperationalError
     >
@@ -101,9 +102,9 @@ export class JevInferenceWorkStore extends Context.Service<
 export const executeJevInferenceWork = (jobId: string, controller?: JevInferenceController) =>
   Effect.gen(function* () {
     const work = yield* JevInferenceWorkStore
-    const job = yield* work.read(jobId)
-    if (job === null) return null
     const claimed = yield* work.claim(jobId, controller)
+    const job = claimed?.job ?? (yield* work.read(jobId))
+    if (job === null) return null
     const batches = yield* JevBatchStore
     const evidence =
       claimed === null

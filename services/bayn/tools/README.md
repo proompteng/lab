@@ -4,14 +4,13 @@ Bayn is strictly a pure intraday high-frequency quant trading system. Keep exist
 research harnesses, and their shared helpers here. Put all new ML, GPU, and CUDA quant experiments and their
 evaluators in [`services/bayn/research/`](../research/), not `tools/`.
 
-## Intraday Shadow Worker & Daily Scorecard
+## Daily Scorecard
 
-- `bayn-intraday-shadow` serves `BaynIntradayShadow` and `BaynV4Shadow` alongside the daily intraday scorecard
-  ([`bayn-daily-scorecard.ts`](reports/scorecard/bayn-daily-scorecard.ts)) via
-  [`restate-daily-sleeves-server.ts`](multi-account-daily-sleeves/restate-daily-sleeves-server.ts).
+- [`bayn-daily-scorecard.ts`](reports/scorecard/bayn-daily-scorecard.ts) generates read-only daily intraday scorecards
+  from retained audit files or the PostgreSQL standby.
 
-See the [GitOps guide](../../../argocd/applications/bayn/README.md#intraday-shadow-worker-and-scorecard) for the deployed
-commands and account boundaries.
+See the [GitOps guide](../../../argocd/applications/bayn/README.md#feature-flags-and-daily-scorecard) for Flipt
+feature-flag gating and deployed command boundaries.
 
 ## Live Profitability & Ops Audits
 

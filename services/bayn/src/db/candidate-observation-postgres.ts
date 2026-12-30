@@ -24,13 +24,7 @@ import {
   jsonbTimestamptz,
   jsonbValue,
 } from './jsonb-paths'
-import {
-  candidateJevProtocolV58Identity,
-  candidateJevProtocolV59Identity,
-  jevBehaviorHash,
-  matchesQualifyingJevProtocolIdentity,
-} from '../jev/protocol'
-import { isJevProtocolV59 } from '../jev/protocol-features'
+import { jevBehaviorHash, qualifyingJevProtocolHash } from '../jev/protocol'
 import { xenonEntryWindow } from '../jev/xenon-window'
 import {
   alphaObservationVersion,
@@ -376,10 +370,8 @@ export const makeCandidateObservationStore = Effect.gen(function* () {
       Effect.gen(function* () {
         const window = xenonEntryWindow(input.session, input.protocol, input.rangeEndAt)
         if (window === null) return null
-        const { protocolHash } = isJevProtocolV59(input.protocol)
-          ? candidateJevProtocolV59Identity
-          : candidateJevProtocolV58Identity
-        if (!matchesQualifyingJevProtocolIdentity(input.protocol, protocolHash)) return null
+        const protocolHash = qualifyingJevProtocolHash(input.protocol)
+        if (protocolHash === null) return null
         const rows = yield* Schema.decodeUnknownEffect(
           Schema.Array(
             Schema.Struct({

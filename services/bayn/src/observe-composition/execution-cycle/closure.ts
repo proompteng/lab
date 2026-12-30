@@ -26,10 +26,12 @@ import {
   type ReconciliationPassError,
 } from '../decision-builder'
 import type { ExecutionCycleCloseWindow } from '../execution-window'
+import { boundExecutionCycleCloseWindow } from '../execution-window'
 import type { ObserveAutonomousCycleInput, ObserveStartupPreparation } from '../model'
 import {
   countOpenPositions,
   decideExecutionIntentTerminalDisposition,
+  executionSubmitExpiresAt,
   type PreparedMutationCycleStep,
 } from '../mutation-decisions'
 import { mutationRunnerError } from '../mutation-interpreter'
@@ -116,31 +118,59 @@ const readTerminalCloseReconciliation = <R>(
   document: ExecutionDecisionDocument,
   reconcile: Effect.Effect<ReconciliationPassResult, ReconciliationPassError, R>,
   refreshReconciliation: Effect.Effect<ReconciliationPassResult, ReconciliationPassError, R>,
-  ownedSymbols?: ReadonlySet<string>,
-): Effect.Effect<TerminalCloseEvidence, CycleRunnerError, R | IntentStore> =>
+  ownedSymbols: ReadonlySet<string> | undefined,
+  observedAt: string,
+  submitCutoffAt: string,
+): Effect.Effect<TerminalCloseEvidence, CycleRunnerError, R | IntentStore | MutationStore> =>
   Effect.gen(function* () {
     const intentStore = yield* IntentStore
-    const records = yield* Effect.forEach(
+    const mutationStore = yield* MutationStore
+    const entries = yield* Effect.forEach(
       document.orderedIntentIds,
-      (intentId) =>
-        intentStore
-          .read(intentId)
-          .pipe(
-            Effect.mapError((cause) =>
-              mutationRunnerError({ message: 'execution close intent recovery read failed', cause, failure: 'store' }),
-            ),
+      (intentId, index) =>
+        intentStore.read(intentId).pipe(
+          Effect.flatMap((record) => {
+            const riskBinding = document.deltaRisk?.[index]
+            const needsMutationCheck =
+              observedAt < submitCutoffAt &&
+              riskBinding !== undefined &&
+              (Option.isNone(record) || record.value.intent.state === IntentState.Approved) &&
+              observedAt >= executionSubmitExpiresAt(submitCutoffAt, riskBinding.evaluation.decision.expiresAt)
+            if (!needsMutationCheck) {
+              return Effect.succeed({ record, riskBinding, unsubmittedExpired: false })
+            }
+            return Effect.all({
+              latestSubmit: mutationStore.latest(intentId, MutationOperation.Submit),
+              latestCancel: mutationStore.latest(intentId, MutationOperation.Cancel),
+            }).pipe(
+              Effect.map(({ latestSubmit, latestCancel }) => ({
+                record,
+                riskBinding,
+                unsubmittedExpired: latestSubmit === undefined && latestCancel === undefined,
+              })),
+            )
+          }),
+          Effect.mapError((cause) =>
+            mutationRunnerError({ message: 'execution close intent recovery read failed', cause, failure: 'store' }),
           ),
+        ),
       { concurrency: 1 },
     )
+    if (entries.length === 0) return { _tag: 'Unsettled' } as const
     if (
-      records.length === 0 ||
-      records.some(Option.isNone) ||
-      records.some((record) => Option.isSome(record) && record.value.intent.state !== IntentState.Terminal)
+      entries.some(
+        (entry) =>
+          !(
+            (Option.isSome(entry.record) && entry.record.value.intent.state === IntentState.Terminal) ||
+            entry.unsubmittedExpired
+          ),
+      )
     ) {
       return { _tag: 'Unsettled' } as const
     }
-    const settledAt = records.reduce(
-      (latest, record) => (Option.isSome(record) && record.value.updatedAt > latest ? record.value.updatedAt : latest),
+    const settledAt = entries.reduce(
+      (latest, { record }) =>
+        Option.isSome(record) && record.value.updatedAt > latest ? record.value.updatedAt : latest,
       document.createdAt,
     )
     let refreshed = yield* Effect.result(reconcile)
@@ -150,7 +180,9 @@ const readTerminalCloseReconciliation = <R>(
       if (refreshed.failure._tag === 'BrokerReadError' && refreshed.failure.retryable)
         return {
           _tag: 'Unavailable',
-          observationPending: refreshed.failure.kind === BrokerReadErrorKind.ObservationPending,
+          observationPending:
+            refreshed.failure.kind === BrokerReadErrorKind.ObservationPending &&
+            refreshed.failure.observationFailure !== 'CASH_FEES_PENDING',
         } as const
       return yield* reconciliationRunnerError(refreshed.failure, 'execution terminal close reconciliation failed')
     }
@@ -299,7 +331,7 @@ export const ensureExecutionCycleClosure = <R>({
       exitTarget === undefined &&
       forceLiquidate !== true &&
       closeDue !== true &&
-      existing?.document.strategyDecision?.schemaVersion !== 'bayn.jev-exit-target.v5'
+      existing === undefined
     )
       return { _tag: 'Wait', observedAt, waitReason: 'AWAITING_CLOSE_WINDOW' } as const
     const entryDecisionHash = cycle.bindings.decisionHash
@@ -379,11 +411,14 @@ export const ensureExecutionCycleClosure = <R>({
         ? activeTarget
         : undefined
     const reconciliationSymbols = scopedTarget === undefined ? ownedSymbols : new Set(scopedTarget.symbols)
+    const activeCloseWindow = boundExecutionCycleCloseWindow(closeWindow, active.document)
     const terminal = yield* readTerminalCloseReconciliation(
       active.document,
       reconcile,
       refreshReconciliation,
       reconciliationSymbols,
+      observedAt,
+      activeCloseWindow.submitCutoffAt,
     )
     if (terminal._tag === 'Unsettled') {
       return { _tag: 'Close', document: active.document } as const

@@ -553,6 +553,11 @@ const serializeVerifiedFrozenArray = (
 }
 
 const serializeVerifiedFrozenObject = (value: object, context: CanonicalContext, writer: CanonicalWriter): void => {
+  const cached = frozenCanonicalBytes.get(value)
+  if (cached !== undefined) {
+    writer.writeBytes(cached)
+    return
+  }
   const keys = Object.keys(value)
   const record = value as Record<string, unknown>
   const shape = findKeyShape(context.shapeCache, keys)
@@ -637,6 +642,11 @@ const serializeFrozenEvidenceArray = (
 const serializeFrozenEvidenceObject = (value: object, context: CanonicalContext, writer: CanonicalWriter): void => {
   const { ancestors, path } = context
   if (ancestors.has(value)) validationFailure(path, 'cycle', 'object')
+  const cached = frozenCanonicalBytes.get(value)
+  if (cached !== undefined) {
+    writer.writeBytes(cached)
+    return
+  }
   const prototype: unknown = Object.getPrototypeOf(value)
   if (prototype !== Object.prototype && prototype !== null) return validationFailure(path, 'non-plain-object', 'object')
   if (!hasOnlyInternalNonEnumerableDataSymbols(value)) return validationFailure(path, 'symbol-key', 'object')
@@ -909,6 +919,26 @@ const equalCanonicalValue = (
   }
   leftAncestors.delete(left)
   rightAncestors.delete(right)
+  const leftFrozen = isFrozenEvidence(left)
+  const rightFrozen = isFrozenEvidence(right)
+  if (leftFrozen) verifiedFrozenCanonical.add(left)
+  if (rightFrozen) verifiedFrozenCanonical.add(right)
+  if (leftFrozen && rightFrozen) {
+    const leftBytes = frozenCanonicalBytes.get(left)
+    const rightBytes = frozenCanonicalBytes.get(right)
+    if (leftBytes !== undefined && rightBytes === undefined) {
+      frozenCanonicalBytes.set(right, leftBytes)
+    } else if (rightBytes !== undefined && leftBytes === undefined) {
+      frozenCanonicalBytes.set(left, rightBytes)
+    }
+    const leftHash = frozenCanonicalHashes.get(left)
+    const rightHash = frozenCanonicalHashes.get(right)
+    if (leftHash !== undefined && rightHash === undefined) {
+      frozenCanonicalHashes.set(right, leftHash)
+    } else if (rightHash !== undefined && leftHash === undefined) {
+      frozenCanonicalHashes.set(left, rightHash)
+    }
+  }
   return true
 }
 
@@ -952,10 +982,55 @@ const hashStep = <A>(evaluate: () => A): A => {
   }
 }
 
+export const canonicalUtf8BytesV1Result = (value: unknown): Result.Result<Uint8Array, CanonicalHashFailure> => {
+  const immutable = typeof value === 'object' && value !== null && isFrozenEvidence(value)
+  if (immutable) {
+    const cached = frozenCanonicalBytes.get(value)
+    if (cached !== undefined) return Result.succeed(Uint8Array.from(cached))
+  }
+  try {
+    const builder = makeUtf8BufferBuilder()
+    serializeCanonicalValue(value, makeCanonicalContext(), builder.writer)
+    const buffer = builder.finish()
+    if (immutable) {
+      frozenCanonicalBytes.set(value, buffer)
+      verifiedFrozenCanonical.add(value)
+      return Result.succeed(Uint8Array.from(buffer))
+    }
+    return Result.succeed(buffer)
+  } catch (cause) {
+    if (cause instanceof CanonicalJsonError || cause instanceof CanonicalHashError) return Result.fail(cause.failure)
+    throw cause
+  }
+}
+
+export const attachVerifiedFrozenCanonicalBytes = (value: object, bytes: Uint8Array, digest?: string): boolean => {
+  if (types.isProxy(value) || !isFrozenEvidence(value)) return false
+  const buffer = Buffer.from(bytes)
+  if (digest !== undefined && sha256(buffer) !== digest) return false
+  frozenCanonicalBytes.set(value, buffer)
+  verifiedFrozenCanonical.add(value)
+  if (digest !== undefined) frozenCanonicalHashes.set(value, digest)
+  return true
+}
+
 export const canonicalHashV1Result = (value: unknown): Result.Result<string, CanonicalHashFailure> => {
-  if (typeof value === 'object' && value !== null) {
+  const immutable = typeof value === 'object' && value !== null && isFrozenEvidence(value)
+  if (immutable) {
     const cached = frozenCanonicalHashes.get(value)
     if (cached !== undefined) return Result.succeed(cached)
+    const cachedBytes = frozenCanonicalBytes.get(value)
+    if (cachedBytes !== undefined) {
+      try {
+        const digest = hashStep(() => sha256(cachedBytes))
+        frozenCanonicalHashes.set(value, digest)
+        return Result.succeed(digest)
+      } catch (cause) {
+        if (cause instanceof CanonicalJsonError || cause instanceof CanonicalHashError)
+          return Result.fail(cause.failure)
+        throw cause
+      }
+    }
   }
   try {
     const hasher = hashStep(() => createHash('sha256'))
@@ -965,7 +1040,7 @@ export const canonicalHashV1Result = (value: unknown): Result.Result<string, Can
     serializeCanonicalValue(value, makeCanonicalContext(), stream.writer)
     stream.flush()
     const digest = hashStep(() => hasher.digest('hex'))
-    if (typeof value === 'object' && value !== null && isFrozenEvidence(value)) {
+    if (immutable) {
       frozenCanonicalHashes.set(value, digest)
     }
     return Result.succeed(digest)
@@ -1052,6 +1127,120 @@ export const canonicalCollectionHashesV1Result = <T extends object>(
     if (cause instanceof CanonicalJsonError || cause instanceof CanonicalHashError) return Result.fail(cause.failure)
     throw cause
   }
+}
+
+const frozenCanonicalStrings = new WeakMap<object, string>()
+
+/**
+ * Serialize a JSON value while splicing cached UTF-8 canonical encodings for frozen subtrees.
+ * Output is valid JSON with exact UTF-8 byte length; falls back to JSON.stringify on uncached/non-plain values.
+ */
+export const serializeJsonWithCachedFrozenSubtrees = (
+  value: unknown,
+): { readonly json: string; readonly bytes: number } => {
+  if (typeof value !== 'object' || value === null || types.isProxy(value)) {
+    const json = JSON.stringify(value)
+    return { json, bytes: Buffer.byteLength(json, 'utf8') }
+  }
+  let hasSpliced = false
+  const parts: string[] = []
+  let bytes = 0
+  const appendLiteral = (text: string): void => {
+    parts.push(text)
+    bytes += Buffer.byteLength(text, 'utf8')
+  }
+  const appendCached = (obj: object, cached: Buffer): void => {
+    let text = frozenCanonicalStrings.get(obj)
+    if (text === undefined) {
+      text = cached.toString('utf8')
+      frozenCanonicalStrings.set(obj, text)
+    }
+    parts.push(text)
+    bytes += cached.byteLength
+    hasSpliced = true
+  }
+  const visit = (node: unknown, ancestors: Set<object>): boolean => {
+    if (node === null || typeof node !== 'object') {
+      const encoded = JSON.stringify(node)
+      if (encoded === undefined) return false
+      appendLiteral(encoded)
+      return true
+    }
+    if (types.isProxy(node)) return false
+    if (isFrozenEvidence(node)) {
+      const cached = frozenCanonicalBytes.get(node)
+      if (cached !== undefined) {
+        appendCached(node, cached)
+        return true
+      }
+    }
+    if (ancestors.has(node)) return false
+    if (Array.isArray(node)) {
+      ancestors.add(node)
+      parts.push('[')
+      bytes += 1
+      for (let index = 0; index < node.length; index++) {
+        if (index > 0) {
+          parts.push(',')
+          bytes += 1
+        }
+        const element = node[index]
+        if (element === undefined || typeof element === 'function' || typeof element === 'symbol') {
+          parts.push('null')
+          bytes += 4
+        } else if (!visit(element, ancestors)) {
+          ancestors.delete(node)
+          return false
+        }
+      }
+      parts.push(']')
+      bytes += 1
+      ancestors.delete(node)
+      return true
+    }
+    const proto: unknown = Object.getPrototypeOf(node)
+    if (proto !== Object.prototype && proto !== null) {
+      const encoded = JSON.stringify(node)
+      if (encoded === undefined) return false
+      appendLiteral(encoded)
+      return true
+    }
+    if (typeof (node as { toJSON?: unknown }).toJSON === 'function') return false
+    const keys = Object.keys(node)
+    const record = node as Record<string, unknown>
+    ancestors.add(node)
+    parts.push('{')
+    bytes += 1
+    let emitted = 0
+    for (let index = 0; index < keys.length; index++) {
+      const key = keys[index]!
+      const prop = record[key]
+      if (prop === undefined || typeof prop === 'function' || typeof prop === 'symbol') continue
+      if (emitted > 0) {
+        parts.push(',')
+        bytes += 1
+      }
+      emitted++
+      const quoted = quoteCanonicalString(key)
+      appendLiteral(quoted)
+      parts.push(':')
+      bytes += 1
+      if (!visit(prop, ancestors)) {
+        ancestors.delete(node)
+        return false
+      }
+    }
+    parts.push('}')
+    bytes += 1
+    ancestors.delete(node)
+    return true
+  }
+  const ok = visit(value, new Set())
+  if (!ok || !hasSpliced) {
+    const json = JSON.stringify(value)
+    return { json, bytes: Buffer.byteLength(json, 'utf8') }
+  }
+  return { json: parts.join(''), bytes }
 }
 
 export const stableU128 = (...parts: readonly string[]): bigint => {

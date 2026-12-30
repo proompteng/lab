@@ -37,10 +37,11 @@ without enabling retired decoders or new legacy inference.
 `BaynResearchCostCoverageIncomplete` is informational. It remains active while any retained receipt has unknown
 cost, including historical attempts. Those receipts still prevent a fully costed comparison.
 
-`BaynResearchCostCoverageDegraded` warns when the shared store's unpriced count increases within an hour, a claim
-remains ambiguous, or a priced expense waits more than 300 seconds for verification. Degradation must persist
-for ten minutes. An unchanged historical count does not keep this operational warning active. The one-hour window
-detects newly retained unknown costs; when it expires, the informational alert continues to report the debt.
+`BaynResearchCostCoverageDegraded` warns when the shared store's unpriced count increases within an hour, any
+unexplained unpriced receipt exists, a claim remains ambiguous, or a priced expense waits more than 300 seconds for
+verification. Degradation must persist for ten minutes. An unchanged historical count does not keep this operational
+warning active when every unpriced receipt is explained as missing allocation or incomplete outcome. The one-hour
+window detects newly retained unknown costs; when it expires, the informational alert continues to report the debt.
 
 Both annotations show the maximum across worker replicas for each condition. Replicas read the same store, so
 their counts must not be summed. Recent growth compares that shared maximum with its minimum over the preceding
@@ -60,25 +61,32 @@ zero. Check `BaynResearchWorkerStale` and worker telemetry separately before int
   allocations have been resolved. The warning retains the greater-than-300-second threshold and ten-minute hold.
 
 Use `max by (reason) (bayn_research_unpriced_by_reason)` for completed attempts missing an allocation, incomplete
-attempts and unexplained receipts. `max(bayn_research_last_unpriced_timestamp_seconds)` gives the newest retained
-unpriced timestamp in Unix seconds, or zero if none exist.
+attempts and unexplained receipts. Use
+`max by (contract, status) (bayn_research_receipts_by_cost_status)` (`contract="active|historical"`,
+`status="verified_priced|pending_priced|unpriced"`) to separate active `bayn.research-receipt.v2` coverage from retired
+historical receipts without hiding historical debt. `max(bayn_research_last_unpriced_timestamp_seconds)` gives the
+newest retained unpriced timestamp in Unix seconds, or zero if none exist.
 
 For a bounded read-only diagnosis, use the existing authorized database connection and retain only aggregate results:
 
 ```sql
 BEGIN READ ONLY;
 SET LOCAL statement_timeout = '5s';
-SELECT count(*) FILTER (WHERE payload->>'costPicoUsd' IS NULL) AS unpriced,
+SELECT payload->>'schemaVersion' AS receipt_schema,
+       count(*) FILTER (WHERE payload->>'costPicoUsd' IS NULL) AS unpriced,
+       count(*) FILTER (WHERE verified_at IS NOT NULL AND payload->>'costPicoUsd' IS NOT NULL) AS verified_priced,
        count(*) FILTER (WHERE verified_at IS NULL AND payload->>'costPicoUsd' IS NOT NULL) AS pending_priced,
        min(created_at) FILTER (WHERE payload->>'costPicoUsd' IS NULL) AS oldest_unpriced,
        max(created_at) FILTER (WHERE payload->>'costPicoUsd' IS NULL) AS newest_unpriced
-FROM research_inference_receipts;
-SELECT CASE WHEN r.payload->'costBasis' = 'null'::jsonb THEN 'null'
+FROM research_inference_receipts
+GROUP BY 1;
+SELECT c.payload->>'schemaVersion' AS receipt_schema,
+       CASE WHEN r.payload->'costBasis' = 'null'::jsonb THEN 'null'
             WHEN NOT (r.payload ? 'costBasis') THEN 'missing' ELSE 'present' END AS cost_basis,
        c.payload->>'outcome' AS outcome, count(*) AS receipts
 FROM research_inference_receipts c JOIN research_inference_runs r USING (run_id)
 WHERE c.payload->>'costPicoUsd' IS NULL
-GROUP BY 1, 2;
+GROUP BY 1, 2, 3;
 ROLLBACK;
 ```
 
@@ -87,7 +95,9 @@ manually marking expenses verified, or retrying inference. A new priced registra
 hash, its effective interval, the declared reserved-capacity allocation and a positive rate covering its attempt.
 From `services/bayn`, run `bun tools/jev/autoresearch/cli.ts editor <rate.json> <source-evidence>` with a
 `costBasis` object and the original bytes matching its `sourceEvidenceHash`. Omitting both files creates an
-unpriced diagnostic. Registration checks the effective interval against the actual request.
+unpriced diagnostic. `bayn-research --validate <run.json>` and `bayn-research --run` report explicit
+`costCoverage` (`ALLOCATED_ESTIMATE` or `UNKNOWN`) so missing allocations stay visible before submission. Registration
+checks the effective interval against the actual request.
 
 Historical attribution requires separately reviewed evidence that preserves the original unknown receipt; this runbook
 does not authorize financial postings or invent a recovery mechanism. The alert covers the retained research-inference

@@ -1,7 +1,9 @@
+import { committedTripleRisk } from '../jev/xenon-capital'
 import { Result, type Schema } from 'effect'
 
 import { makeStrategyProtocolHashResult } from '../contracts'
 import { OrderSide } from '../execution/contracts'
+import { protectionReleaseCommitDeadlineAt } from '../execution/protection-close-basis'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { MarketKind, instrumentMarket } from '../instruments'
 import { defaultMinimumShortBidDepthCoverageBps } from '../jev/alpha-gates'
@@ -153,15 +155,22 @@ export const jevEntryEvidenceIssues = (
       usesTimedAlphaFilter(observation.protocol) &&
       target.selectedSymbols.some((symbol) => instrumentMarket(symbol) === MarketKind.Equity)
     const enforceTargetWeightCap = !isIntradayAlphaTarget(target) && isJevProtocolV52OrNewer(observation.protocol)
+    const leveragedMaximumWeight =
+      !isIntradayAlphaTarget(target) &&
+      isJevProtocolV56OrNewer(observation.protocol) &&
+      observation.protocol.maximumSymbolWeight > 1
+        ? observation.protocol.maximumSymbolWeight
+        : undefined
     const expected = maximumFundedBuyQuantities({
       plans: target.exitPolicy.plans,
       askPriceMicros: plannerInput.referencePrices.askPriceMicros,
       targetWeights: jevPlanningTargetWeights(target),
       capitalMicros: observation.portfolio.brokerState.account.equityMicros,
       precision: observation.protocol.executionModel.precision,
+      ...(leveragedMaximumWeight === undefined ? {} : { maximumWeight: leveragedMaximumWeight }),
       ...(useRiskParity
         ? {
-            sizingMode: executionRiskParityMode(observation.protocol),
+            sizingMode: executionRiskParityMode(observation.protocol, committedTripleRisk(target)),
             ...(enforceTargetWeightCap ? { enforceTargetWeightCap: true } : {}),
           }
         : {}),
@@ -193,6 +202,7 @@ export const jevEntryEvidenceIssues = (
             targetWeights: jevPlanningTargetWeights(target),
             capitalMicros: observation.portfolio.brokerState.account.equityMicros,
             precision: observation.protocol.executionModel.precision,
+            ...(leveragedMaximumWeight === undefined ? {} : { maximumWeight: leveragedMaximumWeight }),
             ...(isIntradayAlphaTarget(target) ? { ignoreDisplayedBidSize: true } : {}),
             ...(hasShortBidDepthGateProtocol(observation.protocol) && !isIntradayAlphaTarget(target)
               ? { minimumBidDepthCoverageBps: defaultMinimumShortBidDepthCoverageBps }
@@ -208,7 +218,7 @@ export const jevEntryEvidenceIssues = (
               : {}),
             ...(useRiskParity
               ? {
-                  sizingMode: executionRiskParityMode(observation.protocol),
+                  sizingMode: executionRiskParityMode(observation.protocol, committedTripleRisk(target)),
                   ...(enforceTargetWeightCap ? { enforceTargetWeightCap: true } : {}),
                 }
               : {}),
@@ -417,6 +427,11 @@ export const jevExitEvidenceIssues = (
       .filter(({ quantityAtoms }) => BigInt(quantityAtoms) !== 0n)
       .map((held) => [held.symbol, held] as const),
   )
+  const protectionClose = input?.protectionClose
+  const commitDeadlineAt =
+    protectionClose === undefined
+      ? target.commitDeadlineAt
+      : protectionReleaseCommitDeadlineAt(target, protectionClose.checkedAt)
   if (
     input === undefined ||
     position === undefined ||
@@ -448,7 +463,10 @@ export const jevExitEvidenceIssues = (
     target.sessionDate !== document.executionSession?.executionSession.date ||
     evidence.portfolio.brokerState.account.accountId !== document.bindings.accountId ||
     document.createdAt < target.observedAt ||
-    (document.replanGenerationHash === undefined && document.createdAt >= target.commitDeadlineAt) ||
+    (protectionClose !== undefined &&
+      (protectionClose.checkedAt < target.observedAt || document.createdAt < protectionClose.checkedAt)) ||
+    (document.replanGenerationHash === undefined &&
+      (commitDeadlineAt === undefined || document.createdAt >= commitDeadlineAt)) ||
     input.brokerState.reconciliation.reconciledAt < evidence.portfolio.brokerState.reconciliation.reconciledAt ||
     input.brokerState.positions.some((held) => {
       if (BigInt(held.quantityAtoms) === 0n) return false

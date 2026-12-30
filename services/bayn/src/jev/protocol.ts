@@ -21,7 +21,7 @@ import {
   jevUniverse,
   v52EquityOnlyJevMarketProfiles,
 } from './markets'
-import { hasRiskSymmetryProtocol, isJevProtocolV59 } from './protocol-features'
+import { hasRiskSymmetryProtocol, isJevProtocolV59, isJevProtocolV60 } from './protocol-features'
 import { jevProtocolDescriptor } from './protocol-registry'
 import {
   JevProtocolSchema,
@@ -37,6 +37,8 @@ import {
   symmetricQuestionPolicyHash,
   v58EquityPolicyHash,
   v59EquityPolicyHash,
+  v60EquityPolicyHash,
+  v60OrderFlowEquityPolicyHash,
   verifiedStopQuestionPolicyHash,
   type JevProtocol,
   type RegisteredJevProtocol,
@@ -81,6 +83,9 @@ import {
   v56MaximumPositions,
   v56MaximumSymbolWeight,
   v57EquityPolicyHash,
+  v60MaximumGrossWeight,
+  v60MaximumPositions,
+  v60MaximumSymbolWeight,
 } from './v47-equity-policy'
 
 export {
@@ -106,7 +111,10 @@ export {
   isJevProtocolV57OrNewer,
   isJevProtocolV58,
   isJevProtocolV59,
+  isJevProtocolV59OrNewer,
+  isJevProtocolV60,
   isXenonProtocol,
+  supportsXenonTripleRiskSizing,
   usesXenonExecutionParityV2,
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
@@ -114,15 +122,38 @@ export {
 export {
   JevProtocolSchema,
   RegisteredJevProtocolSchema,
+  XENON_TRIPLE_RISK_FLAG_KEY,
+  XENON_V60_BASELINE_ENTRY_RISK_BUDGET_BPS,
+  XENON_V60_BASELINE_RISK_MULTIPLIER,
+  XENON_V60_TRIPLE_ENTRY_RISK_BUDGET_BPS,
+  XENON_V60_TRIPLE_RISK_MULTIPLIER,
+  XenonRiskScaleProfileSchema,
+  canSelectXenonTripleRisk,
   compositeQuestionPolicyHash,
   jevProtocolSchemaForQuestionPolicy,
+  reconciledXenonEquityPolicyHashes,
+  requireXenonRiskScaleSelection,
+  resolveXenonRiskScaleSelection,
   symmetricQuestionPolicyHash,
+  usesReconciledXenonBaskets,
+  usesXenonCompletedOrderFlow,
+  usesXenonVetoes,
   v58EquityPolicyHash,
   v59EquityPolicy,
   v59EquityPolicyHash,
+  v60EquityPolicy,
+  v60EquityPolicyHash,
+  v60EquityPolicyHashes,
+  v60OrderFlowEquityPolicy,
+  v60OrderFlowEquityPolicyHash,
+  v60XenonScaledSizingPolicy,
   verifiedStopQuestionPolicyHash,
+  xenonBaselineRiskSelection,
+  xenonTripleRiskSelection,
   type JevProtocol,
   type RegisteredJevProtocol,
+  type XenonRiskScaleProfile,
+  type XenonRiskScaleSelection,
 } from './protocol-schema'
 
 export {
@@ -355,6 +386,20 @@ export const candidateJevProtocolV59Document = Object.freeze({
   equityPolicyHash: v59EquityPolicyHash,
 } as const)
 
+export const candidateJevProtocolV60Document = Object.freeze({
+  ...candidateJevProtocolV59Document,
+  schemaVersion: 'bayn.jev.protocol.v60',
+  equityPolicyHash: v60EquityPolicyHash,
+  maximumPositions: v60MaximumPositions,
+  maximumGrossWeight: v60MaximumGrossWeight,
+  maximumSymbolWeight: v60MaximumSymbolWeight,
+} as const)
+
+export const candidateJevProtocolV60OrderFlowDocument = Object.freeze({
+  ...candidateJevProtocolV60Document,
+  equityPolicyHash: v60OrderFlowEquityPolicyHash,
+} as const)
+
 // The variant compiler replaces the instruction module. Bind its receipt to the document that
 // executable will actually produce, without admitting the variant as the active protocol.
 export const jevInstructionVariantParameterHash = (instructions: JevInstructions) =>
@@ -374,6 +419,8 @@ export const retainedJevProtocolV38Document = Object.freeze({
   ...retainedJevProtocolV39Document,
   schemaVersion: 'bayn.jev.protocol.v38' as const,
 })
+
+export const activeJevProtocolDocument = candidateJevProtocolV60OrderFlowDocument
 
 export const jevDocumentsByVersion = {
   'bayn.jev.protocol.v38': retainedJevProtocolV38Document,
@@ -397,6 +444,7 @@ export const jevDocumentsByVersion = {
   'bayn.jev.protocol.v57': candidateJevProtocolV57Document,
   'bayn.jev.protocol.v58': candidateJevProtocolV58Document,
   'bayn.jev.protocol.v59': candidateJevProtocolV59Document,
+  'bayn.jev.protocol.v60': activeJevProtocolDocument,
 } as const
 
 export const sourceJevProtocolDocument = (protocol: {
@@ -408,26 +456,39 @@ export const sourceJevProtocolDocument = (protocol: {
     if (protocol.equityPolicyHash === retainedRollingV59EquityPolicyHash) return retainedRollingV59Document
     if (protocol.equityPolicyHash === retainedVetoV59EquityPolicyHash) return retainedVetoV59Document
   }
+  if (isJevProtocolV60(protocol) && protocol.equityPolicyHash === v60EquityPolicyHash) {
+    return candidateJevProtocolV60Document
+  }
   return jevDocumentsByVersion[protocol.schemaVersion]
 }
 
 /**
- * Qualification verifier for active and retained Jev protocols (v50, v52..v59).
- * Kept in `jev/protocol.ts` so `shadow-decision-contract.ts` stays disjoint from cutover PRs.
+ * Returns the canonical qualifying strategy protocol hash when `protocol` matches its registered
+ * source document and `qualifyingForLiveAdmission` is true; otherwise returns `null`.
  */
-export const matchesQualifyingJevProtocolIdentity = (protocol: JevProtocol, strategyProtocolHash: string): boolean => {
-  if (jevProtocolDescriptor(protocol)?.qualifyingForLiveAdmission !== true) return false
+export const qualifyingJevProtocolHash = (protocol: JevProtocol): string | null => {
+  if (jevProtocolDescriptor(protocol)?.qualifyingForLiveAdmission !== true) return null
   const parameters = canonicalHashV1Result(protocol)
   const expected = canonicalHashV1Result(sourceJevProtocolDocument(protocol))
-  if (Result.isFailure(parameters) || Result.isFailure(expected) || parameters.success !== expected.success)
-    return false
+  if (Result.isFailure(parameters) || Result.isFailure(expected) || parameters.success !== expected.success) {
+    return null
+  }
   const identity = makeStrategyProtocolHashResult({
     name: 'jev',
     behaviorHash: jevBehaviorHash,
     parameterHash: parameters.success,
     parameterSchemaVersion: protocol.schemaVersion,
   })
-  return Result.isSuccess(identity) && identity.success === strategyProtocolHash
+  return Result.isSuccess(identity) ? identity.success : null
+}
+
+/**
+ * Qualification verifier for active and retained Jev protocols (v50, v52..v60).
+ * Kept in `jev/protocol.ts` so `shadow-decision-contract.ts` stays disjoint from cutover PRs.
+ */
+export const matchesQualifyingJevProtocolIdentity = (protocol: JevProtocol, strategyProtocolHash: string): boolean => {
+  const protocolHash = qualifyingJevProtocolHash(protocol)
+  return protocolHash !== null && protocolHash === strategyProtocolHash
 }
 
 export const decodeChartJevProtocol = (input: unknown) =>
@@ -509,4 +570,12 @@ export const candidateJevProtocolV58Identity = makeCandidateJevProtocolIdentity(
 export const candidateJevProtocolV59Identity = makeCandidateJevProtocolIdentity(
   candidateJevProtocolV59Document,
   v59EquityPolicyHash,
+)
+export const candidateJevProtocolV60Identity = makeCandidateJevProtocolIdentity(
+  candidateJevProtocolV60Document,
+  v60EquityPolicyHash,
+)
+export const candidateJevProtocolV60OrderFlowIdentity = makeCandidateJevProtocolIdentity(
+  candidateJevProtocolV60OrderFlowDocument,
+  v60OrderFlowEquityPolicyHash,
 )

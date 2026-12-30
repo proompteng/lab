@@ -28,6 +28,7 @@ const rowSchema = Schema.Struct({
   close: PositiveFiniteSchema,
   range_bps: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
   volume: PositiveFiniteSchema,
+  first_open: Schema.NullOr(PositiveFiniteSchema),
   first_bar_ts: Schema.Int.check(Schema.isGreaterThan(0)),
   last_bar_ts: Schema.Int.check(Schema.isGreaterThan(0)),
   bar_count: Schema.Int.check(Schema.isGreaterThan(0)),
@@ -119,13 +120,16 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
               end: utcInstantFromEpochMillis(Date.parse(date) - 86_400_000).slice(0, 10),
             }
             const { value } = yield* marketCalendar(query)
-            const sessions = regularEquitySessions(value).slice(-lookback)
+            const allSessions = regularEquitySessions(value)
+            const sessions = allSessions.slice(-lookback)
             if (
               !marketHoursAreCanonical(value) ||
               value.requestedRange.start !== query.start ||
               value.requestedRange.end !== query.end ||
               sessions.length !== lookback ||
-              sessions.some((s) => s.date < query.start || s.date >= date)
+              allSessions.some(
+                (s, i) => s.date < query.start || s.date >= date || (i > 0 && allSessions[i - 1]!.date >= s.date),
+              )
             )
               return yield* unavailable('Xenon requires ten prior regular sessions from the broker calendar')
             const calendarDoneAt = yield* Clock.currentTimeMillis
@@ -144,12 +148,15 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
                   AND source_topic = ${sql.param('String', market.sourceTopics.bars)}
                   AND universe_id = ${sql.param('String', market.universeId)} AND is_final = 1
                   AND has(${sql.param('Array(String)', [...market.candidateSymbols])}, symbol)
+                  AND coalesce(ingest_ts_exact, ingest_ts) <= fromUnixTimestamp64Milli(${sql.param('Int64', startedAt)})
                   AND event_ts >= toDateTime(${sql.param('UInt32', Math.min(...opens))})
                   AND event_ts < toDateTime(${sql.param('UInt32', Math.max(...closes))})
                   AND arrayExists(w -> toUnixTimestamp(ts) >= w.1 AND toUnixTimestamp(ts) < w.2, ${windows})
                 GROUP BY symbol, ts
               )
               SELECT symbol, toString(toDate(ts, 'America/New_York')) AS session_date,
+                if(min(ts) = toStartOfMinute(min(ts)) AND argMin(bar.5, ts) > 0,
+                  toFloat64(argMin(bar.1, ts)), NULL) AS first_open,
                 toFloat64(argMax(bar.4, ts)) AS close,
                 10000 * (toFloat64(max(bar.2)) - toFloat64(min(bar.3))) / toFloat64(argMin(bar.1, ts)) AS range_bps,
                 toFloat64(sum(bar.5)) AS volume,
@@ -182,14 +189,25 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
                   return yield* unavailable(`Missing Xenon history for ${symbol} on ${session.date}`)
                 if (row.first_bar_ts < openSec || row.last_bar_ts + 60 > closeSec || row.first_bar_ts > row.last_bar_ts)
                   return yield* unavailable(`Out-of-session Xenon history for ${symbol} on ${session.date}`)
+                if (row.bar_count * 60 > durationSec)
+                  return yield* unavailable(`Unexpected Xenon bar count for ${symbol} on ${session.date}`)
                 if (row.bar_count * 390 * 60 < pureEtfFullSessionMinimumBars * durationSec)
                   return yield* unavailable(`Insufficient Xenon bar density for ${symbol} on ${session.date}`)
                 if (row.last_bar_ts + 60 !== closeSec)
                   return yield* unavailable(`Incomplete Xenon closing boundary for ${symbol} on ${session.date}`)
                 if (row.first_bar_ts - openSec > maxSymbolOpenGapSeconds)
                   return yield* unavailable(`Incomplete Xenon opening boundary for ${symbol} on ${session.date}`)
+                if (isLatestSession) {
+                  const finalBar = row.closing_bars.at(-1)
+                  if (finalBar === undefined || finalBar[0] !== 1 || finalBar[4] !== row.close) {
+                    return yield* unavailable(`Inconsistent Xenon closing proof for ${symbol} on ${session.date}`)
+                  }
+                }
                 if (row.first_bar_ts === openSec) openBoundaryHits += 1
                 symbols[symbol] = {
+                  ...(isLatestSession && row.first_bar_ts === openSec && row.first_open !== null
+                    ? { open: row.first_open }
+                    : {}),
                   close: row.close,
                   rangeBps: row.range_bps,
                   volume: row.volume,

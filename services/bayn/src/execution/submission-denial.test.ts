@@ -34,7 +34,27 @@ describe('durable submission denial reasons', () => {
   test.each([
     [{ _tag: 'ExpiredRiskDecision', expiresAt: startedAt }, SubmissionDenialReason.ExpiredRiskDecision],
     [{ _tag: 'ExecutionWindowExpired' }, SubmissionDenialReason.ExecutionWindowExpired],
+    [
+      { _tag: 'SessionDrawdownHalted', limitBps: 400, observedBpsFloor: 410 },
+      SubmissionDenialReason.SessionDrawdownHalted,
+    ],
     [{ _tag: 'BrokerStateStale' }, SubmissionDenialReason.BrokerStateStale],
+    [
+      { _tag: 'ProjectedEntryRiskExceeded', budget: 'open', remainingMicros: '1', projectedMicros: '2' },
+      SubmissionDenialReason.ProjectedEntryRiskExceeded,
+    ],
+    [{ _tag: 'EntryProtectionUnverified', symbol: 'AAPL' }, SubmissionDenialReason.EntryProtectionUnverified],
+    [
+      {
+        _tag: 'F1HedgeExposureReversal',
+        symbol: 'AAPL',
+        reason: 'HEDGE_REVERSES_OR_ZEROES_NET',
+        hedgeNotionalMicros: '100',
+        hedgeExposureNotionalMicros: '101',
+        heldDirExposureMicros: '100',
+      },
+      SubmissionDenialReason.NetExposureLimitExceeded,
+    ],
     [{ _tag: 'BrokerStateCacheUnavailable', reason: 'stale' }, SubmissionDenialReason.BrokerStateStale],
     [{ _tag: 'BrokerStateCacheUnavailable', reason: 'consumed' }, SubmissionDenialReason.BrokerStateConsumed],
     [{ _tag: 'IntentAuthorityGenerationMismatch' }, SubmissionDenialReason.IntentAuthorityGenerationMismatch],

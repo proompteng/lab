@@ -1,7 +1,7 @@
 import { Effect, Result } from 'effect'
 
 import { jevObservationForSnapshot, nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
-import { matchedCommittedDecisionFixture } from '../intraday-replay/matched-entry.test-support'
+import { matchedCommittedTargetFixture } from '../intraday-replay/matched-entry.test-support'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { decideJevEntry } from '../jev/decision'
@@ -14,6 +14,7 @@ import { makeStrategyProtocolHashResult } from '../contracts'
 import {
   candidateJevProtocolV58Document,
   candidateJevProtocolV59Document,
+  candidateJevProtocolV60Document,
   defaultJevProtocolDocument,
   jevBehaviorHash,
 } from '../jev/protocol'
@@ -42,7 +43,9 @@ export const makePersistenceDocumentFixture = (
       ? Object.fromEntries(v52CandidateSymbols.map((sym) => [sym, short ? -0.002 : 0.002]))
       : undefined
     const xenon =
-      protocolDocument === candidateJevProtocolV58Document || protocolDocument === candidateJevProtocolV59Document
+      protocolDocument === candidateJevProtocolV58Document ||
+      protocolDocument === candidateJevProtocolV59Document ||
+      protocolDocument === candidateJevProtocolV60Document
     const shortFixture =
       short && !xenon ? Result.getOrThrow(shortNativeEntryFixture(accountId, protocolDocument)) : undefined
     const native = xenon
@@ -72,7 +75,7 @@ export const makePersistenceDocumentFixture = (
       symbols: target.selectedSymbols,
       purpose: IntradaySnapshotPurpose.EntryPricing,
     }).snapshot
-    return yield* matchedCommittedDecisionFixture(native, evidence, '100000000000', pricing, 3, authorityVersion)
+    return yield* matchedCommittedTargetFixture(native, target, '100000000000', pricing, 3, authorityVersion)
   })
 
 export const persistenceDocumentFixture = makePersistenceDocumentFixture('jev-native-test')
@@ -130,5 +133,11 @@ export const cryptoPersistenceDocumentFixture = Effect.gen(function* () {
       purpose: IntradaySnapshotPurpose.EntryPricing,
     }),
   )
-  return yield* matchedCommittedDecisionFixture(native, evidence, '100000000000', pricing, 3)
+  return yield* matchedCommittedTargetFixture(
+    native,
+    Result.getOrThrow(decideJevEntry(evidence)),
+    '100000000000',
+    pricing,
+    3,
+  )
 })
