@@ -149,7 +149,7 @@ const fail = (message: string, cause?: unknown) =>
   new MarketFeatureFailure({ reason: 'schema', message, ...(cause === undefined ? {} : { cause }) })
 
 const extractPayloadTradeIdSource = (rawJson: string): string | undefined => {
-  const tokenMap = new WeakMap<object, string>()
+  const tokenMap = new Map<object, string>()
   const reviver = function (
     this: unknown,
     key: string,
