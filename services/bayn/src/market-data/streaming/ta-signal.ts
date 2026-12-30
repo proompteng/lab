@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { Data, Result, Schema } from 'effect'
+import { Result, Schema } from 'effect'
 
 import { instrumentMarket, MarketKind } from '../../instruments'
 import { isStrictNonEmptyString, SymbolSchema } from '../../schemas'
 import { newYorkDateFromEpochMillis, utcInstantFromEpochMillis } from '../../time'
-import { marketFeatureClockSkewAllowanceMs } from '../features/contract'
+import { MarketFeatureFailure, marketFeatureClockSkewAllowanceMs } from '../features/contract'
 import { intradayEquityClockSession, intradayInstantNanos } from '../intraday/time'
 import { canonicalRawTimestamp } from './raw-events'
 
@@ -17,65 +17,42 @@ export const taSignalSchemaVersion = 1 as const
 export const taSignalSupportedEnvelopeVersion = 2 as const
 export const taSignalSupportedSource = 'ta' as const
 
-export enum TaSignalWindowSize {
-  PT1S = 'PT1S',
-  PT1M = 'PT1M',
-}
+export type TaSignalWindowSize = 'PT1S' | 'PT1M'
 
 export type TaSignalSession = 'pre' | 'regular' | 'post'
 
-export type TaSignalDecodeErrorCode =
-  | 'framing'
-  | 'avro'
-  | 'version'
-  | 'finality'
-  | 'source'
-  | 'symbol'
-  | 'seq'
-  | 'window'
-  | 'timestamp'
-  | 'causality'
-  | 'numeric'
-  | 'transport'
-
-export class TaSignalDecodeError extends Data.TaggedError('TaSignalDecodeError')<{
-  readonly code: TaSignalDecodeErrorCode
-  readonly message: string
-  readonly cause?: unknown
-}> {}
-
-export interface DecodedTaSignalWindow {
+export interface TaSignalWindow {
   readonly size: TaSignalWindowSize
   readonly step: TaSignalWindowSize
-  readonly startAt: string
-  readonly startAtMs: number
-  readonly endAt: string
-  readonly endAtMs: number
+  readonly start: string
+  readonly end: string
+  readonly startMs: number
+  readonly endMs: number
 }
 
-export interface DecodedTaSignalMacd {
+export interface TaSignalMacd {
   readonly macd: number
   readonly signal: number
   readonly hist: number
 }
 
-export interface DecodedTaSignalEma {
+export interface TaSignalEma {
   readonly ema12: number
   readonly ema26: number
 }
 
-export interface DecodedTaSignalBollinger {
+export interface TaSignalBollinger {
   readonly mid: number
   readonly upper: number
   readonly lower: number
 }
 
-export interface DecodedTaSignalVwap {
+export interface TaSignalVwap {
   readonly session: number
   readonly w5m: number | null
 }
 
-export interface DecodedTaSignalImbalance {
+export interface TaSignalImbalance {
   readonly spread: number
   readonly bidPx: number
   readonly askPx: number
@@ -83,11 +60,11 @@ export interface DecodedTaSignalImbalance {
   readonly askSz: number
 }
 
-export interface DecodedTaSignalRealizedVol {
+export interface TaSignalRealizedVol {
   readonly w60s: number
 }
 
-export interface DecodedTaSignalMicrostructureV1 {
+export interface TaSignalMicrostructureV1 {
   readonly schemaVersion: string
   readonly symbol: string
   readonly horizon: string
@@ -107,33 +84,33 @@ export interface DecodedTaSignalMicrostructureV1 {
   }
 }
 
-export interface DecodedTaSignal {
+export interface TaSignal {
   readonly schemaId: typeof taSignalSchemaId
   readonly schemaVersion: typeof taSignalSchemaVersion
-  readonly envelopeVersion: typeof taSignalSupportedEnvelopeVersion
-  readonly source: typeof taSignalSupportedSource
+  readonly version: typeof taSignalSupportedEnvelopeVersion
   readonly isFinal: true
+  readonly source: typeof taSignalSupportedSource
   readonly symbol: string
   readonly seq: string
-  readonly eventAt: string
-  readonly eventAtMs: number
-  readonly ingestedAt: string
-  readonly ingestedAtMs: number
+  readonly eventTs: string
+  readonly ingestTs: string
+  readonly eventTsMs: number
+  readonly ingestTsMs: number
   readonly session: TaSignalSession
   readonly sessionDate: string
-  readonly window: DecodedTaSignalWindow
-  readonly macd: DecodedTaSignalMacd | null
-  readonly ema: DecodedTaSignalEma | null
+  readonly window: TaSignalWindow
+  readonly ema: TaSignalEma | null
+  readonly macd: TaSignalMacd | null
   readonly rsi14: number | null
-  readonly boll: DecodedTaSignalBollinger | null
-  readonly vwap: DecodedTaSignalVwap | null
-  readonly imbalance: DecodedTaSignalImbalance | null
-  readonly volRealized: DecodedTaSignalRealizedVol | null
-  readonly microstructureSignalV1: DecodedTaSignalMicrostructureV1 | null
+  readonly boll: TaSignalBollinger | null
+  readonly vwap: TaSignalVwap | null
+  readonly volRealized: TaSignalRealizedVol | null
+  readonly imbalance: TaSignalImbalance | null
+  readonly microstructureSignalV1: TaSignalMicrostructureV1 | null
 }
 
 export interface DecodeTaSignalOptions {
-  readonly observedAtMs: number
+  readonly observedAtMs?: number
   readonly clockSkewAllowanceMs?: number
   readonly allowedSymbols?: readonly string[]
 }
@@ -143,7 +120,7 @@ export interface KafkaBinaryRecord {
   readonly partition: number
   readonly offset: string
   readonly timestampMs?: number
-  readonly value: Uint8Array
+  readonly value: Buffer | Uint8Array
 }
 
 export interface DecodedTaSignalRecord {
@@ -152,7 +129,7 @@ export interface DecodedTaSignalRecord {
   readonly offset: string
   readonly timestampMs?: number
   readonly contentHash: string
-  readonly signal: DecodedTaSignal
+  readonly signal: TaSignal
 }
 
 /**
@@ -453,12 +430,12 @@ const oneMinuteNanos = 60_000_000_000n
 const canonicalOffsetPattern = /^(?:0|[1-9][0-9]*)$/
 const isEquitySymbol = Schema.is(SymbolSchema)
 
-const fail = (code: TaSignalDecodeErrorCode, message: string, cause?: unknown): TaSignalDecodeError =>
-  new TaSignalDecodeError({ code, message, ...(cause === undefined ? {} : { cause }) })
+const fail = (reason: MarketFeatureFailure['reason'], message: string, cause?: unknown): MarketFeatureFailure =>
+  new MarketFeatureFailure({ reason, message, ...(cause === undefined ? {} : { cause }) })
 
 let cachedType: AvscType<RawTaSignalRecord> | undefined
 
-const getAvroType = (): Result.Result<AvscType<RawTaSignalRecord>, TaSignalDecodeError> => {
+const getAvroType = (): Result.Result<AvscType<RawTaSignalRecord>, MarketFeatureFailure> => {
   if (cachedType !== undefined) return Result.succeed(cachedType)
   return Result.try({
     try: () => {
@@ -485,7 +462,7 @@ const getAvroType = (): Result.Result<AvscType<RawTaSignalRecord>, TaSignalDecod
       cachedType = compiled
       return compiled
     },
-    catch: (cause) => fail('avro', 'Failed to initialize pinned avsc runtime for ta-signals schema', cause),
+    catch: (cause) => fail('schema', 'Failed to initialize pinned avsc runtime for ta-signals schema', cause),
   })
 }
 
@@ -505,44 +482,51 @@ interface ParsedInstant {
   readonly millis: number
 }
 
-const parseInstant = (value: string, label: string): Result.Result<ParsedInstant, TaSignalDecodeError> =>
+const parseInstant = (value: string, label: string): Result.Result<ParsedInstant, MarketFeatureFailure> =>
   Result.gen(function* () {
     const canonical = yield* canonicalRawTimestamp(value).pipe(
-      Result.mapError((cause) => fail('timestamp', `Invalid ${label} timestamp`, cause)),
+      Result.mapError((cause) => fail('schema', `Invalid ${label} timestamp`, cause)),
     )
     const nanos = intradayInstantNanos(canonical)
     const millisBig = nanos / nanosPerMs
     if (millisBig < 0n || millisBig > BigInt(maxEpochMs)) {
-      return yield* Result.fail(fail('timestamp', `${label} timestamp is outside the representable UTC range`))
+      return yield* Result.fail(fail('schema', `${label} timestamp is outside the representable UTC range`))
     }
     return { canonical, nanos, millis: Number(millisBig) }
   })
 
 const validateTimingOptions = (
-  options: DecodeTaSignalOptions,
-): Result.Result<{ readonly observedAtMs: number; readonly clockSkewAllowanceMs: number }, TaSignalDecodeError> => {
-  if (!Number.isSafeInteger(options.observedAtMs) || options.observedAtMs < 0 || options.observedAtMs > maxEpochMs) {
-    return Result.fail(fail('causality', 'observedAtMs must be a safe epoch millisecond integer'))
+  options?: DecodeTaSignalOptions,
+): Result.Result<
+  { readonly observedAtMs: number | undefined; readonly clockSkewAllowanceMs: number },
+  MarketFeatureFailure
+> => {
+  const observedAtMs = options?.observedAtMs
+  if (
+    observedAtMs !== undefined &&
+    (!Number.isSafeInteger(observedAtMs) || observedAtMs < 0 || observedAtMs > maxEpochMs)
+  ) {
+    return Result.fail(fail('window', 'observedAtMs must be a safe epoch millisecond integer'))
   }
-  const clockSkewAllowanceMs = options.clockSkewAllowanceMs ?? marketFeatureClockSkewAllowanceMs
+  const clockSkewAllowanceMs = options?.clockSkewAllowanceMs ?? marketFeatureClockSkewAllowanceMs
   if (
     !Number.isSafeInteger(clockSkewAllowanceMs) ||
     clockSkewAllowanceMs < 0 ||
     clockSkewAllowanceMs > maxClockSkewAllowanceMs
   ) {
-    return Result.fail(fail('causality', 'clockSkewAllowanceMs must be a bounded non-negative safe integer'))
+    return Result.fail(fail('window', 'clockSkewAllowanceMs must be a bounded non-negative safe integer'))
   }
-  return Result.succeed({ observedAtMs: options.observedAtMs, clockSkewAllowanceMs })
+  return Result.succeed({ observedAtMs, clockSkewAllowanceMs })
 }
 
-const decodeMacd = (raw: RawMacdRecord | null): Result.Result<DecodedTaSignalMacd | null, TaSignalDecodeError> => {
+const decodeMacd = (raw: RawMacdRecord | null): Result.Result<TaSignalMacd | null, MarketFeatureFailure> => {
   if (raw === null) return Result.succeed(null)
   if (!isFiniteNumber(raw.macd) || !isFiniteNumber(raw.signal) || !isFiniteNumber(raw.hist)) {
-    return Result.fail(fail('numeric', 'macd values must be finite numbers'))
+    return Result.fail(fail('input', 'macd values must be finite numbers'))
   }
   const tolerance = 1e-9 * Math.max(1, Math.abs(raw.macd), Math.abs(raw.signal), Math.abs(raw.hist))
   if (Math.abs(raw.macd - raw.signal - raw.hist) > tolerance) {
-    return Result.fail(fail('numeric', 'macd.hist does not match macd - signal'))
+    return Result.fail(fail('input', 'macd.hist does not match macd - signal'))
   }
   return Result.succeed({
     macd: normalizeZero(raw.macd),
@@ -551,31 +535,31 @@ const decodeMacd = (raw: RawMacdRecord | null): Result.Result<DecodedTaSignalMac
   })
 }
 
-const decodeEma = (raw: RawEmaRecord | null): Result.Result<DecodedTaSignalEma | null, TaSignalDecodeError> => {
+const decodeEma = (raw: RawEmaRecord | null): Result.Result<TaSignalEma | null, MarketFeatureFailure> => {
   if (raw === null) return Result.succeed(null)
   if (!isFiniteNumber(raw.ema12) || !isFiniteNumber(raw.ema26) || raw.ema12 <= 0 || raw.ema26 <= 0) {
-    return Result.fail(fail('numeric', 'ema values must be positive finite numbers'))
+    return Result.fail(fail('input', 'ema values must be positive finite numbers'))
   }
   return Result.succeed({ ema12: normalizeZero(raw.ema12), ema26: normalizeZero(raw.ema26) })
 }
 
-const decodeRsi14 = (raw: number | null): Result.Result<number | null, TaSignalDecodeError> => {
+const decodeRsi14 = (raw: number | null): Result.Result<number | null, MarketFeatureFailure> => {
   if (raw === null) return Result.succeed(null)
   if (!isFiniteNumber(raw) || raw < 0 || raw > 100) {
-    return Result.fail(fail('numeric', 'rsi14 must be a finite number in [0, 100]'))
+    return Result.fail(fail('input', 'rsi14 must be a finite number in [0, 100]'))
   }
   return Result.succeed(normalizeZero(raw))
 }
 
 const decodeBollinger = (
   raw: RawBollingerRecord | null,
-): Result.Result<DecodedTaSignalBollinger | null, TaSignalDecodeError> => {
+): Result.Result<TaSignalBollinger | null, MarketFeatureFailure> => {
   if (raw === null) return Result.succeed(null)
   if (!isFiniteNumber(raw.mid) || !isFiniteNumber(raw.upper) || !isFiniteNumber(raw.lower)) {
-    return Result.fail(fail('numeric', 'bollinger values must be finite numbers'))
+    return Result.fail(fail('input', 'bollinger values must be finite numbers'))
   }
   if (raw.mid <= 0 || raw.upper < raw.mid || raw.mid < raw.lower) {
-    return Result.fail(fail('numeric', 'bollinger bands must satisfy mid > 0 and lower <= mid <= upper'))
+    return Result.fail(fail('input', 'bollinger bands must satisfy mid > 0 and lower <= mid <= upper'))
   }
   return Result.succeed({
     mid: normalizeZero(raw.mid),
@@ -584,13 +568,13 @@ const decodeBollinger = (
   })
 }
 
-const decodeVwap = (raw: RawVwapRecord | null): Result.Result<DecodedTaSignalVwap | null, TaSignalDecodeError> => {
+const decodeVwap = (raw: RawVwapRecord | null): Result.Result<TaSignalVwap | null, MarketFeatureFailure> => {
   if (raw === null) return Result.succeed(null)
   if (!isFiniteNumber(raw.session) || raw.session <= 0) {
-    return Result.fail(fail('numeric', 'vwap.session must be a positive finite number'))
+    return Result.fail(fail('input', 'vwap.session must be a positive finite number'))
   }
   if (raw.w5m !== null && (!isFiniteNumber(raw.w5m) || raw.w5m <= 0)) {
-    return Result.fail(fail('numeric', 'vwap.w5m must be null or a positive finite number'))
+    return Result.fail(fail('input', 'vwap.w5m must be null or a positive finite number'))
   }
   return Result.succeed({
     session: normalizeZero(raw.session),
@@ -600,7 +584,7 @@ const decodeVwap = (raw: RawVwapRecord | null): Result.Result<DecodedTaSignalVwa
 
 const decodeImbalance = (
   raw: RawImbalanceRecord | null,
-): Result.Result<DecodedTaSignalImbalance | null, TaSignalDecodeError> => {
+): Result.Result<TaSignalImbalance | null, MarketFeatureFailure> => {
   if (raw === null) return Result.succeed(null)
   if (
     !isFiniteNumber(raw.spread) ||
@@ -609,20 +593,20 @@ const decodeImbalance = (
     !isFiniteNumber(raw.bid_sz) ||
     !isFiniteNumber(raw.ask_sz)
   ) {
-    return Result.fail(fail('numeric', 'imbalance values must be finite numbers'))
+    return Result.fail(fail('input', 'imbalance values must be finite numbers'))
   }
   if (raw.bid_px < 0 || raw.ask_px < 0 || raw.bid_sz < 0 || raw.ask_sz < 0) {
-    return Result.fail(fail('numeric', 'imbalance prices and sizes must be non-negative'))
+    return Result.fail(fail('input', 'imbalance prices and sizes must be non-negative'))
   }
   if ((raw.bid_px === 0 && raw.bid_sz > 0) || (raw.ask_px === 0 && raw.ask_sz > 0)) {
-    return Result.fail(fail('numeric', 'imbalance cannot report positive size at a zero price'))
+    return Result.fail(fail('input', 'imbalance cannot report positive size at a zero price'))
   }
   if (raw.bid_px > 0 && raw.ask_px > 0 && (raw.ask_px < raw.bid_px || raw.spread < 0)) {
-    return Result.fail(fail('numeric', 'imbalance quote is crossed'))
+    return Result.fail(fail('input', 'imbalance quote is crossed'))
   }
   const tolerance = 1e-9 * Math.max(1, Math.abs(raw.ask_px), Math.abs(raw.bid_px))
   if (Math.abs(raw.spread - (raw.ask_px - raw.bid_px)) > tolerance) {
-    return Result.fail(fail('numeric', 'imbalance.spread does not match ask_px - bid_px'))
+    return Result.fail(fail('input', 'imbalance.spread does not match ask_px - bid_px'))
   }
   return Result.succeed({
     spread: normalizeZero(raw.spread),
@@ -635,10 +619,10 @@ const decodeImbalance = (
 
 const decodeRealizedVol = (
   raw: RawRealizedVolRecord | null,
-): Result.Result<DecodedTaSignalRealizedVol | null, TaSignalDecodeError> => {
+): Result.Result<TaSignalRealizedVol | null, MarketFeatureFailure> => {
   if (raw === null) return Result.succeed(null)
   if (!isFiniteNumber(raw.w60s) || raw.w60s < 0) {
-    return Result.fail(fail('numeric', 'vol_realized.w60s must be a non-negative finite number'))
+    return Result.fail(fail('input', 'vol_realized.w60s must be a non-negative finite number'))
   }
   return Result.succeed({ w60s: normalizeZero(raw.w60s) })
 }
@@ -646,7 +630,7 @@ const decodeRealizedVol = (
 const decodeMicrostructure = (
   raw: RawMicrostructureRecord | null,
   envelopeSymbol: string,
-): Result.Result<DecodedTaSignalMicrostructureV1 | null, TaSignalDecodeError> => {
+): Result.Result<TaSignalMicrostructureV1 | null, MarketFeatureFailure> => {
   if (raw === null) return Result.succeed(null)
   if (
     !isStrictNonEmptyString(raw.schema_version) ||
@@ -658,10 +642,10 @@ const decodeMicrostructure = (
     !isStrictNonEmptyString(raw.artifact.feature_schema_version) ||
     !isStrictNonEmptyString(raw.artifact.training_run_id)
   ) {
-    return Result.fail(fail('numeric', 'microstructure_signal_v1 metadata fields must be strict non-empty strings'))
+    return Result.fail(fail('input', 'microstructure_signal_v1 metadata fields must be strict non-empty strings'))
   }
   if (raw.symbol !== envelopeSymbol) {
-    return Result.fail(fail('numeric', 'microstructure_signal_v1 symbol differs from envelope symbol'))
+    return Result.fail(fail('input', 'microstructure_signal_v1 symbol differs from envelope symbol'))
   }
   const { up, flat, down } = raw.direction_probabilities
   if (
@@ -676,10 +660,10 @@ const decodeMicrostructure = (
     down > 1 ||
     Math.abs(up + flat + down - 1) > 1e-6
   ) {
-    return Result.fail(fail('numeric', 'microstructure_signal_v1 direction probabilities must be valid and sum to 1'))
+    return Result.fail(fail('input', 'microstructure_signal_v1 direction probabilities must be valid and sum to 1'))
   }
   if (!isFiniteNumber(raw.expected_spread_impact_bps) || !isFiniteNumber(raw.expected_slippage_bps)) {
-    return Result.fail(fail('numeric', 'microstructure_signal_v1 bps estimates must be finite numbers'))
+    return Result.fail(fail('input', 'microstructure_signal_v1 bps estimates must be finite numbers'))
   }
   return Result.succeed({
     schemaVersion: raw.schema_version,
@@ -702,63 +686,59 @@ const decodeMicrostructure = (
   })
 }
 
-export const decodeTaSignalBytes = (
-  payload: Uint8Array,
-  options: DecodeTaSignalOptions,
-): Result.Result<DecodedTaSignal, TaSignalDecodeError> =>
+export const decodeTaSignal = (
+  bytes: Buffer | Uint8Array,
+  options?: DecodeTaSignalOptions,
+): Result.Result<TaSignal, MarketFeatureFailure> =>
   Result.gen(function* () {
     const timing = yield* validateTimingOptions(options)
-    if (!(payload instanceof Uint8Array) || payload.byteLength <= wireHeaderBytes) {
-      return yield* Result.fail(fail('framing', 'ta-signals payload must be a framed Avro byte array'))
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength <= wireHeaderBytes) {
+      return yield* Result.fail(fail('schema', 'ta-signals payload must be a framed Avro byte array'))
     }
-    const headerView = new DataView(payload.buffer, payload.byteOffset, wireHeaderBytes)
+    const headerView = new DataView(bytes.buffer, bytes.byteOffset, wireHeaderBytes)
     if (headerView.getUint8(0) !== taSignalWireMagicByte) {
-      return yield* Result.fail(fail('framing', 'ta-signals frame must start with Confluent magic byte 0'))
+      return yield* Result.fail(fail('schema', 'ta-signals frame must start with Confluent magic byte 0'))
     }
     const schemaId = headerView.getUint32(1, false)
     if (schemaId !== taSignalSchemaId) {
-      return yield* Result.fail(fail('framing', `Unsupported ta-signals schema ID ${schemaId}; expected 9`))
+      return yield* Result.fail(fail('schema', `Unsupported ta-signals schema ID ${schemaId}; expected 9`))
     }
 
     const type = yield* getAvroType()
-    const body = Buffer.from(payload.buffer, payload.byteOffset + wireHeaderBytes, payload.byteLength - wireHeaderBytes)
+    const body = Buffer.from(bytes.buffer, bytes.byteOffset + wireHeaderBytes, bytes.byteLength - wireHeaderBytes)
     const decoded = yield* Result.try({
       try: () => type.decode(body, 0),
-      catch: (cause) => fail('avro', 'Failed to decode ta-signals Avro binary payload', cause),
+      catch: (cause) => fail('schema', 'Failed to decode ta-signals Avro binary payload', cause),
     })
     if (decoded.offset !== body.byteLength || decoded.value === undefined) {
-      return yield* Result.fail(fail('avro', 'ta-signals Avro payload is truncated or has trailing bytes'))
+      return yield* Result.fail(fail('schema', 'ta-signals Avro payload is truncated or has trailing bytes'))
     }
 
     const raw = decoded.value
     if (raw.version !== taSignalSupportedEnvelopeVersion) {
-      return yield* Result.fail(fail('version', 'Unsupported ta-signals envelope version; expected 2'))
+      return yield* Result.fail(fail('identity', 'Unsupported ta-signals envelope version; expected 2'))
     }
     if (raw.is_final !== true) {
-      return yield* Result.fail(fail('finality', 'ta-signals record must be final (is_final === true)'))
+      return yield* Result.fail(fail('identity', 'ta-signals record must be final (is_final === true)'))
     }
     if (raw.source !== taSignalSupportedSource) {
-      return yield* Result.fail(fail('source', 'Unsupported ta-signals source; expected "ta"'))
+      return yield* Result.fail(fail('identity', 'Unsupported ta-signals source; expected "ta"'))
     }
     if (!isEquitySymbol(raw.symbol) || instrumentMarket(raw.symbol) !== MarketKind.Equity) {
-      return yield* Result.fail(fail('symbol', 'ta-signals symbol must be a valid US equity symbol'))
+      return yield* Result.fail(fail('identity', 'ta-signals symbol must be a valid US equity symbol'))
     }
-    if (options.allowedSymbols !== undefined && !options.allowedSymbols.includes(raw.symbol)) {
-      return yield* Result.fail(fail('symbol', `ta-signals symbol ${raw.symbol} is outside allowedSymbols`))
+    if (options?.allowedSymbols !== undefined && !options.allowedSymbols.includes(raw.symbol)) {
+      return yield* Result.fail(fail('identity', `ta-signals symbol ${raw.symbol} is outside allowedSymbols`))
     }
     if (typeof raw.seq !== 'bigint' || raw.seq < 0n || raw.seq > maxInt64) {
-      return yield* Result.fail(fail('seq', 'ta-signals seq must be a non-negative signed 64-bit integer'))
+      return yield* Result.fail(fail('input', 'ta-signals seq must be a non-negative signed 64-bit integer'))
     }
 
     if (raw.window === null) {
       return yield* Result.fail(fail('window', 'ta-signals window must be present'))
     }
-    const windowSize =
-      raw.window.size === TaSignalWindowSize.PT1S
-        ? TaSignalWindowSize.PT1S
-        : raw.window.size === TaSignalWindowSize.PT1M
-          ? TaSignalWindowSize.PT1M
-          : undefined
+    const windowSize: TaSignalWindowSize | undefined =
+      raw.window.size === 'PT1S' ? 'PT1S' : raw.window.size === 'PT1M' ? 'PT1M' : undefined
     if (windowSize === undefined) {
       return yield* Result.fail(fail('window', 'Unsupported ta-signals window size; expected PT1S or PT1M'))
     }
@@ -774,21 +754,21 @@ export const decodeTaSignalBytes = (
     const event = yield* parseInstant(raw.event_ts, 'event_ts')
     const ingested = yield* parseInstant(raw.ingest_ts, 'ingest_ts')
 
-    const expectedDurationNanos = windowSize === TaSignalWindowSize.PT1S ? oneSecondNanos : oneMinuteNanos
+    const expectedDurationNanos = windowSize === 'PT1S' ? oneSecondNanos : oneMinuteNanos
     if (
       windowEnd.nanos - windowStart.nanos !== expectedDurationNanos ||
       windowStart.nanos % expectedDurationNanos !== 0n
     ) {
       return yield* Result.fail(fail('window', `ta-signals ${windowSize} window must be aligned and exact`))
     }
-    const expectedEventNanos = windowSize === TaSignalWindowSize.PT1S ? windowEnd.nanos : windowStart.nanos
+    const expectedEventNanos = windowSize === 'PT1S' ? windowEnd.nanos : windowStart.nanos
     if (event.nanos !== expectedEventNanos) {
       return yield* Result.fail(
         fail(
           'window',
-          windowSize === TaSignalWindowSize.PT1S
-            ? 'ta-signals PT1S event_ts must equal window.end'
-            : 'ta-signals PT1M event_ts must equal window.start',
+          windowSize === 'PT1S'
+            ? 'ta-signals PT1S eventTs must equal window.end'
+            : 'ta-signals PT1M eventTs must equal window.start',
         ),
       )
     }
@@ -802,74 +782,76 @@ export const decodeTaSignalBytes = (
     }
 
     const skewNanos = BigInt(timing.clockSkewAllowanceMs) * nanosPerMs
-    const observedLimitNanos = BigInt(timing.observedAtMs + timing.clockSkewAllowanceMs) * nanosPerMs + 999_999n
     if (ingested.nanos + skewNanos < windowEnd.nanos) {
-      return yield* Result.fail(fail('causality', 'ta-signals ingest_ts precedes window close beyond clock skew'))
+      return yield* Result.fail(fail('window', 'ta-signals ingestTs precedes window close beyond clock skew'))
     }
-    if (
-      windowEnd.nanos > observedLimitNanos ||
-      event.nanos > observedLimitNanos ||
-      ingested.nanos > observedLimitNanos
-    ) {
-      return yield* Result.fail(fail('causality', 'ta-signals timestamp is in the future relative to observedAtMs'))
+    if (timing.observedAtMs !== undefined) {
+      const observedLimitNanos = BigInt(timing.observedAtMs + timing.clockSkewAllowanceMs) * nanosPerMs + 999_999n
+      if (
+        windowEnd.nanos > observedLimitNanos ||
+        event.nanos > observedLimitNanos ||
+        ingested.nanos > observedLimitNanos
+      ) {
+        return yield* Result.fail(fail('window', 'ta-signals timestamp is in the future relative to observedAtMs'))
+      }
     }
 
-    const macd = yield* decodeMacd(raw.macd)
     const ema = yield* decodeEma(raw.ema)
+    const macd = yield* decodeMacd(raw.macd)
     const rsi14 = yield* decodeRsi14(raw.rsi14)
     const boll = yield* decodeBollinger(raw.boll)
     const vwap = yield* decodeVwap(raw.vwap)
-    const imbalance = yield* decodeImbalance(raw.imbalance)
     const volRealized = yield* decodeRealizedVol(raw.vol_realized)
+    const imbalance = yield* decodeImbalance(raw.imbalance)
     const microstructureSignalV1 = yield* decodeMicrostructure(raw.microstructure_signal_v1, raw.symbol)
 
     return {
       schemaId: taSignalSchemaId,
       schemaVersion: taSignalSchemaVersion,
-      envelopeVersion: taSignalSupportedEnvelopeVersion,
-      source: taSignalSupportedSource,
+      version: taSignalSupportedEnvelopeVersion,
       isFinal: true,
+      source: taSignalSupportedSource,
       symbol: raw.symbol,
       seq: raw.seq.toString(),
-      eventAt: event.canonical,
-      eventAtMs: event.millis,
-      ingestedAt: ingested.canonical,
-      ingestedAtMs: ingested.millis,
+      eventTs: event.canonical,
+      ingestTs: ingested.canonical,
+      eventTsMs: event.millis,
+      ingestTsMs: ingested.millis,
       session: startSession,
       sessionDate,
       window: {
         size: windowSize,
         step: windowSize,
-        startAt: windowStart.canonical,
-        startAtMs: windowStart.millis,
-        endAt: windowEnd.canonical,
-        endAtMs: windowEnd.millis,
+        start: windowStart.canonical,
+        end: windowEnd.canonical,
+        startMs: windowStart.millis,
+        endMs: windowEnd.millis,
       },
-      macd,
       ema,
+      macd,
       rsi14,
       boll,
       vwap,
-      imbalance,
       volRealized,
+      imbalance,
       microstructureSignalV1,
     }
   })
 
 export const decodeTaSignalKafkaRecord = (
   record: KafkaBinaryRecord,
-  options: DecodeTaSignalOptions,
-): Result.Result<DecodedTaSignalRecord, TaSignalDecodeError> =>
+  options?: DecodeTaSignalOptions,
+): Result.Result<DecodedTaSignalRecord, MarketFeatureFailure> =>
   Result.gen(function* () {
     const timing = yield* validateTimingOptions(options)
     if (record.topic !== taSignalsTopic) {
-      return yield* Result.fail(fail('transport', `Unexpected ta-signals topic ${record.topic}`))
+      return yield* Result.fail(fail('input', `Unexpected ta-signals topic ${record.topic}`))
     }
     if (!Number.isSafeInteger(record.partition) || record.partition < 0 || record.partition > maxKafkaPartition) {
-      return yield* Result.fail(fail('transport', 'ta-signals Kafka partition is outside the valid domain'))
+      return yield* Result.fail(fail('input', 'ta-signals Kafka partition is outside the valid domain'))
     }
     if (!canonicalOffsetPattern.test(record.offset) || BigInt(record.offset) > maxInt64) {
-      return yield* Result.fail(fail('transport', 'ta-signals Kafka offset is invalid or exceeds int64'))
+      return yield* Result.fail(fail('input', 'ta-signals Kafka offset is invalid or exceeds int64'))
     }
     // Flink SignalSerializationSchema writes event time (window.start for PT1M, window.end for PT1S) to ProducerRecord.timestamp.
     if (
@@ -877,11 +859,11 @@ export const decodeTaSignalKafkaRecord = (
       (!Number.isSafeInteger(record.timestampMs) ||
         record.timestampMs < 0 ||
         record.timestampMs > maxEpochMs ||
-        record.timestampMs > timing.observedAtMs + timing.clockSkewAllowanceMs)
+        (timing.observedAtMs !== undefined && record.timestampMs > timing.observedAtMs + timing.clockSkewAllowanceMs))
     ) {
-      return yield* Result.fail(fail('transport', 'ta-signals Kafka timestampMs is invalid or in the future'))
+      return yield* Result.fail(fail('input', 'ta-signals Kafka timestampMs is invalid or in the future'))
     }
-    const signal = yield* decodeTaSignalBytes(record.value, options)
+    const signal = yield* decodeTaSignal(record.value, options)
     const contentHash = createHash('sha256').update(record.value).digest('hex')
     return {
       topic: record.topic,
