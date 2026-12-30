@@ -1,10 +1,13 @@
 import { describe, expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
 
+import { OrderSide, type Fill } from '../execution/contracts'
+import { legacyFillSchemaVersion } from '../execution/legacy-wire'
 import { defaultBaynFeatureFlags, type BaynFeatureFlags } from '../feature-flags'
 import { quantityScale } from '../quantity'
 import { strictParseOptions } from '../schemas'
 import { decideJevEntry, JevEntryTargetSchema } from './decision'
+import { xenonOpeningPortfolioAt } from './native.test-support'
 import { makeJevObservation, ownJevObservation } from './observation'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
 import { rollingEntryRejection } from './rolling-entry-confirmation'
@@ -13,6 +16,7 @@ import { makeV59Response } from './v59-xenon-cutover.test-support'
 import {
   makeObservedEntryFixture,
   prepareObservedBatchRequests,
+  xenonTestSession,
   type RawFixtureBar,
   type RawFixtureQuote,
 } from './xenon-observed.test-support'
@@ -62,6 +66,13 @@ const setHistoryRangeBps = (
   return { ...fixture, observation, owned }
 }
 
+const LEADER_RAMP_BLOCKS: Readonly<Record<string, readonly [startOffset: number, endOffset: number]>> = {
+  NVDA: [1, 5],
+  MSFT: [6, 10],
+  QQQ: [11, 15],
+  AMD: [16, 20],
+}
+
 const makeGraceBarClose = (input: {
   readonly sign: 1 | -1
   readonly origin: number
@@ -69,11 +80,9 @@ const makeGraceBarClose = (input: {
   readonly originRetBySymbol: Readonly<Record<string, number>>
   readonly graceRetBySymbol?: Readonly<Record<string, number>>
   readonly defaultRetBps?: number
-  readonly plateauFromOffset?: number
 }) => {
   const { sign, origin, minute, originRetBySymbol, graceRetBySymbol = {}, defaultRetBps = 5 } = input
   const startMin = origin - LOOKBACK
-  const plateauStart = input.plateauFromOffset === undefined ? undefined : origin - input.plateauFromOffset
   return (symbol: string, t: number): number => {
     const originRet = originRetBySymbol[symbol] ?? defaultRetBps
     if (t <= startMin) return 100
@@ -81,12 +90,97 @@ const makeGraceBarClose = (input: {
       const targetRet = t === minute ? (graceRetBySymbol[symbol] ?? originRet) : originRet
       return 100 * (1 + (sign * targetRet) / 10_000)
     }
-    if (plateauStart !== undefined && t >= plateauStart) {
-      return 100 * (1 + (sign * originRet) / 10_000)
-    }
-    const endRamp = plateauStart ?? origin
-    const frac = Math.min(1, (t - startMin) / Math.max(1, endRamp - startMin))
+    // Disjoint 5-minute monotonic blocks yield -0.20 pairwise correlation among leaders
+    // and +0.20 vs the 25-minute default ramp, while staying flat from origin-9..origin.
+    const [blockStart, blockEnd] = LEADER_RAMP_BLOCKS[symbol] ?? [1, 25]
+    const rampStart = startMin + blockStart - 1
+    const rampEnd = startMin + blockEnd
+    if (t <= rampStart) return 100
+    const frac = Math.min(1, (t - rampStart) / Math.max(1, rampEnd - rampStart))
     return 100 * (1 + (sign * originRet * frac) / 10_000)
+  }
+}
+
+const makeLiquidBarTransform =
+  (
+    closeAt: (symbol: string, t: number) => number,
+    vwapAt?: (symbol: string, t: number, close: number) => number,
+  ): ((bar: RawFixtureBar, t: number) => RawFixtureBar) =>
+  (bar, t) => {
+    const close = closeAt(bar.symbol, t)
+    const vwap = vwapAt === undefined ? close : vwapAt(bar.symbol, t, close)
+    const open = close * 0.9999
+    return {
+      ...bar,
+      open,
+      high: Math.max(open, close, vwap) + 0.05,
+      low: Math.min(open, close, vwap) - 0.05,
+      close,
+      volume: 50_000,
+      vwap,
+    }
+  }
+
+const withProtectedHeldPosition = (
+  fixture: ReturnType<typeof makeObservedEntryFixture>,
+  input: {
+    readonly symbol: string
+    readonly side: 'LONG' | 'SHORT'
+    readonly shares: bigint
+    readonly origin: number
+  },
+): {
+  readonly fixture: ReturnType<typeof makeObservedEntryFixture>
+  readonly sessionFills: readonly Fill[]
+} => {
+  const portfolio = xenonOpeningPortfolioAt(fixture.observedAt, {
+    filledSymbol: input.symbol,
+    filledSide: input.side,
+    filledShares: input.shares,
+  })
+  const accountId = portfolio.brokerState.account.accountId
+  const equityShortEligibility =
+    fixture.observation.payload.equityShortEligibility === undefined
+      ? undefined
+      : Object.fromEntries(
+          Object.entries(fixture.observation.payload.equityShortEligibility).map(([sym, entry]) => [
+            sym,
+            { ...entry, accountId },
+          ]),
+        )
+  const observation = Result.getOrThrow(
+    makeJevObservation({
+      cycleId: fixture.observation.payload.cycleId,
+      authorityGenerationHash: fixture.observation.payload.authorityGenerationHash,
+      portfolio,
+      protocol: fixture.protocol,
+      snapshot: fixture.snapshot,
+      ...(fixture.observation.payload.xenonHistory === undefined
+        ? {}
+        : { xenonHistory: fixture.observation.payload.xenonHistory }),
+      ...(equityShortEligibility === undefined ? {} : { equityShortEligibility }),
+      xenonFilledSymbols: [input.symbol],
+    }),
+  )
+  const owned = Result.getOrThrow(ownJevObservation(observation.payload))
+  const sessionFills: readonly Fill[] = [
+    {
+      schemaVersion: legacyFillSchemaVersion,
+      accountId,
+      fillId: 'held-open-fill-1',
+      brokerOrderId: 'held-open-order-1',
+      clientOrderId: 'held-open-client-1',
+      symbol: input.symbol,
+      side: input.side === 'SHORT' ? OrderSide.Sell : OrderSide.Buy,
+      quantityAtoms: (input.shares * quantityScale).toString(),
+      priceAtoms: '100000000',
+      feeMicros: '0',
+      occurredAt: xenonTestSession.at(input.origin, 200),
+    },
+  ]
+  return {
+    fixture: { ...fixture, accountId, portfolio, observation, owned },
+    sessionFills,
   }
 }
 
@@ -121,7 +215,6 @@ const makeTargetForOrigin = async (
   options?: {
     readonly rangeBpsBySymbol?: Readonly<Record<string, number>>
     readonly targetSymbol?: string
-    readonly plateauFromOffset?: number
   },
 ) => {
   const sign: 1 | -1 = side === 'SHORT' ? -1 : 1
@@ -131,11 +224,12 @@ const makeTargetForOrigin = async (
     origin,
     minute,
     originRetBySymbol,
-    ...(options?.plateauFromOffset === undefined ? {} : { plateauFromOffset: options.plateauFromOffset }),
   })
   let fixture = makeObservedEntryFixture({
     minute,
+    shortAllowed: true,
     closeAtMinute: closeAt,
+    transformBar: makeLiquidBarTransform(closeAt),
     transformQuote: makeSpreadQuote({ spreadBpsBySymbol }),
     tradePrice: (sym) => closeAt(sym, origin),
   })
@@ -229,26 +323,29 @@ describe('V60 observed P2 rolling grace economics', () => {
           minute,
           originRetBySymbol: originRet,
           graceRetBySymbol: graceRet,
-          plateauFromOffset: 8,
         })
         const quoteMidOverride = { AMD: closeAt('AMD', minute) }
         const fixture = makeObservedEntryFixture({
           minute,
+          shortAllowed: true,
           closeAtMinute: closeAt,
+          transformBar: makeLiquidBarTransform(closeAt),
           transformQuote: makeSpreadQuote({ spreadBpsBySymbol: spreadBps, midOverrideBySymbol: quoteMidOverride }),
           tradePrice: (sym) => quoteMidOverride[sym as keyof typeof quoteMidOverride] ?? closeAt(sym, origin),
         })
 
         // Origin minute alone admits AMD (positive control).
+        const originCloseAt = makeGraceBarClose({
+          sign,
+          origin,
+          minute: origin,
+          originRetBySymbol: originRet,
+        })
         const originFixture = makeObservedEntryFixture({
           minute: origin,
-          closeAtMinute: makeGraceBarClose({
-            sign,
-            origin,
-            minute: origin,
-            originRetBySymbol: originRet,
-            plateauFromOffset: 8,
-          }),
+          shortAllowed: true,
+          closeAtMinute: originCloseAt,
+          transformBar: makeLiquidBarTransform(originCloseAt),
           transformQuote: makeSpreadQuote({ spreadBpsBySymbol: spreadBps }),
           tradePrice: (sym) => closeAt(sym, origin),
         })
@@ -274,7 +371,6 @@ describe('V60 observed P2 rolling grace economics', () => {
         // Matching handoff gate also rejects an AMD target against the deteriorated grace snapshot.
         const { target } = await makeTargetForOrigin(side, minute, originRet, spreadBps, featureFlags, {
           targetSymbol: 'AMD',
-          plateauFromOffset: 8,
         })
         expect(target.selectedSymbols).toEqual(['AMD'])
         expect(rollingEntryRejection(target, fixture.snapshot)).toBeDefined()
@@ -301,12 +397,13 @@ describe('V60 observed P2 rolling grace economics', () => {
         minute,
         originRetBySymbol: originRet,
         graceRetBySymbol: graceRet,
-        plateauFromOffset: 8,
       })
       const amdQuoteMid = 100 * (1 + (sign * 21.5) / 10_000)
       const fixture = makeObservedEntryFixture({
         minute,
+        shortAllowed: true,
         closeAtMinute: closeAt,
+        transformBar: makeLiquidBarTransform(closeAt),
         transformQuote: makeSpreadQuote({
           spreadBpsBySymbol: spreadBps,
           midOverrideBySymbol: { AMD: amdQuoteMid },
@@ -321,7 +418,6 @@ describe('V60 observed P2 rolling grace economics', () => {
 
       const { target } = await makeTargetForOrigin(side, minute, originRet, spreadBps, OBSERVED_ON_FLAGS, {
         targetSymbol: 'AMD',
-        plateauFromOffset: 8,
       })
       expect(target.selectedSymbols).toEqual(['AMD'])
       const rejection = rollingEntryRejection(target, fixture.snapshot)
@@ -345,12 +441,13 @@ describe('V60 observed P2 rolling grace economics', () => {
       minute,
       originRetBySymbol: originRet,
       graceRetBySymbol: graceRet,
-      plateauFromOffset: 8,
     })
     const fixture = setHistoryRangeBps(
       makeObservedEntryFixture({
         minute,
+        shortAllowed: true,
         closeAtMinute: closeAt,
+        transformBar: makeLiquidBarTransform(closeAt),
         transformQuote: makeSpreadQuote({
           spreadBpsBySymbol: spreadBps,
           midOverrideBySymbol: { AMD: closeAt('AMD', minute) },
@@ -369,7 +466,6 @@ describe('V60 observed P2 rolling grace economics', () => {
     const { target } = await makeTargetForOrigin('LONG', minute, originRet, spreadBps, OBSERVED_ON_FLAGS, {
       rangeBpsBySymbol: { AMD: 300 },
       targetSymbol: 'AMD',
-      plateauFromOffset: 8,
     })
     expect(target.selectedSymbols).toEqual(['AMD'])
     expect(rollingEntryRejection(target, fixture.snapshot)).toContain('volatility')
@@ -389,11 +485,12 @@ describe('V60 observed P2 rolling grace economics', () => {
       minute,
       originRetBySymbol: originRet,
       graceRetBySymbol: { AMD: 16 },
-      plateauFromOffset: 8,
     })
     const reversalFixture = makeObservedEntryFixture({
       minute,
+      shortAllowed: true,
       closeAtMinute: reversalClose,
+      transformBar: makeLiquidBarTransform(reversalClose),
       transformQuote: makeSpreadQuote({
         spreadBpsBySymbol: spreadBps,
         midOverrideBySymbol: { AMD: reversalClose('AMD', minute) },
@@ -410,7 +507,6 @@ describe('V60 observed P2 rolling grace economics', () => {
 
     const { target } = await makeTargetForOrigin('LONG', minute, originRet, spreadBps, OBSERVED_ON_FLAGS, {
       targetSymbol: 'AMD',
-      plateauFromOffset: 8,
     })
     expect(target.selectedSymbols).toEqual(['AMD'])
     expect(rollingEntryRejection(target, reversalFixture.snapshot)).toContain('reversal')
@@ -422,24 +518,14 @@ describe('V60 observed P2 rolling grace economics', () => {
       minute,
       originRetBySymbol: originRet,
       graceRetBySymbol: { AMD: 18 },
-      plateauFromOffset: 8,
     })
     const vwapFixture = makeObservedEntryFixture({
       minute,
+      shortAllowed: true,
       closeAtMinute: vwapClose,
-      transformBar: (bar: RawFixtureBar, t: number): RawFixtureBar => {
-        const close = vwapClose(bar.symbol, t)
-        const vwap = bar.symbol === 'AMD' && t >= 31 && t <= minute ? 100.25 : close
-        return {
-          ...bar,
-          open: close * 0.9999,
-          high: Math.max(close, vwap) + 0.05,
-          low: Math.min(close, vwap) - 0.05,
-          close,
-          volume: 2_000,
-          vwap,
-        }
-      },
+      transformBar: makeLiquidBarTransform(vwapClose, (symbol, t, close) =>
+        symbol === 'AMD' && t >= 31 && t <= minute ? 100.25 : close,
+      ),
       transformQuote: makeSpreadQuote({
         spreadBpsBySymbol: spreadBps,
         midOverrideBySymbol: { AMD: vwapClose('AMD', minute) },
@@ -560,22 +646,27 @@ describe('V60 observed P2 rolling grace economics', () => {
           minute,
           originRetBySymbol: originRet,
           graceRetBySymbol: graceRet,
-          plateauFromOffset: 8,
         })
         const amdGraceMid = closeAt('AMD', minute)
-        const fixture = makeObservedEntryFixture({
+        const baseFixture = makeObservedEntryFixture({
           minute,
+          shortAllowed: true,
           closeAtMinute: closeAt,
+          transformBar: makeLiquidBarTransform(closeAt),
           transformQuote: makeSpreadQuote({
             spreadBpsBySymbol: spreadBps,
             midOverrideBySymbol: { AMD: amdGraceMid },
           }),
           tradePrice: (sym) => (sym === 'AMD' ? amdGraceMid : closeAt(sym, origin)),
-          xenonFilledSymbols: ['MSFT'],
-          heldPosition: { symbol: 'MSFT', side },
+        })
+        const { fixture, sessionFills } = withProtectedHeldPosition(baseFixture, {
+          symbol: 'MSFT',
+          side,
+          shares: 10n,
+          origin,
         })
         const plan = Result.getOrThrow(
-          evaluateXenonPlanWithFullBasket(fixture.owned.verified, { graceMinutes: 2, featureFlags }),
+          evaluateXenonPlanWithFullBasket(fixture.owned.verified, { graceMinutes: 2, featureFlags, sessionFills }),
         )
         expect(plan.fullOriginatingOrders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)).toEqual([
           'MSFT',
@@ -584,9 +675,9 @@ describe('V60 observed P2 rolling grace economics', () => {
         ])
         expect(plan.orders.filter((o) => o.action === 'ENTER').map((o) => o.symbol)).toEqual(['QQQ'])
 
-        const batch = await buildBatchResultForFixture(fixture, featureFlags)
+        const batch = await buildBatchResultForFixture(fixture, featureFlags, { signalOptions: { sessionFills } })
         expect(batch.calledSymbols).toEqual(['QQQ'])
-        const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags }))
+        const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags, sessionFills }))
         expect(target.selectedSymbols).toEqual(['QQQ'])
         expect(rollingEntryRejection(target, fixture.snapshot)).toBeUndefined()
 
@@ -609,7 +700,9 @@ describe('V60 observed P2 rolling grace economics', () => {
         const closeAt = makeGraceBarClose({ sign, origin, minute, originRetBySymbol: originRet })
         const fixture = makeObservedEntryFixture({
           minute,
+          shortAllowed: true,
           closeAtMinute: closeAt,
+          transformBar: makeLiquidBarTransform(closeAt),
           transformQuote: makeSpreadQuote({ defaultSpreadBps: 2 }),
           tradePrice: (sym) => closeAt(sym, origin),
         })
@@ -637,11 +730,12 @@ describe('V60 observed P2 rolling grace economics', () => {
       minute,
       originRetBySymbol: originRet,
       graceRetBySymbol: graceRet,
-      plateauFromOffset: 8,
     })
     const fixture = makeObservedEntryFixture({
       minute,
+      shortAllowed: true,
       closeAtMinute: closeAt,
+      transformBar: makeLiquidBarTransform(closeAt),
       transformQuote: makeSpreadQuote({
         spreadBpsBySymbol: spreadBps,
         midOverrideBySymbol: { AMD: closeAt('AMD', minute) },
@@ -671,8 +765,10 @@ describe('V60 observed P2 rolling grace economics', () => {
 
     const v59Fixture = makeObservedEntryFixture({
       minute,
+      shortAllowed: true,
       protocolDocument: candidateJevProtocolV59Document,
       closeAtMinute: closeAt,
+      transformBar: makeLiquidBarTransform(closeAt),
       transformQuote: makeSpreadQuote({
         spreadBpsBySymbol: spreadBps,
         midOverrideBySymbol: { AMD: closeAt('AMD', minute) },
