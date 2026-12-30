@@ -81,6 +81,7 @@ export interface XenonWindowFill {
   readonly symbol: string
   readonly authorityGenerationHash: string
   readonly protectionIntentIds: readonly string[]
+  readonly waterfillAllocatedQuantityAtoms?: string
 }
 
 export class CandidateObservationStore extends Context.Service<

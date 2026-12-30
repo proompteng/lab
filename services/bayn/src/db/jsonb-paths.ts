@@ -72,6 +72,8 @@ export const DecisionDocumentPaths = {
   strategySchemaVersion: ['strategyDecision', 'schemaVersion'],
   strategyPolicySchemaVersion: ['strategyDecision', 'policy', 'schemaVersion'],
   strategyFeatureFlags: ['strategyDecision', 'featureFlags'],
+  strategyFeatureFlagXenonTripleRisk: ['strategyDecision', 'featureFlags', 'xenonTripleRisk'],
+  strategyFeatureFlagXenonObservedRanking: ['strategyDecision', 'featureFlags', 'xenonObservedRanking'],
   strategyPhase: ['strategyDecision', 'phase'],
   strategyExitPolicy: ['strategyDecision', 'exitPolicy'],
   strategySelectedSymbols: ['strategyDecision', 'selectedSymbols'],
