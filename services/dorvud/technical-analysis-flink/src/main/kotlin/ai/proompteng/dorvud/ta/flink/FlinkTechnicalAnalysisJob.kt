@@ -95,10 +95,10 @@ internal fun configureTechnicalAnalysisJob(
       ).flatMap(ParseRecordedTrade())
       .returns(TypeInformation.of(RecordedTrade::class.java))
       .assignTimestampsAndWatermarks(
-        WatermarkStrategy
-          .forBoundedOutOfOrderness<RecordedTrade>(Duration.ofMillis(config.maxOutOfOrderMs))
-          .withIdleness(Duration.ofMillis(config.watermarkIdleTimeoutMs))
-          .withTimestampAssigner(SerializableTimestampAssigner<RecordedTrade> { event, _ -> event.envelope.eventTs.toEpochMilli() }),
+        tradeWatermarkStrategy(
+          maxOutOfOrderMs = config.maxOutOfOrderMs,
+          idleTimeoutMs = config.watermarkIdleTimeoutMs,
+        ),
       )
 
   val quotesStream =
@@ -1032,6 +1032,7 @@ internal class MicrobarProcessFunction : KeyedProcessFunction<String, RecordedTr
   private lateinit var legacyBucket: ValueState<BucketState>
   private lateinit var buckets: MapState<Long, EventTimeTradeBucket>
   private lateinit var seqState: ValueState<Long>
+  private lateinit var finalizedThrough: ValueState<Long>
   private lateinit var late: Counter
   private lateinit var discardedLegacy: Counter
 
@@ -1039,6 +1040,7 @@ internal class MicrobarProcessFunction : KeyedProcessFunction<String, RecordedTr
     legacyBucket = runtimeContext.getState(ValueStateDescriptor("bucket", BucketState::class.java))
     buckets = runtimeContext.getMapState(MapStateDescriptor("event-time-buckets-v2", Long::class.java, EventTimeTradeBucket::class.java))
     seqState = runtimeContext.getState(ValueStateDescriptor("seq", Long::class.java))
+    finalizedThrough = runtimeContext.getState(ValueStateDescriptor("finalized-window-end-v1", Long::class.java))
     late = runtimeContext.metricGroup.counter("microbar_late_trades_total")
     discardedLegacy = runtimeContext.metricGroup.counter("microbar_legacy_buckets_discarded_total")
   }
@@ -1057,17 +1059,21 @@ internal class MicrobarProcessFunction : KeyedProcessFunction<String, RecordedTr
     out: Collector<MicroBarEnvelope>,
   ) {
     retireLegacyBucket()
-    val windowEnd = Math.multiplyExact(Math.addExact(value.envelope.payload.t.epochSecond, 1), 1_000L)
-    if (windowEnd <= ctx.timerService().currentWatermark()) {
+    val windowEnd = tradeWindowEndMillis(value.envelope.payload.t)
+    val watermark = ctx.timerService().currentWatermark()
+    val persistedFinalized = finalizedThrough.value() ?: Long.MIN_VALUE
+    val closedThrough = maxOf(watermark, persistedFinalized)
+    if (windowEnd <= closedThrough) {
       late.inc()
       ctx.output(lateTradeOutput, value)
       LoggerFactory.getLogger("microbars").warn(
-        "Quarantined late trade topic={} partition={} offset={} windowEnd={} watermark={}",
+        "Quarantined late trade topic={} partition={} offset={} windowEnd={} watermark={} finalizedThrough={}",
         value.topic,
         value.partition,
         value.offset,
         windowEnd,
-        ctx.timerService().currentWatermark(),
+        watermark,
+        persistedFinalized,
       )
       return
     }
@@ -1086,6 +1092,10 @@ internal class MicrobarProcessFunction : KeyedProcessFunction<String, RecordedTr
     val input = bucket.trades.first().envelope
     val seq = (seqState.value() ?: 0L) + 1
     seqState.update(seq)
+    val previousFinalized = finalizedThrough.value() ?: Long.MIN_VALUE
+    if (timestamp > previousFinalized) {
+      finalizedThrough.update(timestamp)
+    }
     out.collect(
       input
         .withPayload(
