@@ -4,7 +4,7 @@ import { Cause, Effect, Result } from 'effect'
 import { getNextSnapshot, initialTransition, setup } from 'xstate'
 import type { CryptoTakerFeeBps } from '../broker/crypto-fees'
 import { instrumentMarket, MarketKind } from '../instruments'
-import { OrderSide } from './contracts'
+import { IntentState, OrderSide } from './contracts'
 import type { JevExitTarget } from '../jev/exit'
 import { BrokerEnvironment } from '../broker/identity'
 import type { VerifiedProtectionReleaseSchema } from './protection-release'
@@ -75,7 +75,7 @@ export interface ExecutionProgramDependencies {
   readonly riskPolicy: Policy
   readonly readFinalExecutionRiskContext: (
     observedAt: string,
-    committedTripleRiskIntentId?: string,
+    committedEntryIntentId?: string,
   ) => Effect.Effect<FinalExecutionRiskContext, FinalSubmitAuthorizationFailure>
   readonly currentUtcInstant: Effect.Effect<string, FinalSubmitAuthorizationFailure>
   /** The reviewed entry lease, checked at the final writer fence. */
@@ -98,19 +98,17 @@ interface FinalExecutionCapitalAuthorization {
   readonly persistedAuthority?: GrantedCapitalAuthority
 }
 
+const isV60Paper = (authority: MutationExecutionAuthority) =>
+  authority.brokerIdentity.environment === BrokerEnvironment.Sandbox &&
+  authority.strategy.name === 'jev' &&
+  isJevProtocolV60({ schemaVersion: authority.strategy.parameterSchemaVersion })
+
 const executionPolicyLimits = (
   authority: MutationExecutionAuthority,
   intent: Intent,
   dependencies: ExecutionProgramDependencies,
 ): Result.Result<ExecutionCapitalLimits, FinalSubmitAuthorizationFailure> => {
-  if (
-    dependencies.riskPolicy.schemaVersion === 'bayn.execution-risk-policy.v8' &&
-    !(
-      authority.brokerIdentity.environment === BrokerEnvironment.Sandbox &&
-      authority.strategy.name === 'jev' &&
-      isJevProtocolV60({ schemaVersion: authority.strategy.parameterSchemaVersion })
-    )
-  ) {
+  if (dependencies.riskPolicy.schemaVersion === 'bayn.execution-risk-policy.v8' && !isV60Paper(authority)) {
     return Result.fail({ _tag: 'ExecutionRiskPolicyInvalid' as const })
   }
   const policyHash = canonicalHashV1Result(dependencies.riskPolicy)
@@ -169,26 +167,19 @@ const finalBrokerAuthorization = (
   dependencies: ExecutionProgramDependencies,
   protectionProofId?: string,
   regularEquityCloseAt?: string,
-  startedIntentMatchesIntent = true,
 ): Effect.Effect<
   { readonly account: Account; readonly entryCryptoFeeBound: CryptoTakerFeeBps | null },
   FinalSubmitAuthorizationFailure
 > => {
   return Effect.gen(function* () {
-    const shouldReadCommittedTripleRisk =
+    const shouldReadCommittedEntry =
       !closeOnly &&
       protectionProofId === undefined &&
-      startedIntentMatchesIntent &&
-      authority.brokerIdentity.environment === BrokerEnvironment.Sandbox &&
-      authority.strategy.name === 'jev' &&
-      isJevProtocolV60({ schemaVersion: authority.strategy.parameterSchemaVersion }) &&
+      isV60Paper(authority) &&
       dependencies.riskPolicy.schemaVersion === 'bayn.execution-risk-policy.v8'
     const readRiskContext = dependencies.currentUtcInstant.pipe(
       Effect.flatMap((observedAt) =>
-        dependencies.readFinalExecutionRiskContext(
-          observedAt,
-          shouldReadCommittedTripleRisk ? intent.intentId : undefined,
-        ),
+        dependencies.readFinalExecutionRiskContext(observedAt, shouldReadCommittedEntry ? intent.intentId : undefined),
       ),
     )
     const protectedRiskContext = protectionProofId === undefined ? undefined : yield* readRiskContext
@@ -233,6 +224,13 @@ const finalBrokerAuthorization = (
       }
     }
     const riskContext = protectedRiskContext ?? (yield* readRiskContext)
+    const openingShort = shouldReadCommittedEntry && intent.protection?._tag === 'EquityShortBracket'
+    const reference = riskContext.committedEntryReferencePriceMicros
+    if (openingShort && reference === undefined)
+      return yield* Effect.fail({
+        _tag: 'EntryProtectionUnverified' as const,
+        symbol: intent.symbol,
+      })
     const observedAt = yield* dependencies.currentUtcInstant
     const refreshedAuthority =
       capital.persistedAuthority === undefined
@@ -258,7 +256,8 @@ const finalBrokerAuthorization = (
         ...(capital.hardCloseLimits === undefined ? {} : { hardCloseLimits: capital.hardCloseLimits }),
         ...(regularEquityCloseAt === undefined ? {} : { regularEquityCloseAt }),
         riskPolicySchemaVersion: dependencies.riskPolicy.schemaVersion,
-        committedXenonTripleRisk: shouldReadCommittedTripleRisk && riskContext.committedXenonTripleRisk === true,
+        committedXenonTripleRisk: shouldReadCommittedEntry && riskContext.committedXenonTripleRisk === true,
+        ...(openingShort && reference !== undefined ? { committedShortBidMicros: BigInt(reference) } : {}),
       },
     )
     if (Result.isFailure(validation)) return yield* Effect.fail(validation.failure)
@@ -329,14 +328,20 @@ export const authorizeFinalBrokerSubmit = <A, E, R>(
           const startedIntent = yield* readFinalSubmitRisk(intent.intentId, dependencies)
           if (protectionProofId !== undefined && !canonicalJsonEqualV1(intent, startedIntent.intent))
             return yield* Effect.fail({ _tag: 'ProtectionCloseIntentChanged' as const })
+          // A committed risk flag belongs to one executable order, not just its decision hash.
+          // Only the transition from Approved to IoStarted may differ at this boundary.
+          if (
+            !closeOnly &&
+            isV60Paper(authority) &&
+            !canonicalJsonEqualV1(
+              intent.state === IntentState.Approved ? { ...intent, state: IntentState.IoStarted } : intent,
+              startedIntent.intent,
+            )
+          )
+            return yield* Effect.fail({ _tag: 'InvalidRiskDecision' as const, operationLabel: 'V60 entry submit' })
           yield* validateFinalSubmitTime(startedIntent, dependencies, closeOnly)
           const capital = yield* finalExecutionGrantAuthorization(authority, intent, dependencies)
           yield* validateFinalSubmitTime(startedIntent, dependencies, closeOnly)
-          const startedIntentMatchesIntent =
-            startedIntent.intent.cycleId === intent.cycleId &&
-            startedIntent.intent.decisionHash === intent.decisionHash &&
-            startedIntent.intent.policyHash === intent.policyHash &&
-            startedIntent.intent.authorityGenerationHash === intent.authorityGenerationHash
           const broker = yield* finalBrokerAuthorization(
             authority,
             capital,
@@ -345,7 +350,6 @@ export const authorizeFinalBrokerSubmit = <A, E, R>(
             dependencies,
             protectionProofId,
             regularEquityCloseAt,
-            startedIntentMatchesIntent,
           )
           const transmitAt = yield* validateFinalSubmitTime(startedIntent, dependencies, closeOnly)
           yield* Effect.fromResult(

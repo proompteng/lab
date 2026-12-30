@@ -1,3 +1,4 @@
+import { formatRecordedEntryFeatureFlags, resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
 import { entryProviderFixture } from '../jev/entry-inference.test-support'
 import { expect, setDefaultTimeout, test } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
@@ -123,6 +124,7 @@ describeNativeJevPostgres((postgres) => {
 
   test.each([
     { reason: JevExitReason.ProfitTarget, delayMs: 0, measuredSql: false },
+    { reason: JevExitReason.ProfitTarget, delayMs: 0, measuredSql: false, observedRanking: true },
     { reason: JevExitReason.ProtectiveStop, delayMs: 0, measuredSql: false },
     { reason: JevExitReason.MaximumHold, delayMs: 0, measuredSql: false },
     { reason: JevExitReason.MaximumHold, delayMs: 0, measuredSql: false, sibling: 'pending release' },
@@ -135,11 +137,15 @@ describeNativeJevPostgres((postgres) => {
     { reason: JevExitReason.ProfitTarget, delayMs: 15_000, measuredSql: true },
   ])(
     'protection cancellation retains its original cause through durable recovery: %j',
-    async ({ reason, delayMs, measuredSql, sibling }) => {
+    async ({ reason, delayMs, measuredSql, sibling, observedRanking }) => {
       await postgres.runtime.runPromise(
         Effect.gen(function* () {
+          const entryFeatureFlags = observedRanking
+            ? formatRecordedEntryFeatureFlags(resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true }))
+            : undefined
           const { portfolio, managed } = yield* seedManagedPosition({
             nativeProtection: 'strategy',
+            ...(entryFeatureFlags === undefined ? {} : { entryFeatureFlags }),
             ...(reason === JevExitReason.MaximumHold
               ? { heldMinutes: sibling === 'at hard deadline' ? 45 : 44.5 }
               : {}),
@@ -387,6 +393,23 @@ describeNativeJevPostgres((postgres) => {
               entryDecisionHash: '9'.repeat(64),
             }))._tag,
           ).toBe('NotEligible')
+          const recorded = management.target.evidence.portfolio
+          if (recorded.purpose !== JevPurpose.Manage) throw new Error('Expected managed exit portfolio')
+          expect(recorded.entryFeatureFlags).toEqual(entryFeatureFlags)
+          const { entryFeatureFlags: _removed, ...withoutFlags } = recorded
+          const substituted = formatRecordedEntryFeatureFlags(
+            resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true }),
+          )
+          for (const invalid of [
+            ...(entryFeatureFlags === undefined ? [] : [withoutFlags]),
+            { ...recorded, entryFeatureFlags: substituted },
+          ]) {
+            const denied = yield* store.beginProtectionCancel(intentId, brokerOrderId, observedAt, {
+              ...management.target,
+              evidence: { ...management.target.evidence, portfolio: invalid },
+            })
+            expect(denied._tag).toBe('NotEligible')
+          }
           const started = yield* store.beginProtectionCancel(intentId, brokerOrderId, observedAt, management.target)
           expect(started._tag).toBe('New')
           if (started._tag !== 'New') throw new Error('Expected a new native protection cancellation command')

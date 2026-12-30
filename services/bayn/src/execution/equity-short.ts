@@ -87,8 +87,17 @@ type AssetReadOutcome =
   | { readonly _tag: 'Succeeded'; readonly asset: ReadResult<AssetObservation> }
   | { readonly _tag: 'Failed'; readonly symbol: string; readonly error: BrokerReadError }
 
+export interface ReadEquityShortEligibilityOptions {
+  readonly bypassCache?: boolean
+}
+
+const isObservedFresh = (observedAt: string, nowMs: number, ttlMs: number): boolean => {
+  const observedAtMs = parseUtcMillis(observedAt)
+  return observedAtMs !== undefined && nowMs >= observedAtMs && nowMs - observedAtMs < ttlMs
+}
+
 /** Fresh broker reads; never reuse a historical asset observation as a locate or future borrow guarantee. */
-export const readEquityShortEligibility = (symbols: readonly string[]) =>
+export const readEquityShortEligibility = (symbols: readonly string[], options?: ReadEquityShortEligibilityOptions) =>
   Effect.gen(function* () {
     const uniqueSymbols = [...new Set(symbols)]
     if (uniqueSymbols.length === 0) return {}
@@ -96,7 +105,8 @@ export const readEquityShortEligibility = (symbols: readonly string[]) =>
     const read = yield* BrokerRead
     const fresh = read.projection?.fresh ?? read
     const cooldown = entryAssetCooldownFor(read)
-    const cache = entryEligibilityCacheFor(read)
+    const cache = options?.bypassCache === true ? undefined : entryEligibilityCacheFor(read)
+    const startGeneration = cache?.generation()
 
     const readAsset = (symbol: string): Effect.Effect<AssetReadOutcome, BrokerReadError> =>
       (cache !== undefined ? cache.asset(symbol) : fresh.assetBySymbol(symbol, AssetReadPurpose.EntryEligibility)).pipe(
@@ -162,34 +172,65 @@ export const readEquityShortEligibility = (symbols: readonly string[]) =>
       return {}
     }
 
+    let activeAssets = assets
     if (cache !== undefined) {
       const nowMs = yield* Clock.currentTimeMillis
-      const accountObservedAtMs = parseUtcMillis(account.value.observedAt)
-      const configurationObservedAtMs = parseUtcMillis(configuration.value.observedAt)
-      const accountStale =
-        accountObservedAtMs === undefined || nowMs < accountObservedAtMs || nowMs - accountObservedAtMs >= cache.ttlMs
-      const configurationStale =
-        configurationObservedAtMs === undefined ||
-        nowMs < configurationObservedAtMs ||
-        nowMs - configurationObservedAtMs >= cache.ttlMs
-      if (accountStale || configurationStale) {
+      const invalidated = cache.generation() !== startGeneration
+      const accountStale = invalidated || !isObservedFresh(account.value.observedAt, nowMs, cache.ttlMs)
+      const configurationStale = invalidated || !isObservedFresh(configuration.value.observedAt, nowMs, cache.ttlMs)
+      const staleAssetSymbols = invalidated
+        ? activeAssets.map((asset) => asset.value.symbol)
+        : activeAssets
+            .filter((asset) => !isObservedFresh(asset.value.observedAt, nowMs, cache.ttlMs))
+            .map((asset) => asset.value.symbol)
+      if (accountStale || configurationStale || staleAssetSymbols.length > 0) {
         if (cooldown !== undefined) yield* cooldown
         const refreshed = yield* Effect.all(
           {
             account: accountStale ? cache.account : Effect.succeed(account),
             configuration: configurationStale ? cache.accountConfiguration : Effect.succeed(configuration),
+            refreshedAssets:
+              staleAssetSymbols.length > 0
+                ? Effect.forEach(staleAssetSymbols, readAsset, { concurrency: equityShortAssetReadConcurrency })
+                : Effect.succeed<readonly AssetReadOutcome[]>([]),
           },
-          { concurrency: 2 },
+          { concurrency: 3 },
         )
         account = refreshed.account
         configuration = refreshed.configuration
+        if (staleAssetSymbols.length > 0) {
+          const refreshedBySymbol = new Map<string, ReadResult<AssetObservation>>()
+          for (const outcome of refreshed.refreshedAssets) {
+            if (outcome._tag === 'Succeeded') {
+              refreshedBySymbol.set(outcome.asset.value.symbol, outcome.asset)
+            } else if (firstFailure === undefined) {
+              firstFailure = outcome.error
+            }
+          }
+          const staleSet = new Set(staleAssetSymbols)
+          const nextAssets: ReadResult<AssetObservation>[] = []
+          for (const asset of activeAssets) {
+            const symbol = asset.value.symbol
+            if (!staleSet.has(symbol)) {
+              nextAssets.push(asset)
+            } else {
+              const refreshedAsset = refreshedBySymbol.get(symbol)
+              if (refreshedAsset !== undefined) nextAssets.push(refreshedAsset)
+            }
+          }
+          activeAssets = nextAssets
+          if (activeAssets.length === 0) {
+            if (firstFailure !== undefined) return yield* firstFailure
+            return {}
+          }
+        }
       }
     }
 
     const common = { account, configuration }
     const accountHash = yield* Effect.fromResult(canonicalHashV1Result(common.account.value))
     return Object.fromEntries(
-      yield* Effect.forEach(assets, (asset) =>
+      yield* Effect.forEach(activeAssets, (asset) =>
         Effect.gen(function* () {
           const a = asset.value
           const eligibility = yield* Effect.fromResult(

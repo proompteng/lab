@@ -13,6 +13,7 @@ import { equityShortAccountingSchemaVersion } from '../accounting/schema'
 import { OrderSide, OrderStatus, TerminalOutcome, TimeInForce } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
 import { makeJevDefinition } from '../jev/decision'
+import type { RecordedEntryFeatureFlags } from '../feature-flags/catalog'
 import { decodeJevPortfolio, JevPurpose } from '../jev/portfolio'
 import { clientOrderIdForIntentId } from '../execution/intents/domain'
 import { WriterFenceLive } from '../execution/writer-fence'
@@ -129,6 +130,7 @@ export const seedManagedPosition = (
     readonly receiptAt?: string
     readonly observedAt?: string
     readonly entryDocument?: ExecutionDecisionDocument
+    readonly entryFeatureFlags?: RecordedEntryFeatureFlags
     readonly heldMinutes?: number
     readonly nativeProtection?: 'strategy' | 'tampered'
     readonly settleEntry?: boolean
@@ -139,6 +141,10 @@ export const seedManagedPosition = (
     const managed = nativeJevFixture(JevPurpose.Manage, options.observedAt)
     let portfolio = managed.portfolio
     if (portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected management fixture')
+    if (options.entryFeatureFlags !== undefined) {
+      if (options.entryDocument !== undefined) throw new Error('Set feature flags on the supplied entry document')
+      portfolio = { ...portfolio, entryFeatureFlags: options.entryFeatureFlags }
+    }
     if (options.symbol !== undefined) {
       const state = {
         ...portfolio.brokerState,
@@ -296,7 +302,11 @@ export const seedManagedPosition = (
         policyHash: '3'.repeat(64),
         authorityGenerationHash: nativeInput.authorityGenerationHash,
       },
-      strategyDecision: { schemaVersion: 'bayn.jev-entry-target.v7', exitPolicy: portfolio.exitPolicy },
+      strategyDecision: {
+        schemaVersion: 'bayn.jev-entry-target.v7',
+        exitPolicy: portfolio.exitPolicy,
+        ...(options.entryFeatureFlags === undefined ? {} : { featureFlags: options.entryFeatureFlags }),
+      },
       orderedIntentIds: portfolio.entryIntentIds,
     }
     yield* acquireEntryCycle(entryAt)
