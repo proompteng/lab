@@ -251,13 +251,40 @@ const validateBrokerOrders = (
     return byId
   })
 
-interface ExtractedFillEntry {
+interface PricedSessionFill {
   readonly fill: SessionFill
   readonly tradingDate: string
+  readonly feeLeg: SessionFeeLeg
 }
 
-interface PricedSessionFill extends ExtractedFillEntry {
-  readonly feeLeg: SessionFeeLeg
+interface SessionFills {
+  readonly sessionFills: readonly SessionFill[]
+  readonly sessionPriorFills: readonly SessionFill[]
+}
+
+interface PreparedHistory {
+  readonly sessionDate: string
+  readonly accountId: string
+  readonly asOf: string
+  readonly entries: readonly PricedSessionFill[]
+  readonly source: SessionFills
+}
+
+// Only frozen projections created here can populate the cache. A corrected
+// accounting history has a new identity, even when the fill IDs are unchanged.
+const snapshots = new WeakMap<readonly SessionFill[], PreparedHistory | null>()
+const partitions = new WeakMap<readonly SessionFill[], PreparedHistory>()
+
+export const projectSessionFills = (
+  rows: readonly { readonly fill: Fill; readonly sourceTimestamp: string; readonly availableAt: string }[],
+): readonly SessionFill[] => {
+  const fills = Object.freeze(
+    rows.map(({ fill, sourceTimestamp, availableAt }) =>
+      Object.freeze({ ...fill, occurredAt: sourceTimestamp, availableAt }),
+    ),
+  )
+  snapshots.set(fills, null)
+  return fills
 }
 
 interface SessionFillCut {
@@ -268,9 +295,28 @@ interface SessionFillCut {
   readonly asOfInclusive?: boolean
 }
 
+// A complete cut remains complete at later instants of the same account day.
+// Inclusive and exclusive cuts can differ at exactly the last fill's source time.
+// Broker orders, positions and fee postings are independent of this projection.
+const preparedAtCut = (input: SessionFillCut, prior?: readonly SessionFill[]): PreparedHistory | undefined => {
+  const saved = prior === undefined ? snapshots.get(input.fills) : partitions.get(input.fills)
+  if (saved == null || (prior !== undefined && prior !== saved.source.sessionPriorFills)) return undefined
+  if (saved.accountId !== input.accountId || saved.sessionDate !== input.sessionDate) return undefined
+  if (input.asOf === undefined || compareIntradayInstants(input.asOf, saved.asOf) < 0) return undefined
+  const last = saved.entries.at(-1)
+  if (
+    input.asOfInclusive !== true &&
+    last !== undefined &&
+    compareIntradayInstants(last.fill.occurredAt, input.asOf) >= 0
+  )
+    return undefined
+  return saved
+}
+
 const extractValidatedFills = (
   input: SessionFillCut,
-): Result.Result<readonly ExtractedFillEntry[], SessionReentryError> => {
+  priorSessionFills?: readonly SessionFill[],
+): Result.Result<readonly PricedSessionFill[], SessionReentryError> => {
   if (!isIsoDate(input.sessionDate)) {
     return fail(`Invalid sessionDate for session fill extraction: ${input.sessionDate}`)
   }
@@ -287,13 +333,20 @@ const extractValidatedFills = (
     }
   }
 
+  const prepared = preparedAtCut(input, priorSessionFills)
+  if (prepared !== undefined) return Result.succeed(prepared.entries)
+
   const seenFillIds = new Set<string>()
   let seenSessionAccountId: string | undefined
-  const selected: ExtractedFillEntry[] = []
+  const selected: PricedSessionFill[] = []
   // ET midnight falls on a UTC hour boundary. Share the timezone conversion within this scan only.
   const dateByHour = new Map<string, string>()
 
-  for (const fill of input.fills) {
+  const fills =
+    priorSessionFills === undefined || priorSessionFills.length === 0
+      ? input.fills
+      : [...priorSessionFills, ...input.fills]
+  for (const fill of fills) {
     if (fill.accountId.trim().length === 0) return fail('Missing accountId for session fill')
     if (input.accountId !== undefined && fill.accountId !== input.accountId) continue
     if (!isUtcSourceTimestamp(fill.occurredAt))
@@ -329,7 +382,21 @@ const extractValidatedFills = (
       return fail(`Mixed accountIds in session fills without explicit accountId: ${fill.fillId}`)
     }
 
-    selected.push({ fill, tradingDate })
+    const notional = roundUnsignedHalfUp(qty * price, CASH_DENOMINATOR)
+    if (Result.isFailure(notional)) return fail(`Missing or zero fill proceeds for fillId: ${fill.fillId}`)
+    selected.push({
+      fill,
+      tradingDate,
+      feeLeg: {
+        tradingDate,
+        brokerOrderId: fill.brokerOrderId,
+        symbol: fill.symbol,
+        side: fill.side === OrderSide.Buy ? 'buy' : 'sell',
+        quantityAtoms: qty,
+        notionalMicros: notional.success,
+        explicitFeeMicros: fee,
+      },
+    })
   }
 
   selected.sort((left, right) => compareFillsCanonical(left.fill, right.fill))
@@ -340,14 +407,30 @@ const extractValidatedFills = (
 // Only a return to flat today contributes to today's closed-trip count.
 export const extractSessionReentryFills = (input: SessionFillCut) =>
   extractValidatedFills(input).pipe(
-    Result.map((entries) => {
+    Result.map((entries): SessionFills => {
+      const saved = snapshots.get(input.fills)
+      if (saved?.entries === entries) return saved.source
       const sessionFills: SessionFill[] = []
       const sessionPriorFills: SessionFill[] = []
       for (const { fill, tradingDate } of entries) {
         if (tradingDate === input.sessionDate) sessionFills.push(fill)
         else sessionPriorFills.push(fill)
       }
-      return { sessionFills, sessionPriorFills }
+      if (
+        saved === undefined ||
+        entries.length !== input.fills.length ||
+        input.accountId === undefined ||
+        input.asOf === undefined
+      )
+        return { sessionFills, sessionPriorFills }
+      const source = Object.freeze({
+        sessionFills: Object.freeze(sessionFills),
+        sessionPriorFills: Object.freeze(sessionPriorFills),
+      })
+      const prepared = { source, entries, asOf: input.asOf, accountId: input.accountId, sessionDate: input.sessionDate }
+      snapshots.set(input.fills, prepared)
+      partitions.set(sessionFills, prepared)
+      return source
     }),
   )
 
@@ -386,40 +469,14 @@ const deriveSessionReentryHistory = (input: {
   const orders = validateBrokerOrders(input.brokerOrders, input.accountId)
   if (Result.isFailure(orders)) return Result.fail(orders.failure)
 
-  const combinedFills =
-    input.priorSessionFills === undefined || input.priorSessionFills.length === 0
-      ? input.fills
-      : [...input.priorSessionFills, ...input.fills]
-  const extracted = extractValidatedFills({
-    fills: combinedFills,
-    sessionDate: input.sessionDate,
-    ...(input.accountId === undefined ? {} : { accountId: input.accountId }),
-    ...(input.asOf === undefined ? {} : { asOf: input.asOf }),
-    ...(input.asOfInclusive === undefined ? {} : { asOfInclusive: input.asOfInclusive }),
-  })
+  const extracted = extractValidatedFills(input, input.priorSessionFills)
   if (Result.isFailure(extracted)) return Result.fail(extracted.failure)
 
-  const priced: PricedSessionFill[] = []
+  const priced = extracted.success
   const incomplete = new Set<string>()
   const replayedQtyByOrder = new Map<string, bigint>()
-  for (const entry of extracted.success) {
-    const { fill, tradingDate } = entry
-    const qty = BigInt(fill.quantityAtoms)
-    const notional = roundUnsignedHalfUp(qty * BigInt(fill.priceAtoms), CASH_DENOMINATOR)
-    if (Result.isFailure(notional) || notional.success <= 0n)
-      return fail(`Missing or zero fill proceeds for fillId: ${fill.fillId}`)
-    priced.push({
-      ...entry,
-      feeLeg: {
-        tradingDate,
-        brokerOrderId: fill.brokerOrderId,
-        symbol: fill.symbol,
-        side: fill.side === OrderSide.Buy ? 'buy' : 'sell',
-        quantityAtoms: qty,
-        notionalMicros: notional.success,
-        explicitFeeMicros: BigInt(fill.feeMicros),
-      },
-    })
+  for (const { fill, feeLeg } of priced) {
+    if (feeLeg.notionalMicros <= 0n) return fail(`Missing or zero fill proceeds for fillId: ${fill.fillId}`)
     const order = orders.success.get(fill.brokerOrderId)?.order
     if (order === undefined) continue
     if (
@@ -429,7 +486,10 @@ const deriveSessionReentryHistory = (input: {
       incomplete.add(order.symbol ?? fill.symbol)
       incomplete.add(fill.symbol)
     }
-    replayedQtyByOrder.set(fill.brokerOrderId, (replayedQtyByOrder.get(fill.brokerOrderId) ?? 0n) + qty)
+    replayedQtyByOrder.set(
+      fill.brokerOrderId,
+      (replayedQtyByOrder.get(fill.brokerOrderId) ?? 0n) + feeLeg.quantityAtoms,
+    )
   }
   const fillsBySymbol = Map.groupBy(priced, ({ fill }) => fill.symbol)
   const bounds = sessionFeeBounds(
