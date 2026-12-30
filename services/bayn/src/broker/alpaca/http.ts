@@ -528,12 +528,15 @@ const normalizeRead = <A>(
     ),
   )
 
+/** Strictly above Squid's 4s connect_timeout so real 503s arrive first, strictly below readAttemptTimeoutMs (5s). */
+export const alpacaProxyConnectTimeoutMs = 4_500
 /** Exceeds the 60s bar cadence so CONNECT/TLS tunnels stay warm across consecutive minute cycles. */
 export const alpacaProxyKeepAliveTimeoutMs = 65_000
 export const alpacaProxyKeepAliveMaxTimeoutMs = 120_000
 
 export const alpacaProxyAgentOptions = (url: URL): Undici.ProxyAgent.Options => ({
   uri: url.toString(),
+  connectTimeout: alpacaProxyConnectTimeoutMs,
   keepAliveTimeout: alpacaProxyKeepAliveTimeoutMs,
   keepAliveMaxTimeout: alpacaProxyKeepAliveMaxTimeoutMs,
 })

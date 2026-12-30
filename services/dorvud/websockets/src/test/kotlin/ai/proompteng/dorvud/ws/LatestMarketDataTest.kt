@@ -14,8 +14,10 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -24,6 +26,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
+import java.io.IOException
 import java.time.Instant
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -898,6 +901,146 @@ class LatestMarketDataTest {
         releaseFailedInFlight.complete(Unit)
         withTimeout(5_000) { failedInFlight.await() }
         assertTrue(tracker.snapshot().single { it.channel == "quotes" }.ready)
+      } finally {
+        client.close()
+      }
+    }
+
+  @Test
+  fun `failure backoff progression caps at 15s`() {
+    assertEquals(
+      listOf(0L, 1_000L, 2_000L, 4_000L, 8_000L, 15_000L, 15_000L),
+      (0..6).map { alpacaRestFailureBackoffMs(it) },
+    )
+  }
+
+  @Test
+  fun `consecutive transport failures back off, serialize concurrent probes, and reset on restore`() =
+    runBlocking {
+      var now = 10_000L
+      val sleeps = mutableListOf<Long>()
+      var attempt = 0
+      val probeEntered = CompletableDeferred<Unit>()
+      val releaseProbe = CompletableDeferred<Unit>()
+      val siblingWaiting = CompletableDeferred<Unit>()
+      val releaseSibling = CompletableDeferred<Unit>()
+      val client =
+        HttpClient(
+          MockEngine {
+            attempt += 1
+            when (attempt) {
+              1 -> respond("unavailable", HttpStatusCode.ServiceUnavailable)
+              2 -> throw IOException("reset")
+              3 -> {
+                probeEntered.complete(Unit)
+                releaseProbe.await()
+                respond("""{"ok":true}""")
+              }
+              4 -> respond("rate limited", HttpStatusCode.TooManyRequests, headersOf("Retry-After", "4"))
+              else -> respond("""{"ok":true}""")
+            }
+          },
+        )
+      try {
+        val rest =
+          AlpacaRestClient(
+            config,
+            client,
+            nowMs = { now },
+            sleep = { ms ->
+              sleeps += ms
+              if (probeEntered.isCompleted && !releaseProbe.isCompleted) {
+                siblingWaiting.complete(Unit)
+                releaseSibling.await()
+              } else {
+                now += ms
+              }
+            },
+          )
+        assertFailsWith<io.ktor.client.plugins.ServerResponseException> {
+          rest.get("https://data.alpaca.markets/v2/stocks/quotes/latest") {}
+        }
+        assertFailsWith<IOException> {
+          rest.get("https://data.alpaca.markets/v2/stocks/trades/latest") {}
+        }
+        // First failure backs off 1s; second backs off 2s.
+        assertEquals(listOf(1_000L), sleeps)
+        sleeps.clear()
+
+        // First probe wakes after 2s; while it is in flight, a sibling caller must wait instead of stampeding.
+        val firstProbe =
+          launch {
+            assertEquals(
+              """{"ok":true}""",
+              rest.get("https://data.alpaca.markets/v2/stocks/quotes/latest") {},
+            )
+          }
+        withTimeout(5_000) { probeEntered.await() }
+        val sibling =
+          launch {
+            assertFailsWith<io.ktor.client.plugins.ClientRequestException> {
+              rest.get("https://data.alpaca.markets/v2/stocks/trades/latest") {}
+            }
+          }
+        withTimeout(5_000) { siblingWaiting.await() }
+        assertEquals(3, attempt)
+        releaseProbe.complete(Unit)
+        withTimeout(5_000) { firstProbe.join() }
+        now += 500L
+        releaseSibling.complete(Unit)
+        withTimeout(5_000) { sibling.join() }
+        assertEquals(listOf(2_000L, 2_000L), sleeps)
+        assertEquals(4, attempt)
+
+        // Provider 429 Retry-After remains enforced after transport failure backoff resets.
+        sleeps.clear()
+        assertEquals("""{"ok":true}""", rest.get("https://data.alpaca.markets/v2/stocks/bars") {})
+        assertEquals(listOf(4_000L), sleeps)
+      } finally {
+        client.close()
+      }
+    }
+
+  @Test
+  fun `caller canceled while waiting in failure backoff does not escalate backoff`() =
+    runBlocking {
+      var now = 10_000L
+      val waiting = CompletableDeferred<Unit>()
+      val sleeps = mutableListOf<Long>()
+      var attempt = 0
+      val client =
+        HttpClient(
+          MockEngine {
+            attempt += 1
+            if (attempt == 1) respond("unavailable", HttpStatusCode.ServiceUnavailable) else respond("""{"ok":true}""")
+          },
+        )
+      try {
+        val rest =
+          AlpacaRestClient(
+            config,
+            client,
+            nowMs = { now },
+            sleep = { ms ->
+              sleeps += ms
+              waiting.complete(Unit)
+              awaitCancellation()
+            },
+          )
+        assertFailsWith<io.ktor.client.plugins.ServerResponseException> {
+          rest.get("https://data.alpaca.markets/v2/stocks/quotes/latest") {}
+        }
+        val canceled =
+          withTimeoutOrNull(100) {
+            rest.get("https://data.alpaca.markets/v2/stocks/trades/latest") {}
+          }
+        assertEquals(null, canceled)
+        assertTrue(waiting.isCompleted)
+        assertEquals(1, attempt)
+        // Advance clock past the original 1s backoff only; if canceled waiter escalated it to 2s, this would hang.
+        now += 1_000L
+        assertEquals("""{"ok":true}""", rest.get("https://data.alpaca.markets/v2/stocks/quotes/latest") {})
+        assertEquals(2, attempt)
       } finally {
         client.close()
       }
