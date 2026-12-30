@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -13,6 +13,7 @@ import {
   decodeTaSignalKafkaRecord,
   getTaSignalAvroSchemaFingerprintSha256,
   taSignalAvroSchema,
+  taSignalMaxPayloadBytes,
   taSignalSchemaId,
   taSignalSchemaVersion,
   taSignalSupportedEnvelopeVersion,
@@ -256,6 +257,8 @@ describe('ta-signal schema contract', () => {
   })
 
   test('embedded schema matches canonical dorvud ta-signals.avsc exactly and differs from drifted docs copy', () => {
+    expect(Object.isFrozen(taSignalAvroSchema)).toBe(true)
+    expect(Object.isFrozen(taSignalAvroSchema['fields'])).toBe(true)
     expect(taSignalAvroSchema as unknown).toEqual(canonicalSchemaRaw)
     const embeddedType = makeAvroType(taSignalAvroSchema)
     expect(embeddedType.equals(canonicalType)).toBe(true)
@@ -483,6 +486,122 @@ describe('decodeTaSignal rejections', () => {
     const raw = encodeSignal(basePt1sFixture({ symbol: 'MSFT' }))
     expectFailureReason(decodeTaSignal(raw, { allowedSymbols: ['AAPL', 'SPY'] }), 'identity')
     expectFailureReason(decodeTaSignal(encodeSignal(basePt1sFixture({ seq: -1n }))), 'input')
+    expectFailureReason(decodeTaSignal(encodeSignal(basePt1sFixture({ seq: -9_223_372_036_854_775_808n }))), 'input')
+  })
+
+  test.each([
+    [0n, '0'],
+    [1n, '1'],
+    [9_007_199_254_740_991n, '9007199254740991'],
+    [9_007_199_254_740_993n, '9007199254740993'],
+    [9_223_372_036_854_775_807n, '9223372036854775807'],
+  ] as const)('preserves exact 64-bit seq boundary %s without precision loss', (seq, expected) => {
+    const decoded = Result.getOrThrow(decodeTaSignal(encodeSignal(basePt1sFixture({ seq }))))
+    expect(decoded.seq).toBe(expected)
+  })
+
+  test('does not mutate caller input buffer and rejects oversized payloads', () => {
+    const frame = encodeSignal(basePt1sFixture())
+    const snapshot = Uint8Array.from(frame)
+    Result.getOrThrow(decodeTaSignal(frame))
+    expect(Uint8Array.from(frame)).toEqual(snapshot)
+
+    const oversized = Buffer.alloc(taSignalMaxPayloadBytes + 1)
+    oversized.writeUInt8(taSignalWireMagicByte, 0)
+    oversized.writeUInt32BE(taSignalSchemaId, 1)
+    expectFailureReason(decodeTaSignal(oversized), 'schema')
+  })
+
+  test('rejects corrupted Avro wire primitives, varint overflows, UTF-8, booleans, unions, and truncation', () => {
+    const encodeVarint = (unsigned: bigint): Buffer => {
+      const out: number[] = []
+      let value = unsigned
+      while (value >= 0x80n) {
+        out.push(Number((value & 0x7fn) | 0x80n))
+        value >>= 7n
+      }
+      out.push(Number(value))
+      return Buffer.from(out)
+    }
+    const encodeZigZag = (signed: bigint): Buffer => encodeVarint((signed << 1n) ^ (signed >> 63n))
+    const encodeAvroStr = (value: string): Buffer => {
+      const bytes = Buffer.from(value, 'utf8')
+      return Buffer.concat([encodeZigZag(BigInt(bytes.byteLength)), bytes])
+    }
+    const prefix = Buffer.concat([
+      encodeAvroStr('2026-09-11T14:00:01.250Z'),
+      encodeAvroStr('2026-09-11T14:00:01Z'),
+      encodeAvroStr('AAPL'),
+    ])
+    const minimalTail = Buffer.concat([
+      Buffer.from([0x00]), // is_final = null
+      Buffer.from([0x00]), // source = null
+      Buffer.from([0x00]), // window = null
+      Buffer.from([0x00]), // macd = null
+      Buffer.from([0x00]), // ema = null
+      Buffer.from([0x00]), // rsi14 = null
+      Buffer.from([0x00]), // boll = null
+      Buffer.from([0x00]), // vwap = null
+      Buffer.from([0x00]), // imbalance = null
+      Buffer.from([0x00]), // vol_realized = null
+      Buffer.from([0x00]), // microstructure_signal_v1 = null
+      Buffer.from([0x00, 0x04]), // version = branch 0 (int), value 2
+    ])
+
+    // 10-byte long varint with 10th byte 0x02 (overflows 64-bit signed int)
+    const longOverflow = Buffer.concat([
+      prefix,
+      Buffer.from([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]),
+      minimalTail,
+    ])
+    // 11-byte long varint
+    const longTooManyBytes = Buffer.concat([
+      prefix,
+      Buffer.from([0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00]),
+      minimalTail,
+    ])
+    // 5-byte int varint for version with 5th byte 0x10 (overflows 32-bit signed int)
+    const intOverflow = Buffer.concat([
+      prefix,
+      encodeZigZag(1n),
+      minimalTail.subarray(0, minimalTail.byteLength - 1),
+      Buffer.from([0x80, 0x80, 0x80, 0x80, 0x10]),
+    ])
+    // Truncated varint
+    const truncatedVarint = Buffer.concat([prefix, Buffer.from([0x80])])
+    // Negative string length for ingest_ts
+    const negativeStrLen = encodeZigZag(-1n)
+    // String length exceeding remaining bytes
+    const hugeStrLen = Buffer.concat([encodeZigZag(100n), Buffer.from('abc')])
+    // Invalid UTF-8 bytes in ingest_ts
+    const invalidUtf8 = Buffer.concat([encodeZigZag(2n), Buffer.from([0xff, 0xfe])])
+    // Invalid boolean byte (0x02) for is_final (branch 1)
+    const invalidBool = Buffer.concat([prefix, encodeZigZag(1n), Buffer.from([0x02, 0x02])])
+    // Out-of-range union branch index (-1 and 2) for is_final
+    const unionNeg = Buffer.concat([prefix, encodeZigZag(1n), encodeZigZag(-1n)])
+    const unionOob = Buffer.concat([prefix, encodeZigZag(1n), encodeZigZag(2n)])
+    // Truncated double for rsi14 (branch 1, only 4 bytes instead of 8)
+    const truncatedDouble = Buffer.concat([
+      prefix,
+      encodeZigZag(1n),
+      Buffer.from([0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x01, 0x02, 0x03, 0x04]),
+    ])
+
+    for (const payload of [
+      longOverflow,
+      longTooManyBytes,
+      intOverflow,
+      truncatedVarint,
+      negativeStrLen,
+      hugeStrLen,
+      invalidUtf8,
+      invalidBool,
+      unionNeg,
+      unionOob,
+      truncatedDouble,
+    ]) {
+      expectFailureReason(decodeTaSignal(frameAvro(payload)), 'schema')
+    }
   })
 
   test('rejects missing, unsupported, misaligned, wrong-anchor, and out-of-session windows', () => {
@@ -693,6 +812,98 @@ console.log('node-ta-signal-ok')
       )
       expect({ exit: run.exitCode, stderr: run.stderr.toString() }).toEqual({ exit: 0, stderr: '' })
       expect(run.stdout.toString()).toContain('node-ta-signal-ok')
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test('external bundle has zero avsc/@platformatic/kafka references and runs under Node and Bun independent of cwd, NODE_PATH, and consumer hoisting', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bayn-ta-signal-external-'))
+    const bundleDir = join(tempDir, 'bundle')
+    const cwdDir = join(tempDir, 'empty-cwd')
+    const decoyDir = join(tempDir, 'decoy-consumer')
+    try {
+      mkdirSync(bundleDir, { recursive: true })
+      mkdirSync(cwdDir, { recursive: true })
+      mkdirSync(join(decoyDir, 'node_modules/avsc'), { recursive: true })
+      writeFileSync(
+        join(decoyDir, 'node_modules/avsc/package.json'),
+        JSON.stringify({ name: 'avsc', version: '999.0.0', main: 'index.js' }),
+      )
+      writeFileSync(join(decoyDir, 'node_modules/avsc/index.js'), `throw new Error('decoy avsc loaded')\n`)
+      const entry = join(tempDir, 'probe.ts')
+      writeFileSync(
+        entry,
+        `import assert from 'node:assert/strict'
+import { Result } from ${JSON.stringify(fileURLToPath(import.meta.resolve('effect')))}
+import {
+  decodeTaSignal,
+  getTaSignalAvroSchemaFingerprintSha256,
+} from ${JSON.stringify(join(import.meta.dir, 'ta-signal.ts'))}
+const [pt1sHex, maxSeqHex, pt1mHex, badHex, expectedFp, observedAtMsRaw] = process.argv.slice(2)
+const observedAtMs = Number(observedAtMsRaw)
+assert.equal(getTaSignalAvroSchemaFingerprintSha256(), expectedFp)
+const pt1s = Result.getOrThrow(decodeTaSignal(Buffer.from(pt1sHex, 'hex')))
+assert.equal(pt1s.window.size, 'PT1S')
+assert.equal(pt1s.seq, '9007199254740993')
+const maxSeq = Result.getOrThrow(decodeTaSignal(Buffer.from(maxSeqHex, 'hex')))
+assert.equal(maxSeq.seq, '9223372036854775807')
+const pt1m = Result.getOrThrow(decodeTaSignal(Buffer.from(pt1mHex, 'hex'), { observedAtMs }))
+assert.equal(pt1m.window.size, 'PT1M')
+assert.equal(pt1m.eventTs, pt1m.window.start)
+assert.equal(Result.isFailure(decodeTaSignal(Buffer.from(badHex, 'hex'), { observedAtMs })), true)
+console.log('external-bundle-ok')
+`,
+      )
+      const built = await Bun.build({
+        entrypoints: [entry],
+        target: 'node',
+        outdir: bundleDir,
+        external: ['tigerbeetle-node', '@platformatic/kafka'],
+      })
+      expect(built.success).toBe(true)
+
+      const bundleCode = readFileSync(join(bundleDir, 'probe.js'), 'utf8')
+      expect(bundleCode).not.toContain('@platformatic/kafka')
+      expect(bundleCode).not.toContain('realpathSync')
+      expect(bundleCode).not.toContain('createRequire')
+      expect(bundleCode).not.toContain('"avsc"')
+      expect(bundleCode).not.toContain("'avsc'")
+
+      const pt1sHex = encodeSignal(basePt1sFixture({ seq: 9007199254740993n })).toString('hex')
+      const maxSeqHex = encodeSignal(basePt1sFixture({ seq: 9_223_372_036_854_775_807n })).toString('hex')
+      const pt1mHex = encodeSignal(basePt1mFixture()).toString('hex')
+      const badHex = encodeSignal(basePt1sFixture(), { schemaId: 8 }).toString('hex')
+      const expectedFp = canonicalType.fingerprint('SHA-256').toString('hex')
+
+      const args = [
+        join(bundleDir, 'probe.js'),
+        pt1sHex,
+        maxSeqHex,
+        pt1mHex,
+        badHex,
+        expectedFp,
+        String(defaultObservedAtMs),
+      ]
+      for (const [runtime, cwd] of [
+        ['node', cwdDir],
+        ['bun', cwdDir],
+        ['node', decoyDir],
+      ] as const) {
+        const run = Bun.spawnSync([runtime, ...args], {
+          cwd,
+          env: { PATH: process.env['PATH'] },
+          stdout: 'pipe',
+          stderr: 'pipe',
+        })
+        expect({ runtime, cwd, exit: run.exitCode, stderr: run.stderr.toString() }).toEqual({
+          runtime,
+          cwd,
+          exit: 0,
+          stderr: '',
+        })
+        expect(run.stdout.toString()).toContain('external-bundle-ok')
+      }
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
     }
