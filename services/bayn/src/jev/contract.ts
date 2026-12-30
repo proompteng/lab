@@ -1,7 +1,7 @@
 import { Data, Result, Schema } from 'effect'
 import type { JevObservationCheck, JevObservationField } from './observation-diagnostics'
 
-import { canonicalJsonEqualV1, canonicalJsonWithHashV1Result } from '../hash'
+import { attachVerifiedFrozenCanonicalBytes, canonicalJsonEqualV1, canonicalJsonWithHashV1Result } from '../hash'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { createInternalSlot } from '../internal-brand'
 import {
@@ -196,7 +196,8 @@ export const prepareJevRequest = (input: unknown): Result.Result<PreparedJevRequ
       canonicalJsonWithHashV1Result(request).pipe(
         Result.mapError((cause) => new JevContractError({ message: 'Jev request cannot be serialized', cause })),
         Result.flatMap(({ hash: requestHash, body }) => {
-          if (Buffer.byteLength(body, 'utf8') > 128_000)
+          const bodyBytes = Buffer.from(body, 'utf8')
+          if (bodyBytes.byteLength > 128_000)
             return Result.fail(
               new JevContractError({ message: 'Jev request exceeds the 128000-byte transport budget' }),
             )
@@ -206,6 +207,7 @@ export const prepareJevRequest = (input: unknown): Result.Result<PreparedJevRequ
           const prepared: PreparedJevRequest = Object.freeze({ request: detached, requestHash, body })
           preparedJevRequestByRequestSlot.attach(detached, prepared)
           freezeEvidence(detached)
+          attachVerifiedFrozenCanonicalBytes(detached, bodyBytes, requestHash)
           return Result.succeed(prepared)
         }),
       ),
