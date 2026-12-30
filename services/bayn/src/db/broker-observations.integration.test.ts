@@ -5711,4 +5711,90 @@ describePostgres('Durable per-account broker observations', () => {
       expect(recErr.kind).toBe(BrokerReadErrorKind.ObservationPending)
       expect(yield* store.isMutationRefreshCovered(freshHash)).toBe(false)
     }))
+
+  test('failed restores attested protection allowance across invalidation while keeping single-use and generation guards', async () =>
+    run(function* (sql, store) {
+      yield* store.activate(0)
+      const expiresAtMs = Date.now() + 60_000
+      const allowance = { expiresAtMs, requestCostMs: 600 }
+      const generationHash = '8'.repeat(64)
+      const cycleId = '2'.repeat(64)
+      const command = {
+        intentId: 'a'.repeat(64),
+        accountId,
+        brokerOrderId: 'stop-restore-1',
+        requestedAt: utcInstantFromEpochMillis(Date.now() - 1_000),
+      }
+      yield* sql`INSERT INTO authority_generations (generation_hash, schema_version, maximum, authority_version, activated_at)
+        VALUES (${generationHash}, 'bayn.authority-generation-history.v1', 'OBSERVE', 1, ${command.requestedAt}::timestamptz)`
+      yield* sql`INSERT INTO intents (
+        intent_id, schema_version, authority_generation_hash, strategy_name, cycle_id,
+        decision_hash, policy_hash, account_id, client_order_id, symbol, side, order_type,
+        time_in_force, quantity_atoms, notional_limit_micros, limit_price_micros, state,
+        created_at, updated_at
+      ) VALUES (
+        ${command.intentId}, 'bayn.execution-intent.v5', ${generationHash}, 'jev', ${cycleId},
+        ${command.intentId}, ${'4'.repeat(64)}, ${accountId}, 'restore-allowance-client', 'SMH', 'SELL', 'LIMIT',
+        'DAY', 10000000000, 1000000000, 100000000, 'PLANNED', ${command.requestedAt}::timestamptz, ${command.requestedAt}::timestamptz
+      )`
+      yield* sql`INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, reanchor)
+        VALUES (${command.intentId}, ${accountId}, ${command.brokerOrderId}, ${command.requestedAt}::timestamptz, false)`
+      yield* sql`INSERT INTO native_protection_cancel_receipts (
+        intent_id, account_id, broker_order_id, requested_at,
+        request_hash, request_id, response_status, response_content_hash, observed_at
+      ) VALUES (
+        ${command.intentId}, ${accountId}, ${command.brokerOrderId}, ${command.requestedAt}::timestamptz,
+        ${'5'.repeat(64)}, 'restore-allowance-req', 204, ${'6'.repeat(64)}, ${command.requestedAt}::timestamptz
+      )`
+
+      // 1. Concurrent invalidation bumps generation while leaving quota_generation equal to the failed ticket.
+      const invalidatedTicket = yield* claim(store)
+      yield* store.invalidate
+      yield* store.failed(invalidatedTicket, Date.now() + 18_000, allowance)
+      const [restoredRow] = yield* sql<{ readonly expires_at: Date | null; readonly cost_ms: number | null }>`
+        SELECT protection_read_expires_at AS expires_at, protection_read_cost_ms AS cost_ms
+        FROM broker_observations WHERE account_id = ${accountId}
+      `
+      expect(restoredRow?.expires_at?.getTime()).toBe(expiresAtMs)
+      expect(restoredRow?.cost_ms).toBe(600)
+
+      // Single-use claim succeeds once and rejects a duplicate claim.
+      const firstPaidAt = yield* store.reserveProtectionRead(command, 'restore-claim-1', 1_800, 0)
+      expect(firstPaidAt).toBeDefined()
+      expect(yield* store.reserveProtectionRead(command, 'restore-claim-2', 1_800, 0)).toBeUndefined()
+
+      // 2. While protection_read_claim_id is held, failed() never overwrites the allowance fields.
+      yield* store.failed(invalidatedTicket, Date.now() + 19_000, {
+        expiresAtMs: expiresAtMs + 5_000,
+        requestCostMs: 700,
+      })
+      const [heldRow] = yield* sql<{ readonly expires_at: Date | null; readonly claim_id: string | null }>`
+        SELECT protection_read_expires_at AS expires_at, protection_read_claim_id AS claim_id
+        FROM broker_observations WHERE account_id = ${accountId}
+      `
+      expect(heldRow?.expires_at).toBeNull()
+      expect(heldRow?.claim_id).toBe('restore-claim-1')
+      yield* store.settleProtectionRead('restore-claim-1', Date.now() + 19_000)
+
+      // 3. Omitting protectionAllowance leaves allowance NULL (fails closed).
+      yield* sql`UPDATE broker_observations SET next_poll_not_before = date_trunc('milliseconds', clock_timestamp()) - interval '1 second'
+        WHERE account_id = ${accountId}`
+      const secondTicket = yield* claim(store)
+      yield* store.failed(secondTicket, Date.now() + 20_000)
+      const [clearedRow] = yield* sql<{ readonly expires_at: Date | null }>`
+        SELECT protection_read_expires_at AS expires_at FROM broker_observations WHERE account_id = ${accountId}
+      `
+      expect(clearedRow?.expires_at).toBeNull()
+
+      // 4. Stale quota_generation from an older ticket cannot restore allowance after a newer capture begins.
+      yield* sql`UPDATE broker_observations SET next_poll_not_before = date_trunc('milliseconds', clock_timestamp()) - interval '1 second'
+        WHERE account_id = ${accountId}`
+      const newerTicket = yield* claim(store)
+      expect(newerTicket.generation).toBeGreaterThan(secondTicket.generation)
+      yield* store.failed(secondTicket, Date.now() + 21_000, allowance)
+      const [staleRow] = yield* sql<{ readonly expires_at: Date | null }>`
+        SELECT protection_read_expires_at AS expires_at FROM broker_observations WHERE account_id = ${accountId}
+      `
+      expect(staleRow?.expires_at).toBeNull()
+    }))
 })

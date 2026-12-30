@@ -75,6 +75,7 @@ import {
 import { verifyJevPortfolioSources } from './jev-position-postgres'
 import {
   readCurrentProtectionClose,
+  readPendingProtectionReleaseCycleId,
   readProtectionReleaseBasis,
   readProtectionSubmit,
   recordProtectionReleaseProof,
@@ -4160,6 +4161,131 @@ describeNativeJevPostgres((postgres) => {
 
           // Cached proof MUST immediately reject after capture bumped quota_generation.
           expect(yield* readProofOnce()).toBeUndefined()
+        }).pipe(Effect.provide(TestClock.layer())),
+      )
+    },
+  )
+
+  test('Dec 29 slow cancel recovers pending release cycle after invalidated capture while rejecting working 204 readback and proved cycle', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const { sql, obsStore, basis, readMock, proof, claimId } = yield* seedProtectionReleaseReadback({
+          cancelDelayMs: 5_022,
+          earlyCancellation: true,
+        })
+        // Simulate concurrent capture that observed healthy rate-limit headroom, then got invalidated mid-capture.
+        yield* sql`UPDATE broker_observations SET next_poll_not_before = date_trunc('milliseconds', clock_timestamp()) - interval '1 second'
+          WHERE account_id = ${replayAccountId}`
+        const inFlight = yield* obsStore.begin('dec29-concurrent-freshness', 0)
+        expect(inFlight.status).toBe(BrokerObservationClaimStatus.Reserved)
+        if (inFlight.status !== BrokerObservationClaimStatus.Reserved) throw new Error('Expected reserved ticket')
+        yield* obsStore.invalidate
+        const expiresAtMs = Date.now() + 60_000
+        yield* obsStore.failed(inFlight.ticket, Date.now() + 17_000, { expiresAtMs, requestCostMs: 600 })
+
+        // Restored allowance survives invalidation; pending discovery finds the exact active unproved cycle.
+        const [restored] = yield* sql<{ readonly has_allowance: boolean }>`
+          SELECT protection_read_expires_at IS NOT NULL AS has_allowance
+          FROM broker_observations WHERE account_id = ${replayAccountId}
+        `
+        expect(restored?.has_allowance).toBe(true)
+        expect(yield* readPendingProtectionReleaseCycleId(replayAccountId)).toBe(nativeInput.cycleId)
+
+        // Single-use claim guard rejects a duplicate claim for the same cancel command.
+        expect(
+          yield* obsStore.reserveProtectionRead(
+            basis.command,
+            'dec29-release-recovery-dup',
+            1_800,
+            basis.retainedIntents.length,
+          ),
+        ).toBeUndefined()
+
+        // Working broker order (204 alone without canceled readback) fails closed.
+        const workingRead: typeof readMock = {
+          ...readMock,
+          orderByClientId: (id) =>
+            Effect.map(readMock.orderByClientId(id), (result) => ({
+              ...result,
+              value: {
+                ...result.value,
+                ...(result.value.legs === undefined
+                  ? {}
+                  : {
+                      legs: result.value.legs.map((leg) => {
+                        if (leg.brokerOrderId !== basis.command.brokerOrderId) return leg
+                        const { canceledAt: _canceledAt, ...workingLeg } = leg
+                        return { ...workingLeg, status: BrokerOrderStatus.New }
+                      }),
+                    }),
+              },
+            })),
+        }
+        const unproven = yield* readProtectionRelease(workingRead, basis, 60_000)
+        expect(unproven._tag).toBe('Unproven')
+
+        // Stale basis captured before the invalidated capture bumped quota_generation must reject.
+        expect(yield* recordProtectionReleaseProof(basis, proof, 60_000, claimId)).toBeUndefined()
+
+        // Fresh basis after the invalidated capture restores allowance, proves release, and clears pending discovery.
+        const freshBasis = yield* readProtectionReleaseBasis(replayAccountId, nativeInput.cycleId)
+        if (freshBasis === undefined) throw new Error('Expected fresh protection release basis')
+        const proofId = yield* recordProtectionReleaseProof(freshBasis, proof, 60_000, claimId)
+        expect(proofId).toMatch(/^[a-f0-9]{64}$/)
+        expect(yield* readPendingProtectionReleaseCycleId(replayAccountId)).toBeUndefined()
+
+        // A newer reanchor cancel command with a receipt never reopens pending release discovery.
+        const reanchorAt = utcInstantFromEpochMillis(Date.parse(basis.command.requestedAt) + 10_000)
+        yield* sql`INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, exit_target, reanchor)
+          VALUES (${basis.command.intentId}, ${replayAccountId}, ${basis.command.brokerOrderId}, ${reanchorAt}::timestamptz, NULL, true)`
+        yield* sql`INSERT INTO native_protection_cancel_receipts (
+          intent_id, account_id, broker_order_id, requested_at,
+          request_hash, request_id, response_status, response_content_hash, observed_at
+        ) VALUES (
+          ${basis.command.intentId}, ${replayAccountId}, ${basis.command.brokerOrderId}, ${reanchorAt}::timestamptz,
+          ${'f'.repeat(64)}, 'reanchor-req', 204, ${'e'.repeat(64)}, ${reanchorAt}::timestamptz
+        )`
+        expect(yield* readPendingProtectionReleaseCycleId(replayAccountId)).toBeUndefined()
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
+  test.each(['timeout-unknown', 'newer-reconciliation', 'closed'] as const)(
+    'readPendingProtectionReleaseCycleId returns undefined for adverse case: %s',
+    async (scenario) => {
+      await postgres.runtime.runPromise(
+        Effect.gen(function* () {
+          const { sql, basis, reconciledAt, readAt } = yield* seedProtectionReleaseReadback({
+            cancelDelayMs: 5_022,
+            earlyCancellation: true,
+          })
+          expect(yield* readPendingProtectionReleaseCycleId(replayAccountId)).toBe(nativeInput.cycleId)
+          if (scenario === 'timeout-unknown') {
+            yield* sql`INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, exit_target, reanchor)
+              VALUES (${basis.command.intentId}, ${replayAccountId}, ${basis.command.brokerOrderId},
+                ${utcInstantFromEpochMillis(Date.parse(basis.command.requestedAt) + 10_000)}::timestamptz,
+                ${sql.json(basis.trigger)}, false)`
+          } else if (scenario === 'newer-reconciliation') {
+            const newerReconciledAt = utcInstantFromEpochMillis(Date.parse(reconciledAt) + 5_000)
+            const schemaVersion = basis.trigger.evidence.portfolio.brokerState.reconciliation.schemaVersion
+            yield* sql`INSERT INTO reconciliations (reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
+              content_hash, status, discrepancies, reconciled_at)
+              VALUES (${'d'.repeat(64)}, ${schemaVersion}, ${replayAccountId},
+                ${'c'.repeat(64)}, ${'c'.repeat(64)}, ${'b'.repeat(64)}, 'EXACT', '[]'::jsonb, ${newerReconciledAt}::timestamptz)`
+          } else {
+            const expiresAt = utcInstantFromEpochMillis(Date.parse(readAt) + 60_000)
+            const closureDoc = {
+              schemaVersion: 'bayn.paper-cycle-closure.v1',
+              cycleId: nativeInput.cycleId,
+              createdAt: readAt,
+              expiresAt,
+              contentHash: 'e'.repeat(64),
+              document: { schemaVersion: 'bayn.paper-cycle-decision.v2', mode: 'PAPER', contentHash: 'f'.repeat(64) },
+            }
+            yield* sql`INSERT INTO autonomous_cycle_paper_closures (cycle_id, document, created_at, expires_at)
+              VALUES (${nativeInput.cycleId}, ${sql.json(closureDoc)}, ${readAt}::timestamptz, ${expiresAt}::timestamptz)`
+          }
+          expect(yield* readPendingProtectionReleaseCycleId(replayAccountId)).toBeUndefined()
         }).pipe(Effect.provide(TestClock.layer())),
       )
     },
