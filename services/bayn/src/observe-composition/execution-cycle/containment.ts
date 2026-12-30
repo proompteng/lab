@@ -233,6 +233,10 @@ export const recoverExpiredEntryBeforeReconciliation = (
   cycle: AutonomousCycle | undefined,
   policy: Policy,
   capability: ExecutionCapability,
+  options?: {
+    readonly skipOrderIds?: ReadonlySet<string>
+    readonly onConfirmedTerminal?: (orderKey: string) => void
+  },
 ): Effect.Effect<RecoveryFirstCyclePassResult | undefined, CycleRunnerError, RecoveryFirstRuntime> =>
   Effect.gen(function* () {
     if (capability._tag === 'RecoveryOnly') return undefined
@@ -273,6 +277,7 @@ export const recoverExpiredEntryBeforeReconciliation = (
       yield* currentUtcInstant,
       policy.maxBrokerStateAgeMs,
       authority.version,
+      options,
     )
     // Optional containment cannot replace ordinary reconciliation while a lookup is backed off.
     if (step === undefined || step._tag === 'Wait') return undefined

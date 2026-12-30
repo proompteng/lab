@@ -23,6 +23,7 @@ import {
   IntentState,
   KillState,
   OrderSide,
+  OrderStatus,
   ReconciliationStatus,
   TerminalOutcome,
   type AuthorityState,
@@ -489,6 +490,10 @@ export const prepareExpiredEntryCancellation = (
   observedAt: string,
   maximumBrokerStateAgeMs: number,
   authorityVersion: number,
+  options?: {
+    readonly skipOrderIds?: ReadonlySet<string>
+    readonly onConfirmedTerminal?: (orderKey: string) => void
+  },
 ): Effect.Effect<
   PreparedExpiredEntryRecoveryStep | undefined,
   CycleRunnerError,
@@ -546,6 +551,11 @@ export const prepareExpiredEntryCancellation = (
           ? 'RECOVER_CANCEL'
           : 'RECOVER_SUBMIT'
       if (recovery._tag === 'ObservePending') {
+        const orderKey =
+          recovery.event.brokerOrderId === undefined
+            ? undefined
+            : `${stored.intent.intentId}:${recovery.event.brokerOrderId}`
+        if (orderKey !== undefined && options?.skipOrderIds?.has(orderKey) === true) continue
         yield* Effect.fromResult(validateRecovery(stored.intent, recovery.event, undefined)).pipe(
           Effect.mapError((cause) =>
             mutationRunnerError({
@@ -581,6 +591,18 @@ export const prepareExpiredEntryCancellation = (
           continue
         }
         const found = decideRecoverySuccess(stored.intent, MutationOperation.Submit, recovery.event, order, undefined)
+        if (
+          orderKey !== undefined &&
+          found._tag === 'RecoveryFound' &&
+          found.terminalOutcome !== undefined &&
+          order.value.brokerOrderId === recovery.event.brokerOrderId &&
+          ((found.terminalOutcome === TerminalOutcome.Filled &&
+            order.value.quantityAtoms !== undefined &&
+            order.value.filledQuantityAtoms === order.value.quantityAtoms) ||
+            order.value.filledQuantityAtoms === '0')
+        ) {
+          options?.onConfirmedTerminal?.(orderKey)
+        }
         // Canceling a native bracket can cancel its remaining exit legs. Only an observed unfilled
         // entry with wholly held exits belongs to this isolated path. Any inventory or activated
         // protection requires the ordinary complete reconciliation and protection lifecycle.
@@ -634,6 +656,7 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
   drainOpenOrders: boolean,
   dependencies: MutationPreparationDependencies<R, E, I, P>,
   allowCancel = true,
+  confirmedReconciledTerminalIntentIds?: ReadonlyMap<string, string>,
 ): Effect.Effect<PreparedMutationCycleStep, CycleRunnerError, R | IntentStore | MutationStore> =>
   Effect.gen(function* () {
     yield* Effect.fromResult(validateBoundMutationDocument(input, cycle, document))
@@ -997,12 +1020,49 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
             ...(latest?.brokerOrderId === undefined ? {} : { acceptedBrokerOrderId: latest.brokerOrderId }),
             orders: facts.reconciliation.brokerState.orders,
           })
+          const confirmedBrokerOrderId = confirmedReconciledTerminalIntentIds?.get(prepared.intent.intentId)
+          const reconciledAt = facts.reconciliation.brokerState.reconciliation.reconciledAt
+          const matchingOrders =
+            confirmedBrokerOrderId === undefined
+              ? []
+              : facts.reconciliation.brokerState.orders.filter(
+                  (order) =>
+                    order.brokerOrderId === confirmedBrokerOrderId &&
+                    order.clientOrderId === record.intent.clientOrderId,
+                )
+          const matchedOrder = matchingOrders.length === 1 ? matchingOrders[0] : undefined
+          const reconciledTerminalRecoveryConfirmed =
+            mutationPhase === 'ENTRY' &&
+            disposition === 'FILLED' &&
+            record.intent.state === IntentState.Terminal &&
+            record.intent.terminalOutcome === TerminalOutcome.Filled &&
+            latest !== undefined &&
+            latest.operation === MutationOperation.Submit &&
+            latest.eventType === MutationEventType.RecoveryFound &&
+            confirmedBrokerOrderId !== undefined &&
+            latest.brokerOrderId === confirmedBrokerOrderId &&
+            facts.reconciliation.brokerState.reconciliation.status === ReconciliationStatus.Exact &&
+            facts.reconciliation.report.reconciliation.status === ReconciliationStatus.Exact &&
+            facts.reconciliation.report.metrics.accountingExact &&
+            facts.reconciliation.brokerState.unknownOrderCount === 0 &&
+            facts.reconciliation.riskContext.unknownMutationCount === 0 &&
+            matchedOrder !== undefined &&
+            matchedOrder.status === OrderStatus.Filled &&
+            matchedOrder.quantityAtoms !== undefined &&
+            matchedOrder.filledQuantityAtoms === matchedOrder.quantityAtoms &&
+            matchedOrder.observedAt <= reconciledAt
           terminalEvidence.push({
             state: record.intent.state,
             ...(record.intent.terminalOutcome === undefined ? {} : { terminalOutcome: record.intent.terminalOutcome }),
             updatedAt: record.updatedAt,
             ...(latest === undefined ? {} : { latestMutationAt: latest.occurredAt }),
             terminalDisposition: disposition,
+            ...(reconciledTerminalRecoveryConfirmed && matchedOrder !== undefined
+              ? {
+                  reconciledTerminalRecoveryConfirmed: true,
+                  reconciledEvidenceAt: matchedOrder.observedAt,
+                }
+              : {}),
           })
           if (disposition !== 'FILLED') predecessorsFilled = false
           if (disposition === 'UNSUCCESSFUL') {
@@ -1276,6 +1336,7 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
             pendingIntentFound = true
             continue
           }
+          const reconciledAt = facts.reconciliation.brokerState.reconciliation.reconciledAt
           const reconciledTerminalObservation =
             observation.reason === 'terminal' &&
             observation.order !== undefined &&
@@ -1287,7 +1348,17 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
             facts.reconciliation.report.metrics.accountingExact &&
             facts.reconciliation.brokerState.unknownOrderCount === 0 &&
             facts.reconciliation.riskContext.unknownMutationCount === 0 &&
-            facts.reconciliation.brokerState.reconciliation.reconciledAt >= latest.occurredAt
+            reconciledAt >= latest.occurredAt
+          const reconciledFullFillAt =
+            reconciledTerminalObservation &&
+            mutationPhase === 'ENTRY' &&
+            observation.order !== undefined &&
+            observation.order.status === OrderStatus.Filled &&
+            observation.order.quantityAtoms !== undefined &&
+            observation.order.filledQuantityAtoms === observation.order.quantityAtoms &&
+            observation.order.observedAt <= reconciledAt
+              ? reconciledAt
+              : undefined
           return latest !== undefined && mutationRecoveryIsDue(latest, facts.evaluatedAt)
             ? {
                 _tag: 'Execute',
@@ -1295,6 +1366,7 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
                 intentId: prepared.intent.intentId,
                 observedAt: facts.evaluatedAt,
                 ...(reconciledTerminalObservation ? { reconciledTerminalObservation: true as const } : {}),
+                ...(reconciledFullFillAt === undefined ? {} : { reconciledFullFillAt }),
               }
             : {
                 _tag: 'Wait',

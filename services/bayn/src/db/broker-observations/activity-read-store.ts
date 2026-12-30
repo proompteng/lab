@@ -10,7 +10,7 @@ import {
   type BrokerActivityReadyCursorState,
   type RetainedFeeWitnesses,
 } from '../../broker/activities'
-import type { BrokerReadError } from '../../broker/alpaca/failures'
+import { BrokerPollFailureReason, type BrokerReadError } from '../../broker/alpaca/failures'
 import { observationUnavailable } from '../../broker/alpaca/observed-snapshot'
 import { sha256 } from '../../hash'
 import { UtcInstantSchema, strictParseOptions } from '../../schemas'
@@ -66,47 +66,91 @@ export const makeActivityReadStore = (ctx: BrokerObservationStoreContext) => {
           sessionEvidence,
           evidence: { ...activityView.evidence, requestId: cursor.requestId, observedAt: yield* currentUtcInstant },
         }
-      const fills = yield* sql`SELECT projection.fill, event.request_id AS "requestId",
-          event.source_event_hash AS "contentHash",
-          to_char(event.received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "observedAt"
-        FROM broker_activity_event_projections AS projection
-        JOIN broker_activity_events AS event USING (account_id,source_event_id)
-        WHERE projection.account_id = ${accountId} AND projection.outcome = 'FILL'
-          AND NOT EXISTS (
-            SELECT 1 FROM broker_activity_event_projections AS reversal
-            WHERE reversal.account_id = projection.account_id AND reversal.previous_ref_id = projection.ref_id
-              AND reversal.outcome IN ('FILL','FEE','BUST')
+      const materialization = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`
+          const initialCursor = (yield* cursorRows)[0]
+          if (initialCursor === undefined || !brokerActivityCursorIsReady(initialCursor, sourceRevision))
+            return yield* observationUnavailable(
+              'Durable Activity SSE fill and fee projection is not ready and complete',
+              undefined,
+              BrokerPollFailureReason.SnapshotRejected,
+            )
+          const snapshotVersion = sha256(`${initialCursor.cursor ?? 'empty'}\n${initialCursor.sourceRevision}`)
+          const snapshotSessionEvidence = brokerActivitySessionEvidence(initialCursor)
+          if (activityView?.version === snapshotVersion) {
+            return {
+              _tag: 'Cached' as const,
+              cursor: initialCursor,
+              sessionEvidence: snapshotSessionEvidence,
+            }
+          }
+          const fills = yield* sql`SELECT projection.fill, event.request_id AS "requestId",
+              event.source_event_hash AS "contentHash",
+              to_char(event.received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "observedAt"
+            FROM broker_activity_event_projections AS projection
+            JOIN broker_activity_events AS event USING (account_id,source_event_id)
+            WHERE projection.account_id = ${accountId} AND projection.outcome = 'FILL'
+              AND NOT EXISTS (
+                SELECT 1 FROM broker_activity_event_projections AS reversal
+                WHERE reversal.account_id = projection.account_id AND reversal.previous_ref_id = projection.ref_id
+                  AND reversal.outcome IN ('FILL','FEE','BUST')
+              )
+            ORDER BY projection.source_event_id COLLATE "C"`.pipe(
+            Effect.flatMap(Schema.decodeUnknownEffect(ActivityFillRows, strictParseOptions)),
           )
-        ORDER BY projection.source_event_id COLLATE "C"`.pipe(
-        Effect.flatMap(Schema.decodeUnknownEffect(ActivityFillRows, strictParseOptions)),
+          const fees = yield* activeActivityFees
+          const confirmedCursor = (yield* cursorRows)[0]
+          if (
+            confirmedCursor === undefined ||
+            !brokerActivityCursorIsReady(confirmedCursor, sourceRevision) ||
+            confirmedCursor.cursor !== initialCursor.cursor
+          )
+            return yield* observationUnavailable(
+              'Durable Activity SSE prefix changed while materializing its projection',
+              undefined,
+              BrokerPollFailureReason.SnapshotRejected,
+            )
+          return {
+            _tag: 'Loaded' as const,
+            cursor: confirmedCursor,
+            version: snapshotVersion,
+            sessionEvidence: snapshotSessionEvidence,
+            fills,
+            fees,
+          }
+        }),
       )
-      const fees = yield* activeActivityFees
-      const confirmedCursor = (yield* cursorRows)[0]
-      if (
-        confirmedCursor === undefined ||
-        !brokerActivityCursorIsReady(confirmedCursor, sourceRevision) ||
-        confirmedCursor.cursor !== cursor.cursor
-      )
-        return yield* observationUnavailable('Durable Activity SSE prefix changed while materializing its projection')
+      if (materialization._tag === 'Cached') {
+        return {
+          ...activityView!,
+          sessionEvidence: materialization.sessionEvidence,
+          evidence: {
+            ...activityView!.evidence,
+            requestId: materialization.cursor.requestId,
+            observedAt: yield* currentUtcInstant,
+          },
+        }
+      }
       const observedAt = yield* currentUtcInstant
-      const { feeVersion, feeCounts } = summarizeActivityFees(fees)
-      const confirmedSessionEvidence = brokerActivitySessionEvidence(confirmedCursor)
+      const { feeVersion, feeCounts } = summarizeActivityFees(materialization.fees)
+      const confirmedSessionEvidence = brokerActivitySessionEvidence(materialization.cursor)
       activityView = {
-        version,
+        version: materialization.version,
         feeVersion,
-        fills: fills.map(({ fill, requestId, contentHash, observedAt }) => ({
+        fills: materialization.fills.map(({ fill, requestId, contentHash, observedAt }) => ({
           value: fill,
           evidence: { status: 200, requestId, contentHash, observedAt },
         })),
         feeCounts,
         evidence: {
           status: 200,
-          requestId: confirmedCursor.requestId,
-          contentHash: version,
+          requestId: materialization.cursor.requestId,
+          contentHash: materialization.version,
           observedAt,
         },
       }
-      return confirmedSessionEvidence === sessionEvidence
+      return confirmedSessionEvidence === materialization.sessionEvidence
         ? { ...activityView, sessionEvidence: confirmedSessionEvidence }
         : activityView
     })
