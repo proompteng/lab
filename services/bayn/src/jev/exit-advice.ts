@@ -543,19 +543,18 @@ export const resolveJevExitAdviceCheckpointSlot = (
 export const isActionableExitAdviceZone = (zone: JevExitAdviceFacts['actionableZone']): boolean =>
   zone === 'FAILED_TRADE' || zone === 'SUSTAINED_WINNER'
 
+const isFailedTradeMark = (input: Pick<JevExitAdviceFacts, 'netUnrealizedBps' | 'elapsedHoldMinutes'>): boolean =>
+  input.netUnrealizedBps <= jevExitAdvicePolicy.failedThesisZoneMaxNetBps ||
+  (input.elapsedHoldMinutes >= jevExitAdvicePolicy.failedThesisZoneStallMinutes &&
+    input.netUnrealizedBps <= jevExitAdvicePolicy.failedThesisZoneStallMaxNetBps)
+
 const classifyActionableZone = (input: {
   readonly reachedSustainedWinner30bp: boolean
   readonly netUnrealizedBps: number
   readonly elapsedHoldMinutes: number
   readonly givebackFromPeakBps: number | null
 }): JevExitAdviceFacts['actionableZone'] => {
-  if (
-    input.netUnrealizedBps <= jevExitAdvicePolicy.failedThesisZoneMaxNetBps ||
-    (input.elapsedHoldMinutes >= jevExitAdvicePolicy.failedThesisZoneStallMinutes &&
-      input.netUnrealizedBps <= jevExitAdvicePolicy.failedThesisZoneStallMaxNetBps)
-  ) {
-    return 'FAILED_TRADE'
-  }
+  if (isFailedTradeMark(input)) return 'FAILED_TRADE'
   if (
     input.reachedSustainedWinner30bp &&
     input.netUnrealizedBps >= jevExitAdvicePolicy.winnerZoneMinNetBps &&
@@ -713,7 +712,7 @@ const classifySpyAlignment = (
   return 'NEUTRAL'
 }
 
-export const computeJevExitAdviceFacts = (input: {
+export const prepareJevExitAdviceQuote = (input: {
   readonly portfolio: JevManagedPortfolio
   readonly exitPlan: FundedEntryExitPlan
   readonly protocol: JevProtocol
@@ -721,10 +720,9 @@ export const computeJevExitAdviceFacts = (input: {
   readonly observedAt: string
   readonly exitAt: string
   readonly quote: IntradayQuote
-  readonly contextSnapshot?: StrategyMarketSnapshot
-}): Result.Result<JevExitAdviceFacts, JevContractError> =>
+}) =>
   Result.gen(function* () {
-    const { portfolio, exitPlan, protocol, symbol, observedAt, exitAt, quote, contextSnapshot } = input
+    const { portfolio, exitPlan, protocol, symbol, observedAt, exitAt, quote } = input
     const position = portfolio.brokerState.positions.find(
       (entry) => entry.symbol === symbol && BigInt(entry.quantityAtoms) !== 0n,
     )
@@ -822,165 +820,174 @@ export const computeJevExitAdviceFacts = (input: {
       Math.min(1, Math.round(((observedMs - firstFillMs) / totalHoldMs) * 10_000) / 10_000),
     )
 
-    const windowEndMs = Math.min(observedMs, Date.parse(contextSnapshot?.manifest.rangeEndAt ?? observedAt))
-    const allBars = (contextSnapshot?.bars ?? []).filter(
-      (bar) =>
-        bar.final &&
-        Date.parse(bar.eventAt) + 60_000 <= windowEndMs &&
-        intradayAgeNanos(observedAt, bar.ingestedAt) >= 0n,
-    )
-    const sessionSymbolBars = allBars
-      .filter((bar) => bar.symbol === symbol)
-      .toSorted((a, b) => compareIntradayInstants(a.eventAt, b.eventAt))
-    const postFillBars = sessionSymbolBars.filter((bar) => Date.parse(bar.eventAt) >= firstFillMs)
-    const returns = postFillBars.map((bar) => computeDirectionalReturnBps(fillBasisPrice, bar.close, positionSide))
-    const peakFavorableExcursionBps = returns.length === 0 ? null : roundBps(Math.max(0, ...returns))
-    const maxAdverseExcursionBps = returns.length === 0 ? null : roundBps(Math.min(0, ...returns))
-    const reachedSustainedWinner30bp = returns.some((gain, index) => {
-      const previous = postFillBars[index - 1]
-      const current = postFillBars[index]
-      return (
-        gain >= 30 &&
-        (returns[index - 1] ?? 0) >= 30 &&
-        previous !== undefined &&
-        current !== undefined &&
-        Date.parse(current.eventAt) - Date.parse(previous.eventAt) === 60_000
+    // A neutral mark cannot qualify through either branch, regardless of the wider market.
+    const canQualify =
+      isFailedTradeMark({ netUnrealizedBps, elapsedHoldMinutes }) ||
+      netUnrealizedBps >= jevExitAdvicePolicy.winnerZoneMinNetBps
+    const withMarketContext = (contextSnapshot: StrategyMarketSnapshot): JevExitAdviceFacts => {
+      const windowEndMs = Math.min(observedMs, Date.parse(contextSnapshot.manifest.rangeEndAt))
+      const allBars = contextSnapshot.bars.filter(
+        (bar) =>
+          bar.final &&
+          Date.parse(bar.eventAt) + 60_000 <= windowEndMs &&
+          intradayAgeNanos(observedAt, bar.ingestedAt) >= 0n,
       )
-    })
-    const givebackFromPeakBps =
-      peakFavorableExcursionBps === null ? null : roundBps(Math.max(0, peakFavorableExcursionBps - grossUnrealizedBps))
+      const sessionSymbolBars = allBars
+        .filter((bar) => bar.symbol === symbol)
+        .toSorted((a, b) => compareIntradayInstants(a.eventAt, b.eventAt))
+      const postFillBars = sessionSymbolBars.filter((bar) => Date.parse(bar.eventAt) >= firstFillMs)
+      const returns = postFillBars.map((bar) => computeDirectionalReturnBps(fillBasisPrice, bar.close, positionSide))
+      const peakFavorableExcursionBps = returns.length === 0 ? null : roundBps(Math.max(0, ...returns))
+      const maxAdverseExcursionBps = returns.length === 0 ? null : roundBps(Math.min(0, ...returns))
+      const reachedSustainedWinner30bp = returns.some((gain, index) => {
+        const previous = postFillBars[index - 1]
+        const current = postFillBars[index]
+        return (
+          gain >= 30 &&
+          (returns[index - 1] ?? 0) >= 30 &&
+          previous !== undefined &&
+          current !== undefined &&
+          Date.parse(current.eventAt) - Date.parse(previous.eventAt) === 60_000
+        )
+      })
+      const givebackFromPeakBps =
+        peakFavorableExcursionBps === null
+          ? null
+          : roundBps(Math.max(0, peakFavorableExcursionBps - grossUnrealizedBps))
 
-    const vwap = computeCausalVwapAtEnd(sessionSymbolBars)
-    const vwapPosture: JevExitAdviceFacts['vwapPosture'] =
-      vwap === null
-        ? 'UNAVAILABLE'
-        : Math.abs(computeDirectionalReturnBps(vwap, executablePrice, positionSide)) <= 4
-          ? 'AT_VWAP'
-          : computeDirectionalReturnBps(vwap, executablePrice, positionSide) > 0
-            ? 'FAVORABLE'
-            : 'ADVERSE'
+      const vwap = computeCausalVwapAtEnd(sessionSymbolBars)
+      const vwapPosture: JevExitAdviceFacts['vwapPosture'] =
+        vwap === null
+          ? 'UNAVAILABLE'
+          : Math.abs(computeDirectionalReturnBps(vwap, executablePrice, positionSide)) <= 4
+            ? 'AT_VWAP'
+            : computeDirectionalReturnBps(vwap, executablePrice, positionSide) > 0
+              ? 'FAVORABLE'
+              : 'ADVERSE'
 
-    const latestTrade = contextSnapshot?.trades
-      .filter(
-        (t) =>
-          t.symbol === symbol &&
-          intradayAgeNanos(observedAt, t.ingestedAt) >= 0n &&
-          intradayAgeNanos(observedAt, t.eventAt) >= 0n,
+      const latestTrade = contextSnapshot.trades
+        .filter(
+          (t) =>
+            t.symbol === symbol &&
+            intradayAgeNanos(observedAt, t.ingestedAt) >= 0n &&
+            intradayAgeNanos(observedAt, t.eventAt) >= 0n,
+        )
+        .toSorted((a, b) => compareIntradayInstants(a.eventAt, b.eventAt))
+        .at(-1)
+      const executableDepthShares = short ? quote.askSize : quote.bidSize
+      const spreadCondition: JevExitAdviceFacts['spreadCondition'] =
+        spreadBps <= 8 ? 'TIGHT' : spreadBps <= 20 ? 'NORMAL' : 'WIDE'
+      const depthCondition: JevExitAdviceFacts['depthCondition'] =
+        executableDepthShares * Number(quantityScale) < Number(absQtyAtoms)
+          ? 'THIN'
+          : executableDepthShares < 500
+            ? 'ADEQUATE'
+            : 'DEEP'
+
+      const rawStopBps = Math.abs(
+        computeDirectionalReturnBps(fillBasisPrice, Number(activeStopMicros) / 1_000_000, positionSide),
       )
-      .toSorted((a, b) => compareIntradayInstants(a.eventAt, b.eventAt))
-      .at(-1)
-    const executableDepthShares = short ? quote.askSize : quote.bidSize
-    const spreadCondition: JevExitAdviceFacts['spreadCondition'] =
-      spreadBps <= 8 ? 'TIGHT' : spreadBps <= 20 ? 'NORMAL' : 'WIDE'
-    const depthCondition: JevExitAdviceFacts['depthCondition'] =
-      executableDepthShares * Number(quantityScale) < Number(absQtyAtoms)
-        ? 'THIN'
-        : executableDepthShares < 500
-          ? 'ADEQUATE'
-          : 'DEEP'
-
-    const rawStopBps = Math.abs(
-      computeDirectionalReturnBps(fillBasisPrice, Number(activeStopMicros) / 1_000_000, positionSide),
-    )
-    const stopOrderValid = short ? executableMicros < activeStopMicros : executableMicros > activeStopMicros
-    const chartStopBps = Math.max(
-      XENON_CHART_MIN_STOP_BPS,
-      Math.min(XENON_CHART_MAX_STOP_BPS, Math.max(rawStopBps, 20)),
-    )
-
-    const chartBars = sessionSymbolBars
-      .map((bar) => ({
-        minuteBeforeWindowEnd: Math.round((windowEndMs - Date.parse(bar.eventAt)) / 60_000),
-        open: bar.open,
-        high: bar.high,
-        low: bar.low,
-        close: bar.close,
-        volume: bar.volume,
-      }))
-      .filter(
-        (b) =>
-          Number.isInteger(b.minuteBeforeWindowEnd) && b.minuteBeforeWindowEnd >= 1 && b.minuteBeforeWindowEnd <= 120,
+      const stopOrderValid = short ? executableMicros < activeStopMicros : executableMicros > activeStopMicros
+      const chartStopBps = Math.max(
+        XENON_CHART_MIN_STOP_BPS,
+        Math.min(XENON_CHART_MAX_STOP_BPS, Math.max(rawStopBps, 20)),
       )
-      .toSorted((a, b) => b.minuteBeforeWindowEnd - a.minuteBeforeWindowEnd)
-    const firstPostFillOffset =
-      postFillBars.length > 0 ? Math.round((windowEndMs - Date.parse(postFillBars[0]!.eventAt)) / 60_000) : 1
-    let chartLookbackStartIndex = Math.max(0, chartBars.length - 1)
-    if (chartBars.length > 0) {
-      const found = chartBars.findIndex((b) => b.minuteBeforeWindowEnd <= firstPostFillOffset)
-      chartLookbackStartIndex = found >= 0 ? found : 0
-    }
-    const chartLookbackEndIndex = Math.max(chartLookbackStartIndex, chartBars.length - 1)
-    const hasChart =
-      chartBars.length >= JEV_EXIT_ADVICE_MIN_POST_FILL_BARS &&
-      stopOrderValid &&
-      (short ? fillBasisMicros < activeStopMicros : fillBasisMicros > activeStopMicros)
-    const entryTag =
-      'setup' in exitPlan.levels.source && exitPlan.levels.source.setup === 'XENON_V2D'
-        ? exitPlan.levels.source.tag
-        : 'JEV_POSITION'
-    const lastCloseBps = returns.at(-1)
-    const thinOrWide = depthCondition === 'THIN' || spreadCondition === 'WIDE'
-    const zone = classifyActionableZone({
-      reachedSustainedWinner30bp,
-      netUnrealizedBps,
-      elapsedHoldMinutes,
-      givebackFromPeakBps,
-    })
 
-    const confirmedByBars =
-      zone === 'FAILED_TRADE'
-        ? lastCloseBps !== undefined && lastCloseBps < 0 && (returns.at(-2) ?? 0) < 0
-        : lastCloseBps !== undefined &&
-          peakFavorableExcursionBps !== null &&
-          peakFavorableExcursionBps - lastCloseBps >= jevExitAdvicePolicy.protectWinnerMinGivebackBps
-    const actionableZone = thinOrWide && !confirmedByBars ? 'NEUTRAL' : zone
-    return {
-      schemaVersion: 'bayn.jev-exit-advice-facts.v1',
-      symbol,
-      positionSide,
-      entryTag,
-      sectorCluster: portfolioRiskClusterForSymbol(symbol) ?? 'OTHER',
-      quantityAtoms: position.quantityAtoms,
-      fillBasisPriceMicros: fillBasisMicros.toString(),
-      activeStopPriceMicros: activeStopMicros.toString(),
-      profitLimitPriceMicros: profitLimitMicros.toString(),
-      executablePriceMicros: executableMicros.toString(),
-      oppositePriceMicros: oppositeMicros.toString(),
-      quoteSpreadBps: spreadBps,
-      executableDepthShares,
-      estimatedRoundTripFeeBps,
-      grossUnrealizedBps,
-      netUnrealizedBps,
-      peakFavorableExcursionBps,
-      givebackFromPeakBps,
-      maxAdverseExcursionBps,
-      reachedSustainedWinner30bp,
-      elapsedHoldMinutes,
-      remainingHoldMinutes,
-      holdProgressFraction,
-      postFillBarCount: postFillBars.length,
-      sessionBarCount: sessionSymbolBars.length,
-      hasChart,
-      vwapPosture,
-      recentBarMomentum: classifyMomentum(postFillBars, positionSide),
-      recentVolumeParticipation: classifyVolumeParticipation(sessionSymbolBars),
-      latestPrintAlignment: classifyPrintAlignment(
-        latestTrade,
-        quote,
+      const chartBars = sessionSymbolBars
+        .map((bar) => ({
+          minuteBeforeWindowEnd: Math.round((windowEndMs - Date.parse(bar.eventAt)) / 60_000),
+          open: bar.open,
+          high: bar.high,
+          low: bar.low,
+          close: bar.close,
+          volume: bar.volume,
+        }))
+        .filter(
+          (b) =>
+            Number.isInteger(b.minuteBeforeWindowEnd) && b.minuteBeforeWindowEnd >= 1 && b.minuteBeforeWindowEnd <= 120,
+        )
+        .toSorted((a, b) => b.minuteBeforeWindowEnd - a.minuteBeforeWindowEnd)
+      const firstPostFillOffset =
+        postFillBars.length > 0 ? Math.round((windowEndMs - Date.parse(postFillBars[0]!.eventAt)) / 60_000) : 1
+      let chartLookbackStartIndex = Math.max(0, chartBars.length - 1)
+      if (chartBars.length > 0) {
+        const found = chartBars.findIndex((b) => b.minuteBeforeWindowEnd <= firstPostFillOffset)
+        chartLookbackStartIndex = found >= 0 ? found : 0
+      }
+      const chartLookbackEndIndex = Math.max(chartLookbackStartIndex, chartBars.length - 1)
+      const hasChart =
+        chartBars.length >= JEV_EXIT_ADVICE_MIN_POST_FILL_BARS &&
+        stopOrderValid &&
+        (short ? fillBasisMicros < activeStopMicros : fillBasisMicros > activeStopMicros)
+      const entryTag =
+        'setup' in exitPlan.levels.source && exitPlan.levels.source.setup === 'XENON_V2D'
+          ? exitPlan.levels.source.tag
+          : 'JEV_POSITION'
+      const lastCloseBps = returns.at(-1)
+      const thinOrWide = depthCondition === 'THIN' || spreadCondition === 'WIDE'
+      const zone = classifyActionableZone({
+        reachedSustainedWinner30bp,
+        netUnrealizedBps,
+        elapsedHoldMinutes,
+        givebackFromPeakBps,
+      })
+
+      const confirmedByBars =
+        zone === 'FAILED_TRADE'
+          ? lastCloseBps !== undefined && lastCloseBps < 0 && (returns.at(-2) ?? 0) < 0
+          : lastCloseBps !== undefined &&
+            peakFavorableExcursionBps !== null &&
+            peakFavorableExcursionBps - lastCloseBps >= jevExitAdvicePolicy.protectWinnerMinGivebackBps
+      const actionableZone = thinOrWide && !confirmedByBars ? 'NEUTRAL' : zone
+      return {
+        schemaVersion: 'bayn.jev-exit-advice-facts.v1',
+        symbol,
         positionSide,
-        observedAt,
-        protocol.maximumQuoteAgeMs,
-      ),
-      peerAlignment: classifyPeerAlignment(allBars, symbol, positionSide, firstFillMs),
-      spyBenchmarkAlignment: classifySpyAlignment(allBars, positionSide, firstFillMs),
-      spreadCondition,
-      depthCondition,
-      actionableZone,
-      chartLookbackStartIndex,
-      chartLookbackEndIndex,
-      chartStopBps,
-      chartBars,
+        entryTag,
+        sectorCluster: portfolioRiskClusterForSymbol(symbol) ?? 'OTHER',
+        quantityAtoms: position.quantityAtoms,
+        fillBasisPriceMicros: fillBasisMicros.toString(),
+        activeStopPriceMicros: activeStopMicros.toString(),
+        profitLimitPriceMicros: profitLimitMicros.toString(),
+        executablePriceMicros: executableMicros.toString(),
+        oppositePriceMicros: oppositeMicros.toString(),
+        quoteSpreadBps: spreadBps,
+        executableDepthShares,
+        estimatedRoundTripFeeBps,
+        grossUnrealizedBps,
+        netUnrealizedBps,
+        peakFavorableExcursionBps,
+        givebackFromPeakBps,
+        maxAdverseExcursionBps,
+        reachedSustainedWinner30bp,
+        elapsedHoldMinutes,
+        remainingHoldMinutes,
+        holdProgressFraction,
+        postFillBarCount: postFillBars.length,
+        sessionBarCount: sessionSymbolBars.length,
+        hasChart,
+        vwapPosture,
+        recentBarMomentum: classifyMomentum(postFillBars, positionSide),
+        recentVolumeParticipation: classifyVolumeParticipation(sessionSymbolBars),
+        latestPrintAlignment: classifyPrintAlignment(
+          latestTrade,
+          quote,
+          positionSide,
+          observedAt,
+          protocol.maximumQuoteAgeMs,
+        ),
+        peerAlignment: classifyPeerAlignment(allBars, symbol, positionSide, firstFillMs),
+        spyBenchmarkAlignment: classifySpyAlignment(allBars, positionSide, firstFillMs),
+        spreadCondition,
+        depthCondition,
+        actionableZone,
+        chartLookbackStartIndex,
+        chartLookbackEndIndex,
+        chartStopBps,
+        chartBars,
+      }
     }
+    return { canQualify, withMarketContext }
   })
 
 const bucketNetPnl = (netBps: number): string => {

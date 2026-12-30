@@ -724,6 +724,43 @@ describe('Jev exit advice integration with position protection', () => {
     expect(adviceDb.recorded[0]?.action).toBe('HOLD')
   })
 
+  test('a neutral executable price keeps the quote check and avoids the basket read, claim and inference', async () => {
+    const sc = await buildScenario({ accountId: 'v60-advice-neutral' })
+    const orders = sc.makeBracketOrders(sc.checkAt)
+    const price = (Number(sc.entryMicros) / 1_000_000) * 1.0005
+    const market = makeMarketService(sc.symbol, sc.entryAt, sc.checkAt, Array(16).fill(price), price, price + 0.01)
+    const db = makeInMemoryExitAdviceStore()
+    const cancels: string[] = []
+    const reads: number[] = []
+    let historyReads = 0
+    const res = await runWithAdvice({
+      sc,
+      at: sc.checkAt,
+      orders: [orders.parent, orders.profit, orders.stop],
+      cancels,
+      adviceStore: {
+        ...db.store,
+        readPositionHistory: (input) => {
+          historyReads += 1
+          return db.store.readPositionHistory(input)
+        },
+      },
+      marketData: {
+        ...market,
+        loadSnapshot: (query) => {
+          reads.push((query.symbols ?? query.universe).length)
+          return market.loadSnapshot(query)
+        },
+      },
+      jevClient: { evaluate: () => Effect.die(new Error('neutral hold must not call Jev')) },
+    })
+    expect(res).toMatchObject({ _tag: 'Step', step: { _tag: 'Wait', waitReason: 'JEV_POSITION_HELD' } })
+    expect(reads).toEqual([1])
+    expect(historyReads).toBe(0)
+    expect(db.claimedSlots.size).toBe(0)
+    expect(cancels).toEqual([])
+  })
+
   test('preserves verified metering on rejected responses without storing the rejected body', async () => {
     const sc = await buildScenario({ accountId: 'v60-advice-metering' })
     const orders = sc.makeBracketOrders(sc.checkAt)

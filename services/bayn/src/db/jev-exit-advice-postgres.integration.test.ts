@@ -15,7 +15,7 @@ import { makeInferenceExpenseStore } from '../inference-expense-postgres'
 import { authenticateJevResponse, decodeJevResponse, JevFailure, jevModel } from '../jev/contract'
 import {
   buildJevExitAdviceRequest,
-  computeJevExitAdviceFacts,
+  prepareJevExitAdviceQuote,
   computeJevExitAdviceSnapshotId,
   JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION,
   JEV_EXIT_ADVICE_QUESTION_NAMES,
@@ -217,7 +217,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
       manifest: { rangeEndAt: checkpointMinuteEndAt, snapshotId: 'b'.repeat(64) },
     } as unknown as StrategyMarketSnapshot
     const facts = Result.getOrThrow(
-      computeJevExitAdviceFacts({
+      prepareJevExitAdviceQuote({
         portfolio: native.portfolio,
         exitPlan,
         protocol: v60,
@@ -225,9 +225,8 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
         observedAt,
         exitAt: '2026-09-04T17:00:00.000Z',
         quote,
-        contextSnapshot,
       }),
-    )
+    ).withMarketContext(contextSnapshot)
     const built = Result.getOrThrow(buildJevExitAdviceRequest(facts))
     const factsHash = Result.getOrThrow(canonicalHashV1Result(facts))
     const snapshotId = Result.getOrThrow(

@@ -5,7 +5,7 @@ import { canonicalHashV1Result } from '../hash'
 import {
   buildJevExitAdviceQuestions,
   buildJevExitAdviceRequest,
-  computeJevExitAdviceFacts,
+  prepareJevExitAdviceQuote,
   computeJevExitAdviceInferenceBudgetMs,
   computeJevExitAdviceSnapshotId,
   evaluateJevExitAdviceResponse,
@@ -244,7 +244,7 @@ describe('Jev exit advice fact computation and truth table', () => {
       },
     } as unknown as StrategyMarketSnapshot
     const facts = Result.getOrThrow(
-      computeJevExitAdviceFacts({
+      prepareJevExitAdviceQuote({
         portfolio: native.portfolio,
         exitPlan,
         protocol: v60,
@@ -252,9 +252,8 @@ describe('Jev exit advice fact computation and truth table', () => {
         observedAt: at,
         exitAt: '2026-09-04T17:00:00.000Z',
         quote,
-        contextSnapshot,
       }),
-    )
+    ).withMarketContext(contextSnapshot)
     return { native: { ...native, portfolio: native.portfolio }, symbol, exitPlan, facts, fillAt, at, contextSnapshot }
   }
 
@@ -284,17 +283,16 @@ describe('Jev exit advice fact computation and truth table', () => {
       observedAt: at,
       exitAt: '2026-09-04T17:00:00.000Z',
       quote: contextSnapshot.quotes[0]!,
-      contextSnapshot: { ...contextSnapshot, bars },
     }
-    const facts = Result.getOrThrow(computeJevExitAdviceFacts(args))
+    const facts = Result.getOrThrow(prepareJevExitAdviceQuote(args)).withMarketContext({ ...contextSnapshot, bars })
     expect(facts.postFillBarCount).toBe(13)
     expect(facts.peakFavorableExcursionBps).toBe(50)
     expect(facts.reachedSustainedWinner30bp).toBe(false)
     expect(
-      Result.isFailure(computeJevExitAdviceFacts({ ...args, portfolio: { ...args.portfolio, entryFills: [] } })),
+      Result.isFailure(prepareJevExitAdviceQuote({ ...args, portfolio: { ...args.portfolio, entryFills: [] } })),
     ).toBe(true)
     const stale = new Date(Date.parse(at) - v60.maximumQuoteAgeMs - 1).toISOString()
-    expect(Result.isFailure(computeJevExitAdviceFacts({ ...args, quote: { ...args.quote, eventAt: stale } }))).toBe(
+    expect(Result.isFailure(prepareJevExitAdviceQuote({ ...args, quote: { ...args.quote, eventAt: stale } }))).toBe(
       true,
     )
   })
@@ -351,7 +349,7 @@ describe('Jev exit advice fact computation and truth table', () => {
       manifest: { rangeEndAt: '2026-09-04T14:47:00.000Z', snapshotId: 'c'.repeat(64) },
     } as unknown as StrategyMarketSnapshot
     const facts = Result.getOrThrow(
-      computeJevExitAdviceFacts({
+      prepareJevExitAdviceQuote({
         portfolio: native.portfolio,
         exitPlan,
         protocol: v60,
@@ -359,9 +357,8 @@ describe('Jev exit advice fact computation and truth table', () => {
         observedAt: at,
         exitAt: '2026-09-04T17:00:00.000Z',
         quote,
-        contextSnapshot,
       }),
-    )
+    ).withMarketContext(contextSnapshot)
     expect(facts.actionableZone).toBe('SUSTAINED_WINNER')
     expect(facts.reachedSustainedWinner30bp).toBe(true)
     expect(facts.givebackFromPeakBps).toBeGreaterThanOrEqual(15)

@@ -13,7 +13,7 @@ import { decideJevExit, JevExitReason, validateJevPositionEvidence, verifiedPosi
 import {
   buildJevExitAdviceRequest,
   computeExitSpreadBps,
-  computeJevExitAdviceFacts,
+  prepareJevExitAdviceQuote,
   computeJevExitAdviceInferenceBudgetMs,
   computeJevExitAdviceSnapshotId,
   evaluateJevExitAdviceResponse,
@@ -69,12 +69,6 @@ export const consultJevPositionExit = (input: {
     const client = yield* Effect.serviceOption(JevClient)
     if (Option.isNone(store) || Option.isNone(client)) return
     const position = { cycleId, entryDecisionHash, symbol, checkpointMinuteEndAt }
-    const history = yield* store.value.readPositionHistory(position)
-    if (
-      history.evaluationCount >= JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION ||
-      (history.latestCheckpointMinuteEndAt !== null && history.latestCheckpointMinuteEndAt >= checkpointMinuteEndAt)
-    )
-      return
     const { entryPlan, exitAt } = yield* Effect.fromResult(validateJevPositionEvidence(hold.evidence))
     const { quote } = yield* Effect.fromResult(
       verifiedPositionQuote(
@@ -83,13 +77,8 @@ export const consultJevPositionExit = (input: {
       ),
     )
     if (computeExitSpreadBps(quote.bidPrice, quote.askPrice) > JEV_EXIT_ADVICE_MAX_SPREAD_BPS) return
-    const query = yield* Effect.fromResult(
-      jevObservationQuery(cycle, protocol, calendar, observedAt, JevPurpose.Manage, protocol.candidateSymbols),
-    )
-    const context = yield* loadIntradaySnapshot(marketData, query).pipe(Effect.timeoutOption(Duration.millis(750)))
-    if (Option.isNone(context)) return
-    const facts = yield* Effect.fromResult(
-      computeJevExitAdviceFacts({
+    const mark = yield* Effect.fromResult(
+      prepareJevExitAdviceQuote({
         portfolio,
         exitPlan: entryPlan,
         protocol,
@@ -97,9 +86,21 @@ export const consultJevPositionExit = (input: {
         observedAt,
         exitAt,
         quote,
-        contextSnapshot: context.value,
       }),
     )
+    if (!mark.canQualify) return
+    const history = yield* store.value.readPositionHistory(position)
+    if (
+      history.evaluationCount >= JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION ||
+      (history.latestCheckpointMinuteEndAt !== null && history.latestCheckpointMinuteEndAt >= checkpointMinuteEndAt)
+    )
+      return
+    const query = yield* Effect.fromResult(
+      jevObservationQuery(cycle, protocol, calendar, observedAt, JevPurpose.Manage, protocol.candidateSymbols),
+    )
+    const context = yield* loadIntradaySnapshot(marketData, query).pipe(Effect.timeoutOption(Duration.millis(750)))
+    if (Option.isNone(context)) return
+    const facts = mark.withMarketContext(context.value)
     if (
       facts.postFillBarCount < JEV_EXIT_ADVICE_MIN_POST_FILL_BARS ||
       !isActionableExitAdviceZone(facts.actionableZone)
