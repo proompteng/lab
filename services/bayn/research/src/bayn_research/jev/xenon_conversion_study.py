@@ -16,6 +16,7 @@ from collections.abc import Mapping, Sequence
 from copy import copy
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +54,12 @@ ALL_PANELS: tuple[str, ...] = (
 )
 
 
+class ReentryRule(StrEnum):
+    COSTED = "post_win_after_fees_and_3bp"
+    FEES_ONLY = "post_win_after_fees"
+    FIRST_ONLY = "first_round_trip_only"
+
+
 @dataclass(frozen=True)
 class ConversionArmSpec:
     arm_id: str
@@ -63,6 +70,7 @@ class ConversionArmSpec:
     winner_hold_check_minute: int | None
     risk_mult: float
     unclamped_10bp: bool = False
+    reentry_rule: ReentryRule = ReentryRule.COSTED
 
 
 ARMS: tuple[ConversionArmSpec, ...] = (
@@ -121,6 +129,36 @@ ARMS: tuple[ConversionArmSpec, ...] = (
         risk_mult=3.0,
     ),
 )
+
+
+REENTRY_ARMS = tuple(
+    replace(
+        base,
+        arm_id=f"{name}_{int(base.risk_mult)}X",
+        description=description,
+        reentry_rule=rule,
+    )
+    for base in ARMS
+    if base.arm_id.startswith("B0_")
+    for name, description, rule in (
+        ("R1_FEE_NET", "Allow a second same-side trade after a win net of fees", ReentryRule.FEES_ONLY),
+        ("R2_FIRST_ONLY", "Allow only the first filled trade per symbol each session", ReentryRule.FIRST_ONLY),
+    )
+)
+
+
+def _clears_reentry_costs(
+    side: str, shares: int, entry: float, exit_price: float, fee: float, rule: ReentryRule
+) -> bool:
+    if rule == ReentryRule.FIRST_ONLY:
+        return False
+    # A cash breakeven must not become a win through binary price subtraction.
+    start, end = Decimal(str(entry)), Decimal(str(exit_price))
+    gain = (end - start if side == "LONG" else start - end) * shares
+    cost = Decimal(str(fee))
+    if rule == ReentryRule.COSTED:
+        cost += (start + end) * shares * Decimal("0.0003")
+    return gain > cost
 
 
 @dataclass(frozen=True)
@@ -337,7 +375,8 @@ def simulate_conversion_arm(
         )
 
         open_pos: dict[str, dict[str, Any]] = {}
-        reentry_hist: dict[str, list[tuple[str, float]]] = defaultdict(list)
+        # Absent until the first close. None blocks any further entry for this symbol.
+        reentry_side: dict[str, str | None] = {}
         stop_cd_until: dict[tuple[str, str], int] = {}
 
         def can_reenter(
@@ -347,10 +386,7 @@ def simulate_conversion_arm(
         ) -> bool:
             if cur_m < stop_cd_until.get((sym, side), -1):
                 return False
-            hist = reentry_hist[sym]
-            if len(hist) >= 2:
-                return False
-            return not (hist and (hist[-1][1] <= 0.0 or hist[-1][0] != side))
+            return sym not in reentry_side or reentry_side[sym] == side
 
         def open_risk_usd(
             cur_m: int,
@@ -378,7 +414,6 @@ def simulate_conversion_arm(
             gross = sgn * (exit_px - pos["entry_px"]) * pos["shares"]
             turnover = pos["shares"] * (pos["entry_px"] + exit_px)
             fee = _fee_scenario(pos["shares"], exit_px if sgn > 0 else pos["entry_px"])
-            net3 = gross - turnover * 3e-4 - fee
             if is_scored:
                 trades.append(
                     ConversionTrade(
@@ -399,7 +434,10 @@ def simulate_conversion_arm(
                         extended=bool(pos["extended"]),
                     )
                 )
-            reentry_hist[sym].append((pos["side"], net3))
+            can_repeat = sym not in reentry_side and _clears_reentry_costs(
+                pos["side"], pos["shares"], pos["entry_px"], exit_px, fee, spec.reentry_rule
+            )
+            reentry_side[sym] = pos["side"] if can_repeat else None
             if reason.startswith("STOP"):
                 stop_cd_until[(sym, pos["side"])] = exit_m + 15
 
@@ -895,6 +933,7 @@ def summarize_replay(
     paired_delta: dict[str, float] | None = None
     if (
         baseline is not None
+        and baseline.panel == result.panel
         and baseline.dates == result.dates
         and baseline.equity_usd == result.equity_usd
         and baseline.max_planned_order_usd == result.max_planned_order_usd
@@ -1063,7 +1102,7 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         "",
         "Each cost column shows dollars per session across the full panel, including warmup and missing days, "
         "for entries with a priced exit. Every pair pays the modeled 2026-07-01 fees. The column heading adds "
-        "basis points per side. Reentry decisions always use 3 bp. The drawdown column uses fixed equity and 3 bp.",
+        "basis points per side. B0 and A1-A3 use 3 bp for reentry. The drawdown column uses fixed equity and 3 bp.",
         "",
         "Unresolved positions leave unknown exposure and block later entries that day. The table counts dates with "
         "unresolved positions or no quotes. The JSON lists the reasons. Paired daily differences are withheld "
@@ -1078,6 +1117,15 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         "availability, borrow, capital depletion and operating costs could change the outcome.",
         "",
     ]
+    if "reentryComparisons" in report:
+        lines.extend(
+            [
+                "B0 and A1 through A3 require a same-side win after fees and 3 bp per side before a second trade. "
+                "R1 uses fees alone for that decision. R2 allows one filled trade per symbol per session. "
+                "Both replay every subsequent decision at the same risk size as B0. Reported costs are unchanged.",
+                "",
+            ]
+        )
     if "maxPlannedOrderUsd" in report:
         lines.extend(
             [
@@ -1132,6 +1180,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=int,
         help="Cap reserved notional per order in whole USD before checking fill prices or size.",
     )
+    parser.add_argument(
+        "--compare-reentry",
+        action="store_true",
+        help="Also replay B0 with a fee-only prior win or one filled round trip per symbol and session.",
+    )
     parser.add_argument("--causality-self-test", action="store_true")
     args = parser.parse_args(argv)
 
@@ -1156,6 +1209,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.max_planned_order_usd is not None:
         report["maxPlannedOrderUsd"] = args.max_planned_order_usd
 
+    arms = ARMS
+    if args.compare_reentry:
+        arms += REENTRY_ARMS
+        report["reentryComparisons"] = {arm.arm_id: arm.reentry_rule for arm in REENTRY_ARMS}
+
     causality_sessions: list[xur.XenonSessionData] | None = None
     for panel_name in panel_list:
         sessions, is_5m, scored, q_panels, t_panels = _load_panel(panel_name, args.bundle_dir, args.hft_dir)
@@ -1163,7 +1221,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             causality_sessions = sessions[:15]
         results_by_id: dict[str, ConversionReplayResult] = {}
         rows: list[dict[str, Any]] = []
-        for spec in ARMS:
+        for spec in arms:
             res = simulate_conversion_arm(
                 sessions,
                 spec,

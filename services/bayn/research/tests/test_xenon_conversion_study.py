@@ -487,3 +487,111 @@ def test_cap_and_equity_apply_to_all_arms_and_the_causality_check(monkeypatch, t
     assert data["causalitySelfTest"]["ok"]
     assert all(row["cappedAttempts"] > 0 for row in data["panels"]["CHRON_SIP_1M_2026"])
     assert "$10,000" in report.read_text()
+
+
+def _rolling_round_trips(monkeypatch, moves: list[float], *, side: str = "LONG", change_side: bool = False):
+    sessions = _build_synthetic_sessions(num_days=2)
+    for session in sessions:
+        for symbol in ("QQQ", "SMH"):
+            bars = session.bars_by_sym[symbol]
+            for m in range(100):
+                bars[m] = _make_bar(100.0)
+            for i, move in enumerate(moves):
+                bars[50 + 15 * i] = _make_bar(100.0 + move)
+
+    def orders(_self, m, _inp):
+        if m not in (45, 60, 75, 90):
+            return []
+        direction = "SHORT" if change_side and m > 45 else side
+        symbol = "SMH" if m == 90 else "QQQ"
+        stop = 99 if direction == "LONG" else 101
+        return [xur.XenonPlannedEnterOrder(symbol, direction, 12000, stop, 5, "P2_MID_ETF")]
+
+    monkeypatch.setattr(xur.XenonIntradayCorePlanner, "on_bar", orders)
+    return sessions
+
+
+def test_first_only_resets_by_symbol_and_session_and_keeps_the_first_exit(monkeypatch):
+    sessions = _rolling_round_trips(monkeypatch, [0.20, 0.20])
+    baseline = study.simulate_conversion_arm(sessions, study.ARMS[0], panel_name="ROLL")
+    first = study.simulate_conversion_arm(sessions, study.REENTRY_ARMS[1], panel_name="ROLL")
+    assert [t.entry_minute for t in baseline.trades] == [46, 61, 91] * 2
+    assert [t.entry_minute for t in first.trades] == [46, 91] * 2
+    assert list(first.trades) == [t for t in baseline.trades if t.entry_minute != 61]
+    assert study.summarize_replay(first, baseline)["pairedDeltaAt3bp"]["baselineArmId"] == baseline.arm_id
+
+
+def test_fees_only_keeps_costs_in_reporting_and_still_requires_a_profitable_same_side_close(monkeypatch):
+    for side, move in (("LONG", 0.02), ("SHORT", -0.02)):
+        sessions = _rolling_round_trips(monkeypatch, [move, move], side=side)
+        base = study.simulate_conversion_arm(sessions, study.ARMS[0], panel_name="ROLL")
+        result = study.simulate_conversion_arm(sessions, study.REENTRY_ARMS[0], panel_name="ROLL")
+        assert [t.entry_minute for t in base.trades] == [46, 91] * 2
+        assert [t.entry_minute for t in result.trades] == [46, 61, 91] * 2
+        assert result.trades[0] == base.trades[0]
+        assert sum(study.daily_net_series(result, 0)) > 0 > sum(study.daily_net_series(result, 3))
+    for move, flip in ((0.0, False), (-0.2, False), (0.2, True)):
+        sessions = _rolling_round_trips(monkeypatch, [move], change_side=flip)
+        result = study.simulate_conversion_arm(sessions, study.REENTRY_ARMS[0], panel_name="ROLL")
+        assert [t.entry_minute for t in result.trades] == [46, 91] * 2
+
+
+def test_first_only_ignores_unfilled_attempts(monkeypatch):
+    sessions = _rolling_round_trips(monkeypatch, [0.2, 0.2])
+    for session in sessions:
+        for m in (46, 47, 48):
+            session.bars_by_sym["QQQ"][m] = _make_bar(100.5 + (m - 46) * 0.5)
+    result = study.simulate_conversion_arm(sessions, study.REENTRY_ARMS[1], panel_name="MISS")
+    assert result.coverage["LIMIT_MISS"] == 6
+    assert [t.entry_minute for t in result.trades] == [61, 91] * 2
+
+
+def test_reentry_rejects_exact_breakeven_even_with_binary_price_noise():
+    fees = study.ReentryRule.FEES_ONLY
+    costed = study.ReentryRule.COSTED
+    assert not study._clears_reentry_costs("LONG", 100, 100.0, 100.0025, 0.25, fees)
+    assert not study._clears_reentry_costs("SHORT", 100, 100.0025, 100.0, 0.25, fees)
+    assert study._clears_reentry_costs("LONG", 100, 100.0, 100.002501, 0.25, fees)
+    assert not study._clears_reentry_costs("LONG", 100, 99.96875, 100.03125, 0.25, costed)
+    assert study._clears_reentry_costs("LONG", 100, 99.96875, 100.031251, 0.25, costed)
+
+
+def test_pairing_rejects_same_dates_from_a_different_panel():
+    sessions = _build_synthetic_sessions(num_days=2)
+    a = study.simulate_conversion_arm(sessions, study.ARMS[0], panel_name="A")
+    b = study.simulate_conversion_arm(sessions, study.ARMS[1], panel_name="B")
+    assert a.trades and b.trades
+    assert study.summarize_replay(b, a)["pairedDeltaAt3bp"] is None
+
+
+def test_reentry_comparisons_are_opt_in_keep_risk_size_and_use_the_right_baseline(monkeypatch, tmp_path):
+    sessions = _rolling_round_trips(monkeypatch, [0.02, 0.02])
+    monkeypatch.setattr(study.rxe, "verify_vaults", lambda *_: {})
+    monkeypatch.setattr(study, "_load_panel", lambda *_: (sessions, False, None, None, None))
+    path = tmp_path / "summary.json"
+    notes = tmp_path / "summary.md"
+    args = [
+        "--panels",
+        "CHRON_SIP_1M_2026",
+        "--max-planned-order-usd",
+        "10000",
+        "--out-json",
+        str(path),
+        "--out-md",
+        str(notes),
+    ]
+    assert study.main(args) == 0
+    base = json.loads(path.read_text())["panels"]["CHRON_SIP_1M_2026"]
+    assert len(base) == 6
+    assert study.main([*args, "--compare-reentry"]) == 0
+    report = json.loads(path.read_text())
+    rows = report["panels"]["CHRON_SIP_1M_2026"]
+    assert rows[:6] == base
+    assert len(rows) == 10
+    for row, arm in zip(rows[6:], study.REENTRY_ARMS, strict=True):
+        suffix = f"{int(arm.risk_mult)}X"
+        assert row["armId"] == arm.arm_id
+        assert row["maxPlannedOrderUsd"] == 10_000
+        assert row["pairedDeltaAt3bp"]["baselineArmId"] == f"B0_V60_BASE_{suffix}"
+        assert report["reentryComparisons"][arm.arm_id] == arm.reentry_rule
+        assert arm.arm_id in notes.read_text()
