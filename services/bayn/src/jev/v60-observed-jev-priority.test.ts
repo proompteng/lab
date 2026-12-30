@@ -117,6 +117,7 @@ const assertFundedShare = async (
   featureFlags: BaynFeatureFlags,
   symbol: string,
   side: 'LONG' | 'SHORT',
+  expectedShares = 1n,
 ) => {
   const evidence = Result.getOrThrow(prepareJevDecisionEvidence(batch.prepared, batch.batchResult, batch.decidedAt))
   const target = Result.getOrThrow(decideJevEntry(evidence, { featureFlags }))
@@ -133,7 +134,7 @@ const assertFundedShare = async (
   expect(doc.dispatchable).toBe(true)
   expect(doc.deltaRisk.map((risk) => risk.evaluation.decision.outcome)).toEqual([RiskOutcome.Approved])
   expect(doc.targetPlan.intentTargets.map((t) => [t.symbol, t.side, t.quantityAtoms])).toEqual([
-    [symbol, side === 'SHORT' ? 'SELL' : 'BUY', quantityScale.toString()],
+    [symbol, side === 'SHORT' ? 'SELL' : 'BUY', (expectedShares * quantityScale).toString()],
   ])
   return target
 }
@@ -265,7 +266,7 @@ describe('V60 Jev evidence priority through basket funding', () => {
         flatWithDrift: 'up',
         initialHalfSpreadUsd: 0.02,
         barVolume: 50_000,
-        buyingPowerMicros: '300000000',
+        buyingPowerMicros: '7600000000',
       } as const
       const fixture = makeScaleFixture(opening)
       const orders = p2OrderSymbols(fixture, featureFlags)
@@ -276,17 +277,17 @@ describe('V60 Jev evidence priority through basket funding', () => {
 
       const batch = await buildCustomBatch(fixture, featureFlags, answers)
       expect(batch.calledSymbols).toHaveLength(4)
-      const target = await assertFundedShare(fixture, batch, featureFlags, long, 'LONG')
+      const target = await assertFundedShare(fixture, batch, featureFlags, long, 'LONG', 30n)
       expect(target.entryPlanRejections).toEqual(
         Object.fromEntries(
           batch.calledSymbols.filter((s) => s !== long && s !== short).map((s) => [s, 'NO_FUNDED_CANDIDATES']),
         ),
       )
-      const oneLeg = makeScaleFixture({ ...opening, buyingPowerMicros: '160000000' })
+      const oneLeg = makeScaleFixture({ ...opening, buyingPowerMicros: '4000000000' })
       const unfunded = await buildCustomBatch(oneLeg, featureFlags, answers)
       expect(Result.getOrThrow(decideJevEntry(unfunded.evidence, { featureFlags })).selectedSymbols).toEqual([])
 
-      const lastTick = { ...opening, minute: 3, buyingPowerMicros: '190000000' }
+      const lastTick = { ...opening, minute: 3, buyingPowerMicros: '4600000000' }
       const fresh = await buildCustomBatch(makeScaleFixture(lastTick), featureFlags, answers)
       expect(fresh.calledSymbols).toEqual([])
       const retry = makeScaleFixture({
@@ -295,7 +296,7 @@ describe('V60 Jev evidence priority through basket funding', () => {
         heldPositions: [
           {
             symbol: long,
-            quantityAtoms: quantityScale.toString(),
+            quantityAtoms: (30n * quantityScale).toString(),
             marketPriceMicros: '100290000',
             stopPriceMicros: '98700000',
             stopLimitPriceMicros: '98200000',
@@ -310,7 +311,7 @@ describe('V60 Jev evidence priority through basket funding', () => {
           .map((o) => o.symbol)
           .toSorted(),
       )
-      await assertFundedShare(retry, completion, featureFlags, short, 'SHORT')
+      await assertFundedShare(retry, completion, featureFlags, short, 'SHORT', 30n)
     })
 
     test(`paired LONG swap selects highest compositeQualityMicros across core and ETF legs (${label})`, async () => {

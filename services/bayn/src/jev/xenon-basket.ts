@@ -28,6 +28,12 @@ import {
   type evaluateXenonPlanWithFullBasket,
   type XenonCandidateFeatureContext,
 } from './xenon-signals'
+import {
+  isExactF3W1aOrder,
+  planF3W1aBalancedPairShares,
+  planF3W1aPartnerShares,
+  type F3PairLegCandidate,
+} from '../strategy/xenon-intraday-core/f3-pair-economics'
 import { evaluateFundedF1Pair } from '../strategy/xenon-intraday-core/opening-pair-economics'
 import { fundXenonEntry, type FundedXenonEntry, type XenonFundingObservation } from './xenon-orders'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
@@ -188,6 +194,7 @@ export const selectFundedXenonBasket = (
 
     const fullOriginatingEnters = plan.fullOriginatingOrders.filter((order) => order.action === 'ENTER')
     const isF1Plan = fullOriginatingEnters.some((order) => order.tag.startsWith('F1_'))
+    const isF3W1aPlan = fullOriginatingEnters.some((order) => order.tag === 'F3_W1A_L' || order.tag === 'F3_W1A_S')
     const filteredF1DirNotionalMicros = isF1Plan
       ? fullOriginatingEnters
           .filter((order) => order.tag !== 'F1_MEGA_HEDGE')
@@ -244,11 +251,288 @@ export const selectFundedXenonBasket = (
     const effectiveRemainingGrossMicros = clampNonNegative(effectiveMaxGrossMicros - heldGrossMicros)
     const origF1DirMicros = isF1Plan ? (plannedF1DirNotionalMicros ?? 0n) : 0n
     const f1MinOrderNotionalMicros = usdToNotionalMicros(defaultXenonIntradayCorePolicy.minOrderNotionalUsd)
+    const f3MinOrderNotionalMicros = f1MinOrderNotionalMicros
     const featureFlagOption = options?.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags }
 
     const isHeld = (order: XenonPlannedEnterOrder) => filledSet.has(order.symbol) || heldSymbols.has(order.symbol)
 
+    function* fundV60F3W1aBasket(admittedOrders: readonly XenonPlannedEnterOrder[]) {
+      const heldBasketOrders = admittedOrders.filter(isHeld)
+      const unfilledBasketOrders = admittedOrders.filter((order) => !isHeld(order))
+      if (unfilledBasketOrders.length === 0) return undefined
+      if (heldSymbols.size + unfilledBasketOrders.length > observation.protocol.maximumPositions) return undefined
+      if (!admittedOrders.every(isExactF3W1aOrder)) return undefined
+      const totalLongCount = admittedOrders.filter((order) => order.side === 'LONG').length
+      const totalShortCount = admittedOrders.filter((order) => order.side === 'SHORT').length
+      if (totalLongCount === 0 || totalLongCount !== totalShortCount) return undefined
+
+      const clusterCounts = new Map(capacity.heldClusterDirectionCounts)
+      for (const order of unfilledBasketOrders) {
+        const cluster = portfolioRiskClusterForSymbol(order.symbol)
+        if (cluster === undefined) continue
+        const key = `${cluster}:${order.side}`
+        const nextCount = (clusterCounts.get(key) ?? 0) + 1
+        if (nextCount > capacity.portfolioRiskPolicy.maxSameDirectionPerCluster) return undefined
+        clusterCounts.set(key, nextCount)
+      }
+
+      let heldLongExposureMicros = 0n
+      let heldShortExposureMicros = 0n
+      for (const order of heldBasketOrders) {
+        const pos = heldPositionBySymbol.get(order.symbol)
+        if (pos === undefined) return undefined
+        const qty = BigInt(pos.quantityAtoms)
+        if (qty === 0n || (order.side === 'SHORT' ? qty > 0n : qty < 0n)) return undefined
+        const absMv = absBigInt(BigInt(pos.marketValueMicros))
+        if (absMv <= 0n) return undefined
+        if (order.side === 'SHORT') heldShortExposureMicros += absMv
+        else heldLongExposureMicros += absMv
+      }
+
+      const probes: F3PairLegCandidate[] = []
+      const probeBySymbol = new Map<string, F3PairLegCandidate>()
+      for (const order of unfilledBasketOrders) {
+        const ctx = contextBySymbol.get(order.symbol)
+        const probed =
+          ctx === undefined ? null : yield* fundV59Order(observation, capacity, order, ctx, featureFlagOption)
+        if (probed === null) return undefined
+        const entryPriceMicros = fundedEntryPriceMicros(probed)
+        const shares = BigInt(probed.exitPlan.maximumQuantityAtoms) / quantityScale
+        const maxExecutableShares = probed.perOrderMaxShares ?? shares
+        if (entryPriceMicros <= 0n || maxExecutableShares <= 0n) return undefined
+        const rawTouch = quoteExposureReferenceMicros(observation, order, entryPriceMicros)
+        const touchPriceMicros =
+          probed.tradeAnchoredEntryDecision?.recoveredFromWideIexSpread === true
+            ? entryPriceMicros
+            : order.side === 'SHORT'
+              ? maxBigInt(entryPriceMicros, rawTouch)
+              : minBigInt(entryPriceMicros, rawTouch)
+        const candidate: F3PairLegCandidate = {
+          symbol: order.symbol,
+          side: order.side,
+          tag: order.tag as 'F3_W1A_L' | 'F3_W1A_S',
+          plannedNotionalMicros: order.notionalMicros,
+          entryPriceMicros,
+          touchPriceMicros,
+          maxExecutableShares,
+        }
+        probes.push(candidate)
+        probeBySymbol.set(order.symbol, candidate)
+      }
+
+      const evaluateF3SharePlan = (sharePlan: ReadonlyMap<string, bigint>) =>
+        Result.gen(function* () {
+          const entries: FundedXenonEntry[] = []
+          let sumExposure = 0n
+          let sumBp = 0n
+          let sumOpenRisk = 0n
+          let prefixNetAtEntry = heldNetMicros
+          let prefixNetAtExposure = heldNetMicros
+          for (const order of unfilledBasketOrders) {
+            const shares = sharePlan.get(order.symbol)
+            const probe = probeBySymbol.get(order.symbol)
+            if (shares === undefined || probe === undefined || shares <= 0n) {
+              return { valid: false, fundedFirst: undefined as FundedXenonEntry | undefined }
+            }
+            const sizedNotionalMicros = shares * probe.entryPriceMicros
+            if (
+              sizedNotionalMicros < f3MinOrderNotionalMicros ||
+              shares * probe.touchPriceMicros < f3MinOrderNotionalMicros ||
+              sizedNotionalMicros > order.notionalMicros
+            ) {
+              return { valid: false, fundedFirst: undefined as FundedXenonEntry | undefined }
+            }
+            const sizedOrder: XenonPlannedEnterOrder = {
+              ...order,
+              notionalMicros: sizedNotionalMicros,
+              notionalUsd: notionalMicrosToUsd(sizedNotionalMicros),
+            }
+            const ctx = contextBySymbol.get(order.symbol)
+            const legFunded =
+              ctx === undefined ? null : yield* fundV59Order(observation, capacity, sizedOrder, ctx, featureFlagOption)
+            if (legFunded === null) {
+              return { valid: false, fundedFirst: undefined as FundedXenonEntry | undefined }
+            }
+            const returnedShares = BigInt(legFunded.exitPlan.maximumQuantityAtoms) / quantityScale
+            if (returnedShares !== shares) {
+              return { valid: false, fundedFirst: undefined as FundedXenonEntry | undefined }
+            }
+            const entryPriceMicros = fundedEntryPriceMicros(legFunded)
+            const quoteRefMicros = quoteExposureReferenceMicros(observation, order, entryPriceMicros)
+            const exposurePriceMicros =
+              legFunded.tradeAnchoredEntryDecision?.recoveredFromWideIexSpread === true
+                ? entryPriceMicros
+                : maxBigInt(entryPriceMicros, quoteRefMicros)
+            const legEntryNotionalMicros = shares * entryPriceMicros
+            const legExposureMicros = shares * exposurePriceMicros
+            if (legExposureMicros > effectiveMaxPerSymbolMicros) {
+              return { valid: false, fundedFirst: undefined as FundedXenonEntry | undefined }
+            }
+            let legBpMicros: bigint
+            let legOpenRiskMicros: bigint
+            if ('collateralMicros' in legFunded.exitPlan) {
+              const sellFeesMicros = clampNonNegative(
+                legEntryNotionalMicros - BigInt(legFunded.exitPlan.saleNetProceedsMicros),
+              )
+              legBpMicros =
+                maxBigInt(BigInt(legFunded.exitPlan.collateralMicros), (legExposureMicros * 3n + 1n) / 2n) +
+                sellFeesMicros
+              legOpenRiskMicros = clampNonNegative(-BigInt(legFunded.exitPlan.estimatedStopPnlMicros))
+            } else {
+              const buyFeesMicros = clampNonNegative(
+                BigInt(legFunded.exitPlan.acquisitionCostMicros) - legEntryNotionalMicros,
+              )
+              legBpMicros = maxBigInt(
+                BigInt(legFunded.exitPlan.acquisitionCostMicros),
+                legExposureMicros + buyFeesMicros,
+              )
+              legOpenRiskMicros = clampNonNegative(
+                BigInt(legFunded.exitPlan.acquisitionCostMicros) - BigInt(legFunded.exitPlan.estimatedStopNetMicros),
+              )
+            }
+            if (
+              capacity.perOrderRiskBudgetMicros !== undefined &&
+              legOpenRiskMicros > capacity.perOrderRiskBudgetMicros
+            ) {
+              return { valid: false, fundedFirst: undefined as FundedXenonEntry | undefined }
+            }
+            sumExposure += legExposureMicros
+            sumBp += legBpMicros
+            sumOpenRisk += legOpenRiskMicros
+            prefixNetAtEntry += order.side === 'SHORT' ? -legEntryNotionalMicros : legEntryNotionalMicros
+            prefixNetAtExposure += order.side === 'SHORT' ? -legExposureMicros : legExposureMicros
+            if (
+              absBigInt(prefixNetAtEntry) > effectiveMaxNetMicros ||
+              absBigInt(prefixNetAtExposure) > effectiveMaxNetMicros
+            ) {
+              return { valid: false, fundedFirst: undefined as FundedXenonEntry | undefined }
+            }
+            entries.push(legFunded)
+          }
+          const valid =
+            entries.length === unfilledBasketOrders.length &&
+            heldGrossMicros + sumExposure <= effectiveMaxGrossMicros &&
+            sumBp <= capacity.buyingPowerMicros &&
+            sumOpenRisk <= capacity.remainingOpenRiskMicros
+          return { valid, fundedFirst: entries[0] }
+        })
+
+      const unfilledLongs = probes.filter((candidate) => candidate.side === 'LONG')
+      const unfilledShorts = probes.filter((candidate) => candidate.side === 'SHORT')
+
+      if (unfilledLongs.length === 0 || unfilledShorts.length === 0) {
+        const initialPlan = planF3W1aPartnerShares({
+          heldLongExposureMicros,
+          heldShortExposureMicros,
+          unfilledLegs: probes,
+          minOrderNotionalMicros: f3MinOrderNotionalMicros,
+        })
+        if (initialPlan === null) return undefined
+        const initialEval = yield* evaluateF3SharePlan(initialPlan)
+        if (initialEval.valid) return initialEval.fundedFirst
+
+        const unfilledSide = probes[0]!.side
+        const residualMicros =
+          unfilledSide === 'SHORT'
+            ? heldLongExposureMicros - heldShortExposureMicros
+            : heldShortExposureMicros - heldLongExposureMicros
+        const totalCapMax = minBigInt(
+          residualMicros,
+          probes.reduce(
+            (sum, leg) => sum + minBigInt(leg.plannedNotionalMicros, leg.maxExecutableShares * leg.touchPriceMicros),
+            0n,
+          ),
+        )
+        let lo = (f3MinOrderNotionalMicros * BigInt(probes.length)) / CENT_MICROS
+        let hi = totalCapMax / CENT_MICROS - 1n
+        let bestFunded: FundedXenonEntry | undefined
+        while (lo <= hi) {
+          const mid = (lo + hi + 1n) / 2n
+          const planAtMid = planF3W1aPartnerShares({
+            heldLongExposureMicros,
+            heldShortExposureMicros,
+            unfilledLegs: probes,
+            minOrderNotionalMicros: f3MinOrderNotionalMicros,
+            totalCapMicros: mid * CENT_MICROS,
+          })
+          if (planAtMid === null) {
+            lo = mid + 1n
+            continue
+          }
+          const evalAtMid = yield* evaluateF3SharePlan(planAtMid)
+          if (evalAtMid.valid) {
+            bestFunded = evalAtMid.fundedFirst
+            if (mid === lo) break
+            lo = mid
+          } else {
+            hi = mid - 1n
+          }
+        }
+        return bestFunded
+      }
+
+      if (unfilledLongs.length !== unfilledShorts.length) return undefined
+      const initialPlan = planF3W1aBalancedPairShares({
+        heldLongExposureMicros,
+        heldShortExposureMicros,
+        unfilledLongs,
+        unfilledShorts,
+        minOrderNotionalMicros: f3MinOrderNotionalMicros,
+      })
+      if (initialPlan === null) return undefined
+      const initialEval = yield* evaluateF3SharePlan(initialPlan)
+      if (initialEval.valid) return initialEval.fundedFirst
+
+      const legCap = (leg: F3PairLegCandidate) =>
+        minBigInt(leg.plannedNotionalMicros, leg.maxExecutableShares * leg.touchPriceMicros)
+      let minSideTarget: bigint
+      let maxSideTarget: bigint
+      if (heldLongExposureMicros === 0n && heldShortExposureMicros === 0n) {
+        minSideTarget = f3MinOrderNotionalMicros * BigInt(unfilledLongs.length)
+        maxSideTarget = unfilledLongs.reduce(
+          (sum, legL, idx) => sum + minBigInt(legCap(legL), legCap(unfilledShorts[idx]!)),
+          0n,
+        )
+      } else {
+        minSideTarget = maxBigInt(heldLongExposureMicros, heldShortExposureMicros) + f3MinOrderNotionalMicros
+        maxSideTarget = minBigInt(
+          heldLongExposureMicros + unfilledLongs.reduce((sum, leg) => sum + legCap(leg), 0n),
+          heldShortExposureMicros + unfilledShorts.reduce((sum, leg) => sum + legCap(leg), 0n),
+        )
+      }
+      let lo = minSideTarget / CENT_MICROS
+      let hi = maxSideTarget / CENT_MICROS - 1n
+      let bestFunded: FundedXenonEntry | undefined
+      while (lo <= hi) {
+        const mid = (lo + hi + 1n) / 2n
+        const planAtMid = planF3W1aBalancedPairShares({
+          heldLongExposureMicros,
+          heldShortExposureMicros,
+          unfilledLongs,
+          unfilledShorts,
+          minOrderNotionalMicros: f3MinOrderNotionalMicros,
+          sideTargetCapMicros: mid * CENT_MICROS,
+        })
+        if (planAtMid === null) {
+          lo = mid + 1n
+          continue
+        }
+        const evalAtMid = yield* evaluateF3SharePlan(planAtMid)
+        if (evalAtMid.valid) {
+          bestFunded = evalAtMid.fundedFirst
+          if (mid === lo) break
+          lo = mid
+        } else {
+          hi = mid - 1n
+        }
+      }
+      return bestFunded
+    }
+
     function* fundV60Basket(admittedOrders: readonly XenonPlannedEnterOrder[]) {
+      if (isF3W1aPlan) {
+        return yield* fundV60F3W1aBasket(admittedOrders)
+      }
       const heldBasketOrders = admittedOrders.filter(isHeld)
       const unfilledBasketOrders = admittedOrders.filter((order) => !isHeld(order))
 
@@ -565,6 +849,10 @@ export const selectFundedXenonBasket = (
       const enters = orders.filter((order) => order.action === 'ENTER')
       const held = enters.filter(isHeld)
       const pending = enters.filter((order) => !isHeld(order) && decisionsBySymbol[order.symbol]?.admitted)
+      if (isF3W1aPlan && !fullOriginatingEnters.every(isExactF3W1aOrder)) {
+        for (const leg of pending) entryPlanRejections[leg.symbol] = 'NO_FUNDED_CANDIDATES'
+        return { entryPlanRejections, selected: [] }
+      }
       const observedP2 =
         options?.featureFlags?.xenonObservedRanking === true && pending.every((o) => o.tag.startsWith('P2_MID'))
       const rank = new Map(basket.admittedOrders.map((order, index) => [order.symbol, index]))
