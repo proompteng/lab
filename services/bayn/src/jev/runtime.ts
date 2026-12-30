@@ -51,6 +51,7 @@ import {
   pickJevTradingSignalOptions,
   prior1mBarVolumeWholeShares,
   resolveXenonV59LiveSignalOptions,
+  xenonLiveSignalOptionsForPreparedBatch,
   type JevTradingSignalOptions,
 } from './trading-signals'
 import {
@@ -60,6 +61,7 @@ import {
 } from './entry-invalidation'
 import { evaluateXenonGraceAntiChaseGuard, isXenonPaperParityV2Protocol } from './xenon-orders'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { classifyXenonOpeningBatchWait, classifyXenonOpeningPreflightWait } from './opening-precommit'
 import { jevMaximumEntryAskMicros } from './entry-economics'
 import { jevMarketForSymbol } from './markets'
 import { instrumentMarket, MarketKind } from '../instruments'
@@ -494,6 +496,21 @@ export const loadNativeEntryObservation = <E, R>(
         : undefined
       if (reentryGateActive && planned !== undefined && Result.isFailure(planned)) return yield* planned.failure
       if (planned !== undefined && Result.isSuccess(planned)) {
+        if (canScopeXenon) {
+          const precommitWait = classifyXenonOpeningPreflightWait({
+            observation: preflightObservation,
+            planned: planned.success,
+            resolvedOptions: v60PreflightOptions,
+            signalOptions,
+          })
+          if (precommitWait._tag === 'Wait') {
+            return yield* new JevAwaitingEvidence({
+              message: precommitWait.message,
+              readiness: precommitWait.readiness,
+              ...(precommitWait.availableAt === undefined ? {} : { availableAt: precommitWait.availableAt }),
+            })
+          }
+        }
         const heldSymbols =
           input.portfolio.concurrentDisjointPositions === true
             ? new Set(
@@ -861,6 +878,19 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
         return yield* new JevAwaitingEvidence({
           message: 'Entry admission expired before Jev provider dispatch',
           readiness: DecisionReadinessReason.DecisionPending,
+        })
+      }
+      const openingBatchWait = classifyXenonOpeningBatchWait({
+        observation: source.verified,
+        plan: batch.plan,
+        resolvedOptions: xenonLiveSignalOptionsForPreparedBatch(batch),
+        signalOptions,
+      })
+      if (openingBatchWait._tag === 'Wait') {
+        return yield* new JevAwaitingEvidence({
+          message: openingBatchWait.message,
+          readiness: openingBatchWait.readiness,
+          ...(openingBatchWait.availableAt === undefined ? {} : { availableAt: openingBatchWait.availableAt }),
         })
       }
       const saved = yield* evaluateJevBatch(batch, options).pipe(
