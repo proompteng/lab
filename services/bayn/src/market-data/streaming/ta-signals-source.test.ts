@@ -1372,20 +1372,80 @@ describe('TA signals lifecycle, disposition, bootstrap contract, and diagnostics
 })
 
 describe('execution-controller GitOps manifest', () => {
-  test('adds BAYN_KAFKA_TA_SIGNALS_TOPIC while preserving Kargo yaml-parse env indices', () => {
+  test('adds BAYN_KAFKA_TA_SIGNALS_TOPIC while preserving Kargo env contract in OBSERVE and signed activation states', () => {
     const manifestText = readFileSync(
       new URL('../../../../../argocd/applications/bayn/execution-controller.yaml', import.meta.url),
       'utf8',
     )
     const envBlock = /\n {10}env:\n([\s\S]*?)\n {10}startupProbe:/.exec(manifestText)?.[1]
     if (envBlock === undefined) throw new Error('Expected container env block in execution-controller.yaml')
-    const envNames = [...envBlock.matchAll(/^ {12}- name: (\S+)$/gm)].map((match) => match[1])
-    expect(manifestText).toMatch(/ {12}- name: BAYN_KAFKA_TA_SIGNALS_TOPIC\n {14}value: torghut\.ta\.signals\.v1\n/)
-    expect(envNames.indexOf('BAYN_CODE_REVISION')).toBe(1)
-    expect(envNames.indexOf('BAYN_IMAGE_DIGEST')).toBe(4)
-    const taIndex = envNames.indexOf('BAYN_KAFKA_TA_SIGNALS_TOPIC')
-    const lineageIndex = envNames.indexOf('BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE')
-    if (lineageIndex !== -1) expect(lineageIndex).toBeLessThan(taIndex)
-    expect(taIndex).toBeGreaterThan(envNames.indexOf('BAYN_KAFKA_WEBULL_BARS_TOPIC'))
+    type EnvEntry = { readonly name: string; readonly value?: string }
+    const entries: EnvEntry[] = []
+    for (const chunk of envBlock.split(/(?=^ {12}- name: )/m)) {
+      const nameMatch = /^ {12}- name: (\S+)$/m.exec(chunk)
+      if (nameMatch?.[1] === undefined) continue
+      const valueMatch = /^ {14}value: (\S+)$/m.exec(chunk)
+      entries.push(
+        valueMatch?.[1] === undefined ? { name: nameMatch[1] } : { name: nameMatch[1], value: valueMatch[1] },
+      )
+    }
+
+    const assertExecutionControllerEnvContract = (env: readonly EnvEntry[]) => {
+      const names = env.map((entry) => entry.name)
+      const named = (name: string) => env.find((entry) => entry.name === name)
+      const taEntries = env.filter((entry) => entry.name === 'BAYN_KAFKA_TA_SIGNALS_TOPIC')
+      expect(taEntries).toEqual([{ name: 'BAYN_KAFKA_TA_SIGNALS_TOPIC', value: taSignalsTopic }])
+      expect(names.indexOf('BAYN_CODE_REVISION')).toBe(1)
+      expect(names.indexOf('BAYN_IMAGE_DIGEST')).toBe(4)
+      const webullIndex = names.indexOf('BAYN_KAFKA_WEBULL_BARS_TOPIC')
+      const taIndex = names.indexOf('BAYN_KAFKA_TA_SIGNALS_TOPIC')
+      expect(webullIndex).toBeGreaterThanOrEqual(0)
+      expect(taIndex).toBeGreaterThan(webullIndex)
+
+      const activationIndex = names.indexOf('BAYN_CAPITAL_ACTIVATION_REQUEST')
+      const lineageIndex = names.indexOf('BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE')
+      if (activationIndex === -1) {
+        // OBSERVE state: mirrors packages/scripts/src/bayn/kargo.test.ts.
+        expect(named('BAYN_BROKER_ACCESS')?.value).toBe('read-only')
+        expect(named('BAYN_CAPITAL_AUTHORITY')?.value).toBe('none')
+        expect(lineageIndex).toBe(-1)
+      } else {
+        // Signed activation state: BAYN_CAPITAL_ACTIVATION_REQUEST at 9 and lineage at 10.
+        expect(activationIndex).toBe(9)
+        expect(lineageIndex).toBe(10)
+        const lineageValue = named('BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE')?.value
+        expect(typeof lineageValue).toBe('string')
+        expect(lineageValue?.length).toBeGreaterThan(0)
+        expect(taIndex).toBeGreaterThan(lineageIndex)
+      }
+    }
+
+    assertExecutionControllerEnvContract(entries)
+
+    // Verify the complementary state under the same contract without mutating GitOps.
+    const hasActivation = entries.some((entry) => entry.name === 'BAYN_CAPITAL_ACTIVATION_REQUEST')
+    if (!hasActivation) {
+      const activated = [
+        ...entries.slice(0, 9),
+        { name: 'BAYN_CAPITAL_ACTIVATION_REQUEST' },
+        { name: 'BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE', value: '{}' },
+        ...entries.slice(9),
+      ]
+      assertExecutionControllerEnvContract(activated)
+    } else {
+      const observe = entries
+        .filter(
+          (entry) =>
+            entry.name !== 'BAYN_CAPITAL_ACTIVATION_REQUEST' && entry.name !== 'BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE',
+        )
+        .map((entry) =>
+          entry.name === 'BAYN_BROKER_ACCESS'
+            ? { ...entry, value: 'read-only' }
+            : entry.name === 'BAYN_CAPITAL_AUTHORITY'
+              ? { ...entry, value: 'none' }
+              : entry,
+        )
+      assertExecutionControllerEnvContract(observe)
+    }
   })
 })
