@@ -3,6 +3,8 @@ import { Result } from 'effect'
 
 import { renderXenonCandidateChart } from './annotated-chart-renderer'
 import type { VisualBar } from './chart-evidence'
+import { buildObservedCandidateRequest, makeObservedEntryFixture } from './xenon-observed.test-support'
+import { OBSERVED_ON_FLAGS } from './xenon-risk.test-support'
 import { observedMarketForCandidate } from './xenon-observed-market'
 import { prepareJevRequest } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
@@ -141,9 +143,8 @@ const makeEntryMaterial = (input: {
   readonly tag: XenonOrderTag
   readonly side: XenonDirection
   readonly signalMinute: number
-  readonly observedMarket?: XenonFeatureInputs['observedMarket']
 }): EntryInferenceMaterial => {
-  const featureInputs = makeFeatures(input.tag, input.side, input.observedMarket)
+  const featureInputs = makeFeatures(input.tag, input.side)
   const isRolling = input.tag.startsWith('P2_MID')
   const bars = isRolling
     ? sampleBars
@@ -502,14 +503,11 @@ describe('V60 Xenon System One question set', () => {
       ).join('\n'),
     ).not.toContain('candidate.observedMarket')
 
-    const v60RollingInput = makeEntryMaterial({
-      protocol: candidateJevProtocolV60Document,
-      tag: 'P2_MID_SEMI',
-      side: 'SHORT',
-      signalMinute: 180,
-      observedMarket: adverseLongObserved,
-    })
-    const v60RollingBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(v60RollingInput))
+    const { built: v60RollingBuilt } = buildObservedCandidateRequest(
+      makeObservedEntryFixture().owned.verified,
+      OBSERVED_ON_FLAGS,
+      'AMD',
+    )
     expect(lintV59XenonJevRequest(v60RollingBuilt.jevRequest)).toEqual([])
     expect(
       collectQuestionStrings(

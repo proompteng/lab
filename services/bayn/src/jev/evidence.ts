@@ -9,6 +9,7 @@ import { JevFailure } from './contract'
 import {
   EntryInferenceInputSchema,
   isPreparedEntryInferenceInput,
+  matchesEntryObservation,
   prepareEntryInferenceInput,
   preparedEntryInferenceSource,
   type EntryInferenceInput,
@@ -119,6 +120,7 @@ const sealJevEvaluationRequest = (material: typeof RequestMaterialSchema.Type, p
     const observedAtMs = parseUtcMillis(material.observedAt)
     if (
       material.symbol !== source.input.chartSource.symbol ||
+      !matchesEntryObservation(source.input, material.observedAt) ||
       source.input.chartSource.windowEndAt > material.observedAt ||
       source.requestHash !== material.requestHash ||
       expiresAtMs === undefined ||

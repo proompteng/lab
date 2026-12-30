@@ -49,11 +49,11 @@ import {
 } from './v59-xenon-features'
 import { UNAVAILABLE_PEER_CONTEXT } from './xenon-peer-context'
 import {
-  TapeContextSchema,
-  TapeContextV2Schema,
   UNAVAILABLE_TAPE_CONTEXT,
   UNAVAILABLE_TAPE_CONTEXT_V2,
   XENON_TAPE_CONTEXT_V2_SCHEMA_VERSION,
+  isTapeContextV1,
+  isTapeContextV2,
 } from './xenon-tape-context'
 
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
@@ -858,9 +858,6 @@ export const lintV59XenonJevRequest = (request: unknown): readonly SingleStageJa
 
   return issues
 }
-
-const isTapeContextV1 = Schema.is(TapeContextSchema)
-const isTapeContextV2 = Schema.is(TapeContextV2Schema)
 
 const buildQuestionState = (features: XenonFeatureInputs, assetKey: string, version: XenonQuestionSetVersion) => {
   if (features.tapeContext !== undefined) {
