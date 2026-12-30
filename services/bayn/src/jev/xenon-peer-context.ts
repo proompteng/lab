@@ -86,7 +86,7 @@ const median = (values: readonly number[]): number => {
   return sorted.length % 2 === 1 ? sorted[mid]! : 0.5 * (sorted[mid - 1]! + sorted[mid]!)
 }
 
-const pearsonCorrelation = (xs: readonly number[], ys: readonly number[]): number | null => {
+const pearsonCorrelation = (xs: readonly number[], ys: readonly number[], flatReference: 0 | null): number | null => {
   const n = xs.length
   if (n < PEER_CONTEXT_CONFIG.minCorrelationSteps || n !== ys.length) return null
   let sumX = 0
@@ -108,8 +108,44 @@ const pearsonCorrelation = (xs: readonly number[], ys: readonly number[]): numbe
     cov += dx * dy
   }
   if (varX <= VAR_EPS) return null
-  if (varY <= VAR_EPS) return 0
+  if (varY <= VAR_EPS) return flatReference
   return cov / Math.sqrt(varX * varY)
+}
+
+export const matchedPeerCorrelation = (
+  index: PeerContextIndex,
+  left: string,
+  right: string,
+  throughMinute: number,
+): number | null => {
+  const eligibleCloses = (symbol: string) => {
+    if (!index.eligibleSet.has(symbol) || index.corrupted.has(symbol)) return undefined
+    const bars = index.closesBySymbol.get(symbol)
+    return bars?.has(index.startMinute) === true && bars.has(throughMinute) ? bars : undefined
+  }
+  const a = eligibleCloses(left)
+  const b = eligibleCloses(right)
+  if (a === undefined || b === undefined) return null
+
+  const xs: number[] = []
+  const ys: number[] = []
+  let leftMoves = 0
+  let rightMoves = 0
+  for (let m = index.startMinute + 1; m <= throughMinute; m++) {
+    const a0 = a.get(m - 1)
+    const a1 = a.get(m)
+    const b0 = b.get(m - 1)
+    const b1 = b.get(m)
+    if (a0 === undefined || a1 === undefined || b0 === undefined || b1 === undefined) continue
+    xs.push(Math.log(a1 / a0))
+    ys.push(Math.log(b1 / b0))
+    if (a0 !== a1) leftMoves++
+    if (b0 !== b1) rightMoves++
+  }
+  // A single shared print followed by unchanged closes can otherwise produce perfect correlation.
+  if (Math.min(leftMoves, rightMoves) < PEER_CONTEXT_CONFIG.minCorrelationSteps) return null
+  const correlation = pearsonCorrelation(xs, ys, null)
+  return Number.isFinite(correlation) ? correlation : null
 }
 
 /**
@@ -388,8 +424,8 @@ export const peerContextFromIndex = (
       }
     }
 
-    const corrSpy = pearsonCorrelation(candSpySteps, spySteps)
-    const corrGroup = pearsonCorrelation(candGroupSteps, groupMedianSteps)
+    const corrSpy = pearsonCorrelation(candSpySteps, spySteps, 0)
+    const corrGroup = pearsonCorrelation(candGroupSteps, groupMedianSteps, 0)
     const corrs = [corrSpy, corrGroup].filter((v): v is number => v !== null)
     if (corrs.length > 0) {
       const maxCorr = Math.max(...corrs)

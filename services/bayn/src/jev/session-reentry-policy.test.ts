@@ -14,6 +14,7 @@ import {
   extractSessionReentryFills,
   hasPositiveFilledBrokerOrders,
   isXenonSessionReentryGateProtocol,
+  projectSessionFills,
   resolveCausalSessionReentry,
 } from './session-reentry-policy'
 
@@ -706,6 +707,128 @@ describe('session-reentry-policy', () => {
       const trips = Result.getOrThrow(deriveSessionClosedRoundTrips({ fills, sessionDate }))
       expect(trips[0]?.netPnlMicros).toBe(expectedNet)
     }
+  })
+
+  test('reuses a complete frozen projection only while its account, session and precise cutoff still agree', () => {
+    const sessionDate = '2026-12-29'
+    const buy = makeFill({
+      fillId: 'buy',
+      side: OrderSide.Buy,
+      shares: '10',
+      priceMicros: '100000000',
+      occurredAt: '2026-12-29T14:31:00.000Z',
+    })
+    const sell = {
+      ...buy,
+      fillId: 'sell',
+      brokerOrderId: 'sell',
+      side: OrderSide.Sell,
+      occurredAt: '2026-12-29T14:32:00.000Z',
+      priceAtoms: '100100000000',
+    }
+    const asOf = '2026-12-29T14:32:00.000000002Z'
+    const rows = [
+      { fill: sell, sourceTimestamp: asOf, availableAt: sell.occurredAt },
+      { fill: buy, sourceTimestamp: '2026-12-29T14:31:00.000000001Z', availableAt: buy.occurredAt },
+    ]
+    const fills = projectSessionFills(rows)
+    const cut = { fills, sessionDate, accountId: buy.accountId, asOf, asOfInclusive: true }
+    const later = '2026-12-29T14:32:00.000000003Z'
+    const extract = (input: typeof cut) => Result.getOrThrow(extractSessionReentryFills(input))
+    expect(extract({ ...cut, asOfInclusive: false }).sessionFills.map((f) => f.fillId)).toEqual(['buy'])
+    const complete = extract(cut)
+    expect(complete.sessionFills.map((f) => f.fillId)).toEqual(['buy', 'sell'])
+    expect(complete.sessionFills[1]!.occurredAt).toBe(asOf)
+    expect(sell.occurredAt).toBe('2026-12-29T14:32:00.000Z')
+    for (const source of [fills, ...fills, complete, complete.sessionFills, complete.sessionPriorFills])
+      expect(Object.isFrozen(source)).toBe(true)
+    expect(extract({ ...cut, asOf: later })).toBe(complete)
+    expect(extract({ ...cut, asOfInclusive: false }).sessionFills).toHaveLength(1)
+    expect(extract({ ...cut, accountId: 'other' }).sessionFills).toHaveLength(0)
+    expect(Result.isFailure(extractSessionReentryFills({ ...cut, asOf: 'invalid' }))).toBe(true)
+    expect(extract({ ...cut, sessionDate: '2026-12-30', asOf: '2026-12-30T14:00:00Z' }).sessionPriorFills).toHaveLength(
+      2,
+    )
+    const source = { ...complete, sessionDate, accountId: buy.accountId, cutoffAt: later }
+    const read = () => Result.getOrThrow(resolveCausalSessionReentry(source))
+    const original = read()
+    expect(BigInt(original.sessionClosedRoundTrips[0]!.netPnlMicros)).toBeGreaterThan(0n)
+    expect(Result.getOrThrow(resolveCausalSessionReentry({ ...source, cutoffAt: asOf }))).toEqual({
+      sessionClosedRoundTrips: [],
+      sessionIncompleteSymbols: ['NVDA'],
+    })
+    const brokerOrders = [{ ...sell, filledQuantityAtoms: '11000000000' }]
+    expect(
+      Result.getOrThrow(resolveCausalSessionReentry({ ...source, brokerOrders })).sessionIncompleteSymbols,
+    ).toEqual(['NVDA'])
+    expect(
+      Result.isFailure(
+        resolveCausalSessionReentry({ ...source, expectedPositions: [{ symbol: 'NVDA', quantityAtoms: '1' }] }),
+      ),
+    ).toBe(true)
+    const sessionEquityFees = [
+      {
+        accountId: buy.accountId,
+        activityId: 'debit',
+        date: sessionDate,
+        availableAt: asOf,
+        netAmountMicros: '-1500000',
+      },
+    ]
+    const revised = Result.getOrThrow(resolveCausalSessionReentry({ ...source, sessionEquityFees }))
+    expect(revised.sessionClosedRoundTrips[0]!.netPnlMicros).toBe('-500000')
+    sell.priceAtoms = '99000000000'
+    const replacement = extract({ ...cut, fills: projectSessionFills(rows) })
+    const corrected = Result.getOrThrow(resolveCausalSessionReentry({ ...source, ...replacement }))
+    expect(BigInt(corrected.sessionClosedRoundTrips[0]!.netPnlMicros)).toBeLessThan(0n)
+    expect(read()).toEqual(original)
+  })
+
+  test('keeps carry fills paired with their session and never reuses a partial cut', () => {
+    const sessionDate = '2026-12-29'
+    const buy = makeFill({
+      fillId: 'carry',
+      side: OrderSide.Buy,
+      shares: '10',
+      priceMicros: '100000000',
+      occurredAt: '2026-12-28T20:59:00.000Z',
+    })
+    const sell = {
+      ...buy,
+      fillId: 'close',
+      brokerOrderId: 'sell',
+      side: OrderSide.Sell,
+      occurredAt: '2026-12-29T14:31:00.000Z',
+      priceAtoms: '100100000000',
+    }
+    const asOf = '2026-12-29T14:32:00.000Z'
+    const fills = projectSessionFills([
+      { fill: buy, sourceTimestamp: buy.occurredAt, availableAt: buy.occurredAt },
+      { fill: sell, sourceTimestamp: sell.occurredAt, availableAt: asOf },
+    ])
+    const cut = { fills, sessionDate, accountId: buy.accountId, asOf }
+    const before = '2026-12-29T14:31:59.999999999Z'
+    expect(Result.getOrThrow(extractSessionReentryFills({ ...cut, asOf: before })).sessionFills).toHaveLength(0)
+    const complete = Result.getOrThrow(extractSessionReentryFills(cut))
+    expect(complete.sessionFills).toHaveLength(1)
+    expect(complete.sessionPriorFills).toHaveLength(1)
+    const source = { ...complete, sessionDate, accountId: buy.accountId, cutoffAt: asOf }
+    expect(Result.getOrThrow(resolveCausalSessionReentry(source)).sessionClosedRoundTrips).toHaveLength(1)
+    for (const alternate of [
+      { ...source, cutoffAt: before },
+      { ...source, sessionPriorFills: [] },
+      { ...source, sessionFills: [] },
+    ]) {
+      expect(Result.getOrThrow(resolveCausalSessionReentry(alternate))).toEqual({
+        sessionClosedRoundTrips: [],
+        sessionIncompleteSymbols: ['NVDA'],
+      })
+    }
+    expect(Result.isFailure(resolveCausalSessionReentry({ ...source, sessionPriorFills: [buy, buy] }))).toBe(true)
+    expect(Result.getOrThrow(resolveCausalSessionReentry({ ...source, accountId: 'other' }))).toEqual({
+      sessionClosedRoundTrips: [],
+      sessionIncompleteSymbols: [],
+    })
   })
 
   test('underfilled, missing, and stale evidence close only the affected symbol, including balanced omissions', () => {

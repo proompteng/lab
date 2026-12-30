@@ -1,6 +1,6 @@
 import { v7PaperLimits, v8PaperLimits } from '../risk/paper-limits'
 import type { RecordedProtectedEntryTarget } from '../strategy/runtime-decision'
-import { canSelectXenonTripleRisk } from './protocol-schema'
+import { canSelectXenonTripleRisk, xenonBaselineRiskSelection, xenonTripleRiskSelection } from './protocol-schema'
 import { v56PortfolioRiskPolicy, v60PortfolioRiskPolicy } from './v47-equity-policy'
 
 export const committedTripleRisk = (decision: RecordedProtectedEntryTarget): boolean =>
@@ -14,9 +14,11 @@ export const cappedMicros = (approved: bigint, upper: bigint): bigint => (approv
 export const xenonPaperEntryLimits = (equityMicros: bigint, tripleRisk: boolean) => {
   const portfolio = tripleRisk ? v60PortfolioRiskPolicy : v56PortfolioRiskPolicy
   const limits = tripleRisk ? v8PaperLimits : v7PaperLimits
+  const sizing = tripleRisk ? xenonTripleRiskSelection : xenonBaselineRiskSelection
   const weightLimit = (bps: number) => (equityMicros > 0n ? (equityMicros * BigInt(bps)) / 10_000n : 0n)
   return {
     ...limits,
+    maxOrderRiskMicros: weightLimit(sizing.entryRiskBudgetBps),
     maxSymbolExposureMicros: cappedMicros(
       limits.maxSymbolExposureMicros,
       weightLimit(portfolio.maxPerPositionWeightBps),
