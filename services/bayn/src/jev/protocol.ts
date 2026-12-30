@@ -461,22 +461,32 @@ export const sourceJevProtocolDocument = (protocol: {
 }
 
 /**
- * Qualification verifier for active and retained Jev protocols (v50, v52..v59).
- * Kept in `jev/protocol.ts` so `shadow-decision-contract.ts` stays disjoint from cutover PRs.
+ * Returns the canonical qualifying strategy protocol hash when `protocol` matches its registered
+ * source document and `qualifyingForLiveAdmission` is true; otherwise returns `null`.
  */
-export const matchesQualifyingJevProtocolIdentity = (protocol: JevProtocol, strategyProtocolHash: string): boolean => {
-  if (jevProtocolDescriptor(protocol)?.qualifyingForLiveAdmission !== true) return false
+export const qualifyingJevProtocolHash = (protocol: JevProtocol): string | null => {
+  if (jevProtocolDescriptor(protocol)?.qualifyingForLiveAdmission !== true) return null
   const parameters = canonicalHashV1Result(protocol)
   const expected = canonicalHashV1Result(sourceJevProtocolDocument(protocol))
-  if (Result.isFailure(parameters) || Result.isFailure(expected) || parameters.success !== expected.success)
-    return false
+  if (Result.isFailure(parameters) || Result.isFailure(expected) || parameters.success !== expected.success) {
+    return null
+  }
   const identity = makeStrategyProtocolHashResult({
     name: 'jev',
     behaviorHash: jevBehaviorHash,
     parameterHash: parameters.success,
     parameterSchemaVersion: protocol.schemaVersion,
   })
-  return Result.isSuccess(identity) && identity.success === strategyProtocolHash
+  return Result.isSuccess(identity) ? identity.success : null
+}
+
+/**
+ * Qualification verifier for active and retained Jev protocols (v50, v52..v60).
+ * Kept in `jev/protocol.ts` so `shadow-decision-contract.ts` stays disjoint from cutover PRs.
+ */
+export const matchesQualifyingJevProtocolIdentity = (protocol: JevProtocol, strategyProtocolHash: string): boolean => {
+  const protocolHash = qualifyingJevProtocolHash(protocol)
+  return protocolHash !== null && protocolHash === strategyProtocolHash
 }
 
 export const decodeChartJevProtocol = (input: unknown) =>

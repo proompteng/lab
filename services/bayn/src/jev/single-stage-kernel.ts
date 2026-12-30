@@ -1,5 +1,7 @@
 import { Result, Schema } from 'effect'
 
+import { canonicalJsonEqualV1 } from '../hash'
+
 import {
   NonNegativeIntegerSchema,
   StrictNonEmptyStringSchema,
@@ -306,9 +308,13 @@ export const decodeSingleStageJevResponse = (
             new JevContractError({ message: `${label} Jev score exceeds configured maximum level`, question: name }),
           )
         }
-        if (answer.legend !== undefined && !sameKeySet(answer.probabilities, answer.legend)) {
+        if (
+          answer.legend !== undefined &&
+          (!sameKeySet(answer.probabilities, answer.legend) ||
+            question.criteria.some((criterion, idx) => !canonicalJsonEqualV1(answer.legend![String(idx)], criterion)))
+        ) {
           return Result.fail(
-            new JevContractError({ message: `${label} Jev score legend keys differ from 0..4`, question: name }),
+            new JevContractError({ message: `${label} Jev score legend differs from the request`, question: name }),
           )
         }
       }

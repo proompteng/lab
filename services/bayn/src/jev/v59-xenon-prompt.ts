@@ -1108,6 +1108,36 @@ export const evaluateV59ChoiceOrderInvariance = (
     tolerance: 1e-12,
   })
 
+export const matchesXenonQuestionsForDirection = (
+  request: V59XenonJevRequest,
+  side: XenonDirection,
+  questionSet?: XenonQuestionSetVersion,
+): boolean => {
+  const evidenceMode = resolveXenonV60EvidenceMode(request.state.candidate)
+  const tapeContext = request.state.candidate.tapeContext
+  if (questionSet === 'v60_order_flow') {
+    if (tapeContext !== undefined && !isTapeContextWithOrderFlow(tapeContext)) return false
+    return isDeepStrictEqual(request.questions, buildV60OrderFlowQuestionsCached(side, evidenceMode, false))
+  }
+  if (questionSet === 'v60') {
+    if (tapeContext !== undefined && isTapeContextWithOrderFlow(tapeContext)) return false
+    return (
+      isDeepStrictEqual(request.questions, buildV60Questions(side, evidenceMode, false)) ||
+      isDeepStrictEqual(request.questions, buildV59Questions(side, false))
+    )
+  }
+  if (questionSet === 'v59') {
+    return isDeepStrictEqual(request.questions, buildV59Questions(side, false))
+  }
+  if (tapeContext !== undefined && isTapeContextWithOrderFlow(tapeContext)) {
+    return isDeepStrictEqual(request.questions, buildV60OrderFlowQuestionsCached(side, evidenceMode, false))
+  }
+  return (
+    isDeepStrictEqual(request.questions, buildV60Questions(side, evidenceMode, false)) ||
+    isDeepStrictEqual(request.questions, buildV59Questions(side, false))
+  )
+}
+
 export const decodeV59JevResponse = (
   request: V59XenonJevRequest,
   input: unknown,

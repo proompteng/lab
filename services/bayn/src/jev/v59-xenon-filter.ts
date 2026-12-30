@@ -27,7 +27,14 @@ import {
   type XenonDirection,
   type XenonOrderTag,
 } from './v59-xenon-features'
-import { V59_XENON_QUESTION_NAMES, decodeV59JevResponse, type V59XenonJevRequest } from './v59-xenon-prompt'
+import { usesXenonCompletedOrderFlow } from './protocol-schema'
+import {
+  V59_XENON_QUESTION_NAMES,
+  decodeV59JevResponse,
+  matchesXenonQuestionsForDirection,
+  resolveXenonQuestionSetVersion,
+  type V59XenonJevRequest,
+} from './v59-xenon-prompt'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 
 export const bandForV59NoulMicros = (valueMicros: bigint): V59NoulBand =>
@@ -127,7 +134,7 @@ export const hasOpposingScorePeaks = (probabilities: Readonly<Record<string, num
 export type V59XenonAdmissionMode = 'VETO_ONLY' | 'CONVICTION'
 
 export const evaluateV59XenonJevFilter = (input: {
-  readonly protocol?: { readonly schemaVersion: string }
+  readonly protocol?: { readonly schemaVersion: string; readonly equityPolicyHash?: string }
   readonly admission?: V59XenonAdmissionMode
   readonly request: V59XenonJevRequest
   readonly rawResponse: unknown
@@ -153,6 +160,21 @@ export const evaluateV59XenonJevFilter = (input: {
   const decoded = decodeV59JevResponse(input.request, input.rawResponse)
   if (Result.isFailure(decoded)) {
     return failClosed()
+  }
+
+  const v60 = isV60PaperXenonProtocol(input.protocol)
+  if (v60) {
+    const questionSet =
+      input.protocol !== undefined && usesXenonCompletedOrderFlow(input.protocol)
+        ? 'v60_order_flow'
+        : resolveXenonQuestionSetVersion(input.protocol)
+    if (
+      input.request.state?.symbol !== input.symbol ||
+      input.request.state?.candidate?.direction !== input.side ||
+      !matchesXenonQuestionsForDirection(input.request, input.side, questionSet)
+    ) {
+      return failClosed()
+    }
   }
 
   const { answers } = decoded.success
@@ -211,7 +233,6 @@ export const evaluateV59XenonJevFilter = (input: {
   const convMicros = shrinkV59ScoreToMicros(conviction.score, conviction.confidence)
   const corrMicros = shrinkV59ScoreToMicros(corridor.score, corridor.confidence)
   const tapeMicros = shrinkV59ScoreToMicros(tape.score, tape.confidence)
-  const v60 = isV60PaperXenonProtocol(input.protocol)
   // Choice always returns a distribution. Without an identifiable subject it contributes neutral quality.
   const regimePresent = chartIdMicros >= v59XenonJevPolicy.regimeIdentifiableAtLeastMicros
   const vwapPresent = vwapIdMicros >= v59XenonJevPolicy.regimeIdentifiableAtLeastMicros

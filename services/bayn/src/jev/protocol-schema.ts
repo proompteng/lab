@@ -80,12 +80,8 @@ import {
   XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
 } from './v47-equity-policy'
 import { supportsXenonTripleRiskSizing } from './protocol-features'
-import {
-  v59XenonJevCompletePolicyHash,
-  v59XenonJevPolicyHash,
-  v60OrderFlowXenonJevPolicyHash,
-  v60XenonJevPolicyHash,
-} from './v59-xenon-jev-questions'
+import { v59XenonJevCompletePolicyHash, v59XenonJevPolicyHash } from './v59-xenon-features'
+import { v60OrderFlowXenonJevPolicyHash, v60XenonJevPolicyHash } from './v59-xenon-prompt'
 
 export const hashCompositeQuestions = (instructions: string) =>
   canonicalHashV1Result({
