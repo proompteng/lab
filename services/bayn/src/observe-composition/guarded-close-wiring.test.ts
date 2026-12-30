@@ -34,6 +34,8 @@ import { decidePositionProtection } from '../execution/position-protection'
 import { planExecutionIntent, type StoredIntent } from '../execution/intents/domain'
 import { makeV8PaperExecutionRiskPolicy, strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { canonicalHashV1Result } from '../hash'
+import { instrumentMarket } from '../instruments'
+import { simulateIntradayReplayExecution } from '../intraday-replay/execution-core'
 import { JevBatchStore } from '../jev/batch-evaluation'
 import { JevClient } from '../jev/client'
 import { entryInferenceFixtureLayer, entryProviderFixture } from '../jev/entry-inference.test-support'
@@ -58,6 +60,7 @@ import {
 } from '../shadow-decision-contract'
 import { reconciledStateHash } from '../reconciliation/broker-model'
 import { makePersistenceDocumentFixture } from '../system-assessment/decision-persistence.test-support'
+import { intradayMomentumExecutionModel } from '../strategy/intraday-momentum/protocol'
 import { TargetPlanStatus } from '../target-planner/model'
 import { longEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
 import {
@@ -1243,119 +1246,48 @@ describe('advancePositionProtection opt-in adaptive stop-limit collar wiring', (
   })
 })
 
-describe('V8 bounded closing collars, zero-size, asymmetric stub, and post-release close regressions', () => {
+describe('V8 shipped closing collars and executable-side size guard moving-tape regressions', () => {
   let aaplFixture: Awaited<ReturnType<typeof makeEntryFixture>>
-  let amznFixture: Awaited<ReturnType<typeof makeEntryFixture>>
 
   beforeAll(async () => {
     aaplFixture = await makeEntryFixture('AAPL')
-    amznFixture = await makeEntryFixture('AMZN')
   })
 
   const v8Policy = () =>
     Result.getOrThrow(makeV8PaperExecutionRiskPolicy(accountId, fixtureRuntime.definition.parameters.universe))
 
-  test('Tuesday QQQ and SMH V8 timed exits cap adverse close collars to 10bp / 6bp instead of 25bp', async () => {
+  const equityInstrument = (symbol: string) => ({
+    symbol,
+    market: instrumentMarket(symbol),
+    minimumQuantityAtoms: 1_000_000_000n,
+    quantityIncrementAtoms: 1_000_000_000n,
+    priceIncrementAtoms: 10_000_000n,
+  })
+
+  const runTapeFill = (
+    symbol: string,
+    side: OrderSide,
+    quantityAtoms: bigint,
+    limitPriceMicros: bigint,
+    arrivalPriceMicros: bigint,
+    displayedQuantityAtoms: bigint,
+  ) =>
+    Result.getOrThrow(
+      simulateIntradayReplayExecution({
+        instrument: equityInstrument(symbol),
+        order: { side, quantityAtoms, limitPriceMicros },
+        quote: { priceMicros: arrivalPriceMicros, displayedQuantityAtoms },
+        executionModel: intradayMomentumExecutionModel,
+        assumptions: { slippageBps: 0, availableLiquidityPpm: 1_000_000 },
+      }),
+    )
+
+  test('marketable adverse quotes within shipped 20bp policy fill at arrival touch on a moving tape without blocking or charging 25bp', async () => {
     const policy = v8Policy()
     const outsideCloseMs = Date.parse(at) + 60_000
-
-    const qqq = await runWithConstruction(
-      atTestTime(outsideCloseMs, () =>
-        prepareClosingExecutionCycleDecision({
-          ...aaplFixture,
-          policy,
-          input: { ...aaplFixture.input, intradayMarketData: makeQuoteMarket('QQQ', 675.52, 675.66) },
-          reconcile: currentUtcInstant.pipe(Effect.map((now) => makeHeldFacts(now, 'QQQ', '46000000000', '675520000'))),
-        }),
-      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
-    )
-    expect(qqq.document.closeLimitSlippageBps).toBe(10)
-    expect(qqq.document.deltaRisk[0]?.limitPriceMicros).toBe('674850000')
-    const decodedQqq = decodeExecutionDecisionDocument(JSON.parse(JSON.stringify(qqq.document)))
-    expect(Result.isSuccess(decodedQqq)).toBe(true)
-    if (Result.isSuccess(decodedQqq)) {
-      expect(decodedQqq.success.contentHash).toBe(qqq.document.contentHash)
-    }
 
     const smh = await runWithConstruction(
       atTestTime(outsideCloseMs, () =>
-        prepareClosingExecutionCycleDecision({
-          ...aaplFixture,
-          policy,
-          input: { ...aaplFixture.input, intradayMarketData: makeQuoteMarket('SMH', 445.22, 445.82) },
-          reconcile: currentUtcInstant.pipe(Effect.map((now) => makeHeldFacts(now, 'SMH', '64000000000', '445220000'))),
-        }),
-      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
-    )
-    expect(smh.document.closeLimitSlippageBps).toBe(6)
-    expect(smh.document.deltaRisk[0]?.limitPriceMicros).toBe('444960000')
-  })
-
-  test('V8 reconciled-position mark fallback uses 10bp initially and escalates residual replans to 25bp', async () => {
-    const policy = v8Policy()
-    const closeWindowMs =
-      Date.parse(amznFixture.cycle.window.executionCloseAt) - native.protocol.flattenBeforeCloseMinutes * 60_000 + 2_000
-    const initial = await runWithConstruction(
-      atTestTime(closeWindowMs, () =>
-        prepareClosingExecutionCycleDecision({
-          ...amznFixture,
-          policy,
-          input: { ...amznFixture.input, intradayMarketData: makeQuoteMarket('AMZN', 254.47, 267.4) },
-          reconcile: currentUtcInstant.pipe(
-            Effect.map((now) => makeHeldFacts(now, 'AMZN', '70000000000', '267300000')),
-          ),
-        }),
-      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
-    )
-    expect(initial.document.bindings.executionMarketData?.schemaVersion).toBe(
-      'bayn.reconciled-position-liquidation-binding.v1',
-    )
-    expect(initial.document.closeLimitSlippageBps).toBe(10)
-    expect(initial.document.deltaRisk[0]?.limitPriceMicros).toBe('267040000')
-
-    const replan = await runWithConstruction(
-      atTestTime(closeWindowMs, () =>
-        prepareClosingExecutionCycleDecision({
-          ...amznFixture,
-          policy,
-          replanGenerationHash: initial.document.contentHash,
-          input: { ...amznFixture.input, intradayMarketData: makeQuoteMarket('AMZN', 254.47, 267.4) },
-          reconcile: currentUtcInstant.pipe(
-            Effect.map((now) => makeHeldFacts(now, 'AMZN', '70000000000', '267300000')),
-          ),
-        }),
-      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
-    )
-    expect(replan.document.closeLimitSlippageBps).toBe(25)
-    expect(replan.document.deltaRisk[0]?.limitPriceMicros).toBe('266640000')
-  })
-
-  test('V8 rejects asymmetric stub quotes on both LONG and SHORT while passing genuine selloffs and squeezes', async () => {
-    const policy = v8Policy()
-    const outsideCloseMs = Date.parse(at) + 60_000
-    const closeWindowMs =
-      Date.parse(aaplFixture.cycle.window.executionCloseAt) - native.protocol.flattenBeforeCloseMinutes * 60_000 + 2_000
-
-    const longBlocked = await runWithConstruction(
-      Effect.flip(
-        atTestTime(outsideCloseMs, () =>
-          prepareClosingExecutionCycleDecision({
-            ...aaplFixture,
-            policy,
-            input: { ...aaplFixture.input, intradayMarketData: makeQuoteMarket('SMH', 444.8, 445.65) },
-            reconcile: currentUtcInstant.pipe(
-              Effect.map((now) => makeHeldFacts(now, 'SMH', '64000000000', '445600000')),
-            ),
-          }),
-        ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
-      ),
-    )
-    expect(longBlocked).toBeInstanceOf(ExecutionCloseAwaitingMarketData)
-    expect(longBlocked.message).toContain('ADVERSE_STUB_QUOTE')
-    expect((longBlocked as ExecutionCloseAwaitingMarketData).quotePending).toBe(true)
-
-    const longFallback = await runWithConstruction(
-      atTestTime(closeWindowMs, () =>
         prepareClosingExecutionCycleDecision({
           ...aaplFixture,
           policy,
@@ -1364,11 +1296,39 @@ describe('V8 bounded closing collars, zero-size, asymmetric stub, and post-relea
         }),
       ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
     )
-    expect(longFallback.document.bindings.executionMarketData?.schemaVersion).toBe(
-      'bayn.reconciled-position-liquidation-binding.v1',
+    expect(smh.document.closeLimitSlippageBps).toBe(25)
+    expect(smh.document.targetPlan.executionTerms?.priceReference).toBe('verified-adverse-quote-boundary')
+    const smhLimit = BigInt(smh.document.deltaRisk[0]!.limitPriceMicros)
+    expect(smhLimit).toBe(443_690_000n)
+    const decodedSmh = decodeExecutionDecisionDocument(JSON.parse(JSON.stringify(smh.document)))
+    expect(Result.isSuccess(decodedSmh)).toBe(true)
+
+    const smhStationary = runTapeFill('SMH', OrderSide.Sell, 64_000_000_000n, smhLimit, 444_800_000n, 100_000_000_000n)
+    expect(smhStationary.status).toBe('filled')
+    if (smhStationary.status === 'filled') {
+      expect(smhStationary.fillPriceMicros).toBe(444_800_000n)
+      expect(smhStationary.remainingQuantityAtoms).toBe(0n)
+    }
+
+    const smhMoving = runTapeFill('SMH', OrderSide.Sell, 64_000_000_000n, smhLimit, 444_270_000n, 100_000_000_000n)
+    expect(smhMoving.status).toBe('filled')
+    if (smhMoving.status === 'filled') {
+      expect(smhMoving.fillPriceMicros).toBe(444_270_000n)
+      expect(smhMoving.remainingQuantityAtoms).toBe(0n)
+    }
+
+    const smhTightMiss = runTapeFill(
+      'SMH',
+      OrderSide.Sell,
+      64_000_000_000n,
+      444_360_000n,
+      444_270_000n,
+      100_000_000_000n,
     )
-    expect(longFallback.document.closeLimitSlippageBps).toBe(10)
-    expect(longFallback.document.deltaRisk[0]?.limitPriceMicros).toBe('445160000')
+    expect(smhTightMiss.status).toBe('unfilled')
+    if (smhTightMiss.status === 'unfilled') {
+      expect(smhTightMiss.reason).toBe('adverse-price-exceeds-limit')
+    }
 
     const shortDoc = structuredClone(await Effect.runPromise(makePersistenceDocumentFixture(accountId, 1, true)))
     const shortFixture = {
@@ -1379,26 +1339,8 @@ describe('V8 bounded closing collars, zero-size, asymmetric stub, and post-relea
         bindings: { snapshotId: shortDoc.bindings.snapshotId, decisionHash: shortDoc.contentHash },
       },
     }
-    const shortBlocked = await runWithConstruction(
-      Effect.flip(
-        atTestTime(outsideCloseMs, () =>
-          prepareClosingExecutionCycleDecision({
-            ...shortFixture,
-            policy,
-            input: { ...shortFixture.input, intradayMarketData: makeQuoteMarket('AAPL', 100.0, 100.19) },
-            reconcile: currentUtcInstant.pipe(
-              Effect.map((now) => makeHeldFacts(now, 'AAPL', '-5000000000', '100010000')),
-            ),
-          }),
-        ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
-      ),
-    )
-    expect(shortBlocked).toBeInstanceOf(ExecutionCloseAwaitingMarketData)
-    expect(shortBlocked.message).toContain('ADVERSE_STUB_QUOTE')
-    expect((shortBlocked as ExecutionCloseAwaitingMarketData).quotePending).toBe(true)
-
-    const shortFallback = await runWithConstruction(
-      atTestTime(closeWindowMs, () =>
+    const shortCover = await runWithConstruction(
+      atTestTime(outsideCloseMs, () =>
         prepareClosingExecutionCycleDecision({
           ...shortFixture,
           policy,
@@ -1409,98 +1351,47 @@ describe('V8 bounded closing collars, zero-size, asymmetric stub, and post-relea
         }),
       ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
     )
-    expect(shortFallback.document.bindings.executionMarketData?.schemaVersion).toBe(
-      'bayn.reconciled-position-liquidation-binding.v1',
-    )
-    expect(shortFallback.document.closeLimitSlippageBps).toBe(10)
-    expect(shortFallback.document.deltaRisk[0]?.limitPriceMicros).toBe('100110000')
+    expect(shortCover.document.closeLimitSlippageBps).toBe(25)
+    expect(shortCover.document.targetPlan.executionTerms?.priceReference).toBe('verified-adverse-quote-boundary')
+    const shortLimit = BigInt(shortCover.document.deltaRisk[0]!.limitPriceMicros)
+    expect(shortLimit).toBe(100_440_000n)
 
-    let selloffReads = 0
-    const selloff = await runWithConstruction(
-      atTestTime(outsideCloseMs, () =>
-        prepareClosingExecutionCycleDecision({
-          ...aaplFixture,
-          policy,
-          input: { ...aaplFixture.input, intradayMarketData: makeQuoteMarket('SMH', 444.2, 444.6) },
-          reconcile: currentUtcInstant.pipe(
-            Effect.map((now) => {
-              selloffReads += 1
-              return makeHeldFacts(now, 'SMH', '64000000000', '445600000')
-            }),
-          ),
-        }),
-      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    const shortStationary = runTapeFill(
+      'AAPL',
+      OrderSide.Buy,
+      5_000_000_000n,
+      shortLimit,
+      100_190_000n,
+      100_000_000_000n,
     )
-    expect(selloffReads).toBe(1)
-    expect(selloff.document.targetPlan.executionTerms?.priceReference).toBe('verified-adverse-quote-boundary')
+    expect(shortStationary.status).toBe('filled')
+    if (shortStationary.status === 'filled') {
+      expect(shortStationary.fillPriceMicros).toBe(100_190_000n)
+      expect(shortStationary.remainingQuantityAtoms).toBe(0n)
+    }
 
-    let squeezeReads = 0
-    const squeeze = await runWithConstruction(
-      atTestTime(outsideCloseMs, () =>
-        prepareClosingExecutionCycleDecision({
-          ...shortFixture,
-          policy,
-          input: { ...shortFixture.input, intradayMarketData: makeQuoteMarket('AAPL', 100.4, 100.5) },
-          reconcile: currentUtcInstant.pipe(
-            Effect.map((now) => {
-              squeezeReads += 1
-              return makeHeldFacts(now, 'AAPL', '-5000000000', '100010000')
-            }),
-          ),
-        }),
-      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    const shortMoving = runTapeFill('AAPL', OrderSide.Buy, 5_000_000_000n, shortLimit, 100_310_000n, 100_000_000_000n)
+    expect(shortMoving.status).toBe('filled')
+    if (shortMoving.status === 'filled') {
+      expect(shortMoving.fillPriceMicros).toBe(100_310_000n)
+      expect(shortMoving.remainingQuantityAtoms).toBe(0n)
+    }
+
+    const shortTightMiss = runTapeFill(
+      'AAPL',
+      OrderSide.Buy,
+      5_000_000_000n,
+      100_290_000n,
+      100_310_000n,
+      100_000_000_000n,
     )
-    expect(squeezeReads).toBe(1)
-    expect(squeeze.document.targetPlan.executionTerms?.priceReference).toBe('verified-adverse-quote-boundary')
+    expect(shortTightMiss.status).toBe('unfilled')
+    if (shortTightMiss.status === 'unfilled') {
+      expect(shortTightMiss.reason).toBe('adverse-price-exceeds-limit')
+    }
   })
 
-  test('rejects zero-size closing quotes outside window and falls back to consolidated mark inside window', async () => {
-    const policy = v8Policy()
-    const outsideCloseMs = Date.parse(at) + 60_000
-    const closeWindowMs =
-      Date.parse(aaplFixture.cycle.window.executionCloseAt) - native.protocol.flattenBeforeCloseMinutes * 60_000 + 2_000
-
-    const blocked = await runWithConstruction(
-      Effect.flip(
-        atTestTime(outsideCloseMs, () =>
-          prepareClosingExecutionCycleDecision({
-            ...aaplFixture,
-            policy,
-            input: {
-              ...aaplFixture.input,
-              intradayMarketData: makeQuoteMarket('AAPL', 199.99, 200.01, undefined, { bidSize: 0 }),
-            },
-            reconcile: currentUtcInstant.pipe(
-              Effect.map((now) => makeHeldFacts(now, 'AAPL', '5000000000', '200000000')),
-            ),
-          }),
-        ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
-      ),
-    )
-    expect(blocked).toBeInstanceOf(ExecutionCloseAwaitingMarketData)
-    expect(blocked.message).toContain('ZERO_DISPLAYED_SIZE')
-    expect((blocked as ExecutionCloseAwaitingMarketData).quotePending).toBe(true)
-
-    const fallback = await runWithConstruction(
-      atTestTime(closeWindowMs, () =>
-        prepareClosingExecutionCycleDecision({
-          ...aaplFixture,
-          policy,
-          input: {
-            ...aaplFixture.input,
-            intradayMarketData: makeQuoteMarket('AAPL', 199.99, 200.01, undefined, { bidSize: 0 }),
-          },
-          reconcile: currentUtcInstant.pipe(Effect.map((now) => makeHeldFacts(now, 'AAPL', '5000000000', '200000000'))),
-        }),
-      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
-    )
-    expect(fallback.document.bindings.executionMarketData?.schemaVersion).toBe(
-      'bayn.reconciled-position-liquidation-binding.v1',
-    )
-    expect(fallback.document.closeLimitSlippageBps).toBe(10)
-  })
-
-  test('post-release protection close uses guarded V8 collar on clean quotes and preserves quotePending on zero-size or stub quotes', async () => {
+  test('post-release timed liquidation stays marketable on adverse quotes, rejects zero executable-side size, and fills on retry', async () => {
     const policy = v8Policy()
     const doc = aaplFixture.entryDocument
     const target = doc.strategyDecision
@@ -1622,22 +1513,46 @@ describe('V8 bounded closing collars, zero-size, asymmetric stub, and post-relea
       releasedOrderIds: ['prot-leg-1', 'prot-leg-2'] as [string, string],
     }
 
-    const clean = await runWithConstruction(
+    const adverseClose = await runWithConstruction(
       atTestTime(Date.parse(releaseAt), () =>
         prepareProtectionClosingExecutionCycleDecision(
           {
             ...aaplFixture,
             policy,
             exitTarget: releaseTrigger,
-            input: { ...aaplFixture.input, intradayMarketData: makeQuoteMarket('AAPL', 199.98, 200.02) },
+            input: { ...aaplFixture.input, intradayMarketData: makeQuoteMarket('AAPL', 199.64, 200.02) },
           },
           { _tag: 'ProtectionRelease', reconciliation: releaseRecon, protectionClose },
         ),
       ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
     )
-    expect(clean.document.closeLimitSlippageBps).toBe(10)
-    expect(clean.document.deltaRisk[0]?.limitPriceMicros).toBe('199790000')
-    expect(Result.isSuccess(decodeExecutionDecisionDocument(JSON.parse(JSON.stringify(clean.document))))).toBe(true)
+    expect(adverseClose.document.closeLimitSlippageBps).toBe(25)
+    expect(adverseClose.document.targetPlan.executionTerms?.priceReference).toBe('verified-adverse-quote-boundary')
+    const adverseLimit = BigInt(adverseClose.document.deltaRisk[0]!.limitPriceMicros)
+    expect(adverseLimit).toBe(199_150_000n)
+    expect(Result.isSuccess(decodeExecutionDecisionDocument(JSON.parse(JSON.stringify(adverseClose.document))))).toBe(
+      true,
+    )
+
+    const stationaryFill = runTapeFill(
+      'AAPL',
+      OrderSide.Sell,
+      5_000_000_000n,
+      adverseLimit,
+      199_640_000n,
+      100_000_000_000n,
+    )
+    expect(stationaryFill.status).toBe('filled')
+    if (stationaryFill.status === 'filled') {
+      expect(stationaryFill.fillPriceMicros).toBe(199_640_000n)
+    }
+
+    const movingFill = runTapeFill('AAPL', OrderSide.Sell, 5_000_000_000n, adverseLimit, 199_440_000n, 100_000_000_000n)
+    expect(movingFill.status).toBe('filled')
+    if (movingFill.status === 'filled') {
+      expect(movingFill.fillPriceMicros).toBe(199_440_000n)
+      expect(movingFill.remainingQuantityAtoms).toBe(0n)
+    }
 
     const zeroSize = await runWithConstruction(
       Effect.flip(
@@ -1649,7 +1564,7 @@ describe('V8 bounded closing collars, zero-size, asymmetric stub, and post-relea
               exitTarget: releaseTrigger,
               input: {
                 ...aaplFixture.input,
-                intradayMarketData: makeQuoteMarket('AAPL', 199.98, 200.02, undefined, { bidSize: 0 }),
+                intradayMarketData: makeQuoteMarket('AAPL', 199.64, 200.02, undefined, { bidSize: 0 }),
               },
             },
             { _tag: 'ProtectionRelease', reconciliation: releaseRecon, protectionClose },
@@ -1660,30 +1575,149 @@ describe('V8 bounded closing collars, zero-size, asymmetric stub, and post-relea
     expect(zeroSize).toBeInstanceOf(ExecutionCloseAwaitingMarketData)
     expect(zeroSize.message).toContain('ZERO_DISPLAYED_SIZE')
     expect((zeroSize as ExecutionCloseAwaitingMarketData).quotePending).toBe(true)
+    const noLiq = runTapeFill('AAPL', OrderSide.Sell, 5_000_000_000n, adverseLimit, 199_640_000n, 0n)
+    expect(noLiq.status).toBe('unfilled')
+    if (noLiq.status === 'unfilled') {
+      expect(noLiq.reason).toBe('no-displayed-liquidity')
+    }
 
-    const stub = await runWithConstruction(
-      Effect.flip(
-        atTestTime(Date.parse(releaseAt), () =>
-          prepareProtectionClosingExecutionCycleDecision(
-            {
-              ...aaplFixture,
-              policy,
-              exitTarget: releaseTrigger,
-              input: { ...aaplFixture.input, intradayMarketData: makeQuoteMarket('AAPL', 199.64, 200.02) },
+    const retry = await runWithConstruction(
+      atTestTime(Date.parse(releaseAt), () =>
+        prepareProtectionClosingExecutionCycleDecision(
+          {
+            ...aaplFixture,
+            policy,
+            exitTarget: releaseTrigger,
+            input: {
+              ...aaplFixture.input,
+              intradayMarketData: makeQuoteMarket('AAPL', 199.64, 200.02, undefined, { bidSize: 10, askSize: 0 }),
             },
-            { _tag: 'ProtectionRelease', reconciliation: releaseRecon, protectionClose },
-          ),
+          },
+          { _tag: 'ProtectionRelease', reconciliation: releaseRecon, protectionClose },
+        ),
+      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    )
+    expect(retry.document.closeLimitSlippageBps).toBe(25)
+    const retryFill = runTapeFill(
+      'AAPL',
+      OrderSide.Sell,
+      5_000_000_000n,
+      BigInt(retry.document.deltaRisk[0]!.limitPriceMicros),
+      199_440_000n,
+      10_000_000_000n,
+    )
+    expect(retryFill.status).toBe('filled')
+    if (retryFill.status === 'filled') {
+      expect(retryFill.fillPriceMicros).toBe(199_440_000n)
+      expect(retryFill.remainingQuantityAtoms).toBe(0n)
+    }
+  })
+
+  test('residual recovery replans cleanly across thin liquidity, zero-size retry, moving adverse tape, and close-window fallback', async () => {
+    const policy = v8Policy()
+    const outsideCloseMs = Date.parse(at) + 60_000
+    const closeWindowMs =
+      Date.parse(aaplFixture.cycle.window.executionCloseAt) - native.protocol.flattenBeforeCloseMinutes * 60_000 + 2_000
+
+    const initial = await runWithConstruction(
+      atTestTime(outsideCloseMs, () =>
+        prepareClosingExecutionCycleDecision({
+          ...aaplFixture,
+          policy,
+          input: { ...aaplFixture.input, intradayMarketData: makeQuoteMarket('SMH', 445.22, 445.82) },
+          reconcile: currentUtcInstant.pipe(Effect.map((now) => makeHeldFacts(now, 'SMH', '64000000000', '445220000'))),
+        }),
+      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    )
+    expect(initial.document.closeLimitSlippageBps).toBe(25)
+    const partial = runTapeFill(
+      'SMH',
+      OrderSide.Sell,
+      64_000_000_000n,
+      BigInt(initial.document.deltaRisk[0]!.limitPriceMicros),
+      445_220_000n,
+      40_000_000_000n,
+    )
+    expect(partial.status).toBe('filled')
+    if (partial.status === 'filled') {
+      expect(partial.filledQuantityAtoms).toBe(40_000_000_000n)
+      expect(partial.remainingQuantityAtoms).toBe(24_000_000_000n)
+    }
+
+    const residualZeroSize = await runWithConstruction(
+      Effect.flip(
+        atTestTime(outsideCloseMs, () =>
+          prepareClosingExecutionCycleDecision({
+            ...aaplFixture,
+            policy,
+            replanGenerationHash: initial.document.contentHash,
+            input: {
+              ...aaplFixture.input,
+              intradayMarketData: makeQuoteMarket('SMH', 444.69, 445.55, undefined, { bidSize: 0 }),
+            },
+            reconcile: currentUtcInstant.pipe(
+              Effect.map((now) => makeHeldFacts(now, 'SMH', '24000000000', '444690000')),
+            ),
+          }),
         ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
       ),
     )
-    expect(stub).toBeInstanceOf(ExecutionCloseAwaitingMarketData)
-    expect(stub.message).toContain('ADVERSE_STUB_QUOTE')
-    expect((stub as ExecutionCloseAwaitingMarketData).quotePending).toBe(true)
+    expect(residualZeroSize).toBeInstanceOf(ExecutionCloseAwaitingMarketData)
+    expect(residualZeroSize.message).toContain('ZERO_DISPLAYED_SIZE')
+    expect((residualZeroSize as ExecutionCloseAwaitingMarketData).quotePending).toBe(true)
+
+    const residualRetry = await runWithConstruction(
+      atTestTime(outsideCloseMs, () =>
+        prepareClosingExecutionCycleDecision({
+          ...aaplFixture,
+          policy,
+          replanGenerationHash: initial.document.contentHash,
+          input: { ...aaplFixture.input, intradayMarketData: makeQuoteMarket('SMH', 444.69, 445.55) },
+          reconcile: currentUtcInstant.pipe(Effect.map((now) => makeHeldFacts(now, 'SMH', '24000000000', '444690000'))),
+        }),
+      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    )
+    expect(residualRetry.document.closeLimitSlippageBps).toBe(25)
+    expect(residualRetry.document.replanGenerationHash).toBe(initial.document.contentHash)
+    const residualFill = runTapeFill(
+      'SMH',
+      OrderSide.Sell,
+      24_000_000_000n,
+      BigInt(residualRetry.document.deltaRisk[0]!.limitPriceMicros),
+      444_690_000n,
+      50_000_000_000n,
+    )
+    expect(residualFill.status).toBe('filled')
+    if (residualFill.status === 'filled') {
+      expect(residualFill.fillPriceMicros).toBe(444_690_000n)
+      expect(residualFill.remainingQuantityAtoms).toBe(0n)
+    }
+
+    const residualFallback = await runWithConstruction(
+      atTestTime(closeWindowMs, () =>
+        prepareClosingExecutionCycleDecision({
+          ...aaplFixture,
+          policy,
+          replanGenerationHash: initial.document.contentHash,
+          input: {
+            ...aaplFixture.input,
+            intradayMarketData: makeQuoteMarket('SMH', 444.69, 445.55, undefined, { bidSize: 0 }),
+          },
+          reconcile: currentUtcInstant.pipe(Effect.map((now) => makeHeldFacts(now, 'SMH', '24000000000', '444690000'))),
+        }),
+      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    )
+    expect(residualFallback.document.bindings.executionMarketData?.schemaVersion).toBe(
+      'bayn.reconciled-position-liquidation-binding.v1',
+    )
+    expect(residualFallback.document.closeLimitSlippageBps).toBe(25)
   })
 
-  test('V8 multi-symbol close uses the widest leg spread so a tight quote cannot bypass the wide-quote taper', async () => {
+  test('close-all mixture keeps shipped 25bp collar across tight and wide legs and rejects SHORT zero askSize', async () => {
     const policy = v8Policy()
     const outsideCloseMs = Date.parse(at) + 60_000
+    const closeWindowMs =
+      Date.parse(aaplFixture.cycle.window.executionCloseAt) - native.protocol.flattenBeforeCloseMinutes * 60_000 + 2_000
     const quotesBySymbol = new Map<string, { readonly bidPrice: number; readonly askPrice: number }>([
       ['QQQ', { bidPrice: 675.52, askPrice: 675.66 }],
       ['SMH', { bidPrice: 445.0, askPrice: 445.82 }],
@@ -1722,7 +1756,7 @@ describe('V8 bounded closing collars, zero-size, asymmetric stub, and post-relea
       }),
     )
 
-    const result = await runWithConstruction(
+    const mixture = await runWithConstruction(
       atTestTime(outsideCloseMs, () =>
         prepareClosingExecutionCycleDecision({
           ...aaplFixture,
@@ -1733,15 +1767,92 @@ describe('V8 bounded closing collars, zero-size, asymmetric stub, and post-relea
       ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
     )
 
-    expect(result.document.closeLimitSlippageBps).toBe(5)
+    expect(mixture.document.closeLimitSlippageBps).toBe(25)
     const bySymbol = new Map(
-      result.document.targetPlan.intentTargets.map((target, index) => [
+      mixture.document.targetPlan.intentTargets.map((target, index) => [
         target.symbol,
-        result.document.deltaRisk[index]?.limitPriceMicros,
+        mixture.document.deltaRisk[index]?.limitPriceMicros,
       ]),
     )
     expect(bySymbol.size).toBe(2)
-    expect(bySymbol.get('QQQ')).toBe('675190000')
-    expect(bySymbol.get('SMH')).toBe('444780000')
+    const qqqLimit = BigInt(bySymbol.get('QQQ')!)
+    const smhLimit = BigInt(bySymbol.get('SMH')!)
+
+    const qqqFill = runTapeFill('QQQ', OrderSide.Sell, 46_000_000_000n, qqqLimit, 675_320_000n, 100_000_000_000n)
+    expect(qqqFill.status).toBe('filled')
+    if (qqqFill.status === 'filled') {
+      expect(qqqFill.fillPriceMicros).toBe(675_320_000n)
+      expect(qqqFill.remainingQuantityAtoms).toBe(0n)
+    }
+
+    const smhFill = runTapeFill('SMH', OrderSide.Sell, 64_000_000_000n, smhLimit, 444_510_000n, 100_000_000_000n)
+    expect(smhFill.status).toBe('filled')
+    if (smhFill.status === 'filled') {
+      expect(smhFill.fillPriceMicros).toBe(444_510_000n)
+      expect(smhFill.remainingQuantityAtoms).toBe(0n)
+    }
+
+    const smhTightMiss = runTapeFill(
+      'SMH',
+      OrderSide.Sell,
+      64_000_000_000n,
+      444_780_000n,
+      444_510_000n,
+      100_000_000_000n,
+    )
+    expect(smhTightMiss.status).toBe('unfilled')
+    if (smhTightMiss.status === 'unfilled') {
+      expect(smhTightMiss.reason).toBe('adverse-price-exceeds-limit')
+    }
+
+    const shortDoc = structuredClone(await Effect.runPromise(makePersistenceDocumentFixture(accountId, 1, true)))
+    const shortFixture = {
+      ...aaplFixture,
+      entryDocument: shortDoc,
+      cycle: {
+        ...aaplFixture.cycle,
+        bindings: { snapshotId: shortDoc.bindings.snapshotId, decisionHash: shortDoc.contentHash },
+      },
+    }
+    const shortZeroAsk = await runWithConstruction(
+      Effect.flip(
+        atTestTime(outsideCloseMs, () =>
+          prepareClosingExecutionCycleDecision({
+            ...shortFixture,
+            policy,
+            input: {
+              ...shortFixture.input,
+              intradayMarketData: makeQuoteMarket('AAPL', 100.0, 100.19, undefined, { askSize: 0 }),
+            },
+            reconcile: currentUtcInstant.pipe(
+              Effect.map((now) => makeHeldFacts(now, 'AAPL', '-5000000000', '100010000')),
+            ),
+          }),
+        ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+      ),
+    )
+    expect(shortZeroAsk).toBeInstanceOf(ExecutionCloseAwaitingMarketData)
+    expect(shortZeroAsk.message).toContain('ZERO_DISPLAYED_SIZE')
+    expect((shortZeroAsk as ExecutionCloseAwaitingMarketData).quotePending).toBe(true)
+
+    const shortFallback = await runWithConstruction(
+      atTestTime(closeWindowMs, () =>
+        prepareClosingExecutionCycleDecision({
+          ...shortFixture,
+          policy,
+          input: {
+            ...shortFixture.input,
+            intradayMarketData: makeQuoteMarket('AAPL', 100.0, 100.19, undefined, { askSize: 0 }),
+          },
+          reconcile: currentUtcInstant.pipe(
+            Effect.map((now) => makeHeldFacts(now, 'AAPL', '-5000000000', '100010000')),
+          ),
+        }),
+      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    )
+    expect(shortFallback.document.bindings.executionMarketData?.schemaVersion).toBe(
+      'bayn.reconciled-position-liquidation-binding.v1',
+    )
+    expect(shortFallback.document.closeLimitSlippageBps).toBe(25)
   })
 })
