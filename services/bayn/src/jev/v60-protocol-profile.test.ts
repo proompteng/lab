@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
+import { fixedCapitalPricing } from '../testing/execution-capital.test-support'
 import { BAYN_XENON_OBSERVED_RANKING_FLAG_KEY } from '../feature-flags/catalog'
 import { OBSERVED_P2_RANKING_CONFIG } from '../strategy/xenon-intraday-core/observed-ranking'
 import { defaultSessionReentryPolicy } from './session-reentry-policy'
@@ -674,12 +675,14 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
           positions: held.positions,
           openOrders: held.openOrders,
         },
-        100_000_000n,
-        100_000_000n,
-        new Map([
-          ['stop-1', -BigInt(stopLimitMicros)],
-          ['tp-1', -150_000_000n],
-        ]),
+        fixedCapitalPricing(
+          100_000_000n,
+          100_000_000n,
+          new Map([
+            ['stop-1', -BigInt(stopLimitMicros)],
+            ['tp-1', -150_000_000n],
+          ]),
+        ),
         {
           closeOnly: false,
           maxBrokerStateAgeMs: 300_000,

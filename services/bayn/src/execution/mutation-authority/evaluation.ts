@@ -68,20 +68,70 @@ const existingOpeningOrderFundingMicros = (
   return funding
 }
 
-export const validateExecutionCapitalLimits = (
+export interface ExecutionCapitalPricing {
+  readonly proposedExposureNotional: bigint
+  readonly proposedOrderNotional: bigint
+  readonly openOrderNotionals: ReadonlyMap<string, bigint>
+  readonly buyingPowerMicros: string
+}
+
+export const validateExecutionCapitalLimits = <E>(
   authority: MutationExecutionAuthority,
   limits: ExecutionCapitalLimits,
   intent: Intent,
   snapshot: ExecutionCapitalSnapshot,
-  proposedExposureNotional: bigint,
-  proposedOrderNotional: bigint,
-  openOrderNotionals: ReadonlyMap<string, bigint>,
+  price: (snapshot: ExecutionCapitalSnapshot) => Result.Result<ExecutionCapitalPricing, E>,
   context: ExecutionCapitalLimitContext,
-): Result.Result<void, ExecutionCapitalLimitFailure> => {
+): Result.Result<void, ExecutionCapitalLimitFailure | E> => {
   const binding = validateIntentAuthorityBinding(authority, intent)
   if (Result.isFailure(binding)) return Result.fail(binding.failure)
   const snapshotBinding = validateSnapshotBindings(authority, snapshot)
   if (Result.isFailure(snapshotBinding)) return Result.fail(snapshotBinding.failure)
+
+  const protocol = { schemaVersion: authority.strategy.parameterSchemaVersion }
+  const isJevV60 = authority.strategy.name === 'jev' && isJevProtocolV60(protocol)
+  const isV8RiskPolicy = context.riskPolicySchemaVersion === 'bayn.execution-risk-policy.v8'
+  const v60PaperEntry =
+    !context.closeOnly &&
+    isJevV60 &&
+    isV8RiskPolicy &&
+    authority.brokerIdentity.environment === BrokerEnvironment.Sandbox
+  const tripleRiskActive = v60PaperEntry && context.committedXenonTripleRisk === true
+  // A verified entry balance can recover before the next valuation. Record
+  // a halt before pricing or any other order check can mask the breach.
+  if (v60PaperEntry) {
+    const recorded = context.sessionDrawdown
+    if (recorded === undefined) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
+    const policy = portfolioRiskPolicyForProtocol(protocol, tripleRiskActive)
+    const limitBps = policy.hardHaltDrawdownBps
+    if (recorded.priorDenial) return Result.fail({ _tag: 'SessionDrawdownHalted', limitBps, observedBpsFloor: null })
+    // The allocator requires positive equity. Mirror the valuation query's
+    // 100% cap so a transient nonpositive broker balance also latches the halt.
+    const equityMicros = snapshot.account.equityMicros
+    if (
+      !Schema.is(SignedMicrosSchema)(equityMicros) ||
+      !Schema.is(PositiveMicrosSchema)(recorded.highWaterEquityMicros)
+    )
+      return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
+    if (BigInt(equityMicros) <= 0n)
+      return Result.fail({ _tag: 'SessionDrawdownHalted', limitBps, observedBpsFloor: 10_000 })
+    const throttle = evaluateIntradayDrawdownThrottle(
+      { highWaterEquityMicros: recorded.highWaterEquityMicros, halted: recorded.maxDrawdownBpsFloor >= limitBps },
+      equityMicros,
+      policy,
+    )
+    if (Result.isFailure(throttle)) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
+    if (throttle.success.state.halted)
+      return Result.fail({
+        _tag: 'SessionDrawdownHalted',
+        limitBps,
+        observedBpsFloor: Math.max(recorded.maxDrawdownBpsFloor, Number(throttle.success.drawdownBpsFloor)),
+      })
+  }
+
+  const pricing = price(snapshot)
+  if (Result.isFailure(pricing)) return Result.fail(pricing.failure)
+  const { proposedExposureNotional, proposedOrderNotional, openOrderNotionals, buyingPowerMicros } = pricing.success
   if (!context.closeOnly) {
     const pendingSellCoverage = validatePendingSellCoverage(snapshot)
     if (Result.isFailure(pendingSellCoverage)) return Result.fail(pendingSellCoverage.failure)
@@ -196,46 +246,6 @@ export const validateExecutionCapitalLimits = (
     })
   }
 
-  const protocol = { schemaVersion: authority.strategy.parameterSchemaVersion }
-  const isJevV60 = authority.strategy.name === 'jev' && isJevProtocolV60(protocol)
-  const isV8RiskPolicy = context.riskPolicySchemaVersion === 'bayn.execution-risk-policy.v8'
-  const v60PaperEntry =
-    !context.closeOnly &&
-    isJevV60 &&
-    isV8RiskPolicy &&
-    authority.brokerIdentity.environment === BrokerEnvironment.Sandbox
-  const tripleRiskActive = v60PaperEntry && context.committedXenonTripleRisk === true
-  // Check the session first so a simultaneous dollar-limit failure cannot
-  // hide a breach from subsequent authorizations. Leave all exits available.
-  if (v60PaperEntry) {
-    const recorded = context.sessionDrawdown
-    if (recorded === undefined) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
-    const policy = portfolioRiskPolicyForProtocol(protocol, tripleRiskActive)
-    const limitBps = policy.hardHaltDrawdownBps
-    if (recorded.priorDenial) return Result.fail({ _tag: 'SessionDrawdownHalted', limitBps, observedBpsFloor: null })
-    // The allocator requires positive equity. Mirror the valuation query's
-    // 100% cap so a transient nonpositive broker balance also latches the halt.
-    const equityMicros = snapshot.account.equityMicros
-    if (
-      !Schema.is(SignedMicrosSchema)(equityMicros) ||
-      !Schema.is(PositiveMicrosSchema)(recorded.highWaterEquityMicros)
-    )
-      return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
-    if (BigInt(equityMicros) <= 0n)
-      return Result.fail({ _tag: 'SessionDrawdownHalted', limitBps, observedBpsFloor: 10_000 })
-    const throttle = evaluateIntradayDrawdownThrottle(
-      { highWaterEquityMicros: recorded.highWaterEquityMicros, halted: recorded.maxDrawdownBpsFloor >= limitBps },
-      equityMicros,
-      policy,
-    )
-    if (Result.isFailure(throttle)) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
-    if (throttle.success.state.halted)
-      return Result.fail({
-        _tag: 'SessionDrawdownHalted',
-        limitBps,
-        observedBpsFloor: Math.max(recorded.maxDrawdownBpsFloor, Number(throttle.success.drawdownBpsFloor)),
-      })
-  }
   const enforceV60Fence = !context.closeOnly && !exposureReducingClose && (isJevV60 || isV8RiskPolicy)
   const paperLimits = enforceV60Fence
     ? xenonPaperEntryLimits(BigInt(snapshot.account.equityMicros), tripleRiskActive)
@@ -266,14 +276,10 @@ export const validateExecutionCapitalLimits = (
     ? existingOpeningOrderFundingMicros(snapshot.positions, pendingOrders)
     : 0n
   const requiredBuyFunding = existingOpeningFunding + proposedOrderNotional
-  if (
-    !exposureReducingClose &&
-    intent.side === IntentOrderSide.Buy &&
-    requiredBuyFunding > BigInt(snapshot.account.buyingPowerMicros)
-  ) {
+  if (!exposureReducingClose && intent.side === IntentOrderSide.Buy && requiredBuyFunding > BigInt(buyingPowerMicros)) {
     return Result.fail({
       _tag: 'BuyingPowerExceeded',
-      availableMicros: snapshot.account.buyingPowerMicros,
+      availableMicros: buyingPowerMicros,
       proposedMicros: requiredBuyFunding.toString(),
     })
   }
@@ -286,10 +292,10 @@ export const validateExecutionCapitalLimits = (
     instrumentMarket(intent.symbol) === MarketKind.Equity
   const collateral = (proposedOrderNotional * 3n + 1n) / 2n
   const requiredShortFunding = existingOpeningFunding + collateral
-  if (openingShort && requiredShortFunding > BigInt(snapshot.account.buyingPowerMicros))
+  if (openingShort && requiredShortFunding > BigInt(buyingPowerMicros))
     return Result.fail({
       _tag: 'BuyingPowerExceeded',
-      availableMicros: snapshot.account.buyingPowerMicros,
+      availableMicros: buyingPowerMicros,
       proposedMicros: requiredShortFunding.toString(),
     })
   if (intent.side === IntentOrderSide.Sell && envelope.afterIntentMinimumAtoms < 0n && !openingShort) {

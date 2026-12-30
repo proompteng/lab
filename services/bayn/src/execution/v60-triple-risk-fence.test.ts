@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { Cause, Effect, Exit, Option, Result } from 'effect'
+import { fixedCapitalPricing } from '../testing/execution-capital.test-support'
 
 import {
   AccountStatus,
@@ -388,9 +389,11 @@ const checkCapitalLimits = (input: CapitalCheckInput) => {
       positions: [...held.map((h) => h.position), ...(input.positions ?? [])],
       openOrders: [...held.flatMap((h) => h.openOrders), ...(input.openOrders ?? [])],
     },
-    notional,
-    notional,
-    new Map([...held.flatMap((h) => h.notionals), ...(input.openNotionals ?? [])]),
+    fixedCapitalPricing(
+      notional,
+      notional,
+      new Map([...held.flatMap((h) => h.notionals), ...(input.openNotionals ?? [])]),
+    ),
     input.ctx ?? baseContext(),
   )
 }
@@ -1259,6 +1262,49 @@ describe('v60 triple-risk final broker submit fence', () => {
           ctx: baseContext({ sessionDrawdown: { highWaterEquityMicros, priorDenial: false, maxDrawdownBpsFloor: 0 } }),
         })
         expect(result).toMatchObject({ _tag: 'Failure', failure: { _tag: 'EntryProtectionUnverified' } })
+      }
+    })
+
+    const { limitPriceMicros: _limitPrice, ...marketBuy } = makeOrder({ orderType: BrokerOrderType.Market })
+    test.each([
+      {
+        otherFailure: 'OpenOrderLimitExceeded',
+        openOrders: Array.from({ length: v8Policy.maxOpenOrders }, (_, i) =>
+          makeOrder({ brokerOrderId: `pending-${i}`, clientOrderId: `request-${i}` }),
+        ),
+      },
+      { otherFailure: 'PendingSellUncovered', openOrders: [makeOrder({ side: BrokerOrderSide.Sell })] },
+      { otherFailure: 'OpenOrderMarketPriceUnbounded', openOrders: [marketBuy] },
+    ])('latches a verified session breach before $otherFailure', async ({ openOrders, otherFailure }) => {
+      const intent = makeBracketIntent()
+      for (const committedXenonTripleRisk of [false, true]) {
+        for (const [equityMicros, expected] of [
+          ['96000000001', otherFailure],
+          ['96000000000', 'SessionDrawdownHalted'],
+        ] as const) {
+          const setup = makeEntryRuntimeSetup({
+            intent,
+            openOrders,
+            account: makeAccount({ equityMicros }),
+            committedXenonTripleRisk,
+          })
+          const result = await runFinalSubmit(defaultSandboxAuth, intent, setup.deps)
+          expect(result.posts).toBe(0)
+          expect(failureTag(result.exit)).toBe(expected)
+        }
+      }
+    })
+
+    test('does not latch a session denial from a stale or unrelated account', async () => {
+      const intent = makeBracketIntent()
+      for (const [account, expected] of [
+        [makeAccount({ equityMicros: '0', id: 'unrelated-account' }), 'BrokerAccountMismatch'],
+        [makeAccount({ equityMicros: '0', observedAt: '2026-12-29T10:00:00.000Z' }), 'BrokerStateStale'],
+      ] as const) {
+        const setup = makeEntryRuntimeSetup({ intent, account, committedXenonTripleRisk: true })
+        const result = await runFinalSubmit(defaultSandboxAuth, intent, setup.deps)
+        expect(result.posts).toBe(0)
+        expect(failureTag(result.exit)).toBe(expected)
       }
     })
 

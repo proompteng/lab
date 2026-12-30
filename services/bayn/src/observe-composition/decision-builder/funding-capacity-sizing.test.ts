@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { Effect, Result } from 'effect'
+import { fixedCapitalPricing } from '../../testing/execution-capital.test-support'
 import { TestClock } from 'effect/testing'
 import fc from 'fast-check'
 
@@ -322,9 +323,7 @@ describe('constrainAllocationCapitalByBuyingPower', () => {
         positions: [],
         openOrders: [],
       },
-      notional,
-      notional,
-      new Map(),
+      fixedCapitalPricing(notional, notional, new Map()),
       {
         closeOnly: false,
         maxBrokerStateAgeMs: 300_000,
@@ -874,9 +873,7 @@ describe('buildMutationShadowCycleDecision end-to-end buying-power alignment', (
           positions: [heldNvda],
           openOrders,
         },
-        pricing.notionalLimitMicros,
-        pricing.notionalLimitMicros,
-        openNotionals,
+        fixedCapitalPricing(pricing.notionalLimitMicros, pricing.notionalLimitMicros, openNotionals),
         {
           closeOnly: false,
           maxBrokerStateAgeMs: 300_000,
