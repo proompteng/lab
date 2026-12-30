@@ -6,13 +6,21 @@ import { operationalRegistrationFixture } from './operational-period.test-suppor
 import { validateOperationalRegistration, verifyStoredOperationalRegistration } from './operational-period'
 import { registrationFixture, testHash } from './fixtures.test-support'
 import { JevAcceptanceVersion } from '../jev/acceptance'
-import { candidateJevProtocolV60Document, candidateJevProtocolV60OrderFlowDocument, jevDocumentsByVersion } from '../jev/protocol'
+import {
+  candidateJevProtocolV60Document,
+  candidateJevProtocolV60OrderFlowDocument,
+  jevDocumentsByVersion,
+} from '../jev/protocol'
 import { registeredSchedule } from './schedule'
 import { ObligationClass } from './reliability'
 import { sha256 } from '../hash'
 import { currentEntryMarkets } from '../execution/trading-scope'
 import { makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
-import { makeResearchCapitalActivationRequest, makeResearchCapitalPlanHash, researchCapitalGrantProof } from '../execution/configuration'
+import {
+  makeResearchCapitalActivationRequest,
+  makeResearchCapitalPlanHash,
+  researchCapitalGrantProof,
+} from '../execution/configuration'
 import { Authority, makeResearchCapitalGrantGenerationResult } from '../execution/contracts'
 
 test('Jev 1.16 records a new operational identity without rebranding v49 decisions', () => {

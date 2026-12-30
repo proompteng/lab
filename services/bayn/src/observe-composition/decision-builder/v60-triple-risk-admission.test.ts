@@ -1079,7 +1079,9 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
       ),
     ).toBe(true)
     expect(
-      Result.isFailure(strategyExecutionRiskPolicy(flowFixture.accountId, flowFixture.strategy, BrokerEnvironment.Live)),
+      Result.isFailure(
+        strategyExecutionRiskPolicy(flowFixture.accountId, flowFixture.strategy, BrokerEnvironment.Live),
+      ),
     ).toBe(true)
 
     const offRun = Result.getOrThrow(
@@ -1104,7 +1106,7 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
       xenonObservedRanking: true,
     })
     expect(plannedShares(onRun.document)).toBeGreaterThan(baselineShares)
-    expect(onRun.document.riskPolicy.schemaVersion).toBe('bayn.execution-risk-policy.v8')
+    expect(onRun.document.riskPolicy?.schemaVersion).toBe('bayn.execution-risk-policy.v8')
     if (onRun.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
       expect(onRun.document.strategyDecision.featureFlags).toEqual({
         schemaVersion: entryFeatureFlagsVersion,
