@@ -28,6 +28,7 @@ const rowSchema = Schema.Struct({
   close: PositiveFiniteSchema,
   range_bps: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
   volume: PositiveFiniteSchema,
+  first_open: Schema.NullOr(PositiveFiniteSchema),
   first_bar_ts: Schema.Int.check(Schema.isGreaterThan(0)),
   last_bar_ts: Schema.Int.check(Schema.isGreaterThan(0)),
   bar_count: Schema.Int.check(Schema.isGreaterThan(0)),
@@ -147,12 +148,15 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
                   AND source_topic = ${sql.param('String', market.sourceTopics.bars)}
                   AND universe_id = ${sql.param('String', market.universeId)} AND is_final = 1
                   AND has(${sql.param('Array(String)', [...market.candidateSymbols])}, symbol)
+                  AND coalesce(ingest_ts_exact, ingest_ts) <= fromUnixTimestamp64Milli(${sql.param('Int64', startedAt)})
                   AND event_ts >= toDateTime(${sql.param('UInt32', Math.min(...opens))})
                   AND event_ts < toDateTime(${sql.param('UInt32', Math.max(...closes))})
                   AND arrayExists(w -> toUnixTimestamp(ts) >= w.1 AND toUnixTimestamp(ts) < w.2, ${windows})
                 GROUP BY symbol, ts
               )
               SELECT symbol, toString(toDate(ts, 'America/New_York')) AS session_date,
+                if(min(ts) = toStartOfMinute(min(ts)) AND argMin(bar.5, ts) > 0,
+                  toFloat64(argMin(bar.1, ts)), NULL) AS first_open,
                 toFloat64(argMax(bar.4, ts)) AS close,
                 10000 * (toFloat64(max(bar.2)) - toFloat64(min(bar.3))) / toFloat64(argMin(bar.1, ts)) AS range_bps,
                 toFloat64(sum(bar.5)) AS volume,
@@ -201,6 +205,9 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
                 }
                 if (row.first_bar_ts === openSec) openBoundaryHits += 1
                 symbols[symbol] = {
+                  ...(isLatestSession && row.first_bar_ts === openSec && row.first_open !== null
+                    ? { open: row.first_open }
+                    : {}),
                   close: row.close,
                   rangeBps: row.range_bps,
                   volume: row.volume,

@@ -23,9 +23,18 @@ import { jevSignalWindowEndMs } from './observation-query'
 import { signalIndicatorName, signalPriceMicros, signalWindowStatistics } from './signal-window'
 import { MacroContextSchema } from './v47-equity-policy'
 import type { XenonV59CandidateNumericalContext } from './v59-xenon-candidate-request'
-import { isObservedWebullContext, marketContextForCandidate } from './xenon-market-context'
+import {
+  isObservedWebullContext,
+  marketContextForCandidate,
+  marketContextWithBenchmarkTechnicalForCandidate,
+  sessionMarketContext,
+  verifyBenchmarkTechnicalEvidence,
+} from './xenon-market-context'
 import { computeObservedMarketBarContext, matchesObservedMarket, parseUtcNanos } from './xenon-observed-market'
-import { tapeContextForCandidate } from './xenon-tape-context'
+import { usesXenonCompletedOrderFlow } from './protocol-schema'
+import { verifyCompleted5sOrderFlowEvidence } from './xenon-order-flow'
+import { classifyTaSignalsContext, verifyObservedTaSignalEvidence } from './xenon-ta-signals'
+import { tapeContextForCandidate, tapeContextWithOrderFlowFromEvidence } from './xenon-tape-context'
 
 const positive = Schema.Finite.check(Schema.isGreaterThan(0))
 const age = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))
@@ -69,8 +78,11 @@ const observedState = Schema.Struct({
     recent15mVolumeToPrior15m: Schema.NullOr(Schema.Finite),
     quote: Schema.Struct({ bid: positive, ask: positive, bidSize: positive, askSize: positive, ageMs: age }),
     latestTrade: Schema.NullOr(Schema.Struct({ price: positive, size: positive, ageMs: age })),
+    completedOrderFlow: Schema.optionalKey(Schema.Unknown),
+    taSignalEvidence: Schema.optionalKey(Schema.Unknown),
   }),
   macro: MacroContextSchema,
+  benchmarkTechnical: Schema.optionalKey(Schema.Unknown),
   webullContext: Schema.Unknown,
   task: Schema.Struct({
     horizonMinutes: positive,
@@ -284,6 +296,84 @@ export const matchesObservedXenonEvidence = (
       technical,
       signalMinute < 120,
     )
+  )
+    return false
+  if (usesXenonCompletedOrderFlow(input.protocol)) {
+    const totalSessionMinutes = Math.round(session.minutesSinceOpen + session.minutesUntilClose)
+    if (!Number.isInteger(totalSessionMinutes) || totalSessionMinutes <= 0 || totalSessionMinutes > 390) return false
+    const sessionCloseMs = sessionStartMs + totalSessionMinutes * 60_000
+    const sessionOpenAt = new Date(sessionStartMs).toISOString()
+    const sessionCloseAt = new Date(sessionCloseMs).toISOString()
+    const benchmarkTechnical = verifyBenchmarkTechnicalEvidence(state.benchmarkTechnical, {
+      windowStartAt: sessionOpenAt,
+      windowEndAt,
+    })
+    if (benchmarkTechnical === undefined) return false
+    const marketWithBenchmark = marketContextWithBenchmarkTechnicalForCandidate({
+      side,
+      symbol,
+      windowEndAt,
+      observedAt,
+      iexLastBarAtMs,
+      iexLastOpenMicros: open.success,
+      iexLastCloseMicros: close.success,
+      iexLastVolume: last.volume,
+      webullContext,
+      macro,
+      candidateCloseVsSessionVwap: featureInputs.observedMarket.closeVsSessionVwap,
+      benchmarkTechnical,
+    })
+    const completedOrderFlow = verifyCompleted5sOrderFlowEvidence(candidate.completedOrderFlow, {
+      symbol,
+      feed: session.feed,
+      observedAt,
+      sessionOpenAt,
+      sessionCloseAt,
+    })
+    if (completedOrderFlow === undefined) return false
+    const taSignalEvidence = verifyObservedTaSignalEvidence(candidate.taSignalEvidence, {
+      feed: session.feed,
+      symbol,
+      sessionOpenAt,
+      sessionCloseAt,
+      windowEndAt,
+      observedAt,
+    })
+    if (taSignalEvidence === undefined) return false
+    const expectedTaSignals = classifyTaSignalsContext({
+      evidence: taSignalEvidence,
+      side,
+      referencePrice: quote.bid > 0 && quote.ask >= quote.bid ? 0.5 * (quote.bid + quote.ask) : last.close,
+    })
+    const tape = tapeContextWithOrderFlowFromEvidence({
+      side,
+      observedAt,
+      sessionStartMs,
+      windowEndMs: endMs,
+      maximumQuoteAgeMs: input.protocol.maximumQuoteAgeMs,
+      bars,
+      quote,
+      latestTrade: candidate.latestTrade,
+      completedOrderFlow,
+    })
+    const sessionMarket = sessionMarketContext(
+      marketWithBenchmark,
+      context.priorSessionPrices,
+      bars[0],
+      signalMinute,
+      windowEndAt.slice(0, 10),
+    )
+    return (
+      isDeepStrictEqual(featureInputs.marketContext, sessionMarket) &&
+      isDeepStrictEqual(featureInputs.tapeContext, tape) &&
+      isDeepStrictEqual(featureInputs.taSignals, expectedTaSignals)
+    )
+  }
+  if (
+    candidate.completedOrderFlow !== undefined ||
+    state.benchmarkTechnical !== undefined ||
+    candidate.taSignalEvidence !== undefined ||
+    featureInputs.taSignals !== undefined
   )
     return false
   const market = marketContextForCandidate({
