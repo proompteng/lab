@@ -281,6 +281,7 @@ const baseContext = (overrides: ContextOverrides = {}): ExecutionCapitalLimitCon
     maxDailyTradedNotionalMicros: null,
     dayStartEquityMicros: '100000000000',
     peakEquityMicros: '100000000000',
+    sessionDrawdown: { highWaterEquityMicros: '100000000000', priorDenial: false, maxDrawdownBpsFloor: 0 },
     maxDrawdownMicros: v8Policy.maxDrawdownMicros,
     ...rest,
   }
@@ -407,6 +408,7 @@ const makeRuntimeSetup = (input: {
   readonly account: Account
   readonly positions?: readonly Position[]
   readonly openOrders?: readonly Order[]
+  readonly sessionDrawdown?: ExecutionCapitalLimitContext['sessionDrawdown'] | null
   readonly peakEquityMicros?: string
   readonly committedXenonTripleRisk?: boolean
   readonly allowShortBrokerReads?: boolean
@@ -524,6 +526,15 @@ const makeRuntimeSetup = (input: {
         dailyTradedNotionalMicros: '0',
         dayStartEquityMicros: input.account.lastEquityMicros,
         peakEquityMicros: input.peakEquityMicros ?? input.account.lastEquityMicros,
+        ...(input.sessionDrawdown === null
+          ? {}
+          : {
+              sessionDrawdown: input.sessionDrawdown ?? {
+                highWaterEquityMicros: input.account.lastEquityMicros,
+                priorDenial: false,
+                maxDrawdownBpsFloor: 0,
+              },
+            }),
         ...(input.committedXenonTripleRisk === undefined
           ? {}
           : { committedXenonTripleRisk: input.committedXenonTripleRisk }),
@@ -628,16 +639,17 @@ describe('v60 triple-risk final broker submit fence', () => {
         },
       },
       {
+        // Isolate the prior close cash loss from the New York session drawdown.
         label: 'daily loss $12,000',
         okInput: {
           intent: unitUnprotectedIntent,
           account: makeAccount({ lastEquityMicros: '112000000000' }),
-          ctx: baseContext({ dayStartEquityMicros: '112000000000', peakEquityMicros: '112000000000' }),
+          ctx: baseContext({ peakEquityMicros: '112000000000' }),
         },
         overInput: {
           intent: unitUnprotectedIntent,
           account: makeAccount({ lastEquityMicros: '112000000001' }),
-          ctx: baseContext({ dayStartEquityMicros: '112000000001', peakEquityMicros: '112000000001' }),
+          ctx: baseContext({ peakEquityMicros: '112000000001' }),
         },
         expectedFailure: {
           _tag: 'DailyLossLimitExceeded',
@@ -863,12 +875,12 @@ describe('v60 triple-risk final broker submit fence', () => {
       lastEquityMicros: '80000000000',
       buyingPowerMicros: '400000000000',
     })
-    const ctx80kOn = baseContext({ dayStartEquityMicros: '80000000000', peakEquityMicros: '80000000000' })
-    const ctx80kOff = baseContext({
+    const ctx80kOn = baseContext({
       dayStartEquityMicros: '80000000000',
       peakEquityMicros: '80000000000',
-      committedXenonTripleRisk: false,
+      sessionDrawdown: { highWaterEquityMicros: '80000000000', priorDenial: false, maxDrawdownBpsFloor: 0 },
     })
+    const ctx80kOff = { ...ctx80kOn, committedXenonTripleRisk: false }
 
     // ON @ $80k equity: 150% symbol = $120,000 (< V8 $139,358).
     const symIntent = (micros: string) => makeSingleShareBracket(micros, '130000000000', '119500000000', '119400000000')
@@ -1191,6 +1203,70 @@ describe('v60 triple-risk final broker submit fence', () => {
       }
     })
 
+    test('checks the fresh PAPER account against the recorded session high at the exact 400bp boundary', async () => {
+      const intent = makeBracketIntent({
+        quantityAtoms: '1000000000',
+        limitPriceMicros: '100000000',
+        notionalLimitMicros: '100000000',
+      })
+      for (const committedXenonTripleRisk of [true, false]) {
+        for (const [equityMicros, allowed] of [
+          ['96000000001', true],
+          ['96000000000', false],
+          ['95999999999', false],
+        ] as const) {
+          const setup = makeEntryRuntimeSetup({
+            intent,
+            account: makeAccount({ equityMicros, lastEquityMicros: '99000000000' }),
+            peakEquityMicros: '104000000000',
+            sessionDrawdown: { highWaterEquityMicros: '100000000000', priorDenial: false, maxDrawdownBpsFloor: 399 },
+            committedXenonTripleRisk,
+          })
+          const result = await runFinalSubmit(defaultSandboxAuth, intent, setup.deps)
+          expect(result.posts).toBe(allowed ? 1 : 0)
+          expect(failureTag(result.exit)).toBe(allowed ? undefined : 'SessionDrawdownHalted')
+        }
+      }
+    })
+
+    test('prioritizes the session denial even when a 3x entry would also exceed the daily dollar limit', async () => {
+      const intent = makeBracketIntent()
+      const setup = makeEntryRuntimeSetup({
+        intent,
+        account: makeAccount({ equityMicros: '87000000000' }),
+        committedXenonTripleRisk: true,
+      })
+      const result = await runFinalSubmit(defaultSandboxAuth, intent, setup.deps)
+      expect(result.posts).toBe(0)
+      expect(failureTag(result.exit)).toBe('SessionDrawdownHalted')
+    })
+
+    test('requires verified session marks on V8 entry even when the broker account has recovered', async () => {
+      const intent = makeBracketIntent({
+        quantityAtoms: '1000000000',
+        limitPriceMicros: '100000000',
+        notionalLimitMicros: '100000000',
+      })
+      for (const [sessionDrawdown, expected] of [
+        [null, 'EntryProtectionUnverified'],
+        [{ highWaterEquityMicros: '0', priorDenial: false, maxDrawdownBpsFloor: 0 }, 'EntryProtectionUnverified'],
+        [
+          { highWaterEquityMicros: '100000000000', priorDenial: false, maxDrawdownBpsFloor: 400 },
+          'SessionDrawdownHalted',
+        ],
+      ] as const) {
+        const setup = makeEntryRuntimeSetup({
+          intent,
+          account: makeAccount(),
+          committedXenonTripleRisk: true,
+          sessionDrawdown,
+        })
+        const result = await runFinalSubmit(defaultSandboxAuth, intent, setup.deps)
+        expect(result.posts).toBe(0)
+        expect(failureTag(result.exit)).toBe(expected)
+      }
+    })
+
     test('skips DB committed triple-risk lookup on closeOnly and non-v60 V7 submits', async () => {
       const closeIntent = makeBracketIntent({
         symbol: 'NVDA',
@@ -1202,6 +1278,7 @@ describe('v60 triple-risk final broker submit fence', () => {
       })
       const closeSetup = makeEntryRuntimeSetup({
         intent: closeIntent,
+        sessionDrawdown: { highWaterEquityMicros: '115000000000', priorDenial: false, maxDrawdownBpsFloor: 1500 },
         account: makeAccount({ lastEquityMicros: '115000000000', buyingPowerMicros: '0' }),
         positions: [makePosition()],
         committedXenonTripleRisk: false,

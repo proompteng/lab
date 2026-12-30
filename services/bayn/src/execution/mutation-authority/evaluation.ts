@@ -4,6 +4,7 @@ import { alpacaOrderSideToContract } from '../../broker/alpaca/wire-adapters'
 import type { Position } from '../../broker/alpaca/model'
 import { BrokerEnvironment } from '../../broker/identity'
 import { MarketKind, instrumentMarket } from '../../instruments'
+import { evaluateIntradayDrawdownThrottle } from '../../jev/portfolio-risk-allocator'
 import { isJevProtocolV52OrNewer, isJevProtocolV60 } from '../../jev/protocol-features'
 import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
 import { cappedMicros, xenonPaperEntryLimits } from '../../jev/xenon-capital'
@@ -191,12 +192,33 @@ export const validateExecutionCapitalLimits = (
   const protocol = { schemaVersion: authority.strategy.parameterSchemaVersion }
   const isJevV60 = authority.strategy.name === 'jev' && isJevProtocolV60(protocol)
   const isV8RiskPolicy = context.riskPolicySchemaVersion === 'bayn.execution-risk-policy.v8'
-  const tripleRiskActive =
+  const v60PaperEntry =
     !context.closeOnly &&
-    authority.brokerIdentity.environment === BrokerEnvironment.Sandbox &&
     isJevV60 &&
     isV8RiskPolicy &&
-    context.committedXenonTripleRisk === true
+    authority.brokerIdentity.environment === BrokerEnvironment.Sandbox
+  const tripleRiskActive = v60PaperEntry && context.committedXenonTripleRisk === true
+  // Check the session first so a simultaneous dollar-limit failure cannot
+  // hide a breach from subsequent authorizations. Leave all exits available.
+  if (v60PaperEntry) {
+    const recorded = context.sessionDrawdown
+    if (recorded === undefined) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
+    const policy = portfolioRiskPolicyForProtocol(protocol, tripleRiskActive)
+    const limitBps = policy.hardHaltDrawdownBps
+    if (recorded.priorDenial) return Result.fail({ _tag: 'SessionDrawdownHalted', limitBps, observedBpsFloor: null })
+    const throttle = evaluateIntradayDrawdownThrottle(
+      { highWaterEquityMicros: recorded.highWaterEquityMicros, halted: recorded.maxDrawdownBpsFloor >= limitBps },
+      snapshot.account.equityMicros,
+      policy,
+    )
+    if (Result.isFailure(throttle)) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
+    if (throttle.success.state.halted)
+      return Result.fail({
+        _tag: 'SessionDrawdownHalted',
+        limitBps,
+        observedBpsFloor: Math.max(recorded.maxDrawdownBpsFloor, Number(throttle.success.drawdownBpsFloor)),
+      })
+  }
   const enforceV60Fence = !context.closeOnly && !exposureReducingClose && (isJevV60 || isV8RiskPolicy)
   const paperLimits = enforceV60Fence
     ? xenonPaperEntryLimits(BigInt(snapshot.account.equityMicros), tripleRiskActive)

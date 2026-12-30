@@ -34,6 +34,10 @@ describe('durable submission denial reasons', () => {
   test.each([
     [{ _tag: 'ExpiredRiskDecision', expiresAt: startedAt }, SubmissionDenialReason.ExpiredRiskDecision],
     [{ _tag: 'ExecutionWindowExpired' }, SubmissionDenialReason.ExecutionWindowExpired],
+    [
+      { _tag: 'SessionDrawdownHalted', limitBps: 400, observedBpsFloor: 410 },
+      SubmissionDenialReason.SessionDrawdownHalted,
+    ],
     [{ _tag: 'BrokerStateStale' }, SubmissionDenialReason.BrokerStateStale],
     [
       { _tag: 'ProjectedEntryRiskExceeded', budget: 'open', remainingMicros: '1', projectedMicros: '2' },

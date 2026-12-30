@@ -39,7 +39,12 @@ import {
   jsonbTimestamptz,
   jsonbValue,
 } from '../jsonb-paths'
-import { firstSessionEquityQuery, peakEquityQuery, type ReplayOpeningEquity } from '../risk-valuation-query'
+import {
+  firstSessionEquityQuery,
+  peakEquityQuery,
+  sessionDrawdownQuery,
+  type ReplayOpeningEquity,
+} from '../risk-valuation-query'
 import {
   fromDecision,
   runStore,
@@ -53,6 +58,13 @@ const FinalExecutionRiskContextRow = Schema.Tuple([
     daily_traded_notional_micros: UnsignedMicrosSchema,
     day_start_equity_micros: Schema.NullOr(SignedMicrosSchema),
     peak_equity_micros: Schema.NullOr(SignedMicrosSchema),
+    prior_session_halt: Schema.Boolean,
+    session_drawdown: Schema.NullOr(
+      Schema.Struct({
+        highWaterEquityMicros: SignedMicrosSchema,
+        maxDrawdownBpsFloor: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 10_000 })),
+      }),
+    ),
     committed_xenon_triple_risk: Schema.Boolean,
   }),
 ])
@@ -174,6 +186,20 @@ export const readFinalExecutionRiskContext = (
   runStore(
     'risk-context',
     Effect.gen(function* () {
+      // The final account read may have breached between persisted valuations.
+      // A dedicated receipt keeps that halt distinct from the lifetime dollar limit.
+      const priorSessionHalt =
+        committedTripleRiskIntentId === undefined
+          ? sql`false`
+          : sql`EXISTS (
+              SELECT 1 FROM mutation_events AS event
+              JOIN intents AS intent ON intent.intent_id = event.intent_id
+              WHERE intent.account_id = ${accountId}
+                AND event.event_type = 'SUBMIT_DENIED'
+                AND event.denial_reason = 'SESSION_DRAWDOWN_HALTED'
+                AND event.occurred_at >= (boundary.trading_date::timestamp AT TIME ZONE 'America/New_York')
+                AND event.occurred_at <= ${observedAt}::timestamptz
+            )`
       const committedTripleRiskQuery =
         committedTripleRiskIntentId === undefined
           ? sql`false`
@@ -230,6 +256,14 @@ export const readFinalExecutionRiskContext = (
           ${peakEquityQuery(sql, accountId, observedAt, replayOpening?.peakEquityMicros)}
         ) AS peak_equity_micros,
         (
+          ${
+            committedTripleRiskIntentId === undefined
+              ? sql`NULL::jsonb`
+              : sessionDrawdownQuery(sql, accountId, observedAt, replayOpening?.firstSession)
+          }
+        ) AS session_drawdown,
+        ${priorSessionHalt} AS prior_session_halt,
+        (
           ${committedTripleRiskQuery}
         ) AS committed_xenon_triple_risk
         FROM boundary
@@ -245,6 +279,9 @@ export const readFinalExecutionRiskContext = (
         dailyTradedNotionalMicros: row.daily_traded_notional_micros,
         dayStartEquityMicros: row.day_start_equity_micros,
         peakEquityMicros: row.peak_equity_micros,
+        ...(row.session_drawdown === null
+          ? {}
+          : { sessionDrawdown: { ...row.session_drawdown, priorDenial: row.prior_session_halt } }),
         ...(committedTripleRiskIntentId === undefined
           ? {}
           : { committedXenonTripleRisk: row.committed_xenon_triple_risk }),

@@ -40,6 +40,7 @@ export enum SubmissionDenialReason {
   NetExposureLimitExceeded = 'NET_EXPOSURE_EXCEEDED',
   DailyTradedNotionalLimitExceeded = 'DAILY_TURNOVER_EXCEEDED',
   DailyLossLimitExceeded = 'DAILY_LOSS_EXCEEDED',
+  SessionDrawdownHalted = 'SESSION_DRAWDOWN_HALTED',
   DrawdownLimitExceeded = 'DRAWDOWN_EXCEEDED',
   ProjectedEntryRiskExceeded = 'PROJECTED_ENTRY_RISK_EXCEEDED',
   EntryProtectionUnverified = 'ENTRY_PROTECTION_UNVERIFIED',

@@ -687,6 +687,7 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
           currentDailyTradedNotionalMicros: '0',
           maxDailyTradedNotionalMicros: null,
           dayStartEquityMicros: '1000000000',
+          sessionDrawdown: { highWaterEquityMicros: '1000000000', priorDenial: false, maxDrawdownBpsFloor: 0 },
           peakEquityMicros: '1000000000',
           maxDrawdownMicros: '200000000',
           ...(options?.riskPolicySchemaVersion === undefined

@@ -258,6 +258,7 @@ const finalBrokerAuthorization = (
         ...(capital.hardCloseLimits === undefined ? {} : { hardCloseLimits: capital.hardCloseLimits }),
         ...(regularEquityCloseAt === undefined ? {} : { regularEquityCloseAt }),
         riskPolicySchemaVersion: dependencies.riskPolicy.schemaVersion,
+        ...(riskContext.sessionDrawdown === undefined ? {} : { sessionDrawdown: riskContext.sessionDrawdown }),
         committedXenonTripleRisk: shouldReadCommittedTripleRisk && riskContext.committedXenonTripleRisk === true,
       },
     )
