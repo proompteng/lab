@@ -41,9 +41,17 @@ export interface XenonObservedBarWindowStats {
   readonly pathEfficiency: number | null
 }
 
+export const OBSERVED_TECHNICAL_INDICATOR_COUNT = 14 as const
+
+export interface XenonObservedTechnicalCompleteness {
+  readonly readyCount: number
+  readonly expectedCount: number
+}
+
 export interface XenonObservedP2Input {
   readonly quotes: readonly (XenonObservedQuote | null)[]
   readonly windowStats: readonly (XenonObservedBarWindowStats | null)[]
+  readonly technicalCompleteness?: readonly (XenonObservedTechnicalCompleteness | null)[]
 }
 
 interface ObservedLeg {
@@ -61,6 +69,8 @@ interface ObservedOpportunity extends ObservedLeg {
   readonly pathEfficiency: number
   readonly spreadBps: number
   readonly sideTobUsd: number
+  readonly technicalAllAvailable: boolean
+  readonly technicalReadyCount: number
 }
 
 export type XenonObservedRankedCandidate = ObservedLeg &
@@ -72,6 +82,8 @@ export type XenonObservedRankedCandidate = ObservedLeg &
         readonly netRet30Bps: number
         readonly spreadBps: number
         readonly sideTobUsd: number
+        readonly technicalAllAvailable: boolean
+        readonly technicalReadyCount: number
       }
   )
 
@@ -162,9 +174,32 @@ export const observedSideLiquidity = (
   return { halfSpreadBps, sideTobUsd }
 }
 
+const normalizeTechnicalCompleteness = (
+  value: XenonObservedTechnicalCompleteness | null | undefined,
+): { readonly allAvailable: boolean; readonly readyCount: number } => {
+  if (
+    value === null ||
+    value === undefined ||
+    !Number.isInteger(value.readyCount) ||
+    !Number.isInteger(value.expectedCount) ||
+    value.readyCount < 0 ||
+    value.expectedCount < 0 ||
+    value.expectedCount > OBSERVED_TECHNICAL_INDICATOR_COUNT ||
+    value.readyCount > value.expectedCount
+  ) {
+    return { allAvailable: false, readyCount: 0 }
+  }
+  return {
+    allAvailable: value.expectedCount > 0 && value.readyCount === value.expectedCount,
+    readyCount: value.readyCount,
+  }
+}
+
 const compareRankedCandidates = (a: XenonObservedRankedCandidate, b: XenonObservedRankedCandidate): number => {
   if (a.pinned) return b.pinned ? a.si - b.si : -1
   if (b.pinned) return 1
+  if (a.technicalAllAvailable !== b.technicalAllAvailable) return a.technicalAllAvailable ? -1 : 1
+  if (b.technicalReadyCount !== a.technicalReadyCount) return b.technicalReadyCount - a.technicalReadyCount
   if (b.score !== a.score) return b.score - a.score
   if (b.netRet30Bps !== a.netRet30Bps) return b.netRet30Bps - a.netRet30Bps
   if (a.spreadBps !== b.spreadBps) return a.spreadBps - b.spreadBps
@@ -346,7 +381,8 @@ export const selectObservedP2Candidates = (input: {
     atr.length !== nSym ||
     dvol.length !== nSym ||
     observed.quotes.length !== nSym ||
-    observed.windowStats.length !== nSym
+    observed.windowStats.length !== nSym ||
+    (observed.technicalCompleteness !== undefined && observed.technicalCompleteness.length !== nSym)
   ) {
     return emptySelection(null, null)
   }
@@ -404,6 +440,7 @@ export const selectObservedP2Candidates = (input: {
     const shortDepth = direction <= 0 && quote.bidNotionalUsd >= config.minObservedSideTobUsd
     if (!longDepth && !shortDepth) continue
     const dv = dvol[si]
+    const completeness = normalizeTechnicalCompleteness(observed.technicalCompleteness?.[si])
     const opportunity: ObservedOpportunity = {
       ...leg,
       retBps,
@@ -413,6 +450,8 @@ export const selectObservedP2Candidates = (input: {
       pathEfficiency: stats.pathEfficiency,
       spreadBps: quote.spreadBps,
       sideTobUsd: longDepth ? quote.askNotionalUsd : quote.bidNotionalUsd,
+      technicalAllAvailable: completeness.allAvailable,
+      technicalReadyCount: completeness.readyCount,
     }
     if (meta.cluster === 'BROAD_INDEX') benchmarks.push(opportunity)
     if (!pinned) opportunities.push(opportunity)
@@ -436,7 +475,19 @@ export const selectObservedP2Candidates = (input: {
   const pinnedClusters = new Set(corePool.map((leg) => leg.cluster))
   const pinnedEtfCount = etfPool.length
   const logDenom = Math.log1p(config.liqRefMultiple)
-  for (const { si, sym, cluster, px, retBps, atrBps, pathEfficiency, spreadBps, sideTobUsd } of opportunities) {
+  for (const {
+    si,
+    sym,
+    cluster,
+    px,
+    retBps,
+    atrBps,
+    pathEfficiency,
+    spreadBps,
+    sideTobUsd,
+    technicalAllAvailable,
+    technicalReadyCount,
+  } of opportunities) {
     const { netRet30Bps, volBps, volNormNetSignal } = computeObservedP2NetSignal(side, retBps, spreadBps, atrBps)
     if (netRet30Bps < config.minNetSignalBps) continue
     if (volNormNetSignal < config.minVolNormNetSignal) continue
@@ -454,7 +505,19 @@ export const selectObservedP2Candidates = (input: {
       shortEligibilitySymbols.push(sym)
     }
     const pool = etf ? etfPool : corePool
-    pool.push({ si, sym, cluster, px, score, netRet30Bps, spreadBps, sideTobUsd, pinned: false })
+    pool.push({
+      si,
+      sym,
+      cluster,
+      px,
+      score,
+      netRet30Bps,
+      spreadBps,
+      sideTobUsd,
+      technicalAllAvailable,
+      technicalReadyCount,
+      pinned: false,
+    })
   }
   const rankedCoreCandidates = corePool.sort(compareRankedCandidates)
   const rankedEtfCandidates = etfPool.sort(compareRankedCandidates)

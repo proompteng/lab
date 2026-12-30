@@ -2377,3 +2377,194 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
     )
   })
 })
+
+describe('selectObservedP2Candidates technical completeness preference', () => {
+  test('prefers complete (14/14) suitable peers over higher-scoring gapped or unobserved peers without moving Pass 1 benchmark', () => {
+    // AMD outscores AVGO in SEMICONDUCTORS; QQQ outscores IWM in BROAD_INDEX.
+    const s = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, IWM: 25, AMD: 110, AVGO: 60, MSFT: 90 },
+    })
+    const baseline = selectObservedP2Candidates({ ...s, policy, symbols, observed: s })
+    expect(baseline.rqBps).toBeCloseTo(35, 6)
+    expect(baseline.side).toBe(1)
+    expect(baseline.coreLegs.map((l) => l.sym)).toEqual(['AMD', 'MSFT'])
+    expect(baseline.etfLegs.map((l) => l.sym)).toEqual(['QQQ'])
+
+    // Dec 29 style: QQQ has 2/14, AMD has 5/14, MSFT unobserved (null), AVGO & IWM have 14/14.
+    const technicalCompleteness = symbols.map(({ symbol }) => {
+      if (symbol === 'AVGO' || symbol === 'IWM') return { readyCount: 14, expectedCount: 14 }
+      if (symbol === 'AMD') return { readyCount: 5, expectedCount: 14 }
+      if (symbol === 'QQQ') return { readyCount: 2, expectedCount: 14 }
+      return null
+    })
+    const treated = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      observed: { ...s, technicalCompleteness },
+    })
+    // Pass 1 benchmark/direction is strictly unchanged (still QQQ at +35bp).
+    expect(treated.rqBps).toBeCloseTo(baseline.rqBps!, 6)
+    expect(treated.rqBenchmarkAtr10Bps).toBe(baseline.rqBenchmarkAtr10Bps)
+    expect(treated.side).toBe(baseline.side)
+    // Pass 2 picks AVGO (14/14) over AMD (5/14) in semis, MSFT (unobserved, top mega) in mega, and IWM (14/14) over QQQ (2/14).
+    expect(treated.coreLegs.map((l) => l.sym)).toEqual(['AVGO', 'MSFT'])
+    expect(treated.etfLegs.map((l) => l.sym)).toEqual(['IWM'])
+    // Gapped/unobserved peers are NOT vetoed — they remain in ranked pools behind complete peers.
+    expect(treated.rankedCoreCandidates.map((l) => l.sym)).toContain('AMD')
+    expect(treated.rankedEtfCandidates.map((l) => l.sym)).toEqual(['IWM', 'QQQ'])
+  })
+
+  test('orders partial completeness monotonically (14/14 > 6/14 > 5/14 > 2/14 > 0/14) and ties by score', () => {
+    const s = baseScenario({
+      defaultRet30Bps: 15,
+      // Give higher raw return to worse-completeness semis so only completeness can invert order.
+      ret30Bps: { QQQ: 35, IWM: 30, NVDA: 130, AMD: 110, AVGO: 90, INTC: 70, MU: 50 },
+    })
+    const counts: Readonly<Record<string, { readonly readyCount: number; readonly expectedCount: number } | null>> = {
+      MU: { readyCount: 14, expectedCount: 14 },
+      INTC: { readyCount: 6, expectedCount: 14 },
+      AVGO: { readyCount: 5, expectedCount: 14 },
+      AMD: { readyCount: 2, expectedCount: 14 },
+      NVDA: null,
+    }
+    const technicalCompleteness = symbols.map(({ symbol }) => counts[symbol] ?? null)
+    const result = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      observed: { ...s, technicalCompleteness },
+    })
+    const semiOrder = result.rankedCoreCandidates.filter((l) => l.cluster === 'SEMICONDUCTORS').map((l) => l.sym)
+    expect(semiOrder.slice(0, 5)).toEqual(['MU', 'INTC', 'AVGO', 'AMD', 'NVDA'])
+  })
+
+  test('protects early all-available warmup (13/13) over gapped (5/13) and unobserved (0/13), breaking ties by score', () => {
+    const s = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, IWM: 30, AMD: 120, AVGO: 80, INTC: 100 },
+    })
+    // At m=45, RV60 is legitimately WARMING so expectedCount is 13.
+    const technicalCompleteness = symbols.map(({ symbol }) => {
+      if (symbol === 'INTC' || symbol === 'AVGO') return { readyCount: 13, expectedCount: 13 }
+      if (symbol === 'AMD') return { readyCount: 5, expectedCount: 13 }
+      return null
+    })
+    const result = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      observed: { ...s, technicalCompleteness },
+    })
+    const semiOrder = result.rankedCoreCandidates.filter((l) => l.cluster === 'SEMICONDUCTORS').map((l) => l.sym)
+    // Both INTC and AVGO are 13/13 (all available ready); INTC wins tie by score (100bp > 80bp), both beat AMD (5/13).
+    expect(semiOrder.slice(0, 3)).toEqual(['INTC', 'AVGO', 'AMD'])
+    expect(result.coreLegs[0]?.sym).toBe('INTC')
+  })
+
+  test('preserves SHORT direction, Pass 1 benchmark, and full shortEligibilitySymbols including gapped fallbacks', () => {
+    const s = baseScenario({
+      defaultRet30Bps: -15,
+      ret30Bps: { QQQ: -35, IWM: -25, AMD: -120, AVGO: -70, MSFT: -95 },
+    })
+    const technicalCompleteness = symbols.map(({ symbol }) => {
+      if (symbol === 'AVGO' || symbol === 'IWM') return { readyCount: 14, expectedCount: 14 }
+      if (symbol === 'AMD') return { readyCount: 5, expectedCount: 14 }
+      if (symbol === 'QQQ') return { readyCount: 2, expectedCount: 14 }
+      return null
+    })
+    const result = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      observed: { ...s, technicalCompleteness },
+    })
+    expect(result.rqBps).toBeCloseTo(-35, 6)
+    expect(result.side).toBe(-1)
+    expect(result.coreLegs.map((l) => l.sym)).toEqual(['AVGO', 'MSFT'])
+    expect(result.etfLegs.map((l) => l.sym)).toEqual(['IWM'])
+    // Short borrow fallback list must include BOTH complete and gapped/unobserved eligible peers.
+    expect(result.shortEligibilitySymbols).toContain('AVGO')
+    expect(result.shortEligibilitySymbols).toContain('AMD')
+    expect(result.shortEligibilitySymbols).toContain('IWM')
+    expect(result.shortEligibilitySymbols).toContain('QQQ')
+  })
+
+  test('adds no vetoes when all peers lack technicals, when complete peer is ineligible, or when gapped peer is pinned', () => {
+    const s = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, IWM: 25, AMD: 110, AVGO: 60, MSFT: 90 },
+    })
+    const baseline = selectObservedP2Candidates({ ...s, policy, symbols, observed: s })
+
+    // All null -> identical to baseline.
+    const allNull = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      observed: { ...s, technicalCompleteness: symbols.map(() => null) },
+    })
+    expect(allNull.coreLegs.map((l) => l.sym)).toEqual(baseline.coreLegs.map((l) => l.sym))
+    expect(allNull.etfLegs.map((l) => l.sym)).toEqual(baseline.etfLegs.map((l) => l.sym))
+
+    // Complete peer AVGO fails eligibleCandidate -> gapped AMD fills slot.
+    const technicalCompleteness = symbols.map(({ symbol }) => {
+      if (symbol === 'AVGO') return { readyCount: 14, expectedCount: 14 }
+      if (symbol === 'AMD') return { readyCount: 5, expectedCount: 14 }
+      return null
+    })
+    const avgoIneligible = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      observed: { ...s, technicalCompleteness },
+      eligibleCandidate: (sym) => sym !== 'AVGO',
+    })
+    expect(avgoIneligible.coreLegs.map((l) => l.sym)).toEqual(['AMD', 'MSFT'])
+
+    // Pinned gapped AMD is never displaced by complete AVGO.
+    const amdPinned = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      observed: { ...s, technicalCompleteness },
+      pinnedSymbols: new Set(['AMD']),
+    })
+    expect(amdPinned.coreLegs.map((l) => l.sym)).toEqual(['AMD', 'MSFT'])
+    expect(amdPinned.rankedCoreCandidates[0]?.pinned).toBe(true)
+    expect(amdPinned.rankedCoreCandidates[0]?.sym).toBe('AMD')
+  })
+
+  test('normalizes malformed technicalCompleteness to unobserved and rejects length mismatch', () => {
+    const s = baseScenario({
+      defaultRet30Bps: 15,
+      ret30Bps: { QQQ: 35, IWM: 25, AMD: 110, AVGO: 60, MSFT: 90, INTC: 50, MU: 45, NVDA: 40 },
+    })
+    const malformed = symbols.map(({ symbol }) => {
+      if (symbol === 'AVGO') return { readyCount: 15, expectedCount: 14 } // ready > expected
+      if (symbol === 'INTC') return { readyCount: -1, expectedCount: 14 } // negative
+      if (symbol === 'MU') return { readyCount: Number.NaN, expectedCount: 14 } // NaN
+      if (symbol === 'NVDA') return { readyCount: 15, expectedCount: 15 } // expected > 14
+      return null
+    })
+    const result = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      observed: { ...s, technicalCompleteness: malformed },
+    })
+    expect(result.coreLegs.map((l) => l.sym)).toEqual(['AMD', 'MSFT'])
+
+    const mismatched = selectObservedP2Candidates({
+      ...s,
+      policy,
+      symbols,
+      observed: { ...s, technicalCompleteness: malformed.slice(0, -1) },
+    })
+    expect(mismatched.rqBps).toBeNull()
+    expect(mismatched.side).toBeNull()
+    expect(mismatched.coreLegs).toEqual([])
+    expect(mismatched.etfLegs).toEqual([])
+  })
+})

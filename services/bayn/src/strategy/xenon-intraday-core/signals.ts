@@ -13,6 +13,7 @@ import {
   type XenonObservedP2Selection,
   type XenonObservedQuote,
   type XenonObservedRankedCandidate,
+  type XenonObservedTechnicalCompleteness,
 } from './observed-ranking'
 import {
   isRollingXenonMinute,
@@ -24,7 +25,12 @@ import {
   type XenonRiskMultiplier,
 } from './policy'
 
-export type { XenonObservedBarWindowStats, XenonObservedP2Input, XenonObservedQuote }
+export type {
+  XenonObservedBarWindowStats,
+  XenonObservedP2Input,
+  XenonObservedQuote,
+  XenonObservedTechnicalCompleteness,
+}
 
 export type XenonCluster = PortfolioRiskCluster | 'OTHER'
 export type XenonOrderSide = 'LONG' | 'SHORT'
@@ -1737,7 +1743,17 @@ export class XenonIntradayCorePlanner {
       if (input.observedRanking !== undefined) {
         const obsQuotes = this.projectObserved(input.observedRanking.quotes)
         const obsStats = this.projectObserved(input.observedRanking.windowStats)
-        if (obsQuotes.length !== nSym || obsStats.length !== nSym) return orders
+        const obsTech =
+          input.observedRanking.technicalCompleteness === undefined
+            ? undefined
+            : this.projectObserved(input.observedRanking.technicalCompleteness)
+        if (
+          obsQuotes.length !== nSym ||
+          obsStats.length !== nSym ||
+          (obsTech !== undefined && obsTech.length !== nSym)
+        ) {
+          return orders
+        }
         const selected = selectObservedP2Candidates({
           policy: this.policy,
           symbols: this.symbols,
@@ -1747,7 +1763,11 @@ export class XenonIntradayCorePlanner {
           val150,
           atr,
           dvol: dv,
-          observed: { quotes: obsQuotes, windowStats: obsStats },
+          observed: {
+            quotes: obsQuotes,
+            windowStats: obsStats,
+            ...(obsTech === undefined ? {} : { technicalCompleteness: obsTech }),
+          },
           ...(input.eligibleObservedP2Order === undefined && input.preferIndependent !== undefined
             ? { preferIndependent: input.preferIndependent }
             : {}),
