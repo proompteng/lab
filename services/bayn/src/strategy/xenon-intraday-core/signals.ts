@@ -1,6 +1,7 @@
 import { quantizeInstrumentPriceMicros } from '../../broker/alpaca-price'
 import type { PortfolioRiskCluster } from '../../jev/portfolio-risk-allocator'
 import {
+  computeObservedAtr10Bps,
   OBSERVED_P2_RANKING_CONFIG,
   observedSideLiquidity,
   selectObservedP2Candidates,
@@ -695,15 +696,15 @@ export class XenonIntradayCorePlanner {
     const tail = this.histRanges.slice(-lookback)
     const out = Array.from({ length: nSym }, () => Number.NaN)
     if (tail.length !== lookback || tail.some((row) => row.length !== nSym)) return out
-    const latest = tail.at(-1)
     const previous = this.prevDay?.rangeBps
     if (previous == null || previous.length !== nSym) return out
     for (let si = 0; si < nSym; si++) {
-      if (!(toNum(latest?.[si]) > 0) || !(toNum(previous[si]) > 0)) continue
-      const ranges = tail.map((row) => toNum(row[si])).filter((range) => range > 0)
-      if (ranges.length < Math.ceil(lookback / 2)) continue
-      const med = medianFinite(ranges)
-      if (Number.isFinite(med) && med > 0) out[si] = med
+      if (!(toNum(previous[si]) > 0)) continue
+      const med = computeObservedAtr10Bps(
+        tail.map((row) => toNum(row[si])),
+        lookback,
+      )
+      if (med !== undefined) out[si] = med
     }
     return out
   }

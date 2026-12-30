@@ -188,7 +188,7 @@ export const computeObservedAtr10Bps = (ranges: readonly number[], lookback: num
   const positive = tail.filter((range) => Number.isFinite(range) && range > 0)
   if (positive.length < Math.ceil(lookback / 2)) return undefined
   const med = medianFinite(positive)
-  return Number.isFinite(med) && med > 20 ? med : undefined
+  return Number.isFinite(med) && med > 0 ? med : undefined
 }
 
 export const observedP2ContinuationRejection = (input: {

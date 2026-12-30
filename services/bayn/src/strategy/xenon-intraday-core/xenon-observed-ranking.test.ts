@@ -1514,7 +1514,63 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
     expect(metrics.dvol10Usd[v52CandidateSymbols.indexOf('IWM')]).toBe(300_000_000)
   })
 
-  test('observed opening rejects empty/short history for unpinned orders while retaining pinned fills', () => {
+  test('observed opening retains an already-filled pinned pair with sides and zero unpinned additions on missing history', () => {
+    const o0 = symbols.map(() => 100)
+    const c0 = symbols.map(() => 100.1)
+    const cm = symbols.map((s) => (s.cluster === 'MEGACAP_TECH' ? 99.85 : 100.2))
+    const vm = symbols.map(() => 1_000)
+    const val = symbols.map(() => true)
+    const quotes = openingQuotes({}, 1.0, 60_000, 60_000)
+    const fullRanges = Array.from({ length: 10 }, () => symbols.map(() => 200))
+
+    for (const histRanges of [[], fullRanges.slice(-1)]) {
+      const paired = makeCustomOpeningPlanner({ trending: true, histRanges })
+      paired.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+      const orders = paired.onBar(1, {
+        totalMinutes: 390,
+        positions: [],
+        o0,
+        c0,
+        cm,
+        vm,
+        val0: val,
+        valM: val,
+        observedOpeningQuotes: quotes,
+        pinnedSymbols: new Set(['META', 'NVDA']),
+        pinnedSides: new Map([
+          ['META', 'SHORT'],
+          ['NVDA', 'LONG'],
+        ]),
+      })
+      expect(orders.map((o) => (o.action === 'ENTER' ? `${o.tag}:${o.side}:${o.symbol}` : o.tag))).toEqual([
+        'F1_MEGA_HEDGE:SHORT:META',
+        'F1_DIR_SEMI:LONG:NVDA',
+      ])
+
+      const reversed = makeCustomOpeningPlanner({ trending: true, histRanges })
+      reversed.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+      expect(
+        reversed.onBar(1, {
+          totalMinutes: 390,
+          positions: [],
+          o0,
+          c0,
+          cm,
+          vm,
+          val0: val,
+          valM: val,
+          observedOpeningQuotes: quotes,
+          pinnedSymbols: new Set(['META', 'NVDA']),
+          pinnedSides: new Map([
+            ['META', 'LONG'],
+            ['NVDA', 'SHORT'],
+          ]),
+        }),
+      ).toEqual([])
+    }
+  })
+
+  test('observed opening emits no lone newly tradable orphan from incomplete history', () => {
     const o0 = symbols.map(() => 100)
     const c0 = symbols.map(() => 100.1)
     const cm = symbols.map((s) => (s.cluster === 'MEGACAP_TECH' ? 99.85 : 100.2))
@@ -1540,21 +1596,41 @@ describe('Xenon V60 observed adaptive P2 ranking', () => {
         }),
       ).toEqual([])
 
-      const pinned = makeCustomOpeningPlanner({ trending: true, histRanges })
-      pinned.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
-      const orders = pinned.onBar(1, {
-        totalMinutes: 390,
-        positions: [],
-        o0,
-        c0,
-        cm,
-        vm,
-        val0: val,
-        valM: val,
-        observedOpeningQuotes: quotes,
-        pinnedSymbols: new Set(['NVDA']),
-      })
-      expect(orders.map((o) => (o.action === 'ENTER' ? o.symbol : ''))).toEqual(['NVDA'])
+      const loneDir = makeCustomOpeningPlanner({ trending: true, histRanges })
+      loneDir.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+      expect(
+        loneDir.onBar(1, {
+          totalMinutes: 390,
+          positions: [],
+          o0,
+          c0,
+          cm,
+          vm,
+          val0: val,
+          valM: val,
+          observedOpeningQuotes: quotes,
+          pinnedSymbols: new Set(['NVDA']),
+          pinnedSides: new Map([['NVDA', 'LONG']]),
+        }),
+      ).toEqual([])
+
+      const loneHedge = makeCustomOpeningPlanner({ trending: true, histRanges })
+      loneHedge.onBar(0, { totalMinutes: 390, positions: [], o0, c0, val0: val, observedOpeningQuotes: quotes })
+      expect(
+        loneHedge.onBar(1, {
+          totalMinutes: 390,
+          positions: [],
+          o0,
+          c0,
+          cm,
+          vm,
+          val0: val,
+          valM: val,
+          observedOpeningQuotes: quotes,
+          pinnedSymbols: new Set(['META']),
+          pinnedSides: new Map([['META', 'SHORT']]),
+        }),
+      ).toEqual([])
     }
   })
 })
@@ -1572,7 +1648,9 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
     expect(computeObservedAtr10Bps([180, 180, 180, 180, 180, 180, 180, 180, 180, 0], 10)).toBeUndefined()
     expect(computeObservedAtr10Bps([0, 0, 0, 0, 0, 0, 180, 180, 180, 180], 10)).toBeUndefined()
     expect(computeObservedAtr10Bps([0, 0, 0, 0, 0, 180, 180, 180, 180, 180], 10)).toBe(180)
-    expect(computeObservedAtr10Bps([20, 20, 20, 20, 20, 20, 20, 20, 20, 20], 10)).toBeUndefined()
+    expect(computeObservedAtr10Bps([0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 10)).toBeUndefined()
+    expect(computeObservedAtr10Bps([18, 18, 18, 18, 18, 18, 18, 18, 18, 18], 10)).toBe(18)
+    expect(computeObservedAtr10Bps([20, 20, 20, 20, 20, 20, 20, 20, 20, 20], 10)).toBe(20)
     expect(computeObservedAtr10Bps([100, 120, 140, 160, 180, 200, 220, 240, 260, 280], 10)).toBe(190)
   })
 
