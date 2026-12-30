@@ -19,6 +19,7 @@ import {
   computeJevExitAdviceSnapshotId,
   JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION,
   JEV_EXIT_ADVICE_QUESTION_NAMES,
+  jevExitAdviceCooldownMinutes,
   jevExitAdvicePolicyHash,
   makeJevExitAdviceEvaluationReceipt,
   makeJevExitAdviceEvaluationRequest,
@@ -223,7 +224,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
         protocol: v60,
         symbol,
         observedAt,
-        exitAt: '2026-09-04T17:00:00.000Z',
+        exitAt: '2026-09-04T20:00:00.000Z',
         quote,
       }),
     ).withMarketContext(contextSnapshot)
@@ -364,9 +365,26 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
         expect(quote.line.model).toBe(jevModel)
         expect(quote.line.inputTokens).toBe('420')
 
-        // Fill remaining 11 distinct slots with FAILED outcome to verify FAILED receipts and 12-call cap
+        // Fill remaining 11 distinct slots respecting progressive 5/10/15m transactional cooldowns and FAILED receipts
+        let lastClaimedMs = Date.parse(slot1Minute)
         for (let i = 1; i < JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION; i++) {
-          const minuteMs = Date.parse(slot1Minute) + i * 60_000
+          const cooldownMinutes = jevExitAdviceCooldownMinutes(i)
+          const tooEarlyMs = lastClaimedMs + (cooldownMinutes - 1) * 60_000
+          const tooEarlySlot = buildRequestForSlot(
+            native,
+            cycleId,
+            utcInstantFromEpochMillis(tooEarlyMs),
+            utcInstantFromEpochMillis(tooEarlyMs + 10_000),
+          )
+          expect(
+            yield* store.claimRequest({
+              request: tooEarlySlot.evalRequest,
+              entryDecisionHash: tooEarlySlot.entryDecisionHash,
+              checkpointMinuteEndAt: utcInstantFromEpochMillis(tooEarlyMs),
+            }),
+          ).toBe('DUPLICATE')
+
+          const minuteMs = lastClaimedMs + cooldownMinutes * 60_000
           const slotMinute = utcInstantFromEpochMillis(minuteMs)
           const obsAt = utcInstantFromEpochMillis(minuteMs + 10_000)
           const slot = buildRequestForSlot(native, cycleId, slotMinute, obsAt)
@@ -376,6 +394,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
             checkpointMinuteEndAt: slotMinute,
           })
           expect(claimed).toBe('CLAIMED')
+          lastClaimedMs = minuteMs
           const failedReceipt = Result.getOrThrow(
             makeJevExitAdviceEvaluationReceipt(slot.evalRequest, {
               startedAt: utcInstantFromEpochMillis(minuteMs + 10_050),
@@ -403,8 +422,8 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
           })
         }
 
-        // 13th distinct slot must hit the durable 12-call cap
-        const capMinuteMs = Date.parse(slot1Minute) + JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION * 60_000
+        // 13th distinct slot must hit the durable 12-call cap even far after cooldown
+        const capMinuteMs = lastClaimedMs + 60 * 60_000
         const capSlot = buildRequestForSlot(
           native,
           cycleId,
@@ -418,6 +437,17 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
             checkpointMinuteEndAt: utcInstantFromEpochMillis(capMinuteMs),
           }),
         ).toBe('DUPLICATE')
+        expect(
+          yield* store.readPositionHistory({
+            cycleId,
+            entryDecisionHash: capSlot.entryDecisionHash,
+            symbol: capSlot.symbol,
+            checkpointMinuteEndAt: utcInstantFromEpochMillis(capMinuteMs),
+          }),
+        ).toEqual({
+          evaluationCount: JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION,
+          latestCheckpointMinuteEndAt: utcInstantFromEpochMillis(lastClaimedMs),
+        })
 
         // Check constraint rejects invalid v1 request with wrong model or non-MANAGE purpose
         const wrongModelId = 'a'.repeat(64)
@@ -460,6 +490,209 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
             VALUES (${wrongPurposeId}, ${cycleId}, ${generationHash}, ${sql.json(missingPurpose)})`,
         )
         expect(missing._tag).toBe('Failure')
+
+        // Future checkpointMinuteEndAt (> observedAt) must fail closed
+        const futureClaimErr = yield* Effect.exit(
+          store.claimRequest({
+            request: slot1.evalRequest,
+            entryDecisionHash: slot1.entryDecisionHash,
+            checkpointMinuteEndAt: utcInstantFromEpochMillis(Date.parse(slot1.evalRequest.observedAt) + 60_000),
+          }),
+        )
+        expect(futureClaimErr._tag).toBe('Failure')
+      }),
+    )
+  })
+
+  test('enforces concurrent double-claim race safety, crash recovery, monotonic cache isolation, and indexed <8s lookup', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        yield* resetAndMigratePostgresSchema
+        const sql = yield* PgClient.PgClient
+        const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
+        const cycleId = yield* seedV60CycleAndAuthority(native)
+        const storeA = yield* makeJevExitAdviceStore
+        const storeB = yield* makeJevExitAdviceStore
+
+        const slotMinute = '2026-09-04T14:47:00.000Z'
+        const slotA = buildRequestForSlot(native, cycleId, slotMinute, '2026-09-04T14:47:10.000Z')
+        const slotB = buildRequestForSlot(native, cycleId, slotMinute, '2026-09-04T14:47:11.000Z')
+
+        // Concurrent double-claim race across two independent store instances -> exactly 1 CLAIMED, 1 DUPLICATE
+        const [resA, resB] = yield* Effect.all(
+          [
+            storeA.claimRequest({
+              request: slotA.evalRequest,
+              entryDecisionHash: slotA.entryDecisionHash,
+              checkpointMinuteEndAt: slotMinute,
+            }),
+            storeB.claimRequest({
+              request: slotB.evalRequest,
+              entryDecisionHash: slotB.entryDecisionHash,
+              checkpointMinuteEndAt: slotMinute,
+            }),
+          ],
+          { concurrency: 2 },
+        )
+        expect([resA, resB].toSorted()).toEqual(['CLAIMED', 'DUPLICATE'])
+
+        // Crash recovery: claim committed without recordOutcome -> fresh store sees count=1 and blocks within 5m cooldown
+        const freshStore = yield* makeJevExitAdviceStore
+        const recovered = yield* freshStore.readPositionHistory({
+          cycleId,
+          entryDecisionHash: slotA.entryDecisionHash,
+          symbol: slotA.symbol,
+          checkpointMinuteEndAt: '2026-09-04T14:49:00.000Z',
+        })
+        expect(recovered).toEqual({
+          evaluationCount: 1,
+          latestCheckpointMinuteEndAt: slotMinute,
+        })
+        const withinCooldown = buildRequestForSlot(
+          native,
+          cycleId,
+          '2026-09-04T14:51:00.000Z',
+          '2026-09-04T14:51:10.000Z',
+        )
+        expect(
+          yield* freshStore.claimRequest({
+            request: withinCooldown.evalRequest,
+            entryDecisionHash: withinCooldown.entryDecisionHash,
+            checkpointMinuteEndAt: '2026-09-04T14:51:00.000Z',
+          }),
+        ).toBe('DUPLICATE')
+        const authorized = yield* sql<{ allowed: boolean }>`SELECT ${recordedExitAuthorization(sql, {
+          cycleId,
+          symbol: slotA.symbol,
+          authorityGenerationHash: generationHash,
+          entryDecisionHash: slotA.entryDecisionHash,
+          checkpointMinuteEndAt: slotMinute,
+          requestId: slotA.evalRequest.requestId,
+          receiptHash: '0'.repeat(64),
+          factsHash: slotA.factsHash,
+          policyHash: jevExitAdvicePolicyHash,
+          subreason: 'FAILED_THESIS',
+        })} AS allowed`
+        expect(authorized[0]?.allowed).toBe(false)
+
+        // After 5m cooldown elapses, claim succeeds cleanly
+        const afterCooldown = buildRequestForSlot(
+          native,
+          cycleId,
+          '2026-09-04T14:52:00.000Z',
+          '2026-09-04T14:52:10.000Z',
+        )
+        expect(
+          yield* freshStore.claimRequest({
+            request: afterCooldown.evalRequest,
+            entryDecisionHash: afterCooldown.entryDecisionHash,
+            checkpointMinuteEndAt: '2026-09-04T14:52:00.000Z',
+          }),
+        ).toBe('CLAIMED')
+
+        const [{ count }] = yield* sql<{ count: number }>`
+          SELECT count(*)::integer AS count FROM jev_exit_advice_claims
+          WHERE cycle_id = ${cycleId}
+            AND entry_decision_hash = ${slotA.entryDecisionHash}
+            AND symbol = ${slotA.symbol}
+        `
+        expect(count).toBe(2)
+
+        // Monotonic per-instance cache short-circuits cooldown reads with zero SQL round-trips
+        let historyQueries = 0
+        const countingSql = new Proxy(sql, {
+          apply(target, thisArg, argArray) {
+            const strings = argArray[0] as TemplateStringsArray | undefined
+            if (Array.isArray(strings) && strings.join('?').includes('FROM jev_exit_advice_claims')) {
+              historyQueries += 1
+            }
+            return Reflect.apply(target as (...args: unknown[]) => unknown, thisArg, argArray)
+          },
+        }) as PgClient.PgClient
+        const cachedStore = yield* makeJevExitAdviceStore.pipe(Effect.provideService(PgClient.PgClient, countingSql))
+        // First read misses cache -> 1 query
+        yield* cachedStore.readPositionHistory({
+          cycleId,
+          entryDecisionHash: slotA.entryDecisionHash,
+          symbol: slotA.symbol,
+          checkpointMinuteEndAt: '2026-09-04T14:53:00.000Z',
+        })
+        expect(historyQueries).toBe(1)
+        // Repeat reads during cooldown (14:53..14:56 < 14:52 + 5m = 14:57) -> 0 extra queries
+        for (const min of ['14:54', '14:55', '14:56']) {
+          const hist = yield* cachedStore.readPositionHistory({
+            cycleId,
+            entryDecisionHash: slotA.entryDecisionHash,
+            symbol: slotA.symbol,
+            checkpointMinuteEndAt: `2026-09-04T${min}:00.000Z`,
+          })
+          expect(hist.evaluationCount).toBe(2)
+        }
+        expect(historyQueries).toBe(1)
+        // Once cooldown elapses (14:57), re-queries PostgreSQL
+        yield* cachedStore.readPositionHistory({
+          cycleId,
+          entryDecisionHash: slotA.entryDecisionHash,
+          symbol: slotA.symbol,
+          checkpointMinuteEndAt: '2026-09-04T14:57:00.000Z',
+        })
+        expect(historyQueries).toBe(2)
+
+        // Verify SET LOCAL statement_timeout = 5000ms (<8s) takes effect inside transaction and does not leak
+        const txTimeout = yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`SET LOCAL statement_timeout = '5000ms'`
+            const [row] = yield* sql<{ t: string }>`SELECT current_setting('statement_timeout') AS t`
+            return row?.t
+          }),
+        )
+        expect(txTimeout).toBe('5s')
+
+        // Seed 500+ distractor claim rows and verify indexed PK scan (no Seq Scan)
+        yield* sql`
+          INSERT INTO jev_evaluation_requests (request_id, cycle_id, authority_generation_hash, payload)
+          SELECT
+            'e' || lpad(to_hex(g), 63, '0'),
+            ${cycleId},
+            ${generationHash},
+            jsonb_set(
+              jsonb_set(
+                jsonb_set(
+                  jsonb_set(${sql.json(slotA.evalRequest)}::jsonb, '{requestId}', to_jsonb('e' || lpad(to_hex(g), 63, '0'))),
+                  '{snapshotId}',
+                  to_jsonb('d' || lpad(to_hex(g), 63, '0'))
+                ),
+                '{symbol}',
+                to_jsonb('D' || g::text)
+              ),
+              '{request,state,symbol}',
+              to_jsonb('D' || g::text)
+            )
+          FROM generate_series(1, 520) AS g
+        `
+        yield* sql`
+          INSERT INTO jev_exit_advice_claims (cycle_id, entry_decision_hash, symbol, checkpoint_minute_end_at, request_id)
+          SELECT
+            ${cycleId},
+            ${slotA.entryDecisionHash},
+            'D' || g::text,
+            ${slotMinute}::timestamptz,
+            'e' || lpad(to_hex(g), 63, '0')
+          FROM generate_series(1, 520) AS g
+        `
+        yield* sql`ANALYZE jev_exit_advice_claims`
+        const explainRows = yield* sql<{ 'QUERY PLAN': readonly { readonly Plan: Record<string, unknown> }[] }>`
+          EXPLAIN (FORMAT JSON)
+          SELECT count(*)::integer AS "evaluationCount",
+            to_char(max(checkpoint_minute_end_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "latestCheckpointMinuteEndAt"
+          FROM jev_exit_advice_claims
+          WHERE cycle_id = ${cycleId}
+            AND entry_decision_hash = ${slotA.entryDecisionHash}
+            AND symbol = ${slotA.symbol}
+        `
+        const planText = JSON.stringify(explainRows[0]?.['QUERY PLAN'] ?? [])
+        expect(planText).toContain('jev_exit_advice_claims_pkey')
+        expect(planText).not.toContain('"Seq Scan"')
       }),
     )
   })
