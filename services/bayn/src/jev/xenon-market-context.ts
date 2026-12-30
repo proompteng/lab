@@ -1,6 +1,6 @@
 import { BigDecimal, Option, Result, Schema } from 'effect'
 
-import { compareIntradayInstants, millisecondsAsNanos } from '../market-data/intraday/time'
+import { intradayEquityClockSession, millisecondsAsNanos } from '../market-data/intraday/time'
 import { WebullSession } from '../market-data/webull-contract'
 import { parseUtcMillis } from '../time'
 import { neutralFallbackCrossAssetLeadLagPolicy } from './cross-asset-alpha-signal'
@@ -10,9 +10,11 @@ import { WebullEntryContextSchema, verifyWebullEntryContext } from './webull-ent
 import { parseUtcNanos } from './xenon-observed-market'
 
 export const WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS = 5n
+export const WEBULL_IEX_MAX_UNVERIFIED_PRICE_GAP_BPS = 2_000n
 
 const BPS_SCALE_BD = BigDecimal.make(10_000n, 0)
 const ALIGNED_MAX_BPS_BD = BigDecimal.make(WEBULL_IEX_CLOSE_ALIGNED_MAX_BPS, 0)
+const MAX_UNVERIFIED_PRICE_GAP_BPS_BD = BigDecimal.make(WEBULL_IEX_MAX_UNVERIFIED_PRICE_GAP_BPS, 0)
 const ZERO_BD = BigDecimal.make(0n, 0)
 
 const WebullBarDirectionSchema = Schema.Literals(['FAVORABLE', 'FLAT', 'ADVERSE', 'UNAVAILABLE'])
@@ -84,6 +86,16 @@ const parsePositiveDecimal = (raw: string): BigDecimal.BigDecimal | undefined =>
   return Option.isSome(parsed) && BigDecimal.isPositive(parsed.value) ? parsed.value : undefined
 }
 
+const isPriceScaleComparable = (left: BigDecimal.BigDecimal, right: BigDecimal.BigDecimal): boolean => {
+  const larger = BigDecimal.isGreaterThanOrEqualTo(left, right) ? left : right
+  const smaller = BigDecimal.isGreaterThanOrEqualTo(left, right) ? right : left
+  const diff = BigDecimal.subtract(larger, smaller)
+  return BigDecimal.isLessThan(
+    BigDecimal.multiply(diff, BPS_SCALE_BD),
+    BigDecimal.multiply(MAX_UNVERIFIED_PRICE_GAP_BPS_BD, larger),
+  )
+}
+
 export const isObservedWebullContext = (
   context: unknown,
   symbol: string,
@@ -91,28 +103,42 @@ export const isObservedWebullContext = (
   observedAt: string | undefined,
 ): context is typeof WebullEntryContextSchema.Type =>
   isWebullEntryContext(context) &&
-  (context === null ||
-    (observedAt !== undefined &&
-      verifyWebullEntryContext(context, symbol, windowEndAt, observedAt) &&
-      compareIntradayInstants(context.receivedAt, windowEndAt) >= 0 &&
-      compareIntradayInstants(context.receivedAt, observedAt) <= 0))
+  (context === null || (observedAt !== undefined && verifyWebullEntryContext(context, symbol, windowEndAt, observedAt)))
 
 const usableRegularWebullBar = (
   webullContext: unknown,
   symbol: string,
   windowEndAt: string,
   observedAt: string | undefined,
-): { readonly open: BigDecimal.BigDecimal; readonly close: BigDecimal.BigDecimal } | undefined => {
+):
+  | {
+      readonly open: BigDecimal.BigDecimal
+      readonly high: BigDecimal.BigDecimal
+      readonly low: BigDecimal.BigDecimal
+      readonly close: BigDecimal.BigDecimal
+    }
+  | undefined => {
   if (
     !isObservedWebullContext(webullContext, symbol, windowEndAt, observedAt) ||
-    webullContext?.session !== WebullSession.Regular
+    webullContext?.session !== WebullSession.Regular ||
+    intradayEquityClockSession(webullContext.windowStartAt) !== 'regular'
   )
     return undefined
   const open = parsePositiveDecimal(webullContext.open)
+  const high = parsePositiveDecimal(webullContext.high)
+  const low = parsePositiveDecimal(webullContext.low)
   const close = parsePositiveDecimal(webullContext.close)
   const volume = parsePositiveDecimal(webullContext.volume)
-  if (open === undefined || close === undefined || volume === undefined) return undefined
-  return { open, close }
+  if (
+    open === undefined ||
+    high === undefined ||
+    low === undefined ||
+    close === undefined ||
+    volume === undefined ||
+    !isPriceScaleComparable(low, high)
+  )
+    return undefined
+  return { open, high, low, close }
 }
 
 const ownBarSign = (open: BigDecimal.BigDecimal, close: BigDecimal.BigDecimal): -1 | 0 | 1 =>
@@ -219,14 +245,20 @@ export const observedEquityMacroContext = (input: ObservedEquityMacroContextInpu
  */
 export const marketContextForCandidate = (input: XenonMarketContextInput): XenonMarketContext => {
   const benchmarkRegime = benchmarkRegimeForSide(input.macro, input.side)
+  const unavailableWebull: XenonMarketContext = {
+    webullBarDirection: 'UNAVAILABLE',
+    webullCloseVsIex: 'UNAVAILABLE',
+    webullBarAgreement: 'UNAVAILABLE',
+    benchmarkRegime,
+  }
   const webull = usableRegularWebullBar(input.webullContext, input.symbol, input.windowEndAt, input.observedAt)
-  if (webull === undefined) {
-    return {
-      webullBarDirection: 'UNAVAILABLE',
-      webullCloseVsIex: 'UNAVAILABLE',
-      webullBarAgreement: 'UNAVAILABLE',
-      benchmarkRegime,
-    }
+  if (webull === undefined) return unavailableWebull
+  const iexClose = input.iexLastCloseMicros > 0n ? BigDecimal.make(input.iexLastCloseMicros, 6) : undefined
+  if (
+    iexClose !== undefined &&
+    (!isPriceScaleComparable(webull.low, iexClose) || !isPriceScaleComparable(webull.high, iexClose))
+  ) {
+    return unavailableWebull
   }
   const webullOwnSign = ownBarSign(webull.open, webull.close)
   const webullBarDirection = directionFromSign(webullOwnSign, input.side)
@@ -236,7 +268,7 @@ export const marketContextForCandidate = (input: XenonMarketContextInput): Xenon
     Number.isSafeInteger(input.iexLastBarAtMs) &&
     input.iexLastBarAtMs + 60_000 === windowEndMs &&
     input.iexLastOpenMicros > 0n &&
-    input.iexLastCloseMicros > 0n &&
+    iexClose !== undefined &&
     (input.iexLastVolume === undefined || (Number.isFinite(input.iexLastVolume) && input.iexLastVolume > 0))
   if (!hasContemporaneousIex) {
     return {
@@ -246,7 +278,14 @@ export const marketContextForCandidate = (input: XenonMarketContextInput): Xenon
       benchmarkRegime,
     }
   }
-  const iexClose = BigDecimal.make(input.iexLastCloseMicros, 6)
+  const iexOpen = BigDecimal.make(input.iexLastOpenMicros, 6)
+  if (
+    !isPriceScaleComparable(iexOpen, iexClose) ||
+    !isPriceScaleComparable(webull.low, iexOpen) ||
+    !isPriceScaleComparable(webull.high, iexOpen)
+  ) {
+    return unavailableWebull
+  }
   const signedDiff =
     input.side === 'LONG' ? BigDecimal.subtract(webull.close, iexClose) : BigDecimal.subtract(iexClose, webull.close)
   const scaledDiff = BigDecimal.multiply(signedDiff, BPS_SCALE_BD)
