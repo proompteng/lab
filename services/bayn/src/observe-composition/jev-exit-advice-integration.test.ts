@@ -1803,4 +1803,112 @@ describe('Jev exit advice integration with position protection', () => {
     expect(boundaryRanges).toEqual(['2026-09-04T14:46:00.000Z'])
     expect(boundaryDb.recorded[0]?.checkpointMinuteEndAt).toBe('2026-09-04T14:46:00.000Z')
   })
+
+  test('retries incomplete held-symbol evidence instead of caching a partial window snapshot', async () => {
+    const sc = await buildScenario({ accountId: 'v60-exit-advice-incomplete-held' })
+    const entryPrice = Number(sc.entryMicros) / 1_000_000
+    const closes = Array.from({ length: 16 }, (_, i) => entryPrice * (1 - i * 0.0003))
+    const lastClose = closes.at(-1)!
+    const adviceDb = makeInMemoryExitAdviceStore()
+    let contextLoads = 0
+    const makePartialMarket = (at: string, mode: 'incomplete' | 'complete'): IntradayMarketDataService => ({
+      check: Effect.void,
+      verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
+      loadSnapshot: (query) =>
+        Effect.sync(() => {
+          if ((query.symbols?.length ?? 0) > 1) contextLoads += 1
+          const snap = Effect.runSync(
+            makeMarketService(sc.symbol, sc.entryAt, at, closes, lastClose - 0.01, lastClose + 0.01).loadSnapshot(
+              query,
+            ),
+          )
+          if (mode === 'incomplete' && (query.symbols?.length ?? 0) > 1) {
+            // Matching rangeEndAt, but held symbol's 14:46:00Z completion bar is missing & marked not-ready.
+            const bars = snap.bars.filter(
+              (bar) => !(bar.symbol === sc.symbol && bar.eventAt === '2026-09-04T14:46:00.000Z'),
+            )
+            return {
+              ...snap,
+              bars,
+              manifest: {
+                ...snap.manifest,
+                candidateExclusions: [
+                  {
+                    symbol: sc.symbol,
+                    reason: 'not-ready' as const,
+                    message: 'rolling window lacks 1 required minute bar',
+                  },
+                ],
+              },
+            } as typeof snap
+          }
+          return snap
+        }),
+    })
+    let jevCalls = 0
+    const makeClient = (at: string): JevClient['Service'] => ({
+      evaluate: (rawRequest) =>
+        Effect.sync(() => {
+          jevCalls += 1
+          const { request, requestHash } = Result.getOrThrow(prepareJevRequest(rawRequest))
+          const raw = makeRawAdviceResponse(request)
+          const decoded = Result.getOrThrow(decodeJevResponse(request, raw))
+          const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
+          return {
+            requestHash,
+            responseHash,
+            startedAt: at,
+            completedAt: at,
+            response: authenticateJevResponse(requestHash, responseHash, decoded),
+          }
+        }),
+    })
+
+    // 1. Incomplete held-symbol bars at 14:47:01Z must NOT cache the window
+    const t0 = '2026-09-04T14:47:01.000Z'
+    const o0 = sc.makeBracketOrders(t0)
+    await runWithAdvice({
+      sc,
+      at: t0,
+      orders: [o0.parent, o0.profit, o0.stop],
+      marketData: makePartialMarket(t0, 'incomplete'),
+      jevClient: makeClient(t0),
+      adviceStore: adviceDb.store,
+      cancels: [],
+    })
+    expect(contextLoads).toBe(1)
+    expect(jevCalls).toBe(0)
+
+    // 2. Within 5s backoff (14:47:03Z): 0 extra scans
+    const tBackoff = utcInstantFromEpochMillis(Date.parse(t0) + 2_000)
+    const oBackoff = sc.makeBracketOrders(tBackoff)
+    await runWithAdvice({
+      sc,
+      at: tBackoff,
+      orders: [oBackoff.parent, oBackoff.profit, oBackoff.stop],
+      marketData: makePartialMarket(tBackoff, 'complete'),
+      jevClient: makeClient(tBackoff),
+      adviceStore: adviceDb.store,
+      cancels: [],
+    })
+    expect(contextLoads).toBe(1)
+    expect(jevCalls).toBe(0)
+
+    // 3. After 5s backoff (14:47:06Z): truthfully retries, caches complete window, and dispatches EXIT
+    const tRetry = utcInstantFromEpochMillis(Date.parse(t0) + JEV_EXIT_ADVICE_EVIDENCE_GAP_RETRY_MS)
+    const oRetry = sc.makeBracketOrders(tRetry)
+    const cancels: string[] = []
+    await runWithAdvice({
+      sc,
+      at: tRetry,
+      orders: [oRetry.parent, oRetry.profit, oRetry.stop],
+      marketData: makePartialMarket(tRetry, 'complete'),
+      jevClient: makeClient(tRetry),
+      adviceStore: adviceDb.store,
+      cancels,
+    })
+    expect(contextLoads).toBe(2)
+    expect(jevCalls).toBe(1)
+    expect(cancels).toEqual([`${sc.protective[0]!.intent.intentId}:${oRetry.profit.brokerOrderId}`])
+  })
 })
