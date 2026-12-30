@@ -344,8 +344,9 @@ export const projectionWorkerProgram = (
             }
             return yield* makeNativeArrivalJournal(epoch, makeNativeArrivalStore(sql), {
               chunkBytes: 256 * 1024,
-              queueBytes: 128 * 1024 * 1024,
+              queueBytes: 256 * 1024 * 1024,
               overflow: 'fail-incomplete',
+              finalizerTimeoutMs: Math.min(30_000, Math.max(10_000, captureConfig.database.operationTimeoutMs)),
             })
           })
         if (resolvedWindows !== undefined) {

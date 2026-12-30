@@ -168,6 +168,12 @@ export const entryCapacity = (
   }
   const remainingOpenRiskMicros =
     maxAggregateOpenRiskMicros > heldOpenRiskMicros ? maxAggregateOpenRiskMicros - heldOpenRiskMicros : 0n
+  const hardHaltRiskMicros =
+    isV60 && tripleRisk ? weightLimit(portfolioRiskPolicy.hardHaltDrawdownBps) : maxAggregateOpenRiskMicros
+  const sessionRiskBudgetMicros =
+    hardHaltRiskMicros < maxAggregateOpenRiskMicros ? hardHaltRiskMicros : maxAggregateOpenRiskMicros
+  const remainingSessionRiskMicros =
+    sessionRiskBudgetMicros > heldOpenRiskMicros ? sessionRiskBudgetMicros - heldOpenRiskMicros : 0n
   if (v52Concurrent && equityMicros > 0n && remainingOpenRiskMicros <= 0n) {
     return null
   }
@@ -228,6 +234,9 @@ export const entryCapacity = (
     heldOpenRiskMicros,
     perOrderRiskBudgetMicros,
     remainingOpenRiskMicros,
+    sessionRiskBudgetMicros,
+    remainingSessionRiskMicros,
+    isTripleRisk: tripleRisk,
     maxPortfolioGrossMicros,
     maxPortfolioNetMicros,
     maxSymbolExposureMicros,

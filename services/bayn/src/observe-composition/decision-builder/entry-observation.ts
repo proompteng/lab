@@ -41,6 +41,8 @@ import {
 } from '../../jev/session-stop-cooldown'
 import {
   compileJevEntry,
+  ConsumedJevAbstentions,
+  jevAbstentionFeatureFlagsKey,
   JevAwaitingEvidence,
   JevAwaitingFreshWindow,
   jevObservationQuery,
@@ -529,14 +531,6 @@ export const compileObserveStrategyDecision = <R>(
     yield* Effect.annotateCurrentSpan('bayn.feature_flags.xenon_triple_risk', featureFlags.xenonTripleRisk)
     yield* Effect.annotateCurrentSpan('bayn.feature_flags.xenon_observed_ranking', featureFlags.xenonObservedRanking)
     const initialCut = initialFacts.reconciliation.brokerState.reconciliation.reconciledAt
-    const initialHistory = reentryGateActive
-      ? yield* resolveReconciledReentry(
-          initialFacts.reconciliation,
-          entryCooldownSessionDate(input.cycle, initialCut),
-          initialCut,
-          protocol.executionModel,
-        )
-      : undefined
     const { snapshot, decision } = yield* observeEntry({
       strategy: input.strategy,
       query,
@@ -580,10 +574,19 @@ export const compileObserveStrategyDecision = <R>(
         (leaseCoversNextWindow &&
           admissionExpiresAt - Date.parse(decision.decidedAt) > (input.decisionFinalizationHeadroomMs ?? 0)))
     ) {
-      // Only gate market wakes on NoEligibleCandidate when this lease cannot cover the next
-      // signal window's inference interval; executionAdvanceDeadline already schedules the
-      // Expiry timer at admissionExpiresAt, so no eligible signal can be missed.
       const decidedAtMs = Date.parse(decision.decidedAt)
+      if ('batchPlan' in decision.evidence && decision.evidence.batchPlan !== undefined) {
+        const abstentionTracker = yield* ConsumedJevAbstentions
+        abstentionTracker?.markConsumed(
+          decision.evidence.batchPlan.batchId,
+          jevAbstentionFeatureFlagsKey(featureFlags),
+          Date.parse(decision.evidence.batchPlan.expiresAt),
+          decidedAtMs,
+        )
+      }
+      // Defer market wakes until the next signal window when known (or admissionExpiresAt when the lease
+      // cannot cover the next window's inference interval). Held positions still forward market wakes
+      // independently via controller.ts so quote-driven protection is never delayed.
       const availableAt =
         nextWindowDueMs === null
           ? admissionExpiresAt > decidedAtMs
@@ -593,11 +596,7 @@ export const compileObserveStrategyDecision = <R>(
               nextWindowDueMs + protocol.inferenceValidityMs > admissionExpiresAt &&
               admissionExpiresAt > decidedAtMs
             ? utcInstantFromEpochMillis(admissionExpiresAt)
-            : isXenonProtocol(protocol) &&
-                !hasCoHeldPositions &&
-                nextWindowDueMs !== undefined &&
-                nextWindowDueMs > decidedAtMs &&
-                nextWindowDueMs < admissionExpiresAt
+            : nextWindowDueMs !== undefined && nextWindowDueMs > decidedAtMs && nextWindowDueMs < admissionExpiresAt
               ? utcInstantFromEpochMillis(nextWindowDueMs)
               : undefined
       return yield* new JevAwaitingEvidence({
@@ -723,7 +722,13 @@ export const compileObserveStrategyDecision = <R>(
           'Jev decision snapshot crossed into the next completed signal minute before execution pricing completed',
         readiness: DecisionReadinessReason.InferenceExpired,
       })
-    if (initialHistory !== undefined && decision.selectedSymbols.length > 0) {
+    if (reentryGateActive && decision.selectedSymbols.length > 0) {
+      const initialHistory = yield* resolveReconciledReentry(
+        initialFacts.reconciliation,
+        entryCooldownSessionDate(input.cycle, initialCut),
+        initialCut,
+        protocol.executionModel,
+      )
       if (
         reconciliation.brokerState.account.accountId !== portfolio.brokerState.account.accountId ||
         reconciliation.brokerState.reconciliation.reconciledAt < initialCut
@@ -996,6 +1001,9 @@ export const compileObserveStrategyDecision = <R>(
           ? new ObserveDecisionAwaitingSignal({
               message: cause.message,
               ...(cause.entryAbstention === undefined ? {} : { entryAbstention: cause.entryAbstention }),
+              ...(cause.awaitingDurableInferenceResult === undefined
+                ? {}
+                : { awaitingDurableInferenceResult: cause.awaitingDurableInferenceResult }),
               observedAt: initialFacts.evaluatedAt,
               submissionCutoffAt: input.cycle.window.submissionCutoffAt,
               readiness: {

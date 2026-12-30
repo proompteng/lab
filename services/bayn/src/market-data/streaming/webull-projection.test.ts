@@ -10,7 +10,15 @@ import { emptyStreamingProjection, incorporateMarketRecord } from './projection'
 import { reproduceStreamingSnapshot } from './replay'
 import { constructStreamingSnapshot } from './snapshot'
 import { WebullProducerClockDirection } from './webull-capture'
-import { restoreWebullBars, selectWebullBars, webullSnapshotEvidence } from './webull-projection'
+import { kafkaCaptureDisposition } from './kafka'
+import { CaptureDisposition } from './transport-evidence'
+import {
+  restoreWebullBars,
+  restoreWebullMqtt,
+  selectWebullBars,
+  selectWebullMqtt,
+  webullSnapshotEvidence,
+} from './webull-projection'
 
 const topic = 'dorvud.webull.raw.v1'
 const fixture = streamingFixture()
@@ -306,7 +314,6 @@ test('an IEX-excluded candidate retains independent Webull evidence without beco
   const rows = Result.getOrThrow(persistIntradayRecordRows(snapshot))
   expect(Result.getOrThrow(reproduceStreamingSnapshot(snapshot.manifest, rows)).manifest).toEqual(snapshot.manifest)
 })
-
 test('native evidence does not grow with recovery polls and never refreshes old bars', () => {
   let state = initial()
   for (let i = 0; i < 100; i++)
@@ -386,4 +393,457 @@ test('withholds skewed future-received and delayed-received Webull bars without 
   expect(snapshot.manifest.streaming.webull?.bars).toEqual([])
   const rows = Result.getOrThrow(persistIntradayRecordRows(snapshot))
   expect(Result.getOrThrow(reproduceStreamingSnapshot(snapshot.manifest, rows)).manifest).toEqual(snapshot.manifest)
+})
+
+const encodeVarint = (value: number | bigint): number[] => {
+  let remaining = BigInt(value)
+  const out: number[] = []
+  while (remaining >= 0x80n) {
+    out.push(Number((remaining & 0x7fn) | 0x80n))
+    remaining >>= 7n
+  }
+  out.push(Number(remaining))
+  return out
+}
+
+const pbBytes = (fieldNumber: number, payload: Uint8Array): Buffer =>
+  Buffer.concat([
+    Buffer.from(encodeVarint((fieldNumber << 3) | 2)),
+    Buffer.from(encodeVarint(payload.byteLength)),
+    Buffer.from(payload),
+  ])
+
+const pbString = (fieldNumber: number, value: string): Buffer => pbBytes(fieldNumber, Buffer.from(value, 'utf-8'))
+
+const makeMqttRecord = (input: {
+  readonly offset: string
+  readonly sessionId?: string
+  readonly captureId?: string
+  readonly topic: 'tick' | 'quote'
+  readonly symbol: string
+  readonly providerMessageAtMs: number
+  readonly receivedAtMs?: number
+  readonly session?: string
+  readonly price?: string
+  readonly volume?: string
+  readonly side?: string
+  readonly tradeClock?: string
+  readonly bid?: readonly [string, string] | null
+  readonly ask?: readonly [string, string] | null
+}) => {
+  const sessionId = input.sessionId ?? '11111111-1111-4111-8111-111111111111'
+  const receivedAtMs = input.receivedAtMs ?? input.providerMessageAtMs + 45
+  const basic = Buffer.concat([
+    pbString(1, input.symbol),
+    pbString(2, `inst-${input.symbol}`),
+    pbString(3, String(input.providerMessageAtMs)),
+    ...(input.session === undefined ? [] : [pbString(4, input.session)]),
+  ])
+  const level = (fieldNumber: number, pair: readonly [string, string]) =>
+    pbBytes(fieldNumber, Buffer.concat([pbString(1, pair[0]), pbString(2, pair[1])]))
+  const payload =
+    input.topic === 'tick'
+      ? Buffer.concat([
+          pbBytes(1, basic),
+          pbString(2, input.tradeClock ?? '10:00:00'),
+          pbString(3, input.price ?? '100.50'),
+          pbString(4, input.volume ?? '100'),
+          ...(input.side === undefined ? [] : [pbString(5, input.side)]),
+        ])
+      : Buffer.concat([
+          pbBytes(1, basic),
+          ...(input.ask ? [level(2, input.ask)] : []),
+          ...(input.bid ? [level(3, input.bid)] : []),
+        ])
+  return {
+    topic,
+    partition: 0,
+    offset: input.offset,
+    timestampMs: receivedAtMs,
+    value: JSON.stringify({
+      version: 1,
+      provider: 'webull',
+      feed: 'nasdaq_basic',
+      captureId: input.captureId ?? `9e8cfeb4-538f-42bd-b2bf-${input.offset.padStart(12, '0')}`,
+      receivedAt: new Date(receivedAtMs).toISOString(),
+      source: { type: 'mqtt', sessionId, topic: input.topic },
+      payloadBase64: payload.toString('base64'),
+      payloadSha256: createHash('sha256').update(payload).digest('hex'),
+    }),
+  }
+}
+
+test('Webull MQTT projection stays bounded, drops non-universe symbols, dedups retries, and isolates channels', () => {
+  const observedAtMs = Date.parse(fixture.query.observedAt)
+  const sessionOpenMs = Date.parse(fixture.query.rangeStartAt)
+  const sessionCloseMs = sessionOpenMs + 390 * 60_000
+  const mqttQuery = { sessionOpenMs, sessionCloseMs, observedAtMs, maximumFreshAgeMs: 10_000 }
+  let state = initial()
+  const barState = incorporateMarketRecord(state, record('0'), universe, end + 1500)
+  state = barState
+
+  // Drop non-universe symbols with zero allocation.
+  const beforeNonUniverse = state.webull.mqtt
+  state = incorporateMarketRecord(
+    state,
+    makeMqttRecord({ offset: '1', topic: 'tick', symbol: 'ZZZZ', providerMessageAtMs: observedAtMs - 1_000 }),
+    universe,
+    observedAtMs - 900,
+  )
+  expect(state.webull.mqtt).toBe(beforeNonUniverse)
+
+  // Realistic high-throughput burst across 40 seconds (2,500 ticks + 400 quotes across AAPL and SPY).
+  let offset = 2
+  const baseMs = observedAtMs - 40_000
+  for (let i = 0; i < 2500; i++) {
+    const symbol = i % 2 === 0 ? 'AAPL' : 'SPY'
+    const ts = baseMs + Math.floor((i * 39_500) / 2500)
+    const latency = 20 + (i % 150)
+    const side = i % 5 === 0 ? 'S' : i % 7 === 0 ? 'N' : 'B'
+    state = incorporateMarketRecord(
+      state,
+      makeMqttRecord({
+        offset: String(offset++),
+        topic: 'tick',
+        symbol,
+        providerMessageAtMs: ts,
+        receivedAtMs: ts + latency,
+        session: 'RTH',
+        price: (100 + (i % 20) * 0.01).toFixed(2),
+        volume: '10',
+        side,
+      }),
+      universe,
+      ts + latency + 30,
+    )
+  }
+  for (let i = 0; i < 400; i++) {
+    const symbol = i % 2 === 0 ? 'AAPL' : 'SPY'
+    const ts = baseMs + Math.floor((i * 39_500) / 400)
+    state = incorporateMarketRecord(
+      state,
+      makeMqttRecord({
+        offset: String(offset++),
+        topic: 'quote',
+        symbol,
+        providerMessageAtMs: ts,
+        receivedAtMs: ts + 40,
+        session: 'RTH',
+        bid: ['100.00', '300'],
+        ask: ['100.05', '100'],
+      }),
+      universe,
+      ts + 70,
+    )
+  }
+
+  // Publisher retry with duplicate captureId does not double-count.
+  const retryCapId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+  const firstTick = makeMqttRecord({
+    offset: String(offset++),
+    captureId: retryCapId,
+    topic: 'tick',
+    symbol: 'AAPL',
+    providerMessageAtMs: observedAtMs - 12_000,
+    receivedAtMs: observedAtMs - 11_950,
+    session: 'RTH',
+    price: '100.12',
+    volume: '50',
+    side: 'G',
+  })
+  const beforeFirst = state
+  const afterFirst = incorporateMarketRecord(state, firstTick, universe, observedAtMs - 11_900)
+  const retryTick = makeMqttRecord({
+    offset: String(offset++),
+    captureId: retryCapId,
+    topic: 'tick',
+    symbol: 'AAPL',
+    providerMessageAtMs: observedAtMs - 12_000,
+    receivedAtMs: observedAtMs - 11_950,
+    session: 'RTH',
+    price: '100.12',
+    volume: '50',
+    side: 'G',
+  })
+  const afterRetry = incorporateMarketRecord(afterFirst, retryTick, universe, observedAtMs - 11_800)
+  expect(afterRetry.webull.mqtt).toBe(afterFirst.webull.mqtt)
+  state = afterRetry
+
+  // Bounded memory per symbol.
+  const aaplState = state.webull.mqtt.get('AAPL')!
+  expect(aaplState.buckets.length).toBeLessThanOrEqual(8)
+  expect(aaplState.ticks.length).toBeLessThanOrEqual(8)
+  expect(aaplState.quotes.length).toBeLessThanOrEqual(8)
+  expect(aaplState.recentCaptureIds.length).toBeLessThanOrEqual(256)
+
+  const selected = selectWebullMqtt(state.webull, ['AAPL', 'SPY'], mqttQuery)
+  expect(selected.quotes).toHaveLength(2)
+  expect(selected.ticks).toHaveLength(2)
+  expect(selected.tradeBuckets.filter((b) => b.symbol === 'AAPL').length).toBeLessThanOrEqual(6)
+  expect(selected.tradeBuckets.filter((b) => b.symbol === 'AAPL').length).toBeGreaterThanOrEqual(2)
+
+  // MQTT gap invalidates MQTT prior to gap without touching HTTP bars.
+  const mqttGapped = incorporateMarketRecord(
+    state,
+    record(String(offset++), undefined, observedAtMs - 500, { gap: 'mqtt' }),
+    universe,
+    observedAtMs - 500,
+  )
+  expect(selectWebullMqtt(mqttGapped.webull, ['AAPL', 'SPY'], mqttQuery)).toEqual({
+    quotes: [],
+    ticks: [],
+    tradeBuckets: [],
+  })
+  expect(select(mqttGapped, observedAtMs)).toHaveLength(2)
+  // As-of cut strictly before MQTT gap still reproduces prior MQTT data.
+  expect(
+    selectWebullMqtt(mqttGapped.webull, ['AAPL', 'SPY'], { ...mqttQuery, observedAtMs: observedAtMs - 501 }).quotes,
+  ).toHaveLength(2)
+
+  // Invalid MQTT payload only adds to mqttRejections, not bar rejections.
+  const badMqtt = incorporateMarketRecord(
+    state,
+    {
+      topic,
+      partition: 0,
+      offset: String(offset++),
+      timestampMs: observedAtMs,
+      value: JSON.stringify({
+        version: 1,
+        provider: 'webull',
+        feed: 'nasdaq_basic',
+        captureId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+        receivedAt: new Date(observedAtMs).toISOString(),
+        source: { type: 'mqtt', sessionId: '11111111-1111-4111-8111-111111111111', topic: 'tick' },
+        payloadBase64: Buffer.from('bad').toString('base64'),
+        payloadSha256: createHash('sha256').update(Buffer.from('bad')).digest('hex'),
+      }),
+    },
+    universe,
+    observedAtMs,
+  )
+  expect(badMqtt.webull.rejections).toBe(state.webull.rejections)
+  expect(badMqtt.webull.mqttRejections.length).toBe(state.webull.mqttRejections.length + 1)
+  expect(kafkaCaptureDisposition(state, badMqtt)).toBe(CaptureDisposition.Rejected)
+  expect(kafkaCaptureDisposition(beforeFirst, afterFirst)).toBe(CaptureDisposition.Accepted)
+
+  // Session reset isolates old sessionId buckets/quotes.
+  const session2 = '22222222-2222-4222-8222-222222222222'
+  const afterReconnect = incorporateMarketRecord(
+    state,
+    makeMqttRecord({
+      offset: String(offset++),
+      sessionId: session2,
+      topic: 'tick',
+      symbol: 'AAPL',
+      providerMessageAtMs: observedAtMs - 500,
+      receivedAtMs: observedAtMs - 450,
+      session: 'RTH',
+      price: '101.00',
+      volume: '25',
+      side: 'B',
+    }),
+    universe,
+    observedAtMs - 400,
+  )
+  const postReconnect = selectWebullMqtt(afterReconnect.webull, ['AAPL'], mqttQuery)
+  expect(postReconnect.quotes).toHaveLength(0)
+  expect(postReconnect.ticks).toHaveLength(1)
+  expect(postReconnect.ticks[0]?.sessionId).toBe(session2)
+  expect(postReconnect.tradeBuckets).toHaveLength(0)
+
+  // Non-RTH provider session is withheld cleanly.
+  const afterPremarket = incorporateMarketRecord(
+    initial(),
+    makeMqttRecord({
+      offset: '0',
+      topic: 'quote',
+      symbol: 'AAPL',
+      providerMessageAtMs: observedAtMs - 500,
+      receivedAtMs: observedAtMs - 450,
+      session: 'PRE',
+      bid: ['100', '10'],
+      ask: ['101', '10'],
+    }),
+    universe,
+    observedAtMs - 400,
+  )
+  expect(selectWebullMqtt(afterPremarket.webull, ['AAPL'], mqttQuery).quotes).toHaveLength(0)
+})
+
+test('Webull MQTT snapshot binds native captures, cold-replays identically, and rejects tampering', () => {
+  const observedAtMs = Date.parse(fixture.query.observedAt)
+  const sessionOpenMs = Date.parse(fixture.query.rangeStartAt)
+  const sessionCloseMs = sessionOpenMs + 390 * 60_000
+  const bucketStart = Math.floor((observedAtMs - 10_000) / 5_000) * 5_000
+  let projection = incorporateMarketRecord(fixture.cut.projection, record('0'), universe, end + 1500)
+  projection = incorporateMarketRecord(
+    projection,
+    makeMqttRecord({
+      offset: '1',
+      topic: 'tick',
+      symbol: 'AAPL',
+      providerMessageAtMs: bucketStart + 500,
+      receivedAtMs: bucketStart + 540,
+      session: 'RTH',
+      price: '100.10',
+      volume: '200',
+      side: 'B',
+    }),
+    universe,
+    bucketStart + 600,
+  )
+  projection = incorporateMarketRecord(
+    projection,
+    makeMqttRecord({
+      offset: '2',
+      topic: 'tick',
+      symbol: 'AAPL',
+      providerMessageAtMs: bucketStart + 4_500,
+      receivedAtMs: bucketStart + 4_540,
+      session: 'RTH',
+      price: '100.25',
+      volume: '50',
+      side: 'S',
+    }),
+    universe,
+    bucketStart + 4_600,
+  )
+  projection = incorporateMarketRecord(
+    projection,
+    makeMqttRecord({
+      offset: '3',
+      topic: 'quote',
+      symbol: 'AAPL',
+      providerMessageAtMs: observedAtMs - 1_000,
+      receivedAtMs: observedAtMs - 950,
+      session: 'RTH',
+      bid: ['100.20', '400'],
+      ask: ['100.25', '100'],
+    }),
+    universe,
+    observedAtMs - 900,
+  )
+  const cut = {
+    ...fixture.cut,
+    projection,
+    positions: [...fixture.cut.positions, { topic, partition: 0, offset: '4' }].toSorted((a, b) =>
+      a.topic.localeCompare(b.topic),
+    ),
+    bootstrap: {
+      ...fixture.cut.bootstrap,
+      partitions: [
+        ...fixture.cut.bootstrap.partitions,
+        { topic, partition: 0, logStartOffset: '0', startOffset: '0', endOffset: '4' },
+      ].toSorted((a, b) => a.topic.localeCompare(b.topic)),
+    },
+  }
+  const snapshot = Result.getOrThrow(constructStreamingSnapshot(cut, fixture.query))
+  expect(snapshot.bars).toEqual(fixture.snapshot.bars)
+  expect(snapshot.latestQuotes).toEqual(fixture.snapshot.latestQuotes)
+  expect(snapshot.manifest.streaming.webull?.mqtt?.quotes).toHaveLength(1)
+  expect(snapshot.manifest.streaming.webull?.mqtt?.ticks).toHaveLength(1)
+  expect(snapshot.manifest.streaming.webull?.mqtt?.tradeBuckets).toHaveLength(1)
+
+  const rows = Result.getOrThrow(persistIntradayRecordRows(snapshot))
+  const replayed = Result.getOrThrow(reproduceStreamingSnapshot(snapshot.manifest, rows))
+  expect(replayed.manifest).toEqual(snapshot.manifest)
+
+  const mqttEvidence = snapshot.manifest.streaming.webull!.mqtt!
+  const firstBucket = mqttEvidence.tradeBuckets[0]!
+  const mutations = [
+    { ...mqttEvidence, tradeBuckets: [{ ...firstBucket, totalVolume: '9999' }] },
+    { ...mqttEvidence, tradeBuckets: [{ ...firstBucket, lowPrice: '200' }] },
+    { ...mqttEvidence, tradeBuckets: [{ ...firstBucket, sessionId: '33333333-3333-4333-8333-333333333333' }] },
+    {
+      ...mqttEvidence,
+      captures: [
+        { ...mqttEvidence.captures[0]!, record: { ...mqttEvidence.captures[0]!.record, value: '{}' } },
+        ...mqttEvidence.captures.slice(1),
+      ],
+    },
+    {
+      ...mqttEvidence,
+      captures: [{ ...mqttEvidence.captures[0]!, availableAtMs: observedAtMs + 1 }, ...mqttEvidence.captures.slice(1)],
+    },
+  ]
+  for (const mutated of mutations) {
+    expect(
+      Result.isFailure(
+        restoreWebullMqtt(mutated, topic, {
+          sessionOpenMs,
+          sessionCloseMs,
+          observedAtMs,
+          maximumFreshAgeMs: fixture.query.maximumQuoteAgeMs,
+          stateSequence: snapshot.manifest.streaming.sequence,
+        }),
+      ),
+    ).toBe(true)
+    const tamperedManifest = {
+      ...snapshot.manifest,
+      streaming: {
+        ...snapshot.manifest.streaming,
+        webull: { ...snapshot.manifest.streaming.webull!, mqtt: mutated },
+      },
+    }
+    expect(Result.isFailure(reproduceStreamingSnapshot(tamperedManifest, rows))).toBe(true)
+  }
+})
+
+test('ignores explicitly non-RTH ticks carrying regular-hours timestamps before bucket aggregation', () => {
+  const fixture = streamingFixture()
+  const observedAtMs = Date.parse(fixture.query.observedAt)
+  const sessionOpenMs = Date.parse(fixture.query.rangeStartAt)
+  const sessionCloseMs = sessionOpenMs + 6.5 * 3_600_000
+  const topic = 'dorvud.webull.raw.v1'
+  const universe = {
+    universeId: fixture.query.universeId,
+    universeSymbolHash: fixture.query.universeSymbolHash,
+    symbols: ['AAPL'],
+    topics: { ...fixture.query.sourceTopics, features: 'features', webullBars: topic },
+  }
+  const bucketStart = Math.floor((observedAtMs - 10_000) / 5_000) * 5_000
+  let state = emptyStreamingProjection('epoch', undefined, topic)
+  state = incorporateMarketRecord(
+    state,
+    makeMqttRecord({
+      offset: '0',
+      captureId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      topic: 'tick',
+      symbol: 'AAPL',
+      providerMessageAtMs: bucketStart + 1_000,
+      receivedAtMs: bucketStart + 1_050,
+      session: 'PRE',
+      price: '100.50',
+      volume: '500',
+      side: 'B',
+    }),
+    universe,
+    bucketStart + 1_100,
+  )
+  state = incorporateMarketRecord(
+    state,
+    makeMqttRecord({
+      offset: '1',
+      captureId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      topic: 'tick',
+      symbol: 'AAPL',
+      providerMessageAtMs: bucketStart + 2_000,
+      receivedAtMs: bucketStart + 2_050,
+      session: 'ATH',
+      price: '100.60',
+      volume: '500',
+      side: 'S',
+    }),
+    universe,
+    bucketStart + 2_100,
+  )
+  expect(state.webull.mqtt.get('AAPL')).toBeUndefined()
+  const selected = selectWebullMqtt(state.webull, ['AAPL'], {
+    sessionOpenMs,
+    sessionCloseMs,
+    observedAtMs,
+    maximumFreshAgeMs: 10_000,
+  })
+  expect(selected).toEqual({ quotes: [], ticks: [], tradeBuckets: [] })
 })

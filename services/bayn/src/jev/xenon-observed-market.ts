@@ -9,6 +9,7 @@ import {
 import { TechnicalReadiness } from '../market-data/features/feature-core'
 import {
   decodeTechnicalMarketFeature,
+  TechnicalFeatureDefinition,
   technicalFeatureMatchesBars,
   TechnicalMarketValuesSchema,
   type TechnicalMarketFeature,
@@ -803,6 +804,7 @@ const effectiveTechnicalValues = (
   windowStartMs: number | undefined,
   windowEndMs: number,
   gap: boolean,
+  allowRecoveredRecursive = true,
 ): TechnicalValues | undefined => {
   if (!gap || raw === undefined) return raw
   const missing = { status: TechnicalReadiness.Gap, value: null } as const
@@ -819,16 +821,19 @@ const effectiveTechnicalValues = (
     elapsedMinutes !== null && elapsedMinutes >= horizonMinutes && scalar.status === TechnicalReadiness.Warming
       ? missing
       : scalar
-  // Rolling values with a complete tail can survive earlier gaps. Recursive and full-session values cannot.
-  // Also promote rolling WARMING emitted past horizon elapsed minutes on gapped sparse sessions to GAP.
+  const recursive = (scalar: Scalar, horizonMinutes: number): Scalar =>
+    allowRecoveredRecursive ? gapIfElapsed(scalar, horizonMinutes) : missing
+  // Rolling values and v3 post-gap-reset recursive values with a complete tail survive earlier gaps.
+  // Session-wide values cannot, and legacy v2 recursive values remain GAP on any session gap.
+  // Also promote WARMING emitted past horizon elapsed minutes on gapped sparse sessions to GAP.
   return {
     ...raw,
-    ema12PriceMicros: missing,
-    ema26PriceMicros: missing,
-    macdPriceMicros: missing,
-    macdSignalPriceMicros: missing,
-    macdHistogramPriceMicros: missing,
-    rsi14Micros: missing,
+    ema12PriceMicros: recursive(raw.ema12PriceMicros, 12),
+    ema26PriceMicros: recursive(raw.ema26PriceMicros, 26),
+    macdPriceMicros: recursive(raw.macdPriceMicros, 34),
+    macdSignalPriceMicros: recursive(raw.macdSignalPriceMicros, 34),
+    macdHistogramPriceMicros: recursive(raw.macdHistogramPriceMicros, 34),
+    rsi14Micros: recursive(raw.rsi14Micros, 15),
     bollingerMiddlePriceMicros: gapIfElapsed(raw.bollingerMiddlePriceMicros, 20),
     bollingerUpperPriceMicros: gapIfElapsed(raw.bollingerUpperPriceMicros, 20),
     bollingerLowerPriceMicros: gapIfElapsed(raw.bollingerLowerPriceMicros, 20),
@@ -861,7 +866,14 @@ export const computeObservedTechnicalCompleteness = (
   const gap =
     input.hasMinuteGaps ||
     technical.material.inputs.length * 60_000 !== input.windowEndMs - technical.material.windowStartMs
-  const values = effectiveTechnicalValues(technical.material.values, windowStartMs, input.windowEndMs, gap)
+  const allowRecoveredRecursive = technical.material.definitionId === TechnicalFeatureDefinition.Indicators1mV3
+  const values = effectiveTechnicalValues(
+    technical.material.values,
+    windowStartMs,
+    input.windowEndMs,
+    gap,
+    allowRecoveredRecursive,
+  )
   if (values === undefined) return null
   let expectedCount = 0
   let readyCount = 0
@@ -882,26 +894,30 @@ export const observedMarketForCandidate = (input: ObservedMarketInput): Observed
     input.hasMinuteGaps ||
     (technical !== undefined &&
       technical.material.inputs.length * 60_000 !== windowEndMs - technical.material.windowStartMs)
+  const allowRecoveredRecursive = technical?.material.definitionId === TechnicalFeatureDefinition.Indicators1mV3
   return classifyObservedMarket(
     { ...input, windowStartMs: input.windowStartMs ?? technical?.material.windowStartMs },
     technical?.material.values,
     gap,
+    allowRecoveredRecursive,
   )
 }
 
 const marketKeys = Object.keys(ObservedMarketSchema.fields) as (keyof ObservedMarket)[]
 
 // Long sessions omit the chart prefix. Only the admitted observation can prove its
-// range, volumes and (without a recursive indicator) minute coverage.
+// range, volumes and (via session-wide indicators) minute coverage.
 export const matchesObservedMarket = (
   actual: ObservedMarket,
   input: ObservedComparisons,
   values: TechnicalValues | undefined,
   fullSession: boolean,
 ) => {
-  const technicalGap = values?.ema12PriceMicros.status === TechnicalReadiness.Gap
+  const technicalGap =
+    values?.weightedCloseSessionPriceMicros.status === TechnicalReadiness.Gap ||
+    values?.vwapSessionPriceMicros.status === TechnicalReadiness.Gap
   if (values !== undefined && (fullSession || input.hasMinuteGaps) && input.hasMinuteGaps !== technicalGap) return false
-  const expected = classifyObservedMarket(input, values, input.hasMinuteGaps || technicalGap)
+  const expected = classifyObservedMarket(input, values, input.hasMinuteGaps || technicalGap, true)
   for (const key of marketKeys) {
     if (
       !fullSession &&
@@ -920,9 +936,10 @@ const classifyObservedMarket = (
   input: ObservedComparisons,
   raw: TechnicalValues | undefined,
   gap: boolean,
+  allowRecoveredRecursive: boolean,
 ): ObservedMarket => {
   const { windowEndMs, observedAtMs, lastBarAtMs, lastCloseMicros, barContext } = input
-  const values = effectiveTechnicalValues(raw, input.windowStartMs, windowEndMs, gap)
+  const values = effectiveTechnicalValues(raw, input.windowStartMs, windowEndMs, gap, allowRecoveredRecursive)
   const barIsCurrent =
     Number.isFinite(windowEndMs) &&
     Number.isFinite(observedAtMs) &&

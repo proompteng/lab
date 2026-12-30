@@ -3,8 +3,13 @@ import { summarizeStreamingSymbol } from '../../streaming-diagnostics-command'
 import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 import technicalFixture from '../features/fixtures/technical-indicators-v1.json'
+import technicalFixtureV3 from '../features/fixtures/technical-indicators-v3.json'
 import rollingFixture from '../features/fixtures/observed-price-window-v1.json'
-import { decodeTechnicalMarketFeature, TechnicalReadiness } from '../features/technical-contract'
+import {
+  decodeTechnicalMarketFeature,
+  TechnicalFeatureDefinition,
+  TechnicalReadiness,
+} from '../features/technical-contract'
 import { decodeRollingMarketFeature } from '../features/contract'
 import { canonicalHashV1Result } from '../../hash'
 import { IntradayCandidateEvidencePolicy, type IntradayBar, type IntradaySnapshotQuery } from '../intraday/model'
@@ -641,8 +646,26 @@ test('newer-window revision bursts cannot evict the prior exact decision window'
   )
 })
 
-test('only the pinned v2 technical definition can validate a receipt for the equity topic', () => {
+test('only pinned v2 and v3 technical definitions can validate a receipt for the equity topic', () => {
   const ready = incorporateMarketRecord(initial(), record('0', feature), universe, end + 2200)
+  const v3Material = {
+    ...feature.material,
+    definitionId: 'dorvud.technical-indicators-1m.v3',
+    definitionHash: '0'.repeat(64),
+  }
+  const badHashV3 = incorporateMarketRecord(
+    ready,
+    record('10', {
+      ...feature,
+      material: v3Material,
+      featureId: Result.getOrThrow(canonicalHashV1Result(v3Material)),
+    }),
+    universe,
+    end + 2250,
+  )
+  expect(badHashV3.technicalRejections).toHaveLength(1)
+  expect(select(badHashV3).technical?.features).toHaveLength(0)
+
   const foreignMaterial = { ...feature.material, definitionId: 'dorvud.technical-indicators-1m.v1' }
   const afterForeign = incorporateMarketRecord(
     ready,
@@ -657,6 +680,15 @@ test('only the pinned v2 technical definition can validate a receipt for the equ
   expect(afterForeign.technicalRejections).toHaveLength(1)
   expect(select(afterForeign).technical?.features).toHaveLength(0)
   expect(select(afterForeign).featureReceipts).toEqual(select(ready).featureReceipts)
+
+  const v3Feature = Result.getOrThrow(decodeTechnicalMarketFeature({ ...technicalFixtureV3, computedAtMs: end + 1000 }))
+  const afterV3 = incorporateMarketRecord(ready, record('11', v3Feature), universe, end + 2350)
+  expect(afterV3.technicalRejections).toHaveLength(0)
+  expect(select(afterV3).technical?.features).toHaveLength(1)
+  expect(select(afterV3).technical?.features[0]?.value.featureId).toBe(v3Feature.featureId)
+  expect(select(afterV3).technical?.features[0]?.value.material.definitionId).toBe(
+    TechnicalFeatureDefinition.Indicators1mV3,
+  )
 
   for (const [offset, payload] of [
     ['2', '{'],

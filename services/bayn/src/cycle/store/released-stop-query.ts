@@ -3,13 +3,24 @@ import { jsonbText, ProtectionJsonbPaths } from '../../db/jsonb-paths'
 
 // The status read supplies the account, active book and trusted position snapshot. Broker event time
 // orders the interval boundaries. Observation time only limits which events the projection can see.
-export const releasedStopQuery = (sql: PgClient.PgClient) => sql`
-  WITH book AS (
+export const releasedStopQuery = (sql: PgClient.PgClient, qualificationRunId: string) => sql`
+  WITH recent_cycles AS (
+    SELECT c.account_id, c.cycle_id
+    FROM autonomous_cycles c
+    WHERE c.qualification_run_id = ${qualificationRunId}
+      AND c.account_id = (SELECT account_id FROM selected_account)
+      AND c.state IN ('PENDING', 'ACTIVE')
+    UNION ALL
+    SELECT c.account_id, c.cycle_id
+    FROM autonomous_cycles c
+    WHERE c.qualification_run_id = ${qualificationRunId}
+      AND c.account_id = (SELECT account_id FROM selected_account)
+      AND c.state IN ('COMPLETED', 'NO_TRADE', 'BLOCKED')
+      AND c.terminal_at >= CURRENT_TIMESTAMP - interval '2 minutes'
+  ), book AS (
     SELECT i.account_id, i.intent_id, i.cycle_id, i.symbol, i.client_order_id,
       ${jsonbText('i.protection', ProtectionJsonbPaths.tag)} AS protection
-    FROM scoped_cycles c JOIN intents i USING (account_id, cycle_id)
-    WHERE c.account_id = (SELECT account_id FROM selected_account)
-      AND (c.state IN ('PENDING','ACTIVE') OR c.terminal_at >= CURRENT_TIMESTAMP - interval '2 minutes')
+    FROM recent_cycles c JOIN intents i USING (account_id, cycle_id)
   ), versions AS (
     SELECT b.cycle_id, b.symbol, b.intent_id, b.protection, o.broker_order_id, o.parent_broker_order_id,
       o.side, o.status, o.order_type, o.quantity_atoms - o.filled_quantity_atoms AS available,

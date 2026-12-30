@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { gunzipSync } from 'node:zlib'
 import { Result } from 'effect'
 
-import { renderSparseChart } from './sparse-chart.test-support'
+import { renderFocusedSparseChart, renderSparseChart } from './sparse-chart.test-support'
 import { checkPinnedChartPngRuntime } from './chart-runtime'
 import v39 from './fixtures/retained-v39/index.json'
 import { canonicalHashV1Result, canonicalJsonV1Result, sha256 } from '../hash'
@@ -151,6 +151,7 @@ process.stdout.write(
     xenonPngSha256: charts.success.xenon.pngSha256,
     xenonBytes: charts.success.xenon.bytes,
     v60XenonPngSha256: renderSparseChart().pngHash,
+    v60FocusedXenonPngSha256: renderFocusedSparseChart().pngHash,
     runtime,
   }),
 )

@@ -407,6 +407,9 @@ const recoverCycle = <R>(
                       message: cause.message,
                     },
                     ...(cause.entryAbstention === undefined ? {} : { entryAbstention: cause.entryAbstention }),
+                    ...(cause.awaitingDurableInferenceResult === undefined
+                      ? {}
+                      : { awaitingDurableInferenceResult: cause.awaitingDurableInferenceResult }),
                     observedAt,
                     cycle: selection.cycle,
                   })),
