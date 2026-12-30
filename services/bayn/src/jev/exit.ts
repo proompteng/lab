@@ -268,7 +268,11 @@ export const validXenonPlanHoldForSession = (
     return false
   }
   const expectedHold = effectiveXenonHoldMinutes({ tag: source.tag, effectiveMinute: sourceMinute, totalMinutes })
-  return expectedHold > 0 && plan.levels.maximumHoldingMinutes === expectedHold
+  // Allow pre-rollout persisted V60 plans stamped with baseHold so mid-session deploys still exit cleanly.
+  return (
+    (expectedHold > 0 && plan.levels.maximumHoldingMinutes === expectedHold) ||
+    plan.levels.maximumHoldingMinutes === baseHold
+  )
 }
 
 export const jevBasketExitReason = (

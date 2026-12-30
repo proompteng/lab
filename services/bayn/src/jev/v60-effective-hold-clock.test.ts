@@ -42,7 +42,12 @@ import {
   makeObservedEntryFixture,
   xenonTestSession,
 } from './xenon-observed.test-support'
-import { OBSERVED_OFF_FLAGS, OBSERVED_ON_FLAGS, OBSERVED_TRIPLE_RISK_FLAGS, TRIPLE_RISK_FLAGS } from './xenon-risk.test-support'
+import {
+  OBSERVED_OFF_FLAGS,
+  OBSERVED_ON_FLAGS,
+  OBSERVED_TRIPLE_RISK_FLAGS,
+  TRIPLE_RISK_FLAGS,
+} from './xenon-risk.test-support'
 import { evaluateXenonPlanWithFullBasket, originatingXenonDecisionMinute } from './xenon-signals'
 import { nextXenonEntryWindowDueAtMs, xenonEntryWindow } from './xenon-window'
 
@@ -352,7 +357,9 @@ describe('V60 effective hold horizon bound to phase and session close', () => {
     ).toBeNull()
   })
 
-  test('binds V60 request task.horizonMinutes and entryEconomics.maximumHoldingMinutes to effective hold and rejects tampering', () => {
+  test(
+    'binds V60 request task.horizonMinutes and entryEconomics.maximumHoldingMinutes to effective hold and rejects tampering',
+    () => {
     const cases = [
       { minute: 315, calendar: baseCalendar, expected: 14 },
       { minute: 165, calendar: calendarWithMinutes(210), expected: 35 },
@@ -391,7 +398,9 @@ describe('V60 effective hold horizon bound to phase and session close', () => {
     }
   })
 
-  test('fires P2_EXIT -> MaximumHold backstop at m=330 on 390m day and m=201 on 210m half-day, and bounds position holds', async () => {
+  test(
+    'fires P2_EXIT -> MaximumHold backstop at m=330 on 390m day and m=201 on 210m half-day, and bounds position holds',
+    async () => {
     // 390m regular day, entry at m=315, fill at m=316:40, hold=14 -> due at m=330:40, exitAt m=330:10
     const late = makeManaged({
       protocol: v60,
@@ -428,7 +437,9 @@ describe('V60 effective hold horizon bound to phase and session close', () => {
     expect(exitFresh._tag).toBe('Exit')
     if (exitFresh._tag !== 'Exit') throw new Error('Expected XenonPhaseClose')
     expect(exitFresh.target.reason).toBe(JevExitReason.XenonPhaseClose)
-    expect(Result.getOrThrow(Schema.decodeUnknownResult(JevExitTargetSchema)(exitFresh.target))).toEqual(exitFresh.target)
+    expect(Result.getOrThrow(Schema.decodeUnknownResult(JevExitTargetSchema)(exitFresh.target))).toEqual(
+      exitFresh.target,
+    )
 
     for (const kind of ['missing', 'stale'] as const) {
       const badQuote = makePricingSnapshot(late.fixture, v60, late.calendar, at(330, 2), kind)
@@ -498,11 +509,110 @@ describe('V60 effective hold horizon bound to phase and session close', () => {
       expect(holdBeforeClose.success.validUntil).toBe(at(330, 0))
     }
 
-    // Forged V60 maximumHoldingMinutes=149 at m=315 must be rejected by decideJevExit and decideJevPositionHold
-    const forged = makeManaged({
+    // Pre-rollout persisted V60 plans stamped with baseHold=149 still exit cleanly during transition.
+    const legacyAtClose = makeManaged({
       protocol: v60,
       tag: 'P2_MID_SEMI',
       hold: 149,
+      sourceEndMinute: 316,
+      fillMinute: 316,
+      fillSeconds: 40,
+      observedMinute: 330,
+      observedSeconds: 2,
+    })
+    const legacyPhaseClose = decideJevExit({
+      cycleId: legacyAtClose.fixture.draft.identity.cycleId,
+      protocol: v60,
+      portfolio: legacyAtClose.portfolio,
+      sessionDate,
+      observedAt: at(330, 2),
+      trigger: {
+        reason: JevExitReason.XenonPhaseClose,
+        manifest: fresh330.manifest,
+        rows: fresh330Rows,
+      },
+    })
+    expect(Result.isSuccess(legacyPhaseClose)).toBe(true)
+
+    const legacyHoldAtClose = decideJevPositionHold({
+      cycleId: legacyAtClose.fixture.draft.identity.cycleId,
+      authorityGenerationHash: '1'.repeat(64),
+      protocol: v60,
+      portfolio: legacyAtClose.portfolio,
+      sessionDate,
+      observedAt: at(330, 2),
+      source: { manifest: fresh330.manifest, rows: fresh330Rows },
+    })
+    expect(Result.isFailure(legacyHoldAtClose)).toBe(true)
+    if (Result.isFailure(legacyHoldAtClose)) {
+      expect(errorChainMessage(legacyHoldAtClose.failure)).toContain('An executable exit threshold forbids a hold')
+    }
+
+    const legacyBeforeClose = makeManaged({
+      protocol: v60,
+      tag: 'P2_MID_SEMI',
+      hold: 149,
+      sourceEndMinute: 316,
+      fillMinute: 316,
+      fillSeconds: 40,
+      observedMinute: 329,
+      observedSeconds: 58,
+    })
+    const stopPrice = Number(legacyBeforeClose.plan.levels.stopPriceMicros) / 1_000_000
+    const stopQuery = Result.getOrThrow(
+      jevPricingQuery(
+        legacyBeforeClose.fixture.draft,
+        v60,
+        legacyBeforeClose.calendar,
+        at(329, 58),
+        ['AAPL'],
+        IntradaySnapshotPurpose.Liquidation,
+      ),
+    )
+    const stopRaw = makeIntradayMomentumTestSnapshot(v60, { ...stopQuery, archiveWatermarks: [] })
+    const stopSnapshot = streamingFixtureFromRaw(
+      {
+        ...stopRaw,
+        quotes: stopRaw.quotes.map((quote) =>
+          quote.symbol === 'AAPL' ? { ...quote, bidPrice: stopPrice - 0.1, askPrice: stopPrice } : quote,
+        ),
+      },
+      stopQuery,
+    ).snapshot
+    const stopRows = Result.getOrThrow(persistIntradayRecordRows(stopSnapshot))
+    const legacyStopExit = decideJevExit({
+      cycleId: legacyBeforeClose.fixture.draft.identity.cycleId,
+      protocol: v60,
+      portfolio: legacyBeforeClose.portfolio,
+      sessionDate,
+      observedAt: at(329, 58),
+      trigger: {
+        reason: JevExitReason.ProtectiveStop,
+        manifest: stopSnapshot.manifest,
+        rows: stopRows,
+      },
+    })
+    expect(Result.isSuccess(legacyStopExit)).toBe(true)
+
+    const legacyHoldBeforeClose = decideJevPositionHold({
+      cycleId: legacyBeforeClose.fixture.draft.identity.cycleId,
+      authorityGenerationHash: '1'.repeat(64),
+      protocol: v60,
+      portfolio: legacyBeforeClose.portfolio,
+      sessionDate,
+      observedAt: at(329, 58),
+      source: { manifest: fresh329.manifest, rows: fresh329Rows },
+    })
+    expect(Result.isSuccess(legacyHoldBeforeClose)).toBe(true)
+    if (Result.isSuccess(legacyHoldBeforeClose)) {
+      expect(legacyHoldBeforeClose.success.validUntil).toBe(at(330, 0))
+    }
+
+    // Arbitrary/forged V60 hold (neither expectedHold=14 nor legacy baseHold=149) must be rejected.
+    const forged = makeManaged({
+      protocol: v60,
+      tag: 'P2_MID_SEMI',
+      hold: 50,
       sourceEndMinute: 316,
       fillMinute: 316,
       fillSeconds: 40,
@@ -528,7 +638,7 @@ describe('V60 effective hold horizon bound to phase and session close', () => {
     const forgedBeforeClose = makeManaged({
       protocol: v60,
       tag: 'P2_MID_SEMI',
-      hold: 149,
+      hold: 50,
       sourceEndMinute: 316,
       fillMinute: 316,
       fillSeconds: 40,
@@ -563,7 +673,9 @@ describe('V60 effective hold horizon bound to phase and session close', () => {
       observedSeconds: 2,
     })
     expect(xenonExitCheckpoint(v60, halfManaged.plan, halfDay, sessionDate, at(200, 59))).toBeUndefined()
-    expect(xenonExitCheckpoint(v60, halfManaged.plan, halfDay, sessionDate, at(201, 0))).toBe(JevExitReason.XenonPhaseClose)
+    expect(xenonExitCheckpoint(v60, halfManaged.plan, halfDay, sessionDate, at(201, 0))).toBe(
+      JevExitReason.XenonPhaseClose,
+    )
     expect(jevMaximumHoldSchedule(at(166, 40), halfManaged.plan, v60)).toEqual({
       maximumHoldDueAt: at(201, 40),
       maximumHoldExitAt: at(201, 10),
