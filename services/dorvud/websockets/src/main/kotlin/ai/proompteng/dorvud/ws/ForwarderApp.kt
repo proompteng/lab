@@ -64,8 +64,10 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import mu.KotlinLogging
+import org.apache.kafka.clients.consumer.Consumer
 import org.apache.kafka.clients.producer.KafkaProducer
 import org.apache.kafka.clients.producer.ProducerRecord
+import org.apache.kafka.clients.producer.RecordMetadata
 import org.msgpack.jackson.dataformat.MessagePackExtensionType
 import org.msgpack.jackson.dataformat.MessagePackFactory
 import org.msgpack.jackson.dataformat.TimestampExtensionModule
@@ -75,6 +77,7 @@ import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -86,6 +89,11 @@ private val marketSessionZoneId: ZoneId = ZoneId.of("America/New_York")
 private const val DEFAULT_ALPACA_BARS_BACKFILL_LOOKBACK_HOURS = 12L
 private const val ALPACA_BARS_BACKFILL_LIMIT = 10_000
 private const val ALPACA_TRADES_BACKFILL_LIMIT = 10_000
+private const val TRADE_BACKFILL_BATCH_SIZE = 64
+private const val BAR_FULL_RECOVERY_TIMEOUT_MS = 180_000L
+private const val BAR_INCREMENTAL_RECOVERY_TIMEOUT_MS = 60_000L
+private const val BACKFILL_BUFFER_MEMORY_CAP_BYTES = 8L * 1024 * 1024
+private val TRADE_BACKFILL_OVERLAP = Duration.ofMinutes(5)
 private const val WEBSOCKET_PING_INTERVAL_MS = 20_000L
 private const val MESSAGE_PACK_TIMESTAMP_32_UNSIGNED_MASK = 0xffffffffL
 private const val MESSAGE_PACK_TIMESTAMP_64_NANO_SHIFT = 34
@@ -244,10 +252,11 @@ internal fun alpacaTradesBackfillQuery(
   symbols: List<String>,
   now: Instant,
   pageToken: String? = null,
+  start: Instant = now.minus(Duration.ofHours(config.tradesBackfillLookbackHours)),
 ): AlpacaTradesBackfillQuery =
   AlpacaTradesBackfillQuery(
     symbols = symbols.joinToString(","),
-    start = now.minus(Duration.ofHours(config.tradesBackfillLookbackHours)).toString(),
+    start = start.toString(),
     end = now.toString(),
     limit = ALPACA_TRADES_BACKFILL_LIMIT.toString(),
     sort = "desc",
@@ -346,6 +355,15 @@ internal class MarketDataFeedRuntimeState(
   }
 }
 
+internal fun backfillProducerConfig(config: ForwarderConfig): ForwarderConfig =
+  config.copy(
+    kafka =
+      config.kafka.copy(
+        clientId = "${config.kafka.clientId}-backfill",
+        bufferMemoryBytes = minOf(config.kafka.bufferMemoryBytes, BACKFILL_BUFFER_MEMORY_CAP_BYTES),
+      ),
+  )
+
 class ForwarderApp(
   private val config: ForwarderConfig,
   private val producerFactory: (ForwarderConfig) -> KafkaProducer<String, String> = { cfg -> buildProducer(cfg.kafka) },
@@ -356,10 +374,22 @@ class ForwarderApp(
       ignoreUnknownKeys = true
     },
   httpClient: HttpClient? = null,
+  private val recoveryConsumerFactory: (ForwarderConfig, String) -> Consumer<String, String> = { cfg, suffix ->
+    buildRecoveryConsumer(cfg, suffix)
+  },
+  private val startupBackfillGraceMs: Long = 2_000L,
+  private val backfillBatchPacingMs: Long = 25L,
+  private val retainedReadPacingMs: Long = 5L,
 ) {
   private val jsonObjectMapper = ObjectMapper()
   private val msgPackMapper = ObjectMapper(MessagePackFactory())
   private val scope = CoroutineScope(Dispatchers.Default)
+  private val backfillDispatcher = Dispatchers.IO.limitedParallelism(1)
+  private val backfillMutex = Mutex()
+  private val coreStartupSettled = CompletableDeferred<Unit>()
+  private val processStartedAt = AtomicReference<Instant?>(null)
+  private val startupLiveTrades = ConcurrentHashMap.newKeySet<TradeIdentity>()
+  private val deliveredBackfillTrades = ConcurrentHashMap.newKeySet<TradeIdentity>()
   private val optionsWsLastSuccessTs = AtomicReference<Instant?>(null)
   private val ready = AtomicBoolean(false)
   private val wsReady = AtomicBoolean(false)
@@ -384,7 +414,11 @@ class ForwarderApp(
   private val marketDataFeeds = config.marketDataFeedConfigs().map { MarketDataFeedRuntimeState(it, config, nowMs) }
   private val coreMarketDataFeed = marketDataFeeds.single { it.config.core }
   private var iexRelay: IexRelay? = null
-  private val barRecovery = BarRecovery(Duration.ofHours(config.barsBackfillLookbackHours))
+  private val barRecovery =
+    BarRecovery(
+      lookback = Duration.ofHours(config.barsBackfillLookbackHours),
+      batchPacingMs = backfillBatchPacingMs,
+    )
   private val rest = AlpacaRestClient(config, this.httpClient)
   private val latestMarketData = config.latestMarketData?.let { LatestMarketDataPoller(it, config.alpacaBaseUrl, rest, nowMs) }
   private val tradeUpdatesReconnectBackoff = ReconnectBackoff(config.reconnectBaseMs, config.reconnectMaxMs)
@@ -392,12 +426,20 @@ class ForwarderApp(
   fun start(): Job {
     val job =
       scope.launch {
+        processStartedAt.compareAndSet(null, Instant.ofEpochMilli(nowMs()))
         logger.info {
           "dorvud-ws starting shard=${config.shardIndex}/${config.shardCount} " +
             "jangarSymbolsUrl=${config.jangarSymbolsUrl} feeds=${marketDataFeeds.map { it.config.feed }} " +
             "universeId=${config.universeContract?.id} universeSymbolHash=${config.universeContract?.symbolHash}"
         }
         val producer = producerFactory(config)
+        val backfillProducer =
+          if (config.enableBarsBackfill || config.enableTradesBackfill) {
+            producerFactory(backfillProducerConfig(config))
+          } else {
+            null
+          }
+        val recoveryProducer = backfillProducer ?: producer
         if (config.aranzalIexRelay) {
           val primary = coreMarketDataFeed.config
           if (primary.equityFeed == EquityFeed.Iex && config.jangarSymbolsUrl == null &&
@@ -441,19 +483,32 @@ class ForwarderApp(
                 val barBackfill =
                   if (feed.config.core && config.enableBarsBackfill) {
                     launch {
+                      if (startupBackfillGraceMs > 0) {
+                        withTimeoutOrNull(startupBackfillGraceMs) {
+                          coreStartupSettled.await()
+                        }
+                      }
                       while (isActive) {
                         try {
-                          val completed =
-                            withTimeoutOrNull(60_000) {
-                              val symbols =
-                                normalizeSymbols(
-                                  feed.config.desiredSymbolsByChannel(symbolsTracker.refresh().symbols)["bars"].orEmpty(),
-                                  feed.config.symbolAllowlist,
-                                )
-                              reconcileBars(producer, feed.sequence, symbols)
-                              true
-                            }
-                          if (completed == null) logger.warn { "bar recovery timed out; unacknowledged bars remain pending" }
+                          backfillMutex.withLock {
+                            val symbols =
+                              normalizeSymbols(
+                                feed.config.desiredSymbolsByChannel(symbolsTracker.refresh().symbols)["bars"].orEmpty(),
+                                feed.config.symbolAllowlist,
+                              )
+                            val timeoutMs =
+                              if (barRecovery.isFullScanDue(Instant.ofEpochMilli(nowMs()), symbols.toSet())) {
+                                BAR_FULL_RECOVERY_TIMEOUT_MS
+                              } else {
+                                BAR_INCREMENTAL_RECOVERY_TIMEOUT_MS
+                              }
+                            val completed =
+                              withTimeoutOrNull(timeoutMs) {
+                                reconcileBars(recoveryProducer, feed.sequence, symbols)
+                                true
+                              }
+                            if (completed == null) logger.warn { "bar recovery timed out; unacknowledged bars remain pending" }
+                          }
                         } catch (error: CancellationException) {
                           throw error
                         } catch (error: Exception) {
@@ -466,7 +521,7 @@ class ForwarderApp(
                     null
                   }
                 try {
-                  streamMarketDataLoop(producer, feed, symbolsTracker)
+                  streamMarketDataLoop(producer, recoveryProducer, feed, symbolsTracker)
                 } finally {
                   barBackfill?.cancel()
                 }
@@ -525,6 +580,10 @@ class ForwarderApp(
           tradeUpdatesReady.set(false)
           kafkaReady.set(false)
           iexRelay?.stop()
+          if (backfillProducer != null && backfillProducer !== producer) {
+            runCatching { backfillProducer.flush() }
+            runCatching { backfillProducer.close() }
+          }
           runCatching { producer.flush() }
           runCatching { producer.close() }
           runCatching { httpClient.close() }
@@ -588,6 +647,7 @@ class ForwarderApp(
 
   private suspend fun streamMarketDataLoop(
     producer: KafkaProducer<String, String>,
+    recoveryProducer: KafkaProducer<String, String>,
     feed: MarketDataFeedRuntimeState,
     symbolsTracker: SymbolsTracker,
   ) {
@@ -596,7 +656,7 @@ class ForwarderApp(
       var proxyTunnelRetry = false
       try {
         ensureKafkaReady(producer, feed)
-        streamMarketDataSession(producer, feed, symbolsTracker) {
+        streamMarketDataSession(producer, recoveryProducer, feed, symbolsTracker) {
           attempt = 0
         }
       } catch (e: SipAdmissionRejected) {
@@ -688,6 +748,7 @@ class ForwarderApp(
 
   private suspend fun streamMarketDataSession(
     producer: KafkaProducer<String, String>,
+    recoveryProducer: KafkaProducer<String, String>,
     feed: MarketDataFeedRuntimeState,
     symbolsTracker: SymbolsTracker,
     onReady: () -> Unit,
@@ -698,7 +759,7 @@ class ForwarderApp(
         async {
           val relay = iexRelay?.takeIf { feed === coreMarketDataFeed }
           try {
-            receiveMarketDataSession(producer, feed, symbolsTracker, { established.complete(Unit) }, onReady, relay)
+            receiveMarketDataSession(producer, recoveryProducer, feed, symbolsTracker, { established.complete(Unit) }, onReady, relay)
           } finally {
             relay?.disconnected()
           }
@@ -715,6 +776,7 @@ class ForwarderApp(
 
   private suspend fun receiveMarketDataSession(
     producer: KafkaProducer<String, String>,
+    recoveryProducer: KafkaProducer<String, String>,
     feed: MarketDataFeedRuntimeState,
     symbolsTracker: SymbolsTracker,
     onEstablished: () -> Unit,
@@ -963,7 +1025,12 @@ class ForwarderApp(
       val tradesBackfill =
         if (feed.config.core) {
           launch {
-            maybeBackfillTrades(producer, feed.sequence, initialSymbolsByChannel["trades"].orEmpty())
+            if (startupBackfillGraceMs > 0) {
+              withTimeoutOrNull(startupBackfillGraceMs) {
+                coreStartupSettled.await()
+              }
+            }
+            maybeBackfillTrades(recoveryProducer, feed.sequence, initialSymbolsByChannel["trades"].orEmpty())
           }
         } else {
           null
@@ -1002,7 +1069,7 @@ class ForwarderApp(
                 )
               }
               if (feed.config.core) {
-                maybeBackfillTrades(producer, feed.sequence, desired)
+                maybeBackfillTrades(recoveryProducer, feed.sequence, desired)
               }
             }
           }
@@ -1102,6 +1169,9 @@ class ForwarderApp(
                 }
                 subscribedOk = wsStatus.subscriptionOk
                 updateWsReady()
+                if (feed.config.core && subscribedOk) {
+                  coreStartupSettled.complete(Unit)
+                }
                 if (subscribedOk) {
                   share?.afterPrimaryAck()?.let { additional -> applySubscribeByChannel(additional) }
                 }
@@ -1394,45 +1464,83 @@ class ForwarderApp(
     if (!config.enableBarsBackfill) return
     val barsTopic = config.topics.bars1m ?: return
     if (symbols.isEmpty()) return
+    val source =
+      BarRecoverySourceIdentity(
+        topic = barsTopic,
+        feed = config.alpacaFeed,
+        equityFeed = coreMarketDataFeed.config.equityFeed,
+        sipUniverse = coreMarketDataFeed.config.sipUniverse,
+      )
     val result =
-      withContext(Dispatchers.IO) {
-        barRecovery.reconcile(
+      withContext(backfillDispatcher) {
+        barRecovery.reconcileBatch(
           now = Instant.ofEpochMilli(nowMs()),
           symbols = symbols.toSet(),
+          seed = { window, missingSymbols ->
+            readRetainedBarsForRecovery(
+              consumerFactory = { recoveryConsumerFactory(config, "bar-recovery") },
+              source = source,
+              window = window,
+              symbols = missingSymbols,
+              json = json,
+              pollPacingMs = retainedReadPacingMs,
+            ).values
+          },
           fetch = { window -> fetchBackfillBars(symbols, window) },
-          publish = { bar ->
-            val eventTime = Instant.parse(bar.timestamp)
-            val env =
-              Envelope(
-                ingestTs = Instant.ofEpochMilli(nowMs()),
-                eventTs = eventTime,
-                feed = config.alpacaFeed,
-                channel = "bars",
-                symbol = bar.symbol,
-                seq = seq.next("bars:${bar.symbol}"),
-                payload = json.encodeToJsonElement(AlpacaBar.serializer(), bar),
-                provider = "alpaca",
-                marketSession = classifyMarketSession(eventTime).id,
-                delayClass = coreMarketDataFeed.config.equityFeed?.let { marketDataDelayClass(it, "bars").id },
-                isFinal = true,
-                source = "rest",
-                version = 2,
-              )
-            recordLag(env, coreMarketDataFeed)
-            val delivered = CompletableDeferred<Unit>()
-            // Stay on the recovery dispatcher so undispatched batches preserve send order.
-            runInterruptible {
-              sendKafka(producer, barsTopic, env, "bars", coreMarketDataFeed, onCompletion = { error ->
-                if (error == null) delivered.complete(Unit) else delivered.completeExceptionally(error)
-              })
+          publishBatch = { batch ->
+            val deliveries = ArrayList<CompletableDeferred<Unit>>(batch.size)
+            for (bar in batch) {
+              currentCoroutineContext().ensureActive()
+              val eventTime = Instant.parse(bar.timestamp)
+              val env =
+                Envelope(
+                  ingestTs = Instant.ofEpochMilli(nowMs()),
+                  eventTs = eventTime,
+                  feed = config.alpacaFeed,
+                  channel = "bars",
+                  symbol = bar.symbol,
+                  seq = seq.next("bars:${bar.symbol}"),
+                  payload = json.encodeToJsonElement(AlpacaBar.serializer(), bar),
+                  provider = "alpaca",
+                  marketSession = classifyMarketSession(eventTime).id,
+                  delayClass = coreMarketDataFeed.config.equityFeed?.let { marketDataDelayClass(it, "bars").id },
+                  isFinal = true,
+                  source = "rest",
+                  version = 2,
+                )
+              recordLag(env, coreMarketDataFeed)
+              val delivered = CompletableDeferred<Unit>()
+              // Stay on the recovery dispatcher so undispatched batches preserve send order.
+              runInterruptible {
+                sendBackfillKafka(
+                  producer = producer,
+                  topic = barsTopic,
+                  env = env,
+                  deliveredBarPayload = BarMarketPayload.from(bar),
+                  onCompletion = { error ->
+                    if (error == null) delivered.complete(Unit) else delivered.completeExceptionally(error)
+                  },
+                )
+              }
+              deliveries += delivered
             }
-            delivered.await()
+            var firstFailure: Throwable? = null
+            for (delivered in deliveries) {
+              try {
+                delivered.await()
+              } catch (error: CancellationException) {
+                throw error
+              } catch (error: Throwable) {
+                if (firstFailure == null) firstFailure = error
+              }
+            }
+            if (firstFailure != null) throw firstFailure
           },
         )
       }
     logger.info {
-      "bar recovery checked=${result.observed} published=${result.published} feed=${config.alpacaFeed} " +
-        "start=${result.window.start} end=${result.window.end}"
+      "bar recovery checked=${result.observed} published=${result.published} seeded=${result.seeded} " +
+        "feed=${config.alpacaFeed} start=${result.window.start} end=${result.window.end}"
     }
   }
 
@@ -1442,81 +1550,176 @@ class ForwarderApp(
     symbols: List<String>,
   ) {
     if (!config.enableTradesBackfill) return
-    if (symbols.isEmpty()) return
-    if (!coreMarketDataFeed.tradesBackfillDone.compareAndSet(false, true)) return
+    val normalizedSymbols = symbols.map { it.trim().uppercase() }.filter { it.isNotEmpty() }.distinct()
+    if (normalizedSymbols.isEmpty()) return
+    if (coreMarketDataFeed.tradesBackfillDone.get()) return
 
-    try {
-      val requestNow = Instant.ofEpochMilli(nowMs())
-      val trades = fetchBackfillTrades(symbols)
-      if (trades.isEmpty()) {
-        logger.warn {
-          "trades backfill returned 0 records lookback_hours=${config.tradesBackfillLookbackHours} " +
-            "feed=${config.alpacaFeed} end=$requestNow"
-        }
-        return
-      }
-
-      logger.info {
-        "trades backfill sending ${trades.size} records lookback_hours=${config.tradesBackfillLookbackHours} " +
-          "feed=${config.alpacaFeed} end=$requestNow"
-      }
-      trades
-        .sortedBy { it.timestamp }
-        .forEach { trade ->
-          val eventTime = Instant.parse(trade.timestamp)
-          val env =
-            Envelope(
-              ingestTs = Instant.now(),
-              eventTs = eventTime,
+    backfillMutex.withLock {
+      if (!coreMarketDataFeed.tradesBackfillDone.compareAndSet(false, true)) return
+      try {
+        withContext(backfillDispatcher) {
+          val requestNow = Instant.ofEpochMilli(nowMs())
+          val startedAt = processStartedAt.get() ?: requestNow
+          val lookbackStart = requestNow.minus(Duration.ofHours(config.tradesBackfillLookbackHours))
+          val lookbackWindow = AlpacaBarsBackfillWindow(lookbackStart, requestNow)
+          val source =
+            TradeRecoverySourceIdentity(
+              topic = config.topics.trades,
               feed = config.alpacaFeed,
-              channel = "trades",
-              symbol = trade.symbol,
-              seq = seq.next("trades:${trade.symbol}"),
-              payload = json.encodeToJsonElement(AlpacaTrade.serializer(), trade),
-              provider = "alpaca",
-              marketSession = classifyMarketSession(eventTime).id,
-              delayClass = coreMarketDataFeed.config.equityFeed?.let { marketDataDelayClass(it, "trades").id },
-              isFinal = true,
-              source = "rest",
-              version = 2,
+              equityFeed = coreMarketDataFeed.config.equityFeed,
+              sipUniverse = coreMarketDataFeed.config.sipUniverse,
             )
-          recordLag(env, coreMarketDataFeed)
-          sendKafka(producer, config.topics.trades, env, "trades", coreMarketDataFeed)
+          val seed =
+            try {
+              readRetainedTradesForRecovery(
+                consumerFactory = { recoveryConsumerFactory(config, "trade-recovery") },
+                source = source,
+                lookbackWindow = lookbackWindow,
+                processStartedAt = startedAt,
+                symbols = normalizedSymbols.toSet(),
+                json = json,
+                pollPacingMs = retainedReadPacingMs,
+              )
+            } catch (error: CancellationException) {
+              throw error
+            } catch (error: Exception) {
+              logger.warn(error) { "Retained Kafka trades unavailable; continuing full bounded trades backfill" }
+              RetainedTradesSeed()
+            }
+          val minPriorEvent =
+            normalizedSymbols
+              .mapNotNull { seed.latestPriorEventBySymbol[it] }
+              .takeIf { it.size == normalizedSymbols.size }
+              ?.minOrNull()
+          val effectiveStart =
+            if (minPriorEvent != null) {
+              maxOf(lookbackStart, minPriorEvent.minus(TRADE_BACKFILL_OVERLAP))
+            } else {
+              lookbackStart
+            }
+          val trades = fetchBackfillTrades(normalizedSymbols, effectiveStart, requestNow)
+          if (trades.isEmpty()) {
+            startupLiveTrades.clear()
+            deliveredBackfillTrades.clear()
+            logger.warn {
+              "trades backfill returned 0 records seeded=${seed.scannedRecords} " +
+                "lookback_hours=${config.tradesBackfillLookbackHours} feed=${config.alpacaFeed} " +
+                "start=$effectiveStart end=$requestNow"
+            }
+            return@withContext
+          }
+          val pending =
+            trades
+              .filter { trade ->
+                val identity = TradeIdentity.from(trade)
+                !seed.isKnown(trade) &&
+                  (identity == null || (identity !in startupLiveTrades && identity !in deliveredBackfillTrades))
+              }.sortedWith(compareBy({ parseAlpacaEventInstant(it.timestamp) ?: Instant.EPOCH }, { it.id ?: Long.MIN_VALUE }))
+          val chunks = pending.chunked(TRADE_BACKFILL_BATCH_SIZE)
+          var published = 0
+          for ((index, chunk) in chunks.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            val deliveries = ArrayList<CompletableDeferred<Unit>>(chunk.size)
+            for (trade in chunk) {
+              currentCoroutineContext().ensureActive()
+              val eventTime = Instant.parse(trade.timestamp)
+              val identity = TradeIdentity.from(trade)
+              val env =
+                Envelope(
+                  ingestTs = Instant.ofEpochMilli(nowMs()),
+                  eventTs = eventTime,
+                  feed = config.alpacaFeed,
+                  channel = "trades",
+                  symbol = trade.symbol,
+                  seq = seq.next("trades:${trade.symbol}"),
+                  payload = json.encodeToJsonElement(AlpacaTrade.serializer(), trade),
+                  provider = "alpaca",
+                  marketSession = classifyMarketSession(eventTime).id,
+                  delayClass = coreMarketDataFeed.config.equityFeed?.let { marketDataDelayClass(it, "trades").id },
+                  isFinal = true,
+                  source = "rest",
+                  version = 2,
+                )
+              recordLag(env, coreMarketDataFeed)
+              val delivered = CompletableDeferred<Unit>()
+              runInterruptible {
+                sendBackfillKafka(
+                  producer = producer,
+                  topic = config.topics.trades,
+                  env = env,
+                  tradeIdentity = identity,
+                  onCompletion = { error ->
+                    if (error == null) delivered.complete(Unit) else delivered.completeExceptionally(error)
+                  },
+                )
+              }
+              deliveries += delivered
+            }
+            var firstFailure: Throwable? = null
+            for (delivered in deliveries) {
+              try {
+                delivered.await()
+              } catch (error: CancellationException) {
+                throw error
+              } catch (error: Throwable) {
+                if (firstFailure == null) firstFailure = error
+              }
+            }
+            if (firstFailure != null) throw firstFailure
+            published += chunk.size
+            if (backfillBatchPacingMs > 0 && index + 1 < chunks.size) {
+              delay(backfillBatchPacingMs)
+            }
+          }
+          startupLiveTrades.clear()
+          deliveredBackfillTrades.clear()
+          logger.info {
+            "trades backfill checked=${trades.size} published=$published seeded=${seed.scannedRecords} " +
+              "lookback_hours=${config.tradesBackfillLookbackHours} feed=${config.alpacaFeed} " +
+              "start=$effectiveStart end=$requestNow"
+          }
         }
-    } catch (e: Exception) {
-      coreMarketDataFeed.tradesBackfillDone.set(false)
-      currentCoroutineContext().ensureActive()
-      logger.warn(e) { "trades backfill failed; will retry when symbols refresh" }
+      } catch (e: Exception) {
+        coreMarketDataFeed.tradesBackfillDone.set(false)
+        currentCoroutineContext().ensureActive()
+        logger.warn(e) { "trades backfill failed; will retry when symbols refresh" }
+      }
     }
   }
 
-  private suspend fun fetchBackfillTrades(symbols: List<String>): List<AlpacaTrade> {
+  private suspend fun fetchBackfillTrades(
+    symbols: List<String>,
+    start: Instant,
+    requestNow: Instant,
+  ): List<AlpacaTrade> {
     if (symbols.isEmpty()) return emptyList()
     val trades = mutableListOf<AlpacaTrade>()
     for (chunk in symbols.chunked(config.subscribeBatchSize)) {
       if (trades.size >= config.tradesBackfillMaxRecords) break
       val remaining = config.tradesBackfillMaxRecords - trades.size
-      trades += fetchBackfillTradesChunk(chunk, remaining)
+      trades += fetchBackfillTradesChunk(chunk, start, requestNow, remaining)
     }
     return trades
   }
 
   private suspend fun fetchBackfillTradesChunk(
     symbols: List<String>,
+    start: Instant,
+    requestNow: Instant,
     maxRecords: Int,
   ): List<AlpacaTrade> {
     if (symbols.isEmpty() || maxRecords <= 0) return emptyList()
     val url = alpacaTradesBackfillUrl(config)
-    val requestNow = Instant.ofEpochMilli(nowMs())
     val trades = mutableListOf<AlpacaTrade>()
     var pageToken: String? = null
+    val pages = mutableSetOf<String>()
 
     do {
-      val query = alpacaTradesBackfillQuery(config, symbols, requestNow, pageToken)
+      val query = alpacaTradesBackfillQuery(config, symbols, requestNow, pageToken, start)
       val response =
         decodeAlpacaTradesResponse(
           rest
-            .get(url) {
+            .get(url, priority = RestRequestPriority.BACKFILL) {
               parameter("symbols", query.symbols)
               parameter("start", query.start)
               parameter("end", query.end)
@@ -1545,6 +1748,7 @@ class ForwarderApp(
       }
       trades += pageTrades.take(remaining)
       pageToken = response.nextPageToken
+      require(pageToken == null || pages.add(pageToken)) { "trade recovery response repeats a page token" }
     } while (pageToken != null && trades.size < maxRecords)
 
     return trades
@@ -1575,7 +1779,7 @@ class ForwarderApp(
       val response =
         decodeAlpacaBarsResponse(
           rest
-            .get(url) {
+            .get(url, priority = RestRequestPriority.BACKFILL) {
               parameter("symbols", query.symbols)
               parameter("timeframe", query.timeframe)
               parameter("start", query.start)
@@ -1750,8 +1954,31 @@ class ForwarderApp(
 
     val topic = feed.config.topicFor(env.channel) ?: return null
 
+    val deliveredBarPayload =
+      when (msg) {
+        is AlpacaBar -> BarMarketPayload.from(msg)
+        is AlpacaUpdatedBar -> BarMarketPayload.from(msg)
+        else -> null
+      }
+    val startupTradeIdentity =
+      if (config.enableTradesBackfill && feed === coreMarketDataFeed && !coreMarketDataFeed.tradesBackfillDone.get() &&
+        msg is AlpacaTrade
+      ) {
+        TradeIdentity.from(msg)
+      } else {
+        null
+      }
     val serializedSequence = feed.channelFreshness.recordSerializedEvent(env.channel, env.symbol)
-    sendKafka(producer, topic, env, env.channel, feed, serializedSequence)
+    sendKafka(
+      producer = producer,
+      topic = topic,
+      env = env,
+      marketDataChannel = env.channel,
+      feed = feed,
+      serializedSequence = serializedSequence,
+      deliveredBarPayload = deliveredBarPayload,
+      startupTradeIdentity = startupTradeIdentity,
+    )
     return env.channel
   }
 
@@ -1762,30 +1989,40 @@ class ForwarderApp(
     marketDataChannel: String? = null,
     feed: MarketDataFeedRuntimeState? = null,
     serializedSequence: Long? = null,
+    deliveredBarPayload: BarMarketPayload? = null,
+    startupTradeIdentity: TradeIdentity? = null,
     onCompletion: ((Exception?) -> Unit)? = null,
   ) {
     val delivery = kafkaDeliveryObservation(env, marketDataChannel)
     // Kafka retains callbacks until delivery completes. Capture only the acknowledgement
-    // identity, never the decoded envelope/payload while the producer is backpressured.
-    val deliveredBar =
-      if (config.enableBarsBackfill && feed === coreMarketDataFeed && env.channel in listOf("bars", "updatedBars")) {
+    // identity and market payload, never the decoded envelope/payload while the producer is backpressured.
+    val barIdentity =
+      if (config.enableBarsBackfill && feed === coreMarketDataFeed && deliveredBarPayload != null && env.isFinal) {
         BarIdentity(env.symbol, env.eventTs)
       } else {
         null
       }
+    val ingestedAt = env.ingestTs
     val sipUniverse = feed?.config?.sipUniverse
     val payload = sipUniverse?.encodeSipKafkaEnvelope(json, env) ?: json.encodeToString(env)
     val record = ProducerRecord(topic, env.symbol, payload)
     val start = System.nanoTime()
     try {
-      producer.send(record) { _, exception ->
+      producer.send(record) { metadata, exception ->
         val elapsed = Duration.ofNanos(System.nanoTime() - start)
         metrics.recordKafkaLatency(elapsed)
         if (exception != null) {
           metrics.kafkaSendErrors.increment()
           recordKafkaFailure(exception, topic, feed)
         } else {
-          deliveredBar?.let { barRecovery.recordDelivered(it.symbol, it.eventAt) }
+          if (barIdentity != null && deliveredBarPayload != null) {
+            metadata?.barRevision(ingestedAt)?.let { revision ->
+              barRecovery.recordDelivered(DeliveredBar(barIdentity, deliveredBarPayload, revision))
+            }
+          }
+          if (startupTradeIdentity != null && !coreMarketDataFeed.tradesBackfillDone.get()) {
+            startupLiveTrades.add(startupTradeIdentity)
+          }
           metrics.recordKafkaProduceSuccess(topic)
           feed?.channelFreshness?.recordKafkaSuccess(
             delivery.channel,
@@ -1805,6 +2042,62 @@ class ForwarderApp(
       onCompletion?.invoke(e)
     }
   }
+
+  private fun sendBackfillKafka(
+    producer: KafkaProducer<String, String>,
+    topic: String,
+    env: Envelope<JsonElement>,
+    deliveredBarPayload: BarMarketPayload? = null,
+    tradeIdentity: TradeIdentity? = null,
+    onCompletion: ((Exception?) -> Unit)? = null,
+  ) {
+    // Keep live readiness isolated from backfill delivery failures while retaining only lightweight ack identity.
+    val barIdentity =
+      if (config.enableBarsBackfill && deliveredBarPayload != null && env.isFinal) {
+        BarIdentity(env.symbol, env.eventTs)
+      } else {
+        null
+      }
+    val ingestedAt = env.ingestTs
+    val sipUniverse = coreMarketDataFeed.config.sipUniverse
+    val payload = sipUniverse?.encodeSipKafkaEnvelope(json, env) ?: json.encodeToString(env)
+    val record = ProducerRecord(topic, env.symbol, payload)
+    val start = System.nanoTime()
+    try {
+      producer.send(record) { metadata, exception ->
+        val elapsed = Duration.ofNanos(System.nanoTime() - start)
+        metrics.recordKafkaLatency(elapsed)
+        if (exception != null) {
+          val errorClass = ReadinessClassifier.classifyKafkaFailure(exception, KafkaFailureContext.Produce)
+          metrics.kafkaSendErrors.increment()
+          metrics.recordKafkaProduceError(topic, errorClass)
+          logger.warn(exception) { "kafka backfill send failure topic=$topic error_class=${errorClass.id}" }
+        } else {
+          if (barIdentity != null && deliveredBarPayload != null) {
+            metadata?.barRevision(ingestedAt)?.let { revision ->
+              barRecovery.recordDelivered(DeliveredBar(barIdentity, deliveredBarPayload, revision))
+            }
+          }
+          if (tradeIdentity != null) {
+            deliveredBackfillTrades.add(tradeIdentity)
+          }
+          metrics.recordKafkaProduceSuccess(topic)
+        }
+        onCompletion?.invoke(exception)
+      }
+    } catch (e: Exception) {
+      val elapsed = Duration.ofNanos(System.nanoTime() - start)
+      metrics.recordKafkaLatency(elapsed)
+      val errorClass = ReadinessClassifier.classifyKafkaFailure(e, KafkaFailureContext.Produce)
+      metrics.kafkaSendErrors.increment()
+      metrics.recordKafkaProduceError(topic, errorClass)
+      logger.warn(e) { "kafka backfill enqueue failure topic=$topic error_class=${errorClass.id}" }
+      onCompletion?.invoke(e)
+    }
+  }
+
+  private fun RecordMetadata.barRevision(ingestedAt: Instant): BarRevision? =
+    if (hasOffset()) BarRevision(ingestedAt, partition(), offset()) else null
 
   private fun recordLag(
     env: Envelope<*>,

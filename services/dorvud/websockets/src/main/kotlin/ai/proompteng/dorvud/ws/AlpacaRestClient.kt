@@ -21,6 +21,12 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
+
+internal enum class RestRequestPriority {
+  REALTIME,
+  BACKFILL,
+}
 
 internal class AlpacaRestClient(
   private val config: ForwarderConfig,
@@ -29,26 +35,54 @@ internal class AlpacaRestClient(
 ) {
   private val requests = Mutex()
   private val inFlight = Semaphore(3)
+  private val backfillInFlight = Semaphore(1)
+  private val realtimeWaiters = AtomicInteger(0)
   private var nextRequestAtMs = 0L
 
   suspend fun get(
     url: String,
+    priority: RestRequestPriority = RestRequestPriority.REALTIME,
+    configure: HttpRequestBuilder.() -> Unit,
+  ): String =
+    when (priority) {
+      RestRequestPriority.REALTIME -> getWithPriority(url, priority, configure)
+      RestRequestPriority.BACKFILL -> backfillInFlight.withPermit { getWithPriority(url, priority, configure) }
+    }
+
+  private suspend fun getWithPriority(
+    url: String,
+    priority: RestRequestPriority,
     configure: HttpRequestBuilder.() -> Unit,
   ): String =
     inFlight.withPermit {
-      while (true) {
-        val wait =
-          requests.withLock {
-            val now = nowMs()
-            if (now >= nextRequestAtMs) {
-              nextRequestAtMs = now + 500
-              0L
-            } else {
-              nextRequestAtMs - now
-            }
+      if (priority == RestRequestPriority.REALTIME) {
+        realtimeWaiters.incrementAndGet()
+      }
+      try {
+        var backfillYields = 0
+        while (true) {
+          if (priority == RestRequestPriority.BACKFILL && realtimeWaiters.get() > 0 && backfillYields < 4) {
+            backfillYields++
+            delay(50)
+            continue
           }
-        if (wait == 0L) break
-        delay(wait)
+          val wait =
+            requests.withLock {
+              val now = nowMs()
+              if (now >= nextRequestAtMs) {
+                nextRequestAtMs = now + 500
+                0L
+              } else {
+                nextRequestAtMs - now
+              }
+            }
+          if (wait == 0L) break
+          delay(wait)
+        }
+      } finally {
+        if (priority == RestRequestPriority.REALTIME) {
+          realtimeWaiters.decrementAndGet()
+        }
       }
       // Reserve dispatch capacity before HTTP. A slow quote must not hold a completed bar behind its response.
       try {
