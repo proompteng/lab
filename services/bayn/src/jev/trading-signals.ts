@@ -500,6 +500,7 @@ const jevBarSignalFor = (
   snapshot: StrategyMarketSnapshot,
   symbol: string,
   index: SnapshotSignalIndex = signalIndexFor(snapshot),
+  observedXenon = false,
 ) =>
   Result.gen(function* () {
     const manifest = snapshot.manifest
@@ -507,7 +508,31 @@ const jevBarSignalFor = (
     const series = indexedBarsBySymbol(snapshot, index).get(symbol)
     if (!index.symbols.has(symbol) || rolling === undefined || series === undefined || series.bars.length === 0)
       return yield* unavailable('Jev benchmark requires verified rolling features and completed bars')
-    const { bars, eventMs } = series
+    const { bars: rawBars, eventMs: rawEventMs } = series
+    const rangeEndMs = index.rangeEndMs
+    let bars: readonly SnapshotBar[] = rawBars
+    let eventMs: readonly number[] = rawEventMs
+    if (observedXenon) {
+      const filteredBars: SnapshotBar[] = []
+      const filteredEventMs: number[] = []
+      for (let i = 0; i < rawBars.length; i += 1) {
+        const bar = rawBars[i]!
+        const ms = rawEventMs[i]!
+        if (
+          bar.final &&
+          ms >= index.rangeStartMs &&
+          ms < rangeEndMs &&
+          observedIexTime(bar, symbol, index) === millisecondsAsNanos(ms)
+        ) {
+          filteredBars.push(bar)
+          filteredEventMs.push(ms)
+        }
+      }
+      if (filteredBars.length === 0)
+        return yield* unavailable('Jev benchmark requires verified rolling features and completed bars')
+      bars = filteredBars
+      eventMs = filteredEventMs
+    }
     const technical = index.technicalBySymbol.get(symbol)
     const recordedTechnicalValues = isCryptoMarketFeature(rolling.value)
       ? rolling.value.material.technical
@@ -521,7 +546,6 @@ const jevBarSignalFor = (
               { status: scalar.status, value: scalar.value === null ? null : Number(scalar.value) / 1_000_000 },
             ]),
           )
-    const rangeEndMs = index.rangeEndMs
     const equityMaxWindowMs = marketHistoryMinutes[MarketKind.Equity] * 60_000
     const chartWindowStartMs =
       manifest.feed !== 'us' && rangeEndMs - index.rangeStartMs > equityMaxWindowMs
@@ -601,12 +625,17 @@ const jevBarSignalFor = (
 export const jevSignalFor = (snapshot: StrategyMarketSnapshot, symbol: string) =>
   indexedSignalFor(snapshot, symbol, signalIndexFor(snapshot))
 
-const indexedSignalFor = (snapshot: StrategyMarketSnapshot, symbol: string, index: SnapshotSignalIndex) =>
+const indexedSignalFor = (
+  snapshot: StrategyMarketSnapshot,
+  symbol: string,
+  index: SnapshotSignalIndex,
+  observedXenon = false,
+) =>
   Result.gen(function* () {
     const manifest = snapshot.manifest
     if (index.exclusionsBySymbol.has(symbol))
       return yield* unavailable('Jev signal subject is excluded or outside the verified snapshot')
-    const base = yield* jevBarSignalFor(snapshot, symbol, index)
+    const base = yield* jevBarSignalFor(snapshot, symbol, index, observedXenon)
     const quote = snapshot.latestQuotes[symbol]
     const trade = indexedLatestTrades(snapshot, index).get(symbol)
     if (quote === undefined || (trade === undefined && !usesOptionalTradeEvidence(manifest, symbol)))
@@ -751,7 +780,7 @@ const indexedRequestMaterial = (
       return yield* unavailable(
         'Model inference is restricted to flat entry observations; held positions use their bound exit policy',
       )
-    const candidate = yield* indexedSignalFor(snapshot, symbol, index)
+    const candidate = yield* indexedSignalFor(snapshot, symbol, index, observedXenon)
     const { calendar, sessionDate } = snapshot.manifest
     const continuous = isContinuousMarket(calendar)
     // Legacy request hashes include the wider IEX capture envelope.

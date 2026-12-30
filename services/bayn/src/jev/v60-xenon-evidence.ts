@@ -227,6 +227,7 @@ export const matchesObservedXenonEvidence = (
       {
         symbol,
         side,
+        windowStartMs: sessionStartMs,
         windowEndMs: endMs,
         observedAtMs: observedMs,
         lastBarAtMs: iexLastBarAtMs,
