@@ -36,7 +36,8 @@ import {
   type XenonFundingObservation,
 } from './xenon-orders'
 import { indexedXenonPeers } from './trading-signals'
-import { independentXenonChoices } from './xenon-concentration'
+import type { XenonHistory } from './xenon-history'
+import { heldCovariance, independentXenonChoices } from './xenon-concentration'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { isTradeAnchoredEntryPolicyV2 } from './trade-anchored-entry'
 import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
@@ -113,7 +114,10 @@ export const fundV59Order = (
 }
 
 export const selectFundedXenonBasket = (
-  observation: XenonFundingObservation & { readonly xenonFilledSymbols?: readonly string[] },
+  observation: XenonFundingObservation & {
+    readonly xenonFilledSymbols?: readonly string[]
+    readonly xenonHistory?: XenonHistory
+  },
   capacity: Capacity,
   plan: Result.Result.Success<ReturnType<typeof evaluateXenonPlanWithFullBasket>>,
   lookup: (symbol: string) => { readonly request: V59XenonJevRequest; readonly rawResponse: unknown } | undefined,
@@ -803,11 +807,21 @@ export const selectFundedXenonBasket = (
           ? (order: XenonPlannedEnterOrder) => decisionsBySymbol[order.symbol]!.compositeQualityMicros
           : undefined
       const rank = new Map(basket.admittedOrders.map((order, index) => [order.symbol, index]))
-      const ranked = pending.toSorted((a, b) =>
+      const marginal =
         observedQuality === undefined
-          ? (rank.get(a.symbol) ?? rank.size) - (rank.get(b.symbol) ?? rank.size)
-          : Number(observedQuality(b) - observedQuality(a)),
-      )
+          ? undefined
+          : heldCovariance(
+              observation.xenonHistory,
+              observation.snapshot.manifest.sessionDate,
+              heldPositionBySymbol,
+              pending,
+            )
+      const ranked = pending.toSorted((a, b) => {
+        if (observedQuality === undefined) return (rank.get(a.symbol) ?? rank.size) - (rank.get(b.symbol) ?? rank.size)
+        const difference = observedQuality(b) - observedQuality(a)
+        if (difference !== 0n || marginal === undefined) return Number(difference)
+        return Number(marginal.get(a.symbol)! - marginal.get(b.symbol)!)
+      })
       const choices = fundingChoices(ranked)
       const window = plan.featureContexts[0]
       const directional = rolling || pending.every((order) => order.tag === 'F3_W1B_ETF')
