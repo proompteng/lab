@@ -202,7 +202,15 @@ class RetainedTradesTest {
     val dayOne = Instant.parse("2026-12-29T18:00:00Z")
     val dayTwo = Instant.parse("2026-12-30T18:00:00Z")
     val base = AlpacaTrade(symbol = "NVDA", id = 42L, price = 140.0, size = 10.0, timestamp = dayOne.toString(), exchange = "V")
-    val same = AlpacaTrade(symbol = "nvda", id = 42L, price = 140.0, size = 10.0, timestamp = dayOne.plusSeconds(1).toString(), exchange = "v")
+    val same =
+      AlpacaTrade(
+        symbol = "nvda",
+        id = 42L,
+        price = 140.0,
+        size = 10.0,
+        timestamp = dayOne.plusSeconds(1).toString(),
+        exchange = "v",
+      )
     val otherDay = base.copy(timestamp = dayTwo.toString())
     val otherExchange = base.copy(exchange = "Q")
     assertEquals(TradeIdentity.from(base), TradeIdentity.from(same))

@@ -200,8 +200,28 @@ class BackfillRealTimeIsolationTest {
 
   private val symbols22 =
     listOf(
-      "AAPL", "AMD", "AMZN", "AVGO", "COHR", "CRDO", "GOOGL", "INTC", "IWM", "LITE", "META",
-      "MRVL", "MSFT", "MU", "NFLX", "NVDA", "QQQ", "SMH", "SNDK", "SPY", "TSLA", "WDC",
+      "AAPL",
+      "AMD",
+      "AMZN",
+      "AVGO",
+      "COHR",
+      "CRDO",
+      "GOOGL",
+      "INTC",
+      "IWM",
+      "LITE",
+      "META",
+      "MRVL",
+      "MSFT",
+      "MU",
+      "NFLX",
+      "NVDA",
+      "QQQ",
+      "SMH",
+      "SNDK",
+      "SPY",
+      "TSLA",
+      "WDC",
     )
 
   private val wsQuotes7 = listOf("AAPL", "AMZN", "GOOGL", "META", "MSFT", "NVDA", "QQQ")
