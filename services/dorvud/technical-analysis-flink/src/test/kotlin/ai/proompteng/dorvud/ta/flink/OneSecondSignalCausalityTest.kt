@@ -378,6 +378,137 @@ class OneSecondSignalCausalityTest {
   }
 
   @Test
+  fun `restoring a partial-suffix mid-rebuild savepoint preserves already-published bars`() {
+    val bars =
+      (0..42).map { i ->
+        oneSecondBar(dec29RthStart.plusSeconds(i.toLong()), 140.0 + i * 0.05, volume = 100.0, seq = i.toLong())
+      }
+    val config = FlinkTaConfig.fromEnv()
+    val retainedBars =
+      maxOf(
+        61,
+        signalHistoryLimit(
+          config.vwapWindow,
+          config.realizedVolWindow,
+          Duration.ofSeconds(1),
+        ),
+      )
+    val oracleOutputs =
+      harness().use { oracle ->
+        oracle.open()
+        for (bar in bars) {
+          oracle.setProcessingTime(bar.eventTs.plusSeconds(2).toEpochMilli())
+          oracle.processElement1(StreamRecord(bar))
+        }
+        oracle.extractOutputValues().takeLast(2).map { it.payload }
+      }
+
+    val snapshotTime = dec29RthStart.plusSeconds(43).toEpochMilli()
+    val seeder =
+      object : KeyedCoProcessFunction<String, Envelope<MicroBarPayload>, Envelope<QuotePayload>, Envelope<TaSignalsPayload>>() {
+        private lateinit var canonicalBars: MapState<String, CanonicalSignalBar>
+        private lateinit var inputRevisions: MapState<String, SignalInputRevision>
+        private lateinit var outputRevisions: MapState<String, Long>
+        private lateinit var sessionDate: ValueState<String>
+        private lateinit var accumulator: ValueState<IndicatorAccumulator>
+        private lateinit var pendingRebuild: ValueState<SignalRebuildState>
+        private lateinit var queuedRebuildFrom: ValueState<Instant>
+        private lateinit var rebuildTimer: ValueState<Long>
+
+        override fun open(openContext: OpenContext) {
+          val namespace = "canonical-v3-${signalStateNamespace(Duration.ofSeconds(1), SignalBarTimestampAnchor.END)}"
+          canonicalBars =
+            runtimeContext.getMapState(
+              MapStateDescriptor("$namespace-bars", String::class.java, CanonicalSignalBar::class.java),
+            )
+          inputRevisions =
+            runtimeContext.getMapState(
+              MapStateDescriptor("$namespace-input-revisions", String::class.java, SignalInputRevision::class.java),
+            )
+          outputRevisions =
+            runtimeContext.getMapState(
+              MapStateDescriptor("$namespace-output-revisions", String::class.java, Long::class.java),
+            )
+          sessionDate = runtimeContext.getState(ValueStateDescriptor("$namespace-date", String::class.java))
+          accumulator = runtimeContext.getState(ValueStateDescriptor("$namespace-indicators", IndicatorAccumulator::class.java))
+          pendingRebuild = runtimeContext.getState(ValueStateDescriptor("$namespace-pending-rebuild-v1", SignalRebuildState::class.java))
+          queuedRebuildFrom = runtimeContext.getState(ValueStateDescriptor("$namespace-queued-rebuild-from-v1", Instant::class.java))
+          rebuildTimer = runtimeContext.getState(ValueStateDescriptor("$namespace-rebuild-timer-v1", Long::class.java))
+        }
+
+        override fun processElement1(
+          value: Envelope<MicroBarPayload>,
+          ctx: Context,
+          out: Collector<Envelope<TaSignalsPayload>>,
+        ) {
+          val committed = bars.subList(0, 40)
+          val alreadyPublished = bars[40]
+          val unpublished = bars[41]
+          val mutatedHistorical = bars[0].copy(payload = bars[0].payload.copy(c = 99.0, o = 99.0, h = 99.0, l = 99.0))
+          var acc = IndicatorAccumulator()
+          for (bar in committed) {
+            acc = advanceIndicators(acc, bar.payload, Duration.ofSeconds(1), retainedBars)
+            canonicalBars.put(bar.payload.t.toString(), CanonicalSignalBar(bar, null))
+            inputRevisions.put(bar.payload.t.toString(), SignalInputRevision(bar.ingestTs, bar.seq))
+            outputRevisions.put(bar.payload.t.toString(), bar.ingestTs.toEpochMilli())
+          }
+          canonicalBars.put(mutatedHistorical.payload.t.toString(), CanonicalSignalBar(mutatedHistorical, null))
+          canonicalBars.put(alreadyPublished.payload.t.toString(), CanonicalSignalBar(alreadyPublished, null))
+          inputRevisions.put(alreadyPublished.payload.t.toString(), SignalInputRevision(alreadyPublished.ingestTs, alreadyPublished.seq))
+          outputRevisions.put(alreadyPublished.payload.t.toString(), alreadyPublished.ingestTs.toEpochMilli())
+          canonicalBars.put(unpublished.payload.t.toString(), CanonicalSignalBar(unpublished, null))
+          inputRevisions.put(unpublished.payload.t.toString(), SignalInputRevision(unpublished.ingestTs, unpublished.seq))
+          val canonicalList = listOf(mutatedHistorical) + committed.drop(1) + listOf(alreadyPublished, unpublished)
+          sessionDate.update("2026-12-29")
+          accumulator.update(acc)
+          pendingRebuild.update(
+            SignalRebuildState("2026-12-29", canonicalList.map { CanonicalSignalBar(it, null) }, alreadyPublished.payload.t, index = 41),
+          )
+          queuedRebuildFrom.update(unpublished.payload.t)
+          val scheduledTimer = ctx.timerService().currentProcessingTime() + 1L
+          rebuildTimer.update(scheduledTimer)
+          ctx.timerService().registerProcessingTimeTimer(scheduledTimer)
+        }
+
+        override fun processElement2(
+          value: Envelope<QuotePayload>,
+          ctx: Context,
+          out: Collector<Envelope<TaSignalsPayload>>,
+        ) = Unit
+      }
+
+    val snapshot =
+      KeyedTwoInputStreamOperatorTestHarness(
+        KeyedCoProcessOperator(seeder),
+        KeySelector<Envelope<MicroBarPayload>, String> { it.symbol },
+        KeySelector<Envelope<QuotePayload>, String> { it.symbol },
+        Types.STRING,
+      ).use { h ->
+        h.open()
+        h.setProcessingTime(snapshotTime)
+        h.processElement1(StreamRecord(bars[0]))
+        h.snapshot(1, snapshotTime)
+      }
+
+    harness().use { restored ->
+      restored.initializeState(snapshot)
+      restored.open()
+      restored.setProcessingTime(snapshotTime + 1L)
+      restored.setProcessingTime(bars[42].eventTs.plusSeconds(2).toEpochMilli())
+      restored.processElement1(StreamRecord(bars[42]))
+
+      val actual = restored.extractOutputValues()
+      assertEquals(0, restored.numProcessingTimeTimers(), "saved rebuild timer must be retired")
+      assertEquals(
+        listOf(bars[41].eventTs, bars[42].eventTs),
+        actual.map { it.eventTs },
+        "already-published bar 40 must not be re-emitted",
+      )
+      assertEquals(oracleOutputs, actual.map { it.payload })
+    }
+  }
+
+  @Test
   fun `exact recent duplicate is inert and session rollover rejects prior-session late bars`() {
     val dec29Bars = (0..5).map { i -> oneSecondBar(dec29RthStart.plusSeconds(i.toLong()), 140.0 + i * 0.1, seq = i.toLong()) }
     val dec30Bar0 = oneSecondBar(dec30Open, 150.0, seq = 100L)

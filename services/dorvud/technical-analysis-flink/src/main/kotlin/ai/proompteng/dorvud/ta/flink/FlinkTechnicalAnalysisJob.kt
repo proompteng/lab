@@ -1672,13 +1672,16 @@ internal class TaSignalsFunction(
               currentSession == null || barDate == currentSession
             }
           }.sortedBy { it.envelope.payload.t }
-      var emittedAny = false
+      var advancedAny = false
       for (bar in unemitted) {
-        current = advanceIndicators(current, bar.envelope.payload, barDuration, retainedBars)
-        out.collect(computeSignals(bar, current, timers.currentProcessingTime(), recordOutputRevision = false))
-        emittedAny = true
+        val payload = bar.envelope.payload
+        current = advanceIndicators(current, payload, barDuration, retainedBars)
+        if (outputRevisions.get(payload.t.toString()) == null) {
+          out.collect(computeSignals(bar, current, timers.currentProcessingTime(), recordOutputRevision = false))
+        }
+        advancedAny = true
       }
-      if (emittedAny) accumulator.update(current)
+      if (advancedAny) accumulator.update(current)
       pendingRebuild.clear()
       queuedRebuildFrom.clear()
       closedSessionRebuilds.clear()
