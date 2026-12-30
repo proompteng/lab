@@ -156,6 +156,8 @@ export const makeReconciliation = (
         return {
           reconciliation,
           metrics: comparison.metrics,
+          reentryFills: accounting.reentryFills,
+          equityFees: feeAccounting.equityFees,
           accountingHash,
           riskContext,
           ...(protectiveStopIntentIds.length > 0 ? { protectiveStopIntentIds } : {}),

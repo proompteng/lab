@@ -267,6 +267,13 @@ internal fun barDedupKey(
     else -> null
   }
 
+internal fun quoteDedupKey(
+  message: AlpacaQuote,
+  feed: String,
+): String =
+  "$feed:quotes:${message.symbol}:${message.timestamp}:${message.bidPrice}:${message.bidSize}:" +
+    "${message.askPrice}:${message.askSize}"
+
 @Serializable
 internal data class AlpacaBarsResponse(
   val bars: JsonElement? = null,
@@ -1712,13 +1719,7 @@ class ForwarderApp(
         }
       }
       is AlpacaQuote -> {
-        val dedupKey =
-          if (feed.config.marketType == AlpacaMarketType.OPTIONS) {
-            "${feed.config.feed}:quotes:${msg.symbol}:${msg.timestamp}:${msg.bidPrice}:${msg.bidSize}:" +
-              "${msg.askPrice}:${msg.askSize}"
-          } else {
-            "${feed.config.feed}:quotes:${msg.timestamp}-${msg.symbol}"
-          }
+        val dedupKey = quoteDedupKey(msg, feed.config.feed)
         if (feed.quotesDedup.isDuplicate(dedupKey)) {
           metrics.recordMarketDataDedup(feed.config.feed, "quotes")
           return null

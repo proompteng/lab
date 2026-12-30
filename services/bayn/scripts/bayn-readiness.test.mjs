@@ -1,5 +1,7 @@
 import { expect, test } from 'bun:test'
 import { existsSync, readFileSync } from 'node:fs'
+import { Result } from 'effect'
+import { loadActiveStrategyProtocol } from '../src/strategy.ts'
 import { readiness, readinessWithRetry } from './bayn-readiness.mjs'
 
 const statusUrl = 'http://restate.restate.svc.cluster.local:8080/BaynJevRehearsal/daily/status'
@@ -829,4 +831,69 @@ test('the final evidence read cannot overrun the open deadline, quote age or pro
     }
     await expect(readiness({ ...s, now: undefined, clock: () => now, query })).rejects.toThrow(reason)
   }
+})
+
+test('Wednesday 2026-12-30 V60 cutover preopen fails closed on OBSERVE authority or prior V59 rehearsal revision', async () => {
+  const open = '2026-12-30T14:30:00Z'
+  const ready = sample(open, Date.parse('2026-12-30T13:45:00Z'))
+  ready.rehearsal.nextScheduledFor = '2026-12-31T13:40:00.000Z'
+  expect(await readiness(ready)).toMatchObject({
+    status: 'READY',
+    session: '2026-12-30',
+    revision,
+    executionReadiness: 'PASS',
+    historySymbolDays: 170,
+    providerTransport: { status: 'PASS', scheduled: true },
+  })
+
+  for (const metricName of ['bayn_authority_effective', 'bayn_execution_session_condition']) {
+    const observe = sample(open, Date.parse('2026-12-30T13:45:00Z'))
+    observe.rehearsal.nextScheduledFor = '2026-12-31T13:40:00.000Z'
+    for (const row of observe.metrics.filter((r) => r.metric.__name__ === metricName)) row.value[1] = '0'
+    let sleeps = 0
+    await expect(
+      readinessWithRetry({
+        ...observe,
+        sleep: async () => {
+          sleeps += 1
+        },
+      }),
+    ).rejects.toThrow(metricName)
+    expect(sleeps).toBe(0)
+  }
+
+  for (const patch of [{ sourceRevision: 'c'.repeat(40) }, { probeRevision: 'c'.repeat(40) }]) {
+    const staleRehearsal = sample(open, Date.parse('2026-12-30T13:45:00Z'))
+    staleRehearsal.rehearsal.nextScheduledFor = '2026-12-31T13:40:00.000Z'
+    if (patch.sourceRevision !== undefined) staleRehearsal.rehearsal.sourceRevision = patch.sourceRevision
+    if (patch.probeRevision !== undefined) staleRehearsal.probe.revision = patch.probeRevision
+    let sleeps = 0
+    await expect(
+      readinessWithRetry({
+        ...staleRehearsal,
+        sleep: async () => {
+          sleeps += 1
+        },
+      }),
+    ).rejects.toMatchObject({
+      evidence: {
+        session: '2026-12-30',
+        revision,
+        executionReadiness: 'PASS',
+        providerTransport: { status: 'UNVERIFIED', scheduled: true },
+      },
+    })
+    expect(sleeps).toBe(0)
+  }
+})
+
+test('readiness script constants match the active V60 PAPER protocol contract', () => {
+  const protocol = Result.getOrThrow(loadActiveStrategyProtocol())
+  expect(protocol.schemaVersion).toBe('bayn.jev.protocol.v60')
+  const source = readFileSync(new URL('./bayn-readiness.mjs', import.meta.url), 'utf8')
+  expect(source).toContain(`a.symbolCount === ${protocol.candidateSymbols.length}`)
+  expect(source).toContain(`usage.model === '${protocol.model}'`)
+  const durationLimit = source.match(/durationMs < ([\d_]+)/)
+  expect(durationLimit?.[1]).toBeDefined()
+  expect(Number(durationLimit?.[1]?.replaceAll('_', ''))).toBe(protocol.inferenceValidityMs)
 })

@@ -96,15 +96,16 @@ const inference = Layer.mergeAll(
   }),
 )
 
-const evaluate = ({ plan, source }: PreparedJevBatch) =>
+const evaluate = (batch: PreparedJevBatch) =>
   Effect.gen(function* () {
+    const { plan } = batch
     const dispatches = plan.candidates.flatMap((entry) =>
       entry.status === JevCandidatePlanStatus.Requested
         ? [Result.getOrThrow(makeJevDispatch({ request: entry.request, claimedAt: now() }))]
         : [],
     )
     assert.equal(dispatches.length, scenario === 'first' ? 0 : scenario === 'late' ? 3 : 4, 'Jev requests')
-    const { result } = yield* evaluateAdmittedJevBatch({ plan, dispatches, result: null }, source.payload).pipe(
+    const { result } = yield* evaluateAdmittedJevBatch({ plan, dispatches, result: null }, batch).pipe(
       Effect.provide(inference),
     )
     assert.ok(result)

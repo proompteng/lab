@@ -207,10 +207,10 @@ describe('unbound pre-submission cycle recovery', () => {
       terminalReason: CycleTerminalReason.UnusedEntryExpired,
     })
     const dueAt = '2026-09-18T14:45:02.000Z'
-    const reads: string[] = []
+    const reads: (string | undefined)[] = []
     const candidate = {
       ...context,
-      nextEntryWindowReadiness: (cycleId: string) =>
+      nextEntryWindowReadiness: (cycleId: string | undefined) =>
         Effect.sync(() => {
           reads.push(cycleId)
           return Option.some(consumedWindow(dueAt))

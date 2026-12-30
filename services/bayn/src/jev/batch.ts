@@ -1,11 +1,13 @@
+import { SessionReentryHistorySchema } from './session-reentry-policy'
 import { compositeEntryJudgmentPolicy } from './composite-questions'
 import {
   hasBoxChartProtocol,
   hasRiskSymmetryProtocol,
   hasCompositeEntryProtocol,
+  isJevProtocolV60,
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
-import { v59XenonJevPolicyHash } from './v59-xenon-jev-questions'
+import { v59XenonJevPolicyHash, v60XenonJevPolicyHash } from './v59-xenon-jev-questions'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { makeNativeChartEvidence } from './chart-evidence'
 import { buildChartQuestions, chartPolicyFor } from './chart-questions'
@@ -85,6 +87,7 @@ const PlanBindingSchema = Schema.Struct({
   authorityGenerationHash: Sha256Schema,
   observationHash: Sha256Schema,
   protocolHash: Sha256Schema,
+  sessionReentry: Schema.optionalKey(SessionReentryHistorySchema),
   snapshotId: Sha256Schema,
   observedAt: UtcInstantSchema,
   expiresAt: UtcInstantSchema,
@@ -544,12 +547,13 @@ const hashJevBatchQuestionSet = (
   prepared?: PreparedJevBatchPlan['requests'],
 ) =>
   Result.gen(function* () {
-    const requested = candidates.filter((candidate) => candidate.request !== undefined)
-    if (
-      requested.length > 0 &&
-      requested.every((candidate) => usesXenonJevSystemOneFilter(candidate.request!.request.protocol))
-    )
-      return v59XenonJevPolicyHash
+    const protocols = candidates.flatMap(({ request }) => (request === undefined ? [] : [request.request.protocol]))
+    if (protocols.some(usesXenonJevSystemOneFilter)) {
+      const v60 = protocols.some(isJevProtocolV60)
+      if (!protocols.every((protocol) => usesXenonJevSystemOneFilter(protocol) && isJevProtocolV60(protocol) === v60))
+        return yield* invalid('Jev batch mixes Xenon question sets')
+      return v60 ? v60XenonJevPolicyHash : v59XenonJevPolicyHash
+    }
     const specifications = []
     for (const [index, candidate] of candidates.entries()) {
       if (candidate.request === undefined) continue

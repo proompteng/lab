@@ -275,6 +275,9 @@ describe('architecture DAG and layering invariants', () => {
       'jev/intraday-regime-policy.ts',
       'jev/probability-calibration.ts',
       'jev/risk-parity-sizing.ts',
+      // Only complete frozen fill projections and their exact prior/current split.
+      // Order, position and fee checks run again for every reentry decision.
+      'jev/session-reentry-policy.ts',
       'jev/short-liquidity-gate.ts',
       'jev/trade-anchored-entry.ts',
       'jev/trading-signals.ts',
@@ -312,6 +315,12 @@ describe('architecture DAG and layering invariants', () => {
       'compounding/scorecard-bridge.ts',
       'jev/rolling-xenon-cost-shadow.ts',
       'jev/v59-shadow-context.ts',
+      'jev/v59-rolling-opportunity-gate.ts',
+      'jev/exit-economics.ts',
+      'jev/opening-admission.ts',
+      'intraday-replay/registered-checkout.ts',
+      '../tools/jev/rolling-xenon.ts',
+      '../tools/reports/scorecard/opening-observe.ts',
     ]
     for (const relPath of retiredShadowPaths) {
       expect(existsSync(join(srcRoot, relPath))).toBe(false)

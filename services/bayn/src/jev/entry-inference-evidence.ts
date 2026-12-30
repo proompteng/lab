@@ -1,3 +1,4 @@
+import { types } from 'node:util'
 import { hasBoxChartProtocol, usesXenonJevSystemOneFilter } from './protocol-features'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import {
@@ -8,7 +9,7 @@ import {
 } from './chart-stage-contract'
 import { Result, Schema } from 'effect'
 
-import { canonicalHashV1Result } from '../hash'
+import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { createInternalSlot } from '../internal-brand'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
@@ -17,6 +18,7 @@ import { ChartAssessmentsSchema, type ChartAssessmentsMaterial } from './chart-a
 import {
   decodeJevResponse,
   isPreparedJevRequestObject,
+  isVerifiedJevResponse,
   JevContractError,
   JevFailure,
   JevInferenceSchema,
@@ -35,7 +37,10 @@ import {
   hasFeasibleEntrySource,
   type EntryHandoffMaterial,
   type EntryInferenceCompletion,
+  type EntryStageTransition,
+  type XenonV59EntryHandoff,
 } from './entry-inference'
+import type { JevEvaluationRequest } from './evidence'
 import {
   isPreparedEntryInferenceSource,
   prepareEntryInferenceInput,
@@ -160,6 +165,7 @@ export const makeEntryInferenceCompletionSchema = <S extends Schema.Top>(handoff
       Schema.Struct({ status: Schema.Literal('OMITTED_BY_POLICY') }),
     ]),
   })
+const EntryInferenceCompletionEnvelopeSchema = makeEntryInferenceCompletionSchema(Schema.Unknown)
 export const EntryInferenceCompletionSchema = makeEntryInferenceCompletionSchema(EntryHandoffSchema)
 
 type EntrySource = {
@@ -201,12 +207,68 @@ const decodeXenonV59ReadyHandoffEnvelope = Schema.decodeUnknownResult(
   strictParseOptions,
 )
 
+type XenonV59HandoffBinding = {
+  readonly requestId: string
+  readonly observedAt: string
+}
+
+const authenticatedXenonV59HandoffSlot = createInternalSlot<
+  XenonV59HandoffBinding & { readonly inputHash: string; readonly handoff: XenonV59EntryHandoff }
+>('bayn.jev.authenticatedXenonV59Handoff')
+
+export const authenticateXenonV59EntryHandoff = (
+  source: XenonV59HandoffBinding,
+  inputHash: string,
+  handoff: XenonV59EntryHandoff,
+): XenonV59EntryHandoff => {
+  if (isAuthenticatedXenonV59EntryHandoff(source, inputHash, handoff)) return handoff
+  const target = Object.isExtensible(handoff) ? handoff : Object.assign({}, handoff)
+  authenticatedXenonV59HandoffSlot.attach(target, {
+    requestId: source.requestId,
+    observedAt: source.observedAt,
+    inputHash,
+    handoff: target,
+  })
+  return freezeEvidence(target)
+}
+
+export const isAuthenticatedXenonV59EntryHandoff = (
+  source: XenonV59HandoffBinding,
+  inputHash: string,
+  value: unknown,
+): value is XenonV59EntryHandoff => {
+  if (!isFrozenEvidence(value)) return false
+  const record = authenticatedXenonV59HandoffSlot.get(value)
+  return (
+    record !== undefined &&
+    record.handoff === value &&
+    record.requestId === source.requestId &&
+    record.observedAt === source.observedAt &&
+    record.inputHash === inputHash &&
+    record.handoff.recordedAt >= source.observedAt
+  )
+}
+
+const transitionVerifiedRequestSlot = createInternalSlot<JevEvaluationRequest>('bayn.jev.transitionVerifiedRequest')
+
+export const attachTransitionVerifiedRequest = (
+  transition: EntryStageTransition,
+  request: JevEvaluationRequest,
+): EntryStageTransition => {
+  const target = Object.isExtensible(transition) ? transition : Object.assign({}, transition)
+  return transitionVerifiedRequestSlot.attach(target, request)
+}
+
+export const readTransitionVerifiedRequest = (transition: unknown): JevEvaluationRequest | undefined =>
+  transitionVerifiedRequestSlot.get(transition)
+
 const decodeXenonV59EntryHandoff = (
   source: Omit<EntrySource, 'input'> & { readonly input: EntryInferenceMaterial },
   input: unknown,
   inputHash: string,
 ) =>
   Result.gen(function* () {
+    if (isAuthenticatedXenonV59EntryHandoff(source, inputHash, input)) return input
     const built = yield* buildV59XenonJevRequestFromEntryInput(source.input)
     const maybeReady =
       typeof input === 'object' &&
@@ -231,7 +293,40 @@ const decodeXenonV59EntryHandoff = (
         handoffHash !== (yield* canonicalHashV1Result(material))
       )
         return yield* invalid('Xenon v59 handoff identity or chart binding does not reproduce')
-      return handoff as typeof XenonV59EntryHandoffSchema.Type
+      return authenticateXenonV59EntryHandoff(source, inputHash, handoff as typeof XenonV59EntryHandoffSchema.Type)
+    }
+    const isColdReady =
+      typeof input === 'object' &&
+      input !== null &&
+      'disposition' in input &&
+      typeof input.disposition === 'object' &&
+      input.disposition !== null &&
+      'status' in input.disposition &&
+      input.disposition.status === 'READY'
+    if (isColdReady) {
+      const handoff = yield* decodeXenonV59ReadyHandoffEnvelope(input)
+      const { handoffHash, ...material } = handoff
+      if (
+        handoff.requestId !== source.requestId ||
+        handoff.inputHash !== inputHash ||
+        handoff.visualRequestHash !== built.chartHash ||
+        handoff.recordedAt < source.observedAt ||
+        handoff.disposition.jevRequestHash !== built.jevRequestHash ||
+        types.isProxy(handoff.disposition.jevRequest) ||
+        !canonicalJsonEqualV1(handoff.disposition.jevRequest, built.jevRequest)
+      )
+        return yield* invalid('Xenon v59 handoff identity or chart binding does not reproduce')
+      const normalizedMaterial = {
+        ...material,
+        disposition: {
+          status: 'READY' as const,
+          jevRequest: built.jevRequest,
+          jevRequestHash: built.jevRequestHash,
+        },
+      }
+      if (handoffHash !== (yield* canonicalHashV1Result(normalizedMaterial)))
+        return yield* invalid('Xenon v59 handoff identity or chart binding does not reproduce')
+      return authenticateXenonV59EntryHandoff(source, inputHash, { ...normalizedMaterial, handoffHash })
     }
     const handoff = yield* Schema.decodeUnknownResult(XenonV59EntryHandoffSchema, strictParseOptions)(input)
     const { handoffHash, ...material } = handoff
@@ -250,7 +345,7 @@ const decodeXenonV59EntryHandoff = (
       )
         return yield* invalid('Xenon v59 handoff changes the single-stage Jev request')
     }
-    return handoff
+    return authenticateXenonV59EntryHandoff(source, inputHash, handoff)
   })
 
 const decodeBoxEntryHandoff = (
@@ -580,7 +675,7 @@ export const isAuthenticatedEntryInferenceCompletion = (
 const decodeEntryCompletion = (source: EntrySource, input: unknown, prepared?: PreparedEntryInferenceSource) =>
   Result.gen(function* () {
     const { handoff: rawHandoff, ...completion } = yield* Schema.decodeUnknownResult(
-      EntryInferenceCompletionSchema,
+      EntryInferenceCompletionEnvelopeSchema,
       strictParseOptions,
     )(input)
     const request = prepared ?? (yield* prepareEntryInferenceInput(source.input))
@@ -654,14 +749,15 @@ export const verifyEntryCompletion = <H extends EntryHandoffMaterial>(
     if (outcome.status === 'FAILED') return verified
     const inference = outcome.inference
     const prepared = yield* prepareJevRequest(handoff.disposition.jevRequest)
+    const alreadyVerified = isVerifiedJevResponse(prepared.requestHash, inference.responseHash, inference.response)
     if (
       prepared.requestHash !== handoff.disposition.jevRequestHash ||
       inference.requestHash !== prepared.requestHash ||
       inference.startedAt < handoff.recordedAt ||
       inference.completedAt < inference.startedAt ||
       inference.completedAt > completion.completedAt ||
-      (yield* canonicalHashV1Result(inference.response)) !== inference.responseHash ||
-      Result.isFailure(decodeJevResponse(prepared.request, inference.response))
+      (!alreadyVerified && (yield* canonicalHashV1Result(inference.response)) !== inference.responseHash) ||
+      (!alreadyVerified && Result.isFailure(decodeJevResponse(prepared.request, inference.response)))
     )
       return yield* invalid('Dependent Jev inference differs from the committed request or response')
     return verified

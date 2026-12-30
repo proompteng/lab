@@ -172,6 +172,8 @@ export const adverseClosingQuotePrices = (
           eventAt: quote.eventAt,
           ingestedAt: quote.ingestedAt,
         },
+        bidSize: quote.bidSize,
+        askSize: quote.askSize,
         trade: null,
         maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
         clockSkewAllowanceMs: marketFeatureClockSkewAllowanceMs,

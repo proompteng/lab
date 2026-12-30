@@ -821,6 +821,8 @@ const makeControlledV44Harness = (options: {
         contentHash: Result.getOrThrow(canonicalHashV1Result({ ...material, reconciliationId })),
       }
       return {
+        reentryFills: [],
+        equityFees: [],
         reconciliation,
         metrics: {
           brokerPollAgeMs: 0,
@@ -889,7 +891,7 @@ const makeControlledV44Harness = (options: {
         ingestPositions: () => Effect.succeed({ snapshotId: '2'.repeat(64), eventIds: [], deduplicated: false }),
       }),
       Layer.succeed(FillAccountingStore, {
-        account: () => Effect.die('Unexpected fill accounting'),
+        accountMany: () => Effect.die('Unexpected fill accounting'),
       }),
       Layer.succeed(ValuationStore, {
         hasAccountBaseline: () => Effect.succeed(true),

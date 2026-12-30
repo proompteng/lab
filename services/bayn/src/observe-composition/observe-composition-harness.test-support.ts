@@ -145,7 +145,7 @@ export const unusedExecutionStores: ExecutionStores = {
   completeHistory: forbiddenReconciliation,
   ingest: forbiddenReconciliation,
   ingestPositions: forbiddenReconciliation,
-  account: forbiddenReconciliation,
+  accountMany: forbiddenReconciliation,
   value: forbiddenReconciliation,
   hasAccountBaseline: forbiddenReconciliation,
   retainCashReporting: forbiddenReconciliation,
@@ -524,6 +524,8 @@ export const makeExactReconciliationServices = (maximum: Authority = Authority.O
     marketCalendar: () => unusedRead,
   }
   const persisted: ReconciliationWriteResult = {
+    equityFees: [],
+    reentryFills: [],
     reconciliation: exact.report.reconciliation,
     metrics: exact.report.metrics,
     accountingHash: exact.brokerState.accountingHash,
@@ -535,7 +537,7 @@ export const makeExactReconciliationServices = (maximum: Authority = Authority.O
     completeHistory: () => Effect.succeed(new Set()),
     ingest: () => Effect.succeed({ eventId: '1'.repeat(64), sourceSequence: '1', deduplicated: false }),
     ingestPositions: () => Effect.succeed({ snapshotId: '2'.repeat(64), eventIds: [], deduplicated: false }),
-    account: () => unusedAccounting,
+    accountMany: () => unusedAccounting,
 
     value: () =>
       Effect.succeed({

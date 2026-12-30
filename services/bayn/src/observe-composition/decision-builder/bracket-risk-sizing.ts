@@ -1,16 +1,17 @@
+import { cappedMicros, committedTripleRisk, xenonPaperEntryLimits } from '../../jev/xenon-capital'
 import { Result } from 'effect'
 
 import { OrderSide, OrderType, type NativeProtection } from '../../execution/contracts'
 import { deriveExecutionIntentPricing } from '../../execution/intent-pricing'
 import {
-  bracketEntryRisk,
+  priceBracketEntry,
   heldBracketRisk,
   jevBracketRiskBudgets,
 } from '../../execution/mutation-authority/bracket-risk'
 import { cashSpotLimitTimeInForce } from '../../execution/order-terms'
 import { reconciledOpenProtectionOrders } from '../../execution/reconciled-protection-orders'
 import { MarketKind, instrumentMarket } from '../../instruments'
-import { isJevProtocolV52OrNewer } from '../../jev/protocol-features'
+import { isJevProtocolV52OrNewer, isJevProtocolV60 } from '../../jev/protocol-features'
 import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
 import { quantityScale } from '../../quantity'
 import type { ReconciliationPassResult } from '../../reconciler'
@@ -75,13 +76,16 @@ export const constrainAllocationCapitalByBracketRisk = (
   if (openOrders === null) {
     return Result.fail('Held broker orders do not form verified protection groups')
   }
-  const held = heldBracketRisk(input.reconciliation.brokerState.positions, openOrders)
+  const protocol = { schemaVersion: input.protocolSchemaVersion }
+  const { account, positions } = input.reconciliation.brokerState
+  const feeAt = isJevProtocolV60(protocol) ? account.observedAt : undefined
+  const held = heldBracketRisk(positions, openOrders, feeAt)
   if (Result.isFailure(held)) {
     return Result.fail(`Held position protection is unverified or stop limit is breached for ${held.failure.symbol}`)
   }
-  const { maxAggregateOpenRiskBps } = portfolioRiskPolicyForProtocol({
-    schemaVersion: input.protocolSchemaVersion,
-  })
+  const triple = committedTripleRisk(input.entryDecision)
+  const { maxAggregateOpenRiskBps } = portfolioRiskPolicyForProtocol(protocol, triple)
+  const paperLimits = isJevProtocolV60(protocol) ? xenonPaperEntryLimits(input.equityMicros, triple) : undefined
   const dayStartEquityMicros = BigInt(input.reconciliation.riskContext.dayStartEquityMicros)
   const lastEquityMicrosStr = input.lastEquityMicros ?? reconciliationLastEquityMicros(input.reconciliation)
   const lastEquityMicros = lastEquityMicrosStr === undefined ? dayStartEquityMicros : BigInt(lastEquityMicrosStr)
@@ -89,9 +93,15 @@ export const constrainAllocationCapitalByBracketRisk = (
   const budgets = jevBracketRiskBudgets({
     equityMicros: input.equityMicros,
     maxAggregateOpenRiskBps,
-    maxDailyLossMicros: BigInt(input.maxDailyLossMicros),
+    maxDailyLossMicros:
+      paperLimits === undefined
+        ? BigInt(input.maxDailyLossMicros)
+        : cappedMicros(BigInt(input.maxDailyLossMicros), paperLimits.maxDailyLossMicros),
     dailyAnchorEquityMicros,
-    maxDrawdownMicros: BigInt(input.maxDrawdownMicros),
+    maxDrawdownMicros:
+      paperLimits === undefined
+        ? BigInt(input.maxDrawdownMicros)
+        : cappedMicros(BigInt(input.maxDrawdownMicros), paperLimits.maxDrawdownMicros),
     peakEquityMicros: BigInt(input.reconciliation.riskContext.peakEquityMicros),
   })
   const budgetLimit = (['daily', 'drawdown'] as const).reduce(
@@ -113,7 +123,10 @@ export const constrainAllocationCapitalByBracketRisk = (
   const legs: SizedLeg[] = []
   for (const symbol of input.entryDecision.selectedSymbols) {
     const weight = input.planningTargetWeights[symbol] ?? 0
-    if (weight === 0) continue
+    if (weight === 0) {
+      if (paperLimits !== undefined) return Result.fail(`Selected symbol ${symbol} has no executable weight`)
+      continue
+    }
     if (heldSymbols.has(symbol)) {
       return Result.fail(`Selected symbol ${symbol} already has an open broker position`)
     }
@@ -156,7 +169,12 @@ export const constrainAllocationCapitalByBracketRisk = (
       stopLimitPriceMicros: plan.levels.stopLimitPriceMicros,
       profitLimitPriceMicros: plan.levels.profitLimitPriceMicros,
     }
-    const unitRisk = bracketEntryRisk({ symbol, quantityAtoms: quantityScale.toString(), limitPriceMicros }, protection)
+    const unitRisk = priceBracketEntry(
+      { symbol, quantityAtoms: quantityScale.toString(), limitPriceMicros },
+      protection,
+      feeAt,
+      refPriceMicros,
+    )
     if (Result.isFailure(unitRisk)) {
       return Result.fail(`Selected symbol ${symbol} has invalid or breached bracket stop limits`)
     }
@@ -183,8 +201,10 @@ export const constrainAllocationCapitalByBracketRisk = (
   const evaluateCapital = (capital: bigint) => {
     let totalAtoms = 0n
     let totalRisk = 0n
+    let maxOrderRisk = 0n
+    let requiredFunding = 0n
     let meetsMinBuy = true
-    let hasZeroShortLeg = false
+    let hasMissingLeg = false
     for (const leg of legs) {
       const desired = desiredQuantityAtoms(
         capital,
@@ -201,28 +221,40 @@ export const constrainAllocationCapitalByBracketRisk = (
       if (Result.isFailure(desired)) return null
       const qty = desired.success < leg.maxQuantityAtoms ? desired.success : leg.maxQuantityAtoms
       totalAtoms += qty
-      if (!leg.isBuy && qty === 0n) hasZeroShortLeg = true
+      if (qty === 0n && (!leg.isBuy || paperLimits !== undefined)) hasMissingLeg = true
       if (qty > 0n) {
-        const legRisk = bracketEntryRisk(
+        const legRisk = priceBracketEntry(
           { symbol: leg.symbol, quantityAtoms: qty.toString(), limitPriceMicros: leg.limitPriceMicros },
           leg.protection,
+          feeAt,
+          leg.refPriceMicros,
         )
         if (Result.isFailure(legRisk)) return null
-        totalRisk += legRisk.success
+        const { lossMicros, requiredBuyingPowerMicros } = legRisk.success
+        totalRisk += lossMicros
+        if (lossMicros > maxOrderRisk) maxOrderRisk = lossMicros
+        if (requiredBuyingPowerMicros !== undefined) requiredFunding += requiredBuyingPowerMicros
       }
       if (leg.isBuy && qty > 0n) {
         const refBuyNotional = (qty * leg.refPriceMicros + quantityScale - 1n) / quantityScale
         if (refBuyNotional < minimumBuyNotionalMicros) meetsMinBuy = false
       }
     }
-    return { totalAtoms, totalRisk, meetsMinBuy, hasZeroShortLeg }
+    const fits =
+      totalRisk <= remainingBudget &&
+      (paperLimits === undefined ||
+        (maxOrderRisk <= paperLimits.maxOrderRiskMicros && requiredFunding <= BigInt(account.buyingPowerMicros)))
+    return { totalAtoms, fits, meetsMinBuy, hasMissingLeg }
   }
 
   const initial = evaluateCapital(input.allocationCapitalMicros)
   if (initial === null) {
     return Result.fail('Unable to compute pre-commit bracket risk for target allocation')
   }
-  if (initial.totalRisk <= remainingBudget) {
+  if (initial.fits) {
+    if (paperLimits !== undefined && (!initial.meetsMinBuy || initial.hasMissingLeg)) {
+      return Result.fail('Remaining bracket loss budget cannot fund a minimum whole-share entry')
+    }
     return Result.succeed(input.allocationCapitalMicros)
   }
 
@@ -231,14 +263,14 @@ export const constrainAllocationCapitalByBracketRisk = (
   while (low < high) {
     const mid = (low + high + 1n) / 2n
     const candidate = evaluateCapital(mid)
-    if (candidate !== null && candidate.totalRisk <= remainingBudget) {
+    if (candidate !== null && candidate.fits) {
       low = mid
     } else {
       high = mid - 1n
     }
   }
   const sized = evaluateCapital(low)
-  if (low === 0n || sized === null || sized.totalAtoms === 0n || !sized.meetsMinBuy || sized.hasZeroShortLeg) {
+  if (low === 0n || sized === null || sized.totalAtoms === 0n || !sized.meetsMinBuy || sized.hasMissingLeg) {
     return Result.fail('Remaining bracket loss budget cannot fund a minimum whole-share entry')
   }
   return Result.succeed(low)

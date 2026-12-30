@@ -10,6 +10,7 @@ import { readForwardPerformanceLedger } from '../forward-performance/tigerbeetle
 import { Journal, JournalLive } from '../ledger'
 import { LEDGER_BATCH_MAX, type LedgerPlan, type LedgerQueryFilter } from '../ledger-plan'
 import type { JournalDependencies, TigerBeetleClient } from '../tigerbeetle-client'
+import { readLedgerRecords } from './account-read'
 import { assembleAccountPlan } from './decisions'
 
 const accountId = 'cumulative-account'
@@ -336,4 +337,178 @@ describe('cumulative account history', () => {
       }
     },
   )
+
+  test('stops paging once a pinned timestamp_max cut is reached without an invalid trailing query', async () => {
+    const records = [1n, 2n, 3n, 4n, 5n].map((timestamp) => ({ timestamp }))
+    const filters: LedgerQueryFilter[] = []
+    const result = await Effect.runPromise(
+      readLedgerRecords(
+        {
+          user_data_128: 0n,
+          user_data_64: 0n,
+          user_data_32: 0,
+          ledger: config.tigerBeetle.ledger,
+          code: 0,
+          timestamp_min: 0n,
+          timestamp_max: 5n,
+          limit: LEDGER_BATCH_MAX,
+          flags: 0,
+        },
+        5,
+        (filter) => {
+          filters.push(filter)
+          return Effect.succeed(
+            records.filter(
+              (record) => record.timestamp >= filter.timestamp_min && record.timestamp <= filter.timestamp_max,
+            ),
+          )
+        },
+      ),
+    )
+    expect(result).toHaveLength(5)
+    expect(filters).toHaveLength(1)
+    expect(filters[0]?.timestamp_min).toBe(1n)
+    expect(filters[0]?.timestamp_max).toBe(5n)
+  })
+
+  test('stops paging after a short page reaches a pinned timestamp_max cut', async () => {
+    const records = [1n, 2n, 3n, 4n, 5n].map((timestamp) => ({ timestamp }))
+    const filters: LedgerQueryFilter[] = []
+    const result = await Effect.runPromise(
+      readLedgerRecords(
+        {
+          user_data_128: 0n,
+          user_data_64: 0n,
+          user_data_32: 0,
+          ledger: config.tigerBeetle.ledger,
+          code: 0,
+          timestamp_min: 0n,
+          timestamp_max: 5n,
+          limit: LEDGER_BATCH_MAX,
+          flags: 0,
+        },
+        5,
+        (filter) => {
+          filters.push(filter)
+          const page = records.filter(
+            (record) => record.timestamp >= filter.timestamp_min && record.timestamp <= filter.timestamp_max,
+          )
+          return Effect.succeed(page.slice(0, 3))
+        },
+      ),
+    )
+    expect(result).toHaveLength(5)
+    expect(filters).toHaveLength(2)
+    expect(filters[0]?.timestamp_min).toBe(1n)
+    expect(filters[1]?.timestamp_min).toBe(4n)
+    expect(filters[1]?.timestamp_max).toBe(5n)
+  })
+
+  test.each([
+    'missing-transfer',
+    'duplicate-transfer',
+    'extra-transfer',
+    'changed-amount',
+    'changed-user-data-128',
+    'changed-code',
+    'changed-debit-account',
+    'changed-credit-account',
+    'changed-flags',
+    'missing-account',
+    'duplicate-account',
+    'extra-account',
+    'changed-account-code',
+    'drifted-debits-posted',
+    'drifted-credits-posted',
+    'drifted-debits-pending',
+    'drifted-credits-pending',
+  ] as const)('rejects %s on a single-page account history', async (fault) => {
+    const singlePagePlans = fixture.plans.slice(0, 2_500)
+    const singlePlan = success(assembleAccountPlan(accountId, singlePagePlans))
+    expect(singlePlan.transfers.length).toBeLessThan(LEDGER_BATCH_MAX)
+    const baseAccounts = singlePlan.accounts.map((account, index) => ({ ...account, timestamp: BigInt(index + 1) }))
+    const accountsById = new Map(baseAccounts.map((account) => [account.id, account]))
+    const baseTransfers = singlePlan.transfers.map((transfer, index) => ({ ...transfer, timestamp: BigInt(index + 1) }))
+    for (const transfer of baseTransfers) {
+      const debit = accountsById.get(transfer.debit_account_id)
+      const credit = accountsById.get(transfer.credit_account_id)
+      assert(debit !== undefined && credit !== undefined)
+      debit.debits_posted += transfer.amount
+      credit.credits_posted += transfer.amount
+    }
+
+    const accounts = baseAccounts.map((account) => ({ ...account }))
+    const transfers = baseTransfers.map((transfer) => ({ ...transfer }))
+    const lastTransfer = transfers.at(-1)
+    const firstTransfer = transfers[0]
+    const lastAccount = accounts.at(-1)
+    const firstAccount = accounts[0]
+    assert(lastTransfer !== undefined && firstTransfer !== undefined)
+    assert(lastAccount !== undefined && firstAccount !== undefined)
+
+    switch (fault) {
+      case 'missing-transfer':
+        transfers.pop()
+        break
+      case 'duplicate-transfer':
+        transfers[transfers.length - 1] = { ...lastTransfer, id: firstTransfer.id }
+        break
+      case 'extra-transfer':
+        transfers.push({ ...lastTransfer, id: lastTransfer.id + 1n, timestamp: lastTransfer.timestamp + 1n })
+        break
+      case 'changed-amount':
+        transfers[transfers.length - 1] = { ...lastTransfer, amount: lastTransfer.amount + 1n }
+        break
+      case 'changed-user-data-128':
+        transfers[transfers.length - 1] = { ...lastTransfer, user_data_128: lastTransfer.user_data_128 ^ 1n }
+        break
+      case 'changed-code':
+        transfers[transfers.length - 1] = { ...lastTransfer, code: lastTransfer.code + 1 }
+        break
+      case 'changed-debit-account':
+        transfers[transfers.length - 1] = { ...lastTransfer, debit_account_id: lastTransfer.credit_account_id }
+        break
+      case 'changed-credit-account':
+        transfers[transfers.length - 1] = { ...lastTransfer, credit_account_id: lastTransfer.debit_account_id }
+        break
+      case 'changed-flags':
+        transfers[transfers.length - 1] = { ...lastTransfer, flags: lastTransfer.flags ^ 1 }
+        break
+      case 'missing-account':
+        accounts.pop()
+        break
+      case 'duplicate-account':
+        accounts[accounts.length - 1] = { ...lastAccount, id: firstAccount.id }
+        break
+      case 'extra-account':
+        accounts.push({ ...lastAccount, id: lastAccount.id + 1n, timestamp: lastAccount.timestamp + 1n })
+        break
+      case 'changed-account-code':
+        accounts[accounts.length - 1] = { ...lastAccount, code: lastAccount.code + 1 }
+        break
+      case 'drifted-debits-posted':
+        accounts[0] = { ...firstAccount, debits_posted: firstAccount.debits_posted + 1n }
+        break
+      case 'drifted-credits-posted':
+        accounts[0] = { ...firstAccount, credits_posted: firstAccount.credits_posted + 1n }
+        break
+      case 'drifted-debits-pending':
+        accounts[0] = { ...firstAccount, debits_pending: 1n }
+        break
+      case 'drifted-credits-pending':
+        accounts[0] = { ...firstAccount, credits_pending: 1n }
+        break
+    }
+
+    const target = reader({
+      queryAccounts: async (filter) => queryPage(accounts, filter),
+      queryTransfers: async (filter) => queryPage(transfers, filter),
+    })
+    const exact = await Effect.runPromise(
+      Effect.gen(function* () {
+        return yield* (yield* Journal).verifyAccount(accountId, singlePagePlans)
+      }).pipe(Effect.provide(JournalLive(config, target.dependencies))),
+    )
+    expect(exact).toBe(false)
+  })
 })

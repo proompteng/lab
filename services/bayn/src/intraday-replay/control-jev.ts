@@ -70,7 +70,9 @@ export const makeControlJev = (
               const decidedAt = yield* timing.currentUtcInstant
               if (Date.parse(decidedAt) >= deadlineMs)
                 return { status: 'UNAVAILABLE' as const, cause: 'Entry evidence expired during persistence' }
-              const decision = yield* Effect.fromResult(decideJevEntry({ ...evidence, decidedAt }))
+              const decision = yield* Effect.fromResult(
+                decideJevEntry({ ...evidence, decidedAt }, evidence.batchPlan.sessionReentry),
+              )
               const decisionHash = yield* binding.journal.retainEntryDecision(decision)
               const committedAtMs = Date.parse(yield* timing.currentUtcInstant)
               if (committedAtMs >= deadlineMs)
