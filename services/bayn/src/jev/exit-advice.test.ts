@@ -206,14 +206,54 @@ describe('Jev exit advice questions and policy', () => {
     const span = Array.from({ length: 11 }, (_, i) => jevExitAdviceCooldownMinutes(i + 1)).reduce((a, b) => a + b, 0)
     expect(span).toBe(115)
 
-    expect(isJevExitAdviceCooldownElapsed({ evaluationCount: 0, latestCheckpointMinuteEndAt: null }, '2026-12-30T14:37:00.000Z')).toBe(true)
-    expect(isJevExitAdviceCooldownElapsed({ evaluationCount: 1, latestCheckpointMinuteEndAt: '2026-12-30T14:37:00.000Z' }, '2026-12-30T14:41:00.000Z')).toBe(false)
-    expect(isJevExitAdviceCooldownElapsed({ evaluationCount: 1, latestCheckpointMinuteEndAt: '2026-12-30T14:37:00.000Z' }, '2026-12-30T14:42:00.000Z')).toBe(true)
-    expect(isJevExitAdviceCooldownElapsed({ evaluationCount: 4, latestCheckpointMinuteEndAt: '2026-12-30T15:00:00.000Z' }, '2026-12-30T15:09:00.000Z')).toBe(false)
-    expect(isJevExitAdviceCooldownElapsed({ evaluationCount: 4, latestCheckpointMinuteEndAt: '2026-12-30T15:00:00.000Z' }, '2026-12-30T15:10:00.000Z')).toBe(true)
-    expect(isJevExitAdviceCooldownElapsed({ evaluationCount: 8, latestCheckpointMinuteEndAt: '2026-12-30T16:00:00.000Z' }, '2026-12-30T16:14:00.000Z')).toBe(false)
-    expect(isJevExitAdviceCooldownElapsed({ evaluationCount: 8, latestCheckpointMinuteEndAt: '2026-12-30T16:00:00.000Z' }, '2026-12-30T16:15:00.000Z')).toBe(true)
-    expect(isJevExitAdviceCooldownElapsed({ evaluationCount: 12, latestCheckpointMinuteEndAt: '2026-12-30T16:00:00.000Z' }, '2026-12-30T20:00:00.000Z')).toBe(false)
+    expect(
+      isJevExitAdviceCooldownElapsed(
+        { evaluationCount: 0, latestCheckpointMinuteEndAt: null },
+        '2026-12-30T14:37:00.000Z',
+      ),
+    ).toBe(true)
+    expect(
+      isJevExitAdviceCooldownElapsed(
+        { evaluationCount: 1, latestCheckpointMinuteEndAt: '2026-12-30T14:37:00.000Z' },
+        '2026-12-30T14:41:00.000Z',
+      ),
+    ).toBe(false)
+    expect(
+      isJevExitAdviceCooldownElapsed(
+        { evaluationCount: 1, latestCheckpointMinuteEndAt: '2026-12-30T14:37:00.000Z' },
+        '2026-12-30T14:42:00.000Z',
+      ),
+    ).toBe(true)
+    expect(
+      isJevExitAdviceCooldownElapsed(
+        { evaluationCount: 4, latestCheckpointMinuteEndAt: '2026-12-30T15:00:00.000Z' },
+        '2026-12-30T15:09:00.000Z',
+      ),
+    ).toBe(false)
+    expect(
+      isJevExitAdviceCooldownElapsed(
+        { evaluationCount: 4, latestCheckpointMinuteEndAt: '2026-12-30T15:00:00.000Z' },
+        '2026-12-30T15:10:00.000Z',
+      ),
+    ).toBe(true)
+    expect(
+      isJevExitAdviceCooldownElapsed(
+        { evaluationCount: 8, latestCheckpointMinuteEndAt: '2026-12-30T16:00:00.000Z' },
+        '2026-12-30T16:14:00.000Z',
+      ),
+    ).toBe(false)
+    expect(
+      isJevExitAdviceCooldownElapsed(
+        { evaluationCount: 8, latestCheckpointMinuteEndAt: '2026-12-30T16:00:00.000Z' },
+        '2026-12-30T16:15:00.000Z',
+      ),
+    ).toBe(true)
+    expect(
+      isJevExitAdviceCooldownElapsed(
+        { evaluationCount: 12, latestCheckpointMinuteEndAt: '2026-12-30T16:00:00.000Z' },
+        '2026-12-30T20:00:00.000Z',
+      ),
+    ).toBe(false)
   })
 
   test('computeJevExitAdviceInferenceBudgetMs clamps cleanly against protocol, hold, and broker reserves', () => {

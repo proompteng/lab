@@ -214,11 +214,7 @@ export const consultJevPositionExit = (input: {
     )
     if (Result.isFailure(response) || decision?.action !== 'EXIT') return
     const exitObservedAt = yield* currentUtcInstant
-    if (
-      exitObservedAt >= hold.validUntil ||
-      exitObservedAt >= expiresAt ||
-      Date.parse(exitObservedAt) >= mandatoryAtMs
-    )
+    if (exitObservedAt >= hold.validUntil || exitObservedAt >= expiresAt || Date.parse(exitObservedAt) >= mandatoryAtMs)
       return
     const pricing = yield* Effect.fromResult(
       jevPricingQuery(cycle, protocol, calendar, exitObservedAt, [symbol], IntradaySnapshotPurpose.Liquidation),

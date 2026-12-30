@@ -995,7 +995,11 @@ describe('Jev exit advice integration with position protection', () => {
       levels: {
         ...basePlan.levels,
         maximumHoldingMinutes: 149,
-        source: { setup: 'XENON_V2D' as const, tag: 'P2_MID_SEMI' as const, targetBasis: 'PROTECTIVE_BRACKET' as const },
+        source: {
+          setup: 'XENON_V2D' as const,
+          tag: 'P2_MID_SEMI' as const,
+          targetBasis: 'PROTECTIVE_BRACKET' as const,
+        },
       },
     } as FundedEntryExitPlan
     const p2ExitPolicy = jevPositionExitPolicy(sc.protocol, { [sc.symbol]: p2Plan })
@@ -1067,7 +1071,11 @@ describe('Jev exit advice integration with position protection', () => {
   })
 
   test('one held symbol nearing MAXIMUM_HOLD does not block Jev consultation for another symbol', async () => {
-    const nflx = await buildScenario({ accountId: 'v60-exit-advice-multi', symbol: 'NFLX', entryPriceMicros: 250_000_000n })
+    const nflx = await buildScenario({
+      accountId: 'v60-exit-advice-multi',
+      symbol: 'NFLX',
+      entryPriceMicros: 250_000_000n,
+    })
     const intcMicros = 50_000_000n
     const intcStopMicros = priceWithBps(intcMicros, -150)
     const intcStopLimitMicros = priceWithBps(intcStopMicros, -20)
@@ -1113,7 +1121,11 @@ describe('Jev exit advice integration with position protection', () => {
       ...nflx.protective,
       {
         intent: intcEntryIntent,
-        decision: { ...nflx.fx.entryDecision, intentId: intcEntryIntent.intentId, policyHash: nflx.protective[0]!.intent.policyHash },
+        decision: {
+          ...nflx.fx.entryDecision,
+          intentId: intcEntryIntent.intentId,
+          policyHash: nflx.protective[0]!.intent.policyHash,
+        },
         stateVersion: 1,
         updatedAt: intcEntryAt,
       },
@@ -1146,9 +1158,14 @@ describe('Jev exit advice integration with position protection', () => {
       stopPriceMicros: intcStopMicros.toString(),
       limitPriceMicros: intcStopLimitMicros.toString(),
     }
-    const allOrders = [nflxOrders.parent, nflxOrders.profit, nflxOrders.stop, intcParent, intcProfit, intcStop].toSorted(
-      (a, b) => a.brokerOrderId.localeCompare(b.brokerOrderId),
-    )
+    const allOrders = [
+      nflxOrders.parent,
+      nflxOrders.profit,
+      nflxOrders.stop,
+      intcParent,
+      intcProfit,
+      intcStop,
+    ].toSorted((a, b) => a.brokerOrderId.localeCompare(b.brokerOrderId))
     const positions = [
       makePositionRecord(nflx.fx.accountId, 'NFLX', 100, nflx.entryMicros, checkAt),
       makePositionRecord(nflx.fx.accountId, 'INTC', 100, intcMicros, checkAt),
@@ -1237,11 +1254,7 @@ describe('Jev exit advice integration with position protection', () => {
       verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
       loadSnapshot: (query) =>
         Effect.sync(() => {
-          const raw = makeIntradayMomentumTestSnapshot(
-            v60,
-            { ...query, archiveWatermarks: [] },
-            { NFLX: 0, INTC: 0 },
-          )
+          const raw = makeIntradayMomentumTestSnapshot(v60, { ...query, archiveWatermarks: [] }, { NFLX: 0, INTC: 0 })
           const nflxStartMs = Math.floor(Date.parse(nflxEntryAt) / 60_000) * 60_000
           const bars = raw.bars.map((bar) => {
             if (bar.symbol === 'NFLX') {
@@ -1261,16 +1274,42 @@ describe('Jev exit advice integration with position protection', () => {
               }
             }
             if (bar.symbol === 'INTC') {
-              return { ...bar, open: intcEntry, high: intcEntry + 0.01, low: intcEntry - 0.01, close: intcEntry, volume: 1000, vwap: intcEntry }
+              return {
+                ...bar,
+                open: intcEntry,
+                high: intcEntry + 0.01,
+                low: intcEntry - 0.01,
+                close: intcEntry,
+                volume: 1000,
+                vwap: intcEntry,
+              }
             }
             return bar
           })
           const quotes = raw.quotes.map((q) => {
             if (q.symbol === 'NFLX') {
-              return { ...q, feed: 'iex' as const, bidPrice: nflxLast - 0.01, askPrice: nflxLast + 0.01, bidSize: 500, askSize: 500, eventAt: checkAt, ingestedAt: checkAt }
+              return {
+                ...q,
+                feed: 'iex' as const,
+                bidPrice: nflxLast - 0.01,
+                askPrice: nflxLast + 0.01,
+                bidSize: 500,
+                askSize: 500,
+                eventAt: checkAt,
+                ingestedAt: checkAt,
+              }
             }
             if (q.symbol === 'INTC') {
-              return { ...q, feed: 'iex' as const, bidPrice: intcEntry - 0.01, askPrice: intcEntry + 0.01, bidSize: 500, askSize: 500, eventAt: checkAt, ingestedAt: checkAt }
+              return {
+                ...q,
+                feed: 'iex' as const,
+                bidPrice: intcEntry - 0.01,
+                askPrice: intcEntry + 0.01,
+                bidSize: 500,
+                askSize: 500,
+                eventAt: checkAt,
+                ingestedAt: checkAt,
+              }
             }
             return q
           })
