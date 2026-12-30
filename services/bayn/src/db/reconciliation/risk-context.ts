@@ -76,6 +76,7 @@ const FinalExecutionRiskContextRow = Schema.Tuple([
     ),
     committed_xenon_triple_risk: Schema.Boolean,
     committed_entry_reference_price_micros: Schema.NullOr(PositiveMicrosSchema),
+    committed_f1_hedge_held_dir_symbols: Schema.NullOr(Schema.Array(NonEmptyString)),
   }),
 ])
 
@@ -214,7 +215,7 @@ export const readFinalExecutionRiskContext = (
       // Read the exact approved leg at either scale, never a sibling's quote.
       const committedEntryQuery =
         committedEntryIntentId === undefined
-          ? sql`SELECT false AS triple_risk, NULL::text AS reference_price_micros`
+          ? sql`SELECT false AS triple_risk, NULL::text AS reference_price_micros, NULL::jsonb AS f1_hedge_held_dir_symbols`
           : sql`SELECT
                 (${jsonbValue('decision.document', DecisionDocumentPaths.strategyFeatureFlags)}) IN (
                   ${JSON.stringify({
@@ -228,7 +229,14 @@ export const readFinalExecutionRiskContext = (
                     xenonObservedRanking: true,
                   })}::jsonb
                 ) AS triple_risk,
-                ${jsonbText('leg.risk', DecisionDeltaRiskPaths.referencePriceMicros)} AS reference_price_micros
+                ${jsonbText('leg.risk', DecisionDeltaRiskPaths.referencePriceMicros)} AS reference_price_micros,
+                CASE
+                  WHEN ((${jsonbValue('decision.document', DecisionDocumentPaths.strategyExitPolicy)}) -> 'plans' -> intent.symbol #>> '{levels,source,tag}') = 'F1_MEGA_HEDGE'
+                    AND jsonb_typeof(${jsonbValue('decision.document', DecisionDocumentPaths.strategyObservationXenonFilledSymbols)}) = 'array'
+                    AND jsonb_array_length(${jsonbValue('decision.document', DecisionDocumentPaths.strategyObservationXenonFilledSymbols)}) > 0
+                  THEN ${jsonbValue('decision.document', DecisionDocumentPaths.strategyObservationXenonFilledSymbols)}
+                  ELSE NULL::jsonb
+                END AS f1_hedge_held_dir_symbols
               FROM intents AS intent
               JOIN autonomous_cycles AS cycle
                 ON cycle.cycle_id = intent.cycle_id
@@ -280,7 +288,8 @@ export const readFinalExecutionRiskContext = (
         ) AS session_drawdown,
         ${priorSessionHalt} AS prior_session_halt,
         coalesce(entry.triple_risk, false) AS committed_xenon_triple_risk,
-        entry.reference_price_micros AS committed_entry_reference_price_micros
+        entry.reference_price_micros AS committed_entry_reference_price_micros,
+        entry.f1_hedge_held_dir_symbols AS committed_f1_hedge_held_dir_symbols
         FROM boundary
         LEFT JOIN (${committedEntryQuery}) AS entry ON true
       `.pipe(Effect.flatMap(decodeFinalExecutionRiskContext))
@@ -302,6 +311,9 @@ export const readFinalExecutionRiskContext = (
         ...(row.committed_entry_reference_price_micros === null
           ? {}
           : { committedEntryReferencePriceMicros: row.committed_entry_reference_price_micros }),
+        ...(row.committed_f1_hedge_held_dir_symbols === null
+          ? {}
+          : { committedF1HedgeHeldDirSymbols: row.committed_f1_hedge_held_dir_symbols }),
       }
     }),
   )
