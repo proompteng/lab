@@ -36,6 +36,7 @@ import {
   XenonIntradayCorePlanner,
   type XenonObservedBarWindowStats,
   type XenonObservedQuote,
+  type XenonObservedTechnicalCompleteness,
   type XenonOpenPosition,
   type XenonOrderSide,
   type XenonPlannedEnterOrder,
@@ -45,7 +46,8 @@ import {
 import { JevContractError } from './contract'
 import type { JevPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
-import { matchesObservedIexSource, type IexSource } from './signal-window'
+import { matchesObservedIexSource, signalPriceMicros, type IexSource } from './signal-window'
+import { computeObservedTechnicalCompleteness } from './xenon-observed-market'
 import {
   defaultSessionReentryPolicy,
   evaluateResolvedSessionReentryGate,
@@ -81,6 +83,12 @@ type Bar = Pick<IntradayBar, 'symbol' | 'eventAt' | 'open' | 'close' | 'volume' 
       | 'delayClass'
       | 'universeId'
       | 'universeSymbolHash'
+      | 'channel'
+      | 'schemaVersion'
+      | 'tradeCount'
+      | 'sourceTopic'
+      | 'sourcePartition'
+      | 'sourceOffset'
     >
   >
 type ObservedSnapshotQuote = Pick<IntradayQuote, 'bidPrice' | 'bidSize' | 'askPrice' | 'askSize' | 'eventAt'> &
@@ -104,6 +112,7 @@ interface XenonObservation {
       readonly delayClass?: StrategyMarketSnapshot['manifest']['delayClass']
       readonly universeId?: StrategyMarketSnapshot['manifest']['universeId']
       readonly universeSymbolHash?: StrategyMarketSnapshot['manifest']['universeSymbolHash']
+      readonly streaming?: Pick<StrategyMarketSnapshot['manifest']['streaming'], 'technical'>
     }
     readonly bars: readonly Bar[]
     readonly latestQuotes?: Readonly<Record<string, ObservedSnapshotQuote>>
@@ -438,6 +447,77 @@ const extractObservedQuote = (
     bidNotionalUsd,
     askNotionalUsd,
   }
+}
+
+const isFullIntradayBar = (bar: Bar): bar is IntradayBar =>
+  bar.provider !== undefined &&
+  bar.universeId !== undefined &&
+  bar.universeSymbolHash !== undefined &&
+  bar.feed !== undefined &&
+  bar.marketSession !== undefined &&
+  bar.delayClass !== undefined &&
+  bar.ingestedAt !== undefined &&
+  bar.sourceTopic !== undefined &&
+  bar.sourcePartition !== undefined &&
+  bar.sourceOffset !== undefined &&
+  bar.schemaVersion !== undefined &&
+  bar.channel !== undefined &&
+  bar.high !== undefined &&
+  bar.low !== undefined &&
+  bar.vwap !== undefined &&
+  bar.tradeCount !== undefined
+
+const extractObservedTechnicalCompleteness = (input: {
+  readonly manifest: XenonObservation['snapshot']['manifest']
+  readonly bySymbol: ReadonlyMap<string, ReadonlyMap<number, Bar>>
+  readonly open: number
+  readonly minute: number
+  readonly observedAt: string
+}): readonly (XenonObservedTechnicalCompleteness | null)[] => {
+  const { manifest, bySymbol, open, minute, observedAt } = input
+  const features = manifest.streaming?.technical?.features
+  if (features === undefined || features.length === 0) return symbols.map(() => null)
+  const technicalBySymbol = new Map<string, (typeof features)[number]>()
+  for (const entry of features) {
+    const symbol = entry.value.material.symbol
+    if (!technicalBySymbol.has(symbol)) technicalBySymbol.set(symbol, entry)
+  }
+  const excludedSymbols = new Set((manifest.candidateExclusions ?? []).map((entry) => entry.symbol))
+  const windowEndMs = Date.parse(manifest.rangeEndAt)
+  const observedAtMs = Date.parse(observedAt)
+  const lastBarAtMs = open + minute * 60_000
+  return symbols.map(({ symbol }) => {
+    if (excludedSymbols.has(symbol)) return null
+    const receipt = technicalBySymbol.get(symbol)
+    if (receipt === undefined) return null
+    const symbolBars = bySymbol.get(symbol)
+    if (symbolBars === undefined) return null
+    const latestBar = symbolBars.get(minute)
+    if (latestBar === undefined) return null
+    const closeMicros = signalPriceMicros(latestBar.close, 'observed closing price')
+    if (Result.isFailure(closeMicros) || closeMicros.success <= 0n) return null
+    const orderedMinutes = [...symbolBars.keys()].sort((a, b) => a - b)
+    const orderedBars: IntradayBar[] = []
+    for (const m of orderedMinutes) {
+      const bar = symbolBars.get(m)
+      if (bar === undefined || !isFullIntradayBar(bar)) return null
+      orderedBars.push(bar)
+    }
+    return computeObservedTechnicalCompleteness({
+      technical: receipt.value,
+      technicalAvailableAtMs: receipt.availableAtMs,
+      symbol,
+      sessionDate: manifest.sessionDate,
+      windowStartMs: open,
+      windowEndMs,
+      observedAt,
+      observedAtMs,
+      lastBarAtMs,
+      lastCloseMicros: closeMicros.success,
+      hasMinuteGaps: orderedMinutes.length !== minute + 1,
+      bars: orderedBars,
+    })
+  })
 }
 
 const extractObservedWindowStats = (
@@ -904,6 +984,7 @@ export const evaluateXenonPlanWithFullBasket = (
       | {
           readonly quotes: readonly (XenonObservedQuote | null)[]
           readonly windowStats: readonly (XenonObservedBarWindowStats | null)[]
+          readonly technicalCompleteness: readonly (XenonObservedTechnicalCompleteness | null)[]
         }
       | undefined
     if (observedP2Active && observedQuotes !== undefined) {
@@ -913,7 +994,14 @@ export const evaluateXenonPlanWithFullBasket = (
           ? null
           : extractObservedWindowStats(symbolBars, signalLookbackStartMinute, originatingMinute)
       })
-      observedRankingInput = { quotes: observedQuotes, windowStats }
+      const technicalCompleteness = extractObservedTechnicalCompleteness({
+        manifest,
+        bySymbol,
+        open,
+        minute,
+        observedAt: reentryCutoffAt,
+      })
+      observedRankingInput = { quotes: observedQuotes, windowStats, technicalCompleteness }
     }
     const p2Current = current(originatingMinute)
     const c150 = closes(signalLookbackStartMinute)

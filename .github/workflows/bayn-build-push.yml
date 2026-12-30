@@ -44,6 +44,7 @@ on:
       - '!services/bayn/scripts/verify-integration-results.py'
       # The retained acceptance protocol is imported by Bayn source.
       - 'docs/bayn/jev-migration-acceptance-v2.json'
+      - 'services/dorvud/technical-analysis/src/main/resources/schemas/ta-signals.avsc'
       - 'services/dorvud/gradle/**'
       - 'services/dorvud/gradlew'
       - 'services/dorvud/gradle.properties'

@@ -7,6 +7,7 @@ import { Cause, Deferred, Effect, Exit, Fiber, FileSystem, Redacted, Result, Sch
 
 import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
 import { canonicalHashV1Result } from '@/src/hash'
+import { candidateJevProtocolV60OrderFlowIdentity } from '@/src/jev/protocol'
 import { strictParseOptions } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { AuditInput, EntrySkipReason } from '@/tools/reports/live-profitability/evidence'
@@ -192,6 +193,71 @@ test('weekly attribution accepts the exact historical v59 daily receipt and reje
   const slippage = { ...scorecard.intraday.slippage, strategyProtocol: jevPrograms.JEV_V58.strategyProtocol }
   const wrong = { ...scorecard, intraday: { ...scorecard.intraday, slippage } }
   expect(Result.isFailure(buildWeeklyAttributionReport({ audit, scorecard: wrong }))).toBe(true)
+})
+
+test('weekly attribution isolates base and order-flow V60 hashes within one week and pools uniform order-flow V60', () => {
+  const v60Hash = jevPrograms.JEV_V60.strategyProtocol
+  const v60FlowHash = candidateJevProtocolV60OrderFlowIdentity.protocolHash
+  const tradedV60Day = (
+    date: Session['date'],
+    protocolHash: string,
+    grossUsd: number,
+    postedCashUsd: number,
+  ): Session => {
+    const source = sessionWithGross(date, Math.round(grossUsd * 1_000_000), 1)
+    return {
+      ...source,
+      strategyProtocolHashes: [protocolHash],
+      postedFeeDebitMicros: usdMicros(postedCashUsd),
+      entries: source.entries.map((entry) => ({
+        ...entry,
+        sleeve: 'JEV_V60',
+        symbol: 'NVDA',
+        holdMinutes: 119,
+      })),
+      orders: source.orders.map((order) => ({ ...order, symbol: 'NVDA' })),
+      fills: source.fills.map((fill) => ({ ...fill, symbol: 'NVDA', feeMicros: '0' })),
+    }
+  }
+
+  const baseDay = tradedV60Day('2026-12-29', v60Hash, 100, 1.5)
+  const flowDay = tradedV60Day('2026-12-30', v60FlowHash, 250, 2.25)
+  const cutoverAudit = analyzeProfitability({
+    schemaVersion: 'bayn.live-profitability-evidence.v3',
+    sessions: [baseDay, flowDay],
+  })
+  const cutoverCard = Result.getOrThrow(buildScorecard({ intraday: [cutoverAudit] }))
+  const cutoverReport = Result.getOrThrow(buildWeeklyAttributionReport({ audit: cutoverAudit, scorecard: cutoverCard }))
+  expect(cutoverReport.accounts.intraday.netPnlMicros).toBeNull()
+  expect(cutoverReport.accounts.intraday.tradedNotionalMicros).toBeNull()
+  expect(cutoverReport.accounts.intraday.slippage).toMatchObject({ cohort: 'JEV_V60', samples: 0, meanBps: null })
+  expect(cutoverReport.accounts.intraday.protocolCohorts).toHaveLength(2)
+  expect(
+    cutoverReport.accounts.intraday.protocolCohorts?.map((c) => [
+      c.cohort,
+      c.strategyProtocol,
+      c.grossRealizedMicros,
+      c.feesMicros,
+      c.netRealizedMicros,
+    ]),
+  ).toEqual([
+    ['JEV_V60', v60Hash, '100000000', '1500000', '98500000'],
+    ['JEV_V60', v60FlowHash, '250000000', '2250000', '247750000'],
+  ])
+
+  const uniformAudit = analyzeProfitability({
+    schemaVersion: 'bayn.live-profitability-evidence.v3',
+    sessions: [flowDay, tradedV60Day('2026-12-31', v60FlowHash, -50, 1.25)],
+  })
+  const uniformCard = Result.getOrThrow(buildScorecard({ intraday: [uniformAudit] }))
+  const uniformReport = Result.getOrThrow(buildWeeklyAttributionReport({ audit: uniformAudit, scorecard: uniformCard }))
+  expect(uniformReport.accounts.intraday.netPnlMicros).toBe('196500000')
+  expect(uniformReport.accounts.intraday.slippage).toMatchObject({
+    cohort: 'JEV_V60',
+    strategyProtocol: v60FlowHash,
+    samples: 2,
+  })
+  expect(uniformReport.accounts.intraday.protocolCohorts).toHaveLength(1)
 })
 
 test('weekly attribution isolates distinct v59 protocol hashes within one week without failing or pooling', () => {
@@ -709,6 +775,36 @@ test('supports future JEV_V59 Xenon+Jev scorecards while rejecting bogus cohorts
             ...v59Scorecard.intraday.slippage,
             cohort: 'JEV_V60',
             strategyProtocol: jevPrograms.JEV_V60.strategyProtocol,
+          },
+        },
+      }),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isSuccess(
+      decodeCard({
+        ...v59Scorecard,
+        intraday: {
+          ...v59Scorecard.intraday,
+          slippage: {
+            ...v59Scorecard.intraday.slippage,
+            cohort: 'JEV_V60',
+            strategyProtocol: candidateJevProtocolV60OrderFlowIdentity.protocolHash,
+          },
+        },
+      }),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(
+      decodeCard({
+        ...v59Scorecard,
+        intraday: {
+          ...v59Scorecard.intraday,
+          slippage: {
+            ...v59Scorecard.intraday.slippage,
+            cohort: 'JEV_V59',
+            strategyProtocol: candidateJevProtocolV60OrderFlowIdentity.protocolHash,
           },
         },
       }),

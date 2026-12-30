@@ -13,6 +13,7 @@ import { TechnicalMarketFeatureSchema } from '../features/technical-contract'
 import { NativeMarketFeatureSchema } from '../features/native-feature'
 import { KafkaBootstrapTimestampPolicy } from './bootstrap'
 import { MarketSourcesSchema } from './raw-events'
+import { TaSignalsSnapshotEvidenceSchema } from './ta-signals-projection'
 import { WebullSnapshotEvidenceSchema } from './webull-projection'
 
 const PositionFields = { topic: StrictNonEmptyStringSchema, partition: NonNegativeIntegerSchema }
@@ -57,6 +58,7 @@ const CutFields = {
   barPublicationPolicy: Schema.Literal(BarPublicationPolicy.ObservedHistory),
   technical: Schema.optionalKey(TechnicalSnapshotEvidenceSchema),
   webull: Schema.optionalKey(WebullSnapshotEvidenceSchema),
+  taSignals: Schema.optionalKey(TaSignalsSnapshotEvidenceSchema),
   positions: Schema.Array(Schema.Struct({ ...PositionFields, offset: UnsignedMicrosSchema })).check(
     Schema.isMinLength(1),
   ),
