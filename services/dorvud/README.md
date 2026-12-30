@@ -133,12 +133,12 @@ acknowledged revision was observed at or after the current scan timestamp is def
 snapshot cannot overwrite a newer live WebSocket bar. When retained history is unavailable, provider gap recovery
 continues and retries seeding on subsequent passes.
 
-Startup trade backfill similarly seeds from a tail-first progressive `read_committed` scan of retained Kafka trade
-history (`ws` and `rest` sources only, strictly excluding `latest_rest` samples). It advances the recovery start
-watermark only from prior-run trades (`ingestTs < processStartedAt`) so newly arrived live WebSocket trades cannot
-mask a restart gap, while deduplicating overlapping live and retained trade identities. Backfill publishes in
-chronological, ack-bounded, paced chunks of 64 trades. Both bars and trades recovery keep `source=rest` and their
-actual recovery `ingestTs`, and neither satisfies live WebSocket freshness gates.
+Startup trade backfill fetches the full bounded lookback window (`sort=desc`, capped by `TRADES_BACKFILL_MAX_RECORDS`)
+so prior crash-loops never skip outage gaps, seeds known identities from a tail-capped `read_committed` scan of retained
+Kafka trade history (`ws` and `rest` sources only, strictly excluding `latest_rest` samples), bounds live and backfill
+identity tracking in memory, and retries transient failures with exponential backoff even on static-symbol
+configurations. Backfill publishes in chronological, ack-bounded, paced chunks of 64 trades. Both bars and trades
+recovery keep `source=rest` and their actual recovery `ingestTs`, and neither satisfies live WebSocket freshness gates.
 
 During the regular IEX session, the core forwarder reconnects if no provider market-data event arrives within
 `ALPACA_MARKET_DATA_READ_IDLE_TIMEOUT_MS` of the subscription or the last event. This check also runs when the WebSocket

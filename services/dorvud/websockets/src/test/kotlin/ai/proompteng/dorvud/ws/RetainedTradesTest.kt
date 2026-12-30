@@ -51,6 +51,7 @@ class RetainedTradesTest {
     price: Double = 140.0,
     size: Double = 100.0,
     source: String = "ws",
+    partition: Int = 0,
   ): RetainedTopicRecord {
     val trade = AlpacaTrade(symbol = symbol, id = id, price = price, size = size, timestamp = eventTs.toString(), exchange = "V")
     val env =
@@ -69,7 +70,7 @@ class RetainedTradesTest {
         source = source,
         version = 2,
       )
-    return RetainedTopicRecord(0, offset, ingestTs.toEpochMilli(), symbol, json.encodeToString(env))
+    return RetainedTopicRecord(partition, offset, ingestTs.toEpochMilli(), symbol, json.encodeToString(env))
   }
 
   @Test
@@ -81,31 +82,27 @@ class RetainedTradesTest {
   }
 
   @Test
-  fun `excludes latest_rest and prevents post-startup live trades from masking restart gap`() =
+  fun `excludes latest_rest and seeds continuous ws and rest trades for deduplication`() =
     runBlocking {
-      val processStartedAt = Instant.parse("2026-12-30T20:56:20Z")
-      val now = processStartedAt.plusSeconds(10)
-      val priorTradeAt = processStartedAt.minusSeconds(600)
-      val liveAfterStartAt = processStartedAt.plusSeconds(4)
-      val latestSampleAt = processStartedAt.minusSeconds(5)
+      val now = Instant.parse("2026-12-30T20:56:30Z")
+      val wsTradeAt = now.minusSeconds(600)
+      val restTradeAt = now.minusSeconds(300)
+      val latestSampleAt = now.minusSeconds(5)
       val records =
         listOf(
-          tradeRecord("NVDA", priorTradeAt, priorTradeAt.plusMillis(20), offset = 1L, id = 101L, source = "ws"),
+          tradeRecord("NVDA", wsTradeAt, wsTradeAt.plusMillis(20), offset = 1L, id = 101L, source = "ws"),
           tradeRecord("NVDA", latestSampleAt, latestSampleAt.plusMillis(50), offset = 2L, id = 102L, source = LATEST_REST_SOURCE),
-          tradeRecord("NVDA", liveAfterStartAt, liveAfterStartAt.plusMillis(15), offset = 3L, id = 103L, source = "ws"),
+          tradeRecord("NVDA", restTradeAt, restTradeAt.plusMillis(15), offset = 3L, id = 103L, source = "rest"),
         )
       val seed =
         readRetainedTradesForRecovery(
           consumerFactory = { retainedTopicConsumer("torghut.trades.v1", 1, records) },
           source = source,
           lookbackWindow = AlpacaBarsBackfillWindow(now.minus(Duration.ofHours(120)), now),
-          processStartedAt = processStartedAt,
           symbols = setOf("NVDA"),
           json = json,
           pollPacingMs = 0L,
         )
-      // Prior watermark stays at T-10m even though latest_rest (T-5s) and live post-start WS (T+4s) exist.
-      assertEquals(priorTradeAt, seed.latestPriorEventBySymbol["NVDA"])
       assertTrue(
         seed.isKnown(
           AlpacaTrade(
@@ -113,7 +110,7 @@ class RetainedTradesTest {
             id = 101L,
             price = 140.0,
             size = 100.0,
-            timestamp = priorTradeAt.toString(),
+            timestamp = wsTradeAt.toString(),
             exchange = "V",
           ),
         ),
@@ -125,7 +122,7 @@ class RetainedTradesTest {
             id = 103L,
             price = 140.0,
             size = 100.0,
-            timestamp = liveAfterStartAt.toString(),
+            timestamp = restTradeAt.toString(),
             exchange = "V",
           ),
         ),
@@ -143,40 +140,97 @@ class RetainedTradesTest {
           ),
         ),
       )
+      assertEquals(3, seed.scannedRecords)
     }
 
   @Test
-  fun `tail-first probing skips older history once all symbols have prior-run watermarks`() =
+  fun `tail-caps large topics to maxRecords keeping newest trades across partitions`() =
     runBlocking {
-      val processStartedAt = Instant.parse("2026-12-30T20:56:20Z")
-      val now = processStartedAt.plusSeconds(10)
-      val oldAt = now.minus(Duration.ofHours(10))
-      val recentAt = processStartedAt.minusSeconds(20)
-      val records =
+      val now = Instant.parse("2026-12-30T20:56:30Z")
+      val baseAt = now.minus(Duration.ofMinutes(20))
+      val quietRecords =
         listOf(
-          tradeRecord("NVDA", oldAt, oldAt.plusMillis(10), offset = 1L, id = 1L),
-          tradeRecord("NVDA", recentAt, recentAt.plusMillis(10), offset = 2L, id = 2L),
+          tradeRecord("MSFT", baseAt, baseAt.plusMillis(10), offset = 0L, id = 1L, partition = 0),
+          tradeRecord("MSFT", baseAt.plusSeconds(60), baseAt.plusSeconds(60).plusMillis(10), offset = 1L, id = 2L, partition = 0),
         )
+      val busyRecords =
+        (0 until 6).map { idx ->
+          val ts = baseAt.plusSeconds(idx * 30L)
+          tradeRecord("NVDA", ts, ts.plusMillis(10), offset = idx.toLong(), id = 10L + idx, partition = 1)
+        }
       val seed =
         readRetainedTradesForRecovery(
-          consumerFactory = { retainedTopicConsumer("torghut.trades.v1", 1, records) },
+          consumerFactory = { retainedTopicConsumer("torghut.trades.v1", 2, quietRecords + busyRecords) },
           source = source,
           lookbackWindow = AlpacaBarsBackfillWindow(now.minus(Duration.ofHours(120)), now),
-          processStartedAt = processStartedAt,
-          symbols = setOf("NVDA"),
+          symbols = setOf("MSFT", "NVDA"),
           json = json,
+          maxRecords = 5,
           pollPacingMs = 0L,
         )
-      assertEquals(recentAt, seed.latestPriorEventBySymbol["NVDA"])
-      // Only the 15-minute probe was scanned, not the 10-hour-old record.
-      assertEquals(1, seed.scannedRecords)
+      assertEquals(5, seed.scannedRecords)
+      // Quiet partition keeps both records.
+      assertTrue(
+        seed.isKnown(
+          AlpacaTrade(
+            symbol = "MSFT",
+            id = 1L,
+            exchange = "V",
+            price = 140.0,
+            size = 100.0,
+            timestamp = baseAt.toString(),
+          ),
+        ),
+      )
+      assertTrue(
+        seed.isKnown(
+          AlpacaTrade(
+            symbol = "MSFT",
+            id = 2L,
+            exchange = "V",
+            price = 140.0,
+            size = 100.0,
+            timestamp = baseAt.plusSeconds(60).toString(),
+          ),
+        ),
+      )
+      // Busy partition drops oldest 3 and keeps newest 3 (ids 13, 14, 15).
+      for (id in 10L..12L) {
+        val ts = baseAt.plusSeconds((id - 10L) * 30L)
+        assertFalse(
+          seed.isKnown(
+            AlpacaTrade(
+              symbol = "NVDA",
+              id = id,
+              exchange = "V",
+              price = 140.0,
+              size = 100.0,
+              timestamp = ts.toString(),
+            ),
+          ),
+        )
+      }
+      for (id in 13L..15L) {
+        val ts = baseAt.plusSeconds((id - 10L) * 30L)
+        assertTrue(
+          seed.isKnown(
+            AlpacaTrade(
+              symbol = "NVDA",
+              id = id,
+              exchange = "V",
+              price = 140.0,
+              size = 100.0,
+              timestamp = ts.toString(),
+            ),
+          ),
+        )
+      }
     }
 
   @Test
-  fun `widens probe for quiet symbols and tolerates malformed records`() =
+  fun `tolerates malformed records and keeps valid trades`() =
     runBlocking {
-      val processStartedAt = Instant.parse("2026-12-30T20:56:20Z")
-      val now = processStartedAt.plusSeconds(10)
+      val now = Instant.parse("2026-12-30T20:56:30Z")
       val quietAt = now.minus(Duration.ofHours(1))
       val records =
         listOf(
@@ -188,12 +242,22 @@ class RetainedTradesTest {
           consumerFactory = { retainedTopicConsumer("torghut.trades.v1", 1, records) },
           source = source,
           lookbackWindow = AlpacaBarsBackfillWindow(now.minus(Duration.ofHours(120)), now),
-          processStartedAt = processStartedAt,
           symbols = setOf("NVDA"),
           json = json,
           pollPacingMs = 0L,
         )
-      assertEquals(quietAt, seed.latestPriorEventBySymbol["NVDA"])
+      assertTrue(
+        seed.isKnown(
+          AlpacaTrade(
+            symbol = "NVDA",
+            id = 50L,
+            exchange = "V",
+            price = 140.0,
+            size = 100.0,
+            timestamp = quietAt.toString(),
+          ),
+        ),
+      )
       assertEquals(2, seed.scannedRecords)
     }
 
@@ -219,31 +283,42 @@ class RetainedTradesTest {
   }
 
   @Test
-  fun `widening probe resumes paused partition to locate quiet symbols`() =
-    runBlocking {
-      val processStartedAt = Instant.parse("2026-12-30T20:56:20Z")
-      val now = processStartedAt.plusSeconds(10)
-      val quietAt = now.minus(Duration.ofHours(1))
-      val recentAt = processStartedAt.minusSeconds(20)
-      val records =
-        listOf(
-          tradeRecord("MSFT", quietAt, quietAt.plusMillis(10), offset = 0L, id = 1L),
-          tradeRecord("NVDA", recentAt, recentAt.plusMillis(10), offset = 1L, id = 2L),
-        )
-      val seed =
-        readRetainedTradesForRecovery(
-          consumerFactory = { retainedTopicConsumer("torghut.trades.v1", 1, records) },
-          source = source,
-          lookbackWindow = AlpacaBarsBackfillWindow(now.minus(Duration.ofHours(120)), now),
-          processStartedAt = processStartedAt,
-          symbols = setOf("NVDA", "MSFT"),
-          json = json,
-          pollPacingMs = 0L,
-        )
-      assertEquals(recentAt, seed.latestPriorEventBySymbol["NVDA"])
-      assertEquals(quietAt, seed.latestPriorEventBySymbol["MSFT"])
-      assertEquals(2, seed.scannedRecords)
-    }
+  fun `BoundedTradeIdentitySet evicts oldest identities beyond capacity and clears cleanly`() {
+    val at = Instant.parse("2026-12-30T20:50:00Z")
+    val set = BoundedTradeIdentitySet(maxEntries = 2)
+    val t1 =
+      requireNotNull(
+        TradeIdentity.from(
+          AlpacaTrade(symbol = "NVDA", id = 1L, exchange = "V", price = 140.0, size = 1.0, timestamp = at.toString()),
+        ),
+      )
+    val t2 =
+      requireNotNull(
+        TradeIdentity.from(
+          AlpacaTrade(symbol = "NVDA", id = 2L, exchange = "V", price = 140.0, size = 1.0, timestamp = at.toString()),
+        ),
+      )
+    val t3 =
+      requireNotNull(
+        TradeIdentity.from(
+          AlpacaTrade(symbol = "NVDA", id = 3L, exchange = "V", price = 140.0, size = 1.0, timestamp = at.toString()),
+        ),
+      )
+
+    assertTrue(set.add(t1))
+    assertFalse(set.add(t1))
+    assertTrue(set.add(t2))
+    assertEquals(2, set.size())
+    assertTrue(set.add(t3))
+    assertEquals(2, set.size())
+    assertFalse(t1 in set)
+    assertTrue(t2 in set)
+    assertTrue(t3 in set)
+
+    set.clear()
+    assertEquals(0, set.size())
+    assertFalse(t2 in set)
+  }
 
   @Test
   fun `composite identity handles trades without provider ids and normalizes negative zero`() {

@@ -24,12 +24,40 @@ private val tradeReadTimeout = Duration.ofSeconds(15)
 private val tradePollInterval = Duration.ofMillis(250)
 private const val MAX_RETAINED_TRADE_RECORDS = 100_000
 private val continuousTradeSources = setOf("ws", "rest")
-private val progressiveTradeLookbacks =
-  listOf(
-    Duration.ofMinutes(15),
-    Duration.ofHours(2),
-    Duration.ofHours(24),
-  )
+
+internal class BoundedTradeIdentitySet(
+  private val maxEntries: Int,
+) {
+  init {
+    require(maxEntries > 0) { "maxEntries must be > 0" }
+  }
+
+  private val entries = LinkedHashSet<TradeIdentity>()
+
+  @Synchronized
+  fun add(identity: TradeIdentity): Boolean {
+    if (identity in entries) return false
+    entries.add(identity)
+    while (entries.size > maxEntries) {
+      val oldest = entries.iterator()
+      if (!oldest.hasNext()) break
+      oldest.next()
+      oldest.remove()
+    }
+    return true
+  }
+
+  @Synchronized
+  operator fun contains(identity: TradeIdentity): Boolean = identity in entries
+
+  @Synchronized
+  fun size(): Int = entries.size
+
+  @Synchronized
+  fun clear() {
+    entries.clear()
+  }
+}
 
 internal data class TradeIdentity(
   val symbol: String,
@@ -87,7 +115,6 @@ internal data class TradeRecoverySourceIdentity(
 )
 
 internal data class RetainedTradesSeed(
-  val latestPriorEventBySymbol: Map<String, Instant> = emptyMap(),
   val knownTradesBySymbol: Map<String, Set<TradeIdentity>> = emptyMap(),
   val scannedRecords: Int = 0,
 ) {
@@ -99,8 +126,6 @@ internal data class RetainedTradesSeed(
 
 private data class DecodedRetainedTrade(
   val symbol: String,
-  val eventAt: Instant,
-  val ingestTs: Instant,
   val identity: TradeIdentity,
 )
 
@@ -130,14 +155,13 @@ private fun decodeRetainedTrade(
   require(trade.symbol == envelope.symbol && parseAlpacaEventInstant(trade.timestamp) == eventAt) { "Mismatched trade identity" }
   require(trade.price.isFinite() && trade.price > 0 && trade.size.isFinite() && trade.size > 0) { "Invalid trade payload" }
   val identity = TradeIdentity.from(trade) ?: return null
-  return DecodedRetainedTrade(envelope.symbol, eventAt, envelope.ingestTs, identity)
+  return DecodedRetainedTrade(envelope.symbol, identity)
 }
 
 internal suspend fun readRetainedTradesForRecovery(
   consumerFactory: () -> Consumer<String, String>,
   source: TradeRecoverySourceIdentity,
   lookbackWindow: AlpacaBarsBackfillWindow,
-  processStartedAt: Instant,
   symbols: Set<String>,
   json: Json,
   maxRecords: Int = MAX_RETAINED_TRADE_RECORDS,
@@ -147,7 +171,7 @@ internal suspend fun readRetainedTradesForRecovery(
     val started = System.nanoTime()
     val consumer = consumerFactory()
     try {
-      readRetainedTrades(consumer, source, lookbackWindow, processStartedAt, symbols, json, maxRecords, pollPacingMs) {
+      readRetainedTrades(consumer, source, lookbackWindow, symbols, json, maxRecords, pollPacingMs) {
         val remaining = tradeReadTimeout.toNanos() - (System.nanoTime() - started)
         check(remaining > 0) { "Retained trade read timed out" }
         Duration.ofNanos(remaining)
@@ -171,7 +195,6 @@ private fun readRetainedTrades(
   consumer: Consumer<String, String>,
   source: TradeRecoverySourceIdentity,
   lookbackWindow: AlpacaBarsBackfillWindow,
-  processStartedAt: Instant,
   symbols: Set<String>,
   json: Json,
   maxRecords: Int,
@@ -187,91 +210,82 @@ private fun readRetainedTrades(
   val nonEmpty = partitions.filter { beginnings.getValue(it) < ends.getValue(it) }
   if (nonEmpty.isEmpty()) return RetainedTradesSeed()
 
-  val totalLookback = Duration.between(lookbackWindow.start, lookbackWindow.end)
-  val probeWindows =
-    (progressiveTradeLookbacks.filter { it < totalLookback } + totalLookback).distinct()
+  val sinceMs = lookbackWindow.start.toEpochMilli().coerceAtLeast(0L)
+  val offsets = consumer.offsetsForTimes(nonEmpty.associateWith { sinceMs }, remaining())
+  val starts =
+    offsets
+      .mapNotNull { (partition, offset) ->
+        val end = ends.getValue(partition)
+        val start = offset?.offset()?.coerceAtLeast(beginnings.getValue(partition)) ?: end
+        if (start < end) partition to start else null
+      }.toMap()
+  if (starts.isEmpty()) return RetainedTradesSeed()
 
-  val latestPriorEventBySymbol = mutableMapOf<String, Instant>()
+  // Water-fill budget across partitions so quiet partitions keep full coverage while busy partitions keep their tail.
+  val sorted = starts.entries.sortedBy { (partition, start) -> ends.getValue(partition) - start }
+  val cappedStarts = mutableMapOf<TopicPartition, Long>()
+  var remainingBudget = maxRecords.toLong()
+  for ((idx, entry) in sorted.withIndex()) {
+    val partition = entry.key
+    val start = entry.value
+    val end = ends.getValue(partition)
+    val available = end - start
+    val partitionsLeft = (sorted.size - idx).toLong()
+    val share = remainingBudget / partitionsLeft
+    val take = minOf(available, share)
+    if (take > 0) {
+      cappedStarts[partition] = end - take
+      remainingBudget -= take
+    }
+  }
+  if (cappedStarts.isEmpty()) return RetainedTradesSeed()
+  if (cappedStarts.any { (partition, start) -> start != starts.getValue(partition) } || cappedStarts.size < starts.size) {
+    logger.warn {
+      "Retained trade scan exceeded $maxRecords records for topic=${source.topic}; tail-capping partitions"
+    }
+  }
+
   val knownTradesBySymbol = mutableMapOf<String, MutableSet<TradeIdentity>>()
   var scannedRecords = 0
   var invalid = 0
 
-  for (probe in probeWindows) {
-    val sinceMs =
-      lookbackWindow.end
-        .minus(probe)
-        .toEpochMilli()
-        .coerceAtLeast(0L)
-    val offsets = consumer.offsetsForTimes(nonEmpty.associateWith { sinceMs }, remaining())
-    val starts =
-      offsets
-        .mapNotNull { (partition, offset) ->
-          val end = ends.getValue(partition)
-          val start = offset?.offset()?.coerceAtLeast(beginnings.getValue(partition)) ?: end
-          if (start < end) partition to start else null
-        }.toMap()
-    if (starts.isEmpty()) continue
-    val estimated =
-      starts.entries.sumOf { (partition, start) ->
-        (ends.getValue(partition) - start).coerceAtMost(maxRecords.toLong() + 1)
-      }
-    if (estimated > maxRecords) {
-      logger.warn { "Retained trade probe exceeded $maxRecords records for probe=$probe; keeping collected seed" }
-      break
-    }
-
-    latestPriorEventBySymbol.clear()
-    knownTradesBySymbol.clear()
-    scannedRecords = 0
-    invalid = 0
-
-    consumer.assign(starts.keys)
-    // Kafka 4.1 retains paused state across unchanged manual assignments; resume before widening the probe.
-    consumer.resume(starts.keys)
-    starts.forEach(consumer::seek)
-    val pending = starts.keys.toMutableSet()
-    while (pending.isNotEmpty()) {
-      val polled = consumer.poll(minOf(tradePollInterval, remaining()))
-      for (record in polled) {
-        val partition = TopicPartition(record.topic(), record.partition())
-        if (partition !in pending || record.offset() >= ends.getValue(partition)) continue
-        scannedRecords++
-        val decoded =
-          try {
-            decodeRetainedTrade(record, source, lookbackWindow, symbols, json)
-          } catch (_: IllegalArgumentException) {
-            invalid++
-            null
-          } catch (_: DateTimeParseException) {
-            invalid++
-            null
-          }
-        if (decoded != null) {
-          knownTradesBySymbol.computeIfAbsent(decoded.symbol) { mutableSetOf() }.add(decoded.identity)
-          // Only prior-run trades advance the recovery watermark so fresh live WS trades cannot mask an outage gap.
-          if (decoded.ingestTs < processStartedAt) {
-            val previous = latestPriorEventBySymbol[decoded.symbol]
-            if (previous == null || decoded.eventAt > previous) {
-              latestPriorEventBySymbol[decoded.symbol] = decoded.eventAt
-            }
-          }
+  consumer.assign(cappedStarts.keys)
+  // Kafka 4.1 retains paused state across unchanged manual assignments; resume before seeking.
+  consumer.resume(cappedStarts.keys)
+  cappedStarts.forEach(consumer::seek)
+  val pending = cappedStarts.keys.toMutableSet()
+  while (pending.isNotEmpty()) {
+    val polled = consumer.poll(minOf(tradePollInterval, remaining()))
+    for (record in polled) {
+      val partition = TopicPartition(record.topic(), record.partition())
+      if (partition !in pending || record.offset() >= ends.getValue(partition)) continue
+      scannedRecords++
+      val decoded =
+        try {
+          decodeRetainedTrade(record, source, lookbackWindow, symbols, json)
+        } catch (_: IllegalArgumentException) {
+          invalid++
+          null
+        } catch (_: DateTimeParseException) {
+          invalid++
+          null
         }
-      }
-      val finished = pending.filter { consumer.position(it, remaining()) >= ends.getValue(it) }
-      if (finished.isNotEmpty()) {
-        consumer.pause(finished)
-        pending.removeAll(finished.toSet())
-      }
-      if (pollPacingMs > 0 && !polled.isEmpty && pending.isNotEmpty()) {
-        Thread.sleep(pollPacingMs)
+      if (decoded != null) {
+        knownTradesBySymbol.computeIfAbsent(decoded.symbol) { mutableSetOf() }.add(decoded.identity)
       }
     }
-    if (symbols.all { it in latestPriorEventBySymbol }) break
+    val finished = pending.filter { consumer.position(it, remaining()) >= ends.getValue(it) }
+    if (finished.isNotEmpty()) {
+      consumer.pause(finished)
+      pending.removeAll(finished.toSet())
+    }
+    if (pollPacingMs > 0 && !polled.isEmpty && pending.isNotEmpty()) {
+      Thread.sleep(pollPacingMs)
+    }
   }
 
   if (invalid > 0) logger.warn { "Skipped $invalid malformed retained trades from ${source.topic}" }
   return RetainedTradesSeed(
-    latestPriorEventBySymbol = latestPriorEventBySymbol.toMap(),
     knownTradesBySymbol = knownTradesBySymbol.mapValues { (_, values) -> values.toSet() },
     scannedRecords = scannedRecords,
   )

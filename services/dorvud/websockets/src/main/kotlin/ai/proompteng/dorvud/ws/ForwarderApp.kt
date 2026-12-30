@@ -77,7 +77,6 @@ import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -90,10 +89,11 @@ private const val DEFAULT_ALPACA_BARS_BACKFILL_LOOKBACK_HOURS = 12L
 private const val ALPACA_BARS_BACKFILL_LIMIT = 10_000
 private const val ALPACA_TRADES_BACKFILL_LIMIT = 10_000
 private const val TRADE_BACKFILL_BATCH_SIZE = 64
+private const val MAX_STARTUP_TRADE_IDENTITIES = 100_000
+private const val TRADE_BACKFILL_RETRY_MAX_MS = 300_000L
 private const val BAR_FULL_RECOVERY_TIMEOUT_MS = 180_000L
 private const val BAR_INCREMENTAL_RECOVERY_TIMEOUT_MS = 60_000L
 private const val BACKFILL_BUFFER_MEMORY_CAP_BYTES = 8L * 1024 * 1024
-private val TRADE_BACKFILL_OVERLAP = Duration.ofMinutes(5)
 private const val WEBSOCKET_PING_INTERVAL_MS = 20_000L
 private const val MESSAGE_PACK_TIMESTAMP_32_UNSIGNED_MASK = 0xffffffffL
 private const val MESSAGE_PACK_TIMESTAMP_64_NANO_SHIFT = 34
@@ -380,6 +380,7 @@ class ForwarderApp(
   private val startupBackfillGraceMs: Long = 2_000L,
   private val backfillBatchPacingMs: Long = 25L,
   private val retainedReadPacingMs: Long = 5L,
+  private val tradeBackfillRetryBaseMs: Long = 30_000L,
 ) {
   private val jsonObjectMapper = ObjectMapper()
   private val msgPackMapper = ObjectMapper(MessagePackFactory())
@@ -387,9 +388,8 @@ class ForwarderApp(
   private val backfillDispatcher = Dispatchers.IO.limitedParallelism(1)
   private val backfillMutex = Mutex()
   private val coreStartupSettled = CompletableDeferred<Unit>()
-  private val processStartedAt = AtomicReference<Instant?>(null)
-  private val startupLiveTrades = ConcurrentHashMap.newKeySet<TradeIdentity>()
-  private val deliveredBackfillTrades = ConcurrentHashMap.newKeySet<TradeIdentity>()
+  private val startupLiveTrades = BoundedTradeIdentitySet(MAX_STARTUP_TRADE_IDENTITIES)
+  private val deliveredBackfillTrades = BoundedTradeIdentitySet(MAX_STARTUP_TRADE_IDENTITIES)
   private val optionsWsLastSuccessTs = AtomicReference<Instant?>(null)
   private val ready = AtomicBoolean(false)
   private val wsReady = AtomicBoolean(false)
@@ -426,7 +426,6 @@ class ForwarderApp(
   fun start(): Job {
     val job =
       scope.launch {
-        processStartedAt.compareAndSet(null, Instant.ofEpochMilli(nowMs()))
         logger.info {
           "dorvud-ws starting shard=${config.shardIndex}/${config.shardCount} " +
             "jangarSymbolsUrl=${config.jangarSymbolsUrl} feeds=${marketDataFeeds.map { it.config.feed }} " +
@@ -1022,15 +1021,22 @@ class ForwarderApp(
       awaitAuthOrThrow()
       val initialSymbolsByChannel = feed.config.desiredSymbolsByChannel(initial)
       applySubscribeByChannel(initialSymbolsByChannel)
+      val initialTradeSymbols = initialSymbolsByChannel["trades"].orEmpty()
       val tradesBackfill =
-        if (feed.config.core) {
+        if (feed.config.core && config.enableTradesBackfill && initialTradeSymbols.isNotEmpty()) {
           launch {
             if (startupBackfillGraceMs > 0) {
               withTimeoutOrNull(startupBackfillGraceMs) {
                 coreStartupSettled.await()
               }
             }
-            maybeBackfillTrades(recoveryProducer, feed.sequence, initialSymbolsByChannel["trades"].orEmpty())
+            var retryDelayMs = tradeBackfillRetryBaseMs
+            while (isActive && !coreMarketDataFeed.tradesBackfillDone.get()) {
+              maybeBackfillTrades(recoveryProducer, feed.sequence, initialTradeSymbols)
+              if (coreMarketDataFeed.tradesBackfillDone.get() || retryDelayMs <= 0L) break
+              delay(retryDelayMs)
+              retryDelayMs = (retryDelayMs * 2L).coerceAtMost(TRADE_BACKFILL_RETRY_MAX_MS)
+            }
           }
         } else {
           null
@@ -1559,7 +1565,6 @@ class ForwarderApp(
       try {
         withContext(backfillDispatcher) {
           val requestNow = Instant.ofEpochMilli(nowMs())
-          val startedAt = processStartedAt.get() ?: requestNow
           val lookbackStart = requestNow.minus(Duration.ofHours(config.tradesBackfillLookbackHours))
           val lookbackWindow = AlpacaBarsBackfillWindow(lookbackStart, requestNow)
           val source =
@@ -1575,7 +1580,6 @@ class ForwarderApp(
                 consumerFactory = { recoveryConsumerFactory(config, "trade-recovery") },
                 source = source,
                 lookbackWindow = lookbackWindow,
-                processStartedAt = startedAt,
                 symbols = normalizedSymbols.toSet(),
                 json = json,
                 pollPacingMs = retainedReadPacingMs,
@@ -1586,18 +1590,8 @@ class ForwarderApp(
               logger.warn(error) { "Retained Kafka trades unavailable; continuing full bounded trades backfill" }
               RetainedTradesSeed()
             }
-          val minPriorEvent =
-            normalizedSymbols
-              .mapNotNull { seed.latestPriorEventBySymbol[it] }
-              .takeIf { it.size == normalizedSymbols.size }
-              ?.minOrNull()
-          val effectiveStart =
-            if (minPriorEvent != null) {
-              maxOf(lookbackStart, minPriorEvent.minus(TRADE_BACKFILL_OVERLAP))
-            } else {
-              lookbackStart
-            }
-          val trades = fetchBackfillTrades(normalizedSymbols, effectiveStart, requestNow)
+          // Always fetch the full bounded lookback (sort=desc) because prior live trades do not prove recovery finished.
+          val trades = fetchBackfillTrades(normalizedSymbols, lookbackStart, requestNow)
           if (trades.isEmpty()) {
             coreMarketDataFeed.tradesBackfillDone.set(true)
             startupLiveTrades.clear()
@@ -1605,7 +1599,7 @@ class ForwarderApp(
             logger.warn {
               "trades backfill returned 0 records seeded=${seed.scannedRecords} " +
                 "lookback_hours=${config.tradesBackfillLookbackHours} feed=${config.alpacaFeed} " +
-                "start=$effectiveStart end=$requestNow"
+                "start=$lookbackStart end=$requestNow"
             }
             return@withContext
           }
@@ -1689,12 +1683,12 @@ class ForwarderApp(
           logger.info {
             "trades backfill checked=${trades.size} published=$published seeded=${seed.scannedRecords} " +
               "lookback_hours=${config.tradesBackfillLookbackHours} feed=${config.alpacaFeed} " +
-              "start=$effectiveStart end=$requestNow"
+              "start=$lookbackStart end=$requestNow"
           }
         }
       } catch (e: Exception) {
         currentCoroutineContext().ensureActive()
-        logger.warn(e) { "trades backfill failed; will retry when symbols refresh" }
+        logger.warn(e) { "trades backfill failed; will retry with backoff" }
       }
     }
   }

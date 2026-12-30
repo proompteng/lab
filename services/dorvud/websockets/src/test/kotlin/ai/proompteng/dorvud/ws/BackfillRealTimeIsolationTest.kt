@@ -5,6 +5,7 @@ import ai.proompteng.dorvud.platform.LATEST_REST_SOURCE
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
+import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.call
 import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
@@ -492,7 +493,7 @@ class BackfillRealTimeIsolationTest {
     }
 
   @Test
-  fun `restart seeding skips identical bars preserves corrections and bounds trade recovery window`() =
+  fun `restart seeding skips identical bars preserves corrections and deduplicates retained trades over full bounded lookback`() =
     runBlocking {
       val processStartedAt = Instant.parse("2026-12-30T20:56:20Z")
       val now = processStartedAt.plusSeconds(40)
@@ -639,7 +640,7 @@ class BackfillRealTimeIsolationTest {
           producerFactory = { cfg ->
             BoundedBufferKafkaProducer(cfg.kafka.clientId, 256_000L, 0L).also { producers += it }.mock
           },
-          nowMs = { if (producers.isEmpty()) processStartedAt.toEpochMilli() else now.toEpochMilli() },
+          nowMs = { now.toEpochMilli() },
           recoveryConsumerFactory = { cfg, suffix ->
             if (suffix == "bar-recovery") {
               retainedTopicConsumer(requireNotNull(cfg.topics.bars1m), 1, retainedBars)
@@ -670,14 +671,115 @@ class BackfillRealTimeIsolationTest {
         // 5 genuine corrections (indices 10..14) + 3 missing gaps (indices 200..202) = 8 bars.
         assertEquals(8, emittedBars.size)
         assertEquals(5, emittedBars.count { it.payload.close == 100.75 })
-        // Trade backfill bounded start to priorTradeAt - 5 minutes instead of now - 120h.
-        assertEquals(priorTradeAt.minus(Duration.ofMinutes(5)).toString(), capturedTradeStarts.single())
+        // Trade backfill keeps the full bounded lookback so prior live trades cannot truncate an unrecovered outage gap.
+        assertEquals(now.minus(Duration.ofHours(120)).toString(), capturedTradeStarts.single())
         val emittedTrades =
           backfill.deliveredRecords
             .filter { (rec, _) -> rec.topic() == config.topics.trades }
             .map { (rec, _) -> Json.decodeFromString<Envelope<AlpacaTrade>>(rec.value()) }
         assertEquals(listOf(12L), emittedTrades.map { it.payload.id })
       } finally {
+        app.stop()
+        withTimeout(5_000) { job.join() }
+        server.stop(0, 1000)
+      }
+    }
+
+  @Test
+  fun `trade backfill retries transient REST failure without jangarSymbolsUrl and deduplicates live trades`() =
+    runBlocking {
+      val tradeCalls = AtomicInteger(0)
+      val liveTradeAcked = CompletableDeferred<Unit>()
+      val now = Instant.parse("2026-12-30T20:57:00Z")
+      val liveAt = now.minusSeconds(2)
+      val gapAt = now.minusSeconds(15)
+      val server =
+        embeddedServer(CIO, port = 0) {
+          install(WebSockets)
+          routing {
+            get("/v2/stocks/trades") {
+              val callNum = tradeCalls.incrementAndGet()
+              if (callNum == 1) {
+                call.respondText("transient error", status = HttpStatusCode.InternalServerError)
+                return@get
+              }
+              liveTradeAcked.await()
+              call.respondText(
+                """{"trades":{"NVDA":[
+                  {"t":"$liveAt","p":141.0,"s":50,"i":501,"x":"V"},
+                  {"t":"$gapAt","p":140.5,"s":25,"i":502,"x":"V"}
+                ]},"next_page_token":null}""",
+              )
+            }
+            webSocket("/v2/iex") {
+              incoming.receive()
+              send(Frame.Text("""[{"T":"success","msg":"authenticated"}]"""))
+              val request = Json.parseToJsonElement((incoming.receive() as Frame.Text).readText()).jsonObject
+              val ack = JsonObject(request - "action" + ("T" to JsonPrimitive("subscription")))
+              send(Frame.Text(JsonArray(listOf(ack)).toString()))
+              send(Frame.Text("""[{"T":"t","S":"NVDA","t":"$liveAt","p":141.0,"s":50,"i":501,"x":"V"}]"""))
+              for (frame in incoming) Unit
+            }
+          }
+        }.start(wait = false)
+
+      val port = server.resolvedConnectors().single().port
+      val config =
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "ALPACA_STREAM_URL" to "ws://127.0.0.1:$port",
+            "ALPACA_BASE_URL" to "http://127.0.0.1:$port",
+            "SYMBOLS" to "NVDA",
+            "ENABLE_BARS_BACKFILL" to "false",
+            "ENABLE_TRADES_BACKFILL" to "true",
+            "TRADES_BACKFILL_LOOKBACK_HOURS" to "120",
+            "RECONNECT_BASE_MS" to "20",
+            "RECONNECT_MAX_MS" to "40",
+          ),
+        )
+      val producers = ConcurrentLinkedQueue<BoundedBufferKafkaProducer>()
+      val app =
+        ForwarderApp(
+          config = config,
+          producerFactory = { cfg ->
+            BoundedBufferKafkaProducer(cfg.kafka.clientId, 256_000L, 0L).also { producers += it }.mock
+          },
+          nowMs = { now.toEpochMilli() },
+          recoveryConsumerFactory = { cfg, _ -> emptyRetainedConsumer(cfg.topics.trades) },
+          startupBackfillGraceMs = 50L,
+          backfillBatchPacingMs = 0L,
+          retainedReadPacingMs = 0L,
+          tradeBackfillRetryBaseMs = 25L,
+        )
+      val job = app.start()
+      try {
+        withTimeout(15_000) {
+          while (true) {
+            val live = producers.firstOrNull { it.clientId == "dorvud-ws" }
+            if (!liveTradeAcked.isCompleted &&
+              live?.deliveredRecords?.any { (rec, _) -> rec.topic() == config.topics.trades } == true
+            ) {
+              // Ensure Kafka callback adds the live identity to startupLiveTrades before REST retry returns.
+              delay(50)
+              liveTradeAcked.complete(Unit)
+            }
+            val backfill = producers.firstOrNull { it.clientId == "dorvud-ws-backfill" }
+            val backfillCount = backfill?.deliveredRecords?.count { (rec, _) -> rec.topic() == config.topics.trades } ?: 0
+            if (tradeCalls.get() >= 2 && backfillCount >= 1) break
+            delay(20)
+          }
+        }
+        assertTrue(tradeCalls.get() >= 2, "expected transient REST failure retry without jangarSymbolsUrl")
+        val backfill = producers.single { it.clientId == "dorvud-ws-backfill" }
+        val emittedTrades =
+          backfill.deliveredRecords
+            .filter { (rec, _) -> rec.topic() == config.topics.trades }
+            .map { (rec, _) -> Json.decodeFromString<Envelope<AlpacaTrade>>(rec.value()) }
+        assertEquals(listOf(502L), emittedTrades.map { it.payload.id })
+      } finally {
+        liveTradeAcked.complete(Unit)
         app.stop()
         withTimeout(5_000) { job.join() }
         server.stop(0, 1000)
