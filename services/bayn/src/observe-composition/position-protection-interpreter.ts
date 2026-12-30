@@ -58,6 +58,7 @@ import { JevPositionStore, JevPurpose } from '../jev/portfolio'
 import type { JevProtocol } from '../jev/protocol'
 import { protectiveStopLimitSlippageBps } from '../jev/v47-equity-policy'
 import { evaluateJevPositionManagement, jevPricingQuery, JevAwaitingEvidence } from '../jev/runtime'
+import { isV60PaperXenonProtocol } from '../jev/xenon-rolling-flags'
 import {
   decideJevExit,
   jevMaximumHoldSchedule,
@@ -316,6 +317,14 @@ type Be30Candidate = {
   readonly hold: JevPositionHold
 }
 
+type ExitAdviceCandidate = {
+  readonly symbol: string
+  readonly plan: FundedEntryExitPlan
+  readonly prices: FundedEntryExitPlan['levels']
+  readonly protectionDecisionInput: Parameters<typeof decidePositionProtection>[0]
+  readonly open: readonly Order[]
+}
+
 type CoordinatorAction =
   | {
       readonly _tag: 'Execute'
@@ -351,6 +360,7 @@ type CoordinatorAction =
       readonly _tag: 'Wait'
       readonly details: CycleWaitingDetails
       readonly be30Candidate?: Be30Candidate
+      readonly exitAdviceCandidate?: ExitAdviceCandidate
     }
 
 const mergeWaitHoldTiming = (
@@ -505,7 +515,12 @@ export const advancePositionProtection = (request: {
     const pendingProtectionSymbols = new Set<string>()
     let envelopeSequence = 0
     const nextId = (prefix: string, symbol: string) => `${prefix}:${symbol}:${++envelopeSequence}`
-    const pushWait = (symbol: string, details: CycleWaitingDetails, be30Candidate?: Be30Candidate) => {
+    const pushWait = (
+      symbol: string,
+      details: CycleWaitingDetails,
+      be30Candidate?: Be30Candidate,
+      exitAdviceCandidate?: ExitAdviceCandidate,
+    ) => {
       const wakeAt = maximumHoldWakeAt(details)
       const subRank = details.waitReason === undefined ? 0 : waitReasonSubRank(details.waitReason)
       envelopes.push({
@@ -520,6 +535,7 @@ export const advancePositionProtection = (request: {
           _tag: 'Wait',
           details,
           ...(be30Candidate === undefined ? {} : { be30Candidate }),
+          ...(exitAdviceCandidate === undefined ? {} : { exitAdviceCandidate }),
         },
       })
     }
@@ -1465,9 +1481,71 @@ export const advancePositionProtection = (request: {
         continue
       }
       if (action._tag === 'Wait' && management._tag === 'Wait') {
-        pushWait(symbol, management.details, be30Candidate)
+        const exitAdviceCandidate: ExitAdviceCandidate | undefined =
+          !request.closeDue &&
+          !brokerManagedExits &&
+          manageOpenPosition &&
+          isV60PaperXenonProtocol(protocol) &&
+          capability._tag === 'Mutation' &&
+          action.reason === 'PROTECTED' &&
+          protection._tag === 'Armed' &&
+          management.details.waitReason === 'JEV_POSITION_HELD' &&
+          management.details.positionHold !== undefined &&
+          input.intradayMarketData !== undefined &&
+          document.executionSession !== undefined
+            ? {
+                symbol,
+                plan,
+                prices,
+                protectionDecisionInput,
+                open,
+              }
+            : undefined
+        pushWait(symbol, management.details, be30Candidate, exitAdviceCandidate)
       }
     }
+
+    const dispatchProtectionCancel = (
+      cancel: Extract<CoordinatorAction, { _tag: 'CancelProtection' }>,
+      cancelObservedAt: string,
+    ) =>
+      Effect.gen(function* () {
+        if (capability._tag === 'RecoveryOnly') return wait('PROTECTION_CANCEL_PENDING')
+        const advanced = yield* capability.executionProgram
+          .cancelProtectionOrder(cancel.order.intentId, cancel.order.brokerOrderId, cancel.exitTarget, cancel.reanchor)
+          .pipe(
+            Effect.catch((cause) => {
+              if (!(cause instanceof BrokerMutationError)) return Effect.fail(cause)
+              return Effect.logWarning('Protective cancellation requires broker reconciliation').pipe(
+                Effect.annotateLogs({
+                  brokerOrderId: cancel.order.brokerOrderId,
+                  failure: cause.failure,
+                  outcome: cause.outcome,
+                }),
+                Effect.andThen(Effect.succeed(wait('PROTECTION_CANCEL_PENDING'))),
+              )
+            }),
+          )
+        if (advanced._tag === 'Accepted' && advanced.phase === 'Fresh') {
+          const origin = acceptedExitOrigin(cancel, advanced.receipt, cycle, document)
+          return {
+            _tag: 'PostMutationReconciliation',
+            cycle,
+            delayMs: mutationConsistencyDelayMs,
+            observedAt: cancelObservedAt,
+            protectionReleaseCycleId: cycle.identity.cycleId,
+            ...(origin === undefined ? {} : { protectionExitOrigin: origin }),
+            logContext: {
+              cycleId: cycle.identity.cycleId,
+              intentId: cancel.order.intentId,
+              mutationAction: 'CANCEL',
+              mutationPhase: 'CLOSE',
+            },
+          } as const
+        }
+        if (advanced._tag === 'Accepted') return wait('PROTECTION_PUBLICATION_PENDING')
+        return wait('PROTECTION_CANCEL_PENDING')
+      })
 
     const resolution = coordinateMultiSymbolProtection(envelopes)
     if (resolution._tag === 'Selected') {
@@ -1486,48 +1564,8 @@ export const advancePositionProtection = (request: {
               ? { liquidationRequired: true as const }
               : {}),
           } as const
-        case 'CancelProtection': {
-          if (capability._tag === 'RecoveryOnly') return wait('PROTECTION_CANCEL_PENDING')
-          const advanced = yield* capability.executionProgram
-            .cancelProtectionOrder(
-              winner.order.intentId,
-              winner.order.brokerOrderId,
-              winner.exitTarget,
-              winner.reanchor,
-            )
-            .pipe(
-              Effect.catch((cause) => {
-                if (!(cause instanceof BrokerMutationError)) return Effect.fail(cause)
-                return Effect.logWarning('Protective cancellation requires broker reconciliation').pipe(
-                  Effect.annotateLogs({
-                    brokerOrderId: winner.order.brokerOrderId,
-                    failure: cause.failure,
-                    outcome: cause.outcome,
-                  }),
-                  Effect.andThen(Effect.succeed(wait('PROTECTION_CANCEL_PENDING'))),
-                )
-              }),
-            )
-          if (advanced._tag === 'Accepted' && advanced.phase === 'Fresh') {
-            const origin = acceptedExitOrigin(winner, advanced.receipt, cycle, document)
-            return {
-              _tag: 'PostMutationReconciliation',
-              cycle,
-              delayMs: mutationConsistencyDelayMs,
-              observedAt,
-              protectionReleaseCycleId: cycle.identity.cycleId,
-              ...(origin === undefined ? {} : { protectionExitOrigin: origin }),
-              logContext: {
-                cycleId: cycle.identity.cycleId,
-                intentId: winner.order.intentId,
-                mutationAction: 'CANCEL',
-                mutationPhase: 'CLOSE',
-              },
-            } as const
-          }
-          if (advanced._tag === 'Accepted') return wait('PROTECTION_PUBLICATION_PENDING')
-          return wait('PROTECTION_CANCEL_PENDING')
-        }
+        case 'CancelProtection':
+          return yield* dispatchProtectionCancel(winner, observedAt)
         case 'Arm': {
           const { symbol, plan, prices, short, exitSide, fillAnchored, method, quantityAtoms, resolvedAdaptiveStop } =
             winner
@@ -1685,6 +1723,58 @@ export const advancePositionProtection = (request: {
                 replace: capability.executionProgram.ratchetProtectionStopOrder,
               })
               if (be30Outcome._tag === 'Triggered') return be30Outcome.reconciliation
+            }
+          }
+          if (
+            winner.details.waitReason === 'JEV_POSITION_HELD' &&
+            !request.closeDue &&
+            isV60PaperXenonProtocol(protocol) &&
+            capability._tag === 'Mutation' &&
+            input.intradayMarketData !== undefined &&
+            document.executionSession !== undefined
+          ) {
+            const exitAdviceCandidates = envelopes
+              .flatMap((envelope) =>
+                envelope.payload._tag === 'Wait' && envelope.payload.exitAdviceCandidate !== undefined
+                  ? [envelope.payload.exitAdviceCandidate]
+                  : [],
+              )
+              .toSorted((left, right) => compareCodePoint(left.symbol, right.symbol))
+            for (const candidate of exitAdviceCandidates) {
+              const advised = yield* evaluateJevPositionManagement({
+                cycle,
+                entryDecisionHash: document.contentHash,
+                authorityGenerationHash: input.authorityGenerationHash,
+                protocol,
+                calendar: document.executionSession.calendar,
+                brokerState: state,
+                marketData: input.intradayMarketData,
+                symbol: candidate.symbol,
+                consultExitAdvice: true,
+              })
+              if (advised._tag !== 'Exit') continue
+              const advisedObservedAt = advised.target.observedAt
+              const rechecked = decidePositionProtection({
+                ...candidate.protectionDecisionInput,
+                observedAt: advisedObservedAt,
+                exitTarget: advised.target,
+              })
+              if (rechecked._tag === 'CancelProtection' || rechecked._tag === 'ReanchorProtection') {
+                const order = selectProtectionCancelOrder(candidate.open, rechecked.intentId)
+                if (order?.intentId === undefined) return wait('PROTECTION_CANCEL_PENDING')
+                return yield* dispatchProtectionCancel(
+                  {
+                    _tag: 'CancelProtection',
+                    order: { ...order, intentId: order.intentId },
+                    exitTarget: advised.target,
+                    reanchor: rechecked._tag === 'ReanchorProtection',
+                  },
+                  advisedObservedAt,
+                )
+              }
+              if (rechecked._tag === 'Liquidate') {
+                return { _tag: 'Ready', exitTarget: advised.target } as const
+              }
             }
           }
           const earliestWakeDetails =

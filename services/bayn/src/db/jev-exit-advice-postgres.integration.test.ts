@@ -1,0 +1,425 @@
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { NodeServices } from '@effect/platform-node'
+import { PgClient } from '@effect/sql-pg'
+import { Effect, Layer, ManagedRuntime, Redacted, Result } from 'effect'
+import type { SqlClient } from 'effect/sql'
+
+import { BrokerEnvironment } from '../broker/identity'
+import { makeCycleStore } from '../cycle/store/postgres'
+import { makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
+import { canonicalHashV1Result } from '../hash'
+import { InferencePurpose } from '../inference-costs'
+import { makeInferenceExpenseQuote } from '../inference-expense'
+import { backdatedInferenceExpenseRateCard } from '../inference-expense.test-support'
+import { makeInferenceExpenseStore } from '../inference-expense-postgres'
+import { authenticateJevResponse, decodeJevResponse, JevFailure, jevModel } from '../jev/contract'
+import {
+  buildJevExitAdviceRequest,
+  computeJevExitAdviceFacts,
+  computeJevExitAdviceSnapshotId,
+  JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION,
+  JEV_EXIT_ADVICE_QUESTION_NAMES,
+  jevExitAdvicePolicyHash,
+  makeJevExitAdviceEvaluationReceipt,
+  makeJevExitAdviceEvaluationRequest,
+  makeJevExitAdviceResolution,
+} from '../jev/exit-advice'
+import { nativeJevFixture } from '../jev/native.test-support'
+import { JevPurpose } from '../jev/portfolio'
+import { candidateJevProtocolV60OrderFlowDocument, decodeJevProtocol } from '../jev/protocol'
+import type { IntradayBar, IntradayQuote } from '../market-data/intraday/model'
+import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
+import { isShortExitPlan } from '../strategy/funded-exit-plan'
+import { baynTestPostgresUrl } from '../test-environment.test-support'
+import { resetAndMigratePostgresSchema } from '../testing/postgres-schema.test-support'
+import { fixtureRuntime } from '../testing/runtime-fixtures'
+import { utcInstantFromEpochMillis } from '../time'
+import { makeJevExitAdviceStore } from './jev-exit-advice-postgres'
+
+const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
+const v60 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV60OrderFlowDocument))
+const accountId = 'v60-exit-advice-pg-test'
+const generationHash = '1'.repeat(64)
+const parentGenerationHash = '2'.repeat(64)
+const fillAt = '2026-09-04T14:31:00.000Z'
+const baseObservedAt = '2026-09-04T14:47:10.000Z'
+
+const makeRawResponse = (
+  request: ReturnType<typeof buildJevExitAdviceRequest> extends Result.Result<infer T, unknown>
+    ? T extends { readonly request: infer R }
+      ? R
+      : never
+    : never,
+) => {
+  const q = JEV_EXIT_ADVICE_QUESTION_NAMES
+  const partQuestion = request.questions[q.participationQuality]
+  const legend =
+    partQuestion?.type === 'score'
+      ? Object.fromEntries(partQuestion.criteria.map((description, index) => [String(index), description]))
+      : {}
+  const regime = {
+    favorable_continuation: 0.05,
+    orderly_pullback: 0.05,
+    stalled_drift: 0.15,
+    adverse_reversal: 0.75,
+  }
+  const probs = { '0': 0.4, '1': 0.45, '2': 0.1, '3': 0.05, '4': 0 }
+  return {
+    model: jevModel,
+    answers: {
+      [q.evidenceIdentifiable]: { type: 'noul', noul: 0.9 },
+      [q.trajectoryRegime]: { type: 'choice', choice: 'adverse_reversal', confidence: 0.85, probabilities: regime },
+      [q.thesisIntact]: { type: 'noul', noul: 0.15 },
+      [q.adverseReversalConfirmed]: { type: 'noul', noul: 0.85 },
+      [q.continuationLikely]: { type: 'noul', noul: 0.15 },
+      [q.participationQuality]: {
+        type: 'score',
+        score: Object.entries(probs).reduce((acc, [k, v]) => acc + Number(k) * v, 0),
+        confidence: 0.9,
+        probabilities: probs,
+        legend,
+      },
+      [q.winnerExhaustion]: { type: 'noul', noul: 0.2 },
+    },
+    usage: { input_tokens: 420, output_tokens: 32 },
+  }
+}
+
+const makeBars = (symbol: string, startIso: string, closes: readonly number[]): IntradayBar[] => {
+  const startMs = Date.parse(startIso)
+  return closes.map((close, idx) => {
+    const open = idx === 0 ? close : closes[idx - 1]!
+    return {
+      provider: 'alpaca',
+      universeId: 'test',
+      universeSymbolHash: '0'.repeat(64),
+      feed: 'iex',
+      marketSession: 'regular',
+      delayClass: 'real_time_exchange_only',
+      symbol,
+      eventAt: utcInstantFromEpochMillis(startMs + idx * 60_000),
+      ingestedAt: utcInstantFromEpochMillis(startMs + (idx + 1) * 60_000),
+      sourceTopic: 'bars',
+      sourcePartition: 0,
+      sourceOffset: String(idx + 1),
+      schemaVersion: 1,
+      channel: 'bars',
+      final: true,
+      open,
+      high: Math.max(open, close) + 0.01,
+      low: Math.min(open, close) - 0.01,
+      close,
+      volume: 1000,
+      vwap: close,
+      tradeCount: '10',
+    }
+  })
+}
+
+const makeQuote = (symbol: string, bidPrice: number, askPrice: number, eventAt: string): IntradayQuote => ({
+  provider: 'alpaca',
+  universeId: 'test',
+  universeSymbolHash: '0'.repeat(64),
+  feed: 'iex',
+  marketSession: 'regular',
+  delayClass: 'real_time_exchange_only',
+  symbol,
+  eventAt,
+  ingestedAt: eventAt,
+  sourceTopic: 'quotes',
+  sourcePartition: 0,
+  sourceOffset: '1',
+  schemaVersion: 1,
+  bidPrice,
+  askPrice,
+  bidSize: 500,
+  askSize: 500,
+})
+
+const seedV60CycleAndAuthority = (native: ReturnType<typeof nativeJevFixture>) =>
+  Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient
+    const state = native.portfolio.brokerState
+    const r = state.reconciliation
+    const initialAt = new Date(Date.parse(fillAt) - 2000).toISOString()
+    const policy = yield* Effect.fromResult(makeV8PaperExecutionRiskPolicy(accountId, v60.universe))
+    const policyHash = yield* Effect.fromResult(canonicalHashV1Result(policy))
+    const paramHash = yield* Effect.fromResult(canonicalHashV1Result(v60))
+    yield* sql`INSERT INTO authority_generations(generation_hash,schema_version,maximum,authority_version,activated_at)
+      VALUES (${parentGenerationHash},'bayn.authority-generation-history.v1','OBSERVE',1,${initialAt})
+      ON CONFLICT DO NOTHING`
+    yield* sql`INSERT INTO reconciliations(reconciliation_id,schema_version,account_id,expected_hash,observed_hash,content_hash,status,discrepancies,reconciled_at)
+      VALUES (${r.reconciliationId},${r.schemaVersion},${accountId},${r.expectedHash},${r.observedHash},${r.contentHash},'EXACT','[]'::jsonb,${fillAt})
+      ON CONFLICT DO NOTHING`
+    yield* sql`INSERT INTO authority_generations(
+      generation_hash,schema_version,activation_schema_version,previous_generation_hash,maximum,authority_version,
+      activation_source_revision,activation_image_repository,activation_image_digest,
+      strategy_name,strategy_behavior_hash,strategy_parameter_hash,strategy_parameter_schema_version,strategy_protocol_hash,
+      account_id,broker_identity_schema_version,broker_identity_hash,broker_provider,broker_environment,
+      risk_policy_hash,proof_plan_hash,reconciliation_id,reconciliation_content_hash,research_plan_hash,activated_at
+    ) VALUES (
+      ${generationHash},'bayn.authority-generation-history.v1','bayn.paper-authority-generation.v3',${parentGenerationHash},'PAPER',2,
+      ${fixtureRuntime.provenance.sourceRevision},${fixtureRuntime.provenance.image.repository},${fixtureRuntime.provenance.image.digest},
+      'jev',${fixtureRuntime.provenance.strategy.behaviorHash},${paramHash},${v60.schemaVersion},${native.draft.identity.strategyProtocolHash},
+      ${accountId},'bayn.broker-identity.v2',${'9'.repeat(64)},'alpaca',${BrokerEnvironment.Sandbox},
+      ${policyHash},${'8'.repeat(64)},${r.reconciliationId},${r.contentHash},${'7'.repeat(64)},${fillAt}
+    ) ON CONFLICT DO NOTHING`
+    const cycleStore = yield* makeCycleStore()
+    yield* cycleStore.acquire(native.draft, fillAt)
+    return native.draft.identity.cycleId
+  })
+
+describePostgres('Jev exit advice PostgreSQL persistence and expense attribution', () => {
+  let runtime: ManagedRuntime.ManagedRuntime<
+    PgClient.PgClient | SqlClient.SqlClient | Layer.Success<typeof NodeServices.layer>,
+    unknown
+  >
+
+  beforeAll(() => {
+    const url = new URL(baynTestPostgresUrl!)
+    if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) || !url.pathname.endsWith('_test')) {
+      throw new Error('Exit advice PG integration test requires a local _test database')
+    }
+    runtime = ManagedRuntime.make(
+      PgClient.layer({ url: Redacted.make(baynTestPostgresUrl!), maxConnections: 2 }).pipe(
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    )
+  })
+
+  afterAll(async () => {
+    await runtime?.dispose()
+  })
+
+  const buildRequestForSlot = (
+    native: ReturnType<typeof nativeJevFixture>,
+    cycleId: string,
+    checkpointMinuteEndAt: string,
+    observedAt: string,
+  ) => {
+    if (native.portfolio.purpose !== JevPurpose.Manage) throw new Error('expected managed portfolio')
+    const symbol = native.portfolio.entryFills[0]!.symbol
+    const exitPlan = native.portfolio.exitPolicy.plans[symbol]!
+    const entryPrice =
+      Number(native.portfolio.brokerState.positions.find((p) => p.symbol === symbol)!.averageEntryPriceMicros) /
+      1_000_000
+    const short = isShortExitPlan(exitPlan)
+    const closes = Array.from({ length: 16 }, (_, i) =>
+      short ? entryPrice * (1 + i * 0.0003) : entryPrice * (1 - i * 0.0003),
+    )
+    const lastClose = closes.at(-1)!
+    const quote = makeQuote(symbol, lastClose - 0.01, lastClose + 0.01, observedAt)
+    const contextSnapshot = {
+      bars: makeBars(symbol, fillAt, closes),
+      quotes: [quote],
+      trades: [],
+      latestQuotes: { [symbol]: quote },
+      manifest: { rangeEndAt: checkpointMinuteEndAt, snapshotId: 'b'.repeat(64) },
+    } as unknown as StrategyMarketSnapshot
+    const facts = Result.getOrThrow(
+      computeJevExitAdviceFacts({
+        portfolio: native.portfolio,
+        exitPlan,
+        protocol: v60,
+        symbol,
+        observedAt,
+        exitAt: '2026-09-04T17:00:00.000Z',
+        quote,
+        contextSnapshot,
+      }),
+    )
+    const built = Result.getOrThrow(buildJevExitAdviceRequest(facts))
+    const factsHash = Result.getOrThrow(canonicalHashV1Result(facts))
+    const snapshotId = Result.getOrThrow(
+      computeJevExitAdviceSnapshotId({
+        cycleId,
+        entryDecisionHash: native.portfolio.entryDecisionHash,
+        symbol,
+        checkpointMinuteEndAt,
+        contextSnapshotId: contextSnapshot.manifest.snapshotId,
+        factsHash,
+      }),
+    )
+    const evalRequest = Result.getOrThrow(
+      makeJevExitAdviceEvaluationRequest({
+        cycleId,
+        authorityGenerationHash: generationHash,
+        snapshotId,
+        symbol,
+        observedAt,
+        expiresAt: new Date(Date.parse(observedAt) + v60.inferenceValidityMs).toISOString(),
+        requestHash: built.requestHash,
+        request: built.request,
+      }),
+    )
+    return {
+      symbol,
+      entryDecisionHash: native.portfolio.entryDecisionHash,
+      facts,
+      factsHash,
+      evalRequest,
+      rawResponse: makeRawResponse(built.request),
+    }
+  }
+
+  test('persists v1 MANAGE rows, enforces dedup and 12-call cap, freezes expense quote, and rejects invalid v1 rows', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        yield* resetAndMigratePostgresSchema
+        const sql = yield* PgClient.PgClient
+        const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
+        const cycleId = yield* seedV60CycleAndAuthority(native)
+        const store = yield* makeJevExitAdviceStore
+        const expenseStore = makeInferenceExpenseStore(sql, accountId, '2026-01-01')
+
+        // Slot 1: RECEIVED outcome
+        const slot1Minute = '2026-09-04T14:47:00.000Z'
+        const slot1 = buildRequestForSlot(native, cycleId, slot1Minute, baseObservedAt)
+        const claim1 = yield* store.claimRequest({
+          request: slot1.evalRequest,
+          entryDecisionHash: slot1.entryDecisionHash,
+          checkpointMinuteEndAt: slot1Minute,
+        })
+        expect(claim1).toBe('CLAIMED')
+
+        // Duplicate claim in same slot must be rejected
+        const dup = yield* store.claimRequest({
+          request: slot1.evalRequest,
+          entryDecisionHash: slot1.entryDecisionHash,
+          checkpointMinuteEndAt: slot1Minute,
+        })
+        expect(dup).toBe('DUPLICATE')
+
+        const decoded = Result.getOrThrow(decodeJevResponse(slot1.evalRequest.request, slot1.rawResponse))
+        const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
+        const startedAt = '2026-09-04T14:47:10.050Z'
+        const completedAt = '2026-09-04T14:47:10.200Z'
+        const inference = {
+          requestHash: slot1.evalRequest.requestHash,
+          responseHash,
+          startedAt,
+          completedAt,
+          response: authenticateJevResponse(slot1.evalRequest.requestHash, responseHash, decoded),
+        }
+        const receipt1 = Result.getOrThrow(
+          makeJevExitAdviceEvaluationReceipt(slot1.evalRequest, {
+            startedAt,
+            completedAt,
+            outcome: { status: 'RECEIVED', inference },
+          }),
+        )
+        const resolution1 = Result.getOrThrow(makeJevExitAdviceResolution(slot1.evalRequest, receipt1))
+        yield* store.recordOutcome({
+          request: slot1.evalRequest,
+          receipt: receipt1,
+          resolution: resolution1,
+          entryDecisionHash: slot1.entryDecisionHash,
+          checkpointMinuteEndAt: slot1Minute,
+          factsHash: slot1.factsHash,
+          policyHash: jevExitAdvicePolicyHash,
+          action: 'EXIT',
+          subreason: 'FAILED_THESIS',
+        })
+
+        // Verify enqueue_inference_expense_source() queued v1 request and expenseStore freezes v1 quote with purpose MANAGE
+        const sources = yield* expenseStore.newSources
+        const exitSource = sources.find((s) => s.requestId === slot1.evalRequest.requestId)
+        expect(exitSource).toBeDefined()
+        const quote = Result.getOrThrow(makeInferenceExpenseQuote(exitSource!, backdatedInferenceExpenseRateCard))
+        yield* expenseStore.freeze([quote])
+        expect(quote.schemaVersion).toBe('bayn.inference-expense-quote.v1')
+        expect(quote.line.purpose).toBe(InferencePurpose.Manage)
+        expect(quote.line.model).toBe(jevModel)
+        expect(quote.line.inputTokens).toBe('420')
+
+        // Fill remaining 11 distinct slots with FAILED outcome to verify FAILED receipts and 12-call cap
+        for (let i = 1; i < JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION; i++) {
+          const minuteMs = Date.parse(slot1Minute) + i * 60_000
+          const slotMinute = utcInstantFromEpochMillis(minuteMs)
+          const obsAt = utcInstantFromEpochMillis(minuteMs + 10_000)
+          const slot = buildRequestForSlot(native, cycleId, slotMinute, obsAt)
+          const claimed = yield* store.claimRequest({
+            request: slot.evalRequest,
+            entryDecisionHash: slot.entryDecisionHash,
+            checkpointMinuteEndAt: slotMinute,
+          })
+          expect(claimed).toBe('CLAIMED')
+          const failedReceipt = Result.getOrThrow(
+            makeJevExitAdviceEvaluationReceipt(slot.evalRequest, {
+              startedAt: utcInstantFromEpochMillis(minuteMs + 10_050),
+              completedAt: utcInstantFromEpochMillis(minuteMs + 10_200),
+              outcome: {
+                status: 'FAILED',
+                failure: JevFailure.Timeout,
+                httpStatus: null,
+                responseHash: null,
+                rejectedResponse: null,
+              },
+            }),
+          )
+          const failedResolution = Result.getOrThrow(makeJevExitAdviceResolution(slot.evalRequest, failedReceipt))
+          yield* store.recordOutcome({
+            request: slot.evalRequest,
+            receipt: failedReceipt,
+            resolution: failedResolution,
+            entryDecisionHash: slot.entryDecisionHash,
+            checkpointMinuteEndAt: slotMinute,
+            factsHash: slot.factsHash,
+            policyHash: jevExitAdvicePolicyHash,
+            action: 'HOLD',
+            subreason: null,
+          })
+        }
+
+        // 13th distinct slot must hit the durable 12-call cap
+        const capMinuteMs = Date.parse(slot1Minute) + JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION * 60_000
+        const capSlot = buildRequestForSlot(
+          native,
+          cycleId,
+          utcInstantFromEpochMillis(capMinuteMs),
+          utcInstantFromEpochMillis(capMinuteMs + 10_000),
+        )
+        expect(
+          yield* store.claimRequest({
+            request: capSlot.evalRequest,
+            entryDecisionHash: capSlot.entryDecisionHash,
+            checkpointMinuteEndAt: utcInstantFromEpochMillis(capMinuteMs),
+          }),
+        ).toBe('DUPLICATE')
+
+        // Check constraint rejects invalid v1 request with wrong model or non-MANAGE purpose
+        const wrongModelId = 'a'.repeat(64)
+        const wrongModel = {
+          ...slot1.evalRequest,
+          requestId: wrongModelId,
+          snapshotId: 'b'.repeat(64),
+          request: { ...slot1.evalRequest.request, model: 'jev-1.14.0' },
+        }
+        const wrongModelErr = yield* Effect.exit(
+          sql`INSERT INTO jev_evaluation_requests (request_id, cycle_id, authority_generation_hash, payload)
+            VALUES (${wrongModelId}, ${cycleId}, ${generationHash}, ${sql.json(wrongModel)})`,
+        )
+        expect(wrongModelErr._tag).toBe('Failure')
+
+        const wrongPurposeId = 'c'.repeat(64)
+        const wrongPurpose = {
+          ...slot1.evalRequest,
+          requestId: wrongPurposeId,
+          snapshotId: 'd'.repeat(64),
+          request: {
+            ...slot1.evalRequest.request,
+            state: {
+              ...(slot1.evalRequest.request.state as Record<string, unknown>),
+              task: { decisionPurpose: 'ENTRY' },
+            },
+          },
+        }
+        const wrongPurposeErr = yield* Effect.exit(
+          sql`INSERT INTO jev_evaluation_requests (request_id, cycle_id, authority_generation_hash, payload)
+            VALUES (${wrongPurposeId}, ${cycleId}, ${generationHash}, ${sql.json(wrongPurpose)})`,
+        )
+        expect(wrongPurposeErr._tag).toBe('Failure')
+      }),
+    )
+  })
+})

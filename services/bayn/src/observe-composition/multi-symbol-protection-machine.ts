@@ -188,6 +188,8 @@ export const liquidationReasonUrgency = (reason: JevExitReason | undefined): num
       return 6
     case JevExitReason.XenonRebalance:
       return 7
+    case JevExitReason.JevExitAdvice:
+      return 7
     case undefined:
       return 8
   }

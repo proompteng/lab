@@ -46,6 +46,8 @@ import { evaluateIntradayRegimeFlipExit, IntradayRegimeSide } from './intraday-r
 import { intradayRegimePolicyForProtocol } from './v47-equity-policy'
 import { computeSnapshotBreadth } from './v55-gates'
 
+import { JevExitAdviceEvidenceSchema, verifyJevExitAdviceTrigger } from './exit-advice'
+
 export enum JevExitReason {
   ProfitTarget = 'PROFIT_TARGET',
   MaximumHold = 'MAXIMUM_HOLD',
@@ -56,6 +58,7 @@ export enum JevExitReason {
   XenonRebalance = 'F3_W1B_DROP',
   XenonUnmatchedOpening = 'XENON_UNMATCHED_OPENING',
   XenonPhaseClose = 'P2_EXIT',
+  JevExitAdvice = 'JEV_EXIT_ADVICE',
 }
 
 const TriggerSchema = Schema.Union([
@@ -72,6 +75,12 @@ const TriggerSchema = Schema.Union([
     ]),
     manifest: JevObservationSchema.fields.manifest,
     rows: JevObservationSchema.fields.rows,
+  }),
+  Schema.Struct({
+    reason: Schema.Literal(JevExitReason.JevExitAdvice),
+    manifest: JevObservationSchema.fields.manifest,
+    rows: JevObservationSchema.fields.rows,
+    advice: JevExitAdviceEvidenceSchema,
   }),
 ])
 
@@ -651,6 +660,38 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
         const reason = yield* jevBasketExitReason(protocol, entryPlan, portfolio, snapshot)
         if (reason !== trigger.reason)
           return yield* invalid('The basket exit decision does not reproduce for this held symbol')
+        break
+      }
+      case JevExitReason.JevExitAdvice: {
+        const short = isShortExitPlan(entryPlan)
+        const { quote, snapshot } = yield* verifiedPositionQuote(
+          {
+            ...evidence,
+            symbol: position.symbol,
+            ...(short ? { positionSide: 'SHORT' as const } : {}),
+          },
+          trigger,
+        )
+        if (!validXenonPlanHoldForSession(protocol, entryPlan, snapshot.manifest.calendar, evidence.sessionDate))
+          return yield* invalid('Exit plan maximumHoldingMinutes does not match the effective session horizon')
+        const symbolFills = portfolio.entryFills.filter((fill) => fill.symbol === position.symbol)
+        const firstFill = symbolFills[0] ?? portfolio.entryFills[0]
+        if (firstFill === undefined || !('advice' in trigger))
+          return yield* invalid('Exit advice requires the held fill basis and advice payload')
+        const inferenceValidityMs = protocol.inferenceValidityMs ?? 10_000
+        yield* verifyJevExitAdviceTrigger({
+          cycleId: evidence.cycleId,
+          entryDecisionHash: portfolio.entryDecisionHash,
+          symbol: position.symbol,
+          positionSide: short ? 'SHORT' : 'LONG',
+          firstFillOccurredAt: firstFill.occurredAt,
+          exitObservedAt: evidence.observedAt,
+          inferenceValidityMs,
+          advice: trigger.advice,
+        })
+        const quoteDeadlineMs = Date.parse(quote.eventAt) + protocol.maximumQuoteAgeMs
+        const inferenceDeadlineMs = Date.parse(trigger.advice.inference.completedAt) + inferenceValidityMs
+        commitDeadlineAt = new Date(Math.min(quoteDeadlineMs, inferenceDeadlineMs)).toISOString()
         break
       }
       case JevExitReason.ProtectiveStop:

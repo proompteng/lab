@@ -893,6 +893,7 @@ const classifyInitialFill = (
     case 'PROFIT_TARGET':
     case 'MAXIMUM_HOLD':
     case 'OPPOSITE_BAND_EXIT':
+    case 'JEV_EXIT_ADVICE':
       return Result.succeed('NON_STOP')
     case 'PROTECTION_RELEASED':
       return Result.succeed('PENDING_PROTECTION_RELEASE')
