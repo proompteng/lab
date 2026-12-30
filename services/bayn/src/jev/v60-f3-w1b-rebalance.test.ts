@@ -6,6 +6,7 @@ import { CycleState } from '../cycle/model'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { retryableOperationalError } from '../errors'
 import { OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/contracts'
+import { decidePositionProtection, type ProtectionOrderState } from '../execution/position-protection'
 import { defaultBaynFeatureFlags } from '../feature-flags'
 import {
   IntradaySnapshotFailure,
@@ -75,6 +76,9 @@ const makeManagedF3Portfolio = (input: {
   readonly equityMicros?: string
   readonly buyingPowerMicros?: string
   readonly purpose?: JevPurpose
+  readonly xenonOpeningEntryOnly?: boolean
+  readonly isolatedStopOnly?: boolean
+  readonly marketPriceMicros?: string
 }) => {
   const protocol = input.protocol ?? v60
   const observedAt = at(input.minute, input.seconds ?? 2)
@@ -126,29 +130,52 @@ const makeManagedF3Portfolio = (input: {
     : basePlan
   const state = original.brokerState
   const templatePos = state.positions[0]!
-  const orders = state.orders.map((order) => ({
-    ...order,
-    symbol: input.symbol,
-    side: isShort ? OrderSide.Sell : OrderSide.Buy,
-  }))
   const templateQtyAbs =
     BigInt(templatePos.quantityAtoms) < 0n ? -BigInt(templatePos.quantityAtoms) : BigInt(templatePos.quantityAtoms)
+  const orders = input.isolatedStopOnly
+    ? [
+        {
+          ...state.orders[0]!,
+          symbol: input.symbol,
+          side: isShort ? OrderSide.Sell : OrderSide.Buy,
+        },
+        {
+          ...state.orders[0]!,
+          brokerOrderId: 'isolated-stop',
+          clientOrderId: 'isolated-stop-client',
+          symbol: input.symbol,
+          side: isShort ? OrderSide.Buy : OrderSide.Sell,
+          orderType: OrderType.StopLimit,
+          timeInForce: TimeInForce.Day,
+          stopPriceMicros: plan.levels.stopPriceMicros,
+          limitPriceMicros: plan.levels.stopLimitPriceMicros,
+          quantityAtoms: templateQtyAbs.toString(),
+          filledQuantityAtoms: '0',
+          status: OrderStatus.New,
+        },
+      ]
+    : state.orders.map((order) => ({
+        ...order,
+        symbol: input.symbol,
+        side: isShort ? OrderSide.Sell : OrderSide.Buy,
+      }))
   const positions = input.held.map((spec) => {
     const qtyAbs = spec.symbol === input.symbol ? templateQtyAbs : (spec.shares ?? 100n) * quantityScale
     const qty = spec.side === 'SHORT' ? -qtyAbs : qtyAbs
-    if (spec.symbol === input.symbol && !isShort) {
+    if (spec.symbol === input.symbol && !isShort && input.marketPriceMicros === undefined) {
       return { ...templatePos, symbol: spec.symbol }
     }
-    const marketValue = (qty * 100_000_000n) / quantityScale
+    const priceMicros = BigInt(input.marketPriceMicros ?? '100000000')
+    const marketValue = (qty * priceMicros) / quantityScale
     return {
       ...templatePos,
       symbol: spec.symbol,
       quantityAtoms: qty.toString(),
-      marketPriceMicros: '100000000',
+      marketPriceMicros: priceMicros.toString(),
       marketValueMicros: marketValue.toString(),
-      costBasisMicros: marketValue.toString(),
+      costBasisMicros: ((qty * 100_000_000n) / quantityScale).toString(),
       averageEntryPriceMicros: '100000000',
-      unrealizedPnlMicros: '0',
+      unrealizedPnlMicros: ((qty * (priceMicros - 100_000_000n)) / quantityScale).toString(),
     }
   })
   const account = {
@@ -167,6 +194,8 @@ const makeManagedF3Portfolio = (input: {
   const basePortfolio = {
     ...original,
     concurrentDisjointPositions: true as const,
+    ...(input.xenonOpeningEntryOnly ? { xenonOpeningEntryOnly: true as const } : {}),
+    ...(input.isolatedStopOnly ? { protectionIntentIds: [orders[0]!.intentId] } : {}),
     brokerState: {
       ...nextState,
       reconciliation: { ...state.reconciliation, expectedHash: hash, observedHash: hash },
@@ -191,26 +220,29 @@ const makeBreadthSnapshot = (input: {
   readonly bar0CloseBySymbol?: Readonly<Record<string, number>>
   readonly driftUp?: boolean
   readonly barOverride?: (bar: ReturnType<typeof makeIntradayMomentumTestSnapshot>['bars'][number]) => number
+  readonly barFilter?: (bar: ReturnType<typeof makeIntradayMomentumTestSnapshot>['bars'][number]) => boolean
 }) => {
   const q = Result.getOrThrow(jevBreadthRegimeQuery(input.fixture.draft, input.protocol, calendar, input.observedAt))
   const raw = makeIntradayMomentumTestSnapshot(input.protocol, { ...q, archiveWatermarks: [] })
-  const bars = raw.bars.map((bar) => {
-    const close = input.barOverride
-      ? input.barOverride(bar)
-      : bar.eventAt === session.openAt
-        ? (input.bar0CloseBySymbol?.[bar.symbol] ?? 100.0)
-        : input.driftUp === false
-          ? 99.4
-          : 100.6
-    const open = bar.eventAt === session.openAt ? 100.0 : close
-    return {
-      ...bar,
-      open,
-      close,
-      high: Math.max(bar.high, open, close),
-      low: Math.min(bar.low, open, close),
-    }
-  })
+  const bars = raw.bars
+    .filter((bar) => (input.barFilter === undefined ? true : input.barFilter(bar)))
+    .map((bar) => {
+      const close = input.barOverride
+        ? input.barOverride(bar)
+        : bar.eventAt === session.openAt
+          ? (input.bar0CloseBySymbol?.[bar.symbol] ?? 100.0)
+          : input.driftUp === false
+            ? 99.4
+            : 100.6
+      const open = bar.eventAt === session.openAt ? 100.0 : close
+      return {
+        ...bar,
+        open,
+        close,
+        high: Math.max(bar.high, open, close),
+        low: Math.min(bar.low, open, close),
+      }
+    })
   return streamingFixtureFromRaw({ ...raw, bars }, q).snapshot
 }
 
@@ -220,22 +252,38 @@ const makePricingSnapshot = (
   observedAt: string,
   symbol: string,
   bidOverride?: number,
+  askOverride?: number,
+  quoteAgeMs?: number,
 ) => {
   const pricingQuery = Result.getOrThrow(
     jevPricingQuery(fixture.draft, protocol, calendar, observedAt, [symbol], IntradaySnapshotPurpose.Liquidation),
   )
   const raw = makeIntradayMomentumTestSnapshot(protocol, { ...pricingQuery, archiveWatermarks: [] })
+  const effectiveAsk = askOverride ?? (bidOverride === undefined ? undefined : bidOverride + 0.1)
+  const staleAt = quoteAgeMs === undefined ? undefined : new Date(Date.parse(observedAt) - quoteAgeMs).toISOString()
   const customized =
-    bidOverride === undefined
+    bidOverride === undefined && effectiveAsk === undefined && staleAt === undefined
       ? raw
       : {
           ...raw,
           quotes: raw.quotes.map((quote) =>
-            quote.symbol === symbol ? { ...quote, bidPrice: bidOverride, askPrice: bidOverride + 0.1 } : quote,
+            quote.symbol === symbol
+              ? {
+                  ...quote,
+                  ...(bidOverride === undefined ? {} : { bidPrice: bidOverride }),
+                  ...(effectiveAsk === undefined ? {} : { askPrice: effectiveAsk }),
+                  ...(staleAt === undefined ? {} : { eventAt: staleAt, ingestedAt: staleAt }),
+                }
+              : quote,
           ),
           latestQuotes: {
             ...raw.latestQuotes,
-            [symbol]: { ...raw.latestQuotes[symbol]!, bidPrice: bidOverride, askPrice: bidOverride + 0.1 },
+            [symbol]: {
+              ...raw.latestQuotes[symbol]!,
+              ...(bidOverride === undefined ? {} : { bidPrice: bidOverride }),
+              ...(effectiveAsk === undefined ? {} : { askPrice: effectiveAsk }),
+              ...(staleAt === undefined ? {} : { eventAt: staleAt, ingestedAt: staleAt }),
+            },
           },
         }
   return streamingFixtureFromRaw(customized, pricingQuery).snapshot
@@ -850,5 +898,602 @@ describe('V60 F3_W1B_ETF admission and funding gate on unsettled F3_W1B_DROP', (
     expect(Result.getOrThrow(evaluateXenonPlanWithFullBasket(flatF1.observation, { graceMinutes: 2 })).orders).toEqual(
       [],
     )
+  })
+})
+
+describe('V60 30th-minute real command choice across held states, price protection, and hold bounds', () => {
+  const protectionIntentId = 'f'.repeat(64)
+  const defaultBar0CloseBySymbol: Record<string, number> = {
+    AAPL: 100.5, // frozen F3_W1A_L #1 (stronger LONG)
+    NVDA: 100.2, // frozen F3_W1A_L #2 (weaker LONG -> dropped when dAm = -1)
+    TSLA: 99.6, // frozen F3_W1A_S #1 (stronger SHORT)
+    META: 99.5, // frozen F3_W1A_S #2 (weaker SHORT -> dropped when dAm = +1)
+  }
+
+  const signedQtyAtoms = (
+    portfolio: ReturnType<typeof makeManagedF3Portfolio>['portfolio'],
+    symbol: string,
+  ): bigint => {
+    const pos = portfolio.brokerState.positions.find((entry) => entry.symbol === symbol)
+    if (pos === undefined) throw new Error(`Missing position for ${symbol}`)
+    return BigInt(pos.quantityAtoms)
+  }
+
+  const armedProtectionFor = (
+    plan: ReturnType<typeof makeManagedF3Portfolio>['plan'],
+    quantityAtoms: bigint,
+  ): ProtectionOrderState => ({
+    _tag: 'Armed',
+    intentId: protectionIntentId,
+    method: 'BRACKET',
+    quantityAtoms: quantityAtoms < 0n ? -quantityAtoms : quantityAtoms,
+    stopPriceMicros: BigInt(plan.levels.stopPriceMicros),
+    stopLimitPriceMicros: BigInt(plan.levels.stopLimitPriceMicros),
+    profitLimitPriceMicros: BigInt(plan.levels.profitLimitPriceMicros),
+  })
+
+  const commandFor = (
+    managed: ReturnType<typeof makeManagedF3Portfolio>,
+    management: Awaited<ReturnType<typeof runManagement>>,
+    protection: ProtectionOrderState,
+  ) => {
+    const quantityAtoms = signedQtyAtoms(managed.portfolio, managed.plan.levels.symbol)
+    return decidePositionProtection({
+      plan: managed.plan,
+      prices: managed.plan.levels,
+      entry: { _tag: 'Settled' },
+      quantityAtoms,
+      protection,
+      exitDue: false,
+      ...(management._tag === 'Exit' ? { exitTarget: management.target } : {}),
+      observedAt: managed.observedAt,
+      regularCloseAt: session.closeAt,
+    })
+  }
+
+  const evaluateLegWithBreadth = async (input: {
+    readonly symbol: string
+    readonly held: readonly HeldSpec[]
+    readonly driftUp: boolean
+    readonly bar0CloseBySymbol?: Readonly<Record<string, number>>
+    readonly barOverride?: (bar: ReturnType<typeof makeIntradayMomentumTestSnapshot>['bars'][number]) => number
+    readonly barFilter?: (bar: ReturnType<typeof makeIntradayMomentumTestSnapshot>['bars'][number]) => boolean
+    readonly minute?: number
+    readonly fillMinute?: number
+    readonly seconds?: number
+    readonly marketPriceMicros?: string
+    readonly bidOverride?: number
+    readonly askOverride?: number
+    readonly forbidBreadth?: boolean
+    readonly stalePricing?: boolean
+    readonly xenonOpeningEntryOnly?: boolean
+    readonly isolatedStopOnly?: boolean
+  }) => {
+    const spec = input.held.find((entry) => entry.symbol === input.symbol) ?? { symbol: input.symbol, side: 'LONG' }
+    const managed = makeManagedF3Portfolio({
+      minute: input.minute ?? 30,
+      seconds: input.seconds ?? 2,
+      symbol: input.symbol,
+      held: input.held,
+      tag: spec.side === 'SHORT' ? 'F3_W1A_S' : 'F3_W1A_L',
+      fillMinute: input.fillMinute ?? 2,
+      protocol: v60,
+      ...(input.marketPriceMicros === undefined ? {} : { marketPriceMicros: input.marketPriceMicros }),
+      ...(input.xenonOpeningEntryOnly ? { xenonOpeningEntryOnly: true } : {}),
+      ...(input.isolatedStopOnly ? { isolatedStopOnly: true } : {}),
+    })
+    const breadth = makeBreadthSnapshot({
+      fixture: managed.fixture,
+      protocol: v60,
+      observedAt: managed.observedAt,
+      bar0CloseBySymbol: input.bar0CloseBySymbol ?? defaultBar0CloseBySymbol,
+      driftUp: input.driftUp,
+      ...(input.barOverride === undefined ? {} : { barOverride: input.barOverride }),
+      ...(input.barFilter === undefined ? {} : { barFilter: input.barFilter }),
+    })
+    const pricing = makePricingSnapshot(
+      managed.fixture,
+      v60,
+      managed.observedAt,
+      input.symbol,
+      input.bidOverride,
+      input.askOverride,
+      input.stalePricing ? 11_000 : undefined,
+    )
+    const management = await runManagement({
+      fixture: managed.fixture,
+      portfolio: managed.portfolio,
+      protocol: v60,
+      observedAt: managed.observedAt,
+      symbol: input.symbol,
+      marketData: {
+        check: Effect.void,
+        loadSnapshot: (q) => {
+          if (q.purpose === IntradaySnapshotPurpose.BreadthRegime) {
+            if (input.forbidBreadth) return Effect.die('BreadthRegime must not be loaded for this case')
+            return Effect.succeed(breadth)
+          }
+          return Effect.succeed(pricing)
+        },
+        verifyReference: () => Effect.die('unused'),
+      },
+    })
+    return { managed, breadth, management }
+  }
+
+  test.each([
+    { label: 'mktEr > 0 (dAm = -1)', driftUp: true, dropSym: 'NVDA', expectedEtfSide: 'SHORT' as const },
+    { label: 'mktEr < 0 (dAm = +1)', driftUp: false, dropSym: 'TSLA', expectedEtfSide: 'LONG' as const },
+  ])(
+    'fully held 4-leg pair under $label chooses exact commands and preserves hold bounds',
+    async ({ driftUp, dropSym, expectedEtfSide }) => {
+      const held: readonly HeldSpec[] = [
+        { symbol: 'AAPL', side: 'LONG' },
+        { symbol: 'NVDA', side: 'LONG' },
+        { symbol: 'TSLA', side: 'SHORT' },
+        { symbol: 'META', side: 'SHORT' },
+      ]
+      const bar0CloseBySymbol: Record<string, number> = driftUp
+        ? defaultBar0CloseBySymbol
+        : {
+            AAPL: 100.5,
+            NVDA: 100.2,
+            TSLA: 99.8, // weaker SHORT (-score) -> dropped when dAm = +1
+            META: 99.2, // stronger SHORT (-score) -> kept when dAm = +1
+          }
+      let sampleBreadth: Awaited<ReturnType<typeof evaluateLegWithBreadth>>['breadth'] | undefined
+      let samplePortfolio: ReturnType<typeof makeManagedF3Portfolio>['portfolio'] | undefined
+      for (const spec of held) {
+        const { managed, breadth, management } = await evaluateLegWithBreadth({
+          symbol: spec.symbol,
+          held,
+          driftUp,
+          bar0CloseBySymbol,
+        })
+        sampleBreadth ??= breadth
+        samplePortfolio ??= managed.portfolio
+        const qty = signedQtyAtoms(managed.portfolio, spec.symbol)
+        const armed = armedProtectionFor(managed.plan, qty)
+        if (spec.symbol === dropSym) {
+          expect(management._tag).toBe('Exit')
+          if (management._tag !== 'Exit') throw new Error(`Expected exit for ${dropSym}`)
+          expect(management.target.reason).toBe(JevExitReason.XenonRebalance)
+          expect(commandFor(managed, management, armed)).toEqual({
+            _tag: 'CancelProtection',
+            intentId: protectionIntentId,
+          })
+          expect(commandFor(managed, management, { _tag: 'Absent' })).toEqual({
+            _tag: 'Liquidate',
+            quantityAtoms: qty < 0n ? -qty : qty,
+          })
+        } else {
+          expect(management._tag).toBe('Wait')
+          if (management._tag !== 'Wait') throw new Error(`Expected hold for ${spec.symbol}`)
+          expect(management.details.waitReason).toBe('JEV_POSITION_HELD')
+          expect(management.details.maximumHoldDueAt).toBe(at(121, 40))
+          expect(management.details.maximumHoldExitAt).toBe(at(121, 10))
+          expect(management.details.positionHold).toBeDefined()
+          expect(Date.parse(management.details.positionHold!.validUntil)).toBeLessThanOrEqual(Date.parse(at(121, 10)))
+          expect(commandFor(managed, management, armed)).toEqual({
+            _tag: 'Wait',
+            reason: 'PROTECTED',
+          })
+        }
+      }
+
+      const postDrop = makeManagedF3Portfolio({
+        minute: 30,
+        symbol: held.find((h) => h.symbol !== dropSym)!.symbol,
+        held: held.filter((h) => h.symbol !== dropSym),
+        protocol: v60,
+      })
+      const plan = Result.getOrThrow(
+        evaluateXenonPlanWithFullBasket({
+          protocol: v60,
+          snapshot: {
+            manifest: { ...sampleBreadth!.manifest, rangeEndAt: at(30, 0) },
+            bars: sampleBreadth!.bars.filter((bar) => bar.eventAt < at(30, 0)),
+          },
+          portfolio: { ...samplePortfolio!, brokerState: postDrop.portfolio.brokerState },
+          xenonHistory: history,
+        }),
+      )
+      expect(plan.orders.some((o) => o.action === 'EXIT')).toBe(false)
+      const etfOrder = plan.orders.find((o) => o.action === 'ENTER' && o.tag === 'F3_W1B_ETF')
+      expect(etfOrder).toBeDefined()
+      if (etfOrder?.action !== 'ENTER') throw new Error('Expected F3_W1B_ETF enter order')
+      expect(etfOrder.side).toBe(expectedEtfSide)
+      expect(etfOrder.maxHoldMinutes).toBeLessThanOrEqual(90)
+      expect(etfOrder.maxHoldMinutes).toBe(90)
+    },
+  )
+
+  test('partly filled baskets at m=29 handle 2-opp+1-dom, 2-dom+1-opp, and 1-pair partial fills', async () => {
+    // 2 opposite + 1 dominant (mktEr > 0 => dAm = -1): drops weakest LONG (NVDA), holds AAPL and TSLA
+    const twoOppOneDom: readonly HeldSpec[] = [
+      { symbol: 'AAPL', side: 'LONG' },
+      { symbol: 'NVDA', side: 'LONG' },
+      { symbol: 'TSLA', side: 'SHORT' },
+    ]
+    for (const spec of twoOppOneDom) {
+      const { managed, management } = await evaluateLegWithBreadth({
+        symbol: spec.symbol,
+        held: twoOppOneDom,
+        driftUp: true,
+      })
+      const qty = signedQtyAtoms(managed.portfolio, spec.symbol)
+      const armed = armedProtectionFor(managed.plan, qty)
+      if (spec.symbol === 'NVDA') {
+        expect(management._tag === 'Exit' && management.target.reason).toBe(JevExitReason.XenonRebalance)
+        expect(commandFor(managed, management, armed)).toEqual({
+          _tag: 'CancelProtection',
+          intentId: protectionIntentId,
+        })
+        expect(commandFor(managed, management, { _tag: 'Absent' })).toEqual({
+          _tag: 'Liquidate',
+          quantityAtoms: qty < 0n ? -qty : qty,
+        })
+      } else {
+        expect(management._tag).toBe('Wait')
+        if (management._tag === 'Wait') {
+          expect(management.details.waitReason).toBe('JEV_POSITION_HELD')
+          expect(management.details.maximumHoldDueAt).toBe(at(121, 40))
+          expect(management.details.maximumHoldExitAt).toBe(at(121, 10))
+        }
+        expect(commandFor(managed, management, armed)).toEqual({ _tag: 'Wait', reason: 'PROTECTED' })
+      }
+    }
+
+    // 2 dominant + 1 opposite (mktEr > 0 => dAm = -1): no F3_W1B_DROP, all 3 legs hold, W1B emits ETF only
+    const twoDomOneOpp: readonly HeldSpec[] = [
+      { symbol: 'AAPL', side: 'LONG' },
+      { symbol: 'TSLA', side: 'SHORT' },
+      { symbol: 'META', side: 'SHORT' },
+    ]
+    let domOppBreadth: Awaited<ReturnType<typeof evaluateLegWithBreadth>>['breadth'] | undefined
+    let domOppPortfolio: ReturnType<typeof makeManagedF3Portfolio>['portfolio'] | undefined
+    for (const spec of twoDomOneOpp) {
+      const { managed, breadth, management } = await evaluateLegWithBreadth({
+        symbol: spec.symbol,
+        held: twoDomOneOpp,
+        driftUp: true,
+      })
+      domOppBreadth ??= breadth
+      domOppPortfolio ??= managed.portfolio
+      expect(management._tag).toBe('Wait')
+      if (management._tag === 'Wait') {
+        expect(management.details.waitReason).toBe('JEV_POSITION_HELD')
+        expect(management.details.maximumHoldDueAt).toBe(at(121, 40))
+        expect(management.details.maximumHoldExitAt).toBe(at(121, 10))
+      }
+      expect(
+        commandFor(
+          managed,
+          management,
+          armedProtectionFor(managed.plan, signedQtyAtoms(managed.portfolio, spec.symbol)),
+        ),
+      ).toEqual({
+        _tag: 'Wait',
+        reason: 'PROTECTED',
+      })
+    }
+    const domOppPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket({
+        protocol: v60,
+        snapshot: {
+          manifest: { ...domOppBreadth!.manifest, rangeEndAt: at(30, 0) },
+          bars: domOppBreadth!.bars.filter((bar) => bar.eventAt < at(30, 0)),
+        },
+        portfolio: domOppPortfolio!,
+        xenonHistory: history,
+      }),
+    )
+    expect(domOppPlan.orders.map((o) => o.tag)).toEqual(['F3_W1B_ETF'])
+
+    // 1 LONG + 1 SHORT: sameSideHeldCount < 2 skips BreadthRegime, holds both, emits ETF only
+    const onePair: readonly HeldSpec[] = [
+      { symbol: 'AAPL', side: 'LONG' },
+      { symbol: 'TSLA', side: 'SHORT' },
+    ]
+    for (const spec of onePair) {
+      const { managed, management } = await evaluateLegWithBreadth({
+        symbol: spec.symbol,
+        held: onePair,
+        driftUp: true,
+        forbidBreadth: true,
+      })
+      expect(management._tag).toBe('Wait')
+      if (management._tag === 'Wait') {
+        expect(management.details.waitReason).toBe('JEV_POSITION_HELD')
+        expect(management.details.maximumHoldDueAt).toBe(at(121, 40))
+        expect(management.details.maximumHoldExitAt).toBe(at(121, 10))
+      }
+      expect(
+        commandFor(
+          managed,
+          management,
+          armedProtectionFor(managed.plan, signedQtyAtoms(managed.portfolio, spec.symbol)),
+        ),
+      ).toEqual({
+        _tag: 'Wait',
+        reason: 'PROTECTED',
+      })
+    }
+    const onePairPortfolio = makeManagedF3Portfolio({ minute: 30, symbol: 'AAPL', held: onePair, protocol: v60 })
+    const onePairPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket({
+        protocol: v60,
+        snapshot: {
+          manifest: { ...domOppBreadth!.manifest, rangeEndAt: at(30, 0) },
+          bars: domOppBreadth!.bars.filter((bar) => bar.eventAt < at(30, 0)),
+        },
+        portfolio: onePairPortfolio.portfolio,
+        xenonHistory: history,
+      }),
+    )
+    expect(onePairPlan.orders.map((o) => o.tag)).toEqual(['F3_W1B_ETF'])
+  })
+
+  test('late fills, sparse or flat breadth, and isolated opening leg choose safe non-rebalance commands', async () => {
+    const held: readonly HeldSpec[] = [
+      { symbol: 'AAPL', side: 'LONG' },
+      { symbol: 'NVDA', side: 'LONG' },
+      { symbol: 'TSLA', side: 'SHORT' },
+    ]
+
+    // Late fill (at(30, 40) >= open + 30m) at m=31 must not emit XenonRebalance or stall on pending breadth
+    const lateManaged = makeManagedF3Portfolio({
+      minute: 31,
+      symbol: 'NVDA',
+      held,
+      fillMinute: 30,
+      protocol: v60,
+    })
+    const latePricing = makePricingSnapshot(lateManaged.fixture, v60, lateManaged.observedAt, 'NVDA')
+    const lateMgmt = await runManagement({
+      fixture: lateManaged.fixture,
+      portfolio: lateManaged.portfolio,
+      protocol: v60,
+      observedAt: lateManaged.observedAt,
+      symbol: 'NVDA',
+      marketData: {
+        check: Effect.void,
+        loadSnapshot: (q) =>
+          q.purpose === IntradaySnapshotPurpose.BreadthRegime
+            ? Effect.fail(
+                retryableOperationalError({
+                  component: 'market-data',
+                  operation: 'load-snapshot',
+                  message: 'breadth pending',
+                  cause: new IntradaySnapshotFailure({ reason: 'not-ready', message: 'pending' }),
+                }),
+              )
+            : Effect.succeed(latePricing),
+        verifyReference: () => Effect.die('unused'),
+      },
+    })
+    expect(lateMgmt._tag).toBe('Wait')
+    if (lateMgmt._tag === 'Wait') {
+      expect(lateMgmt.details.waitReason).toBe('JEV_POSITION_HELD')
+      expect(lateMgmt.details.maximumHoldDueAt).toBe(at(149, 40))
+      expect(lateMgmt.details.maximumHoldExitAt).toBe(at(149, 10))
+    }
+    expect(
+      commandFor(
+        lateManaged,
+        lateMgmt,
+        armedProtectionFor(lateManaged.plan, signedQtyAtoms(lateManaged.portfolio, 'NVDA')),
+      ),
+    ).toEqual({ _tag: 'Wait', reason: 'PROTECTED' })
+
+    // Sparse breadth bars (missing bar 29) and flat bars (mktEr === 0) suppress both F3_W1B_DROP and F3_W1B_ETF
+    for (const opts of [
+      {
+        barFilter: (bar: ReturnType<typeof makeIntradayMomentumTestSnapshot>['bars'][number]) =>
+          bar.eventAt !== at(29, 0),
+      },
+      { barOverride: () => 100.0 },
+    ]) {
+      const { managed, breadth, management } = await evaluateLegWithBreadth({
+        symbol: 'NVDA',
+        held,
+        driftUp: true,
+        ...opts,
+      })
+      expect(management._tag).toBe('Wait')
+      if (management._tag === 'Wait') {
+        expect(management.details.waitReason).toBe('JEV_POSITION_HELD')
+        expect(management.details.maximumHoldDueAt).toBe(at(121, 40))
+        expect(management.details.maximumHoldExitAt).toBe(at(121, 10))
+      }
+      expect(
+        commandFor(managed, management, armedProtectionFor(managed.plan, signedQtyAtoms(managed.portfolio, 'NVDA'))),
+      ).toEqual({ _tag: 'Wait', reason: 'PROTECTED' })
+      const sparsePlan = Result.getOrThrow(
+        evaluateXenonPlanWithFullBasket({
+          protocol: v60,
+          snapshot: {
+            manifest: { ...breadth.manifest, rangeEndAt: at(30, 0) },
+            bars: breadth.bars.filter((bar) => bar.eventAt < at(30, 0)),
+          },
+          portfolio: managed.portfolio,
+          xenonHistory: history,
+        }),
+      )
+      expect(sparsePlan.orders).toEqual([])
+    }
+
+    // Isolated unmatched opening leg prior to open+30m cutoff emits XenonUnmatchedOpening without loading BreadthRegime
+    const isolated = await evaluateLegWithBreadth({
+      symbol: 'AAPL',
+      held: [{ symbol: 'AAPL', side: 'LONG' }],
+      driftUp: true,
+      minute: 29,
+      forbidBreadth: true,
+      xenonOpeningEntryOnly: true,
+      isolatedStopOnly: true,
+    })
+    expect(
+      xenonExitCheckpoint(
+        v60,
+        isolated.managed.plan,
+        calendar,
+        sessionDate,
+        isolated.managed.observedAt,
+        isolated.managed.portfolio,
+      ),
+    ).toBe(JevExitReason.XenonUnmatchedOpening)
+    expect(isolated.management._tag).toBe('Exit')
+    if (isolated.management._tag !== 'Exit') throw new Error('Expected XenonUnmatchedOpening exit')
+    expect(isolated.management.target.reason).toBe(JevExitReason.XenonUnmatchedOpening)
+    const isolatedQty = signedQtyAtoms(isolated.managed.portfolio, 'AAPL')
+    expect(
+      commandFor(isolated.managed, isolated.management, armedProtectionFor(isolated.managed.plan, isolatedQty)),
+    ).toEqual({
+      _tag: 'CancelProtection',
+      intentId: protectionIntentId,
+    })
+    expect(commandFor(isolated.managed, isolated.management, { _tag: 'Absent' })).toEqual({
+      _tag: 'Liquidate',
+      quantityAtoms: isolatedQty,
+    })
+  })
+
+  test('price protection, stale quotes, and maximum hold enforce exact priority at m=29', async () => {
+    const held: readonly HeldSpec[] = [
+      { symbol: 'AAPL', side: 'LONG' },
+      { symbol: 'NVDA', side: 'LONG' },
+      { symbol: 'TSLA', side: 'SHORT' },
+    ]
+    const base = makeManagedF3Portfolio({ minute: 30, symbol: 'NVDA', held, protocol: v60 })
+    const stopPrice = Number(base.plan.levels.stopPriceMicros) / 1_000_000
+    const profitPrice = Number(base.plan.levels.profitLimitPriceMicros) / 1_000_000
+
+    // 1) Confirmed ProtectiveStop (bid & ask <= stop): preempts rebalance without breadth load -> CancelProtection
+    const confirmedStop = await evaluateLegWithBreadth({
+      symbol: 'NVDA',
+      held,
+      driftUp: true,
+      forbidBreadth: true,
+      bidOverride: stopPrice - 0.1,
+      askOverride: stopPrice - 0.05,
+    })
+    expect(confirmedStop.management._tag).toBe('Exit')
+    if (confirmedStop.management._tag !== 'Exit') throw new Error('Expected ProtectiveStop')
+    expect(confirmedStop.management.target.reason).toBe(JevExitReason.ProtectiveStop)
+    const nvdaQty = signedQtyAtoms(confirmedStop.managed.portfolio, 'NVDA')
+    expect(
+      commandFor(
+        confirmedStop.managed,
+        confirmedStop.management,
+        armedProtectionFor(confirmedStop.managed.plan, nvdaQty),
+      ),
+    ).toEqual({ _tag: 'CancelProtection', intentId: protectionIntentId })
+
+    // 2) Unconfirmed single-sided IEX stop (bid <= stop, ask > stop, broker mark > stopLimit): keeps Armed stop
+    const unconfirmedStop = await evaluateLegWithBreadth({
+      symbol: 'NVDA',
+      held,
+      driftUp: true,
+      forbidBreadth: true,
+      bidOverride: stopPrice - 0.1,
+      askOverride: stopPrice + 0.5,
+      marketPriceMicros: '100000000',
+    })
+    expect(unconfirmedStop.management._tag).toBe('Exit')
+    if (unconfirmedStop.management._tag !== 'Exit') throw new Error('Expected ProtectiveStop')
+    expect(unconfirmedStop.management.target.reason).toBe(JevExitReason.ProtectiveStop)
+    expect(
+      commandFor(
+        unconfirmedStop.managed,
+        unconfirmedStop.management,
+        armedProtectionFor(unconfirmedStop.managed.plan, nvdaQty),
+      ),
+    ).toEqual({ _tag: 'Wait', reason: 'IEX_STOP_UNCONFIRMED' })
+
+    // 3) ProfitTarget at m=29: preempts rebalance without breadth load -> CancelProtection / Liquidate
+    const profit = await evaluateLegWithBreadth({
+      symbol: 'NVDA',
+      held,
+      driftUp: true,
+      forbidBreadth: true,
+      bidOverride: profitPrice + 0.1,
+      askOverride: profitPrice + 0.2,
+    })
+    expect(profit.management._tag).toBe('Exit')
+    if (profit.management._tag !== 'Exit') throw new Error('Expected ProfitTarget')
+    expect(profit.management.target.reason).toBe(JevExitReason.ProfitTarget)
+    expect(commandFor(profit.managed, profit.management, armedProtectionFor(profit.managed.plan, nvdaQty))).toEqual({
+      _tag: 'CancelProtection',
+      intentId: protectionIntentId,
+    })
+    expect(commandFor(profit.managed, profit.management, { _tag: 'Absent' })).toEqual({
+      _tag: 'Liquidate',
+      quantityAtoms: nvdaQty,
+    })
+
+    // 4) Stale quote (11s > 10s maxQuoteAgeMs): dropSym still exits XenonRebalance; survivor waits SnapshotStale
+    const staleDrop = await evaluateLegWithBreadth({
+      symbol: 'NVDA',
+      held,
+      driftUp: true,
+      seconds: 12,
+      stalePricing: true,
+    })
+    expect(staleDrop.management._tag).toBe('Exit')
+    if (staleDrop.management._tag !== 'Exit') throw new Error('Expected XenonRebalance on stale quote')
+    expect(staleDrop.management.target.reason).toBe(JevExitReason.XenonRebalance)
+    expect(
+      commandFor(staleDrop.managed, staleDrop.management, armedProtectionFor(staleDrop.managed.plan, nvdaQty)),
+    ).toEqual({
+      _tag: 'CancelProtection',
+      intentId: protectionIntentId,
+    })
+    expect(commandFor(staleDrop.managed, staleDrop.management, { _tag: 'Absent' })).toEqual({
+      _tag: 'Liquidate',
+      quantityAtoms: nvdaQty,
+    })
+
+    const staleSurvivor = await evaluateLegWithBreadth({
+      symbol: 'AAPL',
+      held,
+      driftUp: true,
+      seconds: 12,
+      stalePricing: true,
+    })
+    expect(staleSurvivor.management._tag).toBe('Wait')
+    if (staleSurvivor.management._tag === 'Wait') {
+      expect(staleSurvivor.management.details.waitReason).toBeUndefined()
+      expect(staleSurvivor.management.details.readiness?.reason).toBe(DecisionReadinessReason.SnapshotStale)
+      expect(staleSurvivor.management.details.maximumHoldDueAt).toBe(at(121, 40))
+      expect(staleSurvivor.management.details.maximumHoldExitAt).toBe(at(121, 10))
+    }
+
+    // 5) MaximumHold due: bypasses snapshots completely -> CancelProtection / Liquidate (zero holding extension)
+    const maxHoldManaged = makeManagedF3Portfolio({ minute: 121, seconds: 10, symbol: 'AAPL', held, protocol: v60 })
+    const maxHoldMgmt = await runManagement({
+      fixture: maxHoldManaged.fixture,
+      portfolio: maxHoldManaged.portfolio,
+      protocol: v60,
+      observedAt: maxHoldManaged.observedAt,
+      symbol: 'AAPL',
+      marketData: {
+        check: Effect.void,
+        loadSnapshot: () => Effect.die('MaximumHold must bypass snapshot loading'),
+        verifyReference: () => Effect.die('unused'),
+      },
+    })
+    expect(maxHoldMgmt._tag).toBe('Exit')
+    if (maxHoldMgmt._tag !== 'Exit') throw new Error('Expected MaximumHold')
+    expect(maxHoldMgmt.target.reason).toBe(JevExitReason.MaximumHold)
+    const aaplQty = signedQtyAtoms(maxHoldManaged.portfolio, 'AAPL')
+    expect(commandFor(maxHoldManaged, maxHoldMgmt, armedProtectionFor(maxHoldManaged.plan, aaplQty))).toEqual({
+      _tag: 'CancelProtection',
+      intentId: protectionIntentId,
+    })
+    expect(commandFor(maxHoldManaged, maxHoldMgmt, { _tag: 'Absent' })).toEqual({
+      _tag: 'Liquidate',
+      quantityAtoms: aaplQty,
+    })
   })
 })

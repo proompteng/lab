@@ -1,7 +1,7 @@
 import { hasCompositeEntryProtocol, hasVerifiedStopProtocol, isXenonProtocol } from './protocol-features'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { exchangeSessions, regularEquitySessions, type MarketHours } from '../market-hours'
 import { defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { xenonOrders } from './xenon-signals'
 import { xenonEntryWindow } from './xenon-window'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from './observation-query'
