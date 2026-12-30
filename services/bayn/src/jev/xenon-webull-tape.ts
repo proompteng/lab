@@ -406,9 +406,6 @@ export const verifyObservedWebullTapeEvidence = (
   let sessionId: string | undefined
   if (evidence.latestQuote !== null) {
     if (!isValidRegularWitness(evidence.latestQuote, bounds)) return undefined
-    const bid = parsePositiveDecimal(evidence.latestQuote.bidPrice)
-    const ask = parsePositiveDecimal(evidence.latestQuote.askPrice)
-    if (bid !== undefined && ask !== undefined && BigDecimal.isGreaterThan(bid, ask)) return undefined
     sessionId = evidence.latestQuote.sessionId
   }
   if (evidence.latestTick !== null) {

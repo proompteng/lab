@@ -395,7 +395,7 @@ const incorporateMqttTick = (
   availableAtMs: number,
   universe: StreamingUniverse,
 ): StreamingProjection => {
-  const { symbol, providerMessageAtMs, price, volume, providerSide } = capture.tick
+  const { symbol, providerMessageAtMs, price, volume, providerSide, providerSession } = capture.tick
   if (!universe.symbols.includes(symbol)) return state
   const receivedAtMs = parseUtcMillis(capture.receipt.receivedAt)
   if (
@@ -404,6 +404,7 @@ const incorporateMqttTick = (
     providerMessageAtMs > receivedAtMs + marketFeatureClockSkewAllowanceMs
   )
     return rejectMqtt(state, availableAtMs, 'invalid-webull-mqtt-availability', { symbols: [symbol] })
+  if (!isRegularProviderMessage(providerMessageAtMs, providerSession)) return state
   const prior = state.webull.mqtt.get(symbol) ?? emptySymbolMqttState
   if (prior.recentCaptureIds.includes(capture.receipt.captureId)) return state
   const nextTick: ObservedWebullMqttTick = {

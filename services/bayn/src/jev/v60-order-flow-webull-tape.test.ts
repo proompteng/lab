@@ -571,6 +571,18 @@ describe('V60 Webull MQTT tape & depth corroboration', () => {
       maximumFreshAgeMs: 10_000,
     }
     expect(verifyObservedWebullTapeEvidence(ev, expected)).toBeDefined()
+    const crossedQuoteEvidence = makeEvidence({
+      latestQuote: { ...ev.latestQuote!, bidPrice: '100.20', askPrice: '100.10' },
+    })
+    const verifiedCrossed = verifyObservedWebullTapeEvidence(crossedQuoteEvidence, expected)
+    expect(verifiedCrossed).toBeDefined()
+    expect(
+      classifyWebullTapeContext({
+        evidence: verifiedCrossed,
+        side: 'LONG',
+        iexQuote: { bid: 100.0, ask: 100.1 },
+      }).depthBalance,
+    ).toBe('UNAVAILABLE')
     const invalidCases = [
       { ...ev, symbol: 'MSFT' },
       { ...ev, cutoffAt: '2026-12-29T17:30:03.000Z' },

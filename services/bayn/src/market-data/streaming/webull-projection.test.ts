@@ -789,3 +789,61 @@ test('Webull MQTT snapshot binds native captures, cold-replays identically, and 
     expect(Result.isFailure(reproduceStreamingSnapshot(tamperedManifest, rows))).toBe(true)
   }
 })
+
+test('ignores explicitly non-RTH ticks carrying regular-hours timestamps before bucket aggregation', () => {
+  const fixture = streamingFixture()
+  const observedAtMs = Date.parse(fixture.query.observedAt)
+  const sessionOpenMs = Date.parse(fixture.query.rangeStartAt)
+  const sessionCloseMs = sessionOpenMs + 6.5 * 3_600_000
+  const topic = 'dorvud.webull.raw.v1'
+  const universe = {
+    universeId: fixture.query.universeId,
+    universeSymbolHash: fixture.query.universeSymbolHash,
+    symbols: ['AAPL'],
+    topics: { ...fixture.query.sourceTopics, features: 'features', webullBars: topic },
+  }
+  const bucketStart = Math.floor((observedAtMs - 10_000) / 5_000) * 5_000
+  let state = emptyStreamingProjection('epoch', undefined, topic)
+  state = incorporateMarketRecord(
+    state,
+    makeMqttRecord({
+      offset: '0',
+      captureId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      topic: 'tick',
+      symbol: 'AAPL',
+      providerMessageAtMs: bucketStart + 1_000,
+      receivedAtMs: bucketStart + 1_050,
+      session: 'PRE',
+      price: '100.50',
+      volume: '500',
+      side: 'B',
+    }),
+    universe,
+    bucketStart + 1_100,
+  )
+  state = incorporateMarketRecord(
+    state,
+    makeMqttRecord({
+      offset: '1',
+      captureId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      topic: 'tick',
+      symbol: 'AAPL',
+      providerMessageAtMs: bucketStart + 2_000,
+      receivedAtMs: bucketStart + 2_050,
+      session: 'ATH',
+      price: '100.60',
+      volume: '500',
+      side: 'S',
+    }),
+    universe,
+    bucketStart + 2_100,
+  )
+  expect(state.webull.mqtt.get('AAPL')).toBeUndefined()
+  const selected = selectWebullMqtt(state.webull, ['AAPL'], {
+    sessionOpenMs,
+    sessionCloseMs,
+    observedAtMs,
+    maximumFreshAgeMs: 10_000,
+  })
+  expect(selected).toEqual({ quotes: [], ticks: [], tradeBuckets: [] })
+})
