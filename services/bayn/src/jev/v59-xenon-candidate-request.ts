@@ -15,7 +15,7 @@ import { JevContractError } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { usesXenonJevSystemOneFilter } from './protocol-features'
 import { matchesObservedXenonEvidence } from './v60-xenon-evidence'
-import { SessionMarketContextSchema } from './xenon-market-context'
+import { XenonMarketContextAnySchema, isMarketContextWithBenchmarkTechnical } from './xenon-market-context'
 import { XenonTapeContextAnySchema, isTapeContextWithOrderFlow } from './xenon-tape-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
 import { usesReconciledXenonBaskets, usesXenonVetoes, xenonQuestionSetForProtocol } from './protocol-schema'
@@ -27,6 +27,7 @@ import {
 } from './xenon-history'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { PeerContextSchema } from './xenon-peer-context'
+import { TaSignalsContextSchema } from './xenon-ta-signals'
 import {
   v59XenonJevPolicyHash,
   v60OrderFlowXenonJevPolicyHash,
@@ -60,9 +61,10 @@ export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
   ),
   featureInputs: Schema.Struct({
     observedMarket: Schema.optionalKey(ObservedMarketSchema),
-    marketContext: Schema.optionalKey(SessionMarketContextSchema),
+    marketContext: Schema.optionalKey(XenonMarketContextAnySchema),
     tapeContext: Schema.optionalKey(XenonTapeContextAnySchema),
     peerContext: Schema.optionalKey(PeerContextSchema),
+    taSignals: Schema.optionalKey(TaSignalsContextSchema),
     symbol: Schema.NonEmptyString,
     tag: Schema.Literals(V59_XENON_ORDER_TAGS),
     side: Schema.Literals(['LONG', 'SHORT']),
@@ -139,6 +141,17 @@ const extractXenonChartParameters = (
         )
       }
     }
+    if (context.featureInputs.marketContext !== undefined) {
+      const expectsOrderFlow = questionSet === 'v60_order_flow'
+      if (isMarketContextWithBenchmarkTechnical(context.featureInputs.marketContext) !== expectsOrderFlow) {
+        return yield* Result.fail(
+          new JevContractError({ message: `Xenon ${questionSet} rejects incompatible marketContext schema` }),
+        )
+      }
+    }
+    if (context.featureInputs.taSignals !== undefined && questionSet !== 'v60_order_flow') {
+      return yield* Result.fail(new JevContractError({ message: `Xenon ${questionSet} rejects taSignals context` }))
+    }
     if (
       context.priorSessionPrices !== undefined &&
       (questionSet !== 'v60_order_flow' ||
@@ -161,7 +174,8 @@ const extractXenonChartParameters = (
     if (
       context.featureInputs.marketContext !== undefined ||
       context.featureInputs.tapeContext !== undefined ||
-      context.featureInputs.peerContext !== undefined
+      context.featureInputs.peerContext !== undefined ||
+      context.featureInputs.taSignals !== undefined
     ) {
       if (context.featureInputs.observedMarket === undefined)
         return yield* Result.fail(

@@ -47,8 +47,16 @@ import {
   type XenonDirection,
   type XenonFeatureInputs,
 } from './v59-xenon-features'
+import {
+  MarketContextWithBenchmarkTechnicalSchema,
+  UNAVAILABLE_MARKET_CONTEXT,
+  UNAVAILABLE_MARKET_CONTEXT_WITH_BENCHMARK_TECHNICAL,
+  isMarketContextWithBenchmarkTechnical,
+  type XenonMarketContextWithBenchmarkTechnical,
+} from './xenon-market-context'
 import { ObservedMarketSchema, type ObservedMarket } from './xenon-observed-market'
 import { UNAVAILABLE_PEER_CONTEXT } from './xenon-peer-context'
+import { TaSignalsContextSchema, UNAVAILABLE_TA_SIGNALS_CONTEXT, type XenonTaSignalsContext } from './xenon-ta-signals'
 import {
   UNAVAILABLE_TAPE_CONTEXT,
   UNAVAILABLE_TAPE_CONTEXT_WITH_ORDER_FLOW,
@@ -135,6 +143,52 @@ const V60_ORDER_FLOW_OBSERVED_MARKET_QUESTION_SET: ReadonlySet<string> = new Set
   V60_ORDER_FLOW_OBSERVED_MARKET_QUESTION_NAMES,
 )
 
+/**
+ * Exhaustive, pairwise-disjoint mapping from every `candidate.marketContext` field (7/7)
+ * in `v60_order_flow` to its single owning System One question. Webull cross-venue checks and
+ * `#17779` opening context stay on `adverseReversal`, while SPY benchmark regime and session VWAP
+ * alignment belong to `catalystConfirmed` to prevent double votes.
+ */
+export const V60_ORDER_FLOW_MARKET_CONTEXT_FIELD_OWNER: Readonly<
+  Record<keyof XenonMarketContextWithBenchmarkTechnical, V59XenonQuestionName>
+> = Object.freeze({
+  webullBarDirection: V59_XENON_QUESTION_NAMES.adverseReversal,
+  webullCloseVsIex: V59_XENON_QUESTION_NAMES.adverseReversal,
+  webullBarAgreement: V59_XENON_QUESTION_NAMES.adverseReversal,
+  overnightVsPriorIntraday: V59_XENON_QUESTION_NAMES.adverseReversal,
+  benchmarkRegime: V59_XENON_QUESTION_NAMES.catalystConfirmed,
+  benchmarkSessionVwapDirection: V59_XENON_QUESTION_NAMES.catalystConfirmed,
+  candidateVsBenchmarkVwapAlignment: V59_XENON_QUESTION_NAMES.catalystConfirmed,
+})
+
+export const V60_ORDER_FLOW_MARKET_CONTEXT_QUESTION_NAMES: readonly V59XenonQuestionName[] = Object.freeze(
+  Array.from(new Set(Object.values(V60_ORDER_FLOW_MARKET_CONTEXT_FIELD_OWNER))),
+)
+const V60_ORDER_FLOW_MARKET_CONTEXT_QUESTION_SET: ReadonlySet<string> = new Set(
+  V60_ORDER_FLOW_MARKET_CONTEXT_QUESTION_NAMES,
+)
+
+/**
+ * Exhaustive, pairwise-disjoint mapping from every compact `candidate.taSignals` field (6/6,
+ * covering optional `PT1S` timing context and `PT1M` end-of-window depth balance) to its single
+ * owning System One question in `v60_order_flow`.
+ */
+export const V60_ORDER_FLOW_TA_SIGNALS_FIELD_OWNER: Readonly<
+  Record<keyof XenonTaSignalsContext, V59XenonQuestionName>
+> = Object.freeze({
+  secondFiveMinuteVwapPosture: V59_XENON_QUESTION_NAMES.vwapPosture,
+  secondSessionVwapPosture: V59_XENON_QUESTION_NAMES.vwapPosture,
+  secondTrendConfirmation: V59_XENON_QUESTION_NAMES.favorableExcursion,
+  secondOscillatorPosture: V59_XENON_QUESTION_NAMES.exhaustionChase,
+  secondVolatilityState: V59_XENON_QUESTION_NAMES.tapeRegime,
+  minuteEndDepthBalance: V59_XENON_QUESTION_NAMES.tapeQuality,
+})
+
+export const V60_ORDER_FLOW_TA_SIGNALS_QUESTION_NAMES: readonly V59XenonQuestionName[] = Object.freeze(
+  Array.from(new Set(Object.values(V60_ORDER_FLOW_TA_SIGNALS_FIELD_OWNER))),
+)
+const V60_ORDER_FLOW_TA_SIGNALS_QUESTION_SET: ReadonlySet<string> = new Set(V60_ORDER_FLOW_TA_SIGNALS_QUESTION_NAMES)
+
 export const XENON_QUESTION_SET_VERSIONS = Object.freeze(['v59', 'v60', 'v60_order_flow'] as const)
 export type XenonQuestionSetVersion = (typeof XENON_QUESTION_SET_VERSIONS)[number]
 export const XenonQuestionSetVersionSchema = Schema.Literals(XENON_QUESTION_SET_VERSIONS)
@@ -145,6 +199,8 @@ export type XenonV60EvidenceMode = (typeof XENON_V60_EVIDENCE_MODES)[number]
 export const XENON_V60_QUESTION_SET_SCHEMA_VERSION = 'bayn.xenon-jev-v60-questions.v1' as const
 export const XENON_V60_ORDER_FLOW_QUESTION_SET_SCHEMA_VERSION = 'bayn.xenon-jev-v60-order-flow-questions.v1' as const
 const OBSERVED_MARKET_STATE_PATH = '`candidate.observedMarket`'
+const MARKET_CONTEXT_STATE_PATH = '`candidate.marketContext`'
+const TA_SIGNALS_STATE_PATH = '`candidate.taSignals`'
 
 export const resolveXenonQuestionSetVersion = (protocol?: {
   readonly schemaVersion: string
@@ -656,6 +712,8 @@ const buildV60OrderFlowQuestionsUncached = (
   const chart = '`chart`'
   const candRef = '`candidate`'
   const observed = OBSERVED_MARKET_STATE_PATH
+  const market = MARKET_CONTEXT_STATE_PATH
+  const taSignals = TA_SIGNALS_STATE_PATH
   const tape = '`candidate.tapeContext`'
   const dirPhrase = side === 'LONG' ? 'upward long' : 'downward short'
   const direction = side === 'LONG' ? 'upward' : 'downward'
@@ -693,8 +751,7 @@ const buildV60OrderFlowQuestionsUncached = (
         ...reversal,
         instructions: {
           ...reversal.instructions,
-          focus:
-            'Corroborate visible reversals with Webull, treating overnight versus prior intraday returns as opening context only.',
+          focus: `Use available Webull bar in ${market} for corroboration, treating overnight versus prior intraday returns as opening context only, excluding SPY benchmark regime, session VWAP fields.`,
         },
       }
     }
@@ -704,9 +761,8 @@ const buildV60OrderFlowQuestionsUncached = (
         ...regimeQ,
         instructions: {
           question: `Which tape regime best fits the latest completed candles in ${chart} given ${observed}?`,
-          inspect: [chart, observed],
-          focus:
-            'Use available band width, realized volatility, path efficiency, treating warming, gap, unavailable readings as unknown.',
+          inspect: [chart, observed, taSignals],
+          focus: `Use available band width, realized volatility, path efficiency, fresh subminute volatility in ${taSignals}, treating warming, gap, unavailable readings as unknown.`,
         },
       }
     }
@@ -716,8 +772,8 @@ const buildV60OrderFlowQuestionsUncached = (
         ...vwapQ,
         instructions: {
           question: `Which VWAP posture best fits the latest candles relative to the amber curve in ${chart} given ${observed}?`,
-          inspect: [chart, candRef, observed],
-          focus: `Use available short-window VWAP, session VWAP posture in ${observed}, treating missing, warming, zero-volume, gap readings as unknown.`,
+          inspect: [chart, candRef, observed, taSignals],
+          focus: `Use available short-window VWAP, session VWAP posture in ${observed}, optional subminute VWAP posture in ${taSignals}, treating missing, warming, zero-volume, gap readings as unknown.`,
         },
       }
     }
@@ -727,9 +783,8 @@ const buildV60OrderFlowQuestionsUncached = (
         ...catalystQ,
         instructions: {
           question: `In ${chart}, do the latest completed candles confirm the ${dirPhrase} sleeve thesis in ${candRef} given ${observed}?`,
-          inspect: [chart, candRef, observed],
-          focus:
-            'Use available recent return, lookback return, latest quote relative to close, treating warming, gap, unavailable readings as unknown.',
+          inspect: [chart, candRef, observed, market],
+          focus: `Use available recent return, lookback return, latest quote relative to close, available SPY benchmark regime, session VWAP alignment in ${market} excluding Webull fields, treating warming, gap, unavailable readings as unknown.`,
         },
       }
     }
@@ -739,9 +794,8 @@ const buildV60OrderFlowQuestionsUncached = (
         ...excursionQ,
         instructions: {
           question: `Does the current move in ${chart} show sustained ${direction} momentum in ${observed}?`,
-          inspect: [chart, observed],
-          focus:
-            'Use available moving averages, MACD trend, weighted closes, treating warming, zero-volume, gap, unavailable readings as unknown.',
+          inspect: [chart, observed, taSignals],
+          focus: `Use available moving averages, MACD trend, weighted closes, optional subminute trend confirmation in ${taSignals}, treating warming, zero-volume, gap, unavailable readings as unknown.`,
         },
       }
     }
@@ -751,9 +805,8 @@ const buildV60OrderFlowQuestionsUncached = (
         ...exhaustionQ,
         instructions: {
           question: `In ${chart}, is this ${dirPhrase} entry chasing an exhausted vertical move given ${observed}?`,
-          inspect: [chart, observed],
-          focus:
-            'Use available RSI stretch, Bollinger band position, session range extreme, treating warming, gap, unavailable readings as unknown.',
+          inspect: [chart, observed, taSignals],
+          focus: `Use available RSI stretch, Bollinger band position, session range extreme, optional subminute oscillator posture in ${taSignals}, treating warming, gap, unavailable readings as unknown.`,
         },
       }
     }
@@ -771,9 +824,8 @@ const buildV60OrderFlowQuestionsUncached = (
       type: 'score',
       instructions: {
         question: `How strong is trading participation in ${chart} given ${tape} with ${observed}?`,
-        inspect: [chart, tape, observed],
-        focus:
-          'Weigh available recent share volume, session dollar volume, spread, executable depth, quote depth balance, sampled venue order flow as partial context, treating missing flow as unknown, print placement as descriptive.',
+        inspect: [chart, tape, observed, taSignals],
+        focus: `Weigh available recent share volume, session dollar volume, spread, executable depth, quote depth balance, minute-end depth balance in ${taSignals}, sampled venue order flow as partial context, treating missing flow as unknown, print placement as descriptive.`,
       },
       criteria: [
         { what: 'Almost no participation', examples: ['Isolated prints amid empty volume bars'] },
@@ -787,7 +839,7 @@ const buildV60OrderFlowQuestionsUncached = (
   return questions
 }
 
-const candidatePaths = ['observedMarket', 'tapeContext', 'marketContext', 'peerContext'] as const
+const candidatePaths = ['observedMarket', 'tapeContext', 'marketContext', 'peerContext', 'taSignals'] as const
 const referencesPath = (value: unknown, path: string): boolean => {
   if (typeof value === 'string') return value.includes(path)
   return typeof value === 'object' && value !== null && Object.values(value).some((item) => referencesPath(item, path))
@@ -839,6 +891,98 @@ const lintObservedMarketGrounding = (
   }
 }
 
+const lintMarketContextGrounding = (
+  questions: Readonly<Record<string, unknown>>,
+  checkStaticMap: boolean,
+  issues: SingleStageJaggednessLintIssue[],
+): void => {
+  if (checkStaticMap) {
+    for (const fieldKey of Object.keys(MarketContextWithBenchmarkTechnicalSchema.fields)) {
+      if (!Object.hasOwn(V60_ORDER_FLOW_MARKET_CONTEXT_FIELD_OWNER, fieldKey)) {
+        issues.push({
+          code: 'market_context_grounding',
+          path: `$.marketContext.${fieldKey}`,
+          detail: `MarketContext field ${fieldKey} lacks an owning v60_order_flow question`,
+        })
+      }
+    }
+  }
+  for (const owner of V60_ORDER_FLOW_MARKET_CONTEXT_QUESTION_NAMES) {
+    const rawQ = questions[owner]
+    const inst =
+      typeof rawQ === 'object' && rawQ !== null && !Array.isArray(rawQ)
+        ? (rawQ as Record<string, unknown>)['instructions']
+        : undefined
+    const instObj =
+      typeof inst === 'object' && inst !== null && !Array.isArray(inst) ? (inst as Record<string, unknown>) : undefined
+    const inspect = instObj !== undefined && Array.isArray(instObj['inspect']) ? instObj['inspect'] : []
+    const focus = instObj !== undefined && typeof instObj['focus'] === 'string' ? instObj['focus'].trim() : ''
+    if (!inspect.includes(MARKET_CONTEXT_STATE_PATH) || focus.length === 0) {
+      issues.push({
+        code: 'market_context_grounding',
+        path: `$.questions.${owner}`,
+        detail: `v60_order_flow owner ${owner} must inspect ${MARKET_CONTEXT_STATE_PATH} with non-empty focus`,
+      })
+    }
+  }
+  for (const [name, rawQ] of Object.entries(questions)) {
+    if (V60_ORDER_FLOW_MARKET_CONTEXT_QUESTION_SET.has(name)) continue
+    if (referencesPath(rawQ, MARKET_CONTEXT_STATE_PATH)) {
+      issues.push({
+        code: 'market_context_overlap',
+        path: `$.questions.${name}`,
+        detail: `Non-owning v60_order_flow question ${name} must not reference ${MARKET_CONTEXT_STATE_PATH}`,
+      })
+    }
+  }
+}
+
+const lintTaSignalsGrounding = (
+  questions: Readonly<Record<string, unknown>>,
+  checkStaticMap: boolean,
+  issues: SingleStageJaggednessLintIssue[],
+): void => {
+  if (checkStaticMap) {
+    for (const fieldKey of Object.keys(TaSignalsContextSchema.fields)) {
+      if (!Object.hasOwn(V60_ORDER_FLOW_TA_SIGNALS_FIELD_OWNER, fieldKey)) {
+        issues.push({
+          code: 'ta_signals_grounding',
+          path: `$.taSignals.${fieldKey}`,
+          detail: `TaSignals field ${fieldKey} lacks an owning v60_order_flow question`,
+        })
+      }
+    }
+  }
+  for (const owner of V60_ORDER_FLOW_TA_SIGNALS_QUESTION_NAMES) {
+    const rawQ = questions[owner]
+    const inst =
+      typeof rawQ === 'object' && rawQ !== null && !Array.isArray(rawQ)
+        ? (rawQ as Record<string, unknown>)['instructions']
+        : undefined
+    const instObj =
+      typeof inst === 'object' && inst !== null && !Array.isArray(inst) ? (inst as Record<string, unknown>) : undefined
+    const inspect = instObj !== undefined && Array.isArray(instObj['inspect']) ? instObj['inspect'] : []
+    const focus = instObj !== undefined && typeof instObj['focus'] === 'string' ? instObj['focus'].trim() : ''
+    if (!inspect.includes(TA_SIGNALS_STATE_PATH) || focus.length === 0) {
+      issues.push({
+        code: 'ta_signals_grounding',
+        path: `$.questions.${owner}`,
+        detail: `v60_order_flow owner ${owner} must inspect ${TA_SIGNALS_STATE_PATH} with non-empty focus`,
+      })
+    }
+  }
+  for (const [name, rawQ] of Object.entries(questions)) {
+    if (V60_ORDER_FLOW_TA_SIGNALS_QUESTION_SET.has(name)) continue
+    if (referencesPath(rawQ, TA_SIGNALS_STATE_PATH)) {
+      issues.push({
+        code: 'ta_signals_overlap',
+        path: `$.questions.${name}`,
+        detail: `Non-owning v60_order_flow question ${name} must not reference ${TA_SIGNALS_STATE_PATH}`,
+      })
+    }
+  }
+}
+
 const memoizedV60OrderFlowQuestions = new Map<string, Record<string, V59XenonQuestion>>()
 const buildV60OrderFlowQuestionsCached = (
   side: XenonDirection,
@@ -861,6 +1005,8 @@ const buildV60OrderFlowQuestionsCached = (
   )
   if (evidenceMode === 'CHART_WITH_OBSERVED_MARKET') {
     lintObservedMarketGrounding(built, true, issues)
+    lintMarketContextGrounding(built, true, issues)
+    lintTaSignalsGrounding(built, true, issues)
   }
   if (issues.length > 0) {
     throw new Error(
@@ -905,13 +1051,21 @@ export const v60OrderFlowXenonJevPolicyHash = Result.getOrThrow(
     admission: 'CORE_AND_LOWER_TAIL_VETO',
     priority: 'ROLLING_COMPOSITE_QUALITY',
     orderFlow: 'COMPLETED_5S_SAMPLED_TAPE_EVIDENCE_V1',
+    taSignals: 'OPTIONAL_PT1S_PT1M_TA_SIGNALS_V1',
   }),
 )
 
 const isOrderFlowCandidateRecord = (candidate: Record<string, unknown>): boolean => {
   if (candidate['sleeveFamily'] === 'OPENING_MOMENTUM_PAIR') return true
+  if (typeof candidate['taSignals'] === 'object' && candidate['taSignals'] !== null) return true
   const tape = candidate['tapeContext']
-  return typeof tape === 'object' && tape !== null && !Array.isArray(tape) && 'sampledQuoteFlowCoverage' in tape
+  if (typeof tape === 'object' && tape !== null && !Array.isArray(tape) && 'sampledQuoteFlowCoverage' in tape) {
+    return true
+  }
+  const market = candidate['marketContext']
+  return (
+    typeof market === 'object' && market !== null && !Array.isArray(market) && 'benchmarkSessionVwapDirection' in market
+  )
 }
 
 export const lintV59XenonJevRequest = (request: unknown): readonly SingleStageJaggednessLintIssue[] => {
@@ -1065,6 +1219,8 @@ export const lintV59XenonJevRequest = (request: unknown): readonly SingleStageJa
     const hasObserved = typeof observed === 'object' && observed !== null && !Array.isArray(observed)
     if (hasObserved && isOrderFlowCandidateRecord(candidate)) {
       lintObservedMarketGrounding(questionsObj, false, issues)
+      lintMarketContextGrounding(questionsObj, false, issues)
+      lintTaSignalsGrounding(questionsObj, false, issues)
     }
   }
 
@@ -1078,6 +1234,17 @@ const buildQuestionState = (features: XenonFeatureInputs, assetKey: string, vers
       return Result.fail(new JevContractError({ message: `Xenon ${version} rejects incompatible tapeContext schema` }))
     }
   }
+  if (features.marketContext !== undefined) {
+    const expectsOrderFlow = version === 'v60_order_flow'
+    if (isMarketContextWithBenchmarkTechnical(features.marketContext) !== expectsOrderFlow) {
+      return Result.fail(
+        new JevContractError({ message: `Xenon ${version} rejects incompatible marketContext schema` }),
+      )
+    }
+  }
+  if (features.taSignals !== undefined && version !== 'v60_order_flow') {
+    return Result.fail(new JevContractError({ message: `Xenon ${version} rejects taSignals context` }))
+  }
   const stateOptions = { openingMomentumPairLabel: version === 'v60_order_flow' }
   if (version === 'v59' || features.observedMarket === undefined) {
     return buildXenonCandidateState(features, assetKey, stateOptions)
@@ -1085,16 +1252,16 @@ const buildQuestionState = (features: XenonFeatureInputs, assetKey: string, vers
   return buildXenonCandidateState(
     {
       ...features,
-      marketContext: features.marketContext ?? {
-        webullBarDirection: 'UNAVAILABLE',
-        webullCloseVsIex: 'UNAVAILABLE',
-        webullBarAgreement: 'UNAVAILABLE',
-        benchmarkRegime: 'UNAVAILABLE',
-      },
+      marketContext:
+        features.marketContext ??
+        (version === 'v60_order_flow'
+          ? UNAVAILABLE_MARKET_CONTEXT_WITH_BENCHMARK_TECHNICAL
+          : UNAVAILABLE_MARKET_CONTEXT),
       tapeContext:
         features.tapeContext ??
         (version === 'v60_order_flow' ? UNAVAILABLE_TAPE_CONTEXT_WITH_ORDER_FLOW : UNAVAILABLE_TAPE_CONTEXT),
       peerContext: features.peerContext ?? UNAVAILABLE_PEER_CONTEXT,
+      ...(version === 'v60_order_flow' ? { taSignals: features.taSignals ?? UNAVAILABLE_TA_SIGNALS_CONTEXT } : {}),
     },
     assetKey,
     stateOptions,
@@ -1301,7 +1468,9 @@ export const buildV59XenonJevRequest = (input: {
  */
 const isOrderFlowCandidateState = (candidate: V59XenonJevRequest['state']['candidate']): boolean =>
   candidate.sleeveFamily === 'OPENING_MOMENTUM_PAIR' ||
-  (candidate.tapeContext !== undefined && isTapeContextWithOrderFlow(candidate.tapeContext))
+  candidate.taSignals !== undefined ||
+  (candidate.tapeContext !== undefined && isTapeContextWithOrderFlow(candidate.tapeContext)) ||
+  (candidate.marketContext !== undefined && isMarketContextWithBenchmarkTechnical(candidate.marketContext))
 
 export const reverseV59ChoiceOptions = (
   request: V59XenonJevRequest,
@@ -1359,20 +1528,32 @@ export const matchesXenonQuestionsForDirection = (
   const candidate = request.state.candidate
   const evidenceMode = resolveXenonV60EvidenceMode(candidate)
   const tapeContext = candidate.tapeContext
+  const marketContext = candidate.marketContext
   const expectedSet: XenonQuestionSetVersion | undefined =
     questionSet ?? (isOrderFlowCandidateState(candidate) ? 'v60_order_flow' : undefined)
   if (expectedSet === 'v60_order_flow') {
     if (tapeContext !== undefined && !isTapeContextWithOrderFlow(tapeContext)) return false
+    if (marketContext !== undefined && !isMarketContextWithBenchmarkTechnical(marketContext)) return false
     return isDeepStrictEqual(request.questions, buildV60OrderFlowQuestionsCached(side, evidenceMode, false))
   }
   if (expectedSet === 'v60') {
-    if (tapeContext !== undefined && isTapeContextWithOrderFlow(tapeContext)) return false
+    if (
+      (tapeContext !== undefined && isTapeContextWithOrderFlow(tapeContext)) ||
+      (marketContext !== undefined && isMarketContextWithBenchmarkTechnical(marketContext)) ||
+      candidate.taSignals !== undefined
+    )
+      return false
     return (
       isDeepStrictEqual(request.questions, buildV60Questions(side, evidenceMode, false)) ||
       isDeepStrictEqual(request.questions, buildV59Questions(side, false))
     )
   }
   if (expectedSet === 'v59') {
+    if (
+      (marketContext !== undefined && isMarketContextWithBenchmarkTechnical(marketContext)) ||
+      candidate.taSignals !== undefined
+    )
+      return false
     return isDeepStrictEqual(request.questions, buildV59Questions(side, false))
   }
   return (

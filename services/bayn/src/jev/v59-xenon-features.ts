@@ -5,10 +5,11 @@ import { StrictNonEmptyStringSchema, SymbolSchema, strictParseOptions } from '..
 import { XENON_ORDER_TAGS, type XenonOrderTag } from '../strategy/xenon-intraday-core/signals'
 import { JevContractError } from './contract'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
-import { SessionMarketContextSchema } from './xenon-market-context'
+import { XenonMarketContextAnySchema } from './xenon-market-context'
 import { XenonTapeContextAnySchema } from './xenon-tape-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
 import { PeerContextSchema } from './xenon-peer-context'
+import { TaSignalsContextSchema } from './xenon-ta-signals'
 import { MEGA_CAP_ADV_TIER_SYMBOLS } from './short-liquidity-gate'
 import {
   SINGLE_STAGE_JEV_MODEL,
@@ -241,9 +242,10 @@ const TAG_SEMANTICS: Readonly<
 
 export interface XenonFeatureInputs {
   readonly observedMarket?: typeof ObservedMarketSchema.Type
-  readonly marketContext?: typeof SessionMarketContextSchema.Type
+  readonly marketContext?: typeof XenonMarketContextAnySchema.Type
   readonly tapeContext?: typeof XenonTapeContextAnySchema.Type
   readonly peerContext?: typeof PeerContextSchema.Type
+  readonly taSignals?: typeof TaSignalsContextSchema.Type
   readonly symbol: string
   readonly tag: XenonOrderTag
   readonly side: XenonDirection
@@ -340,9 +342,10 @@ export const XenonJevCandidateStateSchema = Schema.Struct({
     spreadCondition: Schema.Literals(['TIGHT', 'NORMAL', 'WIDE_RECOVERED']),
     stopWidthBucket: Schema.Literals(['MODERATE', 'WIDE']),
     observedMarket: Schema.optionalKey(ObservedMarketSchema),
-    marketContext: Schema.optionalKey(SessionMarketContextSchema),
+    marketContext: Schema.optionalKey(XenonMarketContextAnySchema),
     tapeContext: Schema.optionalKey(XenonTapeContextAnySchema),
     peerContext: Schema.optionalKey(PeerContextSchema),
+    taSignals: Schema.optionalKey(TaSignalsContextSchema),
   }),
 })
 export type XenonJevCandidateState = typeof XenonJevCandidateStateSchema.Type
@@ -398,6 +401,7 @@ export const buildXenonCandidateState = (
         ...(input.marketContext === undefined ? {} : { marketContext: input.marketContext }),
         ...(input.tapeContext === undefined ? {} : { tapeContext: input.tapeContext }),
         ...(input.peerContext === undefined ? {} : { peerContext: input.peerContext }),
+        ...(input.taSignals === undefined ? {} : { taSignals: input.taSignals }),
       },
     }
     return yield* Schema.decodeUnknownResult(
