@@ -12,6 +12,7 @@ import {
   sharedMarketDataWakeNeedsClock,
   type MarketChangedAck,
 } from '../execution/controller-wake'
+import { mutationConsistencyDelayMs } from '../broker/alpaca/model'
 import { maximumConsistencyDelayMs } from '../execution/mutations/model'
 import {
   completeExecutionControllerTick,
@@ -1594,12 +1595,17 @@ export const makeBaynExecutionController = (
               idempotencyKey: `bayn-post-mutation-refresh-${completed.epoch}-${tick.sequence}`,
             })
 
-          if (
-            result.outcome._tag === ExecutionControllerOutcome.Blocked &&
-            result.observation?.result === 'FAILURE' &&
-            result.observation.brokerObservationFailure === 'NO_ADMISSIBLE_CUT' &&
-            completed.lastBrokerSnapshotHash !== undefined
-          )
+          const rejectedObservation =
+            (result.outcome._tag === ExecutionControllerOutcome.Blocked &&
+              result.observation?.result === 'FAILURE' &&
+              result.observation.brokerObservationFailure === 'NO_ADMISSIBLE_CUT') ||
+            (result.observation?.result === 'SUCCESS' &&
+              (result.observation.waitReason === 'PROTECTION_PUBLICATION_PENDING' ||
+                result.observation.waitReason === 'PROTECTION_CANCEL_PENDING' ||
+                (result.observation.waitReason === 'BROKER_OBSERVATION_PENDING' &&
+                  result.outcome._tag === ExecutionControllerOutcome.Waiting &&
+                  result.outcome.nextDelayMs <= mutationConsistencyDelayMs)))
+          if (rejectedObservation && completed.lastBrokerSnapshotHash !== undefined)
             ctx.genericSend({
               service: executionServiceName('observations', config.servicePrefix),
               method: 'freshness',

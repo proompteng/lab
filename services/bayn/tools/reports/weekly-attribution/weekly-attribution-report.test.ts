@@ -978,3 +978,125 @@ test('interrupts outstanding reads, runs their finalizer once, and leaves defect
   )
   expect(Exit.isFailure(exit) && Result.getOrThrow(Cause.findDefect(exit.cause))).toBe(defect)
 })
+
+test('gates weekly attribution on awaiting-posting modeled fees across before, loss, partial, posted, zero-fill, and legacy receipts', () => {
+  const zeroFeeAuditSession = (
+    date: Session['date'],
+    netUsd: number,
+    postedFeeDebitMicros = '0',
+    pendingFees = 0,
+  ): Session => {
+    const source = auditSession(date, netUsd, 1)
+    return {
+      ...source,
+      fills: source.fills.map((fill) => ({ ...fill, feeMicros: '0' })),
+      postedFeeDebitMicros,
+      pendingFees,
+    }
+  }
+  const makeBound = (sessions: readonly Session[]) => {
+    const audit = analyzeProfitability({
+      schemaVersion: 'bayn.live-profitability-evidence.v3',
+      sessions: [...sessions],
+    })
+    return {
+      audit,
+      accountEvidence: {
+        schemaVersion: 'bayn.weekly-attribution-evidence.v1' as const,
+        intraday: { accountId: intradayId, auditSha256: hash(audit) },
+      },
+    }
+  }
+
+  // Before posting: B0 stays Watch, net withheld, knowledge delta rejected.
+  const beforeInput = makeBound([zeroFeeAuditSession('2026-12-07', 20, '0', 0)])
+  expect(beforeInput.audit.sessions[0]!.evidence.feeSettlementStatus).toBe('AWAITING_POSTING')
+  const beforeReport = Result.getOrThrow(buildWeeklyAttributionReport(beforeInput))
+  expect(beforeReport.status).toBe(AttributionStatus.Watch)
+  expect(beforeReport.accounts.intraday.netPnlMicros).toBeNull()
+  expect(beforeReport.accounts.intraday.sessionsWithNetPnl).toBe(0)
+  expect(Result.isFailure(buildWeeklyKnowledgeDelta(beforeReport, commit))).toBe(true)
+  const beforeCard = Result.getOrThrow(buildScorecard({ intraday: [beforeInput.audit] }))
+  Schema.decodeUnknownSync(ScorecardReceipt, strictParseOptions)(beforeCard)
+
+  const unpriced = makeBound([zeroFeeAuditSession('2026-01-05', 20)])
+  expect(unpriced.audit.sessions[0]!.evidence.feeSettlementStatus).toBe('UNVERIFIED_FEES')
+  const unpricedReport = Result.getOrThrow(buildWeeklyAttributionReport(unpriced))
+  expect(unpricedReport.status).toBe(AttributionStatus.Watch)
+  expect(unpricedReport.accounts.intraday.netPnlMicros).toBeNull()
+  expect(Result.isFailure(buildWeeklyKnowledgeDelta(unpricedReport, commit))).toBe(true)
+
+  // Loss before posting: stays Breach while net remains null.
+  const lossInput = makeBound([zeroFeeAuditSession('2026-12-07', -20, '0', 0)])
+  const lossReport = Result.getOrThrow(buildWeeklyAttributionReport(lossInput))
+  expect(lossReport.status).toBe(AttributionStatus.Breach)
+  expect(lossReport.accounts.intraday.netPnlMicros).toBeNull()
+
+  // Partial posting: stays Watch with net withheld.
+  const partialInput = makeBound([zeroFeeAuditSession('2026-12-07', 20, '10000', 1)])
+  const partialReport = Result.getOrThrow(buildWeeklyAttributionReport(partialInput))
+  expect(partialReport.status).toBe(AttributionStatus.Watch)
+  expect(partialReport.accounts.intraday.netPnlMicros).toBeNull()
+
+  // After actual posting: QUALIFYING with exact ledger net (gross = 20_100_000, posted = 10_000 -> 20_090_000).
+  const afterInput = makeBound([zeroFeeAuditSession('2026-12-07', 20, '10000', 0)])
+  expect(afterInput.audit.sessions[0]!.evidence.feeSettlementStatus).toBe('SETTLED_POSTED_FEES')
+  const afterReport = Result.getOrThrow(buildWeeklyAttributionReport(afterInput))
+  expect(afterReport.status).toBe(AttributionStatus.Qualifying)
+  expect(afterReport.accounts.intraday.netPnlMicros).toBe('20090000')
+  expect(afterReport.accounts.intraday.sessionsWithNetPnl).toBe(1)
+  const afterCard = Result.getOrThrow(buildScorecard({ intraday: [afterInput.audit] }))
+  Schema.decodeUnknownSync(ScorecardReceipt, strictParseOptions)(afterCard)
+
+  // Zero-fee / no-trade session settles cleanly at zero.
+  const noTradeSource = zeroFeeAuditSession('2026-12-07', 0, '0', 0)
+  const noTradeInput = makeBound([{ ...noTradeSource, entries: [], orders: [], fills: [] }])
+  const noTradeReport = Result.getOrThrow(buildWeeklyAttributionReport(noTradeInput))
+  expect(noTradeReport.accounts.intraday.sessionsWithNetPnl).toBe(1)
+  expect(noTradeReport.accounts.intraday.netPnlMicros).toBe('0')
+
+  // Jev protocolCohorts withhold fees/net before posting and settle cleanly after posting.
+  const currentHash = xenonV59Protocols[3]!
+  const jevRaw = (date: Session['date'], postedFeeDebitMicros: string): Session => ({
+    ...zeroFeeAuditSession(date, 20, postedFeeDebitMicros, 0),
+    strategyProtocolHashes: [currentHash],
+    entries: auditSession(date, 20, 1).entries.map((e) => ({
+      ...e,
+      sleeve: 'JEV_V59',
+      symbol: 'NVDA',
+      holdMinutes: 119,
+      xenonTag: 'F1_DIR_SEMI',
+    })),
+    orders: auditSession(date, 20, 1).orders.map((o) => ({ ...o, symbol: 'NVDA' })),
+    fills: auditSession(date, 20, 1).fills.map((f) => ({ ...f, symbol: 'NVDA', feeMicros: '0' })),
+  })
+  const jevBefore = Result.getOrThrow(buildWeeklyAttributionReport(makeBound([jevRaw('2026-12-07', '0')])))
+  expect(jevBefore.accounts.intraday.protocolCohorts?.[0]).toMatchObject({
+    settledSessions: 0,
+    grossRealizedMicros: '20100000',
+    feesMicros: null,
+    netRealizedMicros: null,
+  })
+  const jevAfter = Result.getOrThrow(buildWeeklyAttributionReport(makeBound([jevRaw('2026-12-07', '10000')])))
+  expect(jevAfter.accounts.intraday.protocolCohorts?.[0]).toMatchObject({
+    settledSessions: 1,
+    grossRealizedMicros: '20100000',
+    feesMicros: '10000',
+    netRealizedMicros: '20090000',
+  })
+
+  // Retained pre-fix v4 Xenon receipt (missing evidence.feeSettlementStatus, legacy SETTLED_NO_POSTED_FEES) stays gated.
+  const legacyBound = makeBound([jevRaw('2026-12-07', '0')])
+  const legacySession = legacyBound.audit.sessions[0]!
+  Reflect.deleteProperty(legacySession.evidence, 'feeSettlementStatus')
+  Reflect.deleteProperty(legacySession.evidence, 'modeledSessionDateFeesMicros')
+  legacySession.xenonAttribution!.fees.feeSettlementStatus = 'SETTLED_NO_POSTED_FEES'
+  legacyBound.accountEvidence.intraday.auditSha256 = hash(legacyBound.audit)
+  const legacyReport = Result.getOrThrow(buildWeeklyAttributionReport(legacyBound))
+  expect(legacyReport.accounts.intraday.netPnlMicros).toBeNull()
+  expect(legacyReport.accounts.intraday.protocolCohorts?.[0]).toMatchObject({
+    settledSessions: 0,
+    feesMicros: null,
+    netRealizedMicros: null,
+  })
+})
