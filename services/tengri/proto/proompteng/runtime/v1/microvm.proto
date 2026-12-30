@@ -72,7 +72,7 @@ message CodexHistoryPage {
 }
 message GetAppPublicationsRequest {
   string agent_id = 1;
-  // Omit the preview and saved queries to manage publications while asleep.
+  // Omit both queries to manage published apps without a running preview.
   string registration_id = 2;
   uint32 port = 3;
   SavedAppQuery saved = 4;
