@@ -2376,4 +2376,157 @@ describe('observedP2ContinuationRejection and computeObservedAtr10Bps boundaries
       6,
     )
   })
+
+  test('filters unfundable SHORT ETFs from shortEligibilitySymbols while probing backup ETFs at etfProbeCap', () => {
+    const s = baseScenario({
+      defaultRet30Bps: -15,
+      ret30Bps: { QQQ: -35, IWM: -25, AMD: -110, MSFT: -95 },
+    })
+    const qqqIdx = symbols.findIndex((meta) => meta.symbol === 'QQQ')
+    const atr = s.atr.with(qqqIdx, 180)
+    const runPlanner = (
+      eligibleObservedP2Order: (order: { readonly symbol: string; readonly notionalMicros: bigint }) => boolean,
+    ) => {
+      const planner = new XenonIntradayCorePlanner(policy, { riskMultiplier: XENON_BASE_RISK_MULTIPLIER })
+      planner.importHistory({
+        histCloses: Array.from({ length: 10 }, () => symbols.map(() => 100)),
+        histRanges: Array.from({ length: 10 }, () => symbols.map((meta) => (meta.symbol === 'QQQ' ? 180 : 200))),
+        histDvols: Array.from({ length: 10 }, () =>
+          symbols.map((meta) =>
+            meta.symbol === 'QQQ' ? 500_000_000 : meta.symbol === 'IWM' ? 300_000_000 : 100_000_000,
+          ),
+        ),
+        lastSymbols: v52CandidateSymbols,
+      })
+      planner.onSessionStart({
+        date: '2026-09-04',
+        equityUsd: 93_005.28,
+        totalMinutes: 390,
+        flattenBeforeCloseMinutes: 5,
+        symbols,
+        hasPrevDay: true,
+        prevDay: {
+          close: symbols.map(() => 100),
+          rangeBps: symbols.map((meta) => (meta.symbol === 'QQQ' ? 180 : 200)),
+        },
+      })
+      const orders = planner.onBar(180, {
+        totalMinutes: 390,
+        positions: [],
+        cm: s.cm,
+        c150: s.c150,
+        valM: s.valM,
+        val150: s.val150,
+        observedRanking: { quotes: s.quotes, windowStats: s.windowStats },
+        eligibleObservedP2Order,
+      })
+      return { orders, selection: planner.exportObservedP2()! }
+    }
+
+    const noneFundable = runPlanner(() => false)
+    expect(noneFundable.orders).toEqual([])
+    expect(noneFundable.selection.rqBps).toBeCloseTo(-35, 6)
+    expect(noneFundable.selection.rqBenchmarkAtr10Bps).toBe(180)
+    expect(noneFundable.selection.side).toBe(-1)
+    expect(noneFundable.selection.shortEligibilitySymbols).toEqual([])
+
+    const etfsBlocked = runPlanner((order) => portfolioRiskClusterForSymbol(order.symbol) !== 'BROAD_INDEX')
+    expect(etfsBlocked.orders.map((order) => order.symbol)).toEqual(['AMD', 'MSFT'])
+    expect(etfsBlocked.selection.rqBps).toBeCloseTo(-35, 6)
+    expect(etfsBlocked.selection.side).toBe(-1)
+    expect(etfsBlocked.selection.shortEligibilitySymbols).not.toContain('QQQ')
+    expect(etfsBlocked.selection.shortEligibilitySymbols).not.toContain('IWM')
+    expect(etfsBlocked.selection.shortEligibilitySymbols).toContain('AMD')
+    expect(etfsBlocked.selection.shortEligibilitySymbols).toContain('MSFT')
+
+    // When QQQ is rejected and two core legs leave < $40k for the ETF slot, IWM must still be probed
+    // at etfProbeCap ($45k * volScale), not rejected based on the residual budget share alone.
+    const backupEtfProbe = runPlanner((order) => {
+      if (order.symbol === 'QQQ') return false
+      if (order.symbol === 'IWM') return order.notionalMicros >= 40_000_000_000n
+      return true
+    })
+    expect(backupEtfProbe.orders.map((order) => order.symbol)).toEqual(['AMD', 'MSFT'])
+    expect(backupEtfProbe.selection.rqBps).toBeCloseTo(-35, 6)
+    expect(backupEtfProbe.selection.shortEligibilitySymbols).not.toContain('QQQ')
+    expect(backupEtfProbe.selection.shortEligibilitySymbols).toContain('IWM')
+    expect(atr[qqqIdx]).toBe(180)
+  })
+
+  test('XenonIntradayCorePlanner keeps rqBps, ATR, and side invariant across P3 preferIndependent, pins, and funding rejects', () => {
+    const s = baseScenario({
+      defaultRet30Bps: -15,
+      ret30Bps: { QQQ: -35, IWM: -25, AMD: -110, NVDA: -95, MSFT: -90 },
+    })
+    const runPlanner = (input: {
+      readonly eligibleCandidate?: (symbol: string, side?: 'LONG' | 'SHORT') => boolean
+      readonly pinnedSymbols?: ReadonlySet<string>
+      readonly eligibleObservedP2Order?: (order: { readonly symbol: string }) => boolean
+      readonly preferIndependent?: NonNullable<Parameters<typeof selectObservedP2Candidates>[0]['preferIndependent']>
+    }) => {
+      const planner = new XenonIntradayCorePlanner(policy, { riskMultiplier: XENON_BASE_RISK_MULTIPLIER })
+      planner.importHistory({
+        histCloses: Array.from({ length: 10 }, () => symbols.map(() => 100)),
+        histRanges: Array.from({ length: 10 }, () => symbols.map((meta) => (meta.symbol === 'QQQ' ? 180 : 200))),
+        histDvols: Array.from({ length: 10 }, () =>
+          symbols.map((meta) =>
+            meta.symbol === 'QQQ' ? 500_000_000 : meta.symbol === 'IWM' ? 300_000_000 : 100_000_000,
+          ),
+        ),
+        lastSymbols: v52CandidateSymbols,
+      })
+      planner.onSessionStart({
+        date: '2026-09-04',
+        equityUsd: 93_005.28,
+        totalMinutes: 390,
+        flattenBeforeCloseMinutes: 5,
+        symbols,
+        hasPrevDay: true,
+        prevDay: {
+          close: symbols.map(() => 100),
+          rangeBps: symbols.map((meta) => (meta.symbol === 'QQQ' ? 180 : 200)),
+        },
+      })
+      const orders = planner.onBar(180, {
+        totalMinutes: 390,
+        positions: [],
+        cm: s.cm,
+        c150: s.c150,
+        valM: s.valM,
+        val150: s.val150,
+        observedRanking: { quotes: s.quotes, windowStats: s.windowStats },
+        ...(input.eligibleCandidate === undefined ? {} : { eligibleCandidate: input.eligibleCandidate }),
+        ...(input.pinnedSymbols === undefined ? {} : { pinnedSymbols: input.pinnedSymbols }),
+        ...(input.eligibleObservedP2Order === undefined
+          ? {}
+          : { eligibleObservedP2Order: input.eligibleObservedP2Order }),
+        ...(input.preferIndependent === undefined ? {} : { preferIndependent: input.preferIndependent }),
+      })
+      return { orders, selection: planner.exportObservedP2()! }
+    }
+
+    const preferNvdaOverAmd: Parameters<typeof selectObservedP2Candidates>[0]['preferIndependent'] = (slots) =>
+      slots.map((slot) =>
+        slot.leader.sym === 'AMD' ? (slot.alternatives.find((alt) => alt.sym === 'NVDA') ?? slot.leader) : slot.leader,
+      )
+
+    const variants = [
+      runPlanner({}),
+      runPlanner({ eligibleCandidate: (sym, side) => !(sym === 'QQQ' && side === 'SHORT') }),
+      runPlanner({ pinnedSymbols: new Set(['QQQ']) }),
+      runPlanner({
+        eligibleCandidate: (sym, side) => !(sym === 'QQQ' && side === 'SHORT'),
+        preferIndependent: preferNvdaOverAmd,
+        eligibleObservedP2Order: (order) => order.symbol !== 'NVDA',
+      }),
+    ]
+    for (const { selection } of variants) {
+      expect(selection.rqBps).toBeCloseTo(-35, 6)
+      expect(selection.rqBenchmarkAtr10Bps).toBe(180)
+      expect(selection.side).toBe(-1)
+    }
+    expect(variants[1]!.orders.map((order) => order.symbol)).toEqual(['AMD', 'MSFT', 'IWM'])
+    expect(variants[2]!.orders.map((order) => order.symbol)).toEqual(['AMD', 'MSFT', 'QQQ'])
+    expect(variants[3]!.orders.map((order) => order.symbol)).toEqual(['AMD', 'MSFT', 'IWM'])
+  })
 })
