@@ -16,7 +16,7 @@ import { CryptoFeeTierSchema } from '../broker/crypto-fees'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { createInternalFlag, createInternalSlot } from '../internal-brand'
-import { canonicalJsonWithHashV1Result } from '../hash'
+import { attachVerifiedFrozenCanonicalBytes, canonicalJsonWithHashV1Result } from '../hash'
 import { SymbolSchema, UnsignedMicrosSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { ChartSourceSchema, decodeChartSource } from './chart-evidence'
 import { JevContractError } from './contract'
@@ -319,7 +319,9 @@ export const prepareEntryInferenceInput = (input: unknown) => {
     // Verify the detached graph once: the renderer can reuse this exact immutable input
     // at dispatch. No prepared capability is minted until every binding has passed.
     preparedEntryInferenceByInputSlot.attach(detached, sealed)
-    yield* verifyEntryInferenceBindings(freezeEvidence(detached))
+    const frozenDetached = freezeEvidence(detached)
+    attachVerifiedFrozenCanonicalBytes(frozenDetached, Buffer.from(prepared.body, 'utf8'), prepared.requestHash)
+    yield* verifyEntryInferenceBindings(frozenDetached)
     preparedEntryInferenceInputFlag.mark(sealed)
     preparedEntryInferenceSourceFlag.mark(sealed)
     return freezeEvidence(sealed)
