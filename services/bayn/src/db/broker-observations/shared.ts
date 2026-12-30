@@ -1,5 +1,6 @@
 import type { PgClient } from '@effect/sql-pg'
 import { Effect, Schema } from 'effect'
+import type { Fragment } from 'effect/sql/Statement'
 
 import { BrokerReadError } from '../../broker/alpaca/failures'
 import { observationUnavailable, type BrokerObservationTicket } from '../../broker/alpaca/observed-snapshot'
@@ -42,14 +43,17 @@ export const runBrokerObservationStore = <A, E, R>(
     ),
   )
 
-export const readOnlyTerminalSubmitRecovery = (sql: PgClient.PgClient) => sql`COALESCE(CASE WHEN (
-  notification_fence_at IS NOT NULL
-  AND financial_reconciliation_fence_at = notification_fence_at
-  AND completed_at IS NOT NULL
+const readOnlyTerminalSubmitRecoveryForCut = (
+  sql: PgClient.PgClient,
+  cutAtSql: Fragment,
+  priorBeforeSql: Fragment,
+  extraGuardSql?: Fragment,
+) => sql`COALESCE(CASE WHEN (
+  ${extraGuardSql === undefined ? sql`true` : extraGuardSql}
   AND mutation.operation = 'SUBMIT'
   AND mutation.event_type = 'RECOVERY_FOUND'
   AND mutation.broker_order_id IS NOT NULL
-  AND mutation.occurred_at > completed_at
+  AND mutation.occurred_at > ${cutAtSql}
   AND intent.state = 'TERMINAL'
   AND intent.terminal_outcome IN ('FILLED', 'CANCELED', 'EXPIRED', 'REJECTED')
 ) THEN (
@@ -59,7 +63,7 @@ export const readOnlyTerminalSubmitRecovery = (sql: PgClient.PgClient) => sql`CO
       AND prior.operation = 'SUBMIT'
       AND prior.event_type = 'SUBMIT_ACCEPTED'
       AND prior.broker_order_id = mutation.broker_order_id
-      AND prior.occurred_at < poll_started_at
+      AND prior.occurred_at < ${priorBeforeSql}
   )
   AND EXISTS (
     SELECT 1
@@ -69,7 +73,7 @@ export const readOnlyTerminalSubmitRecovery = (sql: PgClient.PgClient) => sql`CO
       AND observed_order.broker_order_id = mutation.broker_order_id
       AND observed_order.client_order_id = intent.client_order_id
       AND observed_order.status = intent.terminal_outcome
-      AND order_event.observed_at <= completed_at
+      AND order_event.observed_at <= ${cutAtSql}
       AND order_event.observed_at < mutation.occurred_at
   )
   AND (
@@ -81,13 +85,26 @@ export const readOnlyTerminalSubmitRecovery = (sql: PgClient.PgClient) => sql`CO
       JOIN broker_events AS child_event ON child_event.event_id = child_order.event_id
       WHERE child_order.account_id = intent.account_id
         AND child_order.parent_broker_order_id = mutation.broker_order_id
-        AND child_event.observed_at <= completed_at
+        AND child_event.observed_at <= ${cutAtSql}
     ) >= CASE
       WHEN intent.protection->>'_tag' IN ('Bracket', 'EquityShortBracket') THEN 2
       ELSE 1
     END
   )
 ) ELSE false END, false)`
+
+export const readOnlyTerminalSubmitRecovery = (sql: PgClient.PgClient) =>
+  readOnlyTerminalSubmitRecoveryForCut(
+    sql,
+    sql`completed_at`,
+    sql`poll_started_at`,
+    sql`notification_fence_at IS NOT NULL
+      AND financial_reconciliation_fence_at = notification_fence_at
+      AND completed_at IS NOT NULL`,
+  )
+
+export const readOnlyTerminalSubmitRecoveryAtReconciliation = (sql: PgClient.PgClient, reconciledAt: string) =>
+  readOnlyTerminalSubmitRecoveryForCut(sql, sql`${reconciledAt}::timestamptz`, sql`${reconciledAt}::timestamptz`)
 
 export const availableProjection = (ctx: BrokerObservationStoreContext, intentId: string | null) => {
   const { sql, accountId, sourceRevision } = ctx

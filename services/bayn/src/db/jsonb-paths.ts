@@ -80,6 +80,7 @@ export const DecisionDocumentPaths = {
   strategyObservationObservedAt: ['strategyDecision', 'evidence', 'observation', 'observedAt'],
   strategyObservationProtocolVersion: ['strategyDecision', 'evidence', 'observation', 'protocol', 'schemaVersion'],
   strategyObservationEquityPolicyHash: ['strategyDecision', 'evidence', 'observation', 'protocol', 'equityPolicyHash'],
+  strategyObservationXenonFilledSymbols: ['strategyDecision', 'evidence', 'observation', 'xenonFilledSymbols'],
   strategyObservationXenonHistory: ['strategyDecision', 'evidence', 'observation', 'xenonHistory'],
   strategyObservationAccount: ['strategyDecision', 'evidence', 'observation', 'portfolio', 'brokerState', 'account'],
   strategyObservationAccountSchemaVersion: [

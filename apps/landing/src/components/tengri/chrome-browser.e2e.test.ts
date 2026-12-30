@@ -85,7 +85,6 @@ test('shares a real persistent Chromium browser between the desktop and CUA @bro
                   memoryMib: 8192,
                   workspaceGib: 32,
                   uid: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
-                  power: { idleTimeoutMinutes: 60 },
                   createdAt: '2026-09-08T00:00:00Z',
                   conditions: [],
                 },

@@ -383,6 +383,11 @@ export const readProtectionRelease = (
           const expectedFill =
             postedFills.find(({ orderId }) => orderId === order.brokerOrderId)?.filledQuantityAtoms ?? '0'
           if (order.filledQuantityAtoms !== expectedFill) return false
+          if (order.filledQuantityAtoms !== '0' && order.filledAt !== undefined) {
+            const filledAtMs = parseUtcMillis(order.filledAt)
+            const reconciledAtMs = parseUtcMillis(state.reconciliation.reconciledAt)
+            if (filledAtMs === undefined || reconciledAtMs === undefined || filledAtMs > reconciledAtMs) return false
+          }
           if (isWorkingStatus(member.status)) {
             return (
               observedStatus === OrderStatus.Canceled &&

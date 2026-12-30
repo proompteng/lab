@@ -1,6 +1,8 @@
 import { quantizeInstrumentPriceMicros } from '../../broker/alpaca-price'
 import type { PortfolioRiskCluster } from '../../jev/portfolio-risk-allocator'
 import {
+  computeObservedAtr10Bps,
+  computeObservedRawAtr10Bps,
   OBSERVED_P2_RANKING_CONFIG,
   observedSideLiquidity,
   selectObservedP2BasketLegs,
@@ -212,6 +214,9 @@ const BPS_BIG = 10_000n
 
 const toNum = (v: number | null | undefined): number =>
   v !== null && v !== undefined && Number.isFinite(v) ? v : Number.NaN
+
+const isValidObservedAtr = (atrBps: number | undefined): atrBps is number =>
+  atrBps !== undefined && Number.isFinite(atrBps) && atrBps > 0
 
 /**
  * CPython-compatible exact IEEE-754 binary64 round-half-to-even for integer `decimals` in
@@ -582,6 +587,7 @@ export class XenonIntradayCorePlanner {
   private lastRqBps: number | null = null
   private lastRqBenchmarkAtr10Bps: number | null = null
   private lastObservedAtr10Bps: readonly number[] | null = null
+  private lastObservedDvol10Usd: readonly number[] | null = null
   private lastObservedP2: XenonObservedP2Selection | undefined
 
   constructor(
@@ -637,7 +643,7 @@ export class XenonIntradayCorePlanner {
     return {
       mac: this.ens235CumMedBps(),
       atr10Bps: atr,
-      dvol10Usd: this.dvol10(nSym),
+      dvol10Usd: this.lastObservedDvol10Usd ?? this.dvol10(nSym),
       volScale: this.volScale(atr),
       mktEr: this.lastMktEr,
       rqBps: this.lastRqBps,
@@ -725,6 +731,7 @@ export class XenonIntradayCorePlanner {
     this.lastRqBps = null
     this.lastRqBenchmarkAtr10Bps = null
     this.lastObservedAtr10Bps = null
+    this.lastObservedDvol10Usd = null
     this.lastObservedP2 = undefined
   }
 
@@ -773,21 +780,31 @@ export class XenonIntradayCorePlanner {
     return Array.from({ length: nSym }, (): number => 240.0)
   }
 
-  private observedAtr10Bps(nSym: number): number[] {
+  private observedAtr10Bps(nSym: number, mode: 'opening' | 'p2'): number[] {
     const lookback = this.policy.atrLookbackSessions
     const tail = this.histRanges.slice(-lookback)
     const out = Array.from({ length: nSym }, () => Number.NaN)
     if (tail.length !== lookback || tail.some((row) => row.length !== nSym)) return out
-    const latest = tail.at(-1)
     const previous = this.prevDay?.rangeBps
+    if (previous == null || previous.length !== nSym) return out
+    const compute = mode === 'p2' ? computeObservedAtr10Bps : computeObservedRawAtr10Bps
     for (let si = 0; si < nSym; si++) {
-      if (!(toNum(latest?.[si]) > 0) || (previous != null && !(toNum(previous[si]) > 0))) continue
-      const ranges = tail.map((row) => toNum(row[si])).filter((range) => range > 0)
-      if (ranges.length < Math.ceil(lookback / 2)) continue
-      const med = medianFinite(ranges)
-      if (Number.isFinite(med) && med > 20) out[si] = med
+      if (!(toNum(previous[si]) > 0)) continue
+      const med = compute(
+        tail.map((row) => toNum(row[si])),
+        lookback,
+      )
+      if (med !== undefined) out[si] = med
     }
     return out
+  }
+
+  private maskObservedQuotesByAtr(
+    quotes: readonly (XenonObservedQuote | null)[] | undefined,
+    atr: readonly number[],
+  ): (XenonObservedQuote | null)[] | undefined {
+    if (quotes === undefined) return undefined
+    return quotes.map((quote, si) => (isValidObservedAtr(atr[si]) ? quote : null))
   }
 
   private dvol10(nSym: number): number[] {
@@ -809,6 +826,22 @@ export class XenonIntradayCorePlanner {
       }
     }
     return Array.from({ length: nSym }, (): number => 0.0)
+  }
+
+  private observedDvol10(nSym: number): number[] {
+    const lookback = this.policy.dvolLookbackSessions
+    const tail = this.histDvols.slice(-lookback)
+    const out = Array.from({ length: nSym }, (): number => 0.0)
+    if (tail.length !== lookback || tail.some((row) => row.length !== nSym)) return out
+    const latest = tail.at(-1)
+    for (let si = 0; si < nSym; si++) {
+      if (!(toNum(latest?.[si]) > 0)) continue
+      const dvols = tail.map((row) => toNum(row[si])).filter((dv) => dv > 0)
+      if (dvols.length < Math.ceil(lookback / 2)) continue
+      const med = medianFinite(dvols)
+      if (Number.isFinite(med) && med > 0.0) out[si] = med
+    }
+    return out
   }
 
   private volScale(atr: readonly number[]): number {
@@ -969,27 +1002,30 @@ export class XenonIntradayCorePlanner {
       if (valM[si] !== true) continue
       const px = cm[si]
       if (px === undefined || !Number.isFinite(px) || px <= 0.0) continue
-      const atrSi = atr[si] ?? 240.0
+      const atrSi = atr[si]
       if (obsQuotes !== undefined) {
         const isPinned = pinnedSymbols?.has(meta.symbol) === true
         const liq = observedSideLiquidity(obsQuotes[si], side)
+        const validAtr = isValidObservedAtr(atrSi)
         if (
           !isPinned &&
           (liq === null ||
+            !validAtr ||
             liq.halfSpreadBps > this.policy.maxSemiHalfSpreadBps ||
             liq.sideTobUsd < this.policy.minTobUsd)
         ) {
           continue
         }
         const score =
-          liq !== null
+          liq !== null && validAtr
             ? liq.sideTobUsd / (Math.max(liq.halfSpreadBps, 0.2) * Math.max(atrSi, 50.0))
             : Number.POSITIVE_INFINITY
         cands.push({ si, sym: meta.symbol, score, px })
         continue
       }
+      const legacyAtrSi = atrSi ?? 240.0
       if (meta.baseHalfSpreadBps <= this.policy.maxSemiHalfSpreadBps && meta.tobUsd >= this.policy.minTobUsd) {
-        const score = meta.tobUsd / (Math.max(meta.baseHalfSpreadBps, 0.2) * Math.max(atrSi, 50.0))
+        const score = meta.tobUsd / (Math.max(meta.baseHalfSpreadBps, 0.2) * Math.max(legacyAtrSi, 50.0))
         cands.push({ si, sym: meta.symbol, score, px })
       }
     }
@@ -1016,11 +1052,20 @@ export class XenonIntradayCorePlanner {
       const c0 = this.projectNum(input.c0)
       const val0 = this.projectBool(input.val0)
       if (o0.length !== nSym || c0.length !== nSym || val0.length !== nSym) return orders
+      const observedOpening = input.observedOpeningQuotes !== undefined
+      const prevRanges = this.prevDay?.rangeBps
+      const prevCloses = this.prevDay?.close
+      const hasPrevRanges = prevRanges !== undefined && prevRanges !== null && prevRanges.length === nSym
+      const hasPrevCloses = prevCloses !== undefined && prevCloses !== null && prevCloses.length === nSym
       const ok0 = Array.from({ length: nSym }, (): boolean => false)
       for (let i = 0; i < nSym; i++) {
         const oi = o0[i]
         const ci = c0[i]
+        const prevOk =
+          !observedOpening ||
+          (hasPrevRanges && hasPrevCloses && toNum(prevRanges[i]) > 0.0 && toNum(prevCloses[i]) > 0.0)
         ok0[i] =
+          prevOk &&
           val0[i] === true &&
           oi !== undefined &&
           ci !== undefined &&
@@ -1092,9 +1137,9 @@ export class XenonIntradayCorePlanner {
       const val0 = this.projectBool(input.val0)
       const valM = this.projectBool(input.valM)
       if (o0.length !== nSym || cm.length !== nSym || val0.length !== nSym || valM.length !== nSym) return orders
-      const obsQuotes =
+      const rawObsQuotes =
         input.observedOpeningQuotes === undefined ? undefined : this.projectObserved(input.observedOpeningQuotes)
-      if (obsQuotes !== undefined && obsQuotes.length !== nSym) return orders
+      if (rawObsQuotes !== undefined && rawObsQuotes.length !== nSym) return orders
 
       const okOpen = Array.from({ length: nSym }, (): boolean => false)
       let okCount = 0
@@ -1121,9 +1166,12 @@ export class XenonIntradayCorePlanner {
 
       const mktOb = meanFinite(obBps)
       const mac = this.ens235CumMedBps()
-      const atr = this.atr10Bps(nSym)
-      const dv = this.dvol10(nSym)
+      this.lastObservedAtr10Bps = rawObsQuotes === undefined ? null : this.observedAtr10Bps(nSym, 'opening')
+      this.lastObservedDvol10Usd = rawObsQuotes === undefined ? null : this.observedDvol10(nSym)
+      const atr = this.lastObservedAtr10Bps ?? this.atr10Bps(nSym)
+      const dv = this.lastObservedDvol10Usd ?? this.dvol10(nSym)
       const vsc = this.volScale(atr)
+      const obsQuotes = this.maskObservedQuotesByAtr(rawObsQuotes, atr)
 
       if (
         mac !== null &&
@@ -1313,12 +1361,17 @@ export class XenonIntradayCorePlanner {
             meta !== undefined &&
             meta.cluster !== 'BROAD_INDEX' &&
             meta.candidateSymbol !== false &&
-            atrSi !== undefined
+            (obsQuotes !== undefined ? isValidObservedAtr(atrSi) : atrSi !== undefined)
           ) {
-            nonEtfAtrs.push(atrSi)
+            nonEtfAtrs.push(atrSi!)
           }
         }
-        const atrCap = nonEtfAtrs.length > 0 ? this.policy.f3AtrMultiplier * medianFinite(nonEtfAtrs) : 500.0
+        const atrCap =
+          nonEtfAtrs.length > 0
+            ? this.policy.f3AtrMultiplier * medianFinite(nonEtfAtrs)
+            : obsQuotes !== undefined
+              ? Number.NaN
+              : 500.0
         const sortByScDesc = (a: number, b: number) => {
           const sa = sc[a] ?? 0
           const sb = sc[b] ?? 0
@@ -1531,10 +1584,16 @@ export class XenonIntradayCorePlanner {
       const val0 = this.projectBool(input.val0)
       const valM = this.projectBool(input.valM)
       if (o0.length !== nSym || cs.length !== nSym || val0.length !== nSym || valM.length !== nSym) return orders
-      const obsQuotes =
+      const rawObsQuotes =
         input.observedOpeningQuotes === undefined ? undefined : this.projectObserved(input.observedOpeningQuotes)
-      if (obsQuotes !== undefined && obsQuotes.length !== nSym) return orders
+      if (rawObsQuotes !== undefined && rawObsQuotes.length !== nSym) return orders
       this.w1bDone = true
+      this.lastObservedAtr10Bps = rawObsQuotes === undefined ? null : this.observedAtr10Bps(nSym, 'opening')
+      this.lastObservedDvol10Usd = rawObsQuotes === undefined ? null : this.observedDvol10(nSym)
+      const obsQuotes =
+        this.lastObservedAtr10Bps === null
+          ? undefined
+          : this.maskObservedQuotesByAtr(rawObsQuotes, this.lastObservedAtr10Bps)
 
       const ers: number[] = []
       const cm29 = Array.from({ length: nSym }, (): number => Number.NaN)
@@ -1612,7 +1671,7 @@ export class XenonIntradayCorePlanner {
           }
           const remG = Math.max(0.0, this.sizing.f3W1bGrossBudgetEquityFraction * this.equityUsd - (domV + oppV))
           const remN = Math.max(0.0, this.sizing.f3W1bNetBudgetEquityFraction * this.equityUsd - (domV - oppV))
-          const dv = this.dvol10(nSym)
+          const dv = this.lastObservedDvol10Usd ?? this.dvol10(nSym)
           const sideEligible =
             obsQuotes === undefined || input.eligibleCandidate === undefined
               ? input.eligibleCandidate
@@ -1668,9 +1727,10 @@ export class XenonIntradayCorePlanner {
       // the entry guard above already bypasses `this.p2Done` when `rollingEntry === true`.
       this.p2Done = true
 
-      this.lastObservedAtr10Bps = input.observedRanking === undefined ? null : this.observedAtr10Bps(nSym)
+      this.lastObservedAtr10Bps = input.observedRanking === undefined ? null : this.observedAtr10Bps(nSym, 'p2')
+      this.lastObservedDvol10Usd = input.observedRanking === undefined ? null : this.observedDvol10(nSym)
       const atr = this.lastObservedAtr10Bps ?? this.atr10Bps(nSym)
-      const dv = this.dvol10(nSym)
+      const dv = this.lastObservedDvol10Usd ?? this.dvol10(nSym)
       const vsc = this.volScale(atr)
       this.lastObservedP2 = undefined
 
@@ -1751,6 +1811,7 @@ export class XenonIntradayCorePlanner {
           } else {
             const eligibleOrder = input.eligibleObservedP2Order
             const probeCap = Math.min(this.sizing.p2EquityCapUsd * vsc, budget)
+            const etfProbeCap = Math.min(this.sizing.etfCapUsd * vsc, budget)
             const pinnedCoreOrders: XenonPlannedEnterOrder[] = []
             let pinnedCoreUsed = 0.0
             let pinnedCoreCount = 0
@@ -1799,6 +1860,7 @@ export class XenonIntradayCorePlanner {
               readonly passEtfOrders: XenonPlannedEnterOrder[]
               readonly passEtfLegs: XenonObservedRankedCandidate[]
               readonly passTested: Map<string, boolean>
+              readonly passTestedEtf: Map<string, boolean>
               readonly passCoreUsed: number
               readonly passUsed: number
             }
@@ -1809,6 +1871,7 @@ export class XenonIntradayCorePlanner {
             const runSelectedPass = (pinnedOrders: readonly XenonPlannedEnterOrder[]): SelectedPassResult => {
               const excluded = new Set<string>()
               const passTested = new Map<string, boolean>()
+              const passTestedEtf = new Map<string, boolean>()
               const memo = new Map<string, boolean>()
               const checkEligible = (order: XenonPlannedEnterOrder): boolean => {
                 const key = `${order.symbol}:${order.notionalMicros.toString()}`
@@ -1861,12 +1924,17 @@ export class XenonIntradayCorePlanner {
                     const o = makeEtfOrder(etf, nU)
                     if (o === null) {
                       if (etf.pinned) continue
+                      if (nU === etfProbeCap) passTestedEtf.set(etf.sym, false)
                       failedSym = etf.sym
                       break
                     }
-                    if (!etf.pinned && !checkEligible(o)) {
-                      failedSym = etf.sym
-                      break
+                    if (!etf.pinned) {
+                      const ok = checkEligible(o)
+                      if (ok || nU === etfProbeCap) passTestedEtf.set(etf.sym, ok)
+                      if (!ok) {
+                        failedSym = etf.sym
+                        break
+                      }
                     }
                     passEtfOrders.push(o)
                     passEtfLegs.push(etf)
@@ -1881,6 +1949,7 @@ export class XenonIntradayCorePlanner {
                     passEtfOrders,
                     passEtfLegs,
                     passTested,
+                    passTestedEtf,
                     passCoreUsed,
                     passUsed,
                   }
@@ -1893,6 +1962,7 @@ export class XenonIntradayCorePlanner {
                 passEtfOrders: [],
                 passEtfLegs: [],
                 passTested,
+                passTestedEtf,
                 passCoreUsed: 0.0,
                 passUsed: 0.0,
               }
@@ -1925,6 +1995,7 @@ export class XenonIntradayCorePlanner {
                   const stableCoreOrders: XenonPlannedEnterOrder[] = []
                   const stableCoreLegs: XenonObservedRankedCandidate[] = []
                   const stableTested = new Map(prior.chosen.passTested)
+                  const stableTestedEtf = new Map(prior.chosen.passTestedEtf)
                   let stableCoreUsed = 0.0
                   for (let idx = 0; idx < prior.chosen.passCoreOrders.length; idx++) {
                     const leg = prior.chosen.passCoreLegs[idx]!
@@ -1945,8 +2016,15 @@ export class XenonIntradayCorePlanner {
                   for (const etf of prior.chosen.passEtfLegs) {
                     const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - stableTotalUsed)
                     const o = makeEtfOrder(etf, nU)
-                    if (o === null) continue
-                    if (!etf.pinned && !eligibleOrder(o, stablePinned.pinnedOrders)) continue
+                    if (o === null) {
+                      if (!etf.pinned && nU === etfProbeCap) stableTestedEtf.set(etf.sym, false)
+                      continue
+                    }
+                    if (!etf.pinned) {
+                      const ok = eligibleOrder(o, stablePinned.pinnedOrders)
+                      if (ok || nU === etfProbeCap) stableTestedEtf.set(etf.sym, ok)
+                      if (!ok) continue
+                    }
                     stableEtfOrders.push(o)
                     stableEtfLegs.push(etf)
                     stableTotalUsed += o.notionalUsd
@@ -1958,6 +2036,7 @@ export class XenonIntradayCorePlanner {
                     passEtfOrders: stableEtfOrders,
                     passEtfLegs: stableEtfLegs,
                     passTested: stableTested,
+                    passTestedEtf: stableTestedEtf,
                     passCoreUsed: stableCoreUsed,
                     passUsed: stableTotalUsed,
                   }
@@ -1972,6 +2051,7 @@ export class XenonIntradayCorePlanner {
             const admittedCoreLegs = chosen.passCoreLegs
             const admittedEtfLegs = chosen.passEtfLegs
             const testedCoreEligibility = chosen.passTested
+            const testedEtfEligibility = chosen.passTestedEtf
             const pinnedOrders = chosenPinned.pinnedOrders
             for (const o of chosen.passCoreOrders) orders.push(o)
             for (const o of chosen.passEtfOrders) orders.push(o)
@@ -1984,15 +2064,27 @@ export class XenonIntradayCorePlanner {
             let shortEligibilitySymbols = selected.shortEligibilitySymbols
             if (side < 0) {
               const coreBySym = new Map(selected.rankedCoreCandidates.map((leg) => [leg.sym, leg]))
+              const etfBySym = new Map(selected.rankedEtfCandidates.map((leg) => [leg.sym, leg]))
               const admittedCoreSyms = new Set(admittedCoreLegs.map((leg) => leg.sym))
+              const admittedEtfSyms = new Set(admittedEtfLegs.map((leg) => leg.sym))
               shortEligibilitySymbols = selected.shortEligibilitySymbols.filter((sym) => {
                 const leg = coreBySym.get(sym)
-                if (leg === undefined) return true
-                if (admittedCoreSyms.has(sym)) return true
-                const tested = testedCoreEligibility.get(sym)
-                if (tested !== undefined) return tested
-                const probeOrder = makeCoreOrder(leg, probeCap)
-                return probeOrder !== null && eligibleOrder(probeOrder, pinnedOrders)
+                if (leg !== undefined) {
+                  if (admittedCoreSyms.has(sym)) return true
+                  const tested = testedCoreEligibility.get(sym)
+                  if (tested !== undefined) return tested
+                  const probeOrder = makeCoreOrder(leg, probeCap)
+                  return probeOrder !== null && eligibleOrder(probeOrder, pinnedOrders)
+                }
+                const etf = etfBySym.get(sym)
+                if (etf !== undefined) {
+                  if (admittedEtfSyms.has(sym)) return true
+                  const tested = testedEtfEligibility.get(sym)
+                  if (tested !== undefined) return tested
+                  const probeOrder = makeEtfOrder(etf, etfProbeCap)
+                  return probeOrder !== null && eligibleOrder(probeOrder, pinnedOrders)
+                }
+                return true
               })
             }
             this.lastObservedP2 = {

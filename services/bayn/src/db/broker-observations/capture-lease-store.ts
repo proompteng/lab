@@ -100,6 +100,67 @@ const decodeLatestProjection = Schema.decodeUnknownEffect(
   strictParseOptions,
 )
 
+const protectionReleaseProofStillLive = (sql: BrokerObservationStoreContext['sql']) => sql`
+  (
+    (
+      SELECT r.reconciliation_id
+      FROM reconciliations r
+      WHERE r.account_id = owner.account_id
+      ORDER BY r.reconciled_at DESC, r.reconciliation_id COLLATE "C" DESC
+      LIMIT 1
+    ) = (pending.evidence ->> 'baselineReconciliationId')
+    AND NOT EXISTS (
+      SELECT 1 FROM broker_events be
+      WHERE be.account_id = owner.account_id
+        AND be.observed_at >= (pending.evidence ->> 'baselineReconciledAt')::timestamptz
+        AND (
+          (
+            be.event_kind <> 'ORDER'
+            AND (
+              be.observed_at > (pending.evidence ->> 'baselineReconciledAt')::timestamptz
+              OR be.occurred_at > (pending.evidence ->> 'baselineReconciledAt')::timestamptz
+            )
+          )
+          OR EXISTS (
+            SELECT 1 FROM fills f
+            LEFT JOIN accounting_receipts ar ON ar.broker_event_id = f.event_id AND ar.intent_id = f.intent_id
+            WHERE f.event_id = be.event_id
+              AND f.account_id = be.account_id
+              AND (
+                be.observed_at > (pending.evidence ->> 'baselineReconciledAt')::timestamptz
+                OR be.occurred_at > (pending.evidence ->> 'baselineReconciledAt')::timestamptz
+                OR ar.recorded_at IS NULL
+                OR ar.recorded_at > (pending.evidence #>> '{readback,command,requestedAt}')::timestamptz
+                OR be.occurred_at > (pending.evidence #>> '{readback,checkedAt}')::timestamptz
+                OR be.observed_at > (pending.evidence #>> '{readback,checkedAt}')::timestamptz
+                OR be.occurred_at > (pending.evidence #>> '{readback,root,evidence,observedAt}')::timestamptz
+              )
+          )
+        )
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM broker_activity_events bae
+      WHERE bae.account_id = owner.account_id
+        AND bae.recorded_at > (pending.evidence ->> 'baselineReconciledAt')::timestamptz
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM broker_source_events bse
+      LEFT JOIN broker_source_event_projections bsep USING (account_id, event_id)
+      WHERE bse.account_id = owner.account_id
+        AND bse.recorded_at >= (pending.evidence ->> 'baselineReconciledAt')::timestamptz
+        AND (
+          bse.event_kind <> 'TradeUpdate'
+          OR bsep.fill_event_id IS NOT NULL
+          OR (bsep.outcome IS NOT NULL AND bsep.outcome <> 'PROJECTED')
+          OR (
+            bsep.outcome IS NULL
+            AND COALESCE(bse.notification ->> 'frameJson', '') !~ '"event"[[:space:]]*:[[:space:]]*"(canceled|pending_cancel)"'
+          )
+        )
+    )
+  )
+`
+
 const requireSettled = (pending: boolean) =>
   pending
     ? Effect.fail(
@@ -185,6 +246,7 @@ export const makeCaptureLeaseStore = (
             SELECT max(mutation.occurred_at) + ${mutationConsistencyDelayMs} * interval '1 millisecond'
             FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
             WHERE intent.account_id = broker_observations.account_id
+              AND NOT ${readOnlyTerminalSubmitRecovery(sql)}
           ),
           (
             SELECT max(admitted_at) + ${mutationConsistencyDelayMs} * interval '1 millisecond'
@@ -205,7 +267,7 @@ export const makeCaptureLeaseStore = (
         clock_timestamp() AS checked_at FROM broker_observations
       WHERE account_id = ${accountId} AND source_revision = ${sourceRevision}
     ), pending_protection AS (
-      SELECT max(deadline) AS deadline FROM (
+      SELECT max(pending.deadline) AS deadline FROM (
         SELECT LEAST(closure.expires_at, risk.expires_at,
           ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.submissionCutoffAt)},
           COALESCE(
@@ -216,7 +278,8 @@ export const makeCaptureLeaseStore = (
             ),
             ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.commitDeadlineAt)}
           )
-        ) AS deadline
+        ) AS deadline,
+        proof.evidence AS evidence
         FROM owner
         JOIN autonomous_cycles AS cycle ON cycle.account_id = owner.account_id AND cycle.state = 'ACTIVE'
         JOIN intents AS intent ON intent.account_id = owner.account_id AND intent.cycle_id = cycle.cycle_id
@@ -229,7 +292,7 @@ export const makeCaptureLeaseStore = (
           AND owner.source_revision IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationSourceRevision}')
           AND owner.quota_generation IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationQuotaGeneration}')::bigint
         UNION ALL
-        SELECT active.deadline
+        SELECT active.deadline, proof.evidence AS evidence
         FROM owner
         JOIN autonomous_cycles AS cycle ON cycle.account_id = owner.account_id AND cycle.state = 'ACTIVE'
         JOIN protection_release_close_plans AS plan ON plan.cycle_id = cycle.cycle_id
@@ -253,7 +316,7 @@ export const makeCaptureLeaseStore = (
           AND owner.source_revision IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationSourceRevision}')
           AND owner.quota_generation IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationQuotaGeneration}')::bigint
         UNION ALL
-        SELECT active.deadline
+        SELECT active.deadline, proof.evidence AS evidence
         FROM owner
         JOIN autonomous_cycles AS cycle ON cycle.account_id = owner.account_id AND cycle.state = 'ACTIVE'
         JOIN intents AS intent ON intent.account_id = owner.account_id AND intent.cycle_id = cycle.cycle_id
@@ -282,6 +345,7 @@ export const makeCaptureLeaseStore = (
       ) AS pending
       CROSS JOIN owner
       WHERE pending.deadline > execution_account_commit_now(owner.account_id)
+        AND ${protectionReleaseProofStillLive(sql)}
     ), claimed AS (
       INSERT INTO broker_observation_captures (account_id, capture_id, generation)
       SELECT account_id, ${captureId}, generation + 1 FROM owner CROSS JOIN pending_protection
@@ -339,6 +403,7 @@ export const makeCaptureLeaseStore = (
               SELECT claimed_at FROM broker_observation_captures
               WHERE account_id = ${accountId} AND generation = ${ticket.generation}
             )
+            AND NOT ${readOnlyTerminalSubmitRecovery(sql)}
         )
         AND NOT EXISTS (
           SELECT 1 FROM jev_be30_commands

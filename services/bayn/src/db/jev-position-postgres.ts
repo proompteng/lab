@@ -90,7 +90,11 @@ const verifyJevPortfolioSourcesWithOptions = (
             OR (
               i.order_type = 'LIMIT'
               AND EXISTS (
-                SELECT 1 FROM autonomous_cycle_paper_closures cl
+                SELECT 1 FROM (
+                  SELECT cycle_id, document FROM autonomous_cycle_paper_closures
+                  UNION ALL
+                  SELECT cycle_id, document FROM autonomous_cycle_paper_close_replans
+                ) cl
                 JOIN autonomous_cycles c ON c.cycle_id = cl.cycle_id
                 WHERE cl.cycle_id = i.cycle_id
                   AND c.account_id = i.account_id
