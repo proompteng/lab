@@ -495,14 +495,30 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
     expect(doc.targetPlan.intentTargets.map((t) => t.symbol)).toEqual(['AAPL'])
   })
 
-  test('excludes sparse COHR SHORT failing legacy 90% bid depth and promotes liquid NVDA SHORT', async () => {
+  test('sizes partial sparse COHR SHORT to displayed bid depth and promotes NVDA when COHR has zero whole shares', async () => {
+    // Under #17887, partial sparse P2 SHORT depth (bidSize=100) is capped and funded at 100 whole shares.
+    const partial = makeTradableFixture({
+      shortAllowed: true,
+      priceFor: () => 100,
+      retFor: (s) => -(s === 'COHR' ? 120 : s === 'NVDA' ? 95 : s === 'QQQ' ? 35 : 15),
+      bidSizeFor: (s) => (s === 'COHR' || s === 'NVDA' ? 100 : 5_000),
+      askSizeFor: () => 5_000,
+      volumeFor: () => 50_000,
+    })
+    const partialBatch = await buildBatchResultForFixture(partial, OBSERVED_TRIPLE_RISK_FLAGS, {
+      responseFor: (sym, req) => makeV59Response(req, sym === 'COHR' ? HIGH_QUALITY : BASE_QUALITY),
+    })
+    expect(partialBatch.calledSymbols).toContain('COHR')
+    const { doc: partialDoc } = await assertReplayCompileAndExec(partial, partialBatch, 'COHR', 'SHORT')
+    expect(BigInt(partialDoc.targetPlan.intentTargets[0]!.quantityAtoms) / quantityScale).toBe(100n)
+
+    // With bidSize=0.5 (passes quote bidSize>0 check, floors to 0 whole shares), COHR is excluded pre-Jev
+    // even in preflight and liquid NVDA SHORT is promoted.
     const fixture = makeTradableFixture({
       shortAllowed: true,
       priceFor: () => 100,
       retFor: (s) => -(s === 'COHR' ? 120 : s === 'NVDA' ? 95 : s === 'QQQ' ? 35 : 15),
-      // Equal TOB (~$10k) ensures COHR strictly outscores NVDA in observed-ranking;
-      // sparse COHR needs 90% displayed bid depth (~900 shares) while mega-cap NVDA uses 25% prior-1m volume.
-      bidSizeFor: (s) => (s === 'COHR' || s === 'NVDA' ? 100 : 5_000),
+      bidSizeFor: (s) => (s === 'COHR' ? 0.5 : s === 'NVDA' ? 100 : 5_000),
       askSizeFor: () => 5_000,
       volumeFor: () => 50_000,
     })
@@ -537,12 +553,27 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
     expect(target.shortLiquidityGateDecisions?.map((d) => d.symbol)).toEqual(['NVDA'])
   })
 
-  test('excludes mega-cap AMD SHORT exceeding 25% prior-1m volume cap and retains boundary-fundable SHORT in 3-leg BP-scaled basket', async () => {
-    const blocked = makeTradableFixture({
+  test('sizes partial mega-cap AMD SHORT to 25% prior-1m volume cap and excludes zero-share volume', async () => {
+    // Under #17887, partial AMD volume=1,000 (25% = 250 shares) is admitted and funded at exact 250 shares.
+    const partial = makeTradableFixture({
       shortAllowed: true,
       priceFor: () => 100,
       retFor: (s) => -(s === 'AMD' ? 120 : s === 'NVDA' ? 95 : s === 'MSFT' ? 90 : s === 'QQQ' ? 35 : 15),
       volumeFor: (s) => (s === 'AMD' ? 1_000 : 50_000),
+    })
+    const partialBatch = await buildBatchResultForFixture(partial, OBSERVED_TRIPLE_RISK_FLAGS, {
+      responseFor: (sym, req) => makeV59Response(req, sym === 'AMD' ? HIGH_QUALITY : BASE_QUALITY),
+    })
+    expect(partialBatch.calledSymbols).toEqual(['AMD', 'MSFT', 'QQQ'])
+    const { doc: partialDoc } = await assertReplayCompileAndExec(partial, partialBatch, 'AMD', 'SHORT')
+    expect(BigInt(partialDoc.targetPlan.intentTargets[0]!.quantityAtoms) / quantityScale).toBe(250n)
+
+    // With volume=3 (25% = 0 whole shares), AMD is excluded pre-Jev and NVDA is promoted.
+    const blocked = makeTradableFixture({
+      shortAllowed: true,
+      priceFor: () => 100,
+      retFor: (s) => -(s === 'AMD' ? 120 : s === 'NVDA' ? 95 : s === 'MSFT' ? 90 : s === 'QQQ' ? 35 : 15),
+      volumeFor: (s) => (s === 'AMD' ? 3 : 50_000),
     })
 
     const blockedBatch = await buildBatchResultForFixture(blocked, OBSERVED_TRIPLE_RISK_FLAGS, {
@@ -554,7 +585,6 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
     await assertReplayCompileAndExec(blocked, blockedBatch, 'NVDA', 'SHORT')
 
     // Boundary control: bar.volume = 4,100 -> 25% = 1,025 shares.
-    // Unscaled single leg is 1,080 shares (> 1,025), but 3-leg 3x SHORT basket scales under 4x DTBP to ~1,000 shares (<= 1,025).
     const boundary = makeTradableFixture({
       shortAllowed: true,
       priceFor: () => 100,
@@ -707,14 +737,14 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
     expect(negTarget.selectedSymbols).toEqual([])
     expect(negTarget.entryPlanRejections['AAPL']).toBe('UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS')
 
-    // 2. All peers in SEMICONDUCTORS unfundable -> no cross-cluster backfill into second MEGACAP_TECH leg
+    // 2. All peers in SEMICONDUCTORS unfundable (0 whole shares) -> no cross-cluster backfill into second MEGACAP_TECH leg
     const allSemisUnfundable = makeTradableFixture({
       shortAllowed: true,
       priceFor: () => 100,
       retFor: (s) => -(s === 'AMD' ? 120 : s === 'NVDA' ? 110 : s === 'MSFT' ? 95 : s === 'AAPL' ? 90 : s === 'QQQ' ? 35 : 15),
       volumeFor: (s) =>
-        ['AMD', 'AVGO', 'COHR', 'INTC', 'MRVL', 'MU', 'NVDA', 'SMH'].includes(s) ? 10 : 50_000,
-      bidSizeFor: (s) => (s === 'COHR' ? 100 : 5_000),
+        ['AMD', 'AVGO', 'COHR', 'INTC', 'MRVL', 'MU', 'NVDA', 'SMH'].includes(s) ? 3 : 50_000,
+      bidSizeFor: (s) => (s === 'COHR' ? 0.5 : 5_000),
     })
     const noBackfillBatch = prepareBatch(allSemisUnfundable, OBSERVED_TRIPLE_RISK_FLAGS)
     expect(requestedCandidateSymbols(noBackfillBatch.plan)).toEqual(['MSFT', 'QQQ'])
@@ -907,9 +937,9 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
     const reconciledBatch = prepareBatch(reconciled, OBSERVED_TRIPLE_RISK_FLAGS)
     expect(requestedCandidateSymbols(reconciledBatch.plan)).toEqual(['AMD'])
 
-    // When MSFT stays liquid (2-core <-> 1-core ETF-sizing cycle), resolve to the self-consistent
-    // single-core basket [MSFT] instead of emitting AMD checked against the larger $135,000 ETF cap.
-    const cycleFixture = makeTradableFixture({
+    // Under #17887, partial AMD volume=40 (25% = 10 shares) remains fundable alongside liquid MSFT
+    // because the SHORT volume cap shrinks perOrderUpperShares instead of failing closed.
+    const partialWithEtf = makeTradableFixture({
       minute: 181,
       shortAllowed: true,
       xenonFilledSymbols: ['QQQ'],
@@ -929,7 +959,76 @@ describe('V60 observed P2 tradable pre-Jev admission', () => {
       volumeFor: (s) => (s === 'AMD' ? 40 : s === 'QQQ' || s === 'MSFT' ? 50_000 : 1),
       bidSizeFor: (s) => (s === 'AMD' || s === 'QQQ' || s === 'MSFT' ? 5_000 : 10),
     })
-    const cycleBatch = prepareBatch(cycleFixture, OBSERVED_TRIPLE_RISK_FLAGS)
-    expect(requestedCandidateSymbols(cycleBatch.plan)).toEqual(['MSFT'])
+    const partialWithEtfBatch = prepareBatch(partialWithEtf, OBSERVED_TRIPLE_RISK_FLAGS)
+    expect(requestedCandidateSymbols(partialWithEtfBatch.plan)).toEqual(['AMD', 'MSFT'])
+
+    // Real price/whole-share heldCapPpb boundary:
+    // With QQQ pinned at -10 shares (~$996.50 fill), a 2-core projection (~$51.8k QQQ) gives AMD ~$2,075 (>= $1,200),
+    // but when all MEGACAP_TECH peers are unfundable, QQQ expands to ~$135k and heldCapPpb shrinks AMD below $1,200.
+    // Fixed-point reconciliation must drop AMD cleanly instead of emitting an unfundable order.
+    const reconciledDrop = makeTradableFixture({
+      minute: 181,
+      shortAllowed: true,
+      xenonFilledSymbols: ['QQQ'],
+      held: [
+        {
+          symbol: 'QQQ',
+          quantityAtoms: (-10n * quantityScale).toString(),
+          marketPriceMicros: '99650000',
+          averageEntryPriceMicros: '99650000',
+          stopPriceMicros: '104000000',
+          stopLimitPriceMicros: '104200000',
+          profitLimitPriceMicros: '85000000',
+        },
+      ],
+      priceFor: (s) => (s === 'AMD' ? 1_200 : 100),
+      retFor: (s) => -(s === 'AMD' ? 120 : s === 'MSFT' ? 90 : s === 'QQQ' ? 35 : 15),
+      volumeFor: (s) => (s === 'AMD' || s === 'QQQ' ? 50_000 : 3),
+      bidSizeFor: (s) => (s === 'AMD' || s === 'QQQ' ? 5_000 : 0.5),
+    })
+    const reconciledDropBatch = prepareBatch(reconciledDrop, OBSERVED_TRIPLE_RISK_FLAGS)
+    expect(requestedCandidateSymbols(reconciledDropBatch.plan)).toEqual([])
+
+    // When QQQ holds -20 shares (~$1,993 fill), even the expanded $135k ETF cap allows ~$1,594 (>= $1,200),
+    // so reconciliation retains AMD.
+    const reconciledRetain = makeTradableFixture({
+      minute: 181,
+      shortAllowed: true,
+      xenonFilledSymbols: ['QQQ'],
+      held: [
+        {
+          symbol: 'QQQ',
+          quantityAtoms: (-20n * quantityScale).toString(),
+          marketPriceMicros: '99650000',
+          averageEntryPriceMicros: '99650000',
+          stopPriceMicros: '104000000',
+          stopLimitPriceMicros: '104200000',
+          profitLimitPriceMicros: '85000000',
+        },
+      ],
+      priceFor: (s) => (s === 'AMD' ? 1_200 : 100),
+      retFor: (s) => -(s === 'AMD' ? 120 : s === 'MSFT' ? 90 : s === 'QQQ' ? 35 : 15),
+      volumeFor: (s) => (s === 'AMD' || s === 'QQQ' ? 50_000 : 3),
+      bidSizeFor: (s) => (s === 'AMD' || s === 'QQQ' ? 5_000 : 0.5),
+    })
+    const reconciledRetainBatch = prepareBatch(reconciledRetain, OBSERVED_TRIPLE_RISK_FLAGS)
+    expect(requestedCandidateSymbols(reconciledRetainBatch.plan)).toEqual(['AMD'])
+
+    // Explicit non-monotone predicate cycle: AMD is only allowed under the 1-core ETF notional (>= $100k),
+    // while MSFT is always allowed. Reconciliation must settle on the self-consistent [MSFT] basket.
+    const cyclePlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(partialWithEtf.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+        eligibleObservedP2Order: (order, pinnedOrders) => {
+          if (order.symbol === 'AMD') {
+            const pinnedEtf = pinnedOrders?.find((p) => p.symbol === 'QQQ')
+            return Result.succeed(pinnedEtf !== undefined && pinnedEtf.notionalMicros >= 100_000_000_000n)
+          }
+          return Result.succeed(true)
+        },
+      }),
+    )
+    expect(cyclePlan.featureContexts.map((c) => c.order.symbol)).toEqual(['MSFT'])
   })
 })
