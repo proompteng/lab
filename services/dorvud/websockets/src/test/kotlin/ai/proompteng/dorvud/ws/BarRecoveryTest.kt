@@ -10,6 +10,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class BarRecoveryTest {
@@ -363,23 +364,70 @@ class BarRecoveryTest {
           now = firstNow,
           symbols = setOf("SNDK"),
           fetch = { listOf(staleRest) },
-          publish = { pub, sendIfCurrent ->
-            recovery.withLiveBarSend("SNDK", barTime) {
-              recovery.recordDelivered(
-                symbol = "SNDK",
-                eventAt = barTime,
-                values = BarMarketPayload.from(liveCorrection),
-                revision = BarRevision(firstNow.plusSeconds(1), 0, 2L),
-                live = true,
-              )
-            }
-            val admitted = sendIfCurrent { sent += pub }
-            assertFalse(admitted)
+          publish = { pub, admitPublish ->
+            recovery.prepareLiveBarIngestTs("SNDK", barTime, firstNow.toEpochMilli())
+            recovery.recordDelivered(
+              symbol = "SNDK",
+              eventAt = barTime,
+              values = BarMarketPayload.from(liveCorrection),
+              revision = BarRevision(firstNow.plusSeconds(1), 0, 2L),
+              live = true,
+            )
+            val admitted = admitPublish(firstNow.toEpochMilli())
+            assertNull(admitted)
+            if (admitted != null) sent += pub
           },
         )
       assertEquals(0, first.published)
       assertEquals(0, first.corrections)
       assertTrue(sent.isEmpty())
+
+      val rechecked =
+        recovery.reconcile(
+          now = Instant.parse("2026-12-30T14:50:00Z"),
+          symbols = setOf("SNDK"),
+          fetch = { window ->
+            assertEquals(barTime, window.start)
+            listOf(liveCorrection)
+          },
+          publish = { _, _ -> error("live correction already matches") },
+        )
+      assertEquals(0, rechecked.published)
+    }
+
+  @Test
+  fun `live bar arriving after recovery admission advances ingest timestamp and schedules recheck`() =
+    runBlocking {
+      val barTime = Instant.parse("2026-12-30T14:35:00Z")
+      val original = closing.copy(symbol = "SNDK", timestamp = barTime.toString(), close = 87.02, volume = 100.0)
+      val staleRest = original.copy(close = 87.00, volume = 110.0)
+      val liveCorrection = original.copy(close = 86.98, volume = 120.0)
+      val recovery = BarRecovery(Duration.ofHours(12))
+      recovery.recordDelivered("SNDK", barTime, BarMarketPayload.from(original))
+      val firstNow = Instant.parse("2026-12-30T14:40:00Z")
+      val proposedMs = firstNow.toEpochMilli()
+      var liveIngestTs: Instant? = null
+      var restIngestTs: Instant? = null
+      val first =
+        recovery.reconcile(
+          now = firstNow,
+          symbols = setOf("SNDK"),
+          fetch = { listOf(staleRest) },
+          publish = { _, admitPublish ->
+            restIngestTs = admitPublish(proposedMs)
+            liveIngestTs = recovery.prepareLiveBarIngestTs("SNDK", barTime, proposedMs)
+            recovery.recordDelivered(
+              symbol = "SNDK",
+              eventAt = barTime,
+              values = BarMarketPayload.from(liveCorrection),
+              revision = BarRevision(requireNotNull(liveIngestTs), 0, 2L),
+              live = true,
+            )
+          },
+        )
+      assertEquals(1, first.published)
+      assertEquals(Instant.ofEpochMilli(proposedMs), restIngestTs)
+      assertEquals(Instant.ofEpochMilli(proposedMs + 1L), liveIngestTs)
 
       val rechecked =
         recovery.reconcile(

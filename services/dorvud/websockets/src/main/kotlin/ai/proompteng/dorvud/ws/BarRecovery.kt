@@ -165,6 +165,7 @@ internal class BarRecovery(
   private val generation = AtomicLong(0)
   private val delivered = ConcurrentHashMap<BarIdentity, AcknowledgedBar>()
   private val liveActivity = ConcurrentHashMap<BarIdentity, Long>()
+  private val lastRecoveryIngestMs = ConcurrentHashMap<BarIdentity, Long>()
   private val pendingRecheck = ConcurrentHashMap<BarIdentity, Instant>()
   private val lock = Mutex()
   private val seededSymbols = mutableSetOf<String>()
@@ -174,16 +175,17 @@ internal class BarRecovery(
 
   private fun stripeFor(identity: BarIdentity): Any = stripes[(identity.hashCode() and Int.MAX_VALUE) % stripes.size]
 
-  fun <T> withLiveBarSend(
+  fun prepareLiveBarIngestTs(
     symbol: String,
     eventAt: Instant,
-    send: () -> T,
-  ): T {
+    proposedIngestMs: Long,
+  ): Instant {
     val identity = BarIdentity(symbol, eventAt)
     return synchronized(stripeFor(identity)) {
       val gen = generation.incrementAndGet()
       liveActivity.merge(identity, gen, ::maxOf)
-      send()
+      val minIngestMs = lastRecoveryIngestMs[identity]?.let { it + 1L } ?: proposedIngestMs
+      Instant.ofEpochMilli(maxOf(proposedIngestMs, minIngestMs))
     }
   }
 
@@ -236,7 +238,7 @@ internal class BarRecovery(
     symbols: Set<String>,
     fetch: suspend (AlpacaBarsBackfillWindow) -> List<AlpacaBar>,
     seed: suspend (AlpacaBarsBackfillWindow, Set<String>) -> Collection<DeliveredBar> = { _, _ -> emptyList() },
-    publish: suspend (BarRecoveryPublication, (() -> Unit) -> Boolean) -> Unit,
+    publish: suspend (BarRecoveryPublication, (Long) -> Instant?) -> Unit,
   ): BarRecoveryResult =
     lock.withLock {
       require(symbols.isNotEmpty())
@@ -244,6 +246,7 @@ internal class BarRecovery(
       val earliest = end.minus(lookback)
       delivered.keys.removeIf { it.eventAt < earliest }
       liveActivity.keys.removeIf { it.eventAt < earliest }
+      lastRecoveryIngestMs.keys.removeIf { it.eventAt < earliest }
       pendingRecheck.keys.removeIf { it.eventAt < earliest }
       val previous = completed
       val full = previous == null || previous.symbols != symbols || !now.isBefore(previous.fullScanAt.plus(Duration.ofHours(1)))
@@ -302,21 +305,21 @@ internal class BarRecovery(
                   }
                   val isCorrection = current != null
                   val racedInSend = AtomicBoolean(false)
-                  val sendIfCurrent: (() -> Unit) -> Boolean = { send ->
+                  val admitPublish: (Long) -> Instant? = { proposedIngestMs ->
                     val admitted =
                       synchronized(stripeFor(identity)) {
                         val latestLiveGen = liveActivity[identity]
                         if (latestLiveGen != null && latestLiveGen > fetchGeneration) {
-                          false
+                          null
                         } else {
-                          send()
-                          true
+                          lastRecoveryIngestMs.merge(identity, proposedIngestMs, ::maxOf)
+                          Instant.ofEpochMilli(proposedIngestMs)
                         }
                       }
-                    if (!admitted) racedInSend.set(true)
+                    if (admitted == null) racedInSend.set(true)
                     admitted
                   }
-                  publish(BarRecoveryPublication(bar, isCorrection), sendIfCurrent)
+                  publish(BarRecoveryPublication(bar, isCorrection), admitPublish)
                   if (racedInSend.get()) {
                     return@async BarPublishOutcome(identity, eventAt, published = 0, correction = 0, raced = true)
                   }

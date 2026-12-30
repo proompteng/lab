@@ -42,7 +42,9 @@ import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -836,5 +838,81 @@ class ForwarderBarRecoveryTest {
       }
       assertEquals(2, records.size)
       assertTrue(records.all { Json.decodeFromString<Envelope<JsonElement>>(it.value()).channel == "bars" })
+    }
+
+  @Test
+  fun `blocked backfill enqueue does not block live bar send and preserves live ingest ordering`() =
+    runBlocking {
+      val backfillEntered = CompletableDeferred<Unit>()
+      val allowBackfillSend = CountDownLatch(1)
+      val backfillRecords = ConcurrentLinkedQueue<ProducerRecord<String, String>>()
+      val liveRecords = ConcurrentLinkedQueue<ProducerRecord<String, String>>()
+      val metadata = mockk<RecordMetadata>(relaxed = true)
+      val backfillProducer = mockk<KafkaProducer<String, String>>(relaxed = true)
+      every { backfillProducer.send(any<ProducerRecord<String, String>>(), any<Callback>()) } answers {
+        val record = firstArg<ProducerRecord<String, String>>()
+        val callback = secondArg<Callback>()
+        backfillEntered.complete(Unit)
+        assertTrue(allowBackfillSend.await(5, TimeUnit.SECONDS))
+        backfillRecords += record
+        callback.onCompletion(metadata, null)
+        CompletableFuture.completedFuture(metadata)
+      }
+      val liveProducer = producer(liveRecords)
+      val body =
+        """{"bars":{"SPY":[{"t":"2026-09-18T19:59:00Z","o":100,"h":101,"l":99,"c":100.5,"v":10,"n":2,"vw":100.2}]},"next_page_token":null}"""
+      val client = HttpClient(MockEngine { respond(body) })
+      val now = Instant.parse("2026-09-18T20:01:00Z")
+      val app =
+        ForwarderApp(
+          config = config,
+          nowMs = { now.toEpochMilli() },
+          httpClient = client,
+          recoveryConsumerFactory = emptyConsumerFactory(),
+          backfillBatchPacingMs = 0L,
+          retainedReadPacingMs = 0L,
+        )
+      val recovery = launch { app.reconcileBars(backfillProducer, SeqTracker(), listOf("SPY")) }
+      try {
+        withTimeout(5_000) { backfillEntered.await() }
+        val liveBar =
+          AlpacaBar(
+            symbol = "SPY",
+            open = 100.0,
+            high = 101.0,
+            low = 99.0,
+            close = 100.25,
+            volume = 14.0,
+            vwap = 100.18,
+            tradeCount = 3,
+            timestamp = "2026-09-18T19:59:00Z",
+          )
+        val liveQuote =
+          AlpacaQuote(
+            symbol = "SPY",
+            bidPrice = 100.24,
+            bidSize = 10.0,
+            askPrice = 100.26,
+            askSize = 10.0,
+            timestamp = "2026-09-18T20:00:59Z",
+          )
+        app.handleCoreMarketDataMessage(liveBar, liveProducer)
+        app.handleCoreMarketDataMessage(liveQuote, liveProducer)
+        assertEquals(2, liveRecords.size)
+        allowBackfillSend.countDown()
+        withTimeout(5_000) { recovery.join() }
+        val restRecord = backfillRecords.single()
+        val restBarEnvelope = Json.decodeFromString<Envelope<JsonElement>>(restRecord.value())
+        val liveEnvelopes = liveRecords.map { Json.decodeFromString<Envelope<JsonElement>>(it.value()) }
+        val liveBarEnvelope = liveEnvelopes.single { it.channel == "bars" }
+        assertEquals("rest", restBarEnvelope.source)
+        assertEquals("ws", liveBarEnvelope.source)
+        assertTrue(liveBarEnvelope.ingestTs.isAfter(restBarEnvelope.ingestTs))
+      } finally {
+        allowBackfillSend.countDown()
+        recovery.cancelAndJoin()
+        app.stop()
+        client.close()
+      }
     }
 }

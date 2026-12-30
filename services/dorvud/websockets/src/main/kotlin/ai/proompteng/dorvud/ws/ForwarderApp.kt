@@ -1541,7 +1541,7 @@ class ForwarderApp(
             ).values
           },
           fetch = { window -> fetchBackfillBars(symbols, window) },
-          publish = { publication, sendIfCurrent ->
+          publish = { publication, admitPublish ->
             val bar = publication.bar
             val eventTime = Instant.parse(bar.timestamp)
             val channel = if (publication.correction) "updatedBars" else "bars"
@@ -1553,40 +1553,39 @@ class ForwarderApp(
               }
             val barValues = BarMarketPayload.from(bar)
             val delivered = CompletableDeferred<Unit>()
-            var sent = false
-            // Stay on the recovery dispatcher so undispatched batches preserve send order.
-            runInterruptible {
-              sent =
-                sendIfCurrent {
-                  val env =
-                    Envelope(
-                      ingestTs = Instant.ofEpochMilli(nowMs()),
-                      eventTs = eventTime,
-                      feed = config.alpacaFeed,
-                      channel = channel,
-                      symbol = bar.symbol,
-                      seq = seq.next("bars:${bar.symbol}"),
-                      payload = payload,
-                      provider = "alpaca",
-                      marketSession = classifyMarketSession(eventTime).id,
-                      delayClass = coreMarketDataFeed.config.equityFeed?.let { marketDataDelayClass(it, channel).id },
-                      isFinal = true,
-                      source = "rest",
-                      version = 2,
-                    )
-                  recordLag(env, coreMarketDataFeed)
-                  sendBackfillKafka(
-                    producer = producer,
-                    topic = barsTopic,
-                    env = env,
-                    onCompletion = { error ->
-                      if (error == null) delivered.complete(Unit) else delivered.completeExceptionally(error)
-                    },
-                    deliveredBarPayload = barValues,
+            val ingestTs = admitPublish(nowMs())
+            if (ingestTs != null) {
+              // Stay on the recovery dispatcher so undispatched batches preserve send order.
+              runInterruptible {
+                val env =
+                  Envelope(
+                    ingestTs = ingestTs,
+                    eventTs = eventTime,
+                    feed = config.alpacaFeed,
+                    channel = channel,
+                    symbol = bar.symbol,
+                    seq = seq.next("bars:${bar.symbol}"),
+                    payload = payload,
+                    provider = "alpaca",
+                    marketSession = classifyMarketSession(eventTime).id,
+                    delayClass = coreMarketDataFeed.config.equityFeed?.let { marketDataDelayClass(it, channel).id },
+                    isFinal = true,
+                    source = "rest",
+                    version = 2,
                   )
-                }
+                recordLag(env, coreMarketDataFeed)
+                sendBackfillKafka(
+                  producer = producer,
+                  topic = barsTopic,
+                  env = env,
+                  onCompletion = { error ->
+                    if (error == null) delivered.complete(Unit) else delivered.completeExceptionally(error)
+                  },
+                  deliveredBarPayload = barValues,
+                )
+              }
+              delivered.await()
             }
-            if (sent) delivered.await()
           },
         )
       }
@@ -2020,13 +2019,21 @@ class ForwarderApp(
       } else {
         null
       }
-    return if (barSymbol != null && liveBarEventAt != null) {
-      barRecovery.withLiveBarSend(barSymbol, liveBarEventAt) {
-        publishMarketDataEnvelope(msg, producer, feed, barValues, trackChannelFreshness, recordSupplementalDelivery)
+    val liveBarIngestTs =
+      if (barSymbol != null && liveBarEventAt != null) {
+        barRecovery.prepareLiveBarIngestTs(barSymbol, liveBarEventAt, nowMs())
+      } else {
+        null
       }
-    } else {
-      publishMarketDataEnvelope(msg, producer, feed, barValues, trackChannelFreshness, recordSupplementalDelivery)
-    }
+    return publishMarketDataEnvelope(
+      msg = msg,
+      producer = producer,
+      feed = feed,
+      barValues = barValues,
+      trackChannelFreshness = trackChannelFreshness,
+      recordSupplementalDelivery = recordSupplementalDelivery,
+      ingestTsOverride = liveBarIngestTs,
+    )
   }
 
   private fun publishMarketDataEnvelope(
@@ -2036,6 +2043,7 @@ class ForwarderApp(
     barValues: BarMarketPayload?,
     trackChannelFreshness: Boolean,
     recordSupplementalDelivery: Boolean,
+    ingestTsOverride: Instant? = null,
   ): String? {
     val env =
       AlpacaMapper
@@ -2045,7 +2053,7 @@ class ForwarderApp(
           feed.config.feed,
           feed.config.equityFeed,
         ) { key -> feed.sequence.next(key) }
-        ?.copy(ingestTs = Instant.ofEpochMilli(nowMs()))
+        ?.copy(ingestTs = ingestTsOverride ?: Instant.ofEpochMilli(nowMs()))
         ?: run {
           if (trackChannelFreshness) recordMarketDataEnvelopeDrop(feed, msg)
           return null
