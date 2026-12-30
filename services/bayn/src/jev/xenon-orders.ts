@@ -65,7 +65,6 @@ import {
   maxExecutableV60Shares,
   type ConservativeXenonEntryEconomics,
 } from './xenon-economics'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { originatingXenonDecisionMinute } from './xenon-signals'
 
 export type XenonExecutionParityMode = 'v58_legacy' | 'v59_bundle_l1_l2t10_l3_g2'
