@@ -30,7 +30,13 @@ import {
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
-import { attachVerifiedFrozenCanonicalBytes, canonicalHashV1Result, canonicalJsonEqualV1, sha256 } from '../hash'
+import {
+  attachVerifiedFrozenCanonicalBytes,
+  canonicalHashV1Result,
+  canonicalJsonEqualV1,
+  canonicalUtf8BytesV1Result,
+  sha256,
+} from '../hash'
 import { entryCapacity } from './entry-capacity'
 import { deriveAdaptiveStopLimitCollar, type AdaptiveStopCollarPolicy } from '../execution/exit-pricing'
 import { instrumentMarket, MarketKind } from '../instruments'
@@ -1378,8 +1384,12 @@ export const isOwnedJevEntryTarget = (value: unknown): value is JevEntryTarget =
 export const verifiedJevEntryTargetHash = (value: unknown): string | undefined => {
   if (!isFrozenEvidence(value)) return undefined
   const slotted = verifiedFrozenEntryTargetHashSlot.get(value)
-  if (slotted !== undefined) return slotted
+  if (slotted !== undefined) {
+    return slotted
+  }
   if (!isOwnedJevEntryTarget(value)) return undefined
+  const bytes = canonicalUtf8BytesV1Result(value)
+  if (Result.isFailure(bytes)) return undefined
   const hashed = canonicalHashV1Result(value)
   if (Result.isFailure(hashed)) return undefined
   recordVerifiedEntryTargetHash(hashed.success)
