@@ -77,6 +77,8 @@ import { Clock, Data, Duration, Effect, Option, Result } from 'effect'
 
 import { OrderSide, OrderStatus, OrderType, type Fill } from '../execution/contracts'
 import {
+  defaultSessionReentryPolicy,
+  evaluateResolvedSessionReentryGate,
   isXenonSessionReentryGateProtocol,
   type SessionClosedRoundTrip,
   type SessionReentryError,
@@ -528,18 +530,55 @@ export const loadNativeEntryObservation = <E, R>(
         const cooldownWindow = checkPostStopCooldown
           ? postStopCooldownWindowForProtocol(input.protocol, initialSnapshot.manifest.observedAt)
           : undefined
-        const shortSymbolSet = new Set(planned.success.observedP2ShortPeers)
-        if (!concurrentCapacityReached && planned.success.observedP2ShortPeers === undefined) {
+        const shortSymbolSet = new Set<string>()
+        const addPlannedShortSymbols = (
+          plan: typeof planned.success,
+          targetSnapshot: StrategyMarketSnapshot,
+          preflightOpts: typeof v60PreflightOptions,
+        ) => {
+          if (concurrentCapacityReached) return
+          if (plan.observedP2ShortPeers !== undefined) {
+            for (const symbol of plan.observedP2ShortPeers) {
+              shortSymbolSet.add(symbol)
+            }
+            return
+          }
+          const targetCooldownWindow = checkPostStopCooldown
+            ? postStopCooldownWindowForProtocol(input.protocol, targetSnapshot.manifest.observedAt)
+            : cooldownWindow
           const isShortAllowedByCooldown = (symbol: string) =>
             !(
               checkPostStopCooldown &&
-              isSideInPostStopCooldown(input.portfolio.sessionStoppedSides, symbol, 'SHORT', cooldownWindow)
+              isSideInPostStopCooldown(input.portfolio.sessionStoppedSides, symbol, 'SHORT', targetCooldownWindow)
             )
+          const preflightSignalMinute = (() => {
+            const calendar = targetSnapshot.manifest.calendar
+            if (isContinuousMarket(calendar)) return undefined
+            const regularSession = regularEquitySessions(calendar).find(
+              (entry) => entry.date === targetSnapshot.manifest.sessionDate,
+            )
+            if (regularSession === undefined) return undefined
+            const minute =
+              (Date.parse(targetSnapshot.manifest.rangeEndAt) - Date.parse(regularSession.openAt)) / 60_000 - 1
+            return Number.isInteger(minute) && minute >= 0 ? minute : undefined
+          })()
+          const closedRoundTrips = preflightOpts?.sessionClosedRoundTrips
+          const isShortAllowedByReentry = (symbol: string) =>
+            closedRoundTrips === undefined ||
+            closedRoundTrips.length === 0 ||
+            evaluateResolvedSessionReentryGate({
+              closedRoundTrips,
+              symbol,
+              side: 'SHORT',
+              evaluatedAt: targetSnapshot.manifest.observedAt,
+              ...(preflightSignalMinute === undefined ? {} : { evaluatedMinute: preflightSignalMinute }),
+              policy: defaultSessionReentryPolicy,
+            }).admitted
           let needObservedShortPeers = false
           let needShortMegaHedgePeers = false
           let needShortSemiPeers = false
           let needShortEtfPeers = false
-          for (const ctx of planned.success.featureContexts) {
+          for (const ctx of plan.featureContexts) {
             const { symbol, side, tag } = ctx.order
             if (heldSymbols?.has(symbol) === true) continue
             if (side === 'SHORT') {
@@ -553,7 +592,7 @@ export const loadNativeEntryObservation = <E, R>(
               side === 'SHORT' ||
               (!isV60 &&
                 checkPostStopCooldown &&
-                isSideInPostStopCooldown(input.portfolio.sessionStoppedSides, symbol, 'LONG', cooldownWindow))
+                isSideInPostStopCooldown(input.portfolio.sessionStoppedSides, symbol, 'LONG', targetCooldownWindow))
             ) {
               shortSymbolSet.add(symbol)
             }
@@ -562,13 +601,17 @@ export const loadNativeEntryObservation = <E, R>(
             usesXenonJevSystemOneFilter(input.protocol) &&
             (needObservedShortPeers || needShortMegaHedgePeers || needShortSemiPeers || needShortEtfPeers)
           ) {
-            const candidates = initialSnapshot.manifest.candidateSymbols ?? input.protocol.candidateSymbols
+            const candidates = targetSnapshot.manifest.candidateSymbols ?? input.protocol.candidateSymbols
             const frozenInputs: Readonly<Record<string, readonly [number, number]>> = defaultXenonFrozenRankingInputs
             for (const symbol of candidates) {
               if (heldSymbols?.has(symbol) === true || !isShortAllowedByCooldown(symbol)) continue
               // Observed ranking can replace a blocked short across the whole eligible universe.
               if (needObservedShortPeers) {
-                if (v60PreflightOptions?.eligibleCandidate?.(symbol) === true) shortSymbolSet.add(symbol)
+                if (isV60) {
+                  if (isShortAllowedByReentry(symbol)) shortSymbolSet.add(symbol)
+                } else if (preflightOpts?.eligibleCandidate?.(symbol) === true) {
+                  shortSymbolSet.add(symbol)
+                }
                 continue
               }
               const cluster = portfolioRiskClusterForSymbol(symbol)
@@ -595,6 +638,7 @@ export const loadNativeEntryObservation = <E, R>(
             }
           }
         }
+        addPlannedShortSymbols(planned.success, initialSnapshot, v60PreflightOptions)
         const shortSymbols = [...shortSymbolSet].sort()
         if (shortSymbols.length === 0) {
           equityShortEligibility = undefined
@@ -602,6 +646,34 @@ export const loadNativeEntryObservation = <E, R>(
         } else {
           equityShortEligibility = yield* loadEligibility(shortSymbols)
           snapshot = yield* loadSnapshot
+          if (isV60 && !concurrentCapacityReached) {
+            const catchUpObservation = { ...preflightObservation, snapshot }
+            const catchUpOptions = yield* Effect.fromResult(
+              resolveXenonV59LiveSignalOptions(catchUpObservation, undefined, signalOptions, 'preflight'),
+            )
+            const replanned = evaluateXenonPlanWithFullBasket(
+              catchUpObservation,
+              catchUpOptions.sessionClosedRoundTrips !== undefined
+                ? {
+                    ...catchUpOptions,
+                    ...(signalOptions?.featureFlags === undefined ? {} : { featureFlags: signalOptions.featureFlags }),
+                  }
+                : {
+                    ...catchUpOptions,
+                    ...pickJevTradingSignalOptions(signalOptions),
+                  },
+            )
+            if (Result.isFailure(replanned) && usesObservedP2(catchUpObservation, signalOptions))
+              return yield* replanned.failure
+            if (Result.isSuccess(replanned)) {
+              const previousSize = shortSymbolSet.size
+              addPlannedShortSymbols(replanned.success, snapshot, catchUpOptions)
+              if (shortSymbolSet.size > previousSize) {
+                equityShortEligibility = yield* loadEligibility([...shortSymbolSet].sort())
+                snapshot = yield* loadSnapshot
+              }
+            }
+          }
         }
       } else {
         const fallbackSymbols = [...(initialSnapshot.manifest.candidateSymbols ?? input.protocol.candidateSymbols)]

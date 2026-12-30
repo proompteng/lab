@@ -1191,7 +1191,7 @@ export const resolveXenonV59LiveSignalOptions = (
       if (side === 'SHORT') {
         if (!isRegularSession) return false
         if (
-          (shortEligibility !== undefined || (observedP2 && stage === 'verified')) &&
+          (shortEligibility !== undefined || (isV60 && stage === 'verified')) &&
           !equityShortIsEligible(shortEligibility?.[symbol], accountId, symbol, manifest.observedAt)
         ) {
           return false
