@@ -149,6 +149,53 @@ test.each(['', 'sleeve-4'])('market hint transport preserves its payload for pre
   )
 })
 
+test('publishMarketChange forwards W3C traceparent and tracestate headers when supplied', async () => {
+  const producerId = '11111111-1111-4111-8111-111111111111'
+  const event = {
+    schemaVersion: 'bayn.execution-wakeup.v1' as const,
+    _tag: 'MarketChanged' as const,
+    sourceRevision,
+    producerId,
+    sequence: 11,
+    reason: MarketChangeReason.Data,
+    eventId: marketChangedEventId(producerId, 11),
+  }
+  const headersSeen: Array<{ readonly traceparent: string | null; readonly tracestate: string | null }> = []
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const receiver = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            Bun.serve({
+              hostname: '127.0.0.1',
+              port: 0,
+              fetch: (request) => {
+                headersSeen.push({
+                  traceparent: request.headers.get('traceparent'),
+                  tracestate: request.headers.get('tracestate'),
+                })
+                return new Response('null')
+              },
+            }),
+          ),
+          (server) => Effect.promise(() => server.stop(true)),
+        )
+        const traceparent = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01'
+        yield* publishMarketChange(
+          receiver.url.origin,
+          { controllerKey, sourceRevision, servicePrefix: '', operationTimeoutMs: 1_000 },
+          event,
+          Redacted.make('fixture-token'),
+          () => ({ traceparent, tracestate: 'bayn=1' }),
+        )
+      }),
+    ),
+  )
+  expect(headersSeen).toEqual([
+    { traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01', tracestate: 'bayn=1' },
+  ])
+})
+
 test('parseMarketChangedAck and marketHintPacingDelayMs enforce bounded phase-aligned pacing and legacy compatibility', () => {
   const nowMs = Date.parse('2026-12-18T14:38:01.000Z')
   expect(parseMarketChangedAck('')).toBeUndefined()

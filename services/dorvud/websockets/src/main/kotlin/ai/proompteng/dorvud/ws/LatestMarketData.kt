@@ -206,7 +206,15 @@ internal class LatestMarketDataPoller(
   private val baseUrl: String,
   private val rest: AlpacaRestClient,
   private val nowMs: () -> Long,
+  private val liveWebsocketEventAtMsByChannel: () -> Map<String, Map<String, Long>>,
 ) {
+  constructor(
+    config: LatestMarketDataConfig,
+    baseUrl: String,
+    rest: AlpacaRestClient,
+    nowMs: () -> Long,
+  ) : this(config, baseUrl, rest, nowMs, { emptyMap() })
+
   private val acknowledged = ConcurrentHashMap<Pair<String, String>, Envelope<JsonElement>>()
 
   private fun symbols(channel: LatestMarketDataChannel): List<String> =
@@ -217,6 +225,25 @@ internal class LatestMarketDataPoller(
     }
 
   private val channels = LatestMarketDataChannel.entries.filter { symbols(it).isNotEmpty() }
+
+  private fun isFreshEventAt(
+    channel: LatestMarketDataChannel,
+    eventAt: Long?,
+    now: Long,
+  ): Boolean {
+    val availableAt = eventAt?.let { if (channel == LatestMarketDataChannel.Bars) it + 60_000 else it }
+    return availableAt != null && now >= availableAt && now - availableAt <= config.maximumAgeMs
+  }
+
+  private fun freshWebsocketSymbols(
+    channel: LatestMarketDataChannel,
+    now: Long,
+  ): Set<String> =
+    liveWebsocketEventAtMsByChannel()[channel.id]
+      .orEmpty()
+      .filterValues { eventAt -> isFreshEventAt(channel, eventAt, now) }
+      .keys
+
   private val status =
     AtomicReference(
       LatestMarketDataCoverage(
@@ -235,14 +262,16 @@ internal class LatestMarketDataPoller(
   fun coverage(): LatestMarketDataCoverage {
     val snapshot = status.get()
     val now = nowMs()
+    val wsEvents = liveWebsocketEventAtMsByChannel()
     return snapshot.copy(
       unavailableSymbols =
         channels.associate { channel ->
+          val wsEventsOnChannel = wsEvents[channel.id].orEmpty()
+          val restEventsOnChannel = snapshot.acknowledgedEventAtMs[channel.id].orEmpty()
           channel.id to
             symbols(channel).filter { symbol ->
-              val eventAt = snapshot.acknowledgedEventAtMs[channel.id]?.get(symbol)
-              val availableAt = eventAt?.let { if (channel == LatestMarketDataChannel.Bars) it + 60_000 else it }
-              availableAt == null || now < availableAt || now - availableAt > config.maximumAgeMs
+              !isFreshEventAt(channel, wsEventsOnChannel[symbol], now) &&
+                !isFreshEventAt(channel, restEventsOnChannel[symbol], now)
             }
         },
     )
@@ -268,7 +297,8 @@ internal class LatestMarketDataPoller(
       channels
         .map { channel ->
           async {
-            val samples = symbols(channel).toSet()
+            val coveredBeforePoll = freshWebsocketSymbols(channel, nowMs())
+            val samples = symbols(channel).filterNot { it in coveredBeforePoll }.toSet()
             val checkRequest =
               if (channel == LatestMarketDataChannel.Quotes) {
                 channelFreshness
@@ -278,6 +308,7 @@ internal class LatestMarketDataPoller(
                 null
               }
             val checks = checkRequest?.symbols.orEmpty()
+            if (samples.isEmpty() && checks.isEmpty()) return@async
             var comparison: IexQuoteComparison? = null
             try {
               val completed =
@@ -299,11 +330,13 @@ internal class LatestMarketDataPoller(
                       checkRequestedAtMs = checkRequest?.requestedAtMs ?: observedAt.toEpochMilli(),
                       checkSubscriptionEpoch = checkRequest?.subscriptionEpoch,
                     )
+                  val coveredAfterPoll = freshWebsocketSymbols(channel, nowMs())
                   val pending =
                     messages.mapNotNull { message ->
                       val envelope =
                         requireNotNull(AlpacaMapper.toEnvelope(message, AlpacaMarketType.EQUITY, "iex", EquityFeed.Iex, sequence))
                           .copy(ingestTs = observedAt, source = LATEST_REST_SOURCE)
+                      if (envelope.symbol in coveredAfterPoll) return@mapNotNull null
                       val key = channel.id to envelope.symbol
                       val previous = acknowledged[key]
                       if (previous != null && (envelope.eventTs.isBefore(previous.eventTs) || envelope.payload == previous.payload)) {
