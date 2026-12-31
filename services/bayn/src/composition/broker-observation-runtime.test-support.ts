@@ -5,6 +5,7 @@ import { mock } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
 import { Clock, Effect, Exit, Layer, Logger, References, Tracer } from 'effect'
 import { HttpClient, HttpClientResponse } from 'effect/http'
+import { TestClock } from 'effect/testing'
 
 import type { ApplicationPlan } from '../app'
 import * as actualHttp from '../broker/alpaca/http'
@@ -29,6 +30,7 @@ let state = {
   logs: [] as { message: string; annotations: Readonly<Record<string, unknown>> }[],
   persistenceTelemetry: undefined as { loggerInherited: boolean; tracerInherited: boolean } | undefined,
   brokerTelemetry: undefined as { loggerInherited: boolean; tracerInherited: boolean } | undefined,
+  acquisitionStarted: Promise.withResolvers<void>(),
   releaseAcquisition: Promise.withResolvers<void>(),
   acquisitionFinished: Promise.withResolvers<void>(),
 }
@@ -136,6 +138,7 @@ await mock.module('../broker/alpaca/session', () => ({
           })
         if (s.mode === 'defect') return yield* Effect.die(new Error('synthetic capture defect'))
         if (s.mode === 'interruption') return yield* Effect.interrupt
+        s.acquisitionStarted.resolve()
         yield* Effect.promise(() => s.releaseAcquisition.promise)
         yield* http.get('https://example.invalid/fake')
         return { read: {} } as unknown as typeof actualSession.BrokerSession.Service
@@ -156,6 +159,7 @@ for (const mode of modes) {
     logs: [],
     persistenceTelemetry: undefined,
     brokerTelemetry: undefined,
+    acquisitionStarted: Promise.withResolvers<void>(),
     releaseAcquisition: Promise.withResolvers<void>(),
     acquisitionFinished: Promise.withResolvers<void>(),
   }
@@ -163,22 +167,25 @@ for (const mode of modes) {
   const result = await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
+        const expiresDuringAcquisition = s.mode === 'timeout' || s.mode === 'acquisition-deadline'
+        const operationTimeoutMs = expiresDuringAcquisition ? 25 : 5000
         const { runtime } = yield* acquireBrokerObservationRuntime({
           config: {
-            operationTimeoutMs: s.mode === 'timeout' || s.mode === 'acquisition-deadline' ? 25 : 5000,
+            operationTimeoutMs,
             alpaca: { expectedAccountId: 'test-account' },
             build: { sourceRevision: 'b'.repeat(40) },
           },
         } as unknown as ApplicationPlan)
         const signal = new AbortController().signal
-        const poll = yield* Effect.exit(
-          Effect.promise(() =>
-            runtime.poll(signal, {
-              captureId: 'test-capture',
-            }),
-          ),
-        )
+        const pending = runtime.poll(signal, { captureId: 'test-capture' })
+        if (expiresDuringAcquisition) {
+          // Expire the acquisition itself, independent of time spent scheduling the reservation.
+          yield* Effect.promise(() => Promise.race([s.acquisitionStarted.promise, pending]))
+          yield* TestClock.adjust(operationTimeoutMs)
+        }
+        const poll = yield* Effect.exit(Effect.promise(() => pending))
         const attemptsAtReturn = s.attempts
+        if (attemptsAtReturn === 0) throw new Error(`Broker poll returned before acquisition in ${mode}`)
         s.releaseAcquisition.resolve()
         yield* Effect.promise(() => s.acquisitionFinished.promise)
         return {
@@ -193,7 +200,11 @@ for (const mode of modes) {
           brokerTelemetry: s.brokerTelemetry,
         }
       }),
-    ).pipe(Effect.provideService(ValkeyCache, valkeyFixture().cache), Effect.provide(telemetry)),
+    ).pipe(
+      Effect.provideService(ValkeyCache, valkeyFixture().cache),
+      Effect.provide(telemetry),
+      Effect.provide(TestClock.layer()),
+    ),
   )
   results[mode] = {
     ...result,
