@@ -16,7 +16,7 @@ const registerFrozen = (value: object): boolean => {
   return true
 }
 
-export const materializationChunkSize = 256
+const materializationChunkSize = 256
 
 // Fast path for schema-validated JSON records and dense arrays. An untrusted
 // descendant prevents its ancestors from entering the evidence cache.
