@@ -4129,6 +4129,48 @@ describePostgres('PostgreSQL execution persistence', () => {
     )
   })
 
+  test('cold history checks order versions in one input scan and keeps missing orders incomplete', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fence = yield* WriterFence
+        const queries: Statement<Record<string, unknown>>[] = []
+        const monitored = new Proxy(sql, {
+          apply(target, receiver, args) {
+            const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, args)
+            if (statement.compile()[0].includes('WITH inp_orders')) queries.push(statement)
+            return statement
+          },
+        })
+        const history = Array.from({ length: 32 }, (_, index) =>
+          versionedOrderEvent('2026-08-28T14:30:01.123456789Z', {
+            ...order(),
+            brokerOrderId: `cold-order-${index}`,
+            clientOrderId: `cold-client-${index}`,
+          }),
+        )
+        const retained = history[0]
+        if (retained === undefined) throw new Error('missing fixture order')
+        const earlier = versionedOrderEvent('2026-08-28T14:30:00.123456789Z', retained.order)
+        const events = makeBrokerEventInterpreter(monitored, fence)
+        yield* events.ingest(earlier)
+        yield* events.ingest(retained)
+        expect(yield* events.completeHistory(history)).toEqual(new Set([retained.sourceEventId]))
+
+        // A second input scan let PostgreSQL join the batch to its own aggregate in a quadratic loop.
+        const query = queries[0]
+        if (query === undefined) throw new Error('missing bulk history query')
+        const [text, parameters] = query.compile()
+        const plan = yield* sql.unsafe(`EXPLAIN (FORMAT JSON) ${text}`, parameters)
+        expect(JSON.stringify(plan).match(/"CTE Name":"inp_orders"/g)).toHaveLength(1)
+
+        const cold = makeBrokerEventInterpreter(sql, fence)
+        const stale = yield* cold.completeHistory([earlier, ...history.slice(1)]).pipe(Effect.flip)
+        expect(stale).toMatchObject({ failure: 'conflict' })
+      }),
+    )
+  })
+
   test('completeHistory caches precision-equivalent REST orders across ACCOUNT appends and rejects payload tampering', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
