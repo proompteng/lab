@@ -1,3 +1,4 @@
+import researchDetoastMigration from '../../migrations/0281_research_inference_detoast'
 import gepaEditorMigration from '../../migrations/0139_jev_gepa_editor'
 import structuredEditorMigration from '../../migrations/0138_jev_editor_structured_output'
 import jevEditorMigration from '../../migrations/0135_jev_editor_identity'
@@ -62,6 +63,7 @@ integration('research attempt durability with real PostgreSQL', () => {
         if (row === undefined) throw new Error('Missing retained registration')
         retainedBytes = row.payload
         yield* gepaEditorMigration
+        yield* researchDetoastMigration
       }),
     )
   })
@@ -79,6 +81,7 @@ integration('research attempt durability with real PostgreSQL', () => {
             yield* sql`SET LOCAL search_path TO ${sql(schema)}`
             yield* sql`CREATE FUNCTION reject_evidence_mutation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'immutable fixture'; END; $$`
             yield* migration
+            yield* researchDetoastMigration
             const store = makeResearchStore(sql)
             expect(yield* store.coverage).toEqual({
               unpriced: 0,
