@@ -92,14 +92,7 @@ const exposureLimit = (
     return directional >= PEER_CONTEXT_CONFIG.crowdedCorrelationAtLeast
   }
 
-  const crowded = (candidate: Exposure, reserved: readonly Exposure[]) => {
-    const candidateCluster = portfolioRiskClusterForSymbol(candidate.symbol)
-    if (observedRolling && candidateCluster !== undefined) {
-      const sameCluster = reserved.filter(
-        (leg) => leg.side === candidate.side && portfolioRiskClusterForSymbol(leg.symbol) === candidateCluster,
-      )
-      if (sameCluster.length >= limit) return true
-    }
+  const peerLimitReached = (candidate: Exposure, reserved: readonly Exposure[]) => {
     const linked = reserved.filter((leg) => shares(candidate, leg) === true)
     if (linked.length >= limit) return true
     // A new leg can't push an existing exposure past the limit either.
@@ -107,7 +100,19 @@ const exposureLimit = (
       (leg) => 1 + reserved.filter((other) => other !== leg && shares(leg, other) === true).length >= limit,
     )
   }
-  return { limit, shares, crowded }
+  const crowded = (candidate: Exposure, reserved: readonly Exposure[]) => {
+    // The cluster is known before intraday correlations warm up. Both existing positions
+    // and the earlier legs in this choice count toward the same directional limit.
+    const cluster = portfolioRiskClusterForSymbol(candidate.symbol)
+    let count = 0
+    for (const leg of reserved) {
+      if (leg.side !== candidate.side || portfolioRiskClusterForSymbol(leg.symbol) !== cluster) continue
+      count += 1
+      if (count >= limit) return true
+    }
+    return peerLimitReached(candidate, reserved)
+  }
+  return { shares, crowded, peerLimitReached }
 }
 
 export const preferIndependentXenonLegs = (
@@ -116,7 +121,9 @@ export const preferIndependentXenonLegs = (
   rolling: boolean,
   policy: PortfolioRiskPolicy,
 ): XenonExposurePreference => {
-  const { shares, crowded } = exposureLimit(peers, originatingMinute, rolling, policy)
+  const exposure = exposureLimit(peers, originatingMinute, rolling, policy)
+  const { shares } = exposure
+  const crowded = rolling ? exposure.crowded : exposure.peerLimitReached
   return (slots, side, held) => {
     const leaders = slots.map((slot) => slot.leader)
     const assess = (choice: typeof leaders) => {
@@ -164,7 +171,7 @@ export const independentXenonChoices = (input: {
   readonly observedQuality: ((order: XenonPlannedEnterOrder) => bigint) | undefined
 }) => {
   const { choices, held, policy, peers, originatingMinute, observedQuality } = input
-  const { limit, shares, crowded } = exposureLimit(peers, originatingMinute, observedQuality !== undefined, policy)
+  const { shares, crowded } = exposureLimit(peers, originatingMinute, observedQuality !== undefined, policy)
   const positions = Array.from(held, ([symbol, side]) => ({ symbol, side }))
 
   // Each funding choice contains only pending admissions. Broker positions
@@ -173,11 +180,7 @@ export const independentXenonChoices = (input: {
     if (positions.length + choice.length > policy.maxConcurrentPositions) return false
     const reserved: Exposure[] = [...positions]
     for (const order of choice) {
-      const cluster = portfolioRiskClusterForSymbol(order.symbol)
-      const sameCluster = reserved.filter(
-        (leg) => leg.side === order.side && portfolioRiskClusterForSymbol(leg.symbol) === cluster,
-      )
-      if (sameCluster.length >= limit || crowded(order, reserved)) return false
+      if (crowded(order, reserved)) return false
       reserved.push(order)
     }
     return true
