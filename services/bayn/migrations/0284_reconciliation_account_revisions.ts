@@ -21,6 +21,7 @@ const sources = {
 
 export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient
+  yield* sql`SET LOCAL lock_timeout = '2s'`
 
   // Identity values are allocated outside transaction rollback. A rolled-back
   // write can warm an in-process cache but its token will never be reissued.
