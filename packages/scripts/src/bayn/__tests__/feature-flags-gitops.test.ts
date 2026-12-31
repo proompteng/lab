@@ -98,12 +98,6 @@ const EXPECTED_FLIPT_CONTAINER_PORT = 8080
 
 const EXPECTED_BAYN_FLAGS = [
   {
-    key: 'bayn_xenon_triple_risk_enabled',
-    name: 'Bayn Xenon Triple Risk Enabled',
-    description: 'Enables 3x PAPER Xenon strategy sizing and risk budget scaling in Bayn.',
-    type: 'BOOLEAN_FLAG_TYPE',
-  },
-  {
     key: 'bayn_xenon_observed_ranking_enabled',
     name: 'Bayn Xenon Observed Ranking Enabled',
     description: 'Enables V60 PAPER dynamic Xenon symbol selection using observed market data.',
@@ -112,6 +106,7 @@ const EXPECTED_BAYN_FLAGS = [
 ] as const
 
 const RETIRED_BAYN_FLAG_KEYS = [
+  'bayn_xenon_triple_risk_enabled',
   'bayn_xenon_executable_profit_lock_enabled',
   'bayn_xenon_v59_context_chart_v2_enabled',
   'bayn_xenon_rolling_cost_hurdle_gate_enabled',
@@ -211,7 +206,7 @@ describe('Bayn Flipt feature-flags GitOps contract', () => {
     }
   })
 
-  test('Flipt GitOps catalog registers the exact 2 retained bayn_* boolean flags, both enabled for V60 PAPER', () => {
+  test('Flipt GitOps catalog registers the exact 1 retained bayn_* boolean flag, enabled for V60 PAPER', () => {
     const catalog = FeaturesCatalogSchema.parse(
       YAML.parse(
         readFileSync(resolve(repoRoot, 'argocd/applications/feature-flags/gitops/default/features.yaml'), 'utf8'),
@@ -227,7 +222,7 @@ describe('Bayn Flipt feature-flags GitOps contract', () => {
     }
 
     const baynFlags = catalog.flags.filter((flag) => flag.key.startsWith('bayn_'))
-    expect(baynFlags).toHaveLength(2)
+    expect(baynFlags).toHaveLength(1)
     expect(
       baynFlags.map(({ key, name, description, type }) => ({
         key,

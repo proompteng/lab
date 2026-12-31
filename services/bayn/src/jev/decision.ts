@@ -34,8 +34,8 @@ import {
   attachVerifiedFrozenCanonicalBytes,
   canonicalHashV1Result,
   canonicalJsonEqualV1,
-  canonicalUtf8BytesV1Result,
   sha256,
+  warmFrozenCanonicalHashV1Result,
 } from '../hash'
 import { entryCapacity } from './entry-capacity'
 import { deriveAdaptiveStopLimitCollar, type AdaptiveStopCollarPolicy } from '../execution/exit-pricing'
@@ -1280,6 +1280,15 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, option
       isV60PaperXenonProtocol(source.observation.protocol) && hasEnabledBaynFeatureFlag(options?.featureFlags)
         ? options.featureFlags
         : undefined
+    if (source.plan.featureFlags !== undefined) {
+      const planFlags = recordedEntryFeatureFlagsToSnapshot(source.plan.featureFlags)
+      if (
+        activeFlags === undefined ||
+        activeFlags.xenonTripleRisk !== planFlags.xenonTripleRisk ||
+        activeFlags.xenonObservedRanking !== planFlags.xenonObservedRanking
+      )
+        return yield* unavailable('Feature flags differ from the admitted batch')
+    }
     const history = source.plan.sessionReentry
     if (isXenonSessionReentryGateProtocol(source.observation.protocol)) {
       const resolved = yield* resolveCausalSessionReentry({
@@ -1388,9 +1397,7 @@ export const verifiedJevEntryTargetHash = (value: unknown): string | undefined =
     return slotted
   }
   if (!isOwnedJevEntryTarget(value)) return undefined
-  const bytes = canonicalUtf8BytesV1Result(value)
-  if (Result.isFailure(bytes)) return undefined
-  const hashed = canonicalHashV1Result(value)
+  const hashed = warmFrozenCanonicalHashV1Result(value)
   if (Result.isFailure(hashed)) return undefined
   recordVerifiedEntryTargetHash(hashed.success)
   return hashed.success
@@ -1472,15 +1479,12 @@ export const JevEntryTargetSchema = TargetBase.check(
     if (capture !== undefined) freezeEvidence(evidence.observation.portfolio.brokerState.orders)
     const replayFlags =
       target.featureFlags === undefined ? undefined : recordedEntryFeatureFlagsToSnapshot(target.featureFlags)
-    const replayOptions: JevEntryDecisionOptions | undefined =
-      replayFlags === undefined && target.sessionClosedRoundTrips === undefined
-        ? undefined
-        : {
-            ...(replayFlags === undefined ? {} : { featureFlags: replayFlags }),
-            ...(target.sessionClosedRoundTrips === undefined
-              ? {}
-              : { sessionClosedRoundTrips: target.sessionClosedRoundTrips }),
-          }
+    const replayOptions: JevEntryDecisionOptions = {
+      ...(replayFlags === undefined ? {} : { featureFlags: replayFlags }),
+      ...(target.sessionClosedRoundTrips === undefined
+        ? {}
+        : { sessionClosedRoundTrips: target.sessionClosedRoundTrips }),
+    }
     const verifiedSource = reproduceDecodedDecisionEvidence(evidence, JevBatchPlanVersion.V8, replayOptions)
     const reproduced = verifiedSource.pipe(
       Result.flatMap((source) => deriveEntryTargetFromSource(source, replayOptions)),

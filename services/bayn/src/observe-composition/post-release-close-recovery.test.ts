@@ -911,13 +911,14 @@ const makeBoundHarness = async (options?: {
         protectionForCycle: () => Effect.succeed([]),
         commitClosing: (intent, decision) =>
           Effect.sync(() => {
-            storedIntents.set(intent.intentId, {
-              intent,
+            const record: StoredIntent = {
+              intent: { ...intent, state: IntentState.Approved, riskDecisionId: decision.decisionId },
               decision,
-              stateVersion: 1,
+              stateVersion: 2,
               updatedAt: intent.createdAt,
-            })
-            return { deduplicated: false, record: storedIntents.get(intent.intentId)! }
+            }
+            storedIntents.set(intent.intentId, record)
+            return { deduplicated: false, record }
           }),
       }),
       withFixtureMutationStore({

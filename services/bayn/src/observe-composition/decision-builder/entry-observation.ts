@@ -15,7 +15,10 @@ import {
   type ExecutionSessionBinding,
   type ExecutionSessionBindingFailure,
 } from '../../execution-session'
+import { defaultBaynFeatureFlags } from '../../feature-flags/catalog'
 import { readBaynFeatureFlagsSnapshot } from '../../feature-flags/service'
+import { canSelectXenonTripleRisk } from '../../jev/protocol-schema'
+import { type JevProtocolMaterial } from '../../jev/protocol'
 import { rollingEntryRejection } from '../../jev/rolling-entry-confirmation'
 import { jevSignalDueAtMs, jevSignalIntervalMs, jevSignalWindowEndMs } from '../../jev/observation-query'
 import { isV60PaperXenonProtocol } from '../../jev/xenon-rolling-flags'
@@ -38,6 +41,8 @@ import {
 } from '../../jev/session-stop-cooldown'
 import {
   compileJevEntry,
+  ConsumedJevAbstentions,
+  jevAbstentionFeatureFlagsKey,
   JevAwaitingEvidence,
   JevAwaitingFreshWindow,
   jevObservationQuery,
@@ -53,8 +58,9 @@ import {
   type MarketHours,
 } from '../../market-hours'
 import type { ReconciliationPassResult } from '../../reconciler'
-import { accountEntryProtectionReasons, entryQuoteExpiresAtMillis, type Policy } from '../../risk'
+import { accountEntryProtectionReasons, BrokerMode, entryQuoteExpiresAtMillis, type Policy } from '../../risk'
 import { reconciledStateHash } from '../../reconciliation/broker-model'
+import { reconciliationLastEquityMicros } from '../../reconciliation/broker-reconciler-program'
 import { isIntradayAlphaRuntime, supportsConcurrentDisjointPositions } from '../../strategy'
 import { isShortExitPlan } from '../../strategy/funded-exit-plan'
 import { protectedEntryExpiresAtMs, protectedEntryShortEligibility } from '../../strategy/runtime-decision'
@@ -286,15 +292,30 @@ export const readObserveDecisionFacts = <R>(
       reconciliation.sessionStoppedSides,
       entryCooldownSessionDate(input.cycle, evaluatedAt),
     )
+    const isV60Paper = isV60PaperXenonProtocol(input.strategy.definition.parameters)
+    const lastEquityMicros = reconciliationLastEquityMicros(reconciliation)
+    const entryRiskBudget =
+      requiredAuthority === Authority.Execution &&
+      isV60Paper &&
+      input.policy.schemaVersion === 'bayn.execution-risk-policy.v8' &&
+      reconciliation.riskContext.sessionDrawdown !== undefined
+        ? {
+            sessionDrawdown: reconciliation.riskContext.sessionDrawdown,
+            dayStartEquityMicros: reconciliation.riskContext.dayStartEquityMicros,
+            peakEquityMicros: reconciliation.riskContext.peakEquityMicros,
+            maxDailyLossMicros: input.policy.maxDailyLossMicros,
+            maxDrawdownMicros: input.policy.maxDrawdownMicros,
+            ...(lastEquityMicros === undefined ? {} : { lastEquityMicros }),
+          }
+        : undefined
     const portfolio = yield* Effect.fromResult(
       decodeJevPortfolio({
         purpose: JevPurpose.Entry,
         brokerState: reconciliation.brokerState,
-        ...(isV60PaperXenonProtocol(input.strategy.definition.parameters)
-          ? reconciledProtectionActivity(reconciliation)
-          : {}),
+        ...(isV60Paper ? reconciledProtectionActivity(reconciliation) : {}),
         ...(concurrentEntry ? { concurrentDisjointPositions: true as const } : {}),
         ...(stoppedSides.length > 0 ? { sessionStoppedSides: stoppedSides } : {}),
+        ...(entryRiskBudget === undefined ? {} : { entryRiskBudget }),
       }),
     ).pipe(
       Effect.mapError((cause) =>
@@ -386,10 +407,25 @@ const classifyIntradayEntrySnapshotFailure = (
     })
   })
 
-// The execution policy is bound to the sandbox strategy at startup. Runtime switches
-// cannot grant V60 PAPER capabilities to an older protocol or a different execution policy.
-const admitsV60PaperFlags = (protocolVersion: string, policyVersion: string): boolean =>
-  protocolVersion === 'bayn.jev.protocol.v60' && policyVersion === 'bayn.execution-risk-policy.v8'
+// Only exact sealed V60 PAPER protocols under an execution-mode v8 policy with verified
+// Execution authority and matching account binding receive the normalized 210bp sizing profile.
+const admitsV60PaperSizing = (input: {
+  readonly protocol: JevProtocolMaterial
+  readonly policy: Policy
+  readonly reconciliation: ReconciliationPassResult
+  readonly portfolio: JevPortfolio
+  readonly authorityGenerationHash: string
+  readonly requiredAuthority: DecisionAuthorityRequirement
+}): boolean =>
+  input.requiredAuthority === Authority.Execution &&
+  input.protocol.schemaVersion === 'bayn.jev.protocol.v60' &&
+  canSelectXenonTripleRisk(input.protocol) &&
+  input.policy.schemaVersion === 'bayn.execution-risk-policy.v8' &&
+  input.policy.brokerMode === BrokerMode.Execution &&
+  input.portfolio.brokerState.account.accountId === input.policy.accountId &&
+  Result.isSuccess(
+    requireDecisionAuthority(input.reconciliation, input.policy, input.authorityGenerationHash, Authority.Execution),
+  )
 
 const resolveReconciledReentry = (
   reconciliation: ReconciliationPassResult,
@@ -477,23 +513,24 @@ export const compileObserveStrategyDecision = <R>(
         ),
       )
     const requestedFlags = yield* readBaynFeatureFlagsSnapshot
-    const v60FlagsAdmitted = admitsV60PaperFlags(protocol.schemaVersion, input.policy.schemaVersion)
-    const featureFlags =
-      !v60FlagsAdmitted && (requestedFlags.xenonTripleRisk || requestedFlags.xenonObservedRanking)
-        ? Object.freeze({ ...requestedFlags, xenonTripleRisk: false, xenonObservedRanking: false })
-        : requestedFlags
+    const v60PaperEntitled = admitsV60PaperSizing({
+      protocol,
+      policy: input.policy,
+      reconciliation: initialFacts.reconciliation,
+      portfolio,
+      authorityGenerationHash: input.authorityGenerationHash,
+      requiredAuthority,
+    })
+    const featureFlags = v60PaperEntitled
+      ? Object.freeze({
+          xenonTripleRisk: true,
+          xenonObservedRanking: requestedFlags.xenonObservedRanking,
+        })
+      : defaultBaynFeatureFlags
     const reentryGateActive = isXenonSessionReentryGateProtocol(protocol)
     yield* Effect.annotateCurrentSpan('bayn.feature_flags.xenon_triple_risk', featureFlags.xenonTripleRisk)
     yield* Effect.annotateCurrentSpan('bayn.feature_flags.xenon_observed_ranking', featureFlags.xenonObservedRanking)
     const initialCut = initialFacts.reconciliation.brokerState.reconciliation.reconciledAt
-    const initialHistory = reentryGateActive
-      ? yield* resolveReconciledReentry(
-          initialFacts.reconciliation,
-          entryCooldownSessionDate(input.cycle, initialCut),
-          initialCut,
-          protocol.executionModel,
-        )
-      : undefined
     const { snapshot, decision } = yield* observeEntry({
       strategy: input.strategy,
       query,
@@ -537,10 +574,19 @@ export const compileObserveStrategyDecision = <R>(
         (leaseCoversNextWindow &&
           admissionExpiresAt - Date.parse(decision.decidedAt) > (input.decisionFinalizationHeadroomMs ?? 0)))
     ) {
-      // Only gate market wakes on NoEligibleCandidate when this lease cannot cover the next
-      // signal window's inference interval; executionAdvanceDeadline already schedules the
-      // Expiry timer at admissionExpiresAt, so no eligible signal can be missed.
       const decidedAtMs = Date.parse(decision.decidedAt)
+      if ('batchPlan' in decision.evidence && decision.evidence.batchPlan !== undefined) {
+        const abstentionTracker = yield* ConsumedJevAbstentions
+        abstentionTracker?.markConsumed(
+          decision.evidence.batchPlan.batchId,
+          jevAbstentionFeatureFlagsKey(featureFlags),
+          Date.parse(decision.evidence.batchPlan.expiresAt),
+          decidedAtMs,
+        )
+      }
+      // Defer market wakes until the next signal window when known (or admissionExpiresAt when the lease
+      // cannot cover the next window's inference interval). Held positions still forward market wakes
+      // independently via controller.ts so quote-driven protection is never delayed.
       const availableAt =
         nextWindowDueMs === null
           ? admissionExpiresAt > decidedAtMs
@@ -550,11 +596,7 @@ export const compileObserveStrategyDecision = <R>(
               nextWindowDueMs + protocol.inferenceValidityMs > admissionExpiresAt &&
               admissionExpiresAt > decidedAtMs
             ? utcInstantFromEpochMillis(admissionExpiresAt)
-            : isXenonProtocol(protocol) &&
-                !hasCoHeldPositions &&
-                nextWindowDueMs !== undefined &&
-                nextWindowDueMs > decidedAtMs &&
-                nextWindowDueMs < admissionExpiresAt
+            : nextWindowDueMs !== undefined && nextWindowDueMs > decidedAtMs && nextWindowDueMs < admissionExpiresAt
               ? utcInstantFromEpochMillis(nextWindowDueMs)
               : undefined
       return yield* new JevAwaitingEvidence({
@@ -680,7 +722,13 @@ export const compileObserveStrategyDecision = <R>(
           'Jev decision snapshot crossed into the next completed signal minute before execution pricing completed',
         readiness: DecisionReadinessReason.InferenceExpired,
       })
-    if (initialHistory !== undefined && decision.selectedSymbols.length > 0) {
+    if (reentryGateActive && decision.selectedSymbols.length > 0) {
+      const initialHistory = yield* resolveReconciledReentry(
+        initialFacts.reconciliation,
+        entryCooldownSessionDate(input.cycle, initialCut),
+        initialCut,
+        protocol.executionModel,
+      )
       if (
         reconciliation.brokerState.account.accountId !== portfolio.brokerState.account.accountId ||
         reconciliation.brokerState.reconciliation.reconciledAt < initialCut
@@ -780,21 +828,40 @@ export const compileObserveStrategyDecision = <R>(
           'Jev decision snapshot crossed into the next completed signal minute before execution pricing completed',
         readiness: DecisionReadinessReason.InferenceExpired,
       })
-    const compiled = yield* Effect.fromResult(compileJevEntry(decision, snapshot, pricingSnapshot, { featureFlags }))
-    if (pricingQuery !== undefined) {
-      const evaluatedAtMs = Date.parse(evaluatedAt)
-      for (const [symbol, entryQuote] of Object.entries(compiled.entryQuotes)) {
-        const remainingQuoteTtlMs = entryQuoteExpiresAtMillis(entryQuote) - evaluatedAtMs
+    let compiled = yield* Effect.fromResult(compileJevEntry(decision, snapshot, pricingSnapshot, { featureFlags }))
+    const checkPricingQuoteHeadroom = (
+      entryQuotes: typeof compiled.entryQuotes,
+      atMs: number,
+    ):
+      | { readonly ok: true; readonly minRemainingQuoteTtlMs: number }
+      | {
+          readonly ok: false
+          readonly symbol: string
+          readonly remainingQuoteTtlMs: number
+          readonly requiredHeadroomMs: number
+        } => {
+      let minRemainingQuoteTtlMs = Number.POSITIVE_INFINITY
+      for (const [symbol, entryQuote] of Object.entries(entryQuotes)) {
+        const remainingQuoteTtlMs = entryQuoteExpiresAtMillis(entryQuote) - atMs
+        if (remainingQuoteTtlMs < minRemainingQuoteTtlMs) minRemainingQuoteTtlMs = remainingQuoteTtlMs
         const requiredHeadroomMs =
           entryQuote.maximumAgeMs <= MINIMUM_ENTRY_QUOTE_EXECUTION_HEADROOM_MS
             ? 1
             : MINIMUM_ENTRY_QUOTE_EXECUTION_HEADROOM_MS
         if (remainingQuoteTtlMs < requiredHeadroomMs) {
-          return yield* new JevAwaitingEvidence({
-            message: `Jev target ${symbol} execution quote has insufficient remaining TTL headroom (${remainingQuoteTtlMs}ms < ${requiredHeadroomMs}ms)`,
-            readiness: DecisionReadinessReason.SnapshotStale,
-          })
+          return { ok: false, symbol, remainingQuoteTtlMs, requiredHeadroomMs }
         }
+      }
+      return { ok: true, minRemainingQuoteTtlMs }
+    }
+    const evaluatedAtMs = Date.parse(evaluatedAt)
+    if (pricingQuery !== undefined) {
+      const headroom = checkPricingQuoteHeadroom(compiled.entryQuotes, evaluatedAtMs)
+      if (!headroom.ok) {
+        return yield* new JevAwaitingEvidence({
+          message: `Jev target ${headroom.symbol} execution quote has insufficient remaining TTL headroom (${headroom.remainingQuoteTtlMs}ms < ${headroom.requiredHeadroomMs}ms)`,
+          readiness: DecisionReadinessReason.SnapshotStale,
+        })
       }
     }
     const maxShortEligibilityAgeMs = Math.min(15_000, input.policy.maxBrokerStateAgeMs, input.policy.maxMarketDataAgeMs)
@@ -879,21 +946,6 @@ export const compileObserveStrategyDecision = <R>(
             readiness: DecisionReadinessReason.InferenceExpired,
           })
         }
-        if (pricingQuery !== undefined) {
-          for (const [symbol, entryQuote] of Object.entries(compiled.entryQuotes)) {
-            const remainingQuoteTtlMs = entryQuoteExpiresAtMillis(entryQuote) - confirmedAtMs
-            const requiredHeadroomMs =
-              entryQuote.maximumAgeMs <= MINIMUM_ENTRY_QUOTE_EXECUTION_HEADROOM_MS
-                ? 1
-                : MINIMUM_ENTRY_QUOTE_EXECUTION_HEADROOM_MS
-            if (remainingQuoteTtlMs < requiredHeadroomMs) {
-              return yield* new JevAwaitingEvidence({
-                message: `Jev target ${symbol} execution quote has insufficient remaining TTL headroom (${remainingQuoteTtlMs}ms < ${requiredHeadroomMs}ms)`,
-                readiness: DecisionReadinessReason.SnapshotStale,
-              })
-            }
-          }
-        }
         for (const symbol of selectedShortSymbols) {
           if (
             !equityShortIsEligible(
@@ -924,7 +976,110 @@ export const compileObserveStrategyDecision = <R>(
             })
           }
         }
-        finalEvaluatedAt = confirmedAt
+        let postConfirmAt = confirmedAt
+        if (pricingQuery !== undefined) {
+          const postConfirmHeadroom = checkPricingQuoteHeadroom(compiled.entryQuotes, confirmedAtMs)
+          // Live uncached broker short-eligibility HTTP confirmation can burn 1-4s of the 10s
+          // quote TTL; refresh the in-memory streaming pricing cut once broker HTTP finishes so
+          // the submitted order keeps fresh quote TTL headroom and fails closed if quotes drifted.
+          const shouldRefreshPricingSnapshot =
+            confirmedAtMs > evaluatedAtMs &&
+            (!postConfirmHeadroom.ok ||
+              confirmedAtMs - evaluatedAtMs >= 250 ||
+              postConfirmHeadroom.minRemainingQuoteTtlMs < Math.min(protocol.maximumQuoteAgeMs, 6_000))
+          if (shouldRefreshPricingSnapshot) {
+            const refreshedPricingQuery = yield* Effect.fromResult(
+              jevPricingQuery(input.cycle, protocol, executionSession.calendar, confirmedAt, decision.selectedSymbols),
+            )
+            const refreshedPricingSnapshot = yield* loadIntradaySnapshot(marketData, refreshedPricingQuery).pipe(
+              Effect.catch((cause) =>
+                classifyIntradayEntrySnapshotFailure(
+                  cause,
+                  confirmedAt,
+                  input.cycle.window.submissionCutoffAt,
+                  refreshedPricingQuery,
+                  input.cycle.identity.cycleId,
+                ).pipe(Effect.flatMap(Effect.fail)),
+              ),
+            )
+            const refreshedAt = yield* currentUtcInstant
+            const refreshedAtMs = Date.parse(refreshedAt)
+            if (equityClockSession(refreshedAt, regularCloseAt) !== 'regular') {
+              return yield* new JevAwaitingEvidence({
+                message: `Jev short target ${selectedShortSymbols.join(', ')} crossed regular equity session close before commit`,
+                readiness: DecisionReadinessReason.NoEligibleCandidate,
+              })
+            }
+            if (
+              refreshedAtMs >= Math.min(sourceExpiresAt, admissionExpiresAt) ||
+              brokerHeadroomExhaustedAt(refreshedAtMs)
+            ) {
+              return yield* new JevAwaitingEvidence({
+                message: 'Jev evidence or entry admission expired before live short eligibility confirmation completed',
+                readiness:
+                  refreshedAtMs >= sourceExpiresAt &&
+                  refreshedAtMs < admissionExpiresAt &&
+                  !brokerHeadroomExhaustedAt(refreshedAtMs)
+                    ? DecisionReadinessReason.InferenceExpired
+                    : DecisionReadinessReason.InferenceUnavailable,
+              })
+            }
+            if (signalWindowRolledAt(refreshedAtMs)) {
+              return yield* new JevAwaitingEvidence({
+                message:
+                  'Jev decision snapshot crossed into the next completed signal minute before live short eligibility confirmation completed',
+                readiness: DecisionReadinessReason.InferenceExpired,
+              })
+            }
+            compiled = yield* Effect.fromResult(
+              compileJevEntry(decision, snapshot, refreshedPricingSnapshot, { featureFlags }),
+            )
+            const refreshedHeadroom = checkPricingQuoteHeadroom(compiled.entryQuotes, refreshedAtMs)
+            if (!refreshedHeadroom.ok) {
+              return yield* new JevAwaitingEvidence({
+                message: `Jev target ${refreshedHeadroom.symbol} execution quote has insufficient remaining TTL headroom (${refreshedHeadroom.remainingQuoteTtlMs}ms < ${refreshedHeadroom.requiredHeadroomMs}ms)`,
+                readiness: DecisionReadinessReason.SnapshotStale,
+              })
+            }
+            for (const symbol of selectedShortSymbols) {
+              if (
+                !equityShortIsEligible(
+                  shortEligibilityBySymbol[symbol],
+                  reconciliation.brokerState.account.accountId,
+                  symbol,
+                  refreshedAt,
+                  maxShortEligibilityAgeMs,
+                )
+              ) {
+                return yield* new JevAwaitingEvidence({
+                  message: `Jev short target ${symbol} eligibility expired before live confirmation completed`,
+                  readiness: DecisionReadinessReason.InferenceExpired,
+                })
+              }
+              if (
+                !equityShortIsEligible(
+                  freshShortEligibility[symbol],
+                  reconciliation.brokerState.account.accountId,
+                  symbol,
+                  refreshedAt,
+                  maxShortEligibilityAgeMs,
+                )
+              ) {
+                return yield* new JevAwaitingEvidence({
+                  message: `Jev short target ${symbol} lost broker short eligibility before decision commit`,
+                  readiness: DecisionReadinessReason.NoEligibleCandidate,
+                })
+              }
+            }
+            postConfirmAt = refreshedAt
+          } else if (!postConfirmHeadroom.ok) {
+            return yield* new JevAwaitingEvidence({
+              message: `Jev target ${postConfirmHeadroom.symbol} execution quote has insufficient remaining TTL headroom (${postConfirmHeadroom.remainingQuoteTtlMs}ms < ${postConfirmHeadroom.requiredHeadroomMs}ms)`,
+              readiness: DecisionReadinessReason.SnapshotStale,
+            })
+          }
+        }
+        finalEvaluatedAt = postConfirmAt
       }
     }
     return {
@@ -953,6 +1108,9 @@ export const compileObserveStrategyDecision = <R>(
           ? new ObserveDecisionAwaitingSignal({
               message: cause.message,
               ...(cause.entryAbstention === undefined ? {} : { entryAbstention: cause.entryAbstention }),
+              ...(cause.awaitingDurableInferenceResult === undefined
+                ? {}
+                : { awaitingDurableInferenceResult: cause.awaitingDurableInferenceResult }),
               observedAt: initialFacts.evaluatedAt,
               submissionCutoffAt: input.cycle.window.submissionCutoffAt,
               readiness: {

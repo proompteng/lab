@@ -235,7 +235,13 @@ describe('V60 Jev evidence priority through basket funding', () => {
           minute: 60,
           decliningP2: short,
           shortAllowed: short,
-          buyingPowerMicros: short ? '500000000' : '350000000',
+          buyingPowerMicros: featureFlags.xenonTripleRisk
+            ? short
+              ? '350000000'
+              : '250000000'
+            : short
+              ? '500000000'
+              : '350000000',
         })
         const [first, second, etf] = p2OrderSymbols(fixture, featureFlags)
         const verdict = async (overrides: Parameters<typeof makeV59Response>[1]) => {

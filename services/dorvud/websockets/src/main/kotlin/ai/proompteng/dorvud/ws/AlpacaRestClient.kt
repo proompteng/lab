@@ -10,7 +10,9 @@ import io.ktor.client.request.header
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.Headers
 import io.ktor.http.HttpHeaders
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -18,40 +20,110 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
+
+internal enum class RestRequestPriority {
+  REALTIME,
+  BACKFILL,
+}
+
+internal fun alpacaRestFailureBackoffMs(
+  consecutiveFailures: Int,
+  baseMs: Long = 1_000L,
+  maxMs: Long = 15_000L,
+): Long {
+  if (consecutiveFailures <= 0) return 0L
+  val shift = (consecutiveFailures - 1).coerceAtMost(10)
+  return minOf(maxMs, baseMs * (1L shl shift))
+}
 
 internal class AlpacaRestClient(
   private val config: ForwarderConfig,
   private val client: HttpClient,
   private val nowMs: () -> Long = { System.currentTimeMillis() },
+  private val baseFailureBackoffMs: Long = 1_000L,
+  private val maxFailureBackoffMs: Long = 15_000L,
+  private val sleep: suspend (Long) -> Unit = { delay(it) },
 ) {
   private val requests = Mutex()
   private val inFlight = Semaphore(3)
-  private var nextRequestAtMs = 0L
+  private val backfillInFlight = Semaphore(1)
+  private val realtimeWaiters = AtomicInteger(0)
+  private var pacingUntilMs = 0L
+  private var providerBackoffUntilMs = 0L
+  private var failureBackoffUntilMs = 0L
+  private var consecutiveTransportFailures = 0
+  private var recoveryProbeDone: CompletableDeferred<Unit>? = null
 
   suspend fun get(
     url: String,
+    priority: RestRequestPriority = RestRequestPriority.REALTIME,
+    configure: HttpRequestBuilder.() -> Unit,
+  ): String =
+    when (priority) {
+      RestRequestPriority.REALTIME -> getWithPriority(url, priority, configure)
+      RestRequestPriority.BACKFILL -> backfillInFlight.withPermit { getWithPriority(url, priority, configure) }
+    }
+
+  private suspend fun getWithPriority(
+    url: String,
+    priority: RestRequestPriority,
     configure: HttpRequestBuilder.() -> Unit,
   ): String =
     inFlight.withPermit {
-      while (true) {
-        val wait =
+      var activeProbe: CompletableDeferred<Unit>? = null
+      if (priority == RestRequestPriority.REALTIME) {
+        realtimeWaiters.incrementAndGet()
+      }
+      try {
+        var backfillYields = 0
+        while (true) {
+          if (priority == RestRequestPriority.BACKFILL && realtimeWaiters.get() > 0 && backfillYields < 4) {
+            backfillYields++
+            sleep(50)
+            continue
+          }
+          var waitMs = 0L
+          var pendingProbe: CompletableDeferred<Unit>? = null
           requests.withLock {
-            val now = nowMs()
-            if (now >= nextRequestAtMs) {
-              nextRequestAtMs = now + 500
-              0L
+            val existingProbe = recoveryProbeDone
+            if (existingProbe != null) {
+              pendingProbe = existingProbe
             } else {
-              nextRequestAtMs - now
+              val now = nowMs()
+              val nextAllowedAtMs = maxOf(pacingUntilMs, providerBackoffUntilMs, failureBackoffUntilMs)
+              if (now >= nextAllowedAtMs) {
+                pacingUntilMs = now + 500
+                if (consecutiveTransportFailures > 0) {
+                  // Keep recovery probes exclusive until the request finishes, even if it exceeds the backoff window.
+                  activeProbe = CompletableDeferred<Unit>().also { recoveryProbeDone = it }
+                }
+              } else {
+                waitMs = nextAllowedAtMs - now
+              }
             }
           }
-        if (wait == 0L) break
-        delay(wait)
+          val probeToAwait = pendingProbe
+          if (probeToAwait != null) {
+            probeToAwait.await()
+            continue
+          }
+          if (waitMs == 0L) break
+          sleep(waitMs)
+        }
+      } finally {
+        if (priority == RestRequestPriority.REALTIME) {
+          realtimeWaiters.decrementAndGet()
+        }
       }
       // Reserve dispatch capacity before HTTP. A slow quote must not hold a completed bar behind its response.
+      var dispatched = false
       try {
+        dispatched = true
         withTimeoutOrNull(10_000) {
           val response =
             client.get(url) {
@@ -61,21 +133,65 @@ internal class AlpacaRestClient(
               header("APCA-API-SECRET-KEY", config.alpacaSecretKey)
             }
           alpacaRestResumeAtMs(response.status.value, response.headers, nowMs())?.let { resumeAt ->
-            requests.withLock { nextRequestAtMs = maxOf(nextRequestAtMs, resumeAt) }
+            requests.withLock { providerBackoffUntilMs = maxOf(providerBackoffUntilMs, resumeAt) }
           }
           val body = response.bodyAsText()
           when (response.status.value) {
-            in 200..299 -> body
+            in 200..299 -> {
+              requests.withLock {
+                consecutiveTransportFailures = 0
+                failureBackoffUntilMs = 0L
+              }
+              body
+            }
             in 500..599 -> throw ServerResponseException(response, body)
-            else -> throw ClientRequestException(response, body)
+            else -> {
+              requests.withLock {
+                consecutiveTransportFailures = 0
+                failureBackoffUntilMs = 0L
+              }
+              throw ClientRequestException(response, body)
+            }
           }
         } ?: throw TimeoutException("Alpaca REST request timed out")
+      } catch (error: ServerResponseException) {
+        recordTransportFailure()
+        throw error
+      } catch (error: TimeoutException) {
+        recordTransportFailure()
+        throw error
+      } catch (error: IOException) {
+        recordTransportFailure()
+        throw error
+      } catch (error: TimeoutCancellationException) {
+        if (dispatched) recordTransportFailure()
+        throw error
       } finally {
-        withContext(NonCancellable) {
-          requests.withLock { nextRequestAtMs = maxOf(nextRequestAtMs, nowMs() + 500) }
+        if (dispatched || activeProbe != null) {
+          withContext(NonCancellable) {
+            val completedProbe = activeProbe
+            requests.withLock {
+              if (dispatched) pacingUntilMs = maxOf(pacingUntilMs, nowMs() + 500)
+              if (completedProbe != null && recoveryProbeDone === completedProbe) {
+                recoveryProbeDone = null
+              }
+            }
+            completedProbe?.complete(Unit)
+          }
         }
       }
     }
+
+  private suspend fun recordTransportFailure() {
+    withContext(NonCancellable) {
+      requests.withLock {
+        consecutiveTransportFailures = (consecutiveTransportFailures + 1).coerceAtMost(10)
+        val backoffMs =
+          alpacaRestFailureBackoffMs(consecutiveTransportFailures, baseFailureBackoffMs, maxFailureBackoffMs)
+        failureBackoffUntilMs = maxOf(failureBackoffUntilMs, nowMs() + backoffMs)
+      }
+    }
+  }
 }
 
 internal fun alpacaRestResumeAtMs(

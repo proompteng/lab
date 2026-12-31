@@ -183,6 +183,10 @@
     {
       "id": "replay",
       "pattern": "^replay(?: \\(.*\\))?$"
+    },
+    {
+      "id": "diagnostic-replay",
+      "pattern": "^diagnostic-replay(?: \\(.*\\))?$"
     }
   ],
   "bumba-ci.yml": [

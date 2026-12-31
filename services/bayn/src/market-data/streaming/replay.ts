@@ -34,7 +34,8 @@ import {
 } from './snapshot'
 import type { StreamingUniverse } from './raw-events'
 import { verifyRecordedTaSignalReceipt } from './ta-signals-projection'
-import { restoreWebullBars } from './webull-projection'
+import { isContinuousMarket, regularEquitySessions } from '../../market-hours'
+import { restoreWebullBars, restoreWebullMqtt, type SymbolWebullMqttState } from './webull-projection'
 import { StrategySnapshotManifestSchema } from './manifest-schema'
 import type { StrategyMarketSnapshot } from './snapshot'
 
@@ -132,6 +133,18 @@ const replayStreaming = (
       featureTopics.some((topic) => topic !== featureTopic)
     )
       return yield* Result.fail(fail('Recorded feature source is not bound by the bootstrap topic set'))
+    if (
+      evidence.webull?.mqtt !== undefined &&
+      evidence.webull.mqtt.captures.some((capture) => {
+        const partition = evidence.bootstrap.partitions.find(
+          (entry) => entry.topic === capture.record.topic && entry.partition === capture.record.partition,
+        )
+        return partition === undefined || BigInt(capture.record.offset) < BigInt(partition.startOffset)
+      })
+    )
+      return yield* Result.fail(
+        fail('Recorded Webull MQTT capture precedes its bootstrap start or has no corresponding partition'),
+      )
     if (
       evidence.taSignals !== undefined &&
       taBootstrapPartitions !== undefined &&
@@ -249,6 +262,7 @@ const restoreRecordedProjection = (
             receipt,
           }))),
       ...(evidence.webull?.captures ?? []).map((receipt) => ({ kind: 'webull' as const, receipt })),
+      ...(evidence.webull?.mqtt?.captures ?? []).map((receipt) => ({ kind: 'webull' as const, receipt })),
     ].toSorted((a, b) => a.receipt.sequence - b.receipt.sequence)
     const observedAtMs = Date.parse(manifest.observedAt)
     let previousSequence = 0
@@ -323,10 +337,58 @@ const restoreRecordedProjection = (
       )
       if (bars.some((bar) => !manifest.symbols.includes(bar.value.symbol)))
         return yield* Result.fail(fail('Recorded Webull symbol lies outside the snapshot'))
+      let mqtt = projection.webull.mqtt
+      if (evidence.webull.mqtt !== undefined) {
+        if (manifest.purpose !== undefined || manifest.feed !== 'iex' || isContinuousMarket(manifest.calendar)) {
+          return yield* Result.fail(fail('Recorded Webull MQTT context requires a regular equity signal snapshot'))
+        }
+        const regularSession = regularEquitySessions(manifest.calendar).find(
+          (entry) => entry.date === manifest.sessionDate,
+        )
+        if (regularSession === undefined) {
+          return yield* Result.fail(fail('Recorded Webull MQTT context lacks a matching regular equity session'))
+        }
+        const restoredMqtt = yield* restoreWebullMqtt(evidence.webull.mqtt, evidence.webull.topic, {
+          sessionOpenMs: Date.parse(regularSession.openAt),
+          sessionCloseMs: Date.parse(regularSession.closeAt),
+          observedAtMs,
+          maximumFreshAgeMs: manifest.maximumQuoteAgeMs,
+          stateSequence: evidence.sequence,
+        }).pipe(Result.mapError((message) => fail(message)))
+        if (
+          restoredMqtt.quotes.some((q) => !manifest.symbols.includes(q.value.symbol)) ||
+          restoredMqtt.ticks.some((t) => !manifest.symbols.includes(t.value.symbol)) ||
+          restoredMqtt.tradeBuckets.some((b) => !manifest.symbols.includes(b.symbol))
+        ) {
+          return yield* Result.fail(fail('Recorded Webull MQTT symbol lies outside the snapshot'))
+        }
+        const nextMqtt = new Map<string, SymbolWebullMqttState>()
+        const ensureSymbol = (symbol: string): SymbolWebullMqttState => {
+          let entry = nextMqtt.get(symbol)
+          if (entry === undefined) {
+            entry = { quotes: [], ticks: [], buckets: [], recentCaptureIds: [] }
+            nextMqtt.set(symbol, entry)
+          }
+          return entry
+        }
+        for (const quote of restoredMqtt.quotes) {
+          const entry = ensureSymbol(quote.value.symbol)
+          nextMqtt.set(quote.value.symbol, { ...entry, quotes: [...entry.quotes, quote] })
+        }
+        for (const tick of restoredMqtt.ticks) {
+          const entry = ensureSymbol(tick.value.symbol)
+          nextMqtt.set(tick.value.symbol, { ...entry, ticks: [...entry.ticks, tick] })
+        }
+        for (const bucket of restoredMqtt.tradeBuckets) {
+          const entry = ensureSymbol(bucket.symbol)
+          nextMqtt.set(bucket.symbol, { ...entry, buckets: [...entry.buckets, bucket] })
+        }
+        mqtt = nextMqtt
+      }
       // A compacted cut retains positive observations only, including their native proof.
       projection = {
         ...projection,
-        webull: { ...projection.webull, bars: new Map(bars.map((bar) => [bar.value.symbol, [bar]])) },
+        webull: { ...projection.webull, bars: new Map(bars.map((bar) => [bar.value.symbol, [bar]])), mqtt },
       }
     }
     projection = { ...projection, sequence: evidence.sequence }
@@ -398,6 +460,7 @@ const replaySimulated = (
               offset: record.offset,
             }))),
         ...(evidence.webull?.captures ?? []).map((capture) => capture.record),
+        ...(evidence.webull?.mqtt?.captures ?? []).map((capture) => capture.record),
       ].some(
         (receipt) => BigInt(receipt.offset) >= (bounds.get(topicPartitionKey(receipt.topic, receipt.partition)) ?? -1n),
       )

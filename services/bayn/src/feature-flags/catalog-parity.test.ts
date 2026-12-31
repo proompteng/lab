@@ -53,10 +53,9 @@ const sampleDocument = (enabled: unknown) => ({
   ],
 })
 
-const EXPECTED_CATALOG_PAIRS: ReadonlyArray<readonly [BaynFeatureFlagField, BaynFeatureFlagKey]> = [
-  ['xenonTripleRisk', 'bayn_xenon_triple_risk_enabled'],
+const EXPECTED_CATALOG_PAIRS = [
   ['xenonObservedRanking', 'bayn_xenon_observed_ranking_enabled'],
-]
+] as const satisfies ReadonlyArray<readonly [BaynFeatureFlagField, BaynFeatureFlagKey]>
 
 const RETIRED_FIELDS = [
   'xenonExecutableProfitLock',
@@ -75,6 +74,7 @@ const RETIRED_FIELDS = [
 ] as const
 
 const RETIRED_FLAG_KEYS = [
+  'bayn_xenon_triple_risk_enabled',
   'bayn_xenon_executable_profit_lock_enabled',
   'bayn_xenon_v59_context_chart_v2_enabled',
   'bayn_xenon_rolling_cost_hurdle_gate_enabled',
@@ -94,18 +94,18 @@ const decodeFlagsStrict = Schema.decodeUnknownResult(BaynFeatureFlagsSchema, str
 const decodeRecordedFlagsStrict = Schema.decodeUnknownResult(RecordedEntryFeatureFlagsSchema, strictParseOptions)
 
 describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
-  test('catalog defines exactly 2 fail-closed flags and excludes all 13 retired flags', () => {
-    expect(BAYN_FEATURE_FLAG_CATALOG).toHaveLength(2)
-    expect(BAYN_FEATURE_FLAG_CATALOG[0]?.flagKey).toBe(BAYN_XENON_TRIPLE_RISK_FLAG_KEY)
-    expect(BAYN_FEATURE_FLAG_CATALOG[1]?.flagKey).toBe(BAYN_XENON_OBSERVED_RANKING_FLAG_KEY)
+  test('catalog defines exactly 1 runtime fail-closed flag and excludes all 14 retired Flipt keys', () => {
+    expect(BAYN_FEATURE_FLAG_CATALOG).toHaveLength(1)
+    expect(BAYN_FEATURE_FLAG_CATALOG[0]?.flagKey).toBe(BAYN_XENON_OBSERVED_RANKING_FLAG_KEY)
     expect(BAYN_FEATURE_FLAG_CATALOG.map((entry) => [entry.field, entry.flagKey] as const)).toEqual([
       ...EXPECTED_CATALOG_PAIRS,
     ])
 
     const fields: ReadonlyArray<string> = BAYN_FEATURE_FLAG_CATALOG.map((entry) => entry.field)
     const keys: ReadonlyArray<string> = BAYN_FEATURE_FLAG_CATALOG.map((entry) => entry.flagKey)
-    expect(new Set(fields).size).toBe(2)
-    expect(new Set(keys).size).toBe(2)
+    expect(new Set(fields).size).toBe(1)
+    expect(new Set(keys).size).toBe(1)
+    expect(fields).not.toContain('xenonTripleRisk')
 
     for (const entry of BAYN_FEATURE_FLAG_CATALOG) {
       expect(entry.defaultValue).toBe(false)
@@ -174,7 +174,7 @@ describe('Bayn feature flags catalog parity with GitOps Flipt manifest', () => {
     }
   })
 
-  test('matches argocd/applications/feature-flags/gitops/default/features.yaml bayn_* flags 1-to-1 with both enabled for V60 PAPER', () => {
+  test('matches argocd/applications/feature-flags/gitops/default/features.yaml bayn_* flags 1-to-1 with observed ranking enabled', () => {
     const raw = Bun.YAML.parse(readFileSync(featuresYamlUrl, 'utf8'))
     const decoded = decodeFliptFeaturesDocument(raw)
     expect(Result.isSuccess(decoded)).toBe(true)

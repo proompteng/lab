@@ -1829,4 +1829,78 @@ describe('V60 order-flow optional TA signals consumer (real Avro wiredecode)', (
       }).admitted,
     ).toBe(true)
   }, 30_000)
+
+  test('non-NVDA supplemental symbols (INTC, QQQ) populate full PT1S Jev fields and degrade cleanly after quiet gaps', () => {
+    const fullIntc = Result.getOrThrow(
+      buildObservedTaSignalEvidenceFromManifest({
+        ...BASE_SESSION,
+        symbol: 'INTC',
+        manifestTaSignals: {
+          topic: TA_SIGNALS_TOPIC,
+          records: [
+            makeRecord(
+              makePt1sSignal({
+                symbol: 'INTC',
+                seq: 301n,
+                vwap: { session: 24.9, w5m: 24.95 },
+                ema: { ema12: 25.05, ema26: 24.98 },
+                macd: { macd: 0.07, signal: 0.03, hist: 0.04 },
+                rsi14: 61,
+                boll: { mid: 25.0, upper: 25.2, lower: 24.8 },
+                volRealized: { w60s: 0.0002 },
+                imbalance: { spread: 0.01, bidPx: 25.0, askPx: 25.01, bidSz: 900, askSz: 100 },
+              }),
+            ),
+          ],
+        },
+      }),
+    )
+    expect(classifyTaSignalsContext({ evidence: fullIntc, side: 'LONG', referencePrice: 25.02 })).toEqual({
+      secondFiveMinuteVwapPosture: 'FAVORABLE',
+      secondSessionVwapPosture: 'FAVORABLE_FAR',
+      secondTrendConfirmation: 'CONFIRMING',
+      secondOscillatorPosture: 'NEUTRAL',
+      secondVolatilityState: 'NORMAL',
+      endDepthBalance: 'FAVORABLE_HEAVY',
+      endDepthCadence: 'SECOND',
+    })
+    expect(classifyTaSignalsContext({ evidence: fullIntc, side: 'SHORT', referencePrice: 25.02 })).toEqual({
+      secondFiveMinuteVwapPosture: 'ADVERSE',
+      secondSessionVwapPosture: 'ADVERSE_FAR',
+      secondTrendConfirmation: 'OPPOSING',
+      secondOscillatorPosture: 'NEUTRAL',
+      secondVolatilityState: 'NORMAL',
+      endDepthBalance: 'ADVERSE_HEAVY',
+      endDepthCadence: 'SECOND',
+    })
+
+    const postGapQqq = Result.getOrThrow(
+      buildObservedTaSignalEvidenceFromManifest({
+        ...BASE_SESSION,
+        symbol: 'QQQ',
+        manifestTaSignals: {
+          topic: TA_SIGNALS_TOPIC,
+          records: [
+            makeRecord(
+              makePt1sSignal({
+                symbol: 'QQQ',
+                seq: 302n,
+                vwap: { session: 500.0, w5m: 500.5 },
+                imbalance: { spread: 0.02, bidPx: 500.99, askPx: 501.01, bidSz: 200, askSz: 800 },
+              }),
+            ),
+          ],
+        },
+      }),
+    )
+    expect(classifyTaSignalsContext({ evidence: postGapQqq, side: 'SHORT', referencePrice: 501.0 })).toEqual({
+      secondFiveMinuteVwapPosture: 'ADVERSE_SLIGHT',
+      secondSessionVwapPosture: 'ADVERSE',
+      secondTrendConfirmation: 'UNAVAILABLE',
+      secondOscillatorPosture: 'UNAVAILABLE',
+      secondVolatilityState: 'UNAVAILABLE',
+      endDepthBalance: 'FAVORABLE_HEAVY',
+      endDepthCadence: 'SECOND',
+    })
+  })
 })

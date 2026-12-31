@@ -17,7 +17,10 @@ import {
   xenonV59RequestFromObservation,
 } from './trading-signals'
 import { buildV59XenonJevRequestFromEntryInput, prewarmV59XenonChartBatch } from './v59-xenon-candidate-request'
+import { TechnicalReadiness } from '../market-data/features/technical-contract'
 import {
+  DEFAULT_ABLATION_TECHNICAL_VALUES,
+  attachTechnicalFeatureToCut,
   buildObservedCandidateRequest,
   makeObservedEntryFixture,
   prepareObservedBatchRequests,
@@ -208,6 +211,74 @@ describe('observed V60 entry evidence', () => {
       expectRejected({ ...input, chartSource: { ...input.chartSource, bars } }, String(minuteBeforeWindowEnd))
     }
   })
+
+  test('replays sealed v3 recovered recursive indicators across both recent and pre-120m quiet-minute gaps', () => {
+    const gap = { status: TechnicalReadiness.Gap, value: null }
+    for (const { minute, gapMinute, ema26Ready, rvReady, macdReady } of [
+      { minute: 75, gapMinute: 10, ema26Ready: true, rvReady: true, macdReady: true },
+      { minute: 180, gapMinute: 26, ema26Ready: true, rvReady: true, macdReady: true },
+      { minute: 180, gapMinute: 145, ema26Ready: true, rvReady: false, macdReady: true },
+      { minute: 180, gapMinute: 155, ema26Ready: false, rvReady: false, macdReady: false },
+    ]) {
+      const fixture = makeObservedEntryFixture({
+        minute,
+        filterBars: (bar) => bar.symbol !== 'AMD' || bar.eventAt !== xenonTestSession.at(gapMinute),
+        patchCut: (cut, { query, bars }) =>
+          attachTechnicalFeatureToCut({
+            cut,
+            query,
+            symbol: 'AMD',
+            symbolBars: bars.filter((bar) => bar.symbol === 'AMD'),
+            definition: 'v3',
+            values: {
+              ...DEFAULT_ABLATION_TECHNICAL_VALUES,
+              ema26PriceMicros: ema26Ready ? DEFAULT_ABLATION_TECHNICAL_VALUES.ema26PriceMicros : gap,
+              macdPriceMicros: macdReady ? DEFAULT_ABLATION_TECHNICAL_VALUES.macdPriceMicros : gap,
+              macdSignalPriceMicros: macdReady ? DEFAULT_ABLATION_TECHNICAL_VALUES.macdSignalPriceMicros : gap,
+              macdHistogramPriceMicros: macdReady ? DEFAULT_ABLATION_TECHNICAL_VALUES.macdHistogramPriceMicros : gap,
+              weightedCloseSessionPriceMicros: gap,
+              vwapSessionPriceMicros: gap,
+              realizedVolatility60ReturnsPpm: rvReady
+                ? DEFAULT_ABLATION_TECHNICAL_VALUES.realizedVolatility60ReturnsPpm
+                : gap,
+            },
+            producerRevision: 'b'.repeat(40),
+          }),
+      })
+      const { entryInput, built } = buildObservedCandidateRequest(fixture.owned.verified, OBSERVED_ON_FLAGS, 'AMD')
+      const market = built.context.featureInputs.observedMarket!
+      expect(market.minuteBars).toBe('GAPS')
+      expect(market.technicalAvailability).toBe('PARTIAL_GAPS')
+      expect(market.closeVsFastEma).not.toBe('GAP')
+      if (ema26Ready) {
+        expect(market.closeVsSlowEma).not.toBe('GAP')
+      } else {
+        expect(market.closeVsSlowEma).toBe('GAP')
+      }
+      expect(market.macdVsSignal).toBe(macdReady ? 'FAR_ABOVE' : 'GAP')
+      expect(market.rsiRegime).not.toBe('GAP')
+      expect(market.closeVsSessionVwap).toBe('GAP')
+      expect(market.closeVsSessionWeightedClose).toBe('GAP')
+      expect(market.realizedVolatility).toBe(rvReady ? 'MODERATE' : 'GAP')
+      expect(Result.isSuccess(prepareEntryInferenceInput(structuredClone(entryInput.input)))).toBe(true)
+
+      const tampered = structuredClone(entryInput.input)
+      const indicators = record(record(tampered.numericalState['candidate'])['technicalIndicators'])
+      record(indicators['ema12PriceUsd'])['value'] = 999
+      expectRejected(tampered, `tampered recovered ema12 (m=${minute}, gap=${gapMinute})`)
+
+      const tamperedCoverage = structuredClone(entryInput.input)
+      const observedMarket = { ...market, minuteBars: 'COMPLETE' as const }
+      const xenonCandidate = {
+        ...built.context,
+        featureInputs: { ...built.context.featureInputs, observedMarket },
+      }
+      expectRejected(
+        { ...tamperedCoverage, numericalState: { ...tamperedCoverage.numericalState, xenonCandidate } },
+        `tampered minuteBars COMPLETE (m=${minute}, gap=${gapMinute})`,
+      )
+    }
+  })
 })
 
 const evaluationFixture = () => {
@@ -393,6 +464,9 @@ describe('observed V60 evaluation and replay', () => {
         record(inputs['observedMarket'])['sessionRangeLocation'] = 'AT_LOW'
       } else {
         for (const field of ['observedMarket', 'marketContext', 'tapeContext', 'peerContext']) delete inputs[field]
+        const exec = record(state['execution'])
+        exec['observedRankingMaxSpreadBps'] = null
+        exec['effectiveMaximumEntrySpreadBps'] = exec['tradeAnchoredMaxDisplayedIexSpreadBps']!
       }
       const forged = reseal(changed)
       const rehashed = Result.getOrThrow(

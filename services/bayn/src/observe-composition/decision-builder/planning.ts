@@ -35,6 +35,7 @@ import type {
   ObserveShadowDecisionDocument,
 } from '../../shadow-decision-contract'
 import { strategyTradingProtocol, supportsConcurrentDisjointPositions } from '../../strategy'
+import { withObservedStage } from '../../telemetry'
 import { isBalancedMiddayBasket } from '../../strategy/intraday-alpha/decision'
 import {
   isIntradayAlphaTarget,
@@ -296,7 +297,9 @@ export function buildCompiledCycleDecision<R>(
     )
     const entryDecision = compiled.decision
     const entryLimits =
-      input.policy.schemaVersion === 'bayn.execution-risk-policy.v8' && isProtectedEntryTarget(entryDecision)
+      requirements.authorityRequirement === Authority.Execution &&
+      input.policy.schemaVersion === 'bayn.execution-risk-policy.v8' &&
+      isProtectedEntryTarget(entryDecision)
         ? xenonPaperEntryLimits(
             BigInt(facts.reconciliation.brokerState.account.equityMicros),
             committedTripleRisk(entryDecision),
@@ -527,6 +530,7 @@ export function buildCompiledCycleDecision<R>(
         allocationCapitalMicros,
         equityMicros: BigInt(facts.reconciliation.brokerState.account.equityMicros),
         protocolSchemaVersion: input.strategy.definition.parameters.schemaVersion,
+        riskPolicySchemaVersion: input.policy.schemaVersion,
         maxDailyLossMicros: input.policy.maxDailyLossMicros,
         maxDrawdownMicros: input.policy.maxDrawdownMicros,
         reconciliation: facts.reconciliation,
@@ -559,53 +563,57 @@ export function buildCompiledCycleDecision<R>(
       }
       allocationCapitalMicros = bracketSizedCapital.success
     }
-    const plannerPreparation = yield* Effect.fromResult(
-      prepareObservePlanner(input, facts, compiled, {
-        targetWeights: planningTargetWeights,
-        ...leveragedBounds,
-        ...(allocationCapitalMicros === undefined
-          ? {}
-          : { allocationCapitalMicros: allocationCapitalMicros.toString() }),
-        ...(requirements.authorityRequirement === Authority.Execution && requirements.entrySizingControl !== undefined
-          ? { entrySizingControl: requirements.entrySizingControl }
-          : {}),
-        ...(freshAnchorControl === undefined ? {} : { freshAnchorControl }),
-        ...(freshAnchorEvaluation === undefined ? {} : { freshAnchorEvaluation }),
-      }),
-    )
-    const targetPlan = yield* Effect.fromResult(planTargets(plannerPreparation.plannerInput))
-    const snapshotContentHash = compiled.executionMarketData?.contentHash
-    if (snapshotContentHash === undefined) {
-      return yield* Effect.fail(
-        compositionFailure('cycle-binding', 'decision has no immutable market-data snapshot binding'),
+    const prepared = yield* Effect.gen(function* () {
+      const plannerPreparation = yield* Effect.fromResult(
+        prepareObservePlanner(input, facts, compiled, {
+          targetWeights: planningTargetWeights,
+          ...leveragedBounds,
+          ...(allocationCapitalMicros === undefined
+            ? {}
+            : { allocationCapitalMicros: allocationCapitalMicros.toString() }),
+          ...(requirements.authorityRequirement === Authority.Execution && requirements.entrySizingControl !== undefined
+            ? { entrySizingControl: requirements.entrySizingControl }
+            : {}),
+          ...(freshAnchorControl === undefined ? {} : { freshAnchorControl }),
+          ...(freshAnchorEvaluation === undefined ? {} : { freshAnchorEvaluation }),
+        }),
       )
-    }
-    if (isMiddayAlphaTarget(entryDecision) && !isBalancedMiddayBasket(targetPlan, entryDecision.selectedSymbols)) {
-      const message = 'Executable midday basket exceeds whole-share notional imbalance'
-      return yield* new ObserveDecisionAwaitingSignal({
-        message,
-        observedAt: facts.evaluatedAt,
-        submissionCutoffAt: input.cycle.window.submissionCutoffAt,
-        readiness: { reason: DecisionReadinessReason.NoEligibleCandidate, message },
-      })
-    }
-    const riskInputs = yield* Effect.fromResult(
-      reduceObserveRiskInputs(
-        input,
-        entryLimitSlippageBps,
-        facts,
-        executionAuthority,
-        executionSession,
-        targetPlan,
-        snapshotContentHash,
-        compiled.executionMarketData,
-        undefined,
-        compiled.entryQuotes,
-        protectedEntryBuyPriceCeilings(entryDecision),
-        protectedEntrySellPriceFloors(entryDecision),
-        protectedEntryShortEligibility(entryDecision),
-      ),
-    )
+      const targetPlan = yield* Effect.fromResult(planTargets(plannerPreparation.plannerInput))
+      const snapshotContentHash = compiled.executionMarketData?.contentHash
+      if (snapshotContentHash === undefined) {
+        return yield* Effect.fail(
+          compositionFailure('cycle-binding', 'decision has no immutable market-data snapshot binding'),
+        )
+      }
+      if (isMiddayAlphaTarget(entryDecision) && !isBalancedMiddayBasket(targetPlan, entryDecision.selectedSymbols)) {
+        const message = 'Executable midday basket exceeds whole-share notional imbalance'
+        return yield* new ObserveDecisionAwaitingSignal({
+          message,
+          observedAt: facts.evaluatedAt,
+          submissionCutoffAt: input.cycle.window.submissionCutoffAt,
+          readiness: { reason: DecisionReadinessReason.NoEligibleCandidate, message },
+        })
+      }
+      const riskInputs = yield* Effect.fromResult(
+        reduceObserveRiskInputs(
+          input,
+          entryLimitSlippageBps,
+          facts,
+          executionAuthority,
+          executionSession,
+          targetPlan,
+          snapshotContentHash,
+          compiled.executionMarketData,
+          undefined,
+          compiled.entryQuotes,
+          protectedEntryBuyPriceCeilings(entryDecision),
+          protectedEntrySellPriceFloors(entryDecision),
+          protectedEntryShortEligibility(entryDecision),
+        ),
+      )
+      return { plannerPreparation, targetPlan, riskInputs }
+    }).pipe(withObservedStage('bayn.execution.decision-prepare', { operation: requirements.documentMode }))
+    const { plannerPreparation, targetPlan, riskInputs } = prepared
     if (
       requirements.authorityRequirement === Authority.Execution &&
       entryDecision.schemaVersion === 'bayn.jev-entry-target.v7' &&

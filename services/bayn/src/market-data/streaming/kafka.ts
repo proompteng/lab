@@ -73,7 +73,7 @@ import {
   type KafkaMarketRecord,
   type MarketSources,
 } from './raw-events'
-import type { IntradaySnapshotFailure, IntradaySnapshotQuery } from '../intraday/model'
+import type { IntradaySnapshotFailure, IntradaySnapshotQuery, ObservedPricingQuoteState } from '../intraday/model'
 import { hasObservedEntryFeature } from './inputs'
 
 export interface KafkaMarketConfig {
@@ -186,6 +186,7 @@ export const kafkaCaptureDisposition = (previous: StreamingProjection, next: Str
     next.rejections !== previous.rejections ||
     next.technicalRejections !== previous.technicalRejections ||
     next.webull.rejections !== previous.webull.rejections ||
+    next.webull.mqttRejections !== previous.webull.mqttRejections ||
     next.taSignals.rejections !== previous.taSignals.rejections
   )
     return CaptureDisposition.Rejected
@@ -196,6 +197,7 @@ export const kafkaCaptureDisposition = (previous: StreamingProjection, next: Str
     next.features !== previous.features ||
     next.technicalFeatures !== previous.technicalFeatures ||
     next.webull.bars !== previous.webull.bars ||
+    next.webull.mqtt !== previous.webull.mqtt ||
     next.taSignals.symbols !== previous.taSignals.symbols
     ? CaptureDisposition.Accepted
     : CaptureDisposition.Ignored
@@ -393,6 +395,10 @@ export class KafkaMarketProjection extends Context.Service<
   {
     readonly check: Effect.Effect<void, KafkaMarketFailure>
     readonly hasEntryFeature: (query: IntradaySnapshotQuery) => Effect.Effect<boolean, KafkaMarketFailure>
+    readonly inspectPricingQuote?: (
+      query: IntradaySnapshotQuery,
+      sustainedStaleAfterMs: number,
+    ) => Effect.Effect<ObservedPricingQuoteState, KafkaMarketFailure>
     readonly read: (
       query: IntradaySnapshotQuery,
     ) => Effect.Effect<KafkaProjectionRead, KafkaMarketFailure | IntradaySnapshotFailure>
@@ -1087,6 +1093,7 @@ export const makeKafkaMarketProjection = (
                 disposition === CaptureDisposition.Accepted &&
                 projection.lastUnretainedBarSequence === previousProjection.lastUnretainedBarSequence &&
                 projection.taSignals.symbols === previousProjection.taSignals.symbols &&
+                projection.webull.mqtt === previousProjection.webull.mqtt &&
                 notifications !== undefined
               )
                 yield* notifications.changed(MarketChangeReason.Data)
@@ -1105,6 +1112,16 @@ export const makeKafkaMarketProjection = (
                     disposition,
                     assignmentInvalidated: false,
                   })
+                  if (!isEpochReady() && !captureFrozen && capture.paceBootstrap !== undefined) {
+                    const nowMs = clock.currentTimeMillisUnsafe()
+                    const bootstrapReserveMs = Math.min(30_000, Math.floor(config.bootstrapTimeoutMs / 4))
+                    const untilLimitMs =
+                      cycleCaptureUntilMs === undefined ? Number.POSITIVE_INFINITY : cycleCaptureUntilMs - nowMs
+                    const maxWaitMs = Math.min(deadlineAtMs - nowMs - bootstrapReserveMs, untilLimitMs)
+                    if (maxWaitMs > 0) {
+                      yield* capture.paceBootstrap({ maxWaitMs })
+                    }
+                  }
                 }
               }
               if (scheduleWindows !== undefined && !cycleHandle.rotationSignaled) {
@@ -1142,6 +1159,14 @@ export const makeKafkaMarketProjection = (
                   partition: record.partition,
                   offset: record.offset,
                   rejection: projection.webull.rejections.at(-1),
+                })
+              if (projection.webull.mqttRejections !== previousProjection.webull.mqttRejections)
+                yield* Effect.logWarning('Kafka Webull MQTT context withheld', {
+                  epoch,
+                  topic: record.topic,
+                  partition: record.partition,
+                  offset: record.offset,
+                  rejection: projection.webull.mqttRejections.at(-1),
                 })
               if (projection.taSignals.rejections !== previousProjection.taSignals.rejections)
                 yield* Effect.logWarning('Kafka TA signal withheld', {

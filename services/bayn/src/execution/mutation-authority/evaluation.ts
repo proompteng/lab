@@ -1,10 +1,9 @@
-import { Result, Schema } from 'effect'
+import { Result } from 'effect'
 
 import { alpacaOrderSideToContract } from '../../broker/alpaca/wire-adapters'
 import type { Position } from '../../broker/alpaca/model'
 import { BrokerEnvironment } from '../../broker/identity'
 import { MarketKind, instrumentMarket } from '../../instruments'
-import { evaluateIntradayDrawdownThrottle } from '../../jev/portfolio-risk-allocator'
 import { isJevProtocolV52OrNewer, isJevProtocolV60 } from '../../jev/protocol-features'
 import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
 import { cappedMicros, xenonPaperEntryLimits } from '../../jev/xenon-capital'
@@ -14,15 +13,13 @@ import { evaluateFundedF1Pair } from '../../strategy/xenon-intraday-core/opening
 import { defaultXenonIntradayCorePolicy } from '../../strategy/xenon-intraday-core/policy'
 import { usdToNotionalMicros } from '../../strategy/xenon-intraday-core/signals'
 import type { ExecutionCapitalLimits, MutationExecutionAuthority } from '../authority'
+import { OrderSide as IntentOrderSide, isBracketProtection, submittedBrokerOrderCount, type Intent } from '../contracts'
 import {
-  OrderSide as IntentOrderSide,
-  PositiveMicrosSchema,
-  SignedMicrosSchema,
-  isBracketProtection,
-  submittedBrokerOrderCount,
-  type Intent,
-} from '../contracts'
-import { jevBracketRiskBudgets, validateBracketRisk } from './bracket-risk'
+  evaluateSessionDrawdownState,
+  jevBracketRiskBudgets,
+  validateBracketRisk,
+  type SessionDrawdownEvaluation,
+} from './bracket-risk'
 import { validateIntentAuthorityBinding, validateSnapshotBindings } from './binding'
 import type { ExecutionCapitalLimitContext, ExecutionCapitalLimitFailure, ExecutionCapitalSnapshot } from './types'
 import {
@@ -102,35 +99,26 @@ export const validateExecutionCapitalLimits = <E>(
     isV8RiskPolicy &&
     authority.brokerIdentity.environment === BrokerEnvironment.Sandbox
   const tripleRiskActive = isV8PaperEntry && context.committedXenonTripleRisk === true
+  let sessionState: SessionDrawdownEvaluation | undefined
   // A verified entry balance can recover before the next valuation. Record
   // a halt before pricing or any other order check can mask the breach.
   if (isV8PaperEntry) {
     const recorded = context.sessionDrawdown
     if (recorded === undefined) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
     const policy = portfolioRiskPolicyForProtocol(protocol, tripleRiskActive)
-    const limitBps = policy.hardHaltDrawdownBps
-    if (recorded.priorDenial) return Result.fail({ _tag: 'SessionDrawdownHalted', limitBps, observedBpsFloor: null })
-    // The allocator requires positive equity. Mirror the valuation query's
-    // 100% cap so a transient nonpositive broker balance also latches the halt.
-    const equityMicros = snapshot.account.equityMicros
-    if (
-      !Schema.is(SignedMicrosSchema)(equityMicros) ||
-      !Schema.is(PositiveMicrosSchema)(recorded.highWaterEquityMicros)
-    )
-      return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
-    if (BigInt(equityMicros) <= 0n)
-      return Result.fail({ _tag: 'SessionDrawdownHalted', limitBps, observedBpsFloor: 10_000 })
-    const throttle = evaluateIntradayDrawdownThrottle(
-      { highWaterEquityMicros: recorded.highWaterEquityMicros, halted: recorded.maxDrawdownBpsFloor >= limitBps },
-      equityMicros,
-      policy,
-    )
-    if (Result.isFailure(throttle)) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
-    if (throttle.success.state.halted)
+    const evaluatedSession = evaluateSessionDrawdownState({
+      equityMicros: snapshot.account.equityMicros,
+      recorded,
+      hardHaltDrawdownBps: policy.hardHaltDrawdownBps,
+      symbol: intent.symbol,
+    })
+    if (Result.isFailure(evaluatedSession)) return Result.fail(evaluatedSession.failure)
+    sessionState = evaluatedSession.success
+    if (sessionState.halted)
       return Result.fail({
         _tag: 'SessionDrawdownHalted',
-        limitBps,
-        observedBpsFloor: Math.max(recorded.maxDrawdownBpsFloor, Number(throttle.success.drawdownBpsFloor)),
+        limitBps: sessionState.limitBps,
+        observedBpsFloor: sessionState.observedBpsFloor,
       })
   }
 
@@ -467,12 +455,14 @@ export const validateExecutionCapitalLimits = <E>(
           dailyAnchorEquityMicros,
           maxDrawdownMicros: effectiveMaxDrawdownMicros,
           peakEquityMicros: BigInt(context.peakEquityMicros),
+          ...(sessionState === undefined ? {} : { sessionHeadroomMicros: sessionState.remainingHeadroomMicros }),
         }),
         v60PaperEntry
           ? {
               maxOrderRiskMicros: paperLimits.maxOrderRiskMicros,
               openingFundingMicros: existingOpeningFunding,
               referencePriceMicros: bid,
+              ...(sessionState === undefined ? {} : { sessionDrawdown: sessionState }),
             }
           : undefined,
       )

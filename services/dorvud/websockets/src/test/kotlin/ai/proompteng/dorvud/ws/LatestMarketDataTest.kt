@@ -14,8 +14,10 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -24,6 +26,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
+import java.io.IOException
 import java.time.Instant
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -898,6 +901,247 @@ class LatestMarketDataTest {
         releaseFailedInFlight.complete(Unit)
         withTimeout(5_000) { failedInFlight.await() }
         assertTrue(tracker.snapshot().single { it.channel == "quotes" }.ready)
+      } finally {
+        client.close()
+      }
+    }
+
+  @Test
+  fun `failure backoff progression caps at 15s`() {
+    assertEquals(
+      listOf(0L, 1_000L, 2_000L, 4_000L, 8_000L, 15_000L, 15_000L),
+      (0..6).map { alpacaRestFailureBackoffMs(it) },
+    )
+  }
+
+  @Test
+  fun `consecutive transport failures back off, serialize concurrent probes, and reset on restore`() =
+    runBlocking {
+      var now = 10_000L
+      val sleeps = mutableListOf<Long>()
+      var attempt = 0
+      val probeEntered = CompletableDeferred<Unit>()
+      val releaseProbe = CompletableDeferred<Unit>()
+      val client =
+        HttpClient(
+          MockEngine {
+            attempt += 1
+            when (attempt) {
+              1 -> respond("unavailable", HttpStatusCode.ServiceUnavailable)
+              2 -> throw IOException("reset")
+              3 -> {
+                probeEntered.complete(Unit)
+                releaseProbe.await()
+                respond("""{"ok":true}""")
+              }
+              4 -> respond("rate limited", HttpStatusCode.TooManyRequests, headersOf("Retry-After", "4"))
+              else -> respond("""{"ok":true}""")
+            }
+          },
+        )
+      try {
+        val rest =
+          AlpacaRestClient(
+            config,
+            client,
+            nowMs = { now },
+            sleep = { ms ->
+              sleeps += ms
+              now += ms
+            },
+          )
+        assertFailsWith<io.ktor.client.plugins.ServerResponseException> {
+          rest.get("https://data.alpaca.markets/v2/stocks/quotes/latest") {}
+        }
+        assertFailsWith<IOException> {
+          rest.get("https://data.alpaca.markets/v2/stocks/trades/latest") {}
+        }
+        // First failure backs off 1s; second backs off 2s.
+        assertEquals(listOf(1_000L), sleeps)
+        sleeps.clear()
+
+        // First probe wakes after 2s; while it stays in flight past the backoff window, a sibling must wait.
+        val firstProbe =
+          launch {
+            assertEquals(
+              """{"ok":true}""",
+              rest.get("https://data.alpaca.markets/v2/stocks/quotes/latest") {},
+            )
+          }
+        withTimeout(5_000) { probeEntered.await() }
+        val sibling =
+          launch {
+            assertFailsWith<io.ktor.client.plugins.ClientRequestException> {
+              rest.get("https://data.alpaca.markets/v2/stocks/trades/latest") {}
+            }
+          }
+        // Advance clock past the 2s failure backoff while the probe is still in flight.
+        now += 4_000L
+        delay(50)
+        assertTrue(sibling.isActive)
+        assertEquals(3, attempt)
+        releaseProbe.complete(Unit)
+        withTimeout(5_000) { firstProbe.join() }
+        withTimeout(5_000) { sibling.join() }
+        assertEquals(listOf(2_000L, 500L), sleeps)
+        assertEquals(4, attempt)
+
+        // Provider 429 Retry-After remains enforced after transport failure backoff resets.
+        sleeps.clear()
+        assertEquals("""{"ok":true}""", rest.get("https://data.alpaca.markets/v2/stocks/bars") {})
+        assertEquals(listOf(4_000L), sleeps)
+      } finally {
+        client.close()
+      }
+    }
+
+  @Test
+  fun `caller canceled while waiting in failure backoff does not escalate backoff`() =
+    runBlocking {
+      var now = 10_000L
+      val waiting = CompletableDeferred<Unit>()
+      val sleeps = mutableListOf<Long>()
+      var attempt = 0
+      val client =
+        HttpClient(
+          MockEngine {
+            attempt += 1
+            if (attempt == 1) respond("unavailable", HttpStatusCode.ServiceUnavailable) else respond("""{"ok":true}""")
+          },
+        )
+      try {
+        val rest =
+          AlpacaRestClient(
+            config,
+            client,
+            nowMs = { now },
+            sleep = { ms ->
+              sleeps += ms
+              waiting.complete(Unit)
+              awaitCancellation()
+            },
+          )
+        assertFailsWith<io.ktor.client.plugins.ServerResponseException> {
+          rest.get("https://data.alpaca.markets/v2/stocks/quotes/latest") {}
+        }
+        val canceled =
+          withTimeoutOrNull(100) {
+            rest.get("https://data.alpaca.markets/v2/stocks/trades/latest") {}
+          }
+        assertEquals(null, canceled)
+        assertTrue(waiting.isCompleted)
+        assertEquals(1, attempt)
+        // Advance clock past the original 1s backoff only; if canceled waiter escalated it to 2s, this would hang.
+        now += 1_000L
+        assertEquals("""{"ok":true}""", rest.get("https://data.alpaca.markets/v2/stocks/quotes/latest") {})
+        assertEquals(2, attempt)
+      } finally {
+        client.close()
+      }
+    }
+
+  @Test
+  fun `live supplemental websocket symbols skip duplicate REST polls and resume immediately on disconnect`() =
+    runBlocking {
+      val splitConfig =
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "SYMBOLS" to "AAPL,AMD,SPY",
+            "ALPACA_MARKET_DATA_QUOTES_SYMBOLS" to "AAPL,SPY",
+            "ALPACA_MARKET_DATA_TRADES_SYMBOLS" to "SPY",
+            "ALPACA_LATEST_QUOTE_SYMBOLS" to "AMD",
+            "ALPACA_LATEST_TRADE_SYMBOLS" to "AAPL,AMD",
+          ),
+        )
+      val quotes =
+        fixture
+          .getValue("quotesResponse")
+          .jsonObject
+          .getValue("quotes")
+          .jsonObject
+      val amdQuoteOnly = JsonObject(mapOf("quotes" to JsonObject(mapOf("AMD" to quotes.getValue("AMD"))))).toString()
+      val trades =
+        fixture
+          .getValue("tradesResponse")
+          .jsonObject
+          .getValue("trades")
+          .jsonObject
+      val requestedByChannel = mutableListOf<Pair<String, String>>()
+      val liveWs =
+        mutableMapOf<String, Map<String, Long>>(
+          "quotes" to mapOf("AMD" to observedAt.toEpochMilli()),
+          "trades" to mapOf("AAPL" to observedAt.toEpochMilli()),
+        )
+      val client =
+        HttpClient(
+          MockEngine { request ->
+            val channel = request.url.encodedPath.split('/')[3]
+            val symbols = requireNotNull(request.url.parameters["symbols"])
+            requestedByChannel += channel to symbols
+            if (channel == "quotes") {
+              respond(amdQuoteOnly)
+            } else {
+              val body =
+                JsonObject(
+                  mapOf(
+                    "trades" to
+                      JsonObject(
+                        symbols.split(",").associateWith { trades.getValue(it) },
+                      ),
+                  ),
+                ).toString()
+              respond(body)
+            }
+          },
+        )
+      try {
+        var now = observedAt.toEpochMilli()
+        val poller =
+          LatestMarketDataPoller(
+            requireNotNull(splitConfig.latestMarketData),
+            splitConfig.alpacaBaseUrl,
+            AlpacaRestClient(splitConfig, client),
+            nowMs = { now },
+            liveWebsocketEventAtMsByChannel = { liveWs.toMap() },
+          )
+        val delivered = mutableListOf<Envelope<JsonElement>>()
+        // Quotes channel is fully covered by a fresh Kafka-acked supplemental WS event so no HTTP request is issued;
+        // trades polls only AMD.
+        poller.poll(SeqTracker()::next) { delivered += it }
+        assertEquals(listOf("trades" to "AMD"), requestedByChannel)
+        assertEquals(listOf("AMD"), delivered.map { it.symbol })
+        val coveredState = poller.coverage()
+        assertEquals(emptyList(), coveredState.unavailableSymbols["quotes"])
+        assertEquals(emptyList(), coveredState.unavailableSymbols["trades"])
+
+        // When a supplemental WS delivery ages past maximumAgeMs (10s), unavailability and REST polling resume.
+        now += 10_001
+        assertEquals(listOf("AMD"), poller.coverage().unavailableSymbols["quotes"])
+        assertEquals(listOf("AAPL", "AMD"), poller.coverage().unavailableSymbols["trades"])
+        requestedByChannel.clear()
+        poller.poll(SeqTracker()::next) { error("stale fixture sample must not publish") }
+        assertEquals(
+          listOf("quotes" to "AMD", "trades" to "AAPL,AMD"),
+          requestedByChannel.sortedBy { it.first },
+        )
+
+        // Reset clock to fixture time and clear supplemental WS deliveries (e.g. silent/never-delivered or disconnect):
+        // REST polling resumes immediately for AMD quote and AAPL trade.
+        now = observedAt.toEpochMilli()
+        liveWs.clear()
+        requestedByChannel.clear()
+        delivered.clear()
+        poller.poll(SeqTracker()::next) { delivered += it }
+        assertEquals(
+          listOf("quotes" to "AMD", "trades" to "AAPL,AMD"),
+          requestedByChannel.sortedBy { it.first },
+        )
+        assertEquals(
+          listOf("quotes" to "AMD", "trades" to "AAPL"),
+          delivered.map { it.channel to it.symbol }.sortedWith(compareBy({ it.first }, { it.second })),
+        )
       } finally {
         client.close()
       }

@@ -18,6 +18,7 @@ import {
 import { projectionWorkerProgram, serveProjectionWorker } from './market-projection-worker'
 import { streamingFixture } from '../../testing/streaming-market-fixture'
 import { KafkaMarketFailure, type KafkaProjectionTransportFactory } from './kafka'
+import { IntradaySnapshotPurpose } from '../intraday/model'
 import { constructStreamingSnapshot } from './snapshot'
 import { persistIntradayRecordRows } from '../intraday/verification'
 import { reproduceStreamingSnapshot } from './replay'
@@ -226,6 +227,46 @@ test('a query-owned native cut reproduces the same snapshot and complete source 
         expect(Result.getOrThrow(constructStreamingSnapshot(next, expected.query)).manifest).toEqual(
           expected.snapshot.manifest,
         )
+        const symbol = expected.snapshot.quotes[0]?.symbol
+        const quoteEventAt = expected.snapshot.latestQuotes[symbol ?? '']?.eventAt
+        if (symbol === undefined || quoteEventAt === undefined) throw new Error('Missing fixture quote')
+        const {
+          candidateSymbols: _candidates,
+          candidateEvidencePolicy: _candidatePolicy,
+          benchmarkSymbols: _benchmarks,
+          benchmarkEvidencePolicy: _benchmarkPolicy,
+          ...baseLiquidationQuery
+        } = expected.query
+        const liquidationQuery = {
+          ...baseLiquidationQuery,
+          symbols: [symbol],
+          purpose: IntradaySnapshotPurpose.Liquidation,
+          minimumWatermarkLagMs: 0,
+        }
+        expect(yield* projection.inspectPricingQuote(liquidationQuery, 60_000)).toEqual({ _tag: 'LoadSnapshot' })
+        expect(
+          yield* projection.inspectPricingQuote(
+            {
+              ...liquidationQuery,
+              observedAt: new Date(Date.parse(quoteEventAt) + 30_000).toISOString(),
+            },
+            60_000,
+          ),
+        ).toEqual({
+          _tag: 'TransientStaleQuote',
+          symbol,
+          eventAt: quoteEventAt,
+          quoteAgeMs: 30_000,
+        })
+        expect(
+          yield* projection.inspectPricingQuote(
+            {
+              ...liquidationQuery,
+              observedAt: new Date(Date.parse(quoteEventAt) + 60_000).toISOString(),
+            },
+            60_000,
+          ),
+        ).toEqual({ _tag: 'LoadSnapshot' })
       }),
       // Keep this data parity test independent of worker scheduling. The Bun deadline still bounds
       // real I/O. The cancellation and readiness tests below exercise the two production timers.

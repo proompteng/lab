@@ -2071,7 +2071,10 @@ test('binds JEV_V60 default CONVICTION vs JEV_V59 VETO_ONLY admissionMode, rejec
     const weakSymbol = orderContexts[0]!.order.symbol
     const sparseSymbol = options.sparseFirst === true ? orderContexts[1]?.order.symbol : undefined
     const expiresAt = new Date(Date.parse(observedAt) + protocol.inferenceValidityMs).toISOString()
-    const prepared = Result.getOrThrow(prepareJevTradingSignalBatch(owned, expiresAt, JevBatchPlanVersion.V8))
+    const signalOptions = options.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags }
+    const prepared = Result.getOrThrow(
+      prepareJevTradingSignalBatch(owned, expiresAt, JevBatchPlanVersion.V8, signalOptions),
+    )
     const candidates = prepared.plan.candidates.map((candidate) => {
       if (candidate.status === JevCandidatePlanStatus.Excluded) {
         return { status: JevCandidateResultStatus.Excluded, symbol: candidate.symbol }
@@ -2141,12 +2144,7 @@ test('binds JEV_V60 default CONVICTION vs JEV_V59 VETO_ONLY admissionMode, rejec
       }),
     )
     const evidenceObj = { observation: obs.payload, batchPlan: prepared.plan, batchResult, decidedAt }
-    const target = Result.getOrThrow(
-      decideJevEntry(
-        evidenceObj,
-        options.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags },
-      ),
-    )
+    const target = Result.getOrThrow(decideJevEntry(evidenceObj, signalOptions))
     const pricing =
       target.selectedSymbols.length > 0
         ? streamingFixtureFromRaw(
@@ -2905,6 +2903,11 @@ const buildXenonAuditTestHarness = async (defaults?: {
         dailyTradedNotionalMicros: '0',
         dayStartEquityMicros: equityMicros,
         peakEquityMicros: equityMicros,
+        sessionDrawdown: {
+          highWaterEquityMicros: equityMicros,
+          maxDrawdownBpsFloor: 0,
+          priorDenial: false,
+        },
       },
     }
     const rawDoc = await Effect.runPromise(
@@ -3238,8 +3241,8 @@ test('attributes JEV_V60 skipped entries, 3x vs 1x headroom boundaries, flags, a
   }
   expect(await rollingSkip(true)).toBe(3n * (await rollingSkip(false)))
 
-  // 2) Open-risk headroom boundary (~500bp held stop risk on the filled opening hedge leg):
-  // OFF hits 375bp cap -> InsufficientHeadroom; ON admits 3x because 500bp < 1,125bp.
+  // A held hedge between the 375bp baseline open cap and the 400bp session cap
+  // leaves room for a smaller order at 3x, but no order at 1x.
   const hedgeLeg = vetoOff.firstOrders.find((order) => order.tag === 'F1_MEGA_HEDGE') ?? vetoOff.firstOrders[0]!
   const makeHeldForOpenRisk = (stopDistMicros: bigint, shares: bigint) => {
     const qtyAtoms = (hedgeLeg.side === 'SHORT' ? -shares : shares) * 1_000_000_000n
@@ -3257,15 +3260,14 @@ test('attributes JEV_V60 skipped entries, 3x vs 1x headroom boundaries, flags, a
       },
     ]
   }
-  // 100 shares * $46.50 = $4,650 (~500bp of $93,005.28)
-  const held500bp = makeHeldForOpenRisk(46_500_000n, 100n)
+  const held380bp = makeHeldForOpenRisk(35_340_000n, 100n)
   const riskOff = await h.makeRow({
     protocolDoc: h.candidateJevProtocolV60Document,
     minute: 1,
     seedHex: 'c',
     featureFlags: tripleOff,
     filledSymbol: hedgeLeg.symbol,
-    heldPositions: held500bp,
+    heldPositions: held380bp,
   })
   const riskOn = await h.makeRow({
     protocolDoc: h.candidateJevProtocolV60Document,
@@ -3273,7 +3275,7 @@ test('attributes JEV_V60 skipped entries, 3x vs 1x headroom boundaries, flags, a
     seedHex: 'd',
     featureFlags: tripleOn,
     filledSymbol: hedgeLeg.symbol,
-    heldPositions: held500bp,
+    heldPositions: held380bp,
   })
   const riskOffProj = projectAuditDecisionRow(riskOff.row, riskOff.account, h.date)
   const riskOnProj = projectAuditDecisionRow(riskOn.row, riskOn.account, h.date)
@@ -3288,6 +3290,19 @@ test('attributes JEV_V60 skipped entries, 3x vs 1x headroom boundaries, flags, a
   ).toBe(true)
   expect(riskOnProj.entries).toHaveLength(1)
   expect(riskOnProj.entries[0]?.sleeve).toBe('JEV_V60')
+
+  // A $4,650 stop loss is below the 3x open cap but above the session budget.
+  // Planning must stop before it can commit an inadmissible decision for the audit.
+  await expect(
+    h.makeRow({
+      protocolDoc: h.candidateJevProtocolV60Document,
+      minute: 1,
+      seedHex: 'd',
+      featureFlags: tripleOn,
+      filledSymbol: hedgeLeg.symbol,
+      heldPositions: makeHeldForOpenRisk(46_500_000n, 100n),
+    }),
+  ).rejects.toThrow('Remaining session risk budget is exhausted')
 
   // >1,125bp open risk (200 shares * $56.00 = $11,200, ~1,204bp of $93,005.28): V60 ON also rejects as InsufficientHeadroom.
   const held1200bp = makeHeldForOpenRisk(56_000_000n, 200n)
@@ -3651,4 +3666,42 @@ test('preserves v59 baseline, fences 3x sizing strictly to V60, and ignores V60 
   ).toEqual(
     v58BaseSkips.map(({ symbol, reason, plannedNotionalMicros }) => ({ symbol, reason, plannedNotionalMicros })),
   )
+}, 45_000)
+
+test('audit replays V60 targets with combined featureFlags and sessionClosedRoundTrips and rejects stripped options', async () => {
+  const h = await buildXenonAuditTestHarness()
+  const base = await h.makeRow({
+    protocolDoc: h.candidateJevProtocolV60Document,
+    minute: 90,
+    seedHex: 'c',
+  })
+  const s1 = base.basePlanOrders[0]!.order.symbol
+  const bothOn = h.resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true, xenonObservedRanking: true })
+  const combined = await h.makeRow({
+    protocolDoc: h.candidateJevProtocolV60Document,
+    minute: 90,
+    seedHex: 'd',
+    featureFlags: bothOn,
+    sessionClosedRoundTrips: [{ symbol: s1, side: 'LONG', netPnlMicros: '-1000000', closedAt: h.minuteIso(40) }],
+  })
+  expect(combined.target.featureFlags).toBeDefined()
+  expect(combined.target.sessionClosedRoundTrips).toBeDefined()
+  expect(combined.target.evidence.batchPlan.featureFlags).toBeDefined()
+
+  const projected = projectAuditDecisionRow(combined.row, combined.account, h.date)
+  expect(projected.verified).toBe(true)
+  expect(projected.jevEvaluations.some((e) => e.symbol === s1)).toBe(false)
+
+  const fallback = h.runFallback(combined)
+  expect(fallback.decisionAudit).not.toBeNull()
+  expect(fallback.decisionAudit!.jevEvaluations).toEqual(projected.jevEvaluations)
+  expect(fallback.skippedWithContext).toEqual([...projected.skippedEntries])
+
+  const strippedDoc = structuredClone(combined.doc)
+  const sd = strippedDoc.strategyDecision as Record<string, unknown>
+  delete sd['featureFlags']
+  delete sd['sessionClosedRoundTrips']
+  expect(
+    projectAuditDecisionRow({ ...combined.row, document_json: JSON.stringify(strippedDoc) }, combined.account, h.date),
+  ).toMatchObject({ verified: false, jevEvaluations: [], entries: [], skippedEntries: [] })
 }, 45_000)

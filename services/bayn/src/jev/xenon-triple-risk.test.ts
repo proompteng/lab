@@ -367,15 +367,22 @@ describe('Xenon v60 3x sizing and risk scale', () => {
 
   test('BaynFeatureFlagsService drives strategy.definition.decide 3x vs 1x planned shares', async () => {
     const fixture = makeScaleFixture({ minute: 180, shortAllowed: false })
-    const batch = await buildBatchResultForFixture(fixture, TRIPLE_RISK_FLAGS)
-    const evidence = {
+    const batch1x = await buildBatchResultForFixture(fixture, defaultBaynFeatureFlags)
+    const batch3x = await buildBatchResultForFixture(fixture, TRIPLE_RISK_FLAGS)
+    const evidence1x = {
       observation: fixture.observation.payload,
-      batchPlan: batch.plan,
-      batchResult: batch.batchResult,
-      decidedAt: batch.decidedAt,
+      batchPlan: batch1x.plan,
+      batchResult: batch1x.batchResult,
+      decidedAt: batch1x.decidedAt,
+    }
+    const evidence3x = {
+      observation: fixture.observation.payload,
+      batchPlan: batch3x.plan,
+      batchResult: batch3x.batchResult,
+      decidedAt: batch3x.decidedAt,
     }
     const strategy = makeJevStrategyRuntime(fixture.protocol, provenance)
-    const decideWithLayer = (layer: ReturnType<typeof BaynFeatureFlagsStatic>) =>
+    const decideWithLayer = (evidence: typeof evidence1x, layer: ReturnType<typeof BaynFeatureFlagsStatic>) =>
       Effect.runPromise(
         Effect.gen(function* () {
           const featureFlags = yield* readBaynFeatureFlagsSnapshot
@@ -394,8 +401,9 @@ describe('Xenon v60 3x sizing and risk scale', () => {
         }).pipe(Effect.provide(layer)),
       )
 
-    const offTarget = await decideWithLayer(BaynFeatureFlagsStatic({ xenonTripleRisk: false }))
-    const onTarget = await decideWithLayer(BaynFeatureFlagsStatic({ xenonTripleRisk: true }))
+    const offTarget = await decideWithLayer(evidence1x, BaynFeatureFlagsStatic({ xenonTripleRisk: false }))
+    const onTarget = await decideWithLayer(evidence3x, BaynFeatureFlagsStatic({ xenonTripleRisk: true }))
+    await expect(decideWithLayer(evidence3x, BaynFeatureFlagsStatic({ xenonTripleRisk: false }))).rejects.toThrow()
     const symbol = onTarget.selectedSymbols[0]!
     expect(offTarget.schemaVersion).toBe('bayn.jev-entry-target.v7')
     expect(onTarget.schemaVersion).toBe('bayn.jev-entry-target.v7')
@@ -734,8 +742,8 @@ describe('Xenon v60 3x sizing and risk scale', () => {
           symbol: hedge3x.symbol,
           quantityAtoms: `-${(360n * quantityScale).toString()}`,
           marketPriceMicros: '100200000',
-          stopPriceMicros: '126000000',
-          stopLimitPriceMicros: '126200000',
+          stopPriceMicros: '107800000',
+          stopLimitPriceMicros: '108000000',
           profitLimitPriceMicros: '85170000',
         },
       ],

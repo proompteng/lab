@@ -10,7 +10,11 @@ import {
   type HftOfiSide,
   type HftOfiTradeBucket,
 } from '../../jev/hft-ofi-gate'
-import type { Trailing5sTradeBucket } from '../../jev/trade-anchored-entry'
+import {
+  TRAILING_5S_TRADE_BUCKET_DURATION_MS,
+  TRAILING_5S_TRADE_BUCKET_MAX_AGE_MS,
+  type TimedTrailing5sTradeBucket,
+} from '../../jev/trade-anchored-entry'
 import { quantityFromNumber, quantityScale } from '../../quantity'
 import { isUtcSourceTimestamp, PositiveIntegerSchema, SymbolSchema } from '../../schemas'
 import type { IntradayQuote, IntradayTrade } from '../intraday/model'
@@ -95,6 +99,7 @@ export interface InternalHftOfiTradeBucket extends FlowBucket {
   readonly closePriceMicros: string
   readonly tradeCount: number
   readonly maxAvailableAtMs: number
+  readonly maxTickAvailableAtNanos: string
 }
 
 export interface HftOfiSymbolQuoteState {
@@ -454,6 +459,11 @@ export const incorporateHftOfiTradeTick = (state: HftOfiProjection, tick: HftOfi
   const bucketDurationNanos = millisecondsAsNanos(state.bucketDurationMs)
   const bucketStartNanos = (tick.eventAtNanos / bucketDurationNanos) * bucketDurationNanos
   const bucketStartNanosText = bucketStartNanos.toString()
+  const deliveredAtNanos = millisecondsAsNanos(tick.availableAtMs)
+  const tickAvailableAtNanos =
+    tick.ingestedAtNanos !== undefined && tick.ingestedAtNanos > deliveredAtNanos
+      ? tick.ingestedAtNanos
+      : deliveredAtNanos
   const prevBuckets = prev?.buckets ?? []
   const tail = prevBuckets[prevBuckets.length - 1]
 
@@ -461,6 +471,7 @@ export const incorporateHftOfiTradeTick = (state: HftOfiProjection, tick: HftOfi
   if (tail !== undefined && tail.bucketStartNanos === bucketStartNanosText) {
     const prevHigh = BigInt(tail.highPriceMicros)
     const prevLow = BigInt(tail.lowPriceMicros)
+    const prevMaxTickAvailableAtNanos = BigInt(tail.maxTickAvailableAtNanos)
     const updatedTail: InternalHftOfiTradeBucket = {
       bucketStartNanos: tail.bucketStartNanos,
       bucketStartAt: tail.bucketStartAt,
@@ -472,6 +483,10 @@ export const incorporateHftOfiTradeTick = (state: HftOfiProjection, tick: HftOfi
       closePriceMicros: tick.priceMicros.toString(),
       tradeCount: tail.tradeCount + 1,
       maxAvailableAtMs: Math.max(tail.maxAvailableAtMs, tick.availableAtMs),
+      maxTickAvailableAtNanos: (tickAvailableAtNanos > prevMaxTickAvailableAtNanos
+        ? tickAvailableAtNanos
+        : prevMaxTickAvailableAtNanos
+      ).toString(),
       ...flowClock(tick, tail.flowAvailableAtNanos),
     }
     nextBuckets = replaceTailBucket(prevBuckets, updatedTail)
@@ -488,6 +503,7 @@ export const incorporateHftOfiTradeTick = (state: HftOfiProjection, tick: HftOfi
       closePriceMicros: priceText,
       tradeCount: 1,
       maxAvailableAtMs: tick.availableAtMs,
+      maxTickAvailableAtNanos: tickAvailableAtNanos.toString(),
       ...flowClock(tick, prev?.lastUtcDay === utcDay ? tail?.lastTickAvailableAtNanos : undefined),
     }
     nextBuckets = appendRingBucket(prevBuckets, opened, state.maxBucketsPerSymbol)
@@ -640,24 +656,32 @@ export const selectTrailingCompleted5sTradeRange = (
   symbol: string,
   evaluatedAt: string,
   options?: ReadHftOfiBucketsOptions & { readonly maximumAgeMs?: number },
-): Trailing5sTradeBucket | undefined => {
-  if (!isSymbol(symbol) || !isUtcSourceTimestamp(evaluatedAt) || !hasValidBucketOptions(state, options)) {
+): TimedTrailing5sTradeBucket | undefined => {
+  if (
+    !isSymbol(symbol) ||
+    !isUtcSourceTimestamp(evaluatedAt) ||
+    state.bucketDurationMs !== TRAILING_5S_TRADE_BUCKET_DURATION_MS ||
+    !hasValidBucketOptions(state, options) ||
+    (options?.maximumAgeMs !== undefined && !isValidAvailableAtMs(options.maximumAgeMs))
+  ) {
     return undefined
   }
   const symbolState = state.trades.get(symbol)
   if (symbolState === undefined || symbolState.buckets.length === 0) return undefined
   const evaluatedAtNanos = intradayInstantNanos(evaluatedAt)
   const bucketDurationNanos = millisecondsAsNanos(state.bucketDurationMs)
-  const maximumAgeNanos = millisecondsAsNanos(options?.maximumAgeMs ?? 30_000)
+  const maximumAgeNanos = millisecondsAsNanos(options?.maximumAgeMs ?? TRAILING_5S_TRADE_BUCKET_MAX_AGE_MS)
   const cutoff = cutNanos(evaluatedAtNanos, options?.observedAtMs)
   for (let index = symbolState.buckets.length - 1; index >= 0; index -= 1) {
     const bucket = symbolState.buckets[index]!
     const bucketEndNanos = BigInt(bucket.bucketStartNanos) + bucketDurationNanos
     if (bucketEndNanos > cutoff) continue
     if (evaluatedAtNanos - bucketEndNanos > maximumAgeNanos) break
-    if (millisecondsAsNanos(bucket.maxAvailableAtMs) > cutoff) continue
+    if (BigInt(bucket.maxTickAvailableAtNanos) > cutoff) continue
     if (bucket.tradeCount < 1) continue
     return {
+      bucketStartAt: bucket.bucketStartAt,
+      bucketEndAt: formatBucketStartAt(bucketEndNanos),
       highPriceMicros: bucket.highPriceMicros,
       lowPriceMicros: bucket.lowPriceMicros,
       closePriceMicros: bucket.closePriceMicros,
