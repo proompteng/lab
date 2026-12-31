@@ -65,6 +65,229 @@ prometheus.scrape "mimir_ingesters" {
 	forward_to      = [prometheus.relabel.mimir_ingester_metrics.receiver]
 }
 
+discovery.kubernetes "mimir_components" {
+	role = "pod"
+
+	namespaces {
+		names = ["observability"]
+	}
+
+	selectors {
+		role  = "pod"
+		label = "app.kubernetes.io/name=mimir,app.kubernetes.io/component in (distributor,querier,query-frontend,query-scheduler,ruler,compactor,store-gateway,alertmanager,gateway)"
+	}
+}
+
+discovery.relabel "mimir_component_metrics" {
+	targets = discovery.kubernetes.mimir_components.targets
+
+	rule {
+		action        = "keep"
+		source_labels = ["__meta_kubernetes_pod_container_port_name"]
+		regex         = "http-metrics"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_name"]
+		target_label  = "pod"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_component"]
+		target_label  = "component"
+	}
+
+	rule {
+		replacement  = "observability"
+		target_label = "namespace"
+	}
+
+	rule {
+		replacement  = "mimir"
+		target_label = "service"
+	}
+}
+
+prometheus.relabel "mimir_component_metrics" {
+	forward_to = [prometheus.remote_write.mimir.receiver]
+
+	rule {
+		action        = "keep"
+		source_labels = ["__name__"]
+		regex         = "up|cortex_discarded_samples_total|cortex_distributor_(received_samples|instance_rejected_requests)_total|cortex_prometheus_rule_evaluation_failures_total|cortex_alertmanager_notifications_.*|cortex_compactor_runs_(completed|failed|started)_total|cortex_request_duration_seconds_count"
+	}
+}
+
+prometheus.scrape "mimir_components" {
+	job_name        = "mimir-components"
+	targets         = discovery.relabel.mimir_component_metrics.output
+	scrape_interval = "30s"
+	scrape_timeout  = "10s"
+	forward_to      = [prometheus.relabel.mimir_component_metrics.receiver]
+}
+
+discovery.kubernetes "tempo_pods" {
+	role = "pod"
+
+	namespaces {
+		names = ["observability"]
+	}
+
+	selectors {
+		role  = "pod"
+		label = "app.kubernetes.io/instance=observability-tempo-v3"
+	}
+}
+
+discovery.relabel "tempo_metrics" {
+	targets = discovery.kubernetes.tempo_pods.targets
+
+	rule {
+		action        = "keep"
+		source_labels = ["__meta_kubernetes_pod_container_port_name"]
+		regex         = "http-metrics"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_name"]
+		target_label  = "pod"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_component"]
+		target_label  = "component"
+	}
+
+	rule {
+		replacement  = "observability"
+		target_label = "namespace"
+	}
+
+	rule {
+		replacement  = "tempo"
+		target_label = "service"
+	}
+}
+
+prometheus.relabel "tempo_metrics" {
+	forward_to = [prometheus.remote_write.mimir.receiver]
+
+	rule {
+		action        = "keep"
+		source_labels = ["__name__"]
+		regex         = "up|tempo_discarded_spans_total|tempo_distributor_(spans_received|bytes_received|attributes_truncated|produce_failures)_total|tempo_live_store_(ready|live_traces|live_trace_bytes|failed_completions_total|local_failed_flushes_total|records_processed_total)|tempo_block_builder_(flushed_blocks|owned_partitions)"
+	}
+}
+
+prometheus.scrape "tempo" {
+	job_name        = "tempo"
+	targets         = discovery.relabel.tempo_metrics.output
+	scrape_interval = "30s"
+	scrape_timeout  = "10s"
+	forward_to      = [prometheus.relabel.tempo_metrics.receiver]
+}
+
+discovery.kubernetes "loki_pods" {
+	role = "pod"
+
+	namespaces {
+		names = ["observability"]
+	}
+
+	selectors {
+		role  = "pod"
+		label = "app.kubernetes.io/name=observability-loki-v3"
+	}
+}
+
+discovery.relabel "loki_metrics" {
+	targets = discovery.kubernetes.loki_pods.targets
+
+	rule {
+		action        = "keep"
+		source_labels = ["__meta_kubernetes_pod_container_port_name"]
+		regex         = "http-metrics"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_name"]
+		target_label  = "pod"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_component"]
+		target_label  = "component"
+	}
+
+	rule {
+		replacement  = "observability"
+		target_label = "namespace"
+	}
+
+	rule {
+		replacement  = "loki"
+		target_label = "service"
+	}
+}
+
+prometheus.relabel "loki_metrics" {
+	forward_to = [prometheus.remote_write.mimir.receiver]
+
+	rule {
+		action        = "keep"
+		source_labels = ["__name__"]
+		regex         = "up|loki_discarded_(samples|bytes)_total|loki_distributor_(lines_received|bytes_received|ingester_append_timeouts)_total|loki_ingester_(memory_chunks|chunks_flush_failures_total|flush_queue_length)|loki_canary_(entries|missing_entries|spot_check_missing_entries|out_of_order_entries)_total|loki_request_duration_seconds_(count|sum)"
+	}
+}
+
+prometheus.scrape "loki" {
+	job_name        = "loki"
+	targets         = discovery.relabel.loki_metrics.output
+	scrape_interval = "30s"
+	scrape_timeout  = "10s"
+	forward_to      = [prometheus.relabel.loki_metrics.receiver]
+}
+
+prometheus.relabel "grafana_metrics" {
+	forward_to = [prometheus.remote_write.mimir.receiver]
+
+	rule {
+		action        = "keep"
+		source_labels = ["__name__"]
+		regex         = "up|grafana_build_info|grafana_stat_totals_.*|grafana_http_request_duration_seconds_count|grafana_database_conn_(open|in_use|wait_count_total)|grafana_process_resident_memory_bytes"
+	}
+}
+
+prometheus.scrape "grafana" {
+	job_name = "grafana"
+	targets  = [{
+		"__address__" = "observability-grafana.observability.svc.cluster.local:80",
+		"namespace"   = "observability",
+		"service"     = "grafana",
+	}]
+	scrape_interval = "30s"
+	scrape_timeout  = "10s"
+	forward_to      = [prometheus.relabel.grafana_metrics.receiver]
+}
+
+prometheus.relabel "cluster_metrics_alloy_self" {
+	forward_to = [prometheus.remote_write.mimir.receiver]
+
+	rule {
+		action        = "keep"
+		source_labels = ["__name__"]
+		regex         = "up|prometheus_remote_storage_(samples_dropped|samples_failed|samples_retried)_total|loki_write_(dropped_entries|sent_entries)_total|alloy_component_controller_evaluating"
+	}
+}
+
+prometheus.scrape "cluster_metrics_alloy_self" {
+	job_name        = "observability-cluster-metrics-alloy"
+	targets         = prometheus.exporter.self.bayn_egress_metrics.targets
+	scrape_interval = "30s"
+	scrape_timeout  = "10s"
+	forward_to      = [prometheus.relabel.cluster_metrics_alloy_self.receiver]
+}
+
 discovery.kubernetes "agents" {
 	role = "pod"
 
@@ -847,7 +1070,7 @@ discovery.relabel "bayn_pod_logs" {
 	rule {
 		action        = "keep"
 		source_labels = ["__meta_kubernetes_pod_container_name"]
-		regex         = "bayn|execution-controller|activate|research|broker-feed|kafka-ingress|torghut-ws(-sip)?|postgres|squid|tigerbeetle|vllm|provision-model"
+		regex         = "bayn|execution-controller|activate|research|daily-scorecard|alloy|broker-feed|kafka-ingress|torghut-ws(-sip)?|postgres|squid|tigerbeetle|vllm|provision-model"
 	}
 
 	rule {
@@ -980,6 +1203,64 @@ discovery.relabel "bayn_valkey_logs" {
 loki.source.kubernetes "bayn_valkey_logs" {
 	targets    = discovery.relabel.bayn_valkey_logs.output
 	forward_to = [loki.process.bayn_pod_logs.receiver]
+}
+
+discovery.kubernetes "restate_log_pods" {
+	role = "pod"
+
+	namespaces {
+		names = ["restate"]
+	}
+
+	selectors {
+		role  = "pod"
+		label = "app=restate"
+	}
+}
+
+discovery.relabel "restate_pod_logs" {
+	targets = discovery.kubernetes.restate_log_pods.targets
+
+	rule {
+		action        = "keep"
+		source_labels = ["__meta_kubernetes_pod_container_name"]
+		regex         = "restate"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_namespace"]
+		target_label  = "namespace"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_name"]
+		target_label  = "pod"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_container_name"]
+		target_label  = "container"
+	}
+
+	rule {
+		replacement  = "Restate"
+		target_label = "service"
+	}
+}
+
+loki.source.kubernetes "restate_pod_logs" {
+	targets    = discovery.relabel.restate_pod_logs.output
+	forward_to = [loki.process.restate_pod_logs.receiver]
+}
+
+loki.process "restate_pod_logs" {
+	stage.static_labels {
+		values = {
+			job = "restate",
+		}
+	}
+
+	forward_to = [loki.write.bayn.receiver]
 }
 
 discovery.kubernetes "bayn_rgw_log_pods" {

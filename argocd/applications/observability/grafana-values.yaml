@@ -40,6 +40,14 @@ envValueFrom:
       name: grafana-oidc
       key: client-secret
 replicas: 1
+# Pin Burstable QoS with headroom above observed 630Mi working set to prevent BestEffort OOM evictions.
+resources:
+  requests:
+    cpu: 100m
+    memory: 768Mi
+  limits:
+    cpu: 1
+    memory: 2Gi
 image:
   tag: 13.4.0
   sha: 0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2

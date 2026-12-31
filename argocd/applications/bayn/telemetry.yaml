@@ -56,6 +56,8 @@ spec:
           ports:
             - name: otlp-http
               containerPort: 4318
+            - name: otlp-grpc-peer
+              containerPort: 4317
             - name: http
               containerPort: 12345
           resources:
@@ -117,6 +119,21 @@ spec:
       port: 12345
       targetPort: http
 ---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bayn-telemetry-headless
+  annotations:
+    argocd.argoproj.io/sync-wave: "-4"
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: bayn-telemetry
+  ports:
+    - name: otlp-grpc-peer
+      port: 4317
+      targetPort: otlp-grpc-peer
+---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -155,6 +172,13 @@ spec:
       ports:
         - port: 12345
           protocol: TCP
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: bayn-telemetry
+      ports:
+        - port: 4317
+          protocol: TCP
   egress:
     - to:
         - namespaceSelector:
@@ -189,6 +213,13 @@ spec:
               app.kubernetes.io/component: gateway
       ports:
         - port: 8080
+          protocol: TCP
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: bayn-telemetry
+      ports:
+        - port: 4317
           protocol: TCP
 ---
 apiVersion: networking.k8s.io/v1
