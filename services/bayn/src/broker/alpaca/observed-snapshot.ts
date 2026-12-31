@@ -13,12 +13,7 @@ import {
   strictParseOptions,
 } from '../../schemas'
 import { yieldToEventLoop } from '../../event-loop-yield'
-import {
-  freezeMaterialization,
-  freezeMaterializationEffect,
-  isFrozenEvidence,
-  materializationChunkSize,
-} from '../../immutable-evidence'
+import { freezeMaterialization, freezeMaterializationEffect, isFrozenEvidence } from '../../immutable-evidence'
 import { createInternalFlag, createInternalSlot, hasOnlyInternalNonEnumerableDataSymbols } from '../../internal-brand'
 import { parseUtcMillis } from '../../time'
 import { BrokerReadError, BrokerReadErrorKind, cashFeesPending, type BrokerPollFailureReason } from './failures'
@@ -240,13 +235,7 @@ const isPlainRecord = (value: unknown): value is Record<string, unknown> => {
   return (proto === Object.prototype || proto === null) && hasOnlyInternalNonEnumerableDataSymbols(value)
 }
 
-const ownKeyCount = (value: Record<string, unknown>): number => {
-  let count = 0
-  for (const key in value) {
-    if (Object.hasOwn(value, key)) count++
-  }
-  return count
-}
+const ownKeyCount = (value: Record<string, unknown>): number => Object.keys(value).length
 
 const isWellFormedString = (value: unknown): value is string => typeof value === 'string' && value.isWellFormed()
 
@@ -258,9 +247,16 @@ const isMicrosString = (value: unknown): value is string => typeof value === 'st
 const isSha256String = (value: unknown): value is string => typeof value === 'string' && sha256Pattern.test(value)
 
 interface FastInstantMemo {
-  lastUtcInstant: string
-  lastUtcSource: string
+  lastUtcInstant: string | undefined
+  lastUtcSource: string | undefined
+  prevUtcSource: string | undefined
 }
+
+const makeFastInstantMemo = (): FastInstantMemo => ({
+  lastUtcInstant: undefined,
+  lastUtcSource: undefined,
+  prevUtcSource: undefined,
+})
 
 const checkUtcInstant = (value: unknown, memo: FastInstantMemo): value is string => {
   if (typeof value !== 'string') return false
@@ -272,8 +268,9 @@ const checkUtcInstant = (value: unknown, memo: FastInstantMemo): value is string
 
 const checkUtcSource = (value: unknown, memo: FastInstantMemo): value is string => {
   if (typeof value !== 'string') return false
-  if (value === memo.lastUtcSource) return true
+  if (value === memo.lastUtcSource || value === memo.prevUtcSource) return true
   if (!isUtcSourceTimestamp(value)) return false
+  memo.prevUtcSource = memo.lastUtcSource
   memo.lastUtcSource = value
   return true
 }
@@ -617,7 +614,7 @@ const isValidObservedBrokerCommon = (value: Record<string, unknown>, memo: FastI
 
 export const isValidObservedBrokerState = (value: unknown): value is typeof ObservedBrokerStateSchema.Type => {
   if (!isPlainRecord(value)) return false
-  const memo: FastInstantMemo = { lastUtcInstant: '', lastUtcSource: '' }
+  const memo = makeFastInstantMemo()
   if (!isValidObservedBrokerCommon(value, memo)) return false
   const snapshot = value['snapshot']
   if (!isPlainRecord(snapshot) || ownKeyCount(snapshot) !== 2) return false
@@ -629,7 +626,7 @@ export const isValidObservedBrokerState = (value: unknown): value is typeof Obse
 
 export const isValidObservedBrokerSnapshot = (value: unknown): value is typeof ObservedBrokerSnapshotSchema.Type => {
   if (!isPlainRecord(value)) return false
-  const memo: FastInstantMemo = { lastUtcInstant: '', lastUtcSource: '' }
+  const memo = makeFastInstantMemo()
   if (!isValidObservedBrokerCommon(value, memo)) return false
   const snapshot = value['snapshot']
   if (!isPlainRecord(snapshot) || ownKeyCount(snapshot) !== 3) return false
@@ -655,12 +652,15 @@ export const isValidObservedBrokerSnapshot = (value: unknown): value is typeof O
 export const decodeObservedBrokerSnapshot = (value: unknown) =>
   isValidObservedBrokerSnapshot(value) ? Result.succeed(value) : decodeObservedBrokerSnapshotSchema(value)
 
+// Validation checks existing values. Freezing yields more often because it traverses each child.
+const snapshotAsyncChunkSize = 1024
+
 const isValidArrayEffect = (value: unknown, checkElement: (item: unknown) => boolean): Effect.Effect<boolean> =>
   Effect.gen(function* () {
     if (!Array.isArray(value) || types.isProxy(value)) return false
-    if (value.length < materializationChunkSize) return isValidArray(value, checkElement)
-    for (let start = 0; start < value.length; start += materializationChunkSize) {
-      const end = Math.min(start + materializationChunkSize, value.length)
+    if (value.length < snapshotAsyncChunkSize) return isValidArray(value, checkElement)
+    for (let start = 0; start < value.length; start += snapshotAsyncChunkSize) {
+      const end = Math.min(start + snapshotAsyncChunkSize, value.length)
       for (let index = start; index < end; index++) {
         if (!Object.hasOwn(value, index) || !checkElement(value[index])) return false
       }
@@ -743,7 +743,7 @@ const isValidObservedBrokerCommonEffect = (
 export const isValidObservedBrokerSnapshotEffect = (value: unknown): Effect.Effect<boolean> =>
   Effect.gen(function* () {
     if (!isPlainRecord(value)) return false
-    const memo: FastInstantMemo = { lastUtcInstant: '', lastUtcSource: '' }
+    const memo = makeFastInstantMemo()
     if (!(yield* isValidObservedBrokerCommonEffect(value, memo))) return false
     const snapshot = value['snapshot']
     if (!isPlainRecord(snapshot) || ownKeyCount(snapshot) !== 3) return false
