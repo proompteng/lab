@@ -2071,7 +2071,10 @@ test('binds JEV_V60 default CONVICTION vs JEV_V59 VETO_ONLY admissionMode, rejec
     const weakSymbol = orderContexts[0]!.order.symbol
     const sparseSymbol = options.sparseFirst === true ? orderContexts[1]?.order.symbol : undefined
     const expiresAt = new Date(Date.parse(observedAt) + protocol.inferenceValidityMs).toISOString()
-    const prepared = Result.getOrThrow(prepareJevTradingSignalBatch(owned, expiresAt, JevBatchPlanVersion.V8))
+    const signalOptions = options.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags }
+    const prepared = Result.getOrThrow(
+      prepareJevTradingSignalBatch(owned, expiresAt, JevBatchPlanVersion.V8, signalOptions),
+    )
     const candidates = prepared.plan.candidates.map((candidate) => {
       if (candidate.status === JevCandidatePlanStatus.Excluded) {
         return { status: JevCandidateResultStatus.Excluded, symbol: candidate.symbol }
@@ -2141,12 +2144,7 @@ test('binds JEV_V60 default CONVICTION vs JEV_V59 VETO_ONLY admissionMode, rejec
       }),
     )
     const evidenceObj = { observation: obs.payload, batchPlan: prepared.plan, batchResult, decidedAt }
-    const target = Result.getOrThrow(
-      decideJevEntry(
-        evidenceObj,
-        options.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags },
-      ),
-    )
+    const target = Result.getOrThrow(decideJevEntry(evidenceObj, signalOptions))
     const pricing =
       target.selectedSymbols.length > 0
         ? streamingFixtureFromRaw(
