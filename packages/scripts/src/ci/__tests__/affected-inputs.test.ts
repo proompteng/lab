@@ -1090,17 +1090,11 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
   const lock = Bun.JSONC.parse(readFileSync('bun.lock', 'utf8')) as { workspaces: Record<string, object> }
   const onlyPaths: unknown = Bun.YAML.parse(text(property(inputs, 'only-paths')))
   if (!Array.isArray(onlyPaths)) throw new Error('Missing Bayn fast path allowlist')
-  const outputNames = [
-    'fast',
-    'full',
-    'ledger',
-    'daily_scorecard',
-    'pr_checks',
-    'postgres',
-    'archive',
-    'formal',
-    'gepa',
-  ]
+  const expressions = property(changes, 'outputs')
+  if (!expressions || typeof expressions !== 'object') throw new Error('Missing Bayn change outputs')
+  const prTriggerPaths = property(property(property(workflow, 'on'), 'pull_request'), 'paths')
+  if (!Array.isArray(prTriggerPaths)) throw new Error('Missing Bayn PR trigger paths')
+  const prPatterns = prTriggerPaths.map(text)
   const selected = (paths: string[], event = 'pull_request', head = lock, baseSha = '') => {
     const useRange = event === 'pull_request' || (event === 'push' && baseSha !== '')
     const outputs = useRange
@@ -1109,8 +1103,8 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
           only_paths: String(event === 'pull_request' && matchesOnlyPaths(paths, onlyPaths.map(text))),
         }
       : {}
-    return outputNames.filter((key) => {
-      const expression = text(property(property(changes, 'outputs'), key)).replace(/^\s*\$\{\{|\}\}\s*$/g, '')
+    const checks = Object.keys(expressions).filter((key) => {
+      const expression = text(property(expressions, key)).replace(/^\s*\$\{\{|\}\}\s*$/g, '')
       return runInNewContext(expression, {
         fromJSON: JSON.parse,
         github: { event_name: event },
@@ -1118,9 +1112,16 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
         steps: { filter: { outputs } },
       })
     })
+    if (event === 'pull_request' && checks.length > 0) {
+      expect(
+        paths.some((path) => matchesPaths(path, prPatterns)),
+        paths.join(', '),
+      ).toBe(true)
+    }
+    return checks
   }
   const full = ['full', 'ledger', 'pr_checks', 'postgres', 'archive']
-  const complete = [...full, 'formal', 'gepa']
+  const complete = [...full, 'formal', 'gepa', 'research']
   const docs = 'docs/bayn/test-suite-audit-2026-11-27.md'
   const tool = 'services/bayn/tools/research/etf/research-10yr-pure-etf-dual-horizon.ts'
   const verifiedBase = 'a'.repeat(40)
@@ -1198,13 +1199,12 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
       'formal',
     ])
   }
+  for (const path of ['.github/workflows/bayn-ci.yml', 'package.json']) expect(selected([path]), path).toEqual(complete)
   for (const path of [
-    '.github/workflows/bayn-ci.yml',
     'services/bayn/src/strategy/intraday-momentum/decision-core.ts',
     'services/bayn/src/jev/instructions.ts',
-    'package.json',
   ])
-    expect(selected([path]), path).toEqual(complete)
+    expect(selected([path]), path).toEqual([...full, 'formal', 'gepa'])
   expect(selected(['services/bayn/tools/jev/build-jev-instruction-variant.ts'])).toEqual([...full, 'gepa'])
 
   for (const path of [
@@ -1245,6 +1245,10 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
     expect(selected([path]), path).toEqual([])
   expect(selected([])).toEqual([])
   expect(selected(['services/bayn/gepa/runner.py'])).toEqual(['pr_checks', 'gepa'])
+  expect(selected(['services/bayn/research/src/bayn_research/jev/questions.py'])).toEqual(['research'])
+  const jevRules = 'services/bayn/research/src/bayn_research/jev/jaggedness.json'
+  expect(selected([jevRules])).toEqual(['pr_checks', 'research'])
+  expect(selected([jevRules], 'push', lock, verifiedBase)).toEqual(['pr_checks', 'research'])
 
   const changeWorkspace = (workspace: string) => ({
     ...lock,
@@ -1255,9 +1259,6 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
   )
   expect(selected(['bun.lock'], 'pull_request', changeWorkspace('services/bayn'))).toEqual([...full, 'formal'])
 
-  const prTriggerPaths = property(property(property(workflow, 'on'), 'pull_request'), 'paths')
-  if (!Array.isArray(prTriggerPaths)) throw new Error('Missing Bayn PR trigger paths')
-  const prPatterns = prTriggerPaths.map(text)
   const manifests = Object.keys(lock.workspaces).map((workspace) =>
     workspace ? `${workspace}/package.json` : 'package.json',
   )

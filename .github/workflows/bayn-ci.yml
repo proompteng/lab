@@ -198,6 +198,7 @@ jobs:
               - '!services/bayn/README.md'
               - '!services/bayn/formal/**'
               - 'services/bayn/gepa/**'
+              - 'services/bayn/research/src/bayn_research/jev/jaggedness.json'
               - 'packages/scripts/src/bayn/**'
               - 'packages/scripts/src/shared/__tests__/bayn-cnpg-contract.test.ts'
               - 'argocd/applications/bayn/**'
