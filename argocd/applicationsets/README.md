@@ -13,10 +13,12 @@ The same root also owns `home-root.yaml`, which delegates the separate home repo
 `home-repo-credentials.yaml`, which generates its repository credential. A normal repository change must preserve all
 of these root-owned resources.
 
-`agents-workspace.yaml` tracks `main` and requires manual sync. It owns the protected `agents-shell-workspace-ssd`
-claim and the temporary `agents-shell-ssd-copy` Pod in the existing `agents` namespace. The Pod mounts only the new
-claim and accepts transfers through authenticated `kubectl exec`. Remove the Pod after verifying the copy and before
-attaching the claim to Agent Shell. The separate `agents` Application controls the workload rollout through Kargo.
+`agents-workspace.yaml` tracks `main` and requires manual sync. It protects the `agents-shell-workspace-ssd` claim
+and the `agents-shell-ssd-cutover` snapshot in the existing `agents` namespace. After copying and verifying the idle
+workspace, prune only the `agents-shell-ssd-copy` Pod. Wait for the claim to detach before syncing the snapshot.
+Once the snapshot is ready, sync `agents-shell-ssd-restore` and verify the read-only restore at `/workspace`.
+Removing this temporary Pod releases its ephemeral SSD claim. The separate `agents` Application controls the
+workload rollout through Kargo.
 
 ## Normal change path
 
