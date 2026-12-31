@@ -74,8 +74,9 @@ minutes remain visible gaps. Historical backfills keep their real ingestion and 
 Premarket, prior-session, non-final, future and fabricated bars cannot substitute for current session evidence.
 Liquidation snapshots require the quote topic's complete partition cut and a fresh verified quote for each held
 symbol, independently of bar/feature history catch-up. They preserve the full captured partition evidence and replay
-through the same verification path. Non-quote rejections do not block liquidation; quote rejections, missing or stale
-quotes, and invalidated assignments do. This does not authorize entry pricing during bootstrap or change order risk.
+through the same verification path. Liquidation ignores non-quote rejections and decoded quote rejections for
+unrequested symbols. Rejected quotes for requested symbols, unattributed or discarded quote rejections, missing
+or stale quotes, and invalidated assignments still block liquidation. Entry pricing and order risk are unchanged.
 Transport positions advance only after incorporation or explicit rejection, including drained control offsets.
 Each consumer epoch uses a new group and explicit bootstrap offsets. It never resumes from Kafka-committed offsets,
 so it does not write OffsetCommit requests. An offset-coordinator write failure cannot discard a usable in-memory
