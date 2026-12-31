@@ -25,6 +25,7 @@ import shadowDecisionMetadataV3 from '../../migrations/0282_shadow_decision_meta
 import jevBatchPlansUnresolvedMetadata from '../../migrations/0283_jev_batch_plans_unresolved_metadata'
 import reconciliationAccountRevisions from '../../migrations/0284_reconciliation_account_revisions'
 import controllerStatusFastPath from '../../migrations/0285_controller_status_fast_path'
+import completeHistoryRevisions from '../../migrations/0286_complete_history_revisions'
 import v59SessionSchedule from '../../migrations/0261_v59_session_schedule'
 import dropUnusedV48AndLegacyTables from '../../migrations/0262_drop_unused_v48_and_legacy_tables'
 import dropArchivedLegacyTables from '../../migrations/0263_drop_archived_legacy_tables'
@@ -318,6 +319,7 @@ export const migrationLoader = PgMigrator.fromRecord({
   '283_jev_batch_plans_unresolved_metadata': jevBatchPlansUnresolvedMetadata,
   '284_reconciliation_account_revisions': reconciliationAccountRevisions,
   '285_controller_status_fast_path': controllerStatusFastPath,
+  '286_complete_history_revisions': completeHistoryRevisions,
   '253_v52_protocol_cutover': v52ProtocolCutover,
   '252_execution_shadow_decision_metadata': executionShadowDecisionMetadata,
   '251_intraday_alpha_v4_admission': intradayAlphaV4Admission,
