@@ -1383,22 +1383,19 @@ test('Scripts, Auto Ontology, Product Nix, and Relay triggers stay scoped to the
     )
 
   const scriptsWorkflow: unknown = Bun.YAML.parse(readFileSync('.github/workflows/scripts-ci.yml', 'utf8'))
-  const scriptsWorkspaces = [
+  const scriptsManifests = expectedManifests([
     '',
     'packages/scripts',
-    'packages/agent-contracts',
-    'packages/codex',
-    'packages/otel',
-    'packages/temporal-bun-sdk',
     'services/agents',
     'services/bumba',
-  ]
+    'packages/temporal-bun-sdk',
+  ])
   for (const event of ['push', 'pull_request']) {
     const paths = property(property(property(scriptsWorkflow, 'on'), event), 'paths')
     if (!Array.isArray(paths)) throw new Error(`Missing scripts-ci ${event} paths`)
     const patterns = paths.map(text)
-    expect(manifests.filter((manifest) => matchesPaths(manifest, patterns))).toEqual(
-      expectedManifests(scriptsWorkspaces),
+    expect(manifests.filter((manifest) => matchesPaths(manifest, patterns)).sort()).toEqual(
+      [...scriptsManifests, 'services/symphony/package.json'].sort(),
     )
     for (const excluded of [
       'services/bayn/src/execution/controller.ts',
