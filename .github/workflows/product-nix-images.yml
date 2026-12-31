@@ -11,21 +11,23 @@ on:
       - main
     # Only the native App dependency-closure verifier runs on PRs.
     paths:
-      - '**/package.json'
-      - 'bun.lock'
-      - 'bunfig.toml'
-      - '.npmrc'
-      - 'tsconfig.base.json'
-      - 'patches/**'
-      - 'nix/images/app.nix'
-      - 'nix/images/bun-workspace-service.nix'
-      - 'nix/images/relativize-bun-cache.sh'
-      - 'nix/images/prune-bun-dependency-metadata.sh'
-      - 'nix/packages.nix'
-      - 'flake.nix'
-      - 'flake.lock'
-      - 'nix/check-bun-dependency-closure.sh'
-      - '.github/workflows/nix-bun-dependency-closure.yml'
+      - package.json
+      - apps/app/package.json
+      - packages/design/package.json
+      - bun.lock
+      - bunfig.toml
+      - .npmrc
+      - tsconfig.base.json
+      - patches/**
+      - nix/images/app.nix
+      - nix/images/bun-workspace-service.nix
+      - nix/images/relativize-bun-cache.sh
+      - nix/images/prune-bun-dependency-metadata.sh
+      - nix/packages.nix
+      - flake.nix
+      - flake.lock
+      - nix/check-bun-dependency-closure.sh
+      - .github/workflows/nix-bun-dependency-closure.yml
   push:
     branches:
       - main
@@ -274,7 +276,9 @@ jobs:
               - nix/images/relativize-bun-cache.sh
               - nix/images/prune-bun-dependency-metadata.sh
             app_dependencies:
-              - "**/package.json"
+              - package.json
+              - apps/app/package.json
+              - packages/design/package.json
               - bun.lock
               - bunfig.toml
               - .npmrc
