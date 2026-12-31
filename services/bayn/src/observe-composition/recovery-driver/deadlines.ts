@@ -85,6 +85,9 @@ export const recoveryFirstCycleNextDelayMs = (input: {
     : Math.min(cadence, Math.max(mutationConsistencyDelayMs, input.postMutationDelayMs))
 }
 
+/** Pending protective-order cancellations block liquidation until the broker confirms cancellation. */
+export const protectionCancelConfirmationIntervalMs = 500 as const
+
 /** Protection reconciliation remains bounded even when its source stops publishing. */
 export const executionEvidenceContinuationDelayMs = (
   result: CycleRunResult,
@@ -96,11 +99,16 @@ export const executionEvidenceContinuationDelayMs = (
     result.action !== 'WAITING' ||
     (result.waitReason !== 'CLOSE_QUOTE_PENDING' &&
       result.waitReason !== 'JEV_POSITION_AWAITING_RECONCILIATION' &&
+      result.waitReason !== 'PROTECTION_CANCEL_PENDING' &&
       result.waitReason !== 'PROTECTION_PUBLICATION_PENDING')
   )
     return undefined
   const remainingMs = Date.parse(result.cycle.window.executionCloseAt) - Date.parse(observedAt)
-  return remainingMs > 0 ? Math.min(positionProtectionIntervalMs, normalDelayMs, remainingMs) : undefined
+  const cadenceMs =
+    result.waitReason === 'PROTECTION_CANCEL_PENDING'
+      ? protectionCancelConfirmationIntervalMs
+      : positionProtectionIntervalMs
+  return remainingMs > 0 ? Math.min(cadenceMs, normalDelayMs, remainingMs) : undefined
 }
 
 /** The expired attempt has ended; the next pass must revalidate a distinct attempt before the unchanged cutoff. */
@@ -314,7 +322,12 @@ export const computeExecutionAdvanceDeadline = (
           reason === 'CLOSE_MARKET_DATA_UNAVAILABLE' ||
           (reason !== undefined && reason.startsWith('PROTECTION_'))
         )
-          after(positionProtectionIntervalMs, ExecutionDeadlineReason.Protection)
+          after(
+            reason === 'PROTECTION_CANCEL_PENDING'
+              ? protectionCancelConfirmationIntervalMs
+              : positionProtectionIntervalMs,
+            ExecutionDeadlineReason.Protection,
+          )
         if (reason === 'POST_MUTATION_RECONCILIATION')
           after(advanced.nextDelayMs ?? mutationConsistencyDelayMs, ExecutionDeadlineReason.FinancialFreshness)
         if (reason === 'intent-nonterminal' && result.closeCancelDueAt !== undefined) {

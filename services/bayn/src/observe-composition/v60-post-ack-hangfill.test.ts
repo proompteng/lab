@@ -733,6 +733,59 @@ describe('V60 PAPER post-ack hang-fill prevention', () => {
       reason: ExecutionDeadlineReason.UnknownMutation,
     })
 
+    // Pending protective-order cancellation uses the 500ms fast confirmation cadence,
+    // while steady-state protection publication keeps the 5s interval.
+    const cancelPendingDeadline = computeExecutionAdvanceDeadline(
+      {
+        observation: {
+          result: 'SUCCESS',
+          outcome: 'RECOVERED',
+          recoveryAction: 'WAITING',
+          waitReason: 'PROTECTION_CANCEL_PENDING',
+          observedAt: checkAt,
+        },
+        result: {
+          outcome: 'RECOVERED' as const,
+          action: 'WAITING' as const,
+          cycle,
+          observedAt: checkAt,
+          waitReason: 'PROTECTION_CANCEL_PENDING' as const,
+        },
+      },
+      checkAt,
+      DEFAULT_DEADLINE_POLICY,
+      () => undefined,
+    )
+    expect(cancelPendingDeadline).toEqual({
+      at: utcInstantFromEpochMillis(Date.parse(checkAt) + 500),
+      reason: ExecutionDeadlineReason.Protection,
+    })
+    const pubPendingDeadline = computeExecutionAdvanceDeadline(
+      {
+        observation: {
+          result: 'SUCCESS',
+          outcome: 'RECOVERED',
+          recoveryAction: 'WAITING',
+          waitReason: 'PROTECTION_PUBLICATION_PENDING',
+          observedAt: checkAt,
+        },
+        result: {
+          outcome: 'RECOVERED' as const,
+          action: 'WAITING' as const,
+          cycle,
+          observedAt: checkAt,
+          waitReason: 'PROTECTION_PUBLICATION_PENDING' as const,
+        },
+      },
+      checkAt,
+      DEFAULT_DEADLINE_POLICY,
+      () => undefined,
+    )
+    expect(pubPendingDeadline).toEqual({
+      at: utcInstantFromEpochMillis(Date.parse(checkAt) + 5_000),
+      reason: ExecutionDeadlineReason.Protection,
+    })
+
     // Multi-cycle scheduler picks entryExpiryDueAt ahead of executionCloseAt.
     expect(effectiveWaitingDeadlineAt(waitingResult)).toBe(deadlineAt)
 
