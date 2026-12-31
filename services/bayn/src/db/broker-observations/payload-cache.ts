@@ -3,8 +3,6 @@ import { Effect, Metric, Result, Schema } from 'effect'
 import {
   ObservedBrokerSnapshotSchema,
   ObservedBrokerStateSchema,
-  freezeMaterialization,
-  freezeMaterializationEffect,
   freezeVerifiedBrokerObservation,
   freezeVerifiedBrokerObservationEffect,
   isValidObservedBrokerSnapshot,
@@ -12,6 +10,7 @@ import {
   isValidObservedBrokerState,
   observationUnavailable,
 } from '../../broker/alpaca/observed-snapshot'
+import { freezeMaterialization, freezeMaterializationEffect } from '../../immutable-evidence'
 import { yieldToEventLoop } from '../../event-loop-yield'
 import { canonicalHashV1Effect, canonicalHashV1Result, sha256, sha256Effect } from '../../hash'
 import { Sha256Schema, strictParseOptions } from '../../schemas'
