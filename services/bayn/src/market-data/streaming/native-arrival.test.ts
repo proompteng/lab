@@ -1843,3 +1843,174 @@ test('live backfill pressure in fail-incomplete mode bounds max single-commit la
   expect(stalled.ends[0]?.status).toBe('INCOMPLETE')
   expect(stalled.ends[0]!.durableConsumerSequence).toBeLessThan(stalled.ends[0]!.observedConsumerSequence)
 }, 15_000)
+
+test('coalesceLingerMs batches rapid chunks into a single append and flushes immediately on threshold or explicit flush', async () => {
+  // 1. Multiple rapid chunks coalesce into a single append batch when coalesceLingerMs > 0.
+  const coalesced = memoryStore()
+  const batchSizes: number[] = []
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const appended = yield* Deferred.make<void>()
+        const capture = yield* makeNativeArrivalJournal(
+          epoch,
+          {
+            ...coalesced.store,
+            append: (batch) =>
+              coalesced.store.append(batch).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    batchSizes.push(batch.length)
+                  }),
+                ),
+                Effect.tap(() => Deferred.succeed(appended, undefined)),
+              ),
+          },
+          { chunkBytes: 1, queueBytes: 1024 * 1024, overflow: 'fail-incomplete', coalesceLingerMs: 40 },
+        )
+        for (let sequence = 1; sequence <= 5; sequence++) {
+          yield* capture.observe(observation(sequence, `coalesce-${sequence}`))
+        }
+        yield* Deferred.await(appended)
+      }),
+    ),
+  )
+  expect(coalesced.chunks.length).toBe(5)
+  expect(batchSizes[0]).toBeGreaterThanOrEqual(2)
+
+  // 2. Reaching 32 chunks flushes immediately without waiting for a long linger.
+  const thresholdStore = memoryStore()
+  const thresholdBatchSizes: number[] = []
+  const thresholdStartedMs = Date.now()
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const appended = yield* Deferred.make<void>()
+        const capture = yield* makeNativeArrivalJournal(
+          epoch,
+          {
+            ...thresholdStore.store,
+            append: (batch) =>
+              thresholdStore.store.append(batch).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    thresholdBatchSizes.push(batch.length)
+                  }),
+                ),
+                Effect.tap(() => Deferred.succeed(appended, undefined)),
+              ),
+          },
+          { chunkBytes: 1, queueBytes: 4 * 1024 * 1024, overflow: 'fail-incomplete', coalesceLingerMs: 10_000 },
+        )
+        for (let sequence = 1; sequence <= 32; sequence++) {
+          yield* capture.observe(observation(sequence, `threshold-${sequence}`))
+        }
+        yield* Deferred.await(appended)
+      }),
+    ),
+  )
+  expect(Date.now() - thresholdStartedMs).toBeLessThan(3_000)
+  expect(thresholdStore.chunks.length).toBe(32)
+  expect(thresholdBatchSizes[0]).toBe(32)
+
+  // A partial chunk enters asynchronous compression only when explicitly flushed.
+  const flushStore = memoryStore()
+  const flushStartedMs = Date.now()
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const appended = yield* Deferred.make<void>()
+        const capture = yield* makeNativeArrivalJournal(
+          epoch,
+          {
+            ...flushStore.store,
+            append: (batch) =>
+              flushStore.store.append(batch).pipe(Effect.tap(() => Deferred.succeed(appended, undefined))),
+          },
+          {
+            chunkBytes: 256 * 1024,
+            queueBytes: 1024 * 1024,
+            overflow: 'fail-incomplete',
+            coalesceLingerMs: 10_000,
+          },
+        )
+        yield* capture.observe(observation(1, 'immediate-flush'))
+        yield* capture.flush
+        yield* Deferred.await(appended).pipe(Effect.timeout(1_000))
+        yield* Effect.yieldNow
+        expect(capture.status()).toMatchObject({ status: 'RECORDING', durableConsumerSequence: 1 })
+      }),
+    ),
+  )
+  expect(Date.now() - flushStartedMs).toBeLessThan(3_000)
+  expect(flushStore.chunks.length).toBe(1)
+  expect(flushStore.ends[0]).toMatchObject({ status: 'STOPPED', durableConsumerSequence: 1 })
+})
+
+test('a waiting producer wakes the coalescing writer before the next chunk can fit', async () => {
+  const { store, chunks, ends } = memoryStore()
+  const inputs = [observation(1), observation(2)]
+  const first = Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, [nativeArrival(epoch, inputs[0]!)]))
+  const second = Result.getOrThrow(
+    makeNativeArrivalChunk(epoch, 1, first.contentHash, [nativeArrival(epoch, inputs[1]!)]),
+  )
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const capture = yield* makeNativeArrivalJournal(epoch, store, {
+          chunkBytes: 1,
+          queueBytes: first.compressed.byteLength + second.compressed.byteLength - 1,
+          coalesceLingerMs: 10_000,
+        })
+        yield* capture.observe(inputs[0]!)
+        yield* capture.observe(inputs[1]!).pipe(Effect.timeout(1_000))
+        expect(capture.status().durableConsumerSequence).toBe(1)
+      }),
+    ),
+  )
+  expect(chunks.map((chunk) => chunk.contentHash)).toEqual([first.contentHash, second.contentHash])
+  expect(ends[0]).toMatchObject({ status: 'STOPPED', observedConsumerSequence: 2, durableConsumerSequence: 2 })
+})
+
+test('coalescing is bounded by the first pending chunk and shutdown drains the remaining immutable prefix', async () => {
+  const { store, chunks, ends } = memoryStore()
+  const batches: number[][] = []
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const capture = yield* makeNativeArrivalJournal(
+          epoch,
+          {
+            ...store,
+            append: (batch) =>
+              store.append(batch).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    batches.push(batch.map((chunk) => chunk.header.lastConsumerSequence))
+                  }),
+                ),
+              ),
+          },
+          { chunkBytes: 1, queueBytes: 1_000_000, coalesceLingerMs: 50 },
+        )
+        yield* capture.observe(observation(1))
+        yield* TestClock.adjust(49)
+        yield* capture.observe(observation(2))
+        expect(chunks).toHaveLength(0)
+        yield* TestClock.adjust(1)
+        expect(batches).toEqual([[1, 2]])
+        yield* capture.observe(observation(3))
+        expect(capture.status()).toMatchObject({ durableConsumerSequence: 2, observedConsumerSequence: 3 })
+      }),
+    ).pipe(Effect.provide(TestClock.layer())),
+  )
+  expect(batches).toEqual([[1, 2], [3]])
+  expect(chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch)))).toEqual(
+    [1, 2, 3].map((sequence) => nativeArrival(epoch, observation(sequence))),
+  )
+  expect(ends[0]).toMatchObject({
+    status: 'STOPPED',
+    durableConsumerSequence: 3,
+    lastChunkHash: chunks[2]!.contentHash,
+  })
+})

@@ -403,6 +403,8 @@ export const makeCaptureLeaseStore = (
       WHERE account_id = ${accountId} AND generation = ${ticket.generation}
     )`
 
+  // PostgreSQL can answer the per-account max() probes from the latest index entry.
+  // NOT EXISTS with a claim-derived cutoff can instead scan the account's entire history.
   const ticketUnfencedConditions = (ticket: BrokerObservationTicket) => sql`
       account_id = ${accountId} AND source_revision = ${sourceRevision} AND generation = ${ticket.generation}
         AND (poll_started_at IS NULL OR poll_started_at <= ${ticket.startedAt}::timestamptz)
