@@ -346,6 +346,7 @@ export const projectionWorkerProgram = (
               chunkBytes: 256 * 1024,
               queueBytes: 256 * 1024 * 1024,
               overflow: 'fail-incomplete',
+              coalesceLingerMs: 50,
               finalizerTimeoutMs: Math.min(30_000, Math.max(10_000, captureConfig.database.operationTimeoutMs)),
             })
           })
