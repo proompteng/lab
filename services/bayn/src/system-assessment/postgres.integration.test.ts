@@ -711,7 +711,13 @@ postgres('PostgreSQL prospective system qualification', () => {
     })
     const beforeEngineMigration = await runtime.runPromise(retainedOperationalHistory)
     await runtime.runPromise(postgresMigrations)
-    expect(await runtime.runPromise(retainedOperationalHistory)).toEqual(beforeEngineMigration)
+    expect(await runtime.runPromise(retainedOperationalHistory)).toEqual({
+      ...beforeEngineMigration,
+      registrations: beforeEngineMigration.registrations.map((row) => ({
+        ...row,
+        controller_plan_hash: prospective.obligations.configuration.controllerPlanHash,
+      })),
+    })
     const postMigrationCompact = { ...compact, asOf: await runtime.runPromise(databaseNow) }
     const postMigrationStored = await runtime.runPromise(
       asApplication(persistOperationalSourceCut(postMigrationCompact)),
@@ -1727,7 +1733,13 @@ postgres('PostgreSQL prospective system qualification', () => {
       })
       const before = await runtime.runPromise(snapshot)
       await runtime.runPromise(postgresMigrations)
-      expect(await runtime.runPromise(snapshot)).toEqual(before)
+      expect(await runtime.runPromise(snapshot)).toEqual({
+        ...before,
+        registrations: before.registrations.map((row) => ({
+          ...row,
+          controller_plan_hash: retained.obligations.configuration.controllerPlanHash,
+        })),
+      })
       expect(await runtime.runPromise(readSystemRegistration(hash))).toEqual(retained)
       expect(await runtime.runPromise(readPersistedSystemAssessment(original.assessmentHash))).toEqual(original)
       expect(Result.getOrThrow(evaluateSystemAssessment(input, f.verifiedSources, version))).toEqual(original)
@@ -3290,6 +3302,83 @@ postgres('PostgreSQL prospective system qualification', () => {
     return { registered, definition, account, opens }
   }
 
+  const controllerCompletion = (planHash: string, at: string) => ({
+    schemaVersion: 1 as const,
+    controllerKey: sha256('identity'),
+    planHash,
+    active: true,
+    epoch: 1,
+    nextSequence: 1,
+    lastSequence: 0,
+    lastOutcome: ExecutionControllerOutcome.Waiting,
+    lastReceiptHash: sha256('independently witnessed completion'),
+    completedAt: at,
+    nextDueAt: new Date(Date.parse(at) + 30_000).toISOString(),
+    lastPass: { result: 'SUCCESS' as const, outcome: 'WINDOW_CLOSED' as const, observedAt: at },
+  })
+
+  test('a queued stale generation cannot witness the winning commit and duplicate retries witness it once', async () => {
+    const { registered } = await activeEvaluation()
+    const planHash = registered.registration.obligations.configuration.controllerPlanHash
+    if (planHash === null) throw new Error('Missing controller plan')
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const store = yield* ExecutionControllerStatusStore
+        const sql = yield* PgClient.PgClient
+        const status = { ...controllerCompletion(planHash, yield* databaseNow), epoch: 2 }
+        const entered = yield* Deferred.make<number>()
+        const release = yield* Deferred.make<void>()
+        const writer = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const [row] = yield* sql<{ pid: number }>`SELECT pg_backend_pid() AS pid`
+              expect((yield* store.project(status))._tag).toBe('Applied')
+              yield* Deferred.succeed(entered, row!.pid)
+              yield* Deferred.await(release)
+            }),
+          )
+          .pipe(Effect.forkScoped({ startImmediately: true }))
+        const writerPid = yield* Deferred.await(entered).pipe(Effect.timeout('5 seconds'))
+        const stale = yield* store
+          .project({ ...status, epoch: 1, lastReceiptHash: sha256('retired completion') })
+          .pipe(Effect.forkScoped({ startImmediately: true }))
+        let blocked = false
+        for (let attempt = 0; attempt < 100 && !blocked; attempt += 1) {
+          const [row] = yield* sql<{ waiting: boolean }>`SELECT EXISTS (
+            SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+              AND ${writerPid}::integer = ANY(pg_blocking_pids(pid))
+          ) AS waiting`
+          blocked = row?.waiting === true
+          if (!blocked) yield* Effect.sleep('5 millis')
+        }
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.join(writer)
+        expect(blocked).toBe(true)
+        expect((yield* Fiber.join(stale))._tag).toBe('Stale')
+        const pending = sql`SELECT source_hash FROM system_pending_evidence`
+        expect(yield* pending).toEqual([{ source_hash: status.lastReceiptHash }])
+        expect(yield* readSystemDurableObservations(registered.registrationHash)).toEqual([])
+
+        const retries = yield* Effect.all(
+          [asApplication(store.project(status)), asApplication(store.project(status))],
+          { concurrency: 2 },
+        )
+        expect(retries.map((retry) => retry._tag)).toEqual(['Replayed', 'Replayed'])
+        expect(yield* pending).toEqual([])
+        expect(yield* readSystemDurableObservations(registered.registrationHash)).toEqual([
+          expect.objectContaining({ kind: 'CONTROLLER', sourceHash: status.lastReceiptHash }),
+        ])
+        const tuple = sql`SELECT ctid::text, xmin::text FROM execution_controller_status`
+        const beforeRetry = yield* tuple
+        expect((yield* store.project(status))._tag).toBe('Replayed')
+        expect(yield* tuple).toEqual(beforeRetry)
+        expect(yield* sql`SELECT count(*)::integer AS count FROM execution_controller_observations`).toEqual([
+          { count: 1 },
+        ])
+      }).pipe(Effect.scoped, Effect.provide(ExecutionControllerStatusStoreLive)),
+    )
+  }, 15_000)
+
   test('projection witnesses its committed completion without waiting for the next controller tick', async () => {
     const { registered } = await activeEvaluation()
     const planHash = registered.registration.obligations.configuration.controllerPlanHash
@@ -3299,20 +3388,7 @@ postgres('PostgreSQL prospective system qualification', () => {
         const store = yield* ExecutionControllerStatusStore
         const sql = yield* PgClient.PgClient
         const at = yield* databaseNow
-        const status = {
-          schemaVersion: 1 as const,
-          controllerKey: sha256('identity'),
-          planHash,
-          active: true,
-          epoch: 1,
-          nextSequence: 1,
-          lastSequence: 0,
-          lastOutcome: ExecutionControllerOutcome.Waiting,
-          lastReceiptHash: sha256('independently witnessed completion'),
-          completedAt: at,
-          nextDueAt: new Date(Date.parse(at) + 30_000).toISOString(),
-          lastPass: { result: 'SUCCESS' as const, outcome: 'WINDOW_CLOSED' as const, observedAt: at },
-        }
+        const status = controllerCompletion(planHash, at)
         expect((yield* store.project(status))._tag).toBe('Applied')
         const first = yield* readSystemDurableObservations(registered.registrationHash)
         const witness = first.find((row) => row.kind === 'CONTROLLER' && row.sourceHash === status.lastReceiptHash)

@@ -426,16 +426,22 @@ const project = (
         `
       }
 
+      // Bound the JSON checks to the existing (controller_key, recorded_at) index range,
+      // including when a missing receipt would otherwise cause a descending full scan.
       const lookupCommittedOrdersRef = (lastReceiptHash: string, lastSequence: number) =>
         sql<Record<string, unknown>>`
+          WITH recent AS MATERIALIZED (
+            SELECT observation_id, orders_source_id, orders_sha256, status
+            FROM execution_controller_observations
+            WHERE controller_key = ${status.controllerKey}
+              AND recorded_at >= statement_timestamp() - interval '10 seconds'
+              AND orders_sha256 IS NOT NULL
+          )
           SELECT
             COALESCE(o.orders_source_id, o.observation_id)::text AS "ordersSourceId",
             encode(o.orders_sha256, 'hex') AS "ordersSha256Hex"
-          FROM execution_controller_observations AS o
-          WHERE o.controller_key = ${status.controllerKey}
-            AND o.recorded_at >= clock_timestamp() - interval '10 seconds'
-            AND o.orders_sha256 IS NOT NULL
-            AND o.status->>'last_receipt_hash' = ${lastReceiptHash}
+          FROM recent AS o
+          WHERE o.status->>'last_receipt_hash' = ${lastReceiptHash}
             AND o.status->>'last_sequence' = ${String(lastSequence)}
           ORDER BY o.observation_id DESC
           LIMIT 1
@@ -516,17 +522,24 @@ const project = (
         }),
       )
     }),
-    // Witness pending system evidence for the committed status without issuing a no-op self-UPDATE on execution_controller_status.
+    // Only the status trigger can witness a committed source. Keep its exact row fence
+    // on retries, but avoid rewriting the status when there is nothing due for the plan.
     Effect.tap(({ projection, needsWitness }) =>
       !needsWitness || projection._tag === 'Stale' || !executionControllerStatusHasCompletion(projection.status)
         ? Effect.void
-        : sql`SELECT witness_committed_system_evidence_for_status(
-            ${projection.status.controllerKey},
-            ${projection.status.planHash},
-            ${projection.status.epoch},
-            ${projection.status.nextSequence},
-            ${projection.status.lastReceiptHash}
-          )`.pipe(Effect.asVoid),
+        : sql`UPDATE execution_controller_status SET last_receipt_hash = last_receipt_hash
+          WHERE controller_key = ${projection.status.controllerKey} AND plan_hash = ${projection.status.planHash}
+            AND epoch = ${projection.status.epoch} AND next_sequence = ${projection.status.nextSequence}
+            AND active = ${projection.status.active} AND last_receipt_hash = ${projection.status.lastReceiptHash}
+            AND EXISTS (
+              SELECT 1 FROM system_pending_evidence AS pending
+              JOIN system_qualification_registrations AS registration USING (registration_hash)
+              WHERE registration.controller_plan_hash = ${projection.status.planHash}
+                AND registration.first_open_at <= statement_timestamp()
+                AND registration.last_close_at >= statement_timestamp() - interval '1 day'
+                AND pending.source_at <= statement_timestamp()
+                AND system_evidence_source_committed(pending.xmin)
+            )`.pipe(Effect.asVoid),
     ),
     Effect.map(({ projection }) => projection),
     Effect.mapError((cause) => classifyCause('project', cause)),
