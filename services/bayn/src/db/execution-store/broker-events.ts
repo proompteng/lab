@@ -218,31 +218,33 @@ export const makeBrokerEventInterpreter = (
     brokerOrderIds.length === 0
       ? Effect.succeed([])
       : sql<Record<string, unknown>>`
-          WITH ranked_orders AS (
+          SELECT
+            latest.event_id, latest.content_hash, latest.broker_order_id,
+            latest.source_event_id, latest.source_sequence, latest.broker_updated_at
+          FROM (SELECT DISTINCT unnest(${brokerOrderIds}::text[]) AS broker_order_id) AS target
+          CROSS JOIN LATERAL (
             SELECT
-              observed_order.event_id,
+              event.event_id,
+              event.normalized_content_hash AS content_hash,
               observed_order.broker_order_id,
-              observed_order.broker_updated_at,
-              dense_rank() OVER (
-                PARTITION BY observed_order.broker_order_id
-                ORDER BY observed_order.broker_updated_at COLLATE "C" DESC
-              ) AS version_rank
-            FROM orders AS observed_order
-            WHERE observed_order.account_id = ${accountId}
-              AND observed_order.broker_order_id = ANY(${brokerOrderIds}::text[])
-          )
-          SELECT DISTINCT ON (observed_order.broker_order_id)
-            event.event_id, event.normalized_content_hash AS content_hash,
-            observed_order.broker_order_id, event.source_event_id,
-            event.source_sequence::text AS source_sequence, observed_order.broker_updated_at
-          FROM ranked_orders AS observed_order
-          JOIN broker_events AS event ON event.event_id = observed_order.event_id
-          WHERE observed_order.version_rank = 1
-            AND event.broker = ${broker}
-            AND event.account_id = ${accountId}
-            AND event.event_kind = 'ORDER'
-          ORDER BY observed_order.broker_order_id, observed_order.broker_updated_at COLLATE "C" DESC,
-            event.source_sequence DESC, event.event_id COLLATE "C" DESC
+              event.source_event_id,
+              event.source_sequence::text AS source_sequence,
+              observed_order.broker_updated_at
+            FROM (
+              SELECT event_id, broker_order_id, broker_updated_at
+              FROM orders
+              WHERE account_id = ${accountId} AND broker_order_id = target.broker_order_id
+              ORDER BY broker_updated_at COLLATE "C" DESC
+              FETCH FIRST 1 ROW WITH TIES
+            ) AS observed_order
+            JOIN broker_events AS event ON event.event_id = observed_order.event_id
+            WHERE event.broker = ${broker}
+              AND event.account_id = ${accountId}
+              AND event.event_kind = 'ORDER'
+            ORDER BY event.source_sequence DESC, event.event_id COLLATE "C" DESC
+            LIMIT 1
+          ) AS latest
+          ORDER BY latest.broker_order_id
         `.pipe(Effect.flatMap(decodeCurrentOrderVersionRows))
 
   const readCompleteHistoryFingerprints = (broker: Broker, accountId: string) =>
@@ -652,15 +654,17 @@ export const makeBrokerEventInterpreter = (
                 FROM orders
                 WHERE account_id = ${first.accountId}
               ),
-              order_check AS MATERIALIZED (
+              -- Keep every input, including missing orders, in the aggregate. Joining these results
+              -- back to unnest can turn into a quadratic nested loop under a generic prepared plan.
+              order_check AS (
                 SELECT
-                  o.broker_order_id,
+                  io.broker_order_id, io.source_event_id, io.content_hash, io.source_timestamp,
                   max(o.broker_updated_at COLLATE "C") AS max_updated_at,
                   count(*) FILTER (WHERE o.broker_updated_at = io.source_timestamp) AS exact_ts_count,
                   min(o.event_id) FILTER (WHERE o.broker_updated_at = io.source_timestamp) AS exact_ts_event_id
-                FROM acc_orders AS o
-                JOIN inp_orders AS io ON io.broker_order_id = o.broker_order_id
-                GROUP BY o.broker_order_id
+                FROM inp_orders AS io
+                LEFT JOIN acc_orders AS o ON o.broker_order_id = io.broker_order_id
+                GROUP BY io.broker_order_id, io.source_event_id, io.content_hash, io.source_timestamp
               ),
               acc_fills AS MATERIALIZED (
                 SELECT ctid, xmin, cmin, event_id
@@ -686,17 +690,16 @@ export const makeBrokerEventInterpreter = (
                 NULL::text AS tx_fp,
                 NULL::text AS rcpt_fp,
                 NULL::text AS events_fp
-              FROM inp_orders AS io
+              FROM order_check AS io
               LEFT JOIN ev_history AS ev ON ev.source_event_id = io.source_event_id
-              LEFT JOIN order_check AS oc ON oc.broker_order_id = io.broker_order_id
               WHERE ev.event_id IS NULL
                  OR length(ev.event_id) <> 64
                  OR ltrim(ev.event_id, '0123456789abcdef') <> ''
                  OR ev.event_kind <> 'ORDER'
                  OR ev.normalized_content_hash <> io.content_hash
-                 OR oc.exact_ts_count IS DISTINCT FROM 1
-                 OR oc.max_updated_at IS DISTINCT FROM io.source_timestamp
-                 OR oc.exact_ts_event_id IS DISTINCT FROM ev.event_id
+                 OR io.exact_ts_count IS DISTINCT FROM 1
+                 OR io.max_updated_at IS DISTINCT FROM io.source_timestamp
+                 OR io.exact_ts_event_id IS DISTINCT FROM ev.event_id
               UNION ALL
               SELECT
                 'FILL'::text AS kind,
