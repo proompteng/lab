@@ -418,26 +418,31 @@ export const makeCaptureLeaseStore = (
           WHERE account_id = ${accountId}
             AND admitted_at >= (SELECT mutation_cutoff_at FROM capture_claim)
         )
-        AND NOT COALESCE((
-          SELECT max(requested_at) FROM native_protection_cancel_commands
+        AND NOT EXISTS (
+          SELECT 1 FROM native_protection_cancel_commands
           WHERE account_id = ${accountId}
-        ) >= (SELECT mutation_cutoff_at FROM capture_claim), false)
-        AND NOT COALESCE((
-          SELECT max(observed_at) FROM native_protection_cancel_receipts
+            AND requested_at >= (SELECT mutation_cutoff_at FROM capture_claim)
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM native_protection_cancel_receipts
           WHERE account_id = ${accountId}
-        ) >= (SELECT mutation_cutoff_at FROM capture_claim), false)
-        AND NOT COALESCE((
-          SELECT max(observed_at) FROM broker_events
+            AND observed_at >= (SELECT mutation_cutoff_at FROM capture_claim)
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM broker_events
           WHERE account_id = ${accountId}
-        ) > ${ticket.startedAt}::timestamptz, false)
-        AND NOT COALESCE((
-          SELECT max(recorded_at) FROM broker_source_events
+            AND observed_at > ${ticket.startedAt}::timestamptz
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM broker_source_events
           WHERE account_id = ${accountId}
-        ) > (SELECT claimed_at FROM capture_claim), false)
-        AND NOT COALESCE((
-          SELECT max(recorded_at) FROM broker_activity_events
+            AND recorded_at > (SELECT claimed_at FROM capture_claim)
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM broker_activity_events
           WHERE account_id = ${accountId}
-        ) > (SELECT claimed_at FROM capture_claim), false)`
+            AND recorded_at > (SELECT claimed_at FROM capture_claim)
+        )`
 
   const isTicketUnfenced = (ticket: BrokerObservationTicket): Effect.Effect<boolean, BrokerReadError> =>
     runBrokerObservationStore(
