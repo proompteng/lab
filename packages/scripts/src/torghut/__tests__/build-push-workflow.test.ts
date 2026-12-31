@@ -4,6 +4,8 @@ import { join } from 'node:path'
 
 import { describe, expect, it } from 'bun:test'
 
+import { matchesPaths } from '../../ci/affected-inputs'
+
 const workflow = readFileSync(
   new URL('../../../../../.github/workflows/torghut-build-push.yaml', import.meta.url),
   'utf8',
@@ -18,6 +20,10 @@ const wsWorkflow = readFileSync(
 )
 const hyperliquidFeedWorkflow = readFileSync(
   new URL('../../../../../.github/workflows/torghut-hyperliquid-feed-build-push.yaml', import.meta.url),
+  'utf8',
+)
+const webullFeedWorkflow = readFileSync(
+  new URL('../../../../../.github/workflows/torghut-webull-feed-build-push.yaml', import.meta.url),
   'utf8',
 )
 const notebookWorkflow = readFileSync(
@@ -58,6 +64,7 @@ const pushPathPatterns = (source: string): string[] => {
 
 const torghutCoBuildPaths = [
   'services/torghut/**',
+  '!services/torghut/tests/**',
   'packages/scripts/src/torghut/**',
   '!packages/scripts/src/torghut/__tests__/**',
   '!packages/scripts/src/torghut/**/*.test.ts',
@@ -67,9 +74,17 @@ const torghutCoBuildPaths = [
   'services/dorvud/settings.gradle.kts',
   'services/dorvud/build.gradle.kts',
   'services/dorvud/platform/**',
+  '!services/dorvud/platform/src/test/**',
+  '!services/dorvud/platform/README.md',
   'services/dorvud/technical-analysis/**',
+  '!services/dorvud/technical-analysis/src/test/**',
+  '!services/dorvud/technical-analysis/README.md',
   'services/dorvud/technical-analysis-flink/**',
+  '!services/dorvud/technical-analysis-flink/src/test/**',
+  '!services/dorvud/technical-analysis-flink/README.md',
   'services/dorvud/websockets/**',
+  '!services/dorvud/websockets/src/test/**',
+  '!services/dorvud/websockets/README.md',
   'services/signal-publisher/**',
   'nix/images/torghut.nix',
   'nix/images/torghut-notebook.nix',
@@ -85,12 +100,12 @@ const torghutCoBuildPaths = [
   'flake.nix',
   'flake.lock',
   'bun.lock',
-  '**/package.json',
   'bunfig.toml',
   '.npmrc',
   'patches/**',
   'package.json',
   'argocd/applications/torghut/**',
+  '!argocd/applications/torghut/**/README.md',
   'argocd/applications/torghut-options/**',
   'argocd/applications/torghut-hyperliquid-runtime/**',
 ] as const
@@ -99,6 +114,57 @@ describe('torghut build-push workflow', () => {
   it('uses one co-build trigger union for every Torghut Warehouse image', () => {
     for (const source of [workflow, notebookWorkflow, taWorkflow, wsWorkflow, signalPublisherWorkflow]) {
       expect(pushPathPatterns(source).sort()).toEqual([...torghutCoBuildPaths].sort())
+    }
+  })
+
+  it('excludes test-only and unpackaged README inputs from Torghut cohort and feed builds', () => {
+    for (const source of [workflow, notebookWorkflow, taWorkflow, wsWorkflow, signalPublisherWorkflow]) {
+      const patterns = pushPathPatterns(source)
+      for (const excluded of [
+        'services/torghut/tests/test_decision.py',
+        'services/dorvud/platform/src/test/kotlin/ai/proompteng/dorvud/platform/PlatformTest.kt',
+        'services/dorvud/platform/README.md',
+        'services/dorvud/technical-analysis/src/test/kotlin/ai/proompteng/dorvud/ta/TaTest.kt',
+        'services/dorvud/technical-analysis/README.md',
+        'services/dorvud/technical-analysis-flink/src/test/kotlin/ai/proompteng/dorvud/ta/FlinkTest.kt',
+        'services/dorvud/technical-analysis-flink/README.md',
+        'services/dorvud/websockets/src/test/kotlin/ai/proompteng/dorvud/ws/WsTest.kt',
+        'services/dorvud/websockets/README.md',
+        'argocd/applications/torghut/ta/README.md',
+        'apps/landing/package.json',
+      ]) {
+        expect(matchesPaths(excluded, patterns), excluded).toBe(false)
+      }
+      for (const included of [
+        'services/torghut/README.md',
+        'services/torghut/app/main.py',
+        'services/dorvud/websockets/src/main/kotlin/ai/proompteng/dorvud/ws/Main.kt',
+        'services/signal-publisher/package.json',
+        'package.json',
+      ]) {
+        expect(matchesPaths(included, patterns), included).toBe(true)
+      }
+    }
+
+    for (const [source, feed] of [
+      [hyperliquidFeedWorkflow, 'hyperliquid-feed'],
+      [webullFeedWorkflow, 'webull-feed'],
+    ] as const) {
+      const patterns = pushPathPatterns(source)
+      for (const excluded of [
+        'services/dorvud/platform/src/test/kotlin/PlatformTest.kt',
+        'services/dorvud/platform/README.md',
+        `services/dorvud/${feed}/src/test/kotlin/FeedTest.kt`,
+        `services/dorvud/${feed}/README.md`,
+      ]) {
+        expect(matchesPaths(excluded, patterns), `${feed}:${excluded}`).toBe(false)
+      }
+      for (const included of [
+        'services/dorvud/platform/src/main/kotlin/Platform.kt',
+        `services/dorvud/${feed}/src/main/kotlin/Feed.kt`,
+      ]) {
+        expect(matchesPaths(included, patterns), `${feed}:${included}`).toBe(true)
+      }
     }
   })
 

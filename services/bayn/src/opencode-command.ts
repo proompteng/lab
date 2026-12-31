@@ -3,7 +3,7 @@ import { createServer } from 'node:http'
 import { NodeHttpClient, NodeHttpServer, NodeRuntime, NodeServices } from '@effect/platform-node'
 import { Config, Context, Effect, Layer, Logger, Redacted } from 'effect'
 
-import { JevHttpClientLive } from './jev/http'
+import { OpenCodeHttpClientLive } from './opencode/http'
 import { HttpClient } from 'effect/http'
 import { GitSourceRevisionSchema } from './schemas'
 import { serveOpenCode } from './opencode/server'
@@ -13,7 +13,7 @@ export const openCodeServerProgram = Effect.gen(function* () {
   const sourceRevision = yield* Config.schema(GitSourceRevisionSchema, 'OPENCODE_CODE_REVISION')
   const proxy = yield* Config.NonEmptyString('BAYN_EGRESS_PROXY')
   const binary = yield* Config.NonEmptyString('BAYN_OPENCODE_BINARY').pipe(Config.withDefault('/bin/opencode'))
-  const upstream = Context.get(yield* Layer.build(JevHttpClientLive(proxy)), HttpClient.HttpClient)
+  const upstream = Context.get(yield* Layer.build(OpenCodeHttpClientLive(proxy)), HttpClient.HttpClient)
   return yield* serveOpenCode({ sourceRevision, proxy, binary }, upstream)
 }).pipe(Effect.scoped)
 

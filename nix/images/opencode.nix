@@ -15,6 +15,25 @@ let
   depsHash = import ./bayn-deps-hash.nix;
   researchRoot = import ./bayn-runtime-root.nix {
     inherit pkgs lib repoRoot dependencySource depsHash bun nodejs;
+    sourcePaths = [
+      "services/bayn/package.json"
+      "services/bayn/tsconfig.json"
+      "services/bayn/src/hash.ts"
+      "services/bayn/src/immutable-evidence.ts"
+      "services/bayn/src/instruments.ts"
+      "services/bayn/src/internal-brand.ts"
+      "services/bayn/src/jev/instructions-contract.ts"
+      "services/bayn/src/opencode"
+      "services/bayn/src/opencode-command.ts"
+      "services/bayn/src/proxy-url.ts"
+      "services/bayn/src/quantity.ts"
+      "services/bayn/src/research-inference/client.ts"
+      "services/bayn/src/research-inference/contract.ts"
+      "services/bayn/src/research-inference/test-support.ts"
+      "services/bayn/src/research-inference/verify.ts"
+      "services/bayn/src/schemas.ts"
+      "services/bayn/tools/ci/test-native-process-diagnostics.ts"
+    ];
     buildCommands = [
       ''
         opencode_test_tmpdir="$TMPDIR"

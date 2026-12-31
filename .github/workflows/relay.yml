@@ -33,7 +33,6 @@ on:
       - 'proto/proompteng/authz/**'
       - 'proto/proompteng/relay/**'
       - 'argocd/applications/relay/**'
-      - 'argocd/applicationsets/platform.yaml'
       - 'flake.nix'
       - 'flake.lock'
       - nix/packages/relay.nix

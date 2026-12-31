@@ -18,8 +18,9 @@ import {
   StrictNonEmptyStringSchema as NonEmptyString,
   strictParseOptions as StrictParseOptions,
 } from '../schemas'
+import { decodeBrokerProxyUrl, type InvalidBrokerProxyUrlFailure } from '../proxy-url'
 
-export { BrokerProvider }
+export { BrokerProvider, decodeBrokerProxyUrl }
 
 export const alpacaSandboxBaseUrl = 'https://paper-api.alpaca.markets' as const
 export const alpacaLiveBaseUrl = 'https://api.alpaca.markets' as const
@@ -87,10 +88,7 @@ export type BrokerConnectionDecodeFailure =
       readonly _tag: 'InvalidBrokerIdentity'
       readonly cause: BrokerIdentityConstructionFailure
     }
-  | {
-      readonly _tag: 'InvalidBrokerProxyUrl'
-      readonly reason: 'INVALID_URL' | 'HTTP_OR_HTTPS_REQUIRED' | 'CREDENTIALS_FORBIDDEN' | 'ORIGIN_REQUIRED'
-    }
+  | InvalidBrokerProxyUrlFailure
 
 const decodeBrokerConnectionMaterial = Schema.decodeUnknownResult(BrokerConnectionMaterialSchema, StrictParseOptions)
 
@@ -139,29 +137,6 @@ const validateEndpointPairing = (
         approvedBaseUrl,
       })
 }
-
-const invalidBrokerProxyUrl = (
-  reason: Extract<BrokerConnectionDecodeFailure, { readonly _tag: 'InvalidBrokerProxyUrl' }>['reason'],
-): Extract<BrokerConnectionDecodeFailure, { readonly _tag: 'InvalidBrokerProxyUrl' }> => ({
-  _tag: 'InvalidBrokerProxyUrl',
-  reason,
-})
-
-export const decodeBrokerProxyUrl = (
-  value: string,
-): Result.Result<string, Extract<BrokerConnectionDecodeFailure, { readonly _tag: 'InvalidBrokerProxyUrl' }>> =>
-  Result.flatMap(parseUrl(value), (url) => {
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-      return Result.fail(invalidBrokerProxyUrl('HTTP_OR_HTTPS_REQUIRED'))
-    }
-    if (url.username !== '' || url.password !== '') {
-      return Result.fail(invalidBrokerProxyUrl('CREDENTIALS_FORBIDDEN'))
-    }
-    if (url.pathname !== '/' || url.search !== '' || url.hash !== '') {
-      return Result.fail(invalidBrokerProxyUrl('ORIGIN_REQUIRED'))
-    }
-    return Result.succeed(url.origin)
-  }).pipe(Result.mapError((failure) => (failure === 'INVALID_URL' ? invalidBrokerProxyUrl(failure) : failure)))
 
 const invalidCredentials = (
   key: Redacted.Redacted<string>,

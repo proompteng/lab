@@ -9,6 +9,11 @@
   buildCommands,
   runtimeInstallPhase,
   disallowedReferences ? [ ],
+  sourcePaths ? [
+    "services/bayn"
+    "docs/bayn/jev-migration-acceptance-v2.json"
+    "services/dorvud/technical-analysis/src/main/resources/schemas/ta-signals.avsc"
+  ],
 }:
 
 let
@@ -31,11 +36,6 @@ let
     rel: type:
     rel == researchTypecheckAsset
     || (type == "directory" && lib.hasPrefix "${rel}/" researchTypecheckAsset);
-  sourcePaths = [
-    "services/bayn"
-    "docs/bayn/jev-migration-acceptance-v2.json"
-    "services/dorvud/technical-analysis/src/main/resources/schemas/ta-signals.avsc"
-  ];
   runtimeSource = lib.cleanSourceWith {
     src = repoRoot;
     filter = path: type:
