@@ -105,7 +105,12 @@ export interface StreamingProjection {
   >
   readonly rejections: ReadonlyMap<
     string,
-    readonly { readonly availableAtMs: number; readonly offset: string; readonly reason: string }[]
+    readonly {
+      readonly availableAtMs: number
+      readonly offset: string
+      readonly reason: string
+      readonly symbol?: string
+    }[]
   >
 }
 export const emptyStreamingProjection = (
@@ -274,11 +279,16 @@ const reject = (
   record: KafkaMarketRecord,
   availableAtMs: number,
   reason: string,
+  symbol?: string,
 ): StreamingProjection => {
   const key = topicPartitionKey(record.topic, record.partition)
   const existing = state.rejections.get(key)
   const discarded = existing !== undefined && existing.length >= 256 ? existing[existing.length - 256] : undefined
-  const history = appendBoundedHistory(existing, { availableAtMs, offset: record.offset, reason }, 256)
+  const history = appendBoundedHistory(
+    existing,
+    { availableAtMs, offset: record.offset, reason, ...(symbol === undefined ? {} : { symbol }) },
+    256,
+  )
   let discardedRejectionsThroughMs = state.discardedRejectionsThroughMs
   if (discarded !== undefined) {
     const previousDiscarded = discardedRejectionsThroughMs.get(key)
@@ -495,7 +505,7 @@ const incorporateDecodedRecord = (
       (record.timestampMs !== undefined &&
         (!Number.isSafeInteger(record.timestampMs) || Math.abs(record.timestampMs - feature.computedAtMs) > 5000))
     )
-      return reject(state, record, availableAtMs, 'identity-or-availability')
+      return reject(state, record, availableAtMs, 'identity-or-availability', material.symbol)
     const existing = state.features.get(material.symbol) ?? []
     if (existing.some((entry) => entry.value.featureId === feature.featureId)) return state
     const incoming: ObservedFeature = {
@@ -523,7 +533,7 @@ const incorporateDecodedRecord = (
     (!(eventAt.length === ingestedAt.length && eventAt <= ingestedAt) &&
       ingestedAtNanos + clockSkewAllowanceNanos < intradayInstantNanos(eventAt))
   )
-    return reject(state, record, availableAtMs, 'availability')
+    return reject(state, record, availableAtMs, 'availability', event.value.symbol)
   switch (event.kind) {
     case RawMarketEventKind.Bar: {
       const bar = isFrozenEvidence(event.value)
