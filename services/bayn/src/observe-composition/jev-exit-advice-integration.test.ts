@@ -1804,16 +1804,16 @@ describe('Jev exit advice integration with position protection', () => {
       return { res, cancels }
     }
 
-    // First pass: INTC scans once (non-actionable), NFLX consults once (HOLD).
+    // One completed cut covers INTC (non-actionable) and NFLX (HOLD).
     await execPass('2026-09-04T15:17:05.000Z')
     expect(jevCalls).toBe(1)
-    expect(basketReads.length).toBe(2)
+    expect(basketReads).toEqual(['2026-09-04T15:17:05.000Z'])
 
     // Subsequent passes in the same minute: INTC cached (0 scans), NFLX on cooldown (0 scans).
     await execPass('2026-09-04T15:17:15.000Z')
     await execPass('2026-09-04T15:17:25.000Z')
     expect(jevCalls).toBe(1)
-    expect(basketReads.length).toBe(2)
+    expect(basketReads).toEqual(['2026-09-04T15:17:05.000Z'])
 
     // Mandatory closeDue remains completely independent and cancels immediately without Jev call.
     const closing = await execPass('2026-09-04T15:17:35.000Z', true)
