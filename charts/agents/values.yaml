@@ -242,13 +242,11 @@ agentsShell:
     config: []
     extra: []
   workspace:
-    enabled: true
     root: /workspace
     repository: ''
     origin: ''
     checkoutPath: ''
     baseBranch: main
-    volumeMode: persistentVolumeClaim
     existingClaim: ''
     claimName: ''
     accessModes:

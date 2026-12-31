@@ -20,6 +20,7 @@ resources:
   - codex-auth-refresher.yaml
   - colab-mcp-adc-externalsecret.yaml
   - workspace-cache-daemonset.yaml
+  - retained-agents-shell-workspace.yaml
   - hf-router-token-sealedsecret.yaml
   - agents-shell-tunnel-runtime-sealedsecret.yaml
   - agents-shell-tunnel-deployment.yaml
@@ -193,7 +194,11 @@ patches:
           spec:
             containers:
               - name: agents-shell
+                securityContext:
+                  readOnlyRootFilesystem: true
                 volumeMounts:
+                  - name: scratch
+                    mountPath: /tmp
                   - name: agent-run-submit
                     mountPath: /var/run/secrets/agent-run-submit
                     readOnly: true
@@ -207,6 +212,16 @@ patches:
                     mountPath: /var/run/secrets/agents-shell-paperless
                     readOnly: true
             volumes:
+              - name: scratch
+                ephemeral:
+                  volumeClaimTemplate:
+                    spec:
+                      storageClassName: ssd
+                      accessModes:
+                        - ReadWriteOnce
+                      resources:
+                        requests:
+                          storage: 64Gi
               - name: agent-run-submit
                 projected:
                   defaultMode: 0440
