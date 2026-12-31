@@ -1,4 +1,4 @@
-import { Duration, Effect, Option, Result } from 'effect'
+import { Duration, Effect, Option, Result, Stream } from 'effect'
 
 import { PositionSide } from '../broker/alpaca/model'
 import { verifyProtectionGroup } from '../broker/alpaca/protection-group'
@@ -9,6 +9,7 @@ import {
   isAlpacaWorkingLegStatus,
 } from '../broker/alpaca/wire-adapters'
 import type { AutonomousCycle } from '../cycle/model'
+import type { OperationalError } from '../errors'
 import { be30Config, be30ConfigForProtocol, be30CostBuffer, makeBe30Command } from '../execution/be30'
 import { computeCausalPeakFavorablePriceMicros } from '../execution/breakeven-ratchet'
 import {
@@ -336,23 +337,30 @@ export const advanceBe30Batch = (
   replace: Parameters<typeof dispatchBe30>[0]['replace'],
 ) =>
   Effect.gen(function* () {
-    // Market data failures are local to a position. Do not intercept defects,
-    // interruption, invalid contracts or a failure from a broker dispatch.
-    const preparations = yield* Effect.forEach(
-      candidates,
-      (candidate) =>
-        prepareBe30(candidate).pipe(
-          Effect.annotateLogs({ symbol: candidate.group.symbol, intentId: candidate.group.intentId }),
-          Effect.catchTag('OperationalError', Effect.succeed),
-        ),
-      { concurrency: 4 },
+    if (candidates.length === 0) return undefined
+    let readError: OperationalError | undefined
+    let reconciliation: PostMutationReconciliation | undefined
+    yield* Stream.fromIterable(candidates).pipe(
+      Stream.mapEffect(
+        (candidate) =>
+          prepareBe30(candidate).pipe(
+            Effect.annotateLogs({ symbol: candidate.group.symbol, intentId: candidate.group.intentId }),
+            Effect.catchTag('OperationalError', Effect.succeed),
+          ),
+        { concurrency: 4 },
+      ),
+      Stream.runForEachWhile((prepared) =>
+        Effect.gen(function* () {
+          if (prepared._tag === 'OperationalError') readError ??= prepared
+          if (prepared._tag !== 'Ready') return true
+          const outcome = yield* dispatchBe30({ prepared, replace })
+          if (outcome._tag !== 'Triggered') return true
+          reconciliation = outcome.reconciliation
+          return false
+        }),
+      ),
     )
-    for (const prepared of preparations) {
-      if (prepared._tag !== 'Ready') continue
-      const outcome = yield* dispatchBe30({ prepared, replace })
-      if (outcome._tag === 'Triggered') return outcome.reconciliation
-    }
-    const readError = preparations.find((prepared) => prepared._tag === 'OperationalError')
+    if (reconciliation !== undefined) return reconciliation
     if (readError !== undefined) return yield* readError
     return undefined
   })

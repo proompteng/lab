@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { Cause, Effect, Exit, Option, Result } from 'effect'
+import { Cause, Deferred, Effect, Exit, Fiber, Option, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 import fc from 'fast-check'
 
@@ -904,10 +904,9 @@ describe('P0.3 multi-symbol protection coordinator, bracket legs, stop residual,
   })
 
   const be30ObservedAt = '2026-09-04T14:32:05.000Z'
-  const be30Fixture = (symbol = 'AAPL') => {
+  const be30Fixture = (symbol = 'AAPL', observedAt = be30ObservedAt) => {
     const v52 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV52Document))
     const entryAt = '2026-09-04T14:30:10.000Z'
-    const observedAt = be30ObservedAt
     const fixture = nativeJevFixture(JevPurpose.Manage, observedAt, 'be30-outcome-acct', v52)
     if (fixture.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
     const plan = fixture.portfolio.exitPolicy.plans['AAPL']
@@ -1195,6 +1194,58 @@ describe('P0.3 multi-symbol protection coordinator, bracket legs, stop residual,
       }
     },
   )
+
+  test('BE30 dispatches a ready stop before its deadline and interrupts the slower sibling read', async () => {
+    const at = '2026-09-04T14:32:59.500Z'
+    const start = Date.parse(at)
+    const dispatches: [string, number, number | undefined][] = []
+    let interrupted = false
+    const siblingStarted = Effect.runSync(Deferred.make<void>())
+    const candidates = ['AAPL', 'MSFT'].map((symbol) => {
+      const { cycle, fixture, baseHold, baseGroup, makeExcursionMarket, entryMid } = be30Fixture(symbol, at)
+      const market = makeExcursionMarket(entryMid + 0.8)
+      return {
+        cycle,
+        calendar: fixture.snapshot.manifest.calendar,
+        group: baseGroup,
+        hold: baseHold,
+        openSymbolStopOrderCount: 1,
+        marketData: {
+          ...market,
+          loadSnapshot: (query) =>
+            Effect.gen(function* () {
+              if (symbol === 'MSFT') {
+                yield* Deferred.succeed(siblingStarted, undefined)
+                yield* Effect.sleep(750).pipe(
+                  Effect.onInterrupt(() =>
+                    Effect.sync(() => {
+                      interrupted = true
+                    }),
+                  ),
+                )
+              } else {
+                yield* Deferred.await(siblingStarted)
+              }
+              return yield* market.loadSnapshot(query)
+            }),
+        } satisfies IntradayMarketDataService,
+      }
+    })
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(start)
+        const pass = yield* advanceBe30Batch(candidates, ({ expectedGroup, observedAt, timeoutMs }) => {
+          dispatches.push([expectedGroup.symbol, Date.parse(observedAt) - start, timeoutMs])
+          return Effect.succeed(retraceRequired)
+        }).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* TestClock.adjust(750)
+        return yield* Fiber.join(pass)
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+    expect(dispatches).toEqual([['AAPL', 0, 500]])
+    expect(result?._tag).toBe('PostMutationReconciliation')
+    expect(interrupted).toBe(true)
+  })
 
   test('BE30 distinguishes rejected plans, dispatch results and expiry after preparation', async () => {
     const { observedAt, cycle, fixture, baseHold, baseGroup, makeExcursionMarket, entryMid, intentId } = be30Fixture()
