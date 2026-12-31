@@ -273,8 +273,8 @@ export const inspectObservedPricingQuote = (
   )
     return loadSnapshotQuoteState
   const symbols = request.symbols ?? request.universe
-  if (symbols.length !== 1) return loadSnapshotQuoteState
-  const symbol = symbols[0]!
+  if (symbols.length === 0) return loadSnapshotQuoteState
+  const symbolSet = new Set(symbols)
   const observedAtMs = Date.parse(request.observedAt)
   const rangeStartMs = Date.parse(request.rangeStartAt)
   if (
@@ -287,36 +287,53 @@ export const inspectObservedPricingQuote = (
   const quotePrefix = `${request.sourceTopics.quotes}:`
   for (const [key, history] of state.rejections) {
     if (!key.startsWith(quotePrefix)) continue
-    if (history.some((entry) => entry.availableAtMs >= rangeStartMs && entry.availableAtMs <= observedAtMs))
+    if (
+      history.some(
+        (entry) =>
+          entry.availableAtMs >= rangeStartMs &&
+          entry.availableAtMs <= observedAtMs &&
+          (entry.symbol === undefined || symbolSet.has(entry.symbol)),
+      )
+    )
       return loadSnapshotQuoteState
   }
-  const quote = observedQuoteAt(state, symbol, observedAtMs)
-  if (quote === undefined || quote.value.bidPrice <= 0 || quote.value.askPrice <= 0) return loadSnapshotQuoteState
-  const quoteAgeNanos = intradayAgeNanos(request.observedAt, quote.value.eventAt)
-  if (
-    quoteAgeNanos <= millisecondsAsNanos(request.maximumQuoteAgeMs) ||
-    quoteAgeNanos >= millisecondsAsNanos(sustainedStaleAfterMs)
-  )
-    return loadSnapshotQuoteState
-  if (
-    Result.isFailure(validateSourceTopics(request, [], [quote.value], [])) ||
-    Result.isFailure(
-      validateIdentity(request, [quote.value], marketCloseAt, true, undefined, marketFeatureClockSkewAllowanceMs),
-    )
-  )
-    return loadSnapshotQuoteState
   const expectedDelayMs = request.delayClass === 'delayed_15m_consolidated' ? 15 * 60_000 : 0
   const minimumDelay = millisecondsAsNanos(expectedDelayMs - marketFeatureClockSkewAllowanceMs)
   const maximumDelay = millisecondsAsNanos(
     expectedDelayMs + request.maximumQuoteAgeMs + marketFeatureClockSkewAllowanceMs,
   )
-  const availabilityDelay = intradayAgeNanos(quote.value.ingestedAt, quote.value.eventAt)
-  if (availabilityDelay < minimumDelay || availabilityDelay > maximumDelay) return loadSnapshotQuoteState
+  const maximumQuoteAgeNanos = millisecondsAsNanos(request.maximumQuoteAgeMs)
+  const sustainedStaleAfterNanos = millisecondsAsNanos(sustainedStaleAfterMs)
+  let stalestTransient:
+    | { readonly symbol: string; readonly eventAt: string; readonly quoteAgeNanos: bigint }
+    | undefined
+  for (const symbol of symbols) {
+    const quote = observedQuoteAt(state, symbol, observedAtMs)
+    if (quote === undefined || quote.value.bidPrice <= 0 || quote.value.askPrice <= 0) return loadSnapshotQuoteState
+    const quoteAgeNanos = intradayAgeNanos(request.observedAt, quote.value.eventAt)
+    if (quoteAgeNanos >= sustainedStaleAfterNanos) return loadSnapshotQuoteState
+    if (
+      Result.isFailure(validateSourceTopics(request, [], [quote.value], [])) ||
+      Result.isFailure(
+        validateIdentity(request, [quote.value], marketCloseAt, true, undefined, marketFeatureClockSkewAllowanceMs),
+      )
+    )
+      return loadSnapshotQuoteState
+    const availabilityDelay = intradayAgeNanos(quote.value.ingestedAt, quote.value.eventAt)
+    if (availabilityDelay < minimumDelay || availabilityDelay > maximumDelay) return loadSnapshotQuoteState
+    if (
+      quoteAgeNanos > maximumQuoteAgeNanos &&
+      (stalestTransient === undefined || quoteAgeNanos > stalestTransient.quoteAgeNanos)
+    ) {
+      stalestTransient = { symbol, eventAt: quote.value.eventAt, quoteAgeNanos }
+    }
+  }
+  if (stalestTransient === undefined) return loadSnapshotQuoteState
   return {
     _tag: 'TransientStaleQuote',
-    symbol,
-    eventAt: quote.value.eventAt,
-    quoteAgeMs: Math.floor(Number(quoteAgeNanos) / 1_000_000),
+    symbol: stalestTransient.symbol,
+    eventAt: stalestTransient.eventAt,
+    quoteAgeMs: Math.floor(Number(stalestTransient.quoteAgeNanos) / 1_000_000),
   }
 }
 
