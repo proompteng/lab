@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, normalize, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { runInNewContext } from 'node:vm'
 import { changedRange, matchesOnlyPaths, matchesPaths, parseTargets, selectAffectedInputs } from '../affected-inputs'
 import { loadImpactMap, matchesGlob, selectImpactPlan } from '../impact-router'
@@ -244,37 +244,7 @@ test('bayn-build-push.yml excludes only the PostgreSQL test helpers from main pu
     expect(selected([...helpers, orchestration])).toBe(false)
 })
 
-const collectBaynImportClosure = (entryPoints: readonly string[]): string[] => {
-  const visited = new Set<string>()
-  const queue = [...entryPoints]
-  const resolveBaynModule = (fromFile: string, specifier: string): string | undefined => {
-    const base = specifier.startsWith('@/')
-      ? `services/bayn/${specifier.slice(2)}`
-      : specifier.startsWith('.')
-        ? normalize(join(dirname(fromFile), specifier)).replaceAll('\\', '/')
-        : undefined
-    if (base === undefined) return undefined
-    for (const candidate of [base, `${base}.ts`, `${base}/index.ts`]) {
-      if (existsSync(candidate)) return candidate
-    }
-    throw new Error(`Unresolved Bayn import "${specifier}" from ${fromFile}`)
-  }
-  while (queue.length > 0) {
-    const file = queue.shift()!
-    if (visited.has(file)) continue
-    visited.add(file)
-    const source = readFileSync(file, 'utf8')
-    for (const match of source.matchAll(
-      /(?:^|\n)\s*(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g,
-    )) {
-      const target = resolveBaynModule(file, match[1]!)
-      if (target !== undefined && !visited.has(target)) queue.push(target)
-    }
-  }
-  return [...visited].sort()
-}
-
-test('OpenCode publication, PR validation, and Nix sourcePaths stay scoped to its exact Bayn import closure', () => {
+test('OpenCode publication, PR validation, and Nix sourcePaths stay scoped to its exact Bayn import closure', async () => {
   const pushWorkflow: unknown = Bun.YAML.parse(readFileSync('.github/workflows/opencode-build-push.yml', 'utf8'))
   const prWorkflow: unknown = Bun.YAML.parse(readFileSync('.github/workflows/opencode-ci.yml', 'utf8'))
   const pushPaths = property(property(property(pushWorkflow, 'on'), 'push'), 'paths')
@@ -288,18 +258,23 @@ test('OpenCode publication, PR validation, and Nix sourcePaths stay scoped to it
   if (sourcePathsBlock === undefined) throw new Error('Missing sourcePaths in nix/images/opencode.nix')
   const nixSourcePaths = [...sourcePathsBlock.matchAll(/"([^"]+)"/g)].map((match) => match[1]!)
 
-  const closure = collectBaynImportClosure([
-    'services/bayn/src/opencode-command.ts',
-    'services/bayn/src/opencode/server.integration.test.ts',
-  ])
-  expect(closure.length).toBeGreaterThan(0)
-  for (const file of closure) {
-    expect(
-      nixSourcePaths.some((prefix) => file === prefix || file.startsWith(`${prefix}/`)),
-      `nix/images/opencode.nix sourcePaths missing ${file}`,
-    ).toBe(true)
-    expect(matchesPaths(file, pushPatterns), `opencode-build-push.yml missing ${file}`).toBe(true)
-    expect(matchesPaths(file, prPatterns), `opencode-ci.yml missing ${file}`).toBe(true)
+  const build = await Bun.build({
+    entrypoints: ['services/bayn/src/opencode-command.ts', 'services/bayn/src/opencode/server.integration.test.ts'],
+    target: 'node',
+    packages: 'external',
+    write: false,
+    metafile: true,
+  })
+  if (!build.success || !build.metafile) throw new AggregateError(build.logs, 'Cannot trace OpenCode build inputs')
+  const inputs = [
+    'services/bayn/package.json',
+    'services/bayn/tsconfig.json',
+    ...Object.keys(build.metafile.inputs),
+  ].sort()
+  expect(nixSourcePaths.sort()).toEqual(inputs)
+  for (const patterns of [pushPatterns, prPatterns]) {
+    expect(patterns.filter((path) => path.startsWith('services/bayn/')).sort()).toEqual(inputs)
+    for (const file of inputs) expect(matchesPaths(file, patterns), file).toBe(true)
   }
 
   for (const runtime of [
@@ -318,6 +293,8 @@ test('OpenCode publication, PR validation, and Nix sourcePaths stay scoped to it
 
   for (const unrelated of [
     'services/bayn/src/execution/controller.ts',
+    'services/bayn/src/opencode/receipt.test.ts',
+    'services/bayn/src/research-inference/store.ts',
     'services/bayn/src/strategy/intraday-momentum/decision.ts',
     'services/bayn/migrations/0278_order_execution_latency_evidence.ts',
     'services/bayn/tools/control/compile-frozen-control.ts',
