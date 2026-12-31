@@ -29,7 +29,7 @@ import { defaultXenonFrozenRankingInputs, defaultXenonIntradayCorePolicy } from 
 import { nextXenonEntryWindowDueAtMs, xenonEntryWindow } from './xenon-window'
 import type { XenonHistory } from './xenon-history'
 import { evaluateShortLiquidityGateV2, isStaleShortLiquidityRejection } from './short-liquidity-gate'
-import { quantityFromNumber } from '../quantity'
+import { quantityFromNumber, quantityScale } from '../quantity'
 import { isIntradayAlphaTarget } from '../strategy/runtime-decision'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
@@ -418,6 +418,7 @@ export const loadNativeEntryObservation = <E, R, EH = never, RH = never>(
       purpose: input.portfolio.purpose,
     })
     let xenonFilledSymbols: readonly string[] | undefined
+    let xenonFilledWaterfillQuantities: Readonly<Record<string, string>> | undefined
     const validateXenonFills = (fills: readonly XenonWindowFill[]) => {
       const { positions, orders } = input.portfolio.brokerState
       return (
@@ -425,6 +426,12 @@ export const loadNativeEntryObservation = <E, R, EH = never, RH = never>(
         fills.length < input.protocol.maximumPositions &&
         fills.every((fill) => {
           if (fill.cycleId === input.cycleId || fill.authorityGenerationHash !== input.authorityGenerationHash)
+            return false
+          if (
+            fill.waterfillAllocatedQuantityAtoms !== undefined &&
+            (!/^[1-9][0-9]*$/.test(fill.waterfillAllocatedQuantityAtoms) ||
+              BigInt(fill.waterfillAllocatedQuantityAtoms) % quantityScale !== 0n)
+          )
             return false
           const position = positions.find((p) => p.symbol === fill.symbol)
           if (position === undefined || BigInt(position.quantityAtoms) === 0n) return false
@@ -473,6 +480,16 @@ export const loadNativeEntryObservation = <E, R, EH = never, RH = never>(
           })
           if (fills !== null && validateXenonFills(fills)) {
             xenonFilledSymbols = fills.map(({ symbol }) => symbol).sort()
+            const waterfillEntries = fills
+              .filter(
+                (fill): fill is XenonWindowFill & { readonly waterfillAllocatedQuantityAtoms: string } =>
+                  fill.waterfillAllocatedQuantityAtoms !== undefined,
+              )
+              .toSorted((a, b) => (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0))
+              .map((fill) => [fill.symbol, fill.waterfillAllocatedQuantityAtoms] as const)
+            if (waterfillEntries.length > 0) {
+              xenonFilledWaterfillQuantities = Object.fromEntries(waterfillEntries)
+            }
           } else if (Option.isSome(latest) && latest.value >= window.startAt && fills?.length !== 0) {
             unresolvedPredecessor = true
           }
@@ -559,6 +576,7 @@ export const loadNativeEntryObservation = <E, R, EH = never, RH = never>(
         portfolio: input.portfolio,
         ...(observationInput.xenonHistory === undefined ? {} : { xenonHistory: observationInput.xenonHistory }),
         ...(effectiveXenonFilledSymbols === undefined ? {} : { xenonFilledSymbols: effectiveXenonFilledSymbols }),
+        ...(xenonFilledWaterfillQuantities === undefined ? {} : { xenonFilledWaterfillQuantities }),
       }
       const v60PreflightOptions =
         canScopeXenon && (isV60 || reentryGateActive)
@@ -759,6 +777,7 @@ export const loadNativeEntryObservation = <E, R, EH = never, RH = never>(
         makeOwnedJevObservation({
           ...observationInput,
           ...(xenonFilledSymbols === undefined ? {} : { xenonFilledSymbols }),
+          ...(xenonFilledWaterfillQuantities === undefined ? {} : { xenonFilledWaterfillQuantities }),
           ...(equityShortEligibility === undefined ? {} : { equityShortEligibility }),
           snapshot,
         }),

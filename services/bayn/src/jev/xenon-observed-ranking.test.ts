@@ -550,8 +550,8 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     expect(reentrySymbols).toHaveLength(3)
     expect(reentrySymbols).not.toContain('AMD')
     expect(reentrySymbols[0]).toBe('MSFT')
-    expect(portfolioRiskClusterForSymbol(reentrySymbols[1]!)).toBe('SEMICONDUCTORS')
-    expect(reentrySymbols[2]).toBe('QQQ')
+    expect(reentrySymbols[1]).toBe('QQQ')
+    expect(portfolioRiskClusterForSymbol(reentrySymbols[2]!)).toBe('SEMICONDUCTORS')
 
     // When every symbol in SEMICONDUCTORS is blocked by reentry losses, do not backfill from another cluster.
     const allSemisBlocked = Result.getOrThrow(
@@ -764,7 +764,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     })
     const res = Result.getOrThrow(xenonEntryOrdersWithFeatures(obs, { featureFlags: flags }))
     // All 6 invalid/under-depth semis (AMD, NVDA, AVGO, INTC, MU, MRVL) are rejected; COHR takes the open semi slot at default +15bp.
-    expect(res.map((c) => c.order.symbol)).toEqual(['MSFT', 'COHR', 'QQQ'])
+    expect(res.map((c) => c.order.symbol)).toEqual(['MSFT', 'QQQ', 'COHR'])
     expect(res[0]!.tobUsd).toBeCloseTo(100.91 * 60, 6)
 
     // 2. maximumQuoteAgeMs: 0 rejects a quote even 1ns older than cutoffAt
@@ -3011,7 +3011,7 @@ describe('V60 observedMarket across F1/F3/P2, technical ablation, and V59 contro
       evaluateXenonPlanWithFullBasket(loaded.source.verified, { ...verifiedOpts, featureFlags: OBSERVED_ON_FLAGS }),
     )
     expect(verifiedPlan.rqBps).toBeCloseTo(-35, 6)
-    expect(verifiedPlan.orders.map((order) => order.symbol)).toEqual(['MSFT', 'NVDA', 'IWM'])
+    expect(verifiedPlan.orders.map((order) => order.symbol)).toEqual(['NVDA', 'MSFT', 'IWM'])
 
     const batch = prepareObservedBatchRequests({ ...fixture, owned: loaded.source }, opts)
     expect(batch.requestedSymbols).toEqual(['IWM', 'MSFT', 'NVDA'])

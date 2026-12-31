@@ -249,11 +249,20 @@ export const computeV60P2LegAllocationWeight = (input: {
   readonly roundTripFeeBpsMicros: bigint
   readonly stopDistanceBps: bigint
   readonly compositeQualityMicros: bigint
+  readonly horizonScaleMicros?: bigint
 }): V60P2LegAllocationWeight => {
-  const spreadCost = input.spreadBpsMicros > 0n ? input.spreadBpsMicros : 0n
+  const horizonScaleMicros =
+    input.horizonScaleMicros === undefined
+      ? V60_P2_BPS_MICROS
+      : clampBigInt(input.horizonScaleMicros, 0n, V60_P2_BPS_MICROS)
+  const roundTripSpreadCost = input.spreadBpsMicros > 0n ? input.spreadBpsMicros * 2n : 0n
   const feeCost = input.roundTripFeeBpsMicros > 0n ? input.roundTripFeeBpsMicros : 0n
+  const scaledAlignedReturnBpsMicros =
+    input.alignedReturnBpsMicros === undefined
+      ? null
+      : (input.alignedReturnBpsMicros * horizonScaleMicros) / V60_P2_BPS_MICROS
   const costAdjustedEdgeBpsMicros =
-    input.alignedReturnBpsMicros === undefined ? null : input.alignedReturnBpsMicros - (spreadCost + feeCost)
+    scaledAlignedReturnBpsMicros === null ? null : scaledAlignedReturnBpsMicros - (roundTripSpreadCost + feeCost)
   const qualityFactorMicros = clampBigInt(input.compositeQualityMicros, 0n, 1_000_000n)
   if (costAdjustedEdgeBpsMicros === null || costAdjustedEdgeBpsMicros <= 0n || qualityFactorMicros <= 0n) {
     return {

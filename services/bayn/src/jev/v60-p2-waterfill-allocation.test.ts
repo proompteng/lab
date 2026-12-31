@@ -26,6 +26,7 @@ import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from
 import { v60EquityPolicyHash } from './protocol-schema'
 import { compileJevEntry, jevPricingQuery } from './runtime'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
+import type { V59XenonJevRequest } from './v59-xenon-jev-questions'
 import { v60PortfolioRiskPolicy } from './v47-equity-policy'
 import { v8PaperLimits } from '../risk/paper-limits'
 import { evaluateSessionDrawdownState } from '../execution/mutation-authority/bracket-risk'
@@ -82,6 +83,7 @@ interface WaterfillFixtureOptions {
   readonly spreadHalfFor?: (symbol: string, close: number) => number
   readonly held?: readonly HeldPositionSpec[]
   readonly xenonFilledSymbols?: readonly string[]
+  readonly xenonFilledWaterfillQuantities?: Readonly<Record<string, string>>
   readonly tradePriceFor?: (symbol: string, close: number) => number
   readonly highWaterEquityMicros?: string
 }
@@ -354,6 +356,10 @@ const makeWaterfillFixture = (options: WaterfillFixtureOptions = {}) => {
       ...(options.xenonFilledSymbols === undefined || options.xenonFilledSymbols.length === 0
         ? {}
         : { xenonFilledSymbols: [...options.xenonFilledSymbols] }),
+      ...(options.xenonFilledWaterfillQuantities === undefined ||
+      Object.keys(options.xenonFilledWaterfillQuantities).length === 0
+        ? {}
+        : { xenonFilledWaterfillQuantities: { ...options.xenonFilledWaterfillQuantities } }),
     }),
   )
   const owned = Result.getOrThrow(ownJevObservation(observation.payload))
@@ -385,9 +391,14 @@ const executeP2Sequential = async (
   baseOpts: WaterfillFixtureOptions,
   flags: BaynFeatureFlags = OBSERVED_TRIPLE_RISK_FLAGS,
   maxLegs = 3,
+  hooks?: {
+    readonly responseFor?: (symbol: string, req: V59XenonJevRequest) => unknown
+    readonly partialFillSharesForLeg?: (legIndex: number, symbol: string, orderShares: bigint) => bigint | undefined
+  },
 ) => {
   const held: HeldPositionSpec[] = [...(baseOpts.held ?? [])]
   const filledSymbols: string[] = [...(baseOpts.xenonFilledSymbols ?? [])]
+  const waterfillQuantities: Record<string, string> = { ...baseOpts.xenonFilledWaterfillQuantities }
   let equityMicros = BigInt(baseOpts.equityMicros ?? PAPER_ACCOUNT_EQUITY_MICROS)
   let bpMicros = BigInt(baseOpts.buyingPowerMicros ?? PAPER_ACCOUNT_BP_MICROS)
   let cashMicros = BigInt(baseOpts.cashMicros ?? baseOpts.equityMicros ?? PAPER_ACCOUNT_EQUITY_MICROS)
@@ -414,9 +425,11 @@ const executeP2Sequential = async (
       highWaterEquityMicros: anchorEquityMicros,
       held,
       xenonFilledSymbols: filledSymbols,
+      ...(Object.keys(waterfillQuantities).length === 0 ? {} : { xenonFilledWaterfillQuantities: waterfillQuantities }),
     })
     const batch = await buildBatchResultForFixture(fix, flags, {
-      responseFor: (_sym, req) => makeV59Response(req, HIGH_QUALITY),
+      responseFor: (sym, req) =>
+        hooks?.responseFor ? hooks.responseFor(sym, req) : makeV59Response(req, HIGH_QUALITY),
     })
     if (batch.calledSymbols.length === 0) break
     const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags: flags }))
@@ -429,7 +442,8 @@ const executeP2Sequential = async (
     expect(doc.dispatchable).toBe(true)
     expect(doc.deltaRisk[0]?.evaluation.decision.outcome).toBe(RiskOutcome.Approved)
 
-    const shares = BigInt(doc.targetPlan.intentTargets[0]!.quantityAtoms) / quantityScale
+    const orderShares = BigInt(doc.targetPlan.intentTargets[0]!.quantityAtoms) / quantityScale
+    const shares = hooks?.partialFillSharesForLeg?.(i, sym, orderShares) ?? orderShares
     const side: 'LONG' | 'SHORT' = 'minimumEntryPriceMicros' in plan.levels ? 'SHORT' : 'LONG'
     const entryPriceMicros = BigInt(
       'minimumEntryPriceMicros' in plan.levels
@@ -470,6 +484,9 @@ const executeP2Sequential = async (
       profitLimitPriceMicros: plan.levels.profitLimitPriceMicros,
     })
     filledSymbols.push(sym)
+    if (flags.xenonTripleRisk && flags.xenonObservedRanking) {
+      waterfillQuantities[sym] = (orderShares * quantityScale).toString()
+    }
     equityMicros -= econ.entryFeeMicros
     bpMicros -= econ.requiredBuyingPowerMicros
     cashMicros += (side === 'SHORT' ? econ.notionalMicros : -econ.notionalMicros) - econ.entryFeeMicros
@@ -1250,7 +1267,7 @@ describe('V60 P2 water-filling allocation and exposure-aligned short weights', (
   }, 20_000)
 
   test('signed causal weight sweep preserves negative/absent semantics and differentiates positive edge', () => {
-    const sweep = [-120n, -1n, 0n, 2n, 5n, 10n, 20n, 40n, 80n, 100n]
+    const sweep = [-120n, -1n, 0n, 2n, 5n, 10n, 20n, 40n, 60n, 80n, 100n]
     const spreadBpsMicros = 20n * V60_P2_BPS_MICROS
     const feeBpsMicros = 1n * V60_P2_BPS_MICROS
     const stopDistanceBps = 150n
@@ -1273,29 +1290,30 @@ describe('V60 P2 water-filling allocation and exposure-aligned short weights', (
       return { retBps, w, score }
     })
 
-    // -120..+20 minus 21bp cost are strictly negative: minimal weight floor flagged, score strictly negative.
-    for (const r of results.slice(0, 7)) {
-      expect(r.w.costAdjustedEdgeBpsMicros).toBe((r.retBps - 21n) * V60_P2_BPS_MICROS)
+    // -120..+40 minus 41bp round-trip cost (2 * 20bp spread + 1bp fee) are strictly negative:
+    // minimal weight floor flagged, score strictly negative.
+    for (const r of results.slice(0, 8)) {
+      expect(r.w.costAdjustedEdgeBpsMicros).toBe((r.retBps - 41n) * V60_P2_BPS_MICROS)
       expect(r.w.costAdjustedEdgeBpsMicros!).toBeLessThan(0n)
       expect(r.w.weightFloorApplied).toBe(true)
       expect(r.w.weightMicros).toBe(V60_P2_MIN_ALLOCATION_WEIGHT_MICROS)
       expect(r.score!).toBeLessThan(0n)
     }
 
-    // +40, +80, +100 yield strictly increasing non-floored weights and positive scores.
-    const [r40, r80, r100] = results.slice(7)
-    expect(r40!.w.costAdjustedEdgeBpsMicros).toBe(19n * V60_P2_BPS_MICROS)
-    expect(r80!.w.costAdjustedEdgeBpsMicros).toBe(59n * V60_P2_BPS_MICROS)
-    expect(r100!.w.costAdjustedEdgeBpsMicros).toBe(79n * V60_P2_BPS_MICROS)
-    expect(r40!.w.weightMicros).toBe(101_333n)
-    expect(r80!.w.weightMicros).toBe(314_666n)
-    expect(r100!.w.weightMicros).toBe(421_333n)
-    for (const r of [r40!, r80!, r100!]) {
+    // +60, +80, +100 yield strictly increasing non-floored weights and positive scores.
+    const [r60, r80, r100] = results.slice(8)
+    expect(r60!.w.costAdjustedEdgeBpsMicros).toBe(19n * V60_P2_BPS_MICROS)
+    expect(r80!.w.costAdjustedEdgeBpsMicros).toBe(39n * V60_P2_BPS_MICROS)
+    expect(r100!.w.costAdjustedEdgeBpsMicros).toBe(59n * V60_P2_BPS_MICROS)
+    expect(r60!.w.weightMicros).toBe(101_333n)
+    expect(r80!.w.weightMicros).toBe(208_000n)
+    expect(r100!.w.weightMicros).toBe(314_666n)
+    for (const r of [r60!, r80!, r100!]) {
       expect(r.w.weightFloorApplied).toBe(false)
       expect(r.w.weightMicros).toBeLessThan(V60_P2_MAX_ALLOCATION_WEIGHT_MICROS)
       expect(r.score!).toBeGreaterThan(0n)
     }
-    expect(r40!.score!).toBeLessThan(r80!.score!)
+    expect(r60!.score!).toBeLessThan(r80!.score!)
     expect(r80!.score!).toBeLessThan(r100!.score!)
 
     // Absent directional return preserves null edge and null score.
@@ -1344,9 +1362,9 @@ describe('V60 P2 water-filling allocation and exposure-aligned short weights', (
       expect(iwm!.weightMicros).toBeLessThan(msft!.weightMicros)
       expect(msft!.weightMicros).toBeLessThan(intc!.weightMicros)
       if (feeBps === 0n) {
-        expect(iwm!.weightMicros).toBe(174_512n)
-        expect(msft!.weightMicros).toBe(254_750n)
-        expect(intc!.weightMicros).toBe(544_936n)
+        expect(iwm!.weightMicros).toBe(170_747n)
+        expect(msft!.weightMicros).toBe(212_177n)
+        expect(intc!.weightMicros).toBe(535_414n)
       }
     }
   })
@@ -1457,10 +1475,224 @@ describe('V60 P2 water-filling allocation and exposure-aligned short weights', (
       stopDistanceBps: 150n,
       compositeQualityMicros: 800_000n,
     })
-    expect(counterWeight.costAdjustedEdgeBpsMicros).toBe(-203n * V60_P2_BPS_MICROS)
+    expect(counterWeight.costAdjustedEdgeBpsMicros).toBe(-205n * V60_P2_BPS_MICROS)
     expect(counterWeight.weightFloorApplied).toBe(true)
     expect(counterWeight.weightMicros).toBe(V60_P2_MIN_ALLOCATION_WEIGHT_MICROS)
     expect(basket.selected.map((s) => s.symbol)).toEqual(['MSFT'])
+  })
+
+  test('charges full round-trip spread (2x quoted spread) matching observed ranking', async () => {
+    const wide = computeV60P2LegAllocationWeight({
+      alignedReturnBpsMicros: 70n * V60_P2_BPS_MICROS,
+      spreadBpsMicros: 20n * V60_P2_BPS_MICROS,
+      roundTripFeeBpsMicros: 0n,
+      stopDistanceBps: 150n,
+      compositeQualityMicros: 800_000n,
+    })
+    const tight = computeV60P2LegAllocationWeight({
+      alignedReturnBpsMicros: 40n * V60_P2_BPS_MICROS,
+      spreadBpsMicros: 1n * V60_P2_BPS_MICROS,
+      roundTripFeeBpsMicros: 0n,
+      stopDistanceBps: 150n,
+      compositeQualityMicros: 800_000n,
+    })
+    expect(wide.costAdjustedEdgeBpsMicros).toBe(30n * V60_P2_BPS_MICROS)
+    expect(tight.costAdjustedEdgeBpsMicros).toBe(38n * V60_P2_BPS_MICROS)
+    expect(tight.weightMicros).toBeGreaterThan(wide.weightMicros)
+
+    // End-to-end: on equal Jev quality, MSFT (45bp gross, 2bp spread -> 41bp edge)
+    // beats AMD (70bp gross, 20bp spread -> 30bp edge).
+    const fix = makeWaterfillFixture({
+      minute: 180,
+      shortAllowed: false,
+      priceFor: () => 100,
+      retFor: (s) => (s === 'AMD' ? 70 : s === 'MSFT' ? 45 : s === 'QQQ' ? 25 : 10),
+      spreadHalfFor: (s) => (s === 'AMD' ? 0.1 : 0.01),
+      volumeFor: () => 50_000,
+    })
+    const batch = await buildBatchResultForFixture(fix, OBSERVED_TRIPLE_RISK_FLAGS, {
+      responseFor: (_sym, req) => makeV59Response(req, HIGH_QUALITY),
+    })
+    const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS }))
+    expect(target.selectedSymbols).toEqual(['MSFT'])
+  })
+
+  test('scales aligned gross return by remaining hold horizon before subtracting fixed costs', async () => {
+    const horizon45 = 549_557n // Math.round(Math.sqrt(45 / 149) * 1_000_000)
+    const wideLate = computeV60P2LegAllocationWeight({
+      alignedReturnBpsMicros: 60n * V60_P2_BPS_MICROS,
+      spreadBpsMicros: 20n * V60_P2_BPS_MICROS,
+      roundTripFeeBpsMicros: 0n,
+      stopDistanceBps: 150n,
+      compositeQualityMicros: 800_000n,
+      horizonScaleMicros: horizon45,
+    })
+    const tightLate = computeV60P2LegAllocationWeight({
+      alignedReturnBpsMicros: 90n * V60_P2_BPS_MICROS,
+      spreadBpsMicros: 5n * V60_P2_BPS_MICROS,
+      roundTripFeeBpsMicros: 0n,
+      stopDistanceBps: 150n,
+      compositeQualityMicros: 800_000n,
+      horizonScaleMicros: horizon45,
+    })
+    expect(wideLate.costAdjustedEdgeBpsMicros).toBe(-7_026_580n)
+    expect(wideLate.weightFloorApplied).toBe(true)
+    expect(tightLate.costAdjustedEdgeBpsMicros).toBe(39_460_130n)
+    expect(tightLate.weightFloorApplied).toBe(false)
+
+    // At m=285 (44/149m remaining, sqrt ≈ 0.5434):
+    // AMD (110bp gross, 20bp spread): 110*0.5434 - 40 = +19.77bp (survives, wide spread heavily penalized)
+    // MSFT (75bp gross, 2bp spread): 75*0.5434 - 4 = +36.75bp (beats AMD on horizon-scaled fixed-cost edge!)
+    const fix = makeWaterfillFixture({
+      minute: 285,
+      shortAllowed: false,
+      priceFor: () => 100,
+      retFor: (s) => (s === 'AMD' ? 110 : s === 'MSFT' ? 75 : s === 'QQQ' ? 50 : 10),
+      spreadHalfFor: (s) => (s === 'AMD' ? 0.1 : 0.01),
+      volumeFor: () => 50_000,
+    })
+    const batch = await buildBatchResultForFixture(fix, OBSERVED_TRIPLE_RISK_FLAGS, {
+      responseFor: (_sym, req) => makeV59Response(req, HIGH_QUALITY),
+    })
+    const target = Result.getOrThrow(decideJevEntry(batch.evidence, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS }))
+    expect(target.selectedSymbols).toEqual(['MSFT'])
+  })
+
+  test('low-quality (< 0.75) held P2 full water-fill does not trigger spurious shrinkage on legs 2 and 3', async () => {
+    const leaderQuality = {
+      catalyst: 0.75,
+      excursion: 0.75,
+      exhaustionChase: 0.18,
+      adverseReversal: 0.18,
+      brokenTape: 0.15,
+      scoreProbs: { '0': 0.02, '1': 0.08, '2': 0.35, '3': 0.4, '4': 0.15 },
+    } as const
+    const peerQuality = {
+      catalyst: 0.72,
+      excursion: 0.72,
+      exhaustionChase: 0.2,
+      adverseReversal: 0.2,
+      brokenTape: 0.18,
+      scoreProbs: { '0': 0.03, '1': 0.1, '2': 0.4, '3': 0.35, '4': 0.12 },
+    } as const
+    const executed = await executeP2Sequential(
+      {
+        minute: 180,
+        shortAllowed: false,
+        priceFor: () => 100,
+        retFor: (s) => (s === 'AMD' || s === 'MSFT' ? 95 : s === 'QQQ' ? 35 : 10),
+        volumeFor: () => 50_000,
+      },
+      OBSERVED_TRIPLE_RISK_FLAGS,
+      3,
+      {
+        responseFor: (sym, req) => makeV59Response(req, sym === 'QQQ' ? leaderQuality : peerQuality),
+      },
+    )
+    expect(executed).toHaveLength(3)
+    expect(executed[0]!.symbol).toBe('QQQ')
+    // QQQ (weaker edge, slightly higher quality < 0.75) submits first with a smaller water-filled allocation.
+    expect(executed[0]!.shares).toBeLessThan(executed[1]!.shares)
+    const totalRemainingRisk = executed.reduce((sum, l) => sum + (l.stopLossMicros - l.entryFeeMicros), 0n)
+    const sessionRiskCap = (BigInt(PAPER_ACCOUNT_EQUITY_MICROS) * 400n) / 10_000n
+    expect(totalRemainingRisk).toBeLessThanOrEqual(sessionRiskCap)
+    expect(totalRemainingRisk).toBeGreaterThan((sessionRiskCap * 95n) / 100n)
+    for (const leg of executed) {
+      const roundTripped = Result.getOrThrow(
+        Schema.decodeUnknownResult(JevEntryTargetSchema)(JSON.parse(JSON.stringify(leg.target))),
+      )
+      expect(Result.getOrThrow(canonicalHashV1Result(roundTripped))).toBe(
+        Result.getOrThrow(canonicalHashV1Result(leg.target)),
+      )
+    }
+  }, 20_000)
+
+  test('preflight preserves a full waterfill before checking whole-share affordability', async () => {
+    const requested = async (allocated: bigint) => {
+      const fix = makeWaterfillFixture({
+        minute: 181,
+        xenonFilledSymbols: ['QQQ'],
+        xenonFilledWaterfillQuantities: { QQQ: (allocated * quantityScale).toString() },
+        held: [
+          {
+            symbol: 'QQQ',
+            quantityAtoms: (-10n * quantityScale).toString(),
+            marketPriceMicros: '99650000',
+            averageEntryPriceMicros: '99650000',
+            stopPriceMicros: '104000000',
+            stopLimitPriceMicros: '104200000',
+            profitLimitPriceMicros: '85000000',
+          },
+        ],
+        priceFor: (symbol) => (symbol === 'AMD' ? 3_500 : 100),
+        retFor: (s) => -(s === 'AMD' ? 120 : s === 'NVDA' ? 95 : s === 'MSFT' ? 90 : s === 'QQQ' ? 35 : 15),
+      })
+      const batch = await buildBatchResultForFixture(fix, OBSERVED_TRIPLE_RISK_FLAGS, {
+        responseFor: (_sym, req) => makeV59Response(req, HIGH_QUALITY),
+      })
+      return batch.calledSymbols
+    }
+    expect(await requested(20n)).toEqual(['MSFT', 'NVDA'])
+    expect(await requested(10n)).toEqual(['AMD', 'MSFT'])
+  })
+
+  test('v60HeldP2ScaleCapPpb still shrinks on genuine partial fill or absent persisted waterfill quantity', () => {
+    const fix = makeWaterfillFixture({ minute: 180, shortAllowed: false, priceFor: () => 100, retFor: () => 95 })
+    const plan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(fix.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+      }),
+    )
+    const order = plan.fullOriginatingOrders.find((o): o is XenonPlannedEnterOrder => o.action === 'ENTER')!
+    const cap = entryCapacity(fix.owned.verified, { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS })!
+    const heldEntryMicros = order.bracketMicros.entryLimitPriceMicros
+    const heldShares = 400n
+    const positions = [
+      {
+        schemaVersion: 'bayn.position.v2' as const,
+        accountId: fix.portfolio.brokerState.account.accountId,
+        symbol: order.symbol,
+        quantityAtoms: (heldShares * quantityScale).toString(),
+        averageEntryPriceMicros: heldEntryMicros.toString(),
+        costBasisMicros: (heldShares * heldEntryMicros).toString(),
+        marketPriceMicros: heldEntryMicros.toString(),
+        marketValueMicros: (heldShares * heldEntryMicros).toString(),
+        unrealizedPnlMicros: '0',
+        observedAt: fix.observedAt,
+      },
+    ]
+    const baseInput = {
+      protocol: fix.protocol,
+      feeAt: fix.snapshot.manifest.rangeEndAt,
+      equityMicros: cap.equityMicros,
+      maxSymbolExposureMicros: cap.maxSymbolExposureMicros!,
+      perOrderRiskBudgetMicros: cap.perOrderRiskBudgetMicros,
+      positions,
+      heldOrders: [order],
+      useExecutableRiskCap: true,
+      snapshot: fix.snapshot,
+    }
+    // 1. Absent persisted waterfill quantity -> shrinks.
+    expect(Result.getOrThrow(v60HeldP2ScaleCapPpb(baseInput))).toBeLessThan(600_000_000n)
+    // 2. Persisted allocated quantity > filled quantity (partial fill) -> shrinks.
+    expect(
+      Result.getOrThrow(
+        v60HeldP2ScaleCapPpb({
+          ...baseInput,
+          waterfillAllocatedQuantities: { [order.symbol]: (800n * quantityScale).toString() },
+        }),
+      ),
+    ).toBeLessThan(600_000_000n)
+    // 3. Persisted allocated quantity === filled quantity (full water-fill) -> exempt (1.0).
+    expect(
+      Result.getOrThrow(
+        v60HeldP2ScaleCapPpb({
+          ...baseInput,
+          waterfillAllocatedQuantities: { [order.symbol]: (heldShares * quantityScale).toString() },
+        }),
+      ),
+    ).toBe(1_000_000_000n)
   })
 
   test('unlocks rolling V60 P2 alongside verified prior-window protected holdings while staying fail-closed on unattributed holdings and respecting caps', async () => {
