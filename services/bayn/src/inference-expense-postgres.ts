@@ -232,15 +232,14 @@ export const makeInferenceExpenseStore = (
       strictParseOptions,
     )(
       yield* sql`WITH unresolved AS MATERIALIZED (
-        SELECT GREATEST((plan.payload->>'expiresAt')::timestamptz,
+        SELECT GREATEST(unresolved_plan.expires_at,
           CASE WHEN work.batch_id IS NOT NULL THEN recovery.next_attempt_at END) AS wake_at
         FROM jev_batch_plans_unresolved AS unresolved_plan
-        JOIN jev_batch_plans AS plan ON plan.batch_id = unresolved_plan.batch_id
-        JOIN autonomous_cycles AS cycle ON cycle.cycle_id = plan.cycle_id
-        LEFT JOIN jev_inference_work AS work ON work.batch_id = plan.batch_id
-        LEFT JOIN jev_inference_recovery_cursor AS recovery ON recovery.account_id = cycle.account_id
-        WHERE cycle.account_id = ${accountId}
-          AND NOT EXISTS (SELECT 1 FROM jev_batch_results AS result WHERE result.batch_id = plan.batch_id)
+        JOIN autonomous_cycles AS cycle ON cycle.cycle_id = unresolved_plan.cycle_id
+        LEFT JOIN jev_inference_work AS work ON work.batch_id = unresolved_plan.batch_id
+        LEFT JOIN jev_inference_recovery_cursor AS recovery ON recovery.account_id = unresolved_plan.account_id
+        WHERE unresolved_plan.account_id = ${accountId}
+          AND NOT EXISTS (SELECT 1 FROM jev_batch_results AS result WHERE result.batch_id = unresolved_plan.batch_id)
           AND (work.batch_id IS NOT NULL OR (
             cycle.strategy_name = 'jev' AND cycle.state IN ('COMPLETED', 'NO_TRADE', 'BLOCKED')
             AND cycle.terminal_at IS NOT NULL))
