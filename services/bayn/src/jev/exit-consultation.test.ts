@@ -1786,11 +1786,17 @@ describe('Jev exit consultation causality, churn suppression, and boundary isola
         barConfirmedGivebackBps: 28,
         sustainedPeakFavorableExcursionBps: 50,
       }),
+      makeEntry('NFLX', {
+        actionableZone: 'SUSTAINED_WINNER',
+        netUnrealizedBps: 15,
+        barConfirmedGivebackBps: 18,
+        peakFavorableExcursionBps: 48,
+      }),
       makeEntry('MSFT', { actionableZone: 'FAILED_TRADE', netUnrealizedBps: -22 }),
       makeEntry('NVDA', { actionableZone: 'FAILED_TRADE', netUnrealizedBps: -65 }),
       makeEntry('AAPL', { actionableZone: 'FAILED_TRADE', netUnrealizedBps: -22 }),
     ].toSorted(compareJevExitUrgency)
 
-    expect(ordered.map((item) => item.symbol)).toEqual(['NVDA', 'AAPL', 'MSFT', 'INTC', 'AMD'])
+    expect(ordered.map((item) => item.symbol)).toEqual(['NVDA', 'AAPL', 'MSFT', 'INTC', 'NFLX', 'AMD'])
   })
 })
