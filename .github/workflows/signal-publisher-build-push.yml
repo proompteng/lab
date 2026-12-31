@@ -31,6 +31,9 @@ on:
       - '!services/dorvud/websockets/src/test/**'
       - '!services/dorvud/websockets/README.md'
       - 'services/signal-publisher/**'
+      - '!services/signal-publisher/README.md'
+      - 'tsconfig.base.json'
+      - 'nix/packages.nix'
       - 'nix/images/torghut.nix'
       - 'nix/images/torghut-notebook.nix'
       - 'nix/images/torghut-ta.nix'
@@ -56,6 +59,9 @@ on:
   pull_request:
     paths:
       - 'services/signal-publisher/**'
+      - '!services/signal-publisher/README.md'
+      - 'tsconfig.base.json'
+      - 'nix/packages.nix'
       - 'nix/images/signal-publisher.nix'
       - 'nix/images/bun-workspace-service.nix'
       - 'nix/images/bun-workspace-deps-source.nix'
@@ -100,6 +106,19 @@ jobs:
     with:
       service: signal-publisher
     secrets: inherit
+
+  validate-image:
+    needs: dependency-closure
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/nix-oci-build-common.yml
+    with:
+      image_name: signal-publisher
+      package_attr: signal-publisher-image
+      tmpfs: true
+      tag: sha-${{ github.event.pull_request.head.sha }}
+      source_revision: ${{ github.event.pull_request.head.sha }}
+      pr_number: ${{ github.event.pull_request.number }}
+      publish_index: false
 
   image:
     needs: dependency-closure

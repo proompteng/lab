@@ -86,6 +86,9 @@ const torghutCoBuildPaths = [
   '!services/dorvud/websockets/src/test/**',
   '!services/dorvud/websockets/README.md',
   'services/signal-publisher/**',
+  '!services/signal-publisher/README.md',
+  'tsconfig.base.json',
+  'nix/packages.nix',
   'nix/images/torghut.nix',
   'nix/images/torghut-notebook.nix',
   'nix/images/torghut-ta.nix',
@@ -122,6 +125,7 @@ describe('torghut build-push workflow', () => {
       const patterns = pushPathPatterns(source)
       for (const excluded of [
         'services/torghut/tests/test_decision.py',
+        'services/signal-publisher/README.md',
         'services/dorvud/platform/src/test/kotlin/ai/proompteng/dorvud/platform/PlatformTest.kt',
         'services/dorvud/platform/README.md',
         'services/dorvud/technical-analysis/src/test/kotlin/ai/proompteng/dorvud/ta/TaTest.kt',
@@ -140,6 +144,8 @@ describe('torghut build-push workflow', () => {
         'services/torghut/app/main.py',
         'services/dorvud/websockets/src/main/kotlin/ai/proompteng/dorvud/ws/Main.kt',
         'services/signal-publisher/package.json',
+        'tsconfig.base.json',
+        'nix/packages.nix',
         'package.json',
       ]) {
         expect(matchesPaths(included, patterns), included).toBe(true)

@@ -1333,7 +1333,7 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
   }
 })
 
-test('Signal Publisher PR validation stays scoped to its own packaging inputs and skips OCI builds', () => {
+test('Signal Publisher validates its own packaging inputs without publishing PR images', () => {
   const workflow: unknown = Bun.YAML.parse(readFileSync('.github/workflows/signal-publisher-build-push.yml', 'utf8'))
   const prPaths = property(property(property(workflow, 'on'), 'pull_request'), 'paths')
   if (!Array.isArray(prPaths)) throw new Error('Missing signal-publisher PR paths')
@@ -1343,6 +1343,8 @@ test('Signal Publisher PR validation stays scoped to its own packaging inputs an
     'services/signal-publisher/package.json',
     'nix/images/signal-publisher.nix',
     'nix/images/bun-workspace-service.nix',
+    'nix/packages.nix',
+    'tsconfig.base.json',
     '.github/workflows/nix-bun-dependency-closure.yml',
     'package.json',
     'bun.lock',
@@ -1352,6 +1354,7 @@ test('Signal Publisher PR validation stays scoped to its own packaging inputs an
   for (const excluded of [
     'services/dorvud/websockets/src/main/kotlin/Feed.kt',
     'services/torghut/app/main.py',
+    'services/signal-publisher/README.md',
     'argocd/applications/torghut/clickhouse/bayn-sealed-secret.yaml',
     'packages/scripts/src/ci/affected-inputs.ts',
     'apps/landing/package.json',
@@ -1360,15 +1363,26 @@ test('Signal Publisher PR validation stays scoped to its own packaging inputs an
     expect(matchesPaths(excluded, prPatterns), excluded).toBe(false)
   }
 
-  const image = property(property(workflow, 'jobs'), 'image')
-  const condition = text(property(image, 'if'))
+  const jobs = property(workflow, 'jobs')
+  const validation = property(jobs, 'validate-image')
+  const publication = property(jobs, 'image')
+  expect(property(validation, 'needs')).toBe('dependency-closure')
+  expect(property(validation, 'uses')).toBe('./.github/workflows/nix-oci-build-common.yml')
+  expect(property(validation, 'secrets')).toBeUndefined()
+  expect(property(validation, 'with')).toMatchObject({
+    package_attr: 'signal-publisher-image',
+    source_revision: '${{ github.event.pull_request.head.sha }}',
+    publish_index: false,
+  })
   for (const [event, ref, expected] of [
     ['pull_request', 'refs/pull/42/merge', false],
     ['push', 'refs/heads/main', true],
     ['push', 'refs/heads/feature', false],
     ['workflow_dispatch', 'refs/heads/main', true],
   ] as const) {
-    expect(runInNewContext(condition, { github: { event_name: event, ref } }), `${event}:${ref}`).toBe(expected)
+    const context = { github: { event_name: event, ref } }
+    expect(runInNewContext(text(property(validation, 'if')), context)).toBe(event === 'pull_request')
+    expect(runInNewContext(text(property(publication, 'if')), context)).toBe(expected)
   }
 })
 
