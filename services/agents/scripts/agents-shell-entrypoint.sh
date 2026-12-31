@@ -2,6 +2,7 @@
 set -euo pipefail
 
 : "${AGENTS_SHELL_CHECKOUT_PATH:?set the absolute checkout path}"
+: "${AGENTS_SHELL_ORIGIN:?set the checkout origin}"
 export HOME="${HOME:-${AGENTS_SHELL_WORKSPACE_ROOT:-/workspace}/.agents-shell/home}"
 mkdir -p "${HOME}"
 
@@ -10,10 +11,20 @@ if [[ -n "${AGENTS_SHELL_GIT_USER_NAME:-}" && -z "${AGENTS_SHELL_GIT_USER_EMAIL:
   echo "set both AGENTS_SHELL_GIT_USER_NAME and AGENTS_SHELL_GIT_USER_EMAIL or neither" >&2
   exit 1
 fi
+checkout="${AGENTS_SHELL_CHECKOUT_PATH}"
+git config --global --replace-all safe.directory "${checkout}"
+if [[ ! -d "${checkout}/.git" || -L "${checkout}/.git" || -L "${checkout}" ]] ||
+   ! git -C "${checkout}" rev-parse --verify 'HEAD^{commit}' >/dev/null ||
+   [[ "$(git -C "${checkout}" remote get-url --all origin)" != "${AGENTS_SHELL_ORIGIN}" ||
+      "$(git -C "${checkout}" remote get-url --push --all origin)" != "${AGENTS_SHELL_ORIGIN}" ]]; then
+  echo "expected a prepared checkout with the configured Git origin at ${checkout}" >&2
+  exit 1
+fi
 git config --global user.useConfigOnly true
-git config --global user.name "${AGENTS_SHELL_GIT_USER_NAME:-}"
-git config --global user.email "${AGENTS_SHELL_GIT_USER_EMAIL:-}"
-git config --global --replace-all safe.directory "${AGENTS_SHELL_CHECKOUT_PATH}"
+for scope in --global --local; do
+  git -C "${checkout}" config "${scope}" --replace-all user.name "${AGENTS_SHELL_GIT_USER_NAME:-}"
+  git -C "${checkout}" config "${scope}" --replace-all user.email "${AGENTS_SHELL_GIT_USER_EMAIL:-}"
+done
 git config --global init.defaultBranch "${AGENTS_SHELL_REPO_BASE_BRANCH:-main}"
 
 if [[ -n "${GITHUB_TOKEN:-}" && -z "${GH_TOKEN:-}" ]]; then

@@ -1,4 +1,4 @@
-{{- if and .Values.agentsShell.enabled .Values.agentsShell.workspace.enabled (not .Values.agentsShell.workspace.existingClaim) -}}
+{{- if and .Values.agentsShell.enabled (not .Values.agentsShell.workspace.existingClaim) -}}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
