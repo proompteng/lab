@@ -22,13 +22,25 @@ export const readReconciliationFingerprints = (sql: PgClient.PgClient, accountId
     readonly opening_cash_micros: string | null
     readonly opening_cash_observed_at: string | null
   }>`
-    WITH rev AS MATERIALIZED (
-      SELECT table_name,
-        COALESCE(SUM(revision) FILTER (WHERE account_id = ${accountId}), 0)::text || ':' ||
-        COALESCE(SUM(revision) FILTER (WHERE account_id = '__global__'), 0)::text AS fp
-      FROM reconciliation_account_revisions
-      WHERE account_id IN (${accountId}, '__global__')
-      GROUP BY table_name
+    WITH sources AS (
+      -- A repair can disable and then restore user triggers around edits.
+      -- Their catalog tuple identities change even when the revision did not.
+      SELECT c.relname AS table_name,
+        string_agg(t.oid::text || ':' || t.xmin::text || ':' || t.ctid::text, ',' ORDER BY t.oid) AS stamp
+      FROM pg_catalog.pg_trigger t
+      JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+      WHERE c.relnamespace = 'public'::regnamespace
+        AND t.tgname IN ('reconciliation_rev_insert', 'reconciliation_rev_delete',
+                         'reconciliation_rev_update', 'reconciliation_rev_truncate')
+        AND t.tgenabled IN ('O','A')
+      GROUP BY c.relname
+      HAVING count(*) = 4
+    ), rev AS MATERIALIZED (
+      SELECT s.table_name, s.stamp || ':' || COALESCE(a.revision, 0)::text || ':' ||
+        COALESCE(g.revision, 0)::text AS fp
+      FROM sources s
+      LEFT JOIN public.reconciliation_account_revisions a ON a.table_name = s.table_name AND a.account_id = ${accountId}
+      LEFT JOIN public.reconciliation_account_revisions g ON g.table_name = s.table_name AND g.account_id = ''
     ), opening_cash AS (
       SELECT snapshot.cash_micros::text AS cash_micros,
         to_char(event.observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS observed_at
@@ -38,21 +50,22 @@ export const readReconciliationFingerprints = (sql: PgClient.PgClient, accountId
       ORDER BY event.source_sequence
       LIMIT 1
     )
+    -- Never cache an untracked source or a mutable session-local inventory override.
     SELECT
-      COALESCE((SELECT fp FROM rev WHERE table_name = 'tx'), '0:0') AS tx_fp,
-      COALESCE((SELECT fp FROM rev WHERE table_name = 'fills'), '0:0') AS fills_fp,
-      COALESCE((SELECT fp FROM rev WHERE table_name = 'fill_events'), '0:0') AS fill_events_fp,
-      COALESCE((SELECT fp FROM rev WHERE table_name = 'receipts'), '0:0') AS receipts_fp,
-      COALESCE((SELECT fp FROM rev WHERE table_name = 'intents'), '0:0') AS intents_fp,
-      COALESCE((SELECT fp FROM rev WHERE table_name = 'mutations'), '0:0') AS mutations_fp,
-      COALESCE((SELECT fp FROM rev WHERE table_name = 'children'), '0:0') AS children_fp,
-      COALESCE((SELECT fp FROM rev WHERE table_name = 'settlements'), '0:0') AS settlements_fp,
-      COALESCE((SELECT fp FROM rev WHERE table_name = 'fees'), '0:0')
-        || ':' || COALESCE(to_regclass('pg_temp.broker_inventory_debits')::oid::text, '') AS fees_fp,
-      COALESCE((SELECT fp FROM rev WHERE table_name = 'accruals'), '0:0') AS accruals_fp,
-      COALESCE((SELECT fp FROM rev WHERE table_name = 'matches'), '0:0') AS matches_fp,
-      COALESCE((SELECT fp FROM rev WHERE table_name = 'corrections'), '0:0') AS corrections_fp,
-      COALESCE((SELECT fp FROM rev WHERE table_name = 'acks'), '0:0') AS acks_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'accounting_transactions'), gen_random_uuid()::text) AS tx_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'fills'), gen_random_uuid()::text) AS fills_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'broker_events'), gen_random_uuid()::text) AS fill_events_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'accounting_receipts'), gen_random_uuid()::text) AS receipts_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'intents'), gen_random_uuid()::text) AS intents_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'mutation_events'), gen_random_uuid()::text) AS mutations_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'orders'), gen_random_uuid()::text) AS children_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'broker_cash_settlements'), gen_random_uuid()::text) AS settlements_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'broker_fee_accounting'
+        AND to_regclass('pg_temp.broker_inventory_debits') IS NULL), gen_random_uuid()::text) AS fees_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'broker_fee_accruals'), gen_random_uuid()::text) AS accruals_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'broker_fee_accrual_matches'), gen_random_uuid()::text) AS matches_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'broker_fee_match_corrections'), gen_random_uuid()::text) AS corrections_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'broker_fee_posting_acknowledgements'), gen_random_uuid()::text) AS acks_fp,
       (SELECT cash_micros FROM opening_cash) AS opening_cash_micros,
       (SELECT observed_at FROM opening_cash) AS opening_cash_observed_at
   `.pipe(

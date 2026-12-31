@@ -91,6 +91,7 @@ import {
   verifyBrokerStateVersion,
   type BrokerSnapshot,
 } from './reconciliation'
+import { readReconciliationFingerprints } from './reconciliation/fingerprints'
 import { retainAccountCashReporting, readOpeningCash } from './account-baseline'
 import { prepareFeeActivities, postBrokerFeePlans } from './broker-fees'
 import { postCashSettlements, prepareCashSettlements, readCashSettlements } from './cash-settlements'
@@ -3538,6 +3539,91 @@ describePostgres('PostgreSQL execution persistence', () => {
       { status: ReconciliationStatus.Discrepancy },
       { status: ReconciliationStatus.Exact },
     ])
+  })
+
+  test('reconciliation revisions survive equal-size rollback retries and track both sides of filtered updates', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const other = 'other-account'
+        const read = (account = accountId) => readReconciliationFingerprints(sql, account)
+        const initial = yield* read()
+        const initialOther = yield* read(other)
+        const insert = (id: string) => sql`INSERT INTO broker_events (
+          event_id, schema_version, content_hash, normalized_content_hash, event_kind, broker,
+          account_id, source_event_id, source_sequence, occurred_at, observed_at
+        ) VALUES (${id}, 'bayn.paper-broker-event.v1', ${id}, ${id}, 'FILL', 'ALPACA', ${accountId},
+            ${id}, 1, ${occurredAt}, ${observedAt})`
+        // Model a cache warmed by an uncommitted write. These isolated transactions
+        // roll back before the deferred broker payload check.
+        let rolledBack = ''
+        expect(
+          yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                yield* insert(hash('rollback'))
+                rolledBack = (yield* read()).fillEventsFp
+                return yield* Effect.fail('rollback')
+              }),
+            )
+            .pipe(Effect.flip),
+        ).toBe('rollback')
+        expect((yield* read()).fillEventsFp).toBe(initial.fillEventsFp)
+        expect(
+          yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                yield* sql`ALTER TABLE broker_events DISABLE TRIGGER broker_events_append_only`
+                const id = hash('retry')
+                yield* insert(id)
+                const retry = yield* read()
+                expect(retry.fillEventsFp).not.toBe(initial.fillEventsFp)
+                expect(retry.fillEventsFp).not.toBe(rolledBack)
+                expect((yield* read(other)).fillEventsFp).toBe(initialOther.fillEventsFp)
+                yield* sql`UPDATE broker_events SET event_kind = 'ORDER' WHERE event_id = ${id}`
+                const removed = yield* read()
+                expect(removed.fillEventsFp).not.toBe(retry.fillEventsFp)
+                yield* sql`UPDATE broker_events SET event_kind = 'FILL' WHERE event_id = ${id}`
+                const restored = yield* read()
+                expect(restored.fillEventsFp).not.toBe(removed.fillEventsFp)
+                yield* sql`UPDATE broker_events SET account_id = ${other} WHERE event_id = ${id}`
+                expect((yield* read()).fillEventsFp).not.toBe(restored.fillEventsFp)
+                const moved = yield* read(other)
+                expect(moved.fillEventsFp).not.toBe(initialOther.fillEventsFp)
+                yield* sql`DELETE FROM broker_events WHERE event_id = ${id}`
+                expect((yield* read(other)).fillEventsFp).not.toBe(moved.fillEventsFp)
+                return yield* Effect.fail('rollback')
+              }),
+            )
+            .pipe(Effect.flip),
+        ).toBe('rollback')
+      }),
+    )
+  })
+
+  test('temporary inventory edits and table truncation cannot reuse a warmed fee fingerprint', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const initial = yield* readReconciliationFingerprints(sql, accountId)
+            yield* sql`CREATE TEMP TABLE broker_inventory_debits (quantity_atoms bigint) ON COMMIT DROP`
+            const empty = yield* readReconciliationFingerprints(sql, accountId)
+            yield* sql`INSERT INTO pg_temp.broker_inventory_debits VALUES (1000)`
+            const edited = yield* readReconciliationFingerprints(sql, accountId)
+            expect(empty.feesFp).not.toBe(initial.feesFp)
+            expect(edited.feesFp).not.toBe(empty.feesFp)
+            yield* sql`ALTER TABLE broker_fee_posting_acknowledgements DISABLE TRIGGER broker_fee_posting_acknowledgements_no_truncate`
+            yield* sql`TRUNCATE broker_fee_posting_acknowledgements`
+            yield* sql`ALTER TABLE broker_fee_posting_acknowledgements ENABLE TRIGGER broker_fee_posting_acknowledgements_no_truncate`
+            const cleared = yield* readReconciliationFingerprints(sql, accountId)
+            expect(cleared.acksFp).not.toBe(initial.acksFp)
+            expect(cleared.intentsFp).toBe(initial.intentsFp)
+          }),
+        )
+      }),
+    )
   })
 
   test('MVCC fingerprint cache preserves byte-for-byte determinism, skips redundant reads, and fails closed on DB or snapshot tampering', async () => {
