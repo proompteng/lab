@@ -15,7 +15,7 @@ import {
 } from '../observability'
 import { CycleState, CycleTerminalReason, ExecutionCalendarObservationMaterialSchema } from '../model'
 import { describeEntryAllocation, EntryAllocationFactsSchema } from '../entry-allocation-observation'
-import { entryAllocationDocumentColumns, entryAllocationFactsProjection } from './entry-allocation-query'
+import { entryAllocationDocumentColumns, lastEntryAllocationQuery } from './entry-allocation-query'
 import { releasedStopQuery } from './released-stop-query'
 import { Authority, KillState, NativeProtectionSchema, ReconciliationStatus } from '../../execution/contracts'
 import {
@@ -591,56 +591,7 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             ) AS jt ON true
           ),
           last_entry_allocation AS (
-            ${entryAllocationFactsProjection(
-              sql,
-              sql`
-                SELECT
-                  cycle.account_id,
-                  cycle.execution_session_date,
-                  decision.created_at,
-                  decision.target_plan_status,
-                  decision.target_weights,
-                  decision.allocation_capital_micros,
-                  decision.max_daily_traded_notional_micros,
-                  decision.entry_restriction,
-                  decision.planner_input,
-                  decision.bindings_account_id,
-                  decision.planner_broker_state,
-                  decision.strategy_obs_purpose,
-                  decision.strategy_obs_broker_state
-                FROM last_cycle AS cycle
-                JOIN observed_decision AS decision ON decision.cycle_id = cycle.cycle_id
-                WHERE cycle.account_id = (SELECT account_id FROM selected_account)
-                  AND cycle.state = 'NO_TRADE'
-                UNION ALL
-                SELECT
-                  cycle.account_id,
-                  cycle.execution_session_date,
-                  decision.created_at,
-                  jt.target_plan_status,
-                  jt.target_weights,
-                  jt.allocation_capital_micros,
-                  jt.max_daily_traded_notional_micros,
-                  jt.entry_restriction,
-                  jt.planner_input,
-                  jt.bindings_account_id,
-                  jt.planner_broker_state,
-                  jt.strategy_obs_purpose,
-                  jt.strategy_obs_broker_state
-                FROM last_cycle AS cycle
-                JOIN autonomous_cycle_shadow_decisions AS decision ON decision.cycle_id = cycle.cycle_id
-                LEFT JOIN LATERAL JSON_TABLE(
-                  decision.document,
-                  '$'
-                  COLUMNS (
-                    ${entryAllocationDocumentColumns(sql)}
-                  )
-                ) AS jt ON true
-                WHERE cycle.account_id = (SELECT account_id FROM selected_account)
-                  AND cycle.state = 'NO_TRADE'
-                  AND NOT EXISTS (SELECT 1 FROM observed_decision AS observed WHERE observed.cycle_id = cycle.cycle_id)
-              `,
-            )}
+            ${lastEntryAllocationQuery(sql)}
           ),
           cycle_intents AS (
             SELECT intent.*
