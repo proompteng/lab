@@ -14,6 +14,26 @@ export const entryAllocationDocumentColumns = (sql: PgClient.PgClient): Fragment
   strategy_obs_broker_state jsonb PATH '$.strategyDecision.evidence.observation.portfolio.brokerState'
 `
 
+export const entryAllocationPriorTurnoverSubquery = (
+  sql: PgClient.PgClient,
+  accountIdExpr: Fragment,
+  sessionDateExpr: Fragment,
+  createdAtExpr: Fragment,
+): Fragment => sql`
+  SELECT coalesce(sum(transaction.notional_micros), 0)::text
+  FROM accounting_transactions AS transaction
+  WHERE transaction.account_id = ${accountIdExpr}
+    AND transaction.occurred_at <= ${createdAtExpr}
+    AND transaction.occurred_at >= (${sessionDateExpr}::timestamp AT TIME ZONE 'America/New_York')
+    AND transaction.occurred_at < ((${sessionDateExpr} + 1)::timestamp AT TIME ZONE 'America/New_York')
+    AND EXISTS (
+      SELECT 1 FROM accounting_receipts AS receipt
+      WHERE receipt.intent_id = transaction.intent_id
+        AND receipt.broker_event_id = transaction.broker_event_id
+        AND receipt.recorded_at <= ${createdAtExpr}
+    )
+`
+
 export const entryAllocationFactsProjection = (sql: PgClient.PgClient, source: Fragment): Fragment => sql`
   SELECT jsonb_build_object(
     'noTrade', coalesce(src.target_plan_status = 'NO_TRADE', false),
@@ -28,18 +48,7 @@ export const entryAllocationFactsProjection = (sql: PgClient.PgClient, source: F
     'allocationCapitalMicros', src.allocation_capital_micros,
     'maximumTurnoverMicros', src.max_daily_traded_notional_micros,
     'priorRecordedTurnoverMicros', (
-      SELECT coalesce(sum(transaction.notional_micros), 0)::text
-      FROM accounting_transactions AS transaction
-      WHERE transaction.account_id = src.account_id
-        AND transaction.occurred_at <= src.created_at
-        AND transaction.occurred_at >= (src.execution_session_date::timestamp AT TIME ZONE 'America/New_York')
-        AND transaction.occurred_at < ((src.execution_session_date + 1)::timestamp AT TIME ZONE 'America/New_York')
-        AND EXISTS (
-          SELECT 1 FROM accounting_receipts AS receipt
-          WHERE receipt.intent_id = transaction.intent_id
-            AND receipt.broker_event_id = transaction.broker_event_id
-            AND receipt.recorded_at <= src.created_at
-        )
+      ${entryAllocationPriorTurnoverSubquery(sql, sql`src.account_id`, sql`src.execution_session_date`, sql`src.created_at`)}
     )
   ) AS facts
   FROM (${source}) AS src

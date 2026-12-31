@@ -15,7 +15,11 @@ import {
 } from '../observability'
 import { CycleState, CycleTerminalReason, ExecutionCalendarObservationMaterialSchema } from '../model'
 import { describeEntryAllocation, EntryAllocationFactsSchema } from '../entry-allocation-observation'
-import { entryAllocationDocumentColumns, entryAllocationFactsProjection } from './entry-allocation-query'
+import {
+  entryAllocationDocumentColumns,
+  entryAllocationFactsProjection,
+  entryAllocationPriorTurnoverSubquery,
+} from './entry-allocation-query'
 import { releasedStopQuery } from './released-stop-query'
 import { Authority, KillState, NativeProtectionSchema, ReconciliationStatus } from '../../execution/contracts'
 import {
@@ -590,7 +594,36 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
               )
             ) AS jt ON true
           ),
+          last_entry_allocation_meta AS (
+            SELECT
+              cycle.account_id,
+              cycle.execution_session_date,
+              meta.created_at,
+              meta.account_id AS bindings_account_id,
+              meta.entry_allocation_facts
+            FROM last_cycle AS cycle
+            JOIN execution_shadow_decision_metadata AS meta ON meta.cycle_id = cycle.cycle_id
+            WHERE cycle.account_id = (SELECT account_id FROM selected_account)
+              AND cycle.state = 'NO_TRADE'
+              AND meta.metadata_version >= 2
+            LIMIT 1
+          ),
           last_entry_allocation AS (
+            SELECT
+              meta.entry_allocation_facts || jsonb_build_object(
+                'priorRecordedTurnoverMicros', (
+                  ${entryAllocationPriorTurnoverSubquery(
+                    sql,
+                    sql`meta.account_id`,
+                    sql`meta.execution_session_date`,
+                    sql`meta.created_at`,
+                  )}
+                )
+              ) AS facts
+            FROM last_entry_allocation_meta AS meta
+            WHERE meta.entry_allocation_facts IS NOT NULL
+              AND meta.bindings_account_id = meta.account_id
+            UNION ALL
             ${entryAllocationFactsProjection(
               sql,
               sql`
@@ -612,6 +645,7 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
                 JOIN observed_decision AS decision ON decision.cycle_id = cycle.cycle_id
                 WHERE cycle.account_id = (SELECT account_id FROM selected_account)
                   AND cycle.state = 'NO_TRADE'
+                  AND NOT EXISTS (SELECT 1 FROM last_entry_allocation_meta)
                 UNION ALL
                 SELECT
                   cycle.account_id,
@@ -638,6 +672,7 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
                 ) AS jt ON true
                 WHERE cycle.account_id = (SELECT account_id FROM selected_account)
                   AND cycle.state = 'NO_TRADE'
+                  AND NOT EXISTS (SELECT 1 FROM last_entry_allocation_meta)
                   AND NOT EXISTS (SELECT 1 FROM observed_decision AS observed WHERE observed.cycle_id = cycle.cycle_id)
               `,
             )}
