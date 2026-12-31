@@ -581,6 +581,10 @@
       "pattern": "^dependency-closure(?: \\(.*\\))?(?: /.*)?$"
     },
     {
+      "id": "validate-image",
+      "pattern": "^validate-image(?: \\(.*\\))?(?: /.*)?$"
+    },
+    {
       "id": "image",
       "pattern": "^image(?: \\(.*\\))?(?: /.*)?$"
     }
