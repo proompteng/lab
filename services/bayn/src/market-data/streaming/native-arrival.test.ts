@@ -1913,23 +1913,104 @@ test('coalesceLingerMs batches rapid chunks into a single append and flushes imm
   expect(thresholdStore.chunks.length).toBe(32)
   expect(thresholdBatchSizes[0]).toBe(32)
 
-  // 3. Explicit flush / close flushes immediately without stalling for a long linger.
+  // A partial chunk enters asynchronous compression only when explicitly flushed.
   const flushStore = memoryStore()
   const flushStartedMs = Date.now()
   await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
-        const capture = yield* makeNativeArrivalJournal(epoch, flushStore.store, {
-          chunkBytes: 1,
-          queueBytes: 1024 * 1024,
-          overflow: 'fail-incomplete',
-          coalesceLingerMs: 10_000,
-        })
+        const appended = yield* Deferred.make<void>()
+        const capture = yield* makeNativeArrivalJournal(
+          epoch,
+          {
+            ...flushStore.store,
+            append: (batch) =>
+              flushStore.store.append(batch).pipe(Effect.tap(() => Deferred.succeed(appended, undefined))),
+          },
+          {
+            chunkBytes: 256 * 1024,
+            queueBytes: 1024 * 1024,
+            overflow: 'fail-incomplete',
+            coalesceLingerMs: 10_000,
+          },
+        )
         yield* capture.observe(observation(1, 'immediate-flush'))
         yield* capture.flush
+        yield* Deferred.await(appended).pipe(Effect.timeout(1_000))
+        yield* Effect.yieldNow
+        expect(capture.status()).toMatchObject({ status: 'RECORDING', durableConsumerSequence: 1 })
       }),
     ),
   )
   expect(Date.now() - flushStartedMs).toBeLessThan(3_000)
   expect(flushStore.chunks.length).toBe(1)
+  expect(flushStore.ends[0]).toMatchObject({ status: 'STOPPED', durableConsumerSequence: 1 })
+})
+
+test('a waiting producer wakes the coalescing writer before the next chunk can fit', async () => {
+  const { store, chunks, ends } = memoryStore()
+  const inputs = [observation(1), observation(2)]
+  const first = Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, [nativeArrival(epoch, inputs[0]!)]))
+  const second = Result.getOrThrow(
+    makeNativeArrivalChunk(epoch, 1, first.contentHash, [nativeArrival(epoch, inputs[1]!)]),
+  )
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const capture = yield* makeNativeArrivalJournal(epoch, store, {
+          chunkBytes: 1,
+          queueBytes: first.compressed.byteLength + second.compressed.byteLength - 1,
+          coalesceLingerMs: 10_000,
+        })
+        yield* capture.observe(inputs[0]!)
+        yield* capture.observe(inputs[1]!).pipe(Effect.timeout(1_000))
+        expect(capture.status().durableConsumerSequence).toBe(1)
+      }),
+    ),
+  )
+  expect(chunks.map((chunk) => chunk.contentHash)).toEqual([first.contentHash, second.contentHash])
+  expect(ends[0]).toMatchObject({ status: 'STOPPED', observedConsumerSequence: 2, durableConsumerSequence: 2 })
+})
+
+test('coalescing is bounded by the first pending chunk and shutdown drains the remaining immutable prefix', async () => {
+  const { store, chunks, ends } = memoryStore()
+  const batches: number[][] = []
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const capture = yield* makeNativeArrivalJournal(
+          epoch,
+          {
+            ...store,
+            append: (batch) =>
+              store.append(batch).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    batches.push(batch.map((chunk) => chunk.header.lastConsumerSequence))
+                  }),
+                ),
+              ),
+          },
+          { chunkBytes: 1, queueBytes: 1_000_000, coalesceLingerMs: 50 },
+        )
+        yield* capture.observe(observation(1))
+        yield* TestClock.adjust(49)
+        yield* capture.observe(observation(2))
+        expect(chunks).toHaveLength(0)
+        yield* TestClock.adjust(1)
+        expect(batches).toEqual([[1, 2]])
+        yield* capture.observe(observation(3))
+        expect(capture.status()).toMatchObject({ durableConsumerSequence: 2, observedConsumerSequence: 3 })
+      }),
+    ).pipe(Effect.provide(TestClock.layer())),
+  )
+  expect(batches).toEqual([[1, 2], [3]])
+  expect(chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch)))).toEqual(
+    [1, 2, 3].map((sequence) => nativeArrival(epoch, observation(sequence))),
+  )
+  expect(ends[0]).toMatchObject({
+    status: 'STOPPED',
+    durableConsumerSequence: 3,
+    lastChunkHash: chunks[2]!.contentHash,
+  })
 })

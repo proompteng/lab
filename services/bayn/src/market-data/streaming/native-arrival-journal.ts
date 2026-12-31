@@ -189,7 +189,14 @@ export const makeNativeArrivalJournal = (
     let stagedBytes = 0
     let stagedCompressedBytes = 0
     let nextToCompress = 0
-    let explicitFlushRequested = false
+    // A flush can run before its asynchronous compression completes. Keep the
+    // requested prefix urgent until append acknowledges it, even across wakes.
+    let flushThroughSequence = 0
+    const requestFlush = (through: number) => {
+      if (through <= flushThroughSequence) return
+      flushThroughSequence = through
+      Queue.offerUnsafe(wake, undefined)
+    }
     let pacingPausedAtDurableSequence: number | undefined
     const staged: StagedArrivalBatch[] = []
     const pending: NativeArrivalChunk[] = []
@@ -373,8 +380,10 @@ export const makeNativeArrivalJournal = (
           return fail(
             new NativeArrivalCaptureError({ message: 'Native arrival chunk exceeds the compressed queue byte bound' }),
           )
-        while (!closing && isRecording() && queuedBytes + chunk.success.compressed.byteLength > bounds.queueBytes)
+        while (!closing && isRecording() && queuedBytes + chunk.success.compressed.byteLength > bounds.queueBytes) {
+          requestFlush(chunk.success.header.firstConsumerSequence - 1)
           yield* Queue.take(space)
+        }
         if ((!draining && closing) || (draining ? !canDrain() : !isRecording())) return
         records = []
         recordBytes = 0
@@ -432,32 +441,18 @@ export const makeNativeArrivalJournal = (
     const shouldFlushImmediately = () =>
       closing ||
       appendFailed ||
-      explicitFlushRequested ||
+      durableSequence < flushThroughSequence ||
       failure !== undefined ||
       pending.length >= coalesceBatchChunkThreshold ||
       queuedBytes >= Math.min(drainMaxBytes, bounds.queueBytes)
+    const waitForBatch = Effect.gen(function* () {
+      while (!shouldFlushImmediately()) yield* Queue.take(wake)
+    }).pipe(Effect.timeoutOption(coalesceLingerMs))
     const worker = yield* Effect.gen(function* () {
-      const clock = yield* Clock.Clock
       while (!closing && !appendFailed) {
         yield* Queue.take(wake)
+        if (coalesceLingerMs > 0 && pending.length > 0 && !shouldFlushImmediately()) yield* waitForBatch
         if (closing || appendFailed) break
-        if (coalesceLingerMs > 0 && pending.length > 0 && !shouldFlushImmediately()) {
-          const deadlineMs = (yield* clock.currentTimeMillis) + coalesceLingerMs
-          while (!shouldFlushImmediately()) {
-            const remainingMs = deadlineMs - (yield* clock.currentTimeMillis)
-            if (remainingMs <= 0) break
-            const signaled = yield* Queue.take(wake).pipe(
-              Effect.as(true),
-              Effect.timeoutOrElse({
-                duration: Duration.millis(remainingMs),
-                orElse: () => Effect.succeed(false),
-              }),
-            )
-            if (!signaled) break
-          }
-        }
-        if (closing || appendFailed) break
-        explicitFlushRequested = false
         yield* drain(true)
         if (failure !== undefined && !reportedFailure) yield* reportFailure(failure)
       }
@@ -589,14 +584,10 @@ export const makeNativeArrivalJournal = (
       return undefined
     }
     return {
-      flush: buffer.withPermit(failIncomplete ? flushStaged(false) : flushBackpressure()).pipe(
-        Effect.tap(() =>
-          Effect.sync(() => {
-            explicitFlushRequested = true
-            Queue.offerUnsafe(wake, undefined)
-          }),
-        ),
-      ),
+      flush: Effect.suspend(() => {
+        requestFlush(observedSequence)
+        return buffer.withPermit(failIncomplete ? flushStaged(false) : flushBackpressure())
+      }),
       paceBootstrap: ({ maxWaitMs }) =>
         Effect.suspend(() => {
           if (!failIncomplete || !isRecording() || closing || maxWaitMs <= 0) return Effect.void
