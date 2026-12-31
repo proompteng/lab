@@ -25,7 +25,7 @@ import {
   type ExecutionControllerConfig,
   type NativeExecutionRuntime,
 } from './restate-execution-controller'
-import { acquireRestateTelemetry } from './restate-telemetry'
+import { acquireRestateTelemetry, createRestateLoggerTransport, type TraceContextHeaders } from './restate-telemetry'
 import {
   makeConfiguredMetricsRuntimeLayer,
   makeConfiguredTelemetryRuntimeLayer,
@@ -262,6 +262,7 @@ const sendMarketChange = (
   config: Pick<ExecutionControllerConfig, 'controllerKey' | 'operationTimeoutMs' | 'sourceRevision' | 'servicePrefix'>,
   event: MarketChangedWakeup,
   activationToken: Redacted.Redacted<string>,
+  traceHeaders: () => TraceContextHeaders = () => ({}),
 ): Effect.Effect<MarketChangedAck | undefined, KafkaMarketFailure> => {
   if (event.sourceRevision !== config.sourceRevision)
     return Effect.fail(
@@ -274,6 +275,7 @@ const sendMarketChange = (
   const body = JSON.stringify(event)
   return Effect.tryPromise({
     try: async (signal): Promise<MarketChangedAck | undefined> => {
+      const propagated = traceHeaders()
       const response = await fetch(
         `${ingressOrigin}/${executionServiceName('controller', config.servicePrefix)}/${encodeURIComponent(config.controllerKey)}/marketChanged`,
         {
@@ -283,6 +285,8 @@ const sendMarketChange = (
             'content-type': 'application/json',
             'idempotency-key': `bayn-market-hint-${event.eventId}`,
             authorization: `Bearer ${Redacted.value(activationToken)}`,
+            ...(propagated.traceparent === undefined ? {} : { traceparent: propagated.traceparent }),
+            ...(propagated.tracestate === undefined ? {} : { tracestate: propagated.tracestate }),
           },
           body,
           signal: AbortSignal.any([signal, AbortSignal.timeout(config.operationTimeoutMs)]),
@@ -323,8 +327,9 @@ export const publishMarketChange = (
   config: Pick<ExecutionControllerConfig, 'controllerKey' | 'operationTimeoutMs' | 'sourceRevision' | 'servicePrefix'>,
   event: MarketChangedWakeup,
   activationToken: Redacted.Redacted<string>,
+  traceHeaders: () => TraceContextHeaders = () => ({}),
 ): Effect.Effect<void, KafkaMarketFailure> =>
-  sendMarketChange(ingressOrigin, config, event, activationToken).pipe(Effect.asVoid)
+  sendMarketChange(ingressOrigin, config, event, activationToken, traceHeaders).pipe(Effect.asVoid)
 
 /**
  * Pace deferred and suppressed Data hints outside the caller's acceptance timeout so
@@ -334,6 +339,7 @@ export const makeMarketChangePublisher = (
   ingressOrigin: string,
   config: Pick<ExecutionControllerConfig, 'controllerKey' | 'operationTimeoutMs' | 'sourceRevision' | 'servicePrefix'>,
   activationToken: Redacted.Redacted<string>,
+  traceHeaders: () => TraceContextHeaders = () => ({}),
 ) =>
   Effect.gen(function* () {
     const flushTrigger = yield* Queue.dropping<void>(1)
@@ -373,7 +379,9 @@ export const makeMarketChangePublisher = (
               const flushGen = ++nextGeneration
               const started = step({ type: 'FLUSH_WAKE', generation: flushGen, nowMs })
               if (!started.matches('Sending') || started.context.generation !== flushGen) continue
-              const result = yield* Effect.result(sendMarketChange(ingressOrigin, config, pending, activationToken))
+              const result = yield* Effect.result(
+                sendMarketChange(ingressOrigin, config, pending, activationToken, traceHeaders),
+              )
               const doneNowMs = yield* Clock.currentTimeMillis
               if (Result.isFailure(result)) {
                 step({
@@ -406,7 +414,9 @@ export const makeMarketChangePublisher = (
           const sendGeneration = ++nextGeneration
           step({ type: 'SEND_CONTROL', generation: sendGeneration })
           interruptSleep()
-          const result = yield* Effect.result(sendMarketChange(ingressOrigin, config, event, activationToken))
+          const result = yield* Effect.result(
+            sendMarketChange(ingressOrigin, config, event, activationToken, traceHeaders),
+          )
           if (Result.isFailure(result)) {
             step({ type: 'CONTROL_FAILED', generation: sendGeneration })
             return yield* result.failure
@@ -427,7 +437,9 @@ export const makeMarketChangePublisher = (
         const sendGeneration = ++nextGeneration
         step({ type: 'SEND_DATA', generation: sendGeneration, event, nowMs })
         interruptSleep()
-        const result = yield* Effect.result(sendMarketChange(ingressOrigin, config, event, activationToken))
+        const result = yield* Effect.result(
+          sendMarketChange(ingressOrigin, config, event, activationToken, traceHeaders),
+        )
         const doneNowMs = yield* Clock.currentTimeMillis
         if (Result.isFailure(result)) {
           const afterFailure = step({
@@ -528,6 +540,7 @@ export const makeRestateExecutionEndpointHandler = (
   return restate.createEndpointHandler({
     services: [controller, observations, projector, activities, inference],
     identityKeys: [...identityKeys],
+    logger: createRestateLoggerTransport('bayn-execution-controller'),
   })
 }
 
@@ -585,7 +598,12 @@ export const restateExecutionServerProgram = Effect.gen(function* () {
     ),
   )
   yield* acquireRestateHttp2Server(server, port)
-  const publishMarketEvent = yield* makeMarketChangePublisher(ingressOrigin, config, activationToken)
+  const publishMarketEvent = yield* makeMarketChangePublisher(
+    ingressOrigin,
+    config,
+    activationToken,
+    telemetry.traceHeaders,
+  )
   yield* startMarketWakeups(publishMarketEvent)
   yield* Effect.logInfo('Bayn native Restate execution endpoint is listening').pipe(
     Effect.annotateLogs({
