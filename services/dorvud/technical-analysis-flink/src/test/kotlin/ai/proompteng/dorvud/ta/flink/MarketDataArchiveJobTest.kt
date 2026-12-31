@@ -513,6 +513,41 @@ class MarketDataArchiveJobTest {
   }
 
   @Test
+  fun `decodes rest updatedBars correction envelope into archive bar record`() {
+    val iexRoutes = routes.mapValues { (_, route) -> if (route.feed == "sip") route.copy(feed = "iex") else route }
+    val eventTime = Instant.parse("2026-12-30T14:35:00Z")
+    val ingestTime = Instant.parse("2026-12-30T14:36:35Z")
+    val wire =
+      """
+      {
+        "ingestTs":"$ingestTime",
+        "eventTs":"$eventTime",
+        "feed":"iex",
+        "channel":"updatedBars",
+        "symbol":"SNDK",
+        "seq":2,
+        "payload":{"T":"u","S":"SNDK","o":86.89,"h":87.08,"l":86.34,"c":86.98,"v":24172.0,"vw":86.674842,"n":313,"t":"$eventTime"},
+        "isFinal":true,
+        "source":"rest",
+        "version":2,
+        "provider":"alpaca",
+        "marketSession":"regular",
+        "delayClass":"real_time_exchange_only"
+      }
+      """.trimIndent()
+    val decoded = decodeArchiveBar(ArchiveKafkaRecord("torghut.bars.1m.v1", 0, 123, wire), iexRoutes)
+    assertEquals("iex", decoded.feed)
+    assertEquals("updatedBars", decoded.channel)
+    assertEquals("SNDK", decoded.symbol)
+    assertEquals(eventTime, decoded.eventTime)
+    assertEquals(ingestTime, decoded.ingestionTime)
+    assertTrue(decoded.final)
+    assertEquals(86.98, decoded.close)
+    assertEquals(24172.0, decoded.volume)
+    assertEquals(313L, decoded.tradeCount)
+  }
+
+  @Test
   fun `rejects spoofed or missing SIP provenance across all record kinds`() {
     val shadowRoutes = MarketDataArchiveConfig.fromEnv(iexEnvironment() + sipShadowEnv).routes
     val invalidFields =

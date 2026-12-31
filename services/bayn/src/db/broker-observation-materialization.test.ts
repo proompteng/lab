@@ -13,7 +13,8 @@ import {
   observedBrokerState,
   type ObservedBrokerSnapshot,
 } from '../broker/alpaca/observed-snapshot'
-import { canonicalHashV1Result, canonicalJsonWithHashV1Result, sha256 } from '../hash'
+import { canonicalHashV1Effect, canonicalHashV1Result, canonicalJsonWithHashV1Result, sha256 } from '../hash'
+import { isFrozenEvidence } from '../immutable-evidence'
 import { strictParseOptions } from '../schemas'
 import { valkeyFixture } from '../testing/valkey-fixture'
 import { ValkeyCacheError } from '../valkey-cache'
@@ -158,6 +159,9 @@ describe('Broker snapshot materialization reuse', () => {
         expect(Reflect.set(history.orders.rows, 'length', 0)).toBe(false)
         expect(Reflect.set(history.orders.rows[0]!.value, 'symbol', 'CHANGED')).toBe(false)
         expect(Reflect.set(history.fills[0]!.value, 'priceAtoms', '0')).toBe(false)
+        expect(isFrozenEvidence(first)).toBe(true)
+        expect(isFrozenEvidence(history.orders.rows)).toBe(true)
+        expect(yield* canonicalHashV1Effect(first)).toBe(Result.getOrThrow(canonicalHashV1Result(first)))
         expect((yield* f.store.readForReconciliation).observation).toBe(first)
         expect(yield* f.store.read).toBe(first)
         expect(f.counts()).toEqual({ queries: 3, reads: 3 })

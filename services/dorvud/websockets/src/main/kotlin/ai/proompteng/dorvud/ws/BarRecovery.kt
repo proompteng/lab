@@ -15,6 +15,8 @@ import java.time.Duration
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 private val logger = KotlinLogging.logger {}
 
@@ -32,6 +34,8 @@ internal data class BarMarketPayload(
   val vwapBits: Long?,
   val tradeCount: Long?,
 ) {
+  fun canonicalKey(): String = "$openBits:$highBits:$lowBits:$closeBits:$volumeBits:${vwapBits ?: "null"}:${tradeCount ?: "null"}"
+
   companion object {
     fun from(bar: AlpacaBar): BarMarketPayload =
       fromValues(
@@ -95,11 +99,30 @@ internal data class DeliveredBar(
   val revision: BarRevision,
 )
 
+internal data class BarRecoveryPublication(
+  val bar: AlpacaBar,
+  val correction: Boolean,
+)
+
+internal fun AlpacaBar.toUpdatedBar(): AlpacaUpdatedBar =
+  AlpacaUpdatedBar(
+    symbol = symbol,
+    open = open,
+    high = high,
+    low = low,
+    close = close,
+    volume = volume,
+    vwap = vwap,
+    tradeCount = tradeCount,
+    timestamp = timestamp,
+  )
+
 internal data class BarRecoveryResult(
   val window: AlpacaBarsBackfillWindow,
   val observed: Int,
   val published: Int,
   val seeded: Int = 0,
+  val corrections: Int = 0,
 )
 
 // Match the revision order consumed by Flink and Bayn, regardless of acknowledgement order.
@@ -124,15 +147,82 @@ internal class BarRecovery(
     val symbols: Set<String>,
   )
 
-  private val delivered = ConcurrentHashMap<BarIdentity, DeliveredBar>()
+  private data class AcknowledgedBar(
+    val values: BarMarketPayload,
+    val revision: BarRevision?,
+    val generation: Long,
+  )
+
+  private data class BarPublishOutcome(
+    val identity: BarIdentity,
+    val eventAt: Instant,
+    val published: Int,
+    val correction: Int,
+    val raced: Boolean,
+  )
+
+  private val stripes = Array(64) { Any() }
+  private val generation = AtomicLong(0)
+  private val delivered = ConcurrentHashMap<BarIdentity, AcknowledgedBar>()
+  private val liveActivity = ConcurrentHashMap<BarIdentity, Long>()
+  private val lastRecoveryIngestMs = ConcurrentHashMap<BarIdentity, Long>()
+  private val pendingRecheck = ConcurrentHashMap<BarIdentity, Instant>()
   private val lock = Mutex()
   private val seededSymbols = mutableSetOf<String>()
 
   @Volatile
   private var completed: CompletedScan? = null
 
-  fun recordDelivered(bar: DeliveredBar) {
-    delivered.merge(bar.identity, bar, ::newerBar)
+  private fun stripeFor(identity: BarIdentity): Any = stripes[(identity.hashCode() and Int.MAX_VALUE) % stripes.size]
+
+  fun prepareLiveBarIngestTs(
+    symbol: String,
+    eventAt: Instant,
+    proposedIngestMs: Long,
+  ): Instant {
+    val identity = BarIdentity(symbol, eventAt)
+    return synchronized(stripeFor(identity)) {
+      val gen = generation.incrementAndGet()
+      liveActivity.merge(identity, gen, ::maxOf)
+      val minIngestMs = lastRecoveryIngestMs[identity]?.let { it + 1L } ?: proposedIngestMs
+      Instant.ofEpochMilli(maxOf(proposedIngestMs, minIngestMs))
+    }
+  }
+
+  fun recordLiveDeliveryStarted(
+    symbol: String,
+    eventAt: Instant,
+  ) {
+    val identity = BarIdentity(symbol, eventAt)
+    synchronized(stripeFor(identity)) {
+      val gen = generation.incrementAndGet()
+      liveActivity.merge(identity, gen, ::maxOf)
+    }
+  }
+
+  fun recordDelivered(
+    symbol: String,
+    eventAt: Instant,
+    values: BarMarketPayload,
+    revision: BarRevision? = null,
+    live: Boolean = true,
+  ) {
+    val identity = BarIdentity(symbol, eventAt)
+    val gen = generation.incrementAndGet()
+    if (live) {
+      liveActivity.merge(identity, gen, ::maxOf)
+    }
+    delivered.compute(identity) { _, existing ->
+      if (existing != null && existing.revision != null && revision != null && revision < existing.revision) {
+        existing
+      } else {
+        AcknowledgedBar(
+          values = values,
+          revision = revision ?: existing?.revision,
+          generation = maxOf(gen, existing?.generation ?: 0L),
+        )
+      }
+    }
   }
 
   fun isFullScanDue(
@@ -148,71 +238,117 @@ internal class BarRecovery(
     symbols: Set<String>,
     fetch: suspend (AlpacaBarsBackfillWindow) -> List<AlpacaBar>,
     seed: suspend (AlpacaBarsBackfillWindow, Set<String>) -> Collection<DeliveredBar> = { _, _ -> emptyList() },
-    publish: suspend (AlpacaBar) -> Unit,
-  ): BarRecoveryResult =
-    reconcileBatch(now, symbols, fetch, seed) { batch ->
-      coroutineScope {
-        batch
-          .map { bar ->
-            async(start = CoroutineStart.UNDISPATCHED) {
-              publish(bar)
-            }
-          }.awaitAll()
-      }
-    }
-
-  suspend fun reconcileBatch(
-    now: Instant,
-    symbols: Set<String>,
-    fetch: suspend (AlpacaBarsBackfillWindow) -> List<AlpacaBar>,
-    seed: suspend (AlpacaBarsBackfillWindow, Set<String>) -> Collection<DeliveredBar> = { _, _ -> emptyList() },
-    publishBatch: suspend (List<AlpacaBar>) -> Unit,
+    publish: suspend (BarRecoveryPublication, (Long) -> Instant?) -> Unit,
   ): BarRecoveryResult =
     lock.withLock {
       require(symbols.isNotEmpty())
       val end = now.truncatedTo(ChronoUnit.MINUTES)
       val earliest = end.minus(lookback)
-      delivered.entries.removeIf { (identity, _) -> identity.eventAt < earliest }
-      val seededCount = seedMissing(AlpacaBarsBackfillWindow(earliest, end), symbols, seed)
+      delivered.keys.removeIf { it.eventAt < earliest }
+      liveActivity.keys.removeIf { it.eventAt < earliest }
+      lastRecoveryIngestMs.keys.removeIf { it.eventAt < earliest }
+      pendingRecheck.keys.removeIf { it.eventAt < earliest }
       val previous = completed
       val full = previous == null || previous.symbols != symbols || !now.isBefore(previous.fullScanAt.plus(Duration.ofHours(1)))
-      val start = if (full) earliest else maxOf(earliest, previous.at.minus(Duration.ofMinutes(5)))
+      val start =
+        if (full) {
+          earliest
+        } else {
+          val base = maxOf(earliest, previous.at.minus(Duration.ofMinutes(5)))
+          val recheckMin =
+            pendingRecheck
+              .entries
+              .filter { (identity, _) -> identity.symbol in symbols }
+              .minOfOrNull { it.value }
+          if (recheckMin != null) {
+            maxOf(earliest, minOf(base, recheckMin))
+          } else {
+            base
+          }
+        }
       val window = AlpacaBarsBackfillWindow(start, end)
+      val seeded = seedMissing(window, symbols, seed)
+      val fetchGeneration = generation.get()
       val bars =
-        fetch(window).mapNotNull { bar ->
+        fetch(window).filter { bar ->
           require(bar.symbol in symbols) { "bar recovery returned an unrequested symbol" }
           val eventAt = Instant.parse(bar.timestamp)
           require(eventAt == eventAt.truncatedTo(ChronoUnit.MINUTES)) { "bar recovery returned an unaligned minute" }
-          if (eventAt >= start && eventAt < end) BarIdentity(bar.symbol, eventAt) to bar else null
+          eventAt >= start && eventAt < end
         }
-      require(bars.map { it.first }.toSet().size == bars.size) { "bar recovery returned duplicate minutes" }
-      val candidates =
-        bars
-          .sortedWith(compareBy({ it.first.eventAt }, { it.first.symbol }))
+      require(bars.map { BarIdentity(it.symbol, Instant.parse(it.timestamp)) }.toSet().size == bars.size) {
+        "bar recovery returned duplicate minutes"
+      }
       var published = 0
-      var cursor = 0
-      while (cursor < candidates.size) {
+      var corrections = 0
+      val ordered = bars.sortedWith(compareBy({ it.timestamp }, { it.symbol }))
+      var next = 0
+      while (next < ordered.size) {
         currentCoroutineContext().ensureActive()
-        val batch = ArrayList<AlpacaBar>(minOf(publishBatchSize, candidates.size - cursor))
-        while (cursor < candidates.size && batch.size < publishBatchSize) {
-          val (identity, bar) = candidates[cursor++]
-          val payload = BarMarketPayload.from(bar)
-          val current = delivered[identity]
-          // Recheck immediately before each batch so a newer live bar acknowledged during pacing is not overwritten.
-          if (current == null || (current.payload != payload && current.revision.ingestTs < now)) {
-            batch += bar
+        val batch = ordered.subList(next, minOf(ordered.size, next + publishBatchSize))
+        next += batch.size
+        val outcomes =
+          coroutineScope {
+            batch
+              .map { bar ->
+                async(start = CoroutineStart.UNDISPATCHED) {
+                  val eventAt = Instant.parse(bar.timestamp)
+                  val identity = BarIdentity(bar.symbol, eventAt)
+                  val liveGen = liveActivity[identity]
+                  if (liveGen != null && liveGen > fetchGeneration) {
+                    return@async BarPublishOutcome(identity, eventAt, published = 0, correction = 0, raced = true)
+                  }
+                  val values = BarMarketPayload.from(bar)
+                  val current = delivered[identity]
+                  if (current != null && current.values == values) {
+                    return@async BarPublishOutcome(identity, eventAt, published = 0, correction = 0, raced = false)
+                  }
+                  val isCorrection = current != null
+                  val racedInSend = AtomicBoolean(false)
+                  val admitPublish: (Long) -> Instant? = { proposedIngestMs ->
+                    val admitted =
+                      synchronized(stripeFor(identity)) {
+                        val latestLiveGen = liveActivity[identity]
+                        if (latestLiveGen != null && latestLiveGen > fetchGeneration) {
+                          null
+                        } else {
+                          lastRecoveryIngestMs.merge(identity, proposedIngestMs, ::maxOf)
+                          Instant.ofEpochMilli(proposedIngestMs)
+                        }
+                      }
+                    if (admitted == null) racedInSend.set(true)
+                    admitted
+                  }
+                  publish(BarRecoveryPublication(bar, isCorrection), admitPublish)
+                  if (racedInSend.get()) {
+                    return@async BarPublishOutcome(identity, eventAt, published = 0, correction = 0, raced = true)
+                  }
+                  val ackGen = generation.incrementAndGet()
+                  delivered.compute(identity) { _, existing ->
+                    if (existing == null || existing.generation <= fetchGeneration) {
+                      AcknowledgedBar(values, existing?.revision, ackGen)
+                    } else {
+                      existing
+                    }
+                  }
+                  BarPublishOutcome(identity, eventAt, published = 1, correction = if (isCorrection) 1 else 0, raced = false)
+                }
+              }.awaitAll()
+          }
+        for (outcome in outcomes) {
+          published += outcome.published
+          corrections += outcome.correction
+          val liveRaced = outcome.raced || (liveActivity[outcome.identity]?.let { it > fetchGeneration } == true)
+          if (liveRaced) {
+            pendingRecheck[outcome.identity] = outcome.eventAt
+          } else {
+            pendingRecheck.remove(outcome.identity)
           }
         }
-        if (batch.isNotEmpty()) {
-          publishBatch(batch)
-          published += batch.size
-          if (batchPacingMs > 0 && cursor < candidates.size) {
-            delay(batchPacingMs)
-          }
-        }
+        if (next < ordered.size && batchPacingMs > 0 && outcomes.any { it.published > 0 }) delay(batchPacingMs)
       }
       completed = CompletedScan(end, if (full) now else previous.fullScanAt, symbols.toSet())
-      BarRecoveryResult(window, bars.size, published, seededCount)
+      BarRecoveryResult(window, bars.size, published, seeded, corrections)
     }
 
   private suspend fun seedMissing(
@@ -237,7 +373,9 @@ internal class BarRecovery(
       bars.filter { (identity) ->
         identity.symbol in missing && identity.eventAt >= window.start && identity.eventAt < window.end
       }
-    accepted.forEach(::recordDelivered)
+    for ((identity, payload, revision) in accepted) {
+      recordDelivered(identity.symbol, identity.eventAt, payload, revision, live = false)
+    }
     return accepted.size
   }
 }

@@ -154,9 +154,8 @@ export const makeNotificationProjectionStore = (ctx: BrokerObservationStoreConte
   const readProjectionBacklog = runBrokerObservationStore(
     sql`SELECT COUNT(*)::integer AS pending,
       COALESCE(EXTRACT(EPOCH FROM clock_timestamp() - MIN(event.recorded_at)),0)::double precision AS "oldestPendingSeconds"
-      FROM broker_source_events AS event
-      LEFT JOIN broker_source_event_projections AS projection USING (account_id,event_id)
-      WHERE event.account_id = ${accountId} AND projection.event_id IS NULL`.pipe(
+      FROM broker_source_events_pending AS event
+      WHERE event.account_id = ${accountId}`.pipe(
       Effect.flatMap(
         Schema.decodeUnknownEffect(
           Schema.Tuple([

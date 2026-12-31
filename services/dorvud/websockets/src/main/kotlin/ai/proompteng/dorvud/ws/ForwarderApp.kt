@@ -273,8 +273,15 @@ internal fun barDedupKey(
   feed: String? = null,
 ): String? =
   when (message) {
-    is AlpacaBar -> listOfNotNull(feed, "bars", "${message.timestamp}-${message.symbol}").joinToString(":")
-    is AlpacaUpdatedBar -> listOfNotNull(feed, "updatedBars", "${message.timestamp}-${message.symbol}").joinToString(":")
+    is AlpacaBar ->
+      listOfNotNull(feed, "bars", "${message.timestamp}-${message.symbol}", BarMarketPayload.from(message).canonicalKey()).joinToString(":")
+    is AlpacaUpdatedBar ->
+      listOfNotNull(
+        feed,
+        "updatedBars",
+        "${message.timestamp}-${message.symbol}",
+        BarMarketPayload.from(message).canonicalKey(),
+      ).joinToString(":")
     else -> null
   }
 
@@ -1520,7 +1527,7 @@ class ForwarderApp(
       )
     val result =
       withContext(backfillDispatcher) {
-        barRecovery.reconcileBatch(
+        barRecovery.reconcile(
           now = Instant.ofEpochMilli(nowMs()),
           symbols = symbols.toSet(),
           seed = { window, missingSymbols ->
@@ -1534,59 +1541,56 @@ class ForwarderApp(
             ).values
           },
           fetch = { window -> fetchBackfillBars(symbols, window) },
-          publishBatch = { batch ->
-            val deliveries = ArrayList<CompletableDeferred<Unit>>(batch.size)
-            for (bar in batch) {
-              currentCoroutineContext().ensureActive()
-              val eventTime = Instant.parse(bar.timestamp)
-              val env =
-                Envelope(
-                  ingestTs = Instant.ofEpochMilli(nowMs()),
-                  eventTs = eventTime,
-                  feed = config.alpacaFeed,
-                  channel = "bars",
-                  symbol = bar.symbol,
-                  seq = seq.next("bars:${bar.symbol}"),
-                  payload = json.encodeToJsonElement(AlpacaBar.serializer(), bar),
-                  provider = "alpaca",
-                  marketSession = classifyMarketSession(eventTime).id,
-                  delayClass = coreMarketDataFeed.config.equityFeed?.let { marketDataDelayClass(it, "bars").id },
-                  isFinal = true,
-                  source = "rest",
-                  version = 2,
-                )
-              recordLag(env, coreMarketDataFeed)
-              val delivered = CompletableDeferred<Unit>()
+          publish = { publication, admitPublish ->
+            val bar = publication.bar
+            val eventTime = Instant.parse(bar.timestamp)
+            val channel = if (publication.correction) "updatedBars" else "bars"
+            val payload =
+              if (publication.correction) {
+                json.encodeToJsonElement(AlpacaUpdatedBar.serializer(), bar.toUpdatedBar())
+              } else {
+                json.encodeToJsonElement(AlpacaBar.serializer(), bar)
+              }
+            val barValues = BarMarketPayload.from(bar)
+            val delivered = CompletableDeferred<Unit>()
+            val ingestTs = admitPublish(nowMs())
+            if (ingestTs != null) {
               // Stay on the recovery dispatcher so undispatched batches preserve send order.
               runInterruptible {
+                val env =
+                  Envelope(
+                    ingestTs = ingestTs,
+                    eventTs = eventTime,
+                    feed = config.alpacaFeed,
+                    channel = channel,
+                    symbol = bar.symbol,
+                    seq = seq.next("bars:${bar.symbol}"),
+                    payload = payload,
+                    provider = "alpaca",
+                    marketSession = classifyMarketSession(eventTime).id,
+                    delayClass = coreMarketDataFeed.config.equityFeed?.let { marketDataDelayClass(it, channel).id },
+                    isFinal = true,
+                    source = "rest",
+                    version = 2,
+                  )
+                recordLag(env, coreMarketDataFeed)
                 sendBackfillKafka(
                   producer = producer,
                   topic = barsTopic,
                   env = env,
-                  deliveredBarPayload = BarMarketPayload.from(bar),
                   onCompletion = { error ->
                     if (error == null) delivered.complete(Unit) else delivered.completeExceptionally(error)
                   },
+                  deliveredBarPayload = barValues,
                 )
               }
-              deliveries += delivered
+              delivered.await()
             }
-            var firstFailure: Throwable? = null
-            for (delivered in deliveries) {
-              try {
-                delivered.await()
-              } catch (error: CancellationException) {
-                throw error
-              } catch (error: Throwable) {
-                if (firstFailure == null) firstFailure = error
-              }
-            }
-            if (firstFailure != null) throw firstFailure
           },
         )
       }
     logger.info {
-      "bar recovery checked=${result.observed} published=${result.published} seeded=${result.seeded} " +
+      "bar recovery checked=${result.observed} published=${result.published} corrections=${result.corrections} seeded=${result.seeded} " +
         "feed=${config.alpacaFeed} start=${result.window.start} end=${result.window.end}"
     }
   }
@@ -1930,6 +1934,11 @@ class ForwarderApp(
     setFeedKafkaReady(feed, readyNow)
   }
 
+  internal fun handleCoreMarketDataMessage(
+    msg: AlpacaMessage,
+    producer: KafkaProducer<String, String>,
+  ): String? = handleMessage(msg, producer, coreMarketDataFeed)
+
   private fun handleMessage(
     msg: AlpacaMessage,
     producer: KafkaProducer<String, String>,
@@ -1947,6 +1956,7 @@ class ForwarderApp(
       sendKafka(producer, topic, env, env.channel, feed, serializedSequence)
       return env.channel
     }
+    var barValues: BarMarketPayload? = null
     when (msg) {
       is AlpacaError -> {
         logger.error { "alpaca error code=${msg.code} msg=${msg.msg}" }
@@ -1978,23 +1988,72 @@ class ForwarderApp(
           return null
         }
       }
-      is AlpacaBar, is AlpacaUpdatedBar -> {
+      is AlpacaBar -> {
         val dedupKey = requireNotNull(barDedupKey(msg, feed.config.feed))
         if (feed.barsDedup.isDuplicate(dedupKey)) {
           metrics.recordMarketDataDedup(feed.config.feed, "bars")
           return null
         }
+        barValues = BarMarketPayload.from(msg)
+      }
+      is AlpacaUpdatedBar -> {
+        val dedupKey = requireNotNull(barDedupKey(msg, feed.config.feed))
+        if (feed.barsDedup.isDuplicate(dedupKey)) {
+          metrics.recordMarketDataDedup(feed.config.feed, "bars")
+          return null
+        }
+        barValues = BarMarketPayload.from(msg)
       }
       else -> {}
     }
 
+    val barSymbol =
+      when (msg) {
+        is AlpacaBar -> msg.symbol
+        is AlpacaUpdatedBar -> msg.symbol
+        else -> null
+      }
+    val liveBarEventAt =
+      if (config.enableBarsBackfill && feed === coreMarketDataFeed && barValues != null) {
+        alpacaEventTimestamp(msg)?.let(::parseAlpacaEventInstant)
+      } else {
+        null
+      }
+    val liveBarIngestTs =
+      if (barSymbol != null && liveBarEventAt != null) {
+        barRecovery.prepareLiveBarIngestTs(barSymbol, liveBarEventAt, nowMs())
+      } else {
+        null
+      }
+    return publishMarketDataEnvelope(
+      msg = msg,
+      producer = producer,
+      feed = feed,
+      barValues = barValues,
+      trackChannelFreshness = trackChannelFreshness,
+      recordSupplementalDelivery = recordSupplementalDelivery,
+      ingestTsOverride = liveBarIngestTs,
+    )
+  }
+
+  private fun publishMarketDataEnvelope(
+    msg: AlpacaMessage,
+    producer: KafkaProducer<String, String>,
+    feed: MarketDataFeedRuntimeState,
+    barValues: BarMarketPayload?,
+    trackChannelFreshness: Boolean,
+    recordSupplementalDelivery: Boolean,
+    ingestTsOverride: Instant? = null,
+  ): String? {
     val env =
-      AlpacaMapper.toEnvelope(
-        msg,
-        feed.config.marketType,
-        feed.config.feed,
-        feed.config.equityFeed,
-      ) { key -> feed.sequence.next(key) }
+      AlpacaMapper
+        .toEnvelope(
+          msg,
+          feed.config.marketType,
+          feed.config.feed,
+          feed.config.equityFeed,
+        ) { key -> feed.sequence.next(key) }
+        ?.copy(ingestTs = ingestTsOverride ?: Instant.ofEpochMilli(nowMs()))
         ?: run {
           if (trackChannelFreshness) recordMarketDataEnvelopeDrop(feed, msg)
           return null
@@ -2003,12 +2062,6 @@ class ForwarderApp(
 
     val topic = feed.config.topicFor(env.channel) ?: return null
 
-    val deliveredBarPayload =
-      when (msg) {
-        is AlpacaBar -> BarMarketPayload.from(msg)
-        is AlpacaUpdatedBar -> BarMarketPayload.from(msg)
-        else -> null
-      }
     val startupTradeIdentity =
       if (config.enableTradesBackfill && feed === coreMarketDataFeed && !coreMarketDataFeed.tradesBackfillDone.get() &&
         msg is AlpacaTrade
@@ -2027,7 +2080,7 @@ class ForwarderApp(
       marketDataChannel = env.channel,
       feed = feed,
       serializedSequence = serializedSequence,
-      deliveredBarPayload = deliveredBarPayload,
+      deliveredBarPayload = barValues,
       startupTradeIdentity = startupTradeIdentity,
       trackChannelFreshness = trackChannelFreshness,
       supplementalDeliveries = supplementalDeliveries,
@@ -2072,7 +2125,7 @@ class ForwarderApp(
         } else {
           if (barIdentity != null && deliveredBarPayload != null) {
             metadata?.barRevision(ingestedAt)?.let { revision ->
-              barRecovery.recordDelivered(DeliveredBar(barIdentity, deliveredBarPayload, revision))
+              barRecovery.recordDelivered(barIdentity.symbol, barIdentity.eventAt, deliveredBarPayload, revision)
             }
           }
           if (startupTradeIdentity != null && !coreMarketDataFeed.tradesBackfillDone.get()) {
@@ -2140,7 +2193,7 @@ class ForwarderApp(
         } else {
           if (barIdentity != null && deliveredBarPayload != null) {
             metadata?.barRevision(ingestedAt)?.let { revision ->
-              barRecovery.recordDelivered(DeliveredBar(barIdentity, deliveredBarPayload, revision))
+              barRecovery.recordDelivered(barIdentity.symbol, barIdentity.eventAt, deliveredBarPayload, revision, live = false)
             }
           }
           if (tradeIdentity != null) {

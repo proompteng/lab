@@ -6,6 +6,12 @@ const frozen = new WeakSet<object>()
 export const isFrozenEvidence = (value: unknown): boolean =>
   typeof value === 'object' && value !== null && frozen.has(value)
 
+export const registerVerifiedFrozenEvidence = (value: object): void => {
+  if (!types.isProxy(value) && Object.isFrozen(value)) {
+    frozen.add(value)
+  }
+}
+
 export const freezeEvidence = <A>(value: A): A => {
   if (typeof value === 'object' && value !== null && !frozen.has(value)) {
     if (types.isProxy(value)) return value

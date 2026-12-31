@@ -409,9 +409,9 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
 
   test('compileObserveStrategyDecision enforces inclusive pricingAt fill, late fee update, and fails closed when sessionFills missing with filled orders', async () => {
     const fx = makeFixture({ minute: 90, shortAllowed: false })
-    const baseline = runBatchAndEvidence(fx)
-    const normalizedFlags = resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true })
-    const selectedTarget = Result.getOrThrow(decideJevEntry(baseline.evidence, { featureFlags: normalizedFlags }))
+    const options = { featureFlags: resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true }) }
+    const baseline = runBatchAndEvidence(fx, options)
+    const selectedTarget = Result.getOrThrow(decideJevEntry(baseline.evidence, options))
     const selectedSymbol = selectedTarget.selectedSymbols[0]!
     const selectedPlan = selectedTarget.exitPolicy.plans[selectedSymbol]!
     const selectedSide: 'LONG' | 'SHORT' = isShortExitPlan(selectedPlan) ? 'SHORT' : 'LONG'
