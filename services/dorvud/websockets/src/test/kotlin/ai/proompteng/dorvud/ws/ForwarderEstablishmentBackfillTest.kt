@@ -26,6 +26,7 @@ import org.apache.kafka.clients.producer.Callback
 import org.apache.kafka.clients.producer.KafkaProducer
 import org.apache.kafka.clients.producer.ProducerRecord
 import org.apache.kafka.clients.producer.RecordMetadata
+import org.apache.kafka.common.TopicPartition
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
@@ -70,9 +71,11 @@ class ForwarderEstablishmentBackfillTest {
           }
         }.start(wait = false)
       val producer = mockk<KafkaProducer<String, String>>(relaxed = true)
-      val metadata = mockk<RecordMetadata>()
+      val offsets = AtomicInteger()
       every { producer.send(any<ProducerRecord<String, String>>(), any<Callback>()) } answers {
-        records += Json.parseToJsonElement(firstArg<ProducerRecord<String, String>>().value()).jsonObject
+        val record = firstArg<ProducerRecord<String, String>>()
+        records += Json.parseToJsonElement(record.value()).jsonObject
+        val metadata = RecordMetadata(TopicPartition(record.topic(), 0), offsets.incrementAndGet().toLong(), 0, 0L, 0, 0)
         secondArg<Callback>().onCompletion(metadata, null)
         CompletableFuture.completedFuture(metadata)
       }
@@ -90,7 +93,17 @@ class ForwarderEstablishmentBackfillTest {
             "RECONNECT_MAX_MS" to "40",
           ),
         )
-      val app = ForwarderApp(config, producerFactory = { producer })
+      val app =
+        ForwarderApp(
+          config,
+          producerFactory = { producer },
+          recoveryConsumerFactory = { _, suffix ->
+            emptyRetainedConsumer(if (suffix == "bar-recovery") requireNotNull(config.topics.bars1m) else config.topics.trades)
+          },
+          startupBackfillGraceMs = 0L,
+          backfillBatchPacingMs = 0L,
+          retainedReadPacingMs = 0L,
+        )
       val job = app.start()
       try {
         withTimeout(5000) {
