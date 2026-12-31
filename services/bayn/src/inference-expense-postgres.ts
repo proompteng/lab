@@ -87,16 +87,29 @@ export const makeInferenceExpenseStore = (
     DELETE FROM inference_expense_source_pending AS pending USING unlocked
     WHERE pending.request_id = unlocked.request_id AND pending.revision = unlocked.revision
   `.pipe(Effect.asVoid)
-  const newSources = Effect.andThen(
-    retireCoveredSources(),
-    sql<Record<string, unknown>>`
-    WITH changed_sources AS MATERIALIZED (
-      SELECT pending.request_id
+  // Evaluate pending sources once per batch: retire already-covered rows via SKIP LOCKED
+  // and return the next uncovered batch in a single round-trip without double-evaluating
+  // inference_expense_source_needs_quotes().
+  const newSources = sql<Record<string, unknown>>`
+    WITH scoped AS MATERIALIZED (
+      SELECT pending.request_id, pending.revision
       FROM inference_expense_source_pending AS pending
       WHERE pending.account_id = ${accountId}
         AND pending.execution_session_date >= ${coverageFrom}::date
+    ), evaluated AS MATERIALIZED (
+      SELECT scoped.request_id, scoped.revision, inference_expense_source_needs_quotes(scoped.request_id) AS needs_quotes
+      FROM scoped
+    ), unlocked AS MATERIALIZED (
+      SELECT evaluated.request_id, evaluated.revision
+      FROM evaluated
+      JOIN inference_expense_source_pending AS current_source USING (request_id, revision)
+      WHERE NOT evaluated.needs_quotes
+      FOR UPDATE OF current_source SKIP LOCKED
+    ), retired AS (
+      DELETE FROM inference_expense_source_pending AS pending USING unlocked
+      WHERE pending.request_id = unlocked.request_id AND pending.revision = unlocked.revision
     ), pending_requests AS MATERIALIZED (
-      SELECT request_id FROM changed_sources WHERE inference_expense_source_needs_quotes(request_id)
+      SELECT request_id FROM evaluated WHERE needs_quotes
       ORDER BY request_id COLLATE "C" LIMIT ${inferenceExpenseBatchSize}
     )
     SELECT ${source} AS source
@@ -110,14 +123,13 @@ export const makeInferenceExpenseStore = (
     LEFT JOIN jev_chart_terminal_receipts AS chart_terminal ON chart_terminal.request_id = request.request_id
     ORDER BY request.request_id COLLATE "C"
   `.pipe(
-      Effect.flatMap(
-        Schema.decodeUnknownEffect(
-          Schema.Array(Schema.Struct({ source: InferenceExpenseSourceSchema })),
-          strictParseOptions,
-        ),
+    Effect.flatMap(
+      Schema.decodeUnknownEffect(
+        Schema.Array(Schema.Struct({ source: InferenceExpenseSourceSchema })),
+        strictParseOptions,
       ),
-      Effect.map((rows) => rows.map((row) => row.source)),
     ),
+    Effect.map((rows) => rows.map((row) => row.source)),
   )
   const freeze = (quotes: readonly InferenceExpenseQuote[]) =>
     Effect.gen(function* () {
