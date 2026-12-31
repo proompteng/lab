@@ -25,6 +25,7 @@ import { isLongEntryProposal, type NativeEntryProposal } from './native-entry-pr
 import { makeNativeEntryJudgmentRequest } from './short-entry-questions'
 import {
   compositeEntryContext,
+  matchesEntryObservation,
   prepareEntryInferenceInput,
   type EntryInferenceInput,
   type EntryInferenceMaterial,
@@ -41,6 +42,8 @@ import {
   hasCompositeEntryProtocol,
 } from './protocol-features'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
+import { classifyV60EntrySemantics } from './v60-xenon-evidence'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { equityRiskParityMode, MacroContextSchema } from './v47-equity-policy'
 import { hasPostStopCooldownProtocol } from './protocol'
 import type { JevProviderDiagnostics } from './provider-diagnostics'
@@ -171,6 +174,7 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
       started === undefined ||
       windowEnd === undefined ||
       ![observed, expires, started, windowEnd].every(Number.isSafeInteger) ||
+      !matchesEntryObservation(prepared.input, claim.observedAt) ||
       started < observed ||
       started >= expires ||
       windowEnd > observed ||
@@ -183,6 +187,14 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
         }),
       )
     if (usesXenonJevSystemOneFilter(prepared.input.protocol)) {
+      if (isV60PaperXenonProtocol(prepared.input.protocol) && classifyV60EntrySemantics(prepared.input) !== 'active') {
+        return yield* Result.fail(
+          new EntryInferenceError({
+            category: 'INPUT',
+            message: 'Live V60 entry inference requires active V60 entry economics semantics',
+          }),
+        )
+      }
       const xenonPrepared = yield* buildV59XenonJevRequestFromEntryInput(prepared.input)
       return {
         claim,

@@ -37,7 +37,7 @@ internal class IexRelay {
       setOf("SPY", "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "AVGO", "AMD", "INTC", "CSCO", "JPM", "BAC", "CVX")
 
     private val logger = KotlinLogging.logger {}
-    private val primaryQuotes = setOf("AAPL", "AMZN", "GOOGL", "META", "MSFT", "NVDA", "TSLA")
+    private val primaryQuotes = setOf("AAPL", "AMZN", "GOOGL", "META", "MSFT", "NVDA", "QQQ")
     private val primaryBars =
       setOf(
         "AAPL",
@@ -201,15 +201,26 @@ internal class IexRelay {
         if (kind == "error") {
           require(first.keys == setOf("T", "code", "msg"))
           first.string("msg")
-          // A rejected addition preserves the primary subscriptions. Never forward the error.
-          val available =
-            synchronized(lock) {
+          // A rejected addition preserves existing subscriptions. Never forward the error.
+          val fullRelayPreserved: Boolean
+          val available: Boolean
+          synchronized(lock) {
+            if (acknowledgement != null && primary == null) {
+              fullRelayPreserved = true
+              available = true
+            } else {
+              fullRelayPreserved = false
               require(acknowledgement == null)
               acknowledgement = primary
-              primary != null
+              available = primary != null
             }
-          logger.warn {
-            "IEX relay supplemental_code=405 diagnostic_quotes=${if (available) 6 else 0} diagnostic_trades=${if (available) 1 else 0}"
+          }
+          if (fullRelayPreserved) {
+            logger.warn { "IEX relay supplemental_code=405 full_relay_preserved=true" }
+          } else {
+            logger.warn {
+              "IEX relay supplemental_code=405 diagnostic_quotes=${if (available) 6 else 0} diagnostic_trades=${if (available) 1 else 0}"
+            }
           }
         } else {
           val complete = coverage(first)
@@ -264,7 +275,7 @@ internal class IexRelay {
         .flatten()
         .toSet()
         .size
-    require(count <= 30 && quotes.size + trades.size <= 30)
+    require(count <= 30)
     val complete = channels.all { plan.getValue(it).containsAll(symbols) }
     if (!complete) {
       require(bars == primaryBars && quotes == primaryQuotes && trades == setOf("NVDA"))

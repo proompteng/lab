@@ -1,5 +1,6 @@
 import { Result, Schema } from 'effect'
 
+import { canonicalJsonEqualV1 } from '../hash'
 import {
   NonNegativeIntegerSchema,
   StrictNonEmptyStringSchema,
@@ -126,7 +127,15 @@ export const SingleStageChartLegendSchema = Schema.Struct({
   emerald_dashed_line: StrictNonEmptyStringSchema,
   blue_shaded_band: StrictNonEmptyStringSchema,
   directional_arrow: StrictNonEmptyStringSchema,
-})
+  price_scale_layout: Schema.optionalKey(StrictNonEmptyStringSchema),
+  right_bracket_inset: Schema.optionalKey(StrictNonEmptyStringSchema),
+}).check(
+  Schema.makeFilter(
+    (legend) => (legend.price_scale_layout === undefined) === (legend.right_bracket_inset === undefined),
+    { expected: 'split-scale legend requires both price_scale_layout and right_bracket_inset together' },
+  ),
+)
+export type SingleStageChartLegend = typeof SingleStageChartLegendSchema.Type
 
 export const sameKeySet = sameKeys
 
@@ -306,9 +315,13 @@ export const decodeSingleStageJevResponse = (
             new JevContractError({ message: `${label} Jev score exceeds configured maximum level`, question: name }),
           )
         }
-        if (answer.legend !== undefined && !sameKeySet(answer.probabilities, answer.legend)) {
+        if (
+          answer.legend !== undefined &&
+          (!sameKeySet(answer.probabilities, answer.legend) ||
+            question.criteria.some((criterion, idx) => !canonicalJsonEqualV1(answer.legend![String(idx)], criterion)))
+        ) {
           return Result.fail(
-            new JevContractError({ message: `${label} Jev score legend keys differ from 0..4`, question: name }),
+            new JevContractError({ message: `${label} Jev score legend differs from the request`, question: name }),
           )
         }
       }

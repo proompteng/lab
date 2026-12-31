@@ -34,3 +34,13 @@ dependencies {
 application {
   mainClass.set("ai.proompteng.dorvud.ws.ForwarderAppKt")
 }
+
+tasks.withType<Test> {
+  systemProperty("junit.jupiter.execution.timeout.default", "60s")
+  testLogging {
+    events("failed")
+    showExceptions = true
+    showCauses = true
+    showStackTraces = true
+  }
+}

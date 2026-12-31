@@ -73,7 +73,16 @@ import { decideDecisionBinding } from '../cycle/store/decisions'
 import { constructStreamingSnapshot, type StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { intradayMomentumBehaviorHash } from '../strategy/intraday-momentum/decision'
 import { makeJevMarketTestSnapshot as makeIntradayMomentumTestSnapshot } from '../testing/jev-market-fixture'
-import { buildMutationShadowCycleDecision, prepareClosingExecutionCycleDecision } from './decision-builder'
+import {
+  buildMutationShadowCycleDecision,
+  prepareClosingExecutionCycleDecision,
+  prepareObserveDecisionReads,
+  readObserveDecisionFacts,
+} from './decision-builder'
+import { compileObserveStrategyDecision, prepareExecutionSessionBinding } from './decision-builder/entry-observation'
+import { shortEligibilityFixture } from '../execution/equity-short.test-support'
+import { decideJevEntry } from '../jev/decision'
+import { nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
 import {
   makeMutationAutonomousCycleStartup as makeMutationAutonomousCycleStartupProduction,
   prepareObserveStartup,
@@ -243,12 +252,11 @@ describe('OBSERVE runtime composition — entry and startup', () => {
     const bounded = await executionLifecycleFixture((policy) => ({ ...policy, [limit]: cap }))
     expect(bounded.document.dispatchable).toBe(true)
     expect(bounded.risk.evaluation.decision.outcome).toBe(RiskOutcome.Approved)
+    expect(BigInt(bounded.intent.quantityAtoms)).toBeGreaterThan(0n)
+    expect(BigInt(bounded.intent.quantityAtoms)).toBeLessThanOrEqual(BigInt(baseline.intent.quantityAtoms))
+    expect(BigInt(bounded.risk.notionalLimitMicros)).toBeLessThanOrEqual(BigInt(cap))
     if (limit === 'maxOrderNotionalMicros') {
       expect(BigInt(bounded.intent.quantityAtoms)).toBeLessThan(BigInt(baseline.intent.quantityAtoms))
-      expect(BigInt(bounded.risk.notionalLimitMicros)).toBeLessThanOrEqual(BigInt(cap))
-    } else {
-      expect(BigInt(bounded.intent.quantityAtoms)).toBeGreaterThan(0n)
-      expect(BigInt(bounded.intent.quantityAtoms)).toBeLessThanOrEqual(BigInt(baseline.intent.quantityAtoms))
     }
   })
 
@@ -2012,4 +2020,319 @@ test('entry basket failure immediately cancels remaining resting Pending sibling
     observedAt,
   })
   expect(restrictions).toHaveLength(1)
+})
+
+test('rejects an entry pricing quote whose remaining TTL is below execution headroom', async () => {
+  const fixture = await executionLifecycleFixture()
+  const buildWithAge = async (pricingQuoteAgeMs: number) => {
+    const exit = await Effect.runPromiseExit(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(evaluatedAt))
+        return yield* buildMutationShadowCycleDecision({
+          authorityGenerationHash: generationHash,
+          cycle,
+          executionModel: fixture.preparation.executionModel,
+          policy: fixture.policy,
+          strategy: fixtureRuntime,
+          reconcile: Effect.succeed(reconciliationResultAt(evaluatedAt)),
+          intradayMarketData: {
+            ...fixture.input.intradayMarketData,
+            loadSnapshot: (query) =>
+              Effect.gen(function* () {
+                const snapshot = yield* fixture.input.intradayMarketData.loadSnapshot(query)
+                if (query.purpose !== IntradaySnapshotPurpose.EntryPricing) return snapshot
+                const agedAt = new Date(Date.parse(query.observedAt) - pricingQuoteAgeMs).toISOString()
+                return streamingFixtureFromRaw(
+                  {
+                    ...snapshot,
+                    quotes: snapshot.quotes.map((quote) =>
+                      quote.symbol === 'NVDA' ? { ...quote, eventAt: agedAt, ingestedAt: agedAt } : quote,
+                    ),
+                  },
+                  query,
+                ).snapshot
+              }),
+          },
+        })
+      }).pipe((program) => provideDecisionServices(program, calendarRead([])), Effect.provide(TestClock.layer())),
+    )
+    return exit
+  }
+
+  // Reproduces Dec 24 TSLA #2: 8,998ms old quote leaves only 1,002ms (< 2,000ms) TTL.
+  const staleExit = await buildWithAge(8_998)
+  expect(Exit.isFailure(staleExit)).toBe(true)
+  if (Exit.isSuccess(staleExit)) throw new Error('stale entry quote must not be admitted')
+  expect(Option.getOrThrow(Cause.findErrorOption(staleExit.cause))).toMatchObject({
+    _tag: 'ObserveDecisionAwaitingSignal',
+    readiness: {
+      reason: DecisionReadinessReason.SnapshotStale,
+      message: expect.stringContaining('insufficient remaining TTL headroom'),
+    },
+  })
+
+  // Just below the boundary: 8,001ms old quote leaves 1,999ms (< 2,000ms) headroom and is rejected.
+  const boundaryStaleExit = await buildWithAge(8_001)
+  expect(Exit.isFailure(boundaryStaleExit)).toBe(true)
+  if (Exit.isSuccess(boundaryStaleExit)) throw new Error('quote below 2,000ms TTL headroom must not be admitted')
+
+  // Exactly at the boundary: 8,000ms old quote leaves 2,000ms (>= 2,000ms) headroom and is admitted.
+  const freshExit = await buildWithAge(8_000)
+  expect(Exit.isSuccess(freshExit)).toBe(true)
+})
+
+test('rejects entry when broker reconciliation headroom expires during pricing snapshot load', async () => {
+  const fixture = await executionLifecycleFixture()
+  const protocol = fixtureRuntime.definition.parameters
+  const evaluatedAtMs = Date.parse(evaluatedAt)
+
+  const exit = await Effect.runPromiseExit(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(evaluatedAtMs)
+      return yield* buildMutationShadowCycleDecision({
+        authorityGenerationHash: generationHash,
+        cycle,
+        executionModel: fixture.preparation.executionModel,
+        policy: fixture.policy,
+        strategy: fixtureRuntime,
+        reconcile: Effect.succeed(reconciliationResultAt(evaluatedAt)),
+        reconcileForPricing: () =>
+          Effect.succeed({
+            reconciliation: reconciliationResultAt(evaluatedAt),
+            // Headroom covers pricingAt + maximumQuoteAgeMs, but not after a 1,500ms snapshot read.
+            freshUntil: evaluatedAtMs + protocol.maximumQuoteAgeMs + 500,
+          }),
+        intradayMarketData: {
+          ...fixture.input.intradayMarketData,
+          loadSnapshot: (query) =>
+            Effect.gen(function* () {
+              const snapshot = yield* fixture.input.intradayMarketData.loadSnapshot(query)
+              if (query.purpose !== IntradaySnapshotPurpose.EntryPricing) return snapshot
+              yield* TestClock.adjust(1_500)
+              return snapshot
+            }),
+        },
+      })
+    }).pipe((program) => provideDecisionServices(program, calendarRead([])), Effect.provide(TestClock.layer())),
+  )
+
+  expect(Exit.isFailure(exit)).toBe(true)
+  if (Exit.isSuccess(exit)) throw new Error('expected broker headroom exhaustion rejection')
+  expect(Option.getOrThrow(Cause.findErrorOption(exit.cause))).toMatchObject({
+    _tag: 'ObserveDecisionAwaitingSignal',
+    readiness: {
+      reason: DecisionReadinessReason.InferenceUnavailable,
+    },
+  })
+})
+
+test('rejects short-TTL entry pricing quote (maximumAgeMs <= 2,000ms) once already expired at evaluatedAt', async () => {
+  const fixture = await executionLifecycleFixture()
+  const evaluatedAtMs = Date.parse(evaluatedAt)
+
+  const exit = await Effect.runPromiseExit(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(evaluatedAtMs)
+      return yield* buildMutationShadowCycleDecision({
+        authorityGenerationHash: generationHash,
+        cycle,
+        executionModel: fixture.preparation.executionModel,
+        policy: fixture.policy,
+        strategy: fixtureRuntime,
+        reconcile: Effect.succeed(reconciliationResultAt(evaluatedAt)),
+        intradayMarketData: {
+          ...fixture.input.intradayMarketData,
+          loadSnapshot: (query) =>
+            Effect.gen(function* () {
+              const snapshot = yield* fixture.input.intradayMarketData.loadSnapshot(query)
+              if (query.purpose !== IntradaySnapshotPurpose.EntryPricing) return snapshot
+              const freshAt = new Date(Date.parse(query.observedAt) - 500).toISOString()
+              const shortTtl = streamingFixtureFromRaw(
+                {
+                  ...snapshot,
+                  quotes: snapshot.quotes.map((quote) =>
+                    quote.symbol === 'NVDA' ? { ...quote, eventAt: freshAt, ingestedAt: freshAt } : quote,
+                  ),
+                },
+                { ...query, maximumQuoteAgeMs: 1_500 },
+              ).snapshot
+              yield* TestClock.adjust(1_000)
+              return shortTtl
+            }),
+        },
+      })
+    }).pipe((program) => provideDecisionServices(program, calendarRead([])), Effect.provide(TestClock.layer())),
+  )
+
+  expect(Exit.isFailure(exit)).toBe(true)
+  if (Exit.isSuccess(exit)) throw new Error('expected expired short-TTL quote rejection')
+  expect(Option.getOrThrow(Cause.findErrorOption(exit.cause))).toMatchObject({
+    _tag: 'ObserveDecisionAwaitingSignal',
+    readiness: {
+      reason: DecisionReadinessReason.SnapshotStale,
+      message: expect.stringContaining('insufficient remaining TTL headroom'),
+    },
+  })
+})
+
+test('returns recoverable InferenceExpired when selected SHORT target equityShortEligibility ages out before pricing completes', async () => {
+  const fixture = await executionLifecycleFixture()
+  const evaluatedAtMs = Date.parse(evaluatedAt)
+  const native = nativeJevFixture(JevPurpose.Entry, evaluatedAt, accountId)
+  const baseDecision = Result.getOrThrow(decideJevEntry(nativeJevDecisionEvidence(native)))
+  const selectedSymbol = baseDecision.selectedSymbols[0]
+  if (selectedSymbol === undefined) throw new Error('expected selected symbol in native fixture')
+  const basePlan = baseDecision.exitPolicy.plans[selectedSymbol]
+  if (basePlan === undefined) throw new Error('expected exit plan in native fixture')
+  const staleEligibilityAt = new Date(evaluatedAtMs - 15_001).toISOString()
+  const input = {
+    authorityGenerationHash: generationHash,
+    cycle,
+    executionModel: fixture.preparation.executionModel,
+    policy: fixture.policy,
+    strategy: fixtureRuntime,
+    reconcile: Effect.succeed(reconciliationResultAt(evaluatedAt)),
+    reconcileForPricing: () =>
+      Effect.succeed({
+        reconciliation: reconciliationResultAt(evaluatedAt),
+        freshUntil: evaluatedAtMs + 30_000,
+      }),
+    intradayMarketData: fixture.input.intradayMarketData,
+  }
+  const prep = Result.getOrThrow(prepareObserveDecisionReads(input))
+  const exit = await Effect.runPromiseExit(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(evaluatedAtMs)
+      const read = yield* readObserveDecisionFacts(input, prep, Authority.Execution)
+      const sessionBinding = yield* Effect.fromResult(prepareExecutionSessionBinding(input, read.facts))
+      return yield* compileObserveStrategyDecision(
+        input,
+        read.facts,
+        sessionBinding,
+        Authority.Execution,
+        read.portfolio,
+        () =>
+          Effect.gen(function* () {
+            const query = yield* Effect.fromResult(
+              jevObservationQuery(
+                cycle,
+                fixtureRuntime.definition.parameters,
+                sessionBinding.calendar,
+                evaluatedAt,
+                JevPurpose.Entry,
+              ),
+            )
+            const snap = yield* fixture.input.intradayMarketData.loadSnapshot(query)
+            const liveBid = snap.latestQuotes[selectedSymbol]?.bidPrice
+            if (liveBid === undefined) throw new Error(`missing live bid quote for ${selectedSymbol}`)
+            const minEntryMicros = BigInt(Math.floor(liveBid * 1_000_000)) - 10_000n
+            const shortPlan = {
+              schemaVersion: 'bayn.jev-short-funded-exit-plan.v1' as const,
+              levels: {
+                schemaVersion: 'bayn.jev-short-strategy-exit-plan.v1' as const,
+                positionSide: 'SHORT' as const,
+                rule: 'source-anchored-complete-plan' as const,
+                proposalId: 'd'.repeat(64),
+                source: basePlan.levels.source,
+                symbol: selectedSymbol,
+                sourceStartAt: basePlan.levels.sourceStartAt,
+                sourceEndAt: basePlan.levels.sourceEndAt,
+                maximumHoldingMinutes: basePlan.levels.maximumHoldingMinutes,
+                minimumEntryPriceMicros: String(minEntryMicros),
+                profitLimitPriceMicros: String(minEntryMicros - 2_000_000n),
+                stopPriceMicros: String(minEntryMicros + 2_000_000n),
+                stopLimitPriceMicros: String(minEntryMicros + 3_000_000n),
+              },
+              maximumQuantityAtoms: basePlan.maximumQuantityAtoms,
+              saleNetProceedsMicros: '100000000',
+              collateralMicros: '100000000',
+              estimatedStopPnlMicros: '-1000000',
+              estimatedTargetPnlMicros: '1000000',
+            }
+            const shortDecision = {
+              ...baseDecision,
+              targetWeights: { [selectedSymbol]: -0.25 },
+              exitPolicy: {
+                ...baseDecision.exitPolicy,
+                plans: {
+                  [selectedSymbol]: shortPlan as unknown as typeof basePlan,
+                },
+              },
+              evidence: {
+                ...baseDecision.evidence,
+                observation: {
+                  ...baseDecision.evidence.observation,
+                  equityShortEligibility: {
+                    [selectedSymbol]: shortEligibilityFixture(accountId, selectedSymbol, staleEligibilityAt),
+                  },
+                },
+              },
+            }
+            return { snapshot: snap, decision: shortDecision }
+          }),
+      )
+    }).pipe((program) => provideDecisionServices(program, calendarRead([])), Effect.provide(TestClock.layer())),
+  )
+
+  expect(Exit.isFailure(exit)).toBe(true)
+  if (Exit.isSuccess(exit)) throw new Error('expected stale short eligibility rejection')
+  const error = Cause.findErrorOption(exit.cause)
+  if (Option.isNone(error)) throw new Error(`expected typed error, got cause: ${Cause.pretty(exit.cause)}`)
+  expect(error.value).toMatchObject({
+    _tag: 'ObserveDecisionAwaitingSignal',
+    readiness: {
+      reason: DecisionReadinessReason.InferenceExpired,
+    },
+  })
+})
+
+test('recovers cleanly with a fresh execution quote after an initial stale pricing wait', async () => {
+  const fixture = await executionLifecycleFixture()
+  const evaluatedAtMs = Date.parse(evaluatedAt)
+  let pricingAttempt = 0
+  const runAttempt = async () =>
+    Effect.runPromiseExit(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(evaluatedAtMs)
+        return yield* buildMutationShadowCycleDecision({
+          authorityGenerationHash: generationHash,
+          cycle,
+          executionModel: fixture.preparation.executionModel,
+          policy: fixture.policy,
+          strategy: fixtureRuntime,
+          reconcile: Effect.succeed(reconciliationResultAt(evaluatedAt)),
+          intradayMarketData: {
+            ...fixture.input.intradayMarketData,
+            loadSnapshot: (query) =>
+              Effect.gen(function* () {
+                const snapshot = yield* fixture.input.intradayMarketData.loadSnapshot(query)
+                if (query.purpose !== IntradaySnapshotPurpose.EntryPricing) return snapshot
+                pricingAttempt += 1
+                const ageMs = pricingAttempt === 1 ? 8_998 : 1_000
+                const quoteAt = new Date(Date.parse(query.observedAt) - ageMs).toISOString()
+                return streamingFixtureFromRaw(
+                  {
+                    ...snapshot,
+                    quotes: snapshot.quotes.map((quote) =>
+                      quote.symbol === 'NVDA' ? { ...quote, eventAt: quoteAt, ingestedAt: quoteAt } : quote,
+                    ),
+                  },
+                  query,
+                ).snapshot
+              }),
+          },
+        })
+      }).pipe((program) => provideDecisionServices(program, calendarRead([])), Effect.provide(TestClock.layer())),
+    )
+
+  const first = await runAttempt()
+  expect(Exit.isFailure(first)).toBe(true)
+  if (Exit.isSuccess(first)) throw new Error('first attempt with stale quote must wait')
+  expect(Option.getOrThrow(Cause.findErrorOption(first.cause))).toMatchObject({
+    _tag: 'ObserveDecisionAwaitingSignal',
+    readiness: { reason: DecisionReadinessReason.SnapshotStale },
+  })
+
+  const second = await runAttempt()
+  expect(Exit.isSuccess(second)).toBe(true)
 })

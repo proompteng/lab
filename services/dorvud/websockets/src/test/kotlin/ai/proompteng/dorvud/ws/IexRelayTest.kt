@@ -71,7 +71,6 @@ class IexRelayTest {
     val invalid =
       listOf(
         ack().replace("quotes", "other"),
-        ack("quotes", roster + listOf("ONE", "TWO")),
         ack("statuses", roster + (1..17).map { "OTHER$it" }),
         ack().replace("\"T\":", "\"msg\":\"private\",\"T\":"),
         ack().replace("\"T\":", "\"T\":\"error\",\"T\":"),
@@ -169,7 +168,7 @@ class IexRelayTest {
     val relay = IexRelay()
     val bars = "AAPL AMD AMZN AVGO COHR CRDO GOOGL INTC IWM LITE META MRVL MSFT MU NFLX NVDA QQQ SMH SNDK SPY TSLA WDC".split(" ")
     val initial =
-      """[{"T":"subscription","trades":["NVDA"],"quotes":["AAPL","AMZN","GOOGL","META","MSFT","NVDA","TSLA"],""" +
+      """[{"T":"subscription","trades":["NVDA"],"quotes":["AAPL","AMZN","GOOGL","META","MSFT","NVDA","QQQ"],""" +
         """"bars":${JsonArray(bars.map(::JsonPrimitive))},"corrections":["NVDA"],"cancelErrors":["NVDA"],"statuses":[],"lulds":[]}]"""
     val declined = """[{"T":"error","code":405,"msg":"private"}]"""
 
@@ -179,7 +178,7 @@ class IexRelayTest {
     assertNull(relay.attach(Job()))
     relay.accept(declined)
     assertNull(relay.attach(Job()))
-    for (wrong in listOf(initial.replace("NVDA", "JPM"), initial.replace("IWM", "MS"), initial.replace("TSLA", "BAC"))) {
+    for (wrong in listOf(initial.replace("NVDA", "JPM"), initial.replace("IWM", "MS"), initial.replace("QQQ", "BAC"))) {
       relay.accept(wrong)
       refuse()
       assertNull(relay.attach(Job()))
@@ -199,7 +198,7 @@ class IexRelayTest {
     assertTrue(sub.diagnostic)
     assertEquals(initial, sub.ack.decodeToString())
     val aapl = quote.replace("SPY", "AAPL")
-    val other = quote.replace("SPY", "TSLA")
+    val other = quote.replace("SPY", "QQQ")
     val outsideTrade = trade.replace("NVDA", "AAPL")
     val band = """{"T":"l","S":"NVDA"}"""
     val cancel = """{"T":"x","S":"NVDA"}"""
@@ -215,6 +214,43 @@ class IexRelayTest {
     relay.accept(ack())
     assertTrue(sub.pending.tryReceive().isClosed)
     assertFalse(assertNotNull(relay.attach(Job())).diagnostic)
+    relay.disconnected()
+  }
+
+  @Test
+  fun `expanded unique-bounded ack and post-relay supplemental 405 preserve the active observer`() {
+    val relay = IexRelay()
+    val bars = "AAPL AMD AMZN AVGO COHR CRDO GOOGL INTC IWM LITE META MRVL MSFT MU NFLX NVDA QQQ SMH SNDK SPY TSLA WDC".split(" ")
+    val extraTrades = (bars + roster).distinct()
+    val extraQuotes = (roster + "QQQ").distinct()
+    val entries =
+      channels.joinToString(", ") { channel ->
+        val names =
+          when (channel) {
+            "trades" -> extraTrades
+            "quotes" -> extraQuotes
+            else -> roster
+          }
+        """"$channel":${JsonArray(names.map(::JsonPrimitive))}"""
+      }
+    val expandedAck = """[{"T":"subscription","bars":${JsonArray(bars.map(::JsonPrimitive))},"dailyBars":[],"updatedBars":[],$entries}]"""
+    relay.accept(expandedAck)
+    val job = Job()
+    val sub = assertNotNull(relay.attach(job))
+    assertFalse(sub.diagnostic)
+    val declined = """[{"T":"error","code":405,"msg":"private"}]"""
+    relay.offer(Frame.Text(declined), Json.parseToJsonElement(declined), pending = true)
+    assertTrue(job.isActive)
+    val qqqTrade = trade.replace("NVDA", "QQQ")
+    val iwmTrade = trade.replace("NVDA", "IWM")
+    relay.accept("[$qqqTrade,$iwmTrade,$trade]")
+    assertEquals(
+      "[$trade]",
+      sub.pending
+        .tryReceive()
+        .getOrThrow()
+        .decodeToString(),
+    )
     relay.disconnected()
   }
 

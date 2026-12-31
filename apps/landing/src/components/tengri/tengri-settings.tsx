@@ -2,6 +2,7 @@
 
 import {
   ArrowLeft,
+  Boxes,
   CircleUserRound,
   GitPullRequest,
   Keyboard,
@@ -15,62 +16,82 @@ import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, 
 import type { AppPreviewTarget } from '@/lib/tengri/app-preview'
 import type { TengriCodexAccount, TengriUser } from '@/lib/tengri/types'
 import { AppLibrary } from './app-library-view'
+import { hasDesignSamples } from './design-samples'
 import { useModalFocus } from './modal-focus'
+import type { RecoveredChat } from './recovery-check'
+import { WorkspaceVersions, type LocalWork } from './workspace-versions'
 import { storageKey, usePreference as useReviewPreference } from './review/storage'
 import styles from './tengri-settings.module.css'
 
-type Section = 'account' | 'general' | 'apps' | 'keys' | 'review'
+type Section = 'account' | 'general' | 'apps' | 'keys' | 'review' | 'versions'
 export type OpenSettings = (section: Section) => void
 
-const sections: { key: Section; group: string; title: string; description: string; terms: string; Icon: LucideIcon }[] =
-  [
-    {
-      key: 'account',
-      group: 'Profile',
-      title: 'Account',
-      description: 'The accounts you use in this workspace.',
-      terms: 'name email plan login codex',
-      Icon: CircleUserRound,
-    },
-    {
-      key: 'general',
-      group: 'Tengri',
-      title: 'General',
-      description: 'Chat preferences for this browser.',
-      terms: 'chat message send enter token context usage',
-      Icon: Settings2,
-    },
-    {
-      key: 'keys',
-      group: 'Tengri',
-      title: 'Keyboard shortcuts',
-      description: 'Use these shortcuts in a Tengri chat.',
-      terms: 'keys keyboard controls',
-      Icon: Keyboard,
-    },
-    {
-      key: 'review',
-      group: 'Workspace',
-      title: 'Code review',
-      description: 'Set the instructions Codex uses when reviewing pull requests.',
-      terms: 'github pull requests review instructions diffs',
-      Icon: GitPullRequest,
-    },
-    {
-      key: 'apps',
-      group: 'Workspace',
-      title: 'Apps',
-      description: 'Manage builds and public links across all chats.',
-      terms: 'builds published delete preview links sites running saved deployments',
-      Icon: LayoutGrid,
-    },
-  ]
+const sections: {
+  key: Section
+  group: string
+  title: string
+  description?: string
+  terms: string
+  Icon: LucideIcon
+}[] = [
+  {
+    key: 'account',
+    group: 'Profile',
+    title: 'Account',
+    description: 'The accounts you use in this workspace.',
+    terms: 'name email plan login codex',
+    Icon: CircleUserRound,
+  },
+  {
+    key: 'general',
+    group: 'Tengri',
+    title: 'General',
+    description: 'Chat preferences for this browser.',
+    terms: 'chat message send enter token context usage',
+    Icon: Settings2,
+  },
+  {
+    key: 'keys',
+    group: 'Tengri',
+    title: 'Keyboard shortcuts',
+    description: 'Use these shortcuts in a Tengri chat.',
+    terms: 'keys keyboard controls',
+    Icon: Keyboard,
+  },
+  {
+    key: 'review',
+    group: 'Workspace',
+    title: 'Code review',
+    description: 'Set the instructions Codex uses when reviewing pull requests.',
+    terms: 'github pull requests review instructions diffs',
+    Icon: GitPullRequest,
+  },
+  {
+    key: 'apps',
+    group: 'Workspace',
+    title: 'Apps',
+    description: 'Manage builds and public links across all chats.',
+    terms: 'builds published delete preview links sites running saved deployments',
+    Icon: LayoutGrid,
+  },
+  {
+    key: 'versions',
+    group: 'Workspace',
+    title: 'Versions',
+    terms: 'deployment update build health diagnostics controller desktop guest release version recovery home',
+    Icon: Boxes,
+  },
+]
 
 type Props = {
   user: TengriUser
   account: TengriCodexAccount | null
   agentId: string
   workspaceName: string
+  workspaceUid: string
+  localWork: LocalWork
+  recoveredChat: RecoveredChat | null
+  onDraft: (text: string) => void
   active: boolean
   onPreview: (target: AppPreviewTarget) => void
 }
@@ -101,7 +122,11 @@ function usePreference(key: string) {
 
 export function useTengriSettings(props: Props) {
   const { active, user, account, onPreview } = props
-  const [page, setPage] = useState<Section | null>(null)
+  const [page, setPage] = useState<Section | null>(() =>
+    process.env.NODE_ENV === 'development' && active && hasDesignSamples(props.agentId) && location.hash === '#versions'
+      ? 'versions'
+      : null,
+  )
   const opener = useRef<HTMLElement | null>(null)
   const enter = usePreference('tengri.' + user.id + '.enter')
   const usage = usePreference('tengri.' + user.id + '.usage')
@@ -142,6 +167,10 @@ export function useTengriSettings(props: Props) {
           usage={usage}
           setPage={setPage}
           onClose={close}
+          onDraft={(text) => {
+            setPage(null)
+            props.onDraft(text)
+          }}
           onPreview={(target) => {
             setPage(null)
             onPreview(target)
@@ -266,8 +295,7 @@ function ReviewPreferences({ user, agentId }: Pick<Props, 'user' | 'agentId'>) {
       {error && <p role="alert">This browser couldn’t save your instructions. Check site storage and try again.</p>}
       <h3>GitHub access</h3>
       <p>
-        Open Code review in chat to connect your workspace GitHub CLI account. You choose which comments and reviews to
-        submit to GitHub.
+        Open Code review in chat and choose Connect to GitHub. You decide when to post a comment or submit a review.
       </p>
     </form>
   )
@@ -277,6 +305,10 @@ function Preferences({
   agentId,
   user,
   workspaceName,
+  workspaceUid,
+  localWork,
+  recoveredChat,
+  onDraft,
   account,
   page,
   setPage,
@@ -374,7 +406,7 @@ function Preferences({
         <div className={styles.body}>
           <header data-window-drag-region>
             <h2>{selected.title}</h2>
-            <p>{selected.description}</p>
+            {selected.description && <p>{selected.description}</p>}
           </header>
           {page === 'account' && (
             <>
@@ -414,6 +446,17 @@ function Preferences({
             </>
           )}
           {page === 'review' && <ReviewPreferences user={user} agentId={agentId} />}
+          {page === 'versions' && (
+            <WorkspaceVersions
+              key={JSON.stringify([user.id, workspaceUid])}
+              ownerId={user.id}
+              recoveredChat={recoveredChat}
+              agentId={agentId}
+              workspaceUid={workspaceUid}
+              localWork={localWork}
+              onDraft={account.authenticated ? onDraft : undefined}
+            />
+          )}
           {page === 'apps' && (
             <AppLibrary
               agentId={agentId}

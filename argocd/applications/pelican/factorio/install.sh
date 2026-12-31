@@ -63,8 +63,7 @@ if [[ ! -e "$HOME/data/map-settings.json" && -f "$HOME/data/map-settings.example
   cp "$HOME/data/map-settings.example.json" "$HOME/data/map-settings.json"
 fi
 
-password=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
-write_new "$HOME/data/server-settings.json" <<EOF
+write_new "$HOME/data/server-settings.json" <<'EOF'
 {
   "name": "Galactic - Factorio Space Age",
   "description": "Private Factorio Space Age server on the Galactic tailnet",
@@ -77,7 +76,7 @@ write_new "$HOME/data/server-settings.json" <<EOF
   "username": "",
   "password": "",
   "token": "",
-  "game_password": "$password",
+  "game_password": "",
   "require_user_verification": true,
   "max_upload_in_kilobytes_per_second": 0,
   "max_upload_slots": 5,
@@ -99,7 +98,6 @@ write_new "$HOME/data/server-settings.json" <<EOF
   "maximum_segment_size_peer_count": 10
 }
 EOF
-unset password
 
 if [[ ! -e "$HOME/mods/mod-list.json" ]]; then
   mods=("base")

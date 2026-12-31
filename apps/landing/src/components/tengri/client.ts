@@ -170,6 +170,14 @@ async function postTengriAction<Result>(
     await pending.complete('committed')
     return payload.result
   } catch (error) {
+    if (
+      action.action === 'start-agent' &&
+      error instanceof TengriRequestError &&
+      error.code === 'workspace_deletion_pending'
+    ) {
+      await pending.complete('superseded')
+      throw new PendingWorkspaceDeletion()
+    }
     if (error instanceof TengriRequestError && error.code === 'lifecycle_superseded') {
       await pending.complete('superseded')
       if (
@@ -185,6 +193,12 @@ async function postTengriAction<Result>(
   }
 }
 
+export class PendingWorkspaceDeletion extends Error {
+  constructor() {
+    super('You asked to delete this workspace. Check its status before trying again.')
+  }
+}
+
 const pendingLifecycleSchema = z
   .array(
     z.strictObject({
@@ -196,7 +210,7 @@ const pendingLifecycleSchema = z
   .max(16)
 
 async function prepareLifecycleRequest(action: TengriAction, principalId?: string) {
-  if (!['create-agent', 'sleep-agent', 'resume-agent', 'delete-agent'].includes(action.action)) {
+  if (!['create-agent', 'start-agent', 'delete-agent'].includes(action.action)) {
     return { action, complete: (_outcome: 'committed' | 'superseded') => {} }
   }
   const principal = z.string().min(1).max(200).safeParse(principalId)
@@ -212,9 +226,20 @@ async function prepareLifecycleRequest(action: TengriAction, principalId?: strin
       ? action.action
       : `${action.action}/${'workspaceUid' in action ? action.workspaceUid : ''}`
   const payload = JSON.stringify(action)
-  const read = () => pendingLifecycleSchema.parse(JSON.parse(localStorage.getItem(pendingLifecycleKey) ?? '[]'))
+  const read = () =>
+    pendingLifecycleSchema
+      .parse(JSON.parse(localStorage.getItem(pendingLifecycleKey) ?? '[]'))
+      .filter((entry) => !entry.key.startsWith('sleep-agent/') && !entry.key.startsWith('resume-agent/'))
   const pending = await navigator.locks.request(pendingLifecycleKey, () => {
     const entries = read()
+    // A deletion stops the guest before removal. A reload or second tab
+    // must not start it between those steps, even if the response was lost.
+    if (
+      action.action === 'start-agent' &&
+      entries.some((entry) => entry.key === `delete-agent/${action.workspaceUid}`)
+    ) {
+      throw new PendingWorkspaceDeletion()
+    }
     const existing = entries.find((entry) => entry.key === key)
     if (existing && existing.payload !== payload && action.action !== 'create-agent') {
       throw new Error('A workspace change is already recorded. Refresh the desktop or retry it with the same name.')
@@ -244,8 +269,11 @@ async function prepareLifecycleRequest(action: TengriAction, principalId?: strin
           const agentId = `agent-${(await sha256Hex(`ofz.workspace.v1\n${owner}\n${creation.operationId}`)).slice(0, 32)}`
           if (agentId === action.agentId) removedCreationId = creation.operationId
         }
+        const retiredStart =
+          outcome === 'committed' && action.action === 'delete-agent' ? `start-agent/${action.workspaceUid}` : undefined
         const current = entries.filter(
           (entry) =>
+            entry.key !== retiredStart &&
             (entry.key !== key || entry.operationId !== pending.operationId) &&
             (entry.key !== 'create-agent' || entry.operationId !== removedCreationId),
         )
@@ -254,7 +282,7 @@ async function prepareLifecycleRequest(action: TengriAction, principalId?: strin
   }
 }
 
-async function sha256Hex(value: string) {
+export async function sha256Hex(value: string) {
   const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)))
   return Array.from(hash, (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
@@ -266,11 +294,10 @@ function guestActionAgentId(action: TengriAction) {
     case 'unpublish-app':
     case 'create-agent':
     case 'delete-agent':
-    case 'resume-agent':
+    case 'start-agent':
     case 'revoke-editor-sessions':
     case 'revoke-preview-session':
-    case 'sleep-agent':
-    case 'update-power-settings':
+    case 'workspace-versions':
       return null
     default:
       return action.agentId
@@ -313,6 +340,7 @@ function requestFailure(payload: unknown, status: number, traceId?: string | nul
     ((status === 404 && record.code === 'conversation_not_found') ||
       (status === 409 && record.code === 'file_conflict') ||
       (status === 409 && record.code === 'lifecycle_superseded') ||
+      (status === 409 && record.code === 'workspace_deletion_pending') ||
       (status === 409 && record.code === 'control_not_dispatched') ||
       (status === 412 && record.code === 'runtime_upgrade_required') ||
       (status === 502 && record.code === 'model_catalog_invalid') ||

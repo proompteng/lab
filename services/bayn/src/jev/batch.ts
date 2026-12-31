@@ -1,11 +1,15 @@
+import { RecordedEntryFeatureFlagsSchema } from '../feature-flags/catalog'
+import { SessionReentryHistorySchema } from './session-reentry-policy'
 import { compositeEntryJudgmentPolicy } from './composite-questions'
 import {
   hasBoxChartProtocol,
   hasRiskSymmetryProtocol,
   hasCompositeEntryProtocol,
+  isJevProtocolV60,
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
-import { v59XenonJevPolicyHash } from './v59-xenon-jev-questions'
+import { usesXenonCompletedOrderFlow } from './protocol-schema'
+import { v59XenonJevPolicyHash, v60OrderFlowXenonJevPolicyHash, v60XenonJevPolicyHash } from './v59-xenon-jev-questions'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { makeNativeChartEvidence } from './chart-evidence'
 import { buildChartQuestions, chartPolicyFor } from './chart-questions'
@@ -85,6 +89,8 @@ const PlanBindingSchema = Schema.Struct({
   authorityGenerationHash: Sha256Schema,
   observationHash: Sha256Schema,
   protocolHash: Sha256Schema,
+  featureFlags: Schema.optionalKey(RecordedEntryFeatureFlagsSchema),
+  sessionReentry: Schema.optionalKey(SessionReentryHistorySchema),
   snapshotId: Sha256Schema,
   observedAt: UtcInstantSchema,
   expiresAt: UtcInstantSchema,
@@ -544,12 +550,20 @@ const hashJevBatchQuestionSet = (
   prepared?: PreparedJevBatchPlan['requests'],
 ) =>
   Result.gen(function* () {
-    const requested = candidates.filter((candidate) => candidate.request !== undefined)
-    if (
-      requested.length > 0 &&
-      requested.every((candidate) => usesXenonJevSystemOneFilter(candidate.request!.request.protocol))
-    )
-      return v59XenonJevPolicyHash
+    const protocols = candidates.flatMap(({ request }) => (request === undefined ? [] : [request.request.protocol]))
+    if (protocols.some(usesXenonJevSystemOneFilter)) {
+      if (!protocols.every(usesXenonJevSystemOneFilter)) return yield* invalid('Jev batch mixes Xenon question sets')
+      const policyHashFor = (protocol: (typeof protocols)[number]) =>
+        usesXenonCompletedOrderFlow(protocol)
+          ? v60OrderFlowXenonJevPolicyHash
+          : isJevProtocolV60(protocol)
+            ? v60XenonJevPolicyHash
+            : v59XenonJevPolicyHash
+      const firstHash = policyHashFor(protocols[0]!)
+      if (!protocols.every((protocol) => policyHashFor(protocol) === firstHash))
+        return yield* invalid('Jev batch mixes Xenon question sets')
+      return firstHash
+    }
     const specifications = []
     for (const [index, candidate] of candidates.entries()) {
       if (candidate.request === undefined) continue

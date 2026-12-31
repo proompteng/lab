@@ -1,4 +1,4 @@
-import { Cause, Effect, Exit, Fiber, Option, Queue, Result, Semaphore, type Scope } from 'effect'
+import { Cause, Clock, Duration, Effect, Exit, Fiber, Option, Queue, Result, Semaphore, type Scope } from 'effect'
 import { getNextSnapshot, initialTransition, setup, type SnapshotFrom } from 'xstate'
 
 import type { KafkaBootstrapEvidence } from './bootstrap'
@@ -46,6 +46,7 @@ export interface NativeArrivalFailureSnapshot {
 
 export interface NativeArrivalCapture {
   readonly observe: (input: NativeArrivalObservation) => Effect.Effect<void>
+  readonly paceBootstrap?: (options: { readonly maxWaitMs: number }) => Effect.Effect<void>
   readonly flush: Effect.Effect<void>
   readonly status: () => {
     readonly captureId: string
@@ -64,6 +65,8 @@ export interface NativeArrivalJournalBounds {
   readonly chunkBytes: number
   readonly queueBytes: number
   readonly overflow?: NativeArrivalQueueOverflowPolicy | undefined
+  readonly finalizerTimeoutMs?: number | undefined
+  readonly bootstrapProgressTimeoutMs?: number | undefined
 }
 
 export type NativeArrivalCaptureFactory = (
@@ -84,8 +87,10 @@ const maxUncompressedStagedBytes = 16 * 1024 * 1024
 const asyncCompressionConcurrency = 4
 const defaultDrainMaxChunks = 256
 const defaultDrainMaxBytes = 8 * 1024 * 1024
-const failIncompleteDrainMaxChunks = 512
-const failIncompleteDrainMaxBytes = 16 * 1024 * 1024
+// Bound each fail-incomplete transaction to <= 64 chunks (2 x maxInsertBatchChunks) and <= 4 MiB compressed
+// to cap WAL size (<= wal_buffers / 4) and per-commit INSERT/trigger/TOAST latency even on highly compressible backfill.
+const failIncompleteDrainMaxChunks = 64
+const failIncompleteDrainMaxBytes = 4 * 1024 * 1024
 
 type NativeArrivalJournalEvent =
   | { readonly type: 'BEGIN_CLOSE' }
@@ -134,11 +139,16 @@ export const makeNativeArrivalJournal = (
     const maxStagedBytes = Math.min(bounds.queueBytes, maxUncompressedStagedBytes)
     const drainMaxChunks = failIncomplete ? failIncompleteDrainMaxChunks : defaultDrainMaxChunks
     const drainMaxBytes = failIncomplete
-      ? Math.min(failIncompleteDrainMaxBytes, Math.max(defaultDrainMaxBytes, Math.floor(bounds.queueBytes / 2)))
+      ? Math.min(failIncompleteDrainMaxBytes, Math.max(1, Math.floor(bounds.queueBytes / 2)))
       : defaultDrainMaxBytes
+    const finalizerTimeoutMs = Math.max(1, Math.floor(bounds.finalizerTimeoutMs ?? 5_000))
+    const bootstrapProgressTimeoutMs = Math.max(1, Math.floor(bounds.bootstrapProgressTimeoutMs ?? 15_000))
+    const bootstrapHighWaterBytes = Math.max(1, Math.floor(bounds.queueBytes * 0.5))
+    const bootstrapStagingHighWaterBytes = Math.max(1, Math.floor(maxStagedBytes * 0.5))
     const wake = yield* Queue.dropping<void>(1)
     const compressWake = yield* Queue.dropping<void>(asyncCompressionConcurrency)
     const space = yield* Queue.dropping<void>(1)
+    const bootstrapSpace = yield* Queue.dropping<void>(1)
     const buffer = yield* Semaphore.make(1)
     let journalState: SnapshotFrom<typeof nativeArrivalJournalMachine> =
       initialTransition(nativeArrivalJournalMachine)[0]
@@ -175,6 +185,7 @@ export const makeNativeArrivalJournal = (
     let stagedBytes = 0
     let stagedCompressedBytes = 0
     let nextToCompress = 0
+    let pacingPausedAtDurableSequence: number | undefined
     const staged: StagedArrivalBatch[] = []
     const pending: NativeArrivalChunk[] = []
     const dropPendingAfter = (keepCount: number) => {
@@ -209,6 +220,7 @@ export const makeNativeArrivalJournal = (
       Queue.offerUnsafe(wake, undefined)
       for (let i = 0; i < asyncCompressionConcurrency; i++) Queue.offerUnsafe(compressWake, undefined)
       Queue.offerUnsafe(space, undefined)
+      Queue.offerUnsafe(bootstrapSpace, undefined)
     }
     let reportedFailure = false
     let closing = false
@@ -298,6 +310,7 @@ export const makeNativeArrivalJournal = (
         if (Result.isFailure(payload)) return yield* reportFailure(payload.failure)
         item.utf8 = null
         stagedBytes -= item.uncompressedBytes
+        Queue.offerUnsafe(bootstrapSpace, undefined)
         const compressedBytes = payload.success.compressed.byteLength
         if (compressedBytes > bounds.queueBytes)
           return yield* reportFailure(
@@ -366,59 +379,59 @@ export const makeNativeArrivalJournal = (
         previousHash = chunk.success.contentHash
         Queue.offerUnsafe(wake, undefined)
       })
-    const drain = Effect.gen(function* () {
-      while (!appendFailed && pending.length > 0) {
-        const batch: NativeArrivalChunk[] = []
-        let bytes = 0
-        for (const chunk of pending) {
-          if (
-            batch.length > 0 &&
-            (batch.length >= drainMaxChunks || bytes + chunk.compressed.byteLength > drainMaxBytes)
+    const drain = (stopOnClose: boolean) =>
+      Effect.gen(function* () {
+        while (!appendFailed && pending.length > 0 && (!stopOnClose || !closing)) {
+          const batch: NativeArrivalChunk[] = []
+          let bytes = 0
+          for (const chunk of pending) {
+            if (
+              batch.length > 0 &&
+              (batch.length >= drainMaxChunks || bytes + chunk.compressed.byteLength > drainMaxBytes)
+            )
+              break
+            batch.push(chunk)
+            bytes += chunk.compressed.byteLength
+          }
+          inFlightCount = batch.length
+          yield* store.append(batch).pipe(
+            Effect.onExit((exit) =>
+              Exit.isSuccess(exit)
+                ? Effect.void
+                : Effect.sync(() => {
+                    inFlightCount = 0
+                    if (Option.isSome(Cause.findErrorOption(exit.cause))) {
+                      appendFailed = true
+                      uncertainInFlightCount = 0
+                      dropPendingAfter(0)
+                    } else {
+                      uncertainInFlightCount = batch.length
+                      if (isIncomplete()) dropPendingAfter(batch.length)
+                    }
+                  }),
+            ),
           )
-            break
-          batch.push(chunk)
-          bytes += chunk.compressed.byteLength
+          pending.splice(0, batch.length)
+          inFlightCount = 0
+          uncertainInFlightCount = 0
+          for (const chunk of batch) {
+            queuedBytes -= chunk.compressed.byteLength
+            durableSequence = chunk.header.lastConsumerSequence
+            durableHash = chunk.contentHash
+          }
+          Queue.offerUnsafe(space, undefined)
+          Queue.offerUnsafe(bootstrapSpace, undefined)
         }
-        inFlightCount = batch.length
-        yield* store.append(batch).pipe(
-          Effect.onExit((exit) =>
-            Exit.isSuccess(exit)
-              ? Effect.void
-              : Effect.sync(() => {
-                  inFlightCount = 0
-                  if (Option.isSome(Cause.findErrorOption(exit.cause))) {
-                    appendFailed = true
-                    uncertainInFlightCount = 0
-                    dropPendingAfter(0)
-                  } else {
-                    uncertainInFlightCount = batch.length
-                    if (isIncomplete()) dropPendingAfter(batch.length)
-                  }
-                }),
-          ),
-        )
-        pending.splice(0, batch.length)
-        inFlightCount = 0
-        uncertainInFlightCount = 0
-        for (const chunk of batch) {
-          queuedBytes -= chunk.compressed.byteLength
-          durableSequence = chunk.header.lastConsumerSequence
-          durableHash = chunk.contentHash
-        }
-        Queue.offerUnsafe(space, undefined)
+      })
+    const drainForClose = drain(false).pipe(Effect.catchTag('NativeArrivalCaptureError', reportFailure))
+    const worker = yield* Effect.gen(function* () {
+      while (!closing && !appendFailed) {
+        yield* Queue.take(wake)
+        if (closing || appendFailed) break
+        yield* drain(true)
+        if (failure !== undefined && !reportedFailure) yield* reportFailure(failure)
       }
-    })
-    const worker = yield* Effect.forever(
-      Queue.take(wake).pipe(
-        Effect.andThen(drain),
-        Effect.andThen(
-          Effect.suspend(() => {
-            if (failure === undefined || reportedFailure) return Effect.void
-            return reportFailure(failure)
-          }),
-        ),
-      ),
-    ).pipe(
+    }).pipe(
       Effect.catchTag('NativeArrivalCaptureError', reportFailure),
       Effect.onExit((exit) =>
         closing || !isRecording()
@@ -461,24 +474,32 @@ export const makeNativeArrivalJournal = (
         closing = true
         sendJournal({ type: 'BEGIN_CLOSE' })
         Queue.offerUnsafe(space, undefined)
+        Queue.offerUnsafe(bootstrapSpace, undefined)
+        Queue.offerUnsafe(wake, undefined)
         yield* Fiber.interrupt(ticker)
         if (compressors.length > 0) yield* Fiber.interruptAll(compressors)
-        yield* Fiber.interrupt(worker)
-        if (!appendFailed) yield* drain
+        if (failIncomplete || bounds.finalizerTimeoutMs !== undefined) {
+          const inFlightGraceMs = Math.min(10_000, Math.max(1_000, Math.floor(finalizerTimeoutMs / 3)))
+          const workerFinished = yield* Fiber.await(worker).pipe(Effect.timeoutOption(inFlightGraceMs))
+          if (Option.isNone(workerFinished)) yield* Fiber.interrupt(worker)
+        } else {
+          yield* Fiber.interrupt(worker)
+        }
+        if (!appendFailed) yield* drainForClose
         if (journalState.matches('DrainingForClose')) {
           if (failIncomplete) {
             yield* compressRemainingStaged
-            if (!appendFailed) yield* drain
+            if (!appendFailed) yield* drainForClose
             if (journalState.matches('DrainingForClose')) {
               yield* buffer.withPermit(flushStaged(true))
               yield* compressRemainingStaged
             }
             if (failure !== undefined && !reportedFailure) yield* reportFailure(failure)
-            if (!appendFailed) yield* drain
+            if (!appendFailed) yield* drainForClose
           } else {
             yield* buffer.withPermit(flushBackpressure(true))
             if (failure !== undefined && !reportedFailure) yield* reportFailure(failure)
-            if (!appendFailed) yield* drain
+            if (!appendFailed) yield* drainForClose
           }
         } else if (failure !== undefined && !reportedFailure) {
           yield* reportFailure(failure)
@@ -502,7 +523,7 @@ export const makeNativeArrivalJournal = (
         })
         if (endingCleanly) sendJournal({ type: 'END_CONFIRMED' })
       }).pipe(
-        Effect.timeout('5 seconds'),
+        Effect.timeout(Duration.millis(finalizerTimeoutMs)),
         Effect.catchCause((cause) =>
           reportFailure(
             new NativeArrivalCaptureError({
@@ -539,6 +560,48 @@ export const makeNativeArrivalJournal = (
     }
     return {
       flush: buffer.withPermit(failIncomplete ? flushStaged(false) : flushBackpressure()),
+      paceBootstrap: ({ maxWaitMs }) =>
+        Effect.suspend(() => {
+          if (!failIncomplete || !isRecording() || closing || maxWaitMs <= 0) return Effect.void
+          if (pacingPausedAtDurableSequence !== undefined) {
+            if (durableSequence > pacingPausedAtDurableSequence) pacingPausedAtDurableSequence = undefined
+            else return Effect.void
+          }
+          const needsPacing = () =>
+            isRecording() &&
+            !closing &&
+            (queuedBytes + stagedCompressedBytes >= bootstrapHighWaterBytes ||
+              stagedBytes + recordBytes >= bootstrapStagingHighWaterBytes)
+          if (!needsPacing()) return Effect.void
+          return Effect.gen(function* () {
+            const clock = yield* Clock.Clock
+            const startedAtMs = yield* clock.currentTimeMillis
+            const deadlineMs = startedAtMs + maxWaitMs
+            let lastProgressSequence = durableSequence
+            let lastProgressAtMs = startedAtMs
+            while (needsPacing()) {
+              const nowMs = yield* clock.currentTimeMillis
+              if (durableSequence > lastProgressSequence) {
+                lastProgressSequence = durableSequence
+                lastProgressAtMs = nowMs
+              }
+              const remainingWaitMs = deadlineMs - nowMs
+              const remainingProgressMs = lastProgressAtMs + bootstrapProgressTimeoutMs - nowMs
+              if (remainingWaitMs <= 0) break
+              if (remainingProgressMs <= 0) {
+                pacingPausedAtDurableSequence = durableSequence
+                break
+              }
+              const waitMs = Math.min(remainingWaitMs, remainingProgressMs)
+              yield* Queue.take(bootstrapSpace).pipe(
+                Effect.timeoutOrElse({
+                  duration: Duration.millis(waitMs),
+                  orElse: () => Effect.void,
+                }),
+              )
+            }
+          })
+        }),
       observe: failIncomplete
         ? (input) =>
             Effect.suspend(() => {

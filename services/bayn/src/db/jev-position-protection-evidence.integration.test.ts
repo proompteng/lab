@@ -4,6 +4,7 @@ import { PgClient } from '@effect/sql-pg'
 import { Effect, Layer, ManagedRuntime, Redacted, Result } from 'effect'
 
 import { decideJevExit, JevExitReason } from '../jev/exit'
+import { formatRecordedEntryFeatureFlags, resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { JevPurpose } from '../jev/portfolio'
 import { jevPricingQuery } from '../jev/runtime'
@@ -11,6 +12,7 @@ import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
+import { createUnprojectedCloseMetadata } from './close-metadata.test-support'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { readProtectionEvidence } from './jev-position-postgres'
 import { PostgresClientLive } from './postgres-client'
@@ -25,7 +27,7 @@ const asOf = '2026-09-04T16:01:01.000Z'
 const version = 'bayn.jev-protection-evidence.v2' as const
 const scale = 1_000_000_000n
 
-const profitRequest = () => {
+const profitRequest = (entryFeatureFlags?: ReturnType<typeof formatRecordedEntryFeatureFlags>) => {
   const native = nativeJevFixture(JevPurpose.Manage, at, 'account')
   if (native.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected held position')
   const query = Result.getOrThrow(
@@ -47,7 +49,11 @@ const profitRequest = () => {
       cycleId,
       sessionDate: snapshot.manifest.sessionDate,
       protocol: native.protocol,
-      portfolio: { ...native.portfolio, entryDecisionHash },
+      portfolio: {
+        ...native.portfolio,
+        entryDecisionHash,
+        ...(entryFeatureFlags === undefined ? {} : { entryFeatureFlags }),
+      },
       observedAt: at,
       trigger: {
         reason: JevExitReason.ProfitTarget,
@@ -91,7 +97,8 @@ describePostgres('Native partial take-profit evidence', () => {
               intent_id text, account_id text, broker_order_id text, requested_at timestamptz, exit_target jsonb, reanchor boolean NOT NULL DEFAULT false
             ) ON COMMIT DROP`
             yield* sql`CREATE TEMP TABLE autonomous_cycle_paper_closures (cycle_id text, document jsonb) ON COMMIT DROP`
-            yield* sql`CREATE TEMP TABLE autonomous_cycle_paper_close_replans (cycle_id text, document jsonb) ON COMMIT DROP`
+            yield* sql`CREATE TEMP TABLE autonomous_cycle_paper_close_replans (cycle_id text, document jsonb, content_hash text) ON COMMIT DROP`
+            yield* createUnprojectedCloseMetadata(sql)
             yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions (
               cycle_id text, decision_hash text, document jsonb
             ) ON COMMIT DROP`
@@ -412,4 +419,48 @@ describePostgres('Native partial take-profit evidence', () => {
       )
     },
   )
+
+  test('readProtectionEvidence preserves pre-deploy exit_target without entryFeatureFlags and rejects mismatched or fabricated flags', async () => {
+    const observedOnly = formatRecordedEntryFeatureFlags(
+      resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true }),
+    )
+    const tripleOnly = formatRecordedEntryFeatureFlags(resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true }))
+
+    await fixture(false, (sql) =>
+      Effect.gen(function* () {
+        const legacyTarget = profitRequest()
+        const exitPolicy =
+          legacyTarget.evidence.portfolio.purpose === JevPurpose.Manage
+            ? legacyTarget.evidence.portfolio.exitPolicy
+            : null
+        yield* sql`INSERT INTO autonomous_cycle_shadow_decisions VALUES (
+          ${cycleId},${entryDecisionHash},${JSON.stringify({ strategyDecision: { exitPolicy, featureFlags: observedOnly } })}::jsonb
+        )`
+        yield* sql`INSERT INTO native_protection_cancel_commands VALUES (
+          ${intentId},'account','take-profit',${at}::timestamptz,${JSON.stringify(legacyTarget)}::jsonb
+        )`
+        // Pre-deploy retained exit_target lacking entryFeatureFlags remains readable.
+        const retained = yield* readProtectionEvidence(sql, cycleId, entryDecisionHash, version, asOf)
+        expect(retained.profitExitRequested).toBe(true)
+
+        // Matching entryFeatureFlags succeeds.
+        const matchingTarget = profitRequest(observedOnly)
+        yield* sql`UPDATE native_protection_cancel_commands SET exit_target = ${JSON.stringify(matchingTarget)}::jsonb`
+        const matched = yield* readProtectionEvidence(sql, cycleId, entryDecisionHash, version, asOf)
+        expect(matched.profitExitRequested).toBe(true)
+
+        // Swapped entryFeatureFlags fails closed.
+        const swappedTarget = profitRequest(tripleOnly)
+        yield* sql`UPDATE native_protection_cancel_commands SET exit_target = ${JSON.stringify(swappedTarget)}::jsonb`
+        const swapped = yield* Effect.result(readProtectionEvidence(sql, cycleId, entryDecisionHash, version, asOf))
+        expect(Result.isFailure(swapped)).toBe(true)
+
+        // Fabricated entryFeatureFlags against a decision lacking featureFlags fails closed.
+        yield* sql`UPDATE autonomous_cycle_shadow_decisions SET document = ${JSON.stringify({ strategyDecision: { exitPolicy } })}::jsonb`
+        yield* sql`UPDATE native_protection_cancel_commands SET exit_target = ${JSON.stringify(matchingTarget)}::jsonb`
+        const fabricated = yield* Effect.result(readProtectionEvidence(sql, cycleId, entryDecisionHash, version, asOf))
+        expect(Result.isFailure(fabricated)).toBe(true)
+      }),
+    )
+  })
 })

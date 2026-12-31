@@ -7,21 +7,36 @@ import {
   usesRetainedObstructionNoul,
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
-import {
-  v59P2SingleLegSelectionPolicyHash,
-  type V59P2ConcentrationPolicy,
-  type V59XenonJevRequest,
-} from './v59-xenon-jev-questions'
+import { type V59XenonJevRequest } from './v59-xenon-jev-questions'
 import { selectFundedXenonBasket } from './xenon-basket'
 import { JevBatchPlanVersion } from './batch'
 import { JevPositionExitPolicySchema, jevPositionExitPolicy } from './exit-policy'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { Result, Schema } from 'effect'
+import {
+  RecordedEntryFeatureFlagsSchema,
+  formatRecordedEntryFeatureFlags,
+  hasEnabledBaynFeatureFlag,
+  recordedEntryFeatureFlagsToSnapshot,
+} from '../feature-flags/catalog'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { createInternalFlag, createInternalSlot } from '../internal-brand'
+import {
+  isXenonSessionReentryGateProtocol,
+  pickSessionReentrySourceOptions,
+  resolveCausalSessionReentry,
+  SessionClosedRoundTripsSchema,
+} from './session-reentry-policy'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
-import { canonicalHashV1Result } from '../hash'
+import {
+  attachVerifiedFrozenCanonicalBytes,
+  canonicalHashV1Result,
+  canonicalJsonEqualV1,
+  sha256,
+  warmFrozenCanonicalHashV1Result,
+} from '../hash'
 import { entryCapacity } from './entry-capacity'
 import { deriveAdaptiveStopLimitCollar, type AdaptiveStopCollarPolicy } from '../execution/exit-pricing'
 import { instrumentMarket, MarketKind } from '../instruments'
@@ -44,14 +59,19 @@ import { JevPurpose, type JevPortfolio } from './portfolio'
 import { hasPostStopCooldownProtocol, type JevProtocol, type JevProtocolMaterial } from './protocol'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
 import {
+  isLegacyXenonBatchPlan,
   isPreparedJevBatch,
   jevEntryQuoteExclusion,
   jevTradeAnchoredQuoteExclusion,
+  pickJevTradingSignalOptions,
   reproduceDecodedJevTradingSignalBatchEvidence,
+  reproducePreparedJevTradingSignalBatchEvidence,
   reproduceJevTradingSignalBatchEvidence,
-  signalPriceMicros,
+  resolveXenonV59LiveSignalOptions,
+  type JevTradingSignalOptions,
   type PreparedJevBatch,
 } from './trading-signals'
+import { signalPriceMicros } from './signal-window'
 import { JevCandidatePlanStatus, JevEntryExclusion } from './batch'
 import type { EquityShortEligibility } from '../execution/equity-short'
 import type { XenonHistory } from './xenon-history'
@@ -214,7 +234,7 @@ export const prepareJevDecisionEvidence = (
             }),
           ),
         )
-    const { snapshot: _snapshot, contentHash: _contentHash, ...observation } = batch.source.verified
+    const observation = batch.source.payload as unknown as JevDecisionEvidence['observation']
     const evidence: JevDecisionEvidence = {
       observation,
       batchPlan: batch.plan,
@@ -305,18 +325,31 @@ const finalizeVerifiedDecisionEvidence = (
     Result.mapError((cause) => new JevContractError({ message: 'Jev decision evidence does not reproduce', cause })),
   )
 
+export interface JevEntryDecisionOptions extends JevTradingSignalOptions {
+  readonly legacyXenonPlan?: boolean
+}
+
 const reproduceDecodedDecisionEvidence = (
   evidence: JevDecisionEvidence,
   expectedVersion: JevBatchPlanVersion,
+  options?: JevEntryDecisionOptions,
 ): Result.Result<VerifiedJevDecisionEvidence, JevContractError> =>
-  reproduceDecodedJevTradingSignalBatchEvidence(evidence.observation, evidence.batchPlan).pipe(
+  reproduceDecodedJevTradingSignalBatchEvidence(
+    evidence.observation,
+    evidence.batchPlan,
+    pickJevTradingSignalOptions(options),
+  ).pipe(
     Result.mapError((cause) => new JevContractError({ message: 'Jev decision evidence does not reproduce', cause })),
     Result.flatMap(({ observation, plan, preparedPlan }) =>
       finalizeVerifiedDecisionEvidence(evidence, observation, plan, preparedPlan, expectedVersion),
     ),
   )
 
-export const reproduceDecisionEvidence = (input: unknown, expectedVersion: JevBatchPlanVersion) =>
+export const reproduceDecisionEvidence = (
+  input: unknown,
+  expectedVersion: JevBatchPlanVersion,
+  options?: JevEntryDecisionOptions,
+) =>
   Result.gen(function* () {
     const prepared = isFrozenEvidence(input) ? decisionPreparationSlot.get(input) : undefined
     const restored =
@@ -329,12 +362,12 @@ export const reproduceDecisionEvidence = (input: unknown, expectedVersion: JevBa
       (yield* Schema.decodeUnknownResult(JevDecisionEvidenceSchema, strictParseOptions)(input))
     const { observation, plan, preparedPlan } =
       prepared === undefined
-        ? yield* reproduceJevTradingSignalBatchEvidence(evidence.observation, evidence.batchPlan)
-        : {
-            observation: prepared.batch.source.verified,
-            plan: prepared.batch.plan,
-            preparedPlan: prepared.batch.preparedPlan,
-          }
+        ? yield* reproduceJevTradingSignalBatchEvidence(
+            evidence.observation,
+            evidence.batchPlan,
+            pickJevTradingSignalOptions(options),
+          )
+        : yield* reproducePreparedJevTradingSignalBatchEvidence(prepared.batch, options)
     return yield* finalizeVerifiedDecisionEvidence(evidence, observation, plan, preparedPlan, expectedVersion)
   }).pipe(
     Result.mapError((cause) => new JevContractError({ message: 'Jev decision evidence does not reproduce', cause })),
@@ -655,7 +688,7 @@ export const selectJevEntryCandidates = (
     readonly status: JevCandidatePlanStatus
     readonly reason?: string
   }[],
-  options?: { readonly v59P2ConcentrationPolicy?: V59P2ConcentrationPolicy },
+  options?: JevEntryDecisionOptions,
 ) =>
   Result.gen(function* () {
     const xenon = isJevProtocolV58(observation.protocol)
@@ -825,7 +858,10 @@ export const selectJevEntryCandidates = (
         })
       }
     }
-    const capacity = entryCapacity(observation)
+    const capacity = entryCapacity(
+      observation,
+      options?.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags },
+    )
     if (capacity === null) return { entryPlanRejections, selected: [] }
     const {
       v52Concurrent,
@@ -843,12 +879,51 @@ export const selectJevEntryCandidates = (
     const WEIGHT_SCALE = 1_000_000_000n
     if (xenonV59) {
       if (equityMicros <= 0n) return yield* unavailable('Xenon requires a funded account')
-      const plan = yield* evaluateXenonPlanWithFullBasket(observation, { graceMinutes: 2 })
+      const signalOptions = pickJevTradingSignalOptions(options)
+      const xenonOptions =
+        options?.legacyXenonPlan === true
+          ? { graceMinutes: 2 as const, ...signalOptions }
+          : yield* resolveXenonV59LiveSignalOptions(observation, undefined, signalOptions)
+      const plan = yield* evaluateXenonPlanWithFullBasket(observation, xenonOptions)
+      const isLiveF1Plan =
+        options?.legacyXenonPlan !== true &&
+        plan.fullOriginatingOrders.some((order) => order.action === 'ENTER' && order.tag.startsWith('F1_'))
+      const plannedF1DirNotionalMicros = isLiveF1Plan
+        ? (yield* evaluateXenonPlanWithFullBasket(
+            observation,
+            signalOptions === undefined ? { graceMinutes: 2 } : { graceMinutes: 2, ...signalOptions },
+          )).fullOriginatingOrders.reduce(
+            (sum, order) =>
+              order.action === 'ENTER' && order.tag.startsWith('F1_') && order.tag !== 'F1_MEGA_HEDGE'
+                ? sum + order.notionalMicros
+                : sum,
+            0n,
+          )
+        : undefined
       const inferenceBySymbol = new Map(inferences.map((entry) => [entry.symbol, entry.inference]))
+      // The sealed batch can exclude a planned side after candidate selection
+      // (for example, a stop cooldown). There is no answer for that leg.
+      const requestedPlan = isV60PaperXenonProtocol(observation.protocol)
+        ? {
+            ...plan,
+            featureContexts: plan.featureContexts.filter(({ order }) =>
+              requests.some(
+                (request) => request.symbol === order.symbol && request.status === JevCandidatePlanStatus.Requested,
+              ),
+            ),
+          }
+        : plan
+      const basketOptions =
+        plannedF1DirNotionalMicros === undefined && options?.featureFlags === undefined
+          ? undefined
+          : {
+              ...(plannedF1DirNotionalMicros === undefined ? {} : { plannedF1DirNotionalMicros }),
+              ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+            }
       return yield* selectFundedXenonBasket(
         observation,
         capacity,
-        plan,
+        requestedPlan,
         (symbol) => {
           const inf = inferenceBySymbol.get(symbol)
           if (inf === undefined || inf.handoff.disposition.status !== 'READY' || inf.jev.status !== 'RECEIVED')
@@ -858,14 +933,15 @@ export const selectJevEntryCandidates = (
             rawResponse: inf.jev.inference.response,
           }
         },
-        options?.v59P2ConcentrationPolicy === undefined
-          ? undefined
-          : { p2ConcentrationPolicy: options.v59P2ConcentrationPolicy },
+        basketOptions,
       )
     }
     if (xenon) {
       if (equityMicros <= 0n) return yield* unavailable('Xenon requires a funded account')
-      const orders = yield* xenonEntryOrders(observation)
+      const orders = yield* xenonEntryOrders(
+        observation,
+        options?.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags },
+      )
       for (const order of orders) {
         const { symbol, side } = order
         if (
@@ -1196,10 +1272,42 @@ export const makeChartEntryTargetMaterial = <Evidence extends { readonly decided
     }
   })
 
-const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence) =>
+const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, options?: JevEntryDecisionOptions) =>
   Result.gen(function* () {
     if (source.observation.portfolio.purpose !== JevPurpose.Entry)
       return yield* unavailable('An entry decision requires a flat entry observation')
+    const activeFlags =
+      isV60PaperXenonProtocol(source.observation.protocol) && hasEnabledBaynFeatureFlag(options?.featureFlags)
+        ? options.featureFlags
+        : undefined
+    if (source.plan.featureFlags !== undefined) {
+      const planFlags = recordedEntryFeatureFlagsToSnapshot(source.plan.featureFlags)
+      if (
+        activeFlags === undefined ||
+        activeFlags.xenonTripleRisk !== planFlags.xenonTripleRisk ||
+        activeFlags.xenonObservedRanking !== planFlags.xenonObservedRanking
+      )
+        return yield* unavailable('Feature flags differ from the admitted batch')
+    }
+    const history = source.plan.sessionReentry
+    if (isXenonSessionReentryGateProtocol(source.observation.protocol)) {
+      const resolved = yield* resolveCausalSessionReentry({
+        ...(history === undefined ? {} : { sessionIncompleteSymbols: history.sessionIncompleteSymbols }),
+        ...pickSessionReentrySourceOptions(options),
+        brokerOrders: source.observation.portfolio.brokerState.orders,
+        sessionDate: source.observation.snapshot.manifest.sessionDate,
+        accountId: source.observation.portfolio.brokerState.account.accountId,
+        cutoffAt: source.observation.snapshot.manifest.observedAt,
+        feeModel: source.observation.protocol.executionModel,
+      })
+      if (!canonicalJsonEqualV1(resolved, history ?? { sessionClosedRoundTrips: [], sessionIncompleteSymbols: [] }))
+        return yield* unavailable('Session reentry history differs from the admitted batch')
+    }
+    const selectionOptions: JevEntryDecisionOptions = {
+      ...(isLegacyXenonBatchPlan(source.preparedPlan) ? { legacyXenonPlan: true } : {}),
+      ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+      ...history,
+    }
     const selection = yield* selectJevEntryCandidates(
       source.observation,
       source.inferences,
@@ -1208,63 +1316,25 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence) =>
           candidate.status === JevCandidatePlanStatus.Requested ||
           candidate.reason === JevEntryExclusion.DeterministicSignal,
       ),
+      selectionOptions,
     )
     const target = {
       schemaVersion: 'bayn.jev-entry-target.v7' as const,
       strategy: 'jev' as const,
       ...(yield* makeChartEntryTargetMaterial(source, selection)),
+      ...(activeFlags === undefined ? {} : { featureFlags: formatRecordedEntryFeatureFlags(activeFlags) }),
+      ...(history === undefined || history.sessionClosedRoundTrips.length === 0
+        ? {}
+        : { sessionClosedRoundTrips: history.sessionClosedRoundTrips }),
     }
     ownedEntryTargetFlag.mark(target)
     return freezeEvidence(target)
   }).pipe(Result.mapError((cause) => new JevContractError({ message: 'Jev entry target could not be derived', cause })))
 
-export const decideJevEntry = (input: unknown) =>
-  reproduceDecisionEvidence(input, JevBatchPlanVersion.V8).pipe(
-    Result.flatMap(deriveEntryTargetFromSource),
+export const decideJevEntry = (input: unknown, options?: JevEntryDecisionOptions) =>
+  reproduceDecisionEvidence(input, JevBatchPlanVersion.V8, options).pipe(
+    Result.flatMap((source) => deriveEntryTargetFromSource(source, options)),
     Result.mapError((cause) => new JevContractError({ message: 'Jev entry target could not be derived', cause })),
-  )
-
-export const decideJevEntryWithPostInferencePolicyFromSource = (
-  source: VerifiedJevDecisionEvidence,
-  options: { readonly v59P2ConcentrationPolicy: V59P2ConcentrationPolicy },
-) =>
-  Result.gen(function* () {
-    if (source.observation.portfolio.purpose !== JevPurpose.Entry)
-      return yield* unavailable('An entry decision requires a flat entry observation')
-    const selection = yield* selectJevEntryCandidates(
-      source.observation,
-      source.inferences,
-      source.evidence.batchPlan.candidates.filter(
-        (candidate) =>
-          candidate.status === JevCandidatePlanStatus.Requested ||
-          candidate.reason === JevEntryExclusion.DeterministicSignal,
-      ),
-      { v59P2ConcentrationPolicy: options.v59P2ConcentrationPolicy },
-    )
-    const target = {
-      schemaVersion: 'bayn.jev-entry-shadow-decision.v1' as const,
-      strategy: 'jev' as const,
-      p2ConcentrationPolicy: options.v59P2ConcentrationPolicy,
-      postInferencePolicyHash:
-        options.v59P2ConcentrationPolicy === 'SINGLE_LEG_PER_WINDOW' ? v59P2SingleLegSelectionPolicyHash : null,
-      ...(yield* makeChartEntryTargetMaterial(source, selection)),
-    }
-    return freezeEvidence(target)
-  }).pipe(
-    Result.mapError(
-      (cause) => new JevContractError({ message: 'Jev entry shadow decision could not be derived', cause }),
-    ),
-  )
-
-export const decideJevEntryWithPostInferencePolicy = (
-  input: unknown,
-  options: { readonly v59P2ConcentrationPolicy: V59P2ConcentrationPolicy },
-) =>
-  reproduceDecisionEvidence(input, JevBatchPlanVersion.V8).pipe(
-    Result.flatMap((source) => decideJevEntryWithPostInferencePolicyFromSource(source, options)),
-    Result.mapError(
-      (cause) => new JevContractError({ message: 'Jev entry shadow decision could not be derived', cause }),
-    ),
   )
 
 export const ChartEntryTargetFields = {
@@ -1290,6 +1360,8 @@ export const ChartEntryTargetFields = {
   ),
   hftOfiGateDecisions: Schema.optionalKey(Schema.Array(HftOfiGateDecisionSchema)),
   shortLiquidityGateDecisions: Schema.optionalKey(Schema.Array(ShortLiquidityGateDecisionSchema)),
+  featureFlags: Schema.optionalKey(RecordedEntryFeatureFlagsSchema),
+  sessionClosedRoundTrips: Schema.optionalKey(SessionClosedRoundTripsSchema),
   evidence: JevDecisionEvidenceSchema,
 }
 
@@ -1318,8 +1390,18 @@ const recordVerifiedEntryTargetHash = (fingerprint: string): void => {
 export const isOwnedJevEntryTarget = (value: unknown): value is JevEntryTarget =>
   isFrozenEvidence(value) && ownedEntryTargetFlag.has(value)
 
-export const verifiedJevEntryTargetHash = (value: unknown): string | undefined =>
-  isFrozenEvidence(value) ? verifiedFrozenEntryTargetHashSlot.get(value) : undefined
+export const verifiedJevEntryTargetHash = (value: unknown): string | undefined => {
+  if (!isFrozenEvidence(value)) return undefined
+  const slotted = verifiedFrozenEntryTargetHashSlot.get(value)
+  if (slotted !== undefined) {
+    return slotted
+  }
+  if (!isOwnedJevEntryTarget(value)) return undefined
+  const hashed = warmFrozenCanonicalHashV1Result(value)
+  if (Result.isFailure(hashed)) return undefined
+  recordVerifiedEntryTargetHash(hashed.success)
+  return hashed.success
+}
 
 // Only called by the private decision-construction worker transport after the parent
 // proved `isOwnedJevEntryTarget` on its immutable `decideJevEntry` output.
@@ -1327,12 +1409,33 @@ export const retainOwnedWorkerEntryTarget = (input: unknown): JevEntryTarget | u
   const decoded = decodeTargetBase(input)
   if (Result.isFailure(decoded)) return undefined
   const target = decoded.success
+  freezeEvidence(target.evidence)
   const fingerprint = canonicalHashV1Result(target)
   if (Result.isFailure(fingerprint)) return undefined
   verifiedFrozenEntryTargetHashSlot.attach(target, fingerprint.success)
   freezeEvidence(target)
   if (!isFrozenEvidence(target)) return undefined
   recordVerifiedEntryTargetHash(fingerprint.success)
+  return target
+}
+
+// Only called by the private decision-construction worker transport after the parent
+// proved `isOwnedJevEntryTarget` and supplied the exact canonical UTF-8 bytes and SHA-256 hash.
+export const retainCompactOwnedWorkerEntryTarget = (
+  input: unknown,
+  canonicalUtf8Bytes: Uint8Array,
+  expectedHash: string,
+): JevEntryTarget | undefined => {
+  if (!(canonicalUtf8Bytes instanceof Uint8Array) || typeof expectedHash !== 'string') return undefined
+  if (sha256(canonicalUtf8Bytes) !== expectedHash) return undefined
+  const decoded = decodeTargetBase(input)
+  if (Result.isFailure(decoded)) return undefined
+  const target = decoded.success
+  verifiedFrozenEntryTargetHashSlot.attach(target, expectedHash)
+  freezeEvidence(target)
+  if (!isFrozenEvidence(target)) return undefined
+  if (!attachVerifiedFrozenCanonicalBytes(target, canonicalUtf8Bytes, expectedHash)) return undefined
+  recordVerifiedEntryTargetHash(expectedHash)
   return target
 }
 
@@ -1374,9 +1477,17 @@ export const JevEntryTargetSchema = TargetBase.check(
     const { evidence, ...material } = target
     // The schema decoded these orders. Reuse their canonical bytes for the observation, target and planner checks.
     if (capture !== undefined) freezeEvidence(evidence.observation.portfolio.brokerState.orders)
-    const verifiedSource = reproduceDecodedDecisionEvidence(evidence, JevBatchPlanVersion.V8)
+    const replayFlags =
+      target.featureFlags === undefined ? undefined : recordedEntryFeatureFlagsToSnapshot(target.featureFlags)
+    const replayOptions: JevEntryDecisionOptions = {
+      ...(replayFlags === undefined ? {} : { featureFlags: replayFlags }),
+      ...(target.sessionClosedRoundTrips === undefined
+        ? {}
+        : { sessionClosedRoundTrips: target.sessionClosedRoundTrips }),
+    }
+    const verifiedSource = reproduceDecodedDecisionEvidence(evidence, JevBatchPlanVersion.V8, replayOptions)
     const reproduced = verifiedSource.pipe(
-      Result.flatMap(deriveEntryTargetFromSource),
+      Result.flatMap((source) => deriveEntryTargetFromSource(source, replayOptions)),
       Result.flatMap(({ evidence: _, ...derived }) => canonicalHashV1Result(derived)),
     )
     const supplied = canonicalHashV1Result(material)
@@ -1419,12 +1530,12 @@ const makeChartDefinition = (
   name: 'jev',
   holdingPeriod: 'INTRADAY',
   parameters: protocol,
-  decide: ({ market }) =>
+  decide: ({ market, ...options }) =>
     Result.gen(function* () {
       const expected = yield* canonicalHashV1Result(protocol)
       const actual = yield* canonicalHashV1Result(market.observation.protocol)
       if (expected !== actual) return yield* unavailable('Jev observation protocol differs from the active strategy')
-      return yield* decideJevEntry(market)
+      return yield* decideJevEntry(market, pickJevTradingSignalOptions(options))
     }).pipe(Result.mapError((cause) => new JevContractError({ message: 'Jev strategy decision failed', cause }))),
 })
 

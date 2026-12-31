@@ -9,6 +9,7 @@ import {
 } from './protocol-features'
 import { exchangeSessions, isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { jevMarketForFeed, jevBenchmarkSymbol } from './markets'
+import { quantityScale } from '../quantity'
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
@@ -28,6 +29,7 @@ import { reproduceStrategySnapshot } from '../market-data/streaming/replay'
 import { IntradayBenchmarkEvidencePolicy, IntradaySnapshotFailure } from '../market-data/intraday/model'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import {
+  hasEvaluatedTrailing5sTradeBucketForSnapshot,
   hftOfiBucketsForSnapshot,
   replayWithTrailing5sTradeBuckets,
   trailing5sTradeBucketsForSnapshot,
@@ -47,6 +49,14 @@ import {
   type JevPortfolio,
 } from './portfolio'
 import type { JevProtocol } from './protocol'
+import { usesXenonCompletedOrderFlow } from './protocol-schema'
+import { compactCompleted5sSymbolBuckets, validateCompleted5sSymbolBuckets } from './xenon-order-flow'
+import {
+  TRAILING_5S_TRADE_BUCKET_MAX_AGE_MS,
+  evaluateTrailing5sTradeBucketTiming,
+  isValidTrailing5sTradeBucketValues,
+  type Trailing5sTradeBucket,
+} from './trade-anchored-entry'
 import { jevEquityEntryCutoffMs } from './v47-equity-policy'
 import type { EquityShortEligibility } from '../execution/equity-short'
 import { jevHistoryStartMs, jevSignalWindowEndMs } from './observation-query'
@@ -84,12 +94,15 @@ const verifyObservation = <
       if (!isJevProtocolV57OrNewer(observation.protocol) || observation.portfolio.purpose !== JevPurpose.Entry)
         return yield* Result.fail(invalidObservation(JevObservationCheck.Schema, 'unexpected trailing trade buckets'))
       for (const [symbol, bucket] of Object.entries(observation.trailing5sTradeBuckets)) {
-        if (
-          !requestedCandidates.includes(symbol) ||
-          bucket.tradeCount < 1 ||
-          BigInt(bucket.lowPriceMicros) > BigInt(bucket.closePriceMicros) ||
-          BigInt(bucket.closePriceMicros) > BigInt(bucket.highPriceMicros)
+        if (!requestedCandidates.includes(symbol))
+          return yield* Result.fail(invalidObservation(JevObservationCheck.Schema, 'invalid trailing trade bucket'))
+        if (bucket === null) continue
+        const timing = evaluateTrailing5sTradeBucketTiming(
+          bucket,
+          observation.observedAt,
+          TRAILING_5S_TRADE_BUCKET_MAX_AGE_MS,
         )
+        if (!isValidTrailing5sTradeBucketValues(bucket) || (timing.status !== 'FRESH' && timing.status !== 'UNTIMED'))
           return yield* Result.fail(invalidObservation(JevObservationCheck.Schema, 'invalid trailing trade bucket'))
       }
     }
@@ -138,6 +151,23 @@ const verifyObservation = <
           ))
       )
         return yield* Result.fail(invalidObservation(JevObservationCheck.Schema, 'unreconciled Xenon fill'))
+      if (
+        observation.xenonFilledWaterfillQuantities !== undefined &&
+        (!isXenonProtocol(protocol) ||
+          portfolio.purpose !== JevPurpose.Entry ||
+          observation.xenonFilledSymbols === undefined ||
+          Object.keys(observation.xenonFilledWaterfillQuantities).length === 0 ||
+          Object.entries(observation.xenonFilledWaterfillQuantities).some(([symbol, qtyAtoms]) => {
+            if (observation.xenonFilledSymbols?.includes(symbol) !== true) return true
+            const allocated = BigInt(qtyAtoms)
+            if (allocated <= 0n || allocated % quantityScale !== 0n) return true
+            const pos = portfolio.brokerState.positions.find((p) => p.symbol === symbol)
+            return pos === undefined || BigInt(pos.quantityAtoms) === 0n
+          }))
+      )
+        return yield* Result.fail(
+          invalidObservation(JevObservationCheck.Schema, 'unreconciled Xenon waterfill quantity'),
+        )
       if (observation.xenonHistory !== undefined) {
         if (
           !isXenonProtocol(protocol) ||
@@ -277,6 +307,14 @@ const verifyObservation = <
           return yield* Result.fail(
             invalidObservation(JevObservationCheck.Schema, 'hftOfiBuckets requires protocol v56 or newer'),
           )
+        const orderFlowMode = usesXenonCompletedOrderFlow(protocol)
+        if (orderFlowMode && (portfolio.purpose !== JevPurpose.Entry || regularSession === undefined))
+          return yield* Result.fail(
+            invalidObservation(
+              JevObservationCheck.Schema,
+              'completed 5s order flow requires a regular-session V60 order-flow entry',
+            ),
+          )
         const observedAtNanos = intradayInstantNanos(observation.observedAt)
         const bucketDurationNanos = millisecondsAsNanos(5_000)
         const candidateSet = new Set(requestedCandidates)
@@ -285,6 +323,24 @@ const verifyObservation = <
             return yield* Result.fail(
               invalidObservation(JevObservationCheck.Candidates, { hftOfiUnexpectedSymbol: symbol }),
             )
+          if (orderFlowMode) {
+            if (
+              (entry.quoteBuckets.length === 0 && entry.tradeBuckets.length === 0) ||
+              !validateCompleted5sSymbolBuckets({
+                symbol,
+                observedAt: observation.observedAt,
+                sessionOpenAt: regularSession!.openAt,
+                sessionCloseAt: regularSession!.closeAt,
+                quoteBuckets: entry.quoteBuckets,
+                tradeBuckets: entry.tradeBuckets,
+              })
+            ) {
+              return yield* Result.fail(
+                invalidObservation(JevObservationCheck.Schema, { invalidCompletedOrderFlow: symbol }),
+              )
+            }
+            continue
+          }
           let prevQuoteStart: string | null = null
           for (const bucket of entry.quoteBuckets) {
             if (
@@ -411,7 +467,10 @@ export const ownJevObservation = (input: JevObservation) =>
     // An external payload must still match the identity of its decoded representation.
     if ((yield* canonicalHashV1Result(payload)) !== verified.contentHash)
       return yield* Result.fail(invalidObservation(JevObservationCheck.Identity))
-    return sealObservation(payload, verified)
+    const { snapshot: _snapshot, contentHash: _contentHash, ...sealedPayload } = verified
+    verifiedRestoredObservationSlot.attach(sealedPayload, verified)
+    freezeEvidence(sealedPayload)
+    return sealObservation(sealedPayload as unknown as JevObservation, verified)
   })
 
 export const isOwnedJevObservation = (observation: OwnedJevObservation) => ownedObservationFlag.has(observation)
@@ -425,6 +484,7 @@ const jevObservationPayload = (input: {
   readonly equityShortEligibility?: Readonly<Record<string, EquityShortEligibility>>
   readonly xenonHistory?: XenonHistory
   readonly xenonFilledSymbols?: readonly string[]
+  readonly xenonFilledWaterfillQuantities?: Readonly<Record<string, string>>
   readonly hftOfiBuckets?: Readonly<
     Record<
       string,
@@ -437,20 +497,73 @@ const jevObservationPayload = (input: {
 }) =>
   Result.gen(function* () {
     const rows = yield* persistIntradayRecordRows(input.snapshot)
+    const captureCompletedOrderFlow =
+      usesXenonCompletedOrderFlow(input.protocol) && input.portfolio.purpose === JevPurpose.Entry
     const rawHftOfiBuckets =
       input.hftOfiBuckets !== undefined
         ? input.hftOfiBuckets
-        : isJevProtocolV56OrNewer(input.protocol) && !isXenonProtocol(input.protocol)
+        : captureCompletedOrderFlow || (isJevProtocolV56OrNewer(input.protocol) && !isXenonProtocol(input.protocol))
           ? hftOfiBucketsForSnapshot(input.snapshot)
           : undefined
     const candidateSymbols = input.snapshot.manifest.candidateSymbols
     // Latest-trade rows alone cannot reconstruct the completed range used for entry pricing.
     const trailing5sTradeBuckets =
       isJevProtocolV57OrNewer(input.protocol) && input.portfolio.purpose === JevPurpose.Entry
-        ? trailing5sTradeBucketsForSnapshot(input.snapshot)
+        ? (() => {
+            const rawBuckets = trailing5sTradeBucketsForSnapshot(input.snapshot)
+            const symbols = [...new Set(candidateSymbols ?? input.snapshot.manifest.symbols)].sort()
+            const persisted: Record<string, Trailing5sTradeBucket | null> = {}
+            let hasAny = false
+            for (const symbol of symbols) {
+              const bucket = rawBuckets?.[symbol]
+              if (bucket !== undefined) {
+                persisted[symbol] = bucket
+                hasAny = true
+              } else if (hasEvaluatedTrailing5sTradeBucketForSnapshot(input.snapshot, symbol)) {
+                persisted[symbol] = null
+                hasAny = true
+              }
+            }
+            return hasAny ? Object.freeze(persisted) : undefined
+          })()
         : undefined
     let hftOfiBuckets: typeof rawHftOfiBuckets
-    if (rawHftOfiBuckets !== undefined && candidateSymbols !== undefined) {
+    if (captureCompletedOrderFlow && rawHftOfiBuckets !== undefined && candidateSymbols !== undefined) {
+      const regularSession = isContinuousMarket(input.snapshot.manifest.calendar)
+        ? undefined
+        : regularEquitySessions(input.snapshot.manifest.calendar).find(
+            (entry) => entry.date === input.snapshot.manifest.sessionDate,
+          )
+      if (regularSession === undefined) {
+        return yield* Result.fail(
+          invalidObservation(JevObservationCheck.Session, 'completed 5s order flow requires regular equity session'),
+        )
+      }
+      const filtered: Record<
+        string,
+        {
+          readonly quoteBuckets: readonly HftOfiQuoteBucket[]
+          readonly tradeBuckets: readonly HftOfiTradeBucket[]
+        }
+      > = {}
+      let hasAny = false
+      for (const symbol of [...new Set(candidateSymbols)].sort()) {
+        const entry = rawHftOfiBuckets[symbol]
+        if (entry === undefined) continue
+        const compacted = yield* compactCompleted5sSymbolBuckets({
+          symbol,
+          observedAt: input.snapshot.manifest.observedAt,
+          sessionOpenAt: regularSession.openAt,
+          sessionCloseAt: regularSession.closeAt,
+          buckets: entry,
+        }).pipe(Result.mapError((cause) => invalidObservation(JevObservationCheck.Schema, cause)))
+        if (compacted.quoteBuckets.length > 0 || compacted.tradeBuckets.length > 0) {
+          filtered[symbol] = compacted
+          hasAny = true
+        }
+      }
+      if (hasAny) hftOfiBuckets = filtered
+    } else if (rawHftOfiBuckets !== undefined && candidateSymbols !== undefined) {
       const filtered: Record<
         string,
         {
@@ -479,6 +592,10 @@ const jevObservationPayload = (input: {
       portfolio: input.portfolio,
       ...(input.equityShortEligibility === undefined ? {} : { equityShortEligibility: input.equityShortEligibility }),
       ...(input.xenonFilledSymbols === undefined ? {} : { xenonFilledSymbols: input.xenonFilledSymbols }),
+      ...(input.xenonFilledWaterfillQuantities === undefined ||
+      Object.keys(input.xenonFilledWaterfillQuantities).length === 0
+        ? {}
+        : { xenonFilledWaterfillQuantities: input.xenonFilledWaterfillQuantities }),
       ...(input.xenonHistory === undefined ? {} : { xenonHistory: input.xenonHistory }),
       ...(hftOfiBuckets === undefined ? {} : { hftOfiBuckets }),
       ...(trailing5sTradeBuckets === undefined ? {} : { trailing5sTradeBuckets }),
@@ -536,9 +653,11 @@ export const makeOwnedJevObservation = (input: Parameters<typeof jevObservationP
     }).pipe(Result.mapError((cause) => invalidObservation(JevObservationCheck.Schema, cause)))
     if (!isDeepStrictEqual(decoded, detached))
       return yield* Result.fail(invalidObservation(JevObservationCheck.Identity))
-    const payload = { ...decoded, manifest: { ...manifest }, rows, portfolio }
+    const frozenRows = freezeEvidence(rows)
+    const frozenManifest = freezeEvidence(manifest) as unknown as Readonly<Record<string, unknown>>
+    const payload = { ...decoded, manifest: frozenManifest, rows: frozenRows, portfolio }
     const verified = yield* verifyObservation(payload, snapshot)
-    return sealObservation(payload, verified)
+    return sealObservation(payload as unknown as JevObservation, verified)
   })
 
 /** Restore the current typed graph while retaining the exact admitted source identity. */

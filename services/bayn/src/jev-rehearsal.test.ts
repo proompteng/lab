@@ -5,7 +5,8 @@ import { HttpClient, HttpClientResponse } from 'effect/http'
 
 import { JevClientLive } from './jev/client'
 import { makeV59Response } from './jev/v59-xenon-cutover.test-support'
-import { V59XenonJevRequestSchema } from './jev/v59-xenon-jev-questions'
+import { buildV60OrderFlowXenonQuestions, V59XenonJevRequestSchema } from './jev/v59-xenon-jev-questions'
+import { UNAVAILABLE_TAPE_CONTEXT_WITH_ORDER_FLOW } from './jev/xenon-tape-context'
 import { rehearseJev } from './jev-rehearsal'
 
 const replay = (mode: 'veto' | 'wrong-model' | 'timeout' | 'rejected' | 'invalid-usage') => {
@@ -14,6 +15,17 @@ const replay = (mode: 'veto' | 'wrong-model' | 'timeout' | 'rejected' | 'invalid
     if (request.body._tag !== 'Uint8Array') return Effect.die('Expected compressed request')
     const json = zstdDecompressSync(request.body.body).toString('utf8')
     const value = Schema.decodeUnknownSync(V59XenonJevRequestSchema)(JSON.parse(json))
+    if (mode === 'veto') {
+      expect(value.state.symbol).toBe('AAPL')
+      expect(value.questions).toEqual(buildV60OrderFlowXenonQuestions('SHORT', 'CHART_WITH_OBSERVED_MARKET'))
+      expect(value.state.candidate.direction).toBe('SHORT')
+      expect(value.state.candidate.observedMarket?.minuteBars).toBe('COMPLETE')
+      expect(value.state.candidate.observedMarket?.closeVsFiveMinuteVwap).toBe('UNAVAILABLE')
+      expect(value.state.candidate.peerContext?.coverage).toBe('UNAVAILABLE')
+      expect(value.state.candidate.tapeContext).toEqual(UNAVAILABLE_TAPE_CONTEXT_WITH_ORDER_FLOW)
+      expect(value.state.candidate.marketContext?.webullBarAgreement).toBe('UNAVAILABLE')
+      expect(Object.keys(value.assets)).toEqual([value.state.chart])
+    }
     const answer = makeV59Response(value, mode === 'wrong-model' ? { model: 'unexpected' } : { brokenTape: 0.78 })
     if (mode === 'rejected') {
       const body = { model: value.model, usage: answer.usage, message: 'private provider text' }
@@ -35,10 +47,10 @@ const replay = (mode: 'veto' | 'wrong-model' | 'timeout' | 'rejected' | 'invalid
   return Effect.runPromiseExit(rehearseJev(client))
 }
 
-test('matches the Bun opening AAPL fixture hash and accepts a valid veto', async () => {
+test('rehearses the observed opening request with unavailable warm-up evidence and accepts a valid veto', async () => {
   const result = await replay('veto')
   if (Exit.isFailure(result)) throw new Error('Expected a valid veto')
-  expect(result.value.requestHash).toBe('a198a88176a6c0ac999d9ab10e12e3dcc752693e693a2d47e56111a1b063af04')
+  expect(result.value.requestHash).toBe('e9713e56a324b3a66b96f2a138c5b813777e8ae1bbb43c326e6cf67daeb12532')
   expect(result.value.usage).toEqual({
     model: 'jev-1.16.0',
     startedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),

@@ -54,8 +54,8 @@ const examples = [
         title: 'Publishing questions',
         items: [
           {
-            label: 'Will a public site sleep?',
-            text: 'A published static site stays online when the workspace sleeps.',
+            label: 'Will my site stay online?',
+            text: 'Yes. Your published site stays online when you close Tengri.',
           },
           {
             label: 'Can I run a server on it?',

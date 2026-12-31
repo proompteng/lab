@@ -8,11 +8,13 @@ import entryWindowIndex from '../../migrations/0180_jev_entry_window_index'
 import {
   candidateJevProtocolV56Document,
   candidateJevProtocolV58Document,
-  candidateJevProtocolV58Identity,
   candidateJevProtocolV59Document,
-  candidateJevProtocolV59Identity,
+  candidateJevProtocolV60Document,
+  candidateJevProtocolV60OrderFlowDocument,
   decodeJevProtocol,
+  qualifyingJevProtocolHash,
   retainedJevProtocolV46Document,
+  retainedRollingV59Document,
 } from '../jev/protocol'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { loadNativeEntryObservation } from '../jev/runtime'
@@ -24,6 +26,7 @@ import { makeIntradayCycleDraft } from '../cycle/runner/calendar-decisions'
 import { makeInitialCycle } from '../cycle/store/decisions'
 import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
+import { entryFeatureFlagsVersion } from '../feature-flags/catalog'
 import { jevObservationQuery } from '../jev/runtime'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { makeCandidateObservationStore, latestJevObservationWindowQuery } from './candidate-observation-postgres'
@@ -33,6 +36,9 @@ import { resetAndMigratePostgresSchema } from '../testing/postgres-schema.test-s
 const session = { date: '2026-09-04', openAt: '2026-09-04T13:30:00.000Z', closeAt: '2026-09-04T20:00:00.000Z' }
 const v58 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV58Document))
 const v59 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV59Document))
+const retainedRollingV59 = Result.getOrThrow(decodeJevProtocol(retainedRollingV59Document))
+const v60 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV60Document))
+const v60OrderFlow = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV60OrderFlowDocument))
 
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
 const runtime = ManagedRuntime.make(
@@ -110,15 +116,11 @@ const xenonWindowFixture = Effect.gen(function* () {
           VALUES (${intentId}, 'account', ${symbol}, 'BUY', 1000000000)`
     })
 
-  const initialize = (protocol = v59) =>
-    Effect.forEach([cycleId, sibling, second], (id) =>
-      insertCycle(
-        id,
-        protocol.schemaVersion === v59.schemaVersion
-          ? candidateJevProtocolV59Identity.protocolHash
-          : candidateJevProtocolV58Identity.protocolHash,
-      ),
-    )
+  const initialize = (protocol = v59) => {
+    const protocolHash = qualifyingJevProtocolHash(protocol)
+    if (protocolHash === null) throw new Error(`Expected qualifying protocol hash for ${protocol.schemaVersion}`)
+    return Effect.forEach([cycleId, sibling, second], (id) => insertCycle(id, protocolHash))
+  }
   const read = (minute: number, protocol = v59, marketSession = session) =>
     store.readXenonWindow!({ cycleId, session: marketSession, protocol, rangeEndAt: minuteEnd(minute) })
   return { sql, initialize, insertObservation, read, store }
@@ -508,6 +510,157 @@ describePostgres('PostgreSQL consumed Jev window lookup', () => {
         expect(yield* read(2)).toEqual([
           { cycleId: sibling, authorityGenerationHash: authority, symbol: 'NVDA', protectionIntentIds: [intent] },
         ])
+      }),
+    ))
+
+  test('V60 carries a held allocation only for a fully filled observed triple-risk order', () =>
+    withXenonWindow(({ sql, initialize, insertObservation, read }) =>
+      Effect.gen(function* () {
+        yield* initialize(v60OrderFlow)
+        yield* insertObservation(sibling, 'obs-alloc', intent, 'NVDA', minuteEnd(45))
+        const base = {
+          cycleId: sibling,
+          authorityGenerationHash: authority,
+          symbol: 'NVDA',
+          protectionIntentIds: [intent],
+        }
+        const flags = { schemaVersion: entryFeatureFlagsVersion, xenonTripleRisk: true, xenonObservedRanking: true }
+        const setFlags = (value: Record<string, string | boolean>) =>
+          sql`UPDATE autonomous_cycle_shadow_decisions
+              SET document = jsonb_set(document, '{strategyDecision,featureFlags}', ${sql.json(value)})
+              WHERE cycle_id = ${sibling}`
+        const readFill = () => read(46, v60OrderFlow)
+        yield* sql`UPDATE intents SET quantity_atoms = 2000000000 WHERE intent_id = ${intent}`
+        yield* setFlags(flags)
+        expect(yield* readFill()).toEqual([base])
+        yield* sql`INSERT INTO fills(intent_id, account_id, symbol, side, quantity_atoms)
+          VALUES (${intent}, 'account', 'NVDA', 'BUY', 1000000000)`
+        expect(yield* readFill()).toEqual([{ ...base, waterfillAllocatedQuantityAtoms: '2000000000' }])
+        yield* sql`UPDATE intents SET terminal_outcome = 'CANCELED' WHERE intent_id = ${intent}`
+        expect(yield* readFill()).toEqual([base])
+        yield* sql`UPDATE intents SET terminal_outcome = 'FILLED' WHERE intent_id = ${intent}`
+        for (const invalid of [
+          {},
+          { xenonTripleRisk: true, xenonObservedRanking: true },
+          { schemaVersion: entryFeatureFlagsVersion, xenonTripleRisk: true },
+          { schemaVersion: entryFeatureFlagsVersion, xenonObservedRanking: true },
+          { ...flags, xenonTripleRisk: false },
+          { ...flags, xenonObservedRanking: false },
+          { ...flags, xenonTripleRisk: 'true' },
+          { ...flags, xenonObservedRanking: 'true' },
+          { ...flags, schemaVersion: 'bayn.jev-entry-feature-flags.v2' },
+          { ...flags, unknownFlag: true },
+        ]) {
+          yield* setFlags(invalid)
+          expect(yield* readFill(), JSON.stringify(invalid)).toEqual([base])
+        }
+      }),
+    ))
+
+  test('v60 order-flow resolves initial slots, grace handoff, and zero-fill skips with strict protocol isolation', () =>
+    withXenonWindow(({ sql, initialize, insertObservation, read, store }) =>
+      Effect.gen(function* () {
+        yield* initialize(v60OrderFlow)
+        yield* insertObservation(sibling, 'obs-flow-first', intent, 'NVDA', minuteEnd(1))
+        yield* insertObservation(second, 'obs-flow-second', otherIntent, 'INTC', minuteEnd(3))
+        const nvda = {
+          cycleId: sibling,
+          authorityGenerationHash: authority,
+          symbol: 'NVDA',
+          protectionIntentIds: [intent],
+        }
+        const intc = {
+          cycleId: second,
+          authorityGenerationHash: authority,
+          symbol: 'INTC',
+          protectionIntentIds: [otherIntent],
+        }
+        // Strict isolation against historical V60, V59, rolling V59, V58, and tampered documents.
+        expect(yield* read(1, v60)).toBeNull()
+        expect(yield* read(1, v59)).toBeNull()
+        expect(yield* read(1, retainedRollingV59)).toBeNull()
+        expect(yield* read(1, v58)).toBeNull()
+        expect(yield* read(1, { ...v60OrderFlow, maximumPositions: 1 })).toBeNull()
+
+        // Initial slot and grace handoff on opening minute 1.
+        expect(yield* read(1, v60OrderFlow)).toEqual([nvda])
+        expect(yield* read(2, v60OrderFlow)).toEqual([nvda])
+        expect(yield* read(3, v60OrderFlow)).toEqual([nvda, intc])
+        expect(yield* read(4, v60OrderFlow)).toBeNull()
+
+        // Scheduled opening (29) and rolling slots (45, 180, 315) + half-day close cutoff.
+        const halfDay = { ...session, closeAt: '2026-09-04T17:00:00.000Z' }
+        for (const origin of [29, 45, 180, 315]) {
+          yield* sql`DELETE FROM intraday_candidate_observations WHERE cycle_id = ${second}`
+          yield* sql`UPDATE intraday_candidate_observations
+            SET payload = jsonb_set(payload, '{manifest,rangeEndAt}', ${sql.json(minuteEnd(origin))})
+            WHERE cycle_id = ${sibling}`
+          expect(yield* read(origin, v60OrderFlow)).toEqual([nvda])
+          expect(yield* read(origin + 1, v60OrderFlow)).toEqual([nvda])
+          expect(yield* read(origin + 2, v60OrderFlow)).toEqual([nvda])
+          expect(yield* read(origin + 3, v60OrderFlow)).toBeNull()
+          if (origin === 180) {
+            expect(yield* read(origin, v60OrderFlow, halfDay)).toBeNull()
+          }
+        }
+
+        // Confirmed zero-fill cancellation skipped on grace handoff and loadNativeEntryObservation advances cleanly.
+        yield* sql`DELETE FROM intraday_candidate_observations WHERE cycle_id IN (${sibling}, ${second})`
+        yield* sql`DELETE FROM autonomous_cycle_shadow_decisions WHERE cycle_id IN (${sibling}, ${second})`
+        yield* sql`DELETE FROM fills WHERE intent_id IN (${intent}, ${otherIntent})`
+        yield* sql`DELETE FROM intents WHERE intent_id IN (${intent}, ${otherIntent})`
+        yield* insertObservation(second, 'obs-flow-cancel', otherIntent, 'NFLX', minuteEnd(1), false)
+        yield* sql`UPDATE autonomous_cycles SET state='COMPLETED' WHERE cycle_id = ${second}`
+        yield* sql`UPDATE intents SET state='TERMINAL', terminal_outcome='REJECTED',
+          client_order_id='client-flow-r', quantity_atoms=1000000000 WHERE intent_id=${otherIntent}`
+        yield* sql`INSERT INTO mutation_events (intent_id, operation, sequence, event_type, broker_order_id)
+          VALUES (${otherIntent}, 'SUBMIT', 2, 'SUBMIT_REJECTED', NULL)`
+        expect(yield* read(1, v60OrderFlow)).toBeNull()
+        expect(yield* read(2, v60OrderFlow)).toEqual([])
+        const native = nativeJevFixture(
+          JevPurpose.Entry,
+          '2026-09-04T13:33:01.000Z',
+          'account',
+          candidateJevProtocolV56Document,
+        )
+        const eligibility = new Error('v60OrderFlow reached eligibility check')
+        const advanced = yield* loadNativeEntryObservation(
+          {
+            cycleId,
+            authorityGenerationHash: authority,
+            protocol: v60OrderFlow,
+            portfolio: { ...native.portfolio, concurrentDisjointPositions: true },
+          },
+          minuteEnd(2),
+          Effect.succeed(native.snapshot),
+          Effect.fail(eligibility),
+        ).pipe(Effect.provideService(CandidateObservationStore, store), Effect.result)
+        expect(advanced).toEqual(Result.fail(eligibility))
+      }),
+    ))
+
+  test('historical v60 and retainedRollingV59 stay strictly isolated from v60 order-flow', () =>
+    withXenonWindow(({ sql, initialize, insertObservation, read }) =>
+      Effect.gen(function* () {
+        yield* initialize(v60)
+        yield* insertObservation(sibling, 'obs-hist-v60', intent, 'AAPL', minuteEnd(45))
+        const aapl = {
+          cycleId: sibling,
+          authorityGenerationHash: authority,
+          symbol: 'AAPL',
+          protectionIntentIds: [intent],
+        }
+        expect(yield* read(45, v60)).toEqual([aapl])
+        expect(yield* read(45, v60OrderFlow)).toBeNull()
+        expect(yield* read(45, v59)).toBeNull()
+
+        const rollingHash = qualifyingJevProtocolHash(retainedRollingV59)
+        if (rollingHash === null) throw new Error('Expected qualifying hash for retainedRollingV59')
+        yield* sql`UPDATE autonomous_cycles SET strategy_protocol_hash = ${rollingHash}`
+        expect(yield* read(45, retainedRollingV59)).toEqual([aapl])
+        expect(yield* read(45, v59)).toBeNull()
+        expect(yield* read(45, v60)).toBeNull()
+        expect(yield* read(45, v60OrderFlow)).toBeNull()
       }),
     ))
 

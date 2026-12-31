@@ -10,11 +10,9 @@ import {
 import { quantityScale } from '@/src/quantity'
 import { isUtcSourceTimestamp } from '@/src/schemas'
 import type { AuditFill, AuditSession } from '@/tools/reports/live-profitability/evidence'
-import {
-  tradedNotionalMicros,
-  type ClosedEpisode,
-} from '@/tools/reports/live-profitability/live-profitability-audit-core'
-import { jevPrograms, xenonV59Protocols } from '@/tools/reports/scorecard/jev-cohort'
+import { fillEconomics, tradedNotionalMicros } from '@/tools/reports/live-profitability/fill-economics'
+import type { ClosedEpisode } from '@/tools/reports/live-profitability/live-profitability-audit-core'
+import { jevProgramForHash, xenonSystemOneProtocols } from '@/tools/reports/scorecard/jev-cohort'
 import { gainMaxAgeMs, gainTickMs, readGainQuotes, type GainQuote } from './gain-quotes'
 import type { AuditClocks } from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
 import type { PaperAudit } from './settled-paper'
@@ -83,7 +81,9 @@ export const replayPositionGains = (
   )
     return null
   const sign = entry.side === OrderSide.Buy ? 1n : -1n
-  const actual = sign * (tradedNotionalMicros(exited) - cost)
+  const { grossRealizedMicros, directFeesMicros, afterDirectFeesMicros } = fillEconomics(fills, 0)
+  if (grossRealizedMicros === null) return null
+  const actual = BigInt(grossRealizedMicros)
   const giveback = (best: bigint | null) =>
     best === null ? null : best > 0n && best > actual ? (best - actual).toString() : '0'
 
@@ -268,7 +268,9 @@ export const replayPositionGains = (
     lastEntryAt: lastEntry.at,
     firstExitAt: firstExit.at,
     entryNotionalMicros: cost.toString(),
-    actualGrossMicros: actual.toString(),
+    actualGrossMicros: grossRealizedMicros,
+    directFeesMicros,
+    afterDirectFeesMicros,
     possibleTicks: Number((end - 1n) / tickNs - start / tickNs),
     confirmedSamples: quotes.filter((q) => q.stillDisplayed).length,
     exitWindows:
@@ -495,8 +497,13 @@ export const measurePositionGains = Effect.fn('daily-sleeves.measurePositionGain
   read: typeof readGainQuotes = readGainQuotes,
   clocks?: Pick<AuditClocks, 'positionMarks' | 'exitTiming' | 'available'>,
 ) {
-  if (strategyProtocol === null || !xenonV59Protocols.includes(strategyProtocol)) return undefined
-  const identity = { policy, sessionDate: session.date, strategyProtocol }
+  if (strategyProtocol === null || !xenonSystemOneProtocols.includes(strategyProtocol)) return undefined
+  const program = jevProgramForHash(strategyProtocol)!
+  const identity = {
+    policy,
+    sessionDate: session.date,
+    strategyProtocol,
+  }
   const unavailable = (reason: string) => ({ ...identity, status: 'UNAVAILABLE', reason }) as const
   const { evidence, entries } = audit
   if (
@@ -508,7 +515,9 @@ export const measurePositionGains = Effect.fn('daily-sleeves.measurePositionGain
     evidence.unresolvedFills !== 0 ||
     evidence.unverifiedDecisions !== 0 ||
     evidence.missingFillEvents !== 0 ||
-    entries.some((e) => e.sleeve !== jevPrograms.JEV_V59.cohort)
+    (audit.strategyProtocolHashes !== undefined &&
+      (audit.strategyProtocolHashes.length !== 1 || audit.strategyProtocolHashes[0] !== strategyProtocol)) ||
+    entries.some((e) => e.sleeve !== program.cohort)
   )
     return unavailable('INCOMPLETE_SESSION')
   const filled = entries.filter((e) => BigInt(e.filledQuantityAtoms) > 0n)

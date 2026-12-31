@@ -1,6 +1,6 @@
 import { MarketKind } from '../../instruments'
 import { marketHistoryMinutes } from '../history'
-import { snapshotMarketCloseAt } from '../../market-hours'
+import { isContinuousMarket, regularEquitySessions, snapshotMarketCloseAt } from '../../market-hours'
 import { nativeFeatureMatchesBars, rollingWindowStartMs } from '../features/native-feature'
 import { isCryptoMarketFeature } from '../features/crypto-contract'
 import { Result } from 'effect'
@@ -16,6 +16,7 @@ import {
   type IntradayTrade,
   type IntradayCandidateExclusion,
   type IntradaySnapshotQuery,
+  type ObservedPricingQuoteState,
 } from '../intraday/model'
 import { intradayAgeNanos, intradayInstantNanos, millisecondsAsNanos } from '../intraday/time'
 import {
@@ -44,6 +45,7 @@ import {
 } from './projection'
 import { technicalFeatureMatchesBars, type TechnicalMarketFeature } from '../features/technical-contract'
 import { technicalReceiptAvailableAt } from './technical-projection'
+import { taSignalsSnapshotEvidence } from './ta-signals-projection'
 import { webullSnapshotEvidence } from './webull-projection'
 import type { StreamingFeatureReceipt } from './snapshot'
 
@@ -249,6 +251,75 @@ export const hasObservedEntryFeature = (state: StreamingProjection, query: Intra
     : true
 }
 
+const loadSnapshotQuoteState: ObservedPricingQuoteState = { _tag: 'LoadSnapshot' }
+
+/**
+ * Classifies whether a healthy liquidation cut holds a genuinely transient stale quote.
+ * Absent, withdrawn, invalid, unbootstrapped, or sustained stale quotes return LoadSnapshot
+ * so the strict snapshot stage still records and alerts on the outage.
+ */
+export const inspectObservedPricingQuote = (
+  state: StreamingProjection,
+  query: IntradaySnapshotQuery,
+  sustainedStaleAfterMs: number,
+): ObservedPricingQuoteState => {
+  const verified = verifyIntradaySnapshotQuery(query)
+  if (Result.isFailure(verified)) return loadSnapshotQuoteState
+  const request = verified.success
+  if (
+    request.purpose !== IntradaySnapshotPurpose.Liquidation ||
+    !Number.isSafeInteger(sustainedStaleAfterMs) ||
+    sustainedStaleAfterMs <= request.maximumQuoteAgeMs
+  )
+    return loadSnapshotQuoteState
+  const symbols = request.symbols ?? request.universe
+  if (symbols.length !== 1) return loadSnapshotQuoteState
+  const symbol = symbols[0]!
+  const observedAtMs = Date.parse(request.observedAt)
+  const rangeStartMs = Date.parse(request.rangeStartAt)
+  if (
+    hasEvictedObservation(state, request, symbols, observedAtMs) ||
+    discardedRejectionsOverlap(state, rangeStartMs, request.sourceTopics.quotes)
+  )
+    return loadSnapshotQuoteState
+  const marketCloseAt = snapshotMarketCloseAt(request.calendar, request.sessionDate, request.observedAt)
+  if (marketCloseAt === undefined) return loadSnapshotQuoteState
+  const quotePrefix = `${request.sourceTopics.quotes}:`
+  for (const [key, history] of state.rejections) {
+    if (!key.startsWith(quotePrefix)) continue
+    if (history.some((entry) => entry.availableAtMs >= rangeStartMs && entry.availableAtMs <= observedAtMs))
+      return loadSnapshotQuoteState
+  }
+  const quote = observedQuoteAt(state, symbol, observedAtMs)
+  if (quote === undefined || quote.value.bidPrice <= 0 || quote.value.askPrice <= 0) return loadSnapshotQuoteState
+  const quoteAgeNanos = intradayAgeNanos(request.observedAt, quote.value.eventAt)
+  if (
+    quoteAgeNanos <= millisecondsAsNanos(request.maximumQuoteAgeMs) ||
+    quoteAgeNanos >= millisecondsAsNanos(sustainedStaleAfterMs)
+  )
+    return loadSnapshotQuoteState
+  if (
+    Result.isFailure(validateSourceTopics(request, [], [quote.value], [])) ||
+    Result.isFailure(
+      validateIdentity(request, [quote.value], marketCloseAt, true, undefined, marketFeatureClockSkewAllowanceMs),
+    )
+  )
+    return loadSnapshotQuoteState
+  const expectedDelayMs = request.delayClass === 'delayed_15m_consolidated' ? 15 * 60_000 : 0
+  const minimumDelay = millisecondsAsNanos(expectedDelayMs - marketFeatureClockSkewAllowanceMs)
+  const maximumDelay = millisecondsAsNanos(
+    expectedDelayMs + request.maximumQuoteAgeMs + marketFeatureClockSkewAllowanceMs,
+  )
+  const availabilityDelay = intradayAgeNanos(quote.value.ingestedAt, quote.value.eventAt)
+  if (availabilityDelay < minimumDelay || availabilityDelay > maximumDelay) return loadSnapshotQuoteState
+  return {
+    _tag: 'TransientStaleQuote',
+    symbol,
+    eventAt: quote.value.eventAt,
+    quoteAgeMs: Math.floor(Number(quoteAgeNanos) / 1_000_000),
+  }
+}
+
 /** Shared input policy only. This does not issue live snapshot or broker authority. */
 export const selectStreamingInputs = (state: StreamingProjection, query: IntradaySnapshotQuery) =>
   Result.gen(function* () {
@@ -261,6 +332,7 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
     const symbols = request.symbols ?? request.universe
     const source = state.sources.get(request.universeId)
     const technicalTopic = source?.topics.technicalFeatures
+    const taSignalsTopic = source?.topics.taSignals
     const inputTopics = Object.values(source?.topics ?? request.sourceTopics)
     const observationEvicted = hasEvictedObservation(state, request, symbols, observedAtMs)
     if (
@@ -350,23 +422,27 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
           barPublications.push(publication)
         }
       }
-      if (usesOptionalSpyBars(request, symbol)) continue
-      if (quote !== undefined && intradayInstantNanos(quote.value.eventAt) >= start) entries.push(quote)
+      const optionalSpy = usesOptionalSpyBars(request, symbol)
+      if (!optionalSpy && quote !== undefined && intradayInstantNanos(quote.value.eventAt) >= start) entries.push(quote)
       if (request.purpose !== undefined) continue
-      const trade = state.tradeHistory.get(symbol)?.findLast((entry) => observedWithin(entry, observedAtMs))
-      if (trade !== undefined && intradayInstantNanos(trade.value.eventAt) >= start) entries.push(trade)
-      if (technicalTopic !== undefined) {
+      if (!optionalSpy) {
+        const trade = state.tradeHistory.get(symbol)?.findLast((entry) => observedWithin(entry, observedAtMs))
+        if (trade !== undefined && intradayInstantNanos(trade.value.eventAt) >= start) entries.push(trade)
+      }
+      if (technicalTopic !== undefined && (!optionalSpy || bars.length > 0)) {
         for (const candidate of state.technicalFeatures.get(symbol) ?? []) {
           if (
             candidate.topic !== technicalTopic ||
             !technicalReceiptAvailableAt(state, candidate, observedAtMs) ||
             candidate.value.material.sessionDate !== request.sessionDate ||
+            candidate.value.material.windowStartMs > rangeStartMs ||
             candidate.value.material.windowEndMs !== rangeEndMs
           )
             continue
           const matched = technicalFeatureMatchesBars(
             candidate.value,
             bars.map((entry) => entry.value),
+            rangeStartMs,
           )
           if (Result.isFailure(matched) || !matched.success) continue
           technicalReceipts.push({
@@ -380,6 +456,7 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
           break
         }
       }
+      if (optionalSpy) continue
       let selected: StreamingFeatureReceipt | undefined
       for (const candidate of state.features.get(symbol) ?? []) {
         if (candidate.availableAtMs > observedAtMs) continue
@@ -517,6 +594,27 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
               (symbol) => !technicalFeatures.some((feature) => feature.value.material.symbol === symbol),
             ),
           }
+    const taSignalSymbols =
+      request.purpose === undefined && request.feed === 'iex'
+        ? request.candidateEvidencePolicy === undefined
+          ? symbols.filter((symbol) => !excluded.has(symbol))
+          : symbols
+        : []
+    const webullRegularSession =
+      source?.topics.webullBars !== undefined &&
+      request.purpose === undefined &&
+      request.feed === 'iex' &&
+      !isContinuousMarket(request.calendar)
+        ? regularEquitySessions(request.calendar).find((session) => session.date === request.sessionDate)
+        : undefined
+    const webullMqttQuery =
+      webullRegularSession === undefined
+        ? undefined
+        : {
+            sessionOpenMs: Date.parse(webullRegularSession.openAt),
+            sessionCloseMs: Date.parse(webullRegularSession.closeAt),
+            maximumFreshAgeMs: request.maximumQuoteAgeMs,
+          }
     return {
       request,
       symbols,
@@ -524,6 +622,16 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
       featureReceipts,
       barPublications,
       technical,
+      taSignals:
+        taSignalsTopic === undefined
+          ? undefined
+          : taSignalsSnapshotEvidence(
+              state.taSignals.topic === taSignalsTopic
+                ? state.taSignals
+                : { ...state.taSignals, topic: taSignalsTopic },
+              request,
+              taSignalSymbols,
+            ),
       webull:
         source?.topics.webullBars === undefined
           ? undefined
@@ -534,6 +642,7 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
                 : symbols,
               rangeEndMs,
               observedAtMs,
+              webullMqttQuery,
             ),
       bars,
       quotes,

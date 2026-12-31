@@ -25,6 +25,7 @@ export interface GainQuote {
   readonly eventAt: string
   readonly ingestedAt: string
   readonly priceMicros: string
+  readonly oppositePriceMicros?: string
   readonly displayedShares: number
   // True only for full-size depth in both views. Never use exchange chronology to form a trigger.
   readonly stillDisplayed: boolean
@@ -100,7 +101,7 @@ export const readGainQuotes = (
       if (
         seen.has(entry.id) ||
         !market.universe.includes(entry.symbol) ||
-        entry.sleeve !== 'JEV_V59' ||
+        (entry.sleeve !== 'JEV_V59' && entry.sleeve !== 'JEV_V60') ||
         entered.length === 0 ||
         exited.length === 0 ||
         [...entered, ...exited].some(
@@ -184,7 +185,17 @@ export const readGainQuotes = (
               )
                 continue
               const price = priceNumberToMicros(long ? q.bid_price : q.ask_price, 'exit', long ? 'DOWN' : 'UP')
-              if (Result.isFailure(price) || price.success === 0n)
+              const oppositePrice = priceNumberToMicros(
+                long ? q.ask_price : q.bid_price,
+                'opposite',
+                long ? 'UP' : 'DOWN',
+              )
+              if (
+                Result.isFailure(price) ||
+                price.success === 0n ||
+                Result.isFailure(oppositePrice) ||
+                oppositePrice.success === 0n
+              )
                 return yield* new GainQuoteError({ reason: 'decode' })
               const displayedShares = long ? q.bid_size : q.ask_size
               samples.push({
@@ -193,6 +204,7 @@ export const readGainQuotes = (
                 eventAt: q.event_at,
                 ingestedAt: q.ingested_at,
                 priceMicros: price.success.toString(),
+                oppositePriceMicros: oppositePrice.success.toString(),
                 displayedShares,
                 stillDisplayed:
                   BigInt(displayedShares) * quantityScale >= quantity &&

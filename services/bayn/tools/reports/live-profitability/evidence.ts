@@ -2,10 +2,12 @@ import { Schema } from 'effect'
 
 import { OrderSide, OrderStatus, OrderType, TerminalOutcome } from '@/src/execution/contracts'
 import { ExpectedExecutionSessionSchema } from '@/src/execution/controller-status'
+import { jevProtocolVersionsWithCapability } from '@/src/jev/protocol-registry'
 import { compareIntradayInstants } from '@/src/market-data/intraday/time'
 import {
   IsoDateSchema,
   PositiveMicrosSchema,
+  Sha256Schema,
   SignedMicrosSchema,
   StrictNonEmptyStringSchema,
   SymbolSchema,
@@ -13,6 +15,7 @@ import {
   UtcSourceTimestampSchema,
   strictParseOptions,
 } from '@/src/schemas'
+import { XENON_ORDER_TAGS } from '@/src/strategy/xenon-intraday-core/signals'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 
 export const before = (left: string, right: string) => compareIntradayInstants(left, right) < 0
@@ -51,23 +54,33 @@ const jevSleeves = {
   'bayn.jev.protocol.v57': 'JEV_V57',
   'bayn.jev.protocol.v58': 'JEV_V58',
   'bayn.jev.protocol.v59': 'JEV_V59',
+  'bayn.jev.protocol.v60': 'JEV_V60',
 } as const
 const jevByProtocol = new Map(Object.entries(jevSleeves))
 const jevSleeveSet = new Set<string>(Object.values(jevSleeves))
 export const jevAuditSleeve = (protocol: string) => jevByProtocol.get(protocol)
 export const isJevAuditSleeve = (sleeve: string) => jevSleeveSet.has(sleeve)
+export type XenonAuditSleeve = 'JEV_V58' | 'JEV_V59' | 'JEV_V60'
+const xenonAuditSleeveSet = new Set<string>(
+  jevProtocolVersionsWithCapability('xenon').flatMap((version) => {
+    const sleeve = jevAuditSleeve(version)
+    return sleeve === undefined ? [] : [sleeve]
+  }),
+)
+export const isXenonAuditSleeve = (sleeve: string): sleeve is XenonAuditSleeve => xenonAuditSleeveSet.has(sleeve)
 
-export const XenonEntryTagSchema = Schema.Literals([
-  'F1_MEGA_HEDGE',
-  'F1_DIR_ETF',
-  'F1_DIR_SEMI',
-  'F3_W1A_L',
-  'F3_W1A_S',
-  'F3_W1B_ETF',
-  'P2_MID_SEMI',
-  'P2_MID_ETF',
-])
+export const XenonEntryTagSchema = Schema.Literals(XENON_ORDER_TAGS)
 export type XenonEntryTag = typeof XenonEntryTagSchema.Type
+export const XenonPolicy = Schema.Struct({
+  strategyProtocol: Sha256Schema,
+  admissionMode: Schema.Literals(['VETO_ONLY', 'CONVICTION']),
+  riskMultiplier: Schema.Literals([1, 3]),
+  observedRanking: Schema.Boolean,
+})
+export type XenonPolicy = typeof XenonPolicy.Type
+
+export const afterDirectFees = (gross: string | null, direct: string) =>
+  gross === null ? null : (BigInt(gross) - BigInt(direct)).toString()
 
 export enum EntrySkipReason {
   ShortBidDepth = 'SHORT_BID_DEPTH',
@@ -100,7 +113,8 @@ const JevEvaluation = Schema.Struct({
   symbol: SymbolSchema,
   side: Side,
   xenonTag: XenonEntryTagSchema,
-  admissionMode: Schema.Literals(['VETO_ONLY', 'CONVICTION']),
+  admissionMode: XenonPolicy.fields.admissionMode,
+  xenonPolicy: Schema.optionalKey(XenonPolicy),
   usable: Schema.Boolean,
   activeAdmitted: Schema.Boolean,
   activeReason: Schema.NullOr(Id),
@@ -110,38 +124,31 @@ const JevEvaluation = Schema.Struct({
   barCloseAt: Schema.optionalKey(UtcSourceTimestampSchema),
   decidedAt: UtcSourceTimestampSchema,
   requestHash: Schema.optionalKey(Id),
-  p2SingleLegShadowSelected: Schema.optionalKey(Schema.Boolean),
-  p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
-  p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Schema.Boolean),
 })
-
-export const EvidenceDriftShadowCandidateIdSchema = Schema.Literals([
-  'jev-v59-evidence-drift-p2-reversal.v1',
-  'jev-composite-reversal-drift.v1',
-])
-export const EvidenceDriftRejectionKindSchema = Schema.Literals([
-  'POST_OBSERVATION_CHASE',
-  'POST_OBSERVATION_REVERSAL',
-  'SIGNAL_BAR_REVERSAL',
-])
-export const EvidenceDriftAnchorKindSchema = Schema.Literals(['tight-quote-midpoint', 'fresh-trade'])
-export const EntryEvidenceDriftShadowSchema = Schema.Struct({
-  candidateId: EvidenceDriftShadowCandidateIdSchema,
-  policyHash: Id,
-  comparisonHash: Id,
-  admitted: Schema.Boolean,
-  rejectionKind: Schema.NullOr(EvidenceDriftRejectionKindSchema),
-  rejectedSymbol: Schema.NullOr(SymbolSchema),
-  observationAnchorKind: Schema.NullOr(EvidenceDriftAnchorKindSchema),
-  pricingAnchorKind: Schema.NullOr(EvidenceDriftAnchorKindSchema),
-  originatingSignalMinute: Schema.NullOr(Count),
-})
-export type EntryEvidenceDriftShadow = typeof EntryEvidenceDriftShadowSchema.Type
 
 export const AuditEntrySleeve = Schema.Union([
   Schema.Enum(IntradayAlphaPhase).check(Schema.makeFilter((phase) => phase !== IntradayAlphaPhase.OutsideWindow)),
   Schema.Enum(jevSleeves),
 ])
+export const FeeSettlementStatusSchema = Schema.Literals([
+  'PENDING',
+  'UNSETTLED_EOD',
+  'AWAITING_POSTING',
+  'UNVERIFIED_FEES',
+  'SETTLED_NO_POSTED_FEES',
+  'SETTLED_POSTED_FEES',
+])
+export type FeeSettlementStatus = typeof FeeSettlementStatusSchema.Type
+
+export const unpostedFeeStatus = (fills: number, modeledMicros: string | null): FeeSettlementStatus => {
+  if (fills === 0) return 'SETTLED_NO_POSTED_FEES'
+  if (modeledMicros === null) return 'UNVERIFIED_FEES'
+  return BigInt(modeledMicros) > 0n ? 'AWAITING_POSTING' : 'SETTLED_NO_POSTED_FEES'
+}
+
+export const feesSettled = (status: FeeSettlementStatus) =>
+  status === 'SETTLED_POSTED_FEES' || status === 'SETTLED_NO_POSTED_FEES'
+
 const Entry = Schema.Struct({
   id: Id,
   sleeve: AuditEntrySleeve,
@@ -153,14 +160,12 @@ const Entry = Schema.Struct({
   planEntryLimitMicros: Schema.optionalKey(Price),
   holdMinutes: Schema.NullOr(Count.check(Schema.isBetween({ minimum: 1, maximum: 390 }))),
   xenonTag: Schema.optionalKey(XenonEntryTagSchema),
+  xenonPolicy: Schema.optionalKey(XenonPolicy),
+  originatingMinute: Schema.optionalKey(Count),
   barCloseAt: Schema.optionalKey(UtcSourceTimestampSchema),
   decidedAt: Schema.optionalKey(UtcSourceTimestampSchema),
-  p2SingleLegShadowSelected: Schema.optionalKey(Schema.Boolean),
-  p2SingleLegShadowPolicyHash: Schema.optionalKey(Id),
-  p2SingleLegShadowRevisitedFilledWindow: Schema.optionalKey(Schema.Boolean),
   intentTerminalOutcome: Schema.optionalKey(Schema.NullOr(Schema.Enum(TerminalOutcome))),
   riskExpiresAt: Schema.optionalKey(At),
-  evidenceDriftShadow: Schema.optionalKey(EntryEvidenceDriftShadowSchema),
 })
 const SkippedEntry = Schema.Struct({
   id: Id,
@@ -313,9 +318,11 @@ const Session = Schema.Struct({
   controller: Schema.Array(Controller),
   market: MarketEvidence,
   postedFeeDebitMicros: Signed,
+  lastCashFeePostedAt: Schema.optionalKey(At),
   pendingFees: Count,
   missingFillEvents: Count,
   unverifiedDecisions: Count,
+  strategyProtocolHashes: Schema.optionalKey(Schema.Array(Sha256Schema)),
 }).check(
   Schema.makeFilter(
     (row) =>
@@ -346,7 +353,9 @@ const Session = Schema.Struct({
       unique(row.orders.map(({ id }) => id)) &&
       unique(row.fills.map(({ id }) => id)) &&
       unique(row.controller.map(({ id }) => id)) &&
-      unique(row.openingPositions.map(({ symbol }) => symbol)),
+      unique(row.openingPositions.map(({ symbol }) => symbol)) &&
+      (row.strategyProtocolHashes === undefined ||
+        (row.strategyProtocolHashes.length > 0 && unique(row.strategyProtocolHashes))),
     { expected: 'one consistent time cut with unique durable row identities' },
   ),
 )

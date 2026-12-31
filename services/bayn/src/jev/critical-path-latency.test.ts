@@ -610,7 +610,7 @@ describe('non-READY handoff journal coalescing', () => {
 
 describe('authenticated evidence equivalence and anti-forgery', () => {
   test('warm authenticated 10-symbol v50 flow matches cold JSON-cloned verification byte-for-byte', async () => {
-    const { batch, requests, source } = buildV50Batch()
+    const { batch, requests } = buildV50Batch()
     const harness = makeStubbedBatchHarness(requests, {
       readySymbols: new Set(['AAPL', 'MSFT']),
       captureDigests: true,
@@ -619,7 +619,7 @@ describe('authenticated evidence equivalence and anti-forgery', () => {
     const evaluated = await Effect.runPromise(
       Effect.gen(function* () {
         yield* TestClock.setTime(atMs)
-        return yield* evaluateAdmittedJevBatch({ plan: batch.plan, result: null, dispatches }, source.payload)
+        return yield* evaluateAdmittedJevBatch({ plan: batch.plan, result: null, dispatches }, batch)
       }).pipe(Effect.provide(harness.layer), Effect.provide(TestClock.layer())),
     )
     const warmResult = evaluated.result!

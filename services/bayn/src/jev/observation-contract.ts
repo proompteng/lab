@@ -1,7 +1,7 @@
 import { XenonHistorySchema } from './xenon-history'
 import { Schema } from 'effect'
 
-import { Sha256Schema, UtcInstantSchema } from '../schemas'
+import { PositiveMicrosSchema, Sha256Schema, UtcInstantSchema } from '../schemas'
 import { JevPortfolioSchema } from './portfolio'
 import { JevProtocolSchema, RetainedVisualJevProtocolSchema } from './protocol'
 import { EquityShortEligibilitySchema } from '../execution/equity-short'
@@ -26,8 +26,9 @@ export const JevObservationSchema = Schema.Struct({
   xenonFilledSymbols: Schema.optionalKey(
     Schema.Array(SymbolSchema).check(Schema.isMinLength(1), Schema.isMaxLength(3), Schema.isUnique()),
   ),
+  xenonFilledWaterfillQuantities: Schema.optionalKey(Schema.Record(SymbolSchema, PositiveMicrosSchema)),
   hftOfiBuckets: Schema.optionalKey(Schema.Record(SymbolSchema, JevHftOfiSymbolBucketsSchema)),
-  trailing5sTradeBuckets: Schema.optionalKey(Schema.Record(SymbolSchema, Trailing5sTradeBucketSchema)),
+  trailing5sTradeBuckets: Schema.optionalKey(Schema.Record(SymbolSchema, Schema.NullOr(Trailing5sTradeBucketSchema))),
   manifest: Schema.Record(Schema.String, Schema.Unknown),
   rows: Schema.Struct({
     bars: Schema.Array(Schema.Unknown),

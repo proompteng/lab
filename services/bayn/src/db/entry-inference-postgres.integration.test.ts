@@ -25,6 +25,7 @@ import {
 import effectiveEntryAllowanceInput from '../../migrations/0184_effective_entry_allowance_input'
 import webullEntryContext from '../../migrations/0178_webull_entry_context'
 import expenseSourceQueue from '../../migrations/0173_inference_expense_source_queue'
+import expenseQueueScope from '../../migrations/0277_inference_expense_queue_scope'
 import { entryProviderFixture } from '../jev/entry-inference.test-support'
 import jevOnlyInference from '../../migrations/0172_jev_only_inference'
 import datedExecutionFees from '../../migrations/0171_dated_execution_fees'
@@ -124,9 +125,27 @@ import {
   runPostgresTest,
 } from '../testing/postgres-template.test-support'
 import { CandidateObservationStoreLive } from './candidate-observation-postgres'
-import { EntryInferenceJournalLive } from './entry-inference-postgres'
+import { EntryInferenceJournalLive, makeEntryInferenceJournal } from './entry-inference-postgres'
 import { JevBatchStoreLive } from './jev-batch-postgres'
 import { JevEvaluationStoreLive } from './jev-evaluation-postgres'
+import { JevInferenceWorkStoreLive } from './jev-inference-work-postgres'
+import { JevInferenceWorkStore } from '../jev/inference-work'
+import { evaluateAdmittedJevBatch } from '../jev/batch-evaluation'
+import { JevCandidateResultStatus, decodeJevBatchResult } from '../jev/batch'
+import { JevClientLive } from '../jev/client'
+import { isPreparedJevRequestObject } from '../jev/contract'
+import { decideJevEntry } from '../jev/decision'
+import { decodeJevEvaluationReceipt } from '../jev/evidence'
+import { isFrozenEvidence } from '../immutable-evidence'
+import { prepareJevTradingSignalBatch } from '../jev/trading-signals'
+import { buildV59XenonJevRequestFromEntryInput } from '../jev/v59-xenon-candidate-request'
+import { makeV59Response } from '../jev/v59-xenon-cutover.test-support'
+import { V59XenonJevRequestSchema } from '../jev/v59-xenon-jev-questions'
+import { makeScaleFixture, OBSERVED_TRIPLE_RISK_FLAGS } from '../jev/xenon-risk.test-support'
+import { streamingSnapshotReference } from '../market-data/streaming/reference'
+import { HttpClient, HttpClientResponse } from 'effect/http'
+import { zstdDecompressSync } from 'node:zlib'
+import type { Statement } from 'effect/sql/Statement'
 import { postgresMigrations } from './postgres-migrations'
 import { canonicalHashV1Result, canonicalJsonV1Result } from '../hash'
 import { inferenceExpenseRateCard, makeInferenceExpenseQuotes, buildInferenceExpensePlan } from '../inference-expense'
@@ -1690,6 +1709,188 @@ integration('committed sequential provider handoff', () => {
       }),
     ))
 
+  const observeSql = (sql: PgClient.PgClient, recorded: string[]) =>
+    new Proxy(sql, {
+      apply(target, receiver, argumentsList) {
+        const statement = Reflect.apply(target, receiver, argumentsList) as Statement<Record<string, unknown>>
+        recorded.push(statement.compile()[0])
+        return statement
+      },
+    })
+
+  const decodeV59Wire = Schema.decodeUnknownSync(V59XenonJevRequestSchema)
+
+  test('V60 PAPER 3-candidate single-stage handoff journal skips staged jsonb_agg SQL and preserves cold decode parity', async () =>
+    runInClone(
+      template,
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const batches = yield* JevBatchStore
+        const work = yield* JevInferenceWorkStore
+        const observedSql: string[] = []
+        const observedJournal = yield* makeEntryInferenceJournal.pipe(
+          Effect.provideService(PgClient.PgClient, observeSql(sql, observedSql)),
+        )
+        const v60Fixture = makeScaleFixture({ minute: 120, shortAllowed: true, trending: true })
+        const observedAtMs = Date.parse(v60Fixture.observedAt)
+        const expiresAt = utcInstantFromEpochMillis(observedAtMs + v60Fixture.protocol.inferenceValidityMs)
+        const v60Batch = Result.getOrThrow(
+          prepareJevTradingSignalBatch(v60Fixture.owned, expiresAt, JevBatchPlanVersion.V8, {
+            featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+          }),
+        )
+        const requested = v60Batch.plan.candidates.filter((entry) => entry.status === JevCandidatePlanStatus.Requested)
+        expect(requested.length).toBeGreaterThanOrEqual(3)
+
+        const accountId = v60Fixture.portfolio.brokerState.account.accountId
+        if (accountId.startsWith('replay-'))
+          yield* sql`INSERT INTO simulated_execution_clocks (account_id,source_manifest_hash,observed_at)
+            VALUES (${accountId},${accountId.slice('replay-'.length)},${v60Fixture.observedAt})`
+        yield* (yield* CycleStore).acquire(v60Fixture.draft, v60Fixture.observedAt)
+        yield* sql`INSERT INTO authority_generations (generation_hash,schema_version,maximum,authority_version,activated_at)
+          VALUES (${v60Fixture.observation.payload.authorityGenerationHash},'bayn.authority-generation-history.v1','OBSERVE',1,${v60Fixture.observedAt})`
+        const r = v60Fixture.portfolio.brokerState.reconciliation
+        yield* sql`INSERT INTO reconciliations (reconciliation_id,schema_version,account_id,expected_hash,observed_hash,content_hash,status,discrepancies,reconciled_at)
+          VALUES (${r.reconciliationId},${r.schemaVersion},${r.accountId},${r.expectedHash},${r.observedHash},${r.contentHash},${r.status},'[]'::jsonb,${r.reconciledAt})`
+
+        yield* TestClock.setTime(observedAtMs)
+        yield* batches.begin(v60Batch, {
+          deferProviderDispatch: true,
+          sourceReference: streamingSnapshotReference(v60Fixture.snapshot),
+        })
+        const claimed = yield* work.claim(v60Batch.plan.batchId)
+        if (claimed === null) throw new Error('Expected durable V60 work claim')
+
+        const http = HttpClient.make((req) =>
+          Effect.sync(() => {
+            if (req.body._tag !== 'Uint8Array') throw new Error('Expected byte body')
+            const bytes = req.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(req.body.body) : req.body.body
+            const parsed = decodeV59Wire(JSON.parse(Buffer.from(bytes).toString('utf8')))
+            return HttpClientResponse.fromWeb(req, Response.json(makeV59Response(parsed)))
+          }),
+        )
+        const recordedTransitions: Parameters<typeof EntryInferenceJournal.Service.recordTransitions>[0][number][] = []
+        const spyJournal: typeof EntryInferenceJournal.Service = {
+          recordVisualClaims: observedJournal.recordVisualClaims,
+          recordTransitions: (transitions) => {
+            recordedTransitions.push(...transitions)
+            return observedJournal.recordTransitions(transitions)
+          },
+        }
+        const evaluated = yield* evaluateAdmittedJevBatch(claimed.admission, v60Batch).pipe(
+          Effect.provide(
+            JevClientLive(Redacted.make('replay'), 10_000).pipe(
+              Layer.provide(Layer.succeed(HttpClient.HttpClient, http)),
+            ),
+          ),
+          Effect.provideService(EntryInferenceJournal, spyJournal),
+        )
+        expect(evaluated.result).not.toBeNull()
+        expect(recordedTransitions.length).toBeGreaterThan(0)
+        expect(observedSql.some((query) => query.includes('jsonb_agg'))).toBe(false)
+
+        const stored = yield* batches.read(v60Batch.plan.batchId)
+        if (stored === null || stored.result === null) throw new Error('Expected persisted V60 batch result')
+        const coldPlan = JSON.parse(JSON.stringify(stored.plan)) as typeof stored.plan
+        const coldResult = JSON.parse(JSON.stringify(stored.result)) as typeof stored.result
+        const decodedResult = Result.getOrThrow(decodeJevBatchResult(coldPlan, coldResult))
+        expect(decodedResult.resultHash).toBe(evaluated.result!.resultHash)
+
+        for (const candidate of decodedResult.candidates) {
+          if (candidate.status !== JevCandidateResultStatus.Resolved || candidate.receipt === null) continue
+          const req = requested.find((item) => item.request.requestId === candidate.requestId)!.request
+          const decodedReceipt = Result.getOrThrow(
+            decodeJevEvaluationReceipt(req, JSON.parse(JSON.stringify(candidate.receipt))),
+          )
+          expect(decodedReceipt.receiptHash).toBe(candidate.receipt.receiptHash)
+          if (decodedReceipt.outcome.status === JevOutcome.Completed) {
+            expect(isFrozenEvidence(decodedReceipt.outcome.completion.handoff)).toBe(true)
+            if (decodedReceipt.outcome.completion.handoff.disposition.status === 'READY') {
+              expect(
+                isPreparedJevRequestObject(
+                  decodedReceipt.outcome.completion.handoff.disposition.jevRequest,
+                  decodedReceipt.outcome.completion.handoff.disposition.jevRequestHash,
+                ),
+              ).toBe(true)
+            }
+          }
+        }
+
+        const decided = Result.getOrThrow(
+          decideJevEntry(
+            {
+              observation: v60Fixture.observation.payload,
+              batchPlan: coldPlan,
+              batchResult: coldResult,
+              decidedAt: utcInstantFromEpochMillis(observedAtMs + 200),
+            },
+            { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS },
+          ),
+        )
+        expect(decided.evidence.batchPlan.batchId).toBe(v60Batch.plan.batchId)
+
+        // Exact replay via authenticated transition returns dispatchAllowed: false and still skips jsonb_agg.
+        observedSql.length = 0
+        const replay = yield* observedJournal.recordTransitions(recordedTransitions)
+        expect(replay.every((row) => row.dispatchAllowed === false)).toBe(true)
+        expect(observedSql.some((query) => query.includes('jsonb_agg'))).toBe(false)
+
+        // Unverified cloned transition falls back to full request decode and still replays cleanly.
+        const unverifiedClone = recordedTransitions.map((item) => JSON.parse(JSON.stringify(item)))
+        const cloneReplay = yield* observedJournal.recordTransitions(unverifiedClone)
+        expect(cloneReplay.every((row) => row.dispatchAllowed === false)).toBe(true)
+
+        // Conflicting v6 handoff fails closed.
+        const first = recordedTransitions[0]!
+        if (first.successor.kind === 'HANDOFF' && first.successor.handoff.schemaVersion === 'bayn.entry-handoff.v6') {
+          const firstHandoff = first.successor.handoff
+          const built = Result.getOrThrow(
+            buildV59XenonJevRequestFromEntryInput(
+              requested.find((item) => item.request.requestId === firstHandoff.requestId)!.request.request,
+            ),
+          )
+          const tamperedMat = {
+            schemaVersion: 'bayn.entry-handoff.v6' as const,
+            requestId: firstHandoff.requestId,
+            inputHash: firstHandoff.inputHash,
+            visualRequestHash: firstHandoff.visualRequestHash,
+            recordedAt: utcInstantFromEpochMillis(observedAtMs + 500),
+            disposition: {
+              status: 'READY' as const,
+              jevRequest: built.jevRequest,
+              jevRequestHash: built.jevRequestHash,
+            },
+          }
+          const tampered = {
+            terminal: null,
+            successor: {
+              kind: 'HANDOFF' as const,
+              handoff: { ...tamperedMat, handoffHash: Result.getOrThrow(canonicalHashV1Result(tamperedMat)) },
+            },
+          }
+          expect(Result.isFailure(yield* observedJournal.recordTransitions([tampered]).pipe(Effect.result))).toBe(true)
+        }
+      }).pipe(Effect.provide(JevInferenceWorkStoreLive), Effect.provide(TestClock.layer())),
+    ))
+
+  test('legacy Box transition still executes staged checkpoint jsonb_agg SQL', async () =>
+    runCurrent(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const observedSql: string[] = []
+        const observedJournal = yield* makeEntryInferenceJournal.pipe(
+          Effect.provideService(PgClient.PgClient, observeSql(sql, observedSql)),
+        )
+        const { chart, terminal, successor } = chartTransition()
+        yield* persistVisualClaimFixture(observedJournal, chart)
+        observedSql.length = 0
+        expect(yield* persistVisualTransitionFixture(observedJournal, { terminal, successor })).toEqual({
+          dispatchAllowed: true,
+        })
+        expect(observedSql.some((query) => query.includes('jsonb_agg'))).toBe(true)
+      }),
+    ))
+
   test('atomically commits the source-infeasible handoff and receipt without provider evidence', async () =>
     runCurrent(
       Effect.gen(function* () {
@@ -2103,6 +2304,7 @@ integration('committed sequential provider handoff', () => {
             return
           }
           yield* sql.withTransaction(expenseSourceQueue)
+          yield* sql.withTransaction(expenseQueueScope)
           const expenses = makeInferenceExpenseStore(sql, replayAccountId, '1970-01-01')
           const initialSource = (yield* expenses.newSources).find((value) => value.requestId === historical.requestId)
           if (initialSource === undefined) throw new Error('Missing retained funded claim')

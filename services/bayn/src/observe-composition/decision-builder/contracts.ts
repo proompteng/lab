@@ -13,6 +13,7 @@ import { OperationalError, operationalError, retryableOperationalError } from '.
 import type { Authority, AuthorityState, ReconciliationStatus } from '../../execution/contracts'
 import type { CycleExecutionModel } from '../../execution-model-contract'
 import type { ExecutionSessionBindingFailure } from '../../execution-session'
+import type { BaynFeatureFlags } from '../../feature-flags/catalog'
 import { canonicalHashV1Result } from '../../hash'
 import type { JevBatchStore } from '../../jev/batch-evaluation'
 import type { JevClient } from '../../jev/client'
@@ -153,6 +154,7 @@ export class ObserveDecisionAwaitingSignal extends Data.TaggedError('ObserveDeci
   readonly observedAt: string
   readonly submissionCutoffAt: string
   readonly entryAbstention?: ProtectedEntryTarget
+  readonly awaitingDurableInferenceResult?: true
 }> {}
 
 export class ExecutionCloseAwaitingMarketData extends Data.TaggedError('ExecutionCloseAwaitingMarketData')<{
@@ -276,6 +278,7 @@ export type ClosePlanningState = Pick<ReconciliationPassResult, 'brokerState' | 
 
 export type CompiledObserveStrategyDecision = {
   readonly entryQuotes?: Readonly<Record<string, EntryQuoteFreshness>>
+  readonly featureFlags?: BaynFeatureFlags
   readonly decision: RuntimeStrategyDecision
   readonly decisionSnapshotBars?: readonly IntradayBar[]
   readonly decisionMarketDataRows?: PersistedIntradaySnapshotRows
@@ -399,6 +402,9 @@ export const decisionBuildError = (cause: ObserveDecisionFailure): CycleDecision
         message: cause.message,
         readiness: cause.readiness,
         ...(cause.entryAbstention === undefined ? {} : { entryAbstention: cause.entryAbstention }),
+        ...(cause.awaitingDurableInferenceResult === undefined
+          ? {}
+          : { awaitingDurableInferenceResult: cause.awaitingDurableInferenceResult }),
         cause,
       })
     case 'ObserveDecisionCompositionFailure':

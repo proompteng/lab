@@ -115,20 +115,30 @@ java -Dlog4j.configurationFile=/opt/flink/conf/log4j-console.properties \
 Preserve existing checkpoint and savepoint identities, then verify restored jobs, completed checkpoints and fresh BTC/ETH/SOL features.
 An SDK flush, healthy Pod or synthetic issue alone does not establish market-data or trading acceptance.
 
-With `ENABLE_BARS_BACKFILL=true`, the WebSocket forwarder also reconciles provider bars every minute. This task remains
-active after the market closes and while the WebSocket reconnects, refreshing requested symbols on each pass.
-It first checks `BARS_BACKFILL_LOOKBACK_HOURS`,
-then uses five-minute overlapping windows. It repeats the full lookback hourly and when the requested symbols change.
-Every request page uses the same completed-minute cutoff. Each pass has a 60-second deadline.
-Recovery runs on the blocking-I/O dispatcher and interrupts a blocked Kafka enqueue when canceled. Undispatched
-batches retain enqueue order, and a bar is acknowledged only after Kafka confirms publication. A timeout or shutdown
-does not pin the caller's dispatcher or mark an unacknowledged bar as recovered.
+With `ENABLE_BARS_BACKFILL=true`, the WebSocket forwarder reconciles provider bars every minute on a dedicated
+single-threaded blocking-I/O dispatcher serialized with trade backfill so historical recovery never competes with live
+WebSocket frames or overlaps itself. It waits up to a short startup grace for the primary WebSocket subscription to
+settle before starting its first pass, then uses five-minute overlapping windows and repeats the full lookback hourly
+or when requested symbols change. Every request page uses the same completed-minute cutoff. Full scans have a
+180-second deadline and incremental scans have a 60-second deadline. Backfill and trade recovery publish through a
+dedicated `KafkaProducer` (`<clientId>-backfill`, capped at 8 MiB buffer memory) in ack-bounded, paced batches so a
+single-partition burst can never saturate the live producer buffer or flip live readiness on a backfill error. REST
+recovery requests use `BACKFILL` priority on `AlpacaRestClient`, reserving two HTTP slots for real-time latest polling
+while preserving shared 500 ms request spacing and provider rate-limit backoff.
 
-Recovery publishes only provider-supplied completed bars that this process has not acknowledged in Kafka. A failed
-request, malformed page or failed acknowledgement leaves the scan incomplete for retry. It does not invent bars for
-intervals the provider omits. Recovered envelopes keep `source=rest` and their actual recovery time, so they cannot
-establish earlier live availability. Restarts repeat the bounded scan and may republish equivalent bars; consumers
-retain their existing revision and duplicate handling. Recovery does not satisfy live WebSocket freshness gates.
+Bar recovery seeds delivered coordinates and full market payloads from a bounded, read-only, group-less
+`read_committed` scan of retained Kafka bar history using the existing forwarder identity (never committing offsets).
+Exact payload repeats are skipped; genuine provider corrections and missing minutes still publish. A bar whose
+acknowledged revision was observed at or after the current scan timestamp is deferred so an older in-flight REST
+snapshot cannot overwrite a newer live WebSocket bar. When retained history is unavailable, provider gap recovery
+continues and retries seeding on subsequent passes.
+
+Startup trade backfill fetches the full bounded lookback window (`sort=desc`, capped by `TRADES_BACKFILL_MAX_RECORDS`)
+so prior crash-loops never skip outage gaps, seeds known identities from a tail-capped `read_committed` scan of retained
+Kafka trade history (`ws` and `rest` sources only, strictly excluding `latest_rest` samples), bounds live and backfill
+identity tracking in memory, and retries transient failures with exponential backoff even on static-symbol
+configurations. Backfill publishes in chronological, ack-bounded, paced chunks of 64 trades. Both bars and trades
+recovery keep `source=rest` and their actual recovery `ingestTs`, and neither satisfies live WebSocket freshness gates.
 
 During the regular IEX session, the core forwarder reconnects if no provider market-data event arrives within
 `ALPACA_MARKET_DATA_READ_IDLE_TIMEOUT_MS` of the subscription or the last event. This check also runs when the WebSocket
@@ -138,8 +148,9 @@ Each market-data connection has one ten-second establishment deadline covering t
 complete subscription acknowledgement. Expiry cancels that attempt before the feed reconnects. The deadline ends at
 authenticated acknowledgement, so healthy streams can continue indefinitely. Crypto publication also requires its
 acknowledged channel membership; early frames cannot allocate sequences or enter Kafka.
-Startup trade backfill runs alongside acknowledgement processing. Paginated REST recovery cannot consume the
-establishment deadline or delay live publication, and session shutdown cancels its recovery job.
+Startup trade backfill runs alongside acknowledgement processing after the primary subscription settles (or grace
+expires). Paginated REST recovery cannot consume the establishment deadline or delay live publication, and session
+shutdown cancels its recovery job.
 
 ## Crypto source events
 
@@ -282,10 +293,10 @@ required beyond Kafka's configured retention period.
 
 Roll out the TA sample exclusions and the producer implementation first. Verify the deployed TA image contains the
 exclusion before adding latest REST observation settings through GitOps. The shared IEX plan streams completed bars for all
-22 source symbols, plus live WebSocket quotes for `AAPL,AMZN,GOOGL,META,MSFT,NVDA,TSLA` and WebSocket trades for `NVDA`,
+22 source symbols, plus live WebSocket quotes for `AAPL,AMZN,GOOGL,META,MSFT,NVDA,QQQ` and WebSocket trades for `NVDA`,
 within the existing 30-unit admission budget (`22 bars + 7 quotes + 1 trade = 30`). The remaining 15 quote symbols and 21
 trade symbols (including benchmark `SPY`) use 1,000 ms split latest REST polling (`ALPACA_LATEST_QUOTE_SYMBOLS` and
-`ALPACA_LATEST_TRADE_SYMBOLS`). Bayn's entry candidates and the retained Torghut candidate configuration keep their quote/trade paths. `IWM,QQQ,SMH` retain native streamed bars but receive sampled quotes/trades;
+`ALPACA_LATEST_TRADE_SYMBOLS`). Bayn's entry candidates and the retained Torghut candidate configuration keep their quote/trade paths. `IWM,SMH,TSLA` retain native streamed bars but receive sampled quotes/trades (`QQQ` streams native quotes and bars with sampled trades);
 their trade-derived microbars are no longer populated from the stream, so do not admit them to an execution universe
 requiring tick-volume evidence without reviewing this source allocation.
 

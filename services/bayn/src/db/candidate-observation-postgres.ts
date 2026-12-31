@@ -6,12 +6,13 @@ import { PgClient } from '@effect/sql-pg'
 import { Effect, Layer, Option, Result, Schema } from 'effect'
 
 import { operationalError } from '../errors'
+import { formatRecordedEntryFeatureFlags } from '../feature-flags/catalog'
 import {
   CandidateObservationStore,
   type CandidateObservation,
   type XenonWindowRead,
 } from '../observe-composition/candidate-observation'
-import { Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import { PositiveMicrosSchema, Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import { canonicalHashV1Result } from '../hash'
 import { reproduceJevCandidateObservation } from '../jev/observation'
@@ -24,13 +25,7 @@ import {
   jsonbTimestamptz,
   jsonbValue,
 } from './jsonb-paths'
-import {
-  candidateJevProtocolV58Identity,
-  candidateJevProtocolV59Identity,
-  jevBehaviorHash,
-  matchesQualifyingJevProtocolIdentity,
-} from '../jev/protocol'
-import { isJevProtocolV59 } from '../jev/protocol-features'
+import { jevBehaviorHash, qualifyingJevProtocolHash } from '../jev/protocol'
 import { xenonEntryWindow } from '../jev/xenon-window'
 import {
   alphaObservationVersion,
@@ -304,6 +299,8 @@ const confirmedUnfilledAttempt = (
   )
 )`
 
+const waterfillFeatureFlags = formatRecordedEntryFeatureFlags({ xenonTripleRisk: true, xenonObservedRanking: true })
+
 const readXenonWindowQuery = (
   sql: PgClient.PgClient,
   { cycleId, session }: XenonWindowRead,
@@ -319,6 +316,16 @@ const readXenonWindowQuery = (
           SELECT 1 FROM fills f WHERE f.intent_id = entry.intent_id AND f.side = entry.side
             AND f.account_id = entry.account_id AND f.symbol = entry.symbol AND f.quantity_atoms > 0
         ) THEN entry.symbol END AS symbol,
+      CASE WHEN c.state = 'ACTIVE' AND entry.state = 'TERMINAL'
+        AND entry.terminal_outcome = 'FILLED'
+        AND entry.quantity_atoms IS NOT NULL
+        AND entry.quantity_atoms > 0
+        AND COALESCE((
+          SELECT SUM(f.quantity_atoms) FROM fills f WHERE f.intent_id = entry.intent_id AND f.side = entry.side
+            AND f.account_id = entry.account_id AND f.symbol = entry.symbol
+        ), 0) = entry.quantity_atoms
+        AND ${jsonbValue('d.document', DecisionDocumentPaths.strategyFeatureFlags)} = ${sql.json(waterfillFeatureFlags)}
+      THEN entry.quantity_atoms::text END AS "waterfillAllocatedQuantityAtoms",
       ARRAY(
         SELECT i.intent_id FROM intents i
         WHERE i.cycle_id = c.cycle_id AND i.account_id = c.account_id AND i.symbol = entry.symbol
@@ -376,10 +383,8 @@ export const makeCandidateObservationStore = Effect.gen(function* () {
       Effect.gen(function* () {
         const window = xenonEntryWindow(input.session, input.protocol, input.rangeEndAt)
         if (window === null) return null
-        const { protocolHash } = isJevProtocolV59(input.protocol)
-          ? candidateJevProtocolV59Identity
-          : candidateJevProtocolV58Identity
-        if (!matchesQualifyingJevProtocolIdentity(input.protocol, protocolHash)) return null
+        const protocolHash = qualifyingJevProtocolHash(input.protocol)
+        if (protocolHash === null) return null
         const rows = yield* Schema.decodeUnknownEffect(
           Schema.Array(
             Schema.Struct({
@@ -387,6 +392,7 @@ export const makeCandidateObservationStore = Effect.gen(function* () {
               authorityGenerationHash: Sha256Schema,
               rangeEndAt: UtcInstantSchema,
               symbol: Schema.NullOr(SymbolSchema),
+              waterfillAllocatedQuantityAtoms: Schema.NullOr(PositiveMicrosSchema),
               skippedUnfilled: Schema.Boolean,
               protectionIntentIds: Schema.Array(Sha256Schema),
             }),
@@ -396,14 +402,18 @@ export const makeCandidateObservationStore = Effect.gen(function* () {
         if (rows.length === 0) return null
         const authority = input.authorityGenerationHash ?? rows[0]?.authorityGenerationHash
         const fills = []
-        for (const { skippedUnfilled, rangeEndAt, symbol, ...row } of rows) {
+        for (const { skippedUnfilled, rangeEndAt, symbol, waterfillAllocatedQuantityAtoms, ...row } of rows) {
           if (row.authorityGenerationHash !== authority) return null
           if (skippedUnfilled) {
             if (rangeEndAt === input.rangeEndAt) return null
             continue
           }
           if (symbol === null || row.protectionIntentIds.length === 0) return null
-          fills.push({ ...row, symbol })
+          fills.push({
+            ...row,
+            symbol,
+            ...(waterfillAllocatedQuantityAtoms === null ? {} : { waterfillAllocatedQuantityAtoms }),
+          })
         }
         return new Set(fills.map((fill) => fill.symbol)).size === fills.length ? fills : null
       }).pipe(

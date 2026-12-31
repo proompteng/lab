@@ -1,7 +1,9 @@
 # Turin BMC and fan bring-up
 
 This runbook records the BMC identity, fan topology, and safe fan-control path
-for the Turin H14SSL-NT tower.
+for the Turin H14SSL-NT tower. For routine operation, use the
+[1,300 RPM profile](#set-case-fans-near-1300-rpm) and the
+[temperature checks](../../galactic/docs/cooling.md).
 
 ## Identity
 
@@ -55,7 +57,7 @@ Stop on authentication failure. Do not change the credential identity or target.
 
 Verified on 2026-10-11 with Supermicro BMC firmware `1.01`:
 
-- The automatic fan mode is `Optimal` after the tests below.
+- The October test ended in `Optimal`. Read the current settings before each change.
 - `FAN2` reports a lower-critical threshold of `280 RPM`.
 - `FAN4`, the recorded pump connection, stays at `3780 RPM` during both PWM tests.
 - Redfish health and the SEL can retain an earlier alarm. Inspect live fan status
@@ -103,93 +105,115 @@ on 2026-10-12:
 - This board rejected the OpenBMC per-zone flag read
   `raw 0x2e 0x04 0xcf 0xc2 0x00 0x00 0x01` with `0xc7`.
 
-### Manual PWM and the restore path
+### Set case fans near 1,300 RPM
 
-The [SMFC H14 ATEN command reference](https://github.com/petersulyok/smfc/blob/199db316d015e1717db256ba253067a9be454ab9/doc/X14H14_MANUAL_FANCONTROL.md#part-4--aten-boards)
-describes the interface verified here. The bypass suspends automatic thermal
-control for **both** groups, including a group whose duty you leave unchanged.
-The base mode still reads `Optimal` while bypass is active. Reading that mode
-does not prove that automatic control is running.
+Use the [credential helper](#credential-handling) in Bash on the management Mac. Verify
+`100.100.244.170` and MAC `7c:c2:55:f1:69:a6`. Confirm the wiring above and that no
+other controller owns the fans. Keep a second terminal ready for recovery.
 
-Use manual duty only for an authorized, supervised test or with a controller
-that reads temperatures, handles failed reads, and restores automatic control
-on exit. A fixed duty has no temperature feedback. Do not disable System
-Lockdown to make a rejected command succeed.
+The [H14 ATEN bypass](https://github.com/petersulyok/smfc/blob/199db316d015e1717db256ba253067a9be454ab9/doc/X14H14_MANUAL_FANCONTROL.md#part-4--aten-boards)
+disables automatic temperature response for **both groups**. The base mode can still
+read `02` during bypass. Use fixed duty only under supervision or with a controller
+that monitors temperatures, handles failed reads and restores automatic cooling on exit.
+Keep System Lockdown enabled if the board rejects a command.
 
-The following are command references, not an unattended controller:
+#### Check before changing speed
+
+Record the original automatic mode (`00` Standard or `02` Optimal), duties, fan speeds
+and temperatures. Stop for an unknown starting mode, an alarm or a missing required
+reading. Check [storage, GPU and NIC temperatures](../../galactic/docs/cooling.md) too.
 
 ```bash
-turin_ipmi raw 0x30 0x45 0x00                 # base mode; 02 means Optimal
-turin_ipmi raw 0x30 0x70 0x66 0x00 0x00       # group 0 duty
-turin_ipmi raw 0x30 0x70 0x66 0x00 0x01       # group 1 duty
-turin_ipmi sensor get FAN2
+turin_ipmi lan print 1 | grep -E '^(IP Address |MAC Address )'
+turin_ipmi raw 0x30 0x45 0x00
+turin_ipmi raw 0x30 0x70 0x66 0x00 0x00
+turin_ipmi raw 0x30 0x70 0x66 0x00 0x01
+turin_ipmi sensor list | grep -Ei 'fan|temp'
 ```
 
-Before a speed test, read all fan statuses, CPU and DIMM temperatures, and the
-[NIC's own sensor](../../galactic/network/README.md#read-nic-temperature).
-Confirm that no other fan controller is running. This example requires the
-original automatic mode to be `Optimal`. Prepare the restore commands before
-enabling bypass. The verified tests used at least eight seconds of settling
-time and restored automatic control on exit:
+The following readings were verified on 2026-12-29. The BMC rounds down the
+requested percentages. Use the request bytes in the command and the returned bytes
+for verification. If speeds and temperatures already meet the target, skip the write.
+
+| Group | Request | Readback | Headers and expected RPM |
+| --- | --- | --- | --- |
+| 0 | `0x47` (71%) | `46` (70%) | `FAN1` and `FAN3` 1,260, CPU `FAN2` 1,680 |
+| 1 | `0x49` (73%) | `48` (72%) | `FANA` and `FANB` 1,260 |
+
+The pump stayed at 3,780 RPM on `FAN4`. Leave its 12 V supply alone.
+The CPU fan shares group 0. Lowering it also slows two case fans.
+
+#### Prepare automatic recovery
+
+Define this function **before** enabling bypass. Pass the recorded automatic mode.
+Release alone left the reduced duty in place during testing. Refresh the mode too.
+
+```bash
+turin_automatic() {
+  local mode=$1 released=1 attempt
+  case "$mode" in 00|02) ;; *) return 1 ;; esac
+  for attempt in 1 2 3; do
+    if turin_ipmi raw 0x30 0x70 0x66 0x02 0x00; then
+      released=0
+      break
+    fi
+    echo "Bypass release attempt $attempt failed" >&2
+  done
+  if turin_ipmi raw 0x30 0x45 0x01 "0x$mode" && test "$released" -eq 0; then
+    sleep 9
+    turin_ipmi sdr list
+    return
+  fi
+  turin_ipmi raw 0x30 0x70 0x66 0x01 0x00 0x64 || true
+  turin_ipmi raw 0x30 0x70 0x66 0x01 0x01 0x64 || true
+  echo 'Recovery failed. Verify the BMC and both fan groups immediately.' >&2
+  return 1
+}
+```
+
+#### Apply and verify
+
+Run this block alone in Bash. On success it leaves fixed duty active. A failed command,
+unexpected duty or failed fan reading triggers recovery.
 
 ```bash
 (
-  set -e
-  test "$(turin_ipmi raw 0x30 0x45 0x00 | tr -d '[:space:]')" = 02
-  restore_automatic() {
-    local released=1
-    local restore_attempt
-    for restore_attempt in 1 2 3; do
-      if turin_ipmi raw 0x30 0x70 0x66 0x02 0x00; then
-        released=0
-        break
-      fi
-    done
-    if turin_ipmi raw 0x30 0x45 0x01 0x02 && test "$released" -eq 0; then
-      return 0
-    fi
-    turin_ipmi raw 0x30 0x70 0x66 0x01 0x00 0x64 || true
-    turin_ipmi raw 0x30 0x70 0x66 0x01 0x01 0x64 || true
-    printf '%s\n' 'Automatic recovery failed; check the BMC and release bypass.' >&2
-    return 1
-  }
-  trap 'restore_automatic || exit 1' EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-  trap 'exit 129' HUP
+  set -eo pipefail
+  declare -F turin_automatic >/dev/null
+  original=$(turin_ipmi raw 0x30 0x45 0x00 | tr -d '[:space:]')
+  case "$original" in 00|02) ;; *) exit 1 ;; esac
+  trap 'turin_automatic "$original" || exit 1' EXIT
+  trap 'exit 1' HUP INT TERM
   turin_ipmi raw 0x30 0x70 0x66 0x02 0x01
-  turin_ipmi raw 0x30 0x70 0x66 0x01 0x00 0x37
-  sleep 8
-  turin_ipmi sdr list
+  turin_ipmi raw 0x30 0x70 0x66 0x01 0x00 0x47
+  turin_ipmi raw 0x30 0x70 0x66 0x01 0x01 0x49
+  sleep 9
+  test "$(turin_ipmi raw 0x30 0x70 0x66 0x00 0x00 | tr -d '[:space:]')" = 46
+  test "$(turin_ipmi raw 0x30 0x70 0x66 0x00 0x01 | tr -d '[:space:]')" = 48
+  turin_ipmi sdr list | awk -F'|' '
+    /^(FAN[1234AB] |CPU Temp |DIMMA~F Temp |DIMMG~L Temp |AOC_NIC1 Temp )/ {
+      print
+      if (!seen[$1]++) count++
+      if ($3 !~ /^[ ]*ok[ ]*$/ || $2+0 <= 0) bad = 1
+    }
+    END { exit (bad || count != 10) }'
+  trap - EXIT HUP INT TERM
 )
 ```
 
-Cleanup retries bypass release three times and attempts the mode refresh even
-if release fails. If either recovery step fails, it attempts `100%` duty for
-both groups independently and exits nonzero. That emergency fallback is not a
-quiet operating setting or proof of restored automatic control. If the BMC
-remains unreachable, those writes can also fail; the operator must recover it.
+Compare the RPM with the table, then repeat the temperature checks after settling
+and under load. Check both DIMM groups and `AOC_NIC1` against their live limits even
+when status is `ok`. Inspect `turin_ipmi sel elist last 10` for new events.
 
-This example requests `55%` for group 0. The separate group 1 test used
-`raw 0x30 0x70 0x66 0x01 0x01 0x55`, which requests `85%`.
-Duty bytes are hexadecimal percentages, not RPM. The hardware returned `54%`
-and `84%`, respectively, after rounding.
+#### Restore automatic cooling
 
-To restore control explicitly, release bypass **and** refresh the original
-automatic mode, then verify duty and RPM after settling:
-
-```bash
-turin_ipmi raw 0x30 0x70 0x66 0x02 0x00
-turin_ipmi raw 0x30 0x45 0x01 0x02
-sleep 6
-turin_ipmi sdr list
-turin_ipmi raw 0x30 0x70 0x66 0x00 0x00
-turin_ipmi raw 0x30 0x70 0x66 0x00 0x01
-```
-
-A release-only test still showed the reduced duty after three seconds.
-Refreshing `Optimal` restored the observed automatic duties, `63%` and `100%`.
-If restoration fails, do not report automatic control as restored.
+At the end of supervision, on unexpected speeds or rising temperatures near a
+limit, run `turin_automatic 00` for the original Standard mode or `turin_automatic 02`
+for the original Optimal mode. The December session started in Standard. Use the
+mode recorded **before** any trials. Repeat the [preflight](#check-before-changing-speed)
+and verify the duties and RPM respond to automatic control. Recheck after a reset.
+If recovery fails, the function attempts full duty on both groups. Treat cooling as
+unverified until you confirm it at the machine.
 
 ### Measured fan groups
 
@@ -213,40 +237,6 @@ The BMC reports header names and RPM, not cable routing or fan model numbers.
 The 2026-10-11 readback at 16:49 PDT was `Optimal`, with automatic duties of `63%`
 and `100%`, CPU `43 C`, NIC `93 C`, and all fan sensors OK. No fixed manual
 setting or continuous fan controller was left running.
-
-### Operator-requested manual case-fan setting
-
-On 2026-10-12, the operator selected approximately 1,250 RPM for the case-fan
-headers. With manual bypass already active, the tested duties were 70% for
-group 0 and 72% for group 1:
-
-```bash
-turin_ipmi raw 0x30 0x70 0x66 0x01 0x00 0x47
-turin_ipmi raw 0x30 0x70 0x66 0x01 0x01 0x49
-turin_ipmi raw 0x30 0x70 0x66 0x00 0x00
-turin_ipmi raw 0x30 0x70 0x66 0x00 0x01
-turin_ipmi sensor get FAN1 FAN2 FAN3 FAN4 FANA FANB
-```
-
-The request bytes `0x47,0x49` are 71% and 73%; readback `0x46,0x48` is 70%
-and 72% after rounding. `FAN1,FAN3,FANA,FANB` reported 1,260 RPM, the closest
-reported step to the target. The CPU-cooler fan's shared group put `FAN2` at
-1,680 RPM; the `FAN4` pump stayed at 3,780 RPM. The CPU-cooler fan cannot receive
-an independent duty while it shares group 0 with `FAN1,FAN3`.
-The operator accepted that CPU-cooler speed while retaining the case-fan target.
-These commands assume the existing manual bypass; they do not establish a
-temperature-controlled fan policy.
-
-Read both DIMM groups and the add-in NIC after a fan change:
-
-```bash
-turin_ipmi sensor get 'DIMMA~F Temp' 'DIMMG~L Temp' 'AOC_NIC1 Temp'
-turin_ipmi sel elist last 10
-```
-
-Compare the actual reading and threshold even when IPMI labels the sensor
-`ok`. An asserted upper-critical event or a reading above its threshold
-requires more cooling; the requested RPM alone is not thermal acceptance.
 
 ## Hardware Fan-Control Path
 

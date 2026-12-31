@@ -16,7 +16,8 @@ import { alpacaOrderStatusToContract, alpacaOrderTypeToContract } from '../broke
 import { OrderStatus, OrderType } from '../execution/contracts'
 import type { AccountActivityCut } from '../broker/activities'
 import { type BrokerReadError } from '../broker/alpaca/failures'
-import { canonicalHashV1Result } from '../hash'
+import { yieldToEventLoop } from '../event-loop-yield'
+import { canonicalHashV1Effect, canonicalHashV1Result } from '../hash'
 import {
   compareText,
   fillsPageSize,
@@ -417,6 +418,7 @@ const readOrderPages = (
   {
     readonly history: OrderRead
     readonly recentOrders: ReadResult<readonly BrokerOrder[]>
+    readonly missingPredecessorReads: number
   },
   BrokerReadError | ReconciliationError
 > =>
@@ -534,13 +536,15 @@ const readOrderPages = (
         }),
       ),
     )
-    for (const prior of yield* readMissingStopPredecessors(rows, ids, read.orderById)) {
+    const missingPredecessors = yield* readMissingStopPredecessors(rows, ids, read.orderById)
+    for (const prior of missingPredecessors) {
       rows.push(prior)
       if (observedAt === undefined || prior.evidence.observedAt > observedAt) observedAt = prior.evidence.observedAt
     }
     return {
       history: { rows, observedAt: observedAt ?? firstPage.evidence.observedAt },
       recentOrders: { value: firstPage.value.slice(0, 1), evidence: firstPage.evidence },
+      missingPredecessorReads: missingPredecessors.length,
     }
   })
 
@@ -548,7 +552,11 @@ const readFillPages = (
   read: BrokerReadShape,
   until: string,
 ): Effect.Effect<
-  { readonly rows: readonly Observed<FillActivity>[]; readonly recentFills: ReadResult<FillActivityPage> },
+  {
+    readonly rows: readonly Observed<FillActivity>[]
+    readonly recentFills: ReadResult<FillActivityPage>
+    readonly pageReads: number
+  },
   BrokerReadError | ReconciliationError
 > =>
   Effect.gen(function* () {
@@ -556,7 +564,9 @@ const readFillPages = (
     const rows: Observed<FillActivity>[] = []
     const ids = new Set<string>()
     let cursor: string | undefined
+    let pageReads = 0
     while (true) {
+      pageReads += 1
       const page = yield* read.fillActivities({
         direction: SortDirection.Ascending,
         pageSize,
@@ -577,6 +587,7 @@ const readFillPages = (
               latest === undefined ? { items: [] } : { items: [latest.value], nextPageToken: latest.value.activityId },
             evidence: latest?.evidence ?? page.evidence,
           },
+          pageReads,
         }
       }
       cursor = validated.nextCursor
@@ -682,6 +693,7 @@ const readHistory = (
                 Effect.map(({ cut, fees, pendingCashFeeCount }) => ({
                   fills: {
                     rows: cut.fills,
+                    pageReads: 0,
                     recentFills: {
                       value: { items: cut.fills.slice(-1).map(({ value }) => value) },
                       evidence: cut.evidence,
@@ -699,6 +711,8 @@ const readHistory = (
       recentOrders: orders.recentOrders,
       recentFills: fills.recentFills,
       pendingCashFeeCount,
+      missingPredecessorReads: orders.missingPredecessorReads,
+      fillPageReads: fills.pageReads,
     })),
   )
 
@@ -796,6 +810,161 @@ const decideStableHistoryWithHash = (
     return { history: after, historyHash: afterHash }
   })
 
+const historyAsyncChunkSize = 256
+
+const historyMaterialEffect = (
+  history: BrokerHistory,
+): Effect.Effect<
+  {
+    readonly schemaVersion: 'bayn.paper-broker-history.v2'
+    readonly fees: FeeActivity[]
+    readonly orders: readonly Record<string, unknown>[]
+    readonly fills: FillActivity[]
+  },
+  HistoryHashFailure
+> =>
+  Effect.gen(function* () {
+    const orderRows = history.orders.rows
+    const fillRows = history.fills
+    const feeRows = history.fees
+    const orders: Record<string, unknown>[] = []
+    for (let start = 0; start < orderRows.length; start += historyAsyncChunkSize) {
+      const end = Math.min(start + historyAsyncChunkSize, orderRows.length)
+      yield* Effect.try({
+        try: () => {
+          for (let index = start; index < end; index++) {
+            const value = orderRows[index]!.value
+            const { observedAt: _observedAt, legs, ...material } = value
+            orders.push({
+              ...material,
+              ...(legs === undefined ? {} : { legs: legs.map(({ observedAt: _legObservedAt, ...leg }) => leg) }),
+            })
+          }
+        },
+        catch: (cause): HistoryHashFailure => ({ _tag: 'HistoryMaterializationFailed', cause }),
+      })
+      if (end < orderRows.length) yield* yieldToEventLoop
+    }
+    const fills: FillActivity[] = []
+    for (let start = 0; start < fillRows.length; start += historyAsyncChunkSize) {
+      const end = Math.min(start + historyAsyncChunkSize, fillRows.length)
+      yield* Effect.try({
+        try: () => {
+          for (let index = start; index < end; index++) fills.push(fillRows[index]!.value)
+        },
+        catch: (cause): HistoryHashFailure => ({ _tag: 'HistoryMaterializationFailed', cause }),
+      })
+      if (end < fillRows.length) yield* yieldToEventLoop
+    }
+    const { sortedOrders, sortedFills, sortedFees } = yield* Effect.try({
+      try: () => {
+        orders.sort((left, right) => compareText(String(left['brokerOrderId']), String(right['brokerOrderId'])))
+        fills.sort((left, right) => compareText(left.activityId, right.activityId))
+        const fees = feeRows
+          .map(({ value }) => value)
+          .sort((left, right) => compareText(left.activityId, right.activityId))
+        return { sortedOrders: orders, sortedFills: fills, sortedFees: fees }
+      },
+      catch: (cause): HistoryHashFailure => ({ _tag: 'HistoryMaterializationFailed', cause }),
+    })
+    return {
+      schemaVersion: 'bayn.paper-broker-history.v2' as const,
+      fees: sortedFees,
+      orders: sortedOrders,
+      fills: sortedFills,
+    }
+  })
+
+const historyHashEffect = (history: BrokerHistory): Effect.Effect<string, HistoryHashFailure> =>
+  historyMaterialEffect(history).pipe(
+    Effect.flatMap((material) =>
+      canonicalHashV1Effect(material).pipe(
+        Effect.mapError((cause): HistoryHashFailure => ({ _tag: 'HistoryCanonicalizationFailed', cause })),
+      ),
+    ),
+  )
+
+const decideStableHistoryWithHashEffect = (
+  before: BrokerHistory,
+  after: BrokerHistory,
+  knownBeforeHash?: string,
+): Effect.Effect<{ readonly history: BrokerHistory; readonly historyHash: string }, ReconciliationError> =>
+  Effect.gen(function* () {
+    const beforeHash =
+      knownBeforeHash ??
+      (yield* historyHashEffect(before).pipe(Effect.mapError((error) => historyHashFailure('before', error))))
+    if (
+      knownBeforeHash === undefined &&
+      (before.orders.rows.length >= historyAsyncChunkSize || before.fills.length >= historyAsyncChunkSize)
+    ) {
+      yield* yieldToEventLoop
+    }
+    const afterHash = yield* historyHashEffect(after).pipe(
+      Effect.mapError((error) => historyHashFailure('after', error)),
+    )
+    if (beforeHash !== afterHash) {
+      return yield* snapshotFailure('HistoryChanged', 'broker history changed during reconciliation')
+    }
+    if (after.orders.rows.length >= historyAsyncChunkSize || after.fills.length >= historyAsyncChunkSize) {
+      yield* yieldToEventLoop
+    }
+    const filledByOrder = new Map<string, bigint>()
+    for (let start = 0; start < after.fills.length; start += historyAsyncChunkSize * 2) {
+      const end = Math.min(start + historyAsyncChunkSize * 2, after.fills.length)
+      for (let index = start; index < end; index++) {
+        const fill = after.fills[index]!.value
+        filledByOrder.set(
+          fill.brokerOrderId,
+          (filledByOrder.get(fill.brokerOrderId) ?? 0n) + BigInt(fill.quantityAtoms),
+        )
+      }
+      if (end < after.fills.length) yield* yieldToEventLoop
+    }
+    const unmatched = new Set(filledByOrder.keys())
+    const checkMember = (member: BrokerOrder, isLeg: boolean): Result.Result<void, ReconciliationError> => {
+      const orderQuantity = BigInt(member.filledQuantityAtoms)
+      const fillQuantity = filledByOrder.get(member.brokerOrderId) ?? 0n
+      if (orderQuantity !== fillQuantity) {
+        return Result.fail(
+          new ReconciliationError({
+            operation: 'snapshot',
+            message: 'broker order quantities and fill activities have not converged',
+            failure: {
+              _tag: 'Snapshot',
+              reason: 'FillActivitiesPending',
+              fillMismatch: {
+                activityRelation: !filledByOrder.has(member.brokerOrderId)
+                  ? FillActivityRelation.NoMatchingFills
+                  : fillQuantity < orderQuantity
+                    ? FillActivityRelation.BelowOrder
+                    : FillActivityRelation.AboveOrder,
+                orderRole: isLeg ? FillMismatchOrderRole.Leg : FillMismatchOrderRole.Order,
+                orderStatus: alpacaOrderStatusToContract(member.status),
+              },
+            },
+          }),
+        )
+      }
+      unmatched.delete(member.brokerOrderId)
+      return Result.succeed(undefined)
+    }
+    for (let start = 0; start < after.orders.rows.length; start += historyAsyncChunkSize * 2) {
+      const end = Math.min(start + historyAsyncChunkSize * 2, after.orders.rows.length)
+      for (let index = start; index < end; index++) {
+        const order = after.orders.rows[index]!.value
+        yield* Effect.fromResult(checkMember(order, false))
+        if (order.legs !== undefined) {
+          for (const leg of order.legs) yield* Effect.fromResult(checkMember(leg, true))
+        }
+      }
+      if (end < after.orders.rows.length) yield* yieldToEventLoop
+    }
+    if (unmatched.size > 0) {
+      return yield* snapshotFailure('FillOrderMissing', 'Broker fill has no order in the complete history')
+    }
+    return { history: after, historyHash: afterHash }
+  })
+
 export const decideStableHistory = (
   before: BrokerHistory,
   after: BrokerHistory,
@@ -828,6 +997,7 @@ export function readBrokerSnapshotOnce(
   previousHistoryHash: string | undefined,
   readFees: Effect.Effect<readonly Observed<FeeActivity>[], BrokerReadError | ReconciliationError> | undefined,
   readOpenOrders: Effect.Effect<ReadResult<readonly BrokerOrder[]>, BrokerReadError>,
+  canSlideHistory?: (estimatedAdditionalReads: number) => Effect.Effect<boolean, BrokerReadError>,
 ): Effect.Effect<
   BrokerSnapshotCapture & { readonly openOrders: ReadResult<readonly BrokerOrder[]> },
   BrokerReadError | ReconciliationError
@@ -844,8 +1014,16 @@ export function readBrokerSnapshotOnce(
     BrokerReadError | ReconciliationError
   > = makeFeePageReader()(read),
   readOpenOrders?: Effect.Effect<ReadResult<readonly BrokerOrder[]>, BrokerReadError>,
+  canSlideHistory?: (estimatedAdditionalReads: number) => Effect.Effect<boolean, BrokerReadError>,
 ) {
   return Effect.gen(function* () {
+    const readBracketSnapshot = () =>
+      readOpenOrders === undefined
+        ? Effect.all({ account: read.account, positions: read.positions }, { concurrency: 2 })
+        : Effect.all(
+            { account: read.account, positions: read.positions, openOrders: readOpenOrders },
+            { concurrency: 3 },
+          )
     const beforeUntil = yield* now
     let before: BrokerHistory
     const pages = pageHints ?? { orders: [] }
@@ -864,29 +1042,68 @@ export function readBrokerSnapshotOnce(
         pageHints !== undefined,
       )).history
     }
-    const { account, positions, ...extra } =
-      readOpenOrders === undefined
-        ? yield* Effect.all({ account: read.account, positions: read.positions }, { concurrency: 2 })
-        : yield* Effect.all(
-            { account: read.account, positions: read.positions, openOrders: readOpenOrders },
-            { concurrency: 3 },
-          )
+    const { account, positions, ...extra } = yield* readBracketSnapshot()
     const afterUntil = yield* now
     // The before evidence, freshly read or retained by the owner, established these boundaries.
     // Overlap the after head with the hinted pages, then verify the entire chain independently.
     const after = yield* readHistory(read, afterUntil, paperActivities, pages, readFees, true, pageHints !== undefined)
-    const { history, historyHash } = yield* Effect.fromResult(
-      decideStableHistoryWithHash(before, after.history, beforeHash),
+    const stable = yield* decideStableHistoryWithHashEffect(before, after.history, beforeHash).pipe(Effect.result)
+    if (Result.isSuccess(stable)) {
+      const { history, historyHash } = stable.success
+      // Project recent-history probes only from the complete, verified after-cut. Retain the actual page's
+      // response evidence, including empty history, instead of issuing independent overlapping HTTP reads.
+      return {
+        snapshot: { account, positions, history },
+        recentOrders: after.recentOrders,
+        recentFills: after.recentFills,
+        pendingCashFeeCount: after.pendingCashFeeCount,
+        historyHash,
+        ...extra,
+      }
+    }
+    const canSlide =
+      previous === undefined &&
+      canSlideHistory !== undefined &&
+      stable.failure.failure?._tag === 'Snapshot' &&
+      stable.failure.failure.reason === 'HistoryChanged'
+    const estimatedSlideReads =
+      (readOpenOrders === undefined ? 2 : 3) +
+      pages.orders.length +
+      1 +
+      after.missingPredecessorReads +
+      (paperActivities?._tag === 'Complete'
+        ? 0
+        : after.fillPageReads + Math.floor(after.history.fees.length / fillsPageSize) + 1)
+    if (!canSlide || !(yield* canSlideHistory(estimatedSlideReads))) return yield* stable.failure
+    // A fresh post-mutation cut can read pre-convergence history before the bracket and converged
+    // history after it. Allow at most one slide while the caller confirms the ticket is unfenced.
+    const afterHash = yield* historyHashEffect(after.history).pipe(
+      Effect.mapError((error) => historyHashFailure('after', error)),
     )
-    // Project recent-history probes only from the complete, verified after-cut. Retain the actual page's
-    // response evidence, including empty history, instead of issuing independent overlapping HTTP reads.
+    yield* Effect.annotateCurrentSpan('broker.history.bracket_slide_used', true).pipe(Effect.ignoreCause)
+    const { account: slidAccount, positions: slidPositions, ...slidExtra } = yield* readBracketSnapshot()
+    const slidAfterUntil = yield* now
+    const slidAfter = yield* readHistory(
+      read,
+      slidAfterUntil,
+      paperActivities,
+      pages,
+      readFees,
+      true,
+      pageHints !== undefined,
+    )
+    const { history, historyHash } = yield* decideStableHistoryWithHashEffect(
+      after.history,
+      slidAfter.history,
+      afterHash,
+    )
     return {
-      snapshot: { account, positions, history },
-      recentOrders: after.recentOrders,
-      recentFills: after.recentFills,
-      pendingCashFeeCount: after.pendingCashFeeCount,
+      snapshot: { account: slidAccount, positions: slidPositions, history },
+      recentOrders: slidAfter.recentOrders,
+      recentFills: slidAfter.recentFills,
+      pendingCashFeeCount: slidAfter.pendingCashFeeCount,
       historyHash,
-      ...extra,
+      ...slidExtra,
     }
   })
 }

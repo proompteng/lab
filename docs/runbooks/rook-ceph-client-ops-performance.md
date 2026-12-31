@@ -591,7 +591,7 @@ separate change.
    - `target_max_misplaced_ratio=0.03`
    - `mgr/balancer/upmap_max_deviation=1`
 1. Add non-default `rook-ceph-block-nbd-canary`.
-1. Leave default `rook-ceph-block` unchanged.
+1. Keep the default `hdd` and existing `rook-ceph-block` classes on KRBD.
 1. Leave live balancer mode at `upmap`, not `upmap-read`.
 
 ## Live Drift Cleanup
@@ -687,8 +687,8 @@ Live evidence captured on 2026-07-07 after the Rook `v1.19.7` / Ceph `v19.2.4` p
 
 This is the important distinction: the blocker is KRBD, not Talos being too old and not the CSI container being
 too old. Ceph's read-primary balancer uses `pg-upmap-primary`, and current Ceph docs state that kernel clients do
-not support those mappings. For this cluster, enabling `upmap-read` while the default `rook-ceph-block` class is
-used by production KRBD mounts can hang or break RBD IO. Do not force `set-require-min-compat-client reef`.
+not support those mappings. For this cluster, enabling `upmap-read` while production mounts use
+KRBD through `hdd` or `rook-ceph-block` can hang or break RBD IO. Do not force `set-require-min-compat-client reef`.
 
 Inventory commands. Select RBD nodeplugin pods by their `app` label and verify the `csi-rbdplugin` container exists before
 running `rbd showmapped`; this avoids silently skipping KRBD inventory when pod names differ across Ceph-CSI/Rook
@@ -725,8 +725,8 @@ done
 Execution plan:
 
 1. Keep live and GitOps balancer mode at `upmap`; this is already valid for luminous/KRBD clients.
-1. Keep `rook-ceph-block` on KRBD as the default. It is faster than NBD in the first canary and backs production
-   DB/Kafka/ClickHouse/registry/Torghut PVCs.
+1. Keep `hdd` as the KRBD default. Existing `rook-ceph-block` DB/Kafka/ClickHouse/registry/Torghut PVCs also
+   use KRBD, which was faster than NBD in the first canary.
 1. Promote `rook-ceph-block-nbd-canary` only to a named userspace class after another canary passes:
    `rook-ceph-block-userspace-rbd-nbd`, non-default, no automatic migration.
 1. Pick exactly one low-risk rebuildable workload that can tolerate PVC recreation. Do not start with Postgres,
@@ -791,11 +791,11 @@ bun run lint:argocd
 After sync:
 
 ```bash
-kubectl get storageclass rook-ceph-block rook-ceph-block-nbd-canary
+kubectl --context galactic-lan -n rook-ceph get storageclass hdd rook-ceph-block rook-ceph-block-nbd-canary
 kubectl get storageclass -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.annotations.storageclass\.kubernetes\.io/is-default-class}{"\n"}{end}'
 kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph -s
 kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph config dump | rg 'mclock_max_capacity|mclock_profile|target_max_misplaced|upmap_max_deviation'
 kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph balancer status --format json
 ```
 
-The default class must remain `rook-ceph-block`. The canary class must not be default.
+Only `hdd` should be the default. Both `rook-ceph-block` and the NBD canary must remain non-default.

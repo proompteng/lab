@@ -67,6 +67,8 @@ internal data class IexQuoteComparison(
   val checkedAtMs: Long,
   val expiresAtMs: Long,
   val times: Map<String, Instant>,
+  val requestedAtMs: Long = checkedAtMs,
+  val subscriptionEpoch: Long? = null,
 )
 
 internal data class LatestMarketDataResponse(
@@ -81,6 +83,8 @@ internal fun decodeLatestMarketData(
   observedAt: Instant,
   maximumAgeMs: Long,
   checkSymbols: Set<String> = emptySet(),
+  checkRequestedAtMs: Long = observedAt.toEpochMilli(),
+  checkSubscriptionEpoch: Long? = null,
 ): LatestMarketDataResponse {
   val root = latestMarketDataJson.parseToJsonElement(body) as? JsonObject ?: error("latest response must be an object")
   val values = root[channel.id] as? JsonObject ?: error("latest response lacks ${channel.id}")
@@ -91,7 +95,7 @@ internal fun decodeLatestMarketData(
       null
     } else {
       require(channel == LatestMarketDataChannel.Quotes && checkSymbols.none { it in symbols })
-      compareIexQuotes(values, checkSymbols, observedAt, maximumAgeMs)
+      compareIexQuotes(values, checkSymbols, observedAt, maximumAgeMs, checkRequestedAtMs, checkSubscriptionEpoch)
     }
   val messages = decodeLatestSamples(values, channel, symbols, observedAt, maximumAgeMs)
   return LatestMarketDataResponse(messages, comparison)
@@ -102,7 +106,11 @@ private fun compareIexQuotes(
   symbols: Set<String>,
   observedAt: Instant,
   maximumAgeMs: Long,
+  requestedAtMs: Long,
+  subscriptionEpoch: Long?,
 ): IexQuoteComparison? {
+  val observedAtMs = observedAt.toEpochMilli()
+  if (requestedAtMs > observedAtMs) return null
   val times =
     symbols.associateWith { symbol ->
       val quote = values[symbol] as? JsonObject ?: return null
@@ -118,7 +126,7 @@ private fun compareIexQuotes(
       if (!utcInstantRegex.matches(sample.timestamp) || !sample.validQuoteValues()) return null
       parseAlpacaEventInstant(sample.timestamp)?.takeUnless { it.isAfter(observedAt) } ?: return null
     }
-  return IexQuoteComparison(observedAt.toEpochMilli(), observedAt.toEpochMilli() + maximumAgeMs, times)
+  return IexQuoteComparison(observedAtMs, requestedAtMs + maximumAgeMs, times, requestedAtMs, subscriptionEpoch)
 }
 
 private fun AlpacaQuote.validQuoteValues(): Boolean = listOf(bidPrice, askPrice, bidSize, askSize).all { it.isFinite() && it >= 0 }
@@ -182,8 +190,12 @@ private fun decodeLatestSamples(
       return@mapNotNull null
     }
     if (message is AlpacaQuote) {
-      require(message.bidPrice <= message.askPrice) { "latest response has a crossed quote" }
-      require(message.bidPrice > 0 && message.askPrice > 0) { "latest response has a zero quote price" }
+      require((message.bidPrice > 0 || message.bidSize == 0.0) && (message.askPrice > 0 || message.askSize == 0.0)) {
+        "latest response has a zero quote price with non-zero size"
+      }
+      require(message.bidPrice == 0.0 || message.askPrice == 0.0 || message.bidPrice <= message.askPrice) {
+        "latest response has a crossed quote"
+      }
     }
     message
   }
@@ -194,7 +206,15 @@ internal class LatestMarketDataPoller(
   private val baseUrl: String,
   private val rest: AlpacaRestClient,
   private val nowMs: () -> Long,
+  private val liveWebsocketEventAtMsByChannel: () -> Map<String, Map<String, Long>>,
 ) {
+  constructor(
+    config: LatestMarketDataConfig,
+    baseUrl: String,
+    rest: AlpacaRestClient,
+    nowMs: () -> Long,
+  ) : this(config, baseUrl, rest, nowMs, { emptyMap() })
+
   private val acknowledged = ConcurrentHashMap<Pair<String, String>, Envelope<JsonElement>>()
 
   private fun symbols(channel: LatestMarketDataChannel): List<String> =
@@ -205,6 +225,25 @@ internal class LatestMarketDataPoller(
     }
 
   private val channels = LatestMarketDataChannel.entries.filter { symbols(it).isNotEmpty() }
+
+  private fun isFreshEventAt(
+    channel: LatestMarketDataChannel,
+    eventAt: Long?,
+    now: Long,
+  ): Boolean {
+    val availableAt = eventAt?.let { if (channel == LatestMarketDataChannel.Bars) it + 60_000 else it }
+    return availableAt != null && now >= availableAt && now - availableAt <= config.maximumAgeMs
+  }
+
+  private fun freshWebsocketSymbols(
+    channel: LatestMarketDataChannel,
+    now: Long,
+  ): Set<String> =
+    liveWebsocketEventAtMsByChannel()[channel.id]
+      .orEmpty()
+      .filterValues { eventAt -> isFreshEventAt(channel, eventAt, now) }
+      .keys
+
   private val status =
     AtomicReference(
       LatestMarketDataCoverage(
@@ -223,14 +262,16 @@ internal class LatestMarketDataPoller(
   fun coverage(): LatestMarketDataCoverage {
     val snapshot = status.get()
     val now = nowMs()
+    val wsEvents = liveWebsocketEventAtMsByChannel()
     return snapshot.copy(
       unavailableSymbols =
         channels.associate { channel ->
+          val wsEventsOnChannel = wsEvents[channel.id].orEmpty()
+          val restEventsOnChannel = snapshot.acknowledgedEventAtMs[channel.id].orEmpty()
           channel.id to
             symbols(channel).filter { symbol ->
-              val eventAt = snapshot.acknowledgedEventAtMs[channel.id]?.get(symbol)
-              val availableAt = eventAt?.let { if (channel == LatestMarketDataChannel.Bars) it + 60_000 else it }
-              availableAt == null || now < availableAt || now - availableAt > config.maximumAgeMs
+              !isFreshEventAt(channel, wsEventsOnChannel[symbol], now) &&
+                !isFreshEventAt(channel, restEventsOnChannel[symbol], now)
             }
         },
     )
@@ -256,16 +297,18 @@ internal class LatestMarketDataPoller(
       channels
         .map { channel ->
           async {
-            val samples = symbols(channel).toSet()
-            val checks =
+            val coveredBeforePoll = freshWebsocketSymbols(channel, nowMs())
+            val samples = symbols(channel).filterNot { it in coveredBeforePoll }.toSet()
+            val checkRequest =
               if (channel == LatestMarketDataChannel.Quotes) {
                 channelFreshness
-                  ?.iexQuoteCheckSymbols(config.maximumAgeMs)
-                  .orEmpty()
-                  .takeIf { samples.size + it.size <= 100 } ?: emptySet()
+                  ?.iexQuoteCheckRequest(config.maximumAgeMs)
+                  ?.takeIf { samples.size + it.symbols.size <= 100 }
               } else {
-                emptySet()
+                null
               }
+            val checks = checkRequest?.symbols.orEmpty()
+            if (samples.isEmpty() && checks.isEmpty()) return@async
             var comparison: IexQuoteComparison? = null
             try {
               val completed =
@@ -276,12 +319,24 @@ internal class LatestMarketDataPoller(
                       parameter("symbols", (samples + checks).joinToString(","))
                     }
                   val observedAt = Instant.ofEpochMilli(nowMs())
-                  val (messages, checked) = decodeLatestMarketData(body, channel, samples, observedAt, config.maximumAgeMs, checks)
+                  val (messages, checked) =
+                    decodeLatestMarketData(
+                      body,
+                      channel,
+                      samples,
+                      observedAt,
+                      config.maximumAgeMs,
+                      checks,
+                      checkRequestedAtMs = checkRequest?.requestedAtMs ?: observedAt.toEpochMilli(),
+                      checkSubscriptionEpoch = checkRequest?.subscriptionEpoch,
+                    )
+                  val coveredAfterPoll = freshWebsocketSymbols(channel, nowMs())
                   val pending =
                     messages.mapNotNull { message ->
                       val envelope =
                         requireNotNull(AlpacaMapper.toEnvelope(message, AlpacaMarketType.EQUITY, "iex", EquityFeed.Iex, sequence))
                           .copy(ingestTs = observedAt, source = LATEST_REST_SOURCE)
+                      if (envelope.symbol in coveredAfterPoll) return@mapNotNull null
                       val key = channel.id to envelope.symbol
                       val previous = acknowledged[key]
                       if (previous != null && (envelope.eventTs.isBefore(previous.eventTs) || envelope.payload == previous.payload)) {
@@ -306,7 +361,9 @@ internal class LatestMarketDataPoller(
             } catch (error: Exception) {
               errors[channel.id] = error.javaClass.simpleName
             } finally {
-              if (channel == LatestMarketDataChannel.Quotes) channelFreshness?.recordQuoteCheck(comparison)
+              if (channel == LatestMarketDataChannel.Quotes) {
+                channelFreshness?.recordQuoteCheck(comparison, checkRequest?.subscriptionEpoch)
+              }
             }
           }
         }.awaitAll()

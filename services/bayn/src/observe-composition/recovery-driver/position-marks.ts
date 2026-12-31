@@ -7,7 +7,7 @@ import {
 import { OrderSide } from '../../execution/contracts'
 import { currentEquityMarketProfile as market } from '../../jev/markets'
 import { JevPurpose } from '../../jev/portfolio'
-import { isJevProtocolV59 } from '../../jev/protocol-features'
+import { usesXenonExecutionParityV2 } from '../../jev/protocol-features'
 import { IntradayQuoteRowSchema } from '../../market-data/intraday/rows'
 import type { AutonomousCyclePassObservation } from '../../runtime-state'
 import { priceNumberToMicros } from '../../strategy/execution-model/fixed-point'
@@ -29,7 +29,7 @@ export const retainPositionMarks = (
     if (waitReason !== 'JEV_POSITION_HELD' || positionHold === undefined) continue
     const { protocol, portfolio, cycleId, source, symbol, observedAt } = positionHold.evidence
     if (
-      !isJevProtocolV59(protocol) ||
+      !usesXenonExecutionParityV2(protocol) ||
       portfolio.purpose !== JevPurpose.Manage ||
       cycleId !== cycle.identity.cycleId ||
       observedAt > observation.observedAt ||
@@ -59,7 +59,12 @@ export const retainPositionMarks = (
       long ? 'bid' : 'ask',
       long ? 'DOWN' : 'UP',
     )
-    if (Result.isFailure(price)) continue
+    const oppositePrice = priceNumberToMicros(
+      Number(long ? q.ask_price : q.bid_price),
+      long ? 'ask' : 'bid',
+      long ? 'UP' : 'DOWN',
+    )
+    if (Result.isFailure(price) || Result.isFailure(oppositePrice)) continue
     const mark = {
       entryId: fill.intentId,
       symbol: q.symbol,
@@ -68,6 +73,7 @@ export const retainPositionMarks = (
       eventAt: q.event_at,
       ingestedAt: q.ingested_at,
       priceMicros: price.success.toString(),
+      oppositePriceMicros: oppositePrice.success.toString(),
       displayedShares: Number(long ? q.bid_size : q.ask_size),
     }
     if (validMark(mark)) marks.push(mark)

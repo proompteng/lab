@@ -75,6 +75,17 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
+              kubernetes.io/metadata.name: feature-flags
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: feature-flags
+              app.kubernetes.io/name: flipt-v2
+      ports:
+        - port: 8080
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
               kubernetes.io/metadata.name: observability
           podSelector:
             matchLabels:
@@ -126,13 +137,6 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: bayn-execution-controller
-      ports:
-        - port: 5432
-          protocol: TCP
-    - from:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: bayn-intraday-shadow
       ports:
         - port: 5432
           protocol: TCP
@@ -221,9 +225,6 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: bayn-broker-feed
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: bayn-intraday-shadow
       ports:
         - port: 3128
           protocol: TCP

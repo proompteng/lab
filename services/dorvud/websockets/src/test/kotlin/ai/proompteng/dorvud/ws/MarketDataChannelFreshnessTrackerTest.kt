@@ -665,4 +665,232 @@ class MarketDataChannelFreshnessTrackerTest {
     now += 181_000
     assertTrue(tracker.iexQuoteCheckSymbols(10_000).isEmpty())
   }
+
+  @Test
+  fun `premarket quiet IEX quotes allow pre-start unacknowledged symbols with exact bounds`() {
+    val subscribedAt = Instant.parse("2026-12-30T13:15:36Z")
+    val nvdaQuoteAt = Instant.parse("2026-12-30T13:51:00Z")
+    val symbols = listOf("AAPL", "AMZN", "GOOGL", "META", "MSFT", "NVDA", "QQQ")
+    val unacked = symbols - "NVDA"
+    var now = subscribedAt.toEpochMilli()
+    val tracker =
+      MarketDataChannelFreshnessTracker(
+        listOf("quotes", "bars"),
+        180_000,
+        120_000,
+        { now },
+        AlpacaMarketType.EQUITY,
+        equityFeed = EquityFeed.Iex,
+      )
+    tracker.recordSubscriptionByChannel(mapOf("quotes" to symbols, "bars" to listOf("SPY")))
+    now = nvdaQuoteAt.toEpochMilli()
+    tracker.recordProviderEvent("quotes", "NVDA")
+    tracker.recordKafkaSuccess("quotes", "NVDA", tracker.recordSerializedEvent("quotes", "NVDA"), nvdaQuoteAt)
+
+    now = nvdaQuoteAt.toEpochMilli() + 749_571L
+    tracker.recordProviderEvent("bars", "SPY")
+    tracker.recordKafkaSuccess("bars", "SPY", tracker.recordSerializedEvent("bars", "SPY"))
+
+    assertEquals(symbols.toSet(), tracker.iexQuoteCheckSymbols(10_000))
+    val preStart = subscribedAt.minusNanos(1)
+    val baseTimes = unacked.associateWith { preStart } + ("NVDA" to nvdaQuoteAt)
+    tracker.recordQuoteCheck(IexQuoteComparison(now, now + 10_000, baseTimes))
+    val quiet = tracker.snapshot().single { it.channel == "quotes" }
+    assertTrue(quiet.ready, quiet.toString())
+    assertEquals("market_data_channel_provider_quiet", quiet.reason)
+    assertEquals(749_571L, quiet.lagMs)
+    assertEquals(1, quiet.observedSymbolCount)
+    assertEquals(0, quiet.freshSymbolCount)
+    assertEquals(unacked, quiet.missingSymbols)
+
+    for (badTime in listOf(subscribedAt, subscribedAt.plusNanos(1))) {
+      tracker.recordQuoteCheck(IexQuoteComparison(now, now + 10_000, baseTimes + ("AAPL" to badTime)))
+      assertFalse(tracker.snapshot().single { it.channel == "quotes" }.ready, "unacked time=$badTime")
+    }
+    for (badAcked in listOf(nvdaQuoteAt.minusNanos(1), nvdaQuoteAt.plusNanos(1))) {
+      tracker.recordQuoteCheck(IexQuoteComparison(now, now + 10_000, baseTimes + ("NVDA" to badAcked)))
+      assertFalse(tracker.snapshot().single { it.channel == "quotes" }.ready, "acked time=$badAcked")
+    }
+
+    now = Instant.parse("2026-12-30T14:30:00Z").toEpochMilli()
+    tracker.recordProviderEvent("bars", "SPY")
+    tracker.recordKafkaSuccess("bars", "SPY", tracker.recordSerializedEvent("bars", "SPY"))
+    tracker.recordQuoteCheck(IexQuoteComparison(now, now + 10_000, baseTimes))
+    assertTrue(tracker.iexQuoteCheckSymbols(10_000).isEmpty())
+    assertFalse(tracker.snapshot().single { it.channel == "quotes" }.ready)
+  }
+
+  @Test
+  fun `zero of seven cold start admits premarket quiet proof after warmup and fails closed without it`() {
+    val subscribedAt = Instant.parse("2026-12-30T13:15:36Z")
+    val symbols = listOf("AAPL", "AMZN", "GOOGL", "META", "MSFT", "NVDA", "QQQ")
+    val warmupMs = 120_000L
+    val prefetchMs = 10_000L
+    var now = subscribedAt.toEpochMilli()
+    val tracker =
+      MarketDataChannelFreshnessTracker(
+        listOf("quotes", "bars"),
+        180_000,
+        warmupMs,
+        { now },
+        AlpacaMarketType.EQUITY,
+        equityFeed = EquityFeed.Iex,
+      )
+    tracker.recordSubscriptionByChannel(mapOf("quotes" to symbols, "bars" to listOf("SPY")))
+
+    now = subscribedAt.toEpochMilli() + warmupMs - prefetchMs - 1
+    assertTrue(tracker.iexQuoteCheckSymbols(prefetchMs).isEmpty())
+    assertEquals("market_data_channel_gate_inactive", tracker.snapshot().single { it.channel == "quotes" }.reason)
+
+    now = subscribedAt.toEpochMilli() + warmupMs - prefetchMs
+    assertEquals(symbols.toSet(), tracker.iexQuoteCheckSymbols(prefetchMs))
+
+    now = subscribedAt.toEpochMilli() + warmupMs
+    val missingProof = tracker.snapshot().single { it.channel == "quotes" }
+    assertFalse(missingProof.ready)
+    assertEquals("market_data_channel_missing_kafka_success", missingProof.reason)
+
+    val preStartTimes = symbols.associateWith { subscribedAt.minusNanos(1) }
+    tracker.recordQuoteCheck(IexQuoteComparison(now, now + 10_000, preStartTimes))
+    assertFalse(tracker.snapshot().single { it.channel == "quotes" }.ready)
+    assertEquals("market_data_channel_missing_kafka_success", tracker.snapshot().single { it.channel == "quotes" }.reason)
+
+    tracker.recordProviderEvent("bars", "SPY")
+    tracker.recordKafkaSuccess("bars", "SPY", tracker.recordSerializedEvent("bars", "SPY"))
+    val quiet = tracker.snapshot().single { it.channel == "quotes" }
+    assertTrue(quiet.ready, quiet.toString())
+    assertEquals("market_data_channel_provider_quiet", quiet.reason)
+    assertEquals(null, quiet.latestKafkaSuccessAtMs)
+    assertEquals(null, quiet.lagMs)
+    assertEquals(0, quiet.observedSymbolCount)
+    assertEquals(0, quiet.freshSymbolCount)
+    assertEquals(symbols, quiet.missingSymbols)
+
+    now += 10_001L
+    assertFalse(tracker.snapshot().single { it.channel == "quotes" }.ready)
+    assertEquals("market_data_channel_missing_kafka_success", tracker.snapshot().single { it.channel == "quotes" }.reason)
+  }
+
+  @Test
+  fun `in-flight delivery and delivery failures reject premarket quiet proof`() {
+    val subscribedAt = Instant.parse("2026-12-30T13:15:36Z")
+    val ackedAt = Instant.parse("2026-12-30T13:20:00Z")
+    val preStart = subscribedAt.minusNanos(1)
+
+    fun newTracker(nowMs: () -> Long): MarketDataChannelFreshnessTracker {
+      val tracker =
+        MarketDataChannelFreshnessTracker(
+          listOf("quotes", "bars"),
+          180_000,
+          0,
+          nowMs,
+          AlpacaMarketType.EQUITY,
+          equityFeed = EquityFeed.Iex,
+        )
+      tracker.recordSubscriptionByChannel(mapOf("quotes" to listOf("AAPL", "NVDA"), "bars" to listOf("SPY")))
+      return tracker
+    }
+
+    val actions: List<(MarketDataChannelFreshnessTracker, String) -> Unit> =
+      listOf(
+        { t, sym -> t.recordProviderEvent("quotes", sym) },
+        { t, sym -> t.recordSerializedEvent("quotes", sym) },
+        { t, sym -> t.recordDeliveryFailure("quotes", sym) },
+      )
+    for (target in listOf("AAPL", "NVDA")) {
+      for ((idx, action) in actions.withIndex()) {
+        var now = subscribedAt.toEpochMilli()
+        val tracker = newTracker { now }
+        now = ackedAt.toEpochMilli()
+        tracker.recordProviderEvent("quotes", "NVDA")
+        tracker.recordKafkaSuccess("quotes", "NVDA", tracker.recordSerializedEvent("quotes", "NVDA"), ackedAt)
+        now = ackedAt.toEpochMilli() + 200_000
+        tracker.recordProviderEvent("bars", "SPY")
+        tracker.recordKafkaSuccess("bars", "SPY", tracker.recordSerializedEvent("bars", "SPY"))
+        tracker.recordQuoteCheck(IexQuoteComparison(now, now + 10_000, mapOf("AAPL" to preStart, "NVDA" to ackedAt)))
+        assertTrue(tracker.snapshot().single { it.channel == "quotes" }.ready, "target=$target action=$idx setup")
+
+        action(tracker, target)
+        assertTrue(tracker.iexQuoteCheckSymbols(10_000).isEmpty(), "target=$target action=$idx check")
+        assertFalse(tracker.snapshot().single { it.channel == "quotes" }.ready, "target=$target action=$idx ready")
+      }
+    }
+  }
+
+  @Test
+  fun `duplicate ack partial resubscribe clear and prior-session bars respect subscription epochs`() {
+    val t0 = Instant.parse("2026-12-30T13:15:36Z")
+    val t1 = Instant.parse("2026-12-30T13:20:00Z")
+    var now = t0.toEpochMilli()
+    val tracker =
+      MarketDataChannelFreshnessTracker(
+        listOf("quotes", "bars"),
+        180_000,
+        0,
+        { now },
+        AlpacaMarketType.EQUITY,
+        equityFeed = EquityFeed.Iex,
+      )
+    tracker.recordSubscriptionByChannel(mapOf("quotes" to listOf("AAPL", "QQQ"), "bars" to listOf("SPY")))
+    now = t0.toEpochMilli() + 5_000
+    // Duplicate ack preserves original subscription timestamp for both symbols.
+    tracker.recordSubscriptionByChannel(mapOf("quotes" to listOf("AAPL", "QQQ"), "bars" to listOf("SPY")))
+    now = t0.toEpochMilli() + 200_000
+    tracker.recordProviderEvent("bars", "SPY")
+    tracker.recordKafkaSuccess("bars", "SPY", tracker.recordSerializedEvent("bars", "SPY"))
+    tracker.recordQuoteCheck(
+      IexQuoteComparison(now, now + 10_000, mapOf("AAPL" to t0.minusNanos(1), "QQQ" to t0.minusNanos(1))),
+    )
+    assertTrue(tracker.snapshot().single { it.channel == "quotes" }.ready)
+
+    // Duplicate ack must preserve the earlier t0 bound so a quote at t0+1s is still rejected.
+    tracker.recordQuoteCheck(
+      IexQuoteComparison(now, now + 10_000, mapOf("AAPL" to t0.plusSeconds(1), "QQQ" to t0.minusNanos(1))),
+    )
+    assertFalse(tracker.snapshot().single { it.channel == "quotes" }.ready)
+
+    // Re-applying identical symbols preserves the valid proof.
+    tracker.recordQuoteCheck(
+      IexQuoteComparison(now, now + 10_000, mapOf("AAPL" to t0.minusNanos(1), "QQQ" to t0.minusNanos(1))),
+    )
+    tracker.recordSubscriptionByChannel(mapOf("quotes" to listOf("AAPL", "QQQ"), "bars" to listOf("SPY")))
+    assertTrue(tracker.snapshot().single { it.channel == "quotes" }.ready)
+
+    // Partial unsubscribe clears the stale proof, then re-subscribe advances only QQQ.
+    tracker.recordSubscriptionByChannel(mapOf("quotes" to listOf("AAPL"), "bars" to listOf("SPY")))
+    assertFalse(tracker.snapshot().single { it.channel == "quotes" }.ready)
+    now = t1.toEpochMilli()
+    tracker.recordSubscriptionByChannel(mapOf("quotes" to listOf("AAPL", "QQQ"), "bars" to listOf("SPY")))
+    now = t1.toEpochMilli() + 1_000
+    tracker.recordProviderEvent("bars", "SPY")
+    tracker.recordKafkaSuccess("bars", "SPY", tracker.recordSerializedEvent("bars", "SPY"))
+    tracker.recordQuoteCheck(
+      IexQuoteComparison(now, now + 10_000, mapOf("AAPL" to t0.minusNanos(1), "QQQ" to t1.minusNanos(1))),
+    )
+    assertTrue(tracker.snapshot().single { it.channel == "quotes" }.ready)
+
+    tracker.recordQuoteCheck(
+      IexQuoteComparison(now, now + 10_000, mapOf("AAPL" to t0, "QQQ" to t1.minusNanos(1))),
+    )
+    assertFalse(tracker.snapshot().single { it.channel == "quotes" }.ready)
+
+    tracker.recordQuoteCheck(
+      IexQuoteComparison(now, now + 10_000, mapOf("AAPL" to t0.minusNanos(1), "QQQ" to t1)),
+    )
+    assertFalse(tracker.snapshot().single { it.channel == "quotes" }.ready)
+
+    // Prior-session bars scalar timestamps must not satisfy quiet proof after reconnect.
+    now = t1.toEpochMilli() + 5_000
+    tracker.recordProviderEvent("bars", "SPY")
+    tracker.recordKafkaSuccess("bars", "SPY", tracker.recordSerializedEvent("bars", "SPY"))
+    now += 1_000
+    tracker.clearSubscription()
+    now += 1_000
+    val reconnectAt = Instant.ofEpochMilli(now)
+    tracker.recordSubscriptionByChannel(mapOf("quotes" to listOf("AAPL", "QQQ"), "bars" to listOf("SPY")))
+    tracker.recordQuoteCheck(
+      IexQuoteComparison(now, now + 10_000, mapOf("AAPL" to reconnectAt.minusNanos(1), "QQQ" to reconnectAt.minusNanos(1))),
+    )
+    assertFalse(tracker.snapshot().single { it.channel == "quotes" }.ready)
+  }
 }

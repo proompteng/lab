@@ -700,8 +700,8 @@ describe('Alpaca read transport telemetry', () => {
       isCalendar: false,
       query: historyQuery,
       timeoutMs: 30_000,
-      deadlineMs: 15_000,
-      calls: 2,
+      deadlineMs: 23_000,
+      calls: 3,
       failureKind: 'transport',
     },
     {

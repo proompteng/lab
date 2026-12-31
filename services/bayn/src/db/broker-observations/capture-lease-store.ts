@@ -1,9 +1,15 @@
 import { Effect, Result, Schema } from 'effect'
 
+/**
+ * Bounded hold keeping competing captures from bumping `quota_generation` between
+ * recording a protection-release proof and staging its close plan.
+ */
+export const protectionReleaseDispatchGraceMs = 2_000
+
 import { BrokerReadError, BrokerReadErrorKind } from '../../broker/alpaca/failures'
 import { mutationConsistencyDelayMs } from '../../broker/alpaca/model'
 import {
-  decodeObservedBrokerSnapshot,
+  decodeObservedBrokerSnapshotEffect,
   observationUnavailable,
   observedBrokerState,
   requireSettledCashFees,
@@ -17,13 +23,14 @@ import type { ProtectionReadAllowance } from '../../broker/alpaca/poll-budget'
 import type { BrokerStateVersion } from '../../execution/broker-state-cache'
 import { IntentState } from '../../execution/contracts'
 import { acquireExecutionWriterFence } from '../../execution/writer-fence'
-import { canonicalJsonWithHashV1Result } from '../../hash'
+import { yieldToEventLoop } from '../../event-loop-yield'
+import { canonicalJsonWithHashV1Effect } from '../../hash'
 import { UtcInstantSchema, strictParseOptions } from '../../schemas'
 import { withObservedStage } from '../../telemetry'
 import { currentUtcInstant } from '../../time'
 import type { ValkeyCache } from '../../valkey-cache'
 import { unreconciledCashFeeCount } from '../fee-posting'
-import { ClosureDocumentPaths, jsonbText, jsonbTimestamptz, jsonbValue } from '../jsonb-paths'
+import { ClosureDocumentPaths, jsonbInteger, jsonbText, jsonbTimestamptz, jsonbValue } from '../jsonb-paths'
 import { brokerReconciliationVersionMatches } from '../reconciliation/risk-context'
 import type { BrokerPayloadCache } from './payload-cache'
 import {
@@ -93,6 +100,67 @@ const decodeLatestProjection = Schema.decodeUnknownEffect(
   ),
   strictParseOptions,
 )
+
+const protectionReleaseProofStillLive = (sql: BrokerObservationStoreContext['sql']) => sql`
+  (
+    (
+      SELECT r.reconciliation_id
+      FROM reconciliations r
+      WHERE r.account_id = owner.account_id
+      ORDER BY r.reconciled_at DESC, r.reconciliation_id COLLATE "C" DESC
+      LIMIT 1
+    ) = (pending.evidence ->> 'baselineReconciliationId')
+    AND NOT EXISTS (
+      SELECT 1 FROM broker_events be
+      WHERE be.account_id = owner.account_id
+        AND be.observed_at >= (pending.evidence ->> 'baselineReconciledAt')::timestamptz
+        AND (
+          (
+            be.event_kind <> 'ORDER'
+            AND (
+              be.observed_at > (pending.evidence ->> 'baselineReconciledAt')::timestamptz
+              OR be.occurred_at > (pending.evidence ->> 'baselineReconciledAt')::timestamptz
+            )
+          )
+          OR EXISTS (
+            SELECT 1 FROM fills f
+            LEFT JOIN accounting_receipts ar ON ar.broker_event_id = f.event_id AND ar.intent_id = f.intent_id
+            WHERE f.event_id = be.event_id
+              AND f.account_id = be.account_id
+              AND (
+                be.observed_at > (pending.evidence ->> 'baselineReconciledAt')::timestamptz
+                OR be.occurred_at > (pending.evidence ->> 'baselineReconciledAt')::timestamptz
+                OR ar.recorded_at IS NULL
+                OR ar.recorded_at > (pending.evidence #>> '{readback,command,requestedAt}')::timestamptz
+                OR be.occurred_at > (pending.evidence #>> '{readback,checkedAt}')::timestamptz
+                OR be.observed_at > (pending.evidence #>> '{readback,checkedAt}')::timestamptz
+                OR be.occurred_at > (pending.evidence #>> '{readback,root,evidence,observedAt}')::timestamptz
+              )
+          )
+        )
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM broker_activity_events bae
+      WHERE bae.account_id = owner.account_id
+        AND bae.recorded_at > (pending.evidence ->> 'baselineReconciledAt')::timestamptz
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM broker_source_events bse
+      LEFT JOIN broker_source_event_projections bsep USING (account_id, event_id)
+      WHERE bse.account_id = owner.account_id
+        AND bse.recorded_at >= (pending.evidence ->> 'baselineReconciledAt')::timestamptz
+        AND (
+          bse.event_kind <> 'TradeUpdate'
+          OR bsep.fill_event_id IS NOT NULL
+          OR (bsep.outcome IS NOT NULL AND bsep.outcome <> 'PROJECTED')
+          OR (
+            bsep.outcome IS NULL
+            AND COALESCE(bse.notification ->> 'frameJson', '') !~ '"event"[[:space:]]*:[[:space:]]*"(canceled|pending_cancel)"'
+          )
+        )
+    )
+  )
+`
 
 const requireSettled = (pending: boolean) =>
   pending
@@ -179,6 +247,7 @@ export const makeCaptureLeaseStore = (
             SELECT max(mutation.occurred_at) + ${mutationConsistencyDelayMs} * interval '1 millisecond'
             FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
             WHERE intent.account_id = broker_observations.account_id
+              AND NOT ${readOnlyTerminalSubmitRecovery(sql)}
           ),
           (
             SELECT max(admitted_at) + ${mutationConsistencyDelayMs} * interval '1 millisecond'
@@ -189,27 +258,95 @@ export const makeCaptureLeaseStore = (
             SELECT max(requested_at) + ${mutationConsistencyDelayMs} * interval '1 millisecond'
             FROM native_protection_cancel_commands
             WHERE account_id = broker_observations.account_id
+          ),
+          (
+            SELECT max(observed_at) + ${mutationConsistencyDelayMs} * interval '1 millisecond'
+            FROM native_protection_cancel_receipts
+            WHERE account_id = broker_observations.account_id
           )
         ) AS next_poll_not_before,
         clock_timestamp() AS checked_at FROM broker_observations
       WHERE account_id = ${accountId} AND source_revision = ${sourceRevision}
     ), pending_protection AS (
-      SELECT max(active.deadline) AS deadline FROM owner
-      JOIN autonomous_cycles AS cycle ON cycle.account_id = owner.account_id AND cycle.state = 'ACTIVE'
-      JOIN intents AS intent ON intent.account_id = owner.account_id AND intent.cycle_id = cycle.cycle_id
-      JOIN autonomous_cycle_paper_closures AS closure ON closure.cycle_id = cycle.cycle_id
-      JOIN protection_release_proofs AS proof
-        ON proof.proof_id = ${jsonbText('closure.document', ClosureDocumentPaths.protectionCloseProofId)}
-      JOIN risk_decisions AS risk ON risk.decision_id = intent.risk_decision_id AND risk.intent_id = intent.intent_id
-      CROSS JOIN LATERAL (SELECT LEAST(closure.expires_at, risk.expires_at,
-        ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.submissionCutoffAt)},
-        ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.commitDeadlineAt)}
-      ) AS deadline) AS active
-      WHERE intent.state = ${IntentState.IoStarted}
-        AND ${jsonbValue('closure.document', ClosureDocumentPaths.orderedIntentIds)} = jsonb_build_array(intent.intent_id)
-        AND owner.source_revision IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationSourceRevision}')
-        AND owner.quota_generation IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationQuotaGeneration}')::bigint
-        AND active.deadline > execution_account_commit_now(owner.account_id)
+      SELECT max(pending.deadline) AS deadline FROM (
+        SELECT LEAST(closure.expires_at, risk.expires_at,
+          ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.submissionCutoffAt)},
+          COALESCE(
+            GREATEST(
+              ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.commitDeadlineAt)},
+              ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.protectionCloseCheckedAt)}
+                + ${jsonbInteger('closure.document', ClosureDocumentPaths.strategyProtocolMaximumQuoteAgeMs)} * interval '1 millisecond'
+            ),
+            ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.commitDeadlineAt)}
+          )
+        ) AS deadline,
+        proof.evidence AS evidence
+        FROM owner
+        JOIN autonomous_cycles AS cycle ON cycle.account_id = owner.account_id AND cycle.state = 'ACTIVE'
+        JOIN intents AS intent ON intent.account_id = owner.account_id AND intent.cycle_id = cycle.cycle_id
+        JOIN autonomous_cycle_paper_closures AS closure ON closure.cycle_id = cycle.cycle_id
+        JOIN protection_release_proofs AS proof
+          ON proof.proof_id = ${jsonbText('closure.document', ClosureDocumentPaths.protectionCloseProofId)}
+        JOIN risk_decisions AS risk ON risk.decision_id = intent.risk_decision_id AND risk.intent_id = intent.intent_id
+        WHERE intent.state = ${IntentState.IoStarted}
+          AND ${jsonbValue('closure.document', ClosureDocumentPaths.orderedIntentIds)} = jsonb_build_array(intent.intent_id)
+          AND owner.source_revision IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationSourceRevision}')
+          AND owner.quota_generation IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationQuotaGeneration}')::bigint
+        UNION ALL
+        SELECT active.deadline, proof.evidence AS evidence
+        FROM owner
+        JOIN autonomous_cycles AS cycle ON cycle.account_id = owner.account_id AND cycle.state = 'ACTIVE'
+        JOIN protection_release_close_plans AS plan ON plan.cycle_id = cycle.cycle_id
+        JOIN protection_release_proofs AS proof ON proof.proof_id = plan.proof_id
+        CROSS JOIN LATERAL (
+          SELECT LEAST(
+            ${jsonbTimestamptz('plan.document', ClosureDocumentPaths.expiresAt)},
+            ${jsonbTimestamptz('plan.document', ClosureDocumentPaths.firstDeltaRiskDecisionExpiresAt)},
+            ${jsonbTimestamptz('plan.document', ClosureDocumentPaths.submissionCutoffAt)},
+            COALESCE(
+              GREATEST(
+                ${jsonbTimestamptz('plan.document', ClosureDocumentPaths.commitDeadlineAt)},
+                ${jsonbTimestamptz('plan.document', ClosureDocumentPaths.protectionCloseCheckedAt)}
+                  + ${jsonbInteger('plan.document', ClosureDocumentPaths.strategyProtocolMaximumQuoteAgeMs)} * interval '1 millisecond'
+              ),
+              ${jsonbTimestamptz('plan.document', ClosureDocumentPaths.commitDeadlineAt)}
+            )
+          ) AS deadline
+        ) AS active
+        WHERE NOT EXISTS (SELECT 1 FROM autonomous_cycle_paper_closures c WHERE c.cycle_id = cycle.cycle_id)
+          AND owner.source_revision IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationSourceRevision}')
+          AND owner.quota_generation IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationQuotaGeneration}')::bigint
+        UNION ALL
+        SELECT active.deadline, proof.evidence AS evidence
+        FROM owner
+        JOIN autonomous_cycles AS cycle ON cycle.account_id = owner.account_id AND cycle.state = 'ACTIVE'
+        JOIN intents AS intent ON intent.account_id = owner.account_id AND intent.cycle_id = cycle.cycle_id
+        JOIN native_protection_cancel_commands AS cmd
+          ON cmd.intent_id = intent.intent_id AND cmd.account_id = intent.account_id AND cmd.exit_target IS NOT NULL
+        JOIN protection_release_proofs AS proof
+          ON proof.intent_id = cmd.intent_id AND proof.broker_order_id = cmd.broker_order_id AND proof.requested_at = cmd.requested_at
+        CROSS JOIN LATERAL (
+          SELECT LEAST(
+            cycle.execution_close_at,
+            COALESCE(
+              GREATEST(
+                (cmd.exit_target #>> '{commitDeadlineAt}')::timestamptz,
+                (proof.evidence #>> '{readback,checkedAt}')::timestamptz
+                  + (cmd.exit_target #>> '{evidence,protocol,maximumQuoteAgeMs}')::integer * interval '1 millisecond'
+              ),
+              (cmd.exit_target #>> '{commitDeadlineAt}')::timestamptz
+            ),
+            (proof.evidence #>> '{readback,checkedAt}')::timestamptz + ${protectionReleaseDispatchGraceMs} * interval '1 millisecond'
+          ) AS deadline
+        ) AS active
+        WHERE NOT EXISTS (SELECT 1 FROM autonomous_cycle_paper_closures c WHERE c.cycle_id = cycle.cycle_id)
+          AND NOT EXISTS (SELECT 1 FROM protection_release_close_plans p WHERE p.proof_id = proof.proof_id)
+          AND owner.source_revision IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationSourceRevision}')
+          AND owner.quota_generation IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationQuotaGeneration}')::bigint
+      ) AS pending
+      CROSS JOIN owner
+      WHERE pending.deadline > execution_account_commit_now(owner.account_id)
+        AND ${protectionReleaseProofStillLive(sql)}
     ), claimed AS (
       INSERT INTO broker_observation_captures (account_id, capture_id, generation)
       SELECT account_id, ${captureId}, generation + 1 FROM owner CROSS JOIN pending_protection
@@ -257,6 +394,67 @@ export const makeCaptureLeaseStore = (
       ),
     )
 
+  const captureClaimCte = (ticket: BrokerObservationTicket) => sql`
+    capture_claim AS MATERIALIZED (
+      SELECT
+        claimed_at,
+        claimed_at - ${mutationConsistencyDelayMs} * interval '1 millisecond' AS mutation_cutoff_at
+      FROM broker_observation_captures
+      WHERE account_id = ${accountId} AND generation = ${ticket.generation}
+    )`
+
+  const ticketUnfencedConditions = (ticket: BrokerObservationTicket) => sql`
+      account_id = ${accountId} AND source_revision = ${sourceRevision} AND generation = ${ticket.generation}
+        AND (poll_started_at IS NULL OR poll_started_at <= ${ticket.startedAt}::timestamptz)
+        AND NOT COALESCE((
+          SELECT true FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
+          WHERE intent.account_id = ${accountId}
+            AND mutation.occurred_at >= (SELECT mutation_cutoff_at FROM capture_claim)
+            AND NOT ${readOnlyTerminalSubmitRecovery(sql)}
+          ORDER BY mutation.occurred_at DESC LIMIT 1
+        ), false)
+        AND NOT EXISTS (
+          SELECT 1 FROM jev_be30_commands
+          WHERE account_id = ${accountId}
+            AND admitted_at >= (SELECT mutation_cutoff_at FROM capture_claim)
+        )
+        AND NOT COALESCE((
+          SELECT max(requested_at) FROM native_protection_cancel_commands
+          WHERE account_id = ${accountId}
+        ) >= (SELECT mutation_cutoff_at FROM capture_claim), false)
+        AND NOT COALESCE((
+          SELECT max(observed_at) FROM native_protection_cancel_receipts
+          WHERE account_id = ${accountId}
+        ) >= (SELECT mutation_cutoff_at FROM capture_claim), false)
+        AND NOT COALESCE((
+          SELECT max(observed_at) FROM broker_events
+          WHERE account_id = ${accountId}
+        ) > ${ticket.startedAt}::timestamptz, false)
+        AND NOT COALESCE((
+          SELECT max(recorded_at) FROM broker_source_events
+          WHERE account_id = ${accountId}
+        ) > (SELECT claimed_at FROM capture_claim), false)
+        AND NOT COALESCE((
+          SELECT max(recorded_at) FROM broker_activity_events
+          WHERE account_id = ${accountId}
+        ) > (SELECT claimed_at FROM capture_claim), false)`
+
+  const isTicketUnfenced = (ticket: BrokerObservationTicket): Effect.Effect<boolean, BrokerReadError> =>
+    runBrokerObservationStore(
+      sql`
+        WITH ${captureClaimCte(ticket)}
+        SELECT EXISTS (
+          SELECT 1 FROM broker_observations
+          WHERE ${ticketUnfencedConditions(ticket)}
+        ) AS unfenced
+      `.pipe(
+        Effect.flatMap(
+          Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ unfenced: Schema.Boolean })]), strictParseOptions),
+        ),
+        Effect.map(([row]) => row.unfenced),
+      ),
+    )
+
   const publish = (
     ticket: BrokerObservationTicket,
     value: ObservedBrokerSnapshot,
@@ -265,7 +463,7 @@ export const makeCaptureLeaseStore = (
   ) =>
     runBrokerObservationStore(
       Effect.gen(function* () {
-        const decoded = decodeObservedBrokerSnapshot(value)
+        const decoded = yield* decodeObservedBrokerSnapshotEffect(value)
         if (Result.isFailure(decoded))
           return yield* observationUnavailable(
             'Broker observation cannot be published because decoding failed',
@@ -274,15 +472,18 @@ export const makeCaptureLeaseStore = (
         yield* validateObservedBrokerSnapshot(value, accountId, yield* currentUtcInstant, maximumAgeMs)
         if (value.startedAt !== ticket.startedAt)
           return yield* observationUnavailable('Broker poll start does not match its durable ticket')
-        const { body: snapshotJson, hash: snapshotHash } = yield* Effect.fromResult(
-          canonicalJsonWithHashV1Result(value),
-        )
+        const {
+          body: snapshotJson,
+          hash: snapshotHash,
+          byteLength: snapshotBytes,
+        } = yield* canonicalJsonWithHashV1Effect(value)
+        if (snapshotBytes >= 65_536) yield* yieldToEventLoop
         const state = { snapshotHash, state: observedBrokerState(value) }
-        const { body: stateJson, hash: stateHash } = yield* Effect.fromResult(canonicalJsonWithHashV1Result(state))
+        const { body: stateJson, hash: stateHash, byteLength: stateBytes } = yield* canonicalJsonWithHashV1Effect(state)
         const ttlMs = Math.floor(maximumAgeMs - (Date.parse(yield* currentUtcInstant) - Date.parse(value.observedAt)))
         yield* Effect.annotateCurrentSpan({
-          'bayn.broker.snapshot_bytes': Buffer.byteLength(snapshotJson),
-          'bayn.broker.state_bytes': Buffer.byteLength(stateJson),
+          'bayn.broker.snapshot_bytes': snapshotBytes,
+          'bayn.broker.state_bytes': stateBytes,
         })
         // Publish acknowledged immutable payloads before exposing their durable fenced references.
         const snapshotKey = yield* Effect.fromResult(payloads.payloadKey('snapshot', snapshotHash))
@@ -292,49 +493,15 @@ export const makeCaptureLeaseStore = (
           { key: stateKey, value: stateJson, ttlMs },
         ])
         const rows = yield* sql`
-      WITH published AS (
+      WITH ${captureClaimCte(ticket)}, published AS (
       UPDATE broker_observations SET available = true, poll_started_at = ${value.startedAt}::timestamptz,
         observed_at = ${value.observedAt}::timestamptz, completed_at = ${value.completedAt}::timestamptz,
         snapshot_hash = ${snapshotHash}, state_hash = ${stateHash},
-        notification_fence_at = (SELECT claimed_at FROM broker_observation_captures
-          WHERE account_id = ${accountId} AND generation = ${ticket.generation}),
+        notification_fence_at = (SELECT claimed_at FROM capture_claim),
         protection_read_expires_at = to_timestamp(${protectionAllowance?.expiresAtMs ?? null}::double precision / 1000.0),
         protection_read_cost_ms = ${protectionAllowance?.requestCostMs ?? null}::integer,
         next_poll_not_before = to_timestamp(${nextPollNotBeforeMs}::double precision / 1000.0)
-      WHERE account_id = ${accountId} AND source_revision = ${sourceRevision} AND generation = ${ticket.generation}
-        AND (poll_started_at IS NULL OR poll_started_at <= ${ticket.startedAt}::timestamptz)
-        AND NOT EXISTS (
-          SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
-          WHERE intent.account_id = ${accountId}
-            AND mutation.occurred_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= (
-              SELECT claimed_at FROM broker_observation_captures
-              WHERE account_id = ${accountId} AND generation = ${ticket.generation}
-            )
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM jev_be30_commands
-          WHERE account_id = ${accountId}
-            AND admitted_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= (
-              SELECT claimed_at FROM broker_observation_captures
-              WHERE account_id = ${accountId} AND generation = ${ticket.generation}
-            )
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM native_protection_cancel_commands
-          WHERE account_id = ${accountId}
-            AND requested_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= (
-              SELECT claimed_at FROM broker_observation_captures
-              WHERE account_id = ${accountId} AND generation = ${ticket.generation}
-            )
-        )
-        AND NOT EXISTS (SELECT 1 FROM broker_events WHERE account_id = ${accountId}
-          AND observed_at > ${ticket.startedAt}::timestamptz)
-        AND NOT EXISTS (SELECT 1 FROM broker_source_events WHERE account_id = ${accountId}
-          AND recorded_at > (SELECT claimed_at FROM broker_observation_captures
-            WHERE account_id = ${accountId} AND generation = ${ticket.generation}))
-        AND NOT EXISTS (SELECT 1 FROM broker_activity_events WHERE account_id = ${accountId}
-          AND recorded_at > (SELECT claimed_at FROM broker_observation_captures
-            WHERE account_id = ${accountId} AND generation = ${ticket.generation}))
+      WHERE ${ticketUnfencedConditions(ticket)}
       RETURNING account_id
       )
       UPDATE broker_observation_captures SET settled = true
@@ -346,7 +513,11 @@ export const makeCaptureLeaseStore = (
       }),
     )
 
-  const failed = (ticket: BrokerObservationTicket, nextPollNotBeforeMs: number) =>
+  const failed = (
+    ticket: BrokerObservationTicket,
+    nextPollNotBeforeMs: number,
+    protectionAllowance?: ProtectionReadAllowance,
+  ) =>
     runBrokerObservationStore(
       sql`
     WITH failed AS (
@@ -354,6 +525,12 @@ export const makeCaptureLeaseStore = (
       available = CASE WHEN generation = ${ticket.generation} THEN false ELSE available END,
       poll_started_at = CASE WHEN generation = ${ticket.generation} THEN ${ticket.startedAt}::timestamptz ELSE poll_started_at END,
       completed_at = CASE WHEN generation = ${ticket.generation} THEN NULL ELSE completed_at END,
+      protection_read_expires_at = CASE WHEN protection_read_claim_id IS NULL
+        THEN to_timestamp(${protectionAllowance?.expiresAtMs ?? null}::double precision / 1000.0)
+        ELSE protection_read_expires_at END,
+      protection_read_cost_ms = CASE WHEN protection_read_claim_id IS NULL
+        THEN ${protectionAllowance?.requestCostMs ?? null}::integer
+        ELSE protection_read_cost_ms END,
       next_poll_not_before = to_timestamp(${nextPollNotBeforeMs}::double precision / 1000.0)
     WHERE account_id = ${accountId} AND source_revision = ${sourceRevision} AND quota_generation = ${ticket.generation}
     RETURNING account_id
@@ -406,10 +583,14 @@ export const makeCaptureLeaseStore = (
                   SELECT 1 FROM jev_be30_commands
                   WHERE account_id = ${accountId} AND admitted_at >= poll_started_at
                 )
-                OR EXISTS (
-                  SELECT 1 FROM native_protection_cancel_commands
-                  WHERE account_id = ${accountId} AND requested_at >= poll_started_at
-                )
+                OR COALESCE((
+                  SELECT max(requested_at) FROM native_protection_cancel_commands
+                  WHERE account_id = ${accountId}
+                ) >= poll_started_at, false)
+                OR COALESCE((
+                  SELECT max(observed_at) FROM native_protection_cancel_receipts
+                  WHERE account_id = ${accountId}
+                ) >= poll_started_at, false)
               ) AS "newerMutation",
               rejected IS NULL AND COALESCE((SELECT max(observed_at) FROM broker_events
                 WHERE account_id = ${accountId}) > completed_at, false) AS "newerBrokerEvent",
@@ -460,6 +641,67 @@ export const makeCaptureLeaseStore = (
           return yield* observationUnavailable('Broker observation rejected: stale-observation')
         return { ...row, pending: false }
       }).pipe(withObservedStage('bayn.broker.observation.fence', { dependency: 'postgresql' })),
+    )
+
+  const isSnapshotAvailable = (snapshotHash: string) =>
+    runBrokerObservationStore(
+      Effect.gen(function* () {
+        const now = yield* currentUtcInstant
+        const [row] = yield* sql`
+          SELECT EXISTS (
+            SELECT 1 FROM broker_observations
+            WHERE ${freshAvailableProjection(ctx, snapshotHash, now)}
+          ) AS available
+        `.pipe(
+          Effect.flatMap(
+            Schema.decodeUnknownEffect(
+              Schema.Tuple([Schema.Struct({ available: Schema.Boolean })]),
+              strictParseOptions,
+            ),
+          ),
+        )
+        return row.available
+      }),
+    )
+
+  const isMutationRefreshCovered = (snapshotHash: string) =>
+    runBrokerObservationStore(
+      Effect.gen(function* () {
+        const now = yield* currentUtcInstant
+        const [row] = yield* sql`
+          SELECT EXISTS (
+            SELECT 1 FROM broker_observations
+            WHERE ${freshAvailableProjection(ctx, snapshotHash, now)}
+              AND notification_fence_at IS NOT NULL
+              AND NOT EXISTS (
+                SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
+                WHERE intent.account_id = ${accountId}
+                  AND mutation.occurred_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+                  AND NOT ${readOnlyTerminalSubmitRecovery(sql)}
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM jev_be30_commands
+                WHERE account_id = ${accountId}
+                  AND admitted_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM native_protection_cancel_commands
+                WHERE account_id = ${accountId}
+                  AND requested_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM native_protection_cancel_receipts
+                WHERE account_id = ${accountId}
+                  AND observed_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+              )
+          ) AS covered
+        `.pipe(
+          Effect.flatMap(
+            Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ covered: Schema.Boolean })]), strictParseOptions),
+          ),
+        )
+        return row.covered
+      }),
     )
 
   const isReconciliationCurrent = (cut: BrokerObservationCut, version: BrokerStateVersion) =>
@@ -546,10 +788,13 @@ export const makeCaptureLeaseStore = (
   return {
     activate,
     begin,
+    isTicketUnfenced,
     publish,
     failed,
     interrupt: recoverUnfinished,
     invalidate,
+    isSnapshotAvailable,
+    isMutationRefreshCovered,
     isReconciliationCurrent,
     read,
     readForReconciliation,

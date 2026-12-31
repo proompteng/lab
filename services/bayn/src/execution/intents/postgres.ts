@@ -7,9 +7,10 @@ import { isSqlError } from 'effect/sql/SqlError'
 import type { Fragment } from 'effect/sql/Statement'
 import { JevPurpose } from '../../jev/portfolio'
 import { JevExitReason, type JevExitTarget } from '../../jev/exit'
+import { recordedExitAuthorization } from '../../db/jev-exit-advice-postgres'
 import { onlyOpeningEntryFills } from '../../db/xenon-opening'
-import { DecisionDocumentPaths, jsonbText } from '../../db/jsonb-paths'
-import { v59EquityPolicyHash } from '../../jev/protocol-schema'
+import { DecisionDocumentPaths, jsonbText, jsonbValue } from '../../db/jsonb-paths'
+import { reconciledXenonEquityPolicyHashes } from '../../jev/protocol-schema'
 import { MutationOperation, type CancelReceipt } from '../../broker/alpaca-mutations/model'
 import { canonicalHashV1Result } from '../../hash'
 
@@ -52,6 +53,21 @@ import {
 
 const decodeIntentIdResult = Schema.decodeUnknownResult(Sha256, strictParseOptions)
 
+const exitAdviceAuthorization = (sql: PgClient.PgClient, target: JevExitTarget | undefined) => {
+  if (target?.reason !== JevExitReason.JevExitAdvice) return sql`true`
+  const trigger = target.evidence.trigger
+  if (trigger.reason !== JevExitReason.JevExitAdvice || trigger.advice.decision.subreason === null) return sql`false`
+  const facts = canonicalHashV1Result(trigger.advice.facts)
+  if (Result.isFailure(facts)) return sql`false`
+  return recordedExitAuthorization(sql, {
+    ...trigger.advice,
+    cycleId: target.cycleId,
+    entryDecisionHash: target.entryDecisionHash,
+    factsHash: facts.success,
+    subreason: trigger.advice.decision.subreason,
+  })
+}
+
 // Keep protection on other holdings while an earlier release still has inventory.
 // The command survives a lost acknowledgement. Its owner can retry, and protective
 // stops, hard holding deadlines and mandatory liquidation do not wait behind it.
@@ -61,6 +77,7 @@ const scheduledReleaseGuard = (sql: PgClient.PgClient, target: JevExitTarget | u
     !(
       target.reason === JevExitReason.XenonPhaseClose ||
       target.reason === JevExitReason.XenonRebalance ||
+      target.reason === JevExitReason.JevExitAdvice ||
       (target.reason === JevExitReason.MaximumHold && target.evidence.maximumHoldExitAt !== undefined)
     )
   )
@@ -900,6 +917,7 @@ const makeStore = Effect.gen(function* () {
         WHERE i.intent_id = ${intentId} AND i.protection IS NOT NULL
           AND ${openingGuard ?? sql`${!unmatched}`}
           AND (${scheduledReleaseGuard(sql, exitTarget)})
+          AND (${exitAdviceAuthorization(sql, exitTarget)})
           AND ${observedAt}::timestamptz <= clock.admitted_at
           AND latest.observed_at <= clock.admitted_at
           AND latest.side = CASE
@@ -909,8 +927,10 @@ const makeStore = Effect.gen(function* () {
           AND (${exitTarget === undefined} OR (i.cycle_id = ${exitTarget?.cycleId ?? null}
             AND EXISTS (SELECT 1 FROM autonomous_cycle_shadow_decisions d WHERE d.cycle_id = i.cycle_id
               AND d.decision_hash = ${exitTarget?.entryDecisionHash ?? null}
-              AND (${!unmatched} OR ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ${v59EquityPolicyHash})
-              AND d.document #> '{strategyDecision,exitPolicy}' = ${portfolio?.purpose === JevPurpose.Manage ? JSON.stringify(portfolio.exitPolicy) : null}::jsonb)
+              AND (${!unmatched} OR ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ANY(${reconciledXenonEquityPolicyHashes}::text[]))
+              AND d.document #> '{strategyDecision,exitPolicy}' = ${portfolio?.purpose === JevPurpose.Manage ? JSON.stringify(portfolio.exitPolicy) : null}::jsonb
+              AND ${jsonbValue('d.document', DecisionDocumentPaths.strategyFeatureFlags)}
+                  IS NOT DISTINCT FROM ${portfolio?.purpose === JevPurpose.Manage && portfolio.entryFeatureFlags !== undefined ? JSON.stringify(portfolio.entryFeatureFlags) : null}::jsonb)
             AND i.account_id = ${exitTarget?.evidence.portfolio.brokerState.account.accountId ?? null}
             AND i.symbol = ${exitTarget?.symbols[0] ?? null}
             AND ${exitTarget?.observedAt ?? observedAt}::timestamptz <= ${observedAt}::timestamptz

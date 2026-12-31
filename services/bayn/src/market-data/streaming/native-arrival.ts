@@ -8,7 +8,7 @@ import type { KafkaBootstrapEvidence } from './bootstrap'
 import { StreamingSnapshotEvidenceSchema } from './evidence-schema'
 import { HistoricalMarketArrivalSchema, type HistoricalMarketArrival } from './historical'
 import type { KafkaConsumedRecord } from './kafka'
-import { MarketSourcesSchema, type MarketSources } from './raw-events'
+import { expectedKafkaRecordValue, marketSourceForTopic, MarketSourcesSchema, type MarketSources } from './raw-events'
 import { captureKafkaTransport, CaptureDisposition } from './transport-evidence'
 
 export class NativeArrivalCaptureError extends Data.TaggedError('NativeArrivalCaptureError')<{
@@ -130,9 +130,9 @@ export interface NativeArrivalChunkBounds {
 const maxChunkUncompressedBytes = 4 * 1024 * 1024
 const minGzipChunkSize = 64 * 1024
 
-// Compress regular 256 KiB batches more densely. Oversized records need the fast path to
-// drain the bounded staging queue during a burst.
-const gzipLevel = (bytes: number) => (bytes <= 512 * 1024 ? 5 : 1)
+// Compress batches up to 1 MiB at level 6 to cut compressed queue, WAL, and TOAST footprint.
+// Larger outlier records (> 1 MiB) keep the level-1 fast path to drain staging during bursts.
+const gzipLevel = (bytes: number) => (bytes <= 1024 * 1024 ? 6 : 1)
 
 // Node's default 16 KiB zlib chunkSize splits a single 256 KiB chunk into 3-12 sequential libuv
 // round-trips through the main event loop; sizing chunkSize to the chunk completes compression
@@ -351,7 +351,11 @@ export const decodeNativeArrivalChunk = (chunk: NativeArrivalChunk, epoch: Nativ
             rawBytes.toString('base64') !== record.rawValueBase64 ||
             sha256(rawBytes) !== record.receipt.rawValueSha256 ||
             rawBytes.byteLength !== record.receipt.rawByteLength ||
-            rawBytes.toString('utf8') !== record.record.value)
+            expectedKafkaRecordValue(
+              rawBytes,
+              marketSourceForTopic(epoch.sources, record.record.topic),
+              record.record.topic,
+            ) !== record.record.value)
       )
         return yield* Result.fail(
           new NativeArrivalCaptureError({ message: 'Native arrival lost its bytes, epoch, sequence or timing' }),

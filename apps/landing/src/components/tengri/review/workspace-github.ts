@@ -42,7 +42,7 @@ async function exchangeCalls(account: ReviewAccount, calls: GitHubCall[], signal
     AbortSignal.timeout(15_000),
   )
   if (session.creationId !== creationId || session.attached)
-    throw new Error('Couldn’t start an isolated GitHub CLI session.')
+    throw new Error('Couldn’t open a connection to GitHub. Try again.')
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(43_000)])
   try {
     const ticket = await runTengriAction<TengriTerminalTicket>(
@@ -58,7 +58,7 @@ async function exchangeCalls(account: ReviewAccount, calls: GitHubCall[], signal
       new Error(
         calls.some((c) => c.method)
           ? 'Connection lost. Check GitHub before resubmitting your feedback.'
-          : 'Workspace GitHub disconnected. Try again.',
+          : 'GitHub disconnected. Try again.',
       )
     let stop = () => socket.close()
     try {

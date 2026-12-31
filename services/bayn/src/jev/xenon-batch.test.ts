@@ -122,6 +122,7 @@ test('continuing a v58 window requires matching protected sibling inventory and 
     { authorityGenerationHash: '3'.repeat(64) },
     { symbol: 'TSLA' },
     { protectionIntentIds: ['4'.repeat(64)] },
+    { waterfillAllocatedQuantityAtoms: '500000000' },
   ]) {
     expect(await load({ ...fill, ...invalid })).toMatchObject({
       _tag: 'Failure',
@@ -130,6 +131,18 @@ test('continuing a v58 window requires matching protected sibling inventory and 
   }
   const { observation } = Result.getOrThrow(await load(fill))
   expect(observation.payload.xenonFilledSymbols).toEqual([symbol])
+  expect(observation.payload.xenonFilledWaterfillQuantities).toBeUndefined()
+  const waterfillLoaded = Result.getOrThrow(await load({ ...fill, waterfillAllocatedQuantityAtoms: quantityAtoms }))
+  expect(waterfillLoaded.observation.payload.xenonFilledWaterfillQuantities).toEqual({ [symbol]: quantityAtoms })
+  const waterfillBatch = nativeJevDecisionEvidence({ observation: waterfillLoaded.observation, protocol })
+  expect(
+    Result.isSuccess(
+      reproduceJevTradingSignalBatch(
+        structuredClone(waterfillLoaded.observation.payload),
+        structuredClone(waterfillBatch.batchPlan),
+      ),
+    ),
+  ).toBeTrue()
   const { batchPlan } = nativeJevDecisionEvidence({ observation, protocol })
   expect(batchPlan.candidates.find((c) => c.symbol === symbol)).toMatchObject({
     reason: JevEntryExclusion.ConcurrentPositionOccupied,

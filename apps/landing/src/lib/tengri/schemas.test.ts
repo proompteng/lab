@@ -15,6 +15,18 @@ function rejects(input: unknown) {
 }
 
 describe('Tengri BFF action schema', () => {
+  test('workspace version checks require the exact workspace and cannot supply a target image', () => {
+    const action = {
+      action: 'workspace-versions',
+      agentId: 'agent-test',
+      workspaceUid: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    }
+    accepts(action)
+    rejects({ ...action, workspaceUid: undefined })
+    rejects({ ...action, agentId: '../other' })
+    rejects({ ...action, image: 'another' })
+  })
+
   test('scopes active-run reads to a validated conversation without changing workspace reads', () => {
     const action = { action: 'active-codex-runs', agentId: 'agent-test' } as const
     expect(tengriActionSchema.parse(action)).toEqual(action)
@@ -28,20 +40,16 @@ describe('Tengri BFF action schema', () => {
     rejects({ ...action, ownerHash: 'other' })
   })
 
-  test('power settings enforce integer idle limits and reject modes that retain RAM', () => {
-    const action = { action: 'update-power-settings', agentId: 'agent-test' }
-    for (const idleTimeoutMinutes of [0, 5, 60, 1440]) {
-      accepts({ ...action, power: { idleTimeoutMinutes } })
-    }
-    for (const idleTimeoutMinutes of [-1, 0.5, 1441, '60', null]) {
-      rejects({ ...action, power: { idleTimeoutMinutes } })
-    }
-    rejects({ ...action, power: { sleepMode: 'hibernate', idleTimeoutMinutes: 60 } })
-    rejects({
-      ...action,
-      power: { idleTimeoutMinutes: 60, ownerHash: 'other' },
-    })
+  test('opens only an identified workspace and rejects retired power controls', () => {
+    const ids = { agentId: 'agent-test', operationId: crypto.randomUUID(), workspaceUid: crypto.randomUUID() }
+    accepts({ action: 'start-agent', ...ids })
+    rejects({ action: 'start-agent', ...ids, workspaceUid: undefined })
+    rejects({ action: 'start-agent', ...ids, running: false })
+    rejects({ action: 'sleep-agent', ...ids })
+    rejects({ action: 'resume-agent', ...ids })
+    rejects({ action: 'update-power-settings', agentId: ids.agentId, power: { idleTimeoutMinutes: 60 } })
   })
+
   test('accepts model options when creating threads or sending turns and rejects invalid choices', () => {
     for (const action of [
       { action: 'create-thread', agentId: 'agent-test' },

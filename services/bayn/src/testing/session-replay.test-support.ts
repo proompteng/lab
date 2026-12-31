@@ -96,15 +96,16 @@ const inference = Layer.mergeAll(
   }),
 )
 
-const evaluate = ({ plan, source }: PreparedJevBatch) =>
+const evaluate = (batch: PreparedJevBatch) =>
   Effect.gen(function* () {
+    const { plan } = batch
     const dispatches = plan.candidates.flatMap((entry) =>
       entry.status === JevCandidatePlanStatus.Requested
         ? [Result.getOrThrow(makeJevDispatch({ request: entry.request, claimedAt: now() }))]
         : [],
     )
     assert.equal(dispatches.length, scenario === 'first' ? 0 : scenario === 'late' ? 3 : 4, 'Jev requests')
-    const { result } = yield* evaluateAdmittedJevBatch({ plan, dispatches, result: null }, source.payload).pipe(
+    const { result } = yield* evaluateAdmittedJevBatch({ plan, dispatches, result: null }, batch).pipe(
       Effect.provide(inference),
     )
     assert.ok(result)
@@ -154,7 +155,13 @@ const replay = Effect.gen(function* () {
     assert.equal(manifest.tradeCount, screened, 'trade coverage')
     assert.equal(manifest.quoteCount, screened, 'quote coverage')
     assert.equal(manifest.streaming.features.length, screened, 'rolling feature coverage')
-    if (manifest.streaming.technical?.features.length !== screened) {
+    // The feed publishes a completed SPY bar for the benchmark as well as every candidate.
+    const expectedTechnical = [...(manifest.candidateSymbols ?? []), 'SPY'].sort()
+    assert.equal(expectedTechnical.length, screened + 1)
+    const observedTechnical = manifest.streaming.technical?.features
+      .map((receipt) => receipt.value.material.symbol)
+      .sort()
+    if (observedTechnical?.length !== expectedTechnical.length) {
       const { technicalFeatures, technicalRejections } = cut.projection
       console.error('Technical replay at decision cut', {
         scenario,
@@ -168,7 +175,7 @@ const replay = Effect.gen(function* () {
         lastRejection: technicalRejections.at(-1)?.reason,
       })
     }
-    assert.equal(manifest.streaming.technical?.features.length, screened, 'technical feature coverage')
+    assert.deepEqual(observedTechnical, expectedTechnical, 'candidate and benchmark technical feature coverage')
     const portfolio = Result.getOrThrow(flatJevPortfolioAt(observedAt, accountId))
     const observation = Result.getOrThrow(
       makeOwnedJevObservation({

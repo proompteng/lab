@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 pub const CPU_MILLIS: u32 = 4_000;
 pub const MEMORY_MIB: u32 = 8_192;
 pub const WORKSPACE_GIB: u32 = 32;
-pub const IDLE_MINUTES: i64 = 60;
 
 #[derive(CustomResource, Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[kube(
@@ -29,10 +28,7 @@ pub struct MicroVMSpec {
     pub image: String,
     pub architecture: MicroVMArchitecture,
     pub resources: MicroVMResources,
-    #[serde(default)]
-    pub power: MicroVMPowerSettings,
     pub created_at: String,
-    pub idle_deadline: String,
     #[serde(default)]
     pub slot: Option<MicroVMSlot>,
 }
@@ -50,22 +46,8 @@ pub struct MicroVMSlot {
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 pub enum MicroVMDesiredState {
     Running,
+    /// Stopped slot during enrollment, authorization fencing or removal. This value is persisted.
     Sleeping,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct MicroVMPowerSettings {
-    /// Zero disables automatic sleep. Manual sleep remains available.
-    pub idle_timeout_minutes: u32,
-}
-
-impl Default for MicroVMPowerSettings {
-    fn default() -> Self {
-        Self {
-            idle_timeout_minutes: IDLE_MINUTES as u32,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]

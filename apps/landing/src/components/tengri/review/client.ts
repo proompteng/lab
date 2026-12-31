@@ -31,7 +31,7 @@ function unwrap(result: GitHubResult) {
 export async function connectWorkspace(account: ReviewAccount, signal: AbortSignal) {
   const profile = unwrap((await workspaceGitHub(account, [{ endpoint: 'user' }], signal))[0])
   const viewer = z.object({ id: z.number().int(), login: z.string().min(1) }).parse(profile)
-  if (String(viewer.id) !== account.userId) throw new Error('Your GitHub CLI account changed. Connect again.')
+  if (String(viewer.id) !== account.userId) throw new Error('Your GitHub account changed. Connect again.')
   return { ...account, login: viewer.login }
 }
 
@@ -232,7 +232,7 @@ export function reviewClient(pr: PullRequest, account?: ReviewConnection) {
     },
     labels: (signal: AbortSignal) => pages(source, 'labels', signal),
     async submit(pull: PullDetails, feedback: Feedback, signal: AbortSignal) {
-      if (!account) throw new Error('Connect workspace GitHub to post.')
+      if (!account) throw new Error('Connect to GitHub to post.')
       const call = feedbackCall(pr, pull, feedback)
       unwrap((await workspaceGitHub(account, [call], signal))[0])
     },

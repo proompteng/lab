@@ -72,11 +72,11 @@ again. A Ready pod, journal activity, or a recorded `turn/start` result does not
 
 `authorization_required` retains the run identity and waits for **Reconnect** or Stop from the current signed-in
 session. Both controls update authority for the existing run. `needs_reconciliation` retains the same identity and
-backs off to one observation per minute. Neither state releases its conversation or sleep pin. A durable rejection
+backs off to one observation per minute. Neither state releases its conversation or run pin. A durable rejection
 recorded before the native request was sent lets the existing workflow settle and release both pins.
 If the operation records a kernel boot ID and the retained guest now has a different boot ID, reconciliation can
 settle an unconfirmed outcome after reading native history and receipts. The original operation remains in the
-journal and cannot be resent. The conversation and sleep pins can be released so the user can continue in the same
+journal and cannot be resent. The conversation and run pins can be released so the user can continue in the same
 chat. The runner records the same proof for older receipts when it replaces the guest binary after reaping the VMM.
 When item history is unavailable, Nanoagent checks the exact thread for a missing native rollout. A temporary history
 failure leaves the original run protected.
@@ -91,7 +91,7 @@ the normal release and test replay against the previous worker first. Record the
 IDs, exact workspace/home/operation binding, and dispatch command count. Pause only the affected invocation, read
 back `Paused` or `Suspended`, then resume the same invocation on the explicit replacement deployment ID. Prefer
 the durable workflow to settle its own run and release its pins. Verify the original invocation and journal remain,
-the dispatch count is unchanged, and the exact conversation claim and sleep pin are released after settlement.
+the dispatch count is unchanged, and the exact conversation claim and run pin are released after settlement.
 The [Restate versioning procedure](https://docs.restate.dev/services/versioning#pause-invocations-and-resume-on-a-new-deployment)
 preserves journaled results across compatible deployments.
 
@@ -104,7 +104,7 @@ receipts cannot be recovered after confirmed VMM termination, an authorized inci
 3. Use versioned state updates to mark the existing snapshot failed with the known turn and an explicit statement
    that external effects remain unconfirmed. Preserve other state; never fabricate a native completion receipt.
 4. Remove only its exact conversation claim and Stop record with a state-version check. Remove only its run ID
-   from the MicroVM sleep pin using UID/resource-version preconditions.
+   from the MicroVM run pin using UID/resource-version preconditions.
 5. Read back the retained journal, single dispatch, terminal snapshot, other conversation claims, home identity and
    native history. Preserve the user's unfinished files. Then register the replacement worker.
 
@@ -210,26 +210,20 @@ credentials, or guest bootstrap tokens.
 profile is 4 vCPU, 8 GiB RAM, and 32 GiB home. A completed create or resume means the resume hook passed filesystem,
 PTY, and initialized-Codex checks. Preparing or exhausted capacity returns an explicit error.
 
-Manual sleep and `spec.power.idleTimeoutMinutes` use the same snapshot operation. The default idle timeout is 60
-minutes, whole minutes through 1440 are allowed, and zero disables automatic sleep. Sleep closes streams, freezes root
-and home, saves a full generation, flushes backing files, reaps Firecracker, and evicts snapshot file pages before
-acknowledgement. Root edits, shell processes, Codex state, and home files resume from that snapshot. Scheduler memory
-requests stay reserved; resident guest RAM is released.
+Workspaces keep running when idle, including after the browser closes. No power setting or idle deadline
+is required. Upgrading removes those fields from the served CRD and ignores old values. Reconciliation clears
+legacy idle reservations with a UID and resource-version check, preserving active runs. A workspace stopped
+under the previous policy opens on its next authenticated visit, subject to Ofz authorization and capacity.
+The desktop reuses the existing workspace, files and chats. It never retries a pending deletion automatically.
 
-Power & Sleep settings save immediately when the timeout menu changes. Background Codex reads and event-stream
-reconnects, terminal heartbeats, and empty terminal frames do not reset the idle clock. Their control-admission CAS
-still excludes an already claimed sleep. User commands, terminal input/output, active foreground shell jobs, and active
-agent work keep the workspace awake, and a resumed or recovered workspace receives its full configured idle interval
-after becoming `Ready` (and after the final durable run pin clears). An accepted durable run remains a sleep inhibitor
-until it reaches a terminal state. A timeout update replaces the old deadline atomically. If automatic sleep has already
-claimed the running workspace, the update fails rather than reporting a saved timeout while the committed sleep proceeds;
-resume before retrying. Human sessions use a 2-hour idle timeout and 12-hour absolute cap aligned across Ofz, Keycloak,
+Human sessions use a 2-hour idle timeout and 12-hour absolute cap aligned across Ofz, Keycloak,
 and the BFF, with live terminal input renewing active sessions and passive/background checks excluded from renewal.
 
 A temporary authorization veto pauses an active workspace without clearing its running intent. Execution stays
 stopped while permission is denied; a fresh Ofz permit is required before the saved snapshot resumes automatically.
-Quarantine, explicit sleep and committed idle sleep still clear running intent. The desktop distinguishes the temporary
-pause from sleep and refreshes its state without sending a lifecycle command.
+Quarantine and deletion can still clear running intent. The desktop waits for access to return.
+The runner still saves snapshots for infrastructure operations. It closes streams, freezes and flushes disks,
+saves a full generation, reaps Firecracker and evicts snapshot pages. Scheduler capacity stays reserved.
 
 The journal consumes a snapshot before vCPUs run. A failed save can recover only its still-live guest. A failed restore,
 changed disk/image/kernel/CPU identity, lost active runner, or missing Pod retains the claim and home for fenced recovery.
@@ -269,9 +263,9 @@ Deletion first records authenticated VMM stop proof on the MicroVM. Then it dele
 owned disks/token/Lease with UID and resourceVersion preconditions, and removes the finalizer. The durable stop receipt
 lets cleanup retry after the Pod has disappeared. A receipt for another Pod UID never authorizes deletion.
 
-Claimed slots keep their image during releases and ordinary sleep. Unused old-image slots are reserved with a Lease
+Claimed slots keep their image during releases and snapshot restores. Unused old-image slots are reserved with a Lease
 CAS, stopped, and retired with the same proof-before-deletion rule. Fresh replacements never inherit another owner's
-memory, home, token, or snapshot. Sleeping homes still occupy one of the six owner slots. No other owner is evicted.
+memory, home, token, or snapshot. Stopped workspaces still occupy one of the six owner slots. No other owner is evicted.
 
 ### Replacing a claimed guest while retaining its home
 
@@ -285,11 +279,11 @@ old memory snapshot.
    no other main native workflow occupies its publisher concurrency before taking the workspace offline.
    Finish active work and reconcile uncertain external effects.
    An idle browser, a transcript, or a sleeping snapshot alone does not establish that work completed.
-2. Finish authenticated workspace sleep, or verify that normal automatic Sleep has completed. Require desired and
-   observed Sleep, the reaped Firecracker process, and no other storage writer. A sleeping journal must name the exact
+2. Prevent new starts during the maintenance window and use authorized Ofz runtime control to stop execution.
+   Require desired and observed `Sleeping`, the reaped Firecracker process, and no other storage writer. A sleeping journal must name the exact
    runtime claim. A prepared vacant journal must have a positive snapshot generation, no runtime claim, and the same
    MicroVM and Lease allocation, image, Pod and home identities. It does not prove native execution acceptance.
-   Accept only an absent activity pin or `idle-sleep/<exact runtime epoch>`; another pin blocks the migration.
+   Require the activity pin to be absent. Allow reconciliation to clear any retired idle reservation first.
    Require all Restate run and control invocations to be terminal. Capture a fresh baseline after work finishes:
    MicroVM, Lease, Pod and PVC UIDs; filesystem UUID; representative file hashes; and native conversation identities.
 3. Record the Tengri Application's UID, source, and sync policy. Confirm its owning ApplicationSet preserves
@@ -318,7 +312,7 @@ old memory snapshot.
 9. Verify the new slot and registered Restate worker, then complete the upstream Tengri verification and downstream
    Proompteng promotion. Resume through authenticated Ofz lifecycle control. Read back the unchanged filesystem UUID,
    retained files and conversations. Exercise run recovery, approval, cancellation, worker replacement, and active-run
-   sleep exclusion before reopening normal work.
+   accounting before reopening normal work.
 
 After product acceptance, verify that no competing unqualified native publisher is active, then restore
 `TENGRI_PREPARED_SLOT_GUEST_API_VERSION` to the qualified source's guest API protocol for normal delivery. Keep the
@@ -485,7 +479,8 @@ Guest connection p95 above 300 ms requires at least five observations in fifteen
 An idle histogram does not establish responsiveness. Correlate these timings with the Ceph read/queue alerts
 and browser measurements before attributing a stall to a specific layer.
 
-For a missing slot Pod, inspect its Lease, MicroVM, and original home PVC. Follow the fenced recovery procedure above
+For a missing slot Pod, inspect its Lease, MicroVM, and original home PVC. Follow the
+[retained-home recovery procedure](#missing-slot-pod-after-a-full-shutdown)
 before resetting a binding. Pod absence alone does not prove that its former storage writer stopped. Preserve the
 original MicroVM and PVC UIDs, owner grants, and files. Critical Tengri alerts use the existing `notify: email` route.
 
@@ -518,23 +513,25 @@ curl --fail --silent --show-error \
 cargo fmt --manifest-path services/tengri/Cargo.toml --check
 cargo clippy --manifest-path services/tengri/Cargo.toml --locked --all-targets -- -D warnings
 cargo test --manifest-path services/tengri/Cargo.toml --locked --all-targets
+bash services/tengri/test-runtime.sh
 bash services/tengri/test-rpc-interop.sh
 kustomize build argocd/applications/tengri > /tmp/tengri-rendered.yaml
 kustomize build argocd/applications/tengri-devices > /tmp/tengri-devices-rendered.yaml
-shellcheck services/tengri/network.sh services/tengri/test-kvm*.sh
+shellcheck services/tengri/network.sh
 bun run lint:argocd
 ```
 
-The isolated KVM runner preserves JSON timing results, host test logs, and Firecracker logs before removing its own
-private container and volumes. Its real-guest test checks same-shell/file continuity, current owner/epoch, host SVID
-rotation, and snapshot page eviction. Routine image publication gates on three real sleep/resume cycles per
-architecture, with every resume below one second. A three-minute first sleep exercises renewal beyond the previous
-host certificate lifetime. The manual `Tengri images` workflow input `kvm_samples=50` runs the longer performance
-qualification. Smoke receipts have `validationMode: smoke` and a null p95; they do not establish a latency
-distribution. This boundary excludes BFF authentication, real Kubernetes latency, raw PVC
-allocation, fresh-creation distribution, and six concurrent guests. Those exclusions remain acceptance requirements,
-not inferred successes. Measure at least 50 fresh prepared creations and 50 cold-cache resumes through the authenticated
-product path before claiming p95 below one second. Report sleep duration separately.
+The [image workflow](../../.github/workflows/tengri-images.yml) verifies builds and paired boot artifacts.
+It does not exercise a live guest. Confirm that reopening the desktop preserves the workspace, files and chat
+history. If a workspace was stopped under the old idle policy, check that an authorized visit opens it directly.
+Do not stop a running workspace to test this.
+
+For isolated KVM acceptance, check ownership, file continuity, certificate rotation and memory release.
+Save the timings and logs from the guest and host. Remove only the test's private container and volumes.
+
+Measure at least 50 fresh prepared creations and 50 cold-cache resumes through the authenticated desktop
+before claiming p95 below one second. Include authentication, Kubernetes and storage allocation. Report
+creation and recovery times separately. Also verify that six guests can run at once.
 
 Use [the chat acceptance contract](agent-chat.md) for authenticated account, turn/event, approval, editor, and preview
 proof. Infrastructure health, unit tests, or a fast Firecracker API call do not establish usable end-to-end latency.
@@ -558,3 +555,130 @@ age-based Lease stealing is allowed.
 For stuck deletion, inspect the current slot binding, stop receipt, exact Pod UID, home UID, and remaining assets.
 Do not remove the finalizer or claim while VMM termination or writer exclusivity is unproven. Repair the owning source
 and repeat the same operation rather than hiding failure or substituting a new disk.
+
+### Missing slot Pod after a full shutdown
+
+Use this procedure for an explicitly approved **cold restart on the existing home** when the enrolled
+image is unchanged. The old RAM session is lost. A 404 from the slot API and `SnapshotLifecycleFailed`
+can persist even when Argo reports the controller healthy. An image migration follows the separate
+enrollment procedure above. Never run a publisher to repair a lost Pod.
+
+#### Establish custody before a write
+
+1. Stop lifecycle requests. Check for activity pins, outstanding control operations and accepted runs.
+   Reconcile any uncertain external effects before proceeding. Preserve the desired state. A sleeping
+   workspace needs separate authority to run.
+2. In a private directory outside the checkout, save the MicroVM, Lease, old Pod identity, PVC, PV,
+   controller Deployment and Argo Application. Verify SHA-256 on readback. The Lease is named for the
+   slot. Match its holder JSON (`microvmId`, `microvmUid`, `epoch`), image, home name and UID to the
+   MicroVM, `spec.slot`, PVC owner, PV claimRef and CSI volume handle. Require a bound Block claim
+   marked `runtime.proompteng.ai/persistent-block-initialization=complete` for the assigned home.
+3. Prove the previous writer cannot run. For the December outage, the old node had completed a power
+   cycle and its original runner was absent from Talos. Verify no replacement Pod, no Pod referencing
+   the claim, no VolumeAttachment for its PV, and zero RBD watchers. Recheck all four before editing.
+   An unreachable node, a stale Lease or an empty watcher list alone cannot establish this.
+
+Set `vm` from the saved MicroVM name and `slot` from the original slot Lease. Compare live values to
+the receipt before relying on them. The Pod and attachment filters must produce no rows.
+
+```bash
+set -euo pipefail
+galactic_kube() { kubectl --context galactic-lan -n "$@"; }
+tengri_kube() { galactic_kube tengri "$@"; }
+tengri_kube get microvm "${vm:?}" -o json | jq '{uid:.metadata.uid,slot:.spec.slot,phase:.status.phase,ready:.status.guestReady}'
+home=$(tengri_kube get lease "${slot:?}" -o json | jq -er '.metadata.annotations["runtime.proompteng.ai/home-name"]')
+pv=$(tengri_kube get pvc "$home" -o json | jq -er '.spec.volumeName')
+image=$(tengri_kube get pv "$pv" -o json | jq -er '.spec.csi.volumeAttributes | .pool + "/" + .imageName')
+tengri_kube get pods -o json | jq -r --arg home "$home" --arg slot "$slot" '
+  .items[] | select(.metadata.name==$slot or any(.spec.volumes[]?; .persistentVolumeClaim.claimName==$home)) | .metadata.name'
+galactic_kube kube-system get volumeattachments -o json | jq -r --arg pv "$pv" '
+  .items[] | select(.spec.source.persistentVolumeName==$pv) | .metadata.name'
+galactic_kube rook-ceph exec deploy/rook-ceph-tools -- rbd status "$image" --format json | jq -e '.watchers == []'
+galactic_kube restate exec restate-0 -- restate sql --json \
+  "SELECT target_service_name,status,count(*) AS n FROM sys_invocation
+   WHERE lower(target_service_name) LIKE '%tengri%' OR lower(target_service_name) LIKE '%microvm%'
+   GROUP BY target_service_name,status"
+```
+
+Create one named rollback snapshot in the original namespace. Require the expected restore size, a
+matching snapshot UID and a ready content object sourced from the exact saved PV handle.
+
+```bash
+snap="tengri-recovery-$(date -u +%Y%m%d%H%M%S)"
+jq -n --arg name "$snap" --arg home "$home" '{
+  apiVersion:"snapshot.storage.k8s.io/v1",kind:"VolumeSnapshot",metadata:{name:$name,namespace:"tengri"},
+  spec:{volumeSnapshotClassName:"rook-ceph-block",source:{persistentVolumeClaimName:$home}}
+}' | tengri_kube create -f -
+tengri_kube wait --for=jsonpath='{.status.readyToUse}'=true "volumesnapshot/$snap" --timeout=5m
+snapshot=$(tengri_kube get volumesnapshot "$snap" -o json)
+content=$(jq -er '.status.boundVolumeSnapshotContentName' <<<"$snapshot")
+handle=$(tengri_kube get pv "$pv" -o json | jq -er '.spec.csi.volumeHandle')
+tengri_kube get volumesnapshotcontent "$content" -o json | jq -e --arg handle "$handle" --argjson snap "$snapshot" '
+  .status.readyToUse and .spec.volumeSnapshotRef.uid==$snap.metadata.uid and
+  .spec.source.volumeHandle==$handle and $snap.status.restoreSize=="32Gi"'
+```
+
+#### Rebind the assigned home
+
+Use a fresh JSON Patch for each object. Test `/metadata/uid` against the captured UID and
+`/metadata/resourceVersion` against the version just inspected. Stop on a conflict. Keep the
+original holder, allocation epoch, runtime epoch, home, image, ownership and grants unchanged.
+
+1. Require no active sync. Verify the platform ApplicationSet preserves `argocd.argoproj.io/skip-reconcile`.
+   Record its previous presence and value. Pause only the Tengri Application using that annotation.
+   Scale the controller Deployment from its saved count to zero. Wait for its Pods to exit and repeat
+   the writer, pin, invocation, snapshot and identity checks.
+2. Test the exact holder and old Pod UID, then remove only
+   `/metadata/annotations/runtime.proompteng.ai~1pod-uid` from the slot Lease. On the same MicroVM,
+   test the **entire** captured `/spec/slot` object and remove just that field. If this second patch fails,
+   re-read both objects while fenced. Restore the previous Lease annotation only if the original binding
+   still exists, its holder is unchanged and no successor exists. Stop on ambiguous state.
+3. Restore the saved controller count and the previous Application annotation in cleanup, including on
+   error. Check the Application UID, spec and controller template against the receipt. The controller
+   supplies the new Pod UID. Never copy the obsolete UID into a new binding.
+4. Require both runner and supervisor Ready. Match the new Pod UID across the Pod, Lease, `spec.slot`
+   and status. Verify the original home UID and RBD handle, `TENGRI_INITIALIZE_HOME=false`, the same
+   controller owner and image, observed generation equal to metadata generation, `phase=Ready` and
+   `guestReady=true`. Confirm the authenticated client can access its files before claiming user-level
+   recovery. Keep the snapshot for review. Never pair older RAM with a disk that has advanced.
+
+#### Recover unclaimed capacity separately
+
+Check each spare against the pre-shutdown inventory. Require no holder or previous allocation,
+no retirement marker, no owner or MicroVM reference, the same home UID, the current pool image and
+the same writer fence and snapshot checks. The December spares had a pending initialization marker
+but existing ext4 signatures. Verify the on-disk filesystem before proceeding. Preserve the marker.
+[Guest initialization](../../services/nanoagent/guest_init_linux.go) checks for an existing filesystem.
+Stop on an unknown signature or any evidence of prior ownership.
+
+For one spare, test the full Lease spec, UID, resourceVersion and stale Pod UID and remove only that
+Pod UID annotation. The [slot controller](../../services/tengri/src/controller.rs) prepares the
+vacant slot on its retained claim. Leave the assigned VM and running controller alone. Verify the new
+UID, both containers Ready, unclaimed Lease, image and original PVC before continuing with the other
+spares. At completion compare every original claim UID and check for repeated preparation errors.
+
+#### A Ready guest with an unavailable desktop
+
+Check the authenticated desktop at [Proompteng](https://proompteng.ai). On December 29, both
+controller replicas passed readiness, but just one returned gRPC code 14 on `GetAgent` and
+`ListAgents`. The desktop showed “Tengri control plane is unavailable”. A guest restart would
+lose another session without repairing that request path.
+
+```bash
+selector=$(tengri_kube get deploy tengri -o json | jq -er '.spec.selector.matchLabels | to_entries | map(.key+"="+.value) | join(",")')
+tengri_kube get endpointslice -l kubernetes.io/service-name=tengri-grpc -o wide
+tengri_kube get pdb tengri
+for pod in $(tengri_kube get pod -l "$selector" -o name); do
+  echo "$pod"
+  tengri_kube logs "$pod" -c tengri --since=10m | jq -Rr '
+    fromjson? | select(.fields.message=="RPC operation failed") |
+    [.span.operation,.fields.grpc_code] | @tsv' | sort | uniq -c
+done
+```
+
+Investigate shared Ofz, API and identity availability if both replicas fail. When the errors
+consistently isolate to one replica, verify the other serves traffic and the PDB allows disruption.
+We replaced just the failing controller Pod via a `policy/v1` Eviction with its UID and
+resourceVersion as delete preconditions. Require both endpoints serving, no recurring RPC errors
+on fresh traffic and a signed-in desktop showing Connected, a Ready agent, accessible workspace
+folders and retained conversations. No permission or identity changes are part of this recovery.

@@ -12,6 +12,8 @@ import {
   isUtcSourceTimestamp,
   strictParseOptions,
 } from '../../schemas'
+import { yieldToEventLoop } from '../../event-loop-yield'
+import { registerVerifiedFrozenEvidence } from '../../immutable-evidence'
 import { createInternalFlag, createInternalSlot, hasOnlyInternalNonEnumerableDataSymbols } from '../../internal-brand'
 import { parseUtcMillis } from '../../time'
 import { BrokerReadError, BrokerReadErrorKind, cashFeesPending, type BrokerPollFailureReason } from './failures'
@@ -648,8 +650,142 @@ export const isValidObservedBrokerSnapshot = (value: unknown): value is typeof O
 export const decodeObservedBrokerSnapshot = (value: unknown) =>
   isValidObservedBrokerSnapshot(value) ? Result.succeed(value) : decodeObservedBrokerSnapshotSchema(value)
 
+const snapshotAsyncChunkSize = 256
+
+const isValidArrayEffect = (value: unknown, checkElement: (item: unknown) => boolean): Effect.Effect<boolean> =>
+  Effect.gen(function* () {
+    if (!Array.isArray(value) || types.isProxy(value)) return false
+    if (value.length < snapshotAsyncChunkSize) return isValidArray(value, checkElement)
+    for (let start = 0; start < value.length; start += snapshotAsyncChunkSize) {
+      const end = Math.min(start + snapshotAsyncChunkSize, value.length)
+      for (let index = start; index < end; index++) {
+        if (!Object.hasOwn(value, index) || !checkElement(value[index])) return false
+      }
+      if (end < value.length) yield* yieldToEventLoop
+    }
+    return true
+  })
+
+const isValidObservedEffect = (
+  value: unknown,
+  checkValue: (inner: unknown) => Effect.Effect<boolean>,
+  memo: FastInstantMemo,
+): Effect.Effect<boolean> =>
+  Effect.gen(function* () {
+    if (
+      !isPlainRecord(value) ||
+      ownKeyCount(value) !== 2 ||
+      !Object.hasOwn(value, 'value') ||
+      !Object.hasOwn(value, 'evidence') ||
+      !isValidEvidence(value['evidence'], memo)
+    ) {
+      return false
+    }
+    return yield* checkValue(value['value'])
+  })
+
+const isValidObservedBrokerCommonEffect = (
+  value: Record<string, unknown>,
+  memo: FastInstantMemo,
+): Effect.Effect<boolean> =>
+  Effect.gen(function* () {
+    const pendingCashFeeCount = value['pendingCashFeeCount']
+    if (
+      ownKeyCount(value) !== 9 ||
+      typeof pendingCashFeeCount !== 'number' ||
+      !Number.isSafeInteger(pendingCashFeeCount) ||
+      pendingCashFeeCount < 0 ||
+      !checkUtcInstant(value['startedAt'], memo) ||
+      !checkUtcInstant(value['completedAt'], memo) ||
+      !checkUtcInstant(value['observedAt'], memo) ||
+      !isValidObserved(value['configuration'], (inner) => isValidConfiguration(inner, memo), memo)
+    ) {
+      return false
+    }
+    if (
+      !(yield* isValidObservedEffect(
+        value['openOrders'],
+        (inner) => isValidArrayEffect(inner, (item) => isValidOrderLeaf(item, memo, true)),
+        memo,
+      ))
+    ) {
+      return false
+    }
+    if (
+      !(yield* isValidObservedEffect(
+        value['recentOrders'],
+        (inner) => isValidArrayEffect(inner, (item) => isValidOrderLeaf(item, memo, true)),
+        memo,
+      ))
+    ) {
+      return false
+    }
+    return yield* isValidObservedEffect(
+      value['recentFills'],
+      (inner) =>
+        Effect.gen(function* () {
+          if (!isPlainRecord(inner)) return false
+          let expectedKeys = 1
+          if (Object.hasOwn(inner, 'nextPageToken')) {
+            if (!isWellFormedString(inner['nextPageToken'])) return false
+            expectedKeys++
+          }
+          if (ownKeyCount(inner) !== expectedKeys) return false
+          return yield* isValidArrayEffect(inner['items'], (item) => isValidFill(item, memo))
+        }),
+      memo,
+    )
+  })
+
+export const isValidObservedBrokerSnapshotEffect = (value: unknown): Effect.Effect<boolean> =>
+  Effect.gen(function* () {
+    if (!isPlainRecord(value)) return false
+    const memo: FastInstantMemo = { lastUtcInstant: '', lastUtcSource: '' }
+    if (!(yield* isValidObservedBrokerCommonEffect(value, memo))) return false
+    const snapshot = value['snapshot']
+    if (!isPlainRecord(snapshot) || ownKeyCount(snapshot) !== 3) return false
+    if (
+      !isValidObserved(snapshot['account'], (inner) => isValidAccount(inner, memo), memo) ||
+      !isValidObserved(
+        snapshot['positions'],
+        (inner) => isValidArray(inner, (item) => isValidPosition(item, memo)),
+        memo,
+      )
+    ) {
+      return false
+    }
+    const history = snapshot['history']
+    if (!isPlainRecord(history) || ownKeyCount(history) !== 3) return false
+    const orders = history['orders']
+    if (!isPlainRecord(orders) || ownKeyCount(orders) !== 2 || !checkUtcInstant(orders['observedAt'], memo)) {
+      return false
+    }
+    if (
+      !(yield* isValidArrayEffect(orders['rows'], (item) =>
+        isValidObserved(item, (inner) => isValidOrderLeaf(inner, memo, true), memo),
+      ))
+    ) {
+      return false
+    }
+    if (
+      !(yield* isValidArrayEffect(history['fills'], (item) =>
+        isValidObserved(item, (inner) => isValidFill(inner, memo), memo),
+      ))
+    ) {
+      return false
+    }
+    return yield* isValidArrayEffect(history['fees'], (item) => isValidObserved(item, isValidObservedFeeActivity, memo))
+  })
+
+export const decodeObservedBrokerSnapshotEffect = (value: unknown) =>
+  isValidObservedBrokerSnapshotEffect(value).pipe(
+    Effect.map((valid) =>
+      valid ? Result.succeed(value as ObservedBrokerSnapshot) : decodeObservedBrokerSnapshotSchema(value),
+    ),
+  )
+
 export const freezeMaterialization = (value: unknown): void => {
-  if (typeof value !== 'object' || value === null) return
+  if (typeof value !== 'object' || value === null || types.isProxy(value)) return
   if (Array.isArray(value)) {
     for (let index = 0; index < value.length; index++) freezeMaterialization(value[index])
   } else {
@@ -658,7 +794,36 @@ export const freezeMaterialization = (value: unknown): void => {
     }
   }
   Object.freeze(value)
+  registerVerifiedFrozenEvidence(value)
 }
+
+export const freezeMaterializationEffect = (value: unknown): Effect.Effect<void> =>
+  Effect.gen(function* () {
+    if (typeof value !== 'object' || value === null || types.isProxy(value)) return
+    if (Array.isArray(value)) {
+      if (value.length < snapshotAsyncChunkSize) {
+        freezeMaterialization(value)
+        return
+      }
+      for (let start = 0; start < value.length; start += snapshotAsyncChunkSize) {
+        const end = Math.min(start + snapshotAsyncChunkSize, value.length)
+        for (let index = start; index < end; index++) freezeMaterialization(value[index])
+        if (end < value.length) yield* yieldToEventLoop
+      }
+      Object.freeze(value)
+      registerVerifiedFrozenEvidence(value)
+      return
+    }
+    for (const key in value) {
+      if (!Object.hasOwn(value, key)) continue
+      const child: unknown = Reflect.get(value, key)
+      if (typeof child === 'object' && child !== null) {
+        yield* freezeMaterializationEffect(child)
+      }
+    }
+    Object.freeze(value)
+    registerVerifiedFrozenEvidence(value)
+  })
 
 const immutableSnapshotFlag = createInternalFlag('bayn.broker.immutableSnapshot')
 export const isVerifiedImmutableBrokerSnapshot = (snapshot: StableBrokerSnapshot): boolean =>
@@ -755,6 +920,17 @@ export const freezeVerifiedBrokerObservation = (value: ObservedBrokerSnapshot): 
   }
   freezeMaterialization(value)
 }
+
+export const freezeVerifiedBrokerObservationEffect = (value: ObservedBrokerSnapshot): Effect.Effect<void> =>
+  Effect.gen(function* () {
+    if (!retainedSnapshotFactsSlot.has(value) && Object.isExtensible(value)) {
+      retainedSnapshotFactsSlot.attach(value, snapshotFacts(value))
+    }
+    if (!immutableSnapshotFlag.has(value.snapshot) && Object.isExtensible(value.snapshot)) {
+      immutableSnapshotFlag.mark(value.snapshot)
+    }
+    yield* freezeMaterializationEffect(value)
+  })
 
 const validateObservedBrokerCut = <A extends ObservedBrokerState>(
   value: A,

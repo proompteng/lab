@@ -126,28 +126,29 @@ export function ReviewPanel(props: PanelProps) {
       )}
       {unavailable && <p role="alert">Instructions could not be saved to this device.</p>}
       {dialog === 'connect' && (
-        <Dialog title="Connect workspace GitHub" close={close}>
-          <p>
-            Use your signed-in GitHub CLI account for the review inbox, private repositories, and feedback. It must
-            match your Tengri account.
-          </p>
-          <p>
-            Tengri runs <code>gh api</code> in a temporary workspace terminal for each request. Credentials stay in the
-            workspace. This connection ends when you disconnect or close the panel.
-          </p>
-          <p>Connecting won’t post anything. Choose a comment or review action to send feedback to GitHub.</p>
+        <Dialog title="Connect to GitHub" close={close}>
+          <p>See who’s asked for your review and open pull requests in private repositories.</p>
+          <p>Use the same GitHub account in your workspace and in Tengri. Connecting won’t post anything.</p>
+          <details className={s.connectionDetails}>
+            <summary>How it works</summary>
+            <p>
+              Tengri uses a temporary terminal to contact GitHub. Your sign-in details stay in this workspace. You
+              choose when to send comments and reviews.
+            </p>
+            <p>Close the review panel or disconnect from the inbox to end the connection.</p>
+          </details>
           {error && <p role="alert">{error}</p>}
           <footer>
             <Button label="Cancel" onClick={close}>
               Cancel
             </Button>
             <Button
-              label="Use workspace GitHub"
+              label={connecting ? 'Connecting…' : 'Connect'}
               className={s.primary}
               disabled={connecting}
               onClick={() => void start()}
             >
-              {connecting ? 'Connecting…' : 'Use workspace GitHub'}
+              {connecting ? 'Connecting…' : 'Connect'}
             </Button>
           </footer>
         </Dialog>
@@ -408,12 +409,12 @@ function PullPanel({
         {error ? (
           <Failure message={error} retry={refresh}>
             {!connection && (
-              <Button label="Connect workspace GitHub" className={s.primary} onClick={connect}>
-                Connect workspace GitHub
+              <Button label="Connect to GitHub" className={s.primary} onClick={connect}>
+                Connect to GitHub
               </Button>
             )}
             {connection && (
-              <Button label="Disconnect workspace GitHub" onClick={() => onConnect()}>
+              <Button label="Disconnect from GitHub" onClick={() => onConnect()}>
                 Disconnect
               </Button>
             )}
@@ -542,7 +543,7 @@ function PullPanel({
                   ]
                 : []),
               {
-                label: connection ? 'Disconnect @' + connection.login : 'Connect workspace GitHub',
+                label: connection ? 'Disconnect @' + connection.login : 'Connect to GitHub',
                 icon: connection ? Unplug : MessageSquareText,
                 disabled: posting,
                 select: () => (connection ? onConnect() : connect()),

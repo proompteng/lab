@@ -8,6 +8,7 @@ import {
   type TechnicalSnapshotEvidenceSchema,
 } from './evidence-schema'
 import { strictParseOptions } from '../../schemas'
+import type { TaSignalsSnapshotEvidence } from './ta-signals-projection'
 import type { WebullSnapshotEvidence } from './webull-projection'
 import type { HistoricalMarketCursor } from './historical'
 
@@ -26,14 +27,14 @@ import type {
   IntradaySnapshotManifest,
   IntradaySnapshotQuery,
 } from '../intraday/model'
-import { IntradaySnapshotFailure, IntradaySnapshotPurpose } from '../intraday/model'
+import { IntradaySnapshotFailure, IntradaySnapshotPurpose, type ObservedPricingQuoteState } from '../intraday/model'
 import { compareRecords, lineageOf, replayedBarRow, verifyIntradaySnapshotQuery } from '../intraday/verification'
 import type { NativeMarketFeature } from '../features/native-feature'
 import type { KafkaProjectionCut } from './kafka'
 import type { KafkaBootstrapEvidence, KafkaPartitionPosition } from './bootstrap'
 import { kafkaBootstrapComplete, verifyKafkaSourceBounds } from './bootstrap'
 import { topicPartitionKey, type StreamingProjection, type ObservedMarketValue } from './projection'
-import { selectStreamingInputs } from './inputs'
+import { inspectObservedPricingQuote, selectStreamingInputs } from './inputs'
 import {
   buildHftOfiGateCandidate,
   evaluateHftOfiGateFromBuckets,
@@ -44,7 +45,12 @@ import {
   type ReadHftOfiBucketsOptions,
 } from './hft-ofi-buckets'
 import type { HftOfiGateCandidate, HftOfiGateDecision, HftOfiGatePolicy } from '../../jev/hft-ofi-gate'
-import type { Trailing5sTradeBucket } from '../../jev/trade-anchored-entry'
+import {
+  TRAILING_5S_TRADE_BUCKET_DURATION_MS,
+  TRAILING_5S_TRADE_BUCKET_MAX_AGE_MS,
+  type TimedTrailing5sTradeBucket,
+  type Trailing5sTradeBucket,
+} from '../../jev/trade-anchored-entry'
 import { InputReadinessReason } from '../intraday/input-readiness'
 import { MarketFeatureDefinition } from '../features/contract'
 import { intradayInstantNanos } from '../intraday/time'
@@ -78,6 +84,7 @@ export interface StreamingSnapshotEvidence {
   readonly features: readonly StreamingFeatureReceipt[]
   readonly barPublications?: (typeof StreamingSnapshotEvidenceSchema.Type)['barPublications']
   readonly webull?: WebullSnapshotEvidence
+  readonly taSignals?: TaSignalsSnapshotEvidence
   readonly technical?: typeof TechnicalSnapshotEvidenceSchema.Type
 }
 export interface StreamingSnapshotManifest extends Omit<
@@ -116,9 +123,15 @@ const streamingSnapshotHftOfiBucketsSlot = createInternalSlot<Readonly<Record<st
 const streamingSnapshotTrailing5sTradeBucketsSlot = createInternalSlot<Readonly<Record<string, Trailing5sTradeBucket>>>(
   'bayn.marketData.streamingSnapshotTrailing5sTradeBuckets',
 )
+const streamingSnapshotPendingBarRevisionsSlot = createInternalSlot<Readonly<Record<string, number>>>(
+  'bayn.marketData.streamingSnapshotPendingBarRevisions',
+)
+const streamingSnapshotTrailing5sEvaluatedSymbolsSlot = createInternalSlot<ReadonlySet<string>>(
+  'bayn.marketData.streamingSnapshotTrailing5sEvaluatedSymbols',
+)
 
 export const isOwnedMarketSnapshot = (snapshot: StrategyMarketSnapshot): snapshot is VerifiedStrategyMarketSnapshot =>
-  ownedSnapshotFlag.has(snapshot)
+  isFrozenEvidence(snapshot) && ownedSnapshotFlag.has(snapshot)
 
 /** Read side-channel completed 5s CKS OFI & trade buckets captured with a live streaming snapshot. */
 export const hftOfiBucketsForSnapshot = (
@@ -134,38 +147,103 @@ export const trailing5sTradeBucketsForSnapshot = (
 ): Readonly<Record<string, Trailing5sTradeBucket>> | undefined =>
   streamingSnapshotTrailing5sTradeBucketsSlot.get(snapshot)
 
+/**
+ * Read side-channel map of symbol -> earliest `availableAtMs` among already-incorporated bar
+ * revisions in `[rangeStartAt, rangeEndAt)` that were hidden at `observedAt`. Always returns a
+ * frozen object (empty when none exist) for owned snapshots, or `undefined` for unowned copies.
+ * Never alters the snapshot manifest or content hashes.
+ */
+export const pendingBarRevisionAvailableAtForSnapshot = (
+  snapshot: StrategyMarketSnapshot,
+): Readonly<Record<string, number>> | undefined => streamingSnapshotPendingBarRevisionsSlot.get(snapshot)
+
+/** Returns true when a live or simulated snapshot already evaluated completed 5s trade range for `symbol`. */
+export const hasEvaluatedTrailing5sTradeBucketForSnapshot = (
+  snapshot: StrategyMarketSnapshot,
+  symbol: string,
+): boolean => streamingSnapshotTrailing5sEvaluatedSymbolsSlot.get(snapshot)?.has(symbol) ?? false
+
 // Replay must not mutate a shared snapshot or grant live snapshot ownership.
 export const replayWithTrailing5sTradeBuckets = (
   snapshot: StrategyMarketSnapshot,
-  buckets: Readonly<Record<string, Trailing5sTradeBucket>>,
+  buckets: Readonly<Record<string, Trailing5sTradeBucket | null>>,
 ): StrategyMarketSnapshot => {
+  const frozen: Record<string, Trailing5sTradeBucket> = {}
+  const evaluated = new Set<string>()
+  let hasAny = false
+  for (const [symbol, bucket] of Object.entries(buckets)) {
+    evaluated.add(symbol)
+    if (bucket !== null) {
+      frozen[symbol] = Object.freeze({ ...bucket })
+      hasAny = true
+    }
+  }
   const replay = { ...snapshot }
-  streamingSnapshotTrailing5sTradeBucketsSlot.attach(replay, buckets)
+  if (hasAny) {
+    streamingSnapshotTrailing5sTradeBucketsSlot.attach(replay, Object.freeze(frozen))
+  }
+  if (evaluated.size > 0) {
+    streamingSnapshotTrailing5sEvaluatedSymbolsSlot.attach(replay, evaluated)
+  }
   return Object.freeze(replay)
 }
 
 const computeTrailing5sTradeBuckets = (
   state: Pick<StreamingProjection, 'hftOfi'>,
   request: IntradaySnapshotQuery,
-): Readonly<Record<string, Trailing5sTradeBucket>> | undefined => {
-  if (request.purpose !== undefined && request.purpose !== IntradaySnapshotPurpose.EntryPricing) return undefined
+): {
+  readonly buckets: Readonly<Record<string, TimedTrailing5sTradeBucket>> | undefined
+  readonly evaluatedSymbols: ReadonlySet<string> | undefined
+} => {
+  if (request.purpose !== undefined && request.purpose !== IntradaySnapshotPurpose.EntryPricing) {
+    return { buckets: undefined, evaluatedSymbols: undefined }
+  }
   const targetSymbols = [...new Set(request.candidateSymbols ?? request.universe)].sort()
-  if (targetSymbols.length === 0) return undefined
+  if (targetSymbols.length === 0) return { buckets: undefined, evaluatedSymbols: undefined }
   const observedAtMs = Date.parse(request.observedAt)
-  const rangeBySymbol: Record<string, Trailing5sTradeBucket> = {}
+  const rangeBySymbol: Record<string, TimedTrailing5sTradeBucket> = {}
   let hasAny = false
   for (const symbol of targetSymbols) {
     const range = selectTrailingCompleted5sTradeRange(state.hftOfi, symbol, request.observedAt, {
       observedAtMs,
-      bucketDurationMs: 5_000,
-      maximumAgeMs: 30_000,
+      bucketDurationMs: TRAILING_5S_TRADE_BUCKET_DURATION_MS,
+      maximumAgeMs: TRAILING_5S_TRADE_BUCKET_MAX_AGE_MS,
     })
     if (range !== undefined) {
       rangeBySymbol[symbol] = Object.freeze(range)
       hasAny = true
     }
   }
-  return hasAny ? Object.freeze(rangeBySymbol) : undefined
+  return {
+    buckets: hasAny ? Object.freeze(rangeBySymbol) : undefined,
+    evaluatedSymbols: new Set(targetSymbols),
+  }
+}
+
+const computePendingBarRevisionAvailableAt = (
+  state: Pick<StreamingProjection, 'bars'>,
+  request: IntradaySnapshotQuery,
+): Readonly<Record<string, number>> => {
+  const observedAtMs = Date.parse(request.observedAt)
+  const startNanos = intradayInstantNanos(request.rangeStartAt)
+  const endNanos = intradayInstantNanos(request.rangeEndAt)
+  const targetSymbols = [...new Set(request.symbols ?? request.universe)].sort()
+  const pending: Record<string, number> = {}
+  for (const symbol of targetSymbols) {
+    let earliest: number | undefined
+    for (const entry of state.bars.get(symbol) ?? []) {
+      if (entry.availableAtMs <= observedAtMs) continue
+      const minute = intradayInstantNanos(entry.value.eventAt)
+      if (minute < startNanos || minute >= endNanos) continue
+      if (earliest === undefined || entry.availableAtMs < earliest) {
+        earliest = entry.availableAtMs
+      }
+    }
+    if (earliest !== undefined) {
+      pending[symbol] = earliest
+    }
+  }
+  return Object.freeze(pending)
 }
 
 const decodeGeneratedManifest = Schema.decodeUnknownResult(StrategySnapshotManifestSchema)
@@ -176,6 +254,8 @@ const ownSnapshot = <A extends VerifiedStrategyMarketSnapshot>(
   attachments?: {
     readonly hftOfiBuckets?: Readonly<Record<string, HftOfiSymbolBuckets>> | undefined
     readonly trailing5sTradeBuckets?: Readonly<Record<string, Trailing5sTradeBucket>> | undefined
+    readonly pendingBarRevisions?: Readonly<Record<string, number>> | undefined
+    readonly trailing5sEvaluatedSymbols?: ReadonlySet<string> | undefined
   },
 ) =>
   Result.gen(function* () {
@@ -195,6 +275,12 @@ const ownSnapshot = <A extends VerifiedStrategyMarketSnapshot>(
     }
     if (attachments?.trailing5sTradeBuckets !== undefined) {
       streamingSnapshotTrailing5sTradeBucketsSlot.attach(snapshot, attachments.trailing5sTradeBuckets)
+    }
+    if (attachments?.pendingBarRevisions !== undefined) {
+      streamingSnapshotPendingBarRevisionsSlot.attach(snapshot, attachments.pendingBarRevisions)
+    }
+    if (attachments?.trailing5sEvaluatedSymbols !== undefined) {
+      streamingSnapshotTrailing5sEvaluatedSymbolsSlot.attach(snapshot, attachments.trailing5sEvaluatedSymbols)
     }
     return freezeEvidence(snapshot)
   })
@@ -305,6 +391,15 @@ export const prepareStreamingSnapshotCut = (cut: KafkaProjectionCut, query: Intr
     return { request, sourceBootstrap, sourcePositions }
   })
 
+export const inspectStreamingPricingQuote = (
+  cut: KafkaProjectionCut,
+  query: IntradaySnapshotQuery,
+  sustainedStaleAfterMs: number,
+): ObservedPricingQuoteState =>
+  Result.isFailure(prepareStreamingSnapshotCut(cut, query))
+    ? { _tag: 'LoadSnapshot' }
+    : inspectObservedPricingQuote(cut.projection, query, sustainedStaleAfterMs)
+
 export const constructStreamingSnapshot = (
   cut: KafkaProjectionCut,
   query: IntradaySnapshotQuery,
@@ -331,21 +426,23 @@ export const constructStreamingSnapshot = (
           bucketDurationMs: 5_000,
         })
         if (buckets.quoteBuckets.length > 0 || buckets.tradeBuckets.length > 0) {
-          bucketsBySymbol[symbol] = Object.freeze({
-            quoteBuckets: Object.freeze(buckets.quoteBuckets),
-            tradeBuckets: Object.freeze(buckets.tradeBuckets),
-          })
+          bucketsBySymbol[symbol] = buckets
           hasAnyBucket = true
         }
       }
       if (hasAnyBucket) {
-        hftOfiBuckets = Object.freeze(bucketsBySymbol)
+        hftOfiBuckets = freezeEvidence(bucketsBySymbol)
       }
     }
-    const trailing5sTradeBuckets = computeTrailing5sTradeBuckets(state, request)
+    const trailing5s = computeTrailing5sTradeBuckets(state, request)
     return yield* ownSnapshot(
       { ...snapshot, [StreamingVerifiedSnapshotTypeId]: true as const },
-      { hftOfiBuckets, trailing5sTradeBuckets },
+      {
+        hftOfiBuckets,
+        trailing5sTradeBuckets: trailing5s.buckets,
+        trailing5sEvaluatedSymbols: trailing5s.evaluatedSymbols,
+        pendingBarRevisions: computePendingBarRevisionAvailableAt(state, request),
+      },
     )
   })
 
@@ -374,6 +471,7 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
       featureReceipts,
       barPublications,
       technical,
+      taSignals,
       webull,
       bars,
       quotes,
@@ -429,7 +527,21 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
       })),
       ...featureReceipts,
       ...(technical?.features ?? []),
+      ...(taSignals === undefined
+        ? []
+        : taSignals.records.map((record) => ({
+            topic: taSignals.topic,
+            partition: record.partition,
+            offset: record.offset,
+            sequence: record.sequence,
+            availableAtMs: record.availableAtMs,
+          }))),
       ...(webull?.captures ?? []).map(({ record, sequence, availableAtMs }) => ({
+        ...record,
+        sequence,
+        availableAtMs,
+      })),
+      ...(webull?.mqtt?.captures ?? []).map(({ record, sequence, availableAtMs }) => ({
         ...record,
         sequence,
         availableAtMs,
@@ -510,6 +622,7 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
         ...streaming,
         barPublicationPolicy: BarPublicationPolicy.ObservedHistory,
         ...(technical === undefined ? {} : { technical: structuredClone(technical) }),
+        ...(taSignals === undefined ? {} : { taSignals: structuredClone(taSignals) }),
         ...(webull === undefined ? {} : { webull: structuredClone(webull) }),
         ...(barPublications.length === 0
           ? {}
@@ -595,10 +708,14 @@ export const constructSimulatedSnapshot = (
       schemaVersion: 'bayn.simulated-market-snapshot.v2',
       streaming: { schemaVersion: 'bayn.simulated-input-cut.v2', ...structuredClone(provenance) },
     })
-    const trailing5sTradeBuckets = computeTrailing5sTradeBuckets(state, request)
+    const trailing5s = computeTrailing5sTradeBuckets(state, request)
     return yield* ownSnapshot(
       { ...snapshot, [SimulatedVerifiedSnapshotTypeId]: true as const },
-      { trailing5sTradeBuckets },
+      {
+        trailing5sTradeBuckets: trailing5s.buckets,
+        trailing5sEvaluatedSymbols: trailing5s.evaluatedSymbols,
+        pendingBarRevisions: computePendingBarRevisionAvailableAt(state, request),
+      },
     )
   })
 

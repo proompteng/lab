@@ -136,11 +136,14 @@ export type CycleWaitReason = typeof CycleWaitReasonSchema.Type
 
 export type CycleWaitingDetails = {
   readonly protectionReleaseCycleId?: string
+  readonly entryExpiryDueAt?: string
+  readonly closeCancelDueAt?: string
   readonly maximumHoldDueAt?: string
   readonly maximumHoldExitAt?: string
   readonly maximumHoldEvaluatedAt?: string
   readonly positionHold?: JevPositionHold
   readonly entryAbstention?: ProtectedEntryTarget
+  readonly awaitingDurableInferenceResult?: true
 } & (
   | { readonly waitReason: CycleWaitReason; readonly readiness?: never }
   | { readonly readiness: DecisionReadiness; readonly waitReason?: never }

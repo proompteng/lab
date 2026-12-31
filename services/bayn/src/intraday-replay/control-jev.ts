@@ -4,6 +4,7 @@ import { JevBatchStore } from '../jev/batch-evaluation'
 import { JevClient } from '../jev/client'
 import { EntryInferenceJournal } from '../jev/entry-inference'
 import { decideJevEntry } from '../jev/decision'
+import { recordedJevBatchPlanSignalOptions } from '../jev/trading-signals'
 import { JevEvaluationStore } from '../jev/evaluation'
 import { evaluateJevObservation } from '../jev/runtime'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
@@ -70,7 +71,9 @@ export const makeControlJev = (
               const decidedAt = yield* timing.currentUtcInstant
               if (Date.parse(decidedAt) >= deadlineMs)
                 return { status: 'UNAVAILABLE' as const, cause: 'Entry evidence expired during persistence' }
-              const decision = yield* Effect.fromResult(decideJevEntry({ ...evidence, decidedAt }))
+              const decision = yield* Effect.fromResult(
+                decideJevEntry({ ...evidence, decidedAt }, recordedJevBatchPlanSignalOptions(evidence.batchPlan)),
+              )
               const decisionHash = yield* binding.journal.retainEntryDecision(decision)
               const committedAtMs = Date.parse(yield* timing.currentUtcInstant)
               if (committedAtMs >= deadlineMs)

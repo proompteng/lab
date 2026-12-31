@@ -153,7 +153,7 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
     'argocd/applications/bayn/execution-controller.yaml',
     'argocd/applications/bayn/execution-activation.yaml',
     'argocd/applications/bayn/research-worker.yaml',
-    'argocd/applications/bayn/intraday-shadow-worker.yaml',
+    'argocd/applications/bayn/daily-scorecard-worker.yaml',
     'argocd/applications/bayn/broker-feed.yaml',
   ]) {
     expect(readRepoFile(manifest)).not.toContain('bayn-research-writer-db')
@@ -176,6 +176,7 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
     effective_cache_size: '6GB',
     work_mem: '16MB',
     random_page_cost: '1.5',
+    min_wal_size: '4GB',
     max_wal_size: '12GB',
     checkpoint_timeout: '15min',
     checkpoint_completion_target: '0.9',
@@ -505,7 +506,7 @@ test('Bayn and its database have explicit network paths and existing CNPG teleme
   })
   expect(databasePolicy.spec.podSelector.matchLabels).toEqual({ 'cnpg.io/cluster': 'bayn-db' })
   expect(databasePolicy.spec.policyTypes).toEqual(['Ingress'])
-  expect(databasePolicy.spec.ingress).toHaveLength(6)
+  expect(databasePolicy.spec.ingress).toHaveLength(5)
   expect(databasePolicy.spec.ingress).toEqual(
     expect.arrayContaining([
       {
@@ -513,10 +514,6 @@ test('Bayn and its database have explicit network paths and existing CNPG teleme
           { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn' } } },
           { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-execution-controller' } } },
         ],
-        ports: [{ port: 5432, protocol: 'TCP' }],
-      },
-      {
-        from: [{ podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-intraday-shadow' } } }],
         ports: [{ port: 5432, protocol: 'TCP' }],
       },
       {
@@ -572,7 +569,6 @@ test('Bayn and its database have explicit network paths and existing CNPG teleme
       { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-execution-controller' } } },
       { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-research' } } },
       { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-broker-feed' } } },
-      { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-intraday-shadow' } } },
     ],
     ports: [{ port: 3128, protocol: 'TCP' }],
   })

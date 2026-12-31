@@ -208,17 +208,25 @@ type Stage = {
 }
 const failure = (message: string) => Result.fail(new InferenceCostError({ message }))
 
+const parseCostRequestVersion = Schema.decodeUnknownResult(
+  Schema.Struct({
+    schemaVersion: Schema.Literals([
+      'bayn.jev-evaluation-request.v1',
+      'bayn.jev-evaluation-request.v2',
+      'bayn.jev-evaluation-request.v3',
+    ]),
+  }),
+)
+
+const parseMeteredResponse = Schema.decodeUnknownResult(MeteredResponse)
+
+const parsePurposeState = Schema.decodeUnknownResult(PurposeState)
+
+const parseDecisionsUsage = Schema.decodeUnknownResult(DecisionsUsageSchema)
+
 const costStages = (row: typeof InferenceCostRequestSchema.Type) =>
   Result.gen(function* () {
-    const version = yield* Schema.decodeUnknownResult(
-      Schema.Struct({
-        schemaVersion: Schema.Literals([
-          'bayn.jev-evaluation-request.v1',
-          'bayn.jev-evaluation-request.v2',
-          'bayn.jev-evaluation-request.v3',
-        ]),
-      }),
-    )(row.request)
+    const version = yield* parseCostRequestVersion(row.request)
     if (version.schemaVersion === 'bayn.jev-evaluation-request.v3') {
       if (row.chartCheckpoint !== undefined || row.stagedCheckpoint === undefined)
         return yield* failure('Staged requests require their explicit journal, not a historical chart checkpoint')
@@ -318,7 +326,7 @@ const costStages = (row: typeof InferenceCostRequestSchema.Type) =>
           : receipt?.outcome.status === 'FAILED' && receipt.outcome.responseHash !== null
             ? receipt.outcome.rejectedResponse
             : null
-      const metered = Schema.decodeUnknownResult(MeteredResponse)(raw)
+      const metered = parseMeteredResponse(raw)
       const counted =
         receipt?.outcome.status === 'FAILED' && receipt.outcome.failure === JevFailure.NotDispatched
           ? notDispatched()
@@ -328,7 +336,7 @@ const costStages = (row: typeof InferenceCostRequestSchema.Type) =>
                 receipt?.outcome.status === 'RECEIVED' ? InferenceUsageStatus.Received : InferenceUsageStatus.Rejected,
               )
             : null
-      const purpose = Schema.decodeUnknownResult(PurposeState)(request.request.state)
+      const purpose = parsePurposeState(request.request.state)
       const startedAt =
         receipt?.outcome.status === 'RECEIVED' ? receipt.outcome.inference.startedAt : receipt?.startedAt
       return {
@@ -385,7 +393,7 @@ const costStages = (row: typeof InferenceCostRequestSchema.Type) =>
         chartStartedAt = disposition.status === 'VISUAL_FAILED' ? request.observedAt : disposition.visual.startedAt
         chartRecordedStartedAt = disposition.status === 'VISUAL_FAILED' ? undefined : disposition.visual.startedAt
         if (metering !== null) {
-          const decodedUsage = Schema.decodeUnknownResult(DecisionsUsageSchema)(metering)
+          const decodedUsage = parseDecisionsUsage(metering)
           if (Result.isFailure(decodedUsage)) return yield* failure('Retired chart usage does not reproduce')
           chartUsage = {
             ...usage(
@@ -598,10 +606,12 @@ export type DecodedInferenceCostEvidence = Omit<InferenceCostEvidence, 'schemaVe
   readonly requests: readonly DecodedInferenceCostRequest[]
 }
 
+const parseCostRequest = Schema.decodeUnknownResult(InferenceCostRequestSchema, strictParseOptions)
+
 /** Reproduce each immutable source once, while its snapshot cursor is making progress. */
 export const decodeInferenceCostRequest = (input: unknown, asOf: string) =>
   Result.gen(function* () {
-    const row = yield* Schema.decodeUnknownResult(InferenceCostRequestSchema, strictParseOptions)(input)
+    const row = yield* parseCostRequest(input)
     if (
       row.chartCheckpoint !== undefined &&
       (row.chartCheckpoint.claim.claimedAt > asOf ||
@@ -644,12 +654,14 @@ export const decodeInferenceCostRequest = (input: unknown, asOf: string) =>
     ),
   )
 
+const parseCostEvidence = Schema.decodeUnknownResult(
+  Schema.Union([InferenceCostEvidenceSchema, HistoricalCostEvidenceSchema]),
+  strictParseOptions,
+)
+
 export const decodeInferenceCostEvidence = (input: unknown) =>
   Result.gen(function* () {
-    const evidence = yield* Schema.decodeUnknownResult(
-      Schema.Union([InferenceCostEvidenceSchema, HistoricalCostEvidenceSchema]),
-      strictParseOptions,
-    )(input)
+    const evidence = yield* parseCostEvidence(input)
     const sourceRows =
       evidence.schemaVersion !== 'bayn.inference-cost-evidence.v1'
         ? evidence.requests
@@ -680,9 +692,11 @@ export const decodeInferenceCostEvidence = (input: unknown) =>
     ),
   )
 
+const parseRateCard = Schema.decodeUnknownResult(InferenceRateCardSchema, strictParseOptions)
+
 export const prepareInferenceRateCard = (rateCardInput: unknown) =>
   Result.gen(function* () {
-    const rateCard = yield* Schema.decodeUnknownResult(InferenceRateCardSchema, strictParseOptions)(rateCardInput)
+    const rateCard = yield* parseRateCard(rateCardInput)
     for (const [index, rate] of rateCard.rates.entries()) {
       if (rate.effectiveFrom >= rate.effectiveUntil) return yield* failure('Inference rate interval must be nonempty')
       if (

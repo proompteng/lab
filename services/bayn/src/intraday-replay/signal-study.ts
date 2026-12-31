@@ -11,6 +11,7 @@ import { jevMarketForSymbol, jevMarketForFeed, jevBenchmarkSymbol } from '../jev
 import { observationSession, isContinuousMarket } from '../market-hours'
 import { Data, Effect, Result, Schema } from 'effect'
 
+import { RecordedEntryFeatureFlagsSchema } from '../feature-flags/catalog'
 import { OrderSide, OrderType } from '../execution/contracts'
 import { deriveExecutionIntentPricing } from '../execution/intent-pricing'
 import { canonicalHashV1Result } from '../hash'
@@ -88,6 +89,7 @@ const Batch = Schema.Struct({
   observation: JevStudyObservationSchema,
   batchPlan: JevStudyBatchPlanSchema,
   batchResult: Schema.NullOr(JevBatchResultSchema),
+  featureFlags: Schema.optionalKey(RecordedEntryFeatureFlagsSchema),
 })
 
 export const SignalStudyInputSchema = Schema.Struct({
@@ -112,7 +114,11 @@ export class SignalStudyFailure extends Data.TaggedError('SignalStudyFailure')<{
 export const prepareSignalStudyBatch = (input: unknown) =>
   Result.gen(function* () {
     const batch = yield* Schema.decodeUnknownResult(Batch, strictParseOptions)(input)
-    const source = yield* reproduceJevStudyBatchEvidence(batch.observation, batch.batchPlan)
+    const source = yield* reproduceJevStudyBatchEvidence(
+      batch.observation,
+      batch.batchPlan,
+      batch.featureFlags === undefined ? undefined : { featureFlags: batch.featureFlags },
+    )
     const { observation, plan } = source
     if (observation.schemaVersion !== 'bayn.jev-observation.v1')
       return yield* Result.fail(new SignalStudyFailure({ message: 'The study requires native Jev observations' }))
@@ -121,7 +127,15 @@ export const prepareSignalStudyBatch = (input: unknown) =>
     const currentNative =
       batch.batchResult === null || observation.portfolio.purpose !== JevPurpose.Entry || source._tag === 'RETAINED_V38'
         ? null
-        : decideJevEntry({ ...batch, decidedAt })
+        : decideJevEntry(
+            {
+              observation: batch.observation,
+              batchPlan: batch.batchPlan,
+              batchResult: batch.batchResult,
+              decidedAt,
+            },
+            source.signalOptions,
+          )
     const native =
       source._tag === 'RETAINED_V38' && batch.batchResult !== null && observation.portfolio.purpose === JevPurpose.Entry
         ? selectRetainedJevStudyEntry(source, batch.batchResult, decidedAt)

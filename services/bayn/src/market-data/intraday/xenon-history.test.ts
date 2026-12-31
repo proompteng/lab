@@ -9,6 +9,7 @@ import {
   type BrokerReadShape,
 } from '../../broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '../../broker/alpaca/normalizers'
+import { canonicalHashV1Result } from '../../hash'
 import { v52EquityMarketProfile } from '../../jev/markets'
 import { loadXenonHistory, makeXenonHistorySource, XenonHistorySource } from './xenon-history'
 
@@ -56,6 +57,7 @@ const fixture = () => {
       session_date,
       symbol,
       close: 345.25,
+      first_open: 345,
       range_bps: 154,
       volume: 345000,
       first_bar_ts: openSec,
@@ -95,6 +97,7 @@ test('Xenon uses the last ten regular sessions, including early closes, and reus
   expect(first.map((row) => String(row.sessionDate))).toEqual(dates.slice(-10))
   expect(Object.keys(first[0]?.symbols ?? {})).toHaveLength(17)
   expect(first[0]?.symbols['NVDA']).toEqual({ close: 345.25, rangeBps: 154, volume: 345000 })
+  expect(first.at(-1)?.symbols['NVDA']?.open).toBe(345)
   expect(first.at(-1)?.symbols['NVDA']?.closingBars).toEqual(f.rows.at(-1)?.closing_bars)
   expect(f.windows[0]?.[1]).toBe(Date.parse('2026-11-27T14:30:00Z') / 1000)
   expect(f.windows[1]?.[1]).toBe(Date.parse('2026-11-27T18:00:00Z') / 1000)
@@ -255,6 +258,8 @@ test('Xenon accepts sparse single-symbol opening prints while keeping closing bo
   const history = await Effect.runPromise(f.source.load('2026-12-10', calendar()))
   expect(history).toHaveLength(10)
   const latest = history.at(-1)!
+  expect(latest.symbols['COHR']?.open).toBeUndefined()
+  expect(latest.symbols['NVDA']?.open).toBe(345)
   expect(latest.symbols['COHR']?.close).toBe(original.close)
   expect(latest.symbols['COHR']?.closingBars).toEqual(original.closing_bars)
   expect(latest.symbols['NVDA']?.closingBars).toEqual(f.rows.at(-1)?.closing_bars)
@@ -303,4 +308,147 @@ test('Xenon fails closed on stale close, archive-wide late open, low density, or
   const gapErr = await Effect.runPromise(Effect.flip(gapped.source.load('2026-12-10', calendar())))
   expect(gapErr.operation).toBe('xenon-history')
   expect(gapErr.message).toContain('opening boundary')
+})
+
+test('Xenon validates early-close latest session proof, over-dense bar counts, valid low ranges, and calendar order', async () => {
+  const earlyDates = [
+    '2026-11-13',
+    '2026-11-16',
+    '2026-11-17',
+    '2026-11-18',
+    '2026-11-19',
+    '2026-11-20',
+    '2026-11-23',
+    '2026-11-24',
+    '2026-11-25',
+    '2026-11-27',
+  ]
+  const makeEarlyFixture = () => {
+    const rows = earlyDates.flatMap((session_date) => {
+      const openSec = Date.parse(`${session_date}T14:30:00Z`) / 1000
+      const closeSec = Date.parse(`${session_date}T${session_date === '2026-11-27' ? '18:00:00Z' : '21:00:00Z'}`) / 1000
+      const bar_count = (closeSec - openSec) / 60
+      return v52EquityMarketProfile.candidateSymbols.map((symbol) => ({
+        session_date,
+        symbol,
+        close: 345.25,
+        first_open: 100,
+        range_bps: 15,
+        volume: 345000,
+        first_bar_ts: openSec,
+        last_bar_ts: closeSec - 60,
+        bar_count,
+        closing_bars:
+          session_date === '2026-11-27'
+            ? ([
+                [2, 345, 346, 344, 345, 250],
+                [1, 345, 346, 344, 345.25, 500],
+              ] as readonly (readonly [number, number, number, number, number, number])[])
+            : ([] as readonly (readonly [number, number, number, number, number, number])[]),
+      }))
+    })
+    const sql = Object.assign(
+      (strings: TemplateStringsArray) => {
+        if (!strings.join('?').includes('FROM signal.intraday_bars_1m_v2')) return {}
+        return Effect.succeed(rows)
+      },
+      { param: (type: string, value: unknown) => ({ type, value }) },
+    ) as unknown as ClickhouseClient.ClickhouseClient
+    return { source: makeXenonHistorySource(sql), rows }
+  }
+
+  // Healthy early-close latest session with valid low range (15 bps) succeeds.
+  const ok = makeEarlyFixture()
+  const history = await Effect.runPromise(ok.source.load('2026-11-30', calendar(earlyDates)))
+  expect(history).toHaveLength(10)
+  expect(history.at(-1)?.sessionDate).toBe('2026-11-27')
+  expect(history.at(-1)?.symbols['NVDA']?.rangeBps).toBe(15)
+  expect(history.at(-1)?.symbols['NVDA']?.closingBars?.at(-1)).toEqual([1, 345, 346, 344, 345.25, 500])
+
+  // 1. Over-dense bar count (211 bars in a 210m early-close window) fails closed.
+  const overDense = makeEarlyFixture()
+  const overIdx = overDense.rows.findIndex((row) => row.session_date === '2026-11-27' && row.symbol === 'NVDA')
+  overDense.rows[overIdx] = { ...overDense.rows[overIdx]!, bar_count: 211 }
+  const overErr = await Effect.runPromise(Effect.flip(overDense.source.load('2026-11-30', calendar(earlyDates))))
+  expect(overErr.operation).toBe('xenon-history')
+  expect(overErr.message).toContain('bar count')
+
+  // 2. Closing proof bar close disagrees with row.close.
+  const badCloseProof = makeEarlyFixture()
+  const proofIdx = badCloseProof.rows.findIndex((row) => row.session_date === '2026-11-27' && row.symbol === 'NVDA')
+  badCloseProof.rows[proofIdx] = {
+    ...badCloseProof.rows[proofIdx]!,
+    closing_bars: [
+      [2, 345, 346, 344, 345, 250],
+      [1, 345, 346, 344, 345.99, 500],
+    ],
+  }
+  const proofErr = await Effect.runPromise(Effect.flip(badCloseProof.source.load('2026-11-30', calendar(earlyDates))))
+  expect(proofErr.operation).toBe('xenon-history')
+  expect(proofErr.message).toContain('closing proof')
+
+  // 3. Closing proof final bar is not minute 1.
+  const badMinProof = makeEarlyFixture()
+  const minIdx = badMinProof.rows.findIndex((row) => row.session_date === '2026-11-27' && row.symbol === 'NVDA')
+  badMinProof.rows[minIdx] = {
+    ...badMinProof.rows[minIdx]!,
+    closing_bars: [[2, 345, 346, 344, 345.25, 250]],
+  }
+  const minErr = await Effect.runPromise(Effect.flip(badMinProof.source.load('2026-11-30', calendar(earlyDates))))
+  expect(minErr.operation).toBe('xenon-history')
+
+  // 4. Duplicate/unsorted calendar sessions are rejected even if caller bypasses normalizer.
+  const unsorted = makeEarlyFixture()
+  const unsortedCal: BrokerReadShape['marketCalendar'] = (query) =>
+    calendar(earlyDates)(query).pipe(
+      Effect.map((res) => ({
+        ...res,
+        value: {
+          ...res.value,
+          providerSessions: [...res.value.providerSessions].reverse(),
+        },
+      })),
+    )
+  const orderErr = await Effect.runPromise(Effect.flip(unsorted.source.load('2026-11-30', unsortedCal)))
+  expect(orderErr.operation).toBe('xenon-history')
+
+  // 5. Canonical calendar with an out-of-order session strictly before the last-10 slice must fail closed before ClickHouse.
+  const preSliceDates = ['2026-11-11', '2026-11-12', ...earlyDates]
+  let preSliceReads = 0
+  const preSliceSql = Object.assign(
+    (strings: TemplateStringsArray) => {
+      if (!strings.join('?').includes('FROM signal.intraday_bars_1m_v2')) return {}
+      preSliceReads++
+      return Effect.succeed(makeEarlyFixture().rows)
+    },
+    { param: (type: string, value: unknown) => ({ type, value }) },
+  ) as unknown as ClickhouseClient.ClickhouseClient
+  const preSliceSource = makeXenonHistorySource(preSliceSql)
+  const preSliceCal: BrokerReadShape['marketCalendar'] = (query) =>
+    calendar(preSliceDates)(query).pipe(
+      Effect.map((res) => {
+        const providerSessions = [
+          res.value.providerSessions[1]!,
+          res.value.providerSessions[0]!,
+          ...res.value.providerSessions.slice(2),
+        ]
+        const sessions = [res.value.sessions[1]!, res.value.sessions[0]!, ...res.value.sessions.slice(2)]
+        const { normalizedResponseHash: _oldHash, ...rest } = res.value
+        const material = {
+          ...rest,
+          providerSessions,
+          sessions,
+        }
+        return {
+          ...res,
+          value: {
+            ...material,
+            normalizedResponseHash: Result.getOrThrow(canonicalHashV1Result(material)),
+          },
+        }
+      }),
+    )
+  const preSliceErr = await Effect.runPromise(Effect.flip(preSliceSource.load('2026-11-30', preSliceCal)))
+  expect(preSliceErr.operation).toBe('xenon-history')
+  expect(preSliceReads).toBe(0)
 })

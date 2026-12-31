@@ -542,4 +542,49 @@ describe('broker observation HTTP budget', () => {
       }),
     )
   })
+
+  test('canSpendAdditionalReads enforces 25% reserve floor, unattested in-flight reads, and quota resets', async () => {
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(10_000)
+        const budget = yield* makeBrokerObservationBudget
+        expect(yield* budget.canSpendAdditionalReads(-1)).toBe(false)
+        expect(yield* budget.canSpendAdditionalReads(1.5)).toBe(false)
+        // Before any quota headers are observed, additional reads are permitted.
+        expect(yield* budget.canSpendAdditionalReads(10)).toBe(true)
+
+        let remaining = '65'
+        const source = transport(() => ({
+          headers: {
+            'x-ratelimit-limit': '200',
+            'x-ratelimit-remaining': remaining,
+            'x-ratelimit-reset': '70',
+          },
+        }))
+        const client = budget.decorate(source.client)
+        yield* budget.beginCapture
+        yield* client.get(url)
+        // Reserve floor is 50 (25% of 200). 65 - 14 = 51 > 50 (allowed), 65 - 15 = 50 <= 50 (denied).
+        expect(yield* budget.canSpendAdditionalReads(14)).toBe(true)
+        expect(yield* budget.canSpendAdditionalReads(15)).toBe(false)
+
+        // An unattested response reduces available headroom further.
+        const unattested = budget.decorate(transport(() => ({})).client)
+        yield* unattested.get(url)
+        expect(yield* budget.canSpendAdditionalReads(14)).toBe(false)
+        expect(yield* budget.canSpendAdditionalReads(13)).toBe(true)
+
+        // A 429 reset window blocks additional reads until reset passes.
+        yield* budget.observeExternal(
+          HttpClientResponse.fromWeb(
+            HttpClientRequest.get(url),
+            new Response('{}', { status: 429, headers: { 'retry-after': '20' } }),
+          ),
+        )
+        expect(yield* budget.canSpendAdditionalReads(1)).toBe(false)
+        yield* TestClock.adjust(20_000)
+        expect(yield* budget.canSpendAdditionalReads(1)).toBe(true)
+      }),
+    )
+  })
 })

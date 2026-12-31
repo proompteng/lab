@@ -1,7 +1,8 @@
+import { types } from 'node:util'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Result } from 'effect'
 
-import type { BrokerEventInput, PositionSnapshotInput } from '../../broker/observations'
+import type { BrokerEventInput, FillEventInput, PositionSnapshotInput } from '../../broker/observations'
 import { Broker } from '../../execution/contracts'
 import type { WriterFenceService } from '../../execution/writer-fence'
 import { isSha256, isStrictNonEmptyString, isUtcSourceTimestamp } from '../../schemas'
@@ -27,12 +28,14 @@ import {
   decodeEventIdRows,
   decodeEventInput,
   decodeEventRows,
+  decodeFillBatchLookupRows,
   decodeHistoryEventRows,
   decodeLastSequence,
   decodePositionSnapshotInput,
   decodePositionSnapshotRows,
   decodeSnapshotIdRows,
   type CompleteHistoryFingerprintRow,
+  type EventRow,
   type HistoryEventRow,
 } from '../../execution/store-rows'
 
@@ -41,18 +44,127 @@ const MAX_COMPLETE_HISTORY_CACHE_ACCOUNTS = 32
 
 type OrderHistoryInput = Extract<BrokerEventInput, { readonly _tag: 'Order' }>
 type FillHistoryInput = Extract<BrokerEventInput, { readonly _tag: 'Fill' }>
+type NormalizedOrderPayload = OrderHistoryInput['order']
+
+const KNOWN_ORDER_KEYS = new Set([
+  'schemaVersion',
+  'accountId',
+  'brokerOrderId',
+  'clientOrderId',
+  'parentBrokerOrderId',
+  'intentId',
+  'symbol',
+  'side',
+  'orderType',
+  'timeInForce',
+  'quantityAtoms',
+  'notionalMicros',
+  'filledQuantityAtoms',
+  'limitPriceMicros',
+  'stopPriceMicros',
+  'status',
+  'observedAt',
+])
+
+const isCacheableSourceEventId = (sourceEventId: string): boolean =>
+  !sourceEventId.startsWith('account:') && !sourceEventId.startsWith('position:')
+
+interface VerifiedOrderSnapshot {
+  readonly keyCount: number
+  readonly hasObservedAt: boolean
+  readonly schemaVersion: NormalizedOrderPayload['schemaVersion']
+  readonly accountId: NormalizedOrderPayload['accountId']
+  readonly brokerOrderId: NormalizedOrderPayload['brokerOrderId']
+  readonly clientOrderId: NormalizedOrderPayload['clientOrderId']
+  readonly parentBrokerOrderId: NormalizedOrderPayload['parentBrokerOrderId']
+  readonly intentId: NormalizedOrderPayload['intentId']
+  readonly symbol: NormalizedOrderPayload['symbol']
+  readonly side: NormalizedOrderPayload['side']
+  readonly orderType: NormalizedOrderPayload['orderType']
+  readonly timeInForce: NormalizedOrderPayload['timeInForce']
+  readonly quantityAtoms: NormalizedOrderPayload['quantityAtoms']
+  readonly notionalMicros: NormalizedOrderPayload['notionalMicros']
+  readonly filledQuantityAtoms: NormalizedOrderPayload['filledQuantityAtoms']
+  readonly limitPriceMicros: NormalizedOrderPayload['limitPriceMicros']
+  readonly stopPriceMicros: NormalizedOrderPayload['stopPriceMicros']
+  readonly status: NormalizedOrderPayload['status']
+}
+
+const isPlainKnownOrder = (order: NormalizedOrderPayload): boolean => {
+  if (typeof order !== 'object' || order === null || types.isProxy(order)) return false
+  if (Object.getPrototypeOf(order) !== Object.prototype) return false
+  const keys = Object.keys(order)
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i]!
+    if (!KNOWN_ORDER_KEYS.has(key)) return false
+    const desc = Object.getOwnPropertyDescriptor(order, key)
+    if (desc === undefined || !('value' in desc)) return false
+  }
+  return true
+}
+
+const snapshotOfOrder = (order: NormalizedOrderPayload): VerifiedOrderSnapshot | undefined => {
+  if (!isPlainKnownOrder(order)) return undefined
+  return {
+    keyCount: Object.keys(order).length,
+    hasObservedAt: Object.prototype.hasOwnProperty.call(order, 'observedAt'),
+    schemaVersion: order.schemaVersion,
+    accountId: order.accountId,
+    brokerOrderId: order.brokerOrderId,
+    clientOrderId: order.clientOrderId,
+    parentBrokerOrderId: order.parentBrokerOrderId,
+    intentId: order.intentId,
+    symbol: order.symbol,
+    side: order.side,
+    orderType: order.orderType,
+    timeInForce: order.timeInForce,
+    quantityAtoms: order.quantityAtoms,
+    notionalMicros: order.notionalMicros,
+    filledQuantityAtoms: order.filledQuantityAtoms,
+    limitPriceMicros: order.limitPriceMicros,
+    stopPriceMicros: order.stopPriceMicros,
+    status: order.status,
+  }
+}
+
+const matchesOrderSnapshot = (snapshot: VerifiedOrderSnapshot, order: NormalizedOrderPayload): boolean =>
+  isPlainKnownOrder(order) &&
+  Object.keys(order).length === snapshot.keyCount &&
+  Object.prototype.hasOwnProperty.call(order, 'observedAt') === snapshot.hasObservedAt &&
+  snapshot.schemaVersion === order.schemaVersion &&
+  snapshot.accountId === order.accountId &&
+  snapshot.brokerOrderId === order.brokerOrderId &&
+  snapshot.clientOrderId === order.clientOrderId &&
+  snapshot.parentBrokerOrderId === order.parentBrokerOrderId &&
+  snapshot.intentId === order.intentId &&
+  snapshot.symbol === order.symbol &&
+  snapshot.side === order.side &&
+  snapshot.orderType === order.orderType &&
+  snapshot.timeInForce === order.timeInForce &&
+  snapshot.quantityAtoms === order.quantityAtoms &&
+  snapshot.notionalMicros === order.notionalMicros &&
+  snapshot.filledQuantityAtoms === order.filledQuantityAtoms &&
+  snapshot.limitPriceMicros === order.limitPriceMicros &&
+  snapshot.stopPriceMicros === order.stopPriceMicros &&
+  snapshot.status === order.status
 
 interface VerifiedOrderHistoryEntry {
   readonly sourceEventId: string
   readonly contentHash: string
   readonly sourceTimestamp: string
+  readonly equivalentOrderSnapshot?: VerifiedOrderSnapshot
 }
 
 interface CachedCompleteHistory {
   readonly fps: CompleteHistoryFingerprintRow
-  readonly ordersByBrokerOrderId: ReadonlyMap<string, VerifiedOrderHistoryEntry>
-  readonly fillsBySourceEventId: ReadonlyMap<string, string>
-  readonly sourceEventIds: readonly string[]
+  readonly ordersByBrokerOrderId: Map<string, VerifiedOrderHistoryEntry>
+  readonly fillsBySourceEventId: Map<string, string>
+}
+
+interface SubsetVerifiedComplete {
+  readonly exactOrders: Map<string, OrderHistoryInput>
+  readonly equivalentOrders: Map<string, OrderHistoryInput>
+  readonly fills: Map<string, string>
 }
 
 const completeHistoryFingerprintsMatch = (
@@ -70,10 +182,9 @@ export interface BrokerEventInterpreter {
   readonly completeHistory: (
     inputs: readonly HistoryEventInput[],
   ) => Effect.Effect<ReadonlySet<string>, ExecutionStoreError>
-  readonly append: (
-    input: BrokerEventInput,
-    positionSnapshotId?: string,
-  ) => Effect.Effect<EventReceipt, ExecutionStoreError>
+  readonly appendFills: (
+    inputs: readonly FillEventInput[],
+  ) => Effect.Effect<readonly EventReceipt[], ExecutionStoreError>
   readonly ingest: (input: BrokerEventInput) => Effect.Effect<EventReceipt, ExecutionStoreError>
   readonly ingestPositions: (
     input: PositionSnapshotInput,
@@ -134,7 +245,7 @@ export const makeBrokerEventInterpreter = (
             event.source_sequence DESC, event.event_id COLLATE "C" DESC
         `.pipe(Effect.flatMap(decodeCurrentOrderVersionRows))
 
-  const readCompleteHistoryFingerprints = (broker: Broker, accountId: string, sourceEventIds: readonly string[]) =>
+  const readCompleteHistoryFingerprints = (broker: Broker, accountId: string) =>
     sql<Record<string, unknown>>`
       WITH acct_tx AS MATERIALIZED (
         SELECT ctid, xmin, cmin, broker_event_id
@@ -181,7 +292,10 @@ export const makeBrokerEventInterpreter = (
           FROM broker_events AS e
           WHERE e.broker = ${broker}
             AND e.account_id = ${accountId}
-            AND e.source_event_id = ANY(${sourceEventIds}::text[])
+            AND (
+              e.event_kind NOT IN ('ACCOUNT', 'POSITION')
+              OR (e.source_event_id NOT LIKE 'account:%' AND e.source_event_id NOT LIKE 'position:%')
+            )
         ) AS events_fp
     `.pipe(
       Effect.flatMap(decodeCompleteHistoryFingerprintRows),
@@ -194,6 +308,7 @@ export const makeBrokerEventInterpreter = (
     subsetInputs: readonly HistoryEventInput[],
     subsetLatestOrderInputs: readonly OrderHistoryInput[],
     complete: Set<string>,
+    verified?: SubsetVerifiedComplete,
   ) =>
     Effect.gen(function* () {
       if (subsetInputs.length === 0) return
@@ -280,6 +395,9 @@ export const makeBrokerEventInterpreter = (
         }
         if (version === 'RetainEquivalentOrderVersion' && row === undefined) {
           complete.add(input.sourceEventId)
+          if (verified !== undefined && input._tag === 'Order') {
+            verified.equivalentOrders.set(input.order.brokerOrderId, input)
+          }
           continue
         }
         const decisionResult = decideBrokerEventAppendSingle(input, row)
@@ -290,7 +408,17 @@ export const makeBrokerEventInterpreter = (
         if (row === undefined || !row.payload_exists) {
           return yield* failExecutionStore('ingest', 'invariant', 'stored broker history payload is missing')
         }
-        if (input._tag === 'Order' || row.accounting_complete) complete.add(input.sourceEventId)
+        if (input._tag === 'Order') {
+          complete.add(input.sourceEventId)
+          if (verified !== undefined && version === 'AcceptOrderVersion') {
+            verified.exactOrders.set(input.order.brokerOrderId, input)
+          }
+        } else if (row.accounting_complete) {
+          complete.add(input.sourceEventId)
+          if (verified !== undefined) {
+            verified.fills.set(input.sourceEventId, input.contentHash)
+          }
+        }
       }
     })
 
@@ -355,6 +483,17 @@ export const makeBrokerEventInterpreter = (
               }
             }
 
+            const matchesCachedOrder = (
+              input: OrderHistoryInput,
+              entry: VerifiedOrderHistoryEntry | undefined,
+            ): boolean =>
+              entry !== undefined &&
+              entry.sourceEventId === input.sourceEventId &&
+              entry.contentHash === input.contentHash &&
+              entry.sourceTimestamp === input.sourceTimestamp &&
+              (entry.equivalentOrderSnapshot === undefined ||
+                matchesOrderSnapshot(entry.equivalentOrderSnapshot, input.order))
+
             const cacheKey = `${first.broker}:${first.accountId}`
             const cached = getCachedCompleteHistory(cacheKey)
             if (cached !== undefined) {
@@ -365,12 +504,7 @@ export const makeBrokerEventInterpreter = (
                   const entry = multiVersionBrokerOrderIds.has(input.order.brokerOrderId)
                     ? undefined
                     : cached.ordersByBrokerOrderId.get(input.order.brokerOrderId)
-                  if (
-                    entry !== undefined &&
-                    entry.sourceEventId === input.sourceEventId &&
-                    entry.contentHash === input.contentHash &&
-                    entry.sourceTimestamp === input.sourceTimestamp
-                  ) {
+                  if (matchesCachedOrder(input, entry)) {
                     cachedHits.push(input)
                     continue
                   }
@@ -388,11 +522,7 @@ export const makeBrokerEventInterpreter = (
                 cachedHits.length >= COMPLETE_HISTORY_FAST_PATH_MIN_INPUTS &&
                 uncachedInputs.length < COMPLETE_HISTORY_FAST_PATH_MIN_INPUTS
               ) {
-                const liveFps = yield* readCompleteHistoryFingerprints(
-                  first.broker,
-                  first.accountId,
-                  cached.sourceEventIds,
-                )
+                const liveFps = yield* readCompleteHistoryFingerprints(first.broker, first.accountId)
                 if (completeHistoryFingerprintsMatch(cached.fps, liveFps)) {
                   for (const hit of cachedHits) complete.add(hit.sourceEventId)
                   if (uncachedInputs.length > 0) {
@@ -400,20 +530,53 @@ export const makeBrokerEventInterpreter = (
                       const entry = multiVersionBrokerOrderIds.has(input.order.brokerOrderId)
                         ? undefined
                         : cached.ordersByBrokerOrderId.get(input.order.brokerOrderId)
-                      return (
-                        entry === undefined ||
-                        entry.sourceEventId !== input.sourceEventId ||
-                        entry.contentHash !== input.contentHash ||
-                        entry.sourceTimestamp !== input.sourceTimestamp
-                      )
+                      return !matchesCachedOrder(input, entry)
                     })
+                    const subsetVerified: SubsetVerifiedComplete = {
+                      exactOrders: new Map(),
+                      equivalentOrders: new Map(),
+                      fills: new Map(),
+                    }
                     yield* completeHistorySubset(
                       first.broker,
                       first.accountId,
                       uncachedInputs,
                       uncachedLatestOrders,
                       complete,
+                      subsetVerified,
                     )
+                    for (const [brokerOrderId, input] of subsetVerified.exactOrders) {
+                      if (
+                        !multiVersionBrokerOrderIds.has(brokerOrderId) &&
+                        isCacheableSourceEventId(input.sourceEventId)
+                      ) {
+                        cached.ordersByBrokerOrderId.set(brokerOrderId, {
+                          sourceEventId: input.sourceEventId,
+                          contentHash: input.contentHash,
+                          sourceTimestamp: input.sourceTimestamp,
+                        })
+                      }
+                    }
+                    for (const [brokerOrderId, input] of subsetVerified.equivalentOrders) {
+                      const snapshot = snapshotOfOrder(input.order)
+                      if (
+                        snapshot !== undefined &&
+                        !multiVersionBrokerOrderIds.has(brokerOrderId) &&
+                        isCacheableSourceEventId(input.sourceEventId)
+                      ) {
+                        cached.ordersByBrokerOrderId.set(brokerOrderId, {
+                          sourceEventId: input.sourceEventId,
+                          contentHash: input.contentHash,
+                          sourceTimestamp: input.sourceTimestamp,
+                          equivalentOrderSnapshot: snapshot,
+                        })
+                      }
+                    }
+                    for (const [sourceEventId, contentHash] of subsetVerified.fills) {
+                      if (isCacheableSourceEventId(sourceEventId)) {
+                        cached.fillsBySourceEventId.set(sourceEventId, contentHash)
+                      }
+                    }
                   }
                   return complete
                 }
@@ -428,6 +591,7 @@ export const makeBrokerEventInterpreter = (
                 !multiVersionBrokerOrderIds.has(input.order.brokerOrderId) &&
                 isStrictNonEmptyString(input.order.brokerOrderId) &&
                 isStrictNonEmptyString(input.sourceEventId) &&
+                isCacheableSourceEventId(input.sourceEventId) &&
                 isSha256(input.contentHash) &&
                 isUtcSourceTimestamp(input.sourceTimestamp)
               ) {
@@ -443,6 +607,7 @@ export const makeBrokerEventInterpreter = (
                 input._tag === 'Fill' &&
                 !candidateFillSourceIds.has(input.sourceEventId) &&
                 isStrictNonEmptyString(input.sourceEventId) &&
+                isCacheableSourceEventId(input.sourceEventId) &&
                 isSha256(input.contentHash)
               ) {
                 candidateFills.push(input)
@@ -472,12 +637,15 @@ export const makeBrokerEventInterpreter = (
                   ${orderTimestamps}::text[]
                 ) AS u(broker_order_id, source_event_id, content_hash, source_timestamp)
               ),
-              ev_orders AS MATERIALIZED (
+              ev_history AS MATERIALIZED (
                 SELECT ctid, xmin, cmin, event_id, event_kind, normalized_content_hash, source_event_id
                 FROM broker_events
                 WHERE broker = ${first.broker}
                   AND account_id = ${first.accountId}
-                  AND source_event_id = ANY(${orderSourceIds}::text[])
+                  AND (
+                    event_kind NOT IN ('ACCOUNT', 'POSITION')
+                    OR (source_event_id NOT LIKE 'account:%' AND source_event_id NOT LIKE 'position:%')
+                  )
               ),
               acc_orders AS MATERIALIZED (
                 SELECT ctid, xmin, cmin, event_id, broker_order_id, broker_updated_at
@@ -493,13 +661,6 @@ export const makeBrokerEventInterpreter = (
                 FROM acc_orders AS o
                 JOIN inp_orders AS io ON io.broker_order_id = o.broker_order_id
                 GROUP BY o.broker_order_id
-              ),
-              ev_fills AS MATERIALIZED (
-                SELECT ctid, xmin, cmin, event_id, event_kind, normalized_content_hash, source_event_id
-                FROM broker_events
-                WHERE broker = ${first.broker}
-                  AND account_id = ${first.accountId}
-                  AND source_event_id = ANY(${fillSourceIds}::text[])
               ),
               acc_fills AS MATERIALIZED (
                 SELECT ctid, xmin, cmin, event_id
@@ -526,7 +687,7 @@ export const makeBrokerEventInterpreter = (
                 NULL::text AS rcpt_fp,
                 NULL::text AS events_fp
               FROM inp_orders AS io
-              LEFT JOIN ev_orders AS ev ON ev.source_event_id = io.source_event_id
+              LEFT JOIN ev_history AS ev ON ev.source_event_id = io.source_event_id
               LEFT JOIN order_check AS oc ON oc.broker_order_id = io.broker_order_id
               WHERE ev.event_id IS NULL
                  OR length(ev.event_id) <> 64
@@ -550,7 +711,7 @@ export const makeBrokerEventInterpreter = (
                 ${fillSourceIds}::text[],
                 ${fillHashes}::text[]
               ) AS ifl(source_event_id, content_hash)
-              LEFT JOIN ev_fills AS ev ON ev.source_event_id = ifl.source_event_id
+              LEFT JOIN ev_history AS ev ON ev.source_event_id = ifl.source_event_id
               LEFT JOIN acc_fills AS f ON f.event_id = ev.event_id
               LEFT JOIN acc_tx AS t ON t.broker_event_id = ev.event_id
               LEFT JOIN acc_rcpt AS r ON r.broker_event_id = ev.event_id
@@ -595,15 +756,12 @@ export const makeBrokerEventInterpreter = (
                     COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text
                   FROM acc_rcpt
                 ) AS rcpt_fp,
-                ((SELECT count(*) FROM ev_orders) + (SELECT count(*) FROM ev_fills))::text
-                  || ':' || (
-                    COALESCE((SELECT bit_xor(hashtidextended(ctid, xmin::text::bigint)) FROM ev_orders), 0) #
-                    COALESCE((SELECT bit_xor(hashtidextended(ctid, xmin::text::bigint)) FROM ev_fills), 0)
-                  )::text
-                  || ':' || (
-                    COALESCE((SELECT bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)) FROM ev_orders), 0) #
-                    COALESCE((SELECT bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)) FROM ev_fills), 0)
-                  )::text AS events_fp
+                (
+                  SELECT count(*)::text || ':' ||
+                    COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' ||
+                    COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text
+                  FROM ev_history
+                ) AS events_fp
             `.pipe(Effect.flatMap(decodeCompleteHistorySteadyStateRows))
 
             const unmatchedOrderBrokerIds = new Set<string>()
@@ -654,6 +812,11 @@ export const makeBrokerEventInterpreter = (
               fallbackInputs.push(input)
             }
 
+            const subsetVerified: SubsetVerifiedComplete = {
+              exactOrders: new Map(),
+              equivalentOrders: new Map(),
+              fills: new Map(),
+            }
             if (fallbackInputs.length > 0) {
               const fallbackLatestOrders = latestOrderInputs.filter(
                 (input) =>
@@ -666,31 +829,63 @@ export const makeBrokerEventInterpreter = (
                 fallbackInputs,
                 fallbackLatestOrders,
                 complete,
+                subsetVerified,
               )
             }
 
-            if (verifiedFps !== undefined && unmatchedOrderBrokerIds.size === 0 && unmatchedFillSourceIds.size === 0) {
+            if (verifiedFps !== undefined) {
               const ordersByBrokerOrderId = new Map<string, VerifiedOrderHistoryEntry>()
-              const sourceEventIds: string[] = []
               for (const input of candidateOrders) {
-                ordersByBrokerOrderId.set(input.order.brokerOrderId, {
-                  sourceEventId: input.sourceEventId,
-                  contentHash: input.contentHash,
-                  sourceTimestamp: input.sourceTimestamp,
-                })
-                sourceEventIds.push(input.sourceEventId)
+                if (!unmatchedOrderBrokerIds.has(input.order.brokerOrderId)) {
+                  ordersByBrokerOrderId.set(input.order.brokerOrderId, {
+                    sourceEventId: input.sourceEventId,
+                    contentHash: input.contentHash,
+                    sourceTimestamp: input.sourceTimestamp,
+                  })
+                }
+              }
+              for (const [brokerOrderId, input] of subsetVerified.exactOrders) {
+                if (!multiVersionBrokerOrderIds.has(brokerOrderId) && isCacheableSourceEventId(input.sourceEventId)) {
+                  ordersByBrokerOrderId.set(brokerOrderId, {
+                    sourceEventId: input.sourceEventId,
+                    contentHash: input.contentHash,
+                    sourceTimestamp: input.sourceTimestamp,
+                  })
+                }
+              }
+              for (const [brokerOrderId, input] of subsetVerified.equivalentOrders) {
+                const snapshot = snapshotOfOrder(input.order)
+                if (
+                  snapshot !== undefined &&
+                  !multiVersionBrokerOrderIds.has(brokerOrderId) &&
+                  isCacheableSourceEventId(input.sourceEventId)
+                ) {
+                  ordersByBrokerOrderId.set(brokerOrderId, {
+                    sourceEventId: input.sourceEventId,
+                    contentHash: input.contentHash,
+                    sourceTimestamp: input.sourceTimestamp,
+                    equivalentOrderSnapshot: snapshot,
+                  })
+                }
               }
               const fillsBySourceEventId = new Map<string, string>()
               for (const input of candidateFills) {
-                fillsBySourceEventId.set(input.sourceEventId, input.contentHash)
-                sourceEventIds.push(input.sourceEventId)
+                if (!unmatchedFillSourceIds.has(input.sourceEventId)) {
+                  fillsBySourceEventId.set(input.sourceEventId, input.contentHash)
+                }
               }
-              setCachedCompleteHistory(cacheKey, {
-                fps: verifiedFps,
-                ordersByBrokerOrderId,
-                fillsBySourceEventId,
-                sourceEventIds,
-              })
+              for (const [sourceEventId, contentHash] of subsetVerified.fills) {
+                if (isCacheableSourceEventId(sourceEventId)) {
+                  fillsBySourceEventId.set(sourceEventId, contentHash)
+                }
+              }
+              if (ordersByBrokerOrderId.size + fillsBySourceEventId.size >= COMPLETE_HISTORY_FAST_PATH_MIN_INPUTS) {
+                setCachedCompleteHistory(cacheKey, {
+                  fps: verifiedFps,
+                  ordersByBrokerOrderId,
+                  fillsBySourceEventId,
+                })
+              }
             }
 
             return complete
@@ -875,5 +1070,220 @@ export const makeBrokerEventInterpreter = (
       ),
     )
 
-  return { append, completeHistory, ingest, ingestPositions }
+  const appendFills = (
+    inputs: readonly FillEventInput[],
+  ): Effect.Effect<readonly EventReceipt[], ExecutionStoreError> =>
+    runExecutionOperation(
+      'ingest',
+      Effect.gen(function* () {
+        const first = inputs[0]
+        if (first === undefined) return []
+        if (inputs.some((input) => input.broker !== first.broker || input.accountId !== first.accountId)) {
+          return yield* failExecutionStore('ingest', 'invariant', 'broker history spans multiple accounts')
+        }
+        const seenContentBySourceId = new Map<string, string>()
+        const uniqueSourceEventIds: string[] = []
+        for (const input of inputs) {
+          const previousHash = seenContentBySourceId.get(input.sourceEventId)
+          if (previousHash !== undefined) {
+            if (previousHash !== input.contentHash) {
+              return yield* failExecutionStore(
+                'ingest',
+                'conflict',
+                'broker source identity was reused with different content',
+              )
+            }
+          } else {
+            seenContentBySourceId.set(input.sourceEventId, input.contentHash)
+            uniqueSourceEventIds.push(input.sourceEventId)
+          }
+        }
+
+        yield* sql`SELECT pg_advisory_xact_lock(hashtextextended(${`${first.broker}:${first.accountId}`}, 0))`
+
+        const lookupRows = yield* sql<Record<string, unknown>>`
+          WITH existing AS (
+            SELECT
+              source_event_id,
+              event_id,
+              event_kind,
+              normalized_content_hash AS content_hash,
+              source_sequence::text AS source_sequence
+            FROM broker_events
+            WHERE broker = ${first.broker}
+              AND account_id = ${first.accountId}
+              AND source_event_id = ANY(${uniqueSourceEventIds}::text[])
+          ),
+          last_seq AS (
+            SELECT COALESCE(max(source_sequence), -1)::text AS last_sequence
+            FROM broker_events
+            WHERE broker = ${first.broker}
+              AND account_id = ${first.accountId}
+          )
+          SELECT
+            e.source_event_id,
+            e.event_id,
+            e.event_kind,
+            e.content_hash,
+            e.source_sequence,
+            l.last_sequence
+          FROM last_seq AS l
+          LEFT JOIN existing AS e ON true
+        `.pipe(Effect.flatMap(decodeFillBatchLookupRows))
+
+        const firstLookup = lookupRows[0]
+        if (firstLookup === undefined) {
+          return yield* failExecutionStore('ingest', 'invariant', 'broker event sequence lookup returned no rows')
+        }
+        let currentLastSequence = firstLookup.last_sequence
+        const existingBySourceId = new Map<string, EventRow[]>()
+        for (const row of lookupRows) {
+          if (row.source_event_id === null) continue
+          if (
+            row.event_id === null ||
+            row.event_kind === null ||
+            row.content_hash === null ||
+            row.source_sequence === null
+          ) {
+            return yield* failExecutionStore('ingest', 'invariant', 'stored broker event row is incomplete')
+          }
+          const group = existingBySourceId.get(row.source_event_id)
+          const eventRow: EventRow = {
+            event_id: row.event_id,
+            event_kind: row.event_kind,
+            content_hash: row.content_hash,
+            source_sequence: row.source_sequence,
+          }
+          if (group !== undefined) group.push(eventRow)
+          else existingBySourceId.set(row.source_event_id, [eventRow])
+        }
+
+        const resolvedBySourceId = new Map<string, EventReceipt>()
+        const toInsert: {
+          readonly input: FillEventInput
+          readonly eventId: string
+          readonly sourceSequence: string
+        }[] = []
+        const receipts: EventReceipt[] = []
+        for (const input of inputs) {
+          const alreadyResolved = resolvedBySourceId.get(input.sourceEventId)
+          if (alreadyResolved !== undefined) {
+            receipts.push({ ...alreadyResolved, deduplicated: true })
+            continue
+          }
+          const decision = yield* liftStoreDecision(
+            'ingest',
+            decideBrokerEventAppend(input, existingBySourceId.get(input.sourceEventId) ?? []),
+          )
+          if (decision._tag === 'ReplayBrokerEvent') {
+            resolvedBySourceId.set(input.sourceEventId, decision.receipt)
+            receipts.push(decision.receipt)
+            continue
+          }
+          const sourceSequence = yield* liftStoreDecision('ingest', decideNextSourceSequence(currentLastSequence))
+          currentLastSequence = sourceSequence
+          yield* decodeBrokerEvent({
+            ...input,
+            schemaVersion: 'bayn.paper-broker-event.v1',
+            eventId: decision.eventId,
+            sourceSequence,
+          })
+          const receipt: EventReceipt = { eventId: decision.eventId, sourceSequence, deduplicated: false }
+          resolvedBySourceId.set(input.sourceEventId, receipt)
+          toInsert.push({ input, eventId: decision.eventId, sourceSequence })
+          receipts.push(receipt)
+        }
+
+        if (toInsert.length > 0) {
+          const eventRows = toInsert.map((item) => ({
+            event_id: item.eventId,
+            content_hash: item.input.contentHash,
+            source_event_id: item.input.sourceEventId,
+            source_sequence: item.sourceSequence,
+            occurred_at: item.input.occurredAt,
+            observed_at: item.input.observedAt,
+          }))
+          yield* sql`
+            INSERT INTO broker_events (
+              event_id, schema_version, content_hash, normalized_content_hash, event_kind, broker, account_id,
+              source_event_id, source_sequence, occurred_at, observed_at
+            )
+            SELECT
+              r.event_id,
+              'bayn.paper-broker-event.v1',
+              r.content_hash,
+              r.content_hash,
+              'FILL',
+              ${first.broker},
+              ${first.accountId},
+              r.source_event_id,
+              r.source_sequence::numeric,
+              r.occurred_at::timestamptz,
+              r.observed_at::timestamptz
+            FROM jsonb_to_recordset(${JSON.stringify(eventRows)}::jsonb) AS r(
+              event_id text,
+              content_hash text,
+              source_event_id text,
+              source_sequence text,
+              occurred_at text,
+              observed_at text
+            )
+          `
+
+          const fillRows = toInsert.map((item) => ({
+            event_id: item.eventId,
+            schema_version: item.input.fill.schemaVersion,
+            fill_id: item.input.fill.fillId,
+            broker_order_id: item.input.fill.brokerOrderId,
+            client_order_id: item.input.fill.clientOrderId,
+            intent_id: item.input.fill.intentId ?? null,
+            symbol: item.input.fill.symbol,
+            side: item.input.fill.side,
+            quantity_atoms: item.input.fill.quantityAtoms,
+            price_atoms: item.input.fill.priceAtoms,
+            fee_micros: item.input.fill.feeMicros,
+            source_timestamp: item.input.sourceTimestamp,
+          }))
+          yield* sql`
+            INSERT INTO fills (
+              event_id, account_id, schema_version, fill_id, broker_order_id, client_order_id, intent_id,
+              symbol, side, quantity_atoms, price_atoms, fee_micros, source_timestamp
+            )
+            SELECT
+              r.event_id,
+              ${first.accountId},
+              r.schema_version,
+              r.fill_id,
+              r.broker_order_id,
+              r.client_order_id,
+              r.intent_id,
+              r.symbol,
+              r.side,
+              r.quantity_atoms::numeric,
+              r.price_atoms::numeric,
+              r.fee_micros::numeric,
+              r.source_timestamp
+            FROM jsonb_to_recordset(${JSON.stringify(fillRows)}::jsonb) AS r(
+              event_id text,
+              schema_version text,
+              fill_id text,
+              broker_order_id text,
+              client_order_id text,
+              intent_id text,
+              symbol text,
+              side text,
+              quantity_atoms text,
+              price_atoms text,
+              fee_micros text,
+              source_timestamp text
+            )
+          `
+          completeHistoryCache.delete(`${first.broker}:${first.accountId}`)
+        }
+
+        return receipts
+      }),
+    )
+
+  return { appendFills, completeHistory, ingest, ingestPositions }
 }

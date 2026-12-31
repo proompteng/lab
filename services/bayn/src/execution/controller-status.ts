@@ -81,6 +81,11 @@ export interface ExecutionControllerStatusStoreShape {
   readonly read: (
     controllerKey: string,
   ) => Effect.Effect<ExecutionControllerStatus | null, ExecutionControllerStatusStoreError>
+  readonly readForAdvance?: (
+    controllerKey: string,
+    epoch: number,
+    sequence: number,
+  ) => Effect.Effect<ExecutionControllerStatus | null, ExecutionControllerStatusStoreError>
 }
 
 export class ExecutionControllerStatusStore extends Context.Service<

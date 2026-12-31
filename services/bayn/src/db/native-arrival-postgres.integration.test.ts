@@ -11,6 +11,7 @@ import {
   decodeNativeArrivalChunk,
   makeNativeArrivalChunk,
   nativeArrival,
+  nativeArrivalCaptureId,
   NativeArrivalCaptureError,
   type NativeArrivalChunk,
 } from '../market-data/streaming/native-arrival'
@@ -378,6 +379,240 @@ describePostgres('PostgreSQL native arrival retention', () => {
           expect(end?.['payload']).toMatchObject({ status: 'STOPPED', durableConsumerSequence: 2 })
         }),
       )
+    },
+  )
+
+  test.each([
+    ['connection', 'pre-commit'],
+    ['connection', 'post-commit'],
+    ['statement-timeout', 'pre-commit'],
+    ['statement-timeout', 'post-commit'],
+    ['57P03', 'pre-commit'],
+    ['57P03', 'post-commit'],
+  ] as const)(
+    'a lost %s %s end seal recovers within the 5-second finalizer deadline and seals STOPPED',
+    async (failure, phase) => {
+      let endAttempts = 0
+      const capture = await runtime.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const sql = yield* PgClient.PgClient
+            const disconnected =
+              failure === '57P03'
+                ? yield* nativeArrivalPostgresFailure(failure)
+                : new SqlError({
+                    reason:
+                      failure === 'connection'
+                        ? new ConnectionError({
+                            cause: new Error('PostgreSQL connection exceeded its inactivity deadline'),
+                            message: 'PgConnection: Socket error',
+                            operation: 'query',
+                          })
+                        : new StatementTimeoutError({
+                            cause: new Error('canceling statement due to statement timeout'),
+                            message: 'PgConnection: Query failed',
+                            operation: 'query',
+                          }),
+                  })
+            const baseStore = makeNativeArrivalStore(sql)
+            const flakyEndSql = new Proxy(sql, {
+              get(target, property, receiver) {
+                if (property !== 'withTransaction') return Reflect.get(target, property, receiver)
+                return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+                  Effect.suspend(() => {
+                    if (endAttempts === 0 && phase === 'pre-commit') {
+                      endAttempts++
+                      return Effect.fail(disconnected)
+                    }
+                    return target.withTransaction(effect).pipe(
+                      Effect.tap(() =>
+                        Effect.suspend(() => {
+                          endAttempts++
+                          return endAttempts === 1 && phase === 'post-commit' ? Effect.die(disconnected) : Effect.void
+                        }),
+                      ),
+                    )
+                  })
+              },
+            })
+            const flakyEndStore = makeNativeArrivalStore(flakyEndSql)
+            const capture = yield* makeNativeArrivalJournal(
+              epoch,
+              {
+                begin: baseStore.begin,
+                append: baseStore.append,
+                end: flakyEndStore.end,
+              },
+              { chunkBytes: 1, queueBytes: 1024 * 1024 },
+            )
+            const durable = (sequence: number) =>
+              Effect.gen(function* () {
+                while (capture.status().durableConsumerSequence < sequence) {
+                  expect(capture.status()).toMatchObject({ status: 'RECORDING', failure: null })
+                  yield* Effect.sleep('10 millis')
+                }
+              }).pipe(Effect.timeout('2 seconds'))
+            yield* capture.observe(observation(1))
+            yield* durable(1)
+            yield* capture.observe(observation(2))
+            yield* durable(2)
+            expect(endAttempts).toBe(0)
+            return capture
+          }),
+        ),
+      )
+      expect(endAttempts).toBe(2)
+      expect(capture.status()).toMatchObject({
+        status: 'STOPPED',
+        observedConsumerSequence: 2,
+        durableConsumerSequence: 2,
+        failure: null,
+      })
+      await runtime.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          const first = chunk(0, null)
+          const second = chunk(1, first.contentHash)
+          const [end] = yield* sql`SELECT payload FROM native_arrival_ends WHERE capture_id=${epoch.captureId}`
+          expect(end?.['payload']).toMatchObject({
+            status: 'STOPPED',
+            observedConsumerSequence: 2,
+            durableConsumerSequence: 2,
+            lastChunkHash: second.contentHash,
+          })
+        }),
+      )
+    },
+  )
+
+  test('a PostgreSQL statement timeout rolls back the first end seal, retries, and emits transactional WAL on identical retry', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        let attempts = 0
+        const acknowledgements: { readonly xid: string | null; readonly walAdvanced: boolean }[] = []
+        const timedOut = new Proxy(sql, {
+          get(target, property, receiver) {
+            if (property !== 'withTransaction') return Reflect.get(target, property, receiver)
+            return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+              target.withTransaction(
+                Effect.gen(function* () {
+                  yield* target`SET LOCAL statement_timeout='50ms'`
+                  const [before] = yield* target`SELECT pg_current_wal_insert_lsn()::text AS lsn`.pipe(
+                    Effect.flatMap(Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ lsn: Schema.String })]))),
+                  )
+                  const result = yield* effect
+                  if (++attempts === 1) yield* target`SELECT pg_sleep(0.2)`
+                  const [after] = yield* target`
+                    SELECT pg_current_xact_id_if_assigned()::text AS xid,
+                      pg_current_wal_insert_lsn() > ${before.lsn}::pg_lsn AS "walAdvanced"
+                  `.pipe(
+                    Effect.flatMap(
+                      Schema.decodeUnknownEffect(
+                        Schema.Tuple([
+                          Schema.Struct({ xid: Schema.NullOr(Schema.String), walAdvanced: Schema.Boolean }),
+                        ]),
+                      ),
+                    ),
+                  )
+                  acknowledgements.push(after)
+                  return result
+                }),
+              )
+          },
+        })
+        const first = chunk(0, null)
+        const baseStore = makeNativeArrivalStore(sql)
+        yield* baseStore.begin(epoch)
+        yield* baseStore.append([first])
+        const end = {
+          captureId: epoch.captureId,
+          status: 'STOPPED',
+          observedConsumerSequence: 1,
+          durableConsumerSequence: 1,
+          lastChunkHash: first.contentHash,
+          reason: null,
+          consumerScopeCompleted: true,
+        } as const
+        const store = makeNativeArrivalStore(timedOut)
+        yield* store.end(end)
+        expect(attempts).toBe(2)
+        yield* store.end(end)
+        expect(attempts).toBe(3)
+        expect(acknowledgements).toHaveLength(2)
+        for (const acknowledgement of acknowledgements) {
+          expect(acknowledgement.xid).not.toBeNull()
+          expect(acknowledgement.walAdvanced).toBe(true)
+        }
+        const [stored] = yield* sql`SELECT payload FROM native_arrival_ends WHERE capture_id=${epoch.captureId}`
+        expect(stored?.['payload']).toMatchObject(end)
+      }),
+    )
+  })
+
+  test.each(['prefix-mismatch', 'defect', 'mixed', 'interruption'] as const)(
+    'end recovery fails closed on attempt 1 for non-transient %s',
+    async (failure) => {
+      const first = chunk(0, null)
+      const disconnected = new SqlError({
+        reason: new ConnectionError({
+          cause: new Error('fixture socket disconnected'),
+          message: 'fixture connection lost',
+          operation: 'query',
+        }),
+      })
+      const unrelated = new Error('unrelated seal defect')
+      let attempts = 0
+      const exit = await runtime.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          const baseStore = makeNativeArrivalStore(sql)
+          yield* baseStore.begin(epoch)
+          yield* baseStore.append([first])
+          const broken =
+            failure === 'prefix-mismatch'
+              ? sql
+              : new Proxy(sql, {
+                  get(target, property, receiver) {
+                    if (property !== 'withTransaction') return Reflect.get(target, property, receiver)
+                    return () =>
+                      Effect.suspend(() => {
+                        attempts++
+                        return failure === 'interruption'
+                          ? Effect.interrupt
+                          : failure === 'mixed'
+                            ? Effect.failCause(
+                                Cause.fromReasons([Cause.makeDieReason(disconnected), Cause.makeDieReason(unrelated)]),
+                              )
+                            : Effect.die(unrelated)
+                      })
+                  },
+                })
+          const end = {
+            captureId: epoch.captureId,
+            status: 'STOPPED',
+            observedConsumerSequence: 1,
+            durableConsumerSequence: failure === 'prefix-mismatch' ? 0 : 1,
+            lastChunkHash: first.contentHash,
+            reason: null,
+            consumerScopeCompleted: true,
+          } as const
+          const result = yield* Effect.exit(makeNativeArrivalStore(broken).end(end))
+          expect(yield* sql`SELECT count(*)::int AS count FROM native_arrival_ends`).toEqual([{ count: 0 }])
+          return result
+        }),
+      )
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (failure === 'prefix-mismatch') {
+        expect(attempts).toBe(0)
+      } else {
+        expect(attempts).toBe(1)
+        if (Exit.isFailure(exit)) {
+          if (failure === 'interruption') expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+          if (failure === 'defect' || failure === 'mixed')
+            expect(exit.cause.reasons.some((reason) => reason._tag === 'Die' && reason.defect === unrelated)).toBe(true)
+        }
+      }
     },
   )
 
@@ -1108,4 +1343,120 @@ describePostgres('PostgreSQL native arrival retention', () => {
       }),
     )
   }, 15_000)
+
+  test('slow overlapped append across four staggered epochs enforces 64-chunk and 4 MiB caps without deadlocks or duplicates', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* sql`CREATE FUNCTION native_arrival_overlap_delay() RETURNS trigger LANGUAGE plpgsql AS $delay$
+          BEGIN
+            PERFORM pg_sleep(0.001);
+            RETURN NEW;
+          END $delay$`
+        yield* sql`CREATE TRIGGER native_arrival_overlap_delay BEFORE INSERT ON native_arrival_chunks
+          FOR EACH ROW EXECUTE FUNCTION native_arrival_overlap_delay()`
+
+        const epochs = Array.from({ length: 4 }, (_, idx) => {
+          const bootstrap = { ...epoch.bootstrap, epoch: `overlap-epoch-${idx}` }
+          return {
+            ...epoch,
+            bootstrap,
+            captureId: Result.getOrThrow(nativeArrivalCaptureId(epoch.build, bootstrap, epoch.sources)),
+          }
+        })
+        const recordsPerEpoch = 70
+        const batchSizes: number[] = []
+        const batchBytes: number[] = []
+        const appendDurationsMs: number[] = []
+        const baseStore = makeNativeArrivalStore(sql)
+        const wave1Ready = yield* Deferred.make<void>()
+        const releaseWave1First = yield* Deferred.make<void>()
+        const wave2Started = yield* Deferred.make<void>()
+        const store = {
+          ...baseStore,
+          append: (batch: readonly NativeArrivalChunk[]) =>
+            Effect.gen(function* () {
+              const startedAt = performance.now()
+              batchSizes.push(batch.length)
+              batchBytes.push(batch.reduce((sum, chunk) => sum + chunk.compressed.byteLength, 0))
+              if (batch[0]?.header.captureId === epochs[0]!.captureId && batch[0]?.header.ordinal === 0) {
+                yield* Deferred.succeed(wave1Ready, undefined)
+                yield* Deferred.await(releaseWave1First)
+              }
+              yield* baseStore.append(batch)
+              appendDurationsMs.push(performance.now() - startedAt)
+            }),
+        }
+
+        const runEpoch = (item: (typeof epochs)[number], waitBeforeClose?: Effect.Effect<void>) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const capture = yield* makeNativeArrivalJournal(item, store, {
+                chunkBytes: 1,
+                queueBytes: 8 * 1024 * 1024,
+                overflow: 'fail-incomplete',
+                finalizerTimeoutMs: 20_000,
+              })
+              for (let sequence = 1; sequence <= recordsPerEpoch; sequence++) {
+                yield* capture.observe(observation(sequence, sha256(`${item.bootstrap.epoch}-${sequence}`)))
+              }
+              if (waitBeforeClose !== undefined) yield* waitBeforeClose
+            }),
+          )
+
+        // Wave 1 (epochs 0, 1) holds epoch 0's first append until Wave 2 (epochs 2, 3) overlaps it and
+        // >= 65 chunks accumulate so PostgreSQL executes a capped <= 64-chunk transaction.
+        const wave1 = yield* Effect.forkChild(
+          Effect.forEach(
+            [epochs[0]!, epochs[1]!],
+            (item, idx) => runEpoch(item, idx === 0 ? Deferred.await(wave2Started) : undefined),
+            {
+              concurrency: 2,
+            },
+          ),
+        )
+        yield* Deferred.await(wave1Ready)
+        const wave2 = yield* Effect.forkChild(
+          Effect.forEach(
+            [epochs[2]!, epochs[3]!],
+            (item, idx) =>
+              Effect.gen(function* () {
+                if (idx === 0) yield* Deferred.succeed(wave2Started, undefined)
+                yield* runEpoch(item)
+              }),
+            { concurrency: 2 },
+          ),
+        )
+        yield* Deferred.await(wave2Started)
+        yield* Effect.sleep('100 millis')
+        yield* Deferred.succeed(releaseWave1First, undefined)
+        yield* Fiber.await(wave1)
+        yield* Fiber.await(wave2)
+
+        expect(batchSizes.length).toBeGreaterThan(0)
+        expect(Math.max(...batchSizes)).toBeLessThanOrEqual(64)
+        expect(Math.max(...batchBytes)).toBeLessThanOrEqual(4 * 1024 * 1024)
+        expect(appendDurationsMs.length).toBe(batchSizes.length)
+
+        for (const item of epochs) {
+          const retained: NativeArrivalChunk[] = []
+          let afterOrdinal = -1
+          for (;;) {
+            const page = yield* readNativeArrivalChunks(sql, item.captureId, afterOrdinal)
+            if (page.length === 0) break
+            retained.push(...page)
+            afterOrdinal = page.at(-1)!.header.ordinal
+          }
+          const decoded = retained.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk, item)))
+          expect(decoded).toHaveLength(recordsPerEpoch)
+          expect(decoded.map((record) => record.receipt.consumerSequence)).toEqual(
+            Array.from({ length: recordsPerEpoch }, (_, index) => index + 1),
+          )
+        }
+        const ends =
+          yield* sql`SELECT count(*)::int AS count FROM native_arrival_ends WHERE payload->>'status' = 'STOPPED'`
+        expect(ends).toEqual([{ count: 4 }])
+      }),
+    )
+  }, 30_000)
 })

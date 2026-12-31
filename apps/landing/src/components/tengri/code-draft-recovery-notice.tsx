@@ -35,8 +35,8 @@ export function CodeDraftRecoveryNotice({
         Keep a copy of your unsaved edits
       </p>
       <p className="mt-1 text-zinc-300">
-        Browser storage is unavailable or full. These drafts are only in this tab, including while your agent is
-        sleeping. Download them before reloading or closing it.
+        Browser storage is unavailable or full. These drafts are only in this tab. Download them before reloading or
+        closing it.
       </p>
       <ul className="mt-3 max-h-48 space-y-2 overflow-y-auto">
         {ownedDrafts.map((draft) => (

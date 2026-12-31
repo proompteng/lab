@@ -14,7 +14,9 @@ import {
   TradeAnchoredEntryPolicySchema,
   TradeAnchoredEntryRejectionReason,
   TradeAnchoredEntrySide,
+  Trailing5sTradeBucketSchema,
   defaultTradeAnchoredEntryPolicy,
+  defaultTradeAnchoredEntryPolicyV2,
   evaluateTradeAnchoredEntryPrice,
   type TradeAnchoredEntryObservation,
   type TradeAnchoredEntryPolicy,
@@ -826,6 +828,186 @@ describe('trade-anchored entry pricing & IEX spread-recovery engine', () => {
         ),
         { numRuns: 150 },
       )
+    })
+  })
+
+  describe('tight-quote marketable limit opt-in (clampTightQuoteToDisplayedTouch: false)', () => {
+    it('keeps defaultTradeAnchoredEntryPolicyV2 unchanged and preserves touch clamping when omitted', () => {
+      expect(defaultTradeAnchoredEntryPolicyV2.clampTightQuoteToDisplayedTouch).toBeUndefined()
+      const tightLong = makeNvdaWideLongObservation({
+        quote: {
+          bidPriceMicros: '139950000',
+          askPriceMicros: '139970000',
+          eventAt: QUOTE_EVENT_AT,
+          ingestedAt: QUOTE_INGESTED_AT,
+        },
+        freshTrade: {
+          priceMicros: '139960000',
+          eventAt: TRADE_EVENT_AT,
+          ingestedAt: TRADE_INGESTED_AT,
+        },
+        completedBarClosePriceMicros: '139960000',
+        stopPriceMicros: '137860000',
+        takeProfitPriceMicros: '160950000',
+      })
+      const clamped = evaluateTradeAnchoredEntryPrice({
+        observation: tightLong,
+        policy: defaultTradeAnchoredEntryPolicyV2,
+      })
+      expect(clamped.admitted).toBe(true)
+      expect(clamped.recoveredFromWideIexSpread).toBe(false)
+      expect(clamped.clampedToDisplayedQuote).toBe(true)
+      expect(clamped.entryLimitPriceMicros).toBe('139970000')
+    })
+  })
+
+  describe('trailing 5s trade bucket time provenance', () => {
+    const decodeBucket = Schema.decodeUnknownResult(Trailing5sTradeBucketSchema, strictParseOptions)
+
+    it('accepts aligned 5s timed buckets and legacy untimed buckets, rejecting partial, unaligned, or wrong-duration windows', () => {
+      expect(
+        Result.isSuccess(
+          decodeBucket({
+            bucketStartAt: '2026-12-11T15:28:55.000Z',
+            bucketEndAt: '2026-12-11T15:29:00.000Z',
+            highPriceMicros: '185100000',
+            lowPriceMicros: '184950000',
+            closePriceMicros: '185020000',
+            tradeCount: 3,
+          }),
+        ),
+      ).toBe(true)
+      expect(
+        Result.isSuccess(
+          decodeBucket({
+            highPriceMicros: '185100000',
+            lowPriceMicros: '184950000',
+            closePriceMicros: '185020000',
+            tradeCount: 3,
+          }),
+        ),
+      ).toBe(true)
+      const invalidBuckets = [
+        {
+          bucketStartAt: '2026-12-11T15:28:55.000Z',
+          highPriceMicros: '185100000',
+          lowPriceMicros: '184950000',
+          closePriceMicros: '185020000',
+          tradeCount: 3,
+        },
+        {
+          bucketEndAt: '2026-12-11T15:29:00.000Z',
+          highPriceMicros: '185100000',
+          lowPriceMicros: '184950000',
+          closePriceMicros: '185020000',
+          tradeCount: 3,
+        },
+        {
+          bucketStartAt: '2026-12-11T15:28:56.000Z',
+          bucketEndAt: '2026-12-11T15:29:01.000Z',
+          highPriceMicros: '185100000',
+          lowPriceMicros: '184950000',
+          closePriceMicros: '185020000',
+          tradeCount: 3,
+        },
+        {
+          bucketStartAt: '2026-12-11T15:28:50.000Z',
+          bucketEndAt: '2026-12-11T15:29:00.000Z',
+          highPriceMicros: '185100000',
+          lowPriceMicros: '184950000',
+          closePriceMicros: '185020000',
+          tradeCount: 3,
+        },
+      ]
+      for (const candidate of invalidBuckets) {
+        expect(Result.isFailure(decodeBucket(candidate))).toBe(true)
+      }
+    })
+
+    it('rejects future, stale, and incoherent trailing 5s trade buckets while admitting fresh timed and legacy untimed buckets', () => {
+      const base = makeNvdaWideLongObservation({
+        prior1mVolumeShares: '5000',
+      })
+      const fresh = evaluateTradeAnchoredEntryPrice({
+        policy: defaultTradeAnchoredEntryPolicyV2,
+        observation: {
+          ...base,
+          trailing5sTradeBucket: {
+            bucketStartAt: '2026-12-11T15:28:55.000Z',
+            bucketEndAt: '2026-12-11T15:29:00.000Z',
+            highPriceMicros: '185100000',
+            lowPriceMicros: '184950000',
+            closePriceMicros: '185020000',
+            tradeCount: 3,
+          },
+        },
+      })
+      expect(fresh.admitted).toBe(true)
+
+      const untimed = evaluateTradeAnchoredEntryPrice({
+        policy: defaultTradeAnchoredEntryPolicyV2,
+        observation: {
+          ...base,
+          trailing5sTradeBucket: {
+            highPriceMicros: '185100000',
+            lowPriceMicros: '184950000',
+            closePriceMicros: '185020000',
+            tradeCount: 3,
+          },
+        },
+      })
+      expect(untimed.admitted).toBe(true)
+
+      const future = evaluateTradeAnchoredEntryPrice({
+        policy: defaultTradeAnchoredEntryPolicyV2,
+        observation: {
+          ...base,
+          trailing5sTradeBucket: {
+            bucketStartAt: '2026-12-11T15:29:00.000Z',
+            bucketEndAt: '2026-12-11T15:29:05.000Z',
+            highPriceMicros: '185100000',
+            lowPriceMicros: '184950000',
+            closePriceMicros: '185020000',
+            tradeCount: 3,
+          },
+        },
+      })
+      expect(future.admitted).toBe(false)
+      expect(future.rejectionReason).toBe(TradeAnchoredEntryRejectionReason.FutureTrade)
+
+      const stale = evaluateTradeAnchoredEntryPrice({
+        policy: defaultTradeAnchoredEntryPolicyV2,
+        observation: {
+          ...base,
+          trailing5sTradeBucket: {
+            bucketStartAt: '2026-12-11T15:28:20.000Z',
+            bucketEndAt: '2026-12-11T15:28:25.000Z',
+            highPriceMicros: '185100000',
+            lowPriceMicros: '184950000',
+            closePriceMicros: '185020000',
+            tradeCount: 3,
+          },
+        },
+      })
+      expect(stale.admitted).toBe(false)
+      expect(stale.rejectionReason).toBe(TradeAnchoredEntryRejectionReason.StaleTrade)
+
+      const incoherent = evaluateTradeAnchoredEntryPrice({
+        policy: defaultTradeAnchoredEntryPolicyV2,
+        observation: {
+          ...base,
+          trailing5sTradeBucket: {
+            bucketStartAt: '2026-12-11T15:28:55.000Z',
+            bucketEndAt: '2026-12-11T15:29:00.000Z',
+            highPriceMicros: '185100000',
+            lowPriceMicros: '184950000',
+            closePriceMicros: '185200000',
+            tradeCount: 3,
+          },
+        },
+      })
+      expect(incoherent.admitted).toBe(false)
+      expect(incoherent.rejectionReason).toBe(TradeAnchoredEntryRejectionReason.Trailing5sTradeRangeExceedsCap)
     })
   })
 })

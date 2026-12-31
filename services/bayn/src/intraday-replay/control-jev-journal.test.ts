@@ -34,6 +34,17 @@ import { nativeJevFixture, nativeJevInference } from '../jev/native.test-support
 import { JevResolutionStatus } from '../jev/resolution'
 import { evaluateJevObservation } from '../jev/runtime'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
+import { formatRecordedEntryFeatureFlags, type BaynFeatureFlags } from '../feature-flags/catalog'
+import { regularEquitySessions } from '../market-hours'
+import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
+import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
+import { ownJevObservation } from '../jev/observation'
+import { JevPurpose } from '../jev/portfolio'
+import { candidateJevProtocolV60Document } from '../jev/protocol'
+import { prepareJevTradingSignalBatch } from '../jev/trading-signals'
+import { v59SessionFixture } from '../jev/v59-xenon-cutover.test-support'
+import { evaluateXenonPlanWithFullBasket, originatingXenonDecisionMinute } from '../jev/xenon-signals'
+import { flatJevPortfolioAt, nativeJevMarketInputs } from '../jev/native.test-support'
 import { makeControlJevJournal } from './control-jev-journal'
 
 const runId = '3'.repeat(64)
@@ -368,5 +379,93 @@ test('raw chart and Jev provider calls bind their parent through the committed s
       yield* persistHandoffFixture(journal.handoffs, completion.handoff)
       yield* journal.retainCall(jevCall)
       expect((yield* journal.calls).map((call) => call.stage)).toEqual(['CHART', 'JEV'])
+    }),
+  ))
+
+test('V60 journal replay preserves recorded featureFlags and sessionReentry and rejects tampered flags', () =>
+  run(
+    Effect.gen(function* () {
+      const { fs, directory, journal } = yield* setup
+      const minute = 90
+      const document = candidateJevProtocolV60Document
+      const origin = originatingXenonDecisionMinute(minute, 2, document) ?? minute
+      const { calendar, sessionDate } = streamingFixtureRequest()
+      const openMs = Date.parse(regularEquitySessions(calendar).find((e) => e.date === sessionDate)!.openAt)
+      const observedAt = new Date(openMs + (minute + 1) * 60_000 + 2_000).toISOString()
+      const controlAccountId = `research-control-${runId}`
+      const portfolio = Result.getOrThrow(flatJevPortfolioAt(observedAt, controlAccountId))
+      const { protocol, query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, document)
+      const perSymbol = <T>(get: (symbol: string) => T) =>
+        Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
+      const raw = makeIntradayMomentumTestSnapshot(
+        protocol,
+        query,
+        perSymbol(() => 0.002),
+        100,
+        perSymbol(() => 1_000),
+      )
+      const { snapshot } = streamingFixtureFromRaw(
+        {
+          ...raw,
+          bars: raw.bars.map((bar) => ({
+            ...bar,
+            close: Date.parse(bar.eventAt) === openMs + (origin - 30) * 60_000 ? 100 : 100.2,
+          })),
+        },
+        query,
+      )
+      const { xenonHistory, equityShortEligibility } = v59SessionFixture(
+        query.candidateSymbols,
+        controlAccountId,
+        observedAt,
+        openMs,
+        true,
+        true,
+      )
+      const v60Obs = Result.getOrThrow(
+        makeJevObservation({
+          cycleId: Result.getOrThrow(canonicalHashV1Result({ runId, sessionDate })),
+          authorityGenerationHash: Result.getOrThrow(
+            canonicalHashV1Result({ runId, scope: 'SIMULATED_CONTROL', protocol }),
+          ),
+          protocol,
+          portfolio,
+          snapshot,
+          xenonHistory,
+          equityShortEligibility,
+        }),
+      )
+      const owned = Result.getOrThrow(ownJevObservation(v60Obs.payload))
+      const baseline = Result.getOrThrow(evaluateXenonPlanWithFullBasket(owned.verified, { graceMinutes: 2 }))
+      const enterOrder = baseline.orders.find((o) => o.action === 'ENTER')!
+      const closedAt = new Date(Date.parse(snapshot.manifest.rangeEndAt) - 5 * 60_000).toISOString()
+      const flags: BaynFeatureFlags = { xenonTripleRisk: true, xenonObservedRanking: true }
+      const expiresAt = new Date(Date.parse(observedAt) + protocol.inferenceValidityMs).toISOString()
+      const prepared = Result.getOrThrow(
+        prepareJevTradingSignalBatch(owned, expiresAt, JevBatchPlanVersion.V8, {
+          featureFlags: flags,
+          sessionClosedRoundTrips: [
+            { symbol: enterOrder.symbol, side: enterOrder.side, netPnlMicros: '-1000000', closedAt },
+          ],
+        }),
+      )
+      yield* TestClock.setTime(Date.parse(observedAt))
+      const begun = yield* journal.batches.begin(prepared)
+      expect(begun.plan.featureFlags).toEqual(formatRecordedEntryFeatureFlags(flags))
+      expect(begun.plan.sessionReentry?.sessionClosedRoundTrips).toHaveLength(1)
+      const readBack = yield* journal.batches.read(prepared.plan.batchId)
+      expect(readBack?.plan.batchId).toBe(prepared.plan.batchId)
+      expect(readBack?.plan.featureFlags).toEqual(formatRecordedEntryFeatureFlags(flags))
+
+      // Tampering with persisted batch featureFlags fails closed on read.
+      const batchPath = `${directory}/batch-${prepared.plan.batchId}.json`
+      const tampered = {
+        ...prepared.plan,
+        featureFlags: formatRecordedEntryFeatureFlags({ xenonTripleRisk: false, xenonObservedRanking: true }),
+      }
+      yield* fs.writeFileString(batchPath, JSON.stringify(tampered))
+      expect(Result.isFailure(yield* Effect.result(journal.batches.read(prepared.plan.batchId)))).toBeTrue()
+      yield* fs.writeFileString(batchPath, JSON.stringify(prepared.plan))
+      expect((yield* journal.batches.read(prepared.plan.batchId))?.plan.batchId).toBe(prepared.plan.batchId)
     }),
   ))

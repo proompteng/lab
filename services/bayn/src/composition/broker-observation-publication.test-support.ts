@@ -49,7 +49,7 @@ const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
       return [{ status: 'RESERVED', generation: 1, startedAt, nextPollNotBeforeMs: Number(values.at(-2)) }]
     }
     if (query.includes('WITH failed AS')) invalidations++
-    if (query.includes('WITH published AS')) publications++
+    if (query.includes('UPDATE broker_observations SET available = true')) publications++
     return []
   })
 

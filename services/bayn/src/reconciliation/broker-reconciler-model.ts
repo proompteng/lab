@@ -14,10 +14,11 @@ import {
 } from '../broker/observations'
 import type { ExecutionStoreError } from '../db/execution-store/contract'
 import { reconciliationIncompleteRestrictionReason } from '../execution/authority'
-import type { BrokerSnapshot, ReconciliationReport } from '../db/reconciliation'
+import type { ReconciliationReport } from '../db/reconciliation'
 import type { WriterFenceError } from '../execution/writer-fence'
 import type { CanonicalHashFailure } from '../hash'
 import type { ReconciledBrokerState, ReconciliationRiskContext } from './broker-model'
+import type { SessionReentrySourceOptions } from '../jev/session-reentry-policy'
 import type { SessionStoppedSide } from '../jev/session-stop-cooldown'
 
 import type { CashReportingQuantum } from '../broker/alpaca/cash-reporting'
@@ -60,14 +61,7 @@ export interface NormalizedBrokerSnapshot {
   readonly fees: readonly Observed<import('../broker/alpaca/model').FeeActivity>[]
 }
 
-export interface ReconciliationWriteDecision {
-  readonly snapshot: BrokerSnapshot
-  readonly unknownOrderCount: number
-  readonly orderCount: number
-  readonly fillCount: number
-}
-
-export interface ReconciliationPassResult {
+export interface ReconciliationPassResult extends SessionReentrySourceOptions {
   readonly report: ReconciliationReport
   readonly brokerState: ReconciledBrokerState
   readonly riskContext: ReconciliationRiskContext

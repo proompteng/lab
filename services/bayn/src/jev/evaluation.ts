@@ -1,7 +1,9 @@
 import { Clock, Context, Effect, Result } from 'effect'
 
 import type { OperationalError } from '../errors'
+import { createInternalFlag } from '../internal-brand'
 import { parseUtcMillis, utcInstantFromEpochMillis } from '../time'
+import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { prepareClaimedEntry } from './entry-inference'
 import {
   decodeJevEvaluationRequest,
@@ -27,9 +29,14 @@ export class JevEvaluationStore extends Context.Service<
   }
 >()('@proompteng/bayn/JevEvaluationStore') {}
 
+const dispatchFlag = createInternalFlag('bayn.jev.dispatch')
+
 export const makeJevDispatch = (input: { readonly request: JevEvaluationRequest; readonly claimedAt: string }) =>
   Result.gen(function* () {
-    const { request, claimedAt } = input
+    const { claimedAt } = input
+    const request = isV60PaperXenonProtocol(input.request.request.protocol)
+      ? yield* decodeJevEvaluationRequest(input.request)
+      : input.request
     const entry = yield* prepareClaimedEntry({
       requestId: request.requestId,
       input: request.request,
@@ -37,16 +44,15 @@ export const makeJevDispatch = (input: { readonly request: JevEvaluationRequest;
       expiresAt: request.expiresAt,
       claimedAt,
     })
-    const detachedInput = entry.prepared.input
     const visualClaim = entry.visualClaim === null ? null : Object.freeze(entry.visualClaim)
     // Only the single-use dispatch can release the detached request and its verified chart.
     const prepared = {
       ...entry,
-      claim: { ...entry.claim, input: detachedInput },
-      request: { ...request, request: detachedInput },
+      claim: { ...entry.claim, input: entry.prepared.input },
+      request: request.request === entry.prepared.input ? request : { ...request, request: entry.prepared.input },
     }
     let consumed = false
-    return Object.freeze({
+    const dispatch = {
       request,
       claimedAt,
       visualClaim,
@@ -58,8 +64,12 @@ export const makeJevDispatch = (input: { readonly request: JevEvaluationRequest;
         consumed = true
         return Effect.succeed(prepared)
       }),
-    })
+    }
+    dispatchFlag.mark(dispatch)
+    return Object.freeze(dispatch)
   })
+
+export const isJevDispatch = (value: unknown): value is JevDispatch => dispatchFlag.has(value)
 
 export type JevDispatch = Result.Result.Success<ReturnType<typeof makeJevDispatch>>
 

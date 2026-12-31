@@ -13,6 +13,7 @@ import { currentUtcInstant } from '../../time'
 import { pendingCashFees } from './activity-fees'
 import { makeSessionMarketCalendarRead } from './calendar-cache'
 import { BrokerPollFailureReason, BrokerReadError, BrokerReadErrorKind, configurationError } from './failures'
+import { invalidateEntryEligibilityCacheFor } from './http'
 import {
   OrderClass,
   OrderCollection,
@@ -692,6 +693,9 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
     fresh: BrokerReadShape,
     ticket: BrokerObservationTicket,
     timeoutMs: number,
+    options?: {
+      readonly canSlideHistory?: (estimatedAdditionalReads: number) => Effect.Effect<boolean, BrokerReadError>
+    },
   ): Effect.Effect<ObservedBrokerSnapshot, BrokerReadError> => {
     let capturedRetainedFeeVersion: string | undefined
     let capturedHistoryHash: string | undefined
@@ -796,6 +800,7 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                 previous?.historyHash,
                 readFeePages(fresh),
                 Effect.suspend(() => fresh.orders({ status: OrderCollection.Open, limit: ordersPageSize })),
+                options?.canSlideHistory,
               ),
               configuration: fresh.accountConfiguration,
             },
@@ -876,7 +881,10 @@ export const makeProjectedBrokerRead = (
     const observations = yield* BrokerObservations
     const calendarCache = yield* makeSessionMarketCalendarRead(fresh.marketCalendar)
     const cached = observations.readState
-    const invalidate = calendarCache.invalidate.pipe(Effect.andThen(observations.invalidate.pipe(Effect.orDie)))
+    const invalidate = calendarCache.invalidate.pipe(
+      Effect.andThen(invalidateEntryEligibilityCacheFor(fresh)),
+      Effect.andThen(observations.invalidate.pipe(Effect.orDie)),
+    )
     return {
       ...fresh,
       marketCalendar: calendarCache.read,

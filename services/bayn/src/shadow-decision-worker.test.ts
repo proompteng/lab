@@ -7,11 +7,31 @@ import { Cause, Effect, Exit, Fiber, Metric, Result, Schedule, Tracer } from 'ef
 import { PrometheusMetrics } from 'effect/observability'
 import { TestClock } from 'effect/testing'
 
-import { constructObserveShadowDecision as constructObservation, type ExecutionDecisionInput } from './shadow-decision'
+import {
+  constructExecutionDecision,
+  constructObserveShadowDecision as constructObservation,
+  type ExecutionDecisionInput,
+} from './shadow-decision'
 import { decideJevEntry, isOwnedJevEntryTarget } from './jev/decision'
+import { decideJevExit, JevExitReason } from './jev/exit'
+import { decodeJevPortfolio, JevPurpose } from './jev/portfolio'
+import { nativeJevFixture } from './jev/native.test-support'
+import { reconciledStateHash } from './reconciliation/broker-model'
+import { OrderSide, OrderStatus, OrderType, ReconciliationStatus, TimeInForce, type Order } from './execution/contracts'
+import { canonicalHashV1Result } from './hash'
 import { decisionConstructionFixture } from './shadow-decision-worker.test-support'
 import { decodeCycleDecisionDocument, type ExecutionDecisionDocument } from './shadow-decision-contract'
+import { markOwnedExecutionMarketDataBinding } from './shadow-decision-contract/market-data-binding'
 import { makeDecisionConstruction, type DecisionConstructionShape } from './decision-construction'
+import { planTargets, quoteBoundTargetPlannerInputSchemaVersion } from './target-planner/index'
+import { executionMarketDataBinding, adverseClosingQuotePrices } from './observe-composition/intraday-market-data'
+import { intradayReferencePrices } from './observe-composition/decision-builder/reference-prices'
+import { reduceRiskInputs } from './observe-composition/decision-builder/risk-inputs'
+import { persistIntradayRecordRows } from './market-data/intraday/verification'
+import { makeJevMarketTestSnapshot } from './testing/jev-market-fixture'
+import { streamingFixtureFromRaw } from './testing/streaming-market-fixture'
+import { IntradaySnapshotPurpose } from './market-data/intraday/model'
+import { jevPricingQuery } from './jev/runtime'
 
 let directory: string
 let input: ExecutionDecisionInput
@@ -474,8 +494,8 @@ test('wrong request and mode replies fail closed and terminate the worker', asyn
 test('owned Jev entry target preserves exact output across worker boundary and rejects cloned, tampered, getter and proxy inputs', async () => {
   if (input.compiledDecision.schemaVersion !== 'bayn.jev-entry-target.v7')
     throw new Error('Expected Jev entry target fixture')
-  // Deserialized fixture copy has no owned provenance.
-  expect(isOwnedJevEntryTarget(input.compiledDecision)).toBe(false)
+  // Deserialized copy has no owned provenance.
+  expect(isOwnedJevEntryTarget(structuredClone(input.compiledDecision))).toBe(false)
 
   // Genuine decideJevEntry output is deeply frozen and carries owned provenance.
   const ownedTarget = Result.getOrThrow(decideJevEntry(input.compiledDecision.evidence))
@@ -642,7 +662,7 @@ test('worker omits owned strategyDecision on return wire and parent reattaches e
   let rogueWorker: Worker | undefined
   const unownedOmissionRejected = await Effect.runPromise(
     usingBuilder(
-      (builder) => builder.execution(input),
+      (builder) => builder.execution({ ...input, compiledDecision: structuredClone(input.compiledDecision) }),
       () => {
         rogueWorker = new Worker(
           `const { parentPort } = require('node:worker_threads');
@@ -683,4 +703,463 @@ test('worker omits owned strategyDecision on return wire and parent reattaches e
   expect(Result.isFailure(duplicateOmissionRejected)).toBe(true)
   if (Result.isFailure(duplicateOmissionRejected)) expect(duplicateOmissionRejected.failure.failure).toBe('contract')
   expect(doubleWorker?.threadId).toBe(-1)
+}, 20_000)
+
+test('compact worker IPC omits owned decisionMarketData, reattaches exact instance, and fails closed on tampered bytes or rogue omission', async () => {
+  if (input.compiledDecision.schemaVersion !== 'bayn.jev-entry-target.v7' || input.decisionMarketData === undefined)
+    throw new Error('Expected Jev entry target and decisionMarketData fixture')
+  const ownedTarget = Result.getOrThrow(decideJevEntry(input.compiledDecision.evidence))
+  const ownedMd = markOwnedExecutionMarketDataBinding(structuredClone(input.decisionMarketData))
+  const ownedInput: ExecutionDecisionInput = {
+    ...input,
+    compiledDecision: ownedTarget,
+    decisionMarketData: ownedMd,
+  }
+
+  // Verify wire omits both strategyDecision and bindings.decisionMarketData and parent reattaches exact instances.
+  const tapScript = join(directory, 'tap-md-worker.mjs')
+  await Bun.write(
+    tapScript,
+    `
+    import { parentPort } from 'node:worker_threads';
+    const originalPostMessage = parentPort.postMessage.bind(parentPort);
+    parentPort.postMessage = (message) => {
+      if (message?.response?._tag === 'Executed') {
+        const ok =
+          message.response.omittedOwnedStrategyDecision === true &&
+          message.response.omittedOwnedDecisionMarketData === true &&
+          message.response.document?.strategyDecision === undefined &&
+          message.response.document?.bindings?.decisionMarketData === undefined;
+        if (!ok) {
+          originalPostMessage({
+            id: message.id,
+            response: { _tag: 'Failure', failure: 'contract', message: 'md-wire-check-failed', cause: '' },
+            memory: message.memory,
+          });
+          return;
+        }
+      }
+      originalPostMessage(message);
+    };
+    await import(${JSON.stringify(join(directory, 'decision-construction-worker.js'))});
+  `,
+  )
+  const actual = await Effect.runPromise(
+    usingBuilder(
+      (builder) => builder.execution(ownedInput),
+      () => new Worker(tapScript),
+    ),
+  )
+  expect(actual.contentHash).toBe(expected.contentHash)
+  expect(actual.strategyDecision).toBe(ownedTarget)
+  expect(actual.bindings.decisionMarketData).toBe(ownedMd)
+
+  // Tampered canonicalBytes on ownedTargetTransport fails closed in worker.
+  const tamperTargetScript = join(directory, 'tamper-target-worker.mjs')
+  await Bun.write(
+    tamperTargetScript,
+    `
+    import { parentPort } from 'node:worker_threads';
+    const listeners = [];
+    const origOn = parentPort.on.bind(parentPort);
+    parentPort.on = (event, fn) => {
+      if (event !== 'message') return origOn(event, fn);
+      const wrapped = (msg) => {
+        if (msg?.ownedTargetTransport?.canonicalBytes instanceof Uint8Array) {
+          const copy = new Uint8Array(msg.ownedTargetTransport.canonicalBytes);
+          copy[0] ^= 1;
+          fn({ ...msg, ownedTargetTransport: { ...msg.ownedTargetTransport, canonicalBytes: copy } });
+          return;
+        }
+        fn(msg);
+      };
+      listeners.push(wrapped);
+      return origOn(event, wrapped);
+    };
+    await import(${JSON.stringify(join(directory, 'decision-construction-worker.js'))});
+  `,
+  )
+  const tamperedTarget = await Effect.runPromise(
+    usingBuilder(
+      (builder) => builder.execution(ownedInput),
+      () => new Worker(tamperTargetScript),
+    ).pipe(Effect.result),
+  )
+  expect(Result.isFailure(tamperedTarget)).toBe(true)
+  if (Result.isFailure(tamperedTarget)) expect(tamperedTarget.failure.failure).toBe('contract')
+
+  // Rogue omittedOwnedDecisionMarketData for unowned decisionMarketData fails closed.
+  let rogueMdWorker: Worker | undefined
+  const unownedMdOmission = await Effect.runPromise(
+    usingBuilder(
+      (builder) => builder.execution({ ...input, compiledDecision: structuredClone(input.compiledDecision) }),
+      () => {
+        rogueMdWorker = new Worker(
+          `const { parentPort } = require('node:worker_threads');
+           parentPort.once('message', ({ id }) => parentPort.postMessage({
+             id,
+             response: { _tag: 'Executed', document: { bindings: {} }, omittedOwnedDecisionMarketData: true },
+             memory: undefined,
+           }));`,
+          { eval: true },
+        )
+        return rogueMdWorker
+      },
+    ).pipe(Effect.result),
+  )
+  expect(Result.isFailure(unownedMdOmission)).toBe(true)
+  if (Result.isFailure(unownedMdOmission)) expect(unownedMdOmission.failure.failure).toBe('contract')
+  expect(rogueMdWorker?.threadId).toBe(-1)
+
+  // OBSERVE jobs must keep the complete decisionMarketData binding (never strip streaming evidence).
+  const observeTapScript = join(directory, 'tap-observe-md-worker.mjs')
+  await Bun.write(
+    observeTapScript,
+    `
+    import { parentPort } from 'node:worker_threads';
+    const origOn = parentPort.on.bind(parentPort);
+    parentPort.on = (event, fn) => {
+      if (event !== 'message') return origOn(event, fn);
+      return origOn(event, (msg) => {
+        if (msg?.strippedEqualManifest === true || msg?.ownedDecisionMarketDataTransport !== undefined) {
+          parentPort.postMessage({
+            id: msg.id,
+            response: { _tag: 'Failure', failure: 'contract', message: 'observe-compacted-md', cause: '' },
+            memory: undefined,
+          });
+          return;
+        }
+        fn(msg);
+      });
+    };
+    await import(${JSON.stringify(join(directory, 'decision-construction-worker.js'))});
+  `,
+  )
+  const { authorityGenerationHash: _gen, riskContext: _risk, executionSession: _session, ...observeBase } = ownedInput
+  const observeResult = await Effect.runPromise(
+    usingBuilder(
+      (builder) => builder.observe(observeBase),
+      () => new Worker(observeTapScript),
+    ).pipe(Effect.result),
+  )
+  if (Result.isFailure(observeResult)) {
+    expect(observeResult.failure.message).not.toBe('observe-compacted-md')
+  }
+}, 20_000)
+
+test('JevExitTarget deduplicates shared order arrays across worker IPC request and response with exact hash parity', async () => {
+  if (input.compiledDecision.schemaVersion !== 'bayn.jev-entry-target.v7') {
+    throw new Error('Expected Jev entry target fixture')
+  }
+  const entryTarget = input.compiledDecision
+  const native = nativeJevFixture(JevPurpose.Entry, input.cycle.createdAt, input.policy.accountId)
+  const exitAt = new Date(Date.parse(input.cycle.createdAt) + 60_000).toISOString()
+  const baseBrokerState = entryTarget.evidence.observation.portfolio.brokerState
+  const plannedTarget = expected.targetPlan.intentTargets[0]
+  if (plannedTarget === undefined) throw new Error('Expected planned entry target')
+  const exitSymbol = plannedTarget.symbol
+  const exitPlan = entryTarget.exitPolicy.plans[exitSymbol]
+  if (exitPlan === undefined) throw new Error(`Expected exit plan for ${exitSymbol}`)
+  const entryQtyAtoms = plannedTarget.quantityAtoms
+  const entryPriceMicros =
+    'limitPriceMicros' in plannedTarget && typeof plannedTarget.limitPriceMicros === 'string'
+      ? plannedTarget.limitPriceMicros
+      : exitPlan.levels.stopPriceMicros
+  const costBasisMicros = String((BigInt(entryQtyAtoms) * BigInt(entryPriceMicros)) / 1_000_000n)
+  const entryOrder: Order = {
+    schemaVersion: 'bayn.order.v3',
+    accountId: input.policy.accountId,
+    brokerOrderId: 'entry-exit-worker-1',
+    clientOrderId: 'entry-exit-worker-client-1',
+    intentId: '1'.repeat(64),
+    symbol: exitSymbol,
+    side: plannedTarget.side,
+    orderType: OrderType.Limit,
+    timeInForce: TimeInForce.Day,
+    quantityAtoms: entryQtyAtoms,
+    filledQuantityAtoms: entryQtyAtoms,
+    limitPriceMicros: entryPriceMicros,
+    status: OrderStatus.Filled,
+    observedAt: exitAt,
+  }
+  const historicalOrders: Order[] = Array.from({ length: 400 }, (_, i) => ({
+    schemaVersion: 'bayn.order.v3',
+    accountId: input.policy.accountId,
+    brokerOrderId: `hist-order-${String(i).padStart(4, '0')}`,
+    clientOrderId: `hist-client-${String(i).padStart(4, '0')}`,
+    intentId: '2'.repeat(64),
+    symbol: 'MSFT',
+    side: OrderSide.Buy,
+    orderType: OrderType.Limit,
+    timeInForce: TimeInForce.Day,
+    quantityAtoms: '1000000',
+    filledQuantityAtoms: '0',
+    limitPriceMicros: '100000000',
+    status: OrderStatus.Canceled,
+    observedAt: exitAt,
+  }))
+  const sharedOrders: Order[] = [entryOrder, ...historicalOrders]
+  const position = {
+    schemaVersion: 'bayn.position.v2' as const,
+    accountId: input.policy.accountId,
+    symbol: exitSymbol,
+    quantityAtoms: plannedTarget.side === OrderSide.Buy ? entryQtyAtoms : `-${entryQtyAtoms}`,
+    averageEntryPriceMicros: entryPriceMicros,
+    costBasisMicros: plannedTarget.side === OrderSide.Buy ? costBasisMicros : `-${costBasisMicros}`,
+    marketPriceMicros: entryPriceMicros,
+    marketValueMicros: plannedTarget.side === OrderSide.Buy ? costBasisMicros : `-${costBasisMicros}`,
+    unrealizedPnlMicros: '0',
+    observedAt: exitAt,
+  }
+  const account = { ...baseBrokerState.account, accountId: input.policy.accountId, observedAt: exitAt }
+  const accountingHash = 'f'.repeat(64)
+  const stateHash = Result.getOrThrow(
+    reconciledStateHash({
+      account,
+      positions: [position],
+      positionsObservedAt: exitAt,
+      orders: sharedOrders,
+      ordersObservedAt: exitAt,
+      accountingHash,
+    }),
+  )
+  const recMaterial = {
+    schemaVersion: 'bayn.paper-reconciliation.v1' as const,
+    accountId: input.policy.accountId,
+    expectedHash: stateHash,
+    observedHash: stateHash,
+    status: ReconciliationStatus.Exact,
+    discrepancies: [],
+    reconciledAt: exitAt,
+  }
+  const reconciliationId = Result.getOrThrow(
+    canonicalHashV1Result({ schemaVersion: 'bayn.paper-reconciliation-id.v1', material: recMaterial }),
+  )
+  const reconciliation = {
+    ...recMaterial,
+    reconciliationId,
+    contentHash: Result.getOrThrow(canonicalHashV1Result({ ...recMaterial, reconciliationId })),
+  }
+  const brokerState = {
+    account,
+    positions: [position],
+    positionsObservedAt: exitAt,
+    orders: sharedOrders,
+    ordersObservedAt: exitAt,
+    accountingHash,
+    reconciliation,
+    unknownOrderCount: 0 as const,
+  }
+  const portfolio = Result.getOrThrow(
+    decodeJevPortfolio({
+      purpose: JevPurpose.Manage,
+      entryDecisionHash: expected.contentHash,
+      exitPolicy: entryTarget.exitPolicy,
+      brokerState,
+      protectionIntentIds: [],
+      entryIntentIds: [entryOrder.intentId],
+      entryFills: [
+        {
+          schemaVersion: 'bayn.fill.v2',
+          accountId: input.policy.accountId,
+          fillId: 'fill-exit-worker-1',
+          brokerOrderId: entryOrder.brokerOrderId,
+          clientOrderId: entryOrder.clientOrderId,
+          intentId: entryOrder.intentId,
+          symbol: exitSymbol,
+          side: plannedTarget.side,
+          quantityAtoms: entryQtyAtoms,
+          priceAtoms: String(BigInt(entryPriceMicros) * 1000n),
+          feeMicros: '0',
+          occurredAt: exitPlan.levels.sourceEndAt,
+        },
+      ],
+      entryInventoryDebit: { quantityAtoms: '0', costBasisMicros: '0' },
+      protectionDisposals: { quantityAtoms: '0', costBasisMicros: '0' },
+      exitRequestedAt: exitAt,
+      profitExitRequested: false,
+    }),
+  )
+  const exitTarget = Result.getOrThrow(
+    decideJevExit({
+      cycleId: input.cycle.identity.cycleId,
+      sessionDate: input.cycle.identity.executionSessionDate,
+      protocol: native.protocol,
+      portfolio,
+      observedAt: exitAt,
+      trigger: { reason: JevExitReason.ProtectionReleased },
+    }),
+  )
+  const session = input.executionSession
+  const query = Result.getOrThrow(
+    jevPricingQuery(
+      input.cycle,
+      native.protocol,
+      input.executionSession.calendar,
+      exitAt,
+      [exitSymbol],
+      IntradaySnapshotPurpose.Liquidation,
+    ),
+  )
+  const raw = makeJevMarketTestSnapshot(
+    native.protocol,
+    { ...query, archiveWatermarks: [] },
+    { [exitSymbol]: -0.02 },
+    10,
+  )
+  const fullSnapshot = streamingFixtureFromRaw(raw, { ...query, symbols: [exitSymbol] }).snapshot
+  const snapshot = {
+    ...fullSnapshot,
+    manifest: { ...fullSnapshot.manifest, symbols: [exitSymbol] },
+    bars: fullSnapshot.bars.filter((r) => r.symbol === exitSymbol),
+    quotes: fullSnapshot.quotes.filter((r) => r.symbol === exitSymbol),
+    trades: fullSnapshot.trades.filter((r) => r.symbol === exitSymbol),
+  }
+  const binding = Result.getOrThrow(executionMarketDataBinding(snapshot))
+  const rows = Result.getOrThrow(persistIntradayRecordRows(snapshot))
+  const closeDecisionHash = Result.getOrThrow(canonicalHashV1Result(exitTarget))
+  const quotePrices = Result.getOrThrow(
+    adverseClosingQuotePrices(snapshot, [exitSymbol], {
+      [exitSymbol]: plannedTarget.side === OrderSide.Buy ? 'LONG' : 'SHORT',
+    }),
+  )
+  const referencePrices = Result.getOrThrow(
+    intradayReferencePrices(input.cycle.identity.executionSessionDate, binding, {
+      priceMicros: quotePrices.askPriceMicros,
+      bidPriceMicros: quotePrices.bidPriceMicros,
+      askPriceMicros: quotePrices.askPriceMicros,
+    }),
+  )
+  const plannerInput = {
+    schemaVersion: quoteBoundTargetPlannerInputSchemaVersion,
+    strategyName: input.cycle.identity.strategyName,
+    cycleId: input.cycle.identity.cycleId,
+    decisionHash: closeDecisionHash,
+    policyHash: expected.bindings.policyHash,
+    accountId: input.policy.accountId,
+    signalDate: input.cycle.identity.executionSessionDate,
+    targetWeights: exitTarget.targetWeights,
+    brokerState,
+    referencePrices,
+    precision: {
+      quantityIncrementAtoms: '1',
+      priceIncrementMicros: native.protocol.executionModel.precision.priceIncrementMicros,
+      minimumBuyNotionalMicros: native.protocol.executionModel.precision.minimumBuyNotionalMicros,
+    },
+    allocationCapitalMicros: '0',
+    executionTerms: {
+      executionPurpose: 'forced-close' as const,
+      orderType: OrderType.Limit as const,
+      timeInForce: TimeInForce.Day as const,
+      priceReference: 'verified-adverse-quote-boundary' as const,
+      snapshotId: binding.snapshotId,
+      snapshotContentHash: binding.contentHash,
+      maximumBuyQuantityAtoms: { [exitSymbol]: plannedTarget.side === OrderSide.Buy ? '0' : entryQtyAtoms },
+      maximumSellQuantityAtoms: { [exitSymbol]: plannedTarget.side === OrderSide.Buy ? entryQtyAtoms : '0' },
+    },
+    maximumInputAgeMs: input.policy.maxBrokerStateAgeMs,
+    submissionCutoffAt: input.cycle.window.executionCloseAt,
+    observedAt: exitAt,
+  }
+  const targetPlan = Result.getOrThrow(planTargets(plannerInput))
+  const exitRiskContext = {
+    ...input.riskContext,
+    tradingDate: input.cycle.identity.executionSessionDate,
+    authorityObservedAt: exitAt,
+  }
+  const riskInputs = Result.getOrThrow(
+    reduceRiskInputs({
+      limitSlippageBps: input.policy.maxAdverseSlippageBps,
+      minimumSellPriceMicros: {},
+      maximumBuyPriceMicros: {},
+      executionModel: native.protocol.executionModel,
+      reconciliation: { brokerState, riskContext: exitRiskContext },
+      authorityObservation: { authority: exitRiskContext.authority!, observedAt: exitAt },
+      executionSession: session,
+      targetPlan,
+      snapshotContentHash: binding.contentHash,
+      executionMarketData: binding,
+      evaluatedAt: exitAt,
+      closeOnlyExpiresAt: input.cycle.window.executionCloseAt,
+    }),
+  )
+  const exitInput: ExecutionDecisionInput = {
+    cycle: input.cycle,
+    snapshot: {
+      snapshotId: input.snapshot.snapshotId,
+      contentHash: input.snapshot.contentHash,
+      finalizedAt: input.snapshot.finalizedAt,
+    },
+    compiledDecision: exitTarget,
+    executionMarketData: binding,
+    decisionMarketDataRows: rows,
+    executionMarketDataRows: rows,
+    plannerInput,
+    targetPlan,
+    policy: input.policy,
+    closeLimitSlippageBps: input.policy.maxAdverseSlippageBps,
+    riskInputs,
+    authorityGenerationHash: input.authorityGenerationHash,
+    riskContext: { ...input.riskContext, authorityObservedAt: exitAt },
+    executionSession: session,
+    submissionCutoffAt: input.cycle.window.executionCloseAt,
+  }
+
+  const directDoc = await Effect.runPromise(constructExecutionDecision(exitInput))
+
+  const tapMetaScript = join(directory, 'tap-exit-orders-worker.mjs')
+  await Bun.write(
+    tapMetaScript,
+    `
+    import { parentPort } from 'node:worker_threads';
+    const origOn = parentPort.on.bind(parentPort);
+    const origPost = parentPort.postMessage.bind(parentPort);
+    let sawSharedRequest = false;
+    let sawSharedResponse = false;
+    parentPort.on = (event, fn) => {
+      if (event !== 'message') return origOn(event, fn);
+      return origOn(event, (msg) => {
+        if (msg?.sharedExitPortfolioOrders === true) sawSharedRequest = true;
+        fn(msg);
+      });
+    };
+    parentPort.postMessage = (reply) => {
+      if (
+        reply?.response?._tag === 'Executed' &&
+        reply.response.sharedResponseExitOrders === true
+      ) {
+        sawSharedResponse = true;
+      }
+      if (!sawSharedRequest || !sawSharedResponse) {
+        return origPost({
+          id: reply.id,
+          memory: reply.memory,
+          response: {
+            _tag: 'Failure',
+            failure: 'contract',
+            message: 'missing-exit-dedup:' + sawSharedRequest + ':' + sawSharedResponse,
+            cause: '',
+          },
+        });
+      }
+      return origPost(reply);
+    };
+    await import(${JSON.stringify(join(directory, 'decision-construction-worker.js'))});
+  `,
+  )
+  const workerDoc = await Effect.runPromise(
+    usingBuilder(
+      (builder) => builder.execution(exitInput),
+      () => new Worker(tapMetaScript),
+    ),
+  )
+  expect(workerDoc.contentHash).toBe(directDoc.contentHash)
+  expect(workerDoc).toEqual(directDoc)
+  expect(workerDoc.strategyDecision?.schemaVersion).toBe('bayn.jev-exit-target.v5')
+  const restoredPlannerOrders = workerDoc.plannerInput?.brokerState?.orders
+  expect(Array.isArray(restoredPlannerOrders)).toBe(true)
+  if (workerDoc.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5' && restoredPlannerOrders !== undefined) {
+    expect(workerDoc.strategyDecision.evidence.portfolio.brokerState.orders).toBe(restoredPlannerOrders)
+  }
+  expect(workerDoc.deltaRisk[0]?.facts?.state.orders).toEqual(directDoc.deltaRisk[0]?.facts?.state.orders)
 }, 20_000)

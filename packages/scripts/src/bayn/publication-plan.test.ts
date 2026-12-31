@@ -214,6 +214,17 @@ const fixtureAt = (directory: string) => {
   return { initial, commit, history, publisher, plan, git }
 }
 
+test('a change to the Avro schema compiled into Bayn publishes the runtime cohort', () => {
+  withRepository(({ initial, commit, history, publisher, plan }) => {
+    commit({
+      'services/dorvud/technical-analysis/src/main/resources/schemas/ta-signals.avsc': 'changed producer schema',
+    })
+    history([runHistory(1, initial)])
+    publisher(1, initial, 'success')
+    expect(plan()).toMatchObject({ status: 0, image: 'true', baseSha: initial, brokerFeed: 'false' })
+  })
+}, 15_000)
+
 test('a lockfile-only successor builds unreleased runtime changes even after a successful no-op run', () => {
   withRepository(({ initial, commit, history, publisher, plan, git }) => {
     const release = commit({ 'services/bayn/src/runtime.ts': 'new runtime' })
@@ -247,7 +258,7 @@ test('offline research and docs do not publish when there are no unreleased imag
   withRepository(({ initial, commit, history, publisher, plan }) => {
     commit({
       'services/bayn/tools/research/etf/research-10yr-pure-etf-dual-horizon.ts': 'offline study',
-      'services/bayn/tools/multi-account-daily-sleeves/intraday-shadow/README.md': 'operating guide',
+      'services/bayn/tools/README.md': 'operating guide',
     })
     commit({ 'apps/froussard/package.json': '{"name":"froussard"}' })
     history([runHistory(1, initial)])
@@ -323,7 +334,7 @@ test('scopes broker-feed validation to Dorvud and broker-feed build inputs while
     publisher(1, initial, 'success')
     commit({
       'services/bayn/tools/multi-account-daily-sleeves/restate-daily-sleeves-server.ts': 'renamed service\n',
-      'argocd/applications/bayn/intraday-shadow-worker.yaml': 'kind: RestateDeployment\n',
+      'argocd/applications/bayn/daily-scorecard-worker.yaml': 'kind: RestateDeployment\n',
     })
     expect(plan()).toMatchObject({ status: 0, image: 'true', baseSha: initial, brokerFeed: 'false' })
 

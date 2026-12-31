@@ -15,8 +15,14 @@ import { AuthenticationError, Consumer, ProtocolError } from '@platformatic/kafk
 import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
 import { decodeRollingMarketFeature, featureBarContentHash } from '../features/contract'
+import rollingFixture from '../features/fixtures/observed-price-window-v1.json'
 import technicalFixture from '../features/fixtures/technical-indicators-v1.json'
 import { decodeTechnicalMarketFeature } from '../features/technical-contract'
+import { observedMarketForCandidate } from '../../jev/xenon-observed-market'
+import { withProviderSessions } from '../../testing/market-calendar-fixture'
+import { canonicalHashV1Result } from '../../hash'
+import type { IntradaySnapshotQuery } from '../intraday/model'
+import { compactStreamingProjection } from './query-cut'
 import { TestClock } from 'effect/testing'
 
 import { provideTestLayer } from '../../effect-test-support'
@@ -3361,4 +3367,701 @@ describe('Kafka bootstrap and scoped consumption', () => {
       }),
     )
   })
+
+  test('restart bootstrap retains exact-window technical receipt across stale delivery, compaction, replay, and observedMarket, and logs malformed withhold', async () => {
+    const technicalTopic = 'torghut.technical-features.v1'
+    const feature = Result.getOrThrow(
+      decodeTechnicalMarketFeature({ ...technicalFixture, computedAtMs: technicalFixture.material.windowEndMs + 1000 }),
+    )
+    const sessionStartMs = feature.material.windowStartMs
+    const windowEndMs = feature.material.windowEndMs
+    const bootAtMs = windowEndMs + 10_000
+    const techUniverse: StreamingUniverse = {
+      universeId: feature.material.universeId,
+      universeSymbolHash: feature.material.universeSymbolHash,
+      symbols: ['AAPL'],
+      topics: {
+        bars: 'torghut.bars.1m.v1',
+        quotes: 'torghut.quotes.v1',
+        trades: 'torghut.trades.v1',
+        features: 'torghut.market-features.v1',
+        technicalFeatures: technicalTopic,
+      },
+    }
+    const calendar = withProviderSessions({
+      schemaVersion: 'bayn.alpaca-market-calendar-observation.v2' as const,
+      source: 'alpaca-v2-calendar' as const,
+      requestedRange: { start: '2026-09-11', end: '2026-09-11' },
+      timeZone: 'UTC' as const,
+      sessions: [{ date: '2026-09-11', openAt: '2026-09-11T13:30:00.000Z', closeAt: '2026-09-11T20:00:00.000Z' }],
+    })
+    const correctedMaterial = {
+      ...feature.material,
+      inputs: feature.material.inputs.map((input, index) =>
+        index === feature.material.inputs.length - 1 ? { ...input, sourceOffset: '9999' } : input,
+      ),
+    }
+    const correctedFeature = Result.getOrThrow(
+      decodeTechnicalMarketFeature({
+        ...feature,
+        material: correctedMaterial,
+        featureId: Result.getOrThrow(canonicalHashV1Result(correctedMaterial)),
+      }),
+    )
+    const barRecords: KafkaConsumedRecord[] = correctedMaterial.inputs.map((input) => {
+      const eventAt = new Date(Number(BigInt(input.eventTimeNanos) / 1_000_000n)).toISOString()
+      const ingestAt = new Date(Number(BigInt(input.ingestionTimeNanos) / 1_000_000n)).toISOString()
+      return {
+        topic: input.sourceTopic,
+        partition: input.sourcePartition,
+        offset: input.sourceOffset,
+        timestampMs: Date.parse(ingestAt),
+        leaderEpoch: 1,
+        value: JSON.stringify({
+          provider: 'alpaca',
+          feed: 'iex',
+          delayClass: 'real_time_exchange_only',
+          marketSession: 'regular',
+          channel: 'bars',
+          isFinal: true,
+          symbol: 'AAPL',
+          eventTs: eventAt,
+          ingestTs: ingestAt,
+          version: 2,
+          payload: { o: 100, h: 101, l: 99, c: 100, v: 2, vw: 99.5, n: 2, t: eventAt },
+        }),
+      }
+    })
+    const rollingMaterial = {
+      ...rollingFixture.material,
+      windowStartMs: windowEndMs - 30 * 60_000,
+      windowEndMs,
+      inputs: correctedMaterial.inputs.slice(-30),
+      values: {
+        referencePriceMicros: '100000000',
+        rangeHighPriceMicros: '101000000',
+        rangeLowPriceMicros: '99000000',
+        lastClosePriceMicros: '100000000',
+        totalVolumeMicros: '60000000',
+      },
+    }
+    const rolling = Result.getOrThrow(
+      decodeRollingMarketFeature({
+        ...rollingFixture,
+        material: rollingMaterial,
+        featureId: Result.getOrThrow(canonicalHashV1Result(rollingMaterial)),
+        computedAtMs: windowEndMs + 1000,
+      }),
+    )
+    const bounds: readonly KafkaPartitionPosition[] = [
+      { topic: techUniverse.topics.bars, partition: 0, offset: '10000' },
+      { topic: techUniverse.topics.quotes, partition: 0, offset: '1' },
+      { topic: techUniverse.topics.trades, partition: 0, offset: '1' },
+      { topic: techUniverse.topics.features, partition: 0, offset: '1' },
+      { topic: technicalTopic, partition: 0, offset: '2' },
+    ]
+    const logs: unknown[] = []
+    const logger = Logger.make(({ message }) => logs.push(message))
+    const transport = new FakeTransport()
+    const seeks: { topics: readonly string[]; timestamp: bigint }[] = []
+    transport.offsets = async (topics, timestamp) => {
+      if (timestamp >= 0n) seeks.push({ topics: [...topics], timestamp })
+      return bounds
+        .filter((position) => topics.includes(position.topic))
+        .map((position) => ({ ...position, offset: timestamp === -1n ? position.offset : '0' }))
+    }
+    transport.drained = undefined
+    transport.queue = [
+      ...barRecords,
+      {
+        topic: techUniverse.topics.features,
+        partition: 0,
+        offset: '0',
+        timestampMs: rolling.computedAtMs,
+        leaderEpoch: 1,
+        value: JSON.stringify(rolling),
+      },
+      {
+        topic: technicalTopic,
+        partition: 0,
+        offset: '0',
+        timestampMs: correctedFeature.computedAtMs,
+        leaderEpoch: 1,
+        value: JSON.stringify(correctedFeature),
+      },
+      {
+        topic: technicalTopic,
+        partition: 0,
+        offset: '1',
+        timestampMs: feature.computedAtMs,
+        leaderEpoch: 1,
+        value: JSON.stringify(feature),
+      },
+    ]
+    const makeTick = (channel: 'quotes' | 'trades', atMs: number, offset: string): KafkaConsumedRecord => {
+      const at = new Date(atMs).toISOString()
+      return {
+        topic: techUniverse.topics[channel],
+        partition: 0,
+        offset,
+        timestampMs: atMs,
+        leaderEpoch: 1,
+        value: JSON.stringify({
+          provider: 'alpaca',
+          feed: 'iex',
+          delayClass: 'real_time_exchange_only',
+          marketSession: 'regular',
+          channel,
+          symbol: 'AAPL',
+          eventTs: at,
+          ingestTs: at,
+          version: 2,
+          payload: {
+            t: at,
+            ...(channel === 'quotes' ? { bp: 100, ap: 100.01, bs: 100, as: 100 } : { p: 100, s: 100 }),
+          },
+        }),
+      }
+    }
+    await program(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(bootAtMs)
+        const projection = yield* makeKafkaMarketProjection(config, [techUniverse], () => transport)
+        yield* TestClock.adjust('1 second')
+        expect(
+          seeks.some(
+            (seek) =>
+              seek.topics.includes(technicalTopic) &&
+              seek.timestamp === BigInt(Math.floor((bootAtMs - 2000) / 60_000) * 60_000 - 30 * 60_000 - 5000),
+          ),
+        ).toBe(true)
+        const tickAtMs = yield* Clock.currentTimeMillis
+        transport.send(makeTick('quotes', tickAtMs, '0'))
+        transport.send(makeTick('trades', tickAtMs, '0'))
+        transport.drained = bounds
+        yield* TestClock.adjust('1 second')
+        const cut = yield* projection.read
+        const observedAtMs = yield* Clock.currentTimeMillis
+        const query: IntradaySnapshotQuery = {
+          sessionDate: '2026-09-11',
+          calendar: { ...calendar, normalizedResponseHash: Result.getOrThrow(canonicalHashV1Result(calendar)) },
+          rangeStartAt: new Date(windowEndMs - 30 * 60_000).toISOString(),
+          rangeEndAt: new Date(windowEndMs).toISOString(),
+          observedAt: new Date(observedAtMs).toISOString(),
+          universeId: techUniverse.universeId,
+          universeSymbolHash: techUniverse.universeSymbolHash,
+          universe: techUniverse.symbols,
+          symbols: techUniverse.symbols,
+          feed: 'iex',
+          delayClass: 'real_time_exchange_only',
+          sourceTopics: {
+            bars: techUniverse.topics.bars,
+            quotes: techUniverse.topics.quotes,
+            trades: techUniverse.topics.trades,
+          },
+          maximumQuoteAgeMs: 2000,
+          minimumWatermarkLagMs: 2000,
+        }
+        expect(
+          Result.isFailure(
+            constructStreamingSnapshot(cut, { ...query, observedAt: new Date(bootAtMs + 500).toISOString() }),
+          ),
+        ).toBe(true)
+        const compact = Result.getOrThrow(compactStreamingProjection(cut, query))
+        const snapshot = Result.getOrThrow(constructStreamingSnapshot({ ...cut, projection: compact }, query))
+        const technicalReceipt = snapshot.manifest.streaming.technical?.features[0]
+        expect(snapshot.manifest.streaming.technical?.unavailableSymbols).toEqual([])
+        expect(technicalReceipt?.value.featureId).toBe(correctedFeature.featureId)
+        expect(technicalReceipt?.availableAtMs).toBeGreaterThanOrEqual(bootAtMs)
+        const rows = Result.getOrThrow(persistIntradayRecordRows(snapshot))
+        expect(Result.getOrThrow(reproduceStreamingSnapshot(snapshot.manifest, rows)).manifest).toEqual(
+          snapshot.manifest,
+        )
+        const observedMarket = observedMarketForCandidate({
+          technical: technicalReceipt?.value,
+          technicalAvailableAtMs: technicalReceipt?.availableAtMs,
+          symbol: 'AAPL',
+          sessionDate: '2026-09-11',
+          windowStartMs: sessionStartMs,
+          windowEndMs,
+          observedAt: query.observedAt,
+          observedAtMs,
+          lastBarAtMs: windowEndMs - 60_000,
+          lastCloseMicros: 100_000_000n,
+          hasMinuteGaps: false,
+        })
+        expect(observedMarket.technicalAvailability).toBe('COMPLETE')
+
+        transport.send({
+          topic: technicalTopic,
+          partition: 0,
+          offset: '2',
+          timestampMs: observedAtMs,
+          leaderEpoch: 1,
+          value: '{',
+        })
+        yield* TestClock.adjust('1 second')
+        expect(logs.some((entry) => Array.isArray(entry) && entry[0] === 'Kafka technical feature withheld')).toBe(true)
+      }).pipe(Effect.provide(Logger.layer([logger]))),
+    )
+    expect(transport.closeCount).toBe(1)
+  })
+
+  test('Webull MQTT tick and quote arrivals are accepted without emitting MarketChangeReason.Data wakeups', async () => {
+    const webullTopic = 'dorvud.webull.raw.v1'
+    const sessionId = '44444444-4444-4444-8444-444444444444'
+    const webullUniverse: StreamingUniverse = {
+      ...universe,
+      topics: { ...universe.topics, webullBars: webullTopic },
+    }
+    const encodeVarint = (value: number | bigint): number[] => {
+      let remaining = BigInt(value)
+      const out: number[] = []
+      while (remaining >= 0x80n) {
+        out.push(Number((remaining & 0x7fn) | 0x80n))
+        remaining >>= 7n
+      }
+      out.push(Number(remaining))
+      return out
+    }
+    const pbBytes = (fieldNumber: number, payload: Uint8Array): Buffer =>
+      Buffer.concat([
+        Buffer.from(encodeVarint((fieldNumber << 3) | 2)),
+        Buffer.from(encodeVarint(payload.byteLength)),
+        Buffer.from(payload),
+      ])
+    const pbString = (fieldNumber: number, value: string): Buffer => pbBytes(fieldNumber, Buffer.from(value, 'utf-8'))
+    const mqttRecord = (offset: string, topic: 'tick' | 'quote', providerMessageAtMs: number, receivedAtMs: number) => {
+      const basic = Buffer.concat([
+        pbString(1, 'AAPL'),
+        pbString(2, 'inst-AAPL'),
+        pbString(3, String(providerMessageAtMs)),
+        pbString(4, 'RTH'),
+      ])
+      const level = (fieldNumber: number, pair: readonly [string, string]) =>
+        pbBytes(fieldNumber, Buffer.concat([pbString(1, pair[0]), pbString(2, pair[1])]))
+      const payload =
+        topic === 'tick'
+          ? Buffer.concat([
+              pbBytes(1, basic),
+              pbString(2, '10:30:00'),
+              pbString(3, '100.50'),
+              pbString(4, '200'),
+              pbString(5, 'B'),
+            ])
+          : Buffer.concat([pbBytes(1, basic), level(2, ['100.55', '100']), level(3, ['100.50', '300'])])
+      return {
+        topic: webullTopic,
+        partition: 0,
+        offset,
+        timestampMs: receivedAtMs,
+        leaderEpoch: 1,
+        value: JSON.stringify({
+          version: 1,
+          provider: 'webull',
+          feed: 'nasdaq_basic',
+          captureId: `8e8cfeb4-538f-42bd-b2bf-${offset.padStart(12, '0')}`,
+          receivedAt: new Date(receivedAtMs).toISOString(),
+          source: { type: 'mqtt', sessionId, topic },
+          payloadBase64: payload.toString('base64'),
+          payloadSha256: sha256(payload),
+        }),
+      }
+    }
+    const baseMs = Date.parse('2026-09-11T14:30:05.000Z')
+    const bounds = [...positions('0'), { topic: webullTopic, partition: 0, offset: '0' }]
+    const transport = new FakeTransport()
+    transport.offsets = async (topics) => bounds.filter((position) => topics.includes(position.topic))
+    transport.drained = bounds
+    const captured: NativeArrivalObservation[] = []
+    const reasons: MarketChangeReason[] = []
+    await program(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(baseMs)
+        const ready = yield* Deferred.make<void>()
+        const projection = yield* makeKafkaMarketProjection(
+          config,
+          [webullUniverse],
+          () => transport,
+          undefined,
+          () =>
+            Effect.succeed({
+              flush: Effect.void,
+              observe: (observation) =>
+                Effect.sync(() => {
+                  captured.push(observation)
+                }),
+              status: () => ({
+                captureId: '0'.repeat(64),
+                status: 'RECORDING',
+                observedConsumerSequence: captured.length,
+                durableConsumerSequence: 0,
+                queuedCompressedBytes: 0,
+                failure: null,
+                failureSnapshot: null,
+              }),
+            }),
+          {
+            changed: (reason) =>
+              Effect.sync(() => {
+                reasons.push(reason)
+                if (reason === MarketChangeReason.Ready) Deferred.doneUnsafe(ready, Exit.void)
+              }),
+          },
+        )
+        yield* TestClock.adjust('1 second')
+        yield* Deferred.await(ready)
+        const nowMs = yield* Clock.currentTimeMillis
+        transport.send(mqttRecord('0', 'tick', nowMs - 200, nowMs - 100))
+        transport.send(mqttRecord('1', 'quote', nowMs - 150, nowMs - 50))
+        transport.drained = bounds.map((position) =>
+          position.topic === webullTopic ? { ...position, offset: '2' } : position,
+        )
+        yield* TestClock.adjust('1 second')
+        while (captured.length < 2) yield* Effect.yieldNow
+        expect(captured.map((item) => item.disposition)).toEqual([
+          CaptureDisposition.Accepted,
+          CaptureDisposition.Accepted,
+        ])
+        expect(reasons.filter((reason) => reason === MarketChangeReason.Data)).toHaveLength(0)
+        const cut = yield* projection.read
+        const aaplMqtt = cut.projection.webull.mqtt.get('AAPL')
+        expect(aaplMqtt?.ticks).toHaveLength(1)
+        expect(aaplMqtt?.quotes).toHaveLength(1)
+      }),
+    )
+    expect(transport.closeCount).toBe(1)
+  })
+})
+
+test('startup bootstrap paces fail-incomplete capture on slow progressing appends while live Ready never blocks reads', async () => {
+  const quoteTemplate = barsAndTicks.find((record) => record.topic === source.topics.quotes)
+  if (quoteTemplate === undefined) throw new Error('Missing quote fixture')
+  const makeQuote = (offset: number, nowMs: number): KafkaConsumedRecord => {
+    const eventAt = new Date(nowMs - 500 + offset).toISOString()
+    const timed = retimeTick(quoteTemplate)(eventAt, eventAt, nowMs - 500 + offset)
+    return {
+      topic: universe.topics.quotes,
+      partition: 0,
+      offset: String(offset),
+      timestampMs: timed.timestampMs,
+      leaderEpoch: 1,
+      ...decodeKafkaTransportValue(Buffer.from(timed.value, 'utf8'), true, true),
+    }
+  }
+
+  const chunks: NativeArrivalChunk[] = []
+  const ends: NativeArrivalEnd[] = []
+  let capture: NativeArrivalCapture | undefined
+  let transport: FakeTransport | undefined
+  let paceCalls = 0
+  let readyBeforeTestEnd = false
+  let postReadyPaceCalls = 0
+  let stallPostReady = false
+  await program(
+    Effect.gen(function* () {
+      const now = Date.parse(fixture.query.observedAt)
+      yield* TestClock.setTime(now)
+      const firstAppendStarted = yield* Deferred.make<void>()
+      const releaseFirstAppend = yield* Deferred.make<void>()
+      const postReadyAppendStarted = yield* Deferred.make<void>()
+      const releasePostReadyAppend = yield* Deferred.make<void>()
+      let appendCount = 0
+      const market = yield* makeKafkaMarketProjection(
+        config,
+        [universe],
+        () => {
+          transport = new FakeTransport()
+          // Require quotes offsets 0..4 before bootstrap completes so the first 5 deliveries run in CatchingUp.
+          transport.offsets = async (topics, timestamp) =>
+            positions('0')
+              .filter((position) => topics.includes(position.topic))
+              .map((position) =>
+                timestamp === -1n && position.topic === universe.topics.quotes
+                  ? { ...position, offset: '5' }
+                  : position,
+              )
+          return transport
+        },
+        undefined,
+        (bootstrap, sources) =>
+          Effect.gen(function* () {
+            const build = nativeArrivalEpochFixture.build
+            const journal = yield* makeNativeArrivalJournal(
+              {
+                ...nativeArrivalEpochFixture,
+                captureId: Result.getOrThrow(nativeArrivalCaptureId(build, bootstrap, sources)),
+                bootstrap,
+                sources,
+              },
+              {
+                begin: () => Effect.void,
+                append: (batch) =>
+                  Effect.gen(function* () {
+                    appendCount++
+                    if (appendCount === 1) {
+                      yield* Deferred.succeed(firstAppendStarted, undefined)
+                      yield* Deferred.await(releaseFirstAppend)
+                    } else if (stallPostReady) {
+                      yield* Deferred.succeed(postReadyAppendStarted, undefined)
+                      yield* Deferred.await(releasePostReadyAppend)
+                    }
+                    chunks.push(...batch)
+                  }),
+                end: (end) => Effect.sync(() => void ends.push(end)),
+              },
+              { chunkBytes: 1, queueBytes: 2_500, overflow: 'fail-incomplete' },
+            )
+            capture = journal
+            return {
+              ...journal,
+              paceBootstrap: (options) =>
+                Effect.suspend(() => {
+                  if (stallPostReady) postReadyPaceCalls++
+                  else paceCalls++
+                  return journal.paceBootstrap?.(options) ?? Effect.void
+                }),
+            }
+          }),
+      )
+      yield* TestClock.adjust(1_000)
+      if (transport === undefined || capture === undefined) throw new Error('missing transport or capture')
+      expect((yield* market.status).ready).toBe(false)
+      // Feed bootstrap records 0..4; record 0 triggers the delayed first append.
+      transport.send(makeQuote(0, now + 1_000))
+      yield* Deferred.await(firstAppendStarted)
+      for (let offset = 1; offset <= 4; offset++) transport.send(makeQuote(offset, now + 1_000))
+      // Allow compression and paceBootstrap to engage during CatchingUp.
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow
+      expect(paceCalls).toBeGreaterThan(0)
+      expect(capture.status().status).toBe('RECORDING')
+      yield* Deferred.succeed(releaseFirstAppend, undefined)
+      while (capture.status().durableConsumerSequence < 5 || !(yield* market.status).ready) {
+        yield* Effect.yieldNow
+      }
+      readyBeforeTestEnd = true
+      expect(capture.status().status).toBe('RECORDING')
+
+      // Once Ready, a stalled store must never invoke paceBootstrap or block reads, and must overflow to INCOMPLETE.
+      stallPostReady = true
+      transport.send(makeQuote(5, now + 1_000))
+      yield* Deferred.await(postReadyAppendStarted)
+      for (let offset = 6; offset <= 24; offset++) transport.send(makeQuote(offset, now + 1_000))
+      while ((yield* market.read).consumerSequence < 25) yield* Effect.yieldNow
+      expect((yield* market.readForLiquidation).consumerSequence).toBe(25)
+      expect(postReadyPaceCalls).toBe(0)
+      while (capture.status().status === 'RECORDING') yield* Effect.yieldNow
+      expect(capture.status().status).toBe('INCOMPLETE')
+      yield* Deferred.succeed(releasePostReadyAppend, undefined)
+    }),
+  )
+  expect(readyBeforeTestEnd).toBe(true)
+  expect(postReadyPaceCalls).toBe(0)
+  expect(ends).toHaveLength(1)
+  expect(ends[0]).toMatchObject({
+    status: 'INCOMPLETE',
+    observedConsumerSequence: 25,
+  })
+})
+
+test('live Ready backfill pressure and sibling restart keep reads non-blocking, commits bounded, and epoch sequences non-interchangeable', async () => {
+  const quoteTemplate = barsAndTicks.find((record) => record.topic === source.topics.quotes)
+  if (quoteTemplate === undefined) throw new Error('Missing quote fixture')
+  const makeQuote = (offset: number, nowMs: number): KafkaConsumedRecord => {
+    const eventAt = new Date(nowMs - 500 + offset).toISOString()
+    const timed = retimeTick(quoteTemplate)(eventAt, eventAt, nowMs - 500 + offset)
+    return {
+      topic: universe.topics.quotes,
+      partition: 0,
+      offset: String(offset),
+      timestampMs: timed.timestampMs,
+      leaderEpoch: 1,
+      ...decodeKafkaTransportValue(Buffer.from(timed.value, 'utf8'), true, true),
+    }
+  }
+
+  interface ReplicaState {
+    readonly name: string
+    readonly startOffset: number
+    readonly endOffset: number
+    readonly chunks: NativeArrivalChunk[]
+    readonly ends: NativeArrivalEnd[]
+    readonly batchSizes: number[]
+    readonly batchBytes: number[]
+    readonly appendDurationsMs: number[]
+    readonly sequenceByOffset: Map<string, number>
+    epoch: NativeArrivalEpoch | undefined
+    capture: NativeArrivalCapture | undefined
+    transport: FakeTransport | undefined
+    postReadyPaceCalls: number
+    ready: boolean
+    appendCalls: number
+  }
+  const makeState = (name: string, startOffset: number, endOffset: number): ReplicaState => ({
+    name,
+    startOffset,
+    endOffset,
+    chunks: [],
+    ends: [],
+    batchSizes: [],
+    batchBytes: [],
+    appendDurationsMs: [],
+    sequenceByOffset: new Map(),
+    epoch: undefined,
+    capture: undefined,
+    transport: undefined,
+    postReadyPaceCalls: 0,
+    ready: false,
+    appendCalls: 0,
+  })
+
+  const replicaA = makeState('replica-a', 0, 2)
+  const replicaB = makeState('replica-b', 1, 3)
+
+  await program(
+    Effect.gen(function* () {
+      const now = Date.parse(fixture.query.observedAt)
+      yield* TestClock.setTime(now)
+      const scopeA = yield* Scope.make()
+      const scopeB = yield* Scope.make()
+      const bSlowAppendStarted = yield* Deferred.make<void>()
+      const releaseBSlowAppend = yield* Deferred.make<void>()
+      let holdBSlowAppend = false
+
+      const startReplica = (state: ReplicaState, scope: Scope.Closeable) =>
+        makeKafkaMarketProjection(
+          config,
+          [universe],
+          () => {
+            const transport = new FakeTransport()
+            transport.drained = positions(String(state.startOffset))
+            transport.offsets = async (topics, timestamp) =>
+              positions(String(state.startOffset))
+                .filter((position) => topics.includes(position.topic))
+                .map((position) =>
+                  timestamp === -1n && position.topic === universe.topics.quotes
+                    ? { ...position, offset: String(state.endOffset) }
+                    : position,
+                )
+            state.transport = transport
+            return transport
+          },
+          undefined,
+          (bootstrap, sources) =>
+            Effect.gen(function* () {
+              const build = nativeArrivalEpochFixture.build
+              const epoch: NativeArrivalEpoch = {
+                ...nativeArrivalEpochFixture,
+                captureId: Result.getOrThrow(nativeArrivalCaptureId(build, bootstrap, sources)),
+                bootstrap,
+                sources,
+              }
+              state.epoch = epoch
+              const journal = yield* makeNativeArrivalJournal(
+                epoch,
+                {
+                  begin: () => Effect.void,
+                  append: (batch) =>
+                    Effect.gen(function* () {
+                      const startedAt = performance.now()
+                      state.appendCalls++
+                      state.batchSizes.push(batch.length)
+                      state.batchBytes.push(batch.reduce((sum, chunk) => sum + chunk.compressed.byteLength, 0))
+                      if (state.name === 'replica-b' && holdBSlowAppend) {
+                        holdBSlowAppend = false
+                        yield* Deferred.succeed(bSlowAppendStarted, undefined)
+                        yield* Deferred.await(releaseBSlowAppend)
+                      }
+                      state.chunks.push(...batch)
+                      state.appendDurationsMs.push(performance.now() - startedAt)
+                    }),
+                  end: (end) => Effect.sync(() => void state.ends.push(end)),
+                },
+                {
+                  chunkBytes: 1,
+                  queueBytes: 16 * 1024 * 1024,
+                  overflow: 'fail-incomplete',
+                  finalizerTimeoutMs: 10_000,
+                },
+              )
+              state.capture = journal
+              return {
+                ...journal,
+                observe: (observation) =>
+                  Effect.suspend(() => {
+                    if (observation.record.topic === universe.topics.quotes) {
+                      state.sequenceByOffset.set(observation.record.offset, observation.consumerSequence)
+                    }
+                    return journal.observe(observation)
+                  }),
+                paceBootstrap: (options) =>
+                  Effect.suspend(() => {
+                    if (state.ready) state.postReadyPaceCalls++
+                    return journal.paceBootstrap?.(options) ?? Effect.void
+                  }),
+              }
+            }),
+        ).pipe(Scope.provide(scope))
+
+      // Start Replica A from offset 0 and reach Ready.
+      const marketA = yield* startReplica(replicaA, scopeA)
+      yield* TestClock.adjust(1_000)
+      for (let offset = 0; offset <= 1; offset++) replicaA.transport!.send(makeQuote(offset, now + 1_000))
+      while (!(yield* marketA.status).ready) yield* Effect.yieldNow
+      replicaA.ready = true
+
+      // Start Replica B later from offset 1 and reach Ready.
+      const marketB = yield* startReplica(replicaB, scopeB)
+      yield* TestClock.adjust(1_000)
+      for (let offset = 1; offset <= 2; offset++) replicaB.transport!.send(makeQuote(offset, now + 2_000))
+      while (!(yield* marketB.status).ready) yield* Effect.yieldNow
+      replicaB.ready = true
+
+      // Deliver a live Ready backfill burst through offset 82 to both replicas (no offset gaps).
+      // Hold Replica B's next append so reads must advance while DB persistence is in flight.
+      holdBSlowAppend = true
+      replicaA.transport!.send(makeQuote(2, now + 2_000))
+      for (let offset = 3; offset <= 82; offset++) {
+        replicaA.transport!.send(makeQuote(offset, now + 2_000))
+        replicaB.transport!.send(makeQuote(offset, now + 2_000))
+      }
+      yield* Deferred.await(bSlowAppendStarted)
+      while ((yield* marketA.read).consumerSequence < 83) yield* Effect.yieldNow
+      while ((yield* marketB.read).consumerSequence < 82) yield* Effect.yieldNow
+      expect(replicaA.postReadyPaceCalls).toBe(0)
+      expect(replicaB.postReadyPaceCalls).toBe(0)
+
+      // Gracefully close Replica B mid-append (restart handover) and verify it waits for the in-flight append.
+      const closingB = yield* Effect.forkChild(Scope.close(scopeB, Exit.void))
+      for (let i = 0; i < 10; i++) yield* Effect.yieldNow
+      expect(replicaB.ends).toHaveLength(0)
+      yield* Deferred.succeed(releaseBSlowAppend, undefined)
+      yield* Fiber.await(closingB)
+
+      yield* Scope.close(scopeA, Exit.void)
+    }),
+  )
+
+  expect(replicaA.epoch?.captureId).toBeDefined()
+  expect(replicaB.epoch?.captureId).toBeDefined()
+  expect(replicaA.epoch!.captureId).not.toBe(replicaB.epoch!.captureId)
+  for (const [state, expectedObserved] of [
+    [replicaA, 83],
+    [replicaB, 82],
+  ] as const) {
+    expect(Math.max(...state.batchSizes)).toBeLessThanOrEqual(64)
+    expect(Math.max(...state.batchBytes)).toBeLessThanOrEqual(4 * 1024 * 1024)
+    expect(state.postReadyPaceCalls).toBe(0)
+    expect(state.ends).toHaveLength(1)
+    expect(state.ends[0]).toMatchObject({
+      status: 'STOPPED',
+      observedConsumerSequence: expectedObserved,
+      durableConsumerSequence: expectedObserved,
+      reason: null,
+    })
+  }
+  // Exact same Kafka record (quotes:0:5) carries different epoch-local consumerSequence numbers across siblings.
+  expect(replicaA.sequenceByOffset.get('5')).toBe(6)
+  expect(replicaB.sequenceByOffset.get('5')).toBe(5)
+  expect(replicaA.sequenceByOffset.get('5')).not.toBe(replicaB.sequenceByOffset.get('5'))
 })

@@ -119,8 +119,8 @@
       "pattern": "^fast-checks(?: \\(.*\\))?(?: /.*)?$"
     },
     {
-      "id": "shadow-worker-tests",
-      "pattern": "^shadow-worker-tests(?: \\(.*\\))?$"
+      "id": "daily-scorecard-tests",
+      "pattern": "^daily-scorecard-tests(?: \\(.*\\))?$"
     },
     {
       "id": "formal-verification",
@@ -177,8 +177,16 @@
       "pattern": "^preflight(?: \\(.*\\))?$"
     },
     {
+      "id": "replay-session",
+      "pattern": "^replay-session(?: \\(.*\\))?$"
+    },
+    {
       "id": "replay",
       "pattern": "^replay(?: \\(.*\\))?$"
+    },
+    {
+      "id": "diagnostic-replay",
+      "pattern": "^diagnostic-replay(?: \\(.*\\))?$"
     }
   ],
   "bumba-ci.yml": [

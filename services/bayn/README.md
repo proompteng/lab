@@ -97,10 +97,22 @@ compare its lifetime with synchronous commit time, replication backlog and the v
 ## Weekly attribution
 
 The daily Jev scorecard binds the strategy protocol from verified decisions, including sessions without fills.
-The morning and rolling v59 policies share a sleeve name. The audit reads every Xenon no-trade decision and
-checks each against its recorded protocol. For v59 sessions, the audit also emits `xenonAttribution` covering
-matched-decision Jev filter outcomes (`VETO_ONLY` vs counterfactual `CONVICTION` on identical answers, usable vs
-unusable receipts, and basket-hedge drops), Opening/Morning-overlay/Rolling phase gross P&L with unhedged opening
+Use `sessions[].trading` for gross realized P&L, direct fill fees, posted cash debits and settlement status.
+`sessions[].netMicros` and the daily worker's `intraday.netRealizedMicros` deduct both fee types once.
+Cash belongs to the trading date even if it posts the next morning. Pending or awaited postings leave trading
+net null, not zero. An estimate is not a charge. Trading net excludes operating and inference costs.
+The live audit's session ledger shows the booked result so far, even when provisional.
+
+Compare `protocolCohorts` by full hash: several v59 policies share a sleeve. `settledNetMicros` covers only
+the settled sessions; `netRealizedMicros` requires the entire cohort. A mixed session cannot earn protocol credit.
+For Xenon, `byBasket` and `byPolicy` are two views of the same fills, not additive. Their `afterDirectFeesMicros`
+excludes unallocated session cash. A partial execution stays with its entry; a rebuy after flat starts a new
+leg. Basket minutes refer to the original signal window, not the retry time. Policy rows use the admission,
+risk and ranking recorded for that decision, never today's flags. Missing policy evidence stays unverified.
+
+The audit reads every Xenon no-trade decision and checks each against its recorded protocol. For v59 and v60
+sessions, `xenonAttribution` covers matched-decision Jev filter outcomes (counterfactual `CONVICTION` only for
+actual `VETO_ONLY` decisions, usable vs unusable receipts, and basket-hedge drops), Opening/Morning-overlay/Rolling phase gross P&L with unhedged opening
 legs, single-symbol concentration, entry order cancellations, and modeled session-date vs resumed 2027 TAF fees
 alongside unallocated posted/pending broker fees. In the opening conviction replay, `eligibleLegs` (pre-basket) and
 `admittedLegs` (post-basket) are reported separately alongside `vetoOnly`, `unfiltered`, stop-limit gap-through
@@ -111,10 +123,8 @@ The B0 thresholds and 20-session rule apply only to the historical ETF cohort. T
 qualification inputs. Jev requires a [registered forward assessment](src/system-assessment/README.md) with
 prospective session boundaries, costs, risk, controls and statistical evidence.
 
-The daily worker schedules a separate 09:15 New York read of the previous regular session's last 30 IEX minutes.
-Check `openingDueAt` and `openingCapture` on `BaynDailySleeves/daily/status`. The evening result and fee refresh
-expose `openingObserve` and `rollingXenonCostShadow` under `latestScorecard.intraday` and by date through `intradayResult`.
-For closed V59 trades, `positionGains` compares gross fills with full-size IEX bids for longs and asks for shorts.
+The daily worker schedules evening scorecard runs and fee refreshes under `BaynDailySleeves/daily`.
+For closed v59 and v60 trades, `positionGains` compares booked gross P&L with full-size IEX bids for longs and asks for shorts.
 The broker mark, the quotes recorded on each `HOLD` and the archive are reported separately. Only the broker
 mark explains the account display. It has no depth and cannot trigger a reversal. The controller records each
 eligible position independently, including when another position determines the next wake. An absent observation
@@ -154,23 +164,6 @@ a later quote or change a decision. The review includes estimates
 with 2 and 5 basis points of extra exit cost. Missing marks stay null. A peak is known only in hindsight.
 These comparisons cannot issue orders or earn promotion credit. The actual scorecard retains its fees and fills.
 
-`rollingClusterShadow.convictionOnly` compares the selected rolling entries with the same entries filtered
-by their recorded Jev conviction judgments. It leaves opening trades, unfilled attempts and posted session
-costs in place. Excluding a trade removes its fills and direct fees without assuming a replacement.
-An unverified conviction decision makes the comparison unavailable. The controls overlap, so compare each
-one with the original result independently.
-
-When the audit evaluates entry drift, these same receipts include `evidenceDriftShadow`. Its gross delta removes
-only the rejected subset of recorded fills. It assumes no replacement trades, lists direct fees separately and
-leaves posted session fees unallocated. A missing comparison or null delta gives no evidence of savings.
-The Rolling Xenon report groups the first selected order of each of the last 20 complete prior sessions
-by symbol in `priorFirstSelectionsBySymbol`. Only matching account and protocol observations enter the
-15-minute markout. Missing or mixed identities return `UNAVAILABLE`. This estimate has no order authority.
-A missing or late capture stays missing for that session. Opening evidence binds the observed basket, prior
-data, chart hashes and proposed questions. The daily reader never invokes a model or submits orders. An
-unanswered question remains `UNKNOWN`. For an offline study, `replayOpeningCut` returns the prepared inputs
-and checks any supplied response digests before computing admission and funding. Daily receipts omit the inputs.
-
 The evening scorecard refreshes after fees post. A late zero-fill replacement can use the following morning's
 latest exact flat reconciliation before 09:30 New York time. The original session bounds still determine orders
 and fills. A failed Friday refresh gets one weekend retry before 07:20 Monday, with fresh matching cash,
@@ -181,6 +174,38 @@ Run the [Jev downside sensitivity tool](tools/research/execution/jev-downside-re
 opening equity and fees in microdollars, the feed, completed trades, minute bars and optional partial-minute
 price ranges. Use matching trade conditions for the partial minutes and bars. The tool preserves actual fill
 prices and all fees when shrinking sizes or excluding shorts. A price crossing alone cannot establish a fill.
+
+Run `bun services/bayn/tools/research/execution/rolling-markouts.ts /private/tape.json` to measure the
+price move after each rolling proposal. Keep the input and output private. The [test fixture](tools/research/execution/rolling-markouts.test.ts)
+shows the JSON shape. Use integer microdollars, whole shares and UTC timestamps with up to nine fractional digits.
+
+- Choose the decision `feed` (`iex` or `sip`), a per-proposal `capMicros` (null uses the target), `delayMs` from
+  the signal bar close to entry, `holdMs` from entry to exit and `maxAgeMs` for both price samples.
+- Set `exitRetryOffsetsMs` to `[]` for the fixed horizon alone. To study delays, specify up to five increasing
+  whole milliseconds from 1 to 60,000 measured from the **original** exit time. Include the latest book for
+  each attempt. The first adequately sized quote must have a new exchange event after the prior attempt.
+- Supply ordered `sessions` with regular `openAt`, `closeAt` and `windows`. Include one slot per rolling
+  checkpoint in order, including on early closes. Use null for no signal, `"MISSING"` for absent evidence
+  or null for the entire windows array if the session is unavailable.
+- Supply the first proposed leg from the first nonempty attempt in each window. Use its zero-based
+  `minute` from the open, `observedAt`, `symbol`, `side`, `originCloseMicros`, `targetMicros` and the
+  same symbol's `quotes`. Include withdrawals and the most recent book available at each cut. Each
+  quote carries `symbol`, `eventAt`, `ingestedAt`, `bidMicros`, `bidShares`, `askMicros` and `askShares`.
+- Set `execution` to `OBSERVED` to price both samples from quotes Bayn had received. For a historical
+  broker price comparison, use `HISTORICAL_SIP` and supply a separate `historicalSip` array on every
+  proposal. These quotes omit `ingestedAt` and must strictly precede each sample on the exchange clock.
+  Include an empty array for missing coverage. The decision limit and share count still come from the
+  original observed feed. Historical quotes cannot supply a missing decision or establish local arrival.
+
+The study sets the limit at the displayed touch seen at proposal time and checks the grace price guard.
+It requires sufficient displayed shares at both samples and a new exchange event after entry. `matchedOnly`
+includes midpoint movement, spread crossing, turnover and modeled session fees for pairs it could price.
+An exit failure stays in `counts` and `unpricedExits` with its entry price, quantity and any later price.
+`unresolvedEntryMicros` sums the entry value still missing an exit after all attempts. This measures gross
+entry value across isolated trades. It cannot identify concurrent exposure. The separate `allEntries` result
+recalculates the session fees once, including recovered exits. It is null if any window is missing, any
+entry has no exit or there were no entries. The study assumes independent proposals and cannot
+establish fills, borrow availability, Jev approval, portfolio returns or prospective profitability.
 
 Run the intraday weekly attribution report offline against the retained [intraday audit](../../docs/bayn/live-profitability-audit-runbook.md).
 Supply one audit JSON for a Monday–Sunday week (schema `bayn.weekly-attribution-report.v2`).
@@ -529,11 +554,17 @@ warnings retain operation, failure kind, retryability and HTTP status without re
 discards retained history. A retryable snapshot rejection keeps its already verified session for the next quota-paced
 poll. Transport failures, exhausted request or capture deadlines, acquisition failures, permission failures, defects
 and interruption dispose its scoped runtime before settlement. The next poll lazily creates a new dispatcher and
-repeats account and permission verification. A stalled GET header read switches to an isolated connection after five
-seconds. For descending, time-bounded order history, the isolated retry can use the remaining header budget. With
-two configured retries that gives a slow page up to ten more seconds without restarting every cursor after five.
-Open orders and other ordinary reads retain five-second attempts. The original whole-read deadline still covers
-every retry, response body and validation. Every attempt remains quota-accounted.
+repeats account and permission verification. A stalled GET header read switches to an isolated connection after five seconds. For descending,
+time-bounded order history with two configured retries, the intermediate isolated retry is capped at
+eight seconds so a stalled retry poisons that pool and rotates to a fresh isolated connection for a
+third attempt of up to ten seconds inside the 23-second header budget, leaving headroom for body
+decompression and validation inside the 30-second read timeout. Open orders and other ordinary reads
+retain five-second attempts. The original whole-read deadline still covers every retry, response
+body and validation. Every attempt remains quota-accounted. On a fresh capture (without a reused
+predecessor), a `HistoryChanged` mismatch between the initial before/after brackets may perform at
+most one bracket slide when at least eight seconds remain, quota headroom remains above the reserve
+floor, and PostgreSQL confirms the claimed ticket is still unfenced. Cached continuous-generation
+drift and repeated mismatches still fail closed with `HistoryChanged`.
 Defects and interruption retain their original failure semantics.
 
 For transport diagnosis, query `bayn.alpaca.read` spans by `broker.operation`, `broker.read.retry_policy`

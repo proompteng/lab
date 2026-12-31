@@ -50,6 +50,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".proompteng.authz.v1.AuditReceipt.platform_request_hash",
             "#[serde(default, skip_serializing_if = \"Vec::is_empty\")]",
         )
+        .field_attribute(
+            ".proompteng.authz.v1.SetWorkspaceRuntime.for_removal",
+            "#[serde(default)]",
+        )
         .compile_fds(descriptors)?;
     println!("cargo:rerun-if-changed={proto}");
     println!("cargo:rerun-if-changed={platform_proto}");

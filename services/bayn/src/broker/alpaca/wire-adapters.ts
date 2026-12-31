@@ -323,3 +323,6 @@ export const isAlpacaActiveRawOrderStatus = (status: AlpacaOrderStatus): boolean
   status === AlpacaOrderStatus.New ||
   status === AlpacaOrderStatus.PartiallyFilled ||
   status === AlpacaOrderStatus.Accepted
+
+export const alpacaProtectionActivity = (status: AlpacaOrderStatus) =>
+  isAlpacaActiveRawOrderStatus(status) ? 'WORKING' : isAlpacaHeldOrderStatus(status) ? 'HELD' : 'INACTIVE'

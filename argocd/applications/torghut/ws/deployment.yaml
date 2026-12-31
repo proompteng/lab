@@ -22,7 +22,7 @@ spec:
         app.kubernetes.io/name: torghut-ws
       annotations:
         kubectl.kubernetes.io/restartedAt: 2026-05-01T01:25:51.190Z
-        torghut.proompteng.ai/market-data-subscription-plan: iex-all-bars-v3
+        torghut.proompteng.ai/market-data-subscription-plan: iex-all-bars-v4
     spec:
       automountServiceAccountToken: false
       securityContext:
@@ -108,10 +108,10 @@ spec:
             periodSeconds: 10
           resources:
             requests:
-              cpu: 300m
+              cpu: "1"
               memory: 512Mi
             limits:
-              cpu: "1"
+              cpu: "2"
               memory: 1536Mi
           securityContext:
             allowPrivilegeEscalation: false

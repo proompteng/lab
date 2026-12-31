@@ -84,13 +84,18 @@ export const JevPositionMarkSchema = Schema.Struct({
   eventAt: UtcSourceTimestampSchema,
   ingestedAt: UtcSourceTimestampSchema,
   priceMicros: PositiveMicrosSchema,
+  oppositePriceMicros: Schema.optionalKey(PositiveMicrosSchema),
   displayedShares: PositiveIntegerSchema,
 }).check(
   Schema.makeFilter(
     (mark) =>
       compareIntradayInstants(mark.eventAt, mark.ingestedAt) <= 0 &&
-      compareIntradayInstants(mark.ingestedAt, mark.observedAt) <= 0,
-    { expected: 'a price already received at evaluation time' },
+      compareIntradayInstants(mark.ingestedAt, mark.observedAt) <= 0 &&
+      (mark.oppositePriceMicros === undefined ||
+        (mark.side === 'BUY'
+          ? BigInt(mark.priceMicros) <= BigInt(mark.oppositePriceMicros)
+          : BigInt(mark.oppositePriceMicros) <= BigInt(mark.priceMicros))),
+    { expected: 'a non-crossed price already received at evaluation time' },
   ),
 )
 export type JevPositionMark = typeof JevPositionMarkSchema.Type
@@ -214,7 +219,11 @@ export const cyclePassObservationSchemaForHold = <Hold extends { readonly eviden
               observation.nextWakeAt === undefined
             )
           if (observation.admissionProtection !== undefined) return false
-          if (observation.outcome === 'ALREADY_TERMINAL' && observation.readiness !== undefined)
+          if (
+            (observation.outcome === 'ALREADY_TERMINAL' ||
+              (observation.outcome === 'WINDOW_CLOSED' && observation.closedEntryWindow === undefined)) &&
+            observation.readiness !== undefined
+          )
             return (
               observation.waitReason === undefined &&
               (observation.readiness.reason === DecisionReadinessReason.SignalWindowObserved ||

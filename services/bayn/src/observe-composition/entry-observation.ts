@@ -1,4 +1,4 @@
-import { isJevProtocolV59, isXenonProtocol } from '../jev/protocol-features'
+import { isXenonProtocol, usesXenonExecutionParityV2 } from '../jev/protocol-features'
 import { isXenonDecisionOrGraceMinute } from '../jev/xenon-signals'
 import { loadXenonHistory } from '../market-data/intraday/xenon-history'
 import { isPureEtfPolicy } from '../strategy/intraday-alpha/policy'
@@ -9,6 +9,8 @@ import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import type { AutonomousCycle } from '../cycle/model'
 import { operationalError, type OperationalError } from '../errors'
 import type { ExecutionSessionBinding } from '../execution-session'
+import { defaultBaynFeatureFlags, type BaynFeatureFlags } from '../feature-flags/catalog'
+import { pickSessionReentrySourceOptions, type SessionReentrySourceOptions } from '../jev/session-reentry-policy'
 import { JevBatchPlanVersion } from '../jev/batch'
 import { jevFirstSignalDueMs, jevSignalDueAtMs, jevSignalIntervalMs } from '../jev/observation-query'
 import type { JevContractError } from '../jev/contract'
@@ -41,7 +43,7 @@ import { equityClockSession } from '../equity-hours'
 import { isContinuousMarket, regularEquitySessionCloseAt, regularEquitySessions } from '../market-hours'
 import { withObservedStage } from '../telemetry'
 
-export interface EntryObservationContext {
+export interface EntryObservationContext extends SessionReentrySourceOptions {
   readonly strategy: StrategyRuntime
   readonly query: IntradaySnapshotQuery
   readonly observation: Parameters<typeof evaluateJevObservationFromSnapshot>[0]
@@ -49,6 +51,7 @@ export interface EntryObservationContext {
   readonly sessionDate: AutonomousCycle['identity']['executionSessionDate']
   readonly observedAt: string
   readonly admissionExpiresAt: number
+  readonly featureFlags?: BaynFeatureFlags
   readonly hasEntryFeature?: NonNullable<IntradayMarketDataService['hasEntryFeature']>
   readonly loadSnapshot: (
     query: IntradaySnapshotQuery,
@@ -109,19 +112,25 @@ export const observeChartEntry = (
         operation: 'current-decision',
         message: 'Chart entry requires a chart strategy',
       })
+    const featureFlags = context.featureFlags ?? defaultBaynFeatureFlags
     const evaluated = yield* evaluateJevObservationFromSnapshot<
       OperationalError | ObserveDecisionAwaitingSignal | JevAwaitingEvidence,
-      CandidateObservationStore | BrokerRead
+      CandidateObservationStore | BrokerRead,
+      OperationalError,
+      BrokerRead
     >(
-      isXenonProtocol(context.observation.protocol)
-        ? { ...context.observation, xenonHistory: yield* loadXenonHistory(context.sessionDate) }
-        : context.observation,
+      context.observation,
       context.query.rangeEndAt,
       context.loadSnapshot(context.query),
       version,
       {
         admissionDeadlineAt: context.admissionExpiresAt,
         sessionContext: { calendar: context.calendar, sessionDate: context.sessionDate },
+        featureFlags,
+        ...(isXenonProtocol(context.observation.protocol)
+          ? { loadXenonHistory: loadXenonHistory(context.sessionDate) }
+          : {}),
+        ...pickSessionReentrySourceOptions(context),
       },
       loadEligibility,
     ).pipe(
@@ -169,7 +178,13 @@ export const observeChartEntry = (
           message: 'Entry admission expired before its decision evidence completed',
           readiness: DecisionReadinessReason.NoEligibleCandidate,
         })
-      return yield* Effect.fromResult(strategy.definition.decide({ market: evidence }))
+      return yield* Effect.fromResult(
+        strategy.definition.decide({
+          market: evidence,
+          featureFlags,
+          ...evidence.batchPlan.sessionReentry,
+        }),
+      )
     }).pipe(
       withObservedStage('bayn.jev.entry-selection', { operation: preparation === undefined ? 'replay' : 'retained' }),
     )
@@ -242,7 +257,7 @@ export const isXenonEntryEligibilityRequired = (
   const totalMinutes = (Date.parse(session.closeAt) - open) / 60_000
   const minute = (Date.parse(context.query.rangeEndAt) - open) / 60_000 - 1
   if (!Number.isInteger(minute) || minute < 0 || minute >= totalMinutes) return true
-  const graceMinutes = isJevProtocolV59(context.observation.protocol) ? 2 : 0
+  const graceMinutes = usesXenonExecutionParityV2(context.observation.protocol) ? 2 : 0
   return isXenonDecisionOrGraceMinute(minute, graceMinutes, context.observation.protocol, totalMinutes)
 }
 

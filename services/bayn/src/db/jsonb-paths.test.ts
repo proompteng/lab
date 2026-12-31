@@ -4,6 +4,7 @@ import * as Statement from 'effect/sql/Statement'
 
 import {
   ClosureDocumentPaths,
+  DecisionDeltaRiskPaths,
   DecisionDocumentPaths,
   FeeDataJsonbPaths,
   InferenceWorkPayloadPaths,
@@ -43,8 +44,19 @@ describe('src/db/jsonb-paths', () => {
       `"decision"."document" #>> '{bindings,accountId}'`,
       [],
     ])
+    expect(
+      compile(jsonbValue('decision.document', DecisionDocumentPaths.strategyObservationXenonFilledSymbols)),
+    ).toEqual([`"decision"."document" #> '{strategyDecision,evidence,observation,xenonFilledSymbols}'`, []])
     expect(compile(jsonbValue('closure.document', ClosureDocumentPaths.orderedIntentIds))).toEqual([
       `"closure"."document" #> '{document,orderedIntentIds}'`,
+      [],
+    ])
+    expect(compile(jsonbText('closure.document', ClosureDocumentPaths.strategySchemaVersion))).toEqual([
+      `"closure"."document" #>> '{document,strategyDecision,schemaVersion}'`,
+      [],
+    ])
+    expect(compile(jsonbText('closure.document', ClosureDocumentPaths.strategyExitReason))).toEqual([
+      `"closure"."document" #>> '{document,strategyDecision,reason}'`,
       [],
     ])
     expect(compile(jsonbText('f.data', FeeDataJsonbPaths.coinDebitSymbol))).toEqual([
@@ -87,6 +99,7 @@ describe('src/db/jsonb-paths', () => {
 
   test('every catalog entry produces a valid fragment with zero parameters', () => {
     const catalogs = [
+      DecisionDeltaRiskPaths,
       DecisionDocumentPaths,
       ClosureDocumentPaths,
       ObservationPayloadPaths,

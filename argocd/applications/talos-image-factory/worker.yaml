@@ -1,0 +1,7 @@
+build:
+  maxConcurrency: 1
+http:
+  externalURL: http://127.0.0.1:8080/
+  httpListenAddr: 127.0.0.1:8080
+metrics:
+  addr: 127.0.0.1:2122

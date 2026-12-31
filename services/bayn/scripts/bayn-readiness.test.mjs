@@ -1,5 +1,8 @@
 import { expect, test } from 'bun:test'
-import { readiness, readinessWithRetry, shadowEvidence } from './bayn-readiness.mjs'
+import { existsSync, readFileSync } from 'node:fs'
+import { Result } from 'effect'
+import { loadActiveStrategyProtocol } from '../src/strategy.ts'
+import { readiness, readinessWithRetry } from './bayn-readiness.mjs'
 
 const statusUrl = 'http://restate.restate.svc.cluster.local:8080/BaynJevRehearsal/daily/status'
 const iso = (time) => new Date(time).toISOString()
@@ -293,158 +296,11 @@ test('draining Restate pods cannot supply warm history or replace a current work
   await expect(readiness(missing)).rejects.toThrow(/current BAYN workers/)
 })
 
-function completedShadows(session, open, minutes) {
-  const close = open + minutes * 60_000
-  const at = close + 60_000
-  return {
-    results: { session, openMs: open, minutes, complete: true, comparison: { at, matched: 0, eligible: 0 } },
-    v4Receipt: {
-      date: session,
-      openAt: new Date(open).toISOString(),
-      minutes,
-      closeAt: new Date(close).toISOString(),
-      auditedAt: new Date(at).toISOString(),
-      evaluationComplete: true,
-      auditComplete: true,
-      warmedUpBeforeOpen: true,
-    },
-  }
-}
-
-function shadows() {
-  const open = Date.parse('2026-12-22T14:30:00Z')
-  const session = '2026-12-22'
-  const hash = 'a'.repeat(64)
-  const v4 = {
-    fault: null,
-    session,
-    openAt: new Date(open).toISOString(),
-    nextTickAt: new Date(open + 60_000).toISOString(),
-    warmedUpBeforeOpen: true,
-    baselineHash: hash,
-    latestReceipt: { date: session, auditComplete: true },
-  }
-  const intraday = {
-    fault: null,
-    day: { session, openMs: open },
-    next: open + 60_000,
-    historyHash: hash,
-    latest: session,
-  }
-  const { v4Receipt, results } = completedShadows(session, open, 390)
-  const query = async (url) => {
-    if (url.includes('mimir')) return sample().query(url)
-    if (url.endsWith('/dayReceipt')) return Response.json(v4Receipt)
-    if (url.includes('BaynV4Shadow')) return Response.json(v4)
-    if (url.endsWith('/results')) return Response.json(results)
-    return Response.json(intraday)
-  }
-  return { query, v4, v4Receipt, intraday, results, open, now: open - 9 * 60_000 }
-}
-
-test('shadow warnings stay separate from execution and respect both warmup times', async () => {
-  const s = shadows()
-  expect(await shadowEvidence(s)).toMatchObject({ v4: 'READY', intraday: 'READY' })
-  s.intraday.historyHash = null
-  expect(await shadowEvidence(s)).toMatchObject({ v4: 'READY', intraday: 'LATE_WARMUP' })
-  expect(await shadowEvidence({ ...s, now: s.open - 17 * 60_000 })).toMatchObject({ v4: 'READY', intraday: 'NOT_DUE' })
-  s.v4.fault = { stage: 'calendar' }
-  expect(await shadowEvidence({ ...s, now: s.open - 45 * 60_000 })).toMatchObject({
-    v4: 'FAULT_calendar',
-    intraday: 'NOT_DUE',
-  })
-  expect(await shadowEvidence({ ...s, now: s.open - 86400000 })).toMatchObject({ status: 'CLOSED' })
-})
-
-test('post-close checks accept complete zero-trade results and detect stale receipts and missing audits', async () => {
-  const s = shadows()
-  s.now = s.open + 11 * 3_600_000
-  expect(await shadowEvidence(s)).toMatchObject({ v4: 'COMPLETE', intraday: 'COMPLETE' })
-  s.v4.latestReceipt.date = '2026-12-18'
-  s.results.comparison = null
-  expect(await shadowEvidence(s)).toMatchObject({ v4: 'STALE_RECEIPT', intraday: 'INCOMPLETE' })
-  s.intraday.latest = null
-  expect(await shadowEvidence(s)).toMatchObject({ intraday: 'STALE_RECEIPT' })
-})
-
-test('a delayed evening check audits its original session after New York midnight', async () => {
-  const s = shadows()
-  const now = Date.parse('2026-12-23T07:46:13Z')
-  const nextOpen = '2026-12-23T14:30:00Z'
-  const next = Date.parse(nextOpen)
-  Object.assign(s.v4, { session: '2026-12-23', openAt: nextOpen, nextTickAt: nextOpen })
-  Object.assign(s.intraday, { day: { session: '2026-12-23', openMs: next }, next })
-  const query = (url) => {
-    if (url.includes('mimir') && Number(new URL(url).searchParams.get('time')) * 1000 > s.open)
-      return sample(nextOpen).query(url)
-    return s.query(url)
-  }
-  const workflow = Bun.YAML.parse(
-    await Bun.file(new URL('../../../.github/workflows/bayn-shadow-evidence.yml', import.meta.url)).text(),
-  )
-  const [morning, evening] = workflow.on.schedule
-  const check = (schedule) => shadowEvidence({ now, query, schedule })
-  const current = { status: 'PASS', session: '2026-12-23', v4: 'NOT_DUE', intraday: 'NOT_DUE' }
-  expect(await check()).toEqual(current)
-  expect(await check(morning.cron)).toEqual(current)
-  expect(await check(evening.cron)).toEqual({
-    status: 'PASS',
-    session: '2026-12-22',
-    v4: 'COMPLETE',
-    intraday: 'COMPLETE',
-  })
-  s.v4Receipt.evaluationComplete = false
-  s.intraday.latest = null
-  expect(await check(evening.cron)).toEqual({
-    status: 'WARNING',
-    session: '2026-12-22',
-    v4: 'INCOMPLETE',
-    intraday: 'STALE_RECEIPT',
-  })
-})
-
-test.each([
-  ['2026-03-10T00:34:59Z', '2026-03-06'],
-  ['2026-03-10T00:35:00Z', '2026-03-09'],
-  ['2026-11-03T01:34:59Z', '2026-10-30'],
-  ['2026-11-03T01:35:00Z', '2026-11-02'],
-])('evening selects the latest weekday slot across the New York clock change at %s', async (at, session) => {
-  const query = async () => Response.error()
-  const evidence = await shadowEvidence({ now: Date.parse(at), schedule: '35 20 * * 1-5', query })
-  expect(evidence).toMatchObject({ status: 'WARNING', session })
-})
-
-test('post-close evidence must match the broker open, session length and audit window', async () => {
-  const s = shadows()
-  s.now = s.open + 11 * 3_600_000
-  s.results.openMs += 60_000
-  s.v4Receipt.closeAt = new Date(s.open + 120 * 60_000).toISOString()
-  expect(await shadowEvidence(s)).toMatchObject({ v4: 'INCOMPLETE', intraday: 'INCOMPLETE' })
-  s.results.openMs = s.open
-  s.results.minutes = 0
-  s.v4Receipt.minutes = 120
-  expect(await shadowEvidence(s)).toMatchObject({ v4: 'INCOMPLETE', intraday: 'INCOMPLETE' })
-})
-
-test('a successful V4 audit cannot conceal a session without decision evaluations', async () => {
-  const s = shadows()
-  s.v4Receipt.evaluationComplete = false
-  expect(await shadowEvidence({ ...s, now: s.open + 11 * 3_600_000 })).toMatchObject({
-    status: 'WARNING',
-    v4: 'INCOMPLETE',
-    intraday: 'COMPLETE',
-  })
-})
-
-test('missing broker telemetry cannot hide a shadow calendar fault', async () => {
-  const s = shadows()
-  s.v4.fault = { stage: 'calendar' }
-  const query = (url) => (url.includes('mimir') ? Promise.reject(new Error('offline')) : s.query(url))
-  expect(await shadowEvidence({ ...s, query })).toMatchObject({
-    status: 'WARNING',
-    v4: 'FAULT_calendar',
-    intraday: 'UNVERIFIED_SESSION',
-  })
+test('retired shadow evidence workflow and premarket --shadows hook stay removed', () => {
+  expect(existsSync(new URL('../../../.github/workflows/bayn-shadow-evidence.yml', import.meta.url))).toBe(false)
+  const premarket = readFileSync(new URL('../../../.github/workflows/bayn-premarket.yml', import.meta.url), 'utf8')
+  expect(premarket).not.toContain('--shadows')
+  expect(premarket).not.toContain('Report shadow calendar faults')
 })
 
 test('late scheduled run cannot falsely report CLOSED after a trading session already opened', async () => {
@@ -532,11 +388,16 @@ test('an unavailable or malformed Restate response never falls back to logs or a
   }
 })
 
-test('schedule and strict dispatch use identical gates, with diagnostics isolated from preopen evidence', async () => {
+test('strict dispatch uses identical preopen gates, with diagnostics isolated from replay evidence', async () => {
   const workflow = Bun.YAML.parse(
     await Bun.file(new URL('../../../.github/workflows/bayn-premarket.yml', import.meta.url)).text(),
   )
-  expect(workflow.on.schedule).toEqual([{ cron: '45 8 * * 1-5', timezone: 'America/New_York' }])
+  expect(workflow['run-name']).toBe("BAYN premarket (${{ inputs.mode || 'preopen' }})")
+  expect(workflow.on.schedule).toBeUndefined()
+  expect(workflow.concurrency).toEqual({
+    group: "bayn-premarket-${{ inputs.mode || 'preopen' }}-${{ github.ref }}",
+    'cancel-in-progress': false,
+  })
   expect(workflow.permissions).toEqual({ contents: 'read' })
   expect(workflow.on.workflow_dispatch.inputs.mode).toMatchObject({
     type: 'choice',
@@ -544,18 +405,26 @@ test('schedule and strict dispatch use identical gates, with diagnostics isolate
     default: 'preopen',
     options: ['preopen', 'diagnostic'],
   })
-  expect(workflow.env.BAYN_PREMARKET_MODE).toBe("${{ github.event_name == 'schedule' && 'preopen' || inputs.mode }}")
+  expect(workflow.env.BAYN_PREMARKET_MODE).toBe('${{ inputs.mode }}')
   expect(workflow.jobs.preflight.if).toBe("github.ref == 'refs/heads/main'")
   expect(workflow.jobs.preflight['timeout-minutes']).toBe(23)
   expect(workflow.jobs.replay['timeout-minutes']).toBe(20)
+  expect(workflow.jobs['diagnostic-replay']['timeout-minutes']).toBe(20)
   for (const job of Object.values(workflow.jobs)) {
     expect(job.permissions).toBeUndefined()
     expect(job.steps.find((step) => step.uses?.startsWith('actions/checkout@')).with['persist-credentials']).toBe(false)
   }
   expect(workflow.jobs.replay.steps[0].with.ref).toBe('${{ needs.preflight.outputs.revision }}')
-  expect(workflow.jobs.replay.if).toContain("github.event_name == 'workflow_dispatch' && inputs.mode == 'diagnostic'")
-  expect(workflow.jobs.replay.if).toContain("needs.preflight.outputs.execution_readiness == 'PASS'")
-  expect(workflow.jobs.replay.if).toContain("needs.preflight.outputs.provider_transport == 'UNVERIFIED'")
+  expect(workflow.jobs.replay.if).toContain("github.ref == 'refs/heads/main'")
+  expect(workflow.jobs.replay.if).toContain("github.event_name == 'workflow_dispatch'")
+  expect(workflow.jobs.replay.if).toContain("inputs.mode == 'preopen'")
+  expect(workflow.jobs.replay.if).toContain("needs.preflight.outputs.provider_transport == 'PASS'")
+  expect(workflow.jobs['diagnostic-replay'].steps[0].with.ref).toBe('${{ needs.preflight.outputs.revision }}')
+  expect(workflow.jobs['diagnostic-replay'].if).toContain("github.ref == 'refs/heads/main'")
+  expect(workflow.jobs['diagnostic-replay'].if).toContain("github.event_name == 'workflow_dispatch'")
+  expect(workflow.jobs['diagnostic-replay'].if).toContain("inputs.mode == 'diagnostic'")
+  expect(workflow.jobs['diagnostic-replay'].if).toContain("needs.preflight.outputs.execution_readiness == 'PASS'")
+  expect(workflow.jobs['diagnostic-replay'].if).toContain("needs.preflight.outputs.provider_transport == 'UNVERIFIED'")
   const verifyRun = workflow.jobs.preflight.steps.find((step) => step.id === 'verify').run
   const match = verifyRun.match(
     /jq -ser --arg mode "\$BAYN_PREMARKET_MODE" --argjson code "\$status" '([\s\S]*?)' "\$RUNNER_TEMP\/status\.json"/,
@@ -634,7 +503,7 @@ test('the actual replay finish step enforces 09:25 New York in winter and summer
     await Bun.file(new URL('../../../.github/workflows/bayn-premarket.yml', import.meta.url)).text(),
   )
   const replay = workflow.jobs.replay.steps.at(-1).run
-  const gate = replay.slice(replay.indexOf('if [[ "$BAYN_PREMARKET_MODE"'))
+  const gate = replay.slice(replay.indexOf('deadline=$('))
   expect(gate).toContain('TZ=America/New_York date -d "$SESSION 09:25"')
   for (const deadline of ['2026-12-22T14:25:00Z', '2026-07-01T13:25:00Z']) {
     for (const delta of [-1, 0, 1]) {
@@ -668,84 +537,6 @@ test('the actual replay finish step enforces 09:25 New York in winter and summer
       if (delta >= 0) expect(result.stderr.toString()).not.toContain('SIMULATED_REPLAY_PASS')
     }
   }
-})
-
-test('shadow evidence accepts complete early-close rollovers and rejects unverified ones', async () => {
-  const open = Date.parse('2026-12-24T14:30:00Z')
-  const session = '2026-12-24'
-  const hash = 'a'.repeat(64)
-  const v4 = {
-    fault: null,
-    session: '2026-12-28',
-    openAt: '2026-12-28T14:30:00.000Z',
-    nextTickAt: '2026-12-28T14:10:00.000Z',
-    warmedUpBeforeOpen: false,
-    baselineHash: null,
-    latestReceipt: { date: session, auditComplete: true },
-  }
-  const intraday = {
-    fault: null,
-    day: { session: '2026-12-28', openMs: Date.parse('2026-12-28T14:30:00Z') },
-    next: Date.parse('2026-12-28T14:15:00Z'),
-    historyHash: null,
-    latest: session,
-  }
-  const { v4Receipt, results } = completedShadows(session, open, 210)
-  const makeQuery = () => async (url) => {
-    if (url.includes('mimir')) {
-      return Response.json({
-        status: 'success',
-        data: {
-          result: ['a', 'b'].map((instance) => ({
-            metric: { __name__: 'bayn_execution_session_submission_open_timestamp_seconds', instance },
-            value: [open / 1000, String(open / 1000)],
-          })),
-        },
-      })
-    }
-    if (url.endsWith('/dayReceipt')) return Response.json(v4Receipt)
-    if (url.includes('BaynV4Shadow')) return Response.json(v4)
-    if (url.endsWith('/results')) return Response.json(results)
-    return Response.json(intraday)
-  }
-
-  for (const now of [open, open + 210 * 60_000]) {
-    expect(await shadowEvidence({ now, query: makeQuery() })).toMatchObject({
-      status: 'WARNING',
-      v4: 'INCOMPLETE',
-      intraday: 'INCOMPLETE',
-    })
-  }
-  const afterEarlyClose = Date.parse('2026-12-24T19:41:08Z')
-  expect(await shadowEvidence({ now: afterEarlyClose, query: makeQuery() })).toEqual({
-    status: 'PASS',
-    session,
-    v4: 'COMPLETE',
-    intraday: 'COMPLETE',
-  })
-
-  v4Receipt.evaluationComplete = false
-  expect(await shadowEvidence({ now: afterEarlyClose, query: makeQuery() })).toMatchObject({
-    status: 'WARNING',
-    v4: 'INCOMPLETE',
-    intraday: 'COMPLETE',
-  })
-
-  v4Receipt.evaluationComplete = true
-  v4.latestReceipt.date = '2026-12-23'
-  expect(await shadowEvidence({ now: afterEarlyClose, query: makeQuery() })).toMatchObject({
-    status: 'WARNING',
-    v4: 'STALE_SESSION',
-    intraday: 'COMPLETE',
-  })
-
-  v4.latestReceipt.date = session
-  v4.baselineHash = hash
-  expect(await shadowEvidence({ now: open - 5 * 60_000, query: makeQuery() })).toMatchObject({
-    status: 'WARNING',
-    v4: 'STALE_SESSION',
-    intraday: 'STALE_SESSION',
-  })
 })
 
 test('strict readyz=1 and finite Flink uptime reject NaN, non-1 values, and missing channels', async () => {
@@ -1053,4 +844,69 @@ test('the final evidence read cannot overrun the open deadline, quote age or pro
     }
     await expect(readiness({ ...s, now: undefined, clock: () => now, query })).rejects.toThrow(reason)
   }
+})
+
+test('Wednesday 2026-12-30 V60 cutover preopen fails closed on OBSERVE authority or prior V59 rehearsal revision', async () => {
+  const open = '2026-12-30T14:30:00Z'
+  const ready = sample(open, Date.parse('2026-12-30T13:45:00Z'))
+  ready.rehearsal.nextScheduledFor = '2026-12-31T13:40:00.000Z'
+  expect(await readiness(ready)).toMatchObject({
+    status: 'READY',
+    session: '2026-12-30',
+    revision,
+    executionReadiness: 'PASS',
+    historySymbolDays: 170,
+    providerTransport: { status: 'PASS', scheduled: true },
+  })
+
+  for (const metricName of ['bayn_authority_effective', 'bayn_execution_session_condition']) {
+    const observe = sample(open, Date.parse('2026-12-30T13:45:00Z'))
+    observe.rehearsal.nextScheduledFor = '2026-12-31T13:40:00.000Z'
+    for (const row of observe.metrics.filter((r) => r.metric.__name__ === metricName)) row.value[1] = '0'
+    let sleeps = 0
+    await expect(
+      readinessWithRetry({
+        ...observe,
+        sleep: async () => {
+          sleeps += 1
+        },
+      }),
+    ).rejects.toThrow(metricName)
+    expect(sleeps).toBe(0)
+  }
+
+  for (const patch of [{ sourceRevision: 'c'.repeat(40) }, { probeRevision: 'c'.repeat(40) }]) {
+    const staleRehearsal = sample(open, Date.parse('2026-12-30T13:45:00Z'))
+    staleRehearsal.rehearsal.nextScheduledFor = '2026-12-31T13:40:00.000Z'
+    if (patch.sourceRevision !== undefined) staleRehearsal.rehearsal.sourceRevision = patch.sourceRevision
+    if (patch.probeRevision !== undefined) staleRehearsal.probe.revision = patch.probeRevision
+    let sleeps = 0
+    await expect(
+      readinessWithRetry({
+        ...staleRehearsal,
+        sleep: async () => {
+          sleeps += 1
+        },
+      }),
+    ).rejects.toMatchObject({
+      evidence: {
+        session: '2026-12-30',
+        revision,
+        executionReadiness: 'PASS',
+        providerTransport: { status: 'UNVERIFIED', scheduled: true },
+      },
+    })
+    expect(sleeps).toBe(0)
+  }
+})
+
+test('readiness script constants match the active V60 PAPER protocol contract', () => {
+  const protocol = Result.getOrThrow(loadActiveStrategyProtocol())
+  expect(protocol.schemaVersion).toBe('bayn.jev.protocol.v60')
+  const source = readFileSync(new URL('./bayn-readiness.mjs', import.meta.url), 'utf8')
+  expect(source).toContain(`a.symbolCount === ${protocol.candidateSymbols.length}`)
+  expect(source).toContain(`usage.model === '${protocol.model}'`)
+  const durationLimit = source.match(/durationMs < ([\d_]+)/)
+  expect(durationLimit?.[1]).toBeDefined()
+  expect(Number(durationLimit?.[1]?.replaceAll('_', ''))).toBe(protocol.inferenceValidityMs)
 })

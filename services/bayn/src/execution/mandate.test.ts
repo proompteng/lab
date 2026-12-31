@@ -4,6 +4,7 @@ import { Result } from 'effect'
 import { intradayExecutionModel } from '../strategy/intraday-market'
 import { desiredQuantityAtoms, notionalMicros } from '../strategy/execution-model/fixed-point'
 import { reconciliationIncompleteRestrictionReason } from './authority'
+import { pendingExposureBySymbol } from './pending-exposure'
 import {
   decideExecutionMandateAuthority,
   executionAuthorityDisposition,
@@ -149,6 +150,68 @@ describe('executionMandateAllocationCapitalMicros', () => {
       { ...working, brokerOrderId: 'b', quantityAtoms: '1000000000', limitPriceMicros: '90000000' },
     ]
     expect(Result.getOrThrow(executionMandateAllocationCapitalMicros({ ...facts, openOrders }))).toBe(790_000_000n)
+  })
+
+  test('prices ungrouped covered simple exits at held mark value and falls back when sum exceeds held', () => {
+    const longPos = [{ symbol: 'NVDA', quantityAtoms: '1000000000', marketValueMicros: '100000000' }]
+    const covered = pendingExposureBySymbol(longPos, [
+      { symbol: 'NVDA', side: 'SELL', group: undefined, amount: 150_000_000n, remainingAtoms: 600_000_000n },
+      { symbol: 'NVDA', side: 'SELL', group: undefined, amount: 120_000_000n, remainingAtoms: 400_000_000n },
+    ])
+    expect(covered.get('NVDA')).toEqual({ buyMicros: 0n, sellMicros: 100_000_000n, openingGrossMicros: 0n })
+
+    const exceeded = pendingExposureBySymbol(longPos, [
+      { symbol: 'NVDA', side: 'SELL', group: undefined, amount: 150_000_000n, remainingAtoms: 600_000_000n },
+      { symbol: 'NVDA', side: 'SELL', group: undefined, amount: 120_000_000n, remainingAtoms: 500_000_000n },
+    ])
+    expect(exceeded.get('NVDA')).toEqual({ buyMicros: 0n, sellMicros: 270_000_000n, openingGrossMicros: 270_000_000n })
+
+    const shortPos = [{ symbol: 'QQQ', quantityAtoms: '-1000000000', marketValueMicros: '-100000000' }]
+    const shortCovered = pendingExposureBySymbol(shortPos, [
+      { symbol: 'QQQ', side: 'BUY', group: undefined, amount: 130_000_000n, remainingAtoms: 1_000_000_000n },
+    ])
+    expect(shortCovered.get('QQQ')).toEqual({ buyMicros: 100_000_000n, sellMicros: 0n, openingGrossMicros: 0n })
+  })
+
+  test('does not double-subtract existing position gross exposure from remaining turnover on disjoint entries', () => {
+    const facts = {
+      ...disjoint,
+      maxDailyTradedNotionalMicros: 1_000_000_000n,
+      dailyTradedNotionalMicros: 400_000_000n, // $600 remaining turnover
+      positions: [
+        {
+          symbol: 'NVDA',
+          quantityAtoms: '8000000000',
+          marketValueMicros: '800000000', // $800 held > $600 remaining turnover
+        },
+      ],
+      referencePriceMicros: { NVDA: '100000000', AMD: '100000000' },
+      maxGrossExposureMicros: 2_000_000_000n,
+      maxNetExposureMicros: 2_000_000_000n,
+      targetWeights: { AMD: 0.5 },
+      signedTargetWeights: { AMD: 0.5 },
+    }
+    // Disjoint entry does not close NVDA, so full $600 remaining turnover funds AMD (up to equity $1000).
+    expect(Result.getOrThrow(executionMandateAllocationCapitalMicros(facts))).toBe(1_000_000_000n)
+
+    // With tighter remaining turnover ($400), AMD weight 0.5 gets $800 capital (= $400 order notional).
+    expect(
+      Result.getOrThrow(executionMandateAllocationCapitalMicros({ ...facts, dailyTradedNotionalMicros: 600_000_000n })),
+    ).toBe(800_000_000n)
+
+    // Non-disjoint rebalance still rejects held exposure exceeding remaining turnover.
+    expect(
+      executionMandateAllocationCapitalMicros({
+        ...facts,
+        disjointEntry: false,
+      }),
+    ).toEqual(
+      Result.fail({
+        _tag: 'CurrentExposureExceedsRemainingTurnover',
+        currentReferenceGrossExposureMicros: 800_000_000n,
+        remainingReferenceTurnoverMicros: 600_000_000n,
+      }),
+    )
   })
 
   test('uncapped turnover ignores cumulative volume but retains equity, exposure and position validation', () => {

@@ -89,6 +89,18 @@ test('runtime migration loader preserves the retained controller cutover sequenc
     [266, 'native_arrival_toast_vacuum'],
     [267, 'bracket_risk_denial_reasons'],
     [268, 'queue_unwitnessed_evidence'],
+    [269, 'stage_paper_cycle_completion_checks'],
+    [270, 'protection_release_commit_deadline'],
+    [271, 'v60_protocol_cutover'],
+    [272, 'shadow_decision_binding_detoast'],
+    [273, 'session_drawdown_halt'],
+    [274, 'v60_order_flow_cutover'],
+    [275, 'jev_exit_advice'],
+    [276, 'cycle_observability_readiness_indexes'],
+    [277, 'inference_expense_queue_scope'],
+    [278, 'bayn_hot_path_performance'],
+    [279, 'close_binding_performance'],
+    [280, 'controller_order_dedup_fast_path'],
   ])
 })
 

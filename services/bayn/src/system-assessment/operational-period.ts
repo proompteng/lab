@@ -9,7 +9,7 @@ import {
   JevProtocolSchema,
   RetainedJevProtocolV37Schema,
   RetainedVisualJevProtocolSchema,
-  jevDocumentsByVersion,
+  sourceJevProtocolDocument,
   retainedJevProtocolV37ParameterHash,
   jevBehaviorHash,
 } from '../jev/protocol'
@@ -68,7 +68,7 @@ export const verifyStoredOperationalRegistration = (input: unknown) =>
     if (registration.policyHash !== (yield* canonicalHashV1Result(operationalReliabilityPolicy)))
       return yield* invalid('Operational registration must preserve 99.9% reliability and zero safety violations')
     const candidate = registration.policies[0]
-    yield* validateRegisteredPolicyIdentity(candidate)
+    yield* validateRegisteredPolicyIdentity(candidate, registration.obligations.configuration.protocol)
     if (candidate.policy !== JevResearchPolicy.Candidate || candidate.capitalAuthorization === undefined)
       return yield* invalid('Operational registration requires the existing sealed native capital generation')
     const runtime = registration.obligations.configuration
@@ -82,7 +82,7 @@ export const verifyStoredOperationalRegistration = (input: unknown) =>
     const expectedParameterHash =
       runtime.protocol.schemaVersion === 'bayn.jev.protocol.v37'
         ? retainedJevProtocolV37ParameterHash
-        : yield* canonicalHashV1Result(jevDocumentsByVersion[runtime.protocol.schemaVersion])
+        : yield* canonicalHashV1Result(sourceJevProtocolDocument(runtime.protocol))
     const protocolHash = yield* makeStrategyProtocolHashResult({
       name: 'jev',
       behaviorHash: jevBehaviorHash,

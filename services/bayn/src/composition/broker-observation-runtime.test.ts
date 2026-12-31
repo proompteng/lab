@@ -1,6 +1,9 @@
 import { beforeAll, expect, test } from 'bun:test'
 import { Effect, Result } from 'effect'
 
+import { WriterFenceError, type WriterFenceService } from '../execution/writer-fence'
+import { runSourceEventProjectionWithFenceRetry } from './broker-observation-runtime'
+
 interface RecoveryPayload {
   readonly first: string
   readonly recovered?: string
@@ -53,6 +56,15 @@ interface DisposalPayload {
   readonly settlements?: number
   readonly publications?: number
   readonly acquisitions?: number
+  readonly reservations?: number
+  readonly probeNextPollNotBeforeMs?: number | null
+  readonly restoredAllowanceMs?: number | null
+  readonly pendingResult?: { readonly cycleId?: string; readonly nextPollNotBeforeMs?: number } | null
+  readonly firstProofId?: string | null
+  readonly secondProofId?: string | null
+  readonly wrongClaimProofId?: string | null
+  readonly pendingDiscoveryCallsAfterRetry?: number
+  readonly pendingDiscoveryCalls?: number
   readonly capturesBeforeBackoffEnds?: number
   readonly capturesAfterBackoff?: number
   readonly pollTag?: string
@@ -127,6 +139,7 @@ const activityModes = [
   'ready',
   'db-failure',
   'handoff-arrives',
+  'handoff-subsecond',
   'handoff-reconnect',
   'handoff-lost-after-claim',
   'handoff-expires',
@@ -167,7 +180,19 @@ beforeAll(async () => {
     ),
     runSupportScript<Record<string, DisposalPayload>>(
       'broker-observation-disposal-and-probe.test-support.ts',
-      ['--batch', 'hung-disposal', 'probe-429'],
+      [
+        '--batch',
+        'hung-disposal',
+        'probe-429',
+        'probe-slow-cancel',
+        'probe-stale-acceptance',
+        'probe-late-request',
+        'invalidated-allowance',
+        'transport-no-allowance',
+        'pending-probe-retry',
+        'pending-permanent-reject',
+        'pending-cancel-pair',
+      ],
       'DISPOSAL_PROBE_BATCH=',
     ),
     runSupportScript<PublicationPayload>('broker-observation-publication.test-support.ts', [], 'PUBLICATION_RESULT='),
@@ -702,8 +727,9 @@ const activityStates = [
   ['ready', 0, 0, expectedActivityEvidence],
   ['db-failure', 0, 0, null],
   ['handoff-arrives', 0, 12_000, expectedActivityEvidence],
+  ['handoff-subsecond', 0, 10_250, expectedActivityEvidence],
   ['handoff-reconnect', 0, 28_000, expectedActivityEvidence],
-  ['handoff-lost-after-claim', 2, 18_000, null],
+  ['handoff-lost-after-claim', 2, 17_500, null],
   ['handoff-expires', 2, 22_000, null],
   ['handoff-no-successor', 2, 30_000, null],
   ['handoff-short-timeout', 2, 8_000, null],
@@ -821,4 +847,138 @@ test('probeProtection reports HTTP 429 rate-limit backoff to shared broker obser
   expect(result.capturesBeforeBackoffEnds).toBe(0)
   expect(result.capturesAfterBackoff).toBe(1)
   expect(result.pollTag).toBe('Published')
+})
+
+test('probeProtection accepts slow cancel past trigger deadline while rejecting stale acceptance and late admission', () => {
+  const slowCancel = disposalBatch['probe-slow-cancel']
+  const staleAcceptance = disposalBatch['probe-stale-acceptance']
+  const lateRequest = disposalBatch['probe-late-request']
+  expect(slowCancel?.reservations).toBe(1)
+  expect(slowCancel?.probeNextPollNotBeforeMs).not.toBeNull()
+  expect(staleAcceptance?.reservations).toBe(0)
+  expect(staleAcceptance?.probeNextPollNotBeforeMs).toBeNull()
+  expect(lateRequest?.reservations).toBe(0)
+  expect(lateRequest?.probeNextPollNotBeforeMs).toBeNull()
+})
+
+test('invalidated capture restores attested protection allowance for immediate probe while transport failure clears it', () => {
+  const invalidated = disposalBatch['invalidated-allowance']
+  const transport = disposalBatch['transport-no-allowance']
+  expect(invalidated?.pollTag).toBe('Invalidated')
+  expect(invalidated?.restoredAllowanceMs).not.toBeNull()
+  expect(invalidated?.reservations).toBe(1)
+  expect(invalidated?.probeNextPollNotBeforeMs).not.toBeNull()
+  expect(transport?.pollTag).toBe('Unavailable')
+  expect(transport?.restoredAllowanceMs).toBeNull()
+})
+
+test('probePendingProtection recovers committed claim proof on retry without rediscovering pending cycle or leaking across claims', () => {
+  const retry = disposalBatch['pending-probe-retry']
+  expect(retry?.firstProofId).toBe('1'.repeat(64))
+  expect(retry?.secondProofId).toBe('1'.repeat(64))
+  expect(retry?.wrongClaimProofId).toBeNull()
+  expect(retry?.pendingDiscoveryCallsAfterRetry).toBe(1)
+  expect(retry?.pendingDiscoveryCalls).toBe(2)
+  expect(retry?.reservations).toBe(1)
+})
+
+test('probePendingProtection returns undefined on non-deferrable rejection and cycleId only on cancel-pair', () => {
+  const permanent = disposalBatch['pending-permanent-reject']
+  const cancelPair = disposalBatch['pending-cancel-pair']
+  expect(permanent?.reservations).toBe(0)
+  expect(permanent?.pendingResult).toBeNull()
+  expect(cancelPair?.reservations).toBe(0)
+  expect(cancelPair?.pendingResult).toEqual({ cycleId: 'cycle-1' })
+})
+
+test('runSourceEventProjectionWithFenceRetry retries transient pre-entry contention and succeeds', async () => {
+  let txCalls = 0
+  let workCalls = 0
+  const fence: WriterFenceService = {
+    check: Effect.void,
+    transaction: (effect) => {
+      txCalls += 1
+      if (txCalls < 3) {
+        return Effect.fail(
+          new WriterFenceError({
+            failure: 'busy',
+            operation: 'transaction',
+            message: 'another PostgreSQL transaction owns the execution writer fence',
+          }),
+        )
+      }
+      return effect
+    },
+  }
+  const result = await Effect.runPromise(
+    runSourceEventProjectionWithFenceRetry(
+      fence,
+      Effect.sync(() => {
+        workCalls += 1
+        return 'projected'
+      }),
+    ),
+  )
+  expect(result).toBe('projected')
+  expect(txCalls).toBe(3)
+  expect(workCalls).toBe(1)
+})
+
+test('runSourceEventProjectionWithFenceRetry fails closed without retry on non-contention or post-entry errors', async () => {
+  const cases: readonly { readonly label: string; readonly failure: WriterFenceError; readonly enterWork: boolean }[] =
+    [
+      {
+        label: 'unavailable',
+        failure: new WriterFenceError({ failure: 'unavailable', operation: 'transaction', message: 'db down' }),
+        enterWork: false,
+      },
+      {
+        label: 'decode',
+        failure: new WriterFenceError({ failure: 'decode', operation: 'transaction', message: 'bad row' }),
+        enterWork: false,
+      },
+      {
+        label: 'busy-after-entry',
+        failure: new WriterFenceError({ failure: 'busy', operation: 'transaction', message: 'late busy' }),
+        enterWork: true,
+      },
+    ]
+  for (const item of cases) {
+    let txCalls = 0
+    const fence: WriterFenceService = {
+      check: Effect.void,
+      transaction: (effect) => {
+        txCalls += 1
+        return item.enterWork ? effect.pipe(Effect.andThen(Effect.fail(item.failure))) : Effect.fail(item.failure)
+      },
+    }
+    const result = await Effect.runPromise(
+      Effect.result(runSourceEventProjectionWithFenceRetry(fence, Effect.succeed('ok'))),
+    )
+    expect(Result.isFailure(result), item.label).toBe(true)
+    expect(txCalls, item.label).toBe(1)
+  }
+})
+
+test('runSourceEventProjectionWithFenceRetry fails closed after exhausting all 5 contention retries', async () => {
+  let txCalls = 0
+  const fence: WriterFenceService = {
+    check: Effect.void,
+    transaction: () => {
+      txCalls += 1
+      return Effect.fail(
+        new WriterFenceError({
+          failure: 'busy',
+          operation: 'transaction',
+          message: 'another PostgreSQL transaction owns the execution writer fence',
+        }),
+      )
+    },
+  }
+  const result = await Effect.runPromise(
+    Effect.result(runSourceEventProjectionWithFenceRetry(fence, Effect.succeed('ok'))),
+  )
+  expect(Result.isFailure(result)).toBe(true)
+  expect(Result.isFailure(result) && result.failure._tag).toBe('WriterFenceError')
+  expect(txCalls).toBe(6)
 })

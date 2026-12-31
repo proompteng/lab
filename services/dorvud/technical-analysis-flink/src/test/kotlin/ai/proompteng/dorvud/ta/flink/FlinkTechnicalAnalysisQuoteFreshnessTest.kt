@@ -11,14 +11,15 @@ import kotlin.test.assertTrue
 
 class FlinkTechnicalAnalysisQuoteFreshnessTest {
   @Test
-  fun `quote state only accepts strictly newer events`() {
-    val currentTs = Instant.parse("2026-05-07T16:13:10Z")
-    val current = TimedQuoteState(eventTs = currentTs, payload = quotePayload(currentTs))
+  fun `quote bucket keeps the newest quote and ignores identical redelivery`() {
+    val currentTs = Instant.parse("2026-05-07T16:13:10.5Z")
 
-    assertTrue(quoteStateAccepts(null, currentTs))
-    assertTrue(quoteStateAccepts(current, currentTs.plusNanos(1)))
-    assertFalse(quoteStateAccepts(current, currentTs))
-    assertFalse(quoteStateAccepts(current, currentTs.minusNanos(1)))
+    fun entry(ts: Instant) = IndexedQuoteState(ts, quotePayload(ts), quoteSourcePriority("ws"), 10L, ts)
+    val current = entry(currentTs)
+    assertTrue(quoteHistoryAccepts(null, current))
+    assertTrue(quoteHistoryAccepts(current, entry(currentTs.plusNanos(1))))
+    assertFalse(quoteHistoryAccepts(current, current))
+    assertFalse(quoteHistoryAccepts(current, entry(currentTs.minusNanos(1))))
   }
 
   @Test

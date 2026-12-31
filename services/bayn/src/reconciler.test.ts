@@ -60,7 +60,10 @@ import {
 } from './reconciliation/broker-history'
 import { decideAccountBaseline } from './reconciliation/broker-normalization'
 import { normalizeTimestamp } from './reconciliation/broker-reconciler-model'
-import { reconciliationObservationCut } from './reconciliation/broker-reconciler-program'
+import {
+  reconciliationLastEquityMicros,
+  reconciliationObservationCut,
+} from './reconciliation/broker-reconciler-program'
 import { ExecutionStageTimings, type ExecutionStageTiming } from './telemetry'
 
 const accountId = '61e69015-8549-4bfd-b9c3-01e75843f47d'
@@ -169,6 +172,8 @@ const report = (snapshot: BrokerSnapshot): ReconciliationWriteResult => {
     }),
   )
   return {
+    reentryFills: snapshot.fills,
+    equityFees: [],
     reconciliation: {
       schemaVersion: 'bayn.paper-reconciliation.v1',
       reconciliationId: hash('reconciliation'),
@@ -230,10 +235,10 @@ const makeStore = (control: StoreControl, hasAccountBaseline = true, at = observ
       control.writes += 1
       return { snapshotId: hash(input.sourceHash), eventIds: [], deduplicated: false }
     }),
-  account: () =>
+  accountMany: (inputs) =>
     Effect.sync(() => {
-      control.writes += 1
-      return receipt
+      control.writes += inputs.length
+      return inputs.map(() => receipt)
     }),
 
   value: () =>
@@ -944,7 +949,10 @@ describe('execution reconciliation loop', () => {
           }
       const fresh = emptyRead()
       const stable = {
-        account: { value: account, evidence: evidence('projected-account') },
+        account: {
+          value: { ...account, lastEquityMicros: '1234567890' },
+          evidence: evidence('projected-account'),
+        },
         positions: { value: [], evidence: evidence('projected-positions') },
         history: { orders: { rows: [], observedAt }, fills: [], fees: [] },
       }
@@ -971,6 +979,7 @@ describe('execution reconciliation loop', () => {
       const result = await Effect.runPromise(provide(read, store))
       expect(completions).toBe(accountingExact ? 1 : 0)
       expect(reconciliationObservationCut(result)).toBe(cut)
+      expect(reconciliationLastEquityMicros(result)).toBe('1234567890')
       expect(Result.isSuccess(canonicalHashV1Result(result))).toBe(true)
     },
   )
@@ -1905,7 +1914,7 @@ describe('execution reconciliation loop', () => {
       retainCashReporting: (input) => insideTransaction(baseStore.retainCashReporting(input)),
       ingestPositions: (input) => insideTransaction(baseStore.ingestPositions(input)),
       completeHistory: (inputs) => insideTransaction(baseStore.completeHistory(inputs)),
-      account: (input) => insideTransaction(baseStore.account(input)),
+      accountMany: (inputs) => insideTransaction(baseStore.accountMany(inputs)),
       value: (input) => insideTransaction(baseStore.value(input)),
       hasAccountBaseline: (id) =>
         Effect.sync(() => expect(transactionDepth).toBe(0)).pipe(Effect.andThen(baseStore.hasAccountBaseline(id))),

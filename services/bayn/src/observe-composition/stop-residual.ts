@@ -16,6 +16,7 @@ import {
   type Order,
 } from '../execution/contracts'
 import { IntentStore, type StoredIntent } from '../execution/intents/domain'
+import { jevProfitTargetHoldingDeadlineAt } from '../jev/exit'
 import type { ReconciliationPassResult } from '../reconciler'
 import { executionDecisionPlannerInput } from '../shadow-decision-contract'
 import { TargetPlanStatus } from '../target-planner/index'
@@ -23,6 +24,7 @@ import {
   decidePreparedMutationRecovery,
   executionSubmitExpiresAt,
   mutationRecoveryIsDue,
+  workingCloseOrderCancelDueAt,
   type PreparedMutationCycleStep,
 } from './mutation-decisions'
 import {
@@ -91,6 +93,7 @@ export const resumeResidualClose = (request: {
   readonly observedAt: string
   readonly maxAgeMs: number
   readonly canCancel: boolean
+  readonly closeSubmitCutoffAt?: string
 }) =>
   Effect.gen(function* () {
     const { input, cycle, closure, exits, protective, facts, inventory, observedAt, maxAgeMs, canCancel } = request
@@ -221,7 +224,12 @@ export const resumeResidualClose = (request: {
           return wait
         balance = size - fills.reduce((sum, order) => sum + BigInt(order.filledQuantityAtoms), 0n)
       }
-      if (balance !== quantity) return wait
+      if (
+        document.replanGenerationHash === undefined
+          ? balance !== quantity
+          : balance === undefined || quantity <= 0n || quantity > balance
+      )
+        return wait
     }
     const recovery = decidePreparedMutationRecovery(intent, latestSubmit, latestCancel)
     if (Result.isFailure(recovery) || recovery.success._tag === 'NoRecovery') return wait
@@ -299,10 +307,28 @@ export const resumeResidualClose = (request: {
       (order.status !== OrderStatus.New && order.status !== OrderStatus.PartiallyFilled)
     )
       return wait
-    if (
-      canCancel &&
-      observedAt >= executionSubmitExpiresAt(document.expiresAt, riskBinding.evaluation.decision.expiresAt)
+    const profitTarget =
+      document.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5' ? document.strategyDecision : undefined
+    const profitHoldingDeadline = jevProfitTargetHoldingDeadlineAt(profitTarget)
+    if (Result.isFailure(profitHoldingDeadline)) return wait
+    const submitExpiresAt = executionSubmitExpiresAt(
+      request.closeSubmitCutoffAt ?? document.expiresAt,
+      riskBinding.evaluation.decision.expiresAt,
     )
+    const cancelDueAt = workingCloseOrderCancelDueAt({
+      intent,
+      mutationPhase: 'CLOSE',
+      submitExpiresAt,
+      ...(profitHoldingDeadline.success === undefined
+        ? {}
+        : { profitHoldingDeadlineAt: profitHoldingDeadline.success }),
+    })
+    if (canCancel && observedAt >= (cancelDueAt ?? submitExpiresAt))
       return { _tag: 'Execute', observedAt, intentId, action: 'CANCEL' } as const
-    return { _tag: 'Wait', observedAt, waitReason: 'intent-nonterminal' } as const
+    return {
+      _tag: 'Wait',
+      observedAt,
+      waitReason: 'intent-nonterminal',
+      ...(canCancel && cancelDueAt !== undefined ? { closeCancelDueAt: cancelDueAt } : {}),
+    } as const
   })

@@ -383,6 +383,11 @@ export const readProtectionRelease = (
           const expectedFill =
             postedFills.find(({ orderId }) => orderId === order.brokerOrderId)?.filledQuantityAtoms ?? '0'
           if (order.filledQuantityAtoms !== expectedFill) return false
+          if (order.filledQuantityAtoms !== '0' && order.filledAt !== undefined) {
+            const filledAtMs = parseUtcMillis(order.filledAt)
+            const reconciledAtMs = parseUtcMillis(state.reconciliation.reconciledAt)
+            if (filledAtMs === undefined || reconciledAtMs === undefined || filledAtMs > reconciledAtMs) return false
+          }
           if (isWorkingStatus(member.status)) {
             return (
               observedStatus === OrderStatus.Canceled &&
@@ -482,6 +487,7 @@ export const readProtectionRelease = (
     const accountChecked = getNextSnapshot(protectionReleaseMachine, groupChecked, {
       type: 'CHECK_ACCOUNT',
       fresh: [
+        acceptedAt,
         root.evidence.observedAt,
         ...retainedRoots.map((row) => row.evidence.observedAt),
         ...directObservedAt,
