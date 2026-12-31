@@ -26,7 +26,7 @@ import inferenceWork from '../migrations/0195_jev_inference_work'
 import researchMigration from '../migrations/0093_research_inference'
 import expenseWakeups from '../migrations/0197_inference_expense_wakeups'
 import expenseQueueScope from '../migrations/0277_inference_expense_queue_scope'
-import unresolvedBatchMetadata from '../migrations/0287_jev_batch_plans_unresolved_metadata'
+import unresolvedBatchMetadata from '../migrations/0283_jev_batch_plans_unresolved_metadata'
 import {
   buildInferenceExpensePlan,
   inferenceExpenseBatchSize,
