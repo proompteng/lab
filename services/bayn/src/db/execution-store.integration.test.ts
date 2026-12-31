@@ -2156,17 +2156,21 @@ describePostgres('PostgreSQL execution persistence', () => {
             yield* sql`CREATE TEMP TABLE broker_events (LIKE public.broker_events INCLUDING ALL) ON COMMIT DROP`
             yield* sql`CREATE TRIGGER broker_event_projection_hash BEFORE INSERT ON pg_temp.broker_events FOR EACH ROW EXECUTE FUNCTION initialize_broker_event_projection_hash()`
             yield* sql`CREATE TEMP TABLE account_snapshots (LIKE public.account_snapshots INCLUDING ALL) ON COMMIT DROP`
-            yield* sql`INSERT INTO broker_events
-              (event_id, schema_version, content_hash, event_kind, broker, account_id, source_event_id,
-                source_sequence, occurred_at, observed_at)
-              SELECT md5(n::text) || md5('event-' || n::text), 'bayn.paper-broker-event.v1',
-                md5(n::text) || md5('content-' || n::text), CASE WHEN n = 0 THEN 'ORDER' ELSE 'ACCOUNT' END,
-                'ALPACA', CASE WHEN n < 8192 THEN ${accountId} ELSE 'foreign-account' END,
-                'history-' || n, n, '2026-08-27T14:30:59.000Z'::timestamptz,
-                CASE WHEN n < 2 OR n >= 8192 THEN '2026-08-29T14:31:00.000Z'::timestamptz
-                  WHEN n = 2 THEN ${observedAt}::timestamptz
-                  ELSE '2026-08-27T14:31:00.000Z'::timestamptz END
-              FROM generate_series(0, 16383) AS n`
+            // Bound each trigger-heavy insert while keeping the full history for the query plans below.
+            const batchSize = 2_048
+            for (let start = 0; start < 16_384; start += batchSize) {
+              yield* sql`INSERT INTO broker_events
+                (event_id, schema_version, content_hash, event_kind, broker, account_id, source_event_id,
+                  source_sequence, occurred_at, observed_at)
+                SELECT md5(n::text) || md5('event-' || n::text), 'bayn.paper-broker-event.v1',
+                  md5(n::text) || md5('content-' || n::text), CASE WHEN n = 0 THEN 'ORDER' ELSE 'ACCOUNT' END,
+                  'ALPACA', CASE WHEN n < 8192 THEN ${accountId} ELSE 'foreign-account' END,
+                  'history-' || n, n, '2026-08-27T14:30:59.000Z'::timestamptz,
+                  CASE WHEN n < 2 OR n >= 8192 THEN '2026-08-29T14:31:00.000Z'::timestamptz
+                    WHEN n = 2 THEN ${observedAt}::timestamptz
+                    ELSE '2026-08-27T14:31:00.000Z'::timestamptz END
+                FROM generate_series(${start}::integer, ${start + batchSize - 1}::integer) AS n`
+            }
             yield* sql`INSERT INTO account_snapshots
               (event_id, account_id, schema_version, status, currency, cash_micros, equity_micros, buying_power_micros)
               SELECT event_id, account_id, 'bayn.paper-account-snapshot.v2', 'ACTIVE', 'USD',
