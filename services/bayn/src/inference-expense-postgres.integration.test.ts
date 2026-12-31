@@ -557,6 +557,62 @@ describePostgres('immutable inference expense PostgreSQL queue', () => {
     )
   })
 
+  test('one discovery statement retires only unlocked covered revisions and preserves a late receipt', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const gap = expenseSourceFixture({ missing: true })
+        const covered = expenseSourceFixture({ key: 'b' })
+        const store = makeInferenceExpenseStore(sql, gap.accountId, '1970-01-01')
+        yield* store.freeze([yield* persistSource(gap), yield* persistSource(covered)])
+        // Both revisions still match their quotes until the late receipt commits.
+        yield* sql`INSERT INTO inference_expense_source_pending (request_id) VALUES (${gap.requestId}), (${covered.requestId})`
+        const queued = [expenseSourceFixture({ key: 'd' }), expenseSourceFixture({ key: 'c' })]
+        for (const source of queued) yield* persistSource(source)
+        const queuedIds = queued.map((source) => source.requestId).sort()
+        const written = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const writer = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              yield* persistSource(expenseSourceFixture({ abandoned: true }))
+              yield* Deferred.succeed(written, undefined)
+              yield* Deferred.await(release)
+            }),
+          )
+          .pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.await(written).pipe(Effect.timeout('5 seconds'))
+        yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              yield* sql`SET LOCAL lock_timeout = '500ms'`
+              let statements = 0
+              const batch = yield* store.newSources.pipe(
+                Effect.provideService(Statement.CurrentTransformer, (statement) =>
+                  Effect.sync(() => {
+                    statements += 1
+                    return statement
+                  }),
+                ),
+              )
+              expect(statements).toBe(1)
+              expect(batch.map((source) => source.requestId)).toEqual(queuedIds)
+              const pending =
+                yield* sql`SELECT request_id FROM inference_expense_source_pending ORDER BY request_id COLLATE "C"`
+              expect(pending).toEqual([...queuedIds, gap.requestId].sort().map((request_id) => ({ request_id })))
+            }),
+          )
+          .pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+        yield* Fiber.join(writer)
+        const next = yield* store.newSources
+        expect(next.map((source) => source.requestId)).toEqual([...queuedIds, gap.requestId].sort())
+        expect(next.find((source) => source.requestId === gap.requestId)?.receipt).toEqual(
+          expenseSourceFixture({ abandoned: true }).receipt,
+        )
+      }),
+    )
+  })
+
   test('a terminal writer can enqueue its second request while retirement skips its first', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
