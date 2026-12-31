@@ -131,7 +131,7 @@ export const readEquityShortEligibility = (symbols: readonly string[], options?:
     let assetOutcomes: readonly AssetReadOutcome[]
     let account: ReadResult<Account>
     let configuration: ReadResult<AccountConfigurationObservation>
-    if (cooldown !== undefined || (options?.bypassCache === true && uniqueSymbols.length === 1)) {
+    if (cooldown !== undefined || options?.bypassCache === true) {
       if (cooldown !== undefined) yield* cooldown
       const batch = yield* Effect.all(
         {
