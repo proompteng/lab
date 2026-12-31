@@ -791,6 +791,7 @@ describePostgres('PostgreSQL intraday observability projection', () => {
         yield* sql.withTransaction(
           Effect.gen(function* () {
             // Exercise the full production status reader with isolated retained-document projections.
+            yield* sql`CREATE TEMP TABLE execution_shadow_decision_metadata (LIKE public.execution_shadow_decision_metadata) ON COMMIT DROP`
             yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions (
               cycle_id text, created_at timestamptz, document jsonb
             ) ON COMMIT DROP`

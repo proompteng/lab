@@ -11,6 +11,7 @@ import {
 import { nativeJevFixture } from '../jev/native.test-support'
 import { JevPurpose } from '../jev/portfolio'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
+import { createUnprojectedCloseMetadata } from './close-metadata.test-support'
 import { makeJevPositionStore, verifyJevPortfolioSources } from './jev-position-postgres'
 import { PostgresClientLive } from './postgres-client'
 
@@ -133,11 +134,12 @@ describePostgres('single-detoast Jev position decision verification', () => {
             yield* sql`CREATE TEMP TABLE autonomous_cycles (
               cycle_id text PRIMARY KEY, account_id text, strategy_name text, state text
             ) ON COMMIT DROP`
+            yield* createUnprojectedCloseMetadata(sql)
             yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions (
               cycle_id text, decision_hash text, document jsonb, PRIMARY KEY (cycle_id, decision_hash)
             ) ON COMMIT DROP`
             yield* sql`CREATE TEMP TABLE autonomous_cycle_paper_closures (cycle_id text, document jsonb) ON COMMIT DROP`
-            yield* sql`CREATE TEMP TABLE autonomous_cycle_paper_close_replans (cycle_id text, document jsonb) ON COMMIT DROP`
+            yield* sql`CREATE TEMP TABLE autonomous_cycle_paper_close_replans (cycle_id text, document jsonb, content_hash text) ON COMMIT DROP`
             yield* sql`CREATE TEMP TABLE intents (
               intent_id text PRIMARY KEY, cycle_id text, account_id text, strategy_name text,
               decision_hash text, authority_generation_hash text, symbol text, side text, order_type text,

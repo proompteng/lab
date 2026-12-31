@@ -1,16 +1,19 @@
 import { describe, expect, test } from 'bun:test'
-import { DateTime, Result } from 'effect'
+import { DateTime, Effect, Result } from 'effect'
 import fc from 'fast-check'
 
 import {
   attachVerifiedFrozenCanonicalBytes,
+  canonicalHashV1Effect,
   canonicalHashV1Result,
   canonicalJsonV1Result,
   canonicalJsonEqualV1,
+  canonicalJsonWithHashV1Effect,
   canonicalJsonWithHashV1Result,
   canonicalUtf8BytesV1Result,
   renderCanonicalJsonFailure,
   sha256,
+  sha256Effect,
   stableU128,
   stableU64,
   type CanonicalJsonFailure,
@@ -877,5 +880,79 @@ describe('canonical hashing', () => {
     callerBuffer[0] = callerBuffer[0]! ^ 0xff
     expect(Result.getOrThrow(canonicalUtf8BytesV1Result(target))).toEqual(expectedBytes)
     expect(Result.getOrThrow(canonicalHashV1Result(target))).toBe(expectedHash)
+  })
+
+  test('large broker order batches yield to pending work before serialization completes', async () => {
+    const orders = Array.from({ length: 600 }, (_, sequence) => ({ sequence }))
+    let heartbeat = false
+    const scheduled = setImmediate(() => {
+      heartbeat = true
+    })
+    try {
+      const serialized = await Effect.runPromise(canonicalJsonWithHashV1Effect({ orders }))
+      expect(heartbeat).toBe(true)
+      expect(serialized.body).toBe(JSON.stringify({ orders }))
+    } finally {
+      clearImmediate(scheduled)
+    }
+  })
+
+  test('chunked Effect hash and canonical JSON match sync results across large arrays, surrogate boundaries, and failures', async () => {
+    const largeRows = Array.from({ length: 600 }, (_, index) => ({
+      z: index,
+      a: `order-${index}-é`,
+      nested: { b: true, a: index * 10 },
+    }))
+    for (const candidate of [
+      { rows: largeRows, tag: 'unfrozen' },
+      freezeEvidence({ rows: largeRows, tag: 'frozen' }),
+    ]) {
+      const sync = Result.getOrThrow(canonicalJsonWithHashV1Result(candidate))
+      const asyncJson = await Effect.runPromise(canonicalJsonWithHashV1Effect(candidate))
+      const asyncHash = await Effect.runPromise(canonicalHashV1Effect(candidate))
+      expect(asyncJson.body).toBe(sync.body)
+      expect(asyncJson.hash).toBe(sync.hash)
+      expect(asyncJson.byteLength).toBe(Buffer.byteLength(sync.body, 'utf8'))
+      expect(asyncHash).toBe(sync.hash)
+    }
+
+    // Place a UTF-16 surrogate pair directly straddling the 262,144-char chunk boundary.
+    const boundaryText = `${'a'.repeat(262_143)}\ud83d\ude00${'b'.repeat(40_000)}`
+    expect(await Effect.runPromise(sha256Effect(boundaryText))).toBe(sha256(boundaryText))
+
+    const cyclic: Record<string, unknown> = {}
+    cyclic['self'] = cyclic
+    const withGetter = Object.defineProperty({}, 'x', { enumerable: true, get: () => 1 })
+    const sparse = Array.from({ length: 300 }, (_, i) => i)
+    Reflect.deleteProperty(sparse, 290)
+
+    const validProxy = new Proxy({ b: 2, a: 1 }, {})
+    expect((await Effect.runPromise(canonicalJsonWithHashV1Effect(validProxy))).body).toBe(
+      Result.getOrThrow(canonicalJsonWithHashV1Result(validProxy)).body,
+    )
+
+    const throwingProxy = new Proxy(
+      { a: 1 },
+      {
+        getOwnPropertyDescriptor() {
+          throw new Error('trap')
+        },
+      },
+    )
+
+    for (const invalid of [
+      { rows: [...largeRows, { bad: Number.NaN }] },
+      { bad: '\ud800' },
+      cyclic,
+      withGetter,
+      { sparse },
+      throwingProxy,
+    ]) {
+      const syncRes = canonicalJsonWithHashV1Result(invalid)
+      const asyncJsonRes = await Effect.runPromise(canonicalJsonWithHashV1Effect(invalid).pipe(Effect.result))
+      const asyncHashRes = await Effect.runPromise(canonicalHashV1Effect(invalid).pipe(Effect.result))
+      expect(failureOf(asyncJsonRes)).toEqual(failureOf(syncRes))
+      expect(failureOf(asyncHashRes)).toEqual(failureOf(canonicalHashV1Result(invalid)))
+    }
   })
 })
