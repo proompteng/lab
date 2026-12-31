@@ -351,6 +351,7 @@ targets:
       - scripts/jangar/**
       - argocd/root.yaml
       - argocd/applications/argocd/**
+      - argocd/applications/bayn/telemetry.*
       - argocd/applications/observability/**
       - argocd/applicationsets/**
       - docs/torghut/ceph-migration.md
