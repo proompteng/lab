@@ -6,9 +6,12 @@ import { observedBrokerSnapshotFixture } from './observed-snapshot.fixture'
 import { freezeMaterialization, freezeMaterializationEffect, isFrozenEvidence } from '../../immutable-evidence'
 import {
   decodeObservedBrokerSnapshot,
+  decodeObservedBrokerSnapshotEffect,
   freezeVerifiedBrokerObservation,
   freezeVerifiedBrokerObservationEffect,
+  isValidObservedBrokerState,
   isVerifiedImmutableBrokerSnapshot,
+  observedBrokerState,
   validateObservedBrokerSnapshot,
 } from './observed-snapshot'
 
@@ -16,6 +19,23 @@ const observedAt = '2026-09-30T20:00:00.000Z'
 const fixture = (timestamp: string) => observedBrokerSnapshotFixture('test-account', observedAt, timestamp)
 
 describe('persisted broker timestamp evidence', () => {
+  test.each(['startedAt', 'createdAt', 'updatedAt', 'filledAt'] as const)(
+    'rejects empty %s before and after a valid source timestamp',
+    async (field) => {
+      const source = fixture('2026-09-29T17:15:20.123Z')
+      const value =
+        field === 'startedAt'
+          ? { ...source, startedAt: '' }
+          : {
+              ...source,
+              recentOrders: { ...source.recentOrders, value: [{ ...source.recentOrders.value[0]!, [field]: '' }] },
+            }
+      expect(isValidObservedBrokerState(observedBrokerState(value))).toBe(false)
+      expect(Result.isFailure(decodeObservedBrokerSnapshot(value))).toBe(true)
+      expect(Result.isFailure(await Effect.runPromise(decodeObservedBrokerSnapshotEffect(value)))).toBe(true)
+    },
+  )
+
   test.each([
     'createdAt',
     'updatedAt',
