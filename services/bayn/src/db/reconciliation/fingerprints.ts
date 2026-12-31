@@ -22,14 +22,13 @@ export const readReconciliationFingerprints = (sql: PgClient.PgClient, accountId
     readonly opening_cash_micros: string | null
     readonly opening_cash_observed_at: string | null
   }>`
-    WITH acct_tx AS MATERIALIZED (
-      SELECT ctid, xmin, cmin, broker_event_id
-      FROM accounting_transactions
-      WHERE account_id = ${accountId}
-    ), acct_intents AS MATERIALIZED (
-      SELECT ctid, xmin, cmin, intent_id
-      FROM intents
-      WHERE account_id = ${accountId}
+    WITH rev AS MATERIALIZED (
+      SELECT table_name,
+        COALESCE(SUM(revision) FILTER (WHERE account_id = ${accountId}), 0)::text || ':' ||
+        COALESCE(SUM(revision) FILTER (WHERE account_id = '__global__'), 0)::text AS fp
+      FROM reconciliation_account_revisions
+      WHERE account_id IN (${accountId}, '__global__')
+      GROUP BY table_name
     ), opening_cash AS (
       SELECT snapshot.cash_micros::text AS cash_micros,
         to_char(event.observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS observed_at
@@ -40,22 +39,20 @@ export const readReconciliationFingerprints = (sql: PgClient.PgClient, accountId
       LIMIT 1
     )
     SELECT
-      (SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text FROM acct_tx) AS tx_fp,
-      (SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text FROM fills WHERE account_id = ${accountId}) AS fills_fp,
-      (SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtidextended(e.ctid, e.xmin::text::bigint)), 0)::text || ':' || COALESCE(bit_xor(hashtidextended(e.ctid, e.cmin::text::bigint + 1)), 0)::text
-       FROM broker_events e
-       WHERE e.account_id = ${accountId} AND e.event_kind = 'FILL') AS fill_events_fp,
-      (SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtidextended(r.ctid, r.xmin::text::bigint)), 0)::text || ':' || COALESCE(bit_xor(hashtidextended(r.ctid, r.cmin::text::bigint + 1)), 0)::text FROM accounting_receipts r JOIN acct_tx t ON t.broker_event_id = r.broker_event_id) AS receipts_fp,
-      (SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text FROM acct_intents) AS intents_fp,
-      (SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtidextended(m.ctid, m.xmin::text::bigint)), 0)::text || ':' || COALESCE(bit_xor(hashtidextended(m.ctid, m.cmin::text::bigint + 1)), 0)::text FROM mutation_events m JOIN acct_intents i ON i.intent_id = m.intent_id) AS mutations_fp,
-      (SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text FROM orders WHERE account_id = ${accountId} AND parent_broker_order_id IS NOT NULL) AS children_fp,
-      (SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text FROM broker_cash_settlements WHERE account_id = ${accountId}) AS settlements_fp,
-      (SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text FROM broker_fee_accounting WHERE account_id = ${accountId})
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'tx'), '0:0') AS tx_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'fills'), '0:0') AS fills_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'fill_events'), '0:0') AS fill_events_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'receipts'), '0:0') AS receipts_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'intents'), '0:0') AS intents_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'mutations'), '0:0') AS mutations_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'children'), '0:0') AS children_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'settlements'), '0:0') AS settlements_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'fees'), '0:0')
         || ':' || COALESCE(to_regclass('pg_temp.broker_inventory_debits')::oid::text, '') AS fees_fp,
-      (SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text FROM broker_fee_accruals WHERE account_id = ${accountId}) AS accruals_fp,
-      (SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text FROM broker_fee_accrual_matches WHERE account_id = ${accountId}) AS matches_fp,
-      (SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text FROM broker_fee_match_corrections WHERE account_id = ${accountId}) AS corrections_fp,
-      (SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text FROM broker_fee_posting_acknowledgements WHERE account_id = ${accountId}) AS acks_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'accruals'), '0:0') AS accruals_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'matches'), '0:0') AS matches_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'corrections'), '0:0') AS corrections_fp,
+      COALESCE((SELECT fp FROM rev WHERE table_name = 'acks'), '0:0') AS acks_fp,
       (SELECT cash_micros FROM opening_cash) AS opening_cash_micros,
       (SELECT observed_at FROM opening_cash) AS opening_cash_observed_at
   `.pipe(
