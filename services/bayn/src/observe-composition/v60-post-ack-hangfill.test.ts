@@ -733,58 +733,44 @@ describe('V60 PAPER post-ack hang-fill prevention', () => {
       reason: ExecutionDeadlineReason.UnknownMutation,
     })
 
-    // Pending protective-order cancellation uses the 500ms fast confirmation cadence,
-    // while steady-state protection publication keeps the 5s interval.
-    const cancelPendingDeadline = computeExecutionAdvanceDeadline(
-      {
-        observation: {
-          result: 'SUCCESS',
-          outcome: 'RECOVERED',
-          recoveryAction: 'WAITING',
-          waitReason: 'PROTECTION_CANCEL_PENDING',
-          observedAt: checkAt,
+    const protectionDeadline = (
+      waitReason: 'PROTECTION_CANCEL_PENDING' | 'PROTECTION_PUBLICATION_PENDING',
+      observedAt: string,
+      maximumHoldDueAt?: string,
+    ) =>
+      computeExecutionAdvanceDeadline(
+        {
+          observation: { result: 'SUCCESS', outcome: 'RECOVERED', recoveryAction: 'WAITING', waitReason, observedAt },
+          result: {
+            outcome: 'RECOVERED',
+            action: 'WAITING',
+            cycle,
+            observedAt,
+            waitReason,
+            ...(maximumHoldDueAt === undefined ? {} : { maximumHoldDueAt }),
+          },
         },
-        result: {
-          outcome: 'RECOVERED' as const,
-          action: 'WAITING' as const,
-          cycle,
-          observedAt: checkAt,
-          waitReason: 'PROTECTION_CANCEL_PENDING' as const,
-        },
-      },
-      checkAt,
-      DEFAULT_DEADLINE_POLICY,
-      () => undefined,
-    )
-    expect(cancelPendingDeadline).toEqual({
+        observedAt,
+        DEFAULT_DEADLINE_POLICY,
+        () => undefined,
+      )
+    expect(protectionDeadline('PROTECTION_CANCEL_PENDING', checkAt)).toEqual({
       at: utcInstantFromEpochMillis(Date.parse(checkAt) + 500),
       reason: ExecutionDeadlineReason.Protection,
     })
-    const pubPendingDeadline = computeExecutionAdvanceDeadline(
-      {
-        observation: {
-          result: 'SUCCESS',
-          outcome: 'RECOVERED',
-          recoveryAction: 'WAITING',
-          waitReason: 'PROTECTION_PUBLICATION_PENDING',
-          observedAt: checkAt,
-        },
-        result: {
-          outcome: 'RECOVERED' as const,
-          action: 'WAITING' as const,
-          cycle,
-          observedAt: checkAt,
-          waitReason: 'PROTECTION_PUBLICATION_PENDING' as const,
-        },
-      },
-      checkAt,
-      DEFAULT_DEADLINE_POLICY,
-      () => undefined,
-    )
-    expect(pubPendingDeadline).toEqual({
+    expect(protectionDeadline('PROTECTION_PUBLICATION_PENDING', checkAt)).toEqual({
       at: utcInstantFromEpochMillis(Date.parse(checkAt) + 5_000),
       reason: ExecutionDeadlineReason.Protection,
     })
+    const holdDueAt = utcInstantFromEpochMillis(Date.parse(checkAt) + 100)
+    expect(protectionDeadline('PROTECTION_CANCEL_PENDING', checkAt, holdDueAt)?.at).toBe(holdDueAt)
+    const closeAt = Date.parse(cycle.window.executionCloseAt)
+    expect(protectionDeadline('PROTECTION_CANCEL_PENDING', utcInstantFromEpochMillis(closeAt - 200))?.at).toBe(
+      cycle.window.executionCloseAt,
+    )
+    expect(protectionDeadline('PROTECTION_CANCEL_PENDING', cycle.window.executionCloseAt)?.at).toBe(
+      utcInstantFromEpochMillis(closeAt + 5_000),
+    )
 
     // Multi-cycle scheduler picks entryExpiryDueAt ahead of executionCloseAt.
     expect(effectiveWaitingDeadlineAt(waitingResult)).toBe(deadlineAt)

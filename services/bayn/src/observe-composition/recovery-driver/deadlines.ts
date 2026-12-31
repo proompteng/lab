@@ -86,7 +86,7 @@ export const recoveryFirstCycleNextDelayMs = (input: {
 }
 
 /** Pending protective-order cancellations block liquidation until the broker confirms cancellation. */
-export const protectionCancelConfirmationIntervalMs = 500 as const
+const protectionCancelConfirmationIntervalMs = 500
 
 /** Protection reconciliation remains bounded even when its source stops publishing. */
 export const executionEvidenceContinuationDelayMs = (
@@ -322,12 +322,8 @@ export const computeExecutionAdvanceDeadline = (
           reason === 'CLOSE_MARKET_DATA_UNAVAILABLE' ||
           (reason !== undefined && reason.startsWith('PROTECTION_'))
         )
-          after(
-            reason === 'PROTECTION_CANCEL_PENDING'
-              ? protectionCancelConfirmationIntervalMs
-              : positionProtectionIntervalMs,
-            ExecutionDeadlineReason.Protection,
-          )
+          // The session-bounded protection wake above may be earlier. Keep ordinary recovery after close.
+          after(positionProtectionIntervalMs, ExecutionDeadlineReason.Protection)
         if (reason === 'POST_MUTATION_RECONCILIATION')
           after(advanced.nextDelayMs ?? mutationConsistencyDelayMs, ExecutionDeadlineReason.FinancialFreshness)
         if (reason === 'intent-nonterminal' && result.closeCancelDueAt !== undefined) {
