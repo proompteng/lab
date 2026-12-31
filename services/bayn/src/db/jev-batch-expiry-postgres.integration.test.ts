@@ -464,6 +464,10 @@ describeJevBatchPostgres((postgres) => {
           sealed: 0,
           failed: 0,
         })
+        // A stale queue key cannot confer ownership of another account's cycle.
+        yield* sql`UPDATE jev_batch_plans_unresolved SET account_id = 'other-account'
+          WHERE batch_id = ${plans[0]!.batchId}`
+        expect((yield* settleExpiredTerminalJevBatches(sql, 'other-account')).candidates).toBe(0)
       }).pipe(atObservation),
     )
   })

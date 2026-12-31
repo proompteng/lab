@@ -236,6 +236,7 @@ export const makeInferenceExpenseStore = (
           CASE WHEN work.batch_id IS NOT NULL THEN recovery.next_attempt_at END) AS wake_at
         FROM jev_batch_plans_unresolved AS unresolved_plan
         JOIN autonomous_cycles AS cycle ON cycle.cycle_id = unresolved_plan.cycle_id
+          AND cycle.account_id = unresolved_plan.account_id
         LEFT JOIN jev_inference_work AS work ON work.batch_id = unresolved_plan.batch_id
         LEFT JOIN jev_inference_recovery_cursor AS recovery ON recovery.account_id = unresolved_plan.account_id
         WHERE unresolved_plan.account_id = ${accountId}

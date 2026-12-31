@@ -278,6 +278,11 @@ describePostgres('immutable inference expense PostgreSQL queue', () => {
           pending: true,
           nextWakeAt: null,
         })
+        yield* sql`UPDATE jev_batch_plans_unresolved SET account_id = 'fixture-account' WHERE batch_id = ${fresh}`
+        expect(yield* makeInferenceExpenseStore(sql, 'fixture-account').continuation).toEqual({
+          pending: false,
+          nextWakeAt: '2099-01-01T00:00:00.123000Z',
+        })
       }),
     )
   })

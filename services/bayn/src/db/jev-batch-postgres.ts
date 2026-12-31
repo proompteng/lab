@@ -1101,6 +1101,7 @@ export const settleExpiredTerminalJevBatches = (
               to_char(cycle.terminal_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS terminal_at
             FROM jev_batch_plans_unresolved AS unresolved_plan
             JOIN autonomous_cycles AS cycle ON cycle.cycle_id = unresolved_plan.cycle_id
+              AND cycle.account_id = unresolved_plan.account_id
             WHERE unresolved_plan.account_id = ${accountId}
               AND cycle.strategy_name = 'jev'
               AND cycle.state IN ('COMPLETED', 'NO_TRADE', 'BLOCKED')
