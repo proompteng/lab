@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { Effect, Option, Result } from 'effect'
+import { Cause, Effect, Exit, Option, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 import fc from 'fast-check'
 
@@ -14,7 +14,9 @@ import {
   TimeInForce as BrokerTimeInForce,
   type Order as BrokerOrder,
 } from '../broker/alpaca/model'
+import { CycleState } from '../cycle/model'
 import { makeExecutionCycleClosure } from '../db/execution-cycle-closure'
+import { operationalError } from '../errors'
 import {
   Authority,
   intentPlanSchemaVersion,
@@ -53,7 +55,8 @@ import { withFixtureIntentStore, withFixtureMutationStore } from '../testing/exe
 import { checkProperty } from '../testing/property-test-support'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { utcInstantFromEpochMillis } from '../time'
-import { advanceBe30 } from './be30'
+import { advanceBe30Batch, dispatchBe30, prepareBe30 } from './be30'
+import { abortRatchet } from '../execution/breakeven-ratchet'
 import {
   classifyApprovedProtectionIntent,
   classifyBracketLegState,
@@ -900,16 +903,16 @@ describe('P0.3 multi-symbol protection coordinator, bracket legs, stop residual,
     ).toBe('OrphanLeg')
   })
 
-  test('advanceBe30 returns explicit typed outcomes instead of silent undefined', async () => {
+  const be30ObservedAt = '2026-09-04T14:32:05.000Z'
+  const be30Fixture = (symbol = 'AAPL') => {
     const v52 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV52Document))
     const entryAt = '2026-09-04T14:30:10.000Z'
-    const observedAt = '2026-09-04T14:32:05.000Z'
+    const observedAt = be30ObservedAt
     const fixture = nativeJevFixture(JevPurpose.Manage, observedAt, 'be30-outcome-acct', v52)
     if (fixture.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
-    const symbol = 'AAPL'
-    const plan = fixture.portfolio.exitPolicy.plans[symbol]
+    const plan = fixture.portfolio.exitPolicy.plans['AAPL']
     if (plan === undefined) throw new Error('Expected AAPL exit plan')
-    const intentId = 'a'.repeat(64)
+    const intentId = (symbol === 'AAPL' ? 'a' : 'b').repeat(64)
     const entryFill = fixture.portfolio.entryFills[0]!
     const entryPrice = BigInt(fixture.portfolio.brokerState.positions[0]!.averageEntryPriceMicros)
     const qtyAtoms = fixture.portfolio.brokerState.positions[0]!.quantityAtoms
@@ -997,13 +1000,13 @@ describe('P0.3 multi-symbol protection coordinator, bracket legs, stop residual,
       },
       parent: {
         value: parentRaw,
-        evidence: { requestId: 'be30-req', status: 200, contentHash: 'b'.repeat(64), observedAt },
+        evidence: { requestId: 'be30-req', status: 200 as const, contentHash: 'b'.repeat(64), observedAt },
       },
     }
 
     const updatedOrders = fixture.portfolio.brokerState.orders.map((order) =>
       order.brokerOrderId === entryFill.brokerOrderId
-        ? { ...order, status: OrderStatus.Filled, quantityAtoms: qtyAtoms, filledQuantityAtoms: qtyAtoms }
+        ? { ...order, symbol, status: OrderStatus.Filled, quantityAtoms: qtyAtoms, filledQuantityAtoms: qtyAtoms }
         : order,
     )
     const entryMid = Number(entryPrice) / 1_000_000
@@ -1040,6 +1043,7 @@ describe('P0.3 multi-symbol protection coordinator, bracket legs, stop residual,
     ).snapshot
 
     const baseHold = {
+      schemaVersion: 'bayn.jev-position-hold.v1' as const,
       entryDecisionHash: fixture.portfolio.entryDecisionHash,
       validUntil: utcInstantFromEpochMillis(Date.parse(observedAt) + 30_000),
       evidence: {
@@ -1051,8 +1055,12 @@ describe('P0.3 multi-symbol protection coordinator, bracket legs, stop residual,
         portfolio: {
           ...fixture.portfolio,
           protectionIntentIds: [intentId],
-          entryFills: [{ ...entryFill, occurredAt: entryAt }],
-          brokerState: { ...fixture.portfolio.brokerState, orders: updatedOrders },
+          entryFills: [{ ...entryFill, symbol, occurredAt: entryAt }],
+          brokerState: {
+            ...fixture.portfolio.brokerState,
+            orders: updatedOrders,
+            positions: fixture.portfolio.brokerState.positions.map((position) => ({ ...position, symbol })),
+          },
         },
         source: {
           manifest: holdQuoteSnapshot.manifest,
@@ -1063,8 +1071,11 @@ describe('P0.3 multi-symbol protection coordinator, bracket legs, stop residual,
 
     const cycle = {
       ...fixture.draft,
-      state: 'ACTIVE' as const,
-      bindings: { decisionHash: fixture.portfolio.entryDecisionHash },
+      state: CycleState.Active,
+      bindings: {
+        decisionHash: fixture.portfolio.entryDecisionHash,
+        snapshotId: fixture.snapshot.manifest.contentHash,
+      },
       stateVersion: 2,
       createdAt: entryAt,
       updatedAt: observedAt,
@@ -1097,132 +1108,157 @@ describe('P0.3 multi-symbol protection coordinator, bracket legs, stop residual,
         }),
     })
 
-    // 1. Ineligible group (openSymbolStopOrderCount !== 1) -> NotTriggered
-    const ineligible = await Effect.runPromise(
-      TestClock.setTime(Date.parse(observedAt)).pipe(
-        Effect.andThen(
-          advanceBe30({
-            openSymbolStopOrderCount: 2,
-            cycle: cycle as never,
-            calendar: fixture.snapshot.manifest.calendar,
-            hold: baseHold as never,
-            group: baseGroup as never,
-            marketData: makeExcursionMarket(entryMid + 1),
-            replace: () => Effect.die('unexpected replace'),
-          }),
-        ),
-        Effect.provide(TestClock.layer()),
-      ),
-    )
-    expect(ineligible).toEqual({ _tag: 'NotTriggered', reason: 'ineligible-group' })
+    return { observedAt, cycle, fixture, baseHold, baseGroup, makeExcursionMarket, entryMid, intentId }
+  }
 
-    // 2. Stale parent observation -> StaleQuote
-    const staleParent = await Effect.runPromise(
-      TestClock.setTime(Date.parse(observedAt)).pipe(
-        Effect.andThen(
-          advanceBe30({
-            openSymbolStopOrderCount: 1,
-            cycle: cycle as never,
-            calendar: fixture.snapshot.manifest.calendar,
-            hold: baseHold as never,
-            group: {
-              ...baseGroup,
-              parent: {
-                ...baseGroup.parent,
-                evidence: { ...baseGroup.parent.evidence, observedAt: '2026-09-04T14:30:00.000Z' },
-              },
-            } as never,
-            marketData: makeExcursionMarket(entryMid + 1),
-            replace: () => Effect.die('unexpected replace'),
-          }),
-        ),
-        Effect.provide(TestClock.layer()),
-      ),
-    )
-    expect(staleParent).toEqual({ _tag: 'StaleQuote', reason: 'stale-protection-observation' })
+  const retraceRequired = {
+    _tag: 'RetraceExitCheckRequired',
+    source: 'BROKER_422_STOP_CROSSED_MARKET',
+    currentStopPriceMicros: 98_500_000n,
+    targetStopPriceMicros: 100_000_000n,
+    existingStopPreserved: true,
+    evaluateImmediateProtectiveExit: true,
+  } as const
 
-    // 3. Expired validUntil -> Expired
-    const expired = await Effect.runPromise(
-      TestClock.setTime(Date.parse(observedAt)).pipe(
-        Effect.andThen(
-          advanceBe30({
-            openSymbolStopOrderCount: 1,
-            cycle: cycle as never,
-            calendar: fixture.snapshot.manifest.calendar,
-            hold: { ...baseHold, validUntil: observedAt } as never,
-            group: baseGroup as never,
-            marketData: makeExcursionMarket(entryMid + 1),
-            replace: () => Effect.die('unexpected replace'),
-          }),
+  test.each([
+    ['failed', 'ready', 'MSFT'],
+    ['ready', 'failed', 'AAPL'],
+    ['ready', 'ready', 'AAPL'],
+    ['failed', 'failed', undefined],
+    ['below', 'failed', undefined],
+    ['below', 'below', undefined],
+    ['ready', 'interrupted', undefined],
+    ['ready', 'defect', undefined],
+  ] as const)(
+    'BE30 batch %s then %s dispatches only the first ready stop or surfaces the read error',
+    async (first, second, expected) => {
+      const dispatched: string[] = []
+      const reads: string[] = []
+      const candidates = [first, second].map((state, index) => {
+        const symbol = index === 0 ? 'AAPL' : 'MSFT'
+        const { cycle, fixture, baseHold, baseGroup, makeExcursionMarket, entryMid } = be30Fixture(symbol)
+        const market = makeExcursionMarket(entryMid + (state === 'below' ? 0.01 : 0.8))
+        return {
+          cycle,
+          calendar: fixture.snapshot.manifest.calendar,
+          group: baseGroup,
+          hold: baseHold,
+          openSymbolStopOrderCount: 1,
+          marketData: {
+            ...market,
+            loadSnapshot: (query) =>
+              Effect.gen(function* () {
+                reads.push(symbol)
+                if (index === 0) yield* Effect.yieldNow
+                if (state === 'interrupted') return yield* Effect.interrupt
+                if (state === 'defect') return yield* Effect.die(new Error('broken snapshot reader'))
+                if (state === 'failed')
+                  return yield* operationalError({
+                    component: 'market-data',
+                    operation: 'excursion',
+                    message: symbol,
+                  })
+                return yield* market.loadSnapshot(query)
+              }),
+          } satisfies IntradayMarketDataService,
+        }
+      })
+      const result = await Effect.runPromiseExit(
+        TestClock.setTime(Date.parse(be30ObservedAt)).pipe(
+          Effect.andThen(
+            advanceBe30Batch(candidates, ({ expectedGroup }) => {
+              dispatched.push(expectedGroup.symbol)
+              return Effect.succeed(retraceRequired)
+            }),
+          ),
+          Effect.provide(TestClock.layer()),
         ),
-        Effect.provide(TestClock.layer()),
-      ),
-    )
-    expect(expired).toEqual({ _tag: 'Expired', reason: 'expired-before-plan' })
+      )
+      expect(reads.toSorted()).toEqual(['AAPL', 'MSFT'])
+      expect(dispatched).toEqual(expected === undefined ? [] : [expected])
+      if (second === 'interrupted') {
+        expect(Exit.isFailure(result) && Cause.hasInterruptsOnly(result.cause)).toBe(true)
+      } else if (second === 'defect') {
+        expect(Exit.isFailure(result) && Cause.hasDies(result.cause)).toBe(true)
+      } else if (expected !== undefined) {
+        expect(Exit.isSuccess(result) && result.value).toMatchObject({
+          _tag: 'PostMutationReconciliation',
+          logContext: { intentId: (expected === 'AAPL' ? 'a' : 'b').repeat(64), mutationAction: 'REPLACE_STOP' },
+        })
+      } else if (first === 'failed' || second === 'failed') {
+        expect(Exit.isFailure(result) && Cause.squash(result.cause)).toMatchObject({
+          _tag: 'OperationalError',
+          message: first === 'failed' ? 'AAPL' : 'MSFT',
+        })
+      } else {
+        expect(Exit.isSuccess(result) && result.value).toBeUndefined()
+      }
+    },
+  )
 
-    // 4. Below activation threshold -> NotTriggered('below-threshold')
-    const belowThreshold = await Effect.runPromise(
-      TestClock.setTime(Date.parse(observedAt)).pipe(
-        Effect.andThen(
-          advanceBe30({
-            openSymbolStopOrderCount: 1,
-            cycle: cycle as never,
-            calendar: fixture.snapshot.manifest.calendar,
-            hold: baseHold as never,
-            group: baseGroup as never,
-            marketData: makeExcursionMarket(entryMid + 0.01),
-            replace: () => Effect.die('unexpected replace'),
-          }),
-        ),
-        Effect.provide(TestClock.layer()),
-      ),
-    )
-    expect(belowThreshold).toEqual({ _tag: 'NotTriggered', reason: 'below-threshold' })
+  test('BE30 distinguishes rejected plans, dispatch results and expiry after preparation', async () => {
+    const { observedAt, cycle, fixture, baseHold, baseGroup, makeExcursionMarket, entryMid, intentId } = be30Fixture()
+    const input = {
+      openSymbolStopOrderCount: 1,
+      cycle,
+      calendar: fixture.snapshot.manifest.calendar,
+      hold: baseHold,
+      group: baseGroup,
+      marketData: makeExcursionMarket(entryMid + 0.8),
+    }
 
-    // 5. Aborted dispatch -> Aborted
-    const aborted = await Effect.runPromise(
-      TestClock.setTime(Date.parse(observedAt)).pipe(
-        Effect.andThen(
-          advanceBe30({
-            openSymbolStopOrderCount: 1,
-            cycle: cycle as never,
-            calendar: fixture.snapshot.manifest.calendar,
-            hold: baseHold as never,
-            group: baseGroup as never,
-            marketData: makeExcursionMarket(entryMid + 0.8),
-            replace: () => Effect.succeed({ _tag: 'Aborted' as const, reason: 'stale' } as never),
-          }),
-        ),
-        Effect.provide(TestClock.layer()),
-      ),
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(observedAt))
+        expect(yield* prepareBe30({ ...input, openSymbolStopOrderCount: 2 })).toEqual({
+          _tag: 'NotTriggered',
+          reason: 'ineligible-group',
+        })
+        const staleGroup = {
+          ...baseGroup,
+          parent: {
+            ...baseGroup.parent,
+            evidence: { ...baseGroup.parent.evidence, observedAt: '2026-09-04T14:30:00.000Z' },
+          },
+        }
+        expect(yield* prepareBe30({ ...input, group: staleGroup })).toEqual({
+          _tag: 'StaleQuote',
+          reason: 'stale-protection-observation',
+        })
+        expect(yield* prepareBe30({ ...input, hold: { ...baseHold, validUntil: observedAt } })).toEqual({
+          _tag: 'Expired',
+          reason: 'expired-before-plan',
+        })
+        expect(yield* prepareBe30({ ...input, marketData: makeExcursionMarket(entryMid + 0.01) })).toEqual({
+          _tag: 'NotTriggered',
+          reason: 'below-threshold',
+        })
+        const prepared = yield* prepareBe30(input)
+        if (prepared._tag !== 'Ready') throw new Error('Expected a ready protective stop')
+        const aborted = yield* dispatchBe30({
+          prepared,
+          replace: () => Effect.succeed(abortRatchet('STALE_OR_INVALID_QUOTE', 'stale quote')),
+        })
+        expect(aborted).toMatchObject({ _tag: 'Aborted', intentId })
+        const triggered = yield* dispatchBe30({
+          prepared,
+          replace: () => Effect.succeed(retraceRequired),
+        })
+        expect(triggered).toMatchObject({
+          _tag: 'Triggered',
+          reconciliation: {
+            _tag: 'PostMutationReconciliation',
+            observedAt,
+            logContext: { intentId, mutationAction: 'REPLACE_STOP', mutationPhase: 'CLOSE' },
+          },
+        })
+        yield* TestClock.setTime(Date.parse(prepared.validUntil))
+        expect(yield* dispatchBe30({ prepared, replace: () => Effect.die('expired stop must not dispatch') })).toEqual({
+          _tag: 'Expired',
+          reason: 'expired-before-dispatch',
+        })
+      }).pipe(Effect.provide(TestClock.layer())),
     )
-    expect(aborted).toMatchObject({ _tag: 'Aborted', intentId })
-
-    // 6. Triggered dispatch -> Triggered with PostMutationReconciliation
-    const triggered = await Effect.runPromise(
-      TestClock.setTime(Date.parse(observedAt)).pipe(
-        Effect.andThen(
-          advanceBe30({
-            openSymbolStopOrderCount: 1,
-            cycle: cycle as never,
-            calendar: fixture.snapshot.manifest.calendar,
-            hold: baseHold as never,
-            group: baseGroup as never,
-            marketData: makeExcursionMarket(entryMid + 0.8),
-            replace: () => Effect.succeed({ _tag: 'Accepted' as const } as never),
-          }),
-        ),
-        Effect.provide(TestClock.layer()),
-      ),
-    )
-    expect(triggered).toMatchObject({
-      _tag: 'Triggered',
-      reconciliation: {
-        _tag: 'PostMutationReconciliation',
-        observedAt,
-        logContext: { intentId, mutationAction: 'REPLACE_STOP', mutationPhase: 'CLOSE' },
-      },
-    })
   })
 
   test('property: multiSymbolProtectionCoordinatorMachine enforces strict priority ordering independent of symbol permutation', () => {

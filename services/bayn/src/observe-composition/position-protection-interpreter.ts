@@ -1,4 +1,4 @@
-import { dispatchBe30, prepareBe30 } from './be30'
+import { advanceBe30Batch } from './be30'
 import { hasBreakevenRatchetProtocol } from '../jev/protocol-features'
 import { actualAlphaProtectionPrices } from '../strategy/intraday-alpha/exit-plan'
 import { pureEtfCheckpointMinutes } from '../market-data/intraday/trailing-baseline'
@@ -1715,39 +1715,32 @@ export const advancePositionProtection = (request: {
           return execute(intent.intentId, 'SUBMIT', request.closeExpiresAt)
         }
         case 'Wait': {
+          const marketData = input.intradayMarketData
+          const calendar = document.executionSession?.calendar
           if (
             winner.details.waitReason === 'JEV_POSITION_HELD' &&
             capability._tag === 'Mutation' &&
-            input.intradayMarketData !== undefined &&
-            document.executionSession !== undefined &&
+            marketData !== undefined &&
+            calendar !== undefined &&
             capability.executionProgram.ratchetProtectionStopOrder !== undefined
           ) {
             const be30Candidates = envelopes.flatMap((envelope) =>
               envelope.payload._tag === 'Wait' && envelope.payload.be30Candidate !== undefined
-                ? [envelope.payload.be30Candidate]
+                ? [
+                    {
+                      ...envelope.payload.be30Candidate,
+                      cycle,
+                      marketData,
+                      calendar,
+                    },
+                  ]
                 : [],
             )
-            const preparedBe30s = yield* Effect.forEach(
+            const afterRatchet = yield* advanceBe30Batch(
               be30Candidates,
-              (candidate) =>
-                prepareBe30({
-                  cycle,
-                  group: candidate.group,
-                  openSymbolStopOrderCount: candidate.openSymbolStopOrderCount,
-                  hold: candidate.hold,
-                  marketData: input.intradayMarketData!,
-                  calendar: document.executionSession!.calendar,
-                }),
-              { concurrency: Math.max(1, Math.min(4, be30Candidates.length)) },
+              capability.executionProgram.ratchetProtectionStopOrder,
             )
-            for (const prepared of preparedBe30s) {
-              if (prepared._tag !== 'Ready') continue
-              const be30Outcome = yield* dispatchBe30({
-                prepared,
-                replace: capability.executionProgram.ratchetProtectionStopOrder,
-              })
-              if (be30Outcome._tag === 'Triggered') return be30Outcome.reconciliation
-            }
+            if (afterRatchet !== undefined) return afterRatchet
           }
           const earliestWakeDetails =
             resolution.earliestWaitWakePayload?._tag === 'Wait' ? resolution.earliestWaitWakePayload.details : undefined
@@ -1767,8 +1760,8 @@ export const advancePositionProtection = (request: {
             !request.closeDue &&
             isV60PaperXenonProtocol(protocol) &&
             capability._tag === 'Mutation' &&
-            input.intradayMarketData !== undefined &&
-            document.executionSession !== undefined
+            marketData !== undefined &&
+            calendar !== undefined
           ) {
             const exitAdviceCandidates = envelopes
               .flatMap((envelope) =>
@@ -1777,7 +1770,7 @@ export const advancePositionProtection = (request: {
                   : [],
               )
               .toSorted((left, right) => compareCodePoint(left.symbol, right.symbol))
-            const loadSharedExitAdviceContext = makeJevExitContextLoader(input.intradayMarketData)
+            const loadSharedExitAdviceContext = makeJevExitContextLoader(marketData)
             const prepNowMs = Date.parse(yield* currentUtcInstant)
             const eligibleCandidates =
               earliestHoldDeadlineMs - prepNowMs < JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS
@@ -1797,13 +1790,13 @@ export const advancePositionProtection = (request: {
                 prepareJevPositionExitConsultation({
                   cycle,
                   hold: candidate.hold,
-                  calendar: document.executionSession!.calendar,
-                  marketData: input.intradayMarketData!,
+                  calendar,
+                  marketData,
                   beforeMs: candidateBeforeMs,
                   loadContextSnapshot: loadSharedExitAdviceContext,
                   passDeadlineMs: earliestHoldDeadlineMs,
                 }).pipe(Effect.map((prepared) => (prepared === undefined ? undefined : { candidate, prepared }))),
-              { concurrency: Math.max(1, Math.min(4, eligibleCandidates.length)) },
+              { concurrency: 4 },
             )
             const prioritizedConsultations = preparedResults
               .filter((entry): entry is NonNullable<typeof entry> => entry !== undefined)
@@ -1811,11 +1804,7 @@ export const advancePositionProtection = (request: {
             for (const { candidate, prepared } of prioritizedConsultations) {
               const candidateNowMs = Date.parse(yield* currentUtcInstant)
               if (earliestHoldDeadlineMs - candidateNowMs < JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS) break
-              const candidateBeforeMs = Math.min(
-                cycleBeforeMs,
-                Date.parse(candidate.holdDeadlineAt ?? request.closeExpiresAt),
-              )
-              if (candidateBeforeMs - candidateNowMs < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS) continue
+              if (prepared.input.beforeMs - candidateNowMs < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS) continue
               const advised = yield* executeJevPositionExitConsultation(prepared)
               if (advised === undefined) continue
               const advisedObservedAt = advised.observedAt

@@ -34,53 +34,6 @@ import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import { loadIntradaySnapshot } from './intraday-market-data'
 import type { PostMutationReconciliation } from './model'
 
-export type Be30EvaluationOutcome =
-  | {
-      readonly _tag: 'NotTriggered'
-      readonly reason: 'ineligible-group' | 'ineligible-orders' | 'window-not-ready' | 'below-threshold'
-    }
-  | {
-      readonly _tag: 'StaleQuote'
-      readonly reason: 'stale-protection-observation' | 'excursion-unavailable' | 'stale-quote'
-    }
-  | {
-      readonly _tag: 'Expired'
-      readonly reason: 'expired-before-plan' | 'expired-before-dispatch'
-    }
-  | {
-      readonly _tag: 'Aborted'
-      readonly intentId: string
-      readonly requestHash: string
-    }
-  | {
-      readonly _tag: 'Triggered'
-      readonly reconciliation: PostMutationReconciliation
-    }
-
-export type PreparedBe30Evaluation =
-  | Exclude<Be30EvaluationOutcome, { readonly _tag: 'Triggered' } | { readonly _tag: 'Aborted' }>
-  | {
-      readonly _tag: 'Ready'
-      readonly cycle: AutonomousCycle
-      readonly group: ReconciledProtectionGroup
-      readonly parent: ReconciledProtectionGroup['parent']['value']
-      readonly protocol: JevPositionHold['evidence']['protocol']
-      readonly command: NonNullable<
-        ReturnType<typeof makeBe30Command> extends Result.Result<infer T, unknown> ? T : never
-      >
-      readonly validUntil: string
-      readonly positionQuantityAtoms: bigint
-      readonly entryPriceMicros: bigint
-      readonly peakFavorablePriceMicros: bigint
-      readonly marketQuote: {
-        readonly bidPriceMicros: bigint
-        readonly askPriceMicros: bigint
-        readonly eventAt: string
-        readonly ingestedAt?: string
-      }
-      readonly openSymbolStopOrderCount: number
-    }
-
 const minute = 60_000_000_000n
 export const firstFullMinute = (at: string) => Number((intradayInstantNanos(at) + minute - 1n) / minute) * 60_000
 
@@ -322,11 +275,13 @@ export const prepareBe30 = (input: {
         ...(quote.ingestedAt === undefined ? {} : { ingestedAt: quote.ingestedAt }),
       },
       openSymbolStopOrderCount: input.openSymbolStopOrderCount,
-    } as const satisfies PreparedBe30Evaluation
+    } as const
   })
 
+type ReadyBe30 = Extract<Effect.Success<ReturnType<typeof prepareBe30>>, { readonly _tag: 'Ready' }>
+
 export const dispatchBe30 = (input: {
-  readonly prepared: Extract<PreparedBe30Evaluation, { readonly _tag: 'Ready' }>
+  readonly prepared: ReadyBe30
   readonly replace: NonNullable<ExecutionProgram['ratchetProtectionStopOrder']>
 }) =>
   Effect.gen(function* () {
@@ -376,17 +331,28 @@ export const dispatchBe30 = (input: {
     } as const
   })
 
-export const advanceBe30 = (input: {
-  readonly openSymbolStopOrderCount: number
-  readonly cycle: AutonomousCycle
-  readonly calendar: MarketHours
-  readonly hold: JevPositionHold
-  readonly group: ReconciledProtectionGroup
-  readonly marketData: IntradayMarketDataService
-  readonly replace: NonNullable<ExecutionProgram['ratchetProtectionStopOrder']>
-}) =>
+export const advanceBe30Batch = (
+  candidates: readonly Parameters<typeof prepareBe30>[0][],
+  replace: Parameters<typeof dispatchBe30>[0]['replace'],
+) =>
   Effect.gen(function* () {
-    const prepared = yield* prepareBe30(input)
-    if (prepared._tag !== 'Ready') return prepared
-    return yield* dispatchBe30({ prepared, replace: input.replace })
+    // Market data failures are local to a position. Do not intercept defects,
+    // interruption, invalid contracts or a failure from a broker dispatch.
+    const preparations = yield* Effect.forEach(
+      candidates,
+      (candidate) =>
+        prepareBe30(candidate).pipe(
+          Effect.annotateLogs({ symbol: candidate.group.symbol, intentId: candidate.group.intentId }),
+          Effect.catchTag('OperationalError', Effect.succeed),
+        ),
+      { concurrency: 4 },
+    )
+    for (const prepared of preparations) {
+      if (prepared._tag !== 'Ready') continue
+      const outcome = yield* dispatchBe30({ prepared, replace })
+      if (outcome._tag === 'Triggered') return outcome.reconciliation
+    }
+    const readError = preparations.find((prepared) => prepared._tag === 'OperationalError')
+    if (readError !== undefined) return yield* readError
+    return undefined
   })
