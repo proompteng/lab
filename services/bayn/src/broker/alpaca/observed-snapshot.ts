@@ -247,10 +247,16 @@ const isMicrosString = (value: unknown): value is string => typeof value === 'st
 const isSha256String = (value: unknown): value is string => typeof value === 'string' && sha256Pattern.test(value)
 
 interface FastInstantMemo {
-  lastUtcInstant: string
-  lastUtcSource: string
-  prevUtcSource: string
+  lastUtcInstant: string | undefined
+  lastUtcSource: string | undefined
+  prevUtcSource: string | undefined
 }
+
+const makeFastInstantMemo = (): FastInstantMemo => ({
+  lastUtcInstant: undefined,
+  lastUtcSource: undefined,
+  prevUtcSource: undefined,
+})
 
 const checkUtcInstant = (value: unknown, memo: FastInstantMemo): value is string => {
   if (typeof value !== 'string') return false
@@ -608,7 +614,7 @@ const isValidObservedBrokerCommon = (value: Record<string, unknown>, memo: FastI
 
 export const isValidObservedBrokerState = (value: unknown): value is typeof ObservedBrokerStateSchema.Type => {
   if (!isPlainRecord(value)) return false
-  const memo: FastInstantMemo = { lastUtcInstant: '', lastUtcSource: '', prevUtcSource: '' }
+  const memo = makeFastInstantMemo()
   if (!isValidObservedBrokerCommon(value, memo)) return false
   const snapshot = value['snapshot']
   if (!isPlainRecord(snapshot) || ownKeyCount(snapshot) !== 2) return false
@@ -620,7 +626,7 @@ export const isValidObservedBrokerState = (value: unknown): value is typeof Obse
 
 export const isValidObservedBrokerSnapshot = (value: unknown): value is typeof ObservedBrokerSnapshotSchema.Type => {
   if (!isPlainRecord(value)) return false
-  const memo: FastInstantMemo = { lastUtcInstant: '', lastUtcSource: '', prevUtcSource: '' }
+  const memo = makeFastInstantMemo()
   if (!isValidObservedBrokerCommon(value, memo)) return false
   const snapshot = value['snapshot']
   if (!isPlainRecord(snapshot) || ownKeyCount(snapshot) !== 3) return false
@@ -738,7 +744,7 @@ const isValidObservedBrokerCommonEffect = (
 export const isValidObservedBrokerSnapshotEffect = (value: unknown): Effect.Effect<boolean> =>
   Effect.gen(function* () {
     if (!isPlainRecord(value)) return false
-    const memo: FastInstantMemo = { lastUtcInstant: '', lastUtcSource: '', prevUtcSource: '' }
+    const memo = makeFastInstantMemo()
     if (!(yield* isValidObservedBrokerCommonEffect(value, memo))) return false
     const snapshot = value['snapshot']
     if (!isPlainRecord(snapshot) || ownKeyCount(snapshot) !== 3) return false
