@@ -6,6 +6,10 @@ import { SqlClient } from 'effect/sql'
 // settlement avoid joining and detoasting the full jev_batch_plans table.
 export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient
+  yield* sql`SET LOCAL lock_timeout = '2s'`
+  // Drain writers before changing their trigger. A blocked invocation of the old
+  // function could otherwise append a bare batch ID after the backfill commits.
+  yield* sql`LOCK TABLE jev_batch_plans IN SHARE ROW EXCLUSIVE MODE`
 
   yield* sql`ALTER TABLE jev_batch_plans_unresolved
     ADD COLUMN IF NOT EXISTS account_id text,
@@ -17,7 +21,7 @@ export default Effect.gen(function* () {
     SET
       account_id = cycle.account_id,
       cycle_id = plan.cycle_id,
-      observed_at = plan.observed_at,
+      observed_at = (plan.payload->>'observedAt')::timestamptz,
       expires_at = (plan.payload->>'expiresAt')::timestamptz
     FROM jev_batch_plans AS plan
     JOIN autonomous_cycles AS cycle ON cycle.cycle_id = plan.cycle_id
@@ -42,7 +46,7 @@ export default Effect.gen(function* () {
       WHERE cycle.cycle_id = NEW.cycle_id;
       v_expires_at := (NEW.payload->>'expiresAt')::timestamptz;
       INSERT INTO jev_batch_plans_unresolved (batch_id, account_id, cycle_id, observed_at, expires_at)
-      VALUES (NEW.batch_id, v_account_id, NEW.cycle_id, NEW.observed_at, v_expires_at)
+      VALUES (NEW.batch_id, v_account_id, NEW.cycle_id, (NEW.payload->>'observedAt')::timestamptz, v_expires_at)
       ON CONFLICT (batch_id) DO UPDATE SET
         account_id = EXCLUDED.account_id,
         cycle_id = EXCLUDED.cycle_id,
