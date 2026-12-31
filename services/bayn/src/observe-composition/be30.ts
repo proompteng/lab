@@ -57,17 +57,40 @@ export type Be30EvaluationOutcome =
       readonly reconciliation: PostMutationReconciliation
     }
 
+export type PreparedBe30Evaluation =
+  | Exclude<Be30EvaluationOutcome, { readonly _tag: 'Triggered' } | { readonly _tag: 'Aborted' }>
+  | {
+      readonly _tag: 'Ready'
+      readonly cycle: AutonomousCycle
+      readonly group: ReconciledProtectionGroup
+      readonly parent: ReconciledProtectionGroup['parent']['value']
+      readonly protocol: JevPositionHold['evidence']['protocol']
+      readonly command: NonNullable<
+        ReturnType<typeof makeBe30Command> extends Result.Result<infer T, unknown> ? T : never
+      >
+      readonly validUntil: string
+      readonly positionQuantityAtoms: bigint
+      readonly entryPriceMicros: bigint
+      readonly peakFavorablePriceMicros: bigint
+      readonly marketQuote: {
+        readonly bidPriceMicros: bigint
+        readonly askPriceMicros: bigint
+        readonly eventAt: string
+        readonly ingestedAt?: string
+      }
+      readonly openSymbolStopOrderCount: number
+    }
+
 const minute = 60_000_000_000n
 export const firstFullMinute = (at: string) => Number((intradayInstantNanos(at) + minute - 1n) / minute) * 60_000
 
-export const advanceBe30 = (input: {
+export const prepareBe30 = (input: {
   readonly openSymbolStopOrderCount: number
   readonly cycle: AutonomousCycle
   readonly calendar: MarketHours
   readonly hold: JevPositionHold
   readonly group: ReconciledProtectionGroup
   readonly marketData: IntradayMarketDataService
-  readonly replace: NonNullable<ExecutionProgram['ratchetProtectionStopOrder']>
 }) =>
   Effect.gen(function* () {
     const { cycle, group, hold } = input
@@ -281,16 +304,14 @@ export const advanceBe30 = (input: {
     if (command === null) {
       return { _tag: 'NotTriggered', reason: 'below-threshold' } as const
     }
-    const now = yield* currentUtcInstant
-    if (now >= validUntil) {
-      return { _tag: 'Expired', reason: 'expired-before-dispatch' } as const
-    }
-    const outcome = yield* input.replace({
-      config: be30ConfigForProtocol(protocol),
-      be30: command,
+    return {
+      _tag: 'Ready',
+      cycle,
+      group,
       parent,
-      expectedGroup: group,
-      observedAt: now,
+      protocol,
+      command,
+      validUntil,
       positionQuantityAtoms: BigInt(position.quantityAtoms),
       entryPriceMicros: price,
       peakFavorablePriceMicros: peak,
@@ -301,6 +322,31 @@ export const advanceBe30 = (input: {
         ...(quote.ingestedAt === undefined ? {} : { ingestedAt: quote.ingestedAt }),
       },
       openSymbolStopOrderCount: input.openSymbolStopOrderCount,
+    } as const satisfies PreparedBe30Evaluation
+  })
+
+export const dispatchBe30 = (input: {
+  readonly prepared: Extract<PreparedBe30Evaluation, { readonly _tag: 'Ready' }>
+  readonly replace: NonNullable<ExecutionProgram['ratchetProtectionStopOrder']>
+}) =>
+  Effect.gen(function* () {
+    const { cycle, group, parent, protocol, command, validUntil } = input.prepared
+    const { intentId } = group
+    const now = yield* currentUtcInstant
+    if (now >= validUntil) {
+      return { _tag: 'Expired', reason: 'expired-before-dispatch' } as const
+    }
+    const outcome = yield* input.replace({
+      config: be30ConfigForProtocol(protocol),
+      be30: command,
+      parent,
+      expectedGroup: group,
+      observedAt: now,
+      positionQuantityAtoms: input.prepared.positionQuantityAtoms,
+      entryPriceMicros: input.prepared.entryPriceMicros,
+      peakFavorablePriceMicros: input.prepared.peakFavorablePriceMicros,
+      marketQuote: input.prepared.marketQuote,
+      openSymbolStopOrderCount: input.prepared.openSymbolStopOrderCount,
       timeoutMs: Math.min(5000, Date.parse(validUntil) - Date.parse(now)),
     })
     yield* Effect.logInfo('BE30 protective stop dispatch').pipe(
@@ -328,4 +374,19 @@ export const advanceBe30 = (input: {
         },
       } satisfies PostMutationReconciliation,
     } as const
+  })
+
+export const advanceBe30 = (input: {
+  readonly openSymbolStopOrderCount: number
+  readonly cycle: AutonomousCycle
+  readonly calendar: MarketHours
+  readonly hold: JevPositionHold
+  readonly group: ReconciledProtectionGroup
+  readonly marketData: IntradayMarketDataService
+  readonly replace: NonNullable<ExecutionProgram['ratchetProtectionStopOrder']>
+}) =>
+  Effect.gen(function* () {
+    const prepared = yield* prepareBe30(input)
+    if (prepared._tag !== 'Ready') return prepared
+    return yield* dispatchBe30({ prepared, replace: input.replace })
   })

@@ -37,7 +37,7 @@ import {
   type JevExitAdvicePositionHistory,
   type JevExitAdviceStoreRecordOutcomeInput,
 } from './exit-advice'
-import { consultJevPositionExit } from './exit-consultation'
+import { comparePreparedJevExitConsultations, consultJevPositionExit } from './exit-consultation'
 import { decideJevPositionHold, type JevPositionHold } from './hold'
 import { nativeJevCycleDraft, nativeJevFixture } from './native.test-support'
 import { JevPurpose } from './portfolio'
@@ -1669,5 +1669,48 @@ describe('consultJevPositionExit causality, churn suppression, and boundary isol
     expect(jevCalls).toBe(0)
     expect(tracking.historyReads).toBe(2)
     expect(md.queries.length).toBe(2)
+  })
+
+  test('comparePreparedJevExitConsultations prioritizes FAILED_TRADE drawdown ahead of SUSTAINED_WINNER giveback and tie-breaks deterministically', () => {
+    const makeEntry = (
+      symbol: string,
+      facts: {
+        readonly actionableZone: 'FAILED_TRADE' | 'SUSTAINED_WINNER'
+        readonly netUnrealizedBps: number
+        readonly barConfirmedGivebackBps?: number | null
+        readonly sustainedPeakFavorableExcursionBps?: number | null
+        readonly peakFavorableExcursionBps?: number | null
+      },
+    ) =>
+      ({
+        symbol,
+        facts: {
+          actionableZone: facts.actionableZone,
+          netUnrealizedBps: facts.netUnrealizedBps,
+          barConfirmedGivebackBps: facts.barConfirmedGivebackBps ?? null,
+          sustainedPeakFavorableExcursionBps: facts.sustainedPeakFavorableExcursionBps ?? null,
+          peakFavorableExcursionBps: facts.peakFavorableExcursionBps ?? null,
+        },
+      }) as Parameters<typeof comparePreparedJevExitConsultations>[0]
+
+    const ordered = [
+      makeEntry('AMD', {
+        actionableZone: 'SUSTAINED_WINNER',
+        netUnrealizedBps: 30,
+        barConfirmedGivebackBps: 18,
+        sustainedPeakFavorableExcursionBps: 50,
+      }),
+      makeEntry('INTC', {
+        actionableZone: 'SUSTAINED_WINNER',
+        netUnrealizedBps: 20,
+        barConfirmedGivebackBps: 28,
+        sustainedPeakFavorableExcursionBps: 50,
+      }),
+      makeEntry('MSFT', { actionableZone: 'FAILED_TRADE', netUnrealizedBps: -22 }),
+      makeEntry('NVDA', { actionableZone: 'FAILED_TRADE', netUnrealizedBps: -65 }),
+      makeEntry('AAPL', { actionableZone: 'FAILED_TRADE', netUnrealizedBps: -22 }),
+    ].toSorted(comparePreparedJevExitConsultations)
+
+    expect(ordered.map((item) => item.symbol)).toEqual(['NVDA', 'AAPL', 'MSFT', 'INTC', 'AMD'])
   })
 })

@@ -1,4 +1,4 @@
-import { advanceBe30 } from './be30'
+import { dispatchBe30, prepareBe30 } from './be30'
 import { hasBreakevenRatchetProtocol } from '../jev/protocol-features'
 import { actualAlphaProtectionPrices } from '../strategy/intraday-alpha/exit-plan'
 import { pureEtfCheckpointMinutes } from '../market-data/intraday/trailing-baseline'
@@ -9,7 +9,8 @@ import { loadIntradaySnapshot } from './intraday-market-data'
 import { IntradaySnapshotPurpose, type IntradaySnapshotQuery } from '../market-data/intraday/model'
 import type { VerifiedStrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isIntradayAlphaTarget, isBrokerManagedAlphaTarget, isProtectedEntryTarget } from '../strategy/runtime-decision'
-import { Duration, Effect, Option, Schema } from 'effect'
+import { Deferred, Duration, Effect, Exit, Option, Schema } from 'effect'
+import type { OperationalError } from '../errors'
 import { JevProtectionExitOriginSchema } from '../cycle/runner/pass-observation'
 
 import { mutationConsistencyDelayMs } from '../broker/alpaca/model'
@@ -57,7 +58,11 @@ import {
 import { instrumentMarket, MarketKind } from '../instruments'
 import { regularEquitySessionCloseAt } from '../market-hours'
 import { canonicalHashV1Result } from '../hash'
-import { consultJevPositionExit } from '../jev/exit-consultation'
+import {
+  comparePreparedJevExitConsultations,
+  executeJevPositionExitConsultation,
+  prepareJevPositionExitConsultation,
+} from '../jev/exit-consultation'
 import { JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS, JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS } from '../jev/exit-advice'
 import type { JevPositionHold } from '../jev/hold'
 import { JevPositionStore, JevPurpose } from '../jev/portfolio'
@@ -1723,14 +1728,23 @@ export const advancePositionProtection = (request: {
                 ? [envelope.payload.be30Candidate]
                 : [],
             )
-            for (const candidate of be30Candidates) {
-              const be30Outcome = yield* advanceBe30({
-                cycle,
-                group: candidate.group,
-                openSymbolStopOrderCount: candidate.openSymbolStopOrderCount,
-                hold: candidate.hold,
-                marketData: input.intradayMarketData,
-                calendar: document.executionSession.calendar,
+            const preparedBe30s = yield* Effect.forEach(
+              be30Candidates,
+              (candidate) =>
+                prepareBe30({
+                  cycle,
+                  group: candidate.group,
+                  openSymbolStopOrderCount: candidate.openSymbolStopOrderCount,
+                  hold: candidate.hold,
+                  marketData: input.intradayMarketData!,
+                  calendar: document.executionSession!.calendar,
+                }),
+              { concurrency: Math.max(1, Math.min(4, be30Candidates.length)) },
+            )
+            for (const prepared of preparedBe30s) {
+              if (prepared._tag !== 'Ready') continue
+              const be30Outcome = yield* dispatchBe30({
+                prepared,
                 replace: capability.executionProgram.ratchetProtectionStopOrder,
               })
               if (be30Outcome._tag === 'Triggered') return be30Outcome.reconciliation
@@ -1764,21 +1778,70 @@ export const advancePositionProtection = (request: {
                   : [],
               )
               .toSorted((left, right) => compareCodePoint(left.symbol, right.symbol))
-            const sharedExitAdviceContextCache = new Map<string, Option.Option<VerifiedStrategyMarketSnapshot>>()
-            const loadSharedExitAdviceContext = (query: IntradaySnapshotQuery) => {
-              const key = `${query.sessionDate}|${query.rangeStartAt}|${query.rangeEndAt}|${query.observedAt}|${(query.candidateSymbols ?? []).join(',')}`
-              const cached = sharedExitAdviceContextCache.get(key)
-              if (cached !== undefined) return Effect.succeed(cached)
-              return loadIntradaySnapshot(input.intradayMarketData!, query).pipe(
-                Effect.timeoutOption(Duration.millis(750)),
-                Effect.tap((snapshot) =>
-                  Effect.sync(() => {
-                    sharedExitAdviceContextCache.set(key, snapshot)
-                  }),
-                ),
-              )
-            }
-            for (const candidate of exitAdviceCandidates) {
+            const sharedExitAdviceContextCache = new Map<
+              string,
+              Deferred.Deferred<Option.Option<VerifiedStrategyMarketSnapshot>, OperationalError>
+            >()
+            const loadSharedExitAdviceContext = (query: IntradaySnapshotQuery) =>
+              Effect.gen(function* () {
+                const key = `${query.sessionDate}|${query.rangeStartAt}|${query.rangeEndAt}|${query.observedAt}|${(query.candidateSymbols ?? []).join(',')}`
+                const candidateDeferred = yield* Deferred.make<
+                  Option.Option<VerifiedStrategyMarketSnapshot>,
+                  OperationalError
+                >()
+                const existing = sharedExitAdviceContextCache.get(key)
+                if (existing !== undefined) return yield* Deferred.await(existing)
+                sharedExitAdviceContextCache.set(key, candidateDeferred)
+                const exit = yield* Effect.uninterruptibleMask((restore) =>
+                  restore(
+                    loadIntradaySnapshot(input.intradayMarketData!, query).pipe(
+                      Effect.timeoutOption(Duration.millis(750)),
+                    ),
+                  ).pipe(
+                    Effect.exit,
+                    Effect.tap((outcome) =>
+                      Effect.gen(function* () {
+                        if (Exit.isFailure(outcome)) {
+                          sharedExitAdviceContextCache.delete(key)
+                        }
+                        yield* Deferred.done(candidateDeferred, outcome)
+                      }),
+                    ),
+                  ),
+                )
+                return yield* exit
+              })
+            const prepNowMs = Date.parse(yield* currentUtcInstant)
+            const eligibleCandidates =
+              earliestHoldDeadlineMs - prepNowMs < JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS
+                ? []
+                : exitAdviceCandidates.flatMap((candidate) => {
+                    const candidateBeforeMs = Math.min(
+                      cycleBeforeMs,
+                      Date.parse(candidate.holdDeadlineAt ?? request.closeExpiresAt),
+                    )
+                    return candidateBeforeMs - prepNowMs >= JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS
+                      ? [{ candidate, candidateBeforeMs }]
+                      : []
+                  })
+            const preparedResults = yield* Effect.forEach(
+              eligibleCandidates,
+              ({ candidate, candidateBeforeMs }) =>
+                prepareJevPositionExitConsultation({
+                  cycle,
+                  hold: candidate.hold,
+                  calendar: document.executionSession!.calendar,
+                  marketData: input.intradayMarketData!,
+                  beforeMs: candidateBeforeMs,
+                  loadContextSnapshot: loadSharedExitAdviceContext,
+                  passDeadlineMs: earliestHoldDeadlineMs,
+                }).pipe(Effect.map((prepared) => (prepared === undefined ? undefined : { candidate, prepared }))),
+              { concurrency: Math.max(1, Math.min(4, eligibleCandidates.length)) },
+            )
+            const prioritizedConsultations = preparedResults
+              .filter((entry): entry is NonNullable<typeof entry> => entry !== undefined)
+              .toSorted((left, right) => comparePreparedJevExitConsultations(left.prepared, right.prepared))
+            for (const { candidate, prepared } of prioritizedConsultations) {
               const candidateNowMs = Date.parse(yield* currentUtcInstant)
               if (earliestHoldDeadlineMs - candidateNowMs < JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS) break
               const candidateBeforeMs = Math.min(
@@ -1786,15 +1849,7 @@ export const advancePositionProtection = (request: {
                 Date.parse(candidate.holdDeadlineAt ?? request.closeExpiresAt),
               )
               if (candidateBeforeMs - candidateNowMs < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS) continue
-              const advised = yield* consultJevPositionExit({
-                cycle,
-                hold: candidate.hold,
-                calendar: document.executionSession.calendar,
-                marketData: input.intradayMarketData,
-                beforeMs: candidateBeforeMs,
-                loadContextSnapshot: loadSharedExitAdviceContext,
-                passDeadlineMs: earliestHoldDeadlineMs,
-              })
+              const advised = yield* executeJevPositionExitConsultation(prepared)
               if (advised === undefined) continue
               const advisedObservedAt = advised.observedAt
               const rechecked = decidePositionProtection({
