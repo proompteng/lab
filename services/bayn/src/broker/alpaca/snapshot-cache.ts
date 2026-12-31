@@ -818,13 +818,11 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
             completedAt,
             observedAt: startedAt,
           }
-          const observedAt = DateTime.formatIso(
-            DateTime.makeUnsafe(
-              Math.min(
-                ...[...observationTimes(candidate), candidate.snapshot.history.orders.observedAt].map(Date.parse),
-              ),
-            ),
-          )
+          let oldestObservedAt = Date.parse(candidate.snapshot.history.orders.observedAt)
+          for (const time of observationTimes(candidate)) {
+            oldestObservedAt = Math.min(oldestObservedAt, Date.parse(time))
+          }
+          const observedAt = DateTime.formatIso(DateTime.makeUnsafe(oldestObservedAt))
           return { ...candidate, observedAt }
         }).pipe(
           Effect.onExit((exit) =>
