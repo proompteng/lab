@@ -12,6 +12,12 @@ export const registerVerifiedFrozenEvidence = (value: object): void => {
   }
 }
 
+/** Freeze a non-proxy object already validated by the caller and register it in the frozen-evidence WeakSet. */
+export const freezeAndRegisterNonProxyEvidence = (value: object): void => {
+  Object.freeze(value)
+  if (Object.isFrozen(value)) frozen.add(value)
+}
+
 export const freezeEvidence = <A>(value: A): A => {
   if (typeof value === 'object' && value !== null && !frozen.has(value)) {
     if (types.isProxy(value)) return value

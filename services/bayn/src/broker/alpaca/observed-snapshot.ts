@@ -13,7 +13,7 @@ import {
   strictParseOptions,
 } from '../../schemas'
 import { yieldToEventLoop } from '../../event-loop-yield'
-import { registerVerifiedFrozenEvidence } from '../../immutable-evidence'
+import { freezeAndRegisterNonProxyEvidence } from '../../immutable-evidence'
 import { createInternalFlag, createInternalSlot, hasOnlyInternalNonEnumerableDataSymbols } from '../../internal-brand'
 import { parseUtcMillis } from '../../time'
 import { BrokerReadError, BrokerReadErrorKind, cashFeesPending, type BrokerPollFailureReason } from './failures'
@@ -789,12 +789,13 @@ export const freezeMaterialization = (value: unknown): void => {
   if (Array.isArray(value)) {
     for (let index = 0; index < value.length; index++) freezeMaterialization(value[index])
   } else {
-    for (const key in value) {
-      if (Object.hasOwn(value, key)) freezeMaterialization(Reflect.get(value, key))
+    const record = value as Record<string, unknown>
+    for (const key in record) {
+      if (Object.hasOwn(record, key)) freezeMaterialization(record[key])
     }
   }
-  Object.freeze(value)
-  registerVerifiedFrozenEvidence(value)
+  // `types.isProxy(value)` was checked above, so skip redundant proxy/isFrozen re-checks per node.
+  freezeAndRegisterNonProxyEvidence(value)
 }
 
 export const freezeMaterializationEffect = (value: unknown): Effect.Effect<void> =>
@@ -810,19 +811,18 @@ export const freezeMaterializationEffect = (value: unknown): Effect.Effect<void>
         for (let index = start; index < end; index++) freezeMaterialization(value[index])
         if (end < value.length) yield* yieldToEventLoop
       }
-      Object.freeze(value)
-      registerVerifiedFrozenEvidence(value)
+      freezeAndRegisterNonProxyEvidence(value)
       return
     }
-    for (const key in value) {
-      if (!Object.hasOwn(value, key)) continue
-      const child: unknown = Reflect.get(value, key)
+    const record = value as Record<string, unknown>
+    for (const key in record) {
+      if (!Object.hasOwn(record, key)) continue
+      const child: unknown = record[key]
       if (typeof child === 'object' && child !== null) {
         yield* freezeMaterializationEffect(child)
       }
     }
-    Object.freeze(value)
-    registerVerifiedFrozenEvidence(value)
+    freezeAndRegisterNonProxyEvidence(value)
   })
 
 const immutableSnapshotFlag = createInternalFlag('bayn.broker.immutableSnapshot')
@@ -897,14 +897,56 @@ const cutFacts = (value: ObservedBrokerState, observedTimes: readonly string[], 
 const snapshotFacts = (value: ObservedBrokerSnapshot) => {
   const accountId = value.snapshot.account.value.id
   const { orders, fills, fees } = value.snapshot.history
-  return cutFacts(
-    value,
-    [...observationTimes(value), orders.observedAt],
-    stateAccounts(value).every((id) => id === accountId) &&
-      orders.rows.every(({ value }) => value.accountId === accountId) &&
-      fills.every(({ value }) => value.accountId === accountId) &&
-      fees.every(({ value }) => value.accountId === accountId),
-  )
+  let oldestAt = Number.POSITIVE_INFINITY
+  let newestAt = Number.NEGATIVE_INFINITY
+  const visitTime = (at: string) => {
+    const ms = parseUtcMillis(at) ?? Number.NaN
+    if (Number.isNaN(ms)) {
+      oldestAt = Number.NaN
+      newestAt = Number.NaN
+      return
+    }
+    if (ms < oldestAt) oldestAt = ms
+    if (ms > newestAt) newestAt = ms
+  }
+  visitTime(value.startedAt)
+  visitTime(value.completedAt)
+  visitTime(value.observedAt)
+  visitTime(value.snapshot.account.evidence.observedAt)
+  visitTime(value.snapshot.account.value.observedAt)
+  visitTime(value.snapshot.positions.evidence.observedAt)
+  visitTime(value.configuration.evidence.observedAt)
+  visitTime(value.configuration.value.observedAt)
+  visitTime(value.openOrders.evidence.observedAt)
+  visitTime(value.recentOrders.evidence.observedAt)
+  visitTime(value.recentFills.evidence.observedAt)
+  visitTime(orders.observedAt)
+  const positions = value.snapshot.positions.value
+  for (let i = 0; i < positions.length; i++) visitTime(positions[i]!.observedAt)
+  const openOrders = value.openOrders.value
+  for (let i = 0; i < openOrders.length; i++) visitTime(openOrders[i]!.observedAt)
+  const accountMatches =
+    positions.every((row) => row.accountId === accountId) &&
+    openOrders.every((row) => row.accountId === accountId) &&
+    value.recentOrders.value.every((row) => row.accountId === accountId) &&
+    value.recentFills.value.items.every((row) => row.accountId === accountId) &&
+    orders.rows.every(({ value: row }) => row.accountId === accountId) &&
+    fills.every(({ value: row }) => row.accountId === accountId) &&
+    fees.every(({ value: row }) => row.accountId === accountId)
+  const completedAt = parseUtcMillis(value.completedAt)
+  const startedAt = parseUtcMillis(value.startedAt)
+  const observedAt = parseUtcMillis(value.observedAt)
+  return {
+    oldestAt,
+    newestAt,
+    accountMatches,
+    validChronology:
+      completedAt !== undefined &&
+      startedAt !== undefined &&
+      observedAt !== undefined &&
+      completedAt >= startedAt &&
+      observedAt === oldestAt,
+  }
 }
 
 const retainedSnapshotFactsSlot = createInternalSlot<ReturnType<typeof snapshotFacts>>(
