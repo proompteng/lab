@@ -1,4 +1,4 @@
-"""Exercise rendered Agents Shell init and runtime Git identity in local fixtures."""
+"""Exercise Agent Shell Git identity with and without checkout bootstrap."""
 
 import os
 import subprocess
@@ -9,7 +9,9 @@ from pathlib import Path
 import yaml
 
 
-def verify(rendered_path, entrypoint_path, expected_name, expected_email):
+def verify(
+    rendered_path, entrypoint_path, expected_name, expected_email, workspace_mode
+):
     documents = yaml.safe_load_all(Path(rendered_path).read_text())
     deployment = next(
         doc
@@ -26,18 +28,24 @@ def verify(rendered_path, entrypoint_path, expected_name, expected_email):
     )
     pod = deployment["spec"]["template"]["spec"]
     bootstrap = next(
-        item for item in pod["initContainers"] if item["name"] == "bootstrap-workspace"
+        (
+            c
+            for c in pod.get("initContainers", [])
+            if c["name"] == "bootstrap-workspace"
+        ),
+        None,
     )
+    assert workspace_mode in ("mounted", "bootstrap")
+    assert (bootstrap is not None) == (workspace_mode == "bootstrap")
     runtime = next(item for item in pod["containers"] if item["name"] == "agents-shell")
     identity_keys = ("AGENTS_SHELL_GIT_USER_NAME", "AGENTS_SHELL_GIT_USER_EMAIL")
     expected = dict(zip(identity_keys, (expected_name, expected_email)))
-    for container in (bootstrap, runtime):
-        actual = {
-            item["name"]: item.get("value")
-            for item in container["env"]
-            if item["name"] in identity_keys
-        }
-        assert actual == expected, (container["name"], actual, expected)
+    actual = {
+        item["name"]: item.get("value")
+        for item in runtime["env"]
+        if item["name"] in identity_keys
+    }
+    assert actual == expected, (runtime["name"], actual, expected)
 
     with tempfile.TemporaryDirectory(
         prefix="agents-shell-rendered-identity-"
@@ -50,7 +58,7 @@ def verify(rendered_path, entrypoint_path, expected_name, expected_email):
             "HOME": str(home),
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": str(home / ".gitconfig"),
-            **expected,
+            **actual,
         }
 
         def run(*args, cwd=root, env=environment):
@@ -88,19 +96,20 @@ def verify(rendered_path, entrypoint_path, expected_name, expected_email):
                 script = script.replace(original, replacement)
             return script
 
-        run(
-            "bash",
-            "-ec",
-            isolate_paths(bootstrap["args"][0]),
-            env={
-                **environment,
-                "AGENTS_SHELL_WORKSPACE_ROOT": str(root),
-                "GIT_REPOSITORY": str(seed),
-                "GIT_BRANCH": "main",
-                "GIT_TARGET_PATH": str(checkout),
-                "GIT_DEPTH": "0",
-            },
-        )
+        if bootstrap:
+            run(
+                "bash",
+                "-ec",
+                isolate_paths(bootstrap["args"][0]),
+                env={
+                    **environment,
+                    "AGENTS_SHELL_WORKSPACE_ROOT": str(root),
+                    "GIT_REPOSITORY": str(seed),
+                    "GIT_BRANCH": "main",
+                    "GIT_TARGET_PATH": str(checkout),
+                    "GIT_DEPTH": "0",
+                },
+            )
 
         # Stub unrelated runtime launch/install commands, never Git identity setup.
         bin_path = root / "bin"
@@ -121,6 +130,8 @@ def verify(rendered_path, entrypoint_path, expected_name, expected_email):
             env={
                 **environment,
                 "AGENTS_SHELL_CHECKOUT_PATH": str(checkout),
+                "AGENTS_SHELL_ORIGIN": str(seed),
+                "AGENTS_SHELL_WORKSPACE_ROOT": str(root),
                 "PATH": f"{bin_path}:{environment['PATH']}",
             },
         )
@@ -155,7 +166,7 @@ def verify(rendered_path, entrypoint_path, expected_name, expected_email):
                     identity,
                 )
         print(
-            f"Rendered init/runtime identity passed for checkout and worktree: {expected_email}"
+            f"Rendered {workspace_mode} identity passed for checkout and worktree: {expected_email}"
         )
 
 
