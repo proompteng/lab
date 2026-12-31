@@ -541,6 +541,7 @@ if [[ "\${1:-}" == build ]]; then
   mkfifo "$BAYN_REPLAY_DIR/ready"
   exit 0
 fi
+echo "\${LD_PRELOAD:-none}" >> "$BAYN_REPLAY_DIR/feed-preload"
 exec sleep 30
 `,
       { mode: 0o755 },
@@ -584,6 +585,7 @@ timeout() {
 node() {
   if [[ "$1" == *session.mjs ]]; then
     [[ -f "$1" && -s "$BAYN_REPLAY_DIR/clock.so" ]]
+    [[ "$LD_PRELOAD" == "$BAYN_REPLAY_DIR/clock.so" ]]
     local sleeper
     read -r -t 2 sleeper <> "$BAYN_REPLAY_DIR/ready" || { echo "feed did not start" >&2; return 1; }
     kill -0 "$sleeper"
@@ -653,6 +655,7 @@ node() {
       const scenarios = await lines('scenarios')
       // Cold startup moves earlier. Each process retains exactly 35 seconds after the final bar.
       expect(await lines('timing')).toEqual(scenarios.map((name) => (name === 'late:300' ? '210:245s' : '45:80s')))
+      expect(await lines('feed-preload')).toEqual(scenarios.map(() => 'none'))
       const producers = await lines('producers')
       expect(producers).toHaveLength(scenarios.length)
       for (const pid of producers) {

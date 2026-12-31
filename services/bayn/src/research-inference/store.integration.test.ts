@@ -19,7 +19,8 @@ import {
   retainedReceiptFixture,
   streamFixture,
 } from './test-support'
-import { makeResearchStore, projectResearchExpenses, researchExpensePlan, verifyResearchReceipt } from './store'
+import { makeResearchStore, projectResearchExpenses, researchExpensePlan } from './store'
+import { verifyResearchReceipt } from './verify'
 import { makeResearchRunner } from './runner'
 import { makeTigerBeetleRequestClient } from '../tigerbeetle-client'
 
