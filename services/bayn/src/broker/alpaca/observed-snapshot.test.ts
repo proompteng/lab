@@ -1,9 +1,16 @@
 import { canonicalHashV1Result } from '../../hash'
 import { describe, expect, test } from 'bun:test'
-import { Result } from 'effect'
+import { Effect, Fiber, Result } from 'effect'
 
 import { observedBrokerSnapshotFixture } from './observed-snapshot.fixture'
-import { decodeObservedBrokerSnapshot } from './observed-snapshot'
+import { freezeMaterialization, freezeMaterializationEffect, isFrozenEvidence } from '../../immutable-evidence'
+import {
+  decodeObservedBrokerSnapshot,
+  freezeVerifiedBrokerObservation,
+  freezeVerifiedBrokerObservationEffect,
+  isVerifiedImmutableBrokerSnapshot,
+  validateObservedBrokerSnapshot,
+} from './observed-snapshot'
 
 const observedAt = '2026-09-30T20:00:00.000Z'
 const fixture = (timestamp: string) => observedBrokerSnapshotFixture('test-account', observedAt, timestamp)
@@ -112,4 +119,62 @@ test('persisted broker observations retain USD crypto fee identity without admit
       }),
     ),
   ).toBe(true)
+})
+
+describe('retained broker snapshot evidence', () => {
+  test.each(['sync', 'chunked'])('%s traversal never certifies a proxy or its ancestors', async (mode) => {
+    const target = { accountId: 'test-account' }
+    const proxy = new Proxy(target, {})
+    const value = { rows: [{ value: proxy }] }
+    if (mode === 'sync') freezeMaterialization(value)
+    else await Effect.runPromise(freezeMaterializationEffect(value))
+    expect(Object.isFrozen(target)).toBe(false)
+    expect(isFrozenEvidence(proxy)).toBe(false)
+    expect(isFrozenEvidence(value.rows[0])).toBe(false)
+    expect(isFrozenEvidence(value.rows)).toBe(false)
+    expect(isFrozenEvidence(value)).toBe(false)
+  })
+
+  test('interruption cannot certify a partial snapshot or leave stale account facts on retry', async () => {
+    const source = fixture('2026-09-29T17:15:20.123Z')
+    const history = source.snapshot.history
+    const rows = Array.from({ length: 600 }, () => structuredClone(history.orders.rows[0]!))
+    const value = {
+      ...source,
+      snapshot: { ...source.snapshot, history: { ...history, orders: { ...history.orders, rows } } },
+    }
+    const rejected = () =>
+      Effect.runPromise(Effect.flip(validateObservedBrokerSnapshot(value, 'test-account', observedAt, 1000)))
+    const fiber = Effect.runFork(freezeVerifiedBrokerObservationEffect(value))
+    await Effect.runPromise(Fiber.interrupt(fiber))
+    expect(isFrozenEvidence(rows[0])).toBe(true)
+    expect(isFrozenEvidence(rows.at(-1))).toBe(false)
+    expect(isFrozenEvidence(value)).toBe(false)
+    expect(isVerifiedImmutableBrokerSnapshot(value.snapshot)).toBe(false)
+
+    Object.assign(rows.at(-1)!.value, { accountId: 'another-account' })
+    expect((await rejected()).message).toContain('account-mismatch')
+    await Effect.runPromise(freezeVerifiedBrokerObservationEffect(value))
+    expect(isVerifiedImmutableBrokerSnapshot(value.snapshot)).toBe(true)
+    expect(isFrozenEvidence(rows.at(-1))).toBe(true)
+    expect((await rejected()).message).toContain('account-mismatch')
+    expect(isVerifiedImmutableBrokerSnapshot(structuredClone(value.snapshot))).toBe(false)
+  })
+
+  test('retains the latest open-order clock independently of older history source timestamps', async () => {
+    const source = fixture('2026-09-29T17:15:20.123Z')
+    const order = source.recentOrders.value[0]!
+    const value = {
+      ...source,
+      openOrders: { ...source.openOrders, value: [order, { ...order, observedAt: '2026-09-30T20:00:00.001Z' }] },
+    }
+    freezeVerifiedBrokerObservation(value)
+    const error = await Effect.runPromise(
+      Effect.flip(validateObservedBrokerSnapshot(value, 'test-account', observedAt, 1000)),
+    )
+    expect(error.message).toContain('future-observation')
+    expect(await Effect.runPromise(validateObservedBrokerSnapshot(source, 'test-account', observedAt, 1000))).toBe(
+      source,
+    )
+  })
 })
