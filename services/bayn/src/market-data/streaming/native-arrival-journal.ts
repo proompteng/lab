@@ -67,6 +67,7 @@ export interface NativeArrivalJournalBounds {
   readonly overflow?: NativeArrivalQueueOverflowPolicy | undefined
   readonly finalizerTimeoutMs?: number | undefined
   readonly bootstrapProgressTimeoutMs?: number | undefined
+  readonly coalesceLingerMs?: number | undefined
 }
 
 export type NativeArrivalCaptureFactory = (
@@ -85,6 +86,8 @@ interface StagedArrivalBatch {
 const maxChunkUncompressedBytes = 4 * 1024 * 1024
 const maxUncompressedStagedBytes = 16 * 1024 * 1024
 const asyncCompressionConcurrency = 4
+const defaultCoalesceLingerMs = 0
+const coalesceBatchChunkThreshold = 32
 const defaultDrainMaxChunks = 256
 const defaultDrainMaxBytes = 8 * 1024 * 1024
 // Bound each fail-incomplete transaction to <= 64 chunks (2 x maxInsertBatchChunks) and <= 4 MiB compressed
@@ -143,6 +146,7 @@ export const makeNativeArrivalJournal = (
       : defaultDrainMaxBytes
     const finalizerTimeoutMs = Math.max(1, Math.floor(bounds.finalizerTimeoutMs ?? 5_000))
     const bootstrapProgressTimeoutMs = Math.max(1, Math.floor(bounds.bootstrapProgressTimeoutMs ?? 15_000))
+    const coalesceLingerMs = Math.max(0, Math.floor(bounds.coalesceLingerMs ?? defaultCoalesceLingerMs))
     const bootstrapHighWaterBytes = Math.max(1, Math.floor(bounds.queueBytes * 0.5))
     const bootstrapStagingHighWaterBytes = Math.max(1, Math.floor(maxStagedBytes * 0.5))
     const wake = yield* Queue.dropping<void>(1)
@@ -185,6 +189,7 @@ export const makeNativeArrivalJournal = (
     let stagedBytes = 0
     let stagedCompressedBytes = 0
     let nextToCompress = 0
+    let explicitFlushRequested = false
     let pacingPausedAtDurableSequence: number | undefined
     const staged: StagedArrivalBatch[] = []
     const pending: NativeArrivalChunk[] = []
@@ -424,10 +429,35 @@ export const makeNativeArrivalJournal = (
         }
       })
     const drainForClose = drain(false).pipe(Effect.catchTag('NativeArrivalCaptureError', reportFailure))
+    const shouldFlushImmediately = () =>
+      closing ||
+      appendFailed ||
+      explicitFlushRequested ||
+      failure !== undefined ||
+      pending.length >= coalesceBatchChunkThreshold ||
+      queuedBytes >= Math.min(drainMaxBytes, bounds.queueBytes)
     const worker = yield* Effect.gen(function* () {
+      const clock = yield* Clock.Clock
       while (!closing && !appendFailed) {
         yield* Queue.take(wake)
         if (closing || appendFailed) break
+        if (coalesceLingerMs > 0 && pending.length > 0 && !shouldFlushImmediately()) {
+          const deadlineMs = (yield* clock.currentTimeMillis) + coalesceLingerMs
+          while (!shouldFlushImmediately()) {
+            const remainingMs = deadlineMs - (yield* clock.currentTimeMillis)
+            if (remainingMs <= 0) break
+            const signaled = yield* Queue.take(wake).pipe(
+              Effect.as(true),
+              Effect.timeoutOrElse({
+                duration: Duration.millis(remainingMs),
+                orElse: () => Effect.succeed(false),
+              }),
+            )
+            if (!signaled) break
+          }
+        }
+        if (closing || appendFailed) break
+        explicitFlushRequested = false
         yield* drain(true)
         if (failure !== undefined && !reportedFailure) yield* reportFailure(failure)
       }
@@ -559,7 +589,14 @@ export const makeNativeArrivalJournal = (
       return undefined
     }
     return {
-      flush: buffer.withPermit(failIncomplete ? flushStaged(false) : flushBackpressure()),
+      flush: buffer.withPermit(failIncomplete ? flushStaged(false) : flushBackpressure()).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            explicitFlushRequested = true
+            Queue.offerUnsafe(wake, undefined)
+          }),
+        ),
+      ),
       paceBootstrap: ({ maxWaitMs }) =>
         Effect.suspend(() => {
           if (!failIncomplete || !isRecording() || closing || maxWaitMs <= 0) return Effect.void
