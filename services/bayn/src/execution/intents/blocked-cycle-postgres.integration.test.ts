@@ -906,6 +906,7 @@ describePostgres('PostgreSQL authority cycle recovery', () => {
               'Local Read Blocks',
             ].reduce((sum, key) => sum + Number(root[key] ?? 0), 0)
             expect(touchedBlocks).toBeLessThan(128)
+            expect(JSON.stringify(root)).toContain('autonomous_cycle_shadow_decisions_generation_idx')
             yield* sql`INSERT INTO autonomous_cycle_shadow_decisions
               SELECT ${'f'.repeat(64)}, ${'e'.repeat(64)},
                 jsonb_set(document, '{bindings,authorityGenerationHash}',
@@ -1888,6 +1889,10 @@ const seedUntouchedExpiry = Effect.gen(function* () {
     cycle_id text PRIMARY KEY, state text, decision_hash text, submission_cutoff_at timestamptz, terminal_at timestamptz
   )`
   yield* sql`CREATE TABLE autonomous_cycle_shadow_decisions (cycle_id text, decision_hash text, document jsonb)`
+  yield* sql`CREATE TABLE execution_shadow_decision_metadata (
+    cycle_id text, decision_hash text, schema_version text, mode text, authority_generation_hash text,
+    PRIMARY KEY (cycle_id, decision_hash)
+  )`
   yield* sql`CREATE TABLE authority_generations (
     generation_hash text PRIMARY KEY, account_id text, maximum text, risk_policy_hash text, strategy_name text
   )`
@@ -2213,37 +2218,45 @@ describePostgres('PostgreSQL untouched approval expiry safety', () => {
     expect(await owner.runPromise(readExpiryState)).toEqual(before)
   })
 
-  test('expires untouched approvals exactly once without order I/O and preserves manual holds', async () => {
-    await owner.runPromise(
-      Effect.gen(function* () {
-        const sql = yield* PgClient.PgClient
-        yield* sql`UPDATE authority_state SET effective = 'OBSERVE', kill_state = 'ACTIVE',
+  test.each(['projected', 'unprojected'] as const)(
+    'expires untouched approvals exactly once without order I/O and preserves manual holds: %s',
+    async (projection) => {
+      await owner.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          if (projection === 'projected')
+            yield* sql`INSERT INTO execution_shadow_decision_metadata
+            SELECT cycle_id, decision_hash, document ->> 'schemaVersion', document ->> 'mode',
+              document #>> '{bindings,authorityGenerationHash}'
+            FROM autonomous_cycle_shadow_decisions`
+          yield* sql`UPDATE authority_state SET effective = 'OBSERVE', kill_state = 'ACTIVE',
           reason = 'operator kill switch', version = 2`
-      }),
-    )
-    expect(await owner.runPromise(settleUntouchedExpiry)).toEqual({
-      blockedIntentCount: 0,
-      expiredIntentCount: 2,
-      terminalIntentCount: 2,
-    })
-    const first = await owner.runPromise(readExpiryState)
-    expect(first).toMatchObject({
-      intents: expiryFixture.intentIds.map(() => ({
-        state: 'TERMINAL',
-        terminal_outcome: 'EXPIRED',
-        state_version: 2,
-      })),
-      cycles: [{ state: 'BLOCKED' }],
-      authority: [{ effective: 'OBSERVE', kill_state: 'ACTIVE', reason: 'operator kill switch', version: 2 }],
-      events: [{ count: 0 }],
-    })
-    expect(await contender.runPromise(settleUntouchedExpiry)).toEqual({
-      blockedIntentCount: 0,
-      expiredIntentCount: 0,
-      terminalIntentCount: 2,
-    })
-    expect(await owner.runPromise(readExpiryState)).toEqual(first)
-  })
+        }),
+      )
+      expect(await owner.runPromise(settleUntouchedExpiry)).toEqual({
+        blockedIntentCount: 0,
+        expiredIntentCount: 2,
+        terminalIntentCount: 2,
+      })
+      const first = await owner.runPromise(readExpiryState)
+      expect(first).toMatchObject({
+        intents: expiryFixture.intentIds.map(() => ({
+          state: 'TERMINAL',
+          terminal_outcome: 'EXPIRED',
+          state_version: 2,
+        })),
+        cycles: [{ state: 'BLOCKED' }],
+        authority: [{ effective: 'OBSERVE', kill_state: 'ACTIVE', reason: 'operator kill switch', version: 2 }],
+        events: [{ count: 0 }],
+      })
+      expect(await contender.runPromise(settleUntouchedExpiry)).toEqual({
+        blockedIntentCount: 0,
+        expiredIntentCount: 0,
+        terminalIntentCount: 2,
+      })
+      expect(await owner.runPromise(readExpiryState)).toEqual(first)
+    },
+  )
 
   test.each(['mutation', 'order', 'fill', 'started-state'] as const)(
     'rolls back the entire cleanup when %s evidence appears after selection',

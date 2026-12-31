@@ -101,6 +101,8 @@ test('runtime migration loader preserves the retained controller cutover sequenc
     [278, 'bayn_hot_path_performance'],
     [279, 'close_binding_performance'],
     [280, 'controller_order_dedup_fast_path'],
+    [281, 'research_inference_detoast'],
+    [282, 'shadow_decision_metadata_v3'],
   ])
 })
 
