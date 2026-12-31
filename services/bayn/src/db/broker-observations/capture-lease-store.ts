@@ -34,6 +34,16 @@ import { ClosureDocumentPaths, jsonbInteger, jsonbText, jsonbTimestamptz, jsonbV
 import { brokerReconciliationVersionMatches } from '../reconciliation/risk-context'
 import type { BrokerPayloadCache } from './payload-cache'
 import {
+  HISTORY_KEY_TTL_MS,
+  HISTORY_REFRESH_INTERVAL_MS,
+  buildBrokerSnapshotEnvelopeV2,
+  encodeHistoryCoreWire,
+  extractBrokerHistoryCore,
+  historyMatchesCore,
+  shouldSplitBrokerSnapshot,
+  type BrokerHistoryCore,
+} from './snapshot-materialization'
+import {
   BrokerObservationClaimStatus,
   availableProjection,
   freshAvailableProjection,
@@ -180,11 +190,26 @@ export const makeCaptureLeaseStore = (
   cache: ValkeyCache['Service'],
 ) => {
   const { sql, accountId, sourceRevision, maximumAgeMs } = ctx
+  let lastPublishedHistory:
+    | {
+        readonly core: BrokerHistoryCore
+        readonly hash: string
+        readonly key: string
+        readonly wire: string
+        readonly wireBytes: number
+        readonly publishedAtMs: number
+      }
+    | undefined
+
+  const clearPublishedHistory = () => {
+    lastPublishedHistory = undefined
+  }
 
   const activate = (nextPollNotBeforeMs: number) =>
     runBrokerObservationStore(
       sql.withTransaction(
         Effect.gen(function* () {
+          clearPublishedHistory()
           yield* acquireExecutionWriterFence(sql)
           yield* sql`
             INSERT INTO broker_observations (account_id, source_revision, next_poll_not_before)
@@ -204,7 +229,15 @@ export const makeCaptureLeaseStore = (
     sql`
     UPDATE broker_observations SET generation = generation + 1, available = false
     WHERE account_id = ${accountId}
-  `.pipe(Effect.asVoid, Effect.ensuring(Effect.sync(payloads.advanceAndClear))),
+  `.pipe(
+      Effect.asVoid,
+      Effect.ensuring(
+        Effect.sync(() => {
+          clearPublishedHistory()
+          payloads.advanceAndClear()
+        }),
+      ),
+    ),
   )
 
   const recoverUnfinished = (captureId: string) =>
@@ -474,26 +507,92 @@ export const makeCaptureLeaseStore = (
         yield* validateObservedBrokerSnapshot(value, accountId, yield* currentUtcInstant, maximumAgeMs)
         if (value.startedAt !== ticket.startedAt)
           return yield* observationUnavailable('Broker poll start does not match its durable ticket')
-        const {
-          body: snapshotJson,
-          hash: snapshotHash,
-          byteLength: snapshotBytes,
-        } = yield* canonicalJsonWithHashV1Effect(value)
+        const nowIso = yield* currentUtcInstant
+        const nowMs = Date.parse(nowIso)
+        const ttlMs = Math.floor(maximumAgeMs - (nowMs - Date.parse(value.observedAt)))
+        let snapshotJson: string
+        let snapshotHash: string
+        let snapshotBytes: number
+        let historyWrite: { readonly key: string; readonly value: string; readonly ttlMs: number } | undefined
+        let nextPublishedHistory = lastPublishedHistory
+        let historyWireBytes = 0
+        if (shouldSplitBrokerSnapshot(value)) {
+          let historyCore: BrokerHistoryCore
+          let historyHash: string
+          let historyKey: string
+          let historyWire: string
+          if (
+            lastPublishedHistory !== undefined &&
+            historyMatchesCore(value.snapshot.history, lastPublishedHistory.core)
+          ) {
+            historyCore = lastPublishedHistory.core
+            historyHash = lastPublishedHistory.hash
+            historyKey = lastPublishedHistory.key
+            historyWire = lastPublishedHistory.wire
+            historyWireBytes = lastPublishedHistory.wireBytes
+          } else {
+            historyCore = extractBrokerHistoryCore(value.snapshot.history)
+            const encodedHistory = yield* encodeHistoryCoreWire(historyCore)
+            historyHash = encodedHistory.hash
+            historyKey = yield* Effect.fromResult(payloads.payloadKey('history', historyHash))
+            historyWire = encodedHistory.wire
+            historyWireBytes = encodedHistory.wireBytes
+          }
+          const needsHistoryWrite =
+            lastPublishedHistory === undefined ||
+            lastPublishedHistory.hash !== historyHash ||
+            nowMs - lastPublishedHistory.publishedAtMs >= HISTORY_REFRESH_INTERVAL_MS
+          if (needsHistoryWrite) {
+            historyWrite = { key: historyKey, value: historyWire, ttlMs: HISTORY_KEY_TTL_MS }
+          }
+          nextPublishedHistory = {
+            core: historyCore,
+            hash: historyHash,
+            key: historyKey,
+            wire: historyWire,
+            wireBytes: historyWireBytes,
+            publishedAtMs: needsHistoryWrite ? nowMs : lastPublishedHistory!.publishedAtMs,
+          }
+          const envelope = buildBrokerSnapshotEnvelopeV2(value, historyHash)
+          const encodedEnvelope = yield* canonicalJsonWithHashV1Effect(envelope)
+          snapshotJson = encodedEnvelope.body
+          snapshotHash = encodedEnvelope.hash
+          snapshotBytes = encodedEnvelope.byteLength
+        } else {
+          const encodedInline = yield* canonicalJsonWithHashV1Effect(value)
+          snapshotJson = encodedInline.body
+          snapshotHash = encodedInline.hash
+          snapshotBytes = encodedInline.byteLength
+        }
         if (snapshotBytes >= 65_536) yield* yieldToEventLoop
         const state = { snapshotHash, state: observedBrokerState(value) }
         const { body: stateJson, hash: stateHash, byteLength: stateBytes } = yield* canonicalJsonWithHashV1Effect(state)
-        const ttlMs = Math.floor(maximumAgeMs - (Date.parse(yield* currentUtcInstant) - Date.parse(value.observedAt)))
         yield* Effect.annotateCurrentSpan({
           'bayn.broker.snapshot_bytes': snapshotBytes,
           'bayn.broker.state_bytes': stateBytes,
+          ...(historyWireBytes > 0
+            ? {
+                'bayn.broker.history_wire_bytes': historyWireBytes,
+                'bayn.broker.history_written': historyWrite !== undefined,
+              }
+            : {}),
         })
         // Publish acknowledged immutable payloads before exposing their durable fenced references.
         const snapshotKey = yield* Effect.fromResult(payloads.payloadKey('snapshot', snapshotHash))
         const stateKey = yield* Effect.fromResult(payloads.payloadKey('state', stateHash))
-        yield* cache.putAll([
-          { key: snapshotKey, value: snapshotJson, ttlMs },
-          { key: stateKey, value: stateJson, ttlMs },
-        ])
+        const writes =
+          historyWrite === undefined
+            ? [
+                { key: snapshotKey, value: snapshotJson, ttlMs },
+                { key: stateKey, value: stateJson, ttlMs },
+              ]
+            : [
+                historyWrite,
+                { key: snapshotKey, value: snapshotJson, ttlMs },
+                { key: stateKey, value: stateJson, ttlMs },
+              ]
+        yield* cache.putAll(writes).pipe(Effect.tapError(() => Effect.sync(clearPublishedHistory)))
+        lastPublishedHistory = nextPublishedHistory
         const rows = yield* sql`
       WITH ${captureClaimCte(ticket)}, published AS (
       UPDATE broker_observations SET available = true, poll_started_at = ${value.startedAt}::timestamptz,

@@ -781,7 +781,7 @@ describe('Valkey command boundary', () => {
         Effect.gen(function* () {
           for (const writes of [
             [],
-            [valid, valid, valid],
+            [valid, valid, valid, valid],
             [valid, { ...valid, key: 'foreign:key' }],
             [valid, { ...valid, ttlMs: 0 }],
             [valid, { ...valid, value: 'x'.repeat(maximumValkeyValueLength + 1) }],

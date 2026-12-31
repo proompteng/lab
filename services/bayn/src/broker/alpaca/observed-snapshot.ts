@@ -372,7 +372,12 @@ const isValidPosition = (value: unknown, memo: FastInstantMemo): boolean =>
   isMicrosString(value['unrealizedPnlMicros']) &&
   checkUtcInstant(value['observedAt'], memo)
 
-const isValidOrderLeaf = (value: unknown, memo: FastInstantMemo, allowLegs: boolean): boolean => {
+const isValidOrderLeaf = (
+  value: unknown,
+  memo: FastInstantMemo,
+  allowLegs: boolean,
+  requireObservedAt = true,
+): boolean => {
   if (!isPlainRecord(value)) return false
   if (
     !isWellFormedString(value['accountId']) ||
@@ -389,11 +394,11 @@ const isValidOrderLeaf = (value: unknown, memo: FastInstantMemo, allowLegs: bool
     !timeInForceValues.has(value['timeInForce']) ||
     !orderStatusValues.has(value['status']) ||
     typeof value['extendedHours'] !== 'boolean' ||
-    !checkUtcInstant(value['observedAt'], memo)
+    (requireObservedAt ? !checkUtcInstant(value['observedAt'], memo) : Object.hasOwn(value, 'observedAt'))
   ) {
     return false
   }
-  let expectedKeys = 15
+  let expectedKeys = requireObservedAt ? 15 : 14
   if (Object.hasOwn(value, 'parentBrokerOrderId')) {
     if (!isWellFormedString(value['parentBrokerOrderId'])) return false
     expectedKeys++
@@ -468,7 +473,8 @@ const isValidOrderLeaf = (value: unknown, memo: FastInstantMemo, allowLegs: bool
   }
   if (allowLegs && Object.hasOwn(value, 'legs')) {
     const legs = value['legs']
-    if (!isValidArray(legs, (item) => isValidOrderLeaf(item, memo, false)) || legs.length > 2) return false
+    if (!isValidArray(legs, (item) => isValidOrderLeaf(item, memo, false, requireObservedAt)) || legs.length > 2)
+      return false
     expectedKeys++
   }
   return ownKeyCount(value) === expectedKeys
@@ -621,6 +627,54 @@ export const isValidObservedBrokerState = (value: unknown): value is typeof Obse
   return (
     isValidObserved(snapshot['account'], (inner) => isValidAccount(inner, memo), memo) &&
     isValidObserved(snapshot['positions'], (inner) => isValidArray(inner, (item) => isValidPosition(item, memo)), memo)
+  )
+}
+
+export const isValidReadEvidence = (value: unknown): boolean => isValidEvidence(value, makeFastInstantMemo())
+
+export const isValidBrokerHistoryCoreEffect = (value: unknown): Effect.Effect<boolean> =>
+  Effect.gen(function* () {
+    if (!isPlainRecord(value) || ownKeyCount(value) !== 4 || value['schemaVersion'] !== 'bayn.broker-history-core.v1') {
+      return false
+    }
+    const memo = makeFastInstantMemo()
+    if (!(yield* isValidArrayEffect(value['orders'], (item) => isValidOrderLeaf(item, memo, true, false)))) {
+      return false
+    }
+    if (!(yield* isValidArrayEffect(value['fills'], (item) => isValidFill(item, memo)))) {
+      return false
+    }
+    return yield* isValidArrayEffect(value['fees'], isValidObservedFeeActivity)
+  })
+
+export const isValidObservedBrokerEnvelopeBase = (
+  envelope: Record<string, unknown>,
+  snapshotAccount: unknown,
+  snapshotPositions: unknown,
+): boolean => {
+  const memo = makeFastInstantMemo()
+  const pendingCashFeeCount = envelope['pendingCashFeeCount']
+  return (
+    typeof pendingCashFeeCount === 'number' &&
+    Number.isSafeInteger(pendingCashFeeCount) &&
+    pendingCashFeeCount >= 0 &&
+    checkUtcInstant(envelope['startedAt'], memo) &&
+    checkUtcInstant(envelope['completedAt'], memo) &&
+    checkUtcInstant(envelope['observedAt'], memo) &&
+    isValidObserved(envelope['configuration'], (inner) => isValidConfiguration(inner, memo), memo) &&
+    isValidObserved(
+      envelope['openOrders'],
+      (inner) => isValidArray(inner, (item) => isValidOrderLeaf(item, memo, true)),
+      memo,
+    ) &&
+    isValidObserved(
+      envelope['recentOrders'],
+      (inner) => isValidArray(inner, (item) => isValidOrderLeaf(item, memo, true)),
+      memo,
+    ) &&
+    isValidObserved(envelope['recentFills'], (inner) => isValidRecentFills(inner, memo), memo) &&
+    isValidObserved(snapshotAccount, (inner) => isValidAccount(inner, memo), memo) &&
+    isValidObserved(snapshotPositions, (inner) => isValidArray(inner, (item) => isValidPosition(item, memo)), memo)
   )
 }
 
