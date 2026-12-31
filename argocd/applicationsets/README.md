@@ -13,11 +13,10 @@ The same root also owns `home-root.yaml`, which delegates the separate home repo
 `home-repo-credentials.yaml`, which generates its repository credential. A normal repository change must preserve all
 of these root-owned resources.
 
-`agents-workspace.yaml` is a separate root-owned, manually synced Application for the protected Agent Shell workspace
-claim. It tracks `main`, renders only that PVC, and does not create or manage the existing `agents` Namespace. This
-separates the storage lifecycle from the Agents image/Freight rollout; it does not change the existing Agents
-Application. Follow [the migration gates](../../docs/agents/agents-shell-workspace-migration.md) before attaching or
-copying data to the claim.
+`agents-workspace.yaml` tracks `main` and requires manual sync. It protects the `agents-shell-workspace-ssd` claim
+and the `agents-shell-ssd-cutover` snapshot in the existing `agents` namespace. The separate `agents` Application
+controls the workload rollout through Kargo. Follow the [Agent Shell recovery runbook](../../docs/agents/agents-shell-workspace-migration.md)
+before changing the workspace or restoring a snapshot.
 
 ## Normal change path
 

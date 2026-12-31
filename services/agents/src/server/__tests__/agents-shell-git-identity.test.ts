@@ -14,7 +14,7 @@ const expectedEmail = '12027037+gregkonush@users.noreply.github.com'
 
 const readYaml = (path: string) => parse(readFileSync(new URL(path, repository), 'utf8'))
 
-const runBootstrap = (overrides: Record<string, string> = {}) => {
+const prepareWorkspace = (overrides: Record<string, string> = {}) => {
   const root = mkdtempSync(join(tmpdir(), 'agents-shell-git-identity-'))
   roots.push(root)
   const home = join(root, 'home')
@@ -24,7 +24,7 @@ const runBootstrap = (overrides: Record<string, string> = {}) => {
   mkdirSync(join(root, 'scripts'))
 
   // Exercise the real Git bootstrap while isolating unrelated runtime startup.
-  for (const command of ['mkdir', 'gh', 'bun']) {
+  for (const command of ['gh', 'bun']) {
     writeFileSync(join(bin, command), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 })
   }
   writeFileSync(join(root, 'scripts/install-agents-shell-pstack.sh'), '#!/usr/bin/env bash\nexit 0\n', {
@@ -32,19 +32,40 @@ const runBootstrap = (overrides: Record<string, string> = {}) => {
   })
   writeFileSync(join(home, '.gitconfig'), '[user]\nname = Stale Identity\nemail = stale@example.invalid\n')
 
+  const checkout = join(root, 'src', 'another-repo')
+  const origin = 'https://example.org/team/another-repo.git'
   const env = {
     PATH: `${bin}:${process.env.PATH}`,
     HOME: home,
-    AGENTS_SHELL_CHECKOUT_PATH: join(root, 'src', 'another-repo'),
+    AGENTS_SHELL_CHECKOUT_PATH: checkout,
+    AGENTS_SHELL_ORIGIN: origin,
+    AGENTS_SHELL_WORKSPACE_ROOT: root,
     AGENTS_SHELL_REPO_BASE_BRANCH: 'trunk',
     GIT_CONFIG_GLOBAL: join(home, '.gitconfig'),
     GIT_CONFIG_NOSYSTEM: '1',
     ...overrides,
   }
-  execFileSync('bash', [entrypoint.pathname], { cwd: root, env, stdio: 'pipe' })
   const git = (...args: string[]) =>
     execFileSync('git', args, { cwd: root, env, encoding: 'utf8', stdio: 'pipe' }).trim()
-  return { git, root }
+  const start = () => execFileSync('bash', [entrypoint.pathname], { cwd: root, env, stdio: 'pipe' })
+  return { git, start, root, checkout, origin }
+}
+
+const prepareCheckout = (overrides: Record<string, string> = {}) => {
+  const workspace = prepareWorkspace(overrides)
+  const { git, checkout, origin } = workspace
+  git('init', '-b', 'trunk', checkout)
+  git('-C', checkout, 'remote', 'add', 'origin', origin)
+  git('-C', checkout, 'config', 'user.name', 'Stale Local')
+  git('-C', checkout, 'config', 'user.email', 'stale-local@example.invalid')
+  git('-C', checkout, 'commit', '--allow-empty', '-m', 'seed')
+  return workspace
+}
+
+const runBootstrap = (overrides: Record<string, string> = {}) => {
+  const workspace = prepareCheckout(overrides)
+  workspace.start()
+  return workspace
 }
 
 afterEach(() => {
@@ -52,16 +73,31 @@ afterEach(() => {
 })
 
 describe('agents-shell Git identity', () => {
-  it('bootstraps the configured lab author and committer over stale global identity', () => {
-    const { git } = runBootstrap(readYaml('argocd/applications/agents/values.yaml').agentsShell.env.vars)
+  it('replaces stale global and checkout identities with the configured lab author and committer', () => {
+    const { git, checkout } = runBootstrap(readYaml('argocd/applications/agents/values.yaml').agentsShell.env.vars)
 
     expect(git('config', '--global', 'user.name')).toBe(expectedName)
     expect(git('config', '--global', 'user.email')).toBe(expectedEmail)
+    expect(git('-C', checkout, 'config', '--local', 'user.name')).toBe(expectedName)
+    expect(git('-C', checkout, 'config', '--local', 'user.email')).toBe(expectedEmail)
     for (const role of ['GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT']) {
       expect(git('var', role)).toMatch(
         new RegExp(`^${expectedName} <12027037\\+gregkonush@users\\.noreply\\.github\\.com> \\d+ [+-]\\d{4}$`),
       )
     }
+  })
+
+  it('rejects a missing checkout before starting the shell', () => {
+    const { start } = prepareWorkspace()
+    expect(start).toThrow(/expected a prepared checkout/)
+  })
+
+  it.each(['url', 'pushurl'])('leaves a checkout with a mismatched origin %s untouched', (key) => {
+    const { git, checkout, start } = prepareCheckout()
+    git('-C', checkout, 'config', `remote.origin.${key}`, 'https://example.org/different.git')
+    expect(start).toThrow(/configured Git origin/)
+    expect(git('-C', checkout, 'config', '--local', 'user.name')).toBe('Stale Local')
+    expect(git('-C', checkout, 'config', '--local', 'user.email')).toBe('stale-local@example.invalid')
   })
 
   it('uses a nested checkout and refuses to infer an identity when none is configured', () => {

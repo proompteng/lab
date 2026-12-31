@@ -12,7 +12,8 @@ import {
   researchServingIdentity,
   sealResearchReceipt,
 } from './contract'
-import { researchExpensePlan, verifyResearchReceipt } from './store'
+import { researchExpensePlan } from './store'
+import { verifyResearchReceipt } from './verify'
 import { fullTokenBudgetStreamFixture, editorFixture, retainedReceiptFixture, streamFixture } from './test-support'
 
 const run = editorFixture()

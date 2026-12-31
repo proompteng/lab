@@ -10,7 +10,8 @@ import {
   type ResearchRun,
 } from './contract'
 import { inferResearch } from './client'
-import { verifyResearchReceipt, type ResearchStore } from './store'
+import type { ResearchStore } from './store'
+import { verifyResearchReceipt } from './verify'
 
 export const makeResearchRunner = (
   store: ResearchStore,
