@@ -616,13 +616,33 @@ export const makeJevBatchStore = Effect.gen(function* () {
           const saved = yield* read(batchId)
           if (saved === null) return yield* persistError('Jev batch plan is missing during finalization')
           if (saved.result !== null) return saved
-          const observations = yield* Schema.decodeUnknownEffect(
-            Schema.Tuple([Schema.Struct({ payload: Schema.Unknown })]),
+          const cachedObservationTuple = getVerifiedObservationTuple(sql, saved.plan.observationHash)
+          const pinnedObservationTupleVersion = cachedObservationTuple?.tupleVersion ?? null
+          const [observationCheck] = yield* Schema.decodeUnknownEffect(
+            Schema.Tuple([
+              Schema.Struct({
+                payload: Schema.NullOr(Schema.Unknown),
+                tuple_matches: Schema.Boolean,
+              }),
+            ]),
             strictParseOptions,
           )(
-            yield* sql`SELECT payload FROM intraday_candidate_observations WHERE content_hash = ${saved.plan.observationHash}`,
+            yield* sql`SELECT
+              CASE
+                WHEN ${pinnedObservationTupleVersion}::text IS NOT NULL
+                  AND (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) = ${pinnedObservationTupleVersion}::text
+                THEN NULL
+                ELSE observation.payload
+              END AS payload,
+              (${pinnedObservationTupleVersion}::text IS NOT NULL
+                AND (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) = ${pinnedObservationTupleVersion}::text) AS tuple_matches
+            FROM intraday_candidate_observations AS observation
+            WHERE observation.content_hash = ${saved.plan.observationHash}`,
           )
-          if ((yield* Effect.fromResult(canonicalHashV1Result(observations[0].payload))) !== saved.plan.observationHash)
+          if (
+            !observationCheck.tuple_matches &&
+            (yield* Effect.fromResult(canonicalHashV1Result(observationCheck.payload))) !== saved.plan.observationHash
+          )
             return yield* persistError('Jev batch observation bytes differ from their stored hash')
           const requested = saved.plan.candidates.flatMap((candidate) =>
             candidate.status === JevCandidatePlanStatus.Requested
@@ -635,14 +655,25 @@ export const makeJevBatchStore = Effect.gen(function* () {
               Schema.Array(
                 Schema.Struct({
                   content_hash: Sha256Schema,
-                  payload: Schema.Unknown,
+                  payload: Schema.NullOr(Schema.Unknown),
+                  tuple_matches: Schema.Boolean,
                   matching_symbols: Schema.Array(SymbolSchema),
                 }),
               ),
               strictParseOptions,
             )(
               yield* sql`
-                SELECT observation.content_hash, observation.payload,
+                SELECT observation.content_hash,
+                  CASE
+                    WHEN observation.content_hash = ${saved.plan.observationHash}
+                      AND ${pinnedObservationTupleVersion}::text IS NOT NULL
+                      AND (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) = ${pinnedObservationTupleVersion}::text
+                    THEN NULL
+                    ELSE observation.payload
+                  END AS payload,
+                  (observation.content_hash = ${saved.plan.observationHash}
+                    AND ${pinnedObservationTupleVersion}::text IS NOT NULL
+                    AND (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) = ${pinnedObservationTupleVersion}::text) AS tuple_matches,
                   ARRAY(
                     SELECT candidate.symbol
                     FROM jsonb_array_elements_text(${jsonbValue('observation.payload', ObservationPayloadPaths.manifestCandidateSymbols)}) AS candidate(symbol)
@@ -664,7 +695,10 @@ export const makeJevBatchStore = Effect.gen(function* () {
             const matched = new Set<string>()
             for (const row of rows) {
               if (row.matching_symbols.length === 0) continue
-              if ((yield* Effect.fromResult(canonicalHashV1Result(row.payload))) !== row.content_hash)
+              if (
+                !row.tuple_matches &&
+                (yield* Effect.fromResult(canonicalHashV1Result(row.payload))) !== row.content_hash
+              )
                 return yield* persistError('Jev candidate observation content differs from its committed identity')
               for (const symbol of row.matching_symbols) matched.add(symbol)
             }
@@ -1053,7 +1087,7 @@ export const settleExpiredTerminalJevBatches = (
               cycle.terminal_at > ${cursor.position.terminalAt}::timestamptz
               OR (
                 cycle.terminal_at = ${cursor.position.terminalAt}::timestamptz
-                AND plan.batch_id COLLATE "C" > ${cursor.position.batchId} COLLATE "C"
+                AND unresolved_plan.batch_id COLLATE "C" > ${cursor.position.batchId} COLLATE "C"
               )
             )`
       const rows: ReadonlyArray<{ readonly batch_id: string; readonly terminal_at: string }> =
@@ -1063,23 +1097,23 @@ export const settleExpiredTerminalJevBatches = (
         )(
           yield* sql`
           WITH metadata_candidates AS MATERIALIZED (
-            SELECT plan.batch_id, cycle.terminal_at AS terminal_at_sort,
+            SELECT unresolved_plan.batch_id, cycle.terminal_at AS terminal_at_sort,
               to_char(cycle.terminal_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS terminal_at
             FROM jev_batch_plans_unresolved AS unresolved_plan
-            JOIN jev_batch_plans AS plan ON plan.batch_id = unresolved_plan.batch_id
-            JOIN autonomous_cycles AS cycle ON cycle.cycle_id = plan.cycle_id
-            WHERE cycle.account_id = ${accountId}
+            JOIN autonomous_cycles AS cycle ON cycle.cycle_id = unresolved_plan.cycle_id
+              AND cycle.account_id = unresolved_plan.account_id
+            WHERE unresolved_plan.account_id = ${accountId}
               AND cycle.strategy_name = 'jev'
               AND cycle.state IN ('COMPLETED', 'NO_TRADE', 'BLOCKED')
               AND cycle.terminal_at IS NOT NULL
               AND NOT EXISTS (
-                SELECT 1 FROM jev_batch_results AS result WHERE result.batch_id = plan.batch_id
+                SELECT 1 FROM jev_batch_results AS result WHERE result.batch_id = unresolved_plan.batch_id
               )
               AND NOT EXISTS (
-                SELECT 1 FROM jev_inference_work AS work WHERE work.batch_id = plan.batch_id
+                SELECT 1 FROM jev_inference_work AS work WHERE work.batch_id = unresolved_plan.batch_id
               )
               ${after}
-            ORDER BY cycle.terminal_at, plan.batch_id COLLATE "C"
+            ORDER BY cycle.terminal_at, unresolved_plan.batch_id COLLATE "C"
             LIMIT ${jevTerminalBatchSettlementLimit}
           )
           SELECT batch_id, terminal_at FROM metadata_candidates
