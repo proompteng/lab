@@ -23,6 +23,7 @@ import {
 } from './protocol-features'
 import { computeCausalSessionVwap } from './annotated-chart-renderer'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { classifyV60EntrySemantics } from './v60-xenon-evidence'
 import { usesXenonVetoes } from './protocol-schema'
 import { maximumUnverifiedGap, type XenonHistory } from './xenon-history'
 import {
@@ -33,7 +34,11 @@ import {
   type XenonSignalOptions,
 } from './xenon-signals'
 import { usdToMicros, type XenonOrderSide } from '../strategy/xenon-intraday-core/signals'
-import { defaultXenonIntradayCorePolicy, isRollingXenonMinute } from '../strategy/xenon-intraday-core/policy'
+import {
+  defaultXenonIntradayCorePolicy,
+  isRollingXenonMinute,
+  xenonWaveBaseHoldMinutes,
+} from '../strategy/xenon-intraday-core/policy'
 import { canFundV60ObservedOrder, priceXenonEntry, type PricedXenonEntry } from './xenon-orders'
 import { entryCapacity } from './entry-capacity'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
@@ -132,7 +137,12 @@ import {
   type JevProtocolMaterial,
   type RetainedVisualJevProtocolSchema,
 } from './protocol'
-import { jevEntryEconomics } from './entry-economics'
+import {
+  buildV60EntryExecutionContext,
+  jevEntryEconomics,
+  jevV60EntryEconomics,
+  type V60SpreadAdmissionMode,
+} from './entry-economics'
 import { jevEntryQuoteIsFresh } from './exit'
 import {
   isSideInPostStopCooldown,
@@ -1402,11 +1412,14 @@ export const xenonV59RequestFromObservation = (
   ctx: XenonCandidateFeatureContext,
 ) => indexedXenonRequest(observation, ctx, signalIndexFor(observation.snapshot))
 
+type V60EntrySemanticsMode = 'active' | 'retained_pre_economics'
+
 const indexedXenonRequest = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   ctx: XenonCandidateFeatureContext,
   index: SignalIndex,
   precomputedOpeningHistory?: ReturnType<typeof openingHistoryFor>,
+  v60SemanticsMode: V60EntrySemanticsMode = 'active',
 ) =>
   Result.gen(function* () {
     const { symbol } = ctx.order
@@ -1422,7 +1435,20 @@ const indexedXenonRequest = (
       )
         return yield* unavailable('Observed Xenon pricing does not belong to this IEX source cut')
     }
-    const wideRecovered = (yield* jevEntryQuoteExclusion(quote)) === JevEntryExclusion.Spread
+    const isV60 = isV60PaperXenonProtocol(observation.protocol)
+    const useV60Economics = isV60 && v60SemanticsMode === 'active'
+    const entryPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
+    const baselineCap = entryPolicy.baselineFlatSpreadCapBps ?? 5
+    const bidMicros = yield* priceNumberToMicros(quote.bidPrice, 'bid', 'DOWN')
+    const askMicros = yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
+    const spreadAdmissionMode: V60SpreadAdmissionMode | undefined = useV60Economics
+      ? (askMicros - bidMicros) * 20_000n > BigInt(baselineCap) * (askMicros + bidMicros)
+        ? 'TRADE_ANCHORED_ACTIVE_TAPE_BYPASS'
+        : 'TIGHT_NATIVE'
+      : undefined
+    const v60HoldMinutes = isV60 ? ctx.order.maxHoldMinutes : undefined
+    const policyBaseHoldMinutes = useV60Economics ? xenonWaveBaseHoldMinutes(ctx.order.tag) : undefined
+    const wideRecovered = useV60Economics ? false : (yield* jevEntryQuoteExclusion(quote)) === JevEntryExclusion.Spread
     const spreadBps =
       quote.bidPrice > 0 && quote.askPrice >= quote.bidPrice
         ? ((quote.askPrice - quote.bidPrice) / ((quote.askPrice + quote.bidPrice) / 2)) * 10_000
@@ -1449,8 +1475,15 @@ const indexedXenonRequest = (
       ctx,
       wideRecovered,
       spreadBps,
-      isV60PaperXenonProtocol(observation.protocol),
+      isV60,
       observedQuote,
+      spreadAdmissionMode !== undefined && v60HoldMinutes !== undefined && policyBaseHoldMinutes !== undefined
+        ? {
+            spreadAdmissionMode,
+            effectiveHoldMinutes: v60HoldMinutes,
+            policyBaseHoldMinutes,
+          }
+        : undefined,
     )
     const openingHistory = precomputedOpeningHistory ?? openingHistoryFor(observation, ctx, index)
     if (openingHistory === null)
@@ -1624,7 +1657,42 @@ const indexedXenonRequest = (
                   candidate: candidateState,
                 }),
           }
-    const v60HoldMinutes = isV60PaperXenonProtocol(observation.protocol) ? ctx.order.maxHoldMinutes : undefined
+    const v60Economics =
+      useV60Economics && v60HoldMinutes !== undefined && policyBaseHoldMinutes !== undefined
+        ? yield* jevV60EntryEconomics({
+            feeAt: snapshot.manifest.observedAt,
+            protocol: observation.protocol,
+            symbol,
+            side: ctx.order.side,
+            bidMicros: BigInt(material.funding.bidMicros),
+            askMicros: BigInt(material.funding.askMicros),
+            capitalMicros: material.funding.capitalMicros,
+            preallocationPlannedNotionalMicros: ctx.order.notionalMicros,
+            maximumHoldingMinutes: v60HoldMinutes,
+            policyBaseHoldingMinutes: policyBaseHoldMinutes,
+          })
+        : undefined
+    if (useV60Economics && v60Economics === null) {
+      return yield* unavailable(`V60 entry economics cannot size a preallocation estimate for ${symbol}`)
+    }
+    const v60Execution =
+      useV60Economics &&
+      v60HoldMinutes !== undefined &&
+      policyBaseHoldMinutes !== undefined &&
+      spreadAdmissionMode !== undefined
+        ? yield* buildV60EntryExecutionContext({
+            feeAt: snapshot.manifest.observedAt,
+            protocol: observation.protocol,
+            symbol,
+            side: ctx.order.side,
+            tag: ctx.order.tag,
+            stopBps: ctx.stopBps,
+            observedRanking: ctx.observedRanking === true,
+            spreadAdmissionMode,
+            effectiveHoldingMinutes: v60HoldMinutes,
+            policyBaseHoldingMinutes: policyBaseHoldMinutes,
+          })
+        : undefined
     return yield* prepareEntryInferenceInput({
       ...material,
       chartSource: { ...material.chartSource, bars: built.bars },
@@ -1633,17 +1701,23 @@ const indexedXenonRequest = (
         ...(benchmarkTechnical === undefined ? {} : { benchmarkTechnical }),
         ...(v60HoldMinutes === undefined
           ? {}
-          : {
-              task: { ...material.numericalState.task, horizonMinutes: v60HoldMinutes },
-              ...(material.numericalState.entryEconomics === null
-                ? {}
-                : {
-                    entryEconomics: {
-                      ...material.numericalState.entryEconomics,
-                      maximumHoldingMinutes: v60HoldMinutes,
-                    },
-                  }),
-            }),
+          : useV60Economics
+            ? {
+                task: { ...material.numericalState.task, horizonMinutes: v60HoldMinutes },
+                ...(v60Economics === undefined ? {} : { entryEconomics: v60Economics }),
+                ...(v60Execution === undefined ? {} : { execution: v60Execution }),
+              }
+            : {
+                task: { ...material.numericalState.task, horizonMinutes: v60HoldMinutes },
+                ...(material.numericalState.entryEconomics === null
+                  ? {}
+                  : {
+                      entryEconomics: {
+                        ...material.numericalState.entryEconomics,
+                        maximumHoldingMinutes: v60HoldMinutes,
+                      },
+                    }),
+              }),
         candidate: {
           ...candidateState,
           bars1m: built.bars,
@@ -1672,6 +1746,11 @@ const buildXenonV59CandidateContext = (
   spreadBps: number,
   preserveRealTimestamps: boolean,
   observedQuote: ObservedMarketQuoteInput | undefined,
+  v60Metadata?: {
+    readonly spreadAdmissionMode: V60SpreadAdmissionMode
+    readonly effectiveHoldMinutes: number
+    readonly policyBaseHoldMinutes: number
+  },
 ): Result.Result<
   {
     readonly context: XenonV59CandidateNumericalContext
@@ -1854,6 +1933,7 @@ const buildXenonV59CandidateContext = (
         spreadBps,
         wideRecovered,
         stopBps: ctx.stopBps,
+        ...(v60Metadata === undefined ? {} : v60Metadata),
       },
     }
     return latestIexBar === undefined ? { context, bars: visibleBars } : { context, bars: visibleBars, latestIexBar }
@@ -1866,6 +1946,7 @@ const xenonV59RequestForSymbol = (
   symbol: string,
   mode: XenonV59PlanningMode = 'live',
   options?: JevTradingSignalOptions,
+  v60SemanticsMode: V60EntrySemanticsMode = 'active',
 ) => {
   const index = signalIndexFor(observation.snapshot)
   return (
@@ -1882,7 +1963,7 @@ const xenonV59RequestForSymbol = (
     Result.flatMap((contexts) => {
       const ctx = contexts.find((entry) => entry.order.symbol === symbol)
       if (ctx === undefined) return unavailable(`No Xenon v2d candidate leg for ${symbol}`)
-      return indexedXenonRequest(observation, ctx, index)
+      return indexedXenonRequest(observation, ctx, index, undefined, v60SemanticsMode)
     }),
   )
 }
@@ -1926,6 +2007,15 @@ export const reproduceJevRequestFromVerifiedObservation = (
     const isXenonEntry =
       usesXenonJevSystemOneFilter(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry
     if (isXenonEntry) {
+      if (isV60PaperXenonProtocol(observation.protocol)) {
+        const semantics = classifyV60EntrySemantics(request.request)
+        if (semantics === 'invalid') {
+          return yield* unavailable('Jev request carries invalid or mixed V60 entry economics semantics')
+        }
+        const rebuilt = xenonV59RequestForSymbol(observation, request.symbol, 'live', options, semantics)
+        if (Result.isSuccess(rebuilt) && rebuilt.success.requestHash === request.requestHash) return rebuilt.success
+        return yield* unavailable('Jev request payload differs from the reproduced trading signals and questions')
+      }
       const live = xenonV59RequestForSymbol(observation, request.symbol, 'live', options)
       if (Result.isSuccess(live) && live.success.requestHash === request.requestHash) return live.success
       if (isJevProtocolV59(observation.protocol)) {
@@ -1990,6 +2080,7 @@ const batchFromObservation = (
   xenonMode: XenonV59PlanningMode = 'live',
   options?: JevTradingSignalOptions,
   includePlanFeatureFlags = true,
+  v60SemanticsMode: V60EntrySemanticsMode = 'active',
 ) =>
   Result.gen(function* () {
     const validatedFlags =
@@ -2193,7 +2284,7 @@ const batchFromObservation = (
       }
       const finalPrepared =
         xenonJevFilter && xenonV59Context !== undefined
-          ? yield* indexedXenonRequest(observation, xenonV59Context, index, openingHistory)
+          ? yield* indexedXenonRequest(observation, xenonV59Context, index, openingHistory, v60SemanticsMode)
           : prepared
       if (finalPrepared === undefined) {
         candidates.push({
@@ -2320,10 +2411,35 @@ export const prepareJevTradingSignalBatch = (
 const legacyXenonBatchPlans = new WeakSet<PreparedJevBatchPlan>()
 export const isLegacyXenonBatchPlan = (plan: PreparedJevBatchPlan) => legacyXenonBatchPlans.has(plan)
 
+const resolveV60BatchSemanticsMode = (
+  plan: JevBatchPlan,
+  allowRetainedV60Semantics: boolean,
+): Result.Result<V60EntrySemanticsMode, JevContractError> => {
+  let detected: V60EntrySemanticsMode | undefined
+  for (const candidate of plan.candidates) {
+    if (candidate.status !== JevCandidatePlanStatus.Requested) continue
+    const kind = classifyV60EntrySemantics(candidate.request.request)
+    if (kind === 'invalid') {
+      return unavailable('Jev batch carries invalid or mixed V60 entry economics semantics')
+    }
+    if (detected === undefined) {
+      detected = kind
+    } else if (detected !== kind) {
+      return unavailable('Jev batch mixes active and retained V60 entry semantics')
+    }
+  }
+  const resolved = detected ?? 'active'
+  if (resolved === 'retained_pre_economics' && !allowRetainedV60Semantics) {
+    return unavailable('Live V60 batch requires active V60 entry economics semantics')
+  }
+  return Result.succeed(resolved)
+}
+
 const reproduceXenonCompatibleBatch = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   plan: JevBatchPlan,
   options?: JevTradingSignalOptions,
+  allowRetainedV60Semantics = true,
 ) =>
   Result.gen(function* () {
     const validatedFlags =
@@ -2362,6 +2478,10 @@ const reproduceXenonCompatibleBatch = (
         ...(validatedOptions ?? sessionReentry),
       }
     }
+    const v60SemanticsMode =
+      isV60PaperXenonProtocol(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry
+        ? yield* resolveV60BatchSemanticsMode(plan, allowRetainedV60Semantics)
+        : 'active'
     const live = yield* batchFromObservation(
       observation,
       expiresAt,
@@ -2369,6 +2489,7 @@ const reproduceXenonCompatibleBatch = (
       'live',
       effectiveOptions,
       includePlanFeatureFlags,
+      v60SemanticsMode,
     )
     if (live.plan.batchId === expectedBatchId) return live
     if (
@@ -2406,7 +2527,7 @@ export const reproducePreparedJevTradingSignalBatchEvidence = (
     const preparedPlan =
       original === null || original === (yield* signalInputsHash(options))
         ? batch.preparedPlan
-        : yield* reproduceXenonCompatibleBatch(observation, plan, options)
+        : yield* reproduceXenonCompatibleBatch(observation, plan, options, false)
     return { observation, plan, preparedPlan }
   })
 

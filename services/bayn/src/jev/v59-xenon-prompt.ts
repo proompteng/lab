@@ -1262,6 +1262,7 @@ const buildQuestionState = (
   features: XenonFeatureInputs,
   assetKey: string,
   version: XenonQuestionSetVersion,
+  signalMinute?: number,
   chartScaleLayout?: XenonChartScaleLayout,
 ) => {
   if (features.tapeContext !== undefined) {
@@ -1281,14 +1282,21 @@ const buildQuestionState = (
   if (features.taSignals !== undefined && version !== 'v60_order_flow') {
     return Result.fail(new JevContractError({ message: `Xenon ${version} rejects taSignals context` }))
   }
-  if (features.webullTape !== undefined && version !== 'v60_order_flow') {
-    return Result.fail(new JevContractError({ message: `Xenon ${version} rejects webullTape context` }))
-  }
   if (chartScaleLayout?.mode === 'split_bracket_inset' && version === 'v59') {
     return Result.fail(new JevContractError({ message: 'Xenon v59 rejects split_bracket_inset chart scale layout' }))
   }
+  if (features.webullTape !== undefined && version !== 'v60_order_flow') {
+    return Result.fail(new JevContractError({ message: `Xenon ${version} rejects webullTape context` }))
+  }
+  const v60HonestState =
+    version !== 'v59' &&
+    (features.spreadAdmissionMode !== undefined ||
+      features.effectiveHoldMinutes !== undefined ||
+      features.policyBaseHoldMinutes !== undefined)
   const stateOptions = {
     openingMomentumPairLabel: version === 'v60_order_flow',
+    v60HonestState,
+    ...(signalMinute === undefined ? {} : { signalMinute }),
     ...(chartScaleLayout === undefined ? {} : { chartScaleLayout }),
   }
   if (version === 'v59' || features.observedMarket === undefined) {
@@ -1397,6 +1405,7 @@ export const buildV59XenonJevRequestCompact = (input: {
   readonly pngBase64: string
   readonly pngHash?: string
   readonly questionSet?: XenonQuestionSetVersion
+  readonly signalMinute?: number
   readonly chartScaleLayout?: XenonChartScaleLayout
 }): Result.Result<
   {
@@ -1410,7 +1419,13 @@ export const buildV59XenonJevRequestCompact = (input: {
   Result.gen(function* () {
     const questionSet = yield* parseQuestionSet(input.questionSet)
     const { pngHash, assetKey } = yield* decodeAndVerifyPngBase64(input.pngBase64, input.pngHash)
-    const state = yield* buildQuestionState(input.features, assetKey, questionSet, input.chartScaleLayout)
+    const state = yield* buildQuestionState(
+      input.features,
+      assetKey,
+      questionSet,
+      input.signalMinute,
+      input.chartScaleLayout,
+    )
     const stateIssues: SingleStageJaggednessLintIssue[] = []
     const stateStrings = new Set<string>()
     const stateBytes = Buffer.byteLength(JSON.stringify(state), 'utf8')
@@ -1482,12 +1497,19 @@ export const buildV59XenonJevRequest = (input: {
   readonly pngHash?: string
   readonly reverseChoiceOptions?: boolean
   readonly questionSet?: XenonQuestionSetVersion
+  readonly signalMinute?: number
   readonly chartScaleLayout?: XenonChartScaleLayout
 }): Result.Result<PreparedV59XenonJevRequest, JevContractError> =>
   Result.gen(function* () {
     const questionSet = yield* parseQuestionSet(input.questionSet)
     const { pngHash, assetKey } = yield* decodeAndVerifyPngBase64(input.pngBase64, input.pngHash)
-    const state = yield* buildQuestionState(input.features, assetKey, questionSet, input.chartScaleLayout)
+    const state = yield* buildQuestionState(
+      input.features,
+      assetKey,
+      questionSet,
+      input.signalMinute,
+      input.chartScaleLayout,
+    )
     const questions = questionsForVersion(
       questionSet,
       input.features.side,
