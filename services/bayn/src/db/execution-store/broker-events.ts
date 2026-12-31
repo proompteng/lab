@@ -218,31 +218,30 @@ export const makeBrokerEventInterpreter = (
     brokerOrderIds.length === 0
       ? Effect.succeed([])
       : sql<Record<string, unknown>>`
-          WITH ranked_orders AS (
+          SELECT
+            latest.event_id, latest.content_hash, latest.broker_order_id,
+            latest.source_event_id, latest.source_sequence, latest.broker_updated_at
+          FROM (SELECT DISTINCT unnest(${brokerOrderIds}::text[]) AS broker_order_id) AS target
+          CROSS JOIN LATERAL (
             SELECT
-              observed_order.event_id,
+              event.event_id,
+              event.normalized_content_hash AS content_hash,
               observed_order.broker_order_id,
-              observed_order.broker_updated_at,
-              dense_rank() OVER (
-                PARTITION BY observed_order.broker_order_id
-                ORDER BY observed_order.broker_updated_at COLLATE "C" DESC
-              ) AS version_rank
+              event.source_event_id,
+              event.source_sequence::text AS source_sequence,
+              observed_order.broker_updated_at
             FROM orders AS observed_order
+            JOIN broker_events AS event ON event.event_id = observed_order.event_id
             WHERE observed_order.account_id = ${accountId}
-              AND observed_order.broker_order_id = ANY(${brokerOrderIds}::text[])
-          )
-          SELECT DISTINCT ON (observed_order.broker_order_id)
-            event.event_id, event.normalized_content_hash AS content_hash,
-            observed_order.broker_order_id, event.source_event_id,
-            event.source_sequence::text AS source_sequence, observed_order.broker_updated_at
-          FROM ranked_orders AS observed_order
-          JOIN broker_events AS event ON event.event_id = observed_order.event_id
-          WHERE observed_order.version_rank = 1
-            AND event.broker = ${broker}
-            AND event.account_id = ${accountId}
-            AND event.event_kind = 'ORDER'
-          ORDER BY observed_order.broker_order_id, observed_order.broker_updated_at COLLATE "C" DESC,
-            event.source_sequence DESC, event.event_id COLLATE "C" DESC
+              AND observed_order.broker_order_id = target.broker_order_id
+              AND event.broker = ${broker}
+              AND event.account_id = ${accountId}
+              AND event.event_kind = 'ORDER'
+            ORDER BY observed_order.broker_updated_at COLLATE "C" DESC,
+              event.source_sequence DESC, event.event_id COLLATE "C" DESC
+            LIMIT 1
+          ) AS latest
+          ORDER BY latest.broker_order_id
         `.pipe(Effect.flatMap(decodeCurrentOrderVersionRows))
 
   const readCompleteHistoryFingerprints = (broker: Broker, accountId: string) =>
