@@ -408,6 +408,8 @@ const settleCurrentTerminalGeneration = (sql: PgClient.PgClient, candidate: Curr
             )
           FOR UPDATE OF cycle
         ), recoverable_generation AS MATERIALIZED (
+          -- Both unbound decision lookups must match migration 0104's generation index.
+          -- Joining metadata before filtering would also scan pre-projection history.
           SELECT generation.*
           FROM current_generation AS generation
           WHERE (
@@ -435,14 +437,7 @@ const settleCurrentTerminalGeneration = (sql: PgClient.PgClient, candidate: Curr
                 )
                 AND NOT EXISTS (
                   SELECT 1 FROM autonomous_cycle_shadow_decisions AS decision
-                  LEFT JOIN execution_shadow_decision_metadata AS meta
-                    ON to_regclass('pg_temp.autonomous_cycle_shadow_decisions') IS NULL
-                   AND meta.cycle_id = decision.cycle_id
-                   AND meta.decision_hash = decision.decision_hash
-                  WHERE COALESCE(
-                    meta.authority_generation_hash,
-                    decision.document #>> '{bindings,authorityGenerationHash}'
-                  ) = generation.generation_hash
+                  WHERE decision.document #>> '{bindings,authorityGenerationHash}' = generation.generation_hash
                     AND NOT EXISTS (
                       SELECT 1 FROM settled_cycles AS cycle
                       WHERE cycle.cycle_id = decision.cycle_id AND cycle.decision_hash = decision.decision_hash
@@ -455,14 +450,7 @@ const settleCurrentTerminalGeneration = (sql: PgClient.PgClient, candidate: Curr
                 AND NOT EXISTS (
                   SELECT 1
                   FROM autonomous_cycle_shadow_decisions AS decision
-                  LEFT JOIN execution_shadow_decision_metadata AS meta
-                    ON to_regclass('pg_temp.autonomous_cycle_shadow_decisions') IS NULL
-                   AND meta.cycle_id = decision.cycle_id
-                   AND meta.decision_hash = decision.decision_hash
-                  WHERE COALESCE(
-                    meta.authority_generation_hash,
-                    decision.document #>> '{bindings,authorityGenerationHash}'
-                  ) = generation.generation_hash
+                  WHERE decision.document #>> '{bindings,authorityGenerationHash}' = generation.generation_hash
                     AND NOT EXISTS (
                       SELECT 1 FROM zero_target_cycles AS zero_target
                       WHERE zero_target.cycle_id = decision.cycle_id

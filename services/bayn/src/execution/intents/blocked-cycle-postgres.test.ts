@@ -33,7 +33,7 @@ const makeCapturedLayer = (onQuery: (query: string) => ReadonlyArray<Record<stri
   )
 
 describe('blocked-cycle postgres metadata v3 detoast avoidance', () => {
-  test('terminalizeUntouchedApproved and settleCurrentTerminalGeneration join execution_shadow_decision_metadata for all decision predicates', async () => {
+  test('uses projected fields for bound cycles and indexed generation probes for unbound decisions', async () => {
     const queries: string[] = []
     await Effect.runPromise(
       Effect.scoped(
@@ -106,10 +106,14 @@ describe('blocked-cycle postgres metadata v3 detoast avoidance', () => {
     expect(settleSql).toContain(
       'WHEN meta.metadata_version >= 3 THEN meta.submission_cutoff_at = cycle.submission_cutoff_at',
     )
-    // Every authorityGenerationHash predicate in settleCurrentTerminalGeneration must coalesce through meta.
+    // Only the two unbound lookups can use the expression index over the full decision history.
     const rawAuthMatches = settleSql!.match(/decision\.document #>> '\{bindings,authorityGenerationHash\}'/g) ?? []
     const metaAuthMatches = settleSql!.match(/meta\.authority_generation_hash,/g) ?? []
-    expect(rawAuthMatches.length).toBeGreaterThanOrEqual(5)
-    expect(metaAuthMatches.length).toBe(rawAuthMatches.length)
+    const indexedLookups =
+      settleSql!.split("WHERE decision.document #>> '{bindings,authorityGenerationHash}' = generation.generation_hash")
+        .length - 1
+    expect(rawAuthMatches).toHaveLength(5)
+    expect(metaAuthMatches).toHaveLength(3)
+    expect(indexedLookups).toBe(2)
   })
 })
