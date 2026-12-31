@@ -421,7 +421,7 @@ const project = (
               FROM system_qualification_registrations AS registration
               WHERE registration.first_open_at <= clock_timestamp() + interval '1 minute'
                 AND registration.last_close_at >= clock_timestamp() - interval '1 day'
-                AND registration.payload_text::jsonb #>> '{obligations,configuration,controllerPlanHash}' = ${status.planHash}
+                AND registration.controller_plan_hash = ${status.planHash}
             ) AS has_active_registration
         `
       }
@@ -516,14 +516,17 @@ const project = (
         }),
       )
     }),
-    // An unchanged update witnesses the preceding commit when an active qualification registration exists for this plan.
+    // Witness pending system evidence for the committed status without issuing a no-op self-UPDATE on execution_controller_status.
     Effect.tap(({ projection, needsWitness }) =>
       !needsWitness || projection._tag === 'Stale' || !executionControllerStatusHasCompletion(projection.status)
         ? Effect.void
-        : sql`UPDATE execution_controller_status SET last_receipt_hash=last_receipt_hash
-          WHERE controller_key=${projection.status.controllerKey} AND plan_hash=${projection.status.planHash}
-            AND epoch=${projection.status.epoch} AND next_sequence=${projection.status.nextSequence}
-            AND last_receipt_hash=${projection.status.lastReceiptHash}`.pipe(Effect.asVoid),
+        : sql`SELECT witness_committed_system_evidence_for_status(
+            ${projection.status.controllerKey},
+            ${projection.status.planHash},
+            ${projection.status.epoch},
+            ${projection.status.nextSequence},
+            ${projection.status.lastReceiptHash}
+          )`.pipe(Effect.asVoid),
     ),
     Effect.map(({ projection }) => projection),
     Effect.mapError((cause) => classifyCause('project', cause)),
