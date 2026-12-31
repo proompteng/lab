@@ -4251,6 +4251,80 @@ describePostgres('PostgreSQL execution persistence', () => {
     )
   })
 
+  test('completeHistory caches REST replays when both microsecond REST and nanosecond WS order versions are stored', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fence = yield* WriterFence
+        const accounting = yield* FillAccountingStore
+
+        const queriesSeen: string[] = []
+        const monitoredSql = new Proxy(sql, {
+          apply(target, receiver, argumentsList) {
+            const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, argumentsList)
+            queriesSeen.push(statement.compile()[0])
+            return statement
+          },
+        })
+        const interpreter = makeBrokerEventInterpreter(monitoredSql, fence)
+
+        const restOrders = Array.from({ length: 36 }, (_, index) => {
+          const ts = `2026-08-28T14:30:${String(index).padStart(2, '0')}.123456Z`
+          const observed = {
+            ...order(),
+            brokerOrderId: `dual-ver-order-${index}`,
+            clientOrderId: `dual-ver-client-${index}`,
+          }
+          return versionedOrderEvent(ts, observed)
+        })
+        const wsOrders = restOrders.map((restOrder, index) =>
+          versionedOrderEvent(`2026-08-28T14:30:${String(index).padStart(2, '0')}.123456789Z`, restOrder.order),
+        )
+        const fills = Array.from({ length: 4 }, (_, index) =>
+          fillEvent(`dual-ver-fill-${String(index).padStart(2, '0')}`, OrderSide.Buy, '1000000000', '100000000'),
+        )
+
+        // Persist REST microsecond rows first, then newer nanosecond WS rows (matching live production).
+        for (const item of restOrders) yield* interpreter.ingest(item)
+        for (const item of wsOrders) yield* interpreter.ingest(item)
+        for (const item of fills) {
+          yield* interpreter.ingest(item)
+          yield* accounting.accountMany([item])
+        }
+
+        const restBatch = [...restOrders, ...fills]
+        const expectedAll = new Set(restBatch.map((item) => item.sourceEventId))
+
+        // Cold batch verifies all 36 RetainEquivalentOrderVersion replays and populates the cache.
+        queriesSeen.length = 0
+        expect(yield* interpreter.completeHistory(restBatch)).toEqual(expectedAll)
+        expect(queriesSeen.some((q) => q.includes('WITH inp_orders AS MATERIALIZED'))).toBe(true)
+
+        // Normal ACCOUNT snapshot append must not invalidate the revision cache.
+        yield* interpreter.ingest(accountEvent('account:dual-ver-tick-1'))
+
+        // Warm batch hits the O(1) trigger-backed revision check with zero history scans or lateral lookups.
+        queriesSeen.length = 0
+        expect(yield* interpreter.completeHistory(restBatch)).toEqual(expectedAll)
+        expect(queriesSeen.some((q) => q.includes('AS tables_fp'))).toBe(true)
+        expect(queriesSeen.some((q) => q.includes('reconciliation_account_revisions'))).toBe(true)
+        expect(queriesSeen.some((q) => q.includes('WITH inp_orders AS MATERIALIZED'))).toBe(false)
+        expect(queriesSeen.some((q) => q.includes('CROSS JOIN LATERAL') && q.includes('AS latest'))).toBe(false)
+
+        // Tampering with an order payload under the cached sourceEventId still fails closed.
+        const firstRest = restOrders[0]!
+        const tampered: Extract<BrokerEventInput, { readonly _tag: 'Order' }> = {
+          ...firstRest,
+          order: { ...firstRest.order, filledQuantityAtoms: '500000000' },
+        }
+        const failure = yield* interpreter
+          .completeHistory([tampered, ...restOrders.slice(1), ...fills])
+          .pipe(Effect.flip)
+        expect(failure).toMatchObject({ failure: 'conflict' })
+      }),
+    )
+  })
+
   const makeTrackedReconciliationRuntime = (
     runtimeConfig: RuntimeConfig,
     applicationName: string,
