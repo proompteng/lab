@@ -25,7 +25,13 @@ try {
     await admin.deleteTopics({ topics: previous })
     for (let i = 0; i < 50 && (await admin.listTopics()).some((topic) => topics.includes(topic)); i++) await sleep(100)
   }
-  await admin.createTopics({ topics, partitions: 1, replicas: 1 })
+  await admin.createTopics({
+    topics,
+    partitions: 1,
+    replicas: 1,
+    // The broker uses real time while the producer replays a fixed session. Each scenario recreates these topics.
+    configs: [{ name: 'retention.ms', value: '-1' }],
+  })
 } finally {
   await admin.close()
 }

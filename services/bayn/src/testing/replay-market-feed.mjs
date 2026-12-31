@@ -7,9 +7,12 @@ const {
   BAYN_TEST_KAFKA_USERNAME: user,
   BAYN_TEST_KAFKA_PASSWORD: password,
 } = process.env
+// Shifting CLOCK_REALTIME in Bun makes its timers spin. Shift provider timestamps only.
+const offsetMs = Number(process.env.BAYN_REPLAY_OFFSET_SECONDS) * 1_000
+const replayNow = () => Date.now() + offsetMs
 const end = Number(process.env.BAYN_REPLAY_END_MS)
 const minute = Number(process.env.BAYN_REPLAY_MINUTE)
-assert.ok(end > Date.now() && Number.isInteger(minute) && user && password)
+assert.ok(end > replayNow() && Number.isInteger(minute) && user && password)
 
 function settings(name, keep) {
   const { data } = Bun.YAML.parse(readFileSync(`argocd/applications/torghut/${name}/configmap.yaml`, 'utf8'))
@@ -40,7 +43,7 @@ const provider = Bun.serve({
     const channel = url.pathname.match(/^\/v2\/stocks\/(quotes|trades)\/latest$/)?.[1]
     if (!channel) return new Response('unknown route', { status: 404 })
     const symbols = url.searchParams.get('symbols').split(',')
-    const time = Date.now() - 30
+    const time = replayNow() - 30
     return Response.json({
       [channel]: Object.fromEntries(symbols.map((s) => [s, tick(s, time, channel === 'trades')])),
     })
@@ -62,7 +65,7 @@ const provider = Bun.serve({
         return
       }
       socket.data.ticks = setInterval(() => {
-        const time = Date.now() - 25
+        const time = replayNow() - 25
         socket.send(
           JSON.stringify([...trades.map((s) => tick(s, time, true)), ...quotes.map((s) => tick(s, time, false))]),
         )
@@ -88,7 +91,7 @@ const provider = Bun.serve({
       }
       socket.data.pending = []
       for (let m = 0; m <= minute; m++) {
-        const untilClosed = end - (minute - m) * 60_000 + 15 - Date.now()
+        const untilClosed = end - (minute - m) * 60_000 + 15 - replayNow()
         if (untilClosed > 0) socket.data.pending.push(setTimeout(() => publish(m), untilClosed))
         else publish(m)
       }
@@ -111,7 +114,7 @@ function start(module, main, memory, env) {
     cwd: dir,
     env: {
       PATH: process.env.PATH,
-      LD_PRELOAD: process.env.LD_PRELOAD,
+      LD_PRELOAD: `${dir}/clock.so`,
       BAYN_REPLAY_OFFSET_SECONDS: process.env.BAYN_REPLAY_OFFSET_SECONDS,
       ...env,
     },

@@ -11,7 +11,7 @@ import {
   ResearchOutcome,
   researchServingIdentity,
 } from '../research-inference/contract'
-import { verifyResearchReceipt } from '../research-inference/store'
+import { verifyResearchReceipt } from '../research-inference/verify'
 import { editorFixture, streamFixture } from '../research-inference/test-support'
 import { openCodeConfiguration, openCodeConfigurationHash, openCodeModel } from './configuration'
 
