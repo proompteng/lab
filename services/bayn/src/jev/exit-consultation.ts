@@ -378,7 +378,13 @@ export const prepareJevPositionExitConsultation = (input: JevPositionExitConsult
     const history = yield* store.value
       .readPositionHistory(position)
       .pipe(Effect.timeoutOption(EXIT_ADVICE_READ_TIMEOUT))
-    if (Option.isNone(history) || !isJevExitAdviceCooldownElapsed(history.value, checkpointMinuteEndAt)) return
+    if (Option.isNone(history)) {
+      yield* Effect.logWarning('Jev exit history read timed out').pipe(
+        Effect.annotateLogs({ cycleId, symbol, checkpointMinuteEndAt }),
+      )
+      return
+    }
+    if (!isJevExitAdviceCooldownElapsed(history.value, checkpointMinuteEndAt)) return
     const query = yield* Effect.fromResult(
       jevObservationQuery(cycle, protocol, calendar, observedAt, JevPurpose.Manage, protocol.candidateSymbols),
     )
