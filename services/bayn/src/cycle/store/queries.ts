@@ -356,11 +356,12 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
         ? sql<Record<string, unknown>>`
       WITH decision_read AS MATERIALIZED (
         SELECT
-          decision_hash,
+          autonomous_cycle_shadow_decisions.decision_hash,
           guard.tuple_version,
           guard.tuple_matches,
           CASE
             WHEN guard.tuple_matches THEN ${retainedTupleDigest}::text
+            WHEN meta.document_digest IS NOT NULL THEN meta.document_digest
             ELSE encode(sha256(convert_to(document::text, 'UTF8')), 'hex')
           END AS document_digest,
           NULL::integer AS document_bytes,
@@ -369,34 +370,38 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
             ELSE document
           END AS document,
           paper_cycle_completion_evidence_matches(
-            cycle_id,
-            decision_hash,
+            autonomous_cycle_shadow_decisions.cycle_id,
+            autonomous_cycle_shadow_decisions.decision_hash,
             ${databaseClock.now}
           ) AS execution_completion_evidence_matches,
           paper_cycle_generation_is_superseded(
-            cycle_id,
-            decision_hash
+            autonomous_cycle_shadow_decisions.cycle_id,
+            autonomous_cycle_shadow_decisions.decision_hash
           ) AS execution_generation_is_superseded
         FROM autonomous_cycle_shadow_decisions
+        LEFT JOIN execution_shadow_decision_metadata AS meta
+          ON to_regclass('pg_temp.autonomous_cycle_shadow_decisions') IS NULL
+         AND meta.cycle_id = autonomous_cycle_shadow_decisions.cycle_id
+         AND meta.decision_hash = autonomous_cycle_shadow_decisions.decision_hash
         CROSS JOIN LATERAL (
           SELECT
             tv.tuple_version,
             (
               ${tupleGuardEnabled}::boolean
-              AND cycle_id = ${retainedTupleCycleId}::text
-              AND decision_hash IS NOT DISTINCT FROM ${retainedTupleDecisionHash}::text
+              AND autonomous_cycle_shadow_decisions.cycle_id = ${retainedTupleCycleId}::text
+              AND autonomous_cycle_shadow_decisions.decision_hash IS NOT DISTINCT FROM ${retainedTupleDecisionHash}::text
               AND tv.tuple_version = ${retainedTupleVersion}::text
             ) AS tuple_matches
           FROM (
             SELECT
-              tableoid::text || ':' ||
-              pg_relation_filenode(tableoid)::text || ':' ||
-              ctid::text || ':' ||
-              xmin::text || ':' ||
-              cmin::text AS tuple_version
+              autonomous_cycle_shadow_decisions.tableoid::text || ':' ||
+              pg_relation_filenode(autonomous_cycle_shadow_decisions.tableoid)::text || ':' ||
+              autonomous_cycle_shadow_decisions.ctid::text || ':' ||
+              autonomous_cycle_shadow_decisions.xmin::text || ':' ||
+              autonomous_cycle_shadow_decisions.cmin::text AS tuple_version
           ) AS tv
         ) AS guard
-        WHERE cycle_id = ${cycleId}
+        WHERE autonomous_cycle_shadow_decisions.cycle_id = ${cycleId}
       )
       SELECT
         CASE WHEN tuple_matches OR document_digest = ${retained?.digest ?? null} THEN NULL ELSE document END AS document,
@@ -412,15 +417,17 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
         : sql<Record<string, unknown>>`
       WITH decision_read AS MATERIALIZED (
         SELECT
-          decision_hash,
+          autonomous_cycle_shadow_decisions.decision_hash,
           guard.tuple_version,
           guard.tuple_matches,
           CASE
             WHEN guard.tuple_matches THEN ${retainedTupleDigest}::text
+            WHEN meta.document_digest IS NOT NULL THEN meta.document_digest
             ELSE encode(sha256(encoded.utf8_bytes), 'hex')
           END AS document_digest,
           CASE
             WHEN guard.tuple_matches THEN NULL::integer
+            WHEN meta.document_bytes IS NOT NULL THEN meta.document_bytes
             ELSE octet_length(encoded.utf8_bytes)::integer
           END AS document_bytes,
           CASE
@@ -430,32 +437,36 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
           NULL::boolean AS execution_completion_evidence_matches,
           NULL::boolean AS execution_generation_is_superseded
         FROM autonomous_cycle_shadow_decisions
+        LEFT JOIN execution_shadow_decision_metadata AS meta
+          ON to_regclass('pg_temp.autonomous_cycle_shadow_decisions') IS NULL
+         AND meta.cycle_id = autonomous_cycle_shadow_decisions.cycle_id
+         AND meta.decision_hash = autonomous_cycle_shadow_decisions.decision_hash
         CROSS JOIN LATERAL (
           SELECT
             tv.tuple_version,
             (
               ${tupleGuardEnabled}::boolean
-              AND cycle_id = ${retainedTupleCycleId}::text
-              AND decision_hash IS NOT DISTINCT FROM ${retainedTupleDecisionHash}::text
+              AND autonomous_cycle_shadow_decisions.cycle_id = ${retainedTupleCycleId}::text
+              AND autonomous_cycle_shadow_decisions.decision_hash IS NOT DISTINCT FROM ${retainedTupleDecisionHash}::text
               AND tv.tuple_version = ${retainedTupleVersion}::text
             ) AS tuple_matches
           FROM (
             SELECT
-              tableoid::text || ':' ||
-              pg_relation_filenode(tableoid)::text || ':' ||
-              ctid::text || ':' ||
-              xmin::text || ':' ||
-              cmin::text AS tuple_version
+              autonomous_cycle_shadow_decisions.tableoid::text || ':' ||
+              pg_relation_filenode(autonomous_cycle_shadow_decisions.tableoid)::text || ':' ||
+              autonomous_cycle_shadow_decisions.ctid::text || ':' ||
+              autonomous_cycle_shadow_decisions.xmin::text || ':' ||
+              autonomous_cycle_shadow_decisions.cmin::text AS tuple_version
           ) AS tv
         ) AS guard
         CROSS JOIN LATERAL (
           SELECT
             CASE
-              WHEN guard.tuple_matches THEN NULL
+              WHEN guard.tuple_matches OR (meta.document_digest IS NOT NULL AND meta.document_bytes IS NOT NULL) THEN NULL
               ELSE convert_to(document::text, 'UTF8')
             END AS utf8_bytes
         ) AS encoded
-        WHERE cycle_id = ${cycleId}
+        WHERE autonomous_cycle_shadow_decisions.cycle_id = ${cycleId}
       )
       SELECT
         CASE WHEN tuple_matches OR document_digest = ${retained?.digest ?? null} THEN NULL ELSE document END AS document,

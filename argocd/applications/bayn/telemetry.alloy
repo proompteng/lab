@@ -3,7 +3,7 @@ logging {
   format = "json"
 }
 
-// Only traces enter this bounded relay. Trading and metric exports stay independent.
+// Application traces enter here. Trading metrics bypass the relay.
 otelcol.receiver.otlp "bayn" {
   http {
     endpoint = "0.0.0.0:4318"
@@ -18,8 +18,90 @@ otelcol.processor.memory_limiter "bayn" {
   limit          = "384MiB"
   spike_limit    = "64MiB"
   output {
-    traces = [otelcol.exporter.otlphttp.tempo.input]
+    traces = [otelcol.processor.filter.bayn.input]
   }
+}
+
+// Require a confirmed 2xx response. A failed probe can have an unset span status.
+otelcol.processor.filter "bayn" {
+  error_mode = "ignore"
+  traces {
+    span = [
+      `status.code != STATUS_CODE_ERROR and attributes["error.type"] == nil and
+        (IsMatch(attributes["http.route"], "^/(livez|readyz|status-readyz|metrics|startup-ready)$") or
+         IsMatch(attributes["url.path"], "^/(livez|readyz|status-readyz|metrics|startup-ready)$")) and
+        (IsMatch(String(attributes["http.response.status_code"]), "^2[0-9]{2}$") or
+         (attributes["http.response.status_code"] == nil and IsMatch(String(attributes["http.status_code"]), "^2[0-9]{2}$")))`,
+    ]
+  }
+  output {
+    traces = [otelcol.processor.transform.bayn.input]
+  }
+}
+
+// Normalize identifiers before deriving metrics. Preserve the status from the application.
+otelcol.processor.transform "bayn" {
+  error_mode = "ignore"
+  trace_statements {
+    context = "span"
+    statements = [
+      `replace_pattern(span.name, "[0-9a-f]{64}", "{key}")`,
+      `set(span.attributes["db.system"], "postgresql") where span.attributes["db.system.name"] == "postgresql" and span.attributes["db.system"] == nil`,
+      `set(span.name, "PG execution_controller_status") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?i)\\bexecution_controller_status\\b")`,
+      `set(span.name, "PG generation_settlement") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?i)\\bcurrent_generation\\b")`,
+      `set(span.name, "PG broker_events") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?i)\\bbroker_events\\b")`,
+      `set(span.name, "PG shadow_decisions") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?i)\\b(autonomous_cycle_shadow_decisions|execution_shadow_decision_metadata)\\b")`,
+      `set(span.name, "PG autonomous_cycles") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?i)\\bautonomous_cycles\\b")`,
+      `set(span.name, "PG reconciliations") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?i)\\breconciliations\\b")`,
+      `set(span.name, "PG intents") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?i)\\bintents\\b")`,
+      `set(span.name, "PG jev_batch_plans") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?i)\\bjev_batch_(plans|results)\\b")`,
+      `set(span.name, "PG authority_state") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?i)\\bauthority_(state|generations)\\b")`,
+      `set(span.name, "PG SELECT") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?is)^\\s*select\\b")`,
+      `set(span.name, "PG INSERT") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?is)^\\s*insert\\b")`,
+      `set(span.name, "PG UPDATE") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?is)^\\s*update\\b")`,
+      `set(span.name, "PG DELETE") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?is)^\\s*delete\\b")`,
+      `set(span.name, "PG WITH") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?is)^\\s*with\\b")`,
+      `set(span.name, "PG TX") where span.name == "bayn" and span.attributes["db.query.text"] != nil and IsMatch(span.attributes["db.query.text"], "(?is)^\\s*(begin|commit|rollback|savepoint|release)\\b")`,
+      `replace_pattern(span.attributes["db.query.text"], "(?s)^(.{512}).+", "$1") where span.attributes["db.query.text"] != nil`,
+    ]
+  }
+  output {
+    traces = [
+      otelcol.exporter.otlphttp.tempo.input,
+      otelcol.connector.spanmetrics.bayn.input,
+    ]
+  }
+}
+
+otelcol.connector.spanmetrics "bayn" {
+  namespace                     = "traces.spanmetrics"
+  metrics_flush_interval        = "30s"
+  metrics_expiration            = "15m"
+  aggregation_cardinality_limit = 500
+  aggregation_temporality       = "CUMULATIVE"
+  histogram {
+    explicit {
+      buckets = ["5ms", "25ms", "100ms", "500ms", "2s", "10s"]
+    }
+  }
+  output {
+    metrics = [otelcol.exporter.prometheus.bayn.input]
+  }
+}
+
+otelcol.exporter.prometheus "bayn" {
+  forward_to = [prometheus.relabel.bayn_derived_metrics.receiver]
+}
+
+prometheus.relabel "bayn_derived_metrics" {
+  // Tag derived cumulative series with the owning relay pod so replicas never
+  // overwrite or interleave identical series in Mimir.
+  rule {
+    action       = "replace"
+    target_label = "bayn_telemetry_pod"
+    replacement  = sys.env("HOSTNAME")
+  }
+  forward_to = [prometheus.remote_write.mimir.receiver]
 }
 
 otelcol.exporter.otlphttp "tempo" {

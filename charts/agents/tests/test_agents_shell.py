@@ -61,6 +61,7 @@ class AgentsShellTest(unittest.TestCase):
     def test_minimal_mounted_checkout(self):
         docs = render({**self.workspace, "existingClaim": "product-workspace"})
         self.assertFalse(any("Role" in doc["kind"] for doc in docs))
+        self.assertFalse(any(doc["kind"] == "PersistentVolumeClaim" for doc in docs))
         pod = next(doc for doc in docs if doc["kind"] == "Deployment")["spec"][
             "template"
         ]["spec"]
@@ -87,15 +88,87 @@ class AgentsShellTest(unittest.TestCase):
         self.assertEqual(env["AGENTS_SHELL_REPO_BASE_BRANCH"], "trunk")
         self.assertNotIn("AGENTS_SHELL_GIT_USER_NAME", env)
 
-    def test_nested_bootstrap_preserves_dirty_files_and_rejects_origin_changes(self):
-        docs = render(
-            {**self.workspace, "volumeMode": "emptyDir", "bootstrap": {"enabled": True}}
+    def test_production_mounts_the_ssd_workspace_and_ephemeral_ssd_scratch(self):
+        apps = CHART.parents[1] / "argocd/applications"
+        rendered = subprocess.check_output(
+            ["kustomize", "build", "--enable-helm", str(apps / "agents")], text=True
         )
+        docs = {
+            (doc["kind"], doc["metadata"]["name"]): doc
+            for doc in yaml.safe_load_all(rendered)
+            if doc and doc["metadata"].get("namespace") == "agents"
+        }
+        deployment = docs["Deployment", "agents-shell"]["spec"]
+        self.assertEqual(deployment["replicas"], 1)
+        self.assertEqual(deployment["strategy"]["type"], "Recreate")
+        pod = deployment["template"]["spec"]
+        self.assertEqual(pod["nodeSelector"], {"network.proompteng.ai/100g": "true"})
+        self.assertNotIn("initContainers", pod)
+        container = next(c for c in pod["containers"] if c["name"] == "agents-shell")
+        self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
+        env = environment(container)
+        self.assertEqual(env["AGENTS_SHELL_WORKSPACE_ROOT"], "/workspace")
+        self.assertEqual(env["AGENTS_SHELL_CHECKOUT_PATH"], "/workspace/lab")
+        self.assertEqual(env["HOME"], "/workspace/.agents-shell/home")
+        self.assertEqual(
+            env["BUN_INSTALL_CACHE_DIR"], "/workspace/.agents-shell/bun-cache"
+        )
+        self.assertEqual(env["TMPDIR"], "/tmp")
+        mounts = {
+            mount["mountPath"]: mount["name"]
+            for mount in container["volumeMounts"]
+            if not mount.get("readOnly")
+        }
+        self.assertEqual(mounts, {"/workspace": "workspace", "/tmp": "scratch"})
+        volumes = {v["name"]: v for v in pod["volumes"]}
+        claim = "agents-shell-workspace-ssd"
+        self.assertEqual(
+            volumes["workspace"]["persistentVolumeClaim"], {"claimName": claim}
+        )
+        self.assertNotIn(("PersistentVolumeClaim", claim), docs)
+        storage = subprocess.check_output(
+            ["kustomize", "build", str(apps / "agents-workspace")], text=True
+        )
+        workspace = next(
+            doc
+            for doc in yaml.safe_load_all(storage)
+            if doc
+            and doc["kind"] == "PersistentVolumeClaim"
+            and doc["metadata"]["name"] == claim
+        )
+        self.assertEqual(workspace["metadata"]["namespace"], "agents")
+        self.assertEqual(workspace["spec"]["storageClassName"], "ssd")
+        self.assertEqual(workspace["spec"]["accessModes"], ["ReadWriteOnce"])
+        self.assertEqual(workspace["spec"]["resources"]["requests"]["storage"], "256Gi")
+        self.assertEqual(
+            workspace["metadata"]["annotations"]["argocd.argoproj.io/sync-options"],
+            "Prune=false,Delete=false",
+        )
+        scratch = volumes["scratch"]["ephemeral"]["volumeClaimTemplate"]["spec"]
+        self.assertEqual(scratch["storageClassName"], "ssd")
+        self.assertEqual(scratch["accessModes"], ["ReadWriteOnce"])
+        self.assertEqual(scratch["resources"]["requests"]["storage"], "64Gi")
+        retained = docs["PersistentVolumeClaim", "agents-shell-workspace"]
+        self.assertEqual(retained["spec"]["storageClassName"], "rook-ceph-block")
+        self.assertEqual(retained["spec"]["resources"]["requests"]["storage"], "20Gi")
+        self.assertEqual(
+            retained["metadata"]["annotations"]["argocd.argoproj.io/sync-options"],
+            "Prune=false,Delete=false",
+        )
+
+    def test_nested_bootstrap_preserves_dirty_files_and_rejects_origin_changes(self):
+        docs = render({**self.workspace, "bootstrap": {"enabled": True}})
+        claim = next(doc for doc in docs if doc["kind"] == "PersistentVolumeClaim")
         pod = next(doc for doc in docs if doc["kind"] == "Deployment")["spec"][
             "template"
         ]["spec"]
+        self.assertEqual(
+            pod["volumes"][0]["persistentVolumeClaim"]["claimName"],
+            claim["metadata"]["name"],
+        )
         init = pod["initContainers"][0]
         init_env = environment(init)
+        self.assertEqual(init_env["GIT_DEPTH"], "0")
         runtime = environment(pod["containers"][0])
         self.assertEqual(
             init_env["GIT_BRANCH"], runtime["AGENTS_SHELL_REPO_BASE_BRANCH"]
@@ -159,6 +232,8 @@ class AgentsShellTest(unittest.TestCase):
         self.assertEqual(draft.read_text(), "draft")
 
     def test_missing_or_conflicting_workspace_settings_fail(self):
+        with self.assertRaisesRegex(ValueError, "volumeMode"):
+            render({**self.workspace, "volumeMode": "emptyDir"})
         with self.assertRaisesRegex(ValueError, "repository is required"):
             render({})
         with self.assertRaisesRegex(ValueError, "inside the absolute workspace root"):
