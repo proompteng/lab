@@ -1,8 +1,37 @@
 import { describe, expect, test } from 'bun:test'
 import * as restate from '@restatedev/restate-sdk'
 
-import { formatResearchTerminalError } from './restate-research-server'
+import { Effect, Logger, References } from 'effect'
+
+import { formatResearchTerminalError, researchMetricsEndpoint } from './restate-research-server'
 import { researchCostCoverageSamples } from '../research-inference/telemetry'
+
+describe('researchMetricsEndpoint', () => {
+  test('uses the cluster endpoint only when no endpoint is configured', async () => {
+    expect(await Effect.runPromise(researchMetricsEndpoint(undefined))).toBe(
+      'http://observability-mimir-gateway.observability.svc.cluster.local/otlp/v1/metrics',
+    )
+    const configured = 'http://collector:4318/otlp/v1/metrics'
+    expect(await Effect.runPromise(researchMetricsEndpoint(configured))).toBe(configured)
+  })
+
+  test('disables metrics and logs a sanitized reason for an invalid endpoint', async () => {
+    const warnings: unknown[] = []
+    const logger = Logger.make(({ fiber, message }) => {
+      warnings.push([message, fiber.getRef(References.CurrentLogAnnotations)])
+    })
+    const endpoint = await Effect.runPromise(
+      researchMetricsEndpoint('https://invalid.example/otlp/v1/metrics?token=private-canary').pipe(
+        Effect.provide(Logger.layer([logger])),
+      ),
+    )
+    expect(endpoint).toBeUndefined()
+    expect(warnings).toHaveLength(1)
+    expect(JSON.stringify(warnings)).toContain('metrics are disabled')
+    expect(JSON.stringify(warnings)).toContain('uncredentialed HTTP(S)')
+    expect(JSON.stringify(warnings)).not.toContain('private-canary')
+  })
+})
 
 describe('formatResearchTerminalError', () => {
   test('preserves original Error cause, formatted message, and structured metadata', () => {
