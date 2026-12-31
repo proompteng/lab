@@ -1118,22 +1118,38 @@ export const readProtectionSubmit = (
       SELECT i.account_id AS "accountId", i.cycle_id AS "cycleId",
         i.authority_generation_hash AS "authorityGenerationHash",
         i.symbol, i.side, i.order_type AS "orderType", i.quantity_atoms::text AS "quantityAtoms",
-        ${jsonbValue('c.document', ClosureDocumentPaths.protectionClose)} AS "protectionClose",
-        ${jsonbInteger('c.document', ClosureDocumentPaths.maximumInputAgeMs)} AS "maximumAgeMs",
-        ${jsonbText('c.document', ClosureDocumentPaths.expiresAt)} AS "expiresAt",
+        CASE WHEN cm.cycle_id IS NOT NULL THEN cm.protection_close ELSE fb.protection_close END AS "protectionClose",
+        CASE WHEN cm.cycle_id IS NOT NULL THEN cm.maximum_input_age_ms::integer ELSE fb.maximum_age_ms END AS "maximumAgeMs",
+        CASE WHEN cm.cycle_id IS NOT NULL THEN to_char(cm.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') ELSE fb.expires_at END AS "expiresAt",
         to_char(execution_account_commit_now(i.account_id) AT TIME ZONE 'UTC',
           'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "databaseAt"
-      FROM intents i JOIN autonomous_cycle_paper_closures c USING (cycle_id)
+      FROM intents i
+      JOIN autonomous_cycle_paper_closures c USING (cycle_id)
+      LEFT JOIN execution_cycle_closure_metadata cm
+        ON cm.cycle_id = c.cycle_id
+      LEFT JOIN LATERAL (
+        SELECT
+          ${jsonbValue('c.document', ClosureDocumentPaths.protectionClose)} AS protection_close,
+          ${jsonbInteger('c.document', ClosureDocumentPaths.maximumInputAgeMs)} AS maximum_age_ms,
+          ${jsonbText('c.document', ClosureDocumentPaths.expiresAt)} AS expires_at,
+          ${jsonbValue('c.document', ClosureDocumentPaths.orderedIntentIds)} AS ordered_intent_ids,
+          ${jsonbText('c.document', ClosureDocumentPaths.strategyDecisionHash)} AS strategy_decision_hash,
+          ${jsonbText('c.document', ClosureDocumentPaths.firstDeltaRiskDecisionId)} AS first_delta_risk_decision_id,
+          ${jsonbText('c.document', ClosureDocumentPaths.protectionCloseProofId)} AS protection_close_proof_id,
+          ${jsonbText('c.document', ClosureDocumentPaths.contentHash)} AS content_hash
+        WHERE cm.cycle_id IS NULL
+        OFFSET 0
+      ) fb ON cm.cycle_id IS NULL
       WHERE i.intent_id = ${intentId} AND i.protection IS NULL AND i.order_type = 'LIMIT'
         AND i.state = ${phase === 'admission' ? IntentState.Approved : IntentState.IoStarted}
-        AND ${jsonbValue('c.document', ClosureDocumentPaths.orderedIntentIds)} = jsonb_build_array(i.intent_id)
-        AND ${jsonbText('c.document', ClosureDocumentPaths.strategyDecisionHash)} = i.decision_hash
-        AND ${jsonbText('c.document', ClosureDocumentPaths.firstDeltaRiskDecisionId)} = i.risk_decision_id
-        AND ${jsonbText('c.document', ClosureDocumentPaths.protectionCloseProofId)} = ${proofId}
+        AND (CASE WHEN cm.cycle_id IS NOT NULL THEN cm.ordered_intent_ids ELSE fb.ordered_intent_ids END) = jsonb_build_array(i.intent_id)
+        AND (CASE WHEN cm.cycle_id IS NOT NULL THEN cm.strategy_decision_hash ELSE fb.strategy_decision_hash END) = i.decision_hash
+        AND (CASE WHEN cm.cycle_id IS NOT NULL THEN cm.first_delta_risk_decision_id ELSE fb.first_delta_risk_decision_id END) = i.risk_decision_id
+        AND (CASE WHEN cm.cycle_id IS NOT NULL THEN cm.protection_proof_id ELSE fb.protection_close_proof_id END) = ${proofId}
         AND (${phase === 'admission'} OR EXISTS (
           SELECT 1 FROM mutation_events m JOIN execution_decision_admissions a USING (event_id)
           WHERE m.intent_id = i.intent_id AND m.event_type = 'SUBMIT_STARTED'
-            AND a.decision_id = ${jsonbText('c.document', ClosureDocumentPaths.contentHash)}
+            AND a.decision_id = (CASE WHEN cm.cycle_id IS NOT NULL THEN cm.close_decision_hash ELSE fb.content_hash END)
         ))
     `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(ProtectionSubmitRows, strictParseOptions)))
     if (

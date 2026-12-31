@@ -66,7 +66,7 @@ const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
       ]
     }
     if (query.includes('WITH failed AS')) state.settlements++
-    if (query.includes('WITH published AS')) {
+    if (query.includes('UPDATE broker_observations SET available = true')) {
       state.publications++
       return state.mode === 'invalidated' ? [] : [{ account_id: 'test-account' }]
     }
