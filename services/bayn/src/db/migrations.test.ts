@@ -105,6 +105,7 @@ test('runtime migration loader preserves the retained controller cutover sequenc
     [282, 'shadow_decision_metadata_v3'],
     [283, 'jev_batch_plans_unresolved_metadata'],
     [284, 'reconciliation_account_revisions'],
+    [285, 'controller_status_fast_path'],
   ])
 })
 
