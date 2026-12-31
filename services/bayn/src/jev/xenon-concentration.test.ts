@@ -2,11 +2,13 @@ import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 
 import { quantityScale } from '../quantity'
+import { planXenonProtectiveBracket, type XenonPlannedEnterOrder } from '../strategy/xenon-intraday-core/signals'
 import { decideJevEntry } from './decision'
 import { entryCapacity } from './entry-capacity'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
 import { reproduceJevTradingSignalBatchEvidence, resolveXenonV59LiveSignalOptions } from './trading-signals'
 import { heldCovariance, independentXenonChoices } from './xenon-concentration'
+import { v60PortfolioRiskPolicy } from './v47-equity-policy'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 import { selectFundedXenonBasket } from './xenon-basket'
 import { xenonTestSession } from './xenon-observed.test-support'
@@ -357,49 +359,55 @@ test('marginal covariance uses signed market value, completed common dates and b
   expect(compare(xenonHistory.with(3, { ...day, symbols: { ...rest, MSFT: { ...stats, close: 50 } } }))).toBeUndefined()
 })
 
-test('observed rolling enforces single-leg cluster cap even when peer correlation is unavailable', () => {
-  const smh = { symbol: 'SMH', side: 'LONG' } as Parameters<
-    typeof independentXenonChoices
-  >[0]['choices'][number][number]
-  const qqq = { symbol: 'QQQ', side: 'LONG' } as Parameters<
-    typeof independentXenonChoices
-  >[0]['choices'][number][number]
-  const choices = [[smh, qqq], [smh], [qqq]] as const
-  const held = new Map([['NVDA', 'LONG' as const]])
-  const policy = {
-    schemaVersion: 'bayn.jev-portfolio-risk-policy.v1' as const,
-    maxConcurrentPositions: 3,
-    maxPortfolioGrossWeightBps: 10_000,
-    maxPortfolioNetDirectionalWeightBps: 10_000,
-    maxAggregateOpenRiskBps: 200,
-    maxPerPositionWeightBps: 5_000,
-    maxSameDirectionPerCluster: 2 as const,
-    riskBudgetBps: 200,
-    hardHaltDrawdownBps: 500,
-    maxSinglePositionNotionalMicros: '100000000000',
-    maxTotalNotionalMicros: '100000000000',
-  }
-
-  // Under observed rolling (maxCoreLegsPerCluster = 1), SMH cannot stack onto held NVDA (both SEMICONDUCTORS)
-  // even when peer correlation is unavailable (peers = null), while independent cross-cluster QQQ remains allowed.
-  const observedAllowed = independentXenonChoices({
-    choices,
-    held,
-    policy,
-    peers: null,
-    originatingMinute: 61,
-    observedQuality: () => 100n,
-  })
-  expect(observedAllowed).toEqual([[qqq]])
-
-  // Under static ranking (observedQuality = undefined), policy.maxSameDirectionPerCluster (2) still governs.
-  const staticAllowed = independentXenonChoices({
-    choices,
-    held,
-    policy,
-    peers: null,
-    originatingMinute: 61,
-    observedQuality: undefined,
-  })
-  expect(staticAllowed).toEqual([[smh, qqq], [smh], [qqq]])
-})
+test.each(['LONG', 'SHORT'] as const)(
+  'observed rolling caps held and newly admitted %s legs by cluster when peer correlation is unavailable',
+  (side) => {
+    const leg = (symbol: string): XenonPlannedEnterOrder => ({
+      action: 'ENTER',
+      symbol,
+      side,
+      tag: symbol === 'QQQ' ? 'P2_MID_ETF' : 'P2_MID_SEMI',
+      notionalUsd: 10_000,
+      notionalMicros: 10_000_000_000n,
+      stopPrice: side === 'LONG' ? 98.5 : 101.5,
+      maxHoldMinutes: 119,
+      bracketMicros: planXenonProtectiveBracket({
+        symbol,
+        side,
+        refPriceMicros: 100_000_000n,
+        stopBps: 150,
+        stopLimitSlippageBps: 25,
+        entryLimitSlippageBps: 10,
+        safetyTakeProfitBps: 450,
+      })!,
+    })
+    const smh = leg('SMH')
+    const nvda = leg('NVDA')
+    const qqq = leg('QQQ')
+    const input = {
+      choices: [[smh, qqq], [smh], [qqq]],
+      held: new Map([['NVDA', side]]),
+      policy: v60PortfolioRiskPolicy,
+      peers: null,
+      originatingMinute: 61,
+      observedQuality: () => 100n,
+    }
+    expect(independentXenonChoices(input)).toEqual([[qqq]])
+    expect(independentXenonChoices({ ...input, observedQuality: undefined })).toEqual(input.choices)
+    expect(
+      independentXenonChoices({
+        ...input,
+        held: new Map(),
+        choices: [
+          [smh, nvda],
+          [nvda, smh],
+          [smh, qqq],
+          [nvda, qqq],
+        ],
+      }),
+    ).toEqual([
+      [smh, qqq],
+      [nvda, qqq],
+    ])
+  },
+)
