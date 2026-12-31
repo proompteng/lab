@@ -1821,7 +1821,11 @@ describe('Jev exit advice integration with position protection', () => {
     expect(jevCalls).toBe(1)
   })
 
-  const runExitPair = async (intcZone: 'FAILED_TRADE' | 'SUSTAINED_WINNER', delayMs: number) => {
+  const runExitPair = async (
+    intcZone: 'FAILED_TRADE' | 'SUSTAINED_WINNER',
+    delayMs: number,
+    urgentIntc?: 'EXIT' | 'HOLD',
+  ) => {
     const nflx = await buildScenario({
       accountId: 'v60-exit-advice-shared-snap',
       symbol: 'NFLX',
@@ -1834,7 +1838,7 @@ describe('Jev exit advice integration with position protection', () => {
     const entryAt = '2026-09-04T16:00:00.000Z'
     const checkAt = '2026-09-04T16:58:10.000Z'
     // The NFLX quote is still actionable, but waiting out PostgreSQL's full history timeout would age it out.
-    const nflxQuoteAt = delayMs ? '2026-09-04T16:58:05.000Z' : checkAt
+    const nflxQuoteAt = delayMs && !urgentIntc ? '2026-09-04T16:58:05.000Z' : checkAt
     const nflxPlan = nflx.plan
     const intcPlan = {
       ...nflxPlan,
@@ -2057,7 +2061,7 @@ describe('Jev exit advice integration with position protection', () => {
                 askPrice: intcLast + 0.01,
                 bidSize: 500,
                 askSize: 500,
-                eventAt: checkAt,
+                eventAt: urgentIntc ? '2026-09-04T16:58:03.000Z' : checkAt,
                 ingestedAt: checkAt,
               }
             }
@@ -2082,11 +2086,15 @@ describe('Jev exit advice integration with position protection', () => {
           } else {
             yield* Deferred.await(bothHistoryStarted)
           }
-          if (pos.symbol === 'INTC' && delayMs > 0) yield* Effect.sleep(delayMs)
-          const result = yield* adviceDb.store.readPositionHistory(pos)
-          activeHistoryReads -= 1
-          return result
-        }),
+          if (pos.symbol === (urgentIntc ? 'NFLX' : 'INTC') && delayMs > 0) yield* Effect.sleep(delayMs)
+          return yield* adviceDb.store.readPositionHistory(pos)
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              activeHistoryReads -= 1
+            }),
+          ),
+        ),
     }
 
     const consultedSymbols: string[] = []
@@ -2101,7 +2109,7 @@ describe('Jev exit advice integration with position protection', () => {
           consultedSymbols.push(sym)
           consultationDelays.push(Date.parse(evaluatedAt) - Date.parse(checkAt))
           const raw =
-            sym === 'INTC' && intcZone === 'FAILED_TRADE'
+            sym === 'INTC' && intcZone === 'FAILED_TRADE' && urgentIntc !== 'EXIT'
               ? makeRawAdviceResponse(request, {
                   regime: {
                     favorable_continuation: 0.75,
@@ -2167,6 +2175,8 @@ describe('Jev exit advice integration with position protection', () => {
           closeExpiresAt: nflx.fx.cycle.window.executionCloseAt,
         }).pipe(Effect.forkChild)
         yield* Deferred.await(bothHistoryStarted)
+        // Let the ready position finish its shared snapshot before advancing the slow reader.
+        yield* Effect.yieldNow
         if (delayMs > 0) yield* TestClock.adjust(delayMs)
         return yield* Fiber.join(pass)
       }).pipe(
@@ -2194,9 +2204,14 @@ describe('Jev exit advice integration with position protection', () => {
     )
 
     expect(maxConcurrentHistoryReads).toBe(2)
+    expect(activeHistoryReads).toBe(0)
     expect(contextSnapshotLoads).toBe(1)
     expect(adviceDb.claimedSlots.size).toBe(consultedSymbols.length)
-    expect(cancels).toEqual([`${nflx.protective[0]!.intent.intentId}:${nflxOrders.profit.brokerOrderId}`])
+    expect(cancels).toEqual([
+      urgentIntc === 'EXIT'
+        ? `${intcEntryIntent.intentId}:${intcProfit.brokerOrderId}`
+        : `${nflx.protective[0]!.intent.intentId}:${nflxOrders.profit.brokerOrderId}`,
+    ])
     return { consultedSymbols, consultationDelays }
   }
 
@@ -2209,5 +2224,21 @@ describe('Jev exit advice integration with position protection', () => {
     const { consultedSymbols, consultationDelays } = await runExitPair('SUSTAINED_WINNER', delayMs)
     expect(consultedSymbols).toEqual(['NFLX'])
     expect(consultationDelays[0]).toBeLessThan(1000)
+  })
+
+  test.each([0, 500, 501, 750, 5_000])(
+    'uses the deeper INTC loss before its quote runs out with a %i ms NFLX delay',
+    async (delayMs) => {
+      // A seven-second-old quote leaves only 500 ms above the broker reserve and minimum inference budget.
+      const { consultedSymbols, consultationDelays } = await runExitPair('FAILED_TRADE', delayMs, 'EXIT')
+      expect(consultedSymbols).toEqual(['INTC'])
+      expect(consultationDelays).toEqual([0])
+    },
+  )
+
+  test('keeps the second read available when an urgent INTC consultation returns HOLD', async () => {
+    const { consultedSymbols, consultationDelays } = await runExitPair('FAILED_TRADE', 501, 'HOLD')
+    expect(consultedSymbols).toEqual(['INTC', 'NFLX'])
+    expect(consultationDelays).toEqual([0, 501])
   })
 })

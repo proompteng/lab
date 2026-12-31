@@ -1,4 +1,4 @@
-import { Duration, Effect, Exit, Option, Redacted, Result, Schema } from 'effect'
+import { Duration, Effect, Exit, Latch, Option, Redacted, Result, Schema } from 'effect'
 import { compareCodePoint } from '../compare'
 import type { AutonomousCycle } from '../cycle/model'
 import type { OperationalError } from '../errors'
@@ -373,8 +373,7 @@ export const prepareJevPositionExitConsultation = (input: JevPositionExitConsult
         }
       }
     }
-    // All candidates must finish preparation before dispatch. A slow history read must
-    // not consume a sibling's quote lifetime or bypass this position's cooldown.
+    // A missing history cannot authorize a claim or bypass the position cooldown.
     const history = yield* store.value
       .readPositionHistory(position)
       .pipe(Effect.timeoutOption(EXIT_ADVICE_READ_TIMEOUT))
@@ -484,6 +483,63 @@ export const prepareJevPositionExitConsultation = (input: JevPositionExitConsult
   )
 
 type PreparedExit = NonNullable<Effect.Success<ReturnType<typeof prepareJevPositionExitConsultation>>>
+
+// Read concurrently but keep exactly one consumer for claims and broker actions. Rank all
+// available positions before a slow sibling can consume the last usable quote or hold budget.
+export const makeJevExitConsultationQueue = <A>(
+  candidates: readonly A[],
+  toInput: (candidate: A) => JevPositionExitConsultationInput,
+) =>
+  Effect.gen(function* () {
+    const changed = yield* Latch.make()
+    const ready: { candidate: A; prepared: PreparedExit }[] = []
+    let complete: Exit.Exit<void> | undefined
+    yield* Effect.forEach(
+      candidates,
+      (candidate) =>
+        Effect.gen(function* () {
+          const prepared = yield* prepareJevPositionExitConsultation(toInput(candidate))
+          if (prepared === undefined) return
+          ready.push({ candidate, prepared })
+          yield* changed.open
+        }),
+      { concurrency: 4, discard: true },
+    ).pipe(
+      Effect.onExit((exit) => {
+        complete = exit
+        return changed.open
+      }),
+      Effect.forkScoped,
+    )
+    const next = Effect.gen(function* () {
+      while (true) {
+        yield* changed.close
+        if (complete !== undefined) {
+          yield* complete
+          break
+        }
+        if (ready.length === 0) {
+          yield* changed.await
+          continue
+        }
+        const now = Date.parse(yield* currentUtcInstant)
+        // Reserve one read interval for the claim, without spending either the broker
+        // reserve or the minimum inference budget waiting for another position.
+        const slack =
+          Math.min(
+            ...ready.map(({ prepared }) =>
+              Math.min(
+                prepared.remaining(now) - JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS,
+                prepared.input.beforeMs - now - JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS,
+              ),
+            ),
+          ) - Duration.toMillis(EXIT_ADVICE_READ_TIMEOUT)
+        if (slack <= 0 || Option.isNone(yield* changed.await.pipe(Effect.timeoutOption(Duration.millis(slack))))) break
+      }
+      return ready.sort((a, b) => compareJevExitUrgency(a.prepared.facts, b.prepared.facts)).shift()
+    })
+    return { next }
+  })
 
 export const executeJevPositionExitConsultation = (prepared: PreparedExit) =>
   Effect.gen(function* () {

@@ -57,10 +57,9 @@ import { instrumentMarket, MarketKind } from '../instruments'
 import { regularEquitySessionCloseAt } from '../market-hours'
 import { canonicalHashV1Result } from '../hash'
 import {
-  compareJevExitUrgency,
   executeJevPositionExitConsultation,
   makeJevExitContextLoader,
-  prepareJevPositionExitConsultation,
+  makeJevExitConsultationQueue,
 } from '../jev/exit-consultation'
 import { JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS, JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS } from '../jev/exit-advice'
 import type { JevPositionHold } from '../jev/hold'
@@ -1781,27 +1780,22 @@ export const advancePositionProtection = (request: {
                       Date.parse(candidate.holdDeadlineAt ?? request.closeExpiresAt),
                     )
                     return candidateBeforeMs - prepNowMs >= JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS
-                      ? [{ candidate, candidateBeforeMs }]
+                      ? [{ ...candidate, beforeMs: candidateBeforeMs }]
                       : []
                   })
-            const preparedResults = yield* Effect.forEach(
-              eligibleCandidates,
-              ({ candidate, candidateBeforeMs }) =>
-                prepareJevPositionExitConsultation({
-                  cycle,
-                  hold: candidate.hold,
-                  calendar,
-                  marketData,
-                  beforeMs: candidateBeforeMs,
-                  loadContextSnapshot: loadSharedExitAdviceContext,
-                  passDeadlineMs: earliestHoldDeadlineMs,
-                }).pipe(Effect.map((prepared) => (prepared === undefined ? undefined : { candidate, prepared }))),
-              { concurrency: 4 },
-            )
-            const prioritizedConsultations = preparedResults
-              .filter((entry): entry is NonNullable<typeof entry> => entry !== undefined)
-              .toSorted((left, right) => compareJevExitUrgency(left.prepared.facts, right.prepared.facts))
-            for (const { candidate, prepared } of prioritizedConsultations) {
+            const consultations = yield* makeJevExitConsultationQueue(eligibleCandidates, (candidate) => ({
+              cycle,
+              hold: candidate.hold,
+              calendar,
+              marketData,
+              beforeMs: candidate.beforeMs,
+              loadContextSnapshot: loadSharedExitAdviceContext,
+              passDeadlineMs: earliestHoldDeadlineMs,
+            }))
+            while (true) {
+              const next = yield* consultations.next
+              if (next === undefined) break
+              const { candidate, prepared } = next
               const candidateNowMs = Date.parse(yield* currentUtcInstant)
               if (earliestHoldDeadlineMs - candidateNowMs < JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS) break
               if (prepared.input.beforeMs - candidateNowMs < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS) continue
@@ -1867,6 +1861,7 @@ export const advancePositionProtection = (request: {
     }
     return { _tag: 'Step', step: { _tag: 'Complete', observedAt } } as const
   }).pipe(
+    Effect.scoped,
     Effect.mapError((cause) =>
       cause instanceof CycleRunnerError
         ? cause
