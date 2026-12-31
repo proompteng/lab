@@ -89,12 +89,16 @@ const terminalizeUntouchedApproved = (sql: PgClient.PgClient, candidate: Blocked
               JOIN autonomous_cycle_shadow_decisions AS decision
                 ON decision.cycle_id = cycle.cycle_id
                AND decision.decision_hash = cycle.decision_hash
+              LEFT JOIN execution_shadow_decision_metadata AS meta
+                ON to_regclass('pg_temp.autonomous_cycle_shadow_decisions') IS NULL
+               AND meta.cycle_id = decision.cycle_id
+               AND meta.decision_hash = decision.decision_hash
               WHERE cycle.cycle_id = ${input.cycleId}
                 AND cycle.state = 'BLOCKED'
                 AND cycle.terminal_at <= ${input.observedAt}
-                AND decision.document ->> 'schemaVersion' = 'bayn.paper-cycle-decision.v2'
-                AND decision.document ->> 'mode' = 'PAPER'
-                AND decision.document #>> '{bindings,authorityGenerationHash}' = ${input.authorityGenerationHash}
+                AND COALESCE(meta.schema_version, decision.document ->> 'schemaVersion') = 'bayn.paper-cycle-decision.v2'
+                AND COALESCE(meta.mode, decision.document ->> 'mode') = 'PAPER'
+                AND COALESCE(meta.authority_generation_hash, decision.document #>> '{bindings,authorityGenerationHash}') = ${input.authorityGenerationHash}
               FOR UPDATE OF cycle
             ), terminalized AS (
               UPDATE intents AS intent
@@ -233,18 +237,21 @@ const settleCurrentTerminalGeneration = (sql: PgClient.PgClient, candidate: Curr
         ), blocked_cycle_ids AS MATERIALIZED (
           SELECT cycle.cycle_id
           FROM current_generation AS generation
+          JOIN autonomous_cycles AS cycle
+            ON cycle.account_id = generation.account_id
           JOIN autonomous_cycle_shadow_decisions AS decision
-            ON decision.document #>> '{bindings,authorityGenerationHash}' = generation.generation_hash
+            ON decision.cycle_id = cycle.cycle_id
+           AND decision.decision_hash = cycle.decision_hash
           LEFT JOIN execution_shadow_decision_metadata AS meta
             ON to_regclass('pg_temp.autonomous_cycle_shadow_decisions') IS NULL
            AND meta.cycle_id = decision.cycle_id
            AND meta.decision_hash = decision.decision_hash
-          JOIN autonomous_cycles AS cycle
-            ON cycle.cycle_id = decision.cycle_id
-           AND cycle.decision_hash = decision.decision_hash
-           AND cycle.account_id = generation.account_id
           WHERE cycle.state = 'BLOCKED'
             AND cycle.terminal_at <= ${input.observedAt}::timestamptz
+            AND COALESCE(
+              meta.authority_generation_hash,
+              decision.document #>> '{bindings,authorityGenerationHash}'
+            ) = generation.generation_hash
             AND (
               NOT generation.requires_blocked_cycle
               OR cycle.terminal_at >= generation.restricted_at
@@ -330,19 +337,40 @@ const settleCurrentTerminalGeneration = (sql: PgClient.PgClient, candidate: Curr
             AND cycle.terminal_at <= ${input.observedAt}::timestamptz
             AND COALESCE(meta.schema_version, decision.document ->> 'schemaVersion') = 'bayn.paper-cycle-decision.v2'
             AND COALESCE(meta.mode, decision.document ->> 'mode') = 'PAPER'
-            AND decision.document #>> '{bindings,authorityGenerationHash}' = generation.generation_hash
+            AND COALESCE(
+              meta.authority_generation_hash,
+              decision.document #>> '{bindings,authorityGenerationHash}'
+            ) = generation.generation_hash
             AND COALESCE(meta.account_id, decision.document #>> '{bindings,accountId}') = cycle.account_id
             AND COALESCE(meta.strategy_name, decision.document #>> '{bindings,strategyName}') = cycle.strategy_name
             AND COALESCE(meta.dispatchable, (decision.document -> 'dispatchable' = 'true'::jsonb))
             AND COALESCE(NOT meta.has_risk_block, decision.document -> 'riskBlock' IS NULL)
             AND COALESCE(meta.target_plan_status, decision.document #>> '{targetPlan,status}') = 'NO_TRADE'
             AND COALESCE(meta.ordered_intent_ids, decision.document -> 'orderedIntentIds') = '[]'::jsonb
-            AND decision.document #> '{targetPlan,intentTargets}' = '[]'::jsonb
-            AND decision.document #>> '{bindings,cycleId}' = cycle.cycle_id
-            AND decision.document #>> '{bindings,qualificationRunId}' = cycle.qualification_run_id
-            AND decision.document #>> '{bindings,strategyProtocolHash}' = cycle.strategy_protocol_hash
-            AND decision.document #>> '{bindings,snapshotId}' = cycle.snapshot_id
-            AND (decision.document ->> 'submissionCutoffAt')::timestamptz = cycle.submission_cutoff_at
+            AND CASE
+              WHEN meta.metadata_version >= 3 THEN COALESCE(meta.target_plan_intent_targets_empty, false)
+              ELSE decision.document #> '{targetPlan,intentTargets}' = '[]'::jsonb
+            END
+            AND CASE
+              WHEN meta.metadata_version >= 3 THEN meta.bindings_cycle_id = cycle.cycle_id
+              ELSE decision.document #>> '{bindings,cycleId}' = cycle.cycle_id
+            END
+            AND CASE
+              WHEN meta.metadata_version >= 3 THEN meta.bindings_qualification_run_id = cycle.qualification_run_id
+              ELSE decision.document #>> '{bindings,qualificationRunId}' = cycle.qualification_run_id
+            END
+            AND CASE
+              WHEN meta.metadata_version >= 3 THEN meta.bindings_strategy_protocol_hash = cycle.strategy_protocol_hash
+              ELSE decision.document #>> '{bindings,strategyProtocolHash}' = cycle.strategy_protocol_hash
+            END
+            AND CASE
+              WHEN meta.metadata_version >= 3 THEN meta.bindings_snapshot_id = cycle.snapshot_id
+              ELSE decision.document #>> '{bindings,snapshotId}' = cycle.snapshot_id
+            END
+            AND CASE
+              WHEN meta.metadata_version >= 3 THEN meta.submission_cutoff_at = cycle.submission_cutoff_at
+              ELSE (decision.document ->> 'submissionCutoffAt')::timestamptz = cycle.submission_cutoff_at
+            END
             AND decision.created_at >= cycle.created_at
             AND decision.created_at >= cycle.submission_open_at
             AND decision.created_at <= cycle.updated_at
@@ -355,10 +383,17 @@ const settleCurrentTerminalGeneration = (sql: PgClient.PgClient, candidate: Curr
           JOIN autonomous_cycle_shadow_decisions AS decision
             ON decision.cycle_id = cycle.cycle_id
            AND decision.decision_hash = cycle.decision_hash
+          LEFT JOIN execution_shadow_decision_metadata AS meta
+            ON to_regclass('pg_temp.autonomous_cycle_shadow_decisions') IS NULL
+           AND meta.cycle_id = decision.cycle_id
+           AND meta.decision_hash = decision.decision_hash
           WHERE generation.requires_blocked_cycle
             AND cycle.state IN ('COMPLETED', 'NO_TRADE')
             AND cycle.terminal_at <= ${input.observedAt}::timestamptz
-            AND decision.document #>> '{bindings,authorityGenerationHash}' = generation.generation_hash
+            AND COALESCE(
+              meta.authority_generation_hash,
+              decision.document #>> '{bindings,authorityGenerationHash}'
+            ) = generation.generation_hash
             AND (
               (cycle.state = 'COMPLETED' AND paper_cycle_completion_evidence_matches(
                 cycle.cycle_id, cycle.decision_hash, ${input.observedAt}::timestamptz
@@ -400,7 +435,14 @@ const settleCurrentTerminalGeneration = (sql: PgClient.PgClient, candidate: Curr
                 )
                 AND NOT EXISTS (
                   SELECT 1 FROM autonomous_cycle_shadow_decisions AS decision
-                  WHERE decision.document #>> '{bindings,authorityGenerationHash}' = generation.generation_hash
+                  LEFT JOIN execution_shadow_decision_metadata AS meta
+                    ON to_regclass('pg_temp.autonomous_cycle_shadow_decisions') IS NULL
+                   AND meta.cycle_id = decision.cycle_id
+                   AND meta.decision_hash = decision.decision_hash
+                  WHERE COALESCE(
+                    meta.authority_generation_hash,
+                    decision.document #>> '{bindings,authorityGenerationHash}'
+                  ) = generation.generation_hash
                     AND NOT EXISTS (
                       SELECT 1 FROM settled_cycles AS cycle
                       WHERE cycle.cycle_id = decision.cycle_id AND cycle.decision_hash = decision.decision_hash
@@ -413,7 +455,14 @@ const settleCurrentTerminalGeneration = (sql: PgClient.PgClient, candidate: Curr
                 AND NOT EXISTS (
                   SELECT 1
                   FROM autonomous_cycle_shadow_decisions AS decision
-                  WHERE decision.document #>> '{bindings,authorityGenerationHash}' = generation.generation_hash
+                  LEFT JOIN execution_shadow_decision_metadata AS meta
+                    ON to_regclass('pg_temp.autonomous_cycle_shadow_decisions') IS NULL
+                   AND meta.cycle_id = decision.cycle_id
+                   AND meta.decision_hash = decision.decision_hash
+                  WHERE COALESCE(
+                    meta.authority_generation_hash,
+                    decision.document #>> '{bindings,authorityGenerationHash}'
+                  ) = generation.generation_hash
                     AND NOT EXISTS (
                       SELECT 1 FROM zero_target_cycles AS zero_target
                       WHERE zero_target.cycle_id = decision.cycle_id
