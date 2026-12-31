@@ -127,7 +127,15 @@ export const SingleStageChartLegendSchema = Schema.Struct({
   emerald_dashed_line: StrictNonEmptyStringSchema,
   blue_shaded_band: StrictNonEmptyStringSchema,
   directional_arrow: StrictNonEmptyStringSchema,
-})
+  price_scale_layout: Schema.optionalKey(StrictNonEmptyStringSchema),
+  right_bracket_inset: Schema.optionalKey(StrictNonEmptyStringSchema),
+}).check(
+  Schema.makeFilter(
+    (legend) => (legend.price_scale_layout === undefined) === (legend.right_bracket_inset === undefined),
+    { expected: 'split-scale legend requires both price_scale_layout and right_bracket_inset together' },
+  ),
+)
+export type SingleStageChartLegend = typeof SingleStageChartLegendSchema.Type
 
 export const sameKeySet = sameKeys
 

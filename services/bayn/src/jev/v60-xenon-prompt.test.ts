@@ -14,6 +14,7 @@ import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-req
 import { makeV59Response } from './v59-xenon-cutover.test-support'
 import {
   V59_CHOICE_COMPANION_NOULS,
+  V59_XENON_CHART_LEGEND,
   V59_XENON_JEV_MODEL,
   V59_XENON_ORDER_TAGS,
   V59_XENON_QUESTION_NAMES,
@@ -25,19 +26,25 @@ import {
   decodeV59JevResponse,
   evaluateV59XenonJevFilter,
   lintV59XenonJevRequest,
+  resolveXenonChartLegend,
   resolveXenonQuestionSetVersion,
   resolveXenonV60EvidenceMode,
   reverseV59ChoiceOptions,
   v59XenonJevCompletePolicyHash,
   v59XenonJevPolicyHash,
+  v60OrderFlowXenonJevPolicyHash,
+  v60OrderFlowXenonQuestionSetFingerprint,
   v60XenonQuestionSetFingerprint,
   v60XenonJevPolicyHash,
   type V59XenonQuestion,
+  type XenonChartScaleLayout,
   type XenonDirection,
   type XenonFeatureInputs,
   type XenonOrderTag,
   type XenonQuestionSetVersion,
 } from './v59-xenon-jev-questions'
+import { SINGLE_STAGE_MAX_STATE_BYTES, SingleStageChartLegendSchema } from './single-stage-kernel'
+import { Schema } from 'effect'
 import { buildV59XenonJevRequestCompact } from './v59-xenon-prompt'
 
 const sampleBars: VisualBar[] = Array.from({ length: 30 }, (_, i) => {
@@ -529,5 +536,171 @@ describe('V60 Xenon System One question set', () => {
     expect(v59XenonJevCompletePolicyHash).toBe('0f4f4ea6c1de7484551bf1b27cce2c47bd86b0cbe322b124411eef6a9b17abcd')
     expect(v59EquityPolicyHash).toBe('4434dd22b49c179c597ed344c88618c0d60e03bfb1ae90ed79fb452bcf4e9d89')
     expect(v60EquityPolicyHash).toBe('1b3ab9317849189b35aaf7ff66c5a233f99fc1585a6fd62b34b45f01146dafab')
+    expect(v60XenonQuestionSetFingerprint).toBe('5bc05bbb89840644f1724672ce92c5fcf1ff0a63743c399882053088c803bebe')
+    expect(v60XenonJevPolicyHash).toBe('e9531337d1d3234d68aa2936447f96fa9e4eaf339409f8192f93d48dd3e26c8b')
+    expect(v60OrderFlowXenonQuestionSetFingerprint).toMatch(/^[0-9a-f]{64}$/)
+    expect(v60OrderFlowXenonJevPolicyHash).toMatch(/^[0-9a-f]{64}$/)
+  })
+
+  test('documents split-scale bracket inset in legend without breaking lint, size budget, or unified V59/V60 legends', () => {
+    expect(resolveXenonChartLegend()).toBe(V59_XENON_CHART_LEGEND)
+    expect(resolveXenonChartLegend({ mode: 'unified' })).toBe(V59_XENON_CHART_LEGEND)
+
+    const layouts: readonly XenonChartScaleLayout[] = [
+      { mode: 'split_bracket_inset', stopInMainPane: false, targetInMainPane: false },
+      { mode: 'split_bracket_inset', stopInMainPane: true, targetInMainPane: false },
+      { mode: 'split_bracket_inset', stopInMainPane: false, targetInMainPane: true },
+      { mode: 'split_bracket_inset', stopInMainPane: true, targetInMainPane: true },
+    ]
+    const seen = new Set<string>()
+    for (const layout of layouts) {
+      if (layout.mode !== 'split_bracket_inset') continue
+      const legend = resolveXenonChartLegend(layout)
+      expect(legend.price_scale_layout).toContain('separate wider full-bracket scale')
+      expect(legend.price_scale_layout).toContain('vertical positions are not shared across the split')
+      expect(legend.right_bracket_inset).toContain('true proportional stop and excursion corridor distance')
+      expect(legend.crimson_dashed_line).toContain(
+        layout.stopInMainPane
+          ? 'in both left candle pane and right bracket inset'
+          : 'off-scale beyond left candle pane',
+      )
+      expect(legend.emerald_dashed_line).toContain(
+        layout.targetInMainPane
+          ? 'in both left candle pane and right bracket inset'
+          : 'off-scale beyond left candle pane',
+      )
+      expect(Schema.is(SingleStageChartLegendSchema)(legend)).toBe(true)
+      seen.add(JSON.stringify(legend))
+
+      const features = makeFeatures('P2_MID_SEMI', 'LONG', alignedLongObserved)
+      const built = Result.getOrThrow(
+        buildV59XenonJevRequest({
+          features,
+          pngBase64: samplePngBase64,
+          pngHash: samplePngHash,
+          questionSet: 'v60',
+          chartScaleLayout: layout,
+        }),
+      )
+      const compact = Result.getOrThrow(
+        buildV59XenonJevRequestCompact({
+          features,
+          pngBase64: samplePngBase64,
+          pngHash: samplePngHash,
+          questionSet: 'v60',
+          chartScaleLayout: layout,
+        }),
+      )
+      expect(compact.request).toEqual(built.request)
+      expect(compact.requestHash).toBe(built.requestHash)
+      expect(built.request.state.legend).toEqual(legend)
+      expect(lintV59XenonJevRequest(built.request)).toEqual([])
+      expect(Buffer.byteLength(JSON.stringify(built.request.state), 'utf8')).toBeLessThan(SINGLE_STAGE_MAX_STATE_BYTES)
+      expect(Result.isSuccess(reverseV59ChoiceOptions(built.request, 'v60'))).toBe(true)
+
+      // V59 rejects split_bracket_inset layout.
+      expect(
+        Result.isFailure(
+          buildV59XenonJevRequest({
+            features: makeFeatures('F1_DIR_SEMI', 'LONG'),
+            pngBase64: samplePngBase64,
+            pngHash: samplePngHash,
+            questionSet: 'v59',
+            chartScaleLayout: layout,
+          }),
+        ),
+      ).toBe(true)
+    }
+    expect(seen.size).toBe(4)
+
+    // Partial split-scale legend keys fail both schema and lint closed.
+    const partialA = { ...V59_XENON_CHART_LEGEND, price_scale_layout: 'split vertical scale' }
+    const partialB = { ...V59_XENON_CHART_LEGEND, right_bracket_inset: 'compressed inset' }
+    expect(Schema.is(SingleStageChartLegendSchema)(partialA)).toBe(false)
+    expect(Schema.is(SingleStageChartLegendSchema)(partialB)).toBe(false)
+    const baseReq = Result.getOrThrow(
+      buildV59XenonJevRequest({
+        features: makeFeatures('P2_MID_SEMI', 'LONG'),
+        pngBase64: samplePngBase64,
+        pngHash: samplePngHash,
+        questionSet: 'v60',
+      }),
+    ).request
+    expect(
+      lintV59XenonJevRequest({ ...baseReq, state: { ...baseReq.state, legend: partialA } }).some(
+        (i) => i.code === 'legend_scale' && i.path === '$.state.legend',
+      ),
+    ).toBe(true)
+    expect(
+      lintV59XenonJevRequest({ ...baseReq, state: { ...baseReq.state, legend: partialB } }).some(
+        (i) => i.code === 'legend_scale' && i.path === '$.state.legend',
+      ),
+    ).toBe(true)
+
+    // Calm V60 EntryInferenceMaterial emits split-scale legend; wide volatile V60 stays unified.
+    const { built: calmBuilt } = buildObservedCandidateRequest(
+      makeObservedEntryFixture().owned.verified,
+      OBSERVED_ON_FLAGS,
+      'AMD',
+    )
+    expect(calmBuilt.jevRequest.state.legend.price_scale_layout).toContain('separate wider full-bracket scale')
+    expect(calmBuilt.jevRequest.state.legend.right_bracket_inset).toContain('diagonal callout lines')
+    expect(calmBuilt.jevRequest.state.legend.crimson_dashed_line).toContain('off-scale beyond left candle pane')
+    expect(calmBuilt.jevRequest.state.legend.emerald_dashed_line).toContain('off-scale beyond left candle pane')
+    expect(lintV59XenonJevRequest(calmBuilt.jevRequest)).toEqual([])
+    expect(Buffer.byteLength(JSON.stringify(calmBuilt.jevRequest.state), 'utf8')).toBeLessThan(
+      SINGLE_STAGE_MAX_STATE_BYTES,
+    )
+
+    const volatileBars: VisualBar[] = Array.from({ length: 30 }, (_, i) => {
+      const open = 100 + (i % 2 === 0 ? -1.8 : 1.8)
+      const close = 100 + (i % 2 === 0 ? 1.8 : -1.8)
+      return {
+        minuteBeforeWindowEnd: 30 - i,
+        open,
+        high: Math.max(open, close) + 0.6,
+        low: Math.min(open, close) - 0.6,
+        close,
+        volume: 20_000,
+      }
+    })
+    const volatileClose = volatileBars.at(-1)!.close
+    const volatileInput: EntryInferenceMaterial = {
+      schemaVersion: 'bayn.entry-inference-input.v8',
+      protocol: candidateJevProtocolV60Document,
+      chartSource: {
+        schemaVersion: 'bayn.chart-source.v1',
+        symbol: 'NVDA',
+        windowEndAt: '2026-09-04T15:30:00.000Z',
+        bars: volatileBars,
+      } as EntryInferenceMaterial['chartSource'],
+      numericalState: {
+        xenonCandidate: {
+          schemaVersion: 'bayn.xenon-v59-candidate-context.v1',
+          tag: 'P2_MID_SEMI',
+          side: 'LONG',
+          stopBps: 150,
+          entryPriceMicros: String(Math.round(volatileClose * 1_000_000)),
+          stopPriceMicros: String(Math.round(volatileClose * 0.985 * 1_000_000)),
+          lookbackStartMinute: 108,
+          lookbackEndMinute: 119,
+          originatingMinute: 119,
+          signalMinute: 119,
+          originatingBarCloseMicros: String(Math.round(volatileClose * 1_000_000)),
+          visibleSessionVwap: volatileBars.map((b) => b.close),
+          featureInputs: makeFeatures('P2_MID_SEMI', 'LONG'),
+        },
+      } as unknown as EntryInferenceMaterial['numericalState'],
+      funding: {
+        bidMicros: String(Math.round(volatileClose * 1_000_000)),
+        askMicros: String(Math.round(volatileClose * 1_000_000)),
+        capitalMicros: '25000000000',
+        cryptoFeeTier: null,
+      },
+    }
+    const volatileBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(volatileInput))
+    expect(volatileBuilt.jevRequest.state.legend).toEqual(V59_XENON_CHART_LEGEND)
+    expect(volatileBuilt.jevRequest.state.legend.price_scale_layout).toBeUndefined()
+    expect(volatileBuilt.jevRequest.state.legend.right_bracket_inset).toBeUndefined()
   })
 })

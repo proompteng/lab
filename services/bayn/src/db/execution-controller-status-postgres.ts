@@ -234,11 +234,20 @@ const project = (
              AND execution_controller_status.active = false
              AND EXCLUDED.active = true
            )
-        RETURNING expected_session
+        RETURNING
+          expected_session,
+          EXISTS (
+            SELECT 1
+            FROM system_qualification_registrations AS registration
+            WHERE registration.first_open_at <= clock_timestamp() + interval '1 minute'
+              AND registration.last_close_at >= clock_timestamp() - interval '1 day'
+              AND registration.payload_text::jsonb #>> '{obligations,configuration,controllerPlanHash}' = ${status.planHash}
+          ) AS has_active_registration
       `.pipe(
         Effect.flatMap((rows) => {
           const row = rows[0]
           if (row !== undefined) {
+            const hasActiveRegistration = row['has_active_registration'] === true
             return Schema.decodeUnknownEffect(
               Schema.NullOr(ExpectedExecutionSessionSchema),
               strictParseOptions,
@@ -251,6 +260,7 @@ const project = (
                   }),
                 ),
               ),
+              Effect.map((projection) => ({ projection, needsWitness: hasActiveRegistration })),
               Effect.mapError((cause) => classifyCause('project', cause)),
             )
           }
@@ -258,19 +268,21 @@ const project = (
             Effect.flatMap((stored) =>
               Effect.fromResult(decideControllerStatusProjection({ type: 'READ_BACK', stored, candidate: status })),
             ),
+            Effect.map((projection) => ({ projection, needsWitness: true })),
           )
         }),
       )
     }),
-    // An unchanged update witnesses the preceding commit without retaining another copy of the pass.
-    Effect.tap((projection) =>
-      projection._tag === 'Stale' || !executionControllerStatusHasCompletion(projection.status)
+    // An unchanged update witnesses the preceding commit when an active qualification registration exists for this plan.
+    Effect.tap(({ projection, needsWitness }) =>
+      !needsWitness || projection._tag === 'Stale' || !executionControllerStatusHasCompletion(projection.status)
         ? Effect.void
         : sql`UPDATE execution_controller_status SET last_receipt_hash=last_receipt_hash
           WHERE controller_key=${projection.status.controllerKey} AND plan_hash=${projection.status.planHash}
             AND epoch=${projection.status.epoch} AND next_sequence=${projection.status.nextSequence}
             AND last_receipt_hash=${projection.status.lastReceiptHash}`.pipe(Effect.asVoid),
     ),
+    Effect.map(({ projection }) => projection),
     Effect.mapError((cause) => classifyCause('project', cause)),
   )
 
