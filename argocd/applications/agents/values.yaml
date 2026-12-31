@@ -269,7 +269,7 @@ agentsShell:
       operator: Exists
       effect: NoSchedule
   nodeSelector:
-    kubernetes.io/arch: amd64
+    network.proompteng.ai/100g: "true"
   workspace:
     root: /workspace
     repository: proompteng/lab

@@ -102,6 +102,7 @@ class AgentsShellTest(unittest.TestCase):
         self.assertEqual(deployment["replicas"], 1)
         self.assertEqual(deployment["strategy"]["type"], "Recreate")
         pod = deployment["template"]["spec"]
+        self.assertEqual(pod["nodeSelector"], {"network.proompteng.ai/100g": "true"})
         self.assertNotIn("initContainers", pod)
         container = next(c for c in pod["containers"] if c["name"] == "agents-shell")
         self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
