@@ -1663,7 +1663,7 @@ internal class TaSignalsFunction(
       }
       return
     }
-    val next = advanceIndicators(previous, value.payload, barDuration, retainedBars)
+    val next = advanceOneSecondIndicators(previous, value.payload, retainedBars)
     accumulator.update(next)
     val canonical = CanonicalSignalBar(value, lookupQuoteAsOf(barEndTime))
     out.collect(computeSignals(canonical, next, ctx.timerService().currentProcessingTime(), recordOutputRevision = false))
@@ -1693,7 +1693,7 @@ internal class TaSignalsFunction(
         for (index in saved.index until saved.bars.size) {
           val bar = saved.bars[index]
           val payload = bar.envelope.payload
-          indicators = advanceIndicators(indicators, payload, barDuration, retainedBars)
+          indicators = advanceOneSecondIndicators(indicators, payload, retainedBars)
           if (outputRevisions.get(payload.t.toString()) == null) {
             out.collect(computeSignals(bar, indicators, timers.currentProcessingTime(), recordOutputRevision = false))
           }
@@ -1717,7 +1717,7 @@ internal class TaSignalsFunction(
       var advancedAny = false
       for (bar in unemitted) {
         val payload = bar.envelope.payload
-        current = advanceIndicators(current, payload, barDuration, retainedBars)
+        current = advanceOneSecondIndicators(current, payload, retainedBars)
         if (outputRevisions.get(payload.t.toString()) == null) {
           out.collect(computeSignals(bar, current, timers.currentProcessingTime(), recordOutputRevision = false))
         }
@@ -1907,10 +1907,15 @@ internal class TaSignalsFunction(
     val bars = state.recent
     val macdVal = state.ema12 - state.ema26
     val rsiVal = indicatorRsi(state)
-    val boll = indicatorBollinger(state, barDuration)
+    val boll = if (finalizedMicrobars) oneSecondIndicatorBollinger(state) else indicatorBollinger(state, barDuration)
     val vwapSession = if (state.volume > 0) state.closeVolume / state.volume else null
     val vwap5m = rollingSignalVwap(bars, config.vwapWindow, barDuration, timestampAnchor)
-    val realizedVol = indicatorVolatility(state, realizedVolWindowBars(config.realizedVolWindow, barDuration), barDuration)
+    val realizedVol =
+      if (finalizedMicrobars) {
+        oneSecondIndicatorVolatility(state, config.realizedVolWindow)
+      } else {
+        indicatorVolatility(state, realizedVolWindowBars(config.realizedVolWindow, barDuration), barDuration)
+      }
 
     val barEndTime = signalBarEndTime(envelope.payload.t, barDuration, timestampAnchor)
     val quote = freshQuotePayloadForBar(canonical.quote, barEndTime, config.quoteStaleAfterMs)
