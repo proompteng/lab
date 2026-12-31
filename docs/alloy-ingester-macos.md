@@ -43,7 +43,14 @@ alloy --version
 
 ## Configure
 
-Homebrew runs Alloy from `/opt/homebrew/etc/grafana-alloy/config.alloy` (this is the file `brew services` uses). The current config on this host forwards OTLP logs to Loki over Tailscale (via the Loki push API) and keeps trace/metric exporters commented out.
+Homebrew runs Alloy from `/opt/homebrew/etc/grafana-alloy/config.alloy` (this is the file `brew services` uses). The
+pipeline below forwards local OTLP logs to Loki, bounded traces to Tempo, and cumulative metrics to Mimir over
+Tailscale while dropping two known failure modes:
+
+- `codex-app-server` reuses one OpenTelemetry trace ID across an entire desktop session, growing past Tempo's 5 MB
+  `max_bytes_per_trace` limit (`TRACE_TOO_LARGE`) and flooding single-span `auth` / `realtime_conversation` traces.
+- `codex-app-server` emits delta-temporality histograms and sums (`codex.sqlite.logs.write.v2.*`,
+  `codex.tool.call.v2.*`, etc.) that Mimir's cumulative OTLP endpoint rejects with HTTP 400.
 
 1. Ensure the config directory exists:
 
@@ -58,60 +65,138 @@ logging {
   level = "info"
 }
 
-otelcol.receiver.otlp "codex" {
+otelcol.receiver.otlp "local" {
   http {
     endpoint = "127.0.0.1:4318"
   }
 
   output {
-    logs = [otelcol.processor.batch.default.input]
+    logs    = [otelcol.processor.memory_limiter.local.input]
+    traces  = [otelcol.processor.memory_limiter.local.input]
+    metrics = [otelcol.processor.memory_limiter.local.input]
   }
 }
 
-otelcol.processor.batch "default" {
+otelcol.processor.memory_limiter "local" {
+  check_interval = "1s"
+  limit          = "256MiB"
+  spike_limit    = "64MiB"
+
   output {
-    logs = [otelcol.exporter.loki.default.input]
+    logs    = [otelcol.processor.batch.logs.input]
+    traces  = [otelcol.processor.filter.traces.input]
+    metrics = [otelcol.processor.filter.metrics.input]
   }
 }
 
-otelcol.exporter.loki "default" {
-  forward_to = [loki.write.tailscale.receiver]
+otelcol.processor.filter "traces" {
+  error_mode = "ignore"
+
+  traces {
+    span = [
+      // Drop multi-hour single-trace desktop sessions that exceed Tempo's 5 MB max_bytes_per_trace cap.
+      `resource.attributes["service.name"] == "codex-app-server"`,
+    ]
+  }
+
+  output {
+    traces = [otelcol.processor.transform.traces.input]
+  }
 }
 
-loki.write "tailscale" {
+otelcol.processor.transform "traces" {
+  error_mode = "ignore"
+
+  trace_statements {
+    context = "span"
+    statements = [
+      `truncate_all(attributes, 1024)`,
+    ]
+  }
+
+  output {
+    traces = [otelcol.processor.batch.traces.input]
+  }
+}
+
+otelcol.processor.filter "metrics" {
+  error_mode = "ignore"
+
+  metrics {
+    metric = [
+      // Mimir OTLP ingestion requires cumulative temporality; drop delta sums and histograms before export.
+      `type == METRIC_DATA_TYPE_SUM and aggregation_temporality == AGGREGATION_TEMPORALITY_DELTA`,
+      `type == METRIC_DATA_TYPE_HISTOGRAM and aggregation_temporality == AGGREGATION_TEMPORALITY_DELTA`,
+      `type == METRIC_DATA_TYPE_EXPONENTIAL_HISTOGRAM and aggregation_temporality == AGGREGATION_TEMPORALITY_DELTA`,
+    ]
+  }
+
+  output {
+    metrics = [otelcol.processor.batch.metrics.input]
+  }
+}
+
+otelcol.processor.batch "logs" {
+  output {
+    logs = [otelcol.exporter.loki.observability.input]
+  }
+}
+
+otelcol.processor.batch "traces" {
+  output {
+    traces = [otelcol.exporter.otlphttp.tempo.input]
+  }
+}
+
+otelcol.processor.batch "metrics" {
+  output {
+    metrics = [otelcol.exporter.otlphttp.mimir.input]
+  }
+}
+
+otelcol.exporter.loki "observability" {
+  forward_to = [loki.write.observability.receiver]
+}
+
+loki.write "observability" {
   endpoint {
-    url = "http://loki/loki/api/v1/push"
+    url = "https://loki.ide-newton.ts.net/loki/api/v1/push"
   }
 }
 
-// Uncomment if you want to forward traces/metrics from local apps too.
-// otelcol.exporter.otlphttp "tempo" {
-//   client {
-//     endpoint = "http://tempo"
-//   }
-// }
-//
-// otelcol.exporter.otlphttp "mimir" {
-//   client {
-//     endpoint = "http://mimir/otlp"
-//   }
-// }
+otelcol.exporter.otlphttp "tempo" {
+  client {
+    endpoint = "https://tempo.ide-newton.ts.net"
+  }
+}
+
+otelcol.exporter.otlphttp "mimir" {
+  client {
+    endpoint = "https://mimir.ide-newton.ts.net/otlp"
+  }
+}
 ```
 
 Notes:
 
 - The OTLP HTTP receiver listens on `127.0.0.1:4318` for local apps (for example, Codex).
-- Loki, Tempo, and Mimir are exposed on the Tailscale network as `http://loki`, `http://tempo`, and `http://mimir`.
-- Loki OTLP ingestion is not enabled in this stack, so we send logs through the Loki push API at `http://loki/loki/api/v1/push`. Tempo expects OTLP traces at `/v1/traces`, and Mimir expects OTLP metrics at `/v1/metrics`.
+- Loki, Tempo, and Mimir are exposed over Tailscale HTTPS ingress at `https://loki.ide-newton.ts.net`,
+  `https://tempo.ide-newton.ts.net`, and `https://mimir.ide-newton.ts.net`.
+- Loki OTLP ingestion is not enabled in this stack, so we send logs through the Loki push API at
+  `https://loki.ide-newton.ts.net/loki/api/v1/push`. Tempo expects OTLP traces at `/v1/traces`, and Mimir expects
+  cumulative OTLP metrics at `/otlp/v1/metrics`.
 
 ### Codex OTEL config (this host)
 
-Codex is configured to emit OTLP logs locally so Alloy can forward them to Loki. The config lives at `~/.codex/config.toml`:
+Codex is configured to emit OTLP logs locally so Alloy can forward them to Loki while keeping trace and delta-metric
+exporters disabled. The config lives at `~/.codex/config.toml`:
 
 ```toml
 [otel]
 log_user_prompt = true
 exporter = { otlp-http = { endpoint = "http://127.0.0.1:4318/v1/logs", protocol = "binary" } }
+trace_exporter = "none"
+metrics_exporter = "none"
 ```
 
 Keep the endpoint on `127.0.0.1:4318` to match the Alloy `otelcol.receiver.otlp` block.
@@ -140,23 +225,24 @@ brew services start grafana-alloy
 
 ## Pointing to the cluster over Tailscale
 
-Make sure your machine is on Tailscale. The Tailscale load balancers publish the endpoints:
+Make sure your machine is on Tailscale. The Tailscale HTTPS ingresses publish the endpoints:
 
-- Loki logs: `http://loki/loki/api/v1/push`
-- Tempo traces: `http://tempo` (OTLP HTTP `/v1/traces`)
-- Mimir metrics: `http://mimir/otlp` (OTLP HTTP `/v1/metrics`)
+- Loki logs: `https://loki.ide-newton.ts.net/loki/api/v1/push`
+- Tempo traces: `https://tempo.ide-newton.ts.net` (OTLP HTTP `/v1/traces`)
+- Mimir metrics: `https://mimir.ide-newton.ts.net/otlp` (OTLP HTTP `/otlp/v1/metrics`)
 
 ## Verify
 
-- Alloy logs should show successful sends to `http://loki/loki/api/v1/push` once logs flow.
-- Smoke-test Loki: `curl -s http://loki/loki/api/v1/status/buildinfo`.
-- Smoke-test Tempo: `curl -s http://tempo/api/status/buildinfo`.
-- Smoke-test Mimir: `curl -s http://mimir/api/v1/status/buildinfo`.
+- Alloy logs should show successful sends to `https://loki.ide-newton.ts.net/loki/api/v1/push` once logs flow.
+- Smoke-test Loki: `curl -s https://loki.ide-newton.ts.net/loki/api/v1/status/buildinfo`.
+- Smoke-test Tempo: `curl -s https://tempo.ide-newton.ts.net/api/status/buildinfo`.
+- Smoke-test Mimir: `curl -s https://mimir.ide-newton.ts.net/prometheus/api/v1/status/buildinfo`.
 
 ## Troubleshooting
 
 - **No logs arriving:** confirm your local app is exporting OTLP HTTP to `127.0.0.1:4318` and Alloy is running.
-- **Connection errors:** verify Tailscale is up and the `loki`, `tempo`, `mimir` hostnames resolve.
+- **Connection errors:** verify Tailscale is up and the `loki.ide-newton.ts.net`, `tempo.ide-newton.ts.net`, and
+  `mimir.ide-newton.ts.net` hostnames resolve.
 
 ## Uninstall
 
