@@ -9,6 +9,7 @@ import {
 } from './protocol-features'
 import { exchangeSessions, isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { jevMarketForFeed, jevBenchmarkSymbol } from './markets'
+import { quantityScale } from '../quantity'
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
@@ -150,6 +151,23 @@ const verifyObservation = <
           ))
       )
         return yield* Result.fail(invalidObservation(JevObservationCheck.Schema, 'unreconciled Xenon fill'))
+      if (
+        observation.xenonFilledWaterfillQuantities !== undefined &&
+        (!isXenonProtocol(protocol) ||
+          portfolio.purpose !== JevPurpose.Entry ||
+          observation.xenonFilledSymbols === undefined ||
+          Object.keys(observation.xenonFilledWaterfillQuantities).length === 0 ||
+          Object.entries(observation.xenonFilledWaterfillQuantities).some(([symbol, qtyAtoms]) => {
+            if (observation.xenonFilledSymbols?.includes(symbol) !== true) return true
+            const allocated = BigInt(qtyAtoms)
+            if (allocated <= 0n || allocated % quantityScale !== 0n) return true
+            const pos = portfolio.brokerState.positions.find((p) => p.symbol === symbol)
+            return pos === undefined || BigInt(pos.quantityAtoms) === 0n
+          }))
+      )
+        return yield* Result.fail(
+          invalidObservation(JevObservationCheck.Schema, 'unreconciled Xenon waterfill quantity'),
+        )
       if (observation.xenonHistory !== undefined) {
         if (
           !isXenonProtocol(protocol) ||
@@ -466,6 +484,7 @@ const jevObservationPayload = (input: {
   readonly equityShortEligibility?: Readonly<Record<string, EquityShortEligibility>>
   readonly xenonHistory?: XenonHistory
   readonly xenonFilledSymbols?: readonly string[]
+  readonly xenonFilledWaterfillQuantities?: Readonly<Record<string, string>>
   readonly hftOfiBuckets?: Readonly<
     Record<
       string,
@@ -573,6 +592,10 @@ const jevObservationPayload = (input: {
       portfolio: input.portfolio,
       ...(input.equityShortEligibility === undefined ? {} : { equityShortEligibility: input.equityShortEligibility }),
       ...(input.xenonFilledSymbols === undefined ? {} : { xenonFilledSymbols: input.xenonFilledSymbols }),
+      ...(input.xenonFilledWaterfillQuantities === undefined ||
+      Object.keys(input.xenonFilledWaterfillQuantities).length === 0
+        ? {}
+        : { xenonFilledWaterfillQuantities: input.xenonFilledWaterfillQuantities }),
       ...(input.xenonHistory === undefined ? {} : { xenonHistory: input.xenonHistory }),
       ...(hftOfiBuckets === undefined ? {} : { hftOfiBuckets }),
       ...(trailing5sTradeBuckets === undefined ? {} : { trailing5sTradeBuckets }),

@@ -4,6 +4,7 @@ import { Result, Schema } from 'effect'
 
 import { BrokerEnvironment } from '../broker/identity'
 import type { Order } from '../execution/contracts'
+import { normalizedProtectionActivity } from '../execution/reconciled-protection-orders'
 import type { IntradayBar, IntradayQuote } from '../market-data/intraday/model'
 import { intradayInstantNanos, isCanonicalIntradaySecond } from '../market-data/intraday/time'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
@@ -44,7 +45,8 @@ import {
   usdToMicros,
 } from '../strategy/xenon-intraday-core/signals'
 import { JevContractError } from './contract'
-import type { JevPortfolio } from './portfolio'
+import { heldStopRisk } from './held-stop-risk'
+import { isTerminalJevOrder, JevPurpose, type JevPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { matchesObservedIexSource, signalPriceMicros, type IexSource } from './signal-window'
 import { computeObservedTechnicalCompleteness } from './xenon-observed-market'
@@ -118,6 +120,9 @@ interface XenonObservation {
     readonly latestQuotes?: Readonly<Record<string, ObservedSnapshotQuote>>
   }
   readonly portfolio?: {
+    readonly purpose?: JevPortfolio['purpose']
+    readonly concurrentDisjointPositions?: boolean
+    readonly protectionActivity?: Extract<JevPortfolio, { readonly purpose: JevPurpose.Entry }>['protectionActivity']
     readonly brokerState: {
       readonly account: Pick<JevPortfolio['brokerState']['account'], 'equityMicros'> & {
         readonly accountId?: JevPortfolio['brokerState']['account']['accountId']
@@ -136,7 +141,8 @@ interface XenonObservation {
         | 'side'
         | 'parentBrokerOrderId'
         | 'filledQuantityAtoms'
-      > & { readonly status?: Order['status'] })[]
+      > &
+        Partial<Pick<Order, 'status' | 'orderType' | 'quantityAtoms' | 'stopPriceMicros' | 'limitPriceMicros'>>)[]
     }
   }
   readonly xenonHistory?: XenonHistory
@@ -260,6 +266,57 @@ const rawSignalValueForOrder = (
 }
 
 const symbolIndexByName = new Map<string, number>(symbols.map(({ symbol }, index) => [symbol, index]))
+
+const verifiedPriorWindowProtectedSymbols = (input: {
+  readonly protocol: XenonObservation['protocol']
+  readonly portfolio: NonNullable<XenonObservation['portfolio']>
+  readonly openBrokerPositions: readonly Pick<
+    JevPortfolio['brokerState']['positions'][number],
+    'symbol' | 'quantityAtoms' | 'marketPriceMicros'
+  >[]
+  readonly xenonFilledSymbols: readonly string[]
+  readonly rollingEntry: boolean
+  readonly tripleRisk: boolean
+}): ReadonlySet<string> | null => {
+  const { protocol, portfolio, openBrokerPositions, xenonFilledSymbols, rollingEntry, tripleRisk } = input
+  const filledSet = new Set(xenonFilledSymbols)
+  if (filledSet.size !== xenonFilledSymbols.length) return null
+  const openSymbols = new Set(openBrokerPositions.map((position) => position.symbol))
+  if (openSymbols.size !== openBrokerPositions.length) return null
+  const priorPositions = openBrokerPositions.filter((position) => !filledSet.has(position.symbol))
+  if (priorPositions.length === 0) return new Set<string>()
+  if (
+    !rollingEntry ||
+    protocol === undefined ||
+    !isV60PaperXenonProtocol(protocol) ||
+    portfolio.purpose !== JevPurpose.Entry ||
+    portfolio.concurrentDisjointPositions !== true ||
+    portfolio.brokerState.orders === undefined
+  ) {
+    return null
+  }
+  const riskPolicy = portfolioRiskPolicyForProtocol(protocol, tripleRisk)
+  if (openBrokerPositions.length >= riskPolicy.maxConcurrentPositions) return null
+  if (openBrokerPositions.some((position) => !symbolIndexByName.has(position.symbol))) return null
+  const activeOrders = portfolio.brokerState.orders.filter(
+    (order) => order.status === undefined || !isTerminalJevOrder(order.status),
+  )
+  // Every non-terminal broker order must be Bayn-attributed and carry reconciled status metadata.
+  if (activeOrders.some((order) => order.intentId === undefined || order.status === undefined)) return null
+  const activity = portfolio.protectionActivity
+  const risk = heldStopRisk(
+    openBrokerPositions,
+    activeOrders.map((order) => ({
+      ...order,
+      orderType: order.orderType,
+      group: order.parentBrokerOrderId ?? order.brokerOrderId,
+      activity: activity?.[order.brokerOrderId] ?? normalizedProtectionActivity(order.status!),
+    })),
+    undefined,
+  )
+  if (Result.isFailure(risk)) return null
+  return new Set(priorPositions.map((position) => position.symbol))
+}
 
 const parseUtcNanos = (value: string): bigint | null => {
   if (!isUtcSourceTimestamp(value)) return null
@@ -645,8 +702,21 @@ export const observedRollingContinuationRejection = (input: {
   readonly open: number
   readonly minute: number
   readonly originatingMinute: number
+  readonly totalMinutes?: number
 }): string | undefined => {
-  const { symbol, side, protocol, manifest, bars, latestQuotes, xenonHistory, open, minute, originatingMinute } = input
+  const {
+    symbol,
+    side,
+    protocol,
+    manifest,
+    bars,
+    latestQuotes,
+    xenonHistory,
+    open,
+    minute,
+    originatingMinute,
+    totalMinutes,
+  } = input
   const cutoffAt = manifest.observedAt ?? manifest.rangeEndAt
   const cutoffNanos = parseUtcNanos(cutoffAt)
   const rangeEndNanos = parseUtcNanos(manifest.rangeEndAt)
@@ -714,6 +784,16 @@ export const observedRollingContinuationRejection = (input: {
     quote,
     windowStats,
     atrBps,
+    ...(totalMinutes === undefined
+      ? {}
+      : {
+          remainingHoldMinutes: effectiveXenonHoldMinutes({
+            tag: 'P2_MID_SEMI',
+            effectiveMinute: minute,
+            totalMinutes,
+          }),
+          baseHoldMinutes: policy.p2MidHoldMinutes,
+        }),
   })
 }
 
@@ -822,7 +902,12 @@ export const evaluateXenonPlanWithFullBasket = (
   })
 
   const positions: XenonOpenPosition[] = []
+  const openBrokerPositions: Pick<
+    JevPortfolio['brokerState']['positions'][number],
+    'symbol' | 'quantityAtoms' | 'marketPriceMicros'
+  >[] = []
   for (const position of portfolio.brokerState.positions) {
+    if (BigInt(position.quantityAtoms) === 0n) continue
     const shares = Number(position.quantityAtoms) / Number(quantityScale)
     if (shares === 0) continue
     positions.push({
@@ -831,10 +916,25 @@ export const evaluateXenonPlanWithFullBasket = (
       shares: Math.abs(shares),
       markPrice: Number(position.marketPriceMicros) / 1_000_000,
     })
+    openBrokerPositions.push(position)
   }
 
   const rollingEntry =
     protocol !== undefined && usesRollingXenon(protocol) && isRollingXenonMinute(originatingMinute, totalMinutes)
+  const priorProtectedSymbols = verifiedPriorWindowProtectedSymbols({
+    protocol,
+    portfolio,
+    openBrokerPositions,
+    xenonFilledSymbols,
+    rollingEntry,
+    tripleRisk: riskMultiplier === XENON_TRIPLE_RISK_MULTIPLIER,
+  })
+  const priorProtectedExposures =
+    priorProtectedSymbols !== null && priorProtectedSymbols.size > 0
+      ? positions
+          .filter((position) => priorProtectedSymbols.has(position.symbol))
+          .map(({ symbol, side }) => ({ symbol, side }))
+      : []
   const phaseTwo = rollingEntry || originatingMinute === policy.p2MidEntryMinute
   const observedRankingEnabled =
     isV60PaperXenonProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true
@@ -860,16 +960,20 @@ export const evaluateXenonPlanWithFullBasket = (
     valM: valid(m),
   })
   const remainingReconciledBasketOrders = (orders: readonly XenonPlannedOrder[]): readonly XenonPlannedOrder[] => {
+    if (priorProtectedSymbols === null) return []
     const reconciled =
-      positions.length === xenonFilledSymbols.length &&
+      positions.length === xenonFilledSymbols.length + priorProtectedSymbols.size &&
       positions.every(
         (position) =>
-          xenonFilledSymbols.includes(position.symbol) &&
-          orders.some(
-            (order) => order.action === 'ENTER' && order.symbol === position.symbol && order.side === position.side,
-          ),
+          priorProtectedSymbols.has(position.symbol) ||
+          (xenonFilledSymbols.includes(position.symbol) &&
+            orders.some(
+              (order) => order.action === 'ENTER' && order.symbol === position.symbol && order.side === position.side,
+            )),
       )
-    return reconciled ? orders.filter((order) => !xenonFilledSymbols.includes(order.symbol)) : []
+    return reconciled
+      ? orders.filter((order) => !xenonFilledSymbols.includes(order.symbol) && !priorProtectedSymbols.has(order.symbol))
+      : []
   }
 
   let bar0ScArray: readonly number[] | null = null
@@ -921,6 +1025,13 @@ export const evaluateXenonPlanWithFullBasket = (
           ),
     )
   }
+  if (priorProtectedSymbols !== null && priorProtectedSymbols.size > 0) {
+    const upstreamEligibleCandidate = eligibleCandidate
+    eligibleCandidate = (symbol, side) => {
+      if (priorProtectedSymbols.has(symbol)) return false
+      return upstreamEligibleCandidate === undefined ? true : upstreamEligibleCandidate(symbol, side)
+    }
+  }
   let peerResolved = false
   let resolvedPrefer: XenonExposurePreference | null = null
   const preferIndependent: XenonExposurePreference | undefined =
@@ -940,7 +1051,8 @@ export const evaluateXenonPlanWithFullBasket = (
                     portfolioRiskPolicyForProtocol(protocol, riskMultiplier === XENON_TRIPLE_RISK_MULTIPLIER),
                   )
           }
-          return resolvedPrefer === null ? slots.map((slot) => slot.leader) : resolvedPrefer(slots, side, held)
+          const effectiveHeld = priorProtectedExposures.length === 0 ? held : [...priorProtectedExposures, ...held]
+          return resolvedPrefer === null ? slots.map((slot) => slot.leader) : resolvedPrefer(slots, side, effectiveHeld)
         }
       : undefined
   const executionEligibility = {
@@ -1037,6 +1149,12 @@ export const evaluateXenonPlanWithFullBasket = (
               windowStats:
                 bars === undefined ? null : extractObservedWindowStats(bars, signalLookbackStartMinute, minute),
               atrBps: symbolIndex === undefined ? undefined : observedAtr10Bps[symbolIndex],
+              remainingHoldMinutes: effectiveXenonHoldMinutes({
+                tag: order.tag,
+                effectiveMinute: minute,
+                totalMinutes,
+              }),
+              baseHoldMinutes: policy.p2MidHoldMinutes,
             }) === undefined
           )
         })
@@ -1296,8 +1414,13 @@ export const evaluateXenonPlanWithFullBasket = (
   const canReconcileObservedP2ShortPeers =
     observedP2Active &&
     observedP2?.side === -1 &&
-    positions.length === xenonFilledSymbols.length &&
-    positions.every((position) => xenonFilledSymbols.includes(position.symbol) && position.side === 'SHORT')
+    priorProtectedSymbols !== null &&
+    positions.length === xenonFilledSymbols.length + priorProtectedSymbols.size &&
+    positions.every(
+      (position) =>
+        priorProtectedSymbols.has(position.symbol) ||
+        (xenonFilledSymbols.includes(position.symbol) && position.side === 'SHORT'),
+    )
 
   return Result.succeed({
     orders,
@@ -1365,7 +1488,7 @@ export const evaluateObservedP2SubmitEconomics = (input: {
   if (Result.isFailure(window)) {
     return { admitted: false, category: 'contract', kind: 'INVALID_WINDOW', message: window.failure.message }
   }
-  const { open, totalMinutes, originatingMinute } = window.success
+  const { open, totalMinutes, minute, originatingMinute } = window.success
   if (
     originatingMinute === null ||
     (!isRollingXenonMinute(originatingMinute, totalMinutes) && originatingMinute !== policy.p2MidEntryMinute)
@@ -1550,6 +1673,12 @@ export const evaluateObservedP2SubmitEconomics = (input: {
     endClose: endBar.close,
     quote: observedQuote,
     atrBps,
+    remainingHoldMinutes: effectiveXenonHoldMinutes({
+      tag: 'P2_MID_SEMI',
+      effectiveMinute: minute,
+      totalMinutes,
+    }),
+    baseHoldMinutes: policy.p2MidHoldMinutes,
   })
   if (!evaluation.admitted) {
     return {

@@ -38,6 +38,7 @@ import {
   type JevRequest,
 } from './contract'
 import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
+import { jevSignalIntervalMs } from './observation-query'
 import type { JevManagedPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { JevProtocol } from './protocol'
@@ -310,6 +311,7 @@ export class JevExitAdviceStore extends Context.Service<
       readonly cycleId: string
       readonly entryDecisionHash: string
       readonly symbol: string
+      readonly checkpointMinuteEndAt?: string
     }) => Effect.Effect<JevExitAdvicePositionHistory, OperationalError>
     readonly claimRequest: (input: {
       readonly request: JevExitAdviceEvaluationRequest
@@ -572,15 +574,22 @@ export const isJevExitAdviceCooldownElapsed = (
   return candidateMs >= latestMs + jevExitAdviceCooldownMinutes(history.evaluationCount) * 60_000
 }
 
-/** Resolve the latest completed post-fill minute slot eligible for Jev exit advice evaluation. */
+/** Resolve the latest genuinely available completed post-fill minute slot eligible for Jev exit advice evaluation. */
 export const resolveJevExitAdviceCheckpointSlot = (
   firstFillAt: string,
   observedAt: string,
-): { readonly checkpointMinute: number; readonly checkpointMinuteEndAt: string } | null => {
+  decisionDelaySeconds: number,
+): {
+  readonly checkpointMinute: number
+  readonly checkpointMinuteEndAt: string
+  readonly availableAt: string
+} | null => {
+  if (!Number.isFinite(decisionDelaySeconds) || decisionDelaySeconds < 0) return null
   const fillMs = parseUtcMillis(firstFillAt)
   const observedMs = parseUtcMillis(observedAt)
   if (fillMs === undefined || observedMs === undefined || observedMs <= fillMs) return null
-  const minuteEndMs = Math.floor(observedMs / 60_000) * 60_000
+  const delayMs = decisionDelaySeconds * 1000
+  const minuteEndMs = Math.floor((observedMs - delayMs) / jevSignalIntervalMs) * jevSignalIntervalMs
   const firstFullMinuteStartMs = Math.ceil(fillMs / 60_000) * 60_000
   if (minuteEndMs <= firstFullMinuteStartMs) return null
   const checkpointMinute = Math.floor((minuteEndMs - firstFullMinuteStartMs) / 60_000)
@@ -588,6 +597,7 @@ export const resolveJevExitAdviceCheckpointSlot = (
   return {
     checkpointMinute,
     checkpointMinuteEndAt: utcInstantFromEpochMillis(minuteEndMs),
+    availableAt: utcInstantFromEpochMillis(minuteEndMs + delayMs),
   }
 }
 
@@ -621,6 +631,60 @@ const classifyActionableZone = (input: {
     return 'SUSTAINED_WINNER'
   }
   return 'NEUTRAL'
+}
+
+export interface JevExitAdviceQuoteState {
+  readonly positionSide: 'LONG' | 'SHORT'
+  readonly quantityAtoms: string
+  readonly fillBasisPriceMicros: string
+  readonly activeStopPriceMicros: string
+  readonly profitLimitPriceMicros: string
+  readonly estimatedRoundTripFeeBps: number
+  readonly netUnrealizedBps: number
+  readonly elapsedHoldMinutes: number
+  readonly spreadCondition: JevExitAdviceFacts['spreadCondition']
+  readonly depthCondition: JevExitAdviceFacts['depthCondition']
+}
+
+export interface JevExitAdviceWindowBarSummary {
+  readonly postFillBarCount: number
+  readonly reachedSustainedWinner30bp: boolean
+  readonly effectivePeakNetBps: number | null
+  readonly barConfirmedGivebackBps: number | null
+  readonly failedConfirmedByBars: boolean
+  readonly estimatedRoundTripFeeBps: number
+}
+
+/** Recheck the actionable zone for a cached completed-minute bar summary against a new live quote mark. */
+export const recheckJevExitAdviceActionableZone = (
+  windowBars: JevExitAdviceWindowBarSummary,
+  quoteState: Pick<
+    JevExitAdviceQuoteState,
+    'netUnrealizedBps' | 'elapsedHoldMinutes' | 'spreadCondition' | 'depthCondition'
+  >,
+): JevExitAdviceFacts['actionableZone'] => {
+  const effectivePeak = windowBars.effectivePeakNetBps
+  const givebackFromPeakBps =
+    effectivePeak === null ? null : roundBps(Math.max(0, effectivePeak - quoteState.netUnrealizedBps))
+  const givebackShareOfPeak =
+    effectivePeak !== null && effectivePeak > 0 && givebackFromPeakBps !== null
+      ? Math.min(1, Math.round((givebackFromPeakBps / effectivePeak) * 10_000) / 10_000)
+      : null
+  const zone = classifyActionableZone({
+    reachedSustainedWinner30bp: windowBars.reachedSustainedWinner30bp,
+    netUnrealizedBps: quoteState.netUnrealizedBps,
+    elapsedHoldMinutes: quoteState.elapsedHoldMinutes,
+    givebackFromPeakBps,
+    barConfirmedGivebackBps: windowBars.barConfirmedGivebackBps,
+    givebackShareOfPeak,
+  })
+  const thinOrWide = quoteState.depthCondition === 'THIN' || quoteState.spreadCondition === 'WIDE'
+  const confirmedByBars =
+    zone === 'FAILED_TRADE'
+      ? windowBars.failedConfirmedByBars
+      : windowBars.barConfirmedGivebackBps !== null &&
+        windowBars.barConfirmedGivebackBps >= jevExitAdvicePolicy.protectWinnerMinGivebackBps
+  return thinOrWide && !confirmedByBars ? 'NEUTRAL' : zone
 }
 
 export const computeExitSpreadBps = (bid: number, ask: number): number => {
@@ -806,6 +870,27 @@ export const prepareJevExitAdviceQuote = (input: {
     const canQualify =
       isFailedTradeMark({ netUnrealizedBps, elapsedHoldMinutes }) ||
       netUnrealizedBps >= jevExitAdvicePolicy.winnerZoneMinNetBps
+    const quoteDepthShares = short ? quote.askSize : quote.bidSize
+    const quoteSpreadCondition: JevExitAdviceFacts['spreadCondition'] =
+      spreadBps <= 8 ? 'TIGHT' : spreadBps <= 20 ? 'NORMAL' : 'WIDE'
+    const quoteDepthCondition: JevExitAdviceFacts['depthCondition'] =
+      quoteDepthShares * Number(quantityScale) < Number(absQtyAtoms)
+        ? 'THIN'
+        : quoteDepthShares < 500
+          ? 'ADEQUATE'
+          : 'DEEP'
+    const quoteState: JevExitAdviceQuoteState = {
+      positionSide,
+      quantityAtoms: position.quantityAtoms,
+      fillBasisPriceMicros: fillBasisMicros.toString(),
+      activeStopPriceMicros: activeStopMicros.toString(),
+      profitLimitPriceMicros: profitLimitMicros.toString(),
+      estimatedRoundTripFeeBps,
+      netUnrealizedBps,
+      elapsedHoldMinutes,
+      spreadCondition: quoteSpreadCondition,
+      depthCondition: quoteDepthCondition,
+    }
     const withMarketContext = (contextSnapshot: StrategyMarketSnapshot): JevExitAdviceFacts => {
       const windowEndMs = Math.min(observedMs, Date.parse(contextSnapshot.manifest.rangeEndAt))
       const allBars = contextSnapshot.bars.filter(
@@ -1022,7 +1107,7 @@ export const prepareJevExitAdviceQuote = (input: {
         chartBars,
       }
     }
-    return { canQualify, withMarketContext }
+    return { canQualify, quoteState, withMarketContext }
   })
 
 const bucketNetPnl = (netBps: number): string => {
@@ -1479,6 +1564,7 @@ export const verifyJevExitAdviceTrigger = (input: {
   readonly positionSide: 'LONG' | 'SHORT'
   readonly firstFillOccurredAt: string
   readonly exitObservedAt: string
+  readonly decisionDelaySeconds: number
   readonly inferenceValidityMs: number
   readonly advice: JevExitAdviceEvidence
 }): Result.Result<true, JevContractError> =>
@@ -1504,16 +1590,25 @@ export const verifyJevExitAdviceTrigger = (input: {
     const startedMs = parseUtcMillis(advice.inference.startedAt)
     const completedMs = parseUtcMillis(advice.inference.completedAt)
     const t2Ms = parseUtcMillis(input.exitObservedAt)
+    const delayMs = input.decisionDelaySeconds * 1000
     if (
+      !Number.isFinite(delayMs) ||
+      delayMs < 0 ||
       fillMs === undefined ||
       cpMs === undefined ||
       t0Ms === undefined ||
       startedMs === undefined ||
       completedMs === undefined ||
       t2Ms === undefined ||
-      !(fillMs < cpMs && cpMs <= t0Ms && t0Ms <= startedMs && startedMs <= completedMs && completedMs <= t2Ms) ||
-      resolveJevExitAdviceCheckpointSlot(input.firstFillOccurredAt, advice.factsObservedAt)?.checkpointMinuteEndAt !==
-        advice.checkpointMinuteEndAt ||
+      !(
+        fillMs < cpMs &&
+        cpMs + delayMs <= t0Ms &&
+        t0Ms <= startedMs &&
+        startedMs <= completedMs &&
+        completedMs <= t2Ms
+      ) ||
+      resolveJevExitAdviceCheckpointSlot(input.firstFillOccurredAt, advice.factsObservedAt, input.decisionDelaySeconds)
+        ?.checkpointMinuteEndAt !== advice.checkpointMinuteEndAt ||
       t2Ms - t0Ms >= input.inferenceValidityMs
     ) {
       return yield* Result.fail(

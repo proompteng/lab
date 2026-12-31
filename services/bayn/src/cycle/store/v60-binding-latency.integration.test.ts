@@ -135,13 +135,13 @@ describePg('V60 binding latency PG 18.6 integration', () => {
       const raw = makeIntradayMomentumTestSnapshot(
         protocol,
         query,
-        perSymbol(() => 0.002),
+        perSymbol(() => 0.005),
         100,
         perSymbol(() => 10_000),
       )
       const rawBars = raw.bars.map((bar) => ({
         ...bar,
-        close: Date.parse(bar.eventAt) === openMs + (minute - 30) * 60_000 ? 100 : 100.2,
+        close: Date.parse(bar.eventAt) === openMs + (minute - 30) * 60_000 ? 100 : 100.5,
         volume: 50_000,
       }))
       const { snapshot } = streamingFixtureFromRaw({ ...raw, bars: rawBars }, query)
@@ -163,8 +163,8 @@ describePg('V60 binding latency PG 18.6 integration', () => {
             ...quote,
             eventAt,
             ingestedAt: eventAt,
-            bidPrice: 100.18,
-            askPrice: 100.22,
+            bidPrice: 100.48,
+            askPrice: 100.52,
             bidSize: 5_000,
             askSize: 5_000,
           }
@@ -175,7 +175,7 @@ describePg('V60 binding latency PG 18.6 integration', () => {
             const eventAt = new Date(endMs + relativeMs).toISOString()
             return { ...trade, sourceOffset: String(offset), eventAt, ingestedAt: eventAt, price }
           }
-          return [print(1, -2_000, 100.2), print(2, 100, 100.2)]
+          return [print(1, -2_000, 100.5), print(2, 100, 100.5)]
         })
         return streamingFixtureFromRaw({ bars: [], quotes, trades }, pricingQuery).snapshot
       }

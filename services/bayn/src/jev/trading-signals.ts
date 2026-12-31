@@ -1030,6 +1030,7 @@ type XenonLiveSignalObservation = {
   readonly equityShortEligibility?: Readonly<Record<string, EquityShortEligibility>> | undefined
   readonly xenonHistory?: XenonHistory | undefined
   readonly xenonFilledSymbols?: readonly string[] | undefined
+  readonly xenonFilledWaterfillQuantities?: Readonly<Record<string, string>> | undefined
 }
 
 const hasOpeningHistoryForSymbol = (
@@ -1340,6 +1341,9 @@ export const resolveXenonV59LiveSignalOptions = (
         protocol,
         snapshot,
         portfolio,
+        ...(observation.xenonFilledWaterfillQuantities === undefined
+          ? {}
+          : { xenonFilledWaterfillQuantities: observation.xenonFilledWaterfillQuantities }),
         ...(observation.equityShortEligibility === undefined
           ? {}
           : { equityShortEligibility: observation.equityShortEligibility }),
