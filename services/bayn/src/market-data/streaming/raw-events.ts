@@ -137,6 +137,7 @@ const BarPayloadSchema = Schema.Struct({
   t: Schema.String,
 })
 const QuotePayloadSchema = Schema.Struct({
+  S: Schema.optionalKey(Schema.String),
   bp: Schema.Finite,
   bs: Schema.Finite,
   ap: Schema.Finite,
@@ -340,6 +341,8 @@ export const decodeRawMarketRecord = (
         const payload = yield* decodeQuotePayload(envelope.payload).pipe(
           Result.mapError((cause) => fail('invalid raw quote', cause)),
         )
+        if (payload.S !== undefined && payload.S !== envelope.symbol)
+          return yield* Result.fail(fail('quote payload symbol differs from envelope'))
         if (payload.t !== envelope.eventTs && (yield* canonicalRawTimestamp(payload.t)) !== eventAt)
           return yield* Result.fail(fail('quote payload timestamp differs from envelope'))
         if (
