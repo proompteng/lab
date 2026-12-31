@@ -2,7 +2,7 @@ import { NodeHttpClient } from '@effect/platform-node'
 import * as Undici from '@effect/platform-node/Undici'
 import { Effect, Layer, Redacted } from 'effect'
 
-import { decodeBrokerProxyUrl } from '../broker/connection'
+import { decodeBrokerProxyUrl } from '../proxy-url'
 import { JevError } from './client'
 import { JevFailure } from './contract'
 

@@ -20,7 +20,7 @@ import {
 } from '../schemas'
 import { decodeBrokerProxyUrl, type InvalidBrokerProxyUrlFailure } from '../proxy-url'
 
-export { BrokerProvider, decodeBrokerProxyUrl }
+export { BrokerProvider }
 
 export const alpacaSandboxBaseUrl = 'https://paper-api.alpaca.markets' as const
 export const alpacaLiveBaseUrl = 'https://api.alpaca.markets' as const

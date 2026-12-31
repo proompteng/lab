@@ -17,8 +17,6 @@ import {
 } from './contract'
 import { verifyResearchReceipt } from './verify'
 
-export { verifyResearchReceipt }
-
 export const researchExpensePlan = (run: RetainedResearchRun, input: unknown) =>
   Result.gen(function* () {
     const receipt = yield* verifyResearchReceipt(run, input)
