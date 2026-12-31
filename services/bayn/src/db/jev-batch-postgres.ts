@@ -1087,7 +1087,7 @@ export const settleExpiredTerminalJevBatches = (
               cycle.terminal_at > ${cursor.position.terminalAt}::timestamptz
               OR (
                 cycle.terminal_at = ${cursor.position.terminalAt}::timestamptz
-                AND plan.batch_id COLLATE "C" > ${cursor.position.batchId} COLLATE "C"
+                AND unresolved_plan.batch_id COLLATE "C" > ${cursor.position.batchId} COLLATE "C"
               )
             )`
       const rows: ReadonlyArray<{ readonly batch_id: string; readonly terminal_at: string }> =

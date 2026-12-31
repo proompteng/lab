@@ -16,7 +16,12 @@ import { CycleState, CycleTerminalReason } from '../cycle/model'
 import { CycleStore } from '../cycle/store/model'
 import { operationalError } from '../errors'
 import { sha256 } from '../hash'
-import { JevBatchPlanVersion, JevCandidateResultStatus, usableEntryBatchInferences } from '../jev/batch'
+import {
+  JevBatchPlanVersion,
+  JevCandidateResultStatus,
+  makeJevBatchPlan,
+  usableEntryBatchInferences,
+} from '../jev/batch'
 import { JevBatchStore } from '../jev/batch-evaluation'
 import { JevClient } from '../jev/client'
 import { JevOutcome, makeJevEvaluationReceipt } from '../jev/evidence'
@@ -428,6 +433,37 @@ describeJevBatchPostgres((postgres) => {
             ),
           ),
         ).toBe(true)
+      }).pipe(atObservation),
+    )
+  })
+
+  test('terminal settlement pages past 64 plans sharing a terminal timestamp without losing or repeating work', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const cycles = yield* CycleStore
+        const { batchId: _, ...material } = excludedPlan
+        const plans = Array.from({ length: 65 }, (_, index) =>
+          Result.getOrThrow(
+            makeJevBatchPlan({
+              ...material,
+              cycleId: plan.cycleId,
+              observationHash: plan.observationHash,
+              snapshotId: sha256(`terminal-snapshot-${index}`),
+            }),
+          ),
+        )
+        yield* sql`INSERT INTO jev_batch_plans(batch_id,cycle_id,authority_generation_hash,observation_hash,payload)
+          SELECT p->>'batchId', p->>'cycleId', p->>'authorityGenerationHash', p->>'observationHash', p
+          FROM jsonb_array_elements(${sql.json(plans)}) p`
+        yield* cycles.activate(plan.cycleId, plan.observedAt)
+        yield* cycles.block(plan.cycleId, CycleTerminalReason.Risk, plan.observedAt)
+        expect(yield* settleExpiredTerminalJevBatches(sql, replayAccountId)).toEqual({
+          candidates: 65,
+          pending: 65,
+          sealed: 0,
+          failed: 0,
+        })
       }).pipe(atObservation),
     )
   })
