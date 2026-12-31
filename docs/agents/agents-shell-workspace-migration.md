@@ -2,6 +2,9 @@
 
 Agent Shell runs one replica with the `Recreate` strategy. It mounts two Ceph RBD volumes in the
 `agents` namespace. Both use the `ssd` StorageClass. The container root is read-only.
+The [100 Gbps selector](../../devices/galactic/scheduling/README.md) lets Kubernetes place the
+shell on Turin (AMD64) or Altra (ARM64). Ryzen is excluded. A replacement pod can change CPU
+architecture while keeping the same workspace.
 
 | Path | Storage | Lifetime |
 | --- | --- | --- |
