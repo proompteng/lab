@@ -72,7 +72,9 @@ const exposureLimit = (
   observedRolling: boolean,
   policy: PortfolioRiskPolicy,
 ) => {
-  const limit = observedRolling ? OBSERVED_P2_RANKING_CONFIG.maxCoreLegsPerCluster : policy.maxSameDirectionPerCluster
+  const limit = observedRolling
+    ? Math.min(OBSERVED_P2_RANKING_CONFIG.maxCoreLegsPerCluster, policy.maxSameDirectionPerCluster)
+    : policy.maxSameDirectionPerCluster
   // All combinations share one immutable cut. Measure each unordered pair once, before applying sides.
   const pairs = new Map<string, number | null>()
   const shares = (left: Exposure, right: Exposure): boolean | null => {
@@ -91,6 +93,13 @@ const exposureLimit = (
   }
 
   const crowded = (candidate: Exposure, reserved: readonly Exposure[]) => {
+    const candidateCluster = portfolioRiskClusterForSymbol(candidate.symbol)
+    if (observedRolling && candidateCluster !== undefined) {
+      const sameCluster = reserved.filter(
+        (leg) => leg.side === candidate.side && portfolioRiskClusterForSymbol(leg.symbol) === candidateCluster,
+      )
+      if (sameCluster.length >= limit) return true
+    }
     const linked = reserved.filter((leg) => shares(candidate, leg) === true)
     if (linked.length >= limit) return true
     // A new leg can't push an existing exposure past the limit either.
@@ -98,7 +107,7 @@ const exposureLimit = (
       (leg) => 1 + reserved.filter((other) => other !== leg && shares(leg, other) === true).length >= limit,
     )
   }
-  return { shares, crowded }
+  return { limit, shares, crowded }
 }
 
 export const preferIndependentXenonLegs = (
@@ -155,7 +164,7 @@ export const independentXenonChoices = (input: {
   readonly observedQuality: ((order: XenonPlannedEnterOrder) => bigint) | undefined
 }) => {
   const { choices, held, policy, peers, originatingMinute, observedQuality } = input
-  const { shares, crowded } = exposureLimit(peers, originatingMinute, observedQuality !== undefined, policy)
+  const { limit, shares, crowded } = exposureLimit(peers, originatingMinute, observedQuality !== undefined, policy)
   const positions = Array.from(held, ([symbol, side]) => ({ symbol, side }))
 
   // Each funding choice contains only pending admissions. Broker positions
@@ -168,7 +177,7 @@ export const independentXenonChoices = (input: {
       const sameCluster = reserved.filter(
         (leg) => leg.side === order.side && portfolioRiskClusterForSymbol(leg.symbol) === cluster,
       )
-      if (sameCluster.length >= policy.maxSameDirectionPerCluster || crowded(order, reserved)) return false
+      if (sameCluster.length >= limit || crowded(order, reserved)) return false
       reserved.push(order)
     }
     return true
