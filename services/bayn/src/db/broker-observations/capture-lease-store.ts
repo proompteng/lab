@@ -403,6 +403,8 @@ export const makeCaptureLeaseStore = (
       WHERE account_id = ${accountId} AND generation = ${ticket.generation}
     )`
 
+  // PostgreSQL can answer the per-account max() probes from the latest index entry.
+  // NOT EXISTS with a claim-derived cutoff can instead scan the account's entire history.
   const ticketUnfencedConditions = (ticket: BrokerObservationTicket) => sql`
       account_id = ${accountId} AND source_revision = ${sourceRevision} AND generation = ${ticket.generation}
         AND (poll_started_at IS NULL OR poll_started_at <= ${ticket.startedAt}::timestamptz)
@@ -418,31 +420,26 @@ export const makeCaptureLeaseStore = (
           WHERE account_id = ${accountId}
             AND admitted_at >= (SELECT mutation_cutoff_at FROM capture_claim)
         )
-        AND NOT EXISTS (
-          SELECT 1 FROM native_protection_cancel_commands
+        AND NOT COALESCE((
+          SELECT max(requested_at) FROM native_protection_cancel_commands
           WHERE account_id = ${accountId}
-            AND requested_at >= (SELECT mutation_cutoff_at FROM capture_claim)
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM native_protection_cancel_receipts
+        ) >= (SELECT mutation_cutoff_at FROM capture_claim), false)
+        AND NOT COALESCE((
+          SELECT max(observed_at) FROM native_protection_cancel_receipts
           WHERE account_id = ${accountId}
-            AND observed_at >= (SELECT mutation_cutoff_at FROM capture_claim)
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM broker_events
+        ) >= (SELECT mutation_cutoff_at FROM capture_claim), false)
+        AND NOT COALESCE((
+          SELECT max(observed_at) FROM broker_events
           WHERE account_id = ${accountId}
-            AND observed_at > ${ticket.startedAt}::timestamptz
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM broker_source_events
+        ) > ${ticket.startedAt}::timestamptz, false)
+        AND NOT COALESCE((
+          SELECT max(recorded_at) FROM broker_source_events
           WHERE account_id = ${accountId}
-            AND recorded_at > (SELECT claimed_at FROM capture_claim)
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM broker_activity_events
+        ) > (SELECT claimed_at FROM capture_claim), false)
+        AND NOT COALESCE((
+          SELECT max(recorded_at) FROM broker_activity_events
           WHERE account_id = ${accountId}
-            AND recorded_at > (SELECT claimed_at FROM capture_claim)
-        )`
+        ) > (SELECT claimed_at FROM capture_claim), false)`
 
   const isTicketUnfenced = (ticket: BrokerObservationTicket): Effect.Effect<boolean, BrokerReadError> =>
     runBrokerObservationStore(
