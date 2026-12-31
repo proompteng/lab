@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { Deferred, Effect, Option, Redacted, Result } from 'effect'
+import { Clock, Deferred, Effect, Fiber, Option, Redacted, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 
 import { BrokerEnvironment } from '../broker/identity'
@@ -1821,7 +1821,7 @@ describe('Jev exit advice integration with position protection', () => {
     expect(jevCalls).toBe(1)
   })
 
-  test('reuses one shared observation snapshot across multiple qualifying exit-advice positions in a single pass', async () => {
+  const runExitPair = async (intcZone: 'FAILED_TRADE' | 'SUSTAINED_WINNER', delayMs: number) => {
     const nflx = await buildScenario({
       accountId: 'v60-exit-advice-shared-snap',
       symbol: 'NFLX',
@@ -1831,9 +1831,10 @@ describe('Jev exit advice integration with position protection', () => {
     const intcStopMicros = priceWithBps(intcMicros, -150)
     const intcStopLimitMicros = priceWithBps(intcStopMicros, -20)
     const intcTpMicros = priceWithBps(intcMicros, v58SafetyTakeProfitBps)
-    // Both INTC and NFLX entered at 16:00Z, so at 16:58:10Z BOTH qualify for JevExitAdvice.
     const entryAt = '2026-09-04T16:00:00.000Z'
     const checkAt = '2026-09-04T16:58:10.000Z'
+    // The NFLX quote is still actionable, but waiting out PostgreSQL's full history timeout would age it out.
+    const nflxQuoteAt = delayMs ? '2026-09-04T16:58:05.000Z' : checkAt
     const nflxPlan = nflx.plan
     const intcPlan = {
       ...nflxPlan,
@@ -1997,352 +1998,12 @@ describe('Jev exit advice integration with position protection', () => {
 
     const nflxEntry = Number(nflx.entryMicros) / 1_000_000
     const intcEntry = Number(intcMicros) / 1_000_000
+    // A falling position loses 58 bps. The winner peaks at +50 bps and then gives back 25.
     const nflxCloses = Array.from({ length: 59 }, (_, i) => nflxEntry * (1 - i * 0.0001))
-    const intcCloses = Array.from({ length: 59 }, (_, i) => intcEntry * (1 - i * 0.0001))
-    const nflxLast = nflxCloses.at(-1)!
-    const intcLast = intcCloses.at(-1)!
-    let contextSnapshotLoads = 0
-    const marketData: IntradayMarketDataService = {
-      check: Effect.void,
-      verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
-      loadSnapshot: (query) =>
-        Effect.sync(() => {
-          if (query.purpose === undefined) contextSnapshotLoads += 1
-          const raw = makeIntradayMomentumTestSnapshot(v60, { ...query, archiveWatermarks: [] }, { NFLX: 0, INTC: 0 })
-          const startMs = Math.floor(Date.parse(entryAt) / 60_000) * 60_000
-          const bars = raw.bars.map((bar) => {
-            const series = bar.symbol === 'NFLX' ? nflxCloses : bar.symbol === 'INTC' ? intcCloses : undefined
-            if (series === undefined) return bar
-            const idx = Math.floor((Date.parse(bar.eventAt) - startMs) / 60_000)
-            if (idx < 0 || idx >= series.length) return bar
-            const close = series[idx]!
-            const open = idx === 0 ? close : series[idx - 1]!
-            return {
-              ...bar,
-              open,
-              high: Math.max(open, close) + 0.01,
-              low: Math.min(open, close) - 0.01,
-              close,
-              volume: 1000,
-              vwap: close,
-            }
-          })
-          const quotes = raw.quotes.map((q) => {
-            if (q.symbol === 'NFLX') {
-              return {
-                ...q,
-                feed: 'iex' as const,
-                bidPrice: nflxLast - 0.01,
-                askPrice: nflxLast + 0.01,
-                bidSize: 500,
-                askSize: 500,
-                eventAt: checkAt,
-                ingestedAt: checkAt,
-              }
-            }
-            if (q.symbol === 'INTC') {
-              return {
-                ...q,
-                feed: 'iex' as const,
-                bidPrice: intcLast - 0.01,
-                askPrice: intcLast + 0.01,
-                bidSize: 500,
-                askSize: 500,
-                eventAt: checkAt,
-                ingestedAt: checkAt,
-              }
-            }
-            return q
-          })
-          return streamingFixtureFromRaw({ ...raw, bars, quotes }, query).snapshot
-        }),
-    }
-
-    const adviceDb = makeInMemoryExitAdviceStore()
-    const consultedSymbols: string[] = []
-    const cancels: string[] = []
-    const jevClient: JevClient['Service'] = {
-      evaluate: (rawRequest) =>
-        Effect.sync(() => {
-          const { request, requestHash } = Result.getOrThrow(prepareJevRequest(rawRequest))
-          const sym = (request.state as { symbol: string }).symbol
-          consultedSymbols.push(sym)
-          // INTC holds; NFLX exits — both use the same shared 18-symbol context snapshot!
-          const raw =
-            sym === 'INTC'
-              ? makeRawAdviceResponse(request, {
-                  regime: {
-                    favorable_continuation: 0.75,
-                    orderly_pullback: 0.15,
-                    stalled_drift: 0.05,
-                    adverse_reversal: 0.05,
-                  },
-                  thesisIntact: 0.85,
-                  adverseReversalConfirmed: 0.1,
-                  continuationLikely: 0.8,
-                })
-              : makeRawAdviceResponse(request)
-          const decoded = Result.getOrThrow(decodeJevResponse(request, raw))
-          const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
-          return {
-            requestHash,
-            responseHash,
-            startedAt: checkAt,
-            completedAt: checkAt,
-            response: authenticateJevResponse(requestHash, responseHash, decoded),
-          }
-        }),
-    }
-
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        yield* TestClock.setTime(Date.parse(checkAt))
-        return yield* advancePositionProtection({
-          input: {
-            accountId: nflx.fx.accountId,
-            authorityGenerationHash: nflx.fx.generationHash,
-            brokerEnvironment: BrokerEnvironment.Sandbox,
-            reconciliationIntervalMs: 30_000,
-            reconciliationPassTimeoutMs: 30_000,
-            strategy: fixtureRuntime,
-            intradayMarketData: marketData,
-          },
-          cycle: nflx.fx.cycle,
-          document: multiDoc,
-          policy: nflx.v8Policy,
-          protocol: nflx.protocol,
-          reconciliation: recon as unknown as ReconciliationPassResult,
-          capability: {
-            _tag: 'Mutation',
-            executionProgram: {
-              ...sandboxExecutionProgram(nflx.fx.generationHash),
-              cancelProtectionOrder: (intentId, brokerOrderId) =>
-                Effect.sync(() => {
-                  cancels.push(`${intentId}:${brokerOrderId}`)
-                  return {
-                    _tag: 'Accepted' as const,
-                    phase: 'Fresh' as const,
-                    receipt: {
-                      command: { intentId, brokerOrderId, accountId: nflx.fx.accountId, requestedAt: checkAt },
-                      requestHash: 'f'.repeat(64),
-                      evidence: { requestId: 'cancel', status: 204, contentHash: 'c'.repeat(64), observedAt: checkAt },
-                    },
-                  }
-                }),
-            },
-          },
-          closeDue: false,
-          closeExpiresAt: nflx.fx.cycle.window.executionCloseAt,
-        })
-      }).pipe(
-        withFixtureIntentStore({
-          read: (id) => Effect.succeed(Option.fromUndefinedOr(protective.find((r) => r.intent.intentId === id))),
-          protectionForCycle: () => Effect.succeed(protective),
-          commitClosing: (planned, risk) =>
-            Effect.succeed({
-              record: {
-                intent: { ...planned, state: IntentState.Approved, riskDecisionId: risk.decisionId },
-                decision: risk,
-                stateVersion: 1,
-                updatedAt: checkAt,
-              },
-              deduplicated: false,
-            }),
-        }),
-        withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
-        Effect.provideService(JevPositionStore, { read: () => Effect.succeed(portfolio) }),
-        Effect.provideService(JevClient, jevClient),
-        Effect.provideService(JevExitAdviceStore, adviceDb.store),
-        Effect.provide(BaynFeatureFlagsStatic({ xenonTripleRisk: true })),
-        Effect.provide(TestClock.layer()),
-      ),
-    )
-
-    expect(consultedSymbols).toEqual(['INTC', 'NFLX'])
-    expect(contextSnapshotLoads).toBe(1)
-    expect(cancels).toEqual([`${nflx.protective[0]!.intent.intentId}:${nflxOrders.profit.brokerOrderId}`])
-  })
-
-  test('prepares multi-position exit advice concurrently with single in-flight snapshot and consults FAILED_TRADE ahead of alphabetically earlier SUSTAINED_WINNER', async () => {
-    const nflx = await buildScenario({
-      accountId: 'v60-exit-advice-urgency-concurrent',
-      symbol: 'NFLX',
-      entryPriceMicros: 250_000_000n,
+    const intcCloses = Array.from({ length: 59 }, (_, i) => {
+      if (intcZone === 'FAILED_TRADE') return intcEntry * (1 - i * 0.0001)
+      return i < 40 ? intcEntry * (1 + (i / 39) * 0.005) : intcEntry * (1 + 0.005 - ((i - 39) / 19) * 0.0025)
     })
-    const intcMicros = 50_000_000n
-    const intcStopMicros = priceWithBps(intcMicros, -150)
-    const intcStopLimitMicros = priceWithBps(intcStopMicros, -20)
-    const intcTpMicros = priceWithBps(intcMicros, v58SafetyTakeProfitBps)
-    const entryAt = '2026-09-04T16:00:00.000Z'
-    const checkAt = '2026-09-04T16:58:10.000Z'
-    const nflxPlan = nflx.plan
-    const intcPlan = {
-      ...nflxPlan,
-      levels: {
-        ...nflxPlan.levels,
-        symbol: 'INTC',
-        stopPriceMicros: intcStopMicros.toString(),
-        stopLimitPriceMicros: intcStopLimitMicros.toString(),
-        profitLimitPriceMicros: intcTpMicros.toString(),
-        maximumEntryPriceMicros: intcMicros.toString(),
-      },
-    } as FundedEntryExitPlan
-    const multiExitPolicy = jevPositionExitPolicy(nflx.protocol, { NFLX: nflxPlan, INTC: intcPlan })
-    const intcEntryIntent: Intent = {
-      ...nflx.protective[0]!.intent,
-      intentId: 'e'.repeat(64),
-      clientOrderId: 'intc-urgency-client',
-      symbol: 'INTC',
-      quantityAtoms: sh(100).toString(),
-      limitPriceMicros: intcMicros.toString(),
-      notionalLimitMicros: (100n * intcMicros).toString(),
-      protection: {
-        _tag: 'Bracket',
-        stopPriceMicros: intcStopMicros.toString(),
-        stopLimitPriceMicros: intcStopLimitMicros.toString(),
-        profitLimitPriceMicros: intcTpMicros.toString(),
-      },
-    }
-    const multiDoc = {
-      ...nflx.document,
-      orderedIntentIds: [nflx.protective[0]!.intent.intentId, intcEntryIntent.intentId],
-      strategyDecision: { ...nflx.document.strategyDecision, exitPolicy: multiExitPolicy },
-    } as typeof nflx.document
-    const protective: StoredIntent[] = [
-      ...nflx.protective,
-      {
-        intent: intcEntryIntent,
-        decision: {
-          ...nflx.fx.entryDecision,
-          intentId: intcEntryIntent.intentId,
-          policyHash: nflx.protective[0]!.intent.policyHash,
-        },
-        stateVersion: 1,
-        updatedAt: entryAt,
-      },
-    ]
-    const nflxOrders = nflx.makeBracketOrders(checkAt)
-    const intcParent: Order = {
-      ...nflxOrders.parent,
-      brokerOrderId: 'intc-urgency-parent',
-      clientOrderId: intcEntryIntent.clientOrderId,
-      intentId: intcEntryIntent.intentId,
-      symbol: 'INTC',
-      limitPriceMicros: intcMicros.toString(),
-    }
-    const intcProfit: Order = {
-      ...nflxOrders.profit,
-      brokerOrderId: 'intc-urgency-tp',
-      clientOrderId: `${intcEntryIntent.clientOrderId}-tp`,
-      intentId: intcEntryIntent.intentId,
-      parentBrokerOrderId: intcParent.brokerOrderId,
-      symbol: 'INTC',
-      limitPriceMicros: intcTpMicros.toString(),
-    }
-    const intcStop: Order = {
-      ...nflxOrders.stop,
-      brokerOrderId: 'intc-urgency-sl',
-      clientOrderId: `${intcEntryIntent.clientOrderId}-sl`,
-      intentId: intcEntryIntent.intentId,
-      parentBrokerOrderId: intcParent.brokerOrderId,
-      symbol: 'INTC',
-      stopPriceMicros: intcStopMicros.toString(),
-      limitPriceMicros: intcStopLimitMicros.toString(),
-    }
-    const allOrders = [
-      nflxOrders.parent,
-      nflxOrders.profit,
-      nflxOrders.stop,
-      intcParent,
-      intcProfit,
-      intcStop,
-    ].toSorted((a, b) => a.brokerOrderId.localeCompare(b.brokerOrderId))
-    const positions = [
-      makePositionRecord(nflx.fx.accountId, 'NFLX', 100, nflx.entryMicros, checkAt),
-      makePositionRecord(nflx.fx.accountId, 'INTC', 100, intcMicros, checkAt),
-    ]
-    const base = nflx.fx.makeRecon(checkAt, positions, allOrders)
-    const account = {
-      ...base.brokerState.account,
-      equityMicros: '93514660000',
-      buyingPowerMicros: '374058640000',
-      observedAt: checkAt,
-    }
-    const hash = Result.getOrThrow(
-      reconciledStateHash({
-        account,
-        positions,
-        positionsObservedAt: checkAt,
-        orders: allOrders,
-        ordersObservedAt: checkAt,
-        accountingHash: base.brokerState.accountingHash,
-      }),
-    )
-    const reconciliation = { ...base.brokerState.reconciliation, expectedHash: hash, observedHash: hash }
-    const recon = {
-      ...base,
-      report: { ...base.report, reconciliation },
-      brokerState: { ...base.brokerState, account, orders: allOrders, reconciliation },
-      riskContext: {
-        ...base.riskContext,
-        dayStartEquityMicros: '93514660000',
-        peakEquityMicros: '100080975000',
-        authority: { ...base.riskContext.authority!, kill: KillState.Clear, updatedAt: checkAt },
-      },
-    }
-    const portfolio = Result.getOrThrow(
-      decodeJevPortfolio({
-        purpose: JevPurpose.Manage,
-        brokerState: recon.brokerState,
-        entryDecisionHash: multiDoc.contentHash,
-        exitPolicy: multiExitPolicy,
-        protectionIntentIds: [nflx.protective[0]!.intent.intentId, intcEntryIntent.intentId],
-        exitRequestedAt: null,
-        profitExitRequested: false,
-        entryIntentIds: [nflx.protective[0]!.intent.intentId, intcEntryIntent.intentId],
-        entryFills: [
-          {
-            schemaVersion: 'bayn.fill.v2',
-            accountId: nflx.fx.accountId,
-            fillId: 'intc-urgency-fill',
-            brokerOrderId: intcParent.brokerOrderId,
-            clientOrderId: intcEntryIntent.clientOrderId,
-            intentId: intcEntryIntent.intentId,
-            symbol: 'INTC',
-            side: intcEntryIntent.side,
-            quantityAtoms: sh(100).toString(),
-            priceAtoms: (intcMicros * 1_000n).toString(),
-            feeMicros: '0',
-            occurredAt: entryAt,
-          },
-          {
-            schemaVersion: 'bayn.fill.v2',
-            accountId: nflx.fx.accountId,
-            fillId: 'nflx-urgency-fill',
-            brokerOrderId: nflxOrders.parent.brokerOrderId,
-            clientOrderId: nflx.protective[0]!.intent.clientOrderId,
-            intentId: nflx.protective[0]!.intent.intentId,
-            symbol: 'NFLX',
-            side: nflx.protective[0]!.intent.side,
-            quantityAtoms: sh(100).toString(),
-            priceAtoms: (nflx.entryMicros * 1_000n).toString(),
-            feeMicros: '0',
-            occurredAt: entryAt,
-          },
-        ],
-        entryInventoryDebit: { quantityAtoms: '0', costBasisMicros: '0' },
-        protectionDisposals: { quantityAtoms: '0', costBasisMicros: '0' },
-      }),
-    )
-    if (portfolio.purpose !== JevPurpose.Manage) throw new Error('expected managed portfolio')
-
-    const nflxEntry = Number(nflx.entryMicros) / 1_000_000
-    const intcEntry = Number(intcMicros) / 1_000_000
-    // NFLX is a FAILED_TRADE (-58 bps drawdown); INTC is a SUSTAINED_WINNER (+50 bps peak -> +25 bps pullback).
-    const nflxCloses = Array.from({ length: 59 }, (_, i) => nflxEntry * (1 - i * 0.0001))
-    const intcCloses = Array.from({ length: 59 }, (_, i) =>
-      i < 40 ? intcEntry * (1 + (i / 39) * 0.005) : intcEntry * (1 + 0.005 - ((i - 39) / 19) * 0.0025),
-    )
     const nflxLast = nflxCloses.at(-1)!
     const intcLast = intcCloses.at(-1)!
     let contextSnapshotLoads = 0
@@ -2353,7 +2014,7 @@ describe('Jev exit advice integration with position protection', () => {
         Effect.gen(function* () {
           if (query.purpose === undefined) {
             contextSnapshotLoads += 1
-            // Yield across a fiber boundary so any concurrent caller hits the in-flight Deferred cache.
+            // Allow both candidates to join the same in-flight snapshot.
             yield* Effect.yieldNow
           }
           const raw = makeIntradayMomentumTestSnapshot(v60, { ...query, archiveWatermarks: [] }, { NFLX: 0, INTC: 0 })
@@ -2384,7 +2045,7 @@ describe('Jev exit advice integration with position protection', () => {
                 askPrice: nflxLast + 0.01,
                 bidSize: 500,
                 askSize: 500,
-                eventAt: checkAt,
+                eventAt: nflxQuoteAt,
                 ingestedAt: checkAt,
               }
             }
@@ -2421,6 +2082,7 @@ describe('Jev exit advice integration with position protection', () => {
           } else {
             yield* Deferred.await(bothHistoryStarted)
           }
+          if (pos.symbol === 'INTC' && delayMs > 0) yield* Effect.sleep(delayMs)
           const result = yield* adviceDb.store.readPositionHistory(pos)
           activeHistoryReads -= 1
           return result
@@ -2428,21 +2090,37 @@ describe('Jev exit advice integration with position protection', () => {
     }
 
     const consultedSymbols: string[] = []
+    const consultationDelays: number[] = []
     const cancels: string[] = []
     const jevClient: JevClient['Service'] = {
       evaluate: (rawRequest) =>
-        Effect.sync(() => {
+        Effect.gen(function* () {
+          const evaluatedAt = new Date(yield* Clock.currentTimeMillis).toISOString()
           const { request, requestHash } = Result.getOrThrow(prepareJevRequest(rawRequest))
           const sym = (request.state as { symbol: string }).symbol
           consultedSymbols.push(sym)
-          const raw = makeRawAdviceResponse(request)
+          consultationDelays.push(Date.parse(evaluatedAt) - Date.parse(checkAt))
+          const raw =
+            sym === 'INTC' && intcZone === 'FAILED_TRADE'
+              ? makeRawAdviceResponse(request, {
+                  regime: {
+                    favorable_continuation: 0.75,
+                    orderly_pullback: 0.15,
+                    stalled_drift: 0.05,
+                    adverse_reversal: 0.05,
+                  },
+                  thesisIntact: 0.85,
+                  adverseReversalConfirmed: 0.1,
+                  continuationLikely: 0.8,
+                })
+              : makeRawAdviceResponse(request)
           const decoded = Result.getOrThrow(decodeJevResponse(request, raw))
           const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
           return {
             requestHash,
             responseHash,
-            startedAt: checkAt,
-            completedAt: checkAt,
+            startedAt: evaluatedAt,
+            completedAt: evaluatedAt,
             response: authenticateJevResponse(requestHash, responseHash, decoded),
           }
         }),
@@ -2451,7 +2129,7 @@ describe('Jev exit advice integration with position protection', () => {
     await Effect.runPromise(
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(checkAt))
-        return yield* advancePositionProtection({
+        const pass = yield* advancePositionProtection({
           input: {
             accountId: nflx.fx.accountId,
             authorityGenerationHash: nflx.fx.generationHash,
@@ -2487,7 +2165,10 @@ describe('Jev exit advice integration with position protection', () => {
           },
           closeDue: false,
           closeExpiresAt: nflx.fx.cycle.window.executionCloseAt,
-        })
+        }).pipe(Effect.forkChild)
+        yield* Deferred.await(bothHistoryStarted)
+        if (delayMs > 0) yield* TestClock.adjust(delayMs)
+        return yield* Fiber.join(pass)
       }).pipe(
         withFixtureIntentStore({
           read: (id) => Effect.succeed(Option.fromUndefinedOr(protective.find((r) => r.intent.intentId === id))),
@@ -2512,12 +2193,21 @@ describe('Jev exit advice integration with position protection', () => {
       ),
     )
 
-    // Both held positions prepared concurrently via 1 in-flight deduplicated snapshot, and NFLX (FAILED_TRADE)
-    // preempted alphabetically earlier INTC (SUSTAINED_WINNER) without burning INTC's claim or cooldown.
     expect(maxConcurrentHistoryReads).toBe(2)
     expect(contextSnapshotLoads).toBe(1)
-    expect(consultedSymbols).toEqual(['NFLX'])
-    expect(adviceDb.claimedSlots.size).toBe(1)
+    expect(adviceDb.claimedSlots.size).toBe(consultedSymbols.length)
     expect(cancels).toEqual([`${nflx.protective[0]!.intent.intentId}:${nflxOrders.profit.brokerOrderId}`])
+    return { consultedSymbols, consultationDelays }
+  }
+
+  test('reuses one shared observation snapshot across multiple qualifying exit-advice positions in a single pass', async () => {
+    const { consultedSymbols } = await runExitPair('FAILED_TRADE', 0)
+    expect(consultedSymbols).toEqual(['INTC', 'NFLX'])
+  })
+
+  test.each([0, 5_000])('prioritizes failed NFLX over INTC with %i ms sibling history delay', async (delayMs) => {
+    const { consultedSymbols, consultationDelays } = await runExitPair('SUSTAINED_WINNER', delayMs)
+    expect(consultedSymbols).toEqual(['NFLX'])
+    expect(consultationDelays[0]).toBeLessThan(1000)
   })
 })
