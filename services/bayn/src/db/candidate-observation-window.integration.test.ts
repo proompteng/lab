@@ -26,6 +26,7 @@ import { makeIntradayCycleDraft } from '../cycle/runner/calendar-decisions'
 import { makeInitialCycle } from '../cycle/store/decisions'
 import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
+import { entryFeatureFlagsVersion } from '../feature-flags/catalog'
 import { jevObservationQuery } from '../jev/runtime'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { makeCandidateObservationStore, latestJevObservationWindowQuery } from './candidate-observation-postgres'
@@ -509,6 +510,50 @@ describePostgres('PostgreSQL consumed Jev window lookup', () => {
         expect(yield* read(2)).toEqual([
           { cycleId: sibling, authorityGenerationHash: authority, symbol: 'NVDA', protectionIntentIds: [intent] },
         ])
+      }),
+    ))
+
+  test('V60 carries a held allocation only for a fully filled observed triple-risk order', () =>
+    withXenonWindow(({ sql, initialize, insertObservation, read }) =>
+      Effect.gen(function* () {
+        yield* initialize(v60OrderFlow)
+        yield* insertObservation(sibling, 'obs-alloc', intent, 'NVDA', minuteEnd(45))
+        const base = {
+          cycleId: sibling,
+          authorityGenerationHash: authority,
+          symbol: 'NVDA',
+          protectionIntentIds: [intent],
+        }
+        const flags = { schemaVersion: entryFeatureFlagsVersion, xenonTripleRisk: true, xenonObservedRanking: true }
+        const setFlags = (value: Record<string, string | boolean>) =>
+          sql`UPDATE autonomous_cycle_shadow_decisions
+              SET document = jsonb_set(document, '{strategyDecision,featureFlags}', ${sql.json(value)})
+              WHERE cycle_id = ${sibling}`
+        const readFill = () => read(46, v60OrderFlow)
+        yield* sql`UPDATE intents SET quantity_atoms = 2000000000 WHERE intent_id = ${intent}`
+        yield* setFlags(flags)
+        expect(yield* readFill()).toEqual([base])
+        yield* sql`INSERT INTO fills(intent_id, account_id, symbol, side, quantity_atoms)
+          VALUES (${intent}, 'account', 'NVDA', 'BUY', 1000000000)`
+        expect(yield* readFill()).toEqual([{ ...base, waterfillAllocatedQuantityAtoms: '2000000000' }])
+        yield* sql`UPDATE intents SET terminal_outcome = 'CANCELED' WHERE intent_id = ${intent}`
+        expect(yield* readFill()).toEqual([base])
+        yield* sql`UPDATE intents SET terminal_outcome = 'FILLED' WHERE intent_id = ${intent}`
+        for (const invalid of [
+          {},
+          { xenonTripleRisk: true, xenonObservedRanking: true },
+          { schemaVersion: entryFeatureFlagsVersion, xenonTripleRisk: true },
+          { schemaVersion: entryFeatureFlagsVersion, xenonObservedRanking: true },
+          { ...flags, xenonTripleRisk: false },
+          { ...flags, xenonObservedRanking: false },
+          { ...flags, xenonTripleRisk: 'true' },
+          { ...flags, xenonObservedRanking: 'true' },
+          { ...flags, schemaVersion: 'bayn.jev-entry-feature-flags.v2' },
+          { ...flags, unknownFlag: true },
+        ]) {
+          yield* setFlags(invalid)
+          expect(yield* readFill(), JSON.stringify(invalid)).toEqual([base])
+        }
       }),
     ))
 

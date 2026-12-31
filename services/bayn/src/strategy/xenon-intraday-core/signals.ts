@@ -1,6 +1,7 @@
 import { quantizeInstrumentPriceMicros } from '../../broker/alpaca-price'
 import type { PortfolioRiskCluster } from '../../jev/portfolio-risk-allocator'
 import {
+  compareObservedP2Priority,
   computeObservedAtr10Bps,
   computeObservedRawAtr10Bps,
   OBSERVED_P2_RANKING_CONFIG,
@@ -16,6 +17,7 @@ import {
   type XenonObservedTechnicalCompleteness,
 } from './observed-ranking'
 import {
+  effectiveXenonHoldMinutes,
   isRollingXenonMinute,
   resolveXenonEffectiveSizingLimits,
   rollingXenonSchedule,
@@ -1754,6 +1756,12 @@ export class XenonIntradayCorePlanner {
         ) {
           return orders
         }
+        const sessionTotalMinutes = input.totalMinutes ?? this.flattenMin + this.policy.hardFlatBeforeCloseMinutes
+        const remainingHoldMinutes = effectiveXenonHoldMinutes({
+          tag: 'P2_MID_SEMI',
+          effectiveMinute: m,
+          totalMinutes: sessionTotalMinutes,
+        })
         const selected = selectObservedP2Candidates({
           policy: this.policy,
           symbols: this.symbols,
@@ -1768,6 +1776,7 @@ export class XenonIntradayCorePlanner {
             windowStats: obsStats,
             ...(obsTech === undefined ? {} : { technicalCompleteness: obsTech }),
           },
+          remainingHoldMinutes,
           ...(input.eligibleObservedP2Order === undefined && input.preferIndependent !== undefined
             ? { preferIndependent: input.preferIndependent }
             : {}),
@@ -1812,11 +1821,15 @@ export class XenonIntradayCorePlanner {
             })
           let used = 0.0
           if (input.eligibleObservedP2Order === undefined) {
+            const plannedEntries: {
+              readonly leg: XenonObservedRankedCandidate
+              readonly order: XenonPlannedEnterOrder
+            }[] = []
             for (const leg of selected.coreLegs) {
               const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - used)
               const o = makeCoreOrder(leg, nU)
               if (o !== null) {
-                orders.push(o)
+                plannedEntries.push({ leg, order: o })
                 used += o.notionalUsd
               }
             }
@@ -1824,10 +1837,12 @@ export class XenonIntradayCorePlanner {
               const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - used)
               const o = makeEtfOrder(etf, nU)
               if (o !== null) {
-                orders.push(o)
+                plannedEntries.push({ leg: etf, order: o })
                 used += o.notionalUsd
               }
             }
+            plannedEntries.sort((a, b) => compareObservedP2Priority(a.leg, b.leg))
+            for (const entry of plannedEntries) orders.push(entry.order)
           } else {
             const eligibleOrder = input.eligibleObservedP2Order
             const probeCap = Math.min(this.sizing.p2EquityCapUsd * vsc, budget)
@@ -2073,8 +2088,18 @@ export class XenonIntradayCorePlanner {
             const testedCoreEligibility = chosen.passTested
             const testedEtfEligibility = chosen.passTestedEtf
             const pinnedOrders = chosenPinned.pinnedOrders
-            for (const o of chosen.passCoreOrders) orders.push(o)
-            for (const o of chosen.passEtfOrders) orders.push(o)
+            const plannedEntries: {
+              readonly leg: XenonObservedRankedCandidate
+              readonly order: XenonPlannedEnterOrder
+            }[] = []
+            for (let idx = 0; idx < chosen.passCoreOrders.length; idx++) {
+              plannedEntries.push({ leg: chosen.passCoreLegs[idx]!, order: chosen.passCoreOrders[idx]! })
+            }
+            for (let idx = 0; idx < chosen.passEtfOrders.length; idx++) {
+              plannedEntries.push({ leg: chosen.passEtfLegs[idx]!, order: chosen.passEtfOrders[idx]! })
+            }
+            plannedEntries.sort((a, b) => compareObservedP2Priority(a.leg, b.leg))
+            for (const entry of plannedEntries) orders.push(entry.order)
             used = chosen.passUsed
 
             const netSignalBpsBySymbol = new Map<string, number>()

@@ -550,8 +550,8 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     expect(reentrySymbols).toHaveLength(3)
     expect(reentrySymbols).not.toContain('AMD')
     expect(reentrySymbols[0]).toBe('MSFT')
-    expect(portfolioRiskClusterForSymbol(reentrySymbols[1]!)).toBe('SEMICONDUCTORS')
-    expect(reentrySymbols[2]).toBe('QQQ')
+    expect(reentrySymbols[1]).toBe('QQQ')
+    expect(portfolioRiskClusterForSymbol(reentrySymbols[2]!)).toBe('SEMICONDUCTORS')
 
     // When every symbol in SEMICONDUCTORS is blocked by reentry losses, do not backfill from another cluster.
     const allSemisBlocked = Result.getOrThrow(
@@ -764,7 +764,7 @@ describe('xenon-signals V60 PAPER observed adaptive ranking', () => {
     })
     const res = Result.getOrThrow(xenonEntryOrdersWithFeatures(obs, { featureFlags: flags }))
     // All 6 invalid/under-depth semis (AMD, NVDA, AVGO, INTC, MU, MRVL) are rejected; COHR takes the open semi slot at default +15bp.
-    expect(res.map((c) => c.order.symbol)).toEqual(['MSFT', 'COHR', 'QQQ'])
+    expect(res.map((c) => c.order.symbol)).toEqual(['MSFT', 'QQQ', 'COHR'])
     expect(res[0]!.tobUsd).toBeCloseTo(100.91 * 60, 6)
 
     // 2. maximumQuoteAgeMs: 0 rejects a quote even 1ns older than cutoffAt
@@ -1694,12 +1694,45 @@ describe('observed P2 peer replacement end-to-end through Jev', () => {
       'QQQ',
     ])
 
-    const unrelatedHeld = makeObservedEntryFixture({
+    // Verified Bayn-protected prior-window position unlocks rolling P2 into free slots while excluding the held symbol.
+    const protectedPriorHeld = makeObservedEntryFixture({
       minute: 180,
       retFor: LONG_LEADER_RET_FOR,
       heldPosition: { symbol: 'AAPL', side: 'LONG' },
     })
-    expect(prepareObservedBatchRequests(unrelatedHeld, { featureFlags: OBSERVED_ON_FLAGS }).requestedSymbols).toEqual(
+    const protectedPriorBatch = prepareObservedBatchRequests(protectedPriorHeld, { featureFlags: OBSERVED_ON_FLAGS })
+    expect(protectedPriorBatch.requestedSymbols).toEqual(['AMD', 'MSFT', 'QQQ'])
+    expect(protectedPriorBatch.requestedSymbols).not.toContain('AAPL')
+    expect(protectedPriorBatch.plan.candidates.find((c) => c.symbol === 'AAPL')).toMatchObject({
+      status: JevCandidatePlanStatus.Excluded,
+      reason: JevEntryExclusion.ConcurrentPositionOccupied,
+    })
+    const protectedPriorReplay = Result.getOrThrow(
+      reproduceJevTradingSignalBatchEvidence(protectedPriorHeld.observation.payload, protectedPriorBatch.plan, {
+        featureFlags: OBSERVED_ON_FLAGS,
+      }),
+    )
+    expect(protectedPriorReplay.plan.batchId).toBe(protectedPriorBatch.plan.batchId)
+
+    // Unprotected / unattributed prior position still fails closed with zero candidates.
+    const unprotectedBase = {
+      ...protectedPriorHeld.portfolio.brokerState,
+      orders: [],
+    }
+    const unprotectedHash = Result.getOrThrow(reconciledStateHash(unprotectedBase))
+    const unprotectedHeld = makeObservedEntryFixture({
+      minute: 180,
+      retFor: LONG_LEADER_RET_FOR,
+      brokerState: {
+        ...unprotectedBase,
+        reconciliation: {
+          ...unprotectedBase.reconciliation,
+          expectedHash: unprotectedHash,
+          observedHash: unprotectedHash,
+        },
+      },
+    })
+    expect(prepareObservedBatchRequests(unprotectedHeld, { featureFlags: OBSERVED_ON_FLAGS }).requestedSymbols).toEqual(
       [],
     )
   })
@@ -2474,7 +2507,7 @@ describe('V60 observedMarket across F1/F3/P2, technical ablation, and V59 contro
     }
   })
 
-  test('skips SHORT borrow preflight when capacity is exhausted, unrelated position is held, or pinned fill opposes SHORT market', async () => {
+  test('skips SHORT borrow preflight when capacity is exhausted, unprotected position is held, or pinned fill opposes SHORT market', async () => {
     const retFor = (symbol: string) =>
       symbol === 'QQQ' ? -35 : symbol === 'IWM' ? -25 : symbol === 'AMD' ? -110 : symbol === 'MSFT' ? -95 : -15
     const tighterQqq = (quote: RawFixtureQuote, close: number) => {
@@ -2484,12 +2517,15 @@ describe('V60 observedMarket across F1/F3/P2, technical ablation, and V59 contro
     const observedAt = at(181, 1_000)
     const basePortfolio = xenonOpeningPortfolioAt(observedAt)
     const accountId = basePortfolio.brokerState.account.accountId
-    const makeBrokerStateWithHoldings = (held: Parameters<typeof normalizedXenonHoldings>[0]) => {
+    const makeBrokerStateWithHoldings = (
+      held: Parameters<typeof normalizedXenonHoldings>[0],
+      options?: { readonly dropProtectionOrders?: boolean },
+    ) => {
       const { positions, orders } = normalizedXenonHoldings(held, accountId, observedAt)
       const base = {
         ...basePortfolio.brokerState,
         positions,
-        orders,
+        orders: options?.dropProtectionOrders === true ? [] : orders,
         positionsObservedAt: observedAt,
         ordersObservedAt: observedAt,
       }
@@ -2537,13 +2573,25 @@ describe('V60 observedMarket across F1/F3/P2, technical ablation, and V59 contro
         }),
       },
       {
-        label: 'unrelated open position from earlier window',
+        label: 'unprotected open position from earlier window',
         fixture: makeObservedEntryFixture({
           minute: 180,
           retFor,
           shortAllowed: true,
           transformQuote: tighterQqq,
-          heldPosition: { symbol: 'NVDA', side: 'LONG' },
+          brokerState: makeBrokerStateWithHoldings(
+            [
+              {
+                symbol: 'NVDA',
+                quantityAtoms: (100n * quantityScale).toString(),
+                marketPriceMicros: '100000000',
+                stopPriceMicros: '98500000',
+                stopLimitPriceMicros: '98300000',
+                profitLimitPriceMicros: '115000000',
+              },
+            ],
+            { dropProtectionOrders: true },
+          ),
         }),
       },
       {
@@ -2690,7 +2738,7 @@ describe('V60 observedMarket across F1/F3/P2, technical ablation, and V59 contro
         expectedOrders: ['MSFT', 'QQQ'],
       },
       {
-        label: 'unrelated held trade',
+        label: 'verified protected prior-window held trade',
         fixture: makeObservedEntryFixture({
           minute: 180,
           retFor,
@@ -2698,6 +2746,32 @@ describe('V60 observedMarket across F1/F3/P2, technical ablation, and V59 contro
           transformQuote: tighterQqq,
           heldPosition: { symbol: 'NVDA', side: 'LONG' },
         }),
+        options: { featureFlags: OBSERVED_ON_FLAGS },
+        expectedOrders: ['AMD', 'MSFT', 'QQQ'],
+      },
+      {
+        label: 'unprotected prior-window held trade',
+        fixture: (() => {
+          const baseFix = makeObservedEntryFixture({
+            minute: 180,
+            retFor,
+            shortAllowed: true,
+            transformQuote: tighterQqq,
+            heldPosition: { symbol: 'NVDA', side: 'LONG' },
+          })
+          const stripped = { ...baseFix.portfolio.brokerState, orders: [] }
+          const hash = Result.getOrThrow(reconciledStateHash(stripped))
+          return makeObservedEntryFixture({
+            minute: 180,
+            retFor,
+            shortAllowed: true,
+            transformQuote: tighterQqq,
+            brokerState: {
+              ...stripped,
+              reconciliation: { ...stripped.reconciliation, expectedHash: hash, observedHash: hash },
+            },
+          })
+        })(),
         options: { featureFlags: OBSERVED_ON_FLAGS },
         expectedOrders: [],
         expectedShortPeers: [],
@@ -2937,7 +3011,7 @@ describe('V60 observedMarket across F1/F3/P2, technical ablation, and V59 contro
       evaluateXenonPlanWithFullBasket(loaded.source.verified, { ...verifiedOpts, featureFlags: OBSERVED_ON_FLAGS }),
     )
     expect(verifiedPlan.rqBps).toBeCloseTo(-35, 6)
-    expect(verifiedPlan.orders.map((order) => order.symbol)).toEqual(['MSFT', 'NVDA', 'IWM'])
+    expect(verifiedPlan.orders.map((order) => order.symbol)).toEqual(['NVDA', 'MSFT', 'IWM'])
 
     const batch = prepareObservedBatchRequests({ ...fixture, owned: loaded.source }, opts)
     expect(batch.requestedSymbols).toEqual(['IWM', 'MSFT', 'NVDA'])

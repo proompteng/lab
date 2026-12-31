@@ -172,8 +172,8 @@ test('uses the next eligible independent core and ETF beside a pinned fill witho
     return Result.getOrThrow(decideJevEntry(batch.evidence, options))
   }
   const active = await decide()
-  expect(active.selectedSymbols).toEqual(['AMZN'])
-  expect(BigInt(active.exitPolicy.plans['AMZN']!.maximumQuantityAtoms)).toBeGreaterThan(0n)
+  expect(active.selectedSymbols).toEqual(['IWM'])
+  expect(BigInt(active.exitPolicy.plans['IWM']!.maximumQuantityAtoms)).toBeGreaterThan(0n)
   const faded = await decide('faded')
   expect(faded.selectedSymbols).toEqual(['IWM'])
   for (const reason of ['stopped', 'reentry'] as const) {

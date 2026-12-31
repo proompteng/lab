@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { Effect, Fiber, Layer, Logger, Metric, Redacted, Result } from 'effect'
+import { Deferred, Effect, Fiber, Layer, Logger, Metric, Redacted, Result } from 'effect'
 import { HttpClient, HttpClientResponse } from 'effect/http'
 import { PrometheusMetrics } from 'effect/observability'
 import { TestClock } from 'effect/testing'
@@ -890,4 +890,87 @@ test('readEquityShortEligibility bypassCache always performs fresh broker reads 
       Effect.provide(Logger.layer([])),
     ),
   )
+})
+
+test('readEquityShortEligibility single-symbol bypassCache overlaps asset, account, and configuration in one wave without cooldown', async () => {
+  const startMs = Date.parse('2026-12-29T15:00:05.000Z')
+  let inFlight = 0
+  let maxInFlight = 0
+  const release = Effect.runSync(Deferred.make<void>())
+  const track = <A>(effect: Effect.Effect<A>) =>
+    Effect.gen(function* () {
+      inFlight += 1
+      if (inFlight > maxInFlight) maxInFlight = inFlight
+      if (inFlight === 3) yield* Deferred.succeed(release, undefined)
+      yield* Deferred.await(release)
+      const value = yield* effect
+      inFlight -= 1
+      return value
+    })
+  const observedAt = new Date(startMs).toISOString()
+  const mockBroker = {
+    account: track(
+      Effect.succeed({
+        value: {
+          id: accountId,
+          status: AccountStatus.Active,
+          currency: 'USD' as const,
+          cashMicros: '100000000000',
+          cashReportingQuantumMicros: '1' as const,
+          equityMicros: '100000000000',
+          lastEquityMicros: '100000000000',
+          cryptoStatus: null,
+          cryptoFeeTier: null,
+          nonMarginableBuyingPowerMicros: null,
+          buyingPowerMicros: '200000000000',
+          accountBlocked: false,
+          tradingBlocked: false,
+          tradeSuspendedByUser: false,
+          shortingEnabled: true,
+          observedAt,
+        },
+        evidence: { requestId: 'acct', status: 200, contentHash: 'a'.repeat(64), observedAt },
+      }),
+    ),
+    accountConfiguration: track(
+      Effect.succeed({
+        value: {
+          schemaVersion: accountConfigurationObservationSchemaVersion,
+          source: accountConfigurationObservationSource,
+          noShorting: false,
+          observedAt,
+          normalizedResponseHash: 'b'.repeat(64),
+        },
+        evidence: { requestId: 'cfg', status: 200, contentHash: 'b'.repeat(64), observedAt },
+      }),
+    ),
+    assetBySymbol: () =>
+      track(
+        Effect.succeed({
+          value: {
+            schemaVersion: assetObservationSchemaVersion,
+            source: assetObservationSource,
+            symbol: 'AAPL',
+            assetClass: AssetClass.UsEquity,
+            status: AssetStatus.Active,
+            tradable: true,
+            fractionable: false,
+            equityShort: { marginable: true, shortable: true, easyToBorrow: true },
+            observedAt,
+            normalizedResponseHash: 'c'.repeat(64),
+          },
+          evidence: { requestId: 'asset', status: 200, contentHash: 'c'.repeat(64), observedAt },
+        }),
+      ),
+  } as unknown as BrokerRead['Service']
+
+  const result = await Effect.runPromise(
+    readEquityShortEligibility(['AAPL'], { bypassCache: true }).pipe(
+      Effect.provideService(BrokerRead, mockBroker),
+      Effect.provide(TestClock.layer()),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
+  expect(maxInFlight).toBe(3)
+  expect(result['AAPL']?.easyToBorrow).toBe(true)
 })

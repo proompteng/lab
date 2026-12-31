@@ -6,9 +6,10 @@ import { resolveAlphaRegularSession } from '../strategy/intraday-alpha/signals'
 import { isIntradaySnapshotPending } from '../market-data/intraday/pending'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import { loadIntradaySnapshot } from './intraday-market-data'
-import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
+import { IntradaySnapshotPurpose, type IntradaySnapshotQuery } from '../market-data/intraday/model'
+import type { VerifiedStrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isIntradayAlphaTarget, isBrokerManagedAlphaTarget, isProtectedEntryTarget } from '../strategy/runtime-decision'
-import { Effect, Option, Schema } from 'effect'
+import { Duration, Effect, Option, Schema } from 'effect'
 import { JevProtectionExitOriginSchema } from '../cycle/runner/pass-observation'
 
 import { mutationConsistencyDelayMs } from '../broker/alpaca/model'
@@ -57,7 +58,7 @@ import { instrumentMarket, MarketKind } from '../instruments'
 import { regularEquitySessionCloseAt } from '../market-hours'
 import { canonicalHashV1Result } from '../hash'
 import { consultJevPositionExit } from '../jev/exit-consultation'
-import { JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS } from '../jev/exit-advice'
+import { JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS, JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS } from '../jev/exit-advice'
 import type { JevPositionHold } from '../jev/hold'
 import { JevPositionStore, JevPurpose } from '../jev/portfolio'
 import type { JevProtocol } from '../jev/protocol'
@@ -1742,8 +1743,13 @@ export const advancePositionProtection = (request: {
             Date.parse(request.closeExpiresAt),
             Date.parse(request.closeSubmitCutoffAt ?? request.closeExpiresAt),
           )
+          const earliestHoldDeadlineMs = Math.min(
+            cycleBeforeMs,
+            Date.parse(maximumHoldWakeAt(mergedDetails) ?? request.closeExpiresAt),
+          )
           if (
             cycleBeforeMs - Date.parse(observedAt) >= JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS &&
+            earliestHoldDeadlineMs - Date.parse(observedAt) >= JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS &&
             winner.details.waitReason === 'JEV_POSITION_HELD' &&
             !request.closeDue &&
             isV60PaperXenonProtocol(protocol) &&
@@ -1758,18 +1764,36 @@ export const advancePositionProtection = (request: {
                   : [],
               )
               .toSorted((left, right) => compareCodePoint(left.symbol, right.symbol))
+            const sharedExitAdviceContextCache = new Map<string, Option.Option<VerifiedStrategyMarketSnapshot>>()
+            const loadSharedExitAdviceContext = (query: IntradaySnapshotQuery) => {
+              const key = `${query.sessionDate}|${query.rangeStartAt}|${query.rangeEndAt}|${query.observedAt}|${(query.candidateSymbols ?? []).join(',')}`
+              const cached = sharedExitAdviceContextCache.get(key)
+              if (cached !== undefined) return Effect.succeed(cached)
+              return loadIntradaySnapshot(input.intradayMarketData!, query).pipe(
+                Effect.timeoutOption(Duration.millis(750)),
+                Effect.tap((snapshot) =>
+                  Effect.sync(() => {
+                    sharedExitAdviceContextCache.set(key, snapshot)
+                  }),
+                ),
+              )
+            }
             for (const candidate of exitAdviceCandidates) {
+              const candidateNowMs = Date.parse(yield* currentUtcInstant)
+              if (earliestHoldDeadlineMs - candidateNowMs < JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS) break
               const candidateBeforeMs = Math.min(
                 cycleBeforeMs,
                 Date.parse(candidate.holdDeadlineAt ?? request.closeExpiresAt),
               )
-              if (candidateBeforeMs - Date.parse(observedAt) < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS) continue
+              if (candidateBeforeMs - candidateNowMs < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS) continue
               const advised = yield* consultJevPositionExit({
                 cycle,
                 hold: candidate.hold,
                 calendar: document.executionSession.calendar,
                 marketData: input.intradayMarketData,
                 beforeMs: candidateBeforeMs,
+                loadContextSnapshot: loadSharedExitAdviceContext,
+                passDeadlineMs: earliestHoldDeadlineMs,
               })
               if (advised === undefined) continue
               const advisedObservedAt = advised.observedAt
