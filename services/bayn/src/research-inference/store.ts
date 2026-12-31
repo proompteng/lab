@@ -66,7 +66,7 @@ export const makeResearchStore = (sql: PgClient.PgClient) => {
         return yield* new ResearchError({ message: 'Retained research receipt conflicts' })
     })
   const pending =
-    sql`SELECT run.payload AS run, receipt.payload AS receipt FROM research_inference_receipts receipt JOIN research_inference_runs run USING (run_id) WHERE receipt.verified_at IS NULL AND receipt.payload->>'costPicoUsd' IS NOT NULL ORDER BY receipt.run_id LIMIT 16`.pipe(
+    sql`SELECT run.payload AS run, receipt.payload AS receipt FROM research_inference_receipts receipt JOIN research_inference_runs run USING (run_id) WHERE receipt.verified_at IS NULL AND receipt.has_cost_pico_usd ORDER BY receipt.run_id LIMIT 16`.pipe(
       Effect.flatMap(Schema.decodeUnknownEffect(PendingRows)),
     )
   const acknowledge = (runId: string) =>
@@ -75,7 +75,7 @@ export const makeResearchStore = (sql: PgClient.PgClient) => {
     )
   const continuation = sql`SELECT EXISTS (
     SELECT 1 FROM research_inference_receipts
-    WHERE verified_at IS NULL AND payload->>'costPicoUsd' IS NOT NULL
+    WHERE verified_at IS NULL AND has_cost_pico_usd
   ) AS pending, NULL::text AS "nextWakeAt"`.pipe(
     Effect.flatMap(
       Schema.decodeUnknownEffect(
@@ -86,29 +86,29 @@ export const makeResearchStore = (sql: PgClient.PgClient) => {
     Effect.map(([row]) => row),
   )
   const coverage = sql`WITH costs AS MATERIALIZED (
-      SELECT run_id, created_at, verified_at, payload->>'schemaVersion' AS schema_version,
-        payload->>'costPicoUsd' AS cost, payload->>'outcome' AS outcome
+      SELECT run_id, created_at, verified_at, schema_version,
+        has_cost_pico_usd, outcome
       FROM research_inference_receipts
     )
     SELECT
-    count(*) FILTER (WHERE cost IS NULL)::int AS unpriced,
-    count(*) FILTER (WHERE cost IS NULL AND outcome = 'COMPLETE' AND run.run_id IS NOT NULL
-      AND run.payload->>'costBasis' IS NULL)::int AS unallocated,
-    count(*) FILTER (WHERE cost IS NULL AND outcome IN ('REJECTED', 'EXPIRED', 'AMBIGUOUS', 'UNAVAILABLE'))::int AS unsuccessful,
-    count(*) FILTER (WHERE verified_at IS NOT NULL AND cost IS NOT NULL)::int AS verified,
-    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND verified_at IS NOT NULL AND cost IS NOT NULL)::int AS "activeVerified",
-    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND verified_at IS NULL AND cost IS NOT NULL)::int AS "activePending",
-    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND cost IS NULL)::int AS "activeUnpriced",
-    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND cost IS NULL AND outcome = 'COMPLETE' AND run.run_id IS NOT NULL
-      AND run.payload->>'costBasis' IS NULL)::int AS "activeUnallocated",
-    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND cost IS NULL AND outcome IN ('REJECTED', 'EXPIRED', 'AMBIGUOUS', 'UNAVAILABLE'))::int AS "activeUnsuccessful",
-    COALESCE(extract(epoch FROM max(costs.created_at) FILTER (WHERE cost IS NULL)), 0)::double precision AS "lastUnpriced",
-    count(*) FILTER (WHERE verified_at IS NULL AND cost IS NOT NULL)::int AS pending,
+    count(*) FILTER (WHERE NOT has_cost_pico_usd)::int AS unpriced,
+    count(*) FILTER (WHERE NOT has_cost_pico_usd AND outcome = 'COMPLETE' AND run.run_id IS NOT NULL
+      AND NOT run.has_cost_basis)::int AS unallocated,
+    count(*) FILTER (WHERE NOT has_cost_pico_usd AND outcome IN ('REJECTED', 'EXPIRED', 'AMBIGUOUS', 'UNAVAILABLE'))::int AS unsuccessful,
+    count(*) FILTER (WHERE verified_at IS NOT NULL AND has_cost_pico_usd)::int AS verified,
+    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND verified_at IS NOT NULL AND has_cost_pico_usd)::int AS "activeVerified",
+    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND verified_at IS NULL AND has_cost_pico_usd)::int AS "activePending",
+    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND NOT has_cost_pico_usd)::int AS "activeUnpriced",
+    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND NOT has_cost_pico_usd AND outcome = 'COMPLETE' AND run.run_id IS NOT NULL
+      AND NOT run.has_cost_basis)::int AS "activeUnallocated",
+    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND NOT has_cost_pico_usd AND outcome IN ('REJECTED', 'EXPIRED', 'AMBIGUOUS', 'UNAVAILABLE'))::int AS "activeUnsuccessful",
+    COALESCE(extract(epoch FROM max(costs.created_at) FILTER (WHERE NOT has_cost_pico_usd)), 0)::double precision AS "lastUnpriced",
+    count(*) FILTER (WHERE verified_at IS NULL AND has_cost_pico_usd)::int AS pending,
     COALESCE(max(extract(epoch FROM statement_timestamp() - costs.created_at))
-      FILTER (WHERE verified_at IS NULL AND cost IS NOT NULL), 0)::double precision AS lag,
+      FILTER (WHERE verified_at IS NULL AND has_cost_pico_usd), 0)::double precision AS lag,
     (SELECT count(*)::int FROM research_inference_runs r WHERE claimed_at < statement_timestamp() - interval '180 seconds' AND NOT EXISTS (SELECT 1 FROM research_inference_receipts c WHERE c.run_id = r.run_id)) AS ambiguous
     FROM costs LEFT JOIN research_inference_runs run
-      ON run.run_id = costs.run_id AND cost IS NULL AND outcome = 'COMPLETE'
+      ON run.run_id = costs.run_id AND NOT has_cost_pico_usd AND outcome = 'COMPLETE'
   `.pipe(
     Effect.flatMap(
       Schema.decodeUnknownEffect(

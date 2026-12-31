@@ -12,7 +12,10 @@ export const createUnprojectedCloseMetadata = (sql: PgClient.PgClient) =>
       strategy_exit_policy jsonb, strategy_exit_plans jsonb, metadata_version smallint,
       strategy_observation_xenon_history jsonb, strategy_observation_xenon_filled_symbols jsonb,
       strategy_feature_flags jsonb, created_at timestamptz, protocol_schema_version text,
-      strategy_observation_equity_policy_hash text, ordered_intent_ids jsonb
+      strategy_observation_equity_policy_hash text, ordered_intent_ids jsonb,
+      document_digest text, document_bytes integer, bindings_cycle_id text,
+      bindings_qualification_run_id text, bindings_strategy_protocol_hash text,
+      bindings_snapshot_id text, submission_cutoff_at timestamptz, target_plan_intent_targets_empty boolean
     ) ON COMMIT DROP`
     yield* sql`CREATE TEMP TABLE execution_cycle_closure_metadata (
       cycle_id text, entry_decision_hash text, ordered_intent_ids jsonb
