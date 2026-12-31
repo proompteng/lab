@@ -737,7 +737,7 @@ export const selectFundedXenonBasket = (
             const preBpBudget = capacity.buyingPowerMicros + heldBpSum
             const preExpBudget = minBigInt(
               remainingGrossMicros + heldExpSum,
-              (equityMicros * p2BudgetFractionPct) / 100n,
+              minBigInt((equityMicros * p2BudgetFractionPct) / 100n, netHeadroomMicros + heldExpSum),
             )
             const preCap: Capacity = {
               ...capacity,

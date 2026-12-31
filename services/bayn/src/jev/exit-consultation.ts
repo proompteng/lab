@@ -1,8 +1,14 @@
 import { Duration, Effect, Option, Redacted, Result, Schema } from 'effect'
 import type { AutonomousCycle } from '../cycle/model'
+import type { OperationalError } from '../errors'
 import { canonicalHashV1Result } from '../hash'
-import { IntradaySnapshotPurpose, type IntradayMarketDataService } from '../market-data/intraday/model'
+import {
+  IntradaySnapshotPurpose,
+  type IntradayMarketDataService,
+  type IntradaySnapshotQuery,
+} from '../market-data/intraday/model'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
+import type { VerifiedStrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import type { MarketHours } from '../market-hours'
 import { loadIntradaySnapshot } from '../observe-composition/intraday-market-data'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
@@ -59,6 +65,9 @@ export const consultJevPositionExit = (input: {
   readonly marketData: IntradayMarketDataService
   readonly hold: JevPositionHold
   readonly beforeMs: number
+  readonly loadContextSnapshot?: (
+    query: IntradaySnapshotQuery,
+  ) => Effect.Effect<Option.Option<VerifiedStrategyMarketSnapshot>, OperationalError>
 }) =>
   Effect.gen(function* () {
     const { hold, cycle, calendar, marketData } = input
@@ -109,7 +118,9 @@ export const consultJevPositionExit = (input: {
     const query = yield* Effect.fromResult(
       jevObservationQuery(cycle, protocol, calendar, observedAt, JevPurpose.Manage, protocol.candidateSymbols),
     )
-    const context = yield* loadIntradaySnapshot(marketData, query).pipe(Effect.timeoutOption(Duration.millis(750)))
+    const context = yield* input.loadContextSnapshot !== undefined
+      ? input.loadContextSnapshot(query)
+      : loadIntradaySnapshot(marketData, query).pipe(Effect.timeoutOption(Duration.millis(750)))
     if (Option.isNone(context)) return
     const facts = mark.withMarketContext(context.value)
     if (

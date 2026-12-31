@@ -6,9 +6,10 @@ import { resolveAlphaRegularSession } from '../strategy/intraday-alpha/signals'
 import { isIntradaySnapshotPending } from '../market-data/intraday/pending'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import { loadIntradaySnapshot } from './intraday-market-data'
-import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
+import { IntradaySnapshotPurpose, type IntradaySnapshotQuery } from '../market-data/intraday/model'
+import type { VerifiedStrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isIntradayAlphaTarget, isBrokerManagedAlphaTarget, isProtectedEntryTarget } from '../strategy/runtime-decision'
-import { Effect, Option, Schema } from 'effect'
+import { Duration, Effect, Option, Schema } from 'effect'
 import { JevProtectionExitOriginSchema } from '../cycle/runner/pass-observation'
 
 import { mutationConsistencyDelayMs } from '../broker/alpaca/model'
@@ -1758,6 +1759,20 @@ export const advancePositionProtection = (request: {
                   : [],
               )
               .toSorted((left, right) => compareCodePoint(left.symbol, right.symbol))
+            const sharedExitAdviceContextCache = new Map<string, Option.Option<VerifiedStrategyMarketSnapshot>>()
+            const loadSharedExitAdviceContext = (query: IntradaySnapshotQuery) => {
+              const key = `${query.sessionDate}|${query.rangeStartAt}|${query.rangeEndAt}|${query.observedAt}|${(query.candidateSymbols ?? []).join(',')}`
+              const cached = sharedExitAdviceContextCache.get(key)
+              if (cached !== undefined) return Effect.succeed(cached)
+              return loadIntradaySnapshot(input.intradayMarketData!, query).pipe(
+                Effect.timeoutOption(Duration.millis(750)),
+                Effect.tap((snapshot) =>
+                  Effect.sync(() => {
+                    sharedExitAdviceContextCache.set(key, snapshot)
+                  }),
+                ),
+              )
+            }
             for (const candidate of exitAdviceCandidates) {
               const candidateBeforeMs = Math.min(
                 cycleBeforeMs,
@@ -1770,6 +1785,7 @@ export const advancePositionProtection = (request: {
                 calendar: document.executionSession.calendar,
                 marketData: input.intradayMarketData,
                 beforeMs: candidateBeforeMs,
+                loadContextSnapshot: loadSharedExitAdviceContext,
               })
               if (advised === undefined) continue
               const advisedObservedAt = advised.observedAt

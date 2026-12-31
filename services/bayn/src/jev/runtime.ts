@@ -549,13 +549,16 @@ export const loadNativeEntryObservation = <E, R, EH = never, RH = never>(
       const canScopeXenon = isXenonProtocol(input.protocol) && input.portfolio.purpose === JevPurpose.Entry
       const isV60 = isJevProtocolV60(input.protocol)
       const reentryGateActive = isXenonSessionReentryGateProtocol(input.protocol)
-      const pinnedMega = xenonFilledSymbols?.find((symbol) => portfolioRiskClusterForSymbol(symbol) === 'MEGACAP_TECH')
+      const effectiveXenonFilledSymbols = xenonFilledSymbols ?? observationInput.xenonFilledSymbols
+      const pinnedMega = effectiveXenonFilledSymbols?.find(
+        (symbol) => portfolioRiskClusterForSymbol(symbol) === 'MEGACAP_TECH',
+      )
       const preflightObservation = {
         protocol: input.protocol,
         snapshot: initialSnapshot,
         portfolio: input.portfolio,
         ...(observationInput.xenonHistory === undefined ? {} : { xenonHistory: observationInput.xenonHistory }),
-        ...(xenonFilledSymbols === undefined ? {} : { xenonFilledSymbols }),
+        ...(effectiveXenonFilledSymbols === undefined ? {} : { xenonFilledSymbols: effectiveXenonFilledSymbols }),
       }
       const v60PreflightOptions =
         canScopeXenon && (isV60 || reentryGateActive)

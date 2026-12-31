@@ -1462,4 +1462,112 @@ describe('V60 P2 water-filling allocation and exposure-aligned short weights', (
     expect(counterWeight.weightMicros).toBe(V60_P2_MIN_ALLOCATION_WEIGHT_MICROS)
     expect(basket.selected.map((s) => s.symbol)).toEqual(['MSFT'])
   })
+
+  test('unlocks rolling V60 P2 alongside verified prior-window protected holdings while staying fail-closed on unattributed holdings and respecting caps', async () => {
+    // Reproduces Dec 30 midday: 2 prior-window protected positions (IWM + INTC SHORT) leave 2 of 4 slots
+    // and >50% of 400bp risk budget idle. Rolling P2 at m=180 must admit up to 2 new uncorrelated legs
+    // (never re-entering IWM/INTC, never exceeding maxConcurrentPositions=4 or 400bp session risk).
+    const priorHeld: readonly HeldPositionSpec[] = [
+      {
+        symbol: 'IWM',
+        quantityAtoms: (-100n * quantityScale).toString(),
+        marketPriceMicros: '100000000',
+        averageEntryPriceMicros: '100000000',
+        stopPriceMicros: '101500000',
+        stopLimitPriceMicros: '101700000',
+        profitLimitPriceMicros: '85000000',
+      },
+      {
+        symbol: 'INTC',
+        quantityAtoms: (-100n * quantityScale).toString(),
+        marketPriceMicros: '100000000',
+        averageEntryPriceMicros: '100000000',
+        stopPriceMicros: '101500000',
+        stopLimitPriceMicros: '101700000',
+        profitLimitPriceMicros: '85000000',
+      },
+    ]
+
+    const executed = await executeP2Sequential(
+      {
+        minute: 180,
+        shortAllowed: true,
+        priceFor: () => 100,
+        retFor: (s) =>
+          s === 'AMD' ? -120 : s === 'MSFT' ? -95 : s === 'QQQ' ? -35 : s === 'IWM' ? -45 : s === 'INTC' ? -140 : -15,
+        held: priorHeld,
+        xenonFilledSymbols: [],
+      },
+      OBSERVED_TRIPLE_RISK_FLAGS,
+      4,
+    )
+
+    // Exactly 2 new legs fill the remaining 2 of 4 concurrent slots (IWM and INTC are excluded).
+    expect(executed.length).toBe(2)
+    expect(executed.map((leg) => leg.symbol)).not.toContain('IWM')
+    expect(executed.map((leg) => leg.symbol)).not.toContain('INTC')
+    expect(new Set(executed.map((leg) => leg.symbol)).size).toBe(2)
+    // Total stop risk across both prior-window positions + both new legs stays within 400bp ($3,720.21).
+    const priorCap = entryCapacity(
+      makeWaterfillFixture({
+        minute: 180,
+        shortAllowed: true,
+        priceFor: () => 100,
+        held: priorHeld,
+      }).owned.verified,
+      { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS },
+    )!
+    const newStopRiskMicros = executed.reduce((sum, leg) => sum + leg.stopLossMicros, 0n)
+    expect(newStopRiskMicros).toBeGreaterThan(0n)
+    expect(priorCap.heldOpenRiskMicros + newStopRiskMicros).toBeLessThanOrEqual(
+      (BigInt(PAPER_ACCOUNT_EQUITY_MICROS) * 400n) / 10_000n,
+    )
+
+    // Negative control 1: foreign non-terminal order without intentId fails closed -> 0 orders.
+    const protectedFix = makeWaterfillFixture({
+      minute: 180,
+      shortAllowed: true,
+      priceFor: () => 100,
+      retFor: (s) => (s === 'AMD' ? -120 : s === 'MSFT' ? -95 : s === 'QQQ' ? -35 : -15),
+      held: priorHeld.slice(0, 1),
+      xenonFilledSymbols: [],
+    })
+    const foreignOrders = protectedFix.owned.verified.portfolio.brokerState.orders.map(
+      ({ intentId: _omitted, ...rest }) => rest,
+    )
+    const foreignPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(
+        {
+          ...protectedFix.owned.verified,
+          portfolio: {
+            ...protectedFix.owned.verified.portfolio,
+            brokerState: {
+              ...protectedFix.owned.verified.portfolio.brokerState,
+              orders: foreignOrders,
+            },
+          },
+        },
+        { graceMinutes: 2, featureFlags: OBSERVED_TRIPLE_RISK_FLAGS },
+      ),
+    )
+    expect(foreignPlan.orders).toEqual([])
+    expect(foreignPlan.observedP2ShortPeers).toEqual([])
+
+    // Negative control 2: opening minute m=1 with prior-window protected position STILL fails closed -> 0 orders.
+    const openingFix = makeWaterfillFixture({
+      minute: 1,
+      shortAllowed: true,
+      priceFor: () => 100,
+      retFor: () => 30,
+      held: priorHeld.slice(0, 1),
+      xenonFilledSymbols: [],
+    })
+    const openingPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(openingFix.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+      }),
+    )
+    expect(openingPlan.orders).toEqual([])
+  })
 })
