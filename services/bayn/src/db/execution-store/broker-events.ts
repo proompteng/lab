@@ -230,15 +230,18 @@ export const makeBrokerEventInterpreter = (
               event.source_event_id,
               event.source_sequence::text AS source_sequence,
               observed_order.broker_updated_at
-            FROM orders AS observed_order
+            FROM (
+              SELECT event_id, broker_order_id, broker_updated_at
+              FROM orders
+              WHERE account_id = ${accountId} AND broker_order_id = target.broker_order_id
+              ORDER BY broker_updated_at COLLATE "C" DESC
+              FETCH FIRST 1 ROW WITH TIES
+            ) AS observed_order
             JOIN broker_events AS event ON event.event_id = observed_order.event_id
-            WHERE observed_order.account_id = ${accountId}
-              AND observed_order.broker_order_id = target.broker_order_id
-              AND event.broker = ${broker}
+            WHERE event.broker = ${broker}
               AND event.account_id = ${accountId}
               AND event.event_kind = 'ORDER'
-            ORDER BY observed_order.broker_updated_at COLLATE "C" DESC,
-              event.source_sequence DESC, event.event_id COLLATE "C" DESC
+            ORDER BY event.source_sequence DESC, event.event_id COLLATE "C" DESC
             LIMIT 1
           ) AS latest
           ORDER BY latest.broker_order_id

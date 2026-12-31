@@ -706,6 +706,38 @@ describePostgres('PostgreSQL execution persistence', () => {
     expect(result.counts).toEqual({ events: 3, snapshots: 1, valuations: 1 })
   })
 
+  test('selects the highest numeric sequence only among tied latest provider versions', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const events = yield* BrokerEventStore
+        const winner = '0'.repeat(64)
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            for (const [id, sequence, suffix] of [
+              ['f'.repeat(64), 9, '59.0'],
+              [winner, 10, '59.000000000'],
+              ['e'.repeat(64), 11, '58.000000000'],
+            ] as const) {
+              const time = `2026-08-28T14:30:${suffix}Z`
+              yield* sql`INSERT INTO broker_events (
+                event_id, schema_version, content_hash, normalized_content_hash, event_kind, broker,
+                account_id, source_event_id, source_sequence, occurred_at, observed_at
+              ) VALUES (${id}, 'bayn.paper-broker-event.v1', ${id}, ${id}, 'ORDER', 'ALPACA', ${accountId},
+                ${`order:order-1:${time}`}, ${sequence}, ${time}, ${observedAt})`
+              yield* sql`INSERT INTO orders (event_id, account_id, schema_version, broker_order_id, client_order_id,
+                symbol, side, order_type, time_in_force, quantity_atoms, filled_quantity_atoms, status, broker_updated_at)
+                VALUES (${id}, ${accountId}, 'bayn.order.v3', 'order-1', 'client-order-1', 'NVDA', 'BUY', 'MARKET',
+                  'DAY', 3000000000, 0, 'NEW', ${Result.getOrThrow(sourceTimestamp(time))})`
+            }
+          }),
+        )
+        const stale = yield* events.ingest(versionedOrderEvent('2026-08-28T14:30:57.000000000Z'))
+        expect(stale).toMatchObject({ eventId: winner, sourceSequence: '10', superseded: true })
+      }),
+    )
+  })
+
   test('keeps order state monotonic at full provider precision across stream and snapshot ingestion', async () => {
     const result = await runtime.runPromise(
       Effect.gen(function* () {
@@ -4028,12 +4060,12 @@ describePostgres('PostgreSQL execution persistence', () => {
         const steadyBatch = [...orders, ...fills]
         const expectedAll = new Set(steadyBatch.map((item) => item.sourceEventId))
 
-        // Cold >=32 batch runs unified steady-state query once (no ranked_orders fallback) and warms MVCC cache.
+        // Cold >=32 batch runs unified steady-state query once (no lateral lookup fallback) and warms MVCC cache.
         queriesSeen.length = 0
         const cold = yield* interpreter.completeHistory(steadyBatch)
         expect(cold).toEqual(expectedAll)
         expect(queriesSeen.some((q) => q.includes('WITH inp_orders AS MATERIALIZED'))).toBe(true)
-        expect(queriesSeen.some((q) => q.includes('WITH ranked_orders AS'))).toBe(false)
+        expect(queriesSeen.some((q) => q.includes('CROSS JOIN LATERAL') && q.includes('AS latest'))).toBe(false)
 
         // Warm >=32 steady-state batch verifies via 1 MVCC fingerprint query with zero history scans.
         queriesSeen.length = 0
@@ -4041,7 +4073,7 @@ describePostgres('PostgreSQL execution persistence', () => {
         expect(warm).toEqual(expectedAll)
         expect(queriesSeen.some((q) => q.includes('AS tables_fp'))).toBe(true)
         expect(queriesSeen.some((q) => q.includes('WITH inp_orders AS MATERIALIZED'))).toBe(false)
-        expect(queriesSeen.some((q) => q.includes('WITH ranked_orders AS'))).toBe(false)
+        expect(queriesSeen.some((q) => q.includes('CROSS JOIN LATERAL') && q.includes('AS latest'))).toBe(false)
 
         // Warm batch + 1 unpersisted order + 1 unpersisted fill reuses MVCC cache for 40 and falls back only for 2.
         const pendingOrder = versionedOrderEvent('2026-08-28T14:30:55.000000000Z', {
@@ -4054,7 +4086,7 @@ describePostgres('PostgreSQL execution persistence', () => {
         const withPending = yield* interpreter.completeHistory([...steadyBatch, pendingOrder, pendingFill])
         expect(withPending).toEqual(expectedAll)
         expect(queriesSeen.some((q) => q.includes('AS tables_fp'))).toBe(true)
-        expect(queriesSeen.some((q) => q.includes('WITH ranked_orders AS'))).toBe(true)
+        expect(queriesSeen.some((q) => q.includes('CROSS JOIN LATERAL') && q.includes('AS latest'))).toBe(true)
 
         // Ingesting pendingOrder invalidates cache; next call picks it up immediately.
         yield* interpreter.ingest(pendingOrder)
@@ -4144,18 +4176,18 @@ describePostgres('PostgreSQL execution persistence', () => {
         const cold = yield* interpreter.completeHistory(restBatch)
         expect(cold).toEqual(expectedRestAll)
         expect(queriesSeen.some((q) => q.includes('WITH inp_orders AS MATERIALIZED'))).toBe(true)
-        expect(queriesSeen.some((q) => q.includes('WITH ranked_orders AS'))).toBe(true)
+        expect(queriesSeen.some((q) => q.includes('CROSS JOIN LATERAL') && q.includes('AS latest'))).toBe(true)
 
         // Normal ACCOUNT snapshot appends must not invalidate the history MVCC fingerprint.
         yield* interpreter.ingest(accountEvent('account:steady-tick-1'))
 
-        // Warm batch hits MVCC fingerprint cache with zero full-history scans or ranked_orders lookups.
+        // Warm batch hits MVCC fingerprint cache with zero full-history scans or lateral order lookups.
         queriesSeen.length = 0
         const warm = yield* interpreter.completeHistory(restBatch)
         expect(warm).toEqual(expectedRestAll)
         expect(queriesSeen.some((q) => q.includes('AS tables_fp'))).toBe(true)
         expect(queriesSeen.some((q) => q.includes('WITH inp_orders AS MATERIALIZED'))).toBe(false)
-        expect(queriesSeen.some((q) => q.includes('WITH ranked_orders AS'))).toBe(false)
+        expect(queriesSeen.some((q) => q.includes('CROSS JOIN LATERAL') && q.includes('AS latest'))).toBe(false)
 
         // Forged order payload keeping the cached sourceEventId/contentHash/sourceTimestamp must bypass cache and fail closed.
         const firstRest = restOrders[0]!
