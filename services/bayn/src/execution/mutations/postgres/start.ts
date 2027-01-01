@@ -35,7 +35,7 @@ import { SubmitOrderBodyIntentSchema, type MutationEventPostgres, type SubmitOrd
 import { fromDecision } from './shared'
 import type { WriterFenceError, WriterFenceService } from '../../writer-fence'
 import { WriterFence } from '../../writer-fence'
-import { readProtectionSubmit, withTransactionProtectionReleaseProofReuse } from '../../../db/protection-release'
+import { readProtectionSubmit, withDeferredProtectionReleaseProofAdmission } from '../../../db/protection-release'
 
 export interface MutationStartPostgres {
   readonly authorizeSubmit: (
@@ -357,7 +357,7 @@ export const makeMutationStartPostgres = (
         return { event: decision.event, started: true } satisfies StartReceipt
       })
       return yield* protectionClose !== undefined
-        ? withTransactionProtectionReleaseProofReuse(authority.accountId, runStartBody).pipe(
+        ? withDeferredProtectionReleaseProofAdmission(protectionClose.proofId, runStartBody).pipe(
             Effect.provideService(PgClient.PgClient, sql),
           )
         : runStartBody

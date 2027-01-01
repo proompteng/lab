@@ -9,7 +9,11 @@ import { createBoundedLruMap } from '../lru'
 import { currentUtcInstant } from '../time'
 import { verifyJevPortfolioSources } from './jev-position-postgres'
 import { ClosureDocumentPaths, jsonbValue } from './jsonb-paths'
-import { deriveProtectionCloseBasis, withCurrentProtectionReleaseProof } from './protection-release'
+import {
+  deferProtectionReleaseProofToAdmission,
+  deriveProtectionCloseBasis,
+  withCurrentProtectionReleaseProof,
+} from './protection-release'
 import {
   ExecutionCycleClosureStore,
   ExecutionCycleClosureStoreError,
@@ -191,20 +195,33 @@ const makeStore = Effect.gen(function* () {
       if (target?.schemaVersion !== 'bayn.jev-exit-target.v5' || planner === undefined || release === undefined) {
         return yield* verifyExit(closure)
       }
-      const current = yield* withCurrentProtectionReleaseProof(
-        { proofId: release.proofId, accountId: binding.accountId, cycleId: closure.cycleId },
-        planner.maximumInputAgeMs,
-        (evidence) => {
-          const proven = deriveProtectionCloseBasis(release.proofId, evidence)
-          return Effect.succeed(
-            Result.isSuccess(proven) &&
-              evidence.entryDecisionHash === closure.entryDecisionHash &&
-              canonicalJsonEqualV1(proven.success, release),
+      const deferred = yield* deferProtectionReleaseProofToAdmission({
+        proofId: release.proofId,
+        cycleId: closure.cycleId,
+        accountId: binding.accountId,
+        entryDecisionHash: closure.entryDecisionHash,
+        maximumInputAgeMs: planner.maximumInputAgeMs,
+      }).pipe(Effect.provideService(PgClient.PgClient, sql))
+      if (!deferred) {
+        const current = yield* withCurrentProtectionReleaseProof(
+          { proofId: release.proofId, accountId: binding.accountId, cycleId: closure.cycleId },
+          planner.maximumInputAgeMs,
+          (evidence) => {
+            const proven = deriveProtectionCloseBasis(release.proofId, evidence)
+            return Effect.succeed(
+              Result.isSuccess(proven) &&
+                evidence.entryDecisionHash === closure.entryDecisionHash &&
+                canonicalJsonEqualV1(proven.success, release),
+            )
+          },
+        ).pipe(Effect.provideService(PgClient.PgClient, sql), Effect.provideService(WriterFence, fence))
+        if (current !== true)
+          return yield* storeError(
+            'bind',
+            'invariant',
+            'Jev closure requires the current proof of its own cancellation',
           )
-        },
-      ).pipe(Effect.provideService(PgClient.PgClient, sql), Effect.provideService(WriterFence, fence))
-      if (current !== true)
-        return yield* storeError('bind', 'invariant', 'Jev closure requires the current proof of its own cancellation')
+      }
       const now = yield* currentUtcInstant
       const commitDeadlineAt = protectionReleaseCommitDeadlineAt(target, release.checkedAt)
       if (

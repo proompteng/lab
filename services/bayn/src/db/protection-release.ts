@@ -967,39 +967,63 @@ interface CachedProtectionReleaseProof {
 
 const verifiedProtectionReleaseProofCache = createBoundedLruMap<string, CachedProtectionReleaseProof>(16)
 
-interface TransactionProtectionReleaseProofSlot {
-  readonly transaction: unknown
-  readonly lockedBrokerObservationsAccountId: string
-  verified?: {
-    readonly proofId: string
-    readonly cycleId: string
-    readonly accountId: string
-    readonly evidence: typeof ProtectionReleaseEvidence.Type
-    readonly trigger: JevExitTarget
-  }
+export interface DeferredProtectionReleaseProofBinding {
+  readonly proofId: string
+  readonly cycleId: string
+  readonly accountId: string
+  readonly entryDecisionHash: string
+  readonly maximumInputAgeMs: number
 }
 
-const CurrentTransactionProtectionReleaseProof = Context.Reference<TransactionProtectionReleaseProofSlot | undefined>(
-  '@proompteng/bayn/db/protection-release/CurrentTransactionProtectionReleaseProof',
+interface DeferredProtectionReleaseProofScope {
+  readonly transaction: unknown
+  readonly proofId: string
+  deferred: DeferredProtectionReleaseProofBinding | undefined
+}
+
+const CurrentDeferredProtectionReleaseProof = Context.Reference<DeferredProtectionReleaseProofScope | undefined>(
+  '@proompteng/bayn/db/protection-release/CurrentDeferredProtectionReleaseProof',
   { defaultValue: () => undefined },
 )
 
 /**
- * Serialize scoped protection-close bind and admission against capture reservation on the same writer-fence
- * transaction so `readProtectionSubmit('admission')` reuses the proof verified moments earlier in that
- * transaction instead of repeating the frontier and cancel-event queries under the global lock.
+ * Defer the duplicate `withCurrentProtectionReleaseProof` check in `store.bind` during TX #3 (`beginSubmit`)
+ * so the single live frontier + cancel-event verification runs inside `readProtectionSubmit('admission')` right
+ * before `SUBMIT_STARTED` commits. Any racing broker notification committed after `store.bind` still fails
+ * admission and rolls back the entire transaction (closure + intent + mutation).
  */
-export const withTransactionProtectionReleaseProofReuse = <A, E, R>(accountId: string, work: Effect.Effect<A, E, R>) =>
+export const withDeferredProtectionReleaseProofAdmission = <A, E, R>(proofId: string, work: Effect.Effect<A, E, R>) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
     const tx = yield* Effect.serviceOption(sql.transactionService)
     if (Option.isNone(tx)) return yield* work
-    yield* sql`SELECT account_id FROM broker_observations WHERE account_id = ${accountId} FOR UPDATE`
-    const slot: TransactionProtectionReleaseProofSlot = {
+    const scope: DeferredProtectionReleaseProofScope = {
       transaction: tx.value,
-      lockedBrokerObservationsAccountId: accountId,
+      proofId,
+      deferred: undefined,
     }
-    return yield* work.pipe(Effect.provideService(CurrentTransactionProtectionReleaseProof, slot))
+    const result = yield* work.pipe(Effect.provideService(CurrentDeferredProtectionReleaseProof, scope))
+    if (scope.deferred !== undefined) {
+      return yield* Effect.die(
+        new Error('deferred protection release proof verification was not completed before transaction exit'),
+      )
+    }
+    return result
+  })
+
+/**
+ * Record that `store.bind` deferred live proof verification to the caller's `readProtectionSubmit('admission')`
+ * within the exact same writer-fence transaction. Returns `true` only when an active admission scope matches.
+ */
+export const deferProtectionReleaseProofToAdmission = (binding: DeferredProtectionReleaseProofBinding) =>
+  Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient
+    const tx = yield* Effect.serviceOption(sql.transactionService)
+    const scope = yield* CurrentDeferredProtectionReleaseProof
+    if (scope === undefined || Option.isNone(tx) || scope.transaction !== tx.value || scope.proofId !== binding.proofId)
+      return false
+    scope.deferred = binding
+    return true
   })
 
 const withReadOnlySnapshot = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
@@ -1047,34 +1071,6 @@ const verifyAndConsumeProtectionReleaseProof = <A, E, R>(
 ) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
-    const tx = yield* Effect.serviceOption(sql.transactionService)
-    const txSlot = yield* CurrentTransactionProtectionReleaseProof
-    const canReuseSlot =
-      scope.admittedIntentId === undefined &&
-      txSlot !== undefined &&
-      Option.isSome(tx) &&
-      txSlot.transaction === tx.value &&
-      txSlot.lockedBrokerObservationsAccountId === scope.accountId
-    if (
-      canReuseSlot &&
-      txSlot.verified !== undefined &&
-      txSlot.verified.proofId === scope.proofId &&
-      txSlot.verified.cycleId === scope.cycleId &&
-      txSlot.verified.accountId === scope.accountId
-    ) {
-      const nowMs = yield* Clock.currentTimeMillis
-      if (
-        !isProtectionReleaseProofTimingValid(
-          txSlot.verified.evidence,
-          txSlot.verified.trigger,
-          scope,
-          maximumObservationAgeMs,
-          nowMs,
-        )
-      )
-        return undefined
-      return yield* consume(txSlot.verified.evidence, txSlot.verified.trigger)
-    }
     const cacheKey = `${scope.accountId}:${scope.cycleId}:${scope.proofId}`
     const cached = verifiedProtectionReleaseProofCache.get(cacheKey)
     const retainedTupleVersion = cached?.tupleVersion ?? null
@@ -1164,15 +1160,6 @@ const verifyAndConsumeProtectionReleaseProof = <A, E, R>(
       readback: evidence.readback,
     })
     if (cancelCheck._tag === 'Failure') return undefined
-    if (canReuseSlot) {
-      txSlot.verified = {
-        proofId: scope.proofId,
-        cycleId: scope.cycleId,
-        accountId: scope.accountId,
-        evidence,
-        trigger,
-      }
-    }
     return yield* consume(evidence, trigger)
   })
 
@@ -1258,18 +1245,20 @@ export const readProtectionSubmit = (
     )
       return undefined
     if (phase === 'admission') {
-      const tx = yield* Effect.serviceOption(sql.transactionService)
-      const txSlot = yield* CurrentTransactionProtectionReleaseProof
-      const alreadyLocked =
-        txSlot !== undefined &&
-        Option.isSome(tx) &&
-        txSlot.transaction === tx.value &&
-        txSlot.lockedBrokerObservationsAccountId === row.accountId
-      if (!alreadyLocked) {
-        // Serialize the scoped start with capture reservation until the intent becomes durably IO_STARTED.
-        yield* sql`SELECT account_id FROM broker_observations WHERE account_id = ${row.accountId} FOR UPDATE`
-      }
+      // Serialize the scoped start with capture reservation until the intent becomes durably IO_STARTED.
+      yield* sql`SELECT account_id FROM broker_observations WHERE account_id = ${row.accountId} FOR UPDATE`
     }
+    const tx = yield* Effect.serviceOption(sql.transactionService)
+    const deferredScope = yield* CurrentDeferredProtectionReleaseProof
+    const deferredBinding =
+      phase === 'admission' &&
+      deferredScope !== undefined &&
+      Option.isSome(tx) &&
+      deferredScope.transaction === tx.value
+        ? deferredScope.deferred
+        : undefined
+    const maximumAgeMs =
+      deferredBinding === undefined ? row.maximumAgeMs : Math.min(row.maximumAgeMs, deferredBinding.maximumInputAgeMs)
     return yield* withCurrentProtectionReleaseProof(
       {
         proofId,
@@ -1277,9 +1266,17 @@ export const readProtectionSubmit = (
         cycleId: row.cycleId,
         ...(phase === 'admission' ? {} : { admittedIntentId: intentId }),
       },
-      row.maximumAgeMs,
+      maximumAgeMs,
       (evidence, trigger) =>
         Effect.gen(function* () {
+          if (
+            deferredBinding !== undefined &&
+            (deferredBinding.proofId !== proofId ||
+              deferredBinding.cycleId !== row.cycleId ||
+              deferredBinding.accountId !== row.accountId ||
+              evidence.entryDecisionHash !== deferredBinding.entryDecisionHash)
+          )
+            return undefined
           const proven = deriveProtectionCloseBasis(proofId, evidence)
           const commitDeadlineAt = Result.isSuccess(proven)
             ? protectionReleaseCommitDeadlineAt(trigger, proven.success.checkedAt)
@@ -1295,6 +1292,9 @@ export const readProtectionSubmit = (
             (submitExpiresAt !== undefined && now >= submitExpiresAt)
           )
             return undefined
+          if (deferredScope !== undefined && deferredBinding !== undefined) {
+            deferredScope.deferred = undefined
+          }
           return evidence.readback
         }),
     )
