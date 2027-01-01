@@ -120,6 +120,31 @@ test('report verification bounds in-flight jobs, preserves ordering and terminat
   ).toBe(true)
 })
 
+test('serial report jobs reuse one worker and transfer each new cut once', async () => {
+  const fixture = fixtures()
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const verifier = yield* makeReportVerification(fixture.spawn)
+        for (const cut of [index, indexExecutionEvidence([], [], [])]) {
+          for (let n = 0; n < reportVerificationConcurrency; n++) {
+            const projection = yield* verifier.decision(row(n), cut)
+            expect(projection.unverifiedDecisionHashes).toEqual([row(n).decision_hash])
+          }
+        }
+      }),
+    ),
+  )
+  expect(fixture.workers).toHaveLength(1)
+  const worker = fixture.workers[0]!
+  expect(worker.terminations).toBe(1)
+  expect(
+    worker.received.filter(
+      (job) => job.input.task === ReportVerificationTask.Decision && job.input.index !== undefined,
+    ),
+  ).toHaveLength(2)
+})
+
 test('replaces each worker index when a new report cut is supplied', async () => {
   const fixture = fixtures()
   await Effect.runPromise(
