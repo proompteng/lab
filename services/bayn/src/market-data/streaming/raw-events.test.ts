@@ -1,11 +1,24 @@
 import { expect, test } from 'bun:test'
-import { Result } from 'effect'
+import { Result, Schema } from 'effect'
 import fc from 'fast-check'
 
 import { sha256 } from '../../hash'
 import { cryptoMarketProfile, currentEquityMarketProfile } from '../../jev/markets'
 import { checkProperty } from '../../testing/property-test-support'
-import { isLiveMarketRoster, decodeRawMarketRecord, RawMarketEventKind, type StreamingUniverse } from './raw-events'
+import {
+  BarPayloadSchema,
+  decodeRawBarPayload,
+  decodeRawEnvelope,
+  decodeRawMarketRecord,
+  decodeRawQuotePayload,
+  decodeRawTradePayload,
+  EnvelopeSchema,
+  isLiveMarketRoster,
+  QuotePayloadSchema,
+  RawMarketEventKind,
+  TradePayloadSchema,
+  type StreamingUniverse,
+} from './raw-events'
 
 const universe: StreamingUniverse = {
   universeId: 'timestamp-contract',
@@ -183,5 +196,186 @@ test('property: every live IEX roster rotation respects the Basic cap across all
         }
       },
     ),
+  )
+})
+
+const assertMatchesEffectSchema = <A>(
+  fast: (raw: unknown) => Result.Result<A, unknown>,
+  schema: Schema.Codec<A, A>,
+  samples: readonly unknown[],
+) => {
+  const reference = Schema.decodeUnknownResult(schema)
+  for (const sample of samples) {
+    const actual = fast(sample)
+    const expected = reference(sample)
+    expect(Result.isSuccess(actual)).toBe(Result.isSuccess(expected))
+    if (Result.isSuccess(actual) && Result.isSuccess(expected)) {
+      expect(actual.success).toEqual(expected.success)
+      expect(JSON.stringify(actual.success)).toBe(JSON.stringify(expected.success))
+    } else if (Result.isFailure(actual) && Result.isFailure(expected)) {
+      expect(String(actual.failure)).toBe(String(expected.failure))
+    }
+  }
+}
+
+test('fast-path Envelope, Bar, Quote, and Trade payload decoders match Effect Schema byte-for-byte', () => {
+  const ts = '2026-09-11T14:00:02.123456789Z'
+  assertMatchesEffectSchema(decodeRawEnvelope, EnvelopeSchema, [
+    {
+      provider: 'alpaca',
+      feed: 'iex',
+      delayClass: 'real_time_exchange_only',
+      marketSession: 'regular',
+      channel: 'quotes',
+      symbol: 'AAPL',
+      eventTs: ts,
+      ingestTs: ts,
+      version: 2,
+      payload: { bp: 100, bs: 10, ap: 100.01, as: 10, t: ts },
+    },
+    {
+      provider: 'alpaca',
+      feed: 'us',
+      delayClass: 'real_time_crypto',
+      marketSession: 'continuous',
+      channel: 'bars',
+      source: 'ws',
+      seq: 42,
+      symbol: 'BTC/USD',
+      eventTs: ts,
+      ingestTs: ts,
+      version: 2,
+      isFinal: false,
+      payload: { o: 1, h: 2, l: 1, c: 2, v: 3, t: ts },
+      extraExcessField: 'must-be-stripped',
+    },
+    {
+      provider: 'alpaca',
+      feed: 'iex',
+      delayClass: 'real_time_exchange_only',
+      marketSession: 'pre',
+      channel: 'trades',
+      symbol: 'AAPL',
+      eventTs: ts,
+      ingestTs: ts,
+      version: 2,
+      isFinal: undefined,
+      payload: null,
+    },
+    // Invalid cases must fall back to Effect Schema with identical errors.
+    null,
+    'not-an-object',
+    { provider: 'polygon', version: 2 },
+    {
+      provider: 'alpaca',
+      feed: 'iex',
+      delayClass: 'real_time_exchange_only',
+      marketSession: 'regular',
+      channel: 'quotes',
+      source: undefined,
+      symbol: 'AAPL',
+      eventTs: ts,
+      ingestTs: ts,
+      version: 2,
+      payload: {},
+    },
+    {
+      provider: 'alpaca',
+      feed: 'iex',
+      delayClass: 'real_time_exchange_only',
+      marketSession: 'regular',
+      channel: 'quotes',
+      seq: 0,
+      symbol: 'AAPL',
+      eventTs: ts,
+      ingestTs: ts,
+      version: 2,
+      payload: {},
+    },
+    {
+      provider: 'alpaca',
+      feed: 'iex',
+      delayClass: 'real_time_exchange_only',
+      marketSession: 'regular',
+      channel: 'quotes',
+      seq: 1.5,
+      symbol: 'AAPL',
+      eventTs: ts,
+      ingestTs: ts,
+      version: 2,
+      payload: {},
+    },
+    {
+      provider: 'alpaca',
+      feed: 'iex',
+      delayClass: 'real_time_exchange_only',
+      marketSession: 'regular',
+      channel: 'quotes',
+      symbol: 'AAPL',
+      eventTs: ts,
+      ingestTs: ts,
+      version: 3,
+      payload: {},
+    },
+  ])
+
+  assertMatchesEffectSchema(decodeRawBarPayload, BarPayloadSchema, [
+    { o: 100, h: 102, l: 99, c: 101, v: 500, t: ts },
+    { o: 100, h: 102, l: 99, c: 101, v: 500, vw: 100.5, n: 12, t: ts, excess: 99 },
+    { o: 100, h: 102, l: 99, c: 101, v: 0, vw: null, n: null, t: ts },
+    { o: 100, h: 102, l: 99, c: 101, v: 0, vw: undefined, n: undefined, t: ts },
+    { o: Number.NaN, h: 102, l: 99, c: 101, v: 500, t: ts },
+    { o: 100, h: Number.POSITIVE_INFINITY, l: 99, c: 101, v: 500, t: ts },
+    { o: 100, h: 102, l: 99, c: 101, v: 500, n: -1, t: ts },
+    { o: 100, h: 102, l: 99, c: 101, v: 500, n: 1.25, t: ts },
+    null,
+  ])
+
+  assertMatchesEffectSchema(decodeRawQuotePayload, QuotePayloadSchema, [
+    { bp: 200, bs: 100, ap: 200.01, as: 120, t: ts },
+    { S: 'AAPL', bp: 200, bs: 100, ap: 200.01, as: 120, t: ts, extra: true },
+    { S: undefined, bp: 200, bs: 100, ap: 200.01, as: 120, t: ts },
+    { bp: Number.NaN, bs: 100, ap: 200.01, as: 120, t: ts },
+    { bp: '200', bs: 100, ap: 200.01, as: 120, t: ts },
+    null,
+  ])
+
+  assertMatchesEffectSchema(decodeRawTradePayload, TradePayloadSchema, [
+    { p: 200.05, s: 50, t: ts },
+    { i: 12345, p: 200.05, s: 50, t: ts, extra: 'drop' },
+    { i: '98765432109876543210', p: 200.05, s: 50, t: ts },
+    { i: null, p: 200.05, s: 50, t: ts },
+    { i: undefined, p: 200.05, s: 50, t: ts },
+    { i: Number.NaN, p: 200.05, s: 50, t: ts },
+    { p: Number.POSITIVE_INFINITY, s: 50, t: ts },
+    { p: 200.05, s: '50', t: ts },
+    null,
+  ])
+})
+
+test('property: fast-path raw payload decoders agree with Effect Schema across randomized valid and malformed inputs', () => {
+  const finiteNum = fc.double({ min: -1e6, max: 1e6, noNaN: true, noDefaultInfinity: true })
+  checkProperty(
+    'raw-fast-decoder-parity',
+    fc.property(
+      fc.record({
+        bp: fc.oneof(finiteNum, fc.constant(Number.NaN), fc.constant('bad')),
+        bs: finiteNum,
+        ap: finiteNum,
+        as: finiteNum,
+        t: fc.oneof(fc.constant('2026-09-11T14:00:02.123456789Z'), fc.integer()),
+      }),
+      fc.record({
+        i: fc.oneof(fc.constant(undefined), fc.constant(null), fc.integer(), fc.string(), fc.constant(Number.NaN)),
+        p: finiteNum,
+        s: finiteNum,
+        t: fc.constant('2026-09-11T14:00:02.123456789Z'),
+      }),
+      (quoteCandidate, tradeCandidate) => {
+        assertMatchesEffectSchema(decodeRawQuotePayload, QuotePayloadSchema, [quoteCandidate])
+        assertMatchesEffectSchema(decodeRawTradePayload, TradePayloadSchema, [tradeCandidate])
+      },
+    ),
+    60,
   )
 })

@@ -48,8 +48,14 @@ import type { ProjectionWorkerOptions, ProjectionWorkerRequest, ProjectionWorker
 export const workerMarketHintAckTimeoutMs = 30_000
 export const workerMemoryAckTimeoutMs = 120_000
 
+type WorkerKafkaProjection = Omit<
+  Effect.Success<ReturnType<typeof makeKafkaMarketProjection>>,
+  'readCompact' | 'inspectPricingQuote'
+> &
+  Partial<Pick<Effect.Success<ReturnType<typeof makeKafkaMarketProjection>>, 'readCompact' | 'inspectPricingQuote'>>
+
 export const serveProjectionWorker = (
-  projection: Effect.Success<ReturnType<typeof makeKafkaMarketProjection>>,
+  projection: WorkerKafkaProjection,
   close: Effect.Effect<void>,
   port: NonNullable<typeof parentPort>,
 ) =>
@@ -91,6 +97,13 @@ export const serveProjectionWorker = (
                   } satisfies ProjectionWorkerResponse
                 case 'pricing-quote': {
                   if (stopping) return yield* stoppedFailure()
+                  if (projection.inspectPricingQuote !== undefined) {
+                    return {
+                      _tag: 'PricingQuote',
+                      id: request.id,
+                      state: yield* projection.inspectPricingQuote(request.query, request.sustainedStaleAfterMs),
+                    } satisfies ProjectionWorkerResponse
+                  }
                   const cut = yield* projection.readForLiquidation.pipe(Effect.result)
                   return {
                     _tag: 'PricingQuote',
@@ -102,6 +115,15 @@ export const serveProjectionWorker = (
                 }
                 case 'read': {
                   if (stopping) return yield* stoppedFailure()
+                  if (projection.readCompact !== undefined) {
+                    const value = yield* projection.readCompact(request.query)
+                    return {
+                      _tag: 'Read',
+                      id: request.id,
+                      value,
+                      status: yield* projection.status,
+                    } satisfies ProjectionWorkerResponse
+                  }
                   const cut = yield* request.query.purpose === IntradaySnapshotPurpose.Liquidation
                     ? projection.readForLiquidation
                     : projection.read
@@ -343,10 +365,11 @@ export const projectionWorkerProgram = (
               sources,
             }
             return yield* makeNativeArrivalJournal(epoch, makeNativeArrivalStore(sql), {
-              chunkBytes: 256 * 1024,
+              chunkBytes: 512 * 1024,
               queueBytes: 256 * 1024 * 1024,
               overflow: 'fail-incomplete',
-              coalesceLingerMs: 50,
+              coalesceLingerMs: 200,
+              flushIntervalMs: 5_000,
               finalizerTimeoutMs: Math.min(30_000, Math.max(10_000, captureConfig.database.operationTimeoutMs)),
             })
           })

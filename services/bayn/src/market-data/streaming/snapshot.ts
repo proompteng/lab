@@ -30,7 +30,7 @@ import type {
 import { IntradaySnapshotFailure, IntradaySnapshotPurpose, type ObservedPricingQuoteState } from '../intraday/model'
 import { compareRecords, lineageOf, replayedBarRow, verifyIntradaySnapshotQuery } from '../intraday/verification'
 import type { NativeMarketFeature } from '../features/native-feature'
-import type { KafkaProjectionCut } from './kafka'
+import type { KafkaProjectionCut, LiveKafkaProjectionCut } from './kafka'
 import type { KafkaBootstrapEvidence, KafkaPartitionPosition } from './bootstrap'
 import { kafkaBootstrapComplete, verifyKafkaSourceBounds } from './bootstrap'
 import { topicPartitionKey, type StreamingProjection, type ObservedMarketValue } from './projection'
@@ -354,7 +354,7 @@ const snapshotHashes = (material: object) =>
     return { contentHash, snapshotId }
   })
 
-export const prepareStreamingSnapshotCut = (cut: KafkaProjectionCut, query: IntradaySnapshotQuery) =>
+export const prepareStreamingSnapshotCut = (cut: LiveKafkaProjectionCut, query: IntradaySnapshotQuery) =>
   Result.gen(function* () {
     const request = yield* verifyIntradaySnapshotQuery(query)
     const state = cut.projection
@@ -392,7 +392,7 @@ export const prepareStreamingSnapshotCut = (cut: KafkaProjectionCut, query: Intr
   })
 
 export const inspectStreamingPricingQuote = (
-  cut: KafkaProjectionCut,
+  cut: LiveKafkaProjectionCut,
   query: IntradaySnapshotQuery,
   sustainedStaleAfterMs: number,
 ): ObservedPricingQuoteState =>

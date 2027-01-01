@@ -247,6 +247,7 @@ const program = Effect.gen(function* () {
               Effect.onInterrupt(() => Effect.sync(() => Atomics.add(signals, 5, 1))),
             ),
           read: Effect.never.pipe(Effect.ensuring(Effect.sync(() => Atomics.add(signals, 5, 1)))),
+          readCompact: () => Effect.never.pipe(Effect.ensuring(Effect.sync(() => Atomics.add(signals, 5, 1)))),
         }
       : projection
   if (mode === 'fail') throw new Error('Synthetic projection startup failure')
