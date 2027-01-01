@@ -1,5 +1,30 @@
 # Archived Bayn results
 
+## November 27 research files
+
+The private research bucket holds the 26 JSON files from the November 27 studies in one compressed tar file.
+Use the approved research storage client to download it to private scratch space. Preserve the paths in the
+bundle when comparing a result with the original study. The commands in those reports describe the study
+revision. Use that revision in an isolated working directory for historical runners.
+
+`s3://bayn-research-captures-b7849792-71db-4b29-99b6-6b8c76dda60a/captures/v1/research-evidence/2026-11-27/a210e1d55adbb5ac47e20f64f4011548a358fccce466d389406633190ee12bff.tar.gz`
+
+Verify the archive before extracting any files. Set `bundle` to the downloaded file.
+
+```sh
+(
+  set -eu
+  printf '%s  %s\n' a210e1d55adbb5ac47e20f64f4011548a358fccce466d389406633190ee12bff "$bundle" | shasum -a 256 -c -
+  tar -tzf "$bundle"
+)
+```
+
+To recover one input, set `member` to its original repository path under `docs/bayn/evidence/`.
+Run `tar -xOzf "$bundle" "$member"` and redirect the output to a private file outside the checkout.
+Do not overwrite the original study inputs with newly generated results.
+
+## Individual results
+
 Retrieve files from the private `agents-artifacts` bucket using the approved S3 client. The filename is the
 SHA-256 of the original file bytes. Verify it after download.
 

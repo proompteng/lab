@@ -67,13 +67,13 @@ trading alpha. SHY is never used for nomination, p, DSR or correlation.
 
 ## Verify
 
-- [Protocol](protocol.md) and [development freeze](freeze.json): 1,511 Train + 501 Validation sessions only.
+- [Protocol](protocol.md) and [development freeze](../archived-results.md#november-27-research-files): 1,511 Train + 501 Validation sessions only.
   The freeze was [committed and pushed](https://github.com/proompteng/lab/commit/a3a19c9cc688e0d8452e13e7c271d117cb836cb2)
   before opening any Holdout price for Wave 11B. Neither SLV nor HYG was present in either frozen 5-minute roster.
 - [Score](../archived-results.md#2026-11-27-10yr-intraday-voltarget-moc): all 30 registered trials at 2, 5 and 10 bp, aligned splits, dollar and risk metrics,
   execution gaps, paired comparisons, gates and SHY diagnostics. The original freeze SHA-256 is
   `bca98b2008e975c40d2d067a7b0c0c6ee4acd44c5ba084bdf220b7492986dd71`.
-- [Transport erratum](transport-erratum.json): Bun truncated the formatter pipe before any result file was
+- [Transport erratum](../archived-results.md#november-27-research-files): Bun truncated the formatter pipe before any result file was
   written. The correction invokes the same pinned formatter under Node. The score is byte-identical to
   the output from the original committed runner with only the formatter invoked under Node. No variant,
   decision, input, gate or original receipt changed.
