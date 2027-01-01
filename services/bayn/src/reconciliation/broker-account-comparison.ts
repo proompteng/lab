@@ -280,10 +280,30 @@ export const temporalMetrics = (snapshot: ReconciliationSnapshot): Reconciliatio
     if (Result.isFailure(parsed)) return Result.fail(parsed.failure)
     if (parsed.success < minBrokerTime) minBrokerTime = parsed.success
   }
+  let lastOrderObservedAt: string | undefined
+  let lastOrderObservedAtMs = 0
+  let seenOrderObservedAt: Map<string, number> | undefined
   for (const order of snapshot.orders) {
-    const parsed = instant('order.observedAt', order.brokerOrderId, order.observedAt)
-    if (Result.isFailure(parsed)) return Result.fail(parsed.failure)
-    if (parsed.success < minBrokerTime) minBrokerTime = parsed.success
+    const observedAt = order.observedAt
+    let parsedMs: number
+    if (observedAt === lastOrderObservedAt) {
+      parsedMs = lastOrderObservedAtMs
+    } else if (seenOrderObservedAt !== undefined && seenOrderObservedAt.has(observedAt)) {
+      parsedMs = seenOrderObservedAt.get(observedAt)!
+      lastOrderObservedAt = observedAt
+      lastOrderObservedAtMs = parsedMs
+    } else {
+      const parsed = instant('order.observedAt', order.brokerOrderId, observedAt)
+      if (Result.isFailure(parsed)) return Result.fail(parsed.failure)
+      parsedMs = parsed.success
+      if (lastOrderObservedAt !== undefined) {
+        seenOrderObservedAt ??= new Map([[lastOrderObservedAt, lastOrderObservedAtMs]])
+        seenOrderObservedAt.set(observedAt, parsedMs)
+      }
+      lastOrderObservedAt = observedAt
+      lastOrderObservedAtMs = parsedMs
+    }
+    if (parsedMs < minBrokerTime) minBrokerTime = parsedMs
   }
   let minUnknownTime: number | undefined
   for (const intent of snapshot.intents) {

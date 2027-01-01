@@ -2,7 +2,6 @@ package ai.proompteng.dorvud.ta.flink
 
 import ai.proompteng.dorvud.ta.stream.MicroBarPayload
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import java.time.DateTimeException
@@ -48,7 +47,7 @@ data class TechnicalMarketValues(
 data class TechnicalMarketFeatureMaterial(
   val schemaVersion: String = TECHNICAL_FEATURE_SCHEMA,
   val definitionId: String = TECHNICAL_FEATURE_DEFINITION,
-  val definitionHash: String = technicalFeatureDefinitionHash(),
+  val definitionHash: String = TECHNICAL_FEATURE_DEFINITION_HASH,
   val provider: String,
   val feed: String,
   val delayClass: String,
@@ -83,7 +82,7 @@ data class TechnicalFeatureTransition(
   val rejection: String? = null,
 )
 
-internal fun technicalFeatureDefinitionHashV2(): String =
+internal val TECHNICAL_FEATURE_DEFINITION_HASH_V2: String =
   featureHash(
     JsonArray(
       listOf(
@@ -105,7 +104,7 @@ internal fun technicalFeatureDefinitionHashV2(): String =
     ),
   )
 
-internal fun technicalFeatureDefinitionHash(): String =
+internal val TECHNICAL_FEATURE_DEFINITION_HASH: String =
   featureHash(
     JsonArray(
       listOf(
@@ -126,6 +125,10 @@ internal fun technicalFeatureDefinitionHash(): String =
       ).map(::JsonPrimitive),
     ),
   )
+
+internal fun technicalFeatureDefinitionHashV2(): String = TECHNICAL_FEATURE_DEFINITION_HASH_V2
+
+internal fun technicalFeatureDefinitionHash(): String = TECHNICAL_FEATURE_DEFINITION_HASH
 
 internal fun technicalMicros(value: Double): String {
   require(value.isFinite()) { "technical value must be finite" }
@@ -205,6 +208,7 @@ internal fun advanceTechnicalFeature(
   bar: IntradayBarRecord,
   computedAtMs: Long,
   producerRevision: String,
+  inputMemo: MarketFeatureInputMemo? = null,
 ): TechnicalFeatureTransition {
   validateMarketFeatureBar(bar, computedAtMs)
   val local = bar.eventTime.atZone(technicalZone)
@@ -216,15 +220,17 @@ internal fun advanceTechnicalFeature(
     return TechnicalFeatureTransition(previous, null)
   }
   val current = if (session == previous.sessionDate && segment == previousSegment) previous else TechnicalFeatureState(session)
-  require(current.bars.all { rollingFeatureKey(it) == rollingFeatureKey(bar) && it.sourceTopic == bar.sourceTopic }) {
+  require(current.bars.all { sameRollingFeatureIdentity(it, bar) && it.sourceTopic == bar.sourceTopic }) {
     "mixed technical feature identity"
   }
+  val featureKey = rollingFeatureKey(bar)
   val duplicate =
     current.bars.find {
       it.sourceTopic == bar.sourceTopic && it.sourcePartition == bar.sourcePartition && it.sourceOffset == bar.sourceOffset
     }
   if (duplicate != null) {
-    require(featureBarContentHash(duplicate) == featureBarContentHash(bar)) { "conflicting immutable technical input" }
+    val duplicateHash = inputMemo?.lookup(duplicate, featureKey)?.contentHash ?: featureBarContentHash(duplicate)
+    require(duplicateHash == featureBarContentHash(bar)) { "conflicting immutable technical input" }
     return TechnicalFeatureTransition(current, null)
   }
   val existing = current.bars.find { it.eventTime == bar.eventTime }
@@ -235,6 +241,24 @@ internal fun advanceTechnicalFeature(
   }
   require(bars.size <= 390) { "technical session exceeds bounded history" }
   val open = equityFeatureSegmentStart(bars.last().eventTime)
+  val values = technicalValues(bars, open)
+  if (inputMemo != null) {
+    inputMemo.onSession(session)
+    if (current !== previous) {
+      inputMemo.evictAll(previous.bars, featureKey)
+    }
+    if (existing != null) {
+      inputMemo.evict(existing, featureKey)
+    }
+  }
+  val inputs =
+    bars.map { value ->
+      if (value === bar) {
+        computeMarketFeatureInput(bar).also { inputMemo?.put(bar, featureKey, session, it) }
+      } else {
+        inputMemo?.getOrCompute(value, featureKey, session) ?: computeMarketFeatureInput(value)
+      }
+    }
   val material =
     TechnicalMarketFeatureMaterial(
       provider = bar.provider,
@@ -251,26 +275,14 @@ internal fun advanceTechnicalFeature(
           .eventTime
           .plusSeconds(60)
           .toEpochMilli(),
-      inputs =
-        bars.map {
-          MarketFeatureInput(
-            featureNanos(it.eventTime),
-            featureNanos(it.ingestionTime),
-            it.sourceTopic,
-            it.sourcePartition,
-            it.sourceOffset.toString(),
-            featureBarContentHash(it),
-          )
-        },
-      values = technicalValues(bars, open),
+      inputs = inputs,
+      values = values,
     )
-  val id = featureHash(Json { encodeDefaults = true }.encodeToJsonElement(TechnicalMarketFeatureMaterial.serializer(), material))
+  val id = featureHash(marketFeatureJson.encodeToJsonElement(TechnicalMarketFeatureMaterial.serializer(), material))
   val state = TechnicalFeatureState(session, bars, id)
   return TechnicalFeatureTransition(
     state,
-    if (id ==
-      current.lastFeatureId
-    ) {
+    if (id == current.lastFeatureId) {
       null
     } else {
       TechnicalMarketFeature(material, id, computedAtMs, producerRevision)
@@ -283,9 +295,10 @@ internal fun processTechnicalFeature(
   bar: IntradayBarRecord,
   computedAtMs: Long,
   producerRevision: String,
+  inputMemo: MarketFeatureInputMemo? = null,
 ): TechnicalFeatureTransition =
   try {
-    advanceTechnicalFeature(previous, bar, computedAtMs, producerRevision)
+    advanceTechnicalFeature(previous, bar, computedAtMs, producerRevision, inputMemo)
   } catch (cause: IllegalArgumentException) {
     TechnicalFeatureTransition(previous, null, cause.message ?: "invalid technical feature input")
   } catch (cause: DateTimeException) {

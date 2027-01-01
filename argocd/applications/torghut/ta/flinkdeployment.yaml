@@ -8,7 +8,7 @@ metadata:
   labels:
     app: torghut-ta
 spec:
-  image: registry.ide-newton.ts.net/lab/torghut-ta@sha256:3b89e463d7a8aefb74eb6f24d177251840b5ac979c69e7cf456debb0b994e0d9
+  image: registry.ide-newton.ts.net/lab/torghut-ta@sha256:b69c023adcda42b189be203ba9689199ca1e9312b44201c617acde7be5c495bd
   imagePullPolicy: IfNotPresent
   restartNonce: 38
   flinkVersion: v2_3
@@ -92,6 +92,7 @@ spec:
     kubernetes.operator.job.restart.failed: "true"
     state.checkpoints.dir: s3a://flink-checkpoints/torghut/technical-analysis/checkpoints
     state.savepoints.dir: s3a://flink-checkpoints/torghut/technical-analysis/savepoints
+    execution.buffer-timeout: "5ms"
     execution.checkpointing.mode: EXACTLY_ONCE
     execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
     taskmanager.numberOfTaskSlots: "2"
@@ -164,9 +165,9 @@ spec:
                   name: flink-checkpoints
                   key: AWS_SECRET_ACCESS_KEY
             - name: TORGHUT_TA_VERSION
-              value: kargo-sha-a4442122356648ace3d7e837549b1bc1ef89df69
+              value: kargo-sha-8486fd7adaf44bd0fff527b65712d47c2103e22d
             - name: TORGHUT_TA_COMMIT
-              value: a4442122356648ace3d7e837549b1bc1ef89df69
+              value: 8486fd7adaf44bd0fff527b65712d47c2103e22d
             - name: DORVUD_GLITCHTIP_DSN
               valueFrom:
                 configMapKeyRef:

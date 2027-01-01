@@ -84,21 +84,20 @@ export const awaitJevInferenceDispatch = (scope: JevInferenceController, previou
           const [{ active, jobs }] = yield* sql`
             WITH controller AS MATERIALIZED (
               SELECT 1 FROM execution_controller_status AS controller WHERE ${activeController(sql, scope)}
-            ), unresolved AS MATERIALIZED (
-              SELECT work.batch_id, plan.payload
-              FROM jev_inference_work AS work
+            )
+            SELECT EXISTS (SELECT 1 FROM controller) AS active, ARRAY(
+              SELECT work.batch_id
+              FROM jev_batch_plans_unresolved AS unresolved_plan
+              JOIN jev_inference_work AS work USING (batch_id)
               JOIN jev_batch_plans AS plan USING (batch_id)
-              JOIN autonomous_cycles AS cycle USING (cycle_id)
               JOIN authority_state AS authority ON authority.singleton
                 AND authority.generation_hash = plan.authority_generation_hash
               CROSS JOIN controller
-              WHERE cycle.account_id = ${scope.accountId}
+              WHERE unresolved_plan.account_id = ${scope.accountId}
                 AND authority.kill_state = ${KillState.Clear} AND authority.effective = authority.maximum
+                AND unresolved_plan.expires_at > ${now}::timestamptz
                 AND NOT EXISTS (SELECT 1 FROM jev_batch_results AS result WHERE result.batch_id = work.batch_id)
-            )
-            SELECT EXISTS (SELECT 1 FROM controller) AS active, ARRAY(
-              SELECT batch_id FROM unresolved WHERE ${jsonbText('payload', InferenceWorkPayloadPaths.expiresAt)} > ${now}
-              ORDER BY ${jsonbText('payload', InferenceWorkPayloadPaths.expiresAt)}, batch_id
+              ORDER BY unresolved_plan.expires_at, work.batch_id
               LIMIT ${maximumWatchedInferenceJobs}
             ) AS jobs`.pipe(Effect.flatMap(Schema.decodeUnknownEffect(InferenceQueue)))
           if (!active) return { active: false } satisfies JevInferenceWatchResult
@@ -161,13 +160,31 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
       const generation =
         input === undefined ? undefined : yield* Schema.decodeUnknownEffect(Sha256Schema, strictParseOptions)(input)
       const now = utcInstantFromEpochMillis(yield* Clock.currentTimeMillis)
-      // Exclude completed results before detoasting their retained plan payloads on each dispatch poll.
+      // Query the small trigger-maintained jev_batch_plans_unresolved queue on public tables
+      // (avoiding historical jev_inference_work x jev_batch_results anti-joins), with fallback
+      // when session-local pg_temp fixtures shadow the base tables without triggers.
       const rows = yield* decodeRows(
         yield* sql`
         WITH unresolved AS MATERIALIZED (
           SELECT work.batch_id, plan.cycle_id, plan.authority_generation_hash, work.claimed_at, work.admission_deadline_at, plan.payload
+          FROM jev_batch_plans_unresolved AS unresolved_plan
+          JOIN jev_inference_work AS work USING (batch_id)
+          JOIN jev_batch_plans AS plan USING (batch_id)
+          WHERE to_regclass('pg_temp.jev_batch_plans') IS NULL
+            AND to_regclass('pg_temp.jev_inference_work') IS NULL
+            AND to_regclass('pg_temp.jev_batch_results') IS NULL
+            AND unresolved_plan.expires_at > ${now}::timestamptz
+            AND ${generation === undefined ? sql`true` : sql`plan.authority_generation_hash = ${generation}`}
+            AND NOT EXISTS (SELECT 1 FROM jev_batch_results AS result WHERE result.batch_id = work.batch_id)
+          UNION ALL
+          SELECT work.batch_id, plan.cycle_id, plan.authority_generation_hash, work.claimed_at, work.admission_deadline_at, plan.payload
           FROM jev_inference_work AS work JOIN jev_batch_plans AS plan USING (batch_id)
-          WHERE ${generation === undefined ? sql`true` : sql`plan.authority_generation_hash = ${generation}`}
+          WHERE NOT (
+              to_regclass('pg_temp.jev_batch_plans') IS NULL
+              AND to_regclass('pg_temp.jev_inference_work') IS NULL
+              AND to_regclass('pg_temp.jev_batch_results') IS NULL
+            )
+            AND ${generation === undefined ? sql`true` : sql`plan.authority_generation_hash = ${generation}`}
             AND NOT EXISTS (SELECT 1 FROM jev_batch_results AS result WHERE result.batch_id = work.batch_id)
         )
         SELECT batch_id, cycle_id, authority_generation_hash,
@@ -210,12 +227,29 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
           remaining: true,
           nextAttemptAt: cursor.next_attempt_at,
         }
-      // Filter committed results before reading expiry from potentially large plan payloads.
-      // Materialization keeps the planner from detoasting the completed history on every recovery wake.
+      // Scan the trigger-maintained unresolved queue on public tables so expiry recovery stays
+      // O(unresolved) without anti-joining historical jev_inference_work x jev_batch_results,
+      // while preserving fallback when pg_temp fixtures shadow base tables without triggers.
       const unresolved = sql`SELECT work.batch_id, plan.payload
+        FROM jev_batch_plans_unresolved AS unresolved_plan
+        JOIN jev_inference_work AS work USING (batch_id)
+        JOIN jev_batch_plans AS plan USING (batch_id)
+        WHERE to_regclass('pg_temp.jev_batch_plans') IS NULL
+          AND to_regclass('pg_temp.jev_inference_work') IS NULL
+          AND to_regclass('pg_temp.jev_batch_results') IS NULL
+          AND unresolved_plan.account_id = ${accountId}
+          AND unresolved_plan.expires_at <= ${now}::timestamptz
+          AND NOT EXISTS (SELECT 1 FROM jev_batch_results AS result WHERE result.batch_id = work.batch_id)
+        UNION ALL
+        SELECT work.batch_id, plan.payload
         FROM jev_inference_work AS work JOIN jev_batch_plans AS plan USING (batch_id)
         JOIN autonomous_cycles AS cycle ON cycle.cycle_id = plan.cycle_id
-        WHERE cycle.account_id = ${accountId}
+        WHERE NOT (
+            to_regclass('pg_temp.jev_batch_plans') IS NULL
+            AND to_regclass('pg_temp.jev_inference_work') IS NULL
+            AND to_regclass('pg_temp.jev_batch_results') IS NULL
+          )
+          AND cycle.account_id = ${accountId}
           AND NOT EXISTS (SELECT 1 FROM jev_batch_results AS result WHERE result.batch_id = work.batch_id)`
       const select = (after: typeof CursorRow.Type | undefined) =>
         sql`WITH unresolved AS MATERIALIZED (${unresolved})

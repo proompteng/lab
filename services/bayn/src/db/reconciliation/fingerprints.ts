@@ -93,9 +93,33 @@ export const readReconciliationFingerprints = (sql: PgClient.PgClient, accountId
 
 export const readIntentsFingerprint = (sql: PgClient.PgClient, accountId: string) =>
   sql<{ readonly fp: string }>`
-    SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text || ':' || (SELECT count(*) FROM jev_be30_commands WHERE account_id = ${accountId})::text AS fp
-    FROM intents
-    WHERE account_id = ${accountId}
+    WITH sources AS (
+      SELECT c.relname AS table_name,
+        string_agg(t.oid::text || ':' || t.xmin::text || ':' || t.ctid::text, ',' ORDER BY t.oid) AS stamp
+      FROM pg_catalog.pg_trigger t
+      JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+      WHERE c.relnamespace = 'public'::regnamespace
+        AND c.relname IN ('intents', 'jev_be30_commands')
+        AND t.tgname IN ('reconciliation_rev_insert', 'reconciliation_rev_delete',
+                         'reconciliation_rev_update', 'reconciliation_rev_truncate')
+        AND t.tgenabled IN ('O','A')
+      GROUP BY c.relname
+      HAVING count(*) = 4
+    ), rev AS MATERIALIZED (
+      SELECT s.table_name, s.stamp || ':' || COALESCE(a.revision, 0)::text || ':' ||
+        COALESCE(g.revision, 0)::text AS fp
+      FROM sources s
+      LEFT JOIN public.reconciliation_account_revisions a ON a.table_name = s.table_name AND a.account_id = ${accountId}
+      LEFT JOIN public.reconciliation_account_revisions g ON g.table_name = s.table_name AND g.account_id = ''
+    )
+    SELECT CASE
+      WHEN to_regclass('pg_temp.intents') IS NULL
+        AND to_regclass('pg_temp.jev_be30_commands') IS NULL
+        AND EXISTS (SELECT 1 FROM rev WHERE table_name = 'intents')
+        AND EXISTS (SELECT 1 FROM rev WHERE table_name = 'jev_be30_commands')
+      THEN (SELECT fp FROM rev WHERE table_name = 'intents') || '|' || (SELECT fp FROM rev WHERE table_name = 'jev_be30_commands')
+      ELSE gen_random_uuid()::text
+    END AS fp
   `.pipe(
     Effect.map(([row]) => {
       if (row === undefined) throw new Error('Intents fingerprint query returned no rows')

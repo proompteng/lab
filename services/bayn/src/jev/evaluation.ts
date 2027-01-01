@@ -5,13 +5,17 @@ import { createInternalFlag } from '../internal-brand'
 import { parseUtcMillis, utcInstantFromEpochMillis } from '../time'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { prepareClaimedEntry } from './entry-inference'
+import { matchesEntryObservation, prepareEntryInferenceInput } from './entry-inference-input'
 import {
   decodeJevEvaluationRequest,
+  isPreparedJevEvaluationRequestObject,
   JevEvidenceError,
   type JevEvaluationReceipt,
   type JevEvaluationRequest,
 } from './evidence'
+import { usesXenonJevSystemOneFilter } from './protocol-features'
 import { type JevEvaluationEvidence, type JevResolution } from './resolution'
+import { classifyV60EntrySemantics } from './v60-xenon-evidence'
 
 export type JevEvaluationRecord = { readonly request: JevEvaluationRequest; readonly receipt: JevEvaluationReceipt }
 
@@ -34,9 +38,10 @@ const dispatchFlag = createInternalFlag('bayn.jev.dispatch')
 export const makeJevDispatch = (input: { readonly request: JevEvaluationRequest; readonly claimedAt: string }) =>
   Result.gen(function* () {
     const { claimedAt } = input
-    const request = isV60PaperXenonProtocol(input.request.request.protocol)
-      ? yield* decodeJevEvaluationRequest(input.request)
-      : input.request
+    const request =
+      isV60PaperXenonProtocol(input.request.request.protocol) && !isPreparedJevEvaluationRequestObject(input.request)
+        ? yield* decodeJevEvaluationRequest(input.request)
+        : input.request
     const entry = yield* prepareClaimedEntry({
       requestId: request.requestId,
       input: request.request,
@@ -67,6 +72,59 @@ export const makeJevDispatch = (input: { readonly request: JevEvaluationRequest;
     }
     dispatchFlag.mark(dispatch)
     return Object.freeze(dispatch)
+  })
+
+/**
+ * Validate a deferred Xenon System One admission claim without rendering the
+ * candidate chart PNG or constructing a throwaway provider request (the durable
+ * worker builds those on claim and `visualClaim` is always `null` for Xenon).
+ */
+export const verifyDeferredXenonDispatch = (input: {
+  readonly request: JevEvaluationRequest
+  readonly claimedAt: string
+}) =>
+  Result.gen(function* () {
+    const { claimedAt } = input
+    const request =
+      isV60PaperXenonProtocol(input.request.request.protocol) && !isPreparedJevEvaluationRequestObject(input.request)
+        ? yield* decodeJevEvaluationRequest(input.request)
+        : input.request
+    const prepared = yield* prepareEntryInferenceInput(request.request)
+    if (!usesXenonJevSystemOneFilter(prepared.input.protocol)) {
+      return yield* Result.fail(
+        new JevEvidenceError({ message: 'Deferred Xenon dispatch requires a Xenon System One protocol' }),
+      )
+    }
+    const observed = parseUtcMillis(request.observedAt)
+    const expires = parseUtcMillis(request.expiresAt)
+    const started = parseUtcMillis(claimedAt)
+    const windowEnd = parseUtcMillis(prepared.input.chartSource.windowEndAt)
+    if (
+      observed === undefined ||
+      expires === undefined ||
+      started === undefined ||
+      windowEnd === undefined ||
+      ![observed, expires, started, windowEnd].every(Number.isSafeInteger) ||
+      !matchesEntryObservation(prepared.input, request.observedAt) ||
+      started < observed ||
+      started >= expires ||
+      windowEnd > observed ||
+      expires - observed !== prepared.input.protocol.inferenceValidityMs
+    ) {
+      return yield* Result.fail(
+        new JevEvidenceError({ message: 'Entry inference claim is outside its original evidence window' }),
+      )
+    }
+    if (isV60PaperXenonProtocol(prepared.input.protocol) && classifyV60EntrySemantics(prepared.input) !== 'active') {
+      return yield* Result.fail(
+        new JevEvidenceError({ message: 'Live V60 entry inference requires active V60 entry economics semantics' }),
+      )
+    }
+    return {
+      requestId: request.requestId,
+      claimedAt,
+      visualClaim: null,
+    } as const
   })
 
 export const isJevDispatch = (value: unknown): value is JevDispatch => dispatchFlag.has(value)

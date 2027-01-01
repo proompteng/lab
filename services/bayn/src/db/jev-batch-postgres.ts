@@ -1,4 +1,4 @@
-import { makeJevDispatch } from '../jev/evaluation'
+import { makeJevDispatch, verifyDeferredXenonDispatch, type JevDispatch } from '../jev/evaluation'
 import { recordInitialEntryVisualClaims } from './entry-inference-postgres'
 import {
   hasAllInsertedRequestIds,
@@ -318,6 +318,7 @@ export const makeJevBatchStore = Effect.gen(function* () {
         return checkedAt
       })
       yield* checkWindow
+      const deferProviderDispatch = options?.deferProviderDispatch === true
       const candidateRequests = plan.candidates.flatMap((candidate) =>
         candidate.status === JevCandidatePlanStatus.Requested ? [candidate.request] : [],
       )
@@ -325,8 +326,11 @@ export const makeJevBatchStore = Effect.gen(function* () {
         const v59Inputs = []
         const legacySources = []
         for (const request of candidateRequests) {
-          if (usesXenonJevSystemOneFilter(request.request.protocol)) v59Inputs.push(request.request)
-          else legacySources.push(request.request.chartSource)
+          if (usesXenonJevSystemOneFilter(request.request.protocol)) {
+            if (!deferProviderDispatch) v59Inputs.push(request.request)
+          } else {
+            legacySources.push(request.request.chartSource)
+          }
         }
         if (v59Inputs.length > 0) yield* prewarmV59XenonChartBatch(v59Inputs)
         if (legacySources.length > 0) yield* prewarmNativeChartEvidenceBatch(legacySources)
@@ -400,14 +404,33 @@ export const makeJevBatchStore = Effect.gen(function* () {
                 payload: sql.json(request),
               })),
             )}`
-            const dispatches = []
+            const dispatches: JevDispatch[] = []
+            const deferredDispatches: {
+              readonly requestId: string
+              readonly claimedAt: string
+              readonly visualClaim: JevDispatch['visualClaim']
+            }[] = []
             const initialVisualClaims = []
             for (const request of requests) {
+              if (deferProviderDispatch && usesXenonJevSystemOneFilter(request.request.protocol)) {
+                deferredDispatches.push(
+                  yield* Effect.fromResult(verifyDeferredXenonDispatch({ request, claimedAt: checkedAt })),
+                )
+                continue
+              }
               const dispatch = yield* Effect.fromResult(makeJevDispatch({ request, claimedAt: checkedAt }))
               if (dispatch.visualClaim !== null) {
                 initialVisualClaims.push({ request, claim: dispatch.visualClaim })
               }
-              dispatches.push(dispatch)
+              if (deferProviderDispatch) {
+                deferredDispatches.push({
+                  requestId: dispatch.request.requestId,
+                  claimedAt: dispatch.claimedAt,
+                  visualClaim: dispatch.visualClaim,
+                })
+              } else {
+                dispatches.push(dispatch)
+              }
             }
             if (initialVisualClaims.length > 0) {
               // This transaction inserted the requests. Their checkpoints are empty and
@@ -465,13 +488,7 @@ export const makeJevBatchStore = Effect.gen(function* () {
               )(
                 yield* sql`WITH admitted AS (
                   INSERT INTO jev_inference_work (batch_id, dispatches, admission_deadline_at)
-                  VALUES (${plan.batchId}, ${sql.json(
-                    dispatches.map(({ request, claimedAt, visualClaim }) => ({
-                      requestId: request.requestId,
-                      claimedAt,
-                      visualClaim,
-                    })),
-                  )}, ${options.admissionDeadlineAt === undefined ? null : utcInstantFromEpochMillis(options.admissionDeadlineAt)}::timestamptz)
+                  VALUES (${plan.batchId}, ${sql.json(deferredDispatches)}, ${options.admissionDeadlineAt === undefined ? null : utcInstantFromEpochMillis(options.admissionDeadlineAt)}::timestamptz)
                   RETURNING batch_id, source_sha256
                 )
                 SELECT pg_notify(${jevInferenceWorkChannel}, '') AS notified,

@@ -7,6 +7,7 @@ import {
   IntentStore,
   IntentStoreError,
   makeExecutionIntentFromDecodedPlan,
+  type IntentCommitEntry,
   type IntentStoreService,
 } from '../../execution/intents/domain'
 import { ExpiredIntentRiskDecision } from '../../execution/risk-clock'
@@ -64,7 +65,10 @@ const fenceMutation = <A>(
     ),
   )
 
-const commitBoundEntryIntents = (document: CycleDecisionDocument, intents: Pick<IntentStoreService, 'commit'>) =>
+const commitBoundEntryIntents = (
+  document: CycleDecisionDocument,
+  intents: Pick<IntentStoreService, 'commit' | 'commitBatch'>,
+) =>
   Effect.gen(function* () {
     if (
       document.mode !== legacyExecutionAuthorityToken ||
@@ -73,6 +77,7 @@ const commitBoundEntryIntents = (document: CycleDecisionDocument, intents: Pick<
       document.targetPlan.status !== TargetPlanStatus.Planned
     )
       return
+    const entries: IntentCommitEntry[] = []
     for (const [index, target] of document.targetPlan.intentTargets.entries()) {
       const risk = document.deltaRisk[index]
       if (risk === undefined)
@@ -111,27 +116,31 @@ const commitBoundEntryIntents = (document: CycleDecisionDocument, intents: Pick<
           failure: 'invariant',
           message: 'bound entry intent differs from its ordered decision identity',
         })
-      yield* intents.commit(intent, risk.evaluation.decision).pipe(
-        Effect.mapError((cause) => {
-          const expired =
-            cause instanceof IntentStoreError && cause.cause instanceof ExpiredIntentRiskDecision
-              ? cause.cause
-              : undefined
-          return cycleStoreError({
-            operation: 'bind-decision',
-            failure: expired === undefined ? 'query' : 'risk-expired',
-            message: 'entry intent and decision binding could not commit together',
-            cause: expired ?? cause,
-          })
-        }),
-      )
+      entries.push({ intent, decision: risk.evaluation.decision })
+    }
+    const mapCommitError = (cause: IntentStoreError | WriterFenceError) => {
+      const expired =
+        cause instanceof IntentStoreError && cause.cause instanceof ExpiredIntentRiskDecision ? cause.cause : undefined
+      return cycleStoreError({
+        operation: 'bind-decision',
+        failure: expired === undefined ? 'query' : 'risk-expired',
+        message: 'entry intent and decision binding could not commit together',
+        cause: expired ?? cause,
+      })
+    }
+    if (intents.commitBatch !== undefined) {
+      yield* intents.commitBatch(entries).pipe(Effect.mapError(mapCommitError))
+      return
+    }
+    for (const entry of entries) {
+      yield* intents.commit(entry.intent, entry.decision).pipe(Effect.mapError(mapCommitError))
     }
   })
 
 export const withWriterFenceCycleStore = (
   store: CycleStoreShape,
   fence: WriterFenceService,
-  intents: Pick<IntentStoreService, 'commit'>,
+  intents: Pick<IntentStoreService, 'commit' | 'commitBatch'>,
 ): CycleStoreShape => ({
   ...store,
   acquire: (...args) => fenceMutation('acquire', store.acquire(...args), fence),

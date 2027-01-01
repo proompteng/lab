@@ -47,6 +47,20 @@ internal data class CryptoMarketFeatureConfig(
   }
 }
 
+internal fun cryptoMarketFeatureSink(
+  ta: FlinkTaConfig,
+  topic: String,
+): KafkaSink<CryptoMarketFeature> {
+  val sink =
+    KafkaSink
+      .builder<CryptoMarketFeature>()
+      .setBootstrapServers(ta.bootstrapServers)
+      .setDeliveryGuarantee(DeliveryGuarantee.AT_LEAST_ONCE)
+      .setRecordSerializer(CryptoMarketFeatureSerializer(topic))
+  sink.setKafkaSecurity(ta)
+  return sink.build()
+}
+
 internal fun configureCryptoMarketFeatures(
   env: StreamExecutionEnvironment,
   ta: FlinkTaConfig,
@@ -68,13 +82,6 @@ internal fun configureCryptoMarketFeatures(
       .setProperty("enable.auto.commit", "false")
       .setProperty("isolation.level", "read_committed")
   applyKafkaSecurity(source, ta)
-  val sink =
-    KafkaSink
-      .builder<CryptoMarketFeature>()
-      .setBootstrapServers(ta.bootstrapServers)
-      .setDeliveryGuarantee(DeliveryGuarantee.AT_LEAST_ONCE)
-      .setRecordSerializer(CryptoMarketFeatureSerializer(config.topic))
-  sink.setKafkaSecurity(ta)
   env
     .fromSource(source.build(), WatermarkStrategy.noWatermarks(), "crypto-feature-source")
     .uid("crypto-feature-source-v1")
@@ -86,7 +93,7 @@ internal fun configureCryptoMarketFeatures(
     .process(CryptoMarketFeatureFunction(config.producerRevision))
     .name("crypto-market-features")
     .uid("crypto-market-features-v1")
-    .sinkTo(sink.build())
+    .sinkTo(cryptoMarketFeatureSink(ta, config.topic))
     .name("crypto-features-kafka")
     .uid("crypto-features-kafka-v1")
 }

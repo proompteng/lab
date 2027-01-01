@@ -1,6 +1,6 @@
 import type { ReplayOpeningEquity } from './risk-valuation-query'
 import { PgClient } from '@effect/sql-pg'
-import { Cause, Clock, Effect, Option, Result, Schema } from 'effect'
+import { Cause, Clock, Context, Effect, Option, Result, Schema } from 'effect'
 
 import { matchesUnfilledBracketCancel } from '../broker/alpaca/snapshot-cache'
 import {
@@ -967,6 +967,202 @@ interface CachedProtectionReleaseProof {
 
 const verifiedProtectionReleaseProofCache = createBoundedLruMap<string, CachedProtectionReleaseProof>(16)
 
+export interface DeferredProtectionReleaseProofBinding {
+  readonly proofId: string
+  readonly cycleId: string
+  readonly accountId: string
+  readonly entryDecisionHash: string
+  readonly maximumInputAgeMs: number
+}
+
+interface DeferredProtectionReleaseProofScope {
+  readonly transaction: unknown
+  readonly proofId: string
+  deferred: DeferredProtectionReleaseProofBinding | undefined
+}
+
+const CurrentDeferredProtectionReleaseProof = Context.Reference<DeferredProtectionReleaseProofScope | undefined>(
+  '@proompteng/bayn/db/protection-release/CurrentDeferredProtectionReleaseProof',
+  { defaultValue: () => undefined },
+)
+
+/**
+ * Defer the duplicate `withCurrentProtectionReleaseProof` check in `store.bind` during TX #3 (`beginSubmit`)
+ * so the single live frontier + cancel-event verification runs inside `readProtectionSubmit('admission')` right
+ * before `SUBMIT_STARTED` commits. Any racing broker notification committed after `store.bind` still fails
+ * admission and rolls back the entire transaction (closure + intent + mutation).
+ */
+export const withDeferredProtectionReleaseProofAdmission = <A, E, R>(proofId: string, work: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient
+    const tx = yield* Effect.serviceOption(sql.transactionService)
+    if (Option.isNone(tx)) return yield* work
+    const scope: DeferredProtectionReleaseProofScope = {
+      transaction: tx.value,
+      proofId,
+      deferred: undefined,
+    }
+    const result = yield* work.pipe(Effect.provideService(CurrentDeferredProtectionReleaseProof, scope))
+    if (scope.deferred !== undefined) {
+      return yield* Effect.die(
+        new Error('deferred protection release proof verification was not completed before transaction exit'),
+      )
+    }
+    return result
+  })
+
+/**
+ * Record that `store.bind` deferred live proof verification to the caller's `readProtectionSubmit('admission')`
+ * within the exact same writer-fence transaction. Returns `true` only when an active admission scope matches.
+ */
+export const deferProtectionReleaseProofToAdmission = (binding: DeferredProtectionReleaseProofBinding) =>
+  Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient
+    const tx = yield* Effect.serviceOption(sql.transactionService)
+    const scope = yield* CurrentDeferredProtectionReleaseProof
+    if (scope === undefined || Option.isNone(tx) || scope.transaction !== tx.value || scope.proofId !== binding.proofId)
+      return false
+    scope.deferred = binding
+    return true
+  })
+
+const withReadOnlySnapshot = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient
+    if (Option.isSome(yield* Effect.serviceOption(sql.transactionService))) {
+      return yield* effect
+    }
+    return yield* sql.withTransaction(
+      sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`.pipe(Effect.andThen(effect)),
+    )
+  })
+
+const isProtectionReleaseProofTimingValid = (
+  evidence: typeof ProtectionReleaseEvidence.Type,
+  trigger: JevExitTarget,
+  scope: { readonly cycleId: string; readonly accountId: string },
+  maximumObservationAgeMs: number,
+  nowMs: number,
+): boolean => {
+  const age = nowMs - Date.parse(evidence.readback.root.evidence.observedAt)
+  const acceptedSpan = Date.parse(evidence.readback.checkedAt) - Date.parse(evidence.readback.acceptedAt)
+  return (
+    evidence.cycleId === scope.cycleId &&
+    evidence.readback.command.accountId === scope.accountId &&
+    evidence.readback.command.requestedAt < trigger.commitDeadlineAt &&
+    Number.isFinite(age) &&
+    age >= 0 &&
+    age < maximumObservationAgeMs &&
+    Number.isFinite(acceptedSpan) &&
+    acceptedSpan >= 0 &&
+    acceptedSpan < maximumObservationAgeMs
+  )
+}
+
+const verifyAndConsumeProtectionReleaseProof = <A, E, R>(
+  scope: {
+    readonly proofId: string
+    readonly cycleId: string
+    readonly accountId: string
+    readonly admittedIntentId?: string
+  },
+  maximumObservationAgeMs: number,
+  consume: (evidence: typeof ProtectionReleaseEvidence.Type, trigger: JevExitTarget) => Effect.Effect<A, E, R>,
+) =>
+  Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient
+    const cacheKey = `${scope.accountId}:${scope.cycleId}:${scope.proofId}`
+    const cached = verifiedProtectionReleaseProofCache.get(cacheKey)
+    const retainedTupleVersion = cached?.tupleVersion ?? null
+    const [row] = yield* sql`
+      WITH proof_read AS MATERIALIZED (
+        SELECT
+          concat_ws(':',
+            current_database(),
+            proof.tableoid::text,
+            pg_relation_filenode(proof.tableoid)::text,
+            proof.ctid::text,
+            proof.xmin::text,
+            proof.cmin::text,
+            c.tableoid::text,
+            pg_relation_filenode(c.tableoid)::text,
+            c.ctid::text,
+            c.xmin::text,
+            c.cmin::text
+          ) AS "tupleVersion",
+          proof.evidence,
+          c.exit_target AS trigger,
+          i.client_order_id AS "clientOrderId",
+          i.symbol,
+          i.quantity_atoms::text AS "quantityAtoms",
+          i.protection
+        FROM protection_release_proofs AS proof
+        JOIN native_protection_cancel_commands c USING (intent_id, broker_order_id, requested_at)
+        JOIN intents i USING (intent_id, account_id)
+        WHERE proof.proof_id = ${scope.proofId} AND i.cycle_id = ${scope.cycleId} AND i.account_id = ${scope.accountId}
+      )
+      SELECT "tupleVersion",
+        CASE WHEN "tupleVersion" IS NOT DISTINCT FROM ${retainedTupleVersion}::text THEN NULL ELSE evidence END AS evidence,
+        CASE WHEN "tupleVersion" IS NOT DISTINCT FROM ${retainedTupleVersion}::text THEN NULL ELSE trigger END AS trigger,
+        "clientOrderId", symbol, "quantityAtoms", protection
+      FROM proof_read
+    `.pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(CachedProtectionReleaseProofSchema), strictParseOptions)),
+    )
+    if (row === undefined || row.protection === null) return undefined
+    let evidence: typeof ProtectionReleaseEvidence.Type
+    let trigger: JevExitTarget
+    if (
+      row.evidence === null &&
+      row.trigger === null &&
+      cached !== undefined &&
+      cached.tupleVersion === row.tupleVersion
+    ) {
+      evidence = cached.evidence
+      trigger = cached.trigger
+    } else {
+      if (row.evidence === null || row.trigger === null) return undefined
+      evidence = row.evidence
+      trigger = row.trigger
+      const hash = canonicalHashV1Result(evidence)
+      if (
+        Result.isFailure(hash) ||
+        hash.success !== scope.proofId ||
+        evidence.cycleId !== scope.cycleId ||
+        evidence.readback.command.accountId !== scope.accountId
+      )
+        return undefined
+      verifiedProtectionReleaseProofCache.set(cacheKey, {
+        tupleVersion: row.tupleVersion,
+        evidence,
+        trigger,
+      })
+    }
+    const nowMs = yield* Clock.currentTimeMillis
+    if (!isProtectionReleaseProofTimingValid(evidence, trigger, scope, maximumObservationAgeMs, nowMs)) return undefined
+    const current = yield* readReleaseFrontier(
+      sql,
+      scope.accountId,
+      scope.cycleId,
+      evidence.baselineReconciledAt,
+      scope.admittedIntentId,
+    )
+    if (current === undefined || !canonicalJsonEqualV1(evidence.frontier, current)) return undefined
+    const cancelCheck = yield* verifyPostReconciliationCancelEvents(sql, {
+      command: evidence.readback.command,
+      protectionIntent: {
+        clientOrderId: row.clientOrderId,
+        symbol: row.symbol,
+        quantityAtoms: row.quantityAtoms,
+        protection: row.protection,
+      },
+      trigger,
+      readback: evidence.readback,
+    })
+    if (cancelCheck._tag === 'Failure') return undefined
+    return yield* consume(evidence, trigger)
+  })
+
 /** Reopen the immutable proof under the same fence used by its consumer. */
 export const withCurrentProtectionReleaseProof = <A, E, R>(
   scope: {
@@ -977,117 +1173,7 @@ export const withCurrentProtectionReleaseProof = <A, E, R>(
   },
   maximumObservationAgeMs: number,
   consume: (evidence: typeof ProtectionReleaseEvidence.Type, trigger: JevExitTarget) => Effect.Effect<A, E, R>,
-) =>
-  withWriterFence(
-    Effect.gen(function* () {
-      const sql = yield* PgClient.PgClient
-      const cacheKey = `${scope.accountId}:${scope.cycleId}:${scope.proofId}`
-      const cached = verifiedProtectionReleaseProofCache.get(cacheKey)
-      const retainedTupleVersion = cached?.tupleVersion ?? null
-      const [row] = yield* sql`
-        WITH proof_read AS MATERIALIZED (
-          SELECT
-            concat_ws(':',
-              current_database(),
-              proof.tableoid::text,
-              pg_relation_filenode(proof.tableoid)::text,
-              proof.ctid::text,
-              proof.xmin::text,
-              proof.cmin::text,
-              c.tableoid::text,
-              pg_relation_filenode(c.tableoid)::text,
-              c.ctid::text,
-              c.xmin::text,
-              c.cmin::text
-            ) AS "tupleVersion",
-            proof.evidence,
-            c.exit_target AS trigger,
-            i.client_order_id AS "clientOrderId",
-            i.symbol,
-            i.quantity_atoms::text AS "quantityAtoms",
-            i.protection
-          FROM protection_release_proofs AS proof
-          JOIN native_protection_cancel_commands c USING (intent_id, broker_order_id, requested_at)
-          JOIN intents i USING (intent_id, account_id)
-          WHERE proof.proof_id = ${scope.proofId} AND i.cycle_id = ${scope.cycleId} AND i.account_id = ${scope.accountId}
-        )
-        SELECT "tupleVersion",
-          CASE WHEN "tupleVersion" IS NOT DISTINCT FROM ${retainedTupleVersion}::text THEN NULL ELSE evidence END AS evidence,
-          CASE WHEN "tupleVersion" IS NOT DISTINCT FROM ${retainedTupleVersion}::text THEN NULL ELSE trigger END AS trigger,
-          "clientOrderId", symbol, "quantityAtoms", protection
-        FROM proof_read
-      `.pipe(
-        Effect.flatMap(
-          Schema.decodeUnknownEffect(Schema.Array(CachedProtectionReleaseProofSchema), strictParseOptions),
-        ),
-      )
-      if (row === undefined || row.protection === null) return undefined
-      let evidence: typeof ProtectionReleaseEvidence.Type
-      let trigger: JevExitTarget
-      if (
-        row.evidence === null &&
-        row.trigger === null &&
-        cached !== undefined &&
-        cached.tupleVersion === row.tupleVersion
-      ) {
-        evidence = cached.evidence
-        trigger = cached.trigger
-      } else {
-        if (row.evidence === null || row.trigger === null) return undefined
-        evidence = row.evidence
-        trigger = row.trigger
-        const hash = canonicalHashV1Result(evidence)
-        if (
-          Result.isFailure(hash) ||
-          hash.success !== scope.proofId ||
-          evidence.cycleId !== scope.cycleId ||
-          evidence.readback.command.accountId !== scope.accountId
-        )
-          return undefined
-        verifiedProtectionReleaseProofCache.set(cacheKey, {
-          tupleVersion: row.tupleVersion,
-          evidence,
-          trigger,
-        })
-      }
-      const nowMs = yield* Clock.currentTimeMillis
-      const age = nowMs - Date.parse(evidence.readback.root.evidence.observedAt)
-      const acceptedSpan = Date.parse(evidence.readback.checkedAt) - Date.parse(evidence.readback.acceptedAt)
-      if (
-        evidence.cycleId !== scope.cycleId ||
-        evidence.readback.command.accountId !== scope.accountId ||
-        evidence.readback.command.requestedAt >= trigger.commitDeadlineAt ||
-        !Number.isFinite(age) ||
-        age < 0 ||
-        age >= maximumObservationAgeMs ||
-        !Number.isFinite(acceptedSpan) ||
-        acceptedSpan < 0 ||
-        acceptedSpan >= maximumObservationAgeMs
-      )
-        return undefined
-      const current = yield* readReleaseFrontier(
-        sql,
-        scope.accountId,
-        scope.cycleId,
-        evidence.baselineReconciledAt,
-        scope.admittedIntentId,
-      )
-      if (current === undefined || !canonicalJsonEqualV1(evidence.frontier, current)) return undefined
-      const cancelCheck = yield* verifyPostReconciliationCancelEvents(sql, {
-        command: evidence.readback.command,
-        protectionIntent: {
-          clientOrderId: row.clientOrderId,
-          symbol: row.symbol,
-          quantityAtoms: row.quantityAtoms,
-          protection: row.protection,
-        },
-        trigger,
-        readback: evidence.readback,
-      })
-      if (cancelCheck._tag === 'Failure') return undefined
-      return yield* consume(evidence, trigger)
-    }),
-  )
+) => withWriterFence(verifyAndConsumeProtectionReleaseProof(scope, maximumObservationAgeMs, consume))
 
 const ProtectionSubmitRows = Schema.Array(
   Schema.Struct({
@@ -1162,6 +1248,17 @@ export const readProtectionSubmit = (
       // Serialize the scoped start with capture reservation until the intent becomes durably IO_STARTED.
       yield* sql`SELECT account_id FROM broker_observations WHERE account_id = ${row.accountId} FOR UPDATE`
     }
+    const tx = yield* Effect.serviceOption(sql.transactionService)
+    const deferredScope = yield* CurrentDeferredProtectionReleaseProof
+    const deferredBinding =
+      phase === 'admission' &&
+      deferredScope !== undefined &&
+      Option.isSome(tx) &&
+      deferredScope.transaction === tx.value
+        ? deferredScope.deferred
+        : undefined
+    const maximumAgeMs =
+      deferredBinding === undefined ? row.maximumAgeMs : Math.min(row.maximumAgeMs, deferredBinding.maximumInputAgeMs)
     return yield* withCurrentProtectionReleaseProof(
       {
         proofId,
@@ -1169,9 +1266,17 @@ export const readProtectionSubmit = (
         cycleId: row.cycleId,
         ...(phase === 'admission' ? {} : { admittedIntentId: intentId }),
       },
-      row.maximumAgeMs,
+      maximumAgeMs,
       (evidence, trigger) =>
         Effect.gen(function* () {
+          if (
+            deferredBinding !== undefined &&
+            (deferredBinding.proofId !== proofId ||
+              deferredBinding.cycleId !== row.cycleId ||
+              deferredBinding.accountId !== row.accountId ||
+              evidence.entryDecisionHash !== deferredBinding.entryDecisionHash)
+          )
+            return undefined
           const proven = deriveProtectionCloseBasis(proofId, evidence)
           const commitDeadlineAt = Result.isSuccess(proven)
             ? protectionReleaseCommitDeadlineAt(trigger, proven.success.checkedAt)
@@ -1187,6 +1292,9 @@ export const readProtectionSubmit = (
             (submitExpiresAt !== undefined && now >= submitExpiresAt)
           )
             return undefined
+          if (deferredScope !== undefined && deferredBinding !== undefined) {
+            deferredScope.deferred = undefined
+          }
           return evidence.readback
         }),
     )
@@ -1198,42 +1306,44 @@ export const readCurrentProtectionClose = (
   maximumObservationAgeMs: number,
   replayOpening?: ReplayOpeningEquity,
 ) =>
-  withCurrentProtectionReleaseProof({ ...reference, accountId }, maximumObservationAgeMs, (evidence, trigger) =>
-    Effect.gen(function* () {
-      const basis = deriveProtectionCloseBasis(reference.proofId, evidence)
-      const commitDeadlineAt = Result.isSuccess(basis)
-        ? protectionReleaseCommitDeadlineAt(trigger, basis.success.checkedAt)
-        : undefined
-      const brokerState = trigger.evidence.portfolio.brokerState
-      const now = yield* currentUtcInstant
-      if (
-        Result.isFailure(basis) ||
-        commitDeadlineAt === undefined ||
-        reference.checkedAt !== basis.success.checkedAt ||
-        trigger.entryDecisionHash !== evidence.entryDecisionHash ||
-        brokerState.reconciliation.reconciliationId !== evidence.baselineReconciliationId ||
-        now >= commitDeadlineAt
-      )
-        return undefined
-      const sql = yield* PgClient.PgClient
-      const riskContext = yield* readReconciliationRiskContext(
-        sql,
-        { now: sql`${now}::timestamptz` },
-        accountId,
-        evidence.baselineReconciledAt,
-        0,
-        replayOpening,
-      )
-      if (
-        riskContext.authority?.generationHash !== basis.success.authorityGenerationHash ||
-        String(riskContext.authority.version) !== evidence.frontier.authorityVersion
-      )
-        return undefined
-      return {
-        _tag: 'ProtectionRelease' as const,
-        trigger,
-        protectionClose: basis.success,
-        reconciliation: { brokerState, riskContext },
-      }
-    }),
+  withReadOnlySnapshot(
+    verifyAndConsumeProtectionReleaseProof({ ...reference, accountId }, maximumObservationAgeMs, (evidence, trigger) =>
+      Effect.gen(function* () {
+        const basis = deriveProtectionCloseBasis(reference.proofId, evidence)
+        const commitDeadlineAt = Result.isSuccess(basis)
+          ? protectionReleaseCommitDeadlineAt(trigger, basis.success.checkedAt)
+          : undefined
+        const brokerState = trigger.evidence.portfolio.brokerState
+        const now = yield* currentUtcInstant
+        if (
+          Result.isFailure(basis) ||
+          commitDeadlineAt === undefined ||
+          reference.checkedAt !== basis.success.checkedAt ||
+          trigger.entryDecisionHash !== evidence.entryDecisionHash ||
+          brokerState.reconciliation.reconciliationId !== evidence.baselineReconciliationId ||
+          now >= commitDeadlineAt
+        )
+          return undefined
+        const sql = yield* PgClient.PgClient
+        const riskContext = yield* readReconciliationRiskContext(
+          sql,
+          { now: sql`${now}::timestamptz` },
+          accountId,
+          evidence.baselineReconciledAt,
+          0,
+          replayOpening,
+        )
+        if (
+          riskContext.authority?.generationHash !== basis.success.authorityGenerationHash ||
+          String(riskContext.authority.version) !== evidence.frontier.authorityVersion
+        )
+          return undefined
+        return {
+          _tag: 'ProtectionRelease' as const,
+          trigger,
+          protectionClose: basis.success,
+          reconciliation: { brokerState, riskContext },
+        }
+      }),
+    ),
   )

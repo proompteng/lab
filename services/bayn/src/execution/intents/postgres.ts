@@ -14,7 +14,7 @@ import { reconciledXenonEquityPolicyHashes } from '../../jev/protocol-schema'
 import { MutationOperation, type CancelReceipt } from '../../broker/alpaca-mutations/model'
 import { canonicalHashV1Result } from '../../hash'
 
-import { OrderStatus, type Intent, type RiskDecision } from '../contracts'
+import { Authority, KillState, OrderStatus, type Intent, type RiskDecision } from '../contracts'
 import { Sha256Schema as Sha256, strictParseOptions } from '../../schemas'
 import { parseUtcMillis } from '../../time'
 import { protectionWrite, retryWriterAcquisition, WriterFence, WriterFenceError } from '../writer-fence'
@@ -31,14 +31,16 @@ import {
   decideRiskTransition,
   decodeAuthorityBindingRows,
   decodeStoredIntentRows,
+  deduplicateBatchCommits,
+  matchingStoredCommits,
   validateCommitIdentity,
   validateCurrentAuthority,
   validateCurrentClosingAuthority,
   type AuthorityBindingFailure,
-  type AuthorityBindingRow,
   type CommitMaterialFailure,
   type ExistingCommitDisposition,
   type ExistingCommitFailure,
+  type IntentCommitEntry,
   type IntentReceipt,
   type IntentStoreService,
   type NativeProtectionCancelCommand,
@@ -52,6 +54,7 @@ import {
 } from './domain'
 
 const decodeIntentIdResult = Schema.decodeUnknownResult(Sha256, strictParseOptions)
+const decodeSha256ArrayResult = Schema.decodeUnknownResult(Schema.Array(Sha256), strictParseOptions)
 
 const exitAdviceAuthorization = (sql: PgClient.PgClient, target: JevExitTarget | undefined) => {
   if (target?.reason !== JevExitReason.JevExitAdvice) return sql`true`
@@ -580,117 +583,426 @@ const readConflicts = (
     Effect.flatMap((rows) => decodeStoredEffect('commit', rows)),
   )
 
-const readCurrentAuthority = (
+const readBatchConflicts = (
   sql: PgClient.PgClient,
-): Effect.Effect<readonly AuthorityBindingRow[], IntentStoreError> =>
-  sql`
-    SELECT
-      authority.maximum,
-      authority.effective,
-      authority.kill_state,
-      authority.generation_hash,
-      generation.maximum AS generation_maximum,
-      generation.account_id AS generation_account_id,
-      generation.risk_policy_hash AS generation_risk_policy_hash,
-      generation.strategy_name AS generation_strategy_name
-    FROM authority_state AS authority
-    LEFT JOIN authority_generations AS generation
-      ON generation.generation_hash = authority.generation_hash
-    WHERE authority.singleton
-    FOR UPDATE OF authority
-  `.pipe(
+  entries: readonly PreparedCommit[],
+): Effect.Effect<readonly StoredIntent[], IntentStoreError> => {
+  const intentIds = entries.map((entry) => entry.intent.intentId)
+  const decisionIds = entries.map((entry) => entry.decision.decisionId)
+  const conflictKeys = entries.map((entry) => ({
+    account_id: entry.intent.accountId,
+    client_order_id: entry.intent.clientOrderId,
+    strategy_name: entry.intent.strategyName,
+    cycle_id: entry.intent.cycleId,
+    decision_hash: entry.intent.decisionHash,
+    symbol: entry.intent.symbol,
+    replan_generation_hash: entry.intent.replanGenerationHash ?? null,
+  }))
+  const conflictKeysJson = JSON.stringify(conflictKeys)
+  return selectRows(
+    sql,
+    sql`
+      intent.intent_id IN (
+        SELECT i.intent_id
+        FROM intents AS i
+        WHERE i.intent_id = ANY(${intentIds}::text[])
+        UNION
+        SELECT i.intent_id
+        FROM jsonb_to_recordset(${conflictKeysJson}::jsonb) AS k(
+          account_id text,
+          client_order_id text,
+          strategy_name text,
+          cycle_id text,
+          decision_hash text,
+          symbol text,
+          replan_generation_hash text
+        )
+        JOIN intents AS i
+          ON i.account_id = k.account_id
+         AND i.client_order_id = k.client_order_id
+        UNION
+        SELECT i.intent_id
+        FROM jsonb_to_recordset(${conflictKeysJson}::jsonb) AS k(
+          account_id text,
+          client_order_id text,
+          strategy_name text,
+          cycle_id text,
+          decision_hash text,
+          symbol text,
+          replan_generation_hash text
+        )
+        JOIN intents AS i
+          ON i.account_id = k.account_id
+         AND i.strategy_name = k.strategy_name
+         AND i.cycle_id = k.cycle_id
+         AND i.decision_hash = k.decision_hash
+         AND i.symbol = k.symbol
+         AND COALESCE(i.replan_generation_hash, '') = COALESCE(k.replan_generation_hash, '')
+        UNION
+        SELECT d.intent_id
+        FROM risk_decisions AS d
+        WHERE d.decision_id = ANY(${decisionIds}::text[])
+      )
+    `,
+  ).pipe(
     Effect.mapError((cause) => classifyIntentCause('commit', cause)),
-    Effect.flatMap((rows) =>
-      Effect.fromResult(decodeAuthorityBindingRows(rows)).pipe(
-        Effect.mapError((failure) =>
-          storeError('decode', 'commit', 'authority binding rows failed schema decoding', failure),
-        ),
-      ),
-    ),
+    Effect.flatMap((rows) => decodeStoredEffect('commit', rows)),
   )
+}
 
-const insertIntent = (sql: PgClient.PgClient, intent: Intent) =>
-  sql`
-    INSERT INTO intents (
-      intent_id,
-      schema_version,
-      authority_generation_hash,
-      strategy_name,
-      cycle_id,
-      decision_hash,
-      policy_hash,
-      account_id,
-      client_order_id,
-      symbol,
-      side,
-      order_type,
-      time_in_force,
-      quantity_atoms,
-      notional_limit_micros,
-      limit_price_micros,
-      protection,
-      replan_generation_hash,
-      state,
-      created_at,
-      updated_at
-    ) VALUES (
-      ${intent.intentId},
-      ${intent.schemaVersion},
-      ${intent.authorityGenerationHash},
-      ${intent.strategyName},
-      ${intent.cycleId},
-      ${intent.decisionHash},
-      ${intent.policyHash},
-      ${intent.accountId},
-      ${intent.clientOrderId},
-      ${intent.symbol},
-      ${intent.side},
-      ${intent.orderType},
-      ${intent.timeInForce},
-      ${intent.quantityAtoms},
-      ${intent.notionalLimitMicros},
-      ${intent.limitPriceMicros},
-      ${intent.protection === undefined ? null : JSON.stringify(intent.protection)}::jsonb,
-      ${intent.replanGenerationHash ?? null},
-      ${intent.state},
-      ${intent.createdAt},
-      ${intent.createdAt}
-    )
-    ON CONFLICT DO NOTHING
-    RETURNING intent_id
-  `.pipe(Effect.mapError((cause) => classifyIntentCause('commit', cause)))
-
-const insertRiskDecision = (sql: PgClient.PgClient, decision: RiskDecision) =>
-  Effect.fromResult(PgTypes.array(decision.reasonCodes, PgTypes.OID.text)).pipe(
+const commitAuthorityAndInsert = (
+  sql: PgClient.PgClient,
+  prepared: PreparedCommit,
+  closing: boolean,
+  insertIntentRow: boolean,
+): Effect.Effect<readonly Record<string, unknown>[], IntentStoreError> => {
+  const { intent, decision } = prepared
+  return Effect.fromResult(PgTypes.array(decision.reasonCodes, PgTypes.OID.text)).pipe(
     Effect.flatMap(
-      (reasonCodes) => sql`
-    INSERT INTO risk_decisions (
-      decision_id,
-      schema_version,
-      input_hash,
-      intent_id,
-      policy_hash,
-      outcome,
-      reason_codes,
-      decided_at,
-      expires_at
-    ) VALUES (
-      ${decision.decisionId},
-      ${decision.schemaVersion},
-      ${decision.inputHash},
-      ${decision.intentId},
-      ${decision.policyHash},
-      ${decision.outcome},
-      ${reasonCodes},
-      ${decision.decidedAt},
-      ${decision.expiresAt}
-    )
-    ON CONFLICT DO NOTHING
-    RETURNING decision_id
-  `,
+      (reasonCodes) => sql<Record<string, unknown>>`
+        WITH authority_check AS MATERIALIZED (
+          SELECT
+            authority.maximum,
+            authority.effective,
+            authority.kill_state,
+            authority.generation_hash,
+            generation.maximum AS generation_maximum,
+            generation.account_id AS generation_account_id,
+            generation.risk_policy_hash AS generation_risk_policy_hash,
+            generation.strategy_name AS generation_strategy_name
+          FROM authority_state AS authority
+          LEFT JOIN authority_generations AS generation
+            ON generation.generation_hash = authority.generation_hash
+          WHERE authority.singleton
+          FOR UPDATE OF authority
+        ),
+        authority_valid AS MATERIALIZED (
+          SELECT
+            (SELECT count(*) FROM authority_check) = 1
+            AND EXISTS (
+              SELECT 1
+              FROM authority_check AS a
+              WHERE a.maximum = ${Authority.Execution}
+                AND (
+                  CASE WHEN ${closing}::boolean
+                    THEN a.kill_state IN (${KillState.Clear}, ${KillState.Active})
+                    ELSE a.kill_state = ${KillState.Clear} AND a.effective = ${Authority.Execution}
+                  END
+                )
+                AND a.generation_hash = ${intent.authorityGenerationHash}
+                AND a.generation_maximum = ${Authority.Execution}
+                AND a.generation_account_id = ${intent.accountId}
+                AND a.generation_risk_policy_hash = ${intent.policyHash}
+                AND a.generation_strategy_name = ${intent.strategyName}
+            ) AS ok
+        ),
+        inserted_intent AS (
+          INSERT INTO intents (
+            intent_id,
+            schema_version,
+            authority_generation_hash,
+            strategy_name,
+            cycle_id,
+            decision_hash,
+            policy_hash,
+            account_id,
+            client_order_id,
+            symbol,
+            side,
+            order_type,
+            time_in_force,
+            quantity_atoms,
+            notional_limit_micros,
+            limit_price_micros,
+            protection,
+            replan_generation_hash,
+            state,
+            created_at,
+            updated_at
+          )
+          SELECT
+            ${intent.intentId},
+            ${intent.schemaVersion},
+            ${intent.authorityGenerationHash},
+            ${intent.strategyName},
+            ${intent.cycleId},
+            ${intent.decisionHash},
+            ${intent.policyHash},
+            ${intent.accountId},
+            ${intent.clientOrderId},
+            ${intent.symbol},
+            ${intent.side},
+            ${intent.orderType},
+            ${intent.timeInForce},
+            ${intent.quantityAtoms}::numeric,
+            ${intent.notionalLimitMicros}::numeric,
+            ${intent.limitPriceMicros}::numeric,
+            ${intent.protection === undefined ? null : JSON.stringify(intent.protection)}::jsonb,
+            ${intent.replanGenerationHash ?? null}::text,
+            ${intent.state},
+            ${intent.createdAt}::timestamptz,
+            ${intent.createdAt}::timestamptz
+          FROM authority_valid
+          WHERE authority_valid.ok AND ${insertIntentRow}::boolean
+          ON CONFLICT DO NOTHING
+          RETURNING intent_id
+        ),
+        inserted_decision AS (
+          INSERT INTO risk_decisions (
+            decision_id,
+            schema_version,
+            input_hash,
+            intent_id,
+            policy_hash,
+            outcome,
+            reason_codes,
+            decided_at,
+            expires_at
+          )
+          SELECT
+            ${decision.decisionId},
+            ${decision.schemaVersion},
+            ${decision.inputHash},
+            ${decision.intentId},
+            ${decision.policyHash},
+            ${decision.outcome},
+            ${reasonCodes},
+            ${decision.decidedAt}::timestamptz,
+            ${decision.expiresAt}::timestamptz
+          FROM authority_valid
+          WHERE authority_valid.ok
+            AND (NOT ${insertIntentRow}::boolean OR EXISTS (SELECT 1 FROM inserted_intent))
+          ON CONFLICT DO NOTHING
+          RETURNING decision_id
+        )
+        SELECT
+          a.maximum,
+          a.effective,
+          a.kill_state,
+          a.generation_hash,
+          a.generation_maximum,
+          a.generation_account_id,
+          a.generation_risk_policy_hash,
+          a.generation_strategy_name,
+          (SELECT intent_id FROM inserted_intent LIMIT 1) AS inserted_intent_id,
+          (SELECT decision_id FROM inserted_decision LIMIT 1) AS inserted_decision_id
+        FROM authority_check AS a
+      `,
     ),
     Effect.mapError((cause) => classifyIntentCause('commit', cause)),
   )
+}
+
+interface PendingBatchEntry {
+  readonly prepared: PreparedCommit
+  readonly needsIntentInsert: boolean
+}
+
+const commitBatchAuthorityAndInsert = (
+  sql: PgClient.PgClient,
+  pendingEntries: readonly PendingBatchEntry[],
+): Effect.Effect<readonly Record<string, unknown>[], IntentStoreError> => {
+  const batchPayload = pendingEntries.map(({ prepared: { intent, decision }, needsIntentInsert }) => ({
+    intent_id: intent.intentId,
+    schema_version: intent.schemaVersion,
+    authority_generation_hash: intent.authorityGenerationHash,
+    strategy_name: intent.strategyName,
+    cycle_id: intent.cycleId,
+    decision_hash: intent.decisionHash,
+    policy_hash: intent.policyHash,
+    account_id: intent.accountId,
+    client_order_id: intent.clientOrderId,
+    symbol: intent.symbol,
+    side: intent.side,
+    order_type: intent.orderType,
+    time_in_force: intent.timeInForce,
+    quantity_atoms: intent.quantityAtoms,
+    notional_limit_micros: intent.notionalLimitMicros,
+    limit_price_micros: intent.limitPriceMicros,
+    protection: intent.protection ?? null,
+    replan_generation_hash: intent.replanGenerationHash ?? null,
+    state: intent.state,
+    created_at: intent.createdAt,
+    needs_intent_insert: needsIntentInsert,
+    decision_id: decision.decisionId,
+    decision_schema_version: decision.schemaVersion,
+    input_hash: decision.inputHash,
+    decision_policy_hash: decision.policyHash,
+    outcome: decision.outcome,
+    reason_codes: [...decision.reasonCodes],
+    decided_at: decision.decidedAt,
+    expires_at: decision.expiresAt,
+  }))
+
+  return sql<Record<string, unknown>>`
+    WITH batch_entries AS MATERIALIZED (
+      SELECT *
+      FROM jsonb_to_recordset(${JSON.stringify(batchPayload)}::jsonb) AS e(
+        intent_id text,
+        schema_version text,
+        authority_generation_hash text,
+        strategy_name text,
+        cycle_id text,
+        decision_hash text,
+        policy_hash text,
+        account_id text,
+        client_order_id text,
+        symbol text,
+        side text,
+        order_type text,
+        time_in_force text,
+        quantity_atoms text,
+        notional_limit_micros text,
+        limit_price_micros text,
+        protection jsonb,
+        replan_generation_hash text,
+        state text,
+        created_at text,
+        needs_intent_insert boolean,
+        decision_id text,
+        decision_schema_version text,
+        input_hash text,
+        decision_policy_hash text,
+        outcome text,
+        reason_codes text[],
+        decided_at text,
+        expires_at text
+      )
+    ),
+    authority_check AS MATERIALIZED (
+      SELECT
+        authority.maximum,
+        authority.effective,
+        authority.kill_state,
+        authority.generation_hash,
+        generation.maximum AS generation_maximum,
+        generation.account_id AS generation_account_id,
+        generation.risk_policy_hash AS generation_risk_policy_hash,
+        generation.strategy_name AS generation_strategy_name
+      FROM authority_state AS authority
+      LEFT JOIN authority_generations AS generation
+        ON generation.generation_hash = authority.generation_hash
+      WHERE authority.singleton
+      FOR UPDATE OF authority
+    ),
+    authority_valid AS MATERIALIZED (
+      SELECT
+        (SELECT count(*) FROM authority_check) = 1
+        AND NOT EXISTS (
+          SELECT 1
+          FROM batch_entries AS e
+          WHERE NOT EXISTS (
+            SELECT 1
+            FROM authority_check AS a
+            WHERE a.maximum = ${Authority.Execution}
+              AND a.kill_state = ${KillState.Clear}
+              AND a.effective = ${Authority.Execution}
+              AND a.generation_hash = e.authority_generation_hash
+              AND a.generation_maximum = ${Authority.Execution}
+              AND a.generation_account_id = e.account_id
+              AND a.generation_risk_policy_hash = e.policy_hash
+              AND a.generation_strategy_name = e.strategy_name
+          )
+        ) AS ok
+    ),
+    inserted_intents AS (
+      INSERT INTO intents (
+        intent_id,
+        schema_version,
+        authority_generation_hash,
+        strategy_name,
+        cycle_id,
+        decision_hash,
+        policy_hash,
+        account_id,
+        client_order_id,
+        symbol,
+        side,
+        order_type,
+        time_in_force,
+        quantity_atoms,
+        notional_limit_micros,
+        limit_price_micros,
+        protection,
+        replan_generation_hash,
+        state,
+        created_at,
+        updated_at
+      )
+      SELECT
+        e.intent_id,
+        e.schema_version,
+        e.authority_generation_hash,
+        e.strategy_name,
+        e.cycle_id,
+        e.decision_hash,
+        e.policy_hash,
+        e.account_id,
+        e.client_order_id,
+        e.symbol,
+        e.side,
+        e.order_type,
+        e.time_in_force,
+        e.quantity_atoms::numeric,
+        e.notional_limit_micros::numeric,
+        e.limit_price_micros::numeric,
+        e.protection,
+        e.replan_generation_hash,
+        e.state,
+        e.created_at::timestamptz,
+        e.created_at::timestamptz
+      FROM batch_entries AS e
+      CROSS JOIN authority_valid AS v
+      WHERE v.ok AND e.needs_intent_insert
+      ON CONFLICT DO NOTHING
+      RETURNING intent_id
+    ),
+    inserted_decisions AS (
+      INSERT INTO risk_decisions (
+        decision_id,
+        schema_version,
+        input_hash,
+        intent_id,
+        policy_hash,
+        outcome,
+        reason_codes,
+        decided_at,
+        expires_at
+      )
+      SELECT
+        e.decision_id,
+        e.decision_schema_version,
+        e.input_hash,
+        e.intent_id,
+        e.decision_policy_hash,
+        e.outcome,
+        e.reason_codes,
+        e.decided_at::timestamptz,
+        e.expires_at::timestamptz
+      FROM batch_entries AS e
+      CROSS JOIN authority_valid AS v
+      WHERE v.ok
+        AND (
+          NOT e.needs_intent_insert
+          OR EXISTS (SELECT 1 FROM inserted_intents AS ii WHERE ii.intent_id = e.intent_id)
+        )
+      ON CONFLICT DO NOTHING
+      RETURNING decision_id
+    )
+    SELECT
+      a.maximum,
+      a.effective,
+      a.kill_state,
+      a.generation_hash,
+      a.generation_maximum,
+      a.generation_account_id,
+      a.generation_risk_policy_hash,
+      a.generation_strategy_name,
+      COALESCE((SELECT array_agg(intent_id) FROM inserted_intents), ARRAY[]::text[]) AS inserted_intent_ids,
+      COALESCE((SELECT array_agg(decision_id) FROM inserted_decisions), ARRAY[]::text[]) AS inserted_decision_ids
+    FROM authority_check AS a
+  `.pipe(Effect.mapError((cause) => classifyIntentCause('commit', cause)))
+}
 
 const transitionAndReadIntent = (sql: PgClient.PgClient, intent: Intent, decision: RiskDecision) => {
   const next = decideRiskTransition(intent, decision)
@@ -729,6 +1041,77 @@ const transitionAndReadIntent = (sql: PgClient.PgClient, intent: Intent, decisio
   )
 }
 
+const transitionAndReadBatch = (
+  sql: PgClient.PgClient,
+  entries: readonly PreparedCommit[],
+): Effect.Effect<readonly Record<string, unknown>[], IntentStoreError> => {
+  const transitionPayload: Array<{
+    readonly intent_id: string
+    readonly expected_state: string
+    readonly decision_id: string
+    readonly next_state: string
+    readonly terminal_outcome: string | null
+    readonly decided_at: string
+  }> = []
+
+  for (const { intent, decision } of entries) {
+    const next = decideRiskTransition(intent, decision)
+    if (next === undefined)
+      return Effect.fail(storeError('invariant', 'commit', 'only a planned intent can accept a risk decision'))
+    transitionPayload.push({
+      intent_id: intent.intentId,
+      expected_state: intent.state,
+      decision_id: decision.decisionId,
+      next_state: next.state,
+      terminal_outcome: next.terminalOutcome,
+      decided_at: decision.decidedAt,
+    })
+  }
+
+  return sql<Record<string, unknown>>`
+    UPDATE intents AS intent
+    SET
+      risk_decision_id = t.decision_id,
+      state = t.next_state,
+      terminal_outcome = t.terminal_outcome,
+      state_version = intent.state_version + 1,
+      updated_at = CASE
+        WHEN t.decided_at::timestamptz = intent.created_at
+          THEN intent.created_at + interval '1 millisecond'
+        ELSE t.decided_at::timestamptz
+      END
+    FROM jsonb_to_recordset(${JSON.stringify(transitionPayload)}::jsonb) AS t(
+      intent_id text,
+      expected_state text,
+      decision_id text,
+      next_state text,
+      terminal_outcome text,
+      decided_at text
+    )
+    JOIN risk_decisions AS decision
+      ON decision.decision_id = t.decision_id
+     AND decision.intent_id = t.intent_id
+    WHERE intent.intent_id = t.intent_id
+      AND intent.state = t.expected_state
+    RETURNING ${storedIntentColumns(sql)}
+  `.pipe(
+    Effect.mapError((cause) => {
+      for (const { intent, decision } of entries) {
+        const expired = expiredRiskClockRejection(cause, {
+          intentId: intent.intentId,
+          decisionId: decision.decisionId,
+          decidedAt: decision.decidedAt,
+          expiresAt: decision.expiresAt,
+        })
+        if (expired !== undefined) {
+          return storeError('invariant', 'commit', 'risk decision expired before its intent transition', expired)
+        }
+      }
+      return classifyIntentCause('commit', cause)
+    }),
+  )
+}
+
 type ResolvedIntent = { readonly _tag: 'Replay'; readonly receipt: IntentReceipt } | { readonly _tag: 'Pending' }
 
 const resolveDisposition = (
@@ -754,49 +1137,52 @@ const reclassifyAfterInsert = (
     Effect.flatMap(resolveDisposition),
   )
 
-const resolveIntent = (
+const completeAfterAuthorityAndInsert = (
   sql: PgClient.PgClient,
   prepared: PreparedCommit,
-  closing = false,
-): Effect.Effect<ResolvedIntent, IntentStoreError> =>
+  closing: boolean,
+  insertIntentRow: boolean,
+): Effect.Effect<IntentReceipt, IntentStoreError> =>
   Effect.gen(function* () {
-    const records = yield* readConflicts(sql, prepared.intent)
-    const disposition = yield* Effect.fromResult(classifyExistingCommit(records, prepared)).pipe(
-      Effect.mapError(existingCommitError),
+    const cteRows = yield* commitAuthorityAndInsert(sql, prepared, closing, insertIntentRow)
+    const authorityRawRows = cteRows.map(
+      ({ inserted_intent_id: _i, inserted_decision_id: _d, ...authority }) => authority,
     )
-    if (disposition._tag === 'ExactReplay') {
-      return { _tag: 'Replay', receipt: disposition.receipt } satisfies ResolvedIntent
-    }
-
-    const authorityRows = yield* readCurrentAuthority(sql)
+    const authorityRows = yield* Effect.fromResult(decodeAuthorityBindingRows(authorityRawRows)).pipe(
+      Effect.mapError((failure) =>
+        storeError('decode', 'commit', 'authority binding rows failed schema decoding', failure),
+      ),
+    )
     yield* Effect.fromResult(
       closing
         ? validateCurrentClosingAuthority(authorityRows, prepared.intent)
         : validateCurrentAuthority(authorityRows, prepared.intent),
     ).pipe(Effect.mapError(authorityError))
-    if (disposition._tag === 'CompleteIntent') {
-      return { _tag: 'Pending' } satisfies ResolvedIntent
+
+    const first = cteRows[0]
+    if (first === undefined) {
+      return yield* storeError('invariant', 'commit', 'execution authority is not initialized')
     }
 
-    const insertedRows = yield* insertIntent(sql, prepared.intent)
-    const inserted = yield* Effect.fromResult(decideIntentInsert(insertedRows, prepared.intent.intentId)).pipe(
-      Effect.mapError(writeDispositionError),
-    )
-    // A new row is private to this transaction. persistDecision still verifies the
-    // complete stored intent and risk decision before committing either one.
-    if (inserted._tag === 'IntentInserted') return { _tag: 'Pending' } satisfies ResolvedIntent
-    return yield* reclassifyAfterInsert(sql, prepared)
-  })
+    if (insertIntentRow) {
+      const insertedIntentRows =
+        first['inserted_intent_id'] === null ? [] : [{ intent_id: first['inserted_intent_id'] }]
+      const inserted = yield* Effect.fromResult(decideIntentInsert(insertedIntentRows, prepared.intent.intentId)).pipe(
+        Effect.mapError(writeDispositionError),
+      )
+      if (inserted._tag === 'IntentInsertConflict') {
+        const resolved = yield* reclassifyAfterInsert(sql, prepared)
+        if (resolved._tag === 'Replay') return resolved.receipt
+        return yield* completeAfterAuthorityAndInsert(sql, prepared, closing, false)
+      }
+    }
 
-const persistDecision = (
-  sql: PgClient.PgClient,
-  prepared: PreparedCommit,
-): Effect.Effect<IntentReceipt, IntentStoreError> =>
-  Effect.gen(function* () {
-    const decisionRows = yield* insertRiskDecision(sql, prepared.decision)
-    yield* Effect.fromResult(decideRiskCommit(decisionRows, prepared.decision.decisionId)).pipe(
+    const insertedDecisionRows =
+      first['inserted_decision_id'] === null ? [] : [{ decision_id: first['inserted_decision_id'] }]
+    yield* Effect.fromResult(decideRiskCommit(insertedDecisionRows, prepared.decision.decisionId)).pipe(
       Effect.mapError(writeDispositionError),
     )
+
     const transitionRows = yield* transitionAndReadIntent(sql, prepared.intent, prepared.decision)
     yield* Effect.fromResult(
       decideIntentTransition(
@@ -819,11 +1205,225 @@ const commitTransaction = (
   prepared: PreparedCommit,
   closing = false,
 ): Effect.Effect<IntentReceipt, IntentStoreError> =>
-  resolveIntent(sql, prepared, closing).pipe(
-    Effect.flatMap((resolved) =>
-      resolved._tag === 'Replay' ? Effect.succeed(resolved.receipt) : persistDecision(sql, prepared),
-    ),
-  )
+  Effect.gen(function* () {
+    const records = yield* readConflicts(sql, prepared.intent)
+    const disposition = yield* Effect.fromResult(classifyExistingCommit(records, prepared)).pipe(
+      Effect.mapError(existingCommitError),
+    )
+    if (disposition._tag === 'ExactReplay') {
+      return disposition.receipt
+    }
+    return yield* completeAfterAuthorityAndInsert(sql, prepared, closing, disposition._tag === 'InsertIntent')
+  })
+
+const validateBatchCommitIdentities = (
+  entries: readonly IntentCommitEntry[],
+): Result.Result<readonly PreparedCommit[], CommitMaterialFailure> => {
+  const prepared: PreparedCommit[] = []
+  for (const entry of entries) {
+    const validated = validateCommitIdentity(entry.intent, entry.decision)
+    if (Result.isFailure(validated)) return Result.fail(validated.failure)
+    prepared.push(validated.success)
+  }
+  return Result.succeed(prepared)
+}
+
+const commitBatchTransaction = (
+  sql: PgClient.PgClient,
+  prepared: readonly PreparedCommit[],
+): Effect.Effect<readonly IntentReceipt[], IntentStoreError> =>
+  Effect.gen(function* () {
+    const deduplicated = yield* Effect.fromResult(deduplicateBatchCommits(prepared)).pipe(
+      Effect.mapError(existingCommitError),
+    )
+    const { unique, slots } = deduplicated
+    if (unique.length === 1 && unique[0] !== undefined) {
+      const receipt = yield* commitTransaction(sql, unique[0], false)
+      return slots.map((slot) => (slot.duplicateInBatch ? { record: receipt.record, deduplicated: true } : receipt))
+    }
+
+    const existingRecords = yield* readBatchConflicts(sql, unique)
+    const receiptsByIntentId = new Map<string, IntentReceipt>()
+    const pendingEntries: PendingBatchEntry[] = []
+
+    for (const item of unique) {
+      const matched = matchingStoredCommits(existingRecords, item)
+      const disposition = yield* Effect.fromResult(classifyExistingCommit(matched, item)).pipe(
+        Effect.mapError(existingCommitError),
+      )
+      if (disposition._tag === 'ExactReplay') {
+        receiptsByIntentId.set(item.intent.intentId, disposition.receipt)
+      } else {
+        pendingEntries.push({ prepared: item, needsIntentInsert: disposition._tag === 'InsertIntent' })
+      }
+    }
+
+    if (pendingEntries.length > 0) {
+      const cteRows = yield* commitBatchAuthorityAndInsert(sql, pendingEntries)
+      const authorityRawRows = cteRows.map(
+        ({ inserted_intent_ids: _i, inserted_decision_ids: _d, ...authority }) => authority,
+      )
+      const authorityRows = yield* Effect.fromResult(decodeAuthorityBindingRows(authorityRawRows)).pipe(
+        Effect.mapError((failure) =>
+          storeError('decode', 'commit', 'authority binding rows failed schema decoding', failure),
+        ),
+      )
+      for (const entry of pendingEntries) {
+        yield* Effect.fromResult(validateCurrentAuthority(authorityRows, entry.prepared.intent)).pipe(
+          Effect.mapError(authorityError),
+        )
+      }
+
+      const first = cteRows[0]
+      if (first === undefined) {
+        return yield* storeError('invariant', 'commit', 'execution authority is not initialized')
+      }
+      const insertedIntentIds = yield* Effect.fromResult(decodeSha256ArrayResult(first['inserted_intent_ids'])).pipe(
+        Effect.mapError((cause) =>
+          storeError('decode', 'commit', 'intent RETURNING rows failed schema decoding', cause),
+        ),
+      )
+      const insertedDecisionIds = yield* Effect.fromResult(
+        decodeSha256ArrayResult(first['inserted_decision_ids']),
+      ).pipe(
+        Effect.mapError((cause) =>
+          storeError('decode', 'commit', 'decision RETURNING rows failed schema decoding', cause),
+        ),
+      )
+
+      const insertedIntentSet = new Set(insertedIntentIds)
+      const insertedDecisionSet = new Set(insertedDecisionIds)
+      const expectedIntentInsertIds = new Set(
+        pendingEntries.filter((entry) => entry.needsIntentInsert).map((entry) => entry.prepared.intent.intentId),
+      )
+      if (
+        insertedIntentSet.size !== insertedIntentIds.length ||
+        insertedIntentIds.some((id) => !expectedIntentInsertIds.has(id))
+      ) {
+        return yield* storeError('conflict', 'commit', 'intent batch insert returned unexpected identities')
+      }
+      const expectedDecisionInsertIds = new Set(pendingEntries.map((entry) => entry.prepared.decision.decisionId))
+      if (
+        insertedDecisionSet.size !== insertedDecisionIds.length ||
+        insertedDecisionIds.some((id) => !expectedDecisionInsertIds.has(id))
+      ) {
+        return yield* storeError('conflict', 'commit', 'decision batch insert returned unexpected identities')
+      }
+
+      const entriesToTransition: PreparedCommit[] = []
+      const decisionMissingAfterConflict: PreparedCommit[] = []
+
+      for (const entry of pendingEntries) {
+        if (entry.needsIntentInsert) {
+          const inserted = yield* Effect.fromResult(
+            decideIntentInsert(
+              insertedIntentSet.has(entry.prepared.intent.intentId)
+                ? [{ intent_id: entry.prepared.intent.intentId }]
+                : [],
+              entry.prepared.intent.intentId,
+            ),
+          ).pipe(Effect.mapError(writeDispositionError))
+          if (inserted._tag === 'IntentInsertConflict') {
+            const resolved = yield* reclassifyAfterInsert(sql, entry.prepared)
+            if (resolved._tag === 'Replay') {
+              receiptsByIntentId.set(entry.prepared.intent.intentId, resolved.receipt)
+              continue
+            }
+            decisionMissingAfterConflict.push(entry.prepared)
+            entriesToTransition.push(entry.prepared)
+            continue
+          }
+        }
+        yield* Effect.fromResult(
+          decideRiskCommit(
+            insertedDecisionSet.has(entry.prepared.decision.decisionId)
+              ? [{ decision_id: entry.prepared.decision.decisionId }]
+              : [],
+            entry.prepared.decision.decisionId,
+          ),
+        ).pipe(Effect.mapError(writeDispositionError))
+        entriesToTransition.push(entry.prepared)
+      }
+
+      if (decisionMissingAfterConflict.length > 0) {
+        const retryRows = yield* commitBatchAuthorityAndInsert(
+          sql,
+          decisionMissingAfterConflict.map((item) => ({ prepared: item, needsIntentInsert: false })),
+        )
+        const retryFirst = retryRows[0]
+        if (retryFirst === undefined) {
+          return yield* storeError('invariant', 'commit', 'execution authority is not initialized')
+        }
+        const retryDecisionIds = yield* Effect.fromResult(
+          decodeSha256ArrayResult(retryFirst['inserted_decision_ids']),
+        ).pipe(
+          Effect.mapError((cause) =>
+            storeError('decode', 'commit', 'decision RETURNING rows failed schema decoding', cause),
+          ),
+        )
+        const retryDecisionSet = new Set(retryDecisionIds)
+        for (const item of decisionMissingAfterConflict) {
+          yield* Effect.fromResult(
+            decideRiskCommit(
+              retryDecisionSet.has(item.decision.decisionId) ? [{ decision_id: item.decision.decisionId }] : [],
+              item.decision.decisionId,
+            ),
+          ).pipe(Effect.mapError(writeDispositionError))
+        }
+      }
+
+      if (entriesToTransition.length > 0) {
+        const transitionRows = yield* transitionAndReadBatch(sql, entriesToTransition)
+        for (const item of entriesToTransition) {
+          const matchedTransitionRows = transitionRows
+            .filter((row) => row['intent_id'] === item.intent.intentId)
+            .map((row) => ({ intent_id: row['intent_id'] }))
+          yield* Effect.fromResult(decideIntentTransition(matchedTransitionRows, item.intent.intentId)).pipe(
+            Effect.mapError(writeDispositionError),
+          )
+        }
+        if (transitionRows.length !== entriesToTransition.length) {
+          return yield* storeError(
+            'conflict',
+            'commit',
+            `transition batch returned ${transitionRows.length} rows for ${entriesToTransition.length} intents`,
+          )
+        }
+        const records = yield* decodeStoredEffect('commit', transitionRows)
+        const recordByIntentId = new Map<string, StoredIntent>()
+        for (const record of records) {
+          if (recordByIntentId.has(record.intent.intentId)) {
+            return yield* storeError('conflict', 'commit', 'transition batch returned duplicate intent identities')
+          }
+          recordByIntentId.set(record.intent.intentId, record)
+        }
+        for (const item of entriesToTransition) {
+          const record = recordByIntentId.get(item.intent.intentId)
+          if (record === undefined) {
+            return yield* storeError('invariant', 'commit', 'committed intent readback is incomplete')
+          }
+          const verified = yield* Effect.fromResult(classifyExistingCommit([record], item)).pipe(
+            Effect.mapError(existingCommitError),
+          )
+          if (verified._tag !== 'ExactReplay') {
+            return yield* storeError('invariant', 'commit', 'committed intent readback is incomplete')
+          }
+          receiptsByIntentId.set(item.intent.intentId, { record: verified.receipt.record, deduplicated: false })
+        }
+      }
+    }
+
+    const result: IntentReceipt[] = []
+    for (const slot of slots) {
+      const item = unique[slot.uniqueIndex]
+      const receipt = item === undefined ? undefined : receiptsByIntentId.get(item.intent.intentId)
+      if (receipt === undefined) {
+        return yield* storeError('invariant', 'commit', 'committed batch intent receipt is missing')
+      }
+      result.push(slot.duplicateInBatch ? { record: receipt.record, deduplicated: true } : receipt)
+    }
+    return result
+  })
 
 const makeStore = Effect.gen(function* () {
   const sql = yield* PgClient.PgClient
@@ -836,6 +1436,19 @@ const makeStore = Effect.gen(function* () {
           Effect.flatMap((prepared) => fence.transaction(commitTransaction(sql, prepared))),
         ),
       ),
+    commitBatch: (entries) => {
+      if (entries.length === 0) return Effect.succeed([])
+      return runCommit(
+        Effect.fromResult(validateBatchCommitIdentities(entries)).pipe(
+          Effect.mapError(commitMaterialError),
+          Effect.flatMap((prepared) =>
+            prepared.length === 1 && prepared[0] !== undefined
+              ? fence.transaction(commitTransaction(sql, prepared[0])).pipe(Effect.map((receipt) => [receipt]))
+              : fence.transaction(commitBatchTransaction(sql, prepared)),
+          ),
+        ),
+      )
+    },
     commitClosing: (intent, decision) =>
       runCommit(
         Effect.fromResult(validateCommitIdentity(intent, decision)).pipe(
@@ -925,24 +1538,66 @@ const makeStore = Effect.gen(function* () {
             WHEN i.protection ->> '_tag' IN ('Bracket','Oco','StopLimit') THEN 'SELL'
           END
           AND (${exitTarget === undefined} OR (i.cycle_id = ${exitTarget?.cycleId ?? null}
-            AND EXISTS (SELECT 1 FROM autonomous_cycle_shadow_decisions d WHERE d.cycle_id = i.cycle_id
-              AND d.decision_hash = ${exitTarget?.entryDecisionHash ?? null}
-              AND (${!unmatched} OR ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ANY(${reconciledXenonEquityPolicyHashes}::text[]))
-              AND d.document #> '{strategyDecision,exitPolicy}' = ${portfolio?.purpose === JevPurpose.Manage ? JSON.stringify(portfolio.exitPolicy) : null}::jsonb
-              AND ${jsonbValue('d.document', DecisionDocumentPaths.strategyFeatureFlags)}
-                  IS NOT DISTINCT FROM ${portfolio?.purpose === JevPurpose.Manage && portfolio.entryFeatureFlags !== undefined ? JSON.stringify(portfolio.entryFeatureFlags) : null}::jsonb)
+            AND (
+              EXISTS (
+                SELECT 1 FROM execution_shadow_decision_metadata m
+                WHERE m.cycle_id = i.cycle_id
+                  AND m.decision_hash = ${exitTarget?.entryDecisionHash ?? null}
+                  AND m.metadata_version >= 2
+                  AND (${!unmatched} OR m.strategy_observation_equity_policy_hash = ANY(${reconciledXenonEquityPolicyHashes}::text[]))
+                  AND m.strategy_exit_policy = ${portfolio?.purpose === JevPurpose.Manage ? JSON.stringify(portfolio.exitPolicy) : null}::jsonb
+                  AND m.strategy_feature_flags
+                      IS NOT DISTINCT FROM ${portfolio?.purpose === JevPurpose.Manage && portfolio.entryFeatureFlags !== undefined ? JSON.stringify(portfolio.entryFeatureFlags) : null}::jsonb
+              )
+              OR (
+                NOT EXISTS (
+                  SELECT 1 FROM execution_shadow_decision_metadata m
+                  WHERE m.cycle_id = i.cycle_id
+                    AND m.decision_hash = ${exitTarget?.entryDecisionHash ?? null}
+                    AND m.metadata_version >= 2
+                )
+                AND EXISTS (
+                  SELECT 1 FROM autonomous_cycle_shadow_decisions d
+                  WHERE d.cycle_id = i.cycle_id
+                    AND d.decision_hash = ${exitTarget?.entryDecisionHash ?? null}
+                    AND (${!unmatched} OR ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ANY(${reconciledXenonEquityPolicyHashes}::text[]))
+                    AND d.document #> '{strategyDecision,exitPolicy}' = ${portfolio?.purpose === JevPurpose.Manage ? JSON.stringify(portfolio.exitPolicy) : null}::jsonb
+                    AND ${jsonbValue('d.document', DecisionDocumentPaths.strategyFeatureFlags)}
+                        IS NOT DISTINCT FROM ${portfolio?.purpose === JevPurpose.Manage && portfolio.entryFeatureFlags !== undefined ? JSON.stringify(portfolio.entryFeatureFlags) : null}::jsonb
+                )
+              )
+            )
             AND i.account_id = ${exitTarget?.evidence.portfolio.brokerState.account.accountId ?? null}
             AND i.symbol = ${exitTarget?.symbols[0] ?? null}
             AND ${exitTarget?.observedAt ?? observedAt}::timestamptz <= ${observedAt}::timestamptz
             AND clock.admitted_at < ${exitTarget?.commitDeadlineAt ?? observedAt}::timestamptz))
           AND (NOT ${reanchor} OR (${exitTarget === undefined}
             AND i.state = 'TERMINAL' AND i.protection ->> '_tag' IN ('Bracket','EquityShortBracket')
-            AND latest.parent_broker_order_id IS NOT NULL AND EXISTS (
-              SELECT 1 FROM autonomous_cycle_shadow_decisions d WHERE d.cycle_id = i.cycle_id
-                AND d.document -> 'orderedIntentIds' ? i.intent_id
-                AND (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v3'
-                  OR (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v4'
-                    AND d.document #>> '{strategyDecision,phase}' = 'NOISE_AREA_TREND'))
+            AND latest.parent_broker_order_id IS NOT NULL AND (
+              EXISTS (
+                SELECT 1 FROM execution_shadow_decision_metadata m
+                WHERE m.cycle_id = i.cycle_id
+                  AND m.metadata_version >= 2
+                  AND m.ordered_intent_ids ? i.intent_id
+                  AND (m.strategy_decision_schema_version = 'bayn.intraday-alpha-target.v3'
+                    OR (m.strategy_decision_schema_version = 'bayn.intraday-alpha-target.v4'
+                      AND m.strategy_decision_phase = 'NOISE_AREA_TREND'))
+              )
+              OR (
+                NOT EXISTS (
+                  SELECT 1 FROM execution_shadow_decision_metadata m
+                  WHERE m.cycle_id = i.cycle_id
+                    AND m.metadata_version >= 2
+                )
+                AND EXISTS (
+                  SELECT 1 FROM autonomous_cycle_shadow_decisions d
+                  WHERE d.cycle_id = i.cycle_id
+                    AND d.document -> 'orderedIntentIds' ? i.intent_id
+                    AND (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v3'
+                      OR (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v4'
+                        AND d.document #>> '{strategyDecision,phase}' = 'NOISE_AREA_TREND'))
+                )
+              )
             )))
           AND latest.status IN ('NEW','PENDING','PARTIALLY_FILLED')
           AND (prior.requested_at IS NULL OR prior.requested_at <= clock.admitted_at - interval '5 seconds')
