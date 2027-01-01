@@ -854,14 +854,6 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                     _tag: 'RetainedFees',
                     read: Effect.gen(function* () {
                       const witnesses = yield* retainedFeeWitnesses
-                      if (
-                        capturedRetainedFeeVersion !== undefined &&
-                        capturedRetainedFeeVersion !== witnesses.feeVersion
-                      )
-                        return yield* feeAuthorityUnavailable('FeeWitnessVersionChanged')
-                      if (sampledFees?.feeVersion === witnesses.feeVersion) {
-                        return { fees: sampledFees.fees, pendingCashFeeCount: sampledFees.pendingCashFeeCount }
-                      }
                       const fees = yield* readFeePages(fresh, feeReadOptions)
                       const confirmed = yield* retainedFeeWitnesses
                       const pendingCashFeeCount = pendingCashFees(witnesses.feeCounts, fees, startedAt, {
@@ -876,7 +868,6 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                       if (pendingCashFeeCount === undefined)
                         return yield* feeAuthorityUnavailable('FeeAuthorityMismatch')
                       capturedRetainedFeeVersion = witnesses.feeVersion
-                      sampledFees = { feeVersion: witnesses.feeVersion, fees, pendingCashFeeCount }
                       return { fees, pendingCashFeeCount }
                     }),
                   } as const)

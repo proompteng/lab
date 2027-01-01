@@ -5318,7 +5318,7 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
     )
   })
 
-  test('RetainedFees mode reuses sampledFees between before and after on cold capture and reuses settled fee tail across captures', async () => {
+  test('RetainedFees mode reuses settled fee tail across captures while keeping live after-bracket reads to detect unwitnessed REST fees', async () => {
     const nowIso = '2026-12-28T20:00:00.000Z'
     const nowMs = Date.parse(nowIso)
     const fees: FeeActivity[] = [
@@ -5348,11 +5348,24 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
     const feeCounts = new Map([[recentKey, 5]])
     let feeVersion = 'rf-v1'
     let driftAfterBefore = false
+    let injectUnwitnessedFeeOnAccountRead = false
     let witnessReads = 0
     let feePageCalls = 0
     const source = fixture({ fees: [] })
     const read: BrokerReadShape = {
       ...source.read,
+      account: Effect.suspend(() => {
+        if (injectUnwitnessedFeeOnAccountRead) {
+          injectUnwitnessedFeeOnAccountRead = false
+          fees.unshift({
+            accountId,
+            activityId: 'rf-unwitnessed-mid-bracket',
+            date: '2026-12-28',
+            netAmountMicros: '-15000',
+          })
+        }
+        return source.read.account
+      }),
       feeActivities: (query) => {
         feePageCalls += 1
         return source.read.feeActivities(query).pipe(
@@ -5383,24 +5396,36 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
         const observe = (generation: number) =>
           currentUtcInstant.pipe(Effect.flatMap((startedAt) => capture(read, { startedAt, generation }, 15_000)))
 
-        // Cold capture reads 3 pages ONCE (before), and reuses sampledFees on after (3 calls total, not 6!).
+        // Cold capture reads both before and after brackets (3 + 3 = 6 pages) and retains the settled >48h fee tail.
         const first = yield* observe(1)
         expect(first.snapshot.history.fees).toHaveLength(255)
-        expect(feePageCalls).toBe(3)
+        expect(feePageCalls).toBe(6)
 
-        // Subsequent capture still reads REST fees, but splices settled tail in 1 page read (not 3!).
+        // Subsequent continuous capture reuses previous before-cut and splices settled tail on after in 1 page read.
         feePageCalls = 0
         yield* TestClock.adjust(1_000)
         const second = yield* observe(2)
         expect(second.snapshot.history.fees).toHaveLength(255)
         expect(feePageCalls).toBe(1)
 
+        // Generation-gap cold capture with an unwitnessed REST fee arriving during the account read MUST detect
+        // HistoryChanged (using 1 page before + 1 page after via settled tail), never accepting stale before-fees.
+        feePageCalls = 0
+        injectUnwitnessedFeeOnAccountRead = true
+        yield* TestClock.adjust(1_000)
+        const midBracketFee = yield* observe(4).pipe(Effect.result)
+        expect(midBracketFee).toMatchObject({
+          _tag: 'Failure',
+          failure: { cause: { failure: { reason: 'HistoryChanged' } } },
+        })
+        expect(feePageCalls).toBe(2)
+
         // Mid-capture witness drift between before and after still fails closed with FeeWitnessVersionChanged.
         driftAfterBefore = true
         witnessReads = 0
         feeVersion = 'rf-v2'
         yield* TestClock.adjust(1_000)
-        const drifted = yield* observe(4).pipe(Effect.flip)
+        const drifted = yield* observe(6).pipe(Effect.flip)
         expect(drifted.message).toBe('Alpaca Activity SSE and fee authority have not converged')
         expect(brokerPollFailureAnnotations(drifted)).toEqual({
           'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
