@@ -840,7 +840,7 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
             },
             { concurrency: 2 },
           )
-          const { historyHash, openOrders: rawOpenOrders, tailUsed = false, ...capture } = value.capture
+          const { historyHash, openOrders: rawOpenOrders, tailUsed, ...capture } = value.capture
           capturedHistoryHash = historyHash
           capturedTailUsed = tailUsed
           if (
