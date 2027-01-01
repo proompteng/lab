@@ -572,6 +572,7 @@ describe('durable broker observations', () => {
               expect(key.startsWith('bayn:broker:state:')).toBe(true)
               return Effect.succeed({ _tag: 'Value', value: JSON.stringify(payload), version: Symbol() })
             },
+            existsAll: () => Effect.die('unexpected existsAll'),
             put: () => Effect.die('read-only probe'),
             putAll: () => Effect.die('read-only probe'),
             remove: () => Effect.die('read-only probe'),

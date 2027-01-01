@@ -234,7 +234,9 @@ export const makeCaptureLeaseStore = (
       Effect.asVoid,
       Effect.ensuring(
         Effect.sync(() => {
-          clearPublishedHistory()
+          // Content-addressed history caches stay warm across invalidate(): publish still
+          // checks historyMatchesCore + cache.getVersioned before skipping a write, and
+          // reads still verify retainedHistory against Valkey before reuse.
           payloads.advanceAndClear()
         }),
       ),
