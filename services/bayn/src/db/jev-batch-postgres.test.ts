@@ -2,7 +2,8 @@ import { evaluateRecordedJevBatch, verifyJevBatchAdmission } from '../jev/batch-
 import { makePostgresFixture } from '../testing/postgres-fixture.test-support'
 import { entryProviderFixture } from '../jev/entry-inference.test-support'
 import { entryInferenceFixtureLayer } from '../jev/entry-inference.test-support'
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
+import * as zlib from 'node:zlib'
 import { PgClient } from '@effect/sql-pg'
 import { Clock, Effect, Exit, Logger, References, Result } from 'effect'
 import { Reactivity } from 'effect/reactivity'
@@ -1228,4 +1229,96 @@ test.each([
   )
   expect(statements.filter((query) => query.includes('AS matches'))).toHaveLength(scenario.expectedChecks)
   expect(statements.some((query) => query.includes('jev_staged_dispatch_claims'))).toBe(false)
+})
+
+test('deferred V60 Xenon prepareJevTradingSignalBatch + begin(..., { deferProviderDispatch: true }) perform zero PNG renders', async () => {
+  const deflateSyncSpy = spyOn(zlib, 'deflateSync')
+  const deflateSpy = spyOn(zlib, 'deflate')
+  try {
+    // Minute 150 is unused by earlier tests so xenonChartCache is cold for these bars.
+    const fixture = makeScaleFixture({ minute: 150, shortAllowed: true, trending: true })
+    const observed = Date.parse(fixture.observedAt)
+    const expiresAt = utcInstantFromEpochMillis(observed + fixture.protocol.inferenceValidityMs)
+    const prepared = Result.getOrThrow(
+      prepareJevTradingSignalBatch(fixture.owned, expiresAt, JevBatchPlanVersion.V8, {
+        featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+      }),
+    )
+    const requested = prepared.plan.candidates.flatMap((candidate) =>
+      candidate.status === JevCandidatePlanStatus.Requested ? [candidate.request] : [],
+    )
+    expect(requested.length).toBeGreaterThanOrEqual(2)
+    expect(deflateSyncSpy).not.toHaveBeenCalled()
+    expect(deflateSpy).not.toHaveBeenCalled()
+
+    const sourceReference = streamingSnapshotReference(fixture.snapshot)
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const client = yield* makePostgresFixture({
+            acquirer: Effect.die('Zero-PNG deferred admission test must not connect to PostgreSQL'),
+            compiler: PgClient.makeCompiler(undefined, false),
+            spanAttributes: [],
+          })
+          const sql = new Proxy(client, {
+            apply(target, receiver, args) {
+              const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, args)
+              if (typeof statement?.compile !== 'function') return statement
+              const [query] = statement.compile()
+              if (query.includes('AS observation_payload') && query.includes('AS batch_exists')) {
+                return Effect.succeed([
+                  { observation_payload: null, observation_tuple_matches: false, batch_exists: false },
+                ])
+              }
+              if (query.includes('AS matches')) return Effect.succeed([{ matches: true }])
+              if (query.includes('INSERT INTO intraday_candidate_observations')) {
+                return Effect.succeed([{ content_hash: prepared.plan.observationHash }])
+              }
+              if (query.includes('INSERT INTO jev_batch_plans')) {
+                return Effect.succeed([{ batch_id: prepared.plan.batchId }])
+              }
+              if (query.includes('INSERT INTO jev_evaluation_requests')) return Effect.succeed([])
+              if (query.includes('INSERT INTO') && query.includes('streaming_snapshot_references')) {
+                return Effect.succeed([{ snapshot_id: prepared.plan.snapshotId }])
+              }
+              if (query.includes('INSERT INTO jev_inference_work')) {
+                return Effect.succeed([
+                  {
+                    notified: null,
+                    observation_pg_sha256: 'a'.repeat(64),
+                    observation_tuple_version: '1:1:(0,1):1:0',
+                    plan_tuple_version: '2:2:(0,1):1:0',
+                    plan_pg_sha256: 'b'.repeat(64),
+                  },
+                ])
+              }
+              throw new Error(`Unexpected deferred zero-PNG query: ${query}`)
+            },
+            get(target, property, receiver) {
+              if (property === 'withTransaction') return <A, E, R>(effect: Effect.Effect<A, E, R>) => effect
+              if (property === 'json') return (value: unknown) => client`${JSON.stringify(value)}::jsonb`
+              return Reflect.get(target, property, receiver)
+            },
+          })
+          yield* TestClock.setTime(observed)
+          const store = yield* makeJevBatchStore.pipe(Effect.provideService(PgClient.PgClient, sql))
+          const admitted = yield* store.begin(prepared, { deferProviderDispatch: true, sourceReference })
+          expect(admitted.dispatches).toBeNull()
+          expect(admitted.plan.batchId).toBe(prepared.plan.batchId)
+          expect(admitted.plan.questionSetHash).toBe(prepared.plan.questionSetHash)
+        }),
+      ).pipe(
+        Effect.provide(entryInferenceFixtureLayer),
+        Effect.provide(TestClock.layer()),
+        Effect.provide(Reactivity.layer),
+        Effect.provide(Logger.layer([])),
+      ),
+    )
+
+    expect(deflateSyncSpy).not.toHaveBeenCalled()
+    expect(deflateSpy).not.toHaveBeenCalled()
+  } finally {
+    deflateSyncSpy.mockRestore()
+    deflateSpy.mockRestore()
+  }
 })

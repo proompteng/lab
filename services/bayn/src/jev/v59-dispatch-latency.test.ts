@@ -1,4 +1,5 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
+import * as zlib from 'node:zlib'
 import { Effect, Layer, Logger, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 
@@ -7,7 +8,11 @@ import { regularEquitySessions } from '../market-hours'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
 import { utcInstantFromEpochMillis } from '../time'
-import { prewarmXenonCandidateChartBatch, renderXenonCandidateChart } from './annotated-chart-renderer'
+import {
+  inspectIndexedPng,
+  prewarmXenonCandidateChartBatch,
+  renderXenonCandidateChart,
+} from './annotated-chart-renderer'
 import { JevBatchPlanVersion, JevCandidatePlanStatus, JevCandidateResultStatus, makeJevBatchResult } from './batch'
 import { captureXenonWire } from './xenon-wire.test-support'
 import { JevClient } from './client'
@@ -15,8 +20,9 @@ import { isPreparedJevRequestObject, isVerifiedJevResponse, JevFailure, prepareJ
 import { EntryInferenceJournal, prepareClaimedEntry } from './entry-inference'
 import { evaluateClaimedEntryInferences } from './entry-inference-batch'
 import { decodeEntryHandoff } from './entry-inference-evidence'
+import { prepareEntryInferenceInput } from './entry-inference-input'
 import { JevEvaluationStore, makeJevDispatch } from './evaluation'
-import { makeJevEvaluationReceipt } from './evidence'
+import { decodeJevEvaluationRequest, makeJevEvaluationReceipt } from './evidence'
 import { flatJevPortfolioAt, nativeJevCycleDraft, nativeJevMarketInputs } from './native.test-support'
 import { makeJevObservation, ownJevObservation } from './observation'
 import { JevPurpose } from './portfolio'
@@ -329,6 +335,44 @@ describe('v59 dispatch and client critical-path fast paths', () => {
     expect(completion?.jev.status).toBe('FAILED')
     if (completion?.jev.status === 'FAILED') {
       expect(completion.jev.failure).toBe(JevFailure.Response)
+    }
+  })
+
+  test('v59 batch preparation and request decode perform zero PNG renders while prepareClaimedEntry still renders identical PNG', () => {
+    const deflateSyncSpy = spyOn(zlib, 'deflateSync')
+    const deflateSpy = spyOn(zlib, 'deflate')
+    try {
+      // Minute 135 keeps xenonChartCache cold for this v59 fixture.
+      const { requests, observedAt, expiresAt } = buildV59Batch(135)
+      expect(requests.length).toBeGreaterThan(0)
+      expect(deflateSyncSpy).not.toHaveBeenCalled()
+      expect(deflateSpy).not.toHaveBeenCalled()
+
+      const req = requests[0]!
+      const coldPrepared = Result.getOrThrow(prepareEntryInferenceInput(JSON.parse(JSON.stringify(req.request))))
+      expect(coldPrepared.requestHash).toBe(req.requestHash)
+      const coldDecoded = Result.getOrThrow(decodeJevEvaluationRequest(JSON.parse(JSON.stringify(req))))
+      expect(coldDecoded.requestId).toBe(req.requestId)
+      expect(deflateSyncSpy).not.toHaveBeenCalled()
+      expect(deflateSpy).not.toHaveBeenCalled()
+
+      const claimed = Result.getOrThrow(
+        prepareClaimedEntry({
+          requestId: req.requestId,
+          input: req.request,
+          observedAt,
+          expiresAt,
+          claimedAt: observedAt,
+        }),
+      )
+      expect(deflateSyncSpy.mock.calls.length).toBeGreaterThanOrEqual(1)
+      const assetKey = claimed.xenonPrepared!.jevRequest.state.chart
+      const pngBytes = Buffer.from(claimed.xenonPrepared!.jevRequest.assets[assetKey]!.data_base64, 'base64')
+      expect(assetKey).toBe(`bayn_chart_image_${sha256(pngBytes)}`)
+      expect(Result.isSuccess(inspectIndexedPng(pngBytes))).toBe(true)
+    } finally {
+      deflateSyncSpy.mockRestore()
+      deflateSpy.mockRestore()
     }
   })
 })
