@@ -67,13 +67,16 @@ const BASE_TABLES = [
   'jev_batch_results',
 ] as const
 
-const makeRuntime = (url: string) =>
+const makeRuntime = (url: string, maxConnections = 8) =>
   ManagedRuntime.make(
-    PostgresClientLive({
-      ...fixtureConfig,
-      operationTimeoutMs: 15_000,
-      postgres: { url: Redacted.make(url), tls: false, caPath: '/unused' },
-    }).pipe(Layer.provideMerge(NodeServices.layer)),
+    PostgresClientLive(
+      {
+        ...fixtureConfig,
+        operationTimeoutMs: 15_000,
+        postgres: { url: Redacted.make(url), tls: false, caPath: '/unused' },
+      },
+      { maxConnections, applicationName: 'bayn-direct-meta-test' },
+    ).pipe(Layer.provideMerge(NodeServices.layer)),
   )
 
 const readSqlState = (err: unknown): string | undefined => {
@@ -447,13 +450,18 @@ const insertAllSixV60Tables = (
     }
   })
 
+// Mirror toastReadsFor in jev-native-exit-recovery-postgres.integration.test.ts:
+// force backend statistics publication before clearing the reader snapshot so every
+// baseline and post-operation measurement reflects all I/O performed on this connection.
 const readToastBlockTotals = (sql: PgClient.PgClient, tables: readonly string[]) =>
   Effect.gen(function* () {
+    yield* sql`SELECT pg_stat_force_next_flush()`
     yield* sql`SELECT pg_stat_clear_snapshot()`
     const rows = yield* sql<{ readonly relname: string; readonly toast_blks: string }>`
       SELECT relname, (COALESCE(toast_blks_read, 0) + COALESCE(toast_blks_hit, 0))::text AS toast_blks
       FROM pg_statio_user_tables
-      WHERE schemaname = 'public' AND relname IN ${sql.in(tables)}
+      WHERE schemaname = 'public' AND relname = ANY(${tables}::text[])
+      ORDER BY relname
     `
     return Object.fromEntries(rows.map((r) => [r.relname, Number(r.toast_blks)]))
   })
@@ -1057,206 +1065,231 @@ describePostgres('Wave 19C direct JEV base-table metadata columns and zero-TOAST
   }, 60_000)
 
   test('proves zero TOAST detoasts on persistDecisionWithEvidence, enforce_entry_inference_receipt, and inference_expense_source_needs_quotes', async () => {
-    await runtime.runPromise(
-      Effect.gen(function* () {
-        const sql = yield* PgClient.PgClient
-        yield* seedAuthorityAndCycle(sql, sharedBundle)
+    // Use a single-connection pool so measured work, pg_stat_force_next_flush(), and
+    // pg_stat_clear_snapshot() execute on the exact same PostgreSQL backend.
+    const singleConnRuntime = makeRuntime(database.url, 1)
+    try {
+      await singleConnRuntime.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          yield* seedAuthorityAndCycle(sql, sharedBundle)
 
-        const { fixture, batch, doc } = sharedBundle
-        const { plan, batchResult } = batch
-        const obs = fixture.observation.payload
-        const firstResolved = batchResult.candidates.find((c) => c.status === JevCandidateResultStatus.Resolved)
-        if (firstResolved === undefined || firstResolved.status !== JevCandidateResultStatus.Resolved)
-          throw new Error('Expected resolved candidate')
-        const firstReceipt = firstResolved.receipt
-        if (firstReceipt === null || firstReceipt.outcome.status !== 'COMPLETED')
-          throw new Error('Expected completed receipt')
-        const firstHandoff = firstReceipt.outcome.completion.handoff
+          const { fixture, batch, doc } = sharedBundle
+          const { plan, batchResult } = batch
+          const obs = fixture.observation.payload
+          const firstResolved = batchResult.candidates.find((c) => c.status === JevCandidateResultStatus.Resolved)
+          if (firstResolved === undefined || firstResolved.status !== JevCandidateResultStatus.Resolved)
+            throw new Error('Expected resolved candidate')
+          const firstReceipt = firstResolved.receipt
+          if (firstReceipt === null || firstReceipt.outcome.status !== 'COMPLETED')
+            throw new Error('Expected completed receipt')
+          const firstHandoff = firstReceipt.outcome.completion.handoff
 
-        // Insert observation, plan, requests, and handoffs first so we can separately measure
-        // enforce_entry_inference_receipt detoasting on TOASTed handoffs/requests!
-        yield* sql`INSERT INTO intraday_candidate_observations (content_hash, cycle_id, observed_at, payload)
-          VALUES (${plan.observationHash}, ${plan.cycleId}, ${obs.observedAt}::timestamptz, ${sql.json(obs)})`
-        yield* sql`INSERT INTO jev_batch_plans (batch_id, cycle_id, authority_generation_hash, observation_hash, payload)
-          VALUES (${plan.batchId}, ${plan.cycleId}, ${plan.authorityGenerationHash}, ${plan.observationHash}, ${sql.json(plan)})`
-        for (const candidate of plan.candidates) {
-          if (candidate.status !== JevCandidatePlanStatus.Requested) continue
-          yield* sql`INSERT INTO jev_evaluation_requests (request_id, cycle_id, authority_generation_hash, payload)
-            VALUES (${candidate.request.requestId}, ${candidate.request.cycleId}, ${candidate.request.authorityGenerationHash}, ${sql.json(candidate.request)})`
-        }
-        for (const candidate of batchResult.candidates) {
-          if (candidate.status !== JevCandidateResultStatus.Resolved) continue
-          if (candidate.receipt !== null && candidate.receipt.outcome.status === 'COMPLETED') {
-            const h = candidate.receipt.outcome.completion.handoff
-            yield* sql`INSERT INTO jev_inference_handoffs (request_id, handoff_hash, payload)
-              VALUES (${candidate.requestId}, ${h.handoffHash}, ${sql.json(h)})`
+          // Insert observation, plan, requests, and handoffs first so we can separately measure
+          // enforce_entry_inference_receipt detoasting on TOASTed handoffs/requests!
+          yield* sql`INSERT INTO intraday_candidate_observations (content_hash, cycle_id, observed_at, payload)
+            VALUES (${plan.observationHash}, ${plan.cycleId}, ${obs.observedAt}::timestamptz, ${sql.json(obs)})`
+          yield* sql`INSERT INTO jev_batch_plans (batch_id, cycle_id, authority_generation_hash, observation_hash, payload)
+            VALUES (${plan.batchId}, ${plan.cycleId}, ${plan.authorityGenerationHash}, ${plan.observationHash}, ${sql.json(plan)})`
+          for (const candidate of plan.candidates) {
+            if (candidate.status !== JevCandidatePlanStatus.Requested) continue
+            yield* sql`INSERT INTO jev_evaluation_requests (request_id, cycle_id, authority_generation_hash, payload)
+              VALUES (${candidate.request.requestId}, ${candidate.request.cycleId}, ${candidate.request.authorityGenerationHash}, ${sql.json(candidate.request)})`
           }
-        }
-
-        // Verify the base tables actually stored TOASTed payloads on disk (non-zero TOAST relation size).
-        const toastSizes = yield* sql<{ readonly relname: string; readonly toast_bytes: string }>`
-          SELECT c.relname, pg_relation_size(c.reltoastrelid)::text AS toast_bytes
-          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-          WHERE n.nspname = 'public'
-            AND c.relname IN ('intraday_candidate_observations', 'jev_batch_plans', 'jev_evaluation_requests', 'jev_inference_handoffs')
-        `
-        for (const row of toastSizes) {
-          expect(Number(row.toast_bytes)).toBeGreaterThan(0)
-        }
-
-        // Measure TOAST accesses during enforce_entry_inference_receipt (inserting all receipts).
-        const beforeReceipts = yield* readToastBlockTotals(sql, ['jev_evaluation_requests', 'jev_inference_handoffs'])
-        for (const candidate of batchResult.candidates) {
-          if (candidate.status !== JevCandidateResultStatus.Resolved || candidate.receipt === null) continue
-          yield* sql`INSERT INTO jev_evaluation_receipts (request_id, receipt_hash, payload)
-            VALUES (${candidate.requestId}, ${candidate.receipt.receiptHash}, ${sql.json(candidate.receipt)})`
-        }
-        const afterReceipts = yield* readToastBlockTotals(sql, ['jev_evaluation_requests', 'jev_inference_handoffs'])
-        expect(afterReceipts['jev_evaluation_requests']! - beforeReceipts['jev_evaluation_requests']!).toBe(0)
-        expect(afterReceipts['jev_inference_handoffs']! - beforeReceipts['jev_inference_handoffs']!).toBe(0)
-
-        // Finish resolutions + batch result.
-        for (const candidate of batchResult.candidates) {
-          if (candidate.status !== JevCandidateResultStatus.Resolved) continue
-          yield* sql`INSERT INTO jev_evaluation_resolutions (request_id, resolution_hash, payload)
-            VALUES (${candidate.requestId}, ${candidate.resolution.resolutionHash}, ${sql.json(candidate.resolution)})`
-        }
-        yield* sql`INSERT INTO jev_batch_results (batch_id, result_hash, payload)
-          VALUES (${plan.batchId}, ${batchResult.resultHash}, ${sql.json(batchResult)})`
-
-        const [resultToast] = yield* sql<{ readonly toast_bytes: string }>`
-          SELECT pg_relation_size(reltoastrelid)::text AS toast_bytes
-          FROM pg_class WHERE oid = 'public.jev_batch_results'::regclass
-        `
-        expect(Number(resultToast?.toast_bytes)).toBeGreaterThan(0)
-
-        // Measure TOAST accesses during inference_expense_source_needs_quotes on TOASTed request/handoff/receipt.
-        const beforeExpense = yield* readToastBlockTotals(sql, [
-          'jev_evaluation_requests',
-          'jev_inference_handoffs',
-          'jev_evaluation_receipts',
-        ])
-        for (const candidate of batchResult.candidates) {
-          if (candidate.status !== JevCandidateResultStatus.Resolved) continue
-          const [res] = yield* sql<{ readonly needs: boolean }>`
-            SELECT inference_expense_source_needs_quotes(${candidate.requestId}) AS needs
-          `
-          expect(res?.needs).toBe(true)
-        }
-        const afterExpense = yield* readToastBlockTotals(sql, [
-          'jev_evaluation_requests',
-          'jev_inference_handoffs',
-          'jev_evaluation_receipts',
-        ])
-        expect(afterExpense['jev_evaluation_requests']! - beforeExpense['jev_evaluation_requests']!).toBe(0)
-        expect(afterExpense['jev_inference_handoffs']! - beforeExpense['jev_inference_handoffs']!).toBe(0)
-        expect(afterExpense['jev_evaluation_receipts']! - beforeExpense['jev_evaluation_receipts']!).toBe(0)
-
-        // Measure TOAST accesses during decisionEvidenceMismatch AND persistDecisionWithEvidence!
-        const queries = makeCycleQueries(sql)
-        const persistDecisionWithEvidence = getCombinedDecisionPersister(queries.decisionEvidenceMismatch)!
-
-        const beforeMismatch = yield* readToastBlockTotals(sql, [
-          'intraday_candidate_observations',
-          'jev_batch_plans',
-          'jev_batch_results',
-        ])
-        expect(yield* queries.decisionEvidenceMismatch(doc)).toBeNull()
-        const afterMismatch = yield* readToastBlockTotals(sql, [
-          'intraday_candidate_observations',
-          'jev_batch_plans',
-          'jev_batch_results',
-        ])
-        expect(
-          afterMismatch['intraday_candidate_observations']! - beforeMismatch['intraday_candidate_observations']!,
-        ).toBe(0)
-        expect(afterMismatch['jev_batch_plans']! - beforeMismatch['jev_batch_plans']!).toBe(0)
-        expect(afterMismatch['jev_batch_results']! - beforeMismatch['jev_batch_results']!).toBe(0)
-
-        const beforePersist = yield* readToastBlockTotals(sql, [
-          'intraday_candidate_observations',
-          'jev_batch_plans',
-          'jev_batch_results',
-        ])
-        const persisted = yield* sql.withTransaction(
-          Effect.gen(function* () {
-            const res = yield* persistDecisionWithEvidence(doc.bindings.cycleId, doc)
-            if (res.decisionHash !== null) {
-              yield* sql`UPDATE autonomous_cycles
-                SET snapshot_id = ${doc.bindings.snapshotId},
-                    decision_hash = ${res.decisionHash},
-                    state_version = state_version + 1,
-                    updated_at = ${doc.createdAt}
-                WHERE cycle_id = ${doc.bindings.cycleId}`
+          for (const candidate of batchResult.candidates) {
+            if (candidate.status !== JevCandidateResultStatus.Resolved) continue
+            if (candidate.receipt !== null && candidate.receipt.outcome.status === 'COMPLETED') {
+              const h = candidate.receipt.outcome.completion.handoff
+              yield* sql`INSERT INTO jev_inference_handoffs (request_id, handoff_hash, payload)
+                VALUES (${candidate.requestId}, ${h.handoffHash}, ${sql.json(h)})`
             }
-            return res
-          }),
-        )
-        expect(persisted.mismatch).toBeNull()
-        expect(persisted.decisionHash).toBe(doc.contentHash)
-        const afterPersist = yield* readToastBlockTotals(sql, [
-          'intraday_candidate_observations',
-          'jev_batch_plans',
-          'jev_batch_results',
-        ])
-        expect(
-          afterPersist['intraday_candidate_observations']! - beforePersist['intraday_candidate_observations']!,
-        ).toBe(0)
-        expect(afterPersist['jev_batch_plans']! - beforePersist['jev_batch_plans']!).toBe(0)
-        expect(afterPersist['jev_batch_results']! - beforePersist['jev_batch_results']!).toBe(0)
+          }
 
-        // Verify EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) of the exact JEV evidence check in
-        // persistDecisionWithEvidence uses payload_sha256 fast-path with zero TOAST reads.
-        const docJson = JSON.stringify(doc)
-        const explained = yield* sql`
-          EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
-          WITH decision_input AS MATERIALIZED (
-            SELECT ${docJson}::jsonb AS document
+          // Verify the base tables actually stored TOASTed payloads on disk (non-zero TOAST relation size).
+          const toastSizes = yield* sql<{ readonly relname: string; readonly toast_bytes: string }>`
+            SELECT c.relname, pg_relation_size(c.reltoastrelid)::text AS toast_bytes
+            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public'
+              AND c.relname IN ('intraday_candidate_observations', 'jev_batch_plans', 'jev_evaluation_requests', 'jev_inference_handoffs')
+          `
+          for (const row of toastSizes) {
+            expect(Number(row.toast_bytes)).toBeGreaterThan(0)
+          }
+
+          // Measure TOAST accesses during enforce_entry_inference_receipt (inserting all receipts).
+          const beforeReceipts = yield* readToastBlockTotals(sql, ['jev_evaluation_requests', 'jev_inference_handoffs'])
+          for (const candidate of batchResult.candidates) {
+            if (candidate.status !== JevCandidateResultStatus.Resolved || candidate.receipt === null) continue
+            yield* sql`INSERT INTO jev_evaluation_receipts (request_id, receipt_hash, payload)
+              VALUES (${candidate.requestId}, ${candidate.receipt.receiptHash}, ${sql.json(candidate.receipt)})`
+          }
+          const afterReceipts = yield* readToastBlockTotals(sql, ['jev_evaluation_requests', 'jev_inference_handoffs'])
+          expect(afterReceipts['jev_evaluation_requests']! - beforeReceipts['jev_evaluation_requests']!).toBe(0)
+          expect(afterReceipts['jev_inference_handoffs']! - beforeReceipts['jev_inference_handoffs']!).toBe(0)
+
+          // Finish resolutions + batch result.
+          for (const candidate of batchResult.candidates) {
+            if (candidate.status !== JevCandidateResultStatus.Resolved) continue
+            yield* sql`INSERT INTO jev_evaluation_resolutions (request_id, resolution_hash, payload)
+              VALUES (${candidate.requestId}, ${candidate.resolution.resolutionHash}, ${sql.json(candidate.resolution)})`
+          }
+          yield* sql`INSERT INTO jev_batch_results (batch_id, result_hash, payload)
+            VALUES (${plan.batchId}, ${batchResult.resultHash}, ${sql.json(batchResult)})`
+
+          const remainingToastSizes = yield* sql<{ readonly relname: string; readonly toast_bytes: string }>`
+            SELECT c.relname, pg_relation_size(c.reltoastrelid)::text AS toast_bytes
+            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public'
+              AND c.relname IN ('jev_evaluation_receipts', 'jev_batch_results')
+          `
+          for (const row of remainingToastSizes) {
+            expect(Number(row.toast_bytes)).toBeGreaterThan(0)
+          }
+
+          // Measure TOAST accesses during inference_expense_source_needs_quotes on TOASTed request/handoff/receipt.
+          const beforeExpense = yield* readToastBlockTotals(sql, [
+            'jev_evaluation_requests',
+            'jev_inference_handoffs',
+            'jev_evaluation_receipts',
+          ])
+          for (const candidate of batchResult.candidates) {
+            if (candidate.status !== JevCandidateResultStatus.Resolved) continue
+            const [res] = yield* sql<{ readonly needs: boolean }>`
+              SELECT inference_expense_source_needs_quotes(${candidate.requestId}) AS needs
+            `
+            expect(res?.needs).toBe(true)
+          }
+          const afterExpense = yield* readToastBlockTotals(sql, [
+            'jev_evaluation_requests',
+            'jev_inference_handoffs',
+            'jev_evaluation_receipts',
+          ])
+          expect(afterExpense['jev_evaluation_requests']! - beforeExpense['jev_evaluation_requests']!).toBe(0)
+          expect(afterExpense['jev_inference_handoffs']! - beforeExpense['jev_inference_handoffs']!).toBe(0)
+          expect(afterExpense['jev_evaluation_receipts']! - beforeExpense['jev_evaluation_receipts']!).toBe(0)
+
+          // Measure TOAST accesses during decisionEvidenceMismatch AND persistDecisionWithEvidence!
+          const queries = makeCycleQueries(sql)
+          const persistDecisionWithEvidence = getCombinedDecisionPersister(queries.decisionEvidenceMismatch)!
+
+          const beforeMismatch = yield* readToastBlockTotals(sql, [
+            'intraday_candidate_observations',
+            'jev_batch_plans',
+            'jev_batch_results',
+          ])
+          expect(yield* queries.decisionEvidenceMismatch(doc)).toBeNull()
+          const afterMismatch = yield* readToastBlockTotals(sql, [
+            'intraday_candidate_observations',
+            'jev_batch_plans',
+            'jev_batch_results',
+          ])
+          expect(
+            afterMismatch['intraday_candidate_observations']! - beforeMismatch['intraday_candidate_observations']!,
+          ).toBe(0)
+          expect(afterMismatch['jev_batch_plans']! - beforeMismatch['jev_batch_plans']!).toBe(0)
+          expect(afterMismatch['jev_batch_results']! - beforeMismatch['jev_batch_results']!).toBe(0)
+
+          const beforePersist = yield* readToastBlockTotals(sql, [
+            'intraday_candidate_observations',
+            'jev_batch_plans',
+            'jev_batch_results',
+          ])
+          const persisted = yield* sql.withTransaction(
+            Effect.gen(function* () {
+              const res = yield* persistDecisionWithEvidence(doc.bindings.cycleId, doc)
+              if (res.decisionHash !== null) {
+                yield* sql`UPDATE autonomous_cycles
+                  SET snapshot_id = ${doc.bindings.snapshotId},
+                      decision_hash = ${res.decisionHash},
+                      state_version = state_version + 1,
+                      updated_at = ${doc.createdAt}
+                  WHERE cycle_id = ${doc.bindings.cycleId}`
+              }
+              return res
+            }),
           )
-          SELECT EXISTS (
-            SELECT 1 FROM jev_batch_plans AS plan
-            JOIN jev_batch_results AS result USING (batch_id)
-            JOIN intraday_candidate_observations AS observation ON observation.content_hash = plan.observation_hash
-            LEFT JOIN jev_inference_work AS work ON work.batch_id = plan.batch_id
-            WHERE plan.batch_id = ${plan.batchId}
-              AND CASE
-                WHEN plan.inserted_xid IS NOT NULL
-                  AND plan.xmin <> '2'::xid
-                  AND plan.xmin = plan.inserted_xid::xid
-                  AND plan.payload_sha256 IS NOT NULL
-                THEN plan.payload_sha256 = pg_catalog.sha256(pg_catalog.convert_to((decision_input.document #> '{strategyDecision,evidence,batchPlan}')::text, 'UTF8'))
-                ELSE plan.payload = (decision_input.document #> '{strategyDecision,evidence,batchPlan}')
-              END
-              AND result.result_hash = ${batchResult.resultHash}
-              AND CASE
-                WHEN result.inserted_xid IS NOT NULL
-                  AND result.xmin <> '2'::xid
-                  AND result.xmin = result.inserted_xid::xid
-                  AND result.payload_sha256 IS NOT NULL
-                THEN result.payload_sha256 = pg_catalog.sha256(pg_catalog.convert_to((decision_input.document #> '{strategyDecision,evidence,batchResult}')::text, 'UTF8'))
-                ELSE result.payload = (decision_input.document #> '{strategyDecision,evidence,batchResult}')
-              END
-              AND CASE
-                WHEN observation.inserted_xid IS NOT NULL
-                  AND observation.xmin <> '2'::xid
-                  AND observation.xmin = observation.inserted_xid::xid
-                  AND observation.payload_sha256 IS NOT NULL
-                THEN observation.payload_sha256 = pg_catalog.sha256(pg_catalog.convert_to((decision_input.document #> '{strategyDecision,evidence,observation}')::text, 'UTF8'))
-                WHEN observation.inserted_xid IS NULL AND work.source_sha256 IS NOT NULL
-                THEN work.source_sha256 = pg_catalog.sha256(pg_catalog.convert_to((decision_input.document #> '{strategyDecision,evidence,observation}')::text, 'UTF8'))
-                ELSE observation.payload = (decision_input.document #> '{strategyDecision,evidence,observation}')
-              END
-              AND plan.cycle_id = ${doc.bindings.cycleId}
-          ) AS matched
-          FROM decision_input
-        `
-        const planText = JSON.stringify(explained)
-        expect(planText).toContain('payload_sha256')
-        expect(planText).toContain('"Actual Rows":1')
+          expect(persisted.mismatch).toBeNull()
+          expect(persisted.decisionHash).toBe(doc.contentHash)
+          const afterPersist = yield* readToastBlockTotals(sql, [
+            'intraday_candidate_observations',
+            'jev_batch_plans',
+            'jev_batch_results',
+          ])
+          expect(
+            afterPersist['intraday_candidate_observations']! - beforePersist['intraday_candidate_observations']!,
+          ).toBe(0)
+          expect(afterPersist['jev_batch_plans']! - beforePersist['jev_batch_plans']!).toBe(0)
+          expect(afterPersist['jev_batch_results']! - beforePersist['jev_batch_results']!).toBe(0)
 
-        // Keep reference to firstHandoff so lint stays clean.
-        expect(firstHandoff.schemaVersion).toBe('bayn.entry-handoff.v6')
-      }),
-    )
+          // Positive control: explicitly detoasting each of the 6 TOASTed tables MUST increment
+          // toast_blks_read + toast_blks_hit > 0, proving our flushed counter catches real detoasts.
+          const beforePositiveControl = yield* readToastBlockTotals(sql, BASE_TABLES)
+          yield* sql`SELECT sum(length(payload::text)) FROM intraday_candidate_observations WHERE content_hash = ${plan.observationHash}`
+          yield* sql`SELECT sum(length(payload::text)) FROM jev_batch_plans WHERE batch_id = ${plan.batchId}`
+          yield* sql`SELECT sum(length(payload::text)) FROM jev_batch_results WHERE batch_id = ${plan.batchId}`
+          yield* sql`SELECT sum(length(payload::text)) FROM jev_evaluation_requests WHERE request_id = ${firstResolved.requestId}`
+          yield* sql`SELECT sum(length(payload::text)) FROM jev_inference_handoffs WHERE request_id = ${firstResolved.requestId}`
+          yield* sql`SELECT sum(length(payload::text)) FROM jev_evaluation_receipts WHERE request_id = ${firstResolved.requestId}`
+          const afterPositiveControl = yield* readToastBlockTotals(sql, BASE_TABLES)
+          for (const table of BASE_TABLES) {
+            expect(afterPositiveControl[table]! - beforePositiveControl[table]!).toBeGreaterThan(0)
+          }
+
+          // Verify EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) of the exact JEV evidence check in
+          // persistDecisionWithEvidence uses payload_sha256 fast-path with zero TOAST reads.
+          const docJson = JSON.stringify(doc)
+          const explained = yield* sql`
+            EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+            WITH decision_input AS MATERIALIZED (
+              SELECT ${docJson}::jsonb AS document
+            )
+            SELECT EXISTS (
+              SELECT 1 FROM jev_batch_plans AS plan
+              JOIN jev_batch_results AS result USING (batch_id)
+              JOIN intraday_candidate_observations AS observation ON observation.content_hash = plan.observation_hash
+              LEFT JOIN jev_inference_work AS work ON work.batch_id = plan.batch_id
+              WHERE plan.batch_id = ${plan.batchId}
+                AND CASE
+                  WHEN plan.inserted_xid IS NOT NULL
+                    AND plan.xmin <> '2'::xid
+                    AND plan.xmin = plan.inserted_xid::xid
+                    AND plan.payload_sha256 IS NOT NULL
+                  THEN plan.payload_sha256 = pg_catalog.sha256(pg_catalog.convert_to((decision_input.document #> '{strategyDecision,evidence,batchPlan}')::text, 'UTF8'))
+                  ELSE plan.payload = (decision_input.document #> '{strategyDecision,evidence,batchPlan}')
+                END
+                AND result.result_hash = ${batchResult.resultHash}
+                AND CASE
+                  WHEN result.inserted_xid IS NOT NULL
+                    AND result.xmin <> '2'::xid
+                    AND result.xmin = result.inserted_xid::xid
+                    AND result.payload_sha256 IS NOT NULL
+                  THEN result.payload_sha256 = pg_catalog.sha256(pg_catalog.convert_to((decision_input.document #> '{strategyDecision,evidence,batchResult}')::text, 'UTF8'))
+                  ELSE result.payload = (decision_input.document #> '{strategyDecision,evidence,batchResult}')
+                END
+                AND CASE
+                  WHEN observation.inserted_xid IS NOT NULL
+                    AND observation.xmin <> '2'::xid
+                    AND observation.xmin = observation.inserted_xid::xid
+                    AND observation.payload_sha256 IS NOT NULL
+                  THEN observation.payload_sha256 = pg_catalog.sha256(pg_catalog.convert_to((decision_input.document #> '{strategyDecision,evidence,observation}')::text, 'UTF8'))
+                  WHEN observation.inserted_xid IS NULL AND work.source_sha256 IS NOT NULL
+                  THEN work.source_sha256 = pg_catalog.sha256(pg_catalog.convert_to((decision_input.document #> '{strategyDecision,evidence,observation}')::text, 'UTF8'))
+                  ELSE observation.payload = (decision_input.document #> '{strategyDecision,evidence,observation}')
+                END
+                AND plan.cycle_id = ${doc.bindings.cycleId}
+            ) AS matched
+            FROM decision_input
+          `
+          const planText = JSON.stringify(explained)
+          expect(planText).toContain('payload_sha256')
+          expect(planText).toContain('"Actual Rows":1')
+
+          // Keep reference to firstHandoff so lint stays clean.
+          expect(firstHandoff.schemaVersion).toBe('bayn.entry-handoff.v6')
+        }),
+      )
+    } finally {
+      await singleConnRuntime.dispose()
+    }
   }, 60_000)
 })

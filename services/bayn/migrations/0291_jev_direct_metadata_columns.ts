@@ -418,6 +418,43 @@ export default Effect.gen(function* () {
     END
     $fn$`
 
+  yield* sql`CREATE OR REPLACE FUNCTION enforce_entry_completion_policy()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $function$
+    DECLARE
+      v_request_schema_version text;
+      ready boolean;
+      ablation boolean;
+      outcome text;
+    BEGIN
+      IF NEW.payload #>> '{outcome,status}' IS DISTINCT FROM 'COMPLETED' THEN
+        RETURN NEW;
+      END IF;
+      SELECT CASE
+        WHEN req.inserted_xid IS NOT NULL
+          AND req.xmin <> '2'::xid
+          AND req.xmin = req.inserted_xid::xid
+        THEN req.request_schema_version
+        ELSE req.payload #>> '{request,schemaVersion}'
+      END
+      INTO STRICT v_request_schema_version
+      FROM jev_evaluation_requests AS req
+      WHERE req.request_id = NEW.request_id;
+      ready := NEW.payload #>> '{outcome,completion,handoff,disposition,status}' = 'READY';
+      ablation := v_request_schema_version = 'bayn.entry-ablation-input.v1';
+      outcome := NEW.payload #>> '{outcome,completion,jev,status}';
+      IF (ready AND ablation AND outcome IS DISTINCT FROM 'OMITTED_BY_POLICY')
+        OR (ready AND NOT ablation AND outcome NOT IN ('RECEIVED', 'FAILED', 'NOT_DISPATCHED'))
+        OR (NOT ready AND outcome IS DISTINCT FROM 'NOT_REQUESTED')
+        OR ready IS NULL OR ablation IS NULL OR outcome IS NULL
+      THEN
+        RAISE EXCEPTION 'entry completion differs from its source provider policy' USING ERRCODE = '23514';
+      END IF;
+      RETURN NEW;
+    END
+    $function$`
+
   yield* sql`CREATE OR REPLACE FUNCTION enforce_entry_inference_receipt()
     RETURNS trigger
     LANGUAGE plpgsql
