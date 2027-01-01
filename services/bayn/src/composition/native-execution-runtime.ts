@@ -65,7 +65,7 @@ import {
 import { KafkaMarketProjection } from '../market-data/streaming/kafka'
 import { kafkaHandoffReadiness, KafkaHandoffReadiness } from '../market-data/streaming/bootstrap'
 import { AuthorityGenerationStore } from '../db/execution-store/contract'
-import { awaitJevInferenceDispatch } from '../db/jev-inference-work-postgres'
+import { awaitJevInferenceDispatch, type JevInferenceDispatchListener } from '../db/jev-inference-work-postgres'
 import { IntradayMarketData } from '../market-data/intraday/model'
 import { BaynFeatureFlagsService } from '../feature-flags/service'
 
@@ -147,7 +147,7 @@ const executeNativeJevInference = (jobId: string, controller: JevInferenceContro
 export const makeNativeEntryInferenceRuntime = (
   runtime: Pick<
     ManagedRuntime.ManagedRuntime<
-      Effect.Services<ReturnType<typeof executeNativeJevInference>> | PgClient.PgClient,
+      Effect.Services<ReturnType<typeof executeNativeJevInference>> | PgClient.PgClient | JevInferenceDispatchListener,
       unknown
     >,
     'runPromise'
@@ -159,7 +159,14 @@ export const makeNativeEntryInferenceRuntime = (
     controllerKey,
     epoch,
   })
-  const run = <A, E, R extends Effect.Services<ReturnType<typeof executeNativeJevInference>> | PgClient.PgClient>(
+  const run = <
+    A,
+    E,
+    R extends
+      | Effect.Services<ReturnType<typeof executeNativeJevInference>>
+      | PgClient.PgClient
+      | JevInferenceDispatchListener,
+  >(
     effect: Effect.Effect<A, E, R>,
     signal: AbortSignal,
   ) => {

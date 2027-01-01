@@ -3,10 +3,28 @@ import { entryProviderFixture } from '../jev/entry-inference.test-support'
 import { EntryInferenceJournal } from '../jev/entry-inference'
 import { expect, setDefaultTimeout, test } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
-import { Clock, Context, Deferred, Effect, Fiber, Layer, ManagedRuntime, Redacted, Result } from 'effect'
+import {
+  Clock,
+  Context,
+  Deferred,
+  Effect,
+  Fiber,
+  Layer,
+  ManagedRuntime,
+  Redacted,
+  Result,
+  Schedule,
+  Schema,
+} from 'effect'
 import { TestClock } from 'effect/testing'
 import { NodeServices } from '@effect/platform-node'
 import { PostgresClientLive } from './postgres-client'
+import {
+  awaitJevInferenceDispatch,
+  JevInferenceDispatchListener,
+  JevInferenceDispatchListenerLive,
+} from './jev-inference-work-postgres'
+import { getVerifiedObservationTupleForBatch, getVerifiedRequestTuple } from './jev-evaluation-read'
 import { makeExecutionCycleDriverLive, makeNativeEntryInferenceRuntime } from '../composition/native-execution-runtime'
 import { operationalError } from '../errors'
 import { Authority, KillState } from '../execution/contracts'
@@ -269,6 +287,7 @@ describeJevBatchPostgres((postgres) => {
           | JevEvaluationStore
           | JevClient
           | EntryInferenceJournal
+          | JevInferenceDispatchListener
           | JevInferenceWorkStore
           | PgClient.PgClient
         >()
@@ -418,6 +437,15 @@ describeJevBatchPostgres((postgres) => {
         ).toEqual([])
         expect(statements.filter((s) => s.includes('INSERT INTO jev_evaluation_receipts'))).toHaveLength(1)
         expect(statements.filter((s) => s.includes('INSERT INTO jev_evaluation_resolutions'))).toHaveLength(1)
+        const batchResultInserts = statements.filter((s) => s.includes('INSERT INTO jev_batch_results'))
+        expect(batchResultInserts).toHaveLength(1)
+        // Fresh completion collapses receipts + resolutions + batch result into one CTE (2 RTTs total: lock + completion CTE).
+        expect(batchResultInserts[0]).toContain('INSERT INTO jev_evaluation_receipts')
+        expect(batchResultInserts[0]).toContain('INSERT INTO jev_evaluation_resolutions')
+        // Request locking in entry-inference-postgres uses the pinned zero-egress tuple fast path after begin().
+        expect(statements.some((s) => s.includes('THEN NULL::jsonb') && s.includes('jev_evaluation_requests'))).toBe(
+          true,
+        )
         expect((yield* batches.read(plan.batchId))?.result?.resultHash).toBe(evaluated.result?.resultHash)
       }).pipe(Effect.provideService(JevClient, entryProviderFixture(successful)), atObservation),
     )
@@ -681,4 +709,232 @@ describeJevBatchPostgres((postgres) => {
       }
     },
   )
+
+  test('awaitJevInferenceDispatch reuses one persistent LISTEN backend, wakes on NOTIFY, reconnects with re-poll, and closes cleanly', async () => {
+    const applicationName = `bayn-jev-watch-${crypto.randomUUID()}`
+    const listenerRuntime = ManagedRuntime.make(
+      JevInferenceDispatchListenerLive.pipe(
+        Layer.provideMerge(
+          PostgresClientLive(
+            {
+              operationTimeoutMs: 5_000,
+              postgres: { url: Redacted.make(postgres.database.url), tls: false, caPath: '/unused' },
+            },
+            { maxConnections: 1, applicationName },
+          ),
+        ),
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    )
+    const PidRows = Schema.Array(Schema.Struct({ pid: Schema.Int }))
+    const findListenerPids = (sql: PgClient.PgClient, poolPid: number) =>
+      sql`SELECT pid::integer AS pid FROM pg_stat_activity
+        WHERE application_name = ${applicationName} AND pid <> ${poolPid}`.pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(PidRows)),
+        Effect.map((rows) => rows.map((row) => row.pid)),
+      )
+    try {
+      await postgres.runtime.runPromise(
+        Effect.gen(function* () {
+          const observerSql = yield* PgClient.PgClient
+          const batches = yield* JevBatchStore
+          const scope = {
+            controllerKey: '7'.repeat(64),
+            planHash: '8'.repeat(64),
+            accountId: fixture.portfolio.brokerState.account.accountId,
+            epoch: 1,
+          }
+          yield* observerSql`INSERT INTO execution_controller_status (controller_key, plan_hash, epoch, next_sequence, active)
+            VALUES (${scope.controllerKey}, ${scope.planHash}, ${scope.epoch}, 0, true)`
+          yield* observerSql`INSERT INTO authority_state (schema_version, generation_hash, maximum, effective, kill_state, version, updated_at)
+            VALUES ('bayn.paper-authority.v1', ${plan.authorityGenerationHash}, ${Authority.Observe}, ${Authority.Observe},
+              ${KillState.Clear}, 1, ${plan.observedAt})`
+          yield* beginRecordedJevBatch(batches, plan, fixture.observation.payload, {
+            deferProviderDispatch: true,
+            sourceReference: streamingSnapshotReference(fixture.snapshot),
+            admissionDeadlineAt: observed + 15_000,
+          }).pipe(atObservation)
+
+          // Acquire the single pooled query backend PID before any awaitJevInferenceDispatch call.
+          const [poolRow] = yield* Effect.promise(() =>
+            listenerRuntime.runPromise(
+              PgClient.PgClient.pipe(
+                Effect.flatMap((sql) => sql`SELECT pg_backend_pid()::integer AS pid`),
+                Effect.flatMap(Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ pid: Schema.Int })]))),
+              ),
+            ),
+          )
+          const poolPid = poolRow.pid
+          // Listener starts lazily: zero LISTEN connections before first watch.
+          expect(yield* findListenerPids(observerSql, poolPid)).toEqual([])
+
+          // Call 1 returns the queued batch and establishes one persistent LISTEN connection.
+          const firstWatch = yield* Effect.promise(() =>
+            listenerRuntime.runPromise(awaitJevInferenceDispatch(scope, []).pipe(atObservation)),
+          )
+          expect(firstWatch).toEqual({ active: true, pending: [plan.batchId], dispatch: [plan.batchId] })
+          const pidsAfterFirst = yield* findListenerPids(observerSql, poolPid)
+          expect(pidsAfterFirst).toHaveLength(1)
+          const firstListenerPid = pidsAfterFirst[0]!
+
+          // Call 2 reuses the exact same LISTEN backend PID and wakes immediately on NOTIFY.
+          const parkedNotify = yield* Effect.promise((signal) =>
+            listenerRuntime.runPromise(awaitJevInferenceDispatch(scope, [plan.batchId]).pipe(atObservation), {
+              signal,
+            }),
+          ).pipe(Effect.forkChild({ startImmediately: true }))
+          yield* Effect.sleep('100 millis')
+          expect(yield* findListenerPids(observerSql, poolPid)).toEqual([firstListenerPid])
+          yield* observerSql`UPDATE execution_controller_status SET epoch = 2 WHERE controller_key = ${scope.controllerKey}`
+          yield* observerSql`SELECT pg_notify('bayn_jev_inference_work', '')`
+          expect(yield* Fiber.join(parkedNotify).pipe(Effect.timeout('3 seconds'))).toEqual({ active: false })
+          expect(yield* findListenerPids(observerSql, poolPid)).toEqual([firstListenerPid])
+
+          // Park a watcher on epoch 2, kill the LISTEN backend, and rotate epoch -> 3 with NO NOTIFY.
+          // Reconnect must re-poll immediately so commits during the disconnect are never missed.
+          const epoch2Scope = { ...scope, epoch: 2 }
+          const parkedReconnect = yield* Effect.promise((signal) =>
+            listenerRuntime.runPromise(awaitJevInferenceDispatch(epoch2Scope, [plan.batchId]).pipe(atObservation), {
+              signal,
+            }),
+          ).pipe(Effect.forkChild({ startImmediately: true }))
+          yield* Effect.sleep('100 millis')
+          yield* observerSql`SELECT pg_terminate_backend(${firstListenerPid})`
+          yield* observerSql`UPDATE execution_controller_status SET epoch = 3 WHERE controller_key = ${scope.controllerKey}`
+          expect(yield* Fiber.join(parkedReconnect).pipe(Effect.timeout('5 seconds'))).toEqual({ active: false })
+          const pidsAfterReconnect = yield* findListenerPids(observerSql, poolPid)
+          expect(pidsAfterReconnect).toHaveLength(1)
+          expect(pidsAfterReconnect[0]).not.toBe(firstListenerPid)
+        }),
+      )
+    } finally {
+      await listenerRuntime.dispose()
+    }
+    // Verify clean backend exit on scope/runtime disposal (no leaked LISTEN socket).
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const observerSql = yield* PgClient.PgClient
+        const remaining = yield* observerSql`SELECT pid::integer AS pid FROM pg_stat_activity
+          WHERE application_name = ${applicationName}`.pipe(
+          Effect.flatMap(Schema.decodeUnknownEffect(PidRows)),
+          Effect.repeat({ while: (rows) => rows.length > 0, schedule: Schedule.spaced('20 millis') }),
+          Effect.timeout('2 seconds'),
+        )
+        expect(remaining).toEqual([])
+      }),
+    )
+  })
+
+  test('claim() observation pin and entry-inference-postgres zero-egress request verification fail closed on tampering', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const batches = yield* JevBatchStore
+        const work = yield* JevInferenceWorkStore
+        yield* beginRecordedJevBatch(batches, plan, fixture.observation.payload, {
+          deferProviderDispatch: true,
+          sourceReference: streamingSnapshotReference(fixture.snapshot),
+        })
+        // begin() pins both the observation tuple (with bindings) and every inserted evaluation request tuple.
+        const pinnedObs = getVerifiedObservationTupleForBatch(sql, plan.batchId)
+        expect(pinnedObs?.contentHash).toBe(plan.observationHash)
+        expect(pinnedObs?.bindings?.manifestSnapshotId).toBe(plan.snapshotId)
+        expect(pinnedObs?.bindings?.eligibleSymbols.length).toBeGreaterThan(0)
+        const requested = plan.candidates.flatMap((c) =>
+          c.status === JevCandidatePlanStatus.Requested ? [c.request] : [],
+        )
+        for (const req of requested) {
+          const cached = getVerifiedRequestTuple(sql, req.requestId)
+          expect(cached?.request).toEqual(req)
+          expect(cached?.tupleVersion).toContain(':')
+        }
+
+        // Verify the warm pinned claim() query skips the jsonb_to_record/sha256 fallback branch in PG 17.
+        const [claimExplain] = yield* sql<{ 'QUERY PLAN': readonly { readonly Plan: unknown }[] }>`
+          EXPLAIN (ANALYZE, FORMAT JSON)
+          SELECT
+            CASE
+              WHEN ${pinnedObs!.contentHash}::text IS NOT NULL
+                AND ${pinnedObs!.tupleVersion}::text IS NOT NULL
+                AND ${pinnedObs!.pgSha256}::text IS NOT NULL
+                AND to_regclass('pg_temp.intraday_candidate_observations') IS NULL
+                AND plan.observation_hash = ${pinnedObs!.contentHash}::text
+                AND (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) = ${pinnedObs!.tupleVersion}::text
+              THEN work.source_sha256 = decode(${pinnedObs!.pgSha256}::text, 'hex')
+              ELSE COALESCE(sha256(convert_to(observation.payload::text, 'UTF8')) = work.source_sha256, false)
+            END AS source_matches,
+            CASE
+              WHEN ${pinnedObs!.contentHash}::text IS NOT NULL
+                AND ${pinnedObs!.tupleVersion}::text IS NOT NULL
+                AND ${pinnedObs!.pgSha256}::text IS NOT NULL
+                AND ${pinnedObs!.bindings !== undefined}::boolean
+                AND to_regclass('pg_temp.intraday_candidate_observations') IS NULL
+                AND plan.observation_hash = ${pinnedObs!.contentHash}::text
+                AND (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) = ${pinnedObs!.tupleVersion}::text
+              THEN (
+                observation.cycle_id = plan.cycle_id
+                AND ${pinnedObs!.bindings!.authorityGenerationHash}::text = plan.authority_generation_hash
+                AND ${pinnedObs!.bindings!.manifestSnapshotId}::text = plan.payload->>'snapshotId'
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM jsonb_array_elements(plan.payload->'candidates') AS candidate
+                  WHERE candidate->>'status' = ${JevCandidatePlanStatus.Requested}
+                    AND NOT (${sql.json(pinnedObs!.bindings!.eligibleSymbols)}::jsonb ? (candidate->>'symbol'))
+                )
+              )
+              ELSE (
+                SELECT source."authorityGenerationHash" = plan.authority_generation_hash
+                FROM jsonb_to_record(observation.payload) AS source("authorityGenerationHash" text)
+              )
+            END AS observation_bindings_match
+          FROM jev_inference_work AS work
+          JOIN jev_batch_plans AS plan USING (batch_id)
+          JOIN intraday_candidate_observations AS observation ON observation.content_hash = plan.observation_hash
+          WHERE work.batch_id = ${plan.batchId}`
+        const planJson = JSON.stringify(claimExplain?.['QUERY PLAN'] ?? [])
+        expect(planJson).toContain('"Function Name":"jsonb_to_record"')
+        expect(planJson).toContain('"Actual Loops":0')
+
+        // Claim succeeds via pinned observation tuple version fast path.
+        const claimed = yield* work.claim(plan.batchId)
+        if (claimed === null) throw new Error('Expected durable claim')
+
+        // Tampering with jev_evaluation_requests.payload changes its MVCC tuple version so entry-inference-postgres
+        // falls back from NULL::jsonb to full payload verification and fails closed.
+        const target = requested[0]!
+        yield* sql`ALTER TABLE jev_evaluation_requests DISABLE TRIGGER jev_evaluation_requests_immutable`
+        yield* sql`UPDATE jev_evaluation_requests
+          SET payload = payload || '{"tampered":true}'::jsonb
+          WHERE request_id = ${target.requestId}`
+        yield* sql`ALTER TABLE jev_evaluation_requests ENABLE TRIGGER jev_evaluation_requests_immutable`
+        const failed = yield* evaluateAdmittedJevBatch(claimed.admission, claimed.completionSource).pipe(Effect.result)
+        expect(Result.isFailure(failed)).toBe(true)
+        expect(yield* sql`SELECT batch_id FROM jev_batch_results`).toEqual([])
+      }).pipe(Effect.provideService(JevClient, entryProviderFixture(successful)), atObservation),
+    )
+  })
+
+  test('claim() fails closed when pg_temp.intraday_candidate_observations shadows a pinned observation', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const batches = yield* JevBatchStore
+        const work = yield* JevInferenceWorkStore
+        yield* beginRecordedJevBatch(batches, plan, fixture.observation.payload, {
+          deferProviderDispatch: true,
+          sourceReference: streamingSnapshotReference(fixture.snapshot),
+        })
+        expect(getVerifiedObservationTupleForBatch(sql, plan.batchId)?.contentHash).toBe(plan.observationHash)
+        yield* sql`CREATE TEMP TABLE intraday_candidate_observations (LIKE public.intraday_candidate_observations INCLUDING DEFAULTS)`
+        yield* sql`INSERT INTO pg_temp.intraday_candidate_observations (content_hash, cycle_id, observed_at, payload)
+          SELECT content_hash, cycle_id, observed_at, payload || '{"shadowTamper":true}'::jsonb
+          FROM public.intraday_candidate_observations WHERE content_hash = ${plan.observationHash}`
+        try {
+          expect(yield* work.claim(plan.batchId).pipe(Effect.result)).toMatchObject({ _tag: 'Failure' })
+        } finally {
+          yield* sql`DROP TABLE IF EXISTS pg_temp.intraday_candidate_observations`
+        }
+      }).pipe(atObservation),
+    )
+  })
 })

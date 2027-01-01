@@ -23,6 +23,7 @@ import { verifyStagedCheckpointHandoff } from '../jev/staged-inference-cost-evid
 import * as chartStages from '../jev/staged-chart-questions'
 import { withObservedStage } from '../telemetry'
 import { compareCodePoint } from '../compare'
+import { getVerifiedRequestTuple, setVerifiedRequestTuple } from './jev-evaluation-read'
 
 const failed = (cause: unknown) =>
   operationalError({
@@ -115,37 +116,97 @@ export const makeEntryInferenceJournal = Effect.gen(function* () {
       const ids = [...new Set(requestIds)]
       const journals = new Map<string, LockedJournal>()
       if (!Arr.isArrayNonEmpty(ids)) return journals
+      const pinnedEntries = ids.flatMap((id) => {
+        const cached = getVerifiedRequestTuple(sql, id)
+        return cached === undefined ? [] : [{ request_id: id, tuple_version: cached.tupleVersion }]
+      })
+      const LockedRequestRow = Schema.Struct({
+        request_id: Sha256Schema,
+        tuple_version: Schema.String,
+        payload: Schema.NullOr(Schema.Unknown),
+        tuple_matched: Schema.Boolean,
+        public_table: Schema.Boolean,
+      })
       const requests = yield* Schema.decodeUnknownEffect(
-        Schema.Array(Schema.Struct({ request_id: Sha256Schema, payload: Schema.Unknown })),
+        Schema.Array(LockedRequestRow),
         strictParseOptions,
       )(
-        yield* sql`SELECT request_id, payload FROM jev_evaluation_requests WHERE request_id IN ${sql.in(ids)}
-          ORDER BY request_id COLLATE "C" FOR UPDATE`,
+        pinnedEntries.length === 0
+          ? yield* sql`SELECT request.request_id,
+              (request.tableoid::text || ':' || pg_relation_filenode(request.tableoid)::text || ':' || request.ctid::text || ':' || request.xmin::text || ':' || request.cmin::text) AS tuple_version,
+              request.payload,
+              false AS tuple_matched,
+              to_regclass('pg_temp.jev_evaluation_requests') IS NULL AS public_table
+            FROM jev_evaluation_requests AS request
+            WHERE request.request_id IN ${sql.in(ids)}
+            ORDER BY request.request_id COLLATE "C" FOR UPDATE`
+          : yield* sql`SELECT request.request_id,
+              (request.tableoid::text || ':' || pg_relation_filenode(request.tableoid)::text || ':' || request.ctid::text || ':' || request.xmin::text || ':' || request.cmin::text) AS tuple_version,
+              CASE
+                WHEN pinned.tuple_version IS NOT NULL
+                  AND to_regclass('pg_temp.jev_evaluation_requests') IS NULL
+                  AND (request.tableoid::text || ':' || pg_relation_filenode(request.tableoid)::text || ':' || request.ctid::text || ':' || request.xmin::text || ':' || request.cmin::text) = pinned.tuple_version
+                THEN NULL::jsonb
+                ELSE request.payload
+              END AS payload,
+              (
+                pinned.tuple_version IS NOT NULL
+                AND to_regclass('pg_temp.jev_evaluation_requests') IS NULL
+                AND (request.tableoid::text || ':' || pg_relation_filenode(request.tableoid)::text || ':' || request.ctid::text || ':' || request.xmin::text || ':' || request.cmin::text) = pinned.tuple_version
+              ) AS tuple_matched,
+              to_regclass('pg_temp.jev_evaluation_requests') IS NULL AS public_table
+            FROM jev_evaluation_requests AS request
+            LEFT JOIN jsonb_to_recordset(${sql.json(pinnedEntries)}::jsonb)
+              AS pinned(request_id text, tuple_version text)
+              ON pinned.request_id = request.request_id
+            WHERE request.request_id IN ${sql.in(ids)}
+            ORDER BY request.request_id COLLATE "C" FOR UPDATE OF request`,
       )
       if (requests.length !== ids.length) return yield* failed('A journal transition request is missing')
       const loadedRequests: JevEvaluationRequest[] = []
       for (const row of requests) {
-        const verified = verifiedByRequestId?.get(row.request_id)
         let request: JevEvaluationRequest | undefined
-        if (
-          verified !== undefined &&
-          isPreparedJevEvaluationRequestObject(verified) &&
-          verified.requestId === row.request_id
-        ) {
-          const payloadHash = canonicalHashV1Result(row.payload)
-          const verifiedHash = canonicalHashV1Result(verified)
+        if (row.tuple_matched && row.payload === null) {
+          const cached = getVerifiedRequestTuple(sql, row.request_id)
           if (
-            Result.isSuccess(payloadHash) &&
-            Result.isSuccess(verifiedHash) &&
-            payloadHash.success === verifiedHash.success
+            cached !== undefined &&
+            cached.tupleVersion === row.tuple_version &&
+            isPreparedJevEvaluationRequestObject(cached.request) &&
+            cached.request.requestId === row.request_id
           ) {
-            request = verified
+            request = cached.request
           }
         }
         if (request === undefined) {
-          request = yield* Effect.fromResult(decodeJevEvaluationRequest(row.payload))
+          if (row.payload === null) return yield* failed('A journal transition request payload is missing')
+          const verified = verifiedByRequestId?.get(row.request_id)
+          if (
+            verified !== undefined &&
+            isPreparedJevEvaluationRequestObject(verified) &&
+            verified.requestId === row.request_id
+          ) {
+            const payloadHash = canonicalHashV1Result(row.payload)
+            const verifiedHash = canonicalHashV1Result(verified)
+            if (
+              Result.isSuccess(payloadHash) &&
+              Result.isSuccess(verifiedHash) &&
+              payloadHash.success === verifiedHash.success
+            ) {
+              request = verified
+            }
+          }
+          if (request === undefined) {
+            request = yield* Effect.fromResult(decodeJevEvaluationRequest(row.payload))
+          }
+          if (request.requestId !== row.request_id) return yield* failed('A journal request differs from its row key')
+          if (row.public_table && isPreparedJevEvaluationRequestObject(request)) {
+            setVerifiedRequestTuple(sql, {
+              requestId: row.request_id,
+              tupleVersion: row.tuple_version,
+              request,
+            })
+          }
         }
-        if (request.requestId !== row.request_id) return yield* failed('A journal request differs from its row key')
         loadedRequests.push(request)
       }
       if (
