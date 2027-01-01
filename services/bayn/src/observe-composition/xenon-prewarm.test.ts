@@ -120,6 +120,7 @@ const makeSqlFixture = (options?: {
       reads++
       const call = reads
       const sessionDate = lastRangeMax >= Date.parse('2026-12-21T21:00:00Z') / 1000 ? '2026-12-22' : '2026-12-21'
+      lastRangeMax = 0
       const delay = options?.delayMs?.(call) ?? 0
       const work = Effect.gen(function* () {
         if (delay > 0) yield* Effect.sleep(delay)
@@ -136,8 +137,8 @@ const makeSqlFixture = (options?: {
     },
     {
       param: (type: string, value: unknown) => {
-        if (type === 'Array(UInt32)' && Array.isArray(value)) {
-          lastRangeMax = Math.max(...value)
+        if (type === 'UInt32' && typeof value === 'number') {
+          lastRangeMax = Math.max(lastRangeMax, value)
         }
         return { type, value }
       },

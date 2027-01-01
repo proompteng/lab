@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
-import type { ClickhouseClient } from '@effect/sql-clickhouse'
+import { ClickhouseClient } from '@effect/sql-clickhouse'
 import { Effect, Layer, Result } from 'effect'
+import { Statement, type SqlConnection } from 'effect/sql'
 
 import {
   BrokerRead,
@@ -69,23 +70,41 @@ const fixture = () => {
       ] as readonly (readonly [number, number, number, number, number, number])[],
     }))
   })
-  const windows: number[][] = []
+  const executed: { readonly sql: string; readonly params: ReadonlyArray<unknown> }[] = []
   let reads = 0
-  const sql = Object.assign(
-    (strings: TemplateStringsArray) => {
-      if (!strings.join('?').includes('FROM signal.intraday_bars_1m_v2')) return {}
+  const compiler = ClickhouseClient.makeCompiler()
+  const clickhouseParam = Statement.custom<Statement.Custom<'ClickhouseParam', string, unknown>>('ClickhouseParam')
+  const connection: SqlConnection.Connection = {
+    execute: (query, params) => {
+      executed.push({ sql: query, params })
       reads++
       return Effect.succeed([...rows].reverse())
     },
-    {
-      param: (type: string, value: unknown) => {
-        if (type === 'Array(UInt32)' && Array.isArray(value)) windows.push(value)
-        return { type, value }
-      },
+    executeRaw: (query, params) => {
+      executed.push({ sql: query, params })
+      reads++
+      return Effect.succeed([...rows].reverse())
     },
-  ) as unknown as ClickhouseClient.ClickhouseClient
+    executeStream: () => {
+      throw new Error('Unexpected executeStream')
+    },
+    executeValues: () => {
+      throw new Error('Unexpected executeValues')
+    },
+    executeValuesUnprepared: () => {
+      throw new Error('Unexpected executeValuesUnprepared')
+    },
+    executeUnprepared: (query, params) => {
+      executed.push({ sql: query, params })
+      reads++
+      return Effect.succeed([...rows].reverse())
+    },
+  }
+  const sql = Object.assign(Statement.make(Effect.succeed(connection), compiler, [], undefined), {
+    param: (type: string, value: unknown) => Statement.fragment([clickhouseParam(type, value, undefined)]),
+  }) as unknown as ClickhouseClient.ClickhouseClient
   const source = makeXenonHistorySource(sql)
-  return { source, rows, windows, reads: () => reads }
+  return { source, rows, executed, reads: () => reads }
 }
 
 test('Xenon uses the last ten regular sessions, including early closes, and reuses only the same day', async () => {
@@ -99,8 +118,25 @@ test('Xenon uses the last ten regular sessions, including early closes, and reus
   expect(first[0]?.symbols['NVDA']).toEqual({ close: 345.25, rangeBps: 154, volume: 345000 })
   expect(first.at(-1)?.symbols['NVDA']?.open).toBe(345)
   expect(first.at(-1)?.symbols['NVDA']?.closingBars).toEqual(f.rows.at(-1)?.closing_bars)
-  expect(f.windows[0]?.[1]).toBe(Date.parse('2026-11-27T14:30:00Z') / 1000)
-  expect(f.windows[1]?.[1]).toBe(Date.parse('2026-11-27T18:00:00Z') / 1000)
+  const compiled = f.executed[0]
+  expect(compiled).toBeDefined()
+  expect(compiled?.sql).toContain('AND symbol IN {p4: Array(String)}')
+  expect(compiled?.sql).not.toContain('has(')
+  expect(compiled?.sql).not.toContain('arrayExists(')
+  expect(compiled?.sql).not.toContain('arrayZip(')
+  expect(compiled?.sql).toContain('coalesce(event_ts_exact, event_ts) AS ts')
+  expect(compiled?.sql).toContain(
+    "AND coalesce(ingest_ts_exact, ingest_ts) <= fromUnixTimestamp64Milli({p5: Int64}, 'UTC')",
+  )
+  // Ten explicit RTH session windows OR'd directly on DateTime64(3) event_ts for ClickHouse KeyCondition pruning.
+  const windowClauses = compiled?.sql.match(
+    /event_ts >= fromUnixTimestamp64Milli\(\{p\d+: Int64\}, 'UTC'\) AND event_ts < fromUnixTimestamp64Milli\(\{p\d+: Int64\}, 'UTC'\)/g,
+  )
+  expect(windowClauses).toHaveLength(10)
+  // Second session (index 1: 2026-11-27 early close 09:30-13:00 ET) has exact UTC millisecond bounds.
+  // params: [feed, sourceTopic, universeId, candidateSymbols, startedAt, open0, close0, open1, close1, ...]
+  expect(compiled?.params[7]).toBe(Date.parse('2026-11-27T14:30:00Z'))
+  expect(compiled?.params[8]).toBe(Date.parse('2026-11-27T18:00:00Z'))
   await Effect.runPromise(f.source.load('2026-12-11', calendar()))
   expect(f.reads()).toBe(2)
 })
@@ -191,11 +227,13 @@ test('Xenon prewarm exposes cache lifecycle, lock-free repeat hits, coalescing, 
   expect(rolled).toHaveLength(10)
   expect(f.source.cachedSessionDate?.()).toBe('2026-12-11')
   expect(f.reads()).toBe(2)
+  expect(calendarCalls).toBe(2)
 
-  // forceRefresh re-queries and replaces cache only on complete success (fail-closed retention on error).
+  // forceRefresh re-queries ClickHouse while reusing the dedicated per-sessionDate lookback calendar cache slot.
   const refreshed = await Effect.runPromise(f.source.prewarm!('2026-12-11', trackedCalendar, { forceRefresh: true }))
   expect(refreshed.status).toBe('warmed')
   expect(f.reads()).toBe(3)
+  expect(calendarCalls).toBe(2)
   const afterRefresh = await Effect.runPromise(f.source.load('2026-12-11', trackedCalendar))
   expect(afterRefresh).not.toBe(rolled)
   expect(afterRefresh).toHaveLength(10)
@@ -207,10 +245,45 @@ test('Xenon prewarm exposes cache lifecycle, lock-free repeat hits, coalescing, 
   )
   expect(failedRefresh.operation).toBe('xenon-history')
   expect(f.reads()).toBe(4)
+  expect(calendarCalls).toBe(2)
   // Previously warmed snapshot remains intact when a forced refresh fails.
   const retained = await Effect.runPromise(f.source.load('2026-12-11', trackedCalendar))
   expect(retained).toBe(afterRefresh)
   f.rows.push(removed)
+})
+
+test('Xenon caches validated 30-day lookback calendar per sessionDate across ClickHouse retries without caching invalid calendars', async () => {
+  const f = fixture()
+  let calendarCalls = 0
+  const trackedCalendar: BrokerReadShape['marketCalendar'] = (query) => {
+    calendarCalls++
+    return calendar()(query)
+  }
+
+  // Invalid short calendar fails without populating the lookback calendar cache.
+  const shortErr = await Effect.runPromise(Effect.flip(f.source.load('2026-12-10', calendar(dates.slice(-9)))))
+  expect(shortErr.operation).toBe('xenon-history')
+  expect(f.reads()).toBe(0)
+
+  // First valid calendar fetch caches the 10 prior sessions even when ClickHouse fails; retry skips /v2/calendar.
+  const removed = f.rows.pop()
+  if (removed === undefined) throw new Error('No test rows')
+  const chFail = await Effect.runPromise(Effect.flip(f.source.load('2026-12-10', trackedCalendar)))
+  expect(chFail.operation).toBe('xenon-history')
+  expect(calendarCalls).toBe(1)
+  expect(f.reads()).toBe(1)
+
+  f.rows.push(removed)
+  const recovered = await Effect.runPromise(f.source.load('2026-12-10', trackedCalendar))
+  expect(recovered).toHaveLength(10)
+  expect(calendarCalls).toBe(1)
+  expect(f.reads()).toBe(2)
+
+  // Rolling over to a new sessionDate fetches a fresh lookback calendar.
+  const nextDay = await Effect.runPromise(f.source.load('2026-12-11', trackedCalendar))
+  expect(nextDay).toHaveLength(10)
+  expect(calendarCalls).toBe(2)
+  expect(f.reads()).toBe(3)
 })
 
 test('loadXenonHistory prefers brokerRead.projection.fresh.marketCalendar to avoid evicting the forward cache', async () => {

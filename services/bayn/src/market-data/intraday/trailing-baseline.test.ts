@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
-import type { ClickhouseClient } from '@effect/sql-clickhouse'
+import { ClickhouseClient } from '@effect/sql-clickhouse'
 import { Effect, Exit, Result, Schema } from 'effect'
+import { Statement, type SqlConnection } from 'effect/sql'
 import { TestClock } from 'effect/testing'
 
 import { IsoDateSchema } from '../../schemas'
@@ -320,7 +321,7 @@ test('makeClickhouseTrailingBaseline binds provider/feed/source_topic/finality a
   expect(acquired.inputs.adjustedDailyFallback?.dailyRows.map((row) => row.close)).toEqual([100, 100, 100, 100, 100])
   expect(acquired.completedAt >= acquired.startedAt).toBe(true)
 
-  // Both intraday queries must bind provider, feed, source_topic, and is_final = 1 before deduplication.
+  // Both intraday queries must bind provider, feed, source_topic, finality, and primary-key-prunable symbol IN.
   const intradayQueries = executed.filter((entry) => entry.sql.includes('FROM signal.intraday_bars_1m_v2'))
   expect(intradayQueries).toHaveLength(2)
   for (const entry of intradayQueries) {
@@ -328,6 +329,8 @@ test('makeClickhouseTrailingBaseline binds provider/feed/source_topic/finality a
     expect(entry.sql).toContain('feed =')
     expect(entry.sql).toContain('source_topic =')
     expect(entry.sql).toContain('is_final = 1')
+    expect(entry.sql).toContain('AND symbol IN')
+    expect(entry.sql).not.toContain('has(?, symbol)')
   }
   const fallbackQuery = executed.find((entry) => entry.sql.includes('FROM signal.adjusted_daily_bars_v2'))
   expect(fallbackQuery?.sql).toContain('adjusted_open')
@@ -335,6 +338,8 @@ test('makeClickhouseTrailingBaseline binds provider/feed/source_topic/finality a
   expect(fallbackQuery?.sql).toContain('adjusted_low')
   expect(fallbackQuery?.sql).toContain('adjusted_close')
   expect(fallbackQuery?.sql).toContain('snapshot_id =')
+  expect(fallbackQuery?.sql).toContain('AND symbol IN')
+  expect(fallbackQuery?.sql).not.toContain('has(?, symbol)')
 
   // Fallback ClickHouse errors must propagate fail-closed rather than being silently suppressed.
   failFallback = true
@@ -432,4 +437,100 @@ test('pure-ETF ClickHouse daily summary query requires session-length-aware mini
   expect(checkpointQuery?.sql).toContain('argMaxIf(close, m, m < cp)')
   const checkpointHaving = executed.find((entry) => entry.sql.includes('countIf(m < cp) > 0 AND cp <= max(m) + 1'))
   expect(checkpointHaving).toBeDefined()
+})
+
+test('makeClickhouseTrailingBaseline compiles ClickHouse symbol IN Array(String) parameters for primary-key pruning', async () => {
+  const compiled: { readonly sql: string; readonly params: ReadonlyArray<unknown> }[] = []
+  const dates = ['2026-08-26', '2026-08-27', '2026-08-28', '2026-08-31', '2026-09-01']
+  const compiler = ClickhouseClient.makeCompiler()
+  const clickhouseParam = Statement.custom<Statement.Custom<'ClickhouseParam', string, unknown>>('ClickhouseParam')
+  const run = (text: string, params: ReadonlyArray<unknown>) => {
+    compiled.push({ sql: text, params })
+    if (text.includes('FROM signal.intraday_bars_1m_v2') && text.includes('ARRAY JOIN')) {
+      return Effect.succeed(
+        dates.flatMap((d) =>
+          noiseAreaCheckpointMinutes.map((cp) => ({
+            symbol: 'QQQ',
+            session_date: d,
+            minute_from_open: cp,
+            close: 502.5,
+          })),
+        ),
+      )
+    }
+    if (text.includes('FROM signal.intraday_bars_1m_v2')) {
+      return Effect.succeed(
+        dates.map((d) => ({
+          symbol: 'QQQ',
+          session_date: d,
+          open: 500,
+          high: 505,
+          low: 495,
+          close: 500,
+        })),
+      )
+    }
+    if (text.includes('FROM signal.snapshot_manifests_v2')) {
+      return Effect.succeed([{ snapshot_id: 'snap-2026-09-01' }])
+    }
+    if (text.includes('FROM signal.adjusted_daily_bars_v2')) {
+      return Effect.succeed(
+        dates.map((d) => ({
+          symbol: 'NVDA',
+          session_date: d,
+          open: 100,
+          high: 103,
+          low: 97,
+          close: 100,
+        })),
+      )
+    }
+    return Effect.succeed([])
+  }
+  const connection: SqlConnection.Connection = {
+    execute: run,
+    executeRaw: run,
+    executeStream: () => {
+      throw new Error('Unexpected executeStream')
+    },
+    executeValues: () => {
+      throw new Error('Unexpected executeValues')
+    },
+    executeValuesUnprepared: () => {
+      throw new Error('Unexpected executeValuesUnprepared')
+    },
+    executeUnprepared: run,
+  }
+  const sql = Object.assign(Statement.make(Effect.succeed(connection), compiler, [], undefined), {
+    param: (type: string, value: unknown) => Statement.fragment([clickhouseParam(type, value, undefined)]),
+  }) as unknown as ClickhouseClient.ClickhouseClient
+
+  const service = makeClickhouseTrailingBaseline(sql)
+  const baseline = await Effect.runPromise(
+    service.load({
+      sessionDate: iso('2026-09-02'),
+      symbols: ['NVDA', 'QQQ'],
+      noiseAreaSymbols: ['QQQ'],
+      lookbackSessions: 14,
+      minimumSessions: 5,
+      sourceContract: {
+        provider: 'alpaca',
+        feed: 'iex',
+        sourceTopic: 'torghut.bars.1m.v1',
+        universeId: 'torghut-core-equity-v3',
+      },
+    }),
+  )
+  expect(baseline.symbols['QQQ']?.priorSessions).toBe(5)
+  expect(baseline.symbols['NVDA']?.priorSessions).toBe(5)
+
+  const symbolFilteredQueries = compiled.filter(
+    (entry) =>
+      entry.sql.includes('FROM signal.intraday_bars_1m_v2') || entry.sql.includes('FROM signal.adjusted_daily_bars_v2'),
+  )
+  expect(symbolFilteredQueries).toHaveLength(3)
+  for (const entry of symbolFilteredQueries) {
+    expect(entry.sql).toMatch(/AND symbol IN \{p\d+: Array\(String\)\}/)
+    expect(entry.sql).not.toMatch(/has\(\{p\d+: Array\(String\)\},\s*symbol\)/)
+  }
 })
