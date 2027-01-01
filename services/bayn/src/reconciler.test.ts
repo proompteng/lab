@@ -51,9 +51,12 @@ import { ReconciliationClock, ReconciliationError, runOnce } from './reconciler'
 import { reconciledStateHash } from './reconciliation/broker-model'
 import { decideContainment } from './reconciliation/broker-containment'
 import {
+  buildImmutableOrderTail,
   decideFillPage,
   decideOrderPage,
   decideStableHistory,
+  IMMUTABLE_ORDER_TAIL_MAX_AGE_MS,
+  isImmutableOrderTailFresh,
   makeFeePageReader,
   readBrokerSnapshotOnce,
   readStableBrokerSnapshot,
@@ -2443,4 +2446,141 @@ test('fee cursor hints overlap all five requests but cannot override a shifted o
       expect(yield* sample).toMatchObject({ _tag: 'Failure', failure: { failure: { reason: 'InvalidFeeHistory' } } })
     }).pipe((self) => provideTestLayer(self, TestClock.layer())),
   )
+})
+
+describe('immutable order tail caching', () => {
+  const makeTestOrder = (id: string, submittedMs: number, overrides: Partial<BrokerOrder> = {}): BrokerOrder => {
+    const at = new Date(submittedMs).toISOString()
+    return {
+      brokerOrderId: id,
+      clientOrderId: `client-${id}`,
+      accountId,
+      assetId: 'asset-aapl',
+      assetClass: AssetClass.UsEquity,
+      symbol: 'AAPL',
+      side: BrokerSide.Buy,
+      quantityAtoms: '1000000000',
+      filledQuantityAtoms: '0',
+      orderClass: OrderClass.Simple,
+      orderType: BrokerOrderType.Limit,
+      timeInForce: BrokerTimeInForce.Day,
+      extendedHours: false,
+      status: BrokerOrderStatus.Canceled,
+      limitPriceMicros: '100000000',
+      createdAt: at,
+      submittedAt: at,
+      updatedAt: at,
+      canceledAt: at,
+      observedAt: at,
+      ...overrides,
+    }
+  }
+
+  test('selects earliest >24h terminal page boundary, excludes open/recent boundaries, and matches full sweep hash', async () => {
+    const nowIso = '2026-12-28T20:00:00.000Z'
+    const nowMs = Date.parse(nowIso)
+    const oldMs = nowMs - 48 * 60 * 60 * 1_000
+    const recentMs = nowMs - 2 * 60 * 60 * 1_000
+
+    const orders: BrokerOrder[] = [
+      ...Array.from({ length: 10 }, (_, i) => makeTestOrder(`recent-${i}`, recentMs - i * 1_000)),
+      ...Array.from({ length: 1_200 }, (_, i) => makeTestOrder(`old-${i}`, oldMs - i * 1_000)),
+    ]
+    let requestedUntils: string[] = []
+    const read: BrokerReadShape = {
+      ...emptyRead(nowIso),
+      orders: (query) => {
+        const until = query?.until ?? nowIso
+        requestedUntils.push(until)
+        const limit = query?.limit ?? 500
+        const value = orders.filter((order) => (order.submittedAt ?? '') < until).slice(0, limit)
+        return Effect.succeed({ value, evidence: evidence(until, nowIso) })
+      },
+    }
+
+    const hints = { orders: [] as readonly string[] }
+    const full = await Effect.runPromise(
+      readBrokerSnapshotOnce(read, Effect.succeed(nowIso), undefined, undefined, hints),
+    )
+    expect(hints.orders.length).toBeGreaterThanOrEqual(2)
+
+    // Rejects when an open order sits strictly before boundary 0, selecting boundary 1 instead.
+    const openBetween = makeTestOrder('open-mid', Date.parse(hints.orders[0]!) - 10_000, {
+      status: BrokerOrderStatus.New,
+    })
+    const tailAfterOpen = buildImmutableOrderTail({
+      accountId,
+      history: full.snapshot.history.orders,
+      pageBoundaries: hints.orders,
+      openOrders: [openBetween],
+      verifiedAtIso: nowIso,
+    })
+    expect(tailAfterOpen?.anchor).toBe(hints.orders[1])
+
+    // Rejects when a recent (<24h) order sits inside the tail.
+    const tooRecentTail = buildImmutableOrderTail({
+      accountId,
+      history: full.snapshot.history.orders,
+      pageBoundaries: hints.orders,
+      openOrders: [],
+      verifiedAtIso: new Date(oldMs + 1_000).toISOString(),
+    })
+    expect(tooRecentTail).toBeUndefined()
+
+    const tail = buildImmutableOrderTail({
+      accountId,
+      history: full.snapshot.history.orders,
+      pageBoundaries: hints.orders,
+      openOrders: [],
+      verifiedAtIso: nowIso,
+    })
+    expect(tail).toBeDefined()
+    expect(tail!.anchor).toBe(hints.orders[0])
+    expect(isImmutableOrderTailFresh(tail!, nowMs)).toBe(true)
+    expect(isImmutableOrderTailFresh(tail!, nowMs + IMMUTABLE_ORDER_TAIL_MAX_AGE_MS)).toBe(false)
+
+    // Using the tail fetches only page 0 on both before and after (2 calls total) with identical hash.
+    requestedUntils = []
+    const cached = await Effect.runPromise(
+      readBrokerSnapshotOnce(
+        read,
+        Effect.succeed(nowIso),
+        undefined,
+        undefined,
+        hints,
+        undefined,
+        undefined,
+        Effect.succeed({ value: [], evidence: evidence('open', nowIso) }),
+        undefined,
+        tail,
+      ),
+    )
+    expect(requestedUntils).toHaveLength(2)
+    expect(cached.tailUsed).toBe(true)
+    expect(cached.historyHash).toBe(full.historyHash)
+    expect(cached.snapshot.history.orders.rows.map(({ value }) => value.brokerOrderId)).toEqual(
+      full.snapshot.history.orders.rows.map(({ value }) => value.brokerOrderId),
+    )
+
+    // Expired tail falls back to full pagination and refreshes every page.
+    requestedUntils = []
+    const expiredAt = new Date(nowMs + IMMUTABLE_ORDER_TAIL_MAX_AGE_MS + 1_000).toISOString()
+    const expired = await Effect.runPromise(
+      readBrokerSnapshotOnce(
+        read,
+        Effect.succeed(expiredAt),
+        undefined,
+        undefined,
+        hints,
+        undefined,
+        undefined,
+        Effect.succeed({ value: [], evidence: evidence('open-expired', expiredAt) }),
+        undefined,
+        tail,
+      ),
+    )
+    expect(expired.tailUsed).toBe(false)
+    expect(requestedUntils.length).toBeGreaterThan(2)
+    expect(expired.historyHash).toBe(full.historyHash)
+  })
 })

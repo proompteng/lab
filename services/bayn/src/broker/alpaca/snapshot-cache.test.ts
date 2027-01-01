@@ -3313,7 +3313,8 @@ test('retains order pagination hints through pending fees and session replacemen
         retryable: true,
         message: 'fourth page unavailable',
       })
-      const failure = yield* runCapture(6, nextCapture, {
+      const failureCapture = yield* makeBrokerObservationCapture(pages)
+      const failure = yield* runCapture(6, failureCapture, {
         ...replacement,
         orders: (query) =>
           query?.status === OrderCollection.All && ++requests === 4 ? Effect.fail(unavailable) : read.orders(query),
@@ -4797,6 +4798,227 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
           AssetReadPurpose.ExecutionAuthorization,
         ])
       }).pipe(Effect.provideService(BrokerObservations, fakeObservations), Effect.provide(TestClock.layer())),
+    )
+  })
+
+  test('caches settled >24h terminal order tail across generation gaps, expires at 10m, and clears on failure', async () => {
+    const nowIso = '2026-12-28T20:00:00.000Z'
+    const nowMs = Date.parse(nowIso)
+    const oldBaseMs = nowMs - 48 * 60 * 60 * 1_000
+    const recentBaseMs = nowMs - 5 * 60 * 1_000
+    const template = observedBrokerSnapshotFixture(accountId, nowIso, new Date(oldBaseMs).toISOString())
+    const baseOrder = template.snapshot.history.orders.rows[0]?.value
+    if (baseOrder === undefined) throw new Error('expected base order fixture')
+    const makeTerminal = (id: string, submittedMs: number, overrides: Partial<Order> = {}): Order => {
+      const at = new Date(submittedMs).toISOString()
+      return {
+        ...baseOrder,
+        brokerOrderId: id,
+        clientOrderId: `client-${id}`,
+        status: OrderStatus.Canceled,
+        quantityAtoms: '1000000000',
+        filledQuantityAtoms: '0',
+        createdAt: at,
+        submittedAt: at,
+        updatedAt: at,
+        canceledAt: at,
+        observedAt: at,
+        ...overrides,
+      }
+    }
+    const {
+      filledAt: _f,
+      filledAveragePriceMicros: _fp,
+      canceledAt: _c,
+      ...baseWithoutTerminal
+    } = makeTerminal('seed', oldBaseMs)
+    const priorStop: Order = {
+      ...baseWithoutTerminal,
+      brokerOrderId: 'hist-replaced-stop',
+      clientOrderId: 'client-hist-replaced-stop',
+      parentBrokerOrderId: 'hist-parent',
+      side: OrderSide.Sell,
+      orderClass: OrderClass.Simple,
+      orderType: OrderType.StopLimit,
+      status: OrderStatus.Replaced,
+      stopPriceMicros: '100000000',
+      limitPriceMicros: '99900000',
+      replacedBy: 'hist-replacement-stop',
+      replacedAt: new Date(oldBaseMs - 602_000).toISOString(),
+      createdAt: new Date(oldBaseMs - 603_000).toISOString(),
+      submittedAt: new Date(oldBaseMs - 603_000).toISOString(),
+      updatedAt: new Date(oldBaseMs - 602_000).toISOString(),
+    }
+    const replacementStop: Order = {
+      ...baseWithoutTerminal,
+      brokerOrderId: 'hist-replacement-stop',
+      clientOrderId: 'client-hist-replacement-stop',
+      parentBrokerOrderId: 'hist-parent',
+      side: OrderSide.Sell,
+      orderClass: OrderClass.Simple,
+      orderType: OrderType.StopLimit,
+      status: OrderStatus.Canceled,
+      stopPriceMicros: '101000000',
+      limitPriceMicros: '100900000',
+      replaces: priorStop.brokerOrderId,
+      canceledAt: new Date(oldBaseMs - 601_000).toISOString(),
+      createdAt: new Date(oldBaseMs - 602_000).toISOString(),
+      submittedAt: new Date(oldBaseMs - 602_000).toISOString(),
+      updatedAt: new Date(oldBaseMs - 601_000).toISOString(),
+    }
+    const takeProfitLeg: Order = {
+      ...baseWithoutTerminal,
+      brokerOrderId: 'hist-take-profit',
+      clientOrderId: 'client-hist-take-profit',
+      parentBrokerOrderId: 'hist-parent',
+      side: OrderSide.Sell,
+      orderClass: OrderClass.Simple,
+      orderType: OrderType.Limit,
+      status: OrderStatus.Canceled,
+      limitPriceMicros: '120000000',
+      canceledAt: new Date(oldBaseMs - 601_000).toISOString(),
+      createdAt: new Date(oldBaseMs - 600_000).toISOString(),
+      submittedAt: new Date(oldBaseMs - 600_000).toISOString(),
+      updatedAt: new Date(oldBaseMs - 601_000).toISOString(),
+    }
+    const tailParent: Order = {
+      ...makeTerminal('hist-parent', oldBaseMs - 600_000),
+      side: OrderSide.Buy,
+      orderClass: OrderClass.Bracket,
+      legs: [takeProfitLeg, replacementStop],
+    }
+    const orders: Order[] = [
+      ...Array.from({ length: 10 }, (_, i) => makeTerminal(`recent-${i}`, recentBaseMs - i * 1_000)),
+      ...Array.from({ length: 1_200 }, (_, i) =>
+        i === 600 ? tailParent : makeTerminal(`old-${i}`, oldBaseMs - i * 1_000),
+      ),
+    ]
+    const source = fixture({ orders, fills: [], fees: [] })
+    let allOrdersCalls = 0
+    let orderByIdCalls = 0
+    const feeKey = Result.getOrThrow(
+      decodeFeeActivityWitness({
+        activity_type: 'FEE',
+        ref_id: 'tail-fee',
+        status: 'executed',
+        currency: 'USD',
+        net_amount: '-0.01',
+        details: { system_date: '2026-12-28' },
+      }),
+    ).key
+    const feeCounts = new Map([[feeKey, 1]])
+    const fees: FeeActivity[] = [{ accountId, activityId: 'tail-fee', date: '2026-12-28', netAmountMicros: '-10000' }]
+    const readWithFees = fixture({ orders, fills: [], fees })
+    const read: BrokerReadShape = {
+      ...readWithFees.read,
+      orders: (query) =>
+        Effect.gen(function* () {
+          if (query?.status === OrderCollection.All) allOrdersCalls += 1
+          const res = yield* readWithFees.read.orders(query)
+          if (query?.status !== OrderCollection.All) return res
+          const filtered = orders
+            .filter((row) => query.until === undefined || (row.submittedAt ?? '') < query.until)
+            .slice(0, query.limit)
+            .map((row) => ({ ...row, observedAt: res.evidence.observedAt }))
+          return {
+            value: filtered,
+            evidence: { ...res.evidence, contentHash: Result.getOrThrow(canonicalHashV1Result(filtered)) },
+          }
+        }),
+      orderById: (id) =>
+        Effect.gen(function* () {
+          if (id === priorStop.brokerOrderId) orderByIdCalls += 1
+          const observedAt = yield* currentUtcInstant
+          const value = { ...priorStop, observedAt }
+          return {
+            value,
+            evidence: {
+              requestId: `direct-${id}`,
+              status: 200,
+              observedAt,
+              contentHash: Result.getOrThrow(canonicalHashV1Result(value)),
+            },
+          }
+        }),
+      accountActivity: currentUtcInstant.pipe(
+        Effect.map((observedAt) => ({
+          version: 'v1',
+          feeVersion: 'fee-v1',
+          fills: [],
+          feeCounts,
+          evidence: { status: 200, requestId: 'stream', contentHash: '0'.repeat(64), observedAt },
+        })),
+      ),
+    }
+
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs)
+        const pages = makeBrokerPageHints()
+        const capture = yield* makeBrokerObservationCapture(pages)
+
+        // Capture 1: full sweep across 3 pages (before + after = 6 orders calls + 2 orderById calls for priorStop).
+        const first = yield* capture(read, { generation: 1, startedAt: yield* currentUtcInstant }, 15_000)
+        expect(first.snapshot.history.orders.rows).toHaveLength(1_211)
+        expect(allOrdersCalls).toBe(6)
+        expect(orderByIdCalls).toBe(2)
+
+        // Capture 2 (continuous): uses previous + immutableTail -> only 1 page read, 0 orderById calls.
+        allOrdersCalls = 0
+        orderByIdCalls = 0
+        yield* TestClock.adjust(1_000)
+        const second = yield* capture(read, { generation: 2, startedAt: yield* currentUtcInstant }, 15_000)
+        expect(second.snapshot.history.orders.rows).toHaveLength(1_211)
+        expect(allOrdersCalls).toBe(1)
+        expect(orderByIdCalls).toBe(0)
+
+        // Capture 4 (generation gap!): clears verifiedFees AND previous, but keeps immutableTail!
+        // before page 0 + after page 0 = 2 orders calls (instead of 6), 0 orderById calls, 1 REST fee read.
+        allOrdersCalls = 0
+        orderByIdCalls = 0
+        const feesBeforeGap = readWithFees.calls.filter((call) => call === 'fees').length
+        yield* TestClock.adjust(1_000)
+        const afterGap = yield* capture(read, { generation: 4, startedAt: yield* currentUtcInstant }, 15_000)
+        expect(afterGap.snapshot.history.orders.rows).toHaveLength(1_211)
+        expect(allOrdersCalls).toBe(2)
+        expect(orderByIdCalls).toBe(0)
+        expect(readWithFees.calls.filter((call) => call === 'fees').length).toBe(feesBeforeGap + 1)
+
+        // After 10 minutes: immutableTail expires and triggers a full audit sweep (6 orders + 2 orderById).
+        allOrdersCalls = 0
+        orderByIdCalls = 0
+        yield* TestClock.adjust(10 * 60 * 1_000)
+        const audited = yield* capture(read, { generation: 6, startedAt: yield* currentUtcInstant }, 15_000)
+        expect(audited.snapshot.history.orders.rows).toHaveLength(1_211)
+        expect(allOrdersCalls).toBe(6)
+        expect(orderByIdCalls).toBe(2)
+
+        // Failure wipes immutableTail so the following capture performs a full sweep.
+        readWithFees.failAccount(
+          new BrokerReadError({
+            operation: 'account',
+            kind: BrokerReadErrorKind.Transport,
+            retryable: true,
+            message: 'synthetic failure',
+          }),
+        )
+        yield* TestClock.adjust(1_000)
+        expect(
+          Result.isFailure(
+            yield* capture(read, { generation: 8, startedAt: yield* currentUtcInstant }, 15_000).pipe(Effect.result),
+          ),
+        ).toBe(true)
+        readWithFees.failAccount(undefined)
+
+        allOrdersCalls = 0
+        orderByIdCalls = 0
+        yield* TestClock.adjust(1_000)
+        const recovered = yield* capture(read, { generation: 10, startedAt: yield* currentUtcInstant }, 15_000)
+        expect(recovered.snapshot.history.orders.rows).toHaveLength(1_211)
+        expect(allOrdersCalls).toBe(6)
+        expect(orderByIdCalls).toBe(2)
+        expect(source.calls.length).toBeGreaterThanOrEqual(0)
+      }),
     )
   })
 })

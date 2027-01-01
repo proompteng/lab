@@ -351,12 +351,198 @@ const normalizeValidatedOrderTimes = (
     return times
   })
 
+export const IMMUTABLE_ORDER_TAIL_SETTLE_AGE_MS = 24 * 60 * 60 * 1_000
+export const IMMUTABLE_ORDER_TAIL_MAX_AGE_MS = 10 * 60 * 1_000
+
+export interface ImmutableOrderTail {
+  readonly accountId: string
+  readonly anchor: string
+  readonly normalizedAnchor: string
+  readonly rows: readonly Observed<BrokerOrder>[]
+  readonly rowIds: ReadonlySet<string>
+  readonly replacedPredecessors: ReadonlyMap<string, Observed<BrokerOrder>>
+  readonly verifiedAtMs: number
+}
+
+const isTerminalContractStatus = (status: OrderStatus): boolean =>
+  status === OrderStatus.Filled ||
+  status === OrderStatus.Canceled ||
+  status === OrderStatus.Expired ||
+  status === OrderStatus.Rejected ||
+  status === OrderStatus.Replaced
+
+const isTimestampStrictlyBefore = (value: string | undefined, cutoffMs: number): boolean => {
+  if (value === undefined) return true
+  const parsed = Date.parse(value)
+  return Number.isFinite(parsed) && parsed < cutoffMs
+}
+
+const isSettledTerminalOrder = (order: BrokerOrder, cutoffMs: number): boolean => {
+  if (!isTerminalContractStatus(alpacaOrderStatusToContract(order.status))) return false
+  if (order.submittedAt === undefined) return false
+  if (
+    !isTimestampStrictlyBefore(order.submittedAt, cutoffMs) ||
+    !isTimestampStrictlyBefore(order.createdAt, cutoffMs) ||
+    !isTimestampStrictlyBefore(order.updatedAt, cutoffMs) ||
+    !isTimestampStrictlyBefore(order.filledAt, cutoffMs) ||
+    !isTimestampStrictlyBefore(order.canceledAt, cutoffMs) ||
+    !isTimestampStrictlyBefore(order.expiredAt, cutoffMs) ||
+    !isTimestampStrictlyBefore(order.failedAt, cutoffMs) ||
+    !isTimestampStrictlyBefore(order.replacedAt, cutoffMs)
+  ) {
+    return false
+  }
+  for (const leg of order.legs ?? []) {
+    if (!isSettledTerminalOrder(leg, cutoffMs)) return false
+  }
+  return true
+}
+
+const isVerifiedReplacedStop = (prior: BrokerOrder, id: string, successor: BrokerOrder): boolean =>
+  prior.brokerOrderId === id &&
+  prior.replacedBy === successor.brokerOrderId &&
+  alpacaOrderStatusToContract(prior.status) === OrderStatus.Replaced &&
+  alpacaOrderTypeToContract(prior.orderType) === OrderType.StopLimit &&
+  prior.legs === undefined &&
+  prior.filledQuantityAtoms === '0' &&
+  prior.accountId === successor.accountId &&
+  prior.assetId === successor.assetId &&
+  prior.symbol === successor.symbol &&
+  prior.side === successor.side &&
+  (prior.parentBrokerOrderId === undefined || prior.parentBrokerOrderId === successor.parentBrokerOrderId)
+
+export const isImmutableOrderTailFresh = (tail: ImmutableOrderTail, nowMs: number): boolean =>
+  Number.isFinite(nowMs) && nowMs >= tail.verifiedAtMs && nowMs - tail.verifiedAtMs < IMMUTABLE_ORDER_TAIL_MAX_AGE_MS
+
+export const buildImmutableOrderTail = (input: {
+  readonly accountId: string
+  readonly history: OrderRead
+  readonly pageBoundaries: readonly string[]
+  readonly openOrders: readonly BrokerOrder[]
+  readonly verifiedAtIso: string
+  readonly settleAgeMs?: number
+}): ImmutableOrderTail | undefined => {
+  const verifiedAtMs = Date.parse(input.verifiedAtIso)
+  const settleAgeMs = input.settleAgeMs ?? IMMUTABLE_ORDER_TAIL_SETTLE_AGE_MS
+  if (!Number.isFinite(verifiedAtMs) || !Number.isFinite(settleAgeMs) || settleAgeMs < 0) return undefined
+  if (input.pageBoundaries.length === 0) return undefined
+  const cutoffMs = verifiedAtMs - settleAgeMs
+
+  const openNormalizedTimes: string[] = []
+  for (const order of input.openOrders) {
+    if (order.submittedAt === undefined) return undefined
+    const normalized = normalizeTimestamp('order-timestamp', order.brokerOrderId, order.submittedAt)
+    if (Result.isFailure(normalized)) return undefined
+    openNormalizedTimes.push(normalized.success)
+  }
+
+  const rowNormalizedTimes: string[] = []
+  const rowIndexById = new Map<string, number>()
+  const replacedBySuccessor = new Map<string, string>()
+  for (let i = 0; i < input.history.rows.length; i += 1) {
+    const row = input.history.rows[i]!
+    const submittedAt = row.value.submittedAt
+    if (submittedAt === undefined) return undefined
+    const normalized = normalizeTimestamp('order-timestamp', row.value.brokerOrderId, submittedAt)
+    if (Result.isFailure(normalized)) return undefined
+    if (rowIndexById.has(row.value.brokerOrderId)) return undefined
+    rowNormalizedTimes.push(normalized.success)
+    rowIndexById.set(row.value.brokerOrderId, i)
+    for (const leg of row.value.legs ?? []) {
+      if (alpacaOrderTypeToContract(leg.orderType) === OrderType.StopLimit && leg.replaces !== undefined) {
+        replacedBySuccessor.set(leg.brokerOrderId, leg.replaces)
+      }
+    }
+  }
+
+  for (const anchor of input.pageBoundaries) {
+    const anchorMs = Date.parse(anchor)
+    if (!Number.isFinite(anchorMs) || anchorMs >= cutoffMs) continue
+    const normalizedAnchorResult = normalizeTimestamp('order-timestamp', 'tail-anchor', anchor)
+    if (Result.isFailure(normalizedAnchorResult)) continue
+    const normalizedAnchor = normalizedAnchorResult.success
+    if (openNormalizedTimes.some((time) => time < normalizedAnchor)) continue
+
+    const tailPredecessorIds = new Set<string>()
+    const queue: string[] = []
+    for (let i = 0; i < input.history.rows.length; i += 1) {
+      if (rowNormalizedTimes[i]! >= normalizedAnchor) continue
+      const row = input.history.rows[i]!
+      for (const leg of row.value.legs ?? []) {
+        if (alpacaOrderTypeToContract(leg.orderType) === OrderType.StopLimit && leg.replaces !== undefined) {
+          if (!tailPredecessorIds.has(leg.replaces)) {
+            tailPredecessorIds.add(leg.replaces)
+            queue.push(leg.replaces)
+          }
+        }
+      }
+    }
+    let predecessorInvalid = false
+    while (queue.length > 0) {
+      const predId = queue.pop()!
+      const predIdx = rowIndexById.get(predId)
+      if (predIdx === undefined) {
+        predecessorInvalid = true
+        break
+      }
+      if (rowNormalizedTimes[predIdx]! >= normalizedAnchor) {
+        predecessorInvalid = true
+        break
+      }
+      const predOrder = input.history.rows[predIdx]!.value
+      if (predOrder.replaces !== undefined && !tailPredecessorIds.has(predOrder.replaces)) {
+        tailPredecessorIds.add(predOrder.replaces)
+        queue.push(predOrder.replaces)
+      }
+    }
+    if (predecessorInvalid) continue
+
+    const tailRows: Observed<BrokerOrder>[] = []
+    const rowIds = new Set<string>()
+    const replacedPredecessors = new Map<string, Observed<BrokerOrder>>()
+    let allSettled = true
+    for (let i = 0; i < input.history.rows.length; i += 1) {
+      const row = input.history.rows[i]!
+      const id = row.value.brokerOrderId
+      if (rowNormalizedTimes[i]! < normalizedAnchor || tailPredecessorIds.has(id)) {
+        if (row.value.accountId !== input.accountId || !isSettledTerminalOrder(row.value, cutoffMs)) {
+          allSettled = false
+          break
+        }
+        tailRows.push(row)
+        rowIds.add(id)
+        if (
+          alpacaOrderStatusToContract(row.value.status) === OrderStatus.Replaced &&
+          alpacaOrderTypeToContract(row.value.orderType) === OrderType.StopLimit &&
+          row.value.legs === undefined &&
+          row.value.filledQuantityAtoms === '0'
+        ) {
+          replacedPredecessors.set(id, row)
+        }
+      }
+    }
+    if (!allSettled || tailRows.length === 0) continue
+
+    return Object.freeze({
+      accountId: input.accountId,
+      anchor,
+      normalizedAnchor,
+      rows: Object.freeze(tailRows),
+      rowIds,
+      replacedPredecessors,
+      verifiedAtMs,
+    })
+  }
+  return undefined
+}
+
 // Nested order pages can expose only the successor. Complete each history cut before hashing
 // it, keeping the replaced stop's own broker evidence separate from the parent page.
 const readMissingStopPredecessors = (
   rows: readonly Observed<BrokerOrder>[],
   listed: ReadonlySet<string>,
   orderById: BrokerReadShape['orderById'],
+  cachedPredecessors?: ReadonlyMap<string, Observed<BrokerOrder>>,
 ) =>
   Effect.gen(function* () {
     const missing = new Map<string, BrokerOrder>()
@@ -382,21 +568,12 @@ const readMissingStopPredecessors = (
       missing,
       ([id, successor]) =>
         Effect.gen(function* () {
+          const cached = cachedPredecessors?.get(id)
+          if (cached !== undefined && isVerifiedReplacedStop(cached.value, id, successor)) {
+            return cached
+          }
           const response = yield* orderById(id)
-          const prior = response.value
-          if (
-            prior.brokerOrderId !== id ||
-            prior.replacedBy !== successor.brokerOrderId ||
-            alpacaOrderStatusToContract(prior.status) !== OrderStatus.Replaced ||
-            alpacaOrderTypeToContract(prior.orderType) !== OrderType.StopLimit ||
-            prior.legs !== undefined ||
-            prior.filledQuantityAtoms !== '0' ||
-            prior.accountId !== successor.accountId ||
-            prior.assetId !== successor.assetId ||
-            prior.symbol !== successor.symbol ||
-            prior.side !== successor.side ||
-            (prior.parentBrokerOrderId !== undefined && prior.parentBrokerOrderId !== successor.parentBrokerOrderId)
-          )
+          if (!isVerifiedReplacedStop(response.value, id, successor))
             return yield* validationFailure('UnexpectedOrderEvent', 'Unverified replaced stop readback')
           return response
         }),
@@ -414,28 +591,66 @@ const readOrderPages = (
   pages: OrderPageHints,
   prefetchHead: boolean,
   useHeadAnchor = false,
+  immutableTail?: ImmutableOrderTail,
+  cachedPredecessors?: ReadonlyMap<string, Observed<BrokerOrder>>,
 ): Effect.Effect<
   {
     readonly history: OrderRead
     readonly recentOrders: ReadResult<readonly BrokerOrder[]>
     readonly missingPredecessorReads: number
+    readonly orderPageReads: number
+    readonly tailUsed: boolean
   },
   BrokerReadError | ReconciliationError
 > =>
   Effect.gen(function* () {
     const limit = ordersPageSize
-    const fetchPage = (cursor: string | undefined) =>
-      read.orders({
+    let orderPageReads = 0
+    const fetchPage = (cursor: string | undefined) => {
+      orderPageReads += 1
+      return read.orders({
         status: OrderCollection.All,
         direction: SortDirection.Descending,
         limit,
         until: cursor ?? until,
       })
+    }
 
     const rows: Observed<BrokerOrder>[] = []
     const ids = new Set<string>()
     let observedAt: string | undefined
     const cursors: string[] = []
+    let tailUsed = false
+
+    const hints = pages.orders
+    const tailStopIndex =
+      immutableTail !== undefined && isImmutableOrderTailFresh(immutableTail, Date.parse(until))
+        ? hints.indexOf(immutableTail.anchor)
+        : -1
+    const tailActive = tailStopIndex >= 0 && immutableTail !== undefined
+    const activeHints = tailActive ? hints.slice(0, tailStopIndex) : hints
+
+    const spliceImmutableTail = (validated: ValidatedOrderPage, retainCount: number) => {
+      if (immutableTail === undefined) return Effect.succeed(undefined as string | undefined)
+      observedAt = validated.observedAt
+      for (let index = 0; index < retainCount; index += 1) {
+        const row = validated.rows[index]!
+        if (immutableTail.rowIds.has(row.value.brokerOrderId)) {
+          return Effect.fail(paginationFailure('DuplicateOrder', `duplicate Alpaca order ${row.value.brokerOrderId}`))
+        }
+        rows.push(row)
+        ids.add(row.value.brokerOrderId)
+      }
+      for (const tailRow of immutableTail.rows) {
+        rows.push(tailRow)
+        ids.add(tailRow.value.brokerOrderId)
+        if (observedAt === undefined || tailRow.evidence.observedAt > observedAt) {
+          observedAt = tailRow.evidence.observedAt
+        }
+      }
+      tailUsed = true
+      return Effect.succeed(undefined as string | undefined)
+    }
 
     const retainValidated = (validated: ValidatedOrderPage, count: number, nextCursor: string | undefined) => {
       observedAt = validated.observedAt
@@ -449,11 +664,23 @@ const readOrderPages = (
     }
 
     const applyPage = (page: ReadResult<readonly BrokerOrder[]>, cursor: string | undefined) =>
-      Effect.fromResult(validateOrderPage((id) => ids.has(id), cursor, cursor, observedAt, limit, page)).pipe(
-        Effect.map((validated) => retainValidated(validated, validated.retainedCount, validated.nextCursor)),
-      )
+      Effect.gen(function* () {
+        const validated = yield* Effect.fromResult(
+          validateOrderPage((id) => ids.has(id), cursor, cursor, observedAt, limit, page),
+        )
+        if (tailActive && immutableTail !== undefined && !validated.complete) {
+          if (validated.nextCursor === immutableTail.anchor) {
+            return yield* spliceImmutableTail(validated, validated.retainedCount)
+          }
+          const normalizedTimes = yield* Effect.fromResult(normalizeValidatedOrderTimes(validated.rows))
+          const spliceIndex = normalizedTimes.findIndex((time) => time < immutableTail.normalizedAnchor)
+          if (spliceIndex >= 0) {
+            return yield* spliceImmutableTail(validated, spliceIndex)
+          }
+        }
+        return retainValidated(validated, validated.retainedCount, validated.nextCursor)
+      })
 
-    const hints = pages.orders
     const applyHeadPage = (page: ReadResult<readonly BrokerOrder[]>) =>
       Effect.gen(function* () {
         const validated = yield* Effect.fromResult(
@@ -463,6 +690,15 @@ const readOrderPages = (
           return retainValidated(validated, validated.retainedCount, undefined)
         }
         const normalizedTimes = yield* Effect.fromResult(normalizeValidatedOrderTimes(validated.rows))
+        if (tailActive && immutableTail !== undefined) {
+          if (validated.nextCursor === immutableTail.anchor) {
+            return yield* spliceImmutableTail(validated, validated.retainedCount)
+          }
+          const tailSpliceIndex = normalizedTimes.findIndex((time) => time < immutableTail.normalizedAnchor)
+          if (tailSpliceIndex > 0) {
+            return yield* spliceImmutableTail(validated, tailSpliceIndex)
+          }
+        }
         const anchor0 = hints[0]
         if (anchor0 !== undefined) {
           const normalizedAnchor0 = yield* Effect.fromResult(normalizeTimestamp('order-timestamp', 'anchor-0', anchor0))
@@ -502,7 +738,7 @@ const readOrderPages = (
           }
           return next
         })
-      const lookahead = prefetchHead ? hints.slice(0, orderPageConcurrency - 1) : []
+      const lookahead = prefetchHead ? activeHints.slice(0, orderPageConcurrency - 1) : []
       const first = yield* lookahead.length === 0
         ? Effect.gen(function* () {
             const head = yield* fetchPage(undefined)
@@ -519,10 +755,10 @@ const readOrderPages = (
       let cursor = first.next
       for (
         let offset = lookahead.length;
-        cursor !== undefined && cursor === hints[offset];
+        cursor !== undefined && cursor === activeHints[offset];
         offset += orderPageConcurrency
       ) {
-        const batch = hints.slice(offset, offset + orderPageConcurrency)
+        const batch = activeHints.slice(offset, offset + orderPageConcurrency)
         cursor = yield* Effect.scoped(
           Effect.flatMap(Effect.forEach(batch, start), (prefetched) => consume(batch, cursor, prefetched)),
         )
@@ -532,11 +768,18 @@ const readOrderPages = (
     }).pipe(
       Effect.onExit((exit) =>
         Effect.sync(() => {
+          if (tailUsed && immutableTail !== undefined) {
+            if (Exit.isSuccess(exit)) {
+              const idx = hints.indexOf(immutableTail.anchor)
+              if (idx >= 0) pages.orders = [...cursors, ...hints.slice(idx)]
+            }
+            return
+          }
           if (Exit.isSuccess(exit) || cursors.some((cursor, i) => cursor !== hints[i])) pages.orders = cursors
         }),
       ),
     )
-    const missingPredecessors = yield* readMissingStopPredecessors(rows, ids, read.orderById)
+    const missingPredecessors = yield* readMissingStopPredecessors(rows, ids, read.orderById, cachedPredecessors)
     for (const prior of missingPredecessors) {
       rows.push(prior)
       if (observedAt === undefined || prior.evidence.observedAt > observedAt) observedAt = prior.evidence.observedAt
@@ -545,6 +788,8 @@ const readOrderPages = (
       history: { rows, observedAt: observedAt ?? firstPage.evidence.observedAt },
       recentOrders: { value: firstPage.value.slice(0, 1), evidence: firstPage.evidence },
       missingPredecessorReads: missingPredecessors.length,
+      orderPageReads,
+      tailUsed,
     }
   })
 
@@ -672,10 +917,20 @@ const readHistory = (
   readFees: Effect.Effect<readonly Observed<FeeActivity>[], BrokerReadError | ReconciliationError>,
   prefetchOrderHead = false,
   useOrderHeadAnchor = false,
+  immutableTail?: ImmutableOrderTail,
+  cachedPredecessors?: ReadonlyMap<string, Observed<BrokerOrder>>,
 ) =>
   Effect.all(
     {
-      orders: readOrderPages(read, until, pages, prefetchOrderHead, useOrderHeadAnchor),
+      orders: readOrderPages(
+        read,
+        until,
+        pages,
+        prefetchOrderHead,
+        useOrderHeadAnchor,
+        immutableTail,
+        cachedPredecessors,
+      ),
       activities:
         paperActivities === undefined
           ? Effect.all({ fills: readFillPages(read, until), fees: readFees }, { concurrency: 2 }).pipe(
@@ -712,6 +967,8 @@ const readHistory = (
       recentFills: fills.recentFills,
       pendingCashFeeCount,
       missingPredecessorReads: orders.missingPredecessorReads,
+      orderPageReads: orders.orderPageReads,
+      tailUsed: orders.tailUsed,
       fillPageReads: fills.pageReads,
     })),
   )
@@ -977,6 +1234,7 @@ interface BrokerSnapshotCapture {
   readonly recentFills: ReadResult<FillActivityPage>
   readonly pendingCashFeeCount: number
   readonly historyHash: string
+  readonly tailUsed: boolean
 }
 
 export function readBrokerSnapshotOnce(
@@ -998,6 +1256,7 @@ export function readBrokerSnapshotOnce(
   readFees: Effect.Effect<readonly Observed<FeeActivity>[], BrokerReadError | ReconciliationError> | undefined,
   readOpenOrders: Effect.Effect<ReadResult<readonly BrokerOrder[]>, BrokerReadError>,
   canSlideHistory?: (estimatedAdditionalReads: number) => Effect.Effect<boolean, BrokerReadError>,
+  immutableTail?: ImmutableOrderTail,
 ): Effect.Effect<
   BrokerSnapshotCapture & { readonly openOrders: ReadResult<readonly BrokerOrder[]> },
   BrokerReadError | ReconciliationError
@@ -1015,6 +1274,7 @@ export function readBrokerSnapshotOnce(
   > = makeFeePageReader()(read),
   readOpenOrders?: Effect.Effect<ReadResult<readonly BrokerOrder[]>, BrokerReadError>,
   canSlideHistory?: (estimatedAdditionalReads: number) => Effect.Effect<boolean, BrokerReadError>,
+  immutableTail?: ImmutableOrderTail,
 ) {
   return Effect.gen(function* () {
     const readBracketSnapshot = () =>
@@ -1027,12 +1287,15 @@ export function readBrokerSnapshotOnce(
     const beforeUntil = yield* now
     let before: BrokerHistory
     const pages = pageHints ?? { orders: [] }
+    const sweepPredecessors: ReadonlyMap<string, Observed<BrokerOrder>> | undefined =
+      immutableTail?.replacedPredecessors
     let beforeHash: string | undefined
+    let beforeTailUsed = false
     if (previous !== undefined) {
       before = previous
       beforeHash = previousHistoryHash
     } else {
-      before = (yield* readHistory(
+      const beforeRead = yield* readHistory(
         read,
         beforeUntil,
         paperActivities,
@@ -1040,13 +1303,27 @@ export function readBrokerSnapshotOnce(
         readFees,
         pages.orders.length > 0,
         pageHints !== undefined,
-      )).history
+        immutableTail,
+        sweepPredecessors,
+      )
+      before = beforeRead.history
+      beforeTailUsed = beforeRead.tailUsed
     }
     const { account, positions, ...extra } = yield* readBracketSnapshot()
     const afterUntil = yield* now
     // The before evidence, freshly read or retained by the owner, established these boundaries.
     // Overlap the after head with the hinted pages, then verify the entire chain independently.
-    const after = yield* readHistory(read, afterUntil, paperActivities, pages, readFees, true, pageHints !== undefined)
+    const after = yield* readHistory(
+      read,
+      afterUntil,
+      paperActivities,
+      pages,
+      readFees,
+      true,
+      pageHints !== undefined,
+      immutableTail,
+      sweepPredecessors,
+    )
     const stable = yield* decideStableHistoryWithHashEffect(before, after.history, beforeHash).pipe(Effect.result)
     if (Result.isSuccess(stable)) {
       const { history, historyHash } = stable.success
@@ -1058,6 +1335,7 @@ export function readBrokerSnapshotOnce(
         recentFills: after.recentFills,
         pendingCashFeeCount: after.pendingCashFeeCount,
         historyHash,
+        tailUsed: beforeTailUsed || after.tailUsed,
         ...extra,
       }
     }
@@ -1068,8 +1346,7 @@ export function readBrokerSnapshotOnce(
       stable.failure.failure.reason === 'HistoryChanged'
     const estimatedSlideReads =
       (readOpenOrders === undefined ? 2 : 3) +
-      pages.orders.length +
-      1 +
+      after.orderPageReads +
       after.missingPredecessorReads +
       (paperActivities?._tag === 'Complete'
         ? 0
@@ -1091,6 +1368,8 @@ export function readBrokerSnapshotOnce(
       readFees,
       true,
       pageHints !== undefined,
+      immutableTail,
+      sweepPredecessors,
     )
     const { history, historyHash } = yield* decideStableHistoryWithHashEffect(
       after.history,
@@ -1103,6 +1382,7 @@ export function readBrokerSnapshotOnce(
       recentFills: slidAfter.recentFills,
       pendingCashFeeCount: slidAfter.pendingCashFeeCount,
       historyHash,
+      tailUsed: beforeTailUsed || after.tailUsed || slidAfter.tailUsed,
       ...slidExtra,
     }
   })

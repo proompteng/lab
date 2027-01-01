@@ -1,8 +1,15 @@
 import { isDeepStrictEqual } from 'node:util'
 import { Config, DateTime, Effect, Exit, Result, Schema, Semaphore } from 'effect'
 
-import { makeFeePageReader, readBrokerSnapshotOnce } from '../../reconciliation/broker-history'
 import {
+  buildImmutableOrderTail,
+  isImmutableOrderTailFresh,
+  makeFeePageReader,
+  readBrokerSnapshotOnce,
+  type ImmutableOrderTail,
+} from '../../reconciliation/broker-history'
+import {
+  normalizeTimestamp,
   ordersPageSize,
   snapshotFailure,
   type SnapshotFailureReason,
@@ -685,9 +692,29 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
       }
     | undefined
   let verifiedFees: { readonly feeVersion: string; readonly rows: readonly Observed<FeeActivity>[] } | undefined
+  let immutableTail: ImmutableOrderTail | undefined
   const clearCache = () => {
     previous = undefined
     verifiedFees = undefined
+  }
+  const clearImmutableTail = () => {
+    immutableTail = undefined
+  }
+  const openOrdersOverlapTail = (
+    tail: ImmutableOrderTail,
+    accountId: string,
+    openOrders: readonly Order[],
+  ): boolean => {
+    if (accountId !== tail.accountId) return true
+    for (const order of openOrders) {
+      if (tail.rowIds.has(order.brokerOrderId) || order.submittedAt === undefined) return true
+      const normalized = normalizeTimestamp('order-timestamp', order.brokerOrderId, order.submittedAt)
+      if (Result.isFailure(normalized) || normalized.success < tail.normalizedAnchor) return true
+      for (const leg of order.legs ?? []) {
+        if (tail.rowIds.has(leg.brokerOrderId)) return true
+      }
+    }
+    return false
   }
   return (
     fresh: BrokerReadShape,
@@ -699,11 +726,13 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
   ): Effect.Effect<ObservedBrokerSnapshot, BrokerReadError> => {
     let capturedRetainedFeeVersion: string | undefined
     let capturedHistoryHash: string | undefined
+    let capturedTailUsed = false
     return permit
       .withPermit(
         Effect.gen(function* () {
           capturedRetainedFeeVersion = undefined
           capturedHistoryHash = undefined
+          capturedTailUsed = false
           const { startedAt } = ticket
           const now = yield* currentUtcInstant
           const generationContinuous =
@@ -712,6 +741,10 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
             previous.completedAt <= now &&
             ticket.generation === previous.generation + 1
           if (!generationContinuous) clearCache()
+          if (immutableTail !== undefined && !isImmutableOrderTailFresh(immutableTail, Date.parse(now))) {
+            clearImmutableTail()
+          }
+          const activeTail = immutableTail
           const accountActivity = fresh.accountActivity
           const retainedFeeWitnesses = accountActivity === undefined ? fresh.retainedFeeWitnesses : undefined
           let sampledFees:
@@ -801,13 +834,29 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                 readFeePages(fresh),
                 Effect.suspend(() => fresh.orders({ status: OrderCollection.Open, limit: ordersPageSize })),
                 options?.canSlideHistory,
+                activeTail,
               ),
               configuration: fresh.accountConfiguration,
             },
             { concurrency: 2 },
           )
-          const { historyHash, openOrders: rawOpenOrders, ...capture } = value.capture
+          const { historyHash, openOrders: rawOpenOrders, tailUsed = false, ...capture } = value.capture
           capturedHistoryHash = historyHash
+          capturedTailUsed = tailUsed
+          if (
+            tailUsed &&
+            activeTail !== undefined &&
+            openOrdersOverlapTail(activeTail, capture.snapshot.account.value.id, rawOpenOrders.value)
+          ) {
+            clearImmutableTail()
+            clearCache()
+            return yield* observationUnavailable(
+              'Immutable order tail invalidated by open order overlap',
+              undefined,
+              BrokerPollFailureReason.SnapshotRejected,
+            )
+          }
+          yield* Effect.annotateCurrentSpan('broker.history.immutable_tail_used', tailUsed)
           const openOrders = yield* completeOpenOrders(rawOpenOrders, capture.snapshot.history.orders, fresh.orderById)
           const completedAt = yield* currentUtcInstant
           const candidate = {
@@ -839,8 +888,18 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                     ? {}
                     : { retainedFeeVersion: capturedRetainedFeeVersion }),
                 }
+                if (!capturedTailUsed) {
+                  immutableTail = buildImmutableOrderTail({
+                    accountId: exit.value.snapshot.account.value.id,
+                    history: exit.value.snapshot.history.orders,
+                    pageBoundaries: pages.orders,
+                    openOrders: exit.value.openOrders.value,
+                    verifiedAtIso: exit.value.completedAt,
+                  })
+                }
               } else {
                 clearCache()
+                clearImmutableTail()
               }
             }),
           ),
