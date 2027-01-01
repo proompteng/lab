@@ -4893,7 +4893,6 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
         i === 600 ? tailParent : makeTerminal(`old-${i}`, oldBaseMs - i * 1_000),
       ),
     ]
-    const source = fixture({ orders, fills: [], fees: [] })
     let allOrdersCalls = 0
     let orderByIdCalls = 0
     const feeKey = Result.getOrThrow(
@@ -5017,7 +5016,20 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
         expect(recovered.snapshot.history.orders.rows).toHaveLength(1_211)
         expect(allOrdersCalls).toBe(6)
         expect(orderByIdCalls).toBe(2)
-        expect(source.calls.length).toBeGreaterThanOrEqual(0)
+        allOrdersCalls = 0
+        orderByIdCalls = 0
+        yield* TestClock.adjust(599_999)
+        const crossed = yield* capture(
+          { ...read, account: TestClock.adjust(1).pipe(Effect.andThen(read.account)) },
+          { generation: 11, startedAt: yield* currentUtcInstant },
+          15_000,
+        )
+        expect(allOrdersCalls).toBe(3)
+        expect(orderByIdCalls).toBe(1)
+        const auditedStop = crossed.snapshot.history.orders.rows.find(
+          ({ value }) => value.brokerOrderId === priorStop.brokerOrderId,
+        )
+        expect(auditedStop?.evidence.observedAt).toBe(crossed.completedAt)
       }),
     )
   })

@@ -360,7 +360,6 @@ export interface ImmutableOrderTail {
   readonly normalizedAnchor: string
   readonly rows: readonly Observed<BrokerOrder>[]
   readonly rowIds: ReadonlySet<string>
-  readonly replacedPredecessors: ReadonlyMap<string, Observed<BrokerOrder>>
   readonly verifiedAtMs: number
 }
 
@@ -499,7 +498,6 @@ export const buildImmutableOrderTail = (input: {
 
     const tailRows: Observed<BrokerOrder>[] = []
     const rowIds = new Set<string>()
-    const replacedPredecessors = new Map<string, Observed<BrokerOrder>>()
     let allSettled = true
     for (let i = 0; i < input.history.rows.length; i += 1) {
       const row = input.history.rows[i]!
@@ -511,14 +509,6 @@ export const buildImmutableOrderTail = (input: {
         }
         tailRows.push(row)
         rowIds.add(id)
-        if (
-          alpacaOrderStatusToContract(row.value.status) === OrderStatus.Replaced &&
-          alpacaOrderTypeToContract(row.value.orderType) === OrderType.StopLimit &&
-          row.value.legs === undefined &&
-          row.value.filledQuantityAtoms === '0'
-        ) {
-          replacedPredecessors.set(id, row)
-        }
       }
     }
     if (!allSettled || tailRows.length === 0) continue
@@ -529,7 +519,6 @@ export const buildImmutableOrderTail = (input: {
       normalizedAnchor,
       rows: Object.freeze(tailRows),
       rowIds,
-      replacedPredecessors,
       verifiedAtMs,
     })
   }
@@ -542,7 +531,6 @@ const readMissingStopPredecessors = (
   rows: readonly Observed<BrokerOrder>[],
   listed: ReadonlySet<string>,
   orderById: BrokerReadShape['orderById'],
-  cachedPredecessors?: ReadonlyMap<string, Observed<BrokerOrder>>,
 ) =>
   Effect.gen(function* () {
     const missing = new Map<string, BrokerOrder>()
@@ -568,10 +556,6 @@ const readMissingStopPredecessors = (
       missing,
       ([id, successor]) =>
         Effect.gen(function* () {
-          const cached = cachedPredecessors?.get(id)
-          if (cached !== undefined && isVerifiedReplacedStop(cached.value, id, successor)) {
-            return cached
-          }
           const response = yield* orderById(id)
           if (!isVerifiedReplacedStop(response.value, id, successor))
             return yield* validationFailure('UnexpectedOrderEvent', 'Unverified replaced stop readback')
@@ -592,7 +576,6 @@ const readOrderPages = (
   prefetchHead: boolean,
   useHeadAnchor = false,
   immutableTail?: ImmutableOrderTail,
-  cachedPredecessors?: ReadonlyMap<string, Observed<BrokerOrder>>,
 ): Effect.Effect<
   {
     readonly history: OrderRead
@@ -779,7 +762,7 @@ const readOrderPages = (
         }),
       ),
     )
-    const missingPredecessors = yield* readMissingStopPredecessors(rows, ids, read.orderById, cachedPredecessors)
+    const missingPredecessors = yield* readMissingStopPredecessors(rows, ids, read.orderById)
     for (const prior of missingPredecessors) {
       rows.push(prior)
       if (observedAt === undefined || prior.evidence.observedAt > observedAt) observedAt = prior.evidence.observedAt
@@ -918,19 +901,10 @@ const readHistory = (
   prefetchOrderHead = false,
   useOrderHeadAnchor = false,
   immutableTail?: ImmutableOrderTail,
-  cachedPredecessors?: ReadonlyMap<string, Observed<BrokerOrder>>,
 ) =>
   Effect.all(
     {
-      orders: readOrderPages(
-        read,
-        until,
-        pages,
-        prefetchOrderHead,
-        useOrderHeadAnchor,
-        immutableTail,
-        cachedPredecessors,
-      ),
+      orders: readOrderPages(read, until, pages, prefetchOrderHead, useOrderHeadAnchor, immutableTail),
       activities:
         paperActivities === undefined
           ? Effect.all({ fills: readFillPages(read, until), fees: readFees }, { concurrency: 2 }).pipe(
@@ -1287,8 +1261,6 @@ export function readBrokerSnapshotOnce(
     const beforeUntil = yield* now
     let before: BrokerHistory
     const pages = pageHints ?? { orders: [] }
-    const sweepPredecessors: ReadonlyMap<string, Observed<BrokerOrder>> | undefined =
-      immutableTail?.replacedPredecessors
     let beforeHash: string | undefined
     let beforeTailUsed = false
     if (previous !== undefined) {
@@ -1304,7 +1276,6 @@ export function readBrokerSnapshotOnce(
         pages.orders.length > 0,
         pageHints !== undefined,
         immutableTail,
-        sweepPredecessors,
       )
       before = beforeRead.history
       beforeTailUsed = beforeRead.tailUsed
@@ -1322,7 +1293,6 @@ export function readBrokerSnapshotOnce(
       true,
       pageHints !== undefined,
       immutableTail,
-      sweepPredecessors,
     )
     const stable = yield* decideStableHistoryWithHashEffect(before, after.history, beforeHash).pipe(Effect.result)
     if (Result.isSuccess(stable)) {
@@ -1369,7 +1339,6 @@ export function readBrokerSnapshotOnce(
       true,
       pageHints !== undefined,
       immutableTail,
-      sweepPredecessors,
     )
     const { history, historyHash } = yield* decideStableHistoryWithHashEffect(
       after.history,
