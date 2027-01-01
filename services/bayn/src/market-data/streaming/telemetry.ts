@@ -7,15 +7,15 @@ import type { TechnicalMarketFeature } from '../features/technical-contract'
 
 import type { KafkaPartitionPosition } from './bootstrap'
 import { kafkaBootstrapComplete } from './bootstrap'
-import type { KafkaProjectionCut } from './kafka'
+import type { LiveKafkaProjectionCut } from './kafka'
 import { IntradaySnapshotPurpose } from '../intraday/model'
 import { RequiredMarketFeatureSchema } from '../features/contract'
 import {
   observedBarsAt,
   observedQuoteAt,
   topicPartitionKey,
+  type LiveReadableProjection,
   type ObservedFeature,
-  type StreamingProjection,
 } from './projection'
 import type { IntradaySnapshotFailure, IntradaySnapshotQuery } from '../intraday/model'
 import { UtcInstantSchema, UtcOrderTimestampSchema } from '../../schemas'
@@ -34,7 +34,7 @@ export enum SnapshotCutReason {
 }
 
 /** Diagnose the rejected cut, never a later sample. Only bounded, query-owned coordinates leave this boundary. */
-export const snapshotCutMeasurement = (cut: KafkaProjectionCut, query: IntradaySnapshotQuery) => {
+export const snapshotCutMeasurement = (cut: LiveKafkaProjectionCut, query: IntradaySnapshotQuery) => {
   const source = cut.projection.sources.get(query.universeId)
   const topics = new Set(Object.values(source?.topics ?? {}))
   const partitions = cut.bootstrap.partitions.filter(
@@ -80,7 +80,7 @@ export const snapshotCutMeasurement = (cut: KafkaProjectionCut, query: IntradayS
 export const snapshotFailureMeasurement = (
   failure: IntradaySnapshotFailure,
   query: IntradaySnapshotQuery,
-  projection: StreamingProjection,
+  projection: LiveReadableProjection,
 ) => {
   const facts = failure.facts
   const symbol = facts?.['symbol']
@@ -249,7 +249,7 @@ export const featureAvailabilityMeasurement = (
 
 /** Coverage measurements do not apply the broker calendar or grant entry authority. */
 export const projectionCoverageMeasurements = (
-  projection: StreamingProjection,
+  projection: LiveReadableProjection,
   symbols: readonly string[],
   observedAtMs: number,
 ) => {

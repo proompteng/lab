@@ -1,9 +1,15 @@
 import { Result } from 'effect'
 
-import type { IntradayQuote, IntradaySnapshotQuery, IntradayTrade } from '../intraday/model'
-import type { KafkaProjectionCut } from './kafka'
+import type { IntradayQuote, IntradaySnapshotFailure, IntradaySnapshotQuery, IntradayTrade } from '../intraday/model'
+import type { LiveKafkaProjectionCut } from './kafka'
 import { selectStreamingInputs } from './inputs'
-import { topicPartitionKey, type ObservedBar, type ObservedFeature, type ObservedMarketValue } from './projection'
+import {
+  topicPartitionKey,
+  type ObservedBar,
+  type ObservedFeature,
+  type ObservedMarketValue,
+  type StreamingProjection,
+} from './projection'
 import { prepareStreamingSnapshotCut, type StreamingFeatureReceipt } from './snapshot'
 import {
   emptyTaSignalsProjection,
@@ -57,7 +63,10 @@ const selectedFeatures = <A>(
 }
 
 /** Preserve the original snapshot policy while transferring only query-owned inputs. */
-export const compactStreamingProjection = (cut: KafkaProjectionCut, query: IntradaySnapshotQuery) =>
+export const compactStreamingProjection = (
+  cut: LiveKafkaProjectionCut,
+  query: IntradaySnapshotQuery,
+): Result.Result<StreamingProjection, IntradaySnapshotFailure> =>
   Result.gen(function* () {
     const { request } = yield* prepareStreamingSnapshotCut(cut, query)
     const selected = yield* selectStreamingInputs(cut.projection, request)

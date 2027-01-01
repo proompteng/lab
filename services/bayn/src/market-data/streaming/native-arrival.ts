@@ -70,6 +70,13 @@ export interface NativeArrivalChunk {
 }
 export type NativeArrival = Extract<HistoricalMarketArrival, { schemaVersion: 'bayn.original-market-arrival.v2' }>
 
+const encodeRawValueBase64 = (rawValue: Uint8Array | null | undefined): string | null => {
+  if (rawValue === null) return null
+  if (rawValue === undefined) return ''
+  if (Buffer.isBuffer(rawValue)) return rawValue.toString('base64')
+  return Buffer.from(rawValue.buffer, rawValue.byteOffset, rawValue.byteLength).toString('base64')
+}
+
 export const nativeArrival = (epoch: NativeArrivalEpoch, input: NativeArrivalObservation): NativeArrival => ({
   schemaVersion: 'bayn.original-market-arrival.v2',
   availableAtMs: input.availableAtMs,
@@ -80,7 +87,7 @@ export const nativeArrival = (epoch: NativeArrivalEpoch, input: NativeArrivalObs
     value: input.record.value,
   },
   originalTransport: captureKafkaTransport(input.record.timestampMs),
-  rawValueBase64: input.record.rawValue === null ? null : Buffer.from(input.record.rawValue ?? []).toString('base64'),
+  rawValueBase64: encodeRawValueBase64(input.record.rawValue),
   receipt: {
     captureId: epoch.captureId,
     consumerEpoch: epoch.bootstrap.epoch,
