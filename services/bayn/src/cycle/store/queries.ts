@@ -1014,50 +1014,84 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
         isIntradayAlphaTarget(document.strategyDecision))
         ? document.strategyDecision.evidence.observation
         : undefined
-    const momentumEvidence =
+    const momentumObsExpr =
       momentum === undefined
+        ? undefined
+        : documentJsonbExpr === undefined
+          ? sql`${sql.json(momentum)}::jsonb`
+          : sql`(${documentJsonbExpr} #> '{strategyDecision,evidence,observation}')`
+    const momentumEvidence =
+      momentum === undefined || momentumObsExpr === undefined
         ? sql`true`
-        : documentJsonbExpr === undefined
-          ? sql`EXISTS (
+        : sql`EXISTS (
       SELECT 1 FROM intraday_candidate_observations AS observation
       WHERE observation.cycle_id = ${document.bindings.cycleId}
-        AND observation.payload = ${sql.json(momentum)}
         AND observation.observed_at = ${momentum.observedAt}::timestamptz
-        AND observation.payload #>> '{portfolio,brokerState,account,accountId}' = ${document.bindings.accountId}
+        AND CASE
+          WHEN observation.inserted_xid IS NOT NULL
+            AND observation.xmin <> '2'::xid
+            AND observation.xmin = observation.inserted_xid::xid
+            AND observation.payload_sha256 IS NOT NULL
+          THEN observation.payload_sha256 = pg_catalog.sha256(pg_catalog.convert_to((${momentumObsExpr})::text, 'UTF8'))
+            AND observation.account_id = ${document.bindings.accountId}
+          ELSE observation.payload = (${momentumObsExpr})
+            AND observation.payload #>> '{portfolio,brokerState,account,accountId}' = ${document.bindings.accountId}
+        END
     )`
-          : sql`EXISTS (
-      SELECT 1 FROM intraday_candidate_observations AS observation
-      WHERE observation.cycle_id = ${document.bindings.cycleId}
-        AND observation.payload = (${documentJsonbExpr} #> '{strategyDecision,evidence,observation}')
-        AND observation.observed_at = ${momentum.observedAt}::timestamptz
-        AND observation.payload #>> '{portfolio,brokerState,account,accountId}' = ${document.bindings.accountId}
-    )`
-    const jevEvidence =
+    const jevPlanExpr =
       jev === undefined
-        ? momentumEvidence
+        ? undefined
         : documentJsonbExpr === undefined
-          ? sql`EXISTS (
-      SELECT 1 FROM jev_batch_plans AS plan
-      JOIN jev_batch_results AS result USING (batch_id)
-      JOIN intraday_candidate_observations AS observation ON observation.content_hash = plan.observation_hash
-      WHERE plan.batch_id = ${jev.batchPlan.batchId} AND plan.payload = ${sql.json(jev.batchPlan)}
-        AND result.result_hash = ${jev.batchResult.resultHash} AND result.payload = ${sql.json(jev.batchResult)}
-        AND observation.payload = ${sql.json(jev.observation)}
-        AND plan.cycle_id = ${document.bindings.cycleId}
-    )`
-          : sql`EXISTS (
+          ? sql`${sql.json(jev.batchPlan)}::jsonb`
+          : sql`(${documentJsonbExpr} #> '{strategyDecision,evidence,batchPlan}')`
+    const jevResultExpr =
+      jev === undefined
+        ? undefined
+        : documentJsonbExpr === undefined
+          ? sql`${sql.json(jev.batchResult)}::jsonb`
+          : sql`(${documentJsonbExpr} #> '{strategyDecision,evidence,batchResult}')`
+    const jevObservationExpr =
+      jev === undefined
+        ? undefined
+        : documentJsonbExpr === undefined
+          ? sql`${sql.json(jev.observation)}::jsonb`
+          : sql`(${documentJsonbExpr} #> '{strategyDecision,evidence,observation}')`
+    const jevEvidence =
+      jev === undefined || jevPlanExpr === undefined || jevResultExpr === undefined || jevObservationExpr === undefined
+        ? momentumEvidence
+        : sql`EXISTS (
       SELECT 1 FROM jev_batch_plans AS plan
       JOIN jev_batch_results AS result USING (batch_id)
       JOIN intraday_candidate_observations AS observation ON observation.content_hash = plan.observation_hash
       LEFT JOIN jev_inference_work AS work ON work.batch_id = plan.batch_id
       WHERE plan.batch_id = ${jev.batchPlan.batchId}
-        AND plan.payload = (${documentJsonbExpr} #> '{strategyDecision,evidence,batchPlan}')
+        AND CASE
+          WHEN plan.inserted_xid IS NOT NULL
+            AND plan.xmin <> '2'::xid
+            AND plan.xmin = plan.inserted_xid::xid
+            AND plan.payload_sha256 IS NOT NULL
+          THEN plan.payload_sha256 = pg_catalog.sha256(pg_catalog.convert_to((${jevPlanExpr})::text, 'UTF8'))
+          ELSE plan.payload = (${jevPlanExpr})
+        END
         AND result.result_hash = ${jev.batchResult.resultHash}
-        AND result.payload = (${documentJsonbExpr} #> '{strategyDecision,evidence,batchResult}')
-        AND (
-          (work.source_sha256 IS NOT NULL AND sha256(convert_to((${documentJsonbExpr} #> '{strategyDecision,evidence,observation}')::text, 'UTF8')) = work.source_sha256)
-          OR (work.source_sha256 IS NULL AND observation.payload = (${documentJsonbExpr} #> '{strategyDecision,evidence,observation}'))
-        )
+        AND CASE
+          WHEN result.inserted_xid IS NOT NULL
+            AND result.xmin <> '2'::xid
+            AND result.xmin = result.inserted_xid::xid
+            AND result.payload_sha256 IS NOT NULL
+          THEN result.payload_sha256 = pg_catalog.sha256(pg_catalog.convert_to((${jevResultExpr})::text, 'UTF8'))
+          ELSE result.payload = (${jevResultExpr})
+        END
+        AND CASE
+          WHEN observation.inserted_xid IS NOT NULL
+            AND observation.xmin <> '2'::xid
+            AND observation.xmin = observation.inserted_xid::xid
+            AND observation.payload_sha256 IS NOT NULL
+          THEN observation.payload_sha256 = pg_catalog.sha256(pg_catalog.convert_to((${jevObservationExpr})::text, 'UTF8'))
+          WHEN observation.inserted_xid IS NULL AND work.source_sha256 IS NOT NULL
+          THEN work.source_sha256 = pg_catalog.sha256(pg_catalog.convert_to((${jevObservationExpr})::text, 'UTF8'))
+          ELSE observation.payload = (${jevObservationExpr})
+        END
         AND plan.cycle_id = ${document.bindings.cycleId}
     )`
     return sql`CASE
