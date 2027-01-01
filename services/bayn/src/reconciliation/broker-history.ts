@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { Effect, Exit, Fiber, HashSet, Ref, Result, Schedule, pipe } from 'effect'
 
 import {
@@ -410,6 +411,24 @@ const isVerifiedReplacedStop = (prior: BrokerOrder, id: string, successor: Broke
   prior.side === successor.side &&
   (prior.parentBrokerOrderId === undefined || prior.parentBrokerOrderId === successor.parentBrokerOrderId)
 
+const orderMaterial = ({ observedAt: _observedAt, legs, ...material }: BrokerOrder) => ({
+  ...material,
+  ...(legs === undefined ? {} : { legs: legs.map(({ observedAt: _legObservedAt, ...leg }) => leg) }),
+})
+
+const touchesTail = (order: BrokerOrder, ids: ReadonlySet<string>) =>
+  ids.has(order.brokerOrderId) ||
+  (order.parentBrokerOrderId !== undefined && ids.has(order.parentBrokerOrderId)) ||
+  (order.replaces !== undefined && ids.has(order.replaces)) ||
+  (order.replacedBy !== undefined && ids.has(order.replacedBy))
+
+export const orderTouchesTail = (order: BrokerOrder, ids: ReadonlySet<string>): boolean =>
+  touchesTail(order, ids) || (order.legs?.some((leg) => touchesTail(leg, ids)) ?? false)
+
+export const orderMatchesAccount = (order: BrokerOrder, accountId: string) =>
+  order.accountId === accountId &&
+  (order.legs?.every((leg) => leg.accountId === accountId && leg.legs === undefined) ?? true)
+
 export const isImmutableOrderTailFresh = (tail: ImmutableOrderTail, nowMs: number): boolean =>
   Number.isFinite(nowMs) && nowMs >= tail.verifiedAtMs && nowMs - tail.verifiedAtMs < IMMUTABLE_ORDER_TAIL_MAX_AGE_MS
 
@@ -429,28 +448,23 @@ export const buildImmutableOrderTail = (input: {
 
   const openNormalizedTimes: string[] = []
   for (const order of input.openOrders) {
-    if (order.submittedAt === undefined) return undefined
+    if (!orderMatchesAccount(order, input.accountId) || order.submittedAt === undefined) return undefined
     const normalized = normalizeTimestamp('order-timestamp', order.brokerOrderId, order.submittedAt)
     if (Result.isFailure(normalized)) return undefined
     openNormalizedTimes.push(normalized.success)
   }
 
   const rowNormalizedTimes: string[] = []
-  const rowIndexById = new Map<string, number>()
-  const replacedBySuccessor = new Map<string, string>()
-  for (let i = 0; i < input.history.rows.length; i += 1) {
-    const row = input.history.rows[i]!
-    const submittedAt = row.value.submittedAt
-    if (submittedAt === undefined) return undefined
-    const normalized = normalizeTimestamp('order-timestamp', row.value.brokerOrderId, submittedAt)
-    if (Result.isFailure(normalized)) return undefined
-    if (rowIndexById.has(row.value.brokerOrderId)) return undefined
+  const ordersById = new Map<string, BrokerOrder>()
+  for (const { value: order } of input.history.rows) {
+    if (order.submittedAt === undefined || !orderMatchesAccount(order, input.accountId)) return undefined
+    const normalized = normalizeTimestamp('order-timestamp', order.brokerOrderId, order.submittedAt)
+    if (Result.isFailure(normalized) || ordersById.has(order.brokerOrderId)) return undefined
+    ordersById.set(order.brokerOrderId, order)
     rowNormalizedTimes.push(normalized.success)
-    rowIndexById.set(row.value.brokerOrderId, i)
-    for (const leg of row.value.legs ?? []) {
-      if (alpacaOrderTypeToContract(leg.orderType) === OrderType.StopLimit && leg.replaces !== undefined) {
-        replacedBySuccessor.set(leg.brokerOrderId, leg.replaces)
-      }
+    for (const leg of order.legs ?? []) {
+      if (leg.parentBrokerOrderId !== order.brokerOrderId || ordersById.has(leg.brokerOrderId)) return undefined
+      ordersById.set(leg.brokerOrderId, leg)
     }
   }
 
@@ -462,56 +476,41 @@ export const buildImmutableOrderTail = (input: {
     const normalizedAnchor = normalizedAnchorResult.success
     if (openNormalizedTimes.some((time) => time < normalizedAnchor)) continue
 
-    const tailPredecessorIds = new Set<string>()
-    const queue: string[] = []
-    for (let i = 0; i < input.history.rows.length; i += 1) {
-      if (rowNormalizedTimes[i]! >= normalizedAnchor) continue
-      const row = input.history.rows[i]!
-      for (const leg of row.value.legs ?? []) {
-        if (alpacaOrderTypeToContract(leg.orderType) === OrderType.StopLimit && leg.replaces !== undefined) {
-          if (!tailPredecessorIds.has(leg.replaces)) {
-            tailPredecessorIds.add(leg.replaces)
-            queue.push(leg.replaces)
-          }
-        }
-      }
-    }
-    let predecessorInvalid = false
-    while (queue.length > 0) {
-      const predId = queue.pop()!
-      const predIdx = rowIndexById.get(predId)
-      if (predIdx === undefined) {
-        predecessorInvalid = true
-        break
-      }
-      if (rowNormalizedTimes[predIdx]! >= normalizedAnchor) {
-        predecessorInvalid = true
-        break
-      }
-      const predOrder = input.history.rows[predIdx]!.value
-      if (predOrder.replaces !== undefined && !tailPredecessorIds.has(predOrder.replaces)) {
-        tailPredecessorIds.add(predOrder.replaces)
-        queue.push(predOrder.replaces)
-      }
-    }
-    if (predecessorInvalid) continue
-
     const tailRows: Observed<BrokerOrder>[] = []
     const rowIds = new Set<string>()
     let allSettled = true
     for (let i = 0; i < input.history.rows.length; i += 1) {
       const row = input.history.rows[i]!
       const id = row.value.brokerOrderId
-      if (rowNormalizedTimes[i]! < normalizedAnchor || tailPredecessorIds.has(id)) {
-        if (row.value.accountId !== input.accountId || !isSettledTerminalOrder(row.value, cutoffMs)) {
+      if (rowNormalizedTimes[i]! < normalizedAnchor) {
+        if (!isSettledTerminalOrder(row.value, cutoffMs)) {
           allSettled = false
           break
         }
         tailRows.push(row)
         rowIds.add(id)
+        for (const leg of row.value.legs ?? []) rowIds.add(leg.brokerOrderId)
       }
     }
     if (!allSettled || tailRows.length === 0) continue
+    if (input.openOrders.some((order) => orderTouchesTail(order, rowIds))) continue
+
+    // A replaced stop fetched separately can be older than its live parent. Keep the entire
+    // lineage on one side of the boundary, or pagination must re-establish the relationship.
+    const closedLineage = (member: BrokerOrder): boolean => {
+      if (member.parentBrokerOrderId !== undefined && !rowIds.has(member.parentBrokerOrderId)) return false
+      if (member.replacedBy !== undefined && !rowIds.has(member.replacedBy)) return false
+      if (member.replaces === undefined) return true
+      if (!rowIds.has(member.replaces)) return false
+      if (
+        member.parentBrokerOrderId === undefined ||
+        alpacaOrderTypeToContract(member.orderType) !== OrderType.StopLimit
+      )
+        return true
+      const prior = ordersById.get(member.replaces)
+      return prior !== undefined && isVerifiedReplacedStop(prior, member.replaces, member)
+    }
+    if (!tailRows.every(({ value }) => closedLineage(value) && (value.legs?.every(closedLineage) ?? true))) continue
 
     return Object.freeze({
       accountId: input.accountId,
@@ -613,28 +612,6 @@ const readOrderPages = (
     const tailActive = tailStopIndex >= 0 && immutableTail !== undefined
     const activeHints = tailActive ? hints.slice(0, tailStopIndex) : hints
 
-    const spliceImmutableTail = (validated: ValidatedOrderPage, retainCount: number) => {
-      if (immutableTail === undefined) return Effect.succeed(undefined as string | undefined)
-      observedAt = validated.observedAt
-      for (let index = 0; index < retainCount; index += 1) {
-        const row = validated.rows[index]!
-        if (immutableTail.rowIds.has(row.value.brokerOrderId)) {
-          return Effect.fail(paginationFailure('DuplicateOrder', `duplicate Alpaca order ${row.value.brokerOrderId}`))
-        }
-        rows.push(row)
-        ids.add(row.value.brokerOrderId)
-      }
-      for (const tailRow of immutableTail.rows) {
-        rows.push(tailRow)
-        ids.add(tailRow.value.brokerOrderId)
-        if (observedAt === undefined || tailRow.evidence.observedAt > observedAt) {
-          observedAt = tailRow.evidence.observedAt
-        }
-      }
-      tailUsed = true
-      return Effect.succeed(undefined as string | undefined)
-    }
-
     const retainValidated = (validated: ValidatedOrderPage, count: number, nextCursor: string | undefined) => {
       observedAt = validated.observedAt
       for (let index = 0; index < count; index += 1) {
@@ -646,20 +623,45 @@ const readOrderPages = (
       return nextCursor
     }
 
+    const spliceImmutableTail = (validated: ValidatedOrderPage, times: readonly string[]): boolean => {
+      if (!tailActive || immutableTail === undefined) return false
+      const start = times.findIndex((time) => time < immutableTail.normalizedAnchor)
+      if (start <= 0 || times[start - 1] !== immutableTail.normalizedAnchor) return false
+
+      // The live page includes the beginning of the cached suffix. A correction, insertion,
+      // deletion or changed order invalidates that suffix, even when the cursor is unchanged.
+      for (let i = start; i < validated.rows.length; i++) {
+        const cached = immutableTail.rows[i - start]
+        if (
+          cached === undefined ||
+          !isDeepStrictEqual(orderMaterial(validated.rows[i]!.value), orderMaterial(cached.value))
+        )
+          return false
+      }
+      const conflicts = ({ value }: Observed<BrokerOrder>) =>
+        !orderMatchesAccount(value, immutableTail.accountId) || orderTouchesTail(value, immutableTail.rowIds)
+      if (rows.some(conflicts) || validated.rows.slice(0, start).some(conflicts)) return false
+
+      retainValidated(validated, start, undefined)
+      for (const tailRow of immutableTail.rows) {
+        rows.push(tailRow)
+        ids.add(tailRow.value.brokerOrderId)
+        if (observedAt === undefined || tailRow.evidence.observedAt > observedAt) {
+          observedAt = tailRow.evidence.observedAt
+        }
+      }
+      tailUsed = true
+      return true
+    }
+
     const applyPage = (page: ReadResult<readonly BrokerOrder[]>, cursor: string | undefined) =>
       Effect.gen(function* () {
         const validated = yield* Effect.fromResult(
           validateOrderPage((id) => ids.has(id), cursor, cursor, observedAt, limit, page),
         )
-        if (tailActive && immutableTail !== undefined && !validated.complete) {
-          if (validated.nextCursor === immutableTail.anchor) {
-            return yield* spliceImmutableTail(validated, validated.retainedCount)
-          }
-          const normalizedTimes = yield* Effect.fromResult(normalizeValidatedOrderTimes(validated.rows))
-          const spliceIndex = normalizedTimes.findIndex((time) => time < immutableTail.normalizedAnchor)
-          if (spliceIndex >= 0) {
-            return yield* spliceImmutableTail(validated, spliceIndex)
-          }
+        if (tailActive && !validated.complete) {
+          const times = yield* Effect.fromResult(normalizeValidatedOrderTimes(validated.rows))
+          if (spliceImmutableTail(validated, times)) return undefined
         }
         return retainValidated(validated, validated.retainedCount, validated.nextCursor)
       })
@@ -673,15 +675,7 @@ const readOrderPages = (
           return retainValidated(validated, validated.retainedCount, undefined)
         }
         const normalizedTimes = yield* Effect.fromResult(normalizeValidatedOrderTimes(validated.rows))
-        if (tailActive && immutableTail !== undefined) {
-          if (validated.nextCursor === immutableTail.anchor) {
-            return yield* spliceImmutableTail(validated, validated.retainedCount)
-          }
-          const tailSpliceIndex = normalizedTimes.findIndex((time) => time < immutableTail.normalizedAnchor)
-          if (tailSpliceIndex > 0) {
-            return yield* spliceImmutableTail(validated, tailSpliceIndex)
-          }
-        }
+        if (spliceImmutableTail(validated, normalizedTimes)) return undefined
         const anchor0 = hints[0]
         if (anchor0 !== undefined) {
           const normalizedAnchor0 = yield* Effect.fromResult(normalizeTimestamp('order-timestamp', 'anchor-0', anchor0))
@@ -956,13 +950,7 @@ const historyHashResult = (history: BrokerHistory): Result.Result<string, Histor
           .map(({ value }) => value)
           .sort((left, right) => compareText(left.activityId, right.activityId)),
         orders: history.orders.rows
-          .map(({ value }) => {
-            const { observedAt: _observedAt, legs, ...material } = value
-            return {
-              ...material,
-              ...(legs === undefined ? {} : { legs: legs.map(({ observedAt: _legObservedAt, ...leg }) => leg) }),
-            }
-          })
+          .map(({ value }) => orderMaterial(value))
           .sort((left, right) => compareText(left.brokerOrderId, right.brokerOrderId)),
         fills: history.fills
           .map(({ value }) => value)
@@ -1064,12 +1052,7 @@ const historyMaterialEffect = (
       yield* Effect.try({
         try: () => {
           for (let index = start; index < end; index++) {
-            const value = orderRows[index]!.value
-            const { observedAt: _observedAt, legs, ...material } = value
-            orders.push({
-              ...material,
-              ...(legs === undefined ? {} : { legs: legs.map(({ observedAt: _legObservedAt, ...leg }) => leg) }),
-            })
+            orders.push(orderMaterial(orderRows[index]!.value))
           }
         },
         catch: (cause): HistoryHashFailure => ({ _tag: 'HistoryMaterializationFailed', cause }),
