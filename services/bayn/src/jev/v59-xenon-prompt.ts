@@ -3,6 +3,7 @@ import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { strictParseOptions } from '../schemas'
+import { readVerifiedRenderedChartPng, type RenderedAnnotatedChart } from './annotated-chart-renderer'
 import { JevContractError, prepareJevRequest } from './contract'
 import {
   SINGLE_STAGE_MAX_STATE_BYTES,
@@ -47,6 +48,7 @@ import {
   type XenonChartScaleLayout,
   type XenonDirection,
   type XenonFeatureInputs,
+  type XenonJevCandidateState,
 } from './v59-xenon-features'
 import {
   MarketContextWithBenchmarkTechnicalSchema,
@@ -1395,15 +1397,86 @@ const finalizeV59Request = (
     }
   })
 
+const PLACEHOLDER_V59_CHART_ASSET_KEY = `${V59_XENON_CHART_ASSET_PREFIX}${'0'.repeat(64)}` as const
+
+const buildAndValidateV59XenonState = (input: {
+  readonly features: XenonFeatureInputs
+  readonly assetKey: string
+  readonly questionSet: XenonQuestionSetVersion
+  readonly signalMinute?: number
+  readonly chartScaleLayout?: XenonChartScaleLayout
+}): Result.Result<XenonJevCandidateState, JevContractError> =>
+  Result.gen(function* () {
+    const state = yield* buildQuestionState(
+      input.features,
+      input.assetKey,
+      input.questionSet,
+      input.signalMinute,
+      input.chartScaleLayout,
+    )
+    const stateIssues: SingleStageJaggednessLintIssue[] = []
+    const stateStrings = new Set<string>()
+    const stateBytes = Buffer.byteLength(JSON.stringify(state), 'utf8')
+    if (stateBytes > SINGLE_STAGE_MAX_STATE_BYTES) {
+      return yield* Result.fail(
+        new JevContractError({
+          message: `${input.questionSet} Xenon Jev state ${stateBytes} bytes exceeds ${SINGLE_STAGE_MAX_STATE_BYTES}`,
+        }),
+      )
+    }
+    checkSingleStageStateValue(state, '$.state', stateIssues, stateStrings, {
+      path: '$.state.chart',
+      value: input.assetKey,
+    })
+    if (state.chart !== input.assetKey) {
+      stateIssues.push({ code: 'assets', path: '$.state.chart', detail: 'Asset key must match state.chart' })
+    }
+    if (stateIssues.length > 0) {
+      return yield* Result.fail(
+        new JevContractError({
+          message: `${input.questionSet} Xenon Jev request failed jaggedness lint: ${stateIssues.map((i) => `${i.code}@${i.path}`).join(', ')}`,
+        }),
+      )
+    }
+    return state
+  })
+
+/**
+ * Pure fail-closed validation of `XenonJevCandidateState` without rendering a PNG.
+ * Uses a deterministic 81-char placeholder `assetKey` matching the exact UTF-8 byte length
+ * of a real SHA-256 asset key so state schema, byte-budget, and jaggedness checks are
+ * 100% equivalent to `buildV59XenonJevRequestCompact`.
+ */
+export const validateV59XenonJevStateCompact = (input: {
+  readonly features: XenonFeatureInputs
+  readonly questionSet?: XenonQuestionSetVersion
+  readonly signalMinute?: number
+  readonly chartScaleLayout?: XenonChartScaleLayout
+}): Result.Result<XenonJevCandidateState, JevContractError> =>
+  Result.gen(function* () {
+    const questionSet = yield* parseQuestionSet(input.questionSet)
+    return yield* buildAndValidateV59XenonState({
+      features: input.features,
+      assetKey: PLACEHOLDER_V59_CHART_ASSET_KEY,
+      questionSet,
+      ...(input.signalMinute === undefined ? {} : { signalMinute: input.signalMinute }),
+      ...(input.chartScaleLayout === undefined ? {} : { chartScaleLayout: input.chartScaleLayout }),
+    })
+  })
+
 /**
  * Compact internal builder for the runtime candidate path (`v59-xenon-candidate-request.ts`).
  * Skips redundant PNG re-decoding, static question template re-linting, and unused `wireBody` hashing,
  * while still enforcing schema, state jaggedness lint, `state.chart` binding, and `prepareJevRequest`.
+ * External/unverified callers always run `decodeAndVerifyPngBase64`; only an authentic
+ * `RenderedAnnotatedChart` minted by `renderXenonCandidateChart` with matching `pngBase64`/`pngHash`
+ * may bypass the redundant base64 decode and second SHA-256.
  */
 export const buildV59XenonJevRequestCompact = (input: {
   readonly features: XenonFeatureInputs
   readonly pngBase64: string
   readonly pngHash?: string
+  readonly verifiedChart?: RenderedAnnotatedChart
   readonly questionSet?: XenonQuestionSetVersion
   readonly signalMinute?: number
   readonly chartScaleLayout?: XenonChartScaleLayout
@@ -1418,38 +1491,24 @@ export const buildV59XenonJevRequestCompact = (input: {
 > =>
   Result.gen(function* () {
     const questionSet = yield* parseQuestionSet(input.questionSet)
-    const { pngHash, assetKey } = yield* decodeAndVerifyPngBase64(input.pngBase64, input.pngHash)
-    const state = yield* buildQuestionState(
-      input.features,
+    const verifiedPng =
+      input.verifiedChart === undefined ? undefined : readVerifiedRenderedChartPng(input.verifiedChart)
+    const { pngHash, assetKey } =
+      verifiedPng !== undefined &&
+      verifiedPng.dataBase64 === input.pngBase64 &&
+      (input.pngHash === undefined || input.pngHash === verifiedPng.pngHash)
+        ? {
+            pngHash: verifiedPng.pngHash,
+            assetKey: `${V59_XENON_CHART_ASSET_PREFIX}${verifiedPng.pngHash}`,
+          }
+        : yield* decodeAndVerifyPngBase64(input.pngBase64, input.pngHash)
+    const state = yield* buildAndValidateV59XenonState({
+      features: input.features,
       assetKey,
       questionSet,
-      input.signalMinute,
-      input.chartScaleLayout,
-    )
-    const stateIssues: SingleStageJaggednessLintIssue[] = []
-    const stateStrings = new Set<string>()
-    const stateBytes = Buffer.byteLength(JSON.stringify(state), 'utf8')
-    if (stateBytes > SINGLE_STAGE_MAX_STATE_BYTES) {
-      return yield* Result.fail(
-        new JevContractError({
-          message: `${questionSet} Xenon Jev state ${stateBytes} bytes exceeds ${SINGLE_STAGE_MAX_STATE_BYTES}`,
-        }),
-      )
-    }
-    checkSingleStageStateValue(state, '$.state', stateIssues, stateStrings, {
-      path: '$.state.chart',
-      value: assetKey,
+      ...(input.signalMinute === undefined ? {} : { signalMinute: input.signalMinute }),
+      ...(input.chartScaleLayout === undefined ? {} : { chartScaleLayout: input.chartScaleLayout }),
     })
-    if (state.chart !== assetKey) {
-      stateIssues.push({ code: 'assets', path: '$.state.chart', detail: 'Asset key must match state.chart' })
-    }
-    if (stateIssues.length > 0) {
-      return yield* Result.fail(
-        new JevContractError({
-          message: `${questionSet} Xenon Jev request failed jaggedness lint: ${stateIssues.map((i) => `${i.code}@${i.path}`).join(', ')}`,
-        }),
-      )
-    }
     const questions = questionsForVersion(
       questionSet,
       input.features.side,

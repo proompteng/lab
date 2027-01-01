@@ -5,9 +5,12 @@ import { isRollingXenonMinute } from '../strategy/xenon-intraday-core/policy'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { strictParseOptions } from '../schemas'
 import {
+  computeAnnotatedChartProjection,
   computeXenonBoundedExcursionPrice,
   prewarmXenonCandidateChartBatch,
   renderXenonCandidateChart,
+  validateXenonCandidateChart,
+  type AnnotatedChartProjection,
   type XenonCandidateChartInput,
 } from './annotated-chart-renderer'
 import type { VisualBar } from './chart-evidence'
@@ -40,6 +43,7 @@ import {
 } from './v59-xenon-jev-questions'
 import {
   buildV59XenonJevRequestCompact,
+  validateV59XenonJevStateCompact,
   type V59XenonJevRequest,
   type XenonQuestionSetVersion,
 } from './v59-xenon-prompt'
@@ -101,10 +105,23 @@ export interface BuiltV59XenonCandidateRequest {
   readonly policyHash: string
 }
 
-// Pure read-time memoization cache keyed ONLY by already-frozen EntryInferenceMaterial objects.
+// Pure read-time memoization caches keyed ONLY by already-frozen EntryInferenceMaterial objects.
+const frozenValidatedV59Inputs = new WeakSet<object>()
 const frozenBuiltV59Requests = new WeakMap<object, BuiltV59XenonCandidateRequest>()
 const frozenBuiltRetainedV60Requests = new WeakMap<object, BuiltV59XenonCandidateRequest>()
 const frozenBuiltRetainedV60FocusedLegacyLegendRequests = new WeakMap<object, BuiltV59XenonCandidateRequest>()
+
+const chartScaleLayoutForProjection = (
+  projection: AnnotatedChartProjection,
+  includeSplitScaleLegend: boolean,
+): XenonChartScaleLayout | undefined =>
+  includeSplitScaleLegend && projection.bracketPanel !== undefined
+    ? {
+        mode: 'split_bracket_inset',
+        stopInMainPane: projection.stopPriceY !== null,
+        targetInMainPane: projection.targetPriceY !== null,
+      }
+    : undefined
 
 type XenonEvidenceInput = Pick<EntryInferenceMaterial, 'protocol' | 'chartSource' | 'numericalState' | 'funding'>
 
@@ -411,6 +428,34 @@ export const prewarmV59XenonChartBatch = (inputs: readonly unknown[]) => {
 }
 
 /**
+ * Pure fail-closed validation of a Xenon `EntryInferenceMaterial` without rendering a PNG or
+ * serializing a throwaway Jev request. Checks every protocol, v60 semantics, chart bound,
+ * split-scale projection layout, state byte budget, and jaggedness rule enforced by
+ * `buildV59XenonJevRequestFromEntryInput`.
+ */
+export const validateV59XenonEntryInput = (input: XenonEvidenceInput): Result.Result<void, JevContractError> => {
+  const frozen = isFrozenEvidence(input)
+  if (frozen && (frozenValidatedV59Inputs.has(input) || frozenBuiltV59Requests.has(input))) {
+    return Result.void
+  }
+  return Result.gen(function* () {
+    const { context, bars, chartInput, questionSet } = yield* extractXenonChartParameters(input, 'v60_focused')
+    yield* validateXenonCandidateChart(bars, chartInput)
+    const projection = computeAnnotatedChartProjection(bars, chartInput)
+    const chartScaleLayout = chartScaleLayoutForProjection(projection, true)
+    yield* validateV59XenonJevStateCompact({
+      features: context.featureInputs,
+      questionSet,
+      signalMinute: context.signalMinute,
+      ...(chartScaleLayout === undefined ? {} : { chartScaleLayout }),
+    })
+    if (frozen) {
+      frozenValidatedV59Inputs.add(input)
+    }
+  })
+}
+
+/**
  * Deterministically renders the `XENON_CANDIDATE` 4-bit indexed PNG chart and builds the
  * jaggedness-linted 12-question `jev-1.16.0` System One request from an `EntryInferenceMaterial`.
  */
@@ -429,18 +474,12 @@ const buildXenonJevRequestFromEntryInputWithGeometry = (
     const { context, bars, chartInput, questionSet } = yield* extractXenonChartParameters(input, v60Geometry)
     const rendered = yield* renderXenonCandidateChart(bars, chartInput)
     const features: XenonFeatureInputs = context.featureInputs
-    const chartScaleLayout: XenonChartScaleLayout | undefined =
-      includeSplitScaleLegend && rendered.projection.bracketPanel !== undefined
-        ? {
-            mode: 'split_bracket_inset',
-            stopInMainPane: rendered.projection.stopPriceY !== null,
-            targetInMainPane: rendered.projection.targetPriceY !== null,
-          }
-        : undefined
+    const chartScaleLayout = chartScaleLayoutForProjection(rendered.projection, includeSplitScaleLegend)
     const prepared = yield* buildV59XenonJevRequestCompact({
       features,
       pngBase64: rendered.dataBase64,
       pngHash: rendered.pngHash,
+      verifiedChart: rendered,
       questionSet,
       signalMinute: context.signalMinute,
       ...(chartScaleLayout === undefined ? {} : { chartScaleLayout }),

@@ -11,7 +11,7 @@ import {
   usesXenonExecutionParityV2,
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
-import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
+import { validateV59XenonEntryInput } from './v59-xenon-candidate-request'
 import { CryptoFeeTierSchema } from '../broker/crypto-fees'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
@@ -154,7 +154,7 @@ const verifyEntryInferenceBindings = (value: EntryInferenceMaterial) =>
     if (usesXenonJevSystemOneFilter(value.protocol)) {
       if (instrumentMarket(source.symbol) !== MarketKind.Equity)
         return yield* Result.fail(new JevContractError({ message: 'Xenon v59 entry evidence requires a US equity' }))
-      yield* buildV59XenonJevRequestFromEntryInput(value)
+      yield* validateV59XenonEntryInput(value)
     } else if (hasCompositeEntryProtocol(value.protocol)) {
       yield* compositeEntryContext(value.numericalState)
       if (instrumentMarket(source.symbol) !== MarketKind.Equity)
