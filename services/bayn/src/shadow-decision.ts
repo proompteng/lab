@@ -313,6 +313,7 @@ const decodeObserveShadowDecisionInputFast = (
   let checkedCoherentOrders: readonly Order[] | undefined
   let checkedCoherentAccountId: string | undefined
   let checkedCoherentObservedAt: string | undefined
+  let checkedCoherentTailObservedAt: string | undefined
 
   for (let index = 0; index < rawRiskInputs.length; index++) {
     const rawRiskInput = rawRiskInputs[index]
@@ -330,6 +331,18 @@ const decodeObserveShadowDecisionInputFast = (
     if (typeof accountId !== 'string' || typeof ordersObservedAt !== 'string') {
       return decodeObserveShadowDecisionInputResult(inputValue)
     }
+    const rawSettledOrderTail = rawState['settledOrderTail']
+    let tailLatestObservedAt: string | undefined
+    if (rawSettledOrderTail !== undefined) {
+      if (
+        !isPlainDataRecord(rawSettledOrderTail) ||
+        typeof rawSettledOrderTail['latestObservedAt'] !== 'string' ||
+        rawSettledOrderTail['latestObservedAt'] !== ordersObservedAt
+      ) {
+        continue
+      }
+      tailLatestObservedAt = rawSettledOrderTail['latestObservedAt']
+    }
     let verifiedRiskOrders: readonly Order[]
     if (verifiedPlannerOrders !== undefined && rawStateOrders === rawPlannerOrders) {
       verifiedRiskOrders = verifiedPlannerOrders
@@ -341,14 +354,16 @@ const decodeObserveShadowDecisionInputFast = (
     const alreadyChecked =
       verifiedRiskOrders === checkedCoherentOrders &&
       accountId === checkedCoherentAccountId &&
-      ordersObservedAt === checkedCoherentObservedAt
+      ordersObservedAt === checkedCoherentObservedAt &&
+      tailLatestObservedAt === checkedCoherentTailObservedAt
     if (!alreadyChecked) {
-      if (!verifyOrdersBookCoherent(verifiedRiskOrders, accountId, ordersObservedAt)) {
+      if (!verifyOrdersBookCoherent(verifiedRiskOrders, accountId, ordersObservedAt, tailLatestObservedAt)) {
         return decodeObserveShadowDecisionInputResult(inputValue)
       }
       checkedCoherentOrders = verifiedRiskOrders
       checkedCoherentAccountId = accountId
       checkedCoherentObservedAt = ordersObservedAt
+      checkedCoherentTailObservedAt = tailLatestObservedAt
     }
     restoredRiskOrders[index] = verifiedRiskOrders
     strippedAnyRiskOrders = true
@@ -733,17 +748,21 @@ const reduceShadowDelta = (
     reservedBuyingPowerMicros: accumulator.reservedBuyingPower.toString(),
     dailyTradedNotionalMicros: accumulator.dailyTradedNotional.toString(),
   }
-  const state =
-    isVerifiedFrozenOrderArray(provided.state.orders) && provided.state.orders.length > 0
-      ? Result.map(
-          Result.mapError(decodeCumulativeStateResult({ ...cumulativeStateInput, orders: [] }), (cause) =>
-            error('contract', 'cumulative shadow risk state is invalid', cause),
-          ),
-          (decodedState) => ({ ...decodedState, orders: provided.state.orders }),
-        )
-      : Result.mapError(decodeCumulativeStateResult(cumulativeStateInput), (cause) =>
+  const canSkipOrderRedecode =
+    isVerifiedFrozenOrderArray(provided.state.orders) &&
+    provided.state.orders.length > 0 &&
+    (provided.state.settledOrderTail === undefined ||
+      provided.state.settledOrderTail.latestObservedAt === provided.state.ordersObservedAt)
+  const state = canSkipOrderRedecode
+    ? Result.map(
+        Result.mapError(decodeCumulativeStateResult({ ...cumulativeStateInput, orders: [] }), (cause) =>
           error('contract', 'cumulative shadow risk state is invalid', cause),
-        )
+        ),
+        (decodedState) => ({ ...decodedState, orders: provided.state.orders }),
+      )
+    : Result.mapError(decodeCumulativeStateResult(cumulativeStateInput), (cause) =>
+        error('contract', 'cumulative shadow risk state is invalid', cause),
+      )
   if (Result.isFailure(state)) return Result.fail(state.failure)
   const evaluation = evaluate({
     intent: intent.success,

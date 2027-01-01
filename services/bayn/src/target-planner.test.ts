@@ -25,7 +25,7 @@ import {
   type Position,
   type Reconciliation,
 } from './execution/contracts'
-import { reconciledStateHash } from './reconciliation/broker-model'
+import { reconciledStateHash, type SettledOrderTail } from './reconciliation/broker-model'
 import {
   TargetPlanReason,
   TargetPlanStatus,
@@ -62,6 +62,7 @@ interface FixtureOptions {
   readonly observedAt?: string
   readonly orders?: readonly Order[]
   readonly ordersObservedAt?: string
+  readonly settledOrderTail?: SettledOrderTail
   readonly positions?: readonly Position[]
   readonly positionsObservedAt?: string
   readonly priceMicros?: Readonly<Record<string, string>>
@@ -121,6 +122,7 @@ const reconciliation = (
   positionsObservedAt: string,
   orders: readonly Order[],
   ordersObservedAt: string,
+  settledOrderTail?: SettledOrderTail,
 ): Reconciliation => {
   const stateHash = Result.getOrThrow(
     reconciledStateHash({
@@ -129,6 +131,7 @@ const reconciliation = (
       positionsObservedAt,
       orders,
       ordersObservedAt,
+      ...(settledOrderTail === undefined ? {} : { settledOrderTail }),
       accountingHash,
     }),
   )
@@ -206,8 +209,16 @@ const fixture = (options: FixtureOptions = {}): TargetPlannerInput => {
       positionsObservedAt,
       orders,
       ordersObservedAt,
+      ...(options.settledOrderTail === undefined ? {} : { settledOrderTail: options.settledOrderTail }),
       accountingHash,
-      reconciliation: reconciliation(account, positions, positionsObservedAt, orders, ordersObservedAt),
+      reconciliation: reconciliation(
+        account,
+        positions,
+        positionsObservedAt,
+        orders,
+        ordersObservedAt,
+        options.settledOrderTail,
+      ),
       unknownOrderCount: options.unknownOrderCount ?? 0,
     },
     allocationCapitalMicros: options.allocationCapitalMicros ?? account.equityMicros,
@@ -1420,4 +1431,54 @@ test('property: one quote gate enforces the exact market spread boundary and pos
       expect(Result.getOrThrow(jevEntryQuoteExclusion({ ...quote, askSize: 0 }))).not.toBeNull()
     }),
   )
+})
+
+test('target planner supports broker-state.v2 settledOrderTail without pushing tail latestObservedAt into freshness sourceTimes', () => {
+  const earlierInlineAt = '2026-07-23T13:28:25.000Z'
+  const staleTailObservedAt = '2026-07-23T13:20:00.000Z' // older than maximumInputAgeMs=120s
+  const tailAtBroker = {
+    tailHash: hash('b'),
+    orderCount: 3_460,
+    latestObservedAt: brokerObservedAt,
+  }
+
+  // 1. Empty inline orders + settledOrderTail at ordersObservedAt plans cleanly.
+  const emptyInlinePlan = planSuccess(fixture({ orders: [], settledOrderTail: tailAtBroker }))
+  expect(emptyInlinePlan.status).toBe(TargetPlanStatus.Planned)
+
+  // 2. Paginated: inline terminal order earlier than settledOrderTail.latestObservedAt === ordersObservedAt plans cleanly.
+  const inlineOlderPlan = planSuccess(
+    fixture({
+      orders: [order(OrderStatus.Filled, 'AMD', earlierInlineAt)],
+      settledOrderTail: tailAtBroker,
+    }),
+  )
+  expect(inlineOlderPlan.status).toBe(TargetPlanStatus.Planned)
+
+  // 3. Paginated: settledOrderTail.latestObservedAt older than maximumInputAgeMs does NOT trigger InputStale when
+  // inline order + ordersObservedAt are fresh (proving settledOrderTail.latestObservedAt is excluded from sourceTimes).
+  const tailOlderPlan = planSuccess(
+    fixture({
+      orders: [order(OrderStatus.Filled, 'AMD', brokerObservedAt)],
+      settledOrderTail: { ...tailAtBroker, latestObservedAt: staleTailObservedAt },
+    }),
+  )
+  expect(tailOlderPlan.status).toBe(TargetPlanStatus.Planned)
+
+  // 4. Rejects tail.latestObservedAt > ordersObservedAt and max(inline, tail) < ordersObservedAt with InputMismatch.
+  const futureTail = planSuccess(
+    fixture({
+      orders: [],
+      settledOrderTail: { ...tailAtBroker, latestObservedAt: '2026-07-23T13:28:31.000Z' },
+    }),
+  )
+  expect(futureTail).toMatchObject({ status: TargetPlanStatus.Blocked, reason: TargetPlanReason.InputMismatch })
+
+  const laggingTail = planSuccess(
+    fixture({
+      orders: [],
+      settledOrderTail: { ...tailAtBroker, latestObservedAt: earlierInlineAt },
+    }),
+  )
+  expect(laggingTail).toMatchObject({ status: TargetPlanStatus.Blocked, reason: TargetPlanReason.InputMismatch })
 })

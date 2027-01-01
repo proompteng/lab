@@ -235,7 +235,7 @@ const brokerStateIsCoherent = (facts: TargetPlannerFacts): boolean => {
   }
   let previousBrokerOrderId: string | undefined
   const seenClientOrderIds = new Set<string>()
-  let latestOrderObservation = ''
+  let latestInlineObservation = ''
   let unknownOrderCount = 0
   for (let index = 0; index < state.orders.length; index++) {
     const order = state.orders[index]!
@@ -244,10 +244,21 @@ const brokerStateIsCoherent = (facts: TargetPlannerFacts): boolean => {
     if (seenClientOrderIds.has(order.clientOrderId)) return false
     seenClientOrderIds.add(order.clientOrderId)
     if (order.observedAt > state.ordersObservedAt) return false
-    if (order.observedAt > latestOrderObservation) latestOrderObservation = order.observedAt
+    if (order.observedAt > latestInlineObservation) latestInlineObservation = order.observedAt
     if (order.intentId === undefined) unknownOrderCount += 1
   }
-  if (state.orders.length > 0 && latestOrderObservation !== state.ordersObservedAt) return false
+  const tailLatestObservedAt = state.settledOrderTail?.latestObservedAt
+  if (tailLatestObservedAt !== undefined && tailLatestObservedAt > state.ordersObservedAt) return false
+  const latestOrderObservation =
+    tailLatestObservedAt !== undefined && tailLatestObservedAt > latestInlineObservation
+      ? tailLatestObservedAt
+      : latestInlineObservation
+  if (
+    (state.orders.length > 0 || state.settledOrderTail !== undefined) &&
+    latestOrderObservation !== state.ordersObservedAt
+  ) {
+    return false
+  }
   if (state.unknownOrderCount !== unknownOrderCount) return false
   if (facts.allocationCapital > facts.equity) return false
   if (input.referencePrices.contentHash !== facts.referencePriceHash) return false

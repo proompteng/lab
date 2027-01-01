@@ -8,6 +8,7 @@ import auditReaderViewGrant from '../../migrations/0227_audit_reader_view_grant'
 import executionQualityBenchmarkNotional from '../../migrations/0231_execution_quality_benchmark_notional'
 import executionDecisionReferenceTargets from '../../migrations/0232_execution_decision_reference_targets'
 import researchExperiments from '../../migrations/0233_research_experiments'
+import brokerOrderTails from '../../migrations/0290_broker_order_tails'
 import { BaynKnowledge, strictKnowledge } from '@/tools/ontology/auto-ontology-knowledge'
 import { localPostgresTestUrl } from '@/tools/ci/postgres-test-databases'
 import { Broker, OrderSide, OrderStatus } from '../execution/contracts'
@@ -190,7 +191,7 @@ integration('Bayn audit reader grants', () => {
         const sql = yield* PgClient.PgClient
         yield* postgresMigrations
         expect(
-          yield* sql`SELECT migration_id, name FROM schema_migrations WHERE migration_id IN (226, 227, 230, 231, 232, 233) ORDER BY migration_id`,
+          yield* sql`SELECT migration_id, name FROM schema_migrations WHERE migration_id IN (226, 227, 230, 231, 232, 233, 290) ORDER BY migration_id`,
         ).toEqual([
           { migration_id: 226, name: 'audit_reader_grants' },
           { migration_id: 227, name: 'audit_reader_view_grant' },
@@ -198,6 +199,7 @@ integration('Bayn audit reader grants', () => {
           { migration_id: 231, name: 'execution_quality_benchmark_notional' },
           { migration_id: 232, name: 'execution_decision_reference_targets' },
           { migration_id: 233, name: 'research_experiments' },
+          { migration_id: 290, name: 'broker_order_tails' },
         ])
         expect(yield* sql`SELECT rolname FROM pg_roles WHERE rolname = 'bayn_audit_ro'`).toEqual([])
 
@@ -217,6 +219,8 @@ integration('Bayn audit reader grants', () => {
               yield* executionDecisionReferenceTargets
               yield* researchExperiments
               yield* researchExperiments
+              yield* brokerOrderTails
+              yield* brokerOrderTails
               yield* sql`INSERT INTO execution_controller_observations(controller_key,status)
                 SELECT 'retained', '{"last_pass":{"positionHold":{"evidence":{"portfolio":{"brokerState":{"orders":[1,2]}}}}}}'
                 FROM generate_series(1,2)`
@@ -254,6 +258,7 @@ integration('Bayn audit reader grants', () => {
               `,
               ).toEqual([])
               expect(yield* sql`SELECT 1 FROM public.orders LIMIT 0`).toEqual([])
+              expect(yield* sql`SELECT 1 FROM public.broker_order_tails LIMIT 0`).toEqual([])
               expect(yield* sql`SELECT 1 FROM public.broker_fee_accounting_evidence LIMIT 0`).toEqual([])
               const ledgerAnalysis = seed.analyses.find(
                 (item) => item.name === 'Bayn: Alpha research experiment ledger',

@@ -789,6 +789,7 @@ const executionMaterialIssues = (
           positionsObservedAt: facts.state.positionsObservedAt,
           orders: facts.state.orders,
           ordersObservedAt: facts.state.ordersObservedAt,
+          ...(facts.state.settledOrderTail === undefined ? {} : { settledOrderTail: facts.state.settledOrderTail }),
           accountingHash: facts.state.accountingHash,
         })
         const expectedMarketDataHash = executionMarketData?.contentHash ?? document.bindings.snapshotContentHash
@@ -1466,6 +1467,7 @@ export const makeExecutionDecisionDocument = (
           let checkedOrders: readonly Order[] | undefined
           let checkedAccountId: string | undefined
           let checkedObservedAt: string | undefined
+          let checkedTailObservedAt: string | undefined
           for (let index = 0; index < detachedDeltaRisk.length; index++) {
             const entry = detachedDeltaRisk[index]
             if (!isPlainEvidenceRecord(entry)) continue
@@ -1479,13 +1481,29 @@ export const makeExecutionDecisionDocument = (
             const accountId = isPlainEvidenceRecord(account) ? account['accountId'] : undefined
             const ordersObservedAt = state['ordersObservedAt']
             if (typeof accountId !== 'string' || typeof ordersObservedAt !== 'string') continue
+            const rawSettledOrderTail = state['settledOrderTail']
+            let tailLatestObservedAt: string | undefined
+            if (rawSettledOrderTail !== undefined) {
+              if (
+                !isPlainEvidenceRecord(rawSettledOrderTail) ||
+                typeof rawSettledOrderTail['latestObservedAt'] !== 'string' ||
+                rawSettledOrderTail['latestObservedAt'] !== ordersObservedAt
+              ) {
+                continue
+              }
+              tailLatestObservedAt = rawSettledOrderTail['latestObservedAt']
+            }
             const alreadyChecked =
-              rawOrders === checkedOrders && accountId === checkedAccountId && ordersObservedAt === checkedObservedAt
+              rawOrders === checkedOrders &&
+              accountId === checkedAccountId &&
+              ordersObservedAt === checkedObservedAt &&
+              tailLatestObservedAt === checkedTailObservedAt
             if (!alreadyChecked) {
-              if (!verifyOrdersBookCoherent(rawOrders, accountId, ordersObservedAt)) continue
+              if (!verifyOrdersBookCoherent(rawOrders, accountId, ordersObservedAt, tailLatestObservedAt)) continue
               checkedOrders = rawOrders
               checkedAccountId = accountId
               checkedObservedAt = ordersObservedAt
+              checkedTailObservedAt = tailLatestObservedAt
             }
             restoredDeltaRiskOrders ??= Array.from({ length: detachedDeltaRisk.length })
             restoredDeltaRiskOrders[index] = rawOrders
