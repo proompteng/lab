@@ -334,7 +334,12 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
 
   const selectDecisionDocuments: CycleQueries['selectDecisionDocuments'] = (cycleId, options) =>
     Effect.gen(function* () {
-      const includeStoreEvidence = options?.includeStoreEvidence !== false
+      const storeEvidenceMode =
+        options?.includeStoreEvidence === false
+          ? 'none'
+          : options?.includeStoreEvidence === 'completion-only'
+            ? 'completion-only'
+            : 'full'
       // Capture once: another fiber may replace the slot while this query waits.
       const retained = retainedDecisions.get(cycleId)
       const retainedTuple =
@@ -347,12 +352,13 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
       const retainedTupleVersion = retainedTuple?.tupleVersion ?? null
       const retainedTupleDigest = retainedTuple?.digest ?? retainedTuple?.document.contentHash ?? null
       yield* Effect.annotateCurrentSpan({
-        'bayn.cycle.decision-read.include_store_evidence': includeStoreEvidence,
+        'bayn.cycle.decision-read.include_store_evidence': storeEvidenceMode !== 'none',
+        'bayn.cycle.decision-read.store_evidence_mode': storeEvidenceMode,
         'bayn.cycle.decision-read.retained_available': retained !== undefined,
         'bayn.cycle.decision-read.retained_wire_bytes': retained?.bytes ?? 0,
         'bayn.cycle.decision-read.tuple_guard_available': tupleGuardEnabled,
       })
-      const rows = yield* includeStoreEvidence
+      const rows = yield* storeEvidenceMode === 'full'
         ? sql<Record<string, unknown>>`
       WITH decision_read AS MATERIALIZED (
         SELECT
@@ -414,7 +420,69 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
         execution_generation_is_superseded
       FROM decision_read
       `.pipe(Effect.flatMap(decodeStoredDecisionDocumentRows))
-        : sql<Record<string, unknown>>`
+        : storeEvidenceMode === 'completion-only'
+          ? sql<Record<string, unknown>>`
+      WITH decision_read AS MATERIALIZED (
+        SELECT
+          autonomous_cycle_shadow_decisions.decision_hash,
+          guard.tuple_version,
+          guard.tuple_matches,
+          CASE
+            WHEN guard.tuple_matches THEN ${retainedTupleDigest}::text
+            WHEN meta.document_digest IS NOT NULL THEN meta.document_digest
+            ELSE encode(sha256(convert_to(document::text, 'UTF8')), 'hex')
+          END AS document_digest,
+          CASE
+            WHEN guard.tuple_matches THEN NULL::integer
+            ELSE meta.document_bytes
+          END AS document_bytes,
+          CASE
+            WHEN guard.tuple_matches THEN NULL
+            ELSE document
+          END AS document,
+          paper_cycle_completion_evidence_matches(
+            autonomous_cycle_shadow_decisions.cycle_id,
+            autonomous_cycle_shadow_decisions.decision_hash,
+            ${databaseClock.now}
+          ) AS execution_completion_evidence_matches,
+          NULL::boolean AS execution_generation_is_superseded
+        FROM autonomous_cycle_shadow_decisions
+        LEFT JOIN execution_shadow_decision_metadata AS meta
+          ON to_regclass('pg_temp.autonomous_cycle_shadow_decisions') IS NULL
+         AND meta.cycle_id = autonomous_cycle_shadow_decisions.cycle_id
+         AND meta.decision_hash = autonomous_cycle_shadow_decisions.decision_hash
+        CROSS JOIN LATERAL (
+          SELECT
+            tv.tuple_version,
+            (
+              ${tupleGuardEnabled}::boolean
+              AND autonomous_cycle_shadow_decisions.cycle_id = ${retainedTupleCycleId}::text
+              AND autonomous_cycle_shadow_decisions.decision_hash IS NOT DISTINCT FROM ${retainedTupleDecisionHash}::text
+              AND tv.tuple_version = ${retainedTupleVersion}::text
+            ) AS tuple_matches
+          FROM (
+            SELECT
+              autonomous_cycle_shadow_decisions.tableoid::text || ':' ||
+              pg_relation_filenode(autonomous_cycle_shadow_decisions.tableoid)::text || ':' ||
+              autonomous_cycle_shadow_decisions.ctid::text || ':' ||
+              autonomous_cycle_shadow_decisions.xmin::text || ':' ||
+              autonomous_cycle_shadow_decisions.cmin::text AS tuple_version
+          ) AS tv
+        ) AS guard
+        WHERE autonomous_cycle_shadow_decisions.cycle_id = ${cycleId}
+      )
+      SELECT
+        CASE WHEN tuple_matches OR document_digest = ${retained?.digest ?? null} THEN NULL ELSE document END AS document,
+        CASE WHEN tuple_matches THEN true ELSE COALESCE(document_digest = ${retained?.digest ?? null}, false) END AS matches_retained_document,
+        document_digest,
+        document_bytes,
+        decision_hash,
+        tuple_version,
+        execution_completion_evidence_matches,
+        execution_generation_is_superseded
+      FROM decision_read
+      `.pipe(Effect.flatMap(decodeStoredDecisionDocumentRows))
+          : sql<Record<string, unknown>>`
       WITH decision_read AS MATERIALIZED (
         SELECT
           autonomous_cycle_shadow_decisions.decision_hash,
@@ -510,8 +578,20 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
               tupleVersion: row.tuple_version,
             })
           }
-          if (!includeStoreEvidence) {
+          if (storeEvidenceMode === 'none') {
             return Object.freeze({ ...document })
+          }
+          if (storeEvidenceMode === 'completion-only') {
+            if (row.execution_completion_evidence_matches === null) {
+              return yield* failCycleStore(
+                'read-decision-document',
+                'invariant',
+                'cycle decision completion evidence was missing',
+              )
+            }
+            return attachCycleDecisionStoreEvidence(document, {
+              executionCompletionEvidenceMatches: row.execution_completion_evidence_matches,
+            })
           }
           if (row.execution_completion_evidence_matches === null || row.execution_generation_is_superseded === null) {
             return yield* failCycleStore(

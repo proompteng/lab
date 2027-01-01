@@ -27,6 +27,7 @@ import reconciliationAccountRevisions from '../../migrations/0284_reconciliation
 import controllerStatusFastPath from '../../migrations/0285_controller_status_fast_path'
 import completeHistoryRevisions from '../../migrations/0286_complete_history_revisions'
 import baynCriticalPathPerformance from '../../migrations/0287_bayn_critical_path_performance'
+import brokerFeeViewsLeftJoin from '../../migrations/0288_broker_fee_views_left_join'
 import v59SessionSchedule from '../../migrations/0261_v59_session_schedule'
 import dropUnusedV48AndLegacyTables from '../../migrations/0262_drop_unused_v48_and_legacy_tables'
 import dropArchivedLegacyTables from '../../migrations/0263_drop_archived_legacy_tables'
@@ -322,6 +323,7 @@ export const migrationLoader = PgMigrator.fromRecord({
   '285_controller_status_fast_path': controllerStatusFastPath,
   '286_complete_history_revisions': completeHistoryRevisions,
   '287_bayn_critical_path_performance': baynCriticalPathPerformance,
+  '288_broker_fee_views_left_join': brokerFeeViewsLeftJoin,
   '253_v52_protocol_cutover': v52ProtocolCutover,
   '252_execution_shadow_decision_metadata': executionShadowDecisionMetadata,
   '251_intraday_alpha_v4_admission': intradayAlphaV4Admission,
