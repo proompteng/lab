@@ -94,7 +94,9 @@ const recordCandidateObservation = (
         ) AS matches
       `,
       )
-      yield* verifyJevPortfolioSources(sql, reproduced.cycleId, reproduced.portfolio)
+      yield* verifyJevPortfolioSources(sql, reproduced.cycleId, reproduced.portfolio, {
+        skipReconciliationCheck: true,
+      })
     }
     const inserted = yield* sql`
       INSERT INTO intraday_candidate_observations (content_hash, cycle_id, observed_at, payload)

@@ -23,13 +23,6 @@ const WEIGHT_SUM_TOLERANCE = 1e-12
 
 export const compareText = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0)
 
-const isStrictlySorted = (values: readonly string[]): boolean =>
-  values.every((value, index) => {
-    if (index === 0) return true
-    const previous = values[index - 1]
-    return previous !== undefined && previous < value
-  })
-
 const sameStrings = (left: readonly string[], right: readonly string[]): boolean =>
   left.length === right.length && left.every((value, index) => value === right[index])
 
@@ -144,6 +137,28 @@ export const parseTargetPlannerFacts = (input: TargetPlannerInput, hashes: Targe
     input.brokerState.positions.map((position) => [position.symbol, BigInt(position.quantityAtoms)] as const),
   )
   const equity = BigInt(input.brokerState.account.equityMicros)
+  const rawSourceTimes: string[] = [
+    input.referencePrices.observedAt,
+    input.brokerState.account.observedAt,
+    input.brokerState.positionsObservedAt,
+    input.brokerState.ordersObservedAt,
+    input.brokerState.reconciliation.reconciledAt,
+  ]
+  const seenSourceTimes = new Set<string>(rawSourceTimes)
+  for (let index = 0; index < input.brokerState.positions.length; index++) {
+    const observedAt = input.brokerState.positions[index]!.observedAt
+    if (!seenSourceTimes.has(observedAt)) {
+      seenSourceTimes.add(observedAt)
+      rawSourceTimes.push(observedAt)
+    }
+  }
+  for (let index = 0; index < input.brokerState.orders.length; index++) {
+    const observedAt = input.brokerState.orders[index]!.observedAt
+    if (!seenSourceTimes.has(observedAt)) {
+      seenSourceTimes.add(observedAt)
+      rawSourceTimes.push(observedAt)
+    }
+  }
   return {
     input,
     ...hashes,
@@ -159,15 +174,7 @@ export const parseTargetPlannerFacts = (input: TargetPlannerInput, hashes: Targe
     positionMarketValues,
     observedAt: Date.parse(input.observedAt),
     submissionCutoffAt: Date.parse(input.submissionCutoffAt),
-    sourceTimes: [
-      input.referencePrices.observedAt,
-      input.brokerState.account.observedAt,
-      input.brokerState.positionsObservedAt,
-      input.brokerState.ordersObservedAt,
-      input.brokerState.reconciliation.reconciledAt,
-      ...input.brokerState.positions.map((position) => position.observedAt),
-      ...input.brokerState.orders.map((order) => order.observedAt),
-    ].map(Date.parse),
+    sourceTimes: rawSourceTimes.map(Date.parse),
     priceIncrement: BigInt(input.precision.priceIncrementMicros),
     quantityIncrement: BigInt(input.precision.quantityIncrementAtoms),
     minimumBuyNotional: BigInt(input.precision.minimumBuyNotionalMicros),
@@ -207,45 +214,57 @@ const brokerStateIsCoherent = (facts: TargetPlannerFacts): boolean => {
     quantityIncrement,
   } = facts
   const state = input.brokerState
-  const positionSymbols = state.positions.map((position) => position.symbol)
-  const brokerOrderIds = state.orders.map((order) => order.brokerOrderId)
-  const clientOrderIds = state.orders.map((order) => order.clientOrderId)
-  const latestOrderObservation = state.orders.reduce(
-    (latest, order) => (order.observedAt > latest ? order.observedAt : latest),
-    '',
-  )
-  const unknownOrderCount = state.orders.filter((order) => order.intentId === undefined).length
-  return (
-    new Set(positionSymbols).size === positionSymbols.length &&
-    isStrictlySorted(positionSymbols) &&
-    state.positions.every((position) => position.observedAt === state.positionsObservedAt) &&
-    positionQuantities.every((quantity, index) => {
-      const marketValue = positionMarketValues[index]
-      return (
-        marketValue !== undefined &&
-        (quantity === 0n) === (marketValue === 0n) &&
-        (quantity <= 0n || marketValue > 0n) &&
-        (quantity >= 0n || marketValue < 0n)
-      )
-    }) &&
-    new Set(brokerOrderIds).size === brokerOrderIds.length &&
-    isStrictlySorted(brokerOrderIds) &&
-    new Set(clientOrderIds).size === clientOrderIds.length &&
-    state.orders.every((order) => order.observedAt <= state.ordersObservedAt) &&
-    (state.orders.length === 0 || latestOrderObservation === state.ordersObservedAt) &&
-    state.unknownOrderCount === unknownOrderCount &&
-    facts.allocationCapital <= facts.equity &&
-    input.referencePrices.contentHash === facts.referencePriceHash &&
-    Object.values(input.targetWeights).every(
-      (weight) => Math.abs(weight) <= (input.maximumSymbolWeight ?? 1) + WEIGHT_SUM_TOLERANCE,
-    ) &&
-    Object.values(input.targetWeights).reduce((total, weight) => total + Math.abs(weight), 0) <=
-      (input.maximumGrossWeight ?? 1) + WEIGHT_SUM_TOLERANCE &&
-    [...prices.entries(), ...bidPrices.entries(), ...askPrices.entries()].every(
-      ([symbol, price]) => price % (instrumentMarket(symbol) === MarketKind.Crypto ? 1n : priceIncrement) === 0n,
-    ) &&
-    positionQuantities.every((quantity) => quantity % quantityIncrement === 0n)
-  )
+  let previousPositionSymbol: string | undefined
+  for (let index = 0; index < state.positions.length; index++) {
+    const position = state.positions[index]!
+    if (previousPositionSymbol !== undefined && !(previousPositionSymbol < position.symbol)) return false
+    previousPositionSymbol = position.symbol
+    if (position.observedAt !== state.positionsObservedAt) return false
+    const quantity = positionQuantities[index]
+    const marketValue = positionMarketValues[index]
+    if (
+      quantity === undefined ||
+      marketValue === undefined ||
+      (quantity === 0n) !== (marketValue === 0n) ||
+      (quantity > 0n && marketValue <= 0n) ||
+      (quantity < 0n && marketValue >= 0n) ||
+      quantity % quantityIncrement !== 0n
+    ) {
+      return false
+    }
+  }
+  let previousBrokerOrderId: string | undefined
+  const seenClientOrderIds = new Set<string>()
+  let latestOrderObservation = ''
+  let unknownOrderCount = 0
+  for (let index = 0; index < state.orders.length; index++) {
+    const order = state.orders[index]!
+    if (previousBrokerOrderId !== undefined && !(previousBrokerOrderId < order.brokerOrderId)) return false
+    previousBrokerOrderId = order.brokerOrderId
+    if (seenClientOrderIds.has(order.clientOrderId)) return false
+    seenClientOrderIds.add(order.clientOrderId)
+    if (order.observedAt > state.ordersObservedAt) return false
+    if (order.observedAt > latestOrderObservation) latestOrderObservation = order.observedAt
+    if (order.intentId === undefined) unknownOrderCount += 1
+  }
+  if (state.orders.length > 0 && latestOrderObservation !== state.ordersObservedAt) return false
+  if (state.unknownOrderCount !== unknownOrderCount) return false
+  if (facts.allocationCapital > facts.equity) return false
+  if (input.referencePrices.contentHash !== facts.referencePriceHash) return false
+  let grossWeight = 0
+  const maxSymbolWeight = (input.maximumSymbolWeight ?? 1) + WEIGHT_SUM_TOLERANCE
+  for (const weight of Object.values(input.targetWeights)) {
+    const absWeight = Math.abs(weight)
+    if (absWeight > maxSymbolWeight) return false
+    grossWeight += absWeight
+  }
+  if (grossWeight > (input.maximumGrossWeight ?? 1) + WEIGHT_SUM_TOLERANCE) return false
+  for (const map of [prices, bidPrices, askPrices]) {
+    for (const [symbol, price] of map) {
+      if (price % (instrumentMarket(symbol) === MarketKind.Crypto ? 1n : priceIncrement) !== 0n) return false
+    }
+  }
+  return true
 }
 
 const brokerStateIsCurrent = (facts: TargetPlannerFacts): boolean => {

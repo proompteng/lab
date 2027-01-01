@@ -4,7 +4,13 @@ import { Cause, Effect, Layer, Logger, Match, Queue, Result, Schema } from 'effe
 
 import { attachVerifiedFrozenCanonicalBytes, canonicalJsonEqualV1, sha256 } from './hash'
 import { retainCompactOwnedWorkerEntryTarget, retainOwnedWorkerEntryTarget } from './jev/decision'
-import { ExecutionMarketDataBindingSchema, type ExecutionMarketDataBinding } from './shadow-decision-contract'
+import type { JevExitTarget } from './jev/exit'
+import { decodeAndInternFrozenOrders } from './reconciliation/broker-model'
+import {
+  ExecutionMarketDataBindingSchema,
+  retainCompactOwnedWorkerExitTarget,
+  type ExecutionMarketDataBinding,
+} from './shadow-decision-contract'
 import {
   ExecutionMarketDataBindingBase,
   markOwnedExecutionMarketDataBinding,
@@ -105,6 +111,101 @@ const withOwnedWorkerEntryTarget = (
         : { _tag: 'Execution', input: { ...request.input, compiledDecision: target } },
     ownedTarget: target,
   }
+}
+
+const withOwnedWorkerExitTarget = (
+  request: DecisionConstructionRequest,
+  ownedTargetTransport: OwnedWorkerPayloadDigest | undefined,
+): {
+  readonly request: DecisionConstructionRequest
+  readonly ownedTarget?: JevExitTarget
+  readonly invalidTransport?: true
+} => {
+  if (ownedTargetTransport === undefined) return { request, invalidTransport: true }
+  const target = retainCompactOwnedWorkerExitTarget(
+    request.input.compiledDecision,
+    ownedTargetTransport.canonicalBytes,
+    ownedTargetTransport.hash,
+  )
+  if (target === undefined) return { request, invalidTransport: true }
+  return {
+    request:
+      request._tag === 'Observe'
+        ? { _tag: 'Observe', input: { ...request.input, compiledDecision: target } }
+        : { _tag: 'Execution', input: { ...request.input, compiledDecision: target } },
+    ownedTarget: target,
+  }
+}
+
+const preInternWorkerOrders = (
+  request: DecisionConstructionRequest,
+  sharedExitPortfolioOrders: boolean | undefined,
+): DecisionConstructionRequest => {
+  let nextInput = request.input
+  const plannerInput = nextInput.plannerInput
+  const rawPlannerOrders = plannerInput?.brokerState?.orders
+  if (Array.isArray(rawPlannerOrders) && rawPlannerOrders.length > 0) {
+    const interned = decodeAndInternFrozenOrders(rawPlannerOrders)
+    if (Result.isSuccess(interned) && interned.success !== rawPlannerOrders) {
+      nextInput = {
+        ...nextInput,
+        plannerInput: {
+          ...plannerInput,
+          brokerState: {
+            ...plannerInput.brokerState,
+            orders: interned.success,
+          },
+        },
+      }
+    }
+  }
+  if (sharedExitPortfolioOrders !== true) {
+    const compiled: unknown = nextInput.compiledDecision
+    if (
+      typeof compiled === 'object' &&
+      compiled !== null &&
+      'schemaVersion' in compiled &&
+      compiled.schemaVersion === 'bayn.jev-exit-target.v5' &&
+      'evidence' in compiled &&
+      typeof compiled.evidence === 'object' &&
+      compiled.evidence !== null &&
+      'portfolio' in compiled.evidence &&
+      typeof compiled.evidence.portfolio === 'object' &&
+      compiled.evidence.portfolio !== null &&
+      'brokerState' in compiled.evidence.portfolio &&
+      typeof compiled.evidence.portfolio.brokerState === 'object' &&
+      compiled.evidence.portfolio.brokerState !== null
+    ) {
+      const portfolio = compiled.evidence.portfolio as Record<string, unknown>
+      const brokerState = portfolio['brokerState'] as Record<string, unknown>
+      const rawExitOrders = brokerState['orders']
+      if (Array.isArray(rawExitOrders) && rawExitOrders.length > 0) {
+        const internedExit = decodeAndInternFrozenOrders(rawExitOrders)
+        if (Result.isSuccess(internedExit) && internedExit.success !== rawExitOrders) {
+          nextInput = {
+            ...nextInput,
+            compiledDecision: {
+              ...compiled,
+              evidence: {
+                ...compiled.evidence,
+                portfolio: {
+                  ...portfolio,
+                  brokerState: {
+                    ...brokerState,
+                    orders: internedExit.success,
+                  },
+                },
+              },
+            } as unknown as typeof nextInput.compiledDecision,
+          }
+        }
+      }
+    }
+  }
+  if (nextInput === request.input) return request
+  return request._tag === 'Observe'
+    ? { _tag: 'Observe', input: nextInput as typeof request.input }
+    : { _tag: 'Execution', input: nextInput as typeof request.input }
 }
 
 const withOwnedWorkerDecisionMarketData = (
@@ -263,6 +364,8 @@ if (parentPort !== null) {
             id,
             request,
             ownedEntryTarget,
+            ownedExitTarget,
+            omitExitTargetHash,
             ownedTargetTransport,
             sharedObservationOrders,
             sharedExitPortfolioOrders,
@@ -270,8 +373,9 @@ if (parentPort !== null) {
             strippedEqualManifest,
             sharedOrderRiskIndices,
           }) => {
+            const internedRequest = preInternWorkerOrders(request, sharedExitPortfolioOrders)
             const withOrders = restoreSharedOrderArrays(
-              request,
+              internedRequest,
               sharedOrderRiskIndices,
               sharedObservationOrders,
               sharedExitPortfolioOrders,
@@ -279,7 +383,9 @@ if (parentPort !== null) {
             const withTarget =
               ownedEntryTarget === true
                 ? withOwnedWorkerEntryTarget(withOrders, ownedTargetTransport)
-                : { request: withOrders, ownedTarget: undefined, invalidTransport: undefined }
+                : ownedExitTarget === true
+                  ? withOwnedWorkerExitTarget(withOrders, ownedTargetTransport)
+                  : { request: withOrders, ownedTarget: undefined, invalidTransport: undefined }
             const withMarketData =
               withTarget.invalidTransport === true
                 ? { request: withTarget.request, ownedDecisionMarketData: undefined, invalidTransport: true as const }
@@ -293,7 +399,10 @@ if (parentPort !== null) {
                 ? Effect.succeed<DecisionConstructionResponse>({
                     _tag: 'Failure',
                     failure: 'contract',
-                    message: 'compact owned worker entry target failed integrity verification',
+                    message:
+                      ownedExitTarget === true
+                        ? 'compact owned worker exit target failed integrity verification'
+                        : 'compact owned worker entry target failed integrity verification',
                     cause: 'ownedTargetTransport mismatch',
                   })
                 : withMarketData.invalidTransport === true
@@ -312,8 +421,11 @@ if (parentPort !== null) {
                       let wireResponse: DecisionConstructionResponse = response
                       if (response._tag === 'Executed') {
                         const omitTarget =
-                          withTarget.ownedTarget !== undefined &&
-                          response.document.strategyDecision === withTarget.ownedTarget
+                          (withTarget.ownedTarget !== undefined &&
+                            response.document.strategyDecision === withTarget.ownedTarget) ||
+                          (omitExitTargetHash !== undefined &&
+                            response.document.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5' &&
+                            response.document.bindings.strategyDecisionHash === omitExitTargetHash)
                         const omitMarketData =
                           withMarketData.ownedDecisionMarketData !== undefined &&
                           response.document.bindings.decisionMarketData === withMarketData.ownedDecisionMarketData
