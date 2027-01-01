@@ -8,6 +8,7 @@ import {
   type NativeArrival,
   type NativeArrivalEpoch,
 } from '../market-data/streaming/native-arrival'
+import { verifyOriginalMarketArrivalPayload } from '../market-data/streaming/historical'
 import { CaptureDisposition, restoreKafkaTransportTimestamp } from '../market-data/streaming/transport-evidence'
 import { decodeRawMarketRecord, marketSourceForTopic, RawMarketEventKind } from '../market-data/streaming/raw-events'
 import { compareCurrentMarketRecord, type ObservedMarketValue } from '../market-data/streaming/projection'
@@ -139,10 +140,15 @@ export const readValuationQuotes = (
                 if (arrival.receipt.disposition !== CaptureDisposition.Accepted) continue
                 const source = marketSourceForTopic(epoch.sources, arrival.record.topic)
                 if (source === undefined || arrival.record.topic !== source.topics.quotes) continue
+                const verified = verifyOriginalMarketArrivalPayload(arrival, source)
+                if (verified === undefined)
+                  return yield* new SystemAssessmentError({
+                    message: 'Valuation quote arrival payload failed verification',
+                  })
                 const timestampMs = restoreKafkaTransportTimestamp(arrival.originalTransport)
                 const event = yield* Effect.fromResult(
                   decodeRawMarketRecord(
-                    { ...arrival.record, ...(timestampMs === undefined ? {} : { timestampMs }) },
+                    { ...arrival.record, value: verified.value, ...(timestampMs === undefined ? {} : { timestampMs }) },
                     source,
                   ),
                 )
