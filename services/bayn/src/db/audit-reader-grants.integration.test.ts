@@ -10,6 +10,7 @@ import executionDecisionReferenceTargets from '../../migrations/0232_execution_d
 import researchExperiments from '../../migrations/0233_research_experiments'
 import brokerOrderTails from '../../migrations/0290_broker_order_tails'
 import controllerObservationsSlimmingAndPartitioning from '../../migrations/0292_controller_observations_slimming_and_partitioning'
+import coldArchiveReceipts from '../../migrations/0293_cold_archive_receipts'
 import { BaynKnowledge, strictKnowledge } from '@/tools/ontology/auto-ontology-knowledge'
 import { localPostgresTestUrl } from '@/tools/ci/postgres-test-databases'
 import { Broker, OrderSide, OrderStatus } from '../execution/contracts'
@@ -192,7 +193,7 @@ integration('Bayn audit reader grants', () => {
         const sql = yield* PgClient.PgClient
         yield* postgresMigrations
         expect(
-          yield* sql`SELECT migration_id, name FROM schema_migrations WHERE migration_id IN (226, 227, 230, 231, 232, 233, 290, 292) ORDER BY migration_id`,
+          yield* sql`SELECT migration_id, name FROM schema_migrations WHERE migration_id IN (226, 227, 230, 231, 232, 233, 290, 292, 293) ORDER BY migration_id`,
         ).toEqual([
           { migration_id: 226, name: 'audit_reader_grants' },
           { migration_id: 227, name: 'audit_reader_view_grant' },
@@ -202,6 +203,7 @@ integration('Bayn audit reader grants', () => {
           { migration_id: 233, name: 'research_experiments' },
           { migration_id: 290, name: 'broker_order_tails' },
           { migration_id: 292, name: 'controller_observations_slimming_and_partitioning' },
+          { migration_id: 293, name: 'cold_archive_receipts' },
         ])
         expect(yield* sql`SELECT rolname FROM pg_roles WHERE rolname = 'bayn_audit_ro'`).toEqual([])
 
@@ -225,6 +227,8 @@ integration('Bayn audit reader grants', () => {
               yield* brokerOrderTails
               yield* controllerObservationsSlimmingAndPartitioning
               yield* controllerObservationsSlimmingAndPartitioning
+              yield* coldArchiveReceipts
+              yield* coldArchiveReceipts
               yield* sql`INSERT INTO execution_controller_observations(controller_key,status)
                 SELECT 'retained', '{"last_pass":{"positionHold":{"evidence":{"portfolio":{"brokerState":{"orders":[1,2]}},"source":{"bars":[1,2,3]}}},"closedEntryWindow":{"calendar":{"sessions":["2026-11-25"]}},"entryAbstention":{"selectedSymbols":[],"evidence":{"candidates":[1,2,3]}}}}'
                 FROM generate_series(1,2)`

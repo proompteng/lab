@@ -1,4 +1,4 @@
-// Exact public.* relations granted SELECT to bayn_audit_ro by migrations 0226, 0227, 0230, 0233, 0290 and 0292,
+// Exact public.* relations granted SELECT to bayn_audit_ro by migrations 0226, 0227, 0230, 0233, 0290, 0292 and 0293,
 // verified against PostgreSQL pg_class privileges in audit-reader-grants.integration.test.ts.
 export const auditReaderGrantedRelnames = [
   'account_snapshots',
@@ -17,6 +17,7 @@ export const auditReaderGrantedRelnames = [
   'broker_observations',
   'broker_order_tails',
   'execution_controller_blob_sources',
+  'execution_controller_observation_archives',
   'execution_controller_observations',
   'execution_fill_slippage_daily',
   'execution_order_churn_daily',
@@ -26,6 +27,7 @@ export const auditReaderGrantedRelnames = [
   'intraday_candidate_observations',
   'live_capital_grants',
   'mutation_events',
+  'native_arrival_archives',
   'orders',
   'position_snapshots',
   'positions',
