@@ -131,3 +131,112 @@ process.stdout.write('node-24-multiframe-ok');`,
     await rm(tempDir, { recursive: true, force: true })
   }
 })
+
+test('createMultiFrameZstdDecompress honors readable backpressure on 16x4 MiB highly compressible frames in Bun and Node 24', async () => {
+  const frameCount = 16
+  const frameBytes = 4 * 1024 * 1024
+  const highWaterMark = 64 * 1024
+  const frames = Array.from({ length: frameCount }, (_, index) => {
+    const raw = Buffer.alloc(frameBytes, 0x41 + index)
+    return {
+      fillByte: 0x41 + index,
+      compressed: zstdCompressSync(raw, { params: { [zlibConstants.ZSTD_c_compressionLevel]: 1 } }),
+    }
+  })
+  const concatenated = Buffer.concat(frames.map((frame) => frame.compressed))
+  expect(concatenated.byteLength).toBeLessThan(8 * 1024)
+
+  // 1. Verify backpressure and exact bit-for-bit drain in Bun.
+  const dec = createMultiFrameZstdDecompress({ readableHighWaterMark: highWaterMark })
+  let finishedWrite = false
+  dec.end(concatenated, () => {
+    finishedWrite = true
+  })
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  expect(finishedWrite).toBe(false)
+  expect(dec.readableLength).toBeLessThanOrEqual(highWaterMark + 64 * 1024)
+
+  let totalBytes = 0
+  let maxBufferedWhileDraining = dec.readableLength
+  for await (const chunk of dec) {
+    const buf = chunk as Buffer
+    maxBufferedWhileDraining = Math.max(maxBufferedWhileDraining, dec.readableLength)
+    for (let i = 0; i < buf.length; i++) {
+      const frameIndex = Math.floor((totalBytes + i) / frameBytes)
+      if (buf[i] !== 0x41 + frameIndex) {
+        throw new Error(`Byte mismatch at offset ${totalBytes + i}`)
+      }
+    }
+    totalBytes += buf.length
+  }
+  expect(totalBytes).toBe(frameCount * frameBytes)
+  expect(finishedWrite).toBe(true)
+  expect(maxBufferedWhileDraining).toBeLessThan(2 * 1024 * 1024)
+
+  // 2. Verify identical backpressure and exact 64 MiB drain in real Node 24.
+  const tempDir = await mkdtemp(join(tmpdir(), 'bayn-zstd-bp-node-'))
+  try {
+    const built = await Bun.build({
+      entrypoints: [`${import.meta.dir}/zstd-stream.ts`],
+      target: 'node',
+      outdir: tempDir,
+    })
+    expect(built.success).toBe(true)
+    const child = Bun.spawn(
+      [
+        'node',
+        '--input-type=module',
+        '-e',
+        `import { pathToFileURL } from 'node:url';
+import { constants, zstdCompressSync } from 'node:zlib';
+const { createMultiFrameZstdDecompress } = await import(pathToFileURL(process.argv[1]).href);
+const frameCount = 16;
+const frameBytes = 4 * 1024 * 1024;
+const hwm = 64 * 1024;
+const frames = Array.from({ length: frameCount }, (_, i) =>
+  zstdCompressSync(Buffer.alloc(frameBytes, 0x41 + i), { params: { [constants.ZSTD_c_compressionLevel]: 1 } })
+);
+const all = Buffer.concat(frames);
+const dec = createMultiFrameZstdDecompress({ readableHighWaterMark: hwm });
+let writeDone = false;
+dec.end(all, () => { writeDone = true; });
+await new Promise((r) => setTimeout(r, 120));
+const pausedBuffered = dec.readableLength;
+if (writeDone) throw new Error('Expected write to pause under backpressure');
+if (pausedBuffered > hwm + 64 * 1024) throw new Error('Buffered too much while paused: ' + pausedBuffered);
+let total = 0;
+for await (const chunk of dec) {
+  for (let i = 0; i < chunk.length; i++) {
+    const expected = 0x41 + Math.floor((total + i) / frameBytes);
+    if (chunk[i] !== expected) throw new Error('Mismatch at ' + (total + i));
+  }
+  total += chunk.length;
+}
+if (total !== frameCount * frameBytes) throw new Error('Short drain: ' + total);
+if (!writeDone) throw new Error('Write callback did not settle');
+process.stdout.write(JSON.stringify({ pausedBuffered, total, compressedBytes: all.byteLength }));`,
+        join(tempDir, 'zstd-stream.js'),
+      ],
+      { stdout: 'pipe', stderr: 'pipe' },
+    )
+    const [exit, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ])
+    expect({ exit, stderr }).toEqual({ exit: 0, stderr: '' })
+    const report = JSON.parse(stdout) as { pausedBuffered: number; total: number; compressedBytes: number }
+    expect(report.total).toBe(frameCount * frameBytes)
+    expect(report.pausedBuffered).toBeLessThanOrEqual(highWaterMark + 64 * 1024)
+  } finally {
+    await rm(tempDir, { recursive: true, force: true })
+  }
+
+  // 3. Destroying a backpressured stream settles cleanly without hanging.
+  const aborted = createMultiFrameZstdDecompress({ readableHighWaterMark: highWaterMark })
+  const closed = new Promise<void>((resolve) => aborted.once('close', resolve))
+  aborted.write(concatenated)
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  aborted.destroy()
+  await closed
+})
