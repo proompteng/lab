@@ -27,7 +27,11 @@ import {
   makeExecutionDecisionDocument,
   type ExecutionDecisionDocument,
 } from './shadow-decision-contract'
-import { markOwnedExecutionMarketDataBinding } from './shadow-decision-contract/market-data-binding'
+import {
+  markOwnedExecutionMarketDataBinding,
+  retainVerifiedExecutionMarketDataRows,
+  verifiedExecutionMarketDataRowsSnapshot,
+} from './shadow-decision-contract/market-data-binding'
 import { makeDecisionConstruction, type DecisionConstructionShape } from './decision-construction'
 import { planTargets, quoteBoundTargetPlannerInputSchemaVersion } from './target-planner/index'
 import { executionMarketDataBinding, adverseClosingQuotePrices } from './observe-composition/intraday-market-data'
@@ -1560,4 +1564,41 @@ test('JevExitTarget omits strategyDecision on worker return wire, keeps caller u
     ),
   )
   expect(Result.isFailure(rogueExit)).toBe(true)
+}, 20_000)
+
+test('decision worker restores owned pricingSnapshot slot on executionMarketDataRows across thread IPC', async () => {
+  const pricingBinding = input.executionMarketData
+  if (
+    pricingBinding === undefined ||
+    pricingBinding.schemaVersion !== 'bayn.execution-market-data-binding.v3' ||
+    input.executionMarketDataRows === undefined
+  )
+    throw new Error('Expected streaming EntryPricing binding and executionMarketDataRows in worker fixture')
+  const native = nativeJevFixture(JevPurpose.Entry, undefined, input.cycle.identity.accountId)
+  const ownedPricingSnapshot = streamingFixtureFromRaw(native.snapshot, {
+    calendar: pricingBinding.calendar,
+    sessionDate: pricingBinding.sessionDate,
+    rangeStartAt: pricingBinding.rangeStartAt,
+    rangeEndAt: pricingBinding.rangeEndAt,
+    observedAt: pricingBinding.observedAt,
+    symbols: pricingBinding.symbols,
+    universe: pricingBinding.universe,
+    universeSymbolHash: pricingBinding.universeSymbolHash,
+    feed: pricingBinding.feed,
+    delayClass: pricingBinding.delayClass,
+    sourceTopics: pricingBinding.sourceTopics,
+    universeId: pricingBinding.universeId,
+    maximumQuoteAgeMs: pricingBinding.maximumQuoteAgeMs,
+    minimumWatermarkLagMs: pricingBinding.minimumWatermarkLagMs,
+    purpose: IntradaySnapshotPurpose.EntryPricing,
+  }).snapshot
+  const sealedRows = retainVerifiedExecutionMarketDataRows(input.executionMarketDataRows, ownedPricingSnapshot)
+  expect(verifiedExecutionMarketDataRowsSnapshot(sealedRows)).toBe(ownedPricingSnapshot)
+
+  const workerDoc = await Effect.runPromise(
+    usingBuilder((builder) => builder.execution({ ...input, executionMarketDataRows: sealedRows })),
+  )
+  expect(workerDoc.contentHash).toBe(expected.contentHash)
+  expect(workerDoc.executionMarketDataRows).toBe(sealedRows)
+  expect(verifiedExecutionMarketDataRowsSnapshot(workerDoc.executionMarketDataRows)).toBe(ownedPricingSnapshot)
 }, 20_000)

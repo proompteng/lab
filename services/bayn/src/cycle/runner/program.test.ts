@@ -18,6 +18,7 @@ import { CycleDecisionBuildError, type CycleRunContext, type EntryWindowReadines
 import { loadPureEtfPolicy } from '../../strategy'
 import { CandidateObservationStore } from '../../observe-composition/candidate-observation'
 import { nextEntryWindowReadiness } from '../../observe-composition/entry-window'
+import { candidateJevProtocolV60Document } from '../../jev/protocol'
 import { discoverAutonomousCyclePass } from './program'
 import { currentUtcInstant } from '../../time'
 import { retainAutonomousCyclePassObservation } from './pass-decisions'
@@ -274,7 +275,17 @@ describe('unbound pre-submission cycle recovery', () => {
   ] as const)('does not inherit consumed windows from a completed cycle with changed %s', async (_name, candidate) => {
     const { terminalReason: _, ...prior } = blockedCycle()
     const f = fixture({ ...prior, state: CycleState.Completed })
-    expect((await f.run({ ...candidate, nextEntryWindowReadiness: forbidden })).outcome).toBe('ACQUIRED')
+    const reads: (string | undefined)[] = []
+    const result = await f.run({
+      ...candidate,
+      nextEntryWindowReadiness: (cycleId) =>
+        Effect.sync(() => {
+          reads.push(cycleId)
+          return Option.none()
+        }),
+    })
+    expect(result.outcome).toBe('ACQUIRED')
+    expect(reads).toEqual([undefined])
     expect(f.acquisitions()).toBe(1)
   })
 
@@ -284,7 +295,59 @@ describe('unbound pre-submission cycle recovery', () => {
       { ...prior, state: CycleState.Completed },
       withProviderSessions({ ...calendar, sessions: [{ ...session, closeAt: '2026-09-18T19:00:00.000Z' }] }),
     )
-    expect((await f.run({ ...context, nextEntryWindowReadiness: forbidden })).outcome).toBe('ACQUIRED')
+    const reads: (string | undefined)[] = []
+    const result = await f.run({
+      ...context,
+      nextEntryWindowReadiness: (cycleId) =>
+        Effect.sync(() => {
+          reads.push(cycleId)
+          return Option.none()
+        }),
+    })
+    expect(result.outcome).toBe('ACQUIRED')
+    expect(reads).toEqual([undefined])
+    expect(f.acquisitions()).toBe(1)
+  })
+
+  test('defers mismatched-lineage opening rollover at 09:31:02 to 09:32:01 without inheriting prior consumption', async () => {
+    const { terminalReason: _, ...prior } = blockedCycle(1, {
+      createdAt: '2026-09-18T13:00:00.000Z',
+      updatedAt: '2026-09-18T13:05:00.000Z',
+      terminalAt: '2026-09-18T13:05:00.000Z',
+    })
+    const f = fixture({ ...prior, state: CycleState.Completed })
+    const reads: (string | undefined)[] = []
+    const candidate: CycleRunContext = {
+      ...context,
+      strategyProtocolHash: '9'.repeat(64),
+      nextEntryWindowReadiness: (cycleId, window) => {
+        reads.push(cycleId)
+        return nextEntryWindowReadiness(cycleId, candidateJevProtocolV60Document, window).pipe(
+          Effect.provideService(CandidateObservationStore, {
+            record: forbidden,
+            latestJevWindowEnd: forbidden,
+          }),
+          Effect.mapError(
+            (cause) => new CycleDecisionBuildError({ failure: 'contract', message: cause.message, cause }),
+          ),
+        )
+      },
+    }
+    const deferred = await f.run(candidate, '2026-09-18T13:31:02.000Z')
+    expect(deferred).toMatchObject({
+      outcome: 'WINDOW_CLOSED',
+      observedAt: '2026-09-18T13:31:02.000Z',
+      readiness: {
+        reason: DecisionReadinessReason.NoEligibleCandidate,
+        availableAt: '2026-09-18T13:32:01.000Z',
+      },
+    })
+    expect(reads).toEqual([undefined])
+    expect(f.acquisitions()).toBe(0)
+
+    const acquired = await f.run(candidate, '2026-09-18T13:32:01.000Z')
+    expect(acquired.outcome).toBe('ACQUIRED')
+    expect(reads).toEqual([undefined, undefined])
     expect(f.acquisitions()).toBe(1)
   })
 

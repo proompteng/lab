@@ -1,6 +1,5 @@
 package ai.proompteng.dorvud.ta.flink
 
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import java.time.Instant
 import java.time.ZoneId
@@ -10,7 +9,7 @@ internal fun decodeArchivedTechnicalFeature(
   routes: Map<String, ArchiveRoute>,
   archivedAtMs: Long,
 ): ArchivedMarketFeature {
-  val json = Json { encodeDefaults = true }
+  val json = marketFeatureJson
   val document = json.parseToJsonElement(record.value)
   require(document is JsonObject) { "technical feature must be an object" }
   val supplied = document["material"]

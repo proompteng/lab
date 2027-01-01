@@ -361,11 +361,20 @@ export interface IntentReceipt {
   readonly deduplicated: boolean
 }
 
+export interface IntentCommitEntry {
+  readonly intent: Intent
+  readonly decision: RiskDecision
+}
+
 export interface IntentStoreService {
   readonly commit: (
     intent: Intent,
     decision: RiskDecision,
   ) => Effect.Effect<IntentReceipt, IntentStoreError | WriterFenceError>
+  /** Commits multiple intents and their risk decisions in a single batched writer-fenced transaction. */
+  readonly commitBatch?: (
+    entries: readonly IntentCommitEntry[],
+  ) => Effect.Effect<readonly IntentReceipt[], IntentStoreError | WriterFenceError>
   /** Commits a pre-registered sell-only close intent after effective execution authority is restricted. */
   readonly commitClosing?: (
     intent: Intent,
@@ -712,6 +721,97 @@ export const classifyExistingCommit = (
   }
   return Result.succeed({ _tag: 'CompleteIntent', record })
 }
+
+export interface DeduplicatedBatchSlot {
+  readonly uniqueIndex: number
+  readonly duplicateInBatch: boolean
+}
+
+export interface DeduplicatedBatchCommits {
+  readonly unique: readonly PreparedCommit[]
+  readonly slots: readonly DeduplicatedBatchSlot[]
+}
+
+const batchClientOrderKey = (intent: Intent): string => `${intent.accountId}\0${intent.clientOrderId}`
+
+const batchTargetKey = (intent: Intent): string =>
+  `${intent.accountId}\0${intent.strategyName}\0${intent.cycleId}\0${intent.decisionHash}\0${intent.symbol}\0${intent.replanGenerationHash ?? ''}`
+
+export const deduplicateBatchCommits = (
+  prepared: readonly PreparedCommit[],
+): Result.Result<DeduplicatedBatchCommits, ExistingCommitFailure> => {
+  const unique: PreparedCommit[] = []
+  const slots: DeduplicatedBatchSlot[] = []
+  const byIntentId = new Map<string, number>()
+  const byClientOrder = new Map<string, number>()
+  const byTarget = new Map<string, number>()
+  const byDecisionId = new Map<string, number>()
+
+  for (const item of prepared) {
+    const clientOrderKey = batchClientOrderKey(item.intent)
+    const targetKey = batchTargetKey(item.intent)
+    const matched = new Set<number>()
+    const intentMatch = byIntentId.get(item.intent.intentId)
+    if (intentMatch !== undefined) matched.add(intentMatch)
+    const clientOrderMatch = byClientOrder.get(clientOrderKey)
+    if (clientOrderMatch !== undefined) matched.add(clientOrderMatch)
+    const targetMatch = byTarget.get(targetKey)
+    if (targetMatch !== undefined) matched.add(targetMatch)
+    const decisionMatch = byDecisionId.get(item.decision.decisionId)
+    if (decisionMatch !== undefined) matched.add(decisionMatch)
+
+    if (matched.size > 1) {
+      return Result.fail({ _tag: 'MultipleIntentConflicts', count: matched.size })
+    }
+    if (matched.size === 1) {
+      const [priorIndex] = matched
+      const prior = priorIndex === undefined ? undefined : unique[priorIndex]
+      if (prior === undefined || priorIndex === undefined) {
+        return Result.fail({ _tag: 'MultipleIntentConflicts', count: matched.size })
+      }
+      if (!intentEquivalent(prior.intent, item.intent)) {
+        return Result.fail({ _tag: 'ImmutableIntentMismatch', intentId: item.intent.intentId })
+      }
+      if (!decisionEquivalent(prior.decision, item.decision)) {
+        return Result.fail({
+          _tag: 'StoredDecisionMismatch',
+          intentId: item.intent.intentId,
+          decisionId: item.decision.decisionId,
+        })
+      }
+      slots.push({ uniqueIndex: priorIndex, duplicateInBatch: true })
+      continue
+    }
+
+    const uniqueIndex = unique.length
+    unique.push(item)
+    byIntentId.set(item.intent.intentId, uniqueIndex)
+    byClientOrder.set(clientOrderKey, uniqueIndex)
+    byTarget.set(targetKey, uniqueIndex)
+    byDecisionId.set(item.decision.decisionId, uniqueIndex)
+    slots.push({ uniqueIndex, duplicateInBatch: false })
+  }
+
+  return Result.succeed({ unique, slots })
+}
+
+export const matchingStoredCommits = (
+  records: readonly StoredIntent[],
+  prepared: PreparedCommit,
+): readonly StoredIntent[] =>
+  records.filter(
+    (record) =>
+      record.intent.intentId === prepared.intent.intentId ||
+      (record.intent.accountId === prepared.intent.accountId &&
+        record.intent.clientOrderId === prepared.intent.clientOrderId) ||
+      (record.intent.accountId === prepared.intent.accountId &&
+        record.intent.strategyName === prepared.intent.strategyName &&
+        record.intent.cycleId === prepared.intent.cycleId &&
+        record.intent.decisionHash === prepared.intent.decisionHash &&
+        record.intent.symbol === prepared.intent.symbol &&
+        (record.intent.replanGenerationHash ?? null) === (prepared.intent.replanGenerationHash ?? null)) ||
+      record.decision?.decisionId === prepared.decision.decisionId,
+  )
 
 export type AuthorityBindingFailure =
   | { readonly _tag: 'AuthorityMissing' }

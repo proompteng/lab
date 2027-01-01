@@ -1,4 +1,4 @@
-import { types } from 'node:util'
+import { isDeepStrictEqual, types } from 'node:util'
 import { isProtectedEntryTarget } from './strategy/runtime-decision'
 import { entryBracketProtection } from './execution/position-protection'
 import { regularEquitySessionCloseAt } from './market-hours'
@@ -33,6 +33,7 @@ import { withObservedStage } from './telemetry'
 import {
   isOwnedExecutionMarketDataBinding,
   PersistedIntradaySnapshotRowsSchema,
+  verifiedExecutionMarketDataRowsSnapshot,
 } from './shadow-decision-contract/market-data-binding'
 import {
   PersistedExecutionMarketDataRowsSchema,
@@ -896,12 +897,30 @@ const decodeShadowDecisionContext = (
       normalizedCompiledDecision = replaceVerifiedExitTargetOrders(normalizedCompiledDecision, sharedExitOrders)
     }
   }
-  const { submissionCutoffAt, decisionMarketData: _, executionMarketData: __, ...decodedInput } = decoded.success
+  const rawExecutionMarketDataRows =
+    isPlainDataRecord(inputValue) &&
+    verifiedExecutionMarketDataRowsSnapshot(inputValue['executionMarketDataRows']) !== undefined
+      ? (inputValue['executionMarketDataRows'] as PersistedExecutionMarketDataRows)
+      : undefined
+  const executionMarketDataRows =
+    rawExecutionMarketDataRows !== undefined &&
+    decoded.success.executionMarketDataRows !== undefined &&
+    isDeepStrictEqual(decoded.success.executionMarketDataRows, rawExecutionMarketDataRows)
+      ? rawExecutionMarketDataRows
+      : decoded.success.executionMarketDataRows
+  const {
+    submissionCutoffAt,
+    decisionMarketData: _,
+    executionMarketData: __,
+    executionMarketDataRows: ___,
+    ...decodedInput
+  } = decoded.success
   const input: ObserveShadowDecisionInput = {
     ...decodedInput,
     plannerInput,
     riskInputs: internedRiskInputs,
     compiledDecision: normalizedCompiledDecision,
+    ...(executionMarketDataRows === undefined ? {} : { executionMarketDataRows }),
     ...(decisionMarketData.success === undefined ? {} : { decisionMarketData: decisionMarketData.success }),
     ...(executionMarketData.success === undefined ? {} : { executionMarketData: executionMarketData.success }),
     ...(submissionCutoffAt === undefined ? {} : { submissionCutoffAt }),

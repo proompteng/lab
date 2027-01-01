@@ -1,7 +1,10 @@
 import { Buffer } from 'node:buffer'
-import { types } from 'node:util'
-import { gunzipSync, gzipSync } from 'node:zlib'
+import { promisify, types } from 'node:util'
+import { gunzip, gzip } from 'node:zlib'
 import { Effect } from 'effect'
+
+const gzipAsync = promisify(gzip)
+const gunzipAsync = promisify(gunzip)
 
 import type { FeeActivity, FillActivity, Observed, Order, ReadEvidence } from '../../broker/alpaca/model'
 import {
@@ -76,6 +79,12 @@ export interface RetainedBrokerHistoryCore {
   readonly version: symbol
   readonly wireBytes: number
   readonly core: BrokerHistoryCore
+  lastOrders?: {
+    readonly evidences: readonly ReadEvidence[]
+    readonly runs: readonly EvidenceRun[]
+    readonly overrides: readonly OrderObservedAtOverride[] | undefined
+    readonly rows: readonly Observed<Order>[]
+  }
   lastFills?: {
     readonly evidences: readonly ReadEvidence[]
     readonly runs: readonly EvidenceRun[]
@@ -128,6 +137,34 @@ const evidenceRunsEqual = (left: readonly EvidenceRun[], right: readonly Evidenc
   if (left.length !== right.length) return false
   for (let index = 0; index < left.length; index++) {
     if (left[index]![0] !== right[index]![0] || left[index]![1] !== right[index]![1]) return false
+  }
+  return true
+}
+
+const orderOverrideEquals = (left: OrderObservedAtOverride, right: OrderObservedAtOverride): boolean => {
+  if (left === right) return true
+  if (left[0] !== right[0] || left[1] !== right[1]) return false
+  const leftLegs = left[2]
+  const rightLegs = right[2]
+  if (leftLegs === rightLegs) return true
+  if (leftLegs === undefined || rightLegs === undefined || leftLegs.length !== rightLegs.length) return false
+  for (let index = 0; index < leftLegs.length; index++) {
+    if (leftLegs[index] !== rightLegs[index]) return false
+  }
+  return true
+}
+
+const orderOverridesEqual = (
+  left: readonly OrderObservedAtOverride[] | undefined,
+  right: readonly OrderObservedAtOverride[] | undefined,
+): boolean => {
+  if (left === right) return true
+  const leftLen = left?.length ?? 0
+  const rightLen = right?.length ?? 0
+  if (leftLen !== rightLen) return false
+  if (left === undefined || right === undefined) return true
+  for (let index = 0; index < leftLen; index++) {
+    if (!orderOverrideEquals(left[index]!, right[index]!)) return false
   }
   return true
 }
@@ -368,8 +405,10 @@ export const encodeHistoryCoreWire = (core: BrokerHistoryCore) =>
     if (canonicalBytes > MAXIMUM_UNCOMPRESSED_HISTORY_BYTES) {
       return yield* observationUnavailable('Broker history exceeds the decompression limit')
     }
-    if (canonicalBytes >= 65_536) yield* yieldToEventLoop
-    const compressed = gzipSync(Buffer.from(canonicalJson, 'utf8'), { level: 1 })
+    const compressed = yield* Effect.tryPromise({
+      try: () => gzipAsync(Buffer.from(canonicalJson, 'utf8'), { level: 1 }),
+      catch: (cause) => observationUnavailable('Broker history payload failed compression', cause),
+    })
     const wire = `${HISTORY_WIRE_PREFIX}${compressed.toString('base64')}`
     return {
       hash,
@@ -510,10 +549,10 @@ export const decodeHistoryCoreWire = (wire: string, expectedHash: string) =>
       return yield* observationUnavailable('Valkey broker history payload has invalid encoding prefix')
     }
     const base64Body = wire.slice(HISTORY_WIRE_PREFIX.length)
-    const canonicalJson = yield* Effect.try({
-      try: () => {
+    const canonicalJson = yield* Effect.tryPromise({
+      try: async () => {
         const compressed = Buffer.from(base64Body, 'base64')
-        const decompressed = gunzipSync(compressed, { maxOutputLength: MAXIMUM_UNCOMPRESSED_HISTORY_BYTES })
+        const decompressed = await gunzipAsync(compressed, { maxOutputLength: MAXIMUM_UNCOMPRESSED_HISTORY_BYTES })
         return decompressed.toString('utf8')
       },
       catch: () => observationUnavailable('Valkey broker history payload failed decompression'),
@@ -611,58 +650,126 @@ export const rehydrateObservedBrokerSnapshot = (
       history.lastFees = { evidences: h.feeEvidences, runs: h.feeEvidenceRuns, rows: fees }
     }
 
-    const overrides = h.orderObservedAtOverrides
-    let overrideCursor = 0
-    const orderRows: Observed<Order>[] = Array.from({ length: core.orders.length })
-    let orderCursor = 0
-    for (let runIndex = 0; runIndex < h.orderEvidenceRuns.length; runIndex++) {
-      const [evIdx, count] = h.orderEvidenceRuns[runIndex]!
-      const evidence = h.orderEvidences[evIdx]!
-      const runEnd = orderCursor + count
-      while (orderCursor < runEnd) {
-        const chunkEnd = Math.min(runEnd, orderCursor + REHYDRATE_CHUNK_SIZE)
-        for (; orderCursor < chunkEnd; orderCursor++) {
-          const orderCore = core.orders[orderCursor]!
-          let observedAt = evidence.observedAt
-          let legObservedAts: readonly string[] | undefined
-          if (
-            overrides !== undefined &&
-            overrideCursor < overrides.length &&
-            overrides[overrideCursor]![0] === orderCursor
-          ) {
-            observedAt = overrides[overrideCursor]![1]
-            legObservedAts = overrides[overrideCursor]![2]
-            overrideCursor += 1
-          }
-          const { legs: coreLegs, ...orderBase } = orderCore
-          let materializedOrder: Order
-          if (coreLegs === undefined) {
-            if (legObservedAts !== undefined) {
-              return yield* observationUnavailable('Valkey broker snapshot leg override targets an order without legs')
+    let orderRows: readonly Observed<Order>[]
+    if (
+      history.lastOrders !== undefined &&
+      evidenceListsEqual(history.lastOrders.evidences, h.orderEvidences) &&
+      evidenceRunsEqual(history.lastOrders.runs, h.orderEvidenceRuns) &&
+      orderOverridesEqual(history.lastOrders.overrides, h.orderObservedAtOverrides)
+    ) {
+      orderRows = history.lastOrders.rows
+    } else {
+      const prevOrderRows = history.lastOrders?.rows
+      const overrides = h.orderObservedAtOverrides
+      let overrideCursor = 0
+      const builtOrderRows: Observed<Order>[] = Array.from({ length: core.orders.length })
+      let orderCursor = 0
+      for (let runIndex = 0; runIndex < h.orderEvidenceRuns.length; runIndex++) {
+        const [evIdx, count] = h.orderEvidenceRuns[runIndex]!
+        const evidence = h.orderEvidences[evIdx]!
+        const runEnd = orderCursor + count
+        let matchedPrevEvidence: ReadEvidence | undefined
+        let mismatchedPrevEvidence: ReadEvidence | undefined
+        while (orderCursor < runEnd) {
+          const chunkEnd = Math.min(runEnd, orderCursor + REHYDRATE_CHUNK_SIZE)
+          for (; orderCursor < chunkEnd; orderCursor++) {
+            const orderCore = core.orders[orderCursor]!
+            let observedAt = evidence.observedAt
+            let legObservedAts: readonly string[] | undefined
+            if (
+              overrides !== undefined &&
+              overrideCursor < overrides.length &&
+              overrides[overrideCursor]![0] === orderCursor
+            ) {
+              observedAt = overrides[overrideCursor]![1]
+              legObservedAts = overrides[overrideCursor]![2]
+              overrideCursor += 1
             }
-            materializedOrder = { ...orderBase, observedAt }
-          } else {
-            if (legObservedAts !== undefined && legObservedAts.length !== coreLegs.length) {
+            const coreLegs = orderCore.legs
+            if (coreLegs === undefined) {
+              if (legObservedAts !== undefined) {
+                return yield* observationUnavailable(
+                  'Valkey broker snapshot leg override targets an order without legs',
+                )
+              }
+            } else if (legObservedAts !== undefined && legObservedAts.length !== coreLegs.length) {
               return yield* observationUnavailable(
                 'Valkey broker snapshot leg override count disagrees with order legs',
               )
             }
-            const materializedLegs: Order[] = Array.from({ length: coreLegs.length })
-            for (let legIdx = 0; legIdx < coreLegs.length; legIdx++) {
-              materializedLegs[legIdx] = {
-                ...coreLegs[legIdx]!,
-                observedAt: legObservedAts !== undefined ? legObservedAts[legIdx]! : evidence.observedAt,
+            const prevRow = prevOrderRows?.[orderCursor]
+            if (prevRow !== undefined && prevRow.value.observedAt === observedAt) {
+              const prevEvidence = prevRow.evidence
+              let evidenceMatches = false
+              if (prevEvidence === evidence || prevEvidence === matchedPrevEvidence) {
+                evidenceMatches = true
+              } else if (prevEvidence !== mismatchedPrevEvidence) {
+                if (evidenceEquals(prevEvidence, evidence)) {
+                  matchedPrevEvidence = prevEvidence
+                  evidenceMatches = true
+                } else {
+                  mismatchedPrevEvidence = prevEvidence
+                }
+              }
+              if (evidenceMatches) {
+                let legsMatch = true
+                if (coreLegs !== undefined) {
+                  const prevLegs = prevRow.value.legs
+                  if (prevLegs === undefined || prevLegs.length !== coreLegs.length) {
+                    legsMatch = false
+                  } else {
+                    for (let legIdx = 0; legIdx < coreLegs.length; legIdx++) {
+                      const expectedLegObservedAt =
+                        legObservedAts !== undefined ? legObservedAts[legIdx]! : evidence.observedAt
+                      if (prevLegs[legIdx]!.observedAt !== expectedLegObservedAt) {
+                        legsMatch = false
+                        break
+                      }
+                    }
+                  }
+                }
+                if (legsMatch) {
+                  builtOrderRows[orderCursor] = prevRow
+                  continue
+                }
               }
             }
-            materializedOrder = { ...orderBase, observedAt, legs: materializedLegs }
+            const { legs: _coreLegs, ...orderBase } = orderCore
+            let materializedOrder: Order
+            if (coreLegs === undefined) {
+              materializedOrder = { ...orderBase, observedAt }
+            } else {
+              const materializedLegs: Order[] = Array.from({ length: coreLegs.length })
+              for (let legIdx = 0; legIdx < coreLegs.length; legIdx++) {
+                materializedLegs[legIdx] = {
+                  ...coreLegs[legIdx]!,
+                  observedAt: legObservedAts !== undefined ? legObservedAts[legIdx]! : evidence.observedAt,
+                }
+              }
+              materializedOrder = { ...orderBase, observedAt, legs: materializedLegs }
+            }
+            builtOrderRows[orderCursor] = { value: materializedOrder, evidence }
           }
-          orderRows[orderCursor] = { value: materializedOrder, evidence }
+          if (orderCursor < core.orders.length) yield* yieldToEventLoop
         }
-        if (orderCursor < core.orders.length) yield* yieldToEventLoop
       }
-    }
-    if (overrides !== undefined && overrideCursor !== overrides.length) {
-      return yield* observationUnavailable('Valkey broker snapshot envelope has unconsumed order observedAt overrides')
+      if (overrides !== undefined && overrideCursor !== overrides.length) {
+        return yield* observationUnavailable(
+          'Valkey broker snapshot envelope has unconsumed order observedAt overrides',
+        )
+      }
+      yield* freezeMaterializationEffect(builtOrderRows)
+      yield* freezeMaterializationEffect(h.orderEvidenceRuns)
+      if (h.orderObservedAtOverrides !== undefined) {
+        yield* freezeMaterializationEffect(h.orderObservedAtOverrides)
+      }
+      history.lastOrders = {
+        evidences: h.orderEvidences,
+        runs: h.orderEvidenceRuns,
+        overrides: h.orderObservedAtOverrides,
+        rows: builtOrderRows,
+      }
+      orderRows = builtOrderRows
     }
 
     const materialized: ObservedBrokerSnapshot = {

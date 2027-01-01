@@ -31,10 +31,7 @@ import {
   type NativeArrivalCaptureDeadline,
   type NativeArrivalCaptureWindowSchedule,
 } from './kafka'
-import { IntradaySnapshotFailure, IntradaySnapshotPurpose, type ObservedPricingQuoteState } from '../intraday/model'
-import { compactStreamingProjection } from './query-cut'
-import { inspectStreamingPricingQuote } from './snapshot'
-import { snapshotCutMeasurement, snapshotFailureMeasurement } from './telemetry'
+import { IntradaySnapshotFailure } from '../intraday/model'
 import { NativeArrivalCaptureError, nativeArrivalCaptureId, type NativeArrivalEpoch } from './native-arrival'
 import { makeNativeArrivalJournal, type NativeArrivalCaptureFactory } from './native-arrival-journal'
 import {
@@ -91,32 +88,19 @@ export const serveProjectionWorker = (
                   } satisfies ProjectionWorkerResponse
                 case 'pricing-quote': {
                   if (stopping) return yield* stoppedFailure()
-                  const cut = yield* projection.readForLiquidation.pipe(Effect.result)
                   return {
                     _tag: 'PricingQuote',
                     id: request.id,
-                    state: Result.isSuccess(cut)
-                      ? inspectStreamingPricingQuote(cut.success, request.query, request.sustainedStaleAfterMs)
-                      : ({ _tag: 'LoadSnapshot' } satisfies ObservedPricingQuoteState),
+                    state: yield* projection.inspectPricingQuote(request.query, request.sustainedStaleAfterMs),
                   } satisfies ProjectionWorkerResponse
                 }
                 case 'read': {
                   if (stopping) return yield* stoppedFailure()
-                  const cut = yield* request.query.purpose === IntradaySnapshotPurpose.Liquidation
-                    ? projection.readForLiquidation
-                    : projection.read
-                  const bounded = yield* Effect.fromResult(compactStreamingProjection(cut, request.query)).pipe(
-                    Effect.tapError((cause) =>
-                      Effect.logWarning('Streaming market snapshot rejected').pipe(
-                        Effect.annotateLogs(snapshotFailureMeasurement(cause, request.query, cut.projection)),
-                        Effect.annotateLogs({ inputCut: snapshotCutMeasurement(cut, request.query) }),
-                      ),
-                    ),
-                  )
+                  const value = yield* projection.readCompact(request.query)
                   return {
                     _tag: 'Read',
                     id: request.id,
-                    value: { ...cut, projection: bounded },
+                    value,
                     status: yield* projection.status,
                   } satisfies ProjectionWorkerResponse
                 }
@@ -343,10 +327,11 @@ export const projectionWorkerProgram = (
               sources,
             }
             return yield* makeNativeArrivalJournal(epoch, makeNativeArrivalStore(sql), {
-              chunkBytes: 256 * 1024,
+              chunkBytes: 512 * 1024,
               queueBytes: 256 * 1024 * 1024,
               overflow: 'fail-incomplete',
-              coalesceLingerMs: 50,
+              coalesceLingerMs: 200,
+              flushIntervalMs: 5_000,
               finalizerTimeoutMs: Math.min(30_000, Math.max(10_000, captureConfig.database.operationTimeoutMs)),
             })
           })

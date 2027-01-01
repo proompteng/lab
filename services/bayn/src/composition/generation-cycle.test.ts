@@ -810,3 +810,75 @@ test('authority cycle drivers preserve typed OperationalError instead of escalat
     }),
   )
 })
+
+test('mutation driver skips redundant post-advance readAuthority on clean read-only waits while rechecking after mutations and failures', async () => {
+  let authorityReads = 0
+  const readOnlyWaitAdvance = {
+    observation: {
+      result: 'SUCCESS' as const,
+      observedAt: '2026-09-14T19:12:19.332Z',
+      outcome: 'WINDOW_CLOSED' as const,
+    },
+    result: {
+      outcome: 'WINDOW_CLOSED' as const,
+      observedAt: '2026-09-14T19:12:19.332Z',
+    },
+  }
+  const postMutationWaitAdvance = {
+    observation: {
+      result: 'SUCCESS' as const,
+      observedAt: '2026-09-14T19:12:19.332Z',
+      outcome: 'RECOVERED' as const,
+      recoveryAction: 'WAITING' as const,
+      waitReason: 'POST_MUTATION_RECONCILIATION' as const,
+    },
+    result: {
+      outcome: 'RECOVERED' as const,
+      action: 'WAITING' as const,
+      waitReason: 'POST_MUTATION_RECONCILIATION' as const,
+      observedAt: '2026-09-14T19:12:19.332Z',
+      cycle: {} as never,
+    },
+  }
+
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const state = yield* Ref.make(authority)
+      const readAuthority = Effect.sync(() => {
+        authorityReads += 1
+      }).pipe(Effect.andThen(Ref.get(state)))
+
+      const readOnlyDriver = yield* makeGenerationCycleDriver(
+        {
+          generationHash,
+          mode: 'Mutation',
+          readAuthority,
+          reconcileWhenHeld: Effect.die('unexpected hold'),
+          settle: Effect.die('unexpected settle'),
+        },
+        { ...deadline, nextDelayMs: 30_000, advance: Effect.succeed(readOnlyWaitAdvance) },
+      )
+      expect(yield* readOnlyDriver.driver.advance).toEqual(readOnlyWaitAdvance)
+      expect(authorityReads).toBe(1)
+
+      authorityReads = 0
+      const postMutationDriver = yield* makeGenerationCycleDriver(
+        {
+          generationHash,
+          mode: 'Mutation',
+          readAuthority,
+          reconcileWhenHeld: Effect.die('unexpected hold'),
+          settle: Effect.die('unexpected settle'),
+        },
+        {
+          ...deadline,
+          nextDelayMs: 30_000,
+          advance: Ref.set(state, restriction).pipe(Effect.as(postMutationWaitAdvance)),
+        },
+      )
+      expect(yield* postMutationDriver.driver.advance).toEqual(postMutationWaitAdvance)
+      expect(authorityReads).toBe(2)
+      expect(yield* postMutationDriver.needsRebind).toBe(true)
+    }),
+  )
+})

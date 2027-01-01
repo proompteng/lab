@@ -1510,4 +1510,64 @@ describe('PostgreSQL reconciliation algebra', () => {
     )
     expect(absentSymbol.comparison.discrepancies.map((d) => d.identity).sort()).toEqual(['MSFT:cost', 'MSFT:quantity'])
   })
+
+  test('compareOpeningCash deeply-frozen fee and position cost anchor caches invalidate on ET rollover, backdated observation, and fillExecutionTimes mutation', () => {
+    const deepFreeze = <T>(value: T): T => {
+      if (typeof value === 'object' && value !== null) {
+        for (const entry of Object.values(value)) deepFreeze(entry)
+        Object.freeze(value)
+      }
+      return value
+    }
+
+    const base = comparisonInput()
+    const frozenTransactions = deepFreeze(structuredClone(base.transactions))
+    const frozenReceipts = deepFreeze(structuredClone(base.receipts))
+    const frozenAccruals = deepFreeze([] as FeeAccrual[])
+    const frozenProjectedPositions = deepFreeze(structuredClone(base.projectedPositions))
+    const frozenFees = deepFreeze([
+      { accountId, activityId: 'frozen-fee-1', date: '2026-07-22', netAmountMicros: '-10000' },
+    ])
+    const fillTimes = new Map(base.fillExecutionTimes)
+    const cashAfterFee = (BigInt(base.snapshot.account.cashMicros) - 10000n).toString()
+    const makeInput = (positionsObservedAt: string): Parameters<typeof compareOpeningCash>[0] => ({
+      ...base,
+      transactions: frozenTransactions,
+      receipts: frozenReceipts,
+      brokerFeeAccruals: frozenAccruals,
+      projectedPositions: frozenProjectedPositions,
+      fees: frozenFees,
+      brokerFeeCashDeltaMicros: '-10000',
+      fillExecutionTimes: fillTimes,
+      snapshot: {
+        ...base.snapshot,
+        account: { ...base.snapshot.account, cashMicros: cashAfterFee },
+        valuation: { ...base.snapshot.valuation, cashMicros: cashAfterFee },
+        positionsObservedAt,
+      },
+    })
+
+    // 1. Same ET trading day with advancing positionsObservedAt hits frozen fee + cost anchor caches.
+    const sameDay1 = successOf(compareOpeningCash(makeInput('2026-07-22T15:30:05.000Z')))
+    const sameDay2 = successOf(compareOpeningCash(makeInput('2026-07-22T16:00:00.000Z')))
+    expect(sameDay1.comparison.discrepancies).toEqual([])
+    expect(sameDay2.comparison.discrepancies).toEqual([])
+    expect(sameDay2.accountingHash).toBe(sameDay1.accountingHash)
+
+    // 2. Mutating fillExecutionTimes in-place invalidates the position cost anchor cache cleanly.
+    const [eventId] = fillTimes.keys()
+    const originalTime = fillTimes.get(eventId!)
+    fillTimes.delete(eventId!)
+    const missingTime = successOf(compareOpeningCash(makeInput('2026-07-22T16:00:00.000Z')))
+    expect(missingTime.accountingHash).toBe(sameDay1.accountingHash)
+    fillTimes.set(eventId!, originalTime!)
+
+    // 3. ET trading-day rollover invalidates the intraday equity cost anchor cache.
+    const nextDay = successOf(compareOpeningCash(makeInput('2026-07-23T15:30:00.000Z')))
+    expect(nextDay.comparison.discrepancies).toEqual([])
+
+    // 4. Backdated positionsObservedAt before the fill also invalidates the cache.
+    const beforeFill = successOf(compareOpeningCash(makeInput('2026-07-22T15:29:00.000Z')))
+    expect(beforeFill.comparison.discrepancies).toEqual([])
+  })
 })

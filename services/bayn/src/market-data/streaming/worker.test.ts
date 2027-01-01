@@ -668,21 +668,24 @@ test('serveProjectionWorker serializes stop until in-flight read finalizes befor
           status: Effect.succeed({ epoch: 'e1', ready: true, sequence: 0, bootstrapDeadlineAtMs: null }),
           check: Effect.void,
           hasEntryFeature: () => Effect.succeed(true),
-          read: Deferred.succeed(readEntered, undefined).pipe(
-            Effect.andThen(Effect.never),
-            Effect.onInterrupt(() =>
-              Deferred.await(releaseReadTeardown).pipe(
-                Effect.andThen(
-                  Effect.sync(() => {
-                    order.push('read-finalized')
-                  }),
+          inspectPricingQuote: () => Effect.die('unused'),
+          readCompact: () =>
+            Deferred.succeed(readEntered, undefined).pipe(
+              Effect.andThen(Effect.never),
+              Effect.onInterrupt(() =>
+                Deferred.await(releaseReadTeardown).pipe(
+                  Effect.andThen(
+                    Effect.sync(() => {
+                      order.push('read-finalized')
+                    }),
+                  ),
                 ),
               ),
             ),
-          ),
+          read: Effect.die('unused'),
           readForLiquidation: Effect.die('unused'),
           startWakeups: () => Effect.die('unused'),
-        } as unknown as Parameters<typeof serveProjectionWorker>[0]
+        } satisfies Parameters<typeof serveProjectionWorker>[0]
         const close = Effect.sync(() => {
           order.push('close-ran')
         })

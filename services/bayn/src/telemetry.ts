@@ -208,7 +208,7 @@ const exporterHttpClient = (options: TelemetryRuntimeOptions, signal: 'traces' |
         HttpClient.tapError((error) => exportFailure(error.reason._tag)),
       ),
     ),
-  ).pipe(Layer.provide(NodeHttpClient.layerNodeHttp))
+  ).pipe(Layer.provide(NodeHttpClient.layerNodeHttpOptions({ keepAlive: true, maxSockets: 4 })))
   return httpClient
 }
 
@@ -221,8 +221,9 @@ const traceLayer = (options: TelemetryRuntimeOptions, endpoint: string) => {
       ...(serviceVersion === undefined ? {} : { serviceVersion }),
       attributes: traceResourceAttributes(options),
     },
-    exportInterval: '1 second',
-    maxBatchSize: 128,
+    compression: 'gzip',
+    exportInterval: '5 seconds',
+    maxBatchSize: 512,
     shutdownTimeout: '3 seconds',
   }).pipe(Layer.provide(Layer.mergeAll(exporterHttpClient(options, 'traces'), OtlpSerialization.layerProtobuf)))
 }

@@ -563,6 +563,7 @@ postgres('PostgreSQL prospective system qualification', () => {
         Effect.provideService(ValkeyCache, {
           get: () => Effect.die('No broker observation is published'),
           getVersioned: () => Effect.die('No broker observation is published'),
+          existsAll: () => Effect.die('No broker observation is published'),
           put: () => Effect.die('read only'),
           putAll: () => Effect.die('read only'),
           remove: () => Effect.die('read only'),

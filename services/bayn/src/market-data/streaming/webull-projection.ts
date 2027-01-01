@@ -25,6 +25,19 @@ import {
 import { utf8KafkaRecordSha256, type KafkaMarketRecord, type StreamingUniverse } from './raw-events'
 import type { StreamingProjection } from './projection'
 import { compareCodePoint } from '../../compare'
+import {
+  BoundedRingBuffer,
+  LIVE_ACCEPTED_SILENT,
+  LIVE_ACCEPTED_WEBULL_BARS,
+  LIVE_IGNORED_SEQ_CHANGED,
+  LIVE_IGNORED_UNCHANGED,
+  LIVE_REJECTED_WEBULL_BARS_SEQ_CHANGED,
+  LIVE_REJECTED_WEBULL_BOTH_SEQ_CHANGED,
+  LIVE_REJECTED_WEBULL_BOTH_UNCHANGED,
+  LIVE_REJECTED_WEBULL_MQTT_SEQ_CHANGED,
+  type LiveIncorporationResult,
+  type MutableProjectionHost,
+} from './ring-buffer'
 
 export const webullMaximumAvailabilityLagMs = 10_000
 export const webullMqttTradeWindowMs = 30_000 as const
@@ -603,6 +616,421 @@ export const incorporateWebullRecord = (
     )
   }
   return changed ? { ...state, webull: { ...state.webull, bars } } : state
+}
+
+const decodeWebullDelivery = Schema.decodeUnknownResult(WebullDeliverySchema)
+const emptyWebullRecentRecordHashes: ReadonlyMap<string, readonly RetainedWebullRecordHash[]> = new Map()
+
+/** Single-owner mutable Webull projection with O(1) hash ring buffers and CoW snapshots. */
+export class MutableWebullProjection {
+  private topic: string | undefined
+  private bars = new Map<string, readonly ObservedWebullBar[]>()
+  private readonly rejections = new BoundedRingBuffer<WebullRejection>(256)
+  private discardedThroughSequence = 0
+  private mqtt = new Map<string, SymbolWebullMqttState>()
+  private readonly mqttRejections = new BoundedRingBuffer<WebullRejection>(256)
+  private mqttDiscardedThroughSequence = 0
+  private readonly recentRecordHashes = new Map<string, BoundedRingBuffer<RetainedWebullRecordHash>>()
+  private barsShared = false
+  private mqttShared = false
+  private snapshotCache: WebullProjection | undefined
+
+  constructor(topic?: string) {
+    this.topic = topic
+  }
+
+  barsView(): ReadonlyMap<string, readonly ObservedWebullBar[]> {
+    return this.bars
+  }
+
+  lastRejection(): WebullRejection | undefined {
+    return this.rejections.last()
+  }
+
+  lastMqttRejection(): WebullRejection | undefined {
+    return this.mqttRejections.last()
+  }
+
+  private pushBarRejection(
+    sequence: number,
+    availableAtMs: number,
+    reason: string,
+    details: Pick<WebullRejection, 'symbols' | 'producerClock'> = {},
+  ): void {
+    this.snapshotCache = undefined
+    const evicted = this.rejections.push({ availableAtMs, sequence, reason, ...details })
+    if (evicted !== undefined && evicted.sequence > this.discardedThroughSequence) {
+      this.discardedThroughSequence = evicted.sequence
+    }
+  }
+
+  private pushMqttRejection(
+    sequence: number,
+    availableAtMs: number,
+    reason: string,
+    details: Pick<WebullRejection, 'symbols' | 'producerClock'> = {},
+  ): void {
+    this.snapshotCache = undefined
+    const evicted = this.mqttRejections.push({ availableAtMs, sequence, reason, ...details })
+    if (evicted !== undefined && evicted.sequence > this.mqttDiscardedThroughSequence) {
+      this.mqttDiscardedThroughSequence = evicted.sequence
+    }
+  }
+
+  private rejectBars(
+    sequence: number,
+    availableAtMs: number,
+    reason: string,
+    details: Pick<WebullRejection, 'symbols' | 'producerClock'> = {},
+  ): LiveIncorporationResult {
+    this.pushBarRejection(sequence, availableAtMs, reason, details)
+    return LIVE_REJECTED_WEBULL_BARS_SEQ_CHANGED
+  }
+
+  private rejectMqtt(
+    sequence: number,
+    availableAtMs: number,
+    reason: string,
+    details: Pick<WebullRejection, 'symbols' | 'producerClock'> = {},
+  ): LiveIncorporationResult {
+    this.pushMqttRejection(sequence, availableAtMs, reason, details)
+    return LIVE_REJECTED_WEBULL_MQTT_SEQ_CHANGED
+  }
+
+  private rejectBoth(
+    sequence: number,
+    availableAtMs: number,
+    reason: string,
+    sequenceChanged: boolean,
+    details: Pick<WebullRejection, 'symbols' | 'producerClock'> = {},
+  ): LiveIncorporationResult {
+    this.pushBarRejection(sequence, availableAtMs, reason, details)
+    this.pushMqttRejection(sequence, availableAtMs, reason, details)
+    return sequenceChanged ? LIVE_REJECTED_WEBULL_BOTH_SEQ_CHANGED : LIVE_REJECTED_WEBULL_BOTH_UNCHANGED
+  }
+
+  private findPriorHash(record: KafkaMarketRecord, partitionKey: string): string | undefined {
+    const recent = this.recentRecordHashes.get(partitionKey)
+    const recentMatch = recent?.findLast((entry) => entry.offset === record.offset)
+    if (recentMatch !== undefined) return recentMatch.recordHash
+    for (const bars of this.bars.values()) {
+      for (const bar of bars) {
+        if (
+          bar.delivery.record.topic === record.topic &&
+          bar.delivery.record.partition === record.partition &&
+          bar.delivery.record.offset === record.offset
+        )
+          return sha256(bar.delivery.record.value)
+      }
+    }
+    for (const symbolState of this.mqtt.values()) {
+      for (const quote of symbolState.quotes) {
+        if (
+          quote.delivery.record.topic === record.topic &&
+          quote.delivery.record.partition === record.partition &&
+          quote.delivery.record.offset === record.offset
+        )
+          return quote.recordHash
+      }
+      for (const tick of symbolState.ticks) {
+        if (
+          tick.delivery.record.topic === record.topic &&
+          tick.delivery.record.partition === record.partition &&
+          tick.delivery.record.offset === record.offset
+        )
+          return tick.recordHash
+      }
+    }
+    return undefined
+  }
+
+  private setMqtt(symbol: string, nextState: SymbolWebullMqttState): void {
+    this.snapshotCache = undefined
+    if (this.mqttShared) {
+      this.mqtt = new Map(this.mqtt)
+      this.mqttShared = false
+    }
+    this.mqtt.set(symbol, nextState)
+  }
+
+  incorporate(
+    host: MutableProjectionHost,
+    record: KafkaMarketRecord,
+    universe: StreamingUniverse,
+    availableAtMs: number,
+  ): LiveIncorporationResult {
+    if (
+      !Number.isSafeInteger(availableAtMs) ||
+      availableAtMs < 0 ||
+      !Number.isSafeInteger(record.partition) ||
+      record.partition < 0 ||
+      record.partition > 2_147_483_647 ||
+      !/^(0|[1-9][0-9]*)$/.test(record.offset) ||
+      BigInt(record.offset) > 9_223_372_036_854_775_807n
+    )
+      return this.rejectBoth(host.getSequence(), availableAtMs, 'invalid-webull-transport', false)
+    const key = `${record.topic}:${record.partition}`
+    const priorOffset = host.getOffset(key)
+    const recordHash = utf8KafkaRecordSha256(record)
+    if (priorOffset !== undefined && BigInt(record.offset) <= BigInt(priorOffset)) {
+      const priorHash = this.findPriorHash(record, key)
+      return priorHash !== undefined && priorHash !== recordHash
+        ? this.rejectBoth(host.getSequence(), availableAtMs, 'conflicting-immutable-webull-record', false)
+        : LIVE_IGNORED_UNCHANGED
+    }
+    const sequence = host.advanceSequenceAndOffset(key, record.offset, universe)
+    this.snapshotCache = undefined
+    this.topic = record.topic
+    let recentRing = this.recentRecordHashes.get(key)
+    if (recentRing === undefined) {
+      recentRing = new BoundedRingBuffer<RetainedWebullRecordHash>(webullMaximumRecentRecordHashesPerPartition)
+      this.recentRecordHashes.set(key, recentRing)
+    }
+    recentRing.push({ offset: record.offset, recordHash })
+
+    const decoded = decodeWebullCapture(record)
+    if (Result.isFailure(decoded)) {
+      const channel = classifyWebullRecordChannel(record.value)
+      const details =
+        decoded.failure._tag === 'WebullProducerClockError' ? { producerClock: decoded.failure.producerClock } : {}
+      return channel === 'mqtt'
+        ? this.rejectMqtt(sequence, availableAtMs, decoded.failure.message, details)
+        : channel === 'bars'
+          ? this.rejectBars(sequence, availableAtMs, decoded.failure.message, details)
+          : this.rejectBoth(sequence, availableAtMs, decoded.failure.message, true, details)
+    }
+    const capture = decoded.success
+    if (capture.kind === WebullCaptureKind.Gap) {
+      const details = capture.gap.symbols === undefined ? {} : { symbols: capture.gap.symbols }
+      if (capture.gap.channel === 'bars') return this.rejectBars(sequence, availableAtMs, 'webull-bar-gap', details)
+      if (capture.gap.channel === 'mqtt') return this.rejectMqtt(sequence, availableAtMs, 'webull-mqtt-gap', details)
+      return LIVE_IGNORED_SEQ_CHANGED
+    }
+    if (capture.kind === WebullCaptureKind.Ignored) return LIVE_IGNORED_SEQ_CHANGED
+    const delivery = decodeWebullDelivery({ record, availableAtMs, sequence })
+    if (Result.isFailure(delivery)) {
+      return capture.kind === WebullCaptureKind.Bars
+        ? this.rejectBars(sequence, availableAtMs, 'invalid-webull-availability')
+        : this.rejectMqtt(sequence, availableAtMs, 'invalid-webull-mqtt-availability')
+    }
+    if (capture.kind === WebullCaptureKind.Quote) {
+      const { symbol, providerMessageAtMs } = capture.quote
+      if (!universe.symbols.includes(symbol)) return LIVE_IGNORED_SEQ_CHANGED
+      const receivedAtMs = parseUtcMillis(capture.receipt.receivedAt)
+      if (
+        receivedAtMs === undefined ||
+        receivedAtMs > availableAtMs + marketFeatureClockSkewAllowanceMs ||
+        providerMessageAtMs > receivedAtMs + marketFeatureClockSkewAllowanceMs
+      )
+        return this.rejectMqtt(sequence, availableAtMs, 'invalid-webull-mqtt-availability', { symbols: [symbol] })
+      const prior = this.mqtt.get(symbol) ?? emptySymbolMqttState
+      if (prior.recentCaptureIds.includes(capture.receipt.captureId)) return LIVE_IGNORED_SEQ_CHANGED
+      const nextQuote: ObservedWebullMqttQuote = {
+        value: capture.quote,
+        sessionId: capture.sessionId,
+        captureId: capture.receipt.captureId,
+        receivedAt: capture.receipt.receivedAt,
+        payloadSha256: capture.receipt.payloadSha256,
+        recordHash: capture.receipt.recordHash,
+        delivery: delivery.success,
+      }
+      const quotes = [nextQuote, ...prior.quotes]
+        .toSorted((a, b) => b.delivery.sequence - a.delivery.sequence)
+        .slice(0, webullMqttMaxRetainedWitnessesPerSymbol)
+      const recentCaptureIds = [...prior.recentCaptureIds, capture.receipt.captureId].slice(
+        -webullMqttMaxRecentCaptureIdsPerSymbol,
+      )
+      this.setMqtt(symbol, { ...prior, quotes, recentCaptureIds })
+      return LIVE_ACCEPTED_SILENT
+    }
+    if (capture.kind === WebullCaptureKind.Tick) {
+      const { symbol, providerMessageAtMs, price, volume, providerSide, providerSession } = capture.tick
+      if (!universe.symbols.includes(symbol)) return LIVE_IGNORED_SEQ_CHANGED
+      const receivedAtMs = parseUtcMillis(capture.receipt.receivedAt)
+      if (
+        receivedAtMs === undefined ||
+        receivedAtMs > availableAtMs + marketFeatureClockSkewAllowanceMs ||
+        providerMessageAtMs > receivedAtMs + marketFeatureClockSkewAllowanceMs
+      )
+        return this.rejectMqtt(sequence, availableAtMs, 'invalid-webull-mqtt-availability', { symbols: [symbol] })
+      if (!isRegularProviderMessage(providerMessageAtMs, providerSession)) return LIVE_IGNORED_SEQ_CHANGED
+      const prior = this.mqtt.get(symbol) ?? emptySymbolMqttState
+      if (prior.recentCaptureIds.includes(capture.receipt.captureId)) return LIVE_IGNORED_SEQ_CHANGED
+      const nextTick: ObservedWebullMqttTick = {
+        value: capture.tick,
+        sessionId: capture.sessionId,
+        captureId: capture.receipt.captureId,
+        receivedAt: capture.receipt.receivedAt,
+        payloadSha256: capture.receipt.payloadSha256,
+        recordHash: capture.receipt.recordHash,
+        delivery: delivery.success,
+      }
+      const ticks = [nextTick, ...prior.ticks]
+        .toSorted((a, b) => b.delivery.sequence - a.delivery.sequence)
+        .slice(0, webullMqttMaxRetainedWitnessesPerSymbol)
+      const recentCaptureIds = [...prior.recentCaptureIds, capture.receipt.captureId].slice(
+        -webullMqttMaxRecentCaptureIdsPerSymbol,
+      )
+      const bucketStartMs = Math.floor(providerMessageAtMs / webullMqttBucketDurationMs) * webullMqttBucketDurationMs
+      const isBuy = providerSide === 'B' || providerSide === 'G'
+      const isSell = providerSide === 'S' || providerSide === 'L'
+      const sessionBuckets =
+        prior.buckets.length > 0 && prior.buckets[0]!.sessionId !== capture.sessionId ? [] : prior.buckets
+      const existingIdx = sessionBuckets.findIndex((bucket) => bucket.bucketStartMs === bucketStartMs)
+      let nextBuckets: readonly WebullMqttTradeBucket[]
+      if (existingIdx >= 0) {
+        const existing = sessionBuckets[existingIdx]!
+        const updated: WebullMqttTradeBucket = {
+          ...existing,
+          tickCount: existing.tickCount + 1,
+          totalVolume: bdAdd(existing.totalVolume, volume),
+          buyAggressorVolume: isBuy ? bdAdd(existing.buyAggressorVolume, volume) : existing.buyAggressorVolume,
+          sellAggressorVolume: isSell ? bdAdd(existing.sellAggressorVolume, volume) : existing.sellAggressorVolume,
+          neutralVolume: !isBuy && !isSell ? bdAdd(existing.neutralVolume, volume) : existing.neutralVolume,
+          firstPrice: providerMessageAtMs < existing.firstProviderMessageAtMs ? price : existing.firstPrice,
+          lastPrice: providerMessageAtMs >= existing.lastProviderMessageAtMs ? price : existing.lastPrice,
+          lowPrice: bdMin(existing.lowPrice, price),
+          highPrice: bdMax(existing.highPrice, price),
+          firstProviderMessageAtMs: Math.min(existing.firstProviderMessageAtMs, providerMessageAtMs),
+          lastProviderMessageAtMs: Math.max(existing.lastProviderMessageAtMs, providerMessageAtMs),
+          lastReceivedAt:
+            compareCodePoint(capture.receipt.receivedAt, existing.lastReceivedAt) > 0
+              ? capture.receipt.receivedAt
+              : existing.lastReceivedAt,
+          firstSequence: Math.min(existing.firstSequence, delivery.success.sequence),
+          lastSequence: Math.max(existing.lastSequence, delivery.success.sequence),
+          maxAvailableAtMs: Math.max(existing.maxAvailableAtMs, availableAtMs),
+          captureChainHash: nextBucketCaptureChainHash(
+            existing.captureChainHash,
+            capture.receipt,
+            availableAtMs,
+            delivery.success.sequence,
+          ),
+        }
+        const copy = sessionBuckets.slice()
+        copy[existingIdx] = updated
+        nextBuckets = copy
+      } else {
+        const created: WebullMqttTradeBucket = {
+          symbol,
+          sessionId: capture.sessionId,
+          bucketStartMs,
+          tickCount: 1,
+          totalVolume: volume,
+          buyAggressorVolume: isBuy ? volume : '0',
+          sellAggressorVolume: isSell ? volume : '0',
+          neutralVolume: !isBuy && !isSell ? volume : '0',
+          firstPrice: price,
+          lastPrice: price,
+          lowPrice: price,
+          highPrice: price,
+          firstProviderMessageAtMs: providerMessageAtMs,
+          lastProviderMessageAtMs: providerMessageAtMs,
+          lastReceivedAt: capture.receipt.receivedAt,
+          firstSequence: delivery.success.sequence,
+          lastSequence: delivery.success.sequence,
+          maxAvailableAtMs: availableAtMs,
+          captureChainHash: nextBucketCaptureChainHash(
+            undefined,
+            capture.receipt,
+            availableAtMs,
+            delivery.success.sequence,
+          ),
+        }
+        nextBuckets = [created, ...sessionBuckets]
+          .toSorted((a, b) => b.bucketStartMs - a.bucketStartMs)
+          .slice(0, webullMqttMaxRetainedBucketsPerSymbol)
+      }
+      this.setMqtt(symbol, {
+        quotes: prior.quotes,
+        ticks,
+        buckets: nextBuckets,
+        recentCaptureIds,
+      })
+      return LIVE_ACCEPTED_SILENT
+    }
+    const receivedAtMs = parseUtcMillis(capture.receipt.receivedAt)
+    if (receivedAtMs === undefined || receivedAtMs > availableAtMs + marketFeatureClockSkewAllowanceMs)
+      return this.rejectBars(sequence, availableAtMs, 'invalid-webull-availability')
+    let changed = false
+    for (const value of capture.bars) {
+      if (!universe.symbols.includes(value.symbol)) continue
+      const retained = this.bars.get(value.symbol) ?? []
+      const prior = retained.find((bar) => bar.value.startMs === value.startMs)
+      const semantic = semanticId(value)
+      if (prior !== undefined && (prior.receivedAt > capture.receipt.receivedAt || prior.semanticId === semantic))
+        continue
+      if (!changed) {
+        changed = true
+        this.snapshotCache = undefined
+        if (this.barsShared) {
+          this.bars = new Map(this.bars)
+          this.barsShared = false
+        }
+      }
+      this.bars.set(
+        value.symbol,
+        [
+          {
+            value,
+            captureId: capture.receipt.captureId,
+            receivedAt: capture.receipt.receivedAt,
+            semanticId: semantic,
+            delivery: delivery.success,
+          },
+          ...retained,
+        ]
+          .toSorted(
+            (a, b) =>
+              b.value.startMs - a.value.startMs ||
+              compareCodePoint(b.receivedAt, a.receivedAt) ||
+              b.delivery.sequence - a.delivery.sequence,
+          )
+          .slice(0, 64),
+      )
+    }
+    return changed ? LIVE_ACCEPTED_WEBULL_BARS : LIVE_IGNORED_SEQ_CHANGED
+  }
+
+  materializeRecentRecordHashes(): ReadonlyMap<string, readonly RetainedWebullRecordHash[]> {
+    const out = new Map<string, readonly RetainedWebullRecordHash[]>()
+    for (const [key, ring] of this.recentRecordHashes) {
+      out.set(key, ring.toArray())
+    }
+    return out
+  }
+
+  /** Transient synchronous read view that does not mark internal maps as CoW-shared. */
+  readView(): WebullProjection {
+    return {
+      ...(this.topic === undefined ? {} : { topic: this.topic }),
+      bars: this.bars,
+      rejections: this.rejections.toArray(),
+      discardedThroughSequence: this.discardedThroughSequence,
+      mqtt: this.mqtt,
+      mqttRejections: this.mqttRejections.toArray(),
+      mqttDiscardedThroughSequence: this.mqttDiscardedThroughSequence,
+      recentRecordHashes: emptyWebullRecentRecordHashes,
+    }
+  }
+
+  /** CoW-isolated immutable snapshot for `readCut`. */
+  snapshot(): WebullProjection {
+    if (this.snapshotCache !== undefined) return this.snapshotCache
+    this.barsShared = true
+    this.mqttShared = true
+    this.snapshotCache = {
+      ...(this.topic === undefined ? {} : { topic: this.topic }),
+      bars: this.bars,
+      rejections: this.rejections.toArray(),
+      discardedThroughSequence: this.discardedThroughSequence,
+      mqtt: this.mqtt,
+      mqttRejections: this.mqttRejections.toArray(),
+      mqttDiscardedThroughSequence: this.mqttDiscardedThroughSequence,
+      recentRecordHashes: this.materializeRecentRecordHashes(),
+    }
+    return this.snapshotCache
+  }
 }
 
 export const selectWebullBars = (

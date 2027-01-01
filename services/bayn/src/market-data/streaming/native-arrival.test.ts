@@ -2014,3 +2014,81 @@ test('coalescing is bounded by the first pending chunk and shutdown drains the r
     lastChunkHash: chunks[2]!.contentHash,
   })
 })
+
+test('nativeArrival encodes Buffer, sliced Uint8Array, undefined, and null raw payloads identically without copying Buffers', () => {
+  const base = observation(1)
+  const rawBuffer = Buffer.from(base.record.value, 'utf8')
+  const padded = Buffer.concat([Buffer.from('PREFIX:'), rawBuffer, Buffer.from(':SUFFIX')])
+  const sliced = new Uint8Array(padded.buffer, padded.byteOffset + 7, rawBuffer.byteLength)
+  const { rawValue: _omitted, ...recordWithoutRawValue } = base.record
+  const fromBuffer = nativeArrival(epoch, { ...base, record: { ...base.record, rawValue: rawBuffer } })
+  const fromSlice = nativeArrival(epoch, { ...base, record: { ...base.record, rawValue: sliced } })
+  const fromUndefined = nativeArrival(epoch, { ...base, record: recordWithoutRawValue })
+  const fromNull = nativeArrival(epoch, { ...base, record: { ...base.record, rawValue: null } })
+
+  expect(fromBuffer.rawValueBase64).toBe(rawBuffer.toString('base64'))
+  expect(fromSlice.rawValueBase64).toBe(rawBuffer.toString('base64'))
+  expect(fromSlice).toEqual(fromBuffer)
+  expect(fromUndefined.rawValueBase64).toBe('')
+  expect(fromNull.rawValueBase64).toBeNull()
+})
+
+test('NativeArrivalJournalBounds.flushIntervalMs defaults to 1,000ms and respects custom 5,000ms across overflow modes', async () => {
+  for (const overflow of ['backpressure', 'fail-incomplete'] as const) {
+    // 1. Default flushIntervalMs (1,000ms) stages and appends after 1s.
+    {
+      const { store, chunks } = memoryStore()
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const capture = yield* makeNativeArrivalJournal(epoch, store, {
+              chunkBytes: 512 * 1024,
+              queueBytes: 4 * 1024 * 1024,
+              overflow,
+            })
+            yield* capture.observe(observation(1))
+            yield* TestClock.adjust('900 millis')
+            for (let turn = 0; turn < 10; turn++) yield* Effect.yieldNow
+            expect(chunks).toHaveLength(0)
+            yield* TestClock.adjust('100 millis')
+            for (let turn = 0; turn < 25 && capture.status().durableConsumerSequence < 1; turn++) {
+              yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 1)))
+            }
+            expect(capture.status().durableConsumerSequence).toBe(1)
+            expect(chunks).toHaveLength(1)
+          }),
+        ).pipe(Effect.provide(TestClock.layer())),
+      )
+    }
+
+    // 2. Custom flushIntervalMs (5,000ms) holds below-threshold chunks until 5s elapses.
+    {
+      const { store, chunks } = memoryStore()
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const capture = yield* makeNativeArrivalJournal(epoch, store, {
+              chunkBytes: 512 * 1024,
+              queueBytes: 4 * 1024 * 1024,
+              overflow,
+              flushIntervalMs: 5_000,
+            })
+            yield* capture.observe(observation(1))
+            yield* TestClock.adjust('1 second')
+            for (let turn = 0; turn < 10; turn++) yield* Effect.yieldNow
+            expect(chunks).toHaveLength(0)
+            yield* TestClock.adjust('3900 millis')
+            for (let turn = 0; turn < 10; turn++) yield* Effect.yieldNow
+            expect(chunks).toHaveLength(0)
+            yield* TestClock.adjust('100 millis')
+            for (let turn = 0; turn < 25 && capture.status().durableConsumerSequence < 1; turn++) {
+              yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 1)))
+            }
+            expect(capture.status().durableConsumerSequence).toBe(1)
+            expect(chunks).toHaveLength(1)
+          }),
+        ).pipe(Effect.provide(TestClock.layer())),
+      )
+    }
+  }
+})

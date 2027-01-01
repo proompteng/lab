@@ -38,6 +38,7 @@ import {
   type IntentProjectionRow,
 } from '../../reconciliation/algebra'
 import {
+  MAX_ACCOUNT_CACHE_ENTRIES,
   MAX_ROW_CACHE_ENTRIES,
   createBoundedLruMap,
   fillsEqual,
@@ -356,6 +357,60 @@ export const readAccountingHistory = (
     }),
   )
 
+const observedFillMatchesCached = (observedFill: Fill, cachedFill: Fill): boolean => {
+  if (observedFill === cachedFill) return true
+  if (
+    observedFill.schemaVersion !== cachedFill.schemaVersion ||
+    observedFill.accountId !== cachedFill.accountId ||
+    observedFill.fillId !== cachedFill.fillId ||
+    observedFill.brokerOrderId !== cachedFill.brokerOrderId ||
+    observedFill.clientOrderId !== cachedFill.clientOrderId ||
+    observedFill.intentId !== cachedFill.intentId ||
+    observedFill.symbol !== cachedFill.symbol ||
+    observedFill.side !== cachedFill.side ||
+    observedFill.quantityAtoms !== cachedFill.quantityAtoms ||
+    observedFill.priceAtoms !== cachedFill.priceAtoms ||
+    observedFill.feeMicros !== cachedFill.feeMicros ||
+    observedFill.occurredAt !== cachedFill.occurredAt
+  ) {
+    return false
+  }
+  const cachedHasIntentId = Object.hasOwn(cachedFill, 'intentId')
+  if (Object.hasOwn(observedFill, 'intentId') !== cachedHasIntentId) return false
+  const expectedKeys = cachedHasIntentId ? 12 : 11
+  let keyCount = 0
+  for (const key in observedFill) {
+    if (Object.hasOwn(observedFill, key)) keyCount += 1
+  }
+  return keyCount === expectedKeys
+}
+
+const deepFreezePlain = <A>(value: A): A => {
+  if (typeof value === 'object' && value !== null && !Object.isFrozen(value)) {
+    if (Array.isArray(value)) {
+      for (let index = 0; index < value.length; index += 1) deepFreezePlain(value[index])
+    } else {
+      for (const entry of Object.values(value as Record<string, unknown>)) deepFreezePlain(entry)
+    }
+    Object.freeze(value)
+  }
+  return value
+}
+
+const emptyFrozenFees = Object.freeze([] as readonly import('../../broker/alpaca/model').FeeActivity[])
+const emptyFrozenAccruals = Object.freeze([] as readonly import('../../accounting/fee-accrual').FeeAccrual[])
+const emptyFrozenSettlements = Object.freeze(
+  [] as readonly import('../../accounting/cash-settlement').CashSettlementData[],
+)
+
+const sameReferenceElements = <A>(left: readonly A[], right: readonly A[]): boolean => {
+  if (left.length !== right.length) return false
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false
+  }
+  return true
+}
+
 export const makeAccountingPhaseReader = (
   sql: PgClient.PgClient,
   journal: JournalService,
@@ -368,6 +423,45 @@ export const makeAccountingPhaseReader = (
     string,
     { readonly row: IntentProjectionRow; readonly expectation: IntentExpectation }
   >(MAX_ROW_CACHE_ENTRIES)
+  const transactionsCache = createBoundedLruMap<
+    string,
+    {
+      readonly prepared: readonly import('../../accounting/model').PreparedAccounting[]
+      readonly transactions: readonly import('../../accounting/schema').AccountingTransaction[]
+    }
+  >(MAX_ACCOUNT_CACHE_ENTRIES)
+  const combinedIntentsCache = createBoundedLruMap<
+    string,
+    {
+      readonly projected: readonly IntentExpectation[]
+      readonly children: readonly IntentExpectation[]
+      readonly combined: readonly IntentExpectation[]
+    }
+  >(MAX_ACCOUNT_CACHE_ENTRIES)
+  const frozenFeesCache = createBoundedLruMap<
+    string,
+    {
+      readonly key: string
+      readonly sourceRefs: readonly import('../../broker/alpaca/model').FeeActivity[]
+      readonly frozen: readonly import('../../broker/alpaca/model').FeeActivity[]
+    }
+  >(MAX_ACCOUNT_CACHE_ENTRIES)
+  const frozenAccrualsCache = createBoundedLruMap<
+    string,
+    {
+      readonly key: string
+      readonly sourceRefs: readonly import('../../accounting/fee-accrual').FeeAccrual[]
+      readonly frozen: readonly import('../../accounting/fee-accrual').FeeAccrual[]
+    }
+  >(MAX_ACCOUNT_CACHE_ENTRIES)
+  const frozenSettlementsCache = createBoundedLruMap<
+    string,
+    {
+      readonly key: string
+      readonly sourceRefs: readonly import('../../accounting/cash-settlement').CashSettlementData[]
+      readonly frozen: readonly import('../../accounting/cash-settlement').CashSettlementData[]
+    }
+  >(MAX_ACCOUNT_CACHE_ENTRIES)
 
   const projectIntentsMemoized = (rows: readonly IntentProjectionRow[]) =>
     Effect.gen(function* () {
@@ -589,18 +683,32 @@ export const makeAccountingPhaseReader = (
             cache.children = undefined
           }
         }
-        const intents: readonly IntentExpectation[] = [...projectedIntents, ...childExpectations]
+        let intents: readonly IntentExpectation[]
+        const cachedCombinedIntents = combinedIntentsCache.get(accountId)
+        if (
+          cachedCombinedIntents !== undefined &&
+          cachedCombinedIntents.projected === projectedIntents &&
+          cachedCombinedIntents.children === childExpectations
+        ) {
+          intents = cachedCombinedIntents.combined
+        } else {
+          intents = Object.freeze([...projectedIntents, ...childExpectations])
+          combinedIntentsCache.set(accountId, {
+            projected: projectedIntents,
+            children: childExpectations,
+            combined: intents,
+          })
+        }
 
         const historyKey = `${fingerprints.txFp}|${fingerprints.fillsFp}|${fingerprints.fillEventsFp}|${fingerprints.feesFp}|${fingerprints.accrualsFp}|${fingerprints.matchesFp}`
         const { prepared, reentryFills } = yield* Effect.gen(function* () {
-          const observed = new Map<string, Fill>()
-          for (const fill of snapshot.fills) observed.set(fill.fillId, fill)
           const cachedHistory = cache.accountingHistory
           if (cachedHistory !== undefined && cachedHistory.key === historyKey) {
             let observedMatchesCached = true
-            for (const [fillId, observedFill] of observed) {
-              const cachedFill = cachedHistory.fillsByFillId.get(fillId)
-              if (cachedFill !== undefined && !fillsEqual(observedFill, cachedFill)) {
+            for (let index = 0; index < snapshot.fills.length; index += 1) {
+              const observedFill = snapshot.fills[index]!
+              const cachedFill = cachedHistory.fillsByFillId.get(observedFill.fillId)
+              if (cachedFill !== undefined && !observedFillMatchesCached(observedFill, cachedFill)) {
                 observedMatchesCached = false
                 break
               }
@@ -608,6 +716,8 @@ export const makeAccountingPhaseReader = (
             if (observedMatchesCached) return cachedHistory
           }
 
+          const observed = new Map<string, Fill>()
+          for (const fill of snapshot.fills) observed.set(fill.fillId, fill)
           const baseRows =
             cachedHistory?.key === historyKey
               ? cachedHistory.baseRows
@@ -633,19 +743,28 @@ export const makeAccountingPhaseReader = (
               Object.freeze(row.fill)
               fillsByFillId.set(row.fill.fillId, row.fill)
             }
+            const frozenPrepared = Object.freeze([...verified])
+            transactionsCache.set(accountId, {
+              prepared: frozenPrepared,
+              transactions: Object.freeze(frozenPrepared.map(({ transaction }) => transaction)),
+            })
             cache.accountingHistory = {
               key: historyKey,
               baseRows,
               reentryFills,
               fillsByFillId,
-              prepared: Object.freeze([...verified]),
+              prepared: frozenPrepared,
             }
             return cache.accountingHistory
           }
           return { prepared: verified, reentryFills }
         }).pipe(withObservedStage('bayn.reconciliation.accounting-history'))
 
-        const transactions = prepared.map(({ transaction }) => transaction)
+        const cachedTransactions = transactionsCache.get(accountId)
+        const transactions =
+          cachedTransactions !== undefined && cachedTransactions.prepared === prepared
+            ? cachedTransactions.transactions
+            : Object.freeze(prepared.map(({ transaction }) => transaction))
 
         const receiptsKey = `${fingerprints.receiptsFp}|${fingerprints.txFp}`
         const receipts = yield* Effect.gen(function* () {
@@ -746,6 +865,70 @@ export const makeAccountingPhaseReader = (
           ],
           { concurrency: 2 },
         )
+        let frozenFees: readonly import('../../broker/alpaca/model').FeeActivity[]
+        if (feeAccounting.fees.length === 0) {
+          frozenFees = emptyFrozenFees
+        } else {
+          const cachedFees = frozenFeesCache.get(accountId)
+          if (
+            cachedFees !== undefined &&
+            cachedFees.key === fingerprints.feesFp &&
+            sameReferenceElements(feeAccounting.fees, cachedFees.sourceRefs)
+          ) {
+            frozenFees = cachedFees.frozen
+          } else {
+            frozenFees = deepFreezePlain(structuredClone(feeAccounting.fees))
+            frozenFeesCache.set(accountId, {
+              key: fingerprints.feesFp,
+              sourceRefs: [...feeAccounting.fees],
+              frozen: frozenFees,
+            })
+          }
+        }
+
+        let frozenAccruals: readonly import('../../accounting/fee-accrual').FeeAccrual[]
+        if (accruals.length === 0) {
+          frozenAccruals = emptyFrozenAccruals
+        } else {
+          const accrualData = accruals.map((accrual) => accrual.data)
+          const cachedAccruals = frozenAccrualsCache.get(accountId)
+          if (
+            cachedAccruals !== undefined &&
+            cachedAccruals.key === fingerprints.accrualsFp &&
+            sameReferenceElements(accrualData, cachedAccruals.sourceRefs)
+          ) {
+            frozenAccruals = cachedAccruals.frozen
+          } else {
+            frozenAccruals = deepFreezePlain(structuredClone(accrualData))
+            frozenAccrualsCache.set(accountId, {
+              key: fingerprints.accrualsFp,
+              sourceRefs: accrualData,
+              frozen: frozenAccruals,
+            })
+          }
+        }
+
+        let frozenSettlements: readonly import('../../accounting/cash-settlement').CashSettlementData[]
+        if (cashSettlements.settlements.length === 0) {
+          frozenSettlements = emptyFrozenSettlements
+        } else {
+          const cachedSettlements = frozenSettlementsCache.get(accountId)
+          if (
+            cachedSettlements !== undefined &&
+            cachedSettlements.key === fingerprints.settlementsFp &&
+            sameReferenceElements(cashSettlements.settlements, cachedSettlements.sourceRefs)
+          ) {
+            frozenSettlements = cachedSettlements.frozen
+          } else {
+            frozenSettlements = deepFreezePlain(structuredClone(cashSettlements.settlements))
+            frozenSettlementsCache.set(accountId, {
+              key: fingerprints.settlementsFp,
+              sourceRefs: [...cashSettlements.settlements],
+              frozen: frozenSettlements,
+            })
+          }
+        }
+
         return {
           intents,
           unknownMutationCount,
@@ -755,10 +938,13 @@ export const makeAccountingPhaseReader = (
           exactReceipts,
           ledgerExact,
           previousDiscrepancies: previous?.discrepancies ?? [],
-          fees: feeAccounting.fees,
-          accruals: accruals.map((accrual) => accrual.data),
+          fees: frozenFees,
+          accruals: frozenAccruals,
           cashReportingOffsetMicros: cashAccrualReportingOffsetMicros(accruals),
-          cashSettlements,
+          cashSettlements: {
+            ...cashSettlements,
+            settlements: frozenSettlements,
+          },
           brokerFeeCashDeltaMicros: (
             BigInt(feeAccounting.cashDeltaMicros) -
             accruals.reduce((sum, accrual) => sum + BigInt(accrual.cashDebitMicros ?? '0'), 0n)
