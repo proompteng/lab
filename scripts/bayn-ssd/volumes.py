@@ -212,9 +212,14 @@ def rebind(source, target):
         },
     }
     release(target)
-    pv = get("pv", new_pv)
-    require(pv["spec"]["claimRef"]["uid"] == target["metadata"]["uid"], "staging UID changed")
     release(source)
+    pv = get("pv", new_pv)
+    require(
+        pv["spec"]["claimRef"]["uid"] == target["metadata"]["uid"]
+        and pv["spec"]["persistentVolumeReclaimPolicy"] == "Retain"
+        and pv["status"]["phase"] == "Released",
+        "unexpected staging PV after release",
+    )
     patch_pv(
         pv,
         "claimRef",
