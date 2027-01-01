@@ -8,6 +8,7 @@ import {
   Effect,
   Exit,
   Layer,
+  Logger,
   ManagedRuntime,
   Metric,
   Option,
@@ -15,7 +16,7 @@ import {
   Scope,
   ScopedRef,
   Semaphore,
-  type Tracer,
+  Tracer,
 } from 'effect'
 
 import type { ApplicationPlan } from '../app'
@@ -51,7 +52,6 @@ import { type RecoveryFirstCycleAdvance, type RecoveryFirstRuntime } from '../ob
 import { currentOpenTelemetryLogAnnotations, currentOpenTelemetryParentSpan } from '../restate/restate-telemetry'
 import type { NativeExecutionRuntime, ExecutionControllerConfig } from '../restate/restate-execution-controller'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
-import { makeConfiguredTelemetryRuntimeLayer } from '../telemetry'
 import { makeExecutionCycleDriver } from './autonomous-runtime'
 import { nativeActivationPreflight } from './native-activation-preflight'
 import { previousConfiguredController, selectConfiguredBrokerAccount } from '../db/execution-store/observe-authority'
@@ -766,15 +766,18 @@ export const acquireNativeExecutionRuntime = (
 ): Effect.Effect<NativeExecutionRuntimeResource, NativeExecutionRuntimeError, Scope.Scope> =>
   Effect.gen(function* () {
     const config = yield* Effect.fromResult(executionControllerConfig(plan))
-    const metricIdentity = Layer.mergeAll(
+    const telemetry = Layer.mergeAll(
       Layer.succeed(Metric.CurrentMetricAttributes, yield* Metric.CurrentMetricAttributes),
       Layer.succeed(Metric.MetricRegistry, yield* Metric.MetricRegistry),
+      Layer.succeed(Logger.CurrentLoggers, yield* Logger.CurrentLoggers),
+      Layer.succeed(Tracer.Tracer, yield* Tracer.Tracer),
+      Layer.succeed(Clock.Clock, yield* Clock.Clock),
     )
     const { layer: prewarmedProjection, market } = yield* prewarmNativeMarketProjection(
       WorkerMarketProjectionLive(plan),
     )
     const projectionManaged = yield* ownManagedRuntime(
-      ManagedRuntime.make(ExecutionControllerStatusResourceLive(plan.config).pipe(Layer.provideMerge(metricIdentity))),
+      ManagedRuntime.make(ExecutionControllerStatusResourceLive(plan.config).pipe(Layer.provideMerge(telemetry))),
     )
     yield* initializeNativeExecutionProjectionRuntime(projectionManaged)
 
@@ -782,12 +785,7 @@ export const acquireNativeExecutionRuntime = (
       Effect.mapError((cause) => runtimeError('initialize', 'native inference resource preparation failed', cause)),
     )
     const inferenceManaged = yield* ownManagedRuntime(
-      ManagedRuntime.make(
-        Layer.succeedContext(inferenceContext).pipe(
-          Layer.provideMerge(makeConfiguredTelemetryRuntimeLayer('bayn-execution-controller')),
-          Layer.provideMerge(metricIdentity),
-        ),
-      ),
+      ManagedRuntime.make(Layer.succeedContext(inferenceContext).pipe(Layer.provideMerge(telemetry))),
     )
     const featureFlagsLayer = Layer.succeed(
       BaynFeatureFlagsService,
@@ -796,10 +794,7 @@ export const acquireNativeExecutionRuntime = (
     const sharedResources = Layer.merge(
       AutonomousWorkerApplicationResourcesLive(plan, prewarmedProjection, featureFlagsLayer),
       ExecutionControllerStatusResourceLive(plan.config),
-    ).pipe(
-      Layer.provideMerge(makeConfiguredTelemetryRuntimeLayer('bayn-execution-controller')),
-      Layer.provideMerge(metricIdentity),
-    )
+    ).pipe(Layer.provideMerge(telemetry))
     const executionResources = Layer.merge(
       sharedResources,
       executionCycleDriverLive(plan, inferenceContext).pipe(Layer.provide(sharedResources)),

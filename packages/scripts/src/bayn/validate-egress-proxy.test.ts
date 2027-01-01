@@ -1,9 +1,13 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
+import YAML from 'yaml'
 
 import { validateBaynEgressProxy } from './validate-egress-proxy'
 
 const deployedConfig = readFileSync('argocd/applications/bayn/squid.conf', 'utf8')
+const deployedManifests = YAML.parseAllDocuments(
+  readFileSync('argocd/applications/bayn/egress-proxy.yaml', 'utf8'),
+).map((document) => document.toJSON())
 const replaceTradingTypeSafe = (replacement: string): string =>
   deployedConfig.replace(
     'trading_api dstdomain paper-api.alpaca.markets api.alpaca.markets data.alpaca.markets api.typesafe.ai',
@@ -42,6 +46,30 @@ describe('Bayn egress proxy contract', () => {
     expect(deployedConfig).toContain(
       'logformat bayn %ts.%03tu %6tr %>a %Ss/%03>Hs %<st %rm %ru %[un %Sh/%<a %mt error=%err_code dns_ms=%dt',
     )
+  })
+
+  test('configures Squid 6 Happy Eyeballs fallback, FD cap, graceful drain, and QoS budgets', () => {
+    expect(deployedConfig).toContain('happy_eyeballs_connect_timeout 25 milliseconds')
+    expect(deployedConfig).toContain('max_filedescriptors 16384')
+    expect(deployedConfig).toContain('shutdown_lifetime 25 seconds')
+    expect(deployedConfig).not.toMatch(/^\s*dns_v4_first\b/m)
+
+    const deployment = deployedManifests.find((manifest) => manifest.kind === 'Deployment')
+    const squid = deployment.spec.template.spec.containers.find(
+      (container: { name: string }) => container.name === 'squid',
+    )
+    expect(deployment.spec.template.spec.terminationGracePeriodSeconds).toBe(35)
+    expect(squid.resources).toMatchObject({
+      requests: { cpu: '250m', memory: '128Mi' },
+      limits: { cpu: '1', memory: '512Mi' },
+    })
+    expect(squid.lifecycle).toEqual({
+      preStop: {
+        exec: {
+          command: ['sh', '-c', 'sleep 5'],
+        },
+      },
+    })
   })
 
   test.each([
