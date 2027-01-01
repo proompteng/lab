@@ -20,7 +20,12 @@ import { reconciledStateHash } from './reconciliation/broker-model'
 import { OrderSide, OrderStatus, OrderType, ReconciliationStatus, TimeInForce, type Order } from './execution/contracts'
 import { canonicalHashV1Result } from './hash'
 import { decisionConstructionFixture } from './shadow-decision-worker.test-support'
-import { decodeCycleDecisionDocument, type ExecutionDecisionDocument } from './shadow-decision-contract'
+import {
+  decodeCycleDecisionDocument,
+  executionDecisionPlannerInput,
+  makeExecutionDecisionDocument,
+  type ExecutionDecisionDocument,
+} from './shadow-decision-contract'
 import { markOwnedExecutionMarketDataBinding } from './shadow-decision-contract/market-data-binding'
 import { makeDecisionConstruction, type DecisionConstructionShape } from './decision-construction'
 import { planTargets, quoteBoundTargetPlannerInputSchemaVersion } from './target-planner/index'
@@ -1130,14 +1135,14 @@ test('JevExitTarget deduplicates shared order arrays across worker IPC request a
       ) {
         sawSharedResponse = true;
       }
-      if (!sawSharedRequest || !sawSharedResponse) {
+      if (!sawSharedRequest || sawSharedResponse) {
         return origPost({
           id: reply.id,
           memory: reply.memory,
           response: {
             _tag: 'Failure',
             failure: 'contract',
-            message: 'missing-exit-dedup:' + sawSharedRequest + ':' + sawSharedResponse,
+            message: 'unexpected-exit-dedup:' + sawSharedRequest + ':' + sawSharedResponse,
             cause: '',
           },
         });
@@ -1156,10 +1161,43 @@ test('JevExitTarget deduplicates shared order arrays across worker IPC request a
   expect(workerDoc.contentHash).toBe(directDoc.contentHash)
   expect(workerDoc).toEqual(directDoc)
   expect(workerDoc.strategyDecision?.schemaVersion).toBe('bayn.jev-exit-target.v5')
-  const restoredPlannerOrders = workerDoc.plannerInput?.brokerState?.orders
-  expect(Array.isArray(restoredPlannerOrders)).toBe(true)
-  if (workerDoc.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5' && restoredPlannerOrders !== undefined) {
-    expect(workerDoc.strategyDecision.evidence.portfolio.brokerState.orders).toBe(restoredPlannerOrders)
+  expect(Object.hasOwn(workerDoc.plannerInput ?? {}, 'brokerState')).toBe(false)
+  const restoredPlannerInput = executionDecisionPlannerInput(workerDoc)
+  expect(restoredPlannerInput?.brokerState).toEqual(exitInput.plannerInput.brokerState)
+  if (workerDoc.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5' && restoredPlannerInput !== undefined) {
+    expect(workerDoc.strategyDecision.evidence.portfolio.brokerState.orders).toBe(
+      restoredPlannerInput.brokerState.orders,
+    )
   }
   expect(workerDoc.deltaRisk[0]?.facts?.state.orders).toEqual(directDoc.deltaRisk[0]?.facts?.state.orders)
+  // Legacy uncompressed Jev exit closure documents with inline plannerInput.brokerState still validate.
+  const { contentHash: _exitHash, ...exitMaterial } = workerDoc
+  const legacyExitDoc = makeExecutionDecisionDocument({
+    ...exitMaterial,
+    plannerInput: restoredPlannerInput,
+  })
+  expect(Result.isSuccess(legacyExitDoc)).toBe(true)
+  if (Result.isSuccess(legacyExitDoc)) {
+    expect(Buffer.byteLength(JSON.stringify(workerDoc))).toBeLessThan(
+      Buffer.byteLength(JSON.stringify(legacyExitDoc.success)),
+    )
+    expect(executionDecisionPlannerInput(legacyExitDoc.success)?.brokerState).toEqual(
+      exitInput.plannerInput.brokerState,
+    )
+  }
+  // Tampered refreshedReconciliation on a deduplicated Jev exit document fails closed.
+  expect(
+    Result.isFailure(
+      makeExecutionDecisionDocument({
+        ...exitMaterial,
+        plannerInput: {
+          ...workerDoc.plannerInput!,
+          refreshedReconciliation: {
+            ...exitInput.plannerInput.brokerState.reconciliation,
+            reconciliationId: '0'.repeat(64),
+          },
+        },
+      }),
+    ),
+  ).toBe(true)
 }, 20_000)

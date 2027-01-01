@@ -962,8 +962,12 @@ const recordPlannerInput = (
   input: TargetPlannerInput,
   decision: RuntimeStrategyDecision,
 ): NonNullable<ExecutionDecisionDocument['plannerInput']> => {
-  if (!isProtectedEntryTarget(decision)) return input
-  const observed = decision.evidence.observation.portfolio.brokerState
+  const observed = isProtectedEntryTarget(decision)
+    ? decision.evidence.observation.portfolio.brokerState
+    : decision.schemaVersion === 'bayn.jev-exit-target.v5'
+      ? decision.evidence.portfolio.brokerState
+      : undefined
+  if (observed === undefined) return input
   const { brokerState, ...facts } = input
   // A fresh reconciliation can attest to the same account, orders and positions.
   const { reconciliation } = brokerState
