@@ -22,6 +22,7 @@ import { legacyRiskStateSchemaVersion } from '../execution/legacy-wire'
 import { ProtectionCloseBasisSchema } from '../execution/protection-close-basis'
 import { canonicalHashV1Result } from '../hash'
 import { intradayAgeNanos } from '../market-data/intraday/time'
+import { SettledOrderTailSchema } from '../reconciliation/broker-model'
 import { Sha256Schema as Sha256, SymbolSchema as SymbolName, UtcInstantSchema as UtcInstant } from '../schemas'
 import {
   BrokerMode,
@@ -42,6 +43,7 @@ const StateBase = Schema.Struct({
   positionsObservedAt: UtcInstant,
   orders: Schema.Array(OrderSchema),
   ordersObservedAt: UtcInstant,
+  settledOrderTail: Schema.optionalKey(SettledOrderTailSchema),
   reconciliation: ReconciliationSchema,
   authority: AuthorityStateSchema,
   authorityObservedAt: UtcInstant,
@@ -185,11 +187,22 @@ export const StateSchema = StateBase.check(
     if (new Set(clientOrderIds).size !== clientOrderIds.length) {
       issues.push({ path: ['orders'], issue: 'must have unique clientOrderId values' })
     }
-    const latestOrderObservation = state.orders.reduce(
+    const latestInlineObservation = state.orders.reduce(
       (latest, order) => (order.observedAt > latest ? order.observedAt : latest),
       '',
     )
-    if (state.orders.length > 0 && latestOrderObservation !== state.ordersObservedAt) {
+    const tailLatestObservedAt = state.settledOrderTail?.latestObservedAt
+    if (tailLatestObservedAt !== undefined && tailLatestObservedAt > state.ordersObservedAt) {
+      issues.push({ path: ['settledOrderTail', 'latestObservedAt'], issue: 'must not follow ordersObservedAt' })
+    }
+    const latestOrderObservation =
+      tailLatestObservedAt !== undefined && tailLatestObservedAt > latestInlineObservation
+        ? tailLatestObservedAt
+        : latestInlineObservation
+    if (
+      (state.orders.length > 0 || state.settledOrderTail !== undefined) &&
+      latestOrderObservation !== state.ordersObservedAt
+    ) {
       issues.push({ path: ['ordersObservedAt'], issue: 'must equal the latest paginated order observation' })
     }
     for (const [index, order] of state.orders.entries()) {

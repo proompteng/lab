@@ -429,6 +429,44 @@ describe('concurrent entry deferral predicates', () => {
       Authority.Execution,
     )
     expect(reconciliationDeferralContext(timestampRefreshed)!.brokerStateHash).toBe(recon.brokerStateHash)
+    const v2TailA = {
+      ...timestampRefreshed,
+      brokerState: {
+        ...timestampRefreshed.brokerState,
+        settledOrderTail: { tailHash: 'a'.repeat(64), orderCount: 100, latestObservedAt: '2026-12-30T15:31:20.000Z' },
+      },
+    }
+    const v2TailARefreshed = {
+      ...timestampRefreshed,
+      brokerState: {
+        ...timestampRefreshed.brokerState,
+        settledOrderTail: { tailHash: 'a'.repeat(64), orderCount: 100, latestObservedAt: '2026-12-30T15:31:25.000Z' },
+      },
+    }
+    const v2TailB = {
+      ...timestampRefreshed,
+      brokerState: {
+        ...timestampRefreshed.brokerState,
+        settledOrderTail: { tailHash: 'b'.repeat(64), orderCount: 100, latestObservedAt: '2026-12-30T15:31:25.000Z' },
+      },
+    }
+    const v2TailCountChanged = {
+      ...timestampRefreshed,
+      brokerState: {
+        ...timestampRefreshed.brokerState,
+        settledOrderTail: { tailHash: 'a'.repeat(64), orderCount: 101, latestObservedAt: '2026-12-30T15:31:25.000Z' },
+      },
+    }
+    expect(reconciliationDeferralContext(v2TailA)!.brokerStateHash).not.toBe(recon.brokerStateHash)
+    expect(reconciliationDeferralContext(v2TailARefreshed)!.brokerStateHash).toBe(
+      reconciliationDeferralContext(v2TailA)!.brokerStateHash,
+    )
+    expect(reconciliationDeferralContext(v2TailB)!.brokerStateHash).not.toBe(
+      reconciliationDeferralContext(v2TailA)!.brokerStateHash,
+    )
+    expect(reconciliationDeferralContext(v2TailCountChanged)!.brokerStateHash).not.toBe(
+      reconciliationDeferralContext(v2TailA)!.brokerStateHash,
+    )
     const mutations = [
       {
         ...timestampRefreshed,

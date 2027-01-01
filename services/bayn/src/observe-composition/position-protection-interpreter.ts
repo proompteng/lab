@@ -1641,14 +1641,16 @@ export const advancePositionProtection = (request: {
             limit === BigInt(resolvedAdaptiveStop.stopLimitPriceMicros) &&
             stopPrice > 0n &&
             stopCollarAdverseMicros >= 0n
+          const { settledOrderTail: _priorTail, ...baseFactsState } = facts.state
           const riskState: State = {
-            ...facts.state,
+            ...baseFactsState,
             brokerMode: BrokerMode.Execution,
             account: state.account,
             positions: state.positions,
             positionsObservedAt: state.positionsObservedAt,
             orders: state.orders,
             ordersObservedAt: state.ordersObservedAt,
+            ...(state.settledOrderTail === undefined ? {} : { settledOrderTail: state.settledOrderTail }),
             reconciliation: state.reconciliation,
             accountingHash: state.accountingHash,
             authority: reconciliation.riskContext.authority,
