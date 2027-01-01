@@ -437,21 +437,35 @@ class ForwarderApp(
   private val rest = AlpacaRestClient(config, this.httpClient)
   private val latestMarketData =
     config.latestMarketData?.let {
-      LatestMarketDataPoller(it, config.alpacaBaseUrl, rest, nowMs) {
-        val admitted = supplementalWsSymbolsByChannel.get()
-        if (admitted.isEmpty()) {
-          emptyMap()
-        } else {
-          val delivered = supplementalWsDeliveredAtMs.get()
-          admitted.mapValues { (channel, symbols) ->
-            buildMap {
-              for (symbol in symbols) {
-                delivered[channel to symbol]?.let { put(symbol, it) }
+      LatestMarketDataPoller(
+        config = it,
+        baseUrl = config.alpacaBaseUrl,
+        rest = rest,
+        nowMs = nowMs,
+        liveWebsocketEventAtMsByChannel = {
+          val admitted = supplementalWsSymbolsByChannel.get()
+          if (admitted.isEmpty()) {
+            emptyMap()
+          } else {
+            val delivered = supplementalWsDeliveredAtMs.get()
+            admitted.mapValues { (channel, symbols) ->
+              buildMap {
+                for (symbol in symbols) {
+                  delivered[channel to symbol]?.let { put(symbol, it) }
+                }
               }
             }
           }
-        }
-      }
+        },
+        onSampleDropped = { channel, _, reason ->
+          metrics.recordMarketDataDrop(
+            coreMarketDataFeed.config.marketType,
+            coreMarketDataFeed.config.feed,
+            channel,
+            "latest_rest_$reason",
+          )
+        },
+      )
     }
   private val tradeUpdatesReconnectBackoff = ReconnectBackoff(config.reconnectBaseMs, config.reconnectMaxMs)
 
@@ -560,15 +574,30 @@ class ForwarderApp(
             }.toMutableList()
 
         config.latestMarketData?.let { latest ->
-          jobs +=
-            launch {
-              while (isActive) {
-                val startedAtMs = nowMs()
-                pollLatestMarketData(producer)
-                val remainingMs = latestPollDelayMs(latest.pollIntervalMs, startedAtMs, nowMs())
-                if (remainingMs > 0) delay(remainingMs) else yield()
+          val poller = latestMarketData
+          if (poller != null) {
+            val configured = poller.configuredChannels()
+            val staggerMs =
+              if (configured.size > 1) {
+                minOf(latest.pollIntervalMs / configured.size, 500L)
+              } else {
+                0L
               }
+            configured.forEachIndexed { index, channel ->
+              jobs +=
+                launch {
+                  if (staggerMs > 0L && index > 0) {
+                    delay(staggerMs * index)
+                  }
+                  while (isActive) {
+                    val startedAtMs = nowMs()
+                    pollLatestMarketDataChannel(producer, channel)
+                    val remainingMs = latestPollDelayMs(latest.pollIntervalMs, startedAtMs, nowMs())
+                    if (remainingMs > 0) delay(remainingMs) else yield()
+                  }
+                }
             }
+          }
         }
 
         if (tradeUpdatesEnabled) {
@@ -1479,35 +1508,56 @@ class ForwarderApp(
 
   internal suspend fun pollLatestMarketData(producer: KafkaProducer<String, String>) {
     latestMarketData?.pollBatch(coreMarketDataFeed.sequence::next, coreMarketDataFeed.channelFreshness) { envelopes, onAcknowledged ->
-      // Enqueue all envelopes for the channel before awaiting broker acks so Kafka batches across partitions
-      // in a single linger window instead of paying KAFKA_LINGER_MS serially per symbol.
-      val deliveries = ArrayList<Pair<Envelope<JsonElement>, CompletableDeferred<Unit>>>(envelopes.size)
-      for (envelope in envelopes) {
-        currentCoroutineContext().ensureActive()
-        val topic = requireNotNull(coreMarketDataFeed.config.topicFor(envelope.channel))
-        recordLag(envelope, coreMarketDataFeed)
-        val delivered = CompletableDeferred<Unit>()
-        runInterruptible(Dispatchers.IO) {
-          sendKafka(producer, topic, envelope, onCompletion = { error ->
-            if (error == null) delivered.complete(Unit) else delivered.completeExceptionally(error)
-          })
-        }
-        currentCoroutineContext().ensureActive()
-        deliveries += envelope to delivered
-      }
-      var firstFailure: Throwable? = null
-      for ((envelope, delivered) in deliveries) {
-        try {
-          delivered.await()
-          onAcknowledged(envelope)
-        } catch (error: CancellationException) {
-          throw error
-        } catch (error: Throwable) {
-          if (firstFailure == null) firstFailure = error
-        }
-      }
-      if (firstFailure != null) throw firstFailure
+      publishLatestMarketDataBatch(producer, envelopes, onAcknowledged)
     }
+  }
+
+  internal suspend fun pollLatestMarketDataChannel(
+    producer: KafkaProducer<String, String>,
+    channel: LatestMarketDataChannel,
+  ) {
+    latestMarketData?.pollChannelBatch(
+      channel,
+      coreMarketDataFeed.sequence::next,
+      coreMarketDataFeed.channelFreshness,
+    ) { envelopes, onAcknowledged ->
+      publishLatestMarketDataBatch(producer, envelopes, onAcknowledged)
+    }
+  }
+
+  private suspend fun publishLatestMarketDataBatch(
+    producer: KafkaProducer<String, String>,
+    envelopes: List<Envelope<JsonElement>>,
+    onAcknowledged: (Envelope<JsonElement>) -> Unit,
+  ) {
+    // Enqueue all envelopes for the channel before awaiting broker acks so Kafka batches across partitions
+    // in a single linger window instead of paying KAFKA_LINGER_MS serially per symbol.
+    val deliveries = ArrayList<Pair<Envelope<JsonElement>, CompletableDeferred<Unit>>>(envelopes.size)
+    for (envelope in envelopes) {
+      currentCoroutineContext().ensureActive()
+      val topic = requireNotNull(coreMarketDataFeed.config.topicFor(envelope.channel))
+      recordLag(envelope, coreMarketDataFeed)
+      val delivered = CompletableDeferred<Unit>()
+      runInterruptible(Dispatchers.IO) {
+        sendKafka(producer, topic, envelope, onCompletion = { error ->
+          if (error == null) delivered.complete(Unit) else delivered.completeExceptionally(error)
+        })
+      }
+      currentCoroutineContext().ensureActive()
+      deliveries += envelope to delivered
+    }
+    var firstFailure: Throwable? = null
+    for ((envelope, delivered) in deliveries) {
+      try {
+        delivered.await()
+        onAcknowledged(envelope)
+      } catch (error: CancellationException) {
+        throw error
+      } catch (error: Throwable) {
+        if (firstFailure == null) firstFailure = error
+      }
+    }
+    if (firstFailure != null) throw firstFailure
   }
 
   internal suspend fun reconcileBars(

@@ -103,6 +103,44 @@ class DedupCacheTest {
   }
 
   @Test
+  fun `monotonic insertions break early during expiry instead of scanning all unexpired entries`() {
+    val cache = DedupCache<String>(Duration.ofSeconds(60), maxEntries = 10_000)
+    val start = Instant.parse("2025-12-03T00:00:00Z")
+    repeat(10_000) { index ->
+      assertFalse(cache.isDuplicate("k-$index", start.plusMillis(index.toLong())))
+    }
+    assertEquals(1, cache.lastEvictionScannedEntries)
+    assertTrue(cache.isDuplicate("k-9999", start.plusMillis(10_000)))
+    assertEquals(1, cache.lastEvictionScannedEntries)
+
+    // Advance so exactly 3 oldest entries (0ms, 1ms, 2ms) are strictly before cutoff (3ms):
+    // eviction visits 3 expired entries plus the 4th live entry and stops immediately.
+    assertFalse(cache.isDuplicate("after-3-expired", start.plusSeconds(60).plusMillis(3)))
+    assertEquals(4, cache.lastEvictionScannedEntries)
+    assertFalse(cache.isDuplicate("k-0", start.plusSeconds(60).plusMillis(3)))
+    assertEquals(1, cache.lastEvictionScannedEntries)
+  }
+
+  @Test
+  fun `out-of-order timestamps scan accurately and self-heal back to early exit`() {
+    val cache = DedupCache<String>(Duration.ofSeconds(5), maxEntries = 100)
+    val start = Instant.parse("2025-12-03T00:00:00Z")
+    assertFalse(cache.isDuplicate("future", start.plusSeconds(4)))
+    assertFalse(cache.isDuplicate("backwards", start))
+    assertFalse(cache.isDuplicate("mid-1", start.plusSeconds(5)))
+    assertFalse(cache.isDuplicate("mid-2", start.plusSeconds(5)))
+
+    // At t+6, cutoff is t+1: "backwards" (at t) expires despite sitting behind "future" (at t+4),
+    // and surviving entries (t+4, t+5, t+5) are monotonic again so subsequent checks return to O(1).
+    assertTrue(cache.isDuplicate("future", start.plusSeconds(6)))
+    assertEquals(4, cache.lastEvictionScannedEntries)
+    assertTrue(cache.isDuplicate("mid-2", start.plusSeconds(6)))
+    assertEquals(1, cache.lastEvictionScannedEntries)
+    assertFalse(cache.isDuplicate("backwards", start.plusSeconds(6)))
+    assertEquals(1, cache.lastEvictionScannedEntries)
+  }
+
+  @Test
   fun `concurrent identical observations admit exactly one record`() {
     val cache = DedupCache<String>(Duration.ofSeconds(5), maxEntries = 2)
     val now = Instant.parse("2025-12-03T00:00:00Z")
