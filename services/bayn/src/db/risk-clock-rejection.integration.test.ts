@@ -17,6 +17,7 @@ import { IntentStoreLive } from '../execution/intents/postgres'
 import { WriterFence, WriterFenceLive } from '../execution/writer-fence'
 import { makeCycleStore, withWriterFenceCycleStore } from '../cycle/store/postgres'
 import { CycleStoreError } from '../cycle/store/model'
+import { recordDecisionMarketSources } from '../testing/decision-sources.test-support'
 import { resetAndMigratePostgresSchema } from '../testing/postgres-schema.test-support'
 
 const integration = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -224,16 +225,8 @@ integration('PostgreSQL risk-clock rejection evidence', () => {
           for (const market of [document.bindings.decisionMarketData, document.bindings.executionMarketData]) {
             if (market?.schemaVersion !== 'bayn.execution-market-data-binding.v3')
               throw new Error('Missing streaming binding')
-            yield* sql`INSERT INTO streaming_snapshot_references(snapshot_id,schema_version,content_hash,observed_at,manifest)
-          VALUES (${market.snapshotId},'bayn.streaming-snapshot-reference.v1',${market.contentHash},${market.observedAt},
-          ${sql.json({
-            schemaVersion: 'bayn.streaming-market-snapshot.v1',
-            streaming: { schemaVersion: 'bayn.streaming-input-cut.v1' },
-            snapshotId: market.snapshotId,
-            contentHash: market.contentHash,
-            observedAt: market.observedAt,
-          })}) ON CONFLICT DO NOTHING`
           }
+          yield* recordDecisionMarketSources(sql, document)
           const raw = yield* makeCycleStore()
           yield* raw.acquire(native.draft, native.observation.payload.observedAt)
           yield* raw.activate(native.draft.identity.cycleId, native.observation.payload.observedAt)
