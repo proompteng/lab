@@ -925,24 +925,66 @@ const makeStore = Effect.gen(function* () {
             WHEN i.protection ->> '_tag' IN ('Bracket','Oco','StopLimit') THEN 'SELL'
           END
           AND (${exitTarget === undefined} OR (i.cycle_id = ${exitTarget?.cycleId ?? null}
-            AND EXISTS (SELECT 1 FROM autonomous_cycle_shadow_decisions d WHERE d.cycle_id = i.cycle_id
-              AND d.decision_hash = ${exitTarget?.entryDecisionHash ?? null}
-              AND (${!unmatched} OR ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ANY(${reconciledXenonEquityPolicyHashes}::text[]))
-              AND d.document #> '{strategyDecision,exitPolicy}' = ${portfolio?.purpose === JevPurpose.Manage ? JSON.stringify(portfolio.exitPolicy) : null}::jsonb
-              AND ${jsonbValue('d.document', DecisionDocumentPaths.strategyFeatureFlags)}
-                  IS NOT DISTINCT FROM ${portfolio?.purpose === JevPurpose.Manage && portfolio.entryFeatureFlags !== undefined ? JSON.stringify(portfolio.entryFeatureFlags) : null}::jsonb)
+            AND (
+              EXISTS (
+                SELECT 1 FROM execution_shadow_decision_metadata m
+                WHERE m.cycle_id = i.cycle_id
+                  AND m.decision_hash = ${exitTarget?.entryDecisionHash ?? null}
+                  AND m.metadata_version >= 2
+                  AND (${!unmatched} OR m.strategy_observation_equity_policy_hash = ANY(${reconciledXenonEquityPolicyHashes}::text[]))
+                  AND m.strategy_exit_policy = ${portfolio?.purpose === JevPurpose.Manage ? JSON.stringify(portfolio.exitPolicy) : null}::jsonb
+                  AND m.strategy_feature_flags
+                      IS NOT DISTINCT FROM ${portfolio?.purpose === JevPurpose.Manage && portfolio.entryFeatureFlags !== undefined ? JSON.stringify(portfolio.entryFeatureFlags) : null}::jsonb
+              )
+              OR (
+                NOT EXISTS (
+                  SELECT 1 FROM execution_shadow_decision_metadata m
+                  WHERE m.cycle_id = i.cycle_id
+                    AND m.decision_hash = ${exitTarget?.entryDecisionHash ?? null}
+                    AND m.metadata_version >= 2
+                )
+                AND EXISTS (
+                  SELECT 1 FROM autonomous_cycle_shadow_decisions d
+                  WHERE d.cycle_id = i.cycle_id
+                    AND d.decision_hash = ${exitTarget?.entryDecisionHash ?? null}
+                    AND (${!unmatched} OR ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ANY(${reconciledXenonEquityPolicyHashes}::text[]))
+                    AND d.document #> '{strategyDecision,exitPolicy}' = ${portfolio?.purpose === JevPurpose.Manage ? JSON.stringify(portfolio.exitPolicy) : null}::jsonb
+                    AND ${jsonbValue('d.document', DecisionDocumentPaths.strategyFeatureFlags)}
+                        IS NOT DISTINCT FROM ${portfolio?.purpose === JevPurpose.Manage && portfolio.entryFeatureFlags !== undefined ? JSON.stringify(portfolio.entryFeatureFlags) : null}::jsonb
+                )
+              )
+            )
             AND i.account_id = ${exitTarget?.evidence.portfolio.brokerState.account.accountId ?? null}
             AND i.symbol = ${exitTarget?.symbols[0] ?? null}
             AND ${exitTarget?.observedAt ?? observedAt}::timestamptz <= ${observedAt}::timestamptz
             AND clock.admitted_at < ${exitTarget?.commitDeadlineAt ?? observedAt}::timestamptz))
           AND (NOT ${reanchor} OR (${exitTarget === undefined}
             AND i.state = 'TERMINAL' AND i.protection ->> '_tag' IN ('Bracket','EquityShortBracket')
-            AND latest.parent_broker_order_id IS NOT NULL AND EXISTS (
-              SELECT 1 FROM autonomous_cycle_shadow_decisions d WHERE d.cycle_id = i.cycle_id
-                AND d.document -> 'orderedIntentIds' ? i.intent_id
-                AND (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v3'
-                  OR (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v4'
-                    AND d.document #>> '{strategyDecision,phase}' = 'NOISE_AREA_TREND'))
+            AND latest.parent_broker_order_id IS NOT NULL AND (
+              EXISTS (
+                SELECT 1 FROM execution_shadow_decision_metadata m
+                WHERE m.cycle_id = i.cycle_id
+                  AND m.metadata_version >= 2
+                  AND m.ordered_intent_ids ? i.intent_id
+                  AND (m.strategy_decision_schema_version = 'bayn.intraday-alpha-target.v3'
+                    OR (m.strategy_decision_schema_version = 'bayn.intraday-alpha-target.v4'
+                      AND m.strategy_decision_phase = 'NOISE_AREA_TREND'))
+              )
+              OR (
+                NOT EXISTS (
+                  SELECT 1 FROM execution_shadow_decision_metadata m
+                  WHERE m.cycle_id = i.cycle_id
+                    AND m.metadata_version >= 2
+                )
+                AND EXISTS (
+                  SELECT 1 FROM autonomous_cycle_shadow_decisions d
+                  WHERE d.cycle_id = i.cycle_id
+                    AND d.document -> 'orderedIntentIds' ? i.intent_id
+                    AND (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v3'
+                      OR (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v4'
+                        AND d.document #>> '{strategyDecision,phase}' = 'NOISE_AREA_TREND'))
+                )
+              )
             )))
           AND latest.status IN ('NEW','PENDING','PARTIALLY_FILLED')
           AND (prior.requested_at IS NULL OR prior.requested_at <= clock.admitted_at - interval '5 seconds')

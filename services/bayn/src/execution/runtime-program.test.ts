@@ -11,13 +11,21 @@ import {
   AccountStatus,
   AssetClass,
   AssetExchange,
+  AssetReadPurpose,
+  OrderClass,
+  OrderSide as BrokerOrderSide,
+  OrderStatus as BrokerOrderStatus,
+  OrderType as BrokerOrderType,
   PositionSide,
+  TimeInForce as BrokerTimeInForce,
   type Account,
   type BrokerReadShape,
+  type Order,
   type Position,
   type ReadEvidence,
   type ReadResult,
 } from '../broker/alpaca/model'
+import type { VerifiedProtectionReleaseSchema } from './protection-release'
 import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import {
@@ -2147,5 +2155,210 @@ describe('execution with the native reconciliation cache', () => {
       }),
     )
     expect(posts).toBe(1)
+  })
+  test('overlaps fresh ExecutionAuthorization asset lookup with protection-close DB reads and preserves disconnect/stale rejection', async () => {
+    const sandboxIdentity = identity(BrokerEnvironment.Sandbox)
+    const grant = liveGrantFixture(sandboxIdentity)
+    const granted = grantedCapitalAuthority(grant)
+    const authority = mutationAuthorityFixture(sandboxIdentity, granted)
+    const riskDecisionId = '6'.repeat(64)
+    const intent: Intent = {
+      ...approvedIntentFixture({
+        intentId: '5'.repeat(64),
+        riskDecisionId,
+        cycleId: '7'.repeat(64),
+        decisionHash: '8'.repeat(64),
+        clientOrderId: 'protection-close-client-1',
+      }),
+      side: OrderSide.Sell,
+    }
+    const stored: StoredIntent = {
+      intent,
+      decision: approvalFixture(intent, { decisionId: riskDecisionId, inputHash: '9'.repeat(64) }),
+      stateVersion: 2,
+      updatedAt: '2026-07-28T07:59:00.001Z',
+    }
+    const proofId = 'a'.repeat(64)
+    const strictRead = <A>(value: A) => ({
+      value,
+      evidence: {
+        requestId: 'runtime-program-test',
+        status: 200,
+        contentHash: '4'.repeat(64),
+        observedAt,
+      },
+    })
+    const proof = {
+      _tag: 'VerifiedProtectionRelease' as const,
+      command: {
+        intentId: 'b'.repeat(64),
+        accountId,
+        brokerOrderId: 'bracket-stop-1',
+        requestedAt: '2026-07-28T07:59:50.000Z',
+      },
+      acceptedAt: '2026-07-28T07:59:50.100Z',
+      checkedAt: observedAt,
+      root: strictRead({
+        accountId,
+        assetId: 'b0b6dd9d-8b9b-48a9-ba46-b9d54906e415',
+        assetClass: AssetClass.UsEquity,
+        brokerOrderId: 'bracket-parent-1',
+        clientOrderId: 'bracket-parent-client',
+        symbol: 'AMD',
+        side: BrokerOrderSide.Buy,
+        orderType: BrokerOrderType.Limit,
+        orderClass: OrderClass.Bracket,
+        timeInForce: BrokerTimeInForce.Day,
+        extendedHours: false,
+        quantityAtoms: '1000000000',
+        filledQuantityAtoms: '1000000000',
+        status: BrokerOrderStatus.Filled,
+        createdAt: '2026-07-28T07:55:00.000Z',
+        updatedAt: '2026-07-28T07:55:01.000Z',
+        observedAt,
+      }),
+      account: strictRead(brokerAccount()),
+      positions: strictRead([brokerPosition()]),
+      openOrders: strictRead([] as readonly Order[]),
+    } satisfies typeof VerifiedProtectionReleaseSchema.Type
+    const baseDeps: ExecutionProgramDependencies = {
+      ...dependencies('protection-close-parallel'),
+      brokerRead: stableBrokerRead([brokerPosition()], brokerAccount()),
+      intentStore: intentStoreFixture({ read: () => Effect.succeed(Option.some(stored)) }),
+      mutationStore: mutationStoreFixture({ authorizeSubmit: () => Effect.void }),
+      writerFence: { check: Effect.void, transaction: (effect) => effect },
+      persistedCapitalGrants: {
+        lockForSubmit: () => Effect.succeed(granted),
+        read: () => Effect.succeed(granted),
+      },
+      readProtectionSubmit: () => Effect.succeed(proof),
+    }
+    const baseProjection = submissionProjectionFixture(baseDeps.brokerRead).projection!
+
+    // 1. Fresh ExecutionAuthorization asset lookup overlaps concurrently with readFinalExecutionRiskContext + readProtectionSubmit.
+    let posts = 0
+    const seenPurposes: (AssetReadPurpose | undefined)[] = []
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const assetEntered = yield* Deferred.make<void>()
+        const dbEntered = yield* Deferred.make<void>()
+        const exit = yield* authorizeCachedFinalBrokerSubmit(
+          authority,
+          intent,
+          Effect.sync(() => {
+            posts += 1
+          }),
+          {
+            ...baseDeps,
+            brokerRead: {
+              ...baseDeps.brokerRead,
+              assetBySymbol: () => Effect.die(new Error('must use projection.fresh.assetBySymbol')),
+              projection: {
+                ...baseProjection,
+                fresh: {
+                  ...baseProjection.fresh,
+                  assetBySymbol: (symbol, purpose) => {
+                    seenPurposes.push(purpose)
+                    return Deferred.succeed(assetEntered, undefined).pipe(
+                      Effect.andThen(Deferred.await(dbEntered)),
+                      Effect.andThen(baseProjection.fresh.assetBySymbol(symbol, purpose)),
+                    )
+                  },
+                },
+              },
+            },
+            readFinalExecutionRiskContext: (at, committedIntentId) =>
+              Deferred.succeed(dbEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(assetEntered)),
+                Effect.andThen(baseDeps.readFinalExecutionRiskContext(at, committedIntentId)),
+              ),
+          },
+          proofId,
+          true,
+        ).pipe(Effect.timeout('2 seconds'), Effect.exit)
+        expect(Exit.isSuccess(exit)).toBe(true)
+      }),
+    )
+    expect(posts).toBe(1)
+    expect(seenPurposes).toEqual([AssetReadPurpose.ExecutionAuthorization])
+
+    // 2. Broker disconnect on fresh assetBySymbol still rejects before transmit.
+    const disconnected = new BrokerReadError({
+      operation: 'asset-by-symbol',
+      kind: BrokerReadErrorKind.Transport,
+      retryable: true,
+      message: 'broker disconnected during protection close authorization',
+    })
+    let disconnectedPosts = 0
+    const disconnectedExit = await Effect.runPromiseExit(
+      authorizeCachedFinalBrokerSubmit(
+        authority,
+        intent,
+        Effect.sync(() => {
+          disconnectedPosts += 1
+        }),
+        {
+          ...baseDeps,
+          brokerRead: {
+            ...baseDeps.brokerRead,
+            projection: {
+              ...baseProjection,
+              fresh: {
+                ...baseProjection.fresh,
+                assetBySymbol: () => Effect.fail(disconnected),
+              },
+            },
+          },
+        },
+        proofId,
+        true,
+      ),
+    )
+    expect(finalAuthorizationFailureTag(disconnectedExit)).toBe('BrokerReadError')
+    expect(disconnectedPosts).toBe(0)
+
+    // 3. readProtectionSubmit runs AFTER fresh assetBySymbol finishes so late fills arriving during the
+    //    asset HTTP roundtrip still reject with BrokerStateStale before transmit.
+    let stalePosts = 0
+    const order: string[] = []
+    const staleExit = await Effect.runPromiseExit(
+      authorizeCachedFinalBrokerSubmit(
+        authority,
+        intent,
+        Effect.sync(() => {
+          stalePosts += 1
+        }),
+        {
+          ...baseDeps,
+          brokerRead: {
+            ...baseDeps.brokerRead,
+            projection: {
+              ...baseProjection,
+              fresh: {
+                ...baseProjection.fresh,
+                assetBySymbol: (symbol, purpose) =>
+                  baseProjection.fresh.assetBySymbol(symbol, purpose).pipe(
+                    Effect.tap(() =>
+                      Effect.sync(() => {
+                        order.push('assetBySymbol:done')
+                      }),
+                    ),
+                  ),
+              },
+            },
+          },
+          readProtectionSubmit: () =>
+            Effect.sync(() => {
+              order.push('readProtectionSubmit')
+              return undefined
+            }),
+        },
+        proofId,
+        true,
+      ),
+    )
+    expect(finalAuthorizationFailureTag(staleExit)).toBe('BrokerStateStale')
+    expect(order).toEqual(['assetBySymbol:done', 'readProtectionSubmit'])
+    expect(stalePosts).toBe(0)
   })
 })
