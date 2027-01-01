@@ -25,7 +25,7 @@ import { formatRecordedEntryFeatureFlags, hasEnabledBaynFeatureFlag } from '../f
 import { canonicalHashV1Result } from '../hash'
 import { nativeJevCycleDraft, nativeJevMarketInputs } from '../jev/native.test-support'
 import { decodeJevPortfolio, JevPurpose } from '../jev/portfolio'
-import { candidateJevProtocolV60Document, jevBehaviorHash } from '../jev/protocol'
+import { candidateJevProtocolV59Document, candidateJevProtocolV60Document, jevBehaviorHash } from '../jev/protocol'
 import { xenonEntryFixture } from '../jev/xenon-entry.test-support'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
@@ -65,21 +65,25 @@ import {
 
 const unexpected = () => Effect.die(new Error('unexpected test call'))
 
-const makeXenonV60Runtime = () =>
+const makeXenonRuntime = (
+  protocolDocument: typeof candidateJevProtocolV60Document | typeof candidateJevProtocolV59Document,
+) =>
   makeJevStrategyRuntime(
-    candidateJevProtocolV60Document,
+    protocolDocument,
     Result.getOrThrow(
       makeRuntimeProvenanceResult({
         ...provenance,
         strategy: {
           name: activeStrategyName,
           behaviorHash: jevBehaviorHash,
-          parameterHash: Result.getOrThrow(canonicalHashV1Result(candidateJevProtocolV60Document)),
-          parameterSchemaVersion: candidateJevProtocolV60Document.schemaVersion,
+          parameterHash: Result.getOrThrow(canonicalHashV1Result(protocolDocument)),
+          parameterSchemaVersion: protocolDocument.schemaVersion,
         },
       }),
     ),
   )
+
+const makeXenonV60Runtime = () => makeXenonRuntime(candidateJevProtocolV60Document)
 
 const isoDate = (value: string): typeof IsoDateSchema.Type => Schema.decodeUnknownSync(IsoDateSchema)(value)
 
@@ -116,18 +120,20 @@ const makeV60BoundDoc = (policyHash: string, calendar: ReturnType<typeof equityC
   executionSession: { calendar },
 })
 
-describe('V60 Xenon stale held scope gate', () => {
+describe('V60 Xenon concurrent rolling admission gate', () => {
   const runHeldScopePass = async (options: {
     readonly observedAt: string
     readonly heldEntryRangeEndAt: string
     readonly extraUnbound?: AutonomousCycle
     readonly extraUnboundAlreadyTerminal?: EntryWindowReadiness
+    readonly protocolDocument?: typeof candidateJevProtocolV60Document | typeof candidateJevProtocolV59Document
   }) => {
+    const protocolDocument = options.protocolDocument ?? candidateJevProtocolV60Document
     const calendar = equityCalendar('2026-12-29', '16:00')
-    const strategy = makeXenonV60Runtime()
+    const strategy = makeXenonRuntime(protocolDocument)
     const policy = Result.getOrThrow(strategyExecutionRiskPolicy(accountId, strategy, BrokerEnvironment.Sandbox))
     const policyHash = Result.getOrThrow(canonicalHashV1Result(policy))
-    const draft = nativeJevCycleDraft(candidateJevProtocolV60Document, calendar, accountId, generationHash)
+    const draft = nativeJevCycleDraft(protocolDocument, calendar, accountId, generationHash)
     const heldDraft = Result.getOrThrow(
       makeIntradayCycleDraft(
         {
@@ -302,9 +308,27 @@ describe('V60 Xenon stale held scope gate', () => {
     }
   }
 
-  test('holds prior-window position at rolling checkpoint 75 without acquiring a dead cycle or poisoning observations', async () => {
+  test('admits concurrent V60 rolling P2 entry at checkpoint 75 while holding a prior-window checkpoint 60 position', async () => {
     const out = await runHeldScopePass({
       observedAt: '2026-12-29T15:46:01.000Z', // minute 75
+      heldEntryRangeEndAt: '2026-12-29T15:31:00.000Z', // checkpoint 60
+    })
+    expect(out.acquireCalls).toBe(1)
+    expect(out.result).toMatchObject({ outcome: 'RECOVERED', action: 'WAITING' })
+  })
+
+  test('admits concurrent V60 rolling P2 entry at checkpoint 75 while holding an opening minute 1 position', async () => {
+    const out = await runHeldScopePass({
+      observedAt: '2026-12-29T15:46:01.000Z', // minute 75
+      heldEntryRangeEndAt: '2026-12-29T14:32:00.000Z', // minute 1
+    })
+    expect(out.acquireCalls).toBe(1)
+    expect(out.result).toMatchObject({ outcome: 'RECOVERED', action: 'WAITING' })
+  })
+
+  test('holds prior-window position between rolling windows and schedules wake at the next rolling checkpoint', async () => {
+    const out = await runHeldScopePass({
+      observedAt: '2026-12-29T15:35:00.000Z', // minute 64, between checkpoints 60 and 75
       heldEntryRangeEndAt: '2026-12-29T15:31:00.000Z', // checkpoint 60
     })
     expect(out.acquireCalls).toBe(0)
@@ -313,7 +337,53 @@ describe('V60 Xenon stale held scope gate', () => {
       outcome: 'RECOVERED',
       action: 'WAITING',
       waitReason: 'JEV_POSITION_HELD',
+      concurrentAdmissionWakeAt: '2026-12-29T15:46:01.000Z',
     })
+  })
+
+  test('a checkpoint crossed during recovery wakes once without displacing a protective deadline', async () => {
+    const observedAt = '2026-12-29T15:46:00.990Z'
+    const out = await runHeldScopePass({ observedAt, heldEntryRangeEndAt: '2026-12-29T15:32:00.000Z' })
+    expect(out.acquireCalls).toBe(0)
+    if (!('outcome' in out.result) || out.result.outcome !== 'RECOVERED' || out.result.action !== 'WAITING')
+      throw new Error('Expected held wait')
+    const held = out.result
+    const checkpoint = '2026-12-29T15:46:01.000Z'
+    expect(held.concurrentAdmissionWakeAt).toBe(checkpoint)
+    const completedAt = '2026-12-29T15:46:01.023Z'
+    const next = (result: typeof held, at = completedAt) =>
+      executionAdvanceDeadline({ observation: { result: 'SUCCESS', outcome: 'RECOVERED', observedAt }, result }, at, {
+        recoveryDelayMs: 30_000,
+        financialFreshnessMs: 30_000,
+        sessionCloseStartLeadMs: 5 * 60_000,
+      })
+    expect(next(held)).toEqual({ at: '2026-12-29T15:46:01.024Z', reason: ExecutionDeadlineReason.Eligibility })
+    expect(next({ ...held, maximumHoldDueAt: checkpoint })).toEqual({
+      at: '2026-12-29T15:46:01.024Z',
+      reason: ExecutionDeadlineReason.Protection,
+    })
+    expect(next({ ...held, observedAt: checkpoint })?.reason).toBe(ExecutionDeadlineReason.Protection)
+    expect(next(held, '2026-12-29T15:46:06.000Z')?.reason).toBe(ExecutionDeadlineReason.Protection)
+    expect(
+      next({ ...held, cycle: { ...held.cycle, window: { ...held.cycle.window, submissionCutoffAt: completedAt } } })
+        ?.reason,
+    ).toBe(ExecutionDeadlineReason.Protection)
+  })
+
+  test('still blocks non-V60 Xenon concurrent admission at rolling checkpoint 75 while holding checkpoint 60', async () => {
+    const out = await runHeldScopePass({
+      observedAt: '2026-12-29T15:46:01.000Z', // minute 75
+      heldEntryRangeEndAt: '2026-12-29T15:31:00.000Z', // checkpoint 60
+      protocolDocument: candidateJevProtocolV59Document,
+    })
+    expect(out.acquireCalls).toBe(0)
+    expect(out.observationRecords).toBe(0)
+    expect(out.result).toMatchObject({
+      outcome: 'RECOVERED',
+      action: 'WAITING',
+      waitReason: 'JEV_POSITION_HELD',
+    })
+    expect('concurrentAdmissionWakeAt' in out.result).toBe(false)
   })
 
   test('allows concurrent admission at minute 29 (F3_W1B_ETF) while holding opening minute 1 position', async () => {

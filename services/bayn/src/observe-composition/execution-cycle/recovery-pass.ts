@@ -15,11 +15,14 @@ import { WriterFence } from '../../execution/writer-fence'
 import type { ReconciliationPassResult } from '../../reconciler'
 import type { Policy } from '../../risk'
 import { readBaynFeatureFlagsSnapshot } from '../../feature-flags/service'
-import { jevSignalWindowEndMs } from '../../jev/observation-query'
-import { isXenonProtocol } from '../../jev/protocol-features'
+import { jevSignalDueAtMs, jevSignalWindowEndMs } from '../../jev/observation-query'
+import { isXenonProtocol, usesRollingXenon, usesXenonExecutionParityV2 } from '../../jev/protocol-features'
 import { jevAbstentionFeatureFlagsKey } from '../../jev/runtime'
+import { isV60PaperXenonProtocol } from '../../jev/xenon-rolling-flags'
+import { originatingXenonDecisionMinute } from '../../jev/xenon-signals'
 import { xenonEntryWindow } from '../../jev/xenon-window'
 import { isContinuousMarket, regularEquitySessions } from '../../market-hours'
+import { isRollingXenonMinute } from '../../strategy/xenon-intraday-core/policy'
 import { maximumConcurrentCycles, strategyTradingProtocol, supportsConcurrentDisjointPositions } from '../../strategy'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../../time'
 import { protectedAccountAdmission } from '../account-admission'
@@ -314,15 +317,93 @@ export const mergeEarliestHeldTiming = (
   return result
 }
 
-const canAdmitConcurrentXenonCycle = (
+interface ConcurrentXenonAdmission {
+  readonly admitted: boolean
+  readonly nextWakeAt?: string
+}
+
+const boundCycleAllowsXenonWindow = (input: {
+  readonly session: ReturnType<typeof regularEquitySessions>[number]
+  readonly protocol: ReturnType<typeof strategyTradingProtocol>
+  readonly openMs: number
+  readonly totalMinutes: number
+  readonly window: NonNullable<ReturnType<typeof xenonEntryWindow>>
+  readonly entryRangeEndAt: string
+}): boolean => {
+  const { session, protocol, openMs, totalMinutes, window, entryRangeEndAt } = input
+  const currentOriginMinute = (Date.parse(window.startAt) - openMs) / 60_000 - 1
+  if (
+    isV60PaperXenonProtocol(protocol) &&
+    usesRollingXenon(protocol) &&
+    isRollingXenonMinute(currentOriginMinute, totalMinutes)
+  ) {
+    return true
+  }
+  if (currentOriginMinute === 29) {
+    const entryWindow = xenonEntryWindow(session, protocol, entryRangeEndAt)
+    if (entryWindow === null) return false
+    const entryOriginMinute = (Date.parse(entryWindow.startAt) - openMs) / 60_000 - 1
+    return entryOriginMinute === 1
+  }
+  return entryRangeEndAt >= window.startAt && entryRangeEndAt <= window.lastRangeEndAt
+}
+
+const nextConcurrentXenonAdmissionWakeAt = (input: {
+  readonly session: ReturnType<typeof regularEquitySessions>[number]
+  readonly protocol: ReturnType<typeof strategyTradingProtocol>
+  readonly entryRangeEnds: readonly string[]
+  readonly observedAtMs: number
+}): string | undefined => {
+  const { session, protocol, entryRangeEnds, observedAtMs } = input
+  if (
+    !isXenonProtocol(protocol) ||
+    !('decisionDelaySeconds' in protocol) ||
+    !('entryCutoffMinutesBeforeClose' in protocol)
+  ) {
+    return undefined
+  }
+  const openMs = Date.parse(session.openAt)
+  const closeMs = Date.parse(session.closeAt)
+  const totalMinutes = (closeMs - openMs) / 60_000
+  if (!Number.isInteger(totalMinutes) || totalMinutes <= 0) return undefined
+  const closeCutoffMs = closeMs - protocol.entryCutoffMinutesBeforeClose * 60_000
+  const grace = usesXenonExecutionParityV2(protocol) ? 2 : 0
+  const completedEndMs = jevSignalWindowEndMs(observedAtMs, protocol)
+  const startMinute = Math.max(0, Math.floor((completedEndMs - openMs) / 60_000) - 1)
+  for (let minute = startMinute; minute < totalMinutes; minute += 1) {
+    if (originatingXenonDecisionMinute(minute, grace, protocol, totalMinutes) === null) continue
+    const rangeEndMs = openMs + (minute + 1) * 60_000
+    const dueMs = jevSignalDueAtMs(rangeEndMs, protocol)
+    if (dueMs <= observedAtMs) continue
+    if (dueMs >= closeCutoffMs) return undefined
+    const window = xenonEntryWindow(session, protocol, utcInstantFromEpochMillis(rangeEndMs))
+    if (window === null) continue
+    if (
+      entryRangeEnds.every((entryRangeEndAt) =>
+        boundCycleAllowsXenonWindow({ session, protocol, openMs, totalMinutes, window, entryRangeEndAt }),
+      )
+    ) {
+      return utcInstantFromEpochMillis(dueMs)
+    }
+  }
+  return undefined
+}
+
+const evaluateConcurrentXenonAdmission = (
   input: ObserveAutonomousCycleInput,
   boundCycles: readonly AutonomousCycle[],
   observedAt: string,
-): Effect.Effect<boolean, CycleRunnerError, CycleStore> =>
+  scheduleNextWake: boolean,
+): Effect.Effect<ConcurrentXenonAdmission, CycleRunnerError, CycleStore> =>
   Effect.gen(function* () {
     const protocol = strategyTradingProtocol(input.strategy)
-    if (!isXenonProtocol(protocol)) return true
-    const currentRangeEndAt = utcInstantFromEpochMillis(jevSignalWindowEndMs(Date.parse(observedAt), protocol))
+    if (!isXenonProtocol(protocol)) return { admitted: true }
+    const observedAtMs = Date.parse(observedAt)
+    const currentRangeEndAt = utcInstantFromEpochMillis(jevSignalWindowEndMs(observedAtMs, protocol))
+    const boundEntries: {
+      readonly session: ReturnType<typeof regularEquitySessions>[number]
+      readonly entryRangeEndAt: string
+    }[] = []
     for (const boundCycle of boundCycles) {
       const document = yield* readBoundMutationDocument(boundCycle)
       if (
@@ -333,29 +414,53 @@ const canAdmitConcurrentXenonCycle = (
         !('rangeEndAt' in document.bindings.decisionMarketData) ||
         typeof document.bindings.decisionMarketData.rangeEndAt !== 'string'
       ) {
-        return true
+        return { admitted: true }
       }
       const calendar = document.executionSession.calendar
-      if (isContinuousMarket(calendar)) return true
+      if (isContinuousMarket(calendar)) return { admitted: true }
       const session = regularEquitySessions(calendar).find(
         (entry) => entry.date === boundCycle.identity.executionSessionDate,
       )
-      if (session === undefined) return true
+      if (session === undefined) return { admitted: true }
+      boundEntries.push({ session, entryRangeEndAt: document.bindings.decisionMarketData.rangeEndAt })
+    }
+    if (boundEntries.length === 0) return { admitted: true }
+    let admitted = true
+    for (const { session, entryRangeEndAt } of boundEntries) {
       const currentWindow = xenonEntryWindow(session, protocol, currentRangeEndAt)
-      if (currentWindow === null) return false
+      if (currentWindow === null) {
+        admitted = false
+        break
+      }
       const openMs = Date.parse(session.openAt)
-      const currentOriginMinute = (Date.parse(currentWindow.startAt) - openMs) / 60_000 - 1
-      const entryRangeEndAt = document.bindings.decisionMarketData.rangeEndAt
-      if (currentOriginMinute === 29) {
-        const entryWindow = xenonEntryWindow(session, protocol, entryRangeEndAt)
-        if (entryWindow === null) return false
-        const entryOriginMinute = (Date.parse(entryWindow.startAt) - openMs) / 60_000 - 1
-        if (entryOriginMinute !== 1) return false
-      } else if (entryRangeEndAt < currentWindow.startAt || entryRangeEndAt > currentWindow.lastRangeEndAt) {
-        return false
+      const totalMinutes = (Date.parse(session.closeAt) - openMs) / 60_000
+      if (
+        !boundCycleAllowsXenonWindow({
+          session,
+          protocol,
+          openMs,
+          totalMinutes,
+          window: currentWindow,
+          entryRangeEndAt,
+        })
+      ) {
+        admitted = false
+        break
       }
     }
-    return true
+    if (admitted) return { admitted: true }
+    if (!scheduleNextWake) return { admitted: false }
+    const firstSession = boundEntries[0]!.session
+    if (boundEntries.some((entry) => entry.session.date !== firstSession.date)) {
+      return { admitted: false }
+    }
+    const nextWakeAt = nextConcurrentXenonAdmissionWakeAt({
+      session: firstSession,
+      protocol,
+      entryRangeEnds: boundEntries.map((entry) => entry.entryRangeEndAt),
+      observedAtMs,
+    })
+    return nextWakeAt === undefined ? { admitted: false } : { admitted: false, nextWakeAt }
   })
 
 export const runRecoveryFirstCyclePass = (
@@ -517,10 +622,16 @@ export const runRecoveryFirstCyclePass = (
         }
       }
     }
-    const concurrentMode =
+    const concurrentAdmission: ConcurrentXenonAdmission =
       rawConcurrentMode && earliestHeld !== undefined && unboundSelection._tag === 'None'
-        ? yield* canAdmitConcurrentXenonCycle(input, boundCycles, selectionObservedAt)
-        : rawConcurrentMode
+        ? yield* evaluateConcurrentXenonAdmission(
+            input,
+            boundCycles,
+            selectionObservedAt,
+            capability._tag === 'Mutation',
+          )
+        : { admitted: rawConcurrentMode }
+    const concurrentMode = concurrentAdmission.admitted
     scheduler = stepMultiCycleScheduler(scheduler, {
       type: 'SELECT_UNBOUND',
       hasExpiredUnbound: unboundSelection._tag === 'Expired',
@@ -538,7 +649,9 @@ export const runRecoveryFirstCyclePass = (
     }
     if (scheduler.matches('HoldBound') && earliestHeld !== undefined) {
       yield* clearDeferral
-      return earliestHeld
+      return concurrentAdmission.nextWakeAt === undefined
+        ? earliestHeld
+        : { ...earliestHeld, concurrentAdmissionWakeAt: concurrentAdmission.nextWakeAt }
     }
     if (scheduler.matches('WindowClosed')) {
       yield* clearDeferral
