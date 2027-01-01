@@ -1273,10 +1273,7 @@ describePostgres('PostgreSQL execution controller diagnostics', () => {
     )
   })
 
-  test('resumes bounded controller history batches and swaps only a complete verified partition', async () => {
-    const loadSql = (name: string) =>
-      Bun.file(new URL(`../../tools/operations/controller-history/${name}.sql`, import.meta.url)).text()
-    const [prepare, swap, retire] = await Promise.all([loadSql('prepare'), loadSql('swap'), loadSql('retire')])
+  test('preserves historical failures and linked orders alongside compact controller passes', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
@@ -1284,8 +1281,10 @@ describePostgres('PostgreSQL execution controller diagnostics', () => {
         yield* sql`INSERT INTO execution_controller_observations(controller_key, recorded_at, status)
           VALUES ('history', '2025-06-01T00:00Z', '{"last_pass":{"result":"FAILURE","error":"offline"}}')`
         yield* migratePostgresSchemaWhere((id) => id >= 242 && id < 292)
-        yield* sql`INSERT INTO execution_controller_observations(controller_key, recorded_at, status)
-          SELECT 'history', '2025-06-02T00:00Z'::timestamptz, jsonb_build_object(
+        const recordHolds = (
+          day: string,
+        ) => sql`INSERT INTO execution_controller_observations(controller_key, recorded_at, status)
+          SELECT 'history', ${day}::timestamptz + n * interval '1 second', jsonb_build_object(
             'last_sequence', n, 'last_pass', '{
               "closedEntryWindow":{"calendar":{"day":"Monday"}},
               "entryAbstention":{"result":"SKIPPED"},
@@ -1293,65 +1292,59 @@ describePostgres('PostgreSQL execution controller diagnostics', () => {
                 "portfolio":{"brokerState":{"orders":[{"amount":1.00}]}}}}
             }'::jsonb)
           FROM generate_series(1,3) n`
+        yield* recordHolds('2025-06-02T00:00Z')
         yield* migratePostgresSchemaWhere((id) => id >= 292)
         const history = sql`SELECT observation_id, recorded_at::text, controller_key, replay_controller_status(o)::text
-          FROM execution_controller_observations o ORDER BY observation_id`
+          FROM execution_controller_observations o WHERE recorded_at < '2025-06-03T00:00Z' ORDER BY observation_id`
         const before = yield* history
         expect(before).toHaveLength(4)
-        expect(
-          yield* sql`SELECT count(orders_source_id)::int AS links FROM execution_controller_observations_legacy`,
-        ).toEqual([{ links: 2 }])
-        yield* sql.unsafe(prepare)
-        const batch = sql`CALL public.compact_controller_history('2025-06-02T00:00Z','2025-06-03T00:00Z', 1, 2)`
-        yield* batch
-        expect(yield* sql`SELECT count(*)::int AS n FROM execution_controller_observations_compact`).toEqual([{ n: 2 }])
-        for (const invalid of [
-          sql.unsafe(swap),
-          sql.unsafe(retire),
-          sql`CALL public.compact_controller_history('2025-06-02','2025-06-03',0,1)`,
-          sql`INSERT INTO execution_controller_observations_compact(observation_id, recorded_at, controller_key, status)
-            SELECT observation_id, recorded_at, controller_key, '{}' FROM execution_controller_observations_legacy
-            WHERE recorded_at < '2025-06-02T00:00Z'`,
-          sql`DELETE FROM execution_controller_observations_compact`,
-        ])
-          expect(Exit.isFailure(yield* Effect.exit(invalid))).toBe(true)
-        yield* batch
-        yield* batch
-        yield* sql`CALL public.compact_controller_history('2025-06-01T00:00Z','2025-06-02T00:00Z', 1, 1)`
-        expect(yield* history).toEqual(before)
+        expect(before[0]).toMatchObject({
+          replay_controller_status: '{"last_pass": {"error": "offline", "result": "FAILURE"}}',
+        })
+        yield* recordHolds('2025-06-03T00:00Z')
         yield* sql`INSERT INTO execution_controller_observations(controller_key, recorded_at, status)
-          VALUES ('history', '2025-06-03T00:00Z', '{"last_pass":{"entryAbstention":{"result":"LATE"}}}'),
+          VALUES ('history', '2025-06-04T00:00Z', '{"last_pass":{"entryAbstention":{"result":"LATE"}}}'),
                  ('current', clock_timestamp(), '{}'), ('future', clock_timestamp() + interval '1 year', '{}')`
-        expect(Exit.isFailure(yield* Effect.exit(sql.unsafe(swap)))).toBe(true)
-        yield* sql`CALL public.compact_controller_history('2025-06-03T00:00Z','2025-06-04T00:00Z', 1, 1)`
-        const complete = yield* history
-        yield* sql.unsafe(swap)
-        expect(yield* history).toEqual(complete)
         expect(
-          yield* sql`SELECT count(*)::int AS passes, count(inserted_xid)::int AS xids,
-          count(orders_source_id)::int AS legacy_links, count(DISTINCT orders_blob_sha256)::int AS arrays,
-          count(calendar_blob_sha256)::int AS calendars, count(entry_abstention_blob_sha256)::int AS skips,
-          count(hold_source_blob_sha256)::int AS sources FROM execution_controller_observations_legacy`,
-        ).toEqual([{ passes: 5, xids: 0, legacy_links: 0, arrays: 1, calendars: 3, skips: 4, sources: 3 }])
+          yield* sql`SELECT count(*)::int AS passes,
+            count(inserted_xid) FILTER (WHERE recorded_at < '2025-06-03T00:00Z')::int AS historical_xids,
+            count(orders_source_id)::int AS legacy_links, count(orders_blob_sha256)::int AS orders,
+            count(DISTINCT orders_blob_sha256)::int AS arrays, count(calendar_blob_sha256)::int AS calendars,
+            count(entry_abstention_blob_sha256)::int AS skips, count(hold_source_blob_sha256)::int AS sources
+          FROM execution_controller_observations_legacy`,
+        ).toEqual([
+          { passes: 8, historical_xids: 0, legacy_links: 2, orders: 3, arrays: 1, calendars: 3, skips: 4, sources: 3 },
+        ])
         expect(
-          yield* sql`SELECT count(*)::int AS resolved FROM execution_controller_observations_superseded old
-          JOIN execution_controller_observations o USING (observation_id, recorded_at, controller_key)
-          JOIN execution_controller_order_sources s ON s.controller_key = o.controller_key
-            AND s.orders_sha256 = o.orders_blob_sha256 AND s.observation_id = old.orders_source_id`,
-        ).toEqual([{ resolved: 2 }])
+          yield* sql`SELECT count(*)::int AS matches, count(old.orders_source_id)::int AS resolved,
+            bool_and(replay_controller_status(current_pass)::text = replay_controller_status(old)::text) AS exact,
+            bool_and(replay_controller_status(current_pass) #>> '{last_pass,positionHold,evidence,portfolio,brokerState,orders,0,amount}' = '1.00') AS precise
+          FROM execution_controller_observations old
+          JOIN execution_controller_observations current_pass
+            ON current_pass.controller_key = old.controller_key
+            AND current_pass.recorded_at = old.recorded_at + interval '24 hours'
+          JOIN execution_controller_order_sources s ON s.controller_key = old.controller_key
+            AND s.orders_sha256 = old.orders_sha256 AND s.orders_sha256 = current_pass.orders_blob_sha256
+            AND s.observation_id = coalesce(old.orders_source_id,old.observation_id)
+          WHERE current_pass.orders_source_id IS NULL AND current_pass.orders_sha256 IS NULL`,
+        ).toEqual([{ matches: 3, resolved: 2, exact: true, precise: true }])
+        const forged = sql`INSERT INTO execution_controller_observations(controller_key, status, orders_source_id, orders_sha256)
+          SELECT controller_key, status, orders_source_id, orders_sha256 FROM execution_controller_observations_legacy
+          WHERE orders_source_id IS NOT NULL LIMIT 1`
+        expect(yield* Effect.flip(forged)).toMatchObject({ reason: { cause: { code: '23514' } } })
         for (const mutation of [
-          sql`DELETE FROM execution_controller_observations_superseded`,
+          sql`DELETE FROM execution_controller_observations_legacy`,
           sql`UPDATE execution_controller_observations_legacy SET status = '{}'`,
           sql`TRUNCATE execution_controller_observations_legacy`,
         ])
-          expect(Exit.isFailure(yield* Effect.exit(mutation))).toBe(true)
-        yield* sql.unsafe(retire)
-        expect(yield* sql`SELECT to_regclass('public.execution_controller_observations_superseded') AS old`).toEqual([
-          { old: null },
-        ])
-        expect(yield* history).toEqual(complete)
+          expect(yield* Effect.flip(mutation)).toMatchObject({ reason: { cause: { code: '55000' } } })
+        expect(yield* history).toEqual(before)
         yield* sql`INSERT INTO execution_controller_observations(controller_key, status) VALUES ('after', '{}')`
-        expect(yield* history).toHaveLength(complete.length + 1)
+        expect(
+          yield* sql`SELECT count(*)::int AS passes,
+            count(*) FILTER (WHERE tableoid='execution_controller_observations_default'::regclass)::int AS future
+          FROM execution_controller_observations`,
+        ).toEqual([{ passes: 11, future: 1 }])
       }),
     )
   }, 30_000)
