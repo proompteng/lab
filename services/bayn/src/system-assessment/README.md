@@ -409,6 +409,11 @@ existing explicit trading-target reporting configuration. The trading API retain
 the qualification command; the deployed research worker's restricted identity is not a financial-report credential.
 Verify the authorized operator environment's memory and private spool capacity separately. The API financial reporter's
 3 GiB Node heap and 4 GiB memory limit are capacity context, not evidence that another workload is configured to report.
+For archived valuation, provide the [research capture bucket settings](../market-data/streaming/README.md)
+to the private reporting command alongside the approved trading database configuration. The PostgreSQL snapshot
+selects the archive receipt for each epoch and reads any remaining journal prefixes. The command releases the
+snapshot before fetching the selected objects. Missing or corrupt evidence aborts the cut even if original rows remain.
+Keep object storage credentials off the trading controller.
 Stream command output to a private file. A local capacity measurement using 540 copies of one retained
 514 KB batch exceeded Node's string limit with duplicate payloads. A single copy serialized 279 MB with a
 2.62 GiB process peak. This is reporting capacity evidence, not trading or reliability qualification.

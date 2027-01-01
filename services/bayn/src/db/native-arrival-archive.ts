@@ -1201,28 +1201,34 @@ const streamArchive = (
     }),
   )
 
-export const streamNativeArrivalChunks = (
+/** Pin storage selection to the caller's snapshot. Archive streams only depend on an immutable receipt. */
+export const resolveNativeArrivalChunks = (
   sql: PgClient.PgClient,
   epoch: NativeArrivalEpoch,
   cut?: { readonly throughOrdinal: number } | { readonly afterMs: number },
 ) =>
-  Stream.unwrap(
-    Effect.gen(function* () {
-      const receipt = yield* readNativeArrivalArchiveReceipt(sql, epoch.captureId)
-      const throughOrdinal = cut !== undefined && 'throughOrdinal' in cut ? cut.throughOrdinal : undefined
-      if (receipt === null) {
-        const chunks = prefixChunks(sql, epoch, throughOrdinal)
-        return cut !== undefined && 'afterMs' in cut
-          ? chunks.pipe(Stream.takeUntil((chunk) => chunk.header.lastAvailableAtMs > cut.afterMs))
-          : chunks
-      }
-      const s3 = yield* nativeArrivalArchiveClient
-      // Drain the whole object even for a partial export or an early valuation frontier.
-      return streamArchive(s3, epoch, receipt).pipe(
+  Effect.gen(function* () {
+    const receipt = yield* readNativeArrivalArchiveReceipt(sql, epoch.captureId)
+    const throughOrdinal = cut !== undefined && 'throughOrdinal' in cut ? cut.throughOrdinal : undefined
+    if (receipt === null) {
+      const chunks = prefixChunks(sql, epoch, throughOrdinal)
+      return {
+        storage: 'postgres',
+        chunks:
+          cut !== undefined && 'afterMs' in cut
+            ? chunks.pipe(Stream.takeUntil((chunk) => chunk.header.lastAvailableAtMs > cut.afterMs))
+            : chunks,
+      } as const
+    }
+    const s3 = yield* nativeArrivalArchiveClient
+    // Drain the whole object even for a partial export or an early valuation frontier.
+    return {
+      storage: 'archive',
+      chunks: streamArchive(s3, epoch, receipt).pipe(
         Stream.filter((chunk) => throughOrdinal === undefined || chunk.header.ordinal <= throughOrdinal),
-      )
-    }),
-  )
+      ),
+    } as const
+  })
 
 export const purgeArchivedNativeArrivalChunks = (
   sql: PgClient.PgClient,

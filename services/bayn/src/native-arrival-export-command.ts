@@ -4,7 +4,7 @@ import { Config, ConfigProvider, Effect, Layer, Logger, Option, Result, Schema, 
 
 import { PostgresClientLive, PostgresTlsServerNameSchema } from './db/postgres-client'
 import { readNativeArrivalEpoch } from './db/native-arrival-postgres'
-import { streamNativeArrivalChunks } from './db/native-arrival-archive'
+import { resolveNativeArrivalChunks } from './db/native-arrival-archive'
 import { exportNativeArrivalPrefix } from './intraday-replay/native-arrival-export'
 import { ReplaySourceFailure } from './intraday-replay/source'
 import { NonNegativeIntegerSchema, Sha256Schema, StrictNonEmptyStringSchema } from './schemas'
@@ -78,9 +78,10 @@ export const runNativeArrivalExportCommand = (args: readonly string[]) =>
       Effect.provide(reader),
     )
     const chunks = Stream.unwrap(
-      Effect.map(PgClient.PgClient, (sql) =>
-        streamNativeArrivalChunks(sql, epoch, { throughOrdinal: command.throughOrdinal }),
-      ),
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        return (yield* resolveNativeArrivalChunks(sql, epoch, { throughOrdinal: command.throughOrdinal })).chunks
+      }),
     ).pipe(Stream.provide(reader))
     // Stream.provide closes the archive pool at EOF, before whole-file validation and receipt publication.
     const result = yield* exportNativeArrivalPrefix({

@@ -17,7 +17,8 @@ import {
 } from 'effect'
 
 import { canonicalHashV1Result, sha256 } from '../hash'
-import { readValuationQuotes } from '../system-assessment/valuation-quotes'
+import { forwardPerformanceSnapshot } from '../forward-performance/postgres/snapshot'
+import { acquireValuationQuotes } from '../system-assessment/valuation-quotes'
 import { runNativeArrivalExportCommand } from '../native-arrival-export-command'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { nativeArrivalExportFixture } from '../intraday-replay/native-arrival-export.test-support'
@@ -60,7 +61,7 @@ import {
   listArchivableSealedNativeArrivalEpochs,
   purgeArchivedNativeArrivalChunks,
   readNativeArrivalArchiveReceipt,
-  streamNativeArrivalChunks,
+  resolveNativeArrivalChunks,
 } from './native-arrival-archive'
 import { makeNativeArrivalStore } from './native-arrival-postgres'
 import { PostgresClientLive } from './postgres-client'
@@ -325,7 +326,7 @@ describePostgres('PostgreSQL native arrival cold archive receipts and gated purg
       }
       const before = new Date(records[0]!.availableAtMs + 1).toISOString()
       const last = new Date(records.at(-1)!.availableAtMs).toISOString()
-      const quotes = readValuationQuotes(
+      const acquire = acquireValuationQuotes(
         definition,
         [before, last].map((at) => ({ at, symbols: ['SPY'] })),
       )
@@ -361,16 +362,24 @@ describePostgres('PostgreSQL native arrival cold archive receipts and gated purg
                 )
               })
             yield* seedSealedEpoch(sql, epoch, chunks, records.length, status)
-            const hot = yield* quotes
+            const snapshot = forwardPerformanceSnapshot(sql).withTransaction(acquire)
+            const quotes = snapshot.pipe(Effect.flatMap((source) => source.verify))
+            const beforeTransfer = yield* snapshot
+            const hot = yield* beforeTransfer.verify
             expect(hot.get(before)?.get('SPY')?.source.frontier.consumerSequence).toBe(records.length)
             expect(hot.get(last)?.get('SPY')).toBeUndefined()
             const prefix = yield* exportPrefix('prefix', 0)
             const full = yield* exportPrefix('full', chunks.length - 1)
             yield* archiveSealedNativeArrivalEpoch(sql, s3, { captureId })
 
+            const requestsBeforeSnapshot = mockS3.requests.length
+            const afterTransfer = yield* snapshot
+            expect(mockS3.requests).toHaveLength(requestsBeforeSnapshot)
             const key = `native-arrival/v1/${captureId}/${dataFile}`
             const stored = mockS3.objects.get(key)!
             mockS3.objects.delete(key)
+            expect(yield* beforeTransfer.verify).toEqual(hot)
+            expect(Exit.isFailure(yield* Effect.exit(afterTransfer.verify))).toBe(true)
             expect(Exit.isFailure(yield* Effect.exit(quotes))).toBe(true)
             expect(Exit.isFailure(yield* Effect.exit(exportPrefix('missing', 0)))).toBe(true)
             mockS3.objects.set(key, { ...stored, bytes: Buffer.concat(chunks.toReversed().map((c) => c.compressed)) })
@@ -379,7 +388,11 @@ describePostgres('PostgreSQL native arrival cold archive receipts and gated purg
             const earlyMark = new Date(records[0]!.availableAtMs - 1).toISOString()
             expect(
               Exit.isFailure(
-                yield* Effect.exit(readValuationQuotes(definition, [{ at: earlyMark, symbols: ['SPY'] }])),
+                yield* Effect.exit(
+                  acquireValuationQuotes(definition, [{ at: earlyMark, symbols: ['SPY'] }]).pipe(
+                    Effect.flatMap((source) => source.verify),
+                  ),
+                ),
               ),
             ).toBe(true)
             mockS3.objects.set(key, stored)
@@ -395,10 +408,22 @@ describePostgres('PostgreSQL native arrival cold archive receipts and gated purg
             expect((yield* purgeArchivedNativeArrivalChunks(sql, s3, { captureId, batchSize: 1 })).deletedChunks).toBe(
               chunks.length,
             )
-            expect(yield* Stream.runCollect(streamNativeArrivalChunks(sql, epoch))).toEqual(chunks)
+            expect(yield* Stream.runCollect((yield* resolveNativeArrivalChunks(sql, epoch)).chunks)).toEqual(chunks)
             expect(yield* quotes).toEqual(hot)
             expect(yield* exportPrefix('cold-prefix', 0)).toEqual(prefix)
             expect(yield* exportPrefix('cold-full', chunks.length - 1)).toEqual(full)
+            expect(yield* beforeTransfer.verify).toEqual(hot)
+            expect(yield* afterTransfer.verify).toEqual(hot)
+
+            // Ties must still select the first capture by ID when the journal and archive overlap.
+            const second = buildEpochVariant('tie-' + status, 3, build, 5)
+            yield* seedSealedEpoch(sql, second.epoch, second.v2Chunks, second.records.length)
+            const tied = yield* quotes
+            expect(tied.get(before)?.get('SPY')?.source.epoch.captureId).toBe(
+              [captureId, second.epoch.captureId].sort()[0],
+            )
+            yield* archiveSealedNativeArrivalEpoch(sql, s3, { captureId: second.epoch.captureId })
+            expect(yield* quotes).toEqual(tied)
           }),
         ).pipe(Effect.provideService(ConfigProvider.ConfigProvider, envConfig)),
       )
