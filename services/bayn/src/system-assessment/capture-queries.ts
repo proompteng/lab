@@ -142,7 +142,7 @@ export const readSystemBatchEvidence = (accountId: string, generationHash: strin
     const sql = yield* PgClient.PgClient
     return yield* Schema.decodeUnknownEffect(RetainedSystemSourceCutSchema.fields.batches)(
       yield* sql`
-      SELECT plan.payload AS plan, observation.payload AS observation, result.payload AS result
+      SELECT plan.payload AS plan, candidate_observation_payload(observation.payload) AS observation, result.payload AS result
       FROM jev_batch_plans AS plan JOIN autonomous_cycles AS cycle USING (cycle_id)
       LEFT JOIN intraday_candidate_observations AS observation ON observation.content_hash = plan.observation_hash
       LEFT JOIN jev_batch_results AS result USING (batch_id)
@@ -169,7 +169,7 @@ export const readSystemAlphaObservations = (
       strictParseOptions,
     )(
       yield* sql`
-      SELECT observation.content_hash AS "contentHash", observation.payload,
+      SELECT observation.content_hash AS "contentHash", candidate_observation_payload(observation.payload) AS payload,
         to_char(observation.observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "observedAt"
       FROM intraday_candidate_observations AS observation
       WHERE observation.payload->>'schemaVersion' IN ('bayn.intraday-alpha-observation.v2', 'bayn.intraday-alpha-observation.v3', 'bayn.intraday-alpha-observation.v4')

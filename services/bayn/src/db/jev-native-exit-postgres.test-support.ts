@@ -265,7 +265,7 @@ export const nativeExitPersistence = async (
         yield* sql.withTransaction(
           Effect.gen(function* () {
             yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions ON COMMIT DROP
-            AS SELECT * FROM public.autonomous_cycle_shadow_decisions`
+            AS SELECT cycle_id,decision_hash,cycle_decision_document(document) AS document FROM public.autonomous_cycle_shadow_decisions`
             // Rebind prepared reads from the public table to the temporary fixture.
             yield* sql`SET LOCAL search_path TO pg_temp, public`
             for (const [targetVersion, policyVersion] of [

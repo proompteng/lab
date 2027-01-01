@@ -321,9 +321,10 @@ export const readFinalExecutionRiskContext = (
                   ELSE NULL::jsonb
                 END AS f1_hedge_held_dir_symbols
               FROM entry_scope AS scope
-              JOIN autonomous_cycle_shadow_decisions AS decision
-                ON decision.cycle_id = scope.cycle_id
-                AND decision.decision_hash = scope.cycle_decision_hash
+              JOIN autonomous_cycle_shadow_decisions AS stored
+                ON stored.cycle_id = scope.cycle_id
+                AND stored.decision_hash = scope.cycle_decision_hash
+              CROSS JOIN LATERAL (SELECT cycle_decision_document(stored.document) AS document OFFSET 0) decision
               CROSS JOIN LATERAL jsonb_array_elements(${jsonbValue('decision.document', DecisionDocumentPaths.deltaRisk)})
                 WITH ORDINALITY AS leg(risk, ordinal)
               WHERE NOT EXISTS (SELECT 1 FROM entry_meta)
@@ -492,7 +493,8 @@ export const verifyBrokerStateVersion = (
           ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationObservedAt)} AS priced_at
         FROM intents i
         JOIN autonomous_cycles c ON c.cycle_id = i.cycle_id
-        JOIN autonomous_cycle_shadow_decisions d ON d.cycle_id = c.cycle_id AND d.decision_hash = c.decision_hash
+        JOIN autonomous_cycle_shadow_decisions stored ON stored.cycle_id = c.cycle_id AND stored.decision_hash = c.decision_hash
+        CROSS JOIN LATERAL (SELECT cycle_decision_document(stored.document) AS document OFFSET 0) d
         WHERE i.intent_id = ${intentId} AND i.account_id = ${accountId} AND i.side = 'BUY'
           AND i.decision_hash = ${jsonbText('d.document', DecisionDocumentPaths.bindingsStrategyDecisionHash)}
           AND ${jsonbText('d.document', DecisionDocumentPaths.bindingsAccountId)} = ${accountId}

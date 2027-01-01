@@ -1,3 +1,4 @@
+import { cycleEvidenceReaders } from '../../migrations/0295_cycle_evidence_references'
 import { randomUUID } from 'node:crypto'
 import { expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
@@ -42,6 +43,7 @@ const postgresTest = testUrl === undefined ? test.skip : test
 
 const createStudyExportTables = (sql: PgClient.PgClient) =>
   Effect.gen(function* () {
+    yield* cycleEvidenceReaders
     yield* sql`CREATE TABLE autonomous_cycles (
       cycle_id text PRIMARY KEY, account_id text, execution_session_date date, strategy_name text,
       strategy_protocol_hash text, state text, decision_hash text
@@ -52,7 +54,7 @@ const createStudyExportTables = (sql: PgClient.PgClient) =>
     yield* sql`CREATE TABLE jev_batch_results (batch_id text PRIMARY KEY, payload jsonb)`
     yield* sql`CREATE TABLE intraday_candidate_observations (content_hash text PRIMARY KEY, payload jsonb)`
     yield* sql`CREATE TABLE autonomous_cycle_shadow_decisions (
-      cycle_id text, decision_hash text, document jsonb, created_at timestamptz, schema_version text
+      cycle_id text, decision_hash text, document jsonb, created_at timestamptz, schema_version text, batch_id text
     )`
     yield* sql`CREATE TABLE autonomous_cycle_paper_closures (cycle_id text, document jsonb)`
     yield* sql`CREATE TABLE autonomous_cycle_paper_close_replans (cycle_id text, document jsonb)`

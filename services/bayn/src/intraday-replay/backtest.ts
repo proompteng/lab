@@ -1311,7 +1311,7 @@ export const runBacktest = (
     (SELECT count(*)::int FROM fills WHERE account_id = ${broker.accountId}) AS fills,
     (SELECT count(*)::int FROM accounting_transactions WHERE account_id = ${broker.accountId}) AS txns`
       const decisionRows = yield* sql<{ document: unknown }>`
-      SELECT document FROM autonomous_cycle_shadow_decisions
+      SELECT cycle_decision_document(document) AS document FROM autonomous_cycle_shadow_decisions
       WHERE document #>> '{bindings,accountId}' = ${broker.accountId}
       ORDER BY created_at, cycle_id
     `
@@ -1396,7 +1396,7 @@ export const runBacktest = (
         }),
       )
       const observationRows = yield* sql<{ content_hash: string; payload: unknown }>`
-      SELECT source.content_hash, source.payload FROM intraday_candidate_observations AS source
+      SELECT source.content_hash, candidate_observation_payload(source.payload) AS payload FROM intraday_candidate_observations AS source
       JOIN autonomous_cycles AS cycle ON cycle.cycle_id = source.cycle_id
       WHERE cycle.account_id = ${broker.accountId} ORDER BY source.content_hash
     `

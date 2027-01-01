@@ -140,7 +140,10 @@ export const runSessionCloseFillScenario = (ctx: RuntimeScenarioContext) =>
           AND payload #>> '{manifest,benchmarkEvidencePolicy}' = ${IntradayBenchmarkEvidencePolicy.OptionalSpyBars}
         ) AS optional_spy,
         bool_and(payload #>> '{protocol,schemaVersion}' = ${fixture.protocol.schemaVersion}) AS current_protocol
-        FROM intraday_candidate_observations WHERE payload->>'schemaVersion' = 'bayn.jev-observation.v1'`
+        FROM (
+          SELECT candidate_observation_payload(payload) AS payload
+          FROM intraday_candidate_observations WHERE payload->>'schemaVersion' = 'bayn.jev-observation.v1'
+        ) AS observations`
       expect(source?.count).toBeGreaterThan(0)
       expect(hasCompositeEntryProtocol(fixture.protocol) ? source?.optional_spy : source?.candidate_only).toBe(true)
       expect(source?.current_protocol).toBe(true)
@@ -156,7 +159,9 @@ export const runSessionCloseFillScenario = (ctx: RuntimeScenarioContext) =>
         FROM autonomous_cycle_shadow_decisions WHERE document #>> '{strategyDecision,schemaVersion}' = 'bayn.repeated-momentum-target.v1'`
       expect(targets.length).toBeGreaterThan(0)
       expect(targets.every((target) => target.policy === 'bayn.repeated-momentum-policy.v1')).toBe(true)
-      const [retained] = yield* sql<{ target: unknown }>`SELECT document->'strategyDecision' AS target
+      const [retained] = yield* sql<{
+        target: unknown
+      }>`SELECT cycle_decision_document(document)->'strategyDecision' AS target
         FROM autonomous_cycle_shadow_decisions WHERE document #>> '{strategyDecision,schemaVersion}' = 'bayn.repeated-momentum-target.v1' LIMIT 1`
       const target = yield* Schema.decodeUnknownEffect(RepeatedMomentumTargetSchema)(retained?.target)
       const reproduced = yield* Effect.fromResult(reproduceJevCandidateObservation(target.evidence.observation))

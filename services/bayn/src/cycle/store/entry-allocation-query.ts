@@ -49,7 +49,7 @@ export const lastEntryAllocationQuery = (sql: PgClient.PgClient): Fragment => sq
     FROM autonomous_cycle_shadow_decisions AS decision
     JOIN retained USING (cycle_id)
     CROSS JOIN LATERAL JSON_TABLE(
-      decision.document, '$' COLUMNS (${entryAllocationDocumentColumns(sql)})
+      cycle_decision_document(decision.document), '$' COLUMNS (${entryAllocationDocumentColumns(sql)})
     ) AS fields
     WHERE NOT EXISTS (SELECT 1 FROM metadata)
       AND NOT EXISTS (SELECT 1 FROM observed_decision WHERE cycle_id = decision.cycle_id)

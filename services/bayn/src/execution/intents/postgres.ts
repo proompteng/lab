@@ -9,7 +9,7 @@ import { JevPurpose } from '../../jev/portfolio'
 import { JevExitReason, type JevExitTarget } from '../../jev/exit'
 import { recordedExitAuthorization } from '../../db/jev-exit-advice-postgres'
 import { onlyOpeningEntryFills } from '../../db/xenon-opening'
-import { DecisionDocumentPaths, jsonbText, jsonbValue } from '../../db/jsonb-paths'
+import { DecisionDocumentPaths, jsonbValue } from '../../db/jsonb-paths'
 import { reconciledXenonEquityPolicyHashes } from '../../jev/protocol-schema'
 import { MutationOperation, type CancelReceipt } from '../../broker/alpaca-mutations/model'
 import { canonicalHashV1Result } from '../../hash'
@@ -1560,7 +1560,7 @@ const makeStore = Effect.gen(function* () {
                   SELECT 1 FROM autonomous_cycle_shadow_decisions d
                   WHERE d.cycle_id = i.cycle_id
                     AND d.decision_hash = ${exitTarget?.entryDecisionHash ?? null}
-                    AND (${!unmatched} OR ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ANY(${reconciledXenonEquityPolicyHashes}::text[]))
+                    AND (${!unmatched} OR cycle_decision_document(d.document) #>> '{strategyDecision,evidence,observation,protocol,equityPolicyHash}' = ANY(${reconciledXenonEquityPolicyHashes}::text[]))
                     AND d.document #> '{strategyDecision,exitPolicy}' = ${portfolio?.purpose === JevPurpose.Manage ? JSON.stringify(portfolio.exitPolicy) : null}::jsonb
                     AND ${jsonbValue('d.document', DecisionDocumentPaths.strategyFeatureFlags)}
                         IS NOT DISTINCT FROM ${portfolio?.purpose === JevPurpose.Manage && portfolio.entryFeatureFlags !== undefined ? JSON.stringify(portfolio.entryFeatureFlags) : null}::jsonb
