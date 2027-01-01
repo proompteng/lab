@@ -110,6 +110,10 @@ off the trading controller.
 4. For an approved transfer, add `--purge` to the same `--apply` command. It checks the archive again before
    deleting the covered journal rows in batches. The epoch, seal and immutable receipt remain in PostgreSQL.
 
+For the one-time retirement of demonstrably unused arrivals, use the
+[owner operation](../../../tools/operations/native-arrival-retirement/README.md).
+The journal retains epoch and seal metadata. A request for a retired capture fails explicitly.
+
 The projection retains 391 equity bar minutes (121 for crypto), four revisions per minute, 512 quote and trade updates
 each, and 64 feature revisions per symbol. Valid historical bars older than a full window advance the consumer offset
 and keep their accepted capture disposition for exact replay. They leave the retained bars unchanged and trigger no

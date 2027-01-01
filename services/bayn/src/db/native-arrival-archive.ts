@@ -1211,6 +1211,18 @@ export const resolveNativeArrivalChunks = (
     const receipt = yield* readNativeArrivalArchiveReceipt(sql, epoch.captureId)
     const throughOrdinal = cut !== undefined && 'throughOrdinal' in cut ? cut.throughOrdinal : undefined
     if (receipt === null) {
+      // A retired body still has its immutable epoch and seal. Never treat its absence as a live EOF.
+      const missing = yield* sql`SELECT 1 FROM public.native_arrival_ends s
+        WHERE s.capture_id = ${epoch.captureId} AND (s.payload->>'durableConsumerSequence')::bigint > 0
+          AND (NOT EXISTS (SELECT FROM public.native_arrival_chunks c
+            WHERE c.capture_id = s.capture_id AND c.ordinal = 0)
+          OR (SELECT c.content_hash FROM public.native_arrival_chunks c
+            WHERE c.capture_id = s.capture_id ORDER BY c.ordinal DESC LIMIT 1)
+            IS DISTINCT FROM s.payload->>'lastChunkHash')`.pipe(
+        Effect.mapError((cause) => archiveFailure('Failed to verify sealed journal bounds', epoch.captureId, cause)),
+      )
+      if (missing.length !== 0)
+        return yield* archiveFailure('Sealed arrival body retired or unavailable', epoch.captureId)
       const chunks = prefixChunks(sql, epoch, throughOrdinal)
       return {
         storage: 'postgres',
