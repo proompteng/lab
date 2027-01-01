@@ -1,3 +1,4 @@
+import { cycleEvidenceReaders } from '../../migrations/0295_cycle_evidence_references'
 import {
   defaultBaynFeatureFlags,
   entryFeatureFlagsVersion,
@@ -332,6 +333,7 @@ describePostgres('native risk valuation index coverage', () => {
               account_id text NOT NULL,
               decision_hash text NOT NULL
             ) ON COMMIT DROP`
+            yield* Effect.provideService(cycleEvidenceReaders, SqlClient.SqlClient, sql)
             yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions (
               cycle_id text NOT NULL,
               decision_hash text NOT NULL,
