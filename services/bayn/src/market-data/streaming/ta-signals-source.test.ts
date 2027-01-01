@@ -1282,6 +1282,8 @@ describe('TA signals lifecycle, disposition, bootstrap contract, and diagnostics
                 queueBytes: 8 * 1024 * 1024,
               })
             }),
+          undefined,
+          { windows: [{ startMs: observedAtMs, untilMs: observedAtMs + 120_000 }] },
         )
         yield* TestClock.adjust('1 second')
         const cut1 = yield* projection.read

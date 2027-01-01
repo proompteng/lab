@@ -2,7 +2,8 @@ import { PgClient } from '@effect/sql-pg'
 import { Effect, Result, Schema, Stream } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
-import { streamNativeArrivalChunkPage, readNativeArrivalEpoch } from '../db/native-arrival-postgres'
+import { readNativeArrivalEpoch } from '../db/native-arrival-postgres'
+import { streamNativeArrivalChunks } from '../db/native-arrival-archive'
 import {
   decodeNativeArrivalChunk,
   type NativeArrival,
@@ -63,7 +64,7 @@ export const executableValuationQuote = (
     : { bidPriceMicros: price.success.toString(), quoteSourceHash: quote.recordHash }
 }
 
-/** Retain the latest native quote at each observation, paging the original immutable journal. */
+/** Retain the latest native quote at each observation, including the original chunk and frontier hashes. */
 export const readValuationQuotes = (
   definition: SystemRegistration['policies'][number],
   requests: readonly { readonly at: string; readonly symbols: readonly string[] }[],
@@ -75,7 +76,8 @@ export const readValuationQuotes = (
       symbolsAt.set(request.at, new Set([...(symbolsAt.get(request.at) ?? []), ...request.symbols]))
     const instants = [...symbolsAt.keys()].sort().map((at) => ({ at, ms: Date.parse(at) }))
     const selected = new Map<string, Map<string, ValuationQuote>>()
-    if (instants.length === 0) return selected
+    const lastMark = instants.at(-1)
+    if (lastMark === undefined) return selected
     const epochs = yield* Schema.decodeUnknownEffect(Schema.Array(Schema.Struct({ captureId: Sha256Schema })))(
       yield* sql`SELECT capture_id AS "captureId" FROM native_arrival_epochs
       WHERE payload::jsonb #>> '{build,sourceRevision}' = ${definition.sourceRevision}
@@ -115,64 +117,60 @@ export const readValuationQuotes = (
             nextInstant++
           }
         })
-      while (nextInstant < instants.length) {
-        const afterOrdinal = ordinal
-        yield* streamNativeArrivalChunkPage(sql, epoch, ordinal).pipe(
-          Stream.runForEachWhile((chunk) =>
-            Effect.gen(function* () {
-              if (
-                chunk.header.ordinal !== ordinal + 1 ||
-                chunk.header.previousHash !== previousHash ||
-                chunk.header.firstConsumerSequence !== previousSequence + 1 ||
-                chunk.header.firstAvailableAtMs < previousAvailableAtMs
-              )
-                return yield* new SystemAssessmentError({ message: 'Valuation quote journal has an incomplete prefix' })
-              const records = yield* Effect.fromResult(decodeNativeArrivalChunk(chunk, epoch))
-              for (const arrival of records) {
-                const next = instants[nextInstant]
-                if (next !== undefined && next.ms < arrival.availableAtMs)
-                  yield* retainBefore({
-                    chunk: chunk.contentHash,
-                    availableAtMs: arrival.availableAtMs,
-                    consumerSequence: arrival.receipt.consumerSequence,
-                  })
-                if (nextInstant === instants.length) break
-                if (arrival.receipt.disposition !== CaptureDisposition.Accepted) continue
-                const source = marketSourceForTopic(epoch.sources, arrival.record.topic)
-                if (source === undefined || arrival.record.topic !== source.topics.quotes) continue
-                const verified = verifyOriginalMarketArrivalPayload(arrival, source)
-                if (verified === undefined)
-                  return yield* new SystemAssessmentError({
-                    message: 'Valuation quote arrival payload failed verification',
-                  })
-                const timestampMs = restoreKafkaTransportTimestamp(arrival.originalTransport)
-                const event = yield* Effect.fromResult(
-                  decodeRawMarketRecord(
-                    { ...arrival.record, value: verified.value, ...(timestampMs === undefined ? {} : { timestampMs }) },
-                    source,
-                  ),
-                )
-                if (event.kind !== RawMarketEventKind.Quote) continue
-                const previous = current.get(event.value.symbol)
-                if (previous !== undefined && compareCurrentMarketRecord(event.value, previous.value) <= 0) continue
-                const provenance = { epoch, chunk: chunk.contentHash, arrival }
-                current.set(event.value.symbol, {
-                  source: provenance,
-                  value: event.value,
+      yield* streamNativeArrivalChunks(sql, epoch, { afterMs: lastMark.ms }).pipe(
+        Stream.runForEach((chunk) =>
+          Effect.gen(function* () {
+            if (nextInstant === instants.length) return
+            if (
+              chunk.header.ordinal !== ordinal + 1 ||
+              chunk.header.previousHash !== previousHash ||
+              chunk.header.firstConsumerSequence !== previousSequence + 1 ||
+              chunk.header.firstAvailableAtMs < previousAvailableAtMs
+            )
+              return yield* new SystemAssessmentError({ message: 'Valuation quote journal has an incomplete prefix' })
+            const records = yield* Effect.fromResult(decodeNativeArrivalChunk(chunk, epoch))
+            for (const arrival of records) {
+              const next = instants[nextInstant]
+              if (next !== undefined && next.ms < arrival.availableAtMs)
+                yield* retainBefore({
+                  chunk: chunk.contentHash,
                   availableAtMs: arrival.availableAtMs,
-                  sequence: arrival.receipt.consumerSequence,
+                  consumerSequence: arrival.receipt.consumerSequence,
                 })
-              }
-              ordinal = chunk.header.ordinal
-              previousHash = chunk.contentHash
-              previousSequence = chunk.header.lastConsumerSequence
-              previousAvailableAtMs = chunk.header.lastAvailableAtMs
-              return nextInstant < instants.length
-            }),
-          ),
-        )
-        if (ordinal === afterOrdinal) break
-      }
+              if (nextInstant === instants.length) break
+              if (arrival.receipt.disposition !== CaptureDisposition.Accepted) continue
+              const source = marketSourceForTopic(epoch.sources, arrival.record.topic)
+              if (source === undefined || arrival.record.topic !== source.topics.quotes) continue
+              const verified = verifyOriginalMarketArrivalPayload(arrival, source)
+              if (verified === undefined)
+                return yield* new SystemAssessmentError({
+                  message: 'Valuation quote arrival payload failed verification',
+                })
+              const timestampMs = restoreKafkaTransportTimestamp(arrival.originalTransport)
+              const event = yield* Effect.fromResult(
+                decodeRawMarketRecord(
+                  { ...arrival.record, value: verified.value, ...(timestampMs === undefined ? {} : { timestampMs }) },
+                  source,
+                ),
+              )
+              if (event.kind !== RawMarketEventKind.Quote) continue
+              const previous = current.get(event.value.symbol)
+              if (previous !== undefined && compareCurrentMarketRecord(event.value, previous.value) <= 0) continue
+              const provenance = { epoch, chunk: chunk.contentHash, arrival }
+              current.set(event.value.symbol, {
+                source: provenance,
+                value: event.value,
+                availableAtMs: arrival.availableAtMs,
+                sequence: arrival.receipt.consumerSequence,
+              })
+            }
+            ordinal = chunk.header.ordinal
+            previousHash = chunk.contentHash
+            previousSequence = chunk.header.lastConsumerSequence
+            previousAvailableAtMs = chunk.header.lastAvailableAtMs
+          }),
+        ),
+      )
       // EOF can follow an incomplete capture. Only an archived arrival strictly after a mark proves its frontier.
     }
     return selected

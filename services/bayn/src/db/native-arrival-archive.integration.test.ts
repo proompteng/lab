@@ -13,9 +13,12 @@ import {
   Path,
   Redacted,
   Result,
+  Stream,
 } from 'effect'
 
 import { canonicalHashV1Result, sha256 } from '../hash'
+import { readValuationQuotes } from '../system-assessment/valuation-quotes'
+import { runNativeArrivalExportCommand } from '../native-arrival-export-command'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { nativeArrivalExportFixture } from '../intraday-replay/native-arrival-export.test-support'
 import {
@@ -57,6 +60,7 @@ import {
   listArchivableSealedNativeArrivalEpochs,
   purgeArchivedNativeArrivalChunks,
   readNativeArrivalArchiveReceipt,
+  streamNativeArrivalChunks,
 } from './native-arrival-archive'
 import { makeNativeArrivalStore } from './native-arrival-postgres'
 import { PostgresClientLive } from './postgres-client'
@@ -74,6 +78,7 @@ const buildEpochVariant = (
   suffix: string,
   chunkCount: 2 | 3 = 2,
   buildOverrides: Partial<NativeArrivalEpoch['build']> = {},
+  delayLastMs = 0,
 ) => {
   const base = nativeArrivalExportFixture()
   const bootstrap = { ...base.epoch.bootstrap, epoch: `cold-archive-${suffix}` }
@@ -89,8 +94,9 @@ const buildEpochVariant = (
     bootstrap,
     captureId,
   }
-  const records = base.records.map((record) => ({
+  const records = base.records.map((record, index) => ({
     ...record,
+    availableAtMs: record.availableAtMs + (index === base.records.length - 1 ? delayLastMs : 0),
     receipt: {
       ...record.receipt,
       captureId,
@@ -156,6 +162,7 @@ const seedSealedEpoch = (
   epoch: NativeArrivalEpoch,
   chunks: readonly NativeArrivalChunk[],
   recordCount: number,
+  status: 'STOPPED' | 'INCOMPLETE' = 'STOPPED',
 ) =>
   Effect.gen(function* () {
     const store = makeNativeArrivalStore(sql)
@@ -165,12 +172,12 @@ const seedSealedEpoch = (
     if (last === undefined) throw new Error('Expected at least one chunk')
     yield* store.end({
       captureId: epoch.captureId,
-      status: 'STOPPED',
-      observedConsumerSequence: recordCount,
+      status,
+      observedConsumerSequence: status === 'STOPPED' ? recordCount : recordCount + 1,
       durableConsumerSequence: recordCount,
       lastChunkHash: last.contentHash,
-      reason: null,
-      consumerScopeCompleted: true,
+      reason: status === 'STOPPED' ? null : 'TEST_UNRETAINED_INPUT',
+      consumerScopeCompleted: status === 'STOPPED',
     })
   })
 
@@ -302,6 +309,102 @@ describePostgres('PostgreSQL native arrival cold archive receipts and gated purg
       }),
     )
   }, 30_000)
+
+  test.each(['STOPPED', 'INCOMPLETE'] as const)(
+    'reads identical chunk hashes, export cuts and valuation frontiers after purging a %s capture',
+    async (status) => {
+      const { epoch, records, v1Chunks, v2Chunks } = buildEpochVariant(status, 3, {}, 5)
+      const chunks = status === 'STOPPED' ? v1Chunks : v2Chunks
+      const { captureId, build } = epoch
+      const definition = {
+        ...registrationFixture().policies[0]!,
+        sourceRevision: build.sourceRevision,
+        imageDigest: build.imageDigest.slice('sha256:'.length),
+        strategyHash: build.strategyBehaviorHash,
+        parametersHash: build.strategyParameterHash,
+      }
+      const before = new Date(records[0]!.availableAtMs + 1).toISOString()
+      const last = new Date(records.at(-1)!.availableAtMs).toISOString()
+      const quotes = readValuationQuotes(
+        definition,
+        [before, last].map((at) => ({ at, symbols: ['SPY'] })),
+      )
+      const envConfig = ConfigProvider.fromUnknown({
+        BAYN_POSTGRES_URL: database.url,
+        BAYN_POSTGRES_TLS: 'false',
+        BAYN_RESEARCH_CAPTURE_ENDPOINT: mockS3.endpoint,
+        BAYN_RESEARCH_CAPTURE_BUCKET: bucket,
+        AWS_ACCESS_KEY_ID: accessKeyId,
+        AWS_SECRET_ACCESS_KEY: secretAccessKey,
+      })
+      await runtime.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const sql = yield* PgClient.PgClient
+            const fs = yield* FileSystem.FileSystem
+            const root = yield* fs.makeTempDirectoryScoped()
+            const dataFile = status === 'STOPPED' ? 'arrivals.ndjson.gz' : 'arrivals.ndjson.zst'
+            const exportPrefix = (name: string, ordinal: number) =>
+              Effect.gen(function* () {
+                const out = `${root}/${name}`
+                yield* runNativeArrivalExportCommand([
+                  '--capture-id',
+                  captureId,
+                  '--through-ordinal',
+                  String(ordinal),
+                  '--output',
+                  out,
+                ])
+                return yield* Effect.forEach(
+                  [dataFile, 'export-manifest.json', 'interval-receipt.json', 'source.json'],
+                  (file) => fs.readFile(`${out}/${file}`).pipe(Effect.map(sha256)),
+                )
+              })
+            yield* seedSealedEpoch(sql, epoch, chunks, records.length, status)
+            const hot = yield* quotes
+            expect(hot.get(before)?.get('SPY')?.source.frontier.consumerSequence).toBe(records.length)
+            expect(hot.get(last)?.get('SPY')).toBeUndefined()
+            const prefix = yield* exportPrefix('prefix', 0)
+            const full = yield* exportPrefix('full', chunks.length - 1)
+            yield* archiveSealedNativeArrivalEpoch(sql, s3, { captureId })
+
+            const key = `native-arrival/v1/${captureId}/${dataFile}`
+            const stored = mockS3.objects.get(key)!
+            mockS3.objects.delete(key)
+            expect(Exit.isFailure(yield* Effect.exit(quotes))).toBe(true)
+            expect(Exit.isFailure(yield* Effect.exit(exportPrefix('missing', 0)))).toBe(true)
+            mockS3.objects.set(key, { ...stored, bytes: Buffer.concat(chunks.toReversed().map((c) => c.compressed)) })
+            expect(Exit.isFailure(yield* Effect.exit(quotes))).toBe(true)
+            mockS3.objects.set(key, { ...stored, bytes: stored.bytes.slice(0, -1) })
+            const earlyMark = new Date(records[0]!.availableAtMs - 1).toISOString()
+            expect(
+              Exit.isFailure(
+                yield* Effect.exit(readValuationQuotes(definition, [{ at: earlyMark, symbols: ['SPY'] }])),
+              ),
+            ).toBe(true)
+            mockS3.objects.set(key, stored)
+            mockS3.corruptGetKeys.add(key)
+            expect(Exit.isFailure(yield* Effect.exit(exportPrefix('corrupt', 0)))).toBe(true)
+            expect(yield* fs.exists(`${root}/corrupt/source-receipt.json`)).toBe(false)
+            mockS3.corruptGetKeys.clear()
+            const indexKey = `native-arrival/v1/${captureId}/archive-index.json`
+            mockS3.corruptGetKeys.add(indexKey)
+            expect(Exit.isFailure(yield* Effect.exit(quotes))).toBe(true)
+            mockS3.corruptGetKeys.clear()
+            expect(yield* quotes).toEqual(hot)
+            expect((yield* purgeArchivedNativeArrivalChunks(sql, s3, { captureId, batchSize: 1 })).deletedChunks).toBe(
+              chunks.length,
+            )
+            expect(yield* Stream.runCollect(streamNativeArrivalChunks(sql, epoch))).toEqual(chunks)
+            expect(yield* quotes).toEqual(hot)
+            expect(yield* exportPrefix('cold-prefix', 0)).toEqual(prefix)
+            expect(yield* exportPrefix('cold-full', chunks.length - 1)).toEqual(full)
+          }),
+        ).pipe(Effect.provideService(ConfigProvider.ConfigProvider, envConfig)),
+      )
+    },
+    30_000,
+  )
 
   test('fails closed and writes zero archive receipts or deletions if S3 readback SHA-256 is corrupted', async () => {
     const v2Data = buildEpochVariant('corrupt-readback', 2)
@@ -600,7 +703,6 @@ describePostgres('PostgreSQL native arrival cold archive receipts and gated purg
       batchSize: 256,
       apply: false,
       purge: false,
-      skipReadbackRecheck: false,
     })
 
     const help = Result.getOrThrow(parseArchiveNativeArrivalsArgs(['--help']))
@@ -623,7 +725,6 @@ describePostgres('PostgreSQL native arrival cold archive receipts and gated purg
         '128',
         '--apply',
         '--purge',
-        '--skip-readback-recheck',
       ]),
     )
     expect(explicit).toEqual({
@@ -636,7 +737,6 @@ describePostgres('PostgreSQL native arrival cold archive receipts and gated purg
       batchSize: 128,
       apply: true,
       purge: true,
-      skipReadbackRecheck: true,
     })
 
     expect(Result.isFailure(parseArchiveNativeArrivalsArgs(['--capture-id', 'not-a-sha']))).toBe(true)
@@ -654,11 +754,10 @@ describePostgres('PostgreSQL native arrival cold archive receipts and gated purg
         const envConfig = ConfigProvider.fromUnknown({
           BAYN_POSTGRES_URL: database.url,
           BAYN_POSTGRES_TLS: 'false',
-          BAYN_COLD_ARCHIVE_S3_ENDPOINT: mockS3.endpoint,
-          BAYN_COLD_ARCHIVE_S3_BUCKET: bucket,
-          BAYN_COLD_ARCHIVE_S3_REGION: 'us-east-1',
-          BAYN_COLD_ARCHIVE_S3_ACCESS_KEY_ID: accessKeyId,
-          BAYN_COLD_ARCHIVE_S3_SECRET_ACCESS_KEY: secretAccessKey,
+          BAYN_RESEARCH_CAPTURE_ENDPOINT: mockS3.endpoint,
+          BAYN_RESEARCH_CAPTURE_BUCKET: bucket,
+          AWS_ACCESS_KEY_ID: accessKeyId,
+          AWS_SECRET_ACCESS_KEY: secretAccessKey,
         })
 
         // 1. Default dry-run: zero S3 writes, zero DB archive receipts, zero chunk deletions.
@@ -671,11 +770,20 @@ describePostgres('PostgreSQL native arrival cold archive receipts and gated purg
           yield* sql`SELECT count(*)::int AS count FROM public.native_arrival_chunks WHERE capture_id = ${cliEpoch.epoch.captureId}`,
         ).toEqual([{ count: cliEpoch.v2Chunks.length }])
 
-        // 2. --apply without --purge: archives & verifies full-GET SHA-256, deletes zero chunks.
-        yield* runArchiveNativeArrivalsCommand(['--min-age-days', '0', '--apply']).pipe(
+        yield* runArchiveNativeArrivalsCommand(['--capture-id', cliEpoch.epoch.captureId, '--apply']).pipe(
           Effect.provideService(ConfigProvider.ConfigProvider, envConfig),
         )
-        expect(mockS3.objects.size).toBe(5)
+        expect(mockS3.objects.size).toBe(0)
+
+        // 2. --apply without --purge: archives & verifies full-GET SHA-256, deletes zero chunks.
+        yield* runArchiveNativeArrivalsCommand([
+          '--capture-id',
+          cliEpoch.epoch.captureId,
+          '--min-age-days',
+          '0',
+          '--apply',
+        ]).pipe(Effect.provideService(ConfigProvider.ConfigProvider, envConfig))
+        expect(mockS3.objects.size).toBe(6)
         expect(yield* readNativeArrivalArchiveReceipt(sql, cliEpoch.epoch.captureId)).not.toBeNull()
         expect(
           yield* sql`SELECT count(*)::int AS count FROM public.native_arrival_chunks WHERE capture_id = ${cliEpoch.epoch.captureId}`,
@@ -738,11 +846,10 @@ describePostgres('PostgreSQL native arrival cold archive receipts and gated purg
         const envConfig = ConfigProvider.fromUnknown({
           BAYN_POSTGRES_URL: database.url,
           BAYN_POSTGRES_TLS: 'false',
-          BAYN_COLD_ARCHIVE_S3_ENDPOINT: mockS3.endpoint,
-          BAYN_COLD_ARCHIVE_S3_BUCKET: bucket,
-          BAYN_COLD_ARCHIVE_S3_REGION: 'us-east-1',
-          BAYN_COLD_ARCHIVE_S3_ACCESS_KEY_ID: accessKeyId,
-          BAYN_COLD_ARCHIVE_S3_SECRET_ACCESS_KEY: secretAccessKey,
+          BAYN_RESEARCH_CAPTURE_ENDPOINT: mockS3.endpoint,
+          BAYN_RESEARCH_CAPTURE_BUCKET: bucket,
+          AWS_ACCESS_KEY_ID: accessKeyId,
+          AWS_SECRET_ACCESS_KEY: secretAccessKey,
         })
 
         // Sequential CLI run archives AND purges BOTH the tombstone epoch and the subsequent epoch cleanly!

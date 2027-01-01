@@ -26,8 +26,7 @@ export interface ProjectionWorkerNativeArrivalCaptureOptions {
     readonly postgres: { readonly url: string; readonly tls: boolean; readonly caPath: string }
   }
   readonly build: NativeArrivalEpoch['build']
-  readonly until?: string | undefined
-  readonly windows?: readonly NativeArrivalCaptureWindow[] | undefined
+  readonly windows: readonly NativeArrivalCaptureWindow[]
 }
 
 export interface ProjectionWorkerOptions {
@@ -93,8 +92,7 @@ export const projectionWorkerOptions = (
   nativeArrivalCapture?: {
     readonly database: Pick<LoadedRuntimeConfig, 'postgres' | 'operationTimeoutMs'>
     readonly build: NativeArrivalEpoch['build']
-    readonly until?: string | undefined
-    readonly windows?: readonly NativeArrivalCaptureWindow[] | undefined
+    readonly windows: readonly NativeArrivalCaptureWindow[]
   },
 ): ProjectionWorkerOptions => ({
   kafka: { ...kafka, password: Redacted.value(kafka.password) },
@@ -105,8 +103,7 @@ export const projectionWorkerOptions = (
     : {
         nativeArrivalCapture: {
           build: nativeArrivalCapture.build,
-          ...(nativeArrivalCapture.until === undefined ? {} : { until: nativeArrivalCapture.until }),
-          ...(nativeArrivalCapture.windows === undefined ? {} : { windows: nativeArrivalCapture.windows }),
+          windows: nativeArrivalCapture.windows,
           database: {
             operationTimeoutMs: nativeArrivalCapture.database.operationTimeoutMs,
             postgres: {

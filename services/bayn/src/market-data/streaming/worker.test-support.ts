@@ -186,6 +186,8 @@ const program = Effect.gen(function* () {
             ),
         }
       }),
+    undefined,
+    { windows: [{ startMs: Date.now(), untilMs: Date.now() + 120_000 }] },
   ).pipe(Effect.provideService(Scope.Scope, scope))
   yield* Effect.gen(function* () {
     while (Atomics.load(signals, 0) === 0) yield* Effect.sleep('1 millis')
