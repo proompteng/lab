@@ -22,7 +22,7 @@ import {
   type WebullMqttTick,
   type WebullProducerClockDiagnostic,
 } from './webull-capture'
-import type { KafkaMarketRecord, StreamingUniverse } from './raw-events'
+import { utf8KafkaRecordSha256, type KafkaMarketRecord, type StreamingUniverse } from './raw-events'
 import type { StreamingProjection } from './projection'
 import { compareCodePoint } from '../../compare'
 
@@ -515,7 +515,7 @@ export const incorporateWebullRecord = (
     return rejectBoth(previous, availableAtMs, 'invalid-webull-transport')
   const key = `${record.topic}:${record.partition}`
   const priorOffset = previous.offsets.get(key)
-  const recordHash = sha256(record.value)
+  const recordHash = utf8KafkaRecordSha256(record)
   if (priorOffset !== undefined && BigInt(record.offset) <= BigInt(priorOffset)) {
     const priorHash = findPriorRecordHash(previous.webull, record, key)
     return priorHash !== undefined && priorHash !== recordHash

@@ -7,7 +7,6 @@ import {
 } from '../features/crypto-contract'
 import type { NativeMarketFeature } from '../features/native-feature'
 import { sameBarMarketValues } from '../intraday/bar-publication'
-import { sha256 } from '../../hash'
 import { freezeEvidence, isFrozenEvidence } from '../../immutable-evidence'
 import { Result, Schema } from 'effect'
 import type { RawMarketEvent } from './raw-events'
@@ -34,6 +33,7 @@ import {
   decodeRawMarketRecord,
   marketSourceKind,
   RawMarketEventKind,
+  utf8KafkaRecordSha256,
   type KafkaMarketRecord,
   type StreamingUniverse,
 } from './raw-events'
@@ -357,7 +357,7 @@ const recordDuplicateCoordinate = (state: StreamingProjection, record: KafkaMark
   const key = topicPartitionKey(record.topic, record.partition)
   const history = appendBoundedHistory(
     state.duplicateRecordHashes.get(key),
-    { offset: record.offset, recordHash: sha256(record.value) },
+    { offset: record.offset, recordHash: utf8KafkaRecordSha256(record) },
     512,
   )
   return {
@@ -460,7 +460,7 @@ const incorporateDecodedRecord = (
   const priorOffset = previous.offsets.get(key)
   if (priorOffset !== undefined && (record.offset === priorOffset || parsedOffset <= BigInt(priorOffset))) {
     const retained = findRetainedCoordinate(previous, record, universe)
-    return retained !== undefined && retained.recordHash !== sha256(record.value)
+    return retained !== undefined && retained.recordHash !== utf8KafkaRecordSha256(record)
       ? reject(previous, record, availableAtMs, 'conflicting-immutable-record')
       : previous
   }
@@ -512,7 +512,7 @@ const incorporateDecodedRecord = (
       value: feature,
       availableAtMs,
       sequence,
-      recordHash: sha256(record.value),
+      recordHash: utf8KafkaRecordSha256(record),
       topic: record.topic,
       partition: record.partition,
       offset: record.offset,
@@ -578,7 +578,7 @@ const incorporateDecodedRecord = (
         value: bar,
         availableAtMs,
         sequence,
-        recordHash: sha256(record.value),
+        recordHash: utf8KafkaRecordSha256(record),
         ...(firstPublication === undefined ? {} : { firstPublication }),
       }
       // Updating an existing minute never increases the retained minute count; splice only its revision group.
@@ -656,7 +656,7 @@ const incorporateDecodedRecord = (
         value: event.value,
         availableAtMs,
         sequence,
-        recordHash: sha256(record.value),
+        recordHash: utf8KafkaRecordSha256(record),
       }
       if (acceptedQuote !== undefined) acceptedQuote.quote = entry
       const previousHistory = state.quoteHistory.get(symbol)
@@ -694,7 +694,7 @@ const incorporateDecodedRecord = (
         value: event.value,
         availableAtMs,
         sequence,
-        recordHash: sha256(record.value),
+        recordHash: utf8KafkaRecordSha256(record),
         ...(event.executionId === undefined ? {} : { executionId: event.executionId }),
       }
       const evicted =
