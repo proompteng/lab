@@ -15,6 +15,9 @@ test('the bounded trace relay precedes its clients and holds no broker identity 
   expect(pod.volumes.every((volume: Record<string, unknown>) => volume.secret === undefined)).toBe(true)
   expect(pod.containers[0].image).toContain('@sha256:')
   expect(pod.containers[0].resources.limits.memory).toBe('512Mi')
+  expect(pod.containers[0].args).toContain('--storage.path=/tmp/alloy')
+  expect(pod.containers[0].volumeMounts).toContainEqual({ name: 'tmp', mountPath: '/tmp' })
+  expect(pod.volumes).toContainEqual({ name: 'tmp', emptyDir: { medium: 'Memory', sizeLimit: '96Mi' } })
   expect(
     pod.containers[0].env.find((entry: { name: string }) => entry.name === 'HOSTNAME').valueFrom.fieldRef.fieldPath,
   ).toBe('metadata.name')

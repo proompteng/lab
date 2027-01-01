@@ -152,11 +152,6 @@ spec:
               - key: ca.crt
                 path: ca.crt
         - name: tmp
-          ephemeral:
-            volumeClaimTemplate:
-              spec:
-                accessModes: [ReadWriteOnce]
-                storageClassName: ssd
-                resources:
-                  requests:
-                    storage: 512Mi
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi

@@ -526,7 +526,8 @@ Changing the storage class on a cluster does not move existing claims. Each inst
 data and WAL devices. Monitor free space on both, including the WAL volume during archive outages.
 Keep `synchronous_commit=on` and verify a streaming quorum standby has replayed a captured primary LSN.
 
-Bayn uses bounded memory for small scratch directories and disposable SSD volumes for larger ones.
+Bayn uses size-limited memory for scratch space. Application pods create no temporary PVCs.
+Alloy writes its queue files under `/tmp/alloy`. Squid sends logs to stdout and stderr with disk caching disabled.
 The Bayn operator scratch policy handles the CNPG runtime and plugin directories and Valkey's helper files.
 The Barman and research buckets have separate RGW placement. Changing an RBD class leaves those buckets unchanged.
 

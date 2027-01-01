@@ -9,7 +9,7 @@ const repoRoot = new URL('../../../../../', import.meta.url)
 const readRepoFile = (path: string): string => readFileSync(new URL(path, repoRoot), 'utf8')
 const readManifest = (path: string): Record<string, any> => YAML.parse(readRepoFile(path))
 
-test('Bayn data and scratch volumes stay off node-local storage', () => {
+test('Bayn app scratch uses bounded memory without creating volume claims', () => {
   const valkey = readManifest('argocd/applications/bayn-valkey/valkey.yaml')
   expect(valkey.spec.storage).toMatchObject({ storageClassName: 'ssd', capacity: '10Gi', retainAfterDeleted: false })
   for (const name of [
@@ -26,15 +26,17 @@ test('Bayn data and scratch volumes stay off node-local storage', () => {
     )
     const workload = resources.find((resource) => resource.spec?.template?.spec?.volumes)
     const volumes = workload.spec.template.spec.volumes
-    expect(volumes.some((volume: { name: string }) => volume.name === 'tmp')).toBe(true)
+    expect(volumes).toContainEqual({
+      name: 'tmp',
+      emptyDir: { medium: 'Memory', sizeLimit: expect.stringMatching(/^[1-9]\d*(Mi|Gi)$/) },
+    })
     for (const volume of volumes) {
       expect(volume.hostPath).toBeUndefined()
+      expect(volume.ephemeral).toBeUndefined()
+      expect(volume.persistentVolumeClaim).toBeUndefined()
       if (volume.emptyDir) {
         expect(volume.emptyDir.medium).toBe('Memory')
-        expect(volume.emptyDir.sizeLimit).toBeTruthy()
-      }
-      if (volume.ephemeral) {
-        expect(volume.ephemeral.volumeClaimTemplate.spec.storageClassName).toBe('ssd')
+        expect(volume.emptyDir.sizeLimit).toMatch(/^[1-9]\d*(Mi|Gi)$/)
       }
     }
   }

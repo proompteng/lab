@@ -121,10 +121,13 @@ spec:
               mountPath: /etc/squid/squid.conf
               subPath: squid.conf
               readOnly: true
-            - name: logs
+            # Cover the image's VOLUME paths without allocating a log or disk cache volume.
+            - name: tmp
               mountPath: /var/log/squid
-            - name: spool
+              readOnly: true
+            - name: tmp
               mountPath: /var/spool/squid
+              readOnly: true
             - name: run
               mountPath: /run/squid
             - name: tmp
@@ -134,24 +137,6 @@ spec:
           configMap:
             name: bayn-egress-proxy
             defaultMode: 0444
-        - name: logs
-          ephemeral:
-            volumeClaimTemplate:
-              spec:
-                accessModes: [ReadWriteOnce]
-                storageClassName: ssd
-                resources:
-                  requests:
-                    storage: 256Mi
-        - name: spool
-          ephemeral:
-            volumeClaimTemplate:
-              spec:
-                accessModes: [ReadWriteOnce]
-                storageClassName: ssd
-                resources:
-                  requests:
-                    storage: 256Mi
         - name: run
           emptyDir:
             medium: Memory
