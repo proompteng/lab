@@ -1,3 +1,4 @@
+import researchDetoastMigration from '../../migrations/0281_research_inference_detoast'
 import gepaEditorMigration from '../../migrations/0139_jev_gepa_editor'
 import structuredEditorMigration from '../../migrations/0138_jev_editor_structured_output'
 import jevEditorMigration from '../../migrations/0135_jev_editor_identity'
@@ -19,7 +20,8 @@ import {
   retainedReceiptFixture,
   streamFixture,
 } from './test-support'
-import { makeResearchStore, projectResearchExpenses, researchExpensePlan, verifyResearchReceipt } from './store'
+import { makeResearchStore, projectResearchExpenses, researchExpensePlan } from './store'
+import { verifyResearchReceipt } from './verify'
 import { makeResearchRunner } from './runner'
 import { makeTigerBeetleRequestClient } from '../tigerbeetle-client'
 
@@ -61,6 +63,7 @@ integration('research attempt durability with real PostgreSQL', () => {
         if (row === undefined) throw new Error('Missing retained registration')
         retainedBytes = row.payload
         yield* gepaEditorMigration
+        yield* researchDetoastMigration
       }),
     )
   })
@@ -78,6 +81,7 @@ integration('research attempt durability with real PostgreSQL', () => {
             yield* sql`SET LOCAL search_path TO ${sql(schema)}`
             yield* sql`CREATE FUNCTION reject_evidence_mutation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'immutable fixture'; END; $$`
             yield* migration
+            yield* researchDetoastMigration
             const store = makeResearchStore(sql)
             expect(yield* store.coverage).toEqual({
               unpriced: 0,
@@ -581,19 +585,21 @@ integration('research attempt durability with real PostgreSQL', () => {
             const sql = yield* PgClient.PgClient
             const store = makeResearchStore(sql)
             const runner = yield* makeResearchRunner(store, `${model.url}v1/chat/completions`)
-            const now = new Date().toISOString()
+            const startedAt = Date.now()
+            const now = new Date(startedAt).toISOString()
+            const deadlineAt = new Date(startedAt + 30_000).toISOString()
             const run = {
               ...editorFixture(),
               attempt: 2,
               studyHash: crypto.randomUUID().replaceAll('-', '').repeat(2),
               featureCutoff: now,
               registeredAt: now,
-              deadlineAt: new Date(Date.now() + 30_000).toISOString(),
+              deadlineAt,
               costBasis: {
                 ...editorFixture().costBasis,
                 sourceEvidenceHash: '4'.repeat(64),
-                effectiveFrom: '2026-01-01T00:00:00.000Z',
-                effectiveUntil: '2027-01-01T00:00:00.000Z',
+                effectiveFrom: now,
+                effectiveUntil: deadlineAt,
                 allocation: 'reserved-capacity-wall-time' as const,
                 picoUsdPerSecond: '1000000000',
               },

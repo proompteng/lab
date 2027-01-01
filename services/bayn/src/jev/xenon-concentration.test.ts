@@ -2,11 +2,13 @@ import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 
 import { quantityScale } from '../quantity'
+import { planXenonProtectiveBracket, type XenonPlannedEnterOrder } from '../strategy/xenon-intraday-core/signals'
 import { decideJevEntry } from './decision'
 import { entryCapacity } from './entry-capacity'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
 import { reproduceJevTradingSignalBatchEvidence, resolveXenonV59LiveSignalOptions } from './trading-signals'
-import { heldCovariance } from './xenon-concentration'
+import { heldCovariance, independentXenonChoices } from './xenon-concentration'
+import { v60PortfolioRiskPolicy } from './v47-equity-policy'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 import { selectFundedXenonBasket } from './xenon-basket'
 import { xenonTestSession } from './xenon-observed.test-support'
@@ -172,8 +174,8 @@ test('uses the next eligible independent core and ETF beside a pinned fill witho
     return Result.getOrThrow(decideJevEntry(batch.evidence, options))
   }
   const active = await decide()
-  expect(active.selectedSymbols).toEqual(['AMZN'])
-  expect(BigInt(active.exitPolicy.plans['AMZN']!.maximumQuantityAtoms)).toBeGreaterThan(0n)
+  expect(active.selectedSymbols).toEqual(['IWM'])
+  expect(BigInt(active.exitPolicy.plans['IWM']!.maximumQuantityAtoms)).toBeGreaterThan(0n)
   const faded = await decide('faded')
   expect(faded.selectedSymbols).toEqual(['IWM'])
   for (const reason of ['stopped', 'reentry'] as const) {
@@ -356,3 +358,56 @@ test('marginal covariance uses signed market value, completed common dates and b
   expect(compare(xenonHistory.with(3, { ...day, symbols: rest }))).toBeUndefined()
   expect(compare(xenonHistory.with(3, { ...day, symbols: { ...rest, MSFT: { ...stats, close: 50 } } }))).toBeUndefined()
 })
+
+test.each(['LONG', 'SHORT'] as const)(
+  'observed rolling caps held and newly admitted %s legs by cluster when peer correlation is unavailable',
+  (side) => {
+    const leg = (symbol: string): XenonPlannedEnterOrder => ({
+      action: 'ENTER',
+      symbol,
+      side,
+      tag: symbol === 'QQQ' ? 'P2_MID_ETF' : 'P2_MID_SEMI',
+      notionalUsd: 10_000,
+      notionalMicros: 10_000_000_000n,
+      stopPrice: side === 'LONG' ? 98.5 : 101.5,
+      maxHoldMinutes: 119,
+      bracketMicros: planXenonProtectiveBracket({
+        symbol,
+        side,
+        refPriceMicros: 100_000_000n,
+        stopBps: 150,
+        stopLimitSlippageBps: 25,
+        entryLimitSlippageBps: 10,
+        safetyTakeProfitBps: 450,
+      })!,
+    })
+    const smh = leg('SMH')
+    const nvda = leg('NVDA')
+    const qqq = leg('QQQ')
+    const input = {
+      choices: [[smh, qqq], [smh], [qqq]],
+      held: new Map([['NVDA', side]]),
+      policy: v60PortfolioRiskPolicy,
+      peers: null,
+      originatingMinute: 61,
+      observedQuality: () => 100n,
+    }
+    expect(independentXenonChoices(input)).toEqual([[qqq]])
+    expect(independentXenonChoices({ ...input, observedQuality: undefined })).toEqual(input.choices)
+    expect(
+      independentXenonChoices({
+        ...input,
+        held: new Map(),
+        choices: [
+          [smh, nvda],
+          [nvda, smh],
+          [smh, qqq],
+          [nvda, qqq],
+        ],
+      }),
+    ).toEqual([
+      [smh, qqq],
+      [nvda, qqq],
+    ])
+  },
+)

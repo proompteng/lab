@@ -3195,8 +3195,8 @@ describe('Kafka bootstrap and scoped consumption', () => {
   })
 
   test('platformaticProjectionTransport preserves rebalance/rejoin before join and keeps pending consistent across iterator.next', async () => {
-    const originalConsume = Consumer.prototype.consume
-    const originalClose = Consumer.prototype.close
+    const originalConsumeDescriptor = Object.getOwnPropertyDescriptor(Consumer.prototype, 'consume')
+    const originalCloseDescriptor = Object.getOwnPropertyDescriptor(Consumer.prototype, 'close')
     const fakeSource = Object.assign(
       new Readable({
         objectMode: true,
@@ -3206,11 +3206,13 @@ describe('Kafka bootstrap and scoped consumption', () => {
         offsetsToFetch: new Map<string, bigint>([['quotes:0', 1n]]),
       },
     )
+    let capturedConsumeOptions: { readonly maxWaitTime?: number } | undefined
     Consumer.prototype.consume = function (
       this: EventEmitter,
-      _options: unknown,
+      options: { readonly maxWaitTime?: number },
       callback?: (err: Error | null, stream: unknown) => void,
     ) {
+      capturedConsumeOptions = options
       // Emit rebalance and rejoin BEFORE any consumer:group:join event!
       this.emit('consumer:group:rebalance', { groupId: 'test' })
       this.emit('consumer:group:rejoin')
@@ -3229,6 +3231,7 @@ describe('Kafka bootstrap and scoped consumption', () => {
         (cause) => invalidations.push(cause),
         () => {},
       )
+      expect(capturedConsumeOptions?.maxWaitTime).toBe(25)
       expect(invalidations).toHaveLength(2)
       // Push one buffered message and verify drainedPositions stays undefined across iterator.next().
       fakeSource.push({
@@ -3265,8 +3268,10 @@ describe('Kafka bootstrap and scoped consumption', () => {
       await iter.return?.()
       await transport.close()
     } finally {
-      Consumer.prototype.consume = originalConsume
-      Consumer.prototype.close = originalClose
+      if (originalConsumeDescriptor !== undefined)
+        Object.defineProperty(Consumer.prototype, 'consume', originalConsumeDescriptor)
+      if (originalCloseDescriptor !== undefined)
+        Object.defineProperty(Consumer.prototype, 'close', originalCloseDescriptor)
     }
   })
 

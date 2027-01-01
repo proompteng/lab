@@ -247,8 +247,14 @@ spec:
             secretName: bayn-valkey-client-tls
             defaultMode: 288
         - name: tmp
-          emptyDir:
-            sizeLimit: 4Gi
+          ephemeral:
+            volumeClaimTemplate:
+              spec:
+                accessModes: [ReadWriteOnce]
+                storageClassName: ssd
+                resources:
+                  requests:
+                    storage: 5Gi
         - name: postgres-ca
           secret:
             secretName: bayn-db-ca

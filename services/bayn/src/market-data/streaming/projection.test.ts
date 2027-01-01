@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs'
 import { Result, Schema } from 'effect'
 import fc from 'fast-check'
 
-import { constructStreamingSnapshot } from './snapshot'
+import { constructStreamingSnapshot, inspectStreamingPricingQuote } from './snapshot'
 import { compactStreamingProjection } from './query-cut'
 import { hasObservedEntryFeature, selectStreamingInputs } from './inputs'
 import { KafkaBootstrapTimestampPolicy } from './bootstrap'
@@ -23,7 +23,14 @@ import {
   restoreKafkaTransportTimestamp,
 } from './transport-evidence'
 import { decodeRollingMarketFeature, featureBarContentHash } from '../features/contract'
-import { decodeRawMarketRecord, RawMarketEventKind, type KafkaMarketRecord, type StreamingUniverse } from './raw-events'
+import {
+  decodeRawMarketRecord,
+  RawMarketEventKind,
+  utf8KafkaRecordSha256,
+  type KafkaMarketRecord,
+  type StreamingUniverse,
+} from './raw-events'
+import { decodeKafkaTransportValue } from './kafka'
 import { intradayInstantNanos } from '../intraday/time'
 import {
   emptyStreamingProjection,
@@ -725,6 +732,80 @@ const cutFor = (projection: ReturnType<typeof incorporate>): KafkaProjectionCut 
   }
 }
 describe('verified streaming decision snapshot', () => {
+  test('only a decoded unrelated quote rejection is skipped throughout liquidation pricing and replay', () => {
+    const symbols = ['AAPL', 'MSFT']
+    const multiple = { ...universe, symbols, universeSymbolHash: sha256(symbols.join(',')) }
+    const liquidation = {
+      ...query,
+      universe: symbols,
+      universeSymbolHash: multiple.universeSymbolHash,
+      purpose: IntradaySnapshotPurpose.Liquidation,
+    }
+    const initial = incorporateMarketRecord(emptyStreamingProjection('test-epoch'), quote, multiple, end + 2000)
+    const futureQuote = (symbol: string, offset: number, payloadSymbol = symbol) =>
+      rawRecord('quotes', offset, end + 10_000, { S: payloadSymbol, bp: 230, ap: 231, bs: 100, as: 100 }, symbol)
+    const state = incorporateMarketRecord(initial, futureQuote('MSFT', 2), multiple, end + 2500)
+    const cut = cutFor(state)
+    const stale = { ...liquidation, observedAt: new Date(end + 5000).toISOString() }
+    expect(inspectStreamingPricingQuote(cut, stale, 60_000)).toMatchObject({
+      _tag: 'TransientStaleQuote',
+      symbol: 'AAPL',
+    })
+    expect(inspectStreamingPricingQuote(cut, liquidation, 60_000)).toEqual({ _tag: 'LoadSnapshot' })
+    const snapshot = Result.getOrThrow(constructStreamingSnapshot(cut, liquidation))
+    expect(Object.keys(snapshot.latestQuotes)).toEqual(['AAPL'])
+    const projection = Result.getOrThrow(compactStreamingProjection(cut, liquidation))
+    expect(Result.getOrThrow(constructStreamingSnapshot({ ...cut, projection }, liquidation))).toEqual(snapshot)
+    expect(
+      Result.getOrThrow(
+        reproduceStreamingSnapshot(snapshot.manifest, Result.getOrThrow(persistIntradayRecordRows(snapshot))),
+      ),
+    ).toEqual(snapshot)
+    for (const request of [
+      { ...liquidation, symbols },
+      { ...liquidation, purpose: IntradaySnapshotPurpose.EntryPricing },
+    ]) {
+      expect(constructStreamingSnapshot(cut, request)).toMatchObject({ _tag: 'Failure', failure: { reason: 'rows' } })
+    }
+    for (const record of [
+      futureQuote('AAPL', 3),
+      { ...futureQuote('MSFT', 3), value: '{' },
+      futureQuote('MSFT', 3, 'AAPL'),
+    ]) {
+      const blocked = cutFor(incorporateMarketRecord(state, record, multiple, end + 2600))
+      expect(inspectStreamingPricingQuote(blocked, stale, 60_000)).toEqual({ _tag: 'LoadSnapshot' })
+      expect(constructStreamingSnapshot(blocked, liquidation)).toMatchObject({
+        _tag: 'Failure',
+        failure: { reason: 'rows' },
+      })
+    }
+  })
+
+  test('batch pricing identifies the oldest transient quote only when every peer is observable and valid', () => {
+    const symbols = ['AAPL', 'MSFT']
+    const multiple = { ...universe, symbols, universeSymbolHash: sha256(symbols.join(',')) }
+    const liquidation = {
+      ...query,
+      symbols,
+      universe: symbols,
+      universeSymbolHash: multiple.universeSymbolHash,
+      observedAt: new Date(end + 6000).toISOString(),
+      purpose: IntradaySnapshotPurpose.Liquidation,
+    }
+    const aapl = incorporateMarketRecord(emptyStreamingProjection('test-epoch'), quote, multiple, end + 2000)
+    const inspect = (at: number, bp = 230, bs = 100) => {
+      const peer = rawRecord('quotes', 2, end + at, { bp, ap: 231, bs, as: 100 }, 'MSFT')
+      const cut = cutFor(incorporateMarketRecord(aapl, peer, multiple, end + 5500))
+      return inspectStreamingPricingQuote(cut, liquidation, 60_000)
+    }
+    expect(inspect(1000)).toMatchObject({ _tag: 'TransientStaleQuote', symbol: 'MSFT', quoteAgeMs: 5000 })
+    expect(inspect(3000)).toMatchObject({ _tag: 'TransientStaleQuote', symbol: 'AAPL', quoteAgeMs: 4000 })
+    expect(inspect(-54_000)).toEqual({ _tag: 'LoadSnapshot' })
+    expect(inspect(5000, 232)).toEqual({ _tag: 'LoadSnapshot' })
+    expect(inspect(5000, 0, 0)).toEqual({ _tag: 'LoadSnapshot' })
+    expect(inspect(6001)).toEqual({ _tag: 'LoadSnapshot' })
+  })
+
   test('unheld symbol quote eviction does not invalidate a retained held-symbol liquidation quote', () => {
     const symbols = ['AAPL', 'MSFT']
     const multiple = { ...universe, symbols, universeSymbolHash: sha256(symbols.join(',')) }
@@ -1757,5 +1838,50 @@ describe('streaming projection edge cases and adversarial invariants', () => {
     }
     expect(hasObservedEntryFeature(inWindowBarEvictState, multiQuery)).toBe(false)
     expect(Result.isFailure(constructStreamingSnapshot(cutFor(inWindowBarEvictState), multiQuery))).toBe(true)
+  })
+
+  test('reuses transport rawValueSha256 for valid UTF-8 market records and falls back on missing or replacement UTF-8', () => {
+    const bar = rawRecord('bars', 1, end - 60_000, { o: 129, h: 132, l: 128, c: 131, v: 100, vw: 130, n: 5 })
+    const quote = rawRecord('quotes', 2, end + 1_000, { bp: 131, ap: 132, bs: 100, as: 100 })
+    const trade = rawRecord('trades', 3, end + 1_000, { p: 131.5, s: 50 })
+
+    // Precomputed transport rawValueSha256 produces byte-for-byte identical recordHash as cold hashing.
+    const withTransportHash = (record: KafkaMarketRecord): KafkaMarketRecord => ({
+      ...record,
+      ...decodeKafkaTransportValue(Buffer.from(record.value, 'utf-8'), true),
+    })
+
+    let cold = emptyStreamingProjection('cold')
+    let warm = emptyStreamingProjection('warm')
+    for (const record of [bar, quote, trade, featureRecord]) {
+      cold = incorporateMarketRecord(cold, record, universe, end + 3_000)
+      warm = incorporateMarketRecord(warm, withTransportHash(record), universe, end + 3_000)
+    }
+
+    expect(warm.bars.get('AAPL')?.[0]?.recordHash).toBe(cold.bars.get('AAPL')?.[0]?.recordHash)
+    expect(warm.quotes.get('AAPL')?.recordHash).toBe(cold.quotes.get('AAPL')?.recordHash)
+    expect(warm.trades.get('AAPL')?.recordHash).toBe(cold.trades.get('AAPL')?.recordHash)
+    expect(warm.features.get('AAPL')?.[0]?.recordHash).toBe(cold.features.get('AAPL')?.[0]?.recordHash)
+
+    // Verify fast-path reuse vs safe fallbacks directly on utf8KafkaRecordSha256.
+    const sentinel = 'a'.repeat(64)
+    expect(utf8KafkaRecordSha256({ ...quote, rawValueSha256: sentinel })).toBe(sentinel)
+    expect(utf8KafkaRecordSha256({ ...quote, rawValueSha256: null })).toBe(sha256(quote.value))
+    expect(utf8KafkaRecordSha256({ ...quote, rawValueSha256: undefined })).toBe(sha256(quote.value))
+    expect(utf8KafkaRecordSha256({ ...quote, rawValueSha256: 'not-a-sha256' })).toBe(sha256(quote.value))
+
+    // Invalid UTF-8 bytes decoded to U+FFFD must NOT reuse raw-byte hash because sha256(rawBytes) !== sha256(value).
+    const invalidUtf8 = decodeKafkaTransportValue(Buffer.from([0x80]), true)
+    expect(invalidUtf8.value).toBe('\uFFFD')
+    expect(invalidUtf8.rawValueSha256).not.toBe(sha256(invalidUtf8.value))
+    expect(
+      utf8KafkaRecordSha256({
+        topic: universe.topics.quotes,
+        partition: 0,
+        offset: '99',
+        value: invalidUtf8.value,
+        rawValueSha256: invalidUtf8.rawValueSha256,
+      }),
+    ).toBe(sha256(invalidUtf8.value))
   })
 })

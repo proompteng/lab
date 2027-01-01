@@ -85,6 +85,9 @@ export const recoveryFirstCycleNextDelayMs = (input: {
     : Math.min(cadence, Math.max(mutationConsistencyDelayMs, input.postMutationDelayMs))
 }
 
+/** Pending protective-order cancellations block liquidation until the broker confirms cancellation. */
+const protectionCancelConfirmationIntervalMs = 500
+
 /** Protection reconciliation remains bounded even when its source stops publishing. */
 export const executionEvidenceContinuationDelayMs = (
   result: CycleRunResult,
@@ -96,11 +99,16 @@ export const executionEvidenceContinuationDelayMs = (
     result.action !== 'WAITING' ||
     (result.waitReason !== 'CLOSE_QUOTE_PENDING' &&
       result.waitReason !== 'JEV_POSITION_AWAITING_RECONCILIATION' &&
+      result.waitReason !== 'PROTECTION_CANCEL_PENDING' &&
       result.waitReason !== 'PROTECTION_PUBLICATION_PENDING')
   )
     return undefined
   const remainingMs = Date.parse(result.cycle.window.executionCloseAt) - Date.parse(observedAt)
-  return remainingMs > 0 ? Math.min(positionProtectionIntervalMs, normalDelayMs, remainingMs) : undefined
+  const cadenceMs =
+    result.waitReason === 'PROTECTION_CANCEL_PENDING'
+      ? protectionCancelConfirmationIntervalMs
+      : positionProtectionIntervalMs
+  return remainingMs > 0 ? Math.min(cadenceMs, normalDelayMs, remainingMs) : undefined
 }
 
 /** The expired attempt has ended; the next pass must revalidate a distinct attempt before the unchanged cutoff. */
@@ -269,16 +277,6 @@ export const computeExecutionAdvanceDeadline = (
             add(availableAtMs, ExecutionDeadlineReason.Eligibility)
           }
         }
-        if ('concurrentAdmissionWakeAt' in result && typeof result.concurrentAdmissionWakeAt === 'string') {
-          const wakeAtMs = Date.parse(result.concurrentAdmissionWakeAt)
-          if (
-            Number.isSafeInteger(wakeAtMs) &&
-            wakeAtMs > now &&
-            wakeAtMs < Date.parse(cycle.window.submissionCutoffAt)
-          ) {
-            add(wakeAtMs, ExecutionDeadlineReason.Eligibility)
-          }
-        }
         if (result.entryExpiryDueAt !== undefined) {
           const entryExpiryMs = Date.parse(result.entryExpiryDueAt)
           const resultObservedMs = Date.parse(result.observedAt)
@@ -292,6 +290,22 @@ export const computeExecutionAdvanceDeadline = (
         }
         const protection = protectionContinuationDelayMs(result, observedAt)
         if (protection !== undefined) after(protection, ExecutionDeadlineReason.Protection)
+        if ('concurrentAdmissionWakeAt' in result && typeof result.concurrentAdmissionWakeAt === 'string') {
+          const wakeAtMs = Date.parse(result.concurrentAdmissionWakeAt)
+          // A held pass can cross a checkpoint before deadline selection. Catch up within one protection tick.
+          // A fresh pass observed at or after that boundary cannot rearm it. Protection wins ties above.
+          const justCrossed =
+            result.waitReason === 'JEV_POSITION_HELD' &&
+            Date.parse(result.observedAt) < wakeAtMs &&
+            now - wakeAtMs < positionProtectionIntervalMs
+          if (
+            Number.isSafeInteger(wakeAtMs) &&
+            (wakeAtMs > now || justCrossed) &&
+            Math.max(wakeAtMs, now + 1) < Date.parse(cycle.window.submissionCutoffAt)
+          ) {
+            add(wakeAtMs, ExecutionDeadlineReason.Eligibility)
+          }
+        }
         if (bound) {
           const closeStartAt =
             closeAt -
@@ -314,6 +328,7 @@ export const computeExecutionAdvanceDeadline = (
           reason === 'CLOSE_MARKET_DATA_UNAVAILABLE' ||
           (reason !== undefined && reason.startsWith('PROTECTION_'))
         )
+          // The session-bounded protection wake above may be earlier. Keep ordinary recovery after close.
           after(positionProtectionIntervalMs, ExecutionDeadlineReason.Protection)
         if (reason === 'POST_MUTATION_RECONCILIATION')
           after(advanced.nextDelayMs ?? mutationConsistencyDelayMs, ExecutionDeadlineReason.FinancialFreshness)

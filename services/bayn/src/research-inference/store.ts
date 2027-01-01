@@ -1,8 +1,7 @@
-import { makeResearchStreamDecoder, verifyOpenCodeEvidence } from './client'
 import type { PgClient } from '@effect/sql-pg'
 import { Effect, Result, Schema } from 'effect'
 
-import { canonicalHashV1Result, sha256 } from '../hash'
+import { canonicalHashV1Result } from '../hash'
 import { inferenceExpensePosting } from '../inference-expense'
 import { postInferenceExpenses } from '../inference-expense-journal'
 import { strictParseOptions } from '../schemas'
@@ -11,93 +10,12 @@ import {
   decodeResearchRun,
   decodeRetainedResearchRun,
   hashResearch,
-  parseResearchOutput,
   ResearchError,
-  ResearchReceiptSchema,
-  researchRequest,
-  researchServingIdentity,
-  maximumResearchStreamBytes,
-  sealResearchReceipt,
   type ResearchReceipt,
   type ResearchRun,
   type RetainedResearchRun,
 } from './contract'
-
-export const verifyResearchReceipt = (run: RetainedResearchRun, input: unknown) =>
-  Result.gen(function* () {
-    const receipt = yield* Schema.decodeUnknownResult(
-      ResearchReceiptSchema,
-      strictParseOptions,
-    )(input).pipe(Result.mapError((cause) => new ResearchError({ message: 'Research receipt is malformed', cause })))
-    const {
-      receiptHash,
-      costPicoUsd: _cost,
-      schemaVersion: _version,
-      qualification: _qualification,
-      ...material
-    } = receipt
-    const expected = yield* sealResearchReceipt(run, material)
-    if (
-      receipt.costPicoUsd !== expected.costPicoUsd ||
-      receipt.responseHash !==
-        (receipt.responseBase64 === '' ? null : sha256(Buffer.from(receipt.responseBase64, 'base64'))) ||
-      receiptHash !== expected.receiptHash ||
-      receipt.runId !== (yield* hashResearch(run)) ||
-      receipt.requestHash !== (yield* hashResearch(researchRequest(run))) ||
-      receipt.completedAtMs < receipt.startedAtMs
-    )
-      return yield* Result.fail(
-        new ResearchError({ message: 'Research receipt differs from its immutable run or cost basis' }),
-      )
-    if (
-      receipt.outcome === 'COMPLETE' &&
-      (receipt.httpStatus !== 200 ||
-        (yield* hashResearch(receipt.servingIdentity)) !== (yield* hashResearch(researchServingIdentity(run.policy))) ||
-        receipt.firstTokenAtMs === null ||
-        receipt.firstTokenAtMs < receipt.startedAtMs ||
-        receipt.firstTokenAtMs > receipt.completedAtMs ||
-        receipt.startedAtMs < Date.parse(run.featureCutoff) ||
-        receipt.completedAtMs >= Date.parse(run.deadlineAt) ||
-        receipt.usage === null ||
-        receipt.usage.total_tokens !== receipt.usage.prompt_tokens + receipt.usage.completion_tokens)
-    )
-      return yield* Result.fail(
-        new ResearchError({ message: 'Complete research receipt lacks valid timing, serving or usage evidence' }),
-      )
-    if (Buffer.from(receipt.responseBase64, 'base64').length > maximumResearchStreamBytes)
-      return yield* Result.fail(new ResearchError({ message: 'Research response bytes exceed the serving bound' }))
-    if (receipt.outcome === 'COMPLETE') {
-      yield* verifyOpenCodeEvidence(run, receipt.harnessEvidence, receipt.startedAtMs)
-      if (
-        'harness' in run.policy &&
-        (receipt.workerSourceRevision === null ||
-          receipt.harnessEvidence === undefined ||
-          receipt.harnessEvidence.firstTokenAtMs !== receipt.firstTokenAtMs)
-      )
-        return yield* Result.fail(
-          new ResearchError({ message: 'OpenCode receipt lacks worker source or matching provider timing evidence' }),
-        )
-      const stream = makeResearchStreamDecoder(run)
-      yield* stream.push(Buffer.from(receipt.responseBase64, 'base64'), receipt.startedAtMs)
-      yield* stream.complete()
-      if (
-        JSON.stringify(stream.snapshot().usage) !== JSON.stringify(receipt.usage) ||
-        stream.snapshot().responseText !== receipt.responseText ||
-        stream.snapshot().serverRequestId !== receipt.serverRequestId
-      )
-        return yield* Result.fail(
-          new ResearchError({ message: 'Research stream differs from retained usage or output' }),
-        )
-    }
-    if (
-      receipt.outcome === 'COMPLETE' &&
-      JSON.stringify(receipt.instructions) !== JSON.stringify(yield* parseResearchOutput(run, receipt.responseText))
-    )
-      return yield* Result.fail(
-        new ResearchError({ message: 'Research receipt instructions differ from its retained response' }),
-      )
-    return receipt
-  })
+import { verifyResearchReceipt } from './verify'
 
 export const researchExpensePlan = (run: RetainedResearchRun, input: unknown) =>
   Result.gen(function* () {
@@ -148,7 +66,7 @@ export const makeResearchStore = (sql: PgClient.PgClient) => {
         return yield* new ResearchError({ message: 'Retained research receipt conflicts' })
     })
   const pending =
-    sql`SELECT run.payload AS run, receipt.payload AS receipt FROM research_inference_receipts receipt JOIN research_inference_runs run USING (run_id) WHERE receipt.verified_at IS NULL AND receipt.payload->>'costPicoUsd' IS NOT NULL ORDER BY receipt.run_id LIMIT 16`.pipe(
+    sql`SELECT run.payload AS run, receipt.payload AS receipt FROM research_inference_receipts receipt JOIN research_inference_runs run USING (run_id) WHERE receipt.verified_at IS NULL AND receipt.has_cost_pico_usd ORDER BY receipt.run_id LIMIT 16`.pipe(
       Effect.flatMap(Schema.decodeUnknownEffect(PendingRows)),
     )
   const acknowledge = (runId: string) =>
@@ -157,7 +75,7 @@ export const makeResearchStore = (sql: PgClient.PgClient) => {
     )
   const continuation = sql`SELECT EXISTS (
     SELECT 1 FROM research_inference_receipts
-    WHERE verified_at IS NULL AND payload->>'costPicoUsd' IS NOT NULL
+    WHERE verified_at IS NULL AND has_cost_pico_usd
   ) AS pending, NULL::text AS "nextWakeAt"`.pipe(
     Effect.flatMap(
       Schema.decodeUnknownEffect(
@@ -168,29 +86,29 @@ export const makeResearchStore = (sql: PgClient.PgClient) => {
     Effect.map(([row]) => row),
   )
   const coverage = sql`WITH costs AS MATERIALIZED (
-      SELECT run_id, created_at, verified_at, payload->>'schemaVersion' AS schema_version,
-        payload->>'costPicoUsd' AS cost, payload->>'outcome' AS outcome
+      SELECT run_id, created_at, verified_at, schema_version,
+        has_cost_pico_usd, outcome
       FROM research_inference_receipts
     )
     SELECT
-    count(*) FILTER (WHERE cost IS NULL)::int AS unpriced,
-    count(*) FILTER (WHERE cost IS NULL AND outcome = 'COMPLETE' AND run.run_id IS NOT NULL
-      AND run.payload->>'costBasis' IS NULL)::int AS unallocated,
-    count(*) FILTER (WHERE cost IS NULL AND outcome IN ('REJECTED', 'EXPIRED', 'AMBIGUOUS', 'UNAVAILABLE'))::int AS unsuccessful,
-    count(*) FILTER (WHERE verified_at IS NOT NULL AND cost IS NOT NULL)::int AS verified,
-    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND verified_at IS NOT NULL AND cost IS NOT NULL)::int AS "activeVerified",
-    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND verified_at IS NULL AND cost IS NOT NULL)::int AS "activePending",
-    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND cost IS NULL)::int AS "activeUnpriced",
-    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND cost IS NULL AND outcome = 'COMPLETE' AND run.run_id IS NOT NULL
-      AND run.payload->>'costBasis' IS NULL)::int AS "activeUnallocated",
-    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND cost IS NULL AND outcome IN ('REJECTED', 'EXPIRED', 'AMBIGUOUS', 'UNAVAILABLE'))::int AS "activeUnsuccessful",
-    COALESCE(extract(epoch FROM max(costs.created_at) FILTER (WHERE cost IS NULL)), 0)::double precision AS "lastUnpriced",
-    count(*) FILTER (WHERE verified_at IS NULL AND cost IS NOT NULL)::int AS pending,
+    count(*) FILTER (WHERE NOT has_cost_pico_usd)::int AS unpriced,
+    count(*) FILTER (WHERE NOT has_cost_pico_usd AND outcome = 'COMPLETE' AND run.run_id IS NOT NULL
+      AND NOT run.has_cost_basis)::int AS unallocated,
+    count(*) FILTER (WHERE NOT has_cost_pico_usd AND outcome IN ('REJECTED', 'EXPIRED', 'AMBIGUOUS', 'UNAVAILABLE'))::int AS unsuccessful,
+    count(*) FILTER (WHERE verified_at IS NOT NULL AND has_cost_pico_usd)::int AS verified,
+    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND verified_at IS NOT NULL AND has_cost_pico_usd)::int AS "activeVerified",
+    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND verified_at IS NULL AND has_cost_pico_usd)::int AS "activePending",
+    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND NOT has_cost_pico_usd)::int AS "activeUnpriced",
+    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND NOT has_cost_pico_usd AND outcome = 'COMPLETE' AND run.run_id IS NOT NULL
+      AND NOT run.has_cost_basis)::int AS "activeUnallocated",
+    count(*) FILTER (WHERE schema_version = 'bayn.research-receipt.v2' AND NOT has_cost_pico_usd AND outcome IN ('REJECTED', 'EXPIRED', 'AMBIGUOUS', 'UNAVAILABLE'))::int AS "activeUnsuccessful",
+    COALESCE(extract(epoch FROM max(costs.created_at) FILTER (WHERE NOT has_cost_pico_usd)), 0)::double precision AS "lastUnpriced",
+    count(*) FILTER (WHERE verified_at IS NULL AND has_cost_pico_usd)::int AS pending,
     COALESCE(max(extract(epoch FROM statement_timestamp() - costs.created_at))
-      FILTER (WHERE verified_at IS NULL AND cost IS NOT NULL), 0)::double precision AS lag,
+      FILTER (WHERE verified_at IS NULL AND has_cost_pico_usd), 0)::double precision AS lag,
     (SELECT count(*)::int FROM research_inference_runs r WHERE claimed_at < statement_timestamp() - interval '180 seconds' AND NOT EXISTS (SELECT 1 FROM research_inference_receipts c WHERE c.run_id = r.run_id)) AS ambiguous
     FROM costs LEFT JOIN research_inference_runs run
-      ON run.run_id = costs.run_id AND cost IS NULL AND outcome = 'COMPLETE'
+      ON run.run_id = costs.run_id AND NOT has_cost_pico_usd AND outcome = 'COMPLETE'
   `.pipe(
     Effect.flatMap(
       Schema.decodeUnknownEffect(

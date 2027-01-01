@@ -19,6 +19,7 @@ import {
   makeJevExitAdviceEvaluationReceipt,
   makeJevExitAdviceEvaluationRequest,
   makeJevExitAdviceResolution,
+  recheckJevExitAdviceActionableZone,
   resolveJevExitAdviceCheckpointSlot,
   verifyJevExitAdviceTrigger,
 } from './exit-advice'
@@ -181,21 +182,35 @@ describe('Jev exit advice questions and policy', () => {
     expect(JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION).toBe(12)
   })
 
-  test('resolveJevExitAdviceCheckpointSlot returns every completed post-fill minute starting at minute 5', () => {
+  test('resolveJevExitAdviceCheckpointSlot binds to jevSignalWindowEndMs with decisionDelaySeconds', () => {
     const fillAt = '2026-12-30T14:31:05.000Z'
-    expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T14:36:10.000Z')).toBeNull()
-    expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T14:37:10.000Z')).toEqual({
+    const delay = v60.decisionDelaySeconds
+    expect(delay).toBe(1)
+    expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T14:36:10.000Z', delay)).toBeNull()
+    expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T14:37:00.420Z', delay)).toBeNull()
+    expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T14:37:01.000Z', delay)).toEqual({
       checkpointMinute: 5,
       checkpointMinuteEndAt: '2026-12-30T14:37:00.000Z',
+      availableAt: '2026-12-30T14:37:01.000Z',
     })
-    expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T14:40:59.000Z')).toEqual({
+    expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T14:40:59.000Z', delay)).toEqual({
       checkpointMinute: 8,
       checkpointMinuteEndAt: '2026-12-30T14:40:00.000Z',
+      availableAt: '2026-12-30T14:40:01.000Z',
     })
-    expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T14:47:10.000Z')).toEqual({
-      checkpointMinute: 15,
-      checkpointMinuteEndAt: '2026-12-30T14:47:00.000Z',
+    // Dec 30 INTC replay case: 15:51:00.420Z with 1s delay MUST floor to 15:50:00Z, not 15:51:00Z.
+    expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T15:51:00.420Z', delay)).toEqual({
+      checkpointMinute: 78,
+      checkpointMinuteEndAt: '2026-12-30T15:50:00.000Z',
+      availableAt: '2026-12-30T15:50:01.000Z',
     })
+    expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T15:51:01.000Z', delay)).toEqual({
+      checkpointMinute: 79,
+      checkpointMinuteEndAt: '2026-12-30T15:51:00.000Z',
+      availableAt: '2026-12-30T15:51:01.000Z',
+    })
+    expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T15:51:01.000Z', -1)).toBeNull()
+    expect(resolveJevExitAdviceCheckpointSlot(fillAt, '2026-12-30T15:51:01.000Z', Number.NaN)).toBeNull()
   })
 
   test('progressive cooldown spans the hold window and enforces the 12-call hard cap', () => {
@@ -552,6 +567,7 @@ describe('Jev exit advice fact computation and truth table', () => {
           positionSide: facts.positionSide,
           firstFillOccurredAt: fillAt,
           exitObservedAt: '2026-09-04T14:47:10.400Z',
+          decisionDelaySeconds: v60.decisionDelaySeconds,
           inferenceValidityMs: v60.inferenceValidityMs,
           advice,
         }),
@@ -568,6 +584,7 @@ describe('Jev exit advice fact computation and truth table', () => {
           positionSide: facts.positionSide,
           firstFillOccurredAt: fillAt,
           exitObservedAt: '2026-09-04T14:47:10.400Z',
+          decisionDelaySeconds: v60.decisionDelaySeconds,
           inferenceValidityMs: v60.inferenceValidityMs,
           advice: { ...advice, receiptHash: 'f'.repeat(64) },
         }),
@@ -584,6 +601,7 @@ describe('Jev exit advice fact computation and truth table', () => {
           positionSide: facts.positionSide,
           firstFillOccurredAt: fillAt,
           exitObservedAt: '2026-09-04T14:47:10.200Z',
+          decisionDelaySeconds: v60.decisionDelaySeconds,
           inferenceValidityMs: v60.inferenceValidityMs,
           advice,
         }),
@@ -600,6 +618,7 @@ describe('Jev exit advice fact computation and truth table', () => {
           positionSide: facts.positionSide,
           firstFillOccurredAt: fillAt,
           exitObservedAt: '2026-09-04T14:47:10.400Z',
+          decisionDelaySeconds: v60.decisionDelaySeconds,
           inferenceValidityMs: v60.inferenceValidityMs,
           advice: {
             ...advice,
@@ -620,6 +639,7 @@ describe('Jev exit advice fact computation and truth table', () => {
           positionSide: facts.positionSide,
           firstFillOccurredAt: fillAt,
           exitObservedAt: '2026-09-04T14:47:10.400Z',
+          decisionDelaySeconds: v60.decisionDelaySeconds,
           inferenceValidityMs: v60.inferenceValidityMs,
           advice: {
             ...advice,
@@ -644,6 +664,7 @@ describe('Jev exit advice fact computation and truth table', () => {
           positionSide: facts.positionSide,
           firstFillOccurredAt: fillAt,
           exitObservedAt: '2026-09-04T14:47:10.400Z',
+          decisionDelaySeconds: v60.decisionDelaySeconds,
           inferenceValidityMs: v60.inferenceValidityMs,
           advice: {
             ...advice,
@@ -652,6 +673,23 @@ describe('Jev exit advice fact computation and truth table', () => {
               marketEvidence: { ...facts.marketEvidence, peerRecentReversal: 'REVERSING' },
             },
           },
+        }),
+      ),
+    ).toBe(true)
+
+    // Premature checkpoint minute within decisionDelaySeconds (14:47:00.420Z vs 14:47:00Z + 1s) -> must fail
+    expect(
+      Result.isFailure(
+        verifyJevExitAdviceTrigger({
+          cycleId,
+          entryDecisionHash: native.portfolio.entryDecisionHash,
+          symbol,
+          positionSide: facts.positionSide,
+          firstFillOccurredAt: fillAt,
+          exitObservedAt: '2026-09-04T14:47:10.400Z',
+          decisionDelaySeconds: v60.decisionDelaySeconds,
+          inferenceValidityMs: v60.inferenceValidityMs,
+          advice: { ...advice, factsObservedAt: '2026-09-04T14:47:00.420Z' },
         }),
       ),
     ).toBe(true)
@@ -916,5 +954,83 @@ describe('Jev exit advice fact computation and truth table', () => {
     expect(exitAdviceStillApplies(activeFacts, activeQuote)).toBe(true)
     expect(exitAdviceStillApplies(activeFacts, makeQuote(symbol, px(55) - 0.01, px(55) + 0.01, at))).toBe(false)
     expect(exitAdviceStillApplies(activeFacts, makeQuote(symbol, px(36) - 0.01, px(36) + 0.01, at))).toBe(false)
+  })
+
+  test('recheckJevExitAdviceActionableZone matches withMarketContext across reversals, stalls, and thin/wide quotes', () => {
+    const winnerSummary = {
+      postFillBarCount: 16,
+      reachedSustainedWinner30bp: true,
+      effectivePeakNetBps: 40,
+      barConfirmedGivebackBps: 18,
+      failedConfirmedByBars: false,
+      estimatedRoundTripFeeBps: 2,
+    }
+    expect(
+      recheckJevExitAdviceActionableZone(winnerSummary, {
+        netUnrealizedBps: 30,
+        elapsedHoldMinutes: 16,
+        spreadCondition: 'TIGHT',
+        depthCondition: 'DEEP',
+      }),
+    ).toBe('NEUTRAL')
+    expect(
+      recheckJevExitAdviceActionableZone(winnerSummary, {
+        netUnrealizedBps: 22,
+        elapsedHoldMinutes: 16,
+        spreadCondition: 'TIGHT',
+        depthCondition: 'DEEP',
+      }),
+    ).toBe('SUSTAINED_WINNER')
+    expect(
+      recheckJevExitAdviceActionableZone(
+        { ...winnerSummary, barConfirmedGivebackBps: 12 },
+        { netUnrealizedBps: 22, elapsedHoldMinutes: 16, spreadCondition: 'TIGHT', depthCondition: 'THIN' },
+      ),
+    ).toBe('NEUTRAL')
+    expect(
+      recheckJevExitAdviceActionableZone(winnerSummary, {
+        netUnrealizedBps: 22,
+        elapsedHoldMinutes: 16,
+        spreadCondition: 'WIDE',
+        depthCondition: 'DEEP',
+      }),
+    ).toBe('SUSTAINED_WINNER')
+
+    const stallSummary = {
+      postFillBarCount: 15,
+      reachedSustainedWinner30bp: false,
+      effectivePeakNetBps: 4,
+      barConfirmedGivebackBps: 6,
+      failedConfirmedByBars: true,
+      estimatedRoundTripFeeBps: 2,
+    }
+    expect(
+      recheckJevExitAdviceActionableZone(stallSummary, {
+        netUnrealizedBps: -3,
+        elapsedHoldMinutes: 14.9,
+        spreadCondition: 'TIGHT',
+        depthCondition: 'DEEP',
+      }),
+    ).toBe('NEUTRAL')
+    expect(
+      recheckJevExitAdviceActionableZone(stallSummary, {
+        netUnrealizedBps: -3,
+        elapsedHoldMinutes: 15.1,
+        spreadCondition: 'TIGHT',
+        depthCondition: 'DEEP',
+      }),
+    ).toBe('FAILED_TRADE')
+    expect(
+      recheckJevExitAdviceActionableZone(
+        { ...stallSummary, failedConfirmedByBars: false },
+        { netUnrealizedBps: -15, elapsedHoldMinutes: 16, spreadCondition: 'WIDE', depthCondition: 'DEEP' },
+      ),
+    ).toBe('NEUTRAL')
+    expect(
+      recheckJevExitAdviceActionableZone(
+        { ...stallSummary, failedConfirmedByBars: true },
+        { netUnrealizedBps: -15, elapsedHoldMinutes: 16, spreadCondition: 'WIDE', depthCondition: 'DEEP' },
+      ),
+    ).toBe('FAILED_TRADE')
   })
 })

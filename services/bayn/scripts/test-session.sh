@@ -28,7 +28,6 @@ scenario() (
   export BAYN_REPLAY_END_MS BAYN_REPLAY_OFFSET_SECONDS
   BAYN_REPLAY_END_MS=$(( ($(date -u -d '2026-12-22 14:30:00' +%s) + ($2 + 1)*60)*1000 ))
   BAYN_REPLAY_OFFSET_SECONDS=$(( BAYN_REPLAY_END_MS / 1000 - $(date +%s) - $3 ))
-  export LD_PRELOAD="$dir/clock.so"
   # Flink and the WebSocket producer share the runner with the timed execution
   # path. Let the controller consume published events before more fixture work.
   nice -n 12 bash "$feed" >"$dir/feed.log" 2>&1 &
@@ -42,7 +41,7 @@ scenario() (
     wait "$producer" || true
   ' EXIT
   trap 'exit 143' TERM INT
-  timeout "$(($3 + 35))s" node "$dir/session.mjs"
+  LD_PRELOAD="$dir/clock.so" timeout "$(($3 + 35))s" node "$dir/session.mjs"
   kill -0 "$producer"
 )
 # The late feed first replays 300 minutes of bars through both Flink jobs.

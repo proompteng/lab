@@ -7,7 +7,7 @@ import {
   ResearchError,
   ResearchReceiptSchema,
 } from './contract'
-import { verifyResearchReceipt } from './store'
+import { verifyResearchReceipt } from './verify'
 import { approveResearchRun } from './approval'
 
 export const submitResearch = Effect.fn('bayn.research.submit')(

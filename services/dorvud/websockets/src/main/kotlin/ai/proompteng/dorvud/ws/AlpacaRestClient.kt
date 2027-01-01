@@ -167,16 +167,15 @@ internal class AlpacaRestClient(
         if (dispatched) recordTransportFailure()
         throw error
       } finally {
-        if (dispatched || activeProbe != null) {
+        val completedProbe = activeProbe
+        if (completedProbe != null) {
           withContext(NonCancellable) {
-            val completedProbe = activeProbe
             requests.withLock {
-              if (dispatched) pacingUntilMs = maxOf(pacingUntilMs, nowMs() + 500)
-              if (completedProbe != null && recoveryProbeDone === completedProbe) {
+              if (recoveryProbeDone === completedProbe) {
                 recoveryProbeDone = null
               }
             }
-            completedProbe?.complete(Unit)
+            completedProbe.complete(Unit)
           }
         }
       }

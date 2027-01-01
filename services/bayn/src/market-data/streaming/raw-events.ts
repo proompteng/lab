@@ -10,6 +10,7 @@ import {
 import { intradayEquityClockSession, isCanonicalIntradaySecond } from '../intraday/time'
 import type { IntradayBar, IntradayQuote, IntradayTrade } from '../intraday/model'
 import { nativePayloadCanonicalJson } from '../native-json'
+import { sha256 } from '../../hash'
 import { instrumentMarket, MarketKind } from '../../instruments'
 import { Sha256Schema, StrictNonEmptyStringSchema, SymbolSchema } from '../../schemas'
 import { parseUtcMillis } from '../../time'
@@ -34,7 +35,22 @@ export interface KafkaMarketRecord {
   readonly partition: number
   readonly offset: string
   readonly value: string
+  readonly rawValueSha256?: string | null | undefined
 }
+
+const sha256HexPattern = /^[0-9a-f]{64}$/
+
+/**
+ * Reuse transport-computed SHA-256 of raw UTF-8 Kafka payload bytes when present and lossless.
+ * Falls back to hashing `record.value` whenever raw identity was not captured or UTF-8 decoding
+ * introduced U+FFFD replacement characters. Do not use on base64-encoded binary topics.
+ */
+export const utf8KafkaRecordSha256 = (record: KafkaMarketRecord): string =>
+  typeof record.rawValueSha256 === 'string' &&
+  sha256HexPattern.test(record.rawValueSha256) &&
+  !record.value.includes('\uFFFD')
+    ? record.rawValueSha256
+    : sha256(record.value)
 export const MarketSourceSchema = Schema.Struct({
   universeId: StrictNonEmptyStringSchema,
   universeSymbolHash: Sha256Schema,
@@ -137,6 +153,7 @@ const BarPayloadSchema = Schema.Struct({
   t: Schema.String,
 })
 const QuotePayloadSchema = Schema.Struct({
+  S: Schema.optionalKey(Schema.String),
   bp: Schema.Finite,
   bs: Schema.Finite,
   ap: Schema.Finite,
@@ -340,6 +357,8 @@ export const decodeRawMarketRecord = (
         const payload = yield* decodeQuotePayload(envelope.payload).pipe(
           Result.mapError((cause) => fail('invalid raw quote', cause)),
         )
+        if (payload.S !== undefined && payload.S !== envelope.symbol)
+          return yield* Result.fail(fail('quote payload symbol differs from envelope'))
         if (payload.t !== envelope.eventTs && (yield* canonicalRawTimestamp(payload.t)) !== eventAt)
           return yield* Result.fail(fail('quote payload timestamp differs from envelope'))
         if (

@@ -218,85 +218,94 @@ export const makeBrokerEventInterpreter = (
     brokerOrderIds.length === 0
       ? Effect.succeed([])
       : sql<Record<string, unknown>>`
-          WITH ranked_orders AS (
+          SELECT
+            latest.event_id, latest.content_hash, latest.broker_order_id,
+            latest.source_event_id, latest.source_sequence, latest.broker_updated_at
+          FROM (SELECT DISTINCT unnest(${brokerOrderIds}::text[]) AS broker_order_id) AS target
+          CROSS JOIN LATERAL (
             SELECT
-              observed_order.event_id,
+              event.event_id,
+              event.normalized_content_hash AS content_hash,
               observed_order.broker_order_id,
-              observed_order.broker_updated_at,
-              dense_rank() OVER (
-                PARTITION BY observed_order.broker_order_id
-                ORDER BY observed_order.broker_updated_at COLLATE "C" DESC
-              ) AS version_rank
-            FROM orders AS observed_order
-            WHERE observed_order.account_id = ${accountId}
-              AND observed_order.broker_order_id = ANY(${brokerOrderIds}::text[])
-          )
-          SELECT DISTINCT ON (observed_order.broker_order_id)
-            event.event_id, event.normalized_content_hash AS content_hash,
-            observed_order.broker_order_id, event.source_event_id,
-            event.source_sequence::text AS source_sequence, observed_order.broker_updated_at
-          FROM ranked_orders AS observed_order
-          JOIN broker_events AS event ON event.event_id = observed_order.event_id
-          WHERE observed_order.version_rank = 1
-            AND event.broker = ${broker}
-            AND event.account_id = ${accountId}
-            AND event.event_kind = 'ORDER'
-          ORDER BY observed_order.broker_order_id, observed_order.broker_updated_at COLLATE "C" DESC,
-            event.source_sequence DESC, event.event_id COLLATE "C" DESC
+              event.source_event_id,
+              event.source_sequence::text AS source_sequence,
+              observed_order.broker_updated_at
+            FROM (
+              SELECT event_id, broker_order_id, broker_updated_at
+              FROM orders
+              WHERE account_id = ${accountId} AND broker_order_id = target.broker_order_id
+              ORDER BY broker_updated_at COLLATE "C" DESC
+              FETCH FIRST 1 ROW WITH TIES
+            ) AS observed_order
+            JOIN broker_events AS event ON event.event_id = observed_order.event_id
+            WHERE event.broker = ${broker}
+              AND event.account_id = ${accountId}
+              AND event.event_kind = 'ORDER'
+            ORDER BY event.source_sequence DESC, event.event_id COLLATE "C" DESC
+            LIMIT 1
+          ) AS latest
+          ORDER BY latest.broker_order_id
         `.pipe(Effect.flatMap(decodeCurrentOrderVersionRows))
 
-  const readCompleteHistoryFingerprints = (broker: Broker, accountId: string) =>
+  const completeHistoryRevisionCtes = (accountId: string) => sql`
+    ch_sources AS (
+      -- A repair can disable and restore user triggers around edits; their catalog tuple
+      -- identities change even when the revision counter did not.
+      SELECT
+        CASE
+          WHEN c.relname = 'orders' AND t.tgname LIKE 'complete_history_rev_%' THEN 'complete_history_orders'
+          WHEN c.relname = 'broker_events' AND t.tgname LIKE 'complete_history_rev_%' THEN 'complete_history_broker_events'
+          ELSE c.relname
+        END AS track_name,
+        string_agg(t.oid::text || ':' || t.xmin::text || ':' || t.ctid::text, ',' ORDER BY t.oid) AS stamp
+      FROM pg_catalog.pg_trigger t
+      JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+      WHERE c.relnamespace = 'public'::regnamespace
+        AND t.tgenabled IN ('O', 'A')
+        AND (
+          (
+            c.relname IN ('fills', 'accounting_transactions', 'accounting_receipts')
+            AND t.tgname IN (
+              'reconciliation_rev_insert', 'reconciliation_rev_delete',
+              'reconciliation_rev_update', 'reconciliation_rev_truncate'
+            )
+          )
+          OR (
+            c.relname IN ('orders', 'broker_events')
+            AND t.tgname IN (
+              'complete_history_rev_insert', 'complete_history_rev_delete',
+              'complete_history_rev_update', 'complete_history_rev_truncate'
+            )
+          )
+        )
+      GROUP BY 1
+      HAVING count(*) = 4
+    ),
+    ch_rev AS MATERIALIZED (
+      SELECT s.track_name,
+        s.stamp || ':' || COALESCE(a.revision, 0)::text || ':' || COALESCE(g.revision, 0)::text AS fp
+      FROM ch_sources s
+      LEFT JOIN public.reconciliation_account_revisions a
+        ON a.table_name = s.track_name AND a.account_id = ${accountId}
+      LEFT JOIN public.reconciliation_account_revisions g
+        ON g.table_name = s.track_name AND g.account_id = ''
+    )
+  `
+
+  const readCompleteHistoryFingerprints = (accountId: string) =>
     sql<Record<string, unknown>>`
-      WITH acct_tx AS MATERIALIZED (
-        SELECT ctid, xmin, cmin, broker_event_id
-        FROM accounting_transactions
-        WHERE account_id = ${accountId}
-      )
+      WITH ${completeHistoryRevisionCtes(accountId)}
       SELECT
         'orders'::regclass::oid::text || ':' ||
         'fills'::regclass::oid::text || ':' ||
         'broker_events'::regclass::oid::text || ':' ||
         'accounting_transactions'::regclass::oid::text || ':' ||
         'accounting_receipts'::regclass::oid::text AS tables_fp,
-        (
-          SELECT count(*)::text || ':' ||
-            COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' ||
-            COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text
-          FROM orders
-          WHERE account_id = ${accountId}
-        ) AS orders_fp,
-        (
-          SELECT count(*)::text || ':' ||
-            COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' ||
-            COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text
-          FROM fills
-          WHERE account_id = ${accountId}
-        ) AS fills_fp,
-        (
-          SELECT count(*)::text || ':' ||
-            COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' ||
-            COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text
-          FROM acct_tx
-        ) AS tx_fp,
-        (
-          SELECT count(*)::text || ':' ||
-            COALESCE(bit_xor(hashtidextended(r.ctid, r.xmin::text::bigint)), 0)::text || ':' ||
-            COALESCE(bit_xor(hashtidextended(r.ctid, r.cmin::text::bigint + 1)), 0)::text
-          FROM accounting_receipts AS r
-          JOIN acct_tx AS t ON t.broker_event_id = r.broker_event_id
-        ) AS rcpt_fp,
-        (
-          SELECT count(*)::text || ':' ||
-            COALESCE(bit_xor(hashtidextended(e.ctid, e.xmin::text::bigint)), 0)::text || ':' ||
-            COALESCE(bit_xor(hashtidextended(e.ctid, e.cmin::text::bigint + 1)), 0)::text
-          FROM broker_events AS e
-          WHERE e.broker = ${broker}
-            AND e.account_id = ${accountId}
-            AND (
-              e.event_kind NOT IN ('ACCOUNT', 'POSITION')
-              OR (e.source_event_id NOT LIKE 'account:%' AND e.source_event_id NOT LIKE 'position:%')
-            )
-        ) AS events_fp
+        COALESCE((SELECT fp FROM ch_rev WHERE track_name = 'complete_history_orders'), gen_random_uuid()::text) AS orders_fp,
+        COALESCE((SELECT fp FROM ch_rev WHERE track_name = 'fills'), gen_random_uuid()::text) AS fills_fp,
+        COALESCE((SELECT fp FROM ch_rev WHERE track_name = 'accounting_transactions'), gen_random_uuid()::text) AS tx_fp,
+        COALESCE((SELECT fp FROM ch_rev WHERE track_name = 'accounting_receipts'), gen_random_uuid()::text) AS rcpt_fp,
+        COALESCE((SELECT fp FROM ch_rev WHERE track_name = 'complete_history_broker_events'), gen_random_uuid()::text) AS events_fp
     `.pipe(
       Effect.flatMap(decodeCompleteHistoryFingerprintRows),
       Effect.map(([row]) => row),
@@ -410,8 +419,12 @@ export const makeBrokerEventInterpreter = (
         }
         if (input._tag === 'Order') {
           complete.add(input.sourceEventId)
-          if (verified !== undefined && version === 'AcceptOrderVersion') {
-            verified.exactOrders.set(input.order.brokerOrderId, input)
+          if (verified !== undefined) {
+            if (version === 'AcceptOrderVersion') {
+              verified.exactOrders.set(input.order.brokerOrderId, input)
+            } else if (version === 'RetainEquivalentOrderVersion') {
+              verified.equivalentOrders.set(input.order.brokerOrderId, input)
+            }
           }
         } else if (row.accounting_complete) {
           complete.add(input.sourceEventId)
@@ -522,7 +535,7 @@ export const makeBrokerEventInterpreter = (
                 cachedHits.length >= COMPLETE_HISTORY_FAST_PATH_MIN_INPUTS &&
                 uncachedInputs.length < COMPLETE_HISTORY_FAST_PATH_MIN_INPUTS
               ) {
-                const liveFps = yield* readCompleteHistoryFingerprints(first.broker, first.accountId)
+                const liveFps = yield* readCompleteHistoryFingerprints(first.accountId)
                 if (completeHistoryFingerprintsMatch(cached.fps, liveFps)) {
                   for (const hit of cachedHits) complete.add(hit.sourceEventId)
                   if (uncachedInputs.length > 0) {
@@ -638,7 +651,7 @@ export const makeBrokerEventInterpreter = (
                 ) AS u(broker_order_id, source_event_id, content_hash, source_timestamp)
               ),
               ev_history AS MATERIALIZED (
-                SELECT ctid, xmin, cmin, event_id, event_kind, normalized_content_hash, source_event_id
+                SELECT event_id, event_kind, normalized_content_hash, source_event_id
                 FROM broker_events
                 WHERE broker = ${first.broker}
                   AND account_id = ${first.accountId}
@@ -648,35 +661,38 @@ export const makeBrokerEventInterpreter = (
                   )
               ),
               acc_orders AS MATERIALIZED (
-                SELECT ctid, xmin, cmin, event_id, broker_order_id, broker_updated_at
+                SELECT event_id, broker_order_id, broker_updated_at
                 FROM orders
                 WHERE account_id = ${first.accountId}
               ),
-              order_check AS MATERIALIZED (
+              -- Keep every input, including missing orders, in the aggregate. Joining these results
+              -- back to unnest can turn into a quadratic nested loop under a generic prepared plan.
+              order_check AS (
                 SELECT
-                  o.broker_order_id,
+                  io.broker_order_id, io.source_event_id, io.content_hash, io.source_timestamp,
                   max(o.broker_updated_at COLLATE "C") AS max_updated_at,
                   count(*) FILTER (WHERE o.broker_updated_at = io.source_timestamp) AS exact_ts_count,
                   min(o.event_id) FILTER (WHERE o.broker_updated_at = io.source_timestamp) AS exact_ts_event_id
-                FROM acc_orders AS o
-                JOIN inp_orders AS io ON io.broker_order_id = o.broker_order_id
-                GROUP BY o.broker_order_id
+                FROM inp_orders AS io
+                LEFT JOIN acc_orders AS o ON o.broker_order_id = io.broker_order_id
+                GROUP BY io.broker_order_id, io.source_event_id, io.content_hash, io.source_timestamp
               ),
               acc_fills AS MATERIALIZED (
-                SELECT ctid, xmin, cmin, event_id
+                SELECT event_id
                 FROM fills
                 WHERE account_id = ${first.accountId}
               ),
               acc_tx AS MATERIALIZED (
-                SELECT ctid, xmin, cmin, broker_event_id
+                SELECT broker_event_id
                 FROM accounting_transactions
                 WHERE account_id = ${first.accountId}
               ),
               acc_rcpt AS MATERIALIZED (
-                SELECT r.ctid, r.xmin, r.cmin, r.broker_event_id
+                SELECT r.broker_event_id
                 FROM accounting_receipts AS r
                 JOIN acc_tx AS t ON t.broker_event_id = r.broker_event_id
-              )
+              ),
+              ${completeHistoryRevisionCtes(first.accountId)}
               SELECT
                 'ORDER'::text AS kind,
                 io.broker_order_id AS mismatch_key,
@@ -686,17 +702,16 @@ export const makeBrokerEventInterpreter = (
                 NULL::text AS tx_fp,
                 NULL::text AS rcpt_fp,
                 NULL::text AS events_fp
-              FROM inp_orders AS io
+              FROM order_check AS io
               LEFT JOIN ev_history AS ev ON ev.source_event_id = io.source_event_id
-              LEFT JOIN order_check AS oc ON oc.broker_order_id = io.broker_order_id
               WHERE ev.event_id IS NULL
                  OR length(ev.event_id) <> 64
                  OR ltrim(ev.event_id, '0123456789abcdef') <> ''
                  OR ev.event_kind <> 'ORDER'
                  OR ev.normalized_content_hash <> io.content_hash
-                 OR oc.exact_ts_count IS DISTINCT FROM 1
-                 OR oc.max_updated_at IS DISTINCT FROM io.source_timestamp
-                 OR oc.exact_ts_event_id IS DISTINCT FROM ev.event_id
+                 OR io.exact_ts_count IS DISTINCT FROM 1
+                 OR io.max_updated_at IS DISTINCT FROM io.source_timestamp
+                 OR io.exact_ts_event_id IS DISTINCT FROM ev.event_id
               UNION ALL
               SELECT
                 'FILL'::text AS kind,
@@ -732,36 +747,11 @@ export const makeBrokerEventInterpreter = (
                 'broker_events'::regclass::oid::text || ':' ||
                 'accounting_transactions'::regclass::oid::text || ':' ||
                 'accounting_receipts'::regclass::oid::text AS tables_fp,
-                (
-                  SELECT count(*)::text || ':' ||
-                    COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' ||
-                    COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text
-                  FROM acc_orders
-                ) AS orders_fp,
-                (
-                  SELECT count(*)::text || ':' ||
-                    COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' ||
-                    COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text
-                  FROM acc_fills
-                ) AS fills_fp,
-                (
-                  SELECT count(*)::text || ':' ||
-                    COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' ||
-                    COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text
-                  FROM acc_tx
-                ) AS tx_fp,
-                (
-                  SELECT count(*)::text || ':' ||
-                    COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' ||
-                    COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text
-                  FROM acc_rcpt
-                ) AS rcpt_fp,
-                (
-                  SELECT count(*)::text || ':' ||
-                    COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' ||
-                    COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text
-                  FROM ev_history
-                ) AS events_fp
+                COALESCE((SELECT fp FROM ch_rev WHERE track_name = 'complete_history_orders'), gen_random_uuid()::text) AS orders_fp,
+                COALESCE((SELECT fp FROM ch_rev WHERE track_name = 'fills'), gen_random_uuid()::text) AS fills_fp,
+                COALESCE((SELECT fp FROM ch_rev WHERE track_name = 'accounting_transactions'), gen_random_uuid()::text) AS tx_fp,
+                COALESCE((SELECT fp FROM ch_rev WHERE track_name = 'accounting_receipts'), gen_random_uuid()::text) AS rcpt_fp,
+                COALESCE((SELECT fp FROM ch_rev WHERE track_name = 'complete_history_broker_events'), gen_random_uuid()::text) AS events_fp
             `.pipe(Effect.flatMap(decodeCompleteHistorySteadyStateRows))
 
             const unmatchedOrderBrokerIds = new Set<string>()

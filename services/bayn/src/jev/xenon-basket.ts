@@ -1,4 +1,3 @@
-import { OrderSide } from '../execution/contracts'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { quantityScale } from '../quantity'
 import {
@@ -39,12 +38,11 @@ import {
   allocateV60P2WaterfillShares,
   causalV60P2CostAdjustedScoreMicros,
   computeV60P2LegAllocationWeight,
-  conservativeXenonEntryEconomics,
   conservativeXenonExposurePriceMicros,
-  maxExecutableV60Shares,
   V60_P2_BPS_MICROS,
   type V60P2WaterfillLegInput,
 } from './xenon-economics'
+import { observedP2HorizonScale } from '../strategy/xenon-intraday-core/observed-ranking'
 import {
   fundXenonEntry,
   v60HeldP2ScaleCapPpb,
@@ -519,6 +517,9 @@ export const selectFundedXenonBasket = (
         snapshot: observation.snapshot,
         ...(observation.portfolio === undefined ? {} : { orders: observation.portfolio.brokerState.orders }),
         ...(windowMinutes === undefined ? {} : { windowMinutes }),
+        ...(observation.xenonFilledWaterfillQuantities === undefined
+          ? {}
+          : { waterfillAllocatedQuantities: observation.xenonFilledWaterfillQuantities }),
       })
       if (heldCapPpb <= 0n) return undefined
 
@@ -559,9 +560,8 @@ export const selectFundedXenonBasket = (
       const causalAlignedReturnBpsMicros = (
         order: XenonPlannedEnterOrder,
         ctx: XenonCandidateFeatureContext | undefined,
-        fallbackOriginatingMinute?: number,
       ): bigint | undefined => {
-        const originatingMinute = ctx?.originatingMinute ?? fallbackOriginatingMinute
+        const originatingMinute = ctx?.originatingMinute
         if (originatingMinute !== undefined && Number.isFinite(rangeStartMs)) {
           const prevMs = rangeStartMs + (originatingMinute - 30) * 60_000
           const currMs = rangeStartMs + originatingMinute * 60_000
@@ -628,198 +628,9 @@ export const selectFundedXenonBasket = (
           ? (econ.roundTripFeeMicros * 10_000n * V60_P2_BPS_MICROS + econ.notionalMicros - 1n) / econ.notionalMicros
           : 0n
 
-      // If heldCapPpb < 1 only because a previously water-filled leg was capped by the joint
-      // risk/exposure/BP budget (not a broker partial fill), exempt it so remaining legs are
-      // not double-shrunk below their share of the remaining joint budgets.
-      let effectiveHeldCapPpb = heldCapPpb
-      if (effectiveHeldCapPpb < BASKET_SCALE_DENOM && heldBasketOrders.length > 0) {
-        const brokerOrders = observation.portfolio?.brokerState.orders ?? []
-        const hasBrokerPartial = heldBasketOrders.some((order) => {
-          const expectedEntrySide = order.side === 'SHORT' ? OrderSide.Sell : OrderSide.Buy
-          return brokerOrders.some(
-            (o) =>
-              o.parentBrokerOrderId === undefined &&
-              o.symbol === order.symbol &&
-              o.side === expectedEntrySide &&
-              BigInt(o.filledQuantityAtoms) > 0n &&
-              (o.quantityAtoms === undefined || BigInt(o.filledQuantityAtoms) < BigInt(o.quantityAtoms)),
-          )
-        })
-        if (!hasBrokerPartial) {
-          const preLegs: V60P2WaterfillLegInput[] = []
-          const heldChecks: { readonly symbol: string; readonly heldWholeShares: bigint }[] = []
-          let heldRiskSum = 0n
-          let heldBpSum = 0n
-          let heldExpSum = 0n
-          let canVerifyHeld = true
-          const feeAt = observation.snapshot.manifest.rangeEndAt
-          const maxSymbolWeightBps = BigInt(Math.round(observation.protocol.maximumSymbolWeight * 10_000))
-
-          for (const order of heldBasketOrders) {
-            const pos = heldPositionBySymbol.get(order.symbol)
-            if (pos === undefined) {
-              canVerifyHeld = false
-              break
-            }
-            const absQtyAtoms = absBigInt(BigInt(pos.quantityAtoms))
-            const heldWholeShares = absQtyAtoms / quantityScale
-            const avgEntryMicros = BigInt(pos.averageEntryPriceMicros)
-            if (heldWholeShares <= 0n || avgEntryMicros <= 0n) {
-              canVerifyHeld = false
-              break
-            }
-            const heldEntryPriceMicros =
-              order.side === 'SHORT'
-                ? minBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
-                : maxBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
-            const heldExposurePriceMicros = maxBigInt(avgEntryMicros, order.bracketMicros.entryLimitPriceMicros)
-            const nominalWholeShares = heldEntryPriceMicros > 0n ? order.notionalMicros / heldEntryPriceMicros : 0n
-            const maxSymbolWeightShares =
-              equityMicros > 0n && heldEntryPriceMicros > 0n
-                ? (equityMicros * maxSymbolWeightBps) / (10_000n * heldEntryPriceMicros)
-                : 0n
-            const heldUpperShares = minBigInt(nominalWholeShares, maxSymbolWeightShares)
-            const execFit = yield* maxExecutableV60Shares({
-              protocol: observation.protocol,
-              symbol: order.symbol,
-              side: order.side,
-              feeAt,
-              entryPriceMicros: heldEntryPriceMicros,
-              exposurePriceMicros: heldExposurePriceMicros,
-              stopLimitPriceMicros: order.bracketMicros.stopLimitPriceMicros,
-              upperShares: heldUpperShares,
-              maxSymbolExposureMicros: maxSymbolMicros,
-              riskBudgetMicros: capacity.perOrderRiskBudgetMicros,
-              minimumBuyNotionalMicros,
-            })
-            if (execFit.shares <= 0n || execFit.econ === undefined) {
-              canVerifyHeld = false
-              break
-            }
-            const heldEcon = yield* conservativeXenonEntryEconomics({
-              protocol: observation.protocol,
-              symbol: order.symbol,
-              side: order.side,
-              feeAt,
-              entryPriceMicros: heldEntryPriceMicros,
-              exposurePriceMicros: heldExposurePriceMicros,
-              stopLimitPriceMicros: order.bracketMicros.stopLimitPriceMicros,
-              shares: heldWholeShares,
-            })
-            heldRiskSum += heldEcon.conservativeStopLossMicros
-            heldBpSum += heldEcon.requiredBuyingPowerMicros
-            heldExpSum += heldEcon.exposureNotionalMicros
-            const heldCtx = contextBySymbol.get(order.symbol)
-            const weight = computeV60P2LegAllocationWeight({
-              alignedReturnBpsMicros: causalAlignedReturnBpsMicros(order, heldCtx, windowMinutes?.originatingMinute),
-              spreadBpsMicros: quoteSpreadBpsMicrosFor(order.symbol),
-              roundTripFeeBpsMicros: roundTripFeeBpsMicrosFor(execFit.econ),
-              stopDistanceBps: BigInt(order.bracketMicros.stopDistanceBps),
-              compositeQualityMicros: decisionsBySymbol[order.symbol]?.compositeQualityMicros ?? 750_000n,
-            })
-            preLegs.push({
-              symbol: order.symbol,
-              entryPriceMicros: heldEntryPriceMicros,
-              exposurePriceMicros: heldExposurePriceMicros,
-              stopLimitPriceMicros: order.bracketMicros.stopLimitPriceMicros,
-              maxShares: execFit.shares,
-              standaloneEcon: execFit.econ,
-              maxSymbolExposureMicros: maxSymbolMicros,
-              perOrderRiskBudgetMicros: capacity.perOrderRiskBudgetMicros,
-              minimumBuyNotionalMicros,
-              weightMicros: weight.weightMicros,
-            })
-            heldChecks.push({ symbol: order.symbol, heldWholeShares })
-          }
-
-          if (canVerifyHeld) {
-            const preRiskBudget = minBigInt(capacity.sessionRiskBudgetMicros, p2BasketRiskBudgetMicros + heldRiskSum)
-            const preBpBudget = capacity.buyingPowerMicros + heldBpSum
-            const preExpBudget = minBigInt(
-              remainingGrossMicros + heldExpSum,
-              (equityMicros * p2BudgetFractionPct) / 100n,
-            )
-            const preCap: Capacity = {
-              ...capacity,
-              remainingOpenRiskMicros: preRiskBudget,
-              buyingPowerMicros: preBpBudget,
-              remainingGrossMicros: remainingGrossMicros + heldExpSum,
-            }
-            for (const order of unfilledBasketOrders) {
-              const ctx = contextBySymbol.get(order.symbol)
-              const probeOrder = ctx === undefined ? undefined : probeOrderFor(order, ctx, BASKET_SCALE_DENOM)
-              if (ctx === undefined || probeOrder === undefined) {
-                canVerifyHeld = false
-                break
-              }
-              const probed = yield* fundV59Order(observation, preCap, probeOrder, ctx, featureFlagOption)
-              if (probed === null || probed.conservativeEconomics === undefined) {
-                canVerifyHeld = false
-                break
-              }
-              const entryPriceMicros = fundedEntryPriceMicros(probed)
-              const econ = probed.conservativeEconomics
-              const maxShares = BigInt(econ.quantityAtoms) / quantityScale
-              if (entryPriceMicros <= 0n || maxShares <= 0n) {
-                canVerifyHeld = false
-                break
-              }
-              const q = observation.snapshot.latestQuotes[order.symbol]
-              const exposurePriceMicros = conservativeXenonExposurePriceMicros({
-                side: order.side,
-                entryPriceMicros,
-                bidMicros:
-                  q !== undefined && Number.isFinite(q.bidPrice) && q.bidPrice > 0
-                    ? usdToMicros(q.bidPrice)
-                    : entryPriceMicros,
-                askMicros:
-                  q !== undefined && Number.isFinite(q.askPrice) && q.askPrice > 0
-                    ? usdToMicros(q.askPrice)
-                    : entryPriceMicros,
-                recoveredWideQuote: probed.tradeAnchoredEntryDecision?.recoveredFromWideIexSpread === true,
-              })
-              const weight = computeV60P2LegAllocationWeight({
-                alignedReturnBpsMicros: causalAlignedReturnBpsMicros(order, ctx),
-                spreadBpsMicros: quoteSpreadBpsMicrosFor(order.symbol),
-                roundTripFeeBpsMicros: roundTripFeeBpsMicrosFor(econ),
-                stopDistanceBps: BigInt(order.bracketMicros.stopDistanceBps),
-                compositeQualityMicros: decisionsBySymbol[order.symbol]?.compositeQualityMicros ?? 750_000n,
-              })
-              preLegs.push({
-                symbol: order.symbol,
-                entryPriceMicros,
-                exposurePriceMicros,
-                stopLimitPriceMicros: order.bracketMicros.stopLimitPriceMicros,
-                maxShares,
-                standaloneEcon: econ,
-                maxSymbolExposureMicros: maxSymbolMicros,
-                perOrderRiskBudgetMicros: capacity.perOrderRiskBudgetMicros,
-                minimumBuyNotionalMicros,
-                weightMicros: weight.weightMicros,
-              })
-            }
-            if (canVerifyHeld) {
-              const preAllocated = yield* allocateV60P2WaterfillShares({
-                protocol: observation.protocol,
-                feeAt,
-                side: basketSide,
-                legs: preLegs,
-                riskBudgetMicros: preRiskBudget,
-                buyingPowerMicros: preBpBudget,
-                exposureBudgetMicros: preExpBudget,
-              })
-              if (
-                preAllocated !== null &&
-                heldChecks.every((hc) => {
-                  const target = preAllocated.get(hc.symbol)
-                  return target !== undefined && hc.heldWholeShares >= target.shares - 1n
-                })
-              ) {
-                effectiveHeldCapPpb = BASKET_SCALE_DENOM
-              }
-            }
-          }
-        }
+      const horizonScaleMicrosFor = (order: XenonPlannedEnterOrder): bigint => {
+        const scale = observedP2HorizonScale(order.maxHoldMinutes, defaultXenonIntradayCorePolicy.p2MidHoldMinutes)
+        return BigInt(Math.round(scale * Number(V60_P2_BPS_MICROS)))
       }
 
       const waterfillLegs: V60P2WaterfillLegInput[] = []
@@ -837,7 +648,7 @@ export const selectFundedXenonBasket = (
         const order = unfilledBasketOrders[rankIdx]!
         const ctx = contextBySymbol.get(order.symbol)
         if (ctx === undefined) return undefined
-        const probeOrder = probeOrderFor(order, ctx, effectiveHeldCapPpb)
+        const probeOrder = probeOrderFor(order, ctx, heldCapPpb)
         if (probeOrder === undefined) return undefined
         const probed = yield* fundV59Order(observation, standaloneCap, probeOrder, ctx, featureFlagOption)
         if (probed === null || probed.conservativeEconomics === undefined) return undefined
@@ -862,13 +673,16 @@ export const selectFundedXenonBasket = (
           })(),
           recoveredWideQuote: probed.tradeAnchoredEntryDecision?.recoveredFromWideIexSpread === true,
         })
-        const compositeQualityMicros = decisionsBySymbol[order.symbol]?.compositeQualityMicros ?? 500_000n
+        const legDecision = decisionsBySymbol[order.symbol]
+        if (legDecision === undefined) return undefined
+        const compositeQualityMicros = legDecision.compositeQualityMicros
         const weight = computeV60P2LegAllocationWeight({
           alignedReturnBpsMicros: causalAlignedReturnBpsMicros(order, ctx),
           spreadBpsMicros: quoteSpreadBpsMicrosFor(order.symbol),
           roundTripFeeBpsMicros: roundTripFeeBpsMicrosFor(econ),
           stopDistanceBps: BigInt(order.bracketMicros.stopDistanceBps),
           compositeQualityMicros,
+          horizonScaleMicros: horizonScaleMicrosFor(order),
         })
         waterfillLegs.push({
           symbol: order.symbol,
