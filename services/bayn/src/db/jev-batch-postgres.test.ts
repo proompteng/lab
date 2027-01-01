@@ -23,8 +23,10 @@ import {
 import { JevBatchStore } from '../jev/batch-evaluation'
 import { JevClient } from '../jev/client'
 import { JevEvaluationStore } from '../jev/evaluation'
-import { makeJevTradingSignalBatch } from '../jev/trading-signals'
+import { makeJevTradingSignalBatch, prepareJevTradingSignalBatch } from '../jev/trading-signals'
 import { nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
+import { makeScaleFixture, OBSERVED_TRIPLE_RISK_FLAGS } from '../jev/xenon-risk.test-support'
+import { streamingSnapshotReference } from '../market-data/streaming/reference'
 import { utcInstantFromEpochMillis } from '../time'
 import {
   makeJevBatchStore,
@@ -311,19 +313,17 @@ test.each([
 test.each([
   {
     cycleMatches: true,
-    portfolioMatches: true,
     admitted: true,
-    checks: 2,
+    checks: 1,
     source: 'stored',
     mutate: false,
     readDelayMs: 250,
   },
-  { cycleMatches: false, portfolioMatches: true, admitted: false, checks: 1, source: 'stored', mutate: false },
-  { cycleMatches: true, portfolioMatches: false, admitted: false, checks: 2, source: 'stored', mutate: false },
-  { cycleMatches: true, portfolioMatches: true, admitted: true, checks: 2, source: 'supplied', mutate: true },
-  { cycleMatches: true, portfolioMatches: true, admitted: true, checks: 2, source: 'stored', mutate: true },
-  { cycleMatches: true, portfolioMatches: true, admitted: false, checks: 0, source: 'copied proof', mutate: false },
-])('admission $source mutate=$mutate cycle=$cycleMatches portfolio=$portfolioMatches', async (scenario) => {
+  { cycleMatches: false, admitted: false, checks: 1, source: 'stored', mutate: false },
+  { cycleMatches: true, admitted: true, checks: 1, source: 'supplied', mutate: true },
+  { cycleMatches: true, admitted: true, checks: 1, source: 'stored', mutate: true },
+  { cycleMatches: true, admitted: false, checks: 0, source: 'copied proof', mutate: false },
+])('admission $source mutate=$mutate cycle=$cycleMatches', async (scenario) => {
   const fixture = nativeJevFixture()
   const suppliedObservation = structuredClone(fixture.observation.payload)
   const storedObservation = structuredClone(fixture.observation.payload)
@@ -338,7 +338,6 @@ test.each([
   const statements: string[] = []
   let admitted = false
   let mutatedStored = false
-  let sourceChecks = 0
   let recordedObservation: unknown
   await Effect.runPromise(
     Effect.scoped(
@@ -399,9 +398,7 @@ test.each([
                 if (typeof quote !== 'object' || quote === null) throw new Error('Expected a fixture quote to mutate')
                 Object.assign(quote, { ask_price: 999999 })
               }
-              const matches = sourceChecks === 0 ? scenario.cycleMatches : scenario.portfolioMatches
-              sourceChecks += 1
-              return Effect.succeed([{ matches }])
+              return Effect.succeed([{ matches: scenario.cycleMatches }])
             }
             if (query.includes('INSERT INTO intraday_candidate_observations')) {
               const encoded = parameters.at(-1)
@@ -1031,4 +1028,204 @@ test('terminal settlement progress is isolated by account', async () => {
       Effect.provide(Logger.layer([])),
     ),
   )
+})
+
+test.each([
+  {
+    label: 'flat deferred admission skips duplicate reconciliation check and visual claims',
+    held: false,
+    cycleMatches: true,
+    externalIntentsMatch: true,
+    corruptReference: false,
+    elapsedMs: 0,
+    expectedTag: 'Success' as const,
+    expectedChecks: 1,
+  },
+  {
+    label: 'concurrent open protective order still enforces external-intent check (valid)',
+    held: true,
+    cycleMatches: true,
+    externalIntentsMatch: true,
+    corruptReference: false,
+    elapsedMs: 0,
+    expectedTag: 'Success' as const,
+    expectedChecks: 2,
+  },
+  {
+    label: 'concurrent open protective order fails closed when external-intent check fails',
+    held: true,
+    cycleMatches: true,
+    externalIntentsMatch: false,
+    corruptReference: false,
+    elapsedMs: 0,
+    expectedTag: 'OperationalError' as const,
+    expectedChecks: 2,
+  },
+  {
+    label: 'deferred Xenon admission fails closed when cycle+reconciliation check fails',
+    held: false,
+    cycleMatches: false,
+    externalIntentsMatch: true,
+    corruptReference: false,
+    elapsedMs: 0,
+    expectedTag: 'OperationalError' as const,
+    expectedChecks: 1,
+  },
+  {
+    label: 'deferred Xenon admission fails closed on expired claim window',
+    held: false,
+    cycleMatches: true,
+    externalIntentsMatch: true,
+    corruptReference: false,
+    elapsedMs: 10_000,
+    expectedTag: 'JevBatchExpired' as const,
+    expectedChecks: 0,
+  },
+  {
+    label: 'deferred Xenon admission fails closed on mismatched sourceReference manifest',
+    held: false,
+    cycleMatches: true,
+    externalIntentsMatch: true,
+    corruptReference: true,
+    elapsedMs: 0,
+    expectedTag: 'OperationalError' as const,
+    expectedChecks: 1,
+  },
+])('deferred V60 Xenon admission: $label', async (scenario) => {
+  const fixture = makeScaleFixture({
+    minute: 120,
+    shortAllowed: true,
+    trending: true,
+    ...(scenario.held
+      ? {
+          heldPositions: [
+            {
+              symbol: 'AAPL',
+              quantityAtoms: '100000000000',
+              marketPriceMicros: '100200000',
+              stopPriceMicros: '99500000',
+              stopLimitPriceMicros: '99400000',
+              profitLimitPriceMicros: '101500000',
+            },
+          ],
+        }
+      : {}),
+  })
+  const observed = Date.parse(fixture.observedAt)
+  const expiresAt = utcInstantFromEpochMillis(observed + fixture.protocol.inferenceValidityMs)
+  const prepared = Result.getOrThrow(
+    prepareJevTradingSignalBatch(fixture.owned, expiresAt, JevBatchPlanVersion.V8, {
+      featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+    }),
+  )
+  const requested = prepared.plan.candidates.flatMap((candidate) =>
+    candidate.status === JevCandidatePlanStatus.Requested ? [candidate.request] : [],
+  )
+  expect(requested.length).toBeGreaterThanOrEqual(2)
+  const baseReference = streamingSnapshotReference(fixture.snapshot)
+  const sourceReference = scenario.corruptReference
+    ? {
+        ...baseReference,
+        manifest: { ...baseReference.manifest, snapshotId: '0'.repeat(64) },
+      }
+    : baseReference
+
+  const statements: string[] = []
+  let sourceChecks = 0
+  let recordedDispatches: unknown
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const client = yield* makePostgresFixture({
+          acquirer: Effect.die('Deferred V60 admission test must not connect to PostgreSQL'),
+          compiler: PgClient.makeCompiler(undefined, false),
+          spanAttributes: [],
+        })
+        const sql = new Proxy(client, {
+          apply(target, receiver, args) {
+            const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, args)
+            if (typeof statement?.compile !== 'function') return statement
+            const [query, parameters] = statement.compile()
+            statements.push(query)
+            if (query.includes('AS observation_payload') && query.includes('AS batch_exists')) {
+              return Effect.succeed([
+                {
+                  observation_payload: null,
+                  observation_tuple_matches: false,
+                  batch_exists: false,
+                },
+              ])
+            }
+            if (query.includes('AS matches')) {
+              const matches = sourceChecks === 0 ? scenario.cycleMatches : scenario.externalIntentsMatch
+              sourceChecks += 1
+              return Effect.succeed([{ matches }])
+            }
+            if (query.includes('INSERT INTO intraday_candidate_observations')) {
+              return Effect.succeed([{ content_hash: prepared.plan.observationHash }])
+            }
+            if (query.includes('INSERT INTO jev_batch_plans')) {
+              return Effect.succeed([{ batch_id: prepared.plan.batchId }])
+            }
+            if (query.includes('INSERT INTO jev_evaluation_requests')) return Effect.succeed([])
+            if (query.includes('INSERT INTO') && query.includes('streaming_snapshot_references')) {
+              return Effect.succeed([{ snapshot_id: prepared.plan.snapshotId }])
+            }
+            if (query.includes('INSERT INTO jev_inference_work')) {
+              const jsonParam = parameters.find(
+                (parameter): parameter is string => typeof parameter === 'string' && parameter.startsWith('['),
+              )
+              if (jsonParam !== undefined) recordedDispatches = JSON.parse(jsonParam)
+              return Effect.succeed([
+                {
+                  notified: null,
+                  observation_pg_sha256: 'a'.repeat(64),
+                  observation_tuple_version: '1:1:(0,1):1:0',
+                  plan_tuple_version: '2:2:(0,1):1:0',
+                  plan_pg_sha256: 'b'.repeat(64),
+                },
+              ])
+            }
+            throw new Error(`Unexpected deferred V60 admission query: ${query}`)
+          },
+          get(target, property, receiver) {
+            if (property === 'withTransaction') return <A, E, R>(effect: Effect.Effect<A, E, R>) => effect
+            if (property === 'json') return (value: unknown) => client`${JSON.stringify(value)}::jsonb`
+            return Reflect.get(target, property, receiver)
+          },
+        })
+        yield* TestClock.setTime(observed + scenario.elapsedMs)
+        const store = yield* makeJevBatchStore.pipe(Effect.provideService(PgClient.PgClient, sql))
+        const outcome = yield* store
+          .begin(prepared, { deferProviderDispatch: true, sourceReference })
+          .pipe(Effect.result)
+        if (scenario.expectedTag === 'Success') {
+          expect(Result.isSuccess(outcome)).toBe(true)
+          if (Result.isSuccess(outcome)) {
+            expect(outcome.success.dispatches).toBeNull()
+            expect(outcome.success.plan.batchId).toBe(prepared.plan.batchId)
+          }
+          expect(recordedDispatches).toEqual(
+            requested.map((req) => ({
+              requestId: req.requestId,
+              claimedAt: fixture.observedAt,
+              visualClaim: null,
+            })),
+          )
+        } else {
+          expect(Result.isFailure(outcome)).toBe(true)
+          if (Result.isFailure(outcome)) {
+            expect(outcome.failure).toMatchObject({ _tag: scenario.expectedTag })
+          }
+        }
+      }),
+    ).pipe(
+      Effect.provide(entryInferenceFixtureLayer),
+      Effect.provide(TestClock.layer()),
+      Effect.provide(Reactivity.layer),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
+  expect(statements.filter((query) => query.includes('AS matches'))).toHaveLength(scenario.expectedChecks)
+  expect(statements.some((query) => query.includes('jev_staged_dispatch_claims'))).toBe(false)
 })
