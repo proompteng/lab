@@ -7,6 +7,7 @@ import { createBoundedLruMap, type BoundedLruMap } from '../lru'
 import {
   decodeJevEvaluationReceipt,
   decodeJevEvaluationRequest,
+  isPreparedJevEvaluationRequestObject,
   JevOutcome,
   type JevEvaluationReceipt,
   type JevEvaluationRequest,
@@ -28,14 +29,31 @@ const ObservationRow = Schema.Struct({
   payload: Schema.Unknown,
   matching_request_ids: Schema.Array(Sha256Schema),
 })
+export interface VerifiedObservationBindings {
+  readonly authorityGenerationHash: string
+  readonly observedAt: string
+  readonly manifestObservedAt: string
+  readonly manifestSnapshotId: string
+  readonly eligibleSymbols: readonly string[]
+}
+
 export interface VerifiedObservationTuple {
   readonly contentHash: string
   readonly tupleVersion: string
   readonly pgSha256: string
+  readonly bindings?: VerifiedObservationBindings
+}
+
+export interface VerifiedEvaluationRequestTuple {
+  readonly requestId: string
+  readonly tupleVersion: string
+  readonly request: JevEvaluationRequest
 }
 
 const observationTuplesByClient = new WeakMap<PgClient.PgClient, BoundedLruMap<string, VerifiedObservationTuple>>()
 const observationHashesByCycleByClient = new WeakMap<PgClient.PgClient, BoundedLruMap<string, string>>()
+const observationHashesByBatchByClient = new WeakMap<PgClient.PgClient, BoundedLruMap<string, string>>()
+const requestTuplesByClient = new WeakMap<PgClient.PgClient, BoundedLruMap<string, VerifiedEvaluationRequestTuple>>()
 
 const observationTupleCacheFor = (sql: PgClient.PgClient) => {
   let cache = observationTuplesByClient.get(sql)
@@ -55,6 +73,24 @@ const cycleObservationCacheFor = (sql: PgClient.PgClient) => {
   return cache
 }
 
+const batchObservationCacheFor = (sql: PgClient.PgClient) => {
+  let cache = observationHashesByBatchByClient.get(sql)
+  if (cache === undefined) {
+    cache = createBoundedLruMap<string, string>(32)
+    observationHashesByBatchByClient.set(sql, cache)
+  }
+  return cache
+}
+
+const requestTupleCacheFor = (sql: PgClient.PgClient) => {
+  let cache = requestTuplesByClient.get(sql)
+  if (cache === undefined) {
+    cache = createBoundedLruMap<string, VerifiedEvaluationRequestTuple>(256)
+    requestTuplesByClient.set(sql, cache)
+  }
+  return cache
+}
+
 export const getVerifiedObservationTuple = (
   sql: PgClient.PgClient,
   contentHash: string,
@@ -68,13 +104,41 @@ export const getVerifiedObservationTupleForCycle = (
   return contentHash === undefined ? undefined : observationTupleCacheFor(sql).get(contentHash)
 }
 
+export const getVerifiedObservationTupleForBatch = (
+  sql: PgClient.PgClient,
+  batchId: string,
+): VerifiedObservationTuple | undefined => {
+  const contentHash = batchObservationCacheFor(sql).get(batchId)
+  return contentHash === undefined ? undefined : observationTupleCacheFor(sql).get(contentHash)
+}
+
 export const setVerifiedObservationTuple = (
   sql: PgClient.PgClient,
   entry: VerifiedObservationTuple,
-  cycleId?: string,
+  scope?: { readonly cycleId?: string; readonly batchId?: string },
 ): void => {
-  observationTupleCacheFor(sql).set(entry.contentHash, entry)
-  if (cycleId !== undefined) cycleObservationCacheFor(sql).set(cycleId, entry.contentHash)
+  const cache = observationTupleCacheFor(sql)
+  const existing = cache.get(entry.contentHash)
+  const merged =
+    entry.bindings === undefined &&
+    existing?.bindings !== undefined &&
+    existing.tupleVersion === entry.tupleVersion &&
+    existing.pgSha256 === entry.pgSha256
+      ? { ...entry, bindings: existing.bindings }
+      : entry
+  cache.set(entry.contentHash, merged)
+  if (scope?.cycleId !== undefined) cycleObservationCacheFor(sql).set(scope.cycleId, entry.contentHash)
+  if (scope?.batchId !== undefined) batchObservationCacheFor(sql).set(scope.batchId, entry.contentHash)
+}
+
+export const getVerifiedRequestTuple = (
+  sql: PgClient.PgClient,
+  requestId: string,
+): VerifiedEvaluationRequestTuple | undefined => requestTupleCacheFor(sql).get(requestId)
+
+export const setVerifiedRequestTuple = (sql: PgClient.PgClient, entry: VerifiedEvaluationRequestTuple): void => {
+  if (!isPreparedJevEvaluationRequestObject(entry.request) || entry.request.requestId !== entry.requestId) return
+  requestTupleCacheFor(sql).set(entry.requestId, entry)
 }
 
 const SealedObservationRow = Schema.Struct({

@@ -1,10 +1,10 @@
-import { makeJevDispatch, verifyDeferredXenonDispatch, type JevDispatch } from '../jev/evaluation'
-import { recordInitialEntryVisualClaims } from './entry-inference-postgres'
 import {
-  hasAllInsertedRequestIds,
-  insertJevEvaluationReceipts,
-  insertJevEvaluationResolutions,
-} from './jev-evaluation-postgres'
+  makeJevDispatch,
+  verifyDeferredXenonDispatch,
+  type JevDispatch,
+  type JevEvaluationRecord,
+} from '../jev/evaluation'
+import { recordInitialEntryVisualClaims } from './entry-inference-postgres'
 import { InferenceWorkPayloadPaths, ObservationPayloadPaths, jsonbText, jsonbValue } from './jsonb-paths'
 import { PgClient } from '@effect/sql-pg'
 import { Array as Arr, Cause, Clock, Effect, Exit, Layer, Option, Schema } from 'effect'
@@ -40,6 +40,7 @@ import {
   makeJevResolution,
   JevResolutionStatus,
   type JevEvaluationEvidence,
+  type JevResolution,
 } from '../jev/resolution'
 import { isPreparedJevBatch, type PreparedJevBatch } from '../jev/trading-signals'
 import { Sha256Schema, SymbolSchema, UtcDatabaseInstantSchema, strictParseOptions } from '../schemas'
@@ -51,6 +52,8 @@ import {
   getVerifiedObservationTuple,
   readJevEvaluationEvidence,
   setVerifiedObservationTuple,
+  setVerifiedRequestTuple,
+  type VerifiedEvaluationRequestTuple,
   type VerifiedJevEvaluationExpectation,
 } from './jev-evaluation-read'
 import { recordReproducedJevObservation } from './candidate-observation-postgres'
@@ -72,6 +75,100 @@ const OneBatch = Schema.Tuple([Schema.Struct({ batch_id: Sha256Schema })])
 const Matches = Schema.Tuple([Schema.Struct({ matches: Schema.Literal(true) })])
 const InsertedBatchIds = Schema.Array(Schema.Struct({ batch_id: Sha256Schema }))
 const InsertedSnapshotIds = Schema.Array(Schema.Struct({ snapshot_id: Sha256Schema }))
+const InsertedRequestTuples = Schema.Array(
+  Schema.Struct({
+    request_id: Sha256Schema,
+    tuple_version: Schema.String,
+    public_table: Schema.Boolean,
+  }),
+)
+const CompletionWriteRow = Schema.Tuple([
+  Schema.Struct({
+    all_fresh: Schema.Boolean,
+    result_inserted: Schema.Boolean,
+    result_matches: Schema.Literal(true),
+  }),
+])
+
+const insertJevEvaluationCompletion = (
+  sql: PgClient.PgClient,
+  entries: Arr.NonEmptyReadonlyArray<JevEvaluationRecord & { readonly resolution: JevResolution }>,
+  plan: JevBatchPlan,
+  result: JevBatchResult,
+) =>
+  sql`WITH submitted_receipts AS (
+    SELECT * FROM jsonb_to_recordset(${sql.json(
+      entries.map(({ request, receipt }) => ({
+        request_id: request.requestId,
+        receipt_hash: receipt.receiptHash,
+        payload: receipt,
+      })),
+    )}::jsonb) AS expected(request_id text, receipt_hash text, payload jsonb)
+  ), inserted_receipts AS (
+    INSERT INTO jev_evaluation_receipts (request_id, receipt_hash, payload)
+    SELECT request_id, receipt_hash, payload FROM submitted_receipts
+    ORDER BY request_id COLLATE "C"
+    ON CONFLICT (request_id) DO NOTHING
+    RETURNING request_id, receipt_hash, payload
+  ), matched_receipts AS (
+    SELECT inserted_receipts.request_id
+    FROM inserted_receipts
+    JOIN submitted_receipts USING (request_id, receipt_hash, payload)
+  ), submitted_resolutions AS (
+    SELECT * FROM jsonb_to_recordset(${sql.json(
+      entries.map(({ resolution }) => ({
+        request_id: resolution.requestId,
+        resolution_hash: resolution.resolutionHash,
+        payload: resolution,
+      })),
+    )}::jsonb) AS expected(request_id text, resolution_hash text, payload jsonb)
+  ), inserted_resolutions AS (
+    INSERT INTO jev_evaluation_resolutions (request_id, resolution_hash, payload)
+    SELECT submitted_resolutions.request_id, submitted_resolutions.resolution_hash, submitted_resolutions.payload
+    FROM submitted_resolutions
+    JOIN matched_receipts USING (request_id)
+    ORDER BY submitted_resolutions.request_id COLLATE "C"
+    ON CONFLICT (request_id) DO NOTHING
+    RETURNING request_id, resolution_hash, payload
+  ), matched_resolutions AS (
+    SELECT inserted_resolutions.request_id
+    FROM inserted_resolutions
+    JOIN submitted_resolutions USING (request_id, resolution_hash, payload)
+  ), submitted_result AS (
+    SELECT ${plan.batchId}::text AS batch_id, ${result.resultHash}::text AS result_hash,
+      ${sql.json(result)}::jsonb AS payload
+  ), fresh_state AS (
+    SELECT
+      (SELECT count(DISTINCT request_id) FROM matched_receipts) = ${entries.length}
+        AND (SELECT count(*) FROM matched_receipts) = ${entries.length}
+        AND (SELECT count(DISTINCT request_id) FROM matched_resolutions) = ${entries.length}
+        AND (SELECT count(*) FROM matched_resolutions) = ${entries.length}
+        AS all_fresh
+  ), inserted_result AS (
+    INSERT INTO jev_batch_results (batch_id, result_hash, payload)
+    SELECT submitted_result.batch_id, submitted_result.result_hash, submitted_result.payload
+    FROM submitted_result
+    CROSS JOIN fresh_state
+    WHERE fresh_state.all_fresh
+    ON CONFLICT DO NOTHING
+    RETURNING batch_id, result_hash, payload
+  )
+  SELECT
+    fresh_state.all_fresh,
+    (SELECT count(*) FROM inserted_result) = 1 AS result_inserted,
+    COALESCE(
+      (
+        SELECT bool_and(
+          inserted_result.batch_id = submitted_result.batch_id
+          AND inserted_result.result_hash = submitted_result.result_hash
+          AND inserted_result.payload = submitted_result.payload
+        )
+        FROM inserted_result
+        CROSS JOIN submitted_result
+      ),
+      true
+    ) AS result_matches
+  FROM fresh_state`
 
 const SettlementBatchIds = Schema.Array(
   Schema.Struct({
@@ -339,6 +436,7 @@ export const makeJevBatchStore = Effect.gen(function* () {
       let committedObservationTupleVersion: string | undefined
       let committedPlanTupleVersion: string | undefined
       let committedPlanPgSha256: string | undefined
+      let committedRequestTuples: readonly VerifiedEvaluationRequestTuple[] = []
       const tx = yield* sql.withTransaction(
         Effect.gen(function* () {
           yield* recordReproducedJevObservation(sql, source.verified, plan.schemaVersion)
@@ -396,14 +494,32 @@ export const makeJevBatchStore = Effect.gen(function* () {
             if (inserted.length === 0) return { inserted: false, result: null, dispatches: [] }
             if (inserted.length !== 1 || inserted[0]?.batch_id !== plan.batchId)
               return yield* persistError('Admitted Jev batch plan identity differs')
-            yield* sql`INSERT INTO jev_evaluation_requests ${sql.insert(
-              Arr.map(requests, (request) => ({
-                request_id: request.requestId,
-                cycle_id: request.cycleId,
-                authority_generation_hash: request.authorityGenerationHash,
-                payload: sql.json(request),
-              })),
-            )}`
+            const insertedRequests = yield* Schema.decodeUnknownEffect(
+              InsertedRequestTuples,
+              strictParseOptions,
+            )(
+              yield* sql`INSERT INTO jev_evaluation_requests ${sql.insert(
+                Arr.map(requests, (request) => ({
+                  request_id: request.requestId,
+                  cycle_id: request.cycleId,
+                  authority_generation_hash: request.authorityGenerationHash,
+                  payload: sql.json(request),
+                })),
+              )}
+              RETURNING request_id,
+                (tableoid::text || ':' || pg_relation_filenode(tableoid)::text || ':' || ctid::text || ':' || xmin::text || ':' || cmin::text) AS tuple_version,
+                to_regclass('pg_temp.jev_evaluation_requests') IS NULL AS public_table`,
+            )
+            if (insertedRequests.length === requests.length) {
+              const requestById = new Map(requests.map((request) => [request.requestId, request]))
+              committedRequestTuples = insertedRequests.flatMap((row) => {
+                if (!row.public_table) return []
+                const request = requestById.get(row.request_id)
+                return request === undefined
+                  ? []
+                  : [{ requestId: row.request_id, tupleVersion: row.tuple_version, request }]
+              })
+            }
             const dispatches: JevDispatch[] = []
             const deferredDispatches: {
               readonly requestId: string
@@ -510,17 +626,35 @@ export const makeJevBatchStore = Effect.gen(function* () {
           }
         }),
       )
+      for (const entry of committedRequestTuples) {
+        setVerifiedRequestTuple(sql, entry)
+      }
       if (committedObservationPgSha256 !== undefined) {
         verifiedObservationSeals.set(plan.observationHash, committedObservationPgSha256)
         if (committedObservationTupleVersion !== undefined) {
+          const manifest = source.verified.snapshot.manifest
+          const bindings =
+            manifest.candidateSymbols === undefined || manifest.candidateExclusions === undefined
+              ? undefined
+              : (() => {
+                  const excludedSymbols = new Set(manifest.candidateExclusions.map((excluded) => excluded.symbol))
+                  return {
+                    authorityGenerationHash: source.verified.authorityGenerationHash,
+                    observedAt: source.verified.observedAt,
+                    manifestObservedAt: manifest.observedAt,
+                    manifestSnapshotId: manifest.snapshotId,
+                    eligibleSymbols: manifest.candidateSymbols.filter((symbol) => !excludedSymbols.has(symbol)),
+                  }
+                })()
           setVerifiedObservationTuple(
             sql,
             {
               contentHash: plan.observationHash,
               tupleVersion: committedObservationTupleVersion,
               pgSha256: committedObservationPgSha256,
+              ...(bindings === undefined ? {} : { bindings }),
             },
-            plan.cycleId,
+            { cycleId: plan.cycleId, batchId: plan.batchId },
           )
         }
       }
@@ -993,32 +1127,33 @@ export const makeJevBatchStore = Effect.gen(function* () {
               diagnosticOnly: true,
             }),
           )
-          let allFresh = true
           if (Arr.isArrayNonEmpty(entries)) {
-            const { insertedReceipts, insertedResolutions } = yield* Effect.gen(function* () {
-              const insertedReceipts = yield* insertJevEvaluationReceipts(sql, entries)
-              const insertedResolutions = yield* insertJevEvaluationResolutions(
-                sql,
-                Arr.map(entries, ({ resolution }) => resolution),
-              )
-              return { insertedReceipts, insertedResolutions }
-            }).pipe(
+            const [completion] = yield* insertJevEvaluationCompletion(sql, entries, plan, result).pipe(
+              Effect.flatMap(Schema.decodeUnknownEffect(CompletionWriteRow, strictParseOptions)),
               withObservedStage('bayn.jev.batch-completion.phase', {
                 dependency: 'postgresql',
                 operation: 'receipts',
                 diagnosticOnly: true,
               }),
             )
-            const expectedIds = entries.map(({ request }) => request.requestId)
-            allFresh =
-              hasAllInsertedRequestIds(insertedReceipts, expectedIds) &&
-              hasAllInsertedRequestIds(insertedResolutions, expectedIds)
-          }
-
-          // The receipt insert trigger checks the independent committed handoff.
-          // Conflicting receipts and prior abandonment cannot seal a fresh batch.
-          // Both inserts return only IDs whose hash and payload matched the submitted values.
-          if (!allFresh) {
+            if (completion.all_fresh) {
+              if (completion.result_inserted) return { plan, result } satisfies JevBatchEvidence
+              return yield* Effect.gen(function* () {
+                const saved = yield* read(plan.batchId)
+                if (saved === null || saved.result === null)
+                  return yield* persistError('A competing Jev batch result did not commit')
+                return saved
+              }).pipe(
+                withObservedStage('bayn.jev.batch-completion.phase', {
+                  dependency: 'postgresql',
+                  operation: 'result',
+                  diagnosticOnly: true,
+                }),
+              )
+            }
+            // The receipt insert trigger checks the independent committed handoff.
+            // Conflicting receipts and prior abandonment cannot seal a fresh batch.
+            // Any conflict falls back to full evidence verification before recording the batch result.
             yield* sql`SELECT NOT EXISTS (
               SELECT 1 FROM jsonb_array_elements(${sql.json(result.candidates)}::jsonb) candidate
               LEFT JOIN jev_evaluation_receipts receipt ON receipt.request_id=candidate->>'requestId'

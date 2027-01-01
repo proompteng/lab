@@ -9,7 +9,7 @@ import { CandidateObservationStoreLive } from '../db/candidate-observation-postg
 import { NativeAlphaBaselinePreparationLive } from '../db/alpha-baseline-preparation-postgres'
 import { JevBatchStoreLive } from '../db/jev-batch-postgres'
 import { JevExitAdviceStoreLive } from '../db/jev-exit-advice-postgres'
-import { JevInferenceWorkStoreLive } from '../db/jev-inference-work-postgres'
+import { JevInferenceDispatchListenerLive, JevInferenceWorkStoreLive } from '../db/jev-inference-work-postgres'
 import { JevPositionStoreLive } from '../db/jev-position-postgres'
 import { JevEvaluationStoreLive } from '../db/jev-evaluation-postgres'
 import { EntryInferenceJournalLive } from '../db/entry-inference-postgres'
@@ -217,6 +217,7 @@ export const JevRuntimeResourcesLive = (plan: ApplicationPlan) =>
     BaynFeatureFlagsLive(plan.config.featureFlags),
     JevBatchStoreLive.pipe(Layer.provideMerge(JevEvaluationStoreLive)),
     JevExitAdviceStoreLive,
+    JevInferenceDispatchListenerLive,
     JevInferenceWorkStoreLive,
     EntryInferenceJournalLive,
     plan.config.jevKey === undefined

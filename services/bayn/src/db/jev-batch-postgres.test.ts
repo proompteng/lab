@@ -68,8 +68,10 @@ test.each(['success', 'validation', 'lock', 'receipts', 'evidence', 'result'])(
               const [query] = statement.compile()
               if (query.includes('WITH locked_plan AS MATERIALIZED'))
                 return phase('lock').pipe(Effect.as([{ matches: true }]))
-              if (query.includes('INSERT INTO jev_evaluation_receipts')) return phase('receipts')
-              if (query.includes('INSERT INTO jev_evaluation_resolutions')) return Effect.succeed([])
+              if (query.includes('INSERT INTO jev_evaluation_receipts'))
+                return phase('receipts').pipe(
+                  Effect.as([{ all_fresh: false, result_inserted: false, result_matches: true }]),
+                )
               if (query.includes('SELECT NOT EXISTS')) return phase('evidence').pipe(Effect.as([{ matches: true }]))
               if (query.includes('INSERT INTO jev_batch_results'))
                 return phase('result').pipe(Effect.as([{ matches: true }]))
@@ -131,15 +133,13 @@ test.each(['success', 'validation', 'lock', 'receipts', 'evidence', 'result'])(
   },
 )
 
-test.each(['success', 'result'])(
-  'fresh-insert completion skips redundant evidence check and retains outcome at %s',
+test.each(['success', 'receipts'])(
+  'fresh-insert completion collapses receipts, resolutions, and batch result into one CTE and retains outcome at %s',
   async (interrupted) => {
     const fixture = nativeJevFixture()
     const { batchPlan: plan, batchResult: result } = nativeJevDecisionEvidence(fixture)
-    const requestIds = plan.candidates.flatMap((candidate) =>
-      candidate.status === JevCandidatePlanStatus.Requested ? [{ request_id: candidate.request.requestId }] : [],
-    )
     const order: string[] = []
+    const completionQueries: string[] = []
     const phase = (name: string) =>
       Effect.sync(() => order.push(name)).pipe(Effect.andThen(name === interrupted ? Effect.interrupt : Effect.void))
     const exit = await Effect.runPromiseExit(
@@ -156,9 +156,12 @@ test.each(['success', 'result'])(
               const [query] = statement.compile()
               if (query.includes('WITH locked_plan AS MATERIALIZED'))
                 return phase('lock').pipe(Effect.as([{ matches: true }]))
-              if (query.includes('INSERT INTO jev_evaluation_receipts'))
-                return phase('receipts').pipe(Effect.as(requestIds))
-              if (query.includes('INSERT INTO jev_evaluation_resolutions')) return Effect.succeed(requestIds)
+              if (query.includes('INSERT INTO jev_evaluation_receipts')) {
+                completionQueries.push(query)
+                return phase('receipts').pipe(
+                  Effect.as([{ all_fresh: true, result_inserted: true, result_matches: true }]),
+                )
+              }
               if (query.includes('SELECT NOT EXISTS')) return phase('evidence').pipe(Effect.as([{ matches: true }]))
               if (query.includes('INSERT INTO jev_batch_results'))
                 return phase('result').pipe(Effect.as([{ matches: true }]))
@@ -183,10 +186,72 @@ test.each(['success', 'result'])(
       ).pipe(Effect.provide(TestClock.layer()), Effect.provide(Reactivity.layer)),
     )
     expect(Exit.isSuccess(exit)).toBe(interrupted === 'success')
-    expect(order).toEqual(['begin', 'lock', 'receipts', 'result', interrupted === 'success' ? 'commit' : 'rollback'])
+    expect(order).toEqual(['begin', 'lock', 'receipts', interrupted === 'success' ? 'commit' : 'rollback'])
+    expect(completionQueries).toHaveLength(1)
+    expect(completionQueries[0]).toContain('INSERT INTO jev_evaluation_receipts')
+    expect(completionQueries[0]).toContain('INSERT INTO jev_evaluation_resolutions')
+    expect(completionQueries[0]).toContain('INSERT INTO jev_batch_results')
     if (Exit.isFailure(exit)) expect(exit.cause.reasons.every((reason) => reason._tag === 'Interrupt')).toBe(true)
   },
 )
+
+test('fresh-insert completion falls back to read when a competing batch result already committed', async () => {
+  const fixture = nativeJevFixture()
+  const { batchPlan: plan, batchResult: result } = nativeJevDecisionEvidence(fixture)
+  const order: string[] = []
+  const exit = await Effect.runPromiseExit(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const client = yield* makePostgresFixture({
+          acquirer: Effect.die('Competing result completion test must not connect to PostgreSQL'),
+          compiler: PgClient.makeCompiler(undefined, false),
+          spanAttributes: [],
+        })
+        const sql = new Proxy(client, {
+          apply(target, receiver, args) {
+            const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, args)
+            const [query] = statement.compile()
+            if (query.includes('WITH locked_plan AS MATERIALIZED')) {
+              order.push('lock')
+              return Effect.succeed([{ matches: true }])
+            }
+            if (query.includes('INSERT INTO jev_evaluation_receipts')) {
+              order.push('receipts')
+              return Effect.succeed([{ all_fresh: true, result_inserted: false, result_matches: true }])
+            }
+            if (query.includes('FROM jev_batch_plans AS plan')) {
+              order.push('read')
+              return Effect.succeed([
+                {
+                  plan,
+                  plan_pg_sha256: 'a'.repeat(64),
+                  plan_tuple_version: '1:1:(0,1):1:0',
+                  plan_matches: false,
+                  result: null,
+                },
+              ])
+            }
+            return statement
+          },
+          get(target, property, receiver) {
+            if (property === 'withTransaction')
+              return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+                Effect.sync(() => order.push('begin')).pipe(
+                  Effect.andThen(effect),
+                  Effect.onExit((exit) => Effect.sync(() => order.push(Exit.isSuccess(exit) ? 'commit' : 'rollback'))),
+                )
+            if (property === 'json') return (value: unknown) => client`${JSON.stringify(value)}::jsonb`
+            return Reflect.get(target, property, receiver)
+          },
+        })
+        const store = yield* makeJevBatchStore.pipe(Effect.provideService(PgClient.PgClient, sql))
+        return yield* store.complete(plan, fixture.observation.payload, result)
+      }),
+    ).pipe(Effect.provide(TestClock.layer()), Effect.provide(Reactivity.layer)),
+  )
+  expect(Exit.isFailure(exit)).toBe(true)
+  expect(order).toEqual(['begin', 'lock', 'receipts', 'read', 'rollback'])
+})
 
 test.each([
   { commitDelayMs: 0, sourceMatches: true, usable: true },
