@@ -16,6 +16,7 @@ import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { observationUnavailable } from '../broker/alpaca/observed-snapshot'
+import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
 import { CycleStore } from '../cycle/store/model'
 import type { ExecutionCycleClosure } from '../db/execution-cycle-closure'
 import {
@@ -1823,4 +1824,83 @@ describe('full-fill carry latency regressions', () => {
       }
     })
   }
+
+  test('projected steady-state pass with an active bound cycle skips upfront healthSnapshot fence query when preflight succeeds', async () => {
+    const fixture = await executionLifecycleFixture()
+    const observedAt = fixture.document.createdAt
+    const brokerOrderId = '77777777-7777-4777-8777-777777777777'
+    const accepted = acceptedSubmit(fixture.intent, brokerOrderId, observedAt)
+    const record: StoredIntent = {
+      ...storedIntent(fixture.intent, IntentState.Acknowledged, accepted.occurredAt),
+      decision: fixture.risk.evaluation.decision,
+      intent: {
+        ...fixture.intent,
+        state: IntentState.Acknowledged,
+        riskDecisionId: fixture.risk.evaluation.decision.decisionId,
+      },
+    }
+    const services = makeExactReconciliationServices(Authority.Execution)
+    let healthSnapshotCalls = 0
+    const baseSnapshot = observedBrokerSnapshotFixture(accountId, observedAt, observedAt).snapshot
+    const cleanSnapshot = {
+      ...baseSnapshot,
+      positions: { ...baseSnapshot.positions, value: [] },
+      history: {
+        orders: { rows: [], observedAt },
+        fills: [],
+        fees: [],
+      },
+    }
+    const brokerRead = brokerWithProjection(
+      Effect.sync(() => {
+        healthSnapshotCalls += 1
+        return { status: 'ok' }
+      }),
+      {
+        account: services.brokerRead.account,
+        positions: services.brokerRead.positions,
+        orders: services.brokerRead.orders,
+        fillActivities: services.brokerRead.fillActivities,
+        feeActivities: services.brokerRead.feeActivities,
+      },
+      Effect.succeed({
+        snapshot: cleanSnapshot,
+        complete: Effect.void,
+      }),
+    )
+    const cycleStore = cycleStoreFixture({
+      readOldestUnfinished: () => Effect.succeed(Option.some(fixture.boundCycle)),
+      readUnfinished: () => Effect.succeed([fixture.boundCycle]),
+      readDecisionDocument: () => Effect.succeed(Option.some(fixture.document)),
+    })
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(observedAt))
+        const driver = yield* fixtureRecoveryDriver(fixture, () => Effect.die(new Error('unexpected decision build')), {
+          input: fixture.input,
+          capability: { _tag: 'Mutation', executionProgram: sandboxExecutionProgram() },
+        })
+        yield* driver.advance
+        expect(healthSnapshotCalls).toBe(0)
+      }).pipe(
+        Effect.provideService(BrokerRead, brokerRead),
+        Effect.provideService(CycleStore, cycleStore),
+        withExecutionStores(services.executionStore),
+        Effect.provideService(WriterFence, services.writerFence),
+        withFixtureIntentStore({
+          read: () => Effect.succeed(Option.some(record)),
+        }),
+        withFixtureMutationStore({
+          latest: (_id, op) => Effect.succeed(op === MutationOperation.Submit ? accepted : undefined),
+        }),
+        Effect.provideService(CandidateObservationStore, {
+          record: () => Effect.die(new Error('unexpected record')),
+          latestJevWindowEnd: () => Effect.die(new Error('unexpected latestJevWindowEnd')),
+        }),
+        provideJevTestServices,
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+  })
 })

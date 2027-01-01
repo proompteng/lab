@@ -3,12 +3,15 @@ import { Config, DateTime, Effect, Exit, Result, Schema, Semaphore } from 'effec
 
 import { freezeMaterialization } from '../../immutable-evidence'
 import {
+  buildImmutableFeeTail,
   buildImmutableOrderTail,
+  isImmutableFeeTailFresh,
   isImmutableOrderTailFresh,
   makeFeePageReader,
   orderMatchesAccount,
   orderTouchesTail,
   readBrokerSnapshotOnce,
+  type ImmutableFeeTail,
   type ImmutableOrderTail,
 } from '../../reconciliation/broker-history'
 import {
@@ -717,6 +720,17 @@ const tailFillsMatch = (tail: RetainedOrderTail, fills: BrokerHistory['fills']):
   return remaining.size === 0
 }
 
+const retainFeeTail = (snapshot: ObservedBrokerSnapshot): ImmutableFeeTail | undefined => {
+  const { history, account } = snapshot.snapshot
+  const tail = buildImmutableFeeTail({
+    accountId: account.value.id,
+    fees: history.fees,
+    verifiedAtIso: snapshot.completedAt,
+  })
+  if (tail === undefined || !freezeMaterialization(tail.rows)) return undefined
+  return tail
+}
+
 export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
   pages: ReturnType<typeof makeBrokerPageHints> = makeBrokerPageHints(),
 ) {
@@ -734,6 +748,7 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
     | undefined
   let verifiedFees: { readonly feeVersion: string; readonly rows: readonly Observed<FeeActivity>[] } | undefined
   let retainedTail: RetainedOrderTail | undefined
+  let retainedFeeTail: ImmutableFeeTail | undefined
   const clearPreviousCut = () => {
     previous = undefined
     verifiedFees = undefined
@@ -767,12 +782,16 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
     let capturedRetainedFeeVersion: string | undefined
     let capturedHistoryHash: string | undefined
     let capturedTailUsed = false
+    let capturedFeeTailUsed = false
+    let capturedFullFeeAudit = false
     return permit
       .withPermit(
         Effect.gen(function* () {
           capturedRetainedFeeVersion = undefined
           capturedHistoryHash = undefined
           capturedTailUsed = false
+          capturedFeeTailUsed = false
+          capturedFullFeeAudit = false
           const { startedAt } = ticket
           const now = yield* currentUtcInstant
           const generationContinuous =
@@ -781,10 +800,24 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
             previous.completedAt <= now &&
             ticket.generation === previous.generation + 1
           if (!generationContinuous) clearPreviousCut()
-          if (retainedTail !== undefined && !isImmutableOrderTailFresh(retainedTail.orders, Date.parse(now))) {
+          const nowMs = Date.parse(now)
+          if (retainedTail !== undefined && !isImmutableOrderTailFresh(retainedTail.orders, nowMs)) {
             retainedTail = undefined
           }
+          if (retainedFeeTail !== undefined && !isImmutableFeeTailFresh(retainedFeeTail, nowMs)) {
+            retainedFeeTail = undefined
+          }
           const activeTail = retainedTail
+          const activeFeeTail = retainedFeeTail
+          const feeReadOptions = {
+            ...(activeFeeTail === undefined ? {} : { immutableTail: activeFeeTail }),
+            onTailUsed: () => {
+              capturedFeeTailUsed = true
+            },
+            onFullAudit: () => {
+              capturedFullFeeAudit = true
+            },
+          }
           const accountActivity = fresh.accountActivity
           const retainedFeeWitnesses = accountActivity === undefined ? fresh.retainedFeeWitnesses : undefined
           let sampledFees:
@@ -803,7 +836,7 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                     if (verifiedFees?.feeVersion === cut.feeVersion)
                       return { cut, fees: verifiedFees.rows, pendingCashFeeCount: 0 }
                     if (sampledFees?.feeVersion === cut.feeVersion) return { cut, ...sampledFees }
-                    const fees = yield* readFeePages(fresh)
+                    const fees = yield* readFeePages(fresh, feeReadOptions)
                     const confirmed = yield* accountActivity
                     const pendingCashFeeCount = pendingCashFees(cut.feeCounts, fees, startedAt)
                     if (confirmed.version !== cut.version)
@@ -821,7 +854,15 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                     _tag: 'RetainedFees',
                     read: Effect.gen(function* () {
                       const witnesses = yield* retainedFeeWitnesses
-                      const fees = yield* readFeePages(fresh)
+                      if (
+                        capturedRetainedFeeVersion !== undefined &&
+                        capturedRetainedFeeVersion !== witnesses.feeVersion
+                      )
+                        return yield* feeAuthorityUnavailable('FeeWitnessVersionChanged')
+                      if (sampledFees?.feeVersion === witnesses.feeVersion) {
+                        return { fees: sampledFees.fees, pendingCashFeeCount: sampledFees.pendingCashFeeCount }
+                      }
+                      const fees = yield* readFeePages(fresh, feeReadOptions)
                       const confirmed = yield* retainedFeeWitnesses
                       const pendingCashFeeCount = pendingCashFees(witnesses.feeCounts, fees, startedAt, {
                         allowUnwitnessedRows: true,
@@ -835,6 +876,7 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                       if (pendingCashFeeCount === undefined)
                         return yield* feeAuthorityUnavailable('FeeAuthorityMismatch')
                       capturedRetainedFeeVersion = witnesses.feeVersion
+                      sampledFees = { feeVersion: witnesses.feeVersion, fees, pendingCashFeeCount }
                       return { fees, pendingCashFeeCount }
                     }),
                   } as const)
@@ -871,7 +913,7 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                 paperActivities,
                 pages,
                 previous?.historyHash,
-                readFeePages(fresh),
+                readFeePages(fresh, feeReadOptions),
                 Effect.suspend(() => fresh.orders({ status: OrderCollection.Open, limit: ordersPageSize })),
                 options?.canSlideHistory,
                 activeTail?.orders,
@@ -899,7 +941,17 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
               )
             }
           }
+          if (capturedFeeTailUsed && activeFeeTail !== undefined) {
+            if (capture.snapshot.account.value.id !== activeFeeTail.accountId) {
+              return yield* observationUnavailable(
+                'Immutable fee tail invalidated by account mismatch',
+                undefined,
+                BrokerPollFailureReason.SnapshotRejected,
+              )
+            }
+          }
           yield* Effect.annotateCurrentSpan('broker.history.immutable_tail_used', tailUsed)
+          yield* Effect.annotateCurrentSpan('broker.history.immutable_fee_tail_used', capturedFeeTailUsed)
           const openOrders = yield* completeOpenOrders(rawOpenOrders, capture.snapshot.history.orders, fresh.orderById)
           const completedAt = yield* currentUtcInstant
           const candidate = {
@@ -932,9 +984,11 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                     : { retainedFeeVersion: capturedRetainedFeeVersion }),
                 }
                 if (!capturedTailUsed) retainedTail = retainOrderTail(exit.value, pages.orders)
+                if (capturedFullFeeAudit && !capturedFeeTailUsed) retainedFeeTail = retainFeeTail(exit.value)
               } else {
                 clearPreviousCut()
                 retainedTail = undefined
+                retainedFeeTail = undefined
               }
             }),
           ),

@@ -5,11 +5,20 @@ import { Cause, Deferred, Effect, Exit, Fiber, Layer, Option, Tracer } from 'eff
 import type { Connection } from 'effect/sql/SqlConnection'
 import { TestClock } from 'effect/testing'
 
+import { AccountStatus } from '../execution/contracts'
 import { WriterFence, WriterFenceError, WriterFenceLive, type WriterFenceService } from '../execution/writer-fence'
 import type { JournalService } from '../ledger'
+import { decideReconciliation } from '../reconciliation/algebra'
+import type { ReconciliationComparison } from '../reconciliation/broker-model'
 import { postgresQueryFixture } from '../testing/postgres-fixture.test-support'
 import { config as fixtureConfig } from '../testing/runtime-fixtures'
-import { makeReconciliation, ReconciliationStoreError, type ReconciliationIngestion } from './reconciliation'
+import {
+  makeReconciliation,
+  ReconciliationStoreError,
+  type BrokerSnapshot,
+  type ReconciliationIngestion,
+} from './reconciliation'
+import { writeReconciliationPhase } from './reconciliation/write-phase'
 
 const accountId = 'paper-account-contention-unit'
 const busyError = new WriterFenceError({
@@ -254,5 +263,120 @@ describe('reconciliation preparation contention synthetic fault boundaries', () 
 
     expect(Option.isSome(siblingCheckCompleted)).toBe(true)
     expect(checkedOut).toBe(0)
+  })
+
+  test('writeReconciliationPhase uses single-RTT INSERT RETURNING on fresh writes and falls back to SELECT only on conflict', async () => {
+    const reconciledAt = '2026-12-28T20:00:00.000Z'
+    const stateHash = 'a'.repeat(64)
+    const snapshot: BrokerSnapshot = {
+      account: {
+        schemaVersion: 'bayn.paper-account-snapshot.v2',
+        cryptoFeeTier: null,
+        accountId,
+        status: AccountStatus.Active,
+        currency: 'USD',
+        cashMicros: '1000000000',
+        equityMicros: '1000000000',
+        buyingPowerMicros: '1000000000',
+        observedAt: reconciledAt,
+      },
+      cashReportingQuantumMicros: '1',
+      positions: [],
+      positionsObservedAt: reconciledAt,
+      positionSnapshotId: 'b'.repeat(64),
+      accountEventId: 'c'.repeat(64),
+      orders: [],
+      ordersObservedAt: reconciledAt,
+      fills: [],
+      fees: [],
+      valuation: {
+        schemaVersion: 'bayn.paper-valuation.v1',
+        valuationId: 'd'.repeat(64),
+        accountId,
+        sourceHash: 'e'.repeat(64),
+        cashMicros: '1000000000',
+        longMarketValueMicros: '0',
+        shortMarketValueMicros: '0',
+        equityMicros: '1000000000',
+        asOf: reconciledAt,
+      },
+      reconciledAt,
+    }
+    const comparison: ReconciliationComparison = {
+      expectedHash: stateHash,
+      observedHash: stateHash,
+      discrepancies: [],
+      metrics: {
+        brokerPollAgeMs: 0,
+        oldestUnknownMutationAgeMs: 0,
+        cashDifferenceMicros: '0',
+        positionDifferenceMicros: '0',
+        equityDifferenceMicros: '0',
+        accountingExact: true,
+        discrepancyCount: 0,
+      },
+    }
+    const expected = decideReconciliation({ accountId, comparison, previous: [], reconciledAt })
+    if (expected._tag !== 'Success') throw new Error('Expected reconciliation decision')
+    const contentHash = expected.success.contentHash
+
+    const withJsonStub = (client: ReturnType<typeof postgresQueryFixture>) =>
+      Object.assign(client, { json: (value: unknown) => value })
+
+    // 1. Fresh insert: RETURNING returns the row in 1 single SQL round-trip (no follow-up SELECT).
+    const freshQueries: string[] = []
+    const freshSql = withJsonStub(
+      postgresQueryFixture((strings) => {
+        const query = strings.join('')
+        freshQueries.push(query)
+        if (query.includes('INSERT INTO reconciliations') && query.includes('RETURNING content_hash')) {
+          return Effect.succeed([{ content_hash: contentHash, same_source: true }])
+        }
+        return Effect.die(new Error(`unexpected query: ${query}`))
+      }),
+    )
+    const written = await Effect.runPromise(writeReconciliationPhase(freshSql, snapshot, comparison, []))
+    expect(written.contentHash).toBe(contentHash)
+    expect(freshQueries).toHaveLength(1)
+
+    // 2. Conflict replay (ON CONFLICT DO NOTHING returns 0 rows): falls back to SELECT and validates same_source.
+    const conflictQueries: string[] = []
+    const conflictSql = withJsonStub(
+      postgresQueryFixture((strings) => {
+        const query = strings.join('')
+        conflictQueries.push(query)
+        if (query.includes('INSERT INTO reconciliations') && query.includes('RETURNING content_hash')) {
+          return Effect.succeed([])
+        }
+        if (query.includes('SELECT content_hash') && query.includes('FROM reconciliations')) {
+          return Effect.succeed([{ content_hash: contentHash, same_source: true }])
+        }
+        return Effect.die(new Error(`unexpected query: ${query}`))
+      }),
+    )
+    const replayed = await Effect.runPromise(writeReconciliationPhase(conflictSql, snapshot, comparison, []))
+    expect(replayed.contentHash).toBe(contentHash)
+    expect(conflictQueries).toHaveLength(2)
+
+    // 3. Conflict with mismatched source snapshots fails closed.
+    const mismatchSql = withJsonStub(
+      postgresQueryFixture((strings) => {
+        const query = strings.join('')
+        if (query.includes('INSERT INTO reconciliations')) return Effect.succeed([])
+        if (query.includes('SELECT content_hash')) {
+          return Effect.succeed([{ content_hash: contentHash, same_source: false }])
+        }
+        return Effect.die(new Error(`unexpected query: ${query}`))
+      }),
+    )
+    const mismatchExit = await Effect.runPromiseExit(writeReconciliationPhase(mismatchSql, snapshot, comparison, []))
+    expect(Exit.isFailure(mismatchExit)).toBe(true)
+    if (Exit.isFailure(mismatchExit)) {
+      expect(Cause.squash(mismatchExit.cause)).toMatchObject({
+        _tag: 'ReconciliationStoreError',
+        failure: 'invariant',
+        message: 'Stored reconciliation has different source snapshots',
+      })
+    }
   })
 })

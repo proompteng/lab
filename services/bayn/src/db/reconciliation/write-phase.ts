@@ -73,7 +73,7 @@ export const writeReconciliationPhase = (
       const encodedDiscrepancies = yield* Effect.fromResult(
         attempt('reconcile', () => encodeDiscrepancies(reconciliation.discrepancies)),
       )
-      yield* sql`
+      const insertedRows = yield* sql<Record<string, unknown>>`
         INSERT INTO reconciliations (
           reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
           content_hash, status, discrepancies, reconciled_at, account_event_id, position_snapshot_id
@@ -84,14 +84,22 @@ export const writeReconciliationPhase = (
           ${reconciliation.reconciledAt}, ${accountEventId}, ${positionSnapshotId}
         )
         ON CONFLICT (reconciliation_id) DO NOTHING
-        `
-      const [stored] = yield* sql<Record<string, unknown>>`
-        SELECT content_hash, (
+        RETURNING content_hash, (
           account_event_id IS NOT DISTINCT FROM ${accountEventId}::text
           AND position_snapshot_id IS NOT DISTINCT FROM ${positionSnapshotId}::text
         ) AS same_source
-        FROM reconciliations WHERE reconciliation_id = ${reconciliation.reconciliationId}
-      `.pipe(Effect.flatMap(decodeContent))
+        `
+      const [stored] = yield* decodeContent(
+        insertedRows.length > 0
+          ? insertedRows
+          : yield* sql<Record<string, unknown>>`
+              SELECT content_hash, (
+                account_event_id IS NOT DISTINCT FROM ${accountEventId}::text
+                AND position_snapshot_id IS NOT DISTINCT FROM ${positionSnapshotId}::text
+              ) AS same_source
+              FROM reconciliations WHERE reconciliation_id = ${reconciliation.reconciliationId}
+            `,
+      )
       yield* fromDecision('reconcile', validateReconciliationReadback(reconciliation, stored.content_hash))
       if (!stored.same_source)
         return yield* storeError('reconcile', 'invariant', 'Stored reconciliation has different source snapshots')

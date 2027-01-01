@@ -283,7 +283,9 @@ export const makeReconciliation = (
         prepared._tag === 'Prepared' && prepared.inline
           ? Effect.gen(function* () {
               // This added read belongs to finalization: a failed query must not erase prepared broker facts.
-              if (yield* hasPendingPosting(accountId)) return prepared
+              // When preparation kept reusedFingerprints, hasPendingPosting was already false under this
+              // account advisory lock and no settlement/fee/accrual rows were inserted or mutated.
+              if (prepared.fingerprints === undefined && (yield* hasPendingPosting(accountId))) return prepared
               const persisted = yield* reconcileTransaction(prepared.snapshot, 'verify-only', prepared.fingerprints)
               return { _tag: 'Completed', snapshot: prepared.snapshot, persisted }
             })

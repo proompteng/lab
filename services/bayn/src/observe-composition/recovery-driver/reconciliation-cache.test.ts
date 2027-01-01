@@ -214,6 +214,56 @@ describe('reconciliation cache ET trading-date rollover', () => {
     expect(refreshCalls).toBe(1)
     expect(result).toBe(refreshed)
   })
+
+  test('reconciliationForPreparation skips pre-refresh readAuthority when cache is empty', async () => {
+    const nowIso = '2026-09-04T15:00:00.000Z'
+    const nowMs = Date.parse(nowIso)
+    const refreshed = reconciliationResultAt(nowIso)
+    const authority = refreshed.riskContext.authority
+    if (authority === null) throw new Error('Expected authority in reconciliation fixture')
+
+    let authorityReads = 0
+    let refreshCalls = 0
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs)
+        const cache = yield* reconciliationForPreparation(
+          undefined,
+          Effect.sync(() => {
+            refreshCalls += 1
+            return refreshed
+          }),
+          Effect.sync(() => {
+            authorityReads += 1
+            return authority
+          }),
+          30_000,
+        )
+        expect(yield* cache.read).toBe(refreshed)
+        expect(refreshCalls).toBe(1)
+        expect(authorityReads).toBe(0)
+
+        const emptyPricingCache = yield* reconciliationForPreparation(
+          undefined,
+          Effect.sync(() => {
+            refreshCalls += 1
+            return refreshed
+          }),
+          Effect.sync(() => {
+            authorityReads += 1
+            return authority
+          }),
+          30_000,
+        )
+        const priced = yield* emptyPricingCache.readForPricing(10_000)
+        expect(priced.reconciliation).toBe(refreshed)
+        expect(priced.freshUntil).toBe(nowMs + 30_000)
+        expect(refreshCalls).toBe(2)
+        // Only the post-refresh authority recheck runs (pre-refresh readAuthority skipped on Empty state).
+        expect(authorityReads).toBe(1)
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
 })
 
 describe('routeDecisionReconciliationFailure classification', () => {
