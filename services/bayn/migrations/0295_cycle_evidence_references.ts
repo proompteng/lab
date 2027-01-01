@@ -66,6 +66,21 @@ export const cycleEvidenceReaders = Effect.gen(function* () {
     END $fn$`
 })
 
+// Restrict PostgreSQL's default PUBLIC function access to the existing audit role.
+// The functions also check SELECT on the parent relation on each invocation.
+export const restrictAuditEvidenceReaders = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient
+  yield* sql`REVOKE ALL ON FUNCTION public.audit_cycle_decision_document(text,text),
+    public.audit_candidate_observation_payload(text,text) FROM PUBLIC`
+  yield* sql`DO $migration$
+    BEGIN
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bayn_audit_ro') THEN
+        GRANT EXECUTE ON FUNCTION public.audit_cycle_decision_document(text,text),
+          public.audit_candidate_observation_payload(text,text) TO bayn_audit_ro;
+      END IF;
+    END $migration$`
+})
+
 // No scan or rewrite during startup. Full documents cross the validation boundary, but
 // only the source owns each body. Reads resolve references inside one MVCC snapshot.
 export default Effect.gen(function* () {
@@ -109,6 +124,8 @@ export default Effect.gen(function* () {
       WHERE o.cycle_id = p_cycle AND o.content_hash = p_observation;
       RETURN body;
     END $fn$`
+
+  yield* restrictAuditEvidenceReaders
 
   yield* sql`CREATE FUNCTION compact_candidate_payload(body jsonb) RETURNS jsonb
     LANGUAGE plpgsql STRICT AS $fn$

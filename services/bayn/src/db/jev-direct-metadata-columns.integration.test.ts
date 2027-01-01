@@ -561,6 +561,8 @@ describePostgres('Wave 19C direct JEV base-table metadata columns and zero-TOAST
             yield* sql`SAVEPOINT evidence_role`
             yield* sql`CREATE ROLE bayn_evidence_reader_test LOGIN NOINHERIT`
             yield* sql`GRANT USAGE ON SCHEMA public TO bayn_evidence_reader_test`
+            yield* sql`GRANT EXECUTE ON FUNCTION public.audit_cycle_decision_document(text,text),
+              public.audit_candidate_observation_payload(text,text) TO bayn_evidence_reader_test`
             yield* sql`SET LOCAL ROLE bayn_evidence_reader_test`
             const readDecision = sql`SELECT public.audit_cycle_decision_document(${doc.bindings.cycleId}, ${doc.contentHash})::text =
             ${sql.json(doc)}::jsonb::text AS exact`
