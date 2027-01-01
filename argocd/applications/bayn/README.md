@@ -362,8 +362,9 @@ prior resource values through a reviewed commit and the same Kargo path. Infrast
 claims use 500Gi Ceph RBD volumes in the `ssd` pool. Each instance has a separate 32Gi WAL volume in
 the same pool. Required host anti-affinity, synchronous `ANY 1`, TLS, checksums and backups remain enabled.
 
-The [November 9 migration record](../../../docs/bayn/unified-nvme-migration.md) documents the bulk archive copy
-into this database. Live Kafka projection now runs in memory and application startup owns financial schema migrations.
+Live Kafka projection runs in memory. Application startup owns financial schema migrations.
+Use the [CNPG restore drill](../../../docs/bayn/cnpg-backup-restore.md#isolated-restore-drill) to check recovery.
+For planned cache maintenance, follow the [Valkey role transfer procedure](../bayn-valkey/README.md#transfer-the-primary-role).
 
 ### Dedicated experiment ledger writer
 
