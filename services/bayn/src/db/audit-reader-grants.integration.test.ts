@@ -280,6 +280,7 @@ integration('Bayn audit reader grants', () => {
               ).toEqual([])
               expect(yield* sql`SELECT 1 FROM public.orders LIMIT 0`).toEqual([])
               expect(yield* sql`SELECT 1 FROM public.broker_order_tails LIMIT 0`).toEqual([])
+              expect(yield* sql`SELECT 1 FROM public.execution_controller_blob_sources LIMIT 0`).toEqual([])
               expect(yield* sql`SELECT 1 FROM public.broker_fee_accounting_evidence LIMIT 0`).toEqual([])
               const ledgerAnalysis = seed.analyses.find(
                 (item) => item.name === 'Bayn: Alpha research experiment ledger',
@@ -323,13 +324,6 @@ integration('Bayn audit reader grants', () => {
                 .withTransaction(sql`SELECT 1 FROM public.execution_decision_reference_targets LIMIT 0`)
                 .pipe(Effect.result)
               expect(deniedTargets).toMatchObject({
-                _tag: 'Failure',
-                failure: { reason: { cause: { code: '42501' } } },
-              })
-              const deniedBlobSources = yield* sql
-                .withTransaction(sql`SELECT 1 FROM public.execution_controller_blob_sources LIMIT 0`)
-                .pipe(Effect.result)
-              expect(deniedBlobSources).toMatchObject({
                 _tag: 'Failure',
                 failure: { reason: { cause: { code: '42501' } } },
               })

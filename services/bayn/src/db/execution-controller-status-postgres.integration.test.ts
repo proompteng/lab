@@ -1266,4 +1266,206 @@ describePostgres('PostgreSQL execution controller diagnostics', () => {
       }),
     )
   })
+
+  test('ensure_execution_controller_observation_partition atomically splits already-populated DEFAULT ranges without losing data or mutability guards', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+
+        // Pick a week beyond the 13 pre-created weekly partitions (>14 weeks ahead) so inserts land in DEFAULT.
+        const [window] = yield* sql<{
+          weekStart: string
+          weekEnd: string
+          ts1: string
+          ts2: string
+          tsSub: string
+          otherDefaultTs: string
+        }>`
+          WITH base AS (
+            SELECT date_trunc('week', clock_timestamp() AT TIME ZONE 'UTC') + interval '168 days' AS target_monday_utc
+          )
+          SELECT
+            to_char(target_monday_utc, 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS "weekStart",
+            to_char(target_monday_utc + interval '7 days', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS "weekEnd",
+            to_char(target_monday_utc + interval '1 day', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS ts1,
+            to_char(target_monday_utc + interval '2 days', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS ts2,
+            to_char(target_monday_utc + interval '3 days', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS "tsSub",
+            to_char(target_monday_utc + interval '21 days', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS "otherDefaultTs"
+          FROM base
+        `
+
+        const status1 = {
+          controller_key: 'split-ctrl',
+          plan_hash: 'a'.repeat(64),
+          active: true,
+          epoch: 1,
+          last_sequence: 11,
+          last_receipt_hash: '1'.repeat(64),
+          completed_at: window!.ts1,
+          last_pass: {
+            result: 'SUCCESS',
+            outcome: 'WINDOW_CLOSED',
+            observedAt: window!.ts1,
+            closedEntryWindow: {
+              schemaVersion: 'bayn.closed-entry-window.v1',
+              calendar: { sessions: [{ date: '2027-06-15', open: '09:30', close: '16:00' }] },
+            },
+          },
+        }
+        const status2 = {
+          controller_key: 'split-ctrl',
+          plan_hash: 'a'.repeat(64),
+          active: true,
+          epoch: 1,
+          last_sequence: 12,
+          last_receipt_hash: '2'.repeat(64),
+          completed_at: window!.ts2,
+          last_pass: {
+            result: 'SUCCESS',
+            outcome: 'RECOVERED',
+            recoveryAction: 'WAITING',
+            waitReason: 'JEV_POSITION_HELD',
+            observedAt: window!.ts2,
+            positionHold: {
+              evidence: {
+                portfolio: { brokerState: { cash: '500', orders: [{ id: 'ord-split', qty: '3.00' }] } },
+                source: { bars: [{ t: 1, c: 100 }] },
+              },
+            },
+          },
+        }
+        const statusSub = {
+          controller_key: 'split-ctrl',
+          plan_hash: 'a'.repeat(64),
+          active: true,
+          epoch: 1,
+          last_sequence: 13,
+          last_receipt_hash: '3'.repeat(64),
+          completed_at: window!.tsSub,
+          last_pass: { result: 'SUCCESS', outcome: 'ALREADY_ACQUIRED', observedAt: window!.tsSub },
+        }
+        const statusOtherDefault = {
+          controller_key: 'split-ctrl',
+          plan_hash: 'a'.repeat(64),
+          active: true,
+          epoch: 1,
+          last_sequence: 14,
+          last_receipt_hash: '4'.repeat(64),
+          completed_at: window!.otherDefaultTs,
+          last_pass: { result: 'SUCCESS', outcome: 'ALREADY_ACQUIRED', observedAt: window!.otherDefaultTs },
+        }
+
+        yield* sql`INSERT INTO public.execution_controller_observations (controller_key, recorded_at, status)
+          VALUES
+            ('split-ctrl', ${window!.ts1}::timestamptz, ${sql.json(status1)}),
+            ('split-ctrl', ${window!.ts2}::timestamptz, ${sql.json(status2)}),
+            ('split-ctrl', ${window!.otherDefaultTs}::timestamptz, ${sql.json(statusOtherDefault)})`
+
+        // Also include a SAVEPOINT subtransaction row in DEFAULT (untrusted inserted_xid) to verify
+        // split preserves untrusted status without promoting it to trusted.
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`SAVEPOINT split_sub`
+            yield* sql`INSERT INTO public.execution_controller_observations (controller_key, recorded_at, status)
+              VALUES ('split-ctrl', ${window!.tsSub}::timestamptz, ${sql.json(statusSub)})`
+            yield* sql`RELEASE SAVEPOINT split_sub`
+          }),
+        )
+
+        const beforeRows = yield* sql<{
+          observation_id: string
+          last_sequence: string
+          part: string
+          replayed: Record<string, unknown>
+        }>`
+          SELECT
+            observation_id::text,
+            last_sequence::text,
+            tableoid::regclass::text AS part,
+            replay_controller_status(o) AS replayed
+          FROM public.execution_controller_observations AS o
+          WHERE controller_key = 'split-ctrl'
+          ORDER BY observation_id
+        `
+        expect(beforeRows).toHaveLength(4)
+        for (const row of beforeRows) {
+          expect(row.part).toBe('execution_controller_observations_default')
+        }
+
+        // Direct DELETE/UPDATE on DEFAULT remains rejected before split.
+        expect(
+          Exit.isFailure(
+            yield* Effect.exit(
+              sql`DELETE FROM public.execution_controller_observations_default WHERE controller_key = 'split-ctrl'`,
+            ),
+          ),
+        ).toBe(true)
+        expect(
+          Exit.isFailure(
+            yield* Effect.exit(
+              sql`UPDATE public.execution_controller_observations_default SET controller_key = 'x' WHERE controller_key = 'split-ctrl'`,
+            ),
+          ),
+        ).toBe(true)
+
+        // Split the populated week out of DEFAULT into its dedicated weekly partition.
+        const [created] = yield* sql<{ part: string }>`
+          SELECT public.ensure_execution_controller_observation_partition(${window!.ts1}::timestamptz)::text AS part
+        `
+        expect(created?.part).toMatch(/^execution_controller_observations_w\d{4}_\d{2}_\d{2}$/)
+
+        // Zero rows remain in DEFAULT for the split week; the unrelated later-week row remains in DEFAULT.
+        expect(
+          yield* sql<{ count: number }>`
+            SELECT count(*)::int AS count
+            FROM public.execution_controller_observations_default
+            WHERE recorded_at >= ${window!.weekStart}::timestamptz
+              AND recorded_at < ${window!.weekEnd}::timestamptz
+          `,
+        ).toEqual([{ count: 0 }])
+
+        const afterRows = yield* sql<{
+          observation_id: string
+          last_sequence: string
+          part: string
+          trusted: boolean
+          replayed: Record<string, unknown>
+        }>`
+          SELECT
+            observation_id::text,
+            last_sequence::text,
+            tableoid::regclass::text AS part,
+            (inserted_xid IS NOT NULL AND xmin <> '2'::xid AND xmin = inserted_xid::xid) AS trusted,
+            replay_controller_status(o) AS replayed
+          FROM public.execution_controller_observations AS o
+          WHERE controller_key = 'split-ctrl'
+          ORDER BY observation_id
+        `
+        expect(afterRows.map((r) => r.observation_id)).toEqual(beforeRows.map((r) => r.observation_id))
+        expect(afterRows.map((r) => r.replayed)).toEqual(beforeRows.map((r) => r.replayed))
+        const moved = afterRows.filter((r) => r.last_sequence !== '14')
+        const untouched = afterRows.find((r) => r.last_sequence === '14')
+        expect(moved).toHaveLength(3)
+        for (const row of moved) {
+          expect(row.part).toBe(created!.part)
+        }
+        // Top-level rows stay trusted after move; subtransaction row stays untrusted (falls back to status JSONB).
+        expect(moved.find((r) => r.last_sequence === '11')?.trusted).toBe(true)
+        expect(moved.find((r) => r.last_sequence === '12')?.trusted).toBe(true)
+        expect(moved.find((r) => r.last_sequence === '13')?.trusted).toBe(false)
+        expect(untouched?.part).toBe('execution_controller_observations_default')
+
+        // Direct DELETE/UPDATE/TRUNCATE on both DEFAULT and the new weekly partition still fail closed after split.
+        for (const blocked of [
+          sql`DELETE FROM public.execution_controller_observations_default WHERE controller_key = 'split-ctrl'`,
+          sql`UPDATE public.execution_controller_observations_default SET controller_key = 'x' WHERE controller_key = 'split-ctrl'`,
+          sql.unsafe(`DELETE FROM public.${created!.part} WHERE controller_key = 'split-ctrl'`),
+          sql.unsafe(`UPDATE public.${created!.part} SET controller_key = 'x' WHERE controller_key = 'split-ctrl'`),
+          sql.unsafe(`TRUNCATE public.${created!.part}`),
+        ]) {
+          expect(Exit.isFailure(yield* Effect.exit(blocked))).toBe(true)
+        }
+      }),
+    )
+  })
 })

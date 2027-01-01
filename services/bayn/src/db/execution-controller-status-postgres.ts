@@ -1,5 +1,5 @@
 import { PgClient } from '@effect/sql-pg'
-import { Effect, Layer, Result, Schema } from 'effect'
+import { Clock, Effect, Layer, Result, Schema } from 'effect'
 import { isSqlError } from 'effect/sql/SqlError'
 
 import { makeExecutionCalendarObservation, makeIntradayCycleWindow } from '../cycle/construction'
@@ -52,6 +52,55 @@ interface RetainedControllerOrders {
 }
 
 const maximumRetainedOrdersEntries = 16
+const observationPartitionEnsureIntervalMs = 12 * 60 * 60 * 1_000
+const observationPartitionHorizonWeeks = 12
+
+interface ObservationPartitionMaintainerState {
+  lastEnsuredAtMs: number
+  inFlight: boolean
+}
+
+const ensureObservationPartitionsAfterCommit = (
+  sql: PgClient.PgClient,
+  state: ObservationPartitionMaintainerState,
+): Effect.Effect<void> =>
+  Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis
+    if (state.inFlight || now - state.lastEnsuredAtMs < observationPartitionEnsureIntervalMs) {
+      return
+    }
+    state.inFlight = true
+    yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          yield* sql`SET LOCAL lock_timeout = '500ms'`
+          yield* sql`
+            SELECT public.ensure_execution_controller_observation_partition(
+              (date_trunc('week', clock_timestamp() AT TIME ZONE 'UTC') + (w * interval '7 days')) AT TIME ZONE 'UTC'
+            )
+            FROM generate_series(0, ${observationPartitionHorizonWeeks}) AS w
+            WHERE to_regprocedure('public.ensure_execution_controller_observation_partition(timestamptz)') IS NOT NULL
+          `
+        }),
+      )
+      .pipe(
+        Effect.tap(() =>
+          Clock.currentTimeMillis.pipe(
+            Effect.tap((completedAtMs) =>
+              Effect.sync(() => {
+                state.lastEnsuredAtMs = completedAtMs
+              }),
+            ),
+          ),
+        ),
+        Effect.ignore,
+        Effect.ensuring(
+          Effect.sync(() => {
+            state.inFlight = false
+          }),
+        ),
+      )
+  })
 
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -318,6 +367,7 @@ const project = (
   sql: PgClient.PgClient,
   candidate: ExecutionControllerStatus,
   retainedOrdersCache: Map<string, RetainedControllerOrders>,
+  partitionMaintainer: ObservationPartitionMaintainerState,
 ): Effect.Effect<ExecutionControllerStatusProjection, ExecutionControllerStatusStoreError> =>
   Schema.decodeUnknownEffect(
     ExecutionControllerStatusSchema,
@@ -505,6 +555,7 @@ const project = (
                         Effect.asVoid,
                       ),
               ),
+              Effect.tap(() => ensureObservationPartitionsAfterCommit(sql, partitionMaintainer).pipe(sql.afterCommit)),
               Effect.flatMap((expectedSession) =>
                 Effect.fromResult(
                   decideControllerStatusProjection({
@@ -552,8 +603,9 @@ const project = (
 const makeStore = Effect.gen(function* () {
   const sql = yield* PgClient.PgClient
   const retainedOrdersCache = new Map<string, RetainedControllerOrders>()
+  const partitionMaintainer: ObservationPartitionMaintainerState = { lastEnsuredAtMs: 0, inFlight: false }
   return {
-    project: (status) => project(sql, status, retainedOrdersCache),
+    project: (status) => project(sql, status, retainedOrdersCache, partitionMaintainer),
     read: (controllerKey) => read(sql, controllerKey),
     readForAdvance: (controllerKey, epoch, sequence) => readForAdvance(sql, controllerKey, epoch, sequence),
   } satisfies ExecutionControllerStatusStoreShape

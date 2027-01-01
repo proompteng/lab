@@ -531,6 +531,29 @@ export default Effect.gen(function* () {
   $migration$`
 
   // 6. Weekly partition maintenance helper (idempotent, owner-only).
+  //    Handles both pre-creation of empty weeks and atomic splitting of already-populated
+  //    ranges out of public.execution_controller_observations_default so observations never
+  //    stay trapped in DEFAULT if maintenance runs late.
+  yield* sql`CREATE OR REPLACE FUNCTION public.guard_execution_controller_observations_mutation()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $fn$
+    BEGIN
+      IF TG_OP = 'DELETE'
+        AND TG_TABLE_SCHEMA = 'public'
+        AND TG_TABLE_NAME = 'execution_controller_observations_default'
+        AND pg_catalog.current_setting('bayn.allow_default_partition_split', true) = 'on'
+        AND pg_catalog.pg_has_role(
+          current_user,
+          (SELECT c.relowner FROM pg_catalog.pg_class AS c WHERE c.oid = TG_RELID),
+          'MEMBER'
+        ) THEN
+        RETURN OLD;
+      END IF;
+      RAISE EXCEPTION 'evidence table % is append-only', TG_TABLE_NAME USING ERRCODE = '55000';
+    END
+    $fn$`
+
   yield* sql`CREATE OR REPLACE FUNCTION public.ensure_execution_controller_observation_partition(p_at timestamptz)
     RETURNS regclass
     LANGUAGE plpgsql
@@ -544,11 +567,14 @@ export default Effect.gen(function* () {
       v_existing regclass;
       v_legacy_upper timestamptz;
       v_time_idx_name text;
+      v_has_default boolean;
+      v_moved_count bigint := 0;
     BEGIN
       IF p_at IS NULL THEN
         RAISE EXCEPTION 'partition timestamp is required' USING ERRCODE = '22004';
       END IF;
 
+      -- Fast path: zero locks when the weekly partition already exists.
       v_existing := to_regclass(format('public.%I', v_part_name));
       IF v_existing IS NOT NULL THEN
         RETURN v_existing;
@@ -574,31 +600,196 @@ export default Effect.gen(function* () {
         v_week_start := v_legacy_upper;
       END IF;
 
-      BEGIN
+      -- Acquire locks in PostgreSQL's own partition-attachment order (parent -> DEFAULT)
+      -- to serialize concurrent partition creation and any DEFAULT range split without deadlocks.
+      LOCK TABLE public.execution_controller_observations IN SHARE UPDATE EXCLUSIVE MODE;
+      v_has_default := to_regclass('public.execution_controller_observations_default') IS NOT NULL;
+      IF v_has_default THEN
+        LOCK TABLE public.execution_controller_observations_default IN ACCESS EXCLUSIVE MODE;
+      END IF;
+
+      -- Double-check after locking in case a concurrent caller already created the partition.
+      v_existing := to_regclass(format('public.%I', v_part_name));
+      IF v_existing IS NOT NULL THEN
+        RETURN v_existing;
+      END IF;
+
+      -- If rows for this week already landed in DEFAULT, stage and remove them atomically
+      -- before attaching the weekly partition, then re-insert them verbatim into the new partition.
+      IF v_has_default AND EXISTS (
+        SELECT 1
+        FROM public.execution_controller_observations_default
+        WHERE recorded_at >= v_week_start
+          AND recorded_at < v_week_end
+        LIMIT 1
+      ) THEN
+        DROP TABLE IF EXISTS pg_temp._bayn_obs_default_split;
+        CREATE TEMP TABLE _bayn_obs_default_split (
+          observation_id bigint NOT NULL,
+          controller_key text NOT NULL,
+          recorded_at timestamptz NOT NULL,
+          status jsonb NOT NULL,
+          orders_sha256 bytea,
+          orders_source_id bigint,
+          calendar_blob_sha256 bytea,
+          entry_abstention_blob_sha256 bytea,
+          orders_blob_sha256 bytea,
+          hold_source_blob_sha256 bytea,
+          inserted_xid xid8,
+          plan_hash text,
+          active boolean,
+          epoch bigint,
+          last_sequence bigint,
+          last_receipt_hash text,
+          completed_at timestamptz,
+          execution_issued_at timestamptz,
+          execution_build_source_revision text,
+          execution_build_image_digest text,
+          has_last_pass_object boolean
+        ) ON COMMIT DROP;
+
+        INSERT INTO pg_temp._bayn_obs_default_split (
+          observation_id,
+          controller_key,
+          recorded_at,
+          status,
+          orders_sha256,
+          orders_source_id,
+          calendar_blob_sha256,
+          entry_abstention_blob_sha256,
+          orders_blob_sha256,
+          hold_source_blob_sha256,
+          inserted_xid,
+          plan_hash,
+          active,
+          epoch,
+          last_sequence,
+          last_receipt_hash,
+          completed_at,
+          execution_issued_at,
+          execution_build_source_revision,
+          execution_build_image_digest,
+          has_last_pass_object
+        )
+        SELECT
+          d.observation_id,
+          d.controller_key,
+          d.recorded_at,
+          d.status,
+          d.orders_sha256,
+          d.orders_source_id,
+          d.calendar_blob_sha256,
+          d.entry_abstention_blob_sha256,
+          d.orders_blob_sha256,
+          d.hold_source_blob_sha256,
+          CASE
+            WHEN d.inserted_xid IS NOT NULL AND d.xmin <> '2'::xid AND d.xmin = d.inserted_xid::xid
+            THEN d.inserted_xid
+            ELSE NULL
+          END,
+          d.plan_hash,
+          d.active,
+          d.epoch,
+          d.last_sequence,
+          d.last_receipt_hash,
+          d.completed_at,
+          d.execution_issued_at,
+          d.execution_build_source_revision,
+          d.execution_build_image_digest,
+          d.has_last_pass_object
+        FROM public.execution_controller_observations_default AS d
+        WHERE d.recorded_at >= v_week_start
+          AND d.recorded_at < v_week_end;
+
+        GET DIAGNOSTICS v_moved_count = ROW_COUNT;
+
+        PERFORM pg_catalog.set_config('bayn.allow_default_partition_split', 'on', true);
+        DELETE FROM public.execution_controller_observations_default AS d
+        USING pg_temp._bayn_obs_default_split AS s
+        WHERE d.observation_id = s.observation_id
+          AND d.recorded_at = s.recorded_at;
+        PERFORM pg_catalog.set_config('bayn.allow_default_partition_split', 'off', true);
+      END IF;
+
+      EXECUTE format(
+        'CREATE TABLE public.%I PARTITION OF public.execution_controller_observations FOR VALUES FROM (%L) TO (%L)',
+        v_part_name,
+        v_week_start,
+        v_week_end
+      );
+      SELECT idx.relname INTO v_time_idx_name
+      FROM pg_inherits AS inh
+      JOIN pg_class AS idx ON idx.oid = inh.inhrelid
+      JOIN pg_index AS ix ON ix.indexrelid = idx.oid
+      WHERE inh.inhparent = 'public.execution_controller_observations_time'::regclass
+        AND ix.indrelid = format('public.%I', v_part_name)::regclass;
+      IF v_time_idx_name IS NOT NULL AND v_time_idx_name <> v_part_name || '_time' THEN
+        EXECUTE format('ALTER INDEX public.%I RENAME TO %I', v_time_idx_name, v_part_name || '_time');
+      END IF;
+      EXECUTE format(
+        'CREATE TRIGGER %I BEFORE TRUNCATE ON public.%I FOR EACH STATEMENT EXECUTE FUNCTION public.reject_evidence_mutation()',
+        v_part_name || '_no_truncate',
+        v_part_name
+      );
+
+      IF v_moved_count > 0 THEN
+        PERFORM pg_catalog.set_config('bayn.replaying_default_partition_split', 'on', true);
         EXECUTE format(
-          'CREATE TABLE public.%I PARTITION OF public.execution_controller_observations FOR VALUES FROM (%L) TO (%L)',
-          v_part_name,
-          v_week_start,
-          v_week_end
-        );
-        SELECT idx.relname INTO v_time_idx_name
-        FROM pg_inherits AS inh
-        JOIN pg_class AS idx ON idx.oid = inh.inhrelid
-        JOIN pg_index AS ix ON ix.indexrelid = idx.oid
-        WHERE inh.inhparent = 'public.execution_controller_observations_time'::regclass
-          AND ix.indrelid = format('public.%I', v_part_name)::regclass;
-        IF v_time_idx_name IS NOT NULL AND v_time_idx_name <> v_part_name || '_time' THEN
-          EXECUTE format('ALTER INDEX public.%I RENAME TO %I', v_time_idx_name, v_part_name || '_time');
-        END IF;
-        EXECUTE format(
-          'CREATE TRIGGER %I BEFORE TRUNCATE ON public.%I FOR EACH STATEMENT EXECUTE FUNCTION public.reject_evidence_mutation()',
-          v_part_name || '_no_truncate',
+          $ins$
+            INSERT INTO public.%I (
+              observation_id,
+              controller_key,
+              recorded_at,
+              status,
+              orders_sha256,
+              orders_source_id,
+              calendar_blob_sha256,
+              entry_abstention_blob_sha256,
+              orders_blob_sha256,
+              hold_source_blob_sha256,
+              inserted_xid,
+              plan_hash,
+              active,
+              epoch,
+              last_sequence,
+              last_receipt_hash,
+              completed_at,
+              execution_issued_at,
+              execution_build_source_revision,
+              execution_build_image_digest,
+              has_last_pass_object
+            )
+            OVERRIDING SYSTEM VALUE
+            SELECT
+              observation_id,
+              controller_key,
+              recorded_at,
+              status,
+              orders_sha256,
+              orders_source_id,
+              calendar_blob_sha256,
+              entry_abstention_blob_sha256,
+              orders_blob_sha256,
+              hold_source_blob_sha256,
+              inserted_xid,
+              plan_hash,
+              active,
+              epoch,
+              last_sequence,
+              last_receipt_hash,
+              completed_at,
+              execution_issued_at,
+              execution_build_source_revision,
+              execution_build_image_digest,
+              has_last_pass_object
+            FROM pg_temp._bayn_obs_default_split
+            ORDER BY observation_id
+          $ins$,
           v_part_name
         );
-      EXCEPTION
-        WHEN duplicate_table THEN
-          NULL;
-      END;
+        PERFORM pg_catalog.set_config('bayn.replaying_default_partition_split', 'off', true);
+        DROP TABLE IF EXISTS pg_temp._bayn_obs_default_split;
+      END IF;
 
       RETURN format('public.%I', v_part_name)::regclass;
     END
@@ -621,6 +812,18 @@ export default Effect.gen(function* () {
       v_blob jsonb;
       v_digest bytea;
     BEGIN
+      -- When splitting pre-existing rows out of DEFAULT into their newly attached weekly partition,
+      -- preserve the exact already-slimmed status, blob references, and promoted columns verbatim.
+      IF pg_catalog.current_setting('bayn.replaying_default_partition_split', true) = 'on'
+        AND pg_catalog.pg_has_role(
+          current_user,
+          (SELECT c.relowner FROM pg_catalog.pg_class AS c WHERE c.oid = TG_RELID),
+          'MEMBER'
+        ) THEN
+        NEW.inserted_xid := CASE WHEN NEW.inserted_xid IS NOT NULL THEN pg_catalog.pg_current_xact_id() ELSE NULL END;
+        RETURN NEW;
+      END IF;
+
       -- Reject callers attempting to forge blob or legacy order reference columns directly.
       IF NEW.orders_sha256 IS NOT NULL
         OR NEW.orders_source_id IS NOT NULL
@@ -810,6 +1013,14 @@ export default Effect.gen(function* () {
         OR (TG_TABLE_SCHEMA = 'public'
           AND starts_with(TG_TABLE_NAME, 'execution_controller_observations_')
           AND pg_catalog.pg_partition_root(TG_RELID) = 'public.execution_controller_observations'::regclass) THEN
+        IF pg_catalog.current_setting('bayn.replaying_default_partition_split', true) = 'on'
+          AND pg_catalog.pg_has_role(
+            current_user,
+            (SELECT c.relowner FROM pg_catalog.pg_class AS c WHERE c.oid = TG_RELID),
+            'MEMBER'
+          ) THEN
+          RETURN NEW;
+        END IF;
         s_kind := 'CONTROLLER';
         s_controller := NEW.controller_key;
         IF NEW.inserted_xid IS NOT NULL THEN
@@ -902,6 +1113,14 @@ export default Effect.gen(function* () {
     LANGUAGE plpgsql
     AS $function$
     BEGIN
+      IF pg_catalog.current_setting('bayn.replaying_default_partition_split', true) = 'on'
+        AND pg_catalog.pg_has_role(
+          current_user,
+          (SELECT c.relowner FROM pg_catalog.pg_class AS c WHERE c.oid = TG_RELID),
+          'MEMBER'
+        ) THEN
+        RETURN NEW;
+      END IF;
       PERFORM public.witness_committed_system_evidence(
         NEW.controller_key,
         CASE WHEN NEW.inserted_xid IS NOT NULL THEN NEW.plan_hash ELSE NEW.status->>'plan_hash' END
@@ -933,7 +1152,7 @@ export default Effect.gen(function* () {
     ON public.execution_controller_observations`
   yield* sql`CREATE TRIGGER execution_controller_observations_immutable
     BEFORE UPDATE OR DELETE ON public.execution_controller_observations
-    FOR EACH ROW EXECUTE FUNCTION public.reject_evidence_mutation()`
+    FOR EACH ROW EXECUTE FUNCTION public.guard_execution_controller_observations_mutation()`
 
   yield* sql`DROP TRIGGER IF EXISTS execution_controller_observations_no_truncate
     ON public.execution_controller_observations`
@@ -942,13 +1161,13 @@ export default Effect.gen(function* () {
     FOR EACH STATEMENT EXECUTE FUNCTION public.reject_evidence_mutation()`
 
   // 9. Lossless SHA-256-verified rehydration across all 4 blob paths + legacy orders_source_id compatibility.
-  //    SECURITY DEFINER lets bayn_audit_ro call replay_controller_status(o) without direct grants on blob_sources.
+  //    SECURITY INVOKER matches pre-0292 semantics (zero extra prosecdef surface for bayn_research_writer
+  //    and usable by any reader role granted SELECT on execution_controller_observations & blob_sources).
   yield* sql`CREATE OR REPLACE FUNCTION public.replay_controller_status(
     observation public.execution_controller_observations
   ) RETURNS jsonb
     LANGUAGE plpgsql
     STABLE
-    SECURITY DEFINER
     SET search_path = pg_catalog, public
     AS $body$
     DECLARE
@@ -1056,18 +1275,16 @@ export default Effect.gen(function* () {
     END
     $body$`
 
-  // Lock down SECURITY DEFINER execute privileges so PUBLIC / bayn_research_writer cannot call it.
-  yield* sql`REVOKE ALL ON FUNCTION public.replay_controller_status(public.execution_controller_observations) FROM PUBLIC`
-
-  // 10. Restore audit reader SELECT on the partitioned parent table and grant EXECUTE on
-  //     replay_controller_status without granting direct SELECT on execution_controller_blob_sources
-  //     or child partitions.
+  // 10. Grant audit reader SELECT on the partitioned parent table and content-addressed blob store
+  //     without granting direct SELECT on child partitions.
   yield* sql`DO $migration$
   BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bayn_audit_ro') THEN
       GRANT USAGE ON SCHEMA public TO bayn_audit_ro;
-      GRANT SELECT ON TABLE public.execution_controller_observations TO bayn_audit_ro;
-      GRANT EXECUTE ON FUNCTION public.replay_controller_status(public.execution_controller_observations) TO bayn_audit_ro;
+      GRANT SELECT ON TABLE
+        public.execution_controller_blob_sources,
+        public.execution_controller_observations
+      TO bayn_audit_ro;
     END IF;
   END
   $migration$`
