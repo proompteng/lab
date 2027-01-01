@@ -622,6 +622,10 @@ const runShortPipeline = async (input: {
     readonly bidSize: number
     readonly askSize: number
   }
+  readonly pricingSnapshotOverride?: (
+    query: IntradaySnapshotQuery,
+    nowMs: number,
+  ) => ReturnType<typeof makeShortTransportFixture>['snapshot']
   readonly onPricingSnapshot?: () => void
   readonly overrideInitialSnapshot?: ReturnType<typeof makeShortTransportFixture>['snapshot']
   readonly overrideReloadedSnapshot?: ReturnType<typeof makeShortTransportFixture>['snapshot']
@@ -708,6 +712,9 @@ const runShortPipeline = async (input: {
           Effect.map((nowMs) => {
             if (query.purpose === IntradaySnapshotPurpose.EntryPricing) {
               input.onPricingSnapshot?.()
+              if (input.pricingSnapshotOverride !== undefined) {
+                return input.pricingSnapshotOverride(query, nowMs)
+              }
               return fixture.makePricingSnapshot(
                 query.symbols ?? query.universe,
                 new Date(nowMs).toISOString(),
@@ -2211,5 +2218,104 @@ describe('Tuesday 10:16–10:18 ET V60 P2 short eligibility (both flags, real tr
     expect(catchUpAssets.filter((sym) => sym === 'IWM').length).toBe(1)
     expect(catchUpAssets.filter((sym) => sym === 'MU').length).toBe(1)
     expect(loaded.source.verified.equityShortEligibility?.['MU']?.easyToBorrow).toBe(true)
+  })
+
+  test('refreshes EntryPricing quote after slow bypassCache live short confirmation to preserve quote TTL and fails closed if refreshed quote deteriorated', async () => {
+    const runWithSlowConfirm = async (options: { readonly deteriorateAfterConfirm: boolean }) => {
+      const fixture = makeShortTransportFixture({ minute: 180, decliningP2: true, shortAllowed: true })
+      const policy = Result.getOrThrow(
+        strategyExecutionRiskPolicy(fixture.accountId, fixture.strategy, BrokerEnvironment.Sandbox),
+      )
+      const brokerState: DynamicBrokerState = {
+        shortingEnabled: true,
+        noShorting: false,
+        assetOverrides: {},
+      }
+      let pricingCalls = 0
+      let confirmClockAdvanced = false
+      let initialQuoteEventAt = ''
+      let refreshedQuoteEventAt = ''
+      const baseBroker = makeDynamicBrokerRead(fixture, brokerState)
+      const slowBroker: BrokerReadShape = {
+        ...baseBroker,
+        assetBySymbol: (symbol, purpose) =>
+          Effect.gen(function* () {
+            if (pricingCalls === 1 && !confirmClockAdvanced) {
+              confirmClockAdvanced = true
+              // Simulate 3s Alpaca egress proxy RTT during live uncached short confirmation.
+              yield* TestClock.adjust('3000 millis')
+            }
+            return yield* baseBroker.assetBySymbol(symbol, purpose)
+          }),
+      }
+
+      const outcome = await runShortPipeline({
+        fixture,
+        policy,
+        brokerState,
+        brokerReadOverride: slowBroker,
+        flags: BOTH_V60_FLAGS,
+        pricingSnapshotOverride: (query, nowMs) => {
+          pricingCalls += 1
+          const symbols = query.symbols ?? query.universe
+          if (pricingCalls === 1) {
+            // Pre-confirmation quote is already 7.5s old (2.5s TTL left): passes initial 2s check,
+            // but after 3s bypassCache HTTP confirmation it would have -0.5s TTL left without refresh.
+            const agedAt = new Date(nowMs - 7_500).toISOString()
+            initialQuoteEventAt = agedAt
+            const base = fixture.makePricingSnapshot(symbols, new Date(nowMs).toISOString())
+            return streamingFixtureFromRaw(
+              {
+                bars: [],
+                quotes: base.quotes.map((q) => ({ ...q, eventAt: agedAt, ingestedAt: agedAt })),
+                trades: base.trades,
+              },
+              query,
+            ).snapshot
+          }
+          const freshAt = new Date(nowMs - 100).toISOString()
+          refreshedQuoteEventAt = freshAt
+          const override = options.deteriorateAfterConfirm
+            ? { bidPrice: 99.85, askPrice: 100.15, bidSize: 5_000, askSize: 5_000 }
+            : undefined
+          const fresh = fixture.makePricingSnapshot(symbols, new Date(nowMs).toISOString(), override)
+          return streamingFixtureFromRaw(
+            {
+              bars: [],
+              quotes: fresh.quotes.map((q) => ({ ...q, eventAt: freshAt, ingestedAt: freshAt })),
+              trades: fresh.trades,
+            },
+            query,
+          ).snapshot
+        },
+      })
+      return { outcome, pricingCalls, initialQuoteEventAt, refreshedQuoteEventAt, protocol: fixture.protocol }
+    }
+
+    // Healthy refreshed quote after 3s confirmation recovers full TTL headroom (~9.9s) and passes cold replay.
+    const recovered = await runWithSlowConfirm({ deteriorateAfterConfirm: false })
+    expect(recovered.pricingCalls).toBe(2)
+    expect(Result.isSuccess(recovered.outcome)).toBe(true)
+    if (Result.isSuccess(recovered.outcome)) {
+      const { document, facts } = recovered.outcome.success
+      const committedQuote = document.deltaRisk[0]?.facts?.state.entryQuote
+      expect(committedQuote?.eventAt).toBe(recovered.refreshedQuoteEventAt)
+      expect(committedQuote?.eventAt).not.toBe(recovered.initialQuoteEventAt)
+      expect(Date.parse(committedQuote!.eventAt) + committedQuote!.maximumAgeMs - Date.parse(facts.evaluatedAt)).toBe(
+        9_900,
+      )
+      verifyColdReplay(document, recovered.protocol)
+    }
+
+    // If the refreshed quote widened during confirmation, Bayn fails closed instead of using the stale quote.
+    const deteriorated = await runWithSlowConfirm({ deteriorateAfterConfirm: true })
+    expect(deteriorated.pricingCalls).toBe(2)
+    expect(Result.isFailure(deteriorated.outcome)).toBe(true)
+    if (Result.isFailure(deteriorated.outcome)) {
+      expect(deteriorated.outcome.failure).toMatchObject({
+        _tag: 'ObserveDecisionAwaitingSignal',
+        readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
+      })
+    }
   })
 })

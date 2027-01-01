@@ -692,18 +692,20 @@ describe('scheduled AgentRun templates', () => {
     ).toContain('agents-primitives-agentrun')
   })
 
-  it('preserves the agents-shell full-depth workspace bootstrap value', () => {
+  it('mounts the pre-populated Agent Shell claim in production and keeps full-depth bootstrap for new claims', () => {
     const values = readYamlObjects('argocd/applications/agents/values.yaml')[0]
     const agentsShell = objectAt(values, 'agentsShell')
     const workspace = objectAt(agentsShell, 'workspace')
-    const bootstrap = objectAt(workspace, 'bootstrap')
+    const defaults = readYamlObjects('charts/agents/values.yaml')[0]
+    const chartWorkspace = objectAt(objectAt(defaults, 'agentsShell'), 'workspace')
     const deploymentTemplate = readFileSync(
       resolve(process.cwd(), 'charts/agents/templates/agents-shell-deployment.yaml'),
       'utf8',
     )
 
-    expect(objectAt(bootstrap, 'enabled')).toBe(true)
-    expect(objectAt(bootstrap, 'depth')).toBe(0)
+    expect(objectAt(workspace, 'existingClaim')).toBe('agents-shell-workspace-ssd')
+    expect(objectAt(objectAt(workspace, 'bootstrap'), 'enabled')).toBe(false)
+    expect(objectAt(objectAt(chartWorkspace, 'bootstrap'), 'depth')).toBe(0)
     expect(deploymentTemplate).toContain('hasKey $workspaceBootstrap "depth"')
     expect(deploymentTemplate).toContain('value: {{ $workspaceBootstrap.depth | quote }}')
     expect(deploymentTemplate).not.toContain('default 1 $workspaceBootstrap.depth')

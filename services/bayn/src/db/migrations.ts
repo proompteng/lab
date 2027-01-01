@@ -16,6 +16,16 @@ import sessionDrawdownHalt from '../../migrations/0273_session_drawdown_halt'
 import v60OrderFlowCutover from '../../migrations/0274_v60_order_flow_cutover'
 import jevExitAdvice from '../../migrations/0275_jev_exit_advice'
 import cycleObservabilityReadinessIndexes from '../../migrations/0276_cycle_observability_readiness_indexes'
+import inferenceExpenseQueueScope from '../../migrations/0277_inference_expense_queue_scope'
+import baynHotPathPerformance from '../../migrations/0278_bayn_hot_path_performance'
+import closeBindingPerformance from '../../migrations/0279_close_binding_performance'
+import controllerOrderDedupFastPath from '../../migrations/0280_controller_order_dedup_fast_path'
+import researchInferenceDetoast from '../../migrations/0281_research_inference_detoast'
+import shadowDecisionMetadataV3 from '../../migrations/0282_shadow_decision_metadata_v3'
+import jevBatchPlansUnresolvedMetadata from '../../migrations/0283_jev_batch_plans_unresolved_metadata'
+import reconciliationAccountRevisions from '../../migrations/0284_reconciliation_account_revisions'
+import controllerStatusFastPath from '../../migrations/0285_controller_status_fast_path'
+import completeHistoryRevisions from '../../migrations/0286_complete_history_revisions'
 import v59SessionSchedule from '../../migrations/0261_v59_session_schedule'
 import dropUnusedV48AndLegacyTables from '../../migrations/0262_drop_unused_v48_and_legacy_tables'
 import dropArchivedLegacyTables from '../../migrations/0263_drop_archived_legacy_tables'
@@ -300,6 +310,16 @@ export const migrationLoader = PgMigrator.fromRecord({
   '274_v60_order_flow_cutover': v60OrderFlowCutover,
   '275_jev_exit_advice': jevExitAdvice,
   '276_cycle_observability_readiness_indexes': cycleObservabilityReadinessIndexes,
+  '277_inference_expense_queue_scope': inferenceExpenseQueueScope,
+  '278_bayn_hot_path_performance': baynHotPathPerformance,
+  '279_close_binding_performance': closeBindingPerformance,
+  '280_controller_order_dedup_fast_path': controllerOrderDedupFastPath,
+  '281_research_inference_detoast': researchInferenceDetoast,
+  '282_shadow_decision_metadata_v3': shadowDecisionMetadataV3,
+  '283_jev_batch_plans_unresolved_metadata': jevBatchPlansUnresolvedMetadata,
+  '284_reconciliation_account_revisions': reconciliationAccountRevisions,
+  '285_controller_status_fast_path': controllerStatusFastPath,
+  '286_complete_history_revisions': completeHistoryRevisions,
   '253_v52_protocol_cutover': v52ProtocolCutover,
   '252_execution_shadow_decision_metadata': executionShadowDecisionMetadata,
   '251_intraday_alpha_v4_admission': intradayAlphaV4Admission,

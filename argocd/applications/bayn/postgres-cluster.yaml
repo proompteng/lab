@@ -91,11 +91,11 @@ spec:
       cpu: "2"
       memory: 8Gi
   storage:
-    storageClass: local-path
+    storageClass: ssd
     size: 500Gi
     resizeInUseVolumes: false
   walStorage:
-    storageClass: local-path
+    storageClass: ssd
     size: 32Gi
     resizeInUseVolumes: false
   bootstrap:
@@ -119,6 +119,7 @@ spec:
       random_page_cost: "1.5"
       wal_buffers: 16MB
       wal_compression: lz4
+      min_wal_size: 4GB
       max_wal_size: 12GB
       checkpoint_timeout: 15min
       checkpoint_completion_target: "0.9"

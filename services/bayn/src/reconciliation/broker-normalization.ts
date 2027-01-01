@@ -5,7 +5,8 @@ import { reconcileBe30 } from '../execution/be30-reconciliation'
 import { type FillActivity, type Order as BrokerOrder } from '../broker/alpaca/model'
 import { alpacaOrderStatusToContract } from '../broker/alpaca/wire-adapters'
 import { OrderStatus } from '../execution/contracts'
-import { freezeMaterialization, isVerifiedImmutableBrokerSnapshot } from '../broker/alpaca/observed-snapshot'
+import { freezeMaterialization } from '../immutable-evidence'
+import { isVerifiedImmutableBrokerSnapshot } from '../broker/alpaca/observed-snapshot'
 import { verifyProtectionGroup } from '../broker/alpaca/protection-group'
 import {
   accountObservation,

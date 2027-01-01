@@ -12,6 +12,8 @@ import {
   isUtcSourceTimestamp,
   strictParseOptions,
 } from '../../schemas'
+import { yieldToEventLoop } from '../../event-loop-yield'
+import { freezeMaterialization, freezeMaterializationEffect, isFrozenEvidence } from '../../immutable-evidence'
 import { createInternalFlag, createInternalSlot, hasOnlyInternalNonEnumerableDataSymbols } from '../../internal-brand'
 import { parseUtcMillis } from '../../time'
 import { BrokerReadError, BrokerReadErrorKind, cashFeesPending, type BrokerPollFailureReason } from './failures'
@@ -233,13 +235,7 @@ const isPlainRecord = (value: unknown): value is Record<string, unknown> => {
   return (proto === Object.prototype || proto === null) && hasOnlyInternalNonEnumerableDataSymbols(value)
 }
 
-const ownKeyCount = (value: Record<string, unknown>): number => {
-  let count = 0
-  for (const key in value) {
-    if (Object.hasOwn(value, key)) count++
-  }
-  return count
-}
+const ownKeyCount = (value: Record<string, unknown>): number => Object.keys(value).length
 
 const isWellFormedString = (value: unknown): value is string => typeof value === 'string' && value.isWellFormed()
 
@@ -251,9 +247,16 @@ const isMicrosString = (value: unknown): value is string => typeof value === 'st
 const isSha256String = (value: unknown): value is string => typeof value === 'string' && sha256Pattern.test(value)
 
 interface FastInstantMemo {
-  lastUtcInstant: string
-  lastUtcSource: string
+  lastUtcInstant: string | undefined
+  lastUtcSource: string | undefined
+  prevUtcSource: string | undefined
 }
+
+const makeFastInstantMemo = (): FastInstantMemo => ({
+  lastUtcInstant: undefined,
+  lastUtcSource: undefined,
+  prevUtcSource: undefined,
+})
 
 const checkUtcInstant = (value: unknown, memo: FastInstantMemo): value is string => {
   if (typeof value !== 'string') return false
@@ -265,8 +268,9 @@ const checkUtcInstant = (value: unknown, memo: FastInstantMemo): value is string
 
 const checkUtcSource = (value: unknown, memo: FastInstantMemo): value is string => {
   if (typeof value !== 'string') return false
-  if (value === memo.lastUtcSource) return true
+  if (value === memo.lastUtcSource || value === memo.prevUtcSource) return true
   if (!isUtcSourceTimestamp(value)) return false
+  memo.prevUtcSource = memo.lastUtcSource
   memo.lastUtcSource = value
   return true
 }
@@ -368,7 +372,12 @@ const isValidPosition = (value: unknown, memo: FastInstantMemo): boolean =>
   isMicrosString(value['unrealizedPnlMicros']) &&
   checkUtcInstant(value['observedAt'], memo)
 
-const isValidOrderLeaf = (value: unknown, memo: FastInstantMemo, allowLegs: boolean): boolean => {
+const isValidOrderLeaf = (
+  value: unknown,
+  memo: FastInstantMemo,
+  allowLegs: boolean,
+  requireObservedAt = true,
+): boolean => {
   if (!isPlainRecord(value)) return false
   if (
     !isWellFormedString(value['accountId']) ||
@@ -385,11 +394,11 @@ const isValidOrderLeaf = (value: unknown, memo: FastInstantMemo, allowLegs: bool
     !timeInForceValues.has(value['timeInForce']) ||
     !orderStatusValues.has(value['status']) ||
     typeof value['extendedHours'] !== 'boolean' ||
-    !checkUtcInstant(value['observedAt'], memo)
+    (requireObservedAt ? !checkUtcInstant(value['observedAt'], memo) : Object.hasOwn(value, 'observedAt'))
   ) {
     return false
   }
-  let expectedKeys = 15
+  let expectedKeys = requireObservedAt ? 15 : 14
   if (Object.hasOwn(value, 'parentBrokerOrderId')) {
     if (!isWellFormedString(value['parentBrokerOrderId'])) return false
     expectedKeys++
@@ -464,7 +473,8 @@ const isValidOrderLeaf = (value: unknown, memo: FastInstantMemo, allowLegs: bool
   }
   if (allowLegs && Object.hasOwn(value, 'legs')) {
     const legs = value['legs']
-    if (!isValidArray(legs, (item) => isValidOrderLeaf(item, memo, false)) || legs.length > 2) return false
+    if (!isValidArray(legs, (item) => isValidOrderLeaf(item, memo, false, requireObservedAt)) || legs.length > 2)
+      return false
     expectedKeys++
   }
   return ownKeyCount(value) === expectedKeys
@@ -610,7 +620,7 @@ const isValidObservedBrokerCommon = (value: Record<string, unknown>, memo: FastI
 
 export const isValidObservedBrokerState = (value: unknown): value is typeof ObservedBrokerStateSchema.Type => {
   if (!isPlainRecord(value)) return false
-  const memo: FastInstantMemo = { lastUtcInstant: '', lastUtcSource: '' }
+  const memo = makeFastInstantMemo()
   if (!isValidObservedBrokerCommon(value, memo)) return false
   const snapshot = value['snapshot']
   if (!isPlainRecord(snapshot) || ownKeyCount(snapshot) !== 2) return false
@@ -620,9 +630,57 @@ export const isValidObservedBrokerState = (value: unknown): value is typeof Obse
   )
 }
 
+export const isValidReadEvidence = (value: unknown): boolean => isValidEvidence(value, makeFastInstantMemo())
+
+export const isValidBrokerHistoryCoreEffect = (value: unknown): Effect.Effect<boolean> =>
+  Effect.gen(function* () {
+    if (!isPlainRecord(value) || ownKeyCount(value) !== 4 || value['schemaVersion'] !== 'bayn.broker-history-core.v1') {
+      return false
+    }
+    const memo = makeFastInstantMemo()
+    if (!(yield* isValidArrayEffect(value['orders'], (item) => isValidOrderLeaf(item, memo, true, false)))) {
+      return false
+    }
+    if (!(yield* isValidArrayEffect(value['fills'], (item) => isValidFill(item, memo)))) {
+      return false
+    }
+    return yield* isValidArrayEffect(value['fees'], isValidObservedFeeActivity)
+  })
+
+export const isValidObservedBrokerEnvelopeBase = (
+  envelope: Record<string, unknown>,
+  snapshotAccount: unknown,
+  snapshotPositions: unknown,
+): boolean => {
+  const memo = makeFastInstantMemo()
+  const pendingCashFeeCount = envelope['pendingCashFeeCount']
+  return (
+    typeof pendingCashFeeCount === 'number' &&
+    Number.isSafeInteger(pendingCashFeeCount) &&
+    pendingCashFeeCount >= 0 &&
+    checkUtcInstant(envelope['startedAt'], memo) &&
+    checkUtcInstant(envelope['completedAt'], memo) &&
+    checkUtcInstant(envelope['observedAt'], memo) &&
+    isValidObserved(envelope['configuration'], (inner) => isValidConfiguration(inner, memo), memo) &&
+    isValidObserved(
+      envelope['openOrders'],
+      (inner) => isValidArray(inner, (item) => isValidOrderLeaf(item, memo, true)),
+      memo,
+    ) &&
+    isValidObserved(
+      envelope['recentOrders'],
+      (inner) => isValidArray(inner, (item) => isValidOrderLeaf(item, memo, true)),
+      memo,
+    ) &&
+    isValidObserved(envelope['recentFills'], (inner) => isValidRecentFills(inner, memo), memo) &&
+    isValidObserved(snapshotAccount, (inner) => isValidAccount(inner, memo), memo) &&
+    isValidObserved(snapshotPositions, (inner) => isValidArray(inner, (item) => isValidPosition(item, memo)), memo)
+  )
+}
+
 export const isValidObservedBrokerSnapshot = (value: unknown): value is typeof ObservedBrokerSnapshotSchema.Type => {
   if (!isPlainRecord(value)) return false
-  const memo: FastInstantMemo = { lastUtcInstant: '', lastUtcSource: '' }
+  const memo = makeFastInstantMemo()
   if (!isValidObservedBrokerCommon(value, memo)) return false
   const snapshot = value['snapshot']
   if (!isPlainRecord(snapshot) || ownKeyCount(snapshot) !== 3) return false
@@ -648,21 +706,144 @@ export const isValidObservedBrokerSnapshot = (value: unknown): value is typeof O
 export const decodeObservedBrokerSnapshot = (value: unknown) =>
   isValidObservedBrokerSnapshot(value) ? Result.succeed(value) : decodeObservedBrokerSnapshotSchema(value)
 
-export const freezeMaterialization = (value: unknown): void => {
-  if (typeof value !== 'object' || value === null) return
-  if (Array.isArray(value)) {
-    for (let index = 0; index < value.length; index++) freezeMaterialization(value[index])
-  } else {
-    for (const key in value) {
-      if (Object.hasOwn(value, key)) freezeMaterialization(Reflect.get(value, key))
+// Validation checks existing values. Freezing yields more often because it traverses each child.
+const snapshotAsyncChunkSize = 1024
+
+const isValidArrayEffect = (value: unknown, checkElement: (item: unknown) => boolean): Effect.Effect<boolean> =>
+  Effect.gen(function* () {
+    if (!Array.isArray(value) || types.isProxy(value)) return false
+    if (value.length < snapshotAsyncChunkSize) return isValidArray(value, checkElement)
+    for (let start = 0; start < value.length; start += snapshotAsyncChunkSize) {
+      const end = Math.min(start + snapshotAsyncChunkSize, value.length)
+      for (let index = start; index < end; index++) {
+        if (!Object.hasOwn(value, index) || !checkElement(value[index])) return false
+      }
+      if (end < value.length) yield* yieldToEventLoop
     }
-  }
-  Object.freeze(value)
-}
+    return true
+  })
+
+const isValidObservedEffect = (
+  value: unknown,
+  checkValue: (inner: unknown) => Effect.Effect<boolean>,
+  memo: FastInstantMemo,
+): Effect.Effect<boolean> =>
+  Effect.gen(function* () {
+    if (
+      !isPlainRecord(value) ||
+      ownKeyCount(value) !== 2 ||
+      !Object.hasOwn(value, 'value') ||
+      !Object.hasOwn(value, 'evidence') ||
+      !isValidEvidence(value['evidence'], memo)
+    ) {
+      return false
+    }
+    return yield* checkValue(value['value'])
+  })
+
+const isValidObservedBrokerCommonEffect = (
+  value: Record<string, unknown>,
+  memo: FastInstantMemo,
+): Effect.Effect<boolean> =>
+  Effect.gen(function* () {
+    const pendingCashFeeCount = value['pendingCashFeeCount']
+    if (
+      ownKeyCount(value) !== 9 ||
+      typeof pendingCashFeeCount !== 'number' ||
+      !Number.isSafeInteger(pendingCashFeeCount) ||
+      pendingCashFeeCount < 0 ||
+      !checkUtcInstant(value['startedAt'], memo) ||
+      !checkUtcInstant(value['completedAt'], memo) ||
+      !checkUtcInstant(value['observedAt'], memo) ||
+      !isValidObserved(value['configuration'], (inner) => isValidConfiguration(inner, memo), memo)
+    ) {
+      return false
+    }
+    if (
+      !(yield* isValidObservedEffect(
+        value['openOrders'],
+        (inner) => isValidArrayEffect(inner, (item) => isValidOrderLeaf(item, memo, true)),
+        memo,
+      ))
+    ) {
+      return false
+    }
+    if (
+      !(yield* isValidObservedEffect(
+        value['recentOrders'],
+        (inner) => isValidArrayEffect(inner, (item) => isValidOrderLeaf(item, memo, true)),
+        memo,
+      ))
+    ) {
+      return false
+    }
+    return yield* isValidObservedEffect(
+      value['recentFills'],
+      (inner) =>
+        Effect.gen(function* () {
+          if (!isPlainRecord(inner)) return false
+          let expectedKeys = 1
+          if (Object.hasOwn(inner, 'nextPageToken')) {
+            if (!isWellFormedString(inner['nextPageToken'])) return false
+            expectedKeys++
+          }
+          if (ownKeyCount(inner) !== expectedKeys) return false
+          return yield* isValidArrayEffect(inner['items'], (item) => isValidFill(item, memo))
+        }),
+      memo,
+    )
+  })
+
+export const isValidObservedBrokerSnapshotEffect = (value: unknown): Effect.Effect<boolean> =>
+  Effect.gen(function* () {
+    if (!isPlainRecord(value)) return false
+    const memo = makeFastInstantMemo()
+    if (!(yield* isValidObservedBrokerCommonEffect(value, memo))) return false
+    const snapshot = value['snapshot']
+    if (!isPlainRecord(snapshot) || ownKeyCount(snapshot) !== 3) return false
+    if (
+      !isValidObserved(snapshot['account'], (inner) => isValidAccount(inner, memo), memo) ||
+      !isValidObserved(
+        snapshot['positions'],
+        (inner) => isValidArray(inner, (item) => isValidPosition(item, memo)),
+        memo,
+      )
+    ) {
+      return false
+    }
+    const history = snapshot['history']
+    if (!isPlainRecord(history) || ownKeyCount(history) !== 3) return false
+    const orders = history['orders']
+    if (!isPlainRecord(orders) || ownKeyCount(orders) !== 2 || !checkUtcInstant(orders['observedAt'], memo)) {
+      return false
+    }
+    if (
+      !(yield* isValidArrayEffect(orders['rows'], (item) =>
+        isValidObserved(item, (inner) => isValidOrderLeaf(inner, memo, true), memo),
+      ))
+    ) {
+      return false
+    }
+    if (
+      !(yield* isValidArrayEffect(history['fills'], (item) =>
+        isValidObserved(item, (inner) => isValidFill(inner, memo), memo),
+      ))
+    ) {
+      return false
+    }
+    return yield* isValidArrayEffect(history['fees'], (item) => isValidObserved(item, isValidObservedFeeActivity, memo))
+  })
+
+export const decodeObservedBrokerSnapshotEffect = (value: unknown) =>
+  isValidObservedBrokerSnapshotEffect(value).pipe(
+    Effect.map((valid) =>
+      valid ? Result.succeed(value as ObservedBrokerSnapshot) : decodeObservedBrokerSnapshotSchema(value),
+    ),
+  )
 
 const immutableSnapshotFlag = createInternalFlag('bayn.broker.immutableSnapshot')
 export const isVerifiedImmutableBrokerSnapshot = (snapshot: StableBrokerSnapshot): boolean =>
-  immutableSnapshotFlag.has(snapshot)
+  isFrozenEvidence(snapshot) && immutableSnapshotFlag.has(snapshot)
 
 export const requireSettledCashFees = ({
   pendingCashFeeCount,
@@ -732,29 +913,88 @@ const cutFacts = (value: ObservedBrokerState, observedTimes: readonly string[], 
 const snapshotFacts = (value: ObservedBrokerSnapshot) => {
   const accountId = value.snapshot.account.value.id
   const { orders, fills, fees } = value.snapshot.history
-  return cutFacts(
-    value,
-    [...observationTimes(value), orders.observedAt],
-    stateAccounts(value).every((id) => id === accountId) &&
-      orders.rows.every(({ value }) => value.accountId === accountId) &&
-      fills.every(({ value }) => value.accountId === accountId) &&
-      fees.every(({ value }) => value.accountId === accountId),
-  )
+  let oldestAt = Number.POSITIVE_INFINITY
+  let newestAt = Number.NEGATIVE_INFINITY
+  const visitTime = (at: string) => {
+    const ms = parseUtcMillis(at) ?? Number.NaN
+    if (Number.isNaN(ms)) {
+      oldestAt = Number.NaN
+      newestAt = Number.NaN
+      return
+    }
+    if (ms < oldestAt) oldestAt = ms
+    if (ms > newestAt) newestAt = ms
+  }
+  visitTime(value.startedAt)
+  visitTime(value.completedAt)
+  visitTime(value.observedAt)
+  visitTime(value.snapshot.account.evidence.observedAt)
+  visitTime(value.snapshot.account.value.observedAt)
+  visitTime(value.snapshot.positions.evidence.observedAt)
+  visitTime(value.configuration.evidence.observedAt)
+  visitTime(value.configuration.value.observedAt)
+  visitTime(value.openOrders.evidence.observedAt)
+  visitTime(value.recentOrders.evidence.observedAt)
+  visitTime(value.recentFills.evidence.observedAt)
+  visitTime(orders.observedAt)
+  const positions = value.snapshot.positions.value
+  for (let i = 0; i < positions.length; i++) visitTime(positions[i]!.observedAt)
+  const openOrders = value.openOrders.value
+  for (let i = 0; i < openOrders.length; i++) visitTime(openOrders[i]!.observedAt)
+  const accountMatches =
+    positions.every((row) => row.accountId === accountId) &&
+    openOrders.every((row) => row.accountId === accountId) &&
+    value.recentOrders.value.every((row) => row.accountId === accountId) &&
+    value.recentFills.value.items.every((row) => row.accountId === accountId) &&
+    orders.rows.every(({ value: row }) => row.accountId === accountId) &&
+    fills.every(({ value: row }) => row.accountId === accountId) &&
+    fees.every(({ value: row }) => row.accountId === accountId)
+  const completedAt = parseUtcMillis(value.completedAt)
+  const startedAt = parseUtcMillis(value.startedAt)
+  const observedAt = parseUtcMillis(value.observedAt)
+  return {
+    oldestAt,
+    newestAt,
+    accountMatches,
+    validChronology:
+      completedAt !== undefined &&
+      startedAt !== undefined &&
+      observedAt !== undefined &&
+      completedAt >= startedAt &&
+      observedAt === oldestAt,
+  }
 }
 
-const retainedSnapshotFactsSlot = createInternalSlot<ReturnType<typeof snapshotFacts>>(
+const retainedSnapshotFactsSlot = createInternalSlot<{ facts?: ReturnType<typeof snapshotFacts> }>(
   'bayn.broker.retainedSnapshotFacts',
 )
 
-export const freezeVerifiedBrokerObservation = (value: ObservedBrokerSnapshot): void => {
+const prepareSnapshotRetention = (value: ObservedBrokerSnapshot) => {
   if (!retainedSnapshotFactsSlot.has(value) && Object.isExtensible(value)) {
-    retainedSnapshotFactsSlot.attach(value, snapshotFacts(value))
+    retainedSnapshotFactsSlot.attach(value, {})
   }
   if (!immutableSnapshotFlag.has(value.snapshot) && Object.isExtensible(value.snapshot)) {
     immutableSnapshotFlag.mark(value.snapshot)
   }
-  freezeMaterialization(value)
 }
+
+const retainSnapshotFacts = (value: ObservedBrokerSnapshot) => {
+  const slot = retainedSnapshotFactsSlot.get(value)
+  if (slot !== undefined && isFrozenEvidence(value)) slot.facts ??= snapshotFacts(value)
+}
+
+export const freezeVerifiedBrokerObservation = (value: ObservedBrokerSnapshot): void => {
+  prepareSnapshotRetention(value)
+  freezeMaterialization(value)
+  retainSnapshotFacts(value)
+}
+
+export const freezeVerifiedBrokerObservationEffect = (value: ObservedBrokerSnapshot): Effect.Effect<void> =>
+  Effect.gen(function* () {
+    prepareSnapshotRetention(value)
+    yield* freezeMaterializationEffect(value)
+    retainSnapshotFacts(value)
+  })
 
 const validateObservedBrokerCut = <A extends ObservedBrokerState>(
   value: A,
@@ -815,7 +1055,7 @@ export const validateObservedBrokerSnapshot = (
 ) =>
   validateObservedBrokerCut(
     value,
-    retainedSnapshotFactsSlot.get(value) ?? snapshotFacts(value),
+    retainedSnapshotFactsSlot.get(value)?.facts ?? snapshotFacts(value),
     accountId,
     now,
     maximumAgeMs,

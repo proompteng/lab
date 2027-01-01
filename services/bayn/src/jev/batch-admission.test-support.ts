@@ -5,13 +5,18 @@ import { decodeJevBatchPlan } from './batch'
 import { evaluateJevBatch, type JevBatchAdmissionOptions, type JevBatchStore } from './batch-evaluation'
 import { JevContractError } from './contract'
 import { ownJevObservation, type JevObservation } from './observation'
-import { prepareJevTradingSignalBatch } from './trading-signals'
+import { prepareJevTradingSignalBatch, recordedJevBatchPlanSignalOptions } from './trading-signals'
 
 export const verifyJevBatchAdmission = (input: unknown, observation: JevObservation) =>
   Result.gen(function* () {
     const plan = yield* decodeJevBatchPlan(input)
     const source = yield* ownJevObservation(observation)
-    const batch = yield* prepareJevTradingSignalBatch(source, plan.expiresAt, plan.schemaVersion)
+    const batch = yield* prepareJevTradingSignalBatch(
+      source,
+      plan.expiresAt,
+      plan.schemaVersion,
+      recordedJevBatchPlanSignalOptions(plan),
+    )
     if (batch.plan.batchId !== plan.batchId)
       return yield* Result.fail(
         new JevContractError({ message: 'Jev batch requests or candidate universe differ from the reproduced source' }),

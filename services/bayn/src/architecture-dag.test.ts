@@ -271,6 +271,9 @@ describe('architecture DAG and layering invariants', () => {
       'immutable-evidence.ts',
       'jev/chart-evidence.ts',
       'jev/chart-questions.ts',
+      // At most 128 non-actionable bar summaries per advice store and market data service.
+      // Recheck every quote and expire at the next bar revision. Never cache a Jev decision.
+      'jev/exit-consultation.ts',
       'jev/intraday-alpha-filter.ts',
       'jev/intraday-regime-policy.ts',
       'jev/probability-calibration.ts',

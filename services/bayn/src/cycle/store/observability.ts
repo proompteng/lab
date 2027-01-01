@@ -15,7 +15,7 @@ import {
 } from '../observability'
 import { CycleState, CycleTerminalReason, ExecutionCalendarObservationMaterialSchema } from '../model'
 import { describeEntryAllocation, EntryAllocationFactsSchema } from '../entry-allocation-observation'
-import { entryAllocationDocumentColumns, entryAllocationFactsProjection } from './entry-allocation-query'
+import { entryAllocationDocumentColumns, lastEntryAllocationQuery } from './entry-allocation-query'
 import { releasedStopQuery } from './released-stop-query'
 import { Authority, KillState, NativeProtectionSchema, ReconciliationStatus } from '../../execution/contracts'
 import {
@@ -548,10 +548,18 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
               (SELECT account_id FROM last_cycle)
             ) AS account_id
           ),
+          observed_decision_meta AS (
+            SELECT meta.cycle_id, meta.observability_decision
+            FROM execution_shadow_decision_metadata AS meta
+            JOIN observed_cycle AS cycle ON cycle.cycle_id = meta.cycle_id
+            WHERE meta.metadata_version >= 2
+            LIMIT 1
+          ),
           observed_decision_row AS (
             SELECT decision.cycle_id, decision.created_at, decision.document
             FROM autonomous_cycle_shadow_decisions AS decision
             JOIN observed_cycle AS cycle ON cycle.cycle_id = decision.cycle_id
+            WHERE NOT EXISTS (SELECT 1 FROM observed_decision_meta)
             LIMIT 1
           ),
           observed_decision AS (
@@ -583,56 +591,7 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             ) AS jt ON true
           ),
           last_entry_allocation AS (
-            ${entryAllocationFactsProjection(
-              sql,
-              sql`
-                SELECT
-                  cycle.account_id,
-                  cycle.execution_session_date,
-                  decision.created_at,
-                  decision.target_plan_status,
-                  decision.target_weights,
-                  decision.allocation_capital_micros,
-                  decision.max_daily_traded_notional_micros,
-                  decision.entry_restriction,
-                  decision.planner_input,
-                  decision.bindings_account_id,
-                  decision.planner_broker_state,
-                  decision.strategy_obs_purpose,
-                  decision.strategy_obs_broker_state
-                FROM last_cycle AS cycle
-                JOIN observed_decision AS decision ON decision.cycle_id = cycle.cycle_id
-                WHERE cycle.account_id = (SELECT account_id FROM selected_account)
-                  AND cycle.state = 'NO_TRADE'
-                UNION ALL
-                SELECT
-                  cycle.account_id,
-                  cycle.execution_session_date,
-                  decision.created_at,
-                  jt.target_plan_status,
-                  jt.target_weights,
-                  jt.allocation_capital_micros,
-                  jt.max_daily_traded_notional_micros,
-                  jt.entry_restriction,
-                  jt.planner_input,
-                  jt.bindings_account_id,
-                  jt.planner_broker_state,
-                  jt.strategy_obs_purpose,
-                  jt.strategy_obs_broker_state
-                FROM last_cycle AS cycle
-                JOIN autonomous_cycle_shadow_decisions AS decision ON decision.cycle_id = cycle.cycle_id
-                LEFT JOIN LATERAL JSON_TABLE(
-                  decision.document,
-                  '$'
-                  COLUMNS (
-                    ${entryAllocationDocumentColumns(sql)}
-                  )
-                ) AS jt ON true
-                WHERE cycle.account_id = (SELECT account_id FROM selected_account)
-                  AND cycle.state = 'NO_TRADE'
-                  AND NOT EXISTS (SELECT 1 FROM observed_decision AS observed WHERE observed.cycle_id = cycle.cycle_id)
-              `,
-            )}
+            ${lastEntryAllocationQuery(sql)}
           ),
           cycle_intents AS (
             SELECT intent.*
@@ -897,13 +856,16 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             ORDER BY reconciled_at DESC, reconciliation_id DESC
             LIMIT 1
           ),
+          non_terminal_intents AS MATERIALIZED (
+            SELECT intent_id, state FROM intents
+            WHERE account_id = (SELECT account_id FROM selected_account)
+              AND state <> 'TERMINAL'
+          ),
           nonterminal_intent_summary AS (
             SELECT
               count(*) FILTER (WHERE state = 'APPROVED')::integer AS approved_intent_count,
               count(*) FILTER (WHERE state = 'ACKNOWLEDGED')::integer AS acknowledged_intent_count
-            FROM intents
-            WHERE account_id = (SELECT account_id FROM selected_account)
-              AND state <> 'TERMINAL'
+            FROM non_terminal_intents
           ),
           account_mutation_summary AS (
             SELECT
@@ -933,10 +895,7 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
                 )
               ) AS is_unresolved
             FROM mutation_events AS events
-            JOIN intents AS intents
-              ON intents.intent_id = events.intent_id
-              AND intents.account_id = (SELECT account_id FROM selected_account)
-              AND intents.state <> 'TERMINAL'
+            JOIN non_terminal_intents AS intents ON intents.intent_id = events.intent_id
           ),
           mutation_event_streaks AS (
             SELECT
@@ -1080,6 +1039,7 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             (SELECT latest_occurred_at FROM account_mutation_summary) AS latest_mutation_at,
             jsonb_build_object(
               'decision', CASE
+                WHEN decision_meta.cycle_id IS NOT NULL THEN decision_meta.observability_decision
                 WHEN decision.cycle_id IS NULL THEN NULL
                 ELSE jsonb_build_object(
                   'createdAt', to_char(decision.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
@@ -1257,6 +1217,7 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
           LEFT JOIN authority_state AS authority ON authority.singleton
           LEFT JOIN latest_reconciliation AS reconciliation ON true
           LEFT JOIN observed_decision AS decision ON true
+          LEFT JOIN observed_decision_meta AS decision_meta ON true
         `.pipe(
             Effect.mapError((cause) =>
               isSqlError(cause)

@@ -12,6 +12,7 @@ import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
+import { createUnprojectedCloseMetadata } from './close-metadata.test-support'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { readProtectionEvidence } from './jev-position-postgres'
 import { PostgresClientLive } from './postgres-client'
@@ -96,7 +97,8 @@ describePostgres('Native partial take-profit evidence', () => {
               intent_id text, account_id text, broker_order_id text, requested_at timestamptz, exit_target jsonb, reanchor boolean NOT NULL DEFAULT false
             ) ON COMMIT DROP`
             yield* sql`CREATE TEMP TABLE autonomous_cycle_paper_closures (cycle_id text, document jsonb) ON COMMIT DROP`
-            yield* sql`CREATE TEMP TABLE autonomous_cycle_paper_close_replans (cycle_id text, document jsonb) ON COMMIT DROP`
+            yield* sql`CREATE TEMP TABLE autonomous_cycle_paper_close_replans (cycle_id text, document jsonb, content_hash text) ON COMMIT DROP`
+            yield* createUnprojectedCloseMetadata(sql)
             yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions (
               cycle_id text, decision_hash text, document jsonb
             ) ON COMMIT DROP`

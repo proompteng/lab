@@ -213,39 +213,100 @@ test('OpenCode CLI changes publish only the owning image', () => {
   }
 })
 
-test.each(['bayn-build-push.yml', 'opencode-build-push.yml'])(
-  '%s excludes only the PostgreSQL test helpers from main publication',
-  (filename) => {
-    const workflow: unknown = Bun.YAML.parse(readFileSync(`.github/workflows/${filename}`, 'utf8'))
-    const paths = property(property(property(workflow, 'on'), 'push'), 'paths')
-    if (!Array.isArray(paths)) throw new Error(`Missing publication inputs: ${filename}`)
-    const patterns = paths.map(text)
-    const selected = (files: readonly string[]) => files.some((file) => matchesPaths(file, patterns))
-    const helpers = baynPostgresTestHelpers
-    expect(selected(helpers)).toBe(false)
-    for (const helper of helpers) {
-      expect(patterns).toContain(`!${helper}`)
-      expect(selected([helper])).toBe(false)
-      expect(selected([helper.replace(/\.ts$/, '.runtime.ts')])).toBe(true)
-    }
-    for (const runtime of [
-      'services/bayn/src/execution/controller.ts',
-      'services/bayn/tools/control/compile-frozen-control.ts',
-      'services/bayn/package.json',
-      'nix/images/bayn-runtime-root.nix',
-      'patches/effect@4.1.4.patch',
-      ...(filename === 'opencode-build-push.yml'
-        ? ['services/opencode/start.sh', 'nix/images/opencode.nix', 'nix/oci-push.sh']
-        : ['nix/images/bayn.nix', 'argocd/applications/bayn/configmap.yaml']),
-    ]) {
-      expect(selected([runtime])).toBe(true)
-      expect(selected([...helpers, runtime])).toBe(true)
-      expect(selected([runtime, ...helpers])).toBe(true)
-    }
-    for (const orchestration of [`.github/workflows/${filename}`, '.github/workflows/nix-oci-build-common.yml'])
-      expect(selected([...helpers, orchestration])).toBe(false)
-  },
-)
+test('bayn-build-push.yml excludes only the PostgreSQL test helpers from main publication', () => {
+  const filename = 'bayn-build-push.yml'
+  const workflow: unknown = Bun.YAML.parse(readFileSync(`.github/workflows/${filename}`, 'utf8'))
+  const paths = property(property(property(workflow, 'on'), 'push'), 'paths')
+  if (!Array.isArray(paths)) throw new Error(`Missing publication inputs: ${filename}`)
+  const patterns = paths.map(text)
+  const selected = (files: readonly string[]) => files.some((file) => matchesPaths(file, patterns))
+  const helpers = baynPostgresTestHelpers
+  expect(selected(helpers)).toBe(false)
+  for (const helper of helpers) {
+    expect(patterns).toContain(`!${helper}`)
+    expect(selected([helper])).toBe(false)
+    expect(selected([helper.replace(/\.ts$/, '.runtime.ts')])).toBe(true)
+  }
+  for (const runtime of [
+    'services/bayn/src/execution/controller.ts',
+    'services/bayn/tools/control/compile-frozen-control.ts',
+    'services/bayn/package.json',
+    'nix/images/bayn-runtime-root.nix',
+    'patches/effect@4.1.4.patch',
+    'nix/images/bayn.nix',
+    'argocd/applications/bayn/configmap.yaml',
+  ]) {
+    expect(selected([runtime])).toBe(true)
+    expect(selected([...helpers, runtime])).toBe(true)
+    expect(selected([runtime, ...helpers])).toBe(true)
+  }
+  for (const orchestration of [`.github/workflows/${filename}`, '.github/workflows/nix-oci-build-common.yml'])
+    expect(selected([...helpers, orchestration])).toBe(false)
+})
+
+test('OpenCode publication, PR validation, and Nix sourcePaths stay scoped to its exact Bayn import closure', async () => {
+  const pushWorkflow: unknown = Bun.YAML.parse(readFileSync('.github/workflows/opencode-build-push.yml', 'utf8'))
+  const prWorkflow: unknown = Bun.YAML.parse(readFileSync('.github/workflows/opencode-ci.yml', 'utf8'))
+  const pushPaths = property(property(property(pushWorkflow, 'on'), 'push'), 'paths')
+  const prPaths = property(property(property(prWorkflow, 'on'), 'pull_request'), 'paths')
+  if (!Array.isArray(pushPaths) || !Array.isArray(prPaths)) throw new Error('Missing OpenCode trigger paths')
+  const pushPatterns = pushPaths.map(text)
+  const prPatterns = prPaths.map(text)
+
+  const nixSource = readFileSync('nix/images/opencode.nix', 'utf8')
+  const sourcePathsBlock = nixSource.match(/sourcePaths = \[([\s\S]*?)\];/)?.[1]
+  if (sourcePathsBlock === undefined) throw new Error('Missing sourcePaths in nix/images/opencode.nix')
+  const nixSourcePaths = [...sourcePathsBlock.matchAll(/"([^"]+)"/g)].map((match) => match[1]!)
+
+  const build = await Bun.build({
+    entrypoints: ['services/bayn/src/opencode-command.ts', 'services/bayn/src/opencode/server.integration.test.ts'],
+    target: 'node',
+    packages: 'external',
+    write: false,
+    metafile: true,
+  })
+  if (!build.success || !build.metafile) throw new AggregateError(build.logs, 'Cannot trace OpenCode build inputs')
+  const inputs = [
+    'services/bayn/package.json',
+    'services/bayn/tsconfig.json',
+    ...Object.keys(build.metafile.inputs),
+  ].sort()
+  expect(nixSourcePaths.sort()).toEqual(inputs)
+  for (const patterns of [pushPatterns, prPatterns]) {
+    expect(patterns.filter((path) => path.startsWith('services/bayn/')).sort()).toEqual(inputs)
+    for (const file of inputs) expect(matchesPaths(file, patterns), file).toBe(true)
+  }
+
+  for (const runtime of [
+    'services/opencode/start.sh',
+    'services/bayn/package.json',
+    'services/bayn/tsconfig.json',
+    'nix/images/opencode.nix',
+    'nix/images/bayn-runtime-root.nix',
+    'nix/oci-push.sh',
+    'package.json',
+    'tsconfig.base.json',
+    'patches/effect@4.1.4.patch',
+  ]) {
+    expect(matchesPaths(runtime, pushPatterns), runtime).toBe(true)
+  }
+
+  for (const unrelated of [
+    'services/bayn/src/execution/controller.ts',
+    'services/bayn/src/opencode/receipt.test.ts',
+    'services/bayn/src/research-inference/store.ts',
+    'services/bayn/src/strategy/intraday-momentum/decision.ts',
+    'services/bayn/migrations/0278_order_execution_latency_evidence.ts',
+    'services/bayn/tools/control/compile-frozen-control.ts',
+    'services/bayn/README.md',
+    'apps/landing/package.json',
+    'argocd/applicationsets/platform.yaml',
+    ...baynPostgresTestHelpers,
+  ]) {
+    expect(matchesPaths(unrelated, pushPatterns), `push:${unrelated}`).toBe(false)
+    expect(matchesPaths(unrelated, prPatterns), `pr:${unrelated}`).toBe(false)
+  }
+})
 
 test('OpenCode PR validation selects the PR head without publication secrets', () => {
   const validation: unknown = Bun.YAML.parse(readFileSync('.github/workflows/opencode-ci.yml', 'utf8'))
@@ -1029,17 +1090,11 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
   const lock = Bun.JSONC.parse(readFileSync('bun.lock', 'utf8')) as { workspaces: Record<string, object> }
   const onlyPaths: unknown = Bun.YAML.parse(text(property(inputs, 'only-paths')))
   if (!Array.isArray(onlyPaths)) throw new Error('Missing Bayn fast path allowlist')
-  const outputNames = [
-    'fast',
-    'full',
-    'ledger',
-    'daily_scorecard',
-    'pr_checks',
-    'postgres',
-    'archive',
-    'formal',
-    'gepa',
-  ]
+  const expressions = property(changes, 'outputs')
+  if (!expressions || typeof expressions !== 'object') throw new Error('Missing Bayn change outputs')
+  const prTriggerPaths = property(property(property(workflow, 'on'), 'pull_request'), 'paths')
+  if (!Array.isArray(prTriggerPaths)) throw new Error('Missing Bayn PR trigger paths')
+  const prPatterns = prTriggerPaths.map(text)
   const selected = (paths: string[], event = 'pull_request', head = lock, baseSha = '') => {
     const useRange = event === 'pull_request' || (event === 'push' && baseSha !== '')
     const outputs = useRange
@@ -1048,8 +1103,8 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
           only_paths: String(event === 'pull_request' && matchesOnlyPaths(paths, onlyPaths.map(text))),
         }
       : {}
-    return outputNames.filter((key) => {
-      const expression = text(property(property(changes, 'outputs'), key)).replace(/^\s*\$\{\{|\}\}\s*$/g, '')
+    const checks = Object.keys(expressions).filter((key) => {
+      const expression = text(property(expressions, key)).replace(/^\s*\$\{\{|\}\}\s*$/g, '')
       return runInNewContext(expression, {
         fromJSON: JSON.parse,
         github: { event_name: event },
@@ -1057,9 +1112,16 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
         steps: { filter: { outputs } },
       })
     })
+    if (event === 'pull_request' && checks.length > 0) {
+      expect(
+        paths.some((path) => matchesPaths(path, prPatterns)),
+        paths.join(', '),
+      ).toBe(true)
+    }
+    return checks
   }
   const full = ['full', 'ledger', 'pr_checks', 'postgres', 'archive']
-  const complete = [...full, 'formal', 'gepa']
+  const complete = [...full, 'formal', 'gepa', 'research']
   const docs = 'docs/bayn/test-suite-audit-2026-11-27.md'
   const tool = 'services/bayn/tools/research/etf/research-10yr-pure-etf-dual-horizon.ts'
   const verifiedBase = 'a'.repeat(40)
@@ -1137,13 +1199,12 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
       'formal',
     ])
   }
+  for (const path of ['.github/workflows/bayn-ci.yml', 'package.json']) expect(selected([path]), path).toEqual(complete)
   for (const path of [
-    '.github/workflows/bayn-ci.yml',
     'services/bayn/src/strategy/intraday-momentum/decision-core.ts',
     'services/bayn/src/jev/instructions.ts',
-    'package.json',
   ])
-    expect(selected([path]), path).toEqual(complete)
+    expect(selected([path]), path).toEqual([...full, 'formal', 'gepa'])
   expect(selected(['services/bayn/tools/jev/build-jev-instruction-variant.ts'])).toEqual([...full, 'gepa'])
 
   for (const path of [
@@ -1184,6 +1245,10 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
     expect(selected([path]), path).toEqual([])
   expect(selected([])).toEqual([])
   expect(selected(['services/bayn/gepa/runner.py'])).toEqual(['pr_checks', 'gepa'])
+  expect(selected(['services/bayn/research/src/bayn_research/jev/questions.py'])).toEqual(['research'])
+  const jevRules = 'services/bayn/research/src/bayn_research/jev/jaggedness.json'
+  expect(selected([jevRules])).toEqual(['pr_checks', 'research'])
+  expect(selected([jevRules], 'push', lock, verifiedBase)).toEqual(['pr_checks', 'research'])
 
   const changeWorkspace = (workspace: string) => ({
     ...lock,
@@ -1193,6 +1258,175 @@ test('Bayn selects fast checks only for offline PRs and retains full and indepen
     [],
   )
   expect(selected(['bun.lock'], 'pull_request', changeWorkspace('services/bayn'))).toEqual([...full, 'formal'])
+
+  const manifests = Object.keys(lock.workspaces).map((workspace) =>
+    workspace ? `${workspace}/package.json` : 'package.json',
+  )
+  const baynManifestClosure = manifests.filter(
+    (manifest) =>
+      selectAffectedInputs(
+        [manifest],
+        { all: { workspaces: ['', 'services/bayn', 'packages/scripts'], paths: [] } },
+        lock,
+        lock,
+      ).all,
+  )
+  expect(manifests.filter((manifest) => matchesPaths(manifest, prPatterns))).toEqual(baynManifestClosure)
+  for (const relevant of [
+    docs,
+    tool,
+    scorecardServer,
+    scorecardManifest,
+    clickhouseIngressManifest,
+    sharedPackager,
+    'services/bayn/src/execution/controller.ts',
+    'services/bayn/src/system-assessment/README.md',
+    'services/bayn/formal/Bayn/Reliability.lean',
+    'services/bayn/gepa/runner.py',
+    'services/bayn/research/experiments/ledger.jsonl',
+    'services/dorvud/websockets/src/main/kotlin/Feed.kt',
+    'packages/scripts/src/bayn/verify-egress-proxy-restart.sh',
+    'packages/scripts/src/shared/__tests__/bayn-cnpg-contract.test.ts',
+    'argocd/applications/bayn/postgres-monitoring.yaml',
+    'argocd/applications/torghut/clickhouse/schema/intraday-bars.sql',
+    'argocd/applicationsets/product.yaml',
+    'bun.lock',
+  ]) {
+    expect(matchesPaths(relevant, prPatterns), relevant).toBe(true)
+  }
+  for (const unrelated of [
+    'argocd/applications/agents/codex-agentprovider.yaml',
+    'docs/alloy-ingester-macos.md',
+    'packages/scripts/src/shared/__tests__/macos-alloy-otel-filter.test.ts',
+    'services/dorvud/hyperliquid-feed/src/main/kotlin/Feed.kt',
+    'services/dorvud/webull-feed/src/main/kotlin/Feed.kt',
+    'services/bayn/README.md',
+    'services/bayn/formal/tla/README.md',
+    'services/torghut/app/main.py',
+    'apps/landing/src/app/page.tsx',
+    'apps/landing/package.json',
+  ]) {
+    expect(matchesPaths(unrelated, prPatterns), `pr-paths:${unrelated}`).toBe(false)
+    expect(selected([unrelated]), `changes:${unrelated}`).toEqual([])
+  }
+})
+
+test('Signal Publisher validates its own packaging inputs without publishing PR images', () => {
+  const workflow: unknown = Bun.YAML.parse(readFileSync('.github/workflows/signal-publisher-build-push.yml', 'utf8'))
+  const prPaths = property(property(property(workflow, 'on'), 'pull_request'), 'paths')
+  if (!Array.isArray(prPaths)) throw new Error('Missing signal-publisher PR paths')
+  const prPatterns = prPaths.map(text)
+  for (const included of [
+    'services/signal-publisher/src/main.ts',
+    'services/signal-publisher/package.json',
+    'nix/images/signal-publisher.nix',
+    'nix/images/bun-workspace-service.nix',
+    'nix/packages.nix',
+    'tsconfig.base.json',
+    '.github/workflows/nix-bun-dependency-closure.yml',
+    'package.json',
+    'bun.lock',
+  ]) {
+    expect(matchesPaths(included, prPatterns), included).toBe(true)
+  }
+  for (const excluded of [
+    'services/dorvud/websockets/src/main/kotlin/Feed.kt',
+    'services/torghut/app/main.py',
+    'services/signal-publisher/README.md',
+    'argocd/applications/torghut/clickhouse/bayn-sealed-secret.yaml',
+    'packages/scripts/src/ci/affected-inputs.ts',
+    'apps/landing/package.json',
+    'services/bayn/package.json',
+  ]) {
+    expect(matchesPaths(excluded, prPatterns), excluded).toBe(false)
+  }
+
+  const jobs = property(workflow, 'jobs')
+  const validation = property(jobs, 'validate-image')
+  const publication = property(jobs, 'image')
+  expect(property(validation, 'needs')).toBe('dependency-closure')
+  expect(property(validation, 'uses')).toBe('./.github/workflows/nix-oci-build-common.yml')
+  expect(property(validation, 'secrets')).toBeUndefined()
+  expect(property(validation, 'with')).toMatchObject({
+    package_attr: 'signal-publisher-image',
+    source_revision: '${{ github.event.pull_request.head.sha }}',
+    publish_index: false,
+  })
+  for (const [event, ref, expected] of [
+    ['pull_request', 'refs/pull/42/merge', false],
+    ['push', 'refs/heads/main', true],
+    ['push', 'refs/heads/feature', false],
+    ['workflow_dispatch', 'refs/heads/main', true],
+  ] as const) {
+    const context = { github: { event_name: event, ref } }
+    expect(runInNewContext(text(property(validation, 'if')), context)).toBe(event === 'pull_request')
+    expect(runInNewContext(text(property(publication, 'if')), context)).toBe(expected)
+  }
+})
+
+test('Scripts, Auto Ontology, Product Nix, and Relay triggers stay scoped to their workspace and deployment closures', () => {
+  const lock = Bun.JSONC.parse(readFileSync('bun.lock', 'utf8')) as { workspaces: Record<string, object> }
+  const manifests = Object.keys(lock.workspaces).map((workspace) =>
+    workspace ? `${workspace}/package.json` : 'package.json',
+  )
+  const expectedManifests = (workspaces: readonly string[]) =>
+    manifests.filter(
+      (manifest) => selectAffectedInputs([manifest], { target: { workspaces, paths: [] } }, lock, lock).target,
+    )
+
+  const scriptsWorkflow: unknown = Bun.YAML.parse(readFileSync('.github/workflows/scripts-ci.yml', 'utf8'))
+  const scriptsManifests = expectedManifests([
+    '',
+    'packages/scripts',
+    'services/agents',
+    'services/bumba',
+    'packages/temporal-bun-sdk',
+  ])
+  for (const event of ['push', 'pull_request']) {
+    const paths = property(property(property(scriptsWorkflow, 'on'), event), 'paths')
+    if (!Array.isArray(paths)) throw new Error(`Missing scripts-ci ${event} paths`)
+    const patterns = paths.map(text)
+    expect(manifests.filter((manifest) => matchesPaths(manifest, patterns)).sort()).toEqual(
+      [...scriptsManifests, 'services/symphony/package.json'].sort(),
+    )
+    for (const excluded of [
+      'services/bayn/src/execution/controller.ts',
+      'services/bayn/package.json',
+      'apps/landing/package.json',
+    ]) {
+      expect(matchesPaths(excluded, patterns), `scripts-ci:${event}:${excluded}`).toBe(false)
+    }
+    expect(matchesPaths('packages/scripts/src/bayn/verify-research-commands.sh', patterns)).toBe(true)
+  }
+  const baynCiSource = readFileSync('.github/workflows/bayn-ci.yml', 'utf8')
+  expect(baynCiSource).toContain('packages/scripts/src/bayn')
+  expect(baynCiSource).toContain('packages/scripts/src/shared/__tests__/bayn-cnpg-contract.test.ts')
+
+  const ontologyWorkflow: unknown = Bun.YAML.parse(readFileSync('.github/workflows/auto-ontology-validate.yml', 'utf8'))
+  const ontologyPaths = property(property(property(ontologyWorkflow, 'on'), 'pull_request'), 'paths')
+  if (!Array.isArray(ontologyPaths)) throw new Error('Missing auto-ontology PR paths')
+  const ontologyPatterns = ontologyPaths.map(text)
+  expect(manifests.filter((manifest) => matchesPaths(manifest, ontologyPatterns))).toEqual(
+    expectedManifests(['', 'packages/scripts']),
+  )
+  expect(matchesPaths('services/bayn/migrations/0278_example.ts', ontologyPatterns)).toBe(true)
+  expect(matchesPaths('services/bayn/package.json', ontologyPatterns)).toBe(false)
+  expect(matchesPaths('apps/landing/package.json', ontologyPatterns)).toBe(false)
+
+  const productWorkflow: unknown = Bun.YAML.parse(readFileSync('.github/workflows/product-nix-images.yml', 'utf8'))
+  const productPrPaths = property(property(property(productWorkflow, 'on'), 'pull_request'), 'paths')
+  if (!Array.isArray(productPrPaths)) throw new Error('Missing product-nix-images PR paths')
+  const productPrPatterns = productPrPaths.map(text)
+  expect(manifests.filter((manifest) => matchesPaths(manifest, productPrPatterns))).toEqual(
+    expectedManifests(['', 'apps/app', 'packages/design']),
+  )
+  expect(matchesPaths('apps/landing/package.json', productPrPatterns)).toBe(false)
+  expect(matchesPaths('services/bayn/package.json', productPrPatterns)).toBe(false)
+
+  const relayWorkflow: unknown = Bun.YAML.parse(readFileSync('.github/workflows/relay.yml', 'utf8'))
+  const relayPushPaths = property(property(property(relayWorkflow, 'on'), 'push'), 'paths')
+  if (!Array.isArray(relayPushPaths)) throw new Error('Missing relay push paths')
+  expect(matchesPaths('argocd/applicationsets/platform.yaml', relayPushPaths.map(text))).toBe(false)
 })
 
 test('the Bayn release gate permits a skipped ledger only when the PR selector does not require it', () => {

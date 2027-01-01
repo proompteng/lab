@@ -28,14 +28,13 @@ class ForwarderBarDedupTest {
         timestamp = "2026-07-18T20:00:00Z",
       )
 
-    assertEquals("bars:2026-07-18T20:00:00Z-AAPL", barDedupKey(regular))
-    assertEquals("updatedBars:2026-07-18T20:00:00Z-AAPL", barDedupKey(updated))
     assertNotEquals(barDedupKey(regular), barDedupKey(updated))
     assertNotEquals(barDedupKey(regular, "iex"), barDedupKey(regular, "overnight"))
+    assertEquals(barDedupKey(regular, "iex"), barDedupKey(regular.copy(), "iex"))
   }
 
   @Test
-  fun `duplicate updates retain the same dedup key`() {
+  fun `duplicate updates retain the same dedup key and distinct values do not collide`() {
     val first =
       AlpacaUpdatedBar(
         symbol = "AAPL",
@@ -46,9 +45,23 @@ class ForwarderBarDedupTest {
         volume = 12.0,
         timestamp = "2026-07-18T20:00:00Z",
       )
-    val duplicate = first.copy(close = 101.25)
+    val identical = first.copy()
+    val changed = first.copy(close = 101.25)
 
-    assertEquals(barDedupKey(first), barDedupKey(duplicate))
+    assertEquals(barDedupKey(first), barDedupKey(identical))
+    assertNotEquals(barDedupKey(first), barDedupKey(changed))
+
+    val regular =
+      AlpacaBar(
+        symbol = "AAPL",
+        open = 100.0,
+        high = 101.5,
+        low = 99.0,
+        close = 101.0,
+        volume = 12.0,
+        timestamp = "2026-07-18T20:00:00Z",
+      )
+    assertNotEquals(barDedupKey(regular), barDedupKey(regular.copy(volume = 13.0)))
   }
 
   @Test

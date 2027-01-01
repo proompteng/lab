@@ -8,4 +8,4 @@ resources:
 - service.yaml
 images:
 - name: registry.ide-newton.ts.net/lab/torghut-webull-feed
-  digest: sha256:df90a132e371ecb5e20cbebd3111b52c040181a9842148249b049dfde8527aca
+  digest: sha256:a85ba2876c9326471a1253658a2bc7f025a3b6fc107ec1c242b24e33242c6024

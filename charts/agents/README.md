@@ -35,7 +35,9 @@ agentsShell:
       AGENTS_SHELL_ALLOWED_SUBJECTS: example-operator
 ```
 
-Set `workspace.bootstrap.enabled` to `true` to clone a repository on startup.
+Agent Shell requires a persistent volume claim. Set `workspace.existingClaim` to mount a prepared checkout.
+For a new workspace, omit `existingClaim` and enable `workspace.bootstrap.enabled` to clone into a chart-managed claim.
+Set `workspace.storageClassName` and `workspace.size` for that claim.
 Use `workspace.root` to move the volume mount. Keep `checkoutPath` inside that root and outside
 the reserved `worktrees` and `.agents-shell` directories. Set both `AGENTS_SHELL_GIT_USER_NAME`
 and `AGENTS_SHELL_GIT_USER_EMAIL` for Git commits.
@@ -47,9 +49,11 @@ Available groups are `memory`, `kubernetes` (including target probes), `infrastr
 Paperless requires `AGENTS_SHELL_PAPERLESS_URL` and an absolute `AGENTS_SHELL_PAPERLESS_TOKEN_FILE`.
 Its file transfer operations require Linux with procfs. The server reads the token on each request.
 
-Before upgrading to 0.14, finish active jobs and close sessions after saving their changes. The new
-session format binds records to a checkout, origin and repository. Startup rejects old records.
-Replacing a pod discards an emptyDir workspace. Back up work before replacing the pod.
+Before upgrading to 0.15, remove `workspace.volumeMode` and `workspace.enabled` from older values.
+Before replacing a pod that uses `emptyDir`, copy and verify its entire workspace on the new claim.
+Keep the same absolute paths for linked worktrees.
+If you are upgrading from before 0.14, save changes and close sessions first. Startup rejects records
+that omit the checkout, origin or repository.
 
 For Kubernetes access, configure `agentsShell.serviceAccount.automountServiceAccountToken` and
 the appropriate role bindings explicitly. Anyone with shell execution can use the credentials mounted in the pod.

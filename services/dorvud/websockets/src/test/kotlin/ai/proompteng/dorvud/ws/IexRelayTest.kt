@@ -71,7 +71,6 @@ class IexRelayTest {
     val invalid =
       listOf(
         ack().replace("quotes", "other"),
-        ack("quotes", roster + listOf("ONE", "TWO")),
         ack("statuses", roster + (1..17).map { "OTHER$it" }),
         ack().replace("\"T\":", "\"msg\":\"private\",\"T\":"),
         ack().replace("\"T\":", "\"T\":\"error\",\"T\":"),
@@ -215,6 +214,44 @@ class IexRelayTest {
     relay.accept(ack())
     assertTrue(sub.pending.tryReceive().isClosed)
     assertFalse(assertNotNull(relay.attach(Job())).diagnostic)
+    relay.disconnected()
+  }
+
+  @Test
+  fun `expanded unique-bounded ack and post-relay supplemental 405 preserve the active observer`() {
+    val relay = IexRelay()
+    val bars = "AAPL AMD AMZN AVGO COHR CRDO GOOGL INTC IWM LITE META MRVL MSFT MU NFLX NVDA QQQ SMH SNDK SPY TSLA WDC".split(" ")
+    val extraTrades = (bars + roster).distinct()
+    val extraQuotes = (bars + roster).distinct()
+    val entries =
+      channels.joinToString(", ") { channel ->
+        val names =
+          when (channel) {
+            "trades" -> extraTrades
+            "quotes" -> extraQuotes
+            else -> roster
+          }
+        """"$channel":${JsonArray(names.map(::JsonPrimitive))}"""
+      }
+    val expandedAck = """[{"T":"subscription","bars":${JsonArray(bars.map(::JsonPrimitive))},"dailyBars":[],"updatedBars":[],$entries}]"""
+    relay.accept(expandedAck)
+    val job = Job()
+    val sub = assertNotNull(relay.attach(job))
+    assertFalse(sub.diagnostic)
+    val declined = """[{"T":"error","code":405,"msg":"private"}]"""
+    relay.offer(Frame.Text(declined), Json.parseToJsonElement(declined), pending = true)
+    assertTrue(job.isActive)
+    val qqqTrade = trade.replace("NVDA", "QQQ")
+    val iwmTrade = trade.replace("NVDA", "IWM")
+    val tslaQuote = quote.replace("SPY", "TSLA")
+    relay.accept("[$qqqTrade,$iwmTrade,$tslaQuote,$trade,$quote]")
+    assertEquals(
+      "[$trade,$quote]",
+      sub.pending
+        .tryReceive()
+        .getOrThrow()
+        .decodeToString(),
+    )
     relay.disconnected()
   }
 

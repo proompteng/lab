@@ -15,10 +15,13 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
+import mu.KotlinLogging
 import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
+
+private val latestMarketDataLogger = KotlinLogging.logger {}
 
 data class LatestMarketDataConfig(
   val symbols: List<String>,
@@ -71,9 +74,15 @@ internal data class IexQuoteComparison(
   val subscriptionEpoch: Long? = null,
 )
 
+internal data class LatestSampleDrop(
+  val symbol: String,
+  val reason: String,
+)
+
 internal data class LatestMarketDataResponse(
   val messages: List<AlpacaMessage>,
   val quoteComparison: IexQuoteComparison?,
+  val droppedSamples: List<LatestSampleDrop> = emptyList(),
 )
 
 internal fun decodeLatestMarketData(
@@ -97,8 +106,8 @@ internal fun decodeLatestMarketData(
       require(channel == LatestMarketDataChannel.Quotes && checkSymbols.none { it in symbols })
       compareIexQuotes(values, checkSymbols, observedAt, maximumAgeMs, checkRequestedAtMs, checkSubscriptionEpoch)
     }
-  val messages = decodeLatestSamples(values, channel, symbols, observedAt, maximumAgeMs)
-  return LatestMarketDataResponse(messages, comparison)
+  val (messages, droppedSamples) = decodeLatestSamples(values, channel, symbols, observedAt, maximumAgeMs)
+  return LatestMarketDataResponse(messages, comparison, droppedSamples)
 }
 
 private fun compareIexQuotes(
@@ -137,68 +146,123 @@ private fun decodeLatestSamples(
   symbols: Set<String>,
   observedAt: Instant,
   maximumAgeMs: Long,
-): List<AlpacaMessage> {
-  return values.mapNotNull { (symbol, value) ->
-    if (symbol !in symbols) return@mapNotNull null
-    val payload = value as? JsonObject ?: error("latest response has an invalid observation")
-    require(payload["S"] == null || payload["S"] == JsonPrimitive(symbol)) { "latest response symbol mismatch" }
-    require(payload["T"] == null || payload["T"] == JsonPrimitive(channel.type)) { "latest response channel mismatch" }
+): Pair<List<AlpacaMessage>, List<LatestSampleDrop>> {
+  val messages = mutableListOf<AlpacaMessage>()
+  val dropped = mutableListOf<LatestSampleDrop>()
+  for ((symbol, value) in values) {
+    if (symbol !in symbols) continue
+    if (channel == LatestMarketDataChannel.Bars) {
+      decodeLatestBarSample(symbol, value, observedAt, maximumAgeMs)?.let { messages += it }
+      continue
+    }
+    val payload = value as? JsonObject
+    if (payload == null) {
+      dropped += LatestSampleDrop(symbol, "invalid_observation")
+      continue
+    }
+    if (payload["S"] != null && payload["S"] != JsonPrimitive(symbol)) {
+      dropped += LatestSampleDrop(symbol, "symbol_mismatch")
+      continue
+    }
+    if (payload["T"] != null && payload["T"] != JsonPrimitive(channel.type)) {
+      dropped += LatestSampleDrop(symbol, "channel_mismatch")
+      continue
+    }
     val normalized = JsonObject(payload + mapOf("S" to JsonPrimitive(symbol), "T" to JsonPrimitive(channel.type)))
     val message: AlpacaMessage
     val timestamp: String
     when (channel) {
       LatestMarketDataChannel.Quotes -> {
-        val quote = latestMarketDataJson.decodeFromJsonElement(AlpacaQuote.serializer(), normalized)
-        require(quote.validQuoteValues()) {
-          "latest response has invalid quote prices or sizes"
+        val quote =
+          try {
+            latestMarketDataJson.decodeFromJsonElement(AlpacaQuote.serializer(), normalized)
+          } catch (_: IllegalArgumentException) {
+            dropped += LatestSampleDrop(symbol, "decode_error")
+            continue
+          }
+        if (!quote.validQuoteValues()) {
+          dropped += LatestSampleDrop(symbol, "invalid_quote_values")
+          continue
         }
         message = quote
         timestamp = quote.timestamp
       }
       LatestMarketDataChannel.Trades -> {
-        val trade = latestMarketDataJson.decodeFromJsonElement(AlpacaTrade.serializer(), normalized)
-        require(trade.price.isFinite() && trade.price > 0 && trade.size.isFinite() && trade.size > 0) {
-          "latest response has an invalid trade"
+        val trade =
+          try {
+            latestMarketDataJson.decodeFromJsonElement(AlpacaTrade.serializer(), normalized)
+          } catch (_: IllegalArgumentException) {
+            dropped += LatestSampleDrop(symbol, "decode_error")
+            continue
+          }
+        if (!(trade.price.isFinite() && trade.price > 0 && trade.size.isFinite() && trade.size > 0)) {
+          dropped += LatestSampleDrop(symbol, "invalid_trade_values")
+          continue
         }
         message = trade
         timestamp = trade.timestamp
       }
-      LatestMarketDataChannel.Bars -> {
-        val bar = latestMarketDataJson.decodeFromJsonElement(AlpacaBar.serializer(), normalized)
-        require(
-          listOf(bar.open, bar.high, bar.low, bar.close).all { it.isFinite() && it > 0 } &&
-            bar.volume.isFinite() && bar.volume >= 0 && bar.low <= minOf(bar.open, bar.close) &&
-            bar.high >= maxOf(bar.open, bar.close) && bar.low <= bar.high &&
-            (bar.vwap == null || bar.vwap.isFinite() && bar.vwap > 0) &&
-            (bar.tradeCount == null || bar.tradeCount >= 0),
-        ) { "latest response has an invalid completed minute bar" }
-        message = bar
-        timestamp = bar.timestamp
+      LatestMarketDataChannel.Bars -> continue
+    }
+    if (!utcInstantRegex.matches(timestamp)) {
+      dropped += LatestSampleDrop(symbol, "invalid_timestamp")
+      continue
+    }
+    val eventAt =
+      runCatching { Instant.parse(timestamp) }.getOrNull() ?: run {
+        dropped += LatestSampleDrop(symbol, "invalid_timestamp")
+        continue
       }
-    }
-    require(utcInstantRegex.matches(timestamp)) {
-      "latest timestamp must be a UTC instant"
-    }
-    val eventAt = Instant.parse(timestamp)
-    if (channel == LatestMarketDataChannel.Bars) {
-      require(eventAt.nano == 0 && eventAt.epochSecond % 60 == 0L) { "latest bar must have an exact minute start" }
-    }
-    val availableAt = if (channel == LatestMarketDataChannel.Bars) eventAt.plusSeconds(60) else eventAt
-    if (availableAt.isAfter(observedAt) ||
-      Duration.between(availableAt, observedAt) > Duration.ofMillis(maximumAgeMs)
+    if (eventAt.isAfter(observedAt) ||
+      Duration.between(eventAt, observedAt) > Duration.ofMillis(maximumAgeMs)
     ) {
-      return@mapNotNull null
+      continue
     }
     if (message is AlpacaQuote) {
-      require((message.bidPrice > 0 || message.bidSize == 0.0) && (message.askPrice > 0 || message.askSize == 0.0)) {
-        "latest response has a zero quote price with non-zero size"
+      if (!((message.bidPrice > 0 || message.bidSize == 0.0) && (message.askPrice > 0 || message.askSize == 0.0))) {
+        dropped += LatestSampleDrop(symbol, "zero_quote_price_with_size")
+        continue
       }
-      require(message.bidPrice == 0.0 || message.askPrice == 0.0 || message.bidPrice <= message.askPrice) {
-        "latest response has a crossed quote"
+      if (!(message.bidPrice == 0.0 || message.askPrice == 0.0 || message.bidPrice <= message.askPrice)) {
+        dropped += LatestSampleDrop(symbol, "crossed_quote")
+        continue
       }
     }
-    message
+    messages += message
   }
+  return messages to dropped
+}
+
+private fun decodeLatestBarSample(
+  symbol: String,
+  value: JsonElement,
+  observedAt: Instant,
+  maximumAgeMs: Long,
+): AlpacaBar? {
+  val payload = value as? JsonObject ?: error("latest response has an invalid observation")
+  require(payload["S"] == null || payload["S"] == JsonPrimitive(symbol)) { "latest response symbol mismatch" }
+  require(payload["T"] == null || payload["T"] == JsonPrimitive(LatestMarketDataChannel.Bars.type)) { "latest response channel mismatch" }
+  val normalized = JsonObject(payload + mapOf("S" to JsonPrimitive(symbol), "T" to JsonPrimitive(LatestMarketDataChannel.Bars.type)))
+  val bar = latestMarketDataJson.decodeFromJsonElement(AlpacaBar.serializer(), normalized)
+  require(
+    listOf(bar.open, bar.high, bar.low, bar.close).all { it.isFinite() && it > 0 } &&
+      bar.volume.isFinite() && bar.volume >= 0 && bar.low <= minOf(bar.open, bar.close) &&
+      bar.high >= maxOf(bar.open, bar.close) && bar.low <= bar.high &&
+      (bar.vwap == null || bar.vwap.isFinite() && bar.vwap > 0) &&
+      (bar.tradeCount == null || bar.tradeCount >= 0),
+  ) { "latest response has an invalid completed minute bar" }
+  require(utcInstantRegex.matches(bar.timestamp)) {
+    "latest timestamp must be a UTC instant"
+  }
+  val eventAt = Instant.parse(bar.timestamp)
+  require(eventAt.nano == 0 && eventAt.epochSecond % 60 == 0L) { "latest bar must have an exact minute start" }
+  val availableAt = eventAt.plusSeconds(60)
+  if (availableAt.isAfter(observedAt) ||
+    Duration.between(availableAt, observedAt) > Duration.ofMillis(maximumAgeMs)
+  ) {
+    return null
+  }
+  return bar
 }
 
 internal class LatestMarketDataPoller(
@@ -206,8 +270,18 @@ internal class LatestMarketDataPoller(
   private val baseUrl: String,
   private val rest: AlpacaRestClient,
   private val nowMs: () -> Long,
+  private val liveWebsocketEventAtMsByChannel: () -> Map<String, Map<String, Long>> = { emptyMap() },
+  private val onSampleDropped: (channel: String, symbol: String, reason: String) -> Unit = { _, _, _ -> },
 ) {
+  constructor(
+    config: LatestMarketDataConfig,
+    baseUrl: String,
+    rest: AlpacaRestClient,
+    nowMs: () -> Long,
+  ) : this(config, baseUrl, rest, nowMs, { emptyMap() }, { _, _, _ -> })
+
   private val acknowledged = ConcurrentHashMap<Pair<String, String>, Envelope<JsonElement>>()
+  private val channelErrors = ConcurrentHashMap<String, String>()
 
   private fun symbols(channel: LatestMarketDataChannel): List<String> =
     when (channel) {
@@ -217,6 +291,27 @@ internal class LatestMarketDataPoller(
     }
 
   private val channels = LatestMarketDataChannel.entries.filter { symbols(it).isNotEmpty() }
+
+  internal fun configuredChannels(): List<LatestMarketDataChannel> = channels
+
+  private fun isFreshEventAt(
+    channel: LatestMarketDataChannel,
+    eventAt: Long?,
+    now: Long,
+  ): Boolean {
+    val availableAt = eventAt?.let { if (channel == LatestMarketDataChannel.Bars) it + 60_000 else it }
+    return availableAt != null && now >= availableAt && now - availableAt <= config.maximumAgeMs
+  }
+
+  private fun freshWebsocketSymbols(
+    channel: LatestMarketDataChannel,
+    now: Long,
+  ): Set<String> =
+    liveWebsocketEventAtMsByChannel()[channel.id]
+      .orEmpty()
+      .filterValues { eventAt -> isFreshEventAt(channel, eventAt, now) }
+      .keys
+
   private val status =
     AtomicReference(
       LatestMarketDataCoverage(
@@ -235,14 +330,16 @@ internal class LatestMarketDataPoller(
   fun coverage(): LatestMarketDataCoverage {
     val snapshot = status.get()
     val now = nowMs()
+    val wsEvents = liveWebsocketEventAtMsByChannel()
     return snapshot.copy(
       unavailableSymbols =
         channels.associate { channel ->
+          val wsEventsOnChannel = wsEvents[channel.id].orEmpty()
+          val restEventsOnChannel = snapshot.acknowledgedEventAtMs[channel.id].orEmpty()
           channel.id to
             symbols(channel).filter { symbol ->
-              val eventAt = snapshot.acknowledgedEventAtMs[channel.id]?.get(symbol)
-              val availableAt = eventAt?.let { if (channel == LatestMarketDataChannel.Bars) it + 60_000 else it }
-              availableAt == null || now < availableAt || now - availableAt > config.maximumAgeMs
+              !isFreshEventAt(channel, wsEventsOnChannel[symbol], now) &&
+                !isFreshEventAt(channel, restEventsOnChannel[symbol], now)
             }
         },
     )
@@ -263,79 +360,109 @@ internal class LatestMarketDataPoller(
     channelFreshness: MarketDataChannelFreshnessTracker? = null,
     publishBatch: suspend (List<Envelope<JsonElement>>, (Envelope<JsonElement>) -> Unit) -> Unit,
   ) {
-    val errors = ConcurrentHashMap<String, String>()
     coroutineScope {
       channels
         .map { channel ->
           async {
-            val samples = symbols(channel).toSet()
-            val checkRequest =
-              if (channel == LatestMarketDataChannel.Quotes) {
-                channelFreshness
-                  ?.iexQuoteCheckRequest(config.maximumAgeMs)
-                  ?.takeIf { samples.size + it.symbols.size <= 100 }
-              } else {
-                null
-              }
-            val checks = checkRequest?.symbols.orEmpty()
-            var comparison: IexQuoteComparison? = null
-            try {
-              val completed =
-                withTimeoutOrNull(5_000) {
-                  val body =
-                    rest.get("${baseUrl.trimEnd('/')}/v2/stocks/${channel.id}/latest") {
-                      parameter("feed", "iex")
-                      parameter("symbols", (samples + checks).joinToString(","))
-                    }
-                  val observedAt = Instant.ofEpochMilli(nowMs())
-                  val (messages, checked) =
-                    decodeLatestMarketData(
-                      body,
-                      channel,
-                      samples,
-                      observedAt,
-                      config.maximumAgeMs,
-                      checks,
-                      checkRequestedAtMs = checkRequest?.requestedAtMs ?: observedAt.toEpochMilli(),
-                      checkSubscriptionEpoch = checkRequest?.subscriptionEpoch,
-                    )
-                  val pending =
-                    messages.mapNotNull { message ->
-                      val envelope =
-                        requireNotNull(AlpacaMapper.toEnvelope(message, AlpacaMarketType.EQUITY, "iex", EquityFeed.Iex, sequence))
-                          .copy(ingestTs = observedAt, source = LATEST_REST_SOURCE)
-                      val key = channel.id to envelope.symbol
-                      val previous = acknowledged[key]
-                      if (previous != null && (envelope.eventTs.isBefore(previous.eventTs) || envelope.payload == previous.payload)) {
-                        null
-                      } else {
-                        envelope
-                      }
-                    }
-                  if (pending.isNotEmpty()) {
-                    publishBatch(pending) { envelope ->
-                      acknowledged[channel.id to envelope.symbol] = envelope
-                    }
-                  }
-                  comparison = checked
-                  true
-                }
-              if (completed == null) errors[channel.id] = "timeout"
-            } catch (error: CancellationException) {
-              throw error
-            } catch (error: ResponseException) {
-              errors[channel.id] = "http_${error.response.status.value}"
-            } catch (error: Exception) {
-              errors[channel.id] = error.javaClass.simpleName
-            } finally {
-              if (channel == LatestMarketDataChannel.Quotes) {
-                channelFreshness?.recordQuoteCheck(comparison, checkRequest?.subscriptionEpoch)
-              }
-            }
+            pollChannelBatch(channel, sequence, channelFreshness, publishBatch)
           }
         }.awaitAll()
     }
-    status.set(
+  }
+
+  suspend fun pollChannelBatch(
+    channel: LatestMarketDataChannel,
+    sequence: (String) -> Long,
+    channelFreshness: MarketDataChannelFreshnessTracker? = null,
+    publishBatch: suspend (List<Envelope<JsonElement>>, (Envelope<JsonElement>) -> Unit) -> Unit,
+  ) {
+    val coveredBeforePoll = freshWebsocketSymbols(channel, nowMs())
+    val samples = symbols(channel).filterNot { it in coveredBeforePoll }.toSet()
+    val checkRequest =
+      if (channel == LatestMarketDataChannel.Quotes) {
+        channelFreshness
+          ?.iexQuoteCheckRequest(config.maximumAgeMs)
+          ?.takeIf { samples.size + it.symbols.size <= 100 }
+      } else {
+        null
+      }
+    val checks = checkRequest?.symbols.orEmpty()
+    if (samples.isEmpty() && checks.isEmpty()) {
+      channelErrors.remove(channel.id)
+      updateCoverageSnapshot(nowMs())
+      return
+    }
+    var comparison: IexQuoteComparison? = null
+    try {
+      val completed =
+        withTimeoutOrNull(5_000) {
+          val body =
+            rest.get("${baseUrl.trimEnd('/')}/v2/stocks/${channel.id}/latest") {
+              parameter("feed", "iex")
+              parameter("symbols", (samples + checks).joinToString(","))
+            }
+          val observedAt = Instant.ofEpochMilli(nowMs())
+          val (messages, checked, dropped) =
+            decodeLatestMarketData(
+              body,
+              channel,
+              samples,
+              observedAt,
+              config.maximumAgeMs,
+              checks,
+              checkRequestedAtMs = checkRequest?.requestedAtMs ?: observedAt.toEpochMilli(),
+              checkSubscriptionEpoch = checkRequest?.subscriptionEpoch,
+            )
+          for (drop in dropped) {
+            latestMarketDataLogger.warn {
+              "skipping invalid latest REST sample channel=${channel.id} symbol=${drop.symbol} reason=${drop.reason}"
+            }
+            onSampleDropped(channel.id, drop.symbol, drop.reason)
+          }
+          val coveredAfterPoll = freshWebsocketSymbols(channel, nowMs())
+          val pending =
+            messages.mapNotNull { message ->
+              val envelope =
+                requireNotNull(AlpacaMapper.toEnvelope(message, AlpacaMarketType.EQUITY, "iex", EquityFeed.Iex, sequence))
+                  .copy(ingestTs = observedAt, source = LATEST_REST_SOURCE)
+              if (envelope.symbol in coveredAfterPoll) return@mapNotNull null
+              val key = channel.id to envelope.symbol
+              val previous = acknowledged[key]
+              if (previous != null && (envelope.eventTs.isBefore(previous.eventTs) || envelope.payload == previous.payload)) {
+                null
+              } else {
+                envelope
+              }
+            }
+          if (pending.isNotEmpty()) {
+            publishBatch(pending) { envelope ->
+              acknowledged[channel.id to envelope.symbol] = envelope
+            }
+          }
+          comparison = checked
+          true
+        }
+      if (completed == null) {
+        channelErrors[channel.id] = "timeout"
+      } else {
+        channelErrors.remove(channel.id)
+      }
+    } catch (error: CancellationException) {
+      throw error
+    } catch (error: ResponseException) {
+      channelErrors[channel.id] = "http_${error.response.status.value}"
+    } catch (error: Exception) {
+      channelErrors[channel.id] = error.javaClass.simpleName
+    } finally {
+      if (channel == LatestMarketDataChannel.Quotes) {
+        channelFreshness?.recordQuoteCheck(comparison, checkRequest?.subscriptionEpoch)
+      }
+    }
+    updateCoverageSnapshot(nowMs())
+  }
+
+  private fun updateCoverageSnapshot(attemptAtMs: Long) {
+    status.updateAndGet { current ->
       LatestMarketDataCoverage(
         symbols = config.symbols,
         maximumAgeMs = config.maximumAgeMs,
@@ -347,12 +474,12 @@ internal class LatestMarketDataPoller(
             }
           },
         unavailableSymbols = emptyMap(),
-        lastAttemptAtMs = nowMs(),
-        errors = errors.toMap(),
+        lastAttemptAtMs = maxOf(current.lastAttemptAtMs ?: Long.MIN_VALUE, attemptAtMs),
+        errors = channelErrors.toMap(),
         barSymbols = config.barSymbols,
         quoteSymbols = config.quoteSymbols,
         tradeSymbols = config.tradeSymbols,
-      ),
-    )
+      )
+    }
   }
 }

@@ -488,7 +488,7 @@ export const makeClickhouseTrailingBaseline = (
             AND feed = ${sql.param('String', feed)}
             AND source_topic = ${sql.param('String', sourceTopic)}
             AND is_final = 1
-            AND has(${sql.param('Array(String)', sortedSymbols)}, symbol)
+            AND symbol IN ${sql.param('Array(String)', sortedSymbols)}
             AND event_ts >= parseDateTime64BestEffort(${sql.param('String', `${query.sessionDate}T00:00:00Z`)}, 3, 'UTC') - toIntervalDay(${sql.param('UInt32', lookbackCalendarDays)})
             AND event_ts < parseDateTime64BestEffort(${sql.param('String', `${query.sessionDate}T00:00:00Z`)}, 3, 'UTC')
           GROUP BY symbol, coalesce(event_ts_exact, event_ts)
@@ -522,7 +522,7 @@ export const makeClickhouseTrailingBaseline = (
                   AND feed = ${sql.param('String', feed)}
                   AND source_topic = ${sql.param('String', sourceTopic)}
                   AND is_final = 1
-                  AND has(${sql.param('Array(String)', sortedNoise)}, symbol)
+                  AND symbol IN ${sql.param('Array(String)', sortedNoise)}
                   AND event_ts >= parseDateTime64BestEffort(${sql.param('String', `${query.sessionDate}T00:00:00Z`)}, 3, 'UTC') - toIntervalDay(${sql.param('UInt32', lookbackCalendarDays)})
                   AND event_ts < parseDateTime64BestEffort(${sql.param('String', `${query.sessionDate}T00:00:00Z`)}, 3, 'UTC')
                 GROUP BY symbol, coalesce(event_ts_exact, event_ts)
@@ -611,7 +611,7 @@ export const makeClickhouseTrailingBaseline = (
             FROM signal.adjusted_daily_bars_v2
             WHERE snapshot_id = ${sql.param('String', latestSnapshotId)}
               AND provider = ${sql.param('String', provider)}
-              AND has(${sql.param('Array(String)', sparseSymbols)}, symbol)
+              AND symbol IN ${sql.param('Array(String)', sparseSymbols)}
               AND session_date >= toDate(${sql.param('String', query.sessionDate)}) - toIntervalDay(${sql.param('UInt32', lookbackCalendarDays)})
               AND session_date < toDate(${sql.param('String', query.sessionDate)})
             ORDER BY symbol, session_date

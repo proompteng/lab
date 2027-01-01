@@ -1,5 +1,6 @@
 package ai.proompteng.dorvud.ws
 
+import ai.proompteng.dorvud.platform.Metrics
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
@@ -9,11 +10,14 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.apache.kafka.clients.producer.Callback
@@ -25,6 +29,8 @@ import java.time.Instant
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -270,6 +276,99 @@ class ForwarderLatestMarketDataTest {
         assertEquals(emptyList(), coverage.unavailableSymbols["trades"])
       } finally {
         app.stop()
+        client.close()
+      }
+    }
+
+  @Test
+  fun `decoupled latest loops keep publishing valid quotes while trades stalls and meter crossed quote drops`() =
+    runBlocking {
+      val fastConfig =
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "SYMBOLS" to "AAPL,AMD,SPY",
+            "ALPACA_MARKET_DATA_QUOTES_SYMBOLS" to "SPY",
+            "ALPACA_MARKET_DATA_TRADES_SYMBOLS" to "SPY",
+            "ALPACA_LATEST_SYMBOLS" to "AAPL,AMD",
+            "ALPACA_LATEST_POLL_INTERVAL_MS" to "1000",
+          ),
+        )
+      val quotes =
+        fixture
+          .getValue("quotesResponse")
+          .jsonObject
+          .getValue("quotes")
+          .jsonObject
+      val crossedAapl = JsonObject(quotes.getValue("AAPL").jsonObject + ("bp" to JsonPrimitive(999)))
+      val clockMs = AtomicLong(observedAt)
+      val quoteCalls = AtomicInteger(0)
+      val tradesEntered = CompletableDeferred<Unit>()
+      val releaseTrades = CompletableDeferred<Unit>()
+      val client =
+        HttpClient(
+          MockEngine { request ->
+            val path = request.url.encodedPath
+            when {
+              path.endsWith("/quotes/latest") -> {
+                val n = quoteCalls.incrementAndGet()
+                val ts = Instant.ofEpochMilli(clockMs.addAndGet(1_000L)).toString()
+                val validAmd =
+                  JsonObject(
+                    quotes.getValue("AMD").jsonObject +
+                      ("t" to JsonPrimitive(ts)) +
+                      ("bp" to JsonPrimitive(130.0 + n)) +
+                      ("ap" to JsonPrimitive(131.0 + n)),
+                  )
+                val crossed = JsonObject(crossedAapl + ("t" to JsonPrimitive(ts)))
+                respond(JsonObject(mapOf("quotes" to JsonObject(mapOf("AAPL" to crossed, "AMD" to validAmd)))).toString())
+              }
+              path.endsWith("/trades/latest") -> {
+                tradesEntered.complete(Unit)
+                releaseTrades.await()
+                respond(fixture.getValue("tradesResponse").toString())
+              }
+              else -> error("no websocket connection")
+            }
+          },
+        )
+      val beforeDrops =
+        Metrics.registry
+          .find("torghut_ws_market_data_drops_total")
+          .tag("channel", "quotes")
+          .tag("reason", "latest_rest_crossed_quote")
+          .counter()
+          ?.count() ?: 0.0
+      val records = ConcurrentLinkedQueue<ProducerRecord<String, String>>()
+      val app =
+        ForwarderApp(
+          fastConfig,
+          producerFactory = { producer(records) },
+          nowMs = { clockMs.get() },
+          httpClient = client,
+        )
+      val job = app.start()
+      try {
+        withTimeout(10_000) {
+          tradesEntered.await()
+          while (records.count { it.topic() == fastConfig.topics.quotes && it.key() == "AMD" } < 2) {
+            delay(50)
+          }
+        }
+        assertTrue(records.none { it.topic() == fastConfig.topics.quotes && it.key() == "AAPL" })
+        val afterDrops =
+          Metrics.registry
+            .find("torghut_ws_market_data_drops_total")
+            .tag("channel", "quotes")
+            .tag("reason", "latest_rest_crossed_quote")
+            .counter()
+            ?.count() ?: 0.0
+        assertTrue(afterDrops >= beforeDrops + 2.0, "expected crossed quote drop counter to increment")
+      } finally {
+        releaseTrades.complete(Unit)
+        app.stop()
+        withTimeout(5_000) { job.join() }
         client.close()
       }
     }

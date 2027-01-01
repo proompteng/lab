@@ -24,6 +24,12 @@ import java.io.IOException
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
+
+internal enum class RestRequestPriority {
+  REALTIME,
+  BACKFILL,
+}
 
 internal fun alpacaRestFailureBackoffMs(
   consecutiveFailures: Int,
@@ -45,6 +51,8 @@ internal class AlpacaRestClient(
 ) {
   private val requests = Mutex()
   private val inFlight = Semaphore(3)
+  private val backfillInFlight = Semaphore(1)
+  private val realtimeWaiters = AtomicInteger(0)
   private var pacingUntilMs = 0L
   private var providerBackoffUntilMs = 0L
   private var failureBackoffUntilMs = 0L
@@ -53,38 +61,64 @@ internal class AlpacaRestClient(
 
   suspend fun get(
     url: String,
+    priority: RestRequestPriority = RestRequestPriority.REALTIME,
+    configure: HttpRequestBuilder.() -> Unit,
+  ): String =
+    when (priority) {
+      RestRequestPriority.REALTIME -> getWithPriority(url, priority, configure)
+      RestRequestPriority.BACKFILL -> backfillInFlight.withPermit { getWithPriority(url, priority, configure) }
+    }
+
+  private suspend fun getWithPriority(
+    url: String,
+    priority: RestRequestPriority,
     configure: HttpRequestBuilder.() -> Unit,
   ): String =
     inFlight.withPermit {
       var activeProbe: CompletableDeferred<Unit>? = null
-      while (true) {
-        var waitMs = 0L
-        var pendingProbe: CompletableDeferred<Unit>? = null
-        requests.withLock {
-          val existingProbe = recoveryProbeDone
-          if (existingProbe != null) {
-            pendingProbe = existingProbe
-          } else {
-            val now = nowMs()
-            val nextAllowedAtMs = maxOf(pacingUntilMs, providerBackoffUntilMs, failureBackoffUntilMs)
-            if (now >= nextAllowedAtMs) {
-              pacingUntilMs = now + 500
-              if (consecutiveTransportFailures > 0) {
-                // Keep recovery probes exclusive until the request finishes, even if it exceeds the backoff window.
-                activeProbe = CompletableDeferred<Unit>().also { recoveryProbeDone = it }
-              }
+      if (priority == RestRequestPriority.REALTIME) {
+        realtimeWaiters.incrementAndGet()
+      }
+      try {
+        var backfillYields = 0
+        while (true) {
+          if (priority == RestRequestPriority.BACKFILL && realtimeWaiters.get() > 0 && backfillYields < 4) {
+            backfillYields++
+            sleep(50)
+            continue
+          }
+          var waitMs = 0L
+          var pendingProbe: CompletableDeferred<Unit>? = null
+          requests.withLock {
+            val existingProbe = recoveryProbeDone
+            if (existingProbe != null) {
+              pendingProbe = existingProbe
             } else {
-              waitMs = nextAllowedAtMs - now
+              val now = nowMs()
+              val nextAllowedAtMs = maxOf(pacingUntilMs, providerBackoffUntilMs, failureBackoffUntilMs)
+              if (now >= nextAllowedAtMs) {
+                pacingUntilMs = now + 500
+                if (consecutiveTransportFailures > 0) {
+                  // Keep recovery probes exclusive until the request finishes, even if it exceeds the backoff window.
+                  activeProbe = CompletableDeferred<Unit>().also { recoveryProbeDone = it }
+                }
+              } else {
+                waitMs = nextAllowedAtMs - now
+              }
             }
           }
+          val probeToAwait = pendingProbe
+          if (probeToAwait != null) {
+            probeToAwait.await()
+            continue
+          }
+          if (waitMs == 0L) break
+          sleep(waitMs)
         }
-        val probeToAwait = pendingProbe
-        if (probeToAwait != null) {
-          probeToAwait.await()
-          continue
+      } finally {
+        if (priority == RestRequestPriority.REALTIME) {
+          realtimeWaiters.decrementAndGet()
         }
-        if (waitMs == 0L) break
-        sleep(waitMs)
       }
       // Reserve dispatch capacity before HTTP. A slow quote must not hold a completed bar behind its response.
       var dispatched = false
@@ -133,16 +167,15 @@ internal class AlpacaRestClient(
         if (dispatched) recordTransportFailure()
         throw error
       } finally {
-        if (dispatched || activeProbe != null) {
+        val completedProbe = activeProbe
+        if (completedProbe != null) {
           withContext(NonCancellable) {
-            val completedProbe = activeProbe
             requests.withLock {
-              if (dispatched) pacingUntilMs = maxOf(pacingUntilMs, nowMs() + 500)
-              if (completedProbe != null && recoveryProbeDone === completedProbe) {
+              if (recoveryProbeDone === completedProbe) {
                 recoveryProbeDone = null
               }
             }
-            completedProbe?.complete(Unit)
+            completedProbe.complete(Unit)
           }
         }
       }

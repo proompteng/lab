@@ -4,19 +4,33 @@ import { BrokerRead } from '../../broker/alpaca/model'
 import { MutationOperation } from '../../broker/alpaca-mutations/model'
 import { CycleTerminalReason, type AutonomousCycle } from '../../cycle/model'
 import type { CycleRunnerError } from '../../cycle/runner/model'
+import {
+  ExecutionCycleClosureStoreError,
+  type ExecutionCycleClosure,
+  type ExecutionCycleClosureStoreShape,
+} from '../../db/execution-cycle-closure'
 import { recover as recoverMutation, type PreparedProtectionClose } from '../../execution/coordinator'
 import { IntentState, TerminalOutcome } from '../../execution/contracts'
+import { deriveExecutionIntentPricing } from '../../execution/intent-pricing'
 import { IntentStore } from '../../execution/intents/domain'
 import { decideExecutionMandateCycleTerminalization, executionCycleRestrictionSubject } from '../../execution/mandate'
 import { MutationEventType, MutationStore } from '../../execution/mutations/model'
 import { SubmissionDenialReason } from '../../execution/submission-denial'
-import { jevBrokerEvidenceFreshUntilMs, jevProfitTargetHoldingDeadlineAt } from '../../jev/exit'
+import { WriterFence } from '../../execution/writer-fence'
+import { canonicalHashV1Result } from '../../hash'
+import {
+  jevBrokerEvidenceFreshUntilMs,
+  jevProfitTargetHoldingDeadlineAt,
+  jevProfitTargetLimitCeilings,
+  jevProfitTargetLimitFloors,
+} from '../../jev/exit'
 import { quantityScale } from '../../quantity'
 import { regularEquitySessionCloseAt } from '../../market-hours'
 import type { ReconciliationPassResult } from '../../reconciler'
 import type { Policy } from '../../risk'
 import type { ExecutionDecisionDocument } from '../../shadow-decision-contract'
 import { strategyTradingProtocol } from '../../strategy'
+import { protectedEntryBuyPriceCeilings, protectedEntrySellPriceFloors } from '../../strategy/runtime-decision'
 import { TargetPlanReason, TargetPlanStatus } from '../../target-planner/index'
 import { currentUtcInstant } from '../../time'
 import { startBoundCyclePhase, stepBoundCyclePhase } from '../cycle-scheduler-machines'
@@ -25,7 +39,7 @@ import {
   requireMutationAuthorityGeneration,
   type ReconciliationPassError,
 } from '../decision-builder'
-import { boundExecutionCycleCloseWindow } from '../execution-window'
+import { boundExecutionCycleCloseWindow, type ExecutionCycleCloseWindow } from '../execution-window'
 import type {
   BoundExecutionCycleOutcome,
   ExecutionCapability,
@@ -38,11 +52,15 @@ import type {
 } from '../model'
 import {
   documentWorkingCloseCancelDueAt,
+  executionSubmitExpiresAt,
+  expiredExecutionPlanTerminalReason,
   mutationIntentReconciliationDelayMs,
   type PreparedMutationCycleStep,
 } from '../mutation-decisions'
 import {
   prepareMutationIntent,
+  readPreparedExecutionIntents,
+  validateBoundMutationDocument,
   type MutationPreparationFacts,
   type MutationPreparationFactsRequest,
 } from '../mutation-intent-interpreter'
@@ -240,6 +258,162 @@ const withWorkingCloseDeadline = (
   return closeCancelDueAt === undefined ? step : { ...step, closeCancelDueAt }
 }
 
+const withAtomicCloseIntentCommit = (
+  input: ObserveAutonomousCycleInput,
+  policy: Policy,
+  cycle: AutonomousCycle,
+  closeWindow: ExecutionCycleCloseWindow,
+  capability: ExecutionCapability,
+): Effect.Effect<ObserveAutonomousCycleInput, never, IntentStore | MutationStore | WriterFence> =>
+  Effect.gen(function* () {
+    const store = input.executionCycleClosureStore
+    if (store === undefined || capability._tag === 'RecoveryOnly') return input
+    const intentStore = yield* IntentStore
+    const mutationStore = yield* MutationStore
+    const fence = yield* WriterFence
+    const commitClosing = intentStore.commitClosing
+    if (commitClosing === undefined || typeof fence.transaction !== 'function') return input
+    const wrapBind =
+      (
+        operation: 'bind' | 'bind-replan',
+        doBind: (
+          closure: ExecutionCycleClosure,
+        ) => Effect.Effect<ExecutionCycleClosure, ExecutionCycleClosureStoreError>,
+      ) =>
+      (closure: ExecutionCycleClosure): Effect.Effect<ExecutionCycleClosure, ExecutionCycleClosureStoreError> =>
+        Effect.gen(function* () {
+          const doc = closure.document
+          const boundCloseWindow = boundExecutionCycleCloseWindow(closeWindow, doc)
+          const observedAt = yield* currentUtcInstant
+          const allowSubmit = executionMutationSubmissionAllowed({
+            capability: capability._tag,
+            phase: 'CLOSE',
+            submissionCutoffAt: boundCloseWindow.submitCutoffAt,
+            observedAt,
+          })
+          const policyHash = canonicalHashV1Result(policy)
+          if (
+            !allowSubmit ||
+            input.authorityGenerationHash !== doc.bindings.authorityGenerationHash ||
+            Result.isFailure(policyHash) ||
+            policyHash.success !== doc.bindings.policyHash ||
+            doc.riskBlock !== undefined ||
+            doc.targetPlan.status !== TargetPlanStatus.Planned ||
+            doc.submissionCutoffAt !== boundCloseWindow.expiresAt ||
+            doc.expiresAt !== boundCloseWindow.expiresAt ||
+            boundCloseWindow.submitCutoffAt > boundCloseWindow.expiresAt
+          ) {
+            return yield* doBind(closure)
+          }
+          const closeInput: ObserveAutonomousCycleInput = {
+            ...input,
+            mutationPhase: 'CLOSE',
+            executionCycleCloseSubmitCutoffAt: boundCloseWindow.submitCutoffAt,
+            executionCycleCloseExpiresAt: boundCloseWindow.expiresAt,
+          }
+          if (Result.isFailure(validateBoundMutationDocument(closeInput, cycle, doc))) {
+            return yield* doBind(closure)
+          }
+          const preparedIntents = yield* readPreparedExecutionIntents(doc).pipe(
+            Effect.provideService(IntentStore, intentStore),
+            Effect.provideService(MutationStore, mutationStore),
+            Effect.result,
+          )
+          if (
+            Result.isFailure(preparedIntents) ||
+            preparedIntents.success.length === 0 ||
+            preparedIntents.success.some(
+              (prepared) =>
+                prepared.stored !== undefined ||
+                prepared.latestSubmit !== undefined ||
+                prepared.latestCancel !== undefined,
+            )
+          ) {
+            return yield* doBind(closure)
+          }
+          const commitExpiresAt = preparedIntents.success.reduce(
+            (expiresAt, prepared) =>
+              executionSubmitExpiresAt(
+                expiresAt,
+                executionSubmitExpiresAt(
+                  boundCloseWindow.submitCutoffAt,
+                  prepared.riskBinding.evaluation.decision.expiresAt,
+                ),
+              ),
+            executionSubmitExpiresAt(doc.expiresAt, boundCloseWindow.submitCutoffAt),
+          )
+          if (
+            expiredExecutionPlanTerminalReason(observedAt, commitExpiresAt, boundCloseWindow.submitCutoffAt) !==
+            undefined
+          ) {
+            return yield* doBind(closure)
+          }
+          const profitTarget =
+            doc.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5' ? doc.strategyDecision : undefined
+          const coverCeilings = jevProfitTargetLimitCeilings(profitTarget, doc.createdAt, doc.targetPlan.targets)
+          const profitFloors = jevProfitTargetLimitFloors(profitTarget, doc.createdAt, doc.targetPlan.targets)
+          if (Result.isFailure(coverCeilings) || Result.isFailure(profitFloors)) {
+            return yield* doBind(closure)
+          }
+          const buyCeilings = { ...protectedEntryBuyPriceCeilings(doc.strategyDecision), ...coverCeilings.success }
+          const sellFloors = protectedEntrySellPriceFloors(doc.strategyDecision)
+          const limitSlippageBps = doc.entryLimitSlippageBps ?? doc.closeLimitSlippageBps ?? 0
+          for (const prepared of preparedIntents.success) {
+            const minimumSellPriceMicros =
+              profitFloors.success[prepared.targetIntent.symbol] ?? sellFloors[prepared.targetIntent.symbol]
+            const maximumBuyPriceMicros = buyCeilings[prepared.targetIntent.symbol]
+            const pricing = deriveExecutionIntentPricing({
+              symbol: prepared.targetIntent.symbol,
+              side: prepared.targetIntent.side,
+              orderType: prepared.targetIntent.orderType,
+              timeInForce: prepared.targetIntent.timeInForce,
+              quantityAtoms: BigInt(prepared.targetIntent.quantityAtoms),
+              referencePriceMicros: BigInt(prepared.target.referencePriceMicros),
+              limitSlippageBps: BigInt(limitSlippageBps),
+              ...(minimumSellPriceMicros === undefined ? {} : { minimumSellPriceMicros }),
+              ...(maximumBuyPriceMicros === undefined ? {} : { maximumBuyPriceMicros }),
+            })
+            if (
+              Result.isFailure(pricing) ||
+              pricing.success.notionalLimitMicros.toString() !== prepared.riskBinding.notionalLimitMicros ||
+              pricing.success.expectedExecutionPriceMicros.toString() !== prepared.riskBinding.limitPriceMicros
+            ) {
+              return yield* doBind(closure)
+            }
+          }
+          return yield* fence
+            .transaction(
+              Effect.gen(function* () {
+                const stored = yield* doBind(closure)
+                if (stored.contentHash === closure.contentHash) {
+                  for (const prepared of preparedIntents.success) {
+                    yield* commitClosing(prepared.intent, prepared.riskBinding.evaluation.decision)
+                  }
+                }
+                return stored
+              }),
+            )
+            .pipe(
+              Effect.mapError((cause) =>
+                cause instanceof ExecutionCycleClosureStoreError
+                  ? cause
+                  : new ExecutionCycleClosureStoreError({
+                      operation,
+                      failure: 'query',
+                      message: 'atomic execution close bind and intent commit failed',
+                      cause,
+                    }),
+              ),
+            )
+        })
+    const wrappedStore: ExecutionCycleClosureStoreShape = {
+      ...store,
+      bind: wrapBind('bind', store.bind),
+      bindReplan: wrapBind('bind-replan', store.bindReplan),
+    }
+    return { ...input, executionCycleClosureStore: wrappedStore }
+  })
+
 export const executeBoundExecutionCycle = (
   input: ObserveAutonomousCycleInput,
   preparation: ObserveStartupPreparation,
@@ -261,6 +435,7 @@ export const executeBoundExecutionCycle = (
     }
     const protocol = strategyTradingProtocol(input.strategy)
     const closeWindow = yield* closeWindowForCycle(cycle, document, protocol, observedAt)
+    const closureInput = yield* withAtomicCloseIntentCommit(input, policy, cycle, closeWindow, capability)
     const entrySubmissionCutoffAt =
       cycle.window.submissionCutoffAt < closeWindow.startAt ? cycle.window.submissionCutoffAt : closeWindow.startAt
     const entryPhaseInput: ObserveAutonomousCycleInput = {
@@ -338,7 +513,7 @@ export const executeBoundExecutionCycle = (
       let closeReconciliation: ReconciliationPassResult | undefined
       if (phase.matches('ClosureReplanning')) {
         const ongoing = yield* ensureExecutionCycleClosure({
-          input,
+          input: closureInput,
           preparation,
           policy,
           cycle,
@@ -410,7 +585,7 @@ export const executeBoundExecutionCycle = (
         }
         if (phase.matches('ClosurePlanning') || phase.matches('ClosureReplanning')) {
           const closure = yield* ensureExecutionCycleClosure({
-            input,
+            input: closureInput,
             preparation,
             policy,
             cycle,
@@ -697,7 +872,7 @@ export const executeBoundExecutionCycle = (
         if (phase.matches('ReturnHeld'))
           return { _tag: 'Wait', observedAt: yield* currentUtcInstant, waitReason: 'JEV_POSITION_HELD' }
         const closure = yield* ensureExecutionCycleClosure({
-          input,
+          input: closureInput,
           preparation,
           policy,
           cycle,

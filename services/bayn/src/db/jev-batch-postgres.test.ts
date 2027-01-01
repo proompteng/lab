@@ -615,13 +615,14 @@ test('batch finalization binds its observation lookup to the indexed cycle and m
                   result: null,
                 },
               ])
-            if (query.includes('SELECT payload FROM intraday_candidate_observations'))
-              return Effect.succeed([{ payload: fixture.observation.payload }])
+            if (query.includes('WHERE observation.content_hash =') && query.includes('AS tuple_matches'))
+              return Effect.succeed([{ payload: fixture.observation.payload, tuple_matches: false }])
             if (query.includes('AS matching_symbols'))
               return Effect.succeed([
                 {
                   content_hash: fixture.observation.contentHash,
                   payload: fixture.observation.payload,
+                  tuple_matches: false,
                   matching_symbols: symbols,
                 },
               ])

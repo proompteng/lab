@@ -35,6 +35,7 @@ import {
 } from './shadow-decision-contract/market-data-binding'
 import {
   PersistedExecutionMarketDataRowsSchema,
+  strategyDecisionBrokerState,
   type PersistedExecutionMarketDataRows,
 } from './shadow-decision-contract/types'
 import type { PersistedIntradaySnapshotRows } from './market-data/intraday/verification'
@@ -725,12 +726,35 @@ const decodeShadowDecisionContext = (
           ...decoded.success.plannerInput,
           brokerState: { ...decoded.success.plannerInput.brokerState, orders: frozenPlannerOrders },
         }
+  let normalizedCompiledDecision = compiledDecision.success
+  if (normalizedCompiledDecision.schemaVersion === 'bayn.jev-exit-target.v5') {
+    const rawExitOrders = normalizedCompiledDecision.evidence.portfolio.brokerState.orders
+    const internedExitOrders = internVerifiedFrozenOrders(rawExitOrders)
+    const sharedExitOrders = sameInternedOrderList(internedExitOrders, frozenPlannerOrders)
+      ? frozenPlannerOrders
+      : internedExitOrders
+    if (sharedExitOrders !== rawExitOrders) {
+      normalizedCompiledDecision = {
+        ...normalizedCompiledDecision,
+        evidence: {
+          ...normalizedCompiledDecision.evidence,
+          portfolio: {
+            ...normalizedCompiledDecision.evidence.portfolio,
+            brokerState: {
+              ...normalizedCompiledDecision.evidence.portfolio.brokerState,
+              orders: sharedExitOrders,
+            },
+          },
+        },
+      }
+    }
+  }
   const { submissionCutoffAt, decisionMarketData: _, executionMarketData: __, ...decodedInput } = decoded.success
   const input: ObserveShadowDecisionInput = {
     ...decodedInput,
     plannerInput,
     riskInputs: internedRiskInputs,
-    compiledDecision: compiledDecision.success,
+    compiledDecision: normalizedCompiledDecision,
     ...(decisionMarketData.success === undefined ? {} : { decisionMarketData: decisionMarketData.success }),
     ...(executionMarketData.success === undefined ? {} : { executionMarketData: executionMarketData.success }),
     ...(submissionCutoffAt === undefined ? {} : { submissionCutoffAt }),
@@ -939,8 +963,8 @@ const recordPlannerInput = (
   input: TargetPlannerInput,
   decision: RuntimeStrategyDecision,
 ): NonNullable<ExecutionDecisionDocument['plannerInput']> => {
-  if (!isProtectedEntryTarget(decision)) return input
-  const observed = decision.evidence.observation.portfolio.brokerState
+  const observed = strategyDecisionBrokerState(decision)
+  if (observed === undefined) return input
   const { brokerState, ...facts } = input
   // A fresh reconciliation can attest to the same account, orders and positions.
   const { reconciliation } = brokerState

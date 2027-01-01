@@ -250,9 +250,10 @@ still cause gaps: verify counts/hashes from Loki for important executions. The o
 by default and in production to avoid unlimited shared-workspace disk growth. Operators enabling it must manage retention;
 write failures are reported. This change does not delete an existing audit file.
 
-Before rollout, finish sessions and preserve unpushed work. Production uses one replica with `Recreate` and an `emptyDir`
-workspace; replacement removes local files and stops jobs. Already-ingested Loki events survive shell replacement under
-Loki retention. Follow [release automation](../release-automation.md), then verify concurrent credential-free output larger
+Before rollout, finish running commands and export needed receipts and temporary files. Production uses one replica with
+`Recreate`. The [SSD workspace](agents-shell-workspace-migration.md) retains worktrees and session records. Replacing the
+pod stops jobs and discards `/tmp`. Loki retains events it already ingested under its own retention policy.
+Follow [release automation](../release-automation.md), then verify concurrent credential-free output larger
 than reply caps by reassembling its Loki events and comparing final hashes.
 
 ### Per-event admission

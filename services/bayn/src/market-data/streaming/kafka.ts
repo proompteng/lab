@@ -126,7 +126,7 @@ const failure = (operation: KafkaMarketFailure['operation'], message: string, ca
 export interface KafkaConsumedRecord extends KafkaMarketRecord {
   readonly timestampMs: number
   readonly leaderEpoch: number
-  readonly rawValueSha256?: string | null
+  readonly rawValueSha256?: string | null | undefined
   readonly rawByteLength?: number | null
   readonly tombstone?: boolean
   readonly rawValue?: Uint8Array | null
@@ -297,7 +297,7 @@ export const platformaticProjectionTransport: KafkaProjectionTransportFactory = 
             highWaterMark: 256,
             maxBytes: 1_048_576,
             maxBytesPerPartition: 262_144,
-            maxWaitTime: 250,
+            maxWaitTime: 25,
           },
           (error, stream) => {
             if (error !== null && error !== undefined) {

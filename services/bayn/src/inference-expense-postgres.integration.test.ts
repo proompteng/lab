@@ -25,6 +25,8 @@ import expenseSourceQueue from '../migrations/0173_inference_expense_source_queu
 import inferenceWork from '../migrations/0195_jev_inference_work'
 import researchMigration from '../migrations/0093_research_inference'
 import expenseWakeups from '../migrations/0197_inference_expense_wakeups'
+import expenseQueueScope from '../migrations/0277_inference_expense_queue_scope'
+import unresolvedBatchMetadata from '../migrations/0283_jev_batch_plans_unresolved_metadata'
 import {
   buildInferenceExpensePlan,
   inferenceExpenseBatchSize,
@@ -69,7 +71,7 @@ describePostgres('immutable inference expense PostgreSQL queue', () => {
       PgClient.layer({ url: Redacted.make(url.toString()), transformJson: false, maxConnections: 3 }),
     )
   })
-  const resetDatabase = async (withRequestVersion = true) => {
+  const resetDatabase = async (withRequestVersion = true, withBatchMetadata = true) => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
@@ -111,6 +113,8 @@ describePostgres('immutable inference expense PostgreSQL queue', () => {
           yield* expenseSourceQueue
           yield* researchMigration
           yield* expenseWakeups
+          yield* expenseQueueScope
+          if (withBatchMetadata) yield* sql.withTransaction(unresolvedBatchMetadata)
         }
       }),
     )
@@ -158,6 +162,7 @@ describePostgres('immutable inference expense PostgreSQL queue', () => {
           authorityGenerationHash: generation,
           observationHash: observation,
           snapshotId: batchId,
+          observedAt: '1970-01-01T00:00:00.000Z',
           expiresAt,
         })})`
       if (work)
@@ -230,6 +235,54 @@ describePostgres('immutable inference expense PostgreSQL queue', () => {
         expect(yield* laterCoverage.continuation).toEqual({ pending: true, nextWakeAt: null })
         yield* store.acknowledge([quote])
         expect(yield* store.continuation).toEqual({ pending: false, nextWakeAt: null })
+      }),
+    )
+  })
+
+  test('unresolved metadata preserves legacy plans and queues new expiries for their own account', async () => {
+    await resetDatabase(true, false)
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const prior = yield* persistPlan(1, '2099-01-01T00:00:00.123Z')
+        const retained = yield* sql`SELECT payload::text FROM jev_batch_plans WHERE batch_id = ${prior}`
+        yield* sql.withTransaction(unresolvedBatchMetadata)
+        const fresh = yield* persistPlan(2, '2000-01-01T00:00:00.456Z', 'second-account')
+        expect(yield* sql`SELECT payload::text FROM jev_batch_plans WHERE batch_id = ${prior}`).toEqual(retained)
+        expect(
+          yield* sql`SELECT batch_id, account_id, cycle_id,
+            to_char(observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS observed,
+            to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS expires
+            FROM jev_batch_plans_unresolved ORDER BY batch_id`,
+        ).toEqual([
+          {
+            batch_id: prior,
+            account_id: 'fixture-account',
+            cycle_id: prior,
+            observed: '1970-01-01T00:00:00.000Z',
+            expires: '2099-01-01T00:00:00.123Z',
+          },
+          {
+            batch_id: fresh,
+            account_id: 'second-account',
+            cycle_id: fresh,
+            observed: '1970-01-01T00:00:00.000Z',
+            expires: '2000-01-01T00:00:00.456Z',
+          },
+        ])
+        expect(yield* makeInferenceExpenseStore(sql, 'fixture-account').continuation).toEqual({
+          pending: false,
+          nextWakeAt: '2099-01-01T00:00:00.123000Z',
+        })
+        expect(yield* makeInferenceExpenseStore(sql, 'second-account').continuation).toEqual({
+          pending: true,
+          nextWakeAt: null,
+        })
+        yield* sql`UPDATE jev_batch_plans_unresolved SET account_id = 'fixture-account' WHERE batch_id = ${fresh}`
+        expect(yield* makeInferenceExpenseStore(sql, 'fixture-account').continuation).toEqual({
+          pending: false,
+          nextWakeAt: '2099-01-01T00:00:00.123000Z',
+        })
       }),
     )
   })
@@ -310,6 +363,7 @@ describePostgres('immutable inference expense PostgreSQL queue', () => {
         )
         yield* inferenceRequestVersion
         yield* expenseSourceQueue
+        yield* expenseQueueScope
         expect(yield* evidence()).toEqual(before)
         expect(
           yield* sql`SELECT request_id FROM jev_evaluation_requests
@@ -550,6 +604,62 @@ describePostgres('immutable inference expense PostgreSQL queue', () => {
         yield* store.freeze([Result.getOrThrow(makeInferenceExpenseQuote(late, expenseRateFixture))])
         expect(yield* store.newSources).toEqual([])
         expect(yield* store.session(source.sessionDate)).toHaveLength(2)
+      }),
+    )
+  })
+
+  test('one discovery statement retires only unlocked covered revisions and preserves a late receipt', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const gap = expenseSourceFixture({ missing: true })
+        const covered = expenseSourceFixture({ key: 'b' })
+        const store = makeInferenceExpenseStore(sql, gap.accountId, '1970-01-01')
+        yield* store.freeze([yield* persistSource(gap), yield* persistSource(covered)])
+        // Both revisions still match their quotes until the late receipt commits.
+        yield* sql`INSERT INTO inference_expense_source_pending (request_id) VALUES (${gap.requestId}), (${covered.requestId})`
+        const queued = [expenseSourceFixture({ key: 'd' }), expenseSourceFixture({ key: 'c' })]
+        for (const source of queued) yield* persistSource(source)
+        const queuedIds = queued.map((source) => source.requestId).sort()
+        const written = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const writer = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              yield* persistSource(expenseSourceFixture({ abandoned: true }))
+              yield* Deferred.succeed(written, undefined)
+              yield* Deferred.await(release)
+            }),
+          )
+          .pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.await(written).pipe(Effect.timeout('5 seconds'))
+        yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              yield* sql`SET LOCAL lock_timeout = '500ms'`
+              let statements = 0
+              const batch = yield* store.newSources.pipe(
+                Effect.provideService(Statement.CurrentTransformer, (statement) =>
+                  Effect.sync(() => {
+                    statements += 1
+                    return statement
+                  }),
+                ),
+              )
+              expect(statements).toBe(1)
+              expect(batch.map((source) => source.requestId)).toEqual(queuedIds)
+              const pending =
+                yield* sql`SELECT request_id FROM inference_expense_source_pending ORDER BY request_id COLLATE "C"`
+              expect(pending).toEqual([...queuedIds, gap.requestId].sort().map((request_id) => ({ request_id })))
+            }),
+          )
+          .pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+        yield* Fiber.join(writer)
+        const next = yield* store.newSources
+        expect(next.map((source) => source.requestId)).toEqual([...queuedIds, gap.requestId].sort())
+        expect(next.find((source) => source.requestId === gap.requestId)?.receipt).toEqual(
+          expenseSourceFixture({ abandoned: true }).receipt,
+        )
       }),
     )
   })

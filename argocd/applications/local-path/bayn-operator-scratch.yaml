@@ -1,0 +1,42 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: bayn-operator-scratch
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: IfNeeded
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: bayn
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [pods]
+  matchConditions:
+    - name: owned-database-pods
+      expression: >-
+        has(object.metadata.labels) && has(object.spec.volumes) && (
+          ('cnpg.io/cluster' in object.metadata.labels && object.metadata.labels['cnpg.io/cluster'] == 'bayn-db') ||
+          ('app.kubernetes.io/managed-by' in object.metadata.labels &&
+           object.metadata.labels['app.kubernetes.io/managed-by'] == 'valkey-operator' &&
+           'app.kubernetes.io/name' in object.metadata.labels &&
+           object.metadata.labels['app.kubernetes.io/name'] == 'bayn-valkey'))
+  mutations:
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: >-
+          object.spec.volumes.filter(v, has(v.emptyDir) && (!has(v.emptyDir.medium) || v.emptyDir.medium == '') &&
+            v.name in ['scratch-data', 'plugins', 'valkey-opt']).map(v, JSONPatch{
+              op: 'add',
+              path: '/spec/volumes/' + string(object.spec.volumes.indexOf(v)) + '/emptyDir',
+              value: {'medium': 'Memory', 'sizeLimit': v.name == 'scratch-data' ? '512Mi' : '64Mi'}
+            })
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: bayn-operator-scratch
+spec:
+  policyName: bayn-operator-scratch

@@ -9,7 +9,7 @@ export const protectionReleaseDispatchGraceMs = 2_000
 import { BrokerReadError, BrokerReadErrorKind } from '../../broker/alpaca/failures'
 import { mutationConsistencyDelayMs } from '../../broker/alpaca/model'
 import {
-  decodeObservedBrokerSnapshot,
+  decodeObservedBrokerSnapshotEffect,
   observationUnavailable,
   observedBrokerState,
   requireSettledCashFees,
@@ -23,7 +23,8 @@ import type { ProtectionReadAllowance } from '../../broker/alpaca/poll-budget'
 import type { BrokerStateVersion } from '../../execution/broker-state-cache'
 import { IntentState } from '../../execution/contracts'
 import { acquireExecutionWriterFence } from '../../execution/writer-fence'
-import { canonicalJsonWithHashV1Result } from '../../hash'
+import { yieldToEventLoop } from '../../event-loop-yield'
+import { canonicalJsonWithHashV1Effect } from '../../hash'
 import { UtcInstantSchema, strictParseOptions } from '../../schemas'
 import { withObservedStage } from '../../telemetry'
 import { currentUtcInstant } from '../../time'
@@ -32,6 +33,16 @@ import { unreconciledCashFeeCount } from '../fee-posting'
 import { ClosureDocumentPaths, jsonbInteger, jsonbText, jsonbTimestamptz, jsonbValue } from '../jsonb-paths'
 import { brokerReconciliationVersionMatches } from '../reconciliation/risk-context'
 import type { BrokerPayloadCache } from './payload-cache'
+import {
+  HISTORY_KEY_TTL_MS,
+  HISTORY_REFRESH_INTERVAL_MS,
+  buildBrokerSnapshotEnvelopeV2,
+  encodeHistoryCoreWire,
+  extractBrokerHistoryCore,
+  historyMatchesCore,
+  shouldSplitBrokerSnapshot,
+  type BrokerHistoryCore,
+} from './snapshot-materialization'
 import {
   BrokerObservationClaimStatus,
   availableProjection,
@@ -179,11 +190,27 @@ export const makeCaptureLeaseStore = (
   cache: ValkeyCache['Service'],
 ) => {
   const { sql, accountId, sourceRevision, maximumAgeMs } = ctx
+  let lastPublishedHistory:
+    | {
+        readonly core: BrokerHistoryCore
+        readonly hash: string
+        readonly key: string
+        readonly wire: string
+        readonly wireBytes: number
+        readonly publishedAtMs: number
+        readonly version: symbol | undefined
+      }
+    | undefined
+
+  const clearPublishedHistory = () => {
+    lastPublishedHistory = undefined
+  }
 
   const activate = (nextPollNotBeforeMs: number) =>
     runBrokerObservationStore(
       sql.withTransaction(
         Effect.gen(function* () {
+          clearPublishedHistory()
           yield* acquireExecutionWriterFence(sql)
           yield* sql`
             INSERT INTO broker_observations (account_id, source_revision, next_poll_not_before)
@@ -203,7 +230,15 @@ export const makeCaptureLeaseStore = (
     sql`
     UPDATE broker_observations SET generation = generation + 1, available = false
     WHERE account_id = ${accountId}
-  `.pipe(Effect.asVoid, Effect.ensuring(Effect.sync(payloads.advanceAndClear))),
+  `.pipe(
+      Effect.asVoid,
+      Effect.ensuring(
+        Effect.sync(() => {
+          clearPublishedHistory()
+          payloads.advanceAndClear()
+        }),
+      ),
+    ),
   )
 
   const recoverUnfinished = (captureId: string) =>
@@ -393,54 +428,57 @@ export const makeCaptureLeaseStore = (
       ),
     )
 
+  const captureClaimCte = (ticket: BrokerObservationTicket) => sql`
+    capture_claim AS MATERIALIZED (
+      SELECT
+        claimed_at,
+        claimed_at - ${mutationConsistencyDelayMs} * interval '1 millisecond' AS mutation_cutoff_at
+      FROM broker_observation_captures
+      WHERE account_id = ${accountId} AND generation = ${ticket.generation}
+    )`
+
+  // PostgreSQL can answer the per-account max() probes from the latest index entry.
+  // NOT EXISTS with a claim-derived cutoff can instead scan the account's entire history.
   const ticketUnfencedConditions = (ticket: BrokerObservationTicket) => sql`
       account_id = ${accountId} AND source_revision = ${sourceRevision} AND generation = ${ticket.generation}
         AND (poll_started_at IS NULL OR poll_started_at <= ${ticket.startedAt}::timestamptz)
-        AND NOT EXISTS (
-          SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
+        AND NOT COALESCE((
+          SELECT true FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
           WHERE intent.account_id = ${accountId}
-            AND mutation.occurred_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= (
-              SELECT claimed_at FROM broker_observation_captures
-              WHERE account_id = ${accountId} AND generation = ${ticket.generation}
-            )
+            AND mutation.occurred_at >= (SELECT mutation_cutoff_at FROM capture_claim)
             AND NOT ${readOnlyTerminalSubmitRecovery(sql)}
-        )
+          ORDER BY mutation.occurred_at DESC LIMIT 1
+        ), false)
         AND NOT EXISTS (
           SELECT 1 FROM jev_be30_commands
           WHERE account_id = ${accountId}
-            AND admitted_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= (
-              SELECT claimed_at FROM broker_observation_captures
-              WHERE account_id = ${accountId} AND generation = ${ticket.generation}
-            )
+            AND admitted_at >= (SELECT mutation_cutoff_at FROM capture_claim)
         )
-        AND NOT EXISTS (
-          SELECT 1 FROM native_protection_cancel_commands
+        AND NOT COALESCE((
+          SELECT max(requested_at) FROM native_protection_cancel_commands
           WHERE account_id = ${accountId}
-            AND requested_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= (
-              SELECT claimed_at FROM broker_observation_captures
-              WHERE account_id = ${accountId} AND generation = ${ticket.generation}
-            )
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM native_protection_cancel_receipts
+        ) >= (SELECT mutation_cutoff_at FROM capture_claim), false)
+        AND NOT COALESCE((
+          SELECT max(observed_at) FROM native_protection_cancel_receipts
           WHERE account_id = ${accountId}
-            AND observed_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= (
-              SELECT claimed_at FROM broker_observation_captures
-              WHERE account_id = ${accountId} AND generation = ${ticket.generation}
-            )
-        )
-        AND NOT EXISTS (SELECT 1 FROM broker_events WHERE account_id = ${accountId}
-          AND observed_at > ${ticket.startedAt}::timestamptz)
-        AND NOT EXISTS (SELECT 1 FROM broker_source_events WHERE account_id = ${accountId}
-          AND recorded_at > (SELECT claimed_at FROM broker_observation_captures
-            WHERE account_id = ${accountId} AND generation = ${ticket.generation}))
-        AND NOT EXISTS (SELECT 1 FROM broker_activity_events WHERE account_id = ${accountId}
-          AND recorded_at > (SELECT claimed_at FROM broker_observation_captures
-            WHERE account_id = ${accountId} AND generation = ${ticket.generation}))`
+        ) >= (SELECT mutation_cutoff_at FROM capture_claim), false)
+        AND NOT COALESCE((
+          SELECT max(observed_at) FROM broker_events
+          WHERE account_id = ${accountId}
+        ) > ${ticket.startedAt}::timestamptz, false)
+        AND NOT COALESCE((
+          SELECT max(recorded_at) FROM broker_source_events
+          WHERE account_id = ${accountId}
+        ) > (SELECT claimed_at FROM capture_claim), false)
+        AND NOT COALESCE((
+          SELECT max(recorded_at) FROM broker_activity_events
+          WHERE account_id = ${accountId}
+        ) > (SELECT claimed_at FROM capture_claim), false)`
 
   const isTicketUnfenced = (ticket: BrokerObservationTicket): Effect.Effect<boolean, BrokerReadError> =>
     runBrokerObservationStore(
       sql`
+        WITH ${captureClaimCte(ticket)}
         SELECT EXISTS (
           SELECT 1 FROM broker_observations
           WHERE ${ticketUnfencedConditions(ticket)}
@@ -461,7 +499,7 @@ export const makeCaptureLeaseStore = (
   ) =>
     runBrokerObservationStore(
       Effect.gen(function* () {
-        const decoded = decodeObservedBrokerSnapshot(value)
+        const decoded = yield* decodeObservedBrokerSnapshotEffect(value)
         if (Result.isFailure(decoded))
           return yield* observationUnavailable(
             'Broker observation cannot be published because decoding failed',
@@ -470,30 +508,85 @@ export const makeCaptureLeaseStore = (
         yield* validateObservedBrokerSnapshot(value, accountId, yield* currentUtcInstant, maximumAgeMs)
         if (value.startedAt !== ticket.startedAt)
           return yield* observationUnavailable('Broker poll start does not match its durable ticket')
-        const { body: snapshotJson, hash: snapshotHash } = yield* Effect.fromResult(
-          canonicalJsonWithHashV1Result(value),
-        )
+        let snapshotJson: string
+        let snapshotHash: string
+        let snapshotBytes: number
+        let historyWrite: { readonly key: string; readonly value: string; readonly ttlMs: number } | undefined
+        let nextPublishedHistory = lastPublishedHistory
+        let historyWireBytes = 0
+        if (shouldSplitBrokerSnapshot(value)) {
+          const nowMs = Date.parse(yield* currentUtcInstant)
+          let history = lastPublishedHistory
+          if (history === undefined || !historyMatchesCore(value.snapshot.history, history.core)) {
+            const core = extractBrokerHistoryCore(value.snapshot.history)
+            const { hash, wire, wireBytes } = yield* encodeHistoryCoreWire(core)
+            const key = yield* Effect.fromResult(payloads.payloadKey('history', hash))
+            history = { core, hash, key, wire, wireBytes, publishedAtMs: nowMs, version: undefined }
+          }
+          let needsWrite =
+            history !== lastPublishedHistory || nowMs - history.publishedAtMs >= HISTORY_REFRESH_INTERVAL_MS
+          if (!needsWrite) {
+            // A restart, eviction or peer overwrite can revoke the core before its scheduled refresh.
+            const tracked = yield* cache.getVersioned(history.key, history.version)
+            if (tracked._tag === 'Value' && tracked.value === history.wire) {
+              history = { ...history, version: tracked.version }
+            } else {
+              needsWrite = tracked._tag !== 'Unchanged'
+            }
+          }
+          if (needsWrite) {
+            historyWrite = { key: history.key, value: history.wire, ttlMs: HISTORY_KEY_TTL_MS }
+            history = { ...history, publishedAtMs: nowMs, version: undefined }
+          }
+          nextPublishedHistory = history
+          historyWireBytes = history.wireBytes
+          const envelope = buildBrokerSnapshotEnvelopeV2(value, history.hash)
+          const encodedEnvelope = yield* canonicalJsonWithHashV1Effect(envelope)
+          snapshotJson = encodedEnvelope.body
+          snapshotHash = encodedEnvelope.hash
+          snapshotBytes = encodedEnvelope.byteLength
+        } else {
+          const encodedInline = yield* canonicalJsonWithHashV1Effect(value)
+          snapshotJson = encodedInline.body
+          snapshotHash = encodedInline.hash
+          snapshotBytes = encodedInline.byteLength
+        }
+        if (snapshotBytes >= 65_536) yield* yieldToEventLoop
         const state = { snapshotHash, state: observedBrokerState(value) }
-        const { body: stateJson, hash: stateHash } = yield* Effect.fromResult(canonicalJsonWithHashV1Result(state))
-        const ttlMs = Math.floor(maximumAgeMs - (Date.parse(yield* currentUtcInstant) - Date.parse(value.observedAt)))
+        const { body: stateJson, hash: stateHash, byteLength: stateBytes } = yield* canonicalJsonWithHashV1Effect(state)
         yield* Effect.annotateCurrentSpan({
-          'bayn.broker.snapshot_bytes': Buffer.byteLength(snapshotJson),
-          'bayn.broker.state_bytes': Buffer.byteLength(stateJson),
+          'bayn.broker.snapshot_bytes': snapshotBytes,
+          'bayn.broker.state_bytes': stateBytes,
+          ...(historyWireBytes > 0
+            ? {
+                'bayn.broker.history_wire_bytes': historyWireBytes,
+                'bayn.broker.history_written': historyWrite !== undefined,
+              }
+            : {}),
         })
         // Publish acknowledged immutable payloads before exposing their durable fenced references.
         const snapshotKey = yield* Effect.fromResult(payloads.payloadKey('snapshot', snapshotHash))
         const stateKey = yield* Effect.fromResult(payloads.payloadKey('state', stateHash))
-        yield* cache.putAll([
-          { key: snapshotKey, value: snapshotJson, ttlMs },
-          { key: stateKey, value: stateJson, ttlMs },
-        ])
+        const ttlMs = Math.floor(maximumAgeMs - (Date.parse(yield* currentUtcInstant) - Date.parse(value.observedAt)))
+        const writes =
+          historyWrite === undefined
+            ? [
+                { key: snapshotKey, value: snapshotJson, ttlMs },
+                { key: stateKey, value: stateJson, ttlMs },
+              ]
+            : [
+                historyWrite,
+                { key: snapshotKey, value: snapshotJson, ttlMs },
+                { key: stateKey, value: stateJson, ttlMs },
+              ]
+        yield* cache.putAll(writes).pipe(Effect.tapError(() => Effect.sync(clearPublishedHistory)))
+        lastPublishedHistory = nextPublishedHistory
         const rows = yield* sql`
-      WITH published AS (
+      WITH ${captureClaimCte(ticket)}, published AS (
       UPDATE broker_observations SET available = true, poll_started_at = ${value.startedAt}::timestamptz,
         observed_at = ${value.observedAt}::timestamptz, completed_at = ${value.completedAt}::timestamptz,
         snapshot_hash = ${snapshotHash}, state_hash = ${stateHash},
-        notification_fence_at = (SELECT claimed_at FROM broker_observation_captures
-          WHERE account_id = ${accountId} AND generation = ${ticket.generation}),
+        notification_fence_at = (SELECT claimed_at FROM capture_claim),
         protection_read_expires_at = to_timestamp(${protectionAllowance?.expiresAtMs ?? null}::double precision / 1000.0),
         protection_read_cost_ms = ${protectionAllowance?.requestCostMs ?? null}::integer,
         next_poll_not_before = to_timestamp(${nextPollNotBeforeMs}::double precision / 1000.0)
@@ -579,14 +672,14 @@ export const makeCaptureLeaseStore = (
                   SELECT 1 FROM jev_be30_commands
                   WHERE account_id = ${accountId} AND admitted_at >= poll_started_at
                 )
-                OR EXISTS (
-                  SELECT 1 FROM native_protection_cancel_commands
-                  WHERE account_id = ${accountId} AND requested_at >= poll_started_at
-                )
-                OR EXISTS (
-                  SELECT 1 FROM native_protection_cancel_receipts
-                  WHERE account_id = ${accountId} AND observed_at >= poll_started_at
-                )
+                OR COALESCE((
+                  SELECT max(requested_at) FROM native_protection_cancel_commands
+                  WHERE account_id = ${accountId}
+                ) >= poll_started_at, false)
+                OR COALESCE((
+                  SELECT max(observed_at) FROM native_protection_cancel_receipts
+                  WHERE account_id = ${accountId}
+                ) >= poll_started_at, false)
               ) AS "newerMutation",
               rejected IS NULL AND COALESCE((SELECT max(observed_at) FROM broker_events
                 WHERE account_id = ${accountId}) > completed_at, false) AS "newerBrokerEvent",
@@ -672,23 +765,23 @@ export const makeCaptureLeaseStore = (
               AND NOT EXISTS (
                 SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
                 WHERE intent.account_id = ${accountId}
-                  AND mutation.occurred_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+                  AND mutation.occurred_at >= broker_observations.notification_fence_at - ${mutationConsistencyDelayMs} * interval '1 millisecond'
                   AND NOT ${readOnlyTerminalSubmitRecovery(sql)}
               )
               AND NOT EXISTS (
                 SELECT 1 FROM jev_be30_commands
                 WHERE account_id = ${accountId}
-                  AND admitted_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+                  AND admitted_at >= broker_observations.notification_fence_at - ${mutationConsistencyDelayMs} * interval '1 millisecond'
               )
               AND NOT EXISTS (
                 SELECT 1 FROM native_protection_cancel_commands
                 WHERE account_id = ${accountId}
-                  AND requested_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+                  AND requested_at >= broker_observations.notification_fence_at - ${mutationConsistencyDelayMs} * interval '1 millisecond'
               )
               AND NOT EXISTS (
                 SELECT 1 FROM native_protection_cancel_receipts
                 WHERE account_id = ${accountId}
-                  AND observed_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+                  AND observed_at >= broker_observations.notification_fence_at - ${mutationConsistencyDelayMs} * interval '1 millisecond'
               )
           ) AS covered
         `.pipe(

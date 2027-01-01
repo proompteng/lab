@@ -13,7 +13,7 @@ spec:
     tag: "0.18.1@sha256:afc62818f58f3ada4dbc806f27cfd02af1734d89dc3657ed3d5ea2e272e604fc"
     pullPolicy: IfNotPresent
   storage:
-    className: local-path
+    className: ssd
     size: 100Gi
   nodeSelector:
     network.proompteng.ai/100g: "true"

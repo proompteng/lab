@@ -676,6 +676,7 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
         if (
           protocol.schemaVersion === undefined ||
           !isV60PaperXenonProtocol({ schemaVersion: protocol.schemaVersion }) ||
+          protocol.decisionDelaySeconds === undefined ||
           inferenceValidityMs === undefined ||
           firstFill === undefined ||
           portfolio.exitRequestedAt !== null ||
@@ -711,6 +712,7 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
           positionSide: short ? 'SHORT' : 'LONG',
           firstFillOccurredAt: firstFill.occurredAt,
           exitObservedAt: evidence.observedAt,
+          decisionDelaySeconds: protocol.decisionDelaySeconds,
           inferenceValidityMs,
           advice: trigger.advice,
         })

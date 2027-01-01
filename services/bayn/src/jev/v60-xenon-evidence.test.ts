@@ -464,6 +464,9 @@ describe('observed V60 evaluation and replay', () => {
         record(inputs['observedMarket'])['sessionRangeLocation'] = 'AT_LOW'
       } else {
         for (const field of ['observedMarket', 'marketContext', 'tapeContext', 'peerContext']) delete inputs[field]
+        const exec = record(state['execution'])
+        exec['observedRankingMaxSpreadBps'] = null
+        exec['effectiveMaximumEntrySpreadBps'] = exec['tradeAnchoredMaxDisplayedIexSpreadBps']!
       }
       const forged = reseal(changed)
       const rehashed = Result.getOrThrow(

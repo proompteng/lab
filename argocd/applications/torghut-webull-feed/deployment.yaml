@@ -37,9 +37,9 @@ spec:
                 name: torghut-webull-feed-config
           env:
             - name: WEBULL_FEED_COMMIT
-              value: d1211820d9038724162a91d14fbf7644782a6724
+              value: a4442122356648ace3d7e837549b1bc1ef89df69
             - name: WEBULL_FEED_IMAGE_DIGEST
-              value: sha256:df90a132e371ecb5e20cbebd3111b52c040181a9842148249b049dfde8527aca
+              value: sha256:a85ba2876c9326471a1253658a2bc7f025a3b6fc107ec1c242b24e33242c6024
             - name: WEBULL_APP_KEY
               valueFrom:
                 secretKeyRef:

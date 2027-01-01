@@ -29,7 +29,7 @@ spec:
     limits:
       memory: 1Gi
   storage:
-    storageClassName: local-path
+    storageClassName: ssd
     capacity: 10Gi
     # The operator adds a Cluster ownerReference when this is true. Leave it
     # false so Kubernetes retains the PVCs independently of the Cluster.

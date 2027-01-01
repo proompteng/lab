@@ -13,7 +13,8 @@ import {
   observedBrokerState,
   type ObservedBrokerSnapshot,
 } from '../broker/alpaca/observed-snapshot'
-import { canonicalHashV1Result, canonicalJsonWithHashV1Result, sha256 } from '../hash'
+import { canonicalHashV1Effect, canonicalHashV1Result, canonicalJsonWithHashV1Result, sha256 } from '../hash'
+import { isFrozenEvidence } from '../immutable-evidence'
 import { strictParseOptions } from '../schemas'
 import { valkeyFixture } from '../testing/valkey-fixture'
 import { ValkeyCacheError } from '../valkey-cache'
@@ -158,6 +159,9 @@ describe('Broker snapshot materialization reuse', () => {
         expect(Reflect.set(history.orders.rows, 'length', 0)).toBe(false)
         expect(Reflect.set(history.orders.rows[0]!.value, 'symbol', 'CHANGED')).toBe(false)
         expect(Reflect.set(history.fills[0]!.value, 'priceAtoms', '0')).toBe(false)
+        expect(isFrozenEvidence(first)).toBe(true)
+        expect(isFrozenEvidence(history.orders.rows)).toBe(true)
+        expect(yield* canonicalHashV1Effect(first)).toBe(Result.getOrThrow(canonicalHashV1Result(first)))
         expect((yield* f.store.readForReconciliation).observation).toBe(first)
         expect(yield* f.store.read).toBe(first)
         expect(f.counts()).toEqual({ queries: 3, reads: 3 })
@@ -468,6 +472,230 @@ describe('Broker snapshot materialization reuse', () => {
         yield* f.replaceBytes(tampered)
         const failed = yield* f.store.read.pipe(Effect.flip)
         expect(failed.message).toContain('content hash changed')
+      }),
+    )
+  })
+
+  test('retained history stays bound to the original bytes when a poll reuses mutable activities', async () => {
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(at))
+        const valkey = valkeyFixture()
+        const sql = (() => Effect.succeed([{ account_id: accountId }])) as unknown as PgClient.PgClient
+        const store = makeBrokerObservationStore(sql, accountId, revision, 60_000, valkey.cache)
+        const base = observedBrokerSnapshotFixture(accountId, at, at)
+        const fill = base.snapshot.history.fills[0]!
+        const coinDebit = { symbol: 'ETH/USD', quantityAtoms: '1', priceAtoms: '100000000000' }
+        const fee = { accountId, activityId: 'fee', date: '2026-11-17', netAmountMicros: '-1', coinDebit }
+        const history = {
+          ...base.snapshot.history,
+          fills: Array.from({ length: 64 }, (_, index) => ({
+            ...fill,
+            value: { ...fill.value, activityId: `fill-${index}` },
+          })),
+          fees: [{ evidence: fill.evidence, value: fee }],
+        }
+        const poll = { ...base, snapshot: { ...base.snapshot, history } }
+        const publish = store.publish({ generation: 1, startedAt: at }, poll, 0)
+        const first = yield* publish
+        history.fills[0]!.value.priceAtoms = '200000000011'
+        const correctedFill = yield* publish
+        expect(correctedFill).not.toBe(first)
+        fee.netAmountMicros = '-2'
+        const correctedFee = yield* publish
+        expect(correctedFee).not.toBe(correctedFill)
+        coinDebit.quantityAtoms = '2'
+        expect(yield* publish).not.toBe(correctedFee)
+      }),
+    )
+  })
+
+  test('publishes and reads large broker history via split compressed core with tiny per-poll envelopes', async () => {
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(at))
+        const valkey = valkeyFixture()
+        let row = { generation: 1, snapshot_hash: '', state_hash: '', observedAt: at }
+        const spans: Tracer.Span[] = []
+        const sql = ((strings: TemplateStringsArray, ...values: unknown[]) =>
+          Effect.sync(() => {
+            const query = strings.join('')
+            if (query.includes('UPDATE broker_observations SET available = true')) {
+              row = {
+                generation: 1,
+                snapshot_hash: String(values[strings.findIndex((part) => part.endsWith('snapshot_hash = '))]),
+                state_hash: String(values[strings.findIndex((part) => part.endsWith('state_hash = '))]),
+                observedAt: String(values[strings.findIndex((part) => part.endsWith('observed_at = '))]),
+              }
+              return [{ account_id: accountId }]
+            }
+            if (query.includes('SELECT generation, snapshot_hash, state_hash,')) {
+              return [{ ...row, postedCashFeeCount: 0 }]
+            }
+            throw new Error(`Unexpected SQL in split materialization test: ${query.slice(0, 80)}`)
+          })) as unknown as PgClient.PgClient
+        const historyReads: string[] = []
+        const putAllSizes: number[] = []
+        const cache = {
+          ...valkey.cache,
+          getVersioned: (key: string, version?: symbol) =>
+            Effect.gen(function* () {
+              if (key.startsWith('bayn:broker:snapshot:')) spans.push(yield* Effect.currentSpan.pipe(Effect.orDie))
+              const result = yield* valkey.cache.getVersioned(key, version)
+              if (key.startsWith('bayn:broker:history:')) historyReads.push(result._tag)
+              return result
+            }),
+          putAll: (writes: readonly { readonly key: string; readonly value: string; readonly ttlMs: number }[]) =>
+            Effect.sync(() => {
+              putAllSizes.push(writes.length)
+            }).pipe(Effect.andThen(valkey.cache.putAll(writes))),
+        }
+
+        const publisher = makeBrokerObservationStore(sql, accountId, revision, 60_000, cache)
+        const reader = makeBrokerObservationStore(sql, accountId, revision, 60_000, cache)
+
+        const base = snapshotWithHistory()
+        const firstOrderRow = base.snapshot.history.orders.rows[0]!
+        const secondOrderRow = base.snapshot.history.orders.rows[1]!
+        // Exercise nested legs + custom observedAt override to guarantee lossless reconstruction.
+        const customObservedAt = '2026-11-17T15:00:00.000Z'
+        const poll1: ObservedBrokerSnapshot = {
+          ...base,
+          snapshot: {
+            ...base.snapshot,
+            history: {
+              ...base.snapshot.history,
+              orders: {
+                ...base.snapshot.history.orders,
+                rows: [
+                  {
+                    ...firstOrderRow,
+                    value: {
+                      ...firstOrderRow.value,
+                      legs: [
+                        {
+                          ...secondOrderRow.value,
+                          brokerOrderId: 'order-0-leg-0',
+                          parentBrokerOrderId: firstOrderRow.value.brokerOrderId,
+                        },
+                      ],
+                    },
+                  },
+                  ...base.snapshot.history.orders.rows.slice(1),
+                ],
+              },
+            },
+          },
+        }
+
+        const publishedHash1 = yield* publisher.publish({ generation: 1, startedAt: at }, poll1, 0)
+        expect(publishedHash1).toBeDefined()
+        // Cold split publish writes [history, envelope, state] in one putAll batch.
+        expect(putAllSizes).toEqual([3])
+        const historyEntry = [...valkey.values.entries()].find(([k]) => k.startsWith('bayn:broker:history:'))
+        const envelopeEntry1 = [...valkey.values.entries()].find(([k]) => k.startsWith('bayn:broker:snapshot:'))
+        expect(historyEntry).toBeDefined()
+        expect(envelopeEntry1).toBeDefined()
+        expect(historyEntry![1].value.startsWith('gz1:')).toBe(true)
+        // Compressed history + envelope must be orders of magnitude smaller than the >3 MB raw JSON.
+        const rawSize = Buffer.byteLength(JSON.stringify(poll1))
+        expect(Buffer.byteLength(historyEntry![1].value)).toBeLessThan(rawSize / 8)
+        expect(Buffer.byteLength(envelopeEntry1![1].value)).toBeLessThan(32_768)
+
+        // First read materializes full snapshot from envelope + compressed history.
+        const read1 = (yield* reader.readForReconciliation).observation
+        expect(read1).toEqual(poll1)
+        expect(isFrozenEvidence(read1)).toBe(true)
+        expect(isFrozenEvidence(read1.snapshot.history.orders.rows)).toBe(true)
+        expect(isFrozenEvidence(read1.snapshot.history.fills)).toBe(true)
+        expect(yield* canonicalHashV1Effect(read1)).toBe(Result.getOrThrow(canonicalHashV1Result(poll1)))
+
+        // Second poll 2 seconds later changes account/observedAt/order evidence, keeping order & fill cores unchanged.
+        const at2 = '2026-11-17T15:00:02.000Z'
+        yield* TestClock.setTime(Date.parse(at2))
+        const poll2Evidence = { ...firstOrderRow.evidence, requestId: 'req-poll-2', observedAt: at2 }
+        const poll2: ObservedBrokerSnapshot = {
+          ...poll1,
+          startedAt: at2,
+          completedAt: at2,
+          observedAt: at2,
+          configuration: {
+            ...poll1.configuration,
+            value: { ...poll1.configuration.value, observedAt: at2 },
+            evidence: poll2Evidence,
+          },
+          openOrders: {
+            value: poll1.openOrders.value.map((o) => ({ ...o, observedAt: at2 })),
+            evidence: poll2Evidence,
+          },
+          recentOrders: {
+            value: poll1.recentOrders.value.map((o) => ({ ...o, observedAt: at2 })),
+            evidence: poll2Evidence,
+          },
+          recentFills: { ...poll1.recentFills, evidence: poll2Evidence },
+          snapshot: {
+            account: {
+              value: { ...poll1.snapshot.account.value, cashMicros: '100000000500', observedAt: at2 },
+              evidence: poll2Evidence,
+            },
+            positions: {
+              value: poll1.snapshot.positions.value.map((p) => ({ ...p, observedAt: at2 })),
+              evidence: poll2Evidence,
+            },
+            history: {
+              ...poll1.snapshot.history,
+              orders: {
+                observedAt: at2,
+                rows: poll1.snapshot.history.orders.rows.map((r, index) => ({
+                  value: {
+                    ...r.value,
+                    observedAt: index === 0 ? customObservedAt : at2,
+                    ...(r.value.legs === undefined
+                      ? {}
+                      : { legs: r.value.legs.map((l) => ({ ...l, observedAt: at2 })) }),
+                  },
+                  evidence: poll2Evidence,
+                })),
+              },
+            },
+          },
+        }
+        const publishedHash2 = yield* publisher.publish({ generation: 2, startedAt: at2 }, poll2, 0)
+        expect(publishedHash2).toBeDefined()
+        // Warm publish skips rewriting the unchanged history core (only 2 tiny keys written!).
+        expect(putAllSizes).toEqual([3, 2])
+
+        spans.length = 0
+        const read2 = (yield* reader.readForReconciliation).observation
+        expect(read2).toEqual(poll2)
+        expect(read2.snapshot.history.fills).toBe(read1.snapshot.history.fills)
+        expect(read2.snapshot.history.fees).toBe(read1.snapshot.history.fees)
+        const read2Span = spans.find((span) => span.attributes.get('bayn.broker.payload_kind') === 'snapshot')
+        expect(read2Span?.attributes.get('bayn.broker.payload_format')).toBe('split-v2')
+        expect(read2Span?.attributes.get('bayn.broker.payload_history_reused')).toBe(true)
+        expect(Number(read2Span?.attributes.get('bayn.broker.payload_transferred_bytes'))).toBeLessThan(32_768)
+
+        // Tampering with the Valkey history key must fail closed even on an otherwise unchanged snapshot key.
+        const historyKey = historyEntry![0]
+        yield* valkey.cache.put({ key: historyKey, value: 'gz1:corrupt-base64', ttlMs: 300_000 })
+        const tamperedExit = yield* reader.read.pipe(Effect.exit)
+        expect(Exit.isFailure(tamperedExit)).toBe(true)
+
+        // A fresh publication repairs the broken dependency before the refresh interval.
+        const republish = publisher.publish({ generation: 3, startedAt: at2 }, poll2, 0)
+        yield* republish
+        expect(putAllSizes.at(-1)).toBe(3)
+        expect(yield* reader.read).toEqual(poll2)
+        yield* republish
+        yield* republish
+        expect(historyReads.slice(-2)).toEqual(['Value', 'Unchanged'])
+        expect(putAllSizes.slice(-2)).toEqual([2, 2])
+        yield* cache.remove(historyKey)
+        expect((yield* Effect.flip(reader.read)).message).toContain('history materialization is absent')
+        yield* republish
+        expect(putAllSizes.at(-1)).toBe(3)
+        const restarted = makeBrokerObservationStore(sql, accountId, revision, 60_000, cache)
+        expect(yield* restarted.read).toEqual(poll2)
       }),
     )
   })

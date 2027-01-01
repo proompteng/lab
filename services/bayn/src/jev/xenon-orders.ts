@@ -113,6 +113,7 @@ export type XenonFundingObservation = {
   readonly snapshot: StrategyMarketSnapshot
   readonly portfolio?: JevPortfolio
   readonly equityShortEligibility?: Readonly<Record<string, EquityShortEligibility>>
+  readonly xenonFilledWaterfillQuantities?: Readonly<Record<string, string>>
 }
 
 export type FundedXenonEntry = {
@@ -532,6 +533,7 @@ export const v60HeldP2ScaleCapPpb = (input: {
   readonly orders?: readonly NonNullable<XenonFundingObservation['portfolio']>['brokerState']['orders'][number][]
   readonly snapshot?: Pick<XenonFundingObservation['snapshot'], 'bars' | 'latestQuotes' | 'manifest'>
   readonly windowMinutes?: { readonly originatingMinute: number; readonly signalMinute: number }
+  readonly waterfillAllocatedQuantities?: Readonly<Record<string, string>>
 }) =>
   Result.gen(function* () {
     const heldPositionBySymbol = new Map<string, (typeof input.positions)[number]>()
@@ -588,6 +590,22 @@ export const v60HeldP2ScaleCapPpb = (input: {
           })
         )
           continue
+        const allocatedAtoms = input.waterfillAllocatedQuantities?.[order.symbol]
+        if (allocatedAtoms !== undefined) {
+          const allocatedWholeShares = BigInt(allocatedAtoms) / quantityScale
+          const expectedEntrySide = order.side === 'SHORT' ? OrderSide.Sell : OrderSide.Buy
+          const hasBrokerPartial =
+            input.orders !== undefined &&
+            input.orders.some(
+              (o) =>
+                o.parentBrokerOrderId === undefined &&
+                o.symbol === order.symbol &&
+                o.side === expectedEntrySide &&
+                BigInt(o.filledQuantityAtoms) > 0n &&
+                (o.quantityAtoms === undefined || BigInt(o.filledQuantityAtoms) < BigInt(o.quantityAtoms)),
+            )
+          if (!hasBrokerPartial && allocatedWholeShares > 0n && heldWholeShares >= allocatedWholeShares) continue
+        }
         if (execFit.shares < nominalWholeShares) {
           effectiveTargetMicros = minBigInt(order.notionalMicros, execFit.shares * unitPriceMicros)
         }
@@ -895,6 +913,11 @@ export const canFundV60ObservedOrder = (input: {
             useExecutableRiskCap: true,
             orders: portfolio.brokerState.orders,
             snapshot,
+            ...(capacity.isTripleRisk &&
+            featureFlags?.xenonObservedRanking === true &&
+            observation.xenonFilledWaterfillQuantities !== undefined
+              ? { waterfillAllocatedQuantities: observation.xenonFilledWaterfillQuantities }
+              : {}),
           })
         : BASKET_SCALE_DENOM
     if (heldCapPpb <= 0n) return false

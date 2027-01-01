@@ -79,6 +79,11 @@ spec:
         [shell_environment_policy]
         ignore_default_excludes = true
 
+        [otel]
+        exporter = "none"
+        trace_exporter = "none"
+        metrics_exporter = "none"
+
         [projects."/workspace/lab"]
         trust_level = "trusted"
 

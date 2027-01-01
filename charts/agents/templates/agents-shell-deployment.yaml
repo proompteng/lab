@@ -3,7 +3,6 @@
 {{- $image := .Values.agentsShell.image | default dict -}}
 {{- $workspace := .Values.agentsShell.workspace -}}
 {{- $workspaceBootstrap := $workspace.bootstrap -}}
-{{- $workspaceVolumeMode := $workspace.volumeMode -}}
 {{- $env := .Values.agentsShell.env -}}
 {{- $workspaceEnv := dict
   "AGENTS_SHELL_WORKSPACE_ROOT" $workspace.root
@@ -15,9 +14,6 @@
 {{- if or (not (isAbs $workspace.root)) (eq $workspace.root "/") (ne (clean $workspace.root) $workspace.root)
           (not (hasPrefix (printf "%s/" $workspace.root) $workspace.checkoutPath)) (ne (clean $workspace.checkoutPath) $workspace.checkoutPath) -}}
 {{- fail "agentsShell.workspace.checkoutPath must be a normalized path inside the absolute workspace root" -}}
-{{- end -}}
-{{- if and (eq $workspaceVolumeMode "emptyDir") (not $workspaceBootstrap.enabled) -}}
-{{- fail "agentsShell.workspace.bootstrap.enabled must be true with emptyDir" -}}
 {{- end -}}
 {{- range $key := list "AGENTS_SHELL_RESOURCE" "AGENTS_SHELL_OAUTH_ISSUER" -}}
 {{- $_ := required (printf "agentsShell.env.vars.%s is required" $key) (get $env.vars $key) -}}
@@ -100,10 +96,6 @@ spec:
               value: {{ $workspace.checkoutPath | quote }}
             - name: AGENTS_SHELL_WORKSPACE_ROOT
               value: {{ $workspace.root | quote }}
-            - name: AGENTS_SHELL_GIT_USER_NAME
-              value: {{ $env.vars.AGENTS_SHELL_GIT_USER_NAME | default "" | quote }}
-            - name: AGENTS_SHELL_GIT_USER_EMAIL
-              value: {{ $env.vars.AGENTS_SHELL_GIT_USER_EMAIL | default "" | quote }}
             - name: GIT_DEPTH
               {{- if hasKey $workspaceBootstrap "depth" }}
               value: {{ $workspaceBootstrap.depth | quote }}
@@ -171,8 +163,6 @@ spec:
                 git clone "$@" --branch="${GIT_BRANCH}" -- "${GIT_REPOSITORY}" "${GIT_TARGET_PATH}"
               fi
 
-              git -C "${GIT_TARGET_PATH}" config user.name "${AGENTS_SHELL_GIT_USER_NAME}"
-              git -C "${GIT_TARGET_PATH}" config user.email "${AGENTS_SHELL_GIT_USER_EMAIL}"
               rm -f /tmp/git-credentials
           volumeMounts:
             - name: workspace
@@ -244,15 +234,6 @@ spec:
               mountPath: {{ $workspace.root | quote }}
       volumes:
         - name: workspace
-          {{- if eq $workspaceVolumeMode "emptyDir" }}
-          emptyDir: {}
-          {{- else if eq $workspaceVolumeMode "persistentVolumeClaim" }}
-          {{- if not .Values.agentsShell.workspace.enabled }}
-          {{- fail "agentsShell.workspace.enabled must be true when agentsShell.workspace.volumeMode is persistentVolumeClaim" }}
-          {{- end }}
           persistentVolumeClaim:
             claimName: {{ include "agents.agentsShellWorkspaceClaimName" . }}
-          {{- else }}
-          {{- fail "agentsShell.workspace.volumeMode must be either persistentVolumeClaim or emptyDir" }}
-          {{- end }}
 {{- end }}
