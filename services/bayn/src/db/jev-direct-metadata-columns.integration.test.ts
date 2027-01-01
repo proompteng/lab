@@ -556,6 +556,39 @@ describePostgres('Wave 19C direct JEV base-table metadata columns and zero-TOAST
           observation_hash: sharedBundle.batch.plan.observationHash,
           batch_id: sharedBundle.batch.plan.batchId,
         })
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`SAVEPOINT evidence_role`
+            yield* sql`CREATE ROLE bayn_evidence_reader_test LOGIN NOINHERIT`
+            yield* sql`GRANT USAGE ON SCHEMA public TO bayn_evidence_reader_test`
+            yield* sql`SET LOCAL ROLE bayn_evidence_reader_test`
+            const readDecision = sql`SELECT public.audit_cycle_decision_document(${doc.bindings.cycleId}, ${doc.contentHash})::text =
+            ${sql.json(doc)}::jsonb::text AS exact`
+            const readObservation = sql`SELECT public.audit_candidate_observation_payload(${doc.bindings.cycleId}, ${sharedBundle.batch.plan.observationHash})::text =
+            ${sql.json(sharedBundle.fixture.observation.payload)}::jsonb::text AS exact`
+            for (const query of [readDecision, readObservation]) {
+              expect(Result.isFailure(yield* Effect.result(sql.withTransaction(query)))).toBe(true)
+            }
+            yield* sql`RESET ROLE`
+            // Match the original audit grants without exposing the source tables.
+            yield* sql`GRANT SELECT ON public.autonomous_cycle_shadow_decisions, public.intraday_candidate_observations TO bayn_evidence_reader_test`
+            yield* sql`SET LOCAL ROLE bayn_evidence_reader_test`
+            expect(yield* readDecision).toEqual([{ exact: true }])
+            expect(yield* readObservation).toEqual([{ exact: true }])
+            expect(
+              yield* sql`SELECT bool_or(has_table_privilege(rel, 'SELECT')) AS direct FROM unnest(ARRAY[
+            'public.jev_batch_plans','public.jev_batch_results','public.streaming_snapshot_references',
+            'public.simulated_snapshot_references']) AS sources(rel)`,
+            ).toEqual([{ direct: false }])
+            const invalid = sql`SELECT public.audit_cycle_decision_document(${doc.bindings.cycleId},${'f'.repeat(64)})`
+            const crossCycle = sql`SELECT public.audit_candidate_observation_payload(${'f'.repeat(64)},${sharedBundle.batch.plan.observationHash})`
+            const direct = sql`SELECT public.cycle_decision_document(document) FROM public.autonomous_cycle_shadow_decisions`
+            for (const query of [invalid, crossCycle, direct]) {
+              expect(Result.isFailure(yield* Effect.result(sql.withTransaction(query)))).toBe(true)
+            }
+            yield* sql`ROLLBACK TO SAVEPOINT evidence_role`
+          }),
+        )
         const rejected = yield* Effect.result(sql`UPDATE intraday_candidate_observations SET payload = '{}'`)
         expect(Result.isFailure(rejected)).toBe(true)
       }),

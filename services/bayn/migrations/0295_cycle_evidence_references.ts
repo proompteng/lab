@@ -3,7 +3,7 @@ import { SqlClient } from 'effect/sql'
 
 export const cycleEvidenceReaders = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient
-  yield* sql`CREATE FUNCTION evidence_manifest(ref jsonb) RETURNS jsonb
+  yield* sql`CREATE OR REPLACE FUNCTION evidence_manifest(ref jsonb) RETURNS jsonb
     LANGUAGE plpgsql STABLE STRICT AS $fn$
     DECLARE body jsonb;
     BEGIN
@@ -19,18 +19,18 @@ export const cycleEvidenceReaders = Effect.gen(function* () {
       RETURN body;
     END $fn$`
 
-  yield* sql`CREATE FUNCTION candidate_manifest(body jsonb) RETURNS jsonb
+  yield* sql`CREATE OR REPLACE FUNCTION candidate_manifest(body jsonb) RETURNS jsonb
     LANGUAGE sql STABLE STRICT AS $fn$
       SELECT CASE WHEN body #>> '{manifest,schemaVersion}' = 'bayn.candidate-manifest-ref.v1'
         THEN evidence_manifest(body->'manifest') ELSE body->'manifest' END
     $fn$`
-  yield* sql`CREATE FUNCTION candidate_observation_payload(body jsonb) RETURNS jsonb
+  yield* sql`CREATE OR REPLACE FUNCTION candidate_observation_payload(body jsonb) RETURNS jsonb
     LANGUAGE sql STABLE STRICT AS $fn$
       SELECT CASE WHEN body #>> '{manifest,schemaVersion}' = 'bayn.candidate-manifest-ref.v1'
         THEN jsonb_set(body, '{manifest}', candidate_manifest(body)) ELSE body END
     $fn$`
 
-  yield* sql`CREATE FUNCTION cycle_decision_document(body jsonb) RETURNS jsonb
+  yield* sql`CREATE OR REPLACE FUNCTION cycle_decision_document(body jsonb) RETURNS jsonb
     LANGUAGE plpgsql STABLE STRICT AS $fn$
     DECLARE
       e jsonb; ref jsonb;
@@ -79,6 +79,36 @@ export default Effect.gen(function* () {
     ADD CONSTRAINT decision_batch_fk FOREIGN KEY (batch_id) REFERENCES jev_batch_results(batch_id) NOT VALID`
 
   yield* cycleEvidenceReaders
+
+  // The original SELECT grants cover complete rows, including their nested evidence.
+  // Only expand a persisted identity. Never run caller-supplied JSON as the owner.
+  // SET ROLE changes the effective invoker, while SECURITY DEFINER replaces current_user.
+  yield* sql`CREATE FUNCTION public.audit_cycle_decision_document(p_cycle text, p_decision text) RETURNS jsonb
+    LANGUAGE plpgsql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $fn$
+    DECLARE caller name := coalesce(nullif(current_setting('role'), 'none')::name, session_user);
+      body jsonb;
+    BEGIN
+      IF has_table_privilege(caller, 'public.autonomous_cycle_shadow_decisions', 'SELECT') IS NOT TRUE THEN
+        RAISE EXCEPTION 'decision SELECT required' USING ERRCODE = '42501';
+      END IF;
+      SELECT public.cycle_decision_document(d.document) INTO STRICT body
+      FROM public.autonomous_cycle_shadow_decisions d
+      WHERE d.cycle_id = p_cycle AND d.decision_hash = p_decision;
+      RETURN body;
+    END $fn$`
+  yield* sql`CREATE FUNCTION public.audit_candidate_observation_payload(p_cycle text, p_observation text) RETURNS jsonb
+    LANGUAGE plpgsql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $fn$
+    DECLARE caller name := coalesce(nullif(current_setting('role'), 'none')::name, session_user);
+      body jsonb;
+    BEGIN
+      IF has_table_privilege(caller, 'public.intraday_candidate_observations', 'SELECT') IS NOT TRUE THEN
+        RAISE EXCEPTION 'observation SELECT required' USING ERRCODE = '42501';
+      END IF;
+      SELECT public.candidate_observation_payload(o.payload) INTO STRICT body
+      FROM public.intraday_candidate_observations o
+      WHERE o.cycle_id = p_cycle AND o.content_hash = p_observation;
+      RETURN body;
+    END $fn$`
 
   yield* sql`CREATE FUNCTION compact_candidate_payload(body jsonb) RETURNS jsonb
     LANGUAGE plpgsql STRICT AS $fn$
