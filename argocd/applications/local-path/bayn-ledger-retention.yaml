@@ -15,7 +15,7 @@ spec:
   matchConditions:
     - name: bayn-ledger-claim
       expression: >-
-        has(object.spec.storageClassName) && object.spec.storageClassName == 'local-path' &&
+        has(object.spec.storageClassName) && object.spec.storageClassName == 'ssd' &&
         has(object.spec.claimRef) && has(object.spec.claimRef.namespace) &&
         object.spec.claimRef.namespace == 'bayn' && has(object.spec.claimRef.name) &&
         object.spec.claimRef.name in ['data-ledger-0', 'data-ledger-1', 'data-ledger-2']

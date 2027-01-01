@@ -68,6 +68,27 @@ def verify_target(zone, group, rules):
         raise ValueError("unverified SSD data, index or multipart placement")
 
 
+def verify_devices(members, metadata):
+    rows = {entry["id"]: entry for entry in metadata if entry["id"] in members}
+    if not members or set(rows) != set(members):
+        raise ValueError("missing SSD OSD metadata")
+    for row in rows.values():
+        if (
+            not row.get("devices")
+            or row["devices"] != row["bluestore_bdev_devices"]
+            or "nvme" in row["devices"]
+            or row["bluefs_dedicated_db"] != "0"
+            or row["bluefs_dedicated_wal"] != "0"
+        ):
+            raise ValueError(f"OSD {row['id']} uses NVMe or separate DB/WAL devices")
+
+
+def check_ssd_devices():
+    members = json.loads(tools("ceph osd crush class ls-osd ssd -f json"))
+    metadata = json.loads(tools("ceph osd metadata -f json"))
+    verify_devices(members, metadata)
+
+
 def inventory(namespace, claim):
     obc = json.loads(kube(namespace, "get", "obc", claim, "-o", "json"))
     bucket = obc["spec"]["bucketName"]
@@ -122,6 +143,7 @@ def main():
         raise SystemExit("wrong Kubernetes context")
     rows = [inventory(*item) for item in CLAIMS]
     print(json.dumps(rows, sort_keys=True))
+    check_ssd_devices()
     if args.require_ssd:
         if any(row["placement"] != TARGET or row["multipart"] for row in rows):
             raise SystemExit(

@@ -10,7 +10,10 @@ source and original retained PV. Check the receipt's file count, byte count and 
 Run `python3 -B scripts/bayn-ssd/objects.py` before and after the maintenance window. It
 resolves the bound backup and research claims, pins RGW's `objectstore` zone, and hashes
 the complete sorted key, length, ETag and content-type inventory in the tools pod.
-It checks the listed count and byte sum against RGW. Active backups, WAL archival,
+It checks the listed count and byte sum against RGW. The script also checks every
+SSD OSD for separate DB or WAL devices. The shared HDD pool uses NVMe for its
+BlueStore database, so the HDD CRUSH rule alone cannot establish NVMe independence.
+Active backups, WAL archival,
 retention and research uploads change this inventory. Compare frozen copies while
 writers and retention are stopped. Keep receipts in private storage outside the checkout.
 
