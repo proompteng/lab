@@ -39,10 +39,11 @@ const StatusRow = Schema.Struct({
 })
 const StatusRows = Schema.Array(StatusRow).check(Schema.isMaxLength(1))
 
-const OrdersRefRow = Schema.Struct({
-  ordersBlobSha256Hex: Sha256Schema,
+const CommittedStatusRow = Schema.Struct({
+  expected_session: Schema.NullOr(ExpectedExecutionSessionSchema),
+  orders_blob_sha256: Schema.NullOr(Sha256Schema),
+  has_active_registration: Schema.Boolean,
 })
-const OrdersRefRows = Schema.Array(OrdersRefRow).check(Schema.isMaxLength(1))
 
 interface RetainedControllerOrders {
   readonly ordersRef: readonly unknown[]
@@ -461,6 +462,7 @@ const project = (
              )
           RETURNING
             expected_session,
+            encode(last_pass_orders_blob_sha256, 'hex') AS orders_blob_sha256,
             EXISTS (
               SELECT 1
               FROM system_qualification_registrations AS registration
@@ -471,41 +473,6 @@ const project = (
         `
       }
 
-      // Bound the lookup to the partitioned (controller_key, recorded_at) index range and read
-      // promoted direct columns without detoasting status (falling back cleanly if untrusted).
-      const lookupCommittedOrdersRef = (lastReceiptHash: string, lastSequence: number) =>
-        sql<Record<string, unknown>>`
-          WITH recent AS MATERIALIZED (
-            SELECT
-              observation_id,
-              orders_blob_sha256,
-              CASE
-                WHEN inserted_xid IS NOT NULL AND xmin <> '2'::xid AND xmin = inserted_xid::xid
-                THEN last_receipt_hash
-                ELSE status->>'last_receipt_hash'
-              END AS resolved_last_receipt_hash,
-              CASE
-                WHEN inserted_xid IS NOT NULL AND xmin <> '2'::xid AND xmin = inserted_xid::xid
-                THEN last_sequence::text
-                ELSE status->>'last_sequence'
-              END AS resolved_last_sequence
-            FROM execution_controller_observations
-            WHERE controller_key = ${status.controllerKey}
-              AND recorded_at >= statement_timestamp() - interval '10 seconds'
-              AND orders_blob_sha256 IS NOT NULL
-          )
-          SELECT encode(o.orders_blob_sha256, 'hex') AS "ordersBlobSha256Hex"
-          FROM recent AS o
-          WHERE o.resolved_last_receipt_hash = ${lastReceiptHash}
-            AND o.resolved_last_sequence = ${String(lastSequence)}
-          ORDER BY o.observation_id DESC
-          LIMIT 1
-        `.pipe(
-          Effect.flatMap(Schema.decodeUnknownEffect(OrdersRefRows, strictParseOptions)),
-          Effect.map((rows) => rows[0]),
-          Effect.orElseSucceed(() => undefined),
-        )
-
       const runUpsert =
         matchedCached === undefined
           ? executeUpsert(undefined)
@@ -513,7 +480,6 @@ const project = (
               Effect.catchIf(isRecoverableOrdersRefError, () =>
                 Effect.sync(() => {
                   retainedOrdersCache.delete(status.controllerKey)
-                  matchedCached = undefined
                 }).pipe(Effect.andThen(executeUpsert(undefined))),
               ),
             )
@@ -522,49 +488,34 @@ const project = (
         Effect.flatMap((rows) => {
           const row = rows[0]
           if (row !== undefined) {
-            const hasActiveRegistration = row['has_active_registration'] === true
             return Schema.decodeUnknownEffect(
-              Schema.NullOr(ExpectedExecutionSessionSchema),
+              CommittedStatusRow,
               strictParseOptions,
-            )(row['expected_session']).pipe(
-              Effect.tap(() =>
-                extracted === undefined || completion === undefined
+            )(row).pipe(
+              Effect.tap(({ orders_blob_sha256 }) =>
+                extracted === undefined || orders_blob_sha256 === null
                   ? Effect.void
-                  : matchedCached !== undefined
-                    ? Effect.sync(() => {
-                        setRetainedOrders(retainedOrdersCache, status.controllerKey, {
-                          ...matchedCached!,
-                          ordersRef: extracted.orders,
-                        })
-                      }).pipe(sql.afterCommit)
-                    : lookupCommittedOrdersRef(completion.lastReceiptHash, completion.lastSequence).pipe(
-                        Effect.tap((ref) =>
-                          Effect.sync(() => {
-                            if (ref === undefined) return
-                            const ordersJsHash =
-                              computedOrdersJsHash ?? Result.getOrUndefined(canonicalHashV1Result(extracted.orders))
-                            if (ordersJsHash === undefined) return
-                            setRetainedOrders(retainedOrdersCache, status.controllerKey, {
-                              ordersRef: extracted.orders,
-                              ordersJsHash,
-                              ordersLength: extracted.orders.length,
-                              ordersBlobSha256Hex: ref.ordersBlobSha256Hex,
-                            })
-                          }).pipe(sql.afterCommit),
-                        ),
-                        Effect.asVoid,
-                      ),
+                  : Effect.sync(() => {
+                      const ordersJsHash =
+                        computedOrdersJsHash ?? Result.getOrUndefined(canonicalHashV1Result(extracted.orders))
+                      if (ordersJsHash === undefined) return
+                      setRetainedOrders(retainedOrdersCache, status.controllerKey, {
+                        ordersRef: extracted.orders,
+                        ordersJsHash,
+                        ordersLength: extracted.orders.length,
+                        ordersBlobSha256Hex: orders_blob_sha256,
+                      })
+                    }).pipe(sql.afterCommit),
               ),
               Effect.tap(() => ensureObservationPartitionsAfterCommit(sql, partitionMaintainer).pipe(sql.afterCommit)),
-              Effect.flatMap((expectedSession) =>
+              Effect.flatMap(({ expected_session: expectedSession, has_active_registration: needsWitness }) =>
                 Effect.fromResult(
                   decideControllerStatusProjection({
                     type: 'COMMITTED',
                     status: expectedSession === null ? status : { ...status, expectedSession },
                   }),
-                ),
+                ).pipe(Effect.map((projection) => ({ projection, needsWitness }))),
               ),
-              Effect.map((projection) => ({ projection, needsWitness: hasActiveRegistration })),
               Effect.mapError((cause) => classifyCause('project', cause)),
             )
           }

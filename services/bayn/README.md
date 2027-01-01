@@ -1647,13 +1647,39 @@ Bayn operates solely as a pure intraday quant system on Paper Account #1 (`bayn-
 
 ### Replaying controller evidence
 
-Migration 0242 retains each distinct nonempty position-hold broker order array once per controller.
-The first observation keeps its array. Subsequent observations store its ID and SHA-256 digest.
-Original observations remain immutable, including those written before migration. For the complete
-status, select `public.replay_controller_status(o)` from `public.execution_controller_observations o`.
-This verifies the orders against the digest before returning the pass. The existing audit reader can
-replay without access to the writer's lookup table. Build, timestamp and outcome queries can still
-read those fields directly. Preserve all source observations when archiving a window.
+Select `public.replay_controller_status(o)` from `public.execution_controller_observations o` for the full pass.
+Replay verifies the SHA-256 digest of each referenced calendar, abstention, order array, and hold source.
+Build, timestamp, and outcome queries can read the compact status directly.
+Migration 0296 shares the order blob with current status and witnesses unchanged heartbeats without a tuple rewrite.
+
+#### Compact the historical partition once
+
+Run the scripts under `tools/operations/controller-history` with `psql -X -v ON_ERROR_STOP=1` as the partition
+owner. They require the 0292 schema and run independently of startup. Confirm recovery and WAL headroom first.
+Record the active status, report results, latest passes, and partition sizes at a fixed cut.
+
+1. Run `prepare.sql` once. It creates a detached table with the original range, keys, and indexes.
+2. Start with one batch. Issue each `CALL` outside a transaction. Use explicit UTC endpoints.
+
+   ```sql
+   CALL public.compact_controller_history('2026-10-28T00:00Z', '2027-01-01T07:00Z', 100, 1);
+   ```
+
+   The last two arguments bound rows per commit and commits per call. The upper timestamp is exclusive.
+   Monitor WAL space, replication lag, and latency before increasing either bound. Cancel to pause.
+   Repeat the same range to resume. Each committed row has passed a byte-for-byte replay comparison.
+   The source registry retains the original order observation ID for each controller and digest.
+   No assessment events fire during the copy. Historical transaction markers stay null.
+
+3. Stop the copy workers. Fence writes during maintenance. Run `swap.sql` with a short statement timeout.
+   It checks coverage and order links before it locks the parent exclusively. A missed row aborts the swap.
+   Copy any missing interval and retry. The swap removes the staging procedure, verifier, and temporary triggers.
+4. Keep `execution_controller_observations_superseded` detached and read-only. Compare capture, post-close,
+   profitability, latest-pass, and restart results at the same cut. Verify the weekly and default routes.
+   Include the blob store and indexes in the size comparison. Preserve the detached copy on any mismatch.
+5. After equivalence and recovery checks, run `retire.sql` to recheck source IDs and remove only the detached
+   original. Keep the source registry and shared blobs. Remove these one-time scripts and instructions after
+   the last database cut.
 
 ### Runtime and historical-report configuration
 
