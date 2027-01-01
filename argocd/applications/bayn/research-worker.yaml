@@ -152,5 +152,11 @@ spec:
               - key: ca.crt
                 path: ca.crt
         - name: tmp
-          emptyDir:
-            sizeLimit: 256Mi
+          ephemeral:
+            volumeClaimTemplate:
+              spec:
+                accessModes: [ReadWriteOnce]
+                storageClassName: ssd
+                resources:
+                  requests:
+                    storage: 512Mi

@@ -9,7 +9,7 @@ their existing authority.
 
 `valkey.yaml` selects `arch: replica`, one shard and two data pods. Required
 anti-affinity places one pod on each eligible 100G host. Each requests 1Gi of
-memory, caps the dataset at 512Mi and uses a 10Gi local NVMe volume.
+memory, caps the dataset at 512Mi and uses a 10Gi Ceph RBD volume in the `ssd` pool.
 `noeviction` rejects writes at capacity. AOF and scheduled RDB snapshots are
 disabled for these expiring, disposable materializations. Diskless primary
 replication also prevents the operator from injecting default snapshot schedules.
@@ -18,10 +18,9 @@ PostgreSQL publishes their hashes. A complete cache restart requires a fresh
 broker poll; there is no database payload fallback. Existing volumes and files
 are retained.
 
-During the NVMe cutover, replace the replica volume first and verify live replication before promoting it and
-replacing the former primary volume. Preserve absolute expirations and compare the live dataset; old RDB files
-are not the current dataset when automatic persistence is disabled. Keep the original volumes until both new
-NVMe copies and the existing application acceptance checks pass.
+Before a planned shutdown, pause the publishers, verify both copies and take fresh snapshots on both members.
+Preserve absolute expirations. Verify the copied RDB hashes and compare the surviving values on both members
+before resuming the publishers. Scheduled snapshots and AOF remain disabled.
 
 There is no Sentinel or automatic promotion. A failed primary makes the cache
 unavailable until recovery or an operator-managed manual promotion. Bayn bounds
@@ -32,7 +31,7 @@ Automatic failover requires independent voters; this deployment does not place
 workloads on the reserved compute host or change its taints.
 
 For a planned operator-managed role transfer, follow the verified preference and coordinated `FAILOVER` sequence in
-the [NVMe handoff runbook](../../../docs/bayn/unified-nvme-migration.md). The operator reads the preferred primary from
+the [role transfer runbook](../../../docs/bayn/unified-nvme-migration.md). The operator reads the preferred primary from
 ConfigMap `rf-ha-repl-bayn-valkey`, key `master`; changing the native role alone is reverted. Verify the current
 primary, caught-up replica, ConfigMap identity and read/write Service endpoint before a transfer. After recovery,
 require two healthy copies, the existing publication-sized acceptance checks and a fresh canonical broker poll.
