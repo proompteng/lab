@@ -32,6 +32,7 @@ import {
 import { readAccountLedgerCounts, readAccountLedgerSince } from './ledger/account-read'
 import {
   makeTigerBeetleRequestClient,
+  TigerBeetleTransportError,
   type JournalDependencies,
   type TigerBeetleRequestClient,
 } from './tigerbeetle-client'
@@ -327,7 +328,13 @@ const verifyIncrementalAccountTail = (
   }
 }
 
-const makeAccountVerifier = (client: TigerBeetleRequestClient, ledger: number) => {
+const makeAccountVerifier = (
+  client: TigerBeetleRequestClient & { readonly generation: () => number },
+  ledger: number,
+) => {
+  const changedConnection = () =>
+    new TigerBeetleTransportError('verify-account', 'TigerBeetle connection changed during verification')
+  let cacheGeneration = client.generation()
   const verifiedAccountCache = new Map<string, VerifiedAccountLedgerPrefix>()
 
   const getCachedPrefix = (accountId: string): VerifiedAccountLedgerPrefix | undefined => {
@@ -350,6 +357,13 @@ const makeAccountVerifier = (client: TigerBeetleRequestClient, ledger: number) =
   return (accountId: string, plans: readonly LedgerPlan[]): Effect.Effect<boolean, JournalError> =>
     Effect.gen(function* () {
       const expected = yield* validationBoundary(assembleAccountPlanIndex(accountId, plans))
+      // A failed request (including connectivity checks) can replace the underlying
+      // client. Never attest a prefix or combine pages across that boundary.
+      const generation = client.generation()
+      if (cacheGeneration !== generation) {
+        verifiedAccountCache.clear()
+        cacheGeneration = generation
+      }
       const cached = getCachedPrefix(accountId)
       if (
         cached !== undefined &&
@@ -371,6 +385,7 @@ const makeAccountVerifier = (client: TigerBeetleRequestClient, ledger: number) =
             Effect.tapError(() => Effect.sync(() => verifiedAccountCache.delete(accountId))),
             Effect.catchTag('LedgerValidationError', (error) => Effect.fail(new JournalValidationError(error))),
           )
+          if (generation !== client.generation()) return yield* changedConnection()
           const updated = verifyIncrementalAccountTail(
             cached,
             expected,
@@ -394,6 +409,7 @@ const makeAccountVerifier = (client: TigerBeetleRequestClient, ledger: number) =
         expected.transfersById.size,
         ledger,
       ).pipe(Effect.catchTag('LedgerValidationError', (error) => Effect.fail(new JournalValidationError(error))))
+      if (generation !== client.generation()) return yield* changedConnection()
       const exact = Result.isSuccess(
         reconcileOwnedAccountIndex(
           expected.accountsById,

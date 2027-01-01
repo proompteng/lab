@@ -183,10 +183,13 @@ describe('cumulative account history', () => {
       }
       const liveConfig = { ...config, tigerBeetle: { ...config.tigerBeetle, replicaAddresses: [address] } }
       const verifyLive = Effect.gen(function* () {
-        return yield* (yield* Journal).verifyAccount(accountId, fixture.plans)
+        const journal = yield* Journal
+        const verify = journal.verifyAccount(accountId, fixture.plans)
+        expect(yield* verify).toBe(true)
+        expect(yield* Effect.all([verify, verify], { concurrency: 2 })).toEqual([true, true])
       }).pipe(Effect.provide(JournalLive(liveConfig)))
-      expect(await Effect.runPromise(verifyLive)).toBe(true)
-      expect(await Effect.runPromise(verifyLive)).toBe(true)
+      await Effect.runPromise(verifyLive)
+      await Effect.runPromise(verifyLive)
       const evidence = await Effect.runPromise(
         Effect.scoped(readForwardPerformanceLedger(liveConfig, accountId, fixture.plans)),
       )
@@ -194,6 +197,82 @@ describe('cumulative account history', () => {
       expect(evidence.totals.brokerExecutionFeesMicros).toBe('420000')
     },
     15_000,
+  )
+
+  test('a replacement TigerBeetle client must reverify history even when its anchor and balances match', async () => {
+    const original = reader({
+      lookupAccounts: async () => {
+        throw new Error('connection lost')
+      },
+    })
+    const replaced = fixture.transfers.map((transfer, index) =>
+      index === 0 ? { ...transfer, code: transfer.code + 1 } : transfer,
+    )
+    const replacement = reader({
+      queryTransfers: async (filter) => {
+        replacement.queries.push(filter)
+        return queryPage(replaced, filter)
+      },
+    })
+    let connections = 0
+    const dependencies: JournalDependencies = {
+      ...original.dependencies,
+      createClient: (options) => (connections++ === 0 ? original : replacement).dependencies.createClient(options),
+    }
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const journal = yield* Journal
+        expect(yield* journal.verifyAccount(accountId, fixture.plans)).toBe(true)
+        yield* journal.check.pipe(Effect.flip)
+        expect(original.closed()).toBe(1)
+        expect(yield* journal.verifyAccount(accountId, fixture.plans)).toBe(false)
+        expect(replacement.queries[0]?.timestamp_min).toBe(1n)
+      }).pipe(Effect.provide(JournalLive(config, dependencies))),
+    )
+  })
+
+  test.each(['cold', 'warm'] as const)(
+    'a %s verification cannot span concurrent client invalidation',
+    async (state) => {
+      const entered = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      let pause = false
+      const target = reader({
+        lookupAccounts: async () => {
+          throw new Error('connection lost')
+        },
+        queryTransfers: async (filter) => {
+          if (pause) {
+            entered.resolve()
+            await release.promise
+          }
+          target.queries.push(filter)
+          return queryPage(fixture.transfers, filter)
+        },
+      })
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const journal = yield* Journal
+          if (state === 'warm') expect(yield* journal.verifyAccount(accountId, fixture.plans)).toBe(true)
+          pause = true
+          const [error] = yield* Effect.all(
+            [
+              journal.verifyAccount(accountId, fixture.plans).pipe(Effect.flip),
+              Effect.promise(() => entered.promise).pipe(
+                Effect.andThen(journal.check.pipe(Effect.flip)),
+                Effect.ensuring(Effect.sync(() => release.resolve())),
+              ),
+            ],
+            { concurrency: 2 },
+          )
+          expect(error).toMatchObject({ operation: 'verify-account', retryable: true })
+          target.queries.length = 0
+          expect(yield* journal.verifyAccount(accountId, fixture.plans)).toBe(true)
+          expect(target.queries[0]?.timestamp_min).toBe(1n)
+        }).pipe(Effect.provide(JournalLive(config, target.dependencies))),
+      )
+    },
   )
 
   test('reconciles more than 10,000 transfers including fees after reopening the reader', async () => {
