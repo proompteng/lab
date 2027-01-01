@@ -25,6 +25,7 @@ import {
   matchesLegacyQuoteLotSizes,
 } from '../market-data/alpaca-history/model'
 import { MarketSourcesSchema, type MarketSource } from '../market-data/streaming/raw-events'
+import { createMultiFrameZstdDecompress } from '../market-data/streaming/zstd-stream'
 import type { IntradayQuote } from '../market-data/intraday/model'
 import type { ObservedMarketValue } from '../market-data/streaming/projection'
 import {
@@ -34,6 +35,7 @@ import {
   arrivalPosition,
   compareArrivalPositions,
   createHistoricalMarketCursor,
+  isOriginalMarketArrival,
   type HistoricalMarketArrival,
   type HistoricalMarketCursor,
 } from '../market-data/streaming/historical'
@@ -66,7 +68,7 @@ const UnobservedArchivePartitionSchema = Schema.Struct({
 })
 export const BacktestSourceManifestSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.backtest-source.v2'),
-  encoding: Schema.Literal('ndjson-gzip'),
+  encoding: Schema.Literals(['ndjson-gzip', 'ndjson-zstd']),
   transport: Schema.Literals(['captured-kafka', 'alpaca-rest', 'archive-reconstruction', 'original-capture']),
   dataSha256: Sha256Schema,
   recordCount: PositiveIntegerSchema,
@@ -464,7 +466,7 @@ const verifyBacktestSource = (path: string, input: unknown, runId: string, captu
           }),
         ),
         NodeStream.pipeThroughDuplex({
-          evaluate: () => createGunzip(),
+          evaluate: () => (manifest.encoding === 'ndjson-zstd' ? createMultiFrameZstdDecompress() : createGunzip()),
           onError: (cause) => fail('Invalid compressed backtest source', cause),
         }),
         Stream.decodeText({ encoding: 'utf-8' }),
@@ -479,10 +481,10 @@ const verifyBacktestSource = (path: string, input: unknown, runId: string, captu
                 catch: (cause) => fail('Invalid arrival JSON', cause),
               })
               const event = yield* decodeArrival(json)
-              if ('receipt' in event && (!original || event.schemaVersion !== 'bayn.original-market-arrival.v2'))
+              if ('receipt' in event && (!original || !isOriginalMarketArrival(event)))
                 return yield* fail('Original receipt export requires a separately qualified capture manifest')
               if (original) {
-                if (!('schemaVersion' in event) || event.schemaVersion !== 'bayn.original-market-arrival.v2')
+                if (!isOriginalMarketArrival(event))
                   return yield* fail('Original capture cannot contain legacy arrival records')
                 if (event.receipt.tombstone || event.receipt.reason === 'assignment-invalidated')
                   return yield* fail('Original replay source includes termination of its native consumer epoch')

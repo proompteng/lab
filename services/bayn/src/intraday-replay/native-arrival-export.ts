@@ -1,12 +1,16 @@
 import { createHash } from 'node:crypto'
+import { constants as zlibConstants, gzipSync, zstdCompressSync } from 'node:zlib'
 import { DateTime, Effect, FileSystem, Path, Schema, Stream } from 'effect'
 
 import { canonicalHashV1Result, sha256 } from '../hash'
 import {
   decodeNativeArrivalChunk,
+  decompressNativeArrivalChunkBytes,
   nativeArrivalCaptureId,
+  nativeArrivalZstdCompressionLevel,
   NativeArrivalEpochSchema,
   type NativeArrivalChunk,
+  type NativeArrivalChunkHeader,
   type NativeArrivalEpoch,
 } from '../market-data/streaming/native-arrival'
 import { NonNegativeIntegerSchema, Sha256Schema } from '../schemas'
@@ -24,6 +28,14 @@ export const NativeArrivalExportManifestSchema = Schema.Struct({
   finalChunkHash: Sha256Schema,
   dataSha256: Sha256Schema,
 })
+
+type ExportStreamEncoding = 'ndjson-gzip' | 'ndjson-zstd'
+
+const chunkStreamEncoding = (header: NativeArrivalChunkHeader): ExportStreamEncoding =>
+  header.schemaVersion === 'bayn.native-arrival-chunk.v2' ? 'ndjson-zstd' : 'ndjson-gzip'
+
+const arrivalsFileNameForEncoding = (encoding: ExportStreamEncoding): 'arrivals.ndjson.gz' | 'arrivals.ndjson.zst' =>
+  encoding === 'ndjson-zstd' ? 'arrivals.ndjson.zst' : 'arrivals.ndjson.gz'
 
 /** Export one immutable consumer prefix. Never filter markets, reset sequence numbers or stitch epochs. */
 export const exportNativeArrivalPrefix = <E, R>(input: {
@@ -43,8 +55,6 @@ export const exportNativeArrivalPrefix = <E, R>(input: {
     const fs = yield* FileSystem.FileSystem
     const path = yield* Path.Path
     yield* fs.makeDirectory(outputPath, { mode: 0o700 })
-    const arrivalsPath = path.join(outputPath, 'arrivals.ndjson.gz')
-    const file = yield* fs.open(arrivalsPath, { flag: 'wx', mode: 0o600 })
     const digest = createHash('sha256')
     const positions = new Map(
       epoch.bootstrap.partitions.map(({ topic, partition, startOffset }) => [
@@ -52,6 +62,10 @@ export const exportNativeArrivalPrefix = <E, R>(input: {
         { topic, partition, startOffset, endOffsetExclusive: startOffset },
       ]),
     )
+    let encoding: ExportStreamEncoding | undefined
+    let arrivalsFile: 'arrivals.ndjson.gz' | 'arrivals.ndjson.zst' | undefined
+    let arrivalsPath: string | undefined
+    let file: FileSystem.File | undefined
     let previous: Pick<NativeArrivalChunk, 'header' | 'contentHash'> | undefined
     let firstAvailableAtMs: number | undefined
     yield* Stream.runForEach(input.chunks, (chunk) =>
@@ -81,14 +95,44 @@ export const exportNativeArrivalPrefix = <E, R>(input: {
             return yield* new ReplaySourceFailure({ message: 'Export record precedes the original bootstrap offset' })
           position.endOffsetExclusive = String(BigInt(record.record.offset) + 1n)
         }
-        // Concatenated gzip members preserve the journal's exact compressed bytes and NDJSON delimiters.
-        digest.update(compressed)
-        yield* file.writeAll(compressed)
+        const sourceEncoding = chunkStreamEncoding(header)
+        if (encoding === undefined) {
+          encoding = sourceEncoding
+          arrivalsFile = arrivalsFileNameForEncoding(encoding)
+          arrivalsPath = path.join(outputPath, arrivalsFile)
+          file = yield* fs.open(arrivalsPath, { flag: 'wx', mode: 0o600 })
+        }
+        // Homogeneous epochs preserve the journal's exact compressed gzip members / RFC 8878 zstd frames.
+        // If a mixed v1+v2 epoch is ever encountered, transcode the verified NDJSON bytes cleanly into the stream codec.
+        let encodedBytes: Uint8Array = compressed
+        if (sourceEncoding !== encoding) {
+          const rawNdjson = yield* Effect.fromResult(decompressNativeArrivalChunkBytes(header, compressed))
+          encodedBytes = yield* Effect.try({
+            try: () =>
+              encoding === 'ndjson-zstd'
+                ? zstdCompressSync(rawNdjson, {
+                    params: { [zlibConstants.ZSTD_c_compressionLevel]: nativeArrivalZstdCompressionLevel },
+                  })
+                : gzipSync(rawNdjson, { level: 6 }),
+            catch: (cause) => new ReplaySourceFailure({ message: 'Export chunk transcoding failed', cause }),
+          })
+        }
+        if (file === undefined) return yield* new ReplaySourceFailure({ message: 'Export output file was not opened' })
+        digest.update(encodedBytes)
+        yield* file.writeAll(encodedBytes)
         firstAvailableAtMs ??= header.firstAvailableAtMs
         previous = { header, contentHash }
       }),
     )
-    if (previous === undefined || previous.header.ordinal !== throughOrdinal || firstAvailableAtMs === undefined)
+    if (
+      previous === undefined ||
+      previous.header.ordinal !== throughOrdinal ||
+      firstAvailableAtMs === undefined ||
+      file === undefined ||
+      encoding === undefined ||
+      arrivalsFile === undefined ||
+      arrivalsPath === undefined
+    )
       return yield* new ReplaySourceFailure({ message: 'Export ended before the pinned final chunk' })
     yield* file.sync
     const final = previous
@@ -126,7 +170,7 @@ export const exportNativeArrivalPrefix = <E, R>(input: {
     const source = yield* Effect.fromResult(
       validateBacktestSourceManifest({
         schemaVersion: 'bayn.backtest-source.v2',
-        encoding: 'ndjson-gzip',
+        encoding,
         transport: 'original-capture',
         dataSha256,
         recordCount: final.header.lastConsumerSequence,
@@ -175,6 +219,8 @@ export const exportNativeArrivalPrefix = <E, R>(input: {
     yield* fs.rename(pendingReceipt, path.join(outputPath, 'source-receipt.json'))
     return {
       outputPath,
+      encoding,
+      arrivalsFile,
       captureId: epoch.captureId,
       throughOrdinal,
       finalChunkHash: final.contentHash,

@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { MessageChannel } from 'node:worker_threads'
-import { gunzipSync } from 'node:zlib'
+import { zstdDecompressSync } from 'node:zlib'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import {
@@ -61,11 +61,11 @@ import { projectionWorkerOptions, type ProjectionWorkerRequest, type ProjectionW
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn@127.0.0.1:55436/bayn_worker_native_arrival_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
 
-const makeRuntime = (url: string) =>
+const makeRuntime = (url: string, operationTimeoutMs = 5_000) =>
   ManagedRuntime.make(
     PostgresClientLive(
       {
-        operationTimeoutMs: 5_000,
+        operationTimeoutMs,
         postgres: { url: Redacted.make(url), tls: false, caPath: '/unused' },
       },
       { maxConnections: 1, applicationName: 'bayn-worker-capture-observer' },
@@ -476,7 +476,7 @@ describePostgres('projection worker opt-in native arrival capture', () => {
         expect(Number((yield* fs.stat(outputPath)).mode) & 0o777).toBe(0o700)
         expect(Number((yield* fs.stat(path.join(outputPath, 'source-receipt.json'))).mode) & 0o777).toBe(0o600)
 
-        const arrivalsBytes = yield* fs.readFile(path.join(outputPath, 'arrivals.ndjson.gz'))
+        const arrivalsBytes = yield* fs.readFile(path.join(outputPath, 'arrivals.ndjson.zst'))
         const actualDataSha256 = sha256(arrivalsBytes)
         const exportManifestText = yield* fs.readFileString(path.join(outputPath, 'export-manifest.json'))
         const exportManifest = yield* Schema.decodeUnknownEffect(
@@ -507,6 +507,7 @@ describePostgres('projection worker opt-in native arrival capture', () => {
         expect(interval.lastAvailableAtMs).toBe(observedAtMs)
         expect(interval.firstAvailableAtMs).toBeLessThan(interval.lastAvailableAtMs)
 
+        expect(manifest.encoding).toBe('ndjson-zstd')
         expect(manifest.transport).toBe('original-capture')
         expect(manifest.dataSha256).toBe(actualDataSha256)
         expect(manifest.recordCount).toBe(fixture.events.length)
@@ -532,8 +533,8 @@ describePostgres('projection worker opt-in native arrival capture', () => {
           throw new Error('Expected original-capture-replay-receipt.v2')
         expect(receipt.value.sourceDataSha256).toBe(actualDataSha256)
 
-        // Decode exported gzip NDJSON and pin exact first and last raw arrivals against fixture inputs.
-        const decodedLines = gunzipSync(arrivalsBytes).toString('utf8').trimEnd().split('\n')
+        // Decode exported zstd NDJSON and pin exact first and last raw arrivals against fixture inputs.
+        const decodedLines = zstdDecompressSync(arrivalsBytes).toString('utf8').trimEnd().split('\n')
         expect(decodedLines).toHaveLength(fixture.events.length)
         const firstDecoded = yield* Schema.decodeUnknownEffect(
           Schema.fromJsonString(HistoricalMarketArrivalSchema),
@@ -545,11 +546,11 @@ describePostgres('projection worker opt-in native arrival capture', () => {
         )(decodedLines.at(-1))
         if (
           !('schemaVersion' in firstDecoded) ||
-          firstDecoded.schemaVersion !== 'bayn.original-market-arrival.v2' ||
+          firstDecoded.schemaVersion !== 'bayn.original-market-arrival.v3' ||
           !('schemaVersion' in lastDecoded) ||
-          lastDecoded.schemaVersion !== 'bayn.original-market-arrival.v2'
+          lastDecoded.schemaVersion !== 'bayn.original-market-arrival.v3'
         )
-          throw new Error('Expected original-market-arrival.v2 records')
+          throw new Error('Expected original-market-arrival.v3 records')
         const expectedFirst = fixture.events[0]
         const expectedLast = fixture.events.at(-1)
         if (expectedFirst === undefined || expectedLast === undefined) throw new Error('Expected non-empty fixture')
@@ -560,8 +561,9 @@ describePostgres('projection worker opt-in native arrival capture', () => {
         expect(firstDecoded.record.topic).toBe(expectedFirst.record.topic)
         expect(firstDecoded.record.partition).toBe(expectedFirst.record.partition)
         expect(firstDecoded.record.offset).toBe(expectedFirst.record.offset)
-        expect(firstDecoded.record.value).toBe(expectedFirst.record.value)
-        expect(firstDecoded.rawValueBase64).toBe(Buffer.from(expectedFirst.record.value).toString('base64'))
+        expect('value' in firstDecoded.record).toBe(false)
+        expect(firstDecoded.rawEncoding).toBe('utf8')
+        expect(firstDecoded.rawValue).toBe(expectedFirst.record.value)
         expect(firstDecoded.receipt.rawValueSha256).toBe(sha256(Buffer.from(expectedFirst.record.value)))
 
         expect(lastDecoded.receipt.consumerSequence).toBe(fixture.events.length)
@@ -570,8 +572,9 @@ describePostgres('projection worker opt-in native arrival capture', () => {
         expect(lastDecoded.record.topic).toBe(expectedLast.record.topic)
         expect(lastDecoded.record.partition).toBe(expectedLast.record.partition)
         expect(lastDecoded.record.offset).toBe(expectedLast.record.offset)
-        expect(lastDecoded.record.value).toBe(expectedLast.record.value)
-        expect(lastDecoded.rawValueBase64).toBe(Buffer.from(expectedLast.record.value).toString('base64'))
+        expect('value' in lastDecoded.record).toBe(false)
+        expect(lastDecoded.rawEncoding).toBe('utf8')
+        expect(lastDecoded.rawValue).toBe(expectedLast.record.value)
         expect(lastDecoded.receipt.rawValueSha256).toBe(sha256(Buffer.from(expectedLast.record.value)))
 
         // Paired account-bound observation joins cleanly to the exact exported worker epoch and feed.
@@ -596,7 +599,7 @@ describePostgres('projection worker opt-in native arrival capture', () => {
 
         // Whole-file replay reproduces the exact live worker cut via advanceToNativeCut.
         const source = yield* openBacktestSource(
-          path.join(outputPath, 'arrivals.ndjson.gz'),
+          path.join(outputPath, 'arrivals.ndjson.zst'),
           manifest,
           expectedExportManifestHash,
           receipt,
@@ -868,7 +871,9 @@ describePostgres('projection worker opt-in native arrival capture', () => {
   }, 15_000)
 
   test('stalled PostgreSQL chunk lock does not block live worker projection reads and drains cleanly once unblocked', async () => {
-    const locker = makeRuntime(database.url)
+    // Keep the test locker's idle-in-transaction timeout above the worker's 5s flushIntervalMs ticker
+    // because single-copy v3 fixture records fit below the 512 KiB chunk threshold.
+    const locker = makeRuntime(database.url, 15_000)
     try {
       await runtime.runPromise(
         Effect.gen(function* () {
@@ -955,7 +960,8 @@ describePostgres('projection worker opt-in native arrival capture', () => {
                   AND wait_event_type = 'Lock'`,
             )
             if (waiting[0].count === 0) return yield* Effect.fail('Capture writer has not reached PG chunk lock yet')
-          }).pipe(Effect.retry({ times: 40, schedule: Schedule.spaced('25 millis') }), Effect.orDie)
+            // Single-copy v3 fixture records fit below the 512 KiB chunk threshold and flush on the 5s ticker.
+          }).pipe(Effect.retry({ times: 280, schedule: Schedule.spaced('25 millis') }), Effect.orDie)
 
           // Release the transient PG lock before shutdown; the bounded buffer drains and seals the complete prefix.
           yield* Deferred.succeed(releaseLock, undefined)
@@ -1599,7 +1605,7 @@ describePostgres('projection worker opt-in native arrival capture', () => {
           const receiptText = yield* fs.readFileString(path.join(outputPath, 'source-receipt.json'))
           const receipt = yield* Effect.fromResult(validateBacktestSourceReceipt(receiptText, sha256(receiptText)))
           const source = yield* openBacktestSource(
-            path.join(outputPath, 'arrivals.ndjson.gz'),
+            path.join(outputPath, 'arrivals.ndjson.zst'),
             manifest,
             expectedExportManifestHash,
             receipt,

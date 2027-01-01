@@ -2,10 +2,10 @@ import { gzipSync } from 'node:zlib'
 import { expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { Cause, Deferred, Effect, Exit, Fiber, FileSystem, Stream } from 'effect'
-import { arrivalPosition, compareArrivalPositions, type HistoricalMarketArrival } from '../streaming/historical'
+import { arrivalPosition, compareArrivalPositions, type SuppliedMarketArrival } from '../streaming/historical'
 import { mergeArrivalFiles } from '@/tools/market-data/history-export'
 
-const arrival = (file: number, minute: number): HistoricalMarketArrival => ({
+const arrival = (file: number, minute: number): SuppliedMarketArrival => ({
   availableAtMs: minute,
   record: { topic: 'bars', partition: 0, offset: String(minute), value: JSON.stringify({ file, minute }) },
 })
@@ -32,7 +32,7 @@ test('historical merge bounds open inputs across multiple rounds and preserves s
       const fs = yield* FileSystem.FileSystem
       const directory = yield* fs.makeTempDirectoryScoped()
       const paths: string[] = []
-      const expected: HistoricalMarketArrival[] = []
+      const expected: SuppliedMarketArrival[] = []
       for (let index = 0; index < 1_040; index++) {
         const rows = index % 17 === 0 ? [] : [arrival(index, 0), arrival(index, 1)]
         expected.push(...rows)

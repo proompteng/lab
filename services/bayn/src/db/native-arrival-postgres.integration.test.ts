@@ -5,8 +5,10 @@ import { Cause, Deferred, Effect, Exit, Fiber, Layer, ManagedRuntime, Redacted, 
 import { ConnectionError, SqlError, StatementTimeoutError } from 'effect/sql/SqlError'
 import { TestClock } from 'effect/testing'
 
+import { gzipSync } from 'node:zlib'
 import { provideTestLayer } from '../effect-test-support'
 import { canonicalJsonV1Result, canonicalHashV1Result, sha256 } from '../hash'
+import { verifyOriginalMarketArrivalPayload, type OriginalMarketArrivalV2 } from '../market-data/streaming/historical'
 import {
   decodeNativeArrivalChunk,
   makeNativeArrivalChunk,
@@ -14,6 +16,7 @@ import {
   nativeArrivalCaptureId,
   NativeArrivalCaptureError,
   type NativeArrivalChunk,
+  type NativeArrivalChunkHeaderV1,
 } from '../market-data/streaming/native-arrival'
 import {
   nativeArrivalEpochFixture as epoch,
@@ -54,6 +57,40 @@ const chunk = (ordinal: number, previousHash: string | null) =>
   Result.getOrThrow(
     makeNativeArrivalChunk(epoch, ordinal, previousHash, [nativeArrival(epoch, observation(ordinal + 1))]),
   )
+const legacyV1Chunk = (ordinal: number, previousHash: string | null, value?: string): NativeArrivalChunk => {
+  const obs = observation(ordinal + 1, value)
+  const v3 = nativeArrival(epoch, obs)
+  const verified = verifyOriginalMarketArrivalPayload(v3, epoch.sources[0])
+  if (verified === undefined || verified.rawBytes === null) throw new Error('Expected verified fixture observation')
+  const legacyRecord: OriginalMarketArrivalV2 = {
+    schemaVersion: 'bayn.original-market-arrival.v2',
+    availableAtMs: v3.availableAtMs,
+    record: { ...v3.record, value: verified.value },
+    originalTransport: v3.originalTransport,
+    rawValueBase64: verified.rawBytes.toString('base64'),
+    receipt: v3.receipt,
+  }
+  const utf8 = Buffer.from(`${JSON.stringify(legacyRecord)}\n`, 'utf8')
+  const compressed = gzipSync(utf8, { level: 6 })
+  const header: NativeArrivalChunkHeaderV1 = {
+    schemaVersion: 'bayn.native-arrival-chunk.v1',
+    captureId: epoch.captureId,
+    ordinal,
+    previousHash,
+    firstConsumerSequence: legacyRecord.receipt.consumerSequence,
+    lastConsumerSequence: legacyRecord.receipt.consumerSequence,
+    firstAvailableAtMs: legacyRecord.availableAtMs,
+    lastAvailableAtMs: legacyRecord.availableAtMs,
+    uncompressedBytes: utf8.byteLength,
+    recordsHash: sha256(utf8),
+    compressedHash: sha256(compressed),
+  }
+  return {
+    header,
+    contentHash: Result.getOrThrow(canonicalHashV1Result(header)),
+    compressed,
+  }
+}
 
 describePostgres('PostgreSQL native arrival retention', () => {
   let template: PostgresTestTemplate
@@ -788,8 +825,8 @@ describePostgres('PostgreSQL native arrival retention', () => {
         const sql = yield* PgClient.PgClient
         yield* resetAndMigratePostgresSchemaWhere((id) => id < 142)
         const store = makeNativeArrivalStore(sql)
-        const first = chunk(0, null)
-        const second = chunk(1, first.contentHash)
+        const first = legacyV1Chunk(0, null)
+        const second = legacyV1Chunk(1, first.contentHash)
         yield* store.begin(epoch)
         yield* store.append([first, second])
         const retained = sql`SELECT capture_id,ordinal,content_hash,header,compressed
@@ -893,7 +930,7 @@ describePostgres('PostgreSQL native arrival retention', () => {
         const sql = yield* PgClient.PgClient
         const store = makeNativeArrivalStore(sql)
         const first = chunk(0, null)
-        const input = observation(2, Array.from({ length: 10_000 }, (_, index) => sha256(String(index))).join(''))
+        const input = observation(2, Array.from({ length: 35_000 }, (_, index) => sha256(String(index))).join(''))
         const large = Result.getOrThrow(
           makeNativeArrivalChunk(epoch, 1, first.contentHash, [nativeArrival(epoch, input)]),
         )
@@ -1223,8 +1260,8 @@ describePostgres('PostgreSQL native arrival retention', () => {
         const sql = yield* PgClient.PgClient
         yield* resetAndMigratePostgresSchemaWhere((id) => id < 239)
         const store = makeNativeArrivalStore(sql)
-        const first = chunk(0, null)
-        const second = chunk(1, first.contentHash)
+        const first = legacyV1Chunk(0, null)
+        const second = legacyV1Chunk(1, first.contentHash)
         yield* store.begin(epoch)
         yield* store.append([first, second])
         const before = yield* sql`SELECT capture_id,ordinal,content_hash,header,compressed
@@ -1459,4 +1496,114 @@ describePostgres('PostgreSQL native arrival retention', () => {
       }),
     )
   }, 30_000)
+
+  test('migration 0289 adds zstd v2 chunks via instant NOT VALID DDL, preserves retained v1 chunks, and rejects invalid chunk headers', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* resetAndMigratePostgresSchemaWhere((id) => id < 289)
+        const store = makeNativeArrivalStore(sql)
+        const firstV1 = legacyV1Chunk(0, null)
+        const secondV1 = legacyV1Chunk(1, firstV1.contentHash)
+        yield* store.begin(epoch)
+        yield* store.append([firstV1, secondV1])
+        // Pre-0289 schema must reject v2 zstd chunk headers.
+        const rejectedPreUpgrade = chunk(2, secondV1.contentHash)
+        expect(Exit.isFailure(yield* Effect.exit(store.append([rejectedPreUpgrade])))).toBe(true)
+
+        const retainedBefore = yield* sql`SELECT capture_id,ordinal,content_hash,header,compressed
+          FROM native_arrival_chunks ORDER BY capture_id,ordinal`
+        const storageQuery = sql`SELECT chunks.relfilenode AS chunks, payload.relfilenode AS payload
+          FROM pg_class chunks JOIN pg_class payload ON payload.oid = chunks.reltoastrelid
+          WHERE chunks.oid = 'native_arrival_chunks'::regclass`
+        const filesBefore = yield* storageQuery
+
+        yield* postgresMigrations
+        yield* postgresMigrations
+
+        expect(yield* storageQuery).toEqual(filesBefore)
+        expect(yield* sql`SELECT migration_id,name FROM schema_migrations WHERE migration_id=289`).toEqual([
+          { migration_id: 289, name: 'native_arrival_chunk_v2' },
+        ])
+        expect(
+          yield* sql`SELECT capture_id,ordinal,content_hash,header,compressed
+            FROM native_arrival_chunks ORDER BY capture_id,ordinal`,
+        ).toEqual(retainedBefore)
+
+        // Post-0289 schema accepts v2 zstd chunks alongside retained v1 gzip chunks.
+        const thirdV2 = chunk(2, secondV1.contentHash)
+        yield* store.append([thirdV2])
+        expect(yield* readNativeArrivalChunks(sql, epoch.captureId, -1)).toEqual([firstV1, secondV1, thirdV2])
+
+        // Legacy v1 chunks remain accepted in new epochs as well.
+        const v1Bootstrap = { ...epoch.bootstrap, epoch: 'legacy-v1-compat-epoch' }
+        const v1Epoch = {
+          ...epoch,
+          bootstrap: v1Bootstrap,
+          captureId: Result.getOrThrow(nativeArrivalCaptureId(epoch.build, v1Bootstrap, epoch.sources)),
+        }
+        yield* store.begin(v1Epoch)
+        const v1Record = nativeArrival(v1Epoch, observation(1))
+        const verifiedV1 = verifyOriginalMarketArrivalPayload(v1Record, v1Epoch.sources[0])
+        if (verifiedV1 === undefined || verifiedV1.rawBytes === null) throw new Error('Expected verified observation')
+        const legacyPayload = Buffer.from(
+          `${JSON.stringify({
+            schemaVersion: 'bayn.original-market-arrival.v2',
+            availableAtMs: v1Record.availableAtMs,
+            record: { ...v1Record.record, value: verifiedV1.value },
+            originalTransport: v1Record.originalTransport,
+            rawValueBase64: verifiedV1.rawBytes.toString('base64'),
+            receipt: v1Record.receipt,
+          })}\n`,
+          'utf8',
+        )
+        const legacyGzip = gzipSync(legacyPayload, { level: 6 })
+        const legacyV1Header: NativeArrivalChunkHeaderV1 = {
+          schemaVersion: 'bayn.native-arrival-chunk.v1',
+          captureId: v1Epoch.captureId,
+          ordinal: 0,
+          previousHash: null,
+          firstConsumerSequence: 1,
+          lastConsumerSequence: 1,
+          firstAvailableAtMs: v1Record.availableAtMs,
+          lastAvailableAtMs: v1Record.availableAtMs,
+          uncompressedBytes: legacyPayload.byteLength,
+          recordsHash: sha256(legacyPayload),
+          compressedHash: sha256(legacyGzip),
+        }
+        const legacyV1Row: NativeArrivalChunk = {
+          header: legacyV1Header,
+          contentHash: Result.getOrThrow(canonicalHashV1Result(legacyV1Header)),
+          compressed: legacyGzip,
+        }
+        yield* store.append([legacyV1Row])
+        expect(yield* readNativeArrivalChunks(sql, v1Epoch.captureId, -1)).toEqual([legacyV1Row])
+
+        // SQL CHECK must reject unknown schemaVersion, missing compression, non-zstd compression, and null bounds on v2.
+        const nextValid = chunk(3, thirdV2.contentHash)
+        const invalidHeaders: readonly Record<string, unknown>[] = [
+          { ...nextValid.header, schemaVersion: 'bayn.native-arrival-chunk.v3' },
+          (() => {
+            const { compression: _omitted, ...withoutCompression } = nextValid.header as Record<string, unknown>
+            return withoutCompression
+          })(),
+          { ...nextValid.header, compression: 'gzip' },
+          { ...nextValid.header, firstConsumerSequence: null },
+          { ...nextValid.header, recordsHash: null },
+        ]
+        for (const badHeader of invalidHeaders) {
+          const payload = Result.getOrThrow(canonicalJsonV1Result(badHeader))
+          const contentHash = Result.getOrThrow(canonicalHashV1Result(badHeader))
+          expect(
+            Exit.isFailure(
+              yield* Effect.exit(
+                sql`INSERT INTO native_arrival_chunks (capture_id,ordinal,content_hash,header,compressed)
+                  VALUES (${epoch.captureId},3,${contentHash},${payload},${Buffer.from(nextValid.compressed)})`,
+              ),
+            ),
+          ).toBe(true)
+        }
+      }),
+    )
+  })
 })
