@@ -138,6 +138,10 @@ export const reconciliationForPreparation = <R>(
     return {
       refresh: refreshAndRemember,
       read: Effect.gen(function* () {
+        const currentBefore = yield* Ref.get(state)
+        if (!currentBefore.matches('PreflightFresh') && !currentBefore.matches('ConfirmedFresh')) {
+          return yield* refreshAndRemember
+        }
         const now = yield* Clock.currentTimeMillis
         const authority = yield* readAuthority
         const current = yield* Ref.get(state)
@@ -159,20 +163,23 @@ export const reconciliationForPreparation = <R>(
       }),
       readForPricing: (minimumRemainingMs: number) =>
         Effect.gen(function* () {
-          // Verify authority before retiring the first-use preflight exemption; pricing always proves prospective coverage.
-          const authority = yield* readAuthority
-          const now = yield* Clock.currentTimeMillis
-          const current = yield* Ref.modify(state, (snapshot) => {
-            const next = snapshot.matches('PreflightFresh')
-              ? getNextSnapshot(reconciliationPreparationCacheMachine, snapshot, { type: 'USE_FOR_PRICING' })
-              : snapshot
-            return [next, next] as const
-          })
-          const cached = current.matches('ConfirmedFresh') ? current.context.cached : undefined
-          const freshUntil =
-            cached === undefined ? undefined : reconciliationReusableUntil(cached, now, maximumAgeMs, authority)
-          if (cached !== undefined && freshUntil !== undefined && now + minimumRemainingMs < freshUntil)
-            return { reconciliation: cached, freshUntil }
+          const currentBefore = yield* Ref.get(state)
+          if (currentBefore.matches('PreflightFresh') || currentBefore.matches('ConfirmedFresh')) {
+            // Verify authority before retiring the first-use preflight exemption; pricing always proves prospective coverage.
+            const authority = yield* readAuthority
+            const now = yield* Clock.currentTimeMillis
+            const current = yield* Ref.modify(state, (snapshot) => {
+              const next = snapshot.matches('PreflightFresh')
+                ? getNextSnapshot(reconciliationPreparationCacheMachine, snapshot, { type: 'USE_FOR_PRICING' })
+                : snapshot
+              return [next, next] as const
+            })
+            const cached = current.matches('ConfirmedFresh') ? current.context.cached : undefined
+            const freshUntil =
+              cached === undefined ? undefined : reconciliationReusableUntil(cached, now, maximumAgeMs, authority)
+            if (cached !== undefined && freshUntil !== undefined && now + minimumRemainingMs < freshUntil)
+              return { reconciliation: cached, freshUntil }
+          }
           const reconciliation = yield* refreshAndRemember
           const refreshedAuthority = yield* readAuthority
           const refreshedAt = yield* Clock.currentTimeMillis

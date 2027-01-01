@@ -51,11 +51,14 @@ import { ReconciliationClock, ReconciliationError, runOnce } from './reconciler'
 import { reconciledStateHash } from './reconciliation/broker-model'
 import { decideContainment } from './reconciliation/broker-containment'
 import {
+  buildImmutableFeeTail,
   buildImmutableOrderTail,
   decideFillPage,
   decideOrderPage,
   decideStableHistory,
+  IMMUTABLE_FEE_TAIL_MAX_AGE_MS,
   IMMUTABLE_ORDER_TAIL_MAX_AGE_MS,
+  isImmutableFeeTailFresh,
   isImmutableOrderTailFresh,
   makeFeePageReader,
   readBrokerSnapshotOnce,
@@ -2688,5 +2691,230 @@ describe('immutable order tail caching', () => {
     expect(expired.tailUsed).toBe(false)
     expect(requestedUntils.length).toBeGreaterThan(2)
     expect(expired.historyHash).toBe(full.historyHash)
+  })
+})
+
+describe('immutable fee tail caching', () => {
+  const makeDescendingFees = (
+    recentCount: number,
+    settledCount: number,
+    recentDate = '2026-12-28',
+    settledDate = '2026-12-24',
+  ): FeeActivity[] => [
+    ...Array.from({ length: recentCount }, (_, index) => ({
+      accountId,
+      activityId: `recent-fee-${String(recentCount - index).padStart(4, '0')}`,
+      date: recentDate,
+      netAmountMicros: '-10000',
+    })),
+    ...Array.from({ length: settledCount }, (_, index) => ({
+      accountId,
+      activityId: `settled-fee-${String(settledCount - index).padStart(4, '0')}`,
+      date: settledDate,
+      netAmountMicros: '-20000',
+    })),
+  ]
+
+  test('paginates descending, splices >48h settled fee tail in 1 page with new head fees, and expires at 10m', async () => {
+    const nowIso = '2026-12-28T20:00:00.000Z'
+    const nowMs = Date.parse(nowIso)
+    const fees = makeDescendingFees(12, 420)
+    const directions: (SortDirection | undefined)[] = []
+    let pageCalls = 0
+    const read: BrokerReadShape = {
+      ...emptyRead(nowIso),
+      feeActivities: (query) =>
+        Effect.gen(function* () {
+          pageCalls += 1
+          directions.push(query?.direction)
+          const cursor = query?.pageToken
+          const start = cursor === undefined ? 0 : fees.findIndex((fee) => fee.activityId === cursor) + 1
+          const pageSize = query?.pageSize ?? 100
+          const items = fees.slice(start, start + pageSize)
+          const nextPageToken = items.length === pageSize ? items.at(-1)!.activityId : undefined
+          const at = yield* currentUtcInstant
+          return {
+            value: { items, ...(nextPageToken === undefined ? {} : { nextPageToken }) },
+            evidence: evidence(`fee-${cursor ?? 'head'}-${pageCalls}`, at),
+          }
+        }),
+    }
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs)
+        const readFees = makeFeePageReader()
+        let tailUsedCount = 0
+        let fullAuditCount = 0
+
+        const cold = yield* readFees(read, {
+          onTailUsed: () => {
+            tailUsedCount += 1
+          },
+          onFullAudit: () => {
+            fullAuditCount += 1
+          },
+        })
+        expect(cold).toHaveLength(432)
+        expect(pageCalls).toBe(5)
+        expect(directions.every((direction) => direction === SortDirection.Descending)).toBe(true)
+        expect(tailUsedCount).toBe(0)
+        expect(fullAuditCount).toBe(1)
+
+        const tail = buildImmutableFeeTail({
+          accountId,
+          fees: cold,
+          verifiedAtIso: nowIso,
+        })
+        if (tail === undefined) throw new Error('expected immutable fee tail')
+        expect(tail.anchorActivityId).toBe('settled-fee-0420')
+        expect(tail.stopPageIndex).toBe(0)
+        expect(tail.rows).toHaveLength(420)
+        expect(isImmutableFeeTailFresh(tail, nowMs)).toBe(true)
+        expect(isImmutableFeeTailFresh(tail, nowMs + IMMUTABLE_FEE_TAIL_MAX_AGE_MS)).toBe(false)
+
+        // New head fees still hit the settled tail on page 1 (1 HTTP call instead of 5).
+        fees.unshift(
+          { accountId, activityId: 'recent-fee-0099', date: '2026-12-28', netAmountMicros: '-30000' },
+          { accountId, activityId: 'recent-fee-0098', date: '2026-12-28', netAmountMicros: '-40000' },
+        )
+        pageCalls = 0
+        yield* TestClock.adjust(1_000)
+        const warm = yield* readFees(read, {
+          immutableTail: tail,
+          onTailUsed: () => {
+            tailUsedCount += 1
+          },
+          onFullAudit: () => {
+            fullAuditCount += 1
+          },
+        })
+        expect(pageCalls).toBe(1)
+        expect(tailUsedCount).toBe(1)
+        expect(fullAuditCount).toBe(1)
+        expect(warm.map(({ value }) => value)).toEqual(fees)
+
+        // Expired tail (>10m) forces a full audit across all pages.
+        pageCalls = 0
+        yield* TestClock.setTime(nowMs + IMMUTABLE_FEE_TAIL_MAX_AGE_MS)
+        const expired = yield* readFees(read, {
+          immutableTail: tail,
+          onTailUsed: () => {
+            tailUsedCount += 1
+          },
+          onFullAudit: () => {
+            fullAuditCount += 1
+          },
+        })
+        expect(pageCalls).toBe(5)
+        expect(tailUsedCount).toBe(1)
+        expect(fullAuditCount).toBe(2)
+        expect(expired.map(({ value }) => value)).toEqual(fees)
+      }).pipe((self) => provideTestLayer(self, TestClock.layer())),
+    )
+  })
+
+  test.each([
+    'corrected',
+    'inserted',
+    'missing-anchor',
+    'deleted-in-overlap',
+    'reordered',
+    'account-mismatch',
+  ] as const)('falls back to full fee pagination when live overlap diverges (%s)', async (change) => {
+    const nowIso = '2026-12-28T20:00:00.000Z'
+    const nowMs = Date.parse(nowIso)
+    const fees = makeDescendingFees(10, 260)
+    let pageCalls = 0
+    const read: BrokerReadShape = {
+      ...emptyRead(nowIso),
+      feeActivities: (query) => {
+        pageCalls += 1
+        const cursor = query?.pageToken
+        const start = cursor === undefined ? 0 : fees.findIndex((fee) => fee.activityId === cursor) + 1
+        const pageSize = query?.pageSize ?? 100
+        const items = fees.slice(start, start + pageSize)
+        const nextPageToken = items.length === pageSize ? items.at(-1)!.activityId : undefined
+        return Effect.succeed({
+          value: { items, ...(nextPageToken === undefined ? {} : { nextPageToken }) },
+          evidence: evidence(`fee-${change}-${cursor ?? 'head'}`, nowIso),
+        })
+      },
+    }
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs)
+        const readFees = makeFeePageReader()
+        const cold = yield* readFees(read)
+        const tail = buildImmutableFeeTail({ accountId, fees: cold, verifiedAtIso: nowIso })
+        if (tail === undefined) throw new Error('expected immutable fee tail')
+
+        if (change === 'corrected') {
+          fees[15] = { ...fees[15]!, netAmountMicros: '-99999' }
+        } else if (change === 'inserted') {
+          fees.splice(15, 0, {
+            accountId,
+            activityId: 'late-backdated-fee',
+            date: '2026-12-24',
+            netAmountMicros: '-5000',
+          })
+        } else if (change === 'missing-anchor') {
+          fees.splice(10, 1)
+        } else if (change === 'deleted-in-overlap') {
+          fees.splice(15, 1)
+        } else if (change === 'reordered') {
+          const swap = fees[15]!
+          fees[15] = fees[16]!
+          fees[16] = swap
+        } else if (change === 'account-mismatch') {
+          fees[0] = { ...fees[0]!, accountId: 'other-account' }
+        }
+
+        pageCalls = 0
+        let tailUsed = false
+        const replay = yield* readFees(read, {
+          immutableTail: tail,
+          onTailUsed: () => {
+            tailUsed = true
+          },
+        })
+        expect(tailUsed).toBe(false)
+        expect(pageCalls).toBe(3)
+        expect(replay.map(({ value }) => value)).toEqual(fees)
+      }).pipe((self) => provideTestLayer(self, TestClock.layer())),
+    )
+  })
+
+  test('buildImmutableFeeTail rejects unsettled (<48h), single-page, sourceCreatedAt within 48h, and duplicate rows', () => {
+    const nowIso = '2026-12-28T20:00:00.000Z'
+    const wrap = (rows: readonly FeeActivity[]) =>
+      rows.map((value) => ({ value, evidence: evidence(value.activityId, nowIso) }))
+
+    expect(
+      buildImmutableFeeTail({ accountId, fees: wrap(makeDescendingFees(5, 50)), verifiedAtIso: nowIso }),
+    ).toBeUndefined()
+    expect(
+      buildImmutableFeeTail({
+        accountId,
+        fees: wrap(makeDescendingFees(5, 250, '2026-12-28', '2026-12-27')),
+        verifiedAtIso: nowIso,
+      }),
+    ).toBeUndefined()
+    const withRecentSourceCreatedAt = makeDescendingFees(5, 250).map((fee, index) =>
+      index === 10
+        ? {
+            ...fee,
+            cryptoCashFee: true as const,
+            sourceCreatedAt: '2026-12-27T10:00:00.000000000Z',
+          }
+        : fee,
+    )
+    expect(
+      buildImmutableFeeTail({ accountId, fees: wrap(withRecentSourceCreatedAt), verifiedAtIso: nowIso })
+        ?.anchorActivityId,
+    ).toBe(withRecentSourceCreatedAt[11]!.activityId)
+    const duplicated = makeDescendingFees(5, 250)
+    duplicated[100] = duplicated[0]!
+    expect(buildImmutableFeeTail({ accountId, fees: wrap(duplicated), verifiedAtIso: nowIso })).toBeUndefined()
   })
 })

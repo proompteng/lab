@@ -909,4 +909,111 @@ describe('execution reconciliation', () => {
       `duplicate broker-client-order identity ${order.clientOrderId}`,
     )
   })
+
+  test('compareOrders and compareFills memoization survives order.observedAt churn and invalidates on any material or in-place mutation', () => {
+    const base = snapshot()
+    const first = successOf(compareReconciliation(base))
+    expect(first.discrepancies).toEqual([])
+
+    // Advancing order.observedAt keeps identical order/fill discrepancies while updating temporal metrics.
+    const laterObservedAt = '2026-07-22T15:30:00.500Z'
+    const second = successOf(
+      compareReconciliation(
+        snapshot({
+          orders: [{ ...order, observedAt: laterObservedAt }],
+        }),
+      ),
+    )
+    expect(second.discrepancies).toEqual([])
+    expect(second.metrics.brokerPollAgeMs).toBe(1_000)
+
+    // Material changes on order status, filledQuantityAtoms, intent unknownSince, fill quantityAtoms, or durableFill.accounted invalidate cache immediately.
+    expect(
+      successOf(compareReconciliation(snapshot({ orders: [{ ...order, status: OrderStatus.Canceled }] })))
+        .discrepancies,
+    ).toHaveLength(1)
+    expect(
+      successOf(compareReconciliation(snapshot({ orders: [{ ...order, filledQuantityAtoms: '500000000' }] })))
+        .discrepancies,
+    ).toHaveLength(1)
+    expect(
+      successOf(
+        compareReconciliation(
+          snapshot({
+            intents: [{ ...base.intents[0]!, unknownSince: observedAt }],
+          }),
+        ),
+      ).discrepancies,
+    ).toHaveLength(1)
+    expect(
+      successOf(
+        compareReconciliation(
+          snapshot({
+            durableFills: [{ ...base.durableFills[0]!, accounted: false }],
+          }),
+        ),
+      ).discrepancies,
+    ).toHaveLength(1)
+
+    // In-place mutation of unfrozen order/fill/durableFill arrays never returns stale cached results.
+    const mutableOrder: Order = { ...order }
+    const mutableFill: Fill = { ...fill }
+    const mutableDurable = { ...base.durableFills[0]! }
+    const mutableInput = snapshot({
+      orders: [mutableOrder],
+      fills: [mutableFill],
+      durableFills: [mutableDurable],
+    })
+    expect(successOf(compareReconciliation(mutableInput)).discrepancies).toEqual([])
+    mutableDurable.accounted = false
+    expect(successOf(compareReconciliation(mutableInput)).discrepancies).toHaveLength(1)
+    mutableDurable.accounted = true
+    expect(successOf(compareReconciliation(mutableInput)).discrepancies).toEqual([])
+    ;(mutableOrder as { status: OrderStatus }).status = OrderStatus.Rejected
+    expect(successOf(compareReconciliation(mutableInput)).discrepancies).toHaveLength(1)
+  })
+
+  test('temporalMetrics deduplicates repeated order.observedAt values and preserves exact first-invalid order error', () => {
+    const t1 = '2026-07-22T15:29:55.000Z'
+    const t2 = '2026-07-22T15:29:50.000Z'
+    const manyOrders: Order[] = Array.from({ length: 50 }, (_, index) => ({
+      ...order,
+      brokerOrderId: `bulk-order-${index}`,
+      clientOrderId: `bulk-client-${index}`,
+      filledQuantityAtoms: '0',
+      observedAt: index % 2 === 0 ? t1 : t2,
+    }))
+    const metrics = successOf(
+      compareReconciliation(
+        snapshot({
+          orders: manyOrders,
+          fills: [],
+          intents: [],
+          durableFills: [],
+        }),
+      ),
+    ).metrics
+    expect(metrics.brokerPollAgeMs).toBe(11_000)
+
+    const withBadTimestamp = manyOrders.map((item, index) =>
+      index === 37 ? { ...item, observedAt: 'not-a-timestamp' } : item,
+    )
+    expect(
+      failureOf(
+        compareReconciliation(
+          snapshot({
+            orders: withBadTimestamp,
+            fills: [],
+            intents: [],
+            durableFills: [],
+          }),
+        ),
+      ),
+    ).toEqual({
+      _tag: 'InvalidInstant',
+      field: 'order.observedAt',
+      identity: 'bulk-order-37',
+      value: 'not-a-timestamp',
+    })
+  })
 })
