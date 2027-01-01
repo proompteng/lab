@@ -1,4 +1,4 @@
-import { types } from 'node:util'
+import { isDeepStrictEqual, types } from 'node:util'
 import { Data, Result, Schema } from 'effect'
 
 import { quantizeInstrumentPriceMicros } from './broker/alpaca-price'
@@ -98,6 +98,7 @@ import {
   isSnapshotExecutionMarketDataBinding,
   reconciledPositionLiquidationBindingSchemaVersion,
   sameStrings,
+  verifiedExecutionMarketDataRowsSnapshot,
 } from './shadow-decision-contract/market-data-binding'
 import {
   ObserveShadowDecisionDocumentSchema,
@@ -1417,6 +1418,16 @@ export const makeExecutionDecisionDocument = (
     ),
     (hash) => {
       const detached = detachCanonicalValue(material) as Record<string, unknown>
+      const retainedExecutionRows =
+        verifiedExecutionMarketDataRowsSnapshot(detached['executionMarketDataRows']) !== undefined
+          ? (detached['executionMarketDataRows'] as ExecutionDecisionDocument['executionMarketDataRows'])
+          : undefined
+      const restoreRetainedExecutionRows = <A extends { readonly executionMarketDataRows?: unknown }>(value: A): A =>
+        retainedExecutionRows !== undefined &&
+        value.executionMarketDataRows !== undefined &&
+        isDeepStrictEqual(value.executionMarketDataRows, retainedExecutionRows)
+          ? { ...value, executionMarketDataRows: retainedExecutionRows }
+          : value
       const detachedTarget = detached['strategyDecision']
       const hasVerifiedTarget =
         detachedTarget !== undefined &&
@@ -1538,7 +1549,10 @@ export const makeExecutionDecisionDocument = (
               )
             }
             return Result.succeed(
-              retainVerifiedCycleDocument({ ...(decoded as ExecutionDecisionDocument), contentHash: hash }),
+              retainVerifiedCycleDocument({
+                ...(restoreRetainedExecutionRows(decoded) as ExecutionDecisionDocument),
+                contentHash: hash,
+              }),
             )
           },
         )
@@ -1547,7 +1561,7 @@ export const makeExecutionDecisionDocument = (
         Result.mapError(decodeExecutionDecisionMaterialValidated(detached), (cause) =>
           makeDocumentFailure('contract', 'execution decision material failed its durable contract', cause),
         ),
-        (decoded) => retainVerifiedCycleDocument({ ...decoded, contentHash: hash }),
+        (decoded) => retainVerifiedCycleDocument({ ...restoreRetainedExecutionRows(decoded), contentHash: hash }),
       )
     },
   )

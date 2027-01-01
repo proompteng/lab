@@ -3,7 +3,7 @@ import { HttpClient } from 'effect/http'
 
 import type { BrokerConnection } from '../connection'
 import { BrokerReadError } from './failures'
-import { AlpacaHttpClient, alpacaHttpLayer } from './http'
+import { AlpacaHttpClient, alpacaHttpLayer, alpacaMutationProxyConnections } from './http'
 import {
   BrokerSession,
   BrokerSessionAcquisitionError,
@@ -38,10 +38,20 @@ const mapHttpAcquisitionError = (
 
 export const AlpacaBrokerResourcesLive = (
   connection: BrokerConnection,
-  http: Layer.Layer<HttpClient.HttpClient, BrokerReadError> = alpacaHttpLayer(connection),
+  http?: Layer.Layer<HttpClient.HttpClient, BrokerReadError>,
+  mutationHttp?: Layer.Layer<HttpClient.HttpClient, BrokerReadError>,
 ): Layer.Layer<BrokerSession | BrokerRead | AlpacaHttpClient, BrokerSessionAcquisitionError, BrokerObservations> => {
-  const sharedHttp = mapHttpAcquisitionError(connection, http)
-  const session = brokerSessionLayer(connection).pipe(Layer.provide(sharedHttp))
-  const client = Layer.effect(AlpacaHttpClient, HttpClient.HttpClient).pipe(Layer.provide(sharedHttp))
+  const readHttp = mapHttpAcquisitionError(connection, http ?? alpacaHttpLayer(connection))
+  const writeHttp =
+    mutationHttp !== undefined
+      ? mapHttpAcquisitionError(connection, mutationHttp)
+      : http !== undefined
+        ? readHttp
+        : mapHttpAcquisitionError(
+            connection,
+            alpacaHttpLayer(connection, undefined, { connections: alpacaMutationProxyConnections }),
+          )
+  const session = brokerSessionLayer(connection).pipe(Layer.provide(readHttp))
+  const client = Layer.effect(AlpacaHttpClient, HttpClient.HttpClient).pipe(Layer.provide(writeHttp))
   return Layer.merge(session, client)
 }

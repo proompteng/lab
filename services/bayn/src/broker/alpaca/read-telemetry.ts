@@ -17,7 +17,12 @@ export const classifyQuarterHourWindow = (epochMillis: number): QuarterHourWindo
   return offsetMs < quarterHourFirstWindowMs ? QuarterHourWindow.First90s : QuarterHourWindow.Outside
 }
 
-export type AlpacaReadRetryPolicy = 'ordinary' | 'order-history' | 'entry-asset' | 'market-calendar'
+export type AlpacaReadRetryPolicy =
+  | 'ordinary'
+  | 'order-history'
+  | 'entry-asset'
+  | 'submit-authorization'
+  | 'market-calendar'
 export type AlpacaReadPool = 'primary' | 'isolated'
 
 export enum AlpacaReadAttemptOutcome {

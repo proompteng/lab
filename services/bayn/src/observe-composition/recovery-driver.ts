@@ -36,6 +36,7 @@ import { reconciliationPreparationCacheMachine } from './recovery-driver/machine
 import {
   reconciliationForPreparation,
   sourceWaitReconciliationVersion,
+  unchangedCutReconciliationVersion,
   type RecoveryFirstDecisionBuilder,
 } from './recovery-driver/reconciliation-cache'
 
@@ -51,6 +52,7 @@ export {
   recoveryFirstCycleNextDelayMs,
   runRestateAdvanceWithinTimeout,
   sourceWaitReconciliationVersion,
+  unchangedCutReconciliationVersion,
   unusedEntryHandoffDelayMs,
   type ExecutionAdvanceDeadline,
 }
