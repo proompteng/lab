@@ -715,7 +715,6 @@ describePostgres('PostgreSQL execution controller diagnostics', () => {
         expect(aborted).toBe('rollback')
         expect(yield* store.read(first.controllerKey)).toBeNull()
 
-        // 1st projection stores inline orders and warms the per-controller orders blob reference cache.
         expect((yield* sql.withTransaction(store.project(first)))._tag).toBe('Applied')
         const [afterFirst] = yield* sql<{ has_inline: boolean; blob_sha_hex: string | null }>`
           SELECT
@@ -723,7 +722,14 @@ describePostgres('PostgreSQL execution controller diagnostics', () => {
             encode(last_pass_orders_blob_sha256, 'hex') AS blob_sha_hex
           FROM execution_controller_status WHERE controller_key = 'primary'
         `
-        expect(afterFirst).toEqual({ has_inline: true, blob_sha_hex: null })
+        expect(afterFirst?.has_inline).toBe(false)
+        expect(afterFirst?.blob_sha_hex).toMatch(/^[0-9a-f]{64}$/)
+        expect(yield* store.read('primary')).toEqual(first)
+        const statusVersion = sql`SELECT ctid::text, xmin::text FROM execution_controller_status WHERE controller_key='primary'`
+        const beforeWitness = yield* statusVersion
+        yield* sql`UPDATE execution_controller_status SET last_receipt_hash = last_receipt_hash
+          WHERE controller_key = 'primary'`
+        expect(yield* statusVersion).toEqual(beforeWitness)
 
         // 2nd projection (same orders reference) and 3rd (deep-cloned identical orders) both take the orders_blob_sha256 fast path.
         expect((yield* store.project(second))._tag).toBe('Applied')
@@ -733,8 +739,7 @@ describePostgres('PostgreSQL execution controller diagnostics', () => {
             encode(last_pass_orders_blob_sha256, 'hex') AS blob_sha_hex
           FROM execution_controller_status WHERE controller_key = 'primary'
         `
-        expect(afterSecond?.has_inline).toBe(false)
-        expect(afterSecond?.blob_sha_hex).toMatch(/^[0-9a-f]{64}$/)
+        expect(afterSecond).toEqual(afterFirst)
 
         expect((yield* store.project(thirdCloned))._tag).toBe('Applied')
         expect(yield* store.read('primary')).toEqual(thirdCloned)
@@ -1267,6 +1272,89 @@ describePostgres('PostgreSQL execution controller diagnostics', () => {
       }),
     )
   })
+
+  test('resumes bounded controller history batches and swaps only a complete verified partition', async () => {
+    const loadSql = (name: string) =>
+      Bun.file(new URL(`../../tools/operations/controller-history/${name}.sql`, import.meta.url)).text()
+    const [prepare, swap, retire] = await Promise.all([loadSql('prepare'), loadSql('swap'), loadSql('retire')])
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* resetAndMigratePostgresSchemaWhere((id) => id < 242)
+        yield* sql`INSERT INTO execution_controller_observations(controller_key, recorded_at, status)
+          VALUES ('history', '2025-06-01T00:00Z', '{"last_pass":{"result":"FAILURE","error":"offline"}}')`
+        yield* migratePostgresSchemaWhere((id) => id >= 242 && id < 292)
+        yield* sql`INSERT INTO execution_controller_observations(controller_key, recorded_at, status)
+          SELECT 'history', '2025-06-02T00:00Z'::timestamptz, jsonb_build_object(
+            'last_sequence', n, 'last_pass', '{
+              "closedEntryWindow":{"calendar":{"day":"Monday"}},
+              "entryAbstention":{"result":"SKIPPED"},
+              "positionHold":{"evidence":{"source":{"rows":[1,2]},
+                "portfolio":{"brokerState":{"orders":[{"amount":1.00}]}}}}
+            }'::jsonb)
+          FROM generate_series(1,3) n`
+        yield* migratePostgresSchemaWhere((id) => id >= 292)
+        const history = sql`SELECT observation_id, recorded_at::text, controller_key, replay_controller_status(o)::text
+          FROM execution_controller_observations o ORDER BY observation_id`
+        const before = yield* history
+        expect(before).toHaveLength(4)
+        expect(
+          yield* sql`SELECT count(orders_source_id)::int AS links FROM execution_controller_observations_legacy`,
+        ).toEqual([{ links: 2 }])
+        yield* sql.unsafe(prepare)
+        const batch = sql`CALL public.compact_controller_history('2025-06-02T00:00Z','2025-06-03T00:00Z', 1, 2)`
+        yield* batch
+        expect(yield* sql`SELECT count(*)::int AS n FROM execution_controller_observations_compact`).toEqual([{ n: 2 }])
+        for (const invalid of [
+          sql.unsafe(swap),
+          sql.unsafe(retire),
+          sql`CALL public.compact_controller_history('2025-06-02','2025-06-03',0,1)`,
+          sql`INSERT INTO execution_controller_observations_compact(observation_id, recorded_at, controller_key, status)
+            SELECT observation_id, recorded_at, controller_key, '{}' FROM execution_controller_observations_legacy
+            WHERE recorded_at < '2025-06-02T00:00Z'`,
+          sql`DELETE FROM execution_controller_observations_compact`,
+        ])
+          expect(Exit.isFailure(yield* Effect.exit(invalid))).toBe(true)
+        yield* batch
+        yield* batch
+        yield* sql`CALL public.compact_controller_history('2025-06-01T00:00Z','2025-06-02T00:00Z', 1, 1)`
+        expect(yield* history).toEqual(before)
+        yield* sql`INSERT INTO execution_controller_observations(controller_key, recorded_at, status)
+          VALUES ('history', '2025-06-03T00:00Z', '{"last_pass":{"entryAbstention":{"result":"LATE"}}}'),
+                 ('current', clock_timestamp(), '{}'), ('future', clock_timestamp() + interval '1 year', '{}')`
+        expect(Exit.isFailure(yield* Effect.exit(sql.unsafe(swap)))).toBe(true)
+        yield* sql`CALL public.compact_controller_history('2025-06-03T00:00Z','2025-06-04T00:00Z', 1, 1)`
+        const complete = yield* history
+        yield* sql.unsafe(swap)
+        expect(yield* history).toEqual(complete)
+        expect(
+          yield* sql`SELECT count(*)::int AS passes, count(inserted_xid)::int AS xids,
+          count(orders_source_id)::int AS legacy_links, count(DISTINCT orders_blob_sha256)::int AS arrays,
+          count(calendar_blob_sha256)::int AS calendars, count(entry_abstention_blob_sha256)::int AS skips,
+          count(hold_source_blob_sha256)::int AS sources FROM execution_controller_observations_legacy`,
+        ).toEqual([{ passes: 5, xids: 0, legacy_links: 0, arrays: 1, calendars: 3, skips: 4, sources: 3 }])
+        expect(
+          yield* sql`SELECT count(*)::int AS resolved FROM execution_controller_observations_superseded old
+          JOIN execution_controller_observations o USING (observation_id, recorded_at, controller_key)
+          JOIN execution_controller_order_sources s ON s.controller_key = o.controller_key
+            AND s.orders_sha256 = o.orders_blob_sha256 AND s.observation_id = old.orders_source_id`,
+        ).toEqual([{ resolved: 2 }])
+        for (const mutation of [
+          sql`DELETE FROM execution_controller_observations_superseded`,
+          sql`UPDATE execution_controller_observations_legacy SET status = '{}'`,
+          sql`TRUNCATE execution_controller_observations_legacy`,
+        ])
+          expect(Exit.isFailure(yield* Effect.exit(mutation))).toBe(true)
+        yield* sql.unsafe(retire)
+        expect(yield* sql`SELECT to_regclass('public.execution_controller_observations_superseded') AS old`).toEqual([
+          { old: null },
+        ])
+        expect(yield* history).toEqual(complete)
+        yield* sql`INSERT INTO execution_controller_observations(controller_key, status) VALUES ('after', '{}')`
+        expect(yield* history).toHaveLength(complete.length + 1)
+      }),
+    )
+  }, 30_000)
 
   test('ensure_execution_controller_observation_partition atomically splits already-populated DEFAULT ranges without losing data or mutability guards', async () => {
     await runtime.runPromise(

@@ -116,6 +116,7 @@ test('runtime migration loader preserves the retained controller cutover sequenc
     [293, 'cold_archive_receipts'],
     [294, 'broker_order_versions'],
     [295, 'cycle_evidence_references'],
+    [296, 'compact_controller_status'],
   ])
 })
 
