@@ -543,7 +543,10 @@ describeJevBatchPostgres((postgres) => {
         expect(yield* sql`SELECT request_id FROM jev_evaluation_requests`).toEqual([])
         expect(yield* sql`SELECT request_id FROM jev_staged_dispatch_claims`).toEqual([])
         expect(yield* sql`SELECT batch_id FROM jev_inference_work`).toEqual([])
-        expect(yield* sql`SELECT snapshot_id FROM streaming_snapshot_references`).toEqual([])
+        // The source observation and its manifest were committed before the failed batch admission.
+        expect(yield* sql`SELECT snapshot_id, manifest FROM streaming_snapshot_references`).toEqual([
+          { snapshot_id: plan.snapshotId, manifest: fixture.snapshot.manifest },
+        ])
       }).pipe(atObservation),
     )
   })

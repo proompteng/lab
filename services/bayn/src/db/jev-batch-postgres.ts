@@ -74,7 +74,6 @@ const StoredEvaluationRow = Schema.Struct({
 const OneBatch = Schema.Tuple([Schema.Struct({ batch_id: Sha256Schema })])
 const Matches = Schema.Tuple([Schema.Struct({ matches: Schema.Literal(true) })])
 const InsertedBatchIds = Schema.Array(Schema.Struct({ batch_id: Sha256Schema }))
-const InsertedSnapshotIds = Schema.Array(Schema.Struct({ snapshot_id: Sha256Schema }))
 const InsertedRequestTuples = Schema.Array(
   Schema.Struct({
     request_id: Sha256Schema,
@@ -364,7 +363,7 @@ export const makeJevBatchStore = Effect.gen(function* () {
               WHEN ${pinnedObservationTupleVersion}::text IS NOT NULL
                 AND (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) = ${pinnedObservationTupleVersion}::text
               THEN NULL
-              ELSE observation.payload
+              ELSE candidate_observation_payload(observation.payload)
             END
             FROM intraday_candidate_observations AS observation
             WHERE observation.content_hash = ${plan.observationHash}
@@ -569,32 +568,6 @@ export const makeJevBatchStore = Effect.gen(function* () {
                   (yield* Effect.fromResult(canonicalHashV1Result(source.verified.snapshot.manifest)))
               )
                 return yield* persistError('Deferred inference source differs from its verified live reference')
-              const referenceTable =
-                reference.schemaVersion === 'bayn.simulated-snapshot-reference.v2'
-                  ? 'simulated_snapshot_references'
-                  : 'streaming_snapshot_references'
-              const insertedRef = yield* Schema.decodeUnknownEffect(
-                InsertedSnapshotIds,
-                strictParseOptions,
-              )(
-                yield* sql`INSERT INTO ${sql(referenceTable)} (snapshot_id, schema_version, content_hash, observed_at, manifest)
-                VALUES (${manifest.snapshotId}, ${reference.schemaVersion}, ${manifest.contentHash},
-                  ${manifest.observedAt}::timestamptz, ${sql.json(manifest)})
-                ON CONFLICT (snapshot_id) DO NOTHING RETURNING snapshot_id`,
-              )
-              if (insertedRef.length !== 1 || insertedRef[0]?.snapshot_id !== manifest.snapshotId) {
-                const [match] = yield* Schema.decodeUnknownEffect(
-                  Schema.Tuple([Schema.Struct({ matches: Schema.Boolean })]),
-                  strictParseOptions,
-                )(
-                  yield* sql`SELECT EXISTS (SELECT 1 FROM ${sql(referenceTable)}
-                  WHERE snapshot_id = ${manifest.snapshotId} AND schema_version = ${reference.schemaVersion}
-                    AND content_hash = ${manifest.contentHash} AND observed_at = ${manifest.observedAt}::timestamptz
-                    AND manifest = ${sql.json(manifest)}) AS matches`,
-                )
-                if (!match.matches)
-                  return yield* persistError('Deferred inference reference conflicts with recorded source')
-              }
               const [admittedWork] = yield* Schema.decodeUnknownEffect(
                 Schema.Tuple([
                   Schema.Struct({
@@ -798,7 +771,7 @@ export const makeJevBatchStore = Effect.gen(function* () {
                 WHEN ${pinnedObservationTupleVersion}::text IS NOT NULL
                   AND (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) = ${pinnedObservationTupleVersion}::text
                 THEN NULL
-                ELSE observation.payload
+                ELSE candidate_observation_payload(observation.payload)
               END AS payload,
               (${pinnedObservationTupleVersion}::text IS NOT NULL
                 AND (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) = ${pinnedObservationTupleVersion}::text) AS tuple_matches
@@ -835,17 +808,17 @@ export const makeJevBatchStore = Effect.gen(function* () {
                       AND ${pinnedObservationTupleVersion}::text IS NOT NULL
                       AND (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) = ${pinnedObservationTupleVersion}::text
                     THEN NULL
-                    ELSE observation.payload
+                    ELSE candidate_observation_payload(observation.payload)
                   END AS payload,
                   (observation.content_hash = ${saved.plan.observationHash}
                     AND ${pinnedObservationTupleVersion}::text IS NOT NULL
                     AND (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) = ${pinnedObservationTupleVersion}::text) AS tuple_matches,
                   ARRAY(
                     SELECT candidate.symbol
-                    FROM jsonb_array_elements_text(${jsonbValue('observation.payload', ObservationPayloadPaths.manifestCandidateSymbols)}) AS candidate(symbol)
+                    FROM jsonb_array_elements_text(candidate_manifest(observation.payload)->'candidateSymbols') AS candidate(symbol)
                     WHERE candidate.symbol IN ${sql.in(requested.map((candidate) => candidate.symbol))}
                       AND NOT EXISTS (
-                        SELECT 1 FROM jsonb_array_elements(${jsonbValue('observation.payload', ObservationPayloadPaths.manifestCandidateExclusions)}) AS excluded
+                        SELECT 1 FROM jsonb_array_elements(candidate_manifest(observation.payload)->'candidateExclusions') AS excluded
                         WHERE excluded->>'symbol' = candidate.symbol
                       )
                   ) AS matching_symbols
@@ -1097,7 +1070,7 @@ export const makeJevBatchStore = Effect.gen(function* () {
                 source.manifest
               FROM jev_batch_plans plan
               JOIN intraday_candidate_observations observation ON observation.content_hash=plan.observation_hash
-              CROSS JOIN LATERAL jsonb_to_record(observation.payload) AS source(
+              CROSS JOIN LATERAL jsonb_to_record(candidate_observation_payload(observation.payload)) AS source(
                 "authorityGenerationHash" text, "observedAt" text, manifest jsonb
               )
               WHERE plan.batch_id=${plan.batchId}
@@ -1106,12 +1079,12 @@ export const makeJevBatchStore = Effect.gen(function* () {
                 AND observation.cycle_id=plan.cycle_id AND observation.observed_at=${plan.observedAt}::timestamptz
                 AND ${
                   source === undefined
-                    ? sql`observation.payload=${sql.json(observation)}`
+                    ? sql`candidate_observation_payload(observation.payload)=${sql.json(observation)}`
                     : sql`EXISTS (
                       SELECT 1 FROM jev_inference_work work WHERE work.batch_id=plan.batch_id
                         AND work.claimed_at IS NOT NULL
                         AND work.source_sha256=decode(${source.seal},'hex')
-                        AND sha256(convert_to(observation.payload::text, 'UTF8'))=work.source_sha256
+                        AND sha256(convert_to(candidate_observation_payload(observation.payload)::text, 'UTF8'))=work.source_sha256
                     )`
                 }
                 AND source."authorityGenerationHash"=plan.authority_generation_hash

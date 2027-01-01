@@ -1,3 +1,4 @@
+import { recordDecisionSources } from '../testing/decision-sources.test-support'
 import { legacyReconciliationSchemaVersion } from '../execution/legacy-wire'
 import { readRegisteredFinancialIdentity } from './capital-identity'
 import { registerPairedSystemQualification } from './paired-admission'
@@ -2787,6 +2788,7 @@ postgres('PostgreSQL prospective system qualification', () => {
         yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${document.createdAt} WHERE account_id = ${account}`
         yield* sql.withTransaction(
           Effect.gen(function* () {
+            yield* recordDecisionSources(sql, document)
             yield* sql`INSERT INTO autonomous_cycle_shadow_decisions(cycle_id, schema_version, document, created_at)
             VALUES (${document.bindings.cycleId}, ${document.schemaVersion}, ${sql.json(document)}, ${document.createdAt})`
             yield* sql`UPDATE autonomous_cycles SET snapshot_id = ${document.bindings.snapshotId},
@@ -3870,6 +3872,7 @@ postgres('PostgreSQL prospective system qualification', () => {
         yield* sql`UPDATE simulated_execution_clocks SET observed_at=${entry.createdAt} WHERE account_id=${account}`
         yield* sql.withTransaction(
           Effect.gen(function* () {
+            yield* recordDecisionSources(sql, entry)
             yield* sql`INSERT INTO autonomous_cycle_shadow_decisions(cycle_id,schema_version,document,created_at)
           VALUES (${cycleId},${entry.schemaVersion},${sql.json(entry)},${entry.createdAt})`
             yield* sql`UPDATE autonomous_cycles SET snapshot_id=${entry.bindings.snapshotId},decision_hash=${entry.contentHash},

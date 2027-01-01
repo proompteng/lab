@@ -9,7 +9,6 @@ import { PositiveMicrosSchema } from '../../execution/contracts'
 import type { SimulatedExecutionClock } from '../../intraday-replay/clock'
 
 import { serializeJsonWithCachedFrozenSubtrees } from '../../hash'
-import { createInternalSlot } from '../../internal-brand'
 import { createBoundedLruMap } from '../../lru'
 import { legacyExecutionAuthorityToken } from '../../execution/legacy-wire'
 import { Sha256Schema, StrictNonEmptyStringSchema, strictParseOptions } from '../../schemas'
@@ -64,14 +63,6 @@ type PersistDecisionWithEvidenceFn = (
   options?: PersistDecisionWithEvidenceOptions,
 ) => Effect.Effect<PersistedDecisionWithEvidence, CycleStoreInternalError>
 
-const combinedDecisionPersisterSlot = createInternalSlot<PersistDecisionWithEvidenceFn>(
-  'bayn.cycle.combinedDecisionPersister',
-)
-
-export const getCombinedDecisionPersister = (
-  decisionEvidenceMismatch: CycleQueries['decisionEvidenceMismatch'],
-): PersistDecisionWithEvidenceFn | undefined => combinedDecisionPersisterSlot.get(decisionEvidenceMismatch)
-
 const CombinedDecisionInsertRowsSchema = Schema.Tuple([
   Schema.Struct({
     mismatch: Schema.NullOr(Schema.Enum(DecisionEvidenceMismatch)),
@@ -87,6 +78,7 @@ const decodeCombinedDecisionInsertRows = Schema.decodeUnknownEffect(
 )
 
 export interface CycleQueries {
+  readonly persistDecisionWithEvidence: PersistDecisionWithEvidenceFn
   readonly retainDecisionInput: (
     document: CycleDecisionDocument,
     inputDigest: string | null,
@@ -368,7 +360,7 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
           CASE
             WHEN guard.tuple_matches THEN ${retainedTupleDigest}::text
             WHEN meta.document_digest IS NOT NULL THEN meta.document_digest
-            ELSE encode(sha256(convert_to(document::text, 'UTF8')), 'hex')
+            ELSE encode(sha256(convert_to(cycle_decision_document(document)::text, 'UTF8')), 'hex')
           END AS document_digest,
           NULL::integer AS document_bytes,
           CASE
@@ -410,7 +402,7 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
         WHERE autonomous_cycle_shadow_decisions.cycle_id = ${cycleId}
       )
       SELECT
-        CASE WHEN tuple_matches OR document_digest = ${retained?.digest ?? null} THEN NULL ELSE document END AS document,
+        CASE WHEN tuple_matches OR document_digest = ${retained?.digest ?? null} THEN NULL ELSE cycle_decision_document(document) END AS document,
         CASE WHEN tuple_matches THEN true ELSE COALESCE(document_digest = ${retained?.digest ?? null}, false) END AS matches_retained_document,
         document_digest,
         document_bytes,
@@ -430,7 +422,7 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
           CASE
             WHEN guard.tuple_matches THEN ${retainedTupleDigest}::text
             WHEN meta.document_digest IS NOT NULL THEN meta.document_digest
-            ELSE encode(sha256(convert_to(document::text, 'UTF8')), 'hex')
+            ELSE encode(sha256(convert_to(cycle_decision_document(document)::text, 'UTF8')), 'hex')
           END AS document_digest,
           CASE
             WHEN guard.tuple_matches THEN NULL::integer
@@ -472,7 +464,7 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
         WHERE autonomous_cycle_shadow_decisions.cycle_id = ${cycleId}
       )
       SELECT
-        CASE WHEN tuple_matches OR document_digest = ${retained?.digest ?? null} THEN NULL ELSE document END AS document,
+        CASE WHEN tuple_matches OR document_digest = ${retained?.digest ?? null} THEN NULL ELSE cycle_decision_document(document) END AS document,
         CASE WHEN tuple_matches THEN true ELSE COALESCE(document_digest = ${retained?.digest ?? null}, false) END AS matches_retained_document,
         document_digest,
         document_bytes,
@@ -531,13 +523,13 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
           SELECT
             CASE
               WHEN guard.tuple_matches OR (meta.document_digest IS NOT NULL AND meta.document_bytes IS NOT NULL) THEN NULL
-              ELSE convert_to(document::text, 'UTF8')
+              ELSE convert_to(cycle_decision_document(document)::text, 'UTF8')
             END AS utf8_bytes
         ) AS encoded
         WHERE autonomous_cycle_shadow_decisions.cycle_id = ${cycleId}
       )
       SELECT
-        CASE WHEN tuple_matches OR document_digest = ${retained?.digest ?? null} THEN NULL ELSE document END AS document,
+        CASE WHEN tuple_matches OR document_digest = ${retained?.digest ?? null} THEN NULL ELSE cycle_decision_document(document) END AS document,
         CASE WHEN tuple_matches THEN true ELSE COALESCE(document_digest = ${retained?.digest ?? null}, false) END AS matches_retained_document,
         document_digest,
         document_bytes,
@@ -777,6 +769,8 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
     const executionMarketData = document.bindings.executionMarketData
     const decisionMarketData = document.bindings.decisionMarketData ?? executionMarketData
     const riskContext = document.mode === legacyExecutionAuthorityToken ? document.bindings.riskContext : undefined
+    const generationHash =
+      document.mode === legacyExecutionAuthorityToken ? document.bindings.authorityGenerationHash : null
     const riskState = document.mode === legacyExecutionAuthorityToken ? document.deltaRisk[0]?.facts?.state : undefined
     const riskContextEvidence =
       riskContext === undefined
@@ -1027,6 +1021,9 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
       SELECT 1 FROM intraday_candidate_observations AS observation
       WHERE observation.cycle_id = ${document.bindings.cycleId}
         AND observation.observed_at = ${momentum.observedAt}::timestamptz
+        AND coalesce(observation.portfolio_purpose, observation.payload #>> '{portfolio,purpose}') = 'ENTRY'
+        AND coalesce(observation.authority_generation_hash, observation.payload->>'authorityGenerationHash') = ${generationHash}
+        AND coalesce(observation.manifest_snapshot_id, observation.payload #>> '{manifest,snapshotId}') = ${document.bindings.snapshotId}
         AND CASE
           WHEN observation.inserted_xid IS NOT NULL
             AND observation.xmin <> '2'::xid
@@ -1034,66 +1031,14 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
             AND observation.payload_sha256 IS NOT NULL
           THEN observation.payload_sha256 = pg_catalog.sha256(pg_catalog.convert_to((${momentumObsExpr})::text, 'UTF8'))
             AND observation.account_id = ${document.bindings.accountId}
-          ELSE observation.payload = (${momentumObsExpr})
+          ELSE candidate_observation_payload(observation.payload) = (${momentumObsExpr})
             AND observation.payload #>> '{portfolio,brokerState,account,accountId}' = ${document.bindings.accountId}
         END
     )`
-    const jevPlanExpr =
-      jev === undefined
-        ? undefined
-        : documentJsonbExpr === undefined
-          ? sql`${sql.json(jev.batchPlan)}::jsonb`
-          : sql`(${documentJsonbExpr} #> '{strategyDecision,evidence,batchPlan}')`
-    const jevResultExpr =
-      jev === undefined
-        ? undefined
-        : documentJsonbExpr === undefined
-          ? sql`${sql.json(jev.batchResult)}::jsonb`
-          : sql`(${documentJsonbExpr} #> '{strategyDecision,evidence,batchResult}')`
-    const jevObservationExpr =
-      jev === undefined
-        ? undefined
-        : documentJsonbExpr === undefined
-          ? sql`${sql.json(jev.observation)}::jsonb`
-          : sql`(${documentJsonbExpr} #> '{strategyDecision,evidence,observation}')`
     const jevEvidence =
-      jev === undefined || jevPlanExpr === undefined || jevResultExpr === undefined || jevObservationExpr === undefined
+      jev === undefined
         ? momentumEvidence
-        : sql`EXISTS (
-      SELECT 1 FROM jev_batch_plans AS plan
-      JOIN jev_batch_results AS result USING (batch_id)
-      JOIN intraday_candidate_observations AS observation ON observation.content_hash = plan.observation_hash
-      LEFT JOIN jev_inference_work AS work ON work.batch_id = plan.batch_id
-      WHERE plan.batch_id = ${jev.batchPlan.batchId}
-        AND CASE
-          WHEN plan.inserted_xid IS NOT NULL
-            AND plan.xmin <> '2'::xid
-            AND plan.xmin = plan.inserted_xid::xid
-            AND plan.payload_sha256 IS NOT NULL
-          THEN plan.payload_sha256 = pg_catalog.sha256(pg_catalog.convert_to((${jevPlanExpr})::text, 'UTF8'))
-          ELSE plan.payload = (${jevPlanExpr})
-        END
-        AND result.result_hash = ${jev.batchResult.resultHash}
-        AND CASE
-          WHEN result.inserted_xid IS NOT NULL
-            AND result.xmin <> '2'::xid
-            AND result.xmin = result.inserted_xid::xid
-            AND result.payload_sha256 IS NOT NULL
-          THEN result.payload_sha256 = pg_catalog.sha256(pg_catalog.convert_to((${jevResultExpr})::text, 'UTF8'))
-          ELSE result.payload = (${jevResultExpr})
-        END
-        AND CASE
-          WHEN observation.inserted_xid IS NOT NULL
-            AND observation.xmin <> '2'::xid
-            AND observation.xmin = observation.inserted_xid::xid
-            AND observation.payload_sha256 IS NOT NULL
-          THEN observation.payload_sha256 = pg_catalog.sha256(pg_catalog.convert_to((${jevObservationExpr})::text, 'UTF8'))
-          WHEN observation.inserted_xid IS NULL AND work.source_sha256 IS NOT NULL
-          THEN work.source_sha256 = pg_catalog.sha256(pg_catalog.convert_to((${jevObservationExpr})::text, 'UTF8'))
-          ELSE observation.payload = (${jevObservationExpr})
-        END
-        AND plan.cycle_id = ${document.bindings.cycleId}
-    )`
+        : sql`decision_batch_matches(${documentJsonbExpr ?? sql`${sql.json(document)}::jsonb`})`
     return sql`CASE
         WHEN reconciliation.reconciliation_id IS NULL THEN ${DecisionEvidenceMismatch.Reconciliation}::text
         WHEN NOT coalesce(${snapshotEvidence}, false) THEN ${DecisionEvidenceMismatch.DecisionMarketData}::text
@@ -1129,126 +1074,7 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
     const foldedPricingRef = options?.foldedPricingSnapshotReference
     const pricingManifestJson =
       foldedPricingRef === undefined ? undefined : serializeJsonWithCachedFrozenSubtrees(foldedPricingRef.manifest).json
-    const query =
-      foldedRef === undefined && foldedPricingRef === undefined
-        ? sql<Record<string, unknown>>`
-            WITH decision_input AS MATERIALIZED (
-              SELECT ${documentJson}::jsonb AS document
-            ), evidence_check AS MATERIALIZED (
-              SELECT ${buildDecisionEvidenceMismatchCase(document, sql`decision_input.document`)} AS mismatch
-              FROM decision_input
-              LEFT JOIN reconciliations AS reconciliation
-                ON reconciliation.reconciliation_id = ${document.bindings.reconciliationId}
-                AND reconciliation.account_id = ${document.bindings.accountId}
-                AND reconciliation.expected_hash = ${document.bindings.planningBrokerStateHash}
-                AND reconciliation.observed_hash = ${document.bindings.planningBrokerStateHash}
-                AND reconciliation.content_hash = ${document.bindings.reconciliationHash}
-                AND reconciliation.status = 'EXACT'
-                AND reconciliation.reconciled_at <= ${document.createdAt}
-            ), inserted AS (
-              INSERT INTO autonomous_cycle_shadow_decisions (
-                cycle_id,
-                schema_version,
-                document,
-                created_at
-              ) SELECT
-                ${cycleId},
-                ${document.schemaVersion},
-                decision_input.document,
-                ${document.createdAt}
-              FROM decision_input
-              JOIN evidence_check ON evidence_check.mismatch IS NULL
-              RETURNING
-                decision_hash,
-                tableoid::text || ':' ||
-                pg_relation_filenode(tableoid)::text || ':' ||
-                ctid::text || ':' ||
-                xmin::text || ':' ||
-                cmin::text AS tuple_version
-            )
-            SELECT
-              evidence_check.mismatch,
-              inserted.decision_hash,
-              inserted.tuple_version
-            FROM evidence_check
-            LEFT JOIN inserted ON true
-          `
-        : foldedRef !== undefined && foldedPricingRef === undefined
-          ? sql<Record<string, unknown>>`
-            WITH decision_input AS MATERIALIZED (
-              SELECT ${documentJson}::jsonb AS document
-            ), snapshot_ref_inserted AS (
-              INSERT INTO streaming_snapshot_references (
-                snapshot_id, schema_version, content_hash, observed_at, manifest
-              )
-              SELECT
-                ${foldedRef.manifest.snapshotId},
-                ${foldedRef.schemaVersion},
-                ${foldedRef.manifest.contentHash},
-                ${foldedRef.manifest.observedAt}::timestamptz,
-                decision_input.document #> '{strategyDecision,evidence,observation,manifest}'
-              FROM decision_input
-              ON CONFLICT (snapshot_id) DO NOTHING
-              RETURNING snapshot_id
-            ), snapshot_ref_check AS MATERIALIZED (
-              SELECT
-                CASE
-                  WHEN EXISTS (SELECT 1 FROM snapshot_ref_inserted WHERE snapshot_id = ${foldedRef.manifest.snapshotId}) THEN true
-                  ELSE EXISTS (
-                    SELECT 1
-                    FROM streaming_snapshot_references AS reference
-                    CROSS JOIN decision_input
-                    WHERE reference.snapshot_id = ${foldedRef.manifest.snapshotId}
-                      AND reference.schema_version = ${foldedRef.schemaVersion}
-                      AND reference.content_hash = ${foldedRef.manifest.contentHash}
-                      AND reference.observed_at = ${foldedRef.manifest.observedAt}::timestamptz
-                      AND reference.manifest = (decision_input.document #> '{strategyDecision,evidence,observation,manifest}')
-                  )
-                END AS matched
-            ), evidence_check AS MATERIALIZED (
-              SELECT ${buildDecisionEvidenceMismatchCase(document, sql`decision_input.document`, foldedRef.manifest.snapshotId)} AS mismatch
-              FROM decision_input
-              CROSS JOIN snapshot_ref_check
-              LEFT JOIN reconciliations AS reconciliation
-                ON reconciliation.reconciliation_id = ${document.bindings.reconciliationId}
-                AND reconciliation.account_id = ${document.bindings.accountId}
-                AND reconciliation.expected_hash = ${document.bindings.planningBrokerStateHash}
-                AND reconciliation.observed_hash = ${document.bindings.planningBrokerStateHash}
-                AND reconciliation.content_hash = ${document.bindings.reconciliationHash}
-                AND reconciliation.status = 'EXACT'
-                AND reconciliation.reconciled_at <= ${document.createdAt}
-            ), inserted AS (
-              INSERT INTO autonomous_cycle_shadow_decisions (
-                cycle_id,
-                schema_version,
-                document,
-                created_at
-              ) SELECT
-                ${cycleId},
-                ${document.schemaVersion},
-                decision_input.document,
-                ${document.createdAt}
-              FROM decision_input
-              JOIN evidence_check ON evidence_check.mismatch IS NULL
-              JOIN snapshot_ref_check ON snapshot_ref_check.matched
-              RETURNING
-                decision_hash,
-                tableoid::text || ':' ||
-                pg_relation_filenode(tableoid)::text || ':' ||
-                ctid::text || ':' ||
-                xmin::text || ':' ||
-                cmin::text AS tuple_version
-            )
-            SELECT
-              evidence_check.mismatch,
-              inserted.decision_hash,
-              inserted.tuple_version,
-              snapshot_ref_check.matched AS snapshot_ref_matched
-            FROM evidence_check
-            CROSS JOIN snapshot_ref_check
-            LEFT JOIN inserted ON true
-          `
-          : sql<Record<string, unknown>>`
+    const query = sql<Record<string, unknown>>`
             WITH decision_input AS MATERIALIZED (
               SELECT ${documentJson}::jsonb AS document
             )${
@@ -1381,8 +1207,6 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
     )
   }
 
-  combinedDecisionPersisterSlot.attach(decisionEvidenceMismatch, persistDecisionWithEvidence)
-
   const executionCompletionEvidenceMatches: CycleQueries['executionCompletionEvidenceMatches'] = (
     document,
     observedAt,
@@ -1417,6 +1241,7 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
     selectOldestUnfinishedCycle,
     selectUnfinishedCycles,
     decisionEvidenceMismatch,
+    persistDecisionWithEvidence,
     executionCompletionEvidenceMatches,
     executionGenerationIsSuperseded,
   }

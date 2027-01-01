@@ -207,7 +207,7 @@ export const requireJevCandidateObservations = (
           source.manifest->'candidateSymbols' AS candidate_symbols,
           source.manifest->'candidateExclusions' AS candidate_exclusions
         FROM intraday_candidate_observations AS observation
-        CROSS JOIN LATERAL jsonb_to_record(observation.payload) AS source(
+        CROSS JOIN LATERAL jsonb_to_record(candidate_observation_payload(observation.payload)) AS source(
           "authorityGenerationHash" text, "observedAt" text, manifest jsonb
         )
         WHERE ${scope}
@@ -244,7 +244,7 @@ export const requireJevCandidateObservations = (
       )(
         yield* sql`
           WITH ${matchedObservations}
-          SELECT observation.content_hash, observation.payload, matched.matching_request_ids
+          SELECT observation.content_hash, candidate_observation_payload(observation.payload) AS payload, matched.matching_request_ids
           FROM matched JOIN intraday_candidate_observations AS observation USING (content_hash)
           ORDER BY observation.content_hash COLLATE "C"
         `,
@@ -278,7 +278,7 @@ export const requireJevCandidateObservations = (
                   AND observation.content_hash = ${singleSealHash}::text
                   AND (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) = ${singleSealTupleVersion}::text
                 THEN ${singleSealDigest}::text
-                ELSE encode(sha256(convert_to(observation.payload::text, 'UTF8')), 'hex')
+                ELSE encode(sha256(convert_to(candidate_observation_payload(observation.payload)::text, 'UTF8')), 'hex')
               END AS pg_sha256
             FROM matched
             JOIN intraday_candidate_observations AS observation USING (content_hash)
@@ -289,7 +289,7 @@ export const requireJevCandidateObservations = (
                 AND observation.content_hash = ${singleSealHash}::text
                 AND observation.pg_sha256 = ${singleSealDigest}::text
               THEN NULL
-              ELSE observation.payload
+              ELSE candidate_observation_payload(observation.payload)
             END AS payload,
             observation.pg_sha256 AS observation_pg_sha256,
             observation.observation_tuple_version,

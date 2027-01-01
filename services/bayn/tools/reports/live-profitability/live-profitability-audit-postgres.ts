@@ -277,7 +277,7 @@ const decisionIdentity = ({ source, key, cycle_id, decision_hash, created_at }: 
 
 const readDecisionBatch = (sql: PgClient.PgClient, refs: readonly (typeof DecisionRef.Type)[]) =>
   sql`
-    SELECT 'entry' AS source,cycle_id AS key,cycle_id,decision_hash,created_at,document::text AS document_json
+    SELECT 'entry' AS source,cycle_id AS key,cycle_id,decision_hash,created_at,cycle_decision_document(document)::text AS document_json
     FROM autonomous_cycle_shadow_decisions
     WHERE cycle_id=ANY(${refs.filter(({ source }) => source === 'entry').map(({ key }) => key)}::text[])
     UNION ALL

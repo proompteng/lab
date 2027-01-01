@@ -1,3 +1,4 @@
+import { recordDecisionSources } from './testing/decision-sources.test-support'
 import { equityRiskParityMode } from './jev/v47-equity-policy'
 import { usesTimedAlphaFilter } from './jev/protocol-features'
 import {
@@ -729,15 +730,6 @@ describe('intraday shadow decision', () => {
                 const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, args)
                 const [query, parameters] = statement.compile()
                 if (query === 'clock_timestamp()') return statement
-                if (query.includes('INSERT INTO autonomous_cycle_shadow_decisions'))
-                  return Effect.succeed([
-                    {
-                      decision_hash: persisted.contentHash,
-                      tuple_version: '1:1:(0,1):1:0',
-                      document_digest: digest,
-                      document_bytes: Buffer.byteLength(JSON.stringify(stored), 'utf8'),
-                    },
-                  ])
                 if (query.includes('UPDATE autonomous_cycles')) {
                   const c = input.cycle
                   return Effect.succeed([
@@ -785,7 +777,7 @@ describe('intraday shadow decision', () => {
                 }
                 if (missing) return Effect.succeed([])
                 const currentDigest = sha256(JSON.stringify(stored))
-                const matches = parameters.at(-1) === currentDigest
+                const matches = parameters.includes('1:1:(0,1):1:0') && digest === currentDigest
                 matchedReads.push(matches)
                 return Effect.succeed([
                   {
@@ -805,7 +797,13 @@ describe('intraday shadow decision', () => {
               sql,
               {
                 ...queries,
-                decisionEvidenceMismatch: () => Effect.succeed(null),
+                persistDecisionWithEvidence: () =>
+                  Effect.succeed({
+                    decisionHash: persisted.contentHash,
+                    tupleVersion: '1:1:(0,1):1:0',
+                    documentBytes: Buffer.byteLength(JSON.stringify(stored), 'utf8'),
+                    mismatch: null,
+                  }),
               },
               {
                 readLocked: () => Effect.succeed(input.cycle),
@@ -1108,7 +1106,7 @@ describe('intraday shadow decision', () => {
               const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, args)
               const [query, parameters] = statement.compile()
               if (query === 'clock_timestamp()') return statement
-              expect(query).toContain("sha256(convert_to(document::text, 'UTF8'))")
+              expect(query).toContain("sha256(convert_to(cycle_decision_document(document)::text, 'UTF8'))")
               expect(query).toContain('paper_cycle_completion_evidence_matches')
               expect(query).toContain('paper_cycle_generation_is_superseded')
               const supplied = parameters.at(-1)
@@ -1465,6 +1463,7 @@ describe('intraday shadow decision', () => {
           const cycles = yield* makeCycleStore()
           yield* cycles.acquire(value(makeCycleDraft(input.cycle.identity, input.cycle.window)), input.cycle.createdAt)
           yield* cycles.activate(input.cycle.identity.cycleId, input.cycle.updatedAt)
+          yield* recordDecisionSources(sql, document)
           const expire = sql`UPDATE simulated_execution_clocks SET observed_at = ${expiredAt}
             WHERE account_id = ${input.cycle.identity.accountId}`
           // Exercise the migrated row and deferred guards with a complete decoded document,
@@ -1576,29 +1575,9 @@ describe('intraday shadow decision', () => {
           cash_micros, long_market_value_micros, short_market_value_micros, equity_micros, as_of)
           VALUES (${hash('a')}, 'bayn.paper-valuation.v1', ${accountId}, ${hash('b')},
           ${riskContext.dayStartEquityMicros}, 0, 0, ${riskContext.dayStartEquityMicros}, ${reconciliation.reconciledAt})`
-          const marketData = document.bindings.executionMarketData
-          if (marketData?.schemaVersion !== 'bayn.execution-market-data-binding.v3')
-            throw new Error('missing streaming fixture binding')
-          yield* sql`INSERT INTO streaming_snapshot_references (snapshot_id, schema_version, content_hash, observed_at, manifest)
-          VALUES (${marketData.snapshotId}, 'bayn.streaming-snapshot-reference.v1', ${marketData.contentHash},
-          ${marketData.observedAt}, ${sql.json({
-            schemaVersion: 'bayn.streaming-market-snapshot.v1',
-            streaming: { schemaVersion: 'bayn.streaming-input-cut.v1' },
-            snapshotId: marketData.snapshotId,
-            contentHash: marketData.contentHash,
-            observedAt: marketData.observedAt,
-          })})`
           const store = yield* makeCycleStore()
           yield* store.acquire(value(makeCycleDraft(input.cycle.identity, input.cycle.window)), input.cycle.createdAt)
-          if (document.strategyDecision?.schemaVersion !== 'bayn.jev-entry-target.v7')
-            throw new Error('missing Jev evidence')
-          const { observation, batchPlan, batchResult } = document.strategyDecision.evidence
-          yield* sql`INSERT INTO intraday_candidate_observations (content_hash, cycle_id, observed_at, payload)
-            VALUES (${batchPlan.observationHash}, ${batchPlan.cycleId}, ${observation.observedAt}, ${sql.json(observation)})`
-          yield* sql`INSERT INTO jev_batch_plans (batch_id, cycle_id, authority_generation_hash, observation_hash, payload)
-            VALUES (${batchPlan.batchId}, ${batchPlan.cycleId}, ${batchPlan.authorityGenerationHash}, ${batchPlan.observationHash}, ${sql.json(batchPlan)})`
-          yield* sql`INSERT INTO jev_batch_results (batch_id, result_hash, payload)
-            VALUES (${batchPlan.batchId}, ${batchResult.resultHash}, ${sql.json(batchResult)})`
+          yield* recordDecisionSources(sql, document)
           const queries = makeCycleQueries(sql)
           expect(yield* queries.decisionEvidenceMismatch(document)).toBeNull()
           const { contentHash: _contentHash, ...material } = document
@@ -1657,6 +1636,7 @@ describe('intraday shadow decision', () => {
               VALUES (${input.cycle.identity.accountId}, ${hash('e')}, ${document.createdAt})`
           yield* cycles.acquire(value(makeCycleDraft(input.cycle.identity, input.cycle.window)), input.cycle.createdAt)
           yield* cycles.activate(input.cycle.identity.cycleId, input.cycle.updatedAt)
+          yield* recordDecisionSources(sql, document)
           const boundReads: ReadonlyArray<Record<string, unknown>>[] = []
           const bindingSql = new Proxy(sql, {
             apply(target, receiver, args) {
@@ -1673,7 +1653,21 @@ describe('intraday shadow decision', () => {
             bindingSql,
             {
               ...boundQueries,
-              decisionEvidenceMismatch: () => Effect.succeed(null),
+              persistDecisionWithEvidence: (cycleId, input) =>
+                Effect.gen(function* () {
+                  const [row] = yield* sql<{
+                    version: string
+                  }>`INSERT INTO autonomous_cycle_shadow_decisions (cycle_id,schema_version,document,created_at)
+                  VALUES (${cycleId},${input.schemaVersion},${sql.json(input)},${input.createdAt})
+                  RETURNING tableoid::text || ':' || pg_relation_filenode(tableoid)::text || ':' ||
+                    ctid::text || ':' || xmin::text || ':' || cmin::text AS version`
+                  return {
+                    decisionHash: input.contentHash,
+                    tupleVersion: row!.version,
+                    documentBytes: Buffer.byteLength(JSON.stringify(input)),
+                    mismatch: null,
+                  }
+                }),
             },
             makeCycleMutationPrimitives(bindingSql, boundQueries),
           )

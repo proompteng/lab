@@ -3,9 +3,10 @@ import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Layer, ManagedRuntime, Queue, Redacted, Result } from 'effect'
 
+import { compactCycleEvidencePage } from '../../tools/operations/compact-cycle-evidence'
 import jevDirectMetadataColumns from '../../migrations/0291_jev_direct_metadata_columns'
 import { DecisionEvidenceMismatch } from '../cycle/store/model'
-import { getCombinedDecisionPersister, makeCycleQueries } from '../cycle/store/queries'
+import { makeCycleQueries } from '../cycle/store/queries'
 import { BrokerEnvironment } from '../broker/identity'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { makeInferenceExpenseQuote } from '../inference-expense'
@@ -498,6 +499,95 @@ describePostgres('Wave 19C direct JEV base-table metadata columns and zero-TOAST
     await template?.dispose()
   })
 
+  test('0295 verifies and compacts pre-0291 evidence by key without rewriting history on startup or inventing xids', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* resetAndMigratePostgresSchemaWhere((id) => id <= 290)
+        yield* seedAuthorityAndCycle(sql, sharedBundle)
+        yield* insertAllSixV60Tables(sql, sharedBundle, { includeWork: true })
+        const { doc } = sharedBundle
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`INSERT INTO autonomous_cycle_shadow_decisions(cycle_id,schema_version,document,created_at)
+            VALUES (${doc.bindings.cycleId},${doc.schemaVersion},${sql.json(doc)},${doc.createdAt})`
+            yield* sql`UPDATE autonomous_cycles SET snapshot_id = ${doc.bindings.snapshotId},
+              decision_hash = ${doc.contentHash}, state_version = state_version + 1, updated_at = ${doc.createdAt}
+              WHERE cycle_id = ${doc.bindings.cycleId}`
+          }),
+        )
+        yield* postgresMigrations
+        const [old] =
+          yield* sql`SELECT observation_hash, batch_id, document #>> '{strategyDecision,evidence,batchPlan,batchId}' AS batch
+          FROM autonomous_cycle_shadow_decisions`
+        expect(old).toEqual({ observation_hash: null, batch_id: null, batch: sharedBundle.batch.plan.batchId })
+        for (const source of [...BASE_TABLES, 'autonomous_cycle_shadow_decisions'] as const) {
+          const highWater = 'f'.repeat(64)
+          const first = yield* compactCycleEvidencePage(sql, source, '', highWater, 8, false)
+          expect(first.verified).toBeGreaterThan(0)
+          expect(first.changed).toBe(0)
+          if (source === 'jev_evaluation_requests') {
+            const page = yield* compactCycleEvidencePage(sql, source, '', highWater, 1, false)
+            const resumed = yield* compactCycleEvidencePage(sql, source, page.next, highWater, 8, false, page.digest)
+            expect(page.verified + resumed.verified).toBe(first.verified)
+            expect(resumed.digest).toBe(first.digest)
+          }
+          const applied = yield* compactCycleEvidencePage(sql, source, '', highWater, 8, true)
+          expect(applied.changed).toBe(first.verified)
+          expect(applied.next).toBe(first.next)
+          expect(applied.digest).toBe(first.digest)
+          if (source === 'intraday_candidate_observations' || source === 'autonomous_cycle_shadow_decisions')
+            expect(applied.afterBytes).toBeLessThan(applied.beforeBytes)
+          const retry = yield* compactCycleEvidencePage(sql, source, '', highWater, 8, true)
+          expect(retry.changed).toBe(0)
+          expect(retry.digest).toBe(first.digest)
+          if (source !== 'autonomous_cycle_shadow_decisions') {
+            const [row] = yield* sql`SELECT bool_and(inserted_xid IS NULL) AS unknown FROM ${sql(source)}`
+            expect(row).toEqual({ unknown: true })
+          }
+        }
+        const [restored] =
+          yield* sql`SELECT cycle_decision_document(document)::text = ${sql.json(doc)}::jsonb::text AS exact,
+           observation_hash, batch_id, (document #> '{strategyDecision,evidence}') ?| ARRAY['observation','batchPlan','batchResult'] AS duplicate
+          FROM autonomous_cycle_shadow_decisions`
+        expect(restored).toEqual({
+          exact: true,
+          duplicate: false,
+          observation_hash: sharedBundle.batch.plan.observationHash,
+          batch_id: sharedBundle.batch.plan.batchId,
+        })
+        const rejected = yield* Effect.result(sql`UPDATE intraday_candidate_observations SET payload = '{}'`)
+        expect(Result.isFailure(rejected)).toBe(true)
+      }),
+    )
+  }, 60_000)
+
+  test('0295 rejects expired, cross-account or wrong-generation batches and preserves grandfathered metadata', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* resetAndMigratePostgresSchemaWhere((id) => id <= 290)
+        yield* seedAuthorityAndCycle(sql, sharedBundle)
+        yield* insertAllSixV60Tables(sql, sharedBundle)
+        yield* postgresMigrations
+        const { doc, batch } = sharedBundle
+        const [checked] = yield* sql`WITH original AS (SELECT ${sql.json(doc)}::jsonb AS body)
+        SELECT decision_batch_matches(body) AS valid,
+          decision_batch_matches(jsonb_set(body,'{createdAt}',to_jsonb(${batch.plan.expiresAt}::text))) AS expired,
+          decision_batch_matches(jsonb_set(body,'{bindings,accountId}','"other"')) AS wrong_account,
+          decision_batch_matches(jsonb_set(body,'{bindings,authorityGenerationHash}','"other"')) AS wrong_generation
+        FROM original`
+        expect(checked).toEqual({ valid: true, expired: false, wrong_account: false, wrong_generation: false })
+        yield* sql`ALTER TABLE jev_batch_plans ADD CONSTRAINT newer_schema CHECK(payload->>'schemaVersion' = 'future') NOT VALID`
+        const result = yield* compactCycleEvidencePage(sql, 'jev_batch_plans', '', 'f'.repeat(64), 1, true)
+        expect(result).toMatchObject({ changed: 0, verified: 1, retained: 1 })
+        expect(yield* sql`SELECT payload_sha256, inserted_xid FROM jev_batch_plans`).toEqual([
+          { payload_sha256: null, inserted_xid: null },
+        ])
+      }),
+    )
+  }, 60_000)
+
   test('migration 0291 adds direct nullable columns with zero sidecar tables, zero relfilenode rewrite, and populates all 6 tables via BEFORE INSERT', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
@@ -760,7 +850,7 @@ describePostgres('Wave 19C direct JEV base-table metadata columns and zero-TOAST
             RETURNING source_sha256
           )
           SELECT
-            (inserted.source_sha256 = pg_catalog.sha256(pg_catalog.convert_to(o.payload::text, 'UTF8'))) AS work_matches_live,
+            (inserted.source_sha256 = pg_catalog.sha256(pg_catalog.convert_to(candidate_observation_payload(o.payload)::text, 'UTF8'))) AS work_matches_live,
             (inserted.source_sha256 = o.payload_sha256) AS work_matches_stale,
             (o.xmin <> o.inserted_xid::xid) AS xid_tripped
           FROM inserted
@@ -831,7 +921,7 @@ describePostgres('Wave 19C direct JEV base-table metadata columns and zero-TOAST
           yield* seedAuthorityAndCycle(sql, sharedBundle)
           yield* insertAllSixV60Tables(sql, sharedBundle, { includeWork: true })
           const queries = makeCycleQueries(sql)
-          const persistDecisionWithEvidence = getCombinedDecisionPersister(queries.decisionEvidenceMismatch)!
+          const persistDecisionWithEvidence = queries.persistDecisionWithEvidence
           expect(yield* queries.decisionEvidenceMismatch(doc)).toBeNull()
 
           yield* sql.unsafe(`ALTER TABLE ${tableToTamper} DISABLE TRIGGER USER`)
@@ -949,7 +1039,7 @@ describePostgres('Wave 19C direct JEV base-table metadata columns and zero-TOAST
             (SELECT bool_and(xmin <> inserted_xid::xid) FROM jev_evaluation_requests) AS req_subxid,
             (SELECT bool_and(xmin <> inserted_xid::xid) FROM jev_inference_handoffs) AS handoff_subxid,
             (SELECT bool_and(xmin <> inserted_xid::xid) FROM jev_evaluation_receipts) AS receipt_subxid,
-            (SELECT w.source_sha256 = pg_catalog.sha256(pg_catalog.convert_to(o.payload::text, 'UTF8'))
+            (SELECT w.source_sha256 = pg_catalog.sha256(pg_catalog.convert_to(candidate_observation_payload(o.payload)::text, 'UTF8'))
               FROM jev_inference_work w
               JOIN jev_batch_plans p USING (batch_id)
               JOIN intraday_candidate_observations o ON o.content_hash = p.observation_hash
@@ -967,7 +1057,7 @@ describePostgres('Wave 19C direct JEV base-table metadata columns and zero-TOAST
 
         // All downstream paths must succeed seamlessly via payload fallback.
         const queries = makeCycleQueries(sql)
-        const persistDecisionWithEvidence = getCombinedDecisionPersister(queries.decisionEvidenceMismatch)!
+        const persistDecisionWithEvidence = queries.persistDecisionWithEvidence
         expect(yield* queries.decisionEvidenceMismatch(sharedBundle.doc)).toBeNull()
         const persisted = yield* sql.withTransaction(
           Effect.gen(function* () {
@@ -985,6 +1075,23 @@ describePostgres('Wave 19C direct JEV base-table metadata columns and zero-TOAST
         )
         expect(persisted.mismatch).toBeNull()
         expect(persisted.decisionHash).toBe(sharedBundle.doc.contentHash)
+
+        const [evidence] = yield* sql`
+          SELECT cycle_decision_document(d.document)::text = ${sql.json(sharedBundle.doc)}::jsonb::text AS exact,
+            NOT (d.document #> '{strategyDecision,evidence}') ?| ARRAY['observation','batchPlan','batchResult'] AS compact,
+            o.payload #>> '{manifest,schemaVersion}' AS marker,
+            m.document_digest = encode(sha256(convert_to(cycle_decision_document(d.document)::text, 'UTF8')), 'hex') AS sealed,
+            d.batch_id = ${plan.batchId} AND d.observation_hash = ${plan.observationHash} AS linked
+          FROM autonomous_cycle_shadow_decisions d JOIN intraday_candidate_observations o ON o.content_hash=d.observation_hash
+          JOIN execution_shadow_decision_metadata m ON m.cycle_id=d.cycle_id AND m.decision_hash=d.decision_hash
+          WHERE d.cycle_id = ${sharedBundle.doc.bindings.cycleId}`
+        expect(evidence).toEqual({
+          exact: true,
+          compact: true,
+          marker: 'bayn.candidate-manifest-ref.v1',
+          sealed: true,
+          linked: true,
+        })
 
         const firstResolved = sharedBundle.batch.batchResult.candidates.find(
           (c) => c.status === JevCandidateResultStatus.Resolved,
@@ -1170,7 +1277,7 @@ describePostgres('Wave 19C direct JEV base-table metadata columns and zero-TOAST
 
           // Measure TOAST accesses during decisionEvidenceMismatch AND persistDecisionWithEvidence!
           const queries = makeCycleQueries(sql)
-          const persistDecisionWithEvidence = getCombinedDecisionPersister(queries.decisionEvidenceMismatch)!
+          const persistDecisionWithEvidence = queries.persistDecisionWithEvidence
 
           const beforeMismatch = yield* readToastBlockTotals(sql, [
             'intraday_candidate_observations',

@@ -628,7 +628,7 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             LIMIT 1
           ),
           observed_decision_row AS (
-            SELECT decision.cycle_id, decision.created_at, decision.document
+            SELECT decision.cycle_id, decision.created_at, cycle_decision_document(decision.document) AS document
             FROM autonomous_cycle_shadow_decisions AS decision
             JOIN observed_cycle AS cycle ON cycle.cycle_id = decision.cycle_id
             WHERE NOT EXISTS (SELECT 1 FROM observed_decision_meta)

@@ -49,7 +49,7 @@ export const alphaDecisionQuery = (
     ORDER BY reconciliation.reconciled_at DESC, reconciliation.reconciliation_id COLLATE "C" DESC
     LIMIT 1
   )
-  SELECT cycle.cycle_id, decision.decision_hash, decision.document::text AS document_json,
+  SELECT cycle.cycle_id, decision.decision_hash, cycle_decision_document(decision.document)::text AS document_json,
     decision.created_at, cycle.account_id, generation.generation_hash AS authority_generation_hash,
     cycle.qualification_run_id, cycle.strategy_protocol_hash, generation.risk_policy_hash,
     cycle.execution_session_date::text AS session_date, cycle.state AS cycle_state, cycle.terminal_at,
