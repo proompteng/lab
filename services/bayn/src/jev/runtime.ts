@@ -122,6 +122,7 @@ import {
   executionMarketDataBinding,
   loadIntradaySnapshot,
 } from '../observe-composition/intraday-market-data'
+import { retainVerifiedExecutionMarketDataRows } from '../shadow-decision-contract/market-data-binding'
 import type { EntryQuoteFreshness } from '../risk'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import { withObservedStage } from '../telemetry'
@@ -1877,10 +1878,13 @@ export const compileJevEntry = (
       ...(dedicated
         ? {
             decisionMarketData: yield* executionMarketDataBinding(decisionSnapshot),
-            executionMarketDataRows: {
-              ...(yield* persistIntradayRecordRows(pricingSnapshot)),
-              ...(Object.keys(pricingBuckets).length === 0 ? {} : { trailing5sTradeBuckets: pricingBuckets }),
-            },
+            executionMarketDataRows: retainVerifiedExecutionMarketDataRows(
+              {
+                ...(yield* persistIntradayRecordRows(pricingSnapshot)),
+                ...(Object.keys(pricingBuckets).length === 0 ? {} : { trailing5sTradeBuckets: pricingBuckets }),
+              },
+              pricingSnapshot,
+            ),
           }
         : {}),
       executionMarketData: yield* executionMarketDataBinding(pricingSnapshot),

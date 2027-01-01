@@ -623,9 +623,9 @@ export const makeRecoveryFirstCycleDriverEffect = (
       Effect.map((advanced): RecoveryFirstCycleAdvance => advanced),
       Effect.tap((advanced) => {
         const result = 'result' in advanced ? advanced.result : undefined
-        // Only an unbound source wait or an unbound unused-entry expiry handoff may reuse a flat,
-        // exact preflight after its next wake. Every mutation, bound cycle, authority block, failure,
-        // or other recovery path discards it.
+        // Only an unbound source wait, an unbound unused-entry expiry handoff, or a passive held
+        // position wait may retain an exact preflight for unchanged-cut revalidation on the next wake.
+        // Every mutation, active recovery wait, authority block, failure, or other recovery path discards it.
         const retainUnboundSourceWait =
           result?.outcome === 'RECOVERED' &&
           result.action === 'WAITING' &&
@@ -651,7 +651,15 @@ export const makeRecoveryFirstCycleDriverEffect = (
           result.cycle.terminalReason === CycleTerminalReason.UnusedEntryExpired &&
           result.cycle.bindings.snapshotId === undefined &&
           result.cycle.bindings.decisionHash === undefined
-        if (advanced.observation.result !== 'FAILURE' && (retainUnboundSourceWait || retainUnboundExpiredHandoff))
+        const retainPassiveHeldWait =
+          result?.outcome === 'RECOVERED' &&
+          result.action === 'WAITING' &&
+          result.waitReason === 'JEV_POSITION_HELD' &&
+          result.cycle.state === CycleState.Active
+        if (
+          advanced.observation.result !== 'FAILURE' &&
+          (retainUnboundSourceWait || retainUnboundExpiredHandoff || retainPassiveHeldWait)
+        )
           return Effect.void
         return Ref.update(cadence, ({ lastResult: _lastResult, ...state }) => state)
       }),

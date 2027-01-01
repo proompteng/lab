@@ -3,7 +3,7 @@ import { Result, Schema } from 'effect'
 import { PositiveMicrosSchema } from '../execution/contracts'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
-import { createInternalFlag } from '../internal-brand'
+import { createInternalFlag, createInternalSlot } from '../internal-brand'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import {
   SimulatedSnapshotEvidenceSchema,
@@ -14,10 +14,11 @@ import {
   SnapshotManifestFields as ExecutionMarketDataBindingFields,
 } from '../market-data/streaming/manifest-schema'
 import { reproduceSimulatedSnapshot, reproduceStreamingSnapshot } from '../market-data/streaming/replay'
-import type {
-  SimulatedMarketSnapshot,
-  StrategyMarketSnapshot,
-  StreamingMarketSnapshot,
+import {
+  isOwnedMarketSnapshot,
+  type SimulatedMarketSnapshot,
+  type StrategyMarketSnapshot,
+  type StreamingMarketSnapshot,
 } from '../market-data/streaming/snapshot'
 import { isContinuousMarket, marketHoursAreCanonical } from '../market-hours'
 import { IsoDateSchema, Sha256Schema, SignedMicrosSchema, SymbolSchema, UtcInstantSchema } from '../schemas'
@@ -279,6 +280,29 @@ export const markOwnedExecutionMarketDataBinding = <A extends ExecutionMarketDat
 
 export const isOwnedExecutionMarketDataBinding = (value: unknown): value is ExecutionMarketDataBinding =>
   isFrozenEvidence(value) && ownedExecutionMarketDataBindingFlag.has(value)
+
+const verifiedExecutionMarketDataRowsSnapshotSlot = createInternalSlot<StrategyMarketSnapshot>(
+  'bayn.marketData.verifiedExecutionMarketDataRowsSnapshot',
+)
+
+/**
+ * Retains the verified owned pricing snapshot alongside its exact persisted executionMarketDataRows
+ * without altering the rows' enumerable JSON shape. Requires an owned snapshot and freezes the rows.
+ */
+export const retainVerifiedExecutionMarketDataRows = <A extends object>(
+  rows: A,
+  snapshot: StrategyMarketSnapshot,
+): A => {
+  if (!isOwnedMarketSnapshot(snapshot)) return rows
+  const existing = verifiedExecutionMarketDataRowsSnapshotSlot.get(rows)
+  if (existing === snapshot && isFrozenEvidence(rows)) return rows
+  const target = Object.isExtensible(rows) ? rows : ({ ...rows } as A)
+  verifiedExecutionMarketDataRowsSnapshotSlot.attach(target, snapshot)
+  return freezeEvidence(target)
+}
+
+export const verifiedExecutionMarketDataRowsSnapshot = (rows: unknown): StrategyMarketSnapshot | undefined =>
+  isFrozenEvidence(rows) ? verifiedExecutionMarketDataRowsSnapshotSlot.get(rows) : undefined
 
 export const PersistedIntradaySnapshotRowsSchema = Schema.Struct({
   bars: Schema.Array(Schema.Unknown),

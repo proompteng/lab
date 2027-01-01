@@ -1058,3 +1058,84 @@ test('readEquityShortEligibility multi-symbol bypassCache overlaps all assets, a
   expect(result['AAPL']?.easyToBorrow).toBe(true)
   expect(result['MSFT']?.easyToBorrow).toBe(true)
 })
+
+test('readEquityShortEligibility stall-splits account and configuration at 2s and caps stalled reads at 4s (cached and bypassCache)', async () => {
+  const startMs = Date.parse('2026-12-29T15:00:05.000Z')
+  const retryConnection = Result.getOrThrow(
+    decodeBrokerConnection({
+      provider: BrokerProvider.Alpaca,
+      environment: BrokerEnvironment.Sandbox,
+      baseUrl: alpacaSandboxBaseUrl,
+      expectedAccountId: accountId,
+      key: Redacted.make('paper-key-short-test'),
+      secret: Redacted.make('paper-secret-short-test'),
+      proxyUrl: 'http://bayn-egress-proxy:3128',
+      operationTimeoutMs: 30_000,
+      retryAttempts: 1,
+    }),
+  )
+  let accountCalls = 0
+  let configCalls = 0
+  let hangConfig = false
+  const client = HttpClient.make((request, url) => {
+    if (url.pathname === '/v2/account') {
+      accountCalls += 1
+      return accountCalls % 2 === 1
+        ? Effect.never
+        : Effect.sleep(100).pipe(Effect.as(jsonResponse(request, accountBody)))
+    }
+    if (url.pathname === '/v2/account/configurations') {
+      configCalls += 1
+      if (hangConfig) return Effect.never
+      return configCalls % 2 === 1 ? Effect.never : Effect.sleep(100).pipe(Effect.as(jsonResponse(request, configBody)))
+    }
+    const symbol = decodeURIComponent(url.pathname.split('/').at(-1) ?? '')
+    return Effect.succeed(jsonResponse(request, assetBody(symbol)))
+  })
+
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(startMs)
+      const broker = yield* makeAlpacaBrokerRead(retryConnection)
+
+      // Cached path: primary account + config stall -> 2s split recovers both at 2.1s.
+      const cachedFiber = yield* readEquityShortEligibility(['AAPL']).pipe(
+        Effect.provideService(BrokerRead, broker),
+        Effect.forkChild({ startImmediately: true }),
+      )
+      yield* TestClock.adjust(2_000)
+      yield* TestClock.adjust(100)
+      const cachedResult = yield* Fiber.join(cachedFiber)
+      expect(cachedResult['AAPL']?.easyToBorrow).toBe(true)
+      expect(accountCalls).toBe(2)
+      expect(configCalls).toBe(2)
+
+      // bypassCache path: also uses fast 2s stall-split readers.
+      const bypassFiber = yield* readEquityShortEligibility(['MSFT'], { bypassCache: true }).pipe(
+        Effect.provideService(BrokerRead, broker),
+        Effect.forkChild({ startImmediately: true }),
+      )
+      yield* TestClock.adjust(2_000)
+      yield* TestClock.adjust(100)
+      const bypassResult = yield* Fiber.join(bypassFiber)
+      expect(bypassResult['MSFT']?.easyToBorrow).toBe(true)
+      expect(accountCalls).toBe(4)
+      expect(configCalls).toBe(4)
+
+      // Double-stalled config read caps at 4s instead of burning the 30s operationTimeoutMs.
+      hangConfig = true
+      const timeoutFiber = yield* Effect.result(
+        readEquityShortEligibility(['NVDA'], { bypassCache: true }).pipe(Effect.provideService(BrokerRead, broker)),
+      ).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* TestClock.adjust(4_000)
+      const timedOut = yield* Fiber.join(timeoutFiber)
+      expect(timedOut).toMatchObject({
+        failure: { kind: BrokerReadErrorKind.Timeout, operation: 'account-configuration' },
+      })
+    }).pipe(
+      Effect.provideService(HttpClient.HttpClient, client),
+      Effect.provide(TestClock.layer()),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
+})

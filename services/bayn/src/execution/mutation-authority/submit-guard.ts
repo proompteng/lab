@@ -1,6 +1,7 @@
 import { Cause, Effect, Result } from 'effect'
 
 import { ReplaceOrderError, ReplaceOrderErrorKind, type ReplaceStopOrderInput } from '../../broker/alpaca/client'
+import { fastAccountReadersFor } from '../../broker/alpaca/http'
 import { AssetReadPurpose, type BrokerReadShape } from '../../broker/alpaca/model'
 import { StopReplaceHttpRecoveryAction } from '../../broker/alpaca/replace-order'
 import { orderRequestBody } from '../../broker/alpaca-mutations/decisions'
@@ -51,13 +52,36 @@ export const confirmExecutionBrokerState = (
         message: 'broker observation projection is required for submit',
         denialReason: SubmissionDenialReason.ProjectionRequired,
       })
+    const openingShort = intent.protection?._tag === 'EquityShortBracket'
+    const fresh = brokerRead.projection.fresh
+    const fastReaders = fastAccountReadersFor(brokerRead)
     const {
-      positions,
-      openOrders: orders,
-      account,
-    } = yield* brokerRead.projection
-      .submissionSnapshot(intent.intentId)
-      .pipe(Effect.mapError((cause) => mutationAuthorizationError('broker state confirmation failed', cause)))
+      snapshot: { positions, openOrders: orders, account },
+      asset,
+      freshShortAccount,
+      shortConfiguration,
+    } = yield* Effect.all(
+      {
+        snapshot: brokerRead.projection
+          .submissionSnapshot(intent.intentId)
+          .pipe(Effect.mapError((cause) => mutationAuthorizationError('broker state confirmation failed', cause))),
+        asset: fresh
+          .assetBySymbol(intent.symbol, AssetReadPurpose.ExecutionAuthorization)
+          .pipe(Effect.mapError((cause) => mutationAuthorizationError('broker instrument confirmation failed', cause))),
+        // The canonical account cut can outlive the shorter borrow eligibility window.
+        freshShortAccount: openingShort
+          ? (fastReaders?.submitAuthorizationAccount ?? fresh.account).pipe(
+              Effect.mapError((cause) => mutationAuthorizationError('short account confirmation failed', cause)),
+            )
+          : Effect.void,
+        shortConfiguration: openingShort
+          ? (fastReaders?.submitAuthorizationAccountConfiguration ?? fresh.accountConfiguration).pipe(
+              Effect.mapError((cause) => mutationAuthorizationError('short configuration confirmation failed', cause)),
+            )
+          : Effect.void,
+      },
+      { concurrency: 4 },
+    )
     const stablePositions = validateStablePositionSnapshot(cached.state.positions, positions.value)
     if (Result.isFailure(stablePositions))
       return yield* mutationAuthorizationError('broker positions changed since reconciliation', stablePositions.failure)
@@ -68,27 +92,7 @@ export const confirmExecutionBrokerState = (
       return yield* mutationAuthorizationError('broker cash changed since reconciliation', {
         _tag: 'BrokerAccountSnapshotChanged',
       })
-    const openingShort = intent.protection?._tag === 'EquityShortBracket'
-    const fresh = brokerRead.projection.fresh
-    const { asset, confirmedAccount, shortConfiguration } = yield* Effect.all(
-      {
-        asset: fresh
-          .assetBySymbol(intent.symbol, AssetReadPurpose.ExecutionAuthorization)
-          .pipe(Effect.mapError((cause) => mutationAuthorizationError('broker instrument confirmation failed', cause))),
-        // The canonical account cut can outlive the shorter borrow eligibility window.
-        confirmedAccount: openingShort
-          ? fresh.account.pipe(
-              Effect.mapError((cause) => mutationAuthorizationError('short account confirmation failed', cause)),
-            )
-          : Effect.succeed(account),
-        shortConfiguration: openingShort
-          ? fresh.accountConfiguration.pipe(
-              Effect.mapError((cause) => mutationAuthorizationError('short configuration confirmation failed', cause)),
-            )
-          : Effect.void,
-      },
-      { concurrency: 3 },
-    )
+    const confirmedAccount = freshShortAccount ?? account
     if (
       confirmedAccount.value.id !== account.value.id ||
       confirmedAccount.value.cashMicros !== account.value.cashMicros

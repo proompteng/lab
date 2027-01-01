@@ -75,6 +75,8 @@ import {
   verifyNonTradeActivityStatement,
   responseParseOptions,
   SortDirection,
+  type Account,
+  type AccountConfigurationObservation,
   type BrokerReadShape,
   type Decoder,
   type FillActivitiesQuery,
@@ -164,6 +166,7 @@ const marketCalendarRetryReserveMs = 2_000
 // Bound entry-asset reads so a stalled peer cannot burn the 15s short-eligibility window before inference.
 export const entryAssetTimeoutMs = 4_000
 export const entryAssetHeaderAttemptTimeoutMs = 2_000
+export const submitAuthorizationHeaderAttemptTimeoutMs = 2_000
 const readAttemptTimeoutMs = 5_000
 const orderHistoryRetryAttemptTimeoutMs = 8_000
 const orderHistoryFinalAttemptTimeoutMs = 10_000
@@ -328,7 +331,7 @@ type IsolatedPoolState =
   | { readonly _tag: 'Poisoned'; readonly scope: Scope.Closeable; readonly client: HttpClient.HttpClient }
   | { readonly _tag: 'Closed' }
 
-type RetryPolicy = 'order-history' | 'entry-asset' | 'ordinary'
+type RetryPolicy = 'order-history' | 'entry-asset' | 'submit-authorization' | 'ordinary'
 
 type AttemptObserver = <A, E, R>(pool: AlpacaReadPool, effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
 
@@ -340,10 +343,11 @@ const retryingRead = (
   observeAttempt: AttemptObserver,
 ) => {
   // Shorter whole-read deadlines own cancellation. An equal attempt timer can race them into another retry.
+  const fastStallSplit = policy === 'entry-asset' || policy === 'submit-authorization'
+  const fastStallTimeoutMs =
+    policy === 'submit-authorization' ? submitAuthorizationHeaderAttemptTimeoutMs : entryAssetHeaderAttemptTimeoutMs
   const initialTimeoutMs =
-    policy === 'entry-asset' && retryAttempts > 0 && timeoutMs > entryAssetHeaderAttemptTimeoutMs
-      ? entryAssetHeaderAttemptTimeoutMs
-      : readAttemptTimeoutMs
+    fastStallSplit && retryAttempts > 0 && timeoutMs > fastStallTimeoutMs ? fastStallTimeoutMs : readAttemptTimeoutMs
   const initial = timeoutMs > initialTimeoutMs ? HttpClient.timeout(client, initialTimeoutMs) : client
   const shareHistoryHeaderBudget = policy === 'order-history' && retryAttempts > 1
   const intermediateRetry =
@@ -352,7 +356,7 @@ const retryingRead = (
       : shareHistoryHeaderBudget
         ? client
         : initial
-  const finalRetry = shareHistoryHeaderBudget || policy === 'entry-asset' ? client : initial
+  const finalRetry = shareHistoryHeaderBudget || fastStallSplit ? client : initial
   const attempts = HttpClient.makeWith((request) => {
     // Local to this GET. The outer retry policy still owns the count, backoff and deadline.
     let attemptState: SnapshotFrom<typeof alpacaReadAttemptMachine> = initialTransition(alpacaReadAttemptMachine)[0]
@@ -491,6 +495,21 @@ const entryAssetCooldownSlot = createInternalSlot<Effect.Effect<void, BrokerRead
 
 const entryEligibilityCacheSlot = createInternalSlot<EntryEligibilityCache>('bayn.broker.entryEligibilityCache')
 
+export interface FastBrokerAccountReaders {
+  readonly entryEligibilityAccount: Effect.Effect<ReadResult<Account>, BrokerReadError>
+  readonly entryEligibilityAccountConfiguration: Effect.Effect<
+    ReadResult<AccountConfigurationObservation>,
+    BrokerReadError
+  >
+  readonly submitAuthorizationAccount: Effect.Effect<ReadResult<Account>, BrokerReadError>
+  readonly submitAuthorizationAccountConfiguration: Effect.Effect<
+    ReadResult<AccountConfigurationObservation>,
+    BrokerReadError
+  >
+}
+
+const fastAccountReadersSlot = createInternalSlot<FastBrokerAccountReaders>('bayn.broker.fastAccountReaders')
+
 /** Returns the local entry-asset cooldown check for an Alpaca adapter without altering BrokerRead keys. */
 export const entryAssetCooldownFor = (read: BrokerReadShape): Effect.Effect<void, BrokerReadError> | undefined =>
   entryAssetCooldownSlot.get(read.projection?.fresh ?? read)
@@ -498,6 +517,10 @@ export const entryAssetCooldownFor = (read: BrokerReadShape): Effect.Effect<void
 /** Returns the per-adapter short-TTL EntryEligibility cache without altering BrokerRead keys. */
 export const entryEligibilityCacheFor = (read: BrokerReadShape): EntryEligibilityCache | undefined =>
   entryEligibilityCacheSlot.get(read.projection?.fresh ?? read)
+
+/** Returns fast stall-split account/configuration readers for an Alpaca adapter without altering BrokerRead keys. */
+export const fastAccountReadersFor = (read: BrokerReadShape): FastBrokerAccountReaders | undefined =>
+  fastAccountReadersSlot.get(read.projection?.fresh ?? read)
 
 /** Invalidates the per-adapter short-TTL EntryEligibility cache when attached. */
 export const invalidateEntryEligibilityCacheFor = (read: BrokerReadShape): Effect.Effect<void> =>
@@ -533,18 +556,37 @@ export const alpacaProxyConnectTimeoutMs = 4_500
 /** Exceeds the 60s bar cadence so CONNECT/TLS tunnels stay warm across consecutive minute cycles. */
 export const alpacaProxyKeepAliveTimeoutMs = 65_000
 export const alpacaProxyKeepAliveMaxTimeoutMs = 120_000
+/** Caps simultaneous CONNECT+TLS tunnels per read pool so 32-symbol bursts reuse warm tunnels instead of flooding Squid. */
+export const alpacaReadProxyConnections = 16
+/** Dedicated smaller pool for order submit/cancel/replace mutations, isolated from read bursts. */
+export const alpacaMutationProxyConnections = 8
 
-export const alpacaProxyAgentOptions = (url: URL): Undici.ProxyAgent.Options => ({
+export interface AlpacaProxyAgentConfig {
+  readonly connections?: number
+}
+
+export const alpacaProxyAgentOptions = (url: URL, config: AlpacaProxyAgentConfig = {}): Undici.ProxyAgent.Options => ({
   uri: url.toString(),
+  allowH2: false,
+  connections: config.connections ?? alpacaReadProxyConnections,
   connectTimeout: alpacaProxyConnectTimeoutMs,
   keepAliveTimeout: alpacaProxyKeepAliveTimeoutMs,
   keepAliveMaxTimeout: alpacaProxyKeepAliveMaxTimeoutMs,
+  clientFactory: (origin, opts) =>
+    new Undici.Pool(origin, {
+      ...opts,
+      allowH2: false,
+      headersTimeout: alpacaProxyConnectTimeoutMs,
+      bodyTimeout: alpacaProxyConnectTimeoutMs,
+    }),
 })
 
-const defaultProxyDispatcherDependencies: ProxyDispatcherDependencies = {
-  create: (url) => new Undici.ProxyAgent(alpacaProxyAgentOptions(url)),
+const makeDefaultProxyDispatcherDependencies = (config?: AlpacaProxyAgentConfig): ProxyDispatcherDependencies => ({
+  create: (url) => new Undici.ProxyAgent(alpacaProxyAgentOptions(url, config)),
   destroy: (dispatcher) => dispatcher.destroy(),
-}
+})
+
+const defaultProxyDispatcherDependencies: ProxyDispatcherDependencies = makeDefaultProxyDispatcherDependencies()
 
 const makeVerifiedProxyDispatcher = (
   proxyUrl: string,
@@ -561,13 +603,19 @@ const makeVerifiedProxyDispatcher = (
 
 export const alpacaHttpLayer = (
   connection: BrokerConnection,
-  dependencies: ProxyDispatcherDependencies = defaultProxyDispatcherDependencies,
-): Layer.Layer<HttpClient.HttpClient, BrokerReadError> =>
-  Layer.effect(
+  dependencies?: ProxyDispatcherDependencies,
+  proxyConfig?: AlpacaProxyAgentConfig,
+): Layer.Layer<HttpClient.HttpClient, BrokerReadError> => {
+  const resolvedDependencies =
+    dependencies ??
+    (proxyConfig === undefined
+      ? defaultProxyDispatcherDependencies
+      : makeDefaultProxyDispatcherDependencies(proxyConfig))
+  return Layer.effect(
     HttpClient.HttpClient,
     Effect.gen(function* () {
       const acquire = Effect.gen(function* () {
-        const rawDispatcher = yield* makeVerifiedProxyDispatcher(connection.proxyUrl, dependencies)
+        const rawDispatcher = yield* makeVerifiedProxyDispatcher(connection.proxyUrl, resolvedDependencies)
         // Bun's compatibility dispatcher lacks interceptors; preserve that fallback and report its coverage.
         const interceptorAvailable = typeof rawDispatcher.compose === 'function'
         const dispatcher = interceptorAvailable ? rawDispatcher.compose(brokerTransportInterceptor) : rawDispatcher
@@ -683,6 +731,7 @@ export const alpacaHttpLayer = (
       )
     }),
   )
+}
 
 export const make = (connection: BrokerConnection) =>
   Effect.gen(function* () {
@@ -874,7 +923,7 @@ export const make = (connection: BrokerConnection) =>
 
         return Effect.gen(function* () {
           readWindow = classifyQuarterHourWindow(yield* Clock.currentTimeMillis)
-          if (retryPolicy === 'entry-asset') {
+          if (retryPolicy === 'entry-asset' && operation === 'asset-by-symbol') {
             const notBefore = yield* Ref.get(assetReadNotBefore)
             if ((yield* Clock.currentTimeMillis) < notBefore)
               return yield* new BrokerReadError({
@@ -925,7 +974,7 @@ export const make = (connection: BrokerConnection) =>
             ),
           )
           const retryNotBefore =
-            retryPolicy === 'entry-asset' && response.status === 429
+            retryPolicy === 'entry-asset' && operation === 'asset-by-symbol' && response.status === 429
               ? yield* Clock.currentTimeMillis.pipe(
                   Effect.flatMap((now) =>
                     Ref.updateAndGet(assetReadNotBefore, (current) =>
@@ -936,7 +985,12 @@ export const make = (connection: BrokerConnection) =>
                   Effect.map(utcInstantFromEpochMillis),
                 )
               : undefined
-          if (retryPolicy === 'entry-asset' && response.status >= 200 && response.status < 300) {
+          if (
+            retryPolicy === 'entry-asset' &&
+            operation === 'asset-by-symbol' &&
+            response.status >= 200 &&
+            response.status < 300
+          ) {
             const now = yield* Clock.currentTimeMillis
             const reserveUntil = entryAssetReserveCooldownUntil(response, now)
             if (reserveUntil > now) {
@@ -1154,51 +1208,73 @@ export const make = (connection: BrokerConnection) =>
       })
     }
 
-    const accountWithBody = readResponse('account', accountUrl(connection), (body) =>
-      Result.map(decodeAccount(body), (account) => ({ account, body })),
-    ).pipe(
-      Effect.flatMap((result) => {
-        const normalized = normalizeAccountResult(
-          result.value.account,
-          connection.expectedAccountId,
-          result.evidence.observedAt,
-        )
-        if (Result.isFailure(normalized) && normalized.failure.reason === 'ACCOUNT_BINDING') {
-          return Effect.fail(
-            new BrokerReadError({
-              operation: 'account',
-              kind: BrokerReadErrorKind.AccountMismatch,
-              message: `Alpaca credential resolved account ${result.value.account.id}, expected ${connection.expectedAccountId}`,
-              retryable: false,
-              status: result.evidence.status,
-              requestId: result.evidence.requestId,
-              contentHash: result.evidence.contentHash,
-              observedAt: result.evidence.observedAt,
-              cause: normalized.failure,
-            }),
+    const readAccountWithBody = (options?: { readonly timeoutMs?: number; readonly retryPolicy?: RetryPolicy }) =>
+      readResponse(
+        'account',
+        accountUrl(connection),
+        (body) => Result.map(decodeAccount(body), (account) => ({ account, body })),
+        options,
+      ).pipe(
+        Effect.flatMap((result) => {
+          const normalized = normalizeAccountResult(
+            result.value.account,
+            connection.expectedAccountId,
+            result.evidence.observedAt,
           )
-        }
-        return normalizeRead('account', result.evidence, normalized).pipe(
-          Effect.tap(() => observeDiagnostic(result.diagnostic, result.evidence)),
-          Effect.map((read) => ({ ...read, body: result.value.body })),
-        )
-      }),
-    )
+          if (Result.isFailure(normalized) && normalized.failure.reason === 'ACCOUNT_BINDING') {
+            return Effect.fail(
+              new BrokerReadError({
+                operation: 'account',
+                kind: BrokerReadErrorKind.AccountMismatch,
+                message: `Alpaca credential resolved account ${result.value.account.id}, expected ${connection.expectedAccountId}`,
+                retryable: false,
+                status: result.evidence.status,
+                requestId: result.evidence.requestId,
+                contentHash: result.evidence.contentHash,
+                observedAt: result.evidence.observedAt,
+                cause: normalized.failure,
+              }),
+            )
+          }
+          return normalizeRead('account', result.evidence, normalized).pipe(
+            Effect.tap(() => observeDiagnostic(result.diagnostic, result.evidence)),
+            Effect.map((read) => ({ ...read, body: result.value.body })),
+          )
+        }),
+      )
+    const accountWithBody = readAccountWithBody()
     const account = accountWithBody.pipe(Effect.map(({ body: _body, ...read }) => read))
+    const entryEligibilityAccount = readAccountWithBody({
+      retryPolicy: 'entry-asset',
+      timeoutMs: Math.min(connection.operationTimeoutMs, entryAssetTimeoutMs),
+    }).pipe(Effect.map(({ body: _body, ...read }) => read))
+    const submitAuthorizationAccount = readAccountWithBody({
+      retryPolicy: 'submit-authorization',
+    }).pipe(Effect.map(({ body: _body, ...read }) => read))
 
-    const accountConfiguration = readResponse(
-      'account-configuration',
-      accountConfigurationUrl(connection),
-      decodeAccountConfiguration,
-    ).pipe(
-      Effect.flatMap((result) =>
-        normalizeRead(
-          'account-configuration',
-          result.evidence,
-          normalizeAccountConfigurationResult(result.value, result.evidence.observedAt),
+    const readAccountConfiguration = (options?: { readonly timeoutMs?: number; readonly retryPolicy?: RetryPolicy }) =>
+      readResponse(
+        'account-configuration',
+        accountConfigurationUrl(connection),
+        decodeAccountConfiguration,
+        options,
+      ).pipe(
+        Effect.flatMap((result) =>
+          normalizeRead(
+            'account-configuration',
+            result.evidence,
+            normalizeAccountConfigurationResult(result.value, result.evidence.observedAt),
+          ),
         ),
-      ),
-    )
+      )
+    const accountConfiguration = readAccountConfiguration()
+    const entryEligibilityAccountConfiguration = readAccountConfiguration({
+      retryPolicy: 'entry-asset',
+      timeoutMs: Math.min(connection.operationTimeoutMs, entryAssetTimeoutMs),
+    })
+    const submitAuthorizationAccountConfiguration = readAccountConfiguration({
+      retryPolicy: 'submit-authorization',
+    })
 
     const positions = readResponse('positions', positionsUrl(connection), decodePositions).pipe(
       Effect.flatMap((result) =>
@@ -1214,7 +1290,12 @@ export const make = (connection: BrokerConnection) =>
       decodeInput('asset-by-symbol', decodeAssetSymbol, symbol, 'invalid Alpaca asset symbol').pipe(
         Effect.flatMap((decoded) =>
           readResponse('asset-by-symbol', assetBySymbolUrl(connection, decoded), decodeAsset, {
-            retryPolicy: purpose === AssetReadPurpose.EntryEligibility ? 'entry-asset' : 'ordinary',
+            retryPolicy:
+              purpose === AssetReadPurpose.EntryEligibility
+                ? 'entry-asset'
+                : purpose === AssetReadPurpose.ExecutionAuthorization
+                  ? 'submit-authorization'
+                  : 'ordinary',
             ...(purpose === AssetReadPurpose.EntryEligibility
               ? { timeoutMs: Math.min(connection.operationTimeoutMs, entryAssetTimeoutMs) }
               : {}),
@@ -1444,11 +1525,17 @@ export const make = (connection: BrokerConnection) =>
     } satisfies BrokerReadShape & { readonly nonTradeActivityStatement: typeof nonTradeActivityStatement }
     const entryEligibilityCache = makeEntryEligibilityCache({
       assetBySymbol: (symbol) => assetBySymbol(symbol, AssetReadPurpose.EntryEligibility),
-      account,
-      accountConfiguration,
+      account: entryEligibilityAccount,
+      accountConfiguration: entryEligibilityAccountConfiguration,
     })
     invalidateEntryCache = entryEligibilityCache.invalidate
     entryAssetCooldownSlot.attach(read, checkEntryAssetCooldown)
     entryEligibilityCacheSlot.attach(read, entryEligibilityCache)
+    fastAccountReadersSlot.attach(read, {
+      entryEligibilityAccount,
+      entryEligibilityAccountConfiguration,
+      submitAuthorizationAccount,
+      submitAuthorizationAccountConfiguration,
+    })
     return read
   })

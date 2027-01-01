@@ -20,6 +20,8 @@ import {
   OrderType as BrokerOrderType,
   PositionSide,
   TimeInForce as BrokerTimeInForce,
+  accountConfigurationObservationSchemaVersion,
+  accountConfigurationObservationSource,
   type Account,
   type AccountConfigurationObservation,
   type BrokerReadShape,
@@ -886,6 +888,92 @@ describe('final broker mutation authority', () => {
     )
     expect(elapsed).toBe(100)
     expect(starts).toEqual([Date.parse(activeAt), Date.parse(activeAt), Date.parse(activeAt)])
+  })
+
+  test('overlaps submissionSnapshot with fresh assetBySymbol and short account/configuration in one RTT', async () => {
+    const starts: { readonly op: string; readonly at: number }[] = []
+    const delayed = <A>(op: string, value: A) =>
+      Effect.gen(function* () {
+        starts.push({ op, at: yield* Clock.currentTimeMillis })
+        yield* Effect.sleep('100 millis')
+        return value
+      })
+    const unused = Effect.die('unrelated read during short submit confirmation')
+    const shortConfig = {
+      schemaVersion: accountConfigurationObservationSchemaVersion,
+      source: accountConfigurationObservationSource,
+      requestHash: 'b'.repeat(64),
+      fractionalTrading: true,
+      noShorting: false,
+      observedAt: activeAt,
+      normalizedResponseHash: 'c'.repeat(64),
+    } satisfies AccountConfigurationObservation
+    const fresh: BrokerReadShape = {
+      account: delayed('fresh.account', readResult(account())),
+      accountConfiguration: delayed('fresh.accountConfiguration', readResult(shortConfig)),
+      assetBySymbol: (symbol, purpose) => {
+        expect(purpose).toBe(AssetReadPurpose.ExecutionAuthorization)
+        return delayed('fresh.assetBySymbol', readResult(brokerAssetFixture(symbol, activeAt)))
+      },
+      positions: unused,
+      orders: () => unused,
+      orderById: () => unused,
+      orderByClientId: () => unused,
+      feeActivities: () => unused,
+      fillActivities: () => unused,
+      marketCalendar: () => unused,
+    }
+    const projected: BrokerReadShape = {
+      ...fresh,
+      projection: {
+        fresh,
+        reconciliationSnapshot: unused,
+        invalidate: Effect.void,
+        withMutation: (effect) => effect,
+        submissionSnapshot: () =>
+          delayed('projection.submissionSnapshot', {
+            account: readResult(account()),
+            positions: readResult([]),
+            openOrders: readResult([]),
+          }),
+      },
+    }
+    const shortIntent = intent({
+      side: OrderSide.Sell,
+      protection: {
+        _tag: 'EquityShortBracket',
+        stopPriceMicros: '102000000',
+        stopLimitPriceMicros: '103000000',
+        profitLimitPriceMicros: '97000000',
+      },
+    })
+    const { elapsed, snapshot } = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(activeAt))
+        const fiber = yield* confirmExecutionBrokerState(
+          cachedBrokerStateFixture(account()),
+          shortIntent,
+          projected,
+        ).pipe(
+          Effect.flatMap((snapshot) =>
+            Clock.currentTimeMillis.pipe(Effect.map((now) => ({ elapsed: now - Date.parse(activeAt), snapshot }))),
+          ),
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* TestClock.adjust('100 millis')
+        return yield* Fiber.join(fiber)
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+    expect(elapsed).toBe(100)
+    expect(starts.map((entry) => entry.op).sort()).toEqual([
+      'fresh.account',
+      'fresh.accountConfiguration',
+      'fresh.assetBySymbol',
+      'projection.submissionSnapshot',
+    ])
+    expect(starts.every((entry) => entry.at === Date.parse(activeAt))).toBe(true)
+    expect(snapshot.asset.symbol).toBe(shortIntent.symbol)
+    expect(snapshot.shortConfiguration?.noShorting).toBe(false)
   })
 
   test('confirms the reconciled exposure once and revalidates the immutable grant before submit', async () => {
