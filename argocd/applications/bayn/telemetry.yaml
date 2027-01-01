@@ -64,7 +64,7 @@ spec:
               memory: 256Mi
             limits:
               cpu: "1"
-              memory: 768Mi
+              memory: 512Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -94,7 +94,7 @@ spec:
         - name: tmp
           emptyDir:
             medium: Memory
-            sizeLimit: 256Mi
+            sizeLimit: 96Mi
 ---
 apiVersion: v1
 kind: Service
