@@ -6,8 +6,7 @@ import subprocess
 
 CONTEXT = "galactic-tailscale"
 CLAIMS = (("bayn", "cnpg-bayn-db"), ("rook-ceph", "bayn-research-captures"))
-TARGET = "bayn-ssd"
-POOL = "bayn-ssd-rgw"
+PLACEMENT = "default-placement"
 
 # The tools pod has an unrelated default zone. Always pin the OBC's store.
 RGW = "radosgw-admin --rgw-zone=objectstore --rgw-zonegroup=objectstore"
@@ -50,22 +49,28 @@ def tools(command, *args):
     )
 
 
-def verify_target(zone, group, rules):
-    if group["default_placement"] != "default-placement":
+def verify_target(zone, group, pools, rules):
+    if group["default_placement"] != PLACEMENT:
         raise ValueError("shared placement default changed")
-    if TARGET not in {item["name"] for item in group["placement_targets"]}:
+    if PLACEMENT not in {item["name"] for item in group["placement_targets"]}:
         raise ValueError("Bayn placement missing from the zonegroup")
-    mapping = {item["key"]: item["val"] for item in zone}
-    target = mapping[TARGET]
-    prefix = f"{POOL}:objectstore.{TARGET}."
-    if (
-        target["index_pool"] != prefix + "index"
-        or target["data_extra_pool"] != prefix + "data.non-ec"
-        or target["storage_classes"]["STANDARD"]["data_pool"] != prefix + "data"
-        or [s["item_name"] for s in rules["steps"] if s["op"] == "take"]
-        != ["default~ssd"]
+    target = {item["key"]: item["val"] for item in zone}[PLACEMENT]
+    by_name = {pool["pool_name"]: pool["crush_rule"] for pool in pools}
+    roots = {
+        rule["rule_id"]: [s["item_name"] for s in rule["steps"] if s["op"] == "take"]
+        for rule in rules
+    }
+    for role, pool in (
+        ("index", target["index_pool"]),
+        ("non-ec", target["data_extra_pool"]),
+        ("data", target["storage_classes"]["STANDARD"]["data_pool"]),
     ):
-        raise ValueError("unverified SSD data, index or multipart placement")
+        if pool != f"objectstore.rgw.buckets.{role}" or roots.get(
+            by_name.get(pool)
+        ) != ["default~hdd"]:
+            raise ValueError(f"unverified HDD archive pool: {pool}")
+    if roots.get(by_name.get("ssd")) != ["default~ssd"]:
+        raise ValueError("unverified SSD volume pool")
 
 
 def verify_devices(members, metadata):
@@ -83,13 +88,21 @@ def verify_devices(members, metadata):
             raise ValueError(f"OSD {row['id']} uses NVMe or separate DB/WAL devices")
 
 
-def check_ssd_devices():
+def check_storage():
+    verify_target(
+        json.loads(tools(RGW + " zone get | jq .placement_pools")),
+        json.loads(
+            tools(RGW + " zonegroup get | jq '{default_placement,placement_targets}'")
+        ),
+        json.loads(tools("ceph osd pool ls detail -f json")),
+        json.loads(tools("ceph osd crush rule dump -f json")),
+    )
     members = json.loads(tools("ceph osd crush class ls-osd ssd -f json"))
     metadata = json.loads(tools("ceph osd metadata -f json"))
     verify_devices(members, metadata)
 
 
-def inventory(namespace, claim):
+def bucket_stats(namespace, claim):
     obc = json.loads(kube(namespace, "get", "obc", claim, "-o", "json"))
     bucket = obc["spec"]["bucketName"]
     if (
@@ -103,6 +116,8 @@ def inventory(namespace, claim):
     ):
         raise ValueError("unexpected Bayn bucket")
     stats = json.loads(tools(RGW + ' bucket stats --bucket="$1"', bucket))
+    if stats["placement_rule"] != PLACEMENT:
+        raise ValueError(f"unexpected placement for {bucket}")
     usage = stats["usage"]
     main = usage["rgw.main"]
     if (
@@ -111,28 +126,34 @@ def inventory(namespace, claim):
         or main["num_objects"] <= 0
     ):
         raise ValueError("unexpected bucket identity, versioning or empty listing")
-    limit = 1 + sum(u["num_objects"] for u in usage.values())
-    digest = tools(
-        RGW + " " + LIST.strip(),
-        bucket,
-        str(limit),
-        str(main["num_objects"]),
-        str(main["size"]),
-    )
+    return stats
+
+
+def inventory(stats):
+    usage = stats["usage"]
+    main = usage["rgw.main"]
     return {
-        "bucket": bucket,
+        "bucket": stats["bucket"],
         "id": stats["id"],
         "placement": stats["placement_rule"],
         "objects": main["num_objects"],
         "bytes": main["size"],
         "multipart": usage.get("rgw.multimeta", {}).get("num_objects", 0),
-        "index_sha256": digest,
+        "index_sha256": tools(
+            RGW + " " + LIST.strip(),
+            stats["bucket"],
+            str(1 + sum(u["num_objects"] for u in usage.values())),
+            str(main["num_objects"]),
+            str(main["size"]),
+        ),
     }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--require-ssd", action="store_true")
+    parser.add_argument(
+        "command", choices=("placement", "inventory"), nargs="?", default="inventory"
+    )
     args = parser.parse_args()
     if (
         subprocess.check_output(
@@ -141,23 +162,14 @@ def main():
         != CONTEXT
     ):
         raise SystemExit("wrong Kubernetes context")
-    rows = [inventory(*item) for item in CLAIMS]
-    print(json.dumps(rows, sort_keys=True))
-    check_ssd_devices()
-    if args.require_ssd:
-        if any(row["placement"] != TARGET or row["multipart"] for row in rows):
-            raise SystemExit(
-                "Bayn objects still on another placement or multipart uploads pending"
-            )
-        zone = json.loads(tools(RGW + " zone get | jq .placement_pools"))
-        group = json.loads(
-            tools(RGW + " zonegroup get | jq '{default_placement,placement_targets}'")
+    check_storage()
+    buckets = [bucket_stats(*item) for item in CLAIMS]
+    if args.command == "placement":
+        print(
+            "Verified SSD volume pool and devices, both Bayn buckets on HDD data, index and multipart pools"
         )
-        rule = json.loads(tools(f"ceph osd pool get {POOL} crush_rule -f json"))[
-            "crush_rule"
-        ]
-        rules = json.loads(tools('ceph osd crush rule dump "$1" -f json', rule))
-        verify_target(zone, group, rules)
+    else:
+        print(json.dumps([inventory(stats) for stats in buckets], sort_keys=True))
 
 
 if __name__ == "__main__":
