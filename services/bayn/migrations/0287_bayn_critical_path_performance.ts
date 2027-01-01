@@ -10,10 +10,7 @@ import { SqlClient } from 'effect/sql'
 //    index (cuts unknownMutationCount from full-history LATERAL scan to O(active intents)).
 // 5. Track jev_be30_commands in reconciliation_account_revisions so readIntentsFingerprint
 //    avoids full-scanning intents on every reconciliation and source-event projection pass.
-// 6. Denormalize authority_generation_hash, plan_schema_version, observed_at_text, and
-//    expires_at_text onto jev_batch_plans_unresolved so jev-inference-work queries avoid
-//    scanning jev_inference_work x jev_batch_results and detoasting plan.payload.
-// 7. Add native_protection_cancel_command_metadata + strategy_decision_digest and deadline
+// 6. Add native_protection_cancel_command_metadata + strategy_decision_digest and deadline
 //    columns on closure/close-plan metadata tables so enforce_jev_exit_commit_deadline,
 //    readProtectionEvidence, and reserveCapture avoid multi-MB JSONB TOAST detoasts.
 export default Effect.gen(function* () {
@@ -469,83 +466,7 @@ export default Effect.gen(function* () {
       FOR EACH STATEMENT EXECUTE FUNCTION public.bump_reconciliation_jev_be30_commands()`)
   }
 
-  // 6. Extend jev_batch_plans_unresolved so jev-inference-work queries never scan jev_batch_plans.
-  yield* sql`LOCK TABLE public.jev_batch_plans IN SHARE ROW EXCLUSIVE MODE`
-
-  yield* sql`ALTER TABLE public.jev_batch_plans_unresolved
-    ADD COLUMN IF NOT EXISTS authority_generation_hash text,
-    ADD COLUMN IF NOT EXISTS plan_schema_version text,
-    ADD COLUMN IF NOT EXISTS observed_at_text text,
-    ADD COLUMN IF NOT EXISTS expires_at_text text`
-
-  yield* sql`UPDATE public.jev_batch_plans_unresolved AS unresolved_plan
-    SET
-      authority_generation_hash = plan.authority_generation_hash,
-      plan_schema_version = plan.payload->>'schemaVersion',
-      observed_at_text = plan.payload->>'observedAt',
-      expires_at_text = plan.payload->>'expiresAt'
-    FROM public.jev_batch_plans AS plan
-    WHERE plan.batch_id = unresolved_plan.batch_id
-      AND (
-        unresolved_plan.authority_generation_hash IS NULL
-        OR unresolved_plan.plan_schema_version IS NULL
-        OR unresolved_plan.observed_at_text IS NULL
-        OR unresolved_plan.expires_at_text IS NULL
-      )`
-
-  yield* sql`CREATE OR REPLACE FUNCTION public.enqueue_unresolved_jev_batch_plan()
-    RETURNS trigger
-    LANGUAGE plpgsql
-    AS $fn$
-    DECLARE
-      v_account_id text;
-      v_observed_text text;
-      v_expires_text text;
-    BEGIN
-      SELECT cycle.account_id INTO v_account_id
-      FROM public.autonomous_cycles AS cycle
-      WHERE cycle.cycle_id = NEW.cycle_id;
-      v_observed_text := NEW.payload->>'observedAt';
-      v_expires_text := NEW.payload->>'expiresAt';
-      INSERT INTO public.jev_batch_plans_unresolved (
-        batch_id,
-        account_id,
-        cycle_id,
-        observed_at,
-        expires_at,
-        authority_generation_hash,
-        plan_schema_version,
-        observed_at_text,
-        expires_at_text
-      )
-      VALUES (
-        NEW.batch_id,
-        v_account_id,
-        NEW.cycle_id,
-        v_observed_text::timestamptz,
-        v_expires_text::timestamptz,
-        NEW.authority_generation_hash,
-        NEW.payload->>'schemaVersion',
-        v_observed_text,
-        v_expires_text
-      )
-      ON CONFLICT (batch_id) DO UPDATE SET
-        account_id = EXCLUDED.account_id,
-        cycle_id = EXCLUDED.cycle_id,
-        observed_at = EXCLUDED.observed_at,
-        expires_at = EXCLUDED.expires_at,
-        authority_generation_hash = EXCLUDED.authority_generation_hash,
-        plan_schema_version = EXCLUDED.plan_schema_version,
-        observed_at_text = EXCLUDED.observed_at_text,
-        expires_at_text = EXCLUDED.expires_at_text;
-      RETURN NEW;
-    END
-    $fn$`
-
-  yield* sql`CREATE INDEX IF NOT EXISTS jev_batch_plans_unresolved_generation_expires_idx
-    ON public.jev_batch_plans_unresolved (authority_generation_hash, expires_at, batch_id COLLATE "C")`
-
-  // 7. Native protection cancel command metadata + digest & deadline extensions on closure/plan metadata.
+  // 6. Native protection cancel command metadata + digest & deadline extensions on closure/plan metadata.
   yield* sql`ALTER TABLE public.execution_cycle_closure_metadata
     ADD COLUMN IF NOT EXISTS strategy_decision_digest text,
     ADD COLUMN IF NOT EXISTS submission_cutoff_at timestamptz,
