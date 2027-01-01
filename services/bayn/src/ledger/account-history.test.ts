@@ -183,10 +183,13 @@ describe('cumulative account history', () => {
       }
       const liveConfig = { ...config, tigerBeetle: { ...config.tigerBeetle, replicaAddresses: [address] } }
       const verifyLive = Effect.gen(function* () {
-        return yield* (yield* Journal).verifyAccount(accountId, fixture.plans)
+        const journal = yield* Journal
+        const verify = journal.verifyAccount(accountId, fixture.plans)
+        expect(yield* verify).toBe(true)
+        expect(yield* Effect.all([verify, verify], { concurrency: 2 })).toEqual([true, true])
       }).pipe(Effect.provide(JournalLive(liveConfig)))
-      expect(await Effect.runPromise(verifyLive)).toBe(true)
-      expect(await Effect.runPromise(verifyLive)).toBe(true)
+      await Effect.runPromise(verifyLive)
+      await Effect.runPromise(verifyLive)
       const evidence = await Effect.runPromise(
         Effect.scoped(readForwardPerformanceLedger(liveConfig, accountId, fixture.plans)),
       )
@@ -194,6 +197,82 @@ describe('cumulative account history', () => {
       expect(evidence.totals.brokerExecutionFeesMicros).toBe('420000')
     },
     15_000,
+  )
+
+  test('a replacement TigerBeetle client must reverify history even when its anchor and balances match', async () => {
+    const original = reader({
+      lookupAccounts: async () => {
+        throw new Error('connection lost')
+      },
+    })
+    const replaced = fixture.transfers.map((transfer, index) =>
+      index === 0 ? { ...transfer, code: transfer.code + 1 } : transfer,
+    )
+    const replacement = reader({
+      queryTransfers: async (filter) => {
+        replacement.queries.push(filter)
+        return queryPage(replaced, filter)
+      },
+    })
+    let connections = 0
+    const dependencies: JournalDependencies = {
+      ...original.dependencies,
+      createClient: (options) => (connections++ === 0 ? original : replacement).dependencies.createClient(options),
+    }
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const journal = yield* Journal
+        expect(yield* journal.verifyAccount(accountId, fixture.plans)).toBe(true)
+        yield* journal.check.pipe(Effect.flip)
+        expect(original.closed()).toBe(1)
+        expect(yield* journal.verifyAccount(accountId, fixture.plans)).toBe(false)
+        expect(replacement.queries[0]?.timestamp_min).toBe(1n)
+      }).pipe(Effect.provide(JournalLive(config, dependencies))),
+    )
+  })
+
+  test.each(['cold', 'warm'] as const)(
+    'a %s verification cannot span concurrent client invalidation',
+    async (state) => {
+      const entered = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      let pause = false
+      const target = reader({
+        lookupAccounts: async () => {
+          throw new Error('connection lost')
+        },
+        queryTransfers: async (filter) => {
+          if (pause) {
+            entered.resolve()
+            await release.promise
+          }
+          target.queries.push(filter)
+          return queryPage(fixture.transfers, filter)
+        },
+      })
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const journal = yield* Journal
+          if (state === 'warm') expect(yield* journal.verifyAccount(accountId, fixture.plans)).toBe(true)
+          pause = true
+          const [error] = yield* Effect.all(
+            [
+              journal.verifyAccount(accountId, fixture.plans).pipe(Effect.flip),
+              Effect.promise(() => entered.promise).pipe(
+                Effect.andThen(journal.check.pipe(Effect.flip)),
+                Effect.ensuring(Effect.sync(() => release.resolve())),
+              ),
+            ],
+            { concurrency: 2 },
+          )
+          expect(error).toMatchObject({ operation: 'verify-account', retryable: true })
+          target.queries.length = 0
+          expect(yield* journal.verifyAccount(accountId, fixture.plans)).toBe(true)
+          expect(target.queries[0]?.timestamp_min).toBe(1n)
+        }).pipe(Effect.provide(JournalLive(config, target.dependencies))),
+      )
+    },
   )
 
   test('reconciles more than 10,000 transfers including fees after reopening the reader', async () => {
@@ -511,4 +590,163 @@ describe('cumulative account history', () => {
     )
     expect(exact).toBe(false)
   })
+
+  test('verifies unchanged and monotonically appended transfers incrementally without re-reading historical pages', async () => {
+    const initialPlans = fixture.plans.slice(0, 4_100)
+    const initialPlan = success(assembleAccountPlan(accountId, initialPlans))
+    expect(initialPlan.transfers.length).toBeGreaterThan(LEDGER_BATCH_MAX)
+    const appendedPlan = fixture.plans[4_100]
+    assert(appendedPlan !== undefined)
+    const extendedPlans = [...initialPlans, appendedPlan]
+    const extendedPlan = success(assembleAccountPlan(accountId, extendedPlans))
+
+    const materializeInitial = (plan: LedgerPlan) => {
+      const accounts = plan.accounts.map((account, index) => ({ ...account, timestamp: BigInt(index + 1) }))
+      const accountsById = new Map(accounts.map((account) => [account.id, account]))
+      const transfers = plan.transfers.map((transfer, index) => ({ ...transfer, timestamp: BigInt(index + 1) }))
+      for (const transfer of transfers) {
+        const debit = accountsById.get(transfer.debit_account_id)
+        const credit = accountsById.get(transfer.credit_account_id)
+        assert(debit !== undefined && credit !== undefined)
+        debit.debits_posted += transfer.amount
+        credit.credits_posted += transfer.amount
+      }
+      return { accounts, transfers }
+    }
+
+    const appendToLedger = (
+      current: ReturnType<typeof materializeInitial>,
+      plan: LedgerPlan,
+    ): ReturnType<typeof materializeInitial> => {
+      const existingTransferIds = new Set(current.transfers.map((transfer) => transfer.id))
+      const accounts = current.accounts.map((account) => ({ ...account }))
+      const accountsById = new Map(accounts.map((account) => [account.id, account]))
+      let nextAccountTs = accounts.at(-1)?.timestamp ?? 0n
+      for (const account of plan.accounts) {
+        if (!accountsById.has(account.id)) {
+          nextAccountTs += 1n
+          const created = { ...account, timestamp: nextAccountTs }
+          accounts.push(created)
+          accountsById.set(created.id, created)
+        }
+      }
+      const transfers = [...current.transfers]
+      let nextTransferTs = transfers.at(-1)?.timestamp ?? 0n
+      for (const transfer of plan.transfers) {
+        if (existingTransferIds.has(transfer.id)) continue
+        nextTransferTs += 1n
+        const appended = { ...transfer, timestamp: nextTransferTs }
+        transfers.push(appended)
+        const debit = accountsById.get(appended.debit_account_id)
+        const credit = accountsById.get(appended.credit_account_id)
+        assert(debit !== undefined && credit !== undefined)
+        debit.debits_posted += appended.amount
+        credit.credits_posted += appended.amount
+      }
+      return { accounts, transfers }
+    }
+
+    let state = materializeInitial(initialPlan)
+    const target = reader({
+      queryAccounts: async (filter) => queryPage(state.accounts, filter),
+      queryTransfers: async (filter) => {
+        target.queries.push(filter)
+        return queryPage(state.transfers, filter)
+      },
+    })
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const journal = yield* Journal
+
+        // Cold verification pages the full >8,189-transfer history.
+        expect(yield* journal.verifyAccount(accountId, initialPlans)).toBe(true)
+        const coldQueryCount = target.queries.length
+        expect(coldQueryCount).toBeGreaterThan(1)
+        const initialAnchor = state.transfers.at(-1)!
+
+        // Warm unchanged verification probes only the single anchor record (limit 2, timestamp_min = anchor).
+        target.queries.length = 0
+        expect(yield* journal.verifyAccount(accountId, initialPlans)).toBe(true)
+        expect(target.queries).toHaveLength(1)
+        expect(target.queries[0]?.timestamp_min).toBe(initialAnchor.timestamp)
+        expect(target.queries[0]?.limit).toBe(2)
+
+        // Monotonic append reads only [anchor, ...newTransfers] and advances the anchor.
+        state = appendToLedger(state, extendedPlan)
+        const deltaCount = extendedPlan.transfers.length - initialPlan.transfers.length
+        target.queries.length = 0
+        expect(yield* journal.verifyAccount(accountId, extendedPlans)).toBe(true)
+        expect(target.queries).toHaveLength(1)
+        expect(target.queries[0]?.timestamp_min).toBe(initialAnchor.timestamp)
+        expect(target.queries[0]?.limit).toBe(deltaCount + 2)
+
+        // Subsequent unchanged call anchors at the new latest transfer.
+        const nextAnchor = state.transfers.at(-1)!
+        target.queries.length = 0
+        expect(yield* journal.verifyAccount(accountId, extendedPlans)).toBe(true)
+        expect(target.queries).toHaveLength(1)
+        expect(target.queries[0]?.timestamp_min).toBe(nextAnchor.timestamp)
+        expect(target.queries[0]?.limit).toBe(2)
+      }).pipe(Effect.provide(JournalLive(config, target.dependencies))),
+    )
+  })
+
+  test.each(['extra-transfer', 'drifted-balance', 'reset-account-timestamp', 'shrunk-plans'] as const)(
+    'incremental verification fails closed and falls back cleanly on %s',
+    async (fault) => {
+      const basePlans = fixture.plans.slice(0, 2_500)
+      const basePlan = success(assembleAccountPlan(accountId, basePlans))
+      const accounts = basePlan.accounts.map((account, index) => ({ ...account, timestamp: BigInt(index + 1) }))
+      const accountsById = new Map(accounts.map((account) => [account.id, account]))
+      const transfers = basePlan.transfers.map((transfer, index) => ({ ...transfer, timestamp: BigInt(index + 1) }))
+      for (const transfer of transfers) {
+        const debit = accountsById.get(transfer.debit_account_id)
+        const credit = accountsById.get(transfer.credit_account_id)
+        assert(debit !== undefined && credit !== undefined)
+        debit.debits_posted += transfer.amount
+        credit.credits_posted += transfer.amount
+      }
+
+      let activeAccounts = accounts
+      let activeTransfers = transfers
+      const target = reader({
+        queryAccounts: async (filter) => queryPage(activeAccounts, filter),
+        queryTransfers: async (filter) => {
+          target.queries.push(filter)
+          return queryPage(activeTransfers, filter)
+        },
+      })
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const journal = yield* Journal
+          expect(yield* journal.verifyAccount(accountId, basePlans)).toBe(true)
+
+          target.queries.length = 0
+          if (fault === 'extra-transfer') {
+            const last = transfers.at(-1)!
+            activeTransfers = [...transfers, { ...last, id: last.id + 1n, timestamp: last.timestamp + 1n }]
+            expect(yield* journal.verifyAccount(accountId, basePlans)).toBe(false)
+          } else if (fault === 'drifted-balance') {
+            activeAccounts = accounts.map((account, index) =>
+              index === 0 ? { ...account, debits_posted: account.debits_posted + 1n } : account,
+            )
+            expect(yield* journal.verifyAccount(accountId, basePlans)).toBe(false)
+          } else if (fault === 'reset-account-timestamp') {
+            activeAccounts = accounts.map((account) => ({ ...account, timestamp: account.timestamp + 1_000n }))
+            // Corrupt an earlier transfer while keeping balances intact to prove reset triggers full verification.
+            activeTransfers = transfers.map((transfer, index) =>
+              index === 0 ? { ...transfer, code: transfer.code + 1 } : transfer,
+            )
+            expect(yield* journal.verifyAccount(accountId, basePlans)).toBe(false)
+            expect(target.queries.some((filter) => filter.timestamp_min === 1n)).toBe(true)
+          } else {
+            expect(yield* journal.verifyAccount(accountId, basePlans.slice(0, 10))).toBe(false)
+            expect(target.queries.some((filter) => filter.timestamp_min === 1n)).toBe(true)
+          }
+        }).pipe(Effect.provide(JournalLive(config, target.dependencies))),
+      )
+    },
+  )
 })

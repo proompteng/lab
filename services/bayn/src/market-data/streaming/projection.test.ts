@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs'
 import { Result, Schema } from 'effect'
 import fc from 'fast-check'
 
-import { constructStreamingSnapshot } from './snapshot'
+import { constructStreamingSnapshot, inspectStreamingPricingQuote } from './snapshot'
 import { compactStreamingProjection } from './query-cut'
 import { hasObservedEntryFeature, selectStreamingInputs } from './inputs'
 import { KafkaBootstrapTimestampPolicy } from './bootstrap'
@@ -725,6 +725,80 @@ const cutFor = (projection: ReturnType<typeof incorporate>): KafkaProjectionCut 
   }
 }
 describe('verified streaming decision snapshot', () => {
+  test('only a decoded unrelated quote rejection is skipped throughout liquidation pricing and replay', () => {
+    const symbols = ['AAPL', 'MSFT']
+    const multiple = { ...universe, symbols, universeSymbolHash: sha256(symbols.join(',')) }
+    const liquidation = {
+      ...query,
+      universe: symbols,
+      universeSymbolHash: multiple.universeSymbolHash,
+      purpose: IntradaySnapshotPurpose.Liquidation,
+    }
+    const initial = incorporateMarketRecord(emptyStreamingProjection('test-epoch'), quote, multiple, end + 2000)
+    const futureQuote = (symbol: string, offset: number, payloadSymbol = symbol) =>
+      rawRecord('quotes', offset, end + 10_000, { S: payloadSymbol, bp: 230, ap: 231, bs: 100, as: 100 }, symbol)
+    const state = incorporateMarketRecord(initial, futureQuote('MSFT', 2), multiple, end + 2500)
+    const cut = cutFor(state)
+    const stale = { ...liquidation, observedAt: new Date(end + 5000).toISOString() }
+    expect(inspectStreamingPricingQuote(cut, stale, 60_000)).toMatchObject({
+      _tag: 'TransientStaleQuote',
+      symbol: 'AAPL',
+    })
+    expect(inspectStreamingPricingQuote(cut, liquidation, 60_000)).toEqual({ _tag: 'LoadSnapshot' })
+    const snapshot = Result.getOrThrow(constructStreamingSnapshot(cut, liquidation))
+    expect(Object.keys(snapshot.latestQuotes)).toEqual(['AAPL'])
+    const projection = Result.getOrThrow(compactStreamingProjection(cut, liquidation))
+    expect(Result.getOrThrow(constructStreamingSnapshot({ ...cut, projection }, liquidation))).toEqual(snapshot)
+    expect(
+      Result.getOrThrow(
+        reproduceStreamingSnapshot(snapshot.manifest, Result.getOrThrow(persistIntradayRecordRows(snapshot))),
+      ),
+    ).toEqual(snapshot)
+    for (const request of [
+      { ...liquidation, symbols },
+      { ...liquidation, purpose: IntradaySnapshotPurpose.EntryPricing },
+    ]) {
+      expect(constructStreamingSnapshot(cut, request)).toMatchObject({ _tag: 'Failure', failure: { reason: 'rows' } })
+    }
+    for (const record of [
+      futureQuote('AAPL', 3),
+      { ...futureQuote('MSFT', 3), value: '{' },
+      futureQuote('MSFT', 3, 'AAPL'),
+    ]) {
+      const blocked = cutFor(incorporateMarketRecord(state, record, multiple, end + 2600))
+      expect(inspectStreamingPricingQuote(blocked, stale, 60_000)).toEqual({ _tag: 'LoadSnapshot' })
+      expect(constructStreamingSnapshot(blocked, liquidation)).toMatchObject({
+        _tag: 'Failure',
+        failure: { reason: 'rows' },
+      })
+    }
+  })
+
+  test('batch pricing identifies the oldest transient quote only when every peer is observable and valid', () => {
+    const symbols = ['AAPL', 'MSFT']
+    const multiple = { ...universe, symbols, universeSymbolHash: sha256(symbols.join(',')) }
+    const liquidation = {
+      ...query,
+      symbols,
+      universe: symbols,
+      universeSymbolHash: multiple.universeSymbolHash,
+      observedAt: new Date(end + 6000).toISOString(),
+      purpose: IntradaySnapshotPurpose.Liquidation,
+    }
+    const aapl = incorporateMarketRecord(emptyStreamingProjection('test-epoch'), quote, multiple, end + 2000)
+    const inspect = (at: number, bp = 230, bs = 100) => {
+      const peer = rawRecord('quotes', 2, end + at, { bp, ap: 231, bs, as: 100 }, 'MSFT')
+      const cut = cutFor(incorporateMarketRecord(aapl, peer, multiple, end + 5500))
+      return inspectStreamingPricingQuote(cut, liquidation, 60_000)
+    }
+    expect(inspect(1000)).toMatchObject({ _tag: 'TransientStaleQuote', symbol: 'MSFT', quoteAgeMs: 5000 })
+    expect(inspect(3000)).toMatchObject({ _tag: 'TransientStaleQuote', symbol: 'AAPL', quoteAgeMs: 4000 })
+    expect(inspect(-54_000)).toEqual({ _tag: 'LoadSnapshot' })
+    expect(inspect(5000, 232)).toEqual({ _tag: 'LoadSnapshot' })
+    expect(inspect(5000, 0, 0)).toEqual({ _tag: 'LoadSnapshot' })
+    expect(inspect(6001)).toEqual({ _tag: 'LoadSnapshot' })
+  })
+
   test('unheld symbol quote eviction does not invalidate a retained held-symbol liquidation quote', () => {
     const symbols = ['AAPL', 'MSFT']
     const multiple = { ...universe, symbols, universeSymbolHash: sha256(symbols.join(',')) }

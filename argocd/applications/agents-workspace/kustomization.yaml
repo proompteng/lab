@@ -4,4 +4,3 @@ namespace: agents
 resources:
   - agents-shell-workspace-ssd.yaml
   - agents-shell-ssd-cutover.yaml
-  - agents-shell-ssd-restore.yaml

@@ -384,12 +384,6 @@ const connectTigerBeetleClient = (
     }),
   )
 
-const acquireTigerBeetleClient = (
-  config: Pick<RuntimeConfig, 'operationTimeoutMs' | 'tigerBeetle'>,
-  dependencies: JournalDependencies,
-): AcquireTigerBeetleClient =>
-  Effect.acquireRelease(connectTigerBeetleClient(config, dependencies), closeTigerBeetleClient)
-
 const requireInstalledTigerBeetleClient = (
   clients: TigerBeetleClientRef,
 ): Effect.Effect<TigerBeetleClient, OperationalError> =>
@@ -479,7 +473,11 @@ export const makeTigerBeetleRequestClient = (
   dependencies: JournalDependencies = defaultDependencies,
 ) =>
   Effect.gen(function* () {
-    const acquireClient = acquireTigerBeetleClient(config, dependencies)
+    let generation = 0
+    const acquireClient = Effect.acquireRelease(connectTigerBeetleClient(config, dependencies), (active) => {
+      generation += 1
+      return closeTigerBeetleClient(active)
+    })
     const clients = yield* ScopedRef.fromAcquire(acquireClient.pipe(Effect.map(Option.some)))
     const clientState = yield* Semaphore.make(1)
     const getClient = getTigerBeetleClient(clients, clientState, acquireClient)
@@ -500,5 +498,5 @@ export const makeTigerBeetleRequestClient = (
           }),
         ),
     }
-    return client
+    return { ...client, generation: () => generation }
   })

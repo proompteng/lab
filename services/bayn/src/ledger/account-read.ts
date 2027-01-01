@@ -22,7 +22,7 @@ export const readLedgerRecords = <A extends { readonly timestamp: bigint }>(
   Effect.gen(function* () {
     const pages: (readonly A[])[] = []
     let totalCount = 0
-    let timestamp = 0n
+    let timestamp = query.timestamp_min > 0n ? query.timestamp_min - 1n : 0n
     let shortPageSeen = false
     while (totalCount <= expectedCount) {
       const limit = Math.min(LEDGER_BATCH_MAX, expectedCount + 1 - totalCount)
@@ -103,6 +103,32 @@ export const readAccountLedgerCounts = (
       ),
       transfers: readLedgerRecords(queries.transfers, transferCount, (filter) =>
         client.request('verify-account-transfers', (active) => active.queryTransfers(filter)),
+      ),
+    },
+    { concurrency: 2 },
+  )
+}
+
+export const readAccountLedgerSince = (
+  client: TigerBeetleRequestClient,
+  runKey: bigint,
+  runTag: bigint,
+  accountCount: number,
+  anchorTimestamp: bigint,
+  deltaTransferCount: number,
+  ledger: number,
+) => {
+  const expectedTailCount = deltaTransferCount + 1
+  const queries = accountReconciliationQueriesForCounts(runKey, runTag, accountCount, expectedTailCount, ledger)
+  return Effect.all(
+    {
+      accounts: readLedgerRecords(queries.accounts, accountCount, (filter) =>
+        client.request('verify-account-accounts', (active) => active.queryAccounts(filter)),
+      ),
+      transfers: readLedgerRecords(
+        { ...queries.transfers, timestamp_min: anchorTimestamp },
+        expectedTailCount,
+        (filter) => client.request('verify-account-transfers', (active) => active.queryTransfers(filter)),
       ),
     },
     { concurrency: 2 },

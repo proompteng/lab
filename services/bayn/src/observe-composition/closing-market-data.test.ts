@@ -2384,6 +2384,21 @@ describe('closing market-data fallback boundaries', () => {
     expect(executionEvidenceContinuationDelayMs(waiting, 30_000, activeCycle.window.executionCloseAt)).toBeUndefined()
   })
 
+  test('pending protection cancellation uses the fast 500ms confirmation cadence', () => {
+    const waiting = {
+      outcome: 'RECOVERED',
+      action: 'WAITING',
+      waitReason: 'PROTECTION_CANCEL_PENDING',
+      observedAt: at,
+      cycle: activeCycle,
+    } as const
+    expect(executionEvidenceContinuationDelayMs(waiting, 30_000, at)).toBe(500)
+    expect(executionEvidenceContinuationDelayMs(waiting, 200, at)).toBe(200)
+    const close = Date.parse(activeCycle.window.executionCloseAt)
+    expect(executionEvidenceContinuationDelayMs(waiting, 30_000, new Date(close - 250).toISOString())).toBe(250)
+    expect(executionEvidenceContinuationDelayMs(waiting, 30_000, activeCycle.window.executionCloseAt)).toBeUndefined()
+  })
+
   test.each([
     'protective',
     'short-protective',

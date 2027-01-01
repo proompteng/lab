@@ -39,7 +39,7 @@ run_with_helm3() {
   # Primary: use an already-installed Helm v3 on PATH (works in CI containers).
   # Fallback: use mise to provide Helm v3 when it can install it.
   if command -v helm >/dev/null 2>&1; then
-    if helm version --short 2>/dev/null | grep -qE '^v3\.'; then
+    if [[ "$(helm version --short 2>/dev/null)" == v3.* ]]; then
       "$@"
       return $?
     fi
@@ -62,21 +62,27 @@ run_with_helm3 python3 -m unittest discover -s "${CHART_DIR}/tests"
 for identity_mode in default override; do
   identity_name='Greg Konush'
   identity_email='12027037+gregkonush@users.noreply.github.com'
-  identity_args=()
+  identity_args=(--values "${ARGOCD_AGENTS_DIR}/values.yaml")
   if [[ "${identity_mode}" == override ]]; then
     identity_name='Another Operator'
     identity_email='operator@example.invalid'
-    identity_args=(
+    identity_args+=(
       --set-string "agentsShell.env.vars.AGENTS_SHELL_GIT_USER_NAME=${identity_name}"
       --set-string "agentsShell.env.vars.AGENTS_SHELL_GIT_USER_EMAIL=${identity_email}"
     )
   fi
-  identity_render="$(mktemp)"
-  run_with_helm3 helm template agents "${CHART_DIR}" --kube-version "${KUBE_VERSION_FOR_HELM}" \
-    --namespace agents --values "${ARGOCD_AGENTS_DIR}/values.yaml" "${identity_args[@]}" >"${identity_render}"
-  python3 "${ROOT_DIR}/scripts/agents/check-shell-git-identity.py" "${identity_render}" \
-    "${ROOT_DIR}/services/agents/scripts/agents-shell-entrypoint.sh" "${identity_name}" "${identity_email}"
-  rm -f "${identity_render}"
+  for workspace_mode in mounted bootstrap; do
+    render_args=("${identity_args[@]}")
+    if [[ "${workspace_mode}" == bootstrap ]]; then
+      render_args+=(--set agentsShell.workspace.bootstrap.enabled=true)
+    fi
+    identity_render="$(mktemp)"
+    run_with_helm3 helm template agents "${CHART_DIR}" --kube-version "${KUBE_VERSION_FOR_HELM}" \
+      --namespace agents "${render_args[@]}" >"${identity_render}"
+    python3 "${ROOT_DIR}/scripts/agents/check-shell-git-identity.py" "${identity_render}" \
+      "${ROOT_DIR}/services/agents/scripts/agents-shell-entrypoint.sh" "${identity_name}" "${identity_email}" "${workspace_mode}"
+    rm -f "${identity_render}"
+  done
 done
 
 runner_rbac_render="$(mktemp)"
