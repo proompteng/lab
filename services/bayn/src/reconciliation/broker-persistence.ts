@@ -82,8 +82,9 @@ export const buildReconciliationPass = (
         asOfInclusive: true,
       })
   const orders = persisted.brokerOrders ?? snapshot.orders
+  // Validate cumulative fills against the full cut before publishing the compact decision state.
   const sessionStoppedSides = deriveSessionStoppedSides({
-    orders,
+    orders: snapshot.orders,
     fills: Result.isSuccess(extracted) ? extracted.success.sessionFills : snapshot.fills,
     sessionDate,
     ...(persisted.protectiveStopIntentIds === undefined
@@ -96,7 +97,7 @@ export const buildReconciliationPass = (
       sessionEquityFees: persisted.equityFees,
       expectedPositions: snapshot.positions,
       requireCompletePositionCoverage: true,
-      brokerOrders: orders,
+      brokerOrders: snapshot.orders,
       sessionDate,
       accountId,
       cutoffAt: snapshot.reconciledAt,

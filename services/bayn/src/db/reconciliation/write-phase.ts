@@ -7,10 +7,12 @@ import { Sha256Schema as Sha256, strictParseOptions } from '../../schemas'
 import {
   settledOrderTailSchemaVersion,
   stripOrderObservedAt,
+  verifyOrdersBookCoherent,
   type ReconciliationComparison,
   type SettledOrderTail,
 } from '../../reconciliation/broker-model'
 import { compareText } from '../../reconciliation/broker-reconciler-model'
+import { settledOrderClock } from './order-history'
 import { restrictAuthority } from './risk-context'
 import {
   attempt,
@@ -91,11 +93,18 @@ export const writeReconciliationPhase = (
       const settledTailHash = settledTail?.settledOrderTail.tailHash ?? null
       if (settledTail !== undefined) {
         const { tailHash, orderCount } = settledTail.settledOrderTail
-        if (settledTail.settledTailOrders.length !== orderCount) {
+        if (
+          settledTail.settledTailOrders.length !== orderCount ||
+          !verifyOrdersBookCoherent(
+            settledTail.settledTailOrders,
+            accountId,
+            settledTail.settledOrderTail.latestObservedAt,
+          )
+        ) {
           return yield* storeError(
             'reconcile',
             'invariant',
-            'Settled order tail orderCount does not match payload length',
+            'Settled order tail does not match its account, sequence or page clocks',
           )
         }
         const [tailExists] = yield* decodeTailExists(
@@ -109,16 +118,13 @@ export const writeReconciliationPhase = (
           `,
         )
         if (!tailExists.exists) {
-          const sortedOrders = settledTail.settledTailOrders.toSorted((left, right) =>
-            compareText(left.brokerOrderId, right.brokerOrderId),
-          )
-          const strippedOrders = sortedOrders.map(stripOrderObservedAt)
+          const strippedOrders = settledTail.settledTailOrders.map(stripOrderObservedAt)
           yield* sql`
             INSERT INTO broker_order_tails (
-              tail_hash, schema_version, account_id, order_count, orders
+              tail_hash, schema_version, account_id, order_count, source_sequences
             ) VALUES (
               ${tailHash}, ${settledOrderTailSchemaVersion}, ${accountId},
-              ${orderCount}::integer, ${sql.json(strippedOrders)}
+              ${orderCount}::integer, public.bayn_order_sources(${accountId}, ${sql.json(strippedOrders)})
             )
             ON CONFLICT (tail_hash) DO NOTHING
           `
@@ -138,23 +144,25 @@ export const writeReconciliationPhase = (
           }
         }
       }
+      const clock = settledTail === undefined ? null : sql.json(settledOrderClock(settledTail.settledTailOrders))
       const insertedRows = yield* sql<Record<string, unknown>>`
         INSERT INTO reconciliations (
           reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
           content_hash, status, discrepancies, reconciled_at, account_event_id, position_snapshot_id,
-          settled_order_tail_hash
+          settled_order_tail_hash, settled_order_clock
         ) VALUES (
           ${reconciliation.reconciliationId}, ${reconciliation.schemaVersion}, ${reconciliation.accountId},
           ${reconciliation.expectedHash}, ${reconciliation.observedHash}, ${reconciliation.contentHash},
           ${reconciliation.status}, ${sql.json(encodedDiscrepancies)},
           ${reconciliation.reconciledAt}, ${accountEventId}, ${positionSnapshotId},
-          ${settledTailHash}
+          ${settledTailHash}, ${clock}
         )
         ON CONFLICT (reconciliation_id) DO NOTHING
         RETURNING content_hash, (
           account_event_id IS NOT DISTINCT FROM ${accountEventId}::text
           AND position_snapshot_id IS NOT DISTINCT FROM ${positionSnapshotId}::text
           AND settled_order_tail_hash IS NOT DISTINCT FROM ${settledTailHash}::text
+          AND settled_order_clock IS NOT DISTINCT FROM ${clock}::jsonb
         ) AS same_source
         `
       const [stored] = yield* decodeContent(
@@ -165,6 +173,7 @@ export const writeReconciliationPhase = (
                 account_event_id IS NOT DISTINCT FROM ${accountEventId}::text
                 AND position_snapshot_id IS NOT DISTINCT FROM ${positionSnapshotId}::text
                 AND settled_order_tail_hash IS NOT DISTINCT FROM ${settledTailHash}::text
+                AND settled_order_clock IS NOT DISTINCT FROM ${clock}::jsonb
               ) AS same_source
               FROM reconciliations WHERE reconciliation_id = ${reconciliation.reconciliationId}
             `,

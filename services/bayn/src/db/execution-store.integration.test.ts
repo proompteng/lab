@@ -64,6 +64,7 @@ import { BrokerProjectionStoreLive, ExecutionStoreLive } from './execution-store
 import { PostgresClientLive } from './postgres-client'
 import { postgresMigrations } from './postgres-migrations'
 import cashSettlementMigration from '../../migrations/0112_broker_cash_settlements'
+import brokerOrderVersions from '../../migrations/0294_broker_order_versions'
 import { migrationLoader } from './migrations'
 import { prepareFeeAccrual } from '../accounting/fee-accrual'
 import { brokerFeeLedgerPlan } from '../accounting/domain'
@@ -82,7 +83,12 @@ import type { Observed, StableBrokerSnapshot } from '../reconciliation/broker-re
 import { resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
 import { makeObservedEntryFixture, prepareObservedBatchRequests } from '../jev/xenon-observed.test-support'
 import { quantityScale } from '../quantity'
-import { reconciledStateHash, settledOrderTailSchemaVersion } from '../reconciliation/broker-model'
+import {
+  reconciledStateHash,
+  settledOrderTailHash,
+  settledOrderTailSchemaVersion,
+  stripOrderObservedAt,
+} from '../reconciliation/broker-model'
 import { buildReconciliationPass, persistStableSnapshot } from '../reconciliation/broker-persistence'
 import { ReconciliationClock, runOnce } from '../reconciler'
 import {
@@ -92,6 +98,7 @@ import {
   verifyBrokerStateVersion,
   type BrokerSnapshot,
 } from './reconciliation'
+import { readReconciliationOrders } from './reconciliation/order-history'
 import { readReconciliationFingerprints } from './reconciliation/fingerprints'
 import { retainAccountCashReporting, readOpeningCash } from './account-baseline'
 import { prepareFeeActivities, postBrokerFeePlans } from './broker-fees'
@@ -5083,6 +5090,28 @@ describePostgres('PostgreSQL execution persistence', () => {
     )
   })
 
+  test('converts retained settled bodies only after every exact order version resolves', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* resetAndMigratePostgresSchemaWhere((id) => id < 294).pipe(Effect.provide(NodeServices.layer))
+        const prior = { ...order(), status: OrderStatus.Canceled }
+        const digest = Result.getOrThrow(settledOrderTailHash(accountId, [prior]))
+        const bodies = [stripOrderObservedAt(prior)]
+        yield* sql`INSERT INTO broker_order_tails (tail_hash, schema_version, account_id, order_count, orders)
+          VALUES (${digest}, ${settledOrderTailSchemaVersion}, ${accountId}, 1, ${sql.json(bodies)})`
+        expect(Exit.isFailure(yield* Effect.exit(sql.withTransaction(brokerOrderVersions)))).toBe(true)
+        expect(yield* sql`SELECT orders FROM broker_order_tails`).toEqual([{ orders: bodies }])
+
+        const event = yield* (yield* BrokerEventStore).ingest(versionedOrderEvent(occurredAt, prior))
+        yield* sql.withTransaction(brokerOrderVersions)
+        expect(yield* sql`SELECT tail_hash, source_sequences::text[] AS sources FROM broker_order_tails`).toEqual([
+          { tail_hash: digest, sources: [event.sourceSequence] },
+        ])
+      }),
+    )
+  })
+
   test('persists settled broker_order_tails once across repolls, enforces immutability and FK, and emits v2 brokerState', async () => {
     const oldOrderAt = '2026-08-10T15:00:00.000Z'
     const recentOrderAt = '2026-08-28T14:25:00.000Z'
@@ -5239,31 +5268,41 @@ describePostgres('PostgreSQL execution persistence', () => {
         yield* seedTerminalIntent(oldIntentId, 'broker-old-1', 'client-old-1', 'AMD', oldOrderAt)
         yield* seedTerminalIntent(recentIntentId, 'broker-recent-1', 'client-recent-1', 'NVDA', recentOrderAt)
 
-        const orderOccurredAtById = new Map<string, string>([
-          ['broker-old-1', oldOrderAt],
-          ['broker-recent-1', recentOrderAt],
-        ])
+        const lastIntentId = hash('pg-tail-last-intent')
+        yield* seedTerminalIntent(lastIntentId, 'broker-z', 'client-z', 'QQQ', oldOrderAt)
+        const old = makeCanceledOrder('broker-old-1', 'client-old-1', oldIntentId, 'AMD', poll1At)
+        const recent = makeCanceledOrder('broker-recent-1', 'client-recent-1', recentIntentId, 'NVDA', poll1At)
+        const last = makeCanceledOrder('broker-z', 'client-z', lastIntentId, 'QQQ', poll1At)
+        const events = yield* BrokerEventStore
+        const source = yield* events.ingest(versionedOrderEvent(oldOrderAt, old))
+        yield* events.ingest(versionedOrderEvent(recentOrderAt, recent))
+        const lastSource = yield* events.ingest(versionedOrderEvent(oldOrderAt, last))
 
-        // 1. Poll 1: writes 1 row in broker_order_tails and links reconciliations.settled_order_tail_hash.
-        const poll1 = yield* reconciliation.reconcile(
-          accountId,
-          retainBrokerCut(
-            makeFlatAccount('tail-poll-1', poll1At),
-            { accountId, sourceHash: hash('tail-pos-1'), observedAt: poll1At, positions: [] },
-            {
-              orders: [
-                makeCanceledOrder('broker-old-1', 'client-old-1', oldIntentId, 'AMD', poll1At),
-                makeCanceledOrder('broker-recent-1', 'client-recent-1', recentIntentId, 'NVDA', poll1At),
-              ],
-              orderOccurredAtById,
-              reconciledAt: poll1At,
-            },
-          ).pipe(Effect.map((cut) => ({ ...cut, ledgerPostingRequired: false }))),
-        )
-
+        const poll = (at: string, otherPageAt: string, first = old, firstUpdatedAt = oldOrderAt) =>
+          reconciliation.reconcile(
+            accountId,
+            retainBrokerCut(
+              makeFlatAccount(`tail-poll-${at}`, at),
+              { accountId, sourceHash: hash(`tail-pos-${at}`), observedAt: at, positions: [] },
+              {
+                orders: [
+                  { ...first, observedAt: at },
+                  { ...recent, observedAt: at },
+                  { ...last, observedAt: otherPageAt },
+                ],
+                orderOccurredAtById: new Map([
+                  [first.brokerOrderId, firstUpdatedAt],
+                  [recent.brokerOrderId, recentOrderAt],
+                  [last.brokerOrderId, oldOrderAt],
+                ]),
+                reconciledAt: at,
+              },
+            ).pipe(Effect.map((cut) => ({ ...cut, ledgerPostingRequired: false }))),
+          )
+        const poll1 = yield* poll(poll1At, poll1At)
         expect(poll1.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
         expect(poll1.persisted.brokerOrders?.map((o) => o.brokerOrderId)).toEqual(['broker-recent-1'])
-        expect(poll1.persisted.settledOrderTail).toMatchObject({ orderCount: 1, latestObservedAt: poll1At })
+        expect(poll1.persisted.settledOrderTail).toMatchObject({ orderCount: 2, latestObservedAt: poll1At })
         const tailHash = poll1.persisted.settledOrderTail!.tailHash
 
         const pass1 = buildReconciliationPass(poll1, [])
@@ -5278,39 +5317,24 @@ describePostgres('PostgreSQL execution persistence', () => {
           readonly schema_version: string
           readonly account_id: string
           readonly order_count: number
-          readonly orders: readonly Record<string, unknown>[]
-        }>`SELECT tail_hash, schema_version, account_id, order_count, orders FROM broker_order_tails`
-        expect(tailRows1).toHaveLength(1)
-        expect(tailRows1[0]).toMatchObject({
-          tail_hash: tailHash,
-          schema_version: settledOrderTailSchemaVersion,
-          account_id: accountId,
-          order_count: 1,
-        })
-        expect(tailRows1[0]!.orders).toHaveLength(1)
-        expect(tailRows1[0]!.orders[0]!['brokerOrderId']).toBe('broker-old-1')
-        expect(Object.hasOwn(tailRows1[0]!.orders[0]!, 'observedAt')).toBe(false)
+          readonly sources: readonly string[]
+        }>`SELECT tail_hash, schema_version, account_id, order_count, source_sequences::text[] AS sources FROM broker_order_tails`
+        expect(tailRows1).toEqual([
+          {
+            tail_hash: tailHash,
+            schema_version: settledOrderTailSchemaVersion,
+            account_id: accountId,
+            order_count: 2,
+            sources: [source.sourceSequence, lastSource.sourceSequence],
+          },
+        ])
 
-        // 2. Poll 2 (3s later, updated observedAt): same tailHash -> fast-path skip, still 1 row in broker_order_tails!
-        const poll2 = yield* reconciliation.reconcile(
-          accountId,
-          retainBrokerCut(
-            makeFlatAccount('tail-poll-2', poll2At),
-            { accountId, sourceHash: hash('tail-pos-2'), observedAt: poll2At, positions: [] },
-            {
-              orders: [
-                makeCanceledOrder('broker-old-1', 'client-old-1', oldIntentId, 'AMD', poll2At),
-                makeCanceledOrder('broker-recent-1', 'client-recent-1', recentIntentId, 'NVDA', poll2At),
-              ],
-              orderOccurredAtById,
-              reconciledAt: poll2At,
-            },
-          ).pipe(Effect.map((cut) => ({ ...cut, ledgerPostingRequired: false }))),
-        )
+        // The second poll observed two pages at distinct times. Neither creates an order body.
+        const poll2 = yield* poll(poll2At, poll1At)
         expect(poll2.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
         expect(poll2.persisted.settledOrderTail).toEqual({
           tailHash,
-          orderCount: 1,
+          orderCount: 2,
           latestObservedAt: poll2At,
         })
         expect(yield* sql`SELECT count(*)::int AS count FROM broker_order_tails`).toEqual([{ count: 1 }])
@@ -5318,7 +5342,40 @@ describePostgres('PostgreSQL execution persistence', () => {
           yield* sql`SELECT count(*)::int AS count FROM reconciliations WHERE settled_order_tail_hash = ${tailHash}`,
         ).toEqual([{ count: 2 }])
 
-        // 3. Append-only immutability triggers reject UPDATE, DELETE, and TRUNCATE on broker_order_tails.
+        expect(yield* sql`SELECT count(*)::int AS count FROM orders`).toEqual([{ count: 3 }])
+        const pass2 = buildReconciliationPass(poll2, [])
+        expect(yield* readReconciliationOrders(sql, pass2.brokerState)).toEqual(poll2.snapshot.orders)
+        expect(
+          Exit.isFailure(
+            yield* Effect.exit(
+              readReconciliationOrders(sql, {
+                ...pass2.brokerState,
+                reconciliation: { ...pass2.brokerState.reconciliation, reconciliationId: hash('missing') },
+              }),
+            ),
+          ),
+        ).toBe(true)
+
+        // A late correction to one economic field requires exactly one new immutable order event.
+        const poll3At = '2026-08-28T14:30:06.000Z'
+        const correctedAt = '2026-08-10T15:00:01.000Z'
+        const correction = { ...old, limitPriceMicros: '101000000', observedAt: poll3At }
+        expect(Exit.isFailure(yield* Effect.exit(poll(poll3At, poll2At, correction, correctedAt)))).toBe(true)
+        const correctedSource = yield* events.ingest(versionedOrderEvent(correctedAt, correction))
+        const poll3 = yield* poll(poll3At, poll2At, correction, correctedAt)
+        expect(poll3.persisted.reconciliation.status).toBe(ReconciliationStatus.Discrepancy)
+        const correctedTail = poll3.persisted.settledOrderTail!.tailHash
+        expect(correctedTail).not.toBe(tailHash)
+        expect(yield* sql`SELECT count(*)::int AS count FROM orders`).toEqual([{ count: 4 }])
+        expect(
+          yield* sql`SELECT source_sequences::text[] AS sources FROM broker_order_tails WHERE tail_hash = ${correctedTail}`,
+        ).toEqual([{ sources: [correctedSource.sourceSequence, lastSource.sourceSequence] }])
+        expect(yield* readReconciliationOrders(sql, buildReconciliationPass(poll3, []).brokerState)).toEqual(
+          poll3.snapshot.orders,
+        )
+        expect(yield* readReconciliationOrders(sql, pass1.brokerState)).toEqual(poll1.snapshot.orders)
+
+        // Append-only immutability triggers reject UPDATE, DELETE, and TRUNCATE on broker_order_tails.
         const updateExit = yield* Effect.exit(
           sql`UPDATE broker_order_tails SET order_count = 2 WHERE tail_hash = ${tailHash}`,
         )
@@ -5328,18 +5385,19 @@ describePostgres('PostgreSQL execution persistence', () => {
         const truncateExit = yield* Effect.exit(sql`TRUNCATE TABLE broker_order_tails`)
         expect(Exit.isFailure(truncateExit)).toBe(true)
 
-        // 4. Foreign key rejects inserting a reconciliation referencing an unknown settled_order_tail_hash.
-        const missingTailHash = hash('nonexistent-tail')
-        const fkExit = yield* Effect.exit(
-          sql`INSERT INTO reconciliations (
+        const badLink = (account: string, reference: string) =>
+          Effect.flip(
+            sql`INSERT INTO reconciliations (
             reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
-            content_hash, status, discrepancies, reconciled_at, settled_order_tail_hash
+            content_hash, status, discrepancies, reconciled_at, settled_order_tail_hash, settled_order_clock
           ) VALUES (
-            ${hash('fk-test-rec')}, 'bayn.paper-reconciliation.v1', ${accountId},
-            ${hash('exp')}, ${hash('obs')}, ${hash('cnt')}, 'EXACT', '[]'::jsonb, ${poll2At}, ${missingTailHash}
+            ${hash('fk-test-rec')}, 'bayn.paper-reconciliation.v1', ${account},
+            ${hash('exp')}, ${hash('exp')}, ${hash('cnt')}, 'EXACT', '[]'::jsonb, ${poll2At}, ${reference}, ${sql.json({ times: [poll2At] })}
           )`,
-        )
-        expect(Exit.isFailure(fkExit)).toBe(true)
+          )
+        const foreignKey = { code: '23503', constraint: 'reconciliation_settled_order_tail_fk' }
+        expect((yield* badLink(accountId, hash('nonexistent-tail'))).reason.cause).toMatchObject(foreignKey)
+        expect((yield* badLink('other-account', tailHash)).reason.cause).toMatchObject(foreignKey)
       }),
     )
   })
