@@ -1,22 +1,45 @@
+import { types } from 'node:util'
 import { Data, Result, Schema } from 'effect'
 
 import { quantizeInstrumentPriceMicros } from './broker/alpaca-price'
 import { makeExecutionCalendarObservation } from './cycle/construction'
-import { OrderSide, OrderType, RiskOutcome, TimeInForce, intentPlanSchemaVersion } from './execution/contracts'
+import {
+  OrderSide,
+  OrderType,
+  RiskOutcome,
+  TimeInForce,
+  intentPlanSchemaVersion,
+  type Order,
+} from './execution/contracts'
 import { deriveExecutionIntentPricing } from './execution/intent-pricing'
 import { executionIntentIdForDecodedPlan, makeExecutionIntentFromDecodedPlan } from './execution/intents/domain'
 import { legacyExecutionAuthorityToken } from './execution/legacy-wire'
 import { entryBracketProtection } from './execution/position-protection'
-import { canonicalHashV1Result, canonicalJsonEqualV1 } from './hash'
-import { isFrozenEvidence } from './immutable-evidence'
-import { createInternalSlot } from './internal-brand'
+import {
+  attachVerifiedFrozenCanonicalBytes,
+  canonicalHashV1Result,
+  canonicalJsonEqualV1,
+  canonicalUtf8BytesV1Result,
+  sha256,
+} from './hash'
+import { freezeEvidence, isFrozenEvidence } from './immutable-evidence'
+import { createInternalSlot, hasOnlyInternalNonEnumerableDataSymbols } from './internal-brand'
 import {
   verifiedJevEntryTargetHash,
   withVerifiedJevTargetCapture,
   type VerifiedJevDecisionEvidence,
 } from './jev/decision'
 import { makeEntryAblationPolicy } from './jev/entry-ablation-policy'
-import { jevProfitTargetLimitCeilings, jevProfitTargetLimitFloors } from './jev/exit'
+import {
+  JevExitEvidenceSchema,
+  JevExitTargetSchema,
+  deriveJevExitTargetMaterial,
+  jevProfitTargetLimitCeilings,
+  jevProfitTargetLimitFloors,
+  type JevExitEvidence,
+  type JevExitTarget,
+} from './jev/exit'
+import { JevPurpose, isOwnedJevPortfolio } from './jev/portfolio'
 import {
   decodeChartJevProtocol,
   retainedJevProtocolV38Document,
@@ -36,7 +59,13 @@ import {
 } from './market-hours'
 import { Reason, evaluate, isAuthorityNotGrantedReason } from './risk'
 import { Sha256Schema, strictParseOptions } from './schemas'
-import { reconciledStateHash } from './reconciliation/broker-model'
+import {
+  decodeAndInternFrozenOrders,
+  internVerifiedFrozenOrders,
+  isVerifiedFrozenOrderArray,
+  reconciledStateHash,
+  verifyOrdersBookCoherent,
+} from './reconciliation/broker-model'
 import { ceilDiv } from './strategy/execution-model/fixed-point'
 import {
   defaultIntradayMomentumProtocolDocument,
@@ -148,6 +177,7 @@ const executionMaterialIssues = (
   if (strategyDecision !== undefined) {
     const knownStrategyHash =
       verifiedJevEntryTargetHash(strategyDecision) ??
+      verifiedJevExitTargetHash(strategyDecision) ??
       (capturedStrategyDecision?.target === strategyDecision ? capturedStrategyDecision.targetHash : undefined)
     const strategyDecisionHash =
       knownStrategyHash !== undefined ? Result.succeed(knownStrategyHash) : canonicalHashV1Result(strategyDecision)
@@ -965,16 +995,304 @@ const detachCanonicalValue = (value: unknown): unknown => {
   if (typeof value !== 'object' || value === null) return value
   if (isFrozenEvidence(value)) return value
   if (Array.isArray(value)) {
+    if (Object.isFrozen(value) && !types.isProxy(value)) {
+      let copy: unknown[] | undefined
+      for (let index = 0; index < value.length; index++) {
+        const item = value[index]
+        const detached = detachCanonicalValue(item)
+        if (!Object.is(detached, item)) {
+          if (copy === undefined) copy = value.slice(0, index)
+          copy.push(detached)
+        } else if (copy !== undefined) {
+          copy.push(detached)
+        }
+      }
+      return copy ?? value
+    }
     return value.map(detachCanonicalValue)
   }
-  const copy: Record<string, unknown> = {}
   const record = value as Record<string, unknown>
   const keys = Object.keys(record)
+  if (Object.isFrozen(value) && !types.isProxy(value)) {
+    let copy: Record<string, unknown> | undefined
+    for (let index = 0; index < keys.length; index++) {
+      const key = keys[index]!
+      const item = record[key]
+      const detached = detachCanonicalValue(item)
+      if (!Object.is(detached, item)) {
+        if (copy === undefined) {
+          copy = {}
+          for (let prev = 0; prev < index; prev++) {
+            const prevKey = keys[prev]!
+            copy[prevKey] = record[prevKey]
+          }
+        }
+        copy[key] = detached
+      } else if (copy !== undefined) {
+        copy[key] = detached
+      }
+    }
+    return copy ?? value
+  }
+  const copy: Record<string, unknown> = {}
   for (let index = 0; index < keys.length; index++) {
     const key = keys[index]!
     copy[key] = detachCanonicalValue(record[key])
   }
   return copy
+}
+
+const verifiedFrozenJevExitTargetHashSlot = createInternalSlot<string>('bayn.decision.verifiedFrozenJevExitTargetHash')
+
+export const verifiedJevExitTargetHash = (value: unknown): string | undefined =>
+  isFrozenEvidence(value) ? verifiedFrozenJevExitTargetHashSlot.get(value) : undefined
+
+const JevExitTargetBaseSchema = Schema.Struct({
+  ...JevExitTargetSchema.fields,
+})
+
+const decodeJevExitTargetBase = Schema.decodeUnknownResult(JevExitTargetBaseSchema, strictParseOptions)
+
+const JevExitEvidenceWithUnknownPortfolioSchema = Schema.Struct({
+  ...JevExitEvidenceSchema.fields,
+  portfolio: Schema.Unknown,
+})
+
+const JevExitTargetBaseWithUnknownPortfolioSchema = Schema.Struct({
+  ...JevExitTargetSchema.fields,
+  evidence: JevExitEvidenceWithUnknownPortfolioSchema,
+})
+
+const decodeJevExitTargetWithUnknownPortfolio = Schema.decodeUnknownResult(
+  JevExitTargetBaseWithUnknownPortfolioSchema,
+  strictParseOptions,
+)
+
+const isPlainEvidenceRecord = (value: unknown): value is Record<string, unknown> => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || types.isProxy(value)) return false
+  const prototype: unknown = Object.getPrototypeOf(value)
+  if (prototype !== Object.prototype && prototype !== null) return false
+  if (!hasOnlyInternalNonEnumerableDataSymbols(value)) return false
+  const names = Object.getOwnPropertyNames(value)
+  for (let index = 0; index < names.length; index++) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, names[index]!)
+    if (descriptor === undefined || descriptor.enumerable !== true || !('value' in descriptor)) return false
+  }
+  return true
+}
+
+/**
+ * Verify a `bayn.jev-exit-target.v5` whose `evidence.portfolio` carries genuine
+ * `decodeJevPortfolio` ownership without re-decoding `JevPortfolioSchema` / `OrderSchema`.
+ * Runs full `JevExitEvidence` validation (protocol, trigger, timestamps), full
+ * `deriveJevExitTargetMaterial` reproduction, and exact canonical equality before
+ * freezing and attaching verified canonical UTF-8 bytes.
+ */
+export const verifyOwnedJevExitTarget = (
+  input: unknown,
+): { readonly target: JevExitTarget; readonly canonicalBytes: Uint8Array; readonly hash: string } | undefined => {
+  if (!isPlainEvidenceRecord(input) || input['schemaVersion'] !== 'bayn.jev-exit-target.v5') return undefined
+  const existingHash = verifiedJevExitTargetHash(input)
+  if (existingHash !== undefined) {
+    const existingBytes = canonicalUtf8BytesV1Result(input)
+    if (Result.isSuccess(existingBytes)) {
+      return { target: input as unknown as JevExitTarget, canonicalBytes: existingBytes.success, hash: existingHash }
+    }
+  }
+  const rawEvidence = input['evidence']
+  if (!isPlainEvidenceRecord(rawEvidence)) return undefined
+  const rawPortfolio = rawEvidence['portfolio']
+  if (!isFrozenEvidence(rawPortfolio) || !isOwnedJevPortfolio(rawPortfolio as JevExitEvidence['portfolio'])) {
+    return undefined
+  }
+  const decoded = decodeJevExitTargetWithUnknownPortfolio(input)
+  if (Result.isFailure(decoded) || decoded.success.evidence.portfolio !== rawPortfolio) return undefined
+  const reproduced = deriveJevExitTargetMaterial(decoded.success.evidence as JevExitEvidence)
+  if (Result.isFailure(reproduced) || !canonicalJsonEqualV1(reproduced.success, input)) return undefined
+  const detached = detachCanonicalValue(reproduced.success) as JevExitTarget
+  const bytesResult = canonicalUtf8BytesV1Result(detached)
+  if (Result.isFailure(bytesResult)) return undefined
+  const hash = sha256(bytesResult.success)
+  const target = Object.isExtensible(detached) ? detached : ({ ...detached } as JevExitTarget)
+  verifiedFrozenJevExitTargetHashSlot.attach(target, hash)
+  freezeEvidence(target)
+  if (!isFrozenEvidence(target)) return undefined
+  if (!attachVerifiedFrozenCanonicalBytes(target, bytesResult.success, hash)) return undefined
+  return { target, canonicalBytes: bytesResult.success, hash }
+}
+
+/**
+ * Validate a `bayn.jev-exit-target.v5` once (running `JevExitEvidenceSchema` and
+ * `JevPortfolioSchema` once instead of twice via `JevExitTargetSchema` -> `decideJevExit`),
+ * verify `deriveJevExitTargetMaterial(evidence)` matches all target fields, rebind
+ * verified frozen orders to reuse cached canonical bytes, and seal the frozen target
+ * so downstream `makeExecutionDecisionDocument` skips redundant re-validation.
+ */
+export const verifyJevExitTargetOnce = (input: unknown): Result.Result<JevExitTarget, unknown> => {
+  if (verifiedJevExitTargetHash(input) !== undefined) return Result.succeed(input as JevExitTarget)
+  let preVerifiedOrders: readonly Order[] | undefined
+  if (isPlainEvidenceRecord(input) && input['schemaVersion'] === 'bayn.jev-exit-target.v5') {
+    const rawEvidence = input['evidence']
+    const rawPortfolio = isPlainEvidenceRecord(rawEvidence) ? rawEvidence['portfolio'] : undefined
+    const rawBrokerState = isPlainEvidenceRecord(rawPortfolio) ? rawPortfolio['brokerState'] : undefined
+    const rawOrders = isPlainEvidenceRecord(rawBrokerState) ? rawBrokerState['orders'] : undefined
+    if (isVerifiedFrozenOrderArray(rawOrders)) {
+      preVerifiedOrders = rawOrders
+    }
+  }
+  const decoded = decodeJevExitTargetBase(input)
+  if (Result.isFailure(decoded)) return Result.fail(decoded.failure)
+  const target = decoded.success
+  const reproduced = deriveJevExitTargetMaterial(target.evidence)
+  if (Result.isFailure(reproduced)) return Result.fail(reproduced.failure)
+  const { evidence: reproducedEvidence, ...reproducedHeader } = reproduced.success
+  const { evidence: targetEvidence, ...targetHeader } = target
+  if (reproducedEvidence !== targetEvidence || !canonicalJsonEqualV1(reproducedHeader, targetHeader)) {
+    return Result.fail('the complete exit evidence must reproduce the exact flat target')
+  }
+  const ordersToBind = preVerifiedOrders ?? internVerifiedFrozenOrders(target.evidence.portfolio.brokerState.orders)
+  const boundTarget: JevExitTarget =
+    ordersToBind === target.evidence.portfolio.brokerState.orders
+      ? target
+      : {
+          ...target,
+          evidence: {
+            ...target.evidence,
+            portfolio: {
+              ...target.evidence.portfolio,
+              brokerState: {
+                ...target.evidence.portfolio.brokerState,
+                orders: ordersToBind,
+              },
+            },
+          },
+        }
+  const detached = detachCanonicalValue(boundTarget) as JevExitTarget
+  const bytesResult = canonicalUtf8BytesV1Result(detached)
+  if (Result.isFailure(bytesResult)) return Result.fail(bytesResult.failure)
+  const hash = sha256(bytesResult.success)
+  const sealed = Object.isExtensible(detached) ? detached : ({ ...detached } as JevExitTarget)
+  verifiedFrozenJevExitTargetHashSlot.attach(sealed, hash)
+  freezeEvidence(sealed)
+  if (isFrozenEvidence(sealed)) {
+    attachVerifiedFrozenCanonicalBytes(sealed, bytesResult.success, hash)
+  }
+  return Result.succeed(sealed)
+}
+
+/**
+ * Detach and freeze a caller-supplied `bayn.jev-exit-target.v5` candidate in the
+ * parent process (reusing interned frozen orders) so worker IPC can omit the
+ * multi-MB `strategyDecision` on return once the worker verifies and proves the
+ * exact matching `strategyDecisionHash`. Does NOT grant validation bypass.
+ */
+export const prepareDetachedExitTargetCandidate = (
+  input: unknown,
+): { readonly target: JevExitTarget; readonly hash: string; readonly orders: readonly Order[] } | undefined => {
+  if (!isPlainEvidenceRecord(input) || input['schemaVersion'] !== 'bayn.jev-exit-target.v5') return undefined
+  const rawEvidence = input['evidence']
+  if (!isPlainEvidenceRecord(rawEvidence)) return undefined
+  const rawPortfolio = rawEvidence['portfolio']
+  if (!isPlainEvidenceRecord(rawPortfolio)) return undefined
+  const rawBrokerState = rawPortfolio['brokerState']
+  if (!isPlainEvidenceRecord(rawBrokerState)) return undefined
+  const rawOrders = rawBrokerState['orders']
+  if (!Array.isArray(rawOrders) || types.isProxy(rawOrders)) return undefined
+  const verifiedOrders = decodeAndInternFrozenOrders(rawOrders)
+  if (Result.isFailure(verifiedOrders)) return undefined
+  const frozenOrders = verifiedOrders.success
+  const withFrozenOrders =
+    frozenOrders === rawOrders
+      ? input
+      : {
+          ...input,
+          evidence: {
+            ...rawEvidence,
+            portfolio: {
+              ...rawPortfolio,
+              brokerState: {
+                ...rawBrokerState,
+                orders: frozenOrders,
+              },
+            },
+          },
+        }
+  const detached = detachCanonicalValue(withFrozenOrders)
+  const frozen = freezeEvidence(detached)
+  if (!isFrozenEvidence(frozen)) return undefined
+  const hashResult = canonicalHashV1Result(frozen)
+  if (Result.isFailure(hashResult)) return undefined
+  return {
+    target: frozen as JevExitTarget,
+    hash: hashResult.success,
+    orders: frozenOrders,
+  }
+}
+
+/**
+ * Replace a verified frozen exit target's order array with an identical interned
+ * frozen order array while preserving its verified target hash slot and bytes.
+ */
+export const replaceVerifiedExitTargetOrders = (target: JevExitTarget, orders: readonly Order[]): JevExitTarget => {
+  const existingOrders = target.evidence.portfolio.brokerState.orders
+  if (existingOrders === orders) return target
+  const sameElements =
+    existingOrders.length === orders.length && existingOrders.every((order, index) => order === orders[index])
+  if (!sameElements) return target
+  const existingHash = verifiedJevExitTargetHash(target)
+  const existingBytes = existingHash !== undefined ? canonicalUtf8BytesV1Result(target) : undefined
+  const updated: JevExitTarget = {
+    ...target,
+    evidence: {
+      ...target.evidence,
+      portfolio: {
+        ...target.evidence.portfolio,
+        brokerState: {
+          ...target.evidence.portfolio.brokerState,
+          orders,
+        },
+      },
+    },
+  }
+  if (existingHash !== undefined) {
+    verifiedFrozenJevExitTargetHashSlot.attach(updated, existingHash)
+    freezeEvidence(updated)
+    if (isFrozenEvidence(updated) && existingBytes !== undefined && Result.isSuccess(existingBytes)) {
+      attachVerifiedFrozenCanonicalBytes(updated, existingBytes.success, existingHash)
+    }
+  }
+  return updated
+}
+
+/**
+ * Worker-side receiver for an owned `bayn.jev-exit-target.v5` transported from the
+ * parent process. Verifies `sha256(canonicalUtf8Bytes) === expectedHash`, validates
+ * structural target/evidence schemas, requires verified frozen orders, and proves
+ * `canonicalHashV1Result(target) === expectedHash` before attaching frozen bytes.
+ */
+export const retainCompactOwnedWorkerExitTarget = (
+  input: unknown,
+  canonicalUtf8Bytes: Uint8Array,
+  expectedHash: string,
+): JevExitTarget | undefined => {
+  if (!(canonicalUtf8Bytes instanceof Uint8Array) || typeof expectedHash !== 'string') return undefined
+  if (sha256(canonicalUtf8Bytes) !== expectedHash) return undefined
+  const decoded = decodeJevExitTargetWithUnknownPortfolio(input)
+  if (Result.isFailure(decoded)) return undefined
+  const portfolio = decoded.success.evidence.portfolio
+  if (!isPlainEvidenceRecord(portfolio) || portfolio['purpose'] !== JevPurpose.Manage) return undefined
+  const brokerState = portfolio['brokerState']
+  if (!isPlainEvidenceRecord(brokerState) || !isVerifiedFrozenOrderArray(brokerState['orders'])) return undefined
+  const actualHash = canonicalHashV1Result(decoded.success)
+  if (Result.isFailure(actualHash) || actualHash.success !== expectedHash) return undefined
+  const target = Object.isExtensible(decoded.success)
+    ? decoded.success
+    : ({ ...decoded.success } as typeof decoded.success)
+  verifiedFrozenJevExitTargetHashSlot.attach(target, expectedHash)
+  freezeEvidence(target)
+  if (!isFrozenEvidence(target)) return undefined
+  if (!attachVerifiedFrozenCanonicalBytes(target, canonicalUtf8Bytes, expectedHash)) return undefined
+  return target as unknown as JevExitTarget
 }
 
 export const decodeCycleDecisionDocument = (input: unknown) => {
@@ -1100,20 +1418,119 @@ export const makeExecutionDecisionDocument = (
     (hash) => {
       const detached = detachCanonicalValue(material) as Record<string, unknown>
       const detachedTarget = detached['strategyDecision']
-      if (detachedTarget !== undefined && verifiedJevEntryTargetHash(detachedTarget) !== undefined) {
+      const hasVerifiedTarget =
+        detachedTarget !== undefined &&
+        (verifiedJevEntryTargetHash(detachedTarget) !== undefined ||
+          verifiedJevExitTargetHash(detachedTarget) !== undefined)
+      if (hasVerifiedTarget) {
         const detachedBindings = detached['bindings']
         const ownedDecisionMarketData =
           typeof detachedBindings === 'object' &&
           detachedBindings !== null &&
           isOwnedExecutionMarketDataBinding((detachedBindings as Record<string, unknown>)['decisionMarketData'])
+        const detachedPlannerInput = detached['plannerInput']
+        let restoredPlannerOrders: readonly Order[] | undefined
+        let restoredDeltaRiskOrders: (readonly Order[] | undefined)[] | undefined
+        let decodeInput: Record<string, unknown> = detached
+        if (isPlainEvidenceRecord(detachedPlannerInput)) {
+          const detachedBrokerState = detachedPlannerInput['brokerState']
+          if (
+            isPlainEvidenceRecord(detachedBrokerState) &&
+            isVerifiedFrozenOrderArray(detachedBrokerState['orders']) &&
+            detachedBrokerState['orders'].length > 0
+          ) {
+            restoredPlannerOrders = detachedBrokerState['orders']
+            decodeInput = {
+              ...decodeInput,
+              plannerInput: {
+                ...detachedPlannerInput,
+                brokerState: { ...detachedBrokerState, orders: [] },
+              },
+            }
+          }
+        }
+        const detachedDeltaRisk = detached['deltaRisk']
+        if (Array.isArray(detachedDeltaRisk) && !types.isProxy(detachedDeltaRisk) && detachedDeltaRisk.length > 0) {
+          let compactDeltaRisk: unknown[] | undefined
+          let checkedOrders: readonly Order[] | undefined
+          let checkedAccountId: string | undefined
+          let checkedObservedAt: string | undefined
+          for (let index = 0; index < detachedDeltaRisk.length; index++) {
+            const entry = detachedDeltaRisk[index]
+            if (!isPlainEvidenceRecord(entry)) continue
+            const facts = entry['facts']
+            if (!isPlainEvidenceRecord(facts)) continue
+            const state = facts['state']
+            if (!isPlainEvidenceRecord(state)) continue
+            const rawOrders = state['orders']
+            if (!isVerifiedFrozenOrderArray(rawOrders) || rawOrders.length === 0) continue
+            const account = state['account']
+            const accountId = isPlainEvidenceRecord(account) ? account['accountId'] : undefined
+            const ordersObservedAt = state['ordersObservedAt']
+            if (typeof accountId !== 'string' || typeof ordersObservedAt !== 'string') continue
+            const alreadyChecked =
+              rawOrders === checkedOrders && accountId === checkedAccountId && ordersObservedAt === checkedObservedAt
+            if (!alreadyChecked) {
+              if (!verifyOrdersBookCoherent(rawOrders, accountId, ordersObservedAt)) continue
+              checkedOrders = rawOrders
+              checkedAccountId = accountId
+              checkedObservedAt = ordersObservedAt
+            }
+            restoredDeltaRiskOrders ??= Array.from({ length: detachedDeltaRisk.length })
+            restoredDeltaRiskOrders[index] = rawOrders
+            compactDeltaRisk ??= detachedDeltaRisk.slice()
+            compactDeltaRisk[index] = {
+              ...entry,
+              facts: {
+                ...facts,
+                state: { ...state, orders: [] },
+              },
+            }
+          }
+          if (compactDeltaRisk !== undefined) {
+            decodeInput = { ...decodeInput, deltaRisk: compactDeltaRisk }
+          }
+        }
         const decodeResult = ownedDecisionMarketData
-          ? decodeExecutionDecisionMaterialWithVerifiedTargetAndBinding(detached)
-          : decodeExecutionDecisionMaterialWithVerifiedTarget(detached)
+          ? decodeExecutionDecisionMaterialWithVerifiedTargetAndBinding(decodeInput)
+          : decodeExecutionDecisionMaterialWithVerifiedTarget(decodeInput)
         return Result.flatMap(
           Result.mapError(decodeResult, (cause) =>
             makeDocumentFailure('contract', 'execution decision material failed its durable contract', cause),
           ),
-          (decoded) => {
+          (rawDecoded) => {
+            let decoded: typeof rawDecoded = rawDecoded
+            if (restoredPlannerOrders !== undefined && decoded.plannerInput?.brokerState !== undefined) {
+              decoded = {
+                ...decoded,
+                plannerInput: {
+                  ...decoded.plannerInput,
+                  brokerState: {
+                    ...decoded.plannerInput.brokerState,
+                    orders: restoredPlannerOrders,
+                  },
+                },
+              }
+            }
+            if (restoredDeltaRiskOrders !== undefined) {
+              decoded = {
+                ...decoded,
+                deltaRisk: decoded.deltaRisk.map((entry, index) => {
+                  const orders = restoredDeltaRiskOrders[index]
+                  if (orders === undefined || entry.facts === undefined) return entry
+                  return {
+                    ...entry,
+                    facts: {
+                      ...entry.facts,
+                      state: {
+                        ...entry.facts.state,
+                        orders,
+                      },
+                    },
+                  }
+                }),
+              }
+            }
             const issues = executionMaterialIssues(decoded as ExecutionDecisionValidationMaterial)
             if (issues.length > 0) {
               return Result.fail(

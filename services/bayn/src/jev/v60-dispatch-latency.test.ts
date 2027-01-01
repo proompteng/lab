@@ -27,7 +27,7 @@ import {
   readTransitionVerifiedRequest,
 } from './entry-inference-evidence'
 import { prepareEntryInferenceInput } from './entry-inference-input'
-import { JevEvaluationStore, makeJevDispatch } from './evaluation'
+import { JevEvaluationStore, makeJevDispatch, verifyDeferredXenonDispatch } from './evaluation'
 import {
   JevOutcome,
   decodeJevEvaluationReceipt,
@@ -577,5 +577,43 @@ describe('V60 PAPER dispatch and serialization critical path', () => {
         }),
       ),
     ).toBe(true)
+  })
+
+  test('verifyDeferredXenonDispatch validates prepared and cold V60 requests without PNG render and fails closed on invalid claims', () => {
+    const { requests, observedAt, expiresAt } = buildV60Batch(120)
+    const req = requests[0]!
+    expect(isFrozenEvidence(req)).toBe(true)
+
+    const deferredPrepared = Result.getOrThrow(verifyDeferredXenonDispatch({ request: req, claimedAt: observedAt }))
+    expect(deferredPrepared).toEqual({
+      requestId: req.requestId,
+      claimedAt: observedAt,
+      visualClaim: null,
+    })
+
+    const coldReq = cloneJson(req)
+    const deferredCold = Result.getOrThrow(verifyDeferredXenonDispatch({ request: coldReq, claimedAt: observedAt }))
+    expect(deferredCold).toEqual(deferredPrepared)
+
+    // Expired claim and regressed clock fail closed.
+    expect(Result.isFailure(verifyDeferredXenonDispatch({ request: req, claimedAt: expiresAt }))).toBe(true)
+    expect(
+      Result.isFailure(
+        verifyDeferredXenonDispatch({
+          request: req,
+          claimedAt: new Date(Date.parse(observedAt) - 1).toISOString(),
+        }),
+      ),
+    ).toBe(true)
+
+    // Tampered cold clone (even on makeJevDispatch) fails closed.
+    const tamperedReq = { ...cloneJson(req), requestId: '0'.repeat(64) }
+    expect(Result.isFailure(verifyDeferredXenonDispatch({ request: tamperedReq, claimedAt: observedAt }))).toBe(true)
+    expect(Result.isFailure(makeJevDispatch({ request: tamperedReq, claimedAt: observedAt }))).toBe(true)
+
+    // Tampered protocol version fails closed.
+    const nonXenonReq = cloneJson(req)
+    ;(nonXenonReq.request.protocol as { schemaVersion: string }).schemaVersion = 'bayn.jev.protocol.v46'
+    expect(Result.isFailure(verifyDeferredXenonDispatch({ request: nonXenonReq, claimedAt: observedAt }))).toBe(true)
   })
 })
