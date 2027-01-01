@@ -98,6 +98,12 @@ export type ExecutionDecisionValidationMaterial = Omit<
   readonly strategyDecision?: RecordedRuntimeStrategyDecision
 }
 
+const strategyDecisionBrokerState = (source: RecordedRuntimeStrategyDecision | undefined) => {
+  if (isProtectedEntryTarget(source)) return source.evidence.observation.portfolio.brokerState
+  if (source?.schemaVersion === 'bayn.jev-exit-target.v5') return source.evidence.portfolio.brokerState
+  return undefined
+}
+
 export const executionDecisionPlannerInput = (
   document: Pick<ExecutionDecisionValidationMaterial, 'plannerInput' | 'strategyDecision'>,
 ): (TargetPlannerInput & Pick<typeof RecordedPlannerInputSchema.Type, 'entryRestriction'>) | undefined => {
@@ -105,9 +111,8 @@ export const executionDecisionPlannerInput = (
   if (input === undefined) return undefined
   const { brokerState, refreshedReconciliation, ...facts } = input
   if (brokerState !== undefined) return refreshedReconciliation === undefined ? { ...facts, brokerState } : undefined
-  const source = document.strategyDecision
-  if (!isProtectedEntryTarget(source)) return undefined
-  const observed = source.evidence.observation.portfolio.brokerState
+  const observed = strategyDecisionBrokerState(document.strategyDecision)
+  if (observed === undefined) return undefined
   return {
     ...facts,
     brokerState:
