@@ -51,6 +51,7 @@ export default Effect.gen(function* () {
   DECLARE
     v_day date;
     v_first_bps integer;
+    v_has_prior_untracked boolean;
   BEGIN
     IF TG_OP = 'TRUNCATE' THEN
       TRUNCATE public.valuation_session_drawdowns;
@@ -58,6 +59,24 @@ export default Effect.gen(function* () {
     END IF;
     v_day := (NEW.as_of AT TIME ZONE 'America/New_York')::date;
     v_first_bps := CASE WHEN NEW.equity_micros <= 0 THEN 10000 ELSE 0 END;
+    -- Only check for pre-migration historical rows when initializing a new summary row.
+    -- Ignore later rows inserted in the same statement/transaction so bulk in-order inserts stay O(1).
+    v_has_prior_untracked := NOT EXISTS (
+      SELECT 1
+      FROM public.valuation_session_drawdowns
+      WHERE account_id = NEW.account_id AND trading_date = v_day
+    ) AND EXISTS (
+      SELECT 1
+      FROM public.valuations
+      WHERE account_id = NEW.account_id
+        AND (as_of AT TIME ZONE 'America/New_York')::date = v_day
+        AND valuation_id <> NEW.valuation_id
+        AND (
+          pg_catalog.age(xmin) <> 0
+          OR as_of < NEW.as_of
+          OR (as_of = NEW.as_of AND valuation_id COLLATE "C" < NEW.valuation_id COLLATE "C")
+        )
+    );
     INSERT INTO public.valuation_session_drawdowns (
       account_id,
       trading_date,
@@ -74,7 +93,7 @@ export default Effect.gen(function* () {
       NEW.valuation_id,
       NEW.equity_micros,
       v_first_bps,
-      false
+      v_has_prior_untracked
     )
     ON CONFLICT (account_id, trading_date) DO UPDATE SET
       out_of_order = valuation_session_drawdowns.out_of_order OR NOT (
@@ -580,7 +599,7 @@ export default Effect.gen(function* () {
         jt.reason = 'PROFIT_TARGET'
         OR (
           jt.reason = 'PROTECTION_RELEASED'
-          AND jt.portfolio_purpose = 'Manage'
+          AND jt.portfolio_purpose = 'MANAGE'
           AND jt.portfolio_profit_exit_requested = 'true'::jsonb
         ),
         false

@@ -107,6 +107,31 @@ postgresTest('migration 0287 accelerates session drawdowns, intent fingerprints,
         { session_drawdown: { highWaterEquityMicros: '125000000000', maxDrawdownBpsFloor: 1000 } },
       ])
 
+      // Delayed insert into an unbackfilled historical session must mark out_of_order = true and use exact fallback.
+      const histAccount = 'acc-wave13-hist'
+      yield* sql`INSERT INTO valuations (valuation_id, schema_version, account_id, source_hash, cash_micros, long_market_value_micros, short_market_value_micros, equity_micros, as_of)
+        VALUES
+          (encode(sha256('h-1'::bytea), 'hex'), 'bayn.paper-valuation.v1', ${histAccount}, encode(sha256('h-1'::bytea), 'hex'), 100000000000, 0, 0, 100000000000, '2026-10-01T14:30:00Z'::timestamptz),
+          (encode(sha256('h-2'::bytea), 'hex'), 'bayn.paper-valuation.v1', ${histAccount}, encode(sha256('h-2'::bytea), 'hex'), 95000000000, 0, 0, 95000000000, '2026-10-01T14:31:00Z'::timestamptz)`
+      // Simulate pre-migration session outside backfill window by clearing its summary row before a later insert arrives.
+      yield* sql`DELETE FROM valuation_session_drawdowns WHERE account_id = ${histAccount} AND trading_date = '2026-10-01'::date`
+      yield* sql`INSERT INTO valuations (valuation_id, schema_version, account_id, source_hash, cash_micros, long_market_value_micros, short_market_value_micros, equity_micros, as_of)
+        VALUES (encode(sha256('h-3'::bytea), 'hex'), 'bayn.paper-valuation.v1', ${histAccount}, encode(sha256('h-3'::bytea), 'hex'), 94000000000, 0, 0, 94000000000, '2026-10-01T14:32:00Z'::timestamptz)`
+      const [histState] = yield* sql<{ readonly out_of_order: boolean }>`
+        SELECT out_of_order FROM valuation_session_drawdowns
+        WHERE account_id = ${histAccount} AND trading_date = '2026-10-01'::date
+      `
+      expect(histState?.out_of_order).toBe(true)
+      expect(yield* sessionDrawdownQuery(sql, histAccount, '2026-10-01T14:32:00.000Z')).toEqual([
+        { session_drawdown: { highWaterEquityMicros: '100000000000', maxDrawdownBpsFloor: 600 } },
+      ])
+
+      // Verify insert_native_protection_cancel_command_metadata matches serialized JevPurpose.Manage ('MANAGE').
+      const [fnDef] = yield* sql<{ readonly def: string }>`
+        SELECT pg_get_functiondef('public.insert_native_protection_cancel_command_metadata(text,text,timestamp with time zone,text,jsonb)'::regprocedure) AS def
+      `
+      expect(fnDef?.def).toContain("jt.portfolio_purpose = 'MANAGE'")
+
       // 2. readIntentsFingerprint tracks both intents and jev_be30_commands via trigger-backed revisions.
       const fp0 = yield* readIntentsFingerprint(sql, accountId)
       const fp0Repeat = yield* readIntentsFingerprint(sql, accountId)
