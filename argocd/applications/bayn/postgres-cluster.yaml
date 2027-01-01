@@ -91,11 +91,11 @@ spec:
       cpu: "2"
       memory: 8Gi
   storage:
-    storageClass: local-path
+    storageClass: ssd
     size: 500Gi
     resizeInUseVolumes: false
   walStorage:
-    storageClass: local-path
+    storageClass: ssd
     size: 32Gi
     resizeInUseVolumes: false
   bootstrap:

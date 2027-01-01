@@ -334,6 +334,7 @@ spec:
             defaultMode: 288
         - name: tmp
           emptyDir:
+            medium: Memory
             sizeLimit: 256Mi
         - name: postgres-ca
           secret:

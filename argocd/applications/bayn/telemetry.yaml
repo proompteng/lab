@@ -94,10 +94,17 @@ spec:
           configMap:
             name: bayn-telemetry
         - name: data
-          emptyDir:
-            sizeLimit: 256Mi
+          ephemeral:
+            volumeClaimTemplate:
+              spec:
+                accessModes: [ReadWriteOnce]
+                storageClassName: ssd
+                resources:
+                  requests:
+                    storage: 512Mi
         - name: tmp
           emptyDir:
+            medium: Memory
             sizeLimit: 32Mi
 ---
 apiVersion: v1
