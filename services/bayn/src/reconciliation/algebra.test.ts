@@ -1731,6 +1731,34 @@ describe('PostgreSQL reconciliation algebra', () => {
       latestObservedAt: pollAt,
     })
 
+    // Synthetic child expectations stay ACKNOWLEDGED in accounting after the parent settles.
+    const parent = makeIntentExpectation(bracketParent.brokerOrderId, sharedGroupIntent)
+    const child = (order: Order) => ({
+      ...makeIntentExpectation(order.brokerOrderId, sharedGroupIntent, IntentState.Acknowledged),
+      parentBrokerOrderId: bracketParent.brokerOrderId,
+    })
+    const bracket = (state: IntentExpectation | undefined, status: OrderStatus) =>
+      Result.getOrThrow(
+        partitionBrokerOrders({
+          accountId,
+          orders: [
+            bracketParent,
+            bracketReplacedStop,
+            { ...bracketChildOpen, status, filledQuantityAtoms: status === OrderStatus.PartiallyFilled ? '1' : '0' },
+          ],
+          orderOccurredAtById: occurredAtById,
+          positions: [],
+          fills: [],
+          intents: [...(state === undefined ? [] : [state]), child(bracketReplacedStop), child(bracketChildOpen)],
+          reconciledAt: sessionReconciledAt,
+        }),
+      )
+    expect(bracket(parent, OrderStatus.Canceled).settledTailOrders).toHaveLength(3)
+    expect(bracket(parent, OrderStatus.New).workingOrders).toHaveLength(3)
+    expect(bracket(parent, OrderStatus.PartiallyFilled).workingOrders).toHaveLength(3)
+    expect(bracket({ ...parent, unknownSince: oldAt }, OrderStatus.Canceled).workingOrders).toHaveLength(3)
+    expect(bracket(undefined, OrderStatus.Canceled).workingOrders).toHaveLength(3)
+
     // Without orderOccurredAtById, returns v1 untouched.
     const v1 = Result.getOrThrow(
       partitionBrokerOrders({

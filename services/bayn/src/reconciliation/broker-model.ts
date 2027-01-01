@@ -641,10 +641,20 @@ export const partitionBrokerOrders = (
   const sessionDate = accountTradingDate(reconciledAt)
   const recentCutoffDate = shiftIsoDate(sessionDate, -SETTLED_TAIL_RECENT_DAYS)
 
-  const nonTerminalIntentIds = new Set<string>()
-  for (let index = 0; index < intents.length; index++) {
-    const intent = intents[index]!
-    if (intent.state !== IntentState.Terminal) nonTerminalIntentIds.add(intent.intentId)
+  // Broker-created children get a synthetic ACKNOWLEDGED expectation even after a
+  // bracket closes. Only the parent intent owns its lifecycle. An open leg or any
+  // unresolved mutation still retains the whole family through the lineage tests below.
+  const settledIntentIds = new Set<string>()
+  const unresolvedIntentIds = new Set<string>()
+  for (const intent of intents) {
+    if (intent.parentBrokerOrderId === undefined && intent.state === IntentState.Terminal)
+      settledIntentIds.add(intent.intentId)
+    if (
+      intent.unknownSince !== undefined ||
+      (intent.state !== IntentState.Terminal &&
+        !(intent.state === IntentState.Acknowledged && intent.parentBrokerOrderId !== undefined))
+    )
+      unresolvedIntentIds.add(intent.intentId)
   }
 
   const heldSymbols = new Set<string>()
@@ -679,7 +689,8 @@ export const partitionBrokerOrders = (
     const shouldKeep =
       !terminalOrderStatuses.has(order.status) ||
       order.intentId === undefined ||
-      nonTerminalIntentIds.has(order.intentId) ||
+      !settledIntentIds.has(order.intentId) ||
+      unresolvedIntentIds.has(order.intentId) ||
       heldSymbols.has(order.symbol) ||
       isRecentOrMissingTimestamp
     if (shouldKeep) {

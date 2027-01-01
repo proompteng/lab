@@ -114,6 +114,7 @@ test('runtime migration loader preserves the retained controller cutover sequenc
     [291, 'jev_direct_metadata_columns'],
     [292, 'controller_observations_slimming_and_partitioning'],
     [293, 'cold_archive_receipts'],
+    [294, 'broker_order_versions'],
   ])
 })
 
