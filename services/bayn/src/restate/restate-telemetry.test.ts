@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { createServer } from 'node:http'
+import { gunzipSync } from 'node:zlib'
 
 import type { LogMetadata, LogSource, Request as RestateRequest, RestateLogLevel } from '@restatedev/restate-sdk'
 import type { ReadableSpan, SpanExporter } from '@opentelemetry/sdk-trace-node'
@@ -38,15 +39,29 @@ describe('Bayn Restate telemetry', () => {
   })
 
   test('exports official Restate attempt spans and propagates their W3C context', async () => {
-    let resolveRequest: ((request: { readonly path: string; readonly body: Uint8Array }) => void) | undefined
-    const received = new Promise<{ readonly path: string; readonly body: Uint8Array }>((resolve) => {
+    let resolveRequest:
+      | ((request: {
+          readonly path: string
+          readonly contentEncoding: string | undefined
+          readonly body: Uint8Array
+        }) => void)
+      | undefined
+    const received = new Promise<{
+      readonly path: string
+      readonly contentEncoding: string | undefined
+      readonly body: Uint8Array
+    }>((resolve) => {
       resolveRequest = resolve
     })
     const server = createServer((request, response) => {
       const chunks: Uint8Array[] = []
       request.on('data', (chunk: Uint8Array) => chunks.push(chunk))
       request.on('end', () => {
-        resolveRequest?.({ path: request.url ?? '', body: Buffer.concat(chunks) })
+        resolveRequest?.({
+          path: request.url ?? '',
+          contentEncoding: request.headers['content-encoding'],
+          body: Buffer.concat(chunks),
+        })
         response.writeHead(200).end()
       })
     })
@@ -96,16 +111,18 @@ describe('Bayn Restate telemetry', () => {
 
       const request = await received
       expect(request.path).toBe('/v1/traces')
+      expect(request.contentEncoding).toBe('gzip')
       expect(request.body.byteLength).toBeGreaterThan(0)
-      expect(Buffer.from(request.body).includes(Buffer.from('bayn-execution-controller-test'))).toBe(true)
-      expect(Buffer.from(request.body).includes(Buffer.from('attempt BaynExecutionController/tick'))).toBe(true)
+      const decodedBody = gunzipSync(request.body)
+      expect(decodedBody.includes(Buffer.from('bayn-execution-controller-test'))).toBe(true)
+      expect(decodedBody.includes(Buffer.from('attempt BaynExecutionController/tick'))).toBe(true)
       for (const attribute of [
         'k8s.pod.name',
         'bayn-execution-controller-test-0',
         'k8s.pod.uid',
         '30593454-a2df-4b21-a94b-f97d0b89305b',
       ]) {
-        expect(Buffer.from(request.body).includes(Buffer.from(attribute)), attribute).toBe(true)
+        expect(decodedBody.includes(Buffer.from(attribute)), attribute).toBe(true)
       }
       expect(traceparent).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/)
       if (traceparent === undefined) throw new Error('Restate trace context was not propagated')

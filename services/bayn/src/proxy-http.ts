@@ -9,12 +9,25 @@ export interface ProxyDependencies {
   readonly destroy: (dispatcher: Undici.Dispatcher) => Promise<void>
 }
 
+const proxyConnectTimeoutMs = 4_500
+
 export const proxyAgentOptions = (uri: string): Undici.ProxyAgent.Options => ({
   uri,
   // Keep tunnels warm across the one-minute bar cadence, with a bounded upstream burst.
   keepAliveTimeout: 65_000,
   keepAliveMaxTimeout: 120_000,
   connections: 8,
+  // Skip Undici's HTTP/2 protocol probe gate so concurrent tunnels open in parallel on cold pools.
+  allowH2: false,
+  // Exceeds Squid's 4s connect_timeout so real 503 responses arrive before the client aborts.
+  connectTimeout: proxyConnectTimeoutMs,
+  // Bound stalled HTTP CONNECT responses instead of inheriting Undici's 300s default pool headersTimeout.
+  clientFactory: (origin, opts) =>
+    new Undici.Pool(origin, {
+      ...opts,
+      headersTimeout: proxyConnectTimeoutMs,
+      bodyTimeout: proxyConnectTimeoutMs,
+    }),
 })
 
 const defaultProxy: ProxyDependencies = {
