@@ -2,7 +2,7 @@ import io
 import unittest
 from unittest.mock import Mock
 
-from objects import verify_target
+from objects import verify_devices, verify_target
 from objects_readback import scan
 
 
@@ -24,6 +24,24 @@ def fingerprint(payload=b"abc", metadata=None, uploads=None):
 
 
 class ObjectChecks(unittest.TestCase):
+    def test_reject_nvme_even_on_secondary_devices(self):
+        device = {
+            "id": 6,
+            "devices": "sda",
+            "bluestore_bdev_devices": "sda",
+            "bluefs_dedicated_db": "0",
+            "bluefs_dedicated_wal": "0",
+        }
+        verify_devices([6], [device])
+        for change in (
+            {"devices": "nvme0n1", "bluestore_bdev_devices": "nvme0n1"},
+            {"devices": "sda,nvme0n1", "bluefs_dedicated_db": "1"},
+            {"bluefs_dedicated_wal": "1"},
+            {"id": 7},
+        ):
+            with self.assertRaises(ValueError):
+                verify_devices([6], [device | change])
+
     def test_readback_checks_bytes_and_metadata_on_all_pages(self):
         before = fingerprint()
         self.assertEqual((before["objects"], before["bytes"]), (2, 6))
