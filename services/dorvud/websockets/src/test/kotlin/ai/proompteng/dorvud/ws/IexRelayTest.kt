@@ -222,7 +222,7 @@ class IexRelayTest {
     val relay = IexRelay()
     val bars = "AAPL AMD AMZN AVGO COHR CRDO GOOGL INTC IWM LITE META MRVL MSFT MU NFLX NVDA QQQ SMH SNDK SPY TSLA WDC".split(" ")
     val extraTrades = (bars + roster).distinct()
-    val extraQuotes = (roster + "QQQ").distinct()
+    val extraQuotes = (bars + roster).distinct()
     val entries =
       channels.joinToString(", ") { channel ->
         val names =
@@ -243,9 +243,10 @@ class IexRelayTest {
     assertTrue(job.isActive)
     val qqqTrade = trade.replace("NVDA", "QQQ")
     val iwmTrade = trade.replace("NVDA", "IWM")
-    relay.accept("[$qqqTrade,$iwmTrade,$trade]")
+    val tslaQuote = quote.replace("SPY", "TSLA")
+    relay.accept("[$qqqTrade,$iwmTrade,$tslaQuote,$trade,$quote]")
     assertEquals(
-      "[$trade]",
+      "[$trade,$quote]",
       sub.pending
         .tryReceive()
         .getOrThrow()
