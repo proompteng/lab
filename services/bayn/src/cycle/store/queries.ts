@@ -173,7 +173,7 @@ const verifyReplayOpeningPeak = (
   return { accountId, sourceManifestHash, peakEquityMicros }
 }
 
-export const maximumRetainedDecisionEntries = 4
+export const maximumRetainedDecisionEntries = 16
 export const maximumRetainedDecisionEntryBytes = 16 * 1024 * 1024
 export const maximumRetainedDecisionTotalBytes = 32 * 1024 * 1024
 
@@ -769,33 +769,94 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
                   : sql`false`
             }
             AND (
-              SELECT count(*)::integer
-              FROM intents AS intent
-              JOIN LATERAL (
-                SELECT event.operation, event.event_type
-                FROM mutation_events AS event
-                WHERE event.intent_id = intent.intent_id
-                  AND event.occurred_at <= reconciliation.reconciled_at
-                ORDER BY
-                  CASE event.operation WHEN 'CANCEL' THEN 1 ELSE 0 END DESC,
-                  event.sequence DESC
-                LIMIT 1
-              ) AS latest ON true
-              WHERE intent.account_id = ${document.bindings.accountId}
-                AND (
-                  latest.event_type IN (
-                    'SUBMIT_STARTED', 'SUBMIT_UNKNOWN', 'RECOVERY_NOT_FOUND', 'RECOVERY_UNKNOWN',
-                    'CANCEL_STARTED', 'CANCEL_ACCEPTED', 'CANCEL_UNKNOWN'
+              CASE
+                WHEN to_regclass('pg_temp.intents') IS NULL
+                  AND to_regclass('pg_temp.mutation_events') IS NULL
+                  AND EXISTS (
+                    SELECT 1
+                    FROM pg_catalog.pg_trigger AS trg
+                    JOIN pg_catalog.pg_class AS cls ON cls.oid = trg.tgrelid
+                    WHERE cls.relnamespace = 'public'::regnamespace
+                      AND cls.relname = 'mutation_events'
+                      AND trg.tgname = 'intent_mutation_summary_row'
+                      AND trg.tgenabled IN ('O', 'A')
                   )
-                  OR (
-                    latest.operation = 'CANCEL'
-                    AND latest.event_type = 'RECOVERY_FOUND'
+                THEN (
+                  SELECT count(*)::integer
+                  FROM (
+                    SELECT intent_id FROM intents
+                    WHERE account_id = ${document.bindings.accountId}
+                      AND state <> 'TERMINAL'
+                    UNION
+                    SELECT intent_id FROM intents
+                    WHERE account_id = ${document.bindings.accountId}
+                      AND updated_at > reconciliation.reconciled_at
+                    UNION
+                    SELECT intent_id FROM intent_mutation_summary
+                    WHERE account_id = ${document.bindings.accountId}
+                      AND max_occurred_at > reconciliation.reconciled_at
+                    UNION
+                    SELECT intent_id FROM intent_mutation_summary
+                    WHERE account_id = ${document.bindings.accountId}
+                      AND is_unknown_tip
+                  ) AS candidate
+                  JOIN intents AS intent ON intent.intent_id = candidate.intent_id
+                  JOIN LATERAL (
+                    SELECT event.operation, event.event_type
+                    FROM mutation_events AS event
+                    WHERE event.intent_id = intent.intent_id
+                      AND event.occurred_at <= reconciliation.reconciled_at
+                    ORDER BY
+                      CASE event.operation WHEN 'CANCEL' THEN 1 ELSE 0 END DESC,
+                      event.sequence DESC
+                    LIMIT 1
+                  ) AS latest ON true
+                  WHERE intent.account_id = ${document.bindings.accountId}
                     AND (
-                      intent.state <> 'TERMINAL'
-                      OR intent.updated_at > reconciliation.reconciled_at
+                      latest.event_type IN (
+                        'SUBMIT_STARTED', 'SUBMIT_UNKNOWN', 'RECOVERY_NOT_FOUND', 'RECOVERY_UNKNOWN',
+                        'CANCEL_STARTED', 'CANCEL_ACCEPTED', 'CANCEL_UNKNOWN'
+                      )
+                      OR (
+                        latest.operation = 'CANCEL'
+                        AND latest.event_type = 'RECOVERY_FOUND'
+                        AND (
+                          intent.state <> 'TERMINAL'
+                          OR intent.updated_at > reconciliation.reconciled_at
+                        )
+                      )
                     )
-                  )
                 )
+                ELSE (
+                  SELECT count(*)::integer
+                  FROM intents AS intent
+                  JOIN LATERAL (
+                    SELECT event.operation, event.event_type
+                    FROM mutation_events AS event
+                    WHERE event.intent_id = intent.intent_id
+                      AND event.occurred_at <= reconciliation.reconciled_at
+                    ORDER BY
+                      CASE event.operation WHEN 'CANCEL' THEN 1 ELSE 0 END DESC,
+                      event.sequence DESC
+                    LIMIT 1
+                  ) AS latest ON true
+                  WHERE intent.account_id = ${document.bindings.accountId}
+                    AND (
+                      latest.event_type IN (
+                        'SUBMIT_STARTED', 'SUBMIT_UNKNOWN', 'RECOVERY_NOT_FOUND', 'RECOVERY_UNKNOWN',
+                        'CANCEL_STARTED', 'CANCEL_ACCEPTED', 'CANCEL_UNKNOWN'
+                      )
+                      OR (
+                        latest.operation = 'CANCEL'
+                        AND latest.event_type = 'RECOVERY_FOUND'
+                        AND (
+                          intent.state <> 'TERMINAL'
+                          OR intent.updated_at > reconciliation.reconciled_at
+                        )
+                      )
+                    )
+                )
+              END
             ) = ${riskContext.unknownMutationCount}
           `
     const snapshotEvidence =
