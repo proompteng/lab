@@ -1191,7 +1191,7 @@ export interface CompileJevEntryOptions {
   readonly skipMarketDataBindings?: boolean
 }
 
-const deferredPricingBuckets = new WeakMap<object, Readonly<Record<string, Trailing5sTradeBucket | null>>>()
+const deferredPricingBucketsSymbol = Symbol('bayn.jev.deferredPricingBuckets')
 
 const compileJevEntryCore = (
   decision: ProtectedEntryTarget,
@@ -1918,26 +1918,24 @@ const compileJevEntryCore = (
       }
     }
     return {
-      compiled: {
-        decision,
-        entryQuotes,
-        priceMicros: quotePrices.askPriceMicros,
-        ...quotePrices,
-        maximumBuyQuantityAtoms,
-        maximumSellQuantityAtoms,
-        planningTargetWeights,
-        ...(useTradeAnchored && Object.keys(tradeAnchoredDecisions).length > 0
-          ? { tradeAnchoredDecisions: Object.freeze(tradeAnchoredDecisions) }
-          : {}),
-        ...(riskParityDecisions === undefined ? {} : { riskParityDecisions }),
-      },
-      pricingBuckets,
+      decision,
+      entryQuotes,
+      priceMicros: quotePrices.askPriceMicros,
+      ...quotePrices,
+      maximumBuyQuantityAtoms,
+      maximumSellQuantityAtoms,
+      planningTargetWeights,
+      ...(useTradeAnchored && Object.keys(tradeAnchoredDecisions).length > 0
+        ? { tradeAnchoredDecisions: Object.freeze(tradeAnchoredDecisions) }
+        : {}),
+      ...(riskParityDecisions === undefined ? {} : { riskParityDecisions }),
+      ...(Object.keys(pricingBuckets).length === 0 ? {} : { [deferredPricingBucketsSymbol]: pricingBuckets }),
     }
   })
 
 type CompileJevEntryCoreResult = ReturnType<typeof compileJevEntryCore>
 type CompileJevEntryCoreError = Result.Result.Failure<CompileJevEntryCoreResult>
-export type UnboundCompiledJevEntry = Result.Result.Success<CompileJevEntryCoreResult>['compiled']
+export type UnboundCompiledJevEntry = Result.Result.Success<CompileJevEntryCoreResult>
 
 export const materializeCompiledJevEntryBindings = (
   compiled: UnboundCompiledJevEntry,
@@ -1946,9 +1944,9 @@ export const materializeCompiledJevEntryBindings = (
 ) =>
   Result.gen(function* () {
     const dedicated = pricingSnapshot.manifest.purpose === IntradaySnapshotPurpose.EntryPricing
-    const pricingBuckets = deferredPricingBuckets.get(compiled)
+    const { [deferredPricingBucketsSymbol]: pricingBuckets, ...base } = compiled
     return {
-      ...compiled,
+      ...base,
       ...(dedicated
         ? {
             decisionMarketData: yield* executionMarketDataBinding(decisionSnapshot),
@@ -1990,15 +1988,7 @@ export function compileJevEntry(
   options?: CompileJevEntryOptions,
 ): Result.Result<CompiledJevEntry | UnboundCompiledJevEntry, CompileJevEntryError> {
   return Result.gen(function* () {
-    const { compiled, pricingBuckets } = yield* compileJevEntryCore(
-      decision,
-      decisionSnapshot,
-      pricingSnapshot,
-      options,
-    )
-    if (Object.keys(pricingBuckets).length > 0) {
-      deferredPricingBuckets.set(compiled, pricingBuckets)
-    }
+    const compiled = yield* compileJevEntryCore(decision, decisionSnapshot, pricingSnapshot, options)
     if (options?.skipMarketDataBindings === true) {
       return compiled
     }
