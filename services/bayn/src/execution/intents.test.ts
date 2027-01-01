@@ -29,8 +29,10 @@ import {
   decideIntentInsert,
   decideIntentTransition,
   decideRiskCommit,
+  deduplicateBatchCommits,
   intentIdForPlan,
   executionIntentIdForPlan,
+  matchingStoredCommits,
   plan,
   planExecutionIntent,
   validateCommitIdentity,
@@ -530,5 +532,62 @@ describe('pure intent commit decisions', () => {
     expect(Result.isFailure(decideRiskCommit([], approvedDecision.decisionId))).toBe(true)
     expect(Result.isFailure(decideIntentTransition([{ intent_id: hash('f') }], paperIntent.intentId))).toBe(true)
     expect(Result.isFailure(decideIntentInsert([{ intent_id: 'invalid' }], paperIntent.intentId))).toBe(true)
+  })
+
+  test('deduplicates exact intra-batch repeats and rejects conflicting entries in a batch', async () => {
+    const first = preparedCommit()
+    const secondIntent = await Effect.runPromise(planExecutionIntent({ ...input, symbol: 'AMD' }, riskState()))
+    const { decisionId: _d2, ...secondMaterial } = { ...approvedDecision, intentId: secondIntent.intentId }
+    const secondDecision: RiskDecision = {
+      ...secondMaterial,
+      decisionId: Result.getOrThrow(canonicalHashV1Result(secondMaterial)),
+    }
+    const second = Result.getOrThrow(validateCommitIdentity(secondIntent, secondDecision))
+
+    const deduped = deduplicateBatchCommits([first, second, first])
+    expect(Result.isSuccess(deduped)).toBe(true)
+    if (Result.isSuccess(deduped)) {
+      expect(deduped.success.unique).toEqual([first, second])
+      expect(deduped.success.slots).toEqual([
+        { uniqueIndex: 0, duplicateInBatch: false },
+        { uniqueIndex: 1, duplicateInBatch: false },
+        { uniqueIndex: 0, duplicateInBatch: true },
+      ])
+    }
+
+    // Same target key (symbol/cycle/decision) with different limitPriceMicros => ImmutableIntentMismatch
+    const conflictingIntent = await Effect.runPromise(
+      planExecutionIntent({ ...input, limitPriceMicros: '201000000', notionalLimitMicros: '201000000' }, riskState()),
+    )
+    const { decisionId: _dc, ...conflictingMaterial } = { ...approvedDecision, intentId: conflictingIntent.intentId }
+    const conflictingDecision: RiskDecision = {
+      ...conflictingMaterial,
+      decisionId: Result.getOrThrow(canonicalHashV1Result(conflictingMaterial)),
+    }
+    const conflicting = Result.getOrThrow(validateCommitIdentity(conflictingIntent, conflictingDecision))
+    const intentConflict = deduplicateBatchCommits([first, conflicting])
+    expect(Result.isFailure(intentConflict) && intentConflict.failure._tag).toBe('ImmutableIntentMismatch')
+
+    // Same intent with a different decision => StoredDecisionMismatch
+    const { decisionId: _dd, ...altDecisionMaterial } = { ...approvedDecision, inputHash: hash('e') }
+    const altDecision: RiskDecision = {
+      ...altDecisionMaterial,
+      decisionId: Result.getOrThrow(canonicalHashV1Result(altDecisionMaterial)),
+    }
+    const altPrepared = Result.getOrThrow(validateCommitIdentity(paperIntent, altDecision))
+    const decisionConflict = deduplicateBatchCommits([first, altPrepared])
+    expect(Result.isFailure(decisionConflict) && decisionConflict.failure._tag).toBe('StoredDecisionMismatch')
+
+    // matchingStoredCommits isolates conflicts per prepared entry
+    const storedFirst = storedIntent(IntentState.Approved, approvedDecision)
+    const storedSecond: StoredIntent = {
+      intent: { ...secondIntent, riskDecisionId: secondDecision.decisionId, state: IntentState.Approved },
+      decision: secondDecision,
+      stateVersion: 2,
+      updatedAt: secondDecision.decidedAt,
+    }
+    expect(matchingStoredCommits([storedFirst, storedSecond], first)).toEqual([storedFirst])
+    expect(matchingStoredCommits([storedFirst, storedSecond], second)).toEqual([storedSecond])
+    expect(matchingStoredCommits([storedFirst, storedSecond], conflicting)).toEqual([storedFirst])
   })
 })
