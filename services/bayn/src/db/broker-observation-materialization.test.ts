@@ -476,6 +476,40 @@ describe('Broker snapshot materialization reuse', () => {
     )
   })
 
+  test('retained history stays bound to the original bytes when a poll reuses mutable activities', async () => {
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(at))
+        const valkey = valkeyFixture()
+        const sql = (() => Effect.succeed([{ account_id: accountId }])) as unknown as PgClient.PgClient
+        const store = makeBrokerObservationStore(sql, accountId, revision, 60_000, valkey.cache)
+        const base = observedBrokerSnapshotFixture(accountId, at, at)
+        const fill = base.snapshot.history.fills[0]!
+        const coinDebit = { symbol: 'ETH/USD', quantityAtoms: '1', priceAtoms: '100000000000' }
+        const fee = { accountId, activityId: 'fee', date: '2026-11-17', netAmountMicros: '-1', coinDebit }
+        const history = {
+          ...base.snapshot.history,
+          fills: Array.from({ length: 64 }, (_, index) => ({
+            ...fill,
+            value: { ...fill.value, activityId: `fill-${index}` },
+          })),
+          fees: [{ evidence: fill.evidence, value: fee }],
+        }
+        const poll = { ...base, snapshot: { ...base.snapshot, history } }
+        const publish = store.publish({ generation: 1, startedAt: at }, poll, 0)
+        const first = yield* publish
+        history.fills[0]!.value.priceAtoms = '200000000011'
+        const correctedFill = yield* publish
+        expect(correctedFill).not.toBe(first)
+        fee.netAmountMicros = '-2'
+        const correctedFee = yield* publish
+        expect(correctedFee).not.toBe(correctedFill)
+        coinDebit.quantityAtoms = '2'
+        expect(yield* publish).not.toBe(correctedFee)
+      }),
+    )
+  })
+
   test('publishes and reads large broker history via split compressed core with tiny per-poll envelopes', async () => {
     await run(
       Effect.gen(function* () {
@@ -500,15 +534,16 @@ describe('Broker snapshot materialization reuse', () => {
             }
             throw new Error(`Unexpected SQL in split materialization test: ${query.slice(0, 80)}`)
           })) as unknown as PgClient.PgClient
-        const getVersionedCalls: string[] = []
+        const historyReads: string[] = []
         const putAllSizes: number[] = []
         const cache = {
           ...valkey.cache,
           getVersioned: (key: string, version?: symbol) =>
             Effect.gen(function* () {
-              getVersionedCalls.push(key)
-              spans.push(yield* Effect.currentSpan.pipe(Effect.orDie))
-              return yield* valkey.cache.getVersioned(key, version)
+              if (key.startsWith('bayn:broker:snapshot:')) spans.push(yield* Effect.currentSpan.pipe(Effect.orDie))
+              const result = yield* valkey.cache.getVersioned(key, version)
+              if (key.startsWith('bayn:broker:history:')) historyReads.push(result._tag)
+              return result
             }),
           putAll: (writes: readonly { readonly key: string; readonly value: string; readonly ttlMs: number }[]) =>
             Effect.sync(() => {
@@ -645,6 +680,22 @@ describe('Broker snapshot materialization reuse', () => {
         yield* valkey.cache.put({ key: historyKey, value: 'gz1:corrupt-base64', ttlMs: 300_000 })
         const tamperedExit = yield* reader.read.pipe(Effect.exit)
         expect(Exit.isFailure(tamperedExit)).toBe(true)
+
+        // A fresh publication repairs the broken dependency before the refresh interval.
+        const republish = publisher.publish({ generation: 3, startedAt: at2 }, poll2, 0)
+        yield* republish
+        expect(putAllSizes.at(-1)).toBe(3)
+        expect(yield* reader.read).toEqual(poll2)
+        yield* republish
+        yield* republish
+        expect(historyReads.slice(-2)).toEqual(['Value', 'Unchanged'])
+        expect(putAllSizes.slice(-2)).toEqual([2, 2])
+        yield* cache.remove(historyKey)
+        expect((yield* Effect.flip(reader.read)).message).toContain('history materialization is absent')
+        yield* republish
+        expect(putAllSizes.at(-1)).toBe(3)
+        const restarted = makeBrokerObservationStore(sql, accountId, revision, 60_000, cache)
+        expect(yield* restarted.read).toEqual(poll2)
       }),
     )
   })

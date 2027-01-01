@@ -198,6 +198,7 @@ export const makeCaptureLeaseStore = (
         readonly wire: string
         readonly wireBytes: number
         readonly publishedAtMs: number
+        readonly version: symbol | undefined
       }
     | undefined
 
@@ -507,9 +508,6 @@ export const makeCaptureLeaseStore = (
         yield* validateObservedBrokerSnapshot(value, accountId, yield* currentUtcInstant, maximumAgeMs)
         if (value.startedAt !== ticket.startedAt)
           return yield* observationUnavailable('Broker poll start does not match its durable ticket')
-        const nowIso = yield* currentUtcInstant
-        const nowMs = Date.parse(nowIso)
-        const ttlMs = Math.floor(maximumAgeMs - (nowMs - Date.parse(value.observedAt)))
         let snapshotJson: string
         let snapshotHash: string
         let snapshotBytes: number
@@ -517,43 +515,32 @@ export const makeCaptureLeaseStore = (
         let nextPublishedHistory = lastPublishedHistory
         let historyWireBytes = 0
         if (shouldSplitBrokerSnapshot(value)) {
-          let historyCore: BrokerHistoryCore
-          let historyHash: string
-          let historyKey: string
-          let historyWire: string
-          if (
-            lastPublishedHistory !== undefined &&
-            historyMatchesCore(value.snapshot.history, lastPublishedHistory.core)
-          ) {
-            historyCore = lastPublishedHistory.core
-            historyHash = lastPublishedHistory.hash
-            historyKey = lastPublishedHistory.key
-            historyWire = lastPublishedHistory.wire
-            historyWireBytes = lastPublishedHistory.wireBytes
-          } else {
-            historyCore = extractBrokerHistoryCore(value.snapshot.history)
-            const encodedHistory = yield* encodeHistoryCoreWire(historyCore)
-            historyHash = encodedHistory.hash
-            historyKey = yield* Effect.fromResult(payloads.payloadKey('history', historyHash))
-            historyWire = encodedHistory.wire
-            historyWireBytes = encodedHistory.wireBytes
+          const nowMs = Date.parse(yield* currentUtcInstant)
+          let history = lastPublishedHistory
+          if (history === undefined || !historyMatchesCore(value.snapshot.history, history.core)) {
+            const core = extractBrokerHistoryCore(value.snapshot.history)
+            const { hash, wire, wireBytes } = yield* encodeHistoryCoreWire(core)
+            const key = yield* Effect.fromResult(payloads.payloadKey('history', hash))
+            history = { core, hash, key, wire, wireBytes, publishedAtMs: nowMs, version: undefined }
           }
-          const needsHistoryWrite =
-            lastPublishedHistory === undefined ||
-            lastPublishedHistory.hash !== historyHash ||
-            nowMs - lastPublishedHistory.publishedAtMs >= HISTORY_REFRESH_INTERVAL_MS
-          if (needsHistoryWrite) {
-            historyWrite = { key: historyKey, value: historyWire, ttlMs: HISTORY_KEY_TTL_MS }
+          let needsWrite =
+            history !== lastPublishedHistory || nowMs - history.publishedAtMs >= HISTORY_REFRESH_INTERVAL_MS
+          if (!needsWrite) {
+            // A restart, eviction or peer overwrite can revoke the core before its scheduled refresh.
+            const tracked = yield* cache.getVersioned(history.key, history.version)
+            if (tracked._tag === 'Value' && tracked.value === history.wire) {
+              history = { ...history, version: tracked.version }
+            } else {
+              needsWrite = tracked._tag !== 'Unchanged'
+            }
           }
-          nextPublishedHistory = {
-            core: historyCore,
-            hash: historyHash,
-            key: historyKey,
-            wire: historyWire,
-            wireBytes: historyWireBytes,
-            publishedAtMs: needsHistoryWrite ? nowMs : lastPublishedHistory!.publishedAtMs,
+          if (needsWrite) {
+            historyWrite = { key: history.key, value: history.wire, ttlMs: HISTORY_KEY_TTL_MS }
+            history = { ...history, publishedAtMs: nowMs, version: undefined }
           }
-          const envelope = buildBrokerSnapshotEnvelopeV2(value, historyHash)
+          nextPublishedHistory = history
+          historyWireBytes = history.wireBytes
+          const envelope = buildBrokerSnapshotEnvelopeV2(value, history.hash)
           const encodedEnvelope = yield* canonicalJsonWithHashV1Effect(envelope)
           snapshotJson = encodedEnvelope.body
           snapshotHash = encodedEnvelope.hash
@@ -580,6 +567,7 @@ export const makeCaptureLeaseStore = (
         // Publish acknowledged immutable payloads before exposing their durable fenced references.
         const snapshotKey = yield* Effect.fromResult(payloads.payloadKey('snapshot', snapshotHash))
         const stateKey = yield* Effect.fromResult(payloads.payloadKey('state', stateHash))
+        const ttlMs = Math.floor(maximumAgeMs - (Date.parse(yield* currentUtcInstant) - Date.parse(value.observedAt)))
         const writes =
           historyWrite === undefined
             ? [

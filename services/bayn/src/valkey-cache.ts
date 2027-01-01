@@ -220,13 +220,14 @@ export const makeValkeyCache = Effect.gen(function* () {
 
   const loadVersioned = (key: string) =>
     Effect.gen(function* () {
+      // Readers sharing this connection can reuse the same token until an invalidation or reconnect.
+      const version = versions.get(key) ?? Symbol()
       // Bound the local tracking table. Dropping a token only forces another verified GET.
       versions.delete(key)
       if (versions.size >= 16) {
         const oldest = versions.keys().next().value
         if (oldest !== undefined) versions.delete(oldest)
       }
-      const version = Symbol()
       versions.set(key, version)
       const value = yield* get(key)
       if (value !== null) return { _tag: 'Value', value, version } as const

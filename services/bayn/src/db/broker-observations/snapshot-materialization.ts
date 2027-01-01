@@ -294,13 +294,15 @@ export const extractBrokerHistoryCore = (history: ObservedBrokerSnapshot['snapsh
   for (let index = 0; index < orderRows.length; index++) {
     orders[index] = stripOrderObservedAt(orderRows[index]!.value)
   }
+  // Retain the exact values hashed on this poll, independent of mutable broker inputs.
   const fills: FillActivity[] = Array.from({ length: history.fills.length })
   for (let index = 0; index < history.fills.length; index++) {
-    fills[index] = history.fills[index]!.value
+    fills[index] = { ...history.fills[index]!.value }
   }
   const fees: FeeActivity[] = Array.from({ length: history.fees.length })
   for (let index = 0; index < history.fees.length; index++) {
-    fees[index] = history.fees[index]!.value
+    const fee = history.fees[index]!.value
+    fees[index] = fee.coinDebit === undefined ? { ...fee } : { ...fee, coinDebit: { ...fee.coinDebit } }
   }
   return {
     schemaVersion: HISTORY_CORE_SCHEMA_VERSION,
@@ -363,6 +365,9 @@ export const buildBrokerSnapshotEnvelopeV2 = (
 export const encodeHistoryCoreWire = (core: BrokerHistoryCore) =>
   Effect.gen(function* () {
     const { body: canonicalJson, hash, byteLength: canonicalBytes } = yield* canonicalJsonWithHashV1Effect(core)
+    if (canonicalBytes > MAXIMUM_UNCOMPRESSED_HISTORY_BYTES) {
+      return yield* observationUnavailable('Broker history exceeds the decompression limit')
+    }
     if (canonicalBytes >= 65_536) yield* yieldToEventLoop
     const compressed = gzipSync(Buffer.from(canonicalJson, 'utf8'), { level: 1 })
     const wire = `${HISTORY_WIRE_PREFIX}${compressed.toString('base64')}`

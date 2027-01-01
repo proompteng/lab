@@ -208,6 +208,10 @@ describe('required native Effect Valkey binding', () => {
           expect(yield* cache.getVersioned(key, original.version)).toEqual({ _tag: 'Unchanged' })
           expect(fixture.trackedCommands).toEqual(['CLIENT TRACKING ON', 'GET', 'EXISTS'])
 
+          // An independent reader sharing this client must not evict the publisher's tracked version.
+          expect(yield* cache.getVersioned(key)).toMatchObject({ _tag: 'Value', version: original.version })
+          expect(yield* cache.getVersioned(key, original.version)).toEqual({ _tag: 'Unchanged' })
+
           // The key still exists, but a peer overwrote it before the server handled EXISTS.
           fixture.replyToNextExists(`>2\r\n+invalidate\r\n*1\r\n$${key.length}\r\n${key}\r\n:1\r\n`, 'changed')
           const changed = yield* cache.getVersioned(key, original.version)
