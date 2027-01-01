@@ -1,6 +1,5 @@
 package ai.proompteng.dorvud.ta.flink
 
-import kotlinx.serialization.json.Json
 import org.apache.flink.api.common.functions.OpenContext
 import org.apache.flink.api.common.state.ValueState
 import org.apache.flink.api.common.state.ValueStateDescriptor
@@ -14,12 +13,10 @@ import org.apache.flink.util.Collector
 import org.apache.kafka.clients.producer.ProducerRecord
 import org.slf4j.LoggerFactory
 
-internal fun configureTechnicalMarketFeatures(
-  bars: DataStream<IntradayBarRecord>,
+internal fun technicalMarketFeatureSink(
   ta: FlinkTaConfig,
   topic: String,
-  producerRevision: String,
-) {
+): KafkaSink<TechnicalMarketFeature> {
   val sink =
     KafkaSink
       .builder<TechnicalMarketFeature>()
@@ -27,12 +24,21 @@ internal fun configureTechnicalMarketFeatures(
       .setDeliveryGuarantee(DeliveryGuarantee.AT_LEAST_ONCE)
       .setRecordSerializer(TechnicalMarketFeatureSerializer(topic))
   sink.setKafkaSecurity(ta)
+  return sink.build()
+}
+
+internal fun configureTechnicalMarketFeatures(
+  bars: DataStream<IntradayBarRecord>,
+  ta: FlinkTaConfig,
+  topic: String,
+  producerRevision: String,
+) {
   bars
     .keyBy(::rollingFeatureKey)
     .process(TechnicalMarketFeatureFunction(producerRevision))
     .name("technical-market-features")
     .uid("technical-market-features-v1")
-    .sinkTo(sink.build())
+    .sinkTo(technicalMarketFeatureSink(ta, topic))
     .name("technical-features-kafka")
     .uid("technical-features-kafka-v1")
 }
@@ -44,10 +50,16 @@ internal class TechnicalMarketFeatureFunction(
   private lateinit var emitted: Counter
   private lateinit var rejected: Counter
 
+  @Transient
+  private var inputMemo: MarketFeatureInputMemo? = null
+
+  internal fun inputMemoForTest(): MarketFeatureInputMemo? = inputMemo
+
   override fun open(openContext: OpenContext) {
     state = runtimeContext.getState(ValueStateDescriptor("technical-market-feature-state-v1", TechnicalFeatureState::class.java))
     emitted = runtimeContext.metricGroup.counter("technical_features_emitted_total")
     rejected = runtimeContext.metricGroup.counter("technical_features_rejected_total")
+    inputMemo = MarketFeatureInputMemo(TECHNICAL_INPUT_MEMO_MAX_ENTRIES)
   }
 
   override fun processElement(
@@ -61,6 +73,7 @@ internal class TechnicalMarketFeatureFunction(
         value,
         ctx.timerService().currentProcessingTime(),
         producerRevision,
+        inputMemo,
       )
     transition.rejection?.let { reason ->
       rejected.inc()
@@ -88,15 +101,15 @@ internal class TechnicalMarketFeatureSerializer(
     context: KafkaRecordSerializationSchema.KafkaSinkContext,
     timestamp: Long?,
   ): ProducerRecord<ByteArray, ByteArray> {
-    val key = with(element.material) { listOf(provider, feed, delayClass, universeId, universeSymbolHash, symbol).joinToString("|") }
+    val key = with(element.material) { "$provider|$feed|$delayClass|$universeId|$universeSymbolHash|$symbol" }
     return ProducerRecord(
       topic,
       null,
       element.computedAtMs,
-      key.toByteArray(),
-      Json { encodeDefaults = true }
+      key.toByteArray(Charsets.UTF_8),
+      marketFeatureJson
         .encodeToString(TechnicalMarketFeature.serializer(), element)
-        .toByteArray(),
+        .toByteArray(Charsets.UTF_8),
     )
   }
 }

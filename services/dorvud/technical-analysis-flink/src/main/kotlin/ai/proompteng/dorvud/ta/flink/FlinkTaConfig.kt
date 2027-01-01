@@ -6,6 +6,7 @@ import java.time.Duration
 import java.time.LocalDate
 
 internal const val DEFAULT_TA_SOURCE_LAG_DEGRADED_AFTER_MS: Long = 300_000
+internal const val DEFAULT_TA_BUFFER_TIMEOUT_MS: Long = 5L
 
 data class FlinkTaConfig(
   val bootstrapServers: String,
@@ -55,6 +56,7 @@ data class FlinkTaConfig(
   val clickhouseSchemaInitRetryDelayMs: Long,
   val clickhouseSchemaInitStrict: Boolean,
   val clickhouseRequireReplicatedTables: Boolean,
+  val bufferTimeoutMs: Long? = null,
 ) : Serializable {
   companion object {
     private const val serialVersionUID: Long = 1L
@@ -184,6 +186,7 @@ data class FlinkTaConfig(
         clickhouseSchemaInitRetryDelayMs = envLong("TA_CLICKHOUSE_SCHEMA_INIT_RETRY_DELAY_MS", 2_000),
         clickhouseSchemaInitStrict = envBool("TA_CLICKHOUSE_SCHEMA_INIT_STRICT", true),
         clickhouseRequireReplicatedTables = envBool("TA_CLICKHOUSE_REQUIRE_REPLICATED_TABLES", true),
+        bufferTimeoutMs = env("TA_BUFFER_TIMEOUT_MS")?.toLongOrNull()?.let(::normalizeBufferTimeoutMs),
       )
     }
   }
@@ -192,6 +195,8 @@ data class FlinkTaConfig(
 internal const val DEFAULT_WATERMARK_IDLE_TIMEOUT_MS: Long = 30_000
 
 internal fun normalizeWatermarkIdleTimeoutMs(value: Long): Long = value.coerceAtLeast(1_000)
+
+internal fun normalizeBufferTimeoutMs(value: Long): Long = value.coerceAtLeast(0L)
 
 private val DEFAULT_US_EQUITY_MARKET_HOLIDAYS: Set<LocalDate> =
   setOf(
