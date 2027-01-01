@@ -341,6 +341,35 @@ describe('V60 Xenon concurrent rolling admission gate', () => {
     })
   })
 
+  test('a checkpoint crossed during recovery wakes once without displacing a protective deadline', async () => {
+    const observedAt = '2026-12-29T15:46:00.990Z'
+    const out = await runHeldScopePass({ observedAt, heldEntryRangeEndAt: '2026-12-29T15:32:00.000Z' })
+    expect(out.acquireCalls).toBe(0)
+    if (!('outcome' in out.result) || out.result.outcome !== 'RECOVERED' || out.result.action !== 'WAITING')
+      throw new Error('Expected held wait')
+    const held = out.result
+    const checkpoint = '2026-12-29T15:46:01.000Z'
+    expect(held.concurrentAdmissionWakeAt).toBe(checkpoint)
+    const completedAt = '2026-12-29T15:46:01.023Z'
+    const next = (result: typeof held, at = completedAt) =>
+      executionAdvanceDeadline({ observation: { result: 'SUCCESS', outcome: 'RECOVERED', observedAt }, result }, at, {
+        recoveryDelayMs: 30_000,
+        financialFreshnessMs: 30_000,
+        sessionCloseStartLeadMs: 5 * 60_000,
+      })
+    expect(next(held)).toEqual({ at: '2026-12-29T15:46:01.024Z', reason: ExecutionDeadlineReason.Eligibility })
+    expect(next({ ...held, maximumHoldDueAt: checkpoint })).toEqual({
+      at: '2026-12-29T15:46:01.024Z',
+      reason: ExecutionDeadlineReason.Protection,
+    })
+    expect(next({ ...held, observedAt: checkpoint })?.reason).toBe(ExecutionDeadlineReason.Protection)
+    expect(next(held, '2026-12-29T15:46:06.000Z')?.reason).toBe(ExecutionDeadlineReason.Protection)
+    expect(
+      next({ ...held, cycle: { ...held.cycle, window: { ...held.cycle.window, submissionCutoffAt: completedAt } } })
+        ?.reason,
+    ).toBe(ExecutionDeadlineReason.Protection)
+  })
+
   test('still blocks non-V60 Xenon concurrent admission at rolling checkpoint 75 while holding checkpoint 60', async () => {
     const out = await runHeldScopePass({
       observedAt: '2026-12-29T15:46:01.000Z', // minute 75

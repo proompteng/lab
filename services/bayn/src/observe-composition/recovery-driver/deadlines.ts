@@ -277,16 +277,6 @@ export const computeExecutionAdvanceDeadline = (
             add(availableAtMs, ExecutionDeadlineReason.Eligibility)
           }
         }
-        if ('concurrentAdmissionWakeAt' in result && typeof result.concurrentAdmissionWakeAt === 'string') {
-          const wakeAtMs = Date.parse(result.concurrentAdmissionWakeAt)
-          if (
-            Number.isSafeInteger(wakeAtMs) &&
-            wakeAtMs > now &&
-            wakeAtMs < Date.parse(cycle.window.submissionCutoffAt)
-          ) {
-            add(wakeAtMs, ExecutionDeadlineReason.Eligibility)
-          }
-        }
         if (result.entryExpiryDueAt !== undefined) {
           const entryExpiryMs = Date.parse(result.entryExpiryDueAt)
           const resultObservedMs = Date.parse(result.observedAt)
@@ -300,6 +290,22 @@ export const computeExecutionAdvanceDeadline = (
         }
         const protection = protectionContinuationDelayMs(result, observedAt)
         if (protection !== undefined) after(protection, ExecutionDeadlineReason.Protection)
+        if ('concurrentAdmissionWakeAt' in result && typeof result.concurrentAdmissionWakeAt === 'string') {
+          const wakeAtMs = Date.parse(result.concurrentAdmissionWakeAt)
+          // A held pass can cross a checkpoint before deadline selection. Catch up within one protection tick.
+          // A fresh pass observed at or after that boundary cannot rearm it. Protection wins ties above.
+          const justCrossed =
+            result.waitReason === 'JEV_POSITION_HELD' &&
+            Date.parse(result.observedAt) < wakeAtMs &&
+            now - wakeAtMs < positionProtectionIntervalMs
+          if (
+            Number.isSafeInteger(wakeAtMs) &&
+            (wakeAtMs > now || justCrossed) &&
+            Math.max(wakeAtMs, now + 1) < Date.parse(cycle.window.submissionCutoffAt)
+          ) {
+            add(wakeAtMs, ExecutionDeadlineReason.Eligibility)
+          }
+        }
         if (bound) {
           const closeStartAt =
             closeAt -
