@@ -2,6 +2,7 @@ import { formatRecordedEntryFeatureFlags, resolveBaynFeatureFlagsOverride } from
 import { entryProviderFixture } from '../jev/entry-inference.test-support'
 import { expect, setDefaultTimeout, test } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
+import type { Statement } from 'effect/sql/Statement'
 import { Cause, Clock, Effect, Exit, Layer, Logger, Option, References, Result, Schema, Tracer } from 'effect'
 import { TestClock } from 'effect/testing'
 import { makeSimulatedExecutionClock } from '../intraday-replay/clock'
@@ -30,7 +31,9 @@ import { readIntentBindings } from './intent-bindings'
 import { MutationOperation, unknownOutcome, type SubmitReceipt } from '../broker/alpaca-mutations/model'
 import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import { ExecutionFailure, recover } from '../execution/coordinator'
-import { MutationEventType, MutationStore } from '../execution/mutations/model'
+import { MutationEventType, MutationStore, MutationStoreError } from '../execution/mutations/model'
+import { makeMutationEventPostgres } from '../execution/mutations/postgres/events'
+import { makeMutationStartPostgres } from '../execution/mutations/postgres/start'
 import { SubmissionDenialReason } from '../execution/submission-denial'
 import { CycleStore } from '../cycle/store/model'
 import { compareCodePoint } from '../compare'
@@ -56,6 +59,7 @@ import { reconciledStateHash } from '../reconciliation/broker-model'
 import { prepareProtectionClosingExecutionCycleDecision } from '../observe-composition/decision-builder'
 import type { ExecutionDecisionDocument } from '../shadow-decision-contract'
 import { ExecutionCycleClosureStore, makeExecutionCycleClosure } from './execution-cycle-closure'
+import { ExecutionCycleClosureStoreLive } from './execution-cycle-closure-postgres'
 import type { IntradayMarketDataService } from '../market-data/intraday/model'
 import { nativeJevInference } from '../jev/native.test-support'
 import { evaluateJevObservation, evaluateJevPositionManagement } from '../jev/runtime'
@@ -4874,6 +4878,699 @@ describeNativeJevPostgres((postgres) => {
             'TradeUpdate', 'session-pending-fill', ${JSON.stringify(notification)}::jsonb)`
         expect(yield* readPendingProtectionReleaseCycleId(replayAccountId)).toBeUndefined()
       }).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
+  test('readCurrentProtectionClose runs under a read-only snapshot without contending on WriterFence', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const { entryDocument } = yield* buildReleaseEntry
+        const { sql, basis, proof, claimId, reconciledAt } = yield* seedProtectionReleaseReadback({
+          heldStop: true,
+          earlyCancellation: true,
+          entryDocument,
+          orderIds: { profit: 'ro-profit-child', stop: 'ro-stop-child' },
+        })
+        const proofId = yield* recordProtectionReleaseProof(basis, proof, 60_000, claimId)
+        if (proofId === undefined) throw new Error('Expected recorded proof')
+        yield* seedReleaseValuation(sql, reconciledAt)
+
+        const ref = { proofId, cycleId: nativeInput.cycleId, checkedAt: proof.checkedAt }
+
+        // Hold the global BAYN exclusive advisory lock on a separate pooled connection to simulate a busy writer.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const conn = yield* sql.reserve
+            yield* conn.executeUnprepared('BEGIN', [], undefined)
+            yield* Effect.addFinalizer(() => conn.executeUnprepared('ROLLBACK', [], undefined).pipe(Effect.ignore))
+            yield* conn.executeUnprepared('SELECT pg_advisory_xact_lock(1111578958, 1)', [], undefined)
+
+            // Mutating/fenced reopen must still fail closed with WriterFenceError('busy').
+            const fencedExit = yield* withCurrentProtectionReleaseProof(
+              { proofId, cycleId: nativeInput.cycleId, accountId: replayAccountId },
+              60_000,
+              (evidence) => Effect.succeed(evidence.readback),
+            ).pipe(Effect.exit)
+            expect(Exit.isFailure(fencedExit)).toBe(true)
+            if (Exit.isFailure(fencedExit)) {
+              const err = Option.getOrUndefined(Cause.findErrorOption(fencedExit.cause))
+              expect(err).toBeInstanceOf(WriterFenceError)
+              if (err instanceof WriterFenceError) expect(err.failure).toBe('busy')
+            }
+
+            // Read-only readCurrentProtectionClose succeeds cleanly without acquiring WriterFence.
+            const closeEvidence = yield* readCurrentProtectionClose(ref, replayAccountId, 60_000)
+            expect(closeEvidence?._tag).toBe('ProtectionRelease')
+            expect(closeEvidence?.protectionClose.proofId).toBe(proofId)
+          }),
+        )
+      }).pipe(withReleaseProviders),
+    )
+  })
+
+  test('TX #3 skips duplicate verifyJevPortfolioSources and reuses the single verified release proof while staying fail-closed on tamper, expiry, and post-stage fills', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const { entryDocument, closePolicy } = yield* buildReleaseEntry
+        const {
+          sql: baseSql,
+          basis,
+          proof,
+          claimId,
+          readAt,
+          readMs,
+          reconciledAt,
+        } = yield* seedProtectionReleaseReadback({
+          heldStop: true,
+          earlyCancellation: true,
+          entryDocument,
+          orderIds: { profit: 'tx3-profit-child', stop: 'tx3-stop-child' },
+        })
+        const proofId = yield* recordProtectionReleaseProof(basis, proof, 60_000, claimId)
+        if (proofId === undefined) throw new Error('Expected recorded proof')
+        yield* seedReleaseValuation(baseSql, reconciledAt)
+
+        const cycleStore = yield* CycleStore
+        const cycle = Option.getOrThrow(yield* cycleStore.read(nativeInput.cycleId))
+        const persistedEntryDocument = Option.getOrThrow(yield* cycleStore.readDecisionDocument(nativeInput.cycleId))
+        if (persistedEntryDocument.mode !== 'PAPER') throw new Error('Expected execution entry document')
+        if (cycle.identity.executionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3')
+          throw new Error('Expected v3 execution policy')
+        const ref = { proofId, cycleId: nativeInput.cycleId, checkedAt: proof.checkedAt }
+        const closeEvidence = yield* readCurrentProtectionClose(ref, replayAccountId, 60_000)
+        if (closeEvidence === undefined) throw new Error('Expected ProtectionRelease close evidence')
+        const preparedClose = yield* prepareProtectionClosingExecutionCycleDecision(
+          {
+            input: {
+              accountId: replayAccountId,
+              authorityGenerationHash: nativeInput.authorityGenerationHash,
+              reconciliationIntervalMs: 1000,
+              reconciliationPassTimeoutMs: 1000,
+              strategy: retainedRuntime,
+              intradayMarketData: closeMarketData,
+            },
+            preparation: {
+              executionModel: fixture.protocol.executionModel,
+              executionPolicy: cycle.identity.executionPolicy,
+              strategyProtocolHash: cycle.identity.strategyProtocolHash,
+            },
+            policy: closePolicy,
+            cycle,
+            entryDocument: persistedEntryDocument,
+            closeExpiresAt: cycle.window.executionCloseAt,
+            exitTarget: closeEvidence.trigger,
+          },
+          closeEvidence,
+        )
+        const closure = yield* Effect.fromResult(
+          makeExecutionCycleClosure({
+            schemaVersion: 'bayn.paper-cycle-closure.v1',
+            cycleId: nativeInput.cycleId,
+            entryDecisionHash: persistedEntryDocument.contentHash,
+            document: preparedClose.document,
+            createdAt: preparedClose.document.createdAt,
+            expiresAt: preparedClose.document.expiresAt,
+          }),
+        )
+        const closeIntentId = preparedClose.document.orderedIntentIds[0]
+        const closeTarget = preparedClose.document.targetPlan.intentTargets[0]
+        const closeRisk = preparedClose.document.deltaRisk[0]
+        if (closeIntentId === undefined || closeTarget === undefined || closeRisk === undefined)
+          throw new Error('Expected close intent target and risk decision')
+
+        const statements: string[] = []
+        const observedSql = new Proxy(baseSql, {
+          apply(target, _receiver, args) {
+            const statement: Statement<Record<string, unknown>> = Reflect.apply(target, baseSql, args)
+            const [query] = statement.compile()
+            statements.push(query)
+            return statement
+          },
+        })
+        const fence = yield* WriterFence
+        const observedClosureStore = yield* ExecutionCycleClosureStore.pipe(
+          Effect.provide(
+            Layer.fresh(ExecutionCycleClosureStoreLive).pipe(
+              Layer.provide(Layer.succeed(PgClient.PgClient, observedSql)),
+              Layer.provide(Layer.succeed(WriterFence, fence)),
+            ),
+          ),
+        )
+        const observedIntentStore = yield* IntentStore.pipe(
+          Effect.provide(
+            Layer.fresh(IntentStoreLive).pipe(
+              Layer.provide(Layer.succeed(PgClient.PgClient, observedSql)),
+              Layer.provide(Layer.succeed(WriterFence, fence)),
+            ),
+          ),
+        )
+        const events = makeMutationEventPostgres(observedSql)
+        const start = makeMutationStartPostgres(observedSql, fence, events)
+
+        // TX #2: stage the verified protection close plan.
+        expect(yield* observedClosureStore.stageProtectionClose!(closure)).toBe(true)
+
+        // Tamper check: mutating the closure bytes while keeping contentHash must roll back on digest mismatch.
+        const tamperedClosure = {
+          ...closure,
+          document: {
+            ...closure.document,
+            submissionCutoffAt: utcInstantFromEpochMillis(Date.parse(closure.document.submissionCutoffAt) + 1_000),
+          },
+        }
+        const tamperedExit = yield* observedClosureStore.bind(tamperedClosure).pipe(Effect.exit)
+        expect(Exit.isFailure(tamperedExit)).toBe(true)
+        expect(Option.isNone(yield* observedClosureStore.read(nativeInput.cycleId))).toBe(true)
+
+        // Expiry check: advancing clock past commitDeadlineAt must still reject bind.
+        const expiredMs = Date.parse(closeEvidence.trigger.commitDeadlineAt) + 60_000
+        yield* TestClock.setTime(expiredMs)
+        const expiredExit = yield* observedClosureStore.bind(closure).pipe(Effect.exit)
+        expect(Exit.isFailure(expiredExit)).toBe(true)
+        if (Exit.isFailure(expiredExit)) {
+          expect(Cause.pretty(expiredExit.cause)).toContain(
+            'The initial Jev exit evidence expired before durable commitment',
+          )
+        }
+        yield* TestClock.setTime(readMs)
+
+        // TX #3: beginSubmit binds closure, commits closing intent, and verifies admission using a single proof check.
+        const closeIntent: Intent = {
+          schemaVersion: 'bayn.execution-intent.v5',
+          intentId: closeIntentId,
+          authorityGenerationHash: nativeInput.authorityGenerationHash,
+          strategyName: 'jev',
+          cycleId: nativeInput.cycleId,
+          decisionHash: closure.document.bindings.strategyDecisionHash,
+          policyHash: closure.document.bindings.policyHash,
+          accountId: replayAccountId,
+          clientOrderId: clientOrderIdForIntentId(closeIntentId),
+          symbol: closeTarget.symbol,
+          side: closeTarget.side,
+          orderType: closeTarget.orderType,
+          timeInForce: closeTarget.timeInForce,
+          quantityAtoms: closeTarget.quantityAtoms,
+          notionalLimitMicros: closeRisk.notionalLimitMicros,
+          limitPriceMicros: closeRisk.limitPriceMicros,
+          state: IntentState.Planned,
+          createdAt: closure.createdAt,
+        }
+        const approval = closeRisk.evaluation.decision
+        const requestBody = yield* Effect.fromResult(orderRequestBody(closeIntent))
+        const requestHash = yield* Effect.fromResult(canonicalHashV1Result(requestBody))
+        const submitAt = utcInstantFromEpochMillis(readMs + 10)
+        yield* baseSql`UPDATE simulated_execution_clocks SET observed_at = ${submitAt}::timestamptz WHERE account_id = ${replayAccountId}`
+        statements.length = 0
+
+        const receipt = yield* start.begin(
+          MutationOperation.Submit,
+          closeIntentId,
+          requestHash,
+          1_000,
+          submitAt,
+          undefined,
+          true,
+          undefined,
+          {
+            proofId,
+            submitExpiresAt: closure.expiresAt,
+            bind: observedClosureStore.bind(closure).pipe(
+              Effect.andThen(observedIntentStore.commitClosing!(closeIntent, approval)),
+              Effect.asVoid,
+              Effect.mapError(
+                (cause) =>
+                  new MutationStoreError({
+                    operation: 'begin-submit',
+                    failure: 'authority',
+                    message: 'bind failed',
+                    cause,
+                  }),
+              ),
+            ),
+          },
+        )
+        expect(receipt.started).toBe(true)
+        expect(receipt.event.eventType).toBe(MutationEventType.SubmitStarted)
+
+        // Verify TX #3 skipped duplicate verifyJevPortfolioSources queries and ran proof/frontier + broker_observations lock once.
+        const inventoryDebitQueries = statements.filter((q) => q.includes('broker_inventory_debits'))
+        const be30Queries = statements.filter((q) => q.includes('jev_be30_commands'))
+        const proofReadQueries = statements.filter((q) => q.includes('FROM protection_release_proofs AS proof'))
+        const frontierQueries = statements.filter((q) =>
+          q.includes('FROM authority_state a CROSS JOIN autonomous_cycles c'),
+        )
+        const obsLocks = statements.filter((q) =>
+          q.includes('SELECT account_id FROM broker_observations WHERE account_id = $1 FOR UPDATE'),
+        )
+        expect(inventoryDebitQueries).toHaveLength(0)
+        expect(be30Queries).toHaveLength(0)
+        expect(proofReadQueries).toHaveLength(1)
+        expect(frontierQueries).toHaveLength(1)
+        expect(obsLocks).toHaveLength(1)
+
+        const [admissionRow] = yield* baseSql<{ readonly decision_id: string }>`
+          SELECT decision_id FROM execution_decision_admissions WHERE event_id = ${receipt.event.eventId}
+        `
+        expect(admissionRow?.decision_id).toBe(closure.document.contentHash)
+        expect(readAt).toBeDefined()
+      }).pipe(withReleaseProviders),
+    )
+  })
+
+  test('TX #3 admission still catches a racing broker_source_events insert after protectionClose.bind and rolls back closure + intent + mutation', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const { entryDocument, closePolicy } = yield* buildReleaseEntry
+        const {
+          sql: baseSql,
+          basis,
+          proof,
+          claimId,
+          readAt,
+          readMs,
+          reconciledAt,
+        } = yield* seedProtectionReleaseReadback({
+          heldStop: true,
+          earlyCancellation: true,
+          entryDocument,
+          orderIds: { profit: 'race-profit-child', stop: 'race-stop-child' },
+        })
+        const proofId = yield* recordProtectionReleaseProof(basis, proof, 60_000, claimId)
+        if (proofId === undefined) throw new Error('Expected recorded proof')
+        yield* seedReleaseValuation(baseSql, reconciledAt)
+
+        const cycleStore = yield* CycleStore
+        const cycle = Option.getOrThrow(yield* cycleStore.read(nativeInput.cycleId))
+        const persistedEntryDocument = Option.getOrThrow(yield* cycleStore.readDecisionDocument(nativeInput.cycleId))
+        if (persistedEntryDocument.mode !== 'PAPER') throw new Error('Expected execution entry document')
+        if (cycle.identity.executionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3')
+          throw new Error('Expected v3 execution policy')
+        const ref = { proofId, cycleId: nativeInput.cycleId, checkedAt: proof.checkedAt }
+        const closeEvidence = yield* readCurrentProtectionClose(ref, replayAccountId, 60_000)
+        if (closeEvidence === undefined) throw new Error('Expected ProtectionRelease close evidence')
+        const preparedClose = yield* prepareProtectionClosingExecutionCycleDecision(
+          {
+            input: {
+              accountId: replayAccountId,
+              authorityGenerationHash: nativeInput.authorityGenerationHash,
+              reconciliationIntervalMs: 1000,
+              reconciliationPassTimeoutMs: 1000,
+              strategy: retainedRuntime,
+              intradayMarketData: closeMarketData,
+            },
+            preparation: {
+              executionModel: fixture.protocol.executionModel,
+              executionPolicy: cycle.identity.executionPolicy,
+              strategyProtocolHash: cycle.identity.strategyProtocolHash,
+            },
+            policy: closePolicy,
+            cycle,
+            entryDocument: persistedEntryDocument,
+            closeExpiresAt: cycle.window.executionCloseAt,
+            exitTarget: closeEvidence.trigger,
+          },
+          closeEvidence,
+        )
+        const closure = yield* Effect.fromResult(
+          makeExecutionCycleClosure({
+            schemaVersion: 'bayn.paper-cycle-closure.v1',
+            cycleId: nativeInput.cycleId,
+            entryDecisionHash: persistedEntryDocument.contentHash,
+            document: preparedClose.document,
+            createdAt: preparedClose.document.createdAt,
+            expiresAt: preparedClose.document.expiresAt,
+          }),
+        )
+        const closeIntentId = preparedClose.document.orderedIntentIds[0]
+        const closeTarget = preparedClose.document.targetPlan.intentTargets[0]
+        const closeRisk = preparedClose.document.deltaRisk[0]
+        if (closeIntentId === undefined || closeTarget === undefined || closeRisk === undefined)
+          throw new Error('Expected close intent target and risk decision')
+
+        const closureStore = yield* ExecutionCycleClosureStore
+        const intentStore = yield* IntentStore
+        const fence = yield* WriterFence
+        const events = makeMutationEventPostgres(baseSql)
+        const start = makeMutationStartPostgres(baseSql, fence, events)
+
+        expect(yield* closureStore.stageProtectionClose!(closure)).toBe(true)
+
+        const closeIntent: Intent = {
+          schemaVersion: 'bayn.execution-intent.v5',
+          intentId: closeIntentId,
+          authorityGenerationHash: nativeInput.authorityGenerationHash,
+          strategyName: 'jev',
+          cycleId: nativeInput.cycleId,
+          decisionHash: closure.document.bindings.strategyDecisionHash,
+          policyHash: closure.document.bindings.policyHash,
+          accountId: replayAccountId,
+          clientOrderId: clientOrderIdForIntentId(closeIntentId),
+          symbol: closeTarget.symbol,
+          side: closeTarget.side,
+          orderType: closeTarget.orderType,
+          timeInForce: closeTarget.timeInForce,
+          quantityAtoms: closeTarget.quantityAtoms,
+          notionalLimitMicros: closeRisk.notionalLimitMicros,
+          limitPriceMicros: closeRisk.limitPriceMicros,
+          state: IntentState.Planned,
+          createdAt: closure.createdAt,
+        }
+        const approval = closeRisk.evaluation.decision
+        const requestBody = yield* Effect.fromResult(orderRequestBody(closeIntent))
+        const requestHash = yield* Effect.fromResult(canonicalHashV1Result(requestBody))
+        const submitAt = utcInstantFromEpochMillis(readMs + 10)
+        yield* baseSql`UPDATE simulated_execution_clocks SET observed_at = ${submitAt}::timestamptz WHERE account_id = ${replayAccountId}`
+
+        // Inject a racing broker_source_events insert on an independent connection immediately after protection.bind
+        // (matching intraday-replay's partial-exit-reentry-protection-admission-race).
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const raceConn = yield* baseSql.reserve
+            const exit = yield* start
+              .begin(
+                MutationOperation.Submit,
+                closeIntentId,
+                requestHash,
+                1_000,
+                submitAt,
+                undefined,
+                true,
+                undefined,
+                {
+                  proofId,
+                  submitExpiresAt: closure.expiresAt,
+                  bind: closureStore.bind(closure).pipe(
+                    Effect.andThen(intentStore.commitClosing!(closeIntent, approval)),
+                    Effect.andThen(
+                      raceConn.executeUnprepared(
+                        "INSERT INTO broker_source_events (account_id, event_id, source_revision, received_at, event_kind) VALUES ($1, $2, $3, $4::timestamptz, 'LEGACY_RECEIPT')",
+                        [replayAccountId, 'c'.repeat(64), 'a'.repeat(40), readAt],
+                        undefined,
+                      ),
+                    ),
+                    Effect.asVoid,
+                    Effect.mapError(
+                      (cause) =>
+                        new MutationStoreError({
+                          operation: 'begin-submit',
+                          failure: 'authority',
+                          message: 'bind failed',
+                          cause,
+                        }),
+                    ),
+                  ),
+                },
+              )
+              .pipe(Effect.exit)
+            expect(Exit.isFailure(exit)).toBe(true)
+            const [rollback] = yield* baseSql<{
+              readonly intent: boolean
+              readonly closure: boolean
+              readonly start: boolean
+            }>`
+              SELECT
+                EXISTS(SELECT 1 FROM intents WHERE intent_id = ${closeIntentId}) AS intent,
+                EXISTS(SELECT 1 FROM autonomous_cycle_paper_closures WHERE cycle_id = ${nativeInput.cycleId}) AS closure,
+                EXISTS(SELECT 1 FROM mutation_events WHERE intent_id = ${closeIntentId}) AS start
+            `
+            expect(rollback).toEqual({ intent: false, closure: false, start: false })
+          }),
+        )
+      }).pipe(withReleaseProviders),
+    )
+  })
+
+  test('staged bind still rejects when a post-stage broker event invalidates the protection release frontier', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const { entryDocument, closePolicy } = yield* buildReleaseEntry
+        const { sql, basis, proof, claimId, readAt, reconciledAt, levels } = yield* seedProtectionReleaseReadback({
+          heldStop: true,
+          earlyCancellation: true,
+          entryDocument,
+          orderIds: { profit: 'inv-profit-child', stop: 'inv-stop-child' },
+        })
+        const proofId = yield* recordProtectionReleaseProof(basis, proof, 60_000, claimId)
+        if (proofId === undefined) throw new Error('Expected recorded proof')
+        yield* seedReleaseValuation(sql, reconciledAt)
+
+        const cycleStore = yield* CycleStore
+        const cycle = Option.getOrThrow(yield* cycleStore.read(nativeInput.cycleId))
+        const persistedEntryDocument = Option.getOrThrow(yield* cycleStore.readDecisionDocument(nativeInput.cycleId))
+        if (persistedEntryDocument.mode !== 'PAPER') throw new Error('Expected execution entry document')
+        if (cycle.identity.executionPolicy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3')
+          throw new Error('Expected v3 execution policy')
+        const ref = { proofId, cycleId: nativeInput.cycleId, checkedAt: proof.checkedAt }
+        const closeEvidence = yield* readCurrentProtectionClose(ref, replayAccountId, 60_000)
+        if (closeEvidence === undefined) throw new Error('Expected ProtectionRelease close evidence')
+        const preparedClose = yield* prepareProtectionClosingExecutionCycleDecision(
+          {
+            input: {
+              accountId: replayAccountId,
+              authorityGenerationHash: nativeInput.authorityGenerationHash,
+              reconciliationIntervalMs: 1000,
+              reconciliationPassTimeoutMs: 1000,
+              strategy: retainedRuntime,
+              intradayMarketData: closeMarketData,
+            },
+            preparation: {
+              executionModel: fixture.protocol.executionModel,
+              executionPolicy: cycle.identity.executionPolicy,
+              strategyProtocolHash: cycle.identity.strategyProtocolHash,
+            },
+            policy: closePolicy,
+            cycle,
+            entryDocument: persistedEntryDocument,
+            closeExpiresAt: cycle.window.executionCloseAt,
+            exitTarget: closeEvidence.trigger,
+          },
+          closeEvidence,
+        )
+        const closure = yield* Effect.fromResult(
+          makeExecutionCycleClosure({
+            schemaVersion: 'bayn.paper-cycle-closure.v1',
+            cycleId: nativeInput.cycleId,
+            entryDecisionHash: persistedEntryDocument.contentHash,
+            document: preparedClose.document,
+            createdAt: preparedClose.document.createdAt,
+            expiresAt: preparedClose.document.expiresAt,
+          }),
+        )
+        const closureStore = yield* ExecutionCycleClosureStore
+        expect(yield* closureStore.stageProtectionClose!(closure)).toBe(true)
+
+        // Inject a post-stage broker order event that violates the release frontier before bind runs.
+        yield* insertProtectionOrderEvent(
+          sql,
+          '9'.repeat(64),
+          999,
+          readAt,
+          basis.command.intentId,
+          'inv-stop-child',
+          '1000000000',
+          levels,
+          'PARTIALLY_FILLED',
+          { parent: proof.root.value.brokerOrderId, filled: '500000000' },
+        )
+
+        const rejected = yield* closureStore.bind(closure).pipe(Effect.exit)
+        expect(Exit.isFailure(rejected)).toBe(true)
+        if (Exit.isFailure(rejected)) {
+          expect(Cause.pretty(rejected.cause)).toContain(
+            'Jev closure requires the current proof of its own cancellation',
+          )
+        }
+        expect(Option.isNone(yield* closureStore.read(nativeInput.cycleId))).toBe(true)
+      }).pipe(withReleaseProviders),
+    )
+  })
+
+  test('beginProtectionCancel avoids TOAST detoasting on v2+ shadow decision metadata and falls back on legacy v1 rows', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const { portfolio, managed } = yield* seedManagedPosition({ nativeProtection: 'strategy' })
+        const cycle = Option.getOrThrow(yield* (yield* CycleStore).read(nativeInput.cycleId))
+        const management = yield* evaluateJevPositionManagement({
+          cycle,
+          entryDecisionHash: portfolio.entryDecisionHash,
+          authorityGenerationHash: nativeInput.authorityGenerationHash,
+          protocol: fixture.protocol,
+          calendar: managed.snapshot.manifest.calendar,
+          brokerState: portfolio.brokerState,
+          marketData: {
+            check: Effect.void,
+            verifyReference: fixtureStreamingReference,
+            loadSnapshot: (query: Parameters<IntradayMarketDataService['loadSnapshot']>[0]) =>
+              Effect.succeed(
+                streamingFixtureFromRaw(
+                  makeIntradayMomentumTestSnapshot(
+                    fixture.protocol,
+                    { ...query, archiveWatermarks: [] },
+                    { AAPL: 0.08 },
+                  ),
+                  query,
+                ).snapshot,
+              ),
+          },
+        })
+        if (management._tag !== 'Exit') throw new Error('Expected verified exit trigger')
+        const intentId = portfolio.entryIntentIds[0]
+        const levels = portfolio.exitPolicy.plans['AAPL']?.levels
+        if (intentId === undefined || levels === undefined) throw new Error('Expected immutable protection')
+
+        const sql = yield* PgClient.PgClient
+        const store = yield* IntentStore
+        const brokerOrderId = 'toast-protective-child'
+        const observedAt = management.target.observedAt
+        const providerUpdatedAt = Result.getOrThrow(sourceTimestamp(observedAt))
+        const orderEventId = '7'.repeat(64)
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`INSERT INTO broker_events(event_id,schema_version,content_hash,event_kind,broker,account_id,
+              source_event_id,source_sequence,occurred_at,observed_at)
+              VALUES(${orderEventId},'bayn.paper-broker-event.v1',${orderEventId},'ORDER','ALPACA',${replayAccountId},
+                ${`order:${brokerOrderId}:${providerUpdatedAt}`},100,${observedAt},${observedAt})`
+            yield* sql`INSERT INTO orders(event_id,account_id,schema_version,broker_order_id,client_order_id,intent_id,
+              symbol,side,order_type,time_in_force,quantity_atoms,filled_quantity_atoms,limit_price_micros,stop_price_micros,status,
+              broker_updated_at)
+              VALUES(${orderEventId},${replayAccountId},'bayn.order.v3',${brokerOrderId},'toast-protective-child-client',${intentId},
+                'AAPL','SELL','STOP_LIMIT','DAY',5000000000,0,${levels.stopLimitPriceMicros},${levels.stopPriceMicros},'NEW',
+                ${providerUpdatedAt})`
+          }),
+        )
+
+        // Pad autonomous_cycle_shadow_decisions.document to ~2 MB so PostgreSQL stores it in TOAST,
+        // and regenerate execution_shadow_decision_metadata (v3) from the padded document.
+        const [existingDecision] = yield* sql<{
+          readonly decision_hash: string
+          readonly schema_version: string
+          readonly created_at: Date
+          readonly document: Record<string, unknown>
+        }>`
+          SELECT decision_hash, schema_version, created_at, document
+          FROM autonomous_cycle_shadow_decisions
+          WHERE cycle_id = ${nativeInput.cycleId}
+        `
+        if (existingDecision === undefined) throw new Error('Expected seeded shadow decision')
+        const bigPadding = Array.from({ length: 8_000 }, (_, i) => ({
+          k: i,
+          s: 'AAPL',
+          v: Result.getOrThrow(canonicalHashV1Result({ pad: i, tag: 'toast-pad' })),
+        }))
+        const paddedDoc = { ...existingDecision.document, _toastPadding: bigPadding }
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`ALTER TABLE autonomous_cycle_shadow_decisions DISABLE TRIGGER ALL`
+            yield* sql`ALTER TABLE execution_shadow_decision_metadata DISABLE TRIGGER ALL`
+            yield* sql`
+              UPDATE autonomous_cycle_shadow_decisions
+              SET document = ${sql.json(paddedDoc)}::jsonb
+              WHERE cycle_id = ${nativeInput.cycleId}
+            `
+            yield* sql`
+              DELETE FROM execution_shadow_decision_metadata
+              WHERE cycle_id = ${nativeInput.cycleId}
+            `
+            yield* sql`
+              SELECT insert_execution_shadow_decision_metadata(
+                ${nativeInput.cycleId},
+                ${existingDecision.decision_hash},
+                ${existingDecision.schema_version},
+                ${existingDecision.created_at.toISOString()}::timestamptz,
+                ${sql.json(paddedDoc)}::jsonb
+              )
+            `
+            yield* sql`ALTER TABLE execution_shadow_decision_metadata ENABLE TRIGGER ALL`
+            yield* sql`ALTER TABLE autonomous_cycle_shadow_decisions ENABLE TRIGGER ALL`
+          }),
+        )
+
+        const [docSize] = yield* sql<{ readonly bytes: string }>`
+          SELECT pg_column_size(document)::text AS bytes
+          FROM autonomous_cycle_shadow_decisions
+          WHERE cycle_id = ${nativeInput.cycleId}
+        `
+        expect(Number(docSize?.bytes ?? '0')).toBeGreaterThan(200_000)
+
+        const readToastBlocks = () =>
+          sql`SELECT pg_stat_force_next_flush()`.pipe(
+            Effect.andThen(
+              sql<{ readonly toast_total: string }>`
+                SELECT (COALESCE(SUM(toast_blks_read), 0) + COALESCE(SUM(toast_blks_hit), 0))::text AS toast_total
+                FROM pg_statio_user_tables
+                WHERE relname = 'autonomous_cycle_shadow_decisions'
+              `,
+            ),
+            Effect.map((rows) => Number(rows[0]?.toast_total ?? '0')),
+          )
+
+        yield* sql`INSERT INTO simulated_execution_clocks(account_id, source_manifest_hash, observed_at)
+          VALUES (${replayAccountId}, ${'f'.repeat(64)}, ${observedAt}::timestamptz)
+          ON CONFLICT (account_id) DO UPDATE SET observed_at = EXCLUDED.observed_at`
+
+        // 1. Mismatched exitPolicy rejects with 0 TOAST reads on v2+ metadata.
+        const targetPortfolio = management.target.evidence.portfolio
+        if (targetPortfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
+        const toastBeforeMismatch = yield* readToastBlocks()
+        const mismatched = yield* store.beginProtectionCancel(intentId, brokerOrderId, observedAt, {
+          ...management.target,
+          evidence: {
+            ...management.target.evidence,
+            portfolio: {
+              ...targetPortfolio,
+              exitPolicy: { ...targetPortfolio.exitPolicy, plans: {} },
+            },
+          },
+        })
+        const toastAfterMismatch = yield* readToastBlocks()
+        expect(mismatched._tag).toBe('NotEligible')
+        expect(toastAfterMismatch - toastBeforeMismatch).toBe(0)
+
+        // 2. Valid exitTarget admits with 0 TOAST reads on v2+ metadata.
+        const toastBeforeAdmit = yield* readToastBlocks()
+        const admitted = yield* store.beginProtectionCancel(intentId, brokerOrderId, observedAt, management.target)
+        const toastAfterAdmit = yield* readToastBlocks()
+        expect(admitted._tag).toBe('New')
+        expect(toastAfterAdmit - toastBeforeAdmit).toBe(0)
+
+        // 3. Legacy v1 fallback: downgrade metadata_version to 1 and verify fallback still validates via document on a fresh order.
+        const legacyOrderId = 'toast-protective-child-v1'
+        const legacyEventId = '8'.repeat(64)
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`INSERT INTO broker_events(event_id,schema_version,content_hash,event_kind,broker,account_id,
+              source_event_id,source_sequence,occurred_at,observed_at)
+              VALUES(${legacyEventId},'bayn.paper-broker-event.v1',${legacyEventId},'ORDER','ALPACA',${replayAccountId},
+                ${`order:${legacyOrderId}:${providerUpdatedAt}`},101,${observedAt},${observedAt})`
+            yield* sql`INSERT INTO orders(event_id,account_id,schema_version,broker_order_id,client_order_id,intent_id,
+              symbol,side,order_type,time_in_force,quantity_atoms,filled_quantity_atoms,limit_price_micros,stop_price_micros,status,
+              broker_updated_at)
+              VALUES(${legacyEventId},${replayAccountId},'bayn.order.v3',${legacyOrderId},'toast-protective-child-v1-client',${intentId},
+                'AAPL','SELL','STOP_LIMIT','DAY',5000000000,0,${levels.stopLimitPriceMicros},${levels.stopPriceMicros},'NEW',
+                ${providerUpdatedAt})`
+            yield* sql`ALTER TABLE execution_shadow_decision_metadata DISABLE TRIGGER ALL`
+            yield* sql`
+              UPDATE execution_shadow_decision_metadata
+              SET metadata_version = 1
+              WHERE cycle_id = ${nativeInput.cycleId}
+            `
+            yield* sql`ALTER TABLE execution_shadow_decision_metadata ENABLE TRIGGER ALL`
+          }),
+        )
+        const legacyMismatch = yield* store.beginProtectionCancel(intentId, legacyOrderId, observedAt, {
+          ...management.target,
+          evidence: {
+            ...management.target.evidence,
+            portfolio: {
+              ...targetPortfolio,
+              exitPolicy: { ...targetPortfolio.exitPolicy, plans: {} },
+            },
+          },
+        })
+        expect(legacyMismatch._tag).toBe('NotEligible')
+        const legacyAdmit = yield* store.beginProtectionCancel(intentId, legacyOrderId, observedAt, management.target)
+        expect(legacyAdmit._tag).toBe('New')
+      }).pipe(atObservation),
     )
   })
 }, true)

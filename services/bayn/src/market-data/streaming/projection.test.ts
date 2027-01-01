@@ -23,7 +23,14 @@ import {
   restoreKafkaTransportTimestamp,
 } from './transport-evidence'
 import { decodeRollingMarketFeature, featureBarContentHash } from '../features/contract'
-import { decodeRawMarketRecord, RawMarketEventKind, type KafkaMarketRecord, type StreamingUniverse } from './raw-events'
+import {
+  decodeRawMarketRecord,
+  RawMarketEventKind,
+  utf8KafkaRecordSha256,
+  type KafkaMarketRecord,
+  type StreamingUniverse,
+} from './raw-events'
+import { decodeKafkaTransportValue } from './kafka'
 import { intradayInstantNanos } from '../intraday/time'
 import {
   emptyStreamingProjection,
@@ -1831,5 +1838,50 @@ describe('streaming projection edge cases and adversarial invariants', () => {
     }
     expect(hasObservedEntryFeature(inWindowBarEvictState, multiQuery)).toBe(false)
     expect(Result.isFailure(constructStreamingSnapshot(cutFor(inWindowBarEvictState), multiQuery))).toBe(true)
+  })
+
+  test('reuses transport rawValueSha256 for valid UTF-8 market records and falls back on missing or replacement UTF-8', () => {
+    const bar = rawRecord('bars', 1, end - 60_000, { o: 129, h: 132, l: 128, c: 131, v: 100, vw: 130, n: 5 })
+    const quote = rawRecord('quotes', 2, end + 1_000, { bp: 131, ap: 132, bs: 100, as: 100 })
+    const trade = rawRecord('trades', 3, end + 1_000, { p: 131.5, s: 50 })
+
+    // Precomputed transport rawValueSha256 produces byte-for-byte identical recordHash as cold hashing.
+    const withTransportHash = (record: KafkaMarketRecord): KafkaMarketRecord => ({
+      ...record,
+      ...decodeKafkaTransportValue(Buffer.from(record.value, 'utf-8'), true),
+    })
+
+    let cold = emptyStreamingProjection('cold')
+    let warm = emptyStreamingProjection('warm')
+    for (const record of [bar, quote, trade, featureRecord]) {
+      cold = incorporateMarketRecord(cold, record, universe, end + 3_000)
+      warm = incorporateMarketRecord(warm, withTransportHash(record), universe, end + 3_000)
+    }
+
+    expect(warm.bars.get('AAPL')?.[0]?.recordHash).toBe(cold.bars.get('AAPL')?.[0]?.recordHash)
+    expect(warm.quotes.get('AAPL')?.recordHash).toBe(cold.quotes.get('AAPL')?.recordHash)
+    expect(warm.trades.get('AAPL')?.recordHash).toBe(cold.trades.get('AAPL')?.recordHash)
+    expect(warm.features.get('AAPL')?.[0]?.recordHash).toBe(cold.features.get('AAPL')?.[0]?.recordHash)
+
+    // Verify fast-path reuse vs safe fallbacks directly on utf8KafkaRecordSha256.
+    const sentinel = 'a'.repeat(64)
+    expect(utf8KafkaRecordSha256({ ...quote, rawValueSha256: sentinel })).toBe(sentinel)
+    expect(utf8KafkaRecordSha256({ ...quote, rawValueSha256: null })).toBe(sha256(quote.value))
+    expect(utf8KafkaRecordSha256({ ...quote, rawValueSha256: undefined })).toBe(sha256(quote.value))
+    expect(utf8KafkaRecordSha256({ ...quote, rawValueSha256: 'not-a-sha256' })).toBe(sha256(quote.value))
+
+    // Invalid UTF-8 bytes decoded to U+FFFD must NOT reuse raw-byte hash because sha256(rawBytes) !== sha256(value).
+    const invalidUtf8 = decodeKafkaTransportValue(Buffer.from([0x80]), true)
+    expect(invalidUtf8.value).toBe('\uFFFD')
+    expect(invalidUtf8.rawValueSha256).not.toBe(sha256(invalidUtf8.value))
+    expect(
+      utf8KafkaRecordSha256({
+        topic: universe.topics.quotes,
+        partition: 0,
+        offset: '99',
+        value: invalidUtf8.value,
+        rawValueSha256: invalidUtf8.rawValueSha256,
+      }),
+    ).toBe(sha256(invalidUtf8.value))
   })
 })

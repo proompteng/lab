@@ -1,8 +1,7 @@
-import { createHash } from 'node:crypto'
 import { Result } from 'effect'
 import { marketFeatureClockSkewAllowanceMs } from '../features/contract'
 import { decodeTechnicalMarketFeature, type TechnicalMarketFeature } from '../features/technical-contract'
-import type { KafkaMarketRecord, StreamingUniverse } from './raw-events'
+import { utf8KafkaRecordSha256, type KafkaMarketRecord, type StreamingUniverse } from './raw-events'
 import type { ObservedFeature, StreamingProjection } from './projection'
 
 export interface TechnicalInputRejection {
@@ -157,7 +156,7 @@ export const incorporateTechnicalRecord = (
   )
     return rejectTechnical(previous, record, availableAtMs, 'invalid-technical-transport')
   const key = `${record.topic}:${record.partition}`
-  const hash = createHash('sha256').update(record.value).digest('hex')
+  const hash = utf8KafkaRecordSha256(record)
   const priorOffset = previous.offsets.get(key)
   if (priorOffset !== undefined && BigInt(record.offset) <= BigInt(priorOffset)) {
     const retained = [...previous.technicalFeatures.values()]

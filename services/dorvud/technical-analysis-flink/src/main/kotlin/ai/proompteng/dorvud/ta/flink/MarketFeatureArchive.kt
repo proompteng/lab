@@ -1,7 +1,6 @@
 package ai.proompteng.dorvud.ta.flink
 
 import kotlinx.serialization.SerializationException
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import org.apache.flink.api.common.eventtime.WatermarkStrategy
 import org.apache.flink.api.common.functions.OpenContext
@@ -42,7 +41,7 @@ internal fun decodeArchivedMarketFeature(
   routes: Map<String, ArchiveRoute>,
   archivedAtMs: Long,
 ): ArchivedMarketFeature {
-  val json = Json { encodeDefaults = true }
+  val json = marketFeatureJson
   val document = json.parseToJsonElement(record.value)
   require(document is JsonObject) { "feature document must be an object" }
   val suppliedMaterial = document["material"]

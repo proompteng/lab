@@ -18,6 +18,7 @@ internal class IexSharing(
   private var requested = false
   private var relayComplete = false
   private var priorityTradesRequested = false
+  private var universeQuotesRequested = false
   private var universeTradesRequested = false
   private var exhausted = false
   private var lastAckTrades: Set<String> = emptySet()
@@ -46,9 +47,10 @@ internal class IexSharing(
   }
 
   /**
-   * Advances supplemental trade coverage after the Aranzal relay ACK is complete:
+   * Advances supplemental coverage after the Aranzal relay ACK is complete:
    * 1) fill remaining `quotes + trades <= 30` headroom with primary-quoted universe symbols (e.g. QQQ),
-   * 2) request remaining universe trade symbols within `unique <= 30` (gracefully absorbed on 405).
+   * 2) request remaining universe quote symbols within `unique <= 30` (gracefully absorbed on 405),
+   * 3) request remaining universe trade symbols within `unique <= 30` (gracefully absorbed on 405).
    */
   fun nextSupplementalRequest(): Map<String, List<String>>? {
     if (!relayComplete || pending || exhausted) return null
@@ -60,6 +62,14 @@ internal class IexSharing(
       if (selected.isNotEmpty()) {
         pending = true
         return mapOf("trades" to selected)
+      }
+    }
+    if (!universeQuotesRequested) {
+      universeQuotesRequested = true
+      val remaining = (universe - lastAckQuotes).sorted()
+      if (remaining.isNotEmpty() && (lastAckUnique + remaining).size <= 30) {
+        pending = true
+        return mapOf("quotes" to remaining)
       }
     }
     if (!universeTradesRequested) {
