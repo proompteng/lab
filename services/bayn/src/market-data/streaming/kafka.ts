@@ -428,67 +428,15 @@ export class KafkaMarketProjection extends Context.Service<
   }
 >()('@proompteng/bayn/KafkaMarketProjection') {}
 
-export interface NativeArrivalCaptureDeadline {
+interface CaptureWindow {
+  readonly startMs: number
   readonly untilMs: number
-  readonly onExpired?: Effect.Effect<void>
 }
 
 export interface NativeArrivalCaptureWindowSchedule {
-  readonly windows: readonly {
-    readonly startMs?: number | undefined
-    readonly untilMs: number
-  }[]
+  readonly windows: readonly CaptureWindow[]
   readonly onWindowClosed?: Effect.Effect<void>
   readonly onAllExpired?: Effect.Effect<void>
-}
-
-type NormalizedCaptureWindow = {
-  readonly startMs: number | undefined
-  readonly untilMs: number
-}
-
-const normalizeCaptureSchedule = (
-  deadline: NativeArrivalCaptureDeadline | NativeArrivalCaptureWindowSchedule,
-): Effect.Effect<{
-  readonly windows: readonly NormalizedCaptureWindow[]
-  readonly onWindowClosed?: Effect.Effect<void> | undefined
-  readonly onAllExpired?: Effect.Effect<void> | undefined
-}> => {
-  if ('untilMs' in deadline) {
-    if (!Number.isSafeInteger(deadline.untilMs))
-      return Effect.die('Native arrival capture deadline must be a safe UTC epoch millisecond')
-    return Effect.succeed({
-      windows: [{ startMs: undefined, untilMs: deadline.untilMs }],
-      onAllExpired: deadline.onExpired,
-    })
-  }
-  if (deadline.windows.length === 0)
-    return Effect.die('Native arrival capture schedule must contain at least one bounded UTC window')
-  const normalized: NormalizedCaptureWindow[] = []
-  let previousUntilMs: number | undefined
-  for (const [index, window] of deadline.windows.entries()) {
-    if (!Number.isSafeInteger(window.untilMs))
-      return Effect.die('Native arrival capture deadline must be a safe UTC epoch millisecond')
-    if (window.startMs !== undefined) {
-      if (
-        !Number.isSafeInteger(window.startMs) ||
-        window.untilMs <= window.startMs ||
-        window.untilMs - window.startMs > maximumNativeArrivalCaptureWindowDurationMs
-      )
-        return Effect.die('Native arrival capture schedule window bounds are invalid')
-    } else if (index > 0) {
-      return Effect.die('Native arrival capture schedule windows after the first require an explicit start boundary')
-    }
-    if (previousUntilMs !== undefined && (window.startMs === undefined || window.startMs <= previousUntilMs))
-      return Effect.die('Native arrival capture schedule windows must be strictly ordered and disjoint')
-    normalized.push({ startMs: window.startMs, untilMs: window.untilMs })
-    previousUntilMs = window.untilMs
-  }
-  return Effect.succeed({
-    windows: normalized,
-    onWindowClosed: deadline.onWindowClosed,
-    onAllExpired: deadline.onAllExpired,
-  })
 }
 
 type KafkaProjectionEpochContext = {
@@ -613,16 +561,29 @@ export const makeKafkaMarketProjection = (
   notifications?: {
     readonly changed: (reason: MarketChangedWakeup['reason']) => Effect.Effect<void>
   },
-  captureDeadline?: NativeArrivalCaptureDeadline | NativeArrivalCaptureWindowSchedule,
+  schedule?: NativeArrivalCaptureWindowSchedule,
 ) =>
   Effect.gen(function* () {
     const clock = yield* Clock.Clock
     const owner = yield* Effect.scope
-    const schedule =
-      captureFactory === undefined || captureDeadline === undefined
-        ? undefined
-        : yield* normalizeCaptureSchedule(captureDeadline)
+    if ((captureFactory === undefined) !== (schedule === undefined) || schedule?.windows.length === 0)
+      return yield* failure('bootstrap', 'Native arrival capture requires bounded windows')
     const scheduleWindows = schedule?.windows
+    let previousUntilMs: number | undefined
+    for (const { startMs, untilMs } of scheduleWindows ?? []) {
+      if (
+        !Number.isSafeInteger(startMs) ||
+        !Number.isSafeInteger(untilMs) ||
+        untilMs <= startMs ||
+        untilMs - startMs > maximumNativeArrivalCaptureWindowDurationMs ||
+        (previousUntilMs !== undefined && startMs <= previousUntilMs)
+      )
+        return yield* failure(
+          'bootstrap',
+          'Native arrival capture requires ordered, disjoint windows of at most 24 hours',
+        )
+      previousUntilMs = untilMs
+    }
     const captureOnWindowClosed = schedule?.onWindowClosed
     const captureOnAllExpired = schedule?.onAllExpired
     const captureLock = yield* Semaphore.make(1)
@@ -631,7 +592,7 @@ export const makeKafkaMarketProjection = (
     let allExpiredNotified = false
     type ActiveCaptureHandle = {
       readonly capture: NativeArrivalCapture
-      readonly untilMs: number | undefined
+      readonly untilMs: number
       readonly isFrozen: () => boolean
       readonly freeze: () => void
       readonly close: (exit: Exit.Exit<unknown, unknown>) => Effect.Effect<void>
@@ -639,7 +600,7 @@ export const makeKafkaMarketProjection = (
     let activeCapture: ActiveCaptureHandle | undefined
     type ActiveCycleHandle = {
       readonly epoch: string
-      readonly window: NormalizedCaptureWindow | undefined
+      readonly window: CaptureWindow | undefined
       readonly rotate: Deferred.Deferred<void>
       rotationSignaled: boolean
     }
@@ -666,10 +627,8 @@ export const makeKafkaMarketProjection = (
             ),
           ),
     )
-    const notifyCaptureBoundaryClosed = (untilMs: number | undefined) =>
-      scheduleWindows !== undefined &&
-      untilMs !== undefined &&
-      nextNativeArrivalCaptureWindow(scheduleWindows, untilMs) === undefined
+    const notifyCaptureBoundaryClosed = (untilMs: number) =>
+      scheduleWindows !== undefined && nextNativeArrivalCaptureWindow(scheduleWindows, untilMs) === undefined
         ? notifyAllExpired
         : notifyWindowClosed
     const closeActiveCapture = (target: ActiveCaptureHandle) =>
@@ -701,10 +660,7 @@ export const makeKafkaMarketProjection = (
           while (!ownerClosing) {
             const nowMs = yield* Clock.currentTimeMillis
             const current = activeCapture
-            if (
-              current !== undefined &&
-              (current.isFrozen() || (current.untilMs !== undefined && nowMs >= current.untilMs))
-            ) {
+            if (current !== undefined && (current.isFrozen() || nowMs >= current.untilMs)) {
               yield* closeActiveCapture(current)
               continue
             }
@@ -717,7 +673,7 @@ export const makeKafkaMarketProjection = (
                   'Rotating Kafka market projection epoch for scheduled native arrival capture window',
                   {
                     epoch: running.epoch,
-                    windowStartMs: active.startMs ?? null,
+                    windowStartMs: active.startMs,
                     windowUntilMs: active.untilMs,
                   },
                 )
@@ -734,7 +690,7 @@ export const makeKafkaMarketProjection = (
               continue
             }
             const next = nextNativeArrivalCaptureWindow(scheduleWindows, nowMs)
-            if (next === undefined || next.startMs === undefined) {
+            if (next === undefined) {
               yield* notifyAllExpired
               break
             }
@@ -820,8 +776,7 @@ export const makeKafkaMarketProjection = (
         const cycleWindow =
           scheduleWindows === undefined ? undefined : activeNativeArrivalCaptureWindow(scheduleWindows, cycleStartMs)
         const cycleCaptureUntilMs = cycleWindow?.untilMs
-        const captureEnabled =
-          captureFactory !== undefined && (scheduleWindows === undefined || cycleWindow !== undefined)
+        const captureEnabled = captureFactory !== undefined && cycleCaptureUntilMs !== undefined
         const rotateForCapture = yield* Deferred.make<void>()
         const cycleHandle: ActiveCycleHandle = {
           epoch,
@@ -967,10 +922,10 @@ export const makeKafkaMarketProjection = (
         const evidence = bootstrap
         let capture: NativeArrivalCapture | undefined
         let captureFrozen = false
-        if (captureEnabled && captureFactory !== undefined) {
+        if (captureEnabled) {
           capture = yield* captureLock.withPermit(
             Effect.gen(function* () {
-              if (cycleCaptureUntilMs !== undefined && (yield* Clock.currentTimeMillis) >= cycleCaptureUntilMs) {
+              if ((yield* Clock.currentTimeMillis) >= cycleCaptureUntilMs) {
                 captureFrozen = true
                 Queue.offerUnsafe(scheduleWake, undefined)
                 yield* notifyCaptureBoundaryClosed(cycleCaptureUntilMs)
@@ -982,7 +937,7 @@ export const makeKafkaMarketProjection = (
                 Effect.onExit((exit) => (Exit.isFailure(exit) ? Scope.close(captureScope, exit) : Effect.void)),
                 Effect.mapError((cause) => failure('bootstrap', 'Native arrival capture could not start', cause)),
               )
-              if (cycleCaptureUntilMs !== undefined && (yield* Clock.currentTimeMillis) >= cycleCaptureUntilMs) {
+              if ((yield* Clock.currentTimeMillis) >= cycleCaptureUntilMs) {
                 captureFrozen = true
                 Queue.offerUnsafe(scheduleWake, undefined)
                 yield* Scope.close(captureScope, Exit.void)
@@ -1238,8 +1193,8 @@ export const makeKafkaMarketProjection = (
                 yield* notifications.changed(MarketChangeReason.Data)
               if (!isCurrentEpochValid()) return yield* epochFenceFailure()
 
-              if (capture !== undefined && !captureFrozen) {
-                if (cycleCaptureUntilMs !== undefined && availableAtMs >= cycleCaptureUntilMs) {
+              if (capture !== undefined && !captureFrozen && cycleCaptureUntilMs !== undefined) {
+                if (availableAtMs >= cycleCaptureUntilMs) {
                   captureFrozen = true
                   Queue.offerUnsafe(scheduleWake, undefined)
                 } else {
@@ -1254,8 +1209,7 @@ export const makeKafkaMarketProjection = (
                   if (!isEpochReady() && !captureFrozen && capture.paceBootstrap !== undefined) {
                     const nowMs = clock.currentTimeMillisUnsafe()
                     const bootstrapReserveMs = Math.min(30_000, Math.floor(config.bootstrapTimeoutMs / 4))
-                    const untilLimitMs =
-                      cycleCaptureUntilMs === undefined ? Number.POSITIVE_INFINITY : cycleCaptureUntilMs - nowMs
+                    const untilLimitMs = cycleCaptureUntilMs - nowMs
                     const maxWaitMs = Math.min(deadlineAtMs - nowMs - bootstrapReserveMs, untilLimitMs)
                     if (maxWaitMs > 0) {
                       yield* capture.paceBootstrap({ maxWaitMs })

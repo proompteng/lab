@@ -351,6 +351,12 @@ describePostgres('projection worker opt-in native arrival capture', () => {
                         postgres: { url: Redacted.make(database.url), tls: false, caPath: '/unused' },
                       },
                       build: nativeArrivalEpochFixture.build,
+                      windows: [
+                        {
+                          startAt: new Date(observedAtMs - 60_000).toISOString(),
+                          until: new Date(observedAtMs + 60_000).toISOString(),
+                        },
+                      ],
                     }
                   : undefined,
               )
@@ -680,6 +686,12 @@ describePostgres('projection worker opt-in native arrival capture', () => {
               postgres: { url: Redacted.make(database.url), tls: false, caPath: '/unused' },
             },
             build: nativeArrivalEpochFixture.build,
+            windows: [
+              {
+                startAt: new Date(observedAtMs - 60_000).toISOString(),
+                until: new Date(observedAtMs + 60_000).toISOString(),
+              },
+            ],
           },
         )
 
@@ -799,6 +811,7 @@ describePostgres('projection worker opt-in native arrival capture', () => {
             postgres: { url: Redacted.make(database.url), tls: false, caPath: '/unused' },
           },
           build: nativeArrivalEpochFixture.build,
+          windows: [{ startAt: '2099-12-14T12:45:00.000Z', until: '2099-12-14T22:05:00.000Z' }],
         })
         const driftExit = yield* Effect.exit(
           projectionWorkerProgram(driftOptions, channel.port2, unexpectedTransport).pipe(Effect.scoped),
@@ -814,7 +827,7 @@ describePostgres('projection worker opt-in native arrival capture', () => {
         }
         expect(transportCalls).toBe(0)
 
-        const invalidUntilOptions = projectionWorkerOptions(
+        const emptyWindowsOptions = projectionWorkerOptions(
           kafka,
           fixture.manifest.marketSources,
           nativeArrivalEpochFixture.build.sourceRevision,
@@ -824,19 +837,19 @@ describePostgres('projection worker opt-in native arrival capture', () => {
               postgres: { url: Redacted.make(database.url), tls: false, caPath: '/unused' },
             },
             build: nativeArrivalEpochFixture.build,
-            until: '2026-12-09T21:15:00Z',
+            windows: [],
           },
         )
-        const invalidUntilExit = yield* Effect.exit(
-          projectionWorkerProgram(invalidUntilOptions, channel.port2, unexpectedTransport).pipe(Effect.scoped),
+        const emptyWindowsExit = yield* Effect.exit(
+          projectionWorkerProgram(emptyWindowsOptions, channel.port2, unexpectedTransport).pipe(Effect.scoped),
         )
-        expect(Exit.isFailure(invalidUntilExit)).toBe(true)
-        if (Exit.isFailure(invalidUntilExit)) {
-          const failure = Cause.squash(invalidUntilExit.cause)
+        expect(Exit.isFailure(emptyWindowsExit)).toBe(true)
+        if (Exit.isFailure(emptyWindowsExit)) {
+          const failure = Cause.squash(emptyWindowsExit.cause)
           expect(failure).toBeInstanceOf(KafkaMarketFailure)
           expect(failure).toMatchObject({
             operation: 'bootstrap',
-            message: 'Native arrival capture end boundary must be a canonical UTC instant',
+            message: 'Native arrival capture windows must include at least one bounded UTC interval',
           })
         }
         expect(transportCalls).toBe(0)
@@ -856,6 +869,7 @@ describePostgres('projection worker opt-in native arrival capture', () => {
               },
             },
             build: nativeArrivalEpochFixture.build,
+            windows: [{ startAt: '2099-12-14T12:45:00.000Z', until: '2099-12-14T22:05:00.000Z' }],
           },
         )
         const brokenExit = yield* Effect.exit(
@@ -929,6 +943,12 @@ describePostgres('projection worker opt-in native arrival capture', () => {
                 postgres: { url: Redacted.make(database.url), tls: false, caPath: '/unused' },
               },
               build: nativeArrivalEpochFixture.build,
+              windows: [
+                {
+                  startAt: new Date(observedAtMs - 60_000).toISOString(),
+                  until: new Date(observedAtMs + 60_000).toISOString(),
+                },
+              ],
             },
           )
 
@@ -1144,7 +1164,7 @@ describePostgres('projection worker opt-in native arrival capture', () => {
               postgres: { url: Redacted.make(database.url), tls: false, caPath: '/unused' },
             },
             build: nativeArrivalEpochFixture.build,
-            until,
+            windows: [{ startAt: new Date(untilMs - 60_000).toISOString(), until }],
           },
         )
 
@@ -1288,7 +1308,12 @@ describePostgres('projection worker opt-in native arrival capture', () => {
               postgres: { url: Redacted.make(database.url), tls: false, caPath: '/unused' },
             },
             build: nativeArrivalEpochFixture.build,
-            until: new Date(observedAtMs - 1_000).toISOString(),
+            windows: [
+              {
+                startAt: new Date(observedAtMs - 60_000).toISOString(),
+                until: new Date(observedAtMs - 1_000).toISOString(),
+              },
+            ],
           },
         )
 
@@ -1748,6 +1773,12 @@ describePostgres('projection worker opt-in native arrival capture', () => {
               postgres: { url: Redacted.make(database.url), tls: false, caPath: '/unused' },
             },
             build: nativeArrivalEpochFixture.build,
+            windows: [
+              {
+                startAt: new Date(observedAtMs - 60_000).toISOString(),
+                until: new Date(observedAtMs + 60_000).toISOString(),
+              },
+            ],
           },
         )
         const ready = yield* waitForPortMessage(channel.port1, 'Ready').pipe(Effect.forkChild)

@@ -43,7 +43,7 @@ import { IntradayMarketData } from '../market-data/intraday/model'
 import { KafkaMarketProjection } from '../market-data/streaming/kafka'
 import {
   hasRemainingNativeArrivalCaptureWindows,
-  resolveNativeArrivalCaptureWindows,
+  validateNativeArrivalCaptureWindows,
 } from '../market-data/streaming/native-arrival-schedule'
 import { makeThreadedKafkaProjection, projectionWorkerOptions } from '../market-data/streaming/worker'
 import type { DatabaseError } from '../db/database-error'
@@ -98,19 +98,14 @@ export const workerStreamingUniverse = (plan: ApplicationIdentity): MarketSource
 export const selectWorkerNativeArrivalCapture = (
   config: Pick<
     LoadedRuntimeConfig,
-    | 'nativeArrivalCapture'
-    | 'nativeArrivalCaptureUntil'
-    | 'nativeArrivalCaptureWindows'
-    | 'operationTimeoutMs'
-    | 'postgres'
-    | 'build'
+    'nativeArrivalCapture' | 'nativeArrivalCaptureWindows' | 'operationTimeoutMs' | 'postgres' | 'build'
   >,
   nowMs: number,
 ) => {
   if (config.nativeArrivalCapture !== true) return undefined
-  const until = config.nativeArrivalCaptureUntil
   const windows = config.nativeArrivalCaptureWindows
-  const resolved = resolveNativeArrivalCaptureWindows({ until, windows })
+  if (windows === undefined) return undefined
+  const resolved = validateNativeArrivalCaptureWindows(windows)
   if (resolved._tag === 'Failure') {
     throw new Error(resolved.failure)
   }
@@ -118,8 +113,7 @@ export const selectWorkerNativeArrivalCapture = (
   return {
     database: config,
     build: config.build,
-    ...(until === undefined ? {} : { until }),
-    ...(windows === undefined ? {} : { windows }),
+    windows,
   }
 }
 
@@ -146,8 +140,7 @@ export const WorkerMarketProjectionLive = (
         yield* Effect.logInfo(
           'Native arrival capture deadline already reached at startup; starting projection without capture',
           {
-            captureUntil:
-              plan.config.nativeArrivalCaptureUntil ?? plan.config.nativeArrivalCaptureWindows?.at(-1)?.until,
+            captureUntil: plan.config.nativeArrivalCaptureWindows?.at(-1)?.until,
             observedAtMs: nowMs,
           },
         )

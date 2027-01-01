@@ -135,6 +135,10 @@ export interface S3SigV4Client {
     readonly signal?: AbortSignal | undefined
   }) => Promise<S3HeadObjectResult>
   readonly putObject: (input: S3PutObjectInput) => Promise<S3PutObjectResult>
+  readonly getObjectStream: (input: {
+    readonly key: string
+    readonly signal?: AbortSignal | undefined
+  }) => Promise<Response>
   readonly getObjectStreamAndHash: (input: {
     readonly key: string
     readonly signal?: AbortSignal | undefined
@@ -888,7 +892,7 @@ export const createS3SigV4Client = (config: S3SigV4Config): S3SigV4Client => {
     }
   }
 
-  const getObjectStreamAndHash: S3SigV4Client['getObjectStreamAndHash'] = async ({ key, signal }) => {
+  const getObjectStream: S3SigV4Client['getObjectStream'] = async ({ key, signal }) => {
     const validKey = validateS3Key(key)
     const response = await sendSigned({
       method: 'GET',
@@ -914,6 +918,11 @@ export const createS3SigV4Client = (config: S3SigV4Config): S3SigV4Client => {
         key: validKey,
       })
     }
+    return response
+  }
+
+  const getObjectStreamAndHash: S3SigV4Client['getObjectStreamAndHash'] = async ({ key: validKey, signal }) => {
+    const response = await getObjectStream({ key: validKey, signal })
     const contentLength = parseContentLength(response.headers.get('content-length'))
     const etag = response.headers.get('etag')
     if (response.body === null) {
@@ -969,30 +978,7 @@ export const createS3SigV4Client = (config: S3SigV4Config): S3SigV4Client => {
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
       throw new S3SigV4Error({ code: 'INVALID_CONFIG', message: 'maxBytes must be a positive integer', key: validKey })
     }
-    const response = await sendSigned({
-      method: 'GET',
-      key: validKey,
-      extraUnsignedHeaders: { 'accept-encoding': 'identity' },
-      signal,
-    })
-    if (response.status === 404) {
-      await response.body?.cancel().catch(() => undefined)
-      throw new S3SigV4Error({
-        code: 'NOT_FOUND',
-        message: `S3 object not found (HTTP 404) for ${validKey}`,
-        status: 404,
-        key: validKey,
-      })
-    }
-    if (!response.ok) {
-      const detail = await readErrorSnippet(response)
-      throw new S3SigV4Error({
-        code: 'HTTP_ERROR',
-        message: `S3 GET failed with HTTP ${response.status} for ${validKey}${detail.length > 0 ? `: ${detail}` : ''}`,
-        status: response.status,
-        key: validKey,
-      })
-    }
+    const response = await getObjectStream({ key: validKey, signal })
     const contentLength = parseContentLength(response.headers.get('content-length'))
     const etag = response.headers.get('etag')
     if (contentLength !== null && contentLength > maxBytes) {
@@ -1068,6 +1054,7 @@ export const createS3SigV4Client = (config: S3SigV4Config): S3SigV4Client => {
     s3Uri,
     headObject,
     putObject,
+    getObjectStream,
     getObjectStreamAndHash,
     getObjectBytes,
   }

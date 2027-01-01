@@ -15,7 +15,7 @@ import {
 } from '../market-data/streaming/native-arrival'
 import { NonNegativeIntegerSchema, Sha256Schema } from '../schemas'
 import {
-  openBacktestSource,
+  verifyExportedSource,
   ReplaySourceFailure,
   validateBacktestSourceManifest,
   validateBacktestSourceReceipt,
@@ -201,7 +201,7 @@ export const exportNativeArrivalPrefix = <E, R>(input: {
     const sourceReceiptSha256 = sha256(receiptText)
     const receipt = yield* Effect.fromResult(validateBacktestSourceReceipt(receiptText, sourceReceiptSha256))
     // Use the controls' real whole-file reader, including raw bytes, reducer dispositions and sequence checks.
-    yield* openBacktestSource(arrivalsPath, source, exportManifestHash, receipt)
+    yield* verifyExportedSource(arrivalsPath, source, exportManifestHash, receipt)
     for (const [name, value] of [
       ['export-manifest.json', exportManifest],
       ['interval-receipt.json', interval],

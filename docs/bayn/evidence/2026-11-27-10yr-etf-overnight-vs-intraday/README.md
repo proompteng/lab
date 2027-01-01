@@ -32,7 +32,7 @@ controls; do not adopt either combined architecture based on this replay.
 
 The [protocol](protocol.md) was published at
 [`d8b364b97`](https://github.com/proompteng/lab/commit/d8b364b97b36e83b9d27a6cc673583043bd2fe6a).
-The [Train/Validation freeze](freeze.json) was published at
+The [Train/Validation freeze](../archived-results.md#november-27-research-files) was published at
 [`5266509f1`](https://github.com/proompteng/lab/commit/5266509f14b4eaaf2a4384784b72530a17aa2fdb).
 The scorer verified the published commit, rederived the freeze **byte for byte** before opening the Holdout
 intraday object, then verified that extending the tape did not alter any development ledger. No winner

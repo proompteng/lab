@@ -1,19 +1,6 @@
 import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
-import {
-  Config,
-  ConfigProvider,
-  Data,
-  Effect,
-  Layer,
-  Logger,
-  Option,
-  Redacted,
-  Result,
-  Schema,
-  Stdio,
-  Stream,
-} from 'effect'
+import { Config, ConfigProvider, Data, Effect, Layer, Logger, Option, Result, Schema, Stdio, Stream } from 'effect'
 
 import {
   archiveSealedNativeArrivalEpoch,
@@ -22,6 +9,7 @@ import {
   DEFAULT_NATIVE_ARRIVAL_PURGE_BATCH_SIZE,
   DEFAULT_QUALIFICATION_PROTECTION_GRACE_DAYS,
   listArchivableSealedNativeArrivalEpochs,
+  nativeArrivalArchiveClient,
   purgeArchivedNativeArrivalChunks,
   type ArchiveSealedNativeArrivalEpochResult,
   type PurgeArchivedNativeArrivalChunksResult,
@@ -33,10 +21,10 @@ import {
   Sha256Schema,
   StrictNonEmptyStringSchema,
 } from '@/src/schemas'
-import { createS3SigV4Client, S3SigV4Error, type S3SigV4Client } from '@/src/storage/s3-sigv4'
+import type { S3SigV4Client } from '@/src/storage/s3-sigv4'
 
 export const archiveNativeArrivalsUsage =
-  'Usage: archive-native-arrivals [--capture-id <sha256>] [--min-age-days <int>] [--qualification-grace-days <int>] [--limit <int>] [--key-prefix <prefix>] [--batch-size <int>] [--apply] [--purge] [--skip-readback-recheck] | --help'
+  'Usage: archive-native-arrivals [--capture-id <sha256>] [--min-age-days <int>] [--qualification-grace-days <int>] [--limit <int>] [--key-prefix <prefix>] [--batch-size <int>] [--apply] [--purge] | --help'
 
 export class ArchiveNativeArrivalsCliError extends Data.TaggedError('ArchiveNativeArrivalsCliError')<{
   readonly message: string
@@ -55,7 +43,6 @@ export type ArchiveNativeArrivalsCommand =
       readonly batchSize: number
       readonly apply: boolean
       readonly purge: boolean
-      readonly skipReadbackRecheck: boolean
     }
 
 const parseIntegerOption = (
@@ -91,7 +78,6 @@ export const parseArchiveNativeArrivalsArgs = (
   let batchSize = DEFAULT_NATIVE_ARRIVAL_PURGE_BATCH_SIZE
   let apply = false
   let purge = false
-  let skipReadbackRecheck = false
 
   for (let index = 0; index < args.length; index++) {
     const arg = args[index]
@@ -148,9 +134,6 @@ export const parseArchiveNativeArrivalsArgs = (
       case '--purge':
         purge = true
         break
-      case '--skip-readback-recheck':
-        skipReadbackRecheck = true
-        break
       default:
         return Result.fail(
           new ArchiveNativeArrivalsCliError({
@@ -170,7 +153,6 @@ export const parseArchiveNativeArrivalsArgs = (
     batchSize,
     apply,
     purge,
-    skipReadbackRecheck,
   } as const)
 }
 
@@ -183,38 +165,6 @@ const postgresConfig = Config.all({
   servername: Config.option(Config.schema(PostgresTlsServerNameSchema, 'BAYN_POSTGRES_TLS_SERVERNAME')).pipe(
     Config.map(Option.getOrUndefined),
   ),
-})
-
-const s3Config = Config.all({
-  endpoint: Config.schema(StrictNonEmptyStringSchema, 'BAYN_COLD_ARCHIVE_S3_ENDPOINT'),
-  bucket: Config.schema(StrictNonEmptyStringSchema, 'BAYN_COLD_ARCHIVE_S3_BUCKET'),
-  region: Config.schema(StrictNonEmptyStringSchema, 'BAYN_COLD_ARCHIVE_S3_REGION').pipe(
-    Config.withDefault('us-east-1'),
-  ),
-  accessKeyId: Config.Redacted('BAYN_COLD_ARCHIVE_S3_ACCESS_KEY_ID'),
-  secretAccessKey: Config.Redacted('BAYN_COLD_ARCHIVE_S3_SECRET_ACCESS_KEY'),
-  sessionToken: Config.option(Config.Redacted('BAYN_COLD_ARCHIVE_S3_SESSION_TOKEN')).pipe(
-    Config.map(Option.getOrUndefined),
-  ),
-})
-
-const makeS3ClientFromEnv = Effect.gen(function* () {
-  const cfg = yield* s3Config
-  return yield* Effect.try({
-    try: () =>
-      createS3SigV4Client({
-        endpoint: cfg.endpoint,
-        bucket: cfg.bucket,
-        region: cfg.region,
-        accessKeyId: Redacted.value(cfg.accessKeyId),
-        secretAccessKey: Redacted.value(cfg.secretAccessKey),
-        sessionToken: cfg.sessionToken === undefined ? undefined : Redacted.value(cfg.sessionToken),
-      }),
-    catch: (cause) =>
-      new ArchiveNativeArrivalsCliError({
-        message: cause instanceof S3SigV4Error ? cause.message : 'Invalid S3 cold-archive configuration',
-      }),
-  })
 })
 
 const printLine = (value: string) =>
@@ -234,17 +184,18 @@ export const runArchiveNativeArrivalsCommand = (args: readonly string[], injecte
       { maxConnections: 1, applicationName: 'bayn-native-arrival-cold-archive', readOnly: !command.apply },
     )
 
-    const s3 = command.apply ? (injectedS3 ?? (yield* makeS3ClientFromEnv)) : undefined
+    const s3 = command.apply ? (injectedS3 ?? (yield* nativeArrivalArchiveClient)) : undefined
 
     const report = yield* Effect.gen(function* () {
       const sql = yield* PgClient.PgClient
       const eligible = yield* listArchivableSealedNativeArrivalEpochs(sql, {
+        captureId: command.captureId,
         minAgeDays: command.minAgeDays,
         qualificationGraceDays: command.qualificationGraceDays,
         includeArchived: command.purge,
         limit: command.limit,
       })
-      const targets = command.captureId === undefined ? eligible.map((item) => item.captureId) : [command.captureId]
+      const targets = eligible.map((item) => item.captureId)
 
       if (!command.apply) {
         return {
@@ -273,12 +224,9 @@ export const runArchiveNativeArrivalsCommand = (args: readonly string[], injecte
         })
         archived.push(archiveResult)
         if (command.purge) {
-          // Only honor --skip-readback-recheck when the full-GET readback just succeeded in this exact run.
-          const skipRecheck = command.skipReadbackRecheck && archiveResult.status === 'archived'
           const purgeResult = yield* purgeArchivedNativeArrivalChunks(sql, s3, {
             captureId: targetCaptureId,
             batchSize: command.batchSize,
-            skipReadbackRecheck: skipRecheck,
             qualificationGraceDays: command.qualificationGraceDays,
           })
           purged.push(purgeResult)

@@ -9,7 +9,7 @@ const repoRoot = new URL('../../../../../', import.meta.url)
 const readRepoFile = (path: string): string => readFileSync(new URL(path, repoRoot), 'utf8')
 const readManifest = (path: string): Record<string, any> => YAML.parse(readRepoFile(path))
 
-test('Bayn app scratch uses bounded memory without creating volume claims', () => {
+test('Bayn workloads retain two revisions and use bounded memory scratch on read-only roots', () => {
   const valkey = readManifest('argocd/applications/bayn-valkey/valkey.yaml')
   expect(valkey.spec.storage).toMatchObject({ storageClassName: 'ssd', capacity: '10Gi', retainAfterDeleted: false })
   for (const name of [
@@ -24,8 +24,13 @@ test('Bayn app scratch uses bounded memory without creating volume claims', () =
     const resources = YAML.parseAllDocuments(readRepoFile(`argocd/applications/bayn/${name}.yaml`)).map((doc) =>
       doc.toJS(),
     )
-    const workload = resources.find((resource) => resource.spec?.template?.spec?.volumes)
-    const volumes = workload.spec.template.spec.volumes
+    const workload = resources.find((resource) => ['Deployment', 'RestateDeployment'].includes(resource.kind))
+    expect(workload.spec.revisionHistoryLimit).toBe(2)
+    const { containers, volumes } = workload.spec.template.spec
+    for (const container of containers) {
+      expect(container.securityContext.readOnlyRootFilesystem).toBe(true)
+      expect(container.volumeMounts).toContainEqual({ name: 'tmp', mountPath: '/tmp' })
+    }
     expect(volumes).toContainEqual({
       name: 'tmp',
       emptyDir: { medium: 'Memory', sizeLimit: expect.stringMatching(/^[1-9]\d*(Mi|Gi)$/) },

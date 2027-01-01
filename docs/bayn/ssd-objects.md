@@ -15,7 +15,6 @@ source digest.
 | PostgreSQL | `cnpg-bayn/bayn-db-live/` | Use the [Barman base backup and WAL](cnpg-backup-restore.md) within the 14-day recovery window. |
 | TigerBeetle | `cnpg-bayn/bayn-ledger-archive/cutover-20270101/` | Restore all three stopped ordinals together in an isolated environment. Keep them outside Barman's managed prefix. |
 | Historical replica 1 | `cnpg-bayn/bayn-ledger-archive/ryzen-handoff-20261229/` | Pre-handoff evidence only. Never mix this older replica with the cutover set or production. |
-| Private session study | `bayn-research-captures` bucket claim, under `captures/v1/legacy-pvc-archive/cutover-20270101/` | Keep the bound SSD study claim `bayn-session-evidence-20261112-b35c37e1`, its labels and description. Mount it read-only. |
 
 Use the owning bucket's credentials only inside the cluster. Download the exact archive and
 its receipt into private scratch space and verify both SHA-256 values before extracting.

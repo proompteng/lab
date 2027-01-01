@@ -3,6 +3,7 @@ import { PgClient } from '@effect/sql-pg'
 import { Data, Effect, FileSystem, Path, Result, Schema } from 'effect'
 
 import { DecisionDocumentPaths, jsonbText, jsonbValue } from '../db/jsonb-paths'
+import { readReconciliationOrders } from '../db/reconciliation/order-history'
 import { RecordedEntryFeatureFlagsSchema } from '../feature-flags/catalog'
 import { canonicalHashV1Result, canonicalJsonV1Result } from '../hash'
 import {
@@ -32,7 +33,7 @@ const RowSchema = Schema.Struct({
   featureFlags: Schema.optionalKey(Schema.NullOr(RecordedEntryFeatureFlagsSchema)),
 })
 
-export const verifyJevStudyExportRow = (input: unknown, sessionDate: string, accountId: string) =>
+const verifyStudySource = (input: unknown, sessionDate: string, accountId: string) =>
   Result.gen(function* () {
     const row = yield* Schema.decodeUnknownResult(
       RowSchema,
@@ -64,15 +65,19 @@ export const verifyJevStudyExportRow = (input: unknown, sessionDate: string, acc
     const { featureFlags: _rawFeatureFlags, ...baseRow } = row
     const recordedFeatureFlags = source._tag === 'CURRENT' ? source.recordedFeatureFlags : undefined
     return {
-      ...baseRow,
-      plan,
-      result,
-      purpose: observation.portfolio.purpose,
-      ...(recordedFeatureFlags === undefined ? {} : { featureFlags: recordedFeatureFlags }),
+      brokerState: observation.portfolio.brokerState,
+      row: {
+        ...baseRow,
+        plan,
+        result,
+        purpose: observation.portfolio.purpose,
+        ...(recordedFeatureFlags === undefined ? {} : { featureFlags: recordedFeatureFlags }),
+      },
     }
   })
 
-type StudyBatch = Result.Result.Success<ReturnType<typeof verifyJevStudyExportRow>>
+export const verifyJevStudyExportRow = (input: unknown, sessionDate: string, accountId: string) =>
+  Result.map(verifyStudySource(input, sessionDate, accountId), ({ row }) => row)
 
 const maximumCycles = 10_000
 const maximumRecordBytes = 16 * 1024 * 1024
@@ -206,9 +211,12 @@ export const exportJevStudySession = (
             if (rows.length === 0) break
             if (rows.length !== 1)
               return yield* new JevStudyExportFailure({ message: 'Batch paging returned a duplicate row' })
-            const row: StudyBatch = yield* Effect.fromResult(
-              verifyJevStudyExportRow(rows[0], scope.sessionDate, scope.accountId),
+            const { row, brokerState } = yield* Effect.fromResult(
+              verifyStudySource(rows[0], scope.sessionDate, scope.accountId),
             )
+            // Resolve the signed historical reference inside this same read-only cut. Preserve
+            // the compact observation bytes in the export and keep only one batch in memory.
+            if (brokerState.settledOrderTail !== undefined) yield* readReconciliationOrders(sql, brokerState)
             if (!cycles.some((cycle) => cycle.cycleId === row.cycleId))
               return yield* new JevStudyExportFailure({ message: 'Batch is outside the retained cycle inventory' })
             if (lastBatchId !== null && row.batchId <= lastBatchId)

@@ -361,6 +361,7 @@ if (mode === 'ta-signals-mixed-restart') {
                 }
               }),
           },
+          { windows: [{ startMs: observedAtMs, untilMs: observedAtMs + 120_000 }] },
         ).pipe(Effect.provideService(Scope.Scope, scope), Effect.provideService(Clock.Clock, fixtureClock))
 
         // Wait for Epoch 1 ready with 0 TA packets.

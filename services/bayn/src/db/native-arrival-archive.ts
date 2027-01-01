@@ -1,12 +1,9 @@
 import { createHash } from 'node:crypto'
-import { createReadStream } from 'node:fs'
-import { constants as zlibConstants, createGunzip, gzipSync, zstdCompressSync } from 'node:zlib'
-import { NodeStream } from '@effect/platform-node'
 import type { PgClient } from '@effect/sql-pg'
-import { Array as Arr, Data, DateTime, Effect, FileSystem, Path, Schema, Stream } from 'effect'
+import { Config, Data, DateTime, Effect, Option, Redacted, Schema, Stream } from 'effect'
 
 import { canonicalHashV1Result, sha256 } from '../hash'
-import type { NativeArrivalExportManifestSchema } from '../intraday-replay/native-arrival-export'
+import { NativeArrivalExportManifestSchema } from '../intraday-replay/native-arrival-export'
 import {
   validateBacktestSourceCuts,
   validateBacktestSourceManifest,
@@ -19,23 +16,16 @@ import {
   arrivalPosition,
   compareArrivalPositions,
   createHistoricalMarketCursor,
-  HistoricalMarketArrivalSchema,
-  isOriginalMarketArrival,
   type HistoricalMarketArrival,
   type HistoricalMarketCursor,
 } from '../market-data/streaming/historical'
 import {
   decodeNativeArrivalChunk,
-  decompressNativeArrivalChunkBytes,
-  nativeArrivalCaptureId,
-  nativeArrivalZstdCompressionLevel,
   NativeArrivalChunkHeaderSchema,
-  type NativeArrivalCaptureError,
   type NativeArrivalChunk,
   type NativeArrivalChunkHeader,
   type NativeArrivalEpoch,
 } from '../market-data/streaming/native-arrival'
-import { createMultiFrameZstdDecompress } from '../market-data/streaming/zstd-stream'
 import {
   DigitsSchema,
   NonNegativeIntegerSchema,
@@ -44,7 +34,7 @@ import {
   StrictNonEmptyStringSchema,
   strictParseOptions,
 } from '../schemas'
-import { parseS3Uri, S3SigV4Error, type S3SigV4Client } from '../storage/s3-sigv4'
+import { createS3SigV4Client, parseS3Uri, S3SigV4Error, type S3SigV4Client } from '../storage/s3-sigv4'
 import { readNativeArrivalEpoch, streamNativeArrivalChunkPage } from './native-arrival-postgres'
 
 export const DEFAULT_NATIVE_ARRIVAL_ARCHIVE_MIN_AGE_DAYS = 14
@@ -53,7 +43,7 @@ export const DEFAULT_NATIVE_ARRIVAL_ARCHIVE_KEY_PREFIX = 'native-arrival/v1'
 export const DEFAULT_NATIVE_ARRIVAL_PURGE_BATCH_SIZE = 256
 const MAX_NATIVE_ARRIVAL_PURGE_BATCH_SIZE = 4_096
 const MAX_RECEIPT_DOWNLOAD_BYTES = 1024 * 1024
-const READ_STREAM_HIGH_WATER_MARK = 256 * 1024
+const MAX_INDEX_BYTES = 32 * 1024 * 1024
 const DAY_MS = 86_400_000
 
 export class NativeArrivalArchiveError extends Data.TaggedError('NativeArrivalArchiveError')<{
@@ -92,6 +82,7 @@ export interface ArchivableNativeArrivalEpoch {
 }
 
 export interface ListArchivableSealedNativeArrivalEpochsOptions {
+  readonly captureId?: string | undefined
   readonly minAgeDays?: number | undefined
   readonly qualificationGraceDays?: number | undefined
   readonly includeArchived?: boolean | undefined
@@ -103,7 +94,6 @@ export interface ArchiveSealedNativeArrivalEpochInput {
   readonly captureId: string
   readonly keyPrefix?: string | undefined
   readonly qualificationGraceDays?: number | undefined
-  readonly enforceQualificationGate?: boolean | undefined
   readonly now?: DateTime.Utc | undefined
 }
 
@@ -123,7 +113,6 @@ export type ArchiveSealedNativeArrivalEpochResult =
 export interface PurgeArchivedNativeArrivalChunksInput {
   readonly captureId: string
   readonly batchSize?: number | undefined
-  readonly skipReadbackRecheck?: boolean | undefined
   readonly qualificationGraceDays?: number | undefined
   readonly now?: DateTime.Utc | undefined
 }
@@ -179,7 +168,6 @@ const FinalChunkRowSchema = Schema.Struct({
 
 const ProtectionFlagRowSchema = Schema.Tuple([Schema.Struct({ protected: Schema.Boolean })])
 const DeletedCountRowSchema = Schema.Tuple([Schema.Struct({ deletedCount: NonNegativeIntegerSchema })])
-const decodeArrival = Schema.decodeUnknownEffect(HistoricalMarketArrivalSchema, strictParseOptions)
 
 type ArchiveStreamEncoding = 'ndjson-gzip' | 'ndjson-zstd'
 
@@ -244,44 +232,34 @@ const normalizeKeyPrefix = (raw: string | undefined): Effect.Effect<string, Nati
 const prefixChunks = (
   sql: PgClient.PgClient,
   epoch: NativeArrivalEpoch,
-  throughOrdinal: number,
-  after = -1,
-): Stream.Stream<NativeArrivalChunk, NativeArrivalCaptureError> =>
-  Stream.suspend(() => {
-    let lastOrdinal = after
-    return streamNativeArrivalChunkPage(sql, epoch, after).pipe(
-      Stream.take(throughOrdinal - after),
-      Stream.tap((chunk) =>
-        Effect.sync(() => {
-          lastOrdinal = chunk.header.ordinal
-        }),
-      ),
-      Stream.concat(
-        Stream.suspend(() =>
-          lastOrdinal === after || lastOrdinal >= throughOrdinal
-            ? Stream.empty
-            : prefixChunks(sql, epoch, throughOrdinal, lastOrdinal),
-        ),
-      ),
-    )
-  })
+  throughOrdinal?: number,
+): Stream.Stream<NativeArrivalChunk, NativeArrivalArchiveError> =>
+  Stream.paginate(-1, (after) =>
+    Effect.gen(function* () {
+      const chunks = streamNativeArrivalChunkPage(sql, epoch, after)
+      const page = yield* Stream.runCollect(
+        throughOrdinal === undefined ? chunks : chunks.pipe(Stream.take(throughOrdinal - after)),
+      )
+      const last = page.at(-1)?.header.ordinal
+      return [
+        page,
+        last === undefined || (throughOrdinal !== undefined && last >= throughOrdinal)
+          ? Option.none()
+          : Option.some(last),
+      ] as const
+    }),
+  ).pipe(Stream.mapError((cause) => archiveFailure('Failed reading native arrival journal', epoch.captureId, cause)))
 
-/**
- * Whole-file cold-archive verification for original-capture archives.
- * Enforces every cryptographic, byte-length, ordering, partition-bound, and reducer-disposition check
- * while preserving valid retained terminal consumer records (Kafka tombstones and assignment-invalidated
- * records) without weakening replay eligibility in openBacktestSource().
- */
-const verifyStagedArchiveFile = (input: {
-  readonly captureId: string
-  readonly arrivalsPath: string
+const verifyArchivedPrefix = (input: {
+  readonly epoch: NativeArrivalEpoch
+  readonly chunks: Stream.Stream<NativeArrivalChunk, NativeArrivalArchiveError>
   readonly manifest: BacktestSourceManifest
   readonly exportManifestHash: string
   readonly receipt: BacktestSourceReceipt
-  readonly expectedBytes: number
 }) =>
   Effect.gen(function* () {
-    const { captureId, arrivalsPath, manifest, exportManifestHash, receipt, expectedBytes } = input
+    const { epoch, manifest, exportManifestHash, receipt } = input
+    const { captureId } = epoch
     yield* Effect.fromResult(validateBacktestSourceCuts(manifest, receipt)).pipe(
       Effect.mapError((cause) => archiveFailure('Archive source manifest differs from receipt cuts', captureId, cause)),
     )
@@ -311,130 +289,83 @@ const verifyStagedArchiveFile = (input: {
     ).pipe(
       Effect.mapError((cause) => archiveFailure('Failed to initialize archive verification cursor', captureId, cause)),
     )
-    const fs = yield* FileSystem.FileSystem
-    const digest = createHash('sha256')
-    let fileBytes = 0
     let count = 0
     let firstMs: number | undefined
     let last: HistoricalMarketArrival | undefined
     const offsets = new Map<string, bigint>()
 
-    yield* fs.stream(arrivalsPath).pipe(
-      Stream.mapError((cause) =>
-        archiveFailure('Failed reading staged archive file for verification', captureId, cause),
-      ),
-      Stream.tap((chunk) =>
-        Effect.sync(() => {
-          digest.update(chunk)
-          fileBytes += chunk.byteLength
-        }),
-      ),
-      NodeStream.pipeThroughDuplex({
-        evaluate: () => (manifest.encoding === 'ndjson-zstd' ? createMultiFrameZstdDecompress() : createGunzip()),
-        onError: (cause) => archiveFailure('Invalid compressed cold archive stream', captureId, cause),
+    yield* Stream.runForEach(input.chunks, (chunk) =>
+      Effect.gen(function* () {
+        const arrivals = yield* Effect.fromResult(decodeNativeArrivalChunk(chunk, epoch)).pipe(
+          Effect.mapError((cause) =>
+            archiveFailure('Archive frame failed native arrival verification', captureId, cause),
+          ),
+        )
+        for (const event of arrivals) {
+          cursor = yield* Effect.fromResult(advanceHistoricalMarketCursor(cursor, event)).pipe(
+            Effect.mapError((cause) =>
+              archiveFailure('Cold archive arrival failed cryptographic/reducer verification', captureId, cause),
+            ),
+          )
+          const key = partitionKey(event.record.topic, event.record.partition)
+          const bound = bounds.get(key)
+          const offset = BigInt(event.record.offset)
+          const previousOffset = offsets.get(key)
+          if (bound === undefined || offset < bound.start || offset >= bound.end) {
+            return yield* archiveFailure('Cold archive arrival is outside source partition bounds', captureId)
+          }
+          if (
+            (last !== undefined && compareArrivalPositions(arrivalPosition(last), arrivalPosition(event)) > 0) ||
+            (previousOffset !== undefined && offset < previousOffset)
+          ) {
+            return yield* archiveFailure('Cold archive arrivals reverse time or partition offset', captureId)
+          }
+          count += 1
+          firstMs ??= event.availableAtMs
+          last = event
+          offsets.set(key, offset)
+        }
       }),
-      Stream.decodeText({ encoding: 'utf-8' }),
-      Stream.splitLines,
-      Stream.mapArrayEffect((lines) =>
-        Effect.gen(function* () {
-          const verified: HistoricalMarketArrival[] = []
-          for (const line of lines) {
-            const json = yield* Effect.try({
-              try: (): unknown => JSON.parse(line),
-              catch: (cause) => archiveFailure('Invalid arrival JSON in staged cold archive', captureId, cause),
-            })
-            const event = yield* decodeArrival(json).pipe(
-              Effect.mapError((cause) =>
-                archiveFailure('Arrival record in staged cold archive failed schema validation', captureId, cause),
-              ),
-            )
-            if (!isOriginalMarketArrival(event)) {
-              return yield* archiveFailure('Staged cold archive contains a non-original arrival record', captureId)
-            }
-            // advanceHistoricalMarketCursor verifies raw bytes/tombstone invariants, consumerSequence continuity,
-            // reducer projectionSequence, and disposition (including Rejected for tombstones & Ignored for assignment-invalidated).
-            cursor = yield* Effect.fromResult(advanceHistoricalMarketCursor(cursor, event)).pipe(
-              Effect.mapError((cause) =>
-                archiveFailure(
-                  'Staged cold archive arrival failed cryptographic/reducer verification',
-                  captureId,
-                  cause,
-                ),
-              ),
-            )
-            const key = partitionKey(event.record.topic, event.record.partition)
-            const bound = bounds.get(key)
-            const offset = BigInt(event.record.offset)
-            const previousOffset = offsets.get(key)
-            if (bound === undefined || offset < bound.start || offset >= bound.end) {
-              return yield* archiveFailure('Staged cold archive arrival is outside source partition bounds', captureId)
-            }
-            if (
-              (last !== undefined && compareArrivalPositions(arrivalPosition(last), arrivalPosition(event)) > 0) ||
-              (previousOffset !== undefined && offset < previousOffset)
-            ) {
-              return yield* archiveFailure('Staged cold archive arrivals reverse time or partition offset', captureId)
-            }
-            count += 1
-            firstMs ??= event.availableAtMs
-            last = event
-            offsets.set(key, offset)
-            verified.push(event)
-          }
-          if (!Arr.isArrayNonEmpty(verified)) {
-            return yield* archiveFailure('Staged cold archive produced an empty verified chunk', captureId)
-          }
-          return verified
-        }),
-      ),
-      Stream.runDrain,
     )
-
-    const computedSha256 = digest.digest('hex')
     if (
-      fileBytes !== expectedBytes ||
-      computedSha256 !== manifest.dataSha256 ||
       count !== manifest.recordCount ||
       firstMs !== manifest.firstAvailableAtMs ||
       last?.availableAtMs !== manifest.lastAvailableAtMs
     ) {
-      return yield* archiveFailure(
-        'Staged cold archive bytes, SHA-256, record count, or availability bounds differ from manifest',
-        captureId,
-      )
+      return yield* archiveFailure('Cold archive record count or availability bounds differ from manifest', captureId)
     }
   })
 
-/**
- * Stages a sealed native arrival epoch into a private temporary directory and verifies the complete
- * archive independently of replay-only tombstone restrictions.
- */
-const stageAndVerifyNativeArrivalArchive = (input: {
+const ArchiveFrameSchema = Schema.Tuple([
+  PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(4 * 1024 * 1024)),
+  PositiveIntegerSchema,
+  NonNegativeIntegerSchema,
+  NonNegativeIntegerSchema,
+  PositiveIntegerSchema,
+  Sha256Schema,
+  Sha256Schema,
+])
+const ArchiveIndexSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.native-arrival-index.v1'),
+  exportManifestHash: Sha256Schema,
+  exportManifestSha256: Sha256Schema,
+  intervalSha256: Sha256Schema,
+  sourceSha256: Sha256Schema,
+  frames: Schema.Array(ArchiveFrameSchema),
+})
+
+const uploadNativeArrivalArchive = (input: {
   readonly epoch: NativeArrivalEpoch
   readonly throughOrdinal: number
-  readonly chunks: Stream.Stream<NativeArrivalChunk, NativeArrivalCaptureError>
-  readonly outputPath: string
+  readonly chunks: Stream.Stream<NativeArrivalChunk, NativeArrivalArchiveError>
+  readonly encoding: ArchiveStreamEncoding
+  readonly dataKey: string
+  readonly s3: S3SigV4Client
 }) =>
   Effect.gen(function* () {
-    const { epoch, outputPath } = input
-    const captureId = epoch.captureId
-    const throughOrdinal = yield* Schema.decodeUnknownEffect(NonNegativeIntegerSchema)(input.throughOrdinal).pipe(
-      Effect.mapError((cause) => archiveFailure('throughOrdinal must be a non-negative integer', captureId, cause)),
-    )
-    if (
-      (yield* Effect.fromResult(nativeArrivalCaptureId(epoch.build, epoch.bootstrap, epoch.sources)).pipe(
-        Effect.mapError((cause) => archiveFailure('Archive epoch identity check failed', captureId, cause)),
-      )) !== captureId
-    ) {
-      return yield* archiveFailure('Archive epoch identity differs from captureId', captureId)
-    }
-
-    const fs = yield* FileSystem.FileSystem
-    const path = yield* Path.Path
-    yield* fs
-      .makeDirectory(outputPath, { mode: 0o700 })
-      .pipe(Effect.mapError((cause) => archiveFailure('Failed to create archive output directory', captureId, cause)))
-
+    const { epoch, throughOrdinal, encoding } = input
+    const { captureId } = epoch
+    const frames: (typeof ArchiveFrameSchema.Type)[] = []
     const digest = createHash('sha256')
     const positions = new Map(
       epoch.bootstrap.partitions.map(({ topic, partition, startOffset }) => [
@@ -442,22 +373,13 @@ const stageAndVerifyNativeArrivalArchive = (input: {
         { topic, partition, startOffset, endOffsetExclusive: startOffset },
       ]),
     )
-    let encoding: ArchiveStreamEncoding | undefined
-    let arrivalsFile: 'arrivals.ndjson.gz' | 'arrivals.ndjson.zst' | undefined
-    let arrivalsPath: string | undefined
-    let file: FileSystem.File | undefined
     let dataBytes = 0
     let previous: Pick<NativeArrivalChunk, 'header' | 'contentHash'> | undefined
     let firstAvailableAtMs: number | undefined
 
-    yield* Stream.runForEach(input.chunks, (chunk) =>
+    const data = Stream.mapEffect(input.chunks, (chunk) =>
       Effect.gen(function* () {
-        if (!(chunk.compressed instanceof Uint8Array)) {
-          return yield* archiveFailure('Archive chunk compressed bytes are invalid', captureId)
-        }
-        const header = { ...chunk.header }
-        const { contentHash } = chunk
-        const compressed = new Uint8Array(chunk.compressed)
+        const { header, contentHash, compressed } = chunk
         if (
           header.captureId !== captureId ||
           header.ordinal !== (previous?.header.ordinal ?? -1) + 1 ||
@@ -485,68 +407,45 @@ const stageAndVerifyNativeArrivalArchive = (input: {
           }
           position.endOffsetExclusive = String(BigInt(record.record.offset) + 1n)
         }
-        const sourceEncoding = archiveChunkEncoding(header)
-        if (encoding === undefined) {
-          encoding = sourceEncoding
-          arrivalsFile = archiveFileNameForEncoding(encoding)
-          arrivalsPath = path.join(outputPath, arrivalsFile)
-          file = yield* fs
-            .open(arrivalsPath, { flag: 'wx', mode: 0o600 })
-            .pipe(Effect.mapError((cause) => archiveFailure('Failed to open staged arrivals file', captureId, cause)))
-        }
-        let encodedBytes: Uint8Array = compressed
-        if (sourceEncoding !== encoding) {
-          const rawNdjson = yield* Effect.fromResult(decompressNativeArrivalChunkBytes(header, compressed)).pipe(
-            Effect.mapError((cause) =>
-              archiveFailure('Failed to decompress mixed-codec archive chunk', captureId, cause),
-            ),
+        if (archiveChunkEncoding(header) !== encoding)
+          return yield* archiveFailure(
+            'A mixed-codec epoch cannot be archived without changing its original chunk hashes',
+            captureId,
           )
-          encodedBytes = yield* Effect.try({
-            try: () =>
-              encoding === 'ndjson-zstd'
-                ? zstdCompressSync(rawNdjson, {
-                    params: { [zlibConstants.ZSTD_c_compressionLevel]: nativeArrivalZstdCompressionLevel },
-                  })
-                : gzipSync(rawNdjson, { level: 6 }),
-            catch: (cause) => archiveFailure('Archive chunk transcoding failed', captureId, cause),
-          })
-        }
-        if (file === undefined) {
-          return yield* archiveFailure('Archive output file was not opened', captureId)
-        }
-        digest.update(encodedBytes)
-        dataBytes += encodedBytes.byteLength
-        yield* file
-          .writeAll(encodedBytes)
-          .pipe(Effect.mapError((cause) => archiveFailure('Failed writing staged arrivals bytes', captureId, cause)))
+        digest.update(compressed)
+        dataBytes += compressed.byteLength
+        frames.push([
+          compressed.byteLength,
+          header.lastConsumerSequence,
+          header.firstAvailableAtMs,
+          header.lastAvailableAtMs,
+          header.uncompressedBytes,
+          header.recordsHash,
+          header.compressedHash,
+        ])
         firstAvailableAtMs ??= header.firstAvailableAtMs
         previous = { header, contentHash }
+        return compressed
       }),
-    ).pipe(
-      Effect.mapError((cause) =>
-        cause instanceof NativeArrivalArchiveError
-          ? cause
-          : archiveFailure('Failed streaming native arrival chunks for cold archive', captureId, cause),
-      ),
     )
-
+    const existing = yield* Effect.tryPromise({
+      try: (signal) => input.s3.headObject({ key: input.dataKey, signal }),
+      catch: (cause) => archiveFailure('Cannot check for a previous multipart upload', captureId, cause),
+    })
+    if (existing.exists) yield* Stream.runDrain(data)
+    else
+      yield* putObjectAllowingExisting(input.s3, captureId, {
+        key: input.dataKey,
+        body: yield* Stream.toAsyncIterableEffect(data),
+        contentType: encoding === 'ndjson-zstd' ? 'application/zstd' : 'application/gzip',
+      })
     if (
       previous === undefined ||
       previous.header.ordinal !== throughOrdinal ||
       firstAvailableAtMs === undefined ||
-      file === undefined ||
-      encoding === undefined ||
-      arrivalsFile === undefined ||
-      arrivalsPath === undefined ||
       dataBytes <= 0
-    ) {
-      return yield* archiveFailure('Archive ended before the pinned final chunk', captureId)
-    }
-
-    yield* file.sync.pipe(
-      Effect.mapError((cause) => archiveFailure('Failed to fsync staged arrivals file', captureId, cause)),
     )
-
+      return yield* archiveFailure('Archive ended before the pinned final chunk', captureId)
     const final = previous
     const dataSha256 = digest.digest('hex')
     const inventory = [...positions.values()].sort((left, right) =>
@@ -620,49 +519,15 @@ const stageAndVerifyNativeArrivalArchive = (input: {
       Effect.mapError((cause) => archiveFailure('Archive source receipt validation failed', captureId, cause)),
     )
 
-    // Verify the complete staged archive file (including raw bytes, decompression, reducer dispositions,
-    // sequence continuity, and valid terminal Kafka tombstones / assignment-invalidated records).
-    yield* verifyStagedArchiveFile({
-      captureId,
-      arrivalsPath,
-      manifest: source,
-      exportManifestHash,
-      receipt,
-      expectedBytes: dataBytes,
-    })
-
-    for (const [name, value] of [
-      ['export-manifest.json', exportManifest],
-      ['interval-receipt.json', interval],
-      ['source.json', source],
-    ] as const) {
-      yield* fs
-        .writeFileString(path.join(outputPath, name), JSON.stringify(value, null, 2) + '\n', {
-          flag: 'wx',
-          mode: 0o600,
-        })
-        .pipe(Effect.mapError((cause) => archiveFailure(`Failed writing staged ${name}`, captureId, cause)))
-    }
-    const pendingReceipt = path.join(outputPath, 'source-receipt.json.pending')
-    const receiptFile = yield* fs
-      .open(pendingReceipt, { flag: 'wx', mode: 0o600 })
-      .pipe(Effect.mapError((cause) => archiveFailure('Failed to open staged source-receipt.json', captureId, cause)))
-    yield* receiptFile
-      .writeAll(new TextEncoder().encode(receiptText))
-      .pipe(Effect.mapError((cause) => archiveFailure('Failed writing staged source-receipt.json', captureId, cause)))
-    yield* receiptFile.sync.pipe(
-      Effect.mapError((cause) => archiveFailure('Failed fsyncing staged source-receipt.json', captureId, cause)),
-    )
-    yield* fs
-      .rename(pendingReceipt, path.join(outputPath, 'source-receipt.json'))
-      .pipe(
-        Effect.mapError((cause) => archiveFailure('Failed publishing staged source-receipt.json', captureId, cause)),
-      )
-
     return {
-      outputPath,
+      exportManifest,
+      frames,
+      interval,
+      source,
+      receiptText,
+      receipt,
       encoding,
-      arrivalsFile,
+      arrivalsFile: archiveFileNameForEncoding(encoding),
       dataBytes,
       captureId,
       throughOrdinal,
@@ -674,7 +539,7 @@ const stageAndVerifyNativeArrivalArchive = (input: {
       sourceReceiptSha256,
       exportManifestHash,
     }
-  }).pipe(Effect.scoped)
+  })
 
 const isEpochProtectedByQualification = (
   sql: PgClient.PgClient,
@@ -781,6 +646,7 @@ export const listArchivableSealedNativeArrivalEpochs = (
         WHERE c.capture_id = e.capture_id
       ) AS chunk_stats ON chunk_stats.chunk_count > 0
       WHERE e.recorded_at <= ${endCutoffIso}::timestamptz
+        AND (${options.captureId ?? null}::text IS NULL OR e.capture_id = ${options.captureId ?? null})
         AND e.payload->>'lastChunkHash' IS NOT NULL
         AND (${includeArchived}::boolean OR a.capture_id IS NULL)
         AND NOT EXISTS (
@@ -857,9 +723,8 @@ const verifyReadbackObject = (
   expected: {
     readonly key: string
     readonly sha256: string
-    readonly bytes?: number | undefined
   },
-): Effect.Effect<{ readonly sha256: string; readonly bytes: number }, NativeArrivalArchiveError> =>
+): Effect.Effect<void, NativeArrivalArchiveError> =>
   Effect.gen(function* () {
     const readback = yield* Effect.tryPromise({
       try: (signal) => s3.getObjectStreamAndHash({ key: expected.key, signal }),
@@ -871,20 +736,13 @@ const verifyReadbackObject = (
         captureId,
       )
     }
-    if (expected.bytes !== undefined && readback.bytes !== expected.bytes) {
-      return yield* archiveFailure(
-        `S3 readback byte-length mismatch for ${expected.key}: expected ${expected.bytes}, observed ${readback.bytes}`,
-        captureId,
-      )
-    }
-    return { sha256: readback.sha256, bytes: readback.bytes }
   })
 
 export const archiveSealedNativeArrivalEpoch = (
   sql: PgClient.PgClient,
   s3: S3SigV4Client,
   input: ArchiveSealedNativeArrivalEpochInput,
-): Effect.Effect<ArchiveSealedNativeArrivalEpochResult, NativeArrivalArchiveError, FileSystem.FileSystem | Path.Path> =>
+): Effect.Effect<ArchiveSealedNativeArrivalEpochResult, NativeArrivalArchiveError> =>
   Effect.gen(function* () {
     const captureId = yield* Schema.decodeUnknownEffect(Sha256Schema)(input.captureId).pipe(
       Effect.mapError((cause) => archiveFailure('Invalid captureId for cold archive', input.captureId, cause)),
@@ -903,15 +761,13 @@ export const archiveSealedNativeArrivalEpoch = (
       return { status: 'already-archived', receipt: existingReceipt } as const
     }
 
-    if (input.enforceQualificationGate !== false) {
-      const now = input.now ?? (yield* DateTime.now)
-      const qualificationCutoffIso = subtractDaysIso(now, qualificationGraceDays)
-      if (yield* isEpochProtectedByQualification(sql, captureId, qualificationCutoffIso)) {
-        return yield* archiveFailure(
-          'Sealed native arrival epoch is protected by an active or recent qualification registration window',
-          captureId,
-        )
-      }
+    const now = input.now ?? (yield* DateTime.now)
+    const qualificationCutoffIso = subtractDaysIso(now, qualificationGraceDays)
+    if (yield* isEpochProtectedByQualification(sql, captureId, qualificationCutoffIso)) {
+      return yield* archiveFailure(
+        'Sealed native arrival epoch is protected by an active or recent qualification registration window',
+        captureId,
+      )
     }
 
     const endRows = yield* sql`SELECT
@@ -979,191 +835,125 @@ export const archiveSealedNativeArrivalEpoch = (
       Effect.mapError((cause) => archiveFailure('Failed to verify native_arrival_epochs metadata', captureId, cause)),
     )
 
-    const staged = yield* Effect.scoped(
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem
-        const path = yield* Path.Path
-        const tempRoot = yield* fs
-          .makeTempDirectoryScoped({ prefix: 'bayn-cold-archive-' })
-          .pipe(
-            Effect.mapError((cause) =>
-              archiveFailure('Failed to create private archive staging directory', captureId, cause),
-            ),
-          )
-        const outputPath = path.join(tempRoot, captureId)
+    const baseKey = `${keyPrefix}/${captureId}`
+    const encoding = archiveChunkEncoding(finalHeader)
+    const dataKey = `${baseKey}/${archiveFileNameForEncoding(encoding)}`
+    const exported = yield* uploadNativeArrivalArchive({
+      epoch,
+      throughOrdinal,
+      chunks: prefixChunks(sql, epoch, throughOrdinal),
+      s3,
+      dataKey,
+      encoding,
+    })
+    if (
+      exported.finalChunkHash !== end.lastChunkHash ||
+      exported.throughOrdinal !== throughOrdinal ||
+      exported.recordCount !== durableConsumerSequence
+    ) {
+      return yield* archiveFailure('Cold archive summary differs from sealed native_arrival_ends boundary', captureId)
+    }
 
-        const exported = yield* stageAndVerifyNativeArrivalArchive({
-          epoch,
-          throughOrdinal,
-          chunks: prefixChunks(sql, epoch, throughOrdinal),
-          outputPath,
-        })
+    const { dataBytes } = exported
+    const json = (value: unknown) => Buffer.from(JSON.stringify(value, null, 2) + '\n')
+    const exportManifestBytes = json(exported.exportManifest)
+    const intervalBytes = json(exported.interval)
+    const sourceBytes = json(exported.source)
+    const sourceReceiptBytes = Buffer.from(exported.receiptText)
+    const index: typeof ArchiveIndexSchema.Type = {
+      schemaVersion: 'bayn.native-arrival-index.v1',
+      exportManifestHash: exported.exportManifestHash,
+      exportManifestSha256: sha256(exportManifestBytes),
+      intervalSha256: sha256(intervalBytes),
+      sourceSha256: sha256(sourceBytes),
+      frames: exported.frames,
+    }
+    const manifestBytes = Buffer.from(JSON.stringify(index) + '\n')
+    if (manifestBytes.length > MAX_INDEX_BYTES)
+      return yield* archiveFailure('Archive index exceeds readback limit', captureId)
+    const manifestSha256 = sha256(manifestBytes)
+    const manifestKey = `${baseKey}/archive-index.json`
+    const sourceReceiptKey = `${baseKey}/source-receipt.json`
+    for (const [name, body] of [
+      ['export-manifest.json', exportManifestBytes],
+      ['interval-receipt.json', intervalBytes],
+      ['source.json', sourceBytes],
+    ] as const)
+      yield* putObjectAllowingExisting(s3, captureId, {
+        key: `${baseKey}/${name}`,
+        body,
+        contentType: 'application/json',
+      })
+    yield* putObjectAllowingExisting(s3, captureId, {
+      key: manifestKey,
+      body: manifestBytes,
+      contentType: 'application/json',
+    })
+    const receiptUpload = yield* putObjectAllowingExisting(s3, captureId, {
+      key: sourceReceiptKey,
+      body: sourceReceiptBytes,
+      contentType: 'application/json',
+    })
 
-        if (
-          exported.finalChunkHash !== end.lastChunkHash ||
-          exported.throughOrdinal !== throughOrdinal ||
-          exported.recordCount !== durableConsumerSequence
-        ) {
-          return yield* archiveFailure(
-            'Staged cold archive summary differs from sealed native_arrival_ends boundary',
-            captureId,
-          )
-        }
+    let expectedSourceReceiptSha256 = exported.sourceReceiptSha256
+    if (receiptUpload.existed) {
+      // On crash-recovery where source-receipt.json already exists in S3 (with an earlier recordedAt),
+      // validate that the existing S3 receipt cryptographically binds this exact source manifest & data SHA-256.
+      const existing = yield* Effect.tryPromise({
+        try: (signal) => s3.getObjectBytes({ key: sourceReceiptKey, maxBytes: MAX_RECEIPT_DOWNLOAD_BYTES, signal }),
+        catch: (cause) =>
+          archiveFailure('Failed to download existing S3 source-receipt.json for verification', captureId, cause),
+      })
+      const existingText = new TextDecoder('utf-8', { fatal: true }).decode(existing.bytes)
+      const validatedReceipt = yield* Effect.fromResult(
+        validateBacktestSourceReceipt(existingText, existing.sha256),
+      ).pipe(
+        Effect.mapError((cause) =>
+          archiveFailure('Existing S3 source-receipt.json failed schema/hash validation', captureId, cause),
+        ),
+      )
+      yield* Effect.fromResult(validateBacktestSourceCuts(exported.source, validatedReceipt)).pipe(
+        Effect.mapError((cause) =>
+          archiveFailure('Existing S3 source-receipt.json does not match source manifest', captureId, cause),
+        ),
+      )
+      if (
+        validatedReceipt.value.schemaVersion !== 'bayn.original-capture-replay-receipt.v2' ||
+        validatedReceipt.value.sourceDataSha256 !== exported.dataSha256
+      ) {
+        return yield* archiveFailure(
+          'Existing S3 source-receipt.json does not bind this exact archived data SHA-256',
+          captureId,
+        )
+      }
+      expectedSourceReceiptSha256 = existing.sha256
+    }
 
-        const arrivalsPath = path.join(outputPath, exported.arrivalsFile)
-        const arrivalsStat = yield* fs
-          .stat(arrivalsPath)
-          .pipe(Effect.mapError((cause) => archiveFailure('Failed to stat staged arrivals file', captureId, cause)))
-        const dataBytes = Number(arrivalsStat.size)
-        if (!Number.isSafeInteger(dataBytes) || dataBytes <= 0 || dataBytes !== exported.dataBytes) {
-          return yield* archiveFailure('Staged arrivals file has invalid byte length', captureId)
-        }
-
-        const readStagedBytes = (fileName: string) =>
-          fs
-            .readFile(path.join(outputPath, fileName))
-            .pipe(Effect.mapError((cause) => archiveFailure(`Failed to read staged ${fileName}`, captureId, cause)))
-
-        const manifestBytes = yield* readStagedBytes('export-manifest.json')
-        const intervalBytes = yield* readStagedBytes('interval-receipt.json')
-        const sourceBytes = yield* readStagedBytes('source.json')
-        const sourceReceiptBytes = yield* readStagedBytes('source-receipt.json')
-
-        const manifestSha256 = sha256(manifestBytes)
-        const intervalSha256 = sha256(intervalBytes)
-        const sourceSha256 = sha256(sourceBytes)
-        const localSourceReceiptSha256 = sha256(sourceReceiptBytes)
-        if (localSourceReceiptSha256 !== exported.sourceReceiptSha256) {
-          return yield* archiveFailure('Staged source-receipt.json SHA-256 differs from export receipt', captureId)
-        }
-
-        const baseKey = `${keyPrefix}/${captureId}`
-        const dataKey = `${baseKey}/${exported.arrivalsFile}`
-        const manifestKey = `${baseKey}/export-manifest.json`
-        const intervalKey = `${baseKey}/interval-receipt.json`
-        const sourceKey = `${baseKey}/source.json`
-        const sourceReceiptKey = `${baseKey}/source-receipt.json`
-
-        const dataContentType = exported.encoding === 'ndjson-zstd' ? 'application/zstd' : 'application/gzip'
-
-        // Upload data stream and deterministic metadata first; publish source-receipt.json last.
-        yield* putObjectAllowingExisting(s3, captureId, {
-          key: dataKey,
-          body: createReadStream(arrivalsPath, { highWaterMark: READ_STREAM_HIGH_WATER_MARK }),
-          contentType: dataContentType,
-        })
-        yield* putObjectAllowingExisting(s3, captureId, {
-          key: manifestKey,
-          body: manifestBytes,
-          contentType: 'application/json',
-        })
-        yield* putObjectAllowingExisting(s3, captureId, {
-          key: intervalKey,
-          body: intervalBytes,
-          contentType: 'application/json',
-        })
-        yield* putObjectAllowingExisting(s3, captureId, {
-          key: sourceKey,
-          body: sourceBytes,
-          contentType: 'application/json',
-        })
-        const receiptUpload = yield* putObjectAllowingExisting(s3, captureId, {
-          key: sourceReceiptKey,
-          body: sourceReceiptBytes,
-          contentType: 'application/json',
-        })
-
-        let expectedSourceReceiptSha256 = localSourceReceiptSha256
-        let expectedSourceReceiptBytes = sourceReceiptBytes.byteLength
-        if (receiptUpload.existed) {
-          // On crash-recovery where source-receipt.json already exists in S3 (with an earlier recordedAt),
-          // validate that the existing S3 receipt cryptographically binds this exact source manifest & data SHA-256.
-          const existing = yield* Effect.tryPromise({
-            try: (signal) => s3.getObjectBytes({ key: sourceReceiptKey, maxBytes: MAX_RECEIPT_DOWNLOAD_BYTES, signal }),
-            catch: (cause) =>
-              archiveFailure('Failed to download existing S3 source-receipt.json for verification', captureId, cause),
-          })
-          const existingText = new TextDecoder('utf-8', { fatal: true }).decode(existing.bytes)
-          const parsedSourceManifest = yield* Effect.try({
-            try: (): unknown => JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(sourceBytes)),
-            catch: (cause) => archiveFailure('Failed to parse local source.json', captureId, cause),
-          })
-          const validatedSource = yield* Effect.fromResult(validateBacktestSourceManifest(parsedSourceManifest)).pipe(
-            Effect.mapError((cause) =>
-              archiveFailure('Local source.json failed manifest validation', captureId, cause),
-            ),
-          )
-          const validatedReceipt = yield* Effect.fromResult(
-            validateBacktestSourceReceipt(existingText, existing.sha256),
-          ).pipe(
-            Effect.mapError((cause) =>
-              archiveFailure('Existing S3 source-receipt.json failed schema/hash validation', captureId, cause),
-            ),
-          )
-          yield* Effect.fromResult(validateBacktestSourceCuts(validatedSource, validatedReceipt)).pipe(
-            Effect.mapError((cause) =>
-              archiveFailure('Existing S3 source-receipt.json does not match staged source manifest', captureId, cause),
-            ),
-          )
-          if (
-            validatedReceipt.value.schemaVersion !== 'bayn.original-capture-replay-receipt.v2' ||
-            validatedReceipt.value.sourceDataSha256 !== exported.dataSha256
-          ) {
-            return yield* archiveFailure(
-              'Existing S3 source-receipt.json does not bind this exact archived data SHA-256',
-              captureId,
-            )
-          }
-          expectedSourceReceiptSha256 = existing.sha256
-          expectedSourceReceiptBytes = existing.bytes.byteLength
-        }
-
-        // Mandatory full-GET SHA-256 + byte-length readback verification before committing any DB receipt.
-        yield* verifyReadbackObject(s3, captureId, {
-          key: dataKey,
-          sha256: exported.dataSha256,
-          bytes: dataBytes,
-        })
-        yield* verifyReadbackObject(s3, captureId, {
-          key: manifestKey,
-          sha256: manifestSha256,
-          bytes: manifestBytes.byteLength,
-        })
-        yield* verifyReadbackObject(s3, captureId, {
-          key: intervalKey,
-          sha256: intervalSha256,
-          bytes: intervalBytes.byteLength,
-        })
-        yield* verifyReadbackObject(s3, captureId, {
-          key: sourceKey,
-          sha256: sourceSha256,
-          bytes: sourceBytes.byteLength,
-        })
-        yield* verifyReadbackObject(s3, captureId, {
-          key: sourceReceiptKey,
-          sha256: expectedSourceReceiptSha256,
-          bytes: expectedSourceReceiptBytes,
-        })
-
-        return {
-          exported,
-          dataBytes,
-          dataKey,
-          manifestKey,
-          manifestSha256,
-          sourceReceiptKey,
-          sourceReceiptSha256: expectedSourceReceiptSha256,
-        }
-      }),
-    )
-
+    const chunkSchemaVersion = finalHeader.schemaVersion
+    const dataS3Uri = s3.s3Uri(dataKey)
+    const manifestS3Uri = s3.s3Uri(manifestKey)
+    const sourceReceiptS3Uri = s3.s3Uri(sourceReceiptKey)
+    const candidate = {
+      captureId,
+      throughOrdinal,
+      finalChunkHash: exported.finalChunkHash,
+      chunkSchemaVersion,
+      dataS3Uri,
+      dataBytes,
+      dataSha256: exported.dataSha256,
+      manifestS3Uri,
+      manifestSha256,
+      sourceReceiptS3Uri,
+      sourceReceiptSha256: expectedSourceReceiptSha256,
+    }
+    yield* verifyArchivedPrefix({
+      epoch,
+      chunks: streamArchive(s3, epoch, candidate),
+      manifest: exported.source,
+      receipt: exported.receipt,
+      exportManifestHash: exported.exportManifestHash,
+    })
     const verifiedAt = DateTime.formatIso(yield* DateTime.now)
-    const chunkSchemaVersion =
-      staged.exported.encoding === 'ndjson-zstd' ? 'bayn.native-arrival-chunk.v2' : 'bayn.native-arrival-chunk.v1'
-    const dataS3Uri = s3.s3Uri(staged.dataKey)
-    const manifestS3Uri = s3.s3Uri(staged.manifestKey)
-    const sourceReceiptS3Uri = s3.s3Uri(staged.sourceReceiptKey)
-
     const insertedRows = yield* sql`INSERT INTO public.native_arrival_archives (
         capture_id,
         schema_version,
@@ -1183,14 +973,14 @@ export const archiveSealedNativeArrivalEpoch = (
         'bayn.native-arrival-archive.v1',
         ${chunkSchemaVersion},
         ${throughOrdinal},
-        ${staged.exported.finalChunkHash},
+        ${exported.finalChunkHash},
         ${dataS3Uri},
-        ${staged.exported.dataSha256},
-        ${staged.dataBytes},
+        ${exported.dataSha256},
+        ${dataBytes},
         ${manifestS3Uri},
-        ${staged.manifestSha256},
+        ${manifestSha256},
         ${sourceReceiptS3Uri},
-        ${staged.sourceReceiptSha256},
+        ${expectedSourceReceiptSha256},
         ${verifiedAt}::timestamptz
       )
       RETURNING
@@ -1218,9 +1008,9 @@ export const archiveSealedNativeArrivalEpoch = (
     return {
       status: 'archived',
       receipt,
-      arrivalsFile: staged.exported.arrivalsFile,
-      recordCount: staged.exported.recordCount,
-      exportManifestHash: staged.exported.exportManifestHash,
+      arrivalsFile: exported.arrivalsFile,
+      recordCount: exported.recordCount,
+      exportManifestHash: exported.exportManifestHash,
     } as const
   })
 
@@ -1244,6 +1034,200 @@ const parseReceiptKeyForBucket = (
       cause instanceof NativeArrivalArchiveError
         ? cause
         : archiveFailure(`Invalid S3 URI in archive receipt: ${uri}`, captureId, cause),
+  })
+
+export const nativeArrivalArchiveClient = Effect.gen(function* () {
+  const endpoint = yield* Config.schema(StrictNonEmptyStringSchema, 'BAYN_RESEARCH_CAPTURE_ENDPOINT')
+  const bucket = yield* Config.schema(StrictNonEmptyStringSchema, 'BAYN_RESEARCH_CAPTURE_BUCKET')
+  const accessKeyId = yield* Config.Redacted('AWS_ACCESS_KEY_ID')
+  const secretAccessKey = yield* Config.Redacted('AWS_SECRET_ACCESS_KEY')
+  return yield* Effect.try({
+    try: () =>
+      createS3SigV4Client({
+        endpoint,
+        bucket,
+        accessKeyId: Redacted.value(accessKeyId),
+        secretAccessKey: Redacted.value(secretAccessKey),
+      }),
+    catch: (cause) => archiveFailure('Invalid research archive configuration', undefined, cause),
+  })
+})
+
+type ArchiveBoundary = Omit<NativeArrivalArchiveReceipt, 'schemaVersion' | 'verifiedAt' | 'recordedAt'>
+
+const streamArchive = (
+  s3: S3SigV4Client,
+  epoch: NativeArrivalEpoch,
+  receipt: ArchiveBoundary,
+): Stream.Stream<NativeArrivalChunk, NativeArrivalArchiveError> =>
+  Stream.unwrap(
+    Effect.gen(function* () {
+      const { captureId } = epoch
+      const indexKey = yield* parseReceiptKeyForBucket(receipt.manifestS3Uri, s3.bucket, captureId)
+      const dataKey = yield* parseReceiptKeyForBucket(receipt.dataS3Uri, s3.bucket, captureId)
+      const receiptKey = yield* parseReceiptKeyForBucket(receipt.sourceReceiptS3Uri, s3.bucket, captureId)
+      const baseKey = indexKey.slice(0, indexKey.lastIndexOf('/'))
+      const zstd = receipt.chunkSchemaVersion === 'bayn.native-arrival-chunk.v2'
+      if (
+        captureId !== receipt.captureId ||
+        !baseKey.endsWith('/' + captureId) ||
+        indexKey !== baseKey + '/archive-index.json' ||
+        receiptKey !== baseKey + '/source-receipt.json' ||
+        dataKey !== baseKey + (zstd ? '/arrivals.ndjson.zst' : '/arrivals.ndjson.gz')
+      )
+        return yield* archiveFailure('Archive object paths do not identify a single capture', captureId)
+      const file = yield* Effect.tryPromise({
+        try: (signal) => s3.getObjectBytes({ key: indexKey, maxBytes: MAX_INDEX_BYTES, signal }),
+        catch: (cause) => archiveFailure('Failed reading archive index', captureId, cause),
+      })
+      if (file.sha256 !== receipt.manifestSha256)
+        return yield* archiveFailure('Archive index SHA-256 differs from receipt', captureId)
+      const index = yield* Schema.decodeUnknownEffect(
+        Schema.fromJsonString(ArchiveIndexSchema),
+        strictParseOptions,
+      )(new TextDecoder().decode(file.bytes)).pipe(
+        Effect.mapError((cause) => archiveFailure('Invalid archive index', captureId, cause)),
+      )
+      if (
+        index.frames.length !== receipt.throughOrdinal + 1 ||
+        index.frames.reduce((sum, [bytes]) => sum + bytes, 0) !== receipt.dataBytes
+      )
+        return yield* archiveFailure('Archive index differs from sealed byte or ordinal boundary', captureId)
+      const exportManifest: typeof NativeArrivalExportManifestSchema.Type = {
+        schemaVersion: 'bayn.native-arrival-export.v1',
+        epoch,
+        throughOrdinal: receipt.throughOrdinal,
+        finalChunkHash: receipt.finalChunkHash,
+        dataSha256: receipt.dataSha256,
+      }
+      const identity = yield* Effect.fromResult(canonicalHashV1Result(exportManifest)).pipe(
+        Effect.mapError((cause) => archiveFailure('Invalid epoch in archive manifest', captureId, cause)),
+      )
+      if (identity !== index.exportManifestHash)
+        return yield* archiveFailure('Archive export manifest differs from sealed epoch', captureId)
+      for (const [key, hash] of [
+        [baseKey + '/export-manifest.json', index.exportManifestSha256],
+        [baseKey + '/interval-receipt.json', index.intervalSha256],
+        [baseKey + '/source.json', index.sourceSha256],
+        [receiptKey, receipt.sourceReceiptSha256],
+      ] as const)
+        yield* verifyReadbackObject(s3, captureId, { key, sha256: hash })
+
+      const { body } = yield* Effect.tryPromise({
+        try: (signal) => s3.getObjectStream({ key: dataKey, signal }),
+        catch: (cause) => archiveFailure('Failed reading archived capture', captureId, cause),
+      })
+      if (body === null) return yield* archiveFailure('Archive data is missing', captureId)
+      const digest = createHash('sha256')
+      let ordinal = 0
+      let previousHash: string | null = null
+      let firstConsumerSequence = 1
+      let compressed: Uint8Array | undefined
+      let filled = 0
+      return Stream.fromReadableStream({
+        evaluate: () => body,
+        onError: (cause) => archiveFailure('Archive stream interrupted', captureId, cause),
+      }).pipe(
+        Stream.mapEffect((part) =>
+          Effect.gen(function* () {
+            digest.update(part)
+            const chunks: NativeArrivalChunk[] = []
+            let offset = 0
+            while (offset < part.length) {
+              const frame = index.frames[ordinal]
+              if (frame === undefined)
+                return yield* archiveFailure('Unexpected bytes after final archive frame', captureId)
+              const [
+                length,
+                lastConsumerSequence,
+                firstAvailableAtMs,
+                lastAvailableAtMs,
+                uncompressedBytes,
+                recordsHash,
+                compressedHash,
+              ] = frame
+              compressed ??= new Uint8Array(length)
+              const n = Math.min(length - filled, part.length - offset)
+              compressed.set(part.subarray(offset, offset + n), filled)
+              filled += n
+              offset += n
+              if (filled < length) continue
+              if (sha256(compressed) !== compressedHash)
+                return yield* archiveFailure('Archive frame SHA-256 differs from index', captureId)
+              const header: NativeArrivalChunkHeader = {
+                ...(zstd
+                  ? ({ schemaVersion: 'bayn.native-arrival-chunk.v2', compression: 'zstd' } as const)
+                  : ({ schemaVersion: 'bayn.native-arrival-chunk.v1' } as const)),
+                captureId,
+                ordinal,
+                previousHash,
+                firstConsumerSequence,
+                lastConsumerSequence,
+                firstAvailableAtMs,
+                lastAvailableAtMs,
+                uncompressedBytes,
+                recordsHash,
+                compressedHash,
+              }
+              const contentHash = yield* Effect.fromResult(canonicalHashV1Result(header)).pipe(
+                Effect.mapError((cause) => archiveFailure('Failed to verify archived chunk header', captureId, cause)),
+              )
+              chunks.push({ header, contentHash, compressed })
+              previousHash = contentHash
+              firstConsumerSequence = lastConsumerSequence + 1
+              ordinal++
+              compressed = undefined
+              filled = 0
+            }
+            return chunks
+          }),
+        ),
+        Stream.flattenIterable,
+        Stream.concat(
+          Stream.drain(
+            Stream.fromEffect(
+              Effect.gen(function* () {
+                if (
+                  ordinal !== index.frames.length ||
+                  previousHash !== receipt.finalChunkHash ||
+                  digest.digest('hex') !== receipt.dataSha256
+                )
+                  return yield* archiveFailure('Archive ended outside the sealed hash chain or data SHA-256', captureId)
+              }),
+            ),
+          ),
+        ),
+      )
+    }),
+  )
+
+/** Pin storage selection to the caller's snapshot. Archive streams only depend on an immutable receipt. */
+export const resolveNativeArrivalChunks = (
+  sql: PgClient.PgClient,
+  epoch: NativeArrivalEpoch,
+  cut?: { readonly throughOrdinal: number } | { readonly afterMs: number },
+) =>
+  Effect.gen(function* () {
+    const receipt = yield* readNativeArrivalArchiveReceipt(sql, epoch.captureId)
+    const throughOrdinal = cut !== undefined && 'throughOrdinal' in cut ? cut.throughOrdinal : undefined
+    if (receipt === null) {
+      const chunks = prefixChunks(sql, epoch, throughOrdinal)
+      return {
+        storage: 'postgres',
+        chunks:
+          cut !== undefined && 'afterMs' in cut
+            ? chunks.pipe(Stream.takeUntil((chunk) => chunk.header.lastAvailableAtMs > cut.afterMs))
+            : chunks,
+      } as const
+    }
+    const s3 = yield* nativeArrivalArchiveClient
+    // Drain the whole object even for a partial export or an early valuation frontier.
+    return {
+      storage: 'archive',
+      chunks: streamArchive(s3, epoch, receipt).pipe(
+        Stream.filter((chunk) => throughOrdinal === undefined || chunk.header.ordinal <= throughOrdinal),
+      ),
+    } as const
   })
 
 export const purgeArchivedNativeArrivalChunks = (
@@ -1299,25 +1283,12 @@ export const purgeArchivedNativeArrivalChunks = (
       return yield* archiveFailure('Cannot purge chunks for an unsealed native arrival epoch', captureId)
     }
 
-    const readbackRechecked = input.skipReadbackRecheck !== true
-    if (readbackRechecked) {
-      const dataKey = yield* parseReceiptKeyForBucket(receipt.dataS3Uri, s3.bucket, captureId)
-      const manifestKey = yield* parseReceiptKeyForBucket(receipt.manifestS3Uri, s3.bucket, captureId)
-      const sourceReceiptKey = yield* parseReceiptKeyForBucket(receipt.sourceReceiptS3Uri, s3.bucket, captureId)
-      yield* verifyReadbackObject(s3, captureId, {
-        key: dataKey,
-        sha256: receipt.dataSha256,
-        bytes: receipt.dataBytes,
-      })
-      yield* verifyReadbackObject(s3, captureId, {
-        key: manifestKey,
-        sha256: receipt.manifestSha256,
-      })
-      yield* verifyReadbackObject(s3, captureId, {
-        key: sourceReceiptKey,
-        sha256: receipt.sourceReceiptSha256,
-      })
-    }
+    const epoch = yield* readNativeArrivalEpoch(sql, captureId).pipe(
+      Effect.mapError((cause) =>
+        archiveFailure('Failed to verify native arrival epoch before purge', captureId, cause),
+      ),
+    )
+    yield* Stream.runDrain(streamArchive(s3, epoch, receipt))
 
     let deletedChunks = 0
     let batches = 0
@@ -1361,6 +1332,6 @@ export const purgeArchivedNativeArrivalChunks = (
       throughOrdinal: receipt.throughOrdinal,
       deletedChunks,
       batches,
-      readbackRechecked,
+      readbackRechecked: true,
     }
   })

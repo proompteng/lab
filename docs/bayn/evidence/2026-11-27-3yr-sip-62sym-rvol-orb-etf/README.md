@@ -7,7 +7,7 @@ before trimming in all three splits; the low-correlation 50/50 portfolio also ma
 strategy primitive or live policy change is warranted.
 
 The [preregistered protocol](PROTOCOL.md) defines trade timing, sizing, costs and gates. The
-[development receipt](freeze.json) was [pushed before Holdout scoring](https://github.com/proompteng/lab/commit/e694f03d704e5a8fa787d740a838ac3cf94869b7).
+[development receipt](../archived-results.md#november-27-research-files) was [pushed before Holdout scoring](https://github.com/proompteng/lab/commit/e694f03d704e5a8fa787d740a838ac3cf94869b7).
 The subsequent formatter-only commit preserved the receipt's canonical JSON. A second score produced identical
 results except for that Git revision. Neither sleeve passed the Train gate, so highest-Train-Sharpe diagnostics were frozen; neither was replaced
 after seeing Validation or Holdout. [Results][archived-results] include every variant, all splits and half-years,

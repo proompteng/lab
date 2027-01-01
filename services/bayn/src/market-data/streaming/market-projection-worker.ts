@@ -28,7 +28,6 @@ import {
   KafkaMarketFailure,
   makeKafkaMarketProjection,
   type KafkaProjectionTransportFactory,
-  type NativeArrivalCaptureDeadline,
   type NativeArrivalCaptureWindowSchedule,
 } from './kafka'
 import { IntradaySnapshotFailure } from '../intraday/model'
@@ -37,7 +36,7 @@ import { makeNativeArrivalJournal, type NativeArrivalCaptureFactory } from './na
 import {
   activeNativeArrivalCaptureWindow,
   hasRemainingNativeArrivalCaptureWindows,
-  resolveNativeArrivalCaptureWindows,
+  validateNativeArrivalCaptureWindows,
 } from './native-arrival-schedule'
 import { makeMarketHints } from './readiness'
 import type { ProjectionWorkerOptions, ProjectionWorkerRequest, ProjectionWorkerResponse } from './worker'
@@ -240,7 +239,7 @@ export const projectionWorkerProgram = (
     ).pipe(Effect.forkIn(scope))
     const parent = yield* Effect.context<never>()
     let captureFactory: NativeArrivalCaptureFactory | undefined
-    let captureDeadline: NativeArrivalCaptureDeadline | NativeArrivalCaptureWindowSchedule | undefined
+    let captureSchedule: NativeArrivalCaptureWindowSchedule | undefined
     if (options.nativeArrivalCapture !== undefined) {
       const captureConfig = options.nativeArrivalCapture
       if (captureConfig.build.sourceRevision !== options.sourceRevision)
@@ -248,10 +247,7 @@ export const projectionWorkerProgram = (
           operation: 'bootstrap',
           message: 'Native arrival capture build differs from projection worker source revision',
         })
-      const resolvedSchedule = resolveNativeArrivalCaptureWindows({
-        until: captureConfig.until,
-        windows: captureConfig.windows,
-      })
+      const resolvedSchedule = validateNativeArrivalCaptureWindows(captureConfig.windows)
       if (Result.isFailure(resolvedSchedule))
         return yield* new KafkaMarketFailure({
           operation: 'bootstrap',
@@ -259,9 +255,9 @@ export const projectionWorkerProgram = (
         })
       const resolvedWindows = resolvedSchedule.success
       const observedAtMs = yield* Clock.currentTimeMillis
-      if (resolvedWindows !== undefined && !hasRemainingNativeArrivalCaptureWindows(resolvedWindows, observedAtMs)) {
+      if (!hasRemainingNativeArrivalCaptureWindows(resolvedWindows, observedAtMs)) {
         yield* Effect.logInfo('Native arrival capture deadline already reached; starting projection without capture', {
-          captureUntil: captureConfig.until ?? captureConfig.windows?.at(-1)?.until,
+          captureUntil: captureConfig.windows.at(-1)?.until,
           observedAtMs,
         })
       } else {
@@ -279,8 +275,7 @@ export const projectionWorkerProgram = (
             ).pipe(Layer.provide(NodeServices.layer)),
             targetScope,
           ).pipe(Effect.map((captureContext) => Context.get(captureContext, PgClient.PgClient)))
-        const activeAtBoot =
-          resolvedWindows === undefined || activeNativeArrivalCaptureWindow(resolvedWindows, observedAtMs) !== undefined
+        const activeAtBoot = activeNativeArrivalCaptureWindow(resolvedWindows, observedAtMs) !== undefined
         let initialPool: { readonly scope: Scope.Closeable; readonly sql: PgClient.PgClient } | undefined
         if (activeAtBoot) {
           const initialPoolScope = yield* Scope.fork(scope)
@@ -335,15 +330,10 @@ export const projectionWorkerProgram = (
               finalizerTimeoutMs: Math.min(30_000, Math.max(10_000, captureConfig.database.operationTimeoutMs)),
             })
           })
-        if (resolvedWindows !== undefined) {
-          captureDeadline = {
-            windows: resolvedWindows.map((window) => ({
-              ...(window.startMs === undefined ? {} : { startMs: window.startMs }),
-              untilMs: window.untilMs,
-            })),
-            onWindowClosed: releaseUnusedInitialPool,
-            onAllExpired: releaseUnusedInitialPool,
-          }
+        captureSchedule = {
+          windows: resolvedWindows,
+          onWindowClosed: releaseUnusedInitialPool,
+          onAllExpired: releaseUnusedInitialPool,
         }
       }
     }
@@ -354,7 +344,7 @@ export const projectionWorkerProgram = (
       undefined,
       captureFactory,
       hints,
-      captureDeadline,
+      captureSchedule,
     ).pipe(Effect.provideContext(Context.add(parent, Scope.Scope, scope)))
     const publish = hints.serve((event) =>
       Effect.gen(function* () {

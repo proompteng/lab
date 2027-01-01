@@ -70,7 +70,6 @@ export interface RuntimeConfig {
   readonly kafka?: KafkaMarketConfig | undefined
   readonly featureFlags?: FeatureFlagsRuntimeConfig | undefined
   readonly nativeArrivalCapture?: boolean | undefined
-  readonly nativeArrivalCaptureUntil?: string | undefined
   readonly nativeArrivalCaptureWindows?: readonly NativeArrivalCaptureWindow[] | undefined
   readonly clickhouse: {
     readonly url: string
@@ -134,7 +133,6 @@ export interface ParsedRuntimeConfig {
   readonly kafka?: KafkaMarketConfig | undefined
   readonly featureFlags?: FeatureFlagsRuntimeConfig | undefined
   readonly nativeArrivalCapture?: boolean | undefined
-  readonly nativeArrivalCaptureUntil?: string | undefined
   readonly nativeArrivalCaptureWindows?: readonly NativeArrivalCaptureWindow[] | undefined
   readonly clickhouse: RuntimeConfig['clickhouse']
   readonly postgres: RuntimeConfig['postgres']
@@ -191,17 +189,10 @@ export type RuntimeConfigResolutionFailure =
       readonly _tag: 'NativeArrivalCaptureRequiresKafka'
     }
   | {
-      readonly _tag: 'NativeArrivalCaptureUntilRequiresCapture'
+      readonly _tag: 'NativeArrivalCaptureRequiresWindows'
     }
   | {
       readonly _tag: 'NativeArrivalCaptureWindowsRequiresCapture'
-    }
-  | {
-      readonly _tag: 'NativeArrivalCaptureBoundaryConflict'
-    }
-  | {
-      readonly _tag: 'InvalidNativeArrivalCaptureUntil'
-      readonly value: string
     }
   | {
       readonly _tag: 'InvalidNativeArrivalCaptureWindows'

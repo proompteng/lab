@@ -1,5 +1,5 @@
 import { Worker } from 'node:worker_threads'
-import { Context, Data, Effect, Exit, Layer, Queue, type Result } from 'effect'
+import { Context, Data, Effect, Exit, Layer, type Result, Semaphore } from 'effect'
 
 import {
   InferenceCostError,
@@ -124,8 +124,9 @@ export const makeReportVerification = (
         decisionIndex: undefined,
       }),
     )
-    const available = yield* Queue.bounded<Slot>(slots.length)
-    yield* Queue.offerAll(available, slots)
+    // Reuse a warm worker before starting another one and cloning its decision index.
+    const idle = [...slots]
+    const permits = yield* Semaphore.make(slots.length)
     let closed = false
     let nextId = 0
     const dispose = (slot: Slot) =>
@@ -145,7 +146,7 @@ export const makeReportVerification = (
     })
     const run = (input: ReportVerificationInput) =>
       Effect.acquireUseRelease(
-        Queue.take(available),
+        Effect.sync(() => idle.pop()!),
         (slot) =>
           Effect.gen(function* () {
             if (closed) return yield* failed('Report verification scope is closed')
@@ -227,8 +228,10 @@ export const makeReportVerification = (
             )
           }),
         (slot, exit) =>
-          (Exit.isFailure(exit) ? dispose(slot) : Effect.void).pipe(Effect.ensuring(Queue.offer(available, slot))),
-      )
+          (Exit.isFailure(exit) ? dispose(slot) : Effect.void).pipe(
+            Effect.ensuring(Effect.sync(() => idle.push(slot))),
+          ),
+      ).pipe(permits.withPermit)
     return {
       volumeRequest: (request: ForwardPerformanceIntradayMarketVolumeRequest) =>
         run({ task: ReportVerificationTask.VolumeRequest, request }).pipe(

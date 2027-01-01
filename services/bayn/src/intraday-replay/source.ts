@@ -402,7 +402,7 @@ export const validateBacktestSourceManifest = (input: unknown) =>
 
 const decodeArrival = Schema.decodeUnknownEffect(HistoricalMarketArrivalSchema, strictParseOptions)
 
-const verifyBacktestSource = (path: string, input: unknown, runId: string, capture: BacktestSourceReceipt) =>
+const verifySourceFile = (snapshot: FileSystem.File, input: unknown, runId: string, capture: BacktestSourceReceipt) =>
   Effect.gen(function* () {
     const manifest = yield* Effect.fromResult(validateBacktestSourceManifest(input))
     yield* Effect.fromResult(validateBacktestSourceCuts(manifest, capture))
@@ -419,13 +419,6 @@ const verifyBacktestSource = (path: string, input: unknown, runId: string, captu
         { ...position, start: BigInt(position.startOffset), end: BigInt(position.endOffsetExclusive) },
       ]),
     )
-    const fs = yield* FileSystem.FileSystem
-    // Keep a private, unlinked snapshot open through preflight and execution. Replacing or
-    // changing the caller's path cannot substitute bytes after validation.
-    const snapshotPath = yield* fs.makeTempFileScoped({ prefix: 'bayn-replay-source-' })
-    const snapshot = yield* fs.open(snapshotPath, { flag: 'r+' })
-    yield* fs.remove(snapshotPath)
-    yield* Stream.runForEach(fs.stream(path), (chunk) => snapshot.writeAll(chunk))
     yield* snapshot.seek(0n, 'start')
     const source = {
       runId,
@@ -557,6 +550,29 @@ const verifyBacktestSource = (path: string, input: unknown, runId: string, captu
       inUse = false
     }
     return { manifest, source, bounds, snapshot, newCursor, read, reserve, release }
+  })
+
+export const verifyExportedSource = (
+  path: string,
+  input: BacktestSourceManifest,
+  runId: string,
+  capture: BacktestSourceReceipt,
+) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem
+    const file = yield* fs.open(path, { flag: 'r' })
+    yield* verifySourceFile(file, input, runId, capture)
+  }).pipe(Effect.mapError((cause) => fail('Cannot verify exported replay source', cause)))
+
+const verifyBacktestSource = (path: string, input: unknown, runId: string, capture: BacktestSourceReceipt) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem
+    // Replay needs an unlinked snapshot so the caller cannot replace the bytes between verification and execution.
+    const snapshotPath = yield* fs.makeTempFileScoped({ prefix: 'bayn-replay-source-' })
+    const snapshot = yield* fs.open(snapshotPath, { flag: 'r+' })
+    yield* fs.remove(snapshotPath)
+    yield* Stream.runForEach(fs.stream(path), (chunk) => snapshot.writeAll(chunk))
+    return yield* verifySourceFile(snapshot, input, runId, capture)
   }).pipe(Effect.mapError((cause) => fail('Cannot verify retained replay source', cause)))
 
 const openReplay = (tape: Effect.Success<ReturnType<typeof verifyBacktestSource>>) =>

@@ -54,26 +54,15 @@ const presentRuntimeConfigFailure = (failure: RuntimeConfigResolutionFailure): R
         operation: 'market-data',
         message: 'native arrival capture requires configured Kafka market data',
       }
-    case 'NativeArrivalCaptureUntilRequiresCapture':
+    case 'NativeArrivalCaptureRequiresWindows':
       return {
         operation: 'market-data',
-        message: 'native arrival capture end boundary requires BAYN_NATIVE_ARRIVAL_CAPTURE=true',
+        message: 'native arrival capture requires explicit BAYN_NATIVE_ARRIVAL_CAPTURE_WINDOWS',
       }
     case 'NativeArrivalCaptureWindowsRequiresCapture':
       return {
         operation: 'market-data',
         message: 'native arrival capture windows require BAYN_NATIVE_ARRIVAL_CAPTURE=true',
-      }
-    case 'NativeArrivalCaptureBoundaryConflict':
-      return {
-        operation: 'market-data',
-        message:
-          'native arrival capture cannot set both BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL and BAYN_NATIVE_ARRIVAL_CAPTURE_WINDOWS',
-      }
-    case 'InvalidNativeArrivalCaptureUntil':
-      return {
-        operation: 'market-data',
-        message: 'native arrival capture end boundary must be a canonical UTC instant (YYYY-MM-DDTHH:mm:ss.sssZ)',
       }
     case 'InvalidNativeArrivalCaptureWindows':
       return {
