@@ -23,6 +23,7 @@ import { prepareJevTradingSignalBatch } from '../jev/trading-signals'
 import { v59SessionFixture } from '../jev/v59-xenon-cutover.test-support'
 import { evaluateXenonPlanWithFullBasket, originatingXenonDecisionMinute } from '../jev/xenon-signals'
 import { regularEquitySessions } from '../market-hours'
+import { reconciledStateHash } from '../reconciliation/broker-model'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
 import { readJevStudyProtectionIntents } from '../jev/study-opportunities-postgres'
@@ -224,6 +225,42 @@ postgresTest(
             'Failure',
           )
           expect(yield* fs.readFileString(paths.join(pendingPath, 'batches.ndjson'))).toBe(data)
+
+          // This isolated export schema has no historical order source. Even a reproducible
+          // batch with a valid compact state must fail before the exporter signs a receipt.
+          const state = native.portfolio.brokerState
+          const settledOrderTail = {
+            tailHash: sha256('unavailable-tail'),
+            orderCount: 1,
+            latestObservedAt: state.ordersObservedAt,
+          }
+          const digest = Result.getOrThrow(reconciledStateHash({ ...state, settledOrderTail }))
+          const brokerState = {
+            ...state,
+            settledOrderTail,
+            reconciliation: { ...state.reconciliation, expectedHash: digest, observedHash: digest },
+          }
+          const unresolvable = nativeJevDecisionEvidence({
+            protocol: native.protocol,
+            observation: Result.getOrThrow(
+              makeJevObservation({
+                ...native.input,
+                portfolio: { ...native.portfolio, brokerState },
+              }),
+            ),
+          })
+          const missing = unresolvable.batchPlan
+          yield* sql`INSERT INTO jev_batch_plans VALUES (${missing.batchId}, ${missing.cycleId}, ${missing.observationHash}, ${sql.json(missing)})`
+          yield* sql`INSERT INTO intraday_candidate_observations VALUES (${missing.observationHash}, ${sql.json(unresolvable.observation)})`
+          const missingPath = paths.join(directory, 'missing-order-history')
+          expect(yield* Effect.flip(exportJevStudySession(sql, accountId, sessionDate, missingPath))).toMatchObject({
+            _tag: 'ReconciliationStoreError',
+            operation: 'reconcile',
+          })
+          expect(yield* fs.exists(paths.join(missingPath, 'receipt.json'))).toBe(false)
+          yield* sql`DELETE FROM jev_batch_plans WHERE batch_id = ${missing.batchId}`
+          yield* sql`DELETE FROM intraday_candidate_observations WHERE content_hash = ${missing.observationHash}`
+
           for (const batch of [evidence, laterEntry])
             yield* sql`INSERT INTO jev_batch_results VALUES (${batch.batchPlan.batchId}, ${sql.json(batch.batchResult)})`
           const completed = yield* exportJevStudySession(
