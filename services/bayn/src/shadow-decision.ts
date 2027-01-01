@@ -35,6 +35,7 @@ import {
 } from './shadow-decision-contract/market-data-binding'
 import {
   PersistedExecutionMarketDataRowsSchema,
+  strategyDecisionBrokerState,
   type PersistedExecutionMarketDataRows,
 } from './shadow-decision-contract/types'
 import type { PersistedIntradaySnapshotRows } from './market-data/intraday/verification'
@@ -962,11 +963,7 @@ const recordPlannerInput = (
   input: TargetPlannerInput,
   decision: RuntimeStrategyDecision,
 ): NonNullable<ExecutionDecisionDocument['plannerInput']> => {
-  const observed = isProtectedEntryTarget(decision)
-    ? decision.evidence.observation.portfolio.brokerState
-    : decision.schemaVersion === 'bayn.jev-exit-target.v5'
-      ? decision.evidence.portfolio.brokerState
-      : undefined
+  const observed = strategyDecisionBrokerState(decision)
   if (observed === undefined) return input
   const { brokerState, ...facts } = input
   // A fresh reconciliation can attest to the same account, orders and positions.

@@ -98,7 +98,7 @@ export type ExecutionDecisionValidationMaterial = Omit<
   readonly strategyDecision?: RecordedRuntimeStrategyDecision
 }
 
-const strategyDecisionBrokerState = (source: RecordedRuntimeStrategyDecision | undefined) => {
+export const strategyDecisionBrokerState = (source: RecordedRuntimeStrategyDecision | undefined) => {
   if (isProtectedEntryTarget(source)) return source.evidence.observation.portfolio.brokerState
   if (source?.schemaVersion === 'bayn.jev-exit-target.v5') return source.evidence.portfolio.brokerState
   return undefined
