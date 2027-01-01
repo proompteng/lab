@@ -212,10 +212,11 @@ postgres('replayed operational source records', () => {
           rows.toSorted((a, b) => Number(a['sequence']) - Number(b['sequence'])).map((row) => row['observation']),
         ).toEqual(passes)
         expect(
-          yield* sql`SELECT count(*)::int AS observations, count(orders_sha256)::int AS references,
-          count(DISTINCT orders_sha256)::int AS arrays, count(orders_source_id)::int AS reused
+          yield* sql`SELECT count(*)::int AS observations, count(orders_blob_sha256)::int AS references,
+          count(DISTINCT orders_blob_sha256)::int AS arrays,
+          (SELECT count(*)::int FROM execution_controller_blob_sources WHERE kind = 'ORDERS') AS stored_blobs
           FROM execution_controller_observations`,
-        ).toEqual([{ observations: 7, references: 4, arrays: 3, reused: 1 }])
+        ).toEqual([{ observations: 7, references: 4, arrays: 3, stored_blobs: 3 }])
       }),
     )
   })
@@ -233,31 +234,40 @@ postgres('replayed operational source records', () => {
           yield* sql`SELECT (replay_controller_status(o) #> ${path}::text[])::text AS orders
           FROM execution_controller_observations o ORDER BY observation_id`,
         ).toEqual([{ orders: '[1.00, 2]' }, { orders: '[1, 2]' }])
+        // Re-inserting rehydrated statuses deduplicates across controllers via content-addressed blob sources.
         yield* sql`INSERT INTO execution_controller_observations(controller_key,status)
-          SELECT 'other', status FROM execution_controller_observations WHERE controller_key='test'
-          UNION ALL SELECT 'test', status FROM execution_controller_observations WHERE controller_key='test'`
+          SELECT 'other', replay_controller_status(o) FROM execution_controller_observations o WHERE controller_key='test'
+          UNION ALL
+          SELECT 'test', replay_controller_status(o) FROM execution_controller_observations o WHERE controller_key='test'`
         expect(
-          yield* sql`SELECT controller_key, count(orders_source_id)::int AS reused
+          yield* sql`SELECT controller_key, count(orders_blob_sha256)::int AS slimmed,
+            count(*) FILTER (WHERE status #> ${path}::text[] IS NOT NULL)::int AS inline_orders
           FROM execution_controller_observations GROUP BY controller_key ORDER BY controller_key`,
         ).toEqual([
-          { controller_key: 'other', reused: 0 },
-          { controller_key: 'test', reused: 2 },
+          { controller_key: 'other', slimmed: 2, inline_orders: 0 },
+          { controller_key: 'test', slimmed: 4, inline_orders: 0 },
         ])
+        expect(
+          yield* sql`SELECT count(*)::int AS blobs FROM execution_controller_blob_sources WHERE kind = 'ORDERS'`,
+        ).toEqual([{ blobs: 2 }])
         expect(
           yield* sql`SELECT replay_controller_status(jsonb_populate_record(NULL::execution_controller_observations,
           '{"status":{"last_pass":{"result":"retained"}}}')) AS status`,
         ).toEqual([{ status: { last_pass: { result: 'retained' } } }])
         for (const invalid of [
+          sql`INSERT INTO execution_controller_observations(controller_key, status, orders_blob_sha256)
+            SELECT 'copy', status, orders_blob_sha256 FROM execution_controller_observations LIMIT 1`,
           sql`INSERT INTO execution_controller_observations(controller_key, status, orders_sha256)
-            SELECT 'copy', status, orders_sha256 FROM execution_controller_observations`,
+            SELECT 'copy', status, orders_blob_sha256 FROM execution_controller_observations LIMIT 1`,
           sql`SELECT replay_controller_status(jsonb_populate_record(o, '{"status":{}}'))
-            FROM execution_controller_observations o WHERE orders_source_id IS NULL`,
-          sql`SELECT replay_controller_status(jsonb_populate_record(o, '{"orders_source_id":-1}'))
-            FROM execution_controller_observations o WHERE orders_source_id IS NOT NULL`,
-          sql`SELECT replay_controller_status(jsonb_populate_record(o, '{"controller_key":"other"}'))
-            FROM execution_controller_observations o WHERE orders_source_id IS NOT NULL`,
-          sql`UPDATE execution_controller_order_sources SET observation_id = observation_id`,
-          sql`DELETE FROM execution_controller_order_sources`,
+            FROM execution_controller_observations o WHERE orders_blob_sha256 IS NOT NULL LIMIT 1`,
+          sql`SELECT replay_controller_status(jsonb_populate_record(o, '{"orders_blob_sha256":"\\\\x0000000000000000000000000000000000000000000000000000000000000000"}'))
+            FROM execution_controller_observations o WHERE orders_blob_sha256 IS NOT NULL LIMIT 1`,
+          sql`SELECT replay_controller_status(jsonb_populate_record(NULL::execution_controller_observations,
+            '{"controller_key":"test","status":{"last_pass":{"positionHold":{"evidence":{"portfolio":{"brokerState":{}}}}}},"orders_source_id":-1,"orders_sha256":"\\\\x0000000000000000000000000000000000000000000000000000000000000000"}'))`,
+          sql`UPDATE execution_controller_blob_sources SET payload = payload`,
+          sql`DELETE FROM execution_controller_blob_sources`,
+          sql`TRUNCATE execution_controller_blob_sources`,
           sql`TRUNCATE execution_controller_order_sources`,
         ]) {
           expect(Exit.isFailure(yield* Effect.exit(invalid))).toBe(true)

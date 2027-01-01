@@ -231,6 +231,11 @@ export const makeJevBatchStore = Effect.gen(function* () {
                 AND ${knownPlanTupleVersion}::text IS NOT NULL
                 AND (plan.tableoid::text || ':' || pg_relation_filenode(plan.tableoid)::text || ':' || plan.ctid::text || ':' || plan.xmin::text || ':' || plan.cmin::text) = ${knownPlanTupleVersion}::text
               THEN ${knownPlanDigest}::text
+              WHEN plan.inserted_xid IS NOT NULL
+                AND plan.xmin <> '2'::xid
+                AND plan.xmin = plan.inserted_xid::xid
+                AND plan.payload_sha256 IS NOT NULL
+              THEN encode(plan.payload_sha256, 'hex')
               ELSE encode(sha256(convert_to(plan.payload::text, 'UTF8')), 'hex')
             END AS pg_sha256
           FROM jev_batch_plans AS plan
@@ -611,7 +616,17 @@ export const makeJevBatchStore = Effect.gen(function* () {
                   encode(admitted.source_sha256, 'hex') AS observation_pg_sha256,
                   (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) AS observation_tuple_version,
                   (plan.tableoid::text || ':' || pg_relation_filenode(plan.tableoid)::text || ':' || plan.ctid::text || ':' || plan.xmin::text || ':' || plan.cmin::text) AS plan_tuple_version,
-                  encode(sha256(convert_to(plan.payload::text, 'UTF8')), 'hex') AS plan_pg_sha256
+                  encode(
+                    CASE
+                      WHEN plan.inserted_xid IS NOT NULL
+                        AND plan.xmin <> '2'::xid
+                        AND plan.xmin = plan.inserted_xid::xid
+                        AND plan.payload_sha256 IS NOT NULL
+                      THEN plan.payload_sha256
+                      ELSE pg_catalog.sha256(pg_catalog.convert_to(plan.payload::text, 'UTF8'))
+                    END,
+                    'hex'
+                  ) AS plan_pg_sha256
                 FROM admitted
                 JOIN jev_batch_plans AS plan USING (batch_id)
                 JOIN intraday_candidate_observations AS observation ON observation.content_hash = plan.observation_hash`,
@@ -1051,7 +1066,15 @@ export const makeJevBatchStore = Effect.gen(function* () {
                 ), locked_requests AS MATERIALIZED (
                   SELECT request.request_id FROM requested
                   JOIN jev_evaluation_requests request ON request.request_id=requested.request_id
-                    AND request.payload=requested.payload AND request.cycle_id=requested.cycle_id
+                    AND CASE
+                      WHEN request.inserted_xid IS NOT NULL
+                        AND request.xmin <> '2'::xid
+                        AND request.xmin = request.inserted_xid::xid
+                        AND request.payload_sha256 IS NOT NULL
+                      THEN request.payload_sha256 = pg_catalog.sha256(pg_catalog.convert_to(requested.payload::text, 'UTF8'))
+                      ELSE request.payload = requested.payload
+                    END
+                    AND request.cycle_id=requested.cycle_id
                     AND request.authority_generation_hash=requested.authority_generation_hash
                   ORDER BY request.request_id COLLATE "C" FOR UPDATE OF request
                 )
@@ -1104,7 +1127,15 @@ export const makeJevBatchStore = Effect.gen(function* () {
             ), locked_requests AS MATERIALIZED (
               SELECT request.request_id FROM requested
               JOIN jev_evaluation_requests request ON request.request_id=requested.payload->>'requestId'
-                AND request.payload=requested.payload AND request.cycle_id=requested.cycle_id
+                AND CASE
+                  WHEN request.inserted_xid IS NOT NULL
+                    AND request.xmin <> '2'::xid
+                    AND request.xmin = request.inserted_xid::xid
+                    AND request.payload_sha256 IS NOT NULL
+                  THEN request.payload_sha256 = pg_catalog.sha256(pg_catalog.convert_to(requested.payload::text, 'UTF8'))
+                  ELSE request.payload = requested.payload
+                END
+                AND request.cycle_id=requested.cycle_id
                 AND request.authority_generation_hash=requested.authority_generation_hash
               WHERE (requested.manifest->'candidateSymbols') ? requested.symbol
                 AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(requested.manifest->'candidateExclusions') excluded
