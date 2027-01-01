@@ -31,10 +31,7 @@ import {
   type NativeArrivalCaptureDeadline,
   type NativeArrivalCaptureWindowSchedule,
 } from './kafka'
-import { IntradaySnapshotFailure, IntradaySnapshotPurpose, type ObservedPricingQuoteState } from '../intraday/model'
-import { compactStreamingProjection } from './query-cut'
-import { inspectStreamingPricingQuote } from './snapshot'
-import { snapshotCutMeasurement, snapshotFailureMeasurement } from './telemetry'
+import { IntradaySnapshotFailure } from '../intraday/model'
 import { NativeArrivalCaptureError, nativeArrivalCaptureId, type NativeArrivalEpoch } from './native-arrival'
 import { makeNativeArrivalJournal, type NativeArrivalCaptureFactory } from './native-arrival-journal'
 import {
@@ -48,14 +45,8 @@ import type { ProjectionWorkerOptions, ProjectionWorkerRequest, ProjectionWorker
 export const workerMarketHintAckTimeoutMs = 30_000
 export const workerMemoryAckTimeoutMs = 120_000
 
-type WorkerKafkaProjection = Omit<
-  Effect.Success<ReturnType<typeof makeKafkaMarketProjection>>,
-  'readCompact' | 'inspectPricingQuote'
-> &
-  Partial<Pick<Effect.Success<ReturnType<typeof makeKafkaMarketProjection>>, 'readCompact' | 'inspectPricingQuote'>>
-
 export const serveProjectionWorker = (
-  projection: WorkerKafkaProjection,
+  projection: Effect.Success<ReturnType<typeof makeKafkaMarketProjection>>,
   close: Effect.Effect<void>,
   port: NonNullable<typeof parentPort>,
 ) =>
@@ -97,48 +88,19 @@ export const serveProjectionWorker = (
                   } satisfies ProjectionWorkerResponse
                 case 'pricing-quote': {
                   if (stopping) return yield* stoppedFailure()
-                  if (projection.inspectPricingQuote !== undefined) {
-                    return {
-                      _tag: 'PricingQuote',
-                      id: request.id,
-                      state: yield* projection.inspectPricingQuote(request.query, request.sustainedStaleAfterMs),
-                    } satisfies ProjectionWorkerResponse
-                  }
-                  const cut = yield* projection.readForLiquidation.pipe(Effect.result)
                   return {
                     _tag: 'PricingQuote',
                     id: request.id,
-                    state: Result.isSuccess(cut)
-                      ? inspectStreamingPricingQuote(cut.success, request.query, request.sustainedStaleAfterMs)
-                      : ({ _tag: 'LoadSnapshot' } satisfies ObservedPricingQuoteState),
+                    state: yield* projection.inspectPricingQuote(request.query, request.sustainedStaleAfterMs),
                   } satisfies ProjectionWorkerResponse
                 }
                 case 'read': {
                   if (stopping) return yield* stoppedFailure()
-                  if (projection.readCompact !== undefined) {
-                    const value = yield* projection.readCompact(request.query)
-                    return {
-                      _tag: 'Read',
-                      id: request.id,
-                      value,
-                      status: yield* projection.status,
-                    } satisfies ProjectionWorkerResponse
-                  }
-                  const cut = yield* request.query.purpose === IntradaySnapshotPurpose.Liquidation
-                    ? projection.readForLiquidation
-                    : projection.read
-                  const bounded = yield* Effect.fromResult(compactStreamingProjection(cut, request.query)).pipe(
-                    Effect.tapError((cause) =>
-                      Effect.logWarning('Streaming market snapshot rejected').pipe(
-                        Effect.annotateLogs(snapshotFailureMeasurement(cause, request.query, cut.projection)),
-                        Effect.annotateLogs({ inputCut: snapshotCutMeasurement(cut, request.query) }),
-                      ),
-                    ),
-                  )
+                  const value = yield* projection.readCompact(request.query)
                   return {
                     _tag: 'Read',
                     id: request.id,
-                    value: { ...cut, projection: bounded },
+                    value,
                     status: yield* projection.status,
                   } satisfies ProjectionWorkerResponse
                 }

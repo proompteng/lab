@@ -15,6 +15,8 @@ import { nativeArrivalCaptureId } from './native-arrival'
 import { nativeArrivalEpochFixture } from './native-arrival.test-support'
 import { serveProjectionWorker } from './market-projection-worker'
 import { hasObservedEntryFeature } from './inputs'
+import { compactStreamingProjection } from './query-cut'
+import { inspectStreamingPricingQuote } from './snapshot'
 import { sha256 } from '../../hash'
 import { MarketChangeReason, marketChangedEventId } from '../../execution/events'
 import { CaptureDisposition } from './transport-evidence'
@@ -82,6 +84,15 @@ const program = Effect.gen(function* () {
         startWakeups: () => Effect.void,
         check: Effect.void,
         hasEntryFeature: (query) => Effect.succeed(hasObservedEntryFeature(cut.projection, query)),
+        inspectPricingQuote: (query, sustainedStaleAfterMs) =>
+          Effect.succeed(inspectStreamingPricingQuote(cut, query, sustainedStaleAfterMs)),
+        readCompact: (query) =>
+          Effect.suspend(() => {
+            read = true
+            return Effect.fromResult(compactStreamingProjection(cut, query)).pipe(
+              Effect.map((bounded) => ({ ...cut, projection: bounded })),
+            )
+          }),
         read: Effect.sync(() => {
           read = true
           return cut

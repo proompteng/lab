@@ -1224,12 +1224,27 @@ export class LiveStreamingProjection {
   }
 
   incorporate(record: KafkaMarketRecord, universe: StreamingUniverse, availableAtMs: number): LiveIncorporationResult {
-    if (universe.topics.webullBars !== undefined && record.topic === universe.topics.webullBars)
-      return this.webull.incorporate(this.technicalHost, record, universe, availableAtMs)
-    if (universe.topics.technicalFeatures !== undefined && record.topic === universe.topics.technicalFeatures)
-      return incorporateTechnicalRecordMutable(this.technicalHost, record, universe, availableAtMs, availableAtMs)
-    if (universe.topics.taSignals !== undefined && record.topic === universe.topics.taSignals)
-      return this.taSignals.incorporate(this.technicalHost, record, universe, availableAtMs)
+    if (universe.topics.webullBars !== undefined && record.topic === universe.topics.webullBars) {
+      const result = this.webull.incorporate(this.technicalHost, record, universe, availableAtMs)
+      if (result !== LIVE_IGNORED_UNCHANGED) this.snapshotCache = undefined
+      return result
+    }
+    if (universe.topics.technicalFeatures !== undefined && record.topic === universe.topics.technicalFeatures) {
+      const result = incorporateTechnicalRecordMutable(
+        this.technicalHost,
+        record,
+        universe,
+        availableAtMs,
+        availableAtMs,
+      )
+      if (result !== LIVE_IGNORED_UNCHANGED) this.snapshotCache = undefined
+      return result
+    }
+    if (universe.topics.taSignals !== undefined && record.topic === universe.topics.taSignals) {
+      const result = this.taSignals.incorporate(this.technicalHost, record, universe, availableAtMs)
+      if (result !== LIVE_IGNORED_UNCHANGED) this.snapshotCache = undefined
+      return result
+    }
 
     if (
       !Number.isSafeInteger(record.partition) ||

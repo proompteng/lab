@@ -30,6 +30,7 @@ import type { KafkaMarketRecord, StreamingUniverse } from './raw-events'
 import { BoundedRingBuffer } from './ring-buffer'
 import { constructStreamingSnapshot, inspectStreamingPricingQuote } from './snapshot'
 import { taSignalAvroSchema, taSignalSchemaId, taSignalWireMagicByte } from './ta-signal'
+import { selectTaSignals } from './ta-signals-projection'
 import { CaptureDisposition } from './transport-evidence'
 
 interface AvscTypeLike {
@@ -89,20 +90,20 @@ const encodeTaSignalBase64 = (input: {
   const header = Buffer.alloc(5)
   header.writeUInt8(taSignalWireMagicByte, 0)
   header.writeUInt32BE(taSignalSchemaId, 1)
+  const eventTs = new Date(input.size === 'PT1S' ? input.windowEndMs : input.windowStartMs).toISOString()
   const body = taAvroType.toBuffer({
-    event_ts: input.ingestTs,
+    event_ts: eventTs,
     ingest_ts: input.ingestTs,
     symbol: input.symbol,
     window: {
       size: input.size,
-      step: null,
+      step: input.size,
       start: new Date(input.windowStartMs).toISOString(),
       end: new Date(input.windowEndMs).toISOString(),
     },
     seq: input.seq,
     source: 'ta',
     is_final: true,
-    session: 'regular',
     macd: { macd: 0.25, signal: 0.1, hist: 0.15 },
     ema: { ema12: 200.5, ema26: 199.8 },
     rsi14: 58.2,
@@ -110,14 +111,8 @@ const encodeTaSignalBase64 = (input: {
     vwap: { session: 200.1, w5m: 200.2 },
     vol_realized: { w60s: 0.01 },
     imbalance: { spread: 0.02, bid_px: 200, ask_px: 200.02, bid_sz: 100, ask_sz: 120 },
-    vwap_w5m: 200.2,
-    vol_realized_w60s: 0.01,
-    imbalance_spread: 0.02,
-    imbalance_bid_px: 200,
-    imbalance_ask_px: 200.02,
-    imbalance_bid_sz: 100,
-    imbalance_ask_sz: 120,
-    schema_version: 1,
+    microstructure_signal_v1: null,
+    version: 2,
   })
   return Buffer.concat([header, body]).toString('base64')
 }
@@ -600,7 +595,7 @@ describe('LiveStreamingProjection parity and CoW isolation', () => {
     )
 
     // 6. Ingest Webull bars, MQTT ticks, and invalid payload rejection.
-    step(makeWebullBarRecord(webullTopic, 'AAPL', '0', baseMs, baseMs + 61_000, '201.5'), baseMs + 61_100, true)
+    step(makeWebullBarRecord(webullTopic, 'AAPL', '0', baseMs, baseMs + 61_000, '101.5'), baseMs + 61_100, true)
     step(
       makeWebullMqttTickRecord(webullTopic, 'AAPL', '1', baseMs + 62_000, baseMs + 62_050, '201.75', '100'),
       baseMs + 62_100,
@@ -652,6 +647,129 @@ describe('LiveStreamingProjection parity and CoW isolation', () => {
     for (const { liveSnap, pureSnap } of savedSnapshots) {
       expect(liveSnap).toEqual(pureSnap)
     }
+  })
+
+  test('invalidates parent snapshotCache on non-advancing delegated TA-signal and Webull conflict/transport rejections', () => {
+    const fixture = streamingFixture()
+    const baseSource = fixture.cut.projection.sources.get(fixture.query.universeId)!
+    const webullTopic = 'dorvud.webull.raw.v1'
+    const taTopic = 'torghut.ta-signals.v1'
+    const universe: StreamingUniverse = {
+      ...baseSource,
+      topics: { ...baseSource.topics, webullBars: webullTopic, taSignals: taTopic },
+    }
+    const baseMs = Date.parse('2026-09-04T14:30:00.000Z')
+    let pure = emptyStreamingProjection('delegated-cache-epoch', undefined, webullTopic, taTopic)
+    const live = createLiveStreamingProjection('delegated-cache-epoch', undefined, webullTopic, taTopic)
+
+    // 1. Ingest a valid TA signal at offset 0 and cache the snapshot.
+    const taPayload0 = encodeTaSignalBase64({
+      symbol: 'AAPL',
+      seq: 1n,
+      size: 'PT1S',
+      windowStartMs: baseMs,
+      windowEndMs: baseMs + 1_000,
+      ingestTs: new Date(baseMs + 1_050).toISOString(),
+    })
+    const taPayloadConflict = encodeTaSignalBase64({
+      symbol: 'AAPL',
+      seq: 2n,
+      size: 'PT1S',
+      windowStartMs: baseMs,
+      windowEndMs: baseMs + 1_000,
+      ingestTs: new Date(baseMs + 1_060).toISOString(),
+    })
+    const taValid: KafkaMarketRecord = {
+      topic: taTopic,
+      partition: 0,
+      offset: '0',
+      timestampMs: baseMs + 1_050,
+      value: taPayload0,
+    }
+    pure = incorporateMarketRecord(pure, taValid, universe, baseMs + 1_100)
+    live.incorporate(taValid, universe, baseMs + 1_100)
+
+    const taQuery = {
+      ...fixture.query,
+      observedAt: new Date(baseMs + 2_000).toISOString(),
+    }
+    const snapBeforeTaConflict = live.snapshot()
+    const pureBeforeTaConflict = pure
+    expect(snapBeforeTaConflict).toEqual(pureBeforeTaConflict)
+    expect(snapBeforeTaConflict.taSignals.rejections).toHaveLength(0)
+    expect(snapBeforeTaConflict.taSignals.conflictsByPartition.size).toBe(0)
+    expect(selectTaSignals(snapBeforeTaConflict.taSignals, taQuery, ['AAPL'])).toHaveLength(1)
+
+    // Redeliver conflicting bytes at the SAME offset 0 (sequence does NOT advance!).
+    const taConflict: KafkaMarketRecord = {
+      topic: taTopic,
+      partition: 0,
+      offset: '0',
+      timestampMs: baseMs + 1_060,
+      value: taPayloadConflict,
+    }
+    const prevPureTa = pure
+    pure = incorporateMarketRecord(pure, taConflict, universe, baseMs + 1_200)
+    const taRes = live.incorporate(taConflict, universe, baseMs + 1_200)
+    assertStepParity(prevPureTa, pure, taRes)
+    expect(taRes.sequenceChanged).toBe(false)
+    expect(taRes.taSignalRejected).toBe(true)
+
+    const snapAfterTaConflict = live.snapshot()
+    expect(snapAfterTaConflict).not.toBe(snapBeforeTaConflict)
+    expect(snapAfterTaConflict).toEqual(pure)
+    expect(snapAfterTaConflict.taSignals.conflictsByPartition.get(`${taTopic}:0`)?.recent).toHaveLength(1)
+    expect(snapAfterTaConflict.taSignals.rejections).toHaveLength(1)
+    // selectTaSignals now excludes the conflicted TA evidence on the updated snapshot!
+    expect(selectTaSignals(snapAfterTaConflict.taSignals, taQuery, ['AAPL'])).toHaveLength(0)
+    // Prior cached snapshot stays completely isolated!
+    expect(snapBeforeTaConflict).toEqual(pureBeforeTaConflict)
+    expect(snapBeforeTaConflict.taSignals.conflictsByPartition.size).toBe(0)
+    expect(selectTaSignals(snapBeforeTaConflict.taSignals, taQuery, ['AAPL'])).toHaveLength(1)
+
+    // 2. Ingest a valid Webull bar at offset 0 and cache the snapshot.
+    const webullValid = makeWebullBarRecord(webullTopic, 'AAPL', '0', baseMs, baseMs + 61_000, '101.5')
+    pure = incorporateMarketRecord(pure, webullValid, universe, baseMs + 61_100)
+    live.incorporate(webullValid, universe, baseMs + 61_100)
+
+    const snapBeforeWebullConflict = live.snapshot()
+    const pureBeforeWebullConflict = pure
+    expect(snapBeforeWebullConflict).toEqual(pureBeforeWebullConflict)
+    expect(snapBeforeWebullConflict.webull.bars.get('AAPL')).toHaveLength(1)
+    expect(snapBeforeWebullConflict.webull.rejections).toHaveLength(0)
+    expect(snapBeforeWebullConflict.webull.mqttRejections).toHaveLength(0)
+
+    // Redeliver conflicting bytes at the SAME offset 0 (sequence does NOT advance!).
+    const webullConflict = makeWebullBarRecord(webullTopic, 'AAPL', '0', baseMs, baseMs + 61_000, '101.75')
+    const prevPureWb = pure
+    pure = incorporateMarketRecord(pure, webullConflict, universe, baseMs + 61_200)
+    const wbRes = live.incorporate(webullConflict, universe, baseMs + 61_200)
+    assertStepParity(prevPureWb, pure, wbRes)
+    expect(wbRes.sequenceChanged).toBe(false)
+    expect(wbRes.webullRejected).toBe(true)
+    expect(wbRes.webullMqttRejected).toBe(true)
+
+    const snapAfterWebullConflict = live.snapshot()
+    expect(snapAfterWebullConflict).not.toBe(snapBeforeWebullConflict)
+    expect(snapAfterWebullConflict).toEqual(pure)
+    expect(snapAfterWebullConflict.webull.rejections).toHaveLength(1)
+    expect(snapAfterWebullConflict.webull.mqttRejections).toHaveLength(1)
+    // Prior cached snapshot stays completely isolated!
+    expect(snapBeforeWebullConflict).toEqual(pureBeforeWebullConflict)
+
+    // 3. Invalid-transport Webull rejection (negative partition, sequence does NOT advance!) also invalidates cache.
+    const snapBeforeWebullInvalid = live.snapshot()
+    const pureBeforeWebullInvalid = pure
+    const webullInvalidTransport: KafkaMarketRecord = { ...webullValid, partition: -1 }
+    const prevPureWbInv = pure
+    pure = incorporateMarketRecord(pure, webullInvalidTransport, universe, baseMs + 61_300)
+    const wbInvRes = live.incorporate(webullInvalidTransport, universe, baseMs + 61_300)
+    assertStepParity(prevPureWbInv, pure, wbInvRes)
+    expect(wbInvRes.sequenceChanged).toBe(false)
+    const snapAfterWebullInvalid = live.snapshot()
+    expect(snapAfterWebullInvalid).not.toBe(snapBeforeWebullInvalid)
+    expect(snapAfterWebullInvalid).toEqual(pure)
+    expect(snapBeforeWebullInvalid).toEqual(pureBeforeWebullInvalid)
   })
 
   test('property: randomized multi-symbol quote/trade/bar/rejection streams stay bit-exact between pure and live paths', () => {
