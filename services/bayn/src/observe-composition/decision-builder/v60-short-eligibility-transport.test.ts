@@ -1,5 +1,5 @@
 import { zstdDecompressSync } from 'node:zlib'
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { Clock, Effect, Layer, Logger, Option, Redacted, Result, Schema } from 'effect'
 import { HttpClient, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
@@ -84,6 +84,7 @@ import type { V59XenonJevRequest, V59XenonJevResponse } from '../../jev/v59-xeno
 import { committedTripleRisk } from '../../jev/xenon-capital'
 import { evaluateXenonPlanWithFullBasket } from '../../jev/xenon-signals'
 import { IntradaySnapshotPurpose, type IntradaySnapshotQuery } from '../../market-data/intraday/model'
+import * as intradayMarketData from '../intraday-market-data'
 import { XenonHistorySource } from '../../market-data/intraday/xenon-history'
 import { regularEquitySessions } from '../../market-hours'
 import { quantityScale } from '../../quantity'
@@ -1199,7 +1200,7 @@ describe('V60 short eligibility transport, freshness, and consistency', () => {
 
     let snapshotCall = 0
     const fetchedSymbols: string[][] = []
-    await Effect.runPromise(
+    const loaded = await Effect.runPromise(
       loadNativeEntryObservation(
         {
           cycleId: fixture.draft.identity.cycleId,
@@ -1215,7 +1216,9 @@ describe('V60 short eligibility transport, freshness, and consistency', () => {
         }),
         (symbols) => {
           fetchedSymbols.push([...symbols])
-          return Effect.succeed(fixture.equityShortEligibility)
+          return Effect.succeed(
+            Object.fromEntries(symbols.map((symbol) => [symbol, fixture.equityShortEligibility[symbol]!])),
+          )
         },
         undefined,
         { featureFlags: { xenonObservedRanking: true, xenonTripleRisk: false } },
@@ -1228,14 +1231,18 @@ describe('V60 short eligibility transport, freshness, and consistency', () => {
       ),
     )
 
-    // Under #17856 scoped preflight + our 1-shot catch-up: pass 1 fetches topShort from initialSnapshot,
-    // and pass 2 fetches recovered peers once reloadedSnapshot clears the transient wide quotes.
+    // Under #17856 scoped preflight + delta-only 1-shot catch-up: pass 1 fetches topShort from initialSnapshot,
+    // and pass 2 fetches only the newly recovered peers once reloadedSnapshot clears transient wide quotes,
+    // merging them with pass 1 eligibility.
     expect(fetchedSymbols.length).toBe(2)
     expect(fetchedSymbols[0]).toContain(topShort)
-    expect(fetchedSymbols[1]!.length).toBeGreaterThan(fetchedSymbols[0]!.length)
-    expect(fetchedSymbols[1]).toContain(topShort)
+    expect(fetchedSymbols[1]!.length).toBeGreaterThan(0)
+    expect(fetchedSymbols[1]).not.toContain(topShort)
     expect(fetchedSymbols[1]).toContain('MSFT')
     expect(fetchedSymbols[1]).toContain('QQQ')
+    expect(loaded.source.verified.equityShortEligibility?.[topShort]?.easyToBorrow).toBe(true)
+    expect(loaded.source.verified.equityShortEligibility?.['MSFT']?.easyToBorrow).toBe(true)
+    expect(loaded.source.verified.equityShortEligibility?.['QQQ']?.easyToBorrow).toBe(true)
   })
 
   test('V60 short eligibility catch-up excludes incomplete-history and losing-close peers while admitting lawful recovered peer', async () => {
@@ -2213,6 +2220,7 @@ describe('Tuesday 10:16–10:18 ET V60 P2 short eligibility (both flags, real tr
     expect(loaderCalls.length).toBe(2)
     expect(loaderCalls[0]).not.toContain('MU')
     expect(loaderCalls[1]).toContain('MU')
+    expect(loaderCalls[1]).toEqual(['MU'])
     expect(catchUpAssets.filter((sym) => sym === 'GOOGL').length).toBe(1)
     expect(catchUpAssets.filter((sym) => sym === 'QQQ').length).toBe(1)
     expect(catchUpAssets.filter((sym) => sym === 'IWM').length).toBe(1)
@@ -2316,6 +2324,84 @@ describe('Tuesday 10:16–10:18 ET V60 P2 short eligibility (both flags, real tr
         _tag: 'ObserveDecisionAwaitingSignal',
         readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
       })
+    }
+  })
+
+  test('defers EntryPricing market-data row materialization until post-confirmation on both refreshed and kept pricing paths', async () => {
+    const runPath = async (confirmDelayMs: number) => {
+      const fixture = makeShortTransportFixture({ minute: 180, decliningP2: true, shortAllowed: true })
+      const policy = Result.getOrThrow(
+        strategyExecutionRiskPolicy(fixture.accountId, fixture.strategy, BrokerEnvironment.Sandbox),
+      )
+      const brokerState: DynamicBrokerState = {
+        shortingEnabled: true,
+        noShorting: false,
+        assetOverrides: {},
+      }
+      let pricingCalls = 0
+      let confirmClockAdvanced = false
+      const baseBroker = makeDynamicBrokerRead(fixture, brokerState)
+      const pacedBroker: BrokerReadShape = {
+        ...baseBroker,
+        assetBySymbol: (symbol, purpose) =>
+          Effect.gen(function* () {
+            if (pricingCalls === 1 && !confirmClockAdvanced && confirmDelayMs > 0) {
+              confirmClockAdvanced = true
+              yield* TestClock.adjust(`${confirmDelayMs} millis`)
+            }
+            return yield* baseBroker.assetBySymbol(symbol, purpose)
+          }),
+      }
+      const observedPricingSnapshots: ReturnType<typeof makeShortTransportFixture>['snapshot'][] = []
+      const bindingSpy = spyOn(intradayMarketData, 'executionMarketDataBinding')
+      try {
+        const outcome = await runShortPipeline({
+          fixture,
+          policy,
+          brokerState,
+          brokerReadOverride: pacedBroker,
+          flags: BOTH_V60_FLAGS,
+          pricingSnapshotOverride: (query, nowMs) => {
+            pricingCalls += 1
+            const snap = fixture.makePricingSnapshot(query.symbols ?? query.universe, new Date(nowMs).toISOString())
+            observedPricingSnapshots.push(snap)
+            return snap
+          },
+        })
+        const boundEntryPricingSnapshots = bindingSpy.mock.calls
+          .map(([snap]) => snap)
+          .filter((snap) => snap.manifest.purpose === IntradaySnapshotPurpose.EntryPricing)
+        return {
+          outcome,
+          pricingCalls,
+          observedPricingSnapshots,
+          boundEntryPricingSnapshots,
+          protocol: fixture.protocol,
+        }
+      } finally {
+        bindingSpy.mockRestore()
+      }
+    }
+
+    // Slow confirmation (>= 250ms) refreshes pricingSnapshot: bindings materialize ONCE on the refreshed snapshot,
+    // never on the discarded pre-confirmation snapshot.
+    const refreshed = await runPath(500)
+    expect(refreshed.pricingCalls).toBe(2)
+    expect(refreshed.boundEntryPricingSnapshots).toHaveLength(1)
+    expect(refreshed.boundEntryPricingSnapshots[0]).toBe(refreshed.observedPricingSnapshots[1])
+    expect(Result.isSuccess(refreshed.outcome)).toBe(true)
+    if (Result.isSuccess(refreshed.outcome)) {
+      verifyColdReplay(refreshed.outcome.success.document, refreshed.protocol)
+    }
+
+    // Fast confirmation (< 250ms) keeps initial pricingSnapshot: bindings still materialize ONCE and pass cold replay.
+    const kept = await runPath(0)
+    expect(kept.pricingCalls).toBe(1)
+    expect(kept.boundEntryPricingSnapshots).toHaveLength(1)
+    expect(kept.boundEntryPricingSnapshots[0]).toBe(kept.observedPricingSnapshots[0])
+    expect(Result.isSuccess(kept.outcome)).toBe(true)
+    if (Result.isSuccess(kept.outcome)) {
+      verifyColdReplay(kept.outcome.success.document, kept.protocol)
     }
   })
 })

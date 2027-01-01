@@ -146,7 +146,13 @@ export const observeChartEntry = (
               Date.parse(context.query.rangeEndAt) + jevSignalIntervalMs,
               context.observation.protocol,
             )
-            const availableAt = nextWindowDueMs > nowMs ? utcInstantFromEpochMillis(nextWindowDueMs) : undefined
+            const clampedDueMs =
+              isXenonProtocol(context.observation.protocol) &&
+              nextWindowDueMs + context.observation.protocol.inferenceValidityMs > context.admissionExpiresAt &&
+              context.admissionExpiresAt > nowMs
+                ? context.admissionExpiresAt
+                : nextWindowDueMs
+            const availableAt = clampedDueMs > nowMs ? utcInstantFromEpochMillis(clampedDueMs) : undefined
             yield* Effect.logWarning('Jev entry batch failed; deferring market wakes until next signal window').pipe(
               Effect.annotateLogs({
                 cycleId: context.observation.cycleId,

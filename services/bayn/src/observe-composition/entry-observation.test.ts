@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { Effect, Layer, Logger, Option, Redacted, Result, Schema } from 'effect'
+import { Effect, Fiber, Layer, Logger, Option, Redacted, Result, Schema } from 'effect'
 import { HttpClient, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
 
@@ -32,14 +32,14 @@ import {
   makeJevBatchResult,
   type JevBatchPlan,
 } from '../jev/batch'
-import { JevBatchStore, retainJevBatchPreparation } from '../jev/batch-evaluation'
-import { JevClient } from '../jev/client'
+import { evaluateJevBatch, JevBatchStore, retainJevBatchPreparation } from '../jev/batch-evaluation'
+import { JevClient, JevError } from '../jev/client'
 import { JevFailure } from '../jev/contract'
 import { JevAvailabilityReason, JevOutcome, jevAvailabilityMessage, makeJevEvaluationReceipt } from '../jev/evidence'
 import { JevResolutionStatus, makeJevResolution } from '../jev/resolution'
 import { decideJevEntry, prepareRestoredJevDecisionEvidence } from '../jev/decision'
 import { entryInferenceFixtureLayer } from '../jev/entry-inference.test-support'
-import { JevEvaluationStore } from '../jev/evaluation'
+import { JevEvaluationStore, makeJevDispatch } from '../jev/evaluation'
 import { JevInferenceWorkStore } from '../jev/inference-work'
 import { nativeJevCycleDraft, nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from '../jev/observation-query'
@@ -54,10 +54,19 @@ import {
   candidateJevProtocolV57Document,
   candidateJevProtocolV58Document,
   candidateJevProtocolV59Document,
+  candidateJevProtocolV60Document,
   decodeJevProtocol,
 } from '../jev/protocol'
+import { JevAwaitingFreshWindow, loadNativeEntryObservation } from '../jev/runtime'
+import {
+  defaultBaynFeatureFlags,
+  featureFlagValueFromSnapshot,
+  resolveBaynFeatureFlagsOverride,
+} from '../feature-flags/catalog'
+import { BaynFeatureFlagsService } from '../feature-flags/service'
 import { reproduceJevTradingSignalBatch } from '../jev/trading-signals'
 import { xenonEntryFixture } from '../jev/xenon-entry.test-support'
+import { v59SessionFixture } from '../jev/v59-xenon-cutover.test-support'
 import { XenonHistorySource } from '../market-data/intraday/xenon-history'
 import { continuousMarketHours, regularEquitySessions } from '../market-hours'
 import { strictParseOptions } from '../schemas'
@@ -2068,4 +2077,510 @@ test('compileObserveStrategyDecision rejects only when refreshed reconciliation 
     Result.isFailure(oppositeStop) &&
       oppositeStop.failure.message === 'Selected symbol entered post-stop cooldown during Jev inference',
   ).toBe(false)
+})
+
+test('compileObserveStrategyDecision clamps Xenon JevAwaitingFreshWindow lease-tail wakes to admissionExpiresAt while preserving normal and non-Xenon windows', async () => {
+  const x = xenonEntryFixture(true, 1, 1_000, harnessAccountId)
+  const calendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(x.snapshot.manifest.calendar)
+  const session = regularEquitySessions(calendar).find((entry) => entry.date === x.draft.identity.executionSessionDate)!
+  const openMs = Date.parse(session.openAt)
+  // Minute 1 ends at open + 2m; next signal window is open + 3m + 1s (09:33:01.000).
+  const evaluatedAtMs = openMs + 2 * 60_000 + 10_000
+  const evaluatedAt = new Date(evaluatedAtMs).toISOString()
+  const nextWindowAt = new Date(openMs + 3 * 60_000 + 1_000).toISOString()
+
+  const runFreshWindow = async (options: {
+    readonly protocol: typeof candidateJevProtocolV60Document | typeof fixture.protocol
+    readonly cycleCreatedAtMs: number
+  }) => {
+    const strategy = makeXenonV58Runtime(options.protocol)
+    const policy = Result.getOrThrow(strategyExecutionRiskPolicy(harnessAccountId, strategy, BrokerEnvironment.Sandbox))
+    const draft = nativeJevCycleDraft(options.protocol, calendar, harnessAccountId, 'a'.repeat(64))
+    const createdAt = new Date(options.cycleCreatedAtMs).toISOString()
+    const testCycle = Schema.decodeUnknownSync(
+      AutonomousCycleSchema,
+      strictParseOptions,
+    )({
+      ...draft,
+      state: CycleState.Active,
+      bindings: {},
+      stateVersion: 1,
+      createdAt,
+      updatedAt: createdAt,
+    })
+    const baseRec = reconciliationResultAt(evaluatedAt, 0, 0, [], [], Authority.Execution)
+    const rec = {
+      ...baseRec,
+      riskContext: { ...baseRec.riskContext, tradingDate: x.draft.identity.executionSessionDate },
+    }
+    const input = {
+      authorityGenerationHash: 'a'.repeat(64),
+      cycle: testCycle,
+      executionModel: options.protocol.executionModel,
+      policy,
+      strategy,
+      reconcile: Effect.succeed(rec),
+      intradayMarketData: {
+        check: Effect.void,
+        loadSnapshot: () => Effect.die('unused'),
+        verifyReference: () => Effect.die('unused'),
+      },
+    }
+    const prep = Result.getOrThrow(prepareObserveDecisionReads(input))
+    const outcome = await Effect.runPromise(
+      TestClock.setTime(evaluatedAtMs).pipe(
+        Effect.andThen(
+          Effect.gen(function* () {
+            const read = yield* readObserveDecisionFacts(input, prep, Authority.Execution)
+            const binding = yield* Effect.fromResult(prepareExecutionSessionBinding(input, read.facts))
+            return yield* compileObserveStrategyDecision(
+              input,
+              read.facts,
+              binding,
+              Authority.Execution,
+              read.portfolio,
+              () =>
+                Effect.fail(
+                  new JevAwaitingFreshWindow({
+                    message: 'Jev already committed an observation for this completed signal window',
+                    availableAt: nextWindowAt,
+                  }),
+                ),
+            )
+          }),
+        ),
+        Effect.result,
+        Effect.provideService(BrokerRead, {
+          ...brokerReads,
+          marketCalendar: (query) =>
+            Effect.succeed({
+              value: calendar,
+              evidence: { requestId: 'cal', status: 200, contentHash: 'f'.repeat(64), observedAt: evaluatedAt, query },
+            }),
+        }),
+        Effect.provide(newObservationServices),
+        Effect.provide(layer),
+        Effect.provide(TestClock.layer()),
+        Effect.provide(Logger.layer([])),
+      ),
+    )
+    return { outcome, admissionExpiresAt: new Date(unusedEntryExpiresAt(testCycle)).toISOString() }
+  }
+
+  // Lease created at open + 2m + 5s -> expires at open + 3m + 5s.
+  // nextWindowAt (09:33:01) + inferenceValidityMs (10s) = 09:33:11 > 09:33:05 -> clamp to 09:33:05.
+  const leaseTail = await runFreshWindow({
+    protocol: candidateJevProtocolV60Document,
+    cycleCreatedAtMs: openMs + 2 * 60_000 + 5_000,
+  })
+  expect(leaseTail.outcome).toMatchObject({
+    _tag: 'Failure',
+    failure: {
+      _tag: 'ObserveDecisionAwaitingSignal',
+      readiness: {
+        reason: DecisionReadinessReason.SignalWindowObserved,
+        availableAt: leaseTail.admissionExpiresAt,
+      },
+    },
+  })
+
+  // Normal lease created at open + 2m + 15s -> expires at open + 3m + 15s.
+  // nextWindowAt (09:33:01) + inferenceValidityMs (10s) = 09:33:11 <= 09:33:15 -> untouched at 09:33:01.
+  const normal = await runFreshWindow({
+    protocol: candidateJevProtocolV60Document,
+    cycleCreatedAtMs: openMs + 2 * 60_000 + 15_000,
+  })
+  expect(normal.outcome).toMatchObject({
+    _tag: 'Failure',
+    failure: {
+      _tag: 'ObserveDecisionAwaitingSignal',
+      readiness: {
+        reason: DecisionReadinessReason.SignalWindowObserved,
+        availableAt: nextWindowAt,
+      },
+    },
+  })
+
+  // Non-Xenon protocol keeps cause.availableAt untouched even in lease tail.
+  const nonXenon = await runFreshWindow({
+    protocol: fixture.protocol,
+    cycleCreatedAtMs: openMs + 2 * 60_000 + 5_000,
+  })
+  expect(nonXenon.outcome).toMatchObject({
+    _tag: 'Failure',
+    failure: {
+      _tag: 'ObserveDecisionAwaitingSignal',
+      readiness: {
+        reason: DecisionReadinessReason.SignalWindowObserved,
+        availableAt: nextWindowAt,
+      },
+    },
+  })
+})
+
+test('observeNativeEntry clamps Xenon InferenceFailed lease-tail wakes to admissionExpiresAt while preserving normal windows', async () => {
+  const x = xenonEntryFixture(true, 1)
+  const calendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(x.snapshot.manifest.calendar)
+  const protocol = candidateJevProtocolV60Document
+  const runtime = makeXenonV58Runtime(protocol)
+  const sessionFixture = v59SessionFixture(
+    x.query.candidateSymbols ?? [],
+    x.portfolio.brokerState.account.accountId,
+    x.observation.payload.observedAt,
+    Date.parse(x.query.rangeStartAt),
+    true,
+    true,
+  )
+  const source = Result.getOrThrow(
+    ownJevObservation({
+      ...x.observation.payload,
+      protocol,
+      xenonHistory: sessionFixture.xenonHistory,
+      equityShortEligibility: sessionFixture.equityShortEligibility,
+    }),
+  )
+  const obsMs = Date.parse(source.payload.observedAt)
+  const expiresAt = new Date(obsMs + protocol.inferenceValidityMs).toISOString()
+  const prepared = Result.getOrThrow(prepareJevTradingSignalBatch(source, expiresAt, JevBatchPlanVersion.V8))
+  expect(prepared.plan.candidates.some((candidate) => candidate.status === JevCandidatePlanStatus.Requested)).toBe(true)
+  const failedSaved = await Effect.runPromise(
+    TestClock.setTime(obsMs + 1_000).pipe(
+      Effect.andThen(evaluateJevBatch(prepared)),
+      Effect.provideService(JevClient, {
+        evaluate: () =>
+          Effect.fail(new JevError({ failure: JevFailure.Transport, message: 'synthetic transport failure' })),
+      }),
+      Effect.provideService(JevEvaluationStore, {
+        read: () => Effect.succeed(null),
+        abandon: () => Effect.die('unused'),
+        recordAll: () => Effect.succeed(new Map()),
+      }),
+      Effect.provideService(JevBatchStore, {
+        read: () => Effect.succeed(null),
+        pending: () => Effect.succeed([]),
+        begin: (batch) =>
+          Effect.succeed({
+            plan: batch.plan,
+            result: null,
+            dispatches: batch.plan.candidates
+              .filter((candidate) => candidate.status === JevCandidatePlanStatus.Requested)
+              .map((candidate) =>
+                Result.getOrThrow(
+                  makeJevDispatch({ request: candidate.request, claimedAt: source.payload.observedAt }),
+                ),
+              ),
+            admissionKind: 'ClaimedForLocalEvaluation' as const,
+          }),
+        finish: () => Effect.die('unused'),
+        complete: (plan, _obs, result) => Effect.succeed(retainJevBatchPreparation({ plan, result }, prepared)),
+      }),
+      Effect.provide(entryInferenceFixtureLayer),
+      Effect.provide(TestClock.layer()),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
+  const nowMs = obsMs + 2_000
+  const nextWindowDueMs = jevSignalDueAtMs(Date.parse(x.query.rangeEndAt) + jevSignalIntervalMs, protocol)
+
+  const runWithAdmission = (admissionExpiresAt: number) =>
+    Effect.runPromise(
+      TestClock.setTime(nowMs).pipe(
+        Effect.andThen(
+          observeNativeEntry({
+            strategy: runtime,
+            query: x.query,
+            observation: {
+              cycleId: source.payload.cycleId,
+              authorityGenerationHash: source.payload.authorityGenerationHash,
+              protocol,
+              portfolio: source.payload.portfolio,
+            },
+            calendar,
+            sessionDate: x.draft.identity.executionSessionDate,
+            observedAt: source.payload.observedAt,
+            admissionExpiresAt,
+            loadSnapshot: () => Effect.die('Resumed failed batch must not reload snapshot'),
+          }),
+        ),
+        Effect.result,
+        Effect.provideService(JevBatchStore, {
+          ...batches,
+          read: () => Effect.succeed(failedSaved),
+        }),
+        Effect.provideService(JevInferenceWorkStore, {
+          ...inferenceWork,
+          resume: () =>
+            Effect.succeed({ batchId: prepared.plan.batchId, loadSource: Effect.die('retained preparation used') }),
+        }),
+        Effect.provide(layer),
+        Effect.provide(TestClock.layer()),
+        Effect.provide(Logger.layer([])),
+      ),
+    )
+
+  // Lease-tail: nextWindowDueMs + inferenceValidityMs > admissionExpiresAt -> clamped to admissionExpiresAt.
+  const leaseTailExpiresAt = nextWindowDueMs + 4_000
+  const leaseTail = await runWithAdmission(leaseTailExpiresAt)
+  expect(leaseTail).toMatchObject({
+    _tag: 'Failure',
+    failure: {
+      _tag: 'JevAwaitingEvidence',
+      readiness: DecisionReadinessReason.InferenceUnavailable,
+      message: jevAvailabilityMessage(JevAvailabilityReason.InferenceFailed),
+      availableAt: new Date(leaseTailExpiresAt).toISOString(),
+    },
+  })
+
+  // Normal window: nextWindowDueMs + inferenceValidityMs <= admissionExpiresAt -> untouched at nextWindowDueMs.
+  const normalExpiresAt = nextWindowDueMs + protocol.inferenceValidityMs + 5_000
+  const normal = await runWithAdmission(normalExpiresAt)
+  expect(normal).toMatchObject({
+    _tag: 'Failure',
+    failure: {
+      _tag: 'JevAwaitingEvidence',
+      readiness: DecisionReadinessReason.InferenceUnavailable,
+      message: jevAvailabilityMessage(JevAvailabilityReason.InferenceFailed),
+      availableAt: new Date(nextWindowDueMs).toISOString(),
+    },
+  })
+})
+
+test('loadNativeEntryObservation overlaps latestJevWindowEnd and readXenonWindow on grace minutes and stays fail-closed when latest > rangeEndAt', async () => {
+  const x = xenonEntryFixture(true, 2)
+  const calendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(x.snapshot.manifest.calendar)
+  const nowMs = Date.parse(x.snapshot.manifest.observedAt)
+  const sessionContext = { calendar, sessionDate: x.draft.identity.executionSessionDate }
+  let inFlight = 0
+  let maxInFlight = 0
+
+  const concurrent = await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs)
+      const fiber = yield* loadNativeEntryObservation(
+        {
+          cycleId: x.draft.identity.cycleId,
+          authorityGenerationHash: x.observation.payload.authorityGenerationHash,
+          protocol: candidateJevProtocolV59Document,
+          portfolio: { ...x.portfolio, concurrentDisjointPositions: true as const },
+          xenonHistory: x.observation.payload.xenonHistory!,
+        },
+        x.query.rangeEndAt,
+        Effect.succeed(x.snapshot),
+        undefined,
+        sessionContext,
+      ).pipe(
+        Effect.provideService(CandidateObservationStore, {
+          record: () => Effect.die('unexpected write'),
+          latestJevWindowEnd: () =>
+            Effect.suspend(() => {
+              inFlight += 1
+              maxInFlight = Math.max(maxInFlight, inFlight)
+              return Effect.sleep(50).pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    inFlight -= 1
+                    return Option.none<string>()
+                  }),
+                ),
+              )
+            }),
+          readXenonWindow: () =>
+            Effect.suspend(() => {
+              inFlight += 1
+              maxInFlight = Math.max(maxInFlight, inFlight)
+              return Effect.sleep(80).pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    inFlight -= 1
+                    return null
+                  }),
+                ),
+              )
+            }),
+        }),
+        Effect.forkChild({ startImmediately: true }),
+      )
+      yield* TestClock.adjust(80)
+      return yield* Fiber.join(fiber)
+    }).pipe(Effect.provide(TestClock.layer()), Effect.provide(Logger.layer([]))),
+  )
+  expect(maxInFlight).toBe(2)
+  expect(concurrent.snapshot).toBe(x.snapshot)
+
+  // When latestJevWindowEnd returns a window strictly after rangeEndAt, stay fail-closed with JevAwaitingFreshWindow
+  // even if readXenonWindow returns fills.
+  const futureWindow = new Date(Date.parse(x.query.rangeEndAt) + 60_000).toISOString()
+  const failClosed = await Effect.runPromise(
+    loadNativeEntryObservation(
+      {
+        cycleId: x.draft.identity.cycleId,
+        authorityGenerationHash: x.observation.payload.authorityGenerationHash,
+        protocol: candidateJevProtocolV59Document,
+        portfolio: { ...x.portfolio, concurrentDisjointPositions: true as const },
+        xenonHistory: x.observation.payload.xenonHistory!,
+      },
+      x.query.rangeEndAt,
+      Effect.die('Must fail closed before loading snapshot when latest > rangeEndAt'),
+      undefined,
+      sessionContext,
+    ).pipe(
+      Effect.result,
+      Effect.provideService(CandidateObservationStore, {
+        record: () => Effect.die('unexpected write'),
+        latestJevWindowEnd: () => Effect.succeed(Option.some(futureWindow)),
+        readXenonWindow: () =>
+          Effect.succeed([
+            {
+              cycleId: 'other-cycle-id',
+              authorityGenerationHash: x.observation.payload.authorityGenerationHash,
+              symbol: 'AAPL',
+              protectionIntentIds: ['c'.repeat(64)],
+            },
+          ]),
+      }),
+      Effect.provide(TestClock.layer()),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
+  expect(failClosed).toMatchObject({ _tag: 'Failure', failure: { _tag: 'JevAwaitingFreshWindow' } })
+})
+
+test('readObserveDecisionFacts overlaps feature-flag snapshot with reconciliation, reuses it once in compileObserveStrategyDecision, and skips it on expired leases', async () => {
+  const x = xenonEntryFixture(true, 1, 1_000, harnessAccountId)
+  const calendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(x.snapshot.manifest.calendar)
+  const session = regularEquitySessions(calendar).find((entry) => entry.date === x.draft.identity.executionSessionDate)!
+  const evaluatedAtMs = Date.parse(session.openAt) + 2 * 60_000 + 2_000
+  const evaluatedAt = new Date(evaluatedAtMs).toISOString()
+  const strategy = makeXenonV58Runtime(candidateJevProtocolV60Document)
+  const policy = Result.getOrThrow(strategyExecutionRiskPolicy(harnessAccountId, strategy, BrokerEnvironment.Sandbox))
+  const activeCycle = Schema.decodeUnknownSync(
+    AutonomousCycleSchema,
+    strictParseOptions,
+  )({
+    ...nativeJevCycleDraft(candidateJevProtocolV60Document, calendar, harnessAccountId, 'a'.repeat(64)),
+    state: CycleState.Active,
+    bindings: {},
+    stateVersion: 1,
+    createdAt: evaluatedAt,
+    updatedAt: evaluatedAt,
+  })
+  const baseRec = reconciliationResultAt(evaluatedAt, 0, 0, [], [], Authority.Execution)
+  const rec = {
+    ...baseRec,
+    riskContext: { ...baseRec.riskContext, tradingDate: x.draft.identity.executionSessionDate },
+  }
+  const observedFlags = resolveBaynFeatureFlagsOverride({ xenonObservedRanking: true })
+
+  // 1. Active lease: reconcile and BaynFeatureFlagsService.snapshot run concurrently and snapshot is read only once.
+  let inFlight = 0
+  let maxInFlight = 0
+  let flagReads = 0
+  const activeInput = {
+    authorityGenerationHash: 'a'.repeat(64),
+    cycle: activeCycle,
+    executionModel: candidateJevProtocolV60Document.executionModel,
+    policy,
+    strategy,
+    reconcile: Effect.suspend(() => {
+      inFlight += 1
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      return Effect.sleep(60).pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            inFlight -= 1
+            return rec
+          }),
+        ),
+      )
+    }),
+    intradayMarketData: {
+      check: Effect.void,
+      loadSnapshot: () => Effect.die('unused'),
+      verifyReference: () => Effect.die('unused'),
+    },
+  }
+  const prep = Result.getOrThrow(prepareObserveDecisionReads(activeInput))
+  let capturedFlags: typeof observedFlags | undefined
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(evaluatedAtMs)
+      const fiber = yield* Effect.gen(function* () {
+        const read = yield* readObserveDecisionFacts(activeInput, prep, Authority.Execution)
+        const binding = yield* Effect.fromResult(prepareExecutionSessionBinding(activeInput, read.facts))
+        return yield* compileObserveStrategyDecision(
+          activeInput,
+          read.facts,
+          binding,
+          Authority.Execution,
+          read.portfolio,
+          (ctx) => {
+            capturedFlags = ctx.featureFlags
+            return Effect.fail(
+              new JevAwaitingFreshWindow({
+                message: 'stop after capturing flags',
+                availableAt: new Date(evaluatedAtMs + 60_000).toISOString(),
+              }),
+            )
+          },
+        ).pipe(Effect.result)
+      }).pipe(
+        Effect.provideService(BrokerRead, {
+          ...brokerReads,
+          marketCalendar: (query) =>
+            Effect.succeed({
+              value: calendar,
+              evidence: { requestId: 'cal', status: 200, contentHash: 'f'.repeat(64), observedAt: evaluatedAt, query },
+            }),
+        }),
+        Effect.provideService(BaynFeatureFlagsService, {
+          evaluateBoolean: (flagKey) => Effect.succeed(featureFlagValueFromSnapshot(observedFlags, flagKey)),
+          snapshot: Effect.suspend(() => {
+            flagReads += 1
+            inFlight += 1
+            maxInFlight = Math.max(maxInFlight, inFlight)
+            return Effect.sleep(40).pipe(
+              Effect.andThen(
+                Effect.sync(() => {
+                  inFlight -= 1
+                  return observedFlags
+                }),
+              ),
+            )
+          }),
+        }),
+        Effect.provide(newObservationServices),
+        Effect.provide(layer),
+        Effect.forkChild({ startImmediately: true }),
+      )
+      yield* TestClock.adjust(60)
+      return yield* Fiber.join(fiber)
+    }).pipe(Effect.provide(TestClock.layer()), Effect.provide(Logger.layer([]))),
+  )
+  expect(maxInFlight).toBe(2)
+  expect(flagReads).toBe(1)
+  expect(capturedFlags).toEqual({ xenonTripleRisk: true, xenonObservedRanking: true })
+
+  // 2. Expired lease: exits fail-fast with zero reconcile and zero feature-flag reads.
+  let expiredFlagReads = 0
+  const expiredOutcome = await Effect.runPromise(
+    TestClock.setTime(unusedEntryExpiresAt(activeCycle)).pipe(
+      Effect.andThen(readObserveDecisionFacts(activeInput, prep, Authority.Execution)),
+      Effect.result,
+      Effect.provideService(BrokerRead, brokerReads),
+      Effect.provideService(BaynFeatureFlagsService, {
+        evaluateBoolean: () => Effect.die('expired lease must not evaluate flags'),
+        snapshot: Effect.sync(() => {
+          expiredFlagReads += 1
+          return defaultBaynFeatureFlags
+        }),
+      }),
+      Effect.provide(TestClock.layer()),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
+  expect(expiredFlagReads).toBe(0)
+  expect(expiredOutcome).toMatchObject({
+    _tag: 'Failure',
+    failure: { _tag: 'ObserveDecisionAwaitingSignal', message: 'Entry admission expired before reconciliation' },
+  })
 })
