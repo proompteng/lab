@@ -534,6 +534,7 @@ test('measures timed and regular-close fills against separate benchmarks when a 
   const controllerPage = 2048
   const controllerRefs = Array.from({ length: controllerPage + 1 }, (_, index) => ({
     id: String(index + 1),
+    recordedAt: `${date}T15:02:02.000000Z`,
     version: '1',
   }))
   const receipt = {
@@ -664,13 +665,15 @@ const readQuietSession = (
         if (statement.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
         if (statement.startsWith('WITH retained')) {
           expect(values[3]).toEqual(['paper-fixture'])
-          return Effect.succeed(rows.map((_, i) => ({ id: String(i), version: '1' })))
+          return Effect.succeed(
+            rows.map((_, i) => ({ id: String(i), recordedAt: `${date}T15:01:01.000000Z`, version: '1' })),
+          )
         }
         if (statement.startsWith('WITH projected')) {
           expect(values[0]).toBe(date)
           return Effect.succeed(
             rows.map((row, i) => ({
-              observation: { id: String(i), version: '1' },
+              observation: { id: String(i), recordedAt: `${date}T15:01:01.000000Z`, version: '1' },
               id: row.id ?? null,
               at: row.at ?? null,
               expectedSession: row.expectedSession ?? null,
