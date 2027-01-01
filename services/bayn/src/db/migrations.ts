@@ -31,6 +31,7 @@ import brokerFeeViewsLeftJoin from '../../migrations/0288_broker_fee_views_left_
 import nativeArrivalChunkV2 from '../../migrations/0289_native_arrival_chunk_v2'
 import brokerOrderTails from '../../migrations/0290_broker_order_tails'
 import jevDirectMetadataColumns from '../../migrations/0291_jev_direct_metadata_columns'
+import controllerObservationsSlimmingAndPartitioning from '../../migrations/0292_controller_observations_slimming_and_partitioning'
 import v59SessionSchedule from '../../migrations/0261_v59_session_schedule'
 import dropUnusedV48AndLegacyTables from '../../migrations/0262_drop_unused_v48_and_legacy_tables'
 import dropArchivedLegacyTables from '../../migrations/0263_drop_archived_legacy_tables'
@@ -330,6 +331,7 @@ export const migrationLoader = PgMigrator.fromRecord({
   '289_native_arrival_chunk_v2': nativeArrivalChunkV2,
   '290_broker_order_tails': brokerOrderTails,
   '291_jev_direct_metadata_columns': jevDirectMetadataColumns,
+  '292_controller_observations_slimming_and_partitioning': controllerObservationsSlimmingAndPartitioning,
   '253_v52_protocol_cutover': v52ProtocolCutover,
   '252_execution_shadow_decision_metadata': executionShadowDecisionMetadata,
   '251_intraday_alpha_v4_admission': intradayAlphaV4Admission,

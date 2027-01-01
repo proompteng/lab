@@ -186,23 +186,38 @@ data:
       target_databases: [bayn]
       query: |
         SELECT expected.table_name,
-               COALESCE(pg_catalog.pg_total_relation_size(stats.relid), 0) AS total_bytes,
-               COALESCE(stats.n_live_tup, 0) AS live_tuples,
-               COALESCE(stats.n_dead_tup, 0) AS dead_tuples,
-               COALESCE(stats.n_mod_since_analyze, 0) AS mod_since_analyze,
-               COALESCE(stats.seq_scan, 0) AS seq_scans_total,
-               COALESCE(stats.idx_scan, 0) AS idx_scans_total
+               COALESCE(sum(pg_catalog.pg_total_relation_size(leaf.relid)), 0)::bigint AS total_bytes,
+               COALESCE(sum(stats.n_live_tup), 0)::bigint AS live_tuples,
+               COALESCE(sum(stats.n_dead_tup), 0)::bigint AS dead_tuples,
+               COALESCE(sum(stats.n_mod_since_analyze), 0)::bigint AS mod_since_analyze,
+               COALESCE(sum(stats.seq_scan), 0)::bigint AS seq_scans_total,
+               COALESCE(sum(stats.idx_scan), 0)::bigint AS idx_scans_total
         FROM (
           VALUES
             ('autonomous_cycle_shadow_decisions'),
             ('broker_events'),
+            ('broker_order_tails'),
+            ('execution_controller_blob_sources'),
             ('execution_controller_observations'),
             ('intraday_candidate_observations'),
             ('jev_evaluation_requests'),
             ('streaming_snapshot_references')
         ) AS expected(table_name)
+        LEFT JOIN pg_catalog.pg_class AS parent
+          ON parent.relname = expected.table_name
+         AND parent.relnamespace = 'public'::regnamespace
+         AND parent.relkind IN ('r', 'p')
+        LEFT JOIN LATERAL (
+          SELECT pt.relid
+          FROM pg_catalog.pg_partition_tree(parent.oid) AS pt
+          WHERE parent.relkind = 'p' AND pt.isleaf
+          UNION ALL
+          SELECT parent.oid AS relid
+          WHERE parent.relkind = 'r'
+        ) AS leaf ON parent.oid IS NOT NULL
         LEFT JOIN pg_catalog.pg_stat_user_tables AS stats
-          ON stats.schemaname = 'public' AND stats.relname = expected.table_name
+          ON stats.relid = leaf.relid
+        GROUP BY expected.table_name
         ORDER BY expected.table_name
       metrics:
         - table_name:
