@@ -765,23 +765,23 @@ export const makeCaptureLeaseStore = (
               AND NOT EXISTS (
                 SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
                 WHERE intent.account_id = ${accountId}
-                  AND mutation.occurred_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+                  AND mutation.occurred_at >= broker_observations.notification_fence_at - ${mutationConsistencyDelayMs} * interval '1 millisecond'
                   AND NOT ${readOnlyTerminalSubmitRecovery(sql)}
               )
               AND NOT EXISTS (
                 SELECT 1 FROM jev_be30_commands
                 WHERE account_id = ${accountId}
-                  AND admitted_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+                  AND admitted_at >= broker_observations.notification_fence_at - ${mutationConsistencyDelayMs} * interval '1 millisecond'
               )
               AND NOT EXISTS (
                 SELECT 1 FROM native_protection_cancel_commands
                 WHERE account_id = ${accountId}
-                  AND requested_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+                  AND requested_at >= broker_observations.notification_fence_at - ${mutationConsistencyDelayMs} * interval '1 millisecond'
               )
               AND NOT EXISTS (
                 SELECT 1 FROM native_protection_cancel_receipts
                 WHERE account_id = ${accountId}
-                  AND observed_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+                  AND observed_at >= broker_observations.notification_fence_at - ${mutationConsistencyDelayMs} * interval '1 millisecond'
               )
           ) AS covered
         `.pipe(
