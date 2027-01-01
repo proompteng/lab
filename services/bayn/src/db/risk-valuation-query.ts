@@ -41,12 +41,12 @@ export const sessionDrawdownQuery = (
     first === undefined
       ? sql`NULL::numeric`
       : sql`CASE WHEN ${day} = ${first.date}::date THEN ${first.dayStartEquityMicros}::numeric END`
-  return sql`
+  const fallback = sql`
     SELECT CASE WHEN count(*) > 0 THEN jsonb_build_object(
       'highWaterEquityMicros', max(high_water)::text,
       'maxDrawdownBpsFloor', max(CASE WHEN equity_micros <= 0 THEN 10000
         ELSE div((high_water - equity_micros) * 10000, high_water) END)
-    ) END AS session_drawdown
+    ) END
     FROM (
       SELECT equity_micros, greatest(${opening}, max(equity_micros) OVER (
         ORDER BY as_of, valuation_id COLLATE "C" ROWS UNBOUNDED PRECEDING
@@ -56,6 +56,26 @@ export const sessionDrawdownQuery = (
         AND (as_of AT TIME ZONE 'America/New_York')::date = ${day}
         AND as_of <= ${observedAt}::timestamptz
     ) AS marks
+  `
+  if (first !== undefined) {
+    return sql`SELECT (${fallback}) AS session_drawdown`
+  }
+  return sql`
+    SELECT COALESCE(
+      (
+        SELECT jsonb_build_object(
+          'highWaterEquityMicros', summary.high_water_equity_micros::text,
+          'maxDrawdownBpsFloor', summary.max_drawdown_bps_floor
+        )
+        FROM valuation_session_drawdowns AS summary
+        WHERE to_regclass('pg_temp.valuations') IS NULL
+          AND summary.account_id = ${accountId}
+          AND summary.trading_date = ${day}
+          AND NOT summary.out_of_order
+          AND summary.max_as_of <= ${observedAt}::timestamptz
+      ),
+      (${fallback})
+    ) AS session_drawdown
   `
 }
 

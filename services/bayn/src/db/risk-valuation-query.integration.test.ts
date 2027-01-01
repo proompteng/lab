@@ -118,6 +118,7 @@ describePostgres('native risk valuation index coverage', () => {
               valuation_id text PRIMARY KEY, account_id text NOT NULL, as_of timestamptz NOT NULL,
               equity_micros numeric NOT NULL
             ) ON COMMIT DROP`
+            yield* createUnprojectedCloseMetadata(sql)
             yield* sql`INSERT INTO valuations
               SELECT md5(i::text), 'fixture-account',
                 '2026-01-01T00:00Z'::timestamptz + i * interval '1 minute', 100
@@ -260,6 +261,7 @@ describePostgres('native risk valuation index coverage', () => {
           valuation_id text PRIMARY KEY, account_id text NOT NULL, as_of timestamptz NOT NULL,
           equity_micros numeric NOT NULL
         ) ON COMMIT DROP`
+            yield* createUnprojectedCloseMetadata(sql)
             yield* sql`INSERT INTO valuations VALUES
           ('prior', 'paper', '2026-12-29T04:59Z', 999999999999),
           ('open', 'paper', '2026-12-29T14:30Z', 100000000000),
@@ -1273,6 +1275,7 @@ describePostgres('native risk valuation index coverage', () => {
               valuation_id text PRIMARY KEY, account_id text NOT NULL, as_of timestamptz NOT NULL,
               equity_micros numeric NOT NULL
             ) ON COMMIT DROP`
+            yield* createUnprojectedCloseMetadata(sql)
             yield* sql`CREATE TEMP TABLE accounting_transactions (
               account_id text NOT NULL, occurred_at timestamptz NOT NULL, notional_micros numeric NOT NULL
             ) ON COMMIT DROP`

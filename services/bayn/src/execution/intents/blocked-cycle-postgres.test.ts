@@ -92,28 +92,27 @@ describe('blocked-cycle postgres metadata v3 detoast avoidance', () => {
     expect(terminalizeSql).toContain('COALESCE(meta.mode,')
     expect(terminalizeSql).toContain('COALESCE(meta.authority_generation_hash,')
 
-    expect(settleSql).toContain(
-      'WHEN meta.metadata_version >= 3 THEN COALESCE(meta.target_plan_intent_targets_empty, false)',
-    )
-    expect(settleSql).toContain('WHEN meta.metadata_version >= 3 THEN meta.bindings_cycle_id = cycle.cycle_id')
-    expect(settleSql).toContain(
-      'WHEN meta.metadata_version >= 3 THEN meta.bindings_qualification_run_id = cycle.qualification_run_id',
-    )
-    expect(settleSql).toContain(
-      'WHEN meta.metadata_version >= 3 THEN meta.bindings_strategy_protocol_hash = cycle.strategy_protocol_hash',
-    )
-    expect(settleSql).toContain('WHEN meta.metadata_version >= 3 THEN meta.bindings_snapshot_id = cycle.snapshot_id')
-    expect(settleSql).toContain(
-      'WHEN meta.metadata_version >= 3 THEN meta.submission_cutoff_at = cycle.submission_cutoff_at',
-    )
-    // Only the two unbound lookups can use the expression index over the full decision history.
-    const rawAuthMatches = settleSql!.match(/decision\.document #>> '\{bindings,authorityGenerationHash\}'/g) ?? []
-    const metaAuthMatches = settleSql!.match(/meta\.authority_generation_hash,/g) ?? []
-    const indexedLookups =
+    expect(settleSql).toContain('AND meta.authority_generation_hash = generation.generation_hash')
+    expect(settleSql).toContain('AND meta.metadata_version >= 3')
+    expect(settleSql).toContain('AND COALESCE(meta.target_plan_intent_targets_empty, false)')
+    expect(settleSql).toContain('AND meta.bindings_cycle_id = cycle.cycle_id')
+    expect(settleSql).toContain('AND meta.bindings_qualification_run_id = cycle.qualification_run_id')
+    expect(settleSql).toContain('AND meta.bindings_strategy_protocol_hash = cycle.strategy_protocol_hash')
+    expect(settleSql).toContain('AND meta.bindings_snapshot_id = cycle.snapshot_id')
+    expect(settleSql).toContain('AND meta.submission_cutoff_at = cycle.submission_cutoff_at')
+    // Bound cycles split into index-driven metadata probes and expression-indexed legacy fallbacks;
+    // unbound lookups retain their expression index probes over decision history.
+    expect(settleSql).not.toContain('COALESCE(\n              meta.authority_generation_hash,')
+    const metaIndexProbes =
+      settleSql!.split('AND meta.authority_generation_hash = generation.generation_hash').length - 1
+    const rawBoundIndexProbes =
+      settleSql!.split("ON decision.document #>> '{bindings,authorityGenerationHash}' = generation.generation_hash")
+        .length - 1
+    const indexedUnboundLookups =
       settleSql!.split("WHERE decision.document #>> '{bindings,authorityGenerationHash}' = generation.generation_hash")
         .length - 1
-    expect(rawAuthMatches).toHaveLength(5)
-    expect(metaAuthMatches).toHaveLength(3)
-    expect(indexedLookups).toBe(2)
+    expect(metaIndexProbes).toBe(3)
+    expect(rawBoundIndexProbes).toBe(3)
+    expect(indexedUnboundLookups).toBe(2)
   })
 })
