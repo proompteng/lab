@@ -2,19 +2,37 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import { gzipSync } from 'node:zlib'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
-import { ConfigProvider, DateTime, Effect, Exit, Layer, ManagedRuntime, Redacted, Result } from 'effect'
+import {
+  ConfigProvider,
+  DateTime,
+  Effect,
+  Exit,
+  FileSystem,
+  Layer,
+  ManagedRuntime,
+  Path,
+  Redacted,
+  Result,
+} from 'effect'
 
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { nativeArrivalExportFixture } from '../intraday-replay/native-arrival-export.test-support'
+import {
+  openBacktestSource,
+  validateBacktestSourceManifest,
+  validateBacktestSourceReceipt,
+} from '../intraday-replay/source'
 import { verifyOriginalMarketArrivalPayload, type OriginalMarketArrivalV2 } from '../market-data/streaming/historical'
 import {
   makeNativeArrivalChunk,
+  nativeArrival,
   nativeArrivalCaptureId,
   type NativeArrivalChunk,
   type NativeArrivalChunkHeaderV1,
   type NativeArrivalEpoch,
 } from '../market-data/streaming/native-arrival'
+import { CaptureDisposition } from '../market-data/streaming/transport-evidence'
 import { createS3SigV4Client, type S3SigV4Client } from '../storage/s3-sigv4'
 import { startMockS3Server, type MockS3Server } from '../storage/mock-s3-server.test-support'
 import { preparedAlphaRegistrationFixture } from '../system-assessment/prepared-alpha-registration.test-support'
@@ -671,6 +689,111 @@ describePostgres('PostgreSQL native arrival cold archive receipts and gated purg
           yield* sql`SELECT count(*)::int AS count FROM public.native_arrival_chunks WHERE capture_id = ${cliEpoch.epoch.captureId}`,
         ).toEqual([{ count: 0 }])
         expect(yield* readNativeArrivalArchiveReceipt(sql, cliEpoch.epoch.captureId)).not.toBeNull()
+      }),
+    )
+  }, 30_000)
+
+  test('archives and purges sealed epochs containing valid Kafka tombstones without weakening replay openBacktestSource()', async () => {
+    const tombstoneBase = buildEpochVariant('tombstone-sealed', 2)
+    const lastNormal = tombstoneBase.records.at(-1)
+    if (lastNormal === undefined) throw new Error('Expected non-empty fixture records')
+
+    // Append a valid terminal Kafka tombstone record exactly as market-data/streaming/kafka.ts observes before sealing.
+    const tombstoneRecord = nativeArrival(tombstoneBase.epoch, {
+      record: {
+        topic: lastNormal.record.topic,
+        partition: lastNormal.record.partition,
+        offset: String(BigInt(lastNormal.record.offset) + 1n),
+        timestampMs: lastNormal.availableAtMs + 1,
+        leaderEpoch: 0,
+        value: '',
+        tombstone: true,
+        rawValue: null,
+        rawByteLength: null,
+        rawValueSha256: null,
+      },
+      availableAtMs: lastNormal.availableAtMs + 1,
+      consumerSequence: lastNormal.receipt.consumerSequence + 1,
+      projectionSequence: lastNormal.receipt.projectionSequence,
+      disposition: CaptureDisposition.Rejected,
+      assignmentInvalidated: false,
+    })
+    const allRecords = [...tombstoneBase.records, tombstoneRecord]
+    const split = Math.ceil(tombstoneBase.records.length / 2)
+    const chunk0 = Result.getOrThrow(makeNativeArrivalChunk(tombstoneBase.epoch, 0, null, allRecords.slice(0, split)))
+    const chunk1 = Result.getOrThrow(
+      makeNativeArrivalChunk(tombstoneBase.epoch, 1, chunk0.contentHash, allRecords.slice(split)),
+    )
+    const tombstoneChunks = [chunk0, chunk1]
+
+    // Seed a second normal epoch right after it to prove sequential CLI archiving is not blocked by tombstone epochs.
+    const subsequentEpoch = buildEpochVariant('after-tombstone', 2)
+
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* seedSealedEpoch(sql, tombstoneBase.epoch, tombstoneChunks, allRecords.length)
+        yield* seedSealedEpoch(sql, subsequentEpoch.epoch, subsequentEpoch.v2Chunks, subsequentEpoch.records.length)
+
+        const envConfig = ConfigProvider.fromUnknown({
+          BAYN_POSTGRES_URL: database.url,
+          BAYN_POSTGRES_TLS: 'false',
+          BAYN_COLD_ARCHIVE_S3_ENDPOINT: mockS3.endpoint,
+          BAYN_COLD_ARCHIVE_S3_BUCKET: bucket,
+          BAYN_COLD_ARCHIVE_S3_REGION: 'us-east-1',
+          BAYN_COLD_ARCHIVE_S3_ACCESS_KEY_ID: accessKeyId,
+          BAYN_COLD_ARCHIVE_S3_SECRET_ACCESS_KEY: secretAccessKey,
+        })
+
+        // Sequential CLI run archives AND purges BOTH the tombstone epoch and the subsequent epoch cleanly!
+        yield* runArchiveNativeArrivalsCommand(['--min-age-days', '0', '--apply', '--purge', '--batch-size', '1']).pipe(
+          Effect.provideService(ConfigProvider.ConfigProvider, envConfig),
+        )
+
+        const tombstoneReceipt = yield* readNativeArrivalArchiveReceipt(sql, tombstoneBase.epoch.captureId)
+        const subsequentReceipt = yield* readNativeArrivalArchiveReceipt(sql, subsequentEpoch.epoch.captureId)
+        expect(tombstoneReceipt).not.toBeNull()
+        expect(subsequentReceipt).not.toBeNull()
+        expect(
+          yield* sql`SELECT count(*)::int AS count FROM public.native_arrival_chunks WHERE capture_id IN (${tombstoneBase.epoch.captureId}, ${subsequentEpoch.epoch.captureId})`,
+        ).toEqual([{ count: 0 }])
+
+        // Prove replay eligibility in openBacktestSource() STILL strictly rejects the archived tombstone file!
+        const baseKey = `native-arrival/v1/${tombstoneBase.epoch.captureId}`
+        const storedArrivals = mockS3.objects.get(`${baseKey}/arrivals.ndjson.zst`)
+        const storedSource = mockS3.objects.get(`${baseKey}/source.json`)
+        const storedReceipt = mockS3.objects.get(`${baseKey}/source-receipt.json`)
+        expect(storedArrivals).toBeDefined()
+        expect(storedSource).toBeDefined()
+        expect(storedReceipt).toBeDefined()
+
+        const replayExit = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem
+            const path = yield* Path.Path
+            const tmp = yield* fs.makeTempDirectoryScoped({ prefix: 'bayn-tombstone-replay-check-' })
+            const arrivalsFilePath = path.join(tmp, 'arrivals.ndjson.zst')
+            yield* fs.writeFile(arrivalsFilePath, storedArrivals!.bytes)
+            const sourceManifest = yield* Effect.fromResult(
+              validateBacktestSourceManifest(JSON.parse(new TextDecoder().decode(storedSource!.bytes))),
+            )
+            const receiptText = new TextDecoder().decode(storedReceipt!.bytes)
+            const validatedReceipt = yield* Effect.fromResult(
+              validateBacktestSourceReceipt(receiptText, sha256(receiptText)),
+            )
+            return yield* Effect.exit(
+              openBacktestSource(
+                arrivalsFilePath,
+                sourceManifest,
+                sourceManifest.deliveryModel.schemaVersion === 'bayn.original-capture-arrivals.v1'
+                  ? sourceManifest.deliveryModel.exportManifestHash
+                  : sha256('unused'),
+                validatedReceipt,
+              ),
+            )
+          }),
+        )
+        expect(Exit.isFailure(replayExit)).toBe(true)
       }),
     )
   }, 30_000)

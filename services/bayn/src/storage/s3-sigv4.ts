@@ -816,59 +816,76 @@ export const createS3SigV4Client = (config: S3SigV4Config): S3SigV4Client => {
     let queuedBytes = 0
     let done = false
 
-    while (!done && queuedBytes <= multipartThresholdBytes) {
-      const next = await iterator.next()
-      if (next.done === true) {
-        done = true
-        break
-      }
-      if (next.value.byteLength > 0) {
-        queued.push(next.value)
-        queuedBytes += next.value.byteLength
+    const closeIterator = async (): Promise<void> => {
+      if (done) return
+      done = true
+      try {
+        await iterator.return?.()
+      } catch {
+        // Best-effort cleanup so iterator close errors never mask the primary upload result or error.
       }
     }
 
-    if (done) {
-      return putSinglePart({
-        key: validKey,
-        bytes: concatChunks(queued, queuedBytes),
-        contentType: input.contentType,
-        ifNoneMatch: input.ifNoneMatch,
-        signal: input.signal,
-      })
-    }
-
-    async function* streamParts(): AsyncIterable<Uint8Array<ArrayBuffer>> {
-      let bufferedBytes = queuedBytes
-      while (bufferedBytes >= multipartPartSizeBytes) {
-        const { taken, remainingBytes } = takeFromBuffer(queued, multipartPartSizeBytes)
-        bufferedBytes = remainingBytes
-        yield taken
-      }
-      for (;;) {
+    try {
+      while (!done && queuedBytes <= multipartThresholdBytes) {
         const next = await iterator.next()
-        if (next.done === true) break
-        if (next.value.byteLength === 0) continue
-        queued.push(next.value)
-        bufferedBytes += next.value.byteLength
+        if (next.done === true) {
+          done = true
+          break
+        }
+        if (next.value.byteLength > 0) {
+          queued.push(next.value)
+          queuedBytes += next.value.byteLength
+        }
+      }
+
+      if (done) {
+        return await putSinglePart({
+          key: validKey,
+          bytes: concatChunks(queued, queuedBytes),
+          contentType: input.contentType,
+          ifNoneMatch: input.ifNoneMatch,
+          signal: input.signal,
+        })
+      }
+
+      async function* streamParts(): AsyncIterable<Uint8Array<ArrayBuffer>> {
+        let bufferedBytes = queuedBytes
         while (bufferedBytes >= multipartPartSizeBytes) {
           const { taken, remainingBytes } = takeFromBuffer(queued, multipartPartSizeBytes)
           bufferedBytes = remainingBytes
           yield taken
         }
+        for (;;) {
+          const next = await iterator.next()
+          if (next.done === true) {
+            done = true
+            break
+          }
+          if (next.value.byteLength === 0) continue
+          queued.push(next.value)
+          bufferedBytes += next.value.byteLength
+          while (bufferedBytes >= multipartPartSizeBytes) {
+            const { taken, remainingBytes } = takeFromBuffer(queued, multipartPartSizeBytes)
+            bufferedBytes = remainingBytes
+            yield taken
+          }
+        }
+        if (bufferedBytes > 0) {
+          yield concatChunks(queued, bufferedBytes)
+        }
       }
-      if (bufferedBytes > 0) {
-        yield concatChunks(queued, bufferedBytes)
-      }
-    }
 
-    return putMultipart({
-      key: validKey,
-      parts: streamParts(),
-      contentType: input.contentType,
-      ifNoneMatch: input.ifNoneMatch,
-      signal: input.signal,
-    })
+      return await putMultipart({
+        key: validKey,
+        parts: streamParts(),
+        contentType: input.contentType,
+        ifNoneMatch: input.ifNoneMatch,
+        signal: input.signal,
+      })
+    } finally {
+      await closeIterator()
+    }
   }
 
   const getObjectStreamAndHash: S3SigV4Client['getObjectStreamAndHash'] = async ({ key, signal }) => {

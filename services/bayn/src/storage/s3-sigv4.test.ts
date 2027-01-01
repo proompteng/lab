@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { createReadStream, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -235,6 +235,116 @@ describe('Zero-dependency Node+Bun AWS SigV4 path-style S3 client', () => {
     expect(server.objects.has(failingKey)).toBe(false)
   })
 
+  test('closes source ReadStream fd on early multipart exit (PRECONDITION_FAILED and mid-upload error)', async () => {
+    const bucket = 'bayn-cold-archive'
+    const accessKeyId = 'BAYNTESTACCESSKEY005'
+    const secretAccessKey = 'super-secret-fd-cleanup-key-555'
+    server = await startMockS3Server({ bucket, accessKeyId, secretAccessKey })
+
+    const client = createS3SigV4Client({
+      endpoint: server.endpoint,
+      bucket,
+      accessKeyId,
+      secretAccessKey,
+      multipartThresholdBytes: 32 * 1024,
+      multipartPartSizeBytes: 16 * 1024,
+    })
+
+    const tempDir = mkdtempSync(join(tmpdir(), 'bayn-s3-fd-close-'))
+    const filePath = join(tempDir, 'payload.zst')
+    const waitClosed = (stream: ReturnType<typeof createReadStream>) =>
+      stream.closed
+        ? Promise.resolve()
+        : new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('ReadStream did not emit close')), 2_000)
+            stream.once('close', () => {
+              clearTimeout(timer)
+              resolve()
+            })
+          })
+
+    try {
+      const payload = Buffer.alloc(96 * 1024, 0xab)
+      writeFileSync(filePath, payload)
+
+      const existingKey = 'native-arrival/v1/fd-cleanup/existing.zst'
+      await client.putObject({ key: existingKey, body: payload, contentType: 'application/zstd', ifNoneMatch: '*' })
+
+      // 1. Pre-existing object triggers PRECONDITION_FAILED before streaming parts -> ReadStream must close cleanly.
+      const stream412 = createReadStream(filePath, { highWaterMark: 8 * 1024 })
+      let err412: unknown
+      try {
+        await client.putObject({
+          key: existingKey,
+          body: stream412,
+          contentType: 'application/zstd',
+          ifNoneMatch: '*',
+        })
+      } catch (error) {
+        err412 = error
+      }
+      expect(err412).toMatchObject({ _tag: 'S3SigV4Error', code: 'PRECONDITION_FAILED', status: 412 })
+      await waitClosed(stream412)
+      expect(stream412.destroyed).toBe(true)
+      expect(stream412.closed).toBe(true)
+
+      // 2. Mid-upload HTTP 500 on part 2 -> ReadStream must close cleanly and multipart upload must abort.
+      const failingKey = 'native-arrival/v1/fd-cleanup/failing.zst'
+      server.failPartUpload = ({ partNumber }) => (partNumber === 2 ? 500 : null)
+      const stream500 = createReadStream(filePath, { highWaterMark: 8 * 1024 })
+      let err500: unknown
+      try {
+        await client.putObject({
+          key: failingKey,
+          body: stream500,
+          contentType: 'application/zstd',
+        })
+      } catch (error) {
+        err500 = error
+      }
+      server.failPartUpload = null
+      expect(err500).toMatchObject({ _tag: 'S3SigV4Error', code: 'HTTP_ERROR', status: 500 })
+      await waitClosed(stream500)
+      expect(stream500.destroyed).toBe(true)
+      expect(stream500.closed).toBe(true)
+      expect(server.activeMultipartUploads.size).toBe(0)
+      expect(server.abortedUploadIds.size).toBe(1)
+
+      // 3. Iterator return() throwing during cleanup must not swallow the original PRECONDITION_FAILED error.
+      let returnCalled = false
+      const throwingIterable: AsyncIterable<Uint8Array> = {
+        [Symbol.asyncIterator]() {
+          let emitted = 0
+          return {
+            async next() {
+              if (emitted++ < 6) return { done: false, value: new Uint8Array(16 * 1024) }
+              return { done: true, value: undefined }
+            },
+            async return() {
+              returnCalled = true
+              throw new Error('iterator close failure')
+            },
+          }
+        },
+      }
+      let errMaskedCheck: unknown
+      try {
+        await client.putObject({
+          key: existingKey,
+          body: throwingIterable,
+          contentType: 'application/zstd',
+          ifNoneMatch: '*',
+        })
+      } catch (error) {
+        errMaskedCheck = error
+      }
+      expect(returnCalled).toBe(true)
+      expect(errMaskedCheck).toMatchObject({ _tag: 'S3SigV4Error', code: 'PRECONDITION_FAILED', status: 412 })
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
   test('fails closed on corrupted/truncated reads and never leaks secretAccessKey or Authorization header', async () => {
     const bucket = 'bayn-cold-archive'
     const accessKeyId = 'BAYNTESTACCESSKEY003'
@@ -306,6 +416,7 @@ describe('Zero-dependency Node+Bun AWS SigV4 path-style S3 client', () => {
     const accessKeyId = 'BAYNNODETESTKEY004'
     const secretAccessKey = 'node-runtime-parity-secret-key-42'
     server = await startMockS3Server({ bucket, accessKeyId, secretAccessKey })
+    server.failPartUpload = ({ key, partNumber }) => (key === 'node/fail-part2.zst' && partNumber === 2 ? 500 : null)
 
     const tempDir = mkdtempSync(join(tmpdir(), 'bayn-s3-sigv4-node-'))
     try {
@@ -324,6 +435,8 @@ describe('Zero-dependency Node+Bun AWS SigV4 path-style S3 client', () => {
           '-e',
           `import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { createReadStream, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 const { createS3SigV4Client, S3SigV4Error } = await import(pathToFileURL(process.argv[1]).href);
 const client = createS3SigV4Client({
@@ -359,12 +472,43 @@ assert.equal(putLarge.partCount, 4);
 const readLarge = await client.getObjectStreamAndHash({ key: 'node/large.zst' });
 assert.equal(readLarge.sha256, createHash('sha256').update(large).digest('hex'));
 assert.equal(readLarge.bytes, large.byteLength);
-process.stdout.write(JSON.stringify({ ok: true, smallSha: readSmall.sha256, largeSha: readLarge.sha256, parts: putLarge.partCount }));`,
+
+const waitClosed = (stream, label) => stream.closed ? Promise.resolve() : new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error('Node ReadStream did not close on ' + label)), 2000);
+  stream.once('close', () => { clearTimeout(timer); resolve(); });
+});
+
+// Verify real fs.createReadStream fd is closed on early multipart PRECONDITION_FAILED AND mid-upload 500 in Node v24.
+const stagingFile = join(process.argv[6], 'node-large.zst');
+writeFileSync(stagingFile, large);
+
+const stream412 = createReadStream(stagingFile, { highWaterMark: 16 * 1024 });
+const closed412 = waitClosed(stream412, '412');
+await assert.rejects(
+  () => client.putObject({ key: 'node/large.zst', body: stream412, contentType: 'application/zstd', ifNoneMatch: '*' }),
+  (err) => err instanceof S3SigV4Error && err.code === 'PRECONDITION_FAILED' && err.status === 412,
+);
+await closed412;
+assert.equal(stream412.destroyed, true);
+assert.equal(stream412.closed, true);
+
+const stream500 = createReadStream(stagingFile, { highWaterMark: 16 * 1024 });
+const closed500 = waitClosed(stream500, '500');
+await assert.rejects(
+  () => client.putObject({ key: 'node/fail-part2.zst', body: stream500, contentType: 'application/zstd' }),
+  (err) => err instanceof S3SigV4Error && err.code === 'HTTP_ERROR' && err.status === 500,
+);
+await closed500;
+assert.equal(stream500.destroyed, true);
+assert.equal(stream500.closed, true);
+
+process.stdout.write(JSON.stringify({ ok: true, smallSha: readSmall.sha256, largeSha: readLarge.sha256, parts: putLarge.partCount, stream412Closed: stream412.closed, stream500Closed: stream500.closed }));`,
           modulePath,
           server.endpoint,
           bucket,
           accessKeyId,
           secretAccessKey,
+          tempDir,
         ],
         { stdout: 'pipe', stderr: 'pipe' },
       )
@@ -375,9 +519,18 @@ process.stdout.write(JSON.stringify({ ok: true, smallSha: readSmall.sha256, larg
         new Response(proc.stderr).text(),
       ])
       expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: '' })
-      const parsed = JSON.parse(stdout) as { readonly ok: boolean; readonly parts: number }
+      const parsed = JSON.parse(stdout) as {
+        readonly ok: boolean
+        readonly parts: number
+        readonly stream412Closed: boolean
+        readonly stream500Closed: boolean
+      }
       expect(parsed.ok).toBe(true)
       expect(parsed.parts).toBe(4)
+      expect(parsed.stream412Closed).toBe(true)
+      expect(parsed.stream500Closed).toBe(true)
+      expect(server.abortedUploadIds.size).toBe(1)
+      expect(server.activeMultipartUploads.size).toBe(0)
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
     }
