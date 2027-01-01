@@ -33,7 +33,7 @@ import { makeNativeArrivalStore, streamNativeArrivalChunkPage, readNativeArrival
 import { nativeArrivalPostgresFailure } from './native-arrival-postgres.test-support'
 import { PostgresClientLive } from './postgres-client'
 import { PostgresMigrationsLive, postgresMigrations } from './postgres-migrations'
-import { readValuationQuotes } from '../system-assessment/valuation-quotes'
+import { acquireValuationQuotes } from '../system-assessment/valuation-quotes'
 import { registrationFixture } from '../system-assessment/fixtures.test-support'
 import { resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
 
@@ -188,10 +188,10 @@ describePostgres('PostgreSQL native arrival retention', () => {
         const beforeFrontier = new Date(1_002).toISOString()
         const equalFrontier = new Date(1_004).toISOString()
         const afterFrontier = new Date(1_005).toISOString()
-        const quotes = yield* readValuationQuotes(
+        const quotes = yield* (yield* acquireValuationQuotes(
           definition,
           [beforeFrontier, equalFrontier, afterFrontier].map((at) => ({ at, symbols: ['BTC/USD'] })),
-        )
+        )).verify
         expect(quotes.get(beforeFrontier)?.get('BTC/USD')?.value.bidPrice).toBe(100)
         expect(quotes.get(beforeFrontier)?.get('BTC/USD')?.source.frontier).toEqual({
           chunk: prefix.contentHash,
@@ -251,10 +251,13 @@ describePostgres('PostgreSQL native arrival retention', () => {
           parametersHash: epoch.build.strategyParameterHash,
         }
         const coveredMark = new Date(1_002).toISOString()
-        const covered = yield* readValuationQuotes(definition, [{ at: coveredMark, symbols: ['BTC/USD'] }])
+        const covered = yield* (yield* acquireValuationQuotes(definition, [{ at: coveredMark, symbols: ['BTC/USD'] }]))
+          .verify
         expect(covered.get(coveredMark)?.get('BTC/USD')?.value.bidPrice).toBe(100)
         const unreachedForeign = yield* Effect.exit(
-          readValuationQuotes(definition, [{ at: new Date(1_006).toISOString(), symbols: ['BTC/USD'] }]),
+          acquireValuationQuotes(definition, [{ at: new Date(1_006).toISOString(), symbols: ['BTC/USD'] }]).pipe(
+            Effect.flatMap((snapshot) => snapshot.verify),
+          ),
         )
         expect(Exit.isFailure(unreachedForeign)).toBe(true)
       }),

@@ -3,14 +3,10 @@ import { PgClient } from '@effect/sql-pg'
 import { Config, ConfigProvider, Effect, Layer, Logger, Option, Result, Schema, Stdio, Stream } from 'effect'
 
 import { PostgresClientLive, PostgresTlsServerNameSchema } from './db/postgres-client'
-import { readNativeArrivalEpoch, streamNativeArrivalChunkPage } from './db/native-arrival-postgres'
+import { readNativeArrivalEpoch } from './db/native-arrival-postgres'
+import { resolveNativeArrivalChunks } from './db/native-arrival-archive'
 import { exportNativeArrivalPrefix } from './intraday-replay/native-arrival-export'
 import { ReplaySourceFailure } from './intraday-replay/source'
-import type {
-  NativeArrivalCaptureError,
-  NativeArrivalChunk,
-  NativeArrivalEpoch,
-} from './market-data/streaming/native-arrival'
 import { NonNegativeIntegerSchema, Sha256Schema, StrictNonEmptyStringSchema } from './schemas'
 
 export const nativeArrivalExportUsage =
@@ -49,31 +45,6 @@ export const parseNativeArrivalExportArgs = (
   return Result.succeed({ _tag: 'Export', captureId, throughOrdinal: Number(ordinal), outputPath } as const)
 }
 
-const prefixChunks = (
-  sql: PgClient.PgClient,
-  epoch: NativeArrivalEpoch,
-  throughOrdinal: number,
-  after = -1,
-): Stream.Stream<NativeArrivalChunk, NativeArrivalCaptureError> =>
-  Stream.suspend(() => {
-    let lastOrdinal = after
-    return streamNativeArrivalChunkPage(sql, epoch, after).pipe(
-      Stream.take(throughOrdinal - after),
-      Stream.tap((chunk) =>
-        Effect.sync(() => {
-          lastOrdinal = chunk.header.ordinal
-        }),
-      ),
-      Stream.concat(
-        Stream.suspend(() =>
-          lastOrdinal === after || lastOrdinal >= throughOrdinal
-            ? Stream.empty
-            : prefixChunks(sql, epoch, throughOrdinal, lastOrdinal),
-        ),
-      ),
-    )
-  })
-
 const print = (value: string) =>
   Effect.gen(function* () {
     const stdio = yield* Stdio.Stdio
@@ -107,7 +78,10 @@ export const runNativeArrivalExportCommand = (args: readonly string[]) =>
       Effect.provide(reader),
     )
     const chunks = Stream.unwrap(
-      Effect.map(PgClient.PgClient, (sql) => prefixChunks(sql, epoch, command.throughOrdinal)),
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        return (yield* resolveNativeArrivalChunks(sql, epoch, { throughOrdinal: command.throughOrdinal })).chunks
+      }),
     ).pipe(Stream.provide(reader))
     // Stream.provide closes the archive pool at EOF, before whole-file validation and receipt publication.
     const result = yield* exportNativeArrivalPrefix({

@@ -11,7 +11,6 @@ import {
   hasRemainingNativeArrivalCaptureWindows,
   nextNativeArrivalCaptureWindow,
   parseNativeArrivalCaptureWindows,
-  resolveNativeArrivalCaptureWindows,
   validateNativeArrivalCaptureWindows,
 } from './native-arrival-schedule'
 
@@ -49,8 +48,7 @@ test('parses strictly ordered disjoint bounded UTC windows and enforces exact ha
     { startAt: '2026-12-14T12:45:00.000Z', until: '2026-12-14T22:05:00.000Z' },
     { startAt: '2026-12-15T12:45:00.000Z', until: '2026-12-15T22:05:00.000Z' },
   ])
-  const resolved = Result.getOrThrow(resolveNativeArrivalCaptureWindows({ windows: parsed }))
-  if (resolved === undefined) throw new Error('Expected resolved capture windows')
+  const resolved = Result.getOrThrow(validateNativeArrivalCaptureWindows(parsed))
 
   const day1Start = Date.parse('2026-12-14T12:45:00.000Z')
   const day1End = Date.parse('2026-12-14T22:05:00.000Z')
@@ -77,7 +75,7 @@ test('parses strictly ordered disjoint bounded UTC windows and enforces exact ha
   expect(hasRemainingNativeArrivalCaptureWindows(resolved, day2End)).toBe(false)
 })
 
-test('rejects continuous multi-day dumps, overlapping/adjacent windows, malformed instants, and boundary conflicts', () => {
+test('rejects continuous multi-day dumps, overlapping or adjacent windows, and malformed instants', () => {
   for (const invalid of [
     '',
     '   ',
@@ -103,15 +101,6 @@ test('rejects continuous multi-day dumps, overlapping/adjacent windows, malforme
   }
 
   expect(Result.isFailure(validateNativeArrivalCaptureWindows([]))).toBe(true)
-  expect(
-    Result.isFailure(
-      resolveNativeArrivalCaptureWindows({
-        until: '2026-12-10T22:05:00.000Z',
-        windows: [{ startAt: '2026-12-14T12:45:00.000Z', until: '2026-12-14T22:05:00.000Z' }],
-      }),
-    ),
-  ).toBe(true)
-
   // Generic window schedule supports arbitrary shorter extended early closes (not hardcoded to 22:05Z).
   const customShortClose = Result.getOrThrow(
     normalizeMarketCalendarResult(
@@ -182,8 +171,7 @@ test('PAPER execution-controller GitOps windows match Bayn native calendar bound
     .filter(Boolean)
     .join(' ')
   const configured = Result.getOrThrow(parseNativeArrivalCaptureWindows(configuredRaw))
-  const resolved = Result.getOrThrow(resolveNativeArrivalCaptureWindows({ windows: configured }))
-  if (resolved === undefined) throw new Error('Expected resolved windows')
+  const resolved = Result.getOrThrow(validateNativeArrivalCaptureWindows(configured))
 
   // Window 0 explicitly preserves the Dec 10 pilot cutoff at 2026-12-10T22:05:00.000Z.
   expect(configured[0]).toEqual({

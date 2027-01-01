@@ -103,12 +103,15 @@ describePostgres('read-only native prefix command lifecycle', () => {
           ),
           Effect.provideService(FileSystem.FileSystem, {
             ...fs,
-            makeTempFileScoped: (options) =>
+            makeTempFileScoped: () => Effect.die('Export verification cannot stage a second full copy'),
+            open: (path, options) =>
               Effect.gen(function* () {
-                yield* noArchiveConnections
-                expect(yield* fs.exists(`${outputPath}/source-receipt.json`)).toBe(false)
-                validations++
-                return yield* fs.makeTempFileScoped(options)
+                if (path === `${outputPath}/arrivals.ndjson.zst` && options?.flag === 'r') {
+                  yield* noArchiveConnections
+                  expect(yield* fs.exists(`${outputPath}/source-receipt.json`)).toBe(false)
+                  validations++
+                }
+                return yield* fs.open(path, options)
               }),
           }),
         )
