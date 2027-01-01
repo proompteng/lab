@@ -21,7 +21,13 @@ import {
   kafkaBootstrapComplete,
   type KafkaPartitionPosition,
 } from './bootstrap'
-import { advanceHistoricalMarketCursor, createHistoricalMarketCursor, type HistoricalMarketCursor } from './historical'
+import {
+  advanceHistoricalMarketCursor,
+  createHistoricalMarketCursor,
+  verifyOriginalMarketArrivalPayload,
+  type HistoricalMarketCursor,
+  type OriginalMarketArrivalV2,
+} from './historical'
 import { hasObservedEntryFeature, selectStreamingInputs } from './inputs'
 import {
   decodeKafkaTransportValue,
@@ -626,29 +632,85 @@ describe('TA signals native arrival capture and historical replay round-trip', (
     const { epoch, marketSources, rawTa, rawQuote, taArrival, quoteArrival, finalProjection } =
       buildInterleavedFixture()
     const chunk = Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, [taArrival, quoteArrival]))
+    expect(chunk.header.schemaVersion).toBe('bayn.native-arrival-chunk.v2')
+    if (chunk.header.schemaVersion === 'bayn.native-arrival-chunk.v2') {
+      expect(chunk.header.compression).toBe('zstd')
+    }
     const decoded = Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch))
-    expect(decoded[0]?.record.value).toBe(rawTa.toString('base64'))
-    expect(decoded[0]?.rawValueBase64).toBe(rawTa.toString('base64'))
-    expect(Buffer.from(decoded[0]?.rawValueBase64 ?? '', 'base64').equals(rawTa)).toBe(true)
-    expect(decoded[1]?.record.value).toBe(rawQuote.toString('utf8'))
+    expect(decoded[0]?.schemaVersion).toBe('bayn.original-market-arrival.v3')
+    if (decoded[0]?.schemaVersion === 'bayn.original-market-arrival.v3') {
+      expect(decoded[0].rawEncoding).toBe('base64')
+      expect(decoded[0].rawValue).toBe(rawTa.toString('base64'))
+    }
+    const verifiedTa = verifyOriginalMarketArrivalPayload(decoded[0]!, marketSources[0])
+    expect(verifiedTa?.value).toBe(rawTa.toString('base64'))
+    expect(verifiedTa?.rawBytes?.equals(rawTa)).toBe(true)
 
-    // Reject UTF-8 corruption on taSignals in chunk decode.
-    const corruptedTa = { ...taArrival, record: { ...taArrival.record, value: rawTa.toString('utf8') } }
+    expect(decoded[1]?.schemaVersion).toBe('bayn.original-market-arrival.v3')
+    if (decoded[1]?.schemaVersion === 'bayn.original-market-arrival.v3') {
+      expect(decoded[1].rawEncoding).toBe('utf8')
+      expect(decoded[1].rawValue).toBe(rawQuote.toString('utf8'))
+    }
+    const verifiedQuote = verifyOriginalMarketArrivalPayload(decoded[1]!, marketSources[0])
+    expect(verifiedQuote?.value).toBe(rawQuote.toString('utf8'))
+
+    // Reject tampered v3 rawValue or wrong rawEncoding on TA & quote records.
+    const corruptedTaV3 = { ...taArrival, rawEncoding: 'utf8' as const, rawValue: rawTa.toString('utf8') }
     expect(
       Result.isFailure(
         decodeNativeArrivalChunk(
-          Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, [corruptedTa, quoteArrival])),
+          Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, [corruptedTaV3, quoteArrival])),
+          epoch,
+        ),
+      ),
+    ).toBe(true)
+    const corruptedQuoteV3 = { ...quoteArrival, rawEncoding: 'utf8' as const, rawValue: rawQuote.toString('base64') }
+    expect(
+      Result.isFailure(
+        decodeNativeArrivalChunk(
+          Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, [taArrival, corruptedQuoteV3])),
           epoch,
         ),
       ),
     ).toBe(true)
 
-    // Reject base64-encoded payload on non-taSignals topic (quotes).
-    const base64Quote = { ...quoteArrival, record: { ...quoteArrival.record, value: rawQuote.toString('base64') } }
+    // Backward compatibility: legacy v2 records still reject UTF-8 corruption on taSignals and base64 on quotes.
+    const legacyTaV2: OriginalMarketArrivalV2 = {
+      schemaVersion: 'bayn.original-market-arrival.v2',
+      availableAtMs: taArrival.availableAtMs,
+      record: { ...taArrival.record, value: rawTa.toString('base64') },
+      originalTransport: taArrival.originalTransport,
+      rawValueBase64: rawTa.toString('base64'),
+      receipt: taArrival.receipt,
+    }
+    const legacyQuoteV2: OriginalMarketArrivalV2 = {
+      schemaVersion: 'bayn.original-market-arrival.v2',
+      availableAtMs: quoteArrival.availableAtMs,
+      record: { ...quoteArrival.record, value: rawQuote.toString('utf8') },
+      originalTransport: quoteArrival.originalTransport,
+      rawValueBase64: rawQuote.toString('base64'),
+      receipt: quoteArrival.receipt,
+    }
+    const corruptedTaV2: OriginalMarketArrivalV2 = {
+      ...legacyTaV2,
+      record: { ...legacyTaV2.record, value: rawTa.toString('utf8') },
+    }
+    const base64QuoteV2: OriginalMarketArrivalV2 = {
+      ...legacyQuoteV2,
+      record: { ...legacyQuoteV2.record, value: rawQuote.toString('base64') },
+    }
     expect(
       Result.isFailure(
         decodeNativeArrivalChunk(
-          Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, [taArrival, base64Quote])),
+          Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, [corruptedTaV2, legacyQuoteV2])),
+          epoch,
+        ),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        decodeNativeArrivalChunk(
+          Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, [legacyTaV2, base64QuoteV2])),
           epoch,
         ),
       ),
@@ -679,8 +741,10 @@ describe('TA signals native arrival capture and historical replay round-trip', (
     expect(step2.projection.offsets).toEqual(finalProjection.offsets)
     expect(step2.projection.rejections.size).toBe(0)
 
-    expect(Result.isFailure(advanceHistoricalMarketCursor(start, corruptedTa))).toBe(true)
-    expect(Result.isFailure(advanceHistoricalMarketCursor(step1, base64Quote))).toBe(true)
+    expect(Result.isFailure(advanceHistoricalMarketCursor(start, corruptedTaV3))).toBe(true)
+    expect(Result.isFailure(advanceHistoricalMarketCursor(step1, corruptedQuoteV3))).toBe(true)
+    expect(Result.isFailure(advanceHistoricalMarketCursor(start, corruptedTaV2))).toBe(true)
+    expect(Result.isFailure(advanceHistoricalMarketCursor(step1, base64QuoteV2))).toBe(true)
 
     // Full exportNativeArrivalPrefix round-trip (runs openBacktestSource validation).
     const exported = await Effect.runPromise(
@@ -698,6 +762,8 @@ describe('TA signals native arrival capture and historical replay round-trip', (
       ).pipe(Effect.provide(NodeServices.layer)),
     )
     expect(exported.recordCount).toBe(2)
+    expect(exported.encoding).toBe('ndjson-zstd')
+    expect(exported.arrivalsFile).toBe('arrivals.ndjson.zst')
   })
 })
 
@@ -1348,10 +1414,15 @@ describe('TA signals lifecycle, disposition, bootstrap contract, and diagnostics
       CaptureDisposition.Rejected,
       CaptureDisposition.Rejected,
     ])
-    expect(Buffer.from(epoch1Records[2]!.rawValueBase64!, 'base64').equals(rawTaPt1s)).toBe(true)
-    expect(epoch1Records[2]!.record.value).toBe(rawTaPt1s.toString('base64'))
-    expect(epoch1Records[0]!.record.value).toBe(rawEquityQuote.toString('utf8'))
-    expect(epoch1Records[1]!.record.value).toBe(rawCryptoQuote.toString('utf8'))
+    const verifiedTa = verifyOriginalMarketArrivalPayload(epoch1Records[2]!, equitySource)
+    expect(verifiedTa?.rawBytes?.equals(rawTaPt1s)).toBe(true)
+    expect(verifiedTa?.value).toBe(rawTaPt1s.toString('base64'))
+    expect(verifyOriginalMarketArrivalPayload(epoch1Records[0]!, equitySource)?.value).toBe(
+      rawEquityQuote.toString('utf8'),
+    )
+    expect(verifyOriginalMarketArrivalPayload(epoch1Records[1]!, cryptoSource)?.value).toBe(
+      rawCryptoQuote.toString('utf8'),
+    )
 
     const source = {
       runId: '5'.repeat(64),
