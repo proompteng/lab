@@ -22,6 +22,7 @@ const materializationChunkSize = 256
 // descendant prevents its ancestors from entering the evidence cache.
 export const freezeMaterialization = (value: unknown): boolean => {
   if (typeof value !== 'object' || value === null) return true
+  if (frozen.has(value)) return true
   if (types.isProxy(value)) return false
   if (Array.isArray(value)) {
     for (let index = 0; index < value.length; index++) {
@@ -38,6 +39,7 @@ export const freezeMaterialization = (value: unknown): boolean => {
 
 const freezeChunks = (value: object): Effect.Effect<boolean> =>
   Effect.gen(function* () {
+    if (frozen.has(value)) return true
     if (types.isProxy(value)) return false
     // Pin child references before yielding. Register the parent only after
     // traversal completes, so cancellation never certifies a partial graph.

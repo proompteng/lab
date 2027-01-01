@@ -585,19 +585,21 @@ integration('research attempt durability with real PostgreSQL', () => {
             const sql = yield* PgClient.PgClient
             const store = makeResearchStore(sql)
             const runner = yield* makeResearchRunner(store, `${model.url}v1/chat/completions`)
-            const now = new Date().toISOString()
+            const startedAt = Date.now()
+            const now = new Date(startedAt).toISOString()
+            const deadlineAt = new Date(startedAt + 30_000).toISOString()
             const run = {
               ...editorFixture(),
               attempt: 2,
               studyHash: crypto.randomUUID().replaceAll('-', '').repeat(2),
               featureCutoff: now,
               registeredAt: now,
-              deadlineAt: new Date(Date.now() + 30_000).toISOString(),
+              deadlineAt,
               costBasis: {
                 ...editorFixture().costBasis,
                 sourceEvidenceHash: '4'.repeat(64),
-                effectiveFrom: '2026-01-01T00:00:00.000Z',
-                effectiveUntil: '2027-01-01T00:00:00.000Z',
+                effectiveFrom: now,
+                effectiveUntil: deadlineAt,
                 allocation: 'reserved-capacity-wall-time' as const,
                 picoUsdPerSecond: '1000000000',
               },

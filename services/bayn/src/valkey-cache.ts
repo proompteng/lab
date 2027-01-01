@@ -74,7 +74,7 @@ export const ValkeyWrite = Schema.Struct({
   value: Schema.String.check(Schema.isMaxLength(maximumValkeyValueLength)),
   ttlMs: Schema.Int.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(300_000)),
 })
-const ValkeyWriteBatch = Schema.NonEmptyArray(ValkeyWrite).check(Schema.isMaxLength(2))
+const ValkeyWriteBatch = Schema.NonEmptyArray(ValkeyWrite).check(Schema.isMaxLength(3))
 
 export class ValkeyCache extends Context.Service<
   ValkeyCache,
@@ -220,13 +220,14 @@ export const makeValkeyCache = Effect.gen(function* () {
 
   const loadVersioned = (key: string) =>
     Effect.gen(function* () {
+      // Readers sharing this connection can reuse the same token until an invalidation or reconnect.
+      const version = versions.get(key) ?? Symbol()
       // Bound the local tracking table. Dropping a token only forces another verified GET.
       versions.delete(key)
       if (versions.size >= 16) {
         const oldest = versions.keys().next().value
         if (oldest !== undefined) versions.delete(oldest)
       }
-      const version = Symbol()
       versions.set(key, version)
       const value = yield* get(key)
       if (value !== null) return { _tag: 'Value', value, version } as const
@@ -273,14 +274,14 @@ export const makeValkeyCache = Effect.gen(function* () {
         () =>
           new ValkeyCacheInputError({
             operation: 'put',
-            message: 'Cache writes require one or two bayn: keys, bounded values and TTLs of 1–300000 ms',
+            message: 'Cache writes require one to three bayn: keys, bounded values and TTLs of 1–300000 ms',
           }),
       ),
       Effect.flatMap((writes) => {
         let acknowledgementFailure: Error | undefined
         return command(
           'put',
-          // One connection owns both writes and the barrier acknowledging its latest write offset.
+          // One connection owns the batch writes and the barrier acknowledging its latest write offset.
           // A failed or interrupted SET is never replayed, even when its outcome is uncertain.
           Effect.forEach(
             writes,
@@ -290,7 +291,7 @@ export const makeValkeyCache = Effect.gen(function* () {
                   invoke('put', (signal) => client.withAbortSignal(signal).set(key, value, { PX: ttlMs })),
                 ),
               ),
-            { concurrency: 2, discard: true },
+            { concurrency: 3, discard: true },
           ).pipe(
             withObservedStage('bayn.valkey.set', { dependency: 'valkey', slowAfterMs: 250 }),
             Effect.andThen(

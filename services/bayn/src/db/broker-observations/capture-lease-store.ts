@@ -34,6 +34,16 @@ import { ClosureDocumentPaths, jsonbInteger, jsonbText, jsonbTimestamptz, jsonbV
 import { brokerReconciliationVersionMatches } from '../reconciliation/risk-context'
 import type { BrokerPayloadCache } from './payload-cache'
 import {
+  HISTORY_KEY_TTL_MS,
+  HISTORY_REFRESH_INTERVAL_MS,
+  buildBrokerSnapshotEnvelopeV2,
+  encodeHistoryCoreWire,
+  extractBrokerHistoryCore,
+  historyMatchesCore,
+  shouldSplitBrokerSnapshot,
+  type BrokerHistoryCore,
+} from './snapshot-materialization'
+import {
   BrokerObservationClaimStatus,
   availableProjection,
   freshAvailableProjection,
@@ -180,11 +190,27 @@ export const makeCaptureLeaseStore = (
   cache: ValkeyCache['Service'],
 ) => {
   const { sql, accountId, sourceRevision, maximumAgeMs } = ctx
+  let lastPublishedHistory:
+    | {
+        readonly core: BrokerHistoryCore
+        readonly hash: string
+        readonly key: string
+        readonly wire: string
+        readonly wireBytes: number
+        readonly publishedAtMs: number
+        readonly version: symbol | undefined
+      }
+    | undefined
+
+  const clearPublishedHistory = () => {
+    lastPublishedHistory = undefined
+  }
 
   const activate = (nextPollNotBeforeMs: number) =>
     runBrokerObservationStore(
       sql.withTransaction(
         Effect.gen(function* () {
+          clearPublishedHistory()
           yield* acquireExecutionWriterFence(sql)
           yield* sql`
             INSERT INTO broker_observations (account_id, source_revision, next_poll_not_before)
@@ -204,7 +230,15 @@ export const makeCaptureLeaseStore = (
     sql`
     UPDATE broker_observations SET generation = generation + 1, available = false
     WHERE account_id = ${accountId}
-  `.pipe(Effect.asVoid, Effect.ensuring(Effect.sync(payloads.advanceAndClear))),
+  `.pipe(
+      Effect.asVoid,
+      Effect.ensuring(
+        Effect.sync(() => {
+          clearPublishedHistory()
+          payloads.advanceAndClear()
+        }),
+      ),
+    ),
   )
 
   const recoverUnfinished = (captureId: string) =>
@@ -474,26 +508,79 @@ export const makeCaptureLeaseStore = (
         yield* validateObservedBrokerSnapshot(value, accountId, yield* currentUtcInstant, maximumAgeMs)
         if (value.startedAt !== ticket.startedAt)
           return yield* observationUnavailable('Broker poll start does not match its durable ticket')
-        const {
-          body: snapshotJson,
-          hash: snapshotHash,
-          byteLength: snapshotBytes,
-        } = yield* canonicalJsonWithHashV1Effect(value)
+        let snapshotJson: string
+        let snapshotHash: string
+        let snapshotBytes: number
+        let historyWrite: { readonly key: string; readonly value: string; readonly ttlMs: number } | undefined
+        let nextPublishedHistory = lastPublishedHistory
+        let historyWireBytes = 0
+        if (shouldSplitBrokerSnapshot(value)) {
+          const nowMs = Date.parse(yield* currentUtcInstant)
+          let history = lastPublishedHistory
+          if (history === undefined || !historyMatchesCore(value.snapshot.history, history.core)) {
+            const core = extractBrokerHistoryCore(value.snapshot.history)
+            const { hash, wire, wireBytes } = yield* encodeHistoryCoreWire(core)
+            const key = yield* Effect.fromResult(payloads.payloadKey('history', hash))
+            history = { core, hash, key, wire, wireBytes, publishedAtMs: nowMs, version: undefined }
+          }
+          let needsWrite =
+            history !== lastPublishedHistory || nowMs - history.publishedAtMs >= HISTORY_REFRESH_INTERVAL_MS
+          if (!needsWrite) {
+            // A restart, eviction or peer overwrite can revoke the core before its scheduled refresh.
+            const tracked = yield* cache.getVersioned(history.key, history.version)
+            if (tracked._tag === 'Value' && tracked.value === history.wire) {
+              history = { ...history, version: tracked.version }
+            } else {
+              needsWrite = tracked._tag !== 'Unchanged'
+            }
+          }
+          if (needsWrite) {
+            historyWrite = { key: history.key, value: history.wire, ttlMs: HISTORY_KEY_TTL_MS }
+            history = { ...history, publishedAtMs: nowMs, version: undefined }
+          }
+          nextPublishedHistory = history
+          historyWireBytes = history.wireBytes
+          const envelope = buildBrokerSnapshotEnvelopeV2(value, history.hash)
+          const encodedEnvelope = yield* canonicalJsonWithHashV1Effect(envelope)
+          snapshotJson = encodedEnvelope.body
+          snapshotHash = encodedEnvelope.hash
+          snapshotBytes = encodedEnvelope.byteLength
+        } else {
+          const encodedInline = yield* canonicalJsonWithHashV1Effect(value)
+          snapshotJson = encodedInline.body
+          snapshotHash = encodedInline.hash
+          snapshotBytes = encodedInline.byteLength
+        }
         if (snapshotBytes >= 65_536) yield* yieldToEventLoop
         const state = { snapshotHash, state: observedBrokerState(value) }
         const { body: stateJson, hash: stateHash, byteLength: stateBytes } = yield* canonicalJsonWithHashV1Effect(state)
-        const ttlMs = Math.floor(maximumAgeMs - (Date.parse(yield* currentUtcInstant) - Date.parse(value.observedAt)))
         yield* Effect.annotateCurrentSpan({
           'bayn.broker.snapshot_bytes': snapshotBytes,
           'bayn.broker.state_bytes': stateBytes,
+          ...(historyWireBytes > 0
+            ? {
+                'bayn.broker.history_wire_bytes': historyWireBytes,
+                'bayn.broker.history_written': historyWrite !== undefined,
+              }
+            : {}),
         })
         // Publish acknowledged immutable payloads before exposing their durable fenced references.
         const snapshotKey = yield* Effect.fromResult(payloads.payloadKey('snapshot', snapshotHash))
         const stateKey = yield* Effect.fromResult(payloads.payloadKey('state', stateHash))
-        yield* cache.putAll([
-          { key: snapshotKey, value: snapshotJson, ttlMs },
-          { key: stateKey, value: stateJson, ttlMs },
-        ])
+        const ttlMs = Math.floor(maximumAgeMs - (Date.parse(yield* currentUtcInstant) - Date.parse(value.observedAt)))
+        const writes =
+          historyWrite === undefined
+            ? [
+                { key: snapshotKey, value: snapshotJson, ttlMs },
+                { key: stateKey, value: stateJson, ttlMs },
+              ]
+            : [
+                historyWrite,
+                { key: snapshotKey, value: snapshotJson, ttlMs },
+                { key: stateKey, value: stateJson, ttlMs },
+              ]
+        yield* cache.putAll(writes).pipe(Effect.tapError(() => Effect.sync(clearPublishedHistory)))
+        lastPublishedHistory = nextPublishedHistory
         const rows = yield* sql`
       WITH ${captureClaimCte(ticket)}, published AS (
       UPDATE broker_observations SET available = true, poll_started_at = ${value.startedAt}::timestamptz,
@@ -678,23 +765,23 @@ export const makeCaptureLeaseStore = (
               AND NOT EXISTS (
                 SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
                 WHERE intent.account_id = ${accountId}
-                  AND mutation.occurred_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+                  AND mutation.occurred_at >= broker_observations.notification_fence_at - ${mutationConsistencyDelayMs} * interval '1 millisecond'
                   AND NOT ${readOnlyTerminalSubmitRecovery(sql)}
               )
               AND NOT EXISTS (
                 SELECT 1 FROM jev_be30_commands
                 WHERE account_id = ${accountId}
-                  AND admitted_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+                  AND admitted_at >= broker_observations.notification_fence_at - ${mutationConsistencyDelayMs} * interval '1 millisecond'
               )
               AND NOT EXISTS (
                 SELECT 1 FROM native_protection_cancel_commands
                 WHERE account_id = ${accountId}
-                  AND requested_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+                  AND requested_at >= broker_observations.notification_fence_at - ${mutationConsistencyDelayMs} * interval '1 millisecond'
               )
               AND NOT EXISTS (
                 SELECT 1 FROM native_protection_cancel_receipts
                 WHERE account_id = ${accountId}
-                  AND observed_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+                  AND observed_at >= broker_observations.notification_fence_at - ${mutationConsistencyDelayMs} * interval '1 millisecond'
               )
           ) AS covered
         `.pipe(
