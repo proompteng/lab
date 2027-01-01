@@ -87,7 +87,8 @@ describePostgres('PostgreSQL execution controller diagnostics', () => {
         yield* cycles.acquire(fixture.draft, fixture.cycle.createdAt)
         yield* store.record(fixture.observation)
         yield* store.record(fixture.observation)
-        const persisted = yield* sql`SELECT content_hash, payload FROM intraday_candidate_observations`
+        const persisted =
+          yield* sql`SELECT content_hash, candidate_observation_payload(payload) AS payload FROM intraday_candidate_observations`
         expect(persisted).toEqual([
           { content_hash: fixture.observation.contentHash, payload: fixture.observation.payload },
         ])

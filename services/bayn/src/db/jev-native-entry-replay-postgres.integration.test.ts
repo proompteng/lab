@@ -103,7 +103,7 @@ describeNativeJevPostgres((postgres) => {
           legend: { '4': 'Crisp acceptance or rejection' },
         })
         const [row] =
-          yield* sql`SELECT payload FROM intraday_candidate_observations WHERE content_hash = ${result.batchPlan.observationHash}`
+          yield* sql`SELECT candidate_observation_payload(payload) AS payload FROM intraday_candidate_observations WHERE content_hash = ${result.batchPlan.observationHash}`
         expect(row?.['payload']).toEqual(result.observation)
         const { batchId: _, ...rebound } = Result.getOrThrow(
           makeJevTradingSignalBatch({

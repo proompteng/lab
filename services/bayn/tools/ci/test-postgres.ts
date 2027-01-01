@@ -56,6 +56,7 @@ export const postgresIntegrationFiles: readonly string[] = [
   'src/db/native-arrival-postgres.integration.test.ts',
   'src/market-data/streaming/worker-native-arrival-capture.integration.test.ts',
   'src/native-arrival-export-command.integration.test.ts',
+  'src/db/jev-direct-metadata-columns.integration.test.ts',
   'src/db/jev-evaluation-postgres.integration.test.ts',
   'src/db/jev-exit-advice-postgres.integration.test.ts',
   'src/db/jev-evaluation-cohort-postgres.integration.test.ts',

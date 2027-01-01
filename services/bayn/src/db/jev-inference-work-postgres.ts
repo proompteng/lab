@@ -518,7 +518,7 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
               AND plan.observation_hash = ${pinnedHash}::text
               AND (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) = ${pinnedTupleVersion}::text
             THEN claimed.source_sha256 = decode(${pinnedDigest}::text, 'hex')
-            ELSE COALESCE(sha256(convert_to(observation.payload::text, 'UTF8')) = claimed.source_sha256, false)
+            ELSE COALESCE(sha256(convert_to(candidate_observation_payload(observation.payload)::text, 'UTF8')) = claimed.source_sha256, false)
           END AS source_matches,
           CASE
             WHEN ${pinnedHash}::text IS NOT NULL
@@ -562,7 +562,7 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
                       )
                     )
                 )
-              FROM jsonb_to_record(observation.payload) AS source(
+              FROM jsonb_to_record(candidate_observation_payload(observation.payload)) AS source(
                 "authorityGenerationHash" text, "observedAt" text, manifest jsonb
               )
             )
@@ -704,7 +704,7 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
               AND (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) = ${pinnedTupleVersion}::text
               AND work.source_sha256 = decode(${pinnedDigest}::text, 'hex')
             THEN true
-            ELSE COALESCE(sha256(convert_to(observation.payload::text, 'UTF8')) = work.source_sha256, false)
+            ELSE COALESCE(sha256(convert_to(candidate_observation_payload(observation.payload)::text, 'UTF8')) = work.source_sha256, false)
           END AS source_matches
         FROM jev_inference_work AS work JOIN jev_batch_plans AS plan USING (batch_id)
         JOIN jev_batch_results AS result USING (batch_id)
@@ -730,7 +730,9 @@ export const makeJevInferenceWorkStore = Effect.gen(function* () {
         const [source] = yield* Schema.decodeUnknownEffect(
           Schema.Tuple([Schema.Struct({ payload: Schema.Unknown })]),
           strictParseOptions,
-        )(yield* sql`SELECT payload FROM intraday_candidate_observations WHERE content_hash = ${row.observation_hash}`)
+        )(
+          yield* sql`SELECT candidate_observation_payload(payload) AS payload FROM intraday_candidate_observations WHERE content_hash = ${row.observation_hash}`,
+        )
         return yield* Effect.fromResult(restoreJevObservation(source.payload))
       }).pipe(
         Effect.mapError(failure),

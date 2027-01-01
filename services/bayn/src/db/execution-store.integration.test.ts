@@ -62,6 +62,7 @@ import {
 } from './execution-store/contract'
 import { BrokerProjectionStoreLive, ExecutionStoreLive } from './execution-store'
 import { PostgresClientLive } from './postgres-client'
+import { cycleEvidenceReaders } from '../../migrations/0295_cycle_evidence_references'
 import { postgresMigrations } from './postgres-migrations'
 import cashSettlementMigration from '../../migrations/0112_broker_cash_settlements'
 import brokerOrderVersions from '../../migrations/0294_broker_order_versions'
@@ -2389,6 +2390,7 @@ describePostgres('PostgreSQL execution persistence', () => {
           )
           // Retain the historical fee migration while using the current cash and account writers.
           yield* sql.withTransaction(cashSettlementMigration)
+          yield* cycleEvidenceReaders
           yield* sql`ALTER TABLE account_snapshots
             ADD COLUMN crypto_fee_tier integer CHECK (crypto_fee_tier BETWEEN 1 AND 8),
             DROP CONSTRAINT account_snapshots_schema_version_check`

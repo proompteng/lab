@@ -36,7 +36,7 @@ WITH cuts AS MATERIALIZED (
     doc."targetPlan"->>'reason' AS reason, doc."orderedIntentIds" AS ids
   FROM autonomous_cycles c
   JOIN autonomous_cycle_shadow_decisions d USING (cycle_id, decision_hash)
-  CROSS JOIN LATERAL jsonb_to_record(d.document)
+  CROSS JOIN LATERAL jsonb_to_record(public.audit_cycle_decision_document(d.cycle_id, d.decision_hash))
     doc("strategyDecision" jsonb, "targetPlan" jsonb, "orderedIntentIds" jsonb)
   WHERE c.account_id=%(account)s AND c.execution_session_date = ANY(%(dates)s)
     AND c.execution_calendar_source='alpaca-v2-calendar' AND c.entry_attempt_ordinal IS NOT NULL

@@ -106,23 +106,19 @@ test('persistIntradaySnapshotReference inserts and verifies conflict in a single
   const ref = snapshotRefFixture(document.bindings.snapshotId)
   const cycle = fixture.input.cycle
   const { sql, executed } = makeSnapshotReferenceSqlMock((queryText) => {
-    if (queryText.includes('INSERT INTO autonomous_cycle_shadow_decisions')) {
-      return [
-        {
-          decision_hash: document.contentHash,
-          tuple_version: '1:1:(0,1):1:0',
-          document_digest: 'c'.repeat(64),
-          document_bytes: 1234,
-        },
-      ]
-    }
     if (queryText.includes('WITH candidate AS MATERIALIZED')) return [{ matched: true }]
     return [storedCycleRow(cycle, document.bindings.snapshotId, document.contentHash, document.createdAt)]
   })
   const programs = makeCycleBindingPrograms(
     sql,
     {
-      decisionEvidenceMismatch: () => Effect.succeed(null),
+      persistDecisionWithEvidence: () =>
+        Effect.succeed({
+          decisionHash: document.contentHash,
+          tupleVersion: '1:1:(0,1):1:0',
+          mismatch: null,
+          documentBytes: 1234,
+        }),
       retainDecisionInput: () => Effect.void,
     } as unknown as CycleQueries,
     {
@@ -138,7 +134,7 @@ test('persistIntradaySnapshotReference inserts and verifies conflict in a single
   expect(receipt.changed).toBe(true)
   expect(executed.filter((q) => q.includes('WITH candidate AS MATERIALIZED'))).toHaveLength(1)
   expect(executed.filter((q) => q.includes('SELECT EXISTS'))).toHaveLength(0)
-  expect(executed.filter((q) => q.includes('INSERT INTO'))).toHaveLength(2)
+  expect(executed.filter((q) => q.includes('INSERT INTO'))).toHaveLength(1)
 })
 
 test('persistIntradaySnapshotReference rechecks concurrent conflicts with a fresh statement snapshot', async () => {
@@ -147,16 +143,6 @@ test('persistIntradaySnapshotReference rechecks concurrent conflicts with a fres
   const ref = snapshotRefFixture(document.bindings.snapshotId)
   const cycle = fixture.input.cycle
   const { sql, executed } = makeSnapshotReferenceSqlMock((queryText) => {
-    if (queryText.includes('INSERT INTO autonomous_cycle_shadow_decisions')) {
-      return [
-        {
-          decision_hash: document.contentHash,
-          tuple_version: '1:1:(0,1):1:0',
-          document_digest: 'c'.repeat(64),
-          document_bytes: 1234,
-        },
-      ]
-    }
     if (queryText.includes('WITH candidate AS MATERIALIZED')) return [{ matched: false }]
     if (queryText.includes('SELECT EXISTS')) return [{ matches: true }]
     return [storedCycleRow(cycle, document.bindings.snapshotId, document.contentHash, document.createdAt)]
@@ -164,7 +150,13 @@ test('persistIntradaySnapshotReference rechecks concurrent conflicts with a fres
   const programs = makeCycleBindingPrograms(
     sql,
     {
-      decisionEvidenceMismatch: () => Effect.succeed(null),
+      persistDecisionWithEvidence: () =>
+        Effect.succeed({
+          decisionHash: document.contentHash,
+          tupleVersion: '1:1:(0,1):1:0',
+          mismatch: null,
+          documentBytes: 1234,
+        }),
       retainDecisionInput: () => Effect.void,
     } as unknown as CycleQueries,
     {
@@ -195,7 +187,13 @@ test('persistIntradaySnapshotReference rejects divergent manifests after fresh s
   const programs = makeCycleBindingPrograms(
     sql,
     {
-      decisionEvidenceMismatch: () => Effect.succeed(null),
+      persistDecisionWithEvidence: () =>
+        Effect.succeed({
+          decisionHash: document.contentHash,
+          tupleVersion: '1:1:(0,1):1:0',
+          mismatch: null,
+          documentBytes: 1234,
+        }),
       retainDecisionInput: () => Effect.void,
     } as unknown as CycleQueries,
     {
@@ -239,7 +237,7 @@ test('bindDecision folds matching streaming snapshot reference into combined per
     (strings: TemplateStringsArray, ..._values: unknown[]) => {
       const q = strings.join('?')
       foldedQueries.push(q)
-      if (q.includes('snapshot_ref_inserted')) {
+      if (q.includes('INSERT INTO autonomous_cycle_shadow_decisions')) {
         return Effect.succeed([
           {
             mismatch: diverge ? 'DECISION_MARKET_DATA' : null,
@@ -321,7 +319,7 @@ test('persistDecisionWithEvidence consumes pricing_ref_check when shared snapsho
     manifest: { ...manifestMaterial, schemaVersion: snapshotSchemaVersion },
   } as unknown as StreamingVerifiedSnapshotReference
 
-  const { makeCycleQueries, getCombinedDecisionPersister } = await import('./queries')
+  const { makeCycleQueries } = await import('./queries')
   const capturedSql: string[] = []
   const flattenFragment = (value: unknown): string => {
     if (value === null || value === undefined || typeof value !== 'object') return ''
@@ -362,10 +360,9 @@ test('persistDecisionWithEvidence consumes pricing_ref_check when shared snapsho
   ) as unknown as PgClient.PgClient
 
   const queries = makeCycleQueries(captureSql)
-  const combinedPersister = getCombinedDecisionPersister(queries.decisionEvidenceMismatch)
-  expect(combinedPersister).toBeDefined()
+  const combinedPersister = queries.persistDecisionWithEvidence
   const result = await Effect.runPromise(
-    combinedPersister!(sharedDoc.bindings.cycleId, sharedDoc, {
+    combinedPersister(sharedDoc.bindings.cycleId, sharedDoc, {
       foldedPricingSnapshotReference: pricingRef,
     }),
   )

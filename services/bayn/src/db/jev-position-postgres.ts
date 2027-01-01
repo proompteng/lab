@@ -186,7 +186,7 @@ const verifyJevPortfolioSourcesWithOptions = (
         doc."orderedIntentIds" AS ordered_intent_ids
       FROM autonomous_cycle_shadow_decisions AS decision
       JOIN autonomous_cycles AS cycle ON cycle.cycle_id = decision.cycle_id
-      CROSS JOIN LATERAL jsonb_to_record(decision.document) AS doc(
+      CROSS JOIN LATERAL jsonb_to_record(cycle_decision_document(decision.document)) AS doc(
         "bindings" jsonb,
         "strategyDecision" jsonb,
         "createdAt" text,
@@ -688,7 +688,7 @@ export const makeJevPositionStore = Effect.gen(function* () {
             doc."strategyDecision" #>> '{evidence,observation,protocol,schemaVersion}' AS "protocolVersion",
             doc."strategyDecision" #>> '{evidence,observation,protocol,equityPolicyHash}' AS "equityPolicyHash"
           FROM autonomous_cycle_shadow_decisions AS decision
-          CROSS JOIN LATERAL jsonb_to_record(decision.document) AS doc(
+          CROSS JOIN LATERAL jsonb_to_record(cycle_decision_document(decision.document)) AS doc(
             "orderedIntentIds" jsonb,
             "strategyDecision" jsonb
           )

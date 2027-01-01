@@ -5,6 +5,7 @@ import { PgClient, PgMigrator } from '@effect/sql-pg'
 import { Effect, Layer, Redacted, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 
+import { cycleEvidenceReaders } from '../../migrations/0295_cycle_evidence_references'
 import nonDispatchEvidence from '../../migrations/0201_not_dispatched_visual_evidence'
 import { CycleStore } from '../cycle/store/model'
 import { CycleStoreLive } from '../cycle/store/postgres'
@@ -181,6 +182,7 @@ integration.each(['ORIGINAL_EXPIRY', 'ADMISSION_EXPIRY'] as const)(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
         yield* resetAndMigratePostgresSchemaWhere((id) => id <= 200)
+        yield* cycleEvidenceReaders
         const legacy = yield* retain(`replay-${'5'.repeat(64)}`, retainedJevProtocolV41Document)
         const legacyQuote = signed({
           schemaVersion: 'bayn.inference-expense-quote.v4',

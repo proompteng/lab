@@ -11,6 +11,7 @@ import researchExperiments from '../../migrations/0233_research_experiments'
 import brokerOrderTails from '../../migrations/0290_broker_order_tails'
 import controllerObservationsSlimmingAndPartitioning from '../../migrations/0292_controller_observations_slimming_and_partitioning'
 import coldArchiveReceipts from '../../migrations/0293_cold_archive_receipts'
+import { restrictAuditEvidenceReaders } from '../../migrations/0295_cycle_evidence_references'
 import { BaynKnowledge, strictKnowledge } from '@/tools/ontology/auto-ontology-knowledge'
 import { localPostgresTestUrl } from '@/tools/ci/postgres-test-databases'
 import { Broker, OrderSide, OrderStatus } from '../execution/contracts'
@@ -229,10 +230,17 @@ integration('Bayn audit reader grants', () => {
               yield* controllerObservationsSlimmingAndPartitioning
               yield* coldArchiveReceipts
               yield* coldArchiveReceipts
+              yield* restrictAuditEvidenceReaders
               yield* sql`INSERT INTO execution_controller_observations(controller_key,status)
                 SELECT 'retained', '{"last_pass":{"positionHold":{"evidence":{"portfolio":{"brokerState":{"orders":[1,2]}},"source":{"bars":[1,2,3]}}},"closedEntryWindow":{"calendar":{"sessions":["2026-11-25"]}},"entryAbstention":{"selectedSymbols":[],"evidence":{"candidates":[1,2,3]}}}}'
                 FROM generate_series(1,2)`
               yield* sql`SET LOCAL ROLE bayn_audit_ro`
+              expect(
+                yield* sql`SELECT bool_and(has_function_privilege(oid, 'EXECUTE')) AS allowed,
+                  bool_or(has_function_privilege('public', oid, 'EXECUTE')) AS exposed, count(*)::int AS readers
+                FROM pg_proc WHERE oid IN ('public.audit_cycle_decision_document(text,text)'::regprocedure,
+                  'public.audit_candidate_observation_payload(text,text)'::regprocedure)`,
+              ).toEqual([{ allowed: true, exposed: false, readers: 2 }])
               expect(
                 yield* sql`
                 SELECT has_schema_privilege('public', 'USAGE') AS usage,

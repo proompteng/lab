@@ -1,3 +1,4 @@
+import { cycleEvidenceReaders } from '../../../migrations/0295_cycle_evidence_references'
 import { describe, expect, test } from 'bun:test'
 
 import { NodeServices } from '@effect/platform-node'
@@ -197,6 +198,7 @@ describePostgres('Forward-performance PostgreSQL read boundary', () => {
           return yield* sql.withTransaction(
             Effect.gen(function* () {
               yield* sql`CREATE TEMP TABLE autonomous_cycles (cycle_id text, decision_hash text) ON COMMIT DROP`
+              yield* cycleEvidenceReaders
               yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions (cycle_id text, decision_hash text, schema_version text, document jsonb, created_at timestamptz) ON COMMIT DROP`
               yield* sql`CREATE TEMP TABLE autonomous_cycle_paper_closures (cycle_id text, document jsonb) ON COMMIT DROP`
               yield* sql`CREATE TEMP TABLE autonomous_cycle_paper_close_replans (cycle_id text, document jsonb) ON COMMIT DROP`
@@ -640,6 +642,7 @@ describePostgres('Forward-performance PostgreSQL read boundary', () => {
                 account_id text,
                 authority_generation_hash text
               ) ON COMMIT DROP`
+              yield* cycleEvidenceReaders
               yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions (
                 cycle_id text, decision_hash text, schema_version text, document jsonb
               ) ON COMMIT DROP`
@@ -743,6 +746,7 @@ describePostgres('Forward-performance PostgreSQL read boundary', () => {
                 cycle_id text, account_id text, state text, submission_open_at timestamptz,
                 decision_hash text, qualification_run_id text, created_at timestamptz
               ) ON COMMIT DROP`
+              yield* cycleEvidenceReaders
               yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions (
                 cycle_id text, decision_hash text, schema_version text, document jsonb
               ) ON COMMIT DROP`

@@ -1,3 +1,4 @@
+import { cycleEvidenceReaders } from '../../../migrations/0295_cycle_evidence_references'
 import { describe, expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
@@ -49,6 +50,7 @@ describePostgres('Native alpha diagnostic decision selection', () => {
                 decision_hash text, state text, created_at timestamptz, terminal_at timestamptz,
                 execution_session_date date
               ) ON COMMIT DROP`
+              yield* cycleEvidenceReaders
               yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions (
                 cycle_id text, decision_hash text, schema_version text, document jsonb, created_at timestamptz
               ) ON COMMIT DROP`

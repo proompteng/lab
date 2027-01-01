@@ -7,7 +7,7 @@ export const executionDecisionRows = (sql: PgClient.PgClient) => sql`
             SELECT
               cycle.cycle_id,
               decision.decision_hash,
-              decision.document,
+              cycle_decision_document(decision.document) AS document,
               decision.created_at
             FROM autonomous_cycles AS cycle
             JOIN autonomous_cycle_shadow_decisions AS decision

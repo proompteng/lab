@@ -192,11 +192,11 @@ export const exportJevStudySession = (
                 ORDER BY plan.batch_id COLLATE "C" LIMIT 1
               )
               SELECT plan.batch_id AS "batchId", plan.cycle_id AS "cycleId", plan.observation_hash AS "observationHash",
-                observation.payload AS observation, plan.payload AS plan, result.payload AS result,
+                candidate_observation_payload(observation.payload) AS observation, plan.payload AS plan, result.payload AS result,
                 CASE
                   WHEN decision.decision_hash IS NOT NULL
                     AND ${jsonbText('decision.document', DecisionDocumentPaths.strategySchemaVersion)} = 'bayn.jev-entry-target.v7'
-                    AND ${jsonbText('decision.document', DecisionDocumentPaths.strategyBatchId)} = plan.batch_id
+                    AND coalesce(decision.batch_id, ${jsonbText('decision.document', DecisionDocumentPaths.strategyBatchId)}) = plan.batch_id
                   THEN ${jsonbValue('decision.document', DecisionDocumentPaths.strategyFeatureFlags)}
                   ELSE NULL
                 END AS "featureFlags"
@@ -206,7 +206,7 @@ export const exportJevStudySession = (
               LEFT JOIN autonomous_cycle_shadow_decisions AS decision
                 ON decision.cycle_id = cycle.cycle_id AND decision.decision_hash = cycle.decision_hash
               LEFT JOIN intraday_candidate_observations AS observation ON observation.content_hash = plan.observation_hash
-              LEFT JOIN jev_batch_results AS result USING (batch_id)
+              LEFT JOIN jev_batch_results AS result ON result.batch_id = plan.batch_id
             `
             if (rows.length === 0) break
             if (rows.length !== 1)
