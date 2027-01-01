@@ -24,7 +24,13 @@ import {
   JevInferenceDispatchListener,
   JevInferenceDispatchListenerLive,
 } from './jev-inference-work-postgres'
-import { getVerifiedObservationTupleForBatch, getVerifiedRequestTuple } from './jev-evaluation-read'
+import {
+  getVerifiedObservationTupleForBatch,
+  getVerifiedRequestTuple,
+  setVerifiedRequestTuple,
+} from './jev-evaluation-read'
+import { prepareEntryInferenceInput } from '../jev/entry-inference-input'
+import { prepareJevEvaluationRequest } from '../jev/evidence'
 import { makeExecutionCycleDriverLive, makeNativeEntryInferenceRuntime } from '../composition/native-execution-runtime'
 import { operationalError } from '../errors'
 import { Authority, KillState } from '../execution/contracts'
@@ -935,6 +941,93 @@ describeJevBatchPostgres((postgres) => {
           yield* sql`DROP TABLE IF EXISTS pg_temp.intraday_candidate_observations`
         }
       }).pipe(atObservation),
+    )
+  })
+
+  test('entry-inference-postgres load() retains pinned request snapshot across in-flight 256-entry LRU eviction', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const work = yield* JevInferenceWorkStore
+        const { makeJevBatchStore } = yield* Effect.promise(() => import('./jev-batch-postgres'))
+        const { makeEntryInferenceJournal } = yield* Effect.promise(() => import('./entry-inference-postgres'))
+        const requested = plan.candidates.flatMap((c) =>
+          c.status === JevCandidatePlanStatus.Requested ? [c.request] : [],
+        )
+        const sample = requested[0]!
+        const preparedInput = Result.getOrThrow(prepareEntryInferenceInput(sample.request))
+        const evictionFillers = Array.from(
+          { length: 260 },
+          (_, index) =>
+            Result.getOrThrow(
+              prepareJevEvaluationRequest(
+                {
+                  schemaVersion: sample.schemaVersion,
+                  cycleId: (index + 1).toString(16).padStart(64, '0'),
+                  authorityGenerationHash: sample.authorityGenerationHash,
+                  snapshotId: sample.snapshotId,
+                  symbol: sample.symbol,
+                  observedAt: sample.observedAt,
+                  expiresAt: sample.expiresAt,
+                },
+                preparedInput,
+              ),
+            ).request,
+        )
+        let evictedMidQuery = false
+        let observedZeroEgress = false
+        const evictingSql = new Proxy(sql, {
+          apply(target, receiver, args) {
+            const stmt = Reflect.apply(target, receiver, args)
+            if (Array.isArray(args[0]) && 'raw' in args[0]) {
+              const raw = args[0].join('?')
+              if (raw.includes('THEN NULL::jsonb') && raw.includes('jev_evaluation_requests')) {
+                observedZeroEgress = true
+                return stmt.pipe(
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      if (evictedMidQuery) return
+                      evictedMidQuery = true
+                      for (const filler of evictionFillers) {
+                        setVerifiedRequestTuple(evictingSql, {
+                          requestId: filler.requestId,
+                          tupleVersion: `999:999:(0,1):1:0`,
+                          request: filler,
+                        })
+                      }
+                      for (const req of requested) {
+                        expect(getVerifiedRequestTuple(evictingSql, req.requestId)).toBeUndefined()
+                      }
+                    }),
+                  ),
+                )
+              }
+            }
+            return stmt
+          },
+        })
+        const trackedBatches = yield* makeJevBatchStore.pipe(Effect.provideService(PgClient.PgClient, evictingSql))
+        const trackedJournal = yield* makeEntryInferenceJournal.pipe(
+          Effect.provideService(PgClient.PgClient, evictingSql),
+        )
+        yield* beginRecordedJevBatch(trackedBatches, plan, fixture.observation.payload, {
+          deferProviderDispatch: true,
+          sourceReference: streamingSnapshotReference(fixture.snapshot),
+        })
+        for (const req of requested) {
+          expect(getVerifiedRequestTuple(evictingSql, req.requestId)).toBeDefined()
+        }
+        const claimed = yield* work.claim(plan.batchId)
+        if (claimed === null) throw new Error('Expected durable claim')
+        const evaluated = yield* evaluateAdmittedJevBatch(claimed.admission, claimed.completionSource).pipe(
+          Effect.provideService(JevBatchStore, trackedBatches),
+          Effect.provideService(EntryInferenceJournal, trackedJournal),
+        )
+        expect(observedZeroEgress).toBe(true)
+        expect(evictedMidQuery).toBe(true)
+        expect(evaluated.result).not.toBeNull()
+        expect((yield* trackedBatches.read(plan.batchId))?.result?.resultHash).toBe(evaluated.result?.resultHash)
+      }).pipe(Effect.provideService(JevClient, entryProviderFixture(successful)), atObservation),
     )
   })
 })

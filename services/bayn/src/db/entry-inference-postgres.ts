@@ -23,7 +23,11 @@ import { verifyStagedCheckpointHandoff } from '../jev/staged-inference-cost-evid
 import * as chartStages from '../jev/staged-chart-questions'
 import { withObservedStage } from '../telemetry'
 import { compareCodePoint } from '../compare'
-import { getVerifiedRequestTuple, setVerifiedRequestTuple } from './jev-evaluation-read'
+import {
+  getVerifiedRequestTuple,
+  setVerifiedRequestTuple,
+  type VerifiedEvaluationRequestTuple,
+} from './jev-evaluation-read'
 
 const failed = (cause: unknown) =>
   operationalError({
@@ -116,10 +120,19 @@ export const makeEntryInferenceJournal = Effect.gen(function* () {
       const ids = [...new Set(requestIds)]
       const journals = new Map<string, LockedJournal>()
       if (!Arr.isArrayNonEmpty(ids)) return journals
-      const pinnedEntries = ids.flatMap((id) => {
+      const pinnedByRequestId = new Map<string, VerifiedEvaluationRequestTuple>()
+      const pinnedEntries: { readonly request_id: string; readonly tuple_version: string }[] = []
+      for (const id of ids) {
         const cached = getVerifiedRequestTuple(sql, id)
-        return cached === undefined ? [] : [{ request_id: id, tuple_version: cached.tupleVersion }]
-      })
+        if (
+          cached !== undefined &&
+          isPreparedJevEvaluationRequestObject(cached.request) &&
+          cached.request.requestId === id
+        ) {
+          pinnedByRequestId.set(id, cached)
+          pinnedEntries.push({ request_id: id, tuple_version: cached.tupleVersion })
+        }
+      }
       const LockedRequestRow = Schema.Struct({
         request_id: Sha256Schema,
         tuple_version: Schema.String,
@@ -167,14 +180,9 @@ export const makeEntryInferenceJournal = Effect.gen(function* () {
       for (const row of requests) {
         let request: JevEvaluationRequest | undefined
         if (row.tuple_matched && row.payload === null) {
-          const cached = getVerifiedRequestTuple(sql, row.request_id)
-          if (
-            cached !== undefined &&
-            cached.tupleVersion === row.tuple_version &&
-            isPreparedJevEvaluationRequestObject(cached.request) &&
-            cached.request.requestId === row.request_id
-          ) {
-            request = cached.request
+          const pinned = pinnedByRequestId.get(row.request_id)
+          if (pinned !== undefined && pinned.tupleVersion === row.tuple_version) {
+            request = pinned.request
           }
         }
         if (request === undefined) {
