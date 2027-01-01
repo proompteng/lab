@@ -46,7 +46,7 @@ spec:
             - run
             - /etc/alloy/config.alloy
             - --server.http.listen-addr=0.0.0.0:12345
-            - --storage.path=/var/lib/alloy
+            - --storage.path=/tmp/alloy
             - --disable-reporting
           env:
             - name: HOSTNAME
@@ -85,27 +85,16 @@ spec:
             - name: config
               mountPath: /etc/alloy
               readOnly: true
-            - name: data
-              mountPath: /var/lib/alloy
             - name: tmp
               mountPath: /tmp
       volumes:
         - name: config
           configMap:
             name: bayn-telemetry
-        - name: data
-          ephemeral:
-            volumeClaimTemplate:
-              spec:
-                accessModes: [ReadWriteOnce]
-                storageClassName: ssd
-                resources:
-                  requests:
-                    storage: 512Mi
         - name: tmp
           emptyDir:
             medium: Memory
-            sizeLimit: 32Mi
+            sizeLimit: 96Mi
 ---
 apiVersion: v1
 kind: Service
