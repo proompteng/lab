@@ -432,23 +432,15 @@ describePostgres('PostgreSQL native arrival cold archive receipts and gated purg
   )
 
   test.each([true, false])(
-    'retiring verified arrivals fails closed and preserves other captures (retained row set %s)',
+    'sealed arrival reads fail closed when journal bounds disappear (other captures retained %s)',
     async (retain) => {
-      const load = (name: string) =>
-        Bun.file(new URL(`../../tools/operations/native-arrival-retirement/${name}.sql`, import.meta.url)).text()
-      const [input, prepare, swap, retire] = await Promise.all([
-        load('input'),
-        load('prepare'),
-        load('swap'),
-        load('retire'),
-      ])
-      const discard = buildEpochVariant('discard', 3)
+      const discard = buildEpochVariant('discard', 3, {}, 5)
       const keep = buildEpochVariant('keep', 3)
       const { captureId, build } = discard.epoch
       const definition = {
         ...registrationFixture().policies[0]!,
         sourceRevision: build.sourceRevision,
-        imageDigest: build.imageDigest.slice(7),
+        imageDigest: build.imageDigest.slice('sha256:'.length),
         strategyHash: build.strategyBehaviorHash,
         parametersHash: build.strategyParameterHash,
       }
@@ -457,87 +449,56 @@ describePostgres('PostgreSQL native arrival cold archive receipts and gated purg
           const sql = yield* PgClient.PgClient
           yield* seedSealedEpoch(sql, discard.epoch, discard.v1Chunks, discard.records.length, 'INCOMPLETE')
           if (retain) yield* seedSealedEpoch(sql, keep.epoch, keep.v2Chunks, keep.records.length)
-          const prepareCut = (digest: string) =>
-            sql.withTransaction(
-              Effect.gen(function* () {
-                yield* sql.unsafe(input)
-                yield* sql`SET LOCAL TIME ZONE 'UTC'`
-                yield* sql`INSERT INTO pg_temp.approved_native_retirements
-            SELECT e.capture_id, e.content_hash, s.payload->>'status', s.payload->>'lastChunkHash',
-              (s.payload->>'durableConsumerSequence')::bigint, (s.payload->>'observedConsumerSequence')::bigint,
-              (SELECT count(*) FROM native_arrival_chunks WHERE capture_id=e.capture_id),
-              (SELECT sum(octet_length(compressed)) FROM native_arrival_chunks WHERE capture_id=e.capture_id),
-              ${digest}, (SELECT encode(sha256(convert_to(coalesce(string_agg(to_jsonb(x)::text, E'\\n' ORDER BY experiment_id COLLATE "C"),''),'UTF8')),'hex') FROM research_experiments x), ${sha256('independent review')}
-            FROM native_arrival_epochs e JOIN native_arrival_ends s USING(capture_id)
-            WHERE e.capture_id = ${captureId}`
-                yield* sql.unsafe(prepare)
-              }),
-            )
-          expect(Exit.isFailure(yield* Effect.exit(prepareCut(sha256('incorrect'))))).toBe(true)
-          const validDigest = sha256(discard.v1Chunks.map((c) => c.contentHash).join(''))
-          yield* sql`CREATE VIEW native_arrival_consumer AS SELECT capture_id FROM native_arrival_chunks`
-          expect(Exit.isFailure(yield* Effect.exit(prepareCut(validDigest)))).toBe(true)
-          yield* sql`DROP VIEW native_arrival_consumer`
-          yield* prepareCut(validDigest)
-          for (const invalid of [
-            sql.unsafe(retire),
-            sql`DELETE FROM native_arrival_retirement_plan`,
-            sql`SELECT copy_retained_native_arrivals(${captureId}, 1)`,
-            sql`SELECT copy_retained_native_arrivals(${keep.epoch.captureId}, 257)`,
-          ])
-            expect(Exit.isFailure(yield* Effect.exit(invalid))).toBe(true)
-          if (retain) {
-            const copy = sql`SELECT copy_retained_native_arrivals(${keep.epoch.captureId}, 2) AS n`
-            expect(yield* copy).toEqual([{ n: 2 }])
-            expect(Exit.isFailure(yield* Effect.exit(sql.unsafe(swap)))).toBe(true)
-            expect(yield* copy).toEqual([{ n: 1 }])
-            expect(yield* copy).toEqual([{ n: 0 }])
-          }
-          const newHold = (cut: string) =>
-            sql.withTransaction(
-              Effect.gen(function* () {
-                yield* sql`UPDATE research_experiments SET notes=${captureId} WHERE experiment_id='ALPHA-5A'`
-                yield* sql.unsafe(cut)
-              }),
-            )
-          expect(Exit.isFailure(yield* Effect.exit(newHold(swap)))).toBe(true)
-          yield* sql.unsafe(swap)
-          expect(Exit.isFailure(yield* Effect.exit(newHold(retire)))).toBe(true)
-          if (retain)
-            expect(yield* Stream.runCollect((yield* resolveNativeArrivalChunks(sql, keep.epoch)).chunks)).toEqual(
-              keep.v2Chunks,
-            )
-          else expect(yield* sql`SELECT count(*)::int AS n FROM native_arrival_chunks`).toEqual([{ n: 0 }])
-          expect(
-            Exit.isFailure(yield* Effect.exit(resolveNativeArrivalChunks(sql, discard.epoch, { throughOrdinal: 0 }))),
-          ).toBe(true)
-          expect(
-            Exit.isFailure(
-              yield* Effect.exit(
-                acquireValuationQuotes(definition, [
-                  { at: new Date(discard.records[0]!.availableAtMs).toISOString(), symbols: ['SPY'] },
-                ]),
-              ),
-            ),
-          ).toBe(true)
-          expect(yield* readNativeArrivalArchiveReceipt(sql, captureId)).toBeNull()
-          expect(yield* sql`SELECT count(*)::int AS n FROM native_arrival_chunks_superseded`).toEqual([
-            { n: retain ? 6 : 3 },
-          ])
+          const at = new Date(discard.records[0]!.availableAtMs + 1).toISOString()
+          const quotes = acquireValuationQuotes(definition, [{ at, symbols: ['SPY'] }])
+          const full = resolveNativeArrivalChunks(sql, discard.epoch)
+          const prefix = resolveNativeArrivalChunks(sql, discard.epoch, { throughOrdinal: 0 })
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
+              yield* sql`SAVEPOINT journal_reader`
+              yield* sql`CREATE ROLE bayn_journal_reader_test NOLOGIN`
+              yield* sql`GRANT USAGE ON SCHEMA public TO bayn_journal_reader_test`
+              yield* sql`GRANT SELECT ON native_arrival_epochs, native_arrival_chunks, native_arrival_ends,
+                native_arrival_archives TO bayn_journal_reader_test`
+              yield* sql`ALTER TABLE native_arrival_chunks ENABLE ROW LEVEL SECURITY`
+              yield* sql`CREATE POLICY journal_visibility ON native_arrival_chunks FOR SELECT USING (
+                capture_id <> current_setting('test.capture_id') OR
+                NOT (ordinal <@ current_setting('test.missing_ordinals')::int8range))`
+              yield* sql`SET LOCAL ROLE bayn_journal_reader_test`
+              yield* sql`SELECT set_config('test.capture_id', ${captureId}, true),
+                set_config('test.missing_ordinals', 'empty', true)`
+              expect(yield* Stream.runCollect((yield* full).chunks)).toEqual(discard.v1Chunks)
+              expect(yield* Stream.runCollect((yield* prefix).chunks)).toEqual(discard.v1Chunks.slice(0, 1))
+              const visible = yield* (yield* quotes).verify
+              expect(visible.get(at)?.get('SPY')?.source.epoch.captureId).toBe(captureId)
+              for (const missing of ['[0,1)', '[2,3)', '[0,3)']) {
+                yield* sql`SELECT set_config('test.missing_ordinals', ${missing}, true)`
+                const failure = {
+                  _tag: 'NativeArrivalArchiveError',
+                  message: 'Sealed arrival body retired or unavailable',
+                  captureId,
+                }
+                expect(yield* Effect.flip(full)).toMatchObject(failure)
+                expect(yield* Effect.flip(prefix)).toMatchObject(failure)
+                expect(yield* Effect.flip(quotes)).toMatchObject(failure)
+                expect(yield* readNativeArrivalArchiveReceipt(sql, captureId)).toBeNull()
+              }
+              if (retain)
+                expect(yield* Stream.runCollect((yield* resolveNativeArrivalChunks(sql, keep.epoch)).chunks)).toEqual(
+                  keep.v2Chunks,
+                )
+              else expect(yield* sql`SELECT count(*)::int AS n FROM native_arrival_chunks`).toEqual([{ n: 0 }])
+              yield* sql`ROLLBACK TO SAVEPOINT journal_reader`
+            }),
+          )
+          expect(yield* Stream.runCollect((yield* full).chunks)).toEqual(discard.v1Chunks)
           for (const blocked of [
             sql`TRUNCATE native_arrival_chunks`,
-            ...(retain ? [sql`DELETE FROM native_arrival_chunks`] : []),
-            sql`TRUNCATE native_arrival_chunks_superseded`,
-            sql`DELETE FROM native_arrival_chunks_superseded`,
-            sql`INSERT INTO native_arrival_chunks SELECT * FROM native_arrival_chunks_superseded WHERE capture_id=${captureId}`,
+            sql`DELETE FROM native_arrival_chunks WHERE capture_id=${captureId}`,
+            sql`UPDATE native_arrival_chunks SET ordinal=ordinal WHERE capture_id=${captureId}`,
+            sql`INSERT INTO native_arrival_chunks SELECT * FROM native_arrival_chunks WHERE capture_id=${captureId}`,
           ])
-            expect(Exit.isFailure(yield* Effect.exit(blocked))).toBe(true)
-          yield* sql.unsafe(retire)
-          expect(yield* sql`SELECT count(*)::int AS n FROM native_arrival_retirements`).toEqual([{ n: 1 }])
-          expect(yield* sql`SELECT to_regclass('native_arrival_chunks_superseded') IS NULL AS removed`).toEqual([
-            { removed: true },
-          ])
-          expect(Exit.isFailure(yield* Effect.exit(sql.unsafe(retire)))).toBe(true)
+            expect(yield* Effect.flip(blocked)).toMatchObject({ reason: { cause: { code: '55000' } } })
           const next = buildEpochVariant('future')
           yield* seedSealedEpoch(sql, next.epoch, next.v2Chunks, next.records.length)
           expect(yield* Stream.runCollect((yield* resolveNativeArrivalChunks(sql, next.epoch)).chunks)).toEqual(
