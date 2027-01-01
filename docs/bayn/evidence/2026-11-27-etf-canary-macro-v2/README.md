@@ -20,7 +20,7 @@ over SHY and turnover below the cap in all three splits; they do not establish s
   executable quotes, impact, or borrow availability. No result authorizes trading.
 
 The unchanged [protocol](protocol.md) fixes the trial grid, accounting, and decision gates.
-The [development receipt](freeze.json) was pushed in
+The [development receipt](../archived-results.md#november-27-research-files) was pushed in
 [`e68746f50`](https://github.com/proompteng/lab/commit/e68746f50fa0a1f83762b8fd053d2ea5c14f9e1c)
 before the single Holdout score. [The complete score](../archived-results.md#2026-11-27-etf-canary-macro-v2) binds that commit and freeze
 digest; it contains every trial × cost × window and every omission, without development filtering.

@@ -7,7 +7,7 @@ C1 and every OR5 variant lost money at all three costs. Reversion and the combin
 closed-leg P&L at 5 and 10 bp, and missing exit prices prevent a complete net verdict at any cost. No variant
 demonstrated a positive blind net across all three costs.
 
-The [Wave 4E protocol](protocol.md), [freeze](freeze.json), strategy parameters, selection, and fills were not changed.
+The [Wave 4E protocol](protocol.md), [freeze](../archived-results.md#november-27-research-files), strategy parameters, selection, and fills were not changed.
 C1 is the registered approximation of the Live v2 21-name baseline, not a replay of the live trading path.
 The stitched history includes the already-inspected 2024–2026 segment and is **not** a second independent test.
 This is retrospective research, not deployment or capital authority.
@@ -35,7 +35,7 @@ bound on it. Sharpe, bootstrap p-values and other full-net statistics are not co
 ## Calendar-year and stitched net
 
 Each cell is **2 / 5 / 10 bp RT**. A **†** has the same meaning as above. The exact, unrounded metrics for every
-cell are in [results.json](results.json), along with the separate inspected continuity window.
+cell are in [results.json](../archived-results.md#november-27-research-files), along with the separate inspected continuity window.
 
 | Candidate   | 2016 (252 sessions)                    | 2017 (251 sessions)                     | 2018 (251 sessions)                     | 2019 (252 sessions)                        |
 | ----------- | -------------------------------------- | --------------------------------------- | --------------------------------------- | ------------------------------------------ |
@@ -135,7 +135,7 @@ activity, but a 2026 roster still omits historical delistings and is survivorshi
 ## Data and provenance
 
 The first Wave 4E archive matched only 45 of the 62 frozen names and was never scored. The
-[committed exact-62 receipt](blind-archive.json) admits all 62 names and verifies positive bar coverage for all
+[committed exact-62 receipt](../archived-results.md#november-27-research-files) admits all 62 names and verifies positive bar coverage for all
 59 names listed by 2023-12-29. ALAB, GEV and SNDK were not yet listed. The corrected calendar is byte-identical
 to the original frozen calendar. The archive rows reconcile to:
 
@@ -157,7 +157,7 @@ Reproduce metadata admission from the repository root with the mounted artifact 
 bun services/bayn/tools/research-8yr-unseen-intraday-oos.ts --audit
 ```
 
-[results.json](results.json) pins the published scoring revision, both tape receipts and the frozen protocol
+[results.json](../archived-results.md#november-27-research-files) pins the published scoring revision, both tape receipts and the frozen protocol
 digest. It records all 11 candidate variants × 3 costs × 11 windows, active-roster counts by year, first eligible
 stock dates, per-symbol attribution, and all 33 session-aligned equity series (with explicit nulls).
 
