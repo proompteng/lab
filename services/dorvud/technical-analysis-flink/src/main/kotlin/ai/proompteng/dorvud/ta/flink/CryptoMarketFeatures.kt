@@ -17,7 +17,7 @@ internal const val CRYPTO_FEATURE_SCHEMA = "dorvud.crypto-market-feature.v2"
 internal const val CRYPTO_FEATURE_DEFINITION = "dorvud.crypto-continuous-1m.v2"
 internal const val CRYPTO_FEATURE_HISTORY = 61
 private val cryptoInterval = Duration.ofMinutes(1)
-internal val cryptoFeatureJson = Json { encodeDefaults = true }
+internal val cryptoFeatureJson: Json = marketFeatureJson
 internal val cryptoEmptyHistoryHash = featureHash(JsonArray(emptyList()))
 
 @Serializable
@@ -108,7 +108,7 @@ internal data class CryptoFeatureTransition(
   val feature: CryptoMarketFeature? = null,
 )
 
-internal fun cryptoFeatureDefinitionHash(): String =
+internal val CRYPTO_FEATURE_DEFINITION_HASH: String =
   featureHash(
     JsonArray(
       listOf(
@@ -129,6 +129,8 @@ internal fun cryptoFeatureDefinitionHash(): String =
       ).map(::JsonPrimitive),
     ),
   )
+
+internal fun cryptoFeatureDefinitionHash(): String = CRYPTO_FEATURE_DEFINITION_HASH
 
 internal fun decodeCryptoFeatureBar(
   record: ArchiveKafkaRecord,
@@ -351,7 +353,7 @@ internal fun advanceCryptoFeature(
     CryptoMarketFeatureMaterial(
       CRYPTO_FEATURE_SCHEMA,
       CRYPTO_FEATURE_DEFINITION,
-      cryptoFeatureDefinitionHash(),
+      CRYPTO_FEATURE_DEFINITION_HASH,
       "alpaca",
       bar.location,
       CRYPTO_SESSION,

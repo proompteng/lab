@@ -6,11 +6,13 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import java.math.BigInteger
 import java.security.MessageDigest
 import java.time.DateTimeException
 import java.time.Instant
 import java.time.LocalTime
 import java.time.ZoneId
+import java.util.HexFormat
 import kotlin.math.floor
 
 internal const val ROLLING_FEATURE_DEFINITION = "dorvud.observed-price-window.v2"
@@ -18,9 +20,19 @@ internal const val ROLLING_FEATURE_SCHEMA = "dorvud.market-feature.v1"
 internal const val FEATURE_SESSION_POLICY = "alpaca.iex-clock-segments.new-york.v2"
 internal const val FEATURE_LOOKBACK_MINUTES = 30
 internal const val FEATURE_MAX_CLOCK_SKEW_MS = 5000L
+internal const val ROLLING_INPUT_MEMO_MAX_ENTRIES = 8_192
+internal const val TECHNICAL_INPUT_MEMO_MAX_ENTRIES = 32_768
 private const val MINUTE_MS = 60_000L
 private const val MAX_SAFE_INTEGER = 9_007_199_254_740_991L
+private const val NANOS_PER_SECOND = 1_000_000_000L
+private const val MIN_SAFE_NANOS_EPOCH_SECOND = -9_223_372_036L
+private const val MAX_SAFE_NANOS_EPOCH_SECOND = 9_223_372_035L
+private const val MAX_EXACT_LONG_VOLUME_BARS = 1_024
 private val featureZone = ZoneId.of("America/New_York")
+internal val marketFeatureJson: Json = Json { encodeDefaults = true }
+private val featureHexFormat: HexFormat = HexFormat.of()
+private val sha256Digest: ThreadLocal<MessageDigest> = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+private val nanosPerSecondBig: BigInteger = BigInteger.valueOf(NANOS_PER_SECOND)
 
 internal fun equityFeatureSegmentStart(eventTime: Instant): Long {
   val local = eventTime.atZone(featureZone)
@@ -72,7 +84,7 @@ data class RollingMarketValues(
 data class RollingMarketFeatureMaterial(
   val schemaVersion: String = ROLLING_FEATURE_SCHEMA,
   val definitionId: String = ROLLING_FEATURE_DEFINITION,
-  val definitionHash: String = rollingFeatureDefinitionHash(),
+  val definitionHash: String = ROLLING_FEATURE_DEFINITION_HASH,
   val provider: String,
   val feed: String,
   val delayClass: String,
@@ -107,17 +119,177 @@ data class RollingFeatureTransition(
   val rejection: String? = null,
 )
 
-internal fun featureHash(element: JsonElement): String {
-  fun canonical(value: JsonElement): String =
-    when (value) {
-      is JsonObject -> value.keys.sorted().joinToString(",", "{", "}") { key -> "${JsonPrimitive(key)}:${canonical(value.getValue(key))}" }
-      is JsonArray -> value.joinToString(",", "[", "]", transform = ::canonical)
-      else -> value.toString()
+internal data class FeatureInputCoordinate(
+  val sourceTopic: String,
+  val sourcePartition: Int,
+  val sourceOffset: Long,
+)
+
+internal class MarketFeatureInputMemo(
+  private val maxEntries: Int,
+) {
+  init {
+    require(maxEntries > 0) { "maxEntries must be positive" }
+  }
+
+  private data class Entry(
+    val featureKey: String,
+    val input: MarketFeatureInput,
+  )
+
+  private var activeSessionDate: String = ""
+  private val entries: LinkedHashMap<FeatureInputCoordinate, Entry> =
+    object : LinkedHashMap<FeatureInputCoordinate, Entry>(minOf(maxEntries, 256), 0.75f, true) {
+      override fun removeEldestEntry(eldest: MutableMap.MutableEntry<FeatureInputCoordinate, Entry>?): Boolean = size > maxEntries
     }
-  return MessageDigest.getInstance("SHA-256").digest(canonical(element).toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+
+  internal var hits: Long = 0L
+    private set
+
+  internal var misses: Long = 0L
+    private set
+
+  internal val size: Int
+    get() = entries.size
+
+  fun onSession(sessionDate: String) {
+    if (sessionDate > activeSessionDate) {
+      entries.clear()
+      activeSessionDate = sessionDate
+    }
+  }
+
+  fun evict(
+    bar: IntradayBarRecord,
+    featureKey: String = rollingFeatureKey(bar),
+  ) {
+    val coord = FeatureInputCoordinate(bar.sourceTopic, bar.sourcePartition, bar.sourceOffset)
+    if (entries[coord]?.featureKey == featureKey) {
+      entries.remove(coord)
+    }
+  }
+
+  fun evictAll(
+    bars: Iterable<IntradayBarRecord>,
+    featureKey: String,
+  ) {
+    for (bar in bars) {
+      evict(bar, featureKey)
+    }
+  }
+
+  fun lookup(
+    bar: IntradayBarRecord,
+    featureKey: String,
+  ): MarketFeatureInput? {
+    val coord = FeatureInputCoordinate(bar.sourceTopic, bar.sourcePartition, bar.sourceOffset)
+    val cached = entries[coord]
+    if (cached != null && cached.featureKey == featureKey) {
+      hits += 1
+      return cached.input
+    }
+    misses += 1
+    return null
+  }
+
+  fun getOrCompute(
+    bar: IntradayBarRecord,
+    featureKey: String,
+    sessionDate: String,
+  ): MarketFeatureInput {
+    val coord = FeatureInputCoordinate(bar.sourceTopic, bar.sourcePartition, bar.sourceOffset)
+    val cached = entries[coord]
+    if (cached != null && cached.featureKey == featureKey) {
+      hits += 1
+      return cached.input
+    }
+    misses += 1
+    val computed = computeMarketFeatureInput(bar)
+    if (sessionDate == activeSessionDate) {
+      entries[coord] = Entry(featureKey, computed)
+    }
+    return computed
+  }
+
+  fun put(
+    bar: IntradayBarRecord,
+    featureKey: String,
+    sessionDate: String,
+    input: MarketFeatureInput,
+  ) {
+    if (sessionDate == activeSessionDate) {
+      entries[FeatureInputCoordinate(bar.sourceTopic, bar.sourcePartition, bar.sourceOffset)] = Entry(featureKey, input)
+    }
+  }
 }
 
-internal fun rollingFeatureDefinitionHash(): String =
+private fun StringBuilder.appendJsonQuoted(value: String) {
+  for (index in 0 until value.length) {
+    val ch = value[index]
+    if (ch < ' ' || ch == '"' || ch == '\\') {
+      append(JsonPrimitive(value).toString())
+      return
+    }
+  }
+  append('"')
+  append(value)
+  append('"')
+}
+
+private fun StringBuilder.appendCanonicalJson(value: JsonElement) {
+  when (value) {
+    is JsonObject -> {
+      append('{')
+      val size = value.size
+      if (size == 1) {
+        val entry = value.entries.first()
+        appendJsonQuoted(entry.key)
+        append(':')
+        appendCanonicalJson(entry.value)
+      } else if (size > 1) {
+        val keys = value.keys.toTypedArray()
+        keys.sort()
+        for (index in keys.indices) {
+          if (index > 0) append(',')
+          val key = keys[index]
+          appendJsonQuoted(key)
+          append(':')
+          appendCanonicalJson(value.getValue(key))
+        }
+      }
+      append('}')
+    }
+    is JsonArray -> {
+      append('[')
+      for (index in 0 until value.size) {
+        if (index > 0) append(',')
+        appendCanonicalJson(value[index])
+      }
+      append(']')
+    }
+    is JsonPrimitive -> {
+      if (value.isString) {
+        appendJsonQuoted(value.content)
+      } else {
+        append(value.content)
+      }
+    }
+  }
+}
+
+private fun sha256Hex(canonical: String): String {
+  val digest = sha256Digest.get()
+  digest.reset()
+  return featureHexFormat.formatHex(digest.digest(canonical.toByteArray(Charsets.UTF_8)))
+}
+
+internal fun featureHash(element: JsonElement): String {
+  val builder = StringBuilder(256)
+  builder.appendCanonicalJson(element)
+  return sha256Hex(builder.toString())
+}
+
+internal val ROLLING_FEATURE_DEFINITION_HASH: String =
   featureHash(
     JsonArray(
       listOf(
@@ -132,40 +304,119 @@ internal fun rollingFeatureDefinitionHash(): String =
     ),
   )
 
-internal fun featureNanos(value: Instant): String =
-  (value.epochSecond.toBigInteger() * 1_000_000_000L.toBigInteger() + value.nano.toBigInteger()).toString()
+internal fun rollingFeatureDefinitionHash(): String = ROLLING_FEATURE_DEFINITION_HASH
 
-private fun doubleBits(value: Double): String =
-  java.lang.Long
-    .toUnsignedString(value.toRawBits(), 16)
-    .padStart(16, '0')
+internal fun featureNanos(value: Instant): String {
+  val seconds = value.epochSecond
+  val nano = value.nano
+  return if (seconds in MIN_SAFE_NANOS_EPOCH_SECOND..MAX_SAFE_NANOS_EPOCH_SECOND) {
+    (seconds * NANOS_PER_SECOND + nano).toString()
+  } else {
+    BigInteger
+      .valueOf(seconds)
+      .multiply(nanosPerSecondBig)
+      .add(BigInteger.valueOf(nano.toLong()))
+      .toString()
+  }
+}
+
+private fun doubleBits(value: Double): String = featureHexFormat.toHexDigits(value.toRawBits())
 
 internal fun featureBarContentHash(bar: IntradayBarRecord): String =
-  featureHash(
-    JsonArray(
-      listOf(
-        bar.provider,
-        bar.universeId,
-        bar.universeSymbolHash,
-        bar.feed,
-        bar.marketSession,
-        bar.delayClass,
-        bar.symbol,
-        featureNanos(bar.eventTime),
-        featureNanos(bar.ingestionTime),
-        bar.channel,
-        bar.final.toString(),
-        bar.schemaVersion.toString(),
-        doubleBits(bar.open),
-        doubleBits(bar.high),
-        doubleBits(bar.low),
-        doubleBits(bar.close),
-        doubleBits(bar.volume),
-        bar.vwap?.let(::doubleBits) ?: "null",
-        bar.tradeCount?.toString() ?: "null",
-      ).map(::JsonPrimitive),
-    ),
+  featureBarContentHash(bar, featureNanos(bar.eventTime), featureNanos(bar.ingestionTime))
+
+private fun featureBarContentHash(
+  bar: IntradayBarRecord,
+  eventTimeNanos: String,
+  ingestionTimeNanos: String,
+): String {
+  val builder = StringBuilder(320)
+  builder.append('[')
+  builder.appendJsonQuoted(bar.provider)
+  builder.append(',')
+  builder.appendJsonQuoted(bar.universeId)
+  builder.append(',')
+  builder.appendJsonQuoted(bar.universeSymbolHash)
+  builder.append(',')
+  builder.appendJsonQuoted(bar.feed)
+  builder.append(',')
+  builder.appendJsonQuoted(bar.marketSession)
+  builder.append(',')
+  builder.appendJsonQuoted(bar.delayClass)
+  builder.append(',')
+  builder.appendJsonQuoted(bar.symbol)
+  builder.append(',')
+  builder.append('"').append(eventTimeNanos).append('"')
+  builder.append(',')
+  builder.append('"').append(ingestionTimeNanos).append('"')
+  builder.append(',')
+  builder.appendJsonQuoted(bar.channel)
+  builder.append(',')
+  builder.append(if (bar.final) "\"true\"" else "\"false\"")
+  builder.append(',')
+  builder.append('"').append(bar.schemaVersion).append('"')
+  builder.append(',')
+  builder.append('"').append(doubleBits(bar.open)).append('"')
+  builder.append(',')
+  builder.append('"').append(doubleBits(bar.high)).append('"')
+  builder.append(',')
+  builder.append('"').append(doubleBits(bar.low)).append('"')
+  builder.append(',')
+  builder.append('"').append(doubleBits(bar.close)).append('"')
+  builder.append(',')
+  builder.append('"').append(doubleBits(bar.volume)).append('"')
+  builder.append(',')
+  val vwap = bar.vwap
+  if (vwap != null) {
+    builder.append('"').append(doubleBits(vwap)).append('"')
+  } else {
+    builder.append("\"null\"")
+  }
+  builder.append(',')
+  val tradeCount = bar.tradeCount
+  if (tradeCount != null) {
+    builder.append('"').append(tradeCount).append('"')
+  } else {
+    builder.append("\"null\"")
+  }
+  builder.append(']')
+  return sha256Hex(builder.toString())
+}
+
+internal fun computeMarketFeatureInput(bar: IntradayBarRecord): MarketFeatureInput {
+  val eventTimeNanos = featureNanos(bar.eventTime)
+  val ingestionTimeNanos = featureNanos(bar.ingestionTime)
+  return MarketFeatureInput(
+    eventTimeNanos = eventTimeNanos,
+    ingestionTimeNanos = ingestionTimeNanos,
+    sourceTopic = bar.sourceTopic,
+    sourcePartition = bar.sourcePartition,
+    sourceOffset = bar.sourceOffset.toString(),
+    contentHash = featureBarContentHash(bar, eventTimeNanos, ingestionTimeNanos),
   )
+}
+
+internal fun sameRollingFeatureIdentity(
+  left: IntradayBarRecord,
+  right: IntradayBarRecord,
+): Boolean =
+  left.provider == right.provider &&
+    left.feed == right.feed &&
+    left.delayClass == right.delayClass &&
+    left.universeId == right.universeId &&
+    left.universeSymbolHash == right.universeSymbolHash &&
+    left.symbol == right.symbol
+
+private fun rollingTotalVolumeMicros(bars: List<IntradayBarRecord>): String =
+  if (bars.size <= MAX_EXACT_LONG_VOLUME_BARS) {
+    var total = 0L
+    for (bar in bars) {
+      total = Math.addExact(total, featureMicros(bar.volume))
+    }
+    total.toString()
+  } else {
+    bars.fold(BigInteger.ZERO) { sum, value -> sum + featureMicros(value.volume).toBigInteger() }.toString()
+  }
 
 internal fun featureMicros(value: Double): Long {
   require(value.isFinite() && value >= 0) { "feature value must be finite and non-negative" }
@@ -185,7 +436,7 @@ internal fun compareFeatureBarRevision(
     ?: compareValues(left.sourceOffset, right.sourceOffset)
 
 internal fun rollingFeatureKey(bar: IntradayBarRecord): String =
-  listOf(bar.provider, bar.feed, bar.delayClass, bar.universeId, bar.universeSymbolHash, bar.symbol).joinToString("|")
+  "${bar.provider}|${bar.feed}|${bar.delayClass}|${bar.universeId}|${bar.universeSymbolHash}|${bar.symbol}"
 
 internal fun validateMarketFeatureBar(
   bar: IntradayBarRecord,
@@ -218,6 +469,7 @@ internal fun advanceRollingFeature(
   bar: IntradayBarRecord,
   computedAtMs: Long,
   producerRevision: String,
+  inputMemo: MarketFeatureInputMemo? = null,
 ): RollingFeatureTransition {
   validateMarketFeatureBar(bar, computedAtMs)
   val sessionDate =
@@ -232,14 +484,16 @@ internal fun advanceRollingFeature(
     return RollingFeatureTransition(previous, null)
   }
   val current = if (sessionDate == previous.sessionDate && segment == previousSegment) previous else RollingFeatureState(sessionDate)
-  require(current.bars.all { rollingFeatureKey(it) == rollingFeatureKey(bar) }) { "mixed feature identity" }
+  require(current.bars.all { sameRollingFeatureIdentity(it, bar) }) { "mixed feature identity" }
+  val featureKey = rollingFeatureKey(bar)
   val duplicate =
     current.bars.find {
       it.sourceTopic == bar.sourceTopic && it.sourcePartition == bar.sourcePartition &&
         it.sourceOffset == bar.sourceOffset
     }
   if (duplicate != null) {
-    require(featureBarContentHash(duplicate) == featureBarContentHash(bar)) { "conflicting immutable feature input" }
+    val duplicateHash = inputMemo?.lookup(duplicate, featureKey)?.contentHash ?: featureBarContentHash(duplicate)
+    require(duplicateHash == featureBarContentHash(bar)) { "conflicting immutable feature input" }
     return RollingFeatureTransition(current, null)
   }
   val existing = current.bars.find { it.eventTime == bar.eventTime }
@@ -254,6 +508,36 @@ internal fun advanceRollingFeature(
   val open = equityFeatureSegmentStart(canonical.last().eventTime)
   val start = maxOf(open, end - FEATURE_LOOKBACK_MINUTES * MINUTE_MS)
   val bars = canonical.filter { it.eventTime.toEpochMilli() >= start }
+  val values =
+    RollingMarketValues(
+      featureMicros(bars.first().open).toString(),
+      featureMicros(bars.maxOf { it.high }).toString(),
+      featureMicros(bars.minOf { it.low }).toString(),
+      featureMicros(bars.last().close).toString(),
+      rollingTotalVolumeMicros(bars),
+    )
+  if (inputMemo != null) {
+    inputMemo.onSession(sessionDate)
+    if (current !== previous) {
+      inputMemo.evictAll(previous.bars, featureKey)
+    }
+    if (existing != null) {
+      inputMemo.evict(existing, featureKey)
+    }
+    for (old in current.bars) {
+      if (old.eventTime.toEpochMilli() < start) {
+        inputMemo.evict(old, featureKey)
+      }
+    }
+  }
+  val inputs =
+    bars.map { value ->
+      if (value === bar) {
+        computeMarketFeatureInput(bar).also { inputMemo?.put(bar, featureKey, sessionDate, it) }
+      } else {
+        inputMemo?.getOrCompute(value, featureKey, sessionDate) ?: computeMarketFeatureInput(value)
+      }
+    }
   val state = RollingFeatureState(sessionDate, bars, current.lastFeatureId)
   val material =
     RollingMarketFeatureMaterial(
@@ -266,28 +550,10 @@ internal fun advanceRollingFeature(
       sessionDate = sessionDate,
       windowStartMs = start,
       windowEndMs = end,
-      inputs =
-        bars.map { value ->
-          MarketFeatureInput(
-            featureNanos(value.eventTime),
-            featureNanos(value.ingestionTime),
-            value.sourceTopic,
-            value.sourcePartition,
-            value.sourceOffset.toString(),
-            featureBarContentHash(value),
-          )
-        },
-      values =
-        RollingMarketValues(
-          featureMicros(bars.first().open).toString(),
-          featureMicros(bars.maxOf { it.high }).toString(),
-          featureMicros(bars.minOf { it.low }).toString(),
-          featureMicros(bars.last().close).toString(),
-          bars.fold(java.math.BigInteger.ZERO) { sum, value -> sum + featureMicros(value.volume).toBigInteger() }.toString(),
-        ),
+      inputs = inputs,
+      values = values,
     )
-  val json = Json { encodeDefaults = true }
-  val id = featureHash(json.encodeToJsonElement(RollingMarketFeatureMaterial.serializer(), material))
+  val id = featureHash(marketFeatureJson.encodeToJsonElement(RollingMarketFeatureMaterial.serializer(), material))
   if (id == current.lastFeatureId) return RollingFeatureTransition(state, null)
   return RollingFeatureTransition(state.copy(lastFeatureId = id), RollingMarketFeature(material, id, computedAtMs, producerRevision))
 }
@@ -297,9 +563,10 @@ internal fun processRollingFeature(
   bar: IntradayBarRecord,
   computedAtMs: Long,
   producerRevision: String,
+  inputMemo: MarketFeatureInputMemo? = null,
 ): RollingFeatureTransition =
   try {
-    advanceRollingFeature(previous, bar, computedAtMs, producerRevision)
+    advanceRollingFeature(previous, bar, computedAtMs, producerRevision, inputMemo)
   } catch (error: IllegalArgumentException) {
     RollingFeatureTransition(previous, null, error.message ?: "invalid feature input")
   } catch (error: DateTimeException) {
