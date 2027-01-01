@@ -6,6 +6,7 @@ import {
   DiscrepancyKind,
   IntentState,
   OrderSchema,
+  OrderStatus,
   type AccountSnapshot,
   type AuthorityState,
   type Fill,
@@ -25,7 +26,20 @@ import {
 import { freezeEvidence, freezeMaterialization, isFrozenEvidence } from '../immutable-evidence'
 import { createBoundedLruMap } from '../lru'
 import type { SessionDrawdown } from '../risk/account-protection'
-import { strictParseOptions, type IsoDate } from '../schemas'
+import { PositiveIntegerSchema, Sha256Schema, UtcInstantSchema, strictParseOptions, type IsoDate } from '../schemas'
+import { accountTradingDate, newYorkDateFromEpochMillis, parseUtcMillis } from '../time'
+
+export const settledOrderTailSchemaVersion = 'bayn.settled-order-tail.v1' as const
+export const brokerStateV1SchemaVersion = 'bayn.paper-risk-broker-state.v1' as const
+export const brokerStateV2SchemaVersion = 'bayn.paper-risk-broker-state.v2' as const
+
+export const SettledOrderTailSchema = Schema.Struct({
+  tailHash: Sha256Schema,
+  orderCount: PositiveIntegerSchema,
+  latestObservedAt: UtcInstantSchema,
+})
+export type SettledOrderTail = typeof SettledOrderTailSchema.Type
+export type SettledOrderPayload = Omit<Order, 'observedAt'>
 
 export interface IntentExpectation {
   readonly intentId: string
@@ -84,6 +98,7 @@ export interface ReconciledStateMaterial {
   readonly positionsObservedAt: string
   readonly orders: readonly Order[]
   readonly ordersObservedAt: string
+  readonly settledOrderTail?: SettledOrderTail
   readonly accountingHash: string
 }
 
@@ -153,6 +168,7 @@ type ReconciliationHashOperation =
   | 'discrepancy-id'
   | 'observed-hash'
   | 'reconciled-state-hash'
+  | 'settled-order-tail-hash'
 
 export type ReconciliationInstantField =
   | 'account.observedAt'
@@ -422,16 +438,21 @@ export const decodeAndInternFrozenOrders = (input: unknown): Result.Result<reado
 /**
  * Verify order-book coherence invariants in a single pass (matching `StateSchema`:
  * strictly sorted unique `brokerOrderId`, unique `clientOrderId`, matching
- * `accountId`, and `observedAt <= ordersObservedAt` with exact latest match).
+ * `accountId`, and `observedAt <= ordersObservedAt` with exact latest match
+ * across inline orders and any `settledOrderTail`).
  */
 export const verifyOrdersBookCoherent = (
   orders: readonly Order[],
   accountId: string,
   ordersObservedAt: string,
+  settledOrderTailLatestObservedAt?: string,
 ): boolean => {
+  if (settledOrderTailLatestObservedAt !== undefined && settledOrderTailLatestObservedAt > ordersObservedAt) {
+    return false
+  }
   let previousBrokerOrderId: string | undefined
   const seenClientOrderIds = new Set<string>()
-  let latestOrderObservation = ''
+  let latestOrderObservation = settledOrderTailLatestObservedAt ?? ''
   for (let index = 0; index < orders.length; index++) {
     const order = orders[index]!
     if (previousBrokerOrderId !== undefined && !(previousBrokerOrderId < order.brokerOrderId)) return false
@@ -441,7 +462,287 @@ export const verifyOrdersBookCoherent = (
     if (order.accountId !== accountId || order.observedAt > ordersObservedAt) return false
     if (order.observedAt > latestOrderObservation) latestOrderObservation = order.observedAt
   }
-  return orders.length === 0 || latestOrderObservation === ordersObservedAt
+  return (
+    (orders.length === 0 && settledOrderTailLatestObservedAt === undefined) ||
+    latestOrderObservation === ordersObservedAt
+  )
+}
+
+const MILLISECONDS_PER_DAY = 86_400_000
+const SETTLED_TAIL_RECENT_DAYS = 5
+
+const shiftIsoDate = (date: string, days: number): string =>
+  new Date(Date.parse(`${date}T00:00:00.000Z`) + days * MILLISECONDS_PER_DAY).toISOString().slice(0, 10)
+
+const terminalOrderStatuses: ReadonlySet<OrderStatus> = new Set([
+  OrderStatus.Filled,
+  OrderStatus.Canceled,
+  OrderStatus.Expired,
+  OrderStatus.Rejected,
+  OrderStatus.Replaced,
+])
+
+export const stripOrderObservedAt = (order: Order): SettledOrderPayload => {
+  const { observedAt: _observedAt, ...settled } = order
+  return settled
+}
+
+const isSortedByBrokerOrderId = (orders: readonly Order[]): boolean => {
+  for (let index = 1; index < orders.length; index++) {
+    if (orders[index - 1]!.brokerOrderId > orders[index]!.brokerOrderId) return false
+  }
+  return true
+}
+
+const compareBrokerOrderId = (left: Order, right: Order): number =>
+  left.brokerOrderId < right.brokerOrderId ? -1 : left.brokerOrderId > right.brokerOrderId ? 1 : 0
+
+interface CachedSettledOrderTail {
+  readonly accountId: string
+  readonly strippedOrders: readonly { readonly order: SettledOrderPayload; readonly keys: readonly string[] }[]
+  readonly tailHash: string
+}
+
+const settledOrderTailHashCache = createBoundedLruMap<string, CachedSettledOrderTail>(32)
+
+const strictPlainOrderEqualsExcludingObservedAt = (
+  cached: SettledOrderPayload,
+  cachedKeys: readonly string[],
+  raw: unknown,
+): boolean => {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw) || types.isProxy(raw)) return false
+  const prototype: unknown = Object.getPrototypeOf(raw)
+  if (prototype !== Object.prototype && prototype !== null) return false
+  if (Object.getOwnPropertySymbols(raw).length !== 0) return false
+  const observedAtDesc = Object.getOwnPropertyDescriptor(raw, 'observedAt')
+  const hasObservedAt = observedAtDesc !== undefined
+  if (hasObservedAt && (observedAtDesc.enumerable !== true || !('value' in observedAtDesc))) return false
+  if (Object.getOwnPropertyNames(raw).length !== cachedKeys.length + (hasObservedAt ? 1 : 0)) return false
+  const cachedRecord = cached as unknown as Record<string, unknown>
+  for (let index = 0; index < cachedKeys.length; index++) {
+    const key = cachedKeys[index]!
+    const descriptor = Object.getOwnPropertyDescriptor(raw, key)
+    if (descriptor === undefined || descriptor.enumerable !== true || !('value' in descriptor)) return false
+    if (!Object.is(descriptor.value, cachedRecord[key])) return false
+  }
+  return true
+}
+
+const isCacheablePlainOrder = (raw: Order): boolean => {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw) || types.isProxy(raw)) return false
+  const prototype: unknown = Object.getPrototypeOf(raw)
+  if (prototype !== Object.prototype && prototype !== null) return false
+  if (Object.getOwnPropertySymbols(raw).length !== 0) return false
+  const names = Object.getOwnPropertyNames(raw)
+  for (let index = 0; index < names.length; index++) {
+    const key = names[index]!
+    const descriptor = Object.getOwnPropertyDescriptor(raw, key)
+    if (descriptor === undefined || descriptor.enumerable !== true || !('value' in descriptor)) return false
+    const value = descriptor.value
+    if (
+      value !== undefined &&
+      value !== null &&
+      typeof value !== 'string' &&
+      typeof value !== 'number' &&
+      typeof value !== 'boolean'
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+/**
+ * Compute the canonical SHA-256 hash of a settled order tail with per-poll `observedAt` stripped.
+ * Uses a bounded 32-account LRU cache verified by exact field equality so unchanged tails avoid
+ * re-serializing and re-hashing thousands of historical orders on every poll.
+ */
+export const settledOrderTailHash = (
+  accountId: string,
+  settledTailOrders: readonly Order[],
+): ReconciliationDecision<string> => {
+  const sortedOrders = isSortedByBrokerOrderId(settledTailOrders)
+    ? settledTailOrders
+    : settledTailOrders.toSorted(compareBrokerOrderId)
+  const cached = settledOrderTailHashCache.get(accountId)
+  if (cached !== undefined && cached.strippedOrders.length === sortedOrders.length) {
+    let matches = true
+    for (let index = 0; index < sortedOrders.length; index++) {
+      const entry = cached.strippedOrders[index]!
+      if (!strictPlainOrderEqualsExcludingObservedAt(entry.order, entry.keys, sortedOrders[index])) {
+        matches = false
+        break
+      }
+    }
+    if (matches) return Result.succeed(cached.tailHash)
+  }
+  const strippedOrders = sortedOrders.map(stripOrderObservedAt)
+  const hashed = canonicalHash({
+    operation: 'settled-order-tail-hash',
+    value: {
+      schemaVersion: settledOrderTailSchemaVersion,
+      accountId,
+      orders: strippedOrders,
+    },
+  })
+  if (Result.isSuccess(hashed) && sortedOrders.every(isCacheablePlainOrder)) {
+    const cachedEntries = strippedOrders.map((stripped) => {
+      const frozen = freezeEvidence(structuredClone(stripped))
+      return { order: frozen, keys: Object.keys(frozen) }
+    })
+    settledOrderTailHashCache.set(accountId, {
+      accountId,
+      strippedOrders: cachedEntries,
+      tailHash: hashed.success,
+    })
+  }
+  return hashed
+}
+
+export interface PartitionBrokerOrdersInput {
+  readonly accountId: string
+  readonly orders: readonly Order[]
+  readonly orderOccurredAtById?: ReadonlyMap<string, string>
+  readonly positions: readonly Position[]
+  readonly fills: readonly Fill[]
+  readonly intents: readonly IntentExpectation[]
+  readonly reconciledAt: string
+}
+
+export interface PartitionedBrokerOrders {
+  readonly workingOrders: readonly Order[]
+  readonly settledOrderTail: SettledOrderTail | undefined
+  readonly settledTailOrders: readonly Order[]
+}
+
+/**
+ * Partition broker orders into the compact active working set (`workingOrders`) and the immutable
+ * historical `settledTailOrders` referenced by `settledOrderTail`.
+ *
+ * Keeps an order inline when it is non-terminal, unattributed (`intentId === undefined`), bound to
+ * a non-terminal intent, belongs to a held position symbol, has activity or missing timestamp
+ * within the 5-calendar-day cutoff (inclusive), or shares an `intentId` or bracket/OCO/BE30
+ * `parentBrokerOrderId` lineage with any kept order (computed to fixed point).
+ */
+export const partitionBrokerOrders = (
+  input: PartitionBrokerOrdersInput,
+): ReconciliationDecision<PartitionedBrokerOrders> => {
+  const { accountId, orders, orderOccurredAtById, positions, fills, intents, reconciledAt } = input
+  if (orderOccurredAtById === undefined || orders.length === 0) {
+    return Result.succeed({
+      workingOrders: orders,
+      settledOrderTail: undefined,
+      settledTailOrders: [],
+    })
+  }
+  if (parseUtcMillis(reconciledAt) === undefined) {
+    return fail({ _tag: 'InvalidInstant', field: 'reconciledAt', identity: accountId, value: reconciledAt })
+  }
+  const sessionDate = accountTradingDate(reconciledAt)
+  const recentCutoffDate = shiftIsoDate(sessionDate, -SETTLED_TAIL_RECENT_DAYS)
+
+  const nonTerminalIntentIds = new Set<string>()
+  for (let index = 0; index < intents.length; index++) {
+    const intent = intents[index]!
+    if (intent.state !== IntentState.Terminal) nonTerminalIntentIds.add(intent.intentId)
+  }
+
+  const heldSymbols = new Set<string>()
+  for (let index = 0; index < positions.length; index++) {
+    const position = positions[index]!
+    if (!canonicalIntegerPattern.test(position.quantityAtoms) || BigInt(position.quantityAtoms) !== 0n) {
+      heldSymbols.add(position.symbol)
+    }
+  }
+
+  const recentFillOrderIds = new Set<string>()
+  for (let index = 0; index < fills.length; index++) {
+    const fill = fills[index]!
+    const fillMillis = parseUtcMillis(fill.occurredAt)
+    if (fillMillis === undefined || newYorkDateFromEpochMillis(fillMillis) >= recentCutoffDate) {
+      recentFillOrderIds.add(fill.brokerOrderId)
+    }
+  }
+
+  const keep = Array.from({ length: orders.length }, () => false)
+  const keptIntentIds = new Set<string>()
+  const keptGroupRoots = new Set<string>()
+
+  for (let index = 0; index < orders.length; index++) {
+    const order = orders[index]!
+    const occurredAt = orderOccurredAtById.get(order.brokerOrderId)
+    const occurredMillis = occurredAt === undefined ? undefined : parseUtcMillis(occurredAt)
+    const isRecentOrMissingTimestamp =
+      occurredMillis === undefined ||
+      newYorkDateFromEpochMillis(occurredMillis) >= recentCutoffDate ||
+      recentFillOrderIds.has(order.brokerOrderId)
+    const shouldKeep =
+      !terminalOrderStatuses.has(order.status) ||
+      order.intentId === undefined ||
+      nonTerminalIntentIds.has(order.intentId) ||
+      heldSymbols.has(order.symbol) ||
+      isRecentOrMissingTimestamp
+    if (shouldKeep) {
+      keep[index] = true
+      if (order.intentId !== undefined) keptIntentIds.add(order.intentId)
+      keptGroupRoots.add(order.parentBrokerOrderId ?? order.brokerOrderId)
+      keptGroupRoots.add(order.brokerOrderId)
+    }
+  }
+
+  let promoted = true
+  while (promoted) {
+    promoted = false
+    for (let index = 0; index < orders.length; index++) {
+      if (keep[index] === true) continue
+      const order = orders[index]!
+      const groupRoot = order.parentBrokerOrderId ?? order.brokerOrderId
+      const sharesIntent = order.intentId !== undefined && keptIntentIds.has(order.intentId)
+      const sharesGroup = keptGroupRoots.has(groupRoot) || keptGroupRoots.has(order.brokerOrderId)
+      if (sharesIntent || sharesGroup) {
+        keep[index] = true
+        promoted = true
+        if (order.intentId !== undefined) keptIntentIds.add(order.intentId)
+        keptGroupRoots.add(groupRoot)
+        keptGroupRoots.add(order.brokerOrderId)
+      }
+    }
+  }
+
+  const workingOrders: Order[] = []
+  const settledTailOrders: Order[] = []
+  for (let index = 0; index < orders.length; index++) {
+    const order = orders[index]!
+    if (keep[index] === true) {
+      workingOrders.push(order)
+    } else {
+      settledTailOrders.push(order)
+    }
+  }
+
+  if (settledTailOrders.length === 0) {
+    return Result.succeed({
+      workingOrders: orders,
+      settledOrderTail: undefined,
+      settledTailOrders: [],
+    })
+  }
+
+  let latestObservedAt = ''
+  for (let index = 0; index < settledTailOrders.length; index++) {
+    const observedAt = settledTailOrders[index]!.observedAt
+    if (observedAt > latestObservedAt) latestObservedAt = observedAt
+  }
+
+  return Result.map(settledOrderTailHash(accountId, settledTailOrders), (tailHash) => ({
+    workingOrders: Object.freeze(workingOrders),
+    settledOrderTail: {
+      tailHash,
+      orderCount: settledTailOrders.length,
+      latestObservedAt,
+    },
+    settledTailOrders,
+  }))
 }
 
 /**
@@ -530,13 +831,18 @@ const fastBrokerStateHash = (state: ReconciledStateMaterial): ReconciliationDeci
   if (Result.isFailure(positionsJson)) return undefined
   const positionsObservedAtJson = canonicalJsonV1Result(state.positionsObservedAt)
   if (Result.isFailure(positionsObservedAtJson)) return undefined
+  const settledOrderTailJson =
+    state.settledOrderTail === undefined ? undefined : canonicalJsonV1Result(state.settledOrderTail)
+  if (settledOrderTailJson !== undefined && Result.isFailure(settledOrderTailJson)) return undefined
+  const schemaVersion = settledOrderTailJson === undefined ? brokerStateV1SchemaVersion : brokerStateV2SchemaVersion
+  const tailSuffix = settledOrderTailJson === undefined ? '' : `,"settledOrderTail":${settledOrderTailJson.success}`
   try {
     const hasher = createHash('sha256')
     if (cachedOrdersUtf8 !== undefined) {
       hasher.update(`{"account":${accountJson.success},"orders":`, 'utf8')
       hasher.update(cachedOrdersUtf8)
       hasher.update(
-        `,"ordersObservedAt":${ordersObservedAtJson.success},"positions":${positionsJson.success},"positionsObservedAt":${positionsObservedAtJson.success},"schemaVersion":"bayn.paper-risk-broker-state.v1"}`,
+        `,"ordersObservedAt":${ordersObservedAtJson.success},"positions":${positionsJson.success},"positionsObservedAt":${positionsObservedAtJson.success},"schemaVersion":"${schemaVersion}"${tailSuffix}}`,
         'utf8',
       )
       return Result.succeed(hasher.digest('hex'))
@@ -554,7 +860,7 @@ const fastBrokerStateHash = (state: ReconciledStateMaterial): ReconciliationDeci
         buffer = ''
       }
     }
-    buffer += `],"ordersObservedAt":${ordersObservedAtJson.success},"positions":${positionsJson.success},"positionsObservedAt":${positionsObservedAtJson.success},"schemaVersion":"bayn.paper-risk-broker-state.v1"}`
+    buffer += `],"ordersObservedAt":${ordersObservedAtJson.success},"positions":${positionsJson.success},"positionsObservedAt":${positionsObservedAtJson.success},"schemaVersion":"${schemaVersion}"${tailSuffix}}`
     hasher.update(buffer)
     return Result.succeed(hasher.digest('hex'))
   } catch {
@@ -567,14 +873,25 @@ export const reconciledStateHash = (state: ReconciledStateMaterial): Reconciliat
     fastBrokerStateHash(state) ??
       canonicalHash({
         operation: 'broker-state-hash',
-        value: {
-          schemaVersion: 'bayn.paper-risk-broker-state.v1',
-          account: state.account,
-          positions: state.positions,
-          positionsObservedAt: state.positionsObservedAt,
-          orders: state.orders,
-          ordersObservedAt: state.ordersObservedAt,
-        },
+        value:
+          state.settledOrderTail === undefined
+            ? {
+                schemaVersion: brokerStateV1SchemaVersion,
+                account: state.account,
+                positions: state.positions,
+                positionsObservedAt: state.positionsObservedAt,
+                orders: state.orders,
+                ordersObservedAt: state.ordersObservedAt,
+              }
+            : {
+                schemaVersion: brokerStateV2SchemaVersion,
+                account: state.account,
+                positions: state.positions,
+                positionsObservedAt: state.positionsObservedAt,
+                orders: state.orders,
+                ordersObservedAt: state.ordersObservedAt,
+                settledOrderTail: state.settledOrderTail,
+              },
       }),
     Result.flatMap((brokerStateHash) =>
       canonicalHash({

@@ -13,6 +13,7 @@ import { legacyReconciliationSchemaVersion, legacyReferenceTargetPlanSchemaVersi
 import { IntentPlanSchema, type IntentPlan } from '../execution/intents/domain'
 import { EquityShortEligibilitySchema } from '../execution/equity-short'
 import { ProtectionCloseBasisSchema } from '../execution/protection-close-basis'
+import { SettledOrderTailSchema } from '../reconciliation/broker-model'
 import { ReplayEntrySizingControlSchema } from './entry-sizing-control'
 import {
   evaluateReplayFreshAnchor,
@@ -131,6 +132,7 @@ export const TargetPlannerBrokerStateSchema = Schema.Struct({
   positionsObservedAt: UtcInstantSchema,
   orders: Schema.Array(OrderSchema),
   ordersObservedAt: UtcInstantSchema,
+  settledOrderTail: Schema.optionalKey(SettledOrderTailSchema),
   accountingHash: Sha256Schema,
   reconciliation: Schema.Struct({
     schemaVersion: Schema.Literal(legacyReconciliationSchemaVersion),

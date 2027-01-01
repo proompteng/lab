@@ -586,6 +586,9 @@ export const targetPlannerEvidenceIssues = (
     positionsObservedAt: input.brokerState.positionsObservedAt,
     orders: input.brokerState.orders,
     ordersObservedAt: input.brokerState.ordersObservedAt,
+    ...(input.brokerState.settledOrderTail === undefined
+      ? {}
+      : { settledOrderTail: input.brokerState.settledOrderTail }),
     accountingHash: input.brokerState.accountingHash,
   })
   if (

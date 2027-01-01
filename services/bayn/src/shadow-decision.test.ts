@@ -66,6 +66,7 @@ import {
   Authority,
   IntentState,
   KillState,
+  OrderStatus,
   OrderType,
   ReconciliationStatus,
   RiskOutcome,
@@ -87,7 +88,7 @@ import { canonicalHashV1Result, sha256 } from './hash'
 import { CycleDecisionRow } from './forward-performance/postgres/model'
 import { verifyPerformanceDecisions } from './forward-performance/postgres/projection'
 import { IntradaySnapshotPurpose } from './market-data/intraday/model'
-import { reconciledStateHash } from './reconciliation/broker-model'
+import { internVerifiedFrozenOrders, reconciledStateHash, type SettledOrderTail } from './reconciliation/broker-model'
 import { BrokerMode, Gate, PolicySchema, Reason, evaluate, type Policy, StateSchema } from './risk'
 import { strictParseOptions } from './schemas'
 import {
@@ -2709,3 +2710,183 @@ postgresTest.each([false, true])(
     )
   },
 )
+
+test('buildExecutionDecision and decodeExecutionDecisionDocument roundtrip broker-state.v2 across empty and paginated inline orders', async () => {
+  const selectedSymbol = protocol.candidateSymbols[0]
+  if (selectedSymbol === undefined) throw new Error('intraday fixture requires one candidate symbol')
+  const earlierOrderAt = '2026-08-18T15:59:59.000Z'
+  const baseTail: SettledOrderTail = {
+    tailHash: hash('e'),
+    orderCount: 3_460,
+    latestObservedAt: brokerObservedAt,
+  }
+  const makeSettledOrder = (id: string, at: string) => ({
+    schemaVersion: 'bayn.order.v3' as const,
+    accountId,
+    brokerOrderId: id,
+    clientOrderId: `client-${id}`,
+    intentId: Result.getOrThrow(canonicalHashV1Result({ intent: id })),
+    symbol: selectedSymbol,
+    side: Side.Buy,
+    orderType: OrderType.Limit,
+    limitPriceMicros: '100000000',
+    timeInForce: TimeInForce.Day,
+    quantityAtoms: '1000000000',
+    filledQuantityAtoms: '1000000000',
+    status: OrderStatus.Filled,
+    observedAt: at,
+  })
+
+  const scenarios = [
+    { name: 'empty-inline-with-tail', orders: [] as const, settledOrderTail: baseTail },
+    {
+      name: 'inline-older-than-tail',
+      orders: internVerifiedFrozenOrders([makeSettledOrder('ord-inline-old', earlierOrderAt)]),
+      settledOrderTail: baseTail,
+    },
+    {
+      name: 'tail-older-than-inline',
+      orders: internVerifiedFrozenOrders([makeSettledOrder('ord-inline-fresh', brokerObservedAt)]),
+      settledOrderTail: { ...baseTail, latestObservedAt: earlierOrderAt },
+    },
+  ] as const
+
+  for (const scenario of scenarios) {
+    const baseInput = fixture({ [protocol.benchmarkSymbol]: 0.005, [selectedSymbol]: 0.02 })
+    const baseObs = baseInput.compiledDecision
+    if (baseObs.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('expected Jev entry target')
+    const baseBroker = baseInput.plannerInput.brokerState
+    const nextStateHash = value(
+      reconciledStateHash({
+        account: baseBroker.account,
+        positions: baseBroker.positions,
+        positionsObservedAt: baseBroker.positionsObservedAt,
+        orders: scenario.orders,
+        ordersObservedAt: baseBroker.ordersObservedAt,
+        settledOrderTail: scenario.settledOrderTail,
+        accountingHash: baseBroker.accountingHash,
+      }),
+    )
+    const nextReconciliationMaterial = {
+      schemaVersion: 'bayn.paper-reconciliation.v1' as const,
+      accountId: baseBroker.account.accountId,
+      expectedHash: nextStateHash,
+      observedHash: nextStateHash,
+      status: ReconciliationStatus.Exact,
+      discrepancies: [],
+      reconciledAt: baseBroker.reconciliation.reconciledAt,
+    }
+    const nextReconciliationId = Result.getOrThrow(
+      canonicalHashV1Result({
+        schemaVersion: 'bayn.paper-reconciliation-id.v1',
+        material: nextReconciliationMaterial,
+      }),
+    )
+    const nextReconciliation: Reconciliation = {
+      ...nextReconciliationMaterial,
+      reconciliationId: nextReconciliationId,
+      contentHash: Result.getOrThrow(
+        canonicalHashV1Result({ ...nextReconciliationMaterial, reconciliationId: nextReconciliationId }),
+      ),
+    }
+    const nextBrokerState = {
+      ...baseBroker,
+      orders: scenario.orders,
+      settledOrderTail: scenario.settledOrderTail,
+      reconciliation: nextReconciliation,
+    }
+
+    const portfolio = value(
+      decodeJevPortfolio({
+        purpose: JevPurpose.Entry,
+        brokerState: nextBrokerState,
+      }),
+    )
+    const sourceObs = baseObs.evidence.observation
+    const { jevProtocol, snapshot } = (() => {
+      const { protocol: jp, query: req } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, undefined, calendar)
+      const cap = streamingFixtureFromRaw(
+        makeIntradayMomentumTestSnapshot(jp, req, { [protocol.benchmarkSymbol]: 0.005, [selectedSymbol]: 0.02 }),
+        req,
+      )
+      return { jevProtocol: jp, snapshot: cap.snapshot }
+    })()
+    const nextObservation = value(
+      makeJevObservation({
+        protocol: jevProtocol,
+        cycleId: baseInput.cycle.identity.cycleId,
+        authorityGenerationHash: hash('6'),
+        portfolio,
+        snapshot,
+      }),
+    )
+    const nextEvidence = nativeJevDecisionEvidence({ protocol: jevProtocol, observation: nextObservation }, true)
+    const nextCompiledDecision = value(
+      decideJevEntry({
+        ...nextEvidence,
+        decidedAt: observedAt,
+        batchResult: nativeJevBatchResult(nextEvidence.batchPlan, observedAt, () => true),
+      }),
+    )
+    expect(sourceObs.cycleId).toBe(nextObservation.payload.cycleId)
+    const nextPlannerInput: QuoteBoundTargetPlannerInput = {
+      ...baseInput.plannerInput,
+      decisionHash: Result.getOrThrow(canonicalHashV1Result(nextCompiledDecision)),
+      brokerState: nextBrokerState,
+    }
+    const nextTargetPlan = value(planTargets(nextPlannerInput))
+    const nextExecutionSession = value(
+      bindCycleExecutionSession({
+        cycle: baseInput.cycle,
+        executionSessionDate: sessionDate,
+        planningBrokerState: { observedAt: baseBroker.reconciliation.reconciledAt, contentHash: nextStateHash },
+        calendar,
+        executionModel: intradayMomentumExecutionModel,
+      }),
+    )
+    const nextRiskInputs = baseInput.riskInputs.map((riskInput) => ({
+      ...riskInput,
+      state: Effect.runSync(
+        Schema.decodeUnknownEffect(
+          StateSchema,
+          strictParseOptions,
+        )({
+          ...riskInput.state,
+          orders: scenario.orders,
+          settledOrderTail: scenario.settledOrderTail,
+          reconciliation: nextReconciliation,
+          executionSession: nextExecutionSession,
+        }),
+      ),
+    }))
+    const v2ExecutionInput = executionFixtureInput({
+      ...baseInput,
+      compiledDecision: nextCompiledDecision,
+      plannerInput: nextPlannerInput,
+      targetPlan: nextTargetPlan,
+      riskInputs: nextRiskInputs,
+    })
+
+    const built = await Effect.runPromise(buildExecutionDecision(v2ExecutionInput))
+    expect(built.dispatchable).toBe(true)
+    expect(built.bindings.planningBrokerStateHash).toBe(nextStateHash)
+
+    // Full JSON roundtrip through decodeExecutionDecisionDocument preserves and verifies settledOrderTail.
+    const roundtripped = value(decodeExecutionDecisionDocument(JSON.parse(JSON.stringify(built))))
+    expect(roundtripped.contentHash).toBe(built.contentHash)
+    const rehydratedPlanner = executionDecisionPlannerInput(roundtripped)
+    expect(rehydratedPlanner?.brokerState.settledOrderTail).toEqual(scenario.settledOrderTail)
+    expect(roundtripped.deltaRisk[0]?.facts?.state.settledOrderTail).toEqual(scenario.settledOrderTail)
+
+    // Tampering with settledOrderTail fails closed on durable decode.
+    const { contentHash: _c, ...rawMaterial } = JSON.parse(JSON.stringify(built)) as Record<string, unknown>
+    const strategyDec = rawMaterial['strategyDecision'] as {
+      evidence: { observation: { portfolio: { brokerState: { settledOrderTail: SettledOrderTail } } } }
+    }
+    strategyDec.evidence.observation.portfolio.brokerState.settledOrderTail = {
+      ...scenario.settledOrderTail,
+      orderCount: scenario.settledOrderTail.orderCount + 1,
+    }
+    expect(Result.isFailure(makeExecutionDecisionDocument(rawMaterial))).toBe(true)
+  }
+})
