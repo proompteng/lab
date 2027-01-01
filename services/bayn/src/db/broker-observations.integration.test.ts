@@ -2977,7 +2977,7 @@ describePostgres('Durable per-account broker observations', () => {
       })
     }))
 
-  test.each(['submit', 'settle'])(
+  test.each(['submit', 'settle', 'foreign-snapshot'])(
     'posted fees fence readiness without blocking the next reconciliation: %s',
     async (action) =>
       run(function* (sql, store) {
@@ -3022,6 +3022,24 @@ describePostgres('Durable per-account broker observations', () => {
         expect(readiness.current.broker?.readAvailable).toBe(false)
         expect(readiness.current.broker?.observationFailure).toBe('CASH_FEES_PENDING')
         const intentId = 'd'.repeat(64)
+        if (action === 'foreign-snapshot') {
+          // The account-event foreign key only binds the event ID. A foreign snapshot
+          // cannot establish this account's cash baseline or revive an older exact cut.
+          const other = observedBrokerSnapshotFixture('other-account', before)
+          yield* persistStableSnapshot(persistence, other.snapshot, Effect.succeed(before))
+          const inserted = yield* sql`INSERT INTO reconciliations (
+            reconciliation_id, schema_version, account_id, expected_hash, observed_hash, content_hash,
+            status, discrepancies, reconciled_at, account_event_id, position_snapshot_id
+          )
+          SELECT ${sha256('foreign-snapshot')}, r.schema_version, r.account_id, r.expected_hash, r.observed_hash,
+            r.content_hash, r.status, r.discrepancies, r.reconciled_at + interval '1 millisecond',
+            a.event_id, r.position_snapshot_id
+          FROM reconciliations r CROSS JOIN account_snapshots a
+          WHERE r.account_id = ${accountId} AND a.account_id = 'other-account' RETURNING reconciliation_id`
+          expect(inserted).toHaveLength(1)
+          expect((yield* restarted.readState).pendingCashFeeCount).toBe(0)
+          return
+        }
         if (action === 'submit') {
           yield* reserve(sql, intentId, utcInstantFromEpochMillis(Date.parse(ticket.startedAt) + 1))
           yield* advanceToTicket(ticket, 2)

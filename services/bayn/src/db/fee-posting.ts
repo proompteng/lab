@@ -39,30 +39,29 @@ export const feeActivitiesCovered = (sql: PgClient.PgClient, accountId: string, 
 
 // The first REST observation is immutable. A re-read or a later posting acknowledgement cannot revive a
 // fee covered by the latest completed reconciliation. Never search past a discrepancy for an older exact cut.
-const unreconciledFeePostings = (sql: PgClient.PgClient, accountId: string, includePreviousCash: boolean) => sql`
+const unreconciledFeePostings = (sql: PgClient.PgClient, accountId: string) => sql`
   WITH previous AS (
     SELECT account_id, account_event_id, status, reconciled_at FROM reconciliations
     WHERE account_id = ${accountId}
     ORDER BY reconciled_at DESC, reconciliation_id COLLATE "C" DESC LIMIT 1
   )
-  SELECT f.activity_id, f.first_observed_at,
-    ${includePreviousCash ? sql`a.cash_micros AS previous_cash_micros,` : sql``}
+  SELECT f.activity_id, f.first_observed_at, a.cash_micros AS previous_cash_micros,
     f.net_amount_micros < 0 AND NOT (f.data ? 'cryptoCashFee' OR f.data ? 'coinDebit') AS cash_debit,
     (f.posted_at IS NOT NULL AND ack.source_id IS NOT NULL
       AND f.first_observed_at = ${jsonbTimestamptz('f.read_evidence', FeeDataJsonbPaths.observedAt)}
       AND NOT EXISTS (SELECT 1 FROM broker_fee_accrual_matches m
         WHERE m.account_id = f.account_id AND m.activity_id = f.activity_id)) AS confirmed
   FROM previous r
-  ${includePreviousCash ? sql`JOIN account_snapshots a ON a.account_id = r.account_id AND a.event_id = r.account_event_id` : sql``}
+  JOIN account_snapshots a ON a.account_id = r.account_id AND a.event_id = r.account_event_id
   JOIN broker_fee_accounting f ON f.account_id = r.account_id AND f.first_observed_at > r.reconciled_at
   LEFT JOIN broker_fee_posting_acknowledgements ack ON ack.account_id = f.account_id
     AND ack.source_kind = 'ACTIVITY' AND ack.source_id = f.activity_id AND ack.ledger_plan_hash = f.ledger_plan_hash
-  WHERE r.status = 'EXACT' AND r.account_event_id IS NOT NULL
+  WHERE r.status = 'EXACT'
 `
 
 export const unreconciledCashFeeCount = (sql: PgClient.PgClient, accountId: string) => sql`(
   SELECT CASE WHEN bool_and(confirmed AND cash_debit) THEN count(*)::integer ELSE 0 END
-  FROM (${unreconciledFeePostings(sql, accountId, false)}) fees
+  FROM (${unreconciledFeePostings(sql, accountId)}) fees
 )`
 
 const decodeUnreconciledPostings = Schema.decodeUnknownEffect(
@@ -78,7 +77,7 @@ export const readPendingPostedCashFeeCount = (
 ) =>
   sql`
     SELECT activity_id AS "activityId", confirmed AND first_observed_at <= ${reconciledAt}::timestamptz AS confirmed
-    FROM (${unreconciledFeePostings(sql, account.accountId, true)}) postings
+    FROM (${unreconciledFeePostings(sql, account.accountId)}) postings
     WHERE previous_cash_micros = ${account.cashMicros}::numeric
   `.pipe(
     Effect.flatMap(decodeUnreconciledPostings),
