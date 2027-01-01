@@ -111,6 +111,7 @@ test('runtime migration loader preserves the retained controller cutover sequenc
     [288, 'broker_fee_views_left_join'],
     [289, 'native_arrival_chunk_v2'],
     [290, 'broker_order_tails'],
+    [291, 'jev_direct_metadata_columns'],
   ])
 })
 
