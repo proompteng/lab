@@ -5,10 +5,15 @@ import { executionCloseRecoveryExpiry, isContinuousMarket, regularEquitySessions
 import { protectionReleaseCommitDeadlineAt } from '../execution/protection-close-basis'
 import { WriterFence } from '../execution/writer-fence'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
+import { createBoundedLruMap } from '../lru'
 import { currentUtcInstant } from '../time'
 import { verifyJevPortfolioSources } from './jev-position-postgres'
 import { ClosureDocumentPaths, jsonbValue } from './jsonb-paths'
-import { deriveProtectionCloseBasis, withCurrentProtectionReleaseProof } from './protection-release'
+import {
+  deferProtectionReleaseProofToAdmission,
+  deriveProtectionCloseBasis,
+  withCurrentProtectionReleaseProof,
+} from './protection-release'
 import {
   ExecutionCycleClosureStore,
   ExecutionCycleClosureStoreError,
@@ -66,6 +71,22 @@ const decodeInsertedContentHashRows = Schema.decodeUnknownEffect(
 const decodeInsertedFlagRows = Schema.decodeUnknownEffect(
   Schema.Array(Schema.Struct({ inserted: Schema.Boolean })).check(Schema.isMaxLength(1)),
 )
+
+const decodeStagedPlanMetadataRows = Schema.decodeUnknownEffect(
+  Schema.Array(
+    Schema.Struct({
+      contentHash: Schema.NullOr(Schema.String),
+      documentDigest: Schema.String,
+    }),
+  ).check(Schema.isMaxLength(1)),
+)
+
+interface VerifiedStagedProtectionClose {
+  readonly proofId: string
+  readonly cycleId: string
+  readonly contentHash: string
+  readonly documentDigest: string
+}
 
 const readByCycleId = (
   sql: PgClient.PgClient,
@@ -164,6 +185,53 @@ const readReplanByHash = (
 const makeStore = Effect.gen(function* () {
   const sql = yield* PgClient.PgClient
   const fence = yield* WriterFence
+  const verifiedStagedPlans = createBoundedLruMap<string, VerifiedStagedProtectionClose>(16)
+  const verifyStagedProtectionExit = (closure: ExecutionCycleClosure) =>
+    Effect.gen(function* () {
+      const target = closure.document.strategyDecision
+      const binding = closure.document.bindings
+      const planner = closure.document.plannerInput
+      const release = planner?.protectionClose
+      if (target?.schemaVersion !== 'bayn.jev-exit-target.v5' || planner === undefined || release === undefined) {
+        return yield* verifyExit(closure)
+      }
+      const deferred = yield* deferProtectionReleaseProofToAdmission({
+        proofId: release.proofId,
+        cycleId: closure.cycleId,
+        accountId: binding.accountId,
+        entryDecisionHash: closure.entryDecisionHash,
+        maximumInputAgeMs: planner.maximumInputAgeMs,
+      }).pipe(Effect.provideService(PgClient.PgClient, sql))
+      if (!deferred) {
+        const current = yield* withCurrentProtectionReleaseProof(
+          { proofId: release.proofId, accountId: binding.accountId, cycleId: closure.cycleId },
+          planner.maximumInputAgeMs,
+          (evidence) => {
+            const proven = deriveProtectionCloseBasis(release.proofId, evidence)
+            return Effect.succeed(
+              Result.isSuccess(proven) &&
+                evidence.entryDecisionHash === closure.entryDecisionHash &&
+                canonicalJsonEqualV1(proven.success, release),
+            )
+          },
+        ).pipe(Effect.provideService(PgClient.PgClient, sql), Effect.provideService(WriterFence, fence))
+        if (current !== true)
+          return yield* storeError(
+            'bind',
+            'invariant',
+            'Jev closure requires the current proof of its own cancellation',
+          )
+      }
+      const now = yield* currentUtcInstant
+      const commitDeadlineAt = protectionReleaseCommitDeadlineAt(target, release.checkedAt)
+      if (
+        closure.document.replanGenerationHash !== undefined ||
+        now < closure.createdAt ||
+        commitDeadlineAt === undefined ||
+        now >= commitDeadlineAt
+      )
+        return yield* storeError('bind', 'invariant', 'The initial Jev exit evidence expired before durable commitment')
+    })
   const verifyExit = (closure: ExecutionCycleClosure, original?: ExecutionCycleClosure) =>
     Effect.gen(function* () {
       const target = closure.document.strategyDecision
@@ -344,8 +412,8 @@ const makeStore = Effect.gen(function* () {
           Effect.gen(function* () {
             const release = closure.document.plannerInput?.protectionClose
             if (release === undefined || closure.document.strategyDecision?.schemaVersion !== 'bayn.jev-exit-target.v5')
-              return false
-            if (Option.isSome(yield* readByCycleId(sql, closure.cycleId))) return false
+              return undefined
+            if (Option.isSome(yield* readByCycleId(sql, closure.cycleId))) return undefined
             yield* verifyExit(closure)
             const [inserted] = yield* sql`
             INSERT INTO protection_release_close_plans(proof_id, cycle_id, document)
@@ -353,15 +421,42 @@ const makeStore = Effect.gen(function* () {
             ON CONFLICT (proof_id) DO NOTHING
             RETURNING true AS inserted
           `.pipe(Effect.flatMap(decodeInsertedFlagRows))
-            if (inserted?.inserted === true) return true
-            const [row] = yield* sql`SELECT document = ${sql.json(closure)} AS matches
-            FROM protection_release_close_plans WHERE proof_id = ${release.proofId}`.pipe(
-              Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(Schema.Struct({ matches: Schema.Boolean })))),
-            )
-            return row?.matches === true
+            let matched = inserted?.inserted === true
+            if (!matched) {
+              const [row] = yield* sql`SELECT document = ${sql.json(closure)} AS matches
+              FROM protection_release_close_plans WHERE proof_id = ${release.proofId}`.pipe(
+                Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(Schema.Struct({ matches: Schema.Boolean })))),
+              )
+              matched = row?.matches === true
+            }
+            if (!matched) return undefined
+            const [meta] = yield* sql`
+              SELECT content_hash AS "contentHash", document_digest AS "documentDigest"
+              FROM protection_release_close_plan_metadata
+              WHERE proof_id = ${release.proofId}
+                AND cycle_id = ${closure.cycleId}
+            `.pipe(Effect.flatMap(decodeStagedPlanMetadataRows))
+            return {
+              proofId: release.proofId,
+              cycleId: closure.cycleId,
+              contentHash: meta?.contentHash ?? null,
+              documentDigest: meta?.documentDigest,
+            }
           }),
         )
         .pipe(
+          Effect.map((staged) => {
+            if (staged === undefined) return false
+            if (staged.documentDigest !== undefined && staged.contentHash === closure.contentHash) {
+              verifiedStagedPlans.set(`${staged.proofId}:${staged.cycleId}:${closure.contentHash}`, {
+                proofId: staged.proofId,
+                cycleId: staged.cycleId,
+                contentHash: closure.contentHash,
+                documentDigest: staged.documentDigest,
+              })
+            }
+            return true
+          }),
           Effect.mapError((cause) =>
             cause instanceof ExecutionCycleClosureStoreError
               ? cause
@@ -499,8 +594,16 @@ const makeStore = Effect.gen(function* () {
                 )
               return existing.value
             }
-            yield* verifyExit(closure)
             const protection = closure.document.plannerInput?.protectionClose
+            const staged =
+              protection !== undefined && closure.document.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5'
+                ? verifiedStagedPlans.get(`${protection.proofId}:${closure.cycleId}:${closure.contentHash}`)
+                : undefined
+            if (staged !== undefined) {
+              yield* verifyStagedProtectionExit(closure)
+            } else {
+              yield* verifyExit(closure)
+            }
             const [inserted] = yield* sql`
             INSERT INTO autonomous_cycle_paper_closures (
               cycle_id,
@@ -540,13 +643,19 @@ const makeStore = Effect.gen(function* () {
                     OFFSET 0
                   ) AS fb ON (cm.cycle_id IS NULL OR pm.proof_id IS NULL)
                   WHERE plan.proof_id = ${protection.proofId}
+                    AND plan.cycle_id = ${closure.cycleId}
                     AND system_evidence_source_committed(plan.xmin)
                     AND (
                       CASE
                         WHEN cm.cycle_id IS NOT NULL AND pm.proof_id IS NOT NULL THEN
                           pm.content_hash = cm.content_hash
                           AND pm.document_digest = cm.document_digest
-                        ELSE fb.doc_matches
+                          ${
+                            staged === undefined
+                              ? sql``
+                              : sql`AND pm.content_hash = ${staged.contentHash} AND pm.document_digest = ${staged.documentDigest}`
+                          }
+                        ELSE ${staged === undefined ? sql`fb.doc_matches` : sql`false`}
                       END
                     )
                 ) AS matches`.pipe(

@@ -35,7 +35,7 @@ import { SubmitOrderBodyIntentSchema, type MutationEventPostgres, type SubmitOrd
 import { fromDecision } from './shared'
 import type { WriterFenceError, WriterFenceService } from '../../writer-fence'
 import { WriterFence } from '../../writer-fence'
-import { readProtectionSubmit } from '../../../db/protection-release'
+import { readProtectionSubmit, withDeferredProtectionReleaseProofAdmission } from '../../../db/protection-release'
 
 export interface MutationStartPostgres {
   readonly authorizeSubmit: (
@@ -289,67 +289,78 @@ export const makeMutationStartPostgres = (
         input.closeOnly === true,
         operation === MutationOperation.Submit ? input.intentId : undefined,
       )
-      if (protectionClose !== undefined) {
-        if (operation !== MutationOperation.Submit || input.closeOnly !== true)
-          return yield* storeError({
-            operation: startStoreOperationFor(operation),
-            failure: 'authority',
-            message: 'a protection release can only bind a close submission',
-          })
-        yield* protectionClose.bind
-      }
-      const { intent, orderBody } = yield* readIntent(operation, input.intentId, operation === MutationOperation.Submit)
-      const submitted =
-        operation === MutationOperation.Cancel
-          ? yield* events.readLatest(input.intentId, MutationOperation.Submit)
-          : undefined
-      const decision = yield* fromDecision(() => decideMutationStart(operation, input, authority, intent, submitted))
-      if (input.expiredEntryCancellation !== undefined) {
-        if (operation !== MutationOperation.Cancel)
-          return yield* storeError({
-            operation: startStoreOperationFor(operation),
-            failure: 'invariant',
-            message: 'expired entry cancellation admission cannot authorize submission',
-          })
-        yield* validateExpiredEntryCancellation(input)
-      }
-      if (input.protectionProofId !== undefined) {
-        const proof =
-          operation === MutationOperation.Submit && input.closeOnly === true && protectionClose !== undefined
-            ? yield* readProtectionSubmit(
-                input.intentId,
-                input.protectionProofId,
-                'admission',
-                protectionClose.submitExpiresAt,
-              ).pipe(
-                Effect.provideService(PgClient.PgClient, sql),
-                Effect.provideService(WriterFence, fence),
-                Effect.mapError((cause) =>
-                  storeError({
-                    operation: 'begin-submit',
-                    failure: 'authority',
-                    message: 'could not verify the protected close admission',
-                    cause,
-                  }),
-                ),
-              )
+      if (protectionClose !== undefined && (operation !== MutationOperation.Submit || input.closeOnly !== true))
+        return yield* storeError({
+          operation: startStoreOperationFor(operation),
+          failure: 'authority',
+          message: 'a protection release can only bind a close submission',
+        })
+      const runStartBody = Effect.gen(function* () {
+        if (protectionClose !== undefined) {
+          yield* protectionClose.bind
+        }
+        const { intent, orderBody } = yield* readIntent(
+          operation,
+          input.intentId,
+          operation === MutationOperation.Submit,
+        )
+        const submitted =
+          operation === MutationOperation.Cancel
+            ? yield* events.readLatest(input.intentId, MutationOperation.Submit)
             : undefined
-        if (proof === undefined)
-          return yield* storeError({
-            operation: startStoreOperationFor(operation),
-            failure: 'authority',
-            message: 'current protection release cannot authorize this close admission',
-          })
-      }
-      yield* events.appendEvent(
-        startStoreOperationFor(operation),
-        decision.event,
-        operation === MutationOperation.Submit,
-        decision.executionBuildAttribution,
-        operation === MutationOperation.Submit ? orderBody : undefined,
-      )
-      if (decision.intentTransition !== undefined) yield* transitionSubmitStart(input, decision.intentTransition)
-      return { event: decision.event, started: true } satisfies StartReceipt
+        const decision = yield* fromDecision(() => decideMutationStart(operation, input, authority, intent, submitted))
+        if (input.expiredEntryCancellation !== undefined) {
+          if (operation !== MutationOperation.Cancel)
+            return yield* storeError({
+              operation: startStoreOperationFor(operation),
+              failure: 'invariant',
+              message: 'expired entry cancellation admission cannot authorize submission',
+            })
+          yield* validateExpiredEntryCancellation(input)
+        }
+        if (input.protectionProofId !== undefined) {
+          const proof =
+            operation === MutationOperation.Submit && input.closeOnly === true && protectionClose !== undefined
+              ? yield* readProtectionSubmit(
+                  input.intentId,
+                  input.protectionProofId,
+                  'admission',
+                  protectionClose.submitExpiresAt,
+                ).pipe(
+                  Effect.provideService(PgClient.PgClient, sql),
+                  Effect.provideService(WriterFence, fence),
+                  Effect.mapError((cause) =>
+                    storeError({
+                      operation: 'begin-submit',
+                      failure: 'authority',
+                      message: 'could not verify the protected close admission',
+                      cause,
+                    }),
+                  ),
+                )
+              : undefined
+          if (proof === undefined)
+            return yield* storeError({
+              operation: startStoreOperationFor(operation),
+              failure: 'authority',
+              message: 'current protection release cannot authorize this close admission',
+            })
+        }
+        yield* events.appendEvent(
+          startStoreOperationFor(operation),
+          decision.event,
+          operation === MutationOperation.Submit,
+          decision.executionBuildAttribution,
+          operation === MutationOperation.Submit ? orderBody : undefined,
+        )
+        if (decision.intentTransition !== undefined) yield* transitionSubmitStart(input, decision.intentTransition)
+        return { event: decision.event, started: true } satisfies StartReceipt
+      })
+      return yield* protectionClose !== undefined
+        ? withDeferredProtectionReleaseProofAdmission(protectionClose.proofId, runStartBody).pipe(
+            Effect.provideService(PgClient.PgClient, sql),
+          )
+        : runStartBody
     })
 
   const begin = (

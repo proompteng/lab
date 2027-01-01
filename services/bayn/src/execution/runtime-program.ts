@@ -187,7 +187,6 @@ const finalBrokerAuthorization = (
         dependencies.readFinalExecutionRiskContext(observedAt, shouldReadCommittedEntry ? intent.intentId : undefined),
       ),
     )
-    const protectedRiskContext = protectionProofId === undefined ? undefined : yield* readRiskContext
     let snapshot: ExecutionBrokerSubmitSnapshot
     let riskContext: FinalExecutionRiskContext
     let entryCryptoFeeBound: CryptoTakerFeeBps | null = null
@@ -213,17 +212,22 @@ const finalBrokerAuthorization = (
       snapshot = confirmedSnapshot
       riskContext = loadedRiskContext
     } else {
+      const readProtectionSubmit = dependencies.readProtectionSubmit
       if (
         !closeOnly ||
         authority.brokerIdentity.environment !== BrokerEnvironment.Sandbox ||
-        dependencies.readProtectionSubmit === undefined
+        readProtectionSubmit === undefined
       )
         return yield* Effect.fail({ _tag: 'ProtectionReleaseUnavailable' as const })
-      const asset = yield* (dependencies.brokerRead.projection?.fresh ?? dependencies.brokerRead).assetBySymbol(
+      const readAsset = (dependencies.brokerRead.projection?.fresh ?? dependencies.brokerRead).assetBySymbol(
         intent.symbol,
         AssetReadPurpose.ExecutionAuthorization,
       )
-      const proof = yield* dependencies.readProtectionSubmit(intent.intentId, protectionProofId)
+      const [asset, loadedRiskContext] = yield* Effect.all([readAsset, readRiskContext], { concurrency: 2 })
+      // Verify the protection release proof AFTER the fresh asset HTTP roundtrip completes so any late
+      // partial_fill / pending_cancel notification committed while assetBySymbol was in flight still
+      // blocks transmission with BrokerStateStale.
+      const proof = yield* readProtectionSubmit(intent.intentId, protectionProofId)
       if (proof === undefined) return yield* Effect.fail({ _tag: 'BrokerStateStale' as const, protectionProofId })
       snapshot = {
         asset: asset.value,
@@ -236,7 +240,7 @@ const finalBrokerAuthorization = (
         positionsConfirmedAt: proof.positions.evidence.observedAt,
         ordersConfirmedAt: proof.openOrders.evidence.observedAt,
       }
-      riskContext = protectedRiskContext!
+      riskContext = loadedRiskContext
     }
     const openingShort = shouldReadCommittedEntry && intent.protection?._tag === 'EquityShortBracket'
     const reference = riskContext.committedEntryReferencePriceMicros
