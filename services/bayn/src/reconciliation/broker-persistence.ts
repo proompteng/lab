@@ -36,8 +36,9 @@ const ingestBrokerEvents = (store: ReconciliationPersistence, normalized: Normal
       { discard: true },
     )
     const incompleteFills = normalized.fillEvents.filter((event) => !complete.has(event.sourceEventId))
-    // Preparation always retains and verifies precision in this transaction. Only a fill
-    // that could post to TigerBeetle needs the binding checked earlier, before posting.
+    // Retain cash precision before preparing fill transactions. Inside reconciliation,
+    // accountMany commits accounting_transactions in TX 1 and defers TigerBeetle posting
+    // and receipt recording until after TX 1 releases the writer fence.
     if (incompleteFills.length > 0) {
       yield* store.reconciliation.retainCashReporting({
         account: normalized.account.account,

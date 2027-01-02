@@ -966,7 +966,7 @@ describePostgres('PostgreSQL execution persistence', () => {
     )
   })
 
-  test('reconciles a stable broker cut in one durable transaction when no posting is needed, including replay', async () => {
+  test('reconciles a stable broker cut in two short fenced transactions with unlocked TigerBeetle verification, including replay', async () => {
     const { commits, leaseChecks, tracer } = tracePostgresCommits()
     await runtime.runPromise(
       Effect.gen(function* () {
@@ -1014,8 +1014,8 @@ describePostgres('PostgreSQL execution persistence', () => {
           )
           expect(result.report.reconciliation.status).toBe(ReconciliationStatus.Exact)
           expect(result.brokerState.positions).toEqual([])
-          expect(commits, `replay=${replay}`).toHaveLength(1)
-          expect(leaseChecks, `replay=${replay}`).toHaveLength(1)
+          expect(commits, `replay=${replay}`).toHaveLength(2)
+          expect(leaseChecks, `replay=${replay}`).toHaveLength(2)
           expect(precisionWrites, `replay=${replay}`).toBe(1)
           expect(accrualReads, `replay=${replay}`).toBe(replay ? 0 : 1)
         }
@@ -1226,17 +1226,20 @@ describePostgres('PostgreSQL execution persistence', () => {
     },
   )
 
-  test('external final-verification interruption retains broker facts before returning and permits retry', async () => {
+  test('external final-verification interruption retains committed broker facts without holding WriterFence and permits retry', async () => {
     const exit = await runtime.runPromise(
       Effect.gen(function* () {
         const reached = yield* Deferred.make<void>()
         journalControl.verifyAccount = Deferred.succeed(reached, undefined).pipe(Effect.andThen(Effect.never))
         const reconciliation = yield* ReconciliationStore
+        const fence = yield* WriterFence
         const running = yield* reconciliation
           .reconcile(accountId, ingestReconciliationCut(true, false))
           .pipe(Effect.forkChild({ startImmediately: true }))
         yield* Deferred.await(reached).pipe(Effect.raceFirst(Fiber.join(running)))
-        expect(yield* committedPreparationCounts).toEqual([[0, 0, 0, 0, 0, 0]])
+        // TX 1 already committed and released WriterFence before unlocked verifyAccount ran.
+        expect(yield* committedPreparationCounts).toEqual([[1, 1, 1, 1, 1, 0]])
+        yield* fence.check
         yield* Fiber.interrupt(running)
         return yield* Fiber.await(running)
       }),
@@ -1248,34 +1251,36 @@ describePostgres('PostgreSQL execution persistence', () => {
     await runtime.runPromise(Effect.flatMap(WriterFence, (fence) => fence.check))
   })
 
-  test('a failed discrepancy read cancels concurrent ledger verification and commits only preparation', async () => {
-    let interrupted = false
+  test('a failed discrepancy read in TX 4 rolls back finalization while retaining committed TX 1 preparation', async () => {
+    let fenceFreeDuringVerify = false
     const failure = await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
-        const started = yield* Deferred.make<void>()
-        journalControl.verifyAccount = Deferred.succeed(started, undefined).pipe(
-          Effect.andThen(Effect.never),
-          Effect.onInterrupt(() =>
+        const fence = yield* WriterFence
+        journalControl.verifyAccount = fence.check.pipe(
+          Effect.tap(() =>
             Effect.sync(() => {
-              interrupted = true
+              fenceFreeDuringVerify = true
             }),
+          ),
+          Effect.as(true),
+          Effect.mapError((cause) =>
+            operationalError({ component: 'journal', operation: 'verify', message: 'fence held during verify', cause }),
           ),
         )
         const monitored = new Proxy(sql, {
           apply(target, receiver, argumentsList) {
             const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, argumentsList)
-            if (statement.compile()[0].includes('SELECT discrepancies'))
-              return Deferred.await(started).pipe(Effect.andThen(sql`SELECT 1 / 0`))
+            if (statement.compile()[0].includes('SELECT discrepancies')) return sql`SELECT 1 / 0`
             return statement
           },
         })
-        const reconciliation = makeReconciliation(monitored, journal(journalControl), config, yield* WriterFence)
+        const reconciliation = makeReconciliation(monitored, journal(journalControl), config, fence)
         return yield* Effect.flip(reconciliation.reconcile(accountId, ingestReconciliationCut(true, false)))
       }),
     )
     expect(failure).toMatchObject({ operation: 'reconcile', failure: 'query' })
-    expect(interrupted).toBe(true)
+    expect(fenceFreeDuringVerify).toBe(true)
     expect(await runtime.runPromise(committedPreparationCounts)).toEqual([[1, 1, 1, 1, 1, 0]])
   })
 
@@ -1338,12 +1343,12 @@ describePostgres('PostgreSQL execution persistence', () => {
         )
         const recovered = yield* reconciliation.reconcile(accountId, ingest)
         expect(recovered.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
-        expect(commits).toHaveLength(2)
+        expect(commits).toHaveLength(4)
         expect(journalControl.postCount).toBe(0)
         expect((yield* state)[0]?.['acknowledgements']).toBe(1)
         commits.length = 0
         yield* reconciliation.reconcile(accountId, ingest)
-        expect(commits).toHaveLength(1)
+        expect(commits).toHaveLength(2)
       }).pipe(Effect.provideService(Tracer.Tracer, tracer)),
     )
   })
@@ -1570,7 +1575,7 @@ describePostgres('PostgreSQL execution persistence', () => {
           ).pipe(Effect.map((cut) => ({ ...cut, ledgerPostingRequired: false })))
         }
         yield* reconciliation.reconcile(accountId, ingest(observedAt, '1000000000', []))
-        expect(commits).toHaveLength(1)
+        expect(commits).toHaveLength(2)
         const at = '2026-08-28T14:32:00.000Z'
         const fee: Observed<FeeActivity> = {
           value: { accountId, activityId: 'co-committed-fee', date: '2026-08-28', netAmountMicros: '-10000' },
@@ -1621,10 +1626,10 @@ describePostgres('PostgreSQL execution persistence', () => {
           ),
         )
         expect(recovered.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
-        expect(commits).toHaveLength(2)
+        expect(commits).toHaveLength(4)
         commits.length = 0
         const replay = yield* reconciliation.reconcile(accountId, ingest(at, '999990000', [fee]))
-        expect(commits).toHaveLength(1)
+        expect(commits).toHaveLength(2)
         expect(replay.persisted).toEqual(recovered.persisted)
         expect(journalControl.postCount).toBe(2)
         const [counts] = yield* sql<{ accounts: number; fees: number; acknowledgements: number }>`SELECT
@@ -1730,7 +1735,7 @@ describePostgres('PostgreSQL execution persistence', () => {
             Effect.provideService(Tracer.Tracer, tracer),
           )
         expect(reconciled.reconciliation.status).toBe(ReconciliationStatus.Exact)
-        expect(commits).toHaveLength(1)
+        expect(commits).toHaveLength(2)
         const sql = yield* PgClient.PgClient
         const [reporting] = yield* sql<{ same_transaction: boolean }>`
           SELECT a.xmin=r.xmin AS same_transaction FROM account_snapshots a
@@ -2142,25 +2147,32 @@ describePostgres('PostgreSQL execution persistence', () => {
     }
     const buy = cryptoFill('coin-fee-buy', OrderSide.Buy, '3000000000', '100000000', occurredAt)
     const sell = cryptoFill('coin-fee-sell', OrderSide.Sell, '2000000000', '110000000', feeAt)
-    await runtime.runPromise(
-      Effect.gen(function* () {
-        const sql = yield* PgClient.PgClient
-        const accounting = yield* FillAccountingStore
-        const fence = yield* WriterFence
-        yield* (yield* BrokerEventStore).ingest(flatAccountEvent())
-        yield* fence.transaction(
-          Effect.gen(function* () {
-            yield* sql`CREATE TEMP TABLE broker_inventory_debits (
-              account_id text, symbol text, quantity_atoms numeric, cost_basis_micros numeric,
-              effective_at timestamptz, posted boolean
-            ) ON COMMIT DROP`
-            yield* sql`INSERT INTO broker_inventory_debits VALUES
-              (${accountId}, 'SOL/USD', 1000000, 100001, ${feeAt}, true),
-              (${accountId}, 'SOL/USD', 2000000, 200003, ${feeAt}, true),
-              (${accountId}, 'SOL/USD', 5000000000, 500000000, '2026-08-28T14:31:00.000001Z', true),
-              (${accountId}, 'SOL/USD', 5000000000, 500000000, ${feeAt}, false),
-              (${accountId}, 'ETH/USD', 5000000000, 500000000, ${feeAt}, true),
-              ('foreign-account', 'SOL/USD', 5000000000, 500000000, ${feeAt}, true)`
+    const singleConnRuntime = ManagedRuntime.make(
+      ExecutionStoreLive(config).pipe(
+        Layer.provideMerge(WriterFenceLive),
+        Layer.provideMerge(Layer.succeed(Journal, journal(journalControl))),
+        Layer.provideMerge(PostgresClientLive(config, { maxConnections: 1, applicationName: 'bayn-coin-fee-test' })),
+        Layer.provide(NodeServices.layer),
+      ),
+    )
+    try {
+      await singleConnRuntime.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          const accounting = yield* FillAccountingStore
+          yield* (yield* BrokerEventStore).ingest(flatAccountEvent())
+          yield* sql`CREATE TEMP TABLE broker_inventory_debits (
+            account_id text, symbol text, quantity_atoms numeric, cost_basis_micros numeric,
+            effective_at timestamptz, posted boolean
+          )`
+          yield* sql`INSERT INTO broker_inventory_debits VALUES
+            (${accountId}, 'SOL/USD', 1000000, 100001, ${feeAt}, true),
+            (${accountId}, 'SOL/USD', 2000000, 200003, ${feeAt}, true),
+            (${accountId}, 'SOL/USD', 5000000000, 500000000, '2026-08-28T14:31:00.000001Z', true),
+            (${accountId}, 'SOL/USD', 5000000000, 500000000, ${feeAt}, false),
+            (${accountId}, 'ETH/USD', 5000000000, 500000000, ${feeAt}, true),
+            ('foreign-account', 'SOL/USD', 5000000000, 500000000, ${feeAt}, true)`
+          try {
             yield* accounting.accountMany([buy, sell])
             const observedFills = [buy.fill, sell.fill]
             const verify = makeAccountingHistoryVerifier(config.tigerBeetle.ledger)
@@ -2177,10 +2189,14 @@ describePostgres('PostgreSQL execution persistence', () => {
               WHERE quantity_atoms = 1000000`
             const changed = yield* readAccountingHistory(sql, accountId, observedFills, verify).pipe(Effect.flip)
             expect(changed).toMatchObject({ operation: 'reconcile', failure: 'invariant' })
-          }),
-        )
-      }),
-    )
+          } finally {
+            yield* sql`DROP TABLE IF EXISTS pg_temp.broker_inventory_debits`
+          }
+        }),
+      )
+    } finally {
+      await singleConnRuntime.dispose()
+    }
   })
 
   test('opening cash and fee baselines avoid scanning account history', async () => {
@@ -4490,7 +4506,7 @@ describePostgres('PostgreSQL execution persistence', () => {
       expect(ctx.ingestCalls()).toBe(1)
       expect(ctx.checkedOutAtBackoffStart()).toBe(0)
       expect(ctx.primary.checkedOut()).toBe(0)
-      expect(ctx.trace.counts()).toEqual({ commits: 1, rollbacks: 1, backoffSpans: 1 })
+      expect(ctx.trace.counts()).toEqual({ commits: 2, rollbacks: 1, backoffSpans: 1 })
       expect(await ctx.primary.managed.runPromise(committedPreparationCounts)).toEqual([[1, 1, 1, 0, 1, 1]])
       await ctx.contender.managed.runPromise(Effect.flatMap(WriterFence, (fence) => fence.check))
     })
@@ -5406,6 +5422,146 @@ describePostgres('PostgreSQL execution persistence', () => {
         const foreignKey = { code: '23503', constraint: 'reconciliation_settled_order_tail_fk' }
         expect((yield* badLink(accountId, hash('nonexistent-tail'))).reason.cause).toMatchObject(foreignKey)
         expect((yield* badLink('other-account', tailHash)).reason.cause).toMatchObject(foreignKey)
+      }),
+    )
+  })
+
+  test('runs every TigerBeetle post and verifyAccount outside WriterFence and retries or fails closed on unlocked drift', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fence = yield* WriterFence
+        const authority = yield* AuthorityGenerationStore
+        const restriction = yield* AuthorityRestrictionStore
+        const reconciliation = yield* ReconciliationStore
+
+        yield* authority.readOrInitializeObserveAuthority({
+          generationHash: hash('unlocked-tb-cas-generation'),
+          maximum: Authority.Observe,
+        })
+
+        // Seed opening baseline.
+        const baseline = yield* reconciliation.reconcile(accountId, ingestReconciliationCut(false, false))
+        expect(baseline.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
+
+        // 1. Both journal.post and journal.verifyAccount must observe WriterFence as free.
+        let postCheckedFence = 0
+        let verifyCheckedFence = 0
+        journalControl.beforePost = fence.check.pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              postCheckedFence += 1
+            }),
+          ),
+          Effect.mapError((cause) =>
+            operationalError({ component: 'journal', operation: 'post', message: 'fence held during post', cause }),
+          ),
+        )
+        journalControl.verifyAccount = fence.check.pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              verifyCheckedFence += 1
+            }),
+          ),
+          Effect.as(true),
+          Effect.mapError((cause) =>
+            operationalError({ component: 'journal', operation: 'verify', message: 'fence held during verify', cause }),
+          ),
+        )
+
+        const feeAt = '2026-08-28T14:32:00.000Z'
+        const fee: Observed<FeeActivity> = {
+          value: { accountId, activityId: 'unlocked-tb-fee', date: '2026-08-28', netAmountMicros: '-10000' },
+          evidence: {
+            requestId: 'unlocked-fee-req',
+            status: 200,
+            contentHash: hash('unlocked-fee-req'),
+            observedAt: feeAt,
+          },
+        }
+        const feeCut = (at: string) => {
+          const raw = flatAccountEvent()
+          const acct = { ...raw.account, observedAt: at, cashMicros: '999990000', equityMicros: '999990000' }
+          return retainBrokerCut(
+            {
+              ...raw,
+              sourceEventId: `unlocked-fee:${at}`,
+              contentHash: Result.getOrThrow(canonicalHashV1Result(acct)),
+              occurredAt: at,
+              observedAt: at,
+              account: acct,
+            },
+            { ...positionSnapshot(hash(`unlocked-fee:${at}`), []), observedAt: at },
+            { fees: [fee] },
+          ).pipe(Effect.map((cut) => ({ ...cut, ledgerPostingRequired: false })))
+        }
+        const withFee = yield* reconciliation.reconcile(accountId, feeCut(feeAt))
+        expect(withFee.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
+        expect(postCheckedFence).toBe(1)
+        expect(verifyCheckedFence).toBe(1)
+
+        // 2. Concurrent authority_state mutation during unlocked verifyAccount triggers CAS retry once, then succeeds.
+        let verifyAttempts = 0
+        delete journalControl.beforePost
+        journalControl.verifyAccount = Effect.gen(function* () {
+          verifyAttempts += 1
+          yield* fence.check.pipe(
+            Effect.mapError((cause) =>
+              operationalError({ component: 'journal', operation: 'verify', message: 'fence held', cause }),
+            ),
+          )
+          if (verifyAttempts === 1) {
+            yield* restriction.restrictAuthority('concurrent-drift-during-verify', '2026-08-28T14:33:00.000Z').pipe(
+              Effect.mapError((cause) =>
+                operationalError({
+                  component: 'journal',
+                  operation: 'verify',
+                  message: 'drift injection failed',
+                  cause,
+                }),
+              ),
+            )
+          }
+          return true
+        })
+        const afterDriftRetry = yield* reconciliation.reconcile(accountId, feeCut('2026-08-28T14:33:00.000Z'))
+        expect(verifyAttempts).toBe(2)
+        expect(afterDriftRetry.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
+        expect(afterDriftRetry.persisted.riskContext.authority?.kill).toBe(KillState.Active)
+
+        // 3. Persistent fingerprint drift across all retries fails closed with preparation-contention without stamping EXACT.
+        let persistentAttempts = 0
+        const beforeCountRows = yield* sql<{ count: number }>`SELECT count(*)::int AS count FROM reconciliations`
+        const beforeCount = beforeCountRows[0]!.count
+        journalControl.verifyAccount = Effect.gen(function* () {
+          persistentAttempts += 1
+          yield* sql`
+            INSERT INTO public.reconciliation_account_revisions (account_id, table_name)
+            VALUES (${accountId}, 'mutation_events')
+            ON CONFLICT (account_id, table_name) DO UPDATE SET revision = reconciliation_account_revisions.revision + 1
+          `.pipe(
+            Effect.mapError((cause) =>
+              operationalError({ component: 'journal', operation: 'verify', message: 'revision bump failed', cause }),
+            ),
+          )
+          return true
+        })
+        const contended = yield* reconciliation
+          .reconcile(accountId, feeCut('2026-08-28T14:34:00.000Z'))
+          .pipe(Effect.flip)
+        expect(persistentAttempts).toBe(3)
+        expect(contended).toMatchObject({
+          operation: 'reconciliation',
+          failure: 'query',
+          cause: {
+            _tag: 'ReconciliationStoreError',
+            operation: 'reconcile',
+            failure: 'preparation-contention',
+          },
+        })
+        expect(yield* sql<{ count: number }>`SELECT count(*)::int AS count FROM reconciliations`).toEqual([
+          { count: beforeCount },
+        ])
       }),
     )
   })

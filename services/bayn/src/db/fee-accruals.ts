@@ -2,7 +2,7 @@ import { PgClient } from '@effect/sql-pg'
 import { Effect, Result, Schema } from 'effect'
 import { FeeAccrualSchema, prepareFeeAccrual } from '../accounting/fee-accrual'
 import { compareCodePoint } from '../compare'
-import { hashLedgerPlanResult } from '../ledger-plan'
+import { hashLedgerPlanResult, type LedgerPlan } from '../ledger-plan'
 import type { JournalService } from '../ledger'
 import { IsoDateSchema, Sha256Schema, strictParseOptions } from '../schemas'
 import { CashReportingQuantumSchema, reportedCashMicros } from '../broker/alpaca/cash-reporting'
@@ -61,6 +61,18 @@ type ResultValue<R> = R extends Result.Result<infer A, infer _E> ? A : never
 type PreparedAccrual = ResultValue<ReturnType<typeof prepareFeeAccrual>>
 type VerifiedAccrualRecord = typeof StoredAccrual.Type & PreparedAccrual
 export type FeeAccrualRecords = readonly VerifiedAccrualRecord[]
+
+export interface PendingFeeAccrualPosting {
+  readonly accrualId: string
+  readonly ledgerPlanHash: string
+  readonly plan: LedgerPlan
+  readonly needsPostedAt: boolean
+}
+
+export interface PreparedFeeAccrualState {
+  readonly records: FeeAccrualRecords
+  readonly pending: readonly PendingFeeAccrualPosting[]
+}
 type StoredAccrualImmutable = Pick<
   typeof StoredAccrual.Type,
   | 'accrual_id'
@@ -274,14 +286,12 @@ export const readFeeAccruals = (
     return verified
   })
 
-export const postFeeAccrualsTracked = (
+export const readFeeAccrualState = (
   sql: PgClient.PgClient,
-  journal: JournalService,
   accountId: string,
   identity: Identity,
-  mode: 'post' | 'verify-only' = 'post',
   fingerprints?: ReconciliationTableFingerprints,
-) =>
+): Effect.Effect<PreparedFeeAccrualState, ReconciliationStoreError> =>
   Effect.gen(function* () {
     const cache = fingerprints === undefined ? undefined : getAccrualClientCache(sql)
     const postedKey =
@@ -289,20 +299,47 @@ export const postFeeAccrualsTracked = (
     if (cache !== undefined && postedKey !== undefined) {
       const cached = cache.postedAccruals.get(accountId)
       if (cached !== undefined && cached.key === postedKey) {
-        return { records: [...cached.records] as VerifiedAccrualRecord[], mutated: false }
+        return { records: [...cached.records] as VerifiedAccrualRecord[], pending: [] }
       }
     }
 
     const rows = yield* readFeeAccruals(sql, accountId, identity, fingerprints)
-    let changed = false
-    let acknowledgedAny = false
     const acknowledged = yield* readAcknowledgedFeePostings(sql, accountId, FeePostingKind.Accrual)
+    const pending: PendingFeeAccrualPosting[] = []
     for (const row of rows) {
       if (row.posted && acknowledged.has(row.accrualId)) continue
-      if (mode === 'verify-only')
-        return yield* invariant('Fee accrual posting requires an independently committed preparation')
-      if (row.plan.transfers.length > 0)
-        yield* journal.post(row.plan).pipe(
+      pending.push({
+        accrualId: row.accrualId,
+        ledgerPlanHash: row.ledger_plan_hash,
+        plan: row.plan,
+        needsPostedAt: !row.posted,
+      })
+    }
+    if (cache !== undefined && postedKey !== undefined && pending.length === 0) {
+      cache.postedAccruals.set(accountId, { key: postedKey, records: Object.freeze([...rows]) })
+    }
+    return { records: rows, pending }
+  }).pipe(
+    Effect.mapError((cause) =>
+      cause instanceof ReconciliationStoreError
+        ? cause
+        : new ReconciliationStoreError({
+            operation: 'reconcile',
+            failure: 'query',
+            message: 'Observed fee accrual read failed',
+            cause,
+          }),
+    ),
+  )
+
+export const postPendingFeeAccrualPlans = (
+  journal: JournalService,
+  pending: readonly PendingFeeAccrualPosting[],
+): Effect.Effect<void, ReconciliationStoreError> =>
+  Effect.gen(function* () {
+    for (const item of pending) {
+      if (item.plan.transfers.length > 0)
+        yield* journal.post(item.plan).pipe(
           Effect.mapError(
             (cause) =>
               new ReconciliationStoreError({
@@ -313,18 +350,64 @@ export const postFeeAccrualsTracked = (
               }),
           ),
         )
-      if (!row.posted) {
-        yield* sql`UPDATE broker_fee_accruals SET posted_at=clock_timestamp() WHERE accrual_id=${row.accrualId}`
-        changed = true
-      }
-      yield* acknowledgeFeePosting(sql, accountId, FeePostingKind.Accrual, row.accrualId, row.ledger_plan_hash)
-      acknowledgedAny = true
     }
-    const mutated = changed || acknowledgedAny
-    const result = changed ? yield* readFeeAccruals(sql, accountId, identity) : rows
-    if (cache !== undefined && postedKey !== undefined && !mutated) {
-      cache.postedAccruals.set(accountId, { key: postedKey, records: Object.freeze([...result]) })
+  })
+
+export const acknowledgePostedFeeAccruals = (
+  sql: PgClient.PgClient,
+  accountId: string,
+  pending: readonly PendingFeeAccrualPosting[],
+): Effect.Effect<{ readonly postedChanged: boolean; readonly mutated: boolean }, ReconciliationStoreError> =>
+  pending.length === 0
+    ? Effect.succeed({ postedChanged: false, mutated: false })
+    : Effect.gen(function* () {
+        let postedChanged = false
+        let acknowledgedAny = false
+        const acknowledged = yield* readAcknowledgedFeePostings(sql, accountId, FeePostingKind.Accrual)
+        for (const item of pending) {
+          if (item.needsPostedAt) {
+            yield* sql`UPDATE broker_fee_accruals SET posted_at=clock_timestamp()
+              WHERE account_id=${accountId} AND accrual_id=${item.accrualId} AND posted_at IS NULL`
+            postedChanged = true
+          }
+          if (!acknowledged.has(item.accrualId)) {
+            yield* acknowledgeFeePosting(sql, accountId, FeePostingKind.Accrual, item.accrualId, item.ledgerPlanHash)
+            acknowledged.add(item.accrualId)
+            acknowledgedAny = true
+          }
+        }
+        return { postedChanged, mutated: postedChanged || acknowledgedAny }
+      }).pipe(
+        Effect.mapError((cause) =>
+          cause instanceof ReconciliationStoreError
+            ? cause
+            : new ReconciliationStoreError({
+                operation: 'reconcile',
+                failure: 'query',
+                message: 'Fee accrual acknowledgement failed',
+                cause,
+              }),
+        ),
+      )
+
+export const postFeeAccrualsTracked = (
+  sql: PgClient.PgClient,
+  journal: JournalService,
+  accountId: string,
+  identity: Identity,
+  mode: 'post' | 'verify-only' = 'post',
+  fingerprints?: ReconciliationTableFingerprints,
+) =>
+  Effect.gen(function* () {
+    const { records, pending } = yield* readFeeAccrualState(sql, accountId, identity, fingerprints)
+    if (pending.length === 0) {
+      return { records, mutated: false }
     }
+    if (mode === 'verify-only')
+      return yield* invariant('Fee accrual posting requires an independently committed preparation')
+    yield* postPendingFeeAccrualPlans(journal, pending)
+    const { postedChanged, mutated } = yield* acknowledgePostedFeeAccruals(sql, accountId, pending)
+    const result = postedChanged ? yield* readFeeAccruals(sql, accountId, identity) : records
     return { records: result, mutated }
   })
 
